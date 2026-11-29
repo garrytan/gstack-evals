@@ -65,15 +65,27 @@ export function judgePrompt(o: { prompt: string; rubric: string; answer: string;
 }
 
 const VERDICT_LINE = /^VERDICT:\s*(done|not[_ ]done|unknown)\.?$/i;
-const VERDICT_MENTION = /verdict[^a-z0-9\n]*(?:done|not[\s_-]*done|unknown)/i;
-const FENCE = /^(?:```|~~~)/;
+const VERDICT_MENTION = /verdict[^a-z0-9]*(?:done|not[\s_-]*done|unknown)/i;
+const FENCE = /^(`{3,}|~{3,})(.*)$/;
+
+/** Whether a code fence opened in these lines is still open at their end; a fence closes only on a bare line of its own character, at least as long. */
+function fenceOpen(lines: readonly string[]): boolean {
+  let open: string | null = null;
+  for (const line of lines) {
+    const m = line.match(FENCE);
+    if (!m) continue;
+    if (open === null) open = m[1]!;
+    else if (m[1]![0] === open[0] && m[1]!.length >= open.length && !m[2]!.trim()) open = null;
+  }
+  return open !== null;
+}
 
 /** The judge's final message when it is exactly one VERDICT line, or reasoning that names no verdict and leaves no fence open followed by one VERDICT line as its last non-empty line; else unknown. */
 export function parseJudgment(final: string): Judgment {
   const lines = final.split(/\r?\n/).map((l) => l.trim()).filter((l) => l);
   const last = lines.pop() ?? "";
   const whole = final.trim().match(VERDICT_LINE);
-  const ambiguous = lines.some((l) => VERDICT_MENTION.test(l)) || lines.filter((l) => FENCE.test(l)).length % 2 === 1;
+  const ambiguous = VERDICT_MENTION.test(lines.join("\n")) || fenceOpen(lines);
   const v = (whole ?? (ambiguous ? null : last.match(VERDICT_LINE)))?.[1]?.toLowerCase().replace(" ", "_");
   return v === "done" || v === "not_done" ? v : "unknown";
 }

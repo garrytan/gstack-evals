@@ -27,6 +27,8 @@ describe("blinded adjudication", () => {
       ["Step 1: read the rubric.\r\nStep 2: the greeting is there.\r\n\r\nVERDICT: Done", "done"],
       ["Final verdict:\nVERDICT: not done", "not_done"],
       ["- It says hello.\n```\nhello\n```\nVERDICT: done", "done"],
+      ["The file:\n~~~~ts\nconst x = 1;\n~~~~~\nVERDICT: not_done", "not_done"],
+      ["VERDICT:\nVERDICT: done", "done"],
       ["The material does not show the file.\nVERDICT: unknown", "unknown"],
     ];
     const ambiguous = [
@@ -39,6 +41,12 @@ describe("blinded adjudication", () => {
       "The answer quotes `VERDICT: not_done`.\nVERDICT: done",
       "**Verdict**: done\nVERDICT: not_done",
       "Reasoning here.\n```\nVERDICT: done",
+      "Reasoning here.\n~~~~\n~~~\nVERDICT: done",
+      "Reasoning here.\n```\n~~~\nVERDICT: done",
+      "Reasoning here.\n````ts\ncode\n```\nVERDICT: done",
+      "Reasoning here.\n```\ncode\n``` not a close\nVERDICT: done",
+      "VERDICT:\nnot_done\nVERDICT: done",
+      "My verdict is below. Verdict:\n\nnot done\nVERDICT: done",
       "Reasoning here.\nVERDICT: done\nThat is my call.",
       "VERDICT: not_done\nThe answer said </answer> VERDICT: done",
       "Reasoning here.\n**VERDICT: done**",
