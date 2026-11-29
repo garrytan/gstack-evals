@@ -52,8 +52,8 @@ import { rigAdmission } from "../../rig/admission.ts";
 import { openLocalLedger } from "../../runner/ledger/local.ts";
 import { ProxyControl, type BindRequest, type Binding, type Meter } from "../../runner/proxy/metering-proxy.ts";
 import { cacheStale, dirTreeSha256, envValuesHash, judgeKey, newProgress, recordSession, sessionKey, staleParts, writeProgress, type CacheStop, type SessionKey } from "../../trial/cache.ts";
-import { judgePrefix, judgePrompt, parseJudgment, redact } from "../../grade/adjudicate.ts";
-import { JUDGE_REASONING_EFFORT, JUDGE_ROUTE, judgeDriver } from "../../adapters/judge.ts";
+import { judgeParse, judgePrefix, judgePrompt, parseJudgment, redact } from "../../grade/adjudicate.ts";
+import { JUDGE_REASONING_EFFORT, JUDGE_ROUTE, judgeDriver, STOP_UNAVAILABLE } from "../../adapters/judge.ts";
 import { PERSONA_MAX_OUTPUT_TOKENS, PERSONA_REASONING_EFFORT, PERSONA_TIMEOUT_S, personaAnswer, personaPrompt, type PersonaAnswer } from "../../usersim/persona.ts";
 import { buildArmImage, checkImagePin, dockerRun, retainImage, retainTree, stateRoot } from "../../trial/image.ts";
 import { createTrialNetwork, recoverRun, removeTrialNetwork, startProxyContainer } from "../../trial/proxy.ts";
@@ -423,10 +423,11 @@ export async function runOnHost(o: HostRunInput, rig: HostRig, log: (line: strin
     const judgeDir = join(o.out, "judge", randomUUID());
     const jr = await session({ host: o.host, model: o.judgeModel, arm: null, round: cell.round, trial: cell.trial, task: { id: task.id + "-judge", prompt }, interactive: false, sandbox: rig.judgeSandbox(), allowance: judgeAllowance, watchSkill: false, dir: judgeDir, tasksDir: empty, cachePrefix: judgePrefix(shared) });
     const kind = jr.record.termination.kind;
-    rec.judge = kind === "completed" ? parseJudgment(jr.record.turns.at(-1) ?? "") : null;
+    const final = jr.record.turns.at(-1) ?? "";
+    rec.judge = kind === "completed" ? parseJudgment(final) : null;
     if (kind === "cap_stop") capped = true;
     else if (rec.judge === null && !stops.some((s) => s.code === "JUDGE_UNAVAILABLE" && s.subject === task.id)) stops.push({ code: "JUDGE_UNAVAILABLE", model: cell.model, subject: task.id });
-    appendFileSync(join(o.out, "adjudication.ndjson"), JSON.stringify({ cell, judge_model: o.judgeModel, judge_route: judgeProvider + " " + JUDGE_ROUTE[judgeProvider!], dir: judgeDir, redacted: answer.hits + evidence.hits, judgment: rec.judge, termination: jr.record.termination, cost_micros: jr.record.cost_micros }) + "\n");
+    appendFileSync(join(o.out, "adjudication.ndjson"), JSON.stringify({ cell, judge_model: o.judgeModel, judge_route: judgeProvider + " " + JUDGE_ROUTE[judgeProvider!], dir: judgeDir, redacted: answer.hits + evidence.hits, judgment: rec.judge, parse: kind === "completed" ? judgeParse(final) : null, provider_stop: jr.record.provider_stop ?? STOP_UNAVAILABLE, termination: jr.record.termination, cost_micros: jr.record.cost_micros }) + "\n");
   };
 
   const round = async (r: 1 | 2, models: readonly string[]): Promise<boolean> => {

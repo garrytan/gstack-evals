@@ -16,7 +16,7 @@ import { judgeCheck } from "../skill-eval/contract/check.ts";
 import type { SidecarTask } from "../skill-eval/contract/sidecar.ts";
 import { FIXTURES_VAR, type ContractTask } from "../skill-eval/contract/tasks.ts";
 import type { Category } from "../usersim/classifier.ts";
-import type { SessionEnd, Termination, TokenUsage, TrialRecord } from "../types.ts";
+import type { ProviderStop, SessionEnd, Termination, TokenUsage, TrialRecord } from "../types.ts";
 import { removeTree, type CleanupOptions } from "./cleanup.ts";
 import { importDelta, PLACEHOLDER, snapshot, type Delta } from "./delta.ts";
 import { DELTA_VAR, trialEnv, TrialEnvError } from "./env.ts";
@@ -43,6 +43,8 @@ export interface AgentOutcome {
   asked: (Category | null)[];
   /** Questions the session asked through its host's question tool that got no answer; set by drivers where that can happen (Codex). */
   unanswered?: number;
+  /** How the provider said the request ended; set by the judge adapter. */
+  provider_stop?: ProviderStop;
   usage: TokenUsage | null;
   cost_micros: number | null;
   agent_turns: number | null;
@@ -223,7 +225,7 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRun> {
     } finally {
       session.stop();
     }
-    Object.assign(record, { turns: outcome.turns, termination: outcome.termination, model_output: outcome.model_output, text_output: outcome.text_output, exit_code: outcome.exit_code, signal: outcome.signal, credited_stall_ms: outcome.credited_stall_ms, session_end: outcome.session_end, opened: outcome.opened, files_read: outcome.files_read, asked: outcome.asked, ...(outcome.unanswered === undefined ? {} : { unanswered: outcome.unanswered }), usage: outcome.usage, cost_micros: outcome.cost_micros, agent_turns: outcome.agent_turns, loaded_bytes: outcome.loaded_bytes });
+    Object.assign(record, { turns: outcome.turns, termination: outcome.termination, model_output: outcome.model_output, text_output: outcome.text_output, exit_code: outcome.exit_code, signal: outcome.signal, credited_stall_ms: outcome.credited_stall_ms, session_end: outcome.session_end, opened: outcome.opened, files_read: outcome.files_read, asked: outcome.asked, ...(outcome.unanswered === undefined ? {} : { unanswered: outcome.unanswered }), ...(outcome.provider_stop === undefined ? {} : { provider_stop: outcome.provider_stop }), usage: outcome.usage, cost_micros: outcome.cost_micros, agent_turns: outcome.agent_turns, loaded_bytes: outcome.loaded_bytes });
     if (outcome.termination.kind !== "completed") return finish(null);
     snapshot(baseline, grade);
     const delta = importDelta(baseline, work, grade, spec.entry?.paths);

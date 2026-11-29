@@ -189,6 +189,7 @@ describe.skipIf(!HAS_CLAUDE_CLI || !HAS_CODEX_CLI)("the run loop on a real host'
       expect(l.redacted).toBe(0);
     }
     expect(lines.map((l) => [l.cell.arm, l.judge_route, l.judge_model, l.judgment])).toEqual(expect.arrayContaining([["before", "openai /v1/responses", "gpt-6.1-sol", "done"], ["after", "openai /v1/responses", "gpt-6.1-sol", "done"], ["none", "openai /v1/responses", "gpt-6.1-sol", "done"]]));
+    for (const l of lines) expect([l.parse, l.provider_stop]).toEqual(["verdict", { class: "natural", signal: "completed", refusal_part: false }]);
     const judged = h.upstream.filter((u) => JSON.stringify(u.body).includes("You are grading one answer"));
     expect(judged).toHaveLength(3);
     for (const u of judged) expect([Object.keys(u.body).sort(), u.body.input.length, u.body.input[0].content.length, u.body.stream ?? false, u.body.reasoning]).toEqual([["input", "max_output_tokens", "model", "prompt_cache_key", "reasoning", "service_tier", "store"], 1, 2, false, { effort: JUDGE_REASONING_EFFORT }]);
@@ -201,6 +202,15 @@ describe.skipIf(!HAS_CLAUDE_CLI || !HAS_CODEX_CLI)("the run loop on a real host'
     expect(prompts.length).toBeGreaterThan(0);
     expect(down.run.input.records.every((r) => r.judge === null)).toBe(true);
     expect(down.run.input.stops).toEqual([{ code: "JUDGE_UNAVAILABLE", model: MODELS.claude, subject: "hello" }]);
+    const downLines = readFileSync(join(down.root, "out", "adjudication.ndjson"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    for (const l of downLines) expect([l.judgment, l.parse, l.provider_stop]).toEqual([null, null, { class: "unavailable", signal: null, refusal_part: false }]);
+
+    prompts.length = 0;
+    const malformed = await runHost("claude", { judge: true, responses: judge([{ type: "message", text: "VERDICT: done\nThe answer greets the user." }]) });
+    expect(malformed.run.input.records.map((r) => r.judge)).toEqual(["unknown", "unknown", "unknown"]);
+    const malformedLines = readFileSync(join(malformed.root, "out", "adjudication.ndjson"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    for (const l of malformedLines) expect([l.judgment, l.parse, l.provider_stop.class]).toEqual(["unknown", "malformed", "natural"]);
+    expect(prompts).toHaveLength(3);
     const journal = join(down.root, "out", "cells.ndjson");
     expect(existsSync(journal) ? readFileSync(journal, "utf8").trim() : "").toBe("");
     expect(decide(down.run.input, DEFAULT_OPTIONS).reasons).toContain("JUDGE_UNAVAILABLE hello");

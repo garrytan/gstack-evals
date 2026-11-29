@@ -6,7 +6,7 @@
 import { createHash } from "node:crypto";
 import type { Provider } from "../runner/pricing/prices.ts";
 import type { AgentDriver, AgentOutcome } from "../trial/trial.ts";
-import type { Termination } from "../types.ts";
+import type { ProviderStop, Termination } from "../types.ts";
 import { refusalIn, refusalTermination } from "./claude-code/driver.ts";
 
 /** The route a judge model's one request takes on its provider. */
@@ -42,6 +42,41 @@ export function judgeAnswer(provider: Provider, body: any): string {
   return body?.choices?.[0]?.message?.content ?? "";
 }
 
+const ANTHROPIC_STOPS: Record<string, ProviderStop["class"]> = { end_turn: "natural", stop_sequence: "natural", max_tokens: "truncated", model_context_window_exceeded: "truncated", refusal: "refusal", pause_turn: "other", tool_use: "other" };
+const OPENAI_STATUSES: Record<string, ProviderStop["class"]> = { completed: "natural", incomplete: "other", failed: "other", cancelled: "other", in_progress: "other", queued: "other" };
+const OPENAI_INCOMPLETE: Record<string, ProviderStop["class"]> = { max_output_tokens: "truncated", content_filter: "filtered" };
+const OPENROUTER_FINISHES: Record<string, ProviderStop["class"]> = { stop: "natural", length: "truncated", content_filter: "filtered", tool_calls: "other", error: "other" };
+
+/** The stop of a request whose response could not be read: no status, no body, or a timeout. */
+export const STOP_UNAVAILABLE: ProviderStop = { class: "unavailable", signal: null, refusal_part: false };
+
+/**
+ * How the provider said a 200 response ended, from its allowlisted stop fields only: Anthropic's stop_reason, OpenAI's
+ * status and incomplete_details.reason, and OpenRouter's finish_reason. A structured refusal part (OpenAI's refusal
+ * content, OpenRouter's message.refusal) makes the class refusal whatever the stop field says. A missing stop field is
+ * unavailable, never natural; a value off the allowlist is kept as "unlisted" with class other.
+ */
+export function providerStop(provider: Provider, body: any): ProviderStop {
+  const pick = (table: Record<string, ProviderStop["class"]>, value: unknown) => (typeof value !== "string" ? null : Object.hasOwn(table, value) ? { signal: value, class: table[value]! } : { signal: "unlisted", class: "other" as const });
+  let refusal_part = false;
+  let read: { signal: string; class: ProviderStop["class"] } | null;
+  if (provider === "anthropic") read = pick(ANTHROPIC_STOPS, body?.stop_reason);
+  else if (provider === "openai") {
+    refusal_part = (Array.isArray(body?.output) ? body.output : []).some((i: any) => Array.isArray(i?.content) && i.content.some((c: any) => c?.type === "refusal"));
+    read = pick(OPENAI_STATUSES, body?.status);
+    if (read?.signal === "incomplete") {
+      const reason = pick(OPENAI_INCOMPLETE, body?.incomplete_details?.reason);
+      if (reason) read = { signal: "incomplete:" + reason.signal, class: reason.class };
+    }
+  } else {
+    const choice = Array.isArray(body?.choices) ? body.choices[0] : undefined;
+    refusal_part = typeof choice?.message?.refusal === "string" && choice.message.refusal.length > 0;
+    read = pick(OPENROUTER_FINISHES, choice?.finish_reason);
+  }
+  if (refusal_part) return { class: "refusal", signal: read?.signal ?? null, refusal_part };
+  return read ? { ...read, refusal_part } : { ...STOP_UNAVAILABLE };
+}
+
 /** The script that sends the request on stdin to the slot's route and prints the status and body; the slot's base URL and bearer come from the session env names the proxy's other clients use. */
 const send = (route: string): string =>
   "const r = await fetch((process.env.ANTHROPIC_BASE_URL ?? process.env.OPENAI_BASE_URL) + " + JSON.stringify(route) + ", { method: 'POST', headers: { 'content-type': 'application/json', 'anthropic-version': '2023-06-01', authorization: 'Bearer ' + (process.env.ANTHROPIC_AUTH_TOKEN ?? process.env.OPENAI_API_KEY) }, body: await Bun.stdin.text() }); process.stdout.write(JSON.stringify({ status: r.status, body: await r.text() }));";
@@ -64,7 +99,7 @@ export function judgeDriver(o: { provider: Provider; model: string; proxy: { bas
       const done = await Promise.race([closed, timedOut]);
       clearTimeout(timer);
       if (!done) child.kill("SIGKILL");
-      const end = (termination: Termination, turns: string[] = []): AgentOutcome => ({ turns, termination, opened: null, files_read: [], asked: [], usage: null, cost_micros: null, agent_turns: turns.length, loaded_bytes: null });
+      const end = (termination: Termination, turns: string[] = [], provider_stop: ProviderStop = STOP_UNAVAILABLE): AgentOutcome => ({ turns, termination, provider_stop: { ...provider_stop }, opened: null, files_read: [], asked: [], usage: null, cost_micros: null, agent_turns: turns.length, loaded_bytes: null });
       if (!done) return end({ kind: "timeout" });
       let reply: { status: number; body: string };
       try {
@@ -77,7 +112,8 @@ export function judgeDriver(o: { provider: Provider; model: string; proxy: { bas
         return end(refusal ? refusalTermination(refusal) : { kind: "missing", code: "UPSTREAM" });
       }
       try {
-        return end({ kind: "completed" }, [judgeAnswer(o.provider, JSON.parse(reply.body))]);
+        const body = JSON.parse(reply.body);
+        return end({ kind: "completed" }, [judgeAnswer(o.provider, body)], providerStop(o.provider, body));
       } catch {
         return end({ kind: "missing", code: "UPSTREAM" });
       }
