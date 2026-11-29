@@ -1,6 +1,6 @@
 // Keyless tests for the workbench's loop checks, plan lines, statistics and hash-chained attempt log.
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { archiveRun, archiveVerify } from "../../src/workbench/archive.ts";
@@ -9,6 +9,7 @@ import { checkLoop, type LoopConfig } from "../../src/workbench/loop.ts";
 import { parsePlan, parseStopRule } from "../../src/workbench/plan.ts";
 import { combine, graduationSize, outcomeOf, pooledSdUpper, type Comparison } from "../../src/workbench/stats.ts";
 import { requiredTasks } from "../../src/runner/stats/sizing.ts";
+import { hex, loopConfig } from "./helpers.ts";
 
 const dirs: string[] = [];
 afterAll(() => dirs.forEach((d) => rmSync(d, { recursive: true, force: true })));
@@ -17,32 +18,6 @@ const scratch = () => {
   dirs.push(d);
   return d;
 };
-const hex = (n: number, len = 64) => n.toString(16).padStart(len, "0");
-
-export function loopConfig(over: Partial<LoopConfig> = {}): LoopConfig {
-  const tasks = Array.from({ length: 12 }, (_, i) => "t" + (i + 1));
-  return {
-    schema: 1,
-    loop_id: "review-r1",
-    skill: { name: "review", repo: "garrytan/gstack", path: "review/SKILL.md", base_sha: hex(1, 40) },
-    models: [{ id: "claude-opus-5-5", host: "claude" }],
-    runner: { kind: "review-units", suite: "review-loop-dev", units: tasks, sources: ["garrytan/gstack-evals=/src/gstack-evals"], timeout_s: 1800, evals_sha: hex(2, 40) },
-    arms: ["candidate", "best", "none"],
-    dev_slice: { tasks, task_digests: tasks.map((_, i) => hex(100 + i)) },
-    heldout_slice: { tasks: 40, task_digests: Array.from({ length: 40 }, (_, i) => hex(500 + i)) },
-    grader: { kind: "native", id: "review-units-check" },
-    exposure: { kind: "opened", procedure_pattern: "PROCEDURE", min_rate: 0.5 },
-    trials_per_task: 1,
-    per_try_cap_usd: 100,
-    session_allowance_usd: 2,
-    smoke_session_usd: 1,
-    try_hours: 6,
-    ledger: { item: "loop-review-r1" },
-    decision: { min_effect: 0.3, sd_conservative: 0.3, keep: "per-model" },
-    approval: { words: "(paraphrase) a loop of up to 20 tries at up to $100", by: "Captain", source: "test" },
-    ...over,
-  };
-}
 
 const codes = (c: LoopConfig) => checkLoop(c).problems.map((p) => p.code);
 
@@ -114,6 +89,15 @@ describe("the first /review loop's template", () => {
     expect(problems).toEqual([]);
     expect(frozen!.try_worst_micros).toBe(100_000_000);
     expect(frozen!.mdd).toBeLessThan(0.25);
+  });
+});
+
+describe("the frozen lane list", () => {
+  test("it names 14 distinct lane folders that exist", () => {
+    const lanes = readFileSync(join(import.meta.dir, "../../scripts/frozen-lanes.txt"), "utf8").split("\n").filter((l) => l.trim() && !l.startsWith("#"));
+    expect(lanes).toHaveLength(14);
+    expect(new Set(lanes).size).toBe(14);
+    for (const lane of lanes) expect(existsSync(join(import.meta.dir, "../../lanes", lane))).toBe(true);
   });
 });
 

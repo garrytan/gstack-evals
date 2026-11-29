@@ -12,7 +12,7 @@ import type { ArmRequest, ArmRunner, ArmSession } from "../../src/workbench/arms
 import { appendLog, readLog } from "../../src/workbench/log.ts";
 import type { LoopConfig } from "../../src/workbench/loop.ts";
 import { closeLoop, graduate, loopPaths, openLoop, runTry, showLog, type LoopDeps } from "../../src/workbench/ops.ts";
-import { loopConfig } from "./loop.test.ts";
+import { loopConfig } from "./helpers.ts";
 
 const dirs: string[] = [];
 afterAll(() => dirs.forEach((d) => rmSync(d, { recursive: true, force: true })));

@@ -12,7 +12,7 @@ import { main as reviewUnits } from "../../src/trial/review/cli.ts";
 import { armKey, exposed, grade, l1Runner, readCachedArm, reviewFailure, reviewUnitsRunner, writeCachedArm, type ArmRequest, type ArmSession, type Exec } from "../../src/workbench/arms.ts";
 import type { LoopConfig } from "../../src/workbench/loop.ts";
 import { collect } from "../cli/helpers.ts";
-import { loopConfig } from "./loop.test.ts";
+import { loopConfig } from "./helpers.ts";
 
 const dirs: string[] = [];
 afterAll(() => dirs.forEach((d) => rmSync(d, { recursive: true, force: true })));
