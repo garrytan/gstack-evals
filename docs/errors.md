@@ -564,6 +564,7 @@ Each entry gives the meaning, the fix, and these facts:
 | [E_TRY_LIMIT](#e_try_limit) | 2 | U20 |
 | [E_TRY_SMOKE](#e_try_smoke) | 2 | U20 |
 | [E_TRY_INCOMPLETE](#e_try_incomplete) | 2 | U20 |
+| [E_TRY_PIN](#e_try_pin) | 2 | U20 |
 | [E_LOG_CHAIN](#e_log_chain) | 2 | U20 |
 | [E_ARCHIVE_PUT](#e_archive_put) | 2 | U20 |
 | [E_PANEL_ROUTE_FALLBACK](#e_panel_route_fallback) | 2 | U20 |
@@ -4424,7 +4425,7 @@ Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable
 
 The loop config has no usable exposure detector, so a try could not say whether the model opened the skill and ran its procedure (procedure gate, 2026-11-01).
 
-Fix: Name a detector, opened or transcript-regex, with a procedure_pattern, an open_pattern for transcript-regex, and a min_rate in (0, 1].
+Fix: Name a detector and a min_rate in (0, 1]: for a review-units loop, opened or transcript-regex with a procedure_pattern (and an open_pattern for transcript-regex); for an l1 loop, harness.
 
 Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
 
@@ -4515,6 +4516,14 @@ A try stopped before its result: a runner failed, a lease did not settle, or gra
 Fix: Read the message and the try's dir. Settle any open lease named in the row (gstack-evals ledger settle, or reconcile after it expires), fix the cause, and run a new try; the stopped try is never resumed into the same output. A retry is a new try and counts against the 20.
 
 Exit 2. Side effects: Partial: completed cells and their spend are kept; nothing is sent twice. Retry safe: no. Resumable: no. Owner: U20.
+
+### E_TRY_PIN
+
+The checkout compare would run the arms from is not the loop's evals_sha, or has tracked changes on top of it, so a fresh candidate would be compared against cached arms run on different code.
+
+Fix: Check out the loop's evals_sha with no tracked changes and run the try again, or open a new loop pinned to the commit you want to run.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
 
 ### E_LOG_CHAIN
 

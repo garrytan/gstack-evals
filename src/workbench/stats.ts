@@ -33,7 +33,11 @@ export interface ModelResult {
   outcome: Outcome;
 }
 
-const values = (sessions: ArmSession[], arm: ArmRole): TrialValue[] => sessions.filter((s) => s.arm === arm).map((s) => ({ task: s.task, trial: s.trial, value: s.value }));
+/** One arm's trials; with several models, each model's trials keep their own indices inside the task's cluster. */
+const values = (sessions: ArmSession[], arm: ArmRole): TrialValue[] => {
+  const models = [...new Set(sessions.map((s) => s.model))].sort();
+  return sessions.filter((s) => s.arm === arm).map((s) => ({ task: s.task, trial: models.indexOf(s.model) * 1_000_000 + s.trial, value: s.value }));
+};
 const mean = (xs: number[]) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null);
 
 /** Candidate against best on one set of sessions: task means paired by task, a task with no valid trial in either arm dropped and listed. */

@@ -183,17 +183,17 @@ export async function runTry(dir: string, a: TryArgs, deps: LoopDeps): Promise<n
   const hosts = [...new Set(c.models.map((m) => m.host))].map((host) => ({ host, models: c.models.filter((m) => m.host === host) }));
   const seq = s.rows.length + 1;
   const tryDir = join(paths.tries, seq + "-try" + s.next.n);
-  const steps = hosts.flatMap((g) => {
-    const arms = [...new Set(g.models.flatMap(toRun))];
-    const skillArms = arms.filter((r) => r !== "none");
-    return [
-      { label: "smoke-" + g.host, models: g.models, arms: skillArms, tasks: c.dev_slice.tasks.slice(0, 1), trials: 1 },
-      { label: "grid-" + g.host, models: g.models, arms, tasks: c.dev_slice.tasks, trials: c.trials_per_task },
-    ].filter((st) => st.arms.length);
-  });
+  const armsOf = (g: (typeof hosts)[number]) => [...new Set(g.models.flatMap(toRun))];
+  const steps = [
+    ...hosts.map((g) => ({ label: "smoke-" + g.host, models: g.models, arms: armsOf(g).filter((r) => r !== "none"), tasks: c.dev_slice.tasks.slice(0, 1), trials: 1 })),
+    ...hosts.map((g) => ({ label: "grid-" + g.host, models: g.models, arms: armsOf(g), tasks: c.dev_slice.tasks, trials: c.trials_per_task })),
+  ].filter((st) => st.arms.length);
   const worstOf = (st: (typeof steps)[number]) => st.arms.length * st.models.length * st.tasks.length * st.trials * allowance;
   const worst = steps.reduce((t, st) => t + worstOf(st), 0);
   if (worst > Math.round(c.per_try_cap_usd * 1_000_000)) return fail(deps, "E_LOOP_TRY_CAP", "this try's worst case " + usd(worst) + " passes the " + usd(Math.round(c.per_try_cap_usd * 1_000_000)) + " try cap");
+
+  const pinProblem = runner.preflight?.() ?? null;
+  if (pinProblem) return fail(deps, "E_TRY_PIN", pinProblem);
 
   if (a.dry_run) {
     deps.out("try " + s.next.n + (s.next.aa ? " (A/A: the current best against itself)" : "") + " on loop " + c.loop_id + ", candidate " + a.skill_sha + ", best " + s.best);
@@ -251,7 +251,12 @@ export async function runTry(dir: string, a: TryArgs, deps: LoopDeps): Promise<n
           return !own.length ? [r + " on " + m.id + " ran no session"] : own.filter((x) => x.failure !== null).map((x) => r + " on " + m.id + " " + x.task + ": " + x.failure);
         }));
         if (broken.length) throw new Stop("E_TRY_SMOKE", 2, "the real-model smoke failed, so the grid spends nothing: " + broken.join("; "));
-      } else fresh.push(...sessions);
+      } else {
+        const seen = new Set(sessions.map((x) => x.model + " " + x.arm + " " + x.task + " " + x.trial));
+        const missing = st.models.flatMap((m) => st.arms.flatMap((r) => st.tasks.flatMap((t) => Array.from({ length: st.trials }, (_, i) => m.id + " " + r + " " + t + " " + (i + 1))))).filter((k) => !seen.has(k));
+        if (missing.length) throw new Stop("E_TRY_INCOMPLETE", 2, st.label + " returned no session for " + missing.length + " cell(s), so its grid is incomplete: " + missing.slice(0, 3).join("; "));
+        fresh.push(...sessions);
+      }
     }
     stage = "grade";
     for (const m of c.models) {
@@ -272,9 +277,9 @@ export async function runTry(dir: string, a: TryArgs, deps: LoopDeps): Promise<n
       return { comparison, exposure, outcome, none_mean: armMean(sessions, "none"), failures: Object.fromEntries(roles.map((r) => [r, failureCounts(sessions, r)])) };
     };
     const models = c.models.map((m) => ({ model: m.id, trials: c.trials_per_task, best_reused: cached.has("best|" + m.id), none_reused: cached.has("none|" + m.id), ...summarize(all.filter((x) => x.model === m.id), m.id) }));
-    const joint = c.decision.keep === "joint" || s.next.aa ? summarize(all, "joint") : null;
+    const joint = c.decision.keep === "joint" ? summarize(all, "joint") : null;
     const outcome = s.next.aa ? "noise_floor" : c.decision.keep === "joint" ? (joint!.outcome as Outcome) : combine(models.map((x) => x.outcome as Outcome));
-    const noise = s.next.aa ? { ...Object.fromEntries(models.map((x) => [x.model, noiseOf(x.comparison)])), joint: noiseOf(joint!.comparison) } : undefined;
+    const noise = s.next.aa ? { ...Object.fromEntries(models.map((x) => [x.model, noiseOf(x.comparison)])), ...(joint ? { joint: noiseOf(joint.comparison) } : {}) } : undefined;
     stage = "archive";
     const archived = archiveRun(paths.archive, c.loop_id + "/" + seq, [...files, ...(existsSync(join(tryDir, "grade", "scores.jsonl")) ? [join(tryDir, "grade", "scores.jsonl")] : [])]);
     if (archived.missing.length) throw new Stop("E_ARCHIVE_PUT", 2, archived.missing.length + " raw output(s) the runner named are missing, so the try's outputs are not all kept: " + archived.missing.slice(0, 3).join(", "));
@@ -326,6 +331,7 @@ export function graduate(dir: string, tryN: number, outPath: string, deps: LoopD
   const samples = s.rows.filter((r) => r.kind === "result").flatMap((r) => (r.models as { comparison: Comparison }[]).map((m) => ({ n: m.comparison.n_tasks, sd: m.comparison.sd_diff })));
   const sd = pooledSdUpper(samples);
   if (!sd) return fail(deps, "E_LOOP_GRADUATE", "no try has two or more paired tasks, so there is no pooled SD to size from");
+  if (!(sd.upper > 0)) return fail(deps, "E_LOOP_GRADUATE", "every try's per-task differences were identical, so the pooled SD is 0 and sizing has no spread to size from; run another try, or size the counted run by hand from the frozen sd_conservative " + c.decision.sd_conservative);
   const size = graduationSize(s.frozen.min_effect, sd.upper, c.heldout_slice.tasks);
   if (!size.fits) return fail(deps, "E_LOOP_GRADUATE_MDD", "at the conservative pooled SD " + sd.upper.toFixed(3) + " (upper 95% end over " + sd.df + " df), the counted run needs " + size.needed + " held-out tasks and the " + c.heldout_slice.tasks + " held out detect " + size.mdd.toFixed(3) + ", more than the " + s.frozen.min_effect + " decision effect; add held-out tasks before graduating");
   const allowance = c.session_allowance_usd;

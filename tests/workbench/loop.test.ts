@@ -40,6 +40,10 @@ describe("compare open's checks", () => {
     expect(codes(loopConfig({ exposure: null }))).toEqual(["E_LOOP_NO_EXPOSURE"]);
     expect(codes(loopConfig({ exposure: { kind: "opened", procedure_pattern: "", min_rate: 0.5 } }))).toEqual(["E_LOOP_NO_EXPOSURE"]);
     expect(codes(loopConfig({ exposure: { kind: "transcript-regex", open_pattern: "(", procedure_pattern: "x", min_rate: 0.5 } }))).toEqual(["E_LOOP_NO_EXPOSURE"]);
+    expect(codes(loopConfig({ exposure: { kind: "harness", min_rate: 0.5 } }))).toEqual(["E_LOOP_NO_EXPOSURE"]);
+    const l1: LoopConfig["runner"] = { kind: "l1", task_set: "x", timeout_s: 3600, evals_sha: "2".repeat(40), prepare_argv: ["p"], table_config: "/t.json", arm_map: { candidate: "a", best: "b", none: "none" } };
+    expect(codes(loopConfig({ runner: l1 }))).toEqual(["E_LOOP_NO_EXPOSURE"]);
+    expect(codes(loopConfig({ runner: l1, exposure: { kind: "harness", min_rate: 0.5 } }))).toEqual([]);
   });
 
   test("dev and held-out slices that share a task digest are refused", () => {

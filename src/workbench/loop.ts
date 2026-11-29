@@ -59,7 +59,9 @@ export type GraderConfig =
 export type ExposureConfig =
   /** The adapter's own signal that the session opened the arm's skill, plus a procedure pattern its transcript must hold. */
   | { kind: "opened"; procedure_pattern: string; min_rate: number }
-  | { kind: "transcript-regex"; open_pattern: string; procedure_pattern: string; min_rate: number };
+  | { kind: "transcript-regex"; open_pattern: string; procedure_pattern: string; min_rate: number }
+  /** The harness's own structured signals, for a runner with no transcript (L1): the skill loaded and its procedure record is complete. */
+  | { kind: "harness"; min_rate: number };
 
 export interface LoopConfig {
   schema: 1;
@@ -135,9 +137,11 @@ export function checkLoop(c: LoopConfig): { problems: LoopProblem[]; frozen: Fro
   const unknown = arms.filter((a) => !(ARM_ROLES as readonly string[]).includes(a));
   if (unknown.length || new Set(arms).size !== arms.length || !arms.includes("candidate") || !arms.includes("best")) bad("E_LOOP_CONFIG", "arms names candidate, best and none, each once" + (unknown.length ? "; unknown: " + unknown.join(", ") : ""));
   if (!arms.includes("none")) bad("E_LOOP_NO_NONE_ARM", "the loop has no none arm; every head-to-head scores a no-gstack arm on the same model, tasks and harness (R44)");
-  if (!c.exposure || (c.exposure.kind !== "opened" && c.exposure.kind !== "transcript-regex") || !c.exposure.procedure_pattern || !(c.exposure.min_rate > 0 && c.exposure.min_rate <= 1) || (c.exposure.kind === "transcript-regex" && !c.exposure.open_pattern)) {
-    bad("E_LOOP_NO_EXPOSURE", "the loop has no exposure detector: name one (opened or transcript-regex) with a procedure_pattern and a min_rate in (0, 1], so a try reports whether the model used the skill and ran its procedure");
-  } else {
+  if (!c.exposure || (c.exposure.kind !== "opened" && c.exposure.kind !== "transcript-regex" && c.exposure.kind !== "harness") || (c.exposure.kind !== "harness" && !c.exposure.procedure_pattern) || !(c.exposure.min_rate > 0 && c.exposure.min_rate <= 1) || (c.exposure.kind === "transcript-regex" && !c.exposure.open_pattern)) {
+    bad("E_LOOP_NO_EXPOSURE", "the loop has no exposure detector: name one (opened or transcript-regex with a procedure_pattern, or harness) and a min_rate in (0, 1], so a try reports whether the model used the skill and ran its procedure");
+  } else if ((c.exposure.kind === "harness") !== (c.runner?.kind === "l1")) {
+    bad("E_LOOP_NO_EXPOSURE", c.exposure.kind === "harness" ? "the harness detector reads the L1 runner's own open and procedure signals; a review-units loop names opened or transcript-regex" : "the L1 runner keeps no transcript for a procedure_pattern to match; an l1 loop names the harness detector");
+  } else if (c.exposure.kind !== "harness") {
     for (const p of [c.exposure.procedure_pattern, c.exposure.kind === "transcript-regex" ? c.exposure.open_pattern : ""].filter(Boolean)) {
       try {
         new RegExp(p);

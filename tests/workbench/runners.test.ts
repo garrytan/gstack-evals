@@ -60,6 +60,66 @@ describe("the review-units runner", () => {
     await expect(reviewUnitsRunner(c as never, { root: "/repo", exec: async () => 2 }).run(request(scratch(), c))).rejects.toThrow(/exited 2 with no session journaled/);
   });
 
+  test("a review-units run that exits nonzero after journaling some sessions is an error, so a stopped grid never becomes a result", async () => {
+    const c = loopConfig();
+    const exec: Exec = async (argv) => {
+      const out = argv[argv.indexOf("--out") + 1]!;
+      mkdirSync(out, { recursive: true });
+      writeFileSync(join(out, "cells.ndjson"), JSON.stringify({ cell: { model: "claude-opus-5-5", arm: "candidate", unit: "t1", pass: 1 }, record: { opened: true, check: true, termination: { kind: "completed" } } }) + "\n");
+      return 10;
+    };
+    await expect(reviewUnitsRunner(c as never, { root: "/repo", exec }).run(request(scratch(), c))).rejects.toThrow(/exited 10 after journaling 1 session/);
+  });
+
+  test("transcripts are found under each unit's task directory from units.json, not under the suite unit id", async () => {
+    const c = loopConfig();
+    const exec: Exec = async (argv) => {
+      const out = argv[argv.indexOf("--out") + 1]!;
+      mkdirSync(join(out, "runs", "claude-opus-5-5", "candidate", "gstack-3593-abcdef01", "p1", "host"), { recursive: true });
+      writeFileSync(join(out, "runs", "claude-opus-5-5", "candidate", "gstack-3593-abcdef01", "p1", "host", "transcript.ndjson"), "PROCEDURE\n");
+      writeFileSync(join(out, "units.json"), JSON.stringify({ units: [{ id: "garrytan/gstack#3593", task: "gstack-3593-abcdef01" }] }));
+      writeFileSync(join(out, "cells.ndjson"), JSON.stringify({ cell: { model: "claude-opus-5-5", arm: "candidate", unit: "garrytan/gstack#3593", pass: 1 }, record: { opened: true, check: true, termination: { kind: "completed" } } }) + "\n");
+      return 0;
+    };
+    const [one] = await reviewUnitsRunner(c as never, { root: "/repo", exec }).run(request(scratch(), c));
+    expect(one!.task).toBe("garrytan/gstack#3593");
+    expect(one!.transcript).toEndWith(join("gstack-3593-abcdef01", "p1", "host", "transcript.ndjson"));
+    expect(one!.files).toContain(one!.transcript!);
+  });
+
+  test("each Codex invocation gets an arms file with only the arms it runs, and the cache key follows the file's content", async () => {
+    const dir = scratch();
+    const file = join(dir, "codex-arms.json");
+    const spec = { effort: "high", hook_trust: true, settings: {}, gstack_config: {}, switches: [], install: null, told_prefix: null };
+    writeFileSync(file, JSON.stringify({ schema_version: 1, bin: null, arms: { candidate: spec, best: spec, none: { ...spec, hook_trust: false } } }));
+    const base = loopConfig({ models: [{ id: "gpt-6.2-sol", host: "codex" }] });
+    const c = { ...base, runner: { ...base.runner, codex_arms: file } } as LoopConfig;
+    const seen: string[] = [];
+    const exec: Exec = async (argv) => {
+      seen.push(readFileSync(argv[argv.indexOf("--codex-arms") + 1]!, "utf8"));
+      const out = argv[argv.indexOf("--out") + 1]!;
+      mkdirSync(out, { recursive: true });
+      writeFileSync(join(out, "cells.ndjson"), "");
+      return 0;
+    };
+    const r = reviewUnitsRunner(c as never, { root: "/repo", exec });
+    await r.run({ ...request(join(dir, "smoke"), c), arms: [{ role: "candidate", sha: SHA(0xa) }, { role: "best", sha: SHA(1) }] });
+    await r.run(request(join(dir, "grid"), c));
+    expect(seen.map((t) => Object.keys(JSON.parse(t).arms).sort())).toEqual([["best", "candidate"], ["best", "candidate", "none"]]);
+    const m = c.models[0]!;
+    const before = armKey(r, m, { role: "none", sha: null }, "slice", 1).sha256;
+    writeFileSync(file, JSON.stringify({ schema_version: 1, bin: "/usr/bin/codex", arms: { candidate: spec, best: spec, none: spec } }));
+    expect(armKey(r, m, { role: "none", sha: null }, "slice", 1).sha256).not.toBe(before);
+  });
+
+  test("the runner's preflight refuses a checkout off evals_sha or with tracked changes", () => {
+    const c = loopConfig();
+    const at = (head: string | null, dirty: boolean) => reviewUnitsRunner(c as never, { root: "/repo", checkout: () => ({ head, dirty }) }).preflight!();
+    expect(at(c.runner.evals_sha, false)).toBeNull();
+    expect(at(SHA(9), false)).toMatch(/not the loop's evals_sha/);
+    expect(at(c.runner.evals_sha, true)).toMatch(/tracked changes/);
+  });
+
   test("terminations map to failure classes, and a provider filter is a safety stop", () => {
     const f = (termination: object, provider_stop?: object) => reviewFailure({ termination, provider_stop } as never);
     expect(f({ kind: "completed" })).toBeNull();
@@ -81,7 +141,7 @@ describe("the L1 runner", () => {
     const seen: { argv: string[]; env: Record<string, string | undefined> }[] = [];
     const exec: Exec = async (argv, o) => {
       seen.push({ argv, env: o.env });
-      if (argv.some((a) => a.endsWith("table.ts"))) writeFileSync(argv.at(-1)!, ["after-t", "before-t", "none"].map((arm, i) => JSON.stringify({ model: "claude-opus-5-5", arm, task: "t1", outcome: i === 2 ? "contaminated" : "graded", pass: i === 0, load_investigate: i < 2 })).join("\n") + "\n");
+      if (argv.some((a) => a.endsWith("table.ts"))) writeFileSync(argv.at(-1)!, ["after-t", "before-t", "none"].map((arm, i) => JSON.stringify({ model: "claude-opus-5-5", arm, task: "t1", outcome: i === 2 ? "contaminated" : "graded", pass: i === 0, load_investigate: i < 2, complete: i === 0 })).join("\n") + "\n");
       return 0;
     };
     const r = l1Runner(c as never, { root: "/repo", exec, env: { UBI_OWNER: "GEVA-613" } });
@@ -91,7 +151,7 @@ describe("the L1 runner", () => {
     expect(seen[0]!.env).toMatchObject({ LEDGER: join(dir, "l1-ledger.jsonl"), ITEM: "loop-review-r1", UBI_OWNER: "GEVA-613" });
     expect(JSON.parse(readFileSync(seen[0]!.env.WORKBENCH_REQUEST!, "utf8")).arms).toEqual([{ role: "candidate", arm: "after-t", ref: "garrytan/gstack@" + SHA(0xa) }, { role: "best", arm: "before-t", ref: "garrytan/gstack@" + SHA(1) }, { role: "none", arm: "none", ref: null }]);
     expect(JSON.parse(readFileSync(join(dir, "l1-ledger.jsonl"), "utf8").split("\n")[0]!)).toMatchObject({ kind: "approval", usd_micros: 24_000_000, lease_id: lease.lease_id });
-    expect(sessions.map((s) => [s.arm, s.value, s.failure, s.opened])).toEqual([["candidate", 1, null, true], ["best", 0, null, true], ["none", null, "contaminated", false]]);
+    expect(sessions.map((s) => [s.arm, s.value, s.failure, s.opened, s.procedure])).toEqual([["candidate", 1, null, true, true], ["best", 0, null, true, false], ["none", null, "contaminated", false, false]]);
     expect(r.route(dir)).toEqual({ kind: "l1-ledger", ledger: join(dir, "l1-ledger.jsonl") });
   });
 
@@ -118,8 +178,8 @@ describe("the arm cache, grader and exposure", () => {
   test("a command grader scores sessions from its scores.jsonl, and a session with no outcome stays unscored", async () => {
     const dir = scratch();
     const sessions: ArmSession[] = [
-      { model: "m", arm: "candidate", task: "t1", trial: 1, value: null, failure: null, opened: true, transcript: null, files: [] },
-      { model: "m", arm: "best", task: "t1", trial: 1, value: null, failure: "upstream", opened: true, transcript: null, files: [] },
+      { model: "m", arm: "candidate", task: "t1", trial: 1, value: null, failure: null, opened: true, procedure: null, transcript: null, files: [] },
+      { model: "m", arm: "best", task: "t1", trial: 1, value: null, failure: "upstream", opened: true, procedure: null, transcript: null, files: [] },
     ];
     const exec: Exec = async (argv) => {
       writeFileSync(argv.at(-1)!, [{ model: "m", arm: "candidate", task: "t1", trial: 1, value: 0.75 }, { model: "m", arm: "best", task: "t1", trial: 1, value: 1 }].map((x) => JSON.stringify(x)).join("\n") + "\n");
@@ -134,11 +194,14 @@ describe("the arm cache, grader and exposure", () => {
     const dir = scratch();
     const t = join(dir, "t.txt");
     writeFileSync(t, "loaded review/SKILL.md\n## Specialists dispatched");
-    const s = (opened: boolean | null, transcript: string | null): ArmSession => ({ model: "m", arm: "candidate", task: "t", trial: 1, value: 1, failure: null, opened, transcript, files: [] });
+    const s = (opened: boolean | null, transcript: string | null, procedure: boolean | null = null): ArmSession => ({ model: "m", arm: "candidate", task: "t", trial: 1, value: 1, failure: null, opened, procedure, transcript, files: [] });
     expect(exposed({ kind: "opened", procedure_pattern: "Specialists dispatched", min_rate: 0.5 }, s(true, t))).toBe(true);
     expect(exposed({ kind: "opened", procedure_pattern: "Specialists dispatched", min_rate: 0.5 }, s(false, t))).toBe(false);
     expect(exposed({ kind: "opened", procedure_pattern: "Specialists dispatched", min_rate: 0.5 }, s(true, null))).toBe(false);
     expect(exposed({ kind: "transcript-regex", open_pattern: "review/SKILL\\.md", procedure_pattern: "Specialists", min_rate: 0.5 }, s(null, t))).toBe(true);
+    expect(exposed({ kind: "harness", min_rate: 0.5 }, s(true, null, true))).toBe(true);
+    expect(exposed({ kind: "harness", min_rate: 0.5 }, s(true, null, false))).toBe(false);
+    expect(exposed({ kind: "harness", min_rate: 0.5 }, s(null, null, true))).toBe(false);
   });
 });
 

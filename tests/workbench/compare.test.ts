@@ -5,7 +5,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { recordApproval } from "../../src/runner/ledger/ledger.ts";
 import { compareCli } from "../../src/runner/compare.ts";
 import type { ArmRequest, ArmRunner, ArmSession } from "../../src/workbench/arms.ts";
@@ -30,17 +30,27 @@ interface Fake {
   cost?: number;
   failGrid?: boolean;
   failSmoke?: boolean;
+  /** Each run's step label, in order. */
+  labels?: string[];
+  /** Only the smoke on this host fails. */
+  failSmokeHost?: string;
+  /** The grid returns one session fewer than it ran. */
+  dropGrid?: boolean;
+  /** What the runner's preflight reports. */
+  pin?: string;
 }
 
 function fakeRunner(fake: Fake): ArmRunner {
   return {
     kind: "fake",
     pins: (m) => ({ fixture_tree: "fixture", verifier: "v1", image_digest: null, recipe: "r1", host_version: m.host, adapter_sha256: "a1", isolation: "none", timeout_s: 60, env_values: null, policy: null }),
+    preflight: () => fake.pin ?? null,
     route: (dir) => ({ kind: "l1-ledger", ledger: join(dir, "l1.jsonl") }),
     plan: (req) => [["fake-run", req.dir, ...req.arms.map((a) => a.role)]],
     async run(req: ArmRequest) {
       const stage = req.tasks.length === 1 ? "smoke" : "grid";
       fake.calls.push({ stage, arms: req.arms.map((a) => a.role).sort(), tasks: req.tasks.length });
+      fake.labels?.push(basename(req.dir));
       mkdirSync(req.dir, { recursive: true });
       const rows: object[] = [{ kind: "approval", id: "approval", usd_micros: req.lease.reserved_micros }];
       const sessions: ArmSession[] = [];
@@ -50,10 +60,11 @@ function fakeRunner(fake: Fake): ArmRunner {
         const transcript = join(req.dir, id.replaceAll("/", "_") + ".txt");
         writeFileSync(transcript, a.role === "none" ? "plain run" : "opened the skill; PROCEDURE ran");
         const value = a.sha === GOOD ? (i < 11 ? 1 : 0) : a.sha === BAD ? 0 : bit(a.role + task + trial);
-        sessions.push({ model: m.id, arm: a.role, task, trial, value, failure: stage === "smoke" && fake.failSmoke ? "upstream" : null, opened: a.role !== "none" && a.sha !== HIDDEN, transcript, files: [transcript] });
+        sessions.push({ model: m.id, arm: a.role, task, trial, value, failure: stage === "smoke" && (fake.failSmoke || fake.failSmokeHost === m.host) ? "upstream" : null, opened: a.role !== "none" && a.sha !== HIDDEN, procedure: null, transcript, files: [transcript] });
       }
       writeFileSync(join(req.dir, "l1.jsonl"), rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
       if (stage === "grid" && fake.failGrid) throw new Error("the runner host went away");
+      if (stage === "grid" && fake.dropGrid) sessions.pop();
       return sessions;
     },
   };
@@ -132,7 +143,7 @@ describe("try 0, the A/A", () => {
     expect(s.fake.calls).toEqual([{ stage: "smoke", arms: ["best", "candidate"], tasks: 1 }, { stage: "grid", arms: ["best", "candidate", "none"], tasks: 12 }]);
     const result = s.rows().at(-1)!;
     expect(result).toMatchObject({ kind: "result", try: 0, aa: true, outcome: "noise_floor", keeps: 0, dev_looks: 1, paid_micros: 38 * 100_000 });
-    expect(Object.keys(result.noise as object).sort()).toEqual(["claude-opus-5-5", "joint"]);
+    expect(Object.keys(result.noise as object).sort()).toEqual(["claude-opus-5-5"]);
     expect((result.noise as Record<string, number>)["claude-opus-5-5"]).toBeGreaterThan(0);
     expect((result.leases as { spent_micros: number }[]).map((l) => l.spent_micros)).toEqual([200_000, 3_600_000]);
     expect(readdirSync(join(s.record, "items", "loop-review-r1")).filter((f) => f.startsWith("close"))).toHaveLength(2);
@@ -189,6 +200,48 @@ describe("candidate tries", () => {
     expect(s.rows().at(-1)).toMatchObject({ kind: "incomplete", code: "E_TRY_SMOKE", grid_ran: false, paid_micros: 100_000 });
   });
 
+  test("every host's smoke runs before any grid, so a later host's failed smoke spends nothing on an earlier host's grid", async () => {
+    const models: LoopConfig["models"] = [{ id: "claude-opus-5-5", host: "claude" }, { id: "gpt-6.2-sol", host: "codex" }];
+    const s = await opened({ config: { models, session_allowance_usd: 1, smoke_session_usd: 0.5, runner: { ...loopConfig().runner, codex_arms: "/codex-arms.json" } as LoopConfig["runner"] }, fake: { calls: [], labels: [] } });
+    expect(await runTry(s.loop, { skill_sha: BASE, plan: "how noisy is one try|sets the noise floor|keep if delta > noise" }, s.deps)).toBe(0);
+    expect(s.fake.labels).toEqual(["smoke-claude", "smoke-codex", "grid-claude", "grid-codex"]);
+    s.fake.labels!.length = 0;
+    s.fake.failSmokeHost = "codex";
+    expect(await runTry(s.loop, { skill_sha: GOOD, plan: PLAN }, s.deps)).toBe(2);
+    expect(s.fake.labels).toEqual(["smoke-claude", "smoke-codex"]);
+    expect(s.rows().at(-1)).toMatchObject({ kind: "incomplete", code: "E_TRY_SMOKE", grid_ran: false });
+  });
+
+  test("try 0 on two models of one host keeps each model's trials apart and needs no joint summary under a per-model keep", async () => {
+    const models: LoopConfig["models"] = [{ id: "claude-opus-5-5", host: "claude" }, { id: "claude-fable-5-2", host: "claude" }];
+    const s = await opened({ config: { models, session_allowance_usd: 1, smoke_session_usd: 0.5 } });
+    expect(await runTry(s.loop, { skill_sha: BASE, plan: "how noisy is one try|sets the noise floor|keep if delta > noise" }, s.deps)).toBe(0);
+    const row = s.rows().at(-1)!;
+    expect(row).toMatchObject({ kind: "result", outcome: "noise_floor" });
+    expect(Object.keys(row.noise as object).sort()).toEqual(["claude-fable-5-2", "claude-opus-5-5"]);
+    const j = await opened({ config: { models, session_allowance_usd: 1, smoke_session_usd: 0.5, decision: { min_effect: 0.3, sd_conservative: 0.3, keep: "joint" } } });
+    expect(await runTry(j.loop, { skill_sha: BASE, plan: "how noisy is one try|sets the noise floor|keep if delta > noise" }, j.deps)).toBe(0);
+    expect(j.rows().at(-1)!.noise).toHaveProperty("joint");
+  });
+
+  test("a grid that returns fewer sessions than it ran is incomplete, never a result on the subset", async () => {
+    const s = await afterTryZero();
+    s.fake.dropGrid = true;
+    expect(await runTry(s.loop, { skill_sha: GOOD, plan: PLAN }, s.deps)).toBe(2);
+    expect(s.err.at(-1)).toStartWith("E_TRY_INCOMPLETE");
+    expect(s.rows().at(-1)).toMatchObject({ kind: "incomplete", code: "E_TRY_INCOMPLETE", stage: "grid-claude", grid_ran: true });
+  });
+
+  test("a checkout off the loop's evals_sha is refused before the try records or spends anything", async () => {
+    const s = await afterTryZero();
+    s.fake.pin = "the checkout is at another commit";
+    const before = s.rows().length;
+    expect(await runTry(s.loop, { skill_sha: GOOD, plan: PLAN }, s.deps)).toBe(2);
+    expect(s.err.at(-1)).toStartWith("E_TRY_PIN");
+    expect(s.rows()).toHaveLength(before);
+    expect(s.fake.calls).toEqual([]);
+  });
+
   test("a try the item cannot hold is a cap stop: exit 10 and an incomplete row, never retried", async () => {
     const s = await afterTryZero({ cap: 80, fake: { calls: [], cost: 1_500_000 } });
     expect(await runTry(s.loop, { skill_sha: GOOD, plan: PLAN }, s.deps)).toBe(10);
@@ -222,6 +275,18 @@ describe("graduate, close and the log", () => {
     for (const h of ["## Decision", "## Sizing", "## Pilots", "## Judge check", "## Interim look"]) expect(text).toContain(h);
     expect(text).toContain("looked at its dev slice in 3 tries");
     expect(s.rows().at(-1)).toMatchObject({ kind: "graduate", try: 1 });
+  });
+
+  test("graduate refuses, with its code, when every try's differences had zero spread", async () => {
+    const s = await opened();
+    const p = loopPaths(s.loop);
+    const flat = { n_tasks: 12, dropped: [], mean_best: 0.5, mean_candidate: 0.5, delta: 0, ci95: [0, 0], sd_diff: 0 };
+    appendLog(p.log, p.archive, "plan", { try: 0, aa: true, skill_sha: BASE });
+    appendLog(p.log, p.archive, "result", { try: 0, aa: true, skill_sha: BASE, models: [{ model: "claude-opus-5-5", comparison: flat }], noise: { "claude-opus-5-5": 0 }, outcome: "noise_floor", grid_ran: true });
+    appendLog(p.log, p.archive, "plan", { try: 1, aa: false, skill_sha: GOOD });
+    appendLog(p.log, p.archive, "result", { try: 1, aa: false, skill_sha: GOOD, models: [{ model: "claude-opus-5-5", comparison: { ...flat, mean_candidate: 0.9, delta: 0.4, ci95: [0.4, 0.4] } }], outcome: "keep", grid_ran: true });
+    expect(graduate(s.loop, 1, join(s.dir, "d.md"), s.deps)).toBe(2);
+    expect(s.err.at(-1)).toMatch(/^E_LOOP_GRADUATE .*pooled SD is 0/);
   });
 
   test("graduate refuses when the held-out slice cannot detect the decision effect", async () => {

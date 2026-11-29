@@ -9,7 +9,7 @@
 // slice, trials, model and the harness pins), so a try reruns them only when a pin changes or a keep moves the best.
 // Grading stays out of that key: the grader's judgeKey is recorded beside each result, and a new grader regrades
 // cached sessions without rerunning them.
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -32,6 +32,8 @@ export interface ArmSession {
   failure: FailureClass | null;
   /** The adapter's signal that the session opened the arm's skill; null where the harness records none. */
   opened: boolean | null;
+  /** The harness's structured signal that the skill's procedure ran; null where the harness records none. */
+  procedure: boolean | null;
   transcript: string | null;
   /** Raw outputs to archive. */
   files: string[];
@@ -56,6 +58,8 @@ export interface ArmRunner {
   kind: string;
   /** The session-key parts the harness pins, for one model. */
   pins(model: LoopConfig["models"][number]): Omit<SessionKeyInput, "arm_tree" | "task" | "sidecar_entry" | "model">;
+  /** Why the harness cannot run the pinned inputs, or null: compare checks it before a try records or spends anything. */
+  preflight?(): string | null;
   /** Where this run's spend is metered; the lease for the run is admitted on this route. */
   route(dir: string): MeterRoute;
   /** The command lines run() would run, for --dry-run. */
@@ -86,6 +90,28 @@ export const execLogged: Exec = (argv, o) =>
 
 const armRef = (c: LoopConfig, sha40: string) => c.skill.repo + "@" + sha40;
 
+/** A file's sha256, so a cache key moves when the file's content does; a missing file keys as missing. */
+const fileSha = (path: string) => (existsSync(path) ? sha(readFileSync(path)) : "missing:" + path);
+
+export type Checkout = (root: string) => { head: string | null; dirty: boolean };
+
+/** The checkout's HEAD and whether a tracked file differs from it. */
+export const gitCheckout: Checkout = (root) => {
+  const head = spawnSync("git", ["-C", root, "rev-parse", "HEAD"], { encoding: "utf8" });
+  const status = spawnSync("git", ["-C", root, "status", "--porcelain", "--untracked-files=no"], { encoding: "utf8" });
+  return { head: head.status === 0 ? head.stdout.trim() : null, dirty: status.status !== 0 || status.stdout.trim() !== "" };
+};
+
+/** The arms run the code in this checkout, so it must be the evals_sha the cache keys name, with no tracked change. */
+const checkoutProblem = (root: string, evalsSha: string, checkout: Checkout): string | null => {
+  const c = checkout(root);
+  if (c.head !== evalsSha) return "the checkout at " + root + " is at " + (c.head ?? "no readable HEAD") + ", not the loop's evals_sha " + evalsSha + "; the cached arms are keyed to that commit";
+  return c.dirty ? "the checkout at " + root + " has tracked changes on top of evals_sha " + evalsSha + "; the cached arms are keyed to that commit alone" : null;
+};
+
+/** review-units arm names: none for the no-gstack arm, else the role. */
+const armName = (a: { role: ArmRole; sha: string | null }) => (a.sha === null ? "none" : a.role);
+
 /** Classifies a review-units session's termination; completed and turn-cap sessions keep their outcome. */
 export function reviewFailure(r: Pick<TrialRecord, "termination" | "provider_stop">): FailureClass | null {
   const t = r.termination;
@@ -106,17 +132,18 @@ export function reviewFailure(r: Pick<TrialRecord, "termination" | "provider_sto
   }
 }
 
-export function reviewUnitsRunner(c: LoopConfig & { runner: ReviewUnitsRunnerConfig }, o: { root: string; exec?: Exec; env?: Record<string, string | undefined> }): ArmRunner {
+export function reviewUnitsRunner(c: LoopConfig & { runner: ReviewUnitsRunnerConfig }, o: { root: string; exec?: Exec; env?: Record<string, string | undefined>; checkout?: Checkout }): ArmRunner {
   const r = c.runner;
   const exec = o.exec ?? execLogged;
+  const codexFile = (req: ArmRequest, host: string) => join(req.dir, "codex-arms-" + host + ".json");
   const groups = (models: LoopConfig["models"]) => [...new Set(models.map((m) => m.host))].map((host) => ({ host, models: models.filter((m) => m.host === host) }));
   const argvFor = (req: ArmRequest, host: string, models: string[]) => [
     "bun", join(o.root, "bin", "gstack-evals"), "review-units",
     "--host", host,
-    ...(host === "codex" && r.codex_arms ? ["--codex-arms", r.codex_arms] : []),
+    ...(host === "codex" && r.codex_arms ? ["--codex-arms", codexFile(req, host)] : []),
     "--suite", r.suite,
     "--units", ...req.tasks,
-    "--arms", ...req.arms.map((a) => (a.sha === null ? "none" : a.role + "=" + armRef(c, a.sha))),
+    "--arms", ...req.arms.map((a) => (a.sha === null ? "none" : armName(a) + "=" + armRef(c, a.sha))),
     "--models", ...models,
     "--source", ...r.sources,
     "--passes", String(req.trials),
@@ -129,22 +156,32 @@ export function reviewUnitsRunner(c: LoopConfig & { runner: ReviewUnitsRunnerCon
   ];
   return {
     kind: "review-units",
-    pins: (m) => ({ fixture_tree: { suite: r.suite, units: r.units }, verifier: r.evals_sha, image_digest: null, recipe: r.evals_sha, host_version: m.host === "codex" ? { host: m.host, codex_arms: r.codex_arms ?? null } : m.host, adapter_sha256: r.evals_sha, isolation: "docker", timeout_s: r.timeout_s, env_values: null, policy: null }),
+    pins: (m) => ({ fixture_tree: { suite: r.suite, units: r.units }, verifier: r.evals_sha, image_digest: null, recipe: r.evals_sha, host_version: m.host === "codex" ? { host: m.host, codex_arms_sha256: r.codex_arms ? fileSha(r.codex_arms) : null } : m.host, adapter_sha256: r.evals_sha, isolation: "docker", timeout_s: r.timeout_s, env_values: null, policy: null }),
+    preflight: () => checkoutProblem(o.root, r.evals_sha, o.checkout ?? gitCheckout),
     route: () => ({ kind: "proxy" }),
     plan: (req) => groups(req.models).map((g) => argvFor(req, g.host, g.models.map((m) => m.id))),
     async run(req) {
       const sessions: ArmSession[] = [];
       for (const g of groups(req.models)) {
         const out = join(req.dir, "review-units-" + g.host);
-        const code = await exec(argvFor(req, g.host, g.models.map((m) => m.id)), { cwd: o.root, env: o.env ?? process.env, log: join(req.dir, "review-units-" + g.host + ".log") });
+        const log = join(req.dir, "review-units-" + g.host + ".log");
+        if (g.host === "codex" && r.codex_arms) {
+          const file = JSON.parse(readFileSync(r.codex_arms, "utf8")) as { arms?: Record<string, unknown> };
+          mkdirSync(req.dir, { recursive: true });
+          writeFileSync(codexFile(req, g.host), JSON.stringify({ ...file, arms: Object.fromEntries(req.arms.map((a) => [armName(a), file.arms?.[armName(a)]])) }, null, 2) + "\n");
+        }
+        const code = await exec(argvFor(req, g.host, g.models.map((m) => m.id)), { cwd: o.root, env: o.env ?? process.env, log });
         const journal = readReviewJournal(out);
-        if (code !== 0 && journal.size === 0) throw new Error("review-units exited " + code + " with no session journaled; see " + join(req.dir, "review-units-" + g.host + ".log"));
+        if (code !== 0) throw new Error("review-units exited " + code + (journal.size ? " after journaling " + journal.size + " session(s); a stopped grid is incomplete, and its outputs stay in " + out : " with no session journaled") + "; see " + log);
+        const unitsFile = join(out, "units.json");
+        const taskDir = new Map(existsSync(unitsFile) ? (JSON.parse(readFileSync(unitsFile, "utf8")) as { units: { id: string; task: string }[] }).units.map((u) => [u.id, u.task]) : []);
         for (const e of journal.values()) {
           const role = e.cell.arm as ArmRole;
           const failure = reviewFailure(e.record);
-          const dir = sessionDir(out, e.cell.model, e.cell.arm, e.cell.unit, e.cell.pass);
-          const transcript = join(dir, "host", "transcript.ndjson");
-          sessions.push({ model: e.cell.model, arm: role, task: e.cell.unit, trial: e.cell.pass, value: failure === null || failure === "arm_failure" ? (e.record.check === null ? null : e.record.check ? 1 : 0) : null, failure, opened: e.record.opened, transcript: existsSync(transcript) ? transcript : null, files: [join(out, "cells.ndjson"), ...(existsSync(transcript) ? [transcript] : [])] });
+          const task = taskDir.get(e.cell.unit);
+          const transcript = task === undefined ? null : join(sessionDir(out, e.cell.model, e.cell.arm, task, e.cell.pass), "host", "transcript.ndjson");
+          const kept = transcript !== null && existsSync(transcript) ? transcript : null;
+          sessions.push({ model: e.cell.model, arm: role, task: e.cell.unit, trial: e.cell.pass, value: failure === null || failure === "arm_failure" ? (e.record.check === null ? null : e.record.check ? 1 : 0) : null, failure, opened: e.record.opened, procedure: null, transcript: kept, files: [join(out, "cells.ndjson"), ...(existsSync(unitsFile) ? [unitsFile] : []), ...(kept ? [kept] : [])] });
         }
       }
       return sessions;
@@ -157,7 +194,7 @@ export function reviewUnitsRunner(c: LoopConfig & { runner: ReviewUnitsRunnerCon
  * fresh VM against this run's own L1 ledger file (its approval row is the lease's amount), and table.ts writes the
  * session table the sessions are read from.
  */
-export function l1Runner(c: LoopConfig & { runner: L1RunnerConfig }, o: { root: string; exec?: Exec; env?: Record<string, string | undefined> }): ArmRunner {
+export function l1Runner(c: LoopConfig & { runner: L1RunnerConfig }, o: { root: string; exec?: Exec; env?: Record<string, string | undefined>; checkout?: Checkout }): ArmRunner {
   const r = c.runner;
   const exec = o.exec ?? execLogged;
   const ledgerOf = (dir: string) => join(dir, "l1-ledger.jsonl");
@@ -171,7 +208,8 @@ export function l1Runner(c: LoopConfig & { runner: L1RunnerConfig }, o: { root: 
   };
   return {
     kind: "l1",
-    pins: (m) => ({ fixture_tree: r.task_set, verifier: r.evals_sha, image_digest: null, recipe: r.evals_sha, host_version: m.host, adapter_sha256: r.evals_sha, isolation: "ubicloud-vm", timeout_s: r.timeout_s, env_values: null, policy: null }),
+    pins: (m) => ({ fixture_tree: r.task_set, verifier: r.evals_sha, image_digest: null, recipe: { evals_sha: r.evals_sha, prepare_argv: r.prepare_argv, table_config_sha256: fileSha(r.table_config) }, host_version: m.host, adapter_sha256: r.evals_sha, isolation: "ubicloud-vm", timeout_s: r.timeout_s, env_values: null, policy: null }),
+    preflight: () => checkoutProblem(o.root, r.evals_sha, o.checkout ?? gitCheckout),
     route: (dir) => ({ kind: "l1-ledger", ledger: ledgerOf(dir) }),
     plan: steps,
     async run(req) {
@@ -192,7 +230,7 @@ export function l1Runner(c: LoopConfig & { runner: L1RunnerConfig }, o: { root: 
         const k = row.model + "|" + row.arm + "|" + row.task;
         counts.set(k, (counts.get(k) ?? 0) + 1);
         const failure: FailureClass | null = row.outcome === "graded" ? null : row.outcome === "cap_stop" ? "cap_stop" : row.outcome === "contaminated" ? "contaminated" : "upstream";
-        return { model: row.model, arm: roleOf.get(row.arm) ?? ("unknown:" + row.arm as ArmRole), task: row.task, trial: counts.get(k)!, value: failure === null ? (row.pass ? 1 : 0) : null, failure, opened: row.load_investigate, transcript: null, files: [join(req.dir, "sessions.jsonl"), ledger] };
+        return { model: row.model, arm: roleOf.get(row.arm) ?? ("unknown:" + row.arm as ArmRole), task: row.task, trial: counts.get(k)!, value: failure === null ? (row.pass ? 1 : 0) : null, failure, opened: row.load_investigate, procedure: row.complete, transcript: null, files: [join(req.dir, "sessions.jsonl"), ledger] };
       });
     },
   };
@@ -246,8 +284,12 @@ export async function grade(g: GraderConfig, sessions: ArmSession[], dir: string
   return sessions.map((s) => ({ ...s, value: s.failure === null || s.failure === "arm_failure" ? (scores.get(canonical([s.model, s.arm, s.task, s.trial])) ?? null) : null }));
 }
 
-/** Whether a session used the skill: it opened it (by the adapter's signal or the open pattern) and its transcript shows the procedure ran. */
+/**
+ * Whether a session used the skill: it opened it (by the adapter's signal or the open pattern) and its transcript shows the
+ * procedure ran, or, for a harness with no transcript (L1), the harness's own open and procedure signals are both true.
+ */
 export function exposed(e: ExposureConfig, s: ArmSession): boolean {
+  if (e.kind === "harness") return s.opened === true && s.procedure === true;
   const text = s.transcript && existsSync(s.transcript) ? readFileSync(s.transcript, "utf8") : "";
   const opened = e.kind === "opened" ? s.opened === true : new RegExp(e.open_pattern).test(text);
   return opened && new RegExp(e.procedure_pattern).test(text);
