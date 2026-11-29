@@ -156,8 +156,8 @@ async function get(pointer: ReturnType<typeof parsePointer>, dir: string, exec: 
     if (!exec.length) io.out("archive get: " + pointer.files.length + " files into " + target);
     return typeof result === "number" ? result : 0;
   } catch (e) {
-    if (cancel.signal.aborted) {
-      io.err("E_ARCHIVE_FETCH archive get: cancelled by a signal; nothing restored was kept");
+    if (cancel.signal.aborted && !(e instanceof ArchiveError && e.code === "E_ARCHIVE_CUSTODY")) {
+      io.err("E_ARCHIVE_FETCH archive get: cancelled by a signal; the restore was removed");
       return 130;
     }
     throw e;

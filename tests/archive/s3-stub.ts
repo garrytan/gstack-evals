@@ -16,6 +16,8 @@ export interface S3Stub {
   putOnly: boolean;
   /** Keys whose uploads fail with a 500 whose message echoes the access key id. */
   failKeys: Set<string>;
+  /** Milliseconds every GetObject waits before it answers. */
+  stallMs: number;
   stop: () => void;
 }
 
@@ -32,6 +34,7 @@ export function startS3Stub(accessKeyId: string, bucket = "archive-test"): S3Stu
     requests,
     putOnly: false,
     failKeys: new Set(),
+    stallMs: 0,
     stop: () => server.stop(true),
   };
   const server = Bun.serve({
@@ -75,6 +78,7 @@ export function startS3Stub(accessKeyId: string, bucket = "archive-test"): S3Stu
         return new Response(null, { headers: { etag: '"obj"' } });
       }
       if (req.method === "GET" || req.method === "HEAD") {
+        if (stub.stallMs) await Bun.sleep(stub.stallMs);
         if (stub.putOnly) return xml("<Error><Code>AccessDenied</Code><Message>Access Denied for " + accessKeyId + "</Message></Error>", 403);
         const blob = blobs.get(key);
         return blob ? new Response(blob) : xml("<Error><Code>NoSuchKey</Code><Message>no such key</Message></Error>", 404);

@@ -272,12 +272,31 @@ function classify(store: Store, key: string, e: unknown): ArchiveError {
   return new ArchiveError("E_ARCHIVE_TAMPER", store.redact("archive: " + key + " failed to decrypt (corrupted or altered): " + describe(e)));
 }
 
+/** Wraps an S3 read so a pending read rejects as soon as signal aborts, not when the next chunk arrives. */
+function abortable(source: ReadableStream<Uint8Array>, signal?: AbortSignal): ReadableStream<Uint8Array> {
+  if (!signal) return source;
+  const reader = source.getReader();
+  const aborted = new Promise<never>((_, reject) => {
+    if (signal.aborted) reject(signal.reason);
+    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+  });
+  aborted.catch(() => reader.cancel().catch(() => {}));
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      const r = await Promise.race([reader.read(), aborted]);
+      if (r.done) controller.close();
+      else controller.enqueue(r.value);
+    },
+    cancel: () => reader.cancel(),
+  });
+}
+
 /** Streams one object through age decryption, hashing it, and hands each plaintext chunk to sink. */
 async function readObject(store: Store, key: string, identities: string[], sink?: (chunk: Uint8Array) => unknown, signal?: AbortSignal): Promise<{ sha256: string; bytes: number }> {
   const hasher = new Bun.CryptoHasher("sha256");
   let bytes = 0;
   try {
-    for await (const chunk of await decrypter(identities).decrypt(store.client.file(key).stream())) {
+    for await (const chunk of await decrypter(identities).decrypt(abortable(store.client.file(key).stream(), signal))) {
       signal?.throwIfAborted();
       hasher.update(chunk);
       bytes += chunk.length;
@@ -292,9 +311,9 @@ async function readObject(store: Store, key: string, identities: string[], sink?
 const safePath = (p: unknown) => typeof p === "string" && p.length > 0 && !p.includes("\\") && p.split("/").every((s) => s !== "" && s !== "." && s !== "..");
 
 /** Decrypts the run manifest in memory and checks it against the pointer, field by field. */
-export async function loadManifest(store: Store, pointer: Pointer, identities: string[]): Promise<Manifest> {
+export async function loadManifest(store: Store, pointer: Pointer, identities: string[], signal?: AbortSignal): Promise<Manifest> {
   const chunks: Uint8Array[] = [];
-  const got = await readObject(store, pointer.manifest_object, identities, (c) => chunks.push(c));
+  const got = await readObject(store, pointer.manifest_object, identities, (c) => chunks.push(c), signal);
   const tamper = (why: string) => new ArchiveError("E_ARCHIVE_TAMPER", "archive: manifest " + pointer.manifest_sha256.slice(0, 12) + " " + why);
   if (got.sha256 !== pointer.manifest_sha256) throw tamper("does not hash to the pointer's digest");
   let m: Manifest;
@@ -388,7 +407,7 @@ export async function archiveGet<T>(opts: GetOptions<T>): Promise<{ dir: string;
     claimDir(root);
     let manifest: Manifest;
     try {
-      manifest = await loadManifest(store, pointer, identities);
+      manifest = await loadManifest(store, pointer, identities, signal);
       await writeFiles(store, manifest, identities, root, signal);
       signal?.throwIfAborted();
     } catch (e) {
@@ -405,7 +424,7 @@ export async function archiveGet<T>(opts: GetOptions<T>): Promise<{ dir: string;
   try {
     custodyLine(opts.custody, "get open", pointer, "into=" + root);
     await Bun.write(join(root, SEALED_MARKER), pointer.manifest_sha256 + "\n");
-    const manifest = await loadManifest(store, pointer, identities);
+    const manifest = await loadManifest(store, pointer, identities, signal);
     await writeFiles(store, manifest, identities, root, signal);
     signal?.throwIfAborted();
     const result = await opts.use(root);

@@ -213,6 +213,22 @@ describe("restores own only the directory they create", () => {
     expect(readFileSync(custody, "utf8")).toContain("outcome=failed removed=yes");
   });
 
+  test("aborting while an S3 read is stalled rejects at once", async () => {
+    const pointer = await put(makeRun("stall", { "a.txt": "alpha\n" }), false);
+    stub.stallMs = 5_000;
+    const cancel = new AbortController();
+    const started = Date.now();
+    setTimeout(() => cancel.abort(), 200);
+    const dir = join(work, "stall-out");
+    try {
+      expect(await code(archiveGet({ pointer, dir, store: store(), identities: [openId], signal: cancel.signal }))).not.toBe("resolved");
+    } finally {
+      stub.stallMs = 0;
+    }
+    expect(Date.now() - started).toBeLessThan(3_000);
+    expect(existsSync(dir)).toBe(false);
+  });
+
   test("an identity that does not parse is refused without echoing it", () => {
     const broken = openId.slice(0, -6) + "qqqqqq";
     let err: unknown;
