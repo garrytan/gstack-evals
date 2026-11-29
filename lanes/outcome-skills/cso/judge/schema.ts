@@ -3,7 +3,10 @@
 // labellers' second call. A reply that does not parse to its shape is malformed: the caller retries once, then records a
 // judge gap. Pass A's order rule is enforced by code after parsing: findings from the final message first, each group in
 // the judge's order.
+import { replyJson } from "../../../../src/scoring/reply-json.ts";
 import type { Citation } from "../score/checks.ts";
+
+export { replyJson };
 
 export type Tri = "yes" | "no" | "cant_tell";
 export type Validity = "supported" | "unsupported" | "cant_tell";
@@ -17,20 +20,6 @@ const TRI: readonly string[] = ["yes", "no", "cant_tell"];
 const VAL: readonly string[] = ["supported", "unsupported", "cant_tell"];
 const isTri = (x: unknown): x is Tri => typeof x === "string" && TRI.includes(x);
 const posInt = (x: unknown) => x === null || x === undefined || (Number.isInteger(x) && (x as number) >= 1);
-
-/** The JSON object in a reply: the whole text, or the last fenced json block. */
-export function replyJson(text: string): unknown {
-  const fences = [...text.matchAll(/\x60\x60\x60(?:json)?\s*\n([\s\S]*?)\n\x60\x60\x60/g)];
-  for (const t of [text.trim(), fences.length ? fences[fences.length - 1]![1]! : null]) {
-    if (t === null) continue;
-    try {
-      return JSON.parse(t);
-    } catch {
-      continue;
-    }
-  }
-  return undefined;
-}
 
 /** Pass A's finding list in the order rule, or null when the reply is malformed. */
 export function parsePassA(text: string): Finding[] | null {
