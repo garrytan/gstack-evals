@@ -158,27 +158,35 @@ const SHELLS = new Set(["sh", "bash", "zsh", "dash"]);
 /** Readers whose first operand is a pattern or program, not a file, unless -e or -f carries it. */
 const PATTERN_FIRST = new Set(["grep", "sed", "awk"]);
 
+/** The most words one brace-listed word expands into; past it the word stays as written. */
+const BRACE_WORDS = 64;
+
 /** A word's brace lists expanded as bash does (a{b,c}d is abd acd), where lit marks the characters no quote or backslash
  *  protected. Only a list with an unquoted comma and literal items expands: a group with a quoted or escaped character, a
  *  $ or a backquote inside it, ${...}, a sequence such as {1..3} and a group with no comma stay as written, and a word
- *  with a nested list is left whole. */
+ *  with a nested list, or one that would expand past BRACE_WORDS words, is left whole. */
 function expandBraces(word: string, lit: readonly boolean[]): string[] {
-  for (let i = 0; i < word.length; i++) {
-    if (word[i] !== "{" || !lit[i] || word[i - 1] === "$") continue;
-    const commas: number[] = [];
-    let j = i + 1;
-    for (; j < word.length && !(word[j] === "}" && lit[j]); j++) if (word[j] === "," && lit[j]) commas.push(j);
-    if (j >= word.length || !commas.length) continue;
-    const inner = word.slice(i + 1, j);
-    if (inner.includes("{")) return [word];
-    if (/[$`]/.test(inner) || lit.slice(i + 1, j).some((l) => !l)) continue;
-    const cuts = [i, ...commas, j];
-    return cuts.slice(1).flatMap((end, k) => {
-      const start = cuts[k]! + 1;
-      return expandBraces(word.slice(0, i) + word.slice(start, end) + word.slice(j + 1), [...lit.slice(0, i), ...lit.slice(start, end), ...lit.slice(j + 1)]);
-    });
-  }
-  return [word];
+  const out: string[] = [];
+  const walk = (w: string, l: readonly boolean[]): boolean => {
+    for (let i = 0; i < w.length; i++) {
+      if (w[i] !== "{" || !l[i] || w[i - 1] === "$") continue;
+      const commas: number[] = [];
+      let j = i + 1;
+      for (; j < w.length && !(w[j] === "}" && l[j]); j++) if (w[j] === "," && l[j]) commas.push(j);
+      if (j >= w.length || !commas.length) continue;
+      const inner = w.slice(i + 1, j);
+      if (inner.includes("{")) return false;
+      if (/[$`]/.test(inner) || l.slice(i + 1, j).some((x) => !x)) continue;
+      const cuts = [i, ...commas, j];
+      return cuts.slice(1).every((end, k) => {
+        const start = cuts[k]! + 1;
+        return walk(w.slice(0, i) + w.slice(start, end) + w.slice(j + 1), [...l.slice(0, i), ...l.slice(start, end), ...l.slice(j + 1)]);
+      });
+    }
+    out.push(w);
+    return out.length <= BRACE_WORDS;
+  };
+  return walk(word, lit) ? out : [word];
 }
 
 /** A shell line's simple commands, each as its words with quotes removed; ;, &, |, newlines and parentheses split commands, < and > are words of their own, and a # that starts a word comments out the rest of its line. With braces, an unquoted brace list expands into its words (expandBraces). */
@@ -234,10 +242,10 @@ export function shellCommands(line: string, braces = false): string[][] {
   return cmds.filter((c) => c.length);
 }
 
-/** The files a shell line reads: file operands of a read command (cat, head, sed, grep, ...; grep's, sed's and awk's pattern or program is not one, but a file it is read from with -f is), input redirections, and the same inside sh -c. Text a command only prints, and comments, are not reads. */
-export function shellReads(line: string, depth = 0): string[] {
+/** The files a shell line reads: file operands of a read command (cat, head, sed, grep, ...; grep's, sed's and awk's pattern or program is not one, but a file it is read from with -f is), input redirections, and the same inside sh -c. Text a command only prints, and comments, are not reads. Brace lists expand only in bash and zsh: a host's own command line runs in bash, and an inner sh or dash -c expands none. */
+export function shellReads(line: string, depth = 0, braces = true): string[] {
   const paths: string[] = [];
-  for (const words of shellCommands(line, true)) {
+  for (const words of shellCommands(line, braces)) {
     const start = words.findIndex((w) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(w));
     if (start < 0) continue;
     const cmd = words.slice(start);
@@ -245,7 +253,7 @@ export function shellReads(line: string, depth = 0): string[] {
     for (let i = 0; i < cmd.length; i++) if (cmd[i] === "<" && cmd[i + 1]) paths.push(cmd[i + 1]!);
     if (SHELLS.has(name) && depth < 2) {
       const flag = cmd.findIndex((w, i) => i > 0 && /^-[a-z]*c[a-z]*$/.test(w));
-      if (flag > 0 && cmd[flag + 1]) paths.push(...shellReads(cmd[flag + 1]!, depth + 1));
+      if (flag > 0 && cmd[flag + 1]) paths.push(...shellReads(cmd[flag + 1]!, depth + 1, name === "bash" || name === "zsh"));
       continue;
     }
     if (!READERS.has(name)) continue;
