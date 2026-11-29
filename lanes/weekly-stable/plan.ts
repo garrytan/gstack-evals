@@ -1,15 +1,16 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
 // A week's plan, items and money (lanes/weekly-stable/README.md, steps 4 and 5): the frozen task lists, the week's seed, the
-// parts (the smoke, then S390's three parts of whole tasks), the launcher profile on L1's host and part machinery, the
-// projections, the approval row and the launch guard.
+// parts (the smoke, then S390's three parts of whole tasks, for each model), the launcher profile on L1's host and part
+// machinery (Sol's parts on B2's Codex prepare step and proxy routes, pre-run change 6), the projections, the approval row and
+// the launch guard.
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { hostTtlHours, itemCheck, L1, plannedCells, prefixOf, relaunchRects, seeded, type ItemDef, type PartPlan, type Profile } from "../../quick/laneb/l1/l1.ts";
 import { appendRow, fromMicros, Ledger, readRows, toMicros, type Row } from "../../quick/laneb/runner/ledger.ts";
 import { blockUsd } from "../delivery-route/money.ts";
-import { frontMatterDigests, sha256, TASK_SETUP, VM_HOURS_PER_SESSION } from "../delivery-route/pins.ts";
-import { CHANGE1, isWeeklyArm, MODEL, PART_CAPS, PILOT, PREREG, REPO, S390, S390_TASKS, TASK_SET, TASKS, WEEK_CAPS, WEEK_ITEM, WEEK_STOP, WEEKLY, WEEKLY_ARM_NAMES, WEEKLY_ARMS, type WeeklyArm } from "./pins.ts";
+import { frontMatterDigests, sha256, TASK_SETUP } from "../delivery-route/pins.ts";
+import { armOfLabel, CHANGE1, CHANGE6, isPilot, isWeeklyArm, labelsOf, MODELS, modelOfItem, PART_CAPS, PILOTS, PREREG, REPO, S390, S390_TASKS, specOf, TASK_SET, TASKS, WEEK_ITEM, weekStop, WEEKLY, WEEKLY_ARM_NAMES, wingPaid, type ModelKey, type WeeklyArm } from "./pins.ts";
 
 const pinErr = (m: string): never => { throw new Error("E_WEEKLY_PIN " + m); };
 const usage = (m: string): never => { throw new Error("E_USAGE " + m); };
@@ -27,9 +28,16 @@ export function isoWeek(date: string) {
 }
 /** A week's base name, ws-<date> or ws-<date>-r<n>; part k's item is the base plus -<k>. */
 export const weekBase = (date: string, remeasure = 0) => "ws-" + date + (remeasure ? "-r" + remeasure : "");
-export const partItems = (base: string) => [1, 2, 3].map((k) => base + "-" + k);
-export const partOf = (item: string) => Number(WEEK_ITEM.exec(item)?.[3] ?? usage("unknown item " + item + "; ws-<YYYY-MM-DD>[-r<n>]-<1|2|3> or " + PILOT.item));
-export const baseOf = (item: string) => item.slice(0, item.lastIndexOf("-"));
+/** A model's three part items: ws-<date>-<k> for Opus, ws-<date>-sol-<k> for Sol. */
+export const itemsOf = (base: string, m: ModelKey) => [1, 2, 3].map((k) => base + (m === "sol" ? "-sol-" : "-") + k);
+/** Every part item of the week's models, Opus's first. */
+export const partItems = (base: string, models: readonly ModelKey[] = ["opus"]) => models.flatMap((m) => itemsOf(base, m));
+export const partOf = (item: string) => Number(WEEK_ITEM.exec(item)?.[4] ?? usage("unknown item " + item + "; ws-<YYYY-MM-DD>[-r<n>]-[sol-]<1|2|3>, " + PILOTS.opus.item + " or " + PILOTS.sol.item));
+export const baseOf = (item: string) => item.replace(/-(sol-)?[1-3]$/, "");
+/** A week part item's work dir beside week.json: p<k> for Opus, s<k> for Sol. */
+export const dirOf = (item: string) => MODELS[modelOfItem(item)].dir + partOf(item);
+/** A part name in a model's items: Sol's take sol- so one table of both models never mixes their parts. */
+export const partNameOf = (m: ModelKey, name: string) => (m === "sol" ? "sol-" + name : name);
 
 function bundleText(file: string, want: string, repo = REPO): string {
   const text = readFileSync(join(repo, file), "utf8"), dir = file.slice(0, file.lastIndexOf("/")), name = file.slice(file.lastIndexOf("/") + 1);
@@ -58,23 +66,25 @@ export function partTasks(run: string[]): string[][] {
  *  all three arms interleaved, jobs 2 and 3 the candidate and stable. Each job's task and arm order is L1's seeded() from the
  *  week's seed. The pilot: its three tasks on every arm, in one job. */
 export function weekPlan(item: string, run: string[], pilot: string[], dropped: string[], seed: number): PartPlan[] {
-  const part = (p: string, rects: { tasks: string[]; arms: string[]; attempts: number }[]): PartPlan => ({ name: p, prefix: prefixOf(item, p), rects: seeded(rects, seed) });
-  if (item === PILOT.item) return [part("pilot", [{ tasks: pilot, arms: [...WEEKLY_ARM_NAMES], attempts: 1 }])];
+  const m = modelOfItem(item), name = (p: string) => partNameOf(m, p), [c, s] = labelsOf(m);
+  const part = (p: string, rects: { tasks: string[]; arms: string[]; attempts: number }[]): PartPlan => ({ name: name(p), prefix: prefixOf(item, name(p)), rects: seeded(rects, seed) });
+  if (isPilot(item)) return [part("pilot", [{ tasks: pilot, arms: labelsOf(m), attempts: 1 }])];
   const k = partOf(item), tasks = partTasks(run.filter((t) => !dropped.includes(t)))[k - 1] ?? usage("part " + k + " holds no task");
-  return [...(k === 1 ? [part("smoke", [{ tasks: pilot, arms: ["candidate"], attempts: 1 }])] : []), part("s390-" + k, [
-    { tasks, arms: [...WEEKLY_ARM_NAMES], attempts: 1 }, { tasks, arms: ["candidate", "stable"], attempts: 1 }, { tasks, arms: ["candidate", "stable"], attempts: 1 },
+  return [...(k === 1 ? [part("smoke", [{ tasks: pilot, arms: [c!], attempts: 1 }])] : []), part("s390-" + k, [
+    { tasks, arms: labelsOf(m), attempts: 1 }, { tasks, arms: [c!, s!], attempts: 1 }, { tasks, arms: [c!, s!], attempts: 1 },
   ])];
 }
 export const sessionsOf = (p: PartPlan) => [...plannedCells(p).values()].reduce((a, b) => a + b, 0);
 export function partProjection(p: PartPlan) {
   let model = 0;
-  for (const [cell, n] of plannedCells(p)) { const arm = cell.split("\t")[1]!; model += toMicros(n * (isWeeklyArm(arm) ? WEEKLY_ARMS[arm].rateUsd : usage("a planned cell has arm " + arm))); }
-  const sessions = sessionsOf(p);
-  return { sessions, model, vm: toMicros(Math.max(1, Math.ceil((sessions * VM_HOURS_PER_SESSION) / Number(L1.vm.reserveHours))) * blockUsd) };
+  for (const [cell, n] of plannedCells(p)) { const a = armOfLabel(cell.split("\t")[1]!) ?? usage("a planned cell has arm " + cell.split("\t")[1]); model += toMicros(n * MODELS[a.model].rates[a.arm]); }
+  const sessions = sessionsOf(p), first = armOfLabel(p.rects[0]?.arms[0] ?? "") ?? usage("part " + p.name + " plans no weekly arm");
+  return { sessions, model, vm: toMicros(Math.max(1, Math.ceil((sessions * MODELS[first.model].vmHoursPerSession) / Number(L1.vm.reserveHours))) * blockUsd) };
 }
-export const capOf = (item: string) => (item === PILOT.item ? PILOT.capUsd : PART_CAPS[partOf(item) - 1]!);
-export const concurrentOf = (item: string) => (item === PILOT.item ? PILOT.concurrent : S390.concurrent);
-const parallelUsd = (item: string, parts: PartPlan[]) => Math.min(concurrentOf(item), Math.max(0, ...parts.map(sessionsOf))) * MODEL.allowanceUsd;
+export const capOf = (item: string) => (isPilot(item) ? PILOTS[modelOfItem(item)].capUsd : PART_CAPS[modelOfItem(item)][partOf(item) - 1]!);
+export const concurrentOf = (item: string) => (isPilot(item) ? PILOTS[modelOfItem(item)].concurrent : MODELS[modelOfItem(item)].concurrent);
+const allowanceOf = (item: string) => MODELS[modelOfItem(item)].allowanceUsd;
+const parallelUsd = (item: string, parts: PartPlan[]) => Math.min(concurrentOf(item), Math.max(0, ...parts.map(sessionsOf))) * allowanceOf(item);
 /** Expected model spend at the planning rates, the open-session reserve and the VM share, against the item's cap. */
 export function projection(item: string, parts: PartPlan[]) {
   const proj = parts.map(partProjection), expected = fromMicros(proj.reduce((x, p) => x + p.model, 0));
@@ -82,14 +92,20 @@ export function projection(item: string, parts: PartPlan[]) {
   return { sessions: proj.reduce((x, p) => x + p.sessions, 0), expected, parallel: parallelUsd(item, parts), vm, cap: capOf(item) };
 }
 
-export type WeekState = { date: string; base: string; seed: number; candidate: string; stable: string; stable_tag: string; dropped: string[] };
+export type WeekState = { date: string; base: string; seed: number; candidate: string; stable: string; stable_tag: string; dropped: string[]; models?: ModelKey[] };
+/** The models a week runs: those resolve recorded, Opus alone for a week resolved before pre-run change 6. */
+export const modelsOf = (w: { models?: ModelKey[] } | null) => w?.models ?? (["opus"] as ModelKey[]);
+/** Sol's prepare step (prepare-run.ts beside this file: B2's Codex agent and task setup) and B2's proxy routes. */
+export const SOL_PREPARE = join(REPO, "lanes/weekly-stable/prepare-run.ts");
+export const SOL_PROXY = join(REPO, "lanes/test-first/proxy.json");
 export function profileFor(item: string, week: WeekState | null, repo = REPO): Profile {
-  const lists = taskLists(repo), seed = week?.seed ?? weekSeed(new Date().toISOString().slice(0, 10));
-  const def: ItemDef = { capUsd: capOf(item), taskSet: TASK_SET.name, cells: MODEL.cells, allowanceUsd: MODEL.allowanceUsd, model: MODEL.id };
+  const lists = taskLists(repo), seed = week?.seed ?? weekSeed(new Date().toISOString().slice(0, 10)), m = modelOfItem(item), M = MODELS[m];
+  const def: ItemDef = { capUsd: capOf(item), taskSet: TASK_SET.name, cells: M.cells, allowanceUsd: M.allowanceUsd, model: M.id };
   return {
     items: { [item]: def },
-    armSpecs: Object.fromEntries(WEEKLY_ARM_NAMES.map((a) => [a, WEEKLY_ARMS[a].spec])),
-    tars: [...WEEKLY_ARM_NAMES],
+    armSpecs: Object.fromEntries(WEEKLY_ARM_NAMES.map((a, i) => [labelsOf(m)[i]!, specOf(m, a)])),
+    tars: labelsOf(m),
+    ...(m === "sol" ? { prepareRun: SOL_PREPARE, proxyConfig: SOL_PROXY } : {}),
     armManifests: WEEKLY.armManifests,
     hostRoot: WEEKLY.hostRoot,
     ledgerPort: WEEKLY.ledgerPort,
@@ -98,7 +114,7 @@ export function profileFor(item: string, week: WeekState | null, repo = REPO): P
     taskSetup: TASK_SETUP,
     attempt2: { skip: () => null, owed: (runs) => owedReruns(runs) },
     parts: (name, _frozen, inputs) => {
-      for (const dir of [PREREG, CHANGE1]) for (const [f, d] of frontMatterDigests(readFileSync(join(repo, dir, "README.md"), "utf8"))) inputs[dir.split("/").pop() + "/" + f] = d;
+      for (const dir of [PREREG, CHANGE1, ...(m === "sol" ? [CHANGE6] : [])]) for (const [f, d] of frontMatterDigests(readFileSync(join(repo, dir, "README.md"), "utf8"))) inputs[dir.split("/").pop() + "/" + f] = d;
       if (week) { inputs["week:candidate"] = week.candidate; inputs["week:stable"] = week.stable; inputs["week:dropped"] = week.dropped.join(",") || "-"; }
       return weekPlan(name, lists.run, lists.pilot, week?.dropped ?? [], seed);
     },
@@ -113,7 +129,8 @@ export function approve(path: string, item: string, capUsd: number, by: string) 
   if (!by.trim()) usage("weekly approve: --approved-by names who recorded the cap");
   if (toMicros(capUsd) !== toMicros(capOf(item))) usage("refused: " + item + "'s recorded cap is $" + capOf(item) + ", not $" + capUsd);
   if (readRows(path).length) usage("refused: " + path + " already holds rows; an item's ledger starts with its approval row");
-  new Ledger(path, item).approve(capUsd, { approved_by: by, source: item === PILOT.item ? "weekly stable number: the one-time pilot's $" + PILOT.capUsd + " cap (pre-run change 3)" : "weekly stable number: part " + partOf(item) + "'s share of the week's $" + (WEEK_CAPS.model + WEEK_CAPS.ubicloud) + " paid cap" });
+  const m = modelOfItem(item), sol = m === "sol" ? "Sol " : "";
+  new Ledger(path, item).approve(capUsd, { approved_by: by, source: isPilot(item) ? "weekly stable number: " + (m === "sol" ? "Sol's one-time pilot's $" + PILOTS.sol.capUsd + " cap (pre-run change 6)" : "the one-time pilot's $" + PILOTS.opus.capUsd + " cap (pre-run change 3)") : "weekly stable number: " + sol + "part " + partOf(item) + "'s share of the week's $" + wingPaid(m) + " " + sol + "paid cap" });
   itemCheck(readRows(path), item, capOf(item));
 }
 const VM_ID = /(^|\/)vm(-\d+)?$|^host-\d+$/;
@@ -142,27 +159,28 @@ function itemProjection(item: string, rows: Row[], plan: { parts: PartPlan[]; fi
   const t = totals(rows, item), left = relaunching ? [] : plan.parts.filter((p) => !plan.finished.includes(p.name)), proj = left.map(partProjection);
   const host = !t.hostOpen && left.length ? toMicros(hostTtlHours(left.length) * L1.host.usdPerHour) : 0;
   const sessions = proj.reduce((x, p) => x + p.sessions, 0), pair = Math.min(concurrentOf(item), sessions);
-  const lastPair = sessions ? Math.round((proj.reduce((x, p) => x + p.model, 0) * (sessions - pair)) / sessions) + toMicros(pair * MODEL.allowanceUsd) : 0;
-  const total = item === PILOT.item
+  const lastPair = sessions ? Math.round((proj.reduce((x, p) => x + p.model, 0) * (sessions - pair)) / sessions) + toMicros(pair * allowanceOf(item)) : 0;
+  const total = isPilot(item)
     ? t.settled + t.open + (left.length ? lastPair + toMicros(blockUsd) + host : 0)
     : t.settled - t.vmSettled + t.open - t.vmOpen + proj.reduce((x, p) => x + p.model, 0) + toMicros(left.length ? parallelUsd(item, left) : 0) + t.vmSettled + t.vmOpen + host + proj.reduce((x, p) => x + p.vm, 0);
   return { item, ...t, total, left: left.length, counted: t.done ? t.settled : Math.max(t.settled + t.open, total) };
 }
-/** The launch guard. The item's projection against its cap; for a week's part, every part's projection plus the weekly
- *  thread's own meter against the $645 week stop. A relaunch is never refused on money: an overshoot prints OVERSHOOT for
- *  the Captain and the relaunch salvages first. */
-export function guard(item: string, ledgers: Record<string, Row[]>, plans: Record<string, { parts: PartPlan[]; finished: string[] }>, meterUsd: number, relaunching?: string) {
-  const why: string[] = [], usd = (m: number) => "$" + fromMicros(m).toFixed(2), week = item !== PILOT.item;
-  const items = week ? partItems(baseOf(item)) : [item];
+/** The launch guard. The item's projection against its cap; for a week's part, every part of the week's models plus the
+ *  weekly thread's own meter against the week stop ($645 for Opus alone, $896 with Sol). A relaunch is never refused on money:
+ *  an overshoot prints OVERSHOOT for the Captain and the relaunch salvages first. */
+export function guard(item: string, ledgers: Record<string, Row[]>, plans: Record<string, { parts: PartPlan[]; finished: string[] }>, meterUsd: number, relaunching?: string, models: readonly ModelKey[] = ["opus"]) {
+  const why: string[] = [], usd = (m: number) => "$" + fromMicros(m).toFixed(2), week = !isPilot(item), stop = weekStop(models);
+  if (week && !models.includes(modelOfItem(item))) usage("refused: " + item + " is " + modelOfItem(item) + "'s, and this week runs " + models.join(" and "));
+  const items = week ? partItems(baseOf(item), models) : [item];
   const all = items.map((i) => itemProjection(i, ledgers[i] ?? [], plans[i] ?? usage("the guard has no plan for " + i), i === item ? relaunching : undefined));
   const own = all.find((x) => x.item === item)!, sum = all.reduce((x, i) => x + i.counted, 0) + (week ? toMicros(meterUsd) : 0);
   if (own.done) why.push(item + " is marked done; a done item never launches again");
   const money: string[] = [];
   if (own.total > own.cap) money.push(item + "'s projection " + usd(own.total) + " passes its cap " + usd(own.cap));
-  if (week && sum > toMicros(WEEK_STOP)) money.push("all-in " + usd(sum) + ", every part with the weekly thread's meter, passes the $" + WEEK_STOP + " week stop");
+  if (week && sum > toMicros(stop)) money.push("all-in " + usd(sum) + ", every part with the weekly thread's meter, passes the $" + stop + " week stop");
   if (!relaunching) why.push(...money);
   const over = !why.length && money.length ? ["  relaunch of " + relaunching + " runs anyway, salvage first; report to the Captain at once: " + money.join("; ")] : [];
-  const lines = ["WEEKLY_LAUNCH " + (why.length ? "REFUSE" : over.length ? "OVERSHOOT" : "PASS") + " " + item + ": " + usd(own.total) + " of cap " + usd(own.cap) + " (" + own.left + " parts to run)" + (week ? "; all-in " + usd(sum) + " of $" + WEEK_STOP : ""), ...over,
+  const lines = ["WEEKLY_LAUNCH " + (why.length ? "REFUSE" : over.length ? "OVERSHOOT" : "PASS") + " " + item + ": " + usd(own.total) + " of cap " + usd(own.cap) + " (" + own.left + " parts to run)" + (week ? "; all-in " + usd(sum) + " of $" + stop : ""), ...over,
     ...all.map((i) => "  " + i.item + (i.done ? " done" : "") + ": settled " + usd(i.settled) + ", open " + usd(i.open) + ", counted " + usd(i.counted)), ...(week ? ["  meter " + usd(toMicros(meterUsd))] : [])];
   return { ok: !why.length, why, lines, total: own.total };
 }

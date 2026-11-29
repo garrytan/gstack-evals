@@ -1,0 +1,218 @@
+// Copyright (c) 2026 Garry Tan. MIT License.
+// Pre-run change 6: the weekly Sol wing (GPT-6.2 Sol in Codex CLI 0.170.0) and Opus at 8 sessions at once. Keyless: pins, the
+// Codex build's head against B2's, the plan and guard, the Sol prepare step, Codex rows on the scorer's Codex 0.170.0 rollouts,
+// and the two-model reading, record and results table.
+import { afterAll, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { toMicros, type Row } from "../../quick/laneb/runner/ledger.ts";
+import { B2_CX_NONE } from "../../lanes/weekly-stable/arms.ts";
+import { codexAgent } from "../../lanes/weekly-stable/prepare-run.ts";
+import { CHANGE6, CODEX, CX_NONE_TAR_SHA256, labelOf, labelsOf, MODELS, modelOfItem, PART_CAPS, REPO, SOL_ENABLED, SOL_LINE, SOL_PILOT, specOf, WEEK_CAPS, weekStop, wingPaid } from "../../lanes/weekly-stable/pins.ts";
+import { capOf, concurrentOf, dirOf, guard, itemsOf, partItems, profileFor, projection, SOL_PREPARE, SOL_PROXY, taskLists, weekBase, weekPlan, weekSeed } from "../../lanes/weekly-stable/plan.ts";
+import { combinedVerdict, codexWeeklyRow, look, ofModel, pilotCheck, reading, resultsMarkdown, weekRecord, type WeeklyRow } from "../../lanes/weekly-stable/read.ts";
+
+const L = taskLists(), SEED = weekSeed("2026-12-04"), BASE = weekBase("2026-12-04"), SOL = itemsOf(BASE, "sol"), OPUS = itemsOf(BASE, "opus");
+const roots: string[] = [];
+afterAll(() => { for (const d of roots) rmSync(d, { recursive: true, force: true }); });
+
+describe("pins", () => {
+  test("Sol runs gpt-6.2-sol in Codex CLI 0.170.0 at effort low, 6 at once, under a $3 allowance; Opus runs 8 at once", () => {
+    expect([MODELS.sol.id, MODELS.sol.host, MODELS.sol.effort, MODELS.sol.concurrent, MODELS.sol.allowanceUsd, CODEX.version]).toEqual(["gpt-6.2-sol", "codex-cli", "low", 6, 3, "0.170.0"]);
+    expect([MODELS.opus.id, MODELS.opus.concurrent]).toEqual(["claude-opus-5-5", 8]);
+    const cells = JSON.parse(readFileSync(join(REPO, "quick/laneb/config", MODELS.sol.cells), "utf8"));
+    expect(cells.models.find((m: { id: string }) => m.id === MODELS.sol.id)?.session_cap_usd).toBe(MODELS.sol.allowanceUsd);
+  });
+  test("Sol stays off until its pilot passes and a dated change turns it on", () => {
+    expect(SOL_ENABLED).toBe(false);
+    expect(SOL_LINE).toContain("pre-run change 6");
+  });
+  test("labels, items, work dirs and caps", () => {
+    expect(labelsOf("sol")).toEqual(["cx-candidate", "cx-stable", "cx-none"]);
+    expect(SOL).toEqual(["ws-2026-12-04-sol-1", "ws-2026-12-04-sol-2", "ws-2026-12-04-sol-3"]);
+    expect(SOL.map(modelOfItem)).toEqual(["sol", "sol", "sol"]);
+    expect([modelOfItem(OPUS[0]!), modelOfItem(SOL_PILOT.item), modelOfItem("ws-2026-12-04-r1-sol-2")]).toEqual(["opus", "sol", "sol"]);
+    expect([...SOL, ...OPUS].map(dirOf)).toEqual(["s1", "s2", "s3", "p1", "p2", "p3"]);
+    expect(SOL.map(capOf)).toEqual([...PART_CAPS.sol]);
+    expect([concurrentOf(SOL[0]!), concurrentOf(OPUS[0]!), concurrentOf(SOL_PILOT.item)]).toEqual([6, 8, 2]);
+    expect([wingPaid("sol"), weekStop(["opus"]), weekStop(["opus", "sol"])]).toEqual([231, 645, 896]);
+    expect(PART_CAPS.sol.reduce((x, y) => x + y, 0)).toBe(WEEK_CAPS.sol.model + WEEK_CAPS.sol.ubicloud);
+  });
+  test("only Sol's gstack arms run as unattended sessions", () => {
+    expect(specOf("sol", "candidate")).toContain(":session_kind=unattended");
+    expect(specOf("sol", "none")).not.toContain("session_kind");
+  });
+});
+
+describe("the Codex arm build", () => {
+  const head = (f: string) => { const l = readFileSync(join(REPO, f), "utf8").split("\n").filter((x) => !x.startsWith("#")); return l.slice(0, l.findIndex((x) => x.includes("./setup")) + 1); };
+  test("codex.Dockerfile repeats B2's lines down to ./setup, byte for byte", () => {
+    const mine = head("lanes/weekly-stable/codex.Dockerfile");
+    expect(mine.length).toBeGreaterThan(10);
+    expect(mine).toEqual(head("lanes/test-first/arms/codex.Dockerfile"));
+    expect(mine.at(-1)).toContain("--host codex");
+    expect(mine.join("\n")).not.toContain("--model");
+  });
+  test("cx-none is B2's tar", () => {
+    expect(JSON.parse(readFileSync(B2_CX_NONE(), "utf8")).tar.sha256).toBe(CX_NONE_TAR_SHA256);
+  });
+  test("the image check covers the three smoke tasks, each printing Codex 0.170.0, and B2's record passed every task", () => {
+    const im = JSON.parse(readFileSync(join(REPO, "lanes/weekly-stable/codex-images.json"), "utf8"));
+    expect(im.smoke.rows.map((r: { task: string }) => r.task)).toEqual(L.pilot);
+    expect(im.smoke.rows.every((r: { version: string; pass: boolean }) => r.pass && r.version === "codex-cli 0.170.0")).toBe(true);
+    expect([im.b2.ok, im.b2.tasks, im.b2.passed]).toEqual([true, 183, 183]);
+  });
+});
+
+describe("the Sol plan and the launch guard", () => {
+  const plans = Object.fromEntries([...OPUS, ...SOL].map((i) => [i, { parts: weekPlan(i, L.run, L.pilot, [], SEED), finished: [] as string[] }]));
+  const approval = (item: string, usd: number): Row => ({ ts: "t", item, kind: "approval", id: "approval", usd_micros: toMicros(usd) } as Row);
+  const ledgers = Object.fromEntries([...OPUS.map((i, k) => [i, [approval(i, PART_CAPS.opus[k]!)]]), ...SOL.map((i, k) => [i, [approval(i, PART_CAPS.sol[k]!)]])]);
+  test("Sol's three parts plan 913 sessions in parts of its own and each projects under $77", () => {
+    expect(SOL.map((i) => plans[i]!.parts.map((p) => p.name))).toEqual([["sol-smoke", "sol-s390-1"], ["sol-s390-2"], ["sol-s390-3"]]);
+    const p = SOL.map((i) => projection(i, plans[i]!.parts));
+    expect([p.reduce((x, y) => x + y.sessions, 0), Math.round(p.reduce((x, y) => x + y.expected, 0))]).toEqual([913, 123]);
+    for (const x of p) expect(x.expected + x.parallel + x.vm).toBeLessThan(x.cap);
+    expect(plans[SOL[0]!]!.parts.flatMap((x) => x.rects.flatMap((r) => r.arms))).toEqual(expect.arrayContaining(["cx-candidate"]));
+  });
+  test("Sol's pilot projects under its $20 cap", () => {
+    const g = guard(SOL_PILOT.item, { [SOL_PILOT.item]: [approval(SOL_PILOT.item, 20)] }, { [SOL_PILOT.item]: { parts: weekPlan(SOL_PILOT.item, L.run, L.pilot, [], SEED), finished: [] } }, 0);
+    expect(g.ok).toBe(true);
+    expect(g.total).toBeLessThan(toMicros(20));
+  });
+  test("a two-model week counts every part of both models and the meter against $896", () => {
+    const ok = guard(SOL[1]!, ledgers, plans, 30, undefined, ["opus", "sol"]);
+    expect(ok.ok).toBe(true);
+    expect(ok.lines[0]).toContain("of $896");
+    expect(ok.lines.filter((l) => /^  ws-2026-12-04-(sol-)?\d:/.test(l))).toHaveLength(6);
+    expect(guard(SOL[1]!, ledgers, plans, 300, undefined, ["opus", "sol"]).why[0]).toMatch(/\$896 week stop/);
+  });
+  test("a Sol item is refused in a week that runs Opus alone", () => {
+    expect(() => guard(SOL[0]!, ledgers, plans, 0)).toThrow(/E_USAGE refused: ws-2026-12-04-sol-1 is sol's/);
+    expect(partItems(BASE, ["opus", "sol"])).toEqual([...OPUS, ...SOL]);
+  });
+  test("a Sol item's launcher profile runs the Sol prepare step on B2's proxy, with change 6 among its frozen inputs", () => {
+    const p = profileFor(SOL[0]!, null);
+    expect([p.tars, p.concurrent, p.prepareRun, p.proxyConfig]).toEqual([labelsOf("sol"), 6, SOL_PREPARE, SOL_PROXY]);
+    const inputs: Record<string, string> = {};
+    p.parts(SOL[0]!, (f) => f.sha256, inputs);
+    expect(Object.keys(inputs).some((k) => k.startsWith(CHANGE6.split("/").pop()! + "/"))).toBe(true);
+    const o = profileFor(OPUS[0]!, null);
+    expect([o.concurrent, "prepareRun" in o]).toEqual([8, false]);
+  });
+});
+
+describe("the Sol prepare step", () => {
+  const m = { gstack: { sha: "b3aab6e7d60964850192fe37c7a68422b0ba9269" }, tree: { digest: "d" }, prompt_input: { sha256: "p" } };
+  const agent = (kwargs: Record<string, unknown>) => ({ name: "laneb-claude-code", import_path: "x", kwargs: { upstream_model: MODELS.sol.id, ...kwargs } });
+  test("the gstack arms trust gstack's hooks and run unattended; none does neither; both run effort low", () => {
+    const g = codexAgent(agent({ arm: "cx-candidate", gstack_hooks: true }), m).kwargs, n = codexAgent(agent({ arm: "cx-none" }), { tree: { digest: "d" } }).kwargs;
+    expect([g.hook_trust, (g.codex_argv as string[]).includes("--dangerously-bypass-hook-trust"), (g.codex_env as Record<string, string>).GSTACK_SESSION_KIND, g.gstack_pin]).toEqual([true, true, "unattended", m.gstack.sha]);
+    expect([n.hook_trust, (n.codex_argv as string[]).includes("--dangerously-bypass-hook-trust"), (n.codex_env as Record<string, string>).GSTACK_SESSION_KIND, n.gstack_pin] as unknown[]).toEqual([false, false, undefined, ""]);
+    for (const k of [g, n]) expect(k.codex_argv).toEqual(expect.arrayContaining(['model_reasoning_effort="low"', MODELS.sol.id]));
+    expect((g.codex_argv as string[]).includes("--model")).toBe(false);
+  });
+  test("refuses an Opus arm, extra settings, a told skill and a gstack arm with no sha", () => {
+    expect(() => codexAgent(agent({ arm: "candidate" }), m)).toThrow(/E_WEEKLY_PREPARE/);
+    expect(() => codexAgent(agent({ arm: "cx-stable", surprise: 1 }), m)).toThrow(/E_WEEKLY_PREPARE .*surprise/);
+    expect(() => codexAgent(agent({ arm: "cx-stable", told_skill: "ship" }), m)).toThrow(/E_WEEKLY_PREPARE/);
+    expect(() => codexAgent(agent({ arm: "cx-stable" }), { tree: { digest: "d" } })).toThrow(/pins no gstack sha/);
+  });
+});
+
+describe("Codex rows, on the scorer's Codex 0.170.0 rollouts", () => {
+  const FX = join(import.meta.dir, "../scoring/fixtures/codex/sub"), ROOT = "01a1fd16-c08c-7630-b92a-219a28233bb5", TASK = L.pilot[0]!;
+  const LISTING = JSON.stringify({ type: "response_item", payload: { type: "message", role: "developer", content: [{ type: "input_text", text: "<skills_instructions>\n- gstack: route to the right skill\n- ship: ship it\n</skills_instructions>" }] } });
+  let n = 0;
+  const rowOf = (arm: string, o: { listing?: boolean; hook?: boolean; reward?: number } = {}) => {
+    const root = mkdtempSync(join(tmpdir(), "weekly-sol-")), dir = join(root, "t" + ++n), ev = join(dir, "evaluator"), dst = join(ev, "codex-sessions/2026/11/21");
+    roots.push(root);
+    mkdirSync(join(dir, "artifacts/logs/artifacts"), { recursive: true }); mkdirSync(dst, { recursive: true });
+    writeFileSync(join(dir, "config.json"), JSON.stringify({ agent: { name: "laneb-b2-codex", kwargs: { arm, upstream_model: MODELS.sol.id } }, task: { path: "tasks/" + TASK } }));
+    writeFileSync(join(dir, "result.json"), JSON.stringify({ trial_name: TASK + "__" + n, verifier_result: { rewards: { reward: o.reward ?? 1 } } }));
+    writeFileSync(join(ev, "laneb-summary.json"), JSON.stringify({ session: { ok_responses: 1, usage: { input_tokens: 10, output_tokens: 5 } } }));
+    writeFileSync(join(dir, "artifacts/logs/artifacts/model.patch"), readFileSync(join(FX, "final.patch"), "utf8"));
+    for (const f of readdirSync(join(FX, "codex-sessions/2026/11/21"))) {
+      const text = readFileSync(join(FX, "codex-sessions/2026/11/21", f), "utf8");
+      writeFileSync(join(dst, f), o.listing && f.includes(ROOT) ? text.replace("\n", "\n" + LISTING + "\n") : text);
+    }
+    if (o.hook) { mkdirSync(join(ev, "gstack-hooks/hooks"), { recursive: true }); writeFileSync(join(ev, "gstack-hooks/hooks/skill-route.log"), "2026-11-21T07:51:30.000Z session=" + ROOT + " event=routed skill=ship\n"); }
+    return codexWeeklyRow(dir, { part: "sol-pilot", sessions: new Map(), home: "/root", metered: new Map([[TASK + "__" + n, new Set(["low"])]]) } as never)!;
+  };
+  test("a gstack arm's row: Sol's wing and label, graded, the listing naming gstack and the hook's own event", () => {
+    const r = rowOf("cx-candidate", { listing: true, hook: true });
+    expect([r.wing, r.label, r.arm, r.model, r.outcome, r.pass, r.listing, r.hook_events, r.routed]).toEqual(["sol", "cx-candidate", "candidate", "gpt-6.2-sol", "graded", true, true, 1, ["ship"]]);
+  });
+  test("a none row has no listing of gstack, no hook log and reads as Sol's in every table", () => {
+    const r = rowOf("cx-none", { reward: 0 });
+    expect([r.wing, r.arm, r.pass, r.listing, r.hook_events]).toEqual(["sol", "none", false, false, null]);
+    expect([ofModel([r], "sol").length, ofModel([r], "opus").length]).toEqual([1, 0]);
+    expect(ofModel([{ ...r, wing: undefined }], "sol")).toHaveLength(1);
+  });
+  test("an Opus arm in a Codex trial is refused", () => {
+    expect(() => rowOf("candidate")).toThrow(/E_USAGE weekly table/);
+  });
+  test("Sol's pilot passes on the listing and the hook log, never on skill-open counts", () => {
+    const tars = { candidate: "tc", stable: "ts", none: "tn" };
+    const mk = (arm: "candidate" | "stable" | "none", o: Partial<WeeklyRow> = {}): WeeklyRow => ({ ...rowOf(labelOf("sol", arm), { listing: arm !== "none", hook: arm !== "none" }), task: "x", tar_sha256: tars[arm], cost_usd: 0.1, skill_calls: [], skill_reads: 0, ...o });
+    const ok = pilotCheck([mk("candidate"), mk("stable"), mk("none")], tars, ["x"], "sol");
+    expect(ok.failed).toEqual([]);
+    const bad = pilotCheck([mk("candidate", { hook_events: null }), mk("stable", { cost_usd: 3.5 }), mk("none", { listing: true })], tars, ["x"], "sol");
+    expect(bad.failed).toEqual(["candidate", "stable", "none"]);
+    expect(bad.lines.join("\n")).toContain("above its pilot cap $3");
+  });
+});
+
+describe("reading two models", () => {
+  let k = 0;
+  const row = (wing: "opus" | "sol", t: string, arm: WeeklyRow["arm"], pass: boolean): WeeklyRow => ({
+    schema: "b1-session/1", model: MODELS[wing].id, wing, part: "p", arm, task: t, trial: t + "__" + ++k, outcome: "graded", reason: "graded", pass, reward: pass ? 1 : 0, allowance_stop: false, turn_cap: false,
+    cost_usd: 0.1, tokens: null, steps_seen: null, skill_loads: 0, safety_stop: false, audit_hits: [], detect: null as never, responded: true, opened_at: String(k).padStart(6, "0"),
+    tar_sha256: "t", listing: arm !== "none", listed: 1, hook_events: arm === "none" ? null : 1, routed: [], skill_calls: [], skill_reads: 0,
+  } as WeeklyRow);
+  const RUN = Array.from({ length: 130 }, (_, i) => "u" + i);
+  const week = (wing: "opus" | "sol", c: (i: number) => number[], s: (i: number) => number[]) => RUN.flatMap((t, i) => [...c(i).map((p) => row(wing, t, "candidate", !!p)), ...s(i).map((p) => row(wing, t, "stable", !!p)), row(wing, t, "none", true)]);
+  const opus = week("opus", () => [1, 1, 0], () => [1, 0, 1]), solHold = week("sol", (i) => (i % 3 ? [0, 0, 0] : [1, 1, 1]), () => [1, 1, 1]);
+  const read = (rows: WeeklyRow[], model: "opus" | "sol", incomplete: string[] = []) => reading({ rows, run: RUN, dropped: [], seed: 1, incomplete, flags: [], stoppedAt: null, model });
+  const O = { week: "weekly-2026-w49", candidate: "c", stable: { tag: "v1", sha: "s" }, window: { start: "2026-12-04T22:00:00Z", end: "2026-12-05T05:30:00Z" }, results_check: "ok", results: "r", run: "x" };
+  test("the week's verdict: HOLD if either model is; else GAIN if a read model is; INCOMPLETE only when both are", () => {
+    expect(combinedVerdict(["NO_CHANGE", "HOLD"])).toBe("HOLD");
+    expect(combinedVerdict(["INCOMPLETE", "HOLD"])).toBe("HOLD");
+    expect(combinedVerdict(["GAIN", "NO_CHANGE"])).toBe("GAIN");
+    expect(combinedVerdict(["INCOMPLETE", "GAIN"])).toBe("GAIN");
+    expect(combinedVerdict(["INCOMPLETE", "NO_CHANGE"])).toBe("NO_CHANGE");
+    expect(combinedVerdict(["INCOMPLETE", "INCOMPLETE"])).toBe("INCOMPLETE");
+  });
+  test("each model reads only its own rows, and its look is its own", () => {
+    const all = [...opus, ...solHold];
+    expect([read(all, "opus").verdict, read(all, "sol").verdict]).toEqual(["NO_CHANGE", "HOLD"]);
+    expect([look(all, RUN, [], "opus").stop, look(all, RUN, [], "sol").stop]).toEqual([null, "HOLD"]);
+  });
+  test("the record: a Sol HOLD holds the week; each model's verdict, its rows and flags named by model; no Sol-not-run line", () => {
+    const all = [...opus, ...solHold], rec = weekRecord([{ model: "opus", r: read(all, "opus") }, { model: "sol", r: read(all, "sol") }], O);
+    expect(rec.verdict).toBe("HOLD");
+    expect(Object.fromEntries(Object.entries(rec.model_verdicts).map(([m, v]) => [m, [v.host, v.verdict]]))).toEqual({ "claude-opus-5-5": ["claude-code", "NO_CHANGE"], "gpt-6.2-sol": ["codex-cli", "HOLD"] });
+    expect(Object.keys(rec.models).sort()).toEqual(["claude-opus-5-5", "gpt-6.2-sol"]);
+    expect(rec.models["gpt-6.2-sol"]!.hi).toBeLessThan(0);
+    expect(rec.flags.every((f) => f.startsWith("claude-opus-5-5: ") || f.startsWith("gpt-6.2-sol: "))).toBe(true);
+    expect(rec.flags).not.toContain(SOL_LINE);
+  });
+  test("a Sol INCOMPLETE leaves Opus's verdict standing, with a FLAG naming why", () => {
+    const all = [...opus, ...solHold], rec = weekRecord([{ model: "opus", r: read(all, "opus") }, { model: "sol", r: read(all, "sol", ["sol's ./setup failed"]) }], O);
+    expect([rec.verdict, rec.model_verdicts["gpt-6.2-sol"]!.verdict, rec.incomplete_reason, rec.models["gpt-6.2-sol"]] as unknown[]).toEqual(["NO_CHANGE", "INCOMPLETE", null, undefined]);
+    expect(rec.flags).toContain("gpt-6.2-sol INCOMPLETE: sol's ./setup failed");
+    const both = weekRecord([{ model: "opus", r: null, verdict: "INCOMPLETE", reason: "a" }, { model: "sol", r: null, verdict: "INCOMPLETE", reason: "b" }], O);
+    expect([both.verdict, both.incomplete_reason]).toEqual(["INCOMPLETE", "claude-opus-5-5: a; gpt-6.2-sol: b"]);
+  });
+  test("an Opus-only week's record is unchanged in shape and carries the Sol-not-run line last", () => {
+    const rec = weekRecord(read(opus, "opus"), O);
+    expect([rec.verdict, rec.flags.at(-1), Object.keys(rec.model_verdicts)]).toEqual(["NO_CHANGE", SOL_LINE, ["claude-opus-5-5"]]);
+  });
+  test("results.md has six rows, one per model and arm, each counting its own model's sessions", () => {
+    const md = resultsMarkdown([...opus, ...solHold], RUN, "t", ["opus", "sol"]);
+    expect(md.split("\n").filter((l) => l.startsWith("| " + String.fromCharCode(96)))).toHaveLength(6);
+    expect(md).toContain("| " + String.fromCharCode(96) + "gpt-6.2-sol#candidate" + String.fromCharCode(96) + " | 390 of 390 | 132 of 390 |");
+    expect(md).toContain("| " + String.fromCharCode(96) + "claude-opus-5-5#no-gstack" + String.fromCharCode(96) + " | 130 of 130 | 130 of 130 |");
+  });
+});

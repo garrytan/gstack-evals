@@ -537,6 +537,7 @@ Each entry gives the meaning, the fix, and these facts:
 | [E_WEEKLY_PIN](#e_weekly_pin) | 2 | U20 |
 | [E_WEEKLY_LAUNCH](#e_weekly_launch) | 2 | U20 |
 | [E_WEEKLY_BUILD](#e_weekly_build) | 2 | U20 |
+| [E_WEEKLY_PREPARE](#e_weekly_prepare) | 2 | U20 |
 | [E_B2_INPUT](#e_b2_input) | 2 | U20 |
 | [E_B2_ARMS](#e_b2_arms) | 2 | U20 |
 | [E_B2_PREPARE](#e_b2_prepare) | 2 | U20 |
@@ -4266,7 +4267,7 @@ Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable
 
 ### E_WEEKLY_LAUNCH
 
-A weekly launch was refused before it started (lanes/weekly-stable/plan.ts guard): the item's projection (spend so far, parts still to run at the planning rates, the open-session reserve and the VM and host reserves) would pass its cap, the week's projection plus the weekly thread's own meter would pass the $645 week stop, or the item is marked done.
+A weekly launch was refused before it started (lanes/weekly-stable/plan.ts guard): the item's projection (spend so far, parts still to run at the planning rates, the open-session reserve and the VM and host reserves) would pass its cap, the week's projection plus the weekly thread's own meter would pass the week stop ($645 for Opus alone, $896 with the GPT-6.2 Sol wing), the item is Sol's in a week that runs Opus alone, or the item is marked done.
 
 Fix: Take the guard's lines to the gstack-evals Captain before launching. A cap raise needs a dated change and a new approval row; nothing launches until the guard passes.
 
@@ -4277,6 +4278,14 @@ Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable
 A weekly arm build or its contamination search failed for a reason other than gstack's own ./setup (lanes/weekly-stable/build.sh or arms.ts): docker, the depth-1 fetch, a tree check or grep failed. A failed ./setup is not this code: the week is INCOMPLETE for that arm.
 
 Fix: Read the arm's build.log in the arms folder, fix the machine or the network, and build again into an empty folder.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: yes. Owner: U20.
+
+### E_WEEKLY_PREPARE
+
+The weekly prepare step for a GPT-6.2 Sol part refused a prepared run (lanes/weekly-stable/prepare-run.ts): it was given another model, a job.json agent names an arm that is not one of the weekly Sol arms (cx-candidate, cx-stable, cx-none), carries a kwarg B2's Codex agent does not take or a told skill, or a gstack arm's manifest pins no gstack sha.
+
+Fix: Run weekly arms manifest and arms check for Sol on this week's build, then prepare the Sol part again. Never edit a manifest or job.json by hand.
 
 Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: yes. Owner: U20.
 

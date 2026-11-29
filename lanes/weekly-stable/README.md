@@ -1,8 +1,8 @@
 # Weekly stable number
 
-Each Saturday at 06:00 UTC, this lane measures gstack's release candidate (the newest commit on gstack's main branch that gstack's release gate reads as green) against gstack's current stable release and against no gstack, on 130 frozen SWE-rebench Python bug fixes with Claude Opus 5.5 in Claude Code. The result is a public record, weekly.json, that gstack's Monday release cut reads: HOLD, GAIN, NO CHANGE or INCOMPLETE, with FLAG lines.
+Each Friday at 22:00 UTC, this lane measures gstack's release candidate (the newest commit on gstack's main branch that gstack's release gate reads as green) against gstack's current stable release and against no gstack, on 130 frozen SWE-rebench Python bug fixes with Claude Opus 5.5 in Claude Code, and, once its pilot passes, with GPT-6.2 Sol in Codex CLI 0.170.0, each model read on its own. The result is a public record, weekly.json, that gstack's Monday release cut reads: HOLD, GAIN, NO CHANGE or INCOMPLETE, with FLAG lines.
 
-The plan: the preregistration [wiki/plans/2026-11-22-geva-573-weekly-stable-prereg](../../wiki/plans/2026-11-22-geva-573-weekly-stable-prereg/README.md), [pre-run change 1](../../wiki/plans/2026-11-22-geva-573-weekly-stable-pre-run-change-1/README.md), [pre-run change 2](../../wiki/plans/2026-11-22-geva-573-weekly-stable-pre-run-change-2/README.md), [pre-run change 3](../../wiki/plans/2026-11-22-geva-573-weekly-stable-pre-run-change-3/README.md), [pre-run change 4](../../wiki/plans/2026-11-22-geva-573-weekly-stable-pre-run-change-4/README.md) and [pre-run change 5](../../wiki/plans/2026-11-22-geva-573-weekly-stable-pre-run-change-5/README.md). Where this page and the plan disagree, the plan wins.
+The plan: the preregistration [wiki/plans/2026-11-22-geva-573-weekly-stable-prereg](../../wiki/plans/2026-11-22-geva-573-weekly-stable-prereg/README.md), [pre-run change 1](../../wiki/plans/2026-11-22-geva-573-weekly-stable-pre-run-change-1/README.md), [pre-run change 2](../../wiki/plans/2026-11-22-geva-573-weekly-stable-pre-run-change-2/README.md), [pre-run change 3](../../wiki/plans/2026-11-22-geva-573-weekly-stable-pre-run-change-3/README.md), [pre-run change 4](../../wiki/plans/2026-11-22-geva-573-weekly-stable-pre-run-change-4/README.md) [pre-run change 5](../../wiki/plans/2026-11-22-geva-573-weekly-stable-pre-run-change-5/README.md) and [pre-run change 6](../../wiki/plans/2026-11-29-geva-612-weekly-stable-pre-run-change-6/README.md). Where this page and the plan disagree, the plan wins.
 
 ## Files
 
@@ -11,6 +11,9 @@ The plan: the preregistration [wiki/plans/2026-11-22-geva-573-weekly-stable-prer
 | pins.ts | Frozen values: bundles, task lists, arms, S390, caps, record fields |
 | resolve.ts, resolve-shim.ts | Names the candidate and stable with gstack's own release-cut code, from a full clone |
 | build.sh | Builds one gstack arm's tar at a sha: depth-1 fetch, gstack's ./setup, deterministic tar |
+| build-codex.sh, codex.Dockerfile | The same for a Sol arm: B2's Codex image through `./setup --host codex --no-browser`, plus the cx-none tar |
+| prepare-run.ts | Each Sol session's Codex agent settings, from B2's (lanes/test-first) |
+| codex-images.json | The Codex 0.170.0 image check for the 130 tasks (B2's record) and the 3 smoke tasks |
 | arms.ts | Arm manifests and checks; the contamination search |
 | plan.ts | The week's seed, parts, launcher profile, projections, approval row and launch guard |
 | read.ts | Session rows, the paired reading, the look, the verdict, the record, the pilot and smoke checks |
@@ -39,6 +42,14 @@ Every command is `bin/gstack-evals weekly ...`. `W` is the week's work folder, f
 10. **Close.** For each k, `host-down W/pk` and `done --ledger $WEEKLY_LEDGERS/ws-<date>-k.jsonl --item ws-<date>-k`; destroy every VM, copy the run records to the crew's private run store with sha256 manifests, report to the gstack-evals Captain and archive the thread.
 
 The one-time pilot runs the same way with the item `weekly-pilot` ($20, two sessions at once) and one part, `pilot`, after steps 2 and 3 on the week's shas; `pilot-report <table.jsonl>` prints PASS or FAIL per arm.
+
+## The Sol wing (pre-run change 6)
+
+Sol is off: `SOL_ENABLED` in pins.ts is false, so resolve writes an Opus-only week and every Sol command refuses. It turns on only after Sol's own pilot passes and a dated change sets it.
+
+- Sol's pilot is the item `weekly-pilot-sol` ($20, two sessions at once), part `sol-pilot`: `build W --model sol`, `arms manifest W --model sol`, `arms check W --model sol` (B2's cx-none.tar beside the built tars), `contamination W --model sol`, then the pilot under its own approval row, and `pilot-report <table.jsonl> --model sol`. It passes on the skill listing and gstack's routing hook log, never on skill-open counts.
+- In a week with Sol, its items are `ws-<date>-sol-1`, `-2` and `-3` ($77 each), its work folders `W/s1`, `W/s2` and `W/s3`, and its parts `sol-smoke` and `sol-s390-1` to `-3`. Start them 30 minutes after Opus's, or pre-pull every image before 22:00 UTC. The launch guard stops the whole week at $896.
+- smoke, look, report and record take `--model sol` or read both models; `report` takes `--stopped [sol=]HOLD|GAIN`. The week is HOLD when either model is, and INCOMPLETE only when both are.
 
 ## Rules that are easy to miss
 
