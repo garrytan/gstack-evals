@@ -8,7 +8,7 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { harborEnv } from "../../lanes/decision-routing/host/controller.ts";
-import { dropKeyEnv, isKeyEnv, keylessEnv, KNOWN_KEY_ENV } from "../../src/trial/env.ts";
+import { dropKeyEnv, fixtureEnvProblem, isKeyEnv, keylessEnv, KNOWN_KEY_ENV, trialEnv, TrialEnvError, type EnvRole } from "../../src/trial/env.ts";
 
 const TOP = join(import.meta.dir, "../..");
 /** The key names configured on this project's machines (Capy project env, 2026-11-22). */
@@ -25,6 +25,30 @@ describe("the shared key filter", () => {
     const env: Record<string, string | undefined> = { ...planted(), ...keep };
     dropKeyEnv(env);
     expect(env).toEqual(keep);
+  });
+
+  /** The eval archive's names (Capy project env, 2026-11-29), and generic key-id and identity names from any issuer. */
+  const ARCHIVE = ["EVAL_ARCHIVE_S3_ENDPOINT", "EVAL_ARCHIVE_S3_BUCKET", "EVAL_ARCHIVE_S3_REGION", "EVAL_ARCHIVE_S3_ACCESS_KEY_ID", "EVAL_ARCHIVE_S3_SECRET_ACCESS_KEY", "EVAL_ARCHIVE_AGE_IDENTITY"];
+  const SHAPED = ["AWS_ACCESS_KEY_ID", "R2_ACCESS_KEY_ID", "SOME_VENDOR_KEY_ID", "AGE_IDENTITY", "SOME_SIGNING_IDENTITY", "EVAL_ARCHIVE_NEW_SETTING"];
+
+  // Value: protects=the eval archive's storage credentials and location never reach Harbor's process or a trial child; fails_when=an EVAL_ARCHIVE_ name, or a *_KEY_ID or *_IDENTITY name, passes keylessEnv or is accepted by trialEnv; why_new=EVAL_ARCHIVE_S3_ACCESS_KEY_ID, the archive's endpoint, bucket, region and age identity matched no key shape; seam=KNOWN_KEY_ENV, KEY_SHAPE, fixtureEnvProblem; no_claim=what the archive holds
+  test("drops and refuses every eval archive name and every *_KEY_ID or *_IDENTITY name", () => {
+    for (const k of [...ARCHIVE, ...SHAPED]) expect({ k, key: isKeyEnv(k) }).toEqual({ k, key: true });
+    for (const k of ARCHIVE) expect(KNOWN_KEY_ENV).toContain(k);
+    const keep = { PATH: "/usr/bin:/bin", HOME: "/home/u" };
+    const planted = Object.fromEntries([...ARCHIVE, ...SHAPED].map((k) => [k, "planted-not-a-key-" + k.toLowerCase()]));
+    expect(keylessEnv({ ...planted, ...keep })).toEqual(keep);
+    const env: Record<string, string | undefined> = { ...planted, ...keep };
+    dropKeyEnv(env);
+    expect(env).toEqual(keep);
+    const roles: EnvRole[] = ["setup", "agent", "check", "proxy"];
+    for (const k of [...ARCHIVE, ...SHAPED]) {
+      expect({ k, problem: fixtureEnvProblem(k) === null }).toEqual({ k, problem: false });
+      for (const role of roles) {
+        expect(() => trialEnv(role, { [k]: "x" }, [], planted)).toThrow(TrialEnvError);
+        if (role !== "proxy") expect(() => trialEnv(role, {}, [k], planted)).toThrow(TrialEnvError);
+      }
+    }
   });
 
   test("the decision-routing controller's Harbor env holds none of them", () => {
