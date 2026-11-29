@@ -439,5 +439,12 @@ describe("credentials never leave by name or value", () => {
     const noCmd = await run(["get", pointerFile, shmDir(), "--custody", custody], { EVAL_ARCHIVE_AGE_IDENTITY: sealedId });
     expect(noCmd.code).toBe(2);
     expect(noCmd.err).toStartWith("E_USAGE ");
+    const existing = shmDir();
+    mkdirSync(existing);
+    writeFileSync(join(existing, "keep.txt"), "not ours\n");
+    const refused = await run(["get", pointerFile, existing, "--custody", custody, "--", "true"], { EVAL_ARCHIVE_AGE_IDENTITY: sealedId });
+    expect(refused.err).toStartWith("E_ARCHIVE_CUSTODY ");
+    expect(readFileSync(join(existing, "keep.txt"), "utf8")).toBe("not ours\n");
+    rmSync(existing, { recursive: true });
   }, 30_000);
 });

@@ -119,6 +119,7 @@ export async function main(argv: string[], io: Io = { out: (s) => process.stdout
 async function get(pointer: ReturnType<typeof parsePointer>, dir: string, exec: string[], custody: string | undefined, store: ReturnType<typeof openStore>, identities: string[], io: Io): Promise<number> {
   if (!exec.length && pointer.sealed) throw new ArchiveError("E_USAGE", "archive get: a sealed manifest needs -- <command>; its plaintext is removed when the command exits");
   const target = resolve(dir);
+  const existed = existsSync(target);
   let child: ReturnType<typeof Bun.spawn> | undefined;
   let signalled = false;
   const onSignal = () => {
@@ -126,7 +127,7 @@ async function get(pointer: ReturnType<typeof parsePointer>, dir: string, exec: 
     child?.kill();
   };
   const lastResort = () => {
-    if (pointer.sealed && existsSync(target)) rmSync(target, { recursive: true, force: true });
+    if (pointer.sealed && !existed && existsSync(target)) rmSync(target, { recursive: true, force: true });
   };
   process.on("SIGINT", onSignal);
   process.on("SIGTERM", onSignal);
