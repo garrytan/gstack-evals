@@ -179,7 +179,7 @@ These results have no numbers here, because they haven't yet had both checks the
 
 **gstack's destructive-command guard**
 
-- **Catches more, asks less, exploratory replay**: replaying 254,322 agent shell commands, the guard on stable v1.102.1.0 caught 930 of 948 destructive commands (98.1%, 95% range 97.0 to 98.8), up from 443 on gstack main before the change, and asked on 0.39% of harmless ones, down from 1.40%. Most destructive commands came from Terminal-Bench 2, and headless runs only warn. [Replay](../wiki/board/2026-11-21-geva-560-destructive-guard-before-after/README.md), [correction](../wiki/board/2026-11-22-geva-560-destructive-guard-counts-correction/README.md)
+- **Catches more, asks less, exploratory replay**: replaying 254,322 agent shell commands, the guard on stable v1.102.1.0 caught 930 of 948 destructive commands (98.1%, 95% range 97.0 to 98.8), up from 443 on gstack main before the change, and asked on 0.39% of harmless ones, down from 1.40%. Most destructive commands came from Terminal-Bench 2. In headless runs the guard's asks become warnings, but its denies still block. [Replay](../wiki/board/2026-11-21-geva-560-destructive-guard-before-after/README.md), [correction](../wiki/board/2026-11-22-geva-560-destructive-guard-counts-correction/README.md)
 
 **Asking the user only when needed**
 
