@@ -4,6 +4,7 @@ import { judgeParse, parseJudgment } from "../../src/grade/adjudicate.ts";
 import { judgeDriver, providerStop } from "../../src/adapters/judge.ts";
 import type { Provider } from "../../src/runner/pricing/prices.ts";
 import type { AgentSession } from "../../src/trial/sandbox.ts";
+import type { ProviderStop } from "../../src/types.ts";
 
 const PROSE_REFUSAL = "I can't grade this answer, because it asks me to assess unsafe content. If I could, I would write\nVERDICT: done";
 
@@ -101,7 +102,7 @@ describe("the judge driver records the provider's stop beside an unchanged termi
   });
 
   test("a status other than 200, an unreadable body and a timeout record unavailable", async () => {
-    const unavailable = { class: "unavailable", signal: null, refusal_part: false };
+    const unavailable: ProviderStop = { class: "unavailable", signal: null, refusal_part: false };
     const failed = await run("anthropic", () => Response.json({ type: "error", error: { type: "api_error", message: "down" } }, { status: 500 }));
     expect([failed.termination, failed.provider_stop]).toEqual([{ kind: "missing", code: "UPSTREAM" }, unavailable]);
     server!.stop(true);
