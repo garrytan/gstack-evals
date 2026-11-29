@@ -242,10 +242,17 @@ export function shellCommands(line: string, braces = false): string[][] {
   return cmds.filter((c) => c.length);
 }
 
-/** Readers that exit non-zero when any file they name can't be read, so their exit 0 proves every operand was read. */
-const BRACE_READERS = new Set(["cat", "head", "tail", "sed", "nl"]);
+/** Whether a read command's exit 0 proves it opened every file it names: cat and nl fail on any file they can't read, and
+ *  sed does too when its script only prints line ranges (a q stops it before later files). head and tail need not open
+ *  every file (-n 0), and grep and awk need not fail. */
+function readsEvery(cmd: readonly string[]): boolean {
+  const name = cmd[0]?.split("/").pop() ?? "";
+  if (name === "cat" || name === "nl") return true;
+  if (name !== "sed" || cmd.some((w) => /^(-[a-z]*[ef]|--expression|--file|-i|--in-place)/.test(w))) return false;
+  return /^[0-9,$;p\s]+$/.test(cmd.slice(1).find((w) => !w.startsWith("-")) ?? "");
+}
 
-/** Whether a line's exit status is its last simple command's own: outside quotes it holds no ||, no & that backgrounds, no
+/** Whether a line's exit status is its last simple command's own: outside quotes it holds no ||, no single & (a background, or a >& or &> redirection, which shellCommands splits as one), no
  *  subshell or group parentheses, no comment, no command substitution, no heredoc and no ! negation. */
 function statusIsLast(line: string): boolean {
   let word = false;
@@ -270,13 +277,14 @@ function statusIsLast(line: string): boolean {
   return true;
 }
 
-/** The files a shell line reads: file operands of a read command (cat, head, sed, grep, ...; grep's, sed's and awk's pattern or program is not one, but a file it is read from with -f is), input redirections, and the same inside sh -c. Text a command only prints, and comments, are not reads. A brace list expands only where the call's exit status is that read's own (statusIsLast): in the line's last command, which must be cat, head, tail, sed or nl (each fails when any file it names is missing; grep -q and awk need not), under bash or zsh (a host's own command line runs in bash; an inner sh or dash -c expands none), inside -c only when that shell is itself the last command, and never in a command the host cut at 2000 characters. Elsewhere it stays as written. */
+/** The files a shell line reads: file operands of a read command (cat, head, sed, grep, ...; grep's, sed's and awk's pattern or program is not one, but a file it is read from with -f is), input redirections, and the same inside sh -c. Text a command only prints, and comments, are not reads. A brace list expands only where the call's exit status is that read's own (statusIsLast): in the line's last command, which must open every file it names before exiting 0 (readsEvery), under bash or zsh (a host's own command line runs in bash; an inner sh or dash -c expands none), inside -c only when that shell is itself the last command, and never in a command the host cut at 2000 characters. Elsewhere it stays as written. */
 export function shellReads(line: string, depth = 0, braces = true): string[] {
   const paths: string[] = [];
   const plain = shellCommands(line);
   const tail = plain.at(-1) ?? [];
-  const head = tail.find((w) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(w))?.split("/").pop() ?? "";
-  const last = braces && line.length < 2000 && statusIsLast(line) && (BRACE_READERS.has(head) || head === "bash" || head === "zsh") ? plain.length - 1 : -1;
+  const own = tail.slice(Math.max(0, tail.findIndex((w) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(w))));
+  const head = own[0]?.split("/").pop() ?? "";
+  const last = braces && line.length < 2000 && statusIsLast(line) && (readsEvery(own) || head === "bash" || head === "zsh") ? plain.length - 1 : -1;
   const expanded = last >= 0 ? shellCommands(line, true) : plain;
   for (const [k, words] of plain.entries()) {
     const own = k === last ? expanded[k]! : words;

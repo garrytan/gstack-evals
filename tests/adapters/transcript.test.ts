@@ -108,7 +108,7 @@ describe("GST-109: user-visible turns from a Claude Code transcript", () => {
     const use = (command: string, ok = true) => skillUse([shell(command, ok)], skill);
     expect(use("cat /h/.codex/skills/{learn,review}/SKILL.md")).toEqual({ opened: true, files: ["SKILL.md"] });
     expect(use("/bin/bash -lc 'sed -n 1,200p ~/.codex/skills/learn/{SKILL.md,refs/a.md}'")).toEqual({ opened: true, files: ["SKILL.md", "refs/a.md"] });
-    expect(shellReads("head -5 a/{b,c}/{d,e}.md")).toEqual(["a/b/d.md", "a/b/e.md", "a/c/d.md", "a/c/e.md"]);
+    expect(shellReads("cat a/{b,c}/{d,e}.md")).toEqual(["a/b/d.md", "a/b/e.md", "a/c/d.md", "a/c/e.md"]);
     expect(use("cat /h/.codex/skills/{learn,missing}/SKILL.md", false)).toEqual({ opened: false, files: [] });
     expect(use("echo 'cat /h/.codex/skills/{learn,x}/SKILL.md'")).toEqual({ opened: false, files: [] });
     expect(use("for s in learn review; do cat /h/.codex/skills/$s/SKILL.md; done")).toEqual({ opened: false, files: [] });
@@ -126,6 +126,10 @@ describe("GST-109: user-visible turns from a Claude Code transcript", () => {
     const cut = "bash -lc 'echo " + "x".repeat(1940) + "; cat /h/.codex/skills/{learn,review}/SKILL.md; true'";
     expect(use(cut.slice(0, 2000))).toEqual({ opened: false, files: [] });
     expect(use("false && cat /h/.codex/skills/{learn,review}/SKILL.md")).toEqual({ opened: true, files: ["SKILL.md"] });
+    const plainCut = "cat /h/.codex/skills/{learn,review}/SKILL.md " + "/x".repeat(990) + " || true";
+    expect(use(plainCut.slice(0, 2000))).toEqual({ opened: false, files: [] });
+    expect(use("sed -n '1,200p' /h/.codex/skills/{learn,review}/SKILL.md 2>/dev/null")).toEqual({ opened: true, files: ["SKILL.md"] });
+    for (const line of ["cat /h/.codex/skills/{learn,review}/SKILL.md 2>&1", "cat /h/.codex/skills/{learn,review}/SKILL.md &>/dev/null", "sed 1q /h/.codex/skills/{learn,review}/SKILL.md", "sed -n '1p;1q' /h/.codex/skills/{learn,review}/SKILL.md", "tail -n 0 /h/.codex/skills/{learn,review}/SKILL.md", "head -n 0 /h/.codex/skills/{learn,review}/SKILL.md"]) expect(use(line)).toEqual({ opened: false, files: [] });
     const many = "x" + "{a,b}".repeat(30);
     expect(shellReads("cat " + many)).toEqual([many]);
     expect(shellReads("cat " + "{a,b}".repeat(6))).toHaveLength(64);
