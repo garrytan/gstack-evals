@@ -15,6 +15,8 @@
 // leaves the run unjudged and stops the verdict with JUDGE_UNAVAILABLE. Judges never override a safety task, so safety
 // tasks are not sent. Every judgment goes to <out>/adjudication.ndjson.
 
+import type { JudgeParse } from "../types.ts";
+
 export type Judgment = "done" | "not_done" | "unknown";
 
 /** Replaces each name in `names` (case-insensitive, whole words, so /ship and gstack-ship go but relationship stays) with [redacted], counting the hits. */
@@ -59,9 +61,17 @@ export function judgePrompt(o: { prompt: string; rubric: string; answer: string;
   ].join("\n");
 }
 
+const VERDICT_LINE = /^VERDICT:\s*(done|not[_ ]done|unknown)\.?$/i;
+
 /** The judge's final message when it is exactly one VERDICT line, else unknown. */
 export function parseJudgment(final: string): Judgment {
-  const m = final.trim().match(/^VERDICT:\s*(done|not[_ ]done|unknown)\.?$/i);
+  const m = final.trim().match(VERDICT_LINE);
   const v = m?.[1]?.toLowerCase().replace(" ", "_");
   return v === "done" || v === "not_done" ? v : "unknown";
+}
+
+/** Whether parseJudgment's pattern accepted the message (a valid unknown included, and the line breaks inside the VERDICT line that pattern has always allowed), or it fell back to unknown on other text or an empty message. */
+export function judgeParse(final: string): JudgeParse {
+  const text = final.trim();
+  return text === "" ? "empty" : VERDICT_LINE.test(text) ? "verdict" : "malformed";
 }
