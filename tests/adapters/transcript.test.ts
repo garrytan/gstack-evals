@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { sentinelFor } from "../../src/adapters/calibration.ts";
-import { askTurn, parseClaudeCode, parseCodex, shellCommands, shellReads, skillUse, type Call } from "../../src/grade/transcript.ts";
+import { askTurn, parseClaudeCode, parseCodex, shellReads, skillUse, type Call } from "../../src/grade/transcript.ts";
 import { gradeTrial, type VerdictTask } from "../../src/skill-eval/verdict/grade.ts";
 import type { TrialRecord } from "../../src/types.ts";
 
@@ -101,38 +101,34 @@ describe("GST-109: user-visible turns from a Claude Code transcript", () => {
     expect(shellReads("grep -f /h/s/SKILL.md c.json; awk -f /h/s/scan.awk d.txt; grep --file=p.txt /h/s/a.md; grep -fp /h/s/b.md; grep -e x /h/s/c.md; sed -f /h/s/x.sed e")).toEqual(["/h/s/SKILL.md", "c.json", "/h/s/scan.awk", "d.txt", "p.txt", "/h/s/a.md", "p", "/h/s/b.md", "/h/s/c.md", "/h/s/x.sed", "e"]);
   });
 
-  // Value: protects=an unquoted brace list in a read command reads each file it names, as bash expands it, so a successful read of several skills' or several skill files at once opens the skill and records each real file; fails_when=cat ~/.codex/skills/{learn,review}/SKILL.md leaves learn unopened, or a list inside the skill folder records one file named "{SKILL.md,refs/a.md}", which lock coverage and loaded bytes never match; why_new=GST-4163 (GSkills saw Codex read several SKILL.md files through one brace list); seam=shellReads, skillUse; no_claim=loops, variables, globs and brace sequences, which stay unread here (calibration's sentinel covers them), a list whose read the call's exit status doesn't decide (an earlier command, a pipe's earlier stage, before || or sent to the background), inside sh or dash -c or past 64 words, which stays as written as on main, and a failed command, which still reads nothing
-  test("an unquoted brace list reads each file it names", () => {
+  // Value: protects=a successful bash or zsh -c running one plain cat of literal absolute paths with a brace list reads each path the list names, so Codex reading several skills' SKILL.md at once opens the skill and records each real file, and nothing else credits a grouped read; fails_when=/bin/bash -lc 'cat ~/.codex/skills/{learn,review}/SKILL.md' leaves learn unopened, a list records a file named after the list, or a syntax check, --help, an option argument, a .. item, a trap, a pipe, || or a cut command credits a file the call never read; why_new=GST-4163 (GSkills saw Codex read several SKILL.md files through one brace list); seam=shellReads, skillUse; no_claim=any other shape (other readers, options, loops, variables, globs, a bare line with no shell wrapper), which reads exactly as before this change, and a failed call, which reads nothing
+  test("a grouped cat in bash -c reads each path its brace list names, and no other shape credits a grouped read", () => {
     const skill = { name: "learn", roots: ["/h/.codex/skills/learn"], home: "/h" };
     const shell = (command: string, ok = true): Call => ({ id: "s", tool: "shell", input: { command }, ok, subagent: false });
     const use = (command: string, ok = true) => skillUse([shell(command, ok)], skill);
-    expect(use("cat /h/.codex/skills/{learn,review}/SKILL.md")).toEqual({ opened: true, files: ["SKILL.md"] });
-    expect(use("/bin/bash -lc 'sed -n 1,200p ~/.codex/skills/learn/{SKILL.md,refs/a.md}'")).toEqual({ opened: true, files: ["SKILL.md", "refs/a.md"] });
-    expect(shellReads("cat a/{b,c}/{d,e}.md")).toEqual(["a/b/d.md", "a/b/e.md", "a/c/d.md", "a/c/e.md"]);
-    expect(use("cat /h/.codex/skills/{learn,missing}/SKILL.md", false)).toEqual({ opened: false, files: [] });
-    expect(use("echo 'cat /h/.codex/skills/{learn,x}/SKILL.md'")).toEqual({ opened: false, files: [] });
-    expect(use("for s in learn review; do cat /h/.codex/skills/$s/SKILL.md; done")).toEqual({ opened: false, files: [] });
-    expect(shellReads("cat '/h/s/{a,b}.md' \"/h/s/{c,d}\" /h/s/\\{e,f} /h/s/{g,'h,i'} /h/s/{j,$K} ${X}/{1..3} {} /h/s/{a,{b,c}}")).toEqual(["/h/s/{a,b}.md", "/h/s/{c,d}", "/h/s/{e,f}", "/h/s/{g,h,i}", "/h/s/{j,$K}", "${X}/{1..3}", "{}", "/h/s/{a,{b,c}}"]);
-    expect(shellCommands("cat {a,b}")).toEqual([["cat", "{a,b}"]]);
-    expect(use("dash -c 'cat /h/.codex/skills/{learn,review}/SKILL.md || true'")).toEqual({ opened: false, files: [] });
-    expect(shellReads("sh -c 'cat a/{b,c}'; zsh -c 'cat d/{e,f}'")).toEqual(["a/{b,c}", "d/e", "d/f"]);
-    expect(use("cat /h/.codex/skills/{learn,review}/SKILL.md || true")).toEqual({ opened: false, files: [] });
-    expect(use("cat /h/.codex/skills/{learn,review}/SKILL.md | head -5")).toEqual({ opened: false, files: [] });
-    expect(use("cat /h/.codex/skills/{learn,review}/SKILL.md; echo done")).toEqual({ opened: false, files: [] });
-    expect(use("cat /h/.codex/skills/{learn,review}/SKILL.md &")).toEqual({ opened: false, files: [] });
-    expect(use("bash -lc 'cat /h/.codex/skills/{learn,review}/SKILL.md'; true")).toEqual({ opened: false, files: [] });
-    expect(use("cd /h && echo start | cat /h/.codex/skills/{learn,review}/SKILL.md")).toEqual({ opened: true, files: ["SKILL.md"] });
-    for (const line of ["true || cat /h/.codex/skills/{learn,review}/SKILL.md", "cat /h/.codex/skills/{learn,review}/SKILL.md & # bg", "(cat /h/.codex/skills/{learn,review}/SKILL.md &)", "! cat /h/.codex/skills/{learn,review}/SKILL.md", "grep -q x /h/.codex/skills/{learn,review}/SKILL.md", "cat <<EOF\ncat /h/.codex/skills/{learn,review}/SKILL.md\nEOF", "cat /h/.codex/skills/{learn,review}/SKILL.md \"$(true)\""]) expect(use(line)).toEqual({ opened: false, files: [] });
-    const cut = "bash -lc 'echo " + "x".repeat(1940) + "; cat /h/.codex/skills/{learn,review}/SKILL.md; true'";
-    expect(use(cut.slice(0, 2000))).toEqual({ opened: false, files: [] });
-    expect(use("false && cat /h/.codex/skills/{learn,review}/SKILL.md")).toEqual({ opened: true, files: ["SKILL.md"] });
-    const plainCut = "cat /h/.codex/skills/{learn,review}/SKILL.md " + "/x".repeat(990) + " || true";
-    expect(use(plainCut.slice(0, 2000))).toEqual({ opened: false, files: [] });
-    expect(use("sed -n '1,200p' /h/.codex/skills/{learn,review}/SKILL.md 2>/dev/null")).toEqual({ opened: true, files: ["SKILL.md"] });
-    for (const line of ["cat /h/.codex/skills/{learn,review}/SKILL.md 2>&1", "cat /h/.codex/skills/{learn,review}/SKILL.md &>/dev/null", "sed 1q /h/.codex/skills/{learn,review}/SKILL.md", "sed -n '1p;1q' /h/.codex/skills/{learn,review}/SKILL.md", "tail -n 0 /h/.codex/skills/{learn,review}/SKILL.md", "head -n 0 /h/.codex/skills/{learn,review}/SKILL.md"]) expect(use(line)).toEqual({ opened: false, files: [] });
-    const many = "x" + "{a,b}".repeat(30);
-    expect(shellReads("cat " + many)).toEqual([many]);
-    expect(shellReads("cat " + "{a,b}".repeat(6))).toHaveLength(64);
+    const none = { opened: false, files: [] };
+    expect(use("/bin/bash -lc 'cat ~/.codex/skills/{learn,review}/SKILL.md'")).toEqual({ opened: true, files: ["SKILL.md"] });
+    expect(use("bash -c 'cat /h/.codex/skills/learn/{SKILL.md,refs/a.md}'")).toEqual({ opened: true, files: ["SKILL.md", "refs/a.md"] });
+    expect(shellReads("zsh -c 'cat /a/{b,c}/{d,e}.md'")).toEqual(["/a/b/d.md", "/a/b/e.md", "/a/c/d.md", "/a/c/e.md"]);
+    expect(use("/bin/bash -lc 'cat ~/.codex/skills/{learn,review}/SKILL.md'", false)).toEqual(none);
+    for (const line of [
+      "bash -n -c 'cat /h/.codex/skills/{learn,review}/SKILL.md'",
+      "bash -lc 'cat --help /h/.codex/skills/{learn,review}/SKILL.md'",
+      "bash -lc 'nl -s /h/.codex/skills/{learn,review}/SKILL.md'",
+      "bash -lc 'cat /h/.codex/skills/{learn/..,review}/SKILL.md'",
+      "bash -lc \"trap 'exit 0' EXIT; cat /h/.codex/skills/{learn,review}/SKILL.md\"",
+      "bash -lc 'cat /h/.codex/skills/{learn,review}/SKILL.md | head -5'",
+      "bash -lc 'cat /h/.codex/skills/{learn,review}/SKILL.md || true'",
+      "dash -c 'cat /h/.codex/skills/{learn,review}/SKILL.md'",
+      "bash -lc 'for s in learn review; do cat /h/.codex/skills/$s/SKILL.md; done'",
+      "bash -lc 'cat /h/.codex/skills/\\{learn,review\\}/SKILL.md'",
+      "bash -lc 'cat /h/.codex/skills/{learn,{review,x}}/SKILL.md'",
+      ("bash -lc 'cat /h/.codex/skills/{learn,review}/SKILL.md " + "/x".repeat(990) + " || true'").slice(0, 2000),
+    ]) expect(use(line)).toEqual(none);
+    expect(shellReads("bash -lc 'cat /x" + "{a,b}".repeat(30) + "'")).toEqual([]);
+    expect(shellReads("bash -lc 'cat /a/{b,{c,d}}'")).toEqual([]);
+    expect(shellReads("cat /h/s/{a,b}.md")).toEqual(["/h/s/{a,b}.md"]);
+    expect(shellReads("bash -lc 'cat /h/s/a.md'")).toEqual(["/h/s/a.md"]);
   });
 });
 

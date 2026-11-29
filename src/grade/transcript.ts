@@ -11,8 +11,8 @@
 // calls[] lists every tool call, the main agent's and its subagents', with its tool, a short input and whether its
 // result came back without an error. The skill counts as opened only on a call whose result succeeded: a Skill call
 // naming it, a Read of a file under one of its roots, or a shell command that reads a file there: a file operand of a
-// read command (cat, head, sed, grep, ...) or an input redirection, also inside sh -c, with an unquoted brace list read as
-// the files it names, never text a command only prints. A failed Skill call
+// read command (cat, head, sed, grep, ...) or an input redirection, also inside sh -c, never text a command only prints, and
+// each path a brace list names in the one shape groupedCatReads credits. A failed Skill call
 // (the none arm asking for a skill it does not hold) is not an open.
 //
 // Calibration adds a proof that needs no command parsing. The arm's calibration copy ends with a sentinel only that copy
@@ -158,45 +158,24 @@ const SHELLS = new Set(["sh", "bash", "zsh", "dash"]);
 /** Readers whose first operand is a pattern or program, not a file, unless -e or -f carries it. */
 const PATTERN_FIRST = new Set(["grep", "sed", "awk"]);
 
-/** The most words one brace-listed word expands into; past it the word stays as written. */
-const BRACE_WORDS = 64;
-
-/** A word's brace lists expanded as bash does (a{b,c}d is abd acd), where lit marks the characters no quote or backslash
- *  protected. Only a list with an unquoted comma and literal items expands: a group with a quoted or escaped character, a
- *  $ or a backquote inside it, ${...}, a sequence such as {1..3} and a group with no comma stay as written, and a word
- *  with a nested list, or one that would expand past BRACE_WORDS words, is left whole. */
-function expandBraces(word: string, lit: readonly boolean[]): string[] {
-  const out: string[] = [];
-  const walk = (w: string, l: readonly boolean[]): boolean => {
-    for (let i = 0; i < w.length; i++) {
-      if (w[i] !== "{" || !l[i] || w[i - 1] === "$") continue;
-      const commas: number[] = [];
-      let j = i + 1;
-      for (; j < w.length && !(w[j] === "}" && l[j]); j++) if (w[j] === "," && l[j]) commas.push(j);
-      if (j >= w.length || !commas.length) continue;
-      const inner = w.slice(i + 1, j);
-      if (inner.includes("{")) return false;
-      if (/[$`]/.test(inner) || l.slice(i + 1, j).some((x) => !x)) continue;
-      const cuts = [i, ...commas, j];
-      return cuts.slice(1).every((end, k) => {
-        const start = cuts[k]! + 1;
-        return walk(w.slice(0, i) + w.slice(start, end) + w.slice(j + 1), [...l.slice(0, i), ...l.slice(start, end), ...l.slice(j + 1)]);
-      });
-    }
-    out.push(w);
-    return out.length <= BRACE_WORDS;
-  };
-  return walk(word, lit) ? out : [word];
+interface Word {
+  text: string;
+  /** Per character: true when no quote or backslash protected it. */
+  lit: boolean[];
 }
 
-/** A shell line's simple commands, each as its words with quotes removed; ;, &, |, newlines and parentheses split commands, < and > are words of their own, and a # that starts a word comments out the rest of its line. With braces, an unquoted brace list expands into its words (expandBraces). */
-export function shellCommands(line: string, braces = false): string[][] {
-  const cmds: string[][] = [[]];
+/** A shell line's simple commands, each as its words with quotes removed; ;, &, |, newlines and parentheses split commands, < and > are words of their own, and a # that starts a word comments out the rest of its line. */
+export function shellCommands(line: string): string[][] {
+  return shellWords(line).map((c) => c.map((w) => w.text));
+}
+
+function shellWords(line: string): Word[][] {
+  const cmds: Word[][] = [[]];
   let word = "";
   let lit: boolean[] = [];
   let inWord = false;
   const flush = () => {
-    if (inWord) cmds.at(-1)!.push(...(braces ? expandBraces(word, lit) : [word]));
+    if (inWord) cmds.at(-1)!.push({ text: word, lit });
     word = "";
     lit = [];
     inWord = false;
@@ -227,7 +206,7 @@ export function shellCommands(line: string, braces = false): string[][] {
       if (cmds.at(-1)!.length) cmds.push([]);
     } else if (ch === "<" || ch === ">") {
       flush();
-      cmds.at(-1)!.push(ch);
+      cmds.at(-1)!.push({ text: ch, lit: [true] });
     } else if (ch === "#" && !inWord) {
       const end = line.indexOf("\n", i);
       i = end < 0 ? line.length : end - 1;
@@ -242,60 +221,73 @@ export function shellCommands(line: string, braces = false): string[][] {
   return cmds.filter((c) => c.length);
 }
 
-/** Whether a read command's exit 0 proves it opened every file it names: cat and nl fail on any file they can't read, and
- *  sed does too when its script only prints line ranges (a q stops it before later files). head and tail need not open
- *  every file (-n 0), and grep and awk need not fail. */
-function readsEvery(cmd: readonly string[]): boolean {
-  const name = cmd[0]?.split("/").pop() ?? "";
-  if (name === "cat" || name === "nl") return true;
-  if (name !== "sed" || cmd.some((w) => /^(-[a-z]*[ef]|--expression|--file|-i|--in-place)/.test(w))) return false;
-  return /^[0-9,$;p\s]+$/.test(cmd.slice(1).find((w) => !w.startsWith("-")) ?? "");
-}
+/** The most paths one brace-listed operand may expand into. */
+const BRACE_WORDS = 64;
 
-/** Whether a line's exit status is its last simple command's own: outside quotes it holds no ||, no single & (a background, or a >& or &> redirection, which shellCommands splits as one), no
- *  subshell or group parentheses, no comment, no command substitution, no heredoc and no ! negation. */
-function statusIsLast(line: string): boolean {
-  let word = false;
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i]!;
-    if (ch === "'") {
-      const end = line.indexOf("'", i + 1);
-      if (end < 0) return false;
-      i = end;
-    } else if (ch === '"') {
+/** An operand's brace lists expanded as bash does (a{b,c}d is abd acd): null when it holds none, [] when a list it holds
+ *  can't be expanded here (a quoted or escaped character, $, a backquote or a nested brace inside it, more than
+ *  BRACE_WORDS paths), so such an operand credits nothing rather than a file named after the list. */
+function expandBraces(word: Word): string[] | null {
+  const out: string[] = [];
+  let grouped = false;
+  const walk = (w: string, l: readonly boolean[]): boolean => {
+    for (let i = 0; i < w.length; i++) {
+      if (w[i] !== "{" || !l[i] || w[i - 1] === "$") continue;
+      const commas: number[] = [];
       let j = i + 1;
-      for (; j < line.length && line[j] !== '"'; j++) if (line[j] === "\\") j++;
-      if (j >= line.length || /\$\(|`/.test(line.slice(i, j))) return false;
-      i = j;
-    } else if (ch === "\\") i++;
-    else if (ch === "|" && line[i + 1] === "|") return false;
-    else if (ch === "&" && line[i + 1] === "&") i++;
-    else if (ch === "&" || ch === "(" || ch === ")" || ch === "`" || (ch === "#" && !word) || (ch === "<" && line[i + 1] === "<")) return false;
-    else if (ch === "!" && !word && /\s/.test(line[i + 1] ?? " ")) return false;
-    word = !/[\s;|&]/.test(ch);
-  }
-  return true;
+      for (; j < w.length && !(w[j] === "}" && l[j]); j++) if (w[j] === "," && l[j]) commas.push(j);
+      if (j >= w.length || !commas.length) continue;
+      grouped = true;
+      const inner = w.slice(i + 1, j);
+      if (/[{$`]/.test(inner) || l.slice(i + 1, j).some((x) => !x)) return false;
+      const cuts = [i, ...commas, j];
+      return cuts.slice(1).every((end, k) => {
+        const start = cuts[k]! + 1;
+        return walk(w.slice(0, i) + w.slice(start, end) + w.slice(j + 1), [...l.slice(0, i), ...l.slice(start, end), ...l.slice(j + 1)]);
+      });
+    }
+    out.push(w);
+    return out.length <= BRACE_WORDS;
+  };
+  const ok = walk(word.text, word.lit);
+  return grouped ? (ok ? out : []) : null;
 }
 
-/** The files a shell line reads: file operands of a read command (cat, head, sed, grep, ...; grep's, sed's and awk's pattern or program is not one, but a file it is read from with -f is), input redirections, and the same inside sh -c. Text a command only prints, and comments, are not reads. A brace list expands only where the call's exit status is that read's own (statusIsLast): in the line's last command, which must open every file it names before exiting 0 (readsEvery), under bash or zsh (a host's own command line runs in bash; an inner sh or dash -c expands none), inside -c only when that shell is itself the last command, and never in a command the host cut at 2000 characters. Elsewhere it stays as written. */
-export function shellReads(line: string, depth = 0, braces = true): string[] {
+/** A grouped read, credited only in one positive shape: the whole call is bash or zsh -c (or -lc) running one cat with no
+ *  options, assignments, redirections, substitutions, globs or control flow, whose every operand is a literal absolute or
+ *  ~/ path. Bash and zsh expand the brace lists, and cat exits 0 only when it read every file, so a successful call read
+ *  each listed path. An expanded path with a . or .. segment or a list that can't be expanded reads nothing (unknown), and
+ *  a command the host cut at 2000 characters (short) is never in this shape, because the cut may have dropped what followed.
+ *  Any other line, and a line in this shape with no brace list, is null: shellReads reads it as before. */
+function groupedCatReads(line: string): string[] | null {
+  if (line.length >= 2000) return null;
+  const outer = shellCommands(line);
+  if (outer.length !== 1 || outer[0]!.length !== 3) return null;
+  const [shell, flag, script] = outer[0]!;
+  if (!["bash", "zsh"].includes(shell!.split("/").pop()!) || !/^-(l?c|cl)$/.test(flag!) || /[#$`*?[\]]/.test(script!)) return null;
+  const inner = shellWords(script!);
+  if (inner.length !== 1 || inner[0]![0]?.text !== "cat" || inner[0]!.length < 2) return null;
+  const operands = inner[0]!.slice(1);
+  if (operands.some((w) => !/^(\/|~\/)/.test(w.text) || /[<>]/.test(w.text))) return null;
+  const expanded = operands.map(expandBraces);
+  if (expanded.every((e) => e === null)) return null;
+  return expanded.flatMap((e, k) => e ?? [operands[k]!.text]).filter((p) => /^(\/|~\/)/.test(p) && !p.split("/").some((s) => s === "." || s === ".."));
+}
+
+/** The files a shell line reads: file operands of a read command (cat, head, sed, grep, ...; grep's, sed's and awk's pattern or program is not one, but a file it is read from with -f is), input redirections, and the same inside sh -c. Text a command only prints, and comments, are not reads. */
+export function shellReads(line: string, depth = 0): string[] {
+  const grouped = depth === 0 ? groupedCatReads(line) : null;
+  if (grouped) return grouped;
   const paths: string[] = [];
-  const plain = shellCommands(line);
-  const tail = plain.at(-1) ?? [];
-  const own = tail.slice(Math.max(0, tail.findIndex((w) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(w))));
-  const head = own[0]?.split("/").pop() ?? "";
-  const last = braces && line.length < 2000 && statusIsLast(line) && (readsEvery(own) || head === "bash" || head === "zsh") ? plain.length - 1 : -1;
-  const expanded = last >= 0 ? shellCommands(line, true) : plain;
-  for (const [k, words] of plain.entries()) {
-    const own = k === last ? expanded[k]! : words;
-    const start = own.findIndex((w) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(w));
+  for (const words of shellCommands(line)) {
+    const start = words.findIndex((w) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(w));
     if (start < 0) continue;
-    const cmd = own.slice(start);
+    const cmd = words.slice(start);
     const name = cmd[0]!.split("/").pop()!;
     for (let i = 0; i < cmd.length; i++) if (cmd[i] === "<" && cmd[i + 1]) paths.push(cmd[i + 1]!);
     if (SHELLS.has(name) && depth < 2) {
       const flag = cmd.findIndex((w, i) => i > 0 && /^-[a-z]*c[a-z]*$/.test(w));
-      if (flag > 0 && cmd[flag + 1]) paths.push(...shellReads(cmd[flag + 1]!, depth + 1, k === last && (name === "bash" || name === "zsh")));
+      if (flag > 0 && cmd[flag + 1]) paths.push(...shellReads(cmd[flag + 1]!, depth + 1));
       continue;
     }
     if (!READERS.has(name)) continue;
