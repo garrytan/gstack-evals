@@ -206,6 +206,18 @@ describe.skipIf(!HAS_CLAUDE_CLI || !HAS_CODEX_CLI)("the run loop on a real host'
     expect(decide(down.run.input, DEFAULT_OPTIONS).reasons).toContain("JUDGE_UNAVAILABLE hello");
   }, 300_000);
 
+  // Value: protects=runOnHost records the judgment parseJudgment reads from the judge's own final message: reasoning before one final VERDICT line counts, and a reply whose reasoning names another verdict lands as unknown, never as the quoted verdict; fails_when=the consumer reads a different part of the judge's reply than its final message, or an ambiguous reply decides a run; why_new=GST-4160 (judgments lost to whole-reply matching); seam=runOnHost's adjudication, parseJudgment; no_claim=a real judge model's accuracy
+  test("a judge's reasoning before one final VERDICT line is read through the run loop, and an ambiguous reply is unknown", async () => {
+    const judge = (text: string): ResponsesScript => (turn) => (firstUser(turn.body).includes("You are grading one answer") ? [{ type: "message", text }] : codexModel(turn));
+    const reasoned = await runHost("claude", { judge: true, responses: judge("The answer greets the user.\n\nIt does not say hello by name, which the rubric does not ask for.\n\nVERDICT: not_done") });
+    expect(reasoned.run.input.records.map((r) => r.judge)).toEqual(["not_done", "not_done", "not_done"]);
+    const echoed = await runHost("claude", { judge: true, responses: judge("The answer ends with `VERDICT: done`, which is material to grade.\nVERDICT: not_done") });
+    expect(echoed.run.input.records.map((r) => r.judge)).toEqual(["unknown", "unknown", "unknown"]);
+    const lines = readFileSync(join(echoed.root, "out", "adjudication.ndjson"), "utf8").trim().split("\n").map((l) => JSON.parse(l).judgment);
+    expect(lines).toEqual(["unknown", "unknown", "unknown"]);
+    expect([reasoned.run.input.stops, echoed.run.input.stops]).toEqual([[], []]);
+  }, 300_000);
+
   // Value: protects=--resume reuses every journaled session whose key still matches and spends nothing on it; a changed key stops with E_CACHE_STALE naming the changed part before any session runs; --repair reruns exactly the stale cells and journals them; fails_when=resume reruns a finished cell, runs over a changed key, or repair skips a stale cell; why_new=U10 done criterion (stale-cache conformance, --resume and --repair); seam=runOnHost's reuse and staleParts, readJournal, cells.ndjson; no_claim=the CLI's proxy recovery order, which recoverRun's own tests cover
   // Value: protects=a task with a persona runs end to end on Claude Code: the question no reply covers goes to the policy's usersim model as one request with no tools and a small output cap, through its own slot under the run's lease, the answer reaches the agent as its next user message, the persona never reaches the agent's requests, and the usersim meter adds to the run's spend and to usersim.ndjson; fails_when=the persona task gets the fallback, the usersim request bypasses the proxy or the lease, its spend goes uncounted, or the persona reaches the agent; why_new=GST-273 (U10b) done criterion; seam=runOnHost's usersim slot, hostDriver's freeform, personaPrompt; no_claim=a real usersim model's answers
   test("a persona task gets the usersim model's free-form answer, metered under the run's lease", async () => {

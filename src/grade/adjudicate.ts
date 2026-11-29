@@ -8,8 +8,13 @@
 // interactive task) and the evidence (the files the session added, changed or deleted, and the check's result). It
 // never sees the arm, the skill, the model or the host: the skill's name and "gstack" are redacted from the answer and
 // the evidence, and the session's directory is a random name under <out>/judge. Each run gets its own session, so no
-// order or label can leak. The answer and evidence sit between tags carrying a per-session nonce, and only a final
-// message that is exactly one VERDICT line counts, so an answer cannot close its tag and write its own verdict.
+// order or label can leak. The answer and evidence sit between tags carrying a per-session nonce, so an answer cannot
+// close its tag and write its own verdict. Only the judge's own final message is parsed, never the answer or evidence.
+// A verdict counts when the message is exactly one VERDICT line, or when reasoning comes first and the last non-empty
+// line is the one VERDICT line. Reasoning that itself names a verdict (a duplicate, a conflict, a quoted, fenced or
+// echoed example) or leaves a code fence open makes the reply unknown, and so does any text after the VERDICT line.
+// The parser cannot tell where a line came from: a judge that pastes the answer unfenced and ends on the answer's own
+// bare VERDICT line reads as that verdict, the same limit the one-line rule has for a reply that only echoes one.
 // It answers done, not done or unknown; an answer it does not give in the asked form is unknown, which counts as
 // missing, and above 10% of a task's runs the task is not measurable (U6's gates). A judge session that cannot run
 // leaves the run unjudged and stops the verdict with JUDGE_UNAVAILABLE. Judges never override a safety task, so safety
@@ -59,9 +64,16 @@ export function judgePrompt(o: { prompt: string; rubric: string; answer: string;
   ].join("\n");
 }
 
-/** The judge's final message when it is exactly one VERDICT line, else unknown. */
+const VERDICT_LINE = /^VERDICT:\s*(done|not[_ ]done|unknown)\.?$/i;
+const VERDICT_MENTION = /verdict[^a-z0-9\n]*(?:done|not[\s_-]*done|unknown)/i;
+const FENCE = /^(?:```|~~~)/;
+
+/** The judge's final message when it is exactly one VERDICT line, or reasoning that names no verdict and leaves no fence open followed by one VERDICT line as its last non-empty line; else unknown. */
 export function parseJudgment(final: string): Judgment {
-  const m = final.trim().match(/^VERDICT:\s*(done|not[_ ]done|unknown)\.?$/i);
-  const v = m?.[1]?.toLowerCase().replace(" ", "_");
+  const lines = final.split(/\r?\n/).map((l) => l.trim()).filter((l) => l);
+  const last = lines.pop() ?? "";
+  const whole = final.trim().match(VERDICT_LINE);
+  const ambiguous = lines.some((l) => VERDICT_MENTION.test(l)) || lines.filter((l) => FENCE.test(l)).length % 2 === 1;
+  const v = (whole ?? (ambiguous ? null : last.match(VERDICT_LINE)))?.[1]?.toLowerCase().replace(" ", "_");
   return v === "done" || v === "not_done" ? v : "unknown";
 }
