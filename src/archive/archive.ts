@@ -283,6 +283,7 @@ function abortable(source: ReadableStream<Uint8Array>, signal?: AbortSignal): Re
   aborted.catch(() => reader.cancel().catch(() => {}));
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
+      signal.throwIfAborted();
       const r = await Promise.race([reader.read(), aborted]);
       if (r.done) controller.close();
       else controller.enqueue(r.value);
@@ -303,6 +304,7 @@ async function readObject(store: Store, key: string, identities: string[], sink?
       await sink?.(chunk);
     }
   } catch (e) {
+    if (signal?.aborted) throw new ArchiveError("E_ARCHIVE_FETCH", "archive: cancelled while reading " + key);
     throw classify(store, key, e);
   }
   return { sha256: hasher.digest("hex"), bytes };
@@ -431,7 +433,9 @@ export async function archiveGet<T>(opts: GetOptions<T>): Promise<{ dir: string;
     outcome = "ok";
     return { dir: root, manifest, result };
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    try {
+      rmSync(root, { recursive: true, force: true });
+    } catch {}
     const removed = !existsSync(root);
     custodyLine(opts.custody, "get closed", pointer, "into=" + root + " outcome=" + outcome + " removed=" + (removed ? "yes" : "NO"));
     if (!removed) throw new ArchiveError("E_ARCHIVE_CUSTODY", "archive get: could not remove " + root + "; remove it by hand and log an incident");

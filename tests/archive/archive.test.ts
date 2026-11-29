@@ -203,11 +203,11 @@ describe("restores own only the directory they create", () => {
     let used = 0;
     const use = () => ++used;
     const openDir = join(work, "cancel-open-out");
-    expect(await code(archiveGet({ pointer: open, dir: openDir, store: store(), identities: [openId], use, signal: AbortSignal.abort() }))).not.toBe("resolved");
+    expect(await code(archiveGet({ pointer: open, dir: openDir, store: store(), identities: [openId], use, signal: AbortSignal.abort() }))).toBe("E_ARCHIVE_FETCH");
     expect(existsSync(openDir)).toBe(false);
     const custody = join(work, "CUSTODY-cancel.md");
     const sealedDir = shmDir();
-    expect(await code(archiveGet({ pointer: sealed, dir: sealedDir, store: store(), identities: [sealedId], custody, use, signal: AbortSignal.abort() }))).not.toBe("resolved");
+    expect(await code(archiveGet({ pointer: sealed, dir: sealedDir, store: store(), identities: [sealedId], custody, use, signal: AbortSignal.abort() }))).toBe("E_ARCHIVE_FETCH");
     expect(existsSync(sealedDir)).toBe(false);
     expect(used).toBe(0);
     expect(readFileSync(custody, "utf8")).toContain("outcome=failed removed=yes");
@@ -221,7 +221,7 @@ describe("restores own only the directory they create", () => {
     setTimeout(() => cancel.abort(), 200);
     const dir = join(work, "stall-out");
     try {
-      expect(await code(archiveGet({ pointer, dir, store: store(), identities: [openId], signal: cancel.signal }))).not.toBe("resolved");
+      expect(await code(archiveGet({ pointer, dir, store: store(), identities: [openId], signal: cancel.signal }))).toBe("E_ARCHIVE_FETCH");
     } finally {
       stub.stallMs = 0;
     }

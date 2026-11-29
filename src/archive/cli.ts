@@ -157,6 +157,7 @@ async function get(pointer: ReturnType<typeof parsePointer>, dir: string, exec: 
     return typeof result === "number" ? result : 0;
   } catch (e) {
     if (cancel.signal.aborted && !(e instanceof ArchiveError && e.code === "E_ARCHIVE_CUSTODY")) {
+      if (existsSync(target)) throw new ArchiveError("E_ARCHIVE_CUSTODY", "archive get: cancelled by a signal, but " + target + " is still there; remove it by hand and log an incident");
       io.err("E_ARCHIVE_FETCH archive get: cancelled by a signal; the restore was removed");
       return 130;
     }
