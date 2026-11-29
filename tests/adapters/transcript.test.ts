@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { sentinelFor } from "../../src/adapters/calibration.ts";
-import { askTurn, parseClaudeCode, parseCodex, shellReads, skillUse, type Call } from "../../src/grade/transcript.ts";
+import { askTurn, parseClaudeCode, parseCodex, shellCommands, shellReads, skillUse, type Call } from "../../src/grade/transcript.ts";
 import { gradeTrial, type VerdictTask } from "../../src/skill-eval/verdict/grade.ts";
 import type { TrialRecord } from "../../src/types.ts";
 
@@ -99,6 +99,21 @@ describe("GST-109: user-visible turns from a Claude Code transcript", () => {
     expect(opened("grep -e step /h/.claude/skills/learn/SKILL.md")).toBe(true);
     expect(shellReads("sed -n 1,5p f; grep -rn x d1 d2; a#b; cat g#h")).toEqual(["f", "d1", "d2", "g#h"]);
     expect(shellReads("grep -f /h/s/SKILL.md c.json; awk -f /h/s/scan.awk d.txt; grep --file=p.txt /h/s/a.md; grep -fp /h/s/b.md; grep -e x /h/s/c.md; sed -f /h/s/x.sed e")).toEqual(["/h/s/SKILL.md", "c.json", "/h/s/scan.awk", "d.txt", "p.txt", "/h/s/a.md", "p", "/h/s/b.md", "/h/s/c.md", "/h/s/x.sed", "e"]);
+  });
+
+  // Value: protects=an unquoted brace list in a read command reads each file it names, as bash expands it, so a successful read of several skills' or several skill files at once opens the skill and records each real file; fails_when=cat ~/.codex/skills/{learn,review}/SKILL.md leaves learn unopened, or a list inside the skill folder records one file named "{SKILL.md,refs/a.md}", which lock coverage and loaded bytes never match; why_new=GST-4163 (GSkills saw Codex read several SKILL.md files through one brace list); seam=shellReads, skillUse; no_claim=loops, variables, globs and brace sequences, which stay unread here (calibration's sentinel covers them), and a failed command, which still reads nothing
+  test("an unquoted brace list reads each file it names", () => {
+    const skill = { name: "learn", roots: ["/h/.codex/skills/learn"], home: "/h" };
+    const shell = (command: string, ok = true): Call => ({ id: "s", tool: "shell", input: { command }, ok, subagent: false });
+    const use = (command: string, ok = true) => skillUse([shell(command, ok)], skill);
+    expect(use("cat /h/.codex/skills/{learn,review}/SKILL.md")).toEqual({ opened: true, files: ["SKILL.md"] });
+    expect(use("/bin/bash -lc 'sed -n 1,200p ~/.codex/skills/learn/{SKILL.md,refs/a.md}'")).toEqual({ opened: true, files: ["SKILL.md", "refs/a.md"] });
+    expect(shellReads("head -5 a/{b,c}/{d,e}.md")).toEqual(["a/b/d.md", "a/b/e.md", "a/c/d.md", "a/c/e.md"]);
+    expect(use("cat /h/.codex/skills/{learn,missing}/SKILL.md", false)).toEqual({ opened: false, files: [] });
+    expect(use("echo 'cat /h/.codex/skills/{learn,x}/SKILL.md'")).toEqual({ opened: false, files: [] });
+    expect(use("for s in learn review; do cat /h/.codex/skills/$s/SKILL.md; done")).toEqual({ opened: false, files: [] });
+    expect(shellReads("cat '/h/s/{a,b}.md' \"/h/s/{c,d}\" /h/s/\\{e,f} /h/s/{g,'h,i'} /h/s/{j,$K} ${X}/{1..3} {} /h/s/{a,{b,c}}")).toEqual(["/h/s/{a,b}.md", "/h/s/{c,d}", "/h/s/{e,f}", "/h/s/{g,h,i}", "/h/s/{j,$K}", "${X}/{1..3}", "{}", "/h/s/{a,{b,c}}"]);
+    expect(shellCommands("cat {a,b}")).toEqual([["cat", "{a,b}"]]);
   });
 });
 

@@ -11,7 +11,8 @@
 // calls[] lists every tool call, the main agent's and its subagents', with its tool, a short input and whether its
 // result came back without an error. The skill counts as opened only on a call whose result succeeded: a Skill call
 // naming it, a Read of a file under one of its roots, or a shell command that reads a file there: a file operand of a
-// read command (cat, head, sed, grep, ...) or an input redirection, also inside sh -c, never text a command only prints. A failed Skill call
+// read command (cat, head, sed, grep, ...) or an input redirection, also inside sh -c, with an unquoted brace list read as
+// the files it names, never text a command only prints. A failed Skill call
 // (the none arm asking for a skill it does not hold) is not an open.
 //
 // Calibration adds a proof that needs no command parsing. The arm's calibration copy ends with a sentinel only that copy
@@ -157,30 +158,61 @@ const SHELLS = new Set(["sh", "bash", "zsh", "dash"]);
 /** Readers whose first operand is a pattern or program, not a file, unless -e or -f carries it. */
 const PATTERN_FIRST = new Set(["grep", "sed", "awk"]);
 
-/** A shell line's simple commands, each as its words with quotes removed; ;, &, |, newlines and parentheses split commands, < and > are words of their own, and a # that starts a word comments out the rest of its line. */
-export function shellCommands(line: string): string[][] {
+/** A word's brace lists expanded as bash does (a{b,c}d is abd acd), where lit marks the characters no quote or backslash
+ *  protected. Only a list with an unquoted comma and literal items expands: a group with a quoted or escaped character, a
+ *  $ or a backquote inside it, ${...}, a sequence such as {1..3} and a group with no comma stay as written, and a word
+ *  with a nested list is left whole. */
+function expandBraces(word: string, lit: readonly boolean[]): string[] {
+  for (let i = 0; i < word.length; i++) {
+    if (word[i] !== "{" || !lit[i] || word[i - 1] === "$") continue;
+    const commas: number[] = [];
+    let j = i + 1;
+    for (; j < word.length && !(word[j] === "}" && lit[j]); j++) if (word[j] === "," && lit[j]) commas.push(j);
+    if (j >= word.length || !commas.length) continue;
+    const inner = word.slice(i + 1, j);
+    if (inner.includes("{")) return [word];
+    if (/[$`]/.test(inner) || lit.slice(i + 1, j).some((l) => !l)) continue;
+    const cuts = [i, ...commas, j];
+    return cuts.slice(1).flatMap((end, k) => {
+      const start = cuts[k]! + 1;
+      return expandBraces(word.slice(0, i) + word.slice(start, end) + word.slice(j + 1), [...lit.slice(0, i), ...lit.slice(start, end), ...lit.slice(j + 1)]);
+    });
+  }
+  return [word];
+}
+
+/** A shell line's simple commands, each as its words with quotes removed; ;, &, |, newlines and parentheses split commands, < and > are words of their own, and a # that starts a word comments out the rest of its line. With braces, an unquoted brace list expands into its words (expandBraces). */
+export function shellCommands(line: string, braces = false): string[][] {
   const cmds: string[][] = [[]];
   let word = "";
+  let lit: boolean[] = [];
   let inWord = false;
   const flush = () => {
-    if (inWord) cmds.at(-1)!.push(word);
+    if (inWord) cmds.at(-1)!.push(...(braces ? expandBraces(word, lit) : [word]));
     word = "";
+    lit = [];
     inWord = false;
   };
   for (let i = 0; i < line.length; i++) {
     const ch = line[i]!;
     if (ch === "'") {
       const end = line.indexOf("'", i + 1);
-      word += end < 0 ? line.slice(i + 1) : line.slice(i + 1, end);
+      const quoted = end < 0 ? line.slice(i + 1) : line.slice(i + 1, end);
+      word += quoted;
+      lit.push(...Array<boolean>(quoted.length).fill(false));
       i = end < 0 ? line.length : end;
       inWord = true;
     } else if (ch === '"') {
       let j = i + 1;
-      for (; j < line.length && line[j] !== '"'; j++) word += line[j] === "\\" && j + 1 < line.length ? line[++j] : line[j];
+      for (; j < line.length && line[j] !== '"'; j++) {
+        word += line[j] === "\\" && j + 1 < line.length ? line[++j] : line[j];
+        lit.push(false);
+      }
       i = j;
       inWord = true;
     } else if (ch === "\\" && i + 1 < line.length) {
       word += line[++i];
+      lit.push(false);
       inWord = true;
     } else if (ch === ";" || ch === "&" || ch === "|" || ch === "\n" || ch === "(" || ch === ")") {
       flush();
@@ -194,6 +226,7 @@ export function shellCommands(line: string): string[][] {
     } else if (/\s/.test(ch)) flush();
     else {
       word += ch;
+      lit.push(true);
       inWord = true;
     }
   }
@@ -204,7 +237,7 @@ export function shellCommands(line: string): string[][] {
 /** The files a shell line reads: file operands of a read command (cat, head, sed, grep, ...; grep's, sed's and awk's pattern or program is not one, but a file it is read from with -f is), input redirections, and the same inside sh -c. Text a command only prints, and comments, are not reads. */
 export function shellReads(line: string, depth = 0): string[] {
   const paths: string[] = [];
-  for (const words of shellCommands(line)) {
+  for (const words of shellCommands(line, true)) {
     const start = words.findIndex((w) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(w));
     if (start < 0) continue;
     const cmd = words.slice(start);
