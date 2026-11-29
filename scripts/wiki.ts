@@ -483,8 +483,9 @@ function checkPrereg(lines: string[], date: string, p: (message: string) => void
     const field = (name: string) => judge.flatMap((l) => l.match(new RegExp("^(?:[-*] )?(?:\\*\\*|__)?" + name + "(?:\\*\\*|__)?:(?:\\*\\*|__)? *(.*)$", "i"))?.slice(1) ?? []).map((v) => v.trim());
     const bare = (v: string) => v.replace(/^[`*_]+|[`*_]+$/g, "").replace(/\.$/, "").trim().toLowerCase();
     if (by === "panel") {
-      const judgeIds = judges.flatMap((j) => j.match(/^(\S+\/\S+) scores /)?.slice(1) ?? []).map((m) => (m.toLowerCase().split("/").pop() ?? "").replace(/[:@].*$/, ""));
-      const want = PANEL.filter((m) => !judgeIds.includes(m));
+      const same = (id: string) => id.replaceAll(".", "-");
+      const judgeIds = judges.flatMap((j) => j.match(/^(\S+\/\S+) scores /)?.slice(1) ?? []).map((m) => same((m.toLowerCase().split("/").pop() ?? "").replace(/[:@].*$/, "")));
+      const want = PANEL.filter((m) => !judgeIds.includes(same(m)));
       const panels = field("Panel");
       const members = panels.length === 1 ? bare(panels[0]).split(",").map((m) => bare(m)) : [];
       if (want.length < 3) p('practice 5: "Labels by: panel" needs at least three panel members once each judge sits out; check two judges from the panel in separate checks' + HOW);

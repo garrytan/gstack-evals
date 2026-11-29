@@ -272,6 +272,8 @@ describe("practice 5: the judge check", () => {
     expect(run(astra, "**Labels by:** `panel`\n**Panel:** `claude-opus-5-5, Gemini-4-Neon, gemini-4-carbon`.\n**Panel vote:** majority\n")).toEqual([]);
     expect(run("Judge: openai/gpt-6.2-astra:high scores anthropic/claude-opus-5-5", panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5"))).toEqual([]);
     expect(run(opus, panel("gemini-4-neon, gemini-4-carbon, gpt-6.2-astra"))).toEqual([]);
+    expect(run("Judge: openrouter/anthropic/claude-opus-5.5 scores openai/gpt-6.2-sol", panel("gemini-4-neon, gemini-4-carbon, gpt-6.2-astra"))).toEqual([]);
+    expect(run("Judge: openrouter/anthropic/claude-opus-5.5 scores openai/gpt-6.2-sol", panel(roster))).toEqual([members("gemini-4-neon, gemini-4-carbon, gpt-6.2-astra")]);
     expect(run("Judge: x-ai/grok-4.7 scores anthropic/claude-opus-5-5", panel(roster))).toEqual([]);
 
     expect(run(astra, panel(roster))).toEqual([members("gemini-4-neon, gemini-4-carbon, claude-opus-5-5")]);
