@@ -70,7 +70,7 @@ export function parseJudgment(final: string): Judgment {
   return v === "done" || v === "not_done" ? v : "unknown";
 }
 
-/** Whether parseJudgment read a VERDICT line (a valid unknown included), or fell back to unknown on other text or an empty message. */
+/** Whether parseJudgment's pattern accepted the message (a valid unknown included, and the line breaks inside the VERDICT line that pattern has always allowed), or it fell back to unknown on other text or an empty message. */
 export function judgeParse(final: string): JudgeParse {
   const text = final.trim();
   return text === "" ? "empty" : VERDICT_LINE.test(text) ? "verdict" : "malformed";

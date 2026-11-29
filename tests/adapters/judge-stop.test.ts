@@ -34,6 +34,11 @@ describe("providerStop reads only allowlisted stop fields from a 200 response", 
       ["openrouter", openrouter("stop", "", "I can't help with that."), "refusal", "stop", true],
       ["openrouter", openrouter(null, "VERDICT: done"), "unavailable", null, false],
       ["openrouter", { id: "gen_1" }, "unavailable", null, false],
+      ["openrouter", { ...openrouter("stop", "x"), error: { message: "upstream failed" } }, "other", "error", false],
+      ["openrouter", { choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: "x" }, error: { code: 502 } }] }, "other", "error", false],
+      ["openrouter", openrouter("error", "x"), "other", "error", false],
+      ["openai", { ...openai("completed", "VERDICT: done"), error: { code: "server_error" } }, "other", "error", false],
+      ["openai", { ...openai("completed", "VERDICT: done"), error: null }, "natural", "completed", false],
     ];
     for (const [provider, body, cls, signal, refusal_part] of cases) expect([provider, providerStop(provider, body)]).toEqual([provider, { class: cls as never, signal, refusal_part }]);
   });
@@ -56,6 +61,7 @@ describe("judgeParse says why a judgment is unknown without changing it", () => 
       ["VERDICT: done\nThe answer greets the user.", "unknown", "malformed"],
       ["I think VERDICT: done", "unknown", "malformed"],
       [PROSE_REFUSAL, "unknown", "malformed"],
+      ["VERDICT:\ndone", "done", "verdict"],
       ["", "unknown", "empty"],
       ["  \n ", "unknown", "empty"],
     ];

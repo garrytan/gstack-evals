@@ -53,8 +53,9 @@ export const STOP_UNAVAILABLE: ProviderStop = { class: "unavailable", signal: nu
 /**
  * How the provider said a 200 response ended, from its allowlisted stop fields only: Anthropic's stop_reason, OpenAI's
  * status and incomplete_details.reason, and OpenRouter's finish_reason. A structured refusal part (OpenAI's refusal
- * content, OpenRouter's message.refusal) makes the class refusal whatever the stop field says. A missing stop field is
- * unavailable, never natural; a value off the allowlist is kept as "unlisted" with class other.
+ * content, OpenRouter's message.refusal) makes the class refusal whatever the stop field says. An error object in the body
+ * (top level, or on OpenRouter's choice) makes the class other with signal "error", whatever the stop field says. A
+ * missing stop field is unavailable, never natural; a value off the allowlist is kept as "unlisted" with class other.
  */
 export function providerStop(provider: Provider, body: any): ProviderStop {
   const pick = (table: Record<string, ProviderStop["class"]>, value: unknown) => (typeof value !== "string" ? null : Object.hasOwn(table, value) ? { signal: value, class: table[value]! } : { signal: "unlisted", class: "other" as const });
@@ -73,6 +74,8 @@ export function providerStop(provider: Provider, body: any): ProviderStop {
     refusal_part = typeof choice?.message?.refusal === "string" && choice.message.refusal.length > 0;
     read = pick(OPENROUTER_FINISHES, choice?.finish_reason);
   }
+  const failed = (o: any) => o?.error !== undefined && o?.error !== null;
+  if (failed(body) || (provider === "openrouter" && Array.isArray(body?.choices) && failed(body.choices[0]))) return { class: "other", signal: "error", refusal_part };
   if (refusal_part) return { class: "refusal", signal: read?.signal ?? null, refusal_part };
   return read ? { ...read, refusal_part } : { ...STOP_UNAVAILABLE };
 }
