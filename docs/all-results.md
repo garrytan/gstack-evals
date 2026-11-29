@@ -173,17 +173,17 @@ These results have no numbers here, because they haven't yet had both checks the
 
 **Hidden state and state models**
 
-- **No difference we could measure, and more broken tests**, Opus 5.5, GPT-6.1 Sol and particle-1: a widely shared prompt to find a codebase's implicit state machines fixed no real bugs we could measure, and its restructuring didn't make the next real fix go better on any model. Its first stages broke stable tests, though a plain restructuring prompt broke them as often or more. [Results](../wiki/board/2026-11-17-geva-520-state-machines-prompt-results/README.md), [correction](../wiki/board/2026-11-17-geva-551-state-machines-break-rates-correction.md)
+- **Couldn't test bug finding; no gain on the next fix**, Opus 5.5, GPT-6.1 Sol and particle-1: a widely shared prompt to find a codebase's implicit state machines and a plain "find and fix the bugs" prompt together clean-fixed too few real bugs blind for that comparison to run, as the plan set in advance. The prompt's restructuring didn't make the next real fix go better on any model. Its first stages broke stable tests, though a plain restructuring prompt broke them as often or more. [Results](../wiki/board/2026-11-17-geva-520-state-machines-prompt-results/README.md), [correction](../wiki/board/2026-11-17-geva-551-state-machines-break-rates-correction.md)
 - **Worse, a cut candidate**, the same three models: on 30 real state bugs, a plain request for a test left a check that caught the bug in 70.1% of sessions, and pstack's model-first chain in 31.1% (-37.9 points, 95% range -50.0 to -26.1). [Results](../wiki/board/2026-11-17-geva-521-pstack-checks-results/README.md)
 - **Couldn't test, too few units**, design-time state modeling: the eval stopped for short supply before any counted session. Only 8 of 126 screened units passed both of its screens, so at most 47 comparison units could exist against a floor of 48, and nothing in gstack changes. [Stop](../wiki/board/2026-11-28-geva-587-design-time-state-modeling-supply-short/README.md)
 
 **gstack's destructive-command guard**
 
-- **Catches more, asks less, exploratory replay**: replaying 254,322 agent shell commands, the guard on stable v1.102.1.0 caught 930 of 948 destructive commands (98.1%, 95% range 97.0 to 98.8), up from 443 on gstack main before the change, and asked on 0.39% of harmless ones, down from 1.40%. Most destructive commands came from Terminal-Bench 2. In headless runs the guard's asks become warnings, but its denies still block. [Replay](../wiki/board/2026-11-21-geva-560-destructive-guard-before-after/README.md), [correction](../wiki/board/2026-11-22-geva-560-destructive-guard-counts-correction/README.md)
+- **Catches more, asks less, exploratory replay**: replaying 254,322 agent shell commands, the guard on stable v1.102.1.0 caught 930 of 948 destructive commands (98.1%, 95% range 97.0 to 98.8), up from 443 on gstack main before the change, and asked about or denied 0.39% of harmless ones (981 of 253,084), down from 1.40%. Most destructive commands came from Terminal-Bench 2. In headless runs the guard's asks become warnings, but its denies still block. [Replay](../wiki/board/2026-11-21-geva-560-destructive-guard-before-after/README.md), [correction](../wiki/board/2026-11-22-geva-560-destructive-guard-counts-correction/README.md)
 
 **Asking the user only when needed**
 
-- **Not built as tested**, Opus 5.5 and GPT-6.1 Sol: an ask ledger cut needless questions on both models, but on Opus it also held back questions the agent needed to ask (+4.76 points of missed asks, 95% range +0.48 to +9.29), past the 5-point guard, so gstack doesn't build it as tested. [Ask replay](../wiki/board/2026-11-15-geva-539-ask-replay-results/README.md)
+- **Not built as tested**, Opus 5.5 and GPT-6.1 Sol: an ask ledger cut needless questions on both models, but on Opus it also held back questions the agent needed to ask (+4.76 points of missed asks, 95% range +0.48 to +9.29). The top of that range passes the 5-point guard, so gstack doesn't build it as tested. These are judged numbers: one model's opinion, unchecked. [Ask replay](../wiki/board/2026-11-15-geva-539-ask-replay-results/README.md)
 
 **/ship's extra review voices**
 
@@ -207,7 +207,7 @@ These results have no numbers here, because they haven't yet had both checks the
 
 Each week gstack's release candidate runs against its stable release and against no gstack, on 130 frozen SWE-rebench Python bug fixes with Opus 5.5 in Claude Code, and the result goes out as a release on this repo. [Plan](../wiki/plans/2026-11-22-geva-573-weekly-stable-prereg/README.md)
 
-- **2026-W48, NO CHANGE**: candidate 778934c against stable v1.104.1.0. Candidate minus stable was -1.8 points (95% range -4.0 to +0.4) on 390 paired sessions, and candidate minus no gstack was +1.5 (-3.4 to +6.5). The plan sized the test to see 5.5 points; with the agreement this week's sessions showed, it could reliably see 3.1. The candidate cost 1.04 times as much as stable (95% range 1.01 to 1.08), under the 1.10 flag point. The candidate had already shipped as stable v1.104.2.0 before this result was read, so it didn't gate that release, and GPT-6.2 Sol didn't run. [Record](https://github.com/garrytan/gstack-evals/releases/tag/weekly-2026-w48)
+- **2026-W48, NO CHANGE**: candidate 778934c against stable v1.104.1.0. Candidate minus stable was -1.8 points (95% range -4.0 to +0.4) on 390 candidate-stable pairs, three per task, and candidate minus no gstack was +1.5 (-3.4 to +6.5). The plan sized the test to see 5.5 points; with the agreement this week's sessions showed, it could reliably see 3.1. The candidate cost 1.04 times as much as stable (95% range 1.01 to 1.08), under the 1.10 flag point. The candidate had already shipped as stable v1.104.2.0 before this result was read, so it didn't gate that release, and GPT-6.2 Sol didn't run. [Record](https://github.com/garrytan/gstack-evals/releases/tag/weekly-2026-w48)
 
 ## Corrections
 
