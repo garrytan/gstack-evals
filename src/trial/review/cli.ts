@@ -7,7 +7,9 @@ import { BACKGROUND_WAIT_MS, MAX_TURNS, SYSTEM_PROMPTS, type SystemPrompt } from
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { ceoSuiteBinding, insideRepo, loadSuite, readsSealedRoot, resolveUnit, type Unit } from "../../../lanes/review-noloss/suite.ts";
+import { exportLease } from "../../runner/ledger/ledger.ts";
 import { ledgerPath, recordPath } from "../../runner/ledger/paths.ts";
+import { LedgerError, type LeaseFile } from "../../runner/ledger/record.ts";
 import { recipeHash, recipeInputs } from "../../rig/recipe.ts";
 import { stackKind } from "../../arms/stacks.ts";
 import { parseStackRef, type ResolvedArms } from "../../skill-eval/cli/arms.ts";
@@ -44,7 +46,7 @@ interface Io {
 
 export const REVIEW_UNITS_HELP = [
   "gstack-evals review-units --suite <id|path> --units <unit ref>...|all --arms <spec>... --models <id>... --out <dir>",
-  "    --source <owner/repo>=<clone>... [--passes <n>] [--item <ledger item> --spend-cap <usd>] [--ledger <path>] [--record <dir>]",
+  "    --source <owner/repo>=<clone>... [--passes <n>] [--item <ledger item> --spend-cap <usd> | --lease <open lease id>] [--ledger <path>] [--record <dir>]",
   "    [--base-branch <owner/repo>=<name>]... [--install <owner/repo>=<command>]... [--test <owner/repo>=<command>]...",
   "    [--parallel <n>] [--timeout <s>] [--allowance <usd>] [--severity-map <file>] [--policy <file>] [--date YYYY-MM-DD]",
   "    [--resume] [--repair <note>] [--dry-run]",
@@ -103,7 +105,7 @@ export const REVIEW_UNITS_HELP = [
   "On --host codex the proxy's journal also keeps each request's reasoning field on its request line, so every request's effort can be read.",
 ].join("\n");
 
-const VALUE = new Set(["--host", "--codex-arms", "--upstream", "--suite", "--passes", "--out", "--ledger", "--record", "--item", "--spend-cap", "--repair", "--parallel", "--timeout", "--allowance", "--severity-map", "--policy", "--date", "--plan", "--sealed-root", "--max-turns", "--session-kind", "--reader-map", "--background-wait", "--pr-context"]);
+const VALUE = new Set(["--host", "--codex-arms", "--upstream", "--suite", "--passes", "--out", "--ledger", "--record", "--item", "--spend-cap", "--lease", "--repair", "--parallel", "--timeout", "--allowance", "--severity-map", "--policy", "--date", "--plan", "--sealed-root", "--max-turns", "--session-kind", "--reader-map", "--background-wait", "--pr-context"]);
 const LIST = new Set(["--units", "--arms", "--models", "--source", "--base-branch", "--install", "--test", "--arm-models", "--system-prompt", "--told-prefix", "--render", "--arm-session-kind"]);
 const BOOL = new Set(["--resume", "--dry-run", "--cap-stops"]);
 
@@ -371,8 +373,17 @@ async function reviewUnits(argv: string[], io: Io, env: Env): Promise<number> {
   const allowanceFlag = one("--allowance");
   const allowance = allowanceFlag === null ? null : Math.round(Number(allowanceFlag) * 1_000_000);
   if (allowance !== null && !(allowance > 0)) throw new Usage("--allowance must be a positive number of dollars");
+  const leaseFlag = one("--lease");
+  if (leaseFlag !== null && (one("--item") !== null || one("--spend-cap") !== null)) throw new Usage("--lease names its line item and amount; leave out --item and --spend-cap");
+  let held: LeaseFile | null = null;
+  try {
+    held = leaseFlag === null ? null : exportLease(recordPath(one("--record") ?? undefined, env).path, leaseFlag);
+  } catch (e) {
+    if (e instanceof LedgerError) throw new Usage(e.code + " " + e.message);
+    throw e;
+  }
   const capFlag = one("--spend-cap");
-  const cap = capFlag === null ? null : Math.round(Number(capFlag) * 1_000_000);
+  const cap = held ? held.reserved_micros : capFlag === null ? null : Math.round(Number(capFlag) * 1_000_000);
   if (cap !== null && !(cap > 0)) throw new Usage("--spend-cap must be a positive number of dollars");
   const date = one("--date") ?? new Date().toISOString().slice(0, 10);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Usage("--date must be YYYY-MM-DD");
@@ -453,8 +464,8 @@ async function reviewUnits(argv: string[], io: Io, env: Env): Promise<number> {
     io.out("out " + out + (resume ? " (resume)" : ""));
     return 0;
   }
-  const item = one("--item");
-  if (item === null || cap === null) throw new Usage("a run needs a ledger line item (--item) and --spend-cap");
+  const item = held?.item ?? one("--item");
+  if (item === null || cap === null) throw new Usage("a run needs a ledger line item (--item) and --spend-cap, or an open --lease");
   const volatile = volatilePathProblem(out);
   if (volatile) throw new Error("E_RECEIPTS_VOLATILE " + volatile);
   if (existsSync(out) && !resume) throw new Usage(out + " exists; pass --resume to continue that run, or a new --out");
@@ -505,14 +516,14 @@ async function reviewUnits(argv: string[], io: Io, env: Env): Promise<number> {
   const tasks = join(out, "fixtures", "tasks.json");
   mkdirSync(dirname(tasks), { recursive: true });
   writeFileSync(tasks, "[]\n");
-  const runId = prior?.run_id ?? newRunId("review-units");
+  const runId = held?.run_id ?? prior?.run_id ?? newRunId("review-units");
   writeFileSync(runFile, JSON.stringify({ run_id: runId, ...(host === "codex" ? { host, codex_arms_sha256: codexArms!.sha256, ...(upstream !== null ? { upstream: "keyless" } : {}) } : {}), max_turns: maxTurns, session_kind: sessionKind, ...(armKinds.size ? { arm_session_kinds: Object.fromEntries([...armKinds].sort()) } : {}), background_wait_s: backgroundWaitS, ...(allowanceUsd !== null ? { allowance_usd: allowanceUsd } : {}), ...(mapPin ? { reader_map: { sha256: mapPin.sha256, gstack: mapPin.gstack } } : {}) }, null, 2) + "\n");
   const served = specs.map((a): ArmSpec => (a.kind === "stack" && renders.has(a.name) ? { ...a, render: renders.get(a.name) as "interactive" | "unattended" } : a));
   const resolved: ResolvedArms = { arms: [...served.filter((a) => a.kind !== "placebo"), ...served.filter((a) => a.kind === "placebo")], base: null, skill: null, notes: [] };
   const call = { host, arms: resolved, tasks, out: { path: out, rule: "--out" }, ledger: ledgerPath(one("--ledger") ?? undefined, env), record: recordPath(one("--record") ?? undefined, env), item, runId, models, policy: policy as LoadedPolicy };
   const codexConfig = codexArms ? Object.fromEntries(Object.entries(codexArms.arms).filter(([, a]) => Object.keys(a.gstack_config).length).map(([name, a]) => [name, a.gstack_config])) : {};
   const gstackConfig = { ...(ceo && specs.some((a) => a.name === ENFORCED_ARM) ? { [ENFORCED_ARM]: GATE_CONFIG } : {}), ...codexConfig };
-  const rig = dockerRig(call, { env: upstream !== null ? { ...env, ANTHROPIC_API_KEY: "stub-not-a-key", OPENAI_API_KEY: "stub-not-a-key", OPENROUTER_API_KEY: "stub-not-a-key" } : env, skill: null, skills, nonce: randomBytes(6).toString("hex"), cap, ...(lens || host === "codex" ? { voice: false } : {}), ...(Object.keys(gstackConfig).length ? { gstackConfig } : {}), ...(upstream !== null ? { upstream } : {}), ...(host === "codex" ? { requestFields: ["reasoning"] } : {}) });
+  const rig = dockerRig(call, { env: upstream !== null ? { ...env, ANTHROPIC_API_KEY: "stub-not-a-key", OPENAI_API_KEY: "stub-not-a-key", OPENROUTER_API_KEY: "stub-not-a-key" } : env, skill: null, skills, nonce: randomBytes(6).toString("hex"), cap, ...(held ? { lease: held.lease_id } : {}), ...(lens || host === "codex" ? { voice: false } : {}), ...(Object.keys(gstackConfig).length ? { gstackConfig } : {}), ...(upstream !== null ? { upstream } : {}), ...(host === "codex" ? { requestFields: ["reasoning"] } : {}) });
   let run: Awaited<ReturnType<typeof runReviewUnits>>;
   try {
     run = await runReviewUnits({ host, ...(codexArms ? { codex: codexArms } : {}), suite: { id: suite.id, sha256: loaded.sha256, sealed: suite.sealed, sealedCatalogs, ...(bound ?? {}) }, units: prepared, arms, models, passes, parallel, timeoutS, cap, allowanceMicros: allowance, runId, out, date, policy: policy as LoadedPolicy, keyBase: { image_digest: rig.imageDigest, recipe: recipeHash(recipeInputs()), host_version: null, adapter_sha256: adapterSha256(host), isolation: "docker" }, journal: rig.recovery?.journal ?? null, reuse: resume ? readReviewJournal(out) : new Map(), repair: flags.has("--repair"), ...(severityMap ? { severityMap } : {}), ...(lens ? { plan: { lens: ceo ? CEO_LENS : lens } } : {}), ...(armModels.size ? { armModels: Object.fromEntries(armModels) } : {}), maxTurns, backgroundWaitS, ...(sessionKind ? { sessionKind: "unattended" as const } : {}), ...(readerMap && "map" in readerMap ? { readers: { map: readerMap.map, sha256: readerMap.sha256 } } : {}), ...(capStops ? { capStops: true } : {}), env }, rig, (line) => io.err(line));

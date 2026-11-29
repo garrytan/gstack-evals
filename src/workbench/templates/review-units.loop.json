@@ -1,0 +1,83 @@
+{
+  "schema": 1,
+  "loop_id": "review-units-r1",
+  "notes": "Template for the first /review loop on gstack-evals review units (src/trial/review). Replace every FILL value, record the loop's ledger item with the Captain's words (gstack-evals ledger init --admission warn), then run gstack-evals compare open. At a $2 session allowance, one model and three arms, a dev slice of 16 units fills the $100 try cap (smoke included) and gives a per-try MDD of 0.21 at SD 0.3, under the 0.25 decision effect; 12 units leave room. GPT-6.2 Sol in Codex CLI joins as a second model once policy/models.json prices it and a --codex-arms file pins its arms; add it with host codex and runner.codex_arms, and halve the units or the allowance to stay under the cap.",
+  "skill": {
+    "name": "review",
+    "repo": "garrytan/gstack",
+    "path": "review/SKILL.md",
+    "base_sha": "FILL: the 40-character gstack commit the loop starts from"
+  },
+  "models": [
+    {
+      "id": "claude-opus-5-5",
+      "host": "claude"
+    }
+  ],
+  "runner": {
+    "kind": "review-units",
+    "suite": "FILL: the review-units suite id or path holding the dev units",
+    "units": [
+      "FILL: unit ref 1",
+      "FILL: unit ref 2"
+    ],
+    "sources": [
+      "garrytan/gstack=FILL: a local clone of garrytan/gstack"
+    ],
+    "timeout_s": 1800,
+    "evals_sha": "FILL: the 40-character gstack-evals commit the arms run on"
+  },
+  "arms": [
+    "candidate",
+    "best",
+    "none"
+  ],
+  "dev_slice": {
+    "tasks": [
+      "FILL: unit ref 1",
+      "FILL: unit ref 2"
+    ],
+    "task_digests": [
+      "FILL: sha256 of unit 1",
+      "FILL: sha256 of unit 2"
+    ]
+  },
+  "heldout_slice": {
+    "tasks": 0,
+    "task_digests": [
+      "FILL: one sha256 per sealed held-out unit; compare never opens them"
+    ]
+  },
+  "grader": {
+    "kind": "command",
+    "id": "FILL: the review scorer's name",
+    "argv": [
+      "bun",
+      "FILL: path to the scorer, which reads sessions.jsonl and writes scores.jsonl"
+    ],
+    "sha256": "FILL: sha256 of the scorer's code"
+  },
+  "exposure": {
+    "kind": "opened",
+    "procedure_pattern": "FILL: a regular expression that matches only when /review's procedure ran, such as its specialists being dispatched",
+    "min_rate": 0.5
+  },
+  "trials_per_task": 1,
+  "per_try_cap_usd": 100,
+  "session_allowance_usd": 2,
+  "smoke_session_usd": 1,
+  "try_hours": 8,
+  "ledger": {
+    "item": "loop-review-units-r1"
+  },
+  "decision": {
+    "min_effect": 0.25,
+    "sd_conservative": 0.3,
+    "keep": "per-model"
+  },
+  "approval": {
+    "words": "FILL: the owner's exact words approving the loop",
+    "by": "FILL: who said them",
+    "source": "FILL: the message or gate they came from"
+  }
+}

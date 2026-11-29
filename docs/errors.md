@@ -547,6 +547,26 @@ Each entry gives the meaning, the fix, and these facts:
 | [E_B2_LOOK](#e_b2_look) | 2 | U20 |
 | [E_B2_SESSIONS](#e_b2_sessions) | 2 | U20 |
 | [E_B2_SCORER](#e_b2_scorer) | 2 | U20 |
+| [E_SPEND_JOURNAL](#e_spend_journal) | 2 | U4 |
+| [E_SPEND_PENDING](#e_spend_pending) | 2 | U4 |
+| [E_SPEND_LATE](#e_spend_late) | 2 | U4 |
+| [E_LOOP_CONFIG](#e_loop_config) | 2 | U20 |
+| [E_LOOP_NO_NONE_ARM](#e_loop_no_none_arm) | 2 | U20 |
+| [E_LOOP_NO_EXPOSURE](#e_loop_no_exposure) | 2 | U20 |
+| [E_LOOP_SLICE_OVERLAP](#e_loop_slice_overlap) | 2 | U20 |
+| [E_LOOP_MDD](#e_loop_mdd) | 2 | U20 |
+| [E_LOOP_TRY_CAP](#e_loop_try_cap) | 2 | U20 |
+| [E_LOOP_CLOSED](#e_loop_closed) | 2 | U20 |
+| [E_LOOP_GRADUATE](#e_loop_graduate) | 2 | U20 |
+| [E_LOOP_GRADUATE_MDD](#e_loop_graduate_mdd) | 2 | U20 |
+| [E_TRY_ZERO](#e_try_zero) | 2 | U20 |
+| [E_TRY_PLAN](#e_try_plan) | 2 | U20 |
+| [E_TRY_LIMIT](#e_try_limit) | 2 | U20 |
+| [E_TRY_SMOKE](#e_try_smoke) | 2 | U20 |
+| [E_TRY_INCOMPLETE](#e_try_incomplete) | 2 | U20 |
+| [E_LOG_CHAIN](#e_log_chain) | 2 | U20 |
+| [E_ARCHIVE_PUT](#e_archive_put) | 2 | U20 |
+| [E_PANEL_ROUTE_FALLBACK](#e_panel_route_fallback) | 2 | U20 |
 
 ## Exit 1: the edit lost something (FAIL)
 
@@ -4357,6 +4377,166 @@ Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable
 B2's scorer seam is not built yet (lanes/test-first/scorer.ts): the Codex rollout reader comes with the B2 scorer branch.
 
 Fix: Merge the B2 scorer branch into the run lane, then build the table again.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_SPEND_JOURNAL
+
+src/runner/spend.ts could not read a lease's metered journal: a batch journal line or an L1 ledger row is not JSON, a download line has no metered spend and usage, a batch is downloaded twice, or the L1 ledger has no approval row. Settle never takes figures from its caller, so it closes nothing.
+
+Fix: Repair the journal from the provider's batch result file or the proxy's session rows, then settle again. If the journal is lost, the lease stays committed at its full reservation; after it expires the owner reconciles it from the provider's usage export (gstack-evals ledger reconcile).
+
+Exit 2. Side effects: None to the record: the lease stays open and counts at its full reservation. Retry safe: yes. Resumable: yes. Owner: U4.
+
+### E_SPEND_PENDING
+
+A batch lease's journal shows a batch still running, no batch submitted, or a batch that ended with no result file, so its spend is not known yet. The lease stays open and its whole reservation stays committed on the line item.
+
+Fix: Wait for the batch to finish and settle again. A batch that ended with no result file, or results that arrive after the lease's 30-hour life, close through reconcileLate with the owner's words, at the downloaded spend or at the full reservation when no result came; never at zero.
+
+Exit 2. Side effects: None: nothing closed; the reservation still counts. Retry safe: yes. Resumable: yes. Owner: U4.
+
+### E_SPEND_LATE
+
+A batch or L1 lease passed its 30-hour life before it was settled. After expiry its spend closes only through reconcileLate, with the owner's words, so a late settle cannot run beside a replacement.
+
+Fix: Run reconcileLate on the lease with the owner's words; it reads the same journal and charges unknown spend at its reservation.
+
+Exit 2. Side effects: None: the lease stays open at its full reservation. Retry safe: yes. Resumable: yes. Owner: U4.
+
+### E_LOOP_CONFIG
+
+gstack-evals compare refused a loop config: a field is missing or malformed (loop id, skill and base sha, models, runner, slices, grader, trials, allowance, ledger item, approval or decision), or loop.json changed after the loop opened.
+
+Fix: Fix loop.json as the message says and open the loop again. A loop's config is frozen at open; a changed loop is a new loop with a new id.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_LOOP_NO_NONE_ARM
+
+The loop config has no none arm. Every head-to-head scores a no-gstack arm on the same model, tasks and harness (R44).
+
+Fix: Add none to arms and open the loop again.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_LOOP_NO_EXPOSURE
+
+The loop config has no usable exposure detector, so a try could not say whether the model opened the skill and ran its procedure (procedure gate, 2026-11-01).
+
+Fix: Name a detector, opened or transcript-regex, with a procedure_pattern, an open_pattern for transcript-regex, and a min_rate in (0, 1].
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_LOOP_SLICE_OVERLAP
+
+A task digest is in both the dev slice and the held-out slice, so the held-out confirmation would reuse tasks the loop tuned on.
+
+Fix: Take the shared tasks out of one slice and open the loop again.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_LOOP_MDD
+
+One try on the dev slice cannot detect the effect that would change the decision: the per-try smallest detectable difference at the loop's conservative SD (one-sided 2.5%, 80% power) is larger than decision.min_effect. A loop like this can only chase noise.
+
+Fix: Add dev tasks or trials within the $100 try cap, or ask whether a smaller effect really would not change the decision. Never shrink the SD to pass.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_LOOP_TRY_CAP
+
+A try would pass the quick-look limits: a per-try cap above $100, a try longer than one day, a measured session above the allowance, or a worst case (the smoke plus every grid session at the allowance) above the try cap.
+
+Fix: Trim tasks, trials or models, or lower the allowance, so one try fits $100 and a day.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_LOOP_CLOSED
+
+The loop has a close row, so it takes no more tries or closes.
+
+Fix: Open a new loop with a new id for new work on the skill.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_LOOP_GRADUATE
+
+compare graduate refused: the try has no result, did not end keep, or no try has two paired tasks to pool an SD from.
+
+Fix: Graduate a try whose result row ended keep.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_LOOP_GRADUATE_MDD
+
+At the conservative pooled SD (the upper end of its interval across every try, try 0 included), the held-out slice is too small: the counted run needs more tasks than it holds, or its smallest detectable difference is above the frozen decision effect.
+
+Fix: Add held-out tasks (sealed, with digests) before graduating. The best try's delta never sizes the run.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_TRY_ZERO
+
+The loop has no try 0 result yet. Try 0 runs the current best against itself (A/A) to measure the noise floor, and no other try runs before it has a result.
+
+Fix: Run compare try with --skill set to the loop's base sha.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_TRY_PLAN
+
+The try's plan was refused before anything was recorded: it is not three parts, its stop rule is free text instead of a number (keep if ci_low > 0, keep if delta > noise, or keep if delta > &lt;x>), its threshold is below try 0's measured noise, or the candidate is the current best.
+
+Fix: Write the plan as "&lt;question>|&lt;decision>|keep if ci_low > 0" (or one of the other numeric rules) for a sha that differs from the current best.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_TRY_LIMIT
+
+The loop has had its 20 tries (R132). A 21st try needs an override row with the owner's words.
+
+Fix: Take the loop's evidence to the Captain. If the owner wants another try, pass --override with their exact words, --by and --source.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_TRY_SMOKE
+
+The try's real-model smoke (one unit per arm and model, on its own lease inside the try cap) had a session that did not run cleanly, so the try's grid spent nothing. The try's incomplete row holds the smoke's settled spend.
+
+Fix: Read the smoke's run dir under the try's dir, fix the arm or harness, and run a new try. A try is never rerun into the same output.
+
+Exit 2. Side effects: Partial: the smoke's sessions ran and their spend is settled and recorded in the incomplete row. Retry safe: no. Resumable: no. Owner: U20.
+
+### E_TRY_INCOMPLETE
+
+A try stopped before its result: a runner failed, a lease did not settle, or grading failed. Its incomplete row records the stage, the leases and the spend settled so far; a lease that did not settle stays committed at its reservation.
+
+Fix: Read the message and the try's dir. Settle any open lease named in the row (gstack-evals ledger settle, or reconcile after it expires), fix the cause, and run a new try; the stopped try is never resumed into the same output. A retry is a new try and counts against the 20.
+
+Exit 2. Side effects: Partial: completed cells and their spend are kept; nothing is sent twice. Retry safe: no. Resumable: no. Owner: U20.
+
+### E_LOG_CHAIN
+
+A loop's attempt log failed its hash chain: a row was edited, dropped or reordered after it was written, a row has no matching copy in the loop's archive, or the file ends in a cut row. compare reads nothing past it.
+
+Fix: Restore attempts.jsonl from the archive copies (each row is stored under its sha256). Never edit a row; a correction is a new row that names the row it supersedes.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_ARCHIVE_PUT
+
+A try's raw outputs could not all be archived: a file the runner named is missing, or an archive object already holds other bytes under its digest. The try ends incomplete rather than with outputs it cannot re-score.
+
+Fix: Run the archive's verify on the try's manifest, restore or re-put what it names (content addressing makes a re-put safe), and run a new try if outputs are gone.
+
+Exit 2. Side effects: Partial: completed cells and their spend are kept; nothing is sent twice. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_PANEL_ROUTE_FALLBACK
+
+A judge panel provider route failed, so the panel printed the packet set for the Capy-subagent route instead (F20). The check is incomplete, never passed, and that route's spend is off the ledger.
+
+Fix: Run the printed packets through the Capy-subagent route the cross-modal-eval skill describes, record that its spend is off-ledger, and rerun the check once every voter has answered.
 
 Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
 

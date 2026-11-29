@@ -1,0 +1,382 @@
+// The R132 loop's operations behind gstack-evals compare (workbench plan v2, section 1): open, try, log, graduate and
+// close. Every state change is one row in the loop's hash-chained attempt log, and a try writes its plan row before it
+// spends and a result or incomplete row after, so a try that crashes or cap-stops still leaves its row (F14).
+//
+// A loop's first try is try 0, the current best against itself (A/A), which measures the noise floor; no other try runs
+// until try 0 has a result. Tries 1 to 20 each test one candidate sha under a numeric stop rule. A 21st try needs an
+// override row with the owner's words. Each try runs a real-model smoke (one unit per arm and model) on its own lease
+// before the grid, and a failed smoke spends nothing else. The best and no-gstack arms come from the arm cache when
+// their session key matches (F12). Every lease is admitted and settled through src/runner/spend.ts.
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { ReasonCode } from "../errors/codes.ts";
+import { rigAdmission } from "../rig/admission.ts";
+import { ledgerStatus } from "../runner/ledger/ledger.ts";
+import type { LocalLedger } from "../runner/ledger/local.ts";
+import { usd } from "../runner/ledger/money.ts";
+import { LedgerError, type Quote } from "../runner/ledger/record.ts";
+import { createSpend, type SpendLease } from "../runner/spend.ts";
+import { archiveRun } from "./archive.ts";
+import { armKey, exposed, grade, graderKey, l1Runner, readCachedArm, reviewUnitsRunner, writeCachedArm, type ArmRunner, type ArmSession, type Exec } from "./arms.ts";
+import { appendLog, LogError, readLog, type LogRow } from "./log.ts";
+import { checkLoop, MAX_TRIES, type ArmRole, type Frozen, type LoopConfig } from "./loop.ts";
+import { parsePlan } from "./plan.ts";
+import { armMean, combine, compare, exposureRate, failureCounts, graduationSize, noiseOf, outcomeOf, pooledSdUpper, type Comparison, type Outcome } from "./stats.ts";
+
+type Env = Record<string, string | undefined>;
+
+export interface LoopDeps {
+  /** The gstack-evals checkout the runners call. */
+  root: string;
+  record: string;
+  ledger: string;
+  local: () => LocalLedger | null;
+  runner?: (c: LoopConfig) => ArmRunner;
+  exec?: Exec;
+  env?: Env;
+  now?: () => Date;
+  out: (line: string) => void;
+  err: (line: string) => void;
+}
+
+export const loopPaths = (dir: string) => ({ config: join(dir, "loop.json"), log: join(dir, "attempts.jsonl"), archive: join(dir, "archive"), cache: join(dir, "cache"), tries: join(dir, "tries") });
+
+class Stop extends Error {
+  constructor(
+    readonly code: ReasonCode,
+    readonly exit: 2 | 10,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+const fail = (deps: LoopDeps, code: string, message: string, exit: 2 | 10 = 2) => {
+  deps.err(code + " " + message);
+  return exit;
+};
+
+/** Checks loop.json, refuses it on any problem, and records the loop with what it freezes. */
+export function openLoop(configPath: string, root: string, deps: LoopDeps): number {
+  let config: LoopConfig;
+  try {
+    config = JSON.parse(readFileSync(configPath, "utf8")) as LoopConfig;
+  } catch (e) {
+    return fail(deps, "E_LOOP_CONFIG", configPath + " is not a readable JSON loop config: " + (e as Error).message);
+  }
+  const { problems, frozen } = checkLoop(config);
+  if (!frozen) {
+    for (const p of problems) deps.err(p.code + " " + p.message);
+    return 2;
+  }
+  const status = ledgerStatus(deps.record, config.ledger.item)[0];
+  if (!status?.cap_micros) return fail(deps, "E_LEDGER_MISSING", "line item " + config.ledger.item + " has no approved cap in " + deps.record + "; the loop's cap is recorded with the owner's words before it opens");
+  if (status.run_id !== null && status.run_id !== config.loop_id) return fail(deps, "E_ITEM_BOUND", "line item " + config.ledger.item + " is bound to run " + status.run_id + ", not loop " + config.loop_id);
+  if (status.left_micros < frozen.try_worst_micros) return fail(deps, "CAP_STOP", "line item " + config.ledger.item + " has " + usd(status.left_micros) + " left, less than one try's " + usd(frozen.try_worst_micros) + " worst case", 10);
+  const dir = join(root, config.skill.name, config.loop_id);
+  const paths = loopPaths(dir);
+  if (existsSync(paths.log)) return fail(deps, "E_USAGE", "loop " + dir + " is already open; read it with gstack-evals compare log " + dir);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(paths.config, JSON.stringify(config, null, 2) + "\n");
+  appendLog(paths.log, paths.archive, "open", { loop_id: config.loop_id, skill: config.skill, models: config.models.map((m) => m.id), arms: config.arms, item: config.ledger.item, approval: config.approval, frozen }, deps.now?.());
+  deps.out("opened loop " + config.loop_id + " at " + dir);
+  deps.out("frozen: decision effect " + frozen.min_effect + ", per-try MDD " + frozen.mdd.toFixed(3) + " at SD " + frozen.sd_conservative + ", keep " + frozen.keep + ", try worst case " + usd(frozen.try_worst_micros) + " (smoke " + usd(frozen.smoke_micros) + ")");
+  deps.out("next: try 0, the current best (" + config.skill.base_sha + ") against itself");
+  return 0;
+}
+
+interface LoopState {
+  config: LoopConfig;
+  frozen: Frozen;
+  rows: LogRow[];
+  closed: LogRow | null;
+  /** try 0's result: per model (and joint) noise floors. */
+  noise: Record<string, number> | null;
+  best: string;
+  /** The next try's number and whether it is the A/A. */
+  next: { n: number; aa: boolean };
+  keeps: number;
+  looks: number;
+}
+
+function loadLoop(dir: string): LoopState {
+  const paths = loopPaths(dir);
+  if (!existsSync(paths.log)) throw new Stop("E_USAGE", 2, "no loop at " + dir + "; open one with gstack-evals compare open <loop.json>");
+  const rows = readLog(paths.log, paths.archive);
+  const open = rows[0];
+  if (open?.kind !== "open") throw new Stop("E_LOG_CHAIN", 2, paths.log + " does not start with its open row");
+  const config = JSON.parse(readFileSync(paths.config, "utf8")) as LoopConfig;
+  const frozen = open.frozen as Frozen;
+  if (checkLoop(config).frozen?.config_sha256 !== frozen.config_sha256) throw new Stop("E_LOOP_CONFIG", 2, paths.config + " changed after the loop opened; a loop's config is frozen at open");
+  const results = rows.filter((r) => r.kind === "result");
+  const aa = results.find((r) => r.aa === true) ?? null;
+  const plans = rows.filter((r) => r.kind === "plan");
+  const best = [...results].reverse().find((r) => r.outcome === "keep")?.skill_sha as string | undefined;
+  const candidateTries = plans.filter((r) => r.aa !== true).length;
+  return {
+    config,
+    frozen,
+    rows,
+    closed: rows.find((r) => r.kind === "close") ?? null,
+    noise: aa ? (aa.noise as Record<string, number>) : null,
+    best: best ?? config.skill.base_sha,
+    next: aa ? { n: candidateTries + 1, aa: false } : { n: 0, aa: true },
+    keeps: results.filter((r) => r.outcome === "keep").length,
+    looks: rows.filter((r) => (r.kind === "result" || r.kind === "incomplete") && r.grid_ran === true).length,
+  };
+}
+
+/** The loop's state, or the exit code after printing why it cannot be read. */
+function load(dir: string, deps: LoopDeps): LoopState | number {
+  try {
+    return loadLoop(dir);
+  } catch (e) {
+    if (e instanceof Stop) return fail(deps, e.code, e.message, e.exit);
+    if (e instanceof LogError) return fail(deps, e.code, e.message);
+    throw e;
+  }
+}
+
+export interface TryArgs {
+  skill_sha: string;
+  plan: string;
+  next_action?: string;
+  override?: Quote;
+  dry_run?: boolean;
+}
+
+/** One quick look. Returns 0 with a result row, 10 on a cap stop, 2 on any other refusal or an incomplete try. */
+export async function runTry(dir: string, a: TryArgs, deps: LoopDeps): Promise<number> {
+  const s = load(dir, deps);
+  if (typeof s === "number") return s;
+  const { config: c, frozen } = s;
+  const paths = loopPaths(dir);
+  const now = () => (deps.now ? deps.now() : new Date());
+  if (s.closed) return fail(deps, "E_LOOP_CLOSED", "loop " + c.loop_id + " was closed: " + String(s.closed.reason));
+  if (!/^[0-9a-f]{40}$/.test(a.skill_sha)) return fail(deps, "E_USAGE", "--skill takes the candidate's full 40-character sha");
+  if (s.next.aa && a.skill_sha !== s.best) return fail(deps, "E_TRY_ZERO", "try 0 is the A/A run of the current best, " + s.best + ", against itself; it has no result yet, so no other try runs");
+  if (!s.next.aa && a.skill_sha === s.best) return fail(deps, "E_TRY_PLAN", "the candidate is the current best, " + s.best + "; try 0 already measured it against itself");
+  const parsed = parsePlan(a.plan);
+  if (!parsed.ok) return fail(deps, "E_TRY_PLAN", parsed.message);
+  const plan = parsed.plan;
+  if (s.noise && plan.rule.kind === "delta_above") {
+    const below = Object.entries(s.noise).filter(([, n]) => plan.rule.kind === "delta_above" && plan.rule.threshold < n);
+    if (below.length) return fail(deps, "E_TRY_PLAN", "the keep threshold " + plan.rule.threshold + " is below try 0's measured noise (" + below.map(([m, n]) => m + " " + n.toFixed(3)).join(", ") + "); use a threshold at least that high, or \"delta > noise\"");
+  }
+  const overrides = s.rows.filter((r) => r.kind === "override" && r.try === s.next.n);
+  if (s.next.n > MAX_TRIES && !overrides.length && !a.override) return fail(deps, "E_TRY_LIMIT", "loop " + c.loop_id + " has had " + MAX_TRIES + " tries; R132 hands the evidence to the Captain and Garry. A " + (s.next.n === MAX_TRIES + 1 ? "21st" : s.next.n + "th") + " try needs an override with the owner's words (--override, --by, --source)");
+
+  const runner = deps.runner ? deps.runner(c) : c.runner.kind === "review-units" ? reviewUnitsRunner(c as LoopConfig & { runner: typeof c.runner & { kind: "review-units" } }, { root: deps.root, ...(deps.exec ? { exec: deps.exec } : {}), ...(deps.env ? { env: deps.env } : {}) }) : l1Runner(c as LoopConfig & { runner: typeof c.runner & { kind: "l1" } }, { root: deps.root, ...(deps.exec ? { exec: deps.exec } : {}), ...(deps.env ? { env: deps.env } : {}) });
+  const allowance = Math.round(c.session_allowance_usd * 1_000_000);
+  const roles = c.arms as ArmRole[];
+  const shaOf = (role: ArmRole) => (role === "candidate" ? a.skill_sha : role === "best" ? s.best : null);
+  const keyOf = (role: ArmRole, model: LoopConfig["models"][number]) => armKey(runner, model, { role, sha: shaOf(role) }, frozen.dev_slice_digest, c.trials_per_task);
+  const cached = new Map<string, ArmSession[]>();
+  for (const m of c.models) {
+    for (const role of roles) {
+      if (role === "candidate" || (s.next.aa && role === "best")) continue;
+      const hit = readCachedArm(paths.cache, keyOf(role, m));
+      if (hit) cached.set(role + "|" + m.id, hit.sessions);
+    }
+  }
+  const toRun = (m: LoopConfig["models"][number]) => roles.filter((r) => !cached.has(r + "|" + m.id));
+  const hosts = [...new Set(c.models.map((m) => m.host))].map((host) => ({ host, models: c.models.filter((m) => m.host === host) }));
+  const seq = s.rows.length + 1;
+  const tryDir = join(paths.tries, seq + "-try" + s.next.n);
+  const steps = hosts.flatMap((g) => {
+    const arms = [...new Set(g.models.flatMap(toRun))];
+    const skillArms = arms.filter((r) => r !== "none");
+    return [
+      { label: "smoke-" + g.host, models: g.models, arms: skillArms, tasks: c.dev_slice.tasks.slice(0, 1), trials: 1 },
+      { label: "grid-" + g.host, models: g.models, arms, tasks: c.dev_slice.tasks, trials: c.trials_per_task },
+    ].filter((st) => st.arms.length);
+  });
+  const worstOf = (st: (typeof steps)[number]) => st.arms.length * st.models.length * st.tasks.length * st.trials * allowance;
+  const worst = steps.reduce((t, st) => t + worstOf(st), 0);
+  if (worst > Math.round(c.per_try_cap_usd * 1_000_000)) return fail(deps, "E_LOOP_TRY_CAP", "this try's worst case " + usd(worst) + " passes the " + usd(Math.round(c.per_try_cap_usd * 1_000_000)) + " try cap");
+
+  if (a.dry_run) {
+    deps.out("try " + s.next.n + (s.next.aa ? " (A/A: the current best against itself)" : "") + " on loop " + c.loop_id + ", candidate " + a.skill_sha + ", best " + s.best);
+    deps.out("plan sha256 " + plan.sha256 + "; stop rule " + JSON.stringify(plan.stop_rule) + "; worst case " + usd(worst) + " of the " + usd(Math.round(c.per_try_cap_usd * 1_000_000)) + " try cap");
+    for (const [k] of cached) deps.out("cached: " + k.replace("|", " on "));
+    for (const st of steps) {
+      const fake: SpendLease = { lease_id: "<lease>", item: c.ledger.item, run_id: c.loop_id, reserved_micros: worstOf(st), expires_at: "", route: runner.route(join(tryDir, st.label)) };
+      deps.out(st.label + ": " + usd(worstOf(st)) + " lease");
+      for (const argv of runner.plan({ dir: join(tryDir, st.label), arms: st.arms.map((r) => ({ role: r, sha: shaOf(r) })), models: st.models, tasks: st.tasks, trials: st.trials, lease: fake, allowance_usd: c.session_allowance_usd, record: deps.record, ledger: deps.ledger })) deps.out("  " + argv.join(" "));
+    }
+    deps.out("dry run: nothing was recorded or spent");
+    return 0;
+  }
+
+  if (a.override) appendLog(paths.log, paths.archive, "override", { try: s.next.n, quotes: [a.override] }, now());
+  appendLog(paths.log, paths.archive, "plan", { try: s.next.n, aa: s.next.aa, skill_sha: a.skill_sha, best_sha: s.best, plan: { question: plan.question, decision: plan.decision, stop_rule: plan.stop_rule }, plan_sha256: plan.sha256, dev_slice_digest: frozen.dev_slice_digest, worst_micros: worst, cached: [...cached.keys()], dir: tryDir }, now());
+  mkdirSync(tryDir, { recursive: true });
+
+  const started = now();
+  const spend = createSpend({ record: deps.record, local: runner.route(tryDir).kind === "proxy" ? deps.local() : null, run_id: c.loop_id, ...(c.runner.kind === "review-units" ? { requireAdmission: rigAdmission({ proof: "trial" }) } : {}), warn: (code, m) => deps.err(code + " " + m), now });
+  const leases: { label: string; lease_id: string; reserved_micros: number; spent_micros: number | null; unknown_micros: number | null }[] = [];
+  let paid = 0;
+  let stage = "smoke";
+  let gridRan = false;
+  const fresh: ArmSession[] = [];
+  const files: string[] = [];
+  try {
+    for (const st of steps) {
+      stage = st.label;
+      const stepDir = join(tryDir, st.label);
+      const admitted = spend.admit(c.ledger.item, worstOf(st), runner.route(stepDir));
+      if (!admitted.ok) throw new Stop(admitted.code, admitted.exit, admitted.message);
+      const entry = { label: st.label, lease_id: admitted.lease.lease_id, reserved_micros: admitted.lease.reserved_micros, spent_micros: null as number | null, unknown_micros: null as number | null };
+      leases.push(entry);
+      if (st.label.startsWith("grid")) gridRan = true;
+      let sessions: ArmSession[] = [];
+      let runError: unknown = null;
+      try {
+        sessions = await runner.run({ dir: stepDir, arms: st.arms.map((r) => ({ role: r, sha: shaOf(r) })), models: st.models, tasks: st.tasks, trials: st.trials, lease: admitted.lease, allowance_usd: c.session_allowance_usd, record: deps.record, ledger: deps.ledger });
+      } catch (e) {
+        runError = e;
+      }
+      const settled = spend.settle(admitted.lease);
+      if (settled.ok) {
+        entry.spent_micros = settled.close.spent_micros;
+        entry.unknown_micros = settled.close.unknown_micros;
+        paid += settled.close.spent_micros + settled.close.unknown_micros;
+      }
+      if (runError) throw new Stop("E_TRY_INCOMPLETE", 2, st.label + " failed: " + (runError as Error).message + (settled.ok ? "" : "; its lease " + admitted.lease.lease_id + " is not settled (" + settled.code + " " + settled.message + ")"));
+      if (!settled.ok) throw new Stop(settled.code, 2, st.label + "'s lease " + admitted.lease.lease_id + " did not settle: " + settled.message);
+      for (const x of sessions) files.push(...x.files);
+      if (st.label.startsWith("smoke")) {
+        const broken = st.models.flatMap((m) => st.arms.flatMap((r) => {
+          const own = sessions.filter((x) => x.model === m.id && x.arm === r);
+          return !own.length ? [r + " on " + m.id + " ran no session"] : own.filter((x) => x.failure !== null).map((x) => r + " on " + m.id + " " + x.task + ": " + x.failure);
+        }));
+        if (broken.length) throw new Stop("E_TRY_SMOKE", 2, "the real-model smoke failed, so the grid spends nothing: " + broken.join("; "));
+      } else fresh.push(...sessions);
+    }
+    stage = "grade";
+    for (const m of c.models) {
+      for (const role of roles) {
+        if (role === "candidate" || cached.has(role + "|" + m.id)) continue;
+        const own = fresh.filter((x) => x.model === m.id && x.arm === role);
+        const complete = own.length === c.dev_slice.tasks.length * c.trials_per_task && own.every((x) => x.failure !== "upstream" && x.failure !== "cap_stop");
+        if (complete) writeCachedArm(paths.cache, { key: keyOf(role, m), role, model: m.id, try: s.next.n, sessions: own });
+      }
+    }
+    const all = await grade(c.grader, [...fresh, ...[...cached.values()].flat()], join(tryDir, "grade"), { root: deps.root, ...(deps.exec ? { exec: deps.exec } : {}), ...(deps.env ? { env: deps.env } : {}) });
+    const isExposed = (x: ArmSession) => exposed(c.exposure!, x);
+    const seed = parseInt(plan.sha256.slice(0, 8), 16);
+    const summarize = (sessions: ArmSession[], label: string) => {
+      const comparison: Comparison = compare(sessions, seed);
+      const exposure = Object.fromEntries(roles.map((r) => [r, exposureRate(sessions, r, isExposed)])) as Record<ArmRole, number | null>;
+      const outcome: Outcome | "noise_floor" = s.next.aa ? "noise_floor" : outcomeOf(plan.rule, comparison, s.noise![label] ?? 0, exposure.candidate, c.exposure!.min_rate);
+      return { comparison, exposure, outcome, none_mean: armMean(sessions, "none"), failures: Object.fromEntries(roles.map((r) => [r, failureCounts(sessions, r)])) };
+    };
+    const models = c.models.map((m) => ({ model: m.id, trials: c.trials_per_task, best_reused: cached.has("best|" + m.id), none_reused: cached.has("none|" + m.id), ...summarize(all.filter((x) => x.model === m.id), m.id) }));
+    const joint = c.decision.keep === "joint" || s.next.aa ? summarize(all, "joint") : null;
+    const outcome = s.next.aa ? "noise_floor" : c.decision.keep === "joint" ? (joint!.outcome as Outcome) : combine(models.map((x) => x.outcome as Outcome));
+    const noise = s.next.aa ? { ...Object.fromEntries(models.map((x) => [x.model, noiseOf(x.comparison)])), joint: noiseOf(joint!.comparison) } : undefined;
+    stage = "archive";
+    const archived = archiveRun(paths.archive, c.loop_id + "/" + seq, [...files, ...(existsSync(join(tryDir, "grade", "scores.jsonl")) ? [join(tryDir, "grade", "scores.jsonl")] : [])]);
+    if (archived.missing.length) throw new Stop("E_ARCHIVE_PUT", 2, archived.missing.length + " raw output(s) the runner named are missing, so the try's outputs are not all kept: " + archived.missing.slice(0, 3).join(", "));
+    const keeps = s.keeps + (outcome === "keep" ? 1 : 0);
+    const row = appendLog(paths.log, paths.archive, "result", {
+      try: s.next.n, aa: s.next.aa, skill_sha: a.skill_sha, best_sha: s.best, plan_sha256: plan.sha256, dev_slice_digest: frozen.dev_slice_digest,
+      models, ...(joint && !s.next.aa ? { joint } : {}), ...(noise ? { noise } : {}), outcome, grid_ran: true,
+      keeps, dev_looks: s.looks + 1, best_after: outcome === "keep" ? a.skill_sha : s.best,
+      paid_micros: paid, meter_usd: null, leases, wall_s: Math.round((now().getTime() - started.getTime()) / 1000),
+      archive_manifest: archived.digest, grader_key: graderKey(c.grader, c.runner.evals_sha), next_action: a.next_action ?? null,
+    }, now());
+    deps.out("try " + s.next.n + ": " + outcome + "; " + models.map((x) => x.model + " delta " + x.comparison.delta.toFixed(3) + (x.comparison.ci95 ? " [" + x.comparison.ci95.map((v) => v.toFixed(3)).join(", ") + "]" : "") + ", candidate exposure " + (x.exposure.candidate ?? "n/a")).join("; ") + "; paid " + usd(paid) + "; row " + row.seq);
+    return 0;
+  } catch (e) {
+    const stop = e instanceof Stop ? e : e instanceof LedgerError ? new Stop(e.code, e.code === "CAP_STOP" ? 10 : 2, e.message) : new Stop("E_TRY_INCOMPLETE", 2, (e as Error).message ?? String(e));
+    appendLog(paths.log, paths.archive, "incomplete", { try: s.next.n, aa: s.next.aa, skill_sha: a.skill_sha, stage, code: stop.code, message: stop.message, grid_ran: gridRan, paid_micros: paid, leases, wall_s: Math.round((now().getTime() - started.getTime()) / 1000), next_action: a.next_action ?? null }, now());
+    return fail(deps, stop.code, "try " + s.next.n + " is incomplete at " + stage + ": " + stop.message + "; its row is in the log, and a try is never rerun into the same output", stop.exit);
+  }
+}
+
+const fmt = (x: unknown) => (typeof x === "number" ? x.toFixed(3) : "-");
+
+/** Prints the attempt table after verifying the log's chain. */
+export function showLog(dir: string, deps: LoopDeps): number {
+  const s = load(dir, deps);
+  if (typeof s === "number") return s;
+  deps.out("loop " + s.config.loop_id + " (" + s.config.skill.repo + ":" + s.config.skill.path + "), chain verified over " + s.rows.length + " rows; per-try MDD " + s.frozen.mdd.toFixed(3) + ", decision effect " + s.frozen.min_effect + ", keep " + s.frozen.keep);
+  deps.out("| try | row | skill | outcome | per model: delta [95% CI], candidate exposure | paid | next |");
+  deps.out("|---|---|---|---|---|---|---|");
+  for (const r of s.rows) {
+    if (r.kind === "result") {
+      const per = (r.models as { model: string; comparison: Comparison; exposure: Record<string, number | null> }[]).map((m) => m.model + " " + fmt(m.comparison.delta) + (m.comparison.ci95 ? " [" + m.comparison.ci95.map(fmt).join(", ") + "]" : "") + ", " + fmt(m.exposure.candidate)).join("; ");
+      deps.out("| " + r.try + " | " + r.seq + " | " + String(r.skill_sha).slice(0, 12) + " | " + r.outcome + " | " + per + " | " + usd(r.paid_micros as number) + " | " + (r.next_action ?? "") + " |");
+    } else if (r.kind === "incomplete") deps.out("| " + r.try + " | " + r.seq + " | " + String(r.skill_sha).slice(0, 12) + " | incomplete (" + r.code + " at " + r.stage + ") | | " + usd(r.paid_micros as number) + " | " + (r.next_action ?? "") + " |");
+    else if (r.kind !== "plan" && r.kind !== "open") deps.out("| | " + r.seq + " | | " + r.kind + " | | | " + String(r.reason ?? r.note ?? "") + " |");
+  }
+  deps.out("keeps " + s.keeps + "; tries that looked at the dev slice " + s.looks + "; current best " + s.best + (s.closed ? "; closed" : "; next try " + s.next.n));
+  return 0;
+}
+
+/** Writes a draft preregistration for a kept try, sized from the frozen decision effect and the conservative pooled SD. */
+export function graduate(dir: string, tryN: number, outPath: string, deps: LoopDeps): number {
+  const s = load(dir, deps);
+  if (typeof s === "number") return s;
+  const c = s.config;
+  const row = s.rows.find((r) => r.kind === "result" && r.try === tryN && r.aa !== true);
+  if (!row) return fail(deps, "E_LOOP_GRADUATE", "loop " + c.loop_id + " has no result for try " + tryN);
+  if (row.outcome !== "keep") return fail(deps, "E_LOOP_GRADUATE", "try " + tryN + " ended " + String(row.outcome) + "; only a kept try graduates");
+  const samples = s.rows.filter((r) => r.kind === "result").flatMap((r) => (r.models as { comparison: Comparison }[]).map((m) => ({ n: m.comparison.n_tasks, sd: m.comparison.sd_diff })));
+  const sd = pooledSdUpper(samples);
+  if (!sd) return fail(deps, "E_LOOP_GRADUATE", "no try has two or more paired tasks, so there is no pooled SD to size from");
+  const size = graduationSize(s.frozen.min_effect, sd.upper, c.heldout_slice.tasks);
+  if (!size.fits) return fail(deps, "E_LOOP_GRADUATE_MDD", "at the conservative pooled SD " + sd.upper.toFixed(3) + " (upper 95% end over " + sd.df + " df), the counted run needs " + size.needed + " held-out tasks and the " + c.heldout_slice.tasks + " held out detect " + size.mdd.toFixed(3) + ", more than the " + s.frozen.min_effect + " decision effect; add held-out tasks before graduating");
+  const allowance = c.session_allowance_usd;
+  const armBudget = size.needed * c.trials_per_task * c.models.length * allowance;
+  const total = armBudget * c.arms.length;
+  const plan = (s.rows.find((r) => r.kind === "plan" && r.try === tryN)?.plan ?? {}) as { question?: string; decision?: string };
+  const lines = [
+    "# Draft preregistration: " + c.skill.name + " loop " + c.loop_id + ", try " + tryN,
+    "",
+    "Drafted by gstack-evals compare graduate from the loop's attempt log. A draft is not a preregistration until it is reviewed and merged.",
+    "",
+    "## Decision",
+    "",
+    "Question: " + (plan.question ?? "") + ". Decision it changes: " + (plan.decision ?? "") + ".",
+    "The candidate " + String(row.skill_sha) + " against the base " + c.skill.base_sha + " and the no-gstack arm, on " + c.models.map((m) => m.id).join(" and ") + ". The keep rule is per " + (s.frozen.keep === "joint" ? "the pooled models" : "model") + ", frozen at loop open.",
+    "This loop looked at its dev slice in " + s.looks + " tries and kept " + s.keeps + ". The dev result is selected and inflated, so it sets nothing here; the held-out slice (" + c.heldout_slice.tasks + " tasks, digest " + s.frozen.heldout_slice_digest + ") is the confirmatory set, never opened by the loop.",
+    "",
+    "## Sizing",
+    "",
+    "Minimum effect that changes the decision: " + s.frozen.min_effect + " (frozen at loop open). Conservative SD: " + sd.upper.toFixed(3) + ", the upper end of a one-sided 95% interval on the SD pooled across every try (try 0 included; pooled " + sd.pooled.toFixed(3) + " over " + sd.df + " df), never the best try's delta. Tasks needed at one-sided alpha 0.025 and 80% power: " + size.needed + ". Smallest detectable difference on the held-out slice: " + size.mdd.toFixed(3) + ".",
+    "",
+    "## Pilots",
+    "",
+    "| Arm | Arm budget | Pilot cap (at most a tenth) |",
+    "|---|---|---|",
+    ...c.arms.map((arm) => "| " + arm + " | $" + armBudget.toFixed(2) + " | $" + (armBudget / 10).toFixed(2) + " |"),
+    "",
+    "## Judge check",
+    "",
+    c.grader.kind === "native" ? "Judge: none (the harness's own deterministic outcome, " + c.grader.id + ")." : "Judge: none (deterministic scorer " + c.grader.id + ", code sha256 " + c.grader.sha256 + ").",
+    "",
+    "## Interim look",
+    "",
+    total > 500 ? "Planned at $" + total.toFixed(2) + ", above $500: one look at half the units, with stop bounds fixed here before the run (R113)." : "Planned at $" + total.toFixed(2) + ", at most $500: no interim look.",
+    "",
+  ];
+  writeFileSync(outPath, lines.join("\n"));
+  appendLog(loopPaths(dir).log, loopPaths(dir).archive, "graduate", { try: tryN, draft: outPath, sd_upper: sd.upper, sd_pooled: sd.pooled, df: sd.df, needed: size.needed, mdd: size.mdd, dev_looks: s.looks, keeps: s.keeps }, deps.now?.());
+  deps.out("wrote " + outPath + ": " + size.needed + " held-out tasks needed, MDD " + size.mdd.toFixed(3) + " at SD " + sd.upper.toFixed(3));
+  return 0;
+}
+
+/** Ends a loop with a verdict line for the Captain. */
+export function closeLoop(dir: string, reason: string, deps: LoopDeps): number {
+  const s = load(dir, deps);
+  if (typeof s === "number") return s;
+  if (s.closed) return fail(deps, "E_LOOP_CLOSED", "loop " + s.config.loop_id + " is already closed");
+  if (!reason.trim()) return fail(deps, "E_USAGE", "--reason needs the verdict in words");
+  const tries = s.rows.filter((r) => r.kind === "plan" && r.aa !== true).length;
+  const verdict = "loop " + s.config.loop_id + " closed after " + tries + " tries (" + s.keeps + " kept, " + s.looks + " looks at the dev slice); best " + s.best + (s.best === s.config.skill.base_sha ? " (the base)" : "") + ": " + reason.trim();
+  appendLog(loopPaths(dir).log, loopPaths(dir).archive, "close", { reason: reason.trim(), verdict, best: s.best, tries, keeps: s.keeps, dev_looks: s.looks }, deps.now?.());
+  deps.out(verdict);
+  return 0;
+}
