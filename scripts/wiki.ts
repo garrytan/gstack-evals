@@ -438,6 +438,7 @@ const HOW = " (wiki/README.md, Eval plans and results, gives the format)";
 
 const MORE_LABELS_FROM = "2026-11-22";
 const LABELS_BY_FROM = "2026-11-26";
+const PANEL = ["gemini-4-neon", "gemini-4-carbon", "gpt-6.2-astra", "claude-opus-5-5"];
 
 function checkPrereg(lines: string[], date: string, p: (message: string) => void) {
   const decision = sectionLines(lines, "Decisions?");
@@ -477,8 +478,24 @@ function checkPrereg(lines: string[], date: string, p: (message: string) => void
     const labelsBy = judge.flatMap((l) => l.match(/^(?:[-*] )?(?:\*\*|__)?Labels by(?:\*\*|__)?:(?:\*\*|__)? *(.*)$/i)?.slice(1) ?? []);
     const by = labelsBy.length === 1 ? labelsBy[0].trim().replace(/^[`*_]+|[`*_]+$/g, "").replace(/\.$/, "").toLowerCase() : "";
     const labellers: Record<string, string> = { "gemini-4-neon": "google", "grok-4.7": "x-ai", "kimi-k3.1-pro": "moonshotai" };
-    if ((date >= LABELS_BY_FROM || labelsBy.length) && !/^(?:people|construction|rule)$/.test(by) && !Object.hasOwn(labellers, by))
-      p('practice 5: write one "Labels by:" line that says only people, construction (each label is fixed by how its item was built), rule (a deterministic rule computes it), or for code labels the bare model id of the third-model labeller (gemini-4-neon, or grok-4.7 or kimi-k3.1-pro where wiki/README.md allows), and put any detail on a "Label notes:" line; other labels a model made, settled or agreed on are not a label set' + HOW);
+    if ((date >= LABELS_BY_FROM || labelsBy.length) && !/^(?:people|construction|rule|panel)$/.test(by) && !Object.hasOwn(labellers, by))
+      p('practice 5: write one "Labels by:" line that says only people, construction (each label is fixed by how its item was built), rule (a deterministic rule computes it), panel (the R131 model panel, with its "Panel:" and "Panel vote:" lines), or for code labels the bare model id of the third-model labeller (gemini-4-neon, or grok-4.7 or kimi-k3.1-pro where wiki/README.md allows), and put any detail on a "Label notes:" line; other labels a model made, settled or agreed on are not a label set' + HOW);
+    const field = (name: string) => judge.flatMap((l) => l.match(new RegExp("^(?:[-*] )?(?:\\*\\*|__)?" + name + "(?:\\*\\*|__)?:(?:\\*\\*|__)? *(.*)$", "i"))?.slice(1) ?? []).map((v) => v.trim());
+    const bare = (v: string) => v.replace(/^[`*_]+|[`*_]+$/g, "").replace(/\.$/, "").trim().toLowerCase();
+    if (by === "panel") {
+      const same = (id: string) => id.replaceAll(".", "-");
+      const judgeIds = judges.flatMap((j) => j.match(/^(\S+\/\S+) scores /)?.slice(1) ?? []).map((m) => same((m.toLowerCase().split("/").pop() ?? "").replace(/[:@].*$/, "")));
+      const want = PANEL.filter((m) => !judgeIds.some((j) => j === same(m) || j.startsWith(same(m) + "-")));
+      const panels = field("Panel");
+      const members = panels.length === 1 ? bare(panels[0]).split(",").map((m) => same(bare(m))) : [];
+      if (lines.filter((l) => /^## +(?:\d+[.)]? +)?Judge check(?: *\(.*\))? *$/i.test(l)).length > 1)
+        p('practice 5: "Labels by: panel" needs one "## Judge check" section; a second judge needs its own preregistration or a judge from outside the panel' + HOW);
+      if (want.length < 3) p('practice 5: "Labels by: panel" needs at least three panel members once each judge sits out; use a judge from outside the panel, or label with people' + HOW);
+      else if (members.length !== want.length || new Set(members).size !== members.length || members.some((m) => !want.map(same).includes(m)))
+        p('practice 5: "Labels by: panel" needs one "Panel:" line naming exactly ' + want.join(", ") + ", the R131 panel (" + PANEL.join(", ") + ") less the judge's own model" + HOW);
+      if (field("Panel vote").length !== 1 || bare(field("Panel vote")[0]) !== "majority") p('practice 5: "Labels by: panel" needs one "Panel vote: majority" line' + HOW);
+      if (!(labels >= 100)) p('practice 5: "Labels by: panel" needs at least 100 labelled outputs, whatever the plan\'s date' + HOW);
+    }
     if (Object.hasOwn(labellers, by)) {
       const judged = judges.filter((j) => !emptyJudge(j)).flatMap((j) => j.match(/^(\S+\/\S+) scores (.+)$/)?.slice(1) ?? []);
       const labs = new Set(judged.flatMap((x, i) => (i % 2 ? x.split(",") : [x]).map((m) => labOf(m.trim()))));
@@ -486,7 +503,6 @@ function checkPrereg(lines: string[], date: string, p: (message: string) => void
         .filter((m, i) => i % 2 === 0 && labOf(m) === "google")
         .map((m) => (m.toLowerCase().split("/").pop() ?? "").replace(/[:@].*$/, ""))
         .filter((m) => /^gemini-/.test(m));
-      const field = (name: string) => judge.flatMap((l) => l.match(new RegExp("^(?:[-*] )?(?:\\*\\*|__)?" + name + "(?:\\*\\*|__)?:(?:\\*\\*|__)? *(.*)$", "i"))?.slice(1) ?? []).map((v) => v.trim());
       const kind = field("Label kind");
       const fallback = field("Label fallback").map((v) => v.replace(/^[`*_]+|[`*_]+$/g, "").replace(/\.$/, "").trim().toLowerCase());
       const fb = fallback.length === 1 ? fallback[0].match(/^judge (\S+)$|^anchor-run (\S*\d\S*) failed$/) : null;
