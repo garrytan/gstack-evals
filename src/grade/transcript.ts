@@ -242,11 +242,41 @@ export function shellCommands(line: string, braces = false): string[][] {
   return cmds.filter((c) => c.length);
 }
 
-/** The files a shell line reads: file operands of a read command (cat, head, sed, grep, ...; grep's, sed's and awk's pattern or program is not one, but a file it is read from with -f is), input redirections, and the same inside sh -c. Text a command only prints, and comments, are not reads. A brace list expands only where the call's exit status is its command's own: in the line's last command, not sent to the background, under bash or zsh (a host's own command line runs in bash; an inner sh or dash -c expands none), and inside -c only when that shell is itself the last command. Elsewhere it stays as written, because a later command, a pipe's last stage or || decides the status. */
+/** Readers that exit non-zero when any file they name can't be read, so their exit 0 proves every operand was read. */
+const BRACE_READERS = new Set(["cat", "head", "tail", "sed", "nl"]);
+
+/** Whether a line's exit status is its last simple command's own: outside quotes it holds no ||, no & that backgrounds, no
+ *  subshell or group parentheses, no comment, no command substitution, no heredoc and no ! negation. */
+function statusIsLast(line: string): boolean {
+  let word = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
+    if (ch === "'") {
+      const end = line.indexOf("'", i + 1);
+      if (end < 0) return false;
+      i = end;
+    } else if (ch === '"') {
+      let j = i + 1;
+      for (; j < line.length && line[j] !== '"'; j++) if (line[j] === "\\") j++;
+      if (j >= line.length || /\$\(|`/.test(line.slice(i, j))) return false;
+      i = j;
+    } else if (ch === "\\") i++;
+    else if (ch === "|" && line[i + 1] === "|") return false;
+    else if (ch === "&" && line[i + 1] === "&") i++;
+    else if (ch === "&" || ch === "(" || ch === ")" || ch === "`" || (ch === "#" && !word) || (ch === "<" && line[i + 1] === "<")) return false;
+    else if (ch === "!" && !word && /\s/.test(line[i + 1] ?? " ")) return false;
+    word = !/[\s;|&]/.test(ch);
+  }
+  return true;
+}
+
+/** The files a shell line reads: file operands of a read command (cat, head, sed, grep, ...; grep's, sed's and awk's pattern or program is not one, but a file it is read from with -f is), input redirections, and the same inside sh -c. Text a command only prints, and comments, are not reads. A brace list expands only where the call's exit status is that read's own (statusIsLast): in the line's last command, which must be cat, head, tail, sed or nl (each fails when any file it names is missing; grep -q and awk need not), under bash or zsh (a host's own command line runs in bash; an inner sh or dash -c expands none), inside -c only when that shell is itself the last command, and never in a command the host cut at 2000 characters. Elsewhere it stays as written. */
 export function shellReads(line: string, depth = 0, braces = true): string[] {
   const paths: string[] = [];
   const plain = shellCommands(line);
-  const last = braces && !/(^|[^&])&\s*$/.test(line) ? plain.length - 1 : -1;
+  const tail = plain.at(-1) ?? [];
+  const head = tail.find((w) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(w))?.split("/").pop() ?? "";
+  const last = braces && line.length < 2000 && statusIsLast(line) && (BRACE_READERS.has(head) || head === "bash" || head === "zsh") ? plain.length - 1 : -1;
   const expanded = last >= 0 ? shellCommands(line, true) : plain;
   for (const [k, words] of plain.entries()) {
     const own = k === last ? expanded[k]! : words;

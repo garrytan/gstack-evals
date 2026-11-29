@@ -122,6 +122,10 @@ describe("GST-109: user-visible turns from a Claude Code transcript", () => {
     expect(use("cat /h/.codex/skills/{learn,review}/SKILL.md &")).toEqual({ opened: false, files: [] });
     expect(use("bash -lc 'cat /h/.codex/skills/{learn,review}/SKILL.md'; true")).toEqual({ opened: false, files: [] });
     expect(use("cd /h && echo start | cat /h/.codex/skills/{learn,review}/SKILL.md")).toEqual({ opened: true, files: ["SKILL.md"] });
+    for (const line of ["true || cat /h/.codex/skills/{learn,review}/SKILL.md", "cat /h/.codex/skills/{learn,review}/SKILL.md & # bg", "(cat /h/.codex/skills/{learn,review}/SKILL.md &)", "! cat /h/.codex/skills/{learn,review}/SKILL.md", "grep -q x /h/.codex/skills/{learn,review}/SKILL.md", "cat <<EOF\ncat /h/.codex/skills/{learn,review}/SKILL.md\nEOF", "cat /h/.codex/skills/{learn,review}/SKILL.md \"$(true)\""]) expect(use(line)).toEqual({ opened: false, files: [] });
+    const cut = "bash -lc 'echo " + "x".repeat(1940) + "; cat /h/.codex/skills/{learn,review}/SKILL.md; true'";
+    expect(use(cut.slice(0, 2000))).toEqual({ opened: false, files: [] });
+    expect(use("false && cat /h/.codex/skills/{learn,review}/SKILL.md")).toEqual({ opened: true, files: ["SKILL.md"] });
     const many = "x" + "{a,b}".repeat(30);
     expect(shellReads("cat " + many)).toEqual([many]);
     expect(shellReads("cat " + "{a,b}".repeat(6))).toHaveLength(64);
