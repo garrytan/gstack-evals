@@ -242,18 +242,22 @@ export function shellCommands(line: string, braces = false): string[][] {
   return cmds.filter((c) => c.length);
 }
 
-/** The files a shell line reads: file operands of a read command (cat, head, sed, grep, ...; grep's, sed's and awk's pattern or program is not one, but a file it is read from with -f is), input redirections, and the same inside sh -c. Text a command only prints, and comments, are not reads. Brace lists expand only in bash and zsh: a host's own command line runs in bash, and an inner sh or dash -c expands none. */
+/** The files a shell line reads: file operands of a read command (cat, head, sed, grep, ...; grep's, sed's and awk's pattern or program is not one, but a file it is read from with -f is), input redirections, and the same inside sh -c. Text a command only prints, and comments, are not reads. A brace list expands only where the call's exit status is its command's own: in the line's last command, not sent to the background, under bash or zsh (a host's own command line runs in bash; an inner sh or dash -c expands none), and inside -c only when that shell is itself the last command. Elsewhere it stays as written, because a later command, a pipe's last stage or || decides the status. */
 export function shellReads(line: string, depth = 0, braces = true): string[] {
   const paths: string[] = [];
-  for (const words of shellCommands(line, braces)) {
-    const start = words.findIndex((w) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(w));
+  const plain = shellCommands(line);
+  const last = braces && !/(^|[^&])&\s*$/.test(line) ? plain.length - 1 : -1;
+  const expanded = last >= 0 ? shellCommands(line, true) : plain;
+  for (const [k, words] of plain.entries()) {
+    const own = k === last ? expanded[k]! : words;
+    const start = own.findIndex((w) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(w));
     if (start < 0) continue;
-    const cmd = words.slice(start);
+    const cmd = own.slice(start);
     const name = cmd[0]!.split("/").pop()!;
     for (let i = 0; i < cmd.length; i++) if (cmd[i] === "<" && cmd[i + 1]) paths.push(cmd[i + 1]!);
     if (SHELLS.has(name) && depth < 2) {
       const flag = cmd.findIndex((w, i) => i > 0 && /^-[a-z]*c[a-z]*$/.test(w));
-      if (flag > 0 && cmd[flag + 1]) paths.push(...shellReads(cmd[flag + 1]!, depth + 1, name === "bash" || name === "zsh"));
+      if (flag > 0 && cmd[flag + 1]) paths.push(...shellReads(cmd[flag + 1]!, depth + 1, k === last && (name === "bash" || name === "zsh")));
       continue;
     }
     if (!READERS.has(name)) continue;

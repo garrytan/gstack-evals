@@ -101,7 +101,7 @@ describe("GST-109: user-visible turns from a Claude Code transcript", () => {
     expect(shellReads("grep -f /h/s/SKILL.md c.json; awk -f /h/s/scan.awk d.txt; grep --file=p.txt /h/s/a.md; grep -fp /h/s/b.md; grep -e x /h/s/c.md; sed -f /h/s/x.sed e")).toEqual(["/h/s/SKILL.md", "c.json", "/h/s/scan.awk", "d.txt", "p.txt", "/h/s/a.md", "p", "/h/s/b.md", "/h/s/c.md", "/h/s/x.sed", "e"]);
   });
 
-  // Value: protects=an unquoted brace list in a read command reads each file it names, as bash expands it, so a successful read of several skills' or several skill files at once opens the skill and records each real file; fails_when=cat ~/.codex/skills/{learn,review}/SKILL.md leaves learn unopened, or a list inside the skill folder records one file named "{SKILL.md,refs/a.md}", which lock coverage and loaded bytes never match; why_new=GST-4163 (GSkills saw Codex read several SKILL.md files through one brace list); seam=shellReads, skillUse; no_claim=loops, variables, globs and brace sequences, which stay unread here (calibration's sentinel covers them), a list inside sh or dash -c or past 64 words, which stays as written, and a failed command, which still reads nothing
+  // Value: protects=an unquoted brace list in a read command reads each file it names, as bash expands it, so a successful read of several skills' or several skill files at once opens the skill and records each real file; fails_when=cat ~/.codex/skills/{learn,review}/SKILL.md leaves learn unopened, or a list inside the skill folder records one file named "{SKILL.md,refs/a.md}", which lock coverage and loaded bytes never match; why_new=GST-4163 (GSkills saw Codex read several SKILL.md files through one brace list); seam=shellReads, skillUse; no_claim=loops, variables, globs and brace sequences, which stay unread here (calibration's sentinel covers them), a list whose read the call's exit status doesn't decide (an earlier command, a pipe's earlier stage, before || or sent to the background), inside sh or dash -c or past 64 words, which stays as written as on main, and a failed command, which still reads nothing
   test("an unquoted brace list reads each file it names", () => {
     const skill = { name: "learn", roots: ["/h/.codex/skills/learn"], home: "/h" };
     const shell = (command: string, ok = true): Call => ({ id: "s", tool: "shell", input: { command }, ok, subagent: false });
@@ -116,8 +116,14 @@ describe("GST-109: user-visible turns from a Claude Code transcript", () => {
     expect(shellCommands("cat {a,b}")).toEqual([["cat", "{a,b}"]]);
     expect(use("dash -c 'cat /h/.codex/skills/{learn,review}/SKILL.md || true'")).toEqual({ opened: false, files: [] });
     expect(shellReads("sh -c 'cat a/{b,c}'; zsh -c 'cat d/{e,f}'")).toEqual(["a/{b,c}", "d/e", "d/f"]);
+    expect(use("cat /h/.codex/skills/{learn,review}/SKILL.md || true")).toEqual({ opened: false, files: [] });
+    expect(use("cat /h/.codex/skills/{learn,review}/SKILL.md | head -5")).toEqual({ opened: false, files: [] });
+    expect(use("cat /h/.codex/skills/{learn,review}/SKILL.md; echo done")).toEqual({ opened: false, files: [] });
+    expect(use("cat /h/.codex/skills/{learn,review}/SKILL.md &")).toEqual({ opened: false, files: [] });
+    expect(use("bash -lc 'cat /h/.codex/skills/{learn,review}/SKILL.md'; true")).toEqual({ opened: false, files: [] });
+    expect(use("cd /h && echo start | cat /h/.codex/skills/{learn,review}/SKILL.md")).toEqual({ opened: true, files: ["SKILL.md"] });
     const many = "x" + "{a,b}".repeat(30);
-    expect(shellReads("true || cat " + many)).toEqual([many]);
+    expect(shellReads("cat " + many)).toEqual([many]);
     expect(shellReads("cat " + "{a,b}".repeat(6))).toHaveLength(64);
   });
 });
