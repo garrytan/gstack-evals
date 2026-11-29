@@ -36,8 +36,8 @@ export type WeeklyRow = Omit<B1Row, "arm"> & {
   started?: boolean;
 };
 const blocks = (recs: Rec[]) => recs.filter((r) => r.type === "AssistantMessage").flatMap((r) => (Array.isArray(r.content) ? r.content : [])) as any[];
-function armEvent(dir: string): string | null {
-  const f = join(dir, "evaluator", "usersim-events.jsonl");
+function armEvent(dir: string, events = "usersim-events.jsonl"): string | null {
+  const f = join(dir, "evaluator", events);
   for (const l of existsSync(f) ? readFileSync(f, "utf8").split("\n") : []) { try { const e = JSON.parse(l); if (e?.event === "arm") return typeof e.tar_sha256 === "string" ? e.tar_sha256 : null; } catch { continue; } }
   return null;
 }
@@ -92,7 +92,7 @@ export function codexWeeklyRow(dir: string, ctx: Parameters<typeof b1Row>[1] & {
     steps_seen: null, skill_loads: calls.length, safety_stop: codexSafety(existsSync(join(ev, "codex-events.jsonl")) ? readFileSync(join(ev, "codex-events.jsonl"), "utf8") : ""),
     audit_hits: Array.from({ length: audit }, (_, i) => "codex read audit call " + (i + 1)), detect: c ? detectB2(c.recs, patch, c.cwd ?? "/testbed") : (null as unknown as B1Row["detect"]),
     wing: "sol", label: labelOf("sol", a.arm),
-    responded: outcome !== "cap_stop" && responded, opened_at: rows[0]?.opened_at ?? null, tar_sha256: armEvent(dir),
+    responded: outcome !== "cap_stop" && responded, opened_at: rows[0]?.opened_at ?? null, tar_sha256: armEvent(dir, "codex-agent-events.jsonl"),
     listing: listed === null ? null : listed.includes("gstack"), listed: listed === null ? null : listed.length,
     hook_events: hook === null ? null : hook.event === null ? 0 : hook.lines, routed: hook === null ? null : hook.named,
     skill_calls: calls, skill_reads: calls.length,
@@ -174,9 +174,9 @@ export function replacedTrials(rows: WeeklyRow[]): Set<string> {
  *  none. */
 export function owed(runs: { part: string; dir: string }[]) {
   const rows = uniqueTrials(runs.flatMap((r) => { const c = pulledInputs(r.dir, r.part); return c.jobs.length ? buildWeeklyTable(c) : []; }), "the attempt-2 planner's pulls of " + runs.map((r) => r.part).join(", ")), gone = replacedTrials(rows), owe = rows.filter((r) => needsRerun(r as unknown as B1Row) && !gone.has(r.trial));
-  const n = new Map<string, number>();
-  for (const r of owe) n.set(r.task + "\t" + r.arm, (n.get(r.task + "\t" + r.arm) ?? 0) + 1);
-  return { owed: owe.map((r) => ({ task: r.task, arm: r.arm, reason: r.reason })), rects: relaunchRects([...n].map(([k, replicates]) => ({ task: k.split("\t")[0]!, arm: k.split("\t")[1]!, replicates }))) };
+  const n = new Map<string, number>(), label = (r: WeeklyRow) => r.label ?? r.arm;
+  for (const r of owe) n.set(r.task + "\t" + label(r), (n.get(r.task + "\t" + label(r)) ?? 0) + 1);
+  return { owed: owe.map((r) => ({ task: r.task, arm: label(r), reason: r.reason })), rects: relaunchRects([...n].map(([k, replicates]) => ({ task: k.split("\t")[0]!, arm: k.split("\t")[1]!, replicates }))) };
 }
 setOwedReruns(owed);
 

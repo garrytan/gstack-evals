@@ -18,7 +18,7 @@ export const ARMS_DIR = () => process.env[WEEKLY.armsDirEnv] ?? join(process.env
 export const manifestDir = () => join(REPO, "quick/laneb", WEEKLY.armManifests);
 export const B1_NONE = () => join(REPO, "quick/laneb/arms/manifests/b1/none.json");
 export const B2_CX_NONE = () => join(REPO, "quick/laneb/arms/manifests/b2/cx-none.json");
-const MARKERS = [".activated", ".completeness-intro-seen", ".feature-prompted-model-overlay", ".first-loop-tip-shown", ".proactive-prompted", ".telemetry-prompted"];
+export const MARKERS = [".activated", ".completeness-intro-seen", ".feature-prompted-model-overlay", ".first-loop-tip-shown", ".proactive-prompted", ".telemetry-prompted"];
 const gitDir = (tree: string) => join(tree, ".claude/skills/gstack/.git");
 const git = (tree: string, args: string[]) => spawnSync("git", ["--git-dir", gitDir(tree), ...args], { encoding: "utf8" });
 

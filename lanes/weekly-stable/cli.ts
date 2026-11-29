@@ -310,12 +310,15 @@ async function run(argv: string[]): Promise<number> {
     const work = resolve(rest[0] ?? usage(USAGE)), w = readWeek(work), l = taskLists(), ids = [...l.run, ...l.pilot], hits: Record<string, string[]> = { ...(w.contamination ?? {}) };
     const models = [...new Set([...modelsOf(w), ...(opt("model") ? [modelOpt(opt("model"))] : [])])];
     for (const m of models) for (const t of treesOf(ARMS_DIR(), m)) {
+      if (w.setup_failed.includes(t.label)) { console.log("contamination: " + t.label + " skipped, its ./setup failed, so its model is INCOMPLETE"); continue; }
       if (!existsSync(t.dir)) { console.error("E_WEEKLY_BUILD " + t.label + ": no built tree at " + t.dir + " to search; build the week's arms first"); return 1; }
       const r = contaminationSearch(t.dir, ids);
       if (r.error) { console.error("E_WEEKLY_BUILD " + t.label + ": the contamination search failed: " + r.error); return 1; }
       for (const [id, files] of Object.entries(r.hits)) hits[id] = [...new Set([...(hits[id] ?? []), ...files.map((f) => t.label + ":" + f)])];
     }
-    w.contamination = hits; w.dropped = l.run.filter((t) => hits[t]);
+    const dropped = l.run.filter((t) => hits[t]), planned = (["opus", "sol"] as ModelKey[]).flatMap(partDirs).filter((d) => existsSync(join(work, d, "plan.json")));
+    if (planned.length && dropped.join(",") !== w.dropped.join(",")) { console.error("E_WEEKLY_BUILD the contamination search would change the dropped tasks after " + planned.join(", ") + " planned its parts; the week keeps its dropped list"); return 1; }
+    w.contamination = hits; w.dropped = dropped;
     writeJson(weekFile(work), w);
     const pilotHits = l.pilot.filter((t) => hits[t]);
     console.log("contamination: " + Object.keys(hits).length + " of " + ids.length + " ids named in a built tree; " + w.dropped.length + " of the 130 dropped" + (pilotHits.length ? "; smoke tasks named: " + pilotHits.length : ""));

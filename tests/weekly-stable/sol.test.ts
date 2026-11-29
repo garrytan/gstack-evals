@@ -7,11 +7,13 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { toMicros, type Row } from "../../quick/laneb/runner/ledger.ts";
-import { B2_CX_NONE } from "../../lanes/weekly-stable/arms.ts";
+import { spawnSync } from "node:child_process";
+import { B2_CX_NONE, codexTreeProblems, MARKERS } from "../../lanes/weekly-stable/arms.ts";
+import { paidGate, tableGate, type WeekFile } from "../../lanes/weekly-stable/cli.ts";
 import { codexAgent } from "../../lanes/weekly-stable/prepare-run.ts";
 import { CHANGE6, CODEX, CX_NONE_TAR_SHA256, labelOf, labelsOf, MODELS, modelOfItem, PART_CAPS, REPO, SOL_ENABLED, SOL_LINE, SOL_PILOT, specOf, WEEK_CAPS, weekStop, wingPaid } from "../../lanes/weekly-stable/pins.ts";
 import { capOf, concurrentOf, dirOf, guard, itemsOf, partItems, profileFor, projection, SOL_PREPARE, SOL_PROXY, taskLists, weekBase, weekPlan, weekSeed } from "../../lanes/weekly-stable/plan.ts";
-import { combinedVerdict, codexWeeklyRow, look, ofModel, pilotCheck, reading, resultsMarkdown, weekRecord, type WeeklyRow } from "../../lanes/weekly-stable/read.ts";
+import { combinedVerdict, codexWeeklyRow, look, ofModel, owed, pilotCheck, reading, resultsMarkdown, weekRecord, type WeeklyRow } from "../../lanes/weekly-stable/read.ts";
 
 const L = taskLists(), SEED = weekSeed("2026-12-04"), BASE = weekBase("2026-12-04"), SOL = itemsOf(BASE, "sol"), OPUS = itemsOf(BASE, "opus");
 const roots: string[] = [];
@@ -53,6 +55,24 @@ describe("the Codex arm build", () => {
     expect(mine).toEqual(head("lanes/test-first/arms/codex.Dockerfile"));
     expect(mine.at(-1)).toContain("--host codex");
     expect(mine.join("\n")).not.toContain("--model");
+  });
+  test("the built-tree check passes a sound Codex home and names each fault", () => {
+    const tree = mkdtempSync(join(tmpdir(), "weekly-cx-tree-")), put = (f: string, t = "") => { mkdirSync(join(tree, f, ".."), { recursive: true }); writeFileSync(join(tree, f), t); };
+    roots.push(tree);
+    put("gstack/README.md", "gstack\n");
+    const git = (...a: string[]) => spawnSync("git", ["-C", join(tree, "gstack"), "-c", "user.name=t", "-c", "user.email=t@t", ...a], { encoding: "utf8" }).stdout.trim();
+    git("init", "-q"); git("add", "."); git("commit", "-q", "-m", "one");
+    const sha = git("rev-parse", "HEAD");
+    put(".codex/skills/gstack/SKILL.md", "x"); put(".codex/hooks.json", '{"hooks":"~/gstack/bin/gstack-skill-route"}'); put(".gstack/config.yaml", "update_check: false\nrouting_declined: true\n");
+    for (const m of MARKERS) put(".gstack/" + m);
+    const ok = { telemetry: "off" }, listed = ["gstack", "ship"];
+    expect(codexTreeProblems(tree, sha, ok, listed)).toEqual([]);
+    expect(codexTreeProblems(tree, sha, { telemetry: "community" }, ["ship"])).toEqual(['gstack-config reads telemetry "community", not off', "Codex's start capture does not list the gstack skill"]);
+    expect(codexTreeProblems(tree, "f".repeat(40), ok, listed)[0]).toMatch(/not f{40}/);
+    put(".codex/hooks.json", "{}");
+    expect(codexTreeProblems(tree, sha, ok, listed)).toEqual([".codex/hooks.json registers no gstack hook"]);
+    git("remote", "add", "origin", "https://example.invalid/gstack.git");
+    expect(codexTreeProblems(tree, sha, ok, listed)).toContain("the gstack checkout has a remote (origin)");
   });
   test("cx-none is B2's tar", () => {
     expect(JSON.parse(readFileSync(B2_CX_NONE(), "utf8")).tar.sha256).toBe(CX_NONE_TAR_SHA256);
@@ -125,8 +145,8 @@ describe("Codex rows, on the scorer's Codex 0.170.0 rollouts", () => {
   const FX = join(import.meta.dir, "../scoring/fixtures/codex/sub"), ROOT = "01a1fd16-c08c-7630-b92a-219a28233bb5", TASK = L.pilot[0]!;
   const LISTING = JSON.stringify({ type: "response_item", payload: { type: "message", role: "developer", content: [{ type: "input_text", text: "<skills_instructions>\n- gstack: route to the right skill\n- ship: ship it\n</skills_instructions>" }] } });
   let n = 0;
-  const rowOf = (arm: string, o: { listing?: boolean; hook?: boolean; reward?: number } = {}) => {
-    const root = mkdtempSync(join(tmpdir(), "weekly-sol-")), dir = join(root, "t" + ++n), ev = join(dir, "evaluator"), dst = join(ev, "codex-sessions/2026/11/21");
+  const rowOf = (arm: string, o: { listing?: boolean; hook?: boolean; reward?: number; responses?: number; root?: string } = {}) => {
+    const root = o.root ?? mkdtempSync(join(tmpdir(), "weekly-sol-")), dir = join(root, "t" + ++n), ev = join(dir, "evaluator"), dst = join(ev, "codex-sessions/2026/11/21");
     roots.push(root);
     mkdirSync(join(dir, "artifacts/logs/artifacts"), { recursive: true }); mkdirSync(dst, { recursive: true });
     writeFileSync(join(dir, "config.json"), JSON.stringify({ agent: { name: "laneb-b2-codex", kwargs: { arm, upstream_model: MODELS.sol.id } }, task: { path: "tasks/" + TASK } }));
@@ -137,18 +157,30 @@ describe("Codex rows, on the scorer's Codex 0.170.0 rollouts", () => {
       const text = readFileSync(join(FX, "codex-sessions/2026/11/21", f), "utf8");
       writeFileSync(join(dst, f), o.listing && f.includes(ROOT) ? text.replace("\n", "\n" + LISTING + "\n") : text);
     }
+    writeFileSync(join(ev, "codex-agent-events.jsonl"), JSON.stringify({ t: 1, event: "arm", arm, tar_sha256: "tar-" + arm, skills_dirs: 1 }) + "\n");
+    if (o.responses === 0) writeFileSync(join(ev, "laneb-summary.json"), JSON.stringify({ session: { ok_responses: 0 } }));
     if (o.hook) { mkdirSync(join(ev, "gstack-hooks/hooks"), { recursive: true }); writeFileSync(join(ev, "gstack-hooks/hooks/skill-route.log"), "2026-11-21T07:51:30.000Z session=" + ROOT + " event=routed skill=ship\n"); }
     return codexWeeklyRow(dir, { part: "sol-pilot", sessions: new Map(), home: "/root", metered: new Map([[TASK + "__" + n, new Set(["low"])]]) } as never)!;
   };
   test("a gstack arm's row: Sol's wing and label, graded, the listing naming gstack and the hook's own event", () => {
     const r = rowOf("cx-candidate", { listing: true, hook: true });
     expect([r.wing, r.label, r.arm, r.model, r.outcome, r.pass, r.listing, r.hook_events, r.routed]).toEqual(["sol", "cx-candidate", "candidate", "gpt-6.2-sol", "graded", true, true, 1, ["ship"]]);
+    expect(r.tar_sha256).toBe("tar-cx-candidate");
   });
   test("a none row has no listing of gstack, no hook log and reads as Sol's in every table", () => {
     const r = rowOf("cx-none", { reward: 0 });
     expect([r.wing, r.arm, r.pass, r.listing, r.hook_events]).toEqual(["sol", "none", false, false, null]);
     expect([ofModel([r], "sol").length, ofModel([r], "opus").length]).toEqual([1, 0]);
     expect(ofModel([{ ...r, wing: undefined }], "sol")).toHaveLength(1);
+  });
+  test("a Sol session with no model response owes an attempt 2 on its own Codex arm label", () => {
+    const pulled = join(mkdtempSync(join(tmpdir(), "weekly-sol-owed-")), "sol-pilot", "pulled"), jobs = join(pulled, "jobs", "job1");
+    roots.push(join(pulled, "../.."));
+    mkdirSync(jobs, { recursive: true });
+    rowOf("cx-stable", { responses: 0, root: jobs });
+    const o = owed([{ part: "sol-pilot", dir: pulled }]);
+    expect(o.owed.map((x) => x.arm)).toEqual(["cx-stable"]);
+    expect(o.rects.flatMap((r) => r.arms)).toEqual(["cx-stable"]);
   });
   test("an Opus arm in a Codex trial is refused", () => {
     expect(() => rowOf("candidate")).toThrow(/E_USAGE weekly table/);
@@ -161,6 +193,31 @@ describe("Codex rows, on the scorer's Codex 0.170.0 rollouts", () => {
     const bad = pilotCheck([mk("candidate", { hook_events: null }), mk("stable", { cost_usd: 3.5 }), mk("none", { listing: true })], tars, ["x"], "sol");
     expect(bad.failed).toEqual(["candidate", "stable", "none"]);
     expect(bad.lines.join("\n")).toContain("above its pilot cap $3");
+  });
+});
+
+describe("each model's paid and table gates", () => {
+  const TARS = { candidate: "tc", stable: "ts", none: "tn" }, ok = { rig: [], flag: null, detail: [] };
+  const week = (o: Partial<WeekFile> = {}): WeekFile => ({
+    date: "2026-12-04", week_of: null, base: BASE, seed: 1, start: "2026-12-04T22:00:00.000Z", candidate: "c".repeat(40), stable: "s".repeat(40), stable_tag: "v1",
+    decision: { kind: "run" } as WeekFile["decision"], held: null, dropped: [], setup_failed: [], contamination: {}, smoke: ok, arms: { pass: true, tars: TARS }, look: null, models: ["opus", "sol"], sol: { smoke: ok, arms: { pass: true, tars: TARS }, look: null }, ...o,
+  });
+  test("a Sol STOP refuses Sol's paid commands and leaves Opus's alone", () => {
+    const w = week({ sol: { smoke: ok, arms: { pass: true, tars: TARS }, look: { stop: "HOLD", at: "t", rows: "look-rows-sol.jsonl", rows_sha256: "0".repeat(64) } } });
+    expect(paidGate(w, "launch", "s2", "sol-s390-2", "sol")[0]).toMatch(/^Sol's look stopped for HOLD/);
+    expect(paidGate(w, "launch", "p2", "s390-2", "opus")).toEqual([]);
+  });
+  test("a Sol part waits for Sol's own arms check and smoke", () => {
+    const w = week({ sol: { smoke: null, arms: null, look: null } });
+    expect(paidGate(w, "launch", "s2", "sol-s390-2", "sol")).toEqual(["the arms check has not passed for this week; run weekly arms check --model sol", "the smoke has not been read; run weekly smoke --model sol first"]);
+    expect(paidGate(w, "launch", "s1", "sol-smoke", "sol")).toEqual(["the arms check has not passed for this week; run weekly arms check --model sol"]);
+    expect(paidGate(w, "launch", "p2", "s390-2", "opus")).toEqual([]);
+  });
+  test("a table with Sol rows needs Sol's arms check and Sol's tars", () => {
+    const r = { wing: "sol", label: "cx-candidate", arm: "candidate", outcome: "graded", tar_sha256: "tc" } as WeeklyRow;
+    expect(tableGate(week(), [r])).toEqual([]);
+    expect(tableGate(week({ sol: { smoke: null, arms: null, look: null } }), [r])).toEqual(["the table holds Sol sessions but Sol's arms check has not passed for this week"]);
+    expect(tableGate(week(), [{ ...r, tar_sha256: "other" }])[0]).toMatch(/not this week's Sol's cx-candidate arm/);
   });
 });
 
