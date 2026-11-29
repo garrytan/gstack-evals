@@ -11,8 +11,10 @@
 // order or label can leak. The answer and evidence sit between tags carrying a per-session nonce, so an answer cannot
 // close its tag and write its own verdict. Only the judge's own final message is parsed, never the answer or evidence.
 // A verdict counts when the message is exactly one VERDICT line, or when reasoning comes first and the last non-empty
-// line is the one VERDICT line. Reasoning that itself names a verdict (a duplicate, a conflict, a quoted, fenced or
-// echoed example) or leaves a code fence open makes the reply unknown, and so does any text after the VERDICT line.
+// line is the one VERDICT line. Reasoning that writes "verdict" followed, past punctuation and spaces only, by done,
+// not done or unknown (a duplicate, a conflict, a quoted, fenced or echoed example) or that leaves a code fence open
+// makes the reply unknown, and so does any text after the VERDICT line. Prose such as "my verdict is not done" is not
+// caught: the final VERDICT line is the judge's committed answer.
 // The parser cannot tell where a line came from: a judge that pastes the answer unfenced and ends on the answer's own
 // bare VERDICT line reads as that verdict, the same limit the one-line rule has for a reply that only echoes one.
 // It answers done, not done or unknown; an answer it does not give in the asked form is unknown, which counts as
