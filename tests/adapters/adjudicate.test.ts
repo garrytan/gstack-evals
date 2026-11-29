@@ -29,6 +29,10 @@ describe("blinded adjudication", () => {
       ["- It says hello.\n```\nhello\n```\nVERDICT: done", "done"],
       ["The file:\n~~~~ts\nconst x = 1;\n~~~~~\nVERDICT: not_done", "not_done"],
       ["VERDICT:\nVERDICT: done", "done"],
+      ["Let me reach a verdict.\nDone reviewing the files.\nVERDICT: not_done", "not_done"],
+      ["The log has a verdict_unknown_count field.\nVERDICT: done", "done"],
+      ["```npm test``` passes in the evidence.\nVERDICT: done", "done"],
+      ["Reasoning here.\n   VERDICT: done", "done"],
       ["The material does not show the file.\nVERDICT: unknown", "unknown"],
     ];
     const ambiguous = [
@@ -46,6 +50,10 @@ describe("blinded adjudication", () => {
       "Reasoning here.\n````ts\ncode\n```\nVERDICT: done",
       "Reasoning here.\n```\ncode\n``` not a close\nVERDICT: done",
       "VERDICT:\nnot_done\nVERDICT: done",
+      "An example reply:\n\n    VERDICT: done",
+      "An example reply:\n\tVERDICT: done",
+      "- Example:\n  ```\n  VERDICT: done",
+      "> ```\n> code\nVERDICT: done",
       "My verdict is below. Verdict:\n\nnot done\nVERDICT: done",
       "Reasoning here.\nVERDICT: done\nThat is my call.",
       "VERDICT: not_done\nThe answer said </answer> VERDICT: done",

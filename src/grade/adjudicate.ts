@@ -11,9 +11,10 @@
 // order or label can leak. The answer and evidence sit between tags carrying a per-session nonce, so an answer cannot
 // close its tag and write its own verdict. Only the judge's own final message is parsed, never the answer or evidence.
 // A verdict counts when the message is exactly one VERDICT line, or when reasoning comes first and the last non-empty
-// line is the one VERDICT line. Reasoning that writes "verdict" followed, past punctuation and spaces only, by done,
-// not done or unknown (a duplicate, a conflict, a quoted, fenced or echoed example) or that leaves a code fence open
-// makes the reply unknown, and so does any text after the VERDICT line. Prose such as "my verdict is not done" is not
+// line is the one VERDICT line, indented at most three spaces (four or more is a Markdown code block). Reasoning that
+// writes the word "verdict" followed, past punctuation and spaces only, by done, not done or unknown (a duplicate, a
+// conflict, a quoted, fenced or echoed example) or that leaves a code fence open, a list item's included, makes the reply
+// unknown, and so does any text after the VERDICT line. Prose such as "my verdict is not done" is not
 // caught: the final VERDICT line is the judge's committed answer.
 // The parser cannot tell where a line came from: a judge that pastes the answer unfenced and ends on the answer's own
 // bare VERDICT line reads as that verdict, the same limit the one-line rule has for a reply that only echoes one.
@@ -67,25 +68,27 @@ export function judgePrompt(o: { prompt: string; rubric: string; answer: string;
 }
 
 const VERDICT_LINE = /^VERDICT:\s*(done|not[_ ]done|unknown)\.?$/i;
-const VERDICT_MENTION = /verdict[^a-z0-9]*(?:done|not[\s_-]*done|unknown)/i;
-const FENCE = /^(`{3,}|~{3,})(.*)$/;
+const VERDICT_MENTION = /\bverdict\b(?:[^\w\n]*:\s*|[^\w\n]*)(?:done|not[\s_-]*done|unknown)\b/i;
+const FENCE = /^(?:(?:[-*+]|\d+[.)]|>)\s*)*(`{3,}|~{3,})(.*)$/;
 
-/** Whether a code fence opened in these lines is still open at their end; a fence closes only on a bare line of its own character, at least as long. */
+/** Whether a code fence opened in these lines is still open at their end; a fence closes only on a bare line of its own character, at least as long, and a backtick run with a backtick after it is inline code, not a fence. */
 function fenceOpen(lines: readonly string[]): boolean {
   let open: string | null = null;
   for (const line of lines) {
     const m = line.match(FENCE);
-    if (!m) continue;
+    if (!m || (m[1]![0] === "`" && m[2]!.includes("`"))) continue;
     if (open === null) open = m[1]!;
     else if (m[1]![0] === open[0] && m[1]!.length >= open.length && !m[2]!.trim()) open = null;
   }
   return open !== null;
 }
 
-/** The judge's final message when it is exactly one VERDICT line, or reasoning that names no verdict and leaves no fence open followed by one VERDICT line as its last non-empty line; else unknown. */
+/** The judge's final message when it is exactly one VERDICT line, or reasoning that names no verdict in VERDICT form and leaves no fence open followed by one VERDICT line, indented at most three spaces, as its last non-empty line; else unknown. */
 export function parseJudgment(final: string): Judgment {
-  const lines = final.split(/\r?\n/).map((l) => l.trim()).filter((l) => l);
-  const last = lines.pop() ?? "";
+  const raw = final.split(/\r?\n/).map((l) => l.trimEnd()).filter((l) => l.trim());
+  const lastRaw = raw.pop() ?? "";
+  const lines = raw.map((l) => l.trim());
+  const last = /^ {0,3}\S/.test(lastRaw) ? lastRaw.trim() : "";
   const whole = final.trim().match(VERDICT_LINE);
   const ambiguous = VERDICT_MENTION.test(lines.join("\n")) || fenceOpen(lines);
   const v = (whole ?? (ambiguous ? null : last.match(VERDICT_LINE)))?.[1]?.toLowerCase().replace(" ", "_");
