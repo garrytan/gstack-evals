@@ -248,6 +248,13 @@ export function parsePointer(text: string): Pointer {
 export function readIdentities(env: Env = process.env): string[] {
   const ids = (env[IDENTITY_ENV] ?? "").split(/\s+/).filter((l) => l.startsWith("AGE-SECRET-KEY-"));
   if (!ids.length) throw new ArchiveError("E_ARCHIVE_IDENTITY", "archive: " + IDENTITY_ENV + " is not set or holds no AGE-SECRET-KEY- identity");
+  for (const [i, id] of ids.entries()) {
+    try {
+      new Decrypter().addIdentity(id);
+    } catch {
+      throw new ArchiveError("E_ARCHIVE_IDENTITY", "archive: identity " + (i + 1) + " in " + IDENTITY_ENV + " does not parse");
+    }
+  }
   return ids;
 }
 
@@ -259,17 +266,19 @@ function decrypter(identities: string[]): Decrypter {
 
 function classify(store: Store, key: string, e: unknown): ArchiveError {
   if (e instanceof ArchiveError) return e;
+  if (e instanceof DOMException && e.name === "AbortError") return new ArchiveError("E_ARCHIVE_FETCH", "archive: cancelled while reading " + key);
   if (e instanceof Error && e.name === "S3Error") return new ArchiveError("E_ARCHIVE_FETCH", store.redact("archive: could not read " + key + ": " + describe(e)));
   if (e instanceof Error && /no identity matched/i.test(e.message)) return new ArchiveError("E_ARCHIVE_IDENTITY", "archive: no identity in " + IDENTITY_ENV + " opens " + key + "; sealed and open objects use separate identities");
   return new ArchiveError("E_ARCHIVE_TAMPER", store.redact("archive: " + key + " failed to decrypt (corrupted or altered): " + describe(e)));
 }
 
 /** Streams one object through age decryption, hashing it, and hands each plaintext chunk to sink. */
-async function readObject(store: Store, key: string, identities: string[], sink?: (chunk: Uint8Array) => unknown): Promise<{ sha256: string; bytes: number }> {
+async function readObject(store: Store, key: string, identities: string[], sink?: (chunk: Uint8Array) => unknown, signal?: AbortSignal): Promise<{ sha256: string; bytes: number }> {
   const hasher = new Bun.CryptoHasher("sha256");
   let bytes = 0;
   try {
     for await (const chunk of await decrypter(identities).decrypt(store.client.file(key).stream())) {
+      signal?.throwIfAborted();
       hasher.update(chunk);
       bytes += chunk.length;
       await sink?.(chunk);
@@ -315,6 +324,15 @@ function custodyLine(path: string, action: string, pointer: Pointer, extra: stri
   }
 }
 
+/** Creates dir and fails if it already exists, so cleanup only ever removes a directory this call made. */
+function claimDir(dir: string): void {
+  try {
+    mkdirSync(dir, { mode: 0o700 });
+  } catch (e) {
+    throw new ArchiveError((e as { code?: string }).code === "EEXIST" ? "E_USAGE" : "E_ARCHIVE_CUSTODY", "archive get: cannot create " + dir + ": " + describe(e));
+  }
+}
+
 function checkShmDir(dir: string, shmRoot: string): string {
   const target = resolve(dir);
   let root: string;
@@ -330,12 +348,13 @@ function checkShmDir(dir: string, shmRoot: string): string {
   return target;
 }
 
-async function writeFiles(store: Store, manifest: Manifest, identities: string[], root: string): Promise<void> {
+async function writeFiles(store: Store, manifest: Manifest, identities: string[], root: string, signal?: AbortSignal): Promise<void> {
   for (const f of manifest.files) {
+    signal?.throwIfAborted();
     const target = join(root, ...f.path.split("/"));
     mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
     const writer = Bun.file(target).writer();
-    const got = await readObject(store, f.object, identities, (c) => writer.write(c));
+    const got = await readObject(store, f.object, identities, (c) => writer.write(c), signal);
     await writer.end();
     if (got.sha256 !== f.sha256 || got.bytes !== f.bytes) throw new ArchiveError("E_ARCHIVE_TAMPER", "archive get: object " + f.sha256.slice(0, 12) + " decrypted to different content");
   }
@@ -351,6 +370,8 @@ export interface GetOptions<T> {
   shmRoot?: string;
   /** Runs with the decrypted directory. Required for sealed manifests, whose plaintext is removed when it returns or throws. */
   use?: (dir: string) => Promise<T> | T;
+  /** Aborting stops the download, skips use, and removes what was written. */
+  signal?: AbortSignal;
 }
 
 /**
@@ -360,13 +381,16 @@ export interface GetOptions<T> {
  */
 export async function archiveGet<T>(opts: GetOptions<T>): Promise<{ dir: string; manifest: Manifest; result?: T }> {
   const { pointer, store, identities } = opts;
+  const signal = opts.signal;
   if (!pointer.sealed) {
     const root = resolve(opts.dir);
-    if (existsSync(root)) throw new ArchiveError("E_USAGE", "archive get: " + opts.dir + " already exists");
-    const manifest = await loadManifest(store, pointer, identities);
-    mkdirSync(root, { recursive: true, mode: 0o700 });
+    mkdirSync(dirname(root), { recursive: true });
+    claimDir(root);
+    let manifest: Manifest;
     try {
-      await writeFiles(store, manifest, identities, root);
+      manifest = await loadManifest(store, pointer, identities);
+      await writeFiles(store, manifest, identities, root, signal);
+      signal?.throwIfAborted();
     } catch (e) {
       rmSync(root, { recursive: true, force: true });
       throw e;
@@ -376,13 +400,14 @@ export async function archiveGet<T>(opts: GetOptions<T>): Promise<{ dir: string;
   if (!opts.custody) throw new ArchiveError("E_ARCHIVE_CUSTODY", "archive get: a sealed manifest needs --custody <CUSTODY.md>");
   if (!opts.use) throw new ArchiveError("E_USAGE", "archive get: a sealed manifest needs a command to run; its plaintext is removed when the command exits");
   const root = checkShmDir(opts.dir, opts.shmRoot ?? SHM_ROOT);
-  custodyLine(opts.custody, "get open", pointer, "into=" + root);
+  claimDir(root);
   let outcome = "failed";
   try {
-    mkdirSync(root, { mode: 0o700 });
+    custodyLine(opts.custody, "get open", pointer, "into=" + root);
     await Bun.write(join(root, SEALED_MARKER), pointer.manifest_sha256 + "\n");
     const manifest = await loadManifest(store, pointer, identities);
-    await writeFiles(store, manifest, identities, root);
+    await writeFiles(store, manifest, identities, root, signal);
+    signal?.throwIfAborted();
     const result = await opts.use(root);
     outcome = "ok";
     return { dir: root, manifest, result };

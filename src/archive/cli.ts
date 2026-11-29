@@ -99,6 +99,8 @@ export async function main(argv: string[], io: Io = { out: (s) => process.stdout
       const store = openStore();
       redact = store.redact;
       const identities = readIdentities();
+      const storeRedact = store.redact;
+      redact = (s) => identities.reduce((t, id) => t.split(id).join("<" + IDENTITY_ENV + ">"), storeRedact(s));
       const custody = str(opts.custody) ? resolve(str(opts.custody)!) : undefined;
       if (command === "verify") {
         const v = await archiveVerify({ pointer, store, identities, custody });
@@ -111,7 +113,7 @@ export async function main(argv: string[], io: Io = { out: (s) => process.stdout
   } catch (e) {
     const err = e instanceof ArchiveError ? e : new ArchiveError("E_USAGE", e instanceof Error ? e.message : String(e));
     io.err(redact(err.code + " " + err.message));
-    io.err("fix: " + ARCHIVE_FIX[err.code]);
+    io.err(err.code + " fix: " + ARCHIVE_FIX[err.code]);
     return err.code === "E_ARCHIVE_TAMPER" ? 1 : 2;
   }
 }
@@ -121,9 +123,9 @@ async function get(pointer: ReturnType<typeof parsePointer>, dir: string, exec: 
   const target = resolve(dir);
   const existed = existsSync(target);
   let child: ReturnType<typeof Bun.spawn> | undefined;
-  let signalled = false;
+  const cancel = new AbortController();
   const onSignal = () => {
-    signalled = true;
+    cancel.abort();
     child?.kill();
   };
   const lastResort = () => {
@@ -139,18 +141,26 @@ async function get(pointer: ReturnType<typeof parsePointer>, dir: string, exec: 
       store,
       identities,
       custody,
+      signal: cancel.signal,
       use: exec.length
         ? async (root) => {
             const env: Record<string, string | undefined> = { ...process.env, EVAL_ARCHIVE_PLAINTEXT_DIR: root };
             for (const name of [...ARCHIVE_ENV, IDENTITY_ENV]) delete env[name];
+            cancel.signal.throwIfAborted();
             child = Bun.spawn(exec, { env, stdio: ["inherit", "inherit", "inherit"] });
             return await child.exited;
           }
         : undefined,
     });
-    if (signalled) return 130;
+    if (cancel.signal.aborted) return 130;
     if (!exec.length) io.out("archive get: " + pointer.files.length + " files into " + target);
     return typeof result === "number" ? result : 0;
+  } catch (e) {
+    if (cancel.signal.aborted) {
+      io.err("E_ARCHIVE_FETCH archive get: cancelled by a signal; nothing restored was kept");
+      return 130;
+    }
+    throw e;
   } finally {
     process.off("SIGINT", onSignal);
     process.off("SIGTERM", onSignal);

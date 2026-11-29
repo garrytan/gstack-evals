@@ -14,6 +14,7 @@ import {
   openStore,
   parsePointer,
   parseRecipients,
+  readIdentities,
   removeLeftovers,
   sealedLeftovers,
   type Pointer,
@@ -183,6 +184,46 @@ describe("tamper detection fails closed", () => {
     const out = join(work, "relabel-out");
     expect(await code(archiveGet({ pointer: relabelled, dir: out, store: store(), identities: [sealedId] }))).toBe("E_ARCHIVE_TAMPER");
     expect(existsSync(out)).toBe(false);
+  });
+});
+
+describe("restores own only the directory they create", () => {
+  test("an open get into an existing directory refuses and leaves it as it was", async () => {
+    const pointer = await put(makeRun("own-open", { "a.txt": "alpha\n" }), false);
+    const existing = join(work, "own-open-existing");
+    mkdirSync(existing);
+    writeFileSync(join(existing, "keep.txt"), "keep\n");
+    expect(await code(archiveGet({ pointer, dir: existing, store: store(), identities: [openId] }))).toBe("E_USAGE");
+    expect(readdirSync(existing)).toEqual(["keep.txt"]);
+  });
+
+  test("a cancelled get skips use and removes what it wrote, open and sealed", async () => {
+    const open = await put(makeRun("cancel-open", { "a.txt": "alpha\n", "b.txt": "bravo\n" }), false);
+    const sealed = await put(makeRun("cancel-sealed", { "a.txt": "alpha\n" }), true);
+    let used = 0;
+    const use = () => ++used;
+    const openDir = join(work, "cancel-open-out");
+    expect(await code(archiveGet({ pointer: open, dir: openDir, store: store(), identities: [openId], use, signal: AbortSignal.abort() }))).not.toBe("resolved");
+    expect(existsSync(openDir)).toBe(false);
+    const custody = join(work, "CUSTODY-cancel.md");
+    const sealedDir = shmDir();
+    expect(await code(archiveGet({ pointer: sealed, dir: sealedDir, store: store(), identities: [sealedId], custody, use, signal: AbortSignal.abort() }))).not.toBe("resolved");
+    expect(existsSync(sealedDir)).toBe(false);
+    expect(used).toBe(0);
+    expect(readFileSync(custody, "utf8")).toContain("outcome=failed removed=yes");
+  });
+
+  test("an identity that does not parse is refused without echoing it", () => {
+    const broken = openId.slice(0, -6) + "qqqqqq";
+    let err: unknown;
+    try {
+      readIdentities({ EVAL_ARCHIVE_AGE_IDENTITY: broken });
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(ArchiveError);
+    expect((err as ArchiveError).code).toBe("E_ARCHIVE_IDENTITY");
+    expect((err as ArchiveError).message).not.toContain(broken.slice(20, 40));
   });
 });
 
@@ -399,6 +440,7 @@ describe("credentials never leave by name or value", () => {
     expect(failed.code).toBe(2);
     expect(failed.err).toStartWith("E_ARCHIVE_UPLOAD ");
     expect(failed.err).toContain("<EVAL_ARCHIVE_S3_ACCESS_KEY_ID>");
+    expect(failed.err.trim().split("\n").every((l) => l.startsWith("E_ARCHIVE_UPLOAD "))).toBe(true);
 
     stub.putOnly = true;
     const denied = await run(["verify", pointerFile], { EVAL_ARCHIVE_AGE_IDENTITY: openId });
