@@ -188,7 +188,7 @@ describe("practice 5: the judge check", () => {
   test("a plan dated 2026-11-26 or later needs one Labels by line that says only people, construction or rule", () => {
     const id = "2026-11-26-geva-9-hook-prereg";
     const later = (from: string, to: string) => check(prereg(swap(from, to).replace("Labelled outputs: 40", "Labelled outputs: 100"), id));
-    const message = "wiki/plans/" + id + '.md: practice 5: write one "Labels by:" line that says only people, construction (each label is fixed by how its item was built), rule (a deterministic rule computes it), or for code labels the bare model id of the third-model labeller (gemini-4-neon, or grok-4.7 or kimi-k3.1-pro where wiki/README.md allows), and put any detail on a "Label notes:" line; other labels a model made, settled or agreed on are not a label set (wiki/README.md, Eval plans and results, gives the format)';
+    const message = "wiki/plans/" + id + '.md: practice 5: write one "Labels by:" line that says only people, construction (each label is fixed by how its item was built), rule (a deterministic rule computes it), panel (the R131 model panel, with its "Panel:" and "Panel vote:" lines), or for code labels the bare model id of the third-model labeller (gemini-4-neon, or grok-4.7 or kimi-k3.1-pro where wiki/README.md allows), and put any detail on a "Label notes:" line; other labels a model made, settled or agreed on are not a label set (wiki/README.md, Eval plans and results, gives the format)';
     expect(later("Labels by: people\n", "")).toEqual([message]);
     for (const line of ["Labels by:", "Labels by: people, blind to arm", "Labels by: people, final ties settled by particle-ai/particle-1", "Labels by: people and rule", "Labels by: peoples", "Labels by: models", "Labels by: people\nLabels by: rule", "Labels by: google/gemini-4-neon", "Labels by: gemini-4-argon", "Labels by: gemini-4-neon, blind", "Labels by: neon", "Labels by: x-ai/grok-4.7", "Labels by: moonshotai/kimi-k3.1-pro", "Labels by: kimi"]) {
       expect(later("Labels by: people", line)).toEqual([message]);
@@ -246,12 +246,70 @@ describe("practice 5: the judge check", () => {
   });
 
   test("a plan dated before 2026-11-26 may leave the Labels by line out, but a line it has follows the same rule", () => {
-    const message = PREREG + ': practice 5: write one "Labels by:" line that says only people, construction (each label is fixed by how its item was built), rule (a deterministic rule computes it), or for code labels the bare model id of the third-model labeller (gemini-4-neon, or grok-4.7 or kimi-k3.1-pro where wiki/README.md allows), and put any detail on a "Label notes:" line; other labels a model made, settled or agreed on are not a label set (wiki/README.md, Eval plans and results, gives the format)';
+    const message = PREREG + ': practice 5: write one "Labels by:" line that says only people, construction (each label is fixed by how its item was built), rule (a deterministic rule computes it), panel (the R131 model panel, with its "Panel:" and "Panel vote:" lines), or for code labels the bare model id of the third-model labeller (gemini-4-neon, or grok-4.7 or kimi-k3.1-pro where wiki/README.md allows), and put any detail on a "Label notes:" line; other labels a model made, settled or agreed on are not a label set (wiki/README.md, Eval plans and results, gives the format)';
     expect(check(prereg(swap("Labels by: people\n", "")))).toEqual([]);
     expect(check(prereg(PASSING_PREREG))).toEqual([]);
     for (const line of ["Labels by: people, settled by a model", "Labels by: two models agreeing", "Labels by: peo_ple", "Labels by: people\nLabels by: rule"]) {
       expect(check(prereg(swap("Labels by: people", line)))).toEqual([message]);
     }
+  });
+
+  test("an R131 model panel labels when it is the four-model roster less the judge, votes by majority and labels at least 100", () => {
+    const id = "2026-11-29-geva-9-hook-prereg";
+    const H = " (wiki/README.md, Eval plans and results, gives the format)";
+    const P = "wiki/plans/" + id + ".md: practice 5: ";
+    const roster = "gemini-4-neon, gemini-4-carbon, gpt-6.2-astra, claude-opus-5-5";
+    const members = (want: string) => P + '"Labels by: panel" needs one "Panel:" line naming exactly ' + want + ", the R131 panel (" + roster + ") less the judge's own model" + H;
+    const vote = P + '"Labels by: panel" needs one "Panel vote: majority" line' + H;
+    const floor = P + '"Labels by: panel" needs at least 100 labelled outputs, whatever the plan\'s date' + H;
+    const astra = "Judge: openai/gpt-6.2-astra scores anthropic/claude-opus-5-5";
+    const opus = "Judge: anthropic/claude-opus-5-5 scores openai/gpt-6.2-sol";
+    const run = (j: string, lines: string, labels = "100", date = id) =>
+      check(prereg(PASSING_PREREG.replace("Judge: openai/gpt-6-astra scores anthropic/claude-opus-5-5", j).replace("Labels by: people\n", lines).replace("Labelled outputs: 40", "Labelled outputs: " + labels), date));
+    const panel = (list: string, v = "Panel vote: majority\n") => "Labels by: panel\nPanel: " + list + "\n" + v;
+
+    expect(run(astra, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5"))).toEqual([]);
+    expect(run(astra, "**Labels by:** `panel`\n**Panel:** `claude-opus-5-5, Gemini-4-Neon, gemini-4-carbon`.\n**Panel vote:** majority\n")).toEqual([]);
+    expect(run("Judge: openai/gpt-6.2-astra:high scores anthropic/claude-opus-5-5", panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5"))).toEqual([]);
+    expect(run(opus, panel("gemini-4-neon, gemini-4-carbon, gpt-6.2-astra"))).toEqual([]);
+    expect(run("Judge: x-ai/grok-4.7 scores anthropic/claude-opus-5-5", panel(roster))).toEqual([]);
+
+    expect(run(astra, panel(roster))).toEqual([members("gemini-4-neon, gemini-4-carbon, claude-opus-5-5")]);
+    expect(run(opus, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5"))).toEqual([members("gemini-4-neon, gemini-4-carbon, gpt-6.2-astra")]);
+    for (const list of ["gemini-4-neon, gemini-4-argon, claude-opus-5-5", "gemini-4-neon, grok-4.7, claude-opus-5-5", "gemini-4-neon, claude-opus-5-5", "gemini-4-neon, gemini-4-neon, claude-opus-5-5", "google/gemini-4-neon, google/gemini-4-carbon, anthropic/claude-opus-5-5", "gemini-4-neon and gemini-4-carbon and claude-opus-5-5"]) {
+      expect(run(astra, panel(list))).toEqual([members("gemini-4-neon, gemini-4-carbon, claude-opus-5-5")]);
+    }
+    expect(run(astra, "Labels by: panel\nPanel vote: majority\n")).toEqual([members("gemini-4-neon, gemini-4-carbon, claude-opus-5-5")]);
+    expect(run(astra, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5") + "Panel: gemini-4-neon, gemini-4-carbon, claude-opus-5-5\n")).toEqual([members("gemini-4-neon, gemini-4-carbon, claude-opus-5-5")]);
+
+    expect(run(astra, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5", ""))).toEqual([vote]);
+    expect(run(astra, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5", "Panel vote: unanimous\n"))).toEqual([vote]);
+    expect(run(astra, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5"), "99")).toEqual([
+      P + '"Labelled outputs:" must give at least 100 labelled outputs for the judge check, because the plan is dated 2026-11-22 or later (plans dated earlier need 40)' + H,
+      floor,
+    ]);
+    const early = "2026-11-21-geva-9-hook-prereg";
+    expect(run(astra, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5"), "40", early)).toEqual([floor.replace(id, early)]);
+    expect(run(astra + "\n" + opus, panel("gemini-4-neon, gemini-4-carbon"))).toEqual([P + '"Labels by: panel" needs at least three panel members once each judge sits out; check two judges from the panel in separate checks' + H]);
+  });
+
+  test("ad-hoc or same-family model agreement is still not a label set", () => {
+    const id = "2026-11-29-geva-9-hook-prereg";
+    const generic = "wiki/plans/" + id + '.md: practice 5: write one "Labels by:" line that says only people, construction (each label is fixed by how its item was built), rule (a deterministic rule computes it), panel (the R131 model panel, with its "Panel:" and "Panel vote:" lines), or for code labels the bare model id of the third-model labeller (gemini-4-neon, or grok-4.7 or kimi-k3.1-pro where wiki/README.md allows), and put any detail on a "Label notes:" line; other labels a model made, settled or agreed on are not a label set (wiki/README.md, Eval plans and results, gives the format)';
+    const run = (lines: string) => check(prereg(PASSING_PREREG.replace("Labels by: people\n", lines).replace("Labelled outputs: 40", "Labelled outputs: 100"), id));
+    for (const by of ["Labels by: gemini-4-neon and gpt-6.2-astra agreeing", "Labels by: two models agreeing", "Labels by: model panel", "Labels by: panel of gemini-4-neon, gemini-4-carbon", "Labels by: panel\nLabels by: people"]) {
+      expect(run(by + "\nPanel: gemini-4-neon, gemini-4-carbon, claude-opus-5-5\nPanel vote: majority\n")).toEqual([generic]);
+    }
+    expect(run("Labels by: panel\nPanel: gemini-4-neon, gemini-4-carbon\nPanel vote: majority\n")).toEqual([
+      "wiki/plans/" + id + '.md: practice 5: "Labels by: panel" needs one "Panel:" line naming exactly gemini-4-neon, gemini-4-carbon, gpt-6.2-astra, claude-opus-5-5, the R131 panel (gemini-4-neon, gemini-4-carbon, gpt-6.2-astra, claude-opus-5-5) less the judge\'s own model (wiki/README.md, Eval plans and results, gives the format)',
+    ]);
+  });
+
+  test("a plan already on the base branch keeps its pre-R131 labels unchecked", () => {
+    const old = PASSING_PREREG.replace("Labels by: people", "Labels by: two models agreeing").replace("Labelled outputs: 40", "Labelled outputs: 12");
+    const text = post(PREREG_ID, "plan", old, "Preregistration: does the hook help?");
+    expect(check({ [PREREG]: text }, new Map([[PREREG, Buffer.from(text)]]))).toEqual([]);
+    expect(check({ [PREREG]: text }).length).toBeGreaterThan(0);
   });
 
   test("a plan with no model judge needs no label line", () => {
