@@ -485,11 +485,13 @@ function checkPrereg(lines: string[], date: string, p: (message: string) => void
     if (by === "panel") {
       const same = (id: string) => id.replaceAll(".", "-");
       const judgeIds = judges.flatMap((j) => j.match(/^(\S+\/\S+) scores /)?.slice(1) ?? []).map((m) => same((m.toLowerCase().split("/").pop() ?? "").replace(/[:@].*$/, "")));
-      const want = PANEL.filter((m) => !judgeIds.includes(same(m)));
+      const want = PANEL.filter((m) => !judgeIds.some((j) => j === same(m) || j.startsWith(same(m) + "-")));
       const panels = field("Panel");
-      const members = panels.length === 1 ? bare(panels[0]).split(",").map((m) => bare(m)) : [];
-      if (want.length < 3) p('practice 5: "Labels by: panel" needs at least three panel members once each judge sits out; check two judges from the panel in separate checks' + HOW);
-      else if (members.length !== want.length || new Set(members).size !== members.length || members.some((m) => !want.includes(m)))
+      const members = panels.length === 1 ? bare(panels[0]).split(",").map((m) => same(bare(m))) : [];
+      if (lines.filter((l) => /^## +(?:\d+[.)]? +)?Judge check(?: *\(.*\))? *$/i.test(l)).length > 1)
+        p('practice 5: "Labels by: panel" needs one "## Judge check" section; a second judge needs its own preregistration or a judge from outside the panel' + HOW);
+      if (want.length < 3) p('practice 5: "Labels by: panel" needs at least three panel members once each judge sits out; use a judge from outside the panel, or label with people' + HOW);
+      else if (members.length !== want.length || new Set(members).size !== members.length || members.some((m) => !want.map(same).includes(m)))
         p('practice 5: "Labels by: panel" needs one "Panel:" line naming exactly ' + want.join(", ") + ", the R131 panel (" + PANEL.join(", ") + ") less the judge's own model" + HOW);
       if (field("Panel vote").length !== 1 || bare(field("Panel vote")[0]) !== "majority") p('practice 5: "Labels by: panel" needs one "Panel vote: majority" line' + HOW);
       if (!(labels >= 100)) p('practice 5: "Labels by: panel" needs at least 100 labelled outputs, whatever the plan\'s date' + HOW);

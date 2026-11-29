@@ -292,7 +292,17 @@ describe("practice 5: the judge check", () => {
     ]);
     const early = "2026-11-21-geva-9-hook-prereg";
     expect(run(astra, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5"), "40", early)).toEqual([floor.replace(id, early)]);
-    expect(run(astra + "\n" + opus, panel("gemini-4-neon, gemini-4-carbon"))).toEqual([P + '"Labels by: panel" needs at least three panel members once each judge sits out; check two judges from the panel in separate checks' + H]);
+    expect(run(astra + "\n" + opus, panel("gemini-4-neon, gemini-4-carbon"))).toEqual([P + '"Labels by: panel" needs at least three panel members once each judge sits out; use a judge from outside the panel, or label with people' + H]);
+    for (const j of ["Judge: anthropic/claude-opus-5-5-20261101 scores openai/gpt-6.2-sol", "Judge: openrouter/anthropic/claude-opus-5.5-preview scores openai/gpt-6.2-sol"]) {
+      expect(run(j, panel("gemini-4-neon, gemini-4-carbon, gpt-6.2-astra"))).toEqual([]);
+      expect(run(j, panel(roster))).toEqual([members("gemini-4-neon, gemini-4-carbon, gpt-6.2-astra")]);
+    }
+    expect(run(astra, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5.5"))).toEqual([]);
+    expect(run(astra, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5-20261101"))).toEqual([members("gemini-4-neon, gemini-4-carbon, claude-opus-5-5")]);
+    const second = "\n## Judge check\n\nJudge: anthropic/claude-opus-5-5 scores openai/gpt-6.2-sol\nLabelled outputs: 100\nKappa at least: 0.6\nErrors read: per arm\nLabels by: people\n\n## Interim look";
+    expect(check(prereg(PASSING_PREREG.replace("Judge: openai/gpt-6-astra scores anthropic/claude-opus-5-5", astra).replace("Labels by: people\n", panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5")).replace("Labelled outputs: 40", "Labelled outputs: 100").replace("\n## Interim look", second), id))).toEqual([
+      P + '"Labels by: panel" needs one "## Judge check" section; a second judge needs its own preregistration or a judge from outside the panel' + H,
+    ]);
   });
 
   test("ad-hoc or same-family model agreement is still not a label set", () => {
