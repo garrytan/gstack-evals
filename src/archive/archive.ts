@@ -1,0 +1,457 @@
+// The encrypted raw-output archive (plan a-e15ecb9ef31f, section 4). Every object is age-encrypted to public
+// recipients before upload, named by the sha256 of its plaintext, and checked again by digest on the way out.
+// Run hosts hold only public recipients and put-capable S3 credentials; the private identity is read only by get and
+// verify, from EVAL_ARCHIVE_AGE_IDENTITY, and is never written anywhere.
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { hostname } from "node:os";
+import { dirname, join, relative, resolve, sep } from "node:path";
+import { Decrypter, Encrypter } from "./vendor/typage/index.ts";
+
+export const ARCHIVE_ENV = ["EVAL_ARCHIVE_S3_ENDPOINT", "EVAL_ARCHIVE_S3_BUCKET", "EVAL_ARCHIVE_S3_REGION", "EVAL_ARCHIVE_S3_ACCESS_KEY_ID", "EVAL_ARCHIVE_S3_SECRET_ACCESS_KEY"] as const;
+export const IDENTITY_ENV = "EVAL_ARCHIVE_AGE_IDENTITY";
+export const RECIPIENTS_FILE = join(import.meta.dir, "..", "..", "archive", "recipients.txt");
+export const SHM_ROOT = "/dev/shm";
+export const SEALED_MARKER = ".gstack-evals-sealed";
+export const MANIFEST_SCHEMA = "gstack-evals.archive.manifest/1";
+export const POINTER_SCHEMA = "gstack-evals.archive.pointer/1";
+const PART_SIZE = 8 * 1024 * 1024;
+
+export type ArchiveCode = "E_USAGE" | "E_KEY_MISSING" | "E_ARCHIVE_RECIPIENTS" | "E_ARCHIVE_IDENTITY" | "E_ARCHIVE_UPLOAD" | "E_ARCHIVE_FETCH" | "E_ARCHIVE_TAMPER" | "E_ARCHIVE_CUSTODY";
+
+export const ARCHIVE_FIX: Record<ArchiveCode, string> = {
+  E_USAGE: "bun src/archive/cli.ts --help lists the commands and flags.",
+  E_KEY_MISSING: "Set the named variable in the shell that runs the archive. Values are read by name and never printed.",
+  E_ARCHIVE_RECIPIENTS: "Fix archive/recipients.txt (format in archive/README.md): public age1 recipients only, one set per line prefix, no recipient in both sets.",
+  E_ARCHIVE_IDENTITY: "put: unset EVAL_ARCHIVE_AGE_IDENTITY, run hosts never hold it. get and verify: set it, on a host the Captain approved, to an identity of the manifest's recipient set.",
+  E_ARCHIVE_UPLOAD: "The run's archive close failed and no manifest was written. Fix the bucket or credentials and put the directory again; content-addressed objects already sent are simply sent again.",
+  E_ARCHIVE_FETCH: "Check the credentials can read the bucket and the pointer names a manifest that was put. Nothing was written.",
+  E_ARCHIVE_TAMPER: "An object or manifest does not match its digest. Nothing was kept. Do not re-score from it; report the digest the message names.",
+  E_ARCHIVE_CUSTODY: "Sealed material needs --custody <CUSTODY.md> that can be appended to, and a get directory directly under /dev/shm that does not exist yet.",
+};
+
+export class ArchiveError extends Error {
+  constructor(readonly code: ArchiveCode, message: string) {
+    super(message);
+  }
+}
+
+export interface Recipients {
+  sealed: string[];
+  open: string[];
+}
+
+export interface ManifestFile {
+  path: string;
+  sha256: string;
+  bytes: number;
+  object: string;
+}
+
+export interface Manifest {
+  schema: typeof MANIFEST_SCHEMA;
+  run_id: string;
+  loop: string;
+  sealed: boolean;
+  created_at: string;
+  files: ManifestFile[];
+}
+
+/** The local copy of a manifest that sits beside the attempt log. Sealed pointers carry digests only, no paths. */
+export interface Pointer {
+  schema: typeof POINTER_SCHEMA;
+  run_id: string;
+  loop: string;
+  sealed: boolean;
+  manifest_sha256: string;
+  manifest_object: string;
+  files: { path?: string; sha256: string; bytes: number }[];
+}
+
+export interface Store {
+  client: Bun.S3Client;
+  /** Replaces every archive credential value with its variable name. */
+  redact: (text: string) => string;
+}
+
+type Env = Record<string, string | undefined>;
+
+export function openStore(env: Env = process.env): Store {
+  const missing = ARCHIVE_ENV.filter((name) => !env[name]);
+  if (missing.length) throw new ArchiveError("E_KEY_MISSING", "archive: not set: " + missing.join(", "));
+  const values = ARCHIVE_ENV.map((name) => [name, env[name]!] as const).filter(([, v]) => v.length >= 6);
+  const redact = (text: string) => values.reduce((t, [name, v]) => t.split(v).join("<" + name + ">"), text);
+  const client = new Bun.S3Client({
+    endpoint: env.EVAL_ARCHIVE_S3_ENDPOINT,
+    bucket: env.EVAL_ARCHIVE_S3_BUCKET,
+    region: env.EVAL_ARCHIVE_S3_REGION,
+    accessKeyId: env.EVAL_ARCHIVE_S3_ACCESS_KEY_ID,
+    secretAccessKey: env.EVAL_ARCHIVE_S3_SECRET_ACCESS_KEY,
+  });
+  return { client, redact };
+}
+
+export function parseRecipients(text: string): Recipients {
+  const out: Recipients = { sealed: [], open: [] };
+  for (const [i, raw] of text.split("\n").entries()) {
+    const line = raw.trim();
+    if (/AGE-SECRET-KEY-/i.test(line)) throw new ArchiveError("E_ARCHIVE_RECIPIENTS", "recipients line " + (i + 1) + " holds a private age identity; only public recipients belong there");
+    if (!line || line.startsWith("#")) continue;
+    const [set, recipient, ...rest] = line.split(/\s+/);
+    if ((set !== "sealed" && set !== "open") || !recipient || rest.length) throw new ArchiveError("E_ARCHIVE_RECIPIENTS", "recipients line " + (i + 1) + " is not \"sealed <age1...>\" or \"open <age1...>\"");
+    try {
+      new Encrypter().addRecipient(recipient);
+    } catch {
+      throw new ArchiveError("E_ARCHIVE_RECIPIENTS", "recipients line " + (i + 1) + " is not a valid age recipient");
+    }
+    out[set].push(recipient);
+  }
+  const both = out.sealed.filter((r) => out.open.includes(r));
+  if (both.length) throw new ArchiveError("E_ARCHIVE_RECIPIENTS", both.length + " recipient(s) are in both the sealed and the open set; the sets must be separate");
+  return out;
+}
+
+export function loadRecipients(path = RECIPIENTS_FILE): Recipients {
+  return parseRecipients(readFileSync(path, "utf8"));
+}
+
+/** Content-addressed key. Sealed objects live under their own prefix, so an open run never overwrites a sealed object. */
+export function objectKey(sha256: string, sealed: boolean): string {
+  return (sealed ? "sealed/objects/" : "objects/") + sha256.slice(0, 2) + "/" + sha256 + ".age";
+}
+
+function describe(e: unknown): string {
+  if (!(e instanceof Error)) return String(e);
+  const code = (e as { code?: unknown }).code;
+  return typeof code === "string" && code !== e.message ? code + ": " + e.message : e.message;
+}
+
+function hashing(hasher: Bun.CryptoHasher, count: { bytes: number }): TransformStream<Uint8Array, Uint8Array> {
+  return new TransformStream({
+    transform(chunk, controller) {
+      hasher.update(chunk);
+      count.bytes += chunk.length;
+      controller.enqueue(chunk);
+    },
+  });
+}
+
+async function hashFile(path: string): Promise<{ sha256: string; bytes: number }> {
+  const hasher = new Bun.CryptoHasher("sha256");
+  const count = { bytes: 0 };
+  for await (const chunk of Bun.file(path).stream()) {
+    hasher.update(chunk);
+    count.bytes += chunk.length;
+  }
+  return { sha256: hasher.digest("hex"), bytes: count.bytes };
+}
+
+function listFiles(root: string): string[] {
+  const out: string[] = [];
+  const walk = (dir: string) => {
+    for (const name of readdirSync(dir).sort()) {
+      const full = join(dir, name);
+      const st = lstatSync(full);
+      if (st.isSymbolicLink()) throw new ArchiveError("E_USAGE", "archive put: refusing a symlink: " + relative(root, full));
+      if (st.isDirectory()) walk(full);
+      else if (st.isFile()) out.push(full);
+    }
+  };
+  walk(root);
+  return out;
+}
+
+async function upload(store: Store, key: string, plaintext: ReadableStream<Uint8Array>, recipients: string[], expect?: string): Promise<void> {
+  const enc = new Encrypter();
+  for (const r of recipients) enc.addRecipient(r);
+  const hasher = new Bun.CryptoHasher("sha256");
+  const count = { bytes: 0 };
+  const writer = store.client.file(key).writer({ partSize: PART_SIZE, retry: 2 });
+  try {
+    let pending = 0;
+    for await (const chunk of await enc.encrypt(plaintext.pipeThrough(hashing(hasher, count)))) {
+      await writer.write(chunk);
+      pending += chunk.length;
+      if (pending >= PART_SIZE) {
+        await writer.flush();
+        pending = 0;
+      }
+    }
+    // A writer ended early completes a truncated object, so end() runs only after the whole plaintext was read and matched.
+    if (expect && hasher.digest("hex") !== expect) throw new Error("the file changed while it was being archived");
+    await writer.end();
+  } catch (e) {
+    throw new ArchiveError("E_ARCHIVE_UPLOAD", store.redact("archive put: upload of " + key + " failed: " + describe(e)));
+  }
+}
+
+export interface PutOptions {
+  dir: string;
+  runId: string;
+  loop: string;
+  sealed: boolean;
+  store: Store;
+  recipients: Recipients;
+  env?: Env;
+  now?: () => Date;
+}
+
+/** Archives every regular file under dir. Any failed upload throws and no manifest is written. */
+export async function archivePut(opts: PutOptions): Promise<Pointer> {
+  const env = opts.env ?? process.env;
+  if (env[IDENTITY_ENV]) throw new ArchiveError("E_ARCHIVE_IDENTITY", "archive put: " + IDENTITY_ENV + " is set; run hosts must never hold the private identity, and put needs only public recipients");
+  if (!/^[A-Za-z0-9._:-]{1,128}$/.test(opts.runId)) throw new ArchiveError("E_USAGE", "archive put: --run must be 1 to 128 of A-Z a-z 0-9 . _ : -");
+  if (!/^[A-Za-z0-9._:/-]{1,128}$/.test(opts.loop)) throw new ArchiveError("E_USAGE", "archive put: --loop must be 1 to 128 of A-Z a-z 0-9 . _ : / -");
+  const recipients = opts.sealed ? opts.recipients.sealed : opts.recipients.open;
+  if (!recipients.length) throw new ArchiveError("E_ARCHIVE_RECIPIENTS", "archive put: no " + (opts.sealed ? "sealed" : "open") + " recipients in the recipients file");
+  const root = resolve(opts.dir);
+  if (!existsSync(root) || !lstatSync(root).isDirectory()) throw new ArchiveError("E_USAGE", "archive put: not a directory: " + opts.dir);
+  const files: ManifestFile[] = [];
+  const sent = new Set<string>();
+  for (const full of listFiles(root)) {
+    const { sha256, bytes } = await hashFile(full);
+    const object = objectKey(sha256, opts.sealed);
+    files.push({ path: relative(root, full).split(sep).join("/"), sha256, bytes, object });
+    if (sent.has(object)) continue;
+    await upload(opts.store, object, Bun.file(full).stream(), recipients, sha256);
+    sent.add(object);
+  }
+  const manifest: Manifest = { schema: MANIFEST_SCHEMA, run_id: opts.runId, loop: opts.loop, sealed: opts.sealed, created_at: (opts.now?.() ?? new Date()).toISOString(), files };
+  const body = new TextEncoder().encode(JSON.stringify(manifest, null, 2) + "\n");
+  const manifestSha = new Bun.CryptoHasher("sha256").update(body).digest("hex");
+  const manifestObject = objectKey(manifestSha, opts.sealed);
+  await upload(opts.store, manifestObject, new Blob([body]).stream(), recipients, manifestSha);
+  return {
+    schema: POINTER_SCHEMA,
+    run_id: opts.runId,
+    loop: opts.loop,
+    sealed: opts.sealed,
+    manifest_sha256: manifestSha,
+    manifest_object: manifestObject,
+    files: files.map((f) => (opts.sealed ? { sha256: f.sha256, bytes: f.bytes } : { path: f.path, sha256: f.sha256, bytes: f.bytes })),
+  };
+}
+
+export function parsePointer(text: string): Pointer {
+  let p: Pointer;
+  try {
+    p = JSON.parse(text);
+  } catch {
+    throw new ArchiveError("E_USAGE", "archive: the manifest pointer is not JSON");
+  }
+  if (p?.schema !== POINTER_SCHEMA || typeof p.manifest_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(p.manifest_sha256) || !Array.isArray(p.files) || typeof p.sealed !== "boolean") {
+    throw new ArchiveError("E_USAGE", "archive: the manifest pointer is not a " + POINTER_SCHEMA + " file");
+  }
+  if (p.manifest_object !== objectKey(p.manifest_sha256, p.sealed)) throw new ArchiveError("E_ARCHIVE_TAMPER", "archive: the pointer's manifest object is not the key its digest and sealed flag give");
+  return p;
+}
+
+export function readIdentities(env: Env = process.env): string[] {
+  const ids = (env[IDENTITY_ENV] ?? "").split(/\s+/).filter((l) => l.startsWith("AGE-SECRET-KEY-"));
+  if (!ids.length) throw new ArchiveError("E_ARCHIVE_IDENTITY", "archive: " + IDENTITY_ENV + " is not set or holds no AGE-SECRET-KEY- identity");
+  return ids;
+}
+
+function decrypter(identities: string[]): Decrypter {
+  const d = new Decrypter();
+  for (const id of identities) d.addIdentity(id);
+  return d;
+}
+
+function classify(store: Store, key: string, e: unknown): ArchiveError {
+  if (e instanceof ArchiveError) return e;
+  if (e instanceof Error && e.name === "S3Error") return new ArchiveError("E_ARCHIVE_FETCH", store.redact("archive: could not read " + key + ": " + describe(e)));
+  if (e instanceof Error && /no identity matched/i.test(e.message)) return new ArchiveError("E_ARCHIVE_IDENTITY", "archive: no identity in " + IDENTITY_ENV + " opens " + key + "; sealed and open objects use separate identities");
+  return new ArchiveError("E_ARCHIVE_TAMPER", store.redact("archive: " + key + " failed to decrypt (corrupted or altered): " + describe(e)));
+}
+
+/** Streams one object through age decryption, hashing it, and hands each plaintext chunk to sink. */
+async function readObject(store: Store, key: string, identities: string[], sink?: (chunk: Uint8Array) => unknown): Promise<{ sha256: string; bytes: number }> {
+  const hasher = new Bun.CryptoHasher("sha256");
+  let bytes = 0;
+  try {
+    for await (const chunk of await decrypter(identities).decrypt(store.client.file(key).stream())) {
+      hasher.update(chunk);
+      bytes += chunk.length;
+      await sink?.(chunk);
+    }
+  } catch (e) {
+    throw classify(store, key, e);
+  }
+  return { sha256: hasher.digest("hex"), bytes };
+}
+
+const safePath = (p: unknown) => typeof p === "string" && p.length > 0 && !p.includes("\\") && p.split("/").every((s) => s !== "" && s !== "." && s !== "..");
+
+/** Decrypts the run manifest in memory and checks it against the pointer, field by field. */
+export async function loadManifest(store: Store, pointer: Pointer, identities: string[]): Promise<Manifest> {
+  const chunks: Uint8Array[] = [];
+  const got = await readObject(store, pointer.manifest_object, identities, (c) => chunks.push(c));
+  const tamper = (why: string) => new ArchiveError("E_ARCHIVE_TAMPER", "archive: manifest " + pointer.manifest_sha256.slice(0, 12) + " " + why);
+  if (got.sha256 !== pointer.manifest_sha256) throw tamper("does not hash to the pointer's digest");
+  let m: Manifest;
+  try {
+    m = JSON.parse(new TextDecoder().decode(Buffer.concat(chunks)));
+  } catch {
+    throw tamper("is not JSON");
+  }
+  if (m.schema !== MANIFEST_SCHEMA || !Array.isArray(m.files)) throw tamper("is not a " + MANIFEST_SCHEMA + " manifest");
+  if (m.run_id !== pointer.run_id || m.loop !== pointer.loop || m.sealed !== pointer.sealed) throw tamper("names a different run, loop or sealed flag than the pointer");
+  if (m.files.length !== pointer.files.length) throw tamper("lists " + m.files.length + " files, the pointer " + pointer.files.length);
+  for (const [i, f] of m.files.entries()) {
+    const p = pointer.files[i]!;
+    if (!safePath(f.path)) throw tamper("has an unsafe path at file " + (i + 1));
+    if (f.sha256 !== p.sha256 || f.bytes !== p.bytes || (p.path !== undefined && p.path !== f.path)) throw tamper("disagrees with the pointer at file " + (i + 1));
+    if (f.object !== objectKey(f.sha256, m.sealed)) throw tamper("names the wrong object for file " + (i + 1));
+  }
+  return m;
+}
+
+function custodyLine(path: string, action: string, pointer: Pointer, extra: string): void {
+  const line = ["-", new Date().toISOString(), "archive", action, "run=" + pointer.run_id, "loop=" + pointer.loop, "manifest=" + pointer.manifest_sha256, "objects=" + pointer.files.length, "bytes=" + pointer.files.reduce((n, f) => n + f.bytes, 0), extra, "host=" + hostname(), "pid=" + process.pid].join(" ");
+  try {
+    appendFileSync(path, line + "\n");
+  } catch (e) {
+    throw new ArchiveError("E_ARCHIVE_CUSTODY", "archive: cannot append to the custody log " + path + ": " + describe(e));
+  }
+}
+
+function checkShmDir(dir: string, shmRoot: string): string {
+  const target = resolve(dir);
+  let root: string;
+  let parent: string;
+  try {
+    root = realpathSync(shmRoot);
+    parent = realpathSync(dirname(target));
+  } catch {
+    throw new ArchiveError("E_ARCHIVE_CUSTODY", "archive get: sealed material decrypts only into a new directory directly under " + shmRoot);
+  }
+  if (parent !== root) throw new ArchiveError("E_ARCHIVE_CUSTODY", "archive get: sealed material decrypts only into a new directory directly under " + shmRoot + ", not " + dir);
+  if (existsSync(target)) throw new ArchiveError("E_ARCHIVE_CUSTODY", "archive get: " + dir + " already exists");
+  return target;
+}
+
+async function writeFiles(store: Store, manifest: Manifest, identities: string[], root: string): Promise<void> {
+  for (const f of manifest.files) {
+    const target = join(root, ...f.path.split("/"));
+    mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+    const writer = Bun.file(target).writer();
+    const got = await readObject(store, f.object, identities, (c) => writer.write(c));
+    await writer.end();
+    if (got.sha256 !== f.sha256 || got.bytes !== f.bytes) throw new ArchiveError("E_ARCHIVE_TAMPER", "archive get: object " + f.sha256.slice(0, 12) + " decrypted to different content");
+  }
+}
+
+export interface GetOptions<T> {
+  pointer: Pointer;
+  dir: string;
+  store: Store;
+  identities: string[];
+  /** CUSTODY.md to append to. Required for sealed manifests. */
+  custody?: string;
+  shmRoot?: string;
+  /** Runs with the decrypted directory. Required for sealed manifests, whose plaintext is removed when it returns or throws. */
+  use?: (dir: string) => Promise<T> | T;
+}
+
+/**
+ * Restores a run into a new directory. Every file is re-hashed against the manifest, and any mismatch removes the
+ * directory. Sealed runs decrypt only under /dev/shm, are logged to CUSTODY.md on open and on close, and are removed
+ * as soon as use returns.
+ */
+export async function archiveGet<T>(opts: GetOptions<T>): Promise<{ dir: string; manifest: Manifest; result?: T }> {
+  const { pointer, store, identities } = opts;
+  if (!pointer.sealed) {
+    const root = resolve(opts.dir);
+    if (existsSync(root)) throw new ArchiveError("E_USAGE", "archive get: " + opts.dir + " already exists");
+    const manifest = await loadManifest(store, pointer, identities);
+    mkdirSync(root, { recursive: true, mode: 0o700 });
+    try {
+      await writeFiles(store, manifest, identities, root);
+    } catch (e) {
+      rmSync(root, { recursive: true, force: true });
+      throw e;
+    }
+    return { dir: root, manifest, result: opts.use ? await opts.use(root) : undefined };
+  }
+  if (!opts.custody) throw new ArchiveError("E_ARCHIVE_CUSTODY", "archive get: a sealed manifest needs --custody <CUSTODY.md>");
+  if (!opts.use) throw new ArchiveError("E_USAGE", "archive get: a sealed manifest needs a command to run; its plaintext is removed when the command exits");
+  const root = checkShmDir(opts.dir, opts.shmRoot ?? SHM_ROOT);
+  custodyLine(opts.custody, "get open", pointer, "into=" + root);
+  let outcome = "failed";
+  try {
+    mkdirSync(root, { mode: 0o700 });
+    await Bun.write(join(root, SEALED_MARKER), pointer.manifest_sha256 + "\n");
+    const manifest = await loadManifest(store, pointer, identities);
+    await writeFiles(store, manifest, identities, root);
+    const result = await opts.use(root);
+    outcome = "ok";
+    return { dir: root, manifest, result };
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    const removed = !existsSync(root);
+    custodyLine(opts.custody, "get closed", pointer, "into=" + root + " outcome=" + outcome + " removed=" + (removed ? "yes" : "NO"));
+    if (!removed) throw new ArchiveError("E_ARCHIVE_CUSTODY", "archive get: could not remove " + root + "; remove it by hand and log an incident");
+  }
+}
+
+export interface VerifyOptions {
+  pointer: Pointer;
+  store: Store;
+  identities: string[];
+  custody?: string;
+}
+
+/** Re-hashes every object a manifest names, in memory, and throws E_ARCHIVE_TAMPER listing every mismatch. */
+export async function archiveVerify(opts: VerifyOptions): Promise<{ objects: number; bytes: number }> {
+  const { pointer, store, identities } = opts;
+  if (pointer.sealed) {
+    if (!opts.custody) throw new ArchiveError("E_ARCHIVE_CUSTODY", "archive verify: a sealed manifest needs --custody <CUSTODY.md>");
+    custodyLine(opts.custody, "verify", pointer, "into=none (hash only, no plaintext written)");
+  }
+  const manifest = await loadManifest(store, pointer, identities);
+  const seen = new Map<string, ManifestFile>();
+  for (const f of manifest.files) seen.set(f.object, f);
+  const bad: string[] = [];
+  let bytes = 0;
+  for (const f of seen.values()) {
+    try {
+      const got = await readObject(store, f.object, identities);
+      if (got.sha256 !== f.sha256 || got.bytes !== f.bytes) bad.push(f.sha256.slice(0, 12) + " (digest mismatch)");
+      bytes += got.bytes;
+    } catch (e) {
+      const err = classify(store, f.object, e);
+      if (err.code === "E_ARCHIVE_IDENTITY") throw err;
+      bad.push(f.sha256.slice(0, 12) + " (" + err.code + ")");
+    }
+  }
+  if (bad.length) throw new ArchiveError("E_ARCHIVE_TAMPER", "archive verify: " + bad.length + " of " + seen.size + " objects failed: " + bad.slice(0, 10).join(", ") + (bad.length > 10 ? ", ..." : ""));
+  return { objects: seen.size, bytes };
+}
+
+/** Sealed get directories left under /dev/shm by a process that died before its cleanup ran. */
+export function sealedLeftovers(shmRoot = SHM_ROOT): string[] {
+  if (!existsSync(shmRoot)) return [];
+  return readdirSync(shmRoot)
+    .map((name) => join(shmRoot, name))
+    .filter((p) => {
+      try {
+        return lstatSync(p).isDirectory() && existsSync(join(p, SEALED_MARKER));
+      } catch {
+        return false;
+      }
+    });
+}
+
+export function removeLeftovers(custody: string, shmRoot = SHM_ROOT): string[] {
+  const found = sealedLeftovers(shmRoot);
+  for (const dir of found) {
+    rmSync(dir, { recursive: true, force: true });
+    const line = ["-", new Date().toISOString(), "archive incident leftover", dir, "removed=" + (existsSync(dir) ? "NO" : "yes"), "host=" + hostname(), "pid=" + process.pid].join(" ");
+    try {
+      appendFileSync(custody, line + "\n");
+    } catch (e) {
+      throw new ArchiveError("E_ARCHIVE_CUSTODY", "archive: cannot append to the custody log " + custody + ": " + describe(e));
+    }
+  }
+  return found;
+}
