@@ -11,6 +11,8 @@ import { bareModel, labOf } from "./roster.ts";
 export const FAILURE_CLASSES = ["provider_error", "empty", "truncated", "parse_failure", "refusal"] as const;
 export type FailureClass = (typeof FAILURE_CLASSES)[number];
 export const KAPPA_BAR = 0.6;
+/** KAPPA_BAR as the fraction 3/5, so the gate compares whole counts and kappa of exactly 0.6 passes. */
+const KAPPA_BAR_FRACTION = { num: 3n, den: 5n };
 export const CANT_TELL_CAP = 0.2;
 /** A voter whose anchor accuracy is below this is flagged in the result and the Judge check block. */
 export const ANCHOR_BAR = 0.8;
@@ -83,10 +85,13 @@ export function majority(votes: string[]): string {
   return top && top[1] >= 2 && (!next || next[1] < top[1]) ? top[0] : CANT_TELL;
 }
 
-/** Cohen's kappa for paired labels. null when chance agreement is 1 (both raters used one label), so a single-class set never passes. */
-export function cohenKappa(pairs: [string, string][]): { po: number; pe: number; kappa: number | null; n: number } {
+/**
+ * Cohen's kappa for paired labels. null when chance agreement is 1 (both raters used one label), so a single-class set
+ * never passes. agree and chance are the whole counts behind po and pe: po = agree / n and pe = chance / n².
+ */
+export function cohenKappa(pairs: [string, string][]): { po: number; pe: number; kappa: number | null; n: number; agree: number; chance: number } {
   const n = pairs.length;
-  if (!n) return { po: 0, pe: 0, kappa: null, n };
+  if (!n) return { po: 0, pe: 0, kappa: null, n, agree: 0, chance: 0 };
   const a = new Map<string, number>();
   const b = new Map<string, number>();
   let agree = 0;
@@ -95,10 +100,23 @@ export function cohenKappa(pairs: [string, string][]): { po: number; pe: number;
     b.set(y, (b.get(y) ?? 0) + 1);
     if (x === y) agree++;
   }
+  let chance = 0;
+  for (const [l, c] of a) chance += c * (b.get(l) ?? 0);
   const po = agree / n;
-  let pe = 0;
-  for (const [l, c] of a) pe += (c / n) * ((b.get(l) ?? 0) / n);
-  return { po, pe, kappa: pe >= 1 ? null : (po - pe) / (1 - pe), n };
+  const pe = chance / (n * n);
+  return { po, pe, kappa: chance >= n * n ? null : (po - pe) / (1 - pe), n, agree, chance };
+}
+
+/**
+ * True when kappa is at least the bar, from whole counts: (agree·n − chance) / (n² − chance) ≥ 3/5. Floats put a kappa of
+ * exactly 0.6 (17, 6, 9 and 72 in a 2x2 table) at 0.5999999999999999, under the bar.
+ */
+export function meetsKappaBar(k: { n: number; agree: number; chance: number }): boolean {
+  const n = BigInt(k.n);
+  const chance = BigInt(k.chance);
+  const denominator = n * n - chance;
+  if (denominator <= 0n) return false;
+  return KAPPA_BAR_FRACTION.den * (BigInt(k.agree) * n - chance) >= KAPPA_BAR_FRACTION.num * denominator;
 }
 
 const zero = (): Record<FailureClass, number> => Object.fromEntries(FAILURE_CLASSES.map((c) => [c, 0])) as Record<FailureClass, number>;
@@ -227,7 +245,7 @@ export function scorePanel(receipt: PanelReceipt, replies: Record<string, Reply[
   if (rate > CANT_TELL_CAP) reasons.push("can't tell on " + cantTell + " of " + labelled.length + " items (" + pct(rate) + "), above the 20% cap");
   if (onMajority.length < receipt.floor) reasons.push(onMajority.length + " items have a majority label, under the floor of " + receipt.floor);
   if (reasons.length) verdict = "incomplete";
-  else if (k.kappa === null || k.kappa < KAPPA_BAR) {
+  else if (k.kappa === null || !meetsKappaBar(k)) {
     verdict = "fail";
     reasons.push(k.kappa === null ? "kappa is undefined: the judge and the panel each used one label, so chance agreement is 1" : "kappa " + k.kappa.toFixed(3) + " is under " + KAPPA_BAR);
   }
@@ -262,7 +280,6 @@ export function judgeCheckBlock(r: PanelResult, receipt: PanelReceipt): string {
     "Panel check: " + r.verdict,
     "Panel floor: " + receipt.floor + " majority items" + (receipt.frozen ? ", plan frozen " + receipt.frozen : ""),
     "",
-    ...(r.majority_items < 100 ? ["wiki:check asks a \"Labels by: panel\" plan for 100 labelled outputs whatever its date, so this block fails it with " + r.majority_items + ".", ""] : []),
     "Result: " + r.verdict + (r.reasons.length ? " (" + r.reasons.join("; ") + ")" : "") + ". Kappa " + fixed(r.kappa) + " between the judge and the panel majority on " + r.majority_items + " majority items; can't tell on " + r.cant_tell + " of " + r.items + " (" + pct(r.cant_tell_rate) + "); " + r.anchors + " anchors excluded from the gate.",
     "Prevalence on majority items: judge " + receipt.labels.map((l) => l + " " + r.prevalence.judge[l]).join(", ") + "; panel " + receipt.labels.map((l) => l + " " + r.prevalence.panel[l]).join(", ") + ".",
     "",

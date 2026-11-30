@@ -579,6 +579,7 @@ Each entry gives the meaning, the fix, and these facts:
 | [E_PANEL_ITEMS](#e_panel_items) | 2 | U20 |
 | [E_PANEL_INCOMPLETE](#e_panel_incomplete) | 2 | U20 |
 | [E_PANEL_KAPPA](#e_panel_kappa) | 3 | U20 |
+| [E_PANEL_CACHE](#e_panel_cache) | warning | U20 |
 | [E_PANEL_ANCHOR_FLAG](#e_panel_anchor_flag) | warning | U20 |
 
 ## Exit 1: the edit lost something (FAIL)
@@ -4627,7 +4628,7 @@ Exit 2. Side effects: Partial: the voters that answered were metered and their l
 
 ### E_PANEL_ITEMS
 
-gstack-evals panel refused its input: items.json is malformed (labels, scored models, item ids, text or path, an arm on every labelled item, at least one known-answer anchor per label), the judge's labels miss an item or use a label outside the set, the judge is not written &lt;lab>/&lt;model> or shares a lab with a model it scores, or a run directory's receipt, replies or judge labels are missing or changed. panel score also refuses a run that stopped, one that already holds a verdict, and Capy-subagent replies for a voter that answered on its API route.
+gstack-evals panel refused its input: items.json is malformed (labels, scored models, item ids, text or path, an arm on every labelled item, at least one known-answer anchor per label), repeats a label when case and spaces are ignored, uses the reserved label cant_tell, or has an arm id that blinding would leave in the text (an id made only of letters that blind_terms does not list); the judge's labels miss an item or use a label outside the set; or the judge is not written &lt;lab>/&lt;model> or shares a lab with a model it scores. panel score refuses a run directory with no run.json or no receipt.json, a check whose run.json still says running (its process stopped mid-spend), a run that stopped, one that already holds a verdict, judge labels whose sha256 differs from the receipt's, a reply file that is not JSON lines, Capy-subagent replies for a voter that answered on its API route or whose route did not fail, and API replies in a panel packets run. It does not check receipt.json or the reply files against a digest.
 
 Fix: Fix the file the message names and start a new run directory. panel check and panel packets never write into a directory that holds a run.
 
@@ -5106,6 +5107,14 @@ Warning. Owner: U20.
 Office-hours rewrite eval (sections 5 and 12): a judge left a cell unlabelled after its one resend. In production the cell is null, so the session's R is null unless another part is 0; in the judge check the cell counts against the judge.
 
 Fix: Nothing to retry past the one resend. Read the count beside coverage in the results.
+
+Warning. Owner: U20.
+
+### E_PANEL_CACHE
+
+gstack-evals panel could not read a judge cache entry, so it made that call, or could not write one, so that reply was not cached. The run's replies are already in replies/ and its lease is settled either way.
+
+Fix: Check that the --cache directory exists and is writable; a later run with the same items pays again only for the replies that were not cached.
 
 Warning. Owner: U20.
 

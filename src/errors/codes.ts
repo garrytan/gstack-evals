@@ -4963,7 +4963,7 @@ export const CODES = {
   },
   E_PANEL_ITEMS: {
     exit: 2,
-    meaning: "gstack-evals panel refused its input: items.json is malformed (labels, scored models, item ids, text or path, an arm on every labelled item, at least one known-answer anchor per label), the judge's labels miss an item or use a label outside the set, the judge is not written <lab>/<model> or shares a lab with a model it scores, or a run directory's receipt, replies or judge labels are missing or changed. panel score also refuses a run that stopped, one that already holds a verdict, and Capy-subagent replies for a voter that answered on its API route.",
+    meaning: "gstack-evals panel refused its input: items.json is malformed (labels, scored models, item ids, text or path, an arm on every labelled item, at least one known-answer anchor per label), repeats a label when case and spaces are ignored, uses the reserved label cant_tell, or has an arm id that blinding would leave in the text (an id made only of letters that blind_terms does not list); the judge's labels miss an item or use a label outside the set; or the judge is not written <lab>/<model> or shares a lab with a model it scores. panel score refuses a run directory with no run.json or no receipt.json, a check whose run.json still says running (its process stopped mid-spend), a run that stopped, one that already holds a verdict, judge labels whose sha256 differs from the receipt's, a reply file that is not JSON lines, Capy-subagent replies for a voter that answered on its API route or whose route did not fail, and API replies in a panel packets run. It does not check receipt.json or the reply files against a digest.",
     fix: "Fix the file the message names and start a new run directory. panel check and panel packets never write into a directory that holds a run.",
     side_effects: NO_SPEND,
     retry_safe: true,
@@ -4986,6 +4986,12 @@ export const CODES = {
     side_effects: DONE,
     retry_safe: false,
     resumable: false,
+    owner: "U20",
+  },
+  E_PANEL_CACHE: {
+    exit: null,
+    meaning: "gstack-evals panel could not read a judge cache entry, so it made that call, or could not write one, so that reply was not cached. The run's replies are already in replies/ and its lease is settled either way.",
+    fix: "Check that the --cache directory exists and is writable; a later run with the same items pays again only for the replies that were not cached.",
     owner: "U20",
   },
   E_PANEL_ANCHOR_FLAG: {

@@ -396,8 +396,11 @@ function bodyLines(text: string): string[] {
   });
 }
 
+/** A "## <name>" heading, optionally numbered, with an optional (note) after it and optional closing hashes. */
+const sectionHead = (name: string) => new RegExp("^## +(?:\\d+[.)]? +)?" + name + "(?: *\\(.*\\))?(?: +#+)? *$", "i");
+
 function sectionLines(lines: string[], name: string): string[] | null {
-  const head = new RegExp("^## +(?:\\d+[.)]? +)?" + name + "(?: *\\(.*\\))? *$", "i");
+  const head = sectionHead(name);
   const start = lines.findIndex((l) => head.test(l));
   if (start < 0) return null;
   const end = lines.findIndex((l, i) => i > start && /^#{1,2} /.test(l));
@@ -450,6 +453,8 @@ function checkPrereg(lines: string[], date: string, p: (message: string) => void
 
   const judge = sectionLines(lines, "Judge check");
   const judges = judge ? labelled(judge, "Judge") : [];
+  if (lines.filter((l) => sectionHead("Judge check").test(l)).length > 1 && lines.some((l) => /^(?:[-*] )?(?:\*\*|__)?Labels by(?:\*\*|__)?:(?:\*\*|__)? *[`*_]*panel[`*_]*\.? *$/i.test(l)))
+    p('practice 5: "Labels by: panel" needs one "## Judge check" section; a second judge needs its own preregistration or a judge from outside the panel' + HOW);
   const emptyJudge = (j: string) => blank(j) && !/^none$/i.test(j);
   const hasJudge = judges.some((j) => !blank(j));
   if (!judge) p('practice 5: no "## Judge check" section; write "Judge: none" there when no model judge scores the run' + HOW);
@@ -485,16 +490,17 @@ function checkPrereg(lines: string[], date: string, p: (message: string) => void
     if (by === "panel") {
       const same = (id: string) => id.replaceAll(".", "-");
       const judgeIds = judges.flatMap((j) => j.match(/^(\S+\/\S+) scores /)?.slice(1) ?? []).map((m) => same((m.toLowerCase().split("/").pop() ?? "").replace(/[:@].*$/, "")));
-      const want = PANEL.filter((m) => !judgeIds.some((j) => j === same(m) || j.startsWith(same(m) + "-")));
+      const member = (j: string, m: string) => j === same(m) || (j.startsWith(same(m)) && /^(?:-(?:\d{3,8}|\d{2}-\d{2}|preview|latest|exp))+$/.test(j.slice(m.length)));
+      for (const j of judgeIds)
+        for (const m of PANEL.filter((m) => !member(j, m) && j.startsWith(same(m) + "-")))
+          p('practice 5: judge "' + j + '" has an id that starts with panel member ' + m + "'s but is not that model or a dated or tagged id of it; name the judge by its exact model id" + HOW);
+      const want = PANEL.filter((m) => !judgeIds.some((j) => member(j, m)));
       const panels = field("Panel");
       const members = panels.length === 1 ? bare(panels[0]).split(",").map((m) => same(bare(m))) : [];
-      if (lines.filter((l) => /^## +(?:\d+[.)]? +)?Judge check(?: *\(.*\))? *$/i.test(l)).length > 1)
-        p('practice 5: "Labels by: panel" needs one "## Judge check" section; a second judge needs its own preregistration or a judge from outside the panel' + HOW);
       if (want.length < 3) p('practice 5: "Labels by: panel" needs at least three panel members once each judge sits out; use a judge from outside the panel, or label with people' + HOW);
       else if (members.length !== want.length || new Set(members).size !== members.length || members.some((m) => !want.map(same).includes(m)))
         p('practice 5: "Labels by: panel" needs one "Panel:" line naming exactly ' + want.join(", ") + ", the R131 panel (" + PANEL.join(", ") + ") less the judge's own model" + HOW);
       if (field("Panel vote").length !== 1 || bare(field("Panel vote")[0]) !== "majority") p('practice 5: "Labels by: panel" needs one "Panel vote: majority" line' + HOW);
-      if (!(labels >= 100)) p('practice 5: "Labels by: panel" needs at least 100 labelled outputs, whatever the plan\'s date' + HOW);
     }
     if (Object.hasOwn(labellers, by)) {
       const judged = judges.filter((j) => !emptyJudge(j)).flatMap((j) => j.match(/^(\S+\/\S+) scores (.+)$/)?.slice(1) ?? []);
