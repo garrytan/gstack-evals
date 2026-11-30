@@ -11,7 +11,10 @@
 # ./setup, such as a Codex npm or base-image pull outage (Sol's week is INCOMPLETE, a final state); 1 anything else. ./setup's own exit code
 # decides 3, never a build log: the one build runs codex.Dockerfile with its ./setup line writing its exit code to a file and
 # the steps after it in a stage of their own whose shell skips each step when that code is not 0, so the build always exports
-# the exit code of the one ./setup run, and the arm ships from that run. A build that fails anyway failed outside ./setup (4).
+# the exit code of the one ./setup run, and the arm ships from that run. A step after a passing ./setup that fails writes its
+# exit code beside the output, the steps after it skip, and the build exits 1, since those steps run gstack's own commands.
+# So a build that fails anyway failed before ./setup, in the pulls and downloads (4). docker or buildx not working on this
+# machine is checked first and exits 1.
 # It refuses an out-dir that already holds cx-<arm>.tar. Output, outside git: <out>/cx-<arm>.tar and .tar.gz, the tree at
 # <out>/trees/cx-<arm>, <out>/cx-<arm>.fetch-pin.json, .files.tsv, .switches.tsv, .prompt-input.json and .build.log, and
 # <out>/cx-none.tar.
@@ -34,6 +37,10 @@ SRC=$OUT/src-$LABEL CTX=$OUT/ctx-$LABEL EXP=$OUT/export-$LABEL
 DF=$HERE/codex.Dockerfile SETUP_RUN='RUN cd /root/gstack && ./setup --host codex --no-browser' TAIL=$'FROM scratch AS out\nCOPY --from=build /out/ /'
 at=$(grep -nxF "$SETUP_RUN" "$DF" | cut -d: -f1 || true) n=$(wc -l < "$DF")
 if [[ ! "$at" =~ ^[0-9]+$ ]] || [ "$(tail -n 2 "$DF")" != "$TAIL" ]; then echo "refusing: codex.Dockerfile needs one line $SETUP_RUN and to end with its out stage" >&2; exit 1; fi
+
+if ! docker info > /dev/null 2>&1 || ! docker buildx version > /dev/null 2>&1; then
+  echo "E_WEEKLY_BUILD $LABEL $SHA: docker or buildx is not working on this machine; fix it and build again" >&2; exit 1
+fi
 
 echo "== $LABEL: gstack at $SHA, depth 1"
 rm -rf "$SRC" "$CTX" "$EXP"
@@ -59,17 +66,18 @@ printf '{"arm":"%s","repo":"%s","sha":"%s","head":"%s","version":"%s","rev_list_
 echo "== $LABEL: ./setup --host codex --no-browser in docker"
 mkdir -p "$CTX"
 { head -n $((at - 1)) "$DF"; echo 'RUN cd /root/gstack && { ./setup --host codex --no-browser; echo $? > /setup-exit; }'; echo 'FROM build AS arm'
-  echo 'SHELL ["/bin/bash", "-c", "read -r c < /setup-exit; [ \"$c\" = 0 ] || { mkdir -p /out; exit 0; }; exec /bin/bash -o pipefail -c \"$1\"", "arm-step"]'
+  echo 'SHELL ["/bin/bash", "-c", "read -r c < /setup-exit; if [ \"$c\" != 0 ] || [ -e /out/arm-step-exit ]; then mkdir -p /out; exit 0; fi; /bin/bash -o pipefail -c \"$1\" && exit 0; e=$?; mkdir -p /out; echo $e > /out/arm-step-exit", "arm-step"]'
   sed -n "$((at + 1)),$((n - 2))p" "$DF"; printf 'FROM scratch AS out\nCOPY --from=arm /out/ /\nCOPY --from=build /setup-exit /\n'; } > "$CTX/Dockerfile"
 if ! docker buildx build --progress=plain --no-cache --build-context gstack="$SRC" --build-arg ARM="$LABEL" --build-arg GSTACK_MARKERS="$MARKERS" \
   --build-arg GSTACK_SEED="$SEED" --target out --output type=local,dest="$EXP" "$CTX" > "$OUT/$LABEL.build.log" 2>&1; then
   tail -40 "$OUT/$LABEL.build.log"
-  echo "E_WEEKLY_BUILD $LABEL $SHA: the build failed outside ./setup (BUILD_FAILED)" >&2
+  echo "E_WEEKLY_BUILD $LABEL $SHA: the build failed before ./setup, in a pull or download (BUILD_FAILED)" >&2
   exit 4
 fi
 code=$(cat "$EXP/setup-exit" 2>/dev/null | tr -d '[:space:]' || true)
 [[ "$code" =~ ^[0-9]+$ ]] || { echo "refusing: the build wrote no ./setup exit code" >&2; exit 1; }
 if [ "$code" != 0 ]; then tail -40 "$OUT/$LABEL.build.log"; echo "SETUP_FAILED $LABEL $SHA: ./setup exited $code" >&2; exit 3; fi
+if [ -e "$EXP/arm-step-exit" ]; then tail -40 "$OUT/$LABEL.build.log"; echo "E_WEEKLY_BUILD $LABEL $SHA: a step after ./setup exited $(tr -d '[:space:]' < "$EXP/arm-step-exit")" >&2; exit 1; fi
 want="codex-cli $(cd "$ROOT" && bun -e 'import { CODEX } from "./lanes/weekly-stable/pins.ts"; process.stdout.write(CODEX.version)')"
 got=$(tr -d '\n' < "$EXP/codex-version.txt")
 [ "$got" = "$want" ] || { echo "refusing: the builder's Codex reports $got, not $want" >&2; exit 1; }

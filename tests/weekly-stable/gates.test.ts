@@ -50,6 +50,9 @@ describe("launch reads the dropped list its plan was prepared from", () => {
       const r = spawnSync(process.execPath, [join(import.meta.dir, "../../lanes/weekly-stable/cli.ts"), cmd, work, "--part", "s390-2"], { encoding: "utf8", env: { PATH: process.env.PATH } });
       expect([r.status, r.stderr.trim()]).toEqual([2, "E_USAGE refused: plan.json was prepared with dropped tasks -, and week.json now drops " + run[1] + "; prepare the part again"]);
     }
+    rmSync(join(work, "plan.json"));
+    const none = spawnSync(process.execPath, [join(import.meta.dir, "../../lanes/weekly-stable/cli.ts"), "launch", work, "--part", "s390-2"], { encoding: "utf8", env: { PATH: process.env.PATH } });
+    expect([none.status, none.stderr.trim()]).toEqual([2, "E_USAGE " + work + " has no plan.json; run weekly prepare first"]);
   });
 });
 

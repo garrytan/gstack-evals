@@ -406,7 +406,7 @@ async function run(argv: string[]): Promise<number> {
   }
   if (cmd === "guard") { guardWork(resolve(rest[0] ?? usage(USAGE))); return 0; }
   if (cmd && LAUNCHER.includes(cmd)) {
-    const work = resolve(rest[0] ?? usage(USAGE)), item = cmd === "prepare" ? (opt("item") ?? usage(USAGE)) : String(readJson(join(work, "plan.json")).item);
+    const work = resolve(rest[0] ?? usage(USAGE)), item = cmd === "prepare" ? (opt("item") ?? usage(USAGE)) : existsSync(join(work, "plan.json")) ? String(readJson(join(work, "plan.json")).item) : usage(work + " has no plan.json; run weekly prepare first");
     if (!isItem(item)) return usage("unknown item " + item);
     const week = WEEK_ITEM.test(item) ? readWeek(dirname(work)) : null;
     if (week && week.decision.kind !== "run") return usage("the week runs nothing: " + (week.decision as { reason: string }).reason);
