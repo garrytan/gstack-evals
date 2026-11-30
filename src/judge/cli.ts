@@ -57,8 +57,9 @@ export interface PanelDeps {
 /**
  * run.json: what a run directory holds. A packets run spends nothing. A check run is "running" from before its lease is
  * admitted until its replies are written and its lease settled, then "replied" (naming the voters whose provider route
- * failed) or "stopped". It turns "replied", with the settled spend, before result.json is written, so a kill after the
- * lease settled never leaves a run that score refuses as still live, nor one whose spend is lost.
+ * failed) or "stopped". It turns "replied" with the settled spend in one atomic write before result.json, which check
+ * then creates only if no score has written it, so a kill after that never leaves a run that score refuses as still
+ * live, its spend lost, or a verdict overwritten.
  */
 export type RunState = { mode: "packets" } | { mode: "check"; state: "running" | "replied" | "stopped"; item: string; run_id: string; failed_routes?: string[]; spend?: object };
 
@@ -283,7 +284,11 @@ export async function panelCli(argv: string[], deps: PanelDeps): Promise<number>
     for (const v of live.failedRoutes) renameSync(join(out, "replies", bareModel(v) + ".jsonl"), join(out, "replies", bareModel(v) + ".api-failed.jsonl"));
     const spend = { ...live.spend, spent: usd(live.spend.spent_micros), unknown: usd(live.spend.unknown_micros) };
     setState(out, { mode: "check", state: "replied", item, run_id, failed_routes: live.failedRoutes, spend });
-    writeFileSync(join(out, "result.json"), JSON.stringify({ spend }, null, 2) + "\n");
+    try {
+      writeFileSync(join(out, "result.json"), JSON.stringify({ spend }, null, 2) + "\n", { flag: "wx" });
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+    }
     io.out("Spend on " + live.spend.item + " (run " + run_id + "): " + spend.spent + " settled, " + spend.unknown + " unknown, from the metered journal.");
     if (live.failedRoutes.length) {
       report(io, "E_PANEL_ROUTE_FALLBACK", live.failedRoutes.join(", ") + " answered no call on its provider route, so the check is incomplete until the Capy-subagent route answers.\n" + fallbackLines(out, live.failedRoutes));

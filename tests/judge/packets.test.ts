@@ -94,6 +94,7 @@ describe("blinding", () => {
     expect(blindText("see https://example.com/wiki/Foo_(bar)/baz for it", [])).toBe("see " + REDACTED + " for it");
     expect(blindText("[docs](https://example.com/a_(b)/c) and (www.example.com/x)", [])).toBe("[docs](" + REDACTED + ") and (" + REDACTED + ")");
     expect(blindText("from https://example.org/report?source=(harness-42 today", [])).toBe("from " + REDACTED + " today");
+    expect(blindText("see runs/baseline-result.txt and /tmp/baseline-run/out.log", ["baseline"])).toBe("see " + REDACTED + " and " + REDACTED);
     expect(blindText("the baseline-result and a re-baseline beat baselines", ["baseline"])).toBe("the " + REDACTED + "-result and a re-" + REDACTED + " beat baselines");
   });
 

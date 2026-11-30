@@ -672,7 +672,7 @@ export function removeLeftovers(custody: string, shmRoot = SHM_ROOT): string[] {
         continue;
       }
       const again = deadSealedDir(tomb, basename(dir));
-      if (again?.dev !== dev || again.ino !== ino) {
+      if (again?.dev !== dev || again.ino !== ino || again.unreadable) {
         try {
           renameSync(tomb, dir);
         } catch (e) {
