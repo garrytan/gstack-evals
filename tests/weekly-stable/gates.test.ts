@@ -279,6 +279,12 @@ describe("the contamination gates read the search's outcome", () => {
       expect(await main(["contamination", work, "--model", "sol"])).toBe(0);
       w = JSON.parse(readFileSync(f, "utf8"));
       expect([w.dropped, w.contamination_searched]).toEqual([[run[1], run[2]], ["candidate", "stable", "cx-candidate", "cx-stable"]]);
+      writeFileSync(f, JSON.stringify(week({ contamination: null, models: ["opus", "sol"] })));
+      expect(await main(["contamination", work, "--model", "sol"])).toBe(0);
+      w = JSON.parse(readFileSync(f, "utf8"));
+      expect([w.dropped, w.contamination_searched]).toEqual([[run[2]], ["cx-candidate", "cx-stable"]]);
+      expect(paidGate(w, "launch", "p2", "s390-2", "opus")).toEqual(["the contamination search never read candidate and stable; run weekly contamination"]);
+      expect(await main(["contamination", work, "--model", "opus"])).toBe(0);
       rmSync(join(arms, "trees", "cx-candidate", "notes.txt"));
       expect(await main(["contamination", work, "--model", "sol"])).toBe(0);
       w = JSON.parse(readFileSync(f, "utf8"));

@@ -336,27 +336,33 @@ async function run(argv: string[]): Promise<number> {
   if (cmd === "contamination") {
     const work = resolve(rest[0] ?? usage(USAGE)), w = readWeek(work), l = taskLists(), ids = [...l.run, ...l.pilot], named = opt("model") ? modelOpt(opt("model")) : null;
     const models = named ? [named] : modelsOf(w), own = models.every((m) => modelsOf(w).includes(m)), labels = models.flatMap((m) => treesOf(ARMS_DIR(), m).map((t) => t.label));
-    const hits: Record<string, string[]> = {}, searched: string[] = [];
-    if (own) for (const [id, files] of Object.entries(w.contamination ?? {})) { const kept = files.filter((f) => !labels.includes(f.slice(0, f.indexOf(":")))); if (kept.length) hits[id] = kept; }
+    const found: Record<string, string[]> = {}, searched: string[] = [];
     for (const m of models) for (const t of treesOf(ARMS_DIR(), m)) {
       if (w.setup_failed.includes(t.label)) { console.log("contamination: " + t.label + " skipped, its ./setup failed, so its model is INCOMPLETE"); continue; }
       if (!existsSync(t.dir)) { console.error("E_WEEKLY_BUILD " + t.label + ": no built tree at " + t.dir + " to search; build the week's arms first"); return 1; }
       const r = contaminationSearch(t.dir, ids);
       if (r.error) { console.error("E_WEEKLY_BUILD " + t.label + ": the contamination search failed: " + r.error); return 1; }
-      for (const [id, files] of Object.entries(r.hits)) hits[id] = [...new Set([...(hits[id] ?? []), ...files.map((f) => t.label + ":" + f)])];
+      for (const [id, files] of Object.entries(r.hits)) found[id] = [...new Set([...(found[id] ?? []), ...files.map((f) => t.label + ":" + f)])];
       searched.push(t.label);
     }
-    const dropped = l.run.filter((t) => hits[t]);
     if (!own) {
-      console.log("contamination " + named + ": " + Object.keys(hits).length + " of " + ids.length + " ids named in its built trees; " + dropped.length + " of the 130 would drop; this week runs " + modelsOf(w).join(" and ") + ", so week.json keeps its own search");
+      console.log("contamination " + named + ": " + Object.keys(found).length + " of " + ids.length + " ids named in its built trees; " + l.run.filter((t) => found[t]).length + " of the 130 would drop; this week runs " + modelsOf(w).join(" and ") + ", so week.json keeps its own search");
       return 0;
     }
     const planned = (["opus", "sol"] as ModelKey[]).flatMap(partDirs).filter((d) => existsSync(join(work, d, "plan.json")));
-    if (planned.length && dropped.join(",") !== w.dropped.join(",")) { console.error("E_WEEKLY_BUILD the contamination search would change the dropped tasks after " + planned.join(", ") + " planned its parts; the week keeps its dropped list"); return 1; }
-    withWeek(work, (fresh) => { fresh.contamination = hits; fresh.dropped = dropped; fresh.contamination_searched = [...searchedLabels(fresh).filter((x) => !labels.includes(x)), ...searched]; });
-    w.dropped = dropped;
-    const pilotHits = l.pilot.filter((t) => hits[t]);
-    console.log("contamination: " + Object.keys(hits).length + " of " + ids.length + " ids named in a built tree; " + w.dropped.length + " of the 130 dropped" + (pilotHits.length ? "; smoke tasks named: " + pilotHits.length : ""));
+    const done = withWeek(work, (fresh) => {
+      const hits: Record<string, string[]> = {};
+      for (const [id, files] of Object.entries(fresh.contamination ?? {})) { const kept = files.filter((f) => !labels.includes(f.slice(0, f.indexOf(":")))); if (kept.length) hits[id] = kept; }
+      for (const [id, files] of Object.entries(found)) hits[id] = [...new Set([...(hits[id] ?? []), ...files])];
+      const dropped = l.run.filter((t) => hits[t]);
+      if (planned.length && dropped.join(",") !== fresh.dropped.join(",")) return null;
+      fresh.contamination_searched = [...searchedLabels(fresh).filter((x) => !labels.includes(x)), ...searched];
+      fresh.contamination = hits; fresh.dropped = dropped;
+      return { hits, dropped };
+    });
+    if (!done) { console.error("E_WEEKLY_BUILD the contamination search would change the dropped tasks after " + planned.join(", ") + " planned its parts; the week keeps its dropped list"); return 1; }
+    const pilotHits = l.pilot.filter((t) => done.hits[t]);
+    console.log("contamination: " + Object.keys(done.hits).length + " of " + ids.length + " ids named in a built tree; " + done.dropped.length + " of the 130 dropped" + (pilotHits.length ? "; smoke tasks named: " + pilotHits.length : ""));
     return 0;
   }
   if (cmd === "plan") {

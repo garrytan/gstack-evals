@@ -99,7 +99,7 @@ export function codexWeeklyRow(dir: string, ctx: Parameters<typeof b1Row>[1] & {
     listing: listed === null ? null : listed.includes("gstack"), listed: listed === null ? null : listed.length,
     hook_events: hook === null ? null : hook.event === null ? 0 : hook.lines, routed: hook === null ? null : hook.named,
     skill_calls: calls, skill_reads: calls.length,
-    ...(outcome === "infra" && ctx.meterError && reason === ctx.meterError ? { meter_error: ctx.meterError } : {}),
+    ...(ctx.meterError && outcome !== "cap_stop" ? { meter_error: ctx.meterError } : {}),
   };
 }
 export function weeklyRow(dir: string, ctx: Parameters<typeof b1Row>[1] & { metered?: Map<string, Set<string>>; meterError?: string | null }): WeeklyRow | null {
@@ -132,7 +132,7 @@ function reservedTrials(jobDir: string): Set<string> {
  *  session counts twice. Each row's part is L1's part id from the folder layout, else the config's label (pre-run change 4
  *  section 2), so a Harbor job suffix never hides an attempt 2; a job with neither is refused. Each proxy request log is read
  *  on its own: a torn one (a line that is not JSON) fails only the Sol sessions of its own part, or every Sol session when the
- *  config names it apart from any job, and never stops the table, so Opus's rows stand. */
+ *  config names it apart from any job (those sessions owe no rerun), and never stops the table, so Opus's rows stand. */
 export function buildWeeklyTable(cfg: B1TableConfig & { requests?: string[] }): WeeklyRow[] {
   const sessions = sessionsByTrial(readSessionRows(cfg.sessions)), out: WeeklyRow[] = [], jobs = new Set<string>(), trials = new Map<string, string>();
   const requests = new Set((cfg.requests ?? []).map((p) => realpathSync(p))), codexJob = (d: string) => readdirSync(d).some((t) => readJson(join(d, t, "config.json"))?.agent?.name === CODEX_AGENT.name);
@@ -185,7 +185,7 @@ export function replacedTrials(rows: WeeklyRow[]): Set<string> {
  *  and its relaunch are one table, so one session pulled twice never owes two reruns, and a session the relaunch replaced owes
  *  none. */
 export function owed(runs: { part: string; dir: string }[]) {
-  const rows = uniqueTrials(runs.flatMap((r) => { const c = pulledInputs(r.dir, r.part); return c.jobs.length ? buildWeeklyTable(c) : []; }), "the attempt-2 planner's pulls of " + runs.map((r) => r.part).join(", ")), gone = replacedTrials(rows), owe = rows.filter((r) => needsRerun(r as unknown as B1Row) && !gone.has(r.trial));
+  const rows = uniqueTrials(runs.flatMap((r) => { const c = pulledInputs(r.dir, r.part); return c.jobs.length ? buildWeeklyTable(c) : []; }), "the attempt-2 planner's pulls of " + runs.map((r) => r.part).join(", ")), gone = replacedTrials(rows), owe = rows.filter((r) => needsRerun(r as unknown as B1Row) && !gone.has(r.trial) && !r.meter_error);
   const n = new Map<string, number>(), label = (r: WeeklyRow) => r.label ?? r.arm;
   for (const r of owe) n.set(r.task + "\t" + label(r), (n.get(r.task + "\t" + label(r)) ?? 0) + 1);
   return { owed: owe.map((r) => ({ task: r.task, arm: label(r), reason: r.reason })), rects: relaunchRects([...n].map(([k, replicates]) => ({ task: k.split("\t")[0]!, arm: k.split("\t")[1]!, replicates }))) };
