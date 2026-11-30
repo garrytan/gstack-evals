@@ -47,6 +47,9 @@ export type WeekFile = WeekState & ModelState & {
    *  outage): a final state for the week, so Sol is INCOMPLETE, builds nothing more, runs nothing paid, and no gate waits for
    *  its trees. */
   build_failed?: string[];
+  /** Each arm label `build` started this week, and whether its script finished with a tar. On a rerun after a retryable failure,
+   *  a built label whose tars are still there is kept, and a started one has its tars and tree removed before it builds again. */
+  builds?: Record<string, "started" | "built">;
   contamination: Record<string, string[]> | null;
   /** The arm labels whose built trees the contamination search read; a week.json from before this field searched Opus's. */
   contamination_searched?: string[];
@@ -336,7 +339,14 @@ async function run(argv: string[]): Promise<number> {
     for (const m of models) for (const a of GSTACK_ARMS) {
       const label = labelOf(m, a), script = m === "sol" ? "build-codex.sh" : "build.sh";
       if (m === "sol" && solBuildFailed(w)) { console.log("build: " + label + " skipped, Sol's build failed before ./setup for " + (w.build_failed ?? []).join(" and ") + ", so Sol is INCOMPLETE this week"); continue; }
+      const tars = [".tar", ".tar.gz"].map((x) => join(ARMS_DIR(), label + x)), state = w.builds?.[label];
+      if (!state && tars.some((f) => existsSync(f))) { console.error("E_WEEKLY_BUILD " + label + ": " + tars.filter((f) => existsSync(f)).join(" and ") + " exists and this week's build never started it; build each week into an empty folder"); return 1; }
+      if (state === "built" && tars.every((f) => existsSync(f))) { console.log("build: " + label + " kept, built earlier this week"); continue; }
+      if (state) { for (const f of [...tars, join(ARMS_DIR(), "trees", label)]) rmSync(f, { recursive: true, force: true }); console.log("build: " + label + " started earlier this week and did not finish; its tars and tree are removed and it builds again"); }
+      const mark = (s: "started" | "built") => withWeek(work, (fresh) => { fresh.builds = { ...fresh.builds, [label]: s }; w.builds = fresh.builds; });
+      mark("started");
       const r = spawnSync("bash", [join(import.meta.dir, script), a, shasOf(w)[a], ARMS_DIR()], { stdio: "inherit" });
+      if (r.status === 0) mark("built");
       if (r.status === 4 && m === "sol") { withWeek(work, (fresh) => { fresh.build_failed = [...new Set([...(fresh.build_failed ?? []), label])]; w.build_failed = fresh.build_failed; }); continue; }
       if (r.status !== 0 && r.status !== 3) { console.error("E_WEEKLY_BUILD " + label + ": " + script + " exited " + r.status); return 1; }
       const st = r.status;
