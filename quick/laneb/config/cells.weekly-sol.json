@@ -1,0 +1,18 @@
+{
+  "note": "Cells for the weekly stable number's GPT-6.2 Sol wing (lanes/weekly-stable; pre-run change 6, wiki/plans/2026-11-29-geva-612-weekly-stable-pre-run-change-6): gpt-6.2-sol in Codex CLI 0.170.0 (the npm tarball by sha256 below, as B2 ran it) through Lane B's metering proxy on the OpenAI Responses API (lanes/test-first/proxy.json), at reasoning effort low, reserved in the item's ledger before each session at a $3 allowance. pins.ts MODELS.sol.allowanceUsd must equal session_cap_usd here; tests/weekly-stable/sol.test.ts checks it. max_output_tokens is a Claude Code setting the Codex agent does not take; the weekly prepare step drops it from the agent kwargs, as B2's does, and the proxy writes the model's output_cap_tokens on a Responses request that sends none.",
+  "models": [
+    {
+      "id": "gpt-6.2-sol",
+      "harbor_model": "openai/gpt-6.2-sol",
+      "session_cap_usd": 3
+    }
+  ],
+  "codex": {
+    "version": "0.170.0",
+    "tarball_sha256": "67c4bccce8e6c3a2b9ae0e586750e0efac7e0b8cd85e6b4734ad474317d2cc32",
+    "binary_sha256": "880819aab735adcf16f36cd628940b9f1e652a36c01d10a5d32f83cc84902971"
+  },
+  "effort": "low",
+  "max_output_tokens": 32000,
+  "verifier_timeout_multiplier": 2
+}

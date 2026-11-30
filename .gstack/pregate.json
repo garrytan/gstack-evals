@@ -791,7 +791,8 @@
     "lanes/weekly-stable/resolve-shim.ts": [
       "tests/weekly-stable/resolve.test.ts"
     ],
-    "lanes/weekly-stable/build.sh": []
+    "lanes/weekly-stable/build.sh": [],
+    "lanes/weekly-stable/build-codex.sh": ["tests/weekly-stable/sol.test.ts"]
   },
   "guards": [
     {
