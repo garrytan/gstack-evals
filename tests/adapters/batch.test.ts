@@ -11,7 +11,7 @@ import { BatchError, batchJudgeRequest, batchWorstMicros, createBatchClient, typ
 import { ledgerStatus, recordApproval } from "../../src/runner/ledger/ledger.ts";
 import { LocalLedger } from "../../src/runner/ledger/local.ts";
 import { CHAT_PRICES } from "../../src/runner/pricing/prices.ts";
-import { batchFigures, CAP_STOP_EXIT, createSpend, LONG_LEASE_TTL_MS, type SpendLease } from "../../src/runner/spend.ts";
+import { appendBatchLine, batchFigures, batchLines, CAP_STOP_EXIT, createSpend, LONG_LEASE_TTL_MS, type SpendLease } from "../../src/runner/spend.ts";
 
 const KEY = "test-only-" + crypto.randomUUID();
 const DOLLAR = 1_000_000;
@@ -37,7 +37,7 @@ function fakeProvider(provider: BatchProvider) {
   const batches = new Map<string, FakeBatch>();
   const files = new Map<string, string>();
   const calls: { method: string; path: string; auth: string | null }[] = [];
-  const state = { createStatus: 0 };
+  const state = { createStatus: 0, uploadStatus: 0 };
   let n = 0;
   const server = Bun.serve({
     port: 0,
@@ -62,6 +62,7 @@ function fakeProvider(provider: BatchProvider) {
         if (m![2] === "/results") return new Response(b.results ?? "");
         return Response.json({ id: m![1], processing_status: b.status === "ended" ? "ended" : b.status, results_url: b.status === "ended" && b.results !== undefined ? url.origin + path + "/results" : null });
       }
+      if (state.uploadStatus && req.method === "POST" && path === "/v1/files") return Response.json({ error: { type: "server_error" } }, { status: state.uploadStatus });
       if (req.method === "POST" && path === "/v1/files") {
         const form = await req.formData();
         const id = "file-" + ++n;
@@ -246,6 +247,52 @@ describe("Anthropic Message Batches", () => {
     expect(fake.calls.length).toBe(calls);
   });
 
+  test("a settle before any submit stops nothing: the lease stays open and can still take its batch", async () => {
+    const fake = fakeProvider("anthropic");
+    const s = setup();
+    const lease = batchLease(s, "anthropic", [opus("a")]);
+    const client = createBatchClient({ provider: "anthropic", baseUrl: fake.url, apiKey: KEY, journal: s.journal, now: () => s.clock.now });
+    expect(s.spend.settle(lease)).toMatchObject({ ok: false, code: "E_SPEND_PENDING", message: expect.stringContaining("can still submit") });
+    expect(await client.submit(lease, [opus("a")])).toMatchObject({ provider_batch_id: "msgbatch_1" });
+  });
+
+  test("a batch whose client died between its submit and sent lines is ended as send_unknown once the lease expires, at its whole reservation", () => {
+    const s = setup();
+    const lease = batchLease(s, "anthropic", [opus("a")]);
+    appendBatchLine(s.journal, { lease_id: lease.lease_id, batch_id: "lb_dead", event: "submit", at: T0.toISOString(), provider: "anthropic", reserved_micros: lease.reserved_micros, requests: [] });
+    expect(s.spend.settle(lease)).toMatchObject({ ok: false, code: "E_SPEND_PENDING" });
+    s.at(LONG_LEASE_TTL_MS + 1);
+    expect(s.spend.reconcileLate(lease, [quote])).toMatchObject({ ok: true, close: { how: "reconciled", spent_micros: lease.reserved_micros } });
+    expect(batchLines(s.journal, lease.lease_id).filter((l) => l.event === "ended")).toEqual([expect.objectContaining({ batch_id: "lb_dead", state: "send_unknown" })]);
+  });
+
+  test("two overlapping downloads of one batch write one line, and the lease still reads and settles", async () => {
+    const fake = fakeProvider("anthropic");
+    const s = setup();
+    const lease = batchLease(s, "anthropic", [opus("a")]);
+    const client = createBatchClient({ provider: "anthropic", baseUrl: fake.url, apiKey: KEY, journal: s.journal, now: () => s.clock.now });
+    const { batch_id } = await client.submit(lease, [opus("a")]);
+    fake.end("ended", [anthropicLine("a", "PASS", { input_tokens: 10, output_tokens: 1 })]);
+    const both = await Promise.allSettled([client.download(lease, batch_id), client.download(lease, batch_id)]);
+    expect(both.map((r) => r.status).sort()).toEqual(["fulfilled", "rejected"]);
+    expect(String((both.find((r) => r.status === "rejected") as PromiseRejectedResult).reason)).toContain("E_BATCH_LEASE");
+    expect(batchLines(s.journal, lease.lease_id).filter((l) => l.event === "download")).toHaveLength(1);
+    expect(s.spend.settle(lease)).toMatchObject({ ok: true, close: { spent_micros: 30 } });
+  });
+
+  test("a torn last journal line recorded no act: readers skip it and the next append cuts it off", async () => {
+    const fake = fakeProvider("anthropic");
+    const s = setup();
+    const lease = batchLease(s, "anthropic", [opus("a")]);
+    const client = createBatchClient({ provider: "anthropic", baseUrl: fake.url, apiKey: KEY, journal: s.journal, now: () => s.clock.now });
+    appendFileSync(s.journal, JSON.stringify({ lease_id: lease.lease_id, batch_id: "lb_torn", event: "submit" }).slice(0, 30));
+    expect(batchFigures(s.journal, lease.lease_id).batches).toBe(0);
+    await client.submit(lease, [opus("a")]);
+    const text = readFileSync(s.journal, "utf8");
+    expect(text.endsWith("\n") && text.trim().split("\n").every((l) => JSON.parse(l).batch_id !== "lb_torn")).toBe(true);
+    expect(batchFigures(s.journal, lease.lease_id).batches).toBe(1);
+  });
+
   test("a settle that lands between a submit's checks stops the batch before it is sent, and the batch closes at zero", async () => {
     const fake = fakeProvider("anthropic");
     const s = setup();
@@ -338,6 +385,19 @@ describe("OpenAI Batch API", () => {
       ["x2", "errored", "", 0],
     ]);
     expect(s.spend.settle(lease)).toMatchObject({ ok: true, close: { spent_micros: 9240, usage: { input: 800, output: 200, reasoning: 100, cache_read: 200 } } });
+  });
+
+  test("a failed file upload creates no batch: it ends at $0 and frees its share of the reservation for a retry", async () => {
+    const fake = fakeProvider("openai");
+    fake.state.uploadStatus = 503;
+    const s = setup();
+    const lease = batchLease(s, "openai", [astra("x1")]);
+    const client = createBatchClient({ provider: "openai", baseUrl: fake.url, apiKey: KEY, journal: s.journal, now: () => s.clock.now });
+    await expect(client.submit(lease, [astra("x1")])).rejects.toThrow(/E_BATCH_HTTP.*no batch was created/);
+    expect(fake.calls.map((c) => c.path)).toEqual(["/v1/files"]);
+    fake.state.uploadStatus = 0;
+    expect(await client.submit(lease, [astra("x1")])).toMatchObject({ provider_batch_id: expect.stringMatching(/^batch_/) });
+    expect(batchFigures(s.journal, lease.lease_id)).toMatchObject({ batches: 2, no_result: [] });
   });
 
   test("a batch that expired with no output file settles at its whole reservation as unknown, never zero", async () => {

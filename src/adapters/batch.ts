@@ -178,7 +178,9 @@ export function createBatchClient(o: BatchClientOptions) {
     const figures = batchFigures(o.journal, lease.lease_id);
     if (figures.submits_stopped || figures.cancelled.length) throw new BatchError("E_BATCH_LEASE", "lease " + lease.lease_id + " has a cancel line in " + o.journal + ", so it takes no new batch; its work falls back to live calls beside it");
     const worst = batchWorstMicros(o.provider, requests, at.toISOString(), lease.expires_at);
-    const held = batchLines(o.journal, lease.lease_id).filter((l) => l.event === "submit").reduce((s, l) => s + (l.reserved_micros ?? 0), 0);
+    const earlier = batchLines(o.journal, lease.lease_id);
+    const atZero = (id: string) => !earlier.some((l) => l.batch_id === id && l.event === "sent") && earlier.some((l) => l.batch_id === id && l.event === "ended") && earlier.every((l) => l.batch_id !== id || l.event !== "ended" || l.state === BATCH_REFUSED || l.state === BATCH_NOT_SENT);
+    const held = earlier.filter((l) => l.event === "submit" && !atZero(l.batch_id)).reduce((s, l) => s + (l.reserved_micros ?? 0), 0);
     if (held + worst.total > lease.reserved_micros) throw new BatchError("E_BATCH_RESERVE", "this batch's worst case at the batch price over the lease's life is $" + (worst.total / 1e6).toFixed(6) + ", and lease " + lease.lease_id + " has $" + ((lease.reserved_micros - held) / 1e6).toFixed(6) + " of its reservation left after its earlier batches");
     const batch_id = "lb_" + randomBytes(8).toString("hex");
     const line = (l: Omit<BatchLine, "lease_id" | "batch_id" | "at">) => write({ lease_id: lease.lease_id, batch_id, at: now().toISOString(), ...l } as BatchLine);
@@ -196,7 +198,11 @@ export function createBatchClient(o: BatchClientOptions) {
       form.append("purpose", "batch");
       form.append("file", new Blob([requests.map((r) => JSON.stringify({ custom_id: r.custom_id, method: "POST", url: JUDGE_ROUTE.openai, body: r.body })).join("\n") + "\n"], { type: "application/jsonl" }), "batch.jsonl");
       const file = await call("POST", base + "/v1/files", form, false);
-      created = "body" in file && file.status === 200 && typeof file.body?.id === "string" ? await call("POST", base + "/v1/batches", JSON.stringify({ input_file_id: file.body.id, endpoint: JUDGE_ROUTE.openai, completion_window: "24h" })) : file;
+      if (!("body" in file) || file.status !== 200 || typeof file.body?.id !== "string") {
+        line(file.status >= 400 && file.status < 500 ? { event: "ended", state: BATCH_REFUSED, http_status: file.status } : { event: "ended", state: BATCH_NOT_SENT });
+        throw new BatchError("E_BATCH_HTTP", failure("uploading the batch file", file) + "; no batch was created, so it closes at $0");
+      }
+      created = await call("POST", base + "/v1/batches", JSON.stringify({ input_file_id: file.body.id, endpoint: JUDGE_ROUTE.openai, completion_window: "24h" }));
     }
     const id = "body" in created && created.status >= 200 && created.status < 300 ? created.body?.id : undefined;
     if (typeof id === "string" && id.length > 0) {
@@ -242,7 +248,10 @@ export function createBatchClient(o: BatchClientOptions) {
     if (done) throw new BatchError("E_BATCH_LEASE", "batch " + batch_id + " already has a download or ended line in " + o.journal);
     const p = await poll(lease, batch_id);
     if (p.state === "running") return { state: "running" };
-    const line = (l: Omit<BatchLine, "lease_id" | "batch_id" | "at">) => write({ lease_id: lease.lease_id, batch_id, at: now().toISOString(), ...l } as BatchLine);
+    const line = (l: Omit<BatchLine, "lease_id" | "batch_id" | "at">) => {
+      if (submitted(lease, batch_id).done) throw new BatchError("E_BATCH_LEASE", "batch " + batch_id + " was downloaded or ended by another call while this one ran, so this one writes no line");
+      write({ lease_id: lease.lease_id, batch_id, at: now().toISOString(), ...l } as BatchLine);
+    };
     if (!p.results) {
       line({ event: "ended", state: p.provider_status });
       return { state: "ended", provider_status: p.provider_status, answers: [], spent_micros: 0, result_sha256: null, raw: null };

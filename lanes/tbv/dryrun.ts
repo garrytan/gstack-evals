@@ -16,7 +16,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFileSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { chatPrice } from "../../src/runner/pricing/prices.ts";
+import { priceAt } from "../../src/runner/pricing/prices.ts";
 import { admitsSize, historyLimit, OVERHEAD_641D622 } from "./extract.ts";
 import { accrualClosed, devEligible, heldOutEligible, type PrRecord } from "./history/source-b.ts";
 import { worstOf } from "./judge.ts";
@@ -39,9 +39,10 @@ export const ORDERED: Record<string, string> = {
 };
 
 type Any = Record<string, any>;
-/** The scorer's planning prices per million tokens (prereg section 14), as rule.ts's readingWorst takes them: each arm model's row in the price table. */
+/** The scorer's planning prices per million tokens (prereg section 14), as rule.ts's readingWorst takes them: each arm model's row in the price table on the day the prereg froze, so a later dated price change leaves the dry run alone. */
+const PRICED_AT = "2026-11-05T00:00:00Z";
 const armPrice = (m: Model) => {
-  const p = chatPrice(ARM_MODELS[m].provider + ":" + ARM_MODELS[m].id);
+  const p = priceAt(ARM_MODELS[m].provider + ":" + ARM_MODELS[m].id, PRICED_AT);
   if (!p) throw new Error("no price row for " + ARM_MODELS[m].id);
   return { in: p.input, out: p.output, ...(p.cache_write === undefined ? {} : { cacheWrite: p.cache_write }) };
 };
