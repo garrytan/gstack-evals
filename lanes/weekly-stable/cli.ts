@@ -4,7 +4,7 @@
 // week's profile (plan.ts profileFor), with L1's exit codes; host-up, launch and relaunch pass the launch guard first.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { L1, l1Main, unsettledHostLoss, type PartPlan } from "../../quick/laneb/l1/l1.ts";
 import { readRows, type Row } from "../../quick/laneb/runner/ledger.ts";
@@ -45,6 +45,15 @@ const lookRowsFile = (m: ModelKey) => (m === "sol" ? "look-rows-sol.jsonl" : LOO
 /** The model a command names with --model, Opus when it names none. */
 const modelOpt = (v: string | undefined): ModelKey => (v === undefined ? "opus" : isModelKey(v) ? v : usage("--model is opus or sol, not " + v));
 const weekFile = (work: string) => join(work, "week.json");
+/** One model's read-modify-write of week.json under an exclusive lock, so two models' commands never erase each other's
+ *  state (pre-run change 6): fn gets week.json as it is now, and what it returns is written back before the lock is freed. */
+export function withWeek<T>(work: string, fn: (w: WeekFile) => T): T {
+  const lock = weekFile(work) + ".lock";
+  let fd: number | undefined;
+  for (let i = 0; i < 100 && fd === undefined; i++) { try { fd = openSync(lock, "wx"); } catch { Bun.sleepSync(100); } }
+  if (fd === undefined) return usage(lock + " is held by another weekly command; if none is running, remove it and rerun");
+  try { const w = readWeek(work), r = fn(w); writeJson(weekFile(work), w); return r; } finally { closeSync(fd); rmSync(lock, { force: true }); }
+}
 export const readWeek = (work: string): WeekFile => (existsSync(weekFile(work)) ? readJson(weekFile(work)) : usage(work + " has no week.json; run weekly resolve first"));
 const shasOf = (w: WeekFile): Record<GstackArm, string> => ({ candidate: w.candidate, stable: w.stable });
 /** A model's part work dirs beside week.json: p1 to p3 for Opus, s1 to s3 for Sol. */
@@ -285,10 +294,10 @@ async function run(argv: string[]): Promise<number> {
     for (const m of models) for (const a of GSTACK_ARMS) {
       const label = labelOf(m, a), script = m === "sol" ? "build-codex.sh" : "build.sh";
       const r = spawnSync("bash", [join(import.meta.dir, script), a, shasOf(w)[a], ARMS_DIR()], { stdio: "inherit" });
-      if (r.status === 3) { if (!w.setup_failed.includes(label)) w.setup_failed.push(label); }
-      else if (r.status !== 0) { console.error("E_WEEKLY_BUILD " + label + ": " + script + " exited " + r.status); return 1; }
+      if (r.status !== 0 && r.status !== 3) { console.error("E_WEEKLY_BUILD " + label + ": " + script + " exited " + r.status); return 1; }
+      const st = r.status;
+      withWeek(work, (fresh) => { fresh.setup_failed = [...fresh.setup_failed.filter((x) => x !== label), ...(st === 3 ? [label] : [])]; w.setup_failed = fresh.setup_failed; });
     }
-    writeJson(weekFile(work), w);
     const failed = w.setup_failed.filter((x) => models.includes(armOfLabel(x)?.model ?? "opus"));
     if (failed.length) { console.log("WEEK INCOMPLETE for " + [...new Set(failed.map((x) => armOfLabel(x)?.model ?? "opus"))].join(" and ") + ": gstack's own ./setup failed for " + failed.join(" and ") + " (candidate: broken-install report to GStack Minder; stable: to the gstack-evals Captain)"); return 1; }
     return 0;
@@ -298,8 +307,7 @@ async function run(argv: string[]): Promise<number> {
     if (rest[0] === "manifest") { for (const l of writeManifests(ARMS_DIR(), shasOf(w), m)) console.log(l); return 0; }
     if (rest[0] === "check") {
       const r = armsCheck(ARMS_DIR(), shasOf(w), m);
-      stateOf(w, m).arms = r.pass ? { pass: true, tars: tarShasOf(m) } : null;
-      writeJson(weekFile(work), w);
+      withWeek(work, (fresh) => { stateOf(fresh, m).arms = r.pass ? { pass: true, tars: tarShasOf(m) } : null; });
       for (const l of r.lines) console.log(l);
       console.log("WEEKLY ARMS " + (m === "sol" ? "SOL " : "") + (r.pass ? "PASS" : "FAIL"));
       return r.pass ? 0 : 1;
@@ -318,8 +326,8 @@ async function run(argv: string[]): Promise<number> {
     }
     const dropped = l.run.filter((t) => hits[t]), planned = (["opus", "sol"] as ModelKey[]).flatMap(partDirs).filter((d) => existsSync(join(work, d, "plan.json")));
     if (planned.length && dropped.join(",") !== w.dropped.join(",")) { console.error("E_WEEKLY_BUILD the contamination search would change the dropped tasks after " + planned.join(", ") + " planned its parts; the week keeps its dropped list"); return 1; }
-    w.contamination = hits; w.dropped = dropped;
-    writeJson(weekFile(work), w);
+    withWeek(work, (fresh) => { fresh.contamination = hits; fresh.dropped = dropped; });
+    w.dropped = dropped;
     const pilotHits = l.pilot.filter((t) => hits[t]);
     console.log("contamination: " + Object.keys(hits).length + " of " + ids.length + " ids named in a built tree; " + w.dropped.length + " of the 130 dropped" + (pilotHits.length ? "; smoke tasks named: " + pilotHits.length : ""));
     return 0;
@@ -366,7 +374,7 @@ async function run(argv: string[]): Promise<number> {
   }
   if (cmd === "smoke") {
     const m = modelOpt(opt("model")), rows = rowsOf(rest[0] ?? usage(USAGE)), work = resolve(rest[1] ?? usage(USAGE)), w = readWeek(work), s = smokeCheck(rows, tarShasOf(m), taskLists().pilot, m);
-    stateOf(w, m).smoke = s; writeJson(weekFile(work), w);
+    withWeek(work, (fresh) => { stateOf(fresh, m).smoke = s; });
     console.log("WEEKLY SMOKE " + (m === "sol" ? "SOL " : "") + (s.rig.length ? "RIG FAIL: " + s.rig.join("; ") : s.flag ? "PASS with FLAG " + s.flag : "PASS"));
     return s.rig.length ? 1 : 0;
   }
@@ -376,8 +384,8 @@ async function run(argv: string[]): Promise<number> {
     const gate = tableGate(w, rows);
     if (gate.length) return usage("refused: " + gate.join("; "));
     const l = look(rows, taskLists().run, w.dropped, m), tasks = new Set(l.tasks), body = jsonl(ofModel(rows, m).filter((r) => tasks.has(r.task))), file = lookRowsFile(m);
-    if (recordLook(stateOf(w, m), l, new Date().toISOString(), { rows: file, rows_sha256: createHash("sha256").update(body).digest("hex") })) { writeFileSync(join(work, file), body); writeJson(weekFile(work), w); }
-    console.log((m === "sol" ? "SOL " : "") + (!l.ready ? "WEEKLY LOOK NOT READY: " + l.open.length + " arms of the first " + l.tasks.length + " tasks have not settled (" + l.open.slice(0, 3).join("; ") + ")" : l.stop ? "WEEKLY LOOK STOP " + l.stop + ": prepare, host-up, launch, relaunch and rerun are refused, and parts already running finish their planned cells; report with --stopped " + l.stop + ", which reads the frozen rows and decides the verdict" : "WEEKLY LOOK CONTINUE"));
+    withWeek(work, (fresh) => { if (recordLook(stateOf(fresh, m), l, new Date().toISOString(), { rows: file, rows_sha256: createHash("sha256").update(body).digest("hex") })) writeFileSync(join(work, file), body); });
+    console.log((m === "sol" ? "SOL " : "") + (!l.ready ? "WEEKLY LOOK NOT READY: " + l.open.length + " arms of the first " + l.tasks.length + " tasks have not settled (" + l.open.slice(0, 3).join("; ") + ")" : l.stop ? "WEEKLY LOOK STOP " + l.stop + ": prepare, host-up, launch, relaunch and rerun are refused, and parts already running finish their planned cells; report with --stopped " + (m === "sol" ? "sol=" : "") + l.stop + ", which reads the frozen rows and decides the verdict" : "WEEKLY LOOK CONTINUE"));
     return 0;
   }
   if (cmd === "pilot-report") {
@@ -405,16 +413,17 @@ async function run(argv: string[]): Promise<number> {
       const table = rest[0] ?? usage(USAGE), all = rowsOf(table), l = taskLists();
       const per = models.map((m) => {
         const stopped = stoppedOf(m), st = stateOf(w, m), frozen = stopped !== undefined && st.look?.stop === stopped && !!st.look.rows_sha256;
-        const rows = frozen ? frozenLookRows(work, w, m) : ofModel(all, m);
-        const gate = failedOf(m).length ? [] : reportGate(w, rows, stopped, m);
+        const noArms = models.length > 1 && !failedOf(m).length && !st.arms?.pass, rows = noArms ? [] : frozen ? frozenLookRows(work, w, m) : ofModel(all, m);
+        const gate = failedOf(m).length || noArms ? [] : reportGate(w, rows, stopped, m);
         if (gate.length) usage("refused: " + (models.length > 1 ? m + ": " : "") + gate.join("; "));
-        return { m, stopped, frozen, rows, counted: reportRows(w, rows, stopped, m), parts: stopped ? { caps: [], missing: [], unsettled: [] } : partProblems(work, m) };
+        return { m, stopped, frozen, rows, noArms, counted: reportRows(w, rows, stopped, m), parts: stopped ? { caps: [], missing: [], unsettled: [] } : partProblems(work, m) };
       });
       writeFileSync(join(out, "results.md"), resultsMarkdown(per.flatMap((x) => x.counted.rows), Object.fromEntries(per.map((x) => [x.m, x.counted.kept])), "gstack weekly benchmark " + isoWeek(w.week_of ?? w.date).label, models));
       const check = resultsCheck(work, out, models), shared = [...opts("incomplete"), ...(check === "pass" ? [] : ["gstack's results check: " + check])];
       const readings: ModelReading[] = per.map((x) => {
         const st = stateOf(w, x.m);
         if (failedOf(x.m).length) return { model: x.m, r: null, verdict: "INCOMPLETE", reason: setupWhy(x.m) };
+        if (x.noArms) return { model: x.m, r: null, verdict: "INCOMPLETE", reason: "the arms check never passed for " + MODELS[x.m].id + ", so none of its sessions count" };
         const incomplete = [...(st.look ? [] : ["the interim look was never recorded, so the week has no verdict"]), ...shared, ...capStopReason(x.parts.caps), ...missingReason(x.parts.missing), ...unsettledReason(x.parts.unsettled), ...(st.smoke?.rig.length ? ["the weekly smoke failed for a rig reason in " + st.smoke.rig.length + " of its checks"] : [])];
         return { model: x.m, r: reading({ rows: x.rows, run: l.run, dropped: w.dropped, seed: w.seed, model: x.m, incomplete, flags: [...(st.smoke?.flag ? [st.smoke.flag] : []), ...(x.m === "opus" ? opts("flag") : [])], stoppedAt: x.stopped ?? null }) };
       });

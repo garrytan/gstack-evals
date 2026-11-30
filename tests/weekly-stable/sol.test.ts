@@ -9,11 +9,11 @@ import { join } from "node:path";
 import { toMicros, type Row } from "../../quick/laneb/runner/ledger.ts";
 import { spawnSync } from "node:child_process";
 import { B2_CX_NONE, codexTreeProblems, MARKERS } from "../../lanes/weekly-stable/arms.ts";
-import { paidGate, tableGate, type WeekFile } from "../../lanes/weekly-stable/cli.ts";
+import { paidGate, readWeek, tableGate, withWeek, type WeekFile } from "../../lanes/weekly-stable/cli.ts";
 import { codexAgent } from "../../lanes/weekly-stable/prepare-run.ts";
 import { CHANGE6, CODEX, CX_NONE_TAR_SHA256, labelOf, labelsOf, MODELS, modelOfItem, PART_CAPS, REPO, SOL_ENABLED, SOL_LINE, SOL_PILOT, specOf, WEEK_CAPS, weekStop, wingPaid } from "../../lanes/weekly-stable/pins.ts";
 import { capOf, concurrentOf, dirOf, guard, itemsOf, partItems, profileFor, projection, SOL_PREPARE, SOL_PROXY, taskLists, weekBase, weekPlan, weekSeed } from "../../lanes/weekly-stable/plan.ts";
-import { combinedVerdict, codexWeeklyRow, look, ofModel, owed, pilotCheck, reading, resultsMarkdown, weekRecord, type WeeklyRow } from "../../lanes/weekly-stable/read.ts";
+import { buildWeeklyTable, combinedVerdict, codexWeeklyRow, look, ofModel, owed, pilotCheck, reading, resultsMarkdown, weekRecord, type WeeklyRow } from "../../lanes/weekly-stable/read.ts";
 
 const L = taskLists(), SEED = weekSeed("2026-12-04"), BASE = weekBase("2026-12-04"), SOL = itemsOf(BASE, "sol"), OPUS = itemsOf(BASE, "opus");
 const roots: string[] = [];
@@ -182,6 +182,16 @@ describe("Codex rows, on the scorer's Codex 0.170.0 rollouts", () => {
     expect(o.owed.map((x) => x.arm)).toEqual(["cx-stable"]);
     expect(o.rects.flatMap((r) => r.arms)).toEqual(["cx-stable"]);
   });
+  test("an unreadable proxy request log never stops a table: an Opus job ignores it, and a Sol job's sessions go unmetered", () => {
+    const base = mkdtempSync(join(tmpdir(), "weekly-sol-req-")), job = (part: string) => { const d = join(base, part, "pulled", "jobs", "job1"); mkdirSync(d, { recursive: true }); mkdirSync(join(base, part, "pulled", "out"), { recursive: true }); writeFileSync(join(base, part, "pulled", "out", "proxy-requests.jsonl"), '{"cut off'); return d; };
+    roots.push(base);
+    const opus = job("smoke");
+    expect(buildWeeklyTable({ jobs: [{ dir: opus, part: "smoke" }], sessions: [] })).toEqual([]);
+    const sol = job("sol-pilot");
+    rowOf("cx-none", { root: sol });
+    const rows = buildWeeklyTable({ jobs: [{ dir: sol, part: "sol-pilot" }], sessions: [] });
+    expect(rows.map((r) => [r.label, r.outcome, r.reason])).toEqual([["cx-none", "infra", "no metered request for the trial in the proxy's request log"]]);
+  });
   test("an Opus arm in a Codex trial is refused", () => {
     expect(() => rowOf("candidate")).toThrow(/E_USAGE weekly table/);
   });
@@ -212,6 +222,17 @@ describe("each model's paid and table gates", () => {
     expect(paidGate(w, "launch", "s2", "sol-s390-2", "sol")).toEqual(["the arms check has not passed for this week; run weekly arms check --model sol", "the smoke has not been read; run weekly smoke --model sol first"]);
     expect(paidGate(w, "launch", "s1", "sol-smoke", "sol")).toEqual(["the arms check has not passed for this week; run weekly arms check --model sol"]);
     expect(paidGate(w, "launch", "p2", "s390-2", "opus")).toEqual([]);
+  });
+  test("each model writes its own state under week.json's lock, so a stale copy never erases the other model's look", () => {
+    const work = mkdtempSync(join(tmpdir(), "weekly-sol-week-"));
+    roots.push(work);
+    writeFileSync(join(work, "week.json"), JSON.stringify(week({ look: null, sol: { smoke: ok, arms: { pass: true, tars: TARS }, look: null } })));
+    const stale = readWeek(work), look = { stop: "HOLD" as const, at: "t", rows: "r", rows_sha256: "0".repeat(64) };
+    withWeek(work, (w) => { w.look = look; });
+    withWeek(work, (w) => { w.sol!.look = { ...look, stop: "GAIN" }; });
+    const now = readWeek(work);
+    expect([now.look?.stop, now.sol?.look?.stop, stale.look]).toEqual(["HOLD", "GAIN", null]);
+    expect(readdirSync(work)).toEqual(["week.json"]);
   });
   test("a table with Sol rows needs Sol's arms check and Sol's tars", () => {
     const r = { wing: "sol", label: "cx-candidate", arm: "candidate", outcome: "graded", tar_sha256: "tc" } as WeeklyRow;

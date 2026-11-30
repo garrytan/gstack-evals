@@ -130,8 +130,15 @@ function reservedTrials(jobDir: string): Set<string> {
 export function buildWeeklyTable(cfg: B1TableConfig & { requests?: string[] }): WeeklyRow[] {
   const sessions = sessionsByTrial(readSessionRows(cfg.sessions)), out: WeeklyRow[] = [], jobs = new Set<string>(), trials = new Map<string, string>();
   const requests = new Set((cfg.requests ?? []).map((p) => realpathSync(p)));
-  for (const job of cfg.jobs) { const q = join(realpathSync(job.dir), "../../out/proxy-requests.jsonl"); if (layoutPart(realpathSync(job.dir)) && existsSync(q)) requests.add(realpathSync(q)); }
-  const metered = meteredEfforts([...requests]);
+  const metered = meteredEfforts([...requests]), codexJob = (d: string) => readdirSync(d).some((t) => readJson(join(d, t, "config.json"))?.agent?.name === CODEX_AGENT.name);
+  for (const job of cfg.jobs) {
+    const real = realpathSync(job.dir), q = join(real, "../../out/proxy-requests.jsonl");
+    if (!layoutPart(real) || !existsSync(q) || requests.has(realpathSync(q)) || !codexJob(real)) continue;
+    requests.add(realpathSync(q));
+    let part: Map<string, Set<string>>;
+    try { part = meteredEfforts([realpathSync(q)]); } catch { continue; }
+    for (const [t, e] of part) metered.set(t, new Set([...(metered.get(t) ?? []), ...e]));
+  }
   for (const job of cfg.jobs) {
     if (jobs.has(realpathSync(job.dir))) continue;
     const real = realpathSync(job.dir);
