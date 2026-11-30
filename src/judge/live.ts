@@ -1,20 +1,23 @@
 // The R131 panel's live calls (workbench plan v2, section 2.2). One spend lease covers every voter's calls at their worst
 // case, admitted through src/runner/spend.ts; each call goes through an in-process metering proxy on that lease, one slot
 // per call, and the lease settles only from what the proxy metered. A reply already in the judge cache (keyed by
-// judgeCacheKey: output digest, voter, rubric, effort and cap) is reused and costs nothing. A voter whose route answers no
+// judgeCacheKey: output digest, voter, rubric, effort and cap) is reused and costs nothing, but only when it answered the
+// same blinded prompt byte for byte. A proxy cap stop ends the run with exit 10 and records the stop on the lease, so the
+// item admits nothing more. A voter whose route answers no
 // call is a failed route: check prints the packet set for the Capy-subagent route, whose spend is off the ledger.
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { refusalIn } from "../adapters/claude-code/driver.ts";
 import { judgeAnswer, judgeCacheKey, panelRequest, PANEL_ROUTES, providerStop } from "../adapters/judge.ts";
 import type { ReasonCode } from "../errors/codes.ts";
-import type { RequireAdmission } from "../runner/ledger/ledger.ts";
+import { recordStop, type RequireAdmission } from "../runner/ledger/ledger.ts";
 import type { LocalLedger } from "../runner/ledger/local.ts";
 import { priceRequest, reservationMicros } from "../runner/pricing/prices.ts";
 import { MeteringProxy, reconcileJournal } from "../runner/proxy/metering-proxy.ts";
 import { createSpend } from "../runner/spend.ts";
-import type { PacketSet } from "./packets.ts";
+import { sha256, type PacketSet } from "./packets.ts";
 import { bareModel } from "./roster.ts";
 import type { Reply } from "./score.ts";
 
@@ -49,6 +52,7 @@ interface Call {
   route: string;
   body: Record<string, unknown>;
   key: string;
+  prompt_sha256: string;
   worst: number;
 }
 
@@ -63,9 +67,10 @@ export async function runLive(o: LiveOptions): Promise<LiveResult> {
     for (const label of receipt.orders[voter]!.order) {
       const req = panelRequest(voter, prompts[label]!, receipt.max_tokens, receipt.effort, prefix);
       const key = judgeCacheKey({ output_digest: digest.get(label)!, judge_model: voter, rubric_sha256: receipt.rubric_sha256, effort: receipt.effort, max_tokens: receipt.max_tokens });
-      const hit = o.cacheDir && existsSync(cacheFile(o.cacheDir, key)) ? (JSON.parse(readFileSync(cacheFile(o.cacheDir, key), "utf8")) as Reply) : null;
-      if (hit) replies[voter]!.push({ ...hit, label, micros: 0 });
-      else calls.push({ voter, label, ...req, key, worst: reservationMicros(priceRequest(req.provider, req.body, receipt.max_tokens, req.route)) });
+      const prompt_sha256 = sha256(prompts[label]!);
+      const stored = o.cacheDir && existsSync(cacheFile(o.cacheDir, key)) ? (JSON.parse(readFileSync(cacheFile(o.cacheDir, key), "utf8")) as Reply) : null;
+      if (stored && stored.prompt_sha256 === prompt_sha256) replies[voter]!.push({ ...stored, label, micros: 0 });
+      else calls.push({ voter, label, ...req, key, prompt_sha256, worst: reservationMicros(priceRequest(req.provider, req.body, receipt.max_tokens, req.route)) });
     }
   if (!calls.length) return { ok: true, replies, failedRoutes: [], spend: { item: o.item, lease_id: null, reserved_micros: 0, spent_micros: 0, unknown_micros: 0 } };
 
@@ -77,13 +82,17 @@ export async function runLive(o: LiveOptions): Promise<LiveResult> {
   const journal = join(o.out, "journal.ndjson");
   const proxy = new MeteringProxy({ ledger: o.local, leaseId: lease.lease_id, host: "127.0.0.1", managementSocket: join(tmpdir(), "panel-" + randomBytes(6).toString("hex") + ".sock"), managementToken: randomBytes(24).toString("hex"), journal, retry: RETRY, env: o.env, maxOutputTokens: receipt.max_tokens, ...(o.fetch ? { fetch: o.fetch as never } : {}) });
   proxy.start();
+  let capStop: string | null = null;
   try {
     let next = 0;
     await Promise.all(
       Array.from({ length: Math.min(o.concurrency, calls.length) }, async () => {
-        while (next < calls.length) {
+        while (next < calls.length && capStop === null) {
           const c = calls[next++]!;
-          replies[c.voter]!.push(await send(proxy, c, lease.reserved_micros));
+          const r = await send(proxy, c, lease.reserved_micros);
+          const stop = r.status !== 200 ? refusalIn(r.error ?? "") : null;
+          if (stop === "CAP_STOP" || stop === "E_ALLOWANCE") capStop ??= c.voter + " on " + c.label + " was refused " + stop + " by the metering proxy";
+          replies[c.voter]!.push(r);
         }
       }),
     );
@@ -91,8 +100,10 @@ export async function runLive(o: LiveOptions): Promise<LiveResult> {
     proxy.stop();
   }
   await reconcileJournal(journal, o.local);
+  if (capStop !== null) recordStop(o.record, lease.lease_id, "panel");
   const settled = spend.settle(lease);
   if (!settled.ok) return { ok: false, code: settled.code, exit: 2, message: settled.message };
+  if (capStop !== null) return { ok: false, code: "CAP_STOP", exit: 10, message: "the lease on " + o.item + " ran out mid-run (" + capStop + "), so the check stopped, scored nothing and settled " + settled.close.spent_micros + " micro-dollars; a cap stop is never retried to change a verdict" };
   if (o.cacheDir) {
     mkdirSync(o.cacheDir, { recursive: true, mode: 0o700 });
     for (const c of calls) {
@@ -121,7 +132,7 @@ export async function runLive(o: LiveOptions): Promise<LiveResult> {
       p.unbind(b.slot);
     }
     const micros = o.local.meters(lease.lease_id).get(b.meter_id)?.spent_micros ?? null;
-    const base = { label: c.label, voter: c.voter, route: "api" as const, cache_key: c.key, micros };
+    const base = { label: c.label, voter: c.voter, route: "api" as const, cache_key: c.key, prompt_sha256: c.prompt_sha256, micros };
     if (status !== 200) return { ...base, status, stop: null, text: "", error: text.slice(0, 2000) };
     let body: any;
     try {
@@ -134,7 +145,7 @@ export async function runLive(o: LiveOptions): Promise<LiveResult> {
   }
 }
 
-/** Writes each voter's replies to replies/<voter>.jsonl, in that voter's order. */
+/** Writes each voter's replies to replies/<voter>.jsonl. */
 export function writeReplies(out: string, replies: Record<string, Reply[]>): void {
   mkdirSync(join(out, "replies"), { recursive: true });
   for (const [v, rs] of Object.entries(replies)) writeFileSync(join(out, "replies", bareModel(v) + ".jsonl"), rs.map((r) => JSON.stringify(r)).join("\n") + (rs.length ? "\n" : ""), { mode: 0o600 });

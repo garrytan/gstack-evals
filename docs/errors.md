@@ -4564,7 +4564,7 @@ Exit 2. Side effects: Partial: the voters that answered were metered and their l
 
 ### E_PANEL_ITEMS
 
-gstack-evals panel refused its input: items.json is malformed (labels, scored models, item ids, text or path, an arm on every labelled item, at least one known-answer anchor per label), the judge's labels miss an item or use a label outside the set, the judge is not written &lt;lab>/&lt;model>, or a run directory's receipt, replies or judge labels are missing or changed.
+gstack-evals panel refused its input: items.json is malformed (labels, scored models, item ids, text or path, an arm on every labelled item, at least one known-answer anchor per label), the judge's labels miss an item or use a label outside the set, the judge is not written &lt;lab>/&lt;model> or shares a lab with a model it scores, or a run directory's receipt, replies or judge labels are missing or changed.
 
 Fix: Fix the file the message names and start a new run directory. panel check and panel packets never write into a directory that holds a run.
 

@@ -29,6 +29,8 @@ export interface Reply {
   /** The Capy-subagent route's own refusal mark. */
   refused?: boolean;
   cache_key: string;
+  /** sha256 of the exact blinded prompt the reply answered; a cached reply is reused only for the same prompt. */
+  prompt_sha256?: string;
   micros: number | null;
 }
 

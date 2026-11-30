@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { panelCli } from "../../src/judge/cli.ts";
 import { recordApproval, ledgerStatus } from "../../src/runner/ledger/ledger.ts";
 import { checkWiki } from "../../scripts/wiki.ts";
+import { createSpend } from "../../src/runner/spend.ts";
 
 const dirs: string[] = [];
 afterAll(() => dirs.forEach((d) => rmSync(d, { recursive: true, force: true })));
@@ -33,7 +34,7 @@ function world(n: number, cap = 50 * DOLLAR, judgeWrong = 0) {
 }
 
 /** A fake upstream in each provider's response shape: it reads TRUE=<label> from the prompt and answers it. */
-function upstream(o: { seen?: Array<{ url: string; body: any }> } = {}) {
+function upstream(o: { seen?: Array<{ url: string; body: any }>; inputTokens?: number } = {}) {
   return async (url: string | URL | Request, init?: RequestInit) => {
     const u = String(url);
     const body = JSON.parse(String(init?.body ?? "{}"));
@@ -42,7 +43,7 @@ function upstream(o: { seen?: Array<{ url: string; body: any }> } = {}) {
     const label = /TRUE=(pass|fail)/.exec(prompt)?.[1] ?? "pass";
     const answer = JSON.stringify({ label });
     if (u.includes("openrouter.ai")) {
-      return Response.json({ id: "gen-1", model: body.model, provider: "Google", choices: [{ index: 0, message: { role: "assistant", content: answer }, finish_reason: "stop" }], usage: { prompt_tokens: 200, completion_tokens: 10 } });
+      return Response.json({ id: "gen-1", model: body.model, provider: "Google", choices: [{ index: 0, message: { role: "assistant", content: answer }, finish_reason: "stop" }], usage: { prompt_tokens: o.inputTokens ?? 200, completion_tokens: 10 } });
     }
     if (u.includes("api.openai.com")) return Response.json({ id: "resp_1", status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: answer }] }], usage: { input_tokens: 200, output_tokens: 10 } });
     return Response.json({ id: "msg_1", type: "message", content: [{ type: "text", text: answer }], stop_reason: "end_turn", usage: { input_tokens: 200, output_tokens: 10 } });
@@ -101,6 +102,43 @@ describe("panel check through the metering proxy", () => {
     expect(await panelCli([...w.args("run2"), "--cache", cache], { env: KEYS, io: io().io, requireAdmission: () => null, fetch: upstream({ seen }) as never })).toBe(0);
     expect(seen).toHaveLength(0);
     expect(JSON.parse(readFileSync(join(w.d, "run2", "result.json"), "utf8")).spend).toMatchObject({ lease_id: null, spent_micros: 0 });
+  });
+
+  test("a cached reply is reused only for the same blinded prompt: a new blind term calls every voter again on each item it changes", async () => {
+    const w = world(100);
+    const cache = join(w.d, "cache");
+    expect(await panelCli([...w.args("run1"), "--cache", cache], { env: KEYS, io: io().io, requireAdmission: () => null, fetch: upstream() as never })).toBe(0);
+    const m = JSON.parse(readFileSync(join(w.d, "items.json"), "utf8"));
+    writeFileSync(join(w.d, "items.json"), JSON.stringify({ ...m, blind_terms: ["Output"] }));
+    const seen: Array<{ url: string; body: any }> = [];
+    recordApproval(w.record, { action: "init", item: "panel-proof-2", cap_micros: 50 * DOLLAR, quotes: [{ words: "(test) approve a second panel run", by: "Captain", source: "test" }], admission: "warn" });
+    const args = w.args("run2").map((a) => (a === "panel-proof" ? "panel-proof-2" : a));
+    expect(await panelCli([...args, "--cache", cache], { env: KEYS, io: io().io, requireAdmission: () => null, fetch: upstream({ seen }) as never })).toBe(0);
+    expect(seen).toHaveLength(300);
+    expect(seen.every((s) => !JSON.stringify(s.body).includes("Anchor."))).toBe(true);
+  });
+
+  test("a judge from the lab of a model it scores is refused before any packet, lease or call", async () => {
+    const w = world(100);
+    const m = JSON.parse(readFileSync(join(w.d, "items.json"), "utf8"));
+    writeFileSync(join(w.d, "items.json"), JSON.stringify({ ...m, scores: ["openai/gpt-6.2-sol"] }));
+    const seen: Array<{ url: string; body: any }> = [];
+    const c = io();
+    expect(await panelCli(w.args("run1"), { env: KEYS, io: c.io, requireAdmission: () => null, fetch: upstream({ seen }) as never })).toBe(2);
+    expect(c.err[0]).toStartWith("E_PANEL_ITEMS the judge openai/gpt-6.2-astra is from the same lab as openai/gpt-6.2-sol");
+    expect(seen).toHaveLength(0);
+    expect(ledgerStatus(w.record, "panel-proof")[0]!.leases).toBe(0);
+  });
+
+  test("a lease that runs out mid-run is a cap stop: exit 10, the stop is recorded on the item, and nothing is scored", async () => {
+    const w = world(100);
+    const c = io();
+    expect(await panelCli([...w.args("run1"), "--concurrency", "1"], { env: KEYS, io: c.io, requireAdmission: () => null, fetch: upstream({ inputTokens: 3_000_000 }) as never })).toBe(10);
+    expect(c.err.find((l) => l.startsWith("CAP_STOP"))).toContain("ran out mid-run");
+    expect(existsSync(join(w.d, "run1", "judge-check.md"))).toBe(false);
+    expect(existsSync(join(w.d, "run1", "replies"))).toBe(false);
+    const spend = createSpend({ record: w.record, local: null, run_id: "panel-run1", requireAdmission: () => null });
+    expect(spend.admit("panel-proof", DOLLAR, { kind: "batch", journal: join(w.d, "b.jsonl") })).toMatchObject({ ok: false, code: "CAP_STOP", exit: 10 });
   });
 
   test("a judge that disagrees fails its check with exit 3, and too few items is incomplete with exit 2", async () => {
