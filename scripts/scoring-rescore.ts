@@ -16,6 +16,9 @@
 //    says whether that order is the sessions' own or a resumed run's (a resumed run appends the rows it finishes last);
 // 3. the judge spend from src/scoring/journal-spend.ts over the run's journals must equal the micros calls.jsonl recorded;
 // 4. the shared lastJson must read every kept reply exactly as the frozen autoplan-audit and product-value copies do.
+// The proof covers the stops the kept replies hold: both targets' replies all stopped naturally, so their refused and
+// truncated readings are compared only there; tests/scoring/stop.test.ts compares them on refusal, filter and cap bodies.
+// When the lane rebuild already differs, the shared rebuild is skipped and the differences print.
 // Scores (scores.jsonl) are not rebuilt: scoring reads judged.jsonl and the audited trees, and the trees were not exported.
 // Usage: bun scripts/scoring-rescore.ts --target <id> --judge <dir> --sessions <file>   (exit 1 on any difference)
 import { createHash } from "node:crypto";
@@ -48,11 +51,12 @@ export async function main(argv: string[]): Promise<number> {
   const arg = (k: string) => { const i = argv.indexOf(k); if (i < 0 || !argv[i + 1]) throw new Error("E_USAGE scoring-rescore: " + k + " is required"); return argv[i + 1]!; };
   const id = arg("--target"), dir = arg("--judge"), sessionsFile = arg("--sessions");
   const target = (JSON.parse(readFileSync(TARGETS, "utf8")).targets as any[]).find((t) => t.id === id) ?? (() => { throw new Error("E_USAGE scoring-rescore: no target " + id + " in " + TARGETS); })();
-  process.env.CSO_PLAN = target.cso_plan;
   return run(target, dir, sessionsFile);
 }
 
-async function run(target: any, dir: string, sessionsFile: string): Promise<number> {
+/** The proof for one target ({ id, cso_plan, expect }) over its judge directory and sessions file; 0 when byte-identical. */
+export async function run(target: { id: string; cso_plan: string; expect?: Record<string, unknown> }, dir: string, sessionsFile: string): Promise<number> {
+  process.env.CSO_PLAN = target.cso_plan;
   const diffs: string[] = [];
   const p = loadCsoPrereg();
   const route = judgeRoutes(p).find((r) => r.route === ROUTE)!;
@@ -133,9 +137,9 @@ async function run(target: any, dir: string, sessionsFile: string): Promise<numb
   const viaLane = inStoredOrder(laneLines);
   const unused = sends.filter((d) => !served.has(d));
   if (unused.length) diffs.push(unused.length + " sent calls not used by the rebuild");
-  const viaShared = inStoredOrder(await rebuild(shared, false));
+  const viaShared = diffs.length ? "" : inStoredOrder(await rebuild(shared, false));
   if (viaLane !== stored) diffs.push("lane rebuild differs from judged.jsonl");
-  if (viaShared !== stored) diffs.push("shared rebuild differs from judged.jsonl");
+  if (viaShared !== stored && viaShared !== "") diffs.push("shared rebuild differs from judged.jsonl");
 
   const journals = readdirSync(dir).filter((f) => /^journal.*\.ndjson$/.test(f)).sort();
   const spend = journals.map((f) => journalSpend(join(dir, f)));
