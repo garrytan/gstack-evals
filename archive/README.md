@@ -41,7 +41,7 @@ The pointer file that put prints holds the run id, loop, sealed flag, the manife
 
 One recipient per line, `sealed <age1...>` or `open <age1...>`. Lines starting with `#` are comments. X25519 (`age1...`) and post-quantum hybrid (`age1pq1...`) recipients work. The two sets must not share a recipient, and any line holding `AGE-SECRET-KEY-` makes the archive refuse.
 
-Each set should name the re-score identity's recipient and an offline recovery recipient the Captain keeps. Keys are never rotated automatically.
+Each set should name the re-score identity's recipient and an offline recovery recipient the Captain keeps. Keys are never rotated automatically. Objects are shared between runs by content, so an object an old manifest names may since have been re-encrypted to a newer set. When a recipient is replaced, keep the retired identity in EVAL_ARCHIVE_AGE_IDENTITY beside the new one (it takes several lines, and every line is tried), and keep the recovery recipient in every set, so every run stays readable.
 
 ## Sealed material
 

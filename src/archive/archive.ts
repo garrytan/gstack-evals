@@ -2,7 +2,7 @@
 // recipients before upload, named by the sha256 of its plaintext, and checked again by digest on the way out.
 // Run hosts hold only public recipients and put-capable S3 credentials; the private identity is read only by get and
 // verify, from EVAL_ARCHIVE_AGE_IDENTITY, and is never written anywhere.
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { appendFileSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync } from "node:fs";
 import { hostname } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { Decrypter, Encrypter } from "./vendor/typage/index.ts";
@@ -15,6 +15,7 @@ export const SEALED_MARKER = ".gstack-evals-sealed";
 export const MANIFEST_SCHEMA = "gstack-evals.archive.manifest/1";
 export const POINTER_SCHEMA = "gstack-evals.archive.pointer/1";
 const PART_SIZE = 8 * 1024 * 1024;
+const MAX_MANIFEST_BYTES = 64 * 1024 * 1024;
 
 export type ArchiveCode = "E_USAGE" | "E_KEY_MISSING" | "E_ARCHIVE_RECIPIENTS" | "E_ARCHIVE_IDENTITY" | "E_ARCHIVE_UPLOAD" | "E_ARCHIVE_FETCH" | "E_ARCHIVE_TAMPER" | "E_ARCHIVE_CUSTODY";
 
@@ -135,25 +136,63 @@ function hashing(hasher: Bun.CryptoHasher, count: { bytes: number }): TransformS
   });
 }
 
-async function hashFile(path: string): Promise<{ sha256: string; bytes: number }> {
+/** Reads an open file from its start, so the hash pass and the upload pass read the same inode. */
+function fdStream(fd: number): ReadableStream<Uint8Array> {
+  let position = 0;
+  return new ReadableStream<Uint8Array>({
+    pull(controller) {
+      const buf = new Uint8Array(1024 * 1024);
+      const n = readSync(fd, buf, 0, buf.length, position);
+      position += n;
+      if (n === 0) controller.close();
+      else controller.enqueue(buf.subarray(0, n));
+    },
+  });
+}
+
+interface Listed {
+  full: string;
+  dev: number;
+  ino: number;
+}
+
+/** Opens a listed file without following a symlink, and refuses it unless it is still the inode the listing saw. */
+function openListed(root: string, f: Listed): number {
+  let fd: number;
+  try {
+    fd = openSync(f.full, constants.O_RDONLY | constants.O_NOFOLLOW);
+  } catch (e) {
+    throw new ArchiveError("E_USAGE", "archive put: cannot open " + relative(root, f.full) + ": " + describe(e));
+  }
+  const st = fstatSync(fd);
+  if (!st.isFile() || st.dev !== f.dev || st.ino !== f.ino) {
+    closeSync(fd);
+    throw new ArchiveError("E_USAGE", "archive put: " + relative(root, f.full) + " was replaced while it was being archived");
+  }
+  return fd;
+}
+
+async function hashStream(stream: ReadableStream<Uint8Array>): Promise<{ sha256: string; bytes: number }> {
   const hasher = new Bun.CryptoHasher("sha256");
   const count = { bytes: 0 };
-  for await (const chunk of Bun.file(path).stream()) {
+  for await (const chunk of stream) {
     hasher.update(chunk);
     count.bytes += chunk.length;
   }
   return { sha256: hasher.digest("hex"), bytes: count.bytes };
 }
 
-function listFiles(root: string): string[] {
-  const out: string[] = [];
+function listFiles(root: string): Listed[] {
+  const out: Listed[] = [];
   const walk = (dir: string) => {
-    for (const name of readdirSync(dir).sort()) {
+    for (const raw of readdirSync(dir, { encoding: "buffer" }).sort(Buffer.compare)) {
+      const name = raw.toString("utf8");
+      if (!Buffer.from(name, "utf8").equals(raw)) throw new ArchiveError("E_USAGE", "archive put: refusing a file name that is not valid UTF-8 in " + (relative(root, dir) || "."));
       const full = join(dir, name);
       const st = lstatSync(full);
       if (st.isSymbolicLink()) throw new ArchiveError("E_USAGE", "archive put: refusing a symlink: " + relative(root, full));
       if (st.isDirectory()) walk(full);
-      else if (st.isFile()) out.push(full);
+      else if (st.isFile()) out.push({ full, dev: st.dev, ino: st.ino });
     }
   };
   walk(root);
@@ -207,16 +246,21 @@ export async function archivePut(opts: PutOptions): Promise<Pointer> {
   if (!existsSync(root) || !lstatSync(root).isDirectory()) throw new ArchiveError("E_USAGE", "archive put: not a directory: " + opts.dir);
   const files: ManifestFile[] = [];
   const sent = new Set<string>();
-  const all = listFiles(root).map((full) => ({ full, path: relative(root, full).split(sep).join("/") }));
+  const all = listFiles(root).map((f) => ({ ...f, path: relative(root, f.full).split(sep).join("/") }));
   const unsafe = all.find((f) => !safePath(f.path));
-  if (unsafe) throw new ArchiveError("E_USAGE", "archive put: get could never restore this path, so nothing was uploaded: " + JSON.stringify(unsafe.path));
-  for (const { full, path } of all) {
-    const { sha256, bytes } = await hashFile(full);
-    const object = objectKey(sha256, opts.sealed);
-    files.push({ path, sha256, bytes, object });
-    if (sent.has(object)) continue;
-    await upload(opts.store, object, Bun.file(full).stream(), recipients, sha256);
-    sent.add(object);
+  if (unsafe) throw new ArchiveError("E_USAGE", "archive put: get could never restore a path in this run, so nothing was uploaded" + (opts.sealed ? "" : ": " + JSON.stringify(unsafe.path)));
+  for (const f of all) {
+    const fd = openListed(root, f);
+    try {
+      const { sha256, bytes } = await hashStream(fdStream(fd));
+      const object = objectKey(sha256, opts.sealed);
+      files.push({ path: f.path, sha256, bytes, object });
+      if (sent.has(object)) continue;
+      await upload(opts.store, object, fdStream(fd), recipients, sha256);
+      sent.add(object);
+    } finally {
+      closeSync(fd);
+    }
   }
   const manifest: Manifest = { schema: MANIFEST_SCHEMA, run_id: opts.runId, loop: opts.loop, sealed: opts.sealed, created_at: (opts.now?.() ?? new Date()).toISOString(), files };
   const body = new TextEncoder().encode(JSON.stringify(manifest, null, 2) + "\n");
@@ -321,7 +365,12 @@ const safePath = (p: unknown) => typeof p === "string" && p.length > 0 && !p.inc
 /** Decrypts the run manifest in memory and checks it against the pointer, field by field. */
 export async function loadManifest(store: Store, pointer: Pointer, identities: string[], signal?: AbortSignal): Promise<Manifest> {
   const chunks: Uint8Array[] = [];
-  const got = await readObject(store, pointer.manifest_object, identities, (c) => chunks.push(c), signal);
+  let size = 0;
+  const got = await readObject(store, pointer.manifest_object, identities, (c) => {
+    size += c.length;
+    if (size > MAX_MANIFEST_BYTES) throw new ArchiveError("E_ARCHIVE_TAMPER", "archive: manifest " + pointer.manifest_sha256.slice(0, 12) + " is over " + MAX_MANIFEST_BYTES + " bytes");
+    chunks.push(c);
+  }, signal);
   const tamper = (why: string) => new ArchiveError("E_ARCHIVE_TAMPER", "archive: manifest " + pointer.manifest_sha256.slice(0, 12) + " " + why);
   if (got.sha256 !== pointer.manifest_sha256) throw tamper("does not hash to the pointer's digest");
   let m: Manifest;
@@ -432,7 +481,7 @@ export async function archiveGet<T>(opts: GetOptions<T>): Promise<{ dir: string;
   let outcome = "failed";
   try {
     custodyLine(opts.custody, "get open", pointer, "into=" + root);
-    await Bun.write(join(root, SEALED_MARKER), pointer.manifest_sha256 + "\npid=" + process.pid + "\n");
+    await Bun.write(join(root, SEALED_MARKER), pointer.manifest_sha256 + "\npid=" + process.pid + "\nstart=" + processStart(process.pid) + "\n");
     const manifest = await loadManifest(store, pointer, identities, signal);
     await writeFiles(store, manifest, identities, root, signal);
     signal?.throwIfAborted();
@@ -483,9 +532,22 @@ export async function archiveVerify(opts: VerifyOptions): Promise<{ objects: num
   return { objects: seen.size, bytes };
 }
 
+/** The process start time from /proc, so a reused pid is not taken for the owner; empty where /proc is missing. */
+function processStart(pid: number): string {
+  try {
+    const stat = readFileSync("/proc/" + pid + "/stat", "utf8");
+    return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19] ?? "";
+  } catch {
+    return "";
+  }
+}
+
 function ownerAlive(marker: string): boolean {
-  const pid = Number(/^pid=(\d+)$/m.exec(readFileSync(marker, "utf8"))?.[1]);
+  const text = readFileSync(marker, "utf8");
+  const pid = Number(/^pid=(\d+)$/m.exec(text)?.[1]);
   if (!pid) return false;
+  const start = /^start=(\d*)$/m.exec(text)?.[1];
+  if (start && processStart(pid) !== start) return false;
   try {
     process.kill(pid, 0);
     return true;
@@ -498,6 +560,7 @@ function ownerAlive(marker: string): boolean {
 export function sealedLeftovers(shmRoot = SHM_ROOT): string[] {
   if (!existsSync(shmRoot)) return [];
   return readdirSync(shmRoot)
+    .sort()
     .map((name) => join(shmRoot, name))
     .filter((p) => {
       try {

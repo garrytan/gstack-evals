@@ -129,6 +129,23 @@ describe("put, get and verify", () => {
   });
 });
 
+test("put refuses a file name that is not valid UTF-8, before uploading anything", async () => {
+  const dir = makeRun("bad-utf8", { "ok.txt": "fine\n" });
+  writeFileSync(Buffer.concat([Buffer.from(dir + "/bad-"), Buffer.from([0xff, 0xfe]), Buffer.from(".txt")]), "bytes\n");
+  const before = stub.requests.length;
+  expect(await code(put(dir, false))).toBe("E_USAGE");
+  expect(stub.requests.length).toBe(before);
+});
+
+test("an oversized manifest fails as tamper instead of filling memory", async () => {
+  const pointer = await put(makeRun("big-manifest", { "a.txt": "alpha\n" }), false);
+  const enc = new Encrypter();
+  enc.addRecipient(recipients.open[0]!);
+  const huge = new Uint8Array(65 * 1024 * 1024);
+  stub.blobs.set(pointer.manifest_object, await enc.encrypt(huge));
+  expect(await code(archiveVerify({ pointer, store: store(), identities: [openId] }))).toBe("E_ARCHIVE_TAMPER");
+}, 60_000);
+
 test("put refuses a path get could not restore, before uploading anything", async () => {
   const dir = makeRun("unsafe-path", { "ok.txt": "fine\n", "a\\b.txt": "backslash\n" });
   const before = stub.requests.length;
@@ -386,10 +403,14 @@ describe("sealed decrypts stay in /dev/shm and are logged", () => {
       writeFileSync(join(root, "left", "plain.txt"), "secret\n");
       mkdirSync(join(root, "unrelated"));
       mkdirSync(join(root, "live"));
-      writeFileSync(join(root, "live", SEALED_MARKER), "x\npid=" + process.pid + "\n");
-      expect(sealedLeftovers(root)).toEqual([join(root, "left")]);
+      const stat = readFileSync("/proc/self/stat", "utf8");
+      const start = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+      writeFileSync(join(root, "live", SEALED_MARKER), "x\npid=" + process.pid + "\nstart=" + start + "\n");
+      mkdirSync(join(root, "reused"));
+      writeFileSync(join(root, "reused", SEALED_MARKER), "x\npid=" + process.pid + "\nstart=1\n");
+      expect(sealedLeftovers(root)).toEqual([join(root, "left"), join(root, "reused")]);
       const custody = join(work, "CUSTODY-leftover.md");
-      expect(removeLeftovers(custody, root)).toEqual([join(root, "left")]);
+      expect(removeLeftovers(custody, root)).toEqual([join(root, "left"), join(root, "reused")]);
       expect(existsSync(join(root, "left"))).toBe(false);
       expect(existsSync(join(root, "unrelated"))).toBe(true);
       expect(existsSync(join(root, "live"))).toBe(true);
