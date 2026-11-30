@@ -117,10 +117,12 @@ Every default keeps a frozen preregistration's run as it was: same options, same
   it prints the kind.
 
 - `--allowance <usd>`: each session's spend cap on its proxy slot. Left out, a session gets SESSION_ALLOWANCE (1.6M input
-  and 32k output tokens) at its model's price, $7.04 on Opus 5.5. The proxy enables its slot-level in-flight queue
-  (`DEFAULT_RESERVATION_WAIT_MS`, 120 s), so a concurrent call that fits the slot's remaining settled allowance waits for
-  an in-flight reservation on that slot to settle instead of failing transiently, while real allowance exhaustion still
-  returns 402 E_ALLOWANCE immediately.
+  and 32k output tokens) at its model's price, $7.04 on Opus 5.5.
+- `--queue-reservations`: enables the proxy's slot-level in-flight queue (`DEFAULT_RESERVATION_WAIT_MS`, 120 s), so a
+  concurrent call that fits the slot's remaining settled allowance waits for an in-flight reservation on that slot to
+  settle instead of failing transiently, while real allowance exhaustion still returns 402 E_ALLOWANCE immediately and
+  a wait timeout while in-flight calls still hold the allowance returns 504 UPSTREAM without counting as an allowance
+  stop. Off by default; recorded in `run.json` and checked on `--resume`.
 - `--no-voice`, host claude only: turns off the Codex second-model voice so Claude Code code-unit arms run without
   binding a second provider or requiring OPENAI_API_KEY; recorded in `run.json`.
 - `--allow-coverage-gaps`, code units only: records coverage gaps in `arm.json` without adding `E_COVERAGE_GAP` to

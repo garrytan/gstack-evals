@@ -11,9 +11,10 @@
 // cached sessions without rerunning them.
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { canonical, judgeKey, sessionKey, SESSION_KEY_PARTS, type SessionKey, type SessionKeyInput } from "../trial/cache.ts";
+import { removeTree } from "../trial/cleanup.ts";
 import { capStopFile, sessionDir, type ReviewEntry } from "../trial/review/run.ts";
 import { loadSuite, resolveUnit, SUITES_DIR } from "../../lanes/review-noloss/suite.ts";
 import { CAP_STOP_EXIT } from "../runner/spend.ts";
@@ -284,13 +285,28 @@ function journalEntries(out: string): ReviewEntry[] {
   });
 }
 
-function cleanUnitTrees(out: string): void {
+function cleanUnitTrees(out: string, log: string): void {
   const unitsDir = join(out, "units");
-  if (!existsSync(unitsDir)) return;
-  rmSync(join(unitsDir, ".scratch"), { recursive: true, force: true });
-  for (const entry of readdirSync(unitsDir, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue;
-    rmSync(join(unitsDir, entry.name, "tree"), { recursive: true, force: true });
+  const problems: string[] = [];
+  try {
+    if (!existsSync(unitsDir)) return;
+    const scratchErr = removeTree(join(unitsDir, ".scratch"));
+    if (scratchErr) problems.push(scratchErr);
+    for (const entry of readdirSync(unitsDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const treeErr = removeTree(join(unitsDir, entry.name, "tree"));
+      if (treeErr) problems.push(treeErr);
+    }
+  } catch (e) {
+    problems.push("could not inspect " + unitsDir + ": " + (e as Error).message);
+  }
+  if (problems.length) {
+    try {
+      mkdirSync(dirname(log), { recursive: true });
+      appendFileSync(log, problems.map((p) => "cleanup warning: " + p + "\n").join(""));
+    } catch {
+      // cleanup is best-effort and must never mask the runner outcome
+    }
   }
 }
 
@@ -312,6 +328,7 @@ export function reviewUnitsRunner(c: LoopConfig & { runner: ReviewUnitsRunnerCon
     ...(host === "claude" && r.voice !== true ? ["--no-voice"] : []),
     "--allow-coverage-gaps",
     "--no-retain-trees",
+    "--queue-reservations",
     ...(r.sealed_root ? ["--sealed-root", r.sealed_root] : []),
     "--passes", String(req.trials),
     "--timeout", String(r.timeout_s),
@@ -359,7 +376,7 @@ export function reviewUnitsRunner(c: LoopConfig & { runner: ReviewUnitsRunnerCon
         try {
           code = await exec(argvFor(req, g.host, g.models.map((m) => m.id)), { cwd: o.root, env: o.env ?? process.env, log, ...(req.deadline_ms !== undefined ? { deadline_ms: req.deadline_ms } : {}) });
         } finally {
-          cleanUnitTrees(out);
+          cleanUnitTrees(out, log);
         }
         const journal = journalEntries(out);
         if (code !== 0) throw new (code === CAP_STOP_EXIT || existsSync(capStopFile(out)) ? RunnerCapStop : Error)("review-units exited " + code + (journal.length ? " after journaling " + journal.length + " session(s); a stopped grid is incomplete, and its outputs stay in " + out : " with no session journaled") + "; see " + log);

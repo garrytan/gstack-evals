@@ -942,8 +942,7 @@ export class MeteringProxy {
     const sleep = o.sleep ?? Bun.sleep;
     const started = Date.now();
 
-    for (let attempt = 1; ; attempt++) {
-      ctx.sentAt = undefined;
+    const waitForPause = async (): Promise<Response | null> => {
       for (let sleptUntil = 0; this.pausedUntil[provider] > Math.max(Date.now(), sleptUntil); ) {
         const until = this.pausedUntil[provider];
         const wait = until - Date.now();
@@ -951,6 +950,13 @@ export class MeteringProxy {
         await sleep(wait);
         sleptUntil = until;
       }
+      return null;
+    };
+
+    for (let attempt = 1; ; attempt++) {
+      ctx.sentAt = undefined;
+      const paused = await waitForPause();
+      if (paused) return paused;
       const recomputeMax = () => {
         const short = ctx.counted && this.shortCounts.get(ctx.counted.route);
         if (ctx.counted && short) {
@@ -962,24 +968,35 @@ export class MeteringProxy {
       const waitMs = o.reservationWaitMs ?? 0;
       const waitDeadline = waitMs > 0 ? Date.now() + waitMs : 0;
       let maxMicros = recomputeMax();
+      let timedOutWaiting = false;
       while (waitMs > 0 && slot.committedMicros + maxMicros > slot.allowanceMicros) {
         const settledMicros = slot.committedMicros - slot.inflightMicros;
         if (this.leaseCapped || slot.inflightCalls <= 0 || settledMicros + maxMicros > slot.allowanceMicros) break;
         if (req.signal.aborted) return problem("UPSTREAM", 499, "the client aborted while waiting for an in-flight reservation on this slot to settle");
-        if (this.stopped) return problem("E_SLOT_DENIED", 403, `slot ${slot.id} is not open`);
-        if (!this.slots.has(slot.id)) return this.refuse(ctx, "E_SLOT_DENIED", 403, `slot ${slot.id} is not open`);
+        if (this.stopped || !this.slots.has(slot.id)) return problem("E_SLOT_DENIED", 403, `slot ${slot.id} is not open`);
         const remaining = waitDeadline - Date.now();
-        if (remaining <= 0) break;
+        if (remaining <= 0) {
+          timedOutWaiting = true;
+          break;
+        }
         await this.waitForSlotChange(slot, remaining, req.signal);
         if (req.signal.aborted) return problem("UPSTREAM", 499, "the client aborted while waiting for an in-flight reservation on this slot to settle");
-        if (this.stopped) return problem("E_SLOT_DENIED", 403, `slot ${slot.id} is not open`);
-        if (!this.slots.has(slot.id)) return this.refuse(ctx, "E_SLOT_DENIED", 403, `slot ${slot.id} is not open`);
+        if (this.stopped || !this.slots.has(slot.id)) return problem("E_SLOT_DENIED", 403, `slot ${slot.id} is not open`);
+        if (this.pausedUntil[provider] > Date.now()) {
+          const pausedAfterWake = await waitForPause();
+          if (pausedAfterWake) return pausedAfterWake;
+          if (req.signal.aborted) return problem("UPSTREAM", 499, "the client aborted while waiting for an in-flight reservation on this slot to settle");
+          if (this.stopped || !this.slots.has(slot.id)) return problem("E_SLOT_DENIED", 403, `slot ${slot.id} is not open`);
+        }
         maxMicros = recomputeMax();
       }
       if (slot.committedMicros + maxMicros > slot.allowanceMicros) {
         if (o.reservationBoundRetry && slot.committedMicros - slot.inflightMicros + maxMicros <= slot.allowanceMicros) {
           meter.reservation_bound = (meter.reservation_bound ?? 0) + 1;
           return this.refuse(ctx, "E_H2H_RESERVATION_BOUND", 429, `only calls still in flight fill the slot's allowance of ${usd(slot.allowanceMicros)}: this call's worst case of ${usd(maxMicros)} fits beside the ${usd(slot.committedMicros - slot.inflightMicros)} settled, not beside the ${usd(slot.inflightMicros)} still reserved by ${slot.inflightCalls} call(s) in flight; retry once one settles`, { reservation_bound: true, inflight_micros: slot.inflightMicros, inflight_calls: slot.inflightCalls, max_micros: maxMicros }, { "retry-after": String(RESERVATION_RETRY_AFTER_S), "x-should-retry": "true" });
+        }
+        if (timedOutWaiting && !this.leaseCapped && slot.inflightCalls > 0 && slot.committedMicros - slot.inflightMicros + maxMicros <= slot.allowanceMicros) {
+          return this.refuse(ctx, "UPSTREAM", 504, `waited ${waitMs} ms for ${slot.inflightCalls} in-flight call(s) holding ${usd(slot.inflightMicros)} on this slot to settle, so this call could not reserve ${usd(maxMicros)} inside the slot's allowance of ${usd(slot.allowanceMicros)}`, { reservation_wait_timeout: true, inflight_micros: slot.inflightMicros, inflight_calls: slot.inflightCalls, max_micros: maxMicros });
         }
         const stop = o.allowanceCode === "DR_ALLOWANCE_STOP";
         meter.allowance_stops++;
@@ -1084,6 +1101,7 @@ export class MeteringProxy {
       } catch (e) {
         const reason = `the response body was lost after ${provider} answered ${res.status}, so the call keeps its charge and is not resent: ${scrubbedCause(e, ctx.secrets)}`;
         meter.upstream.failed++;
+        if (res.status === 429) this.pausedUntil[provider] = Math.max(this.pausedUntil[provider], Date.now() + retryDelayMs(res, attempt));
         await this.settle(ctx, rid, maxMicros, { kind: "unknown" }, res.status, reason);
         return problem("UPSTREAM", 502, reason);
       }
@@ -1093,6 +1111,7 @@ export class MeteringProxy {
       } catch {}
       const cost = usageCost(price, reported);
       const retryable = res.status === 429 || res.status >= 500;
+      const delay = retryable ? retryDelayMs(res, attempt) : 0;
       let outcome: CallOutcome;
       const freeFiveXx = res.status >= 500 && !cost && o.allowanceCode === "DR_ALLOWANCE_STOP";
       if (cost) outcome = { kind: "spent", spent_micros: cost.micros, usage: cost.usage };
@@ -1100,11 +1119,10 @@ export class MeteringProxy {
       else if (res.status >= 500) outcome = { kind: "spent", spent_micros: freeFiveXx ? 0 : maxMicros, usage: NO_TOKENS };
       else outcome = { kind: "unknown" };
       const reason = freeFiveXx ? NO_USAGE_5XX_REASON : res.status >= 500 && !cost ? "a 5xx without usage is charged at its reservation" : undefined;
+      if (res.status === 429) this.pausedUntil[provider] = Math.max(this.pausedUntil[provider], Date.now() + delay);
       await this.settle(ctx, rid, maxMicros, outcome, res.status, reason, res.ok ? undefined : upstreamBody(text, body, ctx.secrets), freeFiveXx ? { no_usage_5xx: true, shadow_micros: maxMicros } : undefined, openRouterBilledMicros(reported), answered(text, false));
       if (res.status === 401 || res.status === 403) return problem("E_KEY_REJECTED", 502, `${provider} answered ${res.status} to the proxy's key`);
       if (!retryable) return new Response(text, { status: res.status, headers: strip(res) });
-      const delay = retryDelayMs(res, attempt);
-      if (res.status === 429) this.pausedUntil[provider] = Math.max(this.pausedUntil[provider], Date.now() + delay);
       if (attempt >= o.retry.attempts || Date.now() - started + delay > o.retry.elapsed_ms) {
         return problem("UPSTREAM", 502, `${provider} answered ${res.status} on attempt ${attempt}, and the retry budget (${o.retry.attempts} attempts, ${o.retry.elapsed_ms} ms) is spent`);
       }

@@ -2591,12 +2591,13 @@ describe("slot-level in-flight reservation queue (reservationWaitMs)", () => {
     ac.abort();
     await expect(aborted).rejects.toThrow();
 
-    await expectProblem(await t.call(a.slot, a.token, undefined, bigBody), 402, "E_ALLOWANCE");
+    await expectProblem(await t.call(a.slot, a.token, undefined, bigBody), 504, "UPSTREAM");
     release();
     expect((await r1).status).toBe(200);
     expect((await t.call(a.slot, a.token, undefined, bigBody)).status).toBe(200);
     const meter = await t.proxy.finalize(a.meter_id);
-    expect(meter).toMatchObject({ requests: 2, refused: 1, allowance_stops: 1, undrained: 0 });
+    expect(meter).toMatchObject({ requests: 2, refused: 1, allowance_stops: 0, undrained: 0 });
+    expect(t.journal().some(l => l.kind === "refusal" && l.code === "UPSTREAM" && l.reservation_wait_timeout === true)).toBe(true);
     expect([...t.ledger.reservations.values()].every(r => r.state === "settled")).toBe(true);
 
     let releaseU = () => {};
@@ -2612,12 +2613,75 @@ describe("slot-level in-flight reservation queue (reservationWaitMs)", () => {
     const u1 = u.call(b.slot, b.token, undefined, bigBody);
     await inU;
     const u2 = u.call(b.slot, b.token, undefined, bigBody);
-    await Bun.sleep(20);
+    await Bun.sleep(20); // gstack-timing-ok: give second call time to enter the slot queue before unbind
     u.proxy.unbind(b.slot);
     await expectProblem(await u2, 403, "E_SLOT_DENIED");
     releaseU();
     expect((await u1).status).toBe(200);
-    expect(await u.proxy.finalize(b.meter_id)).toMatchObject({ requests: 1, refused: 1, allowance_stops: 0, undrained: 0 });
+    expect(await u.proxy.finalize(b.meter_id)).toMatchObject({ requests: 1, refused: 0, allowance_stops: 0, undrained: 0 });
+  });
+
+  test("CAP_STOP on another slot wakes queued waiters promptly, and 429 Retry-After pause is honored after wake", async () => {
+    const singleWorst = reservationMicros(priceRequest("anthropic", bigBody, 32_000, "/v1/messages"));
+    const allowance = Math.floor(singleWorst * 1.5);
+
+    let releaseA = () => {};
+    let arrivedA = () => {};
+    const gateA = new Promise<void>(r => (releaseA = r));
+    const inA = new Promise<void>(r => (arrivedA = r));
+    const capLedger = new FakeLedger(allowance);
+    const tc = setup(async () => {
+      arrivedA();
+      await gateA;
+      return ok({ input_tokens: 10, output_tokens: 10 });
+    }, { ledger: capLedger, reservationWaitMs: 60_000, retry: { attempts: 1, elapsed_ms: 10_000 } });
+    const s1 = tc.bind({ allowance_micros: allowance });
+    const s2 = tc.bind({ allowance_micros: allowance });
+    const c1 = tc.call(s1.slot, s1.token, undefined, bigBody);
+    await inA;
+    const c2 = tc.call(s1.slot, s1.token, undefined, bigBody);
+    await Bun.sleep(20); // gstack-timing-ok: give second call on slot 1 time to enter queue before slot 2 triggers CAP_STOP
+    const startedCap = Date.now();
+    await expectProblem(await tc.call(s2.slot, s2.token, undefined, bigBody), 402, "CAP_STOP");
+    await expectProblem(await c2, 402, "E_ALLOWANCE");
+    // gstack-timing-ok: CAP_STOP on slot 2 must wake queued waiter on slot 1 immediately instead of waiting 60s
+    expect(Date.now() - startedCap).toBeLessThan(2000);
+    releaseA();
+    expect((await c1).status).toBe(200);
+    expect(await tc.proxy.finalize(s1.meter_id)).toMatchObject({ requests: 1, refused: 1, allowance_stops: 1, undrained: 0 });
+    expect(await tc.proxy.finalize(s2.meter_id)).toMatchObject({ requests: 0, refused: 1, allowance_stops: 0, undrained: 0 });
+
+    let release429 = () => {};
+    let arrived429 = () => {};
+    const gate429 = new Promise<void>(r => (release429 = r));
+    const in429 = new Promise<void>(r => (arrived429 = r));
+    const sleeps: number[] = [];
+    let callCount = 0;
+    const t429 = setup(async () => {
+      const k = ++callCount;
+      if (k === 1) {
+        arrived429();
+        await gate429;
+        return new Response(JSON.stringify({ error: { message: "rate limited" } }), { status: 429, headers: { "retry-after": "1" } });
+      }
+      return ok({ input_tokens: 10, output_tokens: 10 });
+    }, {
+      reservationWaitMs: 60_000,
+      retry: { attempts: 1, elapsed_ms: 10_000 },
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    });
+    const p = t429.bind({ allowance_micros: allowance });
+    const p1 = t429.call(p.slot, p.token, undefined, bigBody);
+    await in429;
+    const p2 = t429.call(p.slot, p.token, undefined, bigBody);
+    await Bun.sleep(20); // gstack-timing-ok: give second call time to enter slot queue before first call settles with 429
+    release429();
+    expect((await p1).status).toBe(502);
+    expect((await p2).status).toBe(200);
+    expect(sleeps.some(ms => ms >= 500)).toBe(true);
+    expect(await t429.proxy.finalize(p.meter_id)).toMatchObject({ requests: 2, refused: 0, allowance_stops: 0, undrained: 0 });
   });
 });
 

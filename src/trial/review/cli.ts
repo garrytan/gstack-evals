@@ -118,11 +118,13 @@ export const REVIEW_UNITS_HELP = [
   "real CAP_STOP and E_CACHE_STALE stops still exit 10 and 2.",
   "--no-retain-trees skips archiving each built unit tree tarball under <state>/retained/trees (units.json records",
   "retained: null while keeping tree_sha256); intended for dev quick looks where unit trees are not retained for replay.",
+  "--queue-reservations waits up to 120 s in the proxy when in-flight reservations on a slot transiently overlap the",
+  "slot's allowance while remaining settled allowance still fits the call; off by default and recorded in run.json.",
 ].join("\n");
 
 const VALUE = new Set(["--host", "--codex-arms", "--upstream", "--suite", "--passes", "--out", "--ledger", "--record", "--item", "--spend-cap", "--lease", "--repair", "--parallel", "--timeout", "--allowance", "--severity-map", "--policy", "--date", "--plan", "--sealed-root", "--max-turns", "--session-kind", "--reader-map", "--background-wait", "--pr-context"]);
 const LIST = new Set(["--units", "--arms", "--models", "--source", "--base-branch", "--install", "--test", "--arm-models", "--system-prompt", "--told-prefix", "--render", "--arm-session-kind"]);
-const BOOL = new Set(["--resume", "--dry-run", "--cap-stops", "--no-voice", "--allow-coverage-gaps", "--no-retain-trees"]);
+const BOOL = new Set(["--resume", "--dry-run", "--cap-stops", "--no-voice", "--allow-coverage-gaps", "--no-retain-trees", "--queue-reservations"]);
 
 class Usage extends Error {}
 
@@ -333,6 +335,7 @@ async function reviewUnits(argv: string[], io: Io, env: Env): Promise<number> {
   const noVoice = flags.has("--no-voice");
   const allowCoverageGaps = flags.has("--allow-coverage-gaps");
   const noRetainTrees = flags.has("--no-retain-trees");
+  const queueReservations = flags.has("--queue-reservations");
   if (allowCoverageGaps && lens) throw new Usage("--allow-coverage-gaps runs on code units, not with --plan");
   const prDir = one("--pr-context");
   if (prDir !== null && lens) throw new Usage("--pr-context runs on code units, not with --plan");
@@ -467,6 +470,11 @@ async function reviewUnits(argv: string[], io: Io, env: Env): Promise<number> {
     io.err("E_CACHE_STALE review-units: run " + prior.run_id + " ran with voice " + (priorVoice ? "on" : "off") + ", and this resume gives " + (noVoice ? "off (--no-voice)" : "on") + "\n  fix: resume with the run's own --no-voice setting, or start a new run in a new --out");
     return 2;
   }
+  const priorQueue = (prior as { queue_reservations?: boolean } | null)?.queue_reservations ?? false;
+  if (prior && priorQueue !== queueReservations) {
+    io.err("E_CACHE_STALE review-units: run " + prior.run_id + " ran with reservation queue " + (priorQueue ? "on (--queue-reservations)" : "off") + ", and this resume gives " + (queueReservations ? "on (--queue-reservations)" : "off") + "\n  fix: resume with the run's own --queue-reservations setting, or start a new run in a new --out");
+    return 2;
+  }
   const perSession = (m: string) => allowance ?? allowanceMicros({ policy: policy as LoadedPolicy }, m, SESSION_ALLOWANCE) ?? 0;
   const sessions = units.length * passes * arms.reduce((s, a) => s + modelsOf(a.name).length, 0);
   if (dry) {
@@ -488,6 +496,7 @@ async function reviewUnits(argv: string[], io: Io, env: Env): Promise<number> {
     if (noVoice) io.out("voice: off (--no-voice); Claude Code arms run without a Codex second-model voice");
     if (allowCoverageGaps) io.out("coverage gaps: kept in arm.json without stopping the run (--allow-coverage-gaps)");
     if (noRetainTrees) io.out("unit trees: not retained under <state>/retained/trees (--no-retain-trees)");
+    if (queueReservations) io.out("reservation queue: on (--queue-reservations); concurrent calls wait up to " + (DEFAULT_RESERVATION_WAIT_MS / 1000) + " s for an in-flight reservation on their slot to settle");
     if (prDir !== null) io.out("pr context " + resolve(prDir) + ": each unit's pr.md after the told prompt's first paragraph; told pr template sha256 " + TOLD_PR_SHA256);
     if (mapPin) io.out("reader map " + mapPin.file + " (sha256 " + mapPin.sha256 + ", gstack " + mapPin.gstack.repo + "@" + mapPin.gstack.sha + ")");
     io.out("worst case at the allowance: " + usd(arms.reduce((s, a) => s + modelsOf(a.name).reduce((t, m) => t + perSession(m) * units.length * passes, 0), 0)) + "; spend cap " + (cap === null ? "none" : usd(cap)));
@@ -547,13 +556,13 @@ async function reviewUnits(argv: string[], io: Io, env: Env): Promise<number> {
   mkdirSync(dirname(tasks), { recursive: true });
   writeFileSync(tasks, "[]\n");
   const runId = held?.run_id ?? prior?.run_id ?? newRunId("review-units");
-  writeFileSync(runFile, JSON.stringify({ run_id: runId, ...(host === "codex" ? { host, codex_arms_sha256: codexArms!.sha256, ...(upstream !== null ? { upstream: "keyless" } : {}) } : {}), ...(noVoice ? { voice: false } : {}), max_turns: maxTurns, session_kind: sessionKind, ...(armKinds.size ? { arm_session_kinds: Object.fromEntries([...armKinds].sort()) } : {}), background_wait_s: backgroundWaitS, ...(allowanceUsd !== null ? { allowance_usd: allowanceUsd } : {}), ...(mapPin ? { reader_map: { sha256: mapPin.sha256, gstack: mapPin.gstack } } : {}) }, null, 2) + "\n");
+  writeFileSync(runFile, JSON.stringify({ run_id: runId, ...(host === "codex" ? { host, codex_arms_sha256: codexArms!.sha256, ...(upstream !== null ? { upstream: "keyless" } : {}) } : {}), ...(noVoice ? { voice: false } : {}), ...(queueReservations ? { queue_reservations: true } : {}), max_turns: maxTurns, session_kind: sessionKind, ...(armKinds.size ? { arm_session_kinds: Object.fromEntries([...armKinds].sort()) } : {}), background_wait_s: backgroundWaitS, ...(allowanceUsd !== null ? { allowance_usd: allowanceUsd } : {}), ...(mapPin ? { reader_map: { sha256: mapPin.sha256, gstack: mapPin.gstack } } : {}) }, null, 2) + "\n");
   const served = specs.map((a): ArmSpec => (a.kind === "stack" && renders.has(a.name) ? { ...a, render: renders.get(a.name) as "interactive" | "unattended" } : a));
   const resolved: ResolvedArms = { arms: [...served.filter((a) => a.kind !== "placebo"), ...served.filter((a) => a.kind === "placebo")], base: null, skill: null, notes: [] };
   const call = { host, arms: resolved, tasks, out: { path: out, rule: "--out" }, ledger: ledgerPath(one("--ledger") ?? undefined, env), record: recordPath(one("--record") ?? undefined, env), item, runId, models, policy: policy as LoadedPolicy };
   const codexConfig = codexArms ? Object.fromEntries(Object.entries(codexArms.arms).filter(([, a]) => Object.keys(a.gstack_config).length).map(([name, a]) => [name, a.gstack_config])) : {};
   const gstackConfig = { ...(ceo && specs.some((a) => a.name === ENFORCED_ARM) ? { [ENFORCED_ARM]: GATE_CONFIG } : {}), ...codexConfig };
-  const build = () => dockerRig(call, { env: upstream !== null ? { ...env, ANTHROPIC_API_KEY: "stub-not-a-key", OPENAI_API_KEY: "stub-not-a-key", OPENROUTER_API_KEY: "stub-not-a-key" } : env, skill: null, skills, nonce: randomBytes(6).toString("hex"), cap, ...(held ? { lease: held.lease_id } : {}), ...(lens || host === "codex" || noVoice ? { voice: false } : {}), sources: [...sources.values()].map((p) => resolve(p)), ...(Object.keys(gstackConfig).length ? { gstackConfig } : {}), ...(upstream !== null ? { upstream } : {}), ...(host === "codex" ? { requestFields: ["reasoning"] } : {}), reservationWaitMs: DEFAULT_RESERVATION_WAIT_MS });
+  const build = () => dockerRig(call, { env: upstream !== null ? { ...env, ANTHROPIC_API_KEY: "stub-not-a-key", OPENAI_API_KEY: "stub-not-a-key", OPENROUTER_API_KEY: "stub-not-a-key" } : env, skill: null, skills, nonce: randomBytes(6).toString("hex"), cap, ...(held ? { lease: held.lease_id } : {}), ...(lens || host === "codex" || noVoice ? { voice: false } : {}), sources: [...sources.values()].map((p) => resolve(p)), ...(Object.keys(gstackConfig).length ? { gstackConfig } : {}), ...(upstream !== null ? { upstream } : {}), ...(host === "codex" ? { requestFields: ["reasoning"] } : {}), ...(queueReservations ? { reservationWaitMs: DEFAULT_RESERVATION_WAIT_MS } : {}) });
   const guarded = held ? await guardedRig(build) : null;
   if (guarded?.terminated) {
     await guarded.terminated;
