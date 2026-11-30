@@ -22,9 +22,11 @@ import { admitTier1, planTier1, runTier1 } from "./tier1.ts";
 export const HELP = `Usage: gstack-evals smoke [--tier 0] [--lanes <a,b> | --changed [--base <ref>]] [--loops <compare root>]
        gstack-evals smoke --tier 1 --loop <loop dir> [--run] [--ledger <path>] [--record <path>]
 
-Tier 0 (keyless, the default): each non-frozen lane's arms and judge, and each open workbench loop's arms, on 3 fixed
-units against a fake upstream. Per arm and unit it checks that the arm starts, the part under test reaches it, the
-grader reads a well-formed reply and rejects a malformed one, and the judge path returns a well-formed label.
+Tier 0 (keyless, the default): each non-frozen lane's arms and judge on 3 fixed units, and each open workbench loop's
+arms on the first 3 tasks of its dev slice (both, for a 2-task slice), against a fake upstream. Per arm and unit it
+checks that the arm starts, the part under test reaches it, the grader reads a well-formed reply and rejects a
+malformed one, and the judge path returns a well-formed label. A loop's command grader must match its sha256 pin
+before it runs, as compare try requires.
   --lanes <a,b>     only these lanes; a frozen lane (scripts/frozen-lanes.txt) is skipped and says so
   --changed         only the non-frozen lanes this branch touches against --base (default origin/main), or every one
                     when src/smoke/, tests/smoke/, the frozen list or the shared code the targets use changed
@@ -36,7 +38,15 @@ and leased at its session allowance on the loop's own item, admitted only when t
 worst case. A standalone --run's spend shows in the ledger item only, not in the loop's attempt log. Without --run it prints the plan and
 the admission and spends nothing. With --run it spends: each host's sessions run on their own lease and the first
 failure stops the smoke with nothing else spent. compare try runs the same smoke as its own first step, so --run is
-for checking a loop's harness before its first try.
+for checking a loop's harness before its first try. An L1 loop's --run refuses to start while 127.0.0.1:9911 (or
+LEDGER_PORT) is already taken.
+
+Known limits:
+  1. Tier 1 sizes an L1 loop's lease from its sessions at the allowance only. It leaves out the VM's compute hours,
+     which compare try adds to each lease, so launch.sh's VM reserve may not fit the lease and stops at a cap before
+     any session runs. Until that is fixed, check an L1 loop's harness with compare try's own smoke step.
+  2. Tier 0's tbv target builds the report turn from its frozen lens line and request text; it does not call
+     lanes/tbv/request.ts buildRequest or validateRequest, so a change there is caught by tbv's own tests, not here.
 
 Exit 0 every check passed, 2 a check failed or the smoke was refused, 10 a cap stop.`;
 
@@ -186,6 +196,11 @@ async function tier1(flags: Map<string, string>, io: Io, env: Record<string, str
   const problem = runner.preflight?.();
   if (problem) {
     io.err("E_TRY_PIN " + problem);
+    return 2;
+  }
+  const taken = runner.busy?.();
+  if (taken) {
+    io.err("E_LEDGER_PORT_BUSY " + taken);
     return 2;
   }
   const ledger = ledgerPath(flags.get("--ledger"), env);

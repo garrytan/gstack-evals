@@ -178,7 +178,7 @@ describe("the L1 runner", () => {
       if (argv.some((a) => a.endsWith("table.ts"))) writeFileSync(argv.at(-1)!, ["after-t", "before-t", "none"].map((arm, i) => JSON.stringify({ model: "claude-opus-5-5", arm, task: "t1", outcome: i === 2 ? "contaminated" : "graded", pass: i === 0, load_investigate: i < 2, complete: i === 0 })).join("\n") + "\n");
       return 0;
     };
-    const r = l1Runner(c as never, { root, exec, env: { UBI_OWNER: "GEVA-613" } });
+    const r = l1Runner(c as never, { portTaken: () => false, root, exec, env: { UBI_OWNER: "GEVA-613" } });
     const sessions = await r.run(request(dir, c));
     expect(seen.map((s) => s.argv[1])).toEqual(["prepare.ts", join(root, "quick/laneb/runner/launch.sh"), join(root, "quick/laneb/l1/table.ts")]);
     expect(seen[1]!.argv.slice(2)).toEqual([join(dir, "run"), "review-r1-", "24"]);
@@ -191,7 +191,7 @@ describe("the L1 runner", () => {
 
   test("a failed L1 step stops the run and names its log", async () => {
     const c = { ...loopConfig(), runner: { kind: "l1", task_set: "x", timeout_s: 3600, evals_sha: SHA(2), prepare_argv: ["false"], table_config: "l1/table.json", arm_map: { candidate: "a", best: "b", none: "none" }, vm_usd_per_hour: 0.5, vm_reserve_hours: 2 } } as LoopConfig;
-    await expect(l1Runner(c as never, { root: l1Root(), exec: async () => 3 }).run(request(scratch(), c))).rejects.toThrow(/L1 step 1 .* exited 3/);
+    await expect(l1Runner(c as never, { portTaken: () => false, root: l1Root(), exec: async () => 3 }).run(request(scratch(), c))).rejects.toThrow(/L1 step 1 .* exited 3/);
   });
 });
 
@@ -343,12 +343,12 @@ describe("hardening before try 0 (GST-4282)", () => {
     const c = { ...loopConfig(), runner, try_hours: 6 } as LoopConfig;
     const root = l1Root();
     const envs: Record<string, string | undefined>[] = [];
-    const r = l1Runner(c as never, { root, exec: async (argv, o) => (envs.push(o.env), argv.some((a) => a.endsWith("launch.sh")) ? 9 : 0), env: { VM_USD_PER_HOUR: "", VM_RESERVE_HOURS: "99" } });
+    const r = l1Runner(c as never, { portTaken: () => false, root, exec: async (argv, o) => (envs.push(o.env), argv.some((a) => a.endsWith("launch.sh")) ? 9 : 0), env: { VM_USD_PER_HOUR: "", VM_RESERVE_HOURS: "99" } });
     expect(r.overhead_micros).toBe(4_000_000);
     await expect(r.run(request(scratch(), c))).rejects.toThrow(RunnerCapStop);
     expect(envs.map((e) => [e.VM_USD_PER_HOUR, e.VM_RESERVE_HOURS, e.VM_EXTEND_LEAD_SEC])).toEqual([["0.5", "2", "1800"], ["0.5", "2", "1800"]]);
     const dir = scratch();
-    const stopped = l1Runner(c as never, { root, exec: async (argv) => {
+    const stopped = l1Runner(c as never, { portTaken: () => false, root, exec: async (argv) => {
       if (argv.some((a) => a.endsWith("launch.sh"))) {
         mkdirSync(join(dir, "run"), { recursive: true });
         writeFileSync(join(dir, "run", "vm-cap-stop"), "the ledger refused VM block 2\n");
@@ -357,7 +357,7 @@ describe("hardening before try 0 (GST-4282)", () => {
     } });
     await expect(stopped.run(request(dir, c))).rejects.toThrow(/launch.sh stopped at the lease's cap \(the ledger refused VM block 2\)/);
     const dir2 = scratch();
-    const outage = l1Runner(c as never, { root, exec: async (argv) => {
+    const outage = l1Runner(c as never, { portTaken: () => false, root, exec: async (argv) => {
       if (!argv.some((a) => a.endsWith("launch.sh"))) return 0;
       mkdirSync(join(dir2, "run"), { recursive: true });
       writeFileSync(join(dir2, "run", "vm-cap-stop"), "the ledger service gave no answer (HTTP 000) before VM block 1 ran out\n");
@@ -367,7 +367,7 @@ describe("hardening before try 0 (GST-4282)", () => {
     expect(failed).toBeInstanceOf(Error);
     expect(failed).not.toBeInstanceOf(RunnerCapStop);
     const dir3 = scratch();
-    const proxy = l1Runner(c as never, { root, exec: async (argv) => {
+    const proxy = l1Runner(c as never, { portTaken: () => false, root, exec: async (argv) => {
       if (!argv.some((a) => a.endsWith("launch.sh"))) return 0;
       mkdirSync(join(dir3, "run", "pulled", "out"), { recursive: true });
       writeFileSync(join(dir3, "run", "pulled", "out", "cap-stop.json"), JSON.stringify({ cap_stop: true }) + "\n");
@@ -389,14 +389,14 @@ describe("hardening before try 0 (GST-4282)", () => {
       }
       return 0;
     };
-    await l1Runner(c as never, { root, exec, checkout: good }).run(request(dir, c));
+    await l1Runner(c as never, { portTaken: () => false, root, exec, checkout: good }).run(request(dir, c));
     expect(table[2]).toBe(join(dir, "table-config.json"));
     expect(JSON.parse(readFileSync(table[2]!, "utf8"))).toMatchObject({ jobs: [{ dir: join(dir, "run", "pulled/jobs") }], sessions: [join(dir, "run", "pulled/out/proxy-sessions.jsonl")] });
-    expect(l1Runner(c as never, { root, checkout: good }).preflight!()).toBeNull();
+    expect(l1Runner(c as never, { portTaken: () => false, root, checkout: good }).preflight!()).toBeNull();
     for (const template of [{ jobs: [{ dir: "/earlier/run/pulled/jobs" }], sessions: ["{run}/s.jsonl"] }, { jobs: [{ dir: "{run}/../other/jobs" }], sessions: ["{run}/s.jsonl"] }, { jobs: [{ dir: "{run}/jobs" }], sessions: [] }]) {
       const bad = l1Root(template);
-      expect(l1Runner(c as never, { root: bad, checkout: good }).preflight!()).toMatch(/table_config .* (names 1 path|needs jobs and sessions)/);
-      await expect(l1Runner(c as never, { root: bad, exec }).run(request(scratch(), c))).rejects.toThrow(/table_config/);
+      expect(l1Runner(c as never, { portTaken: () => false, root: bad, checkout: good }).preflight!()).toMatch(/table_config .* (names 1 path|needs jobs and sessions)/);
+      await expect(l1Runner(c as never, { portTaken: () => false, root: bad, exec }).run(request(scratch(), c))).rejects.toThrow(/table_config/);
     }
     expect(tableTemplateProblem(root, "../escape.json")).toMatch(/is not a path inside the checkout/);
   });
@@ -511,12 +511,12 @@ describe("final hardening before try 0 (GST-4300)", () => {
     const root = l1Root();
     for (const [file, body] of [["proxy-status-end.json", JSON.stringify({ cap_stop: "ledger refused a reserve for t1" })], ["proxy-status-end.json", "{"], ["cap-stop.json", JSON.stringify({ cap_stop: "ledger refused" })]] as const) {
       const dir = scratch();
-      const r = l1Runner(c as never, { root, exec: fakeLaunch(() => (pulled(dir, file, body), 0)) });
+      const r = l1Runner(c as never, { portTaken: () => false, root, exec: fakeLaunch(() => (pulled(dir, file, body), 0)) });
       await expect(r.run(request(dir, c))).rejects.toBeInstanceOf(RunnerCapStop);
     }
     const dir = scratch();
     pulled(dir, "proxy-status-end.json", JSON.stringify({ cap_stop: null, sessions: 3 }));
-    const clean = l1Runner(c as never, { root, exec: fakeLaunch(() => 0) });
+    const clean = l1Runner(c as never, { portTaken: () => false, root, exec: fakeLaunch(() => 0) });
     const err = await clean.run(request(dir, c)).catch((e) => e);
     expect(err).not.toBeInstanceOf(RunnerCapStop);
     expect(String(err)).toMatch(/sessions.jsonl/);
@@ -527,18 +527,18 @@ describe("final hardening before try 0 (GST-4300)", () => {
     const root = l1Root();
     for (const code of [7, DEADLINE_EXIT, 0]) {
       const dir = scratch();
-      const r = l1Runner(c as never, { root, exec: fakeLaunch((o) => (writeFileSync(o.log, "vm: lw-test-1\n"), reserve(o.env.LEDGER!, "review-r1-vm"), reserve(o.env.LEDGER!, "review-r1-vm-2"), code)) });
+      const r = l1Runner(c as never, { portTaken: () => false, root, exec: fakeLaunch((o) => (writeFileSync(o.log, "vm: lw-test-1\n"), reserve(o.env.LEDGER!, "review-r1-vm"), reserve(o.env.LEDGER!, "review-r1-vm-2"), code)) });
       const err = await r.run(request(dir, c)).catch((e) => e);
       expect(err).toBeInstanceOf(UnsettledRun);
       expect((err as UnsettledRun).capStop).toBe(false);
       expect((err as Error).message).toMatch(/VM block\(s\) review-r1-vm, review-r1-vm-2 still open.*VM lw-test-1 may still be up/);
     }
     const capped = scratch();
-    const both = l1Runner(c as never, { root, exec: fakeLaunch((o) => (reserve(o.env.LEDGER!, "review-r1-vm"), pulled(capped, "cap-stop.json", JSON.stringify({ cap_stop: "x" })), 7)) });
+    const both = l1Runner(c as never, { portTaken: () => false, root, exec: fakeLaunch((o) => (reserve(o.env.LEDGER!, "review-r1-vm"), pulled(capped, "cap-stop.json", JSON.stringify({ cap_stop: "x" })), 7)) });
     const err = await both.run(request(capped, c)).catch((e) => e);
     expect(err).toBeInstanceOf(UnsettledRun);
     expect((err as UnsettledRun).capStop).toBe(true);
-    const down = l1Runner(c as never, { root, exec: fakeLaunch((o) => (reserve(o.env.LEDGER!, "review-r1-vm", true), reserve(o.env.LEDGER!, "review-r1-t1", false), 7)) });
+    const down = l1Runner(c as never, { portTaken: () => false, root, exec: fakeLaunch((o) => (reserve(o.env.LEDGER!, "review-r1-vm", true), reserve(o.env.LEDGER!, "review-r1-t1", false), 7)) });
     const failed = await down.run(request(scratch(), c)).catch((e) => e);
     expect(failed).not.toBeInstanceOf(UnsettledRun);
     expect(String(failed)).toMatch(/L1 step 2 .* exited 7/);

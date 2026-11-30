@@ -566,6 +566,9 @@ Each entry gives the meaning, the fix, and these facts:
 | [E_TRY_SMOKE](#e_try_smoke) | 2 | U20 |
 | [E_TRY_INCOMPLETE](#e_try_incomplete) | 2 | U20 |
 | [E_TRY_PIN](#e_try_pin) | 2 | U20 |
+| [E_LEDGER_PORT_BUSY](#e_ledger_port_busy) | 2 | U20 |
+| [E_LOOP_CAPPED](#e_loop_capped) | 2 | U20 |
+| [E_BLIND_LABELS](#e_blind_labels) | 2 | U20 |
 | [E_LOG_CHAIN](#e_log_chain) | 2 | U20 |
 | [E_LOOP_LOCKED](#e_loop_locked) | 2 | U20 |
 | [E_ARCHIVE_PUT](#e_archive_put) | 2 | U20 |
@@ -4561,6 +4564,30 @@ Fix: Check out the loop's evals_sha with no tracked changes, and restore the gra
 
 Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
 
+### E_LEDGER_PORT_BUSY
+
+An L1 launch was refused because its ledger port (127.0.0.1:9911, or LEDGER_PORT) already accepts connections, could not be probed, or is not a TCP port. launch.sh's own ledger service could not bind a taken port, so the VM's tunnel would meter against whatever holds it, such as a stale ledger service left by a killed launch.sh. Before a try this records nothing.
+
+Fix: Find and stop the process on the port (a leftover ledger.ts serve), or set LEDGER_PORT to a free, valid port, then run the try or smoke again.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_LOOP_CAPPED
+
+compare try refused a new try because the loop's attempt log holds a try that stopped at a cap (an incomplete row with code CAP_STOP) and no override row since. A cap stop is an incomplete run, never retried to change a verdict.
+
+Fix: Take the capped try to the Captain. If the owner wants another try, pass --override with their exact words, --by and --source; otherwise open a new loop on a new line item.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_BLIND_LABELS
+
+mintLabel gave up: every label it drew was already taken, so the label space is full, or the random source gave no usable byte. It stops after a fixed number of draws instead of spinning.
+
+Fix: Use a longer label (length) or fewer items per blind set, and pass a real random source.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
 ### E_LOG_CHAIN
 
 A loop's attempt log failed its hash chain: a row was edited, dropped or reordered after it was written, a row has no matching copy in the loop's archive, or the file ends in a cut row. compare reads nothing past it.
@@ -4651,7 +4678,7 @@ Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable
 
 ### E_SMOKE_TARGET
 
-gstack-evals smoke could not check a lane or loop: a non-frozen lane has no smoke target in src/smoke/lanes.ts, its target did not load, or a target does not have exactly 3 fixed units, distinct arms and a judge or a reason it has none.
+gstack-evals smoke could not check a lane or loop: a non-frozen lane has no smoke target in src/smoke/lanes.ts, its target did not load, or a target does not have its units (exactly 3 for a lane, the first 1 to 3 dev tasks for a loop), distinct arms and a judge or a reason it has none.
 
 Fix: Add or fix the lane's target in src/smoke/lanes.ts, or freeze a finished lane in scripts/frozen-lanes.txt. For a loop, fix loop.json so its runner and dev slice load.
 

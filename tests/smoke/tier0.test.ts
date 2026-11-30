@@ -3,14 +3,15 @@
 // code, and an open workbench loop's arms are checked through its runner.
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { REPO_ROOT } from "../../src/cli.ts";
 import { recordApproval } from "../../src/runner/ledger/ledger.ts";
 import { LANE_TARGETS } from "../../src/smoke/lanes.ts";
 import { loopTarget, openLoops } from "../../src/smoke/loops.ts";
-import { activeLanes, frozenLanes, lanesForChanges } from "../../src/smoke/select.ts";
+import { activeLanes, changedFiles, frozenLanes, lanesForChanges } from "../../src/smoke/select.ts";
 import { smokeCli } from "../../src/smoke/cli.ts";
 import { runTier0, type SmokeTarget } from "../../src/smoke/target.ts";
 import { closeLoop, openLoop, type LoopDeps } from "../../src/workbench/ops.ts";
@@ -143,6 +144,22 @@ describe("lane selection", () => {
     expect(c.out.some((l) => l.includes("done") || l.includes("quiet"))).toBe(false);
     expect(c.err[0]).toStartWith("E_SMOKE_TARGET fresh target: lane fresh is not frozen and has no smoke target");
   });
+
+  test("--changed reads file names NUL-separated, so a quoted or non-ASCII name still picks its lane", () => {
+    const root = tmp("smoke-repo-");
+    const git = (...a: string[]) => expect(spawnSync("git", ["-C", root, "-c", "user.name=t", "-c", "user.email=t@example.com", ...a], { encoding: "utf8" }).status).toBe(0);
+    mkdirSync(join(root, "lanes", "fresh"), { recursive: true });
+    writeFileSync(join(root, "lanes", "fresh", "a.ts"), "1\n");
+    git("init", "-q", "-b", "main");
+    git("add", "-A");
+    git("commit", "-q", "-m", "base");
+    const names = ["lanes/fresh/say \"hi\".ts", "lanes/fresh/caf\u00e9.ts", "lanes/fresh/tab\there.ts"];
+    for (const n of names) writeFileSync(join(root, n), "2\n");
+    git("add", "-A");
+    git("commit", "-q", "-m", "change");
+    expect(changedFiles(root, "HEAD~1").sort()).toEqual([...names].sort());
+    expect(lanesForChanges(changedFiles(root, "HEAD~1"), ["fresh"]).map((x) => x.lane)).toEqual(["fresh"]);
+  });
 });
 
 describe("workbench loops", () => {
@@ -166,6 +183,42 @@ describe("workbench loops", () => {
     expect(r.lines.find((l) => l.check === "start" && l.arm === "candidate")?.detail).toContain("review-units");
     expect(closeLoop(dir, "done", deps)).toBe(0);
     expect(openLoops(join(root, "loops"))).toEqual([]);
+  });
+
+  test("a loop whose dev slice holds 2 tasks passes on both, while a lane still needs exactly 3 units", async () => {
+    const root = tmp("smoke-loop-");
+    const dev = loopConfig().dev_slice;
+    const { dir } = loopAt(root, { dev_slice: { tasks: dev.tasks.slice(0, 2), task_digests: dev.task_digests.slice(0, 2) }, decision: { min_effect: 0.5, sd_conservative: 0.1, keep: "per-model" } });
+    const r = await runTier0([loopTarget(dir, REPO_ROOT, tmp("smoke-scratch-"))]);
+    expect(r.lines.filter((l) => !l.ok)).toEqual([]);
+    expect(new Set(r.lines.map((l) => l.unit))).toEqual(new Set(["t1", "t2"]));
+  });
+
+  test("a command grader is checked against its sha256 pin before it runs, and its score must match the session's model, arm, task and trial", async () => {
+    const work = tmp("smoke-grader-");
+    const marker = join(work, "ran");
+    const grader = (name: string, model: string) => {
+      const path = join(work, name);
+      writeFileSync(path, `import { readFileSync, writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(marker)}, "1");
+const s = JSON.parse(readFileSync(process.argv[2]!, "utf8").split("\\n")[0]!);
+writeFileSync(process.argv[3]!, JSON.stringify({ model: ${model}, arm: s.arm, task: s.task, trial: s.trial, value: 1 }) + "\\n");
+`);
+      return { path, sha256: createHash("sha256").update(readFileSync(path)).digest("hex") };
+    };
+    const good = grader("good.ts", "s.model");
+    const loop = (argv: string[], sha256: string) => loopAt(tmp("smoke-loop-"), { grader: { kind: "command", id: "scorer", argv, sha256 } }).dir;
+    const ok = await runTier0([loopTarget(loop(["bun", good.path], good.sha256), REPO_ROOT, tmp("smoke-scratch-"))]);
+    expect(ok.lines.filter((l) => !l.ok)).toEqual([]);
+    rmSync(marker);
+    const unpinned = await runTier0([loopTarget(loop(["bun", good.path], "0".repeat(64)), REPO_ROOT, tmp("smoke-scratch-"))]);
+    expect(codes(unpinned.lines)).toEqual(["E_SMOKE_GRADER"]);
+    expect(unpinned.lines.find((l) => !l.ok)?.detail).toContain("hashes to its pinned sha256");
+    expect(existsSync(marker)).toBe(false);
+    const other = grader("other.ts", JSON.stringify("another-model"));
+    const mismatched = await runTier0([loopTarget(loop(["bun", other.path], other.sha256), REPO_ROOT, tmp("smoke-scratch-"))]);
+    expect(codes(mismatched.lines)).toEqual(["E_SMOKE_GRADER"]);
+    expect(mismatched.lines.find((l) => !l.ok)?.detail).toContain("0 for the session's model, arm, task and trial");
   });
 
   test("a loop whose exposure detector cannot fire on a session holding its own patterns fails with E_SMOKE_EXPOSURE", async () => {

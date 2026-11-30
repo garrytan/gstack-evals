@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
 // Tier 0 of gstack-evals smoke (workbench plan v2, section 3.4; GST-3227): keyless checks on 3 fixed units for every
-// non-frozen lane and every open workbench loop, against the fake upstream in upstream.ts. Four checks per arm and unit:
+// non-frozen lane, and on the first 3 dev tasks (or all of them, when the slice holds 2) of every open workbench loop, against the fake upstream in upstream.ts. Four checks per arm and unit:
 // - start: the arm's first request, built by the lane's own code, reaches the fake upstream and its answer comes back
 //   through the judge adapter's reader; an arm with no model call (a workbench loop's runner, or an arm that runs no
 //   session by design) starts when its own code builds its command or spec;
@@ -117,7 +117,9 @@ function readsBoth(r: Reader, good: string, unit: SmokeUnit): { ok: boolean; det
 }
 
 function targetProblem(t: SmokeTarget): string | null {
-  if (t.units.length !== UNITS_PER_TARGET || new Set(t.units.map((u) => u.id)).size !== UNITS_PER_TARGET) return "needs exactly " + UNITS_PER_TARGET + " fixed units with distinct ids, not " + t.units.length;
+  const distinct = new Set(t.units.map((u) => u.id)).size === t.units.length;
+  if (t.kind === "lane" && (t.units.length !== UNITS_PER_TARGET || !distinct)) return "needs exactly " + UNITS_PER_TARGET + " fixed units with distinct ids, not " + t.units.length;
+  if (t.kind === "loop" && (!t.units.length || t.units.length > UNITS_PER_TARGET || !distinct)) return "needs 1 to " + UNITS_PER_TARGET + " dev tasks with distinct ids, not " + t.units.length;
   if (!t.arms.length || new Set(t.arms).size !== t.arms.length) return "needs one or more distinct arms";
   if (!t.judge && !t.noJudge) return "has no judge and does not say why";
   if (t.grader === "judge" && !t.judge) return "names its judge as its grader but has no judge";

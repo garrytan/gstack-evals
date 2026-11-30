@@ -31,11 +31,11 @@ export const activeLanes = (root: string): string[] => {
   return laneFolders(root).filter((l) => !frozen.has(l));
 };
 
-/** Files changed between the merge base of base and HEAD, and HEAD. Throws when git cannot say. */
+/** Files changed between the merge base of base and HEAD, and HEAD, read NUL-separated so git never quotes a name. Throws when git cannot say. */
 export function changedFiles(root: string, base: string): string[] {
-  const r = spawnSync("git", ["-C", root, "diff", "--name-only", base + "...HEAD"], { encoding: "utf8" });
+  const r = spawnSync("git", ["-C", root, "diff", "--name-only", "-z", base + "...HEAD"], { encoding: "utf8" });
   if (r.status !== 0) throw new Error("git diff --name-only " + base + "...HEAD failed: " + (r.stderr || "").trim().split("\n")[0]);
-  return r.stdout.split("\n").map((l) => l.trim()).filter(Boolean);
+  return r.stdout.split("\0").filter(Boolean);
 }
 
 /** The non-frozen lanes the changed files select, with the reason for each. */

@@ -88,4 +88,12 @@ describe("the re-score decision on a synthetic judge directory", () => {
     writeFileSync(join(dir, "journal.ndjson"), readFileSync(join(dir, "journal.ndjson"), "utf8").replace('"spent_micros":2000', '"spent_micros":2001'));
     expect(await run(target, dir, sessions)).toBe(1);
   });
+  test("a send digest repeated in calls.jsonl fails the proof", async () => {
+    const { dir, sessions } = await fixture();
+    const target = { id: "synthetic", cso_plan: "longlist", expect: { rows: 1, requests: 2 } };
+    expect(await run(target, dir, sessions)).toBe(0);
+    const calls = join(dir, "calls.jsonl"), lines = readFileSync(calls, "utf8").split("\n").filter(Boolean);
+    writeFileSync(calls, [...lines, lines[0]!].join("\n") + "\n");
+    expect(await run(target, dir, sessions)).toBe(1);
+  });
 });

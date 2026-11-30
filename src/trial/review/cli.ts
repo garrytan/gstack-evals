@@ -577,7 +577,7 @@ export async function guardedRig(build: () => HostRig, exit: (code: number) => v
     throw e;
   }
   if (signalled) void terminate();
-  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setImmediate(resolve));
   return { rig: stoppable.rig, release: () => process.off("SIGTERM", onTerm), terminated };
 }
 

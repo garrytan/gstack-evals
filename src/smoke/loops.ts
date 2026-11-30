@@ -1,14 +1,16 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
 // Tier 0 targets for open workbench loops (workbench plan v2, section 3.4). A loop's arms run through its runner
 // (review units or the L1 launcher), so Tier 0 checks what can be checked without a model or a VM, on the first 3 tasks of
-// its dev slice:
+// its dev slice (both, when it holds only 2):
 // - start: the runner builds each arm's command line for the unit (the same plan compare try --dry-run prints);
 // - exposure: each gstack arm's command names the skill at its sha (review units) or the arm the L1 launcher runs, the none
 //   arm names no gstack sha, and the loop's exposure detector (src/workbench/arms.ts exposed) fires on a sample that holds
 //   its patterns, one per line in either order, and stays quiet on an empty session; the samples come from the fake host's
 //   pattern sampler (src/adapters/_fake/host.ts sampleMatch);
-// - grader: a native grader reads the harness's own outcome and rejects a session with no outcome; a command grader runs
-//   its pinned command on a one-session file and must score it, and must score nothing from a malformed file;
+// - grader: a native grader reads the harness's own outcome and rejects a session with no outcome; a command grader is
+//   checked against its sha256 pin first, as compare try checks it, and only then runs its command on a one-session file,
+//   where it must write exactly one score, for that session's model, arm, task and trial, and score nothing from a
+//   malformed file;
 // - judge: a loop's grader is deterministic, so its judge line names the grader.
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -16,7 +18,7 @@ import { join } from "node:path";
 import { sampleMatch } from "../adapters/_fake/host.ts";
 import type { ReasonCode } from "../errors/codes.ts";
 import type { SpendLease } from "../runner/spend.ts";
-import { exposed, l1Runner, reviewUnitsRunner, type ArmRunner, type ArmSession } from "../workbench/arms.ts";
+import { exposed, graderPinProblem, l1Runner, reviewUnitsRunner, type ArmRunner, type ArmSession } from "../workbench/arms.ts";
 import { LogError, readLog, type LogRow } from "../workbench/log.ts";
 import { checkLoop, type ArmRole, type Frozen, type LoopConfig } from "../workbench/loop.ts";
 import { loopPaths } from "../workbench/ops.ts";
@@ -67,7 +69,8 @@ export function loopRunner(c: LoopConfig, root: string): ArmRunner {
   return c.runner.kind === "review-units" ? reviewUnitsRunner(c as LoopConfig & { runner: typeof c.runner & { kind: "review-units" } }, { root }) : l1Runner(c as LoopConfig & { runner: typeof c.runner & { kind: "l1" } }, { root });
 }
 
-const session = (u: SmokeUnit, arm: string, over: Partial<ArmSession>): ArmSession => ({ model: "smoke", arm: arm as ArmRole, task: u.id, trial: 1, value: 1, failure: null, opened: true, procedure: true, transcript: null, files: [], ...over });
+const SMOKE_MODEL = "smoke";
+const session = (u: SmokeUnit, arm: string, over: Partial<ArmSession>): ArmSession => ({ model: SMOKE_MODEL, arm: arm as ArmRole, task: u.id, trial: 1, value: 1, failure: null, opened: true, procedure: true, transcript: null, files: [], ...over });
 
 /** A loop's Tier 0 target; scratch is a directory the caller made and removes after the run. */
 export function loopTarget(dir: string, root: string, scratch: string): SmokeTarget {
@@ -108,12 +111,15 @@ export function loopTarget(dir: string, root: string, scratch: string): SmokeTar
         good: (u: SmokeUnit) => JSON.stringify(session(u, "candidate", { transcript: null })),
         bad: () => "not a sessions file",
         parse: (text: string, u: SmokeUnit): Read => {
+          const pin = graderPinProblem(g, root);
+          if (pin) return { ok: false, reason: pin + "; the grader was not run" };
           const work = mkdtempSync(join(scratch, "grade-"));
           writeFileSync(join(work, "sessions.jsonl"), text + "\n");
           const r = spawnSync(g.argv[0]!, [...g.argv.slice(1), join(work, "sessions.jsonl"), join(work, "scores.jsonl")], { cwd: root, encoding: "utf8", timeout: 60_000 });
-          const scores = existsSync(join(work, "scores.jsonl")) ? readFileSync(join(work, "scores.jsonl"), "utf8").split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l) as { task?: string; value?: unknown }) : [];
-          const v = scores.find((s) => s.task === u.id)?.value;
-          return r.status === 0 && typeof v === "number" ? { ok: true, label: g.id + " scored " + v } : { ok: false, reason: g.id + " exited " + r.status + " with " + scores.length + " score(s)" };
+          const scores = existsSync(join(work, "scores.jsonl")) ? readFileSync(join(work, "scores.jsonl"), "utf8").split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l) as { model?: string; arm?: string; task?: string; trial?: number; value?: unknown }) : [];
+          const own = scores.filter((s) => s.model === SMOKE_MODEL && s.arm === "candidate" && s.task === u.id && s.trial === 1);
+          const v = own[0]?.value;
+          return r.status === 0 && scores.length === 1 && own.length === 1 && typeof v === "number" ? { ok: true, label: g.id + " scored " + v } : { ok: false, reason: g.id + " exited " + r.status + " with " + scores.length + " score(s), " + own.length + " for the session's model, arm, task and trial" };
         },
       };
   return {
@@ -130,7 +136,11 @@ export function loopTarget(dir: string, root: string, scratch: string): SmokeTar
       const ref = c.skill.repo + "@" + c.skill.base_sha;
       if (c.runner.kind === "review-units") {
         if (s.arm === "none" ? s.spec.includes(c.skill.base_sha) : !s.spec.includes(ref)) return s.arm === "none" ? "the none arm's command names the skill's sha" : "arm " + s.arm + "'s command does not name " + ref;
-      } else if (!c.runner.arm_map[s.arm as ArmRole]) return "the L1 arm map names no arm for " + s.arm;
+      } else {
+        if (!c.runner.arm_map[s.arm as ArmRole]) return "the L1 arm map names no arm for " + s.arm;
+        const labels = c.arms.map((a) => (c.runner as { arm_map: Record<string, string> }).arm_map[a]);
+        if (new Set(labels).size !== labels.length) return "the L1 arm map gives two arms the same L1 arm (" + c.arms.map((a, i) => a + "=" + labels[i]).join(", ") + "), so their sessions could not be told apart";
+      }
       return s.arm === "none" ? null : detector(s.unit, s.arm);
     },
     grader,

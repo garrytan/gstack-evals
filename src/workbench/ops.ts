@@ -10,9 +10,8 @@
 // try's outputs are archived. Every lease is admitted and settled through src/runner/spend.ts, and a cap stop anywhere,
 // the harness's own included, exits 10. Every command that writes the log holds the loop's lock (log.ts), and a try
 // stops at its try_hours deadline. A result needs exactly one scored session per dev-slice cell.
-import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import type { ReasonCode } from "../errors/codes.ts";
 import { rigAdmission } from "../rig/admission.ts";
 import { ledgerStatus } from "../runner/ledger/ledger.ts";
@@ -21,7 +20,7 @@ import { usd } from "../runner/ledger/money.ts";
 import { LedgerError, type Quote } from "../runner/ledger/record.ts";
 import { createSpend, type SpendLease } from "../runner/spend.ts";
 import { archiveRun } from "./archive.ts";
-import { armKey, exposed, grade, graderKey, l1Runner, readCachedArm, reviewUnitsRunner, RunnerCapStop, UnsettledRun, writeCachedArm, type ArmRunner, type ArmSession, type Exec } from "./arms.ts";
+import { armKey, exposed, grade, graderKey, graderPinProblem, l1Runner, smokeCellProblems, readCachedArm, reviewUnitsRunner, RunnerCapStop, UnsettledRun, writeCachedArm, type ArmRunner, type ArmSession, type Exec } from "./arms.ts";
 import { appendLog, lockLoop, LockError, LogError, readLog, type LogRow } from "./log.ts";
 import { checkLoop, MAX_TRIES, type ArmRole, type Frozen, type LoopConfig } from "./loop.ts";
 import { parsePlan } from "./plan.ts";
@@ -199,13 +198,15 @@ async function runTryLocked(dir: string, a: TryArgs, deps: LoopDeps): Promise<nu
     if (below.length) return fail(deps, "E_TRY_PLAN", "the keep threshold " + plan.rule.threshold + " is below try 0's measured noise (" + below.map(([m, n]) => m + " " + n.toFixed(3)).join(", ") + "); use a threshold at least that high, or \"delta > noise\"");
   }
   const overrides = s.rows.filter((r) => r.kind === "override" && r.try === s.next.n);
+  const capRow = s.rows.map((r) => r.kind === "incomplete" && r.code === "CAP_STOP").lastIndexOf(true);
+  if (capRow >= 0 && !a.override && !s.rows.slice(capRow + 1).some((r) => r.kind === "override")) return fail(deps, "E_LOOP_CAPPED", "loop " + c.loop_id + "'s try " + String(s.rows[capRow]!.try) + " stopped at a cap (row " + s.rows[capRow]!.seq + "), and a cap stop is never retried to change a verdict. Another try needs an override with the owner's words (--override, --by, --source), or a new loop on a new item");
   if (s.next.n > MAX_TRIES && !overrides.length && !a.override) return fail(deps, "E_TRY_LIMIT", "loop " + c.loop_id + " has had " + MAX_TRIES + " tries; R132 hands the evidence to the Captain and Garry. A " + (s.next.n === MAX_TRIES + 1 ? "21st" : s.next.n + "th") + " try needs an override with the owner's words (--override, --by, --source)");
 
   const runner = deps.runner ? deps.runner(c) : c.runner.kind === "review-units" ? reviewUnitsRunner(c as LoopConfig & { runner: typeof c.runner & { kind: "review-units" } }, { root: deps.root, ...(deps.exec ? { exec: deps.exec } : {}), ...(deps.env ? { env: deps.env } : {}) }) : l1Runner(c as LoopConfig & { runner: typeof c.runner & { kind: "l1" } }, { root: deps.root, ...(deps.exec ? { exec: deps.exec } : {}), ...(deps.env ? { env: deps.env } : {}) });
-  const g = c.grader;
-  const graderFile = g.kind === "command" ? g.argv.map((x) => resolve(deps.root, x)).find((p) => existsSync(p) && statSync(p).isFile() && createHash("sha256").update(readFileSync(p)).digest("hex") === g.sha256) : true;
-  const pinProblem = runner.preflight?.() || (graderFile ? null : "no file in grader " + g.id + "'s argv hashes to its pinned sha256 " + (g as { sha256: string }).sha256 + ", so its scores would come from code the cached arms were not graded with");
+  const pinProblem = runner.preflight?.() || graderPinProblem(c.grader, deps.root);
   if (pinProblem) return fail(deps, "E_TRY_PIN", pinProblem);
+  const portProblem = runner.busy?.();
+  if (portProblem) return fail(deps, "E_LEDGER_PORT_BUSY", portProblem);
 
   const allowance = Math.round(c.session_allowance_usd * 1_000_000);
   const roles = c.arms as ArmRole[];
@@ -300,12 +301,9 @@ async function runTryLocked(dir: string, a: TryArgs, deps: LoopDeps): Promise<nu
       const capped = sessions.filter((x) => x.failure === "cap_stop");
       if (capped.length) throw new Stop("CAP_STOP", 10, st.label + " ended " + capped.length + " session(s) at a cap stop, so the try is incomplete: " + capped.slice(0, 3).map((x) => x.arm + " on " + x.model + " " + x.task).join("; "));
       if (st.label.startsWith("smoke")) {
-        const broken = st.models.flatMap((m) => st.arms.flatMap((r) => {
-          const own = sessions.filter((x) => x.model === m.id && x.arm === r);
-          return !own.length ? [r + " on " + m.id + " ran no session"] : own.filter((x) => x.failure !== null).map((x) => r + " on " + m.id + " " + x.task + ": " + x.failure);
-        }));
+        const broken = smokeCellProblems(sessions, st.models, st.arms, st.tasks[0]!);
         if (broken.length) throw new Stop("E_TRY_SMOKE", 2, "the real-model smoke failed, so the grid spends nothing: " + broken.join("; "));
-        const unexposed = st.arms.includes("candidate") ? st.models.filter((m) => !sessions.some((x) => x.model === m.id && x.arm === "candidate" && exposed(c.exposure!, x))) : [];
+        const unexposed = st.arms.includes("candidate") ? st.models.filter((m) => !sessions.some((x) => x.model === m.id && x.arm === "candidate" && x.task === st.tasks[0] && x.trial === 1 && exposed(c.exposure!, x))) : [];
         if (unexposed.length) throw new Stop("E_TRY_SMOKE", 2, "the candidate's smoke shows no exposure on " + unexposed.map((m) => m.id).join(", ") + " (no session opened the skill and ran its procedure), so the grid spends nothing on a build the model does not use");
       } else {
         const seen = new Set(sessions.map((x) => x.model + " " + x.arm + " " + x.task + " " + x.trial));

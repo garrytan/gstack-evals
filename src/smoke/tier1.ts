@@ -5,11 +5,12 @@
 // none, on every model, on the dev slice's first task), so the worst case here is the smoke_micros compare open froze.
 // A lease is sized at the session allowance, so the metering proxy never cap-stops a session mid-run. Each host's sessions
 // run on their own lease, one host after another, and the first failure stops the smoke: no further host is admitted, so a
-// failed smoke spends nothing else.
+// failed smoke spends nothing else. Each planned cell (model, arm, the dev slice's first task, trial 1) must come back as
+// exactly one clean session, and a session for any other cell fails the smoke: the check compare try's smoke makes.
 import type { ReasonCode } from "../errors/codes.ts";
 import { usd } from "../runner/ledger/money.ts";
 import type { Spend } from "../runner/spend.ts";
-import type { ArmRunner, ArmSession } from "../workbench/arms.ts";
+import { smokeCellProblems, type ArmRunner, type ArmSession } from "../workbench/arms.ts";
 import { checkLoop, trySessions, type ArmRole, type LoopConfig } from "../workbench/loop.ts";
 
 export interface Tier1Plan {
@@ -82,10 +83,7 @@ export async function runTier1(p: Tier1Plan, deps: { spend: Spend; runner: ArmRu
     if (settled.ok) paid += settled.close.spent_micros + settled.close.unknown_micros;
     if (error) return stop("E_SMOKE_FAILED", 2, "the smoke on " + h.host + " failed: " + (error instanceof Error ? error.message : String(error)) + (settled.ok ? "" : "; its lease " + admitted.lease.lease_id + " did not settle either (" + settled.code + " " + settled.message + ")") + "; nothing else runs");
     if (!settled.ok) return stop(settled.code, 2, "the smoke's lease " + admitted.lease.lease_id + " did not settle: " + settled.message);
-    const broken = h.models.flatMap((m) => h.arms.flatMap((role) => {
-      const own = sessions.filter((s) => s.model === m.id && s.arm === role);
-      return own.length ? own.filter((s) => s.failure !== null).map((s) => role + " on " + m.id + ": " + s.failure) : [role + " on " + m.id + " ran no session"];
-    }));
+    const broken = smokeCellProblems(sessions, h.models, h.arms, p.unit);
     if (broken.length) return stop("E_SMOKE_FAILED", 2, "the smoke on " + h.host + " failed (" + broken.join("; ") + "); nothing else runs");
     all.push(...sessions);
   }

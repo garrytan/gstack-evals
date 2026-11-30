@@ -11,7 +11,7 @@
 // cached sessions without rerunning them.
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, resolve, sep } from "node:path";
 import { canonical, judgeKey, sessionKey, SESSION_KEY_PARTS, type SessionKey, type SessionKeyInput } from "../trial/cache.ts";
 import { readReviewJournal, sessionDir } from "../trial/review/run.ts";
@@ -80,6 +80,8 @@ export interface ArmRunner {
   pins(model: LoopConfig["models"][number]): Omit<SessionKeyInput, "arm_tree" | "task" | "sidecar_entry" | "model">;
   /** Why the harness cannot run the pinned inputs, or null: compare checks it before a try records or spends anything. */
   preflight?(): string | null;
+  /** Why the harness cannot launch now (a port another process holds), or null: checked before a try records anything and again right before each launch. */
+  busy?(): string | null;
   /** Where this run's spend is metered; the lease for the run is admitted on this route. */
   route(dir: string): MeterRoute;
   /** Spend each run can add beside its sessions (L1's VM hours), held in the run's lease. */
@@ -361,9 +363,43 @@ export function tableTemplateProblem(root: string, tableConfig: string): string 
   const bad = [...cfg.jobs.map((j) => j?.dir), ...cfg.sessions].filter((x) => typeof x !== "string" || !x.startsWith(RUN) || x.split("/").includes("..") || x.slice(RUN.length).includes("{run}"));
   return bad.length ? "table_config " + path + " names " + bad.length + " path(s) that are not under the step's run dir, so its table could grade another run's sessions: " + bad.slice(0, 3).map((x) => JSON.stringify(x)).join(", ") + "; write every jobs[].dir and sessions[] path as " + RUN + "<path>" : null;
 }
-export function l1Runner(c: LoopConfig & { runner: L1RunnerConfig }, o: { root: string; exec?: Exec; env?: Record<string, string | undefined>; checkout?: Checkout }): ArmRunner {
+/**
+ * Whether something accepts TCP connections on host:port, the check quick/laneb/r3/r3b.ts makes before it launches: true
+ * when a connection opens, false when it is refused, null when the probe itself could not run or timed out.
+ */
+export function portTaken(host: string, port: string): boolean | null {
+  const r = spawnSync("bash", ["-c", 'exec 3<>"/dev/tcp/$1/$2"', "bash", host, port], { stdio: "ignore", timeout: 10_000 });
+  return r.error || r.status === null ? null : r.status === 0;
+}
+
+/**
+ * Why a smoke's sessions do not match its plan, one line per problem: each (model, arm) must come back as exactly one
+ * clean session on task, trial 1, and a session for any other cell is a problem too. compare try and tier 1 share it.
+ */
+export function smokeCellProblems(sessions: readonly ArmSession[], models: readonly { id: string }[], arms: readonly ArmRole[], task: string): string[] {
+  const cell = (s: { model: string; arm: string; task: string; trial: number }) => s.model + " " + s.arm + " " + s.task + " trial " + s.trial;
+  const planned = new Set(models.flatMap((m) => arms.map((role) => cell({ model: m.id, arm: role, task, trial: 1 }))));
+  return [
+    ...models.flatMap((m) => arms.flatMap((role) => {
+      const own = sessions.filter((s) => s.model === m.id && s.arm === role && s.task === task && s.trial === 1);
+      if (!own.length) return [role + " on " + m.id + " ran no session"];
+      if (own.length > 1) return [role + " on " + m.id + " ran " + own.length + " sessions for one cell"];
+      return own[0]!.failure === null ? [] : [role + " on " + m.id + ": " + own[0]!.failure];
+    })),
+    ...sessions.filter((s) => !planned.has(cell(s))).map((s) => cell(s) + " is a session the smoke did not plan"),
+  ];
+}
+
+export function l1Runner(c: LoopConfig & { runner: L1RunnerConfig }, o: { root: string; exec?: Exec; env?: Record<string, string | undefined>; checkout?: Checkout; portTaken?: (host: string, port: string) => boolean | null }): ArmRunner {
   const r = c.runner;
   const exec = o.exec ?? execLogged;
+  const busy = () => {
+    const port = (o.env ?? process.env).LEDGER_PORT || "9911";
+    if (!/^\d{1,5}$/.test(port) || Number(port) < 1 || Number(port) > 65535) return "LEDGER_PORT " + JSON.stringify(port) + " is not a TCP port from 1 to 65535";
+    const taken = (o.portTaken ?? portTaken)("127.0.0.1", port);
+    if (taken === null) return "127.0.0.1:" + port + " could not be probed, so a stale ledger service there cannot be ruled out; check the port by hand or set LEDGER_PORT to one that can be probed";
+    return taken ? "127.0.0.1:" + port + " is already taken, so launch.sh's ledger service could not bind it and the VM's tunnel would meter against whatever holds it (a stale ledger service from a killed launch.sh, or another run's); stop that process or set LEDGER_PORT to a free port" : null;
+  };
   const ledgerOf = (dir: string) => join(dir, "l1-ledger.jsonl");
   const steps = (req: ArmRequest) => {
     const run = join(req.dir, "run");
@@ -384,6 +420,7 @@ export function l1Runner(c: LoopConfig & { runner: L1RunnerConfig }, o: { root: 
     kind: "l1",
     pins: (m) => ({ fixture_tree: r.task_set, verifier: r.evals_sha, image_digest: null, recipe: { evals_sha: r.evals_sha, prepare_argv: r.prepare_argv, table_config_sha256: fileSha(resolve(o.root, r.table_config)) }, host_version: m.host, adapter_sha256: r.evals_sha, isolation: "ubicloud-vm", timeout_s: r.timeout_s, env_values: null, policy: null }),
     preflight: () => checkoutProblem(o.root, r.evals_sha, o.checkout ?? gitCheckout) ?? tableTemplateProblem(o.root, r.table_config),
+    busy,
     route: (dir) => ({ kind: "l1-ledger", ledger: ledgerOf(dir) }),
     overhead_micros: l1VmMicros(r, c.try_hours),
     plan: steps,
@@ -396,6 +433,8 @@ export function l1Runner(c: LoopConfig & { runner: L1RunnerConfig }, o: { root: 
       bindTable(req);
       const env = { ...(o.env ?? process.env), LEDGER: ledger, ITEM: c.ledger.item, WORKBENCH_REQUEST: request, VM_USD_PER_HOUR: String(r.vm_usd_per_hour), VM_RESERVE_HOURS: String(r.vm_reserve_hours), VM_EXTEND_LEAD_SEC: String(L1_VM_LEAD_S) };
       for (const [i, argv] of steps(req).entries()) {
+        const taken = i === 1 ? busy() : null;
+        if (taken) throw new Error("E_LEDGER_PORT_BUSY launch.sh was not started: " + taken);
         const code = await exec(argv, { cwd: o.root, env, log: join(req.dir, "l1-step-" + (i + 1) + ".log"), ...(req.deadline_ms !== undefined ? { deadline_ms: req.deadline_ms } : {}) });
         if (i === 1) {
           const log = join(req.dir, "l1-step-2.log");
@@ -403,7 +442,7 @@ export function l1Runner(c: LoopConfig & { runner: L1RunnerConfig }, o: { root: 
           const vms = openVmBlocks(ledger, c.loop_id + "-");
           if (vms.length) {
             const name = existsSync(log) ? /^vm: (\S+)$/m.exec(readFileSync(log, "utf8"))?.[1] : undefined;
-            throw new UnsettledRun("launch.sh exited " + code + " with VM block(s) " + vms.join(", ") + " still open on " + ledger + ", and it settles a block only once its VM is down, so VM " + (name ?? "(its name is not in the log)") + " may still be up and billing" + (capStop ? "; the batch also stopped at a cap (" + capStop + ")" : "") + "; the VM may hold the only copy of the trial outputs and the proxy's session journal, so first pull them and reconcile the sessions with the commands launch.sh printed in " + log + ", then take the VM down (ubi-runner.sh down " + (name ?? "<vm>") + "), settle each open VM block in that ledger at the VM's hours, and close the lease", capStop !== null);
+            throw new UnsettledRun("launch.sh exited " + code + " with VM block(s) " + vms.join(", ") + " still open on " + ledger + ", and it settles a block only once its VM is down, so VM " + (name ?? "(its name is not in the log)") + " may still be up and billing" + (capStop ? "; the batch also stopped at a cap (" + capStop + ")" : "") + "; the VM may hold the only copy of the trial outputs and the proxy's session journal, so first pull them and reconcile the sessions with the commands launch.sh printed in " + log + ", then take the VM down (ubi-runner.sh down " + (name ?? "<vm>") + "), settle each open VM block in that ledger at the VM's hours; the try's lease stays held at its whole reservation and closes through reconcileLate, with the owner's words, once it expires", capStop !== null);
           }
           if (capStop) throw new RunnerCapStop("launch.sh stopped at the lease's cap (" + capStop + "); see " + log);
         }
@@ -448,6 +487,13 @@ export function writeCachedArm(dir: string, entry: CachedArm): void {
   const path = join(dir, entry.key.sha256 + ".json");
   writeFileSync(path + ".tmp", JSON.stringify(entry, null, 2) + "\n");
   renameSync(path + ".tmp", path);
+}
+
+/** Why a command grader's pinned code is not on disk, or null: some file in its argv, read from root, must hash to its sha256. */
+export function graderPinProblem(g: GraderConfig, root: string): string | null {
+  if (g.kind !== "command") return null;
+  const pinned = g.argv.map((x) => resolve(root, x)).some((p) => existsSync(p) && statSync(p).isFile() && sha(readFileSync(p)) === g.sha256);
+  return pinned ? null : "no file in grader " + g.id + "'s argv hashes to its pinned sha256 " + g.sha256 + ", so its scores would come from code the cached arms were not graded with";
 }
 
 /** The grader's key: its id, its code's sha256 and the evals commit, so a changed grader regrades and never reruns. */

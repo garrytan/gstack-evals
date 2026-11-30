@@ -69,6 +69,15 @@ export interface Cells<T> {
   garbled: string[];
 }
 
+/** An entry id as text for the garbled list; an id String cannot convert (a null-prototype object, a throwing toString) reads as "<unprintable id>". */
+function idText(id: unknown): string {
+  try {
+    return String(id);
+  } catch {
+    return "<unprintable id>";
+  }
+}
+
 /** One valid entry per expected id. read returns the entry's value, or null when the entry is invalid. */
 export function exactlyOnce<T>(entries: unknown, ids: readonly string[], idOf: (e: any) => unknown, read: (e: any) => T | null): Cells<T> {
   const list = Array.isArray(entries) ? entries : [];
@@ -79,7 +88,8 @@ export function exactlyOnce<T>(entries: unknown, ids: readonly string[], idOf: (
     const id = idOf(e);
     const v = typeof id === "string" && ids.includes(id) && times.get(id) === 1 ? read(e) : null;
     if (v === null) {
-      if (!garbled.includes(String(id))) garbled.push(String(id));
+      const text = idText(id);
+      if (!garbled.includes(text)) garbled.push(text);
       continue;
     }
     seen.set(id as string, v);

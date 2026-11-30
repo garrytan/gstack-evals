@@ -23,6 +23,11 @@ describe("labels", () => {
     expect(seen.size).toBe(2000);
     for (const l of seen) expect(l).toMatch(new RegExp("^[" + LABEL_ALPHABET + "]{8}$"));
   });
+  test("a full label space stops with E_BLIND_LABELS instead of spinning", () => {
+    expect(() => mintLabel(() => true, { length: 1 })).toThrow("E_BLIND_LABELS");
+    expect(() => mintLabel(() => false, { length: 2, random: (n) => new Uint8Array(n).fill(255) })).toThrow("E_BLIND_LABELS");
+    expect(() => mintLabel(() => false, { length: 0 })).toThrow("E_USAGE");
+  });
   test("a shuffle is a permutation", () => {
     const xs = Array.from({ length: 50 }, (_, i) => i);
     expect([...shuffled(xs)].sort((a, b) => a - b)).toEqual(xs);
@@ -50,5 +55,9 @@ describe("blind packets", () => {
   });
   test("an item field named label is refused, since it would hide the minted label", () => {
     expect(() => blindPackets([{ key: "k", item: { label: "LANDED", text: "x" } }], [])).toThrow("E_USAGE");
+  });
+  test("a numeric strip key drops the field of the same name", () => {
+    const { packets } = blindPackets([{ key: "k", item: { 0: "arm-a", 1: "kept" } }], [0]);
+    expect(packets[0]).toEqual({ label: expect.any(String), 1: "kept" });
   });
 });
