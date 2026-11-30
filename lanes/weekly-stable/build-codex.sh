@@ -13,8 +13,9 @@
 # the steps after it in a stage of their own whose shell skips each step when that code is not 0, so the build always exports
 # the exit code of the one ./setup run, and the arm ships from that run. A step after a passing ./setup that fails writes its
 # exit code beside the output, the steps after it skip, and the build exits 1, since those steps run gstack's own commands.
-# The pulls and downloads before ./setup are a stage of their own, built first: only that stage failing, with docker still
-# working, exits 4. A later failure of the one build (an export to a full disk, say) exits 1 and can be built again. docker
+# The pulls and downloads before ./setup are a stage of their own, built first: only that stage failing, with docker and its
+# buildx builder still working, exits 4; a builder that is no longer running after that failure (`docker buildx inspect`,
+# bounded at 60 s) died mid-pull and exits 1. A later failure of the one build (an export to a full disk, say) exits 1 and can be built again. docker
 # or buildx not working on this machine, or a buildx builder that does not start, is checked first and exits 1.
 # It refuses an out-dir that already holds cx-<arm>.tar. Output, outside git: <out>/cx-<arm>.tar and .tar.gz, the tree at
 # <out>/trees/cx-<arm>, <out>/cx-<arm>.fetch-pin.json, .files.tsv, .switches.tsv, .prompt-input.json, .pull.log and .build.log, and
@@ -78,6 +79,10 @@ mkdir -p "$CTX"
 if ! docker buildx build --progress=plain --no-cache --target build --output type=cacheonly "$CTX" > "$OUT/$LABEL.pull.log" 2>&1; then
   tail -40 "$OUT/$LABEL.pull.log"
   if ! docker info > /dev/null 2>&1; then echo "E_WEEKLY_BUILD $LABEL $SHA: docker stopped working during the build; fix it and build again" >&2; exit 1; fi
+  inspect=$(timeout -k 10 60 docker buildx inspect 2>/dev/null) || inspect=""
+  if ! grep -qE '^Status:[[:space:]]+running$' <<<"$inspect"; then
+    echo "E_WEEKLY_BUILD $LABEL $SHA: docker's buildx builder stopped during the pulls (docker buildx inspect shows it not running, or took over 60 s); fix it and build again" >&2; exit 1
+  fi
   echo "E_WEEKLY_BUILD $LABEL $SHA: the pulls and downloads before ./setup failed (BUILD_FAILED)" >&2
   exit 4
 fi

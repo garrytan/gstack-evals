@@ -47,6 +47,10 @@ export type WeekFile = WeekState & ModelState & {
    *  outage): a final state for the week, so Sol is INCOMPLETE, builds nothing more, runs nothing paid, and no gate waits for
    *  its trees. */
   build_failed?: string[];
+  /** Each arm label `build` started this week, the arms folder it built in, and whether its script finished with a tar. On a rerun
+   *  after a retryable failure in the same folder, a built label whose tars are still there is kept, and a started one has its tars
+   *  and tree removed before it builds again; a rerun in another folder is refused and deletes nothing. */
+  builds?: Record<string, { state: "started" | "built"; dir: string }>;
   contamination: Record<string, string[]> | null;
   /** The arm labels whose built trees the contamination search read; a week.json from before this field searched Opus's. */
   contamination_searched?: string[];
@@ -333,15 +337,30 @@ async function run(argv: string[]): Promise<number> {
   if (cmd === "build") {
     const work = resolve(rest[0] ?? usage(USAGE)), w = readWeek(work), models = opt("model") ? [modelOpt(opt("model"))] : modelsOf(w);
     if (w.decision.kind !== "run") return usage("the week runs nothing: " + (w.decision as { reason: string }).reason);
-    for (const m of models) for (const a of GSTACK_ARMS) {
-      const label = labelOf(m, a), script = m === "sol" ? "build-codex.sh" : "build.sh";
-      if (m === "sol" && solBuildFailed(w)) { console.log("build: " + label + " skipped, Sol's build failed before ./setup for " + (w.build_failed ?? []).join(" and ") + ", so Sol is INCOMPLETE this week"); continue; }
-      const r = spawnSync("bash", [join(import.meta.dir, script), a, shasOf(w)[a], ARMS_DIR()], { stdio: "inherit" });
-      if (r.status === 4 && m === "sol") { withWeek(work, (fresh) => { fresh.build_failed = [...new Set([...(fresh.build_failed ?? []), label])]; w.build_failed = fresh.build_failed; }); continue; }
-      if (r.status !== 0 && r.status !== 3) { console.error("E_WEEKLY_BUILD " + label + ": " + script + " exited " + r.status); return 1; }
-      const st = r.status;
-      withWeek(work, (fresh) => { fresh.setup_failed = [...fresh.setup_failed.filter((x) => x !== label), ...(st === 3 ? [label] : [])]; w.setup_failed = fresh.setup_failed; });
-    }
+    const dir = resolve(ARMS_DIR()), lock = join(dir, ".weekly-build.lock");
+    mkdirSync(dir, { recursive: true });
+    let fd: number;
+    try { fd = openSync(lock, "wx"); } catch { console.error("E_WEEKLY_BUILD " + lock + " is held by another weekly build; if none is running, remove it and rerun"); return 1; }
+    try {
+      for (const m of models) for (const a of GSTACK_ARMS) {
+        const label = labelOf(m, a), script = m === "sol" ? "build-codex.sh" : "build.sh";
+        if (m === "sol" && solBuildFailed(w)) { console.log("build: " + label + " skipped, Sol's build failed before ./setup for " + (w.build_failed ?? []).join(" and ") + ", so Sol is INCOMPLETE this week"); continue; }
+        if (w.setup_failed.includes(label)) { console.log("build: " + label + " skipped, its ./setup failed earlier this week, a final state"); continue; }
+        const tars = [".tar", ".tar.gz"].map((x) => join(dir, label + x)), entry = w.builds?.[label];
+        if (entry && entry.dir !== dir) { console.error("E_WEEKLY_BUILD " + label + ": this week's build started it in " + entry.dir + ", not " + dir + "; set " + WEEKLY.armsDirEnv + " back to that folder and rerun"); return 1; }
+        if (!entry && tars.some((f) => existsSync(f))) { console.error("E_WEEKLY_BUILD " + label + ": " + tars.filter((f) => existsSync(f)).join(" and ") + " exists and this week's build never started it; build each week into an empty folder"); return 1; }
+        if (entry?.state === "built" && tars.every((f) => existsSync(f))) { console.log("build: " + label + " kept, built earlier this week"); continue; }
+        if (entry) { for (const f of [...tars, join(dir, "trees", label)]) rmSync(f, { recursive: true, force: true }); console.log("build: " + label + " started earlier this week and did not finish; its tars and tree are removed and it builds again"); }
+        const mark = (state: "started" | "built") => withWeek(work, (fresh) => { fresh.builds = { ...fresh.builds, [label]: { state, dir } }; w.builds = fresh.builds; });
+        mark("started");
+        const r = spawnSync("bash", [join(import.meta.dir, script), a, shasOf(w)[a], dir], { stdio: "inherit" });
+        if (r.status === 0) mark("built");
+        if (r.status === 4 && m === "sol") { withWeek(work, (fresh) => { fresh.build_failed = [...new Set([...(fresh.build_failed ?? []), label])]; w.build_failed = fresh.build_failed; }); continue; }
+        if (r.status !== 0 && r.status !== 3) { console.error("E_WEEKLY_BUILD " + label + ": " + script + " exited " + r.status); return 1; }
+        const st = r.status;
+        withWeek(work, (fresh) => { fresh.setup_failed = [...fresh.setup_failed.filter((x) => x !== label), ...(st === 3 ? [label] : [])]; w.setup_failed = fresh.setup_failed; });
+      }
+    } finally { closeSync(fd); rmSync(lock, { force: true }); }
     const failed = w.setup_failed.filter((x) => models.includes(armOfLabel(x)?.model ?? "opus")), solBuild = models.includes("sol") ? (w.build_failed ?? []) : [];
     if (solBuild.length) console.log("WEEK INCOMPLETE for sol: Sol's build failed before gstack's ./setup for " + solBuild.join(" and ") + " (BUILD_FAILED, final for this week; Opus reads on its own)");
     if (failed.length) { console.log("WEEK INCOMPLETE for " + [...new Set(failed.map((x) => armOfLabel(x)?.model ?? "opus"))].join(" and ") + ": gstack's own ./setup failed for " + failed.join(" and ") + " (candidate: broken-install report to GStack Minder; stable: to the gstack-evals Captain)"); return 1; }

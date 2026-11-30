@@ -206,7 +206,7 @@ These results have no numbers here, because they haven't yet had both checks the
 
 ## Weekly stable number
 
-Each week gstack's release candidate runs against its stable release and against no gstack, on 130 frozen SWE-rebench Python bug fixes with Opus 5.5 in Claude Code, and the result goes out as a release on this repo. [Plan](../wiki/plans/2026-11-22-geva-573-weekly-stable-prereg/README.md)
+Each week gstack's release candidate runs against its stable release and against no gstack, on 130 frozen SWE-rebench Python bug fixes with Claude Opus 5.5 in Claude Code, and from W49 (2026-12-04) with GPT-6.2 Sol in Codex CLI 0.170.0 alongside it, each model read on its own. The result goes out as a release on this repo. [Plan](../wiki/plans/2026-11-22-geva-573-weekly-stable-prereg/README.md)
 
 - **2026-W48, NO CHANGE**: candidate 778934c against stable v1.104.1.0. Candidate minus stable was -1.8 points (95% range -4.0 to +0.4) on 390 candidate-stable pairs, three per task, and candidate minus no gstack was +1.5 (-3.4 to +6.5). The plan sized the test to see 5.5 points; with the agreement this week's sessions showed, it could reliably see 3.1. The candidate cost 1.04 times as much as stable (95% range 1.01 to 1.08), under the 1.10 flag point. The candidate had already shipped as stable v1.104.2.0 before this result was read, so it didn't gate that release, and GPT-6.2 Sol didn't run. [Record](https://github.com/garrytan/gstack-evals/releases/tag/weekly-2026-w48)
 
