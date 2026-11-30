@@ -38,7 +38,12 @@ export function readLoop(dir: string): LoopRead {
     return { ok: false, closed: false, code: e instanceof LogError ? e.code : "E_LOG_CHAIN", message: (e as Error).message };
   }
   if (rows[0]?.kind !== "open") return { ok: false, closed: false, code: "E_LOG_CHAIN", message: paths.log + " does not start with its open row" };
-  const config = JSON.parse(readFileSync(paths.config, "utf8")) as LoopConfig;
+  let config: LoopConfig;
+  try {
+    config = JSON.parse(readFileSync(paths.config, "utf8")) as LoopConfig;
+  } catch (e) {
+    return { ok: false, closed: false, code: "E_LOOP_CONFIG", message: paths.config + " does not parse: " + (e as Error).message };
+  }
   if (checkLoop(config).frozen?.config_sha256 !== (rows[0].frozen as Frozen | undefined)?.config_sha256) return { ok: false, closed: false, code: "E_LOOP_CONFIG", message: paths.config + " changed after the loop opened; a loop's config is frozen at open" };
   if (rows.some((r) => r.kind === "close")) return { ok: false, closed: true, code: "E_LOOP_CLOSED", message: "loop " + config.loop_id + " is closed; a closed loop spends nothing more" };
   return { ok: true, config };
@@ -74,7 +79,7 @@ export function loopTarget(dir: string, root: string, scratch: string): SmokeTar
     if (!e) return "the loop has no exposure detector";
     if (e.kind === "harness") return exposed(e, session(u, arm, {})) && !exposed(e, session(u, arm, { opened: false })) ? null : "the harness detector does not tell an opened session from an unopened one";
     const samples = (e.kind === "transcript-regex" ? [e.open_pattern, e.procedure_pattern] : [e.procedure_pattern]).map(sampleMatch);
-    if (samples.includes(null)) return null;
+    if (samples.includes(null)) return "the loop's exposure detector uses a pattern the smoke cannot build a sample for, so its detector cannot be checked; use a plainer pattern";
     const work = mkdtempSync(join(scratch, "exposure-"));
     const orders = samples.length === 2 ? [samples, [...samples].reverse()] : [samples];
     const hit = orders.some((order, i) => {

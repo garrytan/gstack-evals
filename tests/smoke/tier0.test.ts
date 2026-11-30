@@ -175,6 +175,14 @@ describe("workbench loops", () => {
     expect(r.lines.filter((l) => !l.ok).map((l) => l.arm).sort()).toEqual(["best", "best", "best", "candidate", "candidate", "candidate"]);
   });
 
+  test("a detector the smoke cannot build a sample for fails with E_SMOKE_EXPOSURE rather than passing unchecked", async () => {
+    const root = tmp("smoke-loop-");
+    const { dir } = loopAt(root, { exposure: { kind: "transcript-regex", open_pattern: "OPENED", procedure_pattern: "PROC(?=EDURE)", min_rate: 0.5 } });
+    const r = await runTier0([loopTarget(dir, REPO_ROOT, tmp("smoke-scratch-"))]);
+    expect(codes(r.lines)).toEqual(["E_SMOKE_EXPOSURE"]);
+    expect(r.lines.find((l) => !l.ok)?.detail).toContain("cannot build a sample");
+  });
+
   test("a detector whose anchors need the open line first, or the procedure line first, passes", async () => {
     for (const [open_pattern, procedure_pattern] of [["^OPENED", "PROCEDURE$"], ["OPENED$", "^PROCEDURE"]]) {
       const root = tmp("smoke-loop-");
@@ -194,15 +202,17 @@ describe("workbench loops", () => {
     expect(new Set(r.lines.map((l) => l.unit))).toEqual(new Set(tasks.slice(0, 3)));
   });
 
-  test("a loop whose loop.json changed after it opened stays listed and fails its target", async () => {
+  test("a loop whose loop.json changed after it opened, or no longer parses, stays listed and fails its own target", async () => {
     const root = tmp("smoke-loop-");
     const { dir } = loopAt(root);
     const config = JSON.parse(readFileSync(join(dir, "loop.json"), "utf8"));
-    writeFileSync(join(dir, "loop.json"), JSON.stringify({ ...config, per_try_cap_usd: config.per_try_cap_usd + 1 }));
-    expect(openLoops(join(root, "loops"))).toEqual([dir]);
-    const c = capture();
-    expect(await smokeCli(["--lanes", "day-one", "--loops", join(root, "loops")], c.io)).toBe(2);
-    expect([...c.out, ...c.err].some((l) => l.includes("E_SMOKE_TARGET") && l.includes("E_LOOP_CONFIG"))).toBe(true);
+    for (const text of [JSON.stringify({ ...config, per_try_cap_usd: config.per_try_cap_usd + 1 }), JSON.stringify(config).slice(0, 40)]) {
+      writeFileSync(join(dir, "loop.json"), text);
+      expect(openLoops(join(root, "loops"))).toEqual([dir]);
+      const c = capture();
+      expect(await smokeCli(["--lanes", "day-one", "--loops", join(root, "loops")], c.io)).toBe(2);
+      expect([...c.out, ...c.err].some((l) => l.includes("E_SMOKE_TARGET") && l.includes("E_LOOP_CONFIG"))).toBe(true);
+    }
   });
 
   test("--loops adds every open loop under a compare root to tier 0", async () => {

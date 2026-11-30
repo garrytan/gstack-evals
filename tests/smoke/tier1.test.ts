@@ -159,13 +159,15 @@ describe("tier 1 command", () => {
     expect(err).toEqual([]);
   });
 
-  test("a closed loop, or one whose loop.json changed after it opened, is refused before any admission", async () => {
+  test("a closed loop, or one whose loop.json changed or no longer parses, is refused before any admission", async () => {
     const closed = opened(2000);
     expect(closeLoop(closed.dir, "done", closed.deps)).toBe(0);
     const edited = opened(2000);
     const config = JSON.parse(readFileSync(join(edited.dir, "loop.json"), "utf8")) as LoopConfig;
     writeFileSync(join(edited.dir, "loop.json"), JSON.stringify({ ...config, per_try_cap_usd: config.per_try_cap_usd + 1 }));
-    for (const [{ dir, record }, code] of [[closed, "E_LOOP_CLOSED"], [edited, "E_LOOP_CONFIG"]] as const) {
+    const truncated = opened(2000);
+    writeFileSync(join(truncated.dir, "loop.json"), JSON.stringify(config).slice(0, 40));
+    for (const [{ dir, record }, code] of [[closed, "E_LOOP_CLOSED"], [edited, "E_LOOP_CONFIG"], [truncated, "E_LOOP_CONFIG"]] as const) {
       const err: string[] = [];
       expect(await smokeCli(["--tier", "1", "--loop", dir, "--record", record, "--run"], { out: () => {}, err: (x) => err.push(x) }, {})).toBe(2);
       expect(err[0]).toStartWith(code + " ");
