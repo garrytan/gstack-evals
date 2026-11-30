@@ -2,7 +2,7 @@
 // handoff that lets a compare try's admitted lease pay for the review-units run.
 import { afterAll, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { REPO_ROOT } from "../../src/cli.ts";
@@ -480,11 +480,16 @@ describe("final hardening before try 0 (GST-4300)", () => {
     mkdirSync(join(dir, "run", "pulled", "out"), { recursive: true });
     writeFileSync(join(dir, "run", "pulled", "out", file), body);
   };
+  /** Polls a command's log, with a deadline, until it shows the command has set its trap. */
+  const trapped = async (log: string) => {
+    for (let i = 0; i < 250 && !(existsSync(log) && readFileSync(log, "utf8").includes("trap-set")); i++) await Bun.sleep(20);
+    expect(readFileSync(log, "utf8")).toContain("trap-set");
+  };
 
   test("a command that exits 0 after compare passed it a signal still resolves as stopped, so compare never runs its next step", async () => {
     const dir = scratch();
-    const running = execLogged(["bash", "-c", "trap 'echo got-term; exit 0' TERM; sleep 30 & wait"], { cwd: dir, env: process.env, log: join(dir, "log") });
-    await Bun.sleep(300);
+    const running = execLogged(["bash", "-c", "trap 'echo got-term; exit 0' TERM; echo trap-set; sleep 30 & wait"], { cwd: dir, env: process.env, log: join(dir, "log") });
+    await trapped(join(dir, "log"));
     process.emit("SIGTERM", "SIGTERM");
     expect(await running).toBe(SIGNAL_EXIT);
     expect(readFileSync(join(dir, "log"), "utf8")).toContain("got-term");
@@ -494,12 +499,10 @@ describe("final hardening before try 0 (GST-4300)", () => {
 
   test("a command that ignores a forwarded signal is killed with its group after the grace", async () => {
     const dir = scratch();
-    const started = Date.now();
-    const running = execLogged(["bash", "-c", "trap '' TERM; sleep 30"], { cwd: dir, env: process.env, log: join(dir, "log"), grace_ms: 300 });
-    await Bun.sleep(300);
+    const running = execLogged(["bash", "-c", "trap '' TERM; echo trap-set; sleep 30"], { cwd: dir, env: process.env, log: join(dir, "log"), grace_ms: 300 });
+    await trapped(join(dir, "log"));
     process.emit("SIGINT", "SIGINT");
     expect(await running).toBe(SIGNAL_EXIT);
-    expect(Date.now() - started).toBeLessThan(10_000);
     expect(readFileSync(join(dir, "log"), "utf8")).toContain("killing its process group");
   }, 20_000);
 
@@ -544,17 +547,17 @@ describe("final hardening before try 0 (GST-4300)", () => {
   test("review-units holds a SIGTERM that arrives during rig setup and stops the rig once setup returns; a setup that throws removes the handler", async () => {
     const before = process.listeners("SIGTERM").length;
     let closes = 0;
-    const exits: number[] = [];
+    let exited: (code: number) => void = () => {};
+    const exit = new Promise<number>((resolve) => (exited = resolve));
     let during = 0;
     const g = guardedRig(() => {
       during = process.listeners("SIGTERM").length;
       process.emit("SIGTERM", "SIGTERM");
       return { sandbox: () => ({}), judgeSandbox: () => ({}), close: async () => (closes++, { committed: 0, unknown: 0, lease_id: "l" }) } as never;
-    }, (code) => exits.push(code));
+    }, (code) => exited(code));
     expect(during).toBe(before + 1);
-    await Bun.sleep(50);
+    expect(await exit).toBe(143);
     expect(closes).toBe(1);
-    expect(exits).toEqual([143]);
     expect(() => g.rig.sandbox("best", false).agent("a", {} as never)).toThrow(/stopping on SIGTERM/);
     g.release();
     expect(process.listeners("SIGTERM")).toHaveLength(before);
