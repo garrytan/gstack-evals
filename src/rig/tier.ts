@@ -8,7 +8,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseManifest } from "../../scripts/gate.ts";
-import { looksLikeCredential } from "../trial/env.ts";
+import { isKeyEnv, looksLikeCredential } from "../trial/env.ts";
 import { checkout } from "./checkout.ts";
 import { recipeHash, recipeInputs, RIG_ROOT, type RecipeInputs } from "./recipe.ts";
 
@@ -82,7 +82,7 @@ export function judgeTier(cases: readonly JunitCase[], expected: readonly string
 
 /** This process's env without any name that looks like a credential, for the tier and the keyless probes. */
 export function keylessEnv(extra: Record<string, string> = {}): Record<string, string> {
-  const kept = Object.entries(process.env).filter((e): e is [string, string] => e[1] !== undefined && !looksLikeCredential(e[0]));
+  const kept = Object.entries(process.env).filter((e): e is [string, string] => e[1] !== undefined && !looksLikeCredential(e[0]) && !isKeyEnv(e[0]));
   return { ...Object.fromEntries(kept), ...extra };
 }
 

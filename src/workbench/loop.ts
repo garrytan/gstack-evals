@@ -1,0 +1,197 @@
+// A workbench loop's config and the checks compare open runs before anything is recorded (workbench plan v2, section 1).
+// A loop is one skill's R132 run of quick looks: up to 20 tries, each at most $100 and one day, on a fixed dev slice,
+// with a held-out slice that compare never opens. Open refuses a loop with no no-gstack arm (R44), no exposure
+// detector, or dev and held-out slices that share a task. It freezes the smallest effect that would change the decision
+// and the per-try smallest detectable difference (MDD) at a conservative SD, and refuses the loop when one try cannot
+// detect that effect (T3). It also sizes the real-model smoke, one unit per arm and model, inside the try's cap (T9):
+// every lease is sized at the session allowance, so the metering proxy never cap-stops a try mid-run.
+import { createHash } from "node:crypto";
+import { canonical } from "../trial/cache.ts";
+import { minimumDetectable, type PowerDesign } from "../runner/stats/sizing.ts";
+import { ITEM_NAME, type Quote } from "../runner/ledger/record.ts";
+
+export const MAX_TRY_USD = 100;
+export const MAX_TRY_HOURS = 24;
+export const MAX_TRIES = 20;
+/** The arm roles every try runs: the edit under test, the current best, and the plain no-gstack arm (R44). */
+export const ARM_ROLES = ["candidate", "best", "none"] as const;
+export type ArmRole = (typeof ARM_ROLES)[number];
+/** A keep needs the paired 95% interval's lower end above zero, so the MDD is sized one-sided at 2.5% and 80% power. */
+export const DEFAULT_DESIGN: PowerDesign = { alpha: 0.025, power: 0.8 };
+
+export type Host = "claude" | "codex";
+
+export interface ReviewUnitsRunnerConfig {
+  kind: "review-units";
+  suite: string;
+  units: string[];
+  /** owner/repo=clone path, as review-units --source takes them. */
+  sources: string[];
+  timeout_s: number;
+  /** The gstack-evals commit the arms run on; the review-units parser and told prompt are pinned by the code at this sha. */
+  evals_sha: string;
+  /** review-units --codex-arms for Codex CLI models: each arm's effort, settings and the pinned Codex binary. */
+  codex_arms?: string;
+}
+
+export interface L1RunnerConfig {
+  kind: "l1";
+  /** The task set the prepare command materializes, as a session-key pin. */
+  task_set: string;
+  timeout_s: number;
+  evals_sha: string;
+  /** The loop's prepare command: it reads the request file named by WORKBENCH_REQUEST and builds the run dir for launch.sh. */
+  prepare_argv: string[];
+  /** quick/laneb/l1/table.ts's table config for the run dir. */
+  table_config: string;
+  /** The L1 arm name each role runs as. */
+  arm_map: Record<"candidate" | "best" | "none", string>;
+}
+
+export type RunnerConfig = ReviewUnitsRunnerConfig | L1RunnerConfig;
+
+export type GraderConfig =
+  /** The runner's own deterministic outcome: the L1 verifier reward, or a review-units session's check. */
+  | { kind: "native"; id: string }
+  /** A scorer command that reads sessions.jsonl and writes scores.jsonl; its code is pinned by sha256. */
+  | { kind: "command"; id: string; argv: string[]; sha256: string };
+
+export type ExposureConfig =
+  /** The adapter's own signal that the session opened the arm's skill, plus a procedure pattern its transcript must hold. */
+  | { kind: "opened"; procedure_pattern: string; min_rate: number }
+  | { kind: "transcript-regex"; open_pattern: string; procedure_pattern: string; min_rate: number }
+  /** The harness's own structured signals, for a runner with no transcript (L1): the skill loaded and its procedure record is complete. */
+  | { kind: "harness"; min_rate: number };
+
+export interface LoopConfig {
+  schema: 1;
+  loop_id: string;
+  skill: { name: string; repo: string; path: string; base_sha: string };
+  models: { id: string; host: Host }[];
+  runner: RunnerConfig;
+  arms: string[];
+  dev_slice: { tasks: string[]; task_digests: string[] };
+  heldout_slice: { tasks: number; task_digests: string[] };
+  grader: GraderConfig;
+  exposure: ExposureConfig | null;
+  trials_per_task: number;
+  per_try_cap_usd: number;
+  session_allowance_usd: number;
+  /** The measured cost of one real session, from a pilot or an earlier run; sizes the tier 1 smoke. */
+  smoke_session_usd: number;
+  /** Hours one try takes end to end, the arms' sessions on the runner host included. */
+  try_hours: number;
+  ledger: { item: string };
+  decision: { min_effect: number; sd_conservative: number; keep: "per-model" | "joint" };
+  approval: Quote;
+}
+
+/** What open freezes beside the config: the slices' digests, the MDD, the smoke and try worst cases. */
+export interface Frozen {
+  config_sha256: string;
+  dev_slice_digest: string;
+  heldout_slice_digest: string;
+  design: PowerDesign;
+  min_effect: number;
+  sd_conservative: number;
+  mdd: number;
+  /** The tier 1 smoke's worst case, one unit per arm and model at the allowance, inside the try cap. */
+  smoke_micros: number;
+  /** The smoke's expected cost at the measured cost of one session. */
+  smoke_expected_micros: number;
+  try_worst_micros: number;
+  keep: "per-model" | "joint";
+}
+
+export interface LoopProblem {
+  code: "E_LOOP_CONFIG" | "E_LOOP_NO_NONE_ARM" | "E_LOOP_NO_EXPOSURE" | "E_LOOP_SLICE_OVERLAP" | "E_LOOP_MDD" | "E_LOOP_TRY_CAP";
+  message: string;
+}
+
+const sha = (text: string) => createHash("sha256").update(text).digest("hex");
+export const sliceDigest = (taskDigests: readonly string[]) => sha(canonical([...taskDigests].sort()));
+const SHA40 = /^[0-9a-f]{40}$/;
+const SHA256 = /^[0-9a-f]{64}$/;
+const positive = (x: unknown) => typeof x === "number" && Number.isFinite(x) && x > 0;
+const micros = (usdAmount: number) => Math.round(usdAmount * 1_000_000);
+
+/** Sessions one try can run at most: every arm on every task, trial and model, plus the smoke's one unit per arm and model. */
+export function trySessions(c: Pick<LoopConfig, "arms" | "models" | "dev_slice" | "trials_per_task">): { grid: number; smoke: number } {
+  return { grid: c.arms.length * c.models.length * c.dev_slice.tasks.length * c.trials_per_task, smoke: c.arms.filter((a) => a !== "none").length * c.models.length };
+}
+
+/** Checks a loop config and computes what open freezes. Problems come back in a fixed order; any problem refuses the loop. */
+export function checkLoop(c: LoopConfig): { problems: LoopProblem[]; frozen: Frozen | null } {
+  const problems: LoopProblem[] = [];
+  const bad = (code: LoopProblem["code"], message: string) => problems.push({ code, message });
+  if (c?.schema !== 1) return { problems: [{ code: "E_LOOP_CONFIG", message: "loop.json needs schema 1" }], frozen: null };
+  if (typeof c.loop_id !== "string" || !ITEM_NAME.test(c.loop_id)) bad("E_LOOP_CONFIG", "loop_id must be a lowercase name of letters, digits, dots, dashes and underscores");
+  if (!c.skill || !/^[a-z][a-z0-9_-]*$/.test(c.skill.name ?? "") || !c.skill.repo || !c.skill.path || !SHA40.test(c.skill.base_sha ?? "")) bad("E_LOOP_CONFIG", "skill needs a name, repo, path and the full 40-character base_sha");
+  if (!Array.isArray(c.models) || !c.models.length || c.models.some((m) => !m?.id || (m.host !== "claude" && m.host !== "codex")) || new Set(c.models.map((m) => m.id)).size !== c.models.length) bad("E_LOOP_CONFIG", "models needs one or more distinct {id, host} entries, host claude or codex");
+  if (c.runner?.kind !== "review-units" && c.runner?.kind !== "l1") bad("E_LOOP_CONFIG", "runner.kind must be review-units or l1");
+  else if (!SHA40.test(c.runner.evals_sha ?? "") || !Number.isSafeInteger(c.runner.timeout_s) || c.runner.timeout_s < 60) bad("E_LOOP_CONFIG", "runner needs evals_sha (the gstack-evals commit the arms run on) and timeout_s of at least 60");
+  else if (c.runner.kind === "l1" && (!c.runner.prepare_argv?.length || !c.runner.table_config || !c.runner.task_set || !ARM_ROLES.every((role) => (c.runner as L1RunnerConfig).arm_map?.[role]))) bad("E_LOOP_CONFIG", "an l1 runner needs task_set, prepare_argv, table_config and an arm_map naming the L1 arm for candidate, best and none");
+  else if (c.runner.kind === "review-units" && (!c.runner.suite || !c.runner.units?.length || !c.runner.sources?.length)) bad("E_LOOP_CONFIG", "a review-units runner needs suite, units and sources");
+  else if (c.runner.kind === "review-units" && c.models?.some((m) => m.host === "codex") && !c.runner.codex_arms) bad("E_LOOP_CONFIG", "a review-units runner with a Codex CLI model needs codex_arms, the --codex-arms file that pins each arm's settings and the Codex binary");
+  const arms = Array.isArray(c.arms) ? c.arms : [];
+  const unknown = arms.filter((a) => !(ARM_ROLES as readonly string[]).includes(a));
+  if (unknown.length || new Set(arms).size !== arms.length || !arms.includes("candidate") || !arms.includes("best")) bad("E_LOOP_CONFIG", "arms names candidate, best and none, each once" + (unknown.length ? "; unknown: " + unknown.join(", ") : ""));
+  if (!arms.includes("none")) bad("E_LOOP_NO_NONE_ARM", "the loop has no none arm; every head-to-head scores a no-gstack arm on the same model, tasks and harness (R44)");
+  if (!c.exposure || (c.exposure.kind !== "opened" && c.exposure.kind !== "transcript-regex" && c.exposure.kind !== "harness") || (c.exposure.kind !== "harness" && !c.exposure.procedure_pattern) || !(c.exposure.min_rate > 0 && c.exposure.min_rate <= 1) || (c.exposure.kind === "transcript-regex" && !c.exposure.open_pattern)) {
+    bad("E_LOOP_NO_EXPOSURE", "the loop has no exposure detector: name one (opened or transcript-regex with a procedure_pattern, or harness) and a min_rate in (0, 1], so a try reports whether the model used the skill and ran its procedure");
+  } else if ((c.exposure.kind === "harness") !== (c.runner?.kind === "l1")) {
+    bad("E_LOOP_NO_EXPOSURE", c.exposure.kind === "harness" ? "the harness detector reads the L1 runner's own open and procedure signals; a review-units loop names opened or transcript-regex" : "the L1 runner keeps no transcript for a procedure_pattern to match; an l1 loop names the harness detector");
+  } else if (c.exposure.kind !== "harness") {
+    for (const p of [c.exposure.procedure_pattern, c.exposure.kind === "transcript-regex" ? c.exposure.open_pattern : ""].filter(Boolean)) {
+      try {
+        new RegExp(p);
+      } catch {
+        bad("E_LOOP_NO_EXPOSURE", "exposure pattern " + JSON.stringify(p) + " is not a regular expression");
+      }
+    }
+  }
+  const dev = c.dev_slice;
+  const held = c.heldout_slice;
+  const devOk = Array.isArray(dev?.tasks) && Array.isArray(dev?.task_digests) && dev.tasks.length >= 2 && dev.tasks.length === dev.task_digests.length && new Set(dev.tasks).size === dev.tasks.length && dev.task_digests.every((d) => SHA256.test(d)) && new Set(dev.task_digests).size === dev.task_digests.length;
+  const heldOk = Array.isArray(held?.task_digests) && held.task_digests.length > 0 && held.tasks === held.task_digests.length && held.task_digests.every((d) => SHA256.test(d)) && new Set(held.task_digests).size === held.task_digests.length;
+  if (!devOk) bad("E_LOOP_CONFIG", "dev_slice needs at least 2 distinct task ids and one distinct sha256 per task");
+  if (!heldOk) bad("E_LOOP_CONFIG", "heldout_slice needs its task count and one distinct sha256 per task; compare never opens the tasks");
+  if (devOk && heldOk) {
+    const shared = dev.task_digests.filter((d) => held.task_digests.includes(d));
+    if (shared.length) bad("E_LOOP_SLICE_OVERLAP", shared.length + " task digest(s) are in both the dev and the held-out slice, so the held-out confirmation would not be held out: " + shared.slice(0, 3).join(", "));
+  }
+  if (c.grader?.kind === "command") {
+    if (!c.grader.id || !Array.isArray(c.grader.argv) || !c.grader.argv.length || !SHA256.test(c.grader.sha256 ?? "")) bad("E_LOOP_CONFIG", "a command grader needs an id, argv and its code's sha256");
+  } else if (c.grader?.kind !== "native" || !c.grader.id) bad("E_LOOP_CONFIG", "grader.kind must be native or command, with an id");
+  if (!Number.isSafeInteger(c.trials_per_task) || c.trials_per_task < 1) bad("E_LOOP_CONFIG", "trials_per_task must be a whole number of at least 1");
+  if (!positive(c.session_allowance_usd) || !positive(c.smoke_session_usd)) bad("E_LOOP_CONFIG", "session_allowance_usd and smoke_session_usd must be positive dollars");
+  if (!c.ledger || !ITEM_NAME.test(c.ledger.item ?? "")) bad("E_LOOP_CONFIG", "ledger.item must name the loop's approved line item");
+  if (!c.approval?.words || !c.approval.by || !c.approval.source) bad("E_LOOP_CONFIG", "approval needs the owner's words, who said them and where");
+  const d = c.decision;
+  if (!d || !positive(d.min_effect) || !positive(d.sd_conservative) || (d.keep !== "per-model" && d.keep !== "joint")) bad("E_LOOP_CONFIG", "decision needs min_effect and sd_conservative above 0 and keep per-model or joint, frozen at open");
+  if (!positive(c.per_try_cap_usd) || c.per_try_cap_usd > MAX_TRY_USD) bad("E_LOOP_TRY_CAP", "per_try_cap_usd must be above $0 and at most $" + MAX_TRY_USD + " (R112), not " + c.per_try_cap_usd);
+  if (!positive(c.try_hours) || c.try_hours > MAX_TRY_HOURS) bad("E_LOOP_TRY_CAP", "try_hours must be above 0 and at most " + MAX_TRY_HOURS + " (a quick look takes at most one day), not " + c.try_hours);
+  if (problems.length) return { problems, frozen: null };
+
+  const n = trySessions(c);
+  const smoke = n.smoke * micros(c.session_allowance_usd);
+  const worst = smoke + n.grid * micros(c.session_allowance_usd);
+  if (c.smoke_session_usd > c.session_allowance_usd) bad("E_LOOP_TRY_CAP", "a session measured at $" + c.smoke_session_usd + " does not fit the $" + c.session_allowance_usd + " session allowance; raise the allowance or trim the task");
+  if (worst > micros(c.per_try_cap_usd)) bad("E_LOOP_TRY_CAP", "one try's worst case is $" + (worst / 1e6).toFixed(2) + " (" + n.smoke + " smoke and " + n.grid + " grid sessions, each at the $" + c.session_allowance_usd + " allowance), above the $" + c.per_try_cap_usd + " try cap; trim tasks, trials or models");
+  const mdd = minimumDetectable(dev.tasks.length, d.sd_conservative, DEFAULT_DESIGN);
+  if (mdd > d.min_effect) bad("E_LOOP_MDD", "one try on " + dev.tasks.length + " tasks at SD " + d.sd_conservative + " detects " + mdd.toFixed(3) + " at best, more than the " + d.min_effect + " effect that would change the decision; add dev tasks or trials, or this loop can only chase noise");
+  const frozen: Frozen = {
+    config_sha256: sha(canonical(c)),
+    dev_slice_digest: sliceDigest(dev.task_digests),
+    heldout_slice_digest: sliceDigest(held.task_digests),
+    design: DEFAULT_DESIGN,
+    min_effect: d.min_effect,
+    sd_conservative: d.sd_conservative,
+    mdd,
+    smoke_micros: smoke,
+    smoke_expected_micros: n.smoke * micros(c.smoke_session_usd),
+    try_worst_micros: worst,
+    keep: d.keep,
+  };
+  return { problems, frozen: problems.length ? null : frozen };
+}

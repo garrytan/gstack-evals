@@ -1,0 +1,106 @@
+// The workbench's statistics: each try's paired, task-clustered comparison per model (src/runner/stats/paired.ts and
+// task-means.ts), try 0's noise floor, the numeric keep rule's outcome, and graduation sizing (T3, T4, F13).
+import { normalQuantile, clusteredPairedDelta } from "../runner/stats/paired.ts";
+import { pairTaskMeans, type TrialValue } from "../runner/stats/task-means.ts";
+import { minimumDetectable, requiredTasks } from "../runner/stats/sizing.ts";
+import type { ArmSession, FailureClass } from "./arms.ts";
+import { DEFAULT_DESIGN, type ArmRole } from "./loop.ts";
+import type { StopRule } from "./plan.ts";
+
+export const DRAWS = 4000;
+
+export interface Comparison {
+  n_tasks: number;
+  dropped: string[];
+  mean_best: number;
+  mean_candidate: number;
+  /** candidate minus best. */
+  delta: number;
+  ci95: [number, number] | null;
+  /** Sample SD of the per-task paired differences; null with fewer than two tasks. */
+  sd_diff: number | null;
+}
+
+export type Outcome = "keep" | "revert" | "inconclusive" | "not_exposed";
+
+export interface ModelResult {
+  model: string;
+  comparison: Comparison;
+  exposure: Record<ArmRole, number | null>;
+  /** The none arm's mean on the slice, and whether its sessions came from the cache. */
+  none_mean: number | null;
+  failures: Record<ArmRole, Partial<Record<FailureClass, number>>>;
+  outcome: Outcome;
+}
+
+/** One arm's trials; with several models, each model's trials keep their own indices inside the task's cluster. */
+const values = (sessions: ArmSession[], arm: ArmRole): TrialValue[] => {
+  const models = [...new Set(sessions.map((s) => s.model))].sort();
+  return sessions.filter((s) => s.arm === arm).map((s) => ({ task: s.task, trial: models.indexOf(s.model) * 1_000_000 + s.trial, value: s.value }));
+};
+const mean = (xs: number[]) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null);
+
+/** Candidate against best on one set of sessions: task means paired by task, a task with no valid trial in either arm dropped and listed. */
+export function compare(sessions: ArmSession[], seed: number): Comparison {
+  const paired = pairTaskMeans(values(sessions, "best"), values(sessions, "candidate"), { min_trials: 1, on_missing: "drop_task" });
+  const d = clusteredPairedDelta(paired.pairs, { seed, draws: DRAWS });
+  const diffs = paired.pairs.map((p) => p.b - p.a);
+  const sd = diffs.length > 1 ? Math.sqrt(diffs.reduce((s, x) => s + (x - d.delta) ** 2, 0) / (diffs.length - 1)) : null;
+  return { n_tasks: paired.pairs.length, dropped: paired.dropped.map((x) => x.task), mean_best: d.mean_a, mean_candidate: d.mean_b, delta: d.delta, ci95: d.ci95, sd_diff: sd };
+}
+
+/** The A/A noise floor try 0 measured: the farthest end of its 95% interval from zero. */
+export const noiseOf = (c: Comparison): number => (c.ci95 ? Math.max(Math.abs(c.ci95[0]), Math.abs(c.ci95[1])) : Math.abs(c.delta));
+
+/** One comparison under a try's numeric stop rule. Low exposure is its own outcome, never a revert (F13). */
+export function outcomeOf(rule: StopRule, c: Comparison, noise: number, candidateExposure: number | null, minRate: number): Outcome {
+  if (candidateExposure === null || candidateExposure < minRate) return "not_exposed";
+  const keep = rule.kind === "ci_low_above_zero" ? c.ci95 !== null && c.ci95[0] > 0 : c.delta > (rule.kind === "delta_above_noise" ? noise : Math.max(rule.threshold, noise));
+  if (keep) return "keep";
+  return (c.ci95 ? c.ci95[1] < 0 : c.delta < 0) ? "revert" : "inconclusive";
+}
+
+/** The try's outcome across models. per-model keeps only when every model keeps; any model not exposed makes the try not exposed. */
+export function combine(outcomes: Outcome[]): Outcome {
+  if (outcomes.includes("not_exposed")) return "not_exposed";
+  if (outcomes.every((o) => o === "keep")) return "keep";
+  return outcomes.includes("revert") ? "revert" : "inconclusive";
+}
+
+export function exposureRate(sessions: ArmSession[], arm: ArmRole, isExposed: (s: ArmSession) => boolean): number | null {
+  const counted = sessions.filter((s) => s.arm === arm && s.failure !== "upstream" && s.failure !== "cap_stop");
+  return counted.length ? counted.filter(isExposed).length / counted.length : null;
+}
+
+export function failureCounts(sessions: ArmSession[], arm: ArmRole): Partial<Record<FailureClass, number>> {
+  const out: Partial<Record<FailureClass, number>> = {};
+  for (const s of sessions) if (s.arm === arm && s.failure) out[s.failure] = (out[s.failure] ?? 0) + 1;
+  return out;
+}
+
+export const armMean = (sessions: ArmSession[], arm: ArmRole) => mean(sessions.filter((s) => s.arm === arm && s.value !== null).map((s) => s.value!));
+
+/**
+ * The upper end of a one-sided 95% interval on the SD pooled from every try's per-task differences: sqrt(SS / chi2_0.05(df)),
+ * with the chi-square quantile from Wilson and Hilferty's approximation. null with no degrees of freedom.
+ */
+export function pooledSdUpper(samples: { n: number; sd: number | null }[]): { pooled: number; upper: number; df: number } | null {
+  let ss = 0;
+  let df = 0;
+  for (const s of samples) {
+    if (s.sd === null || s.n < 2) continue;
+    ss += (s.n - 1) * s.sd ** 2;
+    df += s.n - 1;
+  }
+  if (df === 0) return null;
+  const z = normalQuantile(0.05);
+  const chi2 = df * (1 - 2 / (9 * df) + z * Math.sqrt(2 / (9 * df))) ** 3;
+  return { pooled: Math.sqrt(ss / df), upper: Math.sqrt(ss / Math.max(chi2, 1e-9)), df };
+}
+
+/** Graduation sizing from the frozen decision effect and the conservative pooled SD, never from the best try's delta (T4). */
+export function graduationSize(minEffect: number, sdUpper: number, heldoutTasks: number) {
+  const needed = requiredTasks(sdUpper, minEffect, DEFAULT_DESIGN);
+  const mdd = minimumDetectable(heldoutTasks, sdUpper, DEFAULT_DESIGN);
+  return { needed, mdd, fits: needed <= heldoutTasks && mdd <= minEffect };
+}
