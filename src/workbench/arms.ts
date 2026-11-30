@@ -12,9 +12,9 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
-import { isAbsolute, join, resolve, sep } from "node:path";
+import { basename, isAbsolute, join, resolve, sep } from "node:path";
 import { canonical, judgeKey, sessionKey, SESSION_KEY_PARTS, type SessionKey, type SessionKeyInput } from "../trial/cache.ts";
-import { readReviewJournal, sessionDir } from "../trial/review/run.ts";
+import { sessionDir, type ReviewEntry } from "../trial/review/run.ts";
 import { loadSuite, resolveUnit, SUITES_DIR } from "../../lanes/review-noloss/suite.ts";
 import { CAP_STOP_EXIT } from "../runner/spend.ts";
 import type { L1SessionRow, TrialRecord } from "../types.ts";
@@ -264,6 +264,23 @@ export function reviewFailure(r: Pick<TrialRecord, "termination" | "provider_sto
   }
 }
 
+/**
+ * Every entry of a review-units journal (cells.ndjson), in order, repeated cells kept. readReviewJournal merges a repeated
+ * cell into its last entry, which would hide a duplicate cell from the smoke's and the grid's one-session-per-cell checks.
+ */
+function journalEntries(out: string): ReviewEntry[] {
+  const file = join(out, "cells.ndjson");
+  if (!existsSync(file)) return [];
+  return readFileSync(file, "utf8").split("\n").flatMap((line) => {
+    if (!line.trim()) return [];
+    try {
+      return [JSON.parse(line) as ReviewEntry];
+    } catch {
+      return [];
+    }
+  });
+}
+
 export function reviewUnitsRunner(c: LoopConfig & { runner: ReviewUnitsRunnerConfig }, o: { root: string; exec?: Exec; env?: Record<string, string | undefined>; checkout?: Checkout }): ArmRunner {
   const r = c.runner;
   const exec = o.exec ?? execLogged;
@@ -322,11 +339,11 @@ export function reviewUnitsRunner(c: LoopConfig & { runner: ReviewUnitsRunnerCon
           writeFileSync(codexFile(req, g.host), JSON.stringify({ ...file, arms: Object.fromEntries(req.arms.map((a) => [armName(a), file.arms?.[armName(a)]])) }, null, 2) + "\n");
         }
         const code = await exec(argvFor(req, g.host, g.models.map((m) => m.id)), { cwd: o.root, env: o.env ?? process.env, log, ...(req.deadline_ms !== undefined ? { deadline_ms: req.deadline_ms } : {}) });
-        const journal = readReviewJournal(out);
-        if (code !== 0) throw new (code === CAP_STOP_EXIT ? RunnerCapStop : Error)("review-units exited " + code + (journal.size ? " after journaling " + journal.size + " session(s); a stopped grid is incomplete, and its outputs stay in " + out : " with no session journaled") + "; see " + log);
+        const journal = journalEntries(out);
+        if (code !== 0) throw new (code === CAP_STOP_EXIT ? RunnerCapStop : Error)("review-units exited " + code + (journal.length ? " after journaling " + journal.length + " session(s); a stopped grid is incomplete, and its outputs stay in " + out : " with no session journaled") + "; see " + log);
         const unitsFile = join(out, "units.json");
         const taskDir = new Map(existsSync(unitsFile) ? (JSON.parse(readFileSync(unitsFile, "utf8")) as { units: { id: string; task: string }[] }).units.map((u) => [u.id, u.task]) : []);
-        for (const e of journal.values()) {
+        for (const e of journal) {
           const role = e.cell.arm as ArmRole;
           const failure = reviewFailure(e.record);
           const task = taskDir.get(e.cell.unit);
@@ -390,6 +407,9 @@ export function smokeCellProblems(sessions: readonly ArmSession[], models: reado
   ];
 }
 
+/** launch.sh's exit when its own ledger service did not bind the ledger port, which it checks after the probe above. */
+export const LAUNCH_UNBOUND_EXIT = 8;
+
 export function l1Runner(c: LoopConfig & { runner: L1RunnerConfig }, o: { root: string; exec?: Exec; env?: Record<string, string | undefined>; checkout?: Checkout; portTaken?: (host: string, port: string) => boolean | null }): ArmRunner {
   const r = c.runner;
   const exec = o.exec ?? execLogged;
@@ -445,6 +465,8 @@ export function l1Runner(c: LoopConfig & { runner: L1RunnerConfig }, o: { root: 
             throw new UnsettledRun("launch.sh exited " + code + " with VM block(s) " + vms.join(", ") + " still open on " + ledger + ", and it settles a block only once its VM is down, so VM " + (name ?? "(its name is not in the log)") + " may still be up and billing" + (capStop ? "; the batch also stopped at a cap (" + capStop + ")" : "") + "; the VM may hold the only copy of the trial outputs and the proxy's session journal, so first pull them and reconcile the sessions with the commands launch.sh printed in " + log + ", then take the VM down (ubi-runner.sh down " + (name ?? "<vm>") + "), settle each open VM block in that ledger at the VM's hours; the try's lease stays held at its whole reservation and closes through reconcileLate, with the owner's words, once it expires", capStop !== null);
           }
           if (capStop) throw new RunnerCapStop("launch.sh stopped at the lease's cap (" + capStop + "); see " + log);
+          const unbound = code === LAUNCH_UNBOUND_EXIT && existsSync(log) ? /^E_LEDGER_PORT_BUSY (.*)$/m.exec(readFileSync(log, "utf8"))?.[1] : undefined;
+          if (unbound) throw new Error("E_LEDGER_PORT_BUSY " + unbound);
         }
         if (code !== 0) throw new Error("L1 step " + (i + 1) + " (" + argv.slice(0, 2).join(" ") + ") exited " + code + "; see " + join(req.dir, "l1-step-" + (i + 1) + ".log"));
       }
@@ -489,11 +511,28 @@ export function writeCachedArm(dir: string, entry: CachedArm): void {
   renameSync(path + ".tmp", path);
 }
 
-/** Why a command grader's pinned code is not on disk, or null: some file in its argv, read from root, must hash to its sha256. */
+/** Runtimes whose next argv token is the script they run. */
+export const GRADER_RUNTIMES: readonly string[] = ["bun", "node", "deno", "python", "python3", "bash", "sh", "ruby", "perl"];
+
+/**
+ * The argv token that is a command grader's script: argv[1] when argv[0]'s basename is one of GRADER_RUNTIMES, so
+ * ["bun", "score.ts"] runs score.ts, otherwise argv[0], the executable itself. A runtime flag or subcommand before the
+ * script (["node", "--x", "score.js"], ["bun", "run", "score.ts"]) is not searched past: a flag names no script, and a
+ * subcommand is read as the script, so its pin fails.
+ */
+export function graderScript(argv: readonly string[]): string | null {
+  const script = GRADER_RUNTIMES.includes(basename(argv[0] ?? "")) ? argv[1] : argv[0];
+  return script && !script.startsWith("-") ? script : null;
+}
+
+/** Why a command grader's pinned code is not what runs, or null: its script (graderScript), read from root, must hash to its sha256. */
 export function graderPinProblem(g: GraderConfig, root: string): string | null {
   if (g.kind !== "command") return null;
-  const pinned = g.argv.map((x) => resolve(root, x)).some((p) => existsSync(p) && statSync(p).isFile() && sha(readFileSync(p)) === g.sha256);
-  return pinned ? null : "no file in grader " + g.id + "'s argv hashes to its pinned sha256 " + g.sha256 + ", so its scores would come from code the cached arms were not graded with";
+  const script = graderScript(g.argv);
+  if (script === null) return "grader " + g.id + "'s argv " + JSON.stringify(g.argv) + " names no script: write it as [<runtime>, <script>, ...] with the script right after one of " + GRADER_RUNTIMES.join(", ") + ", or as [<script>, ...]";
+  const path = resolve(root, script);
+  const pinned = existsSync(path) && statSync(path).isFile() && sha(readFileSync(path)) === g.sha256;
+  return pinned ? null : "grader " + g.id + "'s script " + path + " does not hash to its pinned sha256 " + g.sha256 + ", so its scores would come from code the cached arms were not graded with";
 }
 
 /** The grader's key: its id, its code's sha256 and the evals commit, so a changed grader regrades and never reruns. */

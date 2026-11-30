@@ -50,6 +50,8 @@ interface Fake {
   capStop?: "throw" | "session";
   /** The smoke returns its first session twice. */
   repeatSmoke?: boolean;
+  /** The grid returns its first session twice. */
+  repeatGrid?: boolean;
   /** The grid names one raw output that does not exist. */
   missingFile?: boolean;
   /** Every none session in the grid is contaminated, so the arm has no score. */
@@ -91,6 +93,7 @@ function fakeRunner(fake: Fake): ArmRunner {
       if (stage === "grid" && fake.capStop === "throw") throw new RunnerCapStop("the proxy stopped a session at the cap");
       if (stage === "grid" && fake.capStop === "session") sessions[0]!.failure = "cap_stop";
       if (stage === "grid" && fake.dropGrid) sessions.pop();
+      if (stage === "grid" && fake.repeatGrid) sessions.push(sessions[0]!);
       if (stage === "grid" && fake.missingFile) sessions[0]!.files.push(join(req.dir, "never-written.txt"));
       return sessions;
     },
@@ -294,7 +297,7 @@ describe("candidate tries", () => {
     writeFileSync(join(s.dir, "scorer.ts"), "export {}\n");
     const before = s.rows().length;
     expect(await runTry(s.loop, { skill_sha: BASE, plan: PLAN }, s.deps)).toBe(2);
-    expect(s.err.at(-1)).toMatch(/^E_TRY_PIN no file in grader scorer's argv/);
+    expect(s.err.at(-1)).toMatch(/^E_TRY_PIN grader scorer's script .*scorer\.ts does not hash to its pinned sha256/);
     expect(s.rows()).toHaveLength(before);
   });
 
@@ -524,6 +527,30 @@ describe("hardening before try 0 (GST-4282)", () => {
       expect(s.err.at(-1)).toStartWith("CAP_STOP");
       expect(s.rows().at(-1)).toMatchObject({ kind: "incomplete", code: "CAP_STOP", stage: "grid-claude", grid_ran: true });
     }
+  });
+
+  test("a grid step that ends sessions at a cap and also passes its deadline is a cap stop, so cap memory refuses the next try (GST-4351)", async () => {
+    const s = await afterTryZero();
+    const t0 = Date.parse("2026-12-01T00:00:00Z");
+    let t = t0;
+    s.deps.now = () => new Date(t);
+    s.fake.capStop = "session";
+    s.fake.onRun = (req) => {
+      if (req.tasks.length > 1) t += 7 * 3_600_000;
+    };
+    expect(await runTry(s.loop, { skill_sha: GOOD, plan: PLAN }, s.deps)).toBe(10);
+    expect(s.err.at(-1)).toMatch(/^CAP_STOP .*grid-claude ended 1 session\(s\) at a cap stop/);
+    expect(s.rows().at(-1)).toMatchObject({ kind: "incomplete", code: "CAP_STOP", stage: "grid-claude" });
+    expect(await runTry(s.loop, { skill_sha: GOOD, plan: PLAN }, s.deps)).toBe(2);
+    expect(s.err.at(-1)).toStartWith("E_LOOP_CAPPED");
+  });
+
+  test("a grid that returns one cell twice is incomplete before grading (GST-4351)", async () => {
+    const s = await afterTryZero();
+    s.fake.repeatGrid = true;
+    expect(await runTry(s.loop, { skill_sha: GOOD, plan: PLAN }, s.deps)).toBe(2);
+    expect(s.err.at(-1)).toMatch(/^E_TRY_INCOMPLETE .*grid-claude returned 1 cell\(s\) more than once/);
+    expect(s.rows().at(-1)).toMatchObject({ kind: "incomplete", code: "E_TRY_INCOMPLETE", stage: "grid-claude" });
   });
 
   test("a try past its try_hours deadline stops at the next step, and the runner gets the deadline", async () => {

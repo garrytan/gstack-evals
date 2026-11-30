@@ -297,16 +297,19 @@ async function runTryLocked(dir: string, a: TryArgs, deps: LoopDeps): Promise<nu
       if (runError) throw new Stop("E_TRY_INCOMPLETE", 2, st.label + " failed: " + (runError as Error).message + unsettled);
       if (!settled.ok) throw new Stop(settled.code, 2, st.label + "'s lease " + admitted.lease.lease_id + " did not settle: " + settled.message);
       for (const x of sessions) files.push(...x.files);
-      pastDeadline("the end of " + st.label);
       const capped = sessions.filter((x) => x.failure === "cap_stop");
       if (capped.length) throw new Stop("CAP_STOP", 10, st.label + " ended " + capped.length + " session(s) at a cap stop, so the try is incomplete: " + capped.slice(0, 3).map((x) => x.arm + " on " + x.model + " " + x.task).join("; "));
+      pastDeadline("the end of " + st.label);
       if (st.label.startsWith("smoke")) {
         const broken = smokeCellProblems(sessions, st.models, st.arms, st.tasks[0]!);
         if (broken.length) throw new Stop("E_TRY_SMOKE", 2, "the real-model smoke failed, so the grid spends nothing: " + broken.join("; "));
         const unexposed = st.arms.includes("candidate") ? st.models.filter((m) => !sessions.some((x) => x.model === m.id && x.arm === "candidate" && x.task === st.tasks[0] && x.trial === 1 && exposed(c.exposure!, x))) : [];
         if (unexposed.length) throw new Stop("E_TRY_SMOKE", 2, "the candidate's smoke shows no exposure on " + unexposed.map((m) => m.id).join(", ") + " (no session opened the skill and ran its procedure), so the grid spends nothing on a build the model does not use");
       } else {
-        const seen = new Set(sessions.map((x) => x.model + " " + x.arm + " " + x.task + " " + x.trial));
+        const keys = sessions.map((x) => x.model + " " + x.arm + " " + x.task + " " + x.trial);
+        const seen = new Set(keys);
+        const repeated = [...new Set(keys.filter((k, i) => keys.indexOf(k) !== i))];
+        if (repeated.length) throw new Stop("E_TRY_INCOMPLETE", 2, st.label + " returned " + repeated.length + " cell(s) more than once, so its grid is not one session per cell: " + repeated.slice(0, 3).join("; "));
         const missing = st.models.flatMap((m) => st.arms.flatMap((r) => st.tasks.flatMap((t) => Array.from({ length: st.trials }, (_, i) => m.id + " " + r + " " + t + " " + (i + 1))))).filter((k) => !seen.has(k));
         if (missing.length) throw new Stop("E_TRY_INCOMPLETE", 2, st.label + " returned no session for " + missing.length + " cell(s), so its grid is incomplete: " + missing.slice(0, 3).join("; "));
         fresh.push(...sessions);

@@ -19,6 +19,8 @@
 # destroyed, the hours from just before it started settle at rate x hours across every open block the ledger holds, in
 # order; only the last block can settle over its reserve, by the teardown that ran past it. A kept VM leaves its blocks
 # open at their full amounts.
+# Before the VM starts, launch.sh checks that its own ledger service bound 127.0.0.1:LEDGER_PORT; if it did not, it
+# starts no VM and exits 8 with an E_LEDGER_PORT_BUSY line.
 # Usage: UBI_OWNER=<thread code> launch.sh <run dir> <ledger prefix> <batch cap usd>
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -140,6 +142,19 @@ on_signal() {
 }
 trap on_signal INT TERM HUP
 not_stopping() { [ "$stopping" = no ] || exit 130; }
+# A port probe before launch.sh releases its socket, so another process can take the port before the service binds it.
+# Only this service's own "serving" line, printed once Bun.serve has bound, shows the VM's tunnel will reach this run's
+# ledger. Without it (the service exited, most often on a taken port, or never said so) no VM starts: exit 8.
+bound=no
+for _ in $(seq 1 $(( ${LEDGER_BIND_WAIT_SEC:-15} * 5 ))); do
+  if grep -Fqx "ledger: serving $ITEM on 127.0.0.1:$lport" "$run/ledger-service.log" 2>/dev/null; then bound=yes; break; fi
+  kill -0 "$lpid" 2>/dev/null || break
+  sleep 0.2
+done
+if [ "$bound" = no ] || ! kill -0 "$lpid" 2>/dev/null; then
+  say "E_LEDGER_PORT_BUSY launch.sh: its own ledger service did not bind 127.0.0.1:$lport (see $run/ledger-service.log), so the VM's tunnel could meter against another process; no VM started"
+  exit 8
+fi
 
 vm_up_at=$(date +%s)
 name=$("$S" up -s "${UBI_SIZE:-standard-16}" -S "${UBI_STORAGE:-600}")

@@ -213,12 +213,17 @@ writeFileSync(process.argv[3]!, JSON.stringify({ model: ${model}, arm: s.arm, ta
     rmSync(marker);
     const unpinned = await runTier0([loopTarget(loop(["bun", good.path], "0".repeat(64)), REPO_ROOT, tmp("smoke-scratch-"))]);
     expect(codes(unpinned.lines)).toEqual(["E_SMOKE_GRADER"]);
-    expect(unpinned.lines.find((l) => !l.ok)?.detail).toContain("hashes to its pinned sha256");
+    expect(unpinned.lines.find((l) => !l.ok)?.detail).toContain("does not hash to its pinned sha256");
     expect(existsSync(marker)).toBe(false);
     const other = grader("other.ts", JSON.stringify("another-model"));
     const mismatched = await runTier0([loopTarget(loop(["bun", other.path], other.sha256), REPO_ROOT, tmp("smoke-scratch-"))]);
     expect(codes(mismatched.lines)).toEqual(["E_SMOKE_GRADER"]);
     expect(mismatched.lines.find((l) => !l.ok)?.detail).toContain("0 for the session's model, arm, task and trial");
+    rmSync(marker, { force: true });
+    const decoy = await runTier0([loopTarget(loop(["bun", other.path, good.path], good.sha256), REPO_ROOT, tmp("smoke-scratch-"))]);
+    expect(codes(decoy.lines)).toEqual(["E_SMOKE_GRADER"]);
+    expect(decoy.lines.find((l) => !l.ok)?.detail).toContain("other.ts does not hash to its pinned sha256");
+    expect(existsSync(marker)).toBe(false);
   });
 
   test("a loop whose exposure detector cannot fire on a session holding its own patterns fails with E_SMOKE_EXPOSURE", async () => {
