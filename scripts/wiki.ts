@@ -453,7 +453,7 @@ function checkPrereg(lines: string[], date: string, p: (message: string) => void
 
   const judge = sectionLines(lines, "Judge check");
   const judges = judge ? labelled(judge, "Judge") : [];
-  if (lines.filter((l) => sectionHead("Judge check").test(l)).length > 1 && lines.some((l) => /^(?:[-*] )?(?:\*\*|__)?Labels by(?:\*\*|__)?:(?:\*\*|__)? *[`*_]*panel[`*_]*\.? *$/i.test(l)))
+  if (lines.filter((l) => sectionHead("Judge check").test(l)).length > 1 && lines.some((l) => /^(?:[-*] )?(?:\*\*|__)?Labels by(?:\*\*|__)?:(?:\*\*|__)?[ \t]*[`*_]*panel[`*_]*\.?[ \t]*$/i.test(l)))
     p('practice 5: "Labels by: panel" needs one "## Judge check" section; a second judge needs its own preregistration or a judge from outside the panel' + HOW);
   const emptyJudge = (j: string) => blank(j) && !/^none$/i.test(j);
   const hasJudge = judges.some((j) => !blank(j));

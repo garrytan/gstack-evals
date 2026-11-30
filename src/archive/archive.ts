@@ -588,9 +588,11 @@ function ownerAlive(marker: string): boolean {
  * The identity of p when it is a directory that holds a dead get's plaintext: a tombstone whose marker, if any, names no
  * live owner, or a directory whose marker is a small regular file, in exactly the form get writes, naming a dead owner.
  * Anything else, a symlinked, FIFO, partly written or live marker included, is not a leftover. Another user's leftover
- * still counts, so a check run as the wrong user reports it instead of passing.
+ * still counts, so a check run as the wrong user reports it instead of passing: a marker this process may not read
+ * (EACCES or EPERM, such as a 0700 directory or a 0600 marker another user's get wrote) is returned as unreadable, a
+ * leftover that cannot be verified, never as clean.
  */
-function deadSealedDir(p: string, name = basename(p)): { dev: number; ino: number } | undefined {
+function deadSealedDir(p: string, name = basename(p)): { dev: number; ino: number; unreadable?: string } | undefined {
   try {
     const st = lstatSync(p);
     if (!st.isDirectory()) return undefined;
@@ -603,7 +605,10 @@ function deadSealedDir(p: string, name = basename(p)): { dev: number; ino: numbe
       } finally {
         closeSync(fd);
       }
-    } catch {}
+    } catch (e) {
+      const code = (e as { code?: string }).code;
+      if (code === "EACCES" || code === "EPERM") return { dev: st.dev, ino: st.ino, unreadable: code };
+    }
     const valid = MARKER_FORMAT.test(marker);
     const dead = name.startsWith(LEFTOVER_TOMBSTONE) ? !(valid && ownerAlive(marker)) : valid && !ownerAlive(marker);
     return dead ? { dev: st.dev, ino: st.ino } : undefined;
@@ -612,7 +617,7 @@ function deadSealedDir(p: string, name = basename(p)): { dev: number; ino: numbe
   }
 }
 
-function scanLeftovers(shmRoot: string): { dir: string; dev: number; ino: number }[] {
+function scanLeftovers(shmRoot: string): { dir: string; dev: number; ino: number; unreadable?: string }[] {
   if (!existsSync(shmRoot)) return [];
   return readdirSync(shmRoot)
     .sort()
@@ -623,15 +628,21 @@ function scanLeftovers(shmRoot: string): { dir: string; dev: number; ino: number
     });
 }
 
-/** Sealed get directories left under /dev/shm by a process that died before its cleanup ran. A live owner's directory is not a leftover. */
+const unverifiable = (code: string) => " (unverifiable: its marker cannot be read, " + code + "; run leftovers as root or as the user that ran get)";
+
+/**
+ * Sealed get directories left under /dev/shm by a process that died before its cleanup ran. A live owner's directory is
+ * not a leftover. One whose marker this process may not read is listed too, marked unverifiable, so it is never clean.
+ */
 export function sealedLeftovers(shmRoot = SHM_ROOT): string[] {
-  return scanLeftovers(shmRoot).map((l) => l.dir);
+  return scanLeftovers(shmRoot).map((l) => l.dir + (l.unreadable ? unverifiable(l.unreadable) : ""));
 }
 
 /**
  * Removes each leftover and logs an incident line. A directory is first renamed to a tombstone and checked again
  * there, so a restore that claims the same name meanwhile is moved back untouched, never deleted. A leftover that cannot
  * be moved or removed is logged too, the rest are still removed, and then one E_ARCHIVE_CUSTODY names every failure.
+ * A directory whose marker this process may not read is never moved or deleted: it is logged and named as a failure.
  */
 export function removeLeftovers(custody: string, shmRoot = SHM_ROOT): string[] {
   const removed: string[] = [];
@@ -644,7 +655,12 @@ export function removeLeftovers(custody: string, shmRoot = SHM_ROOT): string[] {
       throw new ArchiveError("E_ARCHIVE_CUSTODY", "archive: cannot append to the custody log " + custody + ": " + describe(e));
     }
   };
-  for (const { dir, dev, ino } of scanLeftovers(shmRoot)) {
+  for (const { dir, dev, ino, unreadable } of scanLeftovers(shmRoot)) {
+    if (unreadable) {
+      log(dir, false);
+      failed.push(dir + unverifiable(unreadable));
+      continue;
+    }
     const tomb = basename(dir).startsWith(LEFTOVER_TOMBSTONE) ? dir : join(shmRoot, LEFTOVER_TOMBSTONE + crypto.randomUUID());
     if (tomb !== dir) {
       try {

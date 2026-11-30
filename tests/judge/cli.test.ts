@@ -1,7 +1,8 @@
 // End-to-end keyless tests for gstack-evals panel (src/judge/cli.ts): the real metering proxy, local ledger and spend
 // lease against a fake upstream, the cap stop, the Capy-subagent fallback, and the Judge check block run through the
 // real wiki:check rules.
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -149,7 +150,7 @@ describe("panel check through the metering proxy", () => {
     const score = io();
     expect(await panelCli(["score", "--out", join(w.d, "run1")], { env: KEYS, io: score.io })).toBe(2);
     expect(score.err[0]).toStartWith("E_PANEL_ITEMS " + join(w.d, "run1") + " stopped with CAP_STOP");
-    const spend = createSpend({ record: w.record, local: null, run_id: "panel-run1", requireAdmission: () => null });
+    const spend = createSpend({ record: w.record, local: null, run_id: JSON.parse(readFileSync(join(w.d, "run1", "run.json"), "utf8")).run_id, requireAdmission: () => null });
     expect(spend.admit("panel-proof", DOLLAR, { kind: "batch", journal: join(w.d, "b.jsonl") })).toMatchObject({ ok: false, code: "CAP_STOP", exit: 10 });
   });
 
@@ -434,6 +435,65 @@ describe("pre-live-panel hardening", () => {
     }
     expect(await panelCli(["packets", ...args, "--frozen", "2024-02-29"], { env: {}, io: io().io })).toBe(0);
     expect(JSON.parse(readFileSync(join(w.d, "pk", "receipt.json"), "utf8")).floor).toBe(40);
+  });
+
+  test("each check gets its own ledger run id, so two --out dirs with the same last name never share one; --run-id names it", async () => {
+    const w = world(4);
+    recordApproval(w.record, { action: "init", item: "panel-proof-2", cap_micros: 50 * DOLLAR, quotes: [{ words: "(test) approve a second panel run", by: "Captain", source: "test" }], admission: "warn" });
+    const a = join("a", "out");
+    const b = join("b", "out");
+    expect(await panelCli(w.args(a), { env: KEYS, io: io().io, requireAdmission: () => null, fetch: upstream() as never })).toBe(2);
+    expect(await panelCli(w.args(b).map((x) => (x === "panel-proof" ? "panel-proof-2" : x)), { env: KEYS, io: io().io, requireAdmission: () => null, fetch: upstream() as never })).toBe(2);
+    const runOf = (out: string) => JSON.parse(readFileSync(join(w.d, out, "run.json"), "utf8")).run_id as string;
+    expect(runOf(a)).toMatch(/^panel-out-[0-9a-f]{8}$/);
+    expect(runOf(b)).toMatch(/^panel-out-[0-9a-f]{8}$/);
+    expect(runOf(a)).not.toBe(runOf(b));
+    expect(createSpend({ record: w.record, local: null, run_id: runOf(b), requireAdmission: () => null }).admit("panel-proof", 1, { kind: "batch", journal: join(w.d, "b.jsonl") })).toMatchObject({ ok: false, code: "E_ITEM_BOUND" });
+    recordApproval(w.record, { action: "init", item: "panel-proof-3", cap_micros: 50 * DOLLAR, quotes: [{ words: "(test) approve a third panel run", by: "Captain", source: "test" }], admission: "warn" });
+    const c = io();
+    expect(await panelCli([...w.args("named").map((x) => (x === "panel-proof" ? "panel-proof-3" : x)), "--run-id", "proof-2026-11-30"], { env: KEYS, io: c.io, requireAdmission: () => null, fetch: upstream() as never })).toBe(2);
+    expect(runOf("named")).toBe("proof-2026-11-30");
+    expect(c.out.join("\n")).toContain("(run proof-2026-11-30)");
+    const bad = io();
+    expect(await panelCli([...w.args("bad"), "--run-id", "has space"], { env: KEYS, io: bad.io })).toBe(2);
+    expect(bad.err[0]).toStartWith("E_USAGE --run-id takes 1 to 128 letters");
+    expect(existsSync(join(w.d, "bad"))).toBe(false);
+  });
+
+  test("run.json says replied before result.json is written, so a kill after the lease settled never leaves a run score refuses as live", async () => {
+    const w = world(100);
+    const out = join(w.d, "run1");
+    const dies = { out: (s: string) => { if (s.startsWith("Spend on")) throw new Error("killed"); }, err: () => {} };
+    await expect(panelCli(w.args("run1"), { env: KEYS, io: dies, requireAdmission: () => null, fetch: upstream() as never })).rejects.toThrow("killed");
+    expect(JSON.parse(readFileSync(join(out, "run.json"), "utf8"))).toMatchObject({ mode: "check", state: "replied", failed_routes: [] });
+    expect(ledgerStatus(w.record, "panel-proof")[0]!.open_lease).toBeFalsy();
+    expect(await panelCli(["score", "--out", out], { env: KEYS, io: io().io })).toBe(0);
+  });
+
+  test("a cache that loses its permissions mid-write, so a temp file cannot be cleaned up, is a warning: the settled run still scores", async () => {
+    const w = world(100);
+    const cache = join(w.d, "cache");
+    const inCache = (p: unknown) => String(p).startsWith(cache) && String(p).endsWith(".tmp");
+    const realRename = fs.renameSync;
+    const realRm = fs.rmSync;
+    const rename = spyOn(fs, "renameSync").mockImplementation(((a: fs.PathLike, b: fs.PathLike) => {
+      if (inCache(a)) throw Object.assign(new Error("EACCES: permission denied, rename"), { code: "EACCES" });
+      return realRename(a, b);
+    }) as never);
+    const rm = spyOn(fs, "rmSync").mockImplementation(((p: fs.PathLike, o?: fs.RmOptions) => {
+      if (inCache(p)) throw Object.assign(new Error("EACCES: permission denied, unlink"), { code: "EACCES" });
+      return realRm(p, o);
+    }) as never);
+    const c = io();
+    try {
+      expect(await panelCli([...w.args("run1"), "--cache", cache], { env: KEYS, io: c.io, requireAdmission: () => null, fetch: upstream() as never })).toBe(0);
+    } finally {
+      rename.mockRestore();
+      rm.mockRestore();
+    }
+    expect(c.err.some((l) => l.startsWith("E_PANEL_CACHE ") && l.includes("was not cached"))).toBe(true);
+    expect(JSON.parse(readFileSync(join(w.d, "run1", "run.json"), "utf8"))).toMatchObject({ state: "replied" });
+    expect(existsSync(join(w.d, "run1", "judge-check.md"))).toBe(true);
   });
 
   test("E_PANEL_ITEMS says what panel score checks and that it does not digest-check the receipt or replies; a cache failure is a warning", () => {

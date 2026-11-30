@@ -90,6 +90,12 @@ describe("blinding", () => {
     expect(blindText(ordinary, [])).toBe(ordinary);
   });
 
+  test("a URL keeps a parenthesised part of its path, and a blind term is stripped where it is one part of a hyphenated word", () => {
+    expect(blindText("see https://example.com/wiki/Foo_(bar)/baz for it", [])).toBe("see " + REDACTED + " for it");
+    expect(blindText("[docs](https://example.com/a_(b)/c) and (www.example.com/x)", [])).toBe("[docs](" + REDACTED + ") and (" + REDACTED + ")");
+    expect(blindText("the baseline-result and a re-baseline beat baselines", ["baseline"])).toBe("the " + REDACTED + "-result and a re-" + REDACTED + " beat baselines");
+  });
+
   test("labels are minted from random bytes and every voter's order is a shuffle replayable from its recorded seed", () => {
     const calls: number[] = [];
     let n = 0;
@@ -164,6 +170,8 @@ describe("inputs", () => {
     refuse({ ...good, scores: ["opus"] }, "<lab>/<model>");
     refuse({ ...good, labels: ["pass", "fail", "Pass"] }, "labels repeats a label, ignoring case");
     refuse({ ...good, labels: ["pass", "fail", "fail "] }, "labels repeats a label, ignoring case");
+    refuse({ ...good, labels: ["pass ", "fail"], items: [...good.items.slice(0, 1), { id: "a1", anchor: "pass ", text: "x" }, good.items[2]] }, 'label "pass " has leading or trailing whitespace');
+    refuse({ ...good, labels: ["pass", "\tfail"] }, 'label "\\tfail" has leading or trailing whitespace');
     refuse({ ...good, labels: ["pass", "fail", "cant_tell"] }, 'uses "cant_tell"');
     refuse({ ...good, labels: ["pass", "fail", "CANT_TELL"] }, 'uses "cant_tell"');
     refuse({ ...good, blind_terms: [] }, 'item 1\'s arm "none" would reach the voters');

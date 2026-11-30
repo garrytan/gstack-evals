@@ -159,7 +159,7 @@ export async function runLive(o: LiveOptions): Promise<LiveResult> {
   const failedRoutes = receipt.voters.filter((v) => calls.some((c) => c.voter === v) && !answered.has(v));
   return { ok: true, replies, failedRoutes, spend: { item: o.item, lease_id: lease.lease_id, reserved_micros: lease.reserved_micros, spent_micros: settled.close.spent_micros, unknown_micros: settled.close.unknown_micros } };
 
-  /** Caches each live reply that counts as a vote, through a temp file no other run shares. A failed write warns and keeps going. */
+  /** Caches each live reply that counts as a vote, through a temp file no other run shares. A failed write, or a temp file it cannot clean up because the cache lost its permissions mid-run, warns and keeps going. */
   function writeCache(dir: string): void {
     try {
       mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -176,7 +176,9 @@ export async function runLive(o: LiveOptions): Promise<LiveResult> {
         writeFileSync(tmp, JSON.stringify(r), { mode: 0o600, flag: "wx" });
         renameSync(tmp, cacheFile(dir, c.key));
       } catch (e) {
-        rmSync(tmp, { force: true });
+        try {
+          rmSync(tmp, { force: true });
+        } catch {}
         o.warn("E_PANEL_CACHE", "the reply for " + c.voter + " on " + c.label + " was not cached: " + (e instanceof Error ? e.message : String(e)));
       }
     }
