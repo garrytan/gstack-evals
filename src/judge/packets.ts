@@ -53,6 +53,7 @@ export function loadManifest(path: string): { manifest: PanelManifest; sha256: s
   const labels = strings(j?.labels, "labels", 2);
   const folded = labels.map((l) => l.trim().toLowerCase());
   if (new Set(folded).size !== labels.length) bad("labels repeats a label, ignoring case and spaces, as a voter's reply is read");
+  for (const l of labels) if (l !== l.trim()) bad("label " + JSON.stringify(l) + " has leading or trailing whitespace; write it bare, as the judge's labels and the anchors name it");
   if (folded.includes(CANT_TELL)) bad("labels uses " + JSON.stringify(CANT_TELL) + ", which the panel keeps for an item with no majority");
   const scores = strings(j?.scores, "scores", 1);
   for (const s of scores) if (!/^\S+\/\S+$/.test(s)) bad("scored model " + JSON.stringify(s) + " must be written <lab>/<model>");
@@ -107,17 +108,17 @@ const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
  * with a version (Sonnet 5.5, sonnet-5-5); meta goes alone or as meta-llama, never in meta-analysis.
  */
 const FAMILIES = /\b(?:gstack|gbrain|pstack|tstack|superpowers|claude\s+(?:\d[\d.]*\s+)?(?:opus|sonnet|haiku)(?:\s+\d+(?:\.\d+)*)?|claude(?:-[\w.-]*\w)?|anthropic|openai|chatgpt|gpt(?:-[\w.-]*\w|\s+\d+(?:\.\d+)*)(?:\s+(?:sol|astra|luna|terra|pro|mini|nano))?|codex|gemini(?:-[\w.-]*\w)?(?:\s+\d+(?:\.\d+)*)?(?:\s+(?:neon|carbon|argon|hydrogen|flash|pro|ultra|nano))?|deepmind|opus(?:\s+\d+(?:\.\d+)*)?|(?:sonnet|haiku)(?:-\d[\w.-]*|\s+\d+(?:\.\d+)*)|grok(?:-[\w.-]*\w|\s+\d+(?:\.\d+)*)?|x-?ai|kimi(?:-[\w.-]*\w)?|deepseek(?:-[\w.-]*\w)?|qwen(?:[\w.-]*\w)?|llama(?:[\w.-]*\w)?|meta(?:-llama[\w.-]*\w)?(?![\w-])|muse-(?:spark|glimmer)[\w.-]*|(?:mistral|mixtral|codestral|devstral|magistral)(?:-[\w.-]*\w)?|particle(?:-[\w.-]*\w)?)\b/gi;
-/** A URL, with or without its scheme. */
-const URLS = /\b(?:(?:https?|ftp|wss?):\/\/|www\.)[^\s<>"'`)\]]+/gi;
-/** A path that starts a token: absolute, home or dot-relative, or a relative path ending in a file extension. */
-const PATHS = [/(?<=^|[\s"'`(\[=:,])(?:~|\.{1,2})?\/[\w.@+-]+(?:\/[\w.@+-]*)*/g, /\b(?:[\w.@+-]+\/)+[\w@+-]+\.[A-Za-z0-9]{1,8}\b/g];
+/** A URL, with or without its scheme. A parenthesised part inside it, as in a wiki path, is kept, and so is an opening parenthesis it never closes; a closing parenthesis it never opened ends it. */
+const URLS = /\b(?:(?:https?|ftp|wss?):\/\/|www\.)(?:[^\s<>"'`()\]]|\([^\s<>"'`()\]]*\)?)+/gi;
+/** A path that starts a token: absolute, home or dot-relative, or a relative path ending in a file extension. A term already redacted inside it, as in runs/[redacted]-result.txt, is part of the path, so the whole path goes. */
+const PATHS = [/(?<=^|[\s"'`(\[=:,])(?:~|\.{1,2})?\/(?:[\w.@+-]|\[redacted\])+(?:\/(?:[\w.@+-]|\[redacted\])*)*/g, /(?:\b|(?=\[redacted\]))(?:(?:[\w.@+-]|\[redacted\])+\/)+(?:[\w@+-]|\[redacted\])+\.[A-Za-z0-9]{1,8}\b/g];
 export const REDACTED = "[redacted]";
 
-/** The text a voter sees: every URL, every given term (arm ids, model ids and their bare forms) as a whole word, every model family name and every file path replaced by [redacted]. */
+/** The text a voter sees: every URL, every given term (arm ids, model ids and their bare forms) as a whole word, a hyphenated part such as baseline in baseline-result included, every model family name and every file path replaced by [redacted]. */
 export function blindText(text: string, terms: string[]): string {
   let out = text.replace(URLS, REDACTED);
   const words = [...new Set(terms.flatMap((t) => [t, t.split("/").pop() ?? t]).filter((t) => t.trim().length > 1))].sort((a, b) => b.length - a.length);
-  for (const w of words) out = out.replace(new RegExp("(?<![\\w-])" + escape(w) + "(?![\\w-])", "gi"), REDACTED);
+  for (const w of words) out = out.replace(new RegExp("(?<!\\w)" + escape(w) + "(?!\\w)", "gi"), REDACTED);
   out = out.replace(FAMILIES, REDACTED);
   for (const p of PATHS) out = out.replace(p, REDACTED);
   return out;

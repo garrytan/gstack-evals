@@ -829,6 +829,28 @@ describe("leftovers trusts only markers get wrote", () => {
     }
   });
 
+  test.skipIf(process.getuid?.() === 0)("a marker this user may not read (another user's 0600 marker or 0700 directory) is an unverifiable leftover, never clean, and --remove leaves it in place", () => {
+    const root = mkdtempSync(join("/dev/shm", "archive-leftover-unreadable-"));
+    const custody = join(work, "CUSTODY-unreadable.md");
+    try {
+      mkdirSync(join(root, "closed-dir"));
+      writeFileSync(join(root, "closed-dir", SEALED_MARKER), "ab".repeat(32) + "\npid=" + process.pid + "\nstart=\n");
+      writeFileSync(join(root, "closed-dir", "plain.txt"), "secret\n");
+      mkdirSync(join(root, "closed-marker"));
+      writeFileSync(join(root, "closed-marker", SEALED_MARKER), "ab".repeat(32) + "\npid=" + process.pid + "\nstart=\n");
+      chmodSync(join(root, "closed-marker", SEALED_MARKER), 0o000);
+      chmodSync(join(root, "closed-dir"), 0o600);
+      const why = (code: string) => " (unverifiable: its marker cannot be read, " + code + "; run leftovers as root or as the user that ran get)";
+      expect(sealedLeftovers(root)).toEqual([join(root, "closed-dir") + why("EACCES"), join(root, "closed-marker") + why("EACCES")]);
+      expect(() => removeLeftovers(custody, root)).toThrow("removed 0, could not remove 2");
+      expect(readdirSync(root).sort()).toEqual(["closed-dir", "closed-marker"]);
+      expect(readFileSync(custody, "utf8")).toContain("archive incident leftover " + join(root, "closed-dir") + " removed=NO");
+    } finally {
+      chmodSync(join(root, "closed-dir"), 0o700);
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test("a leftover that cannot be removed is logged and reported after the others are removed", async () => {
     const root = mkdtempSync(join("/dev/shm", "archive-leftover-fail-"));
     const custody = join(work, "CUSTODY-fail.md");

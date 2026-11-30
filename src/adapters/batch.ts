@@ -176,7 +176,12 @@ export function createBatchClient(o: BatchClientOptions) {
    * two processes on one lease cannot both pass the reservation check. A cancel that lands while the create call is out
    * (its batch has no provider id yet) is carried out here: once the id arrives, submit asks the provider to cancel the
    * batch, then writes a cancel line after its sent line, which is what lets admitBeside open the live retry, and returns
-   * cancelled true.
+   * cancelled true. On OpenAI the journal is read again under its lock after the file upload, so a cancel that landed
+   * during the upload ends the batch at $0 before any batch is created. When the journal's lock cannot be taken once the
+   * provider has created the batch, the sent line is still written, without the lock, so the provider's batch id is
+   * never lost, and the batch is cancelled at the provider as if a cancel had landed, because a cancel that holds the
+   * lock meanwhile may have read no provider id; a sent line that cannot be written at all fails with E_SPEND_JOURNAL
+   * naming that id.
    */
   async function submit(lease: SpendLease, requests: BatchRequest[]): Promise<{ batch_id: string; provider_batch_id: string; reserved_micros: number; cancelled: boolean }> {
     checkLease(lease);
@@ -211,14 +216,45 @@ export function createBatchClient(o: BatchClientOptions) {
         line(file.status >= 400 && file.status < 500 ? { event: "ended", state: BATCH_REFUSED, http_status: file.status } : { event: "ended", state: BATCH_NOT_SENT });
         throw new BatchError("E_BATCH_HTTP", failure("uploading the batch file", file) + "; no batch was created, so it closes at $0");
       }
+      let stopped: boolean;
+      let checking = true;
+      try {
+        stopped = locked(() => {
+          checking = false;
+          const figures = batchFigures(o.journal, lease.lease_id);
+          if (!figures.submits_stopped && !figures.cancelled.length) return false;
+          line({ event: "ended", state: BATCH_NOT_SENT });
+          return true;
+        });
+      } catch (error) {
+        if (checking) line({ event: "ended", state: BATCH_NOT_SENT });
+        throw error;
+      }
+      if (stopped) throw new BatchError("E_BATCH_LEASE", "lease " + lease.lease_id + " stopped its submits (a settle or a live fallback) while the batch file was uploading, so no batch was created; it closes at $0");
       created = await call("POST", base + "/v1/batches", JSON.stringify({ input_file_id: file.body.id, endpoint: JUDGE_ROUTE.openai, completion_window: "24h" }));
     }
     const id = "body" in created && created.status >= 200 && created.status < 300 ? created.body?.id : undefined;
     if (typeof id === "string" && id.length > 0) {
-      const cancelled = locked(() => {
-        line({ event: "sent", provider_batch_id: id });
-        return batchFigures(o.journal, lease.lease_id).cancelled.includes(batch_id);
-      });
+      const sent = () => {
+        try {
+          line({ event: "sent", provider_batch_id: id });
+        } catch (error) {
+          throw new BatchError("E_SPEND_JOURNAL", "the provider created batch " + batch_id + " as " + id + ", but its sent line could not be written to " + o.journal + " (" + (error as Error).message + "); add that line by hand or cancel " + id + " at the provider, because the lease holds its whole reservation until it is reconciled");
+        }
+      };
+      let locking = true;
+      let cancelled: boolean;
+      try {
+        cancelled = locked(() => {
+          locking = false;
+          sent();
+          return batchFigures(o.journal, lease.lease_id).cancelled.includes(batch_id);
+        });
+      } catch (error) {
+        if (!locking) throw error;
+        sent();
+        cancelled = true;
+      }
       if (!cancelled) return { batch_id, provider_batch_id: id, reserved_micros: worst.total, cancelled };
       const r = await call("POST", base + (o.provider === "anthropic" ? "/v1/messages/batches/" : "/v1/batches/") + encodeURIComponent(id) + "/cancel");
       line({ event: "cancel" });

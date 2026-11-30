@@ -313,6 +313,7 @@ describe("practice 5: the judge check", () => {
     expect(check(prereg(peopleFirst.replace("\n## Interim look", panelSecond), id))).toEqual([onlyOne]);
     expect(check(prereg(peopleFirst.replace("\n## Interim look", panelSecond.replace("\n## Judge check\n", "\n## Judge check ##\n")), id))).toEqual([onlyOne]);
     expect(check(prereg(peopleFirst.replace("## Judge check", "## Judge check ##"), id))).toEqual([]);
+    expect(check(prereg(peopleFirst.replace("\n## Interim look", panelSecond.replace("Labels by: panel", "Labels by:\tpanel\t")), id))).toEqual([onlyOne]);
   });
 
   test("ad-hoc or same-family model agreement is still not a label set", () => {

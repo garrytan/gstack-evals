@@ -4,7 +4,7 @@
 // through reconcileLate, an unfinished batch at its whole reservation (never zero), and the batch-to-live fallback that
 // cancels first and fits the live retry inside the same cap.
 import { afterAll, describe, expect, test } from "bun:test";
-import { appendFileSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -39,7 +39,7 @@ function fakeProvider(provider: BatchProvider) {
   const batches = new Map<string, FakeBatch>();
   const files = new Map<string, string>();
   const calls: { method: string; path: string; auth: string | null }[] = [];
-  const state: { createStatus: number; uploadStatus: number; hold: Promise<unknown> | null } = { createStatus: 0, uploadStatus: 0, hold: null };
+  const state: { createStatus: number; uploadStatus: number; hold: Promise<unknown> | null; uploadHold: Promise<unknown> | null } = { createStatus: 0, uploadStatus: 0, hold: null, uploadHold: null };
   let n = 0;
   const server = Bun.serve({
     port: 0,
@@ -65,6 +65,7 @@ function fakeProvider(provider: BatchProvider) {
         if (m![2] === "/results") return new Response(b.results ?? "");
         return Response.json({ id: m![1], processing_status: b.status === "ended" ? "ended" : b.status, results_url: b.status === "ended" && b.results !== undefined ? url.origin + path + "/results" : null });
       }
+      if (state.uploadHold && req.method === "POST" && path === "/v1/files") await state.uploadHold;
       if (state.uploadStatus && req.method === "POST" && path === "/v1/files") return Response.json({ error: { type: "server_error" } }, { status: state.uploadStatus });
       if (req.method === "POST" && path === "/v1/files") {
         const form = await req.formData();
@@ -587,6 +588,65 @@ describe("hardening before production callers (GST-4328)", () => {
     expect(fake.latest().status).toBe("canceling");
     expect(fake.calls.at(-1)).toMatchObject({ method: "POST", path: "/v1/messages/batches/msgbatch_1/cancel" });
     expect(s.spend.admitBeside(lease, 1000)).toMatchObject({ ok: true });
+  });
+
+  test("a cancel that lands while an OpenAI batch file is uploading ends the batch at $0 before any batch is created, and the live retry opens", async () => {
+    const fake = fakeProvider("openai");
+    const s = setup(DOLLAR);
+    const lease = batchLease(s, "openai", [astra("a")]);
+    const client = createBatchClient({ provider: "openai", baseUrl: fake.url, apiKey: KEY, journal: s.journal, now: () => s.clock.now });
+    let release = () => {};
+    fake.state.uploadHold = new Promise<void>((r) => (release = r));
+    const sending = client.submit(lease, [astra("a")]);
+    while (!fake.calls.some((c) => c.path === "/v1/files")) await Bun.sleep(5);
+    expect(await client.cancelAll(lease)).toHaveLength(1);
+    release();
+    await expect(sending).rejects.toThrow(/E_BATCH_LEASE.*while the batch file was uploading, so no batch was created/);
+    expect(fake.calls.some((c) => c.path === "/v1/batches")).toBe(false);
+    expect(batchLines(s.journal, lease.lease_id).map((l) => l.event + (l.batch_id === "*" ? "*" : "") + (l.state ? ":" + l.state : ""))).toEqual(["submit", "cancel*", "cancel", "ended:not_sent"]);
+    expect(batchFigures(s.journal, lease.lease_id)).toMatchObject({ pending: [], no_result: [] });
+    expect(s.spend.admitBeside(lease, 1000)).toMatchObject({ ok: true });
+  });
+
+  test("a journal lock that cannot be taken once the provider created the batch still records its id, and the batch is cancelled, since a cancel may hold the lock with no id", async () => {
+    for (const cancelFirst of [false, true]) {
+      const fake = fakeProvider("anthropic");
+      const s = setup(DOLLAR);
+      const lease = batchLease(s, "anthropic", [opus("a")]);
+      const client = createBatchClient({ provider: "anthropic", baseUrl: fake.url, apiKey: KEY, journal: s.journal, now: () => s.clock.now });
+      let release = () => {};
+      fake.state.hold = new Promise<void>((r) => (release = r));
+      const sending = client.submit(lease, [opus("a")]);
+      while (!fake.calls.some((c) => c.method === "POST")) await Bun.sleep(5);
+      if (cancelFirst) expect(await client.cancelAll(lease)).toHaveLength(1);
+      rmSync(s.journal + ".lock", { force: true });
+      mkdirSync(s.journal + ".lock");
+      release();
+      expect(await sending).toMatchObject({ provider_batch_id: "msgbatch_1", cancelled: true });
+      const lines = batchLines(s.journal, lease.lease_id);
+      expect(lines.find((l) => l.event === "sent")).toMatchObject({ provider_batch_id: "msgbatch_1" });
+      expect(lines.map((l) => l.event + (l.batch_id === "*" ? "*" : ""))).toEqual(cancelFirst ? ["submit", "cancel*", "cancel", "sent", "cancel"] : ["submit", "sent", "cancel"]);
+      expect(fake.latest().status).toBe("canceling");
+      expect(fake.calls.at(-1)).toMatchObject({ method: "POST", path: "/v1/messages/batches/msgbatch_1/cancel" });
+    }
+  });
+
+  test.skipIf(process.getuid?.() === 0)("a sent line that cannot be written at all fails with E_SPEND_JOURNAL naming the provider's batch id", async () => {
+    const fake = fakeProvider("anthropic");
+    const s = setup(DOLLAR);
+    const lease = batchLease(s, "anthropic", [opus("a")]);
+    const client = createBatchClient({ provider: "anthropic", baseUrl: fake.url, apiKey: KEY, journal: s.journal, now: () => s.clock.now });
+    let release = () => {};
+    fake.state.hold = new Promise<void>((r) => (release = r));
+    const sending = client.submit(lease, [opus("a")]);
+    while (!fake.calls.some((c) => c.method === "POST")) await Bun.sleep(5);
+    chmodSync(s.journal, 0o444);
+    release();
+    try {
+      await expect(sending).rejects.toThrow(/E_SPEND_JOURNAL.*created batch lb_[0-9a-f]+ as msgbatch_1, but its sent line could not be written/);
+    } finally {
+      chmodSync(s.journal, 0o644);
+    }
   });
 
   test("an OpenAI batch that ended with only an error file, which the provider says completed nothing, settles at zero; without that count it stays unknown", async () => {
