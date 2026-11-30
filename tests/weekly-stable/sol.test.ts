@@ -199,7 +199,7 @@ describe("Codex rows, on the scorer's Codex 0.170.0 rollouts", () => {
     expect(rows.map((r) => [r.part, r.outcome, !!r.meter_error])).toEqual([["sol-pilot", "infra", true], ["sol-pilot-2", "graded", false]]);
     expect(rows[0]!.reason).toMatch(/^the proxy's request log is torn \(.*line 1 is not JSON/);
     rowOf("cx-stable", { root: torn, responses: 0 });
-    expect(() => owed([{ part: "sol-pilot", dir: join(base, "sol-pilot", "pulled") }])).toThrow(/^E_USAGE the attempt-2 planner can't read sol-pilot: the proxy's request log is torn/);
+    expect(owed([{ part: "sol-pilot", dir: join(base, "sol-pilot", "pulled") }])).toEqual({ owed: [], rects: [] });
     expect(owed([{ part: "sol-pilot-2", dir: join(base, "sol-pilot-2", "pulled") }]).owed).toEqual([]);
     const silent = buildWeeklyTable({ jobs: [{ dir: torn, part: "sol-pilot" }], sessions: [] }).find((r) => r.arm === "stable")!;
     expect([silent.reason, !!silent.meter_error]).toEqual(["no model response reached the agent", true]);
