@@ -46,6 +46,7 @@ An approved cap is split into line items, and each line item funds one run. A dr
 - A lease records its id, machine id, amount and expiry. By default it takes everything the item has left and lasts 24 hours; `--ttl` can set up to 168 hours (7 days).
 - If the machine's local ledger fails while it takes the lease, the lease is closed at $0 at once (E_LEDGER_PATH), since no call can spend against it. The next lease takes the next slot, so on a `required` item it needs its own admission record. If the local ledger cannot even be read, the lease stays reserved (E_LEASE_UNSETTLED) until it is settled there or reconciled.
 - Only one lease on an item is open at a time. A replacement worker cannot lease until the old lease is settled or reconciled (E_LEASE_UNSETTLED).
+- One exception: a batch's live fallback. When batch judge calls take too long, the batch client cancels them and stops the batch lease from taking new batches, and a live lease can then open beside it on the same item (src/runner/spend.ts, admitBeside). The batch lease keeps its whole reservation until its batches end, so the item's cap holds both; a live retry that does not fit is a cap stop. A lease beside another never gets a third beside it.
 - When a lease runs out, a call is refused with CAP_STOP. When a lease has expired or been settled, it is E_LEASE_CLOSED. Either way, the run settles its lease and resumes on a new lease for the same run.
 - When the item itself has nothing left, a new lease is CAP_STOP until the owner raises the cap.
 

@@ -16,6 +16,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFileSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { chatPrice } from "../../src/runner/pricing/prices.ts";
 import { admitsSize, historyLimit, OVERHEAD_641D622 } from "./extract.ts";
 import { accrualClosed, devEligible, heldOutEligible, type PrRecord } from "./history/source-b.ts";
 import { worstOf } from "./judge.ts";
@@ -24,7 +25,7 @@ import { table } from "./regress.ts";
 import { armSend, auditorSend, keyWriterSend } from "./routes.ts";
 import { capOf, doubleRead, endState, MAX_TOKENS, PAID_ITEMS, readingWorst, run as rule, type Attempt } from "./rule.ts";
 import { skillStartProblem } from "./splice.ts";
-import { PREREG_DIR, type Io } from "./types.ts";
+import { ARM_MODELS, PREREG_DIR, type Io, type Model } from "./types.ts";
 
 const ROOT = resolve(import.meta.dir, "../..");
 const KEYS = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "UBICLOUD_API_KEY"];
@@ -38,8 +39,13 @@ export const ORDERED: Record<string, string> = {
 };
 
 type Any = Record<string, any>;
-/** The scorer's planning prices per million tokens (prereg section 14), as rule.ts's readingWorst takes them. */
-const PRICES: Record<"opus" | "sol" | "particle", { in: number; out: number; cacheWrite?: number }> = { opus: { in: 4, out: 20, cacheWrite: 5 }, sol: { in: 2, out: 10, cacheWrite: 2.5 }, particle: { in: 0.1, out: 1 } };
+/** The scorer's planning prices per million tokens (prereg section 14), as rule.ts's readingWorst takes them: each arm model's row in the price table. */
+const armPrice = (m: Model) => {
+  const p = chatPrice(ARM_MODELS[m].provider + ":" + ARM_MODELS[m].id);
+  if (!p) throw new Error("no price row for " + ARM_MODELS[m].id);
+  return { in: p.input, out: p.output, ...(p.cache_write === undefined ? {} : { cacheWrite: p.cache_write }) };
+};
+const PRICES = { opus: armPrice("opus"), sol: armPrice("sol"), particle: armPrice("particle") };
 export async function dryrun(out: string, io: Io): Promise<{ pass: number; fail: number }> {
   rmSync(out, { recursive: true, force: true });
   mkdirSync(out, { recursive: true });

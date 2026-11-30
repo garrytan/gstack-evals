@@ -78,11 +78,21 @@ export function recordApproval(record: string, a: { action: "init" | "raise"; it
   return file;
 }
 
-function admit(record: string, state: ItemState, run_id: string): void {
+/**
+ * Refuses a lease the item cannot take. Leases on an item are one at a time, with one exception: a lease beside another
+ * names the item's one open lease, of the same run, which is not itself beside a third. Both count in full until each
+ * closes, so the cap bounds the two together.
+ */
+function admit(record: string, state: ItemState, run_id: string, beside?: string): void {
   if (state.cap_micros === null) throw new LedgerError("E_LEDGER_MISSING", "no approved cap is on record for line item " + state.item + " in " + record + "; " + ESCALATE);
   if (state.run_id !== null && state.run_id !== run_id) throw new LedgerError("E_ITEM_BOUND", "line item " + state.item + " is bound to run " + state.run_id + ", so run " + run_id + " cannot spend from it");
   const stop = capStopRefusal(state);
   if (stop) throw stop;
+  if (beside !== undefined) {
+    const open = state.leases.filter((l) => l.close === null).map((l) => l.lease);
+    if (open.length === 1 && open[0]!.lease_id === beside && open[0]!.beside === undefined) return;
+    throw new LedgerError("E_LEASE_UNSETTLED", "a lease beside " + beside + " needs it to be the one open lease on line item " + state.item + ", not itself beside another; the item's open leases are " + (open.map((l) => l.lease_id).join(", ") || "none"));
+  }
   const open = state.open;
   if (open) {
     throw new LedgerError(
@@ -112,6 +122,8 @@ export interface LeaseRequest {
   holder?: Holder;
   /** Defaults to everything the line item has left. */
   amount_micros?: number;
+  /** The one open lease of the run this lease opens beside (a cancelled batch's fallback); see admit. */
+  beside?: string;
   ttl_ms?: number;
   now?: Date;
   /** Checks the lease's admission record on an item initialized with an admission mode; defaults to U20's rigAdmission(). */
@@ -136,7 +148,7 @@ export type RequireAdmission = (record: string, lease: LeaseFile) => string | nu
 export function openLease(record: string, local: LocalLedger | null, req: LeaseRequest): Lease {
   if (req.holder !== undefined && !isHolder(req.holder)) throw new LedgerError("E_USAGE", "a lease's holder names its run directory's absolute path and a launch nonce");
   const state = read(record, req.item);
-  admit(record, state, req.run_id);
+  admit(record, state, req.run_id, req.beside);
   const rival = req.holder && rivalHolder(record, req.run_id, req.holder.dir);
   if (rival) throw holderBound(rival, req.holder!);
   const cap = state.cap_micros!;
@@ -158,6 +170,7 @@ export function openLease(record: string, local: LocalLedger | null, req: LeaseR
     run_id: req.run_id,
     machine_id: req.machine_id ?? machineId(),
     ...(req.holder ? { holder: req.holder } : {}),
+    ...(req.beside !== undefined ? { beside: req.beside } : {}),
     reserved_micros: amount,
     expires_at: new Date(now.getTime() + ttl).toISOString(),
     created_at: now.toISOString(),
@@ -170,7 +183,7 @@ export function openLease(record: string, local: LocalLedger | null, req: LeaseR
     if (Date.now() >= Date.parse(file.expires_at)) throw new LedgerError("E_ENVELOPE_LATE", "lease " + file.lease_id + " on line item " + req.item + " was admitted, but its expiry at " + file.expires_at + " passed before it was written, so it is not written and no call can spend against it; lease again");
   }
   if (typeof write(record, file) === "object") {
-    admit(record, read(record, req.item), req.run_id);
+    admit(record, read(record, req.item), req.run_id, req.beside);
     throw new LedgerError("E_LEASE_UNSETTLED", "another lease on line item " + req.item + " was written at the same moment; read gstack-evals ledger status");
   }
   try {

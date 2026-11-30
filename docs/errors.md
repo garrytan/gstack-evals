@@ -580,6 +580,14 @@ Each entry gives the meaning, the fix, and these facts:
 | [E_PANEL_INCOMPLETE](#e_panel_incomplete) | 2 | U20 |
 | [E_PANEL_KAPPA](#e_panel_kappa) | 3 | U20 |
 | [E_PANEL_ANCHOR_FLAG](#e_panel_anchor_flag) | warning | U20 |
+| [E_PRICE_LITERAL](#e_price_literal) | 2 | U20 |
+| [E_PRICE_ALLOW](#e_price_allow) | 2 | U20 |
+| [E_BATCH_REQUEST](#e_batch_request) | 2 | U20 |
+| [E_BATCH_LEASE](#e_batch_lease) | 2 | U20 |
+| [E_BATCH_RESERVE](#e_batch_reserve) | 2 | U20 |
+| [E_BATCH_HTTP](#e_batch_http) | 2 | U20 |
+| [E_BATCH_RESULT](#e_batch_result) | 2 | U20 |
+| [E_BATCH_FALLBACK](#e_batch_fallback) | 2 | U20 |
 
 ## Exit 1: the edit lost something (FAIL)
 
@@ -4640,6 +4648,70 @@ The R131 panel check is incomplete: more than 20% of the labelled items have no 
 Fix: Read result.json's per-voter failures and per-arm table. Label more items, or fix the failure that left voters without votes, in a new run; never rerun the same items to change the verdict.
 
 Exit 2. Side effects: The run finished and its spend is settled in the ledger. Retry safe: no. Resumable: no. Owner: U20.
+
+### E_PRICE_LITERAL
+
+bun run prices:check found a numeric dollars-per-million-tokens price outside src/runner/pricing/prices.ts, the one price table, in src/, scripts/, a lane that is not frozen or quick/: an object with an input and an output rate under a price name, or a number bound to a per-million-token name.
+
+Fix: Read the rate from src/runner/pricing/prices.ts (chatPrice, priceAt for settlement, maxPriceOverWindow for a reservation). A price change goes in as a dated schedule row there. A file that must keep its own number (a per-session planning rate, a lane mid-run) goes in scripts/prices-allow.txt with a dated reason.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_PRICE_ALLOW
+
+scripts/prices-allow.txt lists a file that no longer holds a price literal the check would flag, so the entry is stale.
+
+Fix: Remove the entry from scripts/prices-allow.txt.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_BATCH_REQUEST
+
+The batch client refused a request before anything was journalled or sent: the price table cannot bound it (priceRequest's refused shapes), it has no output cap or asks to stream, its custom_id is not unique or not 1 to 64 letters, digits, _ or -, the batch holds no request or more than 100,000, the model runs on OpenRouter (no batch API), or the model has no batch rate in force for the whole lease life.
+
+Fix: Fix the request as the message says. A model without a batch row runs live; a scheduled price change without batch rates needs its batch rates added to the schedule entry in src/runner/pricing/prices.ts.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_BATCH_LEASE
+
+The batch client refused a call on a lease: it is not a batch lease metered by this client's journal, it expires before a batch sent now would finish the provider's 24-hour window, a cancel line has stopped its submits (a live fallback started), the batch is not in the journal or has no provider id yet, or it already has a download or ended line.
+
+Fix: Admit a new batch lease for new work. A batch whose provider id never arrived ended as send_unknown; its lease closes at its whole reservation through reconcileLate after it expires.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_BATCH_RESERVE
+
+A batch's worst case, every request at its full input bound and output cap at the highest batch rate in force at any moment of the lease's life, is more than the lease's reservation has left after its earlier batches.
+
+Fix: Send fewer requests or smaller output caps, or admit a lease sized by batchWorstMicros. Never raise a lease after it is open.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_BATCH_HTTP
+
+A provider batch API call failed: creating, reading, cancelling or downloading a batch. The journal keeps what is known: a create refused with a 4xx ends the batch at $0 (no batch was made); any other failed create ends it as send_unknown, held at the lease's whole reservation; a failed cancel keeps its cancel line, so the lease takes no new batch.
+
+Fix: Read the status in the message, then poll or download again. The API key is never printed; check it by name only. A send_unknown batch closes through reconcileLate at the whole reservation unless the owner reconciles it from the provider's usage export.
+
+Exit 2. Side effects: Partial: journal lines already written stand, and the lease stays held at its reservation until its batches end. Retry safe: yes. Resumable: yes. Owner: U20.
+
+### E_BATCH_RESULT
+
+A batch result or error file could not be read: a line is not JSON, names a request the batch did not send, or names one twice, or the results URL is not on the provider's API host. Nothing was written to the journal.
+
+Fix: Keep the lease held. Fetch the file again; if it stays malformed, the owner reconciles the lease from the provider's usage export after it expires.
+
+Exit 2. Side effects: None to the journal: the lease stays held at its whole reservation. Retry safe: yes. Resumable: yes. Owner: U20.
+
+### E_BATCH_FALLBACK
+
+A live retry of a batch lease's work was refused before any lease: the batch journal has not stopped the lease's submits, or a batch is still running with no cancel line. A live lease beside a batch that can still start work could pay twice.
+
+Fix: Run the batch client's cancelAll on the lease, then admit the live retry beside it again; it fits only inside what the item's cap leaves after the held batch reservation.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
 
 ## Exit 3: calibration failed (INCOMPLETE)
 

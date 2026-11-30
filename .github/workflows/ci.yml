@@ -244,6 +244,8 @@ jobs:
         run: |
           bun run errors:check
           echo 'bun run errors:check' >> "$RUNNER_TEMP/checks-passed.txt"
+      - name: One price table (no per-token price literal outside src/runner/pricing/prices.ts)
+        run: bun run prices:check
       - name: Wiki check (front matter, links, attachments, secrets, sealed markers, index, merged posts unchanged)
         shell: bash
         env:
