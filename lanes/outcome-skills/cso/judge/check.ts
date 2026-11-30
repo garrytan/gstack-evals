@@ -8,6 +8,7 @@
 // set as sent. The judging order is seeded with check_seed.
 import { createHash } from "node:crypto";
 import { seededRandom } from "../../../../src/runner/stats/paired.ts";
+import { cohenKappa } from "../../../../src/scoring/agreement.ts";
 import { csoFail, type CsoPrereg } from "../prereg.ts";
 import type { CsoArm, CsoModel, HelperRecords, SessionRecord, UnitRecord } from "../types.ts";
 import type { JudgeCheck } from "../analysis/release.ts";
@@ -76,13 +77,7 @@ export interface FormatResult { unit: string; table: boolean | null; prose: bool
 export const FORMAT = { units: 10, same_min: 9, near_misses: 20, not_hit_min: 18 } as const;
 
 /** Cohen's kappa over any label set; null when chance agreement is 1 (undefined) or there are no items. */
-export function kappa<T>(pairs: readonly [T, T][]): number | null {
-  if (!pairs.length) return null;
-  const n = pairs.length, cats = [...new Set(pairs.flat())];
-  const po = pairs.filter(([a, b]) => a === b).length / n;
-  const pe = cats.reduce((s, c) => s + (pairs.filter(([a]) => a === c).length / n) * (pairs.filter(([, b]) => b === c).length / n), 0);
-  return pe >= 1 ? null : (po - pe) / (1 - pe);
-}
+export const kappa = cohenKappa;
 
 interface CheckRules { kappa_min: number; kappa_non_anchor_min: number; check_reports_min: number; check_findings_min: number; class_min: number; anchor_share_max: number; refusal_max: number; gold_overcap_max: number }
 const PER_ARM_MAX = 0.1;

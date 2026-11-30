@@ -12,9 +12,11 @@ import { join } from "node:path";
 import { jevChanges, readHookLog, type HookLine, type HookSession } from "./judge.ts";
 import { journalCheck, type JournalCheck } from "./leak.ts";
 import { section11Excluded } from "./pins.ts";
+import { journalSpend, type JudgeSpend } from "../../src/scoring/journal-spend.ts";
+
+export { journalSpend, type JudgeSpend };
 
 export type JevChange = { arm: string; model: string; task: string; trial: string; lines: HookLine[] };
-export type JudgeSpend = { measured_usd: number; unknown_count: number; unknown_usd: number };
 export type JudgeRunCheck = JudgeSpend & { pass: boolean; custody_hits: number; marker_hits: number; custody: JournalCheck; jev_changes: JevChange[]; sessions: number; missing_logs: number; detail: string };
 export type JudgePartCheck = JudgeRunCheck & { part: string; section11: boolean };
 
@@ -55,26 +57,6 @@ export function readJudgeSessions(jobDirs: string[], journalPath: string): HookS
     }
   }
   return out;
-}
-
-/** A judge journal's money, from its outcome lines: measured_usd sums the spent outcomes, and unknown_count and
- * unknown_usd count the calls whose outcome is unknown, or whose request has no outcome line, at their reserved maximum,
- * where D1 settles them on the ledger. A line that does not parse is skipped. */
-export function journalSpend(path: string): JudgeSpend {
-  const max = new Map<string, number>(), outcomes = new Map<string, { kind?: string; spent_micros?: number }>();
-  for (const l of existsSync(path) ? readFileSync(path, "utf8").split("\n") : []) {
-    let e: any;
-    try { e = JSON.parse(l); } catch { continue; }
-    if (e?.kind === "request" && typeof e.reservation_id === "string") max.set(e.reservation_id, Number(e.max_micros) || 0);
-    if (e?.kind === "outcome" && typeof e.reservation_id === "string") outcomes.set(e.reservation_id, e.outcome ?? {});
-  }
-  let measured = 0, unknown = 0, unknownMicros = 0;
-  for (const [rid, o] of outcomes) {
-    if (o.kind === "spent") measured += Number(o.spent_micros) || 0;
-    else { unknown++; unknownMicros += max.get(rid) ?? 0; }
-  }
-  for (const [rid, m] of max) if (!outcomes.has(rid)) { unknown++; unknownMicros += m; }
-  return { measured_usd: measured / 1e6, unknown_count: unknown, unknown_usd: unknownMicros / 1e6 };
 }
 
 /** The post-run check over one part's journal and judge sessions: journalCheck (custody_hits must be 0, marker_hits

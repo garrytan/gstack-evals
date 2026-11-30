@@ -1,0 +1,12 @@
+# Public age recipients for the encrypted raw-output archive (src/archive, format in archive/README.md).
+#
+# One recipient per line: "sealed <age1...>" or "open <age1...>". Sealed and held-out material is encrypted to the
+# sealed set only, everything else to the open set only, and no recipient may be in both. Each set should hold the
+# re-score identity's recipient and the Captain's offline recovery recipient.
+#
+# Only public recipients belong here. A line holding a private identity makes every archive command refuse.
+# No recipient is set yet, so archive put refuses until the Captain adds them.
+#
+# Example shape (not a real key):
+# sealed age1examplexxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+# open age1examplexxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
