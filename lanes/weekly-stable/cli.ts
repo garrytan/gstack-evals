@@ -42,7 +42,12 @@ export type ModelState = {
 export type WeekFile = WeekState & ModelState & {
   week_of?: string | null; start: string; decision: Decision; held: Held | null;
   /** Arm labels whose own ./setup failed: candidate or stable for Opus, cx-candidate or cx-stable for Sol. */
-  setup_failed: string[]; contamination: Record<string, string[]> | null;
+  setup_failed: string[];
+  /** Sol arm labels whose Codex build failed in its pulls and downloads before gstack's ./setup (a Codex npm or base-image
+   *  outage): a final state for the week, so Sol is INCOMPLETE, builds nothing more, runs nothing paid, and no gate waits for
+   *  its trees. */
+  build_failed?: string[];
+  contamination: Record<string, string[]> | null;
   /** The arm labels whose built trees the contamination search read; a week.json from before this field searched Opus's. */
   contamination_searched?: string[];
   sol?: ModelState;
@@ -66,6 +71,15 @@ const shasOf = (w: WeekFile): Record<GstackArm, string> => ({ candidate: w.candi
 /** A model's part work dirs beside week.json: p1 to p3 for Opus, s1 to s3 for Sol. */
 const partDirs = (m: ModelKey) => [1, 2, 3].map((k) => MODELS[m].dir + k);
 const VERDICTS = ["HOLD", "GAIN", "NO_CHANGE", "INCOMPLETE"];
+/** Sol's build failed before ./setup this week, a final state: Sol is INCOMPLETE and nothing waits for its trees. */
+const solBuildFailed = (w: WeekFile) => !!w.build_failed?.length;
+/** Why a part's plan.json can't launch: prepare froze its tasks from week.json's dropped list as week:dropped, and the list
+ *  in week.json now differs, so a contamination search changed it after that prepare read it. */
+export function planDroppedGate(plan: { inputs?: Record<string, string> }, w: WeekFile): string[] {
+  const got = plan.inputs?.["week:dropped"], want = w.dropped.join(",") || "-";
+  if (got === want) return [];
+  return [got === undefined ? "plan.json records no week:dropped, so its tasks can't be checked against week.json; prepare the part again" : "plan.json was prepared with dropped tasks " + got + ", and week.json now drops " + want + "; prepare the part again"];
+}
 
 /** The arm labels the contamination search has read for this week. */
 export const searchedLabels = (w: WeekFile): string[] => w.contamination_searched ?? (w.contamination === null ? [] : GSTACK_ARMS.map((a) => labelOf("opus", a)));
@@ -74,7 +88,7 @@ export const searchedLabels = (w: WeekFile): string[] => w.contamination_searche
  *  so every gate asks this for every model the week runs. */
 export function contaminationGate(w: WeekFile, models: readonly ModelKey[]): string[] {
   if (w.contamination === null) return ["the contamination search has not run; run weekly contamination"];
-  return models.flatMap((model) => {
+  return models.filter((model) => !(model === "sol" && solBuildFailed(w))).flatMap((model) => {
     const missing = GSTACK_ARMS.map((a) => labelOf(model, a)).filter((l) => !w.setup_failed.includes(l) && !searchedLabels(w).includes(l));
     return missing.length ? ["the contamination search never read " + missing.join(" and ") + "; run weekly contamination" + (model === "sol" ? " --model sol" : "")] : [];
   });
@@ -85,6 +99,7 @@ export function contaminationGate(w: WeekFile, models: readonly ModelKey[]): str
  *  parts, which the smoke itself needs. */
 export function paidGate(w: WeekFile, cmd: string, workPart: string, part?: string, model: ModelKey = "opus"): string[] {
   const st = stateOf(w, model), flag = model === "sol" ? " --model sol" : "";
+  if (model === "sol" && solBuildFailed(w)) return ["Sol's arm build failed before ./setup for " + (w.build_failed ?? []).join(" and ") + " (BUILD_FAILED), a final state for the week, so Sol runs nothing paid"];
   if (st.look?.stop) return [(model === "sol" ? "Sol's " : "the ") + "look stopped for " + st.look.stop + " at " + st.look.at + "; after a STOP only attach, recover and host-down run"];
   const why: string[] = [];
   if (!st.arms?.pass) why.push("the arms check has not passed for this week; run weekly arms check" + flag);
@@ -315,14 +330,17 @@ async function run(argv: string[]): Promise<number> {
     if (w.decision.kind !== "run") return usage("the week runs nothing: " + (w.decision as { reason: string }).reason);
     for (const m of models) for (const a of GSTACK_ARMS) {
       const label = labelOf(m, a), script = m === "sol" ? "build-codex.sh" : "build.sh";
+      if (m === "sol" && solBuildFailed(w)) { console.log("build: " + label + " skipped, Sol's build failed before ./setup for " + (w.build_failed ?? []).join(" and ") + ", so Sol is INCOMPLETE this week"); continue; }
       const r = spawnSync("bash", [join(import.meta.dir, script), a, shasOf(w)[a], ARMS_DIR()], { stdio: "inherit" });
+      if (r.status === 4 && m === "sol") { withWeek(work, (fresh) => { fresh.build_failed = [...new Set([...(fresh.build_failed ?? []), label])]; w.build_failed = fresh.build_failed; }); continue; }
       if (r.status !== 0 && r.status !== 3) { console.error("E_WEEKLY_BUILD " + label + ": " + script + " exited " + r.status); return 1; }
       const st = r.status;
       withWeek(work, (fresh) => { fresh.setup_failed = [...fresh.setup_failed.filter((x) => x !== label), ...(st === 3 ? [label] : [])]; w.setup_failed = fresh.setup_failed; });
     }
-    const failed = w.setup_failed.filter((x) => models.includes(armOfLabel(x)?.model ?? "opus"));
+    const failed = w.setup_failed.filter((x) => models.includes(armOfLabel(x)?.model ?? "opus")), solBuild = models.includes("sol") ? (w.build_failed ?? []) : [];
+    if (solBuild.length) console.log("WEEK INCOMPLETE for sol: Sol's build failed before gstack's ./setup for " + solBuild.join(" and ") + " (BUILD_FAILED, final for this week; Opus reads on its own)");
     if (failed.length) { console.log("WEEK INCOMPLETE for " + [...new Set(failed.map((x) => armOfLabel(x)?.model ?? "opus"))].join(" and ") + ": gstack's own ./setup failed for " + failed.join(" and ") + " (candidate: broken-install report to GStack Minder; stable: to the gstack-evals Captain)"); return 1; }
-    return 0;
+    return solBuild.length ? 1 : 0;
   }
   if (cmd === "arms") {
     const work = resolve(rest[1] ?? usage(USAGE)), w = readWeek(work), m = modelOpt(opt("model"));
@@ -341,6 +359,7 @@ async function run(argv: string[]): Promise<number> {
     const models = named ? [named] : modelsOf(w), own = models.every((m) => modelsOf(w).includes(m)), labels = models.flatMap((m) => treesOf(ARMS_DIR(), m).map((t) => t.label));
     const found: Record<string, string[]> = {}, searched: string[] = [];
     for (const m of models) for (const t of treesOf(ARMS_DIR(), m)) {
+      if (m === "sol" && solBuildFailed(w)) { console.log("contamination: " + t.label + " skipped, Sol's build failed before ./setup, so Sol is INCOMPLETE"); continue; }
       if (w.setup_failed.includes(t.label)) { console.log("contamination: " + t.label + " skipped, its ./setup failed, so its model is INCOMPLETE"); continue; }
       if (!existsSync(t.dir)) { console.error("E_WEEKLY_BUILD " + t.label + ": no built tree at " + t.dir + " to search; build the week's arms first"); return 1; }
       const r = contaminationSearch(t.dir, ids);
@@ -389,13 +408,14 @@ async function run(argv: string[]): Promise<number> {
   }
   if (cmd === "guard") { guardWork(resolve(rest[0] ?? usage(USAGE))); return 0; }
   if (cmd && LAUNCHER.includes(cmd)) {
-    const work = resolve(rest[0] ?? usage(USAGE)), item = cmd === "prepare" ? (opt("item") ?? usage(USAGE)) : String(readJson(join(work, "plan.json")).item);
+    const work = resolve(rest[0] ?? usage(USAGE)), item = cmd === "prepare" ? (opt("item") ?? usage(USAGE)) : existsSync(join(work, "plan.json")) ? String(readJson(join(work, "plan.json")).item) : usage(work + " has no plan.json; run weekly prepare first");
     if (!isItem(item)) return usage("unknown item " + item);
     const week = WEEK_ITEM.test(item) ? readWeek(dirname(work)) : null;
     if (week && week.decision.kind !== "run") return usage("the week runs nothing: " + (week.decision as { reason: string }).reason);
     if (week && !partItems(week.base, modelsOf(week)).includes(item)) return usage(item + " is not a part of this week, " + week.base + " (" + modelsOf(week).join(" and ") + ")");
     if (week && basename(work) !== dirOf(item)) return usage(item + "'s work dir is " + join(dirname(work), dirOf(item)) + ", beside week.json");
     if (week && PAID.includes(cmd)) { const gate = paidGate(week, cmd, basename(work), ["launch", "relaunch", "rerun"].includes(cmd) ? (opt("part") ?? usage(USAGE)) : undefined, modelOfItem(item)); if (gate.length) return usage("refused: " + gate.join("; ")); }
+    if (week && ["host-up", "launch", "relaunch", "rerun"].includes(cmd)) { const gate = planDroppedGate(readJson(join(work, "plan.json")), week); if (gate.length) return usage("refused: " + gate.join("; ")); }
     if (GUARDED.includes(cmd)) { if (cmd === "relaunch" && !opt("part")) return usage(USAGE); guardWork(work, cmd === "relaunch" ? opt("part") : undefined); }
     (L1.vm as { ttlHours: number }).ttlHours = WEEKLY.vmTtlHours;
     l1Main(argv, { ...profileFor(item, week), salvageOnAttach: !!(week && stateOf(week, modelOfItem(item)).look?.stop) });
@@ -436,8 +456,8 @@ async function run(argv: string[]): Promise<number> {
     const work = resolve((cmd === "report" ? rest[1] : rest[0]) ?? usage(USAGE)), out = resolve(opt("out") ?? usage(USAGE)), w = readWeek(work), models = modelsOf(w);
     mkdirSync(out, { recursive: true });
     let rec: ReturnType<typeof weekRecord>, lines: string[];
-    const failedOf = (m: ModelKey) => w.setup_failed.filter((x) => (armOfLabel(x)?.model ?? "opus") === m);
-    const setupWhy = (m: ModelKey) => "gstack's own ./setup failed for " + failedOf(m).join(" and ");
+    const failedOf = (m: ModelKey) => [...w.setup_failed, ...(w.build_failed ?? [])].filter((x) => (armOfLabel(x)?.model ?? "opus") === m);
+    const setupWhy = (m: ModelKey) => { const own = w.setup_failed.filter((x) => failedOf(m).includes(x)), other = failedOf(m).filter((x) => !own.includes(x)); return [...(own.length ? ["gstack's own ./setup failed for " + own.join(" and ")] : []), ...(other.length ? ["the arm build failed before gstack's ./setup for " + other.join(" and ") + " (BUILD_FAILED)"] : [])].join("; "); };
     if (cmd === "record") {
       if (w.decision.kind === "run" && models.every((m) => !failedOf(m).length)) return usage("the week ran; write its record with weekly report");
       if (w.decision.kind === "run" && models.some((m) => !failedOf(m).length)) return usage("a model's arms built; write the week's record with weekly report, which reads that model and records the other INCOMPLETE");
