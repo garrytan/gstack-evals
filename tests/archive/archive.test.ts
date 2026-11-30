@@ -1,0 +1,589 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  ArchiveError,
+  RECIPIENTS_FILE,
+  SEALED_MARKER,
+  archiveGet,
+  archivePut,
+  archiveVerify,
+  loadManifest,
+  objectKey,
+  openStore,
+  parsePointer,
+  parseRecipients,
+  readIdentities,
+  removeLeftovers,
+  sealedLeftovers,
+  type Pointer,
+  type Recipients,
+} from "../../src/archive/archive.ts";
+import { Encrypter, generateX25519Identity, identityToRecipient } from "../../src/archive/vendor/typage/index.ts";
+import { startS3Stub, type S3Stub } from "./s3-stub.ts";
+
+const REPO = join(import.meta.dir, "..", "..");
+const KEY_ID = "AKIATESTARCHIVEKEY0001";
+const SECRET = ["stub", "archive", "signing", "value", "9f2c7b1e"].join("-");
+const BUCKET = "archive-test-bucket";
+
+let stub: S3Stub;
+let env: Record<string, string>;
+let sealedId: string;
+let openId: string;
+let recipients: Recipients;
+let work: string;
+
+const shmDir = () => join("/dev/shm", "gstack-evals-archive-test-" + crypto.randomUUID());
+const store = () => openStore(env);
+const code = async (p: Promise<unknown>) => {
+  try {
+    await p;
+  } catch (e) {
+    return e instanceof ArchiveError ? e.code : "not-archive-error: " + String(e);
+  }
+  return "resolved";
+};
+
+function makeRun(name: string, files: Record<string, string | Uint8Array>): string {
+  const dir = join(work, name);
+  for (const [path, body] of Object.entries(files)) {
+    mkdirSync(join(dir, path, ".."), { recursive: true });
+    writeFileSync(join(dir, path), body);
+  }
+  return dir;
+}
+
+function bigFile(bytes: number): Uint8Array {
+  const out = new Uint8Array(bytes);
+  for (let i = 0; i < bytes; i += 65536) crypto.getRandomValues(out.subarray(i, Math.min(i + 65536, bytes)));
+  return out;
+}
+
+async function put(dir: string, sealed: boolean, runId = "run-" + crypto.randomUUID().slice(0, 8)): Promise<Pointer> {
+  return archivePut({ dir, runId, loop: "review/try-0", sealed, store: store(), recipients, env });
+}
+
+beforeAll(async () => {
+  stub = startS3Stub(KEY_ID, BUCKET);
+  env = {
+    EVAL_ARCHIVE_S3_ENDPOINT: stub.url,
+    EVAL_ARCHIVE_S3_BUCKET: BUCKET,
+    EVAL_ARCHIVE_S3_REGION: "auto",
+    EVAL_ARCHIVE_S3_ACCESS_KEY_ID: KEY_ID,
+    EVAL_ARCHIVE_S3_SECRET_ACCESS_KEY: SECRET,
+  };
+  sealedId = await generateX25519Identity();
+  openId = await generateX25519Identity();
+  recipients = { sealed: [await identityToRecipient(sealedId)], open: [await identityToRecipient(openId)] };
+  work = mkdtempSync(join(tmpdir(), "archive-test-"));
+});
+
+afterAll(() => {
+  stub.stop();
+  rmSync(work, { recursive: true, force: true });
+});
+
+describe("put, get and verify", () => {
+  test("a run round-trips byte for byte through streamed, multipart, encrypted uploads", async () => {
+    const big = bigFile(19 * 1024 * 1024 + 123);
+    const dir = makeRun("roundtrip", { "transcript.jsonl": '{"turn":1}\n', "diffs/a.patch": "--- a\n+++ b\n", "meter/journal.bin": big, "dup.txt": '{"turn":1}\n' });
+    const before = stub.requests.length;
+    const pointer = await put(dir, false);
+    const reqs = stub.requests.slice(before);
+    expect(reqs.filter((r) => r.method === "POST" && r.query.includes("uploads")).length).toBe(1);
+    expect(reqs.filter((r) => r.method === "PUT" && r.query.includes("partNumber")).length).toBeGreaterThanOrEqual(2);
+    expect(pointer.files.map((f) => f.path)).toEqual(["diffs/a.patch", "dup.txt", "meter/journal.bin", "transcript.jsonl"]);
+    const sha = new Bun.CryptoHasher("sha256").update(big).digest("hex");
+    const blob = stub.blobs.get(objectKey(sha, false))!;
+    expect(blob).toBeDefined();
+    expect(new TextDecoder().decode(blob.subarray(0, 22))).toBe("age-encryption.org/v1\n");
+    expect(Buffer.from(blob).includes(Buffer.from(big.subarray(0, 4096)))).toBe(false);
+    for (const f of pointer.files) expect(stub.blobs.has(objectKey(f.sha256, false))).toBe(true);
+    expect(stub.blobs.has(pointer.manifest_object)).toBe(true);
+
+    const out = join(work, "roundtrip-out");
+    await archiveGet({ pointer, dir: out, store: store(), identities: [openId] });
+    expect(Buffer.compare(readFileSync(join(out, "meter/journal.bin")), Buffer.from(big))).toBe(0);
+    expect(readFileSync(join(out, "diffs/a.patch"), "utf8")).toBe("--- a\n+++ b\n");
+    expect(readFileSync(join(out, "dup.txt"), "utf8")).toBe('{"turn":1}\n');
+    expect(await archiveVerify({ pointer, store: store(), identities: [openId] })).toEqual({ objects: 3, bytes: big.length + 11 + 12 });
+  }, 60_000);
+
+  test("object keys are the sha256 of the plaintext, and sealed objects have their own prefix", () => {
+    const sha = "ab".repeat(32);
+    expect(objectKey(sha, false)).toBe("objects/ab/" + sha + ".age");
+    expect(objectKey(sha, true)).toBe("sealed/objects/ab/" + sha + ".age");
+  });
+
+  test("sealed pointers carry digests only; the manifest in the bucket is encrypted", async () => {
+    const pointer = await put(makeRun("sealed-pointer", { "held-out/answer-key.txt": "the answer is 42\n" }), true);
+    expect(pointer.sealed).toBe(true);
+    expect(JSON.stringify(pointer)).not.toContain("answer-key");
+    expect(pointer.files[0]).toEqual({ sha256: expect.any(String) });
+    expect(pointer.manifest_object.startsWith("sealed/objects/")).toBe(true);
+    expect(Buffer.from(stub.blobs.get(pointer.manifest_object)!).includes(Buffer.from("answer-key"))).toBe(false);
+    const manifest = await loadManifest(store(), pointer, [sealedId]);
+    expect(manifest.files[0]!.path).toBe("held-out/answer-key.txt");
+  });
+});
+
+test("put refuses a file name that is not valid UTF-8, before uploading anything", async () => {
+  const dir = makeRun("bad-utf8", { "ok.txt": "fine\n" });
+  writeFileSync(Buffer.concat([Buffer.from(dir + "/bad-"), Buffer.from([0xff, 0xfe]), Buffer.from(".txt")]), "bytes\n");
+  const before = stub.requests.length;
+  expect(await code(put(dir, false))).toBe("E_USAGE");
+  expect(stub.requests.length).toBe(before);
+});
+
+test("an oversized manifest fails as tamper instead of filling memory", async () => {
+  const pointer = await put(makeRun("big-manifest", { "a.txt": "alpha\n" }), false);
+  const enc = new Encrypter();
+  enc.addRecipient(recipients.open[0]!);
+  const huge = new Uint8Array(65 * 1024 * 1024);
+  stub.blobs.set(pointer.manifest_object, await enc.encrypt(huge));
+  expect(await code(archiveVerify({ pointer, store: store(), identities: [openId] }))).toBe("E_ARCHIVE_TAMPER");
+}, 60_000);
+
+test("put refuses a path get could not restore, before uploading anything", async () => {
+  const dir = makeRun("unsafe-path", { "ok.txt": "fine\n", "a\\b.txt": "backslash\n" });
+  const before = stub.requests.length;
+  expect(await code(put(dir, false))).toBe("E_USAGE");
+  expect(stub.requests.length).toBe(before);
+});
+
+describe("tamper detection fails closed", () => {
+  test("a corrupted blob fails verify and get, and get leaves no directory", async () => {
+    const pointer = await put(makeRun("tamper-blob", { "a.txt": "alpha\n", "b.txt": "bravo\n" }), false);
+    const key = objectKey(pointer.files[0]!.sha256, false);
+    const good = stub.blobs.get(key)!;
+    const bad = new Uint8Array(good);
+    bad[bad.length - 3]! ^= 0x01;
+    stub.blobs.set(key, bad);
+    expect(await code(archiveVerify({ pointer, store: store(), identities: [openId] }))).toBe("E_ARCHIVE_TAMPER");
+    const out = join(work, "tamper-blob-out");
+    expect(await code(archiveGet({ pointer, dir: out, store: store(), identities: [openId] }))).toBe("E_ARCHIVE_TAMPER");
+    expect(existsSync(out)).toBe(false);
+    stub.blobs.set(key, good);
+  });
+
+  test("a validly encrypted object with other content fails on its digest", async () => {
+    const pointer = await put(makeRun("tamper-swap", { "a.txt": "alpha\n" }), false);
+    const enc = new Encrypter();
+    enc.addRecipient(recipients.open[0]!);
+    stub.blobs.set(objectKey(pointer.files[0]!.sha256, false), await enc.encrypt("not alpha\n"));
+    expect(await code(archiveVerify({ pointer, store: store(), identities: [openId] }))).toBe("E_ARCHIVE_TAMPER");
+    const out = join(work, "tamper-swap-out");
+    expect(await code(archiveGet({ pointer, dir: out, store: store(), identities: [openId] }))).toBe("E_ARCHIVE_TAMPER");
+    expect(existsSync(out)).toBe(false);
+  });
+
+  test("a pointer that disagrees with its manifest fails before any file is written", async () => {
+    const pointer = await put(makeRun("tamper-manifest", { "a.txt": "alpha\n", "b.txt": "bravo\n" }), false);
+    const variants: Pointer[] = [
+      { ...pointer, files: pointer.files.map((f, i) => (i === 0 ? { ...f, bytes: f.bytes! + 1 } : f)) },
+      { ...pointer, files: pointer.files.map((f, i) => (i === 1 ? { ...f, path: "c.txt" } : f)) },
+      { ...pointer, files: pointer.files.slice(1) },
+      { ...pointer, run_id: "another-run" },
+      { ...pointer, loop: "another-loop" },
+    ];
+    for (const v of variants) {
+      const out = join(work, "tamper-manifest-out");
+      expect(await code(archiveGet({ pointer: v, dir: out, store: store(), identities: [openId] }))).toBe("E_ARCHIVE_TAMPER");
+      expect(existsSync(out)).toBe(false);
+      expect(await code(archiveVerify({ pointer: v, store: store(), identities: [openId] }))).toBe("E_ARCHIVE_TAMPER");
+    }
+    const other = await put(makeRun("tamper-manifest-2", { "z.txt": "zulu\n" }), false);
+    const swapped = { ...pointer, manifest_sha256: other.manifest_sha256, manifest_object: other.manifest_object };
+    expect(await code(archiveVerify({ pointer: swapped, store: store(), identities: [openId] }))).toBe("E_ARCHIVE_TAMPER");
+    expect(() => parsePointer(JSON.stringify({ ...pointer, manifest_object: objectKey(pointer.manifest_sha256, true) }))).toThrow(ArchiveError);
+    expect(() => parsePointer(JSON.stringify({ ...pointer, sealed: true }))).toThrow(ArchiveError);
+    expect(() => parsePointer(JSON.stringify({ ...pointer, run_id: "x\n- forged custody line" }))).toThrow(ArchiveError);
+  });
+
+  test("a sealed manifest relabelled as open is refused", async () => {
+    const pointer = await put(makeRun("relabel", { "k.txt": "key\n" }), true);
+    const relabelled: Pointer = { ...pointer, sealed: false, manifest_object: objectKey(pointer.manifest_sha256, false), files: pointer.files.map((f) => ({ ...f, path: "k.txt" })) };
+    stub.blobs.set(relabelled.manifest_object, stub.blobs.get(pointer.manifest_object)!);
+    const out = join(work, "relabel-out");
+    expect(await code(archiveGet({ pointer: relabelled, dir: out, store: store(), identities: [sealedId] }))).toBe("E_ARCHIVE_TAMPER");
+    expect(existsSync(out)).toBe(false);
+  });
+});
+
+describe("restores own only the directory they create", () => {
+  test("an open get into an existing directory refuses and leaves it as it was", async () => {
+    const pointer = await put(makeRun("own-open", { "a.txt": "alpha\n" }), false);
+    const existing = join(work, "own-open-existing");
+    mkdirSync(existing);
+    writeFileSync(join(existing, "keep.txt"), "keep\n");
+    expect(await code(archiveGet({ pointer, dir: existing, store: store(), identities: [openId] }))).toBe("E_USAGE");
+    expect(readdirSync(existing)).toEqual(["keep.txt"]);
+  });
+
+  test("a cancelled get skips use and removes what it wrote, open and sealed", async () => {
+    const open = await put(makeRun("cancel-open", { "a.txt": "alpha\n", "b.txt": "bravo\n" }), false);
+    const sealed = await put(makeRun("cancel-sealed", { "a.txt": "alpha\n" }), true);
+    let used = 0;
+    const use = () => ++used;
+    const openDir = join(work, "cancel-open-out");
+    expect(await code(archiveGet({ pointer: open, dir: openDir, store: store(), identities: [openId], use, signal: AbortSignal.abort() }))).toBe("E_ARCHIVE_FETCH");
+    expect(existsSync(openDir)).toBe(false);
+    const custody = join(work, "CUSTODY-cancel.md");
+    const sealedDir = shmDir();
+    expect(await code(archiveGet({ pointer: sealed, dir: sealedDir, store: store(), identities: [sealedId], custody, use, signal: AbortSignal.abort() }))).toBe("E_ARCHIVE_FETCH");
+    expect(existsSync(sealedDir)).toBe(false);
+    expect(used).toBe(0);
+    expect(readFileSync(custody, "utf8")).toContain("outcome=failed removed=yes");
+  });
+
+  test("aborting while an S3 read is stalled rejects at once", async () => {
+    const pointer = await put(makeRun("stall", { "a.txt": "alpha\n" }), false);
+    stub.stallMs = 5_000;
+    const cancel = new AbortController();
+    const started = Date.now();
+    setTimeout(() => cancel.abort(), 200);
+    const dir = join(work, "stall-out");
+    try {
+      expect(await code(archiveGet({ pointer, dir, store: store(), identities: [openId], signal: cancel.signal }))).toBe("E_ARCHIVE_FETCH");
+    } finally {
+      stub.stallMs = 0;
+    }
+    expect(Date.now() - started).toBeLessThan(3_000);
+    expect(existsSync(dir)).toBe(false);
+  });
+
+  test("an identity that does not parse is refused without echoing it", () => {
+    const broken = openId.slice(0, -6) + "qqqqqq";
+    let err: unknown;
+    try {
+      readIdentities({ EVAL_ARCHIVE_AGE_IDENTITY: broken });
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(ArchiveError);
+    expect((err as ArchiveError).code).toBe("E_ARCHIVE_IDENTITY");
+    expect((err as ArchiveError).message).not.toContain(broken.slice(20, 40));
+  });
+});
+
+describe("sealed and open recipients stay separate", () => {
+  test("each set opens only with its own identity", async () => {
+    const sealed = await put(makeRun("sep-sealed", { "s.txt": "sealed body\n" }), true);
+    const open = await put(makeRun("sep-open", { "o.txt": "open body\n" }), false);
+    expect(await code(archiveVerify({ pointer: sealed, store: store(), identities: [openId], custody: join(work, "CUSTODY-sep.md") }))).toBe("E_ARCHIVE_IDENTITY");
+    expect(await code(archiveVerify({ pointer: open, store: store(), identities: [sealedId] }))).toBe("E_ARCHIVE_IDENTITY");
+    expect(await archiveVerify({ pointer: sealed, store: store(), identities: [sealedId], custody: join(work, "CUSTODY-sep.md") })).toEqual({ objects: 1, bytes: 12 });
+    expect(await archiveVerify({ pointer: open, store: store(), identities: [openId] })).toEqual({ objects: 1, bytes: 10 });
+  });
+
+  test("the same bytes in a sealed and an open run land in two objects", async () => {
+    const sealed = await put(makeRun("same-sealed", { "x.txt": "shared\n" }), true);
+    const open = await put(makeRun("same-open", { "x.txt": "shared\n" }), false);
+    expect(sealed.files[0]!.sha256).toBe(open.files[0]!.sha256);
+    expect(await archiveVerify({ pointer: open, store: store(), identities: [openId] })).toEqual({ objects: 1, bytes: 7 });
+    expect(await archiveVerify({ pointer: sealed, store: store(), identities: [sealedId], custody: join(work, "CUSTODY-same.md") })).toEqual({ objects: 1, bytes: 7 });
+  });
+
+  test("the recipients file refuses private keys, shared recipients and bad lines", () => {
+    const r = recipients.sealed[0]!;
+    expect(parseRecipients("# comment\n\nsealed " + r + "\nopen " + recipients.open[0] + "\n")).toEqual(recipients);
+    for (const bad of ["sealed " + r + "\nopen " + r, "open " + openId, "# " + sealedId, "public " + r, "sealed age1notavalidrecipient", "sealed " + r + " extra"]) {
+      expect(() => parseRecipients(bad)).toThrow(ArchiveError);
+    }
+  });
+
+  test("the committed recipients file holds no private key and parses", () => {
+    const text = readFileSync(RECIPIENTS_FILE, "utf8");
+    expect(text).not.toContain("AGE-SECRET-KEY-");
+    expect(() => parseRecipients(text)).not.toThrow();
+  });
+
+  test("put refuses an empty set and a host that holds the identity", async () => {
+    const dir = makeRun("refuse", { "a.txt": "a\n" });
+    expect(await code(archivePut({ dir, runId: "r1", loop: "l", sealed: true, store: store(), recipients: { sealed: [], open: recipients.open }, env }))).toBe("E_ARCHIVE_RECIPIENTS");
+    expect(await code(archivePut({ dir, runId: "r1", loop: "l", sealed: false, store: store(), recipients, env: { ...env, EVAL_ARCHIVE_AGE_IDENTITY: openId } }))).toBe("E_ARCHIVE_IDENTITY");
+  });
+});
+
+describe("sealed decrypts stay in /dev/shm and are logged", () => {
+  test("a sealed get decrypts under /dev/shm, removes the plaintext after use, and logs open and close", async () => {
+    const pointer = await put(makeRun("shm", { "answers/one.txt": "first\n", "two.txt": "second\n" }), true);
+    const custody = join(work, "CUSTODY-shm.md");
+    const dir = shmDir();
+    let seen: string[] = [];
+    const { result } = await archiveGet({
+      pointer,
+      dir,
+      store: store(),
+      identities: [sealedId],
+      custody,
+      use: (root) => {
+        seen = readdirSync(root, { recursive: true }).map(String).sort();
+        expect(readFileSync(join(root, "answers/one.txt"), "utf8")).toBe("first\n");
+        return 7;
+      },
+    });
+    expect(result).toBe(7);
+    expect(seen).toEqual([SEALED_MARKER, "answers", "answers/one.txt", "two.txt"]);
+    expect(existsSync(dir)).toBe(false);
+    const lines = readFileSync(custody, "utf8").trim().split("\n");
+    expect(lines.length).toBe(2);
+    expect(lines[0]).toContain("archive get open run=" + pointer.run_id);
+    expect(lines[0]).toContain("manifest=" + pointer.manifest_sha256);
+    expect(lines[0]).toContain("into=" + dir);
+    expect(lines[1]).toContain("archive get closed");
+    expect(lines[1]).toContain("outcome=ok removed=yes");
+  });
+
+  test("a sealed get through a symlinked parent writes into the canonical /dev/shm path", async () => {
+    const pointer = await put(makeRun("shm-link", { "a.txt": "alpha\n" }), true);
+    const link = join(work, "shm-symlink");
+    symlinkSync("/dev/shm", link);
+    const name = "gstack-evals-archive-test-" + crypto.randomUUID();
+    let seen = "";
+    await archiveGet({ pointer, dir: join(link, name), store: store(), identities: [sealedId], custody: join(work, "CUSTODY-link.md"), use: (root) => (seen = root) });
+    expect(seen).toBe(join("/dev/shm", name));
+    expect(existsSync(join("/dev/shm", name))).toBe(false);
+  });
+
+  test("the plaintext is removed and the close logged when use throws", async () => {
+    const pointer = await put(makeRun("shm-throw", { "a.txt": "a\n" }), true);
+    const custody = join(work, "CUSTODY-throw.md");
+    const dir = shmDir();
+    expect(await code(archiveGet({ pointer, dir, store: store(), identities: [sealedId], custody, use: () => { throw new Error("re-score crashed"); } }))).toBe("not-archive-error: Error: re-score crashed");
+    expect(existsSync(dir)).toBe(false);
+    expect(readFileSync(custody, "utf8")).toContain("outcome=failed removed=yes");
+  });
+
+  test("a tampered sealed object leaves nothing in /dev/shm", async () => {
+    const pointer = await put(makeRun("shm-tamper", { "a.txt": "alpha\n" }), true);
+    const key = objectKey(pointer.files[0]!.sha256, true);
+    const bad = new Uint8Array(stub.blobs.get(key)!);
+    bad[bad.length - 1]! ^= 0xff;
+    stub.blobs.set(key, bad);
+    const custody = join(work, "CUSTODY-tamper.md");
+    const dir = shmDir();
+    expect(await code(archiveGet({ pointer, dir, store: store(), identities: [sealedId], custody, use: () => 0 }))).toBe("E_ARCHIVE_TAMPER");
+    expect(existsSync(dir)).toBe(false);
+    expect(readFileSync(custody, "utf8")).toContain("outcome=failed removed=yes");
+  });
+
+  test("sealed get refuses without custody, outside /dev/shm, without a use, and into an existing directory", async () => {
+    const pointer = await put(makeRun("shm-refuse", { "a.txt": "a\n" }), true);
+    const custody = join(work, "CUSTODY-refuse.md");
+    const base = { pointer, store: store(), identities: [sealedId], use: () => 0 };
+    expect(await code(archiveGet({ ...base, dir: shmDir() }))).toBe("E_ARCHIVE_CUSTODY");
+    expect(await code(archiveGet({ ...base, dir: join(work, "on-disk"), custody }))).toBe("E_ARCHIVE_CUSTODY");
+    expect(await code(archiveGet({ ...base, dir: join(shmDir(), "nested"), custody }))).toBe("E_ARCHIVE_CUSTODY");
+    expect(await code(archiveGet({ pointer, store: store(), identities: [sealedId], dir: shmDir(), custody }))).toBe("E_USAGE");
+    const existing = shmDir();
+    mkdirSync(existing);
+    expect(await code(archiveGet({ ...base, dir: existing, custody }))).toBe("E_ARCHIVE_CUSTODY");
+    rmSync(existing, { recursive: true });
+    expect(existsSync(join(work, "on-disk"))).toBe(false);
+    expect(existsSync(custody)).toBe(false);
+  });
+
+  test("sealed verify logs a hash-only line and needs custody", async () => {
+    const pointer = await put(makeRun("verify-custody", { "a.txt": "a\n" }), true);
+    expect(await code(archiveVerify({ pointer, store: store(), identities: [sealedId] }))).toBe("E_ARCHIVE_CUSTODY");
+    const custody = join(work, "CUSTODY-verify.md");
+    await archiveVerify({ pointer, store: store(), identities: [sealedId], custody });
+    expect(readFileSync(custody, "utf8")).toContain("archive verify run=" + pointer.run_id);
+    expect(readFileSync(custody, "utf8")).toContain("hash only, no plaintext written");
+  });
+
+  test("leftovers finds a marked directory a dead process left, and removes it with an incident line", () => {
+    const root = mkdtempSync(join("/dev/shm", "archive-leftover-root-"));
+    try {
+      mkdirSync(join(root, "left"));
+      writeFileSync(join(root, "left", SEALED_MARKER), "x\n");
+      writeFileSync(join(root, "left", "plain.txt"), "secret\n");
+      mkdirSync(join(root, "unrelated"));
+      mkdirSync(join(root, "live"));
+      const stat = readFileSync("/proc/self/stat", "utf8");
+      const start = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+      writeFileSync(join(root, "live", SEALED_MARKER), "x\npid=" + process.pid + "\nstart=" + start + "\n");
+      mkdirSync(join(root, "reused"));
+      writeFileSync(join(root, "reused", SEALED_MARKER), "x\npid=" + process.pid + "\nstart=1\n");
+      expect(sealedLeftovers(root)).toEqual([join(root, "left"), join(root, "reused")]);
+      const custody = join(work, "CUSTODY-leftover.md");
+      expect(removeLeftovers(custody, root)).toEqual([join(root, "left"), join(root, "reused")]);
+      expect(existsSync(join(root, "left"))).toBe(false);
+      expect(existsSync(join(root, "unrelated"))).toBe(true);
+      expect(existsSync(join(root, "live"))).toBe(true);
+      expect(readFileSync(custody, "utf8")).toContain("archive incident leftover " + join(root, "left") + " removed=yes");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("put-only credentials", () => {
+  test("put works when reads are denied and sends no DeleteObject", async () => {
+    stub.putOnly = true;
+    try {
+      const before = stub.requests.length;
+      const pointer = await put(makeRun("put-only", { "a.txt": "a\n", "big.bin": bigFile(9 * 1024 * 1024) }), false);
+      const reqs = stub.requests.slice(before);
+      expect(reqs.every((r) => r.method === "PUT" || r.method === "POST")).toBe(true);
+      expect(reqs.filter((r) => r.method === "DELETE").length).toBe(0);
+      expect(await code(archiveVerify({ pointer, store: store(), identities: [openId] }))).toBe("E_ARCHIVE_FETCH");
+    } finally {
+      stub.putOnly = false;
+    }
+  }, 30_000);
+
+  test("a failed upload fails the put loudly, writes no manifest and deletes no object", async () => {
+    const dir = makeRun("fail", { "a.txt": "first file\n", "b.txt": "second file\n" });
+    const failing = objectKey(new Bun.CryptoHasher("sha256").update("second file\n").digest("hex"), false);
+    stub.failKeys.add(failing);
+    const before = stub.requests.length;
+    const blobsBefore = stub.blobs.size;
+    try {
+      const err = await archivePut({ dir, runId: "fail-run", loop: "l", sealed: false, store: store(), recipients, env }).catch((e) => e);
+      expect(err).toBeInstanceOf(ArchiveError);
+      expect(err.code).toBe("E_ARCHIVE_UPLOAD");
+      expect(err.message).toContain(failing);
+      expect(err.message).not.toContain(KEY_ID);
+      expect(err.message).not.toContain(SECRET);
+      expect(stub.blobs.size).toBe(blobsBefore + 1);
+      expect(stub.requests.slice(before).filter((r) => r.method === "DELETE" && !r.query.includes("uploadId")).length).toBe(0);
+    } finally {
+      stub.failKeys.delete(failing);
+    }
+  }, 30_000);
+
+  test("no request in the whole suite was a DeleteObject", () => {
+    expect(stub.requests.filter((r) => r.method === "DELETE" && !r.query.includes("uploadId"))).toEqual([]);
+  });
+});
+
+describe("credentials never leave by name or value", () => {
+  // The stub serves from this process, so the CLI runs asynchronously; a blocking spawn would never get an answer.
+  const run = async (args: string[], extra: Record<string, string> = {}) => {
+    const p = Bun.spawn(["bun", join(REPO, "src/archive/cli.ts"), ...args], { env: { PATH: process.env.PATH!, HOME: process.env.HOME!, ...env, ...extra }, cwd: work, stdout: "pipe", stderr: "pipe" });
+    const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
+    return { code, out, err };
+  };
+  const secrets = () => [KEY_ID, SECRET, stub.url, BUCKET];
+
+  test("stdout, stderr, pointers and manifests never hold a credential value", async () => {
+    const recFile = join(work, "recipients-cli.txt");
+    writeFileSync(recFile, "sealed " + recipients.sealed[0] + "\nopen " + recipients.open[0] + "\n");
+    const dir = makeRun("cli", { "a.txt": "cli file\n", "b.txt": "cli second\n" });
+    const pointerFile = join(work, "cli-pointer.json");
+    const outputs: string[] = [];
+    const ok = await run(["put", dir, "--run", "cli-run", "--loop", "review", "--recipients", recFile, "--out", pointerFile]);
+    outputs.push(ok.out, ok.err);
+    expect(ok.code).toBe(0);
+    const pointer = parsePointer(readFileSync(pointerFile, "utf8"));
+    outputs.push(readFileSync(pointerFile, "utf8"));
+    outputs.push(JSON.stringify(await loadManifest(store(), pointer, [openId])));
+
+    const got = await run(["get", pointerFile, join(work, "cli-out")], { EVAL_ARCHIVE_AGE_IDENTITY: openId });
+    outputs.push(got.out, got.err);
+    expect(got.code).toBe(0);
+    expect(readFileSync(join(work, "cli-out", "b.txt"), "utf8")).toBe("cli second\n");
+    const verify = await run(["verify", pointerFile], { EVAL_ARCHIVE_AGE_IDENTITY: openId });
+    outputs.push(verify.out, verify.err);
+    expect(verify.out).toContain("archive verify: ok, 2 objects");
+
+    const failing = objectKey(new Bun.CryptoHasher("sha256").update("cli second\n").digest("hex"), false);
+    stub.failKeys.add(failing);
+    const failed = await run(["put", dir, "--run", "cli-run-2", "--loop", "review", "--recipients", recFile]);
+    stub.failKeys.delete(failing);
+    outputs.push(failed.out, failed.err);
+    expect(failed.code).toBe(2);
+    expect(failed.err).toStartWith("E_ARCHIVE_UPLOAD ");
+    expect(failed.err).toContain("<EVAL_ARCHIVE_S3_ACCESS_KEY_ID>");
+    expect(failed.err.trim().split("\n").every((l) => l.startsWith("E_ARCHIVE_UPLOAD "))).toBe(true);
+
+    stub.putOnly = true;
+    const denied = await run(["verify", pointerFile], { EVAL_ARCHIVE_AGE_IDENTITY: openId });
+    stub.putOnly = false;
+    outputs.push(denied.out, denied.err);
+    expect(denied.err).toStartWith("E_ARCHIVE_FETCH ");
+
+    const hostHasId = await run(["put", dir, "--run", "r", "--loop", "l", "--recipients", recFile], { EVAL_ARCHIVE_AGE_IDENTITY: openId });
+    outputs.push(hostHasId.out, hostHasId.err);
+    expect(hostHasId.err).toStartWith("E_ARCHIVE_IDENTITY ");
+
+    const all = outputs.join("\n");
+    for (const s of [...secrets(), openId, sealedId]) expect([s.slice(0, 12), all.includes(s)]).toEqual([s.slice(0, 12), false]);
+  }, 60_000);
+
+  test("SIGTERM during a sealed CLI get stops the command, removes the plaintext and exits 130", async () => {
+    const recFile = join(work, "recipients-cli-term.txt");
+    writeFileSync(recFile, "sealed " + recipients.sealed[0] + "\nopen " + recipients.open[0] + "\n");
+    const dir = makeRun("cli-term", { "held.txt": "held\n" });
+    const pointerFile = join(work, "cli-term-pointer.json");
+    expect((await run(["put", dir, "--run", "cli-term", "--loop", "review", "--sealed", "--recipients", recFile, "--out", pointerFile])).code).toBe(0);
+    const target = shmDir();
+    const custody = join(work, "CUSTODY-term.md");
+    const proc = Bun.spawn(["bun", join(REPO, "src/archive/cli.ts"), "get", pointerFile, target, "--custody", custody, "--", "sleep", "30"], { env: { PATH: process.env.PATH!, HOME: process.env.HOME!, ...env, EVAL_ARCHIVE_AGE_IDENTITY: sealedId }, cwd: work, stdout: "pipe", stderr: "pipe" });
+    const started = Date.now();
+    while (!existsSync(join(target, "held.txt")) && Date.now() - started < 10_000) await Bun.sleep(50);
+    expect(existsSync(join(target, "held.txt"))).toBe(true);
+    proc.kill("SIGTERM");
+    expect(await proc.exited).toBe(130);
+    expect(Date.now() - started).toBeLessThan(20_000);
+    expect(existsSync(target)).toBe(false);
+    expect(readFileSync(custody, "utf8")).toContain("archive get closed");
+    expect(readFileSync(custody, "utf8")).toContain("outcome=cancelled removed=yes");
+  }, 30_000);
+
+  test("a command that ignores SIGTERM is killed, so the plaintext does not outlive the cancel", async () => {
+    const recFile = join(work, "recipients-cli-kill.txt");
+    writeFileSync(recFile, "sealed " + recipients.sealed[0] + "\nopen " + recipients.open[0] + "\n");
+    const dir = makeRun("cli-kill", { "held.txt": "held\n" });
+    const pointerFile = join(work, "cli-kill-pointer.json");
+    expect((await run(["put", dir, "--run", "cli-kill", "--loop", "review", "--sealed", "--recipients", recFile, "--out", pointerFile])).code).toBe(0);
+    const target = shmDir();
+    const proc = Bun.spawn(["bun", join(REPO, "src/archive/cli.ts"), "get", pointerFile, target, "--custody", join(work, "CUSTODY-kill.md"), "--", "bun", "-e", "process.on('SIGTERM', () => {}); setTimeout(() => {}, 60000);"], { env: { PATH: process.env.PATH!, HOME: process.env.HOME!, ...env, EVAL_ARCHIVE_AGE_IDENTITY: sealedId }, cwd: work, stdout: "pipe", stderr: "pipe" });
+    const started = Date.now();
+    while (!existsSync(join(target, "held.txt")) && Date.now() - started < 10_000) await Bun.sleep(50);
+    await Bun.sleep(500);
+    proc.kill("SIGTERM");
+    expect(await proc.exited).toBe(130);
+    expect(Date.now() - started).toBeLessThan(25_000);
+    expect(existsSync(target)).toBe(false);
+  }, 40_000);
+
+  test("a missing variable is named, never valued", () => {
+    const p = Bun.spawnSync(["bun", join(REPO, "src/archive/cli.ts"), "put", work, "--run", "r", "--loop", "l"], { env: { PATH: process.env.PATH!, HOME: process.env.HOME!, EVAL_ARCHIVE_S3_ACCESS_KEY_ID: KEY_ID }, cwd: work });
+    const err = p.stderr.toString();
+    expect(p.exitCode).toBe(2);
+    expect(err).toStartWith("E_");
+    expect(err).not.toContain(KEY_ID);
+  });
+
+  test("a sealed get through the CLI hands the command the plaintext but none of the archive variables, then removes it", async () => {
+    const recFile = join(work, "recipients-cli-sealed.txt");
+    writeFileSync(recFile, "sealed " + recipients.sealed[0] + "\nopen " + recipients.open[0] + "\n");
+    const dir = makeRun("cli-sealed", { "held/out.txt": "held out\n" });
+    const pointerFile = join(work, "cli-sealed-pointer.json");
+    expect((await run(["put", dir, "--run", "cli-sealed", "--loop", "review", "--sealed", "--recipients", recFile, "--out", pointerFile])).code).toBe(0);
+    expect(statSync(pointerFile).mode & 0o077).toBe(0);
+    const target = shmDir();
+    const custody = join(work, "CUSTODY-cli.md");
+    const probe = "const d = process.env.EVAL_ARCHIVE_PLAINTEXT_DIR; console.log(JSON.stringify({ names: Object.keys(process.env).filter((k) => k.startsWith('EVAL_ARCHIVE_')), body: require('fs').readFileSync(d + '/held/out.txt', 'utf8') })); process.exit(3);";
+    const got = await run(["get", pointerFile, target, "--custody", custody, "--", "bun", "-e", probe], { EVAL_ARCHIVE_AGE_IDENTITY: sealedId });
+    expect(got.code).toBe(3);
+    expect(JSON.parse(got.out.trim())).toEqual({ names: ["EVAL_ARCHIVE_PLAINTEXT_DIR"], body: "held out\n" });
+    expect(existsSync(target)).toBe(false);
+    expect(readFileSync(custody, "utf8")).toContain("outcome=ok removed=yes");
+    const noCmd = await run(["get", pointerFile, shmDir(), "--custody", custody], { EVAL_ARCHIVE_AGE_IDENTITY: sealedId });
+    expect(noCmd.code).toBe(2);
+    expect(noCmd.err).toStartWith("E_USAGE ");
+    const existing = shmDir();
+    mkdirSync(existing);
+    writeFileSync(join(existing, "keep.txt"), "not ours\n");
+    const refused = await run(["get", pointerFile, existing, "--custody", custody, "--", "true"], { EVAL_ARCHIVE_AGE_IDENTITY: sealedId });
+    expect(refused.err).toStartWith("E_ARCHIVE_CUSTODY ");
+    expect(readFileSync(join(existing, "keep.txt"), "utf8")).toBe("not ours\n");
+    rmSync(existing, { recursive: true });
+  }, 30_000);
+});
