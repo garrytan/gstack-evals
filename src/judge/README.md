@@ -39,6 +39,6 @@ Every threshold comparison uses exact `BigInt` integer arithmetic so IEEE-754 ro
 
 - `roster.ts`: panel roster, exact model matching, lab resolution, `seatVoters`, `WEIGHTING_SCHEME`, and `voterWeights`.
 - `packets.ts`: manifest validation, blinding, random-byte label minting, seeded shuffling, and `receipt.json` writing.
-- `live.ts`: metered live provider calls on one spend lease with prompt-digest reply caching and route-failure fallback detection.
+- `live.ts`: metered live provider calls on one spend lease, reply caching keyed by output digest, voter, rubric, effort and token cap (reused only for the same blinded prompt), and route-failure fallback detection.
 - `score.ts`: reply classification, `familyWeightedMajority`, exact `cohenKappa` and gate checks, `scorePanel`, and `judgeCheckBlock`.
 - `cli.ts`: `gstack-evals panel check`, `packets`, and `score` commands, exclusive `--out` claiming, and durable `run.json` state.
