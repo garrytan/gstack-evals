@@ -626,14 +626,48 @@ describe("gates", () => {
     expect(r.verdict).toBe("pass");
   });
 
-  test("refuses missing replies, unsupported weighting scheme, or tampered voter_weights in receipt", () => {
+  test("handles prototype property names (constructor, __proto__) as rubric labels safely in familyWeightedMajority", () => {
+    const res = familyWeightedMajority(OPUS_VOTERS, [
+      { voter: "google/gemini-4-neon", vote: "constructor" },
+      { voter: "google/gemini-4-carbon", vote: "__proto__" },
+      { voter: "openai/gpt-6.2-astra", vote: "constructor" },
+    ]);
+    expect(res.winner).toBe("constructor");
+    expect(res.tie).toBe(false);
+    expect(Object.hasOwn(res.raw_counts, "constructor")).toBe(true);
+    expect(res.raw_counts["constructor"]).toBe(2);
+    expect(Object.hasOwn(res.raw_counts, "__proto__")).toBe(true);
+    expect(res.raw_counts["__proto__"]).toBe(1);
+    expect(Object.hasOwn(res.family_scores, "constructor")).toBe(true);
+    expect(res.family_scores["constructor"]).toEqual({ num: 3, den: 2, value: 1.5 });
+    expect(Object.hasOwn(res.family_scores, "__proto__")).toBe(true);
+    expect(res.family_scores["__proto__"]).toEqual({ num: 1, den: 2, value: 0.5 });
+
+    const protoWins = familyWeightedMajority(OPUS_VOTERS, [
+      { voter: "google/gemini-4-neon", vote: "__proto__" },
+      { voter: "google/gemini-4-carbon", vote: "constructor" },
+      { voter: "openai/gpt-6.2-astra", vote: "__proto__" },
+    ]);
+    expect(protoWins.winner).toBe("__proto__");
+    expect(Object.hasOwn(protoWins.family_scores, "__proto__")).toBe(true);
+    expect(protoWins.family_scores["__proto__"]).toEqual({ num: 3, den: 2, value: 1.5 });
+  });
+
+  test("refuses missing replies, legacy receipts without weighting or voter_weights, unsupported weighting, or tampered voter_weights", () => {
     const items: ReceiptItem[] = [{ label: "L0", id: "t0", arm: "none", anchor: null, output_digest: D }, { label: "A0", id: "a0", arm: null, anchor: "pass", output_digest: D }];
     const rec = receipt(items);
     expect(() => scorePanel(rec, { [ASTRA_VOTERS[0]!]: [], [ASTRA_VOTERS[1]!]: [], [ASTRA_VOTERS[2]!]: [] }, { t0: "pass" })).toThrow("has no reply");
     const okReplies = Object.fromEntries(ASTRA_VOTERS.map((v) => [v, items.map((it) => vote(it.label, v, "pass"))]));
-    expect(() => scorePanel({ ...rec, weighting: "unweighted" as never }, okReplies, { t0: "pass" })).toThrow("unsupported panel weighting");
+    const { weighting: _w, ...legacyNoWeighting } = rec;
+    expect(() => scorePanel(legacyNoWeighting as PanelReceipt, okReplies, { t0: "pass" })).toThrow("missing or unsupported panel weighting");
+    const { voter_weights: _vw, ...legacyNoVoterWeights } = rec;
+    expect(() => scorePanel(legacyNoVoterWeights as PanelReceipt, okReplies, { t0: "pass" })).toThrow("receipt voter_weights is missing");
+    expect(() => scorePanel({ ...rec, weighting: "unweighted" as never }, okReplies, { t0: "pass" })).toThrow("missing or unsupported panel weighting");
     expect(() =>
       scorePanel({ ...rec, voter_weights: { ...rec.voter_weights, "google/gemini-4-neon": { num: 1, den: 1, value: 1, family: "google" } } }, okReplies, { t0: "pass" }),
+    ).toThrow("does not match family-1.0");
+    expect(() =>
+      scorePanel({ ...rec, voter_weights: { ...rec.voter_weights, "google/gemini-4-neon": { num: 1, den: 2, value: 0.9, family: "google" } } }, okReplies, { t0: "pass" }),
     ).toThrow("does not match family-1.0");
   });
 });

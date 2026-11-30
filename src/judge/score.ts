@@ -131,7 +131,7 @@ export function familyWeightedMajority(seatedVoters: readonly string[], votes: r
   const totalScaled = totalFamilies * commonDen;
 
   const scaledScores = new Map<string, bigint>();
-  const rawCounts: Record<string, number> = {};
+  const rawCounts = new Map<string, number>();
   for (const v of votes) {
     if (v.vote === null) continue;
     const trimmed = v.vote.trim();
@@ -139,20 +139,20 @@ export function familyWeightedMajority(seatedVoters: readonly string[], votes: r
     const w = weights[v.voter]!;
     const scaled = commonDen / BigInt(w.den);
     scaledScores.set(v.vote, (scaledScores.get(v.vote) ?? 0n) + scaled);
-    rawCounts[v.vote] = (rawCounts[v.vote] ?? 0) + 1;
+    rawCounts.set(v.vote, (rawCounts.get(v.vote) ?? 0) + 1);
   }
 
-  const familyScores: FamilyMajorityResult["family_scores"] = {};
+  const familyScoreEntries: [string, { num: number; den: number; value: number }][] = [];
   let winner = CANT_TELL;
   const eligible = seatedVoters.length >= 2 && totalFamilies >= 2n;
   for (const [label, score] of scaledScores) {
     const g = gcd(score, commonDen);
     const num = Number(score / g);
     const den = Number(commonDen / g);
-    familyScores[label] = { num, den, value: num / den };
+    familyScoreEntries.push([label, { num, den, value: num / den }]);
     if (eligible && 2n * score > totalScaled) winner = label;
   }
-  return { winner, tie: winner === CANT_TELL, family_scores: familyScores, raw_counts: rawCounts, total_weight: Number(totalFamilies) };
+  return { winner, tie: winner === CANT_TELL, family_scores: Object.fromEntries(familyScoreEntries), raw_counts: Object.fromEntries(rawCounts), total_weight: Number(totalFamilies) };
 }
 
 /**
@@ -252,18 +252,16 @@ export interface PanelResult {
 
 /** Scores a panel run from its receipt, every voter's replies and the judge's labels. A voter with no reply to an item is refused, never read as a failure: the run is not finished. */
 export function scorePanel(receipt: PanelReceipt, replies: Record<string, Reply[]>, judgeLabels: Record<string, string>): PanelResult {
-  if (receipt.weighting !== undefined && receipt.weighting !== WEIGHTING_SCHEME)
-    throw new Error("unsupported panel weighting " + JSON.stringify(receipt.weighting) + "; expected " + WEIGHTING_SCHEME);
+  if (receipt.weighting !== WEIGHTING_SCHEME)
+    throw new Error("missing or unsupported panel weighting " + JSON.stringify(receipt.weighting ?? null) + "; expected " + WEIGHTING_SCHEME + " (start a new run)");
   const weights = voterWeights(receipt.voters);
-  if (receipt.voter_weights !== undefined) {
-    if (Object.keys(receipt.voter_weights).length !== receipt.voters.length)
-      throw new Error("receipt voter_weights does not match seated voters");
-    for (const v of receipt.voters) {
-      const got = receipt.voter_weights[v];
-      const want = weights[v]!;
-      if (!got || got.num !== want.num || got.den !== want.den || got.family !== want.family)
-        throw new Error("receipt voter_weights for " + v + " does not match " + WEIGHTING_SCHEME);
-    }
+  if (!receipt.voter_weights || typeof receipt.voter_weights !== "object" || Object.keys(receipt.voter_weights).length !== receipt.voters.length)
+    throw new Error("receipt voter_weights is missing or does not match seated voters");
+  for (const v of receipt.voters) {
+    const got = Object.hasOwn(receipt.voter_weights, v) ? receipt.voter_weights[v] : undefined;
+    const want = weights[v]!;
+    if (!got || got.num !== want.num || got.den !== want.den || got.family !== want.family || got.value !== want.value)
+      throw new Error("receipt voter_weights for " + v + " does not match " + WEIGHTING_SCHEME);
   }
   const totalFamilyWeight = new Set(receipt.voters.map(labOf)).size;
   const votes: Record<string, Record<string, Vote>> = {};

@@ -31,7 +31,7 @@ Every threshold comparison uses exact `BigInt` integer arithmetic so IEEE-754 ro
 
 ## Outputs and manifests
 
-- `receipt.json`: records `weighting: "family-1.0"`, exact `voter_weights` (`{ num, den, value, family }`), blinded item digests, minted random-byte labels, and per-voter shuffle seeds.
+- `receipt.json`: records `weighting: "family-1.0"`, exact `voter_weights` (`{ num, den, value, family }`), blinded item digests, minted random-byte labels, and per-voter shuffle seeds. `panel score` refuses receipts missing `weighting: "family-1.0"` or matching `voter_weights` (such as legacy pre-R138 runs) rather than silently scoring them under a different rule.
 - `result.json`: records `verdict`, `weighting: "family-1.0"`, `total_family_weight`, per-voter `family`, `weight`, failure counts, anchor accuracy, pairwise agreement, per-arm counts, kappa, and spend.
 - `judge-check.md`: the `## Judge check` block ready for `wiki:check`, carrying `Labels by: panel`, `Panel:`, `Panel vote: family-weighted majority`, `Panel weighting: family-1.0`, `Label notes: checked by a model panel, not people`, the voter table with weights, and the provider-family limits line.
 
