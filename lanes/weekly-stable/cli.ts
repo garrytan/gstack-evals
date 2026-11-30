@@ -339,6 +339,7 @@ async function run(argv: string[]): Promise<number> {
     for (const m of models) for (const a of GSTACK_ARMS) {
       const label = labelOf(m, a), script = m === "sol" ? "build-codex.sh" : "build.sh";
       if (m === "sol" && solBuildFailed(w)) { console.log("build: " + label + " skipped, Sol's build failed before ./setup for " + (w.build_failed ?? []).join(" and ") + ", so Sol is INCOMPLETE this week"); continue; }
+      if (w.setup_failed.includes(label)) { console.log("build: " + label + " skipped, its ./setup failed earlier this week, a final state"); continue; }
       const tars = [".tar", ".tar.gz"].map((x) => join(ARMS_DIR(), label + x)), state = w.builds?.[label];
       if (!state && tars.some((f) => existsSync(f))) { console.error("E_WEEKLY_BUILD " + label + ": " + tars.filter((f) => existsSync(f)).join(" and ") + " exists and this week's build never started it; build each week into an empty folder"); return 1; }
       if (state === "built" && tars.every((f) => existsSync(f))) { console.log("build: " + label + " kept, built earlier this week"); continue; }

@@ -79,7 +79,8 @@ mkdir -p "$CTX"
 if ! docker buildx build --progress=plain --no-cache --target build --output type=cacheonly "$CTX" > "$OUT/$LABEL.pull.log" 2>&1; then
   tail -40 "$OUT/$LABEL.pull.log"
   if ! docker info > /dev/null 2>&1; then echo "E_WEEKLY_BUILD $LABEL $SHA: docker stopped working during the build; fix it and build again" >&2; exit 1; fi
-  if ! timeout -k 10 60 docker buildx inspect 2>/dev/null | grep -qE '^Status:[[:space:]]+running$'; then
+  inspect=$(timeout -k 10 60 docker buildx inspect 2>/dev/null || true)
+  if ! grep -qE '^Status:[[:space:]]+running$' <<<"$inspect"; then
     echo "E_WEEKLY_BUILD $LABEL $SHA: docker's buildx builder stopped during the pulls (docker buildx inspect shows it not running, or took over 60 s); fix it and build again" >&2; exit 1
   fi
   echo "E_WEEKLY_BUILD $LABEL $SHA: the pulls and downloads before ./setup failed (BUILD_FAILED)" >&2

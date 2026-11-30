@@ -414,7 +414,7 @@ describe("the Codex arm build reads ./setup's exit code, not BuildKit's log", ()
     "#!/usr/bin/env bash",
     "if [ \"$1\" = info ] || [ \"$1 $2\" = \"buildx version\" ]; then [ -z \"$FAKE_DOCKER_DOWN\" ]; exit; fi",
     "if [ \"$1 $2 $3\" = \"buildx inspect --bootstrap\" ]; then [ -z \"$FAKE_DOCKER_DOWN$FAKE_BUILDER_DOWN\" ]; exit; fi",
-    "if [ \"$1 $2\" = \"buildx inspect\" ] && [ $# = 2 ]; then if [ -e \"$FAKE_LOG.dead\" ]; then printf 'Name: default\\nStatus: inactive\\n'; else printf 'Name: default\\nNodes:\\nName: default\\nStatus:           running\\n'; fi; exit 0; fi",
+    "if [ \"$1 $2\" = \"buildx inspect\" ] && [ $# = 2 ]; then if [ -e \"$FAKE_LOG.dead\" ]; then printf 'Name: default\\nStatus: inactive\\n'; else printf 'Name: default\\nNodes:\\nName: default\\nStatus:           running\\n'; sleep 0.2; for i in $(seq 2000); do echo \" org.mobyproject.buildkit.worker.label$i: x\"; done; fi; exit 0; fi",
     "echo \"$*\" >> \"$FAKE_LOG\"",
     "if [ -n \"$FAKE_BUILDER_DOWN\" ]; then echo 'ERROR: failed to start the buildx builder'; exit 1; fi",
     "prev= target= dest= arm=",
@@ -548,6 +548,20 @@ describe("the Codex arm build reads ./setup's exit code, not BuildKit's log", ()
       expect(g.calls().slice(4).every((c) => !c.includes("ARM=cx-candidate"))).toBe(true);
       expect(readFileSync(join(g.out, "cx-candidate.tar.gz")).equals(kept)).toBe(true);
       expect(readFileSync(join(g.out, "cx-stable.tar"), "utf8")).not.toBe("partial");
+    });
+  });
+  test("a running builder whose inspect output goes on after its Status line still reads as running, so a pull failure stays BUILD_FAILED", () => {
+    const r = build({ preFail: "ERROR: failed to resolve source metadata for docker.io/library/ubuntu:24.04: 503 Service Unavailable" });
+    expect([r.status, r.err.includes("BUILD_FAILED"), r.err.includes("stopped during the pulls")]).toEqual([4, true, false]);
+  });
+  test("weekly build rerun never rebuilds an arm whose ./setup failed earlier this week", async () => {
+    const g = rig(), { work, f } = week(g);
+    writeFileSync(f, JSON.stringify({ ...JSON.parse(readFileSync(f, "utf8")), setup_failed: ["cx-candidate"], builds: { "cx-candidate": "started", "cx-stable": "started" } }));
+    await withEnv(g, async (set) => {
+      set({ setupExit: "0" });
+      expect(await main(["build", work, "--model", "sol"])).toBe(1);
+      const w = JSON.parse(readFileSync(f, "utf8"));
+      expect([w.setup_failed, w.builds, g.calls().length, g.calls().some((c) => c.includes("ARM=cx-candidate"))]).toEqual([["cx-candidate"], { "cx-candidate": "started", "cx-stable": "built" }, 2, false]);
     });
   });
   test("weekly build still refuses a tar left by an arm this week never started", async () => {
