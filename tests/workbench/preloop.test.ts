@@ -60,6 +60,31 @@ describe("launch.sh confirms its own ledger service bound the port (GST-4351)", 
     expect(r.rows.filter((x) => x.id === "wb-vm").map((x) => [x.kind, x.usd_micros])).toEqual([["reserve", 1_000_000], ["settle", 0]]);
   }, 30_000);
 
+  test("an interrupt while the ledger service is still binding starts no VM (GST-4351 review)", async () => {
+    const dir = scratch();
+    const bin = join(dir, "bin");
+    mkdirSync(bin);
+    const real = Bun.which("bun")!;
+    writeFileSync(join(bin, "bun"), `#!/usr/bin/env bash\nif [ "$2" = serve ]; then sleep 3; fi\nexec ${JSON.stringify(real)} "$@"\n`);
+    chmodSync(join(bin, "bun"), 0o755);
+    const calls = join(dir, "ubi-calls");
+    const stub = join(dir, "ubi-runner.sh");
+    writeFileSync(stub, `#!/usr/bin/env bash\necho "$*" >> ${JSON.stringify(calls)}\n[ "$1" != up ] || echo vm-test\n`);
+    chmodSync(stub, 0o755);
+    const ledger = join(dir, "ledger.jsonl");
+    writeFileSync(ledger, JSON.stringify({ ts: "2026-11-30T00:00:00Z", item: "wb", kind: "approval", id: "approval", usd_micros: 50_000_000 }) + "\n");
+    mkdirSync(join(dir, "run"));
+    const free = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+    const port = free.port;
+    free.stop(true);
+    const env = { PATH: bin + ":" + process.env.PATH!, HOME: process.env.HOME!, UBI_RUNNER: stub, UBI_RUNNER_STATE: join(dir, "state"), LEDGER: ledger, ITEM: "wb", LEDGER_PORT: String(port), LEDGER_BIND_WAIT_SEC: "10" };
+    const p = Bun.spawn(["bash", join(REPO_ROOT, "quick/laneb/runner/launch.sh"), join(dir, "run"), "wb-", "10"], { env, stdout: "pipe", stderr: "pipe" });
+    await Bun.sleep(1500);
+    p.kill("SIGTERM");
+    expect(await p.exited).toBe(130);
+    expect(existsSync(calls) ? readFileSync(calls, "utf8") : "").toBe("");
+  }, 30_000);
+
   test("the L1 runner reports launch.sh's exit 8 as E_LEDGER_PORT_BUSY, never as a generic step failure", async () => {
     const root = scratch();
     mkdirSync(join(root, "l1"));

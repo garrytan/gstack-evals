@@ -149,8 +149,10 @@ bound=no
 for _ in $(seq 1 $(( ${LEDGER_BIND_WAIT_SEC:-15} * 5 ))); do
   if grep -Fqx "ledger: serving $ITEM on 127.0.0.1:$lport" "$run/ledger-service.log" 2>/dev/null; then bound=yes; break; fi
   kill -0 "$lpid" 2>/dev/null || break
+  [ "$stopping" = no ] || break
   sleep 0.2
 done
+not_stopping
 if [ "$bound" = no ] || ! kill -0 "$lpid" 2>/dev/null; then
   say "E_LEDGER_PORT_BUSY launch.sh: its own ledger service did not bind 127.0.0.1:$lport (see $run/ledger-service.log), so the VM's tunnel could meter against another process; no VM started"
   exit 8
