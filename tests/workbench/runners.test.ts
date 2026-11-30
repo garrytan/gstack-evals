@@ -356,6 +356,24 @@ describe("hardening before try 0 (GST-4282)", () => {
       return 0;
     } });
     await expect(stopped.run(request(dir, c))).rejects.toThrow(/launch.sh stopped at the lease's cap \(the ledger refused VM block 2\)/);
+    const dir2 = scratch();
+    const outage = l1Runner(c as never, { root, exec: async (argv) => {
+      if (!argv.some((a) => a.endsWith("launch.sh"))) return 0;
+      mkdirSync(join(dir2, "run"), { recursive: true });
+      writeFileSync(join(dir2, "run", "vm-cap-stop"), "the ledger service gave no answer (HTTP 000) before VM block 1 ran out\n");
+      return 1;
+    } });
+    const failed = await outage.run(request(dir2, c)).catch((e) => e);
+    expect(failed).toBeInstanceOf(Error);
+    expect(failed).not.toBeInstanceOf(RunnerCapStop);
+    const dir3 = scratch();
+    const proxy = l1Runner(c as never, { root, exec: async (argv) => {
+      if (!argv.some((a) => a.endsWith("launch.sh"))) return 0;
+      mkdirSync(join(dir3, "run", "pulled", "out"), { recursive: true });
+      writeFileSync(join(dir3, "run", "pulled", "out", "cap-stop.json"), JSON.stringify({ cap_stop: true }) + "\n");
+      return 1;
+    } });
+    await expect(proxy.run(request(dir3, c))).rejects.toThrow(RunnerCapStop);
   });
 
   test("L1's table reads a config bound to the step's own run dir, and a template path outside it is refused", async () => {
@@ -429,6 +447,25 @@ describe("stopping a leased review-units run (GST-4282 review)", () => {
     expect(await running).not.toBe(0);
     expect(Date.now() - started).toBeLessThan(10_000);
     expect(process.listeners("SIGTERM")).toHaveLength(before);
+  });
+});
+
+
+describe("signals and the deadline reach a harness command the way its own cleanup expects (GST-4282 review)", () => {
+  test("at the deadline only the command gets SIGTERM, so its background children keep running while its trap tears down", async () => {
+    const dir = scratch();
+    const script = '(sleep 1; echo bg-finished) & bg=$!; trap \'wait $bg; exit 143\' TERM; sleep 30 & wait $!';
+    expect(await execLogged(["bash", "-c", script], { cwd: dir, env: process.env, log: join(dir, "log"), deadline_ms: Date.now() + 300 })).toBe(DEADLINE_EXIT);
+    expect(readFileSync(join(dir, "log"), "utf8")).toContain("bg-finished");
+  });
+
+  test("a SIGINT compare receives reaches the command as SIGTERM", async () => {
+    const dir = scratch();
+    const running = execLogged(["bash", "-c", 'sleep 30 & bg=$!; trap \'echo got-term; kill $bg; exit 143\' TERM; wait'], { cwd: dir, env: process.env, log: join(dir, "log") });
+    await Bun.sleep(300);
+    process.emit("SIGINT", "SIGINT");
+    expect(await running).toBe(143);
+    expect(readFileSync(join(dir, "log"), "utf8")).toContain("got-term");
   });
 });
 

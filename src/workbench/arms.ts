@@ -87,9 +87,10 @@ const FORWARDED = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 /**
  * Runs a command in its own process group with stdout and stderr appended to a log file; resolves to its exit code once
  * it exits (output its background children still write after DRAIN_MS is not waited for). At the deadline it sends the
- * command's process group SIGTERM, and SIGKILL after the grace even if the command has already exited, and resolves
- * DEADLINE_EXIT. A SIGINT, SIGTERM or
- * SIGHUP compare receives while the command runs is passed on to it, so it stops and cleans up rather than spending on.
+ * command SIGTERM, so its own trap stops its children and tears down what it started (launch.sh keeps reserving VM
+ * blocks until then), and resolves DEADLINE_EXIT. Once a stopped command exits, whatever it left in its process group is
+ * killed; a command still running after the grace is killed with its group, and the log says so. A SIGINT, SIGTERM or
+ * SIGHUP compare receives while the command runs reaches it as SIGTERM, so it stops and cleans up rather than spending on.
  */
 export const execLogged: Exec = (argv, o) =>
   new Promise((resolve) => {
@@ -99,25 +100,28 @@ export const execLogged: Exec = (argv, o) =>
     let stopped = false;
     let settled = false;
     let drain: ReturnType<typeof setTimeout> | undefined;
-    const forward = (signal: NodeJS.Signals) => child.kill(signal);
+    let kill: ReturnType<typeof setTimeout> | undefined;
+    const killGroup = () => {
+      try {
+        process.kill(-child.pid!, "SIGKILL");
+      } catch {}
+    };
+    const forward = () => child.kill("SIGTERM");
     for (const sig of FORWARDED) process.on(sig, forward);
     const timer = o.deadline_ms === undefined ? undefined : setTimeout(() => {
       stopped = true;
       out.write("compare: the try's deadline passed; sending SIGTERM\n");
-      try {
-        process.kill(-child.pid!, "SIGTERM");
-      } catch {}
-      setTimeout(() => {
-        try {
-          process.kill(-child.pid!, "SIGKILL");
-        } catch {}
-      }, DEADLINE_GRACE_MS).unref();
+      child.kill("SIGTERM");
+      kill = setTimeout(() => {
+        out.write("compare: the command was still running " + DEADLINE_GRACE_MS / 60000 + " min after SIGTERM; killing its process group, so anything it started outside that group (a VM, a container) may still be up\n");
+        killGroup();
+      }, DEADLINE_GRACE_MS);
     }, Math.max(0, o.deadline_ms - Date.now()));
     const done = (code: number) => {
       if (settled) return;
       settled = true;
       for (const sig of FORWARDED) process.off(sig, forward);
-      for (const t of [timer, drain]) clearTimeout(t);
+      for (const t of [timer, kill, drain]) clearTimeout(t);
       void out.end();
       resolve(stopped ? DEADLINE_EXIT : code);
     };
@@ -127,7 +131,11 @@ export const execLogged: Exec = (argv, o) =>
       out.write("spawn failed: " + e.message + "\n");
       done(127);
     });
-    child.on("exit", (code) => (drain = setTimeout(() => done(code ?? 1), DRAIN_MS)));
+    child.on("exit", (code) => {
+      clearTimeout(kill);
+      if (stopped) killGroup();
+      drain = setTimeout(() => done(code ?? 1), DRAIN_MS);
+    });
     child.on("close", (code) => done(code ?? 1));
   });
 
@@ -333,7 +341,10 @@ export function l1Runner(c: LoopConfig & { runner: L1RunnerConfig }, o: { root: 
       const env = { ...(o.env ?? process.env), LEDGER: ledger, ITEM: c.ledger.item, WORKBENCH_REQUEST: request, VM_USD_PER_HOUR: String(r.vm_usd_per_hour), VM_RESERVE_HOURS: String(r.vm_reserve_hours), VM_EXTEND_LEAD_SEC: String(L1_VM_LEAD_S) };
       for (const [i, argv] of steps(req).entries()) {
         const code = await exec(argv, { cwd: o.root, env, log: join(req.dir, "l1-step-" + (i + 1) + ".log"), ...(req.deadline_ms !== undefined ? { deadline_ms: req.deadline_ms } : {}) });
-        if (i === 1 && (code === 9 || existsSync(join(req.dir, "run", "vm-cap-stop")))) throw new RunnerCapStop("launch.sh stopped at the lease's cap (" + (code === 9 ? "exit 9: the ledger refused the VM reserve" : readFileSync(join(req.dir, "run", "vm-cap-stop"), "utf8").trim()) + "); see " + join(req.dir, "l1-step-2.log"));
+        const vmStop = join(req.dir, "run", "vm-cap-stop");
+        if (i === 1 && (code === 9 || (existsSync(vmStop) && readFileSync(vmStop, "utf8").startsWith("the ledger refused")))) throw new RunnerCapStop("launch.sh stopped at the lease's cap (" + (code === 9 ? "exit 9: the ledger refused the VM reserve" : readFileSync(join(req.dir, "run", "vm-cap-stop"), "utf8").trim()) + "); see " + join(req.dir, "l1-step-2.log"));
+        const proxyStop = join(req.dir, "run", "pulled", "out", "cap-stop.json");
+        if (i === 1 && code !== 0 && existsSync(proxyStop)) throw new RunnerCapStop("the proxy stopped the batch at the lease's cap (" + proxyStop + "); see " + join(req.dir, "l1-step-2.log"));
         if (code !== 0) throw new Error("L1 step " + (i + 1) + " (" + argv.slice(0, 2).join(" ") + ") exited " + code + "; see " + join(req.dir, "l1-step-" + (i + 1) + ".log"));
       }
       const roleOf = new Map(Object.entries(r.arm_map).map(([role, arm]) => [arm, role as ArmRole]));

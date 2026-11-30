@@ -50,6 +50,8 @@ interface Fake {
   capStop?: "throw" | "session";
   /** The grid names one raw output that does not exist. */
   missingFile?: boolean;
+  /** Every none session in the grid is contaminated, so the arm has no score. */
+  contaminateNone?: boolean;
 }
 
 function fakeRunner(fake: Fake): ArmRunner {
@@ -74,8 +76,9 @@ function fakeRunner(fake: Fake): ArmRunner {
         writeFileSync(transcript, a.role === "none" ? "plain run" : "opened the skill; PROCEDURE ran");
         const value = a.sha === GOOD ? (i < 11 ? 1 : 0) : a.sha === BAD ? 0 : bit(a.role + task + trial);
         const timedOut = stage === "grid" && a.role === "candidate" && fake.timeoutCandidate?.model === m.id && i < fake.timeoutCandidate.tasks;
-        const failure = stage === "smoke" && (fake.failSmoke || fake.failSmokeHost === m.host) ? "upstream" : timedOut ? "timeout" : null;
-        sessions.push({ model: m.id, arm: a.role, task, trial, value: timedOut ? null : value, failure, opened: a.role !== "none" && !(a.sha === HIDDEN && (stage === "grid" || fake.hideInSmoke)), procedure: null, transcript, files: [transcript] });
+        const tainted = stage === "grid" && a.role === "none" && fake.contaminateNone === true;
+        const failure = stage === "smoke" && (fake.failSmoke || fake.failSmokeHost === m.host) ? "upstream" : timedOut ? "timeout" : tainted ? "contaminated" : null;
+        sessions.push({ model: m.id, arm: a.role, task, trial, value: timedOut || tainted ? null : value, failure, opened: a.role !== "none" && !(a.sha === HIDDEN && (stage === "grid" || fake.hideInSmoke)), procedure: null, transcript, files: [transcript] });
       }
       writeFileSync(join(req.dir, "l1.jsonl"), rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
       await fake.gate;
@@ -241,6 +244,26 @@ describe("candidate tries", () => {
     const j = await opened({ config: { models, session_allowance_usd: 1, smoke_session_usd: 0.5, decision: { min_effect: 0.3, sd_conservative: 0.3, keep: "joint" } } });
     expect(await runTry(j.loop, { skill_sha: BASE, plan: "how noisy is one try|sets the noise floor|keep if delta > noise" }, j.deps)).toBe(0);
     expect(j.rows().at(-1)!.noise).toHaveProperty("joint");
+  });
+
+  test("when one model on a host has an arm cached and another does not, the rerun replaces the cache hit instead of doubling its cells", async () => {
+    const models: LoopConfig["models"] = [{ id: "claude-opus-5-5", host: "claude" }, { id: "claude-fable-5-2", host: "claude" }];
+    const s = await afterTryZero({ config: { models, session_allowance_usd: 1, smoke_session_usd: 0.5 } });
+    const cache = loopPaths(s.loop).cache;
+    const victim = readdirSync(cache).find((f) => {
+      const e = JSON.parse(readFileSync(join(cache, f), "utf8"));
+      return e.role === "none" && e.model === "claude-fable-5-2";
+    })!;
+    rmSync(join(cache, victim));
+    expect(await runTry(s.loop, { skill_sha: GOOD, plan: PLAN }, s.deps)).toBe(0);
+    expect(s.fake.calls.at(-1)).toEqual({ stage: "grid", arms: ["candidate", "none"], tasks: 12 });
+    expect(s.rows().at(-1)).toMatchObject({ kind: "result", models: [{ model: "claude-opus-5-5", none_reused: false, best_reused: true }, { model: "claude-fable-5-2", none_reused: false, best_reused: true }] });
+  });
+
+  test("a win with no scored no-gstack session is inconclusive, never a keep", async () => {
+    const s = await afterTryZero({ fake: { calls: [], contaminateNone: true } });
+    expect(await runTry(s.loop, { skill_sha: GOOD, plan: PLAN }, s.deps)).toBe(0);
+    expect(s.rows().at(-1)).toMatchObject({ kind: "result", outcome: "inconclusive", best_after: BASE, models: [{ none_mean: null, outcome: "inconclusive" }] });
   });
 
   test("a grid that returns fewer sessions than it ran is incomplete, never a result on the subset", async () => {

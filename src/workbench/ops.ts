@@ -228,6 +228,7 @@ async function runTryLocked(dir: string, a: TryArgs, deps: LoopDeps): Promise<nu
     ...hosts.map((g) => ({ label: "smoke-" + g.host, models: g.models, arms: armsOf(g).filter((r) => r !== "none"), tasks: c.dev_slice.tasks.slice(0, 1), trials: 1 })),
     ...hosts.map((g) => ({ label: "grid-" + g.host, models: g.models, arms: armsOf(g), tasks: c.dev_slice.tasks, trials: c.trials_per_task })),
   ].filter((st) => st.arms.length);
+  for (const k of hosts.flatMap((g) => g.models.flatMap((m) => armsOf(g).map((r) => r + "|" + m.id)))) cached.delete(k);
   const worstOf = (st: (typeof steps)[number]) => st.arms.length * st.models.length * st.tasks.length * st.trials * allowance + (runner.overhead_micros ?? 0);
   const worst = steps.reduce((t, st) => t + worstOf(st), 0);
   if (worst > Math.round(c.per_try_cap_usd * 1_000_000)) return fail(deps, "E_LOOP_TRY_CAP", "this try's worst case " + usd(worst) + " passes the " + usd(Math.round(c.per_try_cap_usd * 1_000_000)) + " try cap");
@@ -324,8 +325,10 @@ async function runTryLocked(dir: string, a: TryArgs, deps: LoopDeps): Promise<nu
     const summarize = (sessions: ArmSession[], label: string) => {
       const comparison: Comparison = label === "joint" ? compareJoint(sessions, seed) : compare(sessions, seed);
       const exposure = Object.fromEntries(roles.map((r) => [r, exposureRate(sessions, r, isExposed)])) as Record<ArmRole, number | null>;
-      const outcome: Outcome | "noise_floor" = s.next.aa ? "noise_floor" : outcomeOf(plan.rule, comparison, s.noise![label] ?? 0, exposure.candidate, c.exposure!.min_rate);
-      return { comparison, exposure, outcome, none_mean: armMean(sessions, "none"), failures: Object.fromEntries(roles.map((r) => [r, failureCounts(sessions, r)])) };
+      const none_mean = armMean(sessions, "none");
+      const ruled: Outcome | "noise_floor" = s.next.aa ? "noise_floor" : outcomeOf(plan.rule, comparison, s.noise![label] ?? 0, exposure.candidate, c.exposure!.min_rate);
+      const outcome = ruled === "keep" && roles.includes("none") && none_mean === null ? "inconclusive" : ruled;
+      return { comparison, exposure, outcome, none_mean, failures: Object.fromEntries(roles.map((r) => [r, failureCounts(sessions, r)])) };
     };
     const models = c.models.map((m) => ({ model: m.id, trials: c.trials_per_task, best_reused: cached.has("best|" + m.id), none_reused: cached.has("none|" + m.id), ...summarize(all.filter((x) => x.model === m.id), m.id) }));
     const joint = c.decision.keep === "joint" ? summarize(all, "joint") : null;

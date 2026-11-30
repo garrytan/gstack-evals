@@ -534,14 +534,19 @@ async function reviewUnits(argv: string[], io: Io, env: Env): Promise<number> {
   const rig = dockerRig(call, { env: upstream !== null ? { ...env, ANTHROPIC_API_KEY: "stub-not-a-key", OPENAI_API_KEY: "stub-not-a-key", OPENROUTER_API_KEY: "stub-not-a-key" } : env, skill: null, skills, nonce: randomBytes(6).toString("hex"), cap, ...(held ? { lease: held.lease_id } : {}), ...(lens || host === "codex" ? { voice: false } : {}), ...(Object.keys(gstackConfig).length ? { gstackConfig } : {}), ...(upstream !== null ? { upstream } : {}), ...(host === "codex" ? { requestFields: ["reasoning"] } : {}) });
   const stoppable = held ? stoppableRig(rig) : null;
   const used = stoppable?.rig ?? rig;
-  const onTerm = () => void stoppable!.terminate().finally(() => process.exit(143));
-  if (stoppable) process.once("SIGTERM", onTerm);
+  let terminating = false;
+  const onTerm = () => {
+    if (terminating) return;
+    terminating = true;
+    void stoppable!.terminate().finally(() => process.exit(143));
+  };
+  if (stoppable) process.on("SIGTERM", onTerm);
   let run: Awaited<ReturnType<typeof runReviewUnits>>;
   try {
     run = await runReviewUnits({ host, ...(codexArms ? { codex: codexArms } : {}), suite: { id: suite.id, sha256: loaded.sha256, sealed: suite.sealed, sealedCatalogs, ...(bound ?? {}) }, units: prepared, arms, models, passes, parallel, timeoutS, cap, allowanceMicros: allowance, runId, out, date, policy: policy as LoadedPolicy, keyBase: { image_digest: rig.imageDigest, recipe: recipeHash(recipeInputs()), host_version: null, adapter_sha256: adapterSha256(host), isolation: "docker" }, journal: rig.recovery?.journal ?? null, reuse: resume ? readReviewJournal(out) : new Map(), repair: flags.has("--repair"), ...(severityMap ? { severityMap } : {}), ...(lens ? { plan: { lens: ceo ? CEO_LENS : lens } } : {}), ...(armModels.size ? { armModels: Object.fromEntries(armModels) } : {}), maxTurns, backgroundWaitS, ...(sessionKind ? { sessionKind: "unattended" as const } : {}), ...(readerMap && "map" in readerMap ? { readers: { map: readerMap.map, sha256: readerMap.sha256 } } : {}), ...(capStops ? { capStops: true } : {}), env }, used, (line) => io.err(line));
   } finally {
-    if (stoppable) process.off("SIGTERM", onTerm);
     const closed = await used.close();
+    if (stoppable) process.off("SIGTERM", onTerm);
     io.out("lease " + closed.lease_id + " settled: " + usd(closed.committed) + " committed, " + closed.unknown + " unknown calls");
   }
   for (const s of run.stale) io.err(s.code + " " + s.message + "\n  fix: " + s.fix);
