@@ -12,7 +12,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
-import { basename, isAbsolute, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { canonical, judgeKey, sessionKey, SESSION_KEY_PARTS, type SessionKey, type SessionKeyInput } from "../trial/cache.ts";
 import { capStopFile, sessionDir, type ReviewEntry } from "../trial/review/run.ts";
 import { loadSuite, resolveUnit, SUITES_DIR } from "../../lanes/review-noloss/suite.ts";
@@ -113,6 +113,7 @@ const FORWARDED = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 export const execLogged: Exec = (argv, o) =>
   new Promise((resolve) => {
     mkdirSync(o.cwd, { recursive: true });
+    mkdirSync(dirname(o.log), { recursive: true });
     const out = Bun.file(o.log).writer();
     const child = spawn(argv[0]!, argv.slice(1), { cwd: o.cwd, env: o.env as NodeJS.ProcessEnv, stdio: ["ignore", "pipe", "pipe"], detached: true });
     let stopped = false;
@@ -332,13 +333,13 @@ export function reviewUnitsRunner(c: LoopConfig & { runner: ReviewUnitsRunnerCon
     route: () => ({ kind: "proxy" }),
     plan: (req) => groups(req.models).map((g) => argvFor(req, g.host, g.models.map((m) => m.id))),
     async run(req) {
+      mkdirSync(req.dir, { recursive: true });
       const sessions: ArmSession[] = [];
       for (const g of groups(req.models)) {
         const out = join(req.dir, "review-units-" + g.host);
         const log = join(req.dir, "review-units-" + g.host + ".log");
         if (g.host === "codex" && r.codex_arms) {
           const file = JSON.parse(readFileSync(resolve(o.root, r.codex_arms), "utf8")) as { arms?: Record<string, unknown> };
-          mkdirSync(req.dir, { recursive: true });
           writeFileSync(codexFile(req, g.host), JSON.stringify({ ...file, arms: Object.fromEntries(req.arms.map((a) => [armName(a), file.arms?.[armName(a)]])) }, null, 2) + "\n");
         }
         const code = await exec(argvFor(req, g.host, g.models.map((m) => m.id)), { cwd: o.root, env: o.env ?? process.env, log, ...(req.deadline_ms !== undefined ? { deadline_ms: req.deadline_ms } : {}) });

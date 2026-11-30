@@ -598,5 +598,38 @@ describe("review-units runner preflight flags (GST-4361)", () => {
     expect(kTests).not.toBe(kBase);
     expect(kVoice).not.toBe(kTests);
   });
+
+  test("execLogged and reviewUnitsRunner create missing log directories before spawning on host claude", async () => {
+    const base = scratch();
+    const nestedLog = join(base, "nested", "step", "run.log");
+    const code = await execLogged(["bun", "-e", "console.log('logged-ok')"], { cwd: base, env: process.env, log: nestedLog });
+    expect(code).toBe(0);
+    expect(readFileSync(nestedLog, "utf8")).toContain("logged-ok");
+
+    const fakeRoot = scratch();
+    mkdirSync(join(fakeRoot, "bin"), { recursive: true });
+    const stubLines = [
+      "#!/usr/bin/env bun",
+      'import { mkdirSync, writeFileSync } from "node:fs";',
+      'import { join } from "node:path";',
+      'const out = process.argv[process.argv.indexOf("--out") + 1];',
+      'mkdirSync(out, { recursive: true });',
+      'const row = JSON.stringify({ cell: { model: "claude-opus-5-5", arm: "candidate", unit: "t1", pass: 1 }, record: { opened: true, check: true, termination: { kind: "completed" } } });',
+      'writeFileSync(join(out, "cells.ndjson"), row + String.fromCharCode(10));',
+      'console.log("stub-ok");',
+    ];
+    writeFileSync(join(fakeRoot, "bin", "gstack-evals"), stubLines.join("\n") + "\n");
+    const c = loopConfig();
+    const stepDir = join(scratch(), "smoke-claude");
+    const sessions = await reviewUnitsRunner(c as never, { root: fakeRoot }).run({
+      ...request(stepDir, c),
+      arms: [{ role: "candidate", sha: SHA(1) }],
+      tasks: ["t1"],
+      trials: 1,
+    });
+    expect(sessions).toHaveLength(1);
+    expect(sessions[0]!.arm).toBe("candidate");
+    expect(readFileSync(join(stepDir, "review-units-claude.log"), "utf8")).toContain("stub-ok");
+  });
 });
 
