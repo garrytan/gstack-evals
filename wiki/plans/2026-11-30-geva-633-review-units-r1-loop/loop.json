@@ -92,7 +92,7 @@
       "--suite",
       "lanes/review-noloss/suites/gsta167-14pr.json"
     ],
-    "sha256": "9a7938afe58c49e77af244339f364883fbba4c8daa37b428e956168c8bbe2f7b"
+    "sha256": "79de505d3cabda5bba98a738c95bf28e5995be50ba85677851d719ab4f92485a"
   },
   "exposure": {
     "kind": "opened",

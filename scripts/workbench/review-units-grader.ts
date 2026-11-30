@@ -11,10 +11,13 @@
 //
 // - incomplete parse: null (no outcome to count).
 // - missing or malformed parse: 0.
-// - findings: a blocker is matched when one finding has a blocking severity (BLOCKING_SEVERITIES, case-insensitive), a
-//   path that normalizes to one of the blocker's paths, and, when the blocker has a line, a line within the window
-//   (default 25) of it. One finding may match more than one blocker. value = matched / blocking blockers, or null when
-//   the unit has no blocking blocker.
+// - findings: a blocker is matched when one finding has a blocking severity (BLOCKING_SEVERITIES, case-insensitive) and
+//   a path that normalizes to one of the blocker's paths. The blocker's line is a line in its own file, so a finding in
+//   that file must also sit within the window (default 25) of it when the blocker has a line; a finding in another of
+//   the blocker's paths matches on path alone, as the suite's judging rule lets its line differ. One finding may match
+//   more than one blocker. value = matched / blocking blockers.
+//
+// A unit with no blocking blocker has no outcome (null) whatever the parse.
 //
 // This is a quick-look proxy for a dev slice: it publishes no number. A missing journal entry or unit is refused with a
 // non-zero exit, never scored as zero, and scores.jsonl is written whole through a temp file and a rename.
@@ -34,6 +37,7 @@ export interface Finding {
 export interface Blocker {
   id: string;
   paths: string[];
+  file?: string | null;
   line: number | null;
   counts: string;
 }
@@ -65,21 +69,20 @@ export function normalizePath(path: string): string {
 
 export const isBlocking = (severity: string): boolean => BLOCKING_SEVERITIES.includes(severity.trim().toUpperCase());
 
-/** Whether one finding matches a blocker: blocking severity, a path the blocker lists and, when the blocker has a line, a line within the window. */
+/** Whether one finding matches a blocker: blocking severity, a path the blocker lists and, in the blocker's own file when it has a line, a line within the window. */
 export function matches(f: Finding, b: Blocker, window: number): boolean {
   if (!isBlocking(f.severity) || f.file === null) return false;
   const path = normalizePath(f.file);
   if (!b.paths.some((p) => normalizePath(p) === path)) return false;
-  if (b.line === null || b.line === undefined) return true;
+  if (b.line === null || b.line === undefined || (typeof b.file === "string" && normalizePath(b.file) !== path)) return true;
   return typeof f.line === "number" && Number.isFinite(f.line) && Math.abs(f.line - b.line) <= window;
 }
 
 /** A session's value from its parse and its unit's blockers. */
 export function score(parse: Parse, blockers: readonly Blocker[], window: number): number | null {
-  if (parse.kind === "incomplete") return null;
-  if (parse.kind === "missing" || parse.kind === "malformed") return 0;
   const blocking = blockers.filter((b) => b.counts === "blocking");
-  if (!blocking.length) return null;
+  if (!blocking.length || parse.kind === "incomplete") return null;
+  if (parse.kind === "missing" || parse.kind === "malformed") return 0;
   return blocking.filter((b) => parse.findings.some((f) => matches(f, b, window))).length / blocking.length;
 }
 
@@ -136,6 +139,7 @@ export function gradeFile(suitePath: string, sessionsPath: string, scoresPath: s
     const cell = [s.model, s.arm, s.task, s.trial].join(" ");
     const unit = units.get(s.task);
     if (!unit) throw new InputError("session " + cell + ": unit " + JSON.stringify(s.task) + " is not in suite " + suitePath);
+    if (!Array.isArray(unit.blockers)) throw new InputError("session " + cell + ": unit " + JSON.stringify(s.task) + " in suite " + suitePath + " has no blockers array");
     const journal = (s.files ?? []).find((f) => basename(f) === "cells.ndjson");
     if (!journal || !existsSync(journal)) throw new InputError("session " + cell + " names no readable cells.ndjson in its files" + (journal ? " (" + journal + " is missing)" : ""));
     if (!journals.has(journal)) journals.set(journal, readJsonl<Entry>(journal, "journal"));

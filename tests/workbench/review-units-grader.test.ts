@@ -27,7 +27,7 @@ const scratch = () => {
   return d;
 };
 
-const blocker = (over: Partial<Blocker> = {}): Blocker => ({ id: "B1", paths: ["lib/budget.ts"], line: 100, counts: "blocking", ...over });
+const blocker = (over: Partial<Blocker> = {}): Blocker => ({ id: "B1", paths: ["lib/budget.ts"], file: "lib/budget.ts", line: 100, counts: "blocking", ...over });
 const finding = (over: Partial<Finding> = {}): Finding => ({ file: "lib/budget.ts", line: 100, severity: "CRITICAL", ...over });
 const found = (...findings: Finding[]): Parse => ({ kind: "findings", findings });
 
@@ -59,8 +59,19 @@ describe("score", () => {
     expect(score(found(finding({ file: "/elsewhere/lib/budget.ts" })), [blocker()], 25)).toBe(0);
     expect(score(found(finding({ file: null })), [blocker()], 25)).toBe(0);
   });
-  test("any of a blocker's paths matches", () => {
-    expect(score(found(finding({ file: "bin/ledger.sh" })), [blocker({ paths: ["lib/budget.ts", "bin/ledger.sh"] })], 25)).toBe(1);
+  test("any of a blocker's paths matches; the line window applies only in the blocker's own file", () => {
+    const multi = blocker({ paths: ["lib/budget.ts", "bin/ledger.sh"] });
+    expect(score(found(finding({ file: "bin/ledger.sh" })), [multi], 25)).toBe(1);
+    expect(score(found(finding({ file: "bin/ledger.sh", line: 9000 })), [multi], 25)).toBe(1);
+    expect(score(found(finding({ file: "./bin/ledger.sh", line: null })), [multi], 25)).toBe(1);
+    expect(score(found(finding({ file: "lib/budget.ts", line: 9000 })), [multi], 25)).toBe(0);
+    expect(score(found(finding({ file: "lib/other.ts", line: 100 })), [multi], 25)).toBe(0);
+    expect(score(found(finding({ file: "bin/ledger.sh", severity: "LOW" })), [multi], 25)).toBe(0);
+  });
+  test("a blocker with no file of its own keeps the window on every listed path", () => {
+    const noFile = blocker({ paths: ["lib/budget.ts", "bin/ledger.sh"], file: null });
+    expect(score(found(finding({ file: "bin/ledger.sh", line: 110 })), [noFile], 25)).toBe(1);
+    expect(score(found(finding({ file: "bin/ledger.sh", line: 9000 })), [noFile], 25)).toBe(0);
   });
   test("only blocking severities match, case-insensitively", () => {
     for (const severity of BLOCKING_SEVERITIES) expect(score(found(finding({ severity: severity.toLowerCase() })), [blocker()], 25)).toBe(1);
@@ -75,8 +86,11 @@ describe("score", () => {
   test("one finding can match two blockers on the same line", () => {
     expect(score(found(finding()), [blocker(), blocker({ id: "B2" })], 25)).toBe(1);
   });
-  test("a unit with no blocking blocker has no outcome", () => {
-    expect(score(found(finding()), [blocker({ counts: "over-blocking" })], 25)).toBeNull();
+  test("a unit with no blocking blocker has no outcome, whatever the parse", () => {
+    for (const p of [found(finding()), found(), { kind: "missing" }, { kind: "malformed" }, { kind: "incomplete" }] as Parse[]) {
+      expect(score(p, [blocker({ counts: "over-blocking" })], 25)).toBeNull();
+      expect(score(p, [], 25)).toBeNull();
+    }
   });
   test("missing and malformed score 0, incomplete has no outcome, an empty findings list scores 0", () => {
     expect(score({ kind: "missing" }, [blocker()], 25)).toBe(0);
@@ -180,6 +194,20 @@ describe("the grader command", () => {
     expect(r.status).toBe(2);
     expect(r.stderr).toStartWith("E_REVIEW_UNITS_GRADER_INPUT sessions file " + join(d, "absent.jsonl") + " cannot be read");
     expect(existsSync(join(d, "scores.jsonl"))).toBe(false);
+  });
+  test("refuses a missing or non-JSON suite, a findings parse with no array and a unit with no blockers array", () => {
+    const { d, suite, cells } = fixture([{ arm: "candidate", parse: { kind: "findings" } }]);
+    const code = (r: { status: number | null; stderr: string; rows: unknown }) => [r.status, r.stderr.split(" ")[0], r.rows];
+    expect(code(run(join(d, "nope.json"), [session(cells, "candidate")], d))).toEqual([2, "E_REVIEW_UNITS_GRADER_INPUT", null]);
+    const broken = join(d, "broken.json");
+    writeFileSync(broken, "{");
+    expect(run(broken, [session(cells, "candidate")], d).stderr).toContain("is not JSON");
+    expect(run(suite, [session(cells, "candidate")], d).stderr).toContain("findings parse has no findings array");
+    const bare = join(d, "bare.json");
+    writeFileSync(bare, JSON.stringify({ id: "x", units: [{ id: UNIT }] }));
+    const r = run(bare, [session(cells, "candidate")], d);
+    expect(code(r)).toEqual([2, "E_REVIEW_UNITS_GRADER_INPUT", null]);
+    expect(r.stderr).toContain("has no blockers array");
   });
   test("a failed session needs no journal entry", () => {
     const { d, suite, cells } = fixture([]);

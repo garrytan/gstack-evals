@@ -15,7 +15,7 @@ links:
   - lanes/review-noloss/suites/gsta167-14pr.json
   - 2026-11-02-geva-175-r2-full-review-results
 attachments:
-  - 34e64850c32f6cb613b29861d2a6668e23e7e8b94ebc76103c1ebd76b8e86e37  loop.json
+  - cd2ca2c036eef5db81e841cff58c3e0ac7709e4032c5202b341863586ccf01d5  loop.json
 ---
 
 # Quick look loop review-units-r1: tune gstack's /review on 14 public review units
@@ -70,13 +70,13 @@ Every try also scores the `none` arm, so each comparison of candidate and best i
 
 The grader is a deterministic dev-slice proxy. It costs $0 and gives the same score every time it reads the same sessions. For each scoreable session (no failure, or an arm failure) it reads the session's parse from its review-units journal (`cells.ndjson`) and the unit's blockers from the suite file:
 
-- an incomplete parse has no outcome (null);
+- a unit with no blocking blocker, or an incomplete parse, has no outcome (null);
 - a missing or malformed parse scores 0;
-- otherwise a blocking blocker counts as found when one finding has a blocking severity (`CRITICAL`, `HIGH`, `P0`, `P1`, `BLOCKER`, `BLOCKING`, `FIXABLE`, `MUST-FIX`, `MUST_FIX` or `ERROR`, in any case), a path that matches one of the blocker's paths (after dropping `./`, a diff's `a/` or `b/` and the agent's `/work/<task>/` prefix), and, when the blocker has a line, a line within 25 of it. The score is found blockers over blocking blockers.
+- otherwise a blocking blocker counts as found when one finding has a blocking severity (`CRITICAL`, `HIGH`, `P0`, `P1`, `BLOCKER`, `BLOCKING`, `FIXABLE`, `MUST-FIX`, `MUST_FIX` or `ERROR`, in any case) and a path that matches one of the blocker's paths (after dropping `./`, a diff's `a/` or `b/` and the agent's `/work/<task>/` prefix). A blocker's line is a line in its own file, so a finding in that file must also sit within 25 lines of it; a finding in another of the blocker's listed paths matches on path alone, as the suite's judging rule lets the line differ. 10 of the 29 blocking blockers list more than one path. The score is found blockers over blocking blockers.
 
 A session with no journal entry, or a unit missing from the suite, stops the grader with `E_REVIEW_UNITS_GRADER_INPUT`, so a broken run scores nothing rather than zero.
 
-Path and line recall is a filter, not a judgment. It does not check that a finding names the same defect, and it can credit a finding on the right lines for the wrong reason. It publishes no number under R112. An edit that keeps here graduates only through a preregistered counted run on held-out units, scored by a judge from another model family (GPT-6.2 Astra for Opus runs) that a model panel has checked under R131 before its numbers count.
+Path and line recall is a filter, not a judgment. It does not check that a finding names the same defect, and it can credit a finding on the right lines for the wrong reason. It also counts no cost for extra findings, and one finding can credit several nearby blockers, so an edit that tells the model to label every finding CRITICAL, or to list more findings on more lines, can raise the score without finding more defects. Before a keep goes further, compare the candidate's count of blocking findings with the best arm's. The severity list is fixed, and each arm reports its own native labels, so a no-gstack finding labelled with a word the list leaves out (such as "Major") counts as a miss; the no-gstack comparison is biased against that arm by however often that happens. It publishes no number under R112. An edit that keeps here graduates only through a preregistered counted run on held-out units, scored by a judge from another model family (GPT-6.2 Astra for Opus runs) that a model panel has checked under R131 before its numbers count.
 
 ## Exposure detector
 
@@ -104,5 +104,7 @@ Two risks for the first try, both stopped by its smoke (one session per gstack a
 
 - **The $2 allowance may be too small for the gstack arms.** In R2 ([results](../../board/2026-11-02-geva-175-r2-full-review-results/README.md)), Opus 5.5 told to run /review's full procedure cost $3.36 a session on average against $0.81 with no gstack. This loop does not force the full procedure, but a gstack session that reaches the allowance ends as a cap stop, which has no score. If the smoke cap-stops, the try stops, and the allowance or the slice is resized in a new loop before more spend.
 - **The first unit must make the skill run.** Each smoke runs on `garrytan/gstack#3593@89156431975e`, a 2-blocker unit whose diff is large enough for the specialists. A candidate with no exposure there stops the try.
+
+Cached best and none arms are regraded every try from the `cells.ndjson` their sessions name, which sits in the try directory that ran them. Keep every try directory on the run host for the life of the loop: if one is gone, the grader refuses, but only after the new try's grid has spent.
 
 Tier 0 of `gstack-evals smoke` checks a loop's grader with a synthetic session that names no review-units journal. This grader refuses such a session by design, so its Tier 0 grader check reports a failure for this loop. Each try's own real-model smoke is the check that counts here.
