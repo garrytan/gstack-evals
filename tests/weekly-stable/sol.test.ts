@@ -3,13 +3,13 @@
 // Codex build's head against B2's, the plan and guard, the Sol prepare step, Codex rows on the scorer's Codex 0.170.0 rollouts,
 // and the two-model reading, record and results table.
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { toMicros, type Row } from "../../quick/laneb/runner/ledger.ts";
 import { spawnSync } from "node:child_process";
 import { B2_CX_NONE, codexTreeProblems, MARKERS } from "../../lanes/weekly-stable/arms.ts";
-import { paidGate, readWeek, tableGate, withWeek, type WeekFile } from "../../lanes/weekly-stable/cli.ts";
+import { main, paidGate, readWeek, tableGate, withWeek, type WeekFile } from "../../lanes/weekly-stable/cli.ts";
 import { codexAgent } from "../../lanes/weekly-stable/prepare-run.ts";
 import { CHANGE6, CODEX, CX_NONE_TAR_SHA256, labelOf, labelsOf, MODELS, modelOfItem, PART_CAPS, REPO, SOL_ENABLED, SOL_LINE, SOL_PILOT, specOf, WEEK_CAPS, weekStop, wingPaid } from "../../lanes/weekly-stable/pins.ts";
 import { capOf, concurrentOf, dirOf, guard, itemsOf, partItems, profileFor, projection, SOL_PREPARE, SOL_PROXY, taskLists, weekBase, weekPlan, weekSeed } from "../../lanes/weekly-stable/plan.ts";
@@ -145,7 +145,7 @@ describe("Codex rows, on the scorer's Codex 0.170.0 rollouts", () => {
   const FX = join(import.meta.dir, "../scoring/fixtures/codex/sub"), ROOT = "01a1fd16-c08c-7630-b92a-219a28233bb5", TASK = L.pilot[0]!;
   const LISTING = JSON.stringify({ type: "response_item", payload: { type: "message", role: "developer", content: [{ type: "input_text", text: "<skills_instructions>\n- gstack: route to the right skill\n- ship: ship it\n</skills_instructions>" }] } });
   let n = 0;
-  const rowOf = (arm: string, o: { listing?: boolean; hook?: boolean; reward?: number; responses?: number; root?: string } = {}) => {
+  const rowOf = (arm: string, o: { listing?: boolean; subListing?: boolean; hook?: boolean; reward?: number; responses?: number; root?: string } = {}) => {
     const root = o.root ?? mkdtempSync(join(tmpdir(), "weekly-sol-")), dir = join(root, "t" + ++n), ev = join(dir, "evaluator"), dst = join(ev, "codex-sessions/2026/11/21");
     roots.push(root);
     mkdirSync(join(dir, "artifacts/logs/artifacts"), { recursive: true }); mkdirSync(dst, { recursive: true });
@@ -155,7 +155,7 @@ describe("Codex rows, on the scorer's Codex 0.170.0 rollouts", () => {
     writeFileSync(join(dir, "artifacts/logs/artifacts/model.patch"), readFileSync(join(FX, "final.patch"), "utf8"));
     for (const f of readdirSync(join(FX, "codex-sessions/2026/11/21"))) {
       const text = readFileSync(join(FX, "codex-sessions/2026/11/21", f), "utf8");
-      writeFileSync(join(dst, f), o.listing && f.includes(ROOT) ? text.replace("\n", "\n" + LISTING + "\n") : text);
+      writeFileSync(join(dst, f), (f.includes(ROOT) ? o.listing : o.subListing) ? text.replace("\n", "\n" + LISTING + "\n") : text);
     }
     writeFileSync(join(ev, "codex-agent-events.jsonl"), JSON.stringify({ t: 1, event: "arm", arm, tar_sha256: "tar-" + arm, skills_dirs: 1 }) + "\n");
     if (o.responses === 0) writeFileSync(join(ev, "laneb-summary.json"), JSON.stringify({ session: { ok_responses: 0 } }));
@@ -182,14 +182,25 @@ describe("Codex rows, on the scorer's Codex 0.170.0 rollouts", () => {
     expect(o.owed.map((x) => x.arm)).toEqual(["cx-stable"]);
     expect(o.rects.flatMap((r) => r.arms)).toEqual(["cx-stable"]);
   });
-  test("an unreadable proxy request log: an Opus job never reads it, and a Sol job's table stops loudly", () => {
-    const base = mkdtempSync(join(tmpdir(), "weekly-sol-req-")), job = (part: string) => { const d = join(base, part, "pulled", "jobs", "job1"); mkdirSync(d, { recursive: true }); mkdirSync(join(base, part, "pulled", "out"), { recursive: true }); writeFileSync(join(base, part, "pulled", "out", "proxy-requests.jsonl"), '{"cut off'); return d; };
+  test("gstack's skill listing is read from the root rollout only, never a subagent's", () => {
+    expect(rowOf("cx-candidate", { listing: true }).listing).toBe(true);
+    expect(rowOf("cx-candidate", { subListing: true }).listing).toBe(false);
+  });
+  test("a torn proxy request log fails only its own part's Sol sessions, owes no rerun and never stops the table", () => {
+    const base = mkdtempSync(join(tmpdir(), "weekly-sol-req-")), job = (part: string, log: string) => { const d = join(base, part, "pulled", "jobs", "job1"); mkdirSync(d, { recursive: true }); mkdirSync(join(base, part, "pulled", "out"), { recursive: true }); writeFileSync(join(base, part, "pulled", "out", "proxy-requests.jsonl"), log); return d; };
     roots.push(base);
-    const opus = job("smoke");
-    expect(buildWeeklyTable({ jobs: [{ dir: opus, part: "smoke" }], sessions: [] })).toEqual([]);
-    const sol = job("sol-pilot");
-    rowOf("cx-none", { root: sol });
-    expect(() => buildWeeklyTable({ jobs: [{ dir: sol, part: "sol-pilot" }], sessions: [] })).toThrow(/E_B2_TABLE/);
+    const opus = job("smoke", '{"cut off');
+    expect(buildWeeklyTable({ jobs: [{ dir: opus, part: "smoke" }], sessions: [], requests: [join(base, "smoke", "pulled", "out", "proxy-requests.jsonl")] })).toEqual([]);
+    const torn = job("sol-pilot", '{"cut off'), whole = job("sol-pilot-2", "");
+    rowOf("cx-none", { root: torn });
+    const ok = rowOf("cx-none", { root: whole });
+    writeFileSync(join(base, "sol-pilot-2", "pulled", "out", "proxy-requests.jsonl"), JSON.stringify({ event: "request", wire: "responses", trial: ok.trial, reasoning_effort: "low" }) + "\n");
+    const rows = buildWeeklyTable({ jobs: [{ dir: torn, part: "sol-pilot" }, { dir: whole, part: "sol-pilot-2" }], sessions: [] });
+    expect(rows.map((r) => [r.part, r.outcome, !!r.meter_error])).toEqual([["sol-pilot", "infra", true], ["sol-pilot-2", "graded", false]]);
+    expect(rows[0]!.reason).toMatch(/^the proxy's request log is torn \(.*line 1 is not JSON/);
+    expect(owed([{ part: "sol-pilot", dir: join(base, "sol-pilot", "pulled") }]).owed).toEqual([]);
+    const loose = buildWeeklyTable({ jobs: [{ dir: whole, part: "sol-pilot-2" }], sessions: [], requests: [join(base, "smoke", "pulled", "out", "proxy-requests.jsonl")] });
+    expect(loose.map((r) => r.outcome)).toEqual(["infra"]);
   });
   test("an Opus arm in a Codex trial is refused", () => {
     expect(() => rowOf("candidate")).toThrow(/E_USAGE weekly table/);
@@ -209,7 +220,7 @@ describe("each model's paid and table gates", () => {
   const TARS = { candidate: "tc", stable: "ts", none: "tn" }, ok = { rig: [], flag: null, detail: [] };
   const week = (o: Partial<WeekFile> = {}): WeekFile => ({
     date: "2026-12-04", week_of: null, base: BASE, seed: 1, start: "2026-12-04T22:00:00.000Z", candidate: "c".repeat(40), stable: "s".repeat(40), stable_tag: "v1",
-    decision: { kind: "run" } as WeekFile["decision"], held: null, dropped: [], setup_failed: [], contamination: {}, smoke: ok, arms: { pass: true, tars: TARS }, look: null, models: ["opus", "sol"], sol: { smoke: ok, arms: { pass: true, tars: TARS }, look: null }, ...o,
+    decision: { kind: "run" } as WeekFile["decision"], held: null, dropped: [], setup_failed: [], contamination: {}, contamination_searched: ["candidate", "stable", "cx-candidate", "cx-stable"], smoke: ok, arms: { pass: true, tars: TARS }, look: null, models: ["opus", "sol"], sol: { smoke: ok, arms: { pass: true, tars: TARS }, look: null }, ...o,
   });
   test("a Sol STOP refuses Sol's paid commands and leaves Opus's alone", () => {
     const w = week({ sol: { smoke: ok, arms: { pass: true, tars: TARS }, look: { stop: "HOLD", at: "t", rows: "look-rows-sol.jsonl", rows_sha256: "0".repeat(64) } } });
@@ -232,6 +243,12 @@ describe("each model's paid and table gates", () => {
     const now = readWeek(work);
     expect([now.look?.stop, now.sol?.look?.stop, stale.look]).toEqual(["HOLD", "GAIN", null]);
     expect(readdirSync(work)).toEqual(["week.json"]);
+  });
+  test("a row with no wing is filed by the model it ran, so a Sol row never passes as Opus's", () => {
+    const r = { model: MODELS.sol.id, arm: "candidate", outcome: "graded", tar_sha256: "tc" } as WeeklyRow;
+    expect(tableGate(week({ sol: { smoke: null, arms: null, look: null } }), [r])).toEqual(["the table holds Sol sessions but Sol's arms check has not passed for this week"]);
+    expect(tableGate(week(), [{ ...r, tar_sha256: "other" }])[0]).toMatch(/not this week's Sol's candidate arm/);
+    expect(tableGate(week({ arms: null }), [{ ...r, model: MODELS.opus.id }])).toEqual(["the arms check has not passed for this week"]);
   });
   test("a table with Sol rows needs Sol's arms check and Sol's tars", () => {
     const r = { wing: "sol", label: "cx-candidate", arm: "candidate", outcome: "graded", tar_sha256: "tc" } as WeeklyRow;
@@ -286,6 +303,14 @@ describe("reading two models", () => {
     const rec = weekRecord(read(opus, "opus"), O);
     expect([rec.verdict, rec.flags.at(-1), Object.keys(rec.model_verdicts)]).toEqual(["NO_CHANGE", SOL_LINE, ["claude-opus-5-5"]]);
   });
+  test("a torn proxy request log makes Sol INCOMPLETE and keeps its look open, and Opus reads as before", () => {
+    const torn = solHold.map((r, i) => (i === 0 ? { ...r, outcome: "infra" as const, pass: false, meter_error: "the proxy's request log is torn" } : r));
+    const sol = read([...opus, ...torn], "sol");
+    expect([sol.verdict, sol.incomplete_reason]).toEqual(["INCOMPLETE", "a proxy request log is torn, so 1 session's metered efforts can't be checked"]);
+    expect(read([...opus, ...torn], "opus").verdict).toBe(read(opus, "opus").verdict);
+    const l = look(torn, RUN, [], "sol");
+    expect([l.ready, l.open]).toEqual([false, [RUN[0] + " candidate: the proxy's request log is torn, so its sessions' metered efforts are unknown"]]);
+  });
   test("results.md has six rows, one per model and arm, each counting its own model's sessions", () => {
     const md = resultsMarkdown([...opus, ...solHold], RUN, "t", ["opus", "sol"]);
     expect(md.split("\n").filter((l) => l.startsWith("| " + String.fromCharCode(96)))).toHaveLength(6);
@@ -293,3 +318,129 @@ describe("reading two models", () => {
     expect(md).toContain("| " + String.fromCharCode(96) + "claude-opus-5-5#no-gstack" + String.fromCharCode(96) + " | 130 of 130 | 130 of 130 |");
   });
 });
+
+describe("two models through main()", () => {
+  const TARS = { candidate: "tc", stable: "ts", none: "tn" }, ok = { rig: [], flag: null, detail: [] }, run = L.run;
+  let k = 0;
+  const wrow = (wing: "opus" | "sol", task: string, arm: "candidate" | "stable" | "none", pass: boolean) => ({
+    schema: "b1-session/1", model: MODELS[wing].id, wing, label: labelOf(wing, arm), part: wing === "sol" ? "sol-s390-1" : "s390-1", arm, task, trial: wing + "-" + task + "__" + ++k, outcome: "graded", reason: "graded",
+    pass, reward: pass ? 1 : 0, cost_usd: 0.1, safety_stop: false, audit_hits: [], responded: true, opened_at: String(k).padStart(6, "0"), tar_sha256: TARS[arm],
+  });
+  const cells = (wing: "opus" | "sol", tasks: string[], candidatePass: boolean) => tasks.flatMap((t) => [...[0, 1, 2].map(() => wrow(wing, t, "candidate", candidatePass)), ...[0, 1, 2].map(() => wrow(wing, t, "stable", true)), wrow(wing, t, "none", true)]);
+  const jsonl = (rows: object[]) => rows.map((r) => JSON.stringify(r)).join("\n") + "\n";
+  const weekDir = (o: Partial<WeekFile>) => {
+    const dir = mkdtempSync(join(tmpdir(), "weekly-two-")), out = join(dir, "out");
+    roots.push(dir);
+    mkdirSync(join(dir, "gstack-clone", "bin"), { recursive: true });
+    writeFileSync(join(dir, "gstack-clone", "bin", "gstack-eval-plan"), "process.exit(0);\n");
+    writeFileSync(join(dir, "week.json"), JSON.stringify({
+      date: "2026-12-04", week_of: null, base: BASE, seed: SEED, start: "2026-12-04T22:00:00.000Z", candidate: "c".repeat(40), stable: "s".repeat(40), stable_tag: "v1",
+      decision: { kind: "run", stable: { tag: "v1", sha: "s".repeat(40) } }, held: null, dropped: [], setup_failed: [], contamination: {}, contamination_searched: ["candidate", "stable", "cx-candidate", "cx-stable"],
+      smoke: ok, arms: { pass: true, tars: TARS }, look: null, models: ["opus", "sol"], sol: { smoke: ok, arms: { pass: true, tars: TARS }, look: null }, ...o,
+    }));
+    return { dir, out };
+  };
+  test("report: an Opus STOP for HOLD reads its frozen rows, Sol reads the live table, and --flag reaches both models", async () => {
+    const frozen = jsonl(cells("opus", run.slice(0, 65), false)), sha = (await import("node:crypto")).createHash("sha256").update(frozen).digest("hex");
+    const { dir, out } = weekDir({ look: { stop: "HOLD", at: "2026-12-05T01:00:00Z", rows: "look-rows.jsonl", rows_sha256: sha }, sol: { smoke: ok, arms: { pass: true, tars: TARS }, look: { stop: null, at: "2026-12-05T01:00:00Z" } } });
+    writeFileSync(join(dir, "look-rows.jsonl"), frozen);
+    const table = join(dir, "table.jsonl");
+    writeFileSync(table, jsonl([...cells("sol", run, true), wrow("opus", run[70]!, "candidate", true)]));
+    expect(await main(["report", table, dir, "--out", out, "--stopped", "HOLD", "--flag", "a bridge week"])).toBe(0);
+    const rec = JSON.parse(readFileSync(join(out, "weekly.json"), "utf8"));
+    expect([rec.verdict, rec.stopped_early]).toEqual(["HOLD", true]);
+    expect(Object.fromEntries(Object.entries(rec.model_verdicts as Record<string, { verdict: string; stopped_early: boolean }>).map(([m, v]) => [m, [v.verdict, v.stopped_early]]))).toEqual({ "claude-opus-5-5": ["HOLD", true], "gpt-6.2-sol": ["NO_CHANGE", false] });
+    expect([rec.models["claude-opus-5-5"].n, rec.models["gpt-6.2-sol"].n]).toEqual([195, 390]);
+    expect(rec.flags).toContain("claude-opus-5-5: a bridge week");
+    expect(rec.flags).toContain("gpt-6.2-sol: a bridge week");
+    expect(rec.flags).not.toContain(SOL_LINE);
+    const md = readFileSync(join(out, "results.md"), "utf8"), tick = String.fromCharCode(96);
+    expect(md).toContain("| " + tick + "claude-opus-5-5#candidate" + tick + " | 195 of 195 | 0 of 195 |");
+    expect(md).toContain("| " + tick + "gpt-6.2-sol#candidate" + tick + " | 390 of 390 | 390 of 390 |");
+    expect(JSON.parse(readFileSync(join(out, "publish.json"), "utf8")).verdict).toBe("HOLD");
+    expect(readFileSync(join(out, "page-row.md"), "utf8")).toMatch(/claude-opus-5-5 HOLD: .*; gpt-6.2-sol NO_CHANGE: /);
+  });
+  test("report: a model whose arms check never passed is INCOMPLETE and the other model's verdict stands", async () => {
+    const { dir, out } = weekDir({ look: { stop: null, at: "2026-12-05T01:00:00Z" }, sol: { smoke: ok, arms: null, look: null } }), table = join(dir, "table.jsonl");
+    writeFileSync(table, jsonl(cells("opus", run, true)));
+    expect(await main(["report", table, dir, "--out", out])).toBe(0);
+    const rec = JSON.parse(readFileSync(join(out, "weekly.json"), "utf8"));
+    expect([rec.verdict, rec.model_verdicts["gpt-6.2-sol"].verdict, rec.model_verdicts["claude-opus-5-5"].verdict]).toEqual(["NO_CHANGE", "INCOMPLETE", "NO_CHANGE"]);
+    expect(rec.flags).toContain("gpt-6.2-sol INCOMPLETE: the arms check never passed for gpt-6.2-sol, so none of its sessions count");
+  });
+  test("record: a week that runs nothing records both models INCOMPLETE, each with its reason", async () => {
+    const { dir, out } = weekDir({ decision: { kind: "no-candidate", reason: "no gated candidate after stable", candidate: null, stable: null, hold: null } });
+    expect(await main(["record", dir, "--out", out])).toBe(0);
+    const rec = JSON.parse(readFileSync(join(out, "weekly.json"), "utf8"));
+    expect(rec.verdict).toBe("INCOMPLETE");
+    expect(Object.values(rec.model_verdicts as Record<string, { verdict: string; incomplete_reason: string }>).map((v) => [v.verdict, v.incomplete_reason])).toEqual([["INCOMPLETE", "no gated candidate after stable"], ["INCOMPLETE", "no gated candidate after stable"]]);
+    expect(readFileSync(join(out, "report.txt"), "utf8")).toBe("WEEKLY RECORD INCOMPLETE " + BASE + ": opus: no gated candidate after stable; sol: no gated candidate after stable\n");
+  });
+  test("record: both models' ./setup failed is recorded per model; one model still built goes to report instead", async () => {
+    const both = weekDir({ setup_failed: ["candidate", "cx-stable"] });
+    expect(await main(["record", both.dir, "--out", both.out])).toBe(0);
+    const rec = JSON.parse(readFileSync(join(both.out, "weekly.json"), "utf8"));
+    expect([rec.model_verdicts["claude-opus-5-5"].incomplete_reason, rec.model_verdicts["gpt-6.2-sol"].incomplete_reason]).toEqual(["gstack's own ./setup failed for candidate", "gstack's own ./setup failed for cx-stable"]);
+    const one = weekDir({ setup_failed: ["cx-stable"] });
+    expect(await main(["record", one.dir, "--out", one.out])).toBe(2);
+    expect(existsSync(join(one.out, "weekly.json"))).toBe(false);
+  });
+});
+
+describe("the Codex arm build reads ./setup's exit code, not BuildKit's log", () => {
+  const real = spawnSync("bash", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim();
+  const ENV = { GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.com", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.com" };
+  const DOCKER = [
+    "#!/usr/bin/env bash",
+    "echo \"$*\" >> \"$FAKE_LOG\"",
+    "prev= target= dest= file= arm=",
+    "for a in \"$@\"; do case \"$prev\" in --target) target=$a ;; --output) dest=${a#type=local,dest=} ;; -f) file=$a ;; --build-arg) case $a in ARM=*) arm=${a#ARM=} ;; esac ;; esac; prev=$a; done",
+    "mkdir -p \"$dest\"",
+    "if [ \"$target\" = setup-status ]; then cp \"$file\" \"$FAKE_LOG.Dockerfile\"; if [ -n \"$FAKE_SETUP_EXIT\" ]; then echo \"$FAKE_SETUP_EXIT\" > \"$dest/setup-exit\"; fi; exit 0; fi",
+    "if [ -n \"$FAKE_BUILD_FAIL\" ]; then echo \"$FAKE_BUILD_FAIL\"; exit 1; fi",
+    "mkdir -p \"$dest/t/gstack\" && echo x > \"$dest/t/gstack/f\" && tar -cf \"$dest/$arm.tar\" -C \"$dest/t\" gstack && rm -rf \"$dest/t\"",
+    "for e in files.tsv switches.tsv prompt-input.json; do : > \"$dest/$arm.$e\"; done",
+    "tar -cf \"$dest/cx-none.tar\" -T /dev/null && echo \"codex-cli $FAKE_CODEX\" > \"$dest/codex-version.txt\"",
+  ].join("\n") + "\n";
+  const build = (o: { setupExit?: string; buildFail?: string }) => {
+    const root = mkdtempSync(join(tmpdir(), "weekly-cx-build-")), bin = join(root, "bin"), src = join(root, "gstack"), out = join(root, "arms"), log = join(root, "docker.log");
+    roots.push(root);
+    mkdirSync(bin); mkdirSync(src);
+    const git = (...a: string[]) => spawnSync(real, ["-C", src, ...a], { encoding: "utf8", env: { ...process.env, ...ENV } }).stdout.trim();
+    git("init", "-q"); writeFileSync(join(src, "VERSION"), "1.0.0\n"); git("add", "."); git("commit", "-q", "-m", "x"); git("config", "uploadpack.allowAnySHA1InWant", "true");
+    const sha = git("rev-parse", "HEAD");
+    writeFileSync(join(bin, "git"), "#!/usr/bin/env bash\nargs=()\nfor a in \"$@\"; do [ \"$a\" = https://github.com/garrytan/gstack.git ] && a=file://" + src + "; args+=(\"$a\"); done\nexec " + real + " \"${args[@]}\"\n");
+    writeFileSync(join(bin, "docker"), DOCKER);
+    chmodSync(join(bin, "git"), 0o755); chmodSync(join(bin, "docker"), 0o755);
+    const env: Record<string, string> = { ...(process.env as Record<string, string>), PATH: bin + ":" + process.env.PATH, FAKE_LOG: log, FAKE_CODEX: CODEX.version, FAKE_SETUP_EXIT: o.setupExit ?? "", FAKE_BUILD_FAIL: o.buildFail ?? "" };
+    const r = spawnSync("bash", [join(REPO, "lanes/weekly-stable/build-codex.sh"), "candidate", sha, out], { encoding: "utf8", env });
+    return { status: r.status, err: r.stderr, sha, out, calls: existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [], status_dockerfile: existsSync(log + ".Dockerfile") ? readFileSync(log + ".Dockerfile", "utf8") : "" };
+  };
+  test("./setup exiting 1 exits 3 before the arm's build runs, from a status build of codex.Dockerfile's own lines", () => {
+    const r = build({ setupExit: "1" });
+    expect(r.status).toBe(3);
+    expect(r.err).toContain("SETUP_FAILED cx-candidate " + r.sha + ": ./setup exited 1");
+    expect(r.calls).toHaveLength(1);
+    expect(r.calls[0]).toContain("--target setup-status");
+    const lines = readFileSync(join(REPO, "lanes/weekly-stable/codex.Dockerfile"), "utf8").split("\n"), at = lines.indexOf("RUN cd /root/gstack && ./setup --host codex --no-browser");
+    expect(r.status_dockerfile).toBe([...lines.slice(0, at), "RUN cd /root/gstack && { ./setup --host codex --no-browser; echo $? > /setup-exit; }", "FROM scratch AS setup-status", "COPY --from=build /setup-exit /", ""].join("\n"));
+  });
+  test("a later build failure whose log names ./setup is not a setup failure: it exits 1", () => {
+    const r = build({ setupExit: "0", buildFail: "ERROR: process \"/bin/bash -o pipefail -c cd /root/gstack && ./setup --host codex --no-browser\" did not complete successfully: exit code: 1" });
+    expect([r.status, r.err.includes("SETUP_FAILED")]).toEqual([1, false]);
+    expect(r.calls.map((c) => c.includes("--target out"))).toEqual([false, true]);
+  });
+  test("a status build that wrote no exit code is refused, never read as a pass or a setup failure", () => {
+    const r = build({});
+    expect([r.status, r.err]).toEqual([1, "refusing: the setup status build wrote no exit code\n"]);
+  });
+  test("./setup exiting 0 builds the arm from codex.Dockerfile unchanged", () => {
+    const r = build({ setupExit: "0" });
+    expect(r.status).toBe(0);
+    expect(r.calls[1]).toContain("--target out");
+    expect(r.calls[1]).not.toContain(" -f ");
+    for (const f of ["cx-candidate.tar", "cx-candidate.tar.gz", "cx-none.tar", "cx-candidate.setup.log", "cx-candidate.build.log"]) expect(existsSync(join(r.out, f))).toBe(true);
+    expect(readdirSync(r.out).filter((f) => /^(src|ctx|export|status)-/.test(f))).toEqual([]);
+  });
+});
+
