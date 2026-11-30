@@ -9,12 +9,13 @@ export const PANEL_ROSTER = ["google/gemini-4-neon", "google/gemini-4-carbon", "
 /** A model's bare id as wiki:check compares it: the last path segment, lowercased, without an :effort or @version suffix, with dots read as dashes. */
 export const bareModel = (id: string): string => (id.toLowerCase().split("/").pop() ?? "").replace(/[:@].*$/, "").replaceAll(".", "-");
 
-/** What may follow a member's bare id in the same model's id: a date stamp, or a preview or latest tag. */
-const SAME_MODEL_TAIL = /^(?:-(?:\d{8}|\d{4}-\d{2}-\d{2}|preview|latest))+$/;
+/** What may follow a member's bare id in the same model's id: a date or version stamp, or a preview, latest or exp tag. scripts/wiki.ts keeps a copy. */
+const SAME_MODEL_TAIL = /^(?:-(?:\d{3,8}|\d{2}-\d{2}|preview|latest|exp))+$/;
 
 /**
- * True when the judge is this panel member: the same bare id, or that id with a date stamp or a preview or latest tag
- * (claude-opus-5-5-20261101). Another model whose id only starts with the member's, such as gpt-6.2-astra-mini, is not it.
+ * True when the judge is this panel member: the same bare id, or that id with a date or version stamp or a preview,
+ * latest or exp tag (claude-opus-5-5-20261101, gemini-4-neon-preview-06-05). Any other id that starts with a member's,
+ * such as gpt-6.2-astra-mini, is not the member, and seatVoters refuses it rather than guess.
  */
 export const sameModel = (judge: string, member: string): boolean => {
   const j = bareModel(judge);
@@ -32,6 +33,9 @@ export const labOf = (id: string): string => {
 /** The voters seated for a judge: the roster less the judge's own model, so three when the judge is a member and four otherwise. */
 export function seatVoters(judge: string): string[] {
   if (!/^\S+\/\S+$/.test(judge)) throw new Error("the judge must be written <lab>/<model>, such as openai/gpt-6.2-astra, not " + JSON.stringify(judge));
+  for (const m of PANEL_ROSTER)
+    if (!sameModel(judge, m) && bareModel(judge).startsWith(bareModel(m) + "-"))
+      throw new Error("the judge " + judge + " has an id that starts with panel member " + m + "'s but is not that model or a dated or tagged id of it, so the panel cannot tell whether it is the judge's own model; name the judge by its exact model id");
   const seated = PANEL_ROSTER.filter((m) => !sameModel(judge, m));
   for (const m of seated) if (!PANEL_ROUTES[m]) throw new Error(m + " has no route in src/adapters/judge.ts");
   return seated;

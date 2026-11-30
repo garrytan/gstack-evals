@@ -102,10 +102,11 @@ export function loadJudgeLabels(path: string, m: PanelManifest): { labels: Recor
 
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 /**
- * Vendor and model family names that would tell a voter which model wrote an output. Sonnet and haiku are ordinary words,
- * so they go only after Claude or as a model id (sonnet-5-5); meta goes alone or as meta-llama, never in meta-analysis.
+ * Vendor and model family names that would tell a voter which model wrote an output, with a version and variant written
+ * after them in prose (GPT 6.2 Sol, Gemini 4 Neon). Sonnet and haiku are ordinary words, so they go only after Claude or
+ * with a version (Sonnet 5.5, sonnet-5-5); meta goes alone or as meta-llama, never in meta-analysis.
  */
-const FAMILIES = /\b(?:gstack|gbrain|pstack|tstack|superpowers|claude\s+(?:\d[\d.]*\s+)?(?:opus|sonnet|haiku)(?:\s+\d+(?:\.\d+)*)?|claude(?:-[\w.-]*\w)?|anthropic|openai|chatgpt|gpt-[\w.-]*\w|codex|gemini(?:-[\w.-]*\w)?|deepmind|opus|(?:sonnet|haiku)-\d[\w.-]*|grok(?:-[\w.-]*\w)?|x-?ai|kimi(?:-[\w.-]*\w)?|deepseek(?:-[\w.-]*\w)?|qwen(?:[\w.-]*\w)?|llama(?:[\w.-]*\w)?|meta(?:-llama[\w.-]*\w)?(?![\w-])|muse-(?:spark|glimmer)[\w.-]*|(?:mistral|mixtral|codestral|devstral|magistral)(?:-[\w.-]*\w)?|particle(?:-[\w.-]*\w)?)\b/gi;
+const FAMILIES = /\b(?:gstack|gbrain|pstack|tstack|superpowers|claude\s+(?:\d[\d.]*\s+)?(?:opus|sonnet|haiku)(?:\s+\d+(?:\.\d+)*)?|claude(?:-[\w.-]*\w)?|anthropic|openai|chatgpt|gpt(?:-[\w.-]*\w|\s+\d+(?:\.\d+)*)(?:\s+(?:sol|astra|luna|terra|pro|mini|nano))?|codex|gemini(?:-[\w.-]*\w)?(?:\s+\d+(?:\.\d+)*)?(?:\s+(?:neon|carbon|argon|hydrogen|flash|pro|ultra|nano))?|deepmind|opus(?:\s+\d+(?:\.\d+)*)?|(?:sonnet|haiku)(?:-\d[\w.-]*|\s+\d+(?:\.\d+)*)|grok(?:-[\w.-]*\w|\s+\d+(?:\.\d+)*)?|x-?ai|kimi(?:-[\w.-]*\w)?|deepseek(?:-[\w.-]*\w)?|qwen(?:[\w.-]*\w)?|llama(?:[\w.-]*\w)?|meta(?:-llama[\w.-]*\w)?(?![\w-])|muse-(?:spark|glimmer)[\w.-]*|(?:mistral|mixtral|codestral|devstral|magistral)(?:-[\w.-]*\w)?|particle(?:-[\w.-]*\w)?)\b/gi;
 /** A URL, with or without its scheme. */
 const URLS = /\b(?:(?:https?|ftp|wss?):\/\/|www\.)[^\s<>"'`)\]]+/gi;
 /** A path that starts a token: absolute, home or dot-relative, or a relative path ending in a file extension. */

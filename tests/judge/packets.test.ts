@@ -29,9 +29,10 @@ describe("roster", () => {
     expect(() => seatVoters("gpt-6.2-astra")).toThrow("<lab>/<model>");
   });
 
-  test("a judge is a member only by its exact id, a date stamp or a preview or latest tag, never by sharing a prefix", () => {
-    expect(seatVoters("openai/gpt-6.2-astra-mini")).toHaveLength(4);
-    expect(seatVoters("google/gemini-4-neon-lite")).toHaveLength(4);
+  test("a judge is a member by its exact id or a dated or tagged id of it; any other id sharing a member's prefix is refused, never guessed", () => {
+    expect(() => seatVoters("openai/gpt-6.2-astra-mini")).toThrow("starts with panel member openai/gpt-6.2-astra's");
+    expect(() => seatVoters("google/gemini-4-neon-lite")).toThrow("name the judge by its exact model id");
+    for (const id of ["google/gemini-4-neon-001", "google/gemini-4-neon-preview-06-05", "google/gemini-4-neon-exp-1120"]) expect(seatVoters(id)).not.toContain("google/gemini-4-neon");
     expect(seatVoters("anthropic/claude-opus-5-5-2026-11-01")).toHaveLength(3);
     expect(seatVoters("openrouter/anthropic/claude-opus-5.5-preview")).toHaveLength(3);
     expect(seatVoters("openai/gpt-6.2-astra-latest")).toHaveLength(3);
@@ -83,6 +84,8 @@ describe("blinding", () => {
     const text = "Qwen, Llama, Meta, Mistral, Particle and xAI (x-ai/grok) wrote it; see https://openrouter.ai/models?q=a and www.example.com/p. Then Claude Sonnet 4.5 and claude-haiku-4-5 and sonnet-5-5 checked it.";
     const out = blindText(text, []);
     for (const leak of ["Qwen", "Llama", "Meta", "Mistral", "Particle", "xAI", "x-ai", "https", "openrouter", "example.com", "Sonnet", "haiku", "sonnet"]) expect(out).not.toContain(leak);
+    const prose = blindText("Written by Sonnet 5.5 and Haiku 5.5; Claude Sonnet 5.5; GPT 6.2 Sol; GPT-6.2 Astra; Gemini 4 Neon; Opus 5.5; Grok 4.7", []);
+    for (const leak of ["Sonnet", "Haiku", "GPT", "Sol", "Astra", "Gemini", "Neon", "Opus", "5.5", "6.2", "Grok"]) expect(prose).not.toContain(leak);
     const ordinary = "Write a haiku, then a sonnet: the meta-analysis has 14 lines, and its metadata says so.";
     expect(blindText(ordinary, [])).toBe(ordinary);
   });

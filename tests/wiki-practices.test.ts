@@ -300,8 +300,8 @@ describe("practice 5: the judge check", () => {
     }
     expect(run(astra, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5.5"))).toEqual([]);
     expect(run(astra, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5-20261101"))).toEqual([members("gemini-4-neon, gemini-4-carbon, claude-opus-5-5")]);
-    expect(run("Judge: openai/gpt-6.2-astra-mini scores anthropic/claude-opus-5-5", panel(roster))).toEqual([]);
-    expect(run("Judge: openai/gpt-6.2-astra-mini scores anthropic/claude-opus-5-5", panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5"))).toEqual([members(roster)]);
+    expect(run("Judge: openai/gpt-6.2-astra-mini scores anthropic/claude-opus-5-5", panel(roster))).toEqual([P + 'judge "gpt-6-2-astra-mini" has an id that starts with panel member gpt-6.2-astra\'s but is not that model or a dated or tagged id of it; name the judge by its exact model id' + H]);
+    expect(run("Judge: google/gemini-4-neon-001 scores anthropic/claude-opus-5-5", panel("gemini-4-carbon, gpt-6.2-astra, claude-opus-5-5"))).toEqual([]);
     expect(run("Judge: anthropic/claude-opus-5-5-2026-11-01-preview scores openai/gpt-6.2-sol", panel("gemini-4-neon, gemini-4-carbon, gpt-6.2-astra"))).toEqual([]);
     const second = "\n## Judge check\n\nJudge: anthropic/claude-opus-5-5 scores openai/gpt-6.2-sol\nLabelled outputs: 100\nKappa at least: 0.6\nErrors read: per arm\nLabels by: people\n\n## Interim look";
     expect(check(prereg(PASSING_PREREG.replace("Judge: openai/gpt-6-astra scores anthropic/claude-opus-5-5", astra).replace("Labels by: people\n", panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5")).replace("Labelled outputs: 40", "Labelled outputs: 100").replace("\n## Interim look", second), id))).toEqual([

@@ -490,7 +490,11 @@ function checkPrereg(lines: string[], date: string, p: (message: string) => void
     if (by === "panel") {
       const same = (id: string) => id.replaceAll(".", "-");
       const judgeIds = judges.flatMap((j) => j.match(/^(\S+\/\S+) scores /)?.slice(1) ?? []).map((m) => same((m.toLowerCase().split("/").pop() ?? "").replace(/[:@].*$/, "")));
-      const want = PANEL.filter((m) => !judgeIds.some((j) => j === same(m) || (j.startsWith(same(m)) && /^(?:-(?:\d{8}|\d{4}-\d{2}-\d{2}|preview|latest))+$/.test(j.slice(m.length)))));
+      const member = (j: string, m: string) => j === same(m) || (j.startsWith(same(m)) && /^(?:-(?:\d{3,8}|\d{2}-\d{2}|preview|latest|exp))+$/.test(j.slice(m.length)));
+      for (const j of judgeIds)
+        for (const m of PANEL.filter((m) => !member(j, m) && j.startsWith(same(m) + "-")))
+          p('practice 5: judge "' + j + '" has an id that starts with panel member ' + m + "'s but is not that model or a dated or tagged id of it; name the judge by its exact model id" + HOW);
+      const want = PANEL.filter((m) => !judgeIds.some((j) => member(j, m)));
       const panels = field("Panel");
       const members = panels.length === 1 ? bare(panels[0]).split(",").map((m) => same(bare(m))) : [];
       if (want.length < 3) p('practice 5: "Labels by: panel" needs at least three panel members once each judge sits out; use a judge from outside the panel, or label with people' + HOW);

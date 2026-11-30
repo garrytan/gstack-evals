@@ -107,20 +107,23 @@ export async function runLive(o: LiveOptions): Promise<LiveResult> {
     proxy.start();
     const p = proxy;
     let next = 0;
-    const workers = await Promise.allSettled(
+    await Promise.all(
       Array.from({ length: Math.min(o.concurrency, calls.length) }, async () => {
         while (next < calls.length && capStop === null && thrown === null) {
           const c = calls[next++]!;
-          const r = await send(p, c, lease.reserved_micros);
-          const stop = r.status !== 200 ? refusalIn(r.error ?? "") : null;
-          if (stop === "CAP_STOP" || (stop === "E_ALLOWANCE" && ALLOWANCE_SPENT.test(r.error ?? ""))) capStop ??= c.voter + " on " + c.label + " was refused " + stop + " by the metering proxy";
-          const v = classify(r, receipt.labels);
-          if (r.status === 200 && !("failure" in v && v.failure === "provider_error")) answered.add(c.voter);
-          replies[c.voter]!.push(r);
+          try {
+            const r = await send(p, c, lease.reserved_micros);
+            const stop = r.status !== 200 ? refusalIn(r.error ?? "") : null;
+            if (stop === "CAP_STOP" || (stop === "E_ALLOWANCE" && ALLOWANCE_SPENT.test(r.error ?? ""))) capStop ??= c.voter + " on " + c.label + " was refused " + stop + " by the metering proxy";
+            const v = classify(r, receipt.labels);
+            if (r.status === 200 && !("failure" in v && v.failure === "provider_error")) answered.add(c.voter);
+            replies[c.voter]!.push(r);
+          } catch (e) {
+            fail(e);
+          }
         }
       }),
     );
-    for (const w of workers) if (w.status === "rejected") fail(w.reason);
   } catch (e) {
     fail(e);
   }
