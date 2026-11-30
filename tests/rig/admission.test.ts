@@ -239,6 +239,16 @@ describe("rig admit (U20)", () => {
     expect(readItem(w.record, "u11-lanea").admission).toBe("required");
   });
 
+  test("a lease beside a held one takes the held lease's green record, checked the same way, since rig admit waits while it is open", () => {
+    const w = world();
+    admit(w.input());
+    const held = openLease(w.record, null, { item: "u11-lanea", run_id: "run-1", machine_id: MACHINE, now: NOW, amount_micros: 1_000_000, requireAdmission: w.check() });
+    const beside = (machine: string) => openLease(w.record, null, { item: "u11-lanea", run_id: "run-1", machine_id: machine, now: NOW, amount_micros: 1_000_000, beside: held.lease_id, requireAdmission: w.check() });
+    expect(codeOf(() => admit(w.input()))).toBe("E_LEASE_UNSETTLED");
+    expect(messageOf(() => beside("m-other"))).toContain("was admitted on machine " + MACHINE);
+    expect(beside(MACHINE).line_item).toBe("u11-lanea");
+  });
+
   test("R6: no workflow reads a secret or names a sealed key", () => {
     expect(workflowProbe()).toMatchObject({ id: "r6.workflows", pass: true });
     const root = mkdtempSync(join(tmpdir(), "gse-wf-"));

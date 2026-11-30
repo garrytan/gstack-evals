@@ -4,7 +4,7 @@
 // judge's own container on the trial network, which holds no skill and no copy of the agent's work, through its own
 // proxy slot; the proxy writes the cell's output cap into it and meters it like any session.
 import { createHash } from "node:crypto";
-import { OPENROUTER_MODELS, openRouterRouting, type Provider } from "../runner/pricing/prices.ts";
+import { chatPrice, openRouterRouting, type Provider } from "../runner/pricing/prices.ts";
 import type { AgentDriver, AgentOutcome } from "../trial/trial.ts";
 import type { ProviderStop, Termination } from "../types.ts";
 import { refusalIn, refusalTermination } from "./claude-code/driver.ts";
@@ -59,7 +59,7 @@ export function panelRequest(model: string, prompt: string, maxOutputTokens: num
   const body = judgeRequest(m.provider, m.api, prompt, maxOutputTokens, m.provider === "openai" ? effort : undefined, cachePrefix);
   if (m.provider === "anthropic") return { provider: m.provider, route: JUDGE_ROUTE.anthropic, body: { ...body, output_config: { effort } } };
   if (m.provider === "openai") return { provider: m.provider, route: JUDGE_ROUTE.openai, body };
-  const price = OPENROUTER_MODELS[m.api];
+  const price = chatPrice(m.price);
   if (!price?.providers?.length) throw new Error(m.api + " has no pinned OpenRouter provider in prices.ts");
   return { provider: m.provider, route: JUDGE_ROUTE.openrouter, body: { ...body, reasoning: { effort }, provider: openRouterRouting(price) } };
 }

@@ -1,0 +1,7 @@
+# Files bun run prices:check (scripts/prices-check.ts) lets keep a per-token price literal outside src/runner/pricing/prices.ts.
+# One repo-relative path per line, then # and the date and reason. An entry whose file no longer holds a literal fails the check.
+# Frozen lanes (scripts/frozen-lanes.txt) and test files are skipped without an entry.
+quick/laneb/config/proxy.json # 2026-11-30: the L1 proxy's JSON config, which the weekly stable lane's runs pin by digest while GST-4281 edits that lane; it moves to the price table at the weekly stable lane's next plan change, never mid-run
+quick/laneb/l1/ceiling.ts # 2026-11-30: a blended planning rate for the L1 ceiling, used only until a thread has a token reading, not a price-table row
+quick/lanea-quick/src/config.ts # 2026-11-30: a finished quick look packaged on its own (its own package.json, lockfile and images), so it cannot import src/; its rates match the price table on this date
+quick/replay/llm.ts # 2026-11-30: a finished quick look with its own tsconfig; its DeepSeek rate is a worst case for DeepSeek's own endpoint at peak hours, which the price table does not route to

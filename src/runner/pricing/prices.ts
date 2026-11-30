@@ -25,16 +25,41 @@ export type Provider = "anthropic" | "openai" | "openrouter";
 /** Every provider the metering proxy meters: the chat providers and TypeSafe's System One. */
 export type MeteredProvider = Provider | "typesafe";
 
-interface TokenPrices {
+export interface TokenPrices {
   input: number;
   output: number;
   cache_read?: number;
   cache_write?: number;
 }
 
+/** The rates a Message Batches (Anthropic) or Batch API (OpenAI) call pays, with their own long-prompt rates where the row has them. */
+export interface BatchPrices extends TokenPrices {
+  long?: TokenPrices & { above_input_tokens: number };
+}
+
+/** The rates a schedule entry sets. A row's providers, quantizations and route stay the row's own. */
+export interface DatedPrices extends TokenPrices {
+  long?: TokenPrices & { above_input_tokens: number };
+  image?: number;
+  batch?: BatchPrices;
+}
+
+/**
+ * A dated price change: from `from` (ISO-8601 UTC, ending in Z) until the next entry's `from`, the row's rates are `price`.
+ * Before the first entry the row's own rates apply. A change merges as an entry before its date and is never retroactive.
+ */
+export interface ScheduledPrice {
+  from: string;
+  price: DatedPrices;
+}
+
 /** A model whose prompts over above_input_tokens (cache reads and writes included) are billed at other rates for the whole request. */
 export interface ChatPrice extends TokenPrices {
   long?: TokenPrices & { above_input_tokens: number };
+  /** Anthropic and OpenAI only: the batch rates. A row without them has no batch price, and a batch call to it is refused. OpenRouter has no batch API. */
+  batch?: BatchPrices;
+  /** Dated changes to the row's rates, in ascending order of from (priceAt, maxPriceOverWindow). */
+  schedule?: ScheduledPrice[];
   /** OpenRouter only: the providers OpenRouter may route the model to, with no fallback to others. */
   providers?: string[];
   /** OpenRouter only: the quantizations OpenRouter may route the model to. */
@@ -105,31 +130,44 @@ export const TYPESAFE_MODELS: Record<string, ChatPrice> = {
   "jev-1.14.0": { input: 0.042, output: 0 },
 };
 
-/** List prices, USD per 1M tokens, as harness-evals checked them on 2026-10-02 to 2026-10-08. */
+/**
+ * List prices, USD per 1M tokens, as harness-evals checked them on 2026-10-02 to 2026-10-08. Read a row through chatPrice
+ * (a live call now), priceAt (settlement at a call's time) or maxPriceOverWindow (a reservation over a lease's life): a
+ * direct read gets the row's own rates and misses its schedule.
+ */
 export const CHAT_PRICES: Record<string, ChatPrice> = {
-  "anthropic:claude-haiku-5-5": { input: 0.1, output: 0.5, cache_read: 0.01, cache_write: 0.125, long: { above_input_tokens: 100_000, input: 0.5, output: 2.5, cache_read: 0.05, cache_write: 0.625 } },
-  "anthropic:claude-sonnet-5-5": { input: 2, output: 10, cache_read: 0.2, cache_write: 2.5 },
-  "anthropic:claude-opus-5-5": { input: 4, output: 20, cache_read: 0.2, cache_write: 5 },
-  "anthropic:claude-fable-5-1": { input: 10, output: 50, cache_read: 0.25, cache_write: 12.5 },
+  // Batch rates on the Anthropic rows (workbench plan v2, section 2.3): Anthropic's Message Batches page
+  // (https://platform.claude.com/docs/en/build-with-claude/batch-processing), read 2026-11-30T03:05Z: "All usage is charged at
+  // 50 percent of the standard API prices", so every rate, cache and long-prompt rates included, is half the row's.
+  "anthropic:claude-haiku-5-5": { input: 0.1, output: 0.5, cache_read: 0.01, cache_write: 0.125, long: { above_input_tokens: 100_000, input: 0.5, output: 2.5, cache_read: 0.05, cache_write: 0.625 }, batch: { input: 0.05, output: 0.25, cache_read: 0.005, cache_write: 0.0625, long: { above_input_tokens: 100_000, input: 0.25, output: 1.25, cache_read: 0.025, cache_write: 0.3125 } } },
+  "anthropic:claude-sonnet-5-5": { input: 2, output: 10, cache_read: 0.2, cache_write: 2.5, batch: { input: 1, output: 5, cache_read: 0.1, cache_write: 1.25 } },
+  "anthropic:claude-opus-5-5": { input: 4, output: 20, cache_read: 0.2, cache_write: 5, batch: { input: 2, output: 10, cache_read: 0.1, cache_write: 2.5 } },
+  "anthropic:claude-fable-5-1": { input: 10, output: 50, cache_read: 0.25, cache_write: 12.5, batch: { input: 5, output: 25, cache_read: 0.125, cache_write: 6.25 } },
   // Claude Fable 5.2 (the review-models eval's main reviewer, prereg 2026-11-24-geva-590). Anthropic's pricing page
   // (https://platform.claude.com/docs/en/about-claude/pricing), read 2026-11-24: $8 input, $40 output, $10 a five-minute
   // cache write and $0.20 a cache hit; the page lists no long-prompt rate for it.
-  "anthropic:claude-fable-5-2": { input: 8, output: 40, cache_read: 0.2, cache_write: 10 },
+  "anthropic:claude-fable-5-2": { input: 8, output: 40, cache_read: 0.2, cache_write: 10, batch: { input: 4, output: 20, cache_read: 0.1, cache_write: 5 } },
+  // Batch rates on the OpenAI rows: OpenAI's pricing page (https://developers.openai.com/api/docs/pricing), read
+  // 2026-11-30T03:05Z, Batch tab, lists gpt-6.2-astra at $4 input, $20 output, $0.20 cached input and $5 a 30-minute write,
+  // gpt-6-astra at $5, $25, $0.50 and $6.25, and gpt-6.2-sol at $1, $5, $0.05 and $1.25: half the Standard tab. The Batch
+  // tab shows no long-prompt rates, so past 272K input tokens a batch row keeps the Standard long rates, which can record
+  // more than was billed but never less. Rows the Batch tab does not list (gpt-5.5, gpt-6-luna) have no batch rates, and
+  // gpt-6.1-sol, which the tab lists, keeps none: no batch judge uses it, and its row stays the same rates as its OpenRouter row.
   "openai:gpt-5.5": { input: 5, output: 30, cache_read: 0.5 },
   "openai:gpt-6.1-sol": { input: 2, output: 10, cache_read: 0.1, cache_write: 2.5, long: { above_input_tokens: 272_000, input: 4, output: 15, cache_read: 0.2, cache_write: 5 } },
   "openai:gpt-6-luna": { input: 0.1, output: 0.5, cache_read: 0.01, cache_write: 0.125, long: { above_input_tokens: 272_000, input: 0.2, output: 0.75, cache_read: 0.02, cache_write: 0.25 } },
-  "openai:gpt-6-astra": { input: 10, output: 50, cache_read: 1, cache_write: 12.5, long: { above_input_tokens: 272_000, input: 20, output: 75, cache_read: 2, cache_write: 25 } },
+  "openai:gpt-6-astra": { input: 10, output: 50, cache_read: 1, cache_write: 12.5, long: { above_input_tokens: 272_000, input: 20, output: 75, cache_read: 2, cache_write: 25 }, batch: { input: 5, output: 25, cache_read: 0.5, cache_write: 6.25, long: { above_input_tokens: 272_000, input: 20, output: 75, cache_read: 2, cache_write: 25 } } },
   // GPT-6.2 Astra (the office-hours rewrite eval's judge, gold pass, unanimous key and simulator auditor). OpenAI's model
   // page (https://developers.openai.com/api/docs/models/gpt-6.2-astra) and pricing page
   // (https://developers.openai.com/api/docs/pricing), read 2026-11-18T01:05Z, Standard tier: $8 input, $40 output, $0.40
   // cached input and $10 a 30-minute cache write; past 272K input tokens, input and cache rates double and output is 1.5
   // times, for the whole request ($16, $60, $0.80 and $20).
-  "openai:gpt-6.2-astra": { input: 8, output: 40, cache_read: 0.4, cache_write: 10, long: { above_input_tokens: 272_000, input: 16, output: 60, cache_read: 0.8, cache_write: 20 } },
+  "openai:gpt-6.2-astra": { input: 8, output: 40, cache_read: 0.4, cache_write: 10, long: { above_input_tokens: 272_000, input: 16, output: 60, cache_read: 0.8, cache_write: 20 }, batch: { input: 4, output: 20, cache_read: 0.2, cache_write: 5, long: { above_input_tokens: 272_000, input: 16, output: 60, cache_read: 0.8, cache_write: 20 } } },
   // GPT-6.2 Sol (the skill-pack head-to-head's Sol arms in Codex CLI). OpenAI's model page
   // (https://developers.openai.com/api/docs/models/gpt-6.2-sol), read 2026-11-21T07:30Z, Standard tier: $2 input, $10
   // output, $0.10 cached input and $2.50 a 30-minute cache write; past 272K input tokens, input and cache rates double and
   // output is 1.5 times, for the whole request ($4, $15, $0.20 and $5). The same rates as GPT-6.1 Sol.
-  "openai:gpt-6.2-sol": { input: 2, output: 10, cache_read: 0.1, cache_write: 2.5, long: { above_input_tokens: 272_000, input: 4, output: 15, cache_read: 0.2, cache_write: 5 } },
+  "openai:gpt-6.2-sol": { input: 2, output: 10, cache_read: 0.1, cache_write: 2.5, long: { above_input_tokens: 272_000, input: 4, output: 15, cache_read: 0.2, cache_write: 5 }, batch: { input: 1, output: 5, cache_read: 0.05, cache_write: 1.25, long: { above_input_tokens: 272_000, input: 4, output: 15, cache_read: 0.2, cache_write: 5 } } },
   ...Object.fromEntries(Object.entries(OPENROUTER_MODELS).map(([id, price]) => [`openrouter:${id}`, price])),
   ...Object.fromEntries(Object.entries(TYPESAFE_MODELS).map(([id, price]) => [`typesafe:${id}`, price])),
 };
@@ -141,8 +179,96 @@ export const openRouterRouting = (price: ChatPrice) => ({ ...(price.providers ? 
 const filePart = (value: unknown): boolean =>
   Array.isArray(value) ? value.some(filePart) : !!value && typeof value === "object" && ((value as { type?: unknown }).type === "file" || (value as { type?: unknown }).type === "input_file" || Object.values(value).some(filePart));
 
-/** A dated API snapshot (gpt-5.5-2026-08-06) is billed at its family's list price. */
-export const chatPrice = (id: string): ChatPrice | undefined => CHAT_PRICES[id] ?? CHAT_PRICES[id.replace(/-\d{4}-?\d{2}-?\d{2}$/, "")];
+/** The table's row for a price id. A dated API snapshot (gpt-5.5-2026-08-06) is billed at its family's list price. */
+const tableRow = (id: string): ChatPrice | undefined => CHAT_PRICES[id] ?? CHAT_PRICES[id.replace(/-\d{4}-?\d{2}-?\d{2}$/, "")];
+
+/** The standard rates a call made at `at` pays (priceAt), for the metering proxy and every live call; undefined for a model with no row. */
+export const chatPrice = (id: string, at: Date = new Date()): ChatPrice | undefined => priceAt(id, at.toISOString()) ?? undefined;
+
+export type PriceMode = "standard" | "batch";
+
+const ISO_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?Z$/;
+
+function instant(iso: string, what: string): number {
+  const t = ISO_UTC.test(iso) ? Date.parse(iso) : Number.NaN;
+  if (Number.isNaN(t)) throw new PriceError(what + " must be an ISO-8601 UTC time like 2026-12-01T08:00:00Z, not " + JSON.stringify(iso));
+  return t;
+}
+
+/** A row's schedule as instants, checked: every from an ISO-8601 UTC time, strictly ascending, and every entry with input and output rates. */
+function scheduleOf(id: string, row: ChatPrice): { at: number; price: DatedPrices }[] {
+  const entries = (row.schedule ?? []).map((e) => ({ at: instant(e.from, id + "'s schedule entry"), price: e.price }));
+  entries.forEach((e, i) => {
+    if (i > 0 && e.at <= entries[i - 1]!.at) throw new PriceError(id + "'s schedule is not in strictly ascending order of from");
+    if (!Number.isFinite(e.price?.input) || !Number.isFinite(e.price?.output)) throw new PriceError(id + "'s schedule entry from " + row.schedule![i]!.from + " has no input and output rates");
+  });
+  return entries;
+}
+
+/** The rates in force at an instant: the last entry whose from is at or before it, else the row's own. */
+function ratesAt(row: ChatPrice, schedule: { at: number; price: DatedPrices }[], at: number): DatedPrices {
+  const entry = schedule.filter((e) => e.at <= at).at(-1);
+  if (entry) return entry.price;
+  const { providers: _p, quantizations: _q, schedule: _s, ...own } = row;
+  return own;
+}
+
+/** A dated rate set as a price row for one mode: the batch rates in batch mode (null when it has none), with the row's routing. */
+function asRow(row: ChatPrice, rates: DatedPrices, mode: PriceMode): ChatPrice | null {
+  const routing = { ...(row.providers ? { providers: row.providers } : {}), ...(row.quantizations ? { quantizations: row.quantizations } : {}), ...(rates.image === undefined ? {} : { image: rates.image }) };
+  const { long, batch, image: _i, ...base } = rates;
+  if (mode === "standard") return { ...base, ...(long ? { long } : {}), ...routing };
+  return batch ? { ...batch, ...routing } : null;
+}
+
+/**
+ * Settlement lookup: the rates a call made at `atIso` pays, from the schedule entry in force then (at or after its from),
+ * else the row's own rates. A later entry never reprices an earlier call. Null when the model has no row, or in batch mode
+ * when the rates in force have no batch rates.
+ */
+export function priceAt(model: string, atIso: string, mode: PriceMode = "standard"): ChatPrice | null {
+  const row = tableRow(model);
+  const at = instant(atIso, "a price time");
+  if (!row) return null;
+  return asRow(row, ratesAt(row, scheduleOf(model, row), at), mode);
+}
+
+const RATE_KEYS = ["input", "output", "cache_read", "cache_write"] as const;
+
+/**
+ * Reservation lookup: the highest rate per token kind across every rate set in force at any moment of [startIso, endIso],
+ * so a scheduled change inside a lease's life never under-reserves. A cache rate a set leaves out bills at its input rate
+ * there. Long-prompt rates start at the lowest threshold of any set and are at least each set's rate at that length. Null
+ * when the model has no row, or in batch mode when any set in the window has no batch rates.
+ */
+export function maxPriceOverWindow(model: string, startIso: string, endIso: string, mode: PriceMode = "standard"): ChatPrice | null {
+  const row = tableRow(model);
+  const start = instant(startIso, "a window's start");
+  const end = instant(endIso, "a window's end");
+  if (end < start) throw new PriceError("a price window ends at " + endIso + ", before it starts at " + startIso);
+  if (!row) return null;
+  const schedule = scheduleOf(model, row);
+  const sets = [ratesAt(row, schedule, start), ...schedule.filter((e) => e.at > start && e.at <= end).map((e) => e.price)].map((r) => asRow(row, r, mode));
+  if (sets.some((s) => s === null)) return null;
+  const rows = sets as ChatPrice[];
+  const rate = (r: TokenPrices, k: (typeof RATE_KEYS)[number]) => r[k] ?? r.input;
+  const top = (pick: (r: ChatPrice) => number) => Math.max(...rows.map(pick));
+  const out: ChatPrice = { ...rows[0]!, input: top((r) => r.input), output: top((r) => r.output) };
+  for (const k of ["cache_read", "cache_write"] as const) {
+    if (rows.some((r) => r[k] !== undefined)) out[k] = top((r) => rate(r, k));
+    else delete out[k];
+  }
+  const longs = rows.filter((r) => r.long);
+  if (longs.length) {
+    const atLength = (r: ChatPrice, k: (typeof RATE_KEYS)[number]) => (r.long ? rate(r.long, k) : rate(r, k));
+    const long: TokenPrices & { above_input_tokens: number } = { above_input_tokens: Math.min(...longs.map((r) => r.long!.above_input_tokens)), input: top((r) => atLength(r, "input")), output: top((r) => atLength(r, "output")) };
+    for (const k of ["cache_read", "cache_write"] as const) if (rows.some((r) => r[k] !== undefined || r.long?.[k] !== undefined)) long[k] = top((r) => atLength(r, k));
+    out.long = long;
+  } else delete out.long;
+  const images = rows.filter((r) => r.image !== undefined);
+  if (images.length) out.image = Math.max(...images.map((r) => r.image!));
+  return out;
+}
 
 /** Input reserved for an OpenAI previous_response_id: the largest priced OpenAI context window. */
 export const UNKNOWN_CHAIN_CONTEXT_TOKENS = 1_050_000;

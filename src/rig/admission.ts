@@ -200,20 +200,23 @@ const short = (s: string | null | undefined) => (s ?? "none").slice(0, 12);
 /**
  * U20's requireAdmission, openLease's default: the lease's slot holds a green admission record for the lease's run and
  * machine, made in the last 24 hours for the tree this checkout runs (uncommitted changes included), at the same recipe
- * hash, on a host with the same fingerprint.
+ * hash, on a host with the same fingerprint. A lease beside a held one (a batch's live fallback) with no record of its own
+ * takes the held lease's record, checked the same way: rig admit cannot write a slot while the held lease is open.
  */
 export function rigAdmission(o: { proof?: ProofKind; root?: string; now?: () => Date; fingerprint?: (proof: ProofKind) => HostFingerprint } = {}): RequireAdmission {
   return (record: string, lease: LeaseFile) => {
-    let at = "the admission record for slot " + lease.seq + " of line item " + lease.item;
+    const heldSeq = lease.beside === undefined ? NaN : Number(/\.(\d{4})\.[0-9a-f]{6}$/.exec(lease.beside)?.[1]);
+    const slot = Number.isInteger(heldSeq) && !latestAdmission(record, lease.item, lease.seq) ? heldSeq : lease.seq;
+    let at = "the admission record for slot " + slot + " of line item " + lease.item;
     try {
-      const found = latestAdmission(record, lease.item, lease.seq);
-      if (!found) return "no admission record at " + admissionPath(record, lease.item, lease.seq, 1) + " for slot " + lease.seq + "; run gstack-evals rig admit --item " + lease.item + " on the machine that will spend (docs/rig.md)";
+      const found = latestAdmission(record, lease.item, slot);
+      if (!found) return "no admission record at " + admissionPath(record, lease.item, slot, 1) + " for slot " + slot + "; run gstack-evals rig admit --item " + lease.item + " on the machine that will spend (docs/rig.md)";
       const { path, admission: a } = found;
       at = "the admission record at " + path;
       if (!a) return at + " does not parse as one for line item " + lease.item + ", slot " + lease.seq;
       if (o.proof && a.proof !== o.proof) return at + " holds the " + a.proof + " proof set, and this entry point needs the " + o.proof + " one (docs/rig.md)";
       if (a.run_id !== null && a.run_id !== lease.run_id) return at + " admits run " + a.run_id + ", not " + lease.run_id;
-      if (a.run_id === null && lease.seq !== 1) return at + " names no run, which only a line item's first lease may take; this is slot " + lease.seq;
+      if (a.run_id === null && slot !== 1) return at + " names no run, which only a line item's first lease may take; this is slot " + slot;
       if (a.machine_id !== lease.machine_id) return at + " was admitted on machine " + a.machine_id + ", not " + lease.machine_id + "; a replaced or other machine admits its own lease with gstack-evals rig admit";
       const red = redness(a);
       if (red.length) return at + " is red: " + red.join("; ");
