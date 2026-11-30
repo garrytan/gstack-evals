@@ -494,7 +494,7 @@ describe("the Codex arm build reads ./setup's exit code, not BuildKit's log", ()
   test("a buildx builder that does not start exits 1 before the pulls stage, never BUILD_FAILED", () => {
     const r = build({ builderDown: true });
     expect([r.status, r.calls.length, r.err.includes("BUILD_FAILED")]).toEqual([1, 0, false]);
-    expect(r.err).toContain("E_WEEKLY_BUILD cx-candidate " + r.sha + ": docker's buildx builder does not start on this machine (docker buildx inspect --bootstrap failed); fix it and build again");
+    expect(r.err).toContain("E_WEEKLY_BUILD cx-candidate " + r.sha + ": docker's buildx builder does not start on this machine (docker buildx inspect --bootstrap failed or took over 300 s); fix it and build again");
   });
   test("weekly build: a Sol build whose pulls and downloads fail is final for the week, Sol INCOMPLETE, and builds nothing more", async () => {
     const g = rig(), saved = { PATH: process.env.PATH, arms: process.env.WEEKLY_ARMS_DIR }, work = join(g.root, "week"), f = join(work, "week.json");

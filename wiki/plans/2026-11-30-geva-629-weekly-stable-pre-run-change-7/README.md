@@ -54,7 +54,7 @@ The switch stays in pins.ts. Turning Sol off again would take another dated chan
 
 **The stale-plan refusal says how to recover.** host-up, launch, relaunch and rerun refuse a plan.json whose dropped-task list no longer matches week.json's. The refusal used to say "prepare the part again", but prepare refuses a folder that already holds a plan.json or one of its part folders. When no host has come up for the part, the refusal now names everything prepare made (the plan.json and each part folder) to delete, and the exact prepare command to run; a test follows those steps and prepares the part again. When the part has had a host, it says to keep the plan and take it to the Captain, since deleting a plan that has launched would lose its record.
 
-**The Codex build checks the buildx builder first.** build-codex.sh exits 4 (BUILD_FAILED, final for the week) only when the pulls and downloads stage fails. A local buildx builder that would not start also failed that stage, so a problem on the build machine could end Sol's week. The script now runs `docker buildx inspect --bootstrap` before anything else and exits 1 if the builder does not start. Exit 1 can be fixed and built again.
+**The Codex build checks the buildx builder first.** build-codex.sh exits 4 (BUILD_FAILED, final for the week) only when the pulls and downloads stage fails. A local buildx builder that would not start also failed that stage, so a problem on the build machine could end Sol's week. The script now runs `docker buildx inspect --bootstrap` before it fetches gstack or starts the pulls stage, and exits 1 if the builder does not start within 300 seconds. Exit 1 can be fixed and built again.
 
 ## What result changes what (R97)
 

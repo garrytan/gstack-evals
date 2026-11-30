@@ -44,8 +44,8 @@ fi
 if ! docker info > /dev/null 2>&1 || ! docker buildx version > /dev/null 2>&1; then
   echo "E_WEEKLY_BUILD $LABEL $SHA: docker or buildx is not working on this machine; fix it and build again" >&2; exit 1
 fi
-if ! docker buildx inspect --bootstrap > /dev/null 2>&1; then
-  echo "E_WEEKLY_BUILD $LABEL $SHA: docker's buildx builder does not start on this machine (docker buildx inspect --bootstrap failed); fix it and build again" >&2; exit 1
+if ! timeout 300 docker buildx inspect --bootstrap > /dev/null 2>&1; then
+  echo "E_WEEKLY_BUILD $LABEL $SHA: docker's buildx builder does not start on this machine (docker buildx inspect --bootstrap failed or took over 300 s); fix it and build again" >&2; exit 1
 fi
 
 echo "== $LABEL: gstack at $SHA, depth 1"
