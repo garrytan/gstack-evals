@@ -4,7 +4,7 @@
 // through reconcileLate, an unfinished batch at its whole reservation (never zero), and the batch-to-live fallback that
 // cancels first and fits the live retry inside the same cap.
 import { afterAll, describe, expect, test } from "bun:test";
-import { appendFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -540,6 +540,22 @@ describe("hardening before production callers (GST-4328)", () => {
     expect(batchFigures(s.journal, lease.lease_id).batches).toBe(1);
   }, 30_000);
 
+  test("a journal reached through a symlink takes its target's lock, so a second process on the target path still serialises with it", async () => {
+    const fake = fakeProvider("anthropic");
+    const s = setup();
+    const target = join(s.dir, "real.jsonl");
+    writeFileSync(target, "");
+    const link = join(s.dir, "link.jsonl");
+    symlinkSync(target, link);
+    const worst = batchWorstMicros("anthropic", [opus("a")], s.clock.now.toISOString(), new Date(s.clock.now.getTime() + LONG_LEASE_TTL_MS).toISOString());
+    const lease = admitted(s.spend.admit("judge-a", worst.total, { kind: "batch", journal: link }));
+    const client = createBatchClient({ provider: "anthropic", baseUrl: fake.url, apiKey: KEY, journal: link, now: () => s.clock.now });
+    const other = await lockHolder(target, { lease_id: lease.lease_id, batch_id: "lb_other", event: "submit", at: T0.toISOString(), provider: "anthropic", reserved_micros: lease.reserved_micros, requests: [] });
+    await expect(client.submit(lease, [opus("a")])).rejects.toThrow(/E_BATCH_RESERVE/);
+    expect(await other.exited).toBe(0);
+    expect(fake.calls).toEqual([]);
+  }, 30_000);
+
   test("a second process's download holding the journal's lock wins, and this one writes no duplicate line, so the lease still settles", async () => {
     const fake = fakeProvider("anthropic");
     const s = setup();
@@ -567,6 +583,7 @@ describe("hardening before production callers (GST-4328)", () => {
     expect(s.spend.admitBeside(lease, 1000)).toMatchObject({ ok: false, code: "E_BATCH_FALLBACK", message: expect.stringContaining("still being submitted") });
     release();
     expect(await sending).toMatchObject({ provider_batch_id: "msgbatch_1", cancelled: true });
+    expect(batchLines(s.journal, lease.lease_id).map((l) => l.event + (l.batch_id === "*" ? "*" : ""))).toEqual(["submit", "cancel*", "cancel", "sent", "cancel"]);
     expect(fake.latest().status).toBe("canceling");
     expect(fake.calls.at(-1)).toMatchObject({ method: "POST", path: "/v1/messages/batches/msgbatch_1/cancel" });
     expect(s.spend.admitBeside(lease, 1000)).toMatchObject({ ok: true });

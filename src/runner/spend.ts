@@ -151,7 +151,8 @@ const JOURNAL_LOCK_WAIT_MS = 30_000;
  * a stop-submits line, and download's done check with its download or ended line) runs inside it, so two processes
  * sharing a lease cannot both pass a check before either writes. The operating system drops the lock when its holder
  * dies, so a crash never strands it. fn must be synchronous and must not take the lock again. The lock file sits beside
- * the journal's real path, so a journal reached through a symlink takes the same lock. A journal on a network or FUSE
+ * the journal's real path (its directory's, before the journal exists), so a journal reached through a symlink takes the
+ * same lock. A journal on a network or FUSE
  * mount is refused, because the lock does not hold there, and a lock that cannot be taken (still held after the wait,
  * or a lock file SQLite cannot use) is E_SPEND_JOURNAL.
  */
@@ -159,7 +160,7 @@ export function withJournalLock<T>(journal: string, fn: () => T, mounts: Mount[]
   const type = remoteMount(journal, mounts);
   if (type) throw new LedgerError("E_SPEND_JOURNAL", "the batch journal " + journal + " is on a " + type + " mount, where its lock does not hold; keep it on a local disk");
   mkdirSync(dirname(journal), { recursive: true });
-  const lock = join(realpathSync(dirname(journal)), basename(journal) + ".lock");
+  const lock = (existsSync(journal) ? realpathSync(journal) : join(realpathSync(dirname(journal)), basename(journal))) + ".lock";
   let db: Database | undefined;
   try {
     db = new Database(lock, { create: true });
@@ -287,9 +288,11 @@ export function createSpend(ctx: SpendContext) {
   /**
    * The live retry of a batch lease's work (decision E1): a lease on the same item, opened beside the batch lease while it
    * stays open at its whole reservation. Refused unless the batch journal has stopped the lease's submits, has a cancel
-   * line for every batch not yet done, and holds no batch still being submitted (a submit line with no sent or ended
-   * line), whose submit cancels it at the provider once its id arrives; so nothing new can start on the batch side. A
-   * batch whose submitting process died stays that way until the lease expires and reconcileLate ends it. The item's cap bounds the held batch
+   * line for every batch not yet done, and holds no batch that could still run with no cancel sent to the provider: one
+   * still being submitted (no sent or ended line), one whose cancel landed before its sent line and whose submit has not
+   * yet recorded cancelling it at the provider (no cancel line after its sent line), or one whose create call failed in a
+   * way that may have made it (ended send_unknown), which has no id to cancel. So nothing new can start on the batch
+   * side. Such a batch holds the fallback until the lease expires and reconcileLate closes it. The item's cap bounds the held batch
    * reservation and worstMicros together: a retry that does not fit is CAP_STOP (exit 10), and leases nothing.
    */
   function admitBeside(held: SpendLease, worstMicros: number, route: MeterRoute = { kind: "proxy" }): Admitted {
@@ -299,8 +302,11 @@ export function createSpend(ctx: SpendContext) {
       const running = b.pending.filter((id) => !b.cancelled.includes(id));
       if (!b.submits_stopped || running.length) return { ok: false, code: "E_BATCH_FALLBACK", exit: 2, message: "lease " + held.lease_id + (b.submits_stopped ? " still has batch " + running.join(", ") + " running with no cancel line" : " has not stopped its submits") + " in " + held.route.journal + "; cancel every batch with the batch client's cancelAll before a live retry" };
       const lines = batchLines(held.route.journal, held.lease_id);
-      const sending = b.pending.filter((id) => !lines.some((l) => l.batch_id === id && l.event === "sent"));
-      if (sending.length) return { ok: false, code: "E_BATCH_FALLBACK", exit: 2, message: "batch " + sending.join(", ") + " of lease " + held.lease_id + " is still being submitted, so it could start at the provider behind a live retry; wait for its submit to finish, which cancels it at the provider, then admit the retry again (if its process died, the lease closes through reconcileLate after it expires)" };
+      const sentAt = (id: string) => lines.findIndex((l) => l.batch_id === id && l.event === "sent");
+      const sending = b.pending.filter((id) => sentAt(id) === -1 || !lines.some((l, i) => i > sentAt(id) && l.batch_id === id && l.event === "cancel"));
+      if (sending.length) return { ok: false, code: "E_BATCH_FALLBACK", exit: 2, message: "batch " + sending.join(", ") + " of lease " + held.lease_id + " is still being submitted, or its submit has not yet cancelled it at the provider, so it could run behind a live retry; wait for that submit to finish, then admit the retry again (if its process died, the lease closes through reconcileLate after it expires)" };
+      const unknown = [...new Set(lines.filter((l) => l.event === "ended" && l.state === "send_unknown").map((l) => l.batch_id))];
+      if (unknown.length) return { ok: false, code: "E_BATCH_FALLBACK", exit: 2, message: "batch " + unknown.join(", ") + " of lease " + held.lease_id + " ended send_unknown: the provider may have made it, and with no id it cannot be cancelled, so a live retry could pay for the same work twice; the lease closes through reconcileLate after it expires" };
     } catch (error) {
       return refusal(error);
     }
@@ -351,8 +357,10 @@ export function createSpend(ctx: SpendContext) {
       if (lease.route.kind === "batch") {
         const journal = lease.route.journal;
         stopSubmits(journal, lease.lease_id);
-        const lines = batchLines(journal, lease.lease_id);
-        for (const id of batchFigures(journal, lease.lease_id).pending) if (!lines.some((l) => l.batch_id === id && l.event === "sent")) appendBatchLine(journal, { lease_id: lease.lease_id, batch_id: id, event: "ended", state: "send_unknown", at: now().toISOString() });
+        withJournalLock(journal, () => {
+          const lines = batchLines(journal, lease.lease_id);
+          for (const id of batchFigures(journal, lease.lease_id).pending) if (!lines.some((l) => l.batch_id === id && l.event === "sent")) appendBatchLine(journal, { lease_id: lease.lease_id, batch_id: id, event: "ended", state: "send_unknown", at: now().toISOString() });
+        });
         const b = batchFigures(journal, lease.lease_id);
         if (b.pending.length) return { ok: false, code: "E_SPEND_PENDING", message: "lease " + lease.lease_id + " still waits on batch " + b.pending.join(", ") + "; it stays committed at " + usd(lease.reserved_micros) };
         spent = b.batches === 0 || b.no_result.length ? Math.max(lease.reserved_micros, b.spent_micros) : b.spent_micros;

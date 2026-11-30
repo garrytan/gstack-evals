@@ -182,6 +182,27 @@ describe("batch lease guards before production callers (GST-4328)", () => {
     return { journal, held };
   }
 
+  test("a live retry waits while a batch whose cancel landed before its sent line has no cancel after it, and refuses beside a send_unknown batch", () => {
+    const s = setup();
+    const journal = join(s.dir, "batch.jsonl");
+    const held = admitted(s.spend.admit("loop-a", DOLLAR, { kind: "batch", journal }));
+    const line = (batch_id: string, event: "submit" | "sent" | "cancel" | "ended", extra: object = {}) => appendBatchLine(journal, { lease_id: held.lease_id, batch_id, event, at: T0.toISOString(), ...extra });
+    line("lb_1", "submit", { provider: "anthropic", reserved_micros: DOLLAR / 4, requests: [] });
+    line("*", "cancel");
+    line("lb_1", "cancel");
+    line("lb_1", "sent", { provider_batch_id: "msgbatch_1" });
+    expect(s.spend.admitBeside(held, DOLLAR / 4)).toMatchObject({ ok: false, code: "E_BATCH_FALLBACK", message: expect.stringContaining("not yet cancelled it at the provider") });
+    line("lb_1", "cancel");
+    expect(s.spend.admitBeside(held, DOLLAR / 4)).toMatchObject({ ok: true });
+    const s2 = setup();
+    const j2 = join(s2.dir, "batch.jsonl");
+    const h2 = admitted(s2.spend.admit("loop-a", DOLLAR, { kind: "batch", journal: j2 }));
+    appendBatchLine(j2, { lease_id: h2.lease_id, batch_id: "lb_2", event: "submit", at: T0.toISOString(), provider: "anthropic", reserved_micros: DOLLAR / 4, requests: [] });
+    appendBatchLine(j2, { lease_id: h2.lease_id, batch_id: "lb_2", event: "ended", at: T0.toISOString(), state: "send_unknown" });
+    appendBatchLine(j2, { lease_id: h2.lease_id, batch_id: "*", event: "cancel", at: T0.toISOString() });
+    expect(s2.spend.admitBeside(h2, DOLLAR / 4)).toMatchObject({ ok: false, code: "E_BATCH_FALLBACK", message: expect.stringContaining("send_unknown") });
+  });
+
   test("admit takes no beside lease: a live lease beside a batch opens only through admitBeside's cancel-first checks", () => {
     const s = setup();
     const { held } = running(s);

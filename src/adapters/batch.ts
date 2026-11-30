@@ -175,7 +175,8 @@ export function createBatchClient(o: BatchClientOptions) {
    * the lease's whole reservation until it is reconciled. The checks and the submit line run under the journal's lock, so
    * two processes on one lease cannot both pass the reservation check. A cancel that lands while the create call is out
    * (its batch has no provider id yet) is carried out here: once the id arrives, submit asks the provider to cancel the
-   * batch and returns cancelled true.
+   * batch, then writes a cancel line after its sent line, which is what lets admitBeside open the live retry, and returns
+   * cancelled true.
    */
   async function submit(lease: SpendLease, requests: BatchRequest[]): Promise<{ batch_id: string; provider_batch_id: string; reserved_micros: number; cancelled: boolean }> {
     checkLease(lease);
@@ -218,7 +219,10 @@ export function createBatchClient(o: BatchClientOptions) {
         line({ event: "sent", provider_batch_id: id });
         return batchFigures(o.journal, lease.lease_id).cancelled.includes(batch_id);
       });
-      if (cancelled) await cancel(lease, batch_id);
+      if (!cancelled) return { batch_id, provider_batch_id: id, reserved_micros: worst.total, cancelled };
+      const r = await call("POST", base + (o.provider === "anthropic" ? "/v1/messages/batches/" : "/v1/batches/") + encodeURIComponent(id) + "/cancel");
+      line({ event: "cancel" });
+      if (r.status !== 200) throw new BatchError("E_BATCH_HTTP", failure("cancelling batch " + batch_id, r) + "; its cancel lines stand, so the lease takes no new batch, and its reservation stays held");
       return { batch_id, provider_batch_id: id, reserved_micros: worst.total, cancelled };
     }
     if (created.status >= 400 && created.status < 500) line({ event: "ended", state: BATCH_REFUSED, http_status: created.status });
