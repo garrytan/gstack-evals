@@ -11,9 +11,10 @@
 // cached sessions without rerunning them.
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { canonical, judgeKey, sessionKey, SESSION_KEY_PARTS, type SessionKey, type SessionKeyInput } from "../trial/cache.ts";
+import { removeTree } from "../trial/cleanup.ts";
 import { capStopFile, sessionDir, type ReviewEntry } from "../trial/review/run.ts";
 import { loadSuite, resolveUnit, SUITES_DIR } from "../../lanes/review-noloss/suite.ts";
 import { CAP_STOP_EXIT } from "../runner/spend.ts";
@@ -37,6 +38,8 @@ export interface ArmSession {
   /** The harness's structured signal that the skill's procedure ran; null where the harness records none. */
   procedure: boolean | null;
   transcript: string | null;
+  /** Proxy refusals recorded on this session's meter (e.g. a subagent 402 E_ALLOWANCE), when non-zero. */
+  refused?: number;
   /** Raw outputs to archive. */
   files: string[];
 }
@@ -282,6 +285,31 @@ function journalEntries(out: string): ReviewEntry[] {
   });
 }
 
+function cleanUnitTrees(out: string, log: string): void {
+  const unitsDir = join(out, "units");
+  const problems: string[] = [];
+  try {
+    if (!existsSync(unitsDir)) return;
+    const scratchErr = removeTree(join(unitsDir, ".scratch"));
+    if (scratchErr) problems.push(scratchErr);
+    for (const entry of readdirSync(unitsDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const treeErr = removeTree(join(unitsDir, entry.name, "tree"));
+      if (treeErr) problems.push(treeErr);
+    }
+  } catch (e) {
+    problems.push("could not inspect " + unitsDir + ": " + (e as Error).message);
+  }
+  if (problems.length) {
+    try {
+      mkdirSync(dirname(log), { recursive: true });
+      appendFileSync(log, problems.map((p) => "cleanup warning: " + p + "\n").join(""));
+    } catch {
+      // cleanup is best-effort and must never mask the runner outcome
+    }
+  }
+}
+
 export function reviewUnitsRunner(c: LoopConfig & { runner: ReviewUnitsRunnerConfig }, o: { root: string; exec?: Exec; env?: Record<string, string | undefined>; checkout?: Checkout }): ArmRunner {
   const r = c.runner;
   const exec = o.exec ?? execLogged;
@@ -299,6 +327,8 @@ export function reviewUnitsRunner(c: LoopConfig & { runner: ReviewUnitsRunnerCon
     ...(r.tests?.length ? ["--test", ...r.tests] : []),
     ...(host === "claude" && r.voice !== true ? ["--no-voice"] : []),
     "--allow-coverage-gaps",
+    "--no-retain-trees",
+    "--queue-reservations",
     ...(r.sealed_root ? ["--sealed-root", r.sealed_root] : []),
     "--passes", String(req.trials),
     "--timeout", String(r.timeout_s),
@@ -342,7 +372,12 @@ export function reviewUnitsRunner(c: LoopConfig & { runner: ReviewUnitsRunnerCon
           const file = JSON.parse(readFileSync(resolve(o.root, r.codex_arms), "utf8")) as { arms?: Record<string, unknown> };
           writeFileSync(codexFile(req, g.host), JSON.stringify({ ...file, arms: Object.fromEntries(req.arms.map((a) => [armName(a), file.arms?.[armName(a)]])) }, null, 2) + "\n");
         }
-        const code = await exec(argvFor(req, g.host, g.models.map((m) => m.id)), { cwd: o.root, env: o.env ?? process.env, log, ...(req.deadline_ms !== undefined ? { deadline_ms: req.deadline_ms } : {}) });
+        let code: number;
+        try {
+          code = await exec(argvFor(req, g.host, g.models.map((m) => m.id)), { cwd: o.root, env: o.env ?? process.env, log, ...(req.deadline_ms !== undefined ? { deadline_ms: req.deadline_ms } : {}) });
+        } finally {
+          cleanUnitTrees(out, log);
+        }
         const journal = journalEntries(out);
         if (code !== 0) throw new (code === CAP_STOP_EXIT || existsSync(capStopFile(out)) ? RunnerCapStop : Error)("review-units exited " + code + (journal.length ? " after journaling " + journal.length + " session(s); a stopped grid is incomplete, and its outputs stay in " + out : " with no session journaled") + "; see " + log);
         const unitsFile = join(out, "units.json");
@@ -353,7 +388,8 @@ export function reviewUnitsRunner(c: LoopConfig & { runner: ReviewUnitsRunnerCon
           const task = taskDir.get(e.cell.unit);
           const transcript = task === undefined ? null : join(sessionDir(out, e.cell.model, e.cell.arm, task, e.cell.pass), "host", "transcript.ndjson");
           const kept = transcript !== null && existsSync(transcript) ? transcript : null;
-          sessions.push({ model: e.cell.model, arm: role, task: e.cell.unit, trial: e.cell.pass, value: failure === null || failure === "arm_failure" ? (e.record.check === null ? null : e.record.check ? 1 : 0) : null, failure, opened: e.record.opened, procedure: null, transcript: kept, files: [join(out, "cells.ndjson"), ...(existsSync(unitsFile) ? [unitsFile] : []), ...(kept ? [kept] : [])] });
+          const refused = e.cost?.refused ?? 0;
+          sessions.push({ model: e.cell.model, arm: role, task: e.cell.unit, trial: e.cell.pass, value: failure === null || failure === "arm_failure" ? (e.record.check === null ? null : e.record.check ? 1 : 0) : null, failure, opened: e.record.opened, procedure: null, transcript: kept, ...(refused > 0 ? { refused } : {}), files: [join(out, "cells.ndjson"), ...(existsSync(unitsFile) ? [unitsFile] : []), ...(kept ? [kept] : [])] });
         }
       }
       return sessions;
@@ -405,7 +441,9 @@ export function smokeCellProblems(sessions: readonly ArmSession[], models: reado
       const own = sessions.filter((s) => s.model === m.id && s.arm === role && s.task === task && s.trial === 1);
       if (!own.length) return [role + " on " + m.id + " ran no session"];
       if (own.length > 1) return [role + " on " + m.id + " ran " + own.length + " sessions for one cell"];
-      return own[0]!.failure === null ? [] : [role + " on " + m.id + ": " + own[0]!.failure];
+      if (own[0]!.failure !== null) return [role + " on " + m.id + ": " + own[0]!.failure];
+      if ((own[0]!.refused ?? 0) > 0) return [role + " on " + m.id + ": proxy refused " + own[0]!.refused + " request(s)"];
+      return [];
     })),
     ...sessions.filter((s) => !planned.has(cell(s))).map((s) => cell(s) + " is a session the smoke did not plan"),
   ];

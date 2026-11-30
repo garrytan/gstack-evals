@@ -34,6 +34,8 @@ interface Fake {
   labels?: string[];
   /** Only the smoke on this host fails. */
   failSmokeHost?: string;
+  /** Proxy refusal count on smoke sessions (even when termination is completed). */
+  smokeRefused?: number;
   /** The grid returns one session fewer than it ran. */
   dropGrid?: boolean;
   /** What the runner's preflight reports. */
@@ -88,7 +90,8 @@ function fakeRunner(fake: Fake): ArmRunner {
         const tainted = stage === "grid" && a.role === "none" && (fake.contaminateNone === true || fake.contaminateNoneModel === m.id);
         const failure = stage === "smoke" && (fake.failSmoke || fake.failSmokeHost === m.host) ? "upstream" : timedOut ? "timeout" : armHit ? armHit.failure : tainted ? "contaminated" : null;
         const dropValue = failure !== null || armHit?.nullValue === true;
-        sessions.push({ model: m.id, arm: a.role, task, trial, value: dropValue ? null : value, failure, opened: a.role !== "none" && !(a.sha === HIDDEN && (stage === "grid" || fake.hideInSmoke)), procedure: null, transcript, files: [transcript] });
+        const refused = stage === "smoke" && a.role === "candidate" ? (fake.smokeRefused ?? 0) : 0;
+        sessions.push({ model: m.id, arm: a.role, task, trial, value: dropValue ? null : value, failure, opened: a.role !== "none" && !(a.sha === HIDDEN && (stage === "grid" || fake.hideInSmoke)), procedure: null, transcript, ...(refused > 0 ? { refused } : {}), files: [transcript] });
       }
       writeFileSync(join(req.dir, "l1.jsonl"), rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
       await fake.gate;
@@ -846,6 +849,18 @@ describe("final hardening before try 0 (GST-4300)", () => {
     expect(await runTry(multi.loop, { skill_sha: GOOD, plan: PLAN }, multi.deps)).toBe(0);
     expect(multi.fake.labels).toEqual(["smoke-claude", "smoke-codex", "grid-claude", "grid-codex"]);
     expect(multi.rows().at(-1)).toMatchObject({ kind: "result", try: 1, models: [{ best_reused: true, none_reused: true }, { best_reused: true, none_reused: true }] });
+  });
+
+  test("compare try rejects a smoke session with proxy refusals as E_TRY_SMOKE and spends nothing on the grid", async () => {
+    const s = await opened({
+      cap: 200,
+      config: { session_allowance_usd: 5.5, smoke_session_usd: 3.5, baseline_seeding: "per-arm" },
+      fake: { calls: [], labels: [], smokeRefused: 2 },
+    });
+    expect(await runTry(s.loop, { skill_sha: BASE, plan: "how noisy is one try|sets the noise floor|keep if delta > noise" }, s.deps)).toBe(2);
+    expect(s.fake.labels).toEqual(["smoke-claude"]);
+    expect(s.err.at(-1)).toMatch(/^E_TRY_SMOKE .*proxy refused 2 request\(s\)/);
+    expect(s.rows().at(-1)).toMatchObject({ kind: "incomplete", stage: "smoke-claude", code: "E_TRY_SMOKE", grid_ran: false });
   });
 });
 

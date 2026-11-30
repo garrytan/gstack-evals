@@ -2,7 +2,7 @@
 // handoff that lets a compare try's admitted lease pay for the review-units run.
 import { afterAll, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { REPO_ROOT } from "../../src/cli.ts";
@@ -585,9 +585,13 @@ describe("review-units runner preflight flags (GST-4361)", () => {
     const rVoice = reviewUnitsRunner(withVoice as never, { root: "/repo" });
     const argvsDefault = rDefault.plan(request("/try", withTests));
     expect(argvsDefault[0]).toContain("--allow-coverage-gaps");
+    expect(argvsDefault[0]).toContain("--no-retain-trees");
+    expect(argvsDefault[0]).toContain("--queue-reservations");
     expect(argvsDefault[0]).toContain("--no-voice");
     expect(argvsDefault[0]!.slice(argvsDefault[0]!.indexOf("--test"), argvsDefault[0]!.indexOf("--test") + 2)).toEqual(["--test", "garrytan/gstack=true"]);
     expect(argvsDefault[1]).toContain("--allow-coverage-gaps");
+    expect(argvsDefault[1]).toContain("--no-retain-trees");
+    expect(argvsDefault[1]).toContain("--queue-reservations");
     expect(argvsDefault[1]).not.toContain("--no-voice");
     const argvsVoice = rVoice.plan(request("/try", withVoice));
     expect(argvsVoice[0]).not.toContain("--no-voice");
@@ -630,6 +634,85 @@ describe("review-units runner preflight flags (GST-4361)", () => {
     expect(sessions).toHaveLength(1);
     expect(sessions[0]!.arm).toBe("candidate");
     expect(readFileSync(join(stepDir, "review-units-claude.log"), "utf8")).toContain("stub-ok");
+  });
+
+  test("cleans <out>/units/*/tree and .scratch after success and failure while keeping unit.json, units.json, cells.ndjson, and propagates cost.refused", async () => {
+    const c = loopConfig();
+    const okDir = scratch();
+    const execOk: Exec = async (argv) => {
+      const out = argv[argv.indexOf("--out") + 1]!;
+      mkdirSync(join(out, "units", "gstack-3596-0be7c3d4", "tree", "node_modules"), { recursive: true });
+      mkdirSync(join(out, "units", ".scratch", "tmp-copy"), { recursive: true });
+      writeFileSync(join(out, "units", "gstack-3596-0be7c3d4", "tree", "node_modules", "big.bin"), "payload");
+      writeFileSync(join(out, "units", "gstack-3596-0be7c3d4", "unit.json"), "{}");
+      writeFileSync(join(out, "units.json"), JSON.stringify({ units: [{ id: "t1", task: "gstack-3596-0be7c3d4" }] }));
+      const rows = [
+        JSON.stringify({ cell: { model: "claude-opus-5-5", arm: "candidate", unit: "t1", pass: 1 }, record: { opened: true, check: null, termination: { kind: "completed" } }, cost: { meter_id: "m1", all: { spent_micros: 100 }, voice: null, refused: 2 } }),
+        JSON.stringify({ cell: { model: "claude-opus-5-5", arm: "best", unit: "t1", pass: 1 }, record: { opened: true, check: null, termination: { kind: "completed" } }, cost: { meter_id: "m2", all: { spent_micros: 100 }, voice: null, refused: 0 } }),
+      ];
+      writeFileSync(join(out, "cells.ndjson"), rows.join("\n") + "\n");
+      return 0;
+    };
+    const sessions = await reviewUnitsRunner(c as never, { root: "/repo", exec: execOk }).run({ ...request(okDir, c), arms: [{ role: "candidate", sha: SHA(1) }, { role: "best", sha: SHA(1) }], tasks: ["t1"], trials: 1 });
+    const outOk = join(okDir, "review-units-claude");
+    expect(existsSync(join(outOk, "units", "gstack-3596-0be7c3d4", "tree"))).toBe(false);
+    expect(existsSync(join(outOk, "units", ".scratch"))).toBe(false);
+    expect(existsSync(join(outOk, "units", "gstack-3596-0be7c3d4", "unit.json"))).toBe(true);
+    expect(existsSync(join(outOk, "units.json"))).toBe(true);
+    expect(existsSync(join(outOk, "cells.ndjson"))).toBe(true);
+    expect(sessions.find((s) => s.arm === "candidate")!.refused).toBe(2);
+    expect(sessions.find((s) => s.arm === "best")!.refused).toBeUndefined();
+
+    const failDir = scratch();
+    const execFail: Exec = async (argv) => {
+      const out = argv[argv.indexOf("--out") + 1]!;
+      mkdirSync(join(out, "units", "gstack-3596-0be7c3d4", "tree"), { recursive: true });
+      mkdirSync(join(out, "units", ".scratch"), { recursive: true });
+      writeFileSync(join(out, "units", "gstack-3596-0be7c3d4", "unit.json"), "{}");
+      return 2;
+    };
+    await expect(reviewUnitsRunner(c as never, { root: "/repo", exec: execFail }).run({ ...request(failDir, c), arms: [{ role: "candidate", sha: SHA(1) }], tasks: ["t1"], trials: 1 })).rejects.toThrow(/exited 2/);
+    const outFail = join(failDir, "review-units-claude");
+    expect(existsSync(join(outFail, "units", "gstack-3596-0be7c3d4", "tree"))).toBe(false);
+    expect(existsSync(join(outFail, "units", ".scratch"))).toBe(false);
+    expect(existsSync(join(outFail, "units", "gstack-3596-0be7c3d4", "unit.json"))).toBe(true);
+
+    const roDir = scratch();
+    const execReadOnly: Exec = async (argv) => {
+      const out = argv[argv.indexOf("--out") + 1]!;
+      const roSub = join(out, "units", "u1", "tree", "locked");
+      mkdirSync(roSub, { recursive: true });
+      writeFileSync(join(roSub, "file.txt"), "data");
+      chmodSync(join(roSub, "file.txt"), 0o444);
+      chmodSync(roSub, 0o555);
+      writeFileSync(join(out, "cells.ndjson"), JSON.stringify({ cell: { model: "claude-opus-5-5", arm: "candidate", unit: "t1", pass: 1 }, record: { opened: true, check: null, termination: { kind: "completed" } } }) + "\n");
+      return 0;
+    };
+    const roSessions = await reviewUnitsRunner(c as never, { root: "/repo", exec: execReadOnly }).run({ ...request(roDir, c), arms: [{ role: "candidate", sha: SHA(1) }], tasks: ["t1"], trials: 1 });
+    expect(roSessions).toHaveLength(1);
+    expect(existsSync(join(roDir, "review-units-claude", "units", "u1", "tree"))).toBe(false);
+
+    const badUnitsOk = scratch();
+    const execBadUnitsOk: Exec = async (argv) => {
+      const out = argv[argv.indexOf("--out") + 1]!;
+      mkdirSync(out, { recursive: true });
+      writeFileSync(join(out, "units"), "not-a-directory");
+      writeFileSync(join(out, "cells.ndjson"), JSON.stringify({ cell: { model: "claude-opus-5-5", arm: "candidate", unit: "t1", pass: 1 }, record: { opened: true, check: null, termination: { kind: "completed" } } }) + "\n");
+      return 0;
+    };
+    const keptSessions = await reviewUnitsRunner(c as never, { root: "/repo", exec: execBadUnitsOk }).run({ ...request(badUnitsOk, c), arms: [{ role: "candidate", sha: SHA(1) }], tasks: ["t1"], trials: 1 });
+    expect(keptSessions).toHaveLength(1);
+    expect(readFileSync(join(badUnitsOk, "review-units-claude.log"), "utf8")).toContain("cleanup warning:");
+
+    const badUnitsCap = scratch();
+    const execBadUnitsCap: Exec = async (argv) => {
+      const out = argv[argv.indexOf("--out") + 1]!;
+      mkdirSync(out, { recursive: true });
+      writeFileSync(join(out, "units"), "not-a-directory");
+      return 10;
+    };
+    await expect(reviewUnitsRunner(c as never, { root: "/repo", exec: execBadUnitsCap }).run({ ...request(badUnitsCap, c), arms: [{ role: "candidate", sha: SHA(1) }], tasks: ["t1"], trials: 1 })).rejects.toBeInstanceOf(RunnerCapStop);
+    expect(readFileSync(join(badUnitsCap, "review-units-claude.log"), "utf8")).toContain("cleanup warning:");
   });
 });
 

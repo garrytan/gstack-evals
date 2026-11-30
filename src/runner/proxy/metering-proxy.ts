@@ -86,6 +86,11 @@
 //   spend plus this call's worst case fits its allowance) answers 429 E_H2H_RESERVATION_BOUND with retry-after, so the
 //   client retries it once a call settles. It is journaled as a refusal line with reservation_bound true and counted in
 //   Meter.reservation_bound, never in allowance_stops. Off by default, every allowance refusal stays as it was.
+// - Slot-level in-flight reservation queue: with ProxyOptions.reservationWaitMs > 0 (mutually exclusive with
+//   reservationBoundRetry; off by default, enabled by review-units), when a call's worst case fits the slot's remaining
+//   settled allowance (and the lease is not capped) but exceeds the slot's allowance only because of other calls still in
+//   flight on the same slot, the proxy queues the request until an in-flight call settles (or reservationWaitMs elapses or
+//   the client aborts). Real allowance exhaustion still returns 402 E_ALLOWANCE immediately without waiting.
 
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { dlopen, FFIType } from "bun:ffi";
@@ -231,6 +236,8 @@ export interface ProxyOptions {
   requestFields?: string[];
   /** Answer an allowance refusal that only in-flight reservations cause with a retryable 429 E_H2H_RESERVATION_BOUND, counted in Meter.reservation_bound and not in allowance_stops. Off by default; the head-to-head turns it on for its stages. */
   reservationBoundRetry?: boolean;
+  /** Wait up to this many ms for in-flight reservations on the same slot to settle when settled spend plus this call's worst case fits the slot's allowance (and the lease is not capped), instead of returning 402 E_ALLOWANCE immediately. Off (0) by default; review-units enables it. Mutually exclusive with reservationBoundRetry. */
+  reservationWaitMs?: number;
   sleep?: (ms: number) => Promise<void>;
   /** The code a slot's allowance refusal carries: E_ALLOWANCE (402, the default) or DR_ALLOWANCE_STOP (403, decision routing). */
   allowanceCode?: "E_ALLOWANCE" | "DR_ALLOWANCE_STOP";
@@ -302,6 +309,7 @@ export interface Meter {
 }
 
 interface Slot {
+  id: string;
   tokenHash: Buffer;
   cell: CellAttempt;
   models: Set<string>;
@@ -316,6 +324,8 @@ interface Slot {
   /** Worst-case micro-dollars and calls reserved and not yet settled. */
   inflightMicros: number;
   inflightCalls: number;
+  /** Waiters blocked on transient in-flight reservations releasing on this slot (when reservationWaitMs > 0). */
+  slotWaiters: Set<() => void>;
   /** OpenRouter answers this slot was sent, by the answer's own id (the Messages body's id or its stream's message_start id, which Claude Code logs), each with the X-Generation-Id header OpenRouter sent with it, or null when it sent none. */
   answers: Map<string, string | null>;
 }
@@ -399,6 +409,9 @@ export function problem(code: ReasonCode, status: number, detail: string, errorT
 
 /** The retry-after a reservation-bound refusal names, in seconds: long enough for a call in flight to settle. */
 export const RESERVATION_RETRY_AFTER_S = 20;
+
+/** Default bounded wait (ms) for transient same-slot in-flight reservations when slot queueing is enabled. */
+export const DEFAULT_RESERVATION_WAIT_MS = 120_000;
 
 /** An error's message with its nested causes, every secret replaced. */
 export function scrubbedCause(error: unknown, secrets: readonly string[]): string {
@@ -557,12 +570,16 @@ export class MeteringProxy {
   private pausedUntil: Record<MeteredProvider, number> = { anthropic: 0, openai: 0, openrouter: 0, typesafe: 0 };
   /** Counted routes (provider and route) a call's real input once ran past, with that call's reservation id: they reserve at the byte bound for the proxy's life. */
   private shortCounts = new Map<string, string>();
+  private stopped = false;
+  private leaseCapped = false;
   private managementHash: Buffer;
 
   constructor(private options: ProxyOptions) {
     if (!isTrialNetworkHost(options.host)) throw new Error(`E_USAGE: metering proxy: refusing to listen on ${options.host}; it binds only to a loopback or private IP on the trial network`);
     if (!(options.retry.attempts >= 1 && Number.isInteger(options.retry.attempts) && options.retry.elapsed_ms > 0)) throw new Error("E_USAGE: metering proxy: the retry budget needs attempts >= 1 and elapsed_ms > 0");
     if (options.managementToken.length < 16) throw new Error("E_USAGE: metering proxy: the management token must be at least 16 characters");
+    if (options.reservationWaitMs !== undefined && (!Number.isSafeInteger(options.reservationWaitMs) || options.reservationWaitMs < 0)) throw new Error("E_USAGE: metering proxy: reservationWaitMs must be a non-negative integer");
+    if (options.reservationWaitMs && options.reservationBoundRetry) throw new Error("E_USAGE: metering proxy: reservationWaitMs and reservationBoundRetry cannot both be set");
     this.managementHash = hash(options.managementToken);
   }
 
@@ -572,6 +589,8 @@ export class MeteringProxy {
 
   /** Takes the journal's lock, then opens the journal and both listeners; a failure after the lock releases everything. */
   start(): void {
+    this.stopped = false;
+    this.leaseCapped = false;
     this.journalLock = lockJournal(this.options.journal);
     try {
       this.journalFd = openSync(this.options.journal, "a+", 0o600);
@@ -589,6 +608,8 @@ export class MeteringProxy {
   }
 
   stop(): void {
+    this.stopped = true;
+    for (const s of this.slots.values()) this.wakeSlot(s);
     this.trial?.stop(true);
     this.management?.stop(true);
     this.trial = this.management = null;
@@ -607,14 +628,42 @@ export class MeteringProxy {
     if (this.options.allowanceCode === "DR_ALLOWANCE_STOP" && request.forbidden_markers?.length && request.canary === undefined) throw new Error("E_USAGE: metering proxy: a decision-routing bind with forbidden_markers must name its canary");
     for (const m of request.forbidden_markers ?? []) this.slotMarkers.add(m);
     const binding = { slot: `s_${randomBytes(9).toString("base64url")}`, token: `gse_${randomBytes(32).toString("base64url")}`, meter_id: `m_${randomBytes(12).toString("hex")}` };
-    this.slots.set(binding.slot, { tokenHash: hash(binding.token), cell: { ...request.cell, meter_id: binding.meter_id }, models: new Set(request.models), markers: [...(request.forbidden_markers ?? [])], deciders: new Set(request.deciders ?? []), canary: request.canary ?? null, allowanceMicros: request.allowance_micros, committedMicros: 0, inflightMicros: 0, inflightCalls: 0, calls: 0, answers: new Map() });
+    this.slots.set(binding.slot, { id: binding.slot, tokenHash: hash(binding.token), cell: { ...request.cell, meter_id: binding.meter_id }, models: new Set(request.models), markers: [...(request.forbidden_markers ?? [])], deciders: new Set(request.deciders ?? []), canary: request.canary ?? null, allowanceMicros: request.allowance_micros, committedMicros: 0, inflightMicros: 0, inflightCalls: 0, slotWaiters: new Set(), calls: 0, answers: new Map() });
     this.meters.set(binding.meter_id, newMeter(binding.meter_id));
     return binding;
   }
 
   /** Closes the slot and revokes its bearer; calls already in flight finish and are metered. */
   unbind(slot: string): void {
+    const existing = this.slots.get(slot);
     this.slots.delete(slot);
+    if (existing) this.wakeSlot(existing);
+  }
+
+  private wakeSlot(slot: Slot): void {
+    if (!slot.slotWaiters.size) return;
+    const list = [...slot.slotWaiters];
+    slot.slotWaiters.clear();
+    for (const wake of list) wake();
+  }
+
+  private waitForSlotChange(slot: Slot, timeoutMs: number, signal: AbortSignal): Promise<void> {
+    if (signal.aborted || timeoutMs <= 0) return Promise.resolve();
+    return new Promise<void>(resolve => {
+      let done = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        slot.slotWaiters.delete(finish);
+        if (timer !== undefined) clearTimeout(timer);
+        signal.removeEventListener("abort", finish);
+        resolve();
+      };
+      slot.slotWaiters.add(finish);
+      timer = setTimeout(finish, timeoutMs);
+      signal.addEventListener("abort", finish, { once: true });
+    });
   }
 
   /** Waits for the meter's in-flight calls (at most timeoutMs), then removes and returns it. */
@@ -893,8 +942,7 @@ export class MeteringProxy {
     const sleep = o.sleep ?? Bun.sleep;
     const started = Date.now();
 
-    for (let attempt = 1; ; attempt++) {
-      ctx.sentAt = undefined;
+    const waitForPause = async (): Promise<Response | null> => {
       for (let sleptUntil = 0; this.pausedUntil[provider] > Math.max(Date.now(), sleptUntil); ) {
         const until = this.pausedUntil[provider];
         const wait = until - Date.now();
@@ -902,16 +950,62 @@ export class MeteringProxy {
         await sleep(wait);
         sleptUntil = until;
       }
-      const short = ctx.counted && this.shortCounts.get(ctx.counted.route);
-      if (ctx.counted && short) {
-        counted = { tokens: price.inputTokens, line: byteFallback(ctx.counted.counter, price.inputTokens, shortRoute(short)) };
-        ctx.counted = undefined;
+      return null;
+    };
+
+    for (let attempt = 1; ; attempt++) {
+      ctx.sentAt = undefined;
+      const paused = await waitForPause();
+      if (paused) return paused;
+      const recomputeMax = () => {
+        const short = ctx.counted && this.shortCounts.get(ctx.counted.route);
+        if (ctx.counted && short) {
+          counted = { tokens: price.inputTokens, line: byteFallback(ctx.counted.counter, price.inputTokens, shortRoute(short)) };
+          ctx.counted = undefined;
+        }
+        return reservationMicros(counted ? { ...price, inputTokens: counted.tokens } : price);
+      };
+      const waitMs = o.reservationWaitMs ?? 0;
+      const waitDeadline = waitMs > 0 ? Date.now() + waitMs : 0;
+      let maxMicros = recomputeMax();
+      let timedOutWaiting = false;
+      const closedSlot = (): Response | null => {
+        if (this.stopped) return problem("E_SLOT_DENIED", 403, `slot ${slot.id} is not open`);
+        if (this.slots.has(slot.id)) return null;
+        this.refusalLine(ctx, "E_SLOT_DENIED", `slot ${slot.id} is not open`);
+        return problem("E_SLOT_DENIED", 403, `slot ${slot.id} is not open`);
+      };
+      while (waitMs > 0 && slot.committedMicros + maxMicros > slot.allowanceMicros) {
+        const settledMicros = slot.committedMicros - slot.inflightMicros;
+        if (this.leaseCapped || slot.inflightCalls <= 0 || settledMicros + maxMicros > slot.allowanceMicros) break;
+        if (req.signal.aborted) return problem("UPSTREAM", 499, "the client aborted while waiting for an in-flight reservation on this slot to settle");
+        const deniedBefore = closedSlot();
+        if (deniedBefore) return deniedBefore;
+        const remaining = waitDeadline - Date.now();
+        if (remaining <= 0) {
+          timedOutWaiting = true;
+          break;
+        }
+        await this.waitForSlotChange(slot, remaining, req.signal);
+        if (req.signal.aborted) return problem("UPSTREAM", 499, "the client aborted while waiting for an in-flight reservation on this slot to settle");
+        const deniedAfter = closedSlot();
+        if (deniedAfter) return deniedAfter;
+        if (this.pausedUntil[provider] > Date.now()) {
+          const pausedAfterWake = await waitForPause();
+          if (pausedAfterWake) return pausedAfterWake;
+          if (req.signal.aborted) return problem("UPSTREAM", 499, "the client aborted while waiting for an in-flight reservation on this slot to settle");
+          const deniedAfterPause = closedSlot();
+          if (deniedAfterPause) return deniedAfterPause;
+        }
+        maxMicros = recomputeMax();
       }
-      const maxMicros = reservationMicros(counted ? { ...price, inputTokens: counted.tokens } : price);
       if (slot.committedMicros + maxMicros > slot.allowanceMicros) {
         if (o.reservationBoundRetry && slot.committedMicros - slot.inflightMicros + maxMicros <= slot.allowanceMicros) {
           meter.reservation_bound = (meter.reservation_bound ?? 0) + 1;
           return this.refuse(ctx, "E_H2H_RESERVATION_BOUND", 429, `only calls still in flight fill the slot's allowance of ${usd(slot.allowanceMicros)}: this call's worst case of ${usd(maxMicros)} fits beside the ${usd(slot.committedMicros - slot.inflightMicros)} settled, not beside the ${usd(slot.inflightMicros)} still reserved by ${slot.inflightCalls} call(s) in flight; retry once one settles`, { reservation_bound: true, inflight_micros: slot.inflightMicros, inflight_calls: slot.inflightCalls, max_micros: maxMicros }, { "retry-after": String(RESERVATION_RETRY_AFTER_S), "x-should-retry": "true" });
+        }
+        if (timedOutWaiting && !this.leaseCapped && slot.inflightCalls > 0 && slot.committedMicros - slot.inflightMicros + maxMicros <= slot.allowanceMicros) {
+          return this.refuse(ctx, "UPSTREAM", 504, `waited ${waitMs} ms for ${slot.inflightCalls} in-flight call(s) holding ${usd(slot.inflightMicros)} on this slot to settle, so this call could not reserve ${usd(maxMicros)} inside the slot's allowance of ${usd(slot.allowanceMicros)}`, { reservation_wait_timeout: true, inflight_micros: slot.inflightMicros, inflight_calls: slot.inflightCalls, max_micros: maxMicros });
         }
         const stop = o.allowanceCode === "DR_ALLOWANCE_STOP";
         meter.allowance_stops++;
@@ -932,12 +1026,19 @@ export class MeteringProxy {
         slot.committedMicros -= maxMicros;
         slot.inflightMicros -= maxMicros;
         slot.inflightCalls--;
+        this.wakeSlot(slot);
         return this.refuse(ctx, "E_LEDGER_UNAVAILABLE", 503, `the ledger did not answer reservation ${idempotencyKey}, so nothing was sent; if the ledger recorded it, reconcileJournal releases it at $0: ${scrubbedCause(e, ctx.secrets)}`);
       }
       if (!held.ok) {
         slot.committedMicros -= maxMicros;
         slot.inflightMicros -= maxMicros;
         slot.inflightCalls--;
+        if (held.code === "CAP_STOP") {
+          this.leaseCapped = true;
+          for (const s of this.slots.values()) this.wakeSlot(s);
+        } else {
+          this.wakeSlot(slot);
+        }
         return this.refuse(ctx, held.code, 402, held.message, { idempotency_key: idempotencyKey });
       }
       const rid = held.reservation.reservation_id;
@@ -1009,6 +1110,7 @@ export class MeteringProxy {
       } catch (e) {
         const reason = `the response body was lost after ${provider} answered ${res.status}, so the call keeps its charge and is not resent: ${scrubbedCause(e, ctx.secrets)}`;
         meter.upstream.failed++;
+        if (res.status === 429) this.pausedUntil[provider] = Math.max(this.pausedUntil[provider], Date.now() + retryDelayMs(res, attempt));
         await this.settle(ctx, rid, maxMicros, { kind: "unknown" }, res.status, reason);
         return problem("UPSTREAM", 502, reason);
       }
@@ -1018,6 +1120,7 @@ export class MeteringProxy {
       } catch {}
       const cost = usageCost(price, reported);
       const retryable = res.status === 429 || res.status >= 500;
+      const delay = retryable ? retryDelayMs(res, attempt) : 0;
       let outcome: CallOutcome;
       const freeFiveXx = res.status >= 500 && !cost && o.allowanceCode === "DR_ALLOWANCE_STOP";
       if (cost) outcome = { kind: "spent", spent_micros: cost.micros, usage: cost.usage };
@@ -1025,11 +1128,10 @@ export class MeteringProxy {
       else if (res.status >= 500) outcome = { kind: "spent", spent_micros: freeFiveXx ? 0 : maxMicros, usage: NO_TOKENS };
       else outcome = { kind: "unknown" };
       const reason = freeFiveXx ? NO_USAGE_5XX_REASON : res.status >= 500 && !cost ? "a 5xx without usage is charged at its reservation" : undefined;
+      if (res.status === 429) this.pausedUntil[provider] = Math.max(this.pausedUntil[provider], Date.now() + delay);
       await this.settle(ctx, rid, maxMicros, outcome, res.status, reason, res.ok ? undefined : upstreamBody(text, body, ctx.secrets), freeFiveXx ? { no_usage_5xx: true, shadow_micros: maxMicros } : undefined, openRouterBilledMicros(reported), answered(text, false));
       if (res.status === 401 || res.status === 403) return problem("E_KEY_REJECTED", 502, `${provider} answered ${res.status} to the proxy's key`);
       if (!retryable) return new Response(text, { status: res.status, headers: strip(res) });
-      const delay = retryDelayMs(res, attempt);
-      if (res.status === 429) this.pausedUntil[provider] = Math.max(this.pausedUntil[provider], Date.now() + delay);
       if (attempt >= o.retry.attempts || Date.now() - started + delay > o.retry.elapsed_ms) {
         return problem("UPSTREAM", 502, `${provider} answered ${res.status} on attempt ${attempt}, and the retry budget (${o.retry.attempts} attempts, ${o.retry.elapsed_ms} ms) is spent`);
       }
@@ -1099,9 +1201,6 @@ export class MeteringProxy {
       journaled = false;
       console.error(`E_INTERNAL: metering proxy: the outcome of reservation ${rid} was not journaled: ${scrubbedCause(e, ctx.secrets)}`);
     }
-    ctx.slot.committedMicros += micros - maxMicros;
-    ctx.slot.inflightMicros -= maxMicros;
-    ctx.slot.inflightCalls--;
     const prompt = outcome.kind === "spent" ? outcome.usage.input + outcome.usage.cache_read + outcome.usage.cache_write : 0;
     const counted = ctx.counted;
     if (counted && prompt > counted.tokens) {
@@ -1125,8 +1224,13 @@ export class MeteringProxy {
     let reply: LedgerReply | null = null;
     try {
       reply = await this.options.ledger.settle(rid, outcome);
-    } catch {}
-    if (!journaled || !reply?.ok) meter.unsettled++;
+    } catch {} finally {
+      ctx.slot.committedMicros += micros - maxMicros;
+      ctx.slot.inflightMicros -= maxMicros;
+      ctx.slot.inflightCalls--;
+      if (!journaled || !reply?.ok) meter.unsettled++;
+      this.wakeSlot(ctx.slot);
+    }
   }
 }
 
