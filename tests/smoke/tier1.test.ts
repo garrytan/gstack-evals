@@ -205,6 +205,26 @@ describe("tier 1 command", () => {
     }
   });
 
+  test("planTier1 and admitTier1 admit a baseline_seeding per-arm loop at $5.50 allowance", () => {
+    const tasks = Array.from({ length: 14 }, (_, i) => "t" + (i + 1));
+    const c = loopConfig({
+      runner: { ...loopConfig().runner, units: tasks } as LoopConfig["runner"],
+      dev_slice: { tasks, task_digests: tasks.map((_, i) => (100 + i).toString(16).padStart(64, "0")) },
+      session_allowance_usd: 5.5,
+      smoke_session_usd: 3.5,
+      baseline_seeding: "per-arm",
+      decision: { min_effect: 0.25, sd_conservative: 0.3, keep: "per-model" },
+    });
+    const planned = planTier1(c);
+    expect(planned.ok).toBe(true);
+    if (!planned.ok) return;
+    expect(planned.plan.worst_micros).toBe(11_000_000);
+    expect(planned.plan.expected_micros).toBe(7_000_000);
+    expect(planned.plan.try_worst_micros).toBe(82_500_000);
+    expect(admitTier1(planned.plan, { cap_micros: 200_000_000, left_micros: 198_450_000, run_id: c.loop_id })).toEqual({ ok: true });
+    expect(admitTier1(planned.plan, { cap_micros: 200_000_000, left_micros: 82_499_999, run_id: c.loop_id })).toMatchObject({ ok: false, code: "E_SMOKE_CAP" });
+  });
+
   test("tier flags are checked: tier 1 needs an open loop, and tier 0 flags are refused", async () => {
     const err: string[] = [];
     const io = { out: () => {}, err: (x: string) => err.push(x) };

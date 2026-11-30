@@ -7,7 +7,9 @@
 // override row with the owner's words. Each try runs a real-model smoke (one unit per arm and model) on its own lease
 // before the grid, and a failed smoke, or a smoke where the candidate shows no exposure, spends nothing else. The best
 // and no-gstack arms come from the arm cache when their session key matches (F12), and an arm is cached only after its
-// try's outputs are archived. Every lease is admitted and settled through src/runner/spend.ts, and a cap stop anywhere,
+// try's outputs are archived. Under baseline_seeding "per-arm", an uncached multi-arm try runs each uncached grid arm
+// (none, best, candidate) sequentially in its own step directory and settled lease <= per_try_cap_usd. Every lease is
+// admitted and settled through src/runner/spend.ts, and a cap stop anywhere,
 // the harness's own included, exits 10. Every command that writes the log holds the loop's lock (log.ts), and a try
 // stops at its try_hours deadline. A result needs exactly one scored session per dev-slice cell.
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -106,7 +108,7 @@ export function openLoop(configPath: string, root: string, deps: LoopDeps): numb
     writeFileSync(paths.config, JSON.stringify(config, null, 2) + "\n");
     appendLog(paths.log, paths.archive, "open", { loop_id: config.loop_id, skill: config.skill, models: config.models.map((m) => m.id), arms: config.arms, item: config.ledger.item, approval: config.approval, frozen }, deps.now?.());
     deps.out("opened loop " + config.loop_id + " at " + dir);
-    deps.out("frozen: decision effect " + frozen.min_effect + ", per-try MDD " + frozen.mdd.toFixed(3) + " at SD " + frozen.sd_conservative + ", keep " + frozen.keep + ", try worst case " + usd(frozen.try_worst_micros) + " (smoke " + usd(frozen.smoke_micros) + ")");
+    deps.out("frozen: decision effect " + frozen.min_effect + ", per-try MDD " + frozen.mdd.toFixed(3) + " at SD " + frozen.sd_conservative + ", keep " + frozen.keep + ", try worst case " + usd(frozen.try_worst_micros) + " (smoke " + usd(frozen.smoke_micros) + (frozen.baseline_seeding === "per-arm" ? "; baseline seeding per-arm" : "") + ")");
     deps.out("next: try 0, the current best (" + config.skill.base_sha + ") against itself");
     return 0;
   });
@@ -225,10 +227,13 @@ async function runTryLocked(dir: string, a: TryArgs, deps: LoopDeps): Promise<nu
   const seq = s.rows.length + 1;
   const tryDir = join(paths.tries, seq + "-try" + s.next.n);
   const armsOf = (g: (typeof hosts)[number]) => [...new Set(g.models.flatMap(toRun))];
-  const steps = [
-    ...hosts.map((g) => ({ label: "smoke-" + g.host, models: g.models, arms: armsOf(g).filter((r) => r !== "none"), tasks: c.dev_slice.tasks.slice(0, 1), trials: 1 })),
-    ...hosts.map((g) => ({ label: "grid-" + g.host, models: g.models, arms: armsOf(g), tasks: c.dev_slice.tasks, trials: c.trials_per_task })),
-  ].filter((st) => st.arms.length);
+  const seedOrder: readonly ArmRole[] = ["none", "best", "candidate"];
+  const splitGrid = c.baseline_seeding === "per-arm" && hosts.some((g) => armsOf(g).length > 1);
+  const smokeSteps = hosts.map((g) => ({ label: "smoke-" + g.host, models: g.models, arms: armsOf(g).filter((r) => r !== "none"), tasks: c.dev_slice.tasks.slice(0, 1), trials: 1 })).filter((st) => st.arms.length);
+  const gridSteps = splitGrid
+    ? seedOrder.flatMap((role) => hosts.filter((g) => armsOf(g).includes(role)).map((g) => ({ label: "grid-" + g.host + "-" + role, models: g.models, arms: [role], tasks: c.dev_slice.tasks, trials: c.trials_per_task })))
+    : hosts.map((g) => ({ label: "grid-" + g.host, models: g.models, arms: armsOf(g), tasks: c.dev_slice.tasks, trials: c.trials_per_task })).filter((st) => st.arms.length);
+  const steps = [...smokeSteps, ...gridSteps];
   for (const k of hosts.flatMap((g) => g.models.flatMap((m) => armsOf(g).map((r) => r + "|" + m.id)))) cached.delete(k);
   const missingCached: string[] = [];
   for (const [k, list] of cached) {
@@ -237,12 +242,27 @@ async function runTryLocked(dir: string, a: TryArgs, deps: LoopDeps): Promise<nu
   }
   if (missingCached.length) return fail(deps, "E_TRY_PIN", "cached arm outputs are missing on disk, so grading would fail after spending: " + missingCached.join("; ") + "; restore the loop's tries/ directory or remove the stale file under " + paths.cache + " before retrying");
   const worstOf = (st: (typeof steps)[number]) => st.arms.length * st.models.length * st.tasks.length * st.trials * allowance + (runner.overhead_micros ?? 0);
+  const tryCapMicros = Math.round(c.per_try_cap_usd * 1_000_000);
   const worst = steps.reduce((t, st) => t + worstOf(st), 0);
-  if (worst > Math.round(c.per_try_cap_usd * 1_000_000)) return fail(deps, "E_LOOP_TRY_CAP", "this try's worst case " + usd(worst) + " passes the " + usd(Math.round(c.per_try_cap_usd * 1_000_000)) + " try cap");
+  if (splitGrid) {
+    const smokeWorst = smokeSteps.reduce((t, st) => t + worstOf(st), 0);
+    if (smokeWorst > tryCapMicros) return fail(deps, "E_LOOP_TRY_CAP", "this try's smoke worst case " + usd(smokeWorst) + " passes the " + usd(tryCapMicros) + " try cap");
+    for (const role of seedOrder) {
+      const armWorst = gridSteps.filter((st) => st.arms[0] === role).reduce((t, st) => t + worstOf(st), 0);
+      if (armWorst > tryCapMicros) return fail(deps, "E_LOOP_TRY_CAP", "this try's " + role + " grid worst case " + usd(armWorst) + " passes the " + usd(tryCapMicros) + " try cap");
+    }
+  } else if (worst > tryCapMicros) {
+    return fail(deps, "E_LOOP_TRY_CAP", "this try's worst case " + usd(worst) + " passes the " + usd(tryCapMicros) + " try cap");
+  }
 
   if (a.dry_run) {
     deps.out("try " + s.next.n + (s.next.aa ? " (A/A: the current best against itself)" : "") + " on loop " + c.loop_id + ", candidate " + a.skill_sha + ", best " + s.best);
-    deps.out("plan sha256 " + plan.sha256 + "; stop rule " + JSON.stringify(plan.stop_rule) + "; worst case " + usd(worst) + " of the " + usd(Math.round(c.per_try_cap_usd * 1_000_000)) + " try cap");
+    if (splitGrid) {
+      const stepCap = Math.max(...steps.map(worstOf));
+      deps.out("plan sha256 " + plan.sha256 + "; stop rule " + JSON.stringify(plan.stop_rule) + "; per-arm baseline seeding, largest lease " + usd(stepCap) + " of the " + usd(tryCapMicros) + " try cap (sum across " + steps.length + " steps " + usd(worst) + ")");
+    } else {
+      deps.out("plan sha256 " + plan.sha256 + "; stop rule " + JSON.stringify(plan.stop_rule) + "; worst case " + usd(worst) + " of the " + usd(tryCapMicros) + " try cap");
+    }
     for (const [k] of cached) deps.out("cached: " + k.replace("|", " on "));
     for (const st of steps) {
       const fake: SpendLease = { lease_id: "<lease>", item: c.ledger.item, run_id: c.loop_id, reserved_micros: worstOf(st), expires_at: "", route: runner.route(join(tryDir, st.label)) };

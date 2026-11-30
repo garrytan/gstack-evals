@@ -98,6 +98,8 @@ export interface LoopConfig {
   smoke_session_usd: number;
   /** Hours one try takes end to end, the arms' sessions on the runner host included. */
   try_hours: number;
+  /** How an uncached multi-arm try runs its grid: "combined" (default, every uncached arm in one lease under per_try_cap_usd) or "per-arm" (smoke plus each uncached arm in its own <= per_try_cap_usd lease, while steady-state single-arm tries fit <= per_try_cap_usd). */
+  baseline_seeding?: "combined" | "per-arm";
   ledger: { item: string };
   decision: { min_effect: number; sd_conservative: number; keep: "per-model" | "joint" };
   approval: Quote;
@@ -117,6 +119,7 @@ export interface Frozen {
   /** The smoke's expected cost at the measured cost of one session. */
   smoke_expected_micros: number;
   try_worst_micros: number;
+  baseline_seeding?: "per-arm";
   keep: "per-model" | "joint";
 }
 
@@ -213,16 +216,31 @@ export function checkLoop(c: LoopConfig): { problems: LoopProblem[]; frozen: Fro
   if (!c.approval?.words || !c.approval.by || !c.approval.source) bad("E_LOOP_CONFIG", "approval needs the owner's words, who said them and where");
   const d = c.decision;
   if (!d || !positive(d.min_effect) || !positive(d.sd_conservative) || (d.keep !== "per-model" && d.keep !== "joint")) bad("E_LOOP_CONFIG", "decision needs min_effect and sd_conservative above 0 and keep per-model or joint, frozen at open");
+  if (c.baseline_seeding !== undefined && c.baseline_seeding !== "combined" && c.baseline_seeding !== "per-arm") bad("E_LOOP_CONFIG", "baseline_seeding must be \"combined\" or \"per-arm\", not " + JSON.stringify(c.baseline_seeding));
   if (!positive(c.per_try_cap_usd) || c.per_try_cap_usd > MAX_TRY_USD) bad("E_LOOP_TRY_CAP", "per_try_cap_usd must be above $0 and at most $" + MAX_TRY_USD + " (R112), not " + c.per_try_cap_usd);
   if (!positive(c.try_hours) || c.try_hours > MAX_TRY_HOURS) bad("E_LOOP_TRY_CAP", "try_hours must be above 0 and at most " + MAX_TRY_HOURS + " (a quick look takes at most one day), not " + c.try_hours);
   if (problems.length) return { problems, frozen: null };
 
   const n = trySessions(c);
-  const smoke = n.smoke * micros(c.session_allowance_usd);
-  const vm = c.runner.kind === "l1" ? 2 * new Set(c.models.map((m) => m.host)).size * l1VmMicros(c.runner, c.try_hours) : 0;
-  const worst = smoke + n.grid * micros(c.session_allowance_usd) + vm;
+  const allow = micros(c.session_allowance_usd);
+  const smoke = n.smoke * allow;
+  const stepVm = c.runner.kind === "l1" ? new Set(c.models.map((m) => m.host)).size * l1VmMicros(c.runner, c.try_hours) : 0;
+  const vm = 2 * stepVm;
+  const cap = micros(c.per_try_cap_usd);
   if (c.smoke_session_usd > c.session_allowance_usd) bad("E_LOOP_TRY_CAP", "a session measured at $" + c.smoke_session_usd + " does not fit the $" + c.session_allowance_usd + " session allowance; raise the allowance or trim the task");
-  if (worst > micros(c.per_try_cap_usd)) bad("E_LOOP_TRY_CAP", "one try's worst case is $" + (worst / 1e6).toFixed(2) + " (" + n.smoke + " smoke and " + n.grid + " grid sessions, each at the $" + c.session_allowance_usd + " allowance" + (vm ? ", and $" + (vm / 1e6).toFixed(2) + " of VM hours" : "") + "), above the $" + c.per_try_cap_usd + " try cap; trim tasks, trials or models");
+  let worst: number;
+  if (c.baseline_seeding === "per-arm") {
+    const steadySmoke = c.models.length * allow + stepVm;
+    const armGrid = c.models.length * c.dev_slice.tasks.length * c.trials_per_task * allow + stepVm;
+    const steadyWorst = steadySmoke + armGrid;
+    const smokeStep = smoke + stepVm;
+    worst = Math.max(steadyWorst, smokeStep);
+    if (steadyWorst > cap) bad("E_LOOP_TRY_CAP", "a steady-state try's worst case is $" + (steadyWorst / 1e6).toFixed(2) + " (" + c.models.length + " smoke and " + (c.models.length * c.dev_slice.tasks.length * c.trials_per_task) + " grid sessions, each at the $" + c.session_allowance_usd + " allowance" + (vm ? ", and $" + (vm / 1e6).toFixed(2) + " of VM hours" : "") + "), above the $" + c.per_try_cap_usd + " try cap; trim tasks, trials, models or allowance");
+    else if (smokeStep > cap) bad("E_LOOP_TRY_CAP", "the uncached smoke step's worst case is $" + (smokeStep / 1e6).toFixed(2) + " (" + n.smoke + " smoke sessions at the $" + c.session_allowance_usd + " allowance" + (stepVm ? ", and $" + (stepVm / 1e6).toFixed(2) + " of VM hours" : "") + "), above the $" + c.per_try_cap_usd + " try cap");
+  } else {
+    worst = smoke + n.grid * allow + vm;
+    if (worst > cap) bad("E_LOOP_TRY_CAP", "one try's worst case is $" + (worst / 1e6).toFixed(2) + " (" + n.smoke + " smoke and " + n.grid + " grid sessions, each at the $" + c.session_allowance_usd + " allowance" + (vm ? ", and $" + (vm / 1e6).toFixed(2) + " of VM hours" : "") + "), above the $" + c.per_try_cap_usd + " try cap; trim tasks, trials or models");
+  }
   const mdd = minimumDetectable(dev.tasks.length, d.sd_conservative, DEFAULT_DESIGN);
   if (mdd > d.min_effect) bad("E_LOOP_MDD", "one try on " + dev.tasks.length + " tasks at SD " + d.sd_conservative + " detects " + mdd.toFixed(3) + " at best, more than the " + d.min_effect + " effect that would change the decision; add dev tasks or trials, or this loop can only chase noise");
   const frozen: Frozen = {
@@ -236,6 +254,7 @@ export function checkLoop(c: LoopConfig): { problems: LoopProblem[]; frozen: Fro
     smoke_micros: smoke,
     smoke_expected_micros: n.smoke * micros(c.smoke_session_usd),
     try_worst_micros: worst,
+    ...(c.baseline_seeding === "per-arm" ? { baseline_seeding: "per-arm" as const } : {}),
     keep: d.keep,
   };
   return { problems, frozen: problems.length ? null : frozen };

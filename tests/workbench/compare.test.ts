@@ -723,5 +723,83 @@ describe("final hardening before try 0 (GST-4300)", () => {
     expect(await runTry(s.loop, { skill_sha: GOOD, plan: PLAN }, s.deps)).toBe(0);
     expect(s.rows().at(-1)).toMatchObject({ try: 1, outcome: "keep", models: [{ best_reused: false, none_reused: true, outcome: "keep" }] });
   });
+
+  test("baseline_seeding per-arm runs smoke then none, best, candidate in distinct leases on try 0 and caches none and best so try 1 runs candidate alone", async () => {
+    const tasks = Array.from({ length: 14 }, (_, i) => "t" + (i + 1));
+    const leasesSeen: { label: string; reserved: number; arms: string[] }[] = [];
+    const fake: Fake = {
+      calls: [],
+      labels: [],
+      cost: 200_000,
+      onRun: (req) => leasesSeen.push({ label: basename(req.dir), reserved: req.lease.reserved_micros, arms: req.arms.map((a) => a.role) }),
+    };
+    const s = await opened({
+      cap: 198.45,
+      config: {
+        runner: { ...loopConfig().runner, units: tasks } as LoopConfig["runner"],
+        dev_slice: { tasks, task_digests: tasks.map((_, i) => hex(100 + i, 64)) },
+        session_allowance_usd: 5.5,
+        smoke_session_usd: 3.5,
+        baseline_seeding: "per-arm",
+        decision: { min_effect: 0.25, sd_conservative: 0.3, keep: "per-model" },
+      },
+      fake,
+    });
+    expect(s.out.join("\n")).toContain("try worst case $82.50 (smoke $11.00; baseline seeding per-arm)");
+
+    expect(await runTry(s.loop, { skill_sha: BASE, plan: "how noisy is one try|sets the noise floor|keep if delta > noise", dry_run: true }, s.deps)).toBe(0);
+    expect(s.out.join("\n")).toContain("per-arm baseline seeding, largest lease $77.00 of the $100.00 try cap");
+    expect(s.out.join("\n")).toContain("grid-claude-none: $77.00 lease");
+    expect(s.out.join("\n")).toContain("grid-claude-best: $77.00 lease");
+    expect(s.out.join("\n")).toContain("grid-claude-candidate: $77.00 lease");
+    expect(leasesSeen).toEqual([]);
+
+    expect(await runTry(s.loop, { skill_sha: BASE, plan: "how noisy is one try|sets the noise floor|keep if delta > noise" }, s.deps)).toBe(0);
+    expect(leasesSeen).toEqual([
+      { label: "smoke-claude", reserved: 11_000_000, arms: ["candidate", "best"] },
+      { label: "grid-claude-none", reserved: 77_000_000, arms: ["none"] },
+      { label: "grid-claude-best", reserved: 77_000_000, arms: ["best"] },
+      { label: "grid-claude-candidate", reserved: 77_000_000, arms: ["candidate"] },
+    ]);
+    const try0 = s.rows().at(-1)!;
+    expect(try0).toMatchObject({ kind: "result", try: 0, outcome: "noise_floor", paid_micros: 44 * 200_000 });
+    expect((try0.leases as { label: string }[]).map((l) => l.label)).toEqual(["smoke-claude", "grid-claude-none", "grid-claude-best", "grid-claude-candidate"]);
+
+    leasesSeen.length = 0;
+    s.fake.calls.length = 0;
+    s.fake.labels!.length = 0;
+    expect(await runTry(s.loop, { skill_sha: GOOD, plan: PLAN }, s.deps)).toBe(0);
+    expect(leasesSeen).toEqual([
+      { label: "smoke-claude", reserved: 5_500_000, arms: ["candidate"] },
+      { label: "grid-claude", reserved: 77_000_000, arms: ["candidate"] },
+    ]);
+    expect(s.rows().at(-1)).toMatchObject({
+      kind: "result",
+      try: 1,
+      outcome: "keep",
+      best_after: GOOD,
+      paid_micros: 15 * 200_000,
+      models: [{ best_reused: true, none_reused: true, outcome: "keep" }],
+    });
+  });
+
+  test("baseline_seeding per-arm stops before any grid arm runs on smoke failure and splits multi-host tries cleanly", async () => {
+    const failedSmoke = await opened({ config: { session_allowance_usd: 5.5, smoke_session_usd: 3.5, baseline_seeding: "per-arm" }, fake: { calls: [], labels: [], failSmoke: true } });
+    expect(await runTry(failedSmoke.loop, { skill_sha: BASE, plan: "how noisy is one try|sets the noise floor|keep if delta > noise" }, failedSmoke.deps)).toBe(2);
+    expect(failedSmoke.fake.labels).toEqual(["smoke-claude"]);
+    expect(failedSmoke.rows().at(-1)).toMatchObject({ kind: "incomplete", stage: "smoke-claude", code: "E_TRY_SMOKE", grid_ran: false });
+
+    const models = [{ id: "claude-opus-5-5", host: "claude" as const }, { id: "gpt-6.2-sol", host: "codex" as const }];
+    const multi = await opened({
+      config: { models, session_allowance_usd: 3, smoke_session_usd: 1.5, baseline_seeding: "per-arm", runner: { ...loopConfig().runner, codex_arms: "/codex-arms.json" } as LoopConfig["runner"] },
+      fake: { calls: [], labels: [] },
+    });
+    expect(await runTry(multi.loop, { skill_sha: BASE, plan: "how noisy is one try|sets the noise floor|keep if delta > noise" }, multi.deps)).toBe(0);
+    expect(multi.fake.labels).toEqual(["smoke-claude", "smoke-codex", "grid-claude-none", "grid-codex-none", "grid-claude-best", "grid-codex-best", "grid-claude-candidate", "grid-codex-candidate"]);
+    multi.fake.labels!.length = 0;
+    expect(await runTry(multi.loop, { skill_sha: GOOD, plan: PLAN }, multi.deps)).toBe(0);
+    expect(multi.fake.labels).toEqual(["smoke-claude", "smoke-codex", "grid-claude", "grid-codex"]);
+    expect(multi.rows().at(-1)).toMatchObject({ kind: "result", try: 1, models: [{ best_reused: true, none_reused: true }, { best_reused: true, none_reused: true }] });
+  });
 });
 
