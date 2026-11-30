@@ -40,7 +40,7 @@ export interface ArmSession {
   transcript: string | null;
   /** Proxy refusals recorded on this session's meter (e.g. a subagent 402 E_ALLOWANCE), when non-zero. */
   refused?: number;
-  /** A review unit's coverage gap, when its pass's output was malformed or incomplete: the kind and the parser's reason. */
+  /** A review unit's coverage gap, when its pass's output was malformed or incomplete: the kind alone, since the parser's reason can quote model output. */
   gap?: string;
   /** Raw outputs to archive. */
   files: string[];
@@ -391,8 +391,8 @@ export function reviewUnitsRunner(c: LoopConfig & { runner: ReviewUnitsRunnerCon
           const transcript = task === undefined ? null : join(sessionDir(out, e.cell.model, e.cell.arm, task, e.cell.pass), "host", "transcript.ndjson");
           const kept = transcript !== null && existsSync(transcript) ? transcript : null;
           const refused = e.cost?.refused ?? 0;
-          const parse = e.parse as { kind?: string; reason?: string } | undefined;
-          const gap = parse?.kind === "malformed" || parse?.kind === "incomplete" ? parse.kind + (parse.reason ? ": " + parse.reason.replace(/\s+/g, " ").slice(0, 200) : "") : null;
+          const kind = (e.parse as { kind?: string } | undefined)?.kind;
+          const gap = kind === "malformed" || kind === "incomplete" ? kind : null;
           sessions.push({ model: e.cell.model, arm: role, task: e.cell.unit, trial: e.cell.pass, value: failure === null || failure === "arm_failure" ? (e.record.check === null ? null : e.record.check ? 1 : 0) : null, failure, opened: e.record.opened, procedure: null, transcript: kept, ...(refused > 0 ? { refused } : {}), ...(gap ? { gap } : {}), files: [join(out, "cells.ndjson"), ...(existsSync(unitsFile) ? [unitsFile] : []), ...(kept ? [kept] : [])] });
         }
       }
@@ -448,7 +448,7 @@ export function smokeCellProblems(sessions: readonly ArmSession[], models: reado
       if (own.length > 1) return [role + " on " + m.id + " ran " + own.length + " sessions for one cell"];
       if (own[0]!.failure !== null) return [role + " on " + m.id + ": " + own[0]!.failure];
       if ((own[0]!.refused ?? 0) > 0) return [role + " on " + m.id + ": proxy refused " + own[0]!.refused + " request(s)"];
-      if (own[0]!.gap) return [role + " on " + m.id + ": coverage gap (" + own[0]!.gap + ")"];
+      if (own[0]!.gap) return [role + " on " + m.id + ": coverage gap (" + own[0]!.gap + " output; see the run's cells.ndjson)"];
       return [];
     })),
     ...sessions.filter((s) => !planned.has(cell(s))).map((s) => cell(s) + " is a session the smoke did not plan"),

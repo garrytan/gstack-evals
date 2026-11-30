@@ -15,11 +15,12 @@
 // (the none arm asking for a skill it does not hold) is not an open.
 //
 // Claude Code also opens a skill with no call at all. A prompt that starts with /<name> names a slash command, and when
-// the session's init message lists that exact command (slash_commands), the CLI expands it into the skill's SKILL.md
-// before the model's first turn, as a Skill call would. So the driver's own prompt opening with the skill's name (bare,
-// or under one of the arm's namespaces) and the main session's init listing it opens SKILL.md. The prompt is the one the
-// driver sent, never text from a tool result or the model, and a none arm lists no such command: its init holds no
-// installed skill, and CLAUDE_CODE_DISABLE_BUNDLED_SKILLS=1 keeps the bundled ones out.
+// the session's init message lists that exact name as both a slash command and a skill, the CLI expands it into the
+// skill's SKILL.md before the model's first turn, as a Skill call would. So the driver's own prompt opening with the
+// skill's name (bare, or under one of the arm's namespaces) opens SKILL.md when the main session's first init lists it in
+// both slash_commands and skills and the main agent then replied, so the prompt reached the model. A built-in or legacy
+// command of the same name is not a skill, the prompt is the one the driver sent, never text from a tool result or the
+// model, and the none arm has no skill to open.
 //
 // Calibration adds a proof that needs no command parsing. The arm's calibration copy ends with a sentinel only that copy
 // holds, so a call whose output quotes it read that copy's SKILL.md, however the command reached the file (a loop
@@ -78,7 +79,7 @@ const short = (input: unknown): Record<string, string> => {
 };
 
 type Block = { type?: string; text?: string; id?: string; name?: string; input?: unknown; tool_use_id?: string; is_error?: boolean; content?: unknown };
-type Message = { type?: string; subtype?: string; slash_commands?: unknown; parent_tool_use_id?: string | null; error?: string; is_api_error_message?: boolean; message?: { content?: unknown } };
+type Message = { type?: string; subtype?: string; slash_commands?: unknown; skills?: unknown[]; parent_tool_use_id?: string | null; error?: string; is_api_error_message?: boolean; message?: { content?: unknown } };
 
 const blocks = (m: Message): Block[] => (Array.isArray(m.message?.content) ? (m.message!.content as Block[]) : []);
 
@@ -87,8 +88,8 @@ export interface HostTranscript {
   calls: Call[];
   /** Each call's output text by call id, for skillUse's sentinel proof; never written to calls.json. */
   outputs: Map<string, string>;
-  /** Claude Code only: the slash commands the main session's first init message lists, for skillUse's native expansion. */
-  commands?: string[];
+  /** Claude Code only, for skillUse's native expansion: the names the main session's first init lists as both a slash command and a skill, kept only once the main agent replied without an API error; else empty. */
+  expandable?: string[];
 }
 
 /** Turns and calls from Claude Code's stream-json messages (the Agent SDK's SDKMessage objects), in arrival order. */
@@ -97,13 +98,18 @@ export function parseClaudeCode(messages: readonly unknown[]): HostTranscript {
   const calls: Call[] = [];
   const outputs = new Map<string, string>();
   const byId = new Map<string, Call>();
-  let commands: string[] | undefined;
+  let listed: string[] | undefined;
+  let replied = false;
   for (const raw of messages) {
     const m = raw as Message;
     const sub = !!m.parent_tool_use_id;
-    if (m.type === "system" && m.subtype === "init" && !sub && commands === undefined) commands = Array.isArray(m.slash_commands) ? m.slash_commands.filter((x): x is string => typeof x === "string") : [];
+    if (m.type === "system" && m.subtype === "init" && !sub && listed === undefined) {
+      const skills = Array.isArray(m.skills) ? m.skills : [];
+      listed = Array.isArray(m.slash_commands) ? m.slash_commands.filter((x): x is string => typeof x === "string" && skills.includes(x)) : [];
+    }
     if (m.type === "assistant") {
       if (m.error || m.is_api_error_message) continue;
+      if (!sub && listed !== undefined) replied = true;
       for (const b of blocks(m)) {
         if (b.type === "text" && !sub && b.text?.trim()) turns.push(b.text);
         if (b.type !== "tool_use" || !b.id || !b.name) continue;
@@ -124,7 +130,7 @@ export function parseClaudeCode(messages: readonly unknown[]): HostTranscript {
       }
     }
   }
-  return { turns, calls, outputs, commands: commands ?? [] };
+  return { turns, calls, outputs, expandable: replied ? (listed ?? []) : [] };
 }
 
 type CodexEvent = { type?: string; item?: { id?: string; type?: string; text?: string; command?: string; aggregated_output?: string; exit_code?: number | null; status?: string; changes?: { path?: string }[]; server?: string; tool?: string; error?: unknown; query?: string } };
@@ -250,7 +256,7 @@ export const quotes = (text: string, sentinel: string): boolean => new RegExp(se
 /** Tools whose result is a subagent's own text, not what a tool read. */
 const SUBAGENT_LAUNCHES = new Set(["Task", "Agent"]);
 
-/** Whether the prompt the driver sent opens with the skill's slash command, bare or under one of the arm's namespaces, and the session's init lists that exact command, so Claude Code expanded the skill before the first turn. */
+/** Whether the prompt the driver sent opens with the skill's slash command, bare or under one of the arm's namespaces, and that exact name is expandable (parseClaudeCode), so Claude Code expanded the skill before the first turn. */
 export function expandsNatively(prompt: string, commands: readonly string[], skill: SkillRef): boolean {
   const command = /^\/(\S+)/.exec(prompt)?.[1];
   if (command === undefined || !commands.includes(command)) return false;

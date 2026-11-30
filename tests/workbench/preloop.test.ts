@@ -160,7 +160,7 @@ describe("the review-units runner keeps repeated journal cells (GST-4351)", () =
 });
 
 describe("the review-units smoke refuses a coverage gap", () => {
-  // Value: protects=a smoke session whose output was malformed or incomplete fails the smoke, though review-units exits 0 under --allow-coverage-gaps and the session ended without a failure, while a session that wrote findings, wrote none, or wrote no block passes; fails_when=the paid grid launches on a smoke whose output the parser could not read; why_new=a /ship outside voice on the workbench's always-on --allow-coverage-gaps (deferred before standing loops); seam=reviewUnitsRunner's journal read, smokeCellProblems; no_claim=the parser's own rules for malformed and incomplete
+  // Value: protects=a smoke session whose output was malformed or incomplete fails the smoke, though review-units exits 0 under --allow-coverage-gaps and the session ended without a failure, while a session that wrote findings, wrote none, or wrote no block passes, and the smoke's message names the gap's kind but never the parser's reason, which can quote model output; fails_when=the paid grid launches on a smoke whose output the parser could not read; why_new=a /ship outside voice on the workbench's always-on --allow-coverage-gaps (deferred before standing loops); seam=reviewUnitsRunner's journal read, smokeCellProblems; no_claim=the parser's own rules for malformed and incomplete
   test("a malformed or incomplete smoke pass is a smoke problem; findings, empty and missing are not", async () => {
     const c = loopConfig();
     const entry = (arm: string, parse: Record<string, unknown>) => JSON.stringify({ cell: { model: "claude-opus-5-5", arm, unit: "t1", pass: 1 }, record: { opened: arm !== "none", check: null, termination: { kind: "completed" } }, parse });
@@ -171,9 +171,9 @@ describe("the review-units smoke refuses a coverage gap", () => {
       return 0;
     };
     const smoke = async (lines: string[]) => smokeCellProblems(await reviewUnitsRunner(c as never, { root: "/repo", exec: exec(lines) }).run(request(scratch(), c)), c.models, ["candidate", "best", "none"], "t1");
-    expect(await smoke([entry("candidate", { kind: "malformed", reason: "the last json block\n does not parse" }), entry("best", { kind: "incomplete", reason: "a finding has no file" }), entry("none", { kind: "findings", findings: [] })])).toEqual([
-      "candidate on claude-opus-5-5: coverage gap (malformed: the last json block does not parse)",
-      "best on claude-opus-5-5: coverage gap (incomplete: a finding has no file)",
+    expect(await smoke([entry("candidate", { kind: "malformed", reason: "JSON Parse error: Unexpected identifier \"SECRET-UNIT-TEXT\"" }), entry("best", { kind: "incomplete", reason: "a finding has no file" }), entry("none", { kind: "findings", findings: [] })])).toEqual([
+      "candidate on claude-opus-5-5: coverage gap (malformed output; see the run's cells.ndjson)",
+      "best on claude-opus-5-5: coverage gap (incomplete output; see the run's cells.ndjson)",
     ]);
     expect(await smoke([entry("candidate", { kind: "findings", findings: [{ file: "a.ts" }] }), entry("best", { kind: "missing" }), entry("none", { kind: "findings", findings: [] })])).toEqual([]);
   });

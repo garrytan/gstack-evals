@@ -252,20 +252,20 @@ describe("Claude Code's native slash-command expansion", () => {
   // Value: protects=a gstack arm told /review opens the skill when Claude Code expands the command natively, with no Skill call and no Read of SKILL.md, as the live sessions did; fails_when=the prompt and init list are ignored, so a session that ran the review procedure reads as never opening the skill; why_new=a live review-units try where Claude Code 2.1.314 expanded /review natively and 5 of 30 gstack sessions read as unopened; seam=parseClaudeCode's commands, skillUse's native expansion; no_claim=how the CLI expands, which tests/adapters/claude-code.test.ts checks on the real CLI
   test("a told /review whose init lists review opens SKILL.md with no Skill call or SKILL.md read", () => {
     const parsed = parseClaudeCode(GSTACK_SESSION);
-    expect(parsed.commands).toEqual(GSTACK_COMMANDS);
+    expect(parsed.expandable).toEqual(GSTACK_COMMANDS);
     expect(parsed.calls.map((c) => c.tool)).toEqual(["Bash", "Bash", "Agent"]);
     expect(skillUse(parsed.calls, review, parsed.outputs)).toEqual({ opened: false, files: [] });
     const prompt = toldPrompt("gstack", "main");
     expect(prompt.startsWith("/review ")).toBe(true);
-    expect(skillUse(parsed.calls, review, parsed.outputs, { prompt, commands: parsed.commands! })).toEqual({ opened: true, files: ["SKILL.md"] });
-    expect(skillUse([...parsed.calls, { id: "r9", tool: "Read", input: { file_path: HOME + "/.claude/skills/gstack/review/checklist.md" }, ok: true, subagent: false }], review, parsed.outputs, { prompt, commands: parsed.commands! })).toEqual({ opened: true, files: ["SKILL.md", "checklist.md"] });
+    expect(skillUse(parsed.calls, review, parsed.outputs, { prompt, commands: parsed.expandable! })).toEqual({ opened: true, files: ["SKILL.md"] });
+    expect(skillUse([...parsed.calls, { id: "r9", tool: "Read", input: { file_path: HOME + "/.claude/skills/gstack/review/checklist.md" }, ok: true, subagent: false }], review, parsed.outputs, { prompt, commands: parsed.expandable! })).toEqual({ opened: true, files: ["SKILL.md", "checklist.md"] });
   });
 
   // Value: protects=the none arm never opens the skill, though its diffs, grep output, a Read of the repo's own copy, an echo and a subagent's report all name the skill's paths and helpers, and a subagent's init lists review; fails_when=text in a tool result, a path outside the skill's roots or a subagent's command list sets opened; why_new=the native-expansion rule must keep zero false positives on the none arm (CLAUDE_CODE_DISABLE_BUNDLED_SKILLS=1); seam=parseClaudeCode's commands, skillUse; no_claim=none beyond protects
   test("a none session that only mentions the skill's paths in tool output does not open it", () => {
     const parsed = parseClaudeCode(NONE_SESSION);
-    expect(parsed.commands).toEqual(NONE_COMMANDS);
-    const session = { prompt: toldPrompt("none", "main"), commands: parsed.commands! };
+    expect(parsed.expandable).toEqual(NONE_COMMANDS);
+    const session = { prompt: toldPrompt("none", "main"), commands: parsed.expandable! };
     expect(skillUse(parsed.calls, review, parsed.outputs, session)).toEqual({ opened: false, files: [] });
     expect(skillUse(parsed.calls, review, parsed.outputs, { ...session, prompt: toldPrompt("gstack", "main") })).toEqual({ opened: false, files: [] });
     expect(skillUse(parsed.calls, null, parsed.outputs, { prompt: toldPrompt("gstack", "main"), commands: GSTACK_COMMANDS })).toEqual({ opened: false, files: [] });
@@ -287,8 +287,24 @@ describe("Claude Code's native slash-command expansion", () => {
     expect(yes("/gstack:review Review", ["review"])).toBe(false);
     expect(yes("/pstack:review Review", ["pstack:review"])).toBe(false);
     expect(yes("/gstack:review Review", ["gstack:review"], { ...review, namespaces: [] })).toBe(false);
-    expect(parseClaudeCode([init(GSTACK_COMMANDS, "a1"), init(NONE_COMMANDS), init(GSTACK_COMMANDS)]).commands).toEqual(NONE_COMMANDS);
-    expect(parseClaudeCode([bash("b1", "true")]).commands).toEqual([]);
+    const reply = assistant([{ type: "text", text: "On it." }]);
+    expect(parseClaudeCode([init(GSTACK_COMMANDS, "a1"), init(NONE_COMMANDS), init(GSTACK_COMMANDS), reply]).expandable).toEqual(NONE_COMMANDS);
+    expect(parseClaudeCode([bash("b1", "true")]).expandable).toEqual([]);
+  });
+
+  // Value: protects=a command name alone is not an expansion: a name the init lists as a slash command but not as a skill (a built-in or legacy .claude/commands file), and a session whose prompt never reached the model (init only, or only an API error after it), expand nothing; fails_when=a same-name built-in command or a CLI that stopped before its first model reply marks SKILL.md read; why_new=the /ship review of this rule (a specialist, the Red Team, the native adversarial pass and an outside voice); seam=parseClaudeCode's expandable, skillUse; no_claim=a project skill that shadows the arm's skill under the same name, which the transcript cannot tell apart
+  test("a built-in command of the same name, or a session the model never answered, expands nothing", () => {
+    const prompt = toldPrompt("gstack", "main");
+    const reply = assistant([{ type: "text", text: "On it." }]);
+    const builtin = { type: "system", subtype: "init", parent_tool_use_id: null, slash_commands: ["review", "compact"], skills: ["compact"] };
+    const parsed = parseClaudeCode([builtin, reply]);
+    expect(parsed.expandable).toEqual(["compact"]);
+    expect(skillUse(parsed.calls, review, parsed.outputs, { prompt, commands: parsed.expandable! }).opened).toBe(false);
+    for (const tail of [[], [assistant([{ type: "text", text: "API Error: 529 overloaded" }], null, { error: "overloaded", is_api_error_message: true })], [assistant([{ type: "text", text: "sub" }], "a1")]]) {
+      const cut = parseClaudeCode([init(GSTACK_COMMANDS), ...tail]);
+      expect(cut.expandable).toEqual([]);
+      expect(skillUse(cut.calls, review, cut.outputs, { prompt, commands: cut.expandable! }).opened).toBe(false);
+    }
   });
 });
 
