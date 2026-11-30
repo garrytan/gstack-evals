@@ -26,8 +26,8 @@ describe("pins", () => {
     const cells = JSON.parse(readFileSync(join(REPO, "quick/laneb/config", MODELS.sol.cells), "utf8"));
     expect(cells.models.find((m: { id: string }) => m.id === MODELS.sol.id)?.session_cap_usd).toBe(MODELS.sol.allowanceUsd);
   });
-  test("Sol stays off until its pilot passes and a dated change turns it on", () => {
-    expect(SOL_ENABLED).toBe(false);
+  test("Sol is on after its pilot passed (pre-run change 7); an Opus-only week still carries the pre-run change 6 line", () => {
+    expect(SOL_ENABLED).toBe(true);
     expect(SOL_LINE).toContain("pre-run change 6");
   });
   test("labels, items, work dirs and caps", () => {
@@ -413,7 +413,9 @@ describe("the Codex arm build reads ./setup's exit code, not BuildKit's log", ()
   const DOCKER = [
     "#!/usr/bin/env bash",
     "if [ \"$1\" = info ] || [ \"$1 $2\" = \"buildx version\" ]; then [ -z \"$FAKE_DOCKER_DOWN\" ]; exit; fi",
+    "if [ \"$1 $2 $3\" = \"buildx inspect --bootstrap\" ]; then [ -z \"$FAKE_DOCKER_DOWN$FAKE_BUILDER_DOWN\" ]; exit; fi",
     "echo \"$*\" >> \"$FAKE_LOG\"",
+    "if [ -n \"$FAKE_BUILDER_DOWN\" ]; then echo 'ERROR: failed to start the buildx builder'; exit 1; fi",
     "prev= target= dest= arm=",
     "for a in \"$@\"; do case \"$prev\" in --target) target=$a ;; --output) dest=${a#type=local,dest=} ;; --build-arg) case $a in ARM=*) arm=${a#ARM=} ;; esac ;; esac; prev=$a; done",
     "ctx=${!#}; mkdir -p \"$dest\"",
@@ -429,7 +431,7 @@ describe("the Codex arm build reads ./setup's exit code, not BuildKit's log", ()
     "tar -cf \"$dest/cx-none.tar\" -T /dev/null && echo \"codex-cli $FAKE_CODEX\" > \"$dest/codex-version.txt\"",
     "if [ -n \"$FAKE_SETUP_EXIT\" ]; then echo \"$FAKE_SETUP_EXIT\" > \"$dest/setup-exit\"; fi",
   ].join("\n") + "\n";
-  type Opts = { setupExit?: string; buildFail?: string; stepExit?: string; dockerDown?: boolean; preFail?: string };
+  type Opts = { setupExit?: string; buildFail?: string; stepExit?: string; dockerDown?: boolean; builderDown?: boolean; preFail?: string };
   const rig = () => {
     const root = mkdtempSync(join(tmpdir(), "weekly-cx-build-")), bin = join(root, "bin"), src = join(root, "gstack"), out = join(root, "arms"), log = join(root, "docker.log");
     roots.push(root);
@@ -440,7 +442,7 @@ describe("the Codex arm build reads ./setup's exit code, not BuildKit's log", ()
     writeFileSync(join(bin, "git"), "#!/usr/bin/env bash\nargs=()\nfor a in \"$@\"; do [ \"$a\" = https://github.com/garrytan/gstack.git ] && a=file://" + src + "; args+=(\"$a\"); done\nexec " + core + " \"${args[@]}\"\n");
     writeFileSync(join(bin, "docker"), DOCKER);
     chmodSync(join(bin, "git"), 0o755); chmodSync(join(bin, "docker"), 0o755);
-    return { root, sha, out, log, calls: () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : []), env: (o: Opts): Record<string, string> => ({ PATH: bin + ":" + process.env.PATH, FAKE_LOG: log, FAKE_CODEX: CODEX.version, FAKE_SETUP_EXIT: o.setupExit ?? "", FAKE_BUILD_FAIL: o.buildFail ?? "", FAKE_STEP_EXIT: o.stepExit ?? "", FAKE_DOCKER_DOWN: o.dockerDown ? "1" : "", FAKE_PRE_FAIL: o.preFail ?? "" }) };
+    return { root, sha, out, log, calls: () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : []), env: (o: Opts): Record<string, string> => ({ PATH: bin + ":" + process.env.PATH, FAKE_LOG: log, FAKE_CODEX: CODEX.version, FAKE_SETUP_EXIT: o.setupExit ?? "", FAKE_BUILD_FAIL: o.buildFail ?? "", FAKE_STEP_EXIT: o.stepExit ?? "", FAKE_DOCKER_DOWN: o.dockerDown ? "1" : "", FAKE_BUILDER_DOWN: o.builderDown ? "1" : "", FAKE_PRE_FAIL: o.preFail ?? "" }) };
   };
   const build = (o: Opts) => {
     const g = rig(), r = spawnSync("bash", [join(REPO, "lanes/weekly-stable/build-codex.sh"), "candidate", g.sha, g.out], { encoding: "utf8", env: { ...(process.env as Record<string, string>), ...g.env(o) } });
@@ -489,6 +491,11 @@ describe("the Codex arm build reads ./setup's exit code, not BuildKit's log", ()
     expect([r.status, r.calls.length, r.err.includes("BUILD_FAILED")]).toEqual([1, 0, false]);
     expect(r.err).toContain("docker or buildx is not working on this machine");
   });
+  test("a buildx builder that does not start exits 1 before the pulls stage, never BUILD_FAILED", () => {
+    const r = build({ builderDown: true });
+    expect([r.status, r.calls.length, r.err.includes("BUILD_FAILED")]).toEqual([1, 0, false]);
+    expect(r.err).toContain("E_WEEKLY_BUILD cx-candidate " + r.sha + ": docker's buildx builder does not start on this machine (docker buildx inspect --bootstrap failed); fix it and build again");
+  });
   test("weekly build: a Sol build whose pulls and downloads fail is final for the week, Sol INCOMPLETE, and builds nothing more", async () => {
     const g = rig(), saved = { PATH: process.env.PATH, arms: process.env.WEEKLY_ARMS_DIR }, work = join(g.root, "week"), f = join(work, "week.json");
     mkdirSync(work);
@@ -503,7 +510,7 @@ describe("the Codex arm build reads ./setup's exit code, not BuildKit's log", ()
     } finally {
       process.env.PATH = saved.PATH;
       if (saved.arms === undefined) delete process.env.WEEKLY_ARMS_DIR; else process.env.WEEKLY_ARMS_DIR = saved.arms;
-      for (const k of ["FAKE_LOG", "FAKE_CODEX", "FAKE_SETUP_EXIT", "FAKE_BUILD_FAIL", "FAKE_STEP_EXIT", "FAKE_DOCKER_DOWN", "FAKE_PRE_FAIL"]) delete process.env[k];
+      for (const k of ["FAKE_LOG", "FAKE_CODEX", "FAKE_SETUP_EXIT", "FAKE_BUILD_FAIL", "FAKE_STEP_EXIT", "FAKE_DOCKER_DOWN", "FAKE_BUILDER_DOWN", "FAKE_PRE_FAIL"]) delete process.env[k];
     }
   });
   test("a build that wrote no exit code is refused, never read as a pass or a setup failure", () => {

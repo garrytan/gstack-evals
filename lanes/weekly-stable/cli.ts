@@ -10,7 +10,7 @@ import { L1, l1Main, unsettledHostLoss, type PartPlan } from "../../quick/laneb/
 import { readRows, type Row } from "../../quick/laneb/runner/ledger.ts";
 import { ARMS_DIR, armsCheck, contaminationSearch, tarShasOf, treesOf, writeManifests } from "./arms.ts";
 import { approve, baseOf, dirOf, guard, isoWeek, itemsOf, markDone, modelsOf, partItems, partNameOf, profileFor, projection, taskLists, weekBase, weekPlan, weekSeed, type WeekState } from "./plan.ts";
-import { armOfLabel, CHANGE2, CHANGE6, GSTACK_ARMS, isItem, isModelKey, isPilot, labelOf, MODELS, modelOfItem, PILOTS, RECORD, REPO, S390, SOL_ENABLED, WEEK_ITEM, WEEKLY, WEEKLY_ARM_NAMES, type GstackArm, type ModelKey, type WeeklyArm } from "./pins.ts";
+import { armOfLabel, CHANGE2, CHANGE6, GSTACK_ARMS, isItem, isModelKey, isPilot, labelOf, MODELS, modelOfItem, PILOTS, RECORD, REPO, S390, WEEK_ITEM, weekModels, WEEKLY, WEEKLY_ARM_NAMES, type GstackArm, type ModelKey, type WeeklyArm } from "./pins.ts";
 import { buildWeeklyTable, look, ofModel, pilotCheck, reading, resultsMarkdown, smokeCheck, uniqueTrials, weekRecord, wingOf, type ModelReading, type Verdict, type WeeklyRow } from "./read.ts";
 import { byWeekDesc, decide, resolveWeek, standingHold, type Decision, type Held } from "./resolve.ts";
 
@@ -74,11 +74,14 @@ const VERDICTS = ["HOLD", "GAIN", "NO_CHANGE", "INCOMPLETE"];
 /** Sol's build failed before ./setup this week, a final state: Sol is INCOMPLETE and nothing waits for its trees. */
 const solBuildFailed = (w: WeekFile) => !!w.build_failed?.length;
 /** Why a part's plan.json can't launch: prepare froze its tasks from week.json's dropped list as week:dropped, and the list
- *  in week.json now differs, so a contamination search changed it after that prepare read it. */
-export function planDroppedGate(plan: { inputs?: Record<string, string> }, w: WeekFile): string[] {
+ *  in week.json now differs, so a contamination search changed it after that prepare read it. L1's prepare refuses a work dir
+ *  that holds a plan, so the operator deletes the plan when no host has come up for the part (no host/ folder); a part that
+ *  has had a host keeps its plan and goes to the Captain. */
+export function planDroppedGate(plan: { item?: string; inputs?: Record<string, string> }, w: WeekFile, work: string): string[] {
   const got = plan.inputs?.["week:dropped"], want = w.dropped.join(",") || "-";
   if (got === want) return [];
-  return [got === undefined ? "plan.json records no week:dropped, so its tasks can't be checked against week.json; prepare the part again" : "plan.json was prepared with dropped tasks " + got + ", and week.json now drops " + want + "; prepare the part again"];
+  const next = existsSync(join(work, "host")) ? "this part has had a host, so keep its plan.json and take it to the Captain" : "no host has come up for this part, so delete " + join(work, "plan.json") + " and run weekly prepare " + work + " --item " + (plan.item ?? "<item>") + " again";
+  return [(got === undefined ? "plan.json records no week:dropped, so its tasks can't be checked against week.json" : "plan.json was prepared with dropped tasks " + got + ", and week.json now drops " + want) + "; " + next];
 }
 
 /** The arm labels the contamination search has read for this week. */
@@ -270,7 +273,7 @@ function guardWork(work: string, relaunching?: string) {
       ledgers[item] = ledgerOf(dir, item);
     }
   }
-  const g = guard(me.item, ledgers, plans, meter, relaunching, models);
+  const g = guard(me.item, ledgers, plans, meter, relaunching, models, !isPilot(me.item) && solBuildFailed(readWeek(dirname(work))) ? ["sol"] : []);
   for (const l of g.lines) console.log(l);
   if (!g.ok) throw new Error("E_WEEKLY_LAUNCH " + me.item + ": " + g.why.join("; ") + "; take it to the Captain before launching");
 }
@@ -320,7 +323,7 @@ async function run(argv: string[]): Promise<number> {
     const prior = latestHold(), held = "held" in prior ? prior.held : null, shim = resolveWeek(join(work, "gstack-clone"), now);
     const d = "error" in prior ? { kind: "incomplete" as const, reason: "the latest published record could not be read (" + prior.error + "), so a HOLD cannot be ruled out", candidate: shim.candidate ? { sha: shim.candidate.sha } : null, stable: null, hold: shim.hold ?? null } : decide(shim, held);
     writeJson(join(work, "resolve.json"), shim);
-    const w: WeekFile = { date, week_of: weekOf, base: weekBase(date, remeasure), seed: weekSeed(date), start: new Date(now).toISOString(), decision: d, held, candidate: d.candidate?.sha ?? "", stable: d.stable?.sha ?? "", stable_tag: d.stable?.tag ?? "", dropped: [], setup_failed: [], contamination: null, smoke: null, arms: null, look: null, models: SOL_ENABLED ? ["opus", "sol"] : ["opus"], ...(SOL_ENABLED ? { sol: { smoke: null, arms: null, look: null } } : {}) };
+    const w: WeekFile = { date, week_of: weekOf, base: weekBase(date, remeasure), seed: weekSeed(date), start: new Date(now).toISOString(), decision: d, held, candidate: d.candidate?.sha ?? "", stable: d.stable?.sha ?? "", stable_tag: d.stable?.tag ?? "", dropped: [], setup_failed: [], contamination: null, smoke: null, arms: null, look: null, models: weekModels(), ...(weekModels().includes("sol") ? { sol: { smoke: null, arms: null, look: null } } : {}) };
     writeJson(weekFile(work), w);
     console.log("WEEK " + (d.kind === "run" ? "RUN" : d.kind.toUpperCase()) + " " + w.base + " (" + modelsOf(w).join(" and ") + "): " + (d.kind === "run" ? "candidate " + d.candidate.sha + " (" + d.candidate.version + ", gated by " + d.candidate.via + ", " + d.commits + " first-parent commits after stable) against stable " + d.stable.tag + " " + d.stable.sha : d.reason) + (d.hold ? "; gstack's release gate holds: " + d.hold : ""));
     return 0;
@@ -415,7 +418,7 @@ async function run(argv: string[]): Promise<number> {
     if (week && !partItems(week.base, modelsOf(week)).includes(item)) return usage(item + " is not a part of this week, " + week.base + " (" + modelsOf(week).join(" and ") + ")");
     if (week && basename(work) !== dirOf(item)) return usage(item + "'s work dir is " + join(dirname(work), dirOf(item)) + ", beside week.json");
     if (week && PAID.includes(cmd)) { const gate = paidGate(week, cmd, basename(work), ["launch", "relaunch", "rerun"].includes(cmd) ? (opt("part") ?? usage(USAGE)) : undefined, modelOfItem(item)); if (gate.length) return usage("refused: " + gate.join("; ")); }
-    if (week && ["host-up", "launch", "relaunch", "rerun"].includes(cmd)) { const gate = planDroppedGate(readJson(join(work, "plan.json")), week); if (gate.length) return usage("refused: " + gate.join("; ")); }
+    if (week && ["host-up", "launch", "relaunch", "rerun"].includes(cmd)) { const gate = planDroppedGate(readJson(join(work, "plan.json")), week, work); if (gate.length) return usage("refused: " + gate.join("; ")); }
     if (GUARDED.includes(cmd)) { if (cmd === "relaunch" && !opt("part")) return usage(USAGE); guardWork(work, cmd === "relaunch" ? opt("part") : undefined); }
     (L1.vm as { ttlHours: number }).ttlHours = WEEKLY.vmTtlHours;
     l1Main(argv, { ...profileFor(item, week), salvageOnAttach: !!(week && stateOf(week, modelOfItem(item)).look?.stop) });

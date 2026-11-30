@@ -15,7 +15,7 @@
 # exit code beside the output, the steps after it skip, and the build exits 1, since those steps run gstack's own commands.
 # The pulls and downloads before ./setup are a stage of their own, built first: only that stage failing, with docker still
 # working, exits 4. A later failure of the one build (an export to a full disk, say) exits 1 and can be built again. docker
-# or buildx not working on this machine is checked first and exits 1.
+# or buildx not working on this machine, or a buildx builder that does not start, is checked first and exits 1.
 # It refuses an out-dir that already holds cx-<arm>.tar. Output, outside git: <out>/cx-<arm>.tar and .tar.gz, the tree at
 # <out>/trees/cx-<arm>, <out>/cx-<arm>.fetch-pin.json, .files.tsv, .switches.tsv, .prompt-input.json, .pull.log and .build.log, and
 # <out>/cx-none.tar.
@@ -43,6 +43,9 @@ fi
 
 if ! docker info > /dev/null 2>&1 || ! docker buildx version > /dev/null 2>&1; then
   echo "E_WEEKLY_BUILD $LABEL $SHA: docker or buildx is not working on this machine; fix it and build again" >&2; exit 1
+fi
+if ! docker buildx inspect --bootstrap > /dev/null 2>&1; then
+  echo "E_WEEKLY_BUILD $LABEL $SHA: docker's buildx builder does not start on this machine (docker buildx inspect --bootstrap failed); fix it and build again" >&2; exit 1
 fi
 
 echo "== $LABEL: gstack at $SHA, depth 1"

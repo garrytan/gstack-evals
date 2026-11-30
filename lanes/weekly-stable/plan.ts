@@ -154,25 +154,27 @@ export function markDone(path: string, item: string) {
 /** One item's projection: its spend so far plus its unfinished parts at planned spend, the open-session reserve and the VM
  *  and host shares. The pilot's is its last pair's peak (pre-run change 3): its spend so far, the sessions before the last
  *  pair settled at expected cost, the last pair reserved at the allowance, one VM block and the host's reserve. counted is
- *  what the item adds to the week's all-in sum. */
-function itemProjection(item: string, rows: Row[], plan: { parts: PartPlan[]; finished: string[] }, relaunching?: string) {
-  const t = totals(rows, item), left = relaunching ? [] : plan.parts.filter((p) => !plan.finished.includes(p.name)), proj = left.map(partProjection);
+ *  what the item adds to the week's all-in sum. A closed item (its model's build failed before ./setup) has no parts left, so
+ *  it counts only what it has spent. */
+function itemProjection(item: string, rows: Row[], plan: { parts: PartPlan[]; finished: string[] }, relaunching?: string, closed = false) {
+  const t = totals(rows, item), left = relaunching || closed ? [] : plan.parts.filter((p) => !plan.finished.includes(p.name)), proj = left.map(partProjection);
   const host = !t.hostOpen && left.length ? toMicros(hostTtlHours(left.length) * L1.host.usdPerHour) : 0;
   const sessions = proj.reduce((x, p) => x + p.sessions, 0), pair = Math.min(concurrentOf(item), sessions);
   const lastPair = sessions ? Math.round((proj.reduce((x, p) => x + p.model, 0) * (sessions - pair)) / sessions) + toMicros(pair * allowanceOf(item)) : 0;
   const total = isPilot(item)
     ? t.settled + t.open + (left.length ? lastPair + toMicros(blockUsd) + host : 0)
     : t.settled - t.vmSettled + t.open - t.vmOpen + proj.reduce((x, p) => x + p.model, 0) + toMicros(left.length ? parallelUsd(item, left) : 0) + t.vmSettled + t.vmOpen + host + proj.reduce((x, p) => x + p.vm, 0);
-  return { item, ...t, total, left: left.length, counted: t.done ? t.settled : Math.max(t.settled + t.open, total) };
+  return { item, ...t, closed, total, left: left.length, counted: t.done ? t.settled : Math.max(t.settled + t.open, total) };
 }
 /** The launch guard. The item's projection against its cap; for a week's part, every part of the week's models plus the
- *  weekly thread's own meter against the week stop ($645 for Opus alone, $896 with Sol). A relaunch is never refused on money:
- *  an overshoot prints OVERSHOOT for the Captain and the relaunch salvages first. */
-export function guard(item: string, ledgers: Record<string, Row[]>, plans: Record<string, { parts: PartPlan[]; finished: string[] }>, meterUsd: number, relaunching?: string, models: readonly ModelKey[] = ["opus"]) {
+ *  weekly thread's own meter against the week stop ($645 for Opus alone, $896 with Sol). The other items of a closed model
+ *  (Sol after its build failed before ./setup, pre-run change 7) count only what they spent, since none of their parts will
+ *  run. A relaunch is never refused on money: an overshoot prints OVERSHOOT for the Captain and the relaunch salvages first. */
+export function guard(item: string, ledgers: Record<string, Row[]>, plans: Record<string, { parts: PartPlan[]; finished: string[] }>, meterUsd: number, relaunching?: string, models: readonly ModelKey[] = ["opus"], closed: readonly ModelKey[] = []) {
   const why: string[] = [], usd = (m: number) => "$" + fromMicros(m).toFixed(2), week = !isPilot(item), stop = weekStop(models);
   if (week && !models.includes(modelOfItem(item))) usage("refused: " + item + " is " + modelOfItem(item) + "'s, and this week runs " + models.join(" and "));
   const items = week ? partItems(baseOf(item), models) : [item];
-  const all = items.map((i) => itemProjection(i, ledgers[i] ?? [], plans[i] ?? usage("the guard has no plan for " + i), i === item ? relaunching : undefined));
+  const all = items.map((i) => itemProjection(i, ledgers[i] ?? [], plans[i] ?? usage("the guard has no plan for " + i), i === item ? relaunching : undefined, i !== item && closed.includes(modelOfItem(i))));
   const own = all.find((x) => x.item === item)!, sum = all.reduce((x, i) => x + i.counted, 0) + (week ? toMicros(meterUsd) : 0);
   if (own.done) why.push(item + " is marked done; a done item never launches again");
   const money: string[] = [];
@@ -181,7 +183,7 @@ export function guard(item: string, ledgers: Record<string, Row[]>, plans: Recor
   if (!relaunching) why.push(...money);
   const over = !why.length && money.length ? ["  relaunch of " + relaunching + " runs anyway, salvage first; report to the Captain at once: " + money.join("; ")] : [];
   const lines = ["WEEKLY_LAUNCH " + (why.length ? "REFUSE" : over.length ? "OVERSHOOT" : "PASS") + " " + item + ": " + usd(own.total) + " of cap " + usd(own.cap) + " (" + own.left + " parts to run)" + (week ? "; all-in " + usd(sum) + " of $" + stop : ""), ...over,
-    ...all.map((i) => "  " + i.item + (i.done ? " done" : "") + ": settled " + usd(i.settled) + ", open " + usd(i.open) + ", counted " + usd(i.counted)), ...(week ? ["  meter " + usd(toMicros(meterUsd))] : [])];
+    ...all.map((i) => "  " + i.item + (i.done ? " done" : "") + (i.closed ? " build failed, no parts left" : "") + ": settled " + usd(i.settled) + ", open " + usd(i.open) + ", counted " + usd(i.counted)), ...(week ? ["  meter " + usd(toMicros(meterUsd))] : [])];
   return { ok: !why.length, why, lines, total: own.total };
 }
 export const weeklyArmOf = (a: string): WeeklyArm => (isWeeklyArm(a) ? a : usage("arm " + a + " is not a weekly arm"));
