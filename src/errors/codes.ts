@@ -4864,7 +4864,7 @@ export const CODES = {
   },
   E_TRY_PIN: {
     exit: 2,
-    meaning: "The checkout compare would run the arms from is not the loop's evals_sha, or has tracked changes on top of it, or no file in a command grader's argv hashes to its pinned sha256, so a fresh candidate would be compared against cached arms run or graded on different code.",
+    meaning: "The checkout compare would run the arms from is not the loop's evals_sha, or has tracked changes on top of it, or a command grader's script (argv[1] after a runtime such as bun, node or python3, otherwise argv[0]) does not hash to its pinned sha256, so a fresh candidate would be compared against cached arms run or graded on different code.",
     fix: "Check out the loop's evals_sha with no tracked changes, and restore the grader file its sha256 names, then run the try again; or open a new loop pinned to the code you want to run.",
     side_effects: NO_SPEND,
     retry_safe: true,
@@ -4873,7 +4873,7 @@ export const CODES = {
   },
   E_LEDGER_PORT_BUSY: {
     exit: 2,
-    meaning: "An L1 launch was refused because its ledger port (127.0.0.1:9911, or LEDGER_PORT) already accepts connections, could not be probed, or is not a TCP port. launch.sh's own ledger service could not bind a taken port, so the VM's tunnel would meter against whatever holds it, such as a stale ledger service left by a killed launch.sh. Before a try this records nothing.",
+    meaning: "An L1 launch was refused because its ledger port (127.0.0.1:9911, or LEDGER_PORT) already accepts connections, could not be probed, or is not a TCP port, or because launch.sh's own ledger service did not bind it (launch.sh exits 8 before any VM starts; the port can be taken between the probe and the bind). A taken port would leave the VM's tunnel metering against whatever holds it, such as a stale ledger service left by a killed launch.sh. Before a try this records nothing.",
     fix: "Find and stop the process on the port (a leftover ledger.ts serve), or set LEDGER_PORT to a free, valid port, then run the try or smoke again.",
     side_effects: NO_SPEND,
     retry_safe: true,

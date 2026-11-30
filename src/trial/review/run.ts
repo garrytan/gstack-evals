@@ -352,6 +352,13 @@ export function sealedSinkProblem(suite: Pick<ReviewRunInput["suite"], "id" | "s
   return "suite " + suite.id + (suite.sealed ? " is sealed" : " reads catalogs under the sealed root") + ", and the receipts sink " + sink.sink + " (GSTACK_EVALS_RECEIPTS) is inside the repo; copy sealed receipts outside it";
 }
 
+/**
+ * Where a run records each cap stop the moment it happens: one line per cap-stopped session, or a null cell when the next
+ * round would not fit. A caller that stops the run (compare, at a try's deadline) reads it, since the exit code it then
+ * sees is its own deadline's and cap-stopped sessions are never journaled.
+ */
+export const capStopFile = (out: string) => join(out, "cap-stops.ndjson");
+
 /** The journal of finished review sessions in an out directory, by cell. */
 export function readReviewJournal(out: string): Map<string, ReviewEntry> {
   const file = join(out, "cells.ndjson");
@@ -638,6 +645,7 @@ export async function runReviewUnits(o: ReviewRunInput, rig: HostRig, log: (line
     progress = recordSession(progress, cellName(cell), pvSession ? PV_PROGRESS[pvSession.end_state ?? "missing"] : ceoOutcome ? CEO_PROGRESS[ceoOutcome.end_state] : plan ? PROGRESS[planScore(entry)] : kind === "timeout" ? "timeout" : parse.kind === "findings" ? "pass" : parse.kind === "incomplete" ? "missing" : "fail", wall / 1000 / ran, o.parallel);
     writeProgress(o.out, progress);
     if (kind !== "cap_stop") appendFileSync(journal, JSON.stringify(entry) + "\n");
+    else appendFileSync(capStopFile(o.out), JSON.stringify({ cell, at: new Date().toISOString() }) + "\n");
     return entry;
   };
 
@@ -650,6 +658,7 @@ export async function runReviewUnits(o: ReviewRunInput, rig: HostRig, log: (line
     const worst = fresh.reduce((s, p) => s + allowance(p.cell.model), 0) * (pv ? 2 : 1);
     if (o.cap !== null && spent + worst > o.cap) {
       stops.push({ code: "CAP_STOP", message: "the next round's worst case (" + fresh.length + " sessions at their allowance) does not fit under the cap" });
+      appendFileSync(capStopFile(o.out), JSON.stringify({ cell: null, at: new Date().toISOString() }) + "\n");
       capCells.push(...unstarted(i));
       break;
     }

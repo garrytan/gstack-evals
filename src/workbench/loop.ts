@@ -62,7 +62,10 @@ export type RunnerConfig = ReviewUnitsRunnerConfig | L1RunnerConfig;
 export type GraderConfig =
   /** The runner's own deterministic outcome: the L1 verifier reward, or a review-units session's check. */
   | { kind: "native"; id: string }
-  /** A scorer command that reads sessions.jsonl and writes scores.jsonl; its code is pinned by sha256. */
+  /**
+   * A scorer command that reads sessions.jsonl and writes scores.jsonl. sha256 pins its script: argv[1] when argv[0] is a
+   * runtime such as bun, node or python3, otherwise argv[0] written as a path (graderScript in arms.ts).
+   */
   | { kind: "command"; id: string; argv: string[]; sha256: string };
 
 export type ExposureConfig =
