@@ -150,8 +150,8 @@ async function get(pointer: ReturnType<typeof parsePointer>, dir: string, exec: 
   const lastResort = () => {
     if (pointer.sealed && !existed && existsSync(target)) rmSync(target, { recursive: true, force: true });
   };
-  process.on("SIGINT", onSignal);
-  process.on("SIGTERM", onSignal);
+  const signals = ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"] as const;
+  for (const s of signals) process.on(s, onSignal);
   process.on("exit", lastResort);
   try {
     const { result } = await archiveGet({
@@ -184,8 +184,7 @@ async function get(pointer: ReturnType<typeof parsePointer>, dir: string, exec: 
     }
     throw e;
   } finally {
-    process.off("SIGINT", onSignal);
-    process.off("SIGTERM", onSignal);
+    for (const s of signals) process.off(s, onSignal);
     process.off("exit", lastResort);
   }
 }

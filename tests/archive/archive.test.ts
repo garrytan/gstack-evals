@@ -833,20 +833,22 @@ describe("get's command runs in its own process group", () => {
     expect(await exits(Number(readFileSync(pidFile, "utf8")))).toBe(true);
   }, 30_000);
 
-  test("SIGTERM during a sealed get kills the command's background processes too", async () => {
-    const dir = makeRun("pgroup-term", { "held.txt": "held\n" });
-    const pointerFile = join(work, "pgroup-term-pointer.json");
-    expect((await run(["put", dir, "--run", "pgroup-term", "--loop", "review", "--sealed", "--recipients", cliRecipients("recipients-pg-term.txt"), "--out", pointerFile])).code).toBe(0);
-    const target = shmDir();
-    const pidFile = join(work, "pgroup-term.pid");
-    const proc = Bun.spawn(["bun", join(REPO, "src/archive/cli.ts"), "get", pointerFile, target, "--custody", join(work, "CUSTODY-pg.md"), "--", "sh", "-c", "sleep 60 & echo $! > " + pidFile + "; wait"], { env: { PATH: process.env.PATH!, HOME: process.env.HOME!, ...env, EVAL_ARCHIVE_AGE_IDENTITY: sealedId }, cwd: work, stdout: "pipe", stderr: "pipe" });
-    const started = Date.now();
-    while (!existsSync(pidFile) && Date.now() - started < 10_000) await Bun.sleep(50);
-    proc.kill("SIGTERM");
-    expect(await proc.exited).toBe(130);
-    expect(existsSync(target)).toBe(false);
-    expect(await exits(Number(readFileSync(pidFile, "utf8")))).toBe(true);
-  }, 30_000);
+  for (const signal of ["SIGTERM", "SIGHUP"] as const) {
+    test(signal + " during a sealed get kills the command's background processes too", async () => {
+      const dir = makeRun("pgroup-term-" + signal, { "held.txt": "held\n" });
+      const pointerFile = join(work, "pgroup-term-" + signal + "-pointer.json");
+      expect((await run(["put", dir, "--run", "pgroup-term", "--loop", "review", "--sealed", "--recipients", cliRecipients("recipients-pg-term.txt"), "--out", pointerFile])).code).toBe(0);
+      const target = shmDir();
+      const pidFile = join(work, "pgroup-term-" + signal + ".pid");
+      const proc = Bun.spawn(["bun", join(REPO, "src/archive/cli.ts"), "get", pointerFile, target, "--custody", join(work, "CUSTODY-pg.md"), "--", "sh", "-c", "sleep 60 & echo $! > " + pidFile + "; wait"], { env: { PATH: process.env.PATH!, HOME: process.env.HOME!, ...env, EVAL_ARCHIVE_AGE_IDENTITY: sealedId }, cwd: work, stdout: "pipe", stderr: "pipe" });
+      const started = Date.now();
+      while (!existsSync(pidFile) && Date.now() - started < 10_000) await Bun.sleep(50);
+      proc.kill(signal);
+      expect(await proc.exited).toBe(130);
+      expect(existsSync(target)).toBe(false);
+      expect(await exits(Number(readFileSync(pidFile, "utf8")))).toBe(true);
+    }, 30_000);
+  }
 });
 
 describe("archive reason codes are registered", () => {

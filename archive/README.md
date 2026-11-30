@@ -49,7 +49,7 @@ A sealed get:
 
 1. needs `--custody <CUSTODY.md>`, and appends a line before anything is decrypted;
 2. decrypts only into a new directory directly under /dev/shm, which is RAM-backed, and marks it so `leftovers` can find it;
-3. runs the command after `--` in its own process group, with EVAL_ARCHIVE_PLAINTEXT_DIR set and the archive variables removed from its environment. When the command exits or get is cancelled, every process left in that group is killed, so none keeps reading the plaintext;
+3. runs the command after `--` in its own process group, with EVAL_ARCHIVE_PLAINTEXT_DIR set and the archive variables removed from its environment. When the command exits or get is cancelled (SIGINT, SIGTERM, SIGHUP or SIGQUIT), every process left in that group is killed, so none keeps reading the plaintext. A supervisor that stops get must signal get's own pid, not its process group, and must not use SIGKILL, which get cannot pass on;
 4. removes the directory when the command exits, fails or is interrupted, and appends a closing line that says whether the removal worked.
 
 A sealed verify also appends a custody line, noting that it wrote no plaintext.
