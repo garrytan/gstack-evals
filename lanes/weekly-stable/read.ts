@@ -135,9 +135,7 @@ export function buildWeeklyTable(cfg: B1TableConfig & { requests?: string[] }): 
     const real = realpathSync(job.dir), q = join(real, "../../out/proxy-requests.jsonl");
     if (!layoutPart(real) || !existsSync(q) || requests.has(realpathSync(q)) || !codexJob(real)) continue;
     requests.add(realpathSync(q));
-    let part: Map<string, Set<string>>;
-    try { part = meteredEfforts([realpathSync(q)]); } catch { continue; }
-    for (const [t, e] of part) metered.set(t, new Set([...(metered.get(t) ?? []), ...e]));
+    for (const [t, e] of meteredEfforts([realpathSync(q)])) metered.set(t, new Set([...(metered.get(t) ?? []), ...e]));
   }
   for (const job of cfg.jobs) {
     if (jobs.has(realpathSync(job.dir))) continue;

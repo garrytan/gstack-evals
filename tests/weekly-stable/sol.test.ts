@@ -182,15 +182,14 @@ describe("Codex rows, on the scorer's Codex 0.170.0 rollouts", () => {
     expect(o.owed.map((x) => x.arm)).toEqual(["cx-stable"]);
     expect(o.rects.flatMap((r) => r.arms)).toEqual(["cx-stable"]);
   });
-  test("an unreadable proxy request log never stops a table: an Opus job ignores it, and a Sol job's sessions go unmetered", () => {
+  test("an unreadable proxy request log: an Opus job never reads it, and a Sol job's table stops loudly", () => {
     const base = mkdtempSync(join(tmpdir(), "weekly-sol-req-")), job = (part: string) => { const d = join(base, part, "pulled", "jobs", "job1"); mkdirSync(d, { recursive: true }); mkdirSync(join(base, part, "pulled", "out"), { recursive: true }); writeFileSync(join(base, part, "pulled", "out", "proxy-requests.jsonl"), '{"cut off'); return d; };
     roots.push(base);
     const opus = job("smoke");
     expect(buildWeeklyTable({ jobs: [{ dir: opus, part: "smoke" }], sessions: [] })).toEqual([]);
     const sol = job("sol-pilot");
     rowOf("cx-none", { root: sol });
-    const rows = buildWeeklyTable({ jobs: [{ dir: sol, part: "sol-pilot" }], sessions: [] });
-    expect(rows.map((r) => [r.label, r.outcome, r.reason])).toEqual([["cx-none", "infra", "no metered request for the trial in the proxy's request log"]]);
+    expect(() => buildWeeklyTable({ jobs: [{ dir: sol, part: "sol-pilot" }], sessions: [] })).toThrow(/E_B2_TABLE/);
   });
   test("an Opus arm in a Codex trial is refused", () => {
     expect(() => rowOf("candidate")).toThrow(/E_USAGE weekly table/);
