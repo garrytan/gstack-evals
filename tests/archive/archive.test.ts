@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -669,6 +669,12 @@ describe("sealed put errors never name a file or directory", () => {
     }
   });
 
+  test("a sealed put of a missing directory does not name it", async () => {
+    const missing = join(work, "held-out-missing-run");
+    expect((await errorOf(put(missing, true))).message).not.toContain("held-out-missing");
+    expect((await errorOf(put(missing, false))).message).toContain("held-out-missing");
+  });
+
   test("the CLI's stderr for a failed sealed put holds no name from the run", async () => {
     const dir = makeRun("redact-cli", { "ok.txt": "fine\n" });
     symlinkSync("/etc/hostname", join(dir, "held-out-cli-link"));
@@ -680,12 +686,14 @@ describe("sealed put errors never name a file or directory", () => {
 });
 
 describe("the custody marker's name is reserved", () => {
-  test("put refuses a run with a top-level marker file, sealed or open, before uploading anything", async () => {
+  test("put refuses a run with a top-level marker file or directory, sealed or open, before uploading anything", async () => {
     for (const sealed of [false, true]) {
-      const dir = makeRun("marker-" + sealed, { "a.txt": "alpha\n", [SEALED_MARKER]: "not a marker\n" });
-      const before = stub.requests.length;
-      expect(await code(put(dir, sealed))).toBe("E_USAGE");
-      expect(stub.requests.length).toBe(before);
+      for (const [kind, path] of [["file", SEALED_MARKER], ["dir", SEALED_MARKER + "/x.txt"]]) {
+        const dir = makeRun("marker-" + kind + "-" + sealed, { "a.txt": "alpha\n", [path!]: "not a marker\n" });
+        const before = stub.requests.length;
+        expect(await code(put(dir, sealed))).toBe("E_USAGE");
+        expect(stub.requests.length).toBe(before);
+      }
     }
     const nested = await put(makeRun("marker-nested", { ["sub/" + SEALED_MARKER]: "fine\n" }), true);
     expect(nested.files.length).toBe(1);
@@ -800,11 +808,70 @@ describe("leftovers trusts only markers get wrote", () => {
     }
   });
 
-  test("a sealed get refuses a directory named like a tombstone", async () => {
+  test("a sealed or open get refuses a directory named like a tombstone", async () => {
     const pointer = await put(makeRun("tomb-name", { "a.txt": "alpha\n" }), true);
     const dir = join("/dev/shm", LEFTOVER_TOMBSTONE + crypto.randomUUID());
     expect(await code(archiveGet({ pointer, dir, store: store(), identities: [sealedId], custody: join(work, "CUSTODY-tomb.md"), use: () => 0 }))).toBe("E_ARCHIVE_CUSTODY");
     expect(existsSync(dir)).toBe(false);
+    const open = await put(makeRun("tomb-name-open", { "a.txt": "alpha\n" }), false);
+    expect(await code(archiveGet({ pointer: open, dir, store: store(), identities: [openId] }))).toBe("E_ARCHIVE_CUSTODY");
+    expect(existsSync(dir)).toBe(false);
+  });
+
+  test("a FIFO marker neither hangs the scan nor counts as a leftover", () => {
+    const root = mkdtempSync(join("/dev/shm", "archive-leftover-fifo-"));
+    try {
+      mkdirSync(join(root, "fifo"));
+      expect(Bun.spawnSync(["mkfifo", join(root, "fifo", SEALED_MARKER)]).exitCode).toBe(0);
+      expect(sealedLeftovers(root)).toEqual([]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("a leftover that cannot be removed is logged and reported after the others are removed", async () => {
+    const root = mkdtempSync(join("/dev/shm", "archive-leftover-fail-"));
+    const custody = join(work, "CUSTODY-fail.md");
+    try {
+      for (const name of ["a-stuck", "b-ok"]) {
+        mkdirSync(join(root, name, "sub"), { recursive: true });
+        writeFileSync(join(root, name, SEALED_MARKER), await deadMarker());
+        writeFileSync(join(root, name, "sub", "plain.txt"), "secret\n");
+      }
+      chmodSync(join(root, "a-stuck", "sub"), 0o500);
+      const err = (() => {
+        try {
+          removeLeftovers(custody, root);
+        } catch (e) {
+          return e as ArchiveError;
+        }
+      })();
+      expect(err?.code).toBe("E_ARCHIVE_CUSTODY");
+      expect(err?.message).toContain("(was " + join(root, "a-stuck") + ")");
+      expect(existsSync(join(root, "b-ok"))).toBe(false);
+      const log = readFileSync(custody, "utf8");
+      expect(log).toContain("archive incident leftover " + join(root, "a-stuck") + " removed=NO");
+      expect(log).toContain("archive incident leftover " + join(root, "b-ok") + " removed=yes");
+    } finally {
+      for (const name of readdirSync(root)) if (existsSync(join(root, name, "sub"))) chmodSync(join(root, name, "sub"), 0o700);
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("a leftover that cannot be moved to its tombstone is logged and reported, not skipped", async () => {
+    const root = mkdtempSync(join("/dev/shm", "archive-leftover-stuck-"));
+    const custody = join(work, "CUSTODY-stuck.md");
+    try {
+      mkdirSync(join(root, "left"));
+      writeFileSync(join(root, "left", SEALED_MARKER), await deadMarker());
+      chmodSync(root, 0o500);
+      expect(() => removeLeftovers(custody, root)).toThrow("cannot move it");
+      expect(existsSync(join(root, "left"))).toBe(true);
+      expect(readFileSync(custody, "utf8")).toContain("archive incident leftover " + join(root, "left") + " removed=NO");
+    } finally {
+      chmodSync(root, 0o700);
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   test("a real sealed get's marker is in the form leftovers accepts once its owner is gone", async () => {

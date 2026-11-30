@@ -270,7 +270,7 @@ export async function archivePut(opts: PutOptions): Promise<Pointer> {
   const recipients = opts.sealed ? opts.recipients.sealed : opts.recipients.open;
   if (!recipients.length) throw new ArchiveError("E_ARCHIVE_RECIPIENTS", "archive put: no " + (opts.sealed ? "sealed" : "open") + " recipients in the recipients file");
   const root = resolve(opts.dir);
-  if (!existsSync(root) || !lstatSync(root).isDirectory()) throw new ArchiveError("E_USAGE", "archive put: not a directory: " + opts.dir);
+  if (!existsSync(root) || !lstatSync(root).isDirectory()) throw new ArchiveError("E_USAGE", "archive put: not a directory" + (opts.sealed ? "" : ": " + opts.dir));
   const files: ManifestFile[] = [];
   const sent = new Set<string>();
   const all = listFiles(root, opts.sealed).map((f) => ({ ...f, path: relative(root, f.full).split(sep).join("/") }));
@@ -388,8 +388,8 @@ async function readObject(store: Store, key: string, identities: string[], sink?
   return { sha256: hasher.digest("hex"), bytes };
 }
 
-/** A path get can restore: relative, no empty, dot or backslash segments, and never the custody marker's name at the top. */
-const safePath = (p: unknown) => typeof p === "string" && p.length > 0 && p !== SEALED_MARKER && !p.includes("\\") && p.split("/").every((s) => s !== "" && s !== "." && s !== "..");
+/** A path get can restore: relative, no empty, dot or backslash segments, and never under the custody marker's name at the top. */
+const safePath = (p: unknown) => typeof p === "string" && p.length > 0 && !p.includes("\\") && p.split("/")[0] !== SEALED_MARKER && p.split("/").every((s) => s !== "" && s !== "." && s !== "..");
 
 /** Decrypts the run manifest in memory and checks it against the pointer, field by field. */
 export async function loadManifest(store: Store, pointer: Pointer, identities: string[], signal?: AbortSignal): Promise<Manifest> {
@@ -449,7 +449,6 @@ function checkShmDir(dir: string, shmRoot: string): string {
     throw new ArchiveError("E_ARCHIVE_CUSTODY", "archive get: sealed material decrypts only into a new directory directly under " + shmRoot);
   }
   if (parent !== root) throw new ArchiveError("E_ARCHIVE_CUSTODY", "archive get: sealed material decrypts only into a new directory directly under " + shmRoot + ", not " + dir);
-  if (basename(target).startsWith(LEFTOVER_TOMBSTONE)) throw new ArchiveError("E_ARCHIVE_CUSTODY", "archive get: a name starting " + LEFTOVER_TOMBSTONE + " is reserved for leftovers --remove");
   const canonical = join(root, basename(target));
   if (existsSync(canonical)) throw new ArchiveError("E_ARCHIVE_CUSTODY", "archive get: " + dir + " already exists");
   return canonical;
@@ -489,6 +488,7 @@ export interface GetOptions<T> {
 export async function archiveGet<T>(opts: GetOptions<T>): Promise<{ dir: string; manifest: Manifest; result?: T }> {
   const { pointer, store, identities } = opts;
   const signal = opts.signal;
+  if (basename(resolve(opts.dir)).startsWith(LEFTOVER_TOMBSTONE)) throw new ArchiveError("E_ARCHIVE_CUSTODY", "archive get: a name starting " + LEFTOVER_TOMBSTONE + " is reserved for leftovers --remove");
   if (!pointer.sealed) {
     const root = resolve(opts.dir);
     mkdirSync(dirname(root), { recursive: true });
@@ -585,17 +585,18 @@ function ownerAlive(marker: string): boolean {
 }
 
 /**
- * The identity of p when it is a directory this user owns that holds a dead get's plaintext: a tombstone whose marker,
- * if any, names no live owner, or a directory whose marker is a small regular file, in exactly the form get writes,
- * naming a dead owner. Anything else, a symlinked, foreign, partly written or live marker included, is not a leftover.
+ * The identity of p when it is a directory that holds a dead get's plaintext: a tombstone whose marker, if any, names no
+ * live owner, or a directory whose marker is a small regular file, in exactly the form get writes, naming a dead owner.
+ * Anything else, a symlinked, FIFO, partly written or live marker included, is not a leftover. Another user's leftover
+ * still counts, so a check run as the wrong user reports it instead of passing.
  */
 function deadSealedDir(p: string, name = basename(p)): { dev: number; ino: number } | undefined {
   try {
     const st = lstatSync(p);
-    if (!st.isDirectory() || st.uid !== process.getuid!()) return undefined;
+    if (!st.isDirectory()) return undefined;
     let marker = "";
     try {
-      const fd = openSync(join(p, SEALED_MARKER), constants.O_RDONLY | constants.O_NOFOLLOW);
+      const fd = openSync(join(p, SEALED_MARKER), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       try {
         const buf = Buffer.alloc(4096);
         if (fstatSync(fd).isFile()) marker = buf.subarray(0, readSync(fd, buf, 0, buf.length, 0)).toString("utf8");
@@ -629,16 +630,29 @@ export function sealedLeftovers(shmRoot = SHM_ROOT): string[] {
 
 /**
  * Removes each leftover and logs an incident line. A directory is first renamed to a tombstone and checked again
- * there, so a restore that claims the same name meanwhile is moved back untouched, never deleted.
+ * there, so a restore that claims the same name meanwhile is moved back untouched, never deleted. A leftover that cannot
+ * be moved or removed is logged too, the rest are still removed, and then one E_ARCHIVE_CUSTODY names every failure.
  */
 export function removeLeftovers(custody: string, shmRoot = SHM_ROOT): string[] {
   const removed: string[] = [];
+  const failed: string[] = [];
+  const log = (dir: string, gone: boolean) => {
+    const line = ["-", new Date().toISOString(), "archive incident leftover", dir, "removed=" + (gone ? "yes" : "NO"), "host=" + hostname(), "pid=" + process.pid].join(" ");
+    try {
+      appendFileSync(custody, line + "\n");
+    } catch (e) {
+      throw new ArchiveError("E_ARCHIVE_CUSTODY", "archive: cannot append to the custody log " + custody + ": " + describe(e));
+    }
+  };
   for (const { dir, dev, ino } of scanLeftovers(shmRoot)) {
     const tomb = basename(dir).startsWith(LEFTOVER_TOMBSTONE) ? dir : join(shmRoot, LEFTOVER_TOMBSTONE + crypto.randomUUID());
     if (tomb !== dir) {
       try {
         renameSync(dir, tomb);
-      } catch {
+      } catch (e) {
+        if (!existsSync(dir)) continue;
+        log(dir, false);
+        failed.push(dir + " (cannot move it: " + describe(e) + ")");
         continue;
       }
       const again = deadSealedDir(tomb, basename(dir));
@@ -655,14 +669,10 @@ export function removeLeftovers(custody: string, shmRoot = SHM_ROOT): string[] {
       rmSync(tomb, { recursive: true, force: true });
     } catch {}
     const gone = !existsSync(tomb);
-    const line = ["-", new Date().toISOString(), "archive incident leftover", dir, "removed=" + (gone ? "yes" : "NO"), "host=" + hostname(), "pid=" + process.pid].join(" ");
-    try {
-      appendFileSync(custody, line + "\n");
-    } catch (e) {
-      throw new ArchiveError("E_ARCHIVE_CUSTODY", "archive: cannot append to the custody log " + custody + ": " + describe(e));
-    }
-    if (!gone) throw new ArchiveError("E_ARCHIVE_CUSTODY", "archive leftovers: could not remove " + tomb + " (was " + dir + "); remove it by hand and log an incident");
-    removed.push(dir);
+    log(dir, gone);
+    if (gone) removed.push(dir);
+    else failed.push(tomb + (tomb === dir ? "" : " (was " + dir + ")"));
   }
+  if (failed.length) throw new ArchiveError("E_ARCHIVE_CUSTODY", "archive leftovers: removed " + removed.length + ", could not remove " + failed.length + ": " + failed.join(", ") + "; remove them by hand and log an incident");
   return removed;
 }
