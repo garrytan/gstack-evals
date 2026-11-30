@@ -5033,6 +5033,15 @@ export const CODES = {
     resumable: false,
     owner: "U20",
   },
+  E_REVIEW_UNITS_GRADER_INPUT: {
+    exit: 2,
+    meaning: "The review-units command grader (scripts/workbench/review-units-grader.ts) could not score a scoreable session: the suite file is missing or not a suite with units, the session's unit is not in it, the session names no readable cells.ndjson, its journal has no entry for its model, arm, unit and pass, or that entry carries no review parse. It wrote no scores.jsonl, so compare scores nothing rather than score a session as zero.",
+    fix: "Pass --suite the suite file the loop's runner ran (a public suite with units, not a sealed stub) and grade the sessions.jsonl compare wrote for that run, whose files name its review-units journal.",
+    side_effects: NO_SPEND,
+    retry_safe: true,
+    resumable: false,
+    owner: "U20",
+  },
   E_SMOKE_JUDGE: {
     exit: 2,
     meaning: "Tier 0 smoke: a lane's judge path did not return a well-formed label through the judge adapter, or its reader accepted a malformed judge reply.",

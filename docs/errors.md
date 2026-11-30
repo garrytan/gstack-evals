@@ -584,6 +584,7 @@ Each entry gives the meaning, the fix, and these facts:
 | [E_SMOKE_ARM_START](#e_smoke_arm_start) | 2 | U20 |
 | [E_SMOKE_EXPOSURE](#e_smoke_exposure) | 2 | U20 |
 | [E_SMOKE_GRADER](#e_smoke_grader) | 2 | U20 |
+| [E_REVIEW_UNITS_GRADER_INPUT](#e_review_units_grader_input) | 2 | U20 |
 | [E_SMOKE_JUDGE](#e_smoke_judge) | 2 | U20 |
 | [E_SMOKE_CAP](#e_smoke_cap) | 2 | U20 |
 | [E_SMOKE_FAILED](#e_smoke_failed) | 2 | U20 |
@@ -4705,6 +4706,14 @@ Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable
 Tier 0 smoke: a lane's grader rejected a well-formed reply or accepted a malformed one, so a paid run would score replies wrongly.
 
 Fix: Fix the grader or the reply format it reads, and run gstack-evals smoke again.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_REVIEW_UNITS_GRADER_INPUT
+
+The review-units command grader (scripts/workbench/review-units-grader.ts) could not score a scoreable session: the suite file is missing or not a suite with units, the session's unit is not in it, the session names no readable cells.ndjson, its journal has no entry for its model, arm, unit and pass, or that entry carries no review parse. It wrote no scores.jsonl, so compare scores nothing rather than score a session as zero.
+
+Fix: Pass --suite the suite file the loop's runner ran (a public suite with units, not a sealed stub) and grade the sessions.jsonl compare wrote for that run, whose files name its review-units journal.
 
 Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
 

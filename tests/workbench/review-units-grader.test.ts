@@ -1,0 +1,330 @@
+// Keyless tests for the review-units command grader (scripts/workbench/review-units-grader.ts) and the review-units-r1
+// loop config that names it: the scoring rule, the refusals, the grade() contract in src/workbench/arms.ts end to end,
+// and the loop opening cleanly once its run-time fields are filled.
+import { afterAll, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { BLOCKING_SEVERITIES, isBlocking, normalizePath, score, type Blocker, type Finding, type Parse } from "../../scripts/workbench/review-units-grader.ts";
+import { recordApproval } from "../../src/runner/ledger/ledger.ts";
+import { canonical } from "../../src/trial/cache.ts";
+import { exposed, grade, graderPinProblem, graderScript, type ArmSession } from "../../src/workbench/arms.ts";
+import { checkLoop, type GraderConfig, type LoopConfig } from "../../src/workbench/loop.ts";
+import { openLoop, type LoopDeps } from "../../src/workbench/ops.ts";
+import { parsePlan } from "../../src/workbench/plan.ts";
+
+const ROOT = join(import.meta.dir, "..", "..");
+const SCRIPT = "scripts/workbench/review-units-grader.ts";
+const SUITE = "lanes/review-noloss/suites/gsta167-14pr.json";
+const PLAN = join(ROOT, "wiki", "plans", "2026-11-30-geva-633-review-units-r1-loop");
+const sha = (b: string | Buffer) => createHash("sha256").update(b).digest("hex");
+const dirs: string[] = [];
+afterAll(() => dirs.forEach((d) => rmSync(d, { recursive: true, force: true })));
+const scratch = () => {
+  const d = mkdtempSync(join(tmpdir(), "ru-grader-"));
+  dirs.push(d);
+  return d;
+};
+
+const blocker = (over: Partial<Blocker> = {}): Blocker => ({ id: "B1", paths: ["lib/budget.ts"], file: "lib/budget.ts", line: 100, counts: "blocking", ...over });
+const finding = (over: Partial<Finding> = {}): Finding => ({ file: "lib/budget.ts", line: 100, severity: "CRITICAL", ...over });
+const found = (...findings: Finding[]): Parse => ({ kind: "findings", findings });
+
+describe("score", () => {
+  test("an exact path and line match scores 1", () => {
+    expect(score(found(finding()), [blocker()], 25)).toBe(1);
+  });
+  test("a line inside the window matches, at the edge included", () => {
+    expect(score(found(finding({ line: 125 })), [blocker()], 25)).toBe(1);
+    expect(score(found(finding({ line: 75 })), [blocker()], 25)).toBe(1);
+  });
+  test("a line outside the window misses", () => {
+    expect(score(found(finding({ line: 126 })), [blocker()], 25)).toBe(0);
+    expect(score(found(finding({ line: 74 })), [blocker()], 25)).toBe(0);
+  });
+  test("the window is configurable", () => {
+    expect(score(found(finding({ line: 140 })), [blocker()], 40)).toBe(1);
+    expect(score(found(finding({ line: 101 })), [blocker()], 0)).toBe(0);
+  });
+  test("a finding with no line misses a blocker that has one; a blocker with no line matches any line", () => {
+    expect(score(found(finding({ line: null })), [blocker()], 25)).toBe(0);
+    expect(score(found(finding({ line: null })), [blocker({ line: null })], 25)).toBe(1);
+    expect(score(found(finding({ line: 9000 })), [blocker({ line: null })], 25)).toBe(1);
+  });
+  test("paths normalize: ./, a/, b/ and the agent's /work/<task>/ prefix are dropped", () => {
+    for (const file of ["./lib/budget.ts", "a/lib/budget.ts", "b/lib/budget.ts", "/work/gstack-3593-89156431/lib/budget.ts", "./a/lib/budget.ts", " lib/budget.ts "]) expect(score(found(finding({ file })), [blocker()], 25)).toBe(1);
+    expect(normalizePath("./b/x/y.ts")).toBe("x/y.ts");
+    expect(score(found(finding({ file: "src/lib/budget.ts" })), [blocker()], 25)).toBe(0);
+    expect(score(found(finding({ file: "/elsewhere/lib/budget.ts" })), [blocker()], 25)).toBe(0);
+    expect(score(found(finding({ file: null })), [blocker()], 25)).toBe(0);
+  });
+  test("any of a blocker's paths matches; the line window applies only in the blocker's own file", () => {
+    const multi = blocker({ paths: ["lib/budget.ts", "bin/ledger.sh"] });
+    expect(score(found(finding({ file: "bin/ledger.sh" })), [multi], 25)).toBe(1);
+    expect(score(found(finding({ file: "bin/ledger.sh", line: 9000 })), [multi], 25)).toBe(1);
+    expect(score(found(finding({ file: "./bin/ledger.sh", line: null })), [multi], 25)).toBe(1);
+    expect(score(found(finding({ file: "lib/budget.ts", line: 9000 })), [multi], 25)).toBe(0);
+    expect(score(found(finding({ file: "lib/other.ts", line: 100 })), [multi], 25)).toBe(0);
+    expect(score(found(finding({ file: "bin/ledger.sh", severity: "LOW" })), [multi], 25)).toBe(0);
+  });
+  test("a blocker with no file of its own keeps the window on every listed path", () => {
+    const noFile = blocker({ paths: ["lib/budget.ts", "bin/ledger.sh"], file: null });
+    expect(score(found(finding({ file: "bin/ledger.sh", line: 110 })), [noFile], 25)).toBe(1);
+    expect(score(found(finding({ file: "bin/ledger.sh", line: 9000 })), [noFile], 25)).toBe(0);
+  });
+  test("only blocking severities match, case-insensitively", () => {
+    for (const severity of BLOCKING_SEVERITIES) expect(score(found(finding({ severity: severity.toLowerCase() })), [blocker()], 25)).toBe(1);
+    for (const severity of ["INFORMATIONAL", "MEDIUM", "LOW", "P2", "NIT", "WARNING", "ADVISORY", "INVESTIGATE"]) expect(score(found(finding({ severity })), [blocker()], 25)).toBe(0);
+  });
+  test("a label matches on its leading word", () => {
+    for (const severity of ["CRITICAL, confidence 8/10", "P1 (high)", "high: race on retry", " Blocker; fix first", "MUST-FIX now", "critical[security]"]) expect(isBlocking(severity)).toBe(true);
+    for (const severity of ["INVESTIGATE", "Medium, high impact", "LOW (critical path)", "Informational: CRITICAL later", "CRITICALITY", "P10"]) expect(isBlocking(severity)).toBe(false);
+  });
+  test("recall is matched blocking blockers over blocking blockers; non-blocking blockers do not count", () => {
+    const two = [blocker(), blocker({ id: "B2", line: 300 }), blocker({ id: "B3", line: 900, counts: "detection" })];
+    expect(score(found(finding()), two, 25)).toBe(0.5);
+    expect(score(found(finding(), finding({ line: 310 })), two, 25)).toBe(1);
+    expect(score(found(finding({ line: 900 })), two, 25)).toBe(0);
+  });
+  test("one finding can match two blockers on the same line", () => {
+    expect(score(found(finding()), [blocker(), blocker({ id: "B2" })], 25)).toBe(1);
+  });
+  test("a unit with no blocking blocker has no outcome, whatever the parse", () => {
+    for (const p of [found(finding()), found(), { kind: "missing" }, { kind: "malformed" }, { kind: "incomplete" }] as Parse[]) {
+      expect(score(p, [blocker({ counts: "over-blocking" })], 25)).toBeNull();
+      expect(score(p, [], 25)).toBeNull();
+    }
+  });
+  test("missing and malformed score 0, incomplete has no outcome, an empty findings list scores 0", () => {
+    expect(score({ kind: "missing" }, [blocker()], 25)).toBe(0);
+    expect(score({ kind: "malformed" }, [blocker()], 25)).toBe(0);
+    expect(score({ kind: "incomplete" }, [blocker()], 25)).toBeNull();
+    expect(score(found(), [blocker()], 25)).toBe(0);
+  });
+});
+
+const UNIT = "acme/widget#7@0123456789ab";
+const UNIT2 = "acme/widget#8@ba9876543210";
+function fixture(entries: { arm: string; unit?: string; pass?: number; parse: unknown }[], o: { unitBlockers?: Blocker[] } = {}) {
+  const d = scratch();
+  const suite = join(d, "suite.json");
+  writeFileSync(suite, JSON.stringify({ id: "test", units: [{ id: UNIT, blockers: o.unitBlockers ?? [blocker(), blocker({ id: "B2", line: 300 })] }, { id: UNIT2, blockers: [blocker({ counts: "detection" })] }] }));
+  const out = join(d, "review-units-claude");
+  mkdirSync(out, { recursive: true });
+  const cells = join(out, "cells.ndjson");
+  writeFileSync(cells, entries.map((e) => JSON.stringify({ cell: { model: "claude-opus-5-5", arm: e.arm, unit: e.unit ?? UNIT, pass: e.pass ?? 1 }, parse: e.parse })).join("\n") + "\n");
+  return { d, suite, cells };
+}
+const session = (cells: string, arm: string, over: Partial<ArmSession> = {}): ArmSession => ({ model: "claude-opus-5-5", arm: arm as ArmSession["arm"], task: UNIT, trial: 1, value: null, failure: null, opened: true, procedure: null, transcript: null, files: [cells], ...over });
+function run(suite: string, sessions: ArmSession[], dir: string, extra: string[] = []) {
+  const input = join(dir, "sessions.jsonl");
+  const output = join(dir, "scores.jsonl");
+  writeFileSync(input, sessions.map((s) => JSON.stringify(s)).join("\n") + "\n");
+  const r = spawnSync("bun", [SCRIPT, "--suite", suite, ...extra, input, output], { cwd: ROOT, encoding: "utf8" });
+  return { ...r, output, rows: existsSync(output) ? readFileSync(output, "utf8").split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l)) : null };
+}
+
+describe("the grader command", () => {
+  test("writes one row per scoreable session and skips the rest", () => {
+    const { d, suite, cells } = fixture([
+      { arm: "candidate", parse: found(finding(), finding({ file: "./lib/budget.ts", line: 290 })) },
+      { arm: "best", parse: found(finding({ severity: "INFORMATIONAL" })) },
+      { arm: "none", parse: { kind: "missing" } },
+      { arm: "none", pass: 2, parse: { kind: "incomplete", reason: "timeout" } },
+      { arm: "best", pass: 2, parse: { kind: "malformed", reason: "x" } },
+    ]);
+    const r = run(suite, [
+      session(cells, "candidate"),
+      session(cells, "best"),
+      session(cells, "none"),
+      session(cells, "none", { trial: 2, failure: "arm_failure" }),
+      session(cells, "best", { trial: 2, failure: "timeout" }),
+      session(cells, "candidate", { trial: 3, failure: "cap_stop" }),
+      session(cells, "candidate", { trial: 4, failure: "upstream" }),
+      session(cells, "candidate", { trial: 5, failure: "safety_stop" }),
+      session(cells, "candidate", { trial: 6, failure: "contaminated" }),
+    ], d);
+    expect(r.status).toBe(0);
+    expect(r.rows).toEqual([
+      { model: "claude-opus-5-5", arm: "candidate", task: UNIT, trial: 1, value: 1 },
+      { model: "claude-opus-5-5", arm: "best", task: UNIT, trial: 1, value: 0 },
+      { model: "claude-opus-5-5", arm: "none", task: UNIT, trial: 1, value: 0 },
+      { model: "claude-opus-5-5", arm: "none", task: UNIT, trial: 2, value: null },
+    ]);
+  });
+  test("--line-window changes the window", () => {
+    const { d, suite, cells } = fixture([{ arm: "candidate", parse: found(finding({ line: 135 })) }]);
+    expect(run(suite, [session(cells, "candidate")], d).rows).toEqual([{ model: "claude-opus-5-5", arm: "candidate", task: UNIT, trial: 1, value: 0 }]);
+    expect(run(suite, [session(cells, "candidate")], d, ["--line-window", "40"]).rows).toEqual([{ model: "claude-opus-5-5", arm: "candidate", task: UNIT, trial: 1, value: 0.5 }]);
+  });
+  test("reads the last journal entry for a repeated cell", () => {
+    const { d, suite, cells } = fixture([{ arm: "candidate", parse: { kind: "missing" } }, { arm: "candidate", parse: found(finding()) }]);
+    expect(run(suite, [session(cells, "candidate")], d).rows?.[0].value).toBe(0.5);
+  });
+  test("a unit with no blocking blocker scores null", () => {
+    const { d, suite, cells } = fixture([{ arm: "candidate", unit: UNIT2, parse: found(finding()) }]);
+    expect(run(suite, [session(cells, "candidate", { task: UNIT2 })], d).rows).toEqual([{ model: "claude-opus-5-5", arm: "candidate", task: UNIT2, trial: 1, value: null }]);
+  });
+  test("refuses a scoreable session with no journal entry, and writes no scores", () => {
+    const { d, suite, cells } = fixture([{ arm: "candidate", parse: found(finding()) }]);
+    const r = run(suite, [session(cells, "candidate"), session(cells, "best")], d);
+    expect(r.status).toBe(2);
+    expect(r.stderr).toStartWith("E_REVIEW_UNITS_GRADER_INPUT session claude-opus-5-5 best " + UNIT + " 1 has no entry in ");
+    expect(r.rows).toBeNull();
+  });
+  test("refuses a session whose unit is not in the suite", () => {
+    const { d, suite, cells } = fixture([{ arm: "candidate", unit: "acme/widget#9@ffffffffffff", parse: found(finding()) }]);
+    const r = run(suite, [session(cells, "candidate", { task: "acme/widget#9@ffffffffffff" })], d);
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain("E_REVIEW_UNITS_GRADER_INPUT session claude-opus-5-5 candidate acme/widget#9@ffffffffffff 1: unit");
+    expect(r.rows).toBeNull();
+  });
+  test("refuses a session that names no journal or a missing one", () => {
+    const { d, suite, cells } = fixture([{ arm: "candidate", parse: found(finding()) }]);
+    expect(run(suite, [session(cells, "candidate", { files: [] })], d).stderr).toContain("names no readable cells.ndjson");
+    expect(run(suite, [session(cells, "candidate", { files: [join(d, "gone", "cells.ndjson")] })], d).stderr).toContain("is missing");
+  });
+  test("refuses an entry with no review parse, and a suite with no units", () => {
+    const { d, suite, cells } = fixture([{ arm: "candidate", parse: { kind: "plan" } }]);
+    expect(run(suite, [session(cells, "candidate")], d).stderr).toContain("has no review parse");
+    const stub = join(d, "stub.json");
+    writeFileSync(stub, JSON.stringify({ id: "x", stub: true, sealed: true }));
+    expect(run(stub, [session(cells, "candidate")], d).stderr).toContain("has no units array");
+  });
+  test("refuses an unreadable sessions file with its code", () => {
+    const { d, suite } = fixture([]);
+    const r = spawnSync("bun", [SCRIPT, "--suite", suite, join(d, "absent.jsonl"), join(d, "scores.jsonl")], { cwd: ROOT, encoding: "utf8" });
+    expect(r.status).toBe(2);
+    expect(r.stderr).toStartWith("E_REVIEW_UNITS_GRADER_INPUT sessions file " + join(d, "absent.jsonl") + " cannot be read");
+    expect(existsSync(join(d, "scores.jsonl"))).toBe(false);
+  });
+  test("refuses a missing or non-JSON suite, a findings parse with no array and a unit with no blockers array", () => {
+    const { d, suite, cells } = fixture([{ arm: "candidate", parse: { kind: "findings" } }]);
+    const code = (r: { status: number | null; stderr: string; rows: unknown }) => [r.status, r.stderr.split(" ")[0], r.rows];
+    expect(code(run(join(d, "nope.json"), [session(cells, "candidate")], d))).toEqual([2, "E_REVIEW_UNITS_GRADER_INPUT", null]);
+    const broken = join(d, "broken.json");
+    writeFileSync(broken, "{");
+    expect(run(broken, [session(cells, "candidate")], d).stderr).toContain("is not JSON");
+    expect(run(suite, [session(cells, "candidate")], d).stderr).toContain("findings parse has no findings array");
+    const bare = join(d, "bare.json");
+    writeFileSync(bare, JSON.stringify({ id: "x", units: [{ id: UNIT }] }));
+    const r = run(bare, [session(cells, "candidate")], d);
+    expect(code(r)).toEqual([2, "E_REVIEW_UNITS_GRADER_INPUT", null]);
+    expect(r.stderr).toContain("has no blockers array");
+  });
+  test("a failed session needs no journal entry", () => {
+    const { d, suite, cells } = fixture([]);
+    const r = run(suite, [session(cells, "candidate", { failure: "timeout", files: [] })], d);
+    expect(r.status).toBe(0);
+    expect(r.rows).toEqual([]);
+  });
+  test("usage errors exit 2 with E_USAGE", () => {
+    for (const argv of [[SCRIPT, "a", "b"], [SCRIPT, "--suite", "s", "a"], [SCRIPT, "--suite", "s", "--line-window", "-1", "a", "b"], [SCRIPT, "--bogus", "--suite", "s", "a", "b"]]) {
+      const r = spawnSync("bun", argv, { cwd: ROOT, encoding: "utf8" });
+      expect(r.status).toBe(2);
+      expect(r.stderr).toStartWith("E_USAGE ");
+    }
+  });
+  test("scores a real gsta167 unit from the committed suite", () => {
+    const unit = "garrytan/gstack#3593@89156431975e";
+    const { d, cells } = fixture([{ arm: "candidate", unit, parse: found(finding({ file: "/work/gstack-3593-89156431/lib/ship-budget.ts", line: 300, severity: "P1" })) }]);
+    expect(run(SUITE, [session(cells, "candidate", { task: unit })], d).rows).toEqual([{ model: "claude-opus-5-5", arm: "candidate", task: unit, trial: 1, value: 0.5 }]);
+  });
+});
+
+describe("grade() and graderPinProblem() from src/workbench/arms.ts", () => {
+  test("compare's command-grader contract runs the grader end to end", async () => {
+    const { d, suite, cells } = fixture([
+      { arm: "candidate", parse: found(finding(), finding({ line: 310, severity: "high" })) },
+      { arm: "best", parse: found(finding({ line: 120 })) },
+      { arm: "none", parse: { kind: "incomplete", reason: "timeout" } },
+    ]);
+    const g: GraderConfig = { kind: "command", id: "review-units-blocker-recall-v1", argv: ["bun", SCRIPT, "--suite", suite], sha256: sha(readFileSync(join(ROOT, SCRIPT))) };
+    expect(graderScript(g.argv)).toBe(SCRIPT);
+    expect(graderPinProblem(g, ROOT)).toBeNull();
+    const sessions = [session(cells, "candidate"), session(cells, "best"), session(cells, "none"), session(cells, "none", { trial: 2, failure: "timeout" })];
+    const graded = await grade(g, sessions, join(d, "grade"), { root: ROOT });
+    expect(graded.map((s) => [s.arm, s.trial, s.value])).toEqual([["candidate", 1, 1], ["best", 1, 0.5], ["none", 1, null], ["none", 2, null]]);
+  });
+  test("a wrong pin is refused, and a missing entry fails grade()", async () => {
+    const { d, suite, cells } = fixture([{ arm: "candidate", parse: found(finding()) }]);
+    const g: GraderConfig = { kind: "command", id: "review-units-blocker-recall-v1", argv: ["bun", SCRIPT, "--suite", suite], sha256: "0".repeat(64) };
+    expect(graderPinProblem(g, ROOT)).toContain("does not hash to its pinned sha256");
+    const pinned = { ...g, sha256: sha(readFileSync(join(ROOT, SCRIPT))) };
+    await expect(grade(pinned, [session(cells, "best")], join(d, "grade"), { root: ROOT })).rejects.toThrow("exited 2");
+  });
+});
+
+describe("the review-units-r1 loop config", () => {
+  const config = JSON.parse(readFileSync(join(PLAN, "loop.json"), "utf8")) as LoopConfig;
+  const filled = (): LoopConfig => ({
+    ...config,
+    runner: { ...config.runner, evals_sha: "e".repeat(40), sources: ["garrytan/gstack=/tmp/gstack"] } as LoopConfig["runner"],
+    heldout_slice: { tasks: 2, task_digests: ["1".repeat(64), "2".repeat(64)] },
+  });
+
+  test("pins this grader, the committed suite and its 14 units by digest", () => {
+    const g = config.grader as Extract<GraderConfig, { kind: "command" }>;
+    expect(g.argv).toEqual(["bun", SCRIPT, "--suite", SUITE]);
+    expect(g.sha256).toBe(sha(readFileSync(join(ROOT, SCRIPT))));
+    expect(graderPinProblem(g, ROOT)).toBeNull();
+    const units = (JSON.parse(readFileSync(join(ROOT, SUITE), "utf8")) as { units: { id: string }[] }).units;
+    expect(config.dev_slice.tasks).toEqual(units.map((u) => u.id));
+    expect(config.runner.kind === "review-units" && config.runner.units).toEqual(config.dev_slice.tasks);
+    expect(config.dev_slice.task_digests).toEqual(units.map((u) => sha(canonical(u))));
+    expect(config.skill.base_sha).toBe("4f96df4d7574a47e4f62ef0d94f3c50530aa44ae");
+  });
+
+  test("leaves only the run-time fields to fill, and opens cleanly once they are", () => {
+    const fills = JSON.stringify(config).match(/FILL: [^"]*/g) ?? [];
+    expect(fills.length).toBe(3);
+    expect(checkLoop(config).problems.map((p) => p.code)).toContain("E_LOOP_CONFIG");
+    const { problems, frozen } = checkLoop(filled());
+    expect(problems).toEqual([]);
+    expect(frozen!.mdd).toBeLessThan(0.25);
+    expect(frozen!.mdd).toBeCloseTo(0.2246, 3);
+    expect(frozen!.try_worst_micros).toBe(88_000_000);
+    const d = scratch();
+    const path = join(d, "loop.json");
+    writeFileSync(path, JSON.stringify(filled()));
+    const record = join(d, "record.jsonl");
+    recordApproval(record, { action: "init", item: config.ledger.item, cap_micros: 200_000_000, quotes: [config.approval], admission: "warn" });
+    const out: string[] = [];
+    const err: string[] = [];
+    const deps: LoopDeps = { root: ROOT, record, ledger: join(d, "ledger.sqlite"), local: () => null, out: (s) => out.push(s), err: (s) => err.push(s) };
+    expect(openLoop(path, join(d, "compare"), deps)).toBe(0);
+    expect(err).toEqual([]);
+    expect(out.join("\n")).toContain("per-try MDD 0.225 at SD 0.3");
+  });
+
+  test("the plan post's quick look block is a plan compare try accepts", () => {
+    const text = readFileSync(join(PLAN, "README.md"), "utf8");
+    const block = text.slice(text.indexOf("## Quick look"), text.indexOf("\n## ", text.indexOf("## Quick look") + 1));
+    const line = (label: string) => block.match(new RegExp("^" + label + ": (.+)$", "m"))?.[1] ?? "";
+    expect(line("Stop rule")).toBe("keep if ci_low > 0");
+    const plan = parsePlan([line("Question"), line("Decision"), line("Stop rule")].join("|"));
+    expect(plan.ok).toBe(true);
+    expect(plan.ok && plan.plan.rule.kind).toBe("ci_low_above_zero");
+    expect(line("Paid cap")).toBe("$100");
+  });
+
+  test("the exposure pattern fires on a Read of review-army.md, not on the skill text that names it", () => {
+    const e = config.exposure!;
+    expect(e.kind).toBe("opened");
+    const d = scratch();
+    const at = (name: string, lines: unknown[]) => {
+      const p = join(d, name);
+      writeFileSync(p, lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
+      return p;
+    };
+    const skillText = "> **STOP.** Before dispatching the Review Army specialists, Read `~/.claude/skills/gstack/review/sections/review-army.md` and execute it";
+    const loaded = at("loaded.ndjson", [{ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: skillText }] } }]);
+    const ran = at("ran.ndjson", [{ type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: "t2", name: "Read", input: { file_path: "skills/gstack/review/sections/review-army.md" } }] } }]);
+    const s = (transcript: string, opened = true) => session("", "candidate", { transcript, opened });
+    expect(exposed(e, s(ran))).toBe(true);
+    expect(exposed(e, s(loaded))).toBe(false);
+    expect(exposed(e, s(ran, false))).toBe(false);
+  });
+});
