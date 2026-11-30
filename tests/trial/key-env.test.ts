@@ -8,7 +8,7 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { harborEnv } from "../../lanes/decision-routing/host/controller.ts";
-import { dropKeyEnv, isKeyEnv, keylessEnv, KNOWN_KEY_ENV } from "../../src/trial/env.ts";
+import { dropKeyEnv, fixtureEnvProblem, HARBOR_KEEP_ENV, isKeyEnv, KEY_SHAPE, keylessEnv, KNOWN_KEY_ENV, trialEnv, TrialEnvError, type EnvRole } from "../../src/trial/env.ts";
 
 const TOP = join(import.meta.dir, "../..");
 /** The key names configured on this project's machines (Capy project env, 2026-11-22). */
@@ -25,6 +25,30 @@ describe("the shared key filter", () => {
     const env: Record<string, string | undefined> = { ...planted(), ...keep };
     dropKeyEnv(env);
     expect(env).toEqual(keep);
+  });
+
+  /** The eval archive's names (Capy project env, 2026-11-29), and generic key-id and identity names from any issuer. */
+  const ARCHIVE = ["EVAL_ARCHIVE_S3_ENDPOINT", "EVAL_ARCHIVE_S3_BUCKET", "EVAL_ARCHIVE_S3_REGION", "EVAL_ARCHIVE_S3_ACCESS_KEY_ID", "EVAL_ARCHIVE_S3_SECRET_ACCESS_KEY", "EVAL_ARCHIVE_AGE_IDENTITY"];
+  const SHAPED = ["KEY_ID", "AWS_ACCESS_KEY_ID", "R2_ACCESS_KEY_ID", "SOME_VENDOR_KEY_ID", "AGE_IDENTITY", "SOME_SIGNING_IDENTITY", "EVAL_ARCHIVE_NEW_SETTING"];
+
+  // Value: protects=the eval archive's storage credentials and location never reach Harbor's process or a trial child; fails_when=an EVAL_ARCHIVE_ name, or a *_KEY_ID or *_IDENTITY name, passes keylessEnv or is accepted by trialEnv; why_new=EVAL_ARCHIVE_S3_ACCESS_KEY_ID, the archive's endpoint, bucket, region and age identity matched no key shape; seam=KNOWN_KEY_ENV, KEY_SHAPE, fixtureEnvProblem; no_claim=what the archive holds
+  test("drops and refuses every eval archive name and every *_KEY_ID or *_IDENTITY name", () => {
+    for (const k of [...ARCHIVE, ...SHAPED]) expect({ k, key: isKeyEnv(k) }).toEqual({ k, key: true });
+    for (const k of ARCHIVE) expect(KNOWN_KEY_ENV).toContain(k);
+    const keep = { PATH: "/usr/bin:/bin", HOME: "/home/u" };
+    const planted = Object.fromEntries([...ARCHIVE, ...SHAPED].map((k) => [k, "planted-not-a-key-" + k.toLowerCase()]));
+    expect(keylessEnv({ ...planted, ...keep })).toEqual(keep);
+    const env: Record<string, string | undefined> = { ...planted, ...keep };
+    dropKeyEnv(env);
+    expect(env).toEqual(keep);
+    const roles: EnvRole[] = ["setup", "agent", "check", "proxy"];
+    for (const k of [...ARCHIVE, ...SHAPED]) {
+      expect({ k, problem: fixtureEnvProblem(k) === null }).toEqual({ k, problem: false });
+      for (const role of roles) {
+        expect(() => trialEnv(role, { [k]: "x" }, [], planted)).toThrow(TrialEnvError);
+        if (role !== "proxy") expect(() => trialEnv(role, {}, [k], planted)).toThrow(TrialEnvError);
+      }
+    }
   });
 
   test("the decision-routing controller's Harbor env holds none of them", () => {
@@ -58,5 +82,28 @@ describe("every lane uses it", () => {
       const before = l.slice(0, l.indexOf("harbor run"));
       expect({ f, missing: KNOWN_KEY_ENV.filter((k) => !new RegExp("\\benv\\b[^|;&]*-u " + k + "\\b").test(before)) }).toEqual({ f, missing: [] });
     }
+  });
+  /** The shell form of KEY_SHAPE: every name in the caller's env that looks like a key, as env -u flags. */
+  const KEYUNSET = "keyunset=$(compgen -e | { grep -iE '" + KEY_SHAPE.source + "' || true; } | { grep -vxE '" + HARBOR_KEEP_ENV.join("|") + "' || true; } | sed 's/^/-u /' | tr '\\n' ' ')";
+
+  // Value: protects=a shell harbor run line drops every name shaped like a key, not only the listed ones; fails_when=a script runs harbor without env $keyunset, defines it from a pattern other than KEY_SHAPE, or the definition lets AWS_ACCESS_KEY_ID through; why_new=the env -u lists named keys only, so AWS_* or a future *_KEY_ID on a runner reached Harbor; seam=the keyunset line before each harbor run; no_claim=the scripts run end to end
+  test("each shell harbor run line also unsets every name shaped like a key", () => {
+    const files = tracked("*.sh").filter((f) => /\bharbor run\b/.test(readFileSync(join(TOP, f), "utf8")) && /-u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN/.test(readFileSync(join(TOP, f), "utf8")));
+    expect(files.length).toBeGreaterThanOrEqual(9);
+    for (const f of files) {
+      const lines = readFileSync(join(TOP, f), "utf8").split("\n");
+      lines.forEach((l, i) => {
+        if (!l.includes("-u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN")) return;
+        expect({ f, line: i + 1, uses: l.includes("env $keyunset-u ANTHROPIC_API_KEY"), defined: lines[i - 1]!.trim() === KEYUNSET }).toEqual({ f, line: i + 1, uses: true, defined: true });
+      });
+    }
+    const planted = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "R2_ACCESS_KEY_ID", "EVAL_ARCHIVE_S3_BUCKET", "EVAL_ARCHIVE_AGE_IDENTITY", "NEWVENDOR_API_KEY"];
+    const env = { PATH: process.env.PATH ?? "/usr/bin:/bin", KEEP_ME: "1", ...Object.fromEntries(HARBOR_KEEP_ENV.map((k) => [k, "planted-management-token"])), ...Object.fromEntries(planted.map((k) => [k, "planted-not-a-key"])) };
+    const r = spawnSync("bash", ["-c", "set -euo pipefail; " + KEYUNSET + "; env $keyunset bash -c 'compgen -e'"], { env, encoding: "utf8" });
+    expect(r.status).toBe(0);
+    const left = r.stdout.split("\n");
+    expect(left).toContain("KEEP_ME");
+    for (const k of HARBOR_KEEP_ENV) expect(left).toContain(k);
+    expect(planted.filter((k) => left.includes(k))).toEqual([]);
   });
 });
