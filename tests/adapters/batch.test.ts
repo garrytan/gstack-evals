@@ -280,18 +280,26 @@ describe("Anthropic Message Batches", () => {
     expect(s.spend.settle(lease)).toMatchObject({ ok: true, close: { spent_micros: 30 } });
   });
 
-  test("a torn last journal line recorded no act: readers skip it and the next append cuts it off", async () => {
+  test("a torn last journal line recorded no act: readers skip it, and a submit that runs into it fails closed before sending", async () => {
     const fake = fakeProvider("anthropic");
     const s = setup();
     const lease = batchLease(s, "anthropic", [opus("a")]);
     const client = createBatchClient({ provider: "anthropic", baseUrl: fake.url, apiKey: KEY, journal: s.journal, now: () => s.clock.now });
     appendFileSync(s.journal, JSON.stringify({ lease_id: lease.lease_id, batch_id: "lb_torn", event: "submit" }).slice(0, 30));
     expect(batchFigures(s.journal, lease.lease_id).batches).toBe(0);
-    await client.submit(lease, [opus("a")]);
-    const text = readFileSync(s.journal, "utf8");
-    expect(text.endsWith("\n") && text.trim().split("\n").every((l) => JSON.parse(l).batch_id !== "lb_torn")).toBe(true);
-    expect(batchFigures(s.journal, lease.lease_id).batches).toBe(1);
+    await expect(client.submit(lease, [opus("a")])).rejects.toMatchObject({ code: "E_SPEND_JOURNAL" });
+    expect(fake.calls).toEqual([]);
   });
+
+  test("two processes appending to one journal at once lose no complete line", async () => {
+    const s = setup();
+    const spend = join(import.meta.dir, "../../src/runner/spend.ts");
+    const writer = (lease: string, n: number, size: number) =>
+      Bun.spawn(["bun", "-e", "const { appendBatchLine } = await import(" + JSON.stringify(spend) + "); for (let i = 0; i < " + n + "; i++) appendBatchLine(" + JSON.stringify(s.journal) + ", { lease_id: " + JSON.stringify(lease) + ", batch_id: 'b' + i, event: 'submit', at: new Date().toISOString(), requests: Array.from({ length: " + size + " }, (_, k) => ({ custom_id: 'c' + k, model: 'm', worst_micros: 1 })) });"]);
+    const both = [writer("big", 100, 2000), writer("small", 1000, 0)];
+    expect(await Promise.all(both.map((p) => p.exited))).toEqual([0, 0]);
+    expect([batchLines(s.journal, "big").length, batchLines(s.journal, "small").length]).toEqual([100, 1000]);
+  }, 60_000);
 
   test("a settle that lands between a submit's checks stops the batch before it is sent, and the batch closes at zero", async () => {
     const fake = fakeProvider("anthropic");

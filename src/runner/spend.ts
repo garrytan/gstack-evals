@@ -13,7 +13,7 @@
 // batches and stops its submits in the journal first; admitBeside then opens the live retry's lease beside the batch
 // lease, on the same line item. The batch lease stays open at its whole reservation until its batches end and it closes,
 // so the item's cap bounds the held batch and the live retry together, and a retry that does not fit is a cap stop.
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, statSync, truncateSync, writeSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
 import { dirname } from "node:path";
 import type { ReasonCode } from "../errors/codes.ts";
 import type { TokenUsage } from "../types.ts";
@@ -118,23 +118,13 @@ function readLines<T>(path: string, skipTorn = false): T[] {
 
 /**
  * Appends one journal line and fsyncs it, and its directory when the file is new, so the line is on disk before the act it
- * records. A torn last line (no newline: a crash or a full disk while it was written) recorded no act, so readers skip it and
- * the next append cuts it off first.
+ * records. Readers skip a last line with no newline: it is still being written, or a crash or a full disk tore it, and
+ * either way it recorded no act yet. A torn line that a later append runs into makes the journal unreadable, so its
+ * leases fail closed; an append never cuts the file, because another process may be finishing that line.
  */
 export function appendBatchLine(journal: string, line: BatchLine): void {
   const fresh = !existsSync(journal);
   if (fresh) mkdirSync(dirname(journal), { recursive: true });
-  else {
-    const size = statSync(journal).size;
-    const last = Buffer.alloc(1);
-    const rd = openSync(journal, "r");
-    try {
-      if (size > 0) readSync(rd, last, 0, 1, size - 1);
-    } finally {
-      closeSync(rd);
-    }
-    if (size > 0 && last[0] !== 10) truncateSync(journal, readFileSync(journal).lastIndexOf(10) + 1);
-  }
   const fd = openSync(journal, "a");
   try {
     const bytes = Buffer.from(JSON.stringify(line) + "\n");
