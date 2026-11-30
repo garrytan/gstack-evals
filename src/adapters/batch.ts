@@ -252,15 +252,17 @@ export function createBatchClient(o: BatchClientOptions) {
   }
 
   /**
-   * Downloads a batch that ended, prices it, hands its answers to deliver and only then writes its download line, or its
-   * ended line when it has no result file. deliver persists the answers where the caller keeps them; if it throws, no line
-   * is written, the batch stays pending at its reservation and can be downloaded again, so a crash never drops paid
-   * results behind a finished download line. The done check and the line run under the journal's lock, so of two
-   * downloaders only one writes. A batch still running returns running and writes nothing. An OpenAI batch that ended
+   * Downloads a batch that ended, prices it, hands its answers and the result and error file texts (whose sha256, in that
+   * order, is the download line's result_sha256) to deliver, and only then writes its download line, or its ended line
+   * when it has no result file. deliver persists the answers where the caller keeps them; if it throws, no line is
+   * written, the batch stays pending at its reservation and can be downloaded again, so a crash never drops paid results
+   * behind a finished download line. deliver must be idempotent per batch_id (a write-once file named by it, say): two
+   * downloaders of one batch can both deliver, and the done check and the line run under the journal's lock, so only
+   * one writes the line and the other then fails with E_BATCH_LEASE. A batch still running returns running and writes nothing. An OpenAI batch that ended
    * with only an error file, which the provider says completed no request, is read from that error file. Results may
    * arrive after the lease expired: the line is written the same way and the lease closes through reconcileLate.
    */
-  async function download(lease: SpendLease, batch_id: string, deliver: (answers: BatchAnswer[], raw: string) => void | Promise<void>): Promise<{ state: "running" } | { state: "ended"; provider_status: string; answers: BatchAnswer[]; spent_micros: number; result_sha256: string | null; raw: string | null }> {
+  async function download(lease: SpendLease, batch_id: string, deliver: (answers: BatchAnswer[], raw: string, errors: string) => void | Promise<void>): Promise<{ state: "running" } | { state: "ended"; provider_status: string; answers: BatchAnswer[]; spent_micros: number; result_sha256: string | null; raw: string | null }> {
     const { submit, done } = submitted(lease, batch_id);
     if (done) throw new BatchError("E_BATCH_LEASE", "batch " + batch_id + " already has a download or ended line in " + o.journal);
     const p = await poll(lease, batch_id);
@@ -316,7 +318,7 @@ export function createBatchClient(o: BatchClientOptions) {
     const usage = answers.reduce((u, a) => (a.usage ? { input: u.input + a.usage.input, output: u.output + a.usage.output, reasoning: u.reasoning + a.usage.reasoning, cache_read: u.cache_read + a.usage.cache_read, cache_write: u.cache_write + a.usage.cache_write } : u), ZERO);
     const spent = answers.reduce((s, a) => s + a.charged_micros, 0);
     const result_sha256 = createHash("sha256").update(raw).update(errorText).digest("hex");
-    await deliver(answers, raw);
+    await deliver(answers, raw, errorText);
     line({ event: "download", spent_micros: spent, usage, result_sha256, state: p.provider_status });
     return { state: "ended", provider_status: p.provider_status, answers, spent_micros: spent, result_sha256, raw };
   }

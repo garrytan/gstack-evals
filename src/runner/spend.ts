@@ -14,14 +14,14 @@
 // lease, on the same line item. The batch lease stays open at its whole reservation until its batches end and it closes,
 // so the item's cap bounds the held batch and the live retry together, and a retry that does not fit is a cap stop.
 import { Database } from "bun:sqlite";
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
-import { dirname } from "node:path";
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, writeSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import type { ReasonCode } from "../errors/codes.ts";
 import type { TokenUsage } from "../types.ts";
 import { importSettlement, openLease, reconcileLease, settleLease, type RequireAdmission } from "./ledger/ledger.ts";
 import type { LocalLedger } from "./ledger/local.ts";
 import { isMicros, usd } from "./ledger/money.ts";
-import { remoteMount } from "./ledger/paths.ts";
+import { readMounts, remoteMount, type Mount } from "./ledger/paths.ts";
 import { LedgerError, syncDir, type CloseFile, type Quote } from "./ledger/record.ts";
 
 export const CAP_STOP_EXIT = 10;
@@ -150,23 +150,29 @@ const JOURNAL_LOCK_WAIT_MS = 30_000;
  * decides a journal line (submit's stop and reservation checks with its submit line, sent with its cancel check, cancel,
  * a stop-submits line, and download's done check with its download or ended line) runs inside it, so two processes
  * sharing a lease cannot both pass a check before either writes. The operating system drops the lock when its holder
- * dies, so a crash never strands it. fn must be synchronous and must not take the lock again. A journal on a network or
- * FUSE mount is refused, because the lock does not hold there.
+ * dies, so a crash never strands it. fn must be synchronous and must not take the lock again. The lock file sits beside
+ * the journal's real path, so a journal reached through a symlink takes the same lock. A journal on a network or FUSE
+ * mount is refused, because the lock does not hold there, and a lock that cannot be taken (still held after the wait,
+ * or a lock file SQLite cannot use) is E_SPEND_JOURNAL.
  */
-export function withJournalLock<T>(journal: string, fn: () => T): T {
-  const type = remoteMount(journal);
+export function withJournalLock<T>(journal: string, fn: () => T, mounts: Mount[] = readMounts()): T {
+  const type = remoteMount(journal, mounts);
   if (type) throw new LedgerError("E_SPEND_JOURNAL", "the batch journal " + journal + " is on a " + type + " mount, where its lock does not hold; keep it on a local disk");
   mkdirSync(dirname(journal), { recursive: true });
-  const db = new Database(journal + ".lock", { create: true });
+  const lock = join(realpathSync(dirname(journal)), basename(journal) + ".lock");
+  let db: Database | undefined;
   try {
+    db = new Database(lock, { create: true });
     db.exec("PRAGMA busy_timeout = " + JOURNAL_LOCK_WAIT_MS);
     db.exec("BEGIN IMMEDIATE");
-    try {
-      return fn();
-    } finally {
-      db.exec("ROLLBACK");
-    }
+  } catch (error) {
+    db?.close();
+    throw new LedgerError("E_SPEND_JOURNAL", "could not take the batch journal's lock " + lock + " within " + JOURNAL_LOCK_WAIT_MS / 1000 + "s: " + (error as Error).message);
+  }
+  try {
+    return fn();
   } finally {
+    db.exec("ROLLBACK");
     db.close();
   }
 }

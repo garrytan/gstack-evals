@@ -5,6 +5,7 @@
 // cancels first and fits the live retry inside the same cap.
 import { afterAll, describe, expect, test } from "bun:test";
 import { appendFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BatchError, batchJudgeRequest, batchWorstMicros, createBatchClient, type BatchProvider, type BatchRequest } from "../../src/adapters/batch.ts";
@@ -581,7 +582,10 @@ describe("hardening before production callers (GST-4328)", () => {
     const failed = (id: string) => JSON.stringify({ id: "r_" + id, custom_id: id, response: null, error: { code: "server_error" } });
     fake.end("completed", undefined, [failed("x1"), failed("x2")]);
     fake.latest().counts = { total: 2, completed: 0, failed: 2 };
-    const d = await client.download(lease, batch_id, keep);
+    const files: string[] = [];
+    const d = await client.download(lease, batch_id, (_answers, raw, errors) => void files.push(raw, errors));
+    expect(files[1]).toContain('"custom_id":"x2"');
+    expect(batchLines(s.journal, lease.lease_id).find((l) => l.event === "download")!.result_sha256).toBe(createHash("sha256").update(files[0]!).update(files[1]!).digest("hex"));
     expect(d).toMatchObject({ state: "ended", spent_micros: 0, answers: [{ custom_id: "x1", status: "errored", charged_micros: 0 }, { custom_id: "x2", status: "errored", charged_micros: 0 }] });
     expect(s.spend.settle(lease)).toMatchObject({ ok: true, close: { spent_micros: 0, unknown_micros: 0 } });
     const s2 = setup();

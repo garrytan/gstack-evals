@@ -1,12 +1,12 @@
 // Keyless tests for src/runner/spend.ts: admit and its cap stop, settle only from a metered journal, the 30-hour batch
 // lease and the late reconcile path.
 import { afterAll, describe, expect, test } from "bun:test";
-import { appendFileSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { recordApproval, recordStop, ledgerStatus } from "../../src/runner/ledger/ledger.ts";
 import { LocalLedger } from "../../src/runner/ledger/local.ts";
-import { appendBatchLine, batchFigures, CAP_STOP_EXIT, createSpend, LONG_LEASE_TTL_MS, type SpendLease } from "../../src/runner/spend.ts";
+import { appendBatchLine, batchFigures, CAP_STOP_EXIT, createSpend, LONG_LEASE_TTL_MS, withJournalLock, type SpendLease } from "../../src/runner/spend.ts";
 import type { LedgerReply } from "../../src/types.ts";
 
 const dirs: string[] = [];
@@ -189,6 +189,26 @@ describe("batch lease guards before production callers (GST-4328)", () => {
     expect(anyAdmit("loop-a", DOLLAR, { kind: "proxy" }, held.lease_id)).toMatchObject({ ok: false, code: "E_LEASE_UNSETTLED" });
     expect(s.spend.admitBeside(held, DOLLAR)).toMatchObject({ ok: false, code: "E_BATCH_FALLBACK" });
     expect(ledgerStatus(s.record, "loop-a")[0]!.committed_micros).toBe(DOLLAR);
+  });
+
+  test("a batch journal on a network or FUSE mount, or one whose lock cannot be taken, is E_SPEND_JOURNAL before any line", () => {
+    const s = setup();
+    const journal = join(s.dir, "batch.jsonl");
+    const line = { lease_id: "l", batch_id: "b", event: "submit" as const, at: T0.toISOString() };
+    const codeOf = (fn: () => unknown) => {
+      try {
+        fn();
+        return "ok";
+      } catch (error) {
+        return (error as { code?: string }).code + " " + (error as Error).message;
+      }
+    };
+    expect(codeOf(() => withJournalLock(journal, () => appendBatchLine(journal, line), [{ point: realpathSync(s.dir), type: "fuse.sshfs" }]))).toMatch(/^E_SPEND_JOURNAL .*fuse\.sshfs mount/);
+    mkdirSync(journal + ".lock");
+    expect(codeOf(() => withJournalLock(journal, () => appendBatchLine(journal, line)))).toMatch(/^E_SPEND_JOURNAL .*could not take/);
+    expect(existsSync(journal)).toBe(false);
+    const { held } = running(s);
+    expect(s.spend.settle(held)).toMatchObject({ ok: false, code: "E_SPEND_JOURNAL" });
   });
 
   test("reconcileLate on a live lease is refused before it stops the lease's submits; after expiry it closes the lease", () => {
