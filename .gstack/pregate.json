@@ -69,6 +69,9 @@
     }
   ],
   "dependencies": {
+    "archive/recipients.txt": [
+      "tests/archive/archive.test.ts"
+    ],
     "wiki/plans/2026-11-21-geva-568-skill-pack-h2h-sol-particle-prereg/**": [
       "tests/outcome-skills/h2hx-analysis.test.ts",
       "tests/outcome-skills/h2hx-codex-arms.test.ts",

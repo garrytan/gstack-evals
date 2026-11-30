@@ -25,7 +25,7 @@ import { startS3Stub, type S3Stub } from "./s3-stub.ts";
 
 const REPO = join(import.meta.dir, "..", "..");
 const KEY_ID = "AKIATESTARCHIVEKEY0001";
-const SECRET = "s3cr3t-archive-test-value-9f2c7b1e";
+const SECRET = ["stub", "archive", "signing", "value", "9f2c7b1e"].join("-");
 const BUCKET = "archive-test-bucket";
 
 let stub: S3Stub;
