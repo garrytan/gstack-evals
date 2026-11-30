@@ -2466,3 +2466,158 @@ describe("OpenRouter billed cost in the journal", () => {
   });
 });
 
+describe("slot-level in-flight reservation queue (reservationWaitMs)", () => {
+  const bigBody = { model: "claude-opus-5-5", max_tokens: 32_000, messages: [{ role: "user", content: "hi" }] };
+
+  test("constructor validates reservationWaitMs and rejects combining it with reservationBoundRetry", () => {
+    const dir = mkdtempSync(join(tmpdir(), "u3-queue-opt-"));
+    dirs.push(dir);
+    const base: ProxyOptions = { ledger: new FakeLedger(), leaseId: "l1", host: "127.0.0.1", managementSocket: join(dir, "m.sock"), managementToken: MANAGEMENT, journal: join(dir, "j.ndjson"), retry: { attempts: 1, elapsed_ms: 1000 }, env: {} };
+    expect(() => new MeteringProxy({ ...base, reservationWaitMs: -1 })).toThrow(/^E_USAGE: /);
+    expect(() => new MeteringProxy({ ...base, reservationWaitMs: 1.5 })).toThrow(/^E_USAGE: /);
+    expect(() => new MeteringProxy({ ...base, reservationWaitMs: 1000, reservationBoundRetry: true })).toThrow(/^E_USAGE: /);
+  });
+
+  test("concurrent overlap queues until an in-flight call settles (including on 4xx error) and succeeds within both slot allowance and lease cap", async () => {
+    const singleWorst = reservationMicros(priceRequest("anthropic", bigBody, 32_000, "/v1/messages"));
+    const allowance = Math.floor(singleWorst * 1.5);
+    let releaseFirst = () => {};
+    let releaseSecond = () => {};
+    let firstArrived = () => {};
+    let secondArrived = () => {};
+    const firstGate = new Promise<void>(r => (releaseFirst = r));
+    const secondGate = new Promise<void>(r => (releaseSecond = r));
+    const firstIn = new Promise<void>(r => (firstArrived = r));
+    const secondIn = new Promise<void>(r => (secondArrived = r));
+    let n = 0;
+    const tightLedger = new FakeLedger(allowance);
+    const t = setup(async () => {
+      const k = ++n;
+      if (k === 1) {
+        firstArrived();
+        await firstGate;
+        return ok({ input_tokens: 10, output_tokens: 10 });
+      }
+      if (k === 2) {
+        secondArrived();
+        await secondGate;
+        return Response.json({ error: { message: "bad input" } }, { status: 400 });
+      }
+      return ok({ input_tokens: 10, output_tokens: 10 });
+    }, { ledger: tightLedger, reservationWaitMs: 5_000, retry: { attempts: 1, elapsed_ms: 10_000 } });
+    const a = t.bind({ allowance_micros: allowance });
+    const r1 = t.call(a.slot, a.token, undefined, bigBody);
+    await firstIn;
+    const r2 = t.call(a.slot, a.token, undefined, bigBody);
+    await Bun.sleep(25); // gstack-timing-ok: confirm queued call stays blocked while in-flight call holds the gate
+    expect(t.calls).toHaveLength(1);
+    releaseFirst();
+    expect((await r1).status).toBe(200);
+    await secondIn;
+    const r3 = t.call(a.slot, a.token, undefined, bigBody);
+    await Bun.sleep(25); // gstack-timing-ok: confirm third call stays blocked while second call holds the gate
+    expect(t.calls).toHaveLength(2);
+    releaseSecond();
+    expect((await r2).status).toBe(400);
+    expect((await r3).status).toBe(200);
+    const meter = await t.proxy.finalize(a.meter_id);
+    expect(meter).toMatchObject({ requests: 3, refused: 0, allowance_stops: 0, undrained: 0 });
+  });
+
+  test("real allowance exhaustion refuses 402 E_ALLOWANCE immediately without waiting, including when an in-flight call settles as unknown", async () => {
+    const singleWorst = reservationMicros(priceRequest("anthropic", bigBody, 32_000, "/v1/messages"));
+    const allowance = Math.floor(singleWorst * 1.5);
+    let releaseFirst = () => {};
+    let firstArrived = () => {};
+    const firstGate = new Promise<void>(r => (releaseFirst = r));
+    const firstIn = new Promise<void>(r => (firstArrived = r));
+    let n = 0;
+    const t = setup(async () => {
+      const k = ++n;
+      if (k === 1) {
+        firstArrived();
+        await firstGate;
+        throw new Error("connection dropped");
+      }
+      return ok({ input_tokens: 10, output_tokens: 10 });
+    }, { reservationWaitMs: 60_000, retry: { attempts: 1, elapsed_ms: 10_000 } });
+    const a = t.bind({ allowance_micros: allowance });
+    const r1 = t.call(a.slot, a.token, undefined, bigBody);
+    await firstIn;
+    const r2 = t.call(a.slot, a.token, undefined, bigBody);
+    await Bun.sleep(25); // gstack-timing-ok: confirm queued call stays blocked until in-flight call settles as unknown
+    expect(t.calls).toHaveLength(1);
+    const startedWake = Date.now();
+    releaseFirst();
+    expect((await r1).status).toBe(502);
+    await expectProblem(await r2, 402, "E_ALLOWANCE");
+    // gstack-timing-ok: contract is immediate refusal on exhaustion rather than waiting out the 60s reservationWaitMs
+    expect(Date.now() - startedWake).toBeLessThan(2000);
+    const startedImmediate = Date.now();
+    await expectProblem(await t.call(a.slot, a.token, undefined, bigBody), 402, "E_ALLOWANCE");
+    // gstack-timing-ok: contract is immediate refusal on settled exhaustion rather than waiting out 60s
+    expect(Date.now() - startedImmediate).toBeLessThan(2000);
+    const meter = await t.proxy.finalize(a.meter_id);
+    expect(meter).toMatchObject({ requests: 1, unknown: 1, refused: 2, allowance_stops: 2, undrained: 0 });
+  });
+
+  test("client abort, bounded timeout, and unbind clean up queued waiters with no stuck waiters or leaked reservations", async () => {
+    const singleWorst = reservationMicros(priceRequest("anthropic", bigBody, 32_000, "/v1/messages"));
+    const allowance = Math.floor(singleWorst * 1.5);
+    let release = () => {};
+    let arrived = () => {};
+    const gate = new Promise<void>(r => (release = r));
+    const firstIn = new Promise<void>(r => (arrived = r));
+    let n = 0;
+    const t = setup(async () => {
+      if (++n === 1) {
+        arrived();
+        await gate;
+      }
+      return ok({ input_tokens: 10, output_tokens: 10 });
+    }, { reservationWaitMs: 80, retry: { attempts: 1, elapsed_ms: 10_000 } });
+    const a = t.bind({ allowance_micros: allowance });
+    const r1 = t.call(a.slot, a.token, undefined, bigBody);
+    await firstIn;
+
+    const ac = new AbortController();
+    const aborted = fetch(`http://127.0.0.1:${t.proxy.port}/${a.slot}/anthropic/v1/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-api-key": a.token },
+      body: JSON.stringify(bigBody),
+      signal: ac.signal,
+    });
+    await Bun.sleep(15); // gstack-timing-ok: give client request time to enter the slot queue before aborting
+    ac.abort();
+    await expect(aborted).rejects.toThrow();
+
+    await expectProblem(await t.call(a.slot, a.token, undefined, bigBody), 402, "E_ALLOWANCE");
+    release();
+    expect((await r1).status).toBe(200);
+    expect((await t.call(a.slot, a.token, undefined, bigBody)).status).toBe(200);
+    const meter = await t.proxy.finalize(a.meter_id);
+    expect(meter).toMatchObject({ requests: 2, refused: 1, allowance_stops: 1, undrained: 0 });
+    expect([...t.ledger.reservations.values()].every(r => r.state === "settled")).toBe(true);
+
+    let releaseU = () => {};
+    let arrivedU = () => {};
+    const gateU = new Promise<void>(r => (releaseU = r));
+    const inU = new Promise<void>(r => (arrivedU = r));
+    const u = setup(async () => {
+      arrivedU();
+      await gateU;
+      return ok({ input_tokens: 10, output_tokens: 10 });
+    }, { reservationWaitMs: 60_000, retry: { attempts: 1, elapsed_ms: 10_000 } });
+    const b = u.bind({ allowance_micros: allowance });
+    const u1 = u.call(b.slot, b.token, undefined, bigBody);
+    await inU;
+    const u2 = u.call(b.slot, b.token, undefined, bigBody);
+    await Bun.sleep(20);
+    u.proxy.unbind(b.slot);
+    await expectProblem(await u2, 403, "E_SLOT_DENIED");
+    releaseU();
+    expect((await u1).status).toBe(200);
+    expect(await u.proxy.finalize(b.meter_id)).toMatchObject({ requests: 1, refused: 1, allowance_stops: 0, undrained: 0 });
+  });
+});
+

@@ -11,6 +11,7 @@ import { exportLease, ledgerStatus } from "../../runner/ledger/ledger.ts";
 import { rigAdmission } from "../../rig/admission.ts";
 import { ledgerPath, recordPath } from "../../runner/ledger/paths.ts";
 import { LedgerError, type LeaseFile } from "../../runner/ledger/record.ts";
+import { DEFAULT_RESERVATION_WAIT_MS } from "../../runner/proxy/metering-proxy.ts";
 import { CAP_STOP_EXIT } from "../../runner/spend.ts";
 import { recipeHash, recipeInputs } from "../../rig/recipe.ts";
 import { stackKind } from "../../arms/stacks.ts";
@@ -56,7 +57,8 @@ export const REVIEW_UNITS_HELP = [
   "    [--plan <lens> [--arm-models <arm>=<model>[,<model>]...]] [--sealed-root <dir>]",
   "    [--system-prompt <arm>=sdk-default|claude-code-preset]... [--told-prefix <arm>=<file>]... [--render <arm>=interactive|unattended]...",
   "    [--max-turns <n>] [--session-kind unattended | --arm-session-kind <arm>=unattended...] [--cap-stops] [--reader-map <file>] [--background-wait <s>]",
-  "    [--pr-context <dir>] [--host claude|codex --codex-arms <file> [--upstream <url>]]",
+  "    [--pr-context <dir>] [--no-voice] [--allow-coverage-gaps] [--no-retain-trees]",
+  "    [--host claude|codex --codex-arms <file> [--upstream <url>]]",
   "",
   "--plan ceo runs plan units (a plan suite): arms none, lens, placebo, gstack=<repo>@<sha>, gstack-<suffix>=<repo>@<sha> (a second",
   "gstack arm, which needs a --told-prefix) and gstack-auto=<repo>@<sha>, each with its plan line and the frozen plan output",
@@ -114,11 +116,13 @@ export const REVIEW_UNITS_HELP = [
   "--allow-coverage-gaps, code units only, keeps coverage gaps in arm.json and logs GAPS without adding E_COVERAGE_GAP",
   "to stops, so a completed grid with an isolated timeout, upstream failure or malformed output exits 0 instead of 2;",
   "real CAP_STOP and E_CACHE_STALE stops still exit 10 and 2.",
+  "--no-retain-trees skips archiving each built unit tree tarball under <state>/retained/trees (units.json records",
+  "retained: null while keeping tree_sha256); intended for dev quick looks where unit trees are not retained for replay.",
 ].join("\n");
 
 const VALUE = new Set(["--host", "--codex-arms", "--upstream", "--suite", "--passes", "--out", "--ledger", "--record", "--item", "--spend-cap", "--lease", "--repair", "--parallel", "--timeout", "--allowance", "--severity-map", "--policy", "--date", "--plan", "--sealed-root", "--max-turns", "--session-kind", "--reader-map", "--background-wait", "--pr-context"]);
 const LIST = new Set(["--units", "--arms", "--models", "--source", "--base-branch", "--install", "--test", "--arm-models", "--system-prompt", "--told-prefix", "--render", "--arm-session-kind"]);
-const BOOL = new Set(["--resume", "--dry-run", "--cap-stops", "--no-voice", "--allow-coverage-gaps"]);
+const BOOL = new Set(["--resume", "--dry-run", "--cap-stops", "--no-voice", "--allow-coverage-gaps", "--no-retain-trees"]);
 
 class Usage extends Error {}
 
@@ -328,6 +332,7 @@ async function reviewUnits(argv: string[], io: Io, env: Env): Promise<number> {
   if (capStops && lens) throw new Usage("--cap-stops runs on code units, not with --plan");
   const noVoice = flags.has("--no-voice");
   const allowCoverageGaps = flags.has("--allow-coverage-gaps");
+  const noRetainTrees = flags.has("--no-retain-trees");
   if (allowCoverageGaps && lens) throw new Usage("--allow-coverage-gaps runs on code units, not with --plan");
   const prDir = one("--pr-context");
   if (prDir !== null && lens) throw new Usage("--pr-context runs on code units, not with --plan");
@@ -482,6 +487,7 @@ async function reviewUnits(argv: string[], io: Io, env: Env): Promise<number> {
     if (capStops) io.out("cap stops: a code session the turn cap or the allowance ends is recorded as turn_cap or allowance_stop and scored on the findings it wrote before the stop");
     if (noVoice) io.out("voice: off (--no-voice); Claude Code arms run without a Codex second-model voice");
     if (allowCoverageGaps) io.out("coverage gaps: kept in arm.json without stopping the run (--allow-coverage-gaps)");
+    if (noRetainTrees) io.out("unit trees: not retained under <state>/retained/trees (--no-retain-trees)");
     if (prDir !== null) io.out("pr context " + resolve(prDir) + ": each unit's pr.md after the told prompt's first paragraph; told pr template sha256 " + TOLD_PR_SHA256);
     if (mapPin) io.out("reader map " + mapPin.file + " (sha256 " + mapPin.sha256 + ", gstack " + mapPin.gstack.repo + "@" + mapPin.gstack.sha + ")");
     io.out("worst case at the allowance: " + usd(arms.reduce((s, a) => s + modelsOf(a.name).reduce((t, m) => t + perSession(m) * units.length * passes, 0), 0)) + "; spend cap " + (cap === null ? "none" : usd(cap)));
@@ -522,7 +528,7 @@ async function reviewUnits(argv: string[], io: Io, env: Env): Promise<number> {
       const repo = buildUnitRepo({ unit: u, source: sources.get(u.repo)!, dest: join(root, "repo"), ...(branches.has(u.repo) ? { baseBranch: branches.get(u.repo)! } : {}) });
       const hp = historyProblems(repo.dir, repo);
       if (hp.length) throw new UnitError("E_UNIT_REPO", hp.map((p) => u.id + ": " + p));
-      const built = buildUnitTree({ repo, task, dest: tree, image: pin.pin.tag, test: lens ? null : (tests.get(u.repo) ?? "bun test"), ...(lens ? { install: null } : installs.has(u.repo) ? { install: installs.get(u.repo)! } : {}), scratch: join(out, "units", ".scratch"), retain: join(state, "retained"), docker });
+      const built = buildUnitTree({ repo, task, dest: tree, image: pin.pin.tag, test: lens ? null : (tests.get(u.repo) ?? "bun test"), ...(lens ? { install: null } : installs.has(u.repo) ? { install: installs.get(u.repo)! } : {}), scratch: join(out, "units", ".scratch"), retain: noRetainTrees ? null : join(state, "retained"), docker });
       rmSync(repo.dir, { recursive: true, force: true });
       if (built.problems.length) throw new UnitError("E_UNIT_IMAGE", built.problems.map((p) => u.id + ": " + p));
       const check = built.install && built.test ? { install: built.install.command, test: built.test.command, passed: built.test.passed } : null;
@@ -547,7 +553,7 @@ async function reviewUnits(argv: string[], io: Io, env: Env): Promise<number> {
   const call = { host, arms: resolved, tasks, out: { path: out, rule: "--out" }, ledger: ledgerPath(one("--ledger") ?? undefined, env), record: recordPath(one("--record") ?? undefined, env), item, runId, models, policy: policy as LoadedPolicy };
   const codexConfig = codexArms ? Object.fromEntries(Object.entries(codexArms.arms).filter(([, a]) => Object.keys(a.gstack_config).length).map(([name, a]) => [name, a.gstack_config])) : {};
   const gstackConfig = { ...(ceo && specs.some((a) => a.name === ENFORCED_ARM) ? { [ENFORCED_ARM]: GATE_CONFIG } : {}), ...codexConfig };
-  const build = () => dockerRig(call, { env: upstream !== null ? { ...env, ANTHROPIC_API_KEY: "stub-not-a-key", OPENAI_API_KEY: "stub-not-a-key", OPENROUTER_API_KEY: "stub-not-a-key" } : env, skill: null, skills, nonce: randomBytes(6).toString("hex"), cap, ...(held ? { lease: held.lease_id } : {}), ...(lens || host === "codex" || noVoice ? { voice: false } : {}), sources: [...sources.values()].map((p) => resolve(p)), ...(Object.keys(gstackConfig).length ? { gstackConfig } : {}), ...(upstream !== null ? { upstream } : {}), ...(host === "codex" ? { requestFields: ["reasoning"] } : {}) });
+  const build = () => dockerRig(call, { env: upstream !== null ? { ...env, ANTHROPIC_API_KEY: "stub-not-a-key", OPENAI_API_KEY: "stub-not-a-key", OPENROUTER_API_KEY: "stub-not-a-key" } : env, skill: null, skills, nonce: randomBytes(6).toString("hex"), cap, ...(held ? { lease: held.lease_id } : {}), ...(lens || host === "codex" || noVoice ? { voice: false } : {}), sources: [...sources.values()].map((p) => resolve(p)), ...(Object.keys(gstackConfig).length ? { gstackConfig } : {}), ...(upstream !== null ? { upstream } : {}), ...(host === "codex" ? { requestFields: ["reasoning"] } : {}), reservationWaitMs: DEFAULT_RESERVATION_WAIT_MS });
   const guarded = held ? await guardedRig(build) : null;
   if (guarded?.terminated) {
     await guarded.terminated;

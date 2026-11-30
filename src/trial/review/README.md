@@ -38,8 +38,9 @@ A unit repository is built from a full local clone (`--source <owner/repo>=<path
 The unit tree is the repository plus its dependencies. The install command (`--install`, default
 `bun install --frozen-lockfile`) runs in a builder container on the trial image with egress, at /work/<task id>, the path
 the agent sees. The unit's own test command (`--test`, default `bun test`) then runs with --network none on a throwaway
-copy. A failure refuses with E_UNIT_IMAGE, and the unit is dropped for every arm alike. The tree is kept by digest
-(retainTree) and its dirTreeSha256 is the session key's fixture tree.
+copy. A failure refuses with E_UNIT_IMAGE, and the unit is dropped for every arm alike. By default the tree is kept by
+digest (retainTree) and its dirTreeSha256 is the session key's fixture tree; `--no-retain-trees` skips writing the
+tarball under `<state>/retained/trees` (recording `retained: null` while still computing `tree_sha256`) for dev quick looks.
 
 ## A run
 
@@ -116,8 +117,17 @@ Every default keeps a frozen preregistration's run as it was: same options, same
   it prints the kind.
 
 - `--allowance <usd>`: each session's spend cap on its proxy slot. Left out, a session gets SESSION_ALLOWANCE (1.6M input
-  and 32k output tokens) at its model's price, $7.04 on Opus 5.5. The proxy refuses a call whose worst case the slot's
-  allowance cannot hold (E_ALLOWANCE).
+  and 32k output tokens) at its model's price, $7.04 on Opus 5.5. The proxy enables its slot-level in-flight queue
+  (`DEFAULT_RESERVATION_WAIT_MS`, 120 s), so a concurrent call that fits the slot's remaining settled allowance waits for
+  an in-flight reservation on that slot to settle instead of failing transiently, while real allowance exhaustion still
+  returns 402 E_ALLOWANCE immediately.
+- `--no-voice`, host claude only: turns off the Codex second-model voice so Claude Code code-unit arms run without
+  binding a second provider or requiring OPENAI_API_KEY; recorded in `run.json`.
+- `--allow-coverage-gaps`, code units only: records coverage gaps in `arm.json` without adding `E_COVERAGE_GAP` to
+  `stops`, so a completed grid with an isolated timeout, upstream failure or malformed output exits 0 instead of 2 while
+  `CAP_STOP` and `E_CACHE_STALE` still exit 10 and 2.
+- `--no-retain-trees`: skips archiving each built unit tree tarball under `<state>/retained/trees` (`units.json`
+  records `retained: null` while keeping `tree_sha256`), reducing peak disk use on dev quick looks.
 - `--cap-stops`, code units only: cap stops (below). Off by default.
 - `--reader-map <file>`, code units only: reader rows (below). Every gstack stack arm must run the map's gstack commit
   and be told /review, whose readers the map names.

@@ -585,9 +585,11 @@ describe("review-units runner preflight flags (GST-4361)", () => {
     const rVoice = reviewUnitsRunner(withVoice as never, { root: "/repo" });
     const argvsDefault = rDefault.plan(request("/try", withTests));
     expect(argvsDefault[0]).toContain("--allow-coverage-gaps");
+    expect(argvsDefault[0]).toContain("--no-retain-trees");
     expect(argvsDefault[0]).toContain("--no-voice");
     expect(argvsDefault[0]!.slice(argvsDefault[0]!.indexOf("--test"), argvsDefault[0]!.indexOf("--test") + 2)).toEqual(["--test", "garrytan/gstack=true"]);
     expect(argvsDefault[1]).toContain("--allow-coverage-gaps");
+    expect(argvsDefault[1]).toContain("--no-retain-trees");
     expect(argvsDefault[1]).not.toContain("--no-voice");
     const argvsVoice = rVoice.plan(request("/try", withVoice));
     expect(argvsVoice[0]).not.toContain("--no-voice");
@@ -630,6 +632,48 @@ describe("review-units runner preflight flags (GST-4361)", () => {
     expect(sessions).toHaveLength(1);
     expect(sessions[0]!.arm).toBe("candidate");
     expect(readFileSync(join(stepDir, "review-units-claude.log"), "utf8")).toContain("stub-ok");
+  });
+
+  test("cleans <out>/units/*/tree and .scratch after success and failure while keeping unit.json, units.json, cells.ndjson, and propagates cost.refused", async () => {
+    const c = loopConfig();
+    const okDir = scratch();
+    const execOk: Exec = async (argv) => {
+      const out = argv[argv.indexOf("--out") + 1]!;
+      mkdirSync(join(out, "units", "gstack-3596-0be7c3d4", "tree", "node_modules"), { recursive: true });
+      mkdirSync(join(out, "units", ".scratch", "tmp-copy"), { recursive: true });
+      writeFileSync(join(out, "units", "gstack-3596-0be7c3d4", "tree", "node_modules", "big.bin"), "payload");
+      writeFileSync(join(out, "units", "gstack-3596-0be7c3d4", "unit.json"), "{}");
+      writeFileSync(join(out, "units.json"), JSON.stringify({ units: [{ id: "t1", task: "gstack-3596-0be7c3d4" }] }));
+      const rows = [
+        JSON.stringify({ cell: { model: "claude-opus-5-5", arm: "candidate", unit: "t1", pass: 1 }, record: { opened: true, check: null, termination: { kind: "completed" } }, cost: { meter_id: "m1", all: { spent_micros: 100 }, voice: null, refused: 2 } }),
+        JSON.stringify({ cell: { model: "claude-opus-5-5", arm: "best", unit: "t1", pass: 1 }, record: { opened: true, check: null, termination: { kind: "completed" } }, cost: { meter_id: "m2", all: { spent_micros: 100 }, voice: null, refused: 0 } }),
+      ];
+      writeFileSync(join(out, "cells.ndjson"), rows.join("\n") + "\n");
+      return 0;
+    };
+    const sessions = await reviewUnitsRunner(c as never, { root: "/repo", exec: execOk }).run({ ...request(okDir, c), arms: [{ role: "candidate", sha: SHA(1) }, { role: "best", sha: SHA(1) }], tasks: ["t1"], trials: 1 });
+    const outOk = join(okDir, "review-units-claude");
+    expect(existsSync(join(outOk, "units", "gstack-3596-0be7c3d4", "tree"))).toBe(false);
+    expect(existsSync(join(outOk, "units", ".scratch"))).toBe(false);
+    expect(existsSync(join(outOk, "units", "gstack-3596-0be7c3d4", "unit.json"))).toBe(true);
+    expect(existsSync(join(outOk, "units.json"))).toBe(true);
+    expect(existsSync(join(outOk, "cells.ndjson"))).toBe(true);
+    expect(sessions.find((s) => s.arm === "candidate")!.refused).toBe(2);
+    expect(sessions.find((s) => s.arm === "best")!.refused).toBeUndefined();
+
+    const failDir = scratch();
+    const execFail: Exec = async (argv) => {
+      const out = argv[argv.indexOf("--out") + 1]!;
+      mkdirSync(join(out, "units", "gstack-3596-0be7c3d4", "tree"), { recursive: true });
+      mkdirSync(join(out, "units", ".scratch"), { recursive: true });
+      writeFileSync(join(out, "units", "gstack-3596-0be7c3d4", "unit.json"), "{}");
+      return 2;
+    };
+    await expect(reviewUnitsRunner(c as never, { root: "/repo", exec: execFail }).run({ ...request(failDir, c), arms: [{ role: "candidate", sha: SHA(1) }], tasks: ["t1"], trials: 1 })).rejects.toThrow(/exited 2/);
+    const outFail = join(failDir, "review-units-claude");
+    expect(existsSync(join(outFail, "units", "gstack-3596-0be7c3d4", "tree"))).toBe(false);
+    expect(existsSync(join(outFail, "units", ".scratch"))).toBe(false);
+    expect(existsSync(join(outFail, "units", "gstack-3596-0be7c3d4", "unit.json"))).toBe(true);
   });
 });
 

@@ -319,10 +319,11 @@ describe("review-units --host codex (keyless)", () => {
     };
     const base = ["--suite", "gsta167-14pr", "--units", "3596", "--arms", "none", "--models", "claude-opus-5-5", "--source", "garrytan/gstack=/nowhere", "--out", out, "--dry-run", "--spend-cap", "10"];
     try {
-      const dry = await run([...base, "--no-voice", "--allow-coverage-gaps"]);
+      const dry = await run([...base, "--no-voice", "--allow-coverage-gaps", "--no-retain-trees"]);
       expect(dry.code).toBe(0);
       expect(dry.out).toContain("voice: off (--no-voice)");
       expect(dry.out).toContain("coverage gaps: kept in arm.json without stopping the run (--allow-coverage-gaps)");
+      expect(dry.out).toContain("unit trees: not retained under <state>/retained/trees (--no-retain-trees)");
       const codexArmsFile = join(dir, "arms.json");
       writeFileSync(codexArmsFile, codexArmsText(["c-on", "c-none"]));
       expect((await run(["--suite", "gsta167-14pr", "--units", "3596", "--models", "gpt-6.1-sol", "--out", out, "--source", "garrytan/gstack=/nowhere", "--host", "codex", "--arms", armRef("c-on"), armRef("c-none"), "--codex-arms", codexArmsFile, "--no-voice", "--dry-run"])).err).toMatch(/^E_USAGE.*--no-voice.*claude only/);
