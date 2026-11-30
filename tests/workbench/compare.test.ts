@@ -303,6 +303,45 @@ describe("candidate tries", () => {
     expect(s.rows().at(-1)).toMatchObject({ kind: "incomplete", code: "CAP_STOP", stage: "grid-claude", paid_micros: 1_500_000 });
   });
 
+  test("after a cap stop, the next try is refused until an override with the owner's words is given", async () => {
+    const s = await afterTryZero();
+    s.fake.capStop = "throw";
+    expect(await runTry(s.loop, { skill_sha: GOOD, plan: PLAN }, s.deps)).toBe(10);
+    s.fake.capStop = undefined;
+    s.fake.calls.length = 0;
+    const before = s.rows().length;
+    expect(await runTry(s.loop, { skill_sha: GOOD, plan: PLAN }, s.deps)).toBe(2);
+    expect(s.err.at(-1)).toMatch(/^E_LOOP_CAPPED loop review-r1's try 1 stopped at a cap/);
+    expect(await runTry(s.loop, { skill_sha: GOOD, plan: PLAN, dry_run: true }, s.deps)).toBe(2);
+    expect(s.rows()).toHaveLength(before);
+    expect(s.fake.calls).toEqual([]);
+    const words = { words: "the cap stop was the old proxy; try again", by: "Captain", source: "GEVA-2" };
+    expect(await runTry(s.loop, { skill_sha: GOOD, plan: PLAN, override: words }, s.deps)).toBe(0);
+    expect(s.rows().filter((r) => r.kind === "override")).toMatchObject([{ try: 2, quotes: [words] }]);
+    expect(await runTry(s.loop, { skill_sha: BAD, plan: PLAN }, s.deps)).toBe(0);
+  });
+
+  test("an L1 try refuses to start while its ledger port is taken, before it records anything, and checks again before launch.sh", async () => {
+    const l1 = { kind: "l1" as const, task_set: "x", timeout_s: 3600, evals_sha: hex(2), prepare_argv: ["bun", "prepare.ts"], table_config: "l1/table.json", arm_map: { candidate: "a", best: "b", none: "none" }, vm_usd_per_hour: 0.5, vm_reserve_hours: 2 };
+    const s = await opened({ config: { runner: l1, exposure: { kind: "harness", min_rate: 0.5 } } });
+    mkdirSync(join(s.dir, "l1"), { recursive: true });
+    writeFileSync(join(s.dir, "l1", "table.json"), JSON.stringify({ jobs: [{ dir: "{run}/pulled/jobs" }], sessions: ["{run}/pulled/out/proxy-sessions.jsonl"] }));
+    const ran: string[] = [];
+    const probed: string[] = [];
+    let taken = [true];
+    s.deps.runner = (c) => l1Runner(c as never, { root: s.dir, env: {}, portTaken: (host, port) => (probed.push(host + ":" + port), taken.shift() ?? true), checkout: () => ({ head: hex(2), dirty: false }), exec: async (argv) => (ran.push(argv[1]!), 0) });
+    const before = s.rows().length;
+    const aa = "how noisy is one try|sets the noise floor|keep if delta > noise";
+    expect(await runTry(s.loop, { skill_sha: BASE, plan: aa }, s.deps)).toBe(2);
+    expect(s.err.at(-1)).toMatch(/^E_LEDGER_PORT_BUSY 127\.0\.0\.1:9911 is already taken/);
+    expect(s.rows()).toHaveLength(before);
+    expect(probed).toEqual(["127.0.0.1:9911"]);
+    taken = [false];
+    expect(await runTry(s.loop, { skill_sha: BASE, plan: aa }, s.deps)).toBe(2);
+    expect(s.err.at(-1)).toMatch(/^E_TRY_INCOMPLETE .*E_LEDGER_PORT_BUSY launch\.sh was not started/);
+    expect(ran.some((a) => a.endsWith("launch.sh"))).toBe(false);
+  });
+
   test("a 21st try is refused without an override, and an override is recorded with its words", async () => {
     const s = await afterTryZero();
     const p = loopPaths(s.loop);
@@ -554,7 +593,7 @@ describe("final hardening before try 0 (GST-4300)", () => {
       mkdirSync(join(s.dir, "l1"), { recursive: true });
       writeFileSync(join(s.dir, "l1", "table.json"), JSON.stringify({ jobs: [{ dir: "{run}/pulled/jobs" }], sessions: ["{run}/pulled/out/proxy-sessions.jsonl"] }));
       let launches = 0;
-      s.deps.runner = (c) => l1Runner(c as never, { root: s.dir, checkout: () => ({ head: hex(2), dirty: false }), exec: async (argv, o) => {
+      s.deps.runner = (c) => l1Runner(c as never, { root: s.dir, portTaken: () => false, checkout: () => ({ head: hex(2), dirty: false }), exec: async (argv, o) => {
         if (!argv.some((a) => a.endsWith("launch.sh"))) return 0;
         launches++;
         writeFileSync(o.log, "vm: lw-try0\n");
@@ -568,6 +607,8 @@ describe("final hardening before try 0 (GST-4300)", () => {
       expect(await runTry(s.loop, { skill_sha: BASE, plan: "how noisy is one try|sets the noise floor|keep if delta > noise" }, s.deps)).toBe(cap ? 10 : 2);
       expect(launches).toBe(1);
       expect(s.err.at(-1)).toMatch(cap ? /^CAP_STOP .*VM lw-try0 may still be up.*stays open and is not settled/ : /^E_TRY_INCOMPLETE .*VM lw-try0 may still be up.*stays open and is not settled/);
+      expect(s.err.at(-1)).toContain("closes through reconcileLate, with the owner's words, once it expires");
+      expect(s.err.at(-1)).not.toContain("close the lease");
       const row = s.rows().at(-1)!;
       const lease = (row.leases as { lease_id: string; reserved_micros: number; spent_micros: number | null; unknown_micros: number | null; held?: boolean }[])[0]!;
       expect(row).toMatchObject({ kind: "incomplete", stage: "smoke-claude", paid_micros: lease.reserved_micros });

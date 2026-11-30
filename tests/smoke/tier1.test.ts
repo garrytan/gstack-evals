@@ -23,7 +23,7 @@ const tmp = () => {
 };
 const TWO_HOSTS: Partial<LoopConfig> = { models: [{ id: "claude-opus-5-5", host: "claude" }, { id: "gpt-6.2-sol", host: "codex" }], runner: { ...loopConfig().runner, codex_arms: "codex-arms.json" } as LoopConfig["runner"], dev_slice: { tasks: ["t1", "t2", "t3", "t4", "t5", "t6"], task_digests: Array.from({ length: 6 }, (_, i) => (100 + i).toString(16).padStart(64, "0")) }, decision: { min_effect: 0.5, sd_conservative: 0.3, keep: "per-model" } };
 
-function fakeRunner(o: { calls: string[]; cost?: number; fail?: string; crash?: boolean }): ArmRunner {
+function fakeRunner(o: { calls: string[]; cost?: number; fail?: string; crash?: boolean; mangle?: (s: ArmSession[]) => ArmSession[] }): ArmRunner {
   return {
     kind: "fake",
     pins: (m) => ({ fixture_tree: "f", verifier: "v", image_digest: null, recipe: "r", host_version: m.host, adapter_sha256: "a", isolation: "none", timeout_s: 60, env_values: null, policy: null }),
@@ -42,7 +42,7 @@ function fakeRunner(o: { calls: string[]; cost?: number; fail?: string; crash?: 
       }
       writeFileSync(join(req.dir, "l1.jsonl"), rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
       if (o.crash) throw new Error("the runner host went away");
-      return sessions;
+      return o.mangle ? o.mangle(sessions) : sessions;
     },
   };
 }
@@ -60,6 +60,14 @@ function setup(cap: number, over: Partial<LoopConfig> = {}) {
 }
 
 describe("tier 1 sizing", () => {
+  test("an L1 loop whose arm_map gives two roles the same L1 arm is refused before any admission", () => {
+    const l1 = { kind: "l1" as const, task_set: "x", timeout_s: 3600, evals_sha: "2".padStart(40, "0"), prepare_argv: ["bun", "prepare.ts"], table_config: "l1/table.json", arm_map: { candidate: "a", best: "a", none: "none" }, vm_usd_per_hour: 0.5, vm_reserve_hours: 2 };
+    const r = planTier1(loopConfig({ runner: l1, exposure: { kind: "harness", min_rate: 0.5 } }));
+    expect(r).toMatchObject({ ok: false, code: "E_LOOP_CONFIG" });
+    expect((r as { message: string }).message).toContain("names the same L1 arm for two roles");
+    expect(planTier1(loopConfig({ runner: { ...l1, arm_map: { candidate: "a", best: "b", none: "none" } }, exposure: { kind: "harness", min_rate: 0.5 } })).ok).toBe(true);
+  });
+
   test("one unit per arm (none excepted) and model, expected at the measured session cost and leased at the allowance, as compare open froze", () => {
     const c = loopConfig();
     const p = planTier1(c);
@@ -117,6 +125,20 @@ describe("tier 1 run", () => {
     expect((r as { message: string }).message).toContain("candidate on claude-opus-5-5: upstream");
     expect(calls).toEqual(["claude"]);
     expect(s.status()).toMatchObject({ committed_micros: 1_400_000, open_lease: null });
+  });
+
+  test("sessions are matched on model, arm, task and trial: a wrong trial, a repeat or an unplanned session fails the smoke", async () => {
+    const cases: [string, (s: ArmSession[]) => ArmSession[], string][] = [
+      ["wrong trial", (s) => s.map((x) => (x.arm === "candidate" ? { ...x, trial: 2 } : x)), "candidate on claude-opus-5-5 ran no session"],
+      ["repeat", (s) => [...s, s[0]!], "ran 2 sessions for one cell"],
+      ["unplanned", (s) => [...s, { ...s[0]!, task: "t9" }], "t9 trial 1 is a session the smoke did not plan"],
+    ];
+    for (const [, mangle, message] of cases) {
+      const s = setup(2000);
+      const r = await s.run({ calls: [], mangle });
+      expect(r).toMatchObject({ ok: false, code: "E_SMOKE_FAILED" });
+      expect((r as { message: string }).message).toContain(message);
+    }
   });
 
   test("a runner that crashes still settles what it metered, and the smoke stops there", async () => {

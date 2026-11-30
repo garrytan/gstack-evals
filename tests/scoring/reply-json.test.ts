@@ -87,4 +87,8 @@ describe("strict labels", () => {
     expect(r).toEqual({ cells: [{ id: "a", value: true }], missing: ["d"], garbled: ["b", "c", "z", "undefined"] });
     expect(exactlyOnce("not a list", ["a"], (e) => e.id, () => 1)).toEqual({ cells: [], missing: ["a"], garbled: [] });
   });
+  test("exactlyOnce lists an id String cannot convert as garbled instead of throwing", () => {
+    const odd = [{ id: Object.create(null) }, { id: { toString: () => { throw new Error("no"); } } }, { id: "a" }];
+    expect(exactlyOnce(odd, ["a"], (e) => e.id, () => true)).toEqual({ cells: [{ id: "a", value: true }], missing: [], garbled: ["<unprintable id>"] });
+  });
 });

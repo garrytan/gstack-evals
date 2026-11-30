@@ -70,6 +70,8 @@ export async function run(target: { id: string; cso_plan: string; expect?: Recor
   }
   const calls = readFileSync(join(dir, "calls.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
   const sends: string[] = calls.filter((c) => c.event === "send").map((c) => c.digest);
+  const repeated = [...new Set(sends.filter((d, i) => sends.indexOf(d) !== i))];
+  if (repeated.length) diffs.push(repeated.length + " send digest(s) appear more than once in calls.jsonl, so a kept reply could stand for two calls: " + repeated.slice(0, 3).join(", "));
 
   let last: { provider: Provider; body: unknown } | null = null;
   const served = new Set<string>();

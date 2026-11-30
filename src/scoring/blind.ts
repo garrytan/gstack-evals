@@ -11,14 +11,26 @@ const cryptoBytes: RandomBytes = (n) => crypto.getRandomValues(new Uint8Array(n)
 /** The label alphabet: lower-case letters and digits without 0, 1, i, l and o, which read alike. */
 export const LABEL_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789";
 
-/** A random label of length characters, prefixed, that taken does not hold. Rejection sampling keeps every character uniform. */
+/** How many labels mintLabel draws, and how many byte draws one label may take, before it gives up. */
+export const MINT_ATTEMPTS = 1000;
+
+/**
+ * A random label of length characters, prefixed, that taken does not hold. Rejection sampling keeps every character
+ * uniform. When the label space is full, or the random source yields no usable byte, it stops with E_BLIND_LABELS after
+ * MINT_ATTEMPTS draws instead of spinning.
+ */
 export function mintLabel(taken: (l: string) => boolean, o: { prefix?: string; length?: number; random?: RandomBytes } = {}): string {
   const random = o.random ?? cryptoBytes, length = o.length ?? 8, prefix = o.prefix ?? "", n = LABEL_ALPHABET.length, limit = 256 - (256 % n);
-  for (;;) {
+  if (!Number.isSafeInteger(length) || length < 1) throw new Error("E_USAGE mintLabel: length is a whole number from 1, not " + length);
+  for (let attempt = 0; attempt < MINT_ATTEMPTS; attempt++) {
     let l = "";
-    while (l.length < length) for (const b of random(length)) if (b < limit && l.length < length) l += LABEL_ALPHABET[b % n];
+    for (let draws = 0; l.length < length; draws++) {
+      if (draws === MINT_ATTEMPTS) throw new Error("E_BLIND_LABELS mintLabel: the random source gave no usable byte in " + MINT_ATTEMPTS + " draws");
+      for (const b of random(length)) if (b < limit && l.length < length) l += LABEL_ALPHABET[b % n];
+    }
     if (!taken(prefix + l)) return prefix + l;
   }
+  throw new Error("E_BLIND_LABELS mintLabel: " + MINT_ATTEMPTS + " labels of " + length + " characters" + (prefix ? " after " + JSON.stringify(prefix) : "") + " were all taken; the label space is full, so use a longer label");
 }
 
 /** A uniform random integer in [0, n), from 32-bit draws with rejection. */
@@ -48,13 +60,17 @@ export interface BlindSet<P> {
   keys: Record<string, string>;
 }
 
-/** Packets for items in random order: each item's strip fields dropped and a fresh label minted in place of its key. */
+/**
+ * Packets for items in random order: each item's strip fields dropped and a fresh label minted in place of its key. A
+ * numeric strip key drops the field of the same name, since an object's field names are strings.
+ */
 export function blindPackets<T extends object, K extends keyof T>(items: readonly { key: string; item: T }[], strip: readonly K[], o: { prefix?: string; length?: number; random?: RandomBytes } = {}): BlindSet<Omit<T, K>> {
   const keys: Record<string, string> = {};
+  const drop = new Set(strip.filter((k) => typeof k !== "symbol").map(String));
   const packets = shuffled(items, o.random).map(({ key, item }) => {
     const label = mintLabel((l) => Object.hasOwn(keys, l), o);
     keys[label] = key;
-    const kept = Object.fromEntries(Object.entries(item).filter(([k]) => !(strip as readonly PropertyKey[]).includes(k))) as Omit<T, K>;
+    const kept = Object.fromEntries(Object.entries(item).filter(([k]) => !drop.has(k))) as Omit<T, K>;
     if ("label" in kept) throw new Error("E_USAGE blindPackets: an item field named label would hide the minted label");
     return { label, ...kept };
   });
