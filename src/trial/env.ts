@@ -48,7 +48,7 @@ export const KNOWN_KEY_ENV: readonly string[] = [
 ];
 
 /** A name shaped like a secret, whoever issued it: anything ending in KEY, KEY_ID, TOKEN, SECRET, PASSWORD or IDENTITY, and any AGENTRUN_ or EVAL_ARCHIVE_ setting. */
-const KEY_SHAPE = /(KEY|_KEY_ID|TOKEN|SECRET|PASSWORD|IDENTITY)$|^(AGENTRUN|EVAL_ARCHIVE)_/i;
+export const KEY_SHAPE = /(KEY|KEY_ID|TOKEN|SECRET|PASSWORD|IDENTITY)$|^(AGENTRUN|EVAL_ARCHIVE)_/i;
 
 /** Whether a Harbor process or a session must not carry this name: a known key, or one shaped like a secret. */
 export const isKeyEnv = (name: string): boolean => KNOWN_KEY_ENV.includes(name) || KEY_SHAPE.test(name);
