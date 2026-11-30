@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { recordApproval } from "../../src/runner/ledger/ledger.ts";
 import { compareCli } from "../../src/runner/compare.ts";
-import type { ArmRequest, ArmRunner, ArmSession } from "../../src/workbench/arms.ts";
+import { RunnerCapStop, type ArmRequest, type ArmRunner, type ArmSession } from "../../src/workbench/arms.ts";
 import { appendLog, readLog } from "../../src/workbench/log.ts";
 import type { LoopConfig } from "../../src/workbench/loop.ts";
 import { closeLoop, graduate, loopPaths, openLoop, runTry, showLog, type LoopDeps } from "../../src/workbench/ops.ts";
@@ -38,6 +38,20 @@ interface Fake {
   dropGrid?: boolean;
   /** What the runner's preflight reports. */
   pin?: string;
+  /** The HIDDEN candidate is never opened in the grid; with this it is not opened in its smoke either. */
+  hideInSmoke?: boolean;
+  /** Each run waits for this before it returns. */
+  gate?: Promise<void>;
+  /** Runs before each run's sessions are made, with the request. */
+  onRun?: (req: ArmRequest) => void;
+  /** In the grid, the candidate times out on the first n tasks on this model. */
+  timeoutCandidate?: { model: string; tasks: number };
+  /** How the grid stops at a cap: the runner throws its cap stop, or one session ends at the cap. */
+  capStop?: "throw" | "session";
+  /** The grid names one raw output that does not exist. */
+  missingFile?: boolean;
+  /** Every none session in the grid is contaminated, so the arm has no score. */
+  contaminateNone?: boolean;
 }
 
 function fakeRunner(fake: Fake): ArmRunner {
@@ -49,6 +63,7 @@ function fakeRunner(fake: Fake): ArmRunner {
     plan: (req) => [["fake-run", req.dir, ...req.arms.map((a) => a.role)]],
     async run(req: ArmRequest) {
       const stage = req.tasks.length === 1 ? "smoke" : "grid";
+      fake.onRun?.(req);
       fake.calls.push({ stage, arms: req.arms.map((a) => a.role).sort(), tasks: req.tasks.length });
       fake.labels?.push(basename(req.dir));
       mkdirSync(req.dir, { recursive: true });
@@ -60,11 +75,18 @@ function fakeRunner(fake: Fake): ArmRunner {
         const transcript = join(req.dir, id.replaceAll("/", "_") + ".txt");
         writeFileSync(transcript, a.role === "none" ? "plain run" : "opened the skill; PROCEDURE ran");
         const value = a.sha === GOOD ? (i < 11 ? 1 : 0) : a.sha === BAD ? 0 : bit(a.role + task + trial);
-        sessions.push({ model: m.id, arm: a.role, task, trial, value, failure: stage === "smoke" && (fake.failSmoke || fake.failSmokeHost === m.host) ? "upstream" : null, opened: a.role !== "none" && a.sha !== HIDDEN, procedure: null, transcript, files: [transcript] });
+        const timedOut = stage === "grid" && a.role === "candidate" && fake.timeoutCandidate?.model === m.id && i < fake.timeoutCandidate.tasks;
+        const tainted = stage === "grid" && a.role === "none" && fake.contaminateNone === true;
+        const failure = stage === "smoke" && (fake.failSmoke || fake.failSmokeHost === m.host) ? "upstream" : timedOut ? "timeout" : tainted ? "contaminated" : null;
+        sessions.push({ model: m.id, arm: a.role, task, trial, value: timedOut || tainted ? null : value, failure, opened: a.role !== "none" && !(a.sha === HIDDEN && (stage === "grid" || fake.hideInSmoke)), procedure: null, transcript, files: [transcript] });
       }
       writeFileSync(join(req.dir, "l1.jsonl"), rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+      await fake.gate;
       if (stage === "grid" && fake.failGrid) throw new Error("the runner host went away");
+      if (stage === "grid" && fake.capStop === "throw") throw new RunnerCapStop("the proxy stopped a session at the cap");
+      if (stage === "grid" && fake.capStop === "session") sessions[0]!.failure = "cap_stop";
       if (stage === "grid" && fake.dropGrid) sessions.pop();
+      if (stage === "grid" && fake.missingFile) sessions[0]!.files.push(join(req.dir, "never-written.txt"));
       return sessions;
     },
   };
@@ -224,6 +246,26 @@ describe("candidate tries", () => {
     expect(j.rows().at(-1)!.noise).toHaveProperty("joint");
   });
 
+  test("when one model on a host has an arm cached and another does not, the rerun replaces the cache hit instead of doubling its cells", async () => {
+    const models: LoopConfig["models"] = [{ id: "claude-opus-5-5", host: "claude" }, { id: "claude-fable-5-2", host: "claude" }];
+    const s = await afterTryZero({ config: { models, session_allowance_usd: 1, smoke_session_usd: 0.5 } });
+    const cache = loopPaths(s.loop).cache;
+    const victim = readdirSync(cache).find((f) => {
+      const e = JSON.parse(readFileSync(join(cache, f), "utf8"));
+      return e.role === "none" && e.model === "claude-fable-5-2";
+    })!;
+    rmSync(join(cache, victim));
+    expect(await runTry(s.loop, { skill_sha: GOOD, plan: PLAN }, s.deps)).toBe(0);
+    expect(s.fake.calls.at(-1)).toEqual({ stage: "grid", arms: ["candidate", "none"], tasks: 12 });
+    expect(s.rows().at(-1)).toMatchObject({ kind: "result", models: [{ model: "claude-opus-5-5", none_reused: false, best_reused: true }, { model: "claude-fable-5-2", none_reused: false, best_reused: true }] });
+  });
+
+  test("a win with no scored no-gstack session is inconclusive, never a keep", async () => {
+    const s = await afterTryZero({ fake: { calls: [], contaminateNone: true } });
+    expect(await runTry(s.loop, { skill_sha: GOOD, plan: PLAN }, s.deps)).toBe(0);
+    expect(s.rows().at(-1)).toMatchObject({ kind: "result", outcome: "inconclusive", best_after: BASE, models: [{ none_mean: null, outcome: "inconclusive" }] });
+  });
+
   test("a grid that returns fewer sessions than it ran is incomplete, never a result on the subset", async () => {
     const s = await afterTryZero();
     s.fake.dropGrid = true;
@@ -351,3 +393,140 @@ describe("the compare command", () => {
     expect(err[0]).toStartWith("E_USAGE no loop");
   });
 });
+
+describe("hardening before try 0 (GST-4282)", () => {
+  const NOISE_PLAN = "how noisy is one try|sets the noise floor|keep if delta > noise";
+
+  test("a second compare command on a loop with a try running fails fast with E_LOOP_LOCKED and writes nothing; the lock goes when the try ends", async () => {
+    const s = await opened();
+    let open!: () => void;
+    s.fake.gate = new Promise<void>((r) => (open = r));
+    const first = runTry(s.loop, { skill_sha: BASE, plan: NOISE_PLAN }, s.deps);
+    expect(existsSync(join(s.loop, "lock"))).toBe(true);
+    const rows = s.rows().length;
+    expect(await runTry(s.loop, { skill_sha: BASE, plan: NOISE_PLAN }, s.deps)).toBe(2);
+    expect(s.err.at(-1)).toMatch(/^E_LOOP_LOCKED loop .* is locked by another compare command \(pid \d+ on /);
+    expect(closeLoop(s.loop, "stop", s.deps)).toBe(2);
+    expect(s.err.at(-1)).toStartWith("E_LOOP_LOCKED");
+    expect(graduate(s.loop, 0, join(s.dir, "d.md"), s.deps)).toBe(2);
+    expect(s.rows()).toHaveLength(rows);
+    expect(s.fake.calls.map((c) => c.stage)).toEqual(["smoke"]);
+    open();
+    expect(await first).toBe(0);
+    expect(existsSync(join(s.loop, "lock"))).toBe(false);
+    expect(s.rows().filter((r) => r.kind === "result" || r.kind === "plan").map((r) => r.kind)).toEqual(["plan", "result"]);
+    expect(closeLoop(s.loop, "done", s.deps)).toBe(0);
+  });
+
+  test("a refused, crashed or cap-stopped command releases the lock", async () => {
+    const s = await afterTryZero();
+    expect(await runTry(s.loop, { skill_sha: GOOD, plan: "q|d|keep if it looks better" }, s.deps)).toBe(2);
+    expect(existsSync(join(s.loop, "lock"))).toBe(false);
+    s.fake.failGrid = true;
+    expect(await runTry(s.loop, { skill_sha: GOOD, plan: PLAN }, s.deps)).toBe(2);
+    expect(existsSync(join(s.loop, "lock"))).toBe(false);
+    s.fake.failGrid = false;
+    s.fake.capStop = "throw";
+    expect(await runTry(s.loop, { skill_sha: GOOD, plan: PLAN }, s.deps)).toBe(10);
+    expect(existsSync(join(s.loop, "lock"))).toBe(false);
+  });
+
+  test("a joint keep pairs each model's own tasks: a model whose candidate cells are missing cannot lift the pooled delta, and a dropped cell never keeps", async () => {
+    const models: LoopConfig["models"] = [{ id: "claude-opus-5-5", host: "claude" }, { id: "claude-fable-5-2", host: "claude" }];
+    const config = { models, session_allowance_usd: 1, smoke_session_usd: 0.5, decision: { min_effect: 0.3, sd_conservative: 0.3, keep: "joint" as const } };
+    const clean = await afterTryZero({ config });
+    expect(await runTry(clean.loop, { skill_sha: GOOD, plan: PLAN }, clean.deps)).toBe(0);
+    expect(clean.rows().at(-1)).toMatchObject({ outcome: "keep", joint: { comparison: { dropped: [] } } });
+    const s = await afterTryZero({ config });
+    s.fake.timeoutCandidate = { model: "claude-fable-5-2", tasks: 3 };
+    expect(await runTry(s.loop, { skill_sha: GOOD, plan: PLAN }, s.deps)).toBe(0);
+    const row = s.rows().at(-1)!;
+    const joint = (row.joint as { comparison: { dropped: string[]; n_tasks: number } }).comparison;
+    expect(joint.dropped).toEqual(["claude-fable-5-2 t1", "claude-fable-5-2 t2", "claude-fable-5-2 t3"]);
+    expect(joint.n_tasks).toBe(12);
+    expect(row.outcome).not.toBe("keep");
+  });
+
+  test("a smoke where the candidate shows no exposure stops the try before the grid spends anything", async () => {
+    const s = await afterTryZero();
+    s.fake.hideInSmoke = true;
+    expect(await runTry(s.loop, { skill_sha: HIDDEN, plan: PLAN }, s.deps)).toBe(2);
+    expect(s.err.at(-1)).toMatch(/^E_TRY_SMOKE .*smoke shows no exposure on claude-opus-5-5/);
+    expect(s.fake.calls.map((c) => c.stage)).toEqual(["smoke"]);
+    expect(s.rows().at(-1)).toMatchObject({ kind: "incomplete", code: "E_TRY_SMOKE", grid_ran: false });
+  });
+
+  test("a cap stop inside the harness exits 10 with a CAP_STOP row, whether the runner raises it or a session ends at it", async () => {
+    for (const mode of ["throw", "session"] as const) {
+      const s = await afterTryZero();
+      s.fake.capStop = mode;
+      expect(await runTry(s.loop, { skill_sha: GOOD, plan: PLAN }, s.deps)).toBe(10);
+      expect(s.err.at(-1)).toStartWith("CAP_STOP");
+      expect(s.rows().at(-1)).toMatchObject({ kind: "incomplete", code: "CAP_STOP", stage: "grid-claude", grid_ran: true });
+    }
+  });
+
+  test("a try past its try_hours deadline stops at the next step, and the runner gets the deadline", async () => {
+    const s = await afterTryZero();
+    const t0 = Date.parse("2026-12-01T00:00:00Z");
+    let t = t0;
+    s.deps.now = () => new Date(t);
+    const deadlines: (number | undefined)[] = [];
+    s.fake.onRun = (req) => {
+      deadlines.push(req.deadline_ms);
+      t += 7 * 3_600_000;
+    };
+    expect(await runTry(s.loop, { skill_sha: GOOD, plan: PLAN }, s.deps)).toBe(2);
+    expect(s.err.at(-1)).toMatch(/^E_TRY_INCOMPLETE .*passed its 6 h deadline/);
+    expect(s.fake.calls.map((c) => c.stage)).toEqual(["smoke"]);
+    expect(deadlines).toEqual([t0 + 6 * 3_600_000]);
+    expect(s.rows().at(-1)).toMatchObject({ kind: "incomplete", grid_ran: false });
+  });
+
+  test("graduate names the best the kept try was measured against, not the loop's base", async () => {
+    const s = await opened({ config: { heldout_slice: { tasks: 200, task_digests: Array.from({ length: 200 }, (_, i) => hex(5000 + i, 64)) } } });
+    const p = loopPaths(s.loop);
+    const NEXT = hex(0xd);
+    const cmp = (delta: number) => ({ n_tasks: 12, dropped: [], mean_best: 0.5, mean_candidate: 0.5 + delta, delta, ci95: [delta - 0.1, delta + 0.1], sd_diff: 0.3 });
+    appendLog(p.log, p.archive, "plan", { try: 0, aa: true, skill_sha: BASE, best_sha: BASE });
+    appendLog(p.log, p.archive, "result", { try: 0, aa: true, skill_sha: BASE, best_sha: BASE, models: [{ model: "claude-opus-5-5", comparison: cmp(0) }], noise: { "claude-opus-5-5": 0.1 }, outcome: "noise_floor", grid_ran: true });
+    for (const [n, sha, best] of [[1, GOOD, BASE], [2, NEXT, GOOD]] as const) {
+      appendLog(p.log, p.archive, "plan", { try: n, aa: false, skill_sha: sha, best_sha: best, plan: { question: "q", decision: "d" } });
+      appendLog(p.log, p.archive, "result", { try: n, aa: false, skill_sha: sha, best_sha: best, models: [{ model: "claude-opus-5-5", comparison: cmp(0.3) }], outcome: "keep", grid_ran: true });
+    }
+    const draft = join(s.dir, "draft.md");
+    expect(graduate(s.loop, 2, draft, s.deps)).toBe(0);
+    const text = readFileSync(draft, "utf8");
+    expect(text).toContain("The candidate " + NEXT + " against the best it was kept over, " + GOOD + " (the loop's base was " + BASE + ")");
+    expect(graduate(s.loop, 1, join(s.dir, "d1.md"), s.deps)).toBe(0);
+    expect(readFileSync(join(s.dir, "d1.md"), "utf8")).toContain("against the best it was kept over, " + BASE + " (the loop's base)");
+  });
+
+  test("an arm is cached only after the try's outputs are archived, so a try that stops at the archive leaves nothing to reuse", async () => {
+    const s = await opened({ fake: { calls: [], missingFile: true } });
+    const cache = loopPaths(s.loop).cache;
+    expect(await runTry(s.loop, { skill_sha: BASE, plan: NOISE_PLAN }, s.deps)).toBe(2);
+    expect(s.err.at(-1)).toStartWith("E_ARCHIVE_PUT");
+    expect(existsSync(cache) ? readdirSync(cache) : []).toEqual([]);
+    s.fake.missingFile = false;
+    s.fake.calls.length = 0;
+    expect(await runTry(s.loop, { skill_sha: BASE, plan: NOISE_PLAN }, s.deps)).toBe(0);
+    expect(s.fake.calls.at(-1)).toEqual({ stage: "grid", arms: ["best", "candidate", "none"], tasks: 12 });
+    expect(readdirSync(cache)).toHaveLength(2);
+  });
+
+  test("scored sessions that miss a dev-slice cell, here from a cached arm, stop the try instead of pairing the rest", async () => {
+    const s = await afterTryZero();
+    const cache = loopPaths(s.loop).cache;
+    for (const f of readdirSync(cache)) {
+      const entry = JSON.parse(readFileSync(join(cache, f), "utf8"));
+      if (entry.role !== "none") continue;
+      entry.sessions.pop();
+      writeFileSync(join(cache, f), JSON.stringify(entry));
+    }
+    expect(await runTry(s.loop, { skill_sha: GOOD, plan: PLAN }, s.deps)).toBe(2);
+    expect(s.err.at(-1)).toMatch(/^E_TRY_INCOMPLETE .*do not match the dev slice one to one \(1 cell/);
+    expect(s.rows().at(-1)).toMatchObject({ kind: "incomplete", stage: "grade" });
+  });
+});
+

@@ -18,6 +18,8 @@ export interface S3Stub {
   failKeys: Set<string>;
   /** Milliseconds every GetObject waits before it answers. */
   stallMs: number;
+  /** Called with each request as it arrives, before it is answered. */
+  onRequest?: (req: StubRequest) => void;
   stop: () => void;
 }
 
@@ -41,7 +43,9 @@ export function startS3Stub(accessKeyId: string, bucket = "archive-test"): S3Stu
     port: 0,
     async fetch(req) {
       const u = new URL(req.url);
-      requests.push({ method: req.method, path: u.pathname, query: u.search });
+      const logged = { method: req.method, path: u.pathname, query: u.search };
+      requests.push(logged);
+      stub.onRequest?.(logged);
       const body = new Uint8Array(await req.arrayBuffer());
       if (!(req.headers.get("authorization") ?? "").includes("Credential=" + accessKeyId + "/")) return xml("<Error><Code>InvalidAccessKeyId</Code><Message>unknown key</Message></Error>", 403);
       const prefix = "/" + bucket + "/";

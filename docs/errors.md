@@ -567,8 +567,16 @@ Each entry gives the meaning, the fix, and these facts:
 | [E_TRY_INCOMPLETE](#e_try_incomplete) | 2 | U20 |
 | [E_TRY_PIN](#e_try_pin) | 2 | U20 |
 | [E_LOG_CHAIN](#e_log_chain) | 2 | U20 |
+| [E_LOOP_LOCKED](#e_loop_locked) | 2 | U20 |
 | [E_ARCHIVE_PUT](#e_archive_put) | 2 | U20 |
+| [E_ARCHIVE_RECIPIENTS](#e_archive_recipients) | 2 | U20 |
+| [E_ARCHIVE_IDENTITY](#e_archive_identity) | 2 | U20 |
+| [E_ARCHIVE_UPLOAD](#e_archive_upload) | 2 | U20 |
+| [E_ARCHIVE_FETCH](#e_archive_fetch) | 2 | U20 |
+| [E_ARCHIVE_TAMPER](#e_archive_tamper) | 2 | U20 |
+| [E_ARCHIVE_CUSTODY](#e_archive_custody) | 2 | U20 |
 | [E_PANEL_ROUTE_FALLBACK](#e_panel_route_fallback) | 2 | U20 |
+| [E_PANEL_ITEMS](#e_panel_items) | 2 | U20 |
 | [E_SMOKE_TARGET](#e_smoke_target) | 2 | U20 |
 | [E_SMOKE_ARM_START](#e_smoke_arm_start) | 2 | U20 |
 | [E_SMOKE_EXPOSURE](#e_smoke_exposure) | 2 | U20 |
@@ -576,6 +584,9 @@ Each entry gives the meaning, the fix, and these facts:
 | [E_SMOKE_JUDGE](#e_smoke_judge) | 2 | U20 |
 | [E_SMOKE_CAP](#e_smoke_cap) | 2 | U20 |
 | [E_SMOKE_FAILED](#e_smoke_failed) | 2 | U20 |
+| [E_PANEL_INCOMPLETE](#e_panel_incomplete) | 2 | U20 |
+| [E_PANEL_KAPPA](#e_panel_kappa) | 3 | U20 |
+| [E_PANEL_ANCHOR_FLAG](#e_panel_anchor_flag) | warning | U20 |
 
 ## Exit 1: the edit lost something (FAIL)
 
@@ -4549,6 +4560,14 @@ Fix: Restore attempts.jsonl from the archive copies (each row is stored under it
 
 Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
 
+### E_LOOP_LOCKED
+
+Another gstack-evals compare command holds the loop's lock file (&lt;loop>/lock), so this one wrote nothing. Every command that writes a loop's attempt log (open, try, graduate, close) holds the lock from reading the loop's state to its last row, a paid try included, so two commands never append rows with the same seq or pick the same try number.
+
+Fix: Wait for the other command to finish, then rerun. The message names the holder's pid, host and start time; when it says that process is no longer running, check that no compare runs on the loop and remove the lock file.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
 ### E_ARCHIVE_PUT
 
 A try's raw outputs could not all be archived: a file the runner named is missing, or an archive object already holds other bytes under its digest. The try ends incomplete rather than with outputs it cannot re-score.
@@ -4557,11 +4576,67 @@ Fix: Run the archive's verify on the try's manifest, restore or re-put what it n
 
 Exit 2. Side effects: Partial: completed cells and their spend are kept; nothing is sent twice. Retry safe: yes. Resumable: no. Owner: U20.
 
+### E_ARCHIVE_RECIPIENTS
+
+The archive's recipients file (archive/recipients.txt or --recipients) is malformed: a line is not "sealed &lt;age1...>" or "open &lt;age1...>", a recipient does not parse, a recipient is in both sets, a line holds a private age identity, or put found no recipient for the set the run needs.
+
+Fix: Fix archive/recipients.txt (format in archive/README.md): public age1 recipients only, one set per line prefix, no recipient in both sets.
+
+Exit 2. Side effects: None: refused before anything was uploaded or decrypted. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_ARCHIVE_IDENTITY
+
+archive put found EVAL_ARCHIVE_AGE_IDENTITY set on a run host, or archive get or verify found it unset, not parseable, or holding no identity that opens the manifest's recipient set. Identity values are never printed.
+
+Fix: put: unset EVAL_ARCHIVE_AGE_IDENTITY, run hosts never hold it. get and verify: set it, on a host the Captain approved, to an identity of the manifest's recipient set.
+
+Exit 2. Side effects: None: refused before anything was uploaded, and a get removes the directory it created. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_ARCHIVE_UPLOAD
+
+archive put could not upload an object or the run manifest, or a file changed while it was being archived. No manifest was written, so the run never looks archived when it is not.
+
+Fix: The run's archive close failed and no manifest was written. Fix the bucket or credentials and put the directory again; content-addressed objects already sent are simply sent again.
+
+Exit 2. Side effects: Partial: objects already sent stay in the bucket under their content digests. No manifest names them and nothing is deleted. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_ARCHIVE_FETCH
+
+archive get or verify could not read an object or the run manifest from the bucket (access denied, missing or unreachable), or the read was cancelled by a signal.
+
+Fix: Check the credentials can read the bucket and the pointer names a manifest that was put. Nothing was written.
+
+Exit 2. Side effects: None kept: a get removes the directory it created, and verify writes no plaintext. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_ARCHIVE_TAMPER
+
+An archive object or run manifest does not match its digest or its pointer, fails to decrypt, or is larger than the 64 MiB manifest limit get reads.
+
+Fix: An object or manifest does not match its digest. Nothing was kept. Do not re-score from it; report the digest the message names.
+
+Exit 2. Side effects: None kept: a get removes the directory it created, and verify writes no plaintext. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_ARCHIVE_CUSTODY
+
+Sealed archive material was refused or not cleaned up: a sealed get or verify without --custody, a sealed get outside a new directory directly under /dev/shm, a custody log that cannot be appended to, or decrypted plaintext that could not be removed.
+
+Fix: Sealed material needs --custody &lt;CUSTODY.md> that can be appended to, and a get directory directly under /dev/shm that does not exist yet.
+
+Exit 2. Side effects: Usually none. When the message says a directory could not be removed, decrypted plaintext stays under /dev/shm until it is removed by hand and logged as an incident. Retry safe: yes. Resumable: no. Owner: U20.
+
 ### E_PANEL_ROUTE_FALLBACK
 
 A judge panel provider route failed, so the panel printed the packet set for the Capy-subagent route instead (F20). The check is incomplete, never passed, and that route's spend is off the ledger.
 
 Fix: Run the printed packets through the Capy-subagent route the cross-modal-eval skill describes, record that its spend is off-ledger, and rerun the check once every voter has answered.
+
+Exit 2. Side effects: Partial: the voters that answered were metered and their lease settled on the ledger; the failed route's API replies are kept as replies/&lt;voter>.api-failed.jsonl, and panel score reads the Capy-subagent replies in their place. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_PANEL_ITEMS
+
+gstack-evals panel refused its input: items.json is malformed (labels, scored models, item ids, text or path, an arm on every labelled item, at least one known-answer anchor per label), the judge's labels miss an item or use a label outside the set, the judge is not written &lt;lab>/&lt;model> or shares a lab with a model it scores, or a run directory's receipt, replies or judge labels are missing or changed. panel score also refuses a run that stopped, one that already holds a verdict, and Capy-subagent replies for a voter that answered on its API route.
+
+Fix: Fix the file the message names and start a new run directory. panel check and panel packets never write into a directory that holds a run.
 
 Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
 
@@ -4620,6 +4695,14 @@ Tier 1 smoke failed: a real-model session for an arm and model did not run clean
 Fix: Read the smoke's run dir under &lt;loop dir>/smoke/, fix the arm or harness, and run a new smoke. A smoke is never rerun into the same output.
 
 Exit 2. Side effects: Partial: the failed host's sessions ran and their spend is settled on the loop's item; no later host ran. Retry safe: no. Resumable: no. Owner: U20.
+
+### E_PANEL_INCOMPLETE
+
+The R131 panel check is incomplete: more than 20% of the labelled items have no majority label (can't tell, which includes a 1-1 split with a voter missing), or fewer items have a majority label than the floor (100, or 40 for a plan frozen before 2026-11-22). Anchors never count toward the floor. The judge's numbers do not count.
+
+Fix: Read result.json's per-voter failures and per-arm table. Label more items, or fix the failure that left voters without votes, in a new run; never rerun the same items to change the verdict.
+
+Exit 2. Side effects: The run finished and its spend is settled in the ledger. Retry safe: no. Resumable: no. Owner: U20.
 
 ## Exit 3: calibration failed (INCOMPLETE)
 
@@ -4686,6 +4769,14 @@ Office-hours rewrite eval (section 12): a judge's check could not be read. It ha
 Fix: Admission's one repair, by a dated change to the plan, under stage 1's remaining cap.
 
 Exit 3. Side effects: The check's metered spend stays on its lease. Retry safe: no. Resumable: no. Owner: U20.
+
+### E_PANEL_KAPPA
+
+The judge failed its R131 panel check: Cohen's kappa between the judge and the panel majority on the majority items is under 0.6, or undefined because both used one label. The judge's numbers do not count.
+
+Fix: Change the judge or its rubric under a dated plan change and check it again on new items, or score the run another way. A new run after a fix, never a rerun of the same tree to change the verdict.
+
+Exit 3. Side effects: The run finished and its spend is settled in the ledger. Retry safe: no. Resumable: no. Owner: U20.
 
 ## Warnings: attach to any verdict, never change the exit code
 
@@ -5078,5 +5169,13 @@ Warning. Owner: U20.
 Office-hours rewrite eval (sections 5 and 12): a judge left a cell unlabelled after its one resend. In production the cell is null, so the session's R is null unless another part is 0; in the judge check the cell counts against the judge.
 
 Fix: Nothing to retry past the one resend. Read the count beside coverage in the results.
+
+Warning. Owner: U20.
+
+### E_PANEL_ANCHOR_FLAG
+
+A panel voter got under 80% of the known-answer anchors right. The result and the Judge check block flag it, and its votes still count: dropping a voter is the Captain's decision, never the tool's.
+
+Fix: Send the flag, the voter's anchor score and its failure counts to the Captain, who decides whether a dated plan change drops it.
 
 Warning. Owner: U20.

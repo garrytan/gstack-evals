@@ -18,8 +18,8 @@
     "kind": "review-units",
     "suite": "FILL: the review-units suite id or path holding the dev units",
     "units": [
-      "FILL: unit ref 1",
-      "FILL: unit ref 2"
+      "FILL: full unit id 1, <owner>/<repo>#<pr>@<head12> as the suite names it (a short ref is refused before a try spends)",
+      "FILL: full unit id 2"
     ],
     "sources": [
       "garrytan/gstack=FILL: a local clone of garrytan/gstack"
@@ -34,8 +34,8 @@
   ],
   "dev_slice": {
     "tasks": [
-      "FILL: unit ref 1",
-      "FILL: unit ref 2"
+      "FILL: full unit id 1, <owner>/<repo>#<pr>@<head12> as the suite names it (a short ref is refused before a try spends)",
+      "FILL: full unit id 2"
     ],
     "task_digests": [
       "FILL: sha256 of unit 1",

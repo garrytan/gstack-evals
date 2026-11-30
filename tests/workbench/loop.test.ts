@@ -1,13 +1,14 @@
 // Keyless tests for the workbench's loop checks, plan lines, statistics and hash-chained attempt log.
 import { afterAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { archiveRun, archiveVerify } from "../../src/workbench/archive.ts";
-import { appendLog, readLog } from "../../src/workbench/log.ts";
-import { checkLoop, type LoopConfig } from "../../src/workbench/loop.ts";
+import type { ArmSession } from "../../src/workbench/arms.ts";
+import { appendLog, lockLoop, LockError, readLog } from "../../src/workbench/log.ts";
+import { checkLoop, l1VmMicros, type L1RunnerConfig, type LoopConfig } from "../../src/workbench/loop.ts";
 import { parsePlan, parseStopRule } from "../../src/workbench/plan.ts";
-import { combine, graduationSize, outcomeOf, pooledSdUpper, type Comparison } from "../../src/workbench/stats.ts";
+import { combine, compare, compareJoint, graduationSize, outcomeOf, pooledSdUpper, type Comparison } from "../../src/workbench/stats.ts";
 import { requiredTasks } from "../../src/runner/stats/sizing.ts";
 import { hex, loopConfig } from "./helpers.ts";
 
@@ -41,7 +42,7 @@ describe("compare open's checks", () => {
     expect(codes(loopConfig({ exposure: { kind: "opened", procedure_pattern: "", min_rate: 0.5 } }))).toEqual(["E_LOOP_NO_EXPOSURE"]);
     expect(codes(loopConfig({ exposure: { kind: "transcript-regex", open_pattern: "(", procedure_pattern: "x", min_rate: 0.5 } }))).toEqual(["E_LOOP_NO_EXPOSURE"]);
     expect(codes(loopConfig({ exposure: { kind: "harness", min_rate: 0.5 } }))).toEqual(["E_LOOP_NO_EXPOSURE"]);
-    const l1: LoopConfig["runner"] = { kind: "l1", task_set: "x", timeout_s: 3600, evals_sha: "2".repeat(40), prepare_argv: ["p"], table_config: "/t.json", arm_map: { candidate: "a", best: "b", none: "none" } };
+    const l1: LoopConfig["runner"] = { kind: "l1", task_set: "x", timeout_s: 3600, evals_sha: "2".repeat(40), prepare_argv: ["p"], table_config: "l1/table.json", arm_map: { candidate: "a", best: "b", none: "none" }, vm_usd_per_hour: 0.5, vm_reserve_hours: 2 };
     expect(codes(loopConfig({ runner: l1 }))).toEqual(["E_LOOP_NO_EXPOSURE"]);
     expect(codes(loopConfig({ runner: l1, exposure: { kind: "harness", min_rate: 0.5 } }))).toEqual([]);
   });
@@ -216,3 +217,85 @@ describe("the local archive", () => {
     expect(archiveVerify(archive, run.digest)).toHaveLength(1);
   });
 });
+
+describe("hardening before try 0 (GST-4282)", () => {
+  test("the loop lock admits one holder; a second fails fast with E_LOOP_LOCKED naming the holder, and release frees it", () => {
+    const dir = scratch();
+    const release = lockLoop(dir);
+    expect(() => lockLoop(dir)).toThrow(LockError);
+    try {
+      lockLoop(dir);
+    } catch (e) {
+      expect((e as LockError).code).toBe("E_LOOP_LOCKED");
+      expect((e as Error).message).toContain("pid " + process.pid);
+      expect((e as Error).message).toContain("wait for it to finish");
+    }
+    release();
+    expect(existsSync(join(dir, "lock"))).toBe(false);
+    lockLoop(dir)();
+  });
+
+  test("a lock left by a process that is gone is named as such, and nobody's release removes a lock it does not hold", () => {
+    const dir = scratch();
+    const dead = Bun.spawnSync(["true"]).pid;
+    writeFileSync(join(dir, "lock"), JSON.stringify({ pid: dead, host: hostname(), at: "2026-11-30T00:00:00.000Z" }) + "\n");
+    expect(() => lockLoop(dir)).toThrow(/no longer running: check that no compare runs on this loop, then remove/);
+    const mine = lockLoop(scratch());
+    mine();
+    expect(existsSync(join(dir, "lock"))).toBe(true);
+  });
+
+  test("an l1 runner without VM metering, or with a table_config outside the checkout, is refused; its VM blocks count in the try's worst case", () => {
+    const l1: L1RunnerConfig = { kind: "l1", task_set: "x", timeout_s: 3600, evals_sha: "2".repeat(40), prepare_argv: ["p"], table_config: "l1/table.json", arm_map: { candidate: "a", best: "b", none: "none" }, vm_usd_per_hour: 0.5, vm_reserve_hours: 2 };
+    const ok = loopConfig({ runner: l1, exposure: { kind: "harness", min_rate: 0.5 } });
+    for (const runner of [{ ...l1, vm_usd_per_hour: 0 }, { ...l1, vm_reserve_hours: undefined as unknown as number }, { ...l1, table_config: "/abs/table.json" }, { ...l1, table_config: "../table.json" }, { ...l1, table_config: "l1/../../table.json" }]) expect(codes({ ...ok, runner })).toEqual(["E_LOOP_CONFIG"]);
+    expect(l1VmMicros(l1, 6)).toBe(4_000_000);
+    expect(l1VmMicros(l1, 5)).toBe(3_000_000);
+    expect(l1VmMicros({ vm_usd_per_hour: 1, vm_reserve_hours: 0.5 }, 1)).toBe(4 * 500_000);
+    const frozen = checkLoop(ok).frozen!;
+    expect(frozen.try_worst_micros).toBe(38 * 2_000_000 + 2 * 4_000_000);
+    expect(codes({ ...ok, runner: { ...l1, vm_usd_per_hour: 4 } })).toEqual(["E_LOOP_TRY_CAP"]);
+  });
+
+  test("a signal that arrives while a harness command runs is left to that command, so the lock stays until the try ends", () => {
+    const dir = scratch();
+    const release = lockLoop(dir);
+    const harness = () => {};
+    process.on("SIGTERM", harness);
+    process.emit("SIGTERM", "SIGTERM");
+    process.off("SIGTERM", harness);
+    expect(existsSync(join(dir, "lock"))).toBe(true);
+    release();
+    expect(existsSync(join(dir, "lock"))).toBe(false);
+  });
+
+  test("a review-units loop's sealed_root must be absolute", () => {
+    const c = loopConfig();
+    expect(codes({ ...c, runner: { ...c.runner, sealed_root: "sealed" } as LoopConfig["runner"] })).toEqual(["E_LOOP_CONFIG"]);
+    expect(codes({ ...c, runner: { ...c.runner, sealed_root: "/sealed" } as LoopConfig["runner"] })).toEqual([]);
+  });
+
+  test("the joint comparison matches models within each task, so a model missing the candidate cannot lift the delta", () => {
+    const s = (model: string, arm: "best" | "candidate", task: string, value: number | null): ArmSession => ({ model, arm, task, trial: 1, value, failure: value === null ? "timeout" : null, opened: true, procedure: null, transcript: null, files: [] });
+    const tasks = ["t1", "t2", "t3", "t4"];
+    const sessions = tasks.flatMap((t) => [s("a", "best", t, 1), s("a", "candidate", t, 1), s("b", "best", t, 0), s("b", "candidate", t, null)]);
+    expect(compare(sessions, 7).delta).toBeCloseTo(0.5, 10);
+    const joint = compareJoint(sessions, 7);
+    expect(joint.delta).toBe(0);
+    expect(joint.n_tasks).toBe(4);
+    expect(joint.dropped).toEqual(tasks.map((t) => "b " + t));
+    const full = tasks.flatMap((t, i) => [s("a", "best", t, 0), s("a", "candidate", t, 1), s("b", "best", t, 0), s("b", "candidate", t, i % 2)]);
+    const j = compareJoint(full, 7);
+    expect(j.dropped).toEqual([]);
+    expect(j.delta).toBeCloseTo(0.75, 10);
+  });
+
+  test("a comparison that dropped a task never keeps, though it can still revert", () => {
+    const gap = { ...cmp(0.3, [0.05, 0.5]), dropped: ["t9"] };
+    expect(outcomeOf({ kind: "ci_low_above_zero" }, cmp(0.3, [0.05, 0.5]), 0.1, 0.9, 0.5)).toBe("keep");
+    expect(outcomeOf({ kind: "ci_low_above_zero" }, gap, 0.1, 0.9, 0.5)).toBe("inconclusive");
+    expect(outcomeOf({ kind: "delta_above_noise" }, gap, 0.1, 0.9, 0.5)).toBe("inconclusive");
+    expect(outcomeOf({ kind: "ci_low_above_zero" }, { ...cmp(-0.3, [-0.5, -0.1]), dropped: ["t9"] }, 0.1, 0.9, 0.5)).toBe("revert");
+  });
+});
+
