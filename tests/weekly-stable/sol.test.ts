@@ -414,7 +414,7 @@ describe("the Codex arm build reads ./setup's exit code, not BuildKit's log", ()
     "#!/usr/bin/env bash",
     "if [ \"$1\" = info ] || [ \"$1 $2\" = \"buildx version\" ]; then [ -z \"$FAKE_DOCKER_DOWN\" ]; exit; fi",
     "if [ \"$1 $2 $3\" = \"buildx inspect --bootstrap\" ]; then [ -z \"$FAKE_DOCKER_DOWN$FAKE_BUILDER_DOWN\" ]; exit; fi",
-    "if [ \"$1 $2\" = \"buildx inspect\" ] && [ $# = 2 ]; then if [ -e \"$FAKE_LOG.dead\" ]; then printf 'Name: default\\nStatus: inactive\\n'; else printf 'Name: default\\nNodes:\\nName: default\\nStatus:           running\\n'; sleep 0.2; for i in $(seq 2000); do echo \" org.mobyproject.buildkit.worker.label$i: x\"; done; fi; exit 0; fi",
+    "if [ \"$1 $2\" = \"buildx inspect\" ] && [ $# = 2 ]; then if [ -n \"$FAKE_INSPECT_HANGS\" ]; then printf 'Name: default\\nStatus:           running\\n'; exit 124; fi; if [ -e \"$FAKE_LOG.dead\" ]; then printf 'Name: default\\nStatus: inactive\\n'; else printf 'Name: default\\nNodes:\\nName: default\\nStatus:           running\\n'; sleep 0.2; for i in $(seq 2000); do echo \" org.mobyproject.buildkit.worker.label$i: x\"; done; fi; exit 0; fi",
     "echo \"$*\" >> \"$FAKE_LOG\"",
     "if [ -n \"$FAKE_BUILDER_DOWN\" ]; then echo 'ERROR: failed to start the buildx builder'; exit 1; fi",
     "prev= target= dest= arm=",
@@ -432,7 +432,7 @@ describe("the Codex arm build reads ./setup's exit code, not BuildKit's log", ()
     "tar -cf \"$dest/cx-none.tar\" -T /dev/null && echo \"codex-cli $FAKE_CODEX\" > \"$dest/codex-version.txt\"",
     "if [ -n \"$FAKE_SETUP_EXIT\" ]; then echo \"$FAKE_SETUP_EXIT\" > \"$dest/setup-exit\"; fi",
   ].join("\n") + "\n";
-  type Opts = { setupExit?: string; buildFail?: string; failArm?: string; stepExit?: string; dockerDown?: boolean; builderDown?: boolean; builderDies?: boolean; preFail?: string };
+  type Opts = { setupExit?: string; buildFail?: string; failArm?: string; stepExit?: string; dockerDown?: boolean; builderDown?: boolean; builderDies?: boolean; inspectHangs?: boolean; preFail?: string };
   const rig = () => {
     const root = mkdtempSync(join(tmpdir(), "weekly-cx-build-")), bin = join(root, "bin"), src = join(root, "gstack"), out = join(root, "arms"), log = join(root, "docker.log");
     roots.push(root);
@@ -443,7 +443,7 @@ describe("the Codex arm build reads ./setup's exit code, not BuildKit's log", ()
     writeFileSync(join(bin, "git"), "#!/usr/bin/env bash\nargs=()\nfor a in \"$@\"; do [ \"$a\" = https://github.com/garrytan/gstack.git ] && a=file://" + src + "; args+=(\"$a\"); done\nexec " + core + " \"${args[@]}\"\n");
     writeFileSync(join(bin, "docker"), DOCKER);
     chmodSync(join(bin, "git"), 0o755); chmodSync(join(bin, "docker"), 0o755);
-    return { root, sha, out, log, calls: () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : []), env: (o: Opts): Record<string, string> => ({ PATH: bin + ":" + process.env.PATH, FAKE_LOG: log, FAKE_CODEX: CODEX.version, FAKE_SETUP_EXIT: o.setupExit ?? "", FAKE_BUILD_FAIL: o.buildFail ?? "", FAKE_STEP_EXIT: o.stepExit ?? "", FAKE_DOCKER_DOWN: o.dockerDown ? "1" : "", FAKE_BUILDER_DOWN: o.builderDown ? "1" : "", FAKE_PRE_FAIL: o.preFail ?? "", FAKE_BUILDER_DIES: o.builderDies ? "1" : "", FAKE_FAIL_ARM: o.failArm ?? "" }) };
+    return { root, sha, out, log, calls: () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : []), env: (o: Opts): Record<string, string> => ({ PATH: bin + ":" + process.env.PATH, FAKE_LOG: log, FAKE_CODEX: CODEX.version, FAKE_SETUP_EXIT: o.setupExit ?? "", FAKE_BUILD_FAIL: o.buildFail ?? "", FAKE_STEP_EXIT: o.stepExit ?? "", FAKE_DOCKER_DOWN: o.dockerDown ? "1" : "", FAKE_BUILDER_DOWN: o.builderDown ? "1" : "", FAKE_PRE_FAIL: o.preFail ?? "", FAKE_BUILDER_DIES: o.builderDies ? "1" : "", FAKE_FAIL_ARM: o.failArm ?? "", FAKE_INSPECT_HANGS: o.inspectHangs ? "1" : "" }) };
   };
   const build = (o: Opts) => {
     const g = rig(), r = spawnSync("bash", [join(REPO, "lanes/weekly-stable/build-codex.sh"), "candidate", g.sha, g.out], { encoding: "utf8", env: { ...(process.env as Record<string, string>), ...g.env(o) } });
@@ -539,12 +539,13 @@ describe("the Codex arm build reads ./setup's exit code, not BuildKit's log", ()
     await withEnv(g, async (set) => {
       set({ setupExit: "0", buildFail: "ERROR: failed to export: no space left on device", failArm: "cx-stable" });
       expect(await main(["build", work, "--model", "sol"])).toBe(1);
-      expect([JSON.parse(readFileSync(f, "utf8")).builds, g.calls().length]).toEqual([{ "cx-candidate": "built", "cx-stable": "started" }, 4]);
+      expect([JSON.parse(readFileSync(f, "utf8")).builds, g.calls().length]).toEqual([{ "cx-candidate": { state: "built", dir: g.out }, "cx-stable": { state: "started", dir: g.out } }, 4]);
       const kept = readFileSync(join(g.out, "cx-candidate.tar.gz"));
       writeFileSync(join(g.out, "cx-stable.tar"), "partial");
       set({ setupExit: "0" });
       expect(await main(["build", work, "--model", "sol"])).toBe(0);
-      expect([JSON.parse(readFileSync(f, "utf8")).builds, g.calls().length]).toEqual([{ "cx-candidate": "built", "cx-stable": "built" }, 6]);
+      expect([JSON.parse(readFileSync(f, "utf8")).builds, g.calls().length]).toEqual([{ "cx-candidate": { state: "built", dir: g.out }, "cx-stable": { state: "built", dir: g.out } }, 6]);
+      expect(existsSync(join(g.out, ".weekly-build.lock"))).toBe(false);
       expect(g.calls().slice(4).every((c) => !c.includes("ARM=cx-candidate"))).toBe(true);
       expect(readFileSync(join(g.out, "cx-candidate.tar.gz")).equals(kept)).toBe(true);
       expect(readFileSync(join(g.out, "cx-stable.tar"), "utf8")).not.toBe("partial");
@@ -556,12 +557,40 @@ describe("the Codex arm build reads ./setup's exit code, not BuildKit's log", ()
   });
   test("weekly build rerun never rebuilds an arm whose ./setup failed earlier this week", async () => {
     const g = rig(), { work, f } = week(g);
-    writeFileSync(f, JSON.stringify({ ...JSON.parse(readFileSync(f, "utf8")), setup_failed: ["cx-candidate"], builds: { "cx-candidate": "started", "cx-stable": "started" } }));
+    writeFileSync(f, JSON.stringify({ ...JSON.parse(readFileSync(f, "utf8")), setup_failed: ["cx-candidate"], builds: { "cx-candidate": { state: "started", dir: g.out }, "cx-stable": { state: "started", dir: g.out } } }));
     await withEnv(g, async (set) => {
       set({ setupExit: "0" });
       expect(await main(["build", work, "--model", "sol"])).toBe(1);
       const w = JSON.parse(readFileSync(f, "utf8"));
-      expect([w.setup_failed, w.builds, g.calls().length, g.calls().some((c) => c.includes("ARM=cx-candidate"))]).toEqual([["cx-candidate"], { "cx-candidate": "started", "cx-stable": "built" }, 2, false]);
+      expect([w.setup_failed, w.builds, g.calls().length, g.calls().some((c) => c.includes("ARM=cx-candidate"))]).toEqual([["cx-candidate"], { "cx-candidate": { state: "started", dir: g.out }, "cx-stable": { state: "built", dir: g.out } }, 2, false]);
+    });
+  });
+  test("a builder check that times out after printing a running Status still exits 1, retryable, never BUILD_FAILED", () => {
+    const r = build({ preFail: "ERROR: failed to resolve source metadata for docker.io/library/ubuntu:24.04: 503 Service Unavailable", inspectHangs: true });
+    expect([r.status, r.err.includes("BUILD_FAILED")]).toEqual([1, false]);
+    expect(r.err).toContain("docker's buildx builder stopped during the pulls");
+  });
+  test("weekly build refuses, and deletes nothing, when an arm it started this week was built in another arms folder", async () => {
+    const g = rig(), { work, f } = week(g), other = join(g.root, "other-arms");
+    writeFileSync(f, JSON.stringify({ ...JSON.parse(readFileSync(f, "utf8")), builds: { "cx-candidate": { state: "started", dir: other } } }));
+    mkdirSync(g.out, { recursive: true });
+    writeFileSync(join(g.out, "cx-candidate.tar"), "another week");
+    await withEnv(g, async (set) => {
+      set({ setupExit: "0" });
+      expect(await main(["build", work, "--model", "sol"])).toBe(1);
+      expect([readFileSync(join(g.out, "cx-candidate.tar"), "utf8"), g.calls().length, existsSync(join(g.out, ".weekly-build.lock"))]).toEqual(["another week", 0, false]);
+    });
+  });
+  test("weekly build refuses while another weekly build holds the arms folder's lock, and deletes nothing", async () => {
+    const g = rig(), { work, f } = week(g);
+    writeFileSync(f, JSON.stringify({ ...JSON.parse(readFileSync(f, "utf8")), builds: { "cx-candidate": { state: "started", dir: g.out } } }));
+    mkdirSync(g.out, { recursive: true });
+    writeFileSync(join(g.out, "cx-candidate.tar"), "in progress");
+    writeFileSync(join(g.out, ".weekly-build.lock"), "");
+    await withEnv(g, async (set) => {
+      set({ setupExit: "0" });
+      expect(await main(["build", work, "--model", "sol"])).toBe(1);
+      expect([readFileSync(join(g.out, "cx-candidate.tar"), "utf8"), g.calls().length, existsSync(join(g.out, ".weekly-build.lock"))]).toEqual(["in progress", 0, true]);
     });
   });
   test("weekly build still refuses a tar left by an arm this week never started", async () => {
