@@ -40,14 +40,14 @@ describe("launch reads the dropped list its plan was prepared from", () => {
     expect(planDroppedGate(before, week())).toEqual([]);
     expect(planDroppedGate({}, week())[0]).toMatch(/records no week:dropped/);
   });
-  test("launch, relaunch and rerun refuse the stale plan before the launch guard or any host call", () => {
+  test("host-up, launch, relaunch and rerun refuse the stale plan before the launch guard or any host call", () => {
     const dir = mkdtempSync(join(tmpdir(), "weekly-race-")), work = join(dir, "p2");
     roots.push(dir);
     mkdirSync(work);
     writeFileSync(join(dir, "week.json"), JSON.stringify(week({ dropped: [run[1]!] })));
     writeFileSync(join(work, "plan.json"), JSON.stringify(prepared(week())));
-    for (const cmd of ["launch", "relaunch", "rerun"]) {
-      const r = spawnSync(process.execPath, [join(import.meta.dir, "../../lanes/weekly-stable/cli.ts"), cmd, work, "--part", "s390-2"], { encoding: "utf8", env: { PATH: process.env.PATH } });
+    for (const cmd of ["host-up", "launch", "relaunch", "rerun"]) {
+      const r = spawnSync(process.execPath, [join(import.meta.dir, "../../lanes/weekly-stable/cli.ts"), cmd, work, ...(cmd === "host-up" ? [] : ["--part", "s390-2"])], { encoding: "utf8", env: { PATH: process.env.PATH } });
       expect([r.status, r.stderr.trim()]).toEqual([2, "E_USAGE refused: plan.json was prepared with dropped tasks -, and week.json now drops " + run[1] + "; prepare the part again"]);
     }
     rmSync(join(work, "plan.json"));
@@ -280,11 +280,13 @@ describe("the contamination gates read the search's outcome", () => {
     const sol = { wing: "sol", label: "cx-candidate", arm: "candidate", outcome: "graded", tar_sha256: TARS.candidate } as WeeklyRow;
     expect(tableGate(solWeek(["candidate", "stable"]), [sol])).toEqual(["the contamination search never read cx-candidate and cx-stable; run weekly contamination --model sol"]);
   });
-  test("a Sol build that failed outside ./setup is final: no gate waits for Sol's trees, so Opus's search, paid commands and table go on", async () => {
+  test("a Sol build that failed before ./setup is final: Sol's paid commands refuse, no gate waits for Sol's trees, and Opus's search, paid commands and table go on", async () => {
     const failed = week({ models: ["opus", "sol"], build_failed: ["cx-candidate"], contamination_searched: ["candidate", "stable"], sol: { smoke: null, arms: null, look: null } });
     expect(paidGate(failed, "launch", "p2", "s390-2", "opus")).toEqual([]);
     expect(tableGate(failed, [row(taskLists().run[0]!, "candidate")])).toEqual([]);
-    expect(paidGate(failed, "launch", "s2", "sol-s390-2", "sol")[0]).toMatch(/arms check has not passed/);
+    const cached = { ...failed, sol: { smoke: { rig: [], flag: null, detail: [] }, arms: { pass: true as const, tars: TARS }, look: null } };
+    for (const cmd of ["prepare", "host-up", "launch", "relaunch", "rerun"]) for (const w of [failed, cached]) expect(paidGate(w, cmd, "s2", "sol-s390-2", "sol")).toEqual(["Sol's arm build failed before ./setup for cx-candidate (BUILD_FAILED), a final state for the week, so Sol runs nothing paid"]);
+    expect(paidGate(cached, "launch", "p2", "s390-2", "opus")).toEqual([]);
     const work = mkdtempSync(join(tmpdir(), "weekly-contam-sol-")), arms = join(work, "arms"), f = join(work, "week.json"), was = process.env.WEEKLY_ARMS_DIR;
     roots.push(work);
     for (const l of ["candidate", "stable"]) mkdirSync(join(arms, "trees", l), { recursive: true });

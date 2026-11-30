@@ -381,12 +381,12 @@ describe("two models through main()", () => {
     const rec = JSON.parse(readFileSync(join(out, "weekly.json"), "utf8"));
     expect([rec.verdict, rec.model_verdicts["gpt-6.2-sol"].incomplete_reason]).toEqual(["HOLD", "gstack's own ./setup failed for cx-stable"]);
   });
-  test("report: a Sol build that failed outside ./setup records Sol INCOMPLETE (BUILD_FAILED) and Opus's verdict stands", async () => {
+  test("report: a Sol build that failed before ./setup records Sol INCOMPLETE (BUILD_FAILED) and Opus's verdict stands", async () => {
     const { dir, out } = weekDir({ build_failed: ["cx-candidate"], contamination_searched: ["candidate", "stable"], look: { stop: null, at: "2026-12-05T01:00:00Z" }, sol: { smoke: null, arms: null, look: null } }), table = join(dir, "table.jsonl");
     writeFileSync(table, jsonl(cells("opus", run, false)));
     expect(await main(["report", table, dir, "--out", out])).toBe(0);
     const rec = JSON.parse(readFileSync(join(out, "weekly.json"), "utf8"));
-    expect([rec.verdict, rec.model_verdicts["claude-opus-5-5"].verdict, rec.model_verdicts["gpt-6.2-sol"].verdict, rec.model_verdicts["gpt-6.2-sol"].incomplete_reason]).toEqual(["HOLD", "HOLD", "INCOMPLETE", "the arm build failed outside gstack's ./setup for cx-candidate (BUILD_FAILED)"]);
+    expect([rec.verdict, rec.model_verdicts["claude-opus-5-5"].verdict, rec.model_verdicts["gpt-6.2-sol"].verdict, rec.model_verdicts["gpt-6.2-sol"].incomplete_reason]).toEqual(["HOLD", "HOLD", "INCOMPLETE", "the arm build failed before gstack's ./setup for cx-candidate (BUILD_FAILED)"]);
   });
   test("record: a week that runs nothing records both models INCOMPLETE, each with its reason", async () => {
     const { dir, out } = weekDir({ decision: { kind: "no-candidate", reason: "no gated candidate after stable", candidate: null, stable: null, hold: null } });
@@ -417,6 +417,7 @@ describe("the Codex arm build reads ./setup's exit code, not BuildKit's log", ()
     "prev= target= dest= arm=",
     "for a in \"$@\"; do case \"$prev\" in --target) target=$a ;; --output) dest=${a#type=local,dest=} ;; --build-arg) case $a in ARM=*) arm=${a#ARM=} ;; esac ;; esac; prev=$a; done",
     "ctx=${!#}; mkdir -p \"$dest\"",
+    "if [ \"$target\" = build ]; then if [ -n \"$FAKE_PRE_FAIL\" ]; then echo \"$FAKE_PRE_FAIL\"; exit 1; fi; exit 0; fi",
     "cp \"$ctx/Dockerfile\" \"$FAKE_LOG.Dockerfile\"",
     "if [ -n \"$FAKE_BUILD_FAIL\" ]; then echo \"$FAKE_BUILD_FAIL\"; exit 1; fi",
     "if [ -n \"$FAKE_SETUP_EXIT$FAKE_STEP_EXIT\" ] && [ \"$FAKE_SETUP_EXIT\" != 0 ] || [ -n \"$FAKE_STEP_EXIT\" ]; then",
@@ -428,6 +429,7 @@ describe("the Codex arm build reads ./setup's exit code, not BuildKit's log", ()
     "tar -cf \"$dest/cx-none.tar\" -T /dev/null && echo \"codex-cli $FAKE_CODEX\" > \"$dest/codex-version.txt\"",
     "if [ -n \"$FAKE_SETUP_EXIT\" ]; then echo \"$FAKE_SETUP_EXIT\" > \"$dest/setup-exit\"; fi",
   ].join("\n") + "\n";
+  type Opts = { setupExit?: string; buildFail?: string; stepExit?: string; dockerDown?: boolean; preFail?: string };
   const rig = () => {
     const root = mkdtempSync(join(tmpdir(), "weekly-cx-build-")), bin = join(root, "bin"), src = join(root, "gstack"), out = join(root, "arms"), log = join(root, "docker.log");
     roots.push(root);
@@ -438,39 +440,47 @@ describe("the Codex arm build reads ./setup's exit code, not BuildKit's log", ()
     writeFileSync(join(bin, "git"), "#!/usr/bin/env bash\nargs=()\nfor a in \"$@\"; do [ \"$a\" = https://github.com/garrytan/gstack.git ] && a=file://" + src + "; args+=(\"$a\"); done\nexec " + core + " \"${args[@]}\"\n");
     writeFileSync(join(bin, "docker"), DOCKER);
     chmodSync(join(bin, "git"), 0o755); chmodSync(join(bin, "docker"), 0o755);
-    return { root, sha, out, log, calls: () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : []), env: (o: { setupExit?: string; buildFail?: string; stepExit?: string; dockerDown?: boolean }): Record<string, string> => ({ PATH: bin + ":" + process.env.PATH, FAKE_LOG: log, FAKE_CODEX: CODEX.version, FAKE_SETUP_EXIT: o.setupExit ?? "", FAKE_BUILD_FAIL: o.buildFail ?? "", FAKE_STEP_EXIT: o.stepExit ?? "", FAKE_DOCKER_DOWN: o.dockerDown ? "1" : "" }) };
+    return { root, sha, out, log, calls: () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : []), env: (o: Opts): Record<string, string> => ({ PATH: bin + ":" + process.env.PATH, FAKE_LOG: log, FAKE_CODEX: CODEX.version, FAKE_SETUP_EXIT: o.setupExit ?? "", FAKE_BUILD_FAIL: o.buildFail ?? "", FAKE_STEP_EXIT: o.stepExit ?? "", FAKE_DOCKER_DOWN: o.dockerDown ? "1" : "", FAKE_PRE_FAIL: o.preFail ?? "" }) };
   };
-  const build = (o: { setupExit?: string; buildFail?: string; stepExit?: string; dockerDown?: boolean }) => {
+  const build = (o: Opts) => {
     const g = rig(), r = spawnSync("bash", [join(REPO, "lanes/weekly-stable/build-codex.sh"), "candidate", g.sha, g.out], { encoding: "utf8", env: { ...(process.env as Record<string, string>), ...g.env(o) } });
     return { status: r.status, err: r.stderr, sha: g.sha, out: g.out, calls: g.calls(), dockerfile: existsSync(g.log + ".Dockerfile") ? readFileSync(g.log + ".Dockerfile", "utf8") : "" };
   };
   const LOGLINE = "ERROR: process \"/bin/bash -o pipefail -c cd /root/gstack && ./setup --host codex --no-browser\" did not complete successfully: exit code: 1";
-  test("one build: codex.Dockerfile with its ./setup line writing its exit code and the steps after it in a stage of their own", () => {
+  test("one ./setup run: the pulls and downloads stage built first, then codex.Dockerfile with its ./setup line writing its exit code and the steps after it in a stage of their own", () => {
     const r = build({ setupExit: "0" });
     expect(r.status).toBe(0);
-    expect(r.calls).toHaveLength(1);
-    expect(r.calls[0]).toContain("--target out");
+    expect(r.calls).toHaveLength(2);
+    expect([r.calls[0]!.includes("--target build --output type=cacheonly"), r.calls[1]!.includes("--target out")]).toEqual([true, true]);
     const lines = readFileSync(join(REPO, "lanes/weekly-stable/codex.Dockerfile"), "utf8").split("\n"), at = lines.indexOf("RUN cd /root/gstack && ./setup --host codex --no-browser");
-    expect(r.dockerfile).toBe([...lines.slice(0, at), "RUN cd /root/gstack && { ./setup --host codex --no-browser; echo $? > /setup-exit; }", "FROM build AS arm",
+    expect(lines[at - 1]).toBe("COPY --from=gstack . /root/gstack");
+    expect(r.dockerfile).toBe([...lines.slice(0, at - 1), "FROM build AS gstack-setup", lines[at - 1], "RUN cd /root/gstack && { ./setup --host codex --no-browser; echo $? > /setup-exit; }", "FROM gstack-setup AS arm",
       'SHELL ["/bin/bash", "-c", "read -r c < /setup-exit; if [ \\"$c\\" != 0 ] || [ -e /out/arm-step-exit ]; then mkdir -p /out; exit 0; fi; /bin/bash -o pipefail -c \\"$1\\" && exit 0; e=$?; mkdir -p /out; echo $e > /out/arm-step-exit", "arm-step"]', ...lines.slice(at + 1, -3),
-      "FROM scratch AS out", "COPY --from=arm /out/ /", "COPY --from=build /setup-exit /", ""].join("\n"));
-    for (const f of ["cx-candidate.tar", "cx-candidate.tar.gz", "cx-none.tar", "cx-candidate.build.log"]) expect(existsSync(join(r.out, f))).toBe(true);
+      "FROM scratch AS out", "COPY --from=arm /out/ /", "COPY --from=gstack-setup /setup-exit /", ""].join("\n"));
+    for (const f of ["cx-candidate.tar", "cx-candidate.tar.gz", "cx-none.tar", "cx-candidate.build.log", "cx-candidate.pull.log"]) expect(existsSync(join(r.out, f))).toBe(true);
     expect(readdirSync(r.out).filter((f) => /^(src|ctx|export|status)-/.test(f))).toEqual([]);
   });
   test("a nonzero ./setup skips the steps after it, so the one build exports its exit code and exits 3 with no second ./setup run", () => {
     const r = build({ setupExit: "2" });
-    expect([r.status, r.calls.length, r.calls[0]!.includes("--target out")]).toEqual([3, 1, true]);
+    expect([r.status, r.calls.length, r.calls[1]!.includes("--target out")]).toEqual([3, 2, true]);
     expect(r.err).toContain("SETUP_FAILED cx-candidate " + r.sha + ": ./setup exited 2");
     expect(existsSync(join(r.out, "cx-candidate.tar"))).toBe(false);
   });
-  test("a build that fails before ./setup exits 4 (BUILD_FAILED) and never reruns ./setup, even when its log names ./setup", () => {
-    const r = build({ buildFail: LOGLINE });
+  test("only the pulls and downloads stage failing exits 4 (BUILD_FAILED), before ./setup ever runs", () => {
+    const r = build({ preFail: "ERROR: failed to resolve source metadata for docker.io/library/ubuntu:24.04: 503 Service Unavailable" });
     expect([r.status, r.calls.length, r.err.includes("SETUP_FAILED")]).toEqual([4, 1, false]);
-    expect(r.err).toContain("E_WEEKLY_BUILD cx-candidate " + r.sha + ": the build failed before ./setup, in a pull or download (BUILD_FAILED)");
+    expect(r.err).toContain("E_WEEKLY_BUILD cx-candidate " + r.sha + ": the pulls and downloads before ./setup failed (BUILD_FAILED)");
+  });
+  test("a build that fails after its pulls and downloads passed (an export to a full disk, say) exits 1, never BUILD_FAILED, and never reruns ./setup", () => {
+    for (const fail of [LOGLINE, "ERROR: failed to export: write /arms/export-cx-candidate/cx-candidate.tar: no space left on device"]) {
+      const r = build({ setupExit: "0", buildFail: fail });
+      expect([r.status, r.calls.length, r.err.includes("BUILD_FAILED"), r.err.includes("SETUP_FAILED")]).toEqual([1, 2, false, false]);
+      expect(r.err).toContain("E_WEEKLY_BUILD cx-candidate " + r.sha + ": the build failed after its pulls and downloads passed; fix the cause and build again");
+    }
   });
   test("a step after a passing ./setup that fails exits 1, never BUILD_FAILED, since those steps run gstack's own commands", () => {
     const r = build({ setupExit: "0", stepExit: "7" });
-    expect([r.status, r.calls.length, r.err.includes("BUILD_FAILED")]).toEqual([1, 1, false]);
+    expect([r.status, r.calls.length, r.err.includes("BUILD_FAILED")]).toEqual([1, 2, false]);
     expect(r.err).toContain("E_WEEKLY_BUILD cx-candidate " + r.sha + ": a step after ./setup exited 7");
     expect(existsSync(join(r.out, "cx-candidate.tar"))).toBe(false);
   });
@@ -479,12 +489,12 @@ describe("the Codex arm build reads ./setup's exit code, not BuildKit's log", ()
     expect([r.status, r.calls.length, r.err.includes("BUILD_FAILED")]).toEqual([1, 0, false]);
     expect(r.err).toContain("docker or buildx is not working on this machine");
   });
-  test("weekly build: a Sol build that fails outside ./setup is final for the week, Sol INCOMPLETE, and builds nothing more", async () => {
+  test("weekly build: a Sol build whose pulls and downloads fail is final for the week, Sol INCOMPLETE, and builds nothing more", async () => {
     const g = rig(), saved = { PATH: process.env.PATH, arms: process.env.WEEKLY_ARMS_DIR }, work = join(g.root, "week"), f = join(work, "week.json");
     mkdirSync(work);
     writeFileSync(f, JSON.stringify({ date: "2026-12-04", week_of: null, base: BASE, seed: SEED, start: "2026-12-04T22:00:00.000Z", candidate: g.sha, stable: g.sha, stable_tag: "v1",
       decision: { kind: "run", stable: { tag: "v1", sha: g.sha } }, held: null, dropped: [], setup_failed: [], contamination: null, smoke: null, arms: null, look: null, models: ["opus", "sol"], sol: { smoke: null, arms: null, look: null } }));
-    Object.assign(process.env, g.env({ buildFail: "ERROR: failed to resolve source metadata for docker.io/library/ubuntu:24.04: 503 Service Unavailable" }), { WEEKLY_ARMS_DIR: g.out });
+    Object.assign(process.env, g.env({ preFail: "ERROR: failed to resolve source metadata for docker.io/library/ubuntu:24.04: 503 Service Unavailable" }), { WEEKLY_ARMS_DIR: g.out });
     try {
       expect(await main(["build", work, "--model", "sol"])).toBe(1);
       expect([JSON.parse(readFileSync(f, "utf8")).build_failed, g.calls().length]).toEqual([["cx-candidate"], 1]);
@@ -493,7 +503,7 @@ describe("the Codex arm build reads ./setup's exit code, not BuildKit's log", ()
     } finally {
       process.env.PATH = saved.PATH;
       if (saved.arms === undefined) delete process.env.WEEKLY_ARMS_DIR; else process.env.WEEKLY_ARMS_DIR = saved.arms;
-      for (const k of ["FAKE_LOG", "FAKE_CODEX", "FAKE_SETUP_EXIT", "FAKE_BUILD_FAIL", "FAKE_STEP_EXIT", "FAKE_DOCKER_DOWN"]) delete process.env[k];
+      for (const k of ["FAKE_LOG", "FAKE_CODEX", "FAKE_SETUP_EXIT", "FAKE_BUILD_FAIL", "FAKE_STEP_EXIT", "FAKE_DOCKER_DOWN", "FAKE_PRE_FAIL"]) delete process.env[k];
     }
   });
   test("a build that wrote no exit code is refused, never read as a pass or a setup failure", () => {
