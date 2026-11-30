@@ -1,0 +1,80 @@
+{
+ "schema": "gst-3226-rescore-targets.v1",
+ "note": "The two newest merged judged results whose raw judge requests and replies are all kept, picked at the start of workbench build step 5 (GEVA-615). Digests only; the stored outputs stay in the Captain drive exports, never in this repo.",
+ "targets": [
+  {
+   "id": "geva-589",
+   "cso_plan": "longlist",
+   "result_pr": "garrytan/gstack-evals#462",
+   "result_post": "wiki/board/2026-11-25-geva-589-cso-longlist-results",
+   "stored": {
+    "drive_export": "captain drive handoffs/GEVA-589/export-final",
+    "judge_tgz": {
+     "file": "judge-main3.tgz",
+     "sha256": "fb932d93cf788c3d7d79f4e7d93c97cc7992ec00b3a10bfb7457da580669d230"
+    },
+    "sessions_tgz": {
+     "file": "main3.tgz",
+     "sha256": "86bb03ed5c26c6f93456eafabe812b005b254a2a7a8d8ea662f36bdc1971666b"
+    },
+    "judge_dir": "judge-main3",
+    "sessions": "main3/sessions.jsonl"
+   },
+   "expect": {
+    "requests": 207,
+    "rehashed": 207,
+    "sends": 207,
+    "rows": 104,
+    "judged_sha256": "f4fdadb80ee13859020f73b9bd3d1498e8de9216e7a9bc9e0a6cd6bcbf0ab420",
+    "lane_rebuild_sha256": "f4fdadb80ee13859020f73b9bd3d1498e8de9216e7a9bc9e0a6cd6bcbf0ab420",
+    "shared_rebuild_sha256": "f4fdadb80ee13859020f73b9bd3d1498e8de9216e7a9bc9e0a6cd6bcbf0ab420",
+    "journals": 1,
+    "measured_micros": 17383708,
+    "unknown_calls": 0,
+    "calls_micros": 17383708,
+    "replies_read": 207,
+    "stop_classes": {
+     "natural": 207
+    },
+    "row_order": "sessions"
+   }
+  },
+  {
+   "id": "geva-583",
+   "cso_plan": "rerun",
+   "result_pr": "garrytan/gstack-evals#447",
+   "result_post": "wiki/board/2026-11-24-geva-583-cso-rerun-results",
+   "stored": {
+    "drive_export": "captain drive handoffs/GEVA-583/export-2026-11-24",
+    "judge_tgz": {
+     "file": "judge-main.tgz",
+     "sha256": "cac5c8e7d3e8afc190904793fd55b72ca288107cab556427e4c17325bc3fe631"
+    },
+    "sessions_tgz": {
+     "file": "main.tgz",
+     "sha256": "a617c3bd563844122dbb248e38e9016e66a9f7a39447aec0355e05f18ddb07e4"
+    },
+    "judge_dir": "judge-main",
+    "sessions": "main/sessions.jsonl"
+   },
+   "expect": {
+    "requests": 187,
+    "rehashed": 187,
+    "sends": 187,
+    "rows": 104,
+    "judged_sha256": "8a74d60d612fa2293d43e6031450cbe2392e644fd4bd34623adba88fd80ea8ee",
+    "lane_rebuild_sha256": "8a74d60d612fa2293d43e6031450cbe2392e644fd4bd34623adba88fd80ea8ee",
+    "shared_rebuild_sha256": "8a74d60d612fa2293d43e6031450cbe2392e644fd4bd34623adba88fd80ea8ee",
+    "journals": 2,
+    "measured_micros": 11519829,
+    "unknown_calls": 0,
+    "calls_micros": 11519829,
+    "replies_read": 187,
+    "stop_classes": {
+     "natural": 187
+    },
+    "row_order": "resumed"
+   }
+  }
+ ]
+}
