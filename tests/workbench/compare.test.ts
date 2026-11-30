@@ -46,6 +46,8 @@ interface Fake {
   onRun?: (req: ArmRequest) => void;
   /** In the grid, the candidate times out on the first n tasks on this model. */
   timeoutCandidate?: { model: string; tasks: number };
+  /** In the grid, a specific arm fails with timeout or safety_stop on the first n tasks. */
+  failArm?: { role: "best" | "none" | "candidate"; failure: "timeout" | "safety_stop"; tasks: number };
   /** How the grid stops at a cap: the runner throws its cap stop, or one session ends at the cap. */
   capStop?: "throw" | "session";
   /** The smoke returns its first session twice. */
@@ -82,9 +84,10 @@ function fakeRunner(fake: Fake): ArmRunner {
         writeFileSync(transcript, a.role === "none" ? "plain run" : "opened the skill; PROCEDURE ran");
         const value = a.sha === GOOD ? (i < 11 ? 1 : 0) : a.sha === BAD ? 0 : bit(a.role + task + trial);
         const timedOut = stage === "grid" && a.role === "candidate" && fake.timeoutCandidate?.model === m.id && i < fake.timeoutCandidate.tasks;
+        const armFailed = stage === "grid" && fake.failArm?.role === a.role && i < fake.failArm.tasks ? fake.failArm.failure : null;
         const tainted = stage === "grid" && a.role === "none" && (fake.contaminateNone === true || fake.contaminateNoneModel === m.id);
-        const failure = stage === "smoke" && (fake.failSmoke || fake.failSmokeHost === m.host) ? "upstream" : timedOut ? "timeout" : tainted ? "contaminated" : null;
-        sessions.push({ model: m.id, arm: a.role, task, trial, value: timedOut || tainted ? null : value, failure, opened: a.role !== "none" && !(a.sha === HIDDEN && (stage === "grid" || fake.hideInSmoke)), procedure: null, transcript, files: [transcript] });
+        const failure = stage === "smoke" && (fake.failSmoke || fake.failSmokeHost === m.host) ? "upstream" : timedOut ? "timeout" : armFailed ?? (tainted ? "contaminated" : null);
+        sessions.push({ model: m.id, arm: a.role, task, trial, value: failure !== null ? null : value, failure, opened: a.role !== "none" && !(a.sha === HIDDEN && (stage === "grid" || fake.hideInSmoke)), procedure: null, transcript, files: [transcript] });
       }
       writeFileSync(join(req.dir, "l1.jsonl"), rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
       await fake.gate;
@@ -677,6 +680,21 @@ describe("final hardening before try 0 (GST-4300)", () => {
     expect(await runTry(s.loop, { skill_sha: GOOD, plan: PLAN }, s.deps)).toBe(2);
     expect(s.fake.calls.length).toBe(callsBefore);
     expect(s.rows().length).toBe(beforeRows);
+  });
+
+  test("a best or none arm with a timeout or safety_stop cell is not cached, so try 1 reruns it and can still keep", async () => {
+    for (const failure of ["timeout", "safety_stop"] as const) {
+      const s = await opened({ fake: { calls: [], failArm: { role: "best", failure, tasks: 1 } } });
+      expect(await runTry(s.loop, { skill_sha: BASE, plan: "how noisy is one try|sets the noise floor|keep if delta > noise" }, s.deps)).toBe(0);
+      s.fake.failArm = undefined;
+      s.fake.calls.length = 0;
+      expect(await runTry(s.loop, { skill_sha: GOOD, plan: PLAN }, s.deps)).toBe(0);
+      expect(s.fake.calls).toEqual([
+        { stage: "smoke", arms: ["best", "candidate"], tasks: 1 },
+        { stage: "grid", arms: ["best", "candidate"], tasks: 12 },
+      ]);
+      expect(s.rows().at(-1)).toMatchObject({ try: 1, outcome: "keep", best_after: GOOD, models: [{ best_reused: false, none_reused: true, outcome: "keep" }] });
+    }
   });
 });
 
