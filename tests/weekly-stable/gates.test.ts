@@ -4,9 +4,10 @@ import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { capStopReason, main, paidGate, meterReading, partCapStops, publishArgs, recordLook, reportGate, reportRows, tableGate, withWeek, type GhRun, type WeekFile } from "../../lanes/weekly-stable/cli.ts";
+import { spawnSync } from "node:child_process";
+import { capStopReason, main, paidGate, meterReading, partCapStops, planDroppedGate, publishArgs, recordLook, reportGate, reportRows, tableGate, withWeek, type GhRun, type WeekFile } from "../../lanes/weekly-stable/cli.ts";
 import type { WeeklyRow } from "../../lanes/weekly-stable/read.ts";
-import { taskLists } from "../../lanes/weekly-stable/plan.ts";
+import { profileFor, taskLists } from "../../lanes/weekly-stable/plan.ts";
 
 const roots: string[] = [];
 afterAll(() => { for (const r of roots) rmSync(r, { recursive: true, force: true }); });
@@ -25,6 +26,30 @@ describe("a counted launch needs the week's checks first", () => {
     expect(paidGate(week({ contamination: null }), "launch", "p1", "smoke")[0]).toMatch(/contamination search/);
     expect(paidGate(week({ smoke: null }), "launch", "p1", "s390-1")[0]).toMatch(/smoke/);
     expect(paidGate(week({ smoke: { rig: ["t: wrong tar"], flag: null, detail: [] } }), "launch", "p3", "s390-3")[0]).toMatch(/smoke/);
+  });
+});
+
+describe("launch reads the dropped list its plan was prepared from", () => {
+  const run = taskLists().run, item = "ws-2026-11-28-2";
+  const prepared = (w: WeekFile) => { const inputs: Record<string, string> = {}; profileFor(item, w).parts(item, () => "", inputs); return { item, parts: [{ name: "s390-2" }], inputs }; };
+  test("a plan prepared before a contamination search changed week.json's dropped list is refused; one prepared after it passes", () => {
+    const before = prepared(week()), after = prepared(week({ dropped: [run[1]!] }));
+    expect(before.inputs["week:dropped"]).toBe("-");
+    expect(planDroppedGate(before, week({ dropped: [run[1]!] }))).toEqual(["plan.json was prepared with dropped tasks -, and week.json now drops " + run[1] + "; prepare the part again"]);
+    expect(planDroppedGate(after, week({ dropped: [run[1]!] }))).toEqual([]);
+    expect(planDroppedGate(before, week())).toEqual([]);
+    expect(planDroppedGate({}, week())[0]).toMatch(/records no week:dropped/);
+  });
+  test("launch, relaunch and rerun refuse the stale plan before the launch guard or any host call", () => {
+    const dir = mkdtempSync(join(tmpdir(), "weekly-race-")), work = join(dir, "p2");
+    roots.push(dir);
+    mkdirSync(work);
+    writeFileSync(join(dir, "week.json"), JSON.stringify(week({ dropped: [run[1]!] })));
+    writeFileSync(join(work, "plan.json"), JSON.stringify(prepared(week())));
+    for (const cmd of ["launch", "relaunch", "rerun"]) {
+      const r = spawnSync(process.execPath, [join(import.meta.dir, "../../lanes/weekly-stable/cli.ts"), cmd, work, "--part", "s390-2"], { encoding: "utf8", env: { PATH: process.env.PATH } });
+      expect([r.status, r.stderr.trim()]).toEqual([2, "E_USAGE refused: plan.json was prepared with dropped tasks -, and week.json now drops " + run[1] + "; prepare the part again"]);
+    }
   });
 });
 
@@ -251,6 +276,23 @@ describe("the contamination gates read the search's outcome", () => {
     expect(paidGate({ ...solWeek(["candidate", "stable"]), setup_failed: ["cx-candidate", "cx-stable"] }, "launch", "p2", "s390-2", "opus")).toEqual([]);
     const sol = { wing: "sol", label: "cx-candidate", arm: "candidate", outcome: "graded", tar_sha256: TARS.candidate } as WeeklyRow;
     expect(tableGate(solWeek(["candidate", "stable"]), [sol])).toEqual(["the contamination search never read cx-candidate and cx-stable; run weekly contamination --model sol"]);
+  });
+  test("a Sol build that failed outside ./setup is final: no gate waits for Sol's trees, so Opus's search, paid commands and table go on", async () => {
+    const failed = week({ models: ["opus", "sol"], build_failed: ["cx-candidate"], contamination_searched: ["candidate", "stable"], sol: { smoke: null, arms: null, look: null } });
+    expect(paidGate(failed, "launch", "p2", "s390-2", "opus")).toEqual([]);
+    expect(tableGate(failed, [row(taskLists().run[0]!, "candidate")])).toEqual([]);
+    expect(paidGate(failed, "launch", "s2", "sol-s390-2", "sol")[0]).toMatch(/arms check has not passed/);
+    const work = mkdtempSync(join(tmpdir(), "weekly-contam-sol-")), arms = join(work, "arms"), f = join(work, "week.json"), was = process.env.WEEKLY_ARMS_DIR;
+    roots.push(work);
+    for (const l of ["candidate", "stable"]) mkdirSync(join(arms, "trees", l), { recursive: true });
+    writeFileSync(f, JSON.stringify({ ...failed, contamination: null, contamination_searched: undefined }));
+    process.env.WEEKLY_ARMS_DIR = arms;
+    try {
+      expect(await main(["contamination", work])).toBe(0);
+      const w = JSON.parse(readFileSync(f, "utf8"));
+      expect([w.contamination, w.contamination_searched, w.build_failed]).toEqual([{}, ["candidate", "stable"], ["cx-candidate"]]);
+      expect(paidGate(w, "launch", "p2", "s390-2", "opus")).toEqual([]);
+    } finally { if (was === undefined) delete process.env.WEEKLY_ARMS_DIR; else process.env.WEEKLY_ARMS_DIR = was; }
   });
   test("a search that dropped more than 13 tasks makes the week INCOMPLETE, so nothing paid runs", () => {
     const run = taskLists().run;
