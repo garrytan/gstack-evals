@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { capStopReason, main, paidGate, meterReading, partCapStops, planDroppedGate, publishArgs, recordLook, reportGate, reportRows, tableGate, withWeek, type GhRun, type WeekFile } from "../../lanes/weekly-stable/cli.ts";
 import type { WeeklyRow } from "../../lanes/weekly-stable/read.ts";
-import { profileFor, taskLists } from "../../lanes/weekly-stable/plan.ts";
+import { approve, profileFor, taskLists } from "../../lanes/weekly-stable/plan.ts";
 
 const roots: string[] = [];
 afterAll(() => { for (const r of roots) rmSync(r, { recursive: true, force: true }); });
@@ -33,12 +33,45 @@ describe("launch reads the dropped list its plan was prepared from", () => {
   const run = taskLists().run, item = "ws-2026-11-28-2";
   const prepared = (w: WeekFile) => { const inputs: Record<string, string> = {}; profileFor(item, w).parts(item, () => "", inputs); return { item, parts: [{ name: "s390-2" }], inputs }; };
   test("a plan prepared before a contamination search changed week.json's dropped list is refused; one prepared after it passes", () => {
-    const before = prepared(week()), after = prepared(week({ dropped: [run[1]!] }));
+    const before = prepared(week()), after = prepared(week({ dropped: [run[1]!] })), work = mkdtempSync(join(tmpdir(), "weekly-stale-"));
+    roots.push(work);
     expect(before.inputs["week:dropped"]).toBe("-");
-    expect(planDroppedGate(before, week({ dropped: [run[1]!] }))).toEqual(["plan.json was prepared with dropped tasks -, and week.json now drops " + run[1] + "; prepare the part again"]);
-    expect(planDroppedGate(after, week({ dropped: [run[1]!] }))).toEqual([]);
-    expect(planDroppedGate(before, week())).toEqual([]);
-    expect(planDroppedGate({}, week())[0]).toMatch(/records no week:dropped/);
+    expect(planDroppedGate(before, week({ dropped: [run[1]!] }), work)).toEqual(["plan.json was prepared with dropped tasks -, and week.json now drops " + run[1] + "; no host has come up for this part, so delete what prepare made (" + join(work, "plan.json") + ", " + join(work, "s390-2") + ") and run weekly prepare " + work + " --item " + item + " again"]);
+    expect(planDroppedGate(after, week({ dropped: [run[1]!] }), work)).toEqual([]);
+    expect(planDroppedGate(before, week(), work)).toEqual([]);
+    expect(planDroppedGate({}, week(), work)[0]).toMatch(/records no week:dropped.*; no host has come up for this part, so delete what prepare made \(.*plan\.json\) and run weekly prepare/);
+    mkdirSync(join(work, "host"));
+    expect(planDroppedGate(before, week({ dropped: [run[1]!] }), work)).toEqual(["plan.json was prepared with dropped tasks -, and week.json now drops " + run[1] + "; this part has had a host, so keep its plan.json and take it to the Captain"]);
+  });
+  test("following the refusal's advice re-prepares the part with week.json's dropped list; deleting plan.json alone does not", () => {
+    const dir = mkdtempSync(join(tmpdir(), "weekly-reprep-")), work = join(dir, "p2"), ledger = join(dir, item + ".jsonl"), fake = join(dir, "fake-prepare-run.ts");
+    roots.push(dir);
+    writeFileSync(fake, [
+      'import { existsSync, mkdirSync, writeFileSync } from "node:fs";',
+      'const [dir, job, , arms] = Bun.argv.slice(2);',
+      'if (existsSync(dir)) { console.error(dir + " exists; use a fresh run directory"); process.exit(1); }',
+      'const tasks = process.env.TASKS!.split(",");',
+      'for (const t of tasks) { mkdirSync(dir + "/tasks/" + t, { recursive: true }); writeFileSync(dir + "/tasks/" + t + "/instruction.md", "fix it\\n"); }',
+      'writeFileSync(dir + "/job.json", JSON.stringify({ job_name: job, tasks: tasks.map((t) => ({ path: "/run/tasks/" + t })), agents: arms.split(",").map((a) => ({ kwargs: { arm: a.split(":")[0] } })) }));',
+    ].join("\n"));
+    approve(ledger, item, 203, "test");
+    const cli = (...a: string[]) => spawnSync(process.execPath, [join(import.meta.dir, "../../lanes/weekly-stable/cli.ts"), ...a], { encoding: "utf8", env: { PATH: process.env.PATH, LEDGER: ledger, ARMS: dir, L1_PREPARE_RUN: fake } });
+    writeFileSync(join(dir, "week.json"), JSON.stringify(week()));
+    expect(cli("prepare", work, "--item", item).status).toBe(0);
+    writeFileSync(join(dir, "week.json"), JSON.stringify(week({ dropped: [run[1]!] })));
+    const refused = cli("launch", work, "--part", "s390-2");
+    expect(refused.status).toBe(2);
+    const made = /delete what prepare made \((.*)\) and run weekly prepare/.exec(refused.stderr)![1]!.split(", ");
+    expect(made).toEqual([join(work, "plan.json"), join(work, "s390-2")]);
+    rmSync(made[0]!);
+    const half = cli("prepare", work, "--item", item);
+    expect([half.status, half.stderr]).toEqual([1, expect.stringContaining("exists; use a fresh run directory")]);
+    rmSync(join(work, "plan.json"), { force: true });
+    for (const p of made) rmSync(p, { recursive: true, force: true });
+    const again = cli("prepare", work, "--item", item);
+    expect([again.status, again.stderr]).toEqual([0, ""]);
+    expect(JSON.parse(readFileSync(join(work, "plan.json"), "utf8")).inputs["week:dropped"]).toBe(run[1]);
+    expect(planDroppedGate(JSON.parse(readFileSync(join(work, "plan.json"), "utf8")), week({ dropped: [run[1]!] }), work)).toEqual([]);
   });
   test("host-up, launch, relaunch and rerun refuse the stale plan before the launch guard or any host call", () => {
     const dir = mkdtempSync(join(tmpdir(), "weekly-race-")), work = join(dir, "p2");
@@ -48,7 +81,7 @@ describe("launch reads the dropped list its plan was prepared from", () => {
     writeFileSync(join(work, "plan.json"), JSON.stringify(prepared(week())));
     for (const cmd of ["host-up", "launch", "relaunch", "rerun"]) {
       const r = spawnSync(process.execPath, [join(import.meta.dir, "../../lanes/weekly-stable/cli.ts"), cmd, work, ...(cmd === "host-up" ? [] : ["--part", "s390-2"])], { encoding: "utf8", env: { PATH: process.env.PATH } });
-      expect([r.status, r.stderr.trim()]).toEqual([2, "E_USAGE refused: plan.json was prepared with dropped tasks -, and week.json now drops " + run[1] + "; prepare the part again"]);
+      expect([r.status, r.stderr.trim()]).toEqual([2, "E_USAGE refused: plan.json was prepared with dropped tasks -, and week.json now drops " + run[1] + "; no host has come up for this part, so delete what prepare made (" + join(work, "plan.json") + ", " + join(work, "s390-2") + ") and run weekly prepare " + work + " --item " + item + " again"]);
     }
     rmSync(join(work, "plan.json"));
     const none = spawnSync(process.execPath, [join(import.meta.dir, "../../lanes/weekly-stable/cli.ts"), "launch", work, "--part", "s390-2"], { encoding: "utf8", env: { PATH: process.env.PATH } });

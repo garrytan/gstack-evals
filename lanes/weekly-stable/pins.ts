@@ -45,8 +45,11 @@ export const MODELS = {
 export type ModelKey = keyof typeof MODELS;
 export const MODEL_KEYS = Object.keys(MODELS) as ModelKey[];
 export const isModelKey = (x: string): x is ModelKey => Object.hasOwn(MODELS, x);
-/** Sol's counted weeks start only after its own pilot passes and a dated change sets this true (pre-run change 6). */
-export const SOL_ENABLED = false;
+/** Sol's counted weeks start once its own pilot passed and a dated change set this true (pre-run change 6; turned on by pre-run
+ *  change 7 after weekly-pilot-sol passed). */
+export const SOL_ENABLED = true;
+/** The models resolve writes into a new week: Opus, and Sol while SOL_ENABLED is on. */
+export const weekModels = (sol: boolean = SOL_ENABLED): ModelKey[] => (sol ? ["opus", "sol"] : ["opus"]);
 const CC_TAIL = ARMS.none.spec.slice("none".length);
 const CX_TAIL = ":strip_snapshot=true:closing_line=" + CLOSING.key;
 export const labelOf = (m: ModelKey, a: WeeklyArm) => (m === "sol" ? "cx-" + a : a);
