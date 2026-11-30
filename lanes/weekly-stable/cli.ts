@@ -75,12 +75,14 @@ const VERDICTS = ["HOLD", "GAIN", "NO_CHANGE", "INCOMPLETE"];
 const solBuildFailed = (w: WeekFile) => !!w.build_failed?.length;
 /** Why a part's plan.json can't launch: prepare froze its tasks from week.json's dropped list as week:dropped, and the list
  *  in week.json now differs, so a contamination search changed it after that prepare read it. L1's prepare refuses a work dir
- *  that holds a plan, so the operator deletes the plan when no host has come up for the part (no host/ folder); a part that
- *  has had a host keeps its plan and goes to the Captain. */
-export function planDroppedGate(plan: { item?: string; inputs?: Record<string, string> }, w: WeekFile, work: string): string[] {
+ *  that holds a plan, and its preparer refuses a part folder that exists, so when no host has come up for the part (no host/
+ *  folder) the operator deletes the plan and the part folders prepare made; a part that has had a host keeps its plan and
+ *  goes to the Captain. */
+export function planDroppedGate(plan: { item?: string; parts?: { name: string }[]; inputs?: Record<string, string> }, w: WeekFile, work: string): string[] {
   const got = plan.inputs?.["week:dropped"], want = w.dropped.join(",") || "-";
   if (got === want) return [];
-  const next = existsSync(join(work, "host")) ? "this part has had a host, so keep its plan.json and take it to the Captain" : "no host has come up for this part, so delete " + join(work, "plan.json") + " and run weekly prepare " + work + " --item " + (plan.item ?? "<item>") + " again";
+  const made = [join(work, "plan.json"), ...(plan.parts ?? []).map((p) => join(work, p.name))];
+  const next = existsSync(join(work, "host")) ? "this part has had a host, so keep its plan.json and take it to the Captain" : "no host has come up for this part, so delete what prepare made (" + made.join(", ") + ") and run weekly prepare " + work + " --item " + (plan.item ?? "<item>") + " again";
   return [(got === undefined ? "plan.json records no week:dropped, so its tasks can't be checked against week.json" : "plan.json was prepared with dropped tasks " + got + ", and week.json now drops " + want) + "; " + next];
 }
 
