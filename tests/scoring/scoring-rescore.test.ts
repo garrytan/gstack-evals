@@ -43,8 +43,7 @@ describe("GST-3226 re-score targets", () => {
 
 /** A one-session /cso judge directory: pass A and pass B kept by digest, their calls, a journal and the judged row. */
 async function fixture(): Promise<{ dir: string; sessions: string }> {
-  process.env.CSO_PLAN = "longlist";
-  const p = loadCsoPrereg();
+  const p = loadCsoPrereg(undefined, { ...process.env, CSO_PLAN: "longlist" });
   const route = judgeRoutes(p).find((r) => r.route === "fallback-opus-particle")!;
   const dir = mkdtempSync(join(tmpdir(), "rescore-")), sessions = join(dir, "sessions.jsonl");
   mkdirSync(join(dir, "requests")); mkdirSync(join(dir, "replies"));

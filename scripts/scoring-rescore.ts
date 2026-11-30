@@ -56,9 +56,8 @@ export async function main(argv: string[]): Promise<number> {
 
 /** The proof for one target ({ id, cso_plan, expect }) over its judge directory and sessions file; 0 when byte-identical. */
 export async function run(target: { id: string; cso_plan: string; expect?: Record<string, unknown> }, dir: string, sessionsFile: string): Promise<number> {
-  process.env.CSO_PLAN = target.cso_plan;
   const diffs: string[] = [];
-  const p = loadCsoPrereg();
+  const p = loadCsoPrereg(undefined, { ...process.env, CSO_PLAN: target.cso_plan });
   const route = judgeRoutes(p).find((r) => r.route === ROUTE)!;
 
   const requests = new Map<string, any>();
