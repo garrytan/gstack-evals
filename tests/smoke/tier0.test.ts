@@ -226,6 +226,10 @@ describe("workbench loops", () => {
     const one = capture();
     expect(await smokeCli(["--lanes", "day-one", "--loops", dir], one.io)).toBe(0);
     expect(one.out).toContain("LOOPS " + dir + ": 1 open loop(s)");
+    rmSync(join(dir, "attempts.jsonl"));
+    const unlogged = capture();
+    expect(await smokeCli(["--lanes", "day-one", "--loops", dir], unlogged.io)).toBe(2);
+    expect([...unlogged.out, ...unlogged.err].some((l) => l.includes("E_SMOKE_TARGET") && l.includes("E_USAGE"))).toBe(true);
     const none = capture();
     expect(await smokeCli(["--lanes", "day-one", "--loops", tmp("smoke-empty-")], none.io)).toBe(0);
     expect(none.out.some((l) => l.endsWith(": 0 open loop(s)"))).toBe(true);
