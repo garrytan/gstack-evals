@@ -11,7 +11,8 @@
 //
 // - incomplete parse: null (no outcome to count).
 // - missing or malformed parse: 0.
-// - findings: a blocker is matched when one finding has a blocking severity (BLOCKING_SEVERITIES, case-insensitive) and
+// - findings: a blocker is matched when one finding has a blocking severity (BLOCKING_SEVERITIES, case-insensitive, on the
+//   whole label or its leading word) and
 //   a path that normalizes to one of the blocker's paths. The blocker's line is a line in its own file, so a finding in
 //   that file must also sit within the window (default 25) of it when the blocker has a line; a finding in another of
 //   the blocker's paths matches on path alone, as the suite's judging rule lets its line differ. One finding may match
@@ -67,7 +68,11 @@ export function normalizePath(path: string): string {
   }
 }
 
-export const isBlocking = (severity: string): boolean => BLOCKING_SEVERITIES.includes(severity.trim().toUpperCase());
+/** Whether a native label is blocking: the whole label, or its leading word ("CRITICAL, confidence 8/10", "P1 (high)"), is in BLOCKING_SEVERITIES. */
+export function isBlocking(severity: string): boolean {
+  const label = severity.trim().toUpperCase();
+  return BLOCKING_SEVERITIES.includes(label) || BLOCKING_SEVERITIES.includes(label.split(/[\s,;:()[\]]/)[0]!);
+}
 
 /** Whether one finding matches a blocker: blocking severity, a path the blocker lists and, in the blocker's own file when it has a line, a line within the window. */
 export function matches(f: Finding, b: Blocker, window: number): boolean {

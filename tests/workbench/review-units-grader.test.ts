@@ -7,12 +7,13 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { BLOCKING_SEVERITIES, normalizePath, score, type Blocker, type Finding, type Parse } from "../../scripts/workbench/review-units-grader.ts";
+import { BLOCKING_SEVERITIES, isBlocking, normalizePath, score, type Blocker, type Finding, type Parse } from "../../scripts/workbench/review-units-grader.ts";
 import { recordApproval } from "../../src/runner/ledger/ledger.ts";
 import { canonical } from "../../src/trial/cache.ts";
 import { exposed, grade, graderPinProblem, graderScript, type ArmSession } from "../../src/workbench/arms.ts";
 import { checkLoop, type GraderConfig, type LoopConfig } from "../../src/workbench/loop.ts";
 import { openLoop, type LoopDeps } from "../../src/workbench/ops.ts";
+import { parsePlan } from "../../src/workbench/plan.ts";
 
 const ROOT = join(import.meta.dir, "..", "..");
 const SCRIPT = "scripts/workbench/review-units-grader.ts";
@@ -75,7 +76,11 @@ describe("score", () => {
   });
   test("only blocking severities match, case-insensitively", () => {
     for (const severity of BLOCKING_SEVERITIES) expect(score(found(finding({ severity: severity.toLowerCase() })), [blocker()], 25)).toBe(1);
-    for (const severity of ["INFORMATIONAL", "MEDIUM", "LOW", "P2", "NIT", "WARNING", "ADVISORY"]) expect(score(found(finding({ severity })), [blocker()], 25)).toBe(0);
+    for (const severity of ["INFORMATIONAL", "MEDIUM", "LOW", "P2", "NIT", "WARNING", "ADVISORY", "INVESTIGATE"]) expect(score(found(finding({ severity })), [blocker()], 25)).toBe(0);
+  });
+  test("a label matches on its leading word", () => {
+    for (const severity of ["CRITICAL, confidence 8/10", "P1 (high)", "high: race on retry", " Blocker; fix first", "MUST-FIX now", "critical[security]"]) expect(isBlocking(severity)).toBe(true);
+    for (const severity of ["INVESTIGATE", "Medium, high impact", "LOW (critical path)", "Informational: CRITICAL later", "CRITICALITY", "P10"]) expect(isBlocking(severity)).toBe(false);
   });
   test("recall is matched blocking blockers over blocking blockers; non-blocking blockers do not count", () => {
     const two = [blocker(), blocker({ id: "B2", line: 300 }), blocker({ id: "B3", line: 900, counts: "detection" })];
@@ -292,6 +297,17 @@ describe("the review-units-r1 loop config", () => {
     expect(openLoop(path, join(d, "compare"), deps)).toBe(0);
     expect(err).toEqual([]);
     expect(out.join("\n")).toContain("per-try MDD 0.225 at SD 0.3");
+  });
+
+  test("the plan post's quick look block is a plan compare try accepts", () => {
+    const text = readFileSync(join(PLAN, "README.md"), "utf8");
+    const block = text.slice(text.indexOf("## Quick look"), text.indexOf("\n## ", text.indexOf("## Quick look") + 1));
+    const line = (label: string) => block.match(new RegExp("^" + label + ": (.+)$", "m"))?.[1] ?? "";
+    expect(line("Stop rule")).toBe("keep if ci_low > 0");
+    const plan = parsePlan([line("Question"), line("Decision"), line("Stop rule")].join("|"));
+    expect(plan.ok).toBe(true);
+    expect(plan.ok && plan.plan.rule.kind).toBe("ci_low_above_zero");
+    expect(line("Paid cap")).toBe("$100");
   });
 
   test("the exposure pattern fires on a Read of review-army.md, not on the skill text that names it", () => {
