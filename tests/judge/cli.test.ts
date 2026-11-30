@@ -514,6 +514,20 @@ describe("pre-live-panel hardening", () => {
     expect(existsSync(join(w.d, "run1", "judge-check.md"))).toBe(true);
   });
 
+  test("panel score refuses an unfinished legacy receipt without family-1.0 weighting before prompting for missing replies", async () => {
+    const w = world(100);
+    const out = join(w.d, "legacy");
+    expect(await panelCli(["packets", "--judge", "openai/gpt-6.2-astra", "--items", join(w.d, "items.json"), "--rubric", join(w.d, "rubric.md"), "--labels", join(w.d, "labels.json"), "--out", out], { env: {}, io: io().io })).toBe(0);
+    const rec = JSON.parse(readFileSync(join(out, "receipt.json"), "utf8"));
+    delete rec.weighting;
+    delete rec.voter_weights;
+    writeFileSync(join(out, "receipt.json"), JSON.stringify(rec, null, 2) + "\n");
+    const c = io();
+    expect(await panelCli(["score", "--out", out], { env: {}, io: c.io })).toBe(2);
+    expect(c.err[0]).toStartWith("E_PANEL_ITEMS missing or unsupported panel weighting");
+    expect(c.err.join("\n")).not.toContain("E_PANEL_ROUTE_FALLBACK");
+  });
+
   test("E_PANEL_ITEMS says what panel score checks and that it does not digest-check the receipt or replies; a cache failure is a warning", () => {
     const meaning = CODES.E_PANEL_ITEMS.meaning;
     for (const part of ["no run.json", "still says running", "sha256 differs", "not JSON lines", "does not check receipt.json or the reply files against a digest"]) expect(meaning).toContain(part);

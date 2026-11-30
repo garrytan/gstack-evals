@@ -250,8 +250,8 @@ export interface PanelResult {
   off_ledger: string[];
 }
 
-/** Scores a panel run from its receipt, every voter's replies and the judge's labels. A voter with no reply to an item is refused, never read as a failure: the run is not finished. */
-export function scorePanel(receipt: PanelReceipt, replies: Record<string, Reply[]>, judgeLabels: Record<string, string>): PanelResult {
+/** Validates that a receipt carries R138 family-1.0 weighting and exact voter_weights matching its seated voters. */
+export function validateReceiptWeighting(receipt: PanelReceipt) {
   if (receipt.weighting !== WEIGHTING_SCHEME)
     throw new Error("missing or unsupported panel weighting " + JSON.stringify(receipt.weighting ?? null) + "; expected " + WEIGHTING_SCHEME + " (start a new run)");
   const weights = voterWeights(receipt.voters);
@@ -263,6 +263,12 @@ export function scorePanel(receipt: PanelReceipt, replies: Record<string, Reply[
     if (!got || got.num !== want.num || got.den !== want.den || got.family !== want.family || got.value !== want.value)
       throw new Error("receipt voter_weights for " + v + " does not match " + WEIGHTING_SCHEME);
   }
+  return weights;
+}
+
+/** Scores a panel run from its receipt, every voter's replies and the judge's labels. A voter with no reply to an item is refused, never read as a failure: the run is not finished. */
+export function scorePanel(receipt: PanelReceipt, replies: Record<string, Reply[]>, judgeLabels: Record<string, string>): PanelResult {
+  const weights = validateReceiptWeighting(receipt);
   const totalFamilyWeight = new Set(receipt.voters.map(labOf)).size;
   const votes: Record<string, Record<string, Vote>> = {};
   const voters: VoterReport[] = [];

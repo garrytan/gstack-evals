@@ -16,7 +16,7 @@ import { rigAdmission } from "../rig/admission.ts";
 import { runLive, type LiveOptions } from "./live.ts";
 import { buildPackets, loadJudgeLabels, loadManifest, PanelError, readReceipt, sha256, writePackets, type PacketSet, type PanelReceipt } from "./packets.ts";
 import { bareModel } from "./roster.ts";
-import { judgeCheckBlock, scorePanel, type PanelResult, type Reply } from "./score.ts";
+import { judgeCheckBlock, scorePanel, validateReceiptWeighting, type PanelResult, type Reply } from "./score.ts";
 
 export const HELP = `Usage: gstack-evals panel <command> [options]
 
@@ -192,6 +192,7 @@ function finish(out: string, receipt: PanelReceipt, io: Io, spend?: object): num
   const judge = JSON.parse(readFileSync(receipt.judge_labels.path, "utf8"));
   let result: PanelResult;
   try {
+    validateReceiptWeighting(receipt);
     result = scorePanel(receipt, readReplies(out, receipt, state), judge);
   } catch (e) {
     if (e instanceof PanelError) throw e;
