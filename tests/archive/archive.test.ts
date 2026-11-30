@@ -121,12 +121,19 @@ describe("put, get and verify", () => {
     const pointer = await put(makeRun("sealed-pointer", { "held-out/answer-key.txt": "the answer is 42\n" }), true);
     expect(pointer.sealed).toBe(true);
     expect(JSON.stringify(pointer)).not.toContain("answer-key");
-    expect(pointer.files[0]).toEqual({ sha256: expect.any(String), bytes: 17 });
+    expect(pointer.files[0]).toEqual({ sha256: expect.any(String) });
     expect(pointer.manifest_object.startsWith("sealed/objects/")).toBe(true);
     expect(Buffer.from(stub.blobs.get(pointer.manifest_object)!).includes(Buffer.from("answer-key"))).toBe(false);
     const manifest = await loadManifest(store(), pointer, [sealedId]);
     expect(manifest.files[0]!.path).toBe("held-out/answer-key.txt");
   });
+});
+
+test("put refuses a path get could not restore, before uploading anything", async () => {
+  const dir = makeRun("unsafe-path", { "ok.txt": "fine\n", "a\\b.txt": "backslash\n" });
+  const before = stub.requests.length;
+  expect(await code(put(dir, false))).toBe("E_USAGE");
+  expect(stub.requests.length).toBe(before);
 });
 
 describe("tamper detection fails closed", () => {
@@ -158,7 +165,7 @@ describe("tamper detection fails closed", () => {
   test("a pointer that disagrees with its manifest fails before any file is written", async () => {
     const pointer = await put(makeRun("tamper-manifest", { "a.txt": "alpha\n", "b.txt": "bravo\n" }), false);
     const variants: Pointer[] = [
-      { ...pointer, files: pointer.files.map((f, i) => (i === 0 ? { ...f, bytes: f.bytes + 1 } : f)) },
+      { ...pointer, files: pointer.files.map((f, i) => (i === 0 ? { ...f, bytes: f.bytes! + 1 } : f)) },
       { ...pointer, files: pointer.files.map((f, i) => (i === 1 ? { ...f, path: "c.txt" } : f)) },
       { ...pointer, files: pointer.files.slice(1) },
       { ...pointer, run_id: "another-run" },
@@ -471,6 +478,26 @@ describe("credentials never leave by name or value", () => {
     const all = outputs.join("\n");
     for (const s of [...secrets(), openId, sealedId]) expect([s.slice(0, 12), all.includes(s)]).toEqual([s.slice(0, 12), false]);
   }, 60_000);
+
+  test("SIGTERM during a sealed CLI get stops the command, removes the plaintext and exits 130", async () => {
+    const recFile = join(work, "recipients-cli-term.txt");
+    writeFileSync(recFile, "sealed " + recipients.sealed[0] + "\nopen " + recipients.open[0] + "\n");
+    const dir = makeRun("cli-term", { "held.txt": "held\n" });
+    const pointerFile = join(work, "cli-term-pointer.json");
+    expect((await run(["put", dir, "--run", "cli-term", "--loop", "review", "--sealed", "--recipients", recFile, "--out", pointerFile])).code).toBe(0);
+    const target = shmDir();
+    const custody = join(work, "CUSTODY-term.md");
+    const proc = Bun.spawn(["bun", join(REPO, "src/archive/cli.ts"), "get", pointerFile, target, "--custody", custody, "--", "sleep", "30"], { env: { PATH: process.env.PATH!, HOME: process.env.HOME!, ...env, EVAL_ARCHIVE_AGE_IDENTITY: sealedId }, cwd: work, stdout: "pipe", stderr: "pipe" });
+    const started = Date.now();
+    while (!existsSync(join(target, "held.txt")) && Date.now() - started < 10_000) await Bun.sleep(50);
+    expect(existsSync(join(target, "held.txt"))).toBe(true);
+    proc.kill("SIGTERM");
+    expect(await proc.exited).toBe(130);
+    expect(Date.now() - started).toBeLessThan(20_000);
+    expect(existsSync(target)).toBe(false);
+    expect(readFileSync(custody, "utf8")).toContain("archive get closed");
+    expect(readFileSync(custody, "utf8")).toContain("removed=yes");
+  }, 30_000);
 
   test("a missing variable is named, never valued", () => {
     const p = Bun.spawnSync(["bun", join(REPO, "src/archive/cli.ts"), "put", work, "--run", "r", "--loop", "l"], { env: { PATH: process.env.PATH!, HOME: process.env.HOME!, EVAL_ARCHIVE_S3_ACCESS_KEY_ID: KEY_ID }, cwd: work });

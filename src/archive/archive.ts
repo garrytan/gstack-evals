@@ -64,7 +64,7 @@ export interface Pointer {
   sealed: boolean;
   manifest_sha256: string;
   manifest_object: string;
-  files: { path?: string; sha256: string; bytes: number }[];
+  files: { path?: string; sha256: string; bytes?: number }[];
 }
 
 export interface Store {
@@ -207,10 +207,13 @@ export async function archivePut(opts: PutOptions): Promise<Pointer> {
   if (!existsSync(root) || !lstatSync(root).isDirectory()) throw new ArchiveError("E_USAGE", "archive put: not a directory: " + opts.dir);
   const files: ManifestFile[] = [];
   const sent = new Set<string>();
-  for (const full of listFiles(root)) {
+  const all = listFiles(root).map((full) => ({ full, path: relative(root, full).split(sep).join("/") }));
+  const unsafe = all.find((f) => !safePath(f.path));
+  if (unsafe) throw new ArchiveError("E_USAGE", "archive put: get could never restore this path, so nothing was uploaded: " + JSON.stringify(unsafe.path));
+  for (const { full, path } of all) {
     const { sha256, bytes } = await hashFile(full);
     const object = objectKey(sha256, opts.sealed);
-    files.push({ path: relative(root, full).split(sep).join("/"), sha256, bytes, object });
+    files.push({ path, sha256, bytes, object });
     if (sent.has(object)) continue;
     await upload(opts.store, object, Bun.file(full).stream(), recipients, sha256);
     sent.add(object);
@@ -227,7 +230,7 @@ export async function archivePut(opts: PutOptions): Promise<Pointer> {
     sealed: opts.sealed,
     manifest_sha256: manifestSha,
     manifest_object: manifestObject,
-    files: files.map((f) => (opts.sealed ? { sha256: f.sha256, bytes: f.bytes } : { path: f.path, sha256: f.sha256, bytes: f.bytes })),
+    files: files.map((f) => (opts.sealed ? { sha256: f.sha256 } : { path: f.path, sha256: f.sha256, bytes: f.bytes })),
   };
 }
 
@@ -330,14 +333,14 @@ export async function loadManifest(store: Store, pointer: Pointer, identities: s
   for (const [i, f] of m.files.entries()) {
     const p = pointer.files[i]!;
     if (!safePath(f.path)) throw tamper("has an unsafe path at file " + (i + 1));
-    if (f.sha256 !== p.sha256 || f.bytes !== p.bytes || (p.path !== undefined && p.path !== f.path)) throw tamper("disagrees with the pointer at file " + (i + 1));
+    if (f.sha256 !== p.sha256 || (p.bytes !== undefined && f.bytes !== p.bytes) || (p.path !== undefined && p.path !== f.path)) throw tamper("disagrees with the pointer at file " + (i + 1));
     if (f.object !== objectKey(f.sha256, m.sealed)) throw tamper("names the wrong object for file " + (i + 1));
   }
   return m;
 }
 
 function custodyLine(path: string, action: string, pointer: Pointer, extra: string): void {
-  const line = ["-", new Date().toISOString(), "archive", action, "run=" + pointer.run_id, "loop=" + pointer.loop, "manifest=" + pointer.manifest_sha256, "objects=" + pointer.files.length, "bytes=" + pointer.files.reduce((n, f) => n + f.bytes, 0), extra, "host=" + hostname(), "pid=" + process.pid].join(" ");
+  const line = ["-", new Date().toISOString(), "archive", action, "run=" + pointer.run_id, "loop=" + pointer.loop, "manifest=" + pointer.manifest_sha256, "objects=" + pointer.files.length, extra, "host=" + hostname(), "pid=" + process.pid].join(" ");
   try {
     appendFileSync(path, line + "\n");
   } catch (e) {

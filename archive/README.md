@@ -24,7 +24,7 @@ The functions behind them (archivePut, archiveGet, archiveVerify, sealedLeftover
 
 The archive reads these variables by name and never prints them, writes them to a manifest or passes them to a child process:
 
-- EVAL_ARCHIVE_S3_ENDPOINT, EVAL_ARCHIVE_S3_BUCKET, EVAL_ARCHIVE_S3_REGION, EVAL_ARCHIVE_S3_ACCESS_KEY_ID, EVAL_ARCHIVE_S3_SECRET_ACCESS_KEY. put sends only PutObject and multipart upload requests, so run hosts can use put-only credentials on a bucket with versioning or object lock. It never deletes an object.
+- EVAL_ARCHIVE_S3_ENDPOINT, EVAL_ARCHIVE_S3_BUCKET, EVAL_ARCHIVE_S3_REGION, EVAL_ARCHIVE_S3_ACCESS_KEY_ID, EVAL_ARCHIVE_S3_SECRET_ACCESS_KEY. put sends only PutObject and multipart upload requests, so run hosts can use put-only credentials. It never deletes an object. The bucket must have versioning or object lock on: objects are shared between runs by content, so a later put of the same bytes replaces the current copy with one encrypted to the recipients of that day, and only an older version keeps the earlier copy.
 - EVAL_ARCHIVE_AGE_IDENTITY, for get and verify only: one or more `AGE-SECRET-KEY-...` lines. It is never in the project env, on a run host, in the bucket or in this repo, and put refuses to run when it is set. The archive keeps it in memory and never writes it to disk.
 
 Error lines on stderr pass through a filter that replaces each credential value with its variable name.
@@ -35,7 +35,7 @@ Error lines on stderr pass through a filter that replaces each credential value 
 - `sealed/objects/<first two hex>/<sha256 of plaintext>.age`: a sealed object. Sealed objects have their own prefix so that an open run holding the same bytes never replaces a sealed object with one the open identity can read.
 - The run manifest is stored the same way, named by its own sha256 and encrypted to the same set. It lists the run id, the loop or lane, and each file's path, sha256, byte count and object key.
 
-The pointer file that put prints holds the run id, loop, sealed flag, the manifest's digest and key, and each file's sha256 and byte count. For a sealed run it has no file paths: digests only.
+The pointer file that put prints holds the run id, loop, sealed flag, the manifest's digest and key, and each file's sha256 and byte count. For a sealed run it holds digests only: no file paths and no byte counts. A plain sha256 still lets anyone who holds a sealed pointer, or can list the bucket, check a guess at a very short sealed file, such as a one-word answer, so keep sealed pointers as private as the attempt log and keep the bucket unlistable to run hosts.
 
 ## recipients.txt
 
