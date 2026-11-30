@@ -64,7 +64,7 @@ mkdir -p "$CTX"
 if ! docker buildx build --progress=plain --no-cache --build-context gstack="$SRC" --build-arg ARM="$LABEL" --build-arg GSTACK_MARKERS="$MARKERS" \
   --build-arg GSTACK_SEED="$SEED" --target out --output type=local,dest="$EXP" "$CTX" > "$OUT/$LABEL.build.log" 2>&1; then
   tail -40 "$OUT/$LABEL.build.log"
-  echo "BUILD_FAILED $LABEL $SHA: the build failed outside ./setup" >&2
+  echo "E_WEEKLY_BUILD $LABEL $SHA: the build failed outside ./setup (BUILD_FAILED)" >&2
   exit 4
 fi
 code=$(cat "$EXP/setup-exit" 2>/dev/null | tr -d '[:space:]' || true)

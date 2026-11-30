@@ -465,7 +465,7 @@ describe("the Codex arm build reads ./setup's exit code, not BuildKit's log", ()
   test("a build that fails outside ./setup exits 4 (BUILD_FAILED) and never reruns ./setup, even when its log names ./setup", () => {
     const r = build({ buildFail: LOGLINE });
     expect([r.status, r.calls.length, r.err.includes("SETUP_FAILED")]).toEqual([4, 1, false]);
-    expect(r.err).toContain("BUILD_FAILED cx-candidate " + r.sha + ": the build failed outside ./setup");
+    expect(r.err).toContain("E_WEEKLY_BUILD cx-candidate " + r.sha + ": the build failed outside ./setup (BUILD_FAILED)");
   });
   test("weekly build: a Sol build that fails outside ./setup is final for the week, Sol INCOMPLETE, and builds nothing more", async () => {
     const g = rig(), saved = { PATH: process.env.PATH, arms: process.env.WEEKLY_ARMS_DIR }, work = join(g.root, "week"), f = join(work, "week.json");
