@@ -83,8 +83,14 @@ export function score(parse: Parse, blockers: readonly Blocker[], window: number
   return blocking.filter((b) => parse.findings.some((f) => matches(f, b, window))).length / blocking.length;
 }
 
-const readJsonl = <T>(path: string, what: string): T[] =>
-  readFileSync(path, "utf8").split("\n").flatMap((l, i) => {
+function readJsonl<T>(path: string, what: string): T[] {
+  let text: string;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch (e) {
+    throw new InputError(what + " " + path + " cannot be read: " + (e as Error).message);
+  }
+  return text.split("\n").flatMap((l, i) => {
     if (!l.trim()) return [];
     try {
       return [JSON.parse(l) as T];
@@ -92,6 +98,7 @@ const readJsonl = <T>(path: string, what: string): T[] =>
       throw new InputError(what + " " + path + " line " + (i + 1) + " is not JSON");
     }
   });
+}
 
 function parseArgs(argv: string[]): { suite: string; window: number; sessions: string; scores: string } {
   const rest: string[] = [];

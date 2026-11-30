@@ -174,6 +174,13 @@ describe("the grader command", () => {
     writeFileSync(stub, JSON.stringify({ id: "x", stub: true, sealed: true }));
     expect(run(stub, [session(cells, "candidate")], d).stderr).toContain("has no units array");
   });
+  test("refuses an unreadable sessions file with its code", () => {
+    const { d, suite } = fixture([]);
+    const r = spawnSync("bun", [SCRIPT, "--suite", suite, join(d, "absent.jsonl"), join(d, "scores.jsonl")], { cwd: ROOT, encoding: "utf8" });
+    expect(r.status).toBe(2);
+    expect(r.stderr).toStartWith("E_REVIEW_UNITS_GRADER_INPUT sessions file " + join(d, "absent.jsonl") + " cannot be read");
+    expect(existsSync(join(d, "scores.jsonl"))).toBe(false);
+  });
   test("a failed session needs no journal entry", () => {
     const { d, suite, cells } = fixture([]);
     const r = run(suite, [session(cells, "candidate", { failure: "timeout", files: [] })], d);

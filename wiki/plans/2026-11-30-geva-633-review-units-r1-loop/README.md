@@ -15,7 +15,7 @@ links:
   - lanes/review-noloss/suites/gsta167-14pr.json
   - 2026-11-02-geva-175-r2-full-review-results
 attachments:
-  - f6263aba062d376bf628ef6a3664f3682b0bf82d95b2a2f6421dcd91dce03fd4  loop.json
+  - 34e64850c32f6cb613b29861d2a6668e23e7e8b94ebc76103c1ebd76b8e86e37  loop.json
 ---
 
 # Quick look loop review-units-r1: tune gstack's /review on 14 public review units
