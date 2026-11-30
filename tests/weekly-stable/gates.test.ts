@@ -238,14 +238,17 @@ describe("week.json is written whole", () => {
 });
 
 describe("the contamination gates read the search's outcome", () => {
-  test("a model's paid commands and table need the search to have read that model's own gstack trees", () => {
+  test("every model's paid commands and table need the search to have read the gstack trees of every model the week runs", () => {
     const solWeek = (searched?: string[]) => week({ models: ["opus", "sol"], contamination_searched: searched, sol: { smoke: { rig: [], flag: null, detail: [] }, arms: { pass: true, tars: TARS }, look: null } });
-    expect(paidGate(solWeek(), "launch", "p2", "s390-2", "opus")).toEqual([]);
+    expect(paidGate(solWeek(), "launch", "p2", "s390-2", "opus")).toEqual(["the contamination search never read cx-candidate and cx-stable; run weekly contamination --model sol"]);
     expect(paidGate(solWeek(), "launch", "s2", "sol-s390-2", "sol")).toEqual(["the contamination search never read cx-candidate and cx-stable; run weekly contamination --model sol"]);
+    expect(paidGate({ ...solWeek(), models: ["opus"] }, "launch", "p2", "s390-2", "opus")).toEqual([]);
     expect(paidGate(solWeek(["candidate", "stable", "cx-candidate"]), "launch", "s2", "sol-s390-2", "sol")).toEqual(["the contamination search never read cx-stable; run weekly contamination --model sol"]);
     expect(paidGate(solWeek(["candidate", "stable", "cx-candidate", "cx-stable"]), "launch", "s2", "sol-s390-2", "sol")).toEqual([]);
     expect(paidGate(solWeek(["cx-candidate", "cx-stable"]), "launch", "p2", "s390-2", "opus")).toEqual(["the contamination search never read candidate and stable; run weekly contamination"]);
+    expect(paidGate(solWeek(["candidate", "stable"]), "launch", "p2", "s390-2", "opus")).toEqual(["the contamination search never read cx-candidate and cx-stable; run weekly contamination --model sol"]);
     expect(paidGate({ ...solWeek(["candidate", "stable"]), setup_failed: ["cx-stable"] }, "launch", "s2", "sol-s390-2", "sol")).toEqual(["the contamination search never read cx-candidate; run weekly contamination --model sol"]);
+    expect(paidGate({ ...solWeek(["candidate", "stable"]), setup_failed: ["cx-candidate", "cx-stable"] }, "launch", "p2", "s390-2", "opus")).toEqual([]);
     const sol = { wing: "sol", label: "cx-candidate", arm: "candidate", outcome: "graded", tar_sha256: TARS.candidate } as WeeklyRow;
     expect(tableGate(solWeek(["candidate", "stable"]), [sol])).toEqual(["the contamination search never read cx-candidate and cx-stable; run weekly contamination --model sol"]);
   });
