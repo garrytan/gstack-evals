@@ -98,7 +98,7 @@ export interface LoopConfig {
   smoke_session_usd: number;
   /** Hours one try takes end to end, the arms' sessions on the runner host included. */
   try_hours: number;
-  /** How an uncached multi-arm try runs its grid: "combined" (default, every uncached arm in one lease under per_try_cap_usd) or "per-arm" (smoke plus each uncached arm in its own <= per_try_cap_usd lease, while steady-state single-arm tries fit <= per_try_cap_usd). */
+  /** How try 0 (the uncached A/A baseline-seeding try) runs its grid: "combined" (default, every arm in one lease under per_try_cap_usd) or "per-arm" (try 0 runs smoke plus each uncached arm in its own <= per_try_cap_usd lease, while every non-A/A try enforces its full summed worst case <= per_try_cap_usd). */
   baseline_seeding?: "combined" | "per-arm";
   ledger: { item: string };
   decision: { min_effect: number; sd_conservative: number; keep: "per-model" | "joint" };
@@ -120,6 +120,10 @@ export interface Frozen {
   smoke_expected_micros: number;
   try_worst_micros: number;
   baseline_seeding?: "per-arm";
+  /** Under baseline_seeding "per-arm", the summed worst-case lease reservations across try 0's sequential smoke + per-arm grid steps. */
+  seeding_worst_micros?: number;
+  /** Under baseline_seeding "per-arm", try 0's expected spend across all smoke + grid sessions at smoke_session_usd plus step VM overhead. */
+  seeding_expected_micros?: number;
   keep: "per-model" | "joint";
 }
 
@@ -229,12 +233,17 @@ export function checkLoop(c: LoopConfig): { problems: LoopProblem[]; frozen: Fro
   const cap = micros(c.per_try_cap_usd);
   if (c.smoke_session_usd > c.session_allowance_usd) bad("E_LOOP_TRY_CAP", "a session measured at $" + c.smoke_session_usd + " does not fit the $" + c.session_allowance_usd + " session allowance; raise the allowance or trim the task");
   let worst: number;
+  let seedingWorst: number | undefined;
+  let seedingExpected: number | undefined;
   if (c.baseline_seeding === "per-arm") {
     const steadySmoke = c.models.length * allow + stepVm;
     const armGrid = c.models.length * c.dev_slice.tasks.length * c.trials_per_task * allow + stepVm;
     const steadyWorst = steadySmoke + armGrid;
     const smokeStep = smoke + stepVm;
     worst = Math.max(steadyWorst, smokeStep);
+    const seedingStepsVm = (1 + c.arms.length) * stepVm;
+    seedingWorst = smoke + n.grid * allow + seedingStepsVm;
+    seedingExpected = (n.smoke + n.grid) * micros(c.smoke_session_usd) + seedingStepsVm;
     if (steadyWorst > cap) bad("E_LOOP_TRY_CAP", "a steady-state try's worst case is $" + (steadyWorst / 1e6).toFixed(2) + " (" + c.models.length + " smoke and " + (c.models.length * c.dev_slice.tasks.length * c.trials_per_task) + " grid sessions, each at the $" + c.session_allowance_usd + " allowance" + (vm ? ", and $" + (vm / 1e6).toFixed(2) + " of VM hours" : "") + "), above the $" + c.per_try_cap_usd + " try cap; trim tasks, trials, models or allowance");
     else if (smokeStep > cap) bad("E_LOOP_TRY_CAP", "the uncached smoke step's worst case is $" + (smokeStep / 1e6).toFixed(2) + " (" + n.smoke + " smoke sessions at the $" + c.session_allowance_usd + " allowance" + (stepVm ? ", and $" + (stepVm / 1e6).toFixed(2) + " of VM hours" : "") + "), above the $" + c.per_try_cap_usd + " try cap");
   } else {
@@ -254,7 +263,7 @@ export function checkLoop(c: LoopConfig): { problems: LoopProblem[]; frozen: Fro
     smoke_micros: smoke,
     smoke_expected_micros: n.smoke * micros(c.smoke_session_usd),
     try_worst_micros: worst,
-    ...(c.baseline_seeding === "per-arm" ? { baseline_seeding: "per-arm" as const } : {}),
+    ...(c.baseline_seeding === "per-arm" ? { baseline_seeding: "per-arm" as const, seeding_worst_micros: seedingWorst, seeding_expected_micros: seedingExpected } : {}),
     keep: d.keep,
   };
   return { problems, frozen: problems.length ? null : frozen };

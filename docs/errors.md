@@ -4487,9 +4487,9 @@ Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable
 
 ### E_LOOP_TRY_CAP
 
-A try would pass the quick-look limits: a per-try cap above $100, a try longer than one day, a measured session above the allowance, or a worst case above the try cap (the full uncached try under default combined seeding, or a steady-state single-arm try or any baseline-seeding step under baseline_seeding: "per-arm").
+A try would pass the quick-look limits: a per-try cap above $100, a try longer than one day, a measured session above the allowance, or a worst case above the try cap (the full uncached try under default combined seeding, or a non-A/A try or any try-0 baseline-seeding step under baseline_seeding: "per-arm").
 
-Fix: Trim tasks, trials or models, lower the allowance, or use baseline_seeding: "per-arm" when a steady-state single-arm try and each uncached baseline step fit $100 and a day.
+Fix: Trim tasks, trials or models, lower the allowance, or use baseline_seeding: "per-arm" when steady-state tries and each try-0 baseline step fit $100 and a day.
 
 Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
 

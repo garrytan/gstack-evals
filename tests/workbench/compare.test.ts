@@ -745,7 +745,7 @@ describe("final hardening before try 0 (GST-4300)", () => {
       },
       fake,
     });
-    expect(s.out.join("\n")).toContain("try worst case $82.50 (smoke $11.00; baseline seeding per-arm)");
+    expect(s.out.join("\n")).toContain("try worst case $82.50 (smoke $11.00; baseline seeding per-arm, seeding lease sum $242.00, expected $154.00)");
 
     expect(await runTry(s.loop, { skill_sha: BASE, plan: "how noisy is one try|sets the noise floor|keep if delta > noise", dry_run: true }, s.deps)).toBe(0);
     expect(s.out.join("\n")).toContain("per-arm baseline seeding, largest lease $77.00 of the $100.00 try cap");
@@ -781,16 +781,62 @@ describe("final hardening before try 0 (GST-4300)", () => {
       paid_micros: 15 * 200_000,
       models: [{ best_reused: true, none_reused: true, outcome: "keep" }],
     });
+
+    leasesSeen.length = 0;
+    s.fake.calls.length = 0;
+    expect(await runTry(s.loop, { skill_sha: BAD, plan: PLAN }, s.deps)).toBe(2);
+    expect(s.err.at(-1)).toStartWith("E_LOOP_TRY_CAP");
+    expect(leasesSeen).toEqual([]);
+  });
+
+  test("baseline_seeding per-arm records incomplete on later-arm failure without caching unarchived arms", async () => {
+    const tasks = Array.from({ length: 14 }, (_, i) => "t" + (i + 1));
+    const seen: string[] = [];
+    const fake: Fake = {
+      calls: [],
+      labels: [],
+      cost: 200_000,
+      onRun: (req) => {
+        const label = basename(req.dir);
+        seen.push(label);
+        if (label === "grid-claude-candidate") throw new Error("candidate runner crashed");
+      },
+    };
+    const s = await opened({
+      cap: 198.45,
+      config: {
+        runner: { ...loopConfig().runner, units: tasks } as LoopConfig["runner"],
+        dev_slice: { tasks, task_digests: tasks.map((_, i) => hex(200 + i, 64)) },
+        session_allowance_usd: 5.5,
+        smoke_session_usd: 3.5,
+        baseline_seeding: "per-arm",
+        decision: { min_effect: 0.25, sd_conservative: 0.3, keep: "per-model" },
+      },
+      fake,
+    });
+    expect(await runTry(s.loop, { skill_sha: BASE, plan: "how noisy is one try|sets the noise floor|keep if delta > noise" }, s.deps)).toBe(2);
+    expect(seen).toEqual(["smoke-claude", "grid-claude-none", "grid-claude-best", "grid-claude-candidate"]);
+    const row = s.rows().at(-1)!;
+    expect(row).toMatchObject({
+      kind: "incomplete",
+      try: 0,
+      stage: "grid-claude-candidate",
+      code: "E_TRY_INCOMPLETE",
+      grid_ran: true,
+      paid_micros: (2 + 14 + 14) * 200_000,
+    });
+    expect(existsSync(join(s.loop, "cache"))).toBe(false);
   });
 
   test("baseline_seeding per-arm stops before any grid arm runs on smoke failure and splits multi-host tries cleanly", async () => {
-    const failedSmoke = await opened({ config: { session_allowance_usd: 5.5, smoke_session_usd: 3.5, baseline_seeding: "per-arm" }, fake: { calls: [], labels: [], failSmoke: true } });
+    const failedSmoke = await opened({ cap: 200, config: { session_allowance_usd: 5.5, smoke_session_usd: 3.5, baseline_seeding: "per-arm" }, fake: { calls: [], labels: [], failSmoke: true } });
     expect(await runTry(failedSmoke.loop, { skill_sha: BASE, plan: "how noisy is one try|sets the noise floor|keep if delta > noise" }, failedSmoke.deps)).toBe(2);
     expect(failedSmoke.fake.labels).toEqual(["smoke-claude"]);
     expect(failedSmoke.rows().at(-1)).toMatchObject({ kind: "incomplete", stage: "smoke-claude", code: "E_TRY_SMOKE", grid_ran: false });
 
     const models = [{ id: "claude-opus-5-5", host: "claude" as const }, { id: "gpt-6.2-sol", host: "codex" as const }];
     const multi = await opened({
+      cap: 200,
       config: { models, session_allowance_usd: 3, smoke_session_usd: 1.5, baseline_seeding: "per-arm", runner: { ...loopConfig().runner, codex_arms: "/codex-arms.json" } as LoopConfig["runner"] },
       fake: { calls: [], labels: [] },
     });

@@ -328,6 +328,9 @@ describe("hardening before try 0 (GST-4282)", () => {
     const l1PerArm = checkLoop(loopConfig({ runner: l1, exposure: { kind: "harness", min_rate: 0.5 }, baseline_seeding: "per-arm" }));
     expect(l1PerArm.problems).toEqual([]);
     expect(l1PerArm.frozen!.try_worst_micros).toBe(13 * 2_000_000 + 2 * 32_000_000);
+    expect(l1PerArm.frozen!.seeding_worst_micros).toBe((2 + 36) * 2_000_000 + 4 * 32_000_000);
+    expect(l1PerArm.frozen!.seeding_expected_micros).toBe((2 + 36) * 1_000_000 + 4 * 32_000_000);
+    expect(checkLoop(loopConfig()).frozen!.seeding_worst_micros).toBeUndefined();
     expect(codes(loopConfig({ runner: { ...l1, vm_usd_per_hour: 5 }, exposure: { kind: "harness", min_rate: 0.5 }, baseline_seeding: "per-arm" }))).toEqual(["E_LOOP_TRY_CAP"]);
   });
 });

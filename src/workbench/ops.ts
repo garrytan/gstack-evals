@@ -7,8 +7,9 @@
 // override row with the owner's words. Each try runs a real-model smoke (one unit per arm and model) on its own lease
 // before the grid, and a failed smoke, or a smoke where the candidate shows no exposure, spends nothing else. The best
 // and no-gstack arms come from the arm cache when their session key matches (F12), and an arm is cached only after its
-// try's outputs are archived. Under baseline_seeding "per-arm", an uncached multi-arm try runs each uncached grid arm
-// (none, best, candidate) sequentially in its own step directory and settled lease <= per_try_cap_usd. Every lease is
+// try's outputs are archived. Under baseline_seeding "per-arm", try 0 (the uncached A/A baseline-seeding try) runs each
+// grid arm (none, best, candidate) sequentially in its own step directory and settled lease <= per_try_cap_usd, while
+// every non-A/A try enforces its full summed worst case <= per_try_cap_usd. Every lease is
 // admitted and settled through src/runner/spend.ts, and a cap stop anywhere,
 // the harness's own included, exits 10. Every command that writes the log holds the loop's lock (log.ts), and a try
 // stops at its try_hours deadline. A result needs exactly one scored session per dev-slice cell.
@@ -99,7 +100,13 @@ export function openLoop(configPath: string, root: string, deps: LoopDeps): numb
   const status = ledgerStatus(deps.record, config.ledger.item)[0];
   if (!status?.cap_micros) return fail(deps, "E_LEDGER_MISSING", "line item " + config.ledger.item + " has no approved cap in " + deps.record + "; the loop's cap is recorded with the owner's words before it opens");
   if (status.run_id !== null && status.run_id !== config.loop_id) return fail(deps, "E_ITEM_BOUND", "line item " + config.ledger.item + " is bound to run " + status.run_id + ", not loop " + config.loop_id);
-  if (status.left_micros < frozen.try_worst_micros) return fail(deps, "CAP_STOP", "line item " + config.ledger.item + " has " + usd(status.left_micros) + " left, less than one try's " + usd(frozen.try_worst_micros) + " worst case", 10);
+  const openNeed = Math.max(frozen.try_worst_micros, frozen.seeding_expected_micros ?? 0);
+  if (status.left_micros < openNeed) {
+    const needDesc = frozen.seeding_expected_micros && openNeed === frozen.seeding_expected_micros
+      ? "try 0's expected baseline-seeding spend " + usd(openNeed) + " (seeding lease sum " + usd(frozen.seeding_worst_micros!) + ", steady-state worst case " + usd(frozen.try_worst_micros) + ")"
+      : "one try's " + usd(frozen.try_worst_micros) + " worst case";
+    return fail(deps, "CAP_STOP", "line item " + config.ledger.item + " has " + usd(status.left_micros) + " left, less than " + needDesc, 10);
+  }
   const dir = join(root, config.skill.name, config.loop_id);
   const paths = loopPaths(dir);
   mkdirSync(dir, { recursive: true });
@@ -108,7 +115,7 @@ export function openLoop(configPath: string, root: string, deps: LoopDeps): numb
     writeFileSync(paths.config, JSON.stringify(config, null, 2) + "\n");
     appendLog(paths.log, paths.archive, "open", { loop_id: config.loop_id, skill: config.skill, models: config.models.map((m) => m.id), arms: config.arms, item: config.ledger.item, approval: config.approval, frozen }, deps.now?.());
     deps.out("opened loop " + config.loop_id + " at " + dir);
-    deps.out("frozen: decision effect " + frozen.min_effect + ", per-try MDD " + frozen.mdd.toFixed(3) + " at SD " + frozen.sd_conservative + ", keep " + frozen.keep + ", try worst case " + usd(frozen.try_worst_micros) + " (smoke " + usd(frozen.smoke_micros) + (frozen.baseline_seeding === "per-arm" ? "; baseline seeding per-arm" : "") + ")");
+    deps.out("frozen: decision effect " + frozen.min_effect + ", per-try MDD " + frozen.mdd.toFixed(3) + " at SD " + frozen.sd_conservative + ", keep " + frozen.keep + ", try worst case " + usd(frozen.try_worst_micros) + " (smoke " + usd(frozen.smoke_micros) + (frozen.baseline_seeding === "per-arm" ? "; baseline seeding per-arm, seeding lease sum " + usd(frozen.seeding_worst_micros!) + ", expected " + usd(frozen.seeding_expected_micros!) : "") + ")");
     deps.out("next: try 0, the current best (" + config.skill.base_sha + ") against itself");
     return 0;
   });
@@ -228,7 +235,7 @@ async function runTryLocked(dir: string, a: TryArgs, deps: LoopDeps): Promise<nu
   const tryDir = join(paths.tries, seq + "-try" + s.next.n);
   const armsOf = (g: (typeof hosts)[number]) => [...new Set(g.models.flatMap(toRun))];
   const seedOrder: readonly ArmRole[] = ["none", "best", "candidate"];
-  const splitGrid = c.baseline_seeding === "per-arm" && hosts.some((g) => armsOf(g).length > 1);
+  const splitGrid = c.baseline_seeding === "per-arm" && s.next.aa && hosts.some((g) => armsOf(g).length > 1);
   const smokeSteps = hosts.map((g) => ({ label: "smoke-" + g.host, models: g.models, arms: armsOf(g).filter((r) => r !== "none"), tasks: c.dev_slice.tasks.slice(0, 1), trials: 1 })).filter((st) => st.arms.length);
   const gridSteps = splitGrid
     ? seedOrder.flatMap((role) => hosts.filter((g) => armsOf(g).includes(role)).map((g) => ({ label: "grid-" + g.host + "-" + role, models: g.models, arms: [role], tasks: c.dev_slice.tasks, trials: c.trials_per_task })))

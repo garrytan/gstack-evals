@@ -438,9 +438,17 @@ describe("the review-units-r1 v3 loop plan (per-arm baseline seeding at $5.50 al
     expect(frozen!.smoke_micros).toBe(11_000_000);
     expect(frozen!.try_worst_micros).toBe(82_500_000);
     expect(frozen!.baseline_seeding).toBe("per-arm");
+    expect(frozen!.seeding_worst_micros).toBe(242_000_000);
+    expect(frozen!.seeding_expected_micros).toBe(154_000_000);
     const d = scratch();
     const path = join(d, "loop.json");
     writeFileSync(path, JSON.stringify(filled()));
+    const starvedRecord = join(d, "starved.jsonl");
+    recordApproval(starvedRecord, { action: "init", item: config.ledger.item, cap_micros: 100_000_000, quotes: [config.approval], admission: "warn" });
+    const starvedErr: string[] = [];
+    expect(openLoop(path, join(d, "starved"), { root: ROOT, record: starvedRecord, ledger: join(d, "starved.sqlite"), local: () => null, out: () => {}, err: (s) => starvedErr.push(s) })).toBe(10);
+    expect(starvedErr[0]).toStartWith("CAP_STOP");
+    expect(starvedErr[0]).toContain("$154.00");
     const record = join(d, "record.jsonl");
     recordApproval(record, { action: "init", item: config.ledger.item, cap_micros: 198_450_000, quotes: [config.approval], admission: "warn" });
     const out: string[] = [];
@@ -448,7 +456,7 @@ describe("the review-units-r1 v3 loop plan (per-arm baseline seeding at $5.50 al
     const deps: LoopDeps = { root: ROOT, record, ledger: join(d, "ledger.sqlite"), local: () => null, out: (s) => out.push(s), err: (s) => err.push(s) };
     expect(openLoop(path, join(d, "compare"), deps)).toBe(0);
     expect(err).toEqual([]);
-    expect(out.join("\n")).toContain("try worst case $82.50 (smoke $11.00; baseline seeding per-arm)");
+    expect(out.join("\n")).toContain("try worst case $82.50 (smoke $11.00; baseline seeding per-arm, seeding lease sum $242.00, expected $154.00)");
   });
 
   test("v3 plan quick look block parses cleanly", () => {
