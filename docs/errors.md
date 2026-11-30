@@ -4419,9 +4419,9 @@ Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable
 
 ### E_SPEND_JOURNAL
 
-src/runner/spend.ts could not read a lease's metered journal: a batch journal line or an L1 ledger row is not JSON, a download line has no metered spend and usage, a batch is downloaded twice, or the L1 ledger has no approval row. Settle never takes figures from its caller, so it closes nothing.
+src/runner/spend.ts could not read a lease's metered journal: a batch journal line or an L1 ledger row is not JSON, a download line has no metered spend and usage, a batch is downloaded twice, or the L1 ledger has no approval row; or a batch journal sits on a network or FUSE mount, where its lock does not hold. Settle never takes figures from its caller, so it closes nothing.
 
-Fix: Repair the journal from the provider's batch result file or the proxy's session rows, then settle again. If the journal is lost, the lease stays committed at its full reservation; after it expires the owner reconciles it from the provider's usage export (gstack-evals ledger reconcile).
+Fix: Keep a batch journal on a local disk. Repair the journal from the provider's batch result file or the proxy's session rows, then settle again. If the journal is lost, the lease stays committed at its full reservation; after it expires the owner reconciles it from the provider's usage export (gstack-evals ledger reconcile).
 
 Exit 2. Side effects: None to the record: the lease stays open and counts at its full reservation. Retry safe: yes. Resumable: yes. Owner: U4.
 
@@ -4771,7 +4771,7 @@ Exit 2. Side effects: None to the journal: the lease stays held at its whole res
 
 ### E_BATCH_FALLBACK
 
-A live retry of a batch lease's work was refused before any lease: the batch journal has not stopped the lease's submits, or a batch is still running with no cancel line. A live lease beside a batch that can still start work could pay twice.
+A live retry of a batch lease's work was refused before any lease: the batch journal has not stopped the lease's submits, a batch is still running with no cancel line, or a batch is still being submitted (it has no provider id yet). A live lease beside a batch that can still start work could pay twice.
 
 Fix: Run the batch client's cancelAll on the lease, then admit the live retry beside it again; it fits only inside what the item's cap leaves after the held batch reservation.
 

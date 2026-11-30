@@ -206,9 +206,10 @@ const short = (s: string | null | undefined) => (s ?? "none").slice(0, 12);
 export function rigAdmission(o: { proof?: ProofKind; root?: string; now?: () => Date; fingerprint?: (proof: ProofKind) => HostFingerprint } = {}): RequireAdmission {
   return (record: string, lease: LeaseFile) => {
     const heldSeq = lease.beside === undefined ? NaN : Number(/\.(\d{4})\.[0-9a-f]{6}$/.exec(lease.beside)?.[1]);
-    const slot = Number.isInteger(heldSeq) && !latestAdmission(record, lease.item, lease.seq) ? heldSeq : lease.seq;
-    let at = "the admission record for slot " + slot + " of line item " + lease.item;
+    let at = "the admission record for line item " + lease.item;
     try {
+      const slot = Number.isInteger(heldSeq) && !latestAdmission(record, lease.item, lease.seq) ? heldSeq : lease.seq;
+      at = "the admission record for slot " + slot + " of line item " + lease.item;
       const found = latestAdmission(record, lease.item, slot);
       if (!found) return "no admission record at " + admissionPath(record, lease.item, slot, 1) + " for slot " + slot + "; run gstack-evals rig admit --item " + lease.item + " on the machine that will spend (docs/rig.md)";
       const { path, admission: a } = found;

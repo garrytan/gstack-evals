@@ -1,12 +1,12 @@
 // Keyless tests for src/runner/spend.ts: admit and its cap stop, settle only from a metered journal, the 30-hour batch
 // lease and the late reconcile path.
 import { afterAll, describe, expect, test } from "bun:test";
-import { appendFileSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { recordApproval, recordStop, ledgerStatus } from "../../src/runner/ledger/ledger.ts";
 import { LocalLedger } from "../../src/runner/ledger/local.ts";
-import { CAP_STOP_EXIT, createSpend, LONG_LEASE_TTL_MS, type SpendLease } from "../../src/runner/spend.ts";
+import { appendBatchLine, batchFigures, CAP_STOP_EXIT, createSpend, LONG_LEASE_TTL_MS, withJournalLock, type SpendLease } from "../../src/runner/spend.ts";
 import type { LedgerReply } from "../../src/types.ts";
 
 const dirs: string[] = [];
@@ -171,3 +171,76 @@ describe("late batch settlement", () => {
     expect(s.spend.reconcileLate(lease, [quote])).toMatchObject({ ok: false, code: "E_USAGE" });
   });
 });
+
+describe("batch lease guards before production callers (GST-4328)", () => {
+  /** A batch lease with one batch the provider took and is still running. */
+  function running(s: ReturnType<typeof setup>) {
+    const journal = join(s.dir, "batch.jsonl");
+    const held = admitted(s.spend.admit("loop-a", DOLLAR, { kind: "batch", journal }));
+    appendBatchLine(journal, { lease_id: held.lease_id, batch_id: "lb_1", event: "submit", at: T0.toISOString(), provider: "anthropic", reserved_micros: DOLLAR / 2, requests: [] });
+    appendBatchLine(journal, { lease_id: held.lease_id, batch_id: "lb_1", event: "sent", at: T0.toISOString(), provider_batch_id: "msgbatch_1" });
+    return { journal, held };
+  }
+
+  test("a live retry waits while a batch whose cancel landed before its sent line has no cancel after it, and refuses beside a send_unknown batch", () => {
+    const s = setup();
+    const journal = join(s.dir, "batch.jsonl");
+    const held = admitted(s.spend.admit("loop-a", DOLLAR, { kind: "batch", journal }));
+    const line = (batch_id: string, event: "submit" | "sent" | "cancel" | "ended", extra: object = {}) => appendBatchLine(journal, { lease_id: held.lease_id, batch_id, event, at: T0.toISOString(), ...extra });
+    line("lb_1", "submit", { provider: "anthropic", reserved_micros: DOLLAR / 4, requests: [] });
+    line("*", "cancel");
+    line("lb_1", "cancel");
+    line("lb_1", "sent", { provider_batch_id: "msgbatch_1" });
+    expect(s.spend.admitBeside(held, DOLLAR / 4)).toMatchObject({ ok: false, code: "E_BATCH_FALLBACK", message: expect.stringContaining("not yet cancelled it at the provider") });
+    line("lb_1", "cancel");
+    expect(s.spend.admitBeside(held, DOLLAR / 4)).toMatchObject({ ok: true });
+    const s2 = setup();
+    const j2 = join(s2.dir, "batch.jsonl");
+    const h2 = admitted(s2.spend.admit("loop-a", DOLLAR, { kind: "batch", journal: j2 }));
+    appendBatchLine(j2, { lease_id: h2.lease_id, batch_id: "lb_2", event: "submit", at: T0.toISOString(), provider: "anthropic", reserved_micros: DOLLAR / 4, requests: [] });
+    appendBatchLine(j2, { lease_id: h2.lease_id, batch_id: "lb_2", event: "ended", at: T0.toISOString(), state: "send_unknown" });
+    appendBatchLine(j2, { lease_id: h2.lease_id, batch_id: "*", event: "cancel", at: T0.toISOString() });
+    expect(s2.spend.admitBeside(h2, DOLLAR / 4)).toMatchObject({ ok: false, code: "E_BATCH_FALLBACK", message: expect.stringContaining("send_unknown") });
+  });
+
+  test("admit takes no beside lease: a live lease beside a batch opens only through admitBeside's cancel-first checks", () => {
+    const s = setup();
+    const { held } = running(s);
+    const anyAdmit = s.spend.admit as (...args: unknown[]) => ReturnType<typeof s.spend.admit>;
+    expect(anyAdmit("loop-a", DOLLAR, { kind: "proxy" }, held.lease_id)).toMatchObject({ ok: false, code: "E_LEASE_UNSETTLED" });
+    expect(s.spend.admitBeside(held, DOLLAR)).toMatchObject({ ok: false, code: "E_BATCH_FALLBACK" });
+    expect(ledgerStatus(s.record, "loop-a")[0]!.committed_micros).toBe(DOLLAR);
+  });
+
+  test("a batch journal on a network or FUSE mount, or one whose lock cannot be taken, is E_SPEND_JOURNAL before any line", () => {
+    const s = setup();
+    const journal = join(s.dir, "batch.jsonl");
+    const line = { lease_id: "l", batch_id: "b", event: "submit" as const, at: T0.toISOString() };
+    const codeOf = (fn: () => unknown) => {
+      try {
+        fn();
+        return "ok";
+      } catch (error) {
+        return (error as { code?: string }).code + " " + (error as Error).message;
+      }
+    };
+    expect(codeOf(() => withJournalLock(journal, () => appendBatchLine(journal, line), [{ point: realpathSync(s.dir), type: "fuse.sshfs" }]))).toMatch(/^E_SPEND_JOURNAL .*fuse\.sshfs mount/);
+    mkdirSync(journal + ".lock");
+    expect(codeOf(() => withJournalLock(journal, () => appendBatchLine(journal, line)))).toMatch(/^E_SPEND_JOURNAL .*could not take/);
+    expect(existsSync(journal)).toBe(false);
+    const { held } = running(s);
+    expect(s.spend.settle(held)).toMatchObject({ ok: false, code: "E_SPEND_JOURNAL" });
+  });
+
+  test("reconcileLate on a live lease is refused before it stops the lease's submits; after expiry it closes the lease", () => {
+    const s = setup();
+    const { journal, held } = running(s);
+    expect(s.spend.reconcileLate(held, [quote])).toMatchObject({ ok: false, code: "E_LEASE_UNSETTLED" });
+    expect(batchFigures(journal, held.lease_id).submits_stopped).toBe(false);
+    appendBatchLine(journal, { lease_id: held.lease_id, batch_id: "lb_1", event: "download", at: T0.toISOString(), spent_micros: 1234, usage, result_sha256: "x" });
+    s.at(new Date(T0.getTime() + LONG_LEASE_TTL_MS + 1000));
+    expect(s.spend.reconcileLate(held, [quote])).toMatchObject({ ok: true, close: { how: "reconciled", spent_micros: 1234 } });
+    expect(batchFigures(journal, held.lease_id).submits_stopped).toBe(true);
+  });
+});
+
