@@ -230,6 +230,12 @@ async function runTryLocked(dir: string, a: TryArgs, deps: LoopDeps): Promise<nu
     ...hosts.map((g) => ({ label: "grid-" + g.host, models: g.models, arms: armsOf(g), tasks: c.dev_slice.tasks, trials: c.trials_per_task })),
   ].filter((st) => st.arms.length);
   for (const k of hosts.flatMap((g) => g.models.flatMap((m) => armsOf(g).map((r) => r + "|" + m.id)))) cached.delete(k);
+  const missingCached: string[] = [];
+  for (const [k, list] of cached) {
+    const gone = [...new Set(list.flatMap((x) => [...x.files, ...(x.transcript ? [x.transcript] : [])]).filter((p) => !existsSync(p)))];
+    if (gone.length) missingCached.push(k.replace("|", " on ") + ": " + gone.slice(0, 3).join(", ") + (gone.length > 3 ? " (+" + (gone.length - 3) + " more)" : ""));
+  }
+  if (missingCached.length) return fail(deps, "E_TRY_PIN", "cached arm outputs are missing on disk, so grading would fail after spending: " + missingCached.join("; ") + "; restore the loop's tries/ directory or remove the stale file under " + paths.cache + " before retrying");
   const worstOf = (st: (typeof steps)[number]) => st.arms.length * st.models.length * st.tasks.length * st.trials * allowance + (runner.overhead_micros ?? 0);
   const worst = steps.reduce((t, st) => t + worstOf(st), 0);
   if (worst > Math.round(c.per_try_cap_usd * 1_000_000)) return fail(deps, "E_LOOP_TRY_CAP", "this try's worst case " + usd(worst) + " passes the " + usd(Math.round(c.per_try_cap_usd * 1_000_000)) + " try cap");

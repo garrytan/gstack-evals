@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { installArms, InstallError, localInstaller, releaseInstalls, runHold, stackInstall, stackTree, WRITABLE, type ArmInstall, type CacheHold } from "../../src/arms/install.ts";
+import { installArms, InstallError, localInstaller, releaseInstalls, runHold, stackInstall, stackSources, stackTree, WRITABLE, type ArmInstall, type CacheHold } from "../../src/arms/install.ts";
 import { resolveArms, type ResolvedArms } from "../../src/skill-eval/cli/arms.ts";
 import { newRunId } from "../../src/skill-eval/cli/call.ts";
 import { FIXTURE_PATH } from "../../src/trial/image.ts";
@@ -412,5 +412,16 @@ describe("GEVA-109: a rendered gstack arm (keyless, local installer)", () => {
     writeFileSync(hostLock, JSON.stringify({ session_kind: "interactive", spec: "full@interactive", spec_sha256: "s", gstack_version: "1", total_bytes: 3, files: [] }));
     const linked = fake({ lockLink: hostLock });
     expect(stopped(() => run(linked, [arm("l", linked.sha, "interactive")]))).toMatch(/^E_IMAGE_BUILD .*loadout\.lock\.json is missing, not the requested interactive/);
+  });
+
+  test("stackSources searches explicit extra sources ahead of state/sources and deduplicates (GST-4361)", () => {
+    const home = scratch("home");
+    const state = scratch("state");
+    mkdirSync(join(state, "sources", "gstack"), { recursive: true });
+    const extra = scratch("extra");
+    const got = stackSources({ root: null, home, state, extra: [extra, extra] });
+    expect(got[0]).toBe(extra);
+    expect(got.filter((p) => p === extra)).toHaveLength(1);
+    expect(got).toContain(join(state, "sources", "gstack"));
   });
 });

@@ -308,4 +308,36 @@ describe("review-units --host codex (keyless)", () => {
       removeTree(dir);
     }
   });
+
+  test("--no-voice and --allow-coverage-gaps: dry run, refusals, and resume check (GST-4361)", async () => {
+    const dir = mkdtempSync(join(REPO_ROOT, ".review-units-cli-"));
+    const out = join(dir, "out");
+    const run = async (argv: string[]) => {
+      const io = collect();
+      const code = await main(argv, io, {});
+      return { code, ...io.text() };
+    };
+    const base = ["--suite", "gsta167-14pr", "--units", "3596", "--arms", "none", "--models", "claude-opus-5-5", "--source", "garrytan/gstack=/nowhere", "--out", out, "--dry-run", "--spend-cap", "10"];
+    try {
+      const dry = await run([...base, "--no-voice", "--allow-coverage-gaps"]);
+      expect(dry.code).toBe(0);
+      expect(dry.out).toContain("voice: off (--no-voice)");
+      expect(dry.out).toContain("coverage gaps: kept in arm.json without stopping the run (--allow-coverage-gaps)");
+      const codexArmsFile = join(dir, "arms.json");
+      writeFileSync(codexArmsFile, codexArmsText(["c-on", "c-none"]));
+      expect((await run(["--suite", "gsta167-14pr", "--units", "3596", "--models", "gpt-6.1-sol", "--out", out, "--source", "garrytan/gstack=/nowhere", "--host", "codex", "--arms", armRef("c-on"), armRef("c-none"), "--codex-arms", codexArmsFile, "--no-voice", "--dry-run"])).err).toMatch(/^E_USAGE.*--no-voice.*claude only/);
+      const planSuite = join(dir, "plan-suite.json");
+      writeFileSync(planSuite, JSON.stringify({ schema_version: 1, id: "plan-tmp", title: "tmp", kind: "plan", development_only: true, purpose: "test", sealed: false, catalogs: ["lanes/review-replay/catalog/public"], sources: [], prereg_freezes: [], judging_rule: "rule", shelf_life: { rule: "none", released: null }, groups: {}, units: [{ id: "garrytan/gstack#1@" + "a".repeat(12), repo: "garrytan/gstack", pr: 1, head: "a".repeat(40), base: "b".repeat(40), cluster: "garrytan/gstack#1", group: null, blockers: [{ id: "B1", case: "c1", paths: ["plan.md"], file: "plan.md", line: 1, location: "added", counts: "blocking" }] }], ineligible: [], excluded: [], frozen_bars: [] }));
+      expect((await run(["--suite", planSuite, "--plan", "ceo", "--units", "all", "--arms", "none", "--models", "claude-opus-5-5", "--source", "garrytan/gstack=/nowhere", "--out", out, "--allow-coverage-gaps", "--dry-run"])).err).toMatch(/^E_USAGE.*--allow-coverage-gaps runs on code units, not with --plan/);
+      mkdirSync(out, { recursive: true });
+      writeFileSync(join(out, "run.json"), JSON.stringify({ run_id: "review-units-prior", voice: false }) + "\n");
+      const mismatch = await run([...base, "--resume"]);
+      expect(mismatch.code).toBe(2);
+      expect(mismatch.err).toMatch(/^E_CACHE_STALE .*voice off.*gives on/);
+      const match = await run([...base, "--resume", "--no-voice"]);
+      expect(match.code).toBe(0);
+    } finally {
+      removeTree(dir);
+    }
+  });
 });

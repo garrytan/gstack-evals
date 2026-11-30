@@ -123,11 +123,11 @@ const quote = (s: string): string => "'" + s.replaceAll("'", "'\\''") + "'";
 const checkoutName = (ref: StackRef): string => stackKind(ref)?.name ?? ref.repo.split("/").pop()!;
 const kept = (host: Host, name: string): string[] => [".local/share/" + name, SKILL_DIRS[host], ...(host === "claude" ? [".claude/settings.json"] : [".codex/hooks.json"])];
 
-/** Repositories that may hold a stack's commit, in search order: the inferred checkout, gstack checkouts, <state>/sources/*. */
-export function stackSources(o: { root: string | null; home: string; state: string }): string[] {
+/** Repositories that may hold a stack's commit, in search order: the inferred checkout, explicit --source clones, gstack checkouts, <state>/sources/*. */
+export function stackSources(o: { root: string | null; home: string; state: string; extra?: readonly string[] }): string[] {
   const pinned = join(o.state, "sources");
   const dirs = existsSync(pinned) ? readdirSync(pinned).sort().map((n) => join(pinned, n)) : [];
-  return [...new Set([...(o.root ? [o.root] : []), ...gstackCheckouts(o.home).map(([root]) => root), ...dirs])];
+  return [...new Set([...(o.root ? [o.root] : []), ...(o.extra ?? []), ...gstackCheckouts(o.home).map(([root]) => root), ...dirs])];
 }
 
 export { WRITABLE };

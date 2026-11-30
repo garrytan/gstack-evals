@@ -662,5 +662,21 @@ describe("final hardening before try 0 (GST-4300)", () => {
       expect(ledgerStatus(s.record, s.config.ledger.item)[0]!.open_lease?.lease_id).toBe(lease.lease_id);
     }
   });
+
+  test("a cached arm whose referenced files are missing on disk fails fast with E_TRY_PIN before spending or dry-run", async () => {
+    const s = await afterTryZero();
+    const beforeRows = s.rows().length;
+    const cacheDir = join(s.loop, "cache");
+    const cacheFile = join(cacheDir, readdirSync(cacheDir).find((f) => f.endsWith(".json"))!);
+    const entry = JSON.parse(readFileSync(cacheFile, "utf8"));
+    entry.sessions[0].files = [join(s.dir, "deleted-cells.ndjson")];
+    writeFileSync(cacheFile, JSON.stringify(entry, null, 2));
+    expect(await runTry(s.loop, { skill_sha: GOOD, plan: PLAN, dry_run: true }, s.deps)).toBe(2);
+    expect(s.err.at(-1)).toMatch(/^E_TRY_PIN .*cached arm outputs are missing on disk/);
+    const callsBefore = s.fake.calls.length;
+    expect(await runTry(s.loop, { skill_sha: GOOD, plan: PLAN }, s.deps)).toBe(2);
+    expect(s.fake.calls.length).toBe(callsBefore);
+    expect(s.rows().length).toBe(beforeRows);
+  });
 });
 

@@ -205,6 +205,8 @@ export interface ReviewRunInput {
   readers?: { map: ReaderMap; sha256: string };
   /** Record code sessions' cap stops as turn_cap and allowance_stop, scored against their own arm; unset, today's records. */
   capStops?: boolean;
+  /** Code units only: record coverage gaps in arm.json and log GAPS without pushing E_COVERAGE_GAP to stops, so callers like compare keep completed sessions instead of discarding the grid. */
+  allowCoverageGaps?: boolean;
   /** The most idle time, in seconds, a session may wait on its background work; BACKGROUND_WAIT_MS / 1000 when unset. Always passed to the driver. */
   backgroundWaitS?: number;
   env?: Env;
@@ -785,7 +787,10 @@ export async function runReviewUnits(o: ReviewRunInput, rig: HostRig, log: (line
     armDirs.push(dir);
     if (pvMissing.length) ceoLogs.push("MISSING " + id + ": " + pvMissing.length + " session" + (pvMissing.length === 1 ? "" : "s") + " missing or contaminated, each counted against coverage (not an arm stop): " + pvMissing.join("; "));
     if (ceoGaps.length) ceoLogs.push("GAPS " + id + ": " + ceoGaps.length + " gap" + (ceoGaps.length === 1 ? "" : "s") + ", each dropped from the contrasts that hold this arm (not an arm stop): " + ceoGaps.join("; "));
-    if (gaps.length) armStops.push({ code: "E_COVERAGE_GAP", message: "arm " + id + " stopped with " + gaps.length + " coverage gap" + (gaps.length === 1 ? "" : "s") + ", so it gets no verdict: " + gaps.join("; ") });
+    if (gaps.length) {
+      if (o.allowCoverageGaps && !plan) ceoLogs.push("GAPS " + id + ": " + gaps.length + " coverage gap" + (gaps.length === 1 ? "" : "s") + ", recorded in arm.json without stopping the run: " + gaps.join("; "));
+      else armStops.push({ code: "E_COVERAGE_GAP", message: "arm " + id + " stopped with " + gaps.length + " coverage gap" + (gaps.length === 1 ? "" : "s") + ", so it gets no verdict: " + gaps.join("; ") });
+    }
   }
   for (const s of armStops) {
     stops.push(s);
