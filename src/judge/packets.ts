@@ -1,4 +1,4 @@
-// Blind packets for the R131 panel (workbench plan v2, section 2.2). Each item loses its arm id (an id made only of
+// Blind packets for the R131/R138 panel (workbench plan v2, section 2.2). Each item loses its arm id (an id made only of
 // letters, such as none, is an ordinary word and is stripped only when blind_terms lists it, so loadManifest refuses one
 // that blinding would leave), model, vendor and stack names, URLs and file paths before any voter sees it; each item is named by a label minted from random bytes, never from an id, sha or path
 // (the 2026-11-02 rule); and each voter gets its own order, shuffled from a seed drawn from crypto.randomBytes. The seeds,
@@ -6,7 +6,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { bareModel, labOf, PANEL_ROSTER, seatVoters } from "./roster.ts";
+import { bareModel, labOf, PANEL_ROSTER, seatVoters, voterWeights, WEIGHTING_SCHEME, type RationalWeight } from "./roster.ts";
 import { CANT_TELL } from "./score.ts";
 
 export class PanelError extends Error {
@@ -160,6 +160,8 @@ export interface PanelReceipt {
   judge: string;
   scores: string[];
   voters: string[];
+  weighting: typeof WEIGHTING_SCHEME;
+  voter_weights: Record<string, RationalWeight>;
   labels: string[];
   manifest_sha256: string;
   rubric_sha256: string;
@@ -217,6 +219,8 @@ export function buildPackets(o: { judge: string; manifest: PanelManifest; manife
     judge: o.judge,
     scores: o.manifest.scores,
     voters,
+    weighting: WEIGHTING_SCHEME,
+    voter_weights: voterWeights(voters),
     labels: o.manifest.labels,
     manifest_sha256: o.manifestSha,
     rubric_sha256: sha256(o.rubric),

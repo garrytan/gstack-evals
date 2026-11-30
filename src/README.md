@@ -15,6 +15,7 @@ The layout from plan v3.2, "Repository layout and reuse". Each folder names the 
 | usersim/ | The user simulator; classifier.ts is U5's | U10 |
 | persona-sim/ | A simulated person who holds facts an assistant must draw out: one checked person turn (sim.ts) and the two-auditor turn audit (audit.ts), with the caller's rules and model call; the office-hours founder eval is its first user | GEVA-418 |
 | grade/ | Scoring and blinded adjudication | U10 |
+| judge/ | `gstack-evals panel`: the R131/R138 blind four-model judge check with family-weighted majority (`family-1.0`), exact BigInt rational scoring, metered live calls and Capy-subagent packet fallback | Workbench step 2, GST-4294 |
 | scoring/ | Scoring readers shared by lanes: rater agreement (agreement.ts), blind packets (blind.ts), judge reply JSON (reply-json.ts), refused or cut-off replies (stop.ts), evidence quotes (quote.ts), judge journal spend (journal-spend.ts), plus the Codex transcript reader and B2's regression-test reader | GST-3226; codex-transcript.ts and regression-test.ts from the B2 prereg |
 | runner/proxy/ | The metering proxy, vendored from harness-evals | U3 |
 | runner/ledger/ | The budget ledger, written new: write-once approvals and leases, local SQLite reservations, settle and reconcile | U4 |

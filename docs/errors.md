@@ -4743,7 +4743,7 @@ Exit 2. Side effects: Partial: the failed host's sessions ran and their spend is
 
 ### E_PANEL_INCOMPLETE
 
-The R131 panel check is incomplete: more than 20% of the labelled items have no majority label (can't tell, which includes a 1-1 split with a voter missing), or fewer items have a majority label than the floor (100, or 40 for a plan frozen before 2026-11-22). Anchors never count toward the floor. The judge's numbers do not count.
+The R131/R138 panel check is incomplete: more than 20% of the labelled items have no strict family-weighted majority label (can't tell, including ties where two same-family voters equal one voter from another family, or where missing voters leave no label above half the seated family weight), or fewer items have a majority label than the floor (100, or 40 for a plan frozen before 2026-11-22). Anchors never count toward the floor. The judge's numbers do not count.
 
 Fix: Read result.json's per-voter failures and per-arm table. Label more items, or fix the failure that left voters without votes, in a new run; never rerun the same items to change the verdict.
 
@@ -4881,7 +4881,7 @@ Exit 3. Side effects: The check's metered spend stays on its lease. Retry safe: 
 
 ### E_PANEL_KAPPA
 
-The judge failed its R131 panel check: Cohen's kappa between the judge and the panel majority on the majority items is under 0.6, or undefined because both used one label. The judge's numbers do not count.
+The judge failed its R131/R138 panel check: Cohen's kappa between the judge and the family-weighted panel majority on the majority items is under 0.6, or undefined because both used one label. The judge's numbers do not count.
 
 Fix: Change the judge or its rubric under a dated plan change and check it again on new items, or score the run another way. A new run after a fix, never a rerun of the same tree to change the verdict.
 

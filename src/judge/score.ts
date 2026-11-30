@@ -1,12 +1,15 @@
-// Scoring the R131 panel (workbench plan v2, section 2.2, and plan decision H1). A label needs at least 2 real votes and
-// more votes than any other label; an errored, refused, truncated, empty or unparsed reply is never a vote, so a 1-1 split
-// with a voter missing is can't tell. Every failure class is counted apart and stays in its voter's denominator
-// (cross-modal-eval methodology point 5). The gate: at least the floor of majority items (anchors excluded), a can't-tell
-// rate of at most 20%, and Cohen's kappa between the judge and the panel majority of at least 0.6 on the majority items.
-// Anchors report each voter's accuracy and flag a voter below the bar; a flag never drops a voter (that is the Captain's call).
+// Scoring the R131/R138 panel (workbench plan v2, section 2.2, plan decision H1, and R138). Each seated provider family
+// holds 1.0 vote, split equally across its seated voters (Neon and Carbon each hold 1/2 when both sit on the panel). A
+// label wins only with a strict majority of the seated family weight (> total_family_weight / 2), compared in exact BigInt
+// rational arithmetic; an errored, refused, truncated, empty, unparsed or cant_tell reply contributes 0 weight while
+// keeping its family's seated share in the denominator, so failures never hand a single family or single voter a win.
+// Every failure class is counted apart and stays in its voter's denominator (cross-modal-eval methodology point 5). The
+// gate: at least the floor of majority items (anchors excluded), a can't-tell rate of at most 20% (1/5), and Cohen's kappa
+// between the judge and the family-weighted panel majority of at least 0.6 (3/5) on the majority items. Anchors report
+// each voter's accuracy and flag a voter below 80% (4/5); a flag never drops a voter (that is the Captain's call).
 import type { ProviderStop } from "../types.ts";
 import type { PanelReceipt } from "./packets.ts";
-import { bareModel, labOf } from "./roster.ts";
+import { bareModel, labOf, voterWeights, WEIGHTING_SCHEME } from "./roster.ts";
 
 export const FAILURE_CLASSES = ["provider_error", "empty", "truncated", "parse_failure", "refusal"] as const;
 export type FailureClass = (typeof FAILURE_CLASSES)[number];
@@ -14,8 +17,10 @@ export const KAPPA_BAR = 0.6;
 /** KAPPA_BAR as the fraction 3/5, so the gate compares whole counts and kappa of exactly 0.6 passes. */
 const KAPPA_BAR_FRACTION = { num: 3n, den: 5n };
 export const CANT_TELL_CAP = 0.2;
+const CANT_TELL_CAP_FRACTION = { num: 1n, den: 5n };
 /** A voter whose anchor accuracy is below this is flagged in the result and the Judge check block. */
 export const ANCHOR_BAR = 0.8;
+const ANCHOR_BAR_FRACTION = { num: 4n, den: 5n };
 export const CANT_TELL = "cant_tell";
 
 /** One voter's reply to one item, as stored in replies/<voter>.jsonl. status and stop are null on the Capy-subagent route, which has no provider response. */
@@ -76,13 +81,78 @@ export function classify(r: Reply, labels: string[]): Vote {
   return vote === null ? { failure: "parse_failure" } : { vote };
 }
 
-/** The panel's label: the label with at least 2 votes and more votes than any other; otherwise can't tell. */
-export function majority(votes: string[]): string {
-  const counts = new Map<string, number>();
-  for (const v of votes) counts.set(v, (counts.get(v) ?? 0) + 1);
-  const ranked = [...counts].sort((a, b) => b[1] - a[1]);
-  const [top, next] = ranked;
-  return top && top[1] >= 2 && (!next || next[1] < top[1]) ? top[0] : CANT_TELL;
+const gcd = (a: bigint, b: bigint): bigint => {
+  let x = a < 0n ? -a : a;
+  let y = b < 0n ? -b : b;
+  while (y !== 0n) [x, y] = [y, x % y];
+  return x;
+};
+
+const lcm = (a: bigint, b: bigint): bigint => (a === 0n || b === 0n ? 0n : (a / gcd(a, b)) * b);
+
+export interface WeightedVote {
+  voter: string;
+  /** Parsed label from the label set, or null when the voter failed or abstained. */
+  vote: string | null;
+}
+
+export interface FamilyMajorityResult {
+  winner: string;
+  tie: boolean;
+  family_scores: Record<string, { num: number; den: number; value: number }>;
+  raw_counts: Record<string, number>;
+  total_weight: number;
+}
+
+/**
+ * R138 family-weighted strict majority in exact BigInt rational arithmetic. Every seated provider family holds 1.0 vote,
+ * split equally across its seated voters (e.g. Neon and Carbon each hold 1/2). A label wins only when its exact weight
+ * strictly exceeds half of the seated family total (2 * score > total_weight). Failed replies (null) and cant_tell
+ * abstentions add 0 weight to any label while the seated family total stays fixed, so missing voters never let one family
+ * or one voter carry a vote. Panels with fewer than 2 seated voters or fewer than 2 seated families always return cant_tell.
+ */
+export function familyWeightedMajority(seatedVoters: readonly string[], votes: readonly WeightedVote[]): FamilyMajorityResult {
+  const weights = voterWeights(seatedVoters);
+  const seated = new Set(seatedVoters);
+  const seen = new Set<string>();
+  for (const v of votes) {
+    if (!seated.has(v.voter)) throw new Error("vote from unseated panel voter " + JSON.stringify(v.voter));
+    if (seen.has(v.voter)) throw new Error("duplicate vote from panel voter " + JSON.stringify(v.voter));
+    seen.add(v.voter);
+  }
+  const familyDens = new Map<string, bigint>();
+  for (const v of seatedVoters) {
+    const w = weights[v]!;
+    familyDens.set(w.family, BigInt(w.den));
+  }
+  const totalFamilies = BigInt(familyDens.size);
+  let commonDen = 1n;
+  for (const den of familyDens.values()) commonDen = lcm(commonDen, den);
+  const totalScaled = totalFamilies * commonDen;
+
+  const scaledScores = new Map<string, bigint>();
+  const rawCounts: Record<string, number> = {};
+  for (const v of votes) {
+    if (v.vote === null) continue;
+    const trimmed = v.vote.trim();
+    if (!trimmed || trimmed.toLowerCase() === CANT_TELL) continue;
+    const w = weights[v.voter]!;
+    const scaled = commonDen / BigInt(w.den);
+    scaledScores.set(v.vote, (scaledScores.get(v.vote) ?? 0n) + scaled);
+    rawCounts[v.vote] = (rawCounts[v.vote] ?? 0) + 1;
+  }
+
+  const familyScores: FamilyMajorityResult["family_scores"] = {};
+  let winner = CANT_TELL;
+  const eligible = seatedVoters.length >= 2 && totalFamilies >= 2n;
+  for (const [label, score] of scaledScores) {
+    const g = gcd(score, commonDen);
+    const num = Number(score / g);
+    const den = Number(commonDen / g);
+    familyScores[label] = { num, den, value: num / den };
+    if (eligible && 2n * score > totalScaled) winner = label;
+  }
+  return { winner, tie: winner === CANT_TELL, family_scores: familyScores, raw_counts: rawCounts, total_weight: Number(totalFamilies) };
 }
 
 /**
@@ -104,7 +174,10 @@ export function cohenKappa(pairs: [string, string][]): { po: number; pe: number;
   for (const [l, c] of a) chance += c * (b.get(l) ?? 0);
   const po = agree / n;
   const pe = chance / (n * n);
-  return { po, pe, kappa: chance >= n * n ? null : (po - pe) / (1 - pe), n, agree, chance };
+  const nBig = BigInt(n);
+  const chanceBig = BigInt(chance);
+  const den = nBig * nBig - chanceBig;
+  return { po, pe, kappa: den <= 0n ? null : Number(BigInt(agree) * nBig - chanceBig) / Number(den), n, agree, chance };
 }
 
 /**
@@ -119,10 +192,20 @@ export function meetsKappaBar(k: { n: number; agree: number; chance: number }): 
   return KAPPA_BAR_FRACTION.den * (BigInt(k.agree) * n - chance) >= KAPPA_BAR_FRACTION.num * denominator;
 }
 
+/** True when cantTell / total > 1/5, compared on whole counts so exactly 20% stays within the cap. */
+export const exceedsCantTellCap = (cantTell: number, total: number): boolean =>
+  total > 0 && BigInt(cantTell) * CANT_TELL_CAP_FRACTION.den > BigInt(total) * CANT_TELL_CAP_FRACTION.num;
+
+/** True when correct / total < 4/5, compared on whole counts so exactly 80% is not flagged. */
+export const belowAnchorBar = (correct: number, total: number): boolean =>
+  total === 0 || BigInt(correct) * ANCHOR_BAR_FRACTION.den < BigInt(total) * ANCHOR_BAR_FRACTION.num;
+
 const zero = (): Record<FailureClass, number> => Object.fromEntries(FAILURE_CLASSES.map((c) => [c, 0])) as Record<FailureClass, number>;
 
 export interface VoterReport {
   voter: string;
+  family: string;
+  weight: { num: number; den: number; value: number };
   route: "api" | "capy-subagent";
   replies: number;
   votes: number;
@@ -147,6 +230,8 @@ export interface PanelResult {
   verdict: "pass" | "fail" | "incomplete";
   reasons: string[];
   judge: string;
+  weighting: typeof WEIGHTING_SCHEME;
+  total_family_weight: number;
   voters: VoterReport[];
   items: number;
   anchors: number;
@@ -167,6 +252,20 @@ export interface PanelResult {
 
 /** Scores a panel run from its receipt, every voter's replies and the judge's labels. A voter with no reply to an item is refused, never read as a failure: the run is not finished. */
 export function scorePanel(receipt: PanelReceipt, replies: Record<string, Reply[]>, judgeLabels: Record<string, string>): PanelResult {
+  if (receipt.weighting !== undefined && receipt.weighting !== WEIGHTING_SCHEME)
+    throw new Error("unsupported panel weighting " + JSON.stringify(receipt.weighting) + "; expected " + WEIGHTING_SCHEME);
+  const weights = voterWeights(receipt.voters);
+  if (receipt.voter_weights !== undefined) {
+    if (Object.keys(receipt.voter_weights).length !== receipt.voters.length)
+      throw new Error("receipt voter_weights does not match seated voters");
+    for (const v of receipt.voters) {
+      const got = receipt.voter_weights[v];
+      const want = weights[v]!;
+      if (!got || got.num !== want.num || got.den !== want.den || got.family !== want.family)
+        throw new Error("receipt voter_weights for " + v + " does not match " + WEIGHTING_SCHEME);
+    }
+  }
+  const totalFamilyWeight = new Set(receipt.voters.map(labOf)).size;
   const votes: Record<string, Record<string, Vote>> = {};
   const voters: VoterReport[] = [];
   const off: string[] = [];
@@ -195,24 +294,38 @@ export function scorePanel(receipt: PanelReceipt, replies: Record<string, Reply[
       return it.anchor === null && "vote" in c ? [[judgeLabels[it.id]!, c.vote]] : [];
     });
     const k = cohenKappa(paired);
+    const w = weights[v]!;
     voters.push({
       voter: v,
+      family: w.family,
+      weight: { num: w.num, den: w.den, value: w.value },
       route: routes.has("capy-subagent") ? "capy-subagent" : "api",
       replies: receipt.items.length,
       votes: receipt.items.length - FAILURE_CLASSES.reduce((s, c) => s + failures[c], 0),
       failures,
-      anchors: { correct: anchorsRight, total: anchorTotal, accuracy, flagged: accuracy < ANCHOR_BAR },
+      anchors: { correct: anchorsRight, total: anchorTotal, accuracy, flagged: belowAnchorBar(anchorsRight, anchorTotal) },
       kappa_vs_judge: k.kappa,
       kappa_items: k.n,
     });
   }
 
   const labelled = receipt.items.filter((it) => it.anchor === null);
-  const panelLabel = new Map(labelled.map((it) => [it.label, majority(receipt.voters.flatMap((v) => { const c = votes[v]![it.label]!; return "vote" in c ? [c.vote] : []; }))]));
+  const panelLabel = new Map(
+    labelled.map((it) => [
+      it.label,
+      familyWeightedMajority(
+        receipt.voters,
+        receipt.voters.map((v) => {
+          const c = votes[v]![it.label]!;
+          return { voter: v, vote: "vote" in c ? c.vote : null };
+        }),
+      ).winner,
+    ]),
+  );
   const onMajority = labelled.filter((it) => panelLabel.get(it.label) !== CANT_TELL);
   const k = cohenKappa(onMajority.map((it) => [judgeLabels[it.id]!, panelLabel.get(it.label)!]));
   const cantTell = labelled.length - onMajority.length;
-  const rate = cantTell / labelled.length;
+  const rate = labelled.length ? cantTell / labelled.length : 0;
   const prevalence = { judge: Object.fromEntries(receipt.labels.map((l) => [l, onMajority.filter((it) => judgeLabels[it.id] === l).length])), panel: Object.fromEntries(receipt.labels.map((l) => [l, onMajority.filter((it) => panelLabel.get(it.label) === l).length])) };
 
   const pairwise: PanelResult["pairwise"] = [];
@@ -242,7 +355,7 @@ export function scorePanel(receipt: PanelReceipt, replies: Record<string, Reply[
 
   const reasons: string[] = [];
   let verdict: PanelResult["verdict"] = "pass";
-  if (rate > CANT_TELL_CAP) reasons.push("can't tell on " + cantTell + " of " + labelled.length + " items (" + pct(rate) + "), above the 20% cap");
+  if (exceedsCantTellCap(cantTell, labelled.length)) reasons.push("can't tell on " + cantTell + " of " + labelled.length + " items (" + pct(rate) + "), above the 20% cap");
   if (onMajority.length < receipt.floor) reasons.push(onMajority.length + " items have a majority label, under the floor of " + receipt.floor);
   if (reasons.length) verdict = "incomplete";
   else if (k.kappa === null || !meetsKappaBar(k)) {
@@ -250,7 +363,7 @@ export function scorePanel(receipt: PanelReceipt, replies: Record<string, Reply[
     reasons.push(k.kappa === null ? "kappa is undefined: the judge and the panel each used one label, so chance agreement is 1" : "kappa " + k.kappa.toFixed(3) + " is under " + KAPPA_BAR);
   }
   return {
-    verdict, reasons, judge: receipt.judge, voters, items: labelled.length, anchors: receipt.items.length - labelled.length, majority_items: onMajority.length, cant_tell: cantTell, cant_tell_rate: rate, floor: receipt.floor,
+    verdict, reasons, judge: receipt.judge, weighting: WEIGHTING_SCHEME, total_family_weight: totalFamilyWeight, voters, items: labelled.length, anchors: receipt.items.length - labelled.length, majority_items: onMajority.length, cant_tell: cantTell, cant_tell_rate: rate, floor: receipt.floor,
     kappa: k.kappa, po: k.po, pe: k.pe, prevalence, pairwise, arms, flagged: voters.filter((v) => v.anchors.flagged).map((v) => v.voter), off_ledger: off,
   };
 }
@@ -258,14 +371,24 @@ export function scorePanel(receipt: PanelReceipt, replies: Record<string, Reply[
 const pct = (x: number) => (x * 100).toFixed(1) + "%";
 const fixed = (x: number | null) => (x === null ? "undefined" : x.toFixed(3));
 const failLine = (f: Record<FailureClass, number>) => FAILURE_CLASSES.map((c) => c + " " + f[c]).join(", ");
+const fmtWeight = (w: { num: number; den: number }) => (w.den === 1 ? String(w.num) : w.num + "/" + w.den);
 
 /**
  * The "## Judge check" block for a preregistration or results page, in the format wiki:check reads (wiki/README.md, Eval
  * plans and results): the judge line, labelled outputs, the kappa bar, errors read per arm, Labels by: panel with its
- * Panel and Panel vote lines, the line "checked by a model panel, not people", and the R131 limits.
+ * Panel and Panel vote lines, the weighting scheme, the line "checked by a model panel, not people", and the R131/R138 limits.
  */
 export function judgeCheckBlock(r: PanelResult, receipt: PanelReceipt): string {
-  const families = new Set(receipt.voters.map(labOf));
+  const byFamily = new Map<string, number>();
+  for (const v of receipt.voters) byFamily.set(labOf(v), (byFamily.get(labOf(v)) ?? 0) + 1);
+  const families = [...byFamily.keys()];
+  const shared = [...byFamily.entries()].filter(([, n]) => n > 1).map(([f, n]) => f + " (" + n + " voters split 1.0 at 1/" + n + " each)");
+  const limitLine =
+    families.length < 3
+      ? "the " + receipt.voters.length + " voters span " + families.length + " provider families (" + families.join(", ") + "); weighted 1.0 vote per provider family so " + shared.join(", ") + " cannot carry a vote alone, though coverage is still " + families.length + " provider families rather than 3."
+      : shared.length
+        ? "the " + receipt.voters.length + " voters span " + families.length + " provider families (" + families.join(", ") + "); weighted 1.0 vote per provider family (" + shared.join(", ") + ")."
+        : "the " + receipt.voters.length + " voters span " + families.length + " provider families (" + families.join(", ") + "), weighted 1.0 vote per provider family (1 each).";
   const lines = [
     "## Judge check",
     "",
@@ -275,17 +398,18 @@ export function judgeCheckBlock(r: PanelResult, receipt: PanelReceipt): string {
     "Errors read: per arm",
     "Labels by: panel",
     "Panel: " + receipt.voters.map(bareModel).join(", "),
-    "Panel vote: majority",
+    "Panel vote: family-weighted majority",
+    "Panel weighting: " + r.weighting + " (1.0 per provider family; total weight " + r.total_family_weight + ")",
     "Label notes: checked by a model panel, not people",
     "Panel check: " + r.verdict,
     "Panel floor: " + receipt.floor + " majority items" + (receipt.frozen ? ", plan frozen " + receipt.frozen : ""),
     "",
-    "Result: " + r.verdict + (r.reasons.length ? " (" + r.reasons.join("; ") + ")" : "") + ". Kappa " + fixed(r.kappa) + " between the judge and the panel majority on " + r.majority_items + " majority items; can't tell on " + r.cant_tell + " of " + r.items + " (" + pct(r.cant_tell_rate) + "); " + r.anchors + " anchors excluded from the gate.",
+    "Result: " + r.verdict + (r.reasons.length ? " (" + r.reasons.join("; ") + ")" : "") + ". Kappa " + fixed(r.kappa) + " between the judge and the family-weighted panel majority on " + r.majority_items + " majority items; can't tell on " + r.cant_tell + " of " + r.items + " (" + pct(r.cant_tell_rate) + "); " + r.anchors + " anchors excluded from the gate.",
     "Prevalence on majority items: judge " + receipt.labels.map((l) => l + " " + r.prevalence.judge[l]).join(", ") + "; panel " + receipt.labels.map((l) => l + " " + r.prevalence.panel[l]).join(", ") + ".",
     "",
-    "| Voter | Votes | Failures | Anchors | Kappa vs judge |",
-    "|---|---|---|---|---|",
-    ...r.voters.map((v) => "| " + bareModel(v.voter) + (v.route === "api" ? "" : " (" + v.route + ")") + " | " + v.votes + " of " + v.replies + " | " + failLine(v.failures) + " | " + v.anchors.correct + " of " + v.anchors.total + (v.anchors.flagged ? ", flagged" : "") + " | " + fixed(v.kappa_vs_judge) + " on " + v.kappa_items + " |"),
+    "| Voter | Family | Weight | Votes | Failures | Anchors | Kappa vs judge |",
+    "|---|---|---|---|---|---|---|",
+    ...r.voters.map((v) => "| " + bareModel(v.voter) + (v.route === "api" ? "" : " (" + v.route + ")") + " | " + v.family + " | " + fmtWeight(v.weight) + " | " + v.votes + " of " + v.replies + " | " + failLine(v.failures) + " | " + v.anchors.correct + " of " + v.anchors.total + (v.anchors.flagged ? ", flagged" : "") + " | " + fixed(v.kappa_vs_judge) + " on " + v.kappa_items + " |"),
     "",
     "Pairwise voter agreement: " + r.pairwise.map((p) => bareModel(p.a) + " and " + bareModel(p.b) + " " + (p.rate === null ? "none shared" : p.agree + " of " + p.both)).join("; ") + ".",
     "",
@@ -295,7 +419,7 @@ export function judgeCheckBlock(r: PanelResult, receipt: PanelReceipt): string {
     "",
     ...(r.flagged.length ? ["Flagged: " + r.flagged.map(bareModel).join(", ") + " scored under " + ANCHOR_BAR * 100 + "% on the known-answer anchors. The vote still counts it; dropping a voter is the Captain's call.", ""] : []),
     ...(r.off_ledger.length ? ["Off the ledger: " + r.off_ledger.map(bareModel).join(", ") + " answered through Capy subagents, so that spend is not on the ledger.", ""] : []),
-    "Limits: " + (families.size < receipt.voters.length ? "the " + receipt.voters.length + " voters span " + families.size + " provider families (" + [...families].join(", ") + "), so two voters share a provider" : "the voters span " + families.size + " provider families") + "; the cross-modal-eval skill's copied Wintermute roster seats Fable 5.2 where R131 names Carbon, and this panel seats Carbon.",
+    "Limits: " + limitLine,
   ];
   return lines.join("\n") + "\n";
 }

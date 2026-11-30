@@ -441,6 +441,7 @@ const HOW = " (wiki/README.md, Eval plans and results, gives the format)";
 
 const MORE_LABELS_FROM = "2026-11-22";
 const LABELS_BY_FROM = "2026-11-26";
+const FAMILY_WEIGHTED_FROM = "2026-11-30";
 const PANEL = ["gemini-4-neon", "gemini-4-carbon", "gpt-6.2-astra", "claude-opus-5-5"];
 
 function checkPrereg(lines: string[], date: string, p: (message: string) => void) {
@@ -500,7 +501,14 @@ function checkPrereg(lines: string[], date: string, p: (message: string) => void
       if (want.length < 3) p('practice 5: "Labels by: panel" needs at least three panel members once each judge sits out; use a judge from outside the panel, or label with people' + HOW);
       else if (members.length !== want.length || new Set(members).size !== members.length || members.some((m) => !want.map(same).includes(m)))
         p('practice 5: "Labels by: panel" needs one "Panel:" line naming exactly ' + want.join(", ") + ", the R131 panel (" + PANEL.join(", ") + ") less the judge's own model" + HOW);
-      if (field("Panel vote").length !== 1 || bare(field("Panel vote")[0]) !== "majority") p('practice 5: "Labels by: panel" needs one "Panel vote: majority" line' + HOW);
+      const vote = field("Panel vote");
+      const voteVal = vote.length === 1 ? bare(vote[0]) : "";
+      if (date >= FAMILY_WEIGHTED_FROM) {
+        if (voteVal !== "family-weighted majority")
+          p('practice 5: "Labels by: panel" needs one "Panel vote: family-weighted majority" line (R138, 1.0 vote per provider family; plans dated before ' + FAMILY_WEIGHTED_FROM + ' may use "Panel vote: majority")' + HOW);
+      } else if (voteVal !== "majority" && voteVal !== "family-weighted majority") {
+        p('practice 5: "Labels by: panel" needs one "Panel vote: majority" line' + HOW);
+      }
     }
     if (Object.hasOwn(labellers, by)) {
       const judged = judges.filter((j) => !emptyJudge(j)).flatMap((j) => j.match(/^(\S+\/\S+) scores (.+)$/)?.slice(1) ?? []);

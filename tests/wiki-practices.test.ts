@@ -285,6 +285,12 @@ describe("practice 5: the judge check", () => {
 
     expect(run(astra, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5", ""))).toEqual([vote]);
     expect(run(astra, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5", "Panel vote: unanimous\n"))).toEqual([vote]);
+    expect(run(astra, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5", "Panel vote: family-weighted majority\n"))).toEqual([]);
+    const r138Id = "2026-11-30-geva-9-hook-prereg";
+    const r138Vote = "wiki/plans/" + r138Id + '.md: practice 5: "Labels by: panel" needs one "Panel vote: family-weighted majority" line (R138, 1.0 vote per provider family; plans dated before 2026-11-30 may use "Panel vote: majority")' + H;
+    expect(run(astra, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5", "Panel vote: family-weighted majority\n"), "100", r138Id)).toEqual([]);
+    expect(run(astra, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5", "Panel vote: majority\n"), "100", r138Id)).toEqual([r138Vote]);
+    expect(run(astra, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5", ""), "100", r138Id)).toEqual([r138Vote]);
     expect(run(astra, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5"), "99")).toEqual([
       P + '"Labelled outputs:" must give at least 100 labelled outputs for the judge check, because the plan is dated 2026-11-22 or later (plans dated earlier need 40)' + H,
     ]);
