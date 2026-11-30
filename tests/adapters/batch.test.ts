@@ -30,6 +30,7 @@ interface FakeBatch {
   requests: unknown[];
   results?: string;
   errors?: string;
+  counts?: { total: number; completed: number; failed: number };
 }
 
 /** A fake provider batch API: it records each call and its auth, and the test ends batches with result lines. */
@@ -37,7 +38,7 @@ function fakeProvider(provider: BatchProvider) {
   const batches = new Map<string, FakeBatch>();
   const files = new Map<string, string>();
   const calls: { method: string; path: string; auth: string | null }[] = [];
-  const state = { createStatus: 0, uploadStatus: 0 };
+  const state: { createStatus: number; uploadStatus: number; hold: Promise<unknown> | null } = { createStatus: 0, uploadStatus: 0, hold: null };
   let n = 0;
   const server = Bun.serve({
     port: 0,
@@ -45,6 +46,7 @@ function fakeProvider(provider: BatchProvider) {
       const url = new URL(req.url);
       const path = url.pathname;
       calls.push({ method: req.method, path, auth: provider === "anthropic" ? req.headers.get("x-api-key") : req.headers.get("authorization") });
+      if (state.hold && req.method === "POST" && (path === "/v1/messages/batches" || path === "/v1/batches")) await state.hold;
       if (state.createStatus && req.method === "POST" && (path === "/v1/messages/batches" || path === "/v1/batches")) return Response.json({ error: { type: "invalid_request_error", message: "contains " + KEY } }, { status: state.createStatus });
       if (provider === "anthropic") {
         if (req.method === "POST" && path === "/v1/messages/batches") {
@@ -88,7 +90,7 @@ function fakeProvider(provider: BatchProvider) {
       let error_file_id: string | null = null;
       if (b.results !== undefined) files.set((output_file_id = "file-out-" + bm![1]), b.results);
       if (b.errors !== undefined) files.set((error_file_id = "file-err-" + bm![1]), b.errors);
-      return Response.json({ id: bm![1], status: b.status, output_file_id, error_file_id });
+      return Response.json({ id: bm![1], status: b.status, output_file_id, error_file_id, ...(b.counts ? { request_counts: b.counts } : {}) });
     },
   });
   servers.push(server);
@@ -126,6 +128,9 @@ const admitted = (r: ReturnType<ReturnType<typeof createSpend>["admit"]>): Spend
   if (!r.ok) throw new Error(r.code + " " + r.message);
   return r.lease;
 };
+
+/** A caller's deliver that keeps nothing, for tests that read the answers download returns. */
+const keep = () => {};
 
 const PROMPT = "Rubric: label the output PASS or FAIL.\n\nOutput: the patch adds a null check.";
 const opus = (id: string) => batchJudgeRequest("anthropic/claude-opus-5-5", id, PROMPT, 512, "medium").request;
@@ -193,11 +198,11 @@ describe("Anthropic Message Batches", () => {
     expect(fake.latest().requests).toEqual(reqs.map((r) => ({ custom_id: r.custom_id, params: r.body })));
     expect(batchFigures(s.journal, lease.lease_id)).toMatchObject({ batches: 1, pending: [sent.batch_id] });
     s.at(2 * HOUR);
-    expect(await client.download(lease, sent.batch_id)).toEqual({ state: "running" });
+    expect(await client.download(lease, sent.batch_id, keep)).toEqual({ state: "running" });
     expect(s.spend.settle(lease)).toMatchObject({ ok: false, code: "E_SPEND_PENDING" });
     fake.end("ended", [anthropicLine("item-1", "PASS", { input_tokens: 1000, output_tokens: 200 }), JSON.stringify({ custom_id: "item-2", result: { type: "errored", error: { type: "invalid_request" } } }), anthropicLine("item-3", "FAIL", { input_tokens: 400, cache_read_input_tokens: 600, output_tokens: 50 })]);
     s.at(6 * HOUR);
-    const d = await client.download(lease, sent.batch_id);
+    const d = await client.download(lease, sent.batch_id, keep);
     if (d.state !== "ended") throw new Error("not ended");
     expect(d.answers.map((a) => [a.custom_id, a.status, a.text, a.charged_micros])).toEqual([
       ["item-1", "succeeded", "PASS", 1000 * 2 + 200 * 10],
@@ -221,7 +226,7 @@ describe("Anthropic Message Batches", () => {
     const client = createBatchClient({ provider: "anthropic", baseUrl: fake.url, apiKey: KEY, journal: s.journal, now: () => s.clock.now });
     const { batch_id } = await client.submit(lease, reqs);
     fake.end("ended", [anthropicLine("a", "PASS", { input_tokens: 10, output_tokens: 1 })]);
-    const d = await client.download(lease, batch_id);
+    const d = await client.download(lease, batch_id, keep);
     const submitted = JSON.parse(readFileSync(s.journal, "utf8").split("\n")[0]!);
     expect(d.state === "ended" && d.answers[1]).toMatchObject({ custom_id: "b", status: "missing", charged_micros: submitted.requests[1].worst_micros });
     const s2 = setup();
@@ -229,7 +234,7 @@ describe("Anthropic Message Batches", () => {
     const client2 = createBatchClient({ provider: "anthropic", baseUrl: fake.url, apiKey: KEY, journal: s2.journal, now: () => s2.clock.now });
     const two = await client2.submit(lease2, reqs);
     fake.end("ended", [anthropicLine("zzz", "PASS", { input_tokens: 10, output_tokens: 1 })]);
-    await expect(client2.download(lease2, two.batch_id)).rejects.toThrow(/E_BATCH_RESULT/);
+    await expect(client2.download(lease2, two.batch_id, keep)).rejects.toThrow(/E_BATCH_RESULT/);
     expect(batchFigures(s2.journal, lease2.lease_id).pending).toEqual([two.batch_id]);
   });
 
@@ -240,7 +245,7 @@ describe("Anthropic Message Batches", () => {
     const client = createBatchClient({ provider: "anthropic", baseUrl: fake.url, apiKey: KEY, journal: s.journal, now: () => s.clock.now });
     const { batch_id } = await client.submit(lease, [opus("a")]);
     fake.end("ended", [anthropicLine("a", "PASS", { input_tokens: 10, output_tokens: 1 })]);
-    await client.download(lease, batch_id);
+    await client.download(lease, batch_id, keep);
     expect(s.spend.settle(lease)).toMatchObject({ ok: true, close: { spent_micros: 30 } });
     const calls = fake.calls.length;
     await expect(client.submit(lease, [opus("b")])).rejects.toThrow(/E_BATCH_LEASE.*cancel line/);
@@ -273,7 +278,7 @@ describe("Anthropic Message Batches", () => {
     const client = createBatchClient({ provider: "anthropic", baseUrl: fake.url, apiKey: KEY, journal: s.journal, now: () => s.clock.now });
     const { batch_id } = await client.submit(lease, [opus("a")]);
     fake.end("ended", [anthropicLine("a", "PASS", { input_tokens: 10, output_tokens: 1 })]);
-    const both = await Promise.allSettled([client.download(lease, batch_id), client.download(lease, batch_id)]);
+    const both = await Promise.allSettled([client.download(lease, batch_id, keep), client.download(lease, batch_id, keep)]);
     expect(both.map((r) => r.status).sort()).toEqual(["fulfilled", "rejected"]);
     expect(String((both.find((r) => r.status === "rejected") as PromiseRejectedResult).reason)).toContain("E_BATCH_LEASE");
     expect(batchLines(s.journal, lease.lease_id).filter((l) => l.event === "download")).toHaveLength(1);
@@ -370,7 +375,7 @@ describe("Anthropic Message Batches", () => {
     const lease = batchLease(s, "anthropic", [opus("a")]);
     const client = createBatchClient({ provider: "anthropic", baseUrl: api.url.origin, apiKey: KEY, journal: s.journal, now: () => s.clock.now });
     const { batch_id } = await client.submit(lease, [opus("a")]);
-    await expect(client.download(lease, batch_id)).rejects.toThrow(/E_BATCH_RESULT.*API host/);
+    await expect(client.download(lease, batch_id, keep)).rejects.toThrow(/E_BATCH_RESULT.*API host/);
     expect(elsewhere.calls).toEqual([]);
   });
 });
@@ -387,7 +392,7 @@ describe("OpenAI Batch API", () => {
     expect(fake.calls.map((c) => c.method + " " + c.path)).toEqual(["POST /v1/files", "POST /v1/batches"]);
     expect(fake.calls.every((c) => c.auth === "Bearer " + KEY)).toBe(true);
     fake.end("completed", [openaiLine("x1", "PASS", { input_tokens: 1000, output_tokens: 300, input_tokens_details: { cached_tokens: 200 }, output_tokens_details: { reasoning_tokens: 100 } })], [JSON.stringify({ id: "r_x2", custom_id: "x2", response: null, error: { code: "server_error" } })]);
-    const d = await client.download(lease, sent.batch_id);
+    const d = await client.download(lease, sent.batch_id, keep);
     expect(d.state === "ended" && d.answers.map((a) => [a.custom_id, a.status, a.text, a.charged_micros])).toEqual([
       ["x1", "succeeded", "PASS", 800 * 4 + 200 * 0.2 + 300 * 20],
       ["x2", "errored", "", 0],
@@ -416,7 +421,7 @@ describe("OpenAI Batch API", () => {
     const { batch_id } = await client.submit(lease, [astra("x1")]);
     fake.end("expired");
     s.at(25 * HOUR);
-    expect(await client.download(lease, batch_id)).toMatchObject({ state: "ended", provider_status: "expired", answers: [] });
+    expect(await client.download(lease, batch_id, keep)).toMatchObject({ state: "ended", provider_status: "expired", answers: [] });
     expect(s.spend.settle(lease)).toMatchObject({ ok: false, code: "E_SPEND_PENDING" });
     expect(ledgerStatus(s.record, "judge-a")[0]!.committed_micros).toBe(lease.reserved_micros);
     s.at(LONG_LEASE_TTL_MS + 1);
@@ -432,10 +437,10 @@ describe("OpenAI Batch API", () => {
     s.at(LONG_LEASE_TTL_MS + HOUR);
     expect(s.spend.reconcileLate(lease, [quote])).toMatchObject({ ok: false, code: "E_SPEND_PENDING" });
     fake.end("completed", [openaiLine("x1", "PASS", { input_tokens: 100, output_tokens: 10 })]);
-    await client.download(lease, batch_id);
+    await client.download(lease, batch_id, keep);
     expect(s.spend.settle(lease)).toMatchObject({ ok: false, code: "E_SPEND_LATE" });
     expect(s.spend.reconcileLate(lease, [quote])).toMatchObject({ ok: true, close: { how: "reconciled", spent_micros: 100 * 4 + 10 * 20, source: s.journal } });
-    await expect(client.download(lease, batch_id)).rejects.toThrow(/already has a download/);
+    await expect(client.download(lease, batch_id, keep)).rejects.toThrow(/already has a download/);
   });
 });
 
@@ -461,7 +466,7 @@ describe("batch-to-live fallback (decision E1)", () => {
     expect(ledgerStatus(s.record, "judge-a")[0]).toMatchObject({ committed_micros: DOLLAR, left_micros: 0 });
     expect(s.spend.admitBeside(lease, 1)).toMatchObject({ ok: false, code: "E_LEASE_UNSETTLED" });
     fake.end("ended", [anthropicLine("a", "PASS", { input_tokens: 100, output_tokens: 10 }), JSON.stringify({ custom_id: "b", result: { type: "canceled" } })]);
-    await client.download(lease, batch_id);
+    await client.download(lease, batch_id, keep);
     expect(s.spend.settle(lease)).toMatchObject({ ok: true, close: { spent_micros: 100 * 2 + 10 * 10 } });
     expect(s.spend.settle(live.lease)).toMatchObject({ ok: true, close: { spent_micros: 0 } });
     expect(ledgerStatus(s.record, "judge-a")[0]!.committed_micros).toBe(300);
@@ -486,3 +491,130 @@ describe("batch-to-live fallback (decision E1)", () => {
     expect(s.spend.admitBeside(lease, DOLLAR - lease.reserved_micros)).toMatchObject({ ok: true });
   });
 });
+
+/** A second process that holds the journal's lock, appends line while it holds it, then lets go; resolves once it holds the lock. */
+async function lockHolder(journal: string, line: object, ms = 1500) {
+  const spend = join(import.meta.dir, "../../src/runner/spend.ts");
+  const p = Bun.spawn(["bun", "-e", "const { Database } = await import('bun:sqlite'); const { appendBatchLine } = await import(" + JSON.stringify(spend) + "); const db = new Database(" + JSON.stringify(journal + ".lock") + ", { create: true }); db.exec('BEGIN IMMEDIATE'); console.log('locked'); Bun.sleepSync(" + ms + "); appendBatchLine(" + JSON.stringify(journal) + ", " + JSON.stringify(line) + "); db.exec('ROLLBACK'); db.close();"], { stdout: "pipe" });
+  const reader = p.stdout.getReader();
+  let out = "";
+  while (!out.includes("locked")) {
+    const { value, done } = await reader.read();
+    if (done) throw new Error("the lock holder exited before it held the lock");
+    out += new TextDecoder().decode(value);
+  }
+  return p;
+}
+
+describe("hardening before production callers (GST-4328)", () => {
+  test("every call refuses an HTTP redirect, so the API key never follows one to another host", async () => {
+    const elsewhere = fakeProvider("anthropic");
+    const api = Bun.serve({
+      port: 0,
+      fetch: (req) => {
+        const url = new URL(req.url);
+        if (url.pathname.endsWith("/results")) return Response.redirect(elsewhere.url + "/v1/messages/batches/msgbatch_9/results", 302);
+        return Response.json(req.method === "POST" ? { id: "msgbatch_9", processing_status: "in_progress" } : { id: "msgbatch_9", processing_status: "ended", results_url: url.origin + "/v1/messages/batches/msgbatch_9/results" });
+      },
+    });
+    servers.push(api);
+    const s = setup();
+    const lease = batchLease(s, "anthropic", [opus("a")]);
+    const client = createBatchClient({ provider: "anthropic", baseUrl: api.url.origin, apiKey: KEY, journal: s.journal, now: () => s.clock.now });
+    const { batch_id } = await client.submit(lease, [opus("a")]);
+    await expect(client.download(lease, batch_id, keep)).rejects.toThrow(/E_BATCH_HTTP.*downloading results/);
+    expect(elsewhere.calls).toEqual([]);
+    expect(batchFigures(s.journal, lease.lease_id).pending).toEqual([batch_id]);
+  });
+
+  test("a second process's submit holding the journal's lock is seen before the reservation check, so the lease never sends past its reservation", async () => {
+    const fake = fakeProvider("anthropic");
+    const s = setup();
+    const lease = batchLease(s, "anthropic", [opus("a")]);
+    const client = createBatchClient({ provider: "anthropic", baseUrl: fake.url, apiKey: KEY, journal: s.journal, now: () => s.clock.now });
+    const other = await lockHolder(s.journal, { lease_id: lease.lease_id, batch_id: "lb_other", event: "submit", at: T0.toISOString(), provider: "anthropic", reserved_micros: lease.reserved_micros, requests: [] });
+    await expect(client.submit(lease, [opus("a")])).rejects.toThrow(/E_BATCH_RESERVE/);
+    expect(await other.exited).toBe(0);
+    expect(fake.calls).toEqual([]);
+    expect(batchFigures(s.journal, lease.lease_id).batches).toBe(1);
+  }, 30_000);
+
+  test("a second process's download holding the journal's lock wins, and this one writes no duplicate line, so the lease still settles", async () => {
+    const fake = fakeProvider("anthropic");
+    const s = setup();
+    const lease = batchLease(s, "anthropic", [opus("a")]);
+    const client = createBatchClient({ provider: "anthropic", baseUrl: fake.url, apiKey: KEY, journal: s.journal, now: () => s.clock.now });
+    const { batch_id } = await client.submit(lease, [opus("a")]);
+    fake.end("ended", [anthropicLine("a", "PASS", { input_tokens: 10, output_tokens: 1 })]);
+    const other = await lockHolder(s.journal, { lease_id: lease.lease_id, batch_id, event: "download", at: T0.toISOString(), spent_micros: 30, usage: { input: 10, output: 1, reasoning: 0, cache_read: 0, cache_write: 0 }, result_sha256: "x" });
+    await expect(client.download(lease, batch_id, keep)).rejects.toThrow(/E_BATCH_LEASE.*another call/);
+    expect(await other.exited).toBe(0);
+    expect(batchLines(s.journal, lease.lease_id).filter((l) => l.event === "download")).toHaveLength(1);
+    expect(s.spend.settle(lease)).toMatchObject({ ok: true, close: { spent_micros: 30 } });
+  }, 30_000);
+
+  test("a cancel that lands while the create call is out holds back the live retry, and submit cancels the batch at the provider once its id arrives", async () => {
+    const fake = fakeProvider("anthropic");
+    const s = setup(DOLLAR);
+    const lease = batchLease(s, "anthropic", [opus("a")]);
+    const client = createBatchClient({ provider: "anthropic", baseUrl: fake.url, apiKey: KEY, journal: s.journal, now: () => s.clock.now });
+    let release = () => {};
+    fake.state.hold = new Promise<void>((r) => (release = r));
+    const sending = client.submit(lease, [opus("a")]);
+    while (!fake.calls.some((c) => c.method === "POST")) await Bun.sleep(5);
+    expect(await client.cancelAll(lease)).toHaveLength(1);
+    expect(s.spend.admitBeside(lease, 1000)).toMatchObject({ ok: false, code: "E_BATCH_FALLBACK", message: expect.stringContaining("still being submitted") });
+    release();
+    expect(await sending).toMatchObject({ provider_batch_id: "msgbatch_1", cancelled: true });
+    expect(fake.latest().status).toBe("canceling");
+    expect(fake.calls.at(-1)).toMatchObject({ method: "POST", path: "/v1/messages/batches/msgbatch_1/cancel" });
+    expect(s.spend.admitBeside(lease, 1000)).toMatchObject({ ok: true });
+  });
+
+  test("an OpenAI batch that ended with only an error file, which the provider says completed nothing, settles at zero; without that count it stays unknown", async () => {
+    const fake = fakeProvider("openai");
+    const s = setup();
+    const reqs = [astra("x1"), astra("x2")];
+    const lease = batchLease(s, "openai", reqs);
+    const client = createBatchClient({ provider: "openai", baseUrl: fake.url, apiKey: KEY, journal: s.journal, now: () => s.clock.now });
+    const { batch_id } = await client.submit(lease, reqs);
+    const failed = (id: string) => JSON.stringify({ id: "r_" + id, custom_id: id, response: null, error: { code: "server_error" } });
+    fake.end("completed", undefined, [failed("x1"), failed("x2")]);
+    fake.latest().counts = { total: 2, completed: 0, failed: 2 };
+    const d = await client.download(lease, batch_id, keep);
+    expect(d).toMatchObject({ state: "ended", spent_micros: 0, answers: [{ custom_id: "x1", status: "errored", charged_micros: 0 }, { custom_id: "x2", status: "errored", charged_micros: 0 }] });
+    expect(s.spend.settle(lease)).toMatchObject({ ok: true, close: { spent_micros: 0, unknown_micros: 0 } });
+    const s2 = setup();
+    const lease2 = batchLease(s2, "openai", reqs);
+    const client2 = createBatchClient({ provider: "openai", baseUrl: fake.url, apiKey: KEY, journal: s2.journal, now: () => s2.clock.now });
+    const two = await client2.submit(lease2, reqs);
+    fake.end("completed", undefined, [failed("x1"), failed("x2")]);
+    expect(await client2.download(lease2, two.batch_id, keep)).toMatchObject({ state: "ended", answers: [] });
+    expect(s2.spend.settle(lease2)).toMatchObject({ ok: false, code: "E_SPEND_PENDING" });
+  });
+
+  test("download hands the answers to deliver before its download line, and a deliver that fails leaves the batch pending to download again", async () => {
+    const fake = fakeProvider("anthropic");
+    const s = setup();
+    const lease = batchLease(s, "anthropic", [opus("a")]);
+    const client = createBatchClient({ provider: "anthropic", baseUrl: fake.url, apiKey: KEY, journal: s.journal, now: () => s.clock.now });
+    const { batch_id } = await client.submit(lease, [opus("a")]);
+    fake.end("ended", [anthropicLine("a", "PASS", { input_tokens: 10, output_tokens: 1 })]);
+    const downloaded = () => batchLines(s.journal, lease.lease_id).some((l) => l.event === "download");
+    await expect(
+      client.download(lease, batch_id, () => {
+        throw new Error("disk full");
+      }),
+    ).rejects.toThrow("disk full");
+    expect(batchFigures(s.journal, lease.lease_id).pending).toEqual([batch_id]);
+    const kept: string[] = [];
+    await client.download(lease, batch_id, async (answers) => {
+      await Bun.sleep(10);
+      expect(downloaded()).toBe(false);
+      kept.push(...answers.map((a) => a.text));
+    });
+    expect([kept, downloaded()]).toEqual([["PASS"], true]);
+    expect(s.spend.settle(lease)).toMatchObject({ ok: true, close: { spent_micros: 30 } });
+  });
+});
+

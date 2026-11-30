@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { recordApproval, recordStop, ledgerStatus } from "../../src/runner/ledger/ledger.ts";
 import { LocalLedger } from "../../src/runner/ledger/local.ts";
-import { CAP_STOP_EXIT, createSpend, LONG_LEASE_TTL_MS, type SpendLease } from "../../src/runner/spend.ts";
+import { appendBatchLine, batchFigures, CAP_STOP_EXIT, createSpend, LONG_LEASE_TTL_MS, type SpendLease } from "../../src/runner/spend.ts";
 import type { LedgerReply } from "../../src/types.ts";
 
 const dirs: string[] = [];
@@ -171,3 +171,35 @@ describe("late batch settlement", () => {
     expect(s.spend.reconcileLate(lease, [quote])).toMatchObject({ ok: false, code: "E_USAGE" });
   });
 });
+
+describe("batch lease guards before production callers (GST-4328)", () => {
+  /** A batch lease with one batch the provider took and is still running. */
+  function running(s: ReturnType<typeof setup>) {
+    const journal = join(s.dir, "batch.jsonl");
+    const held = admitted(s.spend.admit("loop-a", DOLLAR, { kind: "batch", journal }));
+    appendBatchLine(journal, { lease_id: held.lease_id, batch_id: "lb_1", event: "submit", at: T0.toISOString(), provider: "anthropic", reserved_micros: DOLLAR / 2, requests: [] });
+    appendBatchLine(journal, { lease_id: held.lease_id, batch_id: "lb_1", event: "sent", at: T0.toISOString(), provider_batch_id: "msgbatch_1" });
+    return { journal, held };
+  }
+
+  test("admit takes no beside lease: a live lease beside a batch opens only through admitBeside's cancel-first checks", () => {
+    const s = setup();
+    const { held } = running(s);
+    const anyAdmit = s.spend.admit as (...args: unknown[]) => ReturnType<typeof s.spend.admit>;
+    expect(anyAdmit("loop-a", DOLLAR, { kind: "proxy" }, held.lease_id)).toMatchObject({ ok: false, code: "E_LEASE_UNSETTLED" });
+    expect(s.spend.admitBeside(held, DOLLAR)).toMatchObject({ ok: false, code: "E_BATCH_FALLBACK" });
+    expect(ledgerStatus(s.record, "loop-a")[0]!.committed_micros).toBe(DOLLAR);
+  });
+
+  test("reconcileLate on a live lease is refused before it stops the lease's submits; after expiry it closes the lease", () => {
+    const s = setup();
+    const { journal, held } = running(s);
+    expect(s.spend.reconcileLate(held, [quote])).toMatchObject({ ok: false, code: "E_LEASE_UNSETTLED" });
+    expect(batchFigures(journal, held.lease_id).submits_stopped).toBe(false);
+    appendBatchLine(journal, { lease_id: held.lease_id, batch_id: "lb_1", event: "download", at: T0.toISOString(), spent_micros: 1234, usage, result_sha256: "x" });
+    s.at(new Date(T0.getTime() + LONG_LEASE_TTL_MS + 1000));
+    expect(s.spend.reconcileLate(held, [quote])).toMatchObject({ ok: true, close: { how: "reconciled", spent_micros: 1234 } });
+    expect(batchFigures(journal, held.lease_id).submits_stopped).toBe(true);
+  });
+});
+

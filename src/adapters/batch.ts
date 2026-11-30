@@ -8,12 +8,14 @@
 //   batchWorstMicros: every request at its worst case at the highest batch rate in force at any moment of the lease's
 //   30-hour life (maxPriceOverWindow), so a dated price change inside the life never under-reserves.
 // - submit writes a submit line before anything leaves, a sent line once the provider accepts the batch, and refuses a
-//   batch the lease's reservation cannot hold beside the batches it already carries. Every line is fsynced before the act
+//   batch the lease's reservation cannot hold beside the batches it already carries. Each check runs with the line it
+//   decides under the journal's lock (withJournalLock), so processes sharing a lease never both pass one. Every line is fsynced before the act
 //   it records. settle stops a lease's submits before it reads the journal, and submit reads the journal again after its
 //   submit line, so a settled lease never sends another batch.
 // - download prices the result file's usage at the batch rate in force when the batch was submitted (priceAt, never
-//   retroactive) and writes one download line, or an ended line when the batch ended with no result file. A request the
-//   results do not account for, or one that succeeded with no usage, counts at its worst case.
+//   retroactive), hands the answers to the caller's deliver, and only then writes one download line, or an ended line when
+//   the batch ended with no result file. A request the results do not account for, or one that succeeded with no usage,
+//   counts at its worst case.
 // - settle reads only those lines. A batch still running keeps the lease open at its whole reservation; one that ended with
 //   no result settles at the whole reservation as unknown, never zero; results that arrive after the lease expired close
 //   through reconcileLate.
@@ -21,11 +23,11 @@
 //   the live lease on the same item while the batch lease stays held, so both fit the one cap or the retry is a cap stop.
 //
 // The API key is passed in by the caller, read from its env name; it is sent only as the provider's auth header and never
-// written to the journal, a result or an error message.
+// written to the journal, a result or an error message. Every call refuses HTTP redirects, so the header never follows one.
 import { createHash, randomBytes } from "node:crypto";
 import type { ReasonCode } from "../errors/codes.ts";
 import { maxPriceOverWindow, priceAt, priceRequest, PriceError, reservationMicros, usageCost, type ChatPrice, type RequestPrice } from "../runner/pricing/prices.ts";
-import { appendBatchLine, batchFigures, batchLines, BATCH_NOT_SENT, BATCH_REFUSED, STOP_SUBMITS, type BatchLine, type SpendLease } from "../runner/spend.ts";
+import { appendBatchLine, batchFigures, batchLines, BATCH_NOT_SENT, BATCH_REFUSED, STOP_SUBMITS, withJournalLock, type BatchLine, type SpendLease } from "../runner/spend.ts";
 import type { ProviderStop, TokenUsage } from "../types.ts";
 import { JUDGE_ROUTE, judgeAnswer, panelRequest, providerStop } from "./judge.ts";
 
@@ -134,10 +136,11 @@ export function createBatchClient(o: BatchClientOptions) {
   const headers = (json = true): Record<string, string> => ({ ...(json ? { "content-type": "application/json" } : {}), ...(o.provider === "anthropic" ? { "x-api-key": o.apiKey, "anthropic-version": "2023-06-01" } : { authorization: "Bearer " + o.apiKey }) });
 
   const write = (line: BatchLine) => appendBatchLine(o.journal, line);
+  const locked = <T>(fn: () => T): T => withJournalLock(o.journal, fn);
 
   async function call(method: string, url: string, body?: string | FormData, json = true): Promise<Reply> {
     try {
-      const r = await fetch(url, { method, headers: headers(json), ...(body === undefined ? {} : { body }) });
+      const r = await fetch(url, { method, headers: headers(json), redirect: "error", ...(body === undefined ? {} : { body }) });
       const text = await r.text();
       let parsed: unknown = null;
       try {
@@ -169,27 +172,32 @@ export function createBatchClient(o: BatchClientOptions) {
    * expires before the provider's 24-hour window would end, one whose submits a fallback stopped, and a batch whose worst
    * case over the lease's life does not fit what the lease's earlier batches leave of its reservation. A create call the
    * provider refuses with a 4xx ends the batch at zero; a call that fails any other way ends it as send_unknown, which keeps
-   * the lease's whole reservation until it is reconciled.
+   * the lease's whole reservation until it is reconciled. The checks and the submit line run under the journal's lock, so
+   * two processes on one lease cannot both pass the reservation check. A cancel that lands while the create call is out
+   * (its batch has no provider id yet) is carried out here: once the id arrives, submit asks the provider to cancel the
+   * batch and returns cancelled true.
    */
-  async function submit(lease: SpendLease, requests: BatchRequest[]): Promise<{ batch_id: string; provider_batch_id: string; reserved_micros: number }> {
+  async function submit(lease: SpendLease, requests: BatchRequest[]): Promise<{ batch_id: string; provider_batch_id: string; reserved_micros: number; cancelled: boolean }> {
     checkLease(lease);
     const at = now();
     if (Date.parse(lease.expires_at) - at.getTime() < BATCH_WINDOW_MS) throw new BatchError("E_BATCH_LEASE", "lease " + lease.lease_id + " expires at " + lease.expires_at + ", before a batch sent now could use the provider's 24-hour window; admit a new batch lease");
-    const figures = batchFigures(o.journal, lease.lease_id);
-    if (figures.submits_stopped || figures.cancelled.length) throw new BatchError("E_BATCH_LEASE", "lease " + lease.lease_id + " has a cancel line in " + o.journal + ", so it takes no new batch; its work falls back to live calls beside it");
     const worst = batchWorstMicros(o.provider, requests, at.toISOString(), lease.expires_at);
-    const earlier = batchLines(o.journal, lease.lease_id);
-    const atZero = (id: string) => !earlier.some((l) => l.batch_id === id && l.event === "sent") && earlier.some((l) => l.batch_id === id && l.event === "ended") && earlier.every((l) => l.batch_id !== id || l.event !== "ended" || l.state === BATCH_REFUSED || l.state === BATCH_NOT_SENT);
-    const held = earlier.filter((l) => l.event === "submit" && !atZero(l.batch_id)).reduce((s, l) => s + (l.reserved_micros ?? 0), 0);
-    if (held + worst.total > lease.reserved_micros) throw new BatchError("E_BATCH_RESERVE", "this batch's worst case at the batch price over the lease's life is $" + (worst.total / 1e6).toFixed(6) + ", and lease " + lease.lease_id + " has $" + ((lease.reserved_micros - held) / 1e6).toFixed(6) + " of its reservation left after its earlier batches");
     const batch_id = "lb_" + randomBytes(8).toString("hex");
     const line = (l: Omit<BatchLine, "lease_id" | "batch_id" | "at">) => write({ lease_id: lease.lease_id, batch_id, at: now().toISOString(), ...l } as BatchLine);
-    line({ event: "submit", provider: o.provider, reserved_micros: worst.total, requests: worst.requests });
-    const after = batchFigures(o.journal, lease.lease_id);
-    if (after.submits_stopped || after.cancelled.length) {
-      line({ event: "ended", state: BATCH_NOT_SENT });
-      throw new BatchError("E_BATCH_LEASE", "lease " + lease.lease_id + " stopped its submits (a settle or a live fallback) while this batch was being recorded, so nothing was sent");
-    }
+    locked(() => {
+      const figures = batchFigures(o.journal, lease.lease_id);
+      if (figures.submits_stopped || figures.cancelled.length) throw new BatchError("E_BATCH_LEASE", "lease " + lease.lease_id + " has a cancel line in " + o.journal + ", so it takes no new batch; its work falls back to live calls beside it");
+      const earlier = batchLines(o.journal, lease.lease_id);
+      const atZero = (id: string) => !earlier.some((l) => l.batch_id === id && l.event === "sent") && earlier.some((l) => l.batch_id === id && l.event === "ended") && earlier.every((l) => l.batch_id !== id || l.event !== "ended" || l.state === BATCH_REFUSED || l.state === BATCH_NOT_SENT);
+      const held = earlier.filter((l) => l.event === "submit" && !atZero(l.batch_id)).reduce((s, l) => s + (l.reserved_micros ?? 0), 0);
+      if (held + worst.total > lease.reserved_micros) throw new BatchError("E_BATCH_RESERVE", "this batch's worst case at the batch price over the lease's life is $" + (worst.total / 1e6).toFixed(6) + ", and lease " + lease.lease_id + " has $" + ((lease.reserved_micros - held) / 1e6).toFixed(6) + " of its reservation left after its earlier batches");
+      line({ event: "submit", provider: o.provider, reserved_micros: worst.total, requests: worst.requests });
+      const after = batchFigures(o.journal, lease.lease_id);
+      if (after.submits_stopped || after.cancelled.length) {
+        line({ event: "ended", state: BATCH_NOT_SENT });
+        throw new BatchError("E_BATCH_LEASE", "lease " + lease.lease_id + " stopped its submits (a settle or a live fallback) while this batch was being recorded, so nothing was sent");
+      }
+    });
     let created: Reply;
     if (o.provider === "anthropic") {
       created = await call("POST", base + "/v1/messages/batches", JSON.stringify({ requests: requests.map((r) => ({ custom_id: r.custom_id, params: r.body })) }));
@@ -206,8 +214,12 @@ export function createBatchClient(o: BatchClientOptions) {
     }
     const id = "body" in created && created.status >= 200 && created.status < 300 ? created.body?.id : undefined;
     if (typeof id === "string" && id.length > 0) {
-      line({ event: "sent", provider_batch_id: id });
-      return { batch_id, provider_batch_id: id, reserved_micros: worst.total };
+      const cancelled = locked(() => {
+        line({ event: "sent", provider_batch_id: id });
+        return batchFigures(o.journal, lease.lease_id).cancelled.includes(batch_id);
+      });
+      if (cancelled) await cancel(lease, batch_id);
+      return { batch_id, provider_batch_id: id, reserved_micros: worst.total, cancelled };
     }
     if (created.status >= 400 && created.status < 500) line({ event: "ended", state: BATCH_REFUSED, http_status: created.status });
     else line({ event: "ended", state: "send_unknown" });
@@ -215,7 +227,7 @@ export function createBatchClient(o: BatchClientOptions) {
   }
 
   /** The provider's state for a batch: running, or ended with the URL or file id of its results when there are any. */
-  async function poll(lease: SpendLease, batch_id: string): Promise<{ state: "running" | "ended"; provider_status: string; results: string | null; errors: string | null }> {
+  async function poll(lease: SpendLease, batch_id: string): Promise<{ state: "running" | "ended"; provider_status: string; results: string | null; errors: string | null; completed: number | null }> {
     checkLease(lease);
     const { provider_batch_id } = submitted(lease, batch_id);
     if (!provider_batch_id) throw new BatchError("E_BATCH_LEASE", "batch " + batch_id + " has no sent line, so the provider never gave it an id to poll; its spend is unknown");
@@ -223,11 +235,12 @@ export function createBatchClient(o: BatchClientOptions) {
     if (!("body" in r) || r.status !== 200 || !r.body || typeof r.body !== "object") throw new BatchError("E_BATCH_HTTP", failure("reading batch " + batch_id, r));
     if (o.provider === "anthropic") {
       const status = String(r.body.processing_status);
-      return { state: status === "ended" ? "ended" : "running", provider_status: status, results: status === "ended" && typeof r.body.results_url === "string" ? r.body.results_url : null, errors: null };
+      return { state: status === "ended" ? "ended" : "running", provider_status: status, results: status === "ended" && typeof r.body.results_url === "string" ? r.body.results_url : null, errors: null, completed: null };
     }
     const status = String(r.body.status);
     const ended = ["completed", "expired", "cancelled", "failed"].includes(status);
-    return { state: ended ? "ended" : "running", provider_status: status, results: ended && typeof r.body.output_file_id === "string" ? r.body.output_file_id : null, errors: ended && typeof r.body.error_file_id === "string" ? r.body.error_file_id : null };
+    const completed = r.body.request_counts?.completed;
+    return { state: ended ? "ended" : "running", provider_status: status, results: ended && typeof r.body.output_file_id === "string" ? r.body.output_file_id : null, errors: ended && typeof r.body.error_file_id === "string" ? r.body.error_file_id : null, completed: Number.isSafeInteger(completed) && completed >= 0 ? completed : null };
   }
 
   async function fetchFile(ref: string): Promise<string> {
@@ -239,24 +252,29 @@ export function createBatchClient(o: BatchClientOptions) {
   }
 
   /**
-   * Downloads a batch that ended, prices it and writes its download line, or its ended line when it has no result file. A
-   * batch still running returns running and writes nothing. Results may arrive after the lease expired: the line is written
-   * the same way and the lease closes through reconcileLate.
+   * Downloads a batch that ended, prices it, hands its answers to deliver and only then writes its download line, or its
+   * ended line when it has no result file. deliver persists the answers where the caller keeps them; if it throws, no line
+   * is written, the batch stays pending at its reservation and can be downloaded again, so a crash never drops paid
+   * results behind a finished download line. The done check and the line run under the journal's lock, so of two
+   * downloaders only one writes. A batch still running returns running and writes nothing. An OpenAI batch that ended
+   * with only an error file, which the provider says completed no request, is read from that error file. Results may
+   * arrive after the lease expired: the line is written the same way and the lease closes through reconcileLate.
    */
-  async function download(lease: SpendLease, batch_id: string): Promise<{ state: "running" } | { state: "ended"; provider_status: string; answers: BatchAnswer[]; spent_micros: number; result_sha256: string | null; raw: string | null }> {
+  async function download(lease: SpendLease, batch_id: string, deliver: (answers: BatchAnswer[], raw: string) => void | Promise<void>): Promise<{ state: "running" } | { state: "ended"; provider_status: string; answers: BatchAnswer[]; spent_micros: number; result_sha256: string | null; raw: string | null }> {
     const { submit, done } = submitted(lease, batch_id);
     if (done) throw new BatchError("E_BATCH_LEASE", "batch " + batch_id + " already has a download or ended line in " + o.journal);
     const p = await poll(lease, batch_id);
     if (p.state === "running") return { state: "running" };
-    const line = (l: Omit<BatchLine, "lease_id" | "batch_id" | "at">) => {
-      if (submitted(lease, batch_id).done) throw new BatchError("E_BATCH_LEASE", "batch " + batch_id + " was downloaded or ended by another call while this one ran, so this one writes no line");
-      write({ lease_id: lease.lease_id, batch_id, at: now().toISOString(), ...l } as BatchLine);
-    };
-    if (!p.results) {
+    const line = (l: Omit<BatchLine, "lease_id" | "batch_id" | "at">) =>
+      locked(() => {
+        if (submitted(lease, batch_id).done) throw new BatchError("E_BATCH_LEASE", "batch " + batch_id + " was downloaded or ended by another call while this one ran, so this one writes no line");
+        write({ lease_id: lease.lease_id, batch_id, at: now().toISOString(), ...l } as BatchLine);
+      });
+    if (!p.results && !(p.errors && p.completed === 0)) {
       line({ event: "ended", state: p.provider_status });
       return { state: "ended", provider_status: p.provider_status, answers: [], spent_micros: 0, result_sha256: null, raw: null };
     }
-    const raw = await fetchFile(p.results);
+    const raw = p.results ? await fetchFile(p.results) : "";
     const errorText = p.errors ? await fetchFile(p.errors) : "";
     const requests = new Map((submit.requests ?? []).map((r) => [r.custom_id, r]));
     const seen = new Map<string, BatchAnswer>();
@@ -298,18 +316,23 @@ export function createBatchClient(o: BatchClientOptions) {
     const usage = answers.reduce((u, a) => (a.usage ? { input: u.input + a.usage.input, output: u.output + a.usage.output, reasoning: u.reasoning + a.usage.reasoning, cache_read: u.cache_read + a.usage.cache_read, cache_write: u.cache_write + a.usage.cache_write } : u), ZERO);
     const spent = answers.reduce((s, a) => s + a.charged_micros, 0);
     const result_sha256 = createHash("sha256").update(raw).update(errorText).digest("hex");
+    await deliver(answers, raw);
     line({ event: "download", spent_micros: spent, usage, result_sha256, state: p.provider_status });
     return { state: "ended", provider_status: p.provider_status, answers, spent_micros: spent, result_sha256, raw };
   }
 
   /**
    * Cancels one batch: the cancel line is written first, so the lease takes no new batch even when the provider's cancel
-   * call fails. The batch's reservation stays held until it ends and download records it.
+   * call fails. The batch's reservation stays held until it ends and download records it. A batch with no provider id yet
+   * (its submit is still out) is cancelled at the provider by that submit once the id arrives.
    */
   async function cancel(lease: SpendLease, batch_id: string): Promise<void> {
     checkLease(lease);
-    const { provider_batch_id, done } = submitted(lease, batch_id);
-    write({ lease_id: lease.lease_id, batch_id, event: "cancel", at: now().toISOString() });
+    const { provider_batch_id, done } = locked(() => {
+      const s = submitted(lease, batch_id);
+      write({ lease_id: lease.lease_id, batch_id, event: "cancel", at: now().toISOString() });
+      return s;
+    });
     if (done || !provider_batch_id) return;
     const r = await call("POST", base + (o.provider === "anthropic" ? "/v1/messages/batches/" : "/v1/batches/") + encodeURIComponent(provider_batch_id) + "/cancel");
     if (r.status !== 200) throw new BatchError("E_BATCH_HTTP", failure("cancelling batch " + batch_id, r) + "; its cancel line stands, so the lease takes no new batch, and its reservation stays held");
@@ -318,8 +341,10 @@ export function createBatchClient(o: BatchClientOptions) {
   /** The first step of a live fallback: stops the lease's submits, then cancels every batch not yet done. Returns the batches it cancelled. */
   async function cancelAll(lease: SpendLease): Promise<string[]> {
     checkLease(lease);
-    write({ lease_id: lease.lease_id, batch_id: STOP_SUBMITS, event: "cancel", at: now().toISOString() });
-    const { pending } = batchFigures(o.journal, lease.lease_id);
+    const { pending } = locked(() => {
+      write({ lease_id: lease.lease_id, batch_id: STOP_SUBMITS, event: "cancel", at: now().toISOString() });
+      return batchFigures(o.journal, lease.lease_id);
+    });
     for (const id of pending) await cancel(lease, id);
     return pending;
   }
