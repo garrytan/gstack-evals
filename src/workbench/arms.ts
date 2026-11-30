@@ -12,7 +12,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { canonical, judgeKey, sessionKey, SESSION_KEY_PARTS, type SessionKey, type SessionKeyInput } from "../trial/cache.ts";
 import { readReviewJournal, sessionDir } from "../trial/review/run.ts";
 import type { L1SessionRow, TrialRecord } from "../types.ts";
@@ -156,7 +156,7 @@ export function reviewUnitsRunner(c: LoopConfig & { runner: ReviewUnitsRunnerCon
   ];
   return {
     kind: "review-units",
-    pins: (m) => ({ fixture_tree: { suite: r.suite, units: r.units }, verifier: r.evals_sha, image_digest: null, recipe: r.evals_sha, host_version: m.host === "codex" ? { host: m.host, codex_arms_sha256: r.codex_arms ? fileSha(r.codex_arms) : null } : m.host, adapter_sha256: r.evals_sha, isolation: "docker", timeout_s: r.timeout_s, env_values: null, policy: null }),
+    pins: (m) => ({ fixture_tree: { suite: r.suite, units: r.units }, verifier: r.evals_sha, image_digest: null, recipe: r.evals_sha, host_version: m.host === "codex" ? { host: m.host, codex_arms_sha256: r.codex_arms ? fileSha(resolve(o.root, r.codex_arms)) : null } : m.host, adapter_sha256: r.evals_sha, isolation: "docker", timeout_s: r.timeout_s, env_values: null, policy: null }),
     preflight: () => checkoutProblem(o.root, r.evals_sha, o.checkout ?? gitCheckout),
     route: () => ({ kind: "proxy" }),
     plan: (req) => groups(req.models).map((g) => argvFor(req, g.host, g.models.map((m) => m.id))),
@@ -166,7 +166,7 @@ export function reviewUnitsRunner(c: LoopConfig & { runner: ReviewUnitsRunnerCon
         const out = join(req.dir, "review-units-" + g.host);
         const log = join(req.dir, "review-units-" + g.host + ".log");
         if (g.host === "codex" && r.codex_arms) {
-          const file = JSON.parse(readFileSync(r.codex_arms, "utf8")) as { arms?: Record<string, unknown> };
+          const file = JSON.parse(readFileSync(resolve(o.root, r.codex_arms), "utf8")) as { arms?: Record<string, unknown> };
           mkdirSync(req.dir, { recursive: true });
           writeFileSync(codexFile(req, g.host), JSON.stringify({ ...file, arms: Object.fromEntries(req.arms.map((a) => [armName(a), file.arms?.[armName(a)]])) }, null, 2) + "\n");
         }
@@ -208,7 +208,7 @@ export function l1Runner(c: LoopConfig & { runner: L1RunnerConfig }, o: { root: 
   };
   return {
     kind: "l1",
-    pins: (m) => ({ fixture_tree: r.task_set, verifier: r.evals_sha, image_digest: null, recipe: { evals_sha: r.evals_sha, prepare_argv: r.prepare_argv, table_config_sha256: fileSha(r.table_config) }, host_version: m.host, adapter_sha256: r.evals_sha, isolation: "ubicloud-vm", timeout_s: r.timeout_s, env_values: null, policy: null }),
+    pins: (m) => ({ fixture_tree: r.task_set, verifier: r.evals_sha, image_digest: null, recipe: { evals_sha: r.evals_sha, prepare_argv: r.prepare_argv, table_config_sha256: fileSha(resolve(o.root, r.table_config)) }, host_version: m.host, adapter_sha256: r.evals_sha, isolation: "ubicloud-vm", timeout_s: r.timeout_s, env_values: null, policy: null }),
     preflight: () => checkoutProblem(o.root, r.evals_sha, o.checkout ?? gitCheckout),
     route: (dir) => ({ kind: "l1-ledger", ledger: ledgerOf(dir) }),
     plan: steps,
