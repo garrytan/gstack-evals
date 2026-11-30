@@ -2,9 +2,10 @@
 // recipients before upload, named by the sha256 of its plaintext, and checked again by digest on the way out.
 // Run hosts hold only public recipients and put-capable S3 credentials; the private identity is read only by get and
 // verify, from EVAL_ARCHIVE_AGE_IDENTITY, and is never written anywhere.
-import { appendFileSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync } from "node:fs";
+import { appendFileSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { CODES } from "../errors/codes.ts";
 import { Decrypter, Encrypter } from "./vendor/typage/index.ts";
 
 export const ARCHIVE_ENV = ["EVAL_ARCHIVE_S3_ENDPOINT", "EVAL_ARCHIVE_S3_BUCKET", "EVAL_ARCHIVE_S3_REGION", "EVAL_ARCHIVE_S3_ACCESS_KEY_ID", "EVAL_ARCHIVE_S3_SECRET_ACCESS_KEY"] as const;
@@ -12,22 +13,25 @@ export const IDENTITY_ENV = "EVAL_ARCHIVE_AGE_IDENTITY";
 export const RECIPIENTS_FILE = join(import.meta.dir, "..", "..", "archive", "recipients.txt");
 export const SHM_ROOT = "/dev/shm";
 export const SEALED_MARKER = ".gstack-evals-sealed";
+/** Prefix of the name leftovers --remove moves a dead sealed directory to before deleting it, so a cut-short removal is still found. */
+export const LEFTOVER_TOMBSTONE = ".gstack-evals-leftover-";
+const MARKER_FORMAT = /^[0-9a-f]{64}\npid=[1-9]\d*\nstart=\d*\n$/;
 export const MANIFEST_SCHEMA = "gstack-evals.archive.manifest/1";
 export const POINTER_SCHEMA = "gstack-evals.archive.pointer/1";
 const PART_SIZE = 8 * 1024 * 1024;
-const MAX_MANIFEST_BYTES = 64 * 1024 * 1024;
+export const MAX_MANIFEST_BYTES = 64 * 1024 * 1024;
 
 export type ArchiveCode = "E_USAGE" | "E_KEY_MISSING" | "E_ARCHIVE_RECIPIENTS" | "E_ARCHIVE_IDENTITY" | "E_ARCHIVE_UPLOAD" | "E_ARCHIVE_FETCH" | "E_ARCHIVE_TAMPER" | "E_ARCHIVE_CUSTODY";
 
 export const ARCHIVE_FIX: Record<ArchiveCode, string> = {
   E_USAGE: "bun src/archive/cli.ts --help lists the commands and flags.",
   E_KEY_MISSING: "Set the named variable in the shell that runs the archive. Values are read by name and never printed.",
-  E_ARCHIVE_RECIPIENTS: "Fix archive/recipients.txt (format in archive/README.md): public age1 recipients only, one set per line prefix, no recipient in both sets.",
-  E_ARCHIVE_IDENTITY: "put: unset EVAL_ARCHIVE_AGE_IDENTITY, run hosts never hold it. get and verify: set it, on a host the Captain approved, to an identity of the manifest's recipient set.",
-  E_ARCHIVE_UPLOAD: "The run's archive close failed and no manifest was written. Fix the bucket or credentials and put the directory again; content-addressed objects already sent are simply sent again.",
-  E_ARCHIVE_FETCH: "Check the credentials can read the bucket and the pointer names a manifest that was put. Nothing was written.",
-  E_ARCHIVE_TAMPER: "An object or manifest does not match its digest. Nothing was kept. Do not re-score from it; report the digest the message names.",
-  E_ARCHIVE_CUSTODY: "Sealed material needs --custody <CUSTODY.md> that can be appended to, and a get directory directly under /dev/shm that does not exist yet.",
+  E_ARCHIVE_RECIPIENTS: CODES.E_ARCHIVE_RECIPIENTS.fix,
+  E_ARCHIVE_IDENTITY: CODES.E_ARCHIVE_IDENTITY.fix,
+  E_ARCHIVE_UPLOAD: CODES.E_ARCHIVE_UPLOAD.fix,
+  E_ARCHIVE_FETCH: CODES.E_ARCHIVE_FETCH.fix,
+  E_ARCHIVE_TAMPER: CODES.E_ARCHIVE_TAMPER.fix,
+  E_ARCHIVE_CUSTODY: CODES.E_ARCHIVE_CUSTODY.fix,
 };
 
 export class ArchiveError extends Error {
@@ -126,6 +130,12 @@ function describe(e: unknown): string {
   return typeof code === "string" && code !== e.message ? code + ": " + e.message : e.message;
 }
 
+/** An fs error as its code alone for a sealed run, since node puts the path in the message. */
+function fsReason(e: unknown, sealed: boolean): string {
+  const code = (e as { code?: unknown })?.code;
+  return sealed ? (typeof code === "string" ? code : "error") : describe(e);
+}
+
 function hashing(hasher: Bun.CryptoHasher, count: { bytes: number }): TransformStream<Uint8Array, Uint8Array> {
   return new TransformStream({
     transform(chunk, controller) {
@@ -156,18 +166,22 @@ interface Listed {
   ino: number;
 }
 
-/** Opens a listed file without following a symlink, and refuses it unless it is still the inode the listing saw. */
-function openListed(root: string, f: Listed): number {
+/**
+ * Opens a listed file without following a symlink, and refuses it unless it is still the inode the listing saw. A
+ * sealed run's error names the file by its 1-based place in the manifest, never by path.
+ */
+function openListed(root: string, f: Listed, index: number, sealed: boolean): number {
+  const name = sealed ? "file " + (index + 1) : relative(root, f.full);
   let fd: number;
   try {
     fd = openSync(f.full, constants.O_RDONLY | constants.O_NOFOLLOW);
   } catch (e) {
-    throw new ArchiveError("E_USAGE", "archive put: cannot open " + relative(root, f.full) + ": " + describe(e));
+    throw new ArchiveError("E_USAGE", "archive put: cannot open " + name + ": " + fsReason(e, sealed));
   }
   const st = fstatSync(fd);
   if (!st.isFile() || st.dev !== f.dev || st.ino !== f.ino) {
     closeSync(fd);
-    throw new ArchiveError("E_USAGE", "archive put: " + relative(root, f.full) + " was replaced while it was being archived");
+    throw new ArchiveError("E_USAGE", "archive put: " + name + " was replaced while it was being archived");
   }
   return fd;
 }
@@ -182,15 +196,28 @@ async function hashStream(stream: ReadableStream<Uint8Array>): Promise<{ sha256:
   return { sha256: hasher.digest("hex"), bytes: count.bytes };
 }
 
-function listFiles(root: string): Listed[] {
+/** Lists every regular file under root. A sealed run's errors leave out every file and directory name. */
+function listFiles(root: string, sealed: boolean): Listed[] {
   const out: Listed[] = [];
+  const where = (p: string, sep: string) => (sealed ? "" : sep + (relative(root, p) || "."));
   const walk = (dir: string) => {
-    for (const raw of readdirSync(dir, { encoding: "buffer" }).sort(Buffer.compare)) {
+    let names: Buffer[];
+    try {
+      names = readdirSync(dir, { encoding: "buffer" }).sort(Buffer.compare);
+    } catch (e) {
+      throw new ArchiveError("E_USAGE", "archive put: cannot list a directory" + where(dir, " ") + ": " + fsReason(e, sealed));
+    }
+    for (const raw of names) {
       const name = raw.toString("utf8");
-      if (!Buffer.from(name, "utf8").equals(raw)) throw new ArchiveError("E_USAGE", "archive put: refusing a file name that is not valid UTF-8 in " + (relative(root, dir) || "."));
+      if (!Buffer.from(name, "utf8").equals(raw)) throw new ArchiveError("E_USAGE", "archive put: refusing a file name that is not valid UTF-8" + where(dir, " in "));
       const full = join(dir, name);
-      const st = lstatSync(full);
-      if (st.isSymbolicLink()) throw new ArchiveError("E_USAGE", "archive put: refusing a symlink: " + relative(root, full));
+      let st: ReturnType<typeof lstatSync>;
+      try {
+        st = lstatSync(full);
+      } catch (e) {
+        throw new ArchiveError("E_USAGE", "archive put: cannot read a listed entry" + where(full, " ") + ": " + fsReason(e, sealed));
+      }
+      if (st.isSymbolicLink()) throw new ArchiveError("E_USAGE", "archive put: refusing a symlink" + where(full, ": "));
       if (st.isDirectory()) walk(full);
       else if (st.isFile()) out.push({ full, dev: st.dev, ino: st.ino });
     }
@@ -246,11 +273,11 @@ export async function archivePut(opts: PutOptions): Promise<Pointer> {
   if (!existsSync(root) || !lstatSync(root).isDirectory()) throw new ArchiveError("E_USAGE", "archive put: not a directory: " + opts.dir);
   const files: ManifestFile[] = [];
   const sent = new Set<string>();
-  const all = listFiles(root).map((f) => ({ ...f, path: relative(root, f.full).split(sep).join("/") }));
+  const all = listFiles(root, opts.sealed).map((f) => ({ ...f, path: relative(root, f.full).split(sep).join("/") }));
   const unsafe = all.find((f) => !safePath(f.path));
   if (unsafe) throw new ArchiveError("E_USAGE", "archive put: get could never restore a path in this run, so nothing was uploaded" + (opts.sealed ? "" : ": " + JSON.stringify(unsafe.path)));
-  for (const f of all) {
-    const fd = openListed(root, f);
+  for (const [i, f] of all.entries()) {
+    const fd = openListed(root, f, i, opts.sealed);
     try {
       const { sha256, bytes } = await hashStream(fdStream(fd));
       const object = objectKey(sha256, opts.sealed);
@@ -264,6 +291,7 @@ export async function archivePut(opts: PutOptions): Promise<Pointer> {
   }
   const manifest: Manifest = { schema: MANIFEST_SCHEMA, run_id: opts.runId, loop: opts.loop, sealed: opts.sealed, created_at: (opts.now?.() ?? new Date()).toISOString(), files };
   const body = new TextEncoder().encode(JSON.stringify(manifest, null, 2) + "\n");
+  if (body.length > MAX_MANIFEST_BYTES) throw new ArchiveError("E_USAGE", "archive put: the run manifest would be " + body.length + " bytes, over the " + MAX_MANIFEST_BYTES + " get reads, so no manifest was written; split the run into smaller directories");
   const manifestSha = new Bun.CryptoHasher("sha256").update(body).digest("hex");
   const manifestObject = objectKey(manifestSha, opts.sealed);
   await upload(opts.store, manifestObject, new Blob([body]).stream(), recipients, manifestSha);
@@ -360,7 +388,8 @@ async function readObject(store: Store, key: string, identities: string[], sink?
   return { sha256: hasher.digest("hex"), bytes };
 }
 
-const safePath = (p: unknown) => typeof p === "string" && p.length > 0 && !p.includes("\\") && p.split("/").every((s) => s !== "" && s !== "." && s !== "..");
+/** A path get can restore: relative, no empty, dot or backslash segments, and never the custody marker's name at the top. */
+const safePath = (p: unknown) => typeof p === "string" && p.length > 0 && p !== SEALED_MARKER && !p.includes("\\") && p.split("/").every((s) => s !== "" && s !== "." && s !== "..");
 
 /** Decrypts the run manifest in memory and checks it against the pointer, field by field. */
 export async function loadManifest(store: Store, pointer: Pointer, identities: string[], signal?: AbortSignal): Promise<Manifest> {
@@ -481,7 +510,7 @@ export async function archiveGet<T>(opts: GetOptions<T>): Promise<{ dir: string;
   let outcome = "failed";
   try {
     custodyLine(opts.custody, "get open", pointer, "into=" + root);
-    await Bun.write(join(root, SEALED_MARKER), pointer.manifest_sha256 + "\npid=" + process.pid + "\nstart=" + processStart(process.pid) + "\n");
+    writeFileSync(join(root, SEALED_MARKER), pointer.manifest_sha256 + "\npid=" + process.pid + "\nstart=" + processStart(process.pid) + "\n", { flag: "wx", mode: 0o600 });
     const manifest = await loadManifest(store, pointer, identities, signal);
     await writeFiles(store, manifest, identities, root, signal);
     signal?.throwIfAborted();
@@ -543,10 +572,8 @@ function processStart(pid: number): string {
 }
 
 function ownerAlive(marker: string): boolean {
-  const text = readFileSync(marker, "utf8");
-  const pid = Number(/^pid=(\d+)$/m.exec(text)?.[1]);
-  if (!pid) return false;
-  const start = /^start=(\d*)$/m.exec(text)?.[1];
+  const pid = Number(/^pid=(\d+)$/m.exec(marker)?.[1]);
+  const start = /^start=(\d*)$/m.exec(marker)?.[1];
   if (start && processStart(pid) !== start) return false;
   try {
     process.kill(pid, 0);
@@ -556,31 +583,84 @@ function ownerAlive(marker: string): boolean {
   }
 }
 
-/** Sealed get directories left under /dev/shm by a process that died before its cleanup ran. A live owner's directory is not a leftover. */
-export function sealedLeftovers(shmRoot = SHM_ROOT): string[] {
+/**
+ * The identity of p when it is a directory this user owns that holds a dead get's plaintext: a tombstone (judged by
+ * name), or a directory whose marker is a small regular file, in exactly the form get writes, naming a dead owner.
+ * Anything else, a symlinked, foreign, partly written or live marker included, is not a leftover.
+ */
+function deadSealedDir(p: string, name = basename(p)): { dev: number; ino: number } | undefined {
+  try {
+    const st = lstatSync(p);
+    if (!st.isDirectory() || st.uid !== process.getuid!()) return undefined;
+    if (name.startsWith(LEFTOVER_TOMBSTONE)) return { dev: st.dev, ino: st.ino };
+    const fd = openSync(join(p, SEALED_MARKER), constants.O_RDONLY | constants.O_NOFOLLOW);
+    const buf = Buffer.alloc(4096);
+    let n = 0;
+    try {
+      if (!fstatSync(fd).isFile()) return undefined;
+      n = readSync(fd, buf, 0, buf.length, 0);
+    } finally {
+      closeSync(fd);
+    }
+    const marker = buf.subarray(0, n).toString("utf8");
+    return MARKER_FORMAT.test(marker) && !ownerAlive(marker) ? { dev: st.dev, ino: st.ino } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function scanLeftovers(shmRoot: string): { dir: string; dev: number; ino: number }[] {
   if (!existsSync(shmRoot)) return [];
   return readdirSync(shmRoot)
     .sort()
-    .map((name) => join(shmRoot, name))
-    .filter((p) => {
-      try {
-        return lstatSync(p).isDirectory() && existsSync(join(p, SEALED_MARKER)) && !ownerAlive(join(p, SEALED_MARKER));
-      } catch {
-        return false;
-      }
+    .flatMap((name) => {
+      const dir = join(shmRoot, name);
+      const id = deadSealedDir(dir);
+      return id ? [{ dir, ...id }] : [];
     });
 }
 
+/** Sealed get directories left under /dev/shm by a process that died before its cleanup ran. A live owner's directory is not a leftover. */
+export function sealedLeftovers(shmRoot = SHM_ROOT): string[] {
+  return scanLeftovers(shmRoot).map((l) => l.dir);
+}
+
+/**
+ * Removes each leftover and logs an incident line. A directory is first renamed to a tombstone and checked again
+ * there, so a restore that claims the same name meanwhile is moved back untouched, never deleted.
+ */
 export function removeLeftovers(custody: string, shmRoot = SHM_ROOT): string[] {
-  const found = sealedLeftovers(shmRoot);
-  for (const dir of found) {
-    rmSync(dir, { recursive: true, force: true });
-    const line = ["-", new Date().toISOString(), "archive incident leftover", dir, "removed=" + (existsSync(dir) ? "NO" : "yes"), "host=" + hostname(), "pid=" + process.pid].join(" ");
+  const removed: string[] = [];
+  for (const { dir, dev, ino } of scanLeftovers(shmRoot)) {
+    const tomb = basename(dir).startsWith(LEFTOVER_TOMBSTONE) ? dir : join(shmRoot, LEFTOVER_TOMBSTONE + crypto.randomUUID());
+    if (tomb !== dir) {
+      try {
+        renameSync(dir, tomb);
+      } catch {
+        continue;
+      }
+      const again = deadSealedDir(tomb, basename(dir));
+      if (again?.dev !== dev || again.ino !== ino) {
+        try {
+          renameSync(tomb, dir);
+        } catch (e) {
+          throw new ArchiveError("E_ARCHIVE_CUSTODY", "archive leftovers: moved a live directory " + dir + " to " + tomb + " and could not move it back: " + describe(e));
+        }
+        continue;
+      }
+    }
+    try {
+      rmSync(tomb, { recursive: true, force: true });
+    } catch {}
+    const gone = !existsSync(tomb);
+    const line = ["-", new Date().toISOString(), "archive incident leftover", dir, "removed=" + (gone ? "yes" : "NO"), "host=" + hostname(), "pid=" + process.pid].join(" ");
     try {
       appendFileSync(custody, line + "\n");
     } catch (e) {
       throw new ArchiveError("E_ARCHIVE_CUSTODY", "archive: cannot append to the custody log " + custody + ": " + describe(e));
     }
+    if (!gone) throw new ArchiveError("E_ARCHIVE_CUSTODY", "archive leftovers: could not remove " + tomb + " (was " + dir + "); remove it by hand and log an incident");
+    removed.push(dir);
   }
-  return found;
+  return removed;
 }

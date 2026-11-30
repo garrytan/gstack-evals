@@ -568,6 +568,12 @@ Each entry gives the meaning, the fix, and these facts:
 | [E_TRY_PIN](#e_try_pin) | 2 | U20 |
 | [E_LOG_CHAIN](#e_log_chain) | 2 | U20 |
 | [E_ARCHIVE_PUT](#e_archive_put) | 2 | U20 |
+| [E_ARCHIVE_RECIPIENTS](#e_archive_recipients) | 2 | U20 |
+| [E_ARCHIVE_IDENTITY](#e_archive_identity) | 2 | U20 |
+| [E_ARCHIVE_UPLOAD](#e_archive_upload) | 2 | U20 |
+| [E_ARCHIVE_FETCH](#e_archive_fetch) | 2 | U20 |
+| [E_ARCHIVE_TAMPER](#e_archive_tamper) | 2 | U20 |
+| [E_ARCHIVE_CUSTODY](#e_archive_custody) | 2 | U20 |
 | [E_PANEL_ROUTE_FALLBACK](#e_panel_route_fallback) | 2 | U20 |
 
 ## Exit 1: the edit lost something (FAIL)
@@ -4549,6 +4555,54 @@ A try's raw outputs could not all be archived: a file the runner named is missin
 Fix: Run the archive's verify on the try's manifest, restore or re-put what it names (content addressing makes a re-put safe), and run a new try if outputs are gone.
 
 Exit 2. Side effects: Partial: completed cells and their spend are kept; nothing is sent twice. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_ARCHIVE_RECIPIENTS
+
+The archive's recipients file (archive/recipients.txt or --recipients) is malformed: a line is not "sealed &lt;age1...>" or "open &lt;age1...>", a recipient does not parse, a recipient is in both sets, a line holds a private age identity, or put found no recipient for the set the run needs.
+
+Fix: Fix archive/recipients.txt (format in archive/README.md): public age1 recipients only, one set per line prefix, no recipient in both sets.
+
+Exit 2. Side effects: None: refused before anything was uploaded or decrypted. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_ARCHIVE_IDENTITY
+
+archive put found EVAL_ARCHIVE_AGE_IDENTITY set on a run host, or archive get or verify found it unset, not parseable, or holding no identity that opens the manifest's recipient set. Identity values are never printed.
+
+Fix: put: unset EVAL_ARCHIVE_AGE_IDENTITY, run hosts never hold it. get and verify: set it, on a host the Captain approved, to an identity of the manifest's recipient set.
+
+Exit 2. Side effects: None: refused before anything was uploaded, and a get removes the directory it created. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_ARCHIVE_UPLOAD
+
+archive put could not upload an object or the run manifest, or a file changed while it was being archived. No manifest was written, so the run never looks archived when it is not.
+
+Fix: The run's archive close failed and no manifest was written. Fix the bucket or credentials and put the directory again; content-addressed objects already sent are simply sent again.
+
+Exit 2. Side effects: Partial: objects already sent stay in the bucket under their content digests. No manifest names them and nothing is deleted. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_ARCHIVE_FETCH
+
+archive get or verify could not read an object or the run manifest from the bucket (access denied, missing or unreachable), or the read was cancelled by a signal.
+
+Fix: Check the credentials can read the bucket and the pointer names a manifest that was put. Nothing was written.
+
+Exit 2. Side effects: None kept: a get removes the directory it created, and verify writes no plaintext. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_ARCHIVE_TAMPER
+
+An archive object or run manifest does not match its digest or its pointer, fails to decrypt, or is larger than the 64 MiB manifest limit get reads.
+
+Fix: An object or manifest does not match its digest. Nothing was kept. Do not re-score from it; report the digest the message names.
+
+Exit 2. Side effects: None kept: a get removes the directory it created, and verify writes no plaintext. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_ARCHIVE_CUSTODY
+
+Sealed archive material was refused or not cleaned up: a sealed get or verify without --custody, a sealed get outside a new directory directly under /dev/shm, a custody log that cannot be appended to, or decrypted plaintext that could not be removed.
+
+Fix: Sealed material needs --custody &lt;CUSTODY.md> that can be appended to, and a get directory directly under /dev/shm that does not exist yet.
+
+Exit 2. Side effects: Usually none. When the message says a directory could not be removed, decrypted plaintext stays under /dev/shm until it is removed by hand and logged as an incident. Retry safe: yes. Resumable: no. Owner: U20.
 
 ### E_PANEL_ROUTE_FALLBACK
 

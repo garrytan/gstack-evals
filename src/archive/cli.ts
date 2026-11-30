@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 // The archive's command line: bun src/archive/cli.ts put|get|verify|leftovers. It reads the five EVAL_ARCHIVE_S3_*
 // variables and EVAL_ARCHIVE_AGE_IDENTITY by name only, and never prints, logs or passes on their values.
-import { chmodSync, existsSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import {
   ARCHIVE_ENV,
@@ -78,17 +78,26 @@ export async function main(argv: string[], io: Io = { out: (s) => process.stdout
     }
     if (command === "put") {
       const { args, opts } = flags(rest, ["run", "loop", "out", "recipients"], ["sealed"]);
-      if (args.length !== 1 || !str(opts.run) || !str(opts.loop)) throw new ArchiveError("E_USAGE", "archive put <dir> --run <id> --loop <loop> [--sealed] [--out <file>]");
+      if (args.length !== 1 || !str(opts.run) || !str(opts.loop)) throw new ArchiveError("E_USAGE", "archive put <dir> --run <id> --loop <loop> [--sealed] [--out <file>] [--recipients <file>]");
       const recipients = loadRecipients(str(opts.recipients) ?? RECIPIENTS_FILE);
       const store = openStore();
       redact = store.redact;
       const pointer = await archivePut({ dir: args[0]!, runId: str(opts.run)!, loop: str(opts.loop)!, sealed: opts.sealed === true, store, recipients });
       const text = JSON.stringify(pointer, null, 2);
-      if (str(opts.out)) {
-        writeFileSync(str(opts.out)!, text + "\n", { mode: 0o600 });
-        if (pointer.sealed) chmodSync(str(opts.out)!, 0o600);
-        io.out("archive put: " + pointer.files.length + " files, manifest " + pointer.manifest_sha256 + ", pointer " + str(opts.out));
-      } else io.out(text);
+      const out = str(opts.out);
+      if (!out) {
+        io.out(text);
+        return 0;
+      }
+      const tmp = join(dirname(resolve(out)), "." + basename(out) + ".tmp-" + crypto.randomUUID());
+      try {
+        writeFileSync(tmp, text + "\n", { mode: 0o600, flag: "wx" });
+        renameSync(tmp, out);
+      } catch (e) {
+        rmSync(tmp, { force: true });
+        throw new ArchiveError("E_USAGE", "archive put: the run is archived as manifest " + pointer.manifest_sha256 + ", but its pointer could not be written to " + out + ": " + (e instanceof Error ? e.message : String(e)));
+      }
+      io.out("archive put: " + pointer.files.length + " files, manifest " + pointer.manifest_sha256 + ", pointer " + out);
       return 0;
     }
     if (command === "get" || command === "verify") {
@@ -115,7 +124,7 @@ export async function main(argv: string[], io: Io = { out: (s) => process.stdout
     const err = e instanceof ArchiveError ? e : new ArchiveError("E_USAGE", e instanceof Error ? e.message : String(e));
     io.err(redact(err.code + " " + err.message));
     io.err(err.code + " fix: " + ARCHIVE_FIX[err.code]);
-    return err.code === "E_ARCHIVE_TAMPER" ? 1 : 2;
+    return 2;
   }
 }
 
@@ -127,11 +136,16 @@ async function get(pointer: ReturnType<typeof parsePointer>, dir: string, exec: 
   } catch {}
   const existed = existsSync(target);
   let child: ReturnType<typeof Bun.spawn> | undefined;
+  const killGroup = (signal: NodeJS.Signals) => {
+    try {
+      if (child) process.kill(-child.pid, signal);
+    } catch {}
+  };
   const cancel = new AbortController();
   const onSignal = () => {
     cancel.abort();
-    child?.kill();
-    setTimeout(() => child?.kill("SIGKILL"), 10_000).unref();
+    killGroup("SIGTERM");
+    setTimeout(() => killGroup("SIGKILL"), 10_000).unref();
   };
   const lastResort = () => {
     if (pointer.sealed && !existed && existsSync(target)) rmSync(target, { recursive: true, force: true });
@@ -152,8 +166,10 @@ async function get(pointer: ReturnType<typeof parsePointer>, dir: string, exec: 
             const env: Record<string, string | undefined> = { ...process.env, EVAL_ARCHIVE_PLAINTEXT_DIR: root };
             for (const name of [...ARCHIVE_ENV, IDENTITY_ENV]) delete env[name];
             cancel.signal.throwIfAborted();
-            child = Bun.spawn(exec, { env, stdio: ["inherit", "inherit", "inherit"] });
-            return await child.exited;
+            child = Bun.spawn(exec, { env, stdio: ["inherit", "inherit", "inherit"], detached: true });
+            const exitCode = await child.exited;
+            killGroup("SIGKILL");
+            return exitCode;
           }
         : undefined,
     });

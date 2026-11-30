@@ -7,16 +7,16 @@ Every file is encrypted with [age](https://age-encryption.org) before it leaves 
 ## Commands
 
 ```
-bun src/archive/cli.ts put <dir> --run <id> --loop <loop or lane> [--sealed] [--out <pointer.json>]
+bun src/archive/cli.ts put <dir> --run <id> --loop <loop or lane> [--sealed] [--out <pointer.json>] [--recipients <file>]
 bun src/archive/cli.ts get <pointer.json> <dir> [--custody <CUSTODY.md>] [-- <command> ...]
 bun src/archive/cli.ts verify <pointer.json> [--custody <CUSTODY.md>]
 bun src/archive/cli.ts leftovers [--remove --custody <CUSTODY.md>]
 ```
 
-- **put** hashes each file, streams it through age encryption into the bucket, then uploads the run manifest last. Any failed upload stops the command with E_ARCHIVE_UPLOAD and no manifest is written, so a run never looks archived when it is not. It prints a pointer file to keep beside the attempt log.
+- **put** hashes each file, streams it through age encryption into the bucket, then uploads the run manifest last. Any failed upload stops the command with E_ARCHIVE_UPLOAD and no manifest is written, so a run never looks archived when it is not. It prints a pointer file to keep beside the attempt log, or writes it to `--out` through a temporary file and a rename, so the pointer file is never half written. A sealed run's errors never name a file or directory: a file is named by its 1-based place in the manifest. put refuses a run whose manifest would be over the 64 MiB get reads, and a run with a top-level file named `.gstack-evals-sealed`, the name of the custody marker below.
 - **get** fetches the manifest, checks it against the pointer, and restores every file into a new directory, re-hashing each one. A mismatch removes the directory and exits with E_ARCHIVE_TAMPER.
 - **verify** decrypts and re-hashes every object in memory and writes no plaintext.
-- **leftovers** finds sealed get directories that a crashed process left in /dev/shm. Run it on every wake of a host that decrypts sealed material.
+- **leftovers** finds sealed get directories that a crashed process left in /dev/shm. Run it on every wake of a host that decrypts sealed material. It counts a directory only when this user owns it and its marker is a regular file, in exactly the form get writes, naming a process that has died. `--remove` first renames each one to `.gstack-evals-leftover-<random>`, checks it again there and then deletes it, so it never deletes a restore that took the same name meanwhile, and a removal cut short is found on the next run.
 
 The functions behind them (archivePut, archiveGet, archiveVerify, sealedLeftovers, removeLeftovers) are exported from src/archive/archive.ts.
 
@@ -49,7 +49,7 @@ A sealed get:
 
 1. needs `--custody <CUSTODY.md>`, and appends a line before anything is decrypted;
 2. decrypts only into a new directory directly under /dev/shm, which is RAM-backed, and marks it so `leftovers` can find it;
-3. runs the command after `--` with EVAL_ARCHIVE_PLAINTEXT_DIR set and the archive variables removed from its environment;
+3. runs the command after `--` in its own process group, with EVAL_ARCHIVE_PLAINTEXT_DIR set and the archive variables removed from its environment. When the command exits or get is cancelled, every process left in that group is killed, so none keeps reading the plaintext;
 4. removes the directory when the command exits, fails or is interrupted, and appends a closing line that says whether the removal worked.
 
 A sealed verify also appends a custody line, noting that it wrote no plaintext.
