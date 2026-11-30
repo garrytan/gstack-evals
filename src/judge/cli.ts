@@ -1,8 +1,11 @@
 // gstack-evals panel: the R131 judge check (workbench plan v2, section 2.2; plan a-e15ecb9ef31f). panel check blinds the
 // items, asks the seated voters through the metering proxy on one spend lease, scores the majority against the judge and
 // writes the "## Judge check" block. panel packets writes the blind packet set alone, for the Capy-subagent route; panel
-// score scores a finished run directory, after that route has filled its replies.
-import { existsSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+// score scores a finished run directory, after that route has filled its replies. Each run first claims its --out
+// directory by creating run.json there exclusively; run.json records the run's mode and state before any spend, so a live
+// check that was killed mid-spend is never scored later as if it were an offline packet set.
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { CODES, docAnchor, type ReasonCode } from "../errors/codes.ts";
 import { openLocalLedger } from "../runner/ledger/local.ts";
@@ -10,7 +13,7 @@ import { ledgerPath, recordPath } from "../runner/ledger/paths.ts";
 import { usd } from "../runner/ledger/money.ts";
 import { LedgerError } from "../runner/ledger/record.ts";
 import { rigAdmission } from "../rig/admission.ts";
-import { runLive, writeReplies, type LiveOptions } from "./live.ts";
+import { runLive, type LiveOptions } from "./live.ts";
 import { buildPackets, loadJudgeLabels, loadManifest, PanelError, readReceipt, sha256, writePackets, type PacketSet, type PanelReceipt } from "./packets.ts";
 import { bareModel } from "./roster.ts";
 import { judgeCheckBlock, scorePanel, type PanelResult, type Reply } from "./score.ts";
@@ -22,7 +25,8 @@ export const HELP = `Usage: gstack-evals panel <command> [options]
         [--effort <effort>] [--max-tokens <n>] [--frozen <YYYY-MM-DD>] [--concurrency <n>]
                        The R131 check: the roster (Gemini 4 Neon, Gemini 4 Carbon, GPT-6.2 Astra, Claude Opus 5.5) less the
                        judge's own model labels every item blind, by majority, through the metering proxy on one lease of
-                       the ledger item. Writes receipt.json, packets/, replies/, result.json and judge-check.md in --out.
+                       the ledger item. Claims --out by creating run.json there, then writes receipt.json, packets/, replies/,
+                       result.json and judge-check.md. The lease reserves three attempts per call, the proxy's retry budget.
   packets --judge ... --items ... --rubric ... --labels ... --out <new dir> [--effort] [--max-tokens] [--frozen]
                        Write the blind packet set and receipt only, for the Capy-subagent route; spends nothing.
   score --out <dir>    Score a run directory whose replies are all in, and write result.json and judge-check.md.
@@ -43,6 +47,55 @@ export interface PanelDeps {
   requireAdmission?: LiveOptions["requireAdmission"];
   fetch?: LiveOptions["fetch"];
 }
+
+/**
+ * run.json: what a run directory holds. A packets run spends nothing. A check run is "running" from before its lease is
+ * admitted until its replies are written, then "replied" (naming the voters whose provider route failed) or "stopped".
+ */
+export type RunState = { mode: "packets" } | { mode: "check"; state: "running" | "replied" | "stopped"; item: string; failed_routes?: string[] };
+
+/**
+ * Claims --out for one run: creates the directory if needed and run.json in it with O_EXCL, so of two runs given the
+ * same directory exactly one proceeds. A directory that held anything else is refused, and the claim undone.
+ */
+export function claimOut(out: string, state: RunState): string | null {
+  const notEmpty = out + " is not empty; every panel run writes a new directory, so a stopped run never resumes into the same output";
+  mkdirSync(out, { recursive: true });
+  try {
+    writeFileSync(join(out, "run.json"), JSON.stringify(state, null, 2) + "\n", { flag: "wx", mode: 0o600 });
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "EEXIST") return notEmpty + " (another panel run claimed it)";
+    throw e;
+  }
+  if (readdirSync(out).length === 1) return null;
+  rmSync(join(out, "run.json"));
+  return notEmpty;
+}
+
+/** Replaces run.json through a temp file of this run's own, so a reader sees the old state or the new one. */
+function setState(out: string, state: RunState): void {
+  const tmp = join(out, "run.json." + process.pid + "-" + randomBytes(6).toString("hex") + ".tmp");
+  writeFileSync(tmp, JSON.stringify(state, null, 2) + "\n", { flag: "wx", mode: 0o600 });
+  renameSync(tmp, join(out, "run.json"));
+}
+
+export function readState(out: string): RunState {
+  const file = join(out, "run.json");
+  if (!existsSync(file)) throw new PanelError("E_PANEL_ITEMS", out + " holds no run.json, so what ran there is unknown; it is never scored");
+  try {
+    return JSON.parse(readFileSync(file, "utf8")) as RunState;
+  } catch {
+    throw new PanelError("E_PANEL_ITEMS", file + " is not JSON");
+  }
+}
+
+/** A real calendar day written YYYY-MM-DD. */
+const calendarDay = (s: string): boolean => {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+  if (!m) return false;
+  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+  return d.getUTCFullYear() === Number(m[1]) && d.getUTCMonth() === Number(m[2]) - 1 && d.getUTCDate() === Number(m[3]);
+};
 
 const report = (io: Io, code: ReasonCode, message: string) => io.err([message, "fix: " + CODES[code].fix, "docs: " + docAnchor(code)].flatMap((t) => t.split("\n")).map((l) => code + " " + l).join("\n"));
 
@@ -87,16 +140,18 @@ function readJsonl(file: string): any[] {
 /**
  * Every voter's replies. A voter that answered on its API route is read from that file, and a Capy-subagent file beside
  * it is refused, so an answered voter is never re-asked to change a verdict. The Capy-subagent file is read only for a
- * voter that has no API replies: one whose route failed, or every voter of a panel packets run. A voter with neither is
- * a route still owed.
+ * voter that has no API replies: one whose route failed in a check run, or every voter of a panel packets run. A check
+ * run's other voters must have API replies, and a packets run has none. A voter with neither is a route still owed.
  */
-export function readReplies(out: string, receipt: PanelReceipt): Record<string, Reply[]> {
+export function readReplies(out: string, receipt: PanelReceipt, state: RunState): Record<string, Reply[]> {
   const dir = join(out, "replies");
   const replies: Record<string, Reply[]> = {};
   const owed: string[] = [];
   for (const v of receipt.voters) {
     const capy = join(dir, bareModel(v) + ".capy.jsonl");
     const api = join(dir, bareModel(v) + ".jsonl");
+    if (state.mode === "packets" && existsSync(api)) throw new PanelError("E_PANEL_ITEMS", api + " is in a panel packets run, which made no API calls");
+    if (state.mode === "check" && !existsSync(api) && !(state.failed_routes ?? []).includes(v)) throw new PanelError("E_PANEL_ITEMS", v + " has no API replies in " + dir + ", and its provider route did not fail in this check, so Capy-subagent replies cannot stand in for it");
     if (existsSync(api) && existsSync(capy)) throw new PanelError("E_PANEL_ITEMS", v + " answered on its API route, so its Capy-subagent replies in " + capy + " are refused; a voter that answered is never asked again");
     if (existsSync(capy))
       replies[v] = readJsonl(capy).map((r) => ({ label: String(r.label), voter: v, route: "capy-subagent", status: null, stop: null, text: typeof r.text === "string" ? r.text : "", ...(r.refused === true ? { refused: true } : {}), cache_key: "", micros: null }));
@@ -107,8 +162,12 @@ export function readReplies(out: string, receipt: PanelReceipt): Record<string, 
   return replies;
 }
 
-/** A run directory that stopped (a cap stop, a refused lease, a settle failure) or already holds a verdict is never scored again. */
-function scorable(out: string): void {
+/**
+ * A run directory that stopped (a cap stop, a refused lease, a settle failure, a throw), a check that never finished (its
+ * process was killed mid-spend, so run.json still says running) or one that already holds a verdict is never scored.
+ */
+function scorable(out: string, state: RunState): void {
+  if (state.mode === "check" && state.state === "running") throw new PanelError("E_PANEL_ITEMS", out + " holds a live check on " + state.item + " that never finished, so its lease may still be open; it is never scored, and a new run needs a new line item and directory");
   const stopped = join(out, "stopped.json");
   if (existsSync(stopped)) throw new PanelError("E_PANEL_ITEMS", out + " stopped with " + JSON.parse(readFileSync(stopped, "utf8")).code + "; a stopped run is never finished another way or scored, so a new run needs a new line item and directory");
   const result = join(out, "result.json");
@@ -116,12 +175,13 @@ function scorable(out: string): void {
 }
 
 function finish(out: string, receipt: PanelReceipt, io: Io, spend?: object): number {
-  scorable(out);
+  const state = readState(out);
+  scorable(out, state);
   if (!existsSync(receipt.judge_labels.path) || sha256(readFileSync(receipt.judge_labels.path)) !== receipt.judge_labels.sha256) throw new PanelError("E_PANEL_ITEMS", receipt.judge_labels.path + " is missing or changed since the receipt was written");
   const judge = JSON.parse(readFileSync(receipt.judge_labels.path, "utf8"));
   let result: PanelResult;
   try {
-    result = scorePanel(receipt, readReplies(out, receipt), judge);
+    result = scorePanel(receipt, readReplies(out, receipt, state), judge);
   } catch (e) {
     if (e instanceof PanelError) throw e;
     throw new PanelError("E_PANEL_ITEMS", e instanceof Error ? e.message : String(e));
@@ -162,10 +222,6 @@ export async function panelCli(argv: string[], deps: PanelDeps): Promise<number>
   const out = resolve(flags.get("--out")!);
   try {
     if (cmd === "score") return finish(out, readReceipt(out), io);
-    if (existsSync(out) && readdirSync(out).length) {
-      report(io, "E_USAGE", out + " is not empty; every panel run writes a new directory, so a stopped run never resumes into the same output");
-      return 2;
-    }
     const maxTokens = Number(flags.get("--max-tokens") ?? 8000);
     const concurrency = Number(flags.get("--concurrency") ?? 8);
     const frozen = flags.get("--frozen") ?? null;
@@ -173,37 +229,50 @@ export async function panelCli(argv: string[], deps: PanelDeps): Promise<number>
       report(io, "E_USAGE", "--max-tokens and --concurrency take positive whole numbers");
       return 2;
     }
-    if (frozen !== null && !/^\d{4}-\d{2}-\d{2}$/.test(frozen)) {
-      report(io, "E_USAGE", "--frozen takes the plan's freeze date as YYYY-MM-DD");
+    if (frozen !== null && !calendarDay(frozen)) {
+      report(io, "E_USAGE", "--frozen takes the plan's freeze date as a real day written YYYY-MM-DD, not " + JSON.stringify(frozen));
       return 2;
     }
     const manifest = loadManifest(resolve(flags.get("--items")!));
     const labelsPath = resolve(flags.get("--labels")!);
     const judgeLabels = loadJudgeLabels(labelsPath, manifest.manifest);
     const packets: PacketSet = buildPackets({ judge: flags.get("--judge")!, manifest: manifest.manifest, manifestSha: manifest.sha256, rubric: readFileSync(resolve(flags.get("--rubric")!), "utf8"), judgeLabels: { path: labelsPath, sha256: judgeLabels.sha256 }, effort: flags.get("--effort") ?? "medium", maxTokens, frozen });
+    const item = flags.get("--item") ?? "";
+    const claim = claimOut(out, cmd === "packets" ? { mode: "packets" } : { mode: "check", state: "running", item });
+    if (claim !== null) {
+      report(io, "E_USAGE", claim);
+      return 2;
+    }
     writePackets(out, packets);
     if (cmd === "packets") {
       io.out("Wrote the blind packet set for " + packets.receipt.voters.join(", ") + " to " + out + ".\n" + fallbackLines(out, packets.receipt.voters));
       return 0;
     }
     const local = openLocalLedger(ledgerPath(flags.get("--ledger"), env));
+    const stop = (code: string, message: string) => {
+      writeFileSync(join(out, "stopped.json"), JSON.stringify({ code, message }, null, 2) + "\n");
+      setState(out, { mode: "check", state: "stopped", item });
+    };
     let live;
     try {
-      live = await runLive({ out, packets, record: recordPath(flags.get("--record"), env).path, local, item: flags.get("--item")!, run_id: "panel-" + basename(out), cacheDir: flags.get("--cache") ? resolve(flags.get("--cache")!) : null, env, concurrency, requireAdmission: deps.requireAdmission ?? rigAdmission({ proof: "direct" }), ...(deps.fetch ? { fetch: deps.fetch } : {}), warn: (code, m) => io.err(code + " " + m) });
+      live = await runLive({ out, packets, record: recordPath(flags.get("--record"), env).path, local, item, run_id: "panel-" + basename(out), cacheDir: flags.get("--cache") ? resolve(flags.get("--cache")!) : null, env, concurrency, requireAdmission: deps.requireAdmission ?? rigAdmission({ proof: "direct" }), ...(deps.fetch ? { fetch: deps.fetch } : {}), warn: (code, m) => io.err(code + " " + m) });
+    } catch (e) {
+      stop(e instanceof PanelError || e instanceof LedgerError ? e.code : "E_INTERNAL", e instanceof Error ? e.message : String(e));
+      throw e;
     } finally {
       local.close();
     }
     if (!live.ok) {
-      writeFileSync(join(out, "stopped.json"), JSON.stringify({ code: live.code, message: live.message }, null, 2) + "\n");
+      stop(live.code, live.message);
       report(io, live.code, live.message);
       return live.exit;
     }
-    writeReplies(out, live.replies);
     const spend = { ...live.spend, spent: usd(live.spend.spent_micros), unknown: usd(live.spend.unknown_micros) };
     writeFileSync(join(out, "result.json"), JSON.stringify({ spend }, null, 2) + "\n");
     io.out("Spend on " + live.spend.item + ": " + spend.spent + " settled, " + spend.unknown + " unknown, from the metered journal.");
+    for (const v of live.failedRoutes) renameSync(join(out, "replies", bareModel(v) + ".jsonl"), join(out, "replies", bareModel(v) + ".api-failed.jsonl"));
+    setState(out, { mode: "check", state: "replied", item, failed_routes: live.failedRoutes });
     if (live.failedRoutes.length) {
-      for (const v of live.failedRoutes) renameSync(join(out, "replies", bareModel(v) + ".jsonl"), join(out, "replies", bareModel(v) + ".api-failed.jsonl"));
       report(io, "E_PANEL_ROUTE_FALLBACK", live.failedRoutes.join(", ") + " answered no call on its provider route, so the check is incomplete until the Capy-subagent route answers.\n" + fallbackLines(out, live.failedRoutes));
       return 2;
     }

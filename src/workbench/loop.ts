@@ -79,6 +79,7 @@ export interface LoopConfig {
   models: { id: string; host: Host }[];
   runner: RunnerConfig;
   arms: string[];
+  /** tasks[0] must be a task the skill fires on: each try's smoke runs one session per gstack arm and model on it alone, and no exposure there stops the try. */
   dev_slice: { tasks: string[]; task_digests: string[] };
   heldout_slice: { tasks: number; task_digests: string[] };
   grader: GraderConfig;

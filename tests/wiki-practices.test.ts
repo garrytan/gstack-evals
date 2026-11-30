@@ -254,14 +254,13 @@ describe("practice 5: the judge check", () => {
     }
   });
 
-  test("an R131 model panel labels when it is the four-model roster less the judge, votes by majority and labels at least 100", () => {
+  test("an R131 model panel labels when it is the four-model roster less the judge, votes by majority and labels the plan's floor", () => {
     const id = "2026-11-29-geva-9-hook-prereg";
     const H = " (wiki/README.md, Eval plans and results, gives the format)";
     const P = "wiki/plans/" + id + ".md: practice 5: ";
     const roster = "gemini-4-neon, gemini-4-carbon, gpt-6.2-astra, claude-opus-5-5";
     const members = (want: string) => P + '"Labels by: panel" needs one "Panel:" line naming exactly ' + want + ", the R131 panel (" + roster + ") less the judge's own model" + H;
     const vote = P + '"Labels by: panel" needs one "Panel vote: majority" line' + H;
-    const floor = P + '"Labels by: panel" needs at least 100 labelled outputs, whatever the plan\'s date' + H;
     const astra = "Judge: openai/gpt-6.2-astra scores anthropic/claude-opus-5-5";
     const opus = "Judge: anthropic/claude-opus-5-5 scores openai/gpt-6.2-sol";
     const run = (j: string, lines: string, labels = "100", date = id) =>
@@ -288,10 +287,12 @@ describe("practice 5: the judge check", () => {
     expect(run(astra, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5", "Panel vote: unanimous\n"))).toEqual([vote]);
     expect(run(astra, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5"), "99")).toEqual([
       P + '"Labelled outputs:" must give at least 100 labelled outputs for the judge check, because the plan is dated 2026-11-22 or later (plans dated earlier need 40)' + H,
-      floor,
     ]);
     const early = "2026-11-21-geva-9-hook-prereg";
-    expect(run(astra, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5"), "40", early)).toEqual([floor.replace(id, early)]);
+    expect(run(astra, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5"), "40", early)).toEqual([]);
+    expect(run(astra, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5"), "39", early)).toEqual([
+      "wiki/plans/" + early + '.md: practice 5: "Labelled outputs:" must give at least 40 labelled outputs for the judge check, because the plan is dated before 2026-11-22 (plans dated 2026-11-22 or later need 100)' + H,
+    ]);
     expect(run(astra + "\n" + opus, panel("gemini-4-neon, gemini-4-carbon"))).toEqual([P + '"Labels by: panel" needs at least three panel members once each judge sits out; use a judge from outside the panel, or label with people' + H]);
     for (const j of ["Judge: anthropic/claude-opus-5-5-20261101 scores openai/gpt-6.2-sol", "Judge: openrouter/anthropic/claude-opus-5.5-preview scores openai/gpt-6.2-sol"]) {
       expect(run(j, panel("gemini-4-neon, gemini-4-carbon, gpt-6.2-astra"))).toEqual([]);
@@ -299,10 +300,19 @@ describe("practice 5: the judge check", () => {
     }
     expect(run(astra, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5.5"))).toEqual([]);
     expect(run(astra, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5-20261101"))).toEqual([members("gemini-4-neon, gemini-4-carbon, claude-opus-5-5")]);
+    expect(run("Judge: openai/gpt-6.2-astra-mini scores anthropic/claude-opus-5-5", panel(roster))).toEqual([P + 'judge "gpt-6-2-astra-mini" has an id that starts with panel member gpt-6.2-astra\'s but is not that model or a dated or tagged id of it; name the judge by its exact model id' + H]);
+    expect(run("Judge: google/gemini-4-neon-001 scores anthropic/claude-opus-5-5", panel("gemini-4-carbon, gpt-6.2-astra, claude-opus-5-5"))).toEqual([]);
+    expect(run("Judge: anthropic/claude-opus-5-5-2026-11-01-preview scores openai/gpt-6.2-sol", panel("gemini-4-neon, gemini-4-carbon, gpt-6.2-astra"))).toEqual([]);
     const second = "\n## Judge check\n\nJudge: anthropic/claude-opus-5-5 scores openai/gpt-6.2-sol\nLabelled outputs: 100\nKappa at least: 0.6\nErrors read: per arm\nLabels by: people\n\n## Interim look";
     expect(check(prereg(PASSING_PREREG.replace("Judge: openai/gpt-6-astra scores anthropic/claude-opus-5-5", astra).replace("Labels by: people\n", panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5")).replace("Labelled outputs: 40", "Labelled outputs: 100").replace("\n## Interim look", second), id))).toEqual([
       P + '"Labels by: panel" needs one "## Judge check" section; a second judge needs its own preregistration or a judge from outside the panel' + H,
     ]);
+    const onlyOne = P + '"Labels by: panel" needs one "## Judge check" section; a second judge needs its own preregistration or a judge from outside the panel' + H;
+    const panelSecond = "\n## Judge check\n\nJudge: openai/gpt-6.2-astra scores anthropic/claude-opus-5-5\nLabelled outputs: 100\nKappa at least: 0.6\nErrors read: per arm\nLabels by: panel\nPanel: gemini-4-neon, gemini-4-neon, gemini-4-neon\nPanel vote: majority\n\n## Interim look";
+    const peopleFirst = PASSING_PREREG.replace("Labelled outputs: 40", "Labelled outputs: 100");
+    expect(check(prereg(peopleFirst.replace("\n## Interim look", panelSecond), id))).toEqual([onlyOne]);
+    expect(check(prereg(peopleFirst.replace("\n## Interim look", panelSecond.replace("\n## Judge check\n", "\n## Judge check ##\n")), id))).toEqual([onlyOne]);
+    expect(check(prereg(peopleFirst.replace("## Judge check", "## Judge check ##"), id))).toEqual([]);
   });
 
   test("ad-hoc or same-family model agreement is still not a label set", () => {

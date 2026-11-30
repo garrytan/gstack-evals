@@ -1,12 +1,13 @@
 // Blind packets for the R131 panel (workbench plan v2, section 2.2). Each item loses its arm id (an id made only of
-// letters, such as none, is an ordinary word and is stripped only when blind_terms lists it), model, vendor and stack names
-// and file paths before any voter sees it; each item is named by a label minted from random bytes, never from an id, sha or path
+// letters, such as none, is an ordinary word and is stripped only when blind_terms lists it, so loadManifest refuses one
+// that blinding would leave), model, vendor and stack names, URLs and file paths before any voter sees it; each item is named by a label minted from random bytes, never from an id, sha or path
 // (the 2026-11-02 rule); and each voter gets its own order, shuffled from a seed drawn from crypto.randomBytes. The seeds,
 // the label map and every output's digest go in the receipt, which no voter sees.
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { bareModel, labOf, PANEL_ROSTER, seatVoters } from "./roster.ts";
+import { CANT_TELL } from "./score.ts";
 
 export class PanelError extends Error {
   constructor(readonly code: "E_PANEL_ITEMS" | "E_PANEL_ROUTE_FALLBACK", message: string) {
@@ -28,7 +29,7 @@ export interface PanelManifest {
   labels: string[];
   /** The models whose outputs the judge scores, written <lab>/<model>, for the Judge line. */
   scores: string[];
-  /** More strings to strip, such as a skill or harness name that would reveal the arm. An arm id made only of letters (none, placebo) is an ordinary word, so it is stripped only when listed here. */
+  /** More strings to strip, such as a skill or harness name that would reveal the arm. An arm id made only of letters (none, placebo) is an ordinary word, so it is stripped only when listed here, and loadManifest refuses one that is not. */
   blind_terms: string[];
   items: PanelItem[];
 }
@@ -50,7 +51,9 @@ export function loadManifest(path: string): { manifest: PanelManifest; sha256: s
   };
   const strings = (v: unknown, name: string, min: number): string[] => (Array.isArray(v) && v.length >= min && v.every((x) => typeof x === "string" && x.trim() !== "") ? (v as string[]) : bad(name + " must be a list of at least " + min + " non-empty strings"));
   const labels = strings(j?.labels, "labels", 2);
-  if (new Set(labels).size !== labels.length) bad("labels repeats a label");
+  const folded = labels.map((l) => l.trim().toLowerCase());
+  if (new Set(folded).size !== labels.length) bad("labels repeats a label, ignoring case and spaces, as a voter's reply is read");
+  if (folded.includes(CANT_TELL)) bad("labels uses " + JSON.stringify(CANT_TELL) + ", which the panel keeps for an item with no majority");
   const scores = strings(j?.scores, "scores", 1);
   for (const s of scores) if (!/^\S+\/\S+$/.test(s)) bad("scored model " + JSON.stringify(s) + " must be written <lab>/<model>");
   const blind_terms = j?.blind_terms === undefined ? [] : strings(j.blind_terms, "blind_terms", 0);
@@ -70,6 +73,9 @@ export function loadManifest(path: string): { manifest: PanelManifest; sha256: s
     if (anchor === null && (typeof it.arm !== "string" || !it.arm)) bad(at + " is not an anchor, so it needs its arm for the per-arm error read");
     return { id: it.id, arm: typeof it.arm === "string" && it.arm ? it.arm : null, text, anchor };
   });
+  for (const [i, it] of items.entries())
+    if (it.arm !== null && blindText(it.arm, [...(/[^A-Za-z]/.test(it.arm) ? [it.arm] : []), ...blind_terms]) !== REDACTED)
+      bad("item " + (i + 1) + "'s arm " + JSON.stringify(it.arm) + " would reach the voters: an arm id made only of letters is an ordinary word, so list it in blind_terms (an id of one character is never stripped)");
   for (const l of labels) if (!items.some((it) => it.anchor === l)) bad("no anchor item carries the label " + JSON.stringify(l) + "; every label needs a known-answer anchor");
   if (!items.some((it) => it.anchor === null)) bad("every item is an anchor, so nothing is labelled");
   return { manifest: { labels, scores, blind_terms, items }, sha256: sha256(raw) };
@@ -95,15 +101,21 @@ export function loadJudgeLabels(path: string, m: PanelManifest): { labels: Recor
 }
 
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-/** Vendor and model family names that would tell a voter which model wrote an output. */
-const FAMILIES = /\b(?:gstack|gbrain|pstack|tstack|superpowers|claude(?:-[\w.-]*\w)?|anthropic|openai|chatgpt|gpt-[\w.-]*\w|codex|gemini(?:-[\w.-]*\w)?|deepmind|opus|sonnet|haiku|grok(?:-[\w.-]*\w)?|kimi(?:-[\w.-]*\w)?|deepseek(?:-[\w.-]*\w)?|qwen[\w.-]*\w|llama[\w.-]*\w|particle-1)\b/gi;
+/**
+ * Vendor and model family names that would tell a voter which model wrote an output, with a version and variant written
+ * after them in prose (GPT 6.2 Sol, Gemini 4 Neon). Sonnet and haiku are ordinary words, so they go only after Claude or
+ * with a version (Sonnet 5.5, sonnet-5-5); meta goes alone or as meta-llama, never in meta-analysis.
+ */
+const FAMILIES = /\b(?:gstack|gbrain|pstack|tstack|superpowers|claude\s+(?:\d[\d.]*\s+)?(?:opus|sonnet|haiku)(?:\s+\d+(?:\.\d+)*)?|claude(?:-[\w.-]*\w)?|anthropic|openai|chatgpt|gpt(?:-[\w.-]*\w|\s+\d+(?:\.\d+)*)(?:\s+(?:sol|astra|luna|terra|pro|mini|nano))?|codex|gemini(?:-[\w.-]*\w)?(?:\s+\d+(?:\.\d+)*)?(?:\s+(?:neon|carbon|argon|hydrogen|flash|pro|ultra|nano))?|deepmind|opus(?:\s+\d+(?:\.\d+)*)?|(?:sonnet|haiku)(?:-\d[\w.-]*|\s+\d+(?:\.\d+)*)|grok(?:-[\w.-]*\w|\s+\d+(?:\.\d+)*)?|x-?ai|kimi(?:-[\w.-]*\w)?|deepseek(?:-[\w.-]*\w)?|qwen(?:[\w.-]*\w)?|llama(?:[\w.-]*\w)?|meta(?:-llama[\w.-]*\w)?(?![\w-])|muse-(?:spark|glimmer)[\w.-]*|(?:mistral|mixtral|codestral|devstral|magistral)(?:-[\w.-]*\w)?|particle(?:-[\w.-]*\w)?)\b/gi;
+/** A URL, with or without its scheme. */
+const URLS = /\b(?:(?:https?|ftp|wss?):\/\/|www\.)[^\s<>"'`)\]]+/gi;
 /** A path that starts a token: absolute, home or dot-relative, or a relative path ending in a file extension. */
 const PATHS = [/(?<=^|[\s"'`(\[=:,])(?:~|\.{1,2})?\/[\w.@+-]+(?:\/[\w.@+-]*)*/g, /\b(?:[\w.@+-]+\/)+[\w@+-]+\.[A-Za-z0-9]{1,8}\b/g];
 export const REDACTED = "[redacted]";
 
-/** The text a voter sees: every given term (arm ids, model ids and their bare forms) as a whole word, every model family name and every file path replaced by [redacted]. */
+/** The text a voter sees: every URL, every given term (arm ids, model ids and their bare forms) as a whole word, every model family name and every file path replaced by [redacted]. */
 export function blindText(text: string, terms: string[]): string {
-  let out = text;
+  let out = text.replace(URLS, REDACTED);
   const words = [...new Set(terms.flatMap((t) => [t, t.split("/").pop() ?? t]).filter((t) => t.trim().length > 1))].sort((a, b) => b.length - a.length);
   for (const w of words) out = out.replace(new RegExp("(?<![\\w-])" + escape(w) + "(?![\\w-])", "gi"), REDACTED);
   out = out.replace(FAMILIES, REDACTED);

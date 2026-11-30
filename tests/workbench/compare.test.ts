@@ -6,9 +6,9 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { recordApproval } from "../../src/runner/ledger/ledger.ts";
+import { ledgerStatus, recordApproval } from "../../src/runner/ledger/ledger.ts";
 import { compareCli } from "../../src/runner/compare.ts";
-import { RunnerCapStop, type ArmRequest, type ArmRunner, type ArmSession } from "../../src/workbench/arms.ts";
+import { l1Runner, RunnerCapStop, type ArmRequest, type ArmRunner, type ArmSession } from "../../src/workbench/arms.ts";
 import { appendLog, readLog } from "../../src/workbench/log.ts";
 import type { LoopConfig } from "../../src/workbench/loop.ts";
 import { closeLoop, graduate, loopPaths, openLoop, runTry, showLog, type LoopDeps } from "../../src/workbench/ops.ts";
@@ -52,6 +52,8 @@ interface Fake {
   missingFile?: boolean;
   /** Every none session in the grid is contaminated, so the arm has no score. */
   contaminateNone?: boolean;
+  /** Only this model's none sessions in the grid are contaminated. */
+  contaminateNoneModel?: string;
 }
 
 function fakeRunner(fake: Fake): ArmRunner {
@@ -76,7 +78,7 @@ function fakeRunner(fake: Fake): ArmRunner {
         writeFileSync(transcript, a.role === "none" ? "plain run" : "opened the skill; PROCEDURE ran");
         const value = a.sha === GOOD ? (i < 11 ? 1 : 0) : a.sha === BAD ? 0 : bit(a.role + task + trial);
         const timedOut = stage === "grid" && a.role === "candidate" && fake.timeoutCandidate?.model === m.id && i < fake.timeoutCandidate.tasks;
-        const tainted = stage === "grid" && a.role === "none" && fake.contaminateNone === true;
+        const tainted = stage === "grid" && a.role === "none" && (fake.contaminateNone === true || fake.contaminateNoneModel === m.id);
         const failure = stage === "smoke" && (fake.failSmoke || fake.failSmokeHost === m.host) ? "upstream" : timedOut ? "timeout" : tainted ? "contaminated" : null;
         sessions.push({ model: m.id, arm: a.role, task, trial, value: timedOut || tainted ? null : value, failure, opened: a.role !== "none" && !(a.sha === HIDDEN && (stage === "grid" || fake.hideInSmoke)), procedure: null, transcript, files: [transcript] });
       }
@@ -527,6 +529,51 @@ describe("hardening before try 0 (GST-4282)", () => {
     expect(await runTry(s.loop, { skill_sha: GOOD, plan: PLAN }, s.deps)).toBe(2);
     expect(s.err.at(-1)).toMatch(/^E_TRY_INCOMPLETE .*do not match the dev slice one to one \(1 cell/);
     expect(s.rows().at(-1)).toMatchObject({ kind: "incomplete", stage: "grade" });
+  });
+});
+
+
+
+describe("final hardening before try 0 (GST-4300)", () => {
+  test("a joint keep where one model has no scored no-gstack session is inconclusive, never a keep, and a contaminated no-gstack arm is rerun, never cached", async () => {
+    const models: LoopConfig["models"] = [{ id: "claude-opus-5-5", host: "claude" }, { id: "claude-fable-5-2", host: "claude" }];
+    const config = { models, session_allowance_usd: 1, smoke_session_usd: 0.5, decision: { min_effect: 0.3, sd_conservative: 0.3, keep: "joint" as const } };
+    const s = await afterTryZero({ config, fake: { calls: [], contaminateNoneModel: "claude-fable-5-2" } });
+    expect(await runTry(s.loop, { skill_sha: GOOD, plan: PLAN }, s.deps)).toBe(0);
+    const row = s.rows().at(-1)!;
+    expect((row.joint as { none_mean: number | null }).none_mean).not.toBeNull();
+    expect(s.fake.calls.at(-1)).toMatchObject({ stage: "grid", arms: ["candidate", "none"] });
+    expect(row.models).toMatchObject([{ model: "claude-opus-5-5", none_reused: false }, { model: "claude-fable-5-2", none_reused: false }]);
+    expect(row).toMatchObject({ kind: "result", outcome: "inconclusive", best_after: BASE, joint: { outcome: "inconclusive" } });
+  });
+
+  test("an L1 step whose launch.sh left a VM block open keeps its lease open at the whole reservation instead of settling it", async () => {
+    for (const cap of [false, true]) {
+      const l1 = { kind: "l1" as const, task_set: "x", timeout_s: 3600, evals_sha: hex(2), prepare_argv: ["bun", "prepare.ts"], table_config: "l1/table.json", arm_map: { candidate: "a", best: "b", none: "none" }, vm_usd_per_hour: 0.5, vm_reserve_hours: 2 };
+      const s = await opened({ config: { runner: l1, exposure: { kind: "harness", min_rate: 0.5 } } });
+      mkdirSync(join(s.dir, "l1"), { recursive: true });
+      writeFileSync(join(s.dir, "l1", "table.json"), JSON.stringify({ jobs: [{ dir: "{run}/pulled/jobs" }], sessions: ["{run}/pulled/out/proxy-sessions.jsonl"] }));
+      let launches = 0;
+      s.deps.runner = (c) => l1Runner(c as never, { root: s.dir, checkout: () => ({ head: hex(2), dirty: false }), exec: async (argv, o) => {
+        if (!argv.some((a) => a.endsWith("launch.sh"))) return 0;
+        launches++;
+        writeFileSync(o.log, "vm: lw-try0\n");
+        writeFileSync(o.env.LEDGER!, readFileSync(o.env.LEDGER!, "utf8") + JSON.stringify({ kind: "reserve", id: "review-r1-vm", usd_micros: 1_000_000 }) + "\n");
+        if (cap) {
+          mkdirSync(join(argv.at(-3)!, "pulled", "out"), { recursive: true });
+          writeFileSync(join(argv.at(-3)!, "pulled", "out", "proxy-status-end.json"), JSON.stringify({ cap_stop: "ledger refused" }));
+        }
+        return 7;
+      } });
+      expect(await runTry(s.loop, { skill_sha: BASE, plan: "how noisy is one try|sets the noise floor|keep if delta > noise" }, s.deps)).toBe(cap ? 10 : 2);
+      expect(launches).toBe(1);
+      expect(s.err.at(-1)).toMatch(cap ? /^CAP_STOP .*VM lw-try0 may still be up.*stays open and is not settled/ : /^E_TRY_INCOMPLETE .*VM lw-try0 may still be up.*stays open and is not settled/);
+      const row = s.rows().at(-1)!;
+      const lease = (row.leases as { lease_id: string; reserved_micros: number; spent_micros: number | null; unknown_micros: number | null; held?: boolean }[])[0]!;
+      expect(row).toMatchObject({ kind: "incomplete", stage: "smoke-claude", paid_micros: lease.reserved_micros });
+      expect(lease).toMatchObject({ spent_micros: null, unknown_micros: lease.reserved_micros, held: true });
+      expect(ledgerStatus(s.record, s.config.ledger.item)[0]!.open_lease?.lease_id).toBe(lease.lease_id);
+    }
   });
 });
 

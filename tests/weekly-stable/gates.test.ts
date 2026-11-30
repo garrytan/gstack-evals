@@ -1,10 +1,10 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
 import { afterAll, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { capStopReason, main, paidGate, meterReading, partCapStops, publishArgs, recordLook, reportGate, reportRows, tableGate, type GhRun, type WeekFile } from "../../lanes/weekly-stable/cli.ts";
+import { capStopReason, main, paidGate, meterReading, partCapStops, publishArgs, recordLook, reportGate, reportRows, tableGate, withWeek, type GhRun, type WeekFile } from "../../lanes/weekly-stable/cli.ts";
 import type { WeeklyRow } from "../../lanes/weekly-stable/read.ts";
 import { taskLists } from "../../lanes/weekly-stable/plan.ts";
 
@@ -184,3 +184,115 @@ describe("publish", () => {
     expect("args" in a && a.args.includes("--latest=false")).toBe(true);
   });
 });
+
+describe("a STOP at the look publishes from its frozen rows alone", () => {
+  const stoppedWeek = () => {
+    const dir = mkdtempSync(join(tmpdir(), "weekly-stop-live-")), out = join(dir, "out");
+    roots.push(dir);
+    mkdirSync(join(dir, "gstack-clone", "bin"), { recursive: true });
+    writeFileSync(join(dir, "gstack-clone", "bin", "gstack-eval-plan"), "process.exit(0);\n");
+    const body = taskLists().run.slice(0, 65).flatMap((t) => [...Array.from({ length: 3 }, () => ({ ...row(t, "candidate"), pass: false })), ...Array.from({ length: 3 }, () => row(t, "stable")), row(t, "none")]).map((r) => JSON.stringify(r)).join("\n") + "\n";
+    writeFileSync(join(dir, "look-rows.jsonl"), body);
+    writeFileSync(join(dir, "week.json"), JSON.stringify(week({ look: { stop: "HOLD", at: "2026-11-28T08:00:00Z", rows: "look-rows.jsonl", rows_sha256: createHash("sha256").update(body).digest("hex") } })));
+    return { dir, out };
+  };
+  test.each([
+    { name: "a live table that is missing", live: null },
+    { name: "a live table holding one trial twice", live: [{ trial: "dup", task: "x" }, { trial: "dup", task: "x" }] },
+    { name: "a live table that is not JSON", live: "{\"cut off" },
+  ])("an Opus HOLD publishes past $name", async ({ live }) => {
+    const { dir, out } = stoppedWeek(), table = join(dir, "table.jsonl");
+    if (live !== null) writeFileSync(table, typeof live === "string" ? live + "\n" : live.map((r) => JSON.stringify(r)).join("\n") + "\n");
+    expect(await main(["report", table, dir, "--out", out, "--stopped", "HOLD"])).toBe(0);
+    expect(JSON.parse(readFileSync(join(out, "weekly.json"), "utf8")).verdict).toBe("HOLD");
+    expect(readFileSync(join(out, "report.txt"), "utf8")).toContain("rows: the look's frozen look-rows.jsonl, not " + table);
+  });
+  test("a report with no STOP still reads the live table and refuses a broken one", async () => {
+    const { dir, out } = stoppedWeek();
+    writeFileSync(join(dir, "week.json"), JSON.stringify(week()));
+    expect(await main(["report", join(dir, "missing.jsonl"), dir, "--out", out])).not.toBe(0);
+  });
+});
+
+describe("week.json is written whole", () => {
+  test("each write puts a new file in place by rename, so the old one is never cut short", () => {
+    const work = mkdtempSync(join(tmpdir(), "weekly-atomic-")), f = join(work, "week.json");
+    roots.push(work);
+    writeFileSync(f, JSON.stringify(week()));
+    const before = statSync(f).ino;
+    withWeek(work, (w) => { w.dropped = ["a"]; });
+    expect(statSync(f).ino).not.toBe(before);
+    expect(JSON.parse(readFileSync(f, "utf8")).dropped).toEqual(["a"]);
+    expect(readdirSync(work)).toEqual(["week.json"]);
+  });
+  test("a write that fails leaves the old week.json byte for byte", () => {
+    const work = mkdtempSync(join(tmpdir(), "weekly-atomic-")), f = join(work, "week.json");
+    roots.push(work);
+    writeFileSync(f, JSON.stringify(week()));
+    const bytes = readFileSync(f, "utf8");
+    mkdirSync(f + "." + process.pid + ".tmp");
+    expect(() => withWeek(work, (w) => { w.dropped = ["b"]; })).toThrow();
+    expect(readFileSync(f, "utf8")).toBe(bytes);
+    expect(readdirSync(work).sort()).toEqual(["week.json", "week.json." + process.pid + ".tmp"]);
+  });
+});
+
+describe("the contamination gates read the search's outcome", () => {
+  test("every model's paid commands and table need the search to have read the gstack trees of every model the week runs", () => {
+    const solWeek = (searched?: string[]) => week({ models: ["opus", "sol"], contamination_searched: searched, sol: { smoke: { rig: [], flag: null, detail: [] }, arms: { pass: true, tars: TARS }, look: null } });
+    expect(paidGate(solWeek(), "launch", "p2", "s390-2", "opus")).toEqual(["the contamination search never read cx-candidate and cx-stable; run weekly contamination --model sol"]);
+    expect(paidGate(solWeek(), "launch", "s2", "sol-s390-2", "sol")).toEqual(["the contamination search never read cx-candidate and cx-stable; run weekly contamination --model sol"]);
+    expect(paidGate({ ...solWeek(), models: ["opus"] }, "launch", "p2", "s390-2", "opus")).toEqual([]);
+    expect(paidGate(solWeek(["candidate", "stable", "cx-candidate"]), "launch", "s2", "sol-s390-2", "sol")).toEqual(["the contamination search never read cx-stable; run weekly contamination --model sol"]);
+    expect(paidGate(solWeek(["candidate", "stable", "cx-candidate", "cx-stable"]), "launch", "s2", "sol-s390-2", "sol")).toEqual([]);
+    expect(paidGate(solWeek(["cx-candidate", "cx-stable"]), "launch", "p2", "s390-2", "opus")).toEqual(["the contamination search never read candidate and stable; run weekly contamination"]);
+    expect(paidGate(solWeek(["candidate", "stable"]), "launch", "p2", "s390-2", "opus")).toEqual(["the contamination search never read cx-candidate and cx-stable; run weekly contamination --model sol"]);
+    expect(paidGate({ ...solWeek(["candidate", "stable"]), setup_failed: ["cx-stable"] }, "launch", "s2", "sol-s390-2", "sol")).toEqual(["the contamination search never read cx-candidate; run weekly contamination --model sol"]);
+    expect(paidGate({ ...solWeek(["candidate", "stable"]), setup_failed: ["cx-candidate", "cx-stable"] }, "launch", "p2", "s390-2", "opus")).toEqual([]);
+    const sol = { wing: "sol", label: "cx-candidate", arm: "candidate", outcome: "graded", tar_sha256: TARS.candidate } as WeeklyRow;
+    expect(tableGate(solWeek(["candidate", "stable"]), [sol])).toEqual(["the contamination search never read cx-candidate and cx-stable; run weekly contamination --model sol"]);
+  });
+  test("a search that dropped more than 13 tasks makes the week INCOMPLETE, so nothing paid runs", () => {
+    const run = taskLists().run;
+    expect(paidGate(week({ dropped: run.slice(0, 13) }), "launch", "p2", "s390-2")).toEqual([]);
+    expect(paidGate(week({ dropped: run.slice(0, 14) }), "prepare", "p1")).toEqual(["the contamination search dropped 14 tasks, more than 13, so the week is INCOMPLETE and runs nothing paid"]);
+  });
+  test("each search clears its trees' old hits, and a search for a model the week does not run leaves week.json alone", async () => {
+    const work = mkdtempSync(join(tmpdir(), "weekly-contam-")), arms = join(work, "arms"), run = taskLists().run, f = join(work, "week.json"), was = process.env.WEEKLY_ARMS_DIR;
+    roots.push(work);
+    for (const l of ["candidate", "stable", "cx-candidate", "cx-stable"]) mkdirSync(join(arms, "trees", l), { recursive: true });
+    writeFileSync(join(arms, "trees", "candidate", "notes.txt"), "see " + run[1] + "\n");
+    writeFileSync(join(arms, "trees", "cx-candidate", "notes.txt"), "see " + run[2] + "\n");
+    writeFileSync(f, JSON.stringify(week({ contamination: null })));
+    process.env.WEEKLY_ARMS_DIR = arms;
+    try {
+      expect(await main(["contamination", work])).toBe(0);
+      let w = JSON.parse(readFileSync(f, "utf8"));
+      expect([w.dropped, Object.keys(w.contamination), w.contamination_searched]).toEqual([[run[1]], [run[1]], ["candidate", "stable"]]);
+      const opusOnly = readFileSync(f, "utf8");
+      expect(await main(["contamination", work, "--model", "sol"])).toBe(0);
+      expect(readFileSync(f, "utf8")).toBe(opusOnly);
+      rmSync(join(arms, "trees", "candidate", "notes.txt"));
+      expect(await main(["contamination", work])).toBe(0);
+      w = JSON.parse(readFileSync(f, "utf8"));
+      expect([w.dropped, w.contamination]).toEqual([[], {}]);
+      writeFileSync(join(arms, "trees", "candidate", "notes.txt"), "see " + run[1] + "\n");
+      writeFileSync(f, JSON.stringify(week({ contamination: null, models: ["opus", "sol"] })));
+      expect(await main(["contamination", work, "--model", "opus"])).toBe(0);
+      expect(await main(["contamination", work, "--model", "sol"])).toBe(0);
+      w = JSON.parse(readFileSync(f, "utf8"));
+      expect([w.dropped, w.contamination_searched]).toEqual([[run[1], run[2]], ["candidate", "stable", "cx-candidate", "cx-stable"]]);
+      writeFileSync(f, JSON.stringify(week({ contamination: null, models: ["opus", "sol"] })));
+      expect(await main(["contamination", work, "--model", "sol"])).toBe(0);
+      w = JSON.parse(readFileSync(f, "utf8"));
+      expect([w.dropped, w.contamination_searched]).toEqual([[run[2]], ["cx-candidate", "cx-stable"]]);
+      expect(paidGate(w, "launch", "p2", "s390-2", "opus")).toEqual(["the contamination search never read candidate and stable; run weekly contamination"]);
+      expect(await main(["contamination", work, "--model", "opus"])).toBe(0);
+      rmSync(join(arms, "trees", "cx-candidate", "notes.txt"));
+      expect(await main(["contamination", work, "--model", "sol"])).toBe(0);
+      w = JSON.parse(readFileSync(f, "utf8"));
+      expect([w.dropped, Object.keys(w.contamination)]).toEqual([[run[1]], [run[1]]]);
+    } finally { if (was === undefined) delete process.env.WEEKLY_ARMS_DIR; else process.env.WEEKLY_ARMS_DIR = was; }
+  });
+});
+

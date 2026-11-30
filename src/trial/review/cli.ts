@@ -531,28 +531,54 @@ async function reviewUnits(argv: string[], io: Io, env: Env): Promise<number> {
   const call = { host, arms: resolved, tasks, out: { path: out, rule: "--out" }, ledger: ledgerPath(one("--ledger") ?? undefined, env), record: recordPath(one("--record") ?? undefined, env), item, runId, models, policy: policy as LoadedPolicy };
   const codexConfig = codexArms ? Object.fromEntries(Object.entries(codexArms.arms).filter(([, a]) => Object.keys(a.gstack_config).length).map(([name, a]) => [name, a.gstack_config])) : {};
   const gstackConfig = { ...(ceo && specs.some((a) => a.name === ENFORCED_ARM) ? { [ENFORCED_ARM]: GATE_CONFIG } : {}), ...codexConfig };
-  const rig = dockerRig(call, { env: upstream !== null ? { ...env, ANTHROPIC_API_KEY: "stub-not-a-key", OPENAI_API_KEY: "stub-not-a-key", OPENROUTER_API_KEY: "stub-not-a-key" } : env, skill: null, skills, nonce: randomBytes(6).toString("hex"), cap, ...(held ? { lease: held.lease_id } : {}), ...(lens || host === "codex" ? { voice: false } : {}), ...(Object.keys(gstackConfig).length ? { gstackConfig } : {}), ...(upstream !== null ? { upstream } : {}), ...(host === "codex" ? { requestFields: ["reasoning"] } : {}) });
-  const stoppable = held ? stoppableRig(rig) : null;
-  const used = stoppable?.rig ?? rig;
-  let terminating = false;
-  const onTerm = () => {
-    if (terminating) return;
-    terminating = true;
-    void stoppable!.terminate().finally(() => process.exit(143));
-  };
-  if (stoppable) process.on("SIGTERM", onTerm);
+  const build = () => dockerRig(call, { env: upstream !== null ? { ...env, ANTHROPIC_API_KEY: "stub-not-a-key", OPENAI_API_KEY: "stub-not-a-key", OPENROUTER_API_KEY: "stub-not-a-key" } : env, skill: null, skills, nonce: randomBytes(6).toString("hex"), cap, ...(held ? { lease: held.lease_id } : {}), ...(lens || host === "codex" ? { voice: false } : {}), ...(Object.keys(gstackConfig).length ? { gstackConfig } : {}), ...(upstream !== null ? { upstream } : {}), ...(host === "codex" ? { requestFields: ["reasoning"] } : {}) });
+  const guarded = held ? await guardedRig(build) : null;
+  if (guarded?.terminated) {
+    await guarded.terminated;
+    return 143;
+  }
+  const used = guarded?.rig ?? build();
   let run: Awaited<ReturnType<typeof runReviewUnits>>;
   try {
-    run = await runReviewUnits({ host, ...(codexArms ? { codex: codexArms } : {}), suite: { id: suite.id, sha256: loaded.sha256, sealed: suite.sealed, sealedCatalogs, ...(bound ?? {}) }, units: prepared, arms, models, passes, parallel, timeoutS, cap, allowanceMicros: allowance, runId, out, date, policy: policy as LoadedPolicy, keyBase: { image_digest: rig.imageDigest, recipe: recipeHash(recipeInputs()), host_version: null, adapter_sha256: adapterSha256(host), isolation: "docker" }, journal: rig.recovery?.journal ?? null, reuse: resume ? readReviewJournal(out) : new Map(), repair: flags.has("--repair"), ...(severityMap ? { severityMap } : {}), ...(lens ? { plan: { lens: ceo ? CEO_LENS : lens } } : {}), ...(armModels.size ? { armModels: Object.fromEntries(armModels) } : {}), maxTurns, backgroundWaitS, ...(sessionKind ? { sessionKind: "unattended" as const } : {}), ...(readerMap && "map" in readerMap ? { readers: { map: readerMap.map, sha256: readerMap.sha256 } } : {}), ...(capStops ? { capStops: true } : {}), env }, used, (line) => io.err(line));
+    run = await runReviewUnits({ host, ...(codexArms ? { codex: codexArms } : {}), suite: { id: suite.id, sha256: loaded.sha256, sealed: suite.sealed, sealedCatalogs, ...(bound ?? {}) }, units: prepared, arms, models, passes, parallel, timeoutS, cap, allowanceMicros: allowance, runId, out, date, policy: policy as LoadedPolicy, keyBase: { image_digest: used.imageDigest, recipe: recipeHash(recipeInputs()), host_version: null, adapter_sha256: adapterSha256(host), isolation: "docker" }, journal: used.recovery?.journal ?? null, reuse: resume ? readReviewJournal(out) : new Map(), repair: flags.has("--repair"), ...(severityMap ? { severityMap } : {}), ...(lens ? { plan: { lens: ceo ? CEO_LENS : lens } } : {}), ...(armModels.size ? { armModels: Object.fromEntries(armModels) } : {}), maxTurns, backgroundWaitS, ...(sessionKind ? { sessionKind: "unattended" as const } : {}), ...(readerMap && "map" in readerMap ? { readers: { map: readerMap.map, sha256: readerMap.sha256 } } : {}), ...(capStops ? { capStops: true } : {}), env }, used, (line) => io.err(line));
   } finally {
     const closed = await used.close();
-    if (stoppable) process.off("SIGTERM", onTerm);
+    guarded?.release();
     io.out("lease " + closed.lease_id + " settled: " + usd(closed.committed) + " committed, " + closed.unknown + " unknown calls");
   }
   for (const s of run.stale) io.err(s.code + " " + s.message + "\n  fix: " + s.fix);
   for (const [id, counts] of Object.entries(run.outcomes)) io.out(id + ": " + Object.entries(counts).map(([k, v]) => k + " " + v).join(", "));
   io.out("spent " + usd(run.spent) + "; arms under " + join(out, "arms"));
   return reviewUnitsExit(run, held !== null);
+}
+
+/**
+ * Builds a --lease run's rig with its SIGTERM handler already in place, so a SIGTERM compare sends while the rig is being
+ * set up (the proxy container and its network) is held until setup returns and then stops the rig and exits 143, instead
+ * of ending the process with them left running. Setup is synchronous, so the runtime hands a signal that arrived during it
+ * to the handler only on a later turn of the event loop: guardedRig yields one turn before it returns, and terminated is
+ * the stopping rig's close when a signal came by then, so the caller starts no run. A setup that throws removes the
+ * handler, its own undo having run. release() removes it once the run has closed its rig.
+ */
+export async function guardedRig(build: () => HostRig, exit: (code: number) => void = (code) => process.exit(code)): Promise<{ rig: HostRig; release: () => void; terminated: Promise<void> | null }> {
+  let stoppable: ReturnType<typeof stoppableRig> | null = null;
+  let signalled = false;
+  let terminated: Promise<void> | null = null;
+  const terminate = () => (terminated ??= stoppable!.terminate().then(() => undefined).finally(() => exit(143)));
+  const onTerm = () => {
+    signalled = true;
+    if (stoppable) void terminate();
+  };
+  process.on("SIGTERM", onTerm);
+  try {
+    stoppable = stoppableRig(build());
+  } catch (e) {
+    process.off("SIGTERM", onTerm);
+    throw e;
+  }
+  if (signalled) void terminate();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  return { rig: stoppable.rig, release: () => process.off("SIGTERM", onTerm), terminated };
 }
 
 /**

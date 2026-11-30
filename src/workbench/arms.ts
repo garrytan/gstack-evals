@@ -59,7 +59,20 @@ export interface ArmRequest {
 /** A harness's own cap stop: compare records it as CAP_STOP and exits 10, and it is never retried to change a verdict. */
 export class RunnerCapStop extends Error {}
 
-export type Exec = (argv: string[], o: { cwd: string; env: Record<string, string | undefined>; log: string; deadline_ms?: number }) => Promise<number>;
+/**
+ * A run that may have left a paid resource up: launch.sh ended with a VM block still open on its L1 ledger, and it settles
+ * a block only once its VM is down. compare leaves the run's lease open at its whole reservation instead of settling it.
+ */
+export class UnsettledRun extends Error {
+  constructor(
+    message: string,
+    readonly capStop: boolean,
+  ) {
+    super(message);
+  }
+}
+
+export type Exec = (argv: string[], o: { cwd: string; env: Record<string, string | undefined>; log: string; deadline_ms?: number; grace_ms?: number }) => Promise<number>;
 
 export interface ArmRunner {
   kind: string;
@@ -80,6 +93,8 @@ const sha = (text: string | Buffer) => createHash("sha256").update(text).digest(
 
 /** The exit code execLogged gives a command it stopped at the try's deadline. */
 export const DEADLINE_EXIT = 124;
+/** The exit code execLogged gives a command it passed a signal on to, whatever the command itself exited. */
+export const SIGNAL_EXIT = 143;
 /** How long execLogged waits for a command's output pipes to close after it exits; a background child can hold them. */
 const DRAIN_MS = 5000;
 const FORWARDED = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
@@ -90,7 +105,8 @@ const FORWARDED = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
  * command SIGTERM, so its own trap stops its children and tears down what it started (launch.sh keeps reserving VM
  * blocks until then), and resolves DEADLINE_EXIT. Once a stopped command exits, whatever it left in its process group is
  * killed; a command still running after the grace is killed with its group, and the log says so. A SIGINT, SIGTERM or
- * SIGHUP compare receives while the command runs reaches it as SIGTERM, so it stops and cleans up rather than spending on.
+ * SIGHUP compare receives while the command runs reaches it as SIGTERM, so it stops and cleans up rather than spending on;
+ * the signal is latched, so the command resolves SIGNAL_EXIT even when it exits 0, and it gets the same grace.
  */
 export const execLogged: Exec = (argv, o) =>
   new Promise((resolve) => {
@@ -98,6 +114,7 @@ export const execLogged: Exec = (argv, o) =>
     const out = Bun.file(o.log).writer();
     const child = spawn(argv[0]!, argv.slice(1), { cwd: o.cwd, env: o.env as NodeJS.ProcessEnv, stdio: ["ignore", "pipe", "pipe"], detached: true });
     let stopped = false;
+    let signalled = false;
     let settled = false;
     let drain: ReturnType<typeof setTimeout> | undefined;
     let kill: ReturnType<typeof setTimeout> | undefined;
@@ -106,16 +123,23 @@ export const execLogged: Exec = (argv, o) =>
         process.kill(-child.pid!, "SIGKILL");
       } catch {}
     };
-    const forward = () => child.kill("SIGTERM");
+    const grace = o.grace_ms ?? DEADLINE_GRACE_MS;
+    const stop = (why: string) => {
+      out.write("compare: " + why + "; sending SIGTERM\n");
+      child.kill("SIGTERM");
+      kill ??= setTimeout(() => {
+        out.write("compare: the command was still running " + grace / 60000 + " min after SIGTERM; killing its process group, so anything it started outside that group (a VM, a container) may still be up\n");
+        killGroup();
+      }, grace);
+    };
+    const forward = () => {
+      signalled = true;
+      stop("compare got a signal, so this step counts as stopped whatever the command exits");
+    };
     for (const sig of FORWARDED) process.on(sig, forward);
     const timer = o.deadline_ms === undefined ? undefined : setTimeout(() => {
       stopped = true;
-      out.write("compare: the try's deadline passed; sending SIGTERM\n");
-      child.kill("SIGTERM");
-      kill = setTimeout(() => {
-        out.write("compare: the command was still running " + DEADLINE_GRACE_MS / 60000 + " min after SIGTERM; killing its process group, so anything it started outside that group (a VM, a container) may still be up\n");
-        killGroup();
-      }, DEADLINE_GRACE_MS);
+      stop("the try's deadline passed");
     }, Math.max(0, o.deadline_ms - Date.now()));
     const done = (code: number) => {
       if (settled) return;
@@ -123,7 +147,7 @@ export const execLogged: Exec = (argv, o) =>
       for (const sig of FORWARDED) process.off(sig, forward);
       for (const t of [timer, kill, drain]) clearTimeout(t);
       void out.end();
-      resolve(stopped ? DEADLINE_EXIT : code);
+      resolve(signalled ? SIGNAL_EXIT : stopped ? DEADLINE_EXIT : code);
     };
     child.stdout.on("data", (b: Buffer) => settled || out.write(b));
     child.stderr.on("data", (b: Buffer) => settled || out.write(b));
@@ -133,13 +157,45 @@ export const execLogged: Exec = (argv, o) =>
     });
     child.on("exit", (code) => {
       clearTimeout(kill);
-      if (stopped) killGroup();
+      if (stopped || signalled) killGroup();
       drain = setTimeout(() => done(code ?? 1), DRAIN_MS);
     });
     child.on("close", (code) => done(code ?? 1));
   });
 
 const armRef = (c: LoopConfig, sha40: string) => c.skill.repo + "@" + sha40;
+
+/** The VM blocks launch.sh reserved on an L1 ledger file (<prefix>vm, <prefix>vm-<n>) that no settle row closes. */
+function openVmBlocks(ledger: string, prefix: string): string[] {
+  if (!existsSync(ledger)) return [];
+  const rows = readFileSync(ledger, "utf8").split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l) as { kind?: string; id?: string });
+  const settled = new Set(rows.filter((r) => r.kind === "settle").map((r) => r.id));
+  const vm = (id: unknown): id is string => typeof id === "string" && id.startsWith(prefix) && /^vm(-\d+)?$/.test(id.slice(prefix.length));
+  return [...new Set(rows.flatMap((r) => (r.kind === "reserve" && vm(r.id) && !settled.has(r.id) ? [r.id] : [])))];
+}
+
+/**
+ * Why launch.sh's batch ended at a cap, or null: exit 9 (the ledger refused the first VM block), a refused later block
+ * (vm-cap-stop), or the proxy's cap stop in the pulled cap-stop.json or proxy-status-end.json, whatever launch.sh exited.
+ * A proxy file that does not parse cannot rule a cap stop out, so it counts as one.
+ */
+function launchCapStop(run: string, code: number): string | null {
+  if (code === 9) return "exit 9: the ledger refused the VM reserve";
+  const vmStop = join(run, "vm-cap-stop");
+  if (existsSync(vmStop) && readFileSync(vmStop, "utf8").startsWith("the ledger refused")) return readFileSync(vmStop, "utf8").trim();
+  for (const f of ["cap-stop.json", "proxy-status-end.json"]) {
+    const path = join(run, "pulled", "out", f);
+    if (!existsSync(path)) continue;
+    let status: { cap_stop?: unknown } | null;
+    try {
+      status = JSON.parse(readFileSync(path, "utf8"));
+    } catch {
+      return path + " is unreadable, so a proxy cap stop cannot be ruled out";
+    }
+    if (status?.cap_stop) return "the proxy recorded a cap stop in " + path + ": " + String(status.cap_stop);
+  }
+  return null;
+}
 
 /** A file's sha256, so a cache key moves when the file's content does; a missing file keys as missing. */
 const fileSha = (path: string) => (existsSync(path) ? sha(readFileSync(path)) : "missing:" + path);
@@ -341,10 +397,16 @@ export function l1Runner(c: LoopConfig & { runner: L1RunnerConfig }, o: { root: 
       const env = { ...(o.env ?? process.env), LEDGER: ledger, ITEM: c.ledger.item, WORKBENCH_REQUEST: request, VM_USD_PER_HOUR: String(r.vm_usd_per_hour), VM_RESERVE_HOURS: String(r.vm_reserve_hours), VM_EXTEND_LEAD_SEC: String(L1_VM_LEAD_S) };
       for (const [i, argv] of steps(req).entries()) {
         const code = await exec(argv, { cwd: o.root, env, log: join(req.dir, "l1-step-" + (i + 1) + ".log"), ...(req.deadline_ms !== undefined ? { deadline_ms: req.deadline_ms } : {}) });
-        const vmStop = join(req.dir, "run", "vm-cap-stop");
-        if (i === 1 && (code === 9 || (existsSync(vmStop) && readFileSync(vmStop, "utf8").startsWith("the ledger refused")))) throw new RunnerCapStop("launch.sh stopped at the lease's cap (" + (code === 9 ? "exit 9: the ledger refused the VM reserve" : readFileSync(join(req.dir, "run", "vm-cap-stop"), "utf8").trim()) + "); see " + join(req.dir, "l1-step-2.log"));
-        const proxyStop = join(req.dir, "run", "pulled", "out", "cap-stop.json");
-        if (i === 1 && code !== 0 && existsSync(proxyStop)) throw new RunnerCapStop("the proxy stopped the batch at the lease's cap (" + proxyStop + "); see " + join(req.dir, "l1-step-2.log"));
+        if (i === 1) {
+          const log = join(req.dir, "l1-step-2.log");
+          const capStop = launchCapStop(join(req.dir, "run"), code);
+          const vms = openVmBlocks(ledger, c.loop_id + "-");
+          if (vms.length) {
+            const name = existsSync(log) ? /^vm: (\S+)$/m.exec(readFileSync(log, "utf8"))?.[1] : undefined;
+            throw new UnsettledRun("launch.sh exited " + code + " with VM block(s) " + vms.join(", ") + " still open on " + ledger + ", and it settles a block only once its VM is down, so VM " + (name ?? "(its name is not in the log)") + " may still be up and billing" + (capStop ? "; the batch also stopped at a cap (" + capStop + ")" : "") + "; the VM may hold the only copy of the trial outputs and the proxy's session journal, so first pull them and reconcile the sessions with the commands launch.sh printed in " + log + ", then take the VM down (ubi-runner.sh down " + (name ?? "<vm>") + "), settle each open VM block in that ledger at the VM's hours, and close the lease", capStop !== null);
+          }
+          if (capStop) throw new RunnerCapStop("launch.sh stopped at the lease's cap (" + capStop + "); see " + log);
+        }
         if (code !== 0) throw new Error("L1 step " + (i + 1) + " (" + argv.slice(0, 2).join(" ") + ") exited " + code + "; see " + join(req.dir, "l1-step-" + (i + 1) + ".log"));
       }
       const roleOf = new Map(Object.entries(r.arm_map).map(([role, arm]) => [arm, role as ArmRole]));

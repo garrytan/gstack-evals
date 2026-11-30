@@ -28,6 +28,15 @@ describe("roster", () => {
     expect(seatVoters("x-ai/grok-4.7")).toHaveLength(4);
     expect(() => seatVoters("gpt-6.2-astra")).toThrow("<lab>/<model>");
   });
+
+  test("a judge is a member by its exact id or a dated or tagged id of it; any other id sharing a member's prefix is refused, never guessed", () => {
+    expect(() => seatVoters("openai/gpt-6.2-astra-mini")).toThrow("starts with panel member openai/gpt-6.2-astra's");
+    expect(() => seatVoters("google/gemini-4-neon-lite")).toThrow("name the judge by its exact model id");
+    for (const id of ["google/gemini-4-neon-001", "google/gemini-4-neon-preview-06-05", "google/gemini-4-neon-exp-1120"]) expect(seatVoters(id)).not.toContain("google/gemini-4-neon");
+    expect(seatVoters("anthropic/claude-opus-5-5-2026-11-01")).toHaveLength(3);
+    expect(seatVoters("openrouter/anthropic/claude-opus-5.5-preview")).toHaveLength(3);
+    expect(seatVoters("openai/gpt-6.2-astra-latest")).toHaveLength(3);
+  });
 });
 
 describe("adapter routes", () => {
@@ -69,6 +78,16 @@ describe("blinding", () => {
     expect(out).toContain("A/B stays, input/output stays.");
     expect(blindText("Claude said hello", [])).toBe(REDACTED + " said hello");
     expect(blindText("ran gstack, then pstack", [])).toBe("ran " + REDACTED + ", then " + REDACTED);
+  });
+
+  test("bare Qwen, Llama, Meta, Mistral, Particle, xAI and URLs are stripped, and haiku and sonnet as ordinary words are kept", () => {
+    const text = "Qwen, Llama, Meta, Mistral, Particle and xAI (x-ai/grok) wrote it; see https://openrouter.ai/models?q=a and www.example.com/p. Then Claude Sonnet 4.5 and claude-haiku-4-5 and sonnet-5-5 checked it.";
+    const out = blindText(text, []);
+    for (const leak of ["Qwen", "Llama", "Meta", "Mistral", "Particle", "xAI", "x-ai", "https", "openrouter", "example.com", "Sonnet", "haiku", "sonnet"]) expect(out).not.toContain(leak);
+    const prose = blindText("Written by Sonnet 5.5 and Haiku 5.5; Claude Sonnet 5.5; GPT 6.2 Sol; GPT-6.2 Astra; Gemini 4 Neon; Opus 5.5; Grok 4.7", []);
+    for (const leak of ["Sonnet", "Haiku", "GPT", "Sol", "Astra", "Gemini", "Neon", "Opus", "5.5", "6.2", "Grok"]) expect(prose).not.toContain(leak);
+    const ordinary = "Write a haiku, then a sonnet: the meta-analysis has 14 lines, and its metadata says so.";
+    expect(blindText(ordinary, [])).toBe(ordinary);
   });
 
   test("labels are minted from random bytes and every voter's order is a shuffle replayable from its recorded seed", () => {
@@ -127,7 +146,7 @@ describe("inputs", () => {
       return join(d, "items.json");
     };
     writeFileSync(join(d, "out.txt"), "from a file");
-    const good = { labels: ["pass", "fail"], scores: ["anthropic/claude-opus-5-5"], items: [{ id: "t1", arm: "none", path: "out.txt" }, { id: "a1", anchor: "pass", text: "x" }, { id: "a2", anchor: "fail", text: "y" }] };
+    const good = { labels: ["pass", "fail"], scores: ["anthropic/claude-opus-5-5"], blind_terms: ["none"], items: [{ id: "t1", arm: "none", path: "out.txt" }, { id: "a1", anchor: "pass", text: "x" }, { id: "a2", anchor: "fail", text: "y" }] };
     const m = loadManifest(write(good)).manifest;
     expect(m.items[0]!.text).toBe("from a file");
     const refuse = (o: unknown, msg: string) => {
@@ -143,6 +162,16 @@ describe("inputs", () => {
     refuse({ ...good, items: [{ id: "t1", text: "x" }, ...good.items.slice(1)] }, "needs its arm");
     refuse({ ...good, items: [...good.items, { id: "t1", arm: "a", text: "z" }] }, "repeated");
     refuse({ ...good, scores: ["opus"] }, "<lab>/<model>");
+    refuse({ ...good, labels: ["pass", "fail", "Pass"] }, "labels repeats a label, ignoring case");
+    refuse({ ...good, labels: ["pass", "fail", "fail "] }, "labels repeats a label, ignoring case");
+    refuse({ ...good, labels: ["pass", "fail", "cant_tell"] }, 'uses "cant_tell"');
+    refuse({ ...good, labels: ["pass", "fail", "CANT_TELL"] }, 'uses "cant_tell"');
+    refuse({ ...good, blind_terms: [] }, 'item 1\'s arm "none" would reach the voters');
+    refuse({ ...good, blind_terms: undefined, items: [{ id: "t1", arm: "baseline", text: "baseline output" }, ...good.items.slice(1)] }, 'item 1\'s arm "baseline" would reach the voters');
+    refuse({ ...good, items: [{ id: "t1", arm: "b", text: "x" }, ...good.items.slice(1)], blind_terms: ["b"] }, 'arm "b" would reach the voters');
+    expect(loadManifest(write({ ...good, blind_terms: ["NONE"] })).manifest.items[0]!.arm).toBe("none");
+    expect(loadManifest(write({ ...good, blind_terms: undefined, items: [{ id: "t1", arm: "gstack", text: "x" }, ...good.items.slice(1)] })).manifest.items[0]!.arm).toBe("gstack");
+    expect(loadManifest(write({ ...good, blind_terms: undefined, items: [{ id: "t1", arm: "gstack-v2", text: "x" }, ...good.items.slice(1)] })).manifest.items[0]!.arm).toBe("gstack-v2");
     writeFileSync(join(d, "labels.json"), JSON.stringify({ t1: "maybe" }));
     expect(() => loadJudgeLabels(join(d, "labels.json"), m)).toThrow("has no judge label");
     writeFileSync(join(d, "labels.json"), JSON.stringify({ t1: "pass" }));

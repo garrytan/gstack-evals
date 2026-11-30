@@ -577,8 +577,16 @@ Each entry gives the meaning, the fix, and these facts:
 | [E_ARCHIVE_CUSTODY](#e_archive_custody) | 2 | U20 |
 | [E_PANEL_ROUTE_FALLBACK](#e_panel_route_fallback) | 2 | U20 |
 | [E_PANEL_ITEMS](#e_panel_items) | 2 | U20 |
+| [E_SMOKE_TARGET](#e_smoke_target) | 2 | U20 |
+| [E_SMOKE_ARM_START](#e_smoke_arm_start) | 2 | U20 |
+| [E_SMOKE_EXPOSURE](#e_smoke_exposure) | 2 | U20 |
+| [E_SMOKE_GRADER](#e_smoke_grader) | 2 | U20 |
+| [E_SMOKE_JUDGE](#e_smoke_judge) | 2 | U20 |
+| [E_SMOKE_CAP](#e_smoke_cap) | 2 | U20 |
+| [E_SMOKE_FAILED](#e_smoke_failed) | 2 | U20 |
 | [E_PANEL_INCOMPLETE](#e_panel_incomplete) | 2 | U20 |
 | [E_PANEL_KAPPA](#e_panel_kappa) | 3 | U20 |
+| [E_PANEL_CACHE](#e_panel_cache) | warning | U20 |
 | [E_PANEL_ANCHOR_FLAG](#e_panel_anchor_flag) | warning | U20 |
 | [E_PRICE_LITERAL](#e_price_literal) | 2 | U20 |
 | [E_PRICE_ALLOW](#e_price_allow) | 2 | U20 |
@@ -4635,11 +4643,67 @@ Exit 2. Side effects: Partial: the voters that answered were metered and their l
 
 ### E_PANEL_ITEMS
 
-gstack-evals panel refused its input: items.json is malformed (labels, scored models, item ids, text or path, an arm on every labelled item, at least one known-answer anchor per label), the judge's labels miss an item or use a label outside the set, the judge is not written &lt;lab>/&lt;model> or shares a lab with a model it scores, or a run directory's receipt, replies or judge labels are missing or changed. panel score also refuses a run that stopped, one that already holds a verdict, and Capy-subagent replies for a voter that answered on its API route.
+gstack-evals panel refused its input: items.json is malformed (labels, scored models, item ids, text or path, an arm on every labelled item, at least one known-answer anchor per label), repeats a label when case and spaces are ignored, uses the reserved label cant_tell, or has an arm id that blinding would leave in the text (an id made only of letters that blind_terms does not list); the judge's labels miss an item or use a label outside the set; or the judge is not written &lt;lab>/&lt;model> or shares a lab with a model it scores. panel score refuses a run directory with no run.json or no receipt.json, a check whose run.json still says running (its process stopped mid-spend), a run that stopped, one that already holds a verdict, judge labels whose sha256 differs from the receipt's, a reply file that is not JSON lines, Capy-subagent replies for a voter that answered on its API route or whose route did not fail, and API replies in a panel packets run. It does not check receipt.json or the reply files against a digest.
 
 Fix: Fix the file the message names and start a new run directory. panel check and panel packets never write into a directory that holds a run.
 
 Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_SMOKE_TARGET
+
+gstack-evals smoke could not check a lane or loop: a non-frozen lane has no smoke target in src/smoke/lanes.ts, its target did not load, or a target does not have exactly 3 fixed units, distinct arms and a judge or a reason it has none.
+
+Fix: Add or fix the lane's target in src/smoke/lanes.ts, or freeze a finished lane in scripts/frozen-lanes.txt. For a loop, fix loop.json so its runner and dev slice load.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_SMOKE_ARM_START
+
+Tier 0 smoke: an arm did not start. Its lane code threw while building its first request or command, or the fake upstream's scripted reply did not come back through the judge adapter.
+
+Fix: Read the line's message, fix the arm's prompt, spec or runner, and run gstack-evals smoke again before any pilot.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_SMOKE_EXPOSURE
+
+Tier 0 smoke: the part under test did not reach a gstack arm (its command, opening, install, pin or contract), the no-gstack arm carries a gstack arm's part, or the lane's exposure reader did not fire on a session that used the part.
+
+Fix: Fix the arm so it carries its part, or the no-gstack arm so it carries none (R44), and run gstack-evals smoke again.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_SMOKE_GRADER
+
+Tier 0 smoke: a lane's grader rejected a well-formed reply or accepted a malformed one, so a paid run would score replies wrongly.
+
+Fix: Fix the grader or the reply format it reads, and run gstack-evals smoke again.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_SMOKE_JUDGE
+
+Tier 0 smoke: a lane's judge path did not return a well-formed label through the judge adapter, or its reader accepted a malformed judge reply.
+
+Fix: Fix the judge's request, route or reply reader, and run gstack-evals smoke again.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_SMOKE_CAP
+
+Tier 1 smoke refused before any spend: the loop's smoke and grid do not fit its try cap, or the loop's line item has less left than one try's worst case, which the smoke is part of. The smoke never spends on an item of its own.
+
+Fix: Trim the loop's arms, models or tasks, or record more on the loop's item with the owner's words, then run the smoke again.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_SMOKE_FAILED
+
+Tier 1 smoke failed: a real-model session for an arm and model did not run cleanly, or its runner failed. The smoke stopped at that host, so nothing after it was admitted or spent.
+
+Fix: Read the smoke's run dir under &lt;loop dir>/smoke/, fix the arm or harness, and run a new smoke. A smoke is never rerun into the same output.
+
+Exit 2. Side effects: Partial: the failed host's sessions ran and their spend is settled on the loop's item; no later host ran. Retry safe: no. Resumable: no. Owner: U20.
 
 ### E_PANEL_INCOMPLETE
 
@@ -5178,6 +5242,14 @@ Warning. Owner: U20.
 Office-hours rewrite eval (sections 5 and 12): a judge left a cell unlabelled after its one resend. In production the cell is null, so the session's R is null unless another part is 0; in the judge check the cell counts against the judge.
 
 Fix: Nothing to retry past the one resend. Read the count beside coverage in the results.
+
+Warning. Owner: U20.
+
+### E_PANEL_CACHE
+
+gstack-evals panel could not read a judge cache entry, so it made that call, or could not write one, so that reply was not cached. The run's replies are already in replies/ and its lease is settled either way.
+
+Fix: Check that the --cache directory exists and is writable; a later run with the same items pays again only for the replies that were not cached.
 
 Warning. Owner: U20.
 

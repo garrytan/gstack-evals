@@ -2,15 +2,15 @@
 // handoff that lets a compare try's admitted lease pay for the review-units run.
 import { afterAll, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { REPO_ROOT } from "../../src/cli.ts";
 import { openLease, recordApproval, settleLease } from "../../src/runner/ledger/ledger.ts";
 import { LocalLedger } from "../../src/runner/ledger/local.ts";
 import type { SpendLease } from "../../src/runner/spend.ts";
-import { main as reviewUnits, reviewUnitsExit, stoppableRig } from "../../src/trial/review/cli.ts";
-import { armKey, DEADLINE_EXIT, execLogged, exposed, grade, l1Runner, readCachedArm, reviewFailure, reviewUnitsRunner, RunnerCapStop, tableTemplateProblem, writeCachedArm, type ArmRequest, type ArmSession, type Exec } from "../../src/workbench/arms.ts";
+import { guardedRig, main as reviewUnits, reviewUnitsExit, stoppableRig } from "../../src/trial/review/cli.ts";
+import { armKey, DEADLINE_EXIT, execLogged, SIGNAL_EXIT, UnsettledRun, exposed, grade, l1Runner, readCachedArm, reviewFailure, reviewUnitsRunner, RunnerCapStop, tableTemplateProblem, writeCachedArm, type ArmRequest, type ArmSession, type Exec } from "../../src/workbench/arms.ts";
 import { PROCEDURAL_CUSTODY, SUITES_DIR, suiteStub } from "../../lanes/review-noloss/suite.ts";
 import type { LoopConfig } from "../../src/workbench/loop.ts";
 import { collect } from "../cli/helpers.ts";
@@ -466,6 +466,113 @@ describe("signals and the deadline reach a harness command the way its own clean
     process.emit("SIGINT", "SIGINT");
     expect(await running).toBe(143);
     expect(readFileSync(join(dir, "log"), "utf8")).toContain("got-term");
+  });
+});
+
+
+
+describe("final hardening before try 0 (GST-4300)", () => {
+  const l1Config = () => ({ ...loopConfig(), runner: { kind: "l1", task_set: "x", timeout_s: 3600, evals_sha: SHA(2), prepare_argv: ["bun", "prepare.ts"], table_config: "l1/table.json", arm_map: { candidate: "a", best: "b", none: "none" }, vm_usd_per_hour: 0.5, vm_reserve_hours: 2 }, try_hours: 6 }) as LoopConfig;
+  /** An L1 runner whose launch step runs launch(dir, o) and whose other steps succeed without output. */
+  const fakeLaunch = (launch: (o: Parameters<Exec>[1]) => number) => (argv: string[], o: Parameters<Exec>[1]) => Promise.resolve(argv.some((a) => a.endsWith("launch.sh")) ? launch(o) : 0);
+  const reserve = (ledger: string, id: string, settle = false) => writeFileSync(ledger, readFileSync(ledger, "utf8") + JSON.stringify({ kind: "reserve", id, usd_micros: 1_000_000 }) + "\n" + (settle ? JSON.stringify({ kind: "settle", id, usd_micros: 400_000 }) + "\n" : ""));
+  const pulled = (dir: string, file: string, body: string) => {
+    mkdirSync(join(dir, "run", "pulled", "out"), { recursive: true });
+    writeFileSync(join(dir, "run", "pulled", "out", file), body);
+  };
+  /** Polls a command's log, with a deadline, until it shows the command has set its trap. */
+  const trapped = async (log: string) => {
+    for (let i = 0; i < 250 && !(existsSync(log) && readFileSync(log, "utf8").includes("trap-set")); i++) await Bun.sleep(20);
+    expect(readFileSync(log, "utf8")).toContain("trap-set");
+  };
+
+  test("a command that exits 0 after compare passed it a signal still resolves as stopped, so compare never runs its next step", async () => {
+    const dir = scratch();
+    const running = execLogged(["bash", "-c", "trap 'echo got-term; exit 0' TERM; echo trap-set; sleep 30 & wait"], { cwd: dir, env: process.env, log: join(dir, "log") });
+    await trapped(join(dir, "log"));
+    process.emit("SIGTERM", "SIGTERM");
+    expect(await running).toBe(SIGNAL_EXIT);
+    expect(readFileSync(join(dir, "log"), "utf8")).toContain("got-term");
+    const c = loopConfig();
+    await expect(reviewUnitsRunner(c as never, { root: "/repo", exec: async () => SIGNAL_EXIT }).run(request(scratch(), c))).rejects.toThrow(/review-units exited 143/);
+  });
+
+  test("a command that ignores a forwarded signal is killed with its group after the grace", async () => {
+    const dir = scratch();
+    const running = execLogged(["bash", "-c", "trap '' TERM; echo trap-set; sleep 30"], { cwd: dir, env: process.env, log: join(dir, "log"), grace_ms: 300 });
+    await trapped(join(dir, "log"));
+    process.emit("SIGINT", "SIGINT");
+    expect(await running).toBe(SIGNAL_EXIT);
+    expect(readFileSync(join(dir, "log"), "utf8")).toContain("killing its process group");
+  }, 20_000);
+
+  test("a proxy cap stop recorded only in proxy-status-end.json is a cap stop even when launch.sh exits 0, and an unreadable one cannot be ruled out", async () => {
+    const c = l1Config();
+    const root = l1Root();
+    for (const [file, body] of [["proxy-status-end.json", JSON.stringify({ cap_stop: "ledger refused a reserve for t1" })], ["proxy-status-end.json", "{"], ["cap-stop.json", JSON.stringify({ cap_stop: "ledger refused" })]] as const) {
+      const dir = scratch();
+      const r = l1Runner(c as never, { root, exec: fakeLaunch(() => (pulled(dir, file, body), 0)) });
+      await expect(r.run(request(dir, c))).rejects.toBeInstanceOf(RunnerCapStop);
+    }
+    const dir = scratch();
+    pulled(dir, "proxy-status-end.json", JSON.stringify({ cap_stop: null, sessions: 3 }));
+    const clean = l1Runner(c as never, { root, exec: fakeLaunch(() => 0) });
+    const err = await clean.run(request(dir, c)).catch((e) => e);
+    expect(err).not.toBeInstanceOf(RunnerCapStop);
+    expect(String(err)).toMatch(/sessions.jsonl/);
+  });
+
+  test("launch.sh ending with a VM block still open (pull failed, or killed after the grace) leaves the run unsettled, naming the VM; a settled block does not", async () => {
+    const c = l1Config();
+    const root = l1Root();
+    for (const code of [7, DEADLINE_EXIT, 0]) {
+      const dir = scratch();
+      const r = l1Runner(c as never, { root, exec: fakeLaunch((o) => (writeFileSync(o.log, "vm: lw-test-1\n"), reserve(o.env.LEDGER!, "review-r1-vm"), reserve(o.env.LEDGER!, "review-r1-vm-2"), code)) });
+      const err = await r.run(request(dir, c)).catch((e) => e);
+      expect(err).toBeInstanceOf(UnsettledRun);
+      expect((err as UnsettledRun).capStop).toBe(false);
+      expect((err as Error).message).toMatch(/VM block\(s\) review-r1-vm, review-r1-vm-2 still open.*VM lw-test-1 may still be up/);
+    }
+    const capped = scratch();
+    const both = l1Runner(c as never, { root, exec: fakeLaunch((o) => (reserve(o.env.LEDGER!, "review-r1-vm"), pulled(capped, "cap-stop.json", JSON.stringify({ cap_stop: "x" })), 7)) });
+    const err = await both.run(request(capped, c)).catch((e) => e);
+    expect(err).toBeInstanceOf(UnsettledRun);
+    expect((err as UnsettledRun).capStop).toBe(true);
+    const down = l1Runner(c as never, { root, exec: fakeLaunch((o) => (reserve(o.env.LEDGER!, "review-r1-vm", true), reserve(o.env.LEDGER!, "review-r1-t1", false), 7)) });
+    const failed = await down.run(request(scratch(), c)).catch((e) => e);
+    expect(failed).not.toBeInstanceOf(UnsettledRun);
+    expect(String(failed)).toMatch(/L1 step 2 .* exited 7/);
+  });
+
+  test("review-units holds a SIGTERM that arrives during rig setup, real or emitted, and stops the rig before any run starts; a setup that throws removes the handler", async () => {
+    const before = process.listeners("SIGTERM").length;
+    for (const send of [() => process.emit("SIGTERM", "SIGTERM"), () => process.kill(process.pid, "SIGTERM")]) {
+      let closes = 0;
+      const exits: number[] = [];
+      let during = 0;
+      const g = await guardedRig(() => {
+        during = process.listeners("SIGTERM").length;
+        send();
+        return { sandbox: () => ({}), judgeSandbox: () => ({}), close: async () => (closes++, { committed: 0, unknown: 0, lease_id: "l" }) } as never;
+      }, (code) => exits.push(code));
+      expect(during).toBe(before + 1);
+      expect(g.terminated).not.toBeNull();
+      await g.terminated;
+      expect(exits).toEqual([143]);
+      expect(closes).toBe(1);
+      expect(() => g.rig.sandbox("best", false).agent("a", {} as never)).toThrow(/stopping on SIGTERM/);
+      g.release();
+      expect(process.listeners("SIGTERM")).toHaveLength(before);
+    }
+    const quiet = await guardedRig(() => ({ sandbox: () => ({}), judgeSandbox: () => ({}), close: async () => ({ committed: 0, unknown: 0, lease_id: "l" }) }) as never, () => {
+      throw new Error("no signal came, so nothing exits");
+    });
+    expect(quiet.terminated).toBeNull();
+    quiet.release();
+    await expect(guardedRig(() => {
+      throw new Error("network create failed");
+    })).rejects.toThrow(/network create failed/);
+    expect(process.listeners("SIGTERM")).toHaveLength(before);
   });
 });
 
