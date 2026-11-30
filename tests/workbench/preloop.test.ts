@@ -79,7 +79,8 @@ describe("launch.sh confirms its own ledger service bound the port (GST-4351)", 
     free.stop(true);
     const env = { PATH: bin + ":" + process.env.PATH!, HOME: process.env.HOME!, UBI_RUNNER: stub, UBI_RUNNER_STATE: join(dir, "state"), LEDGER: ledger, ITEM: "wb", LEDGER_PORT: String(port), LEDGER_BIND_WAIT_SEC: "10" };
     const p = Bun.spawn(["bash", join(REPO_ROOT, "quick/laneb/runner/launch.sh"), join(dir, "run"), "wb-", "10"], { env, stdout: "pipe", stderr: "pipe" });
-    await Bun.sleep(1500);
+    const log = join(dir, "run", "ledger-service.log");
+    for (let i = 0; i < 100 && !existsSync(log); i++) await Bun.sleep(50);
     p.kill("SIGTERM");
     expect(await p.exited).toBe(130);
     expect(existsSync(calls) ? readFileSync(calls, "utf8") : "").toBe("");
