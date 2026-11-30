@@ -608,7 +608,7 @@ describe("hardening before production callers (GST-4328)", () => {
     expect(s.spend.admitBeside(lease, 1000)).toMatchObject({ ok: true });
   });
 
-  test("a journal lock that cannot be taken once the provider created the batch still records its id, and a cancel that landed meanwhile still cancels it", async () => {
+  test("a journal lock that cannot be taken once the provider created the batch still records its id, and the batch is cancelled, since a cancel may hold the lock with no id", async () => {
     for (const cancelFirst of [false, true]) {
       const fake = fakeProvider("anthropic");
       const s = setup(DOLLAR);
@@ -622,11 +622,12 @@ describe("hardening before production callers (GST-4328)", () => {
       rmSync(s.journal + ".lock", { force: true });
       mkdirSync(s.journal + ".lock");
       release();
-      expect(await sending).toMatchObject({ provider_batch_id: "msgbatch_1", cancelled: cancelFirst });
+      expect(await sending).toMatchObject({ provider_batch_id: "msgbatch_1", cancelled: true });
       const lines = batchLines(s.journal, lease.lease_id);
       expect(lines.find((l) => l.event === "sent")).toMatchObject({ provider_batch_id: "msgbatch_1" });
-      expect(lines.map((l) => l.event + (l.batch_id === "*" ? "*" : ""))).toEqual(cancelFirst ? ["submit", "cancel*", "cancel", "sent", "cancel"] : ["submit", "sent"]);
-      expect(fake.latest().status).toBe(cancelFirst ? "canceling" : "in_progress");
+      expect(lines.map((l) => l.event + (l.batch_id === "*" ? "*" : ""))).toEqual(cancelFirst ? ["submit", "cancel*", "cancel", "sent", "cancel"] : ["submit", "sent", "cancel"]);
+      expect(fake.latest().status).toBe("canceling");
+      expect(fake.calls.at(-1)).toMatchObject({ method: "POST", path: "/v1/messages/batches/msgbatch_1/cancel" });
     }
   });
 

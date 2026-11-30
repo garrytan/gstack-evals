@@ -458,6 +458,11 @@ describe("pre-live-panel hardening", () => {
     expect(await panelCli([...w.args("bad"), "--run-id", "has space"], { env: KEYS, io: bad.io })).toBe(2);
     expect(bad.err[0]).toStartWith("E_USAGE --run-id takes 1 to 128 letters");
     expect(existsSync(join(w.d, "bad"))).toBe(false);
+    recordApproval(w.record, { action: "init", item: "panel-proof-4", cap_micros: 50 * DOLLAR, quotes: [{ words: "(test) approve a fourth panel run", by: "Captain", source: "test" }], admission: "warn" });
+    expect(await panelCli(w.args("blind packets").map((x) => (x === "panel-proof" ? "panel-proof-4" : x)), { env: KEYS, io: io().io, requireAdmission: () => null, fetch: upstream() as never })).toBe(2);
+    expect(runOf("blind packets")).toMatch(/^panel-blind_packets-[0-9a-f]{8}$/);
+    const pk = w.args("spaced packets").filter((_, i, a) => !["--item", "--ledger", "--record"].includes(a[i]!) && !["--item", "--ledger", "--record"].includes(a[i - 1]!)).slice(1);
+    expect(await panelCli(["packets", ...pk], { env: {}, io: io().io })).toBe(0);
   });
 
   test("run.json says replied before result.json is written, so a kill after the lease settled never leaves a run score refuses as live", async () => {

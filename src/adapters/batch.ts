@@ -178,9 +178,10 @@ export function createBatchClient(o: BatchClientOptions) {
    * batch, then writes a cancel line after its sent line, which is what lets admitBeside open the live retry, and returns
    * cancelled true. On OpenAI the journal is read again under its lock after the file upload, so a cancel that landed
    * during the upload ends the batch at $0 before any batch is created. When the journal's lock cannot be taken once the
-   * provider has created the batch, the sent line is still written, without the lock, and the cancel check reads the
-   * journal as it stands, so the provider's batch id is never lost; a sent line that cannot be written at all fails
-   * with E_SPEND_JOURNAL naming that id.
+   * provider has created the batch, the sent line is still written, without the lock, so the provider's batch id is
+   * never lost, and the batch is cancelled at the provider as if a cancel had landed, because a cancel that holds the
+   * lock meanwhile may have read no provider id; a sent line that cannot be written at all fails with E_SPEND_JOURNAL
+   * naming that id.
    */
   async function submit(lease: SpendLease, requests: BatchRequest[]): Promise<{ batch_id: string; provider_batch_id: string; reserved_micros: number; cancelled: boolean }> {
     checkLease(lease);
@@ -252,7 +253,7 @@ export function createBatchClient(o: BatchClientOptions) {
       } catch (error) {
         if (!locking) throw error;
         sent();
-        cancelled = batchFigures(o.journal, lease.lease_id).cancelled.includes(batch_id);
+        cancelled = true;
       }
       if (!cancelled) return { batch_id, provider_batch_id: id, reserved_micros: worst.total, cancelled };
       const r = await call("POST", base + (o.provider === "anthropic" ? "/v1/messages/batches/" : "/v1/batches/") + encodeURIComponent(id) + "/cancel");

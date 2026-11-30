@@ -28,7 +28,7 @@ export const HELP = `Usage: gstack-evals panel <command> [options]
                        the ledger item. Claims --out by creating run.json there, then writes receipt.json, packets/, replies/,
                        result.json and judge-check.md. The lease reserves three attempts per call, the proxy's retry budget.
                        --run-id names the run in the ledger (letters, digits, ., _ and -); without it the run is
-                       panel-<--out's last part>-<8 random hex digits>, so two runs whose --out ends in the same name never
+                       panel-<--out's last part, other characters as _>-<8 random hex digits>, so two runs whose --out ends in the same name never
                        share one. run.json records it.
   packets --judge ... --items ... --rubric ... --labels ... --out <new dir> [--effort] [--max-tokens] [--frozen]
                        Write the blind packet set and receipt only, for the Capy-subagent route; spends nothing.
@@ -237,8 +237,8 @@ export async function panelCli(argv: string[], deps: PanelDeps): Promise<number>
       report(io, "E_USAGE", "--max-tokens and --concurrency take positive whole numbers");
       return 2;
     }
-    const run_id = flags.get("--run-id") ?? "panel-" + basename(out) + "-" + randomBytes(4).toString("hex");
-    if (!/^[A-Za-z0-9._-]{1,128}$/.test(run_id)) {
+    const run_id = flags.get("--run-id") ?? "panel-" + basename(out).replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 100) + "-" + randomBytes(4).toString("hex");
+    if (cmd === "check" && !/^[A-Za-z0-9._-]{1,128}$/.test(run_id)) {
       report(io, "E_USAGE", "--run-id takes 1 to 128 letters, digits, ., _ and -, not " + JSON.stringify(run_id));
       return 2;
     }

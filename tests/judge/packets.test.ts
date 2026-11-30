@@ -93,6 +93,7 @@ describe("blinding", () => {
   test("a URL keeps a parenthesised part of its path, and a blind term is stripped where it is one part of a hyphenated word", () => {
     expect(blindText("see https://example.com/wiki/Foo_(bar)/baz for it", [])).toBe("see " + REDACTED + " for it");
     expect(blindText("[docs](https://example.com/a_(b)/c) and (www.example.com/x)", [])).toBe("[docs](" + REDACTED + ") and (" + REDACTED + ")");
+    expect(blindText("from https://example.org/report?source=(harness-42 today", [])).toBe("from " + REDACTED + " today");
     expect(blindText("the baseline-result and a re-baseline beat baselines", ["baseline"])).toBe("the " + REDACTED + "-result and a re-" + REDACTED + " beat baselines");
   });
 

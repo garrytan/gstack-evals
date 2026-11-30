@@ -108,8 +108,8 @@ const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
  * with a version (Sonnet 5.5, sonnet-5-5); meta goes alone or as meta-llama, never in meta-analysis.
  */
 const FAMILIES = /\b(?:gstack|gbrain|pstack|tstack|superpowers|claude\s+(?:\d[\d.]*\s+)?(?:opus|sonnet|haiku)(?:\s+\d+(?:\.\d+)*)?|claude(?:-[\w.-]*\w)?|anthropic|openai|chatgpt|gpt(?:-[\w.-]*\w|\s+\d+(?:\.\d+)*)(?:\s+(?:sol|astra|luna|terra|pro|mini|nano))?|codex|gemini(?:-[\w.-]*\w)?(?:\s+\d+(?:\.\d+)*)?(?:\s+(?:neon|carbon|argon|hydrogen|flash|pro|ultra|nano))?|deepmind|opus(?:\s+\d+(?:\.\d+)*)?|(?:sonnet|haiku)(?:-\d[\w.-]*|\s+\d+(?:\.\d+)*)|grok(?:-[\w.-]*\w|\s+\d+(?:\.\d+)*)?|x-?ai|kimi(?:-[\w.-]*\w)?|deepseek(?:-[\w.-]*\w)?|qwen(?:[\w.-]*\w)?|llama(?:[\w.-]*\w)?|meta(?:-llama[\w.-]*\w)?(?![\w-])|muse-(?:spark|glimmer)[\w.-]*|(?:mistral|mixtral|codestral|devstral|magistral)(?:-[\w.-]*\w)?|particle(?:-[\w.-]*\w)?)\b/gi;
-/** A URL, with or without its scheme. A parenthesised part inside it, as in a wiki path, is kept; a closing parenthesis it never opened ends it. */
-const URLS = /\b(?:(?:https?|ftp|wss?):\/\/|www\.)(?:[^\s<>"'`()\]]|\([^\s<>"'`()\]]*\))+/gi;
+/** A URL, with or without its scheme. A parenthesised part inside it, as in a wiki path, is kept, and so is an opening parenthesis it never closes; a closing parenthesis it never opened ends it. */
+const URLS = /\b(?:(?:https?|ftp|wss?):\/\/|www\.)(?:[^\s<>"'`()\]]|\([^\s<>"'`()\]]*\)?)+/gi;
 /** A path that starts a token: absolute, home or dot-relative, or a relative path ending in a file extension. */
 const PATHS = [/(?<=^|[\s"'`(\[=:,])(?:~|\.{1,2})?\/[\w.@+-]+(?:\/[\w.@+-]*)*/g, /\b(?:[\w.@+-]+\/)+[\w@+-]+\.[A-Za-z0-9]{1,8}\b/g];
 export const REDACTED = "[redacted]";
