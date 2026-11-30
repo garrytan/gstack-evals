@@ -576,6 +576,10 @@ Each entry gives the meaning, the fix, and these facts:
 | [E_ARCHIVE_TAMPER](#e_archive_tamper) | 2 | U20 |
 | [E_ARCHIVE_CUSTODY](#e_archive_custody) | 2 | U20 |
 | [E_PANEL_ROUTE_FALLBACK](#e_panel_route_fallback) | 2 | U20 |
+| [E_PANEL_ITEMS](#e_panel_items) | 2 | U20 |
+| [E_PANEL_INCOMPLETE](#e_panel_incomplete) | 2 | U20 |
+| [E_PANEL_KAPPA](#e_panel_kappa) | 3 | U20 |
+| [E_PANEL_ANCHOR_FLAG](#e_panel_anchor_flag) | warning | U20 |
 
 ## Exit 1: the edit lost something (FAIL)
 
@@ -4619,7 +4623,23 @@ A judge panel provider route failed, so the panel printed the packet set for the
 
 Fix: Run the printed packets through the Capy-subagent route the cross-modal-eval skill describes, record that its spend is off-ledger, and rerun the check once every voter has answered.
 
+Exit 2. Side effects: Partial: the voters that answered were metered and their lease settled on the ledger; the failed route's API replies are kept as replies/&lt;voter>.api-failed.jsonl, and panel score reads the Capy-subagent replies in their place. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_PANEL_ITEMS
+
+gstack-evals panel refused its input: items.json is malformed (labels, scored models, item ids, text or path, an arm on every labelled item, at least one known-answer anchor per label), the judge's labels miss an item or use a label outside the set, the judge is not written &lt;lab>/&lt;model> or shares a lab with a model it scores, or a run directory's receipt, replies or judge labels are missing or changed. panel score also refuses a run that stopped, one that already holds a verdict, and Capy-subagent replies for a voter that answered on its API route.
+
+Fix: Fix the file the message names and start a new run directory. panel check and panel packets never write into a directory that holds a run.
+
 Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_PANEL_INCOMPLETE
+
+The R131 panel check is incomplete: more than 20% of the labelled items have no majority label (can't tell, which includes a 1-1 split with a voter missing), or fewer items have a majority label than the floor (100, or 40 for a plan frozen before 2026-11-22). Anchors never count toward the floor. The judge's numbers do not count.
+
+Fix: Read result.json's per-voter failures and per-arm table. Label more items, or fix the failure that left voters without votes, in a new run; never rerun the same items to change the verdict.
+
+Exit 2. Side effects: The run finished and its spend is settled in the ledger. Retry safe: no. Resumable: no. Owner: U20.
 
 ## Exit 3: calibration failed (INCOMPLETE)
 
@@ -4686,6 +4706,14 @@ Office-hours rewrite eval (section 12): a judge's check could not be read. It ha
 Fix: Admission's one repair, by a dated change to the plan, under stage 1's remaining cap.
 
 Exit 3. Side effects: The check's metered spend stays on its lease. Retry safe: no. Resumable: no. Owner: U20.
+
+### E_PANEL_KAPPA
+
+The judge failed its R131 panel check: Cohen's kappa between the judge and the panel majority on the majority items is under 0.6, or undefined because both used one label. The judge's numbers do not count.
+
+Fix: Change the judge or its rubric under a dated plan change and check it again on new items, or score the run another way. A new run after a fix, never a rerun of the same tree to change the verdict.
+
+Exit 3. Side effects: The run finished and its spend is settled in the ledger. Retry safe: no. Resumable: no. Owner: U20.
 
 ## Warnings: attach to any verdict, never change the exit code
 
@@ -5078,5 +5106,13 @@ Warning. Owner: U20.
 Office-hours rewrite eval (sections 5 and 12): a judge left a cell unlabelled after its one resend. In production the cell is null, so the session's R is null unless another part is 0; in the judge check the cell counts against the judge.
 
 Fix: Nothing to retry past the one resend. Read the count beside coverage in the results.
+
+Warning. Owner: U20.
+
+### E_PANEL_ANCHOR_FLAG
+
+A panel voter got under 80% of the known-answer anchors right. The result and the Judge check block flag it, and its votes still count: dropping a voter is the Captain's decision, never the tool's.
+
+Fix: Send the flag, the voter's anchor score and its failure counts to the Captain, who decides whether a dated plan change drops it.
 
 Warning. Owner: U20.

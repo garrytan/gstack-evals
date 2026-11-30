@@ -4,7 +4,7 @@
 // judge's own container on the trial network, which holds no skill and no copy of the agent's work, through its own
 // proxy slot; the proxy writes the cell's output cap into it and meters it like any session.
 import { createHash } from "node:crypto";
-import type { Provider } from "../runner/pricing/prices.ts";
+import { OPENROUTER_MODELS, openRouterRouting, type Provider } from "../runner/pricing/prices.ts";
 import type { AgentDriver, AgentOutcome } from "../trial/trial.ts";
 import type { ProviderStop, Termination } from "../types.ts";
 import { refusalIn, refusalTermination } from "./claude-code/driver.ts";
@@ -33,6 +33,52 @@ export function judgeRequest(provider: Provider, model: string, prompt: string, 
   const cap = maxOutputTokens === undefined ? {} : { [provider === "openai" ? "max_output_tokens" : "max_tokens"]: maxOutputTokens };
   if (provider !== "openai") return { model, messages, ...cap };
   return { model, input: messages, store: false, ...cap, ...(effort === undefined ? {} : { reasoning: { effort } }), ...(split ? { prompt_cache_key: createHash("sha256").update(cachePrefix!).digest("hex").slice(0, 32) } : {}) };
+}
+
+/**
+ * The R131 panel's models and the route each takes. The two Gemini models go through OpenRouter pinned to Google Vertex,
+ * as lanes/outcome-skills/cso/judge/client.ts routes Carbon and Argon; Astra and Opus go to their own providers. price is
+ * the price-table id the request is reserved and settled at.
+ */
+export const PANEL_ROUTES: Record<string, { provider: Provider; api: string; price: string }> = {
+  "google/gemini-4-neon": { provider: "openrouter", api: "google/gemini-4-neon", price: "openrouter:google/gemini-4-neon" },
+  "google/gemini-4-carbon": { provider: "openrouter", api: "google/gemini-4-carbon", price: "openrouter:google/gemini-4-carbon" },
+  "openai/gpt-6.2-astra": { provider: "openai", api: "gpt-6.2-astra", price: "openai:gpt-6.2-astra" },
+  "anthropic/claude-opus-5-5": { provider: "anthropic", api: "claude-opus-5-5", price: "anthropic:claude-opus-5-5" },
+};
+
+/**
+ * One panel voter's request: judgeRequest's body for the model's route, with the reasoning effort every route names
+ * (output_config.effort on Anthropic, reasoning.effort on OpenAI and OpenRouter). An OpenRouter request also carries the
+ * price row's provider routing (pinned providers, max prices, no data collection), so the call cannot fall back to a
+ * provider off the pin. judgeRequest itself is unchanged, so the lanes that call it send the bodies they always sent.
+ */
+export function panelRequest(model: string, prompt: string, maxOutputTokens: number, effort: string, cachePrefix?: string): { provider: Provider; route: string; body: Record<string, unknown> } {
+  const m = PANEL_ROUTES[model];
+  if (!m) throw new Error(model + " is not an R131 panel model");
+  const body = judgeRequest(m.provider, m.api, prompt, maxOutputTokens, m.provider === "openai" ? effort : undefined, cachePrefix);
+  if (m.provider === "anthropic") return { provider: m.provider, route: JUDGE_ROUTE.anthropic, body: { ...body, output_config: { effort } } };
+  if (m.provider === "openai") return { provider: m.provider, route: JUDGE_ROUTE.openai, body };
+  const price = OPENROUTER_MODELS[m.api];
+  if (!price?.providers?.length) throw new Error(m.api + " has no pinned OpenRouter provider in prices.ts");
+  return { provider: m.provider, route: JUDGE_ROUTE.openrouter, body: { ...body, reasoning: { effort }, provider: openRouterRouting(price) } };
+}
+
+export interface JudgeCacheInput {
+  /** sha256 of the archived output the judge read, so a judge result points at the archive by digest. */
+  output_digest: string;
+  judge_model: string;
+  rubric_sha256: string;
+  effort: string;
+  max_tokens: number;
+}
+
+/** The judge cache key: sha256 over the five parts that decide a judge's answer, in a fixed order. A new judge, rubric, effort or cap is a new key, so it re-scores from the archive instead of reusing an answer. */
+export function judgeCacheKey(k: JudgeCacheInput): string {
+  for (const [name, v] of [["output_digest", k.output_digest], ["rubric_sha256", k.rubric_sha256]] as const) if (!/^[0-9a-f]{64}$/.test(v)) throw new Error(name + " must be a lowercase sha256 hex digest");
+  if (!k.judge_model || !k.effort) throw new Error("a judge cache key needs the judge model and its effort");
+  if (!Number.isSafeInteger(k.max_tokens) || k.max_tokens <= 0) throw new Error("max_tokens must be a positive whole number");
+  return createHash("sha256").update(JSON.stringify(["judge-cache-v1", k.output_digest, k.judge_model, k.rubric_sha256, k.effort, k.max_tokens])).digest("hex");
 }
 
 /** The text of the model's answer in the provider's response shape. */
