@@ -89,7 +89,7 @@ export async function main(argv: string[], io: Io = { out: (s) => process.stdout
         io.out(text);
         return 0;
       }
-      const tmp = join(dirname(resolve(out)), "." + basename(out) + ".tmp-" + crypto.randomUUID());
+      const tmp = join(dirname(resolve(out)), ".gstack-evals-pointer-" + crypto.randomUUID());
       try {
         writeFileSync(tmp, text + "\n", { mode: 0o600, flag: "wx" });
         renameSync(tmp, out);

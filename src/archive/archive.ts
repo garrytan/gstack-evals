@@ -449,6 +449,7 @@ function checkShmDir(dir: string, shmRoot: string): string {
     throw new ArchiveError("E_ARCHIVE_CUSTODY", "archive get: sealed material decrypts only into a new directory directly under " + shmRoot);
   }
   if (parent !== root) throw new ArchiveError("E_ARCHIVE_CUSTODY", "archive get: sealed material decrypts only into a new directory directly under " + shmRoot + ", not " + dir);
+  if (basename(target).startsWith(LEFTOVER_TOMBSTONE)) throw new ArchiveError("E_ARCHIVE_CUSTODY", "archive get: a name starting " + LEFTOVER_TOMBSTONE + " is reserved for leftovers --remove");
   const canonical = join(root, basename(target));
   if (existsSync(canonical)) throw new ArchiveError("E_ARCHIVE_CUSTODY", "archive get: " + dir + " already exists");
   return canonical;
@@ -584,26 +585,27 @@ function ownerAlive(marker: string): boolean {
 }
 
 /**
- * The identity of p when it is a directory this user owns that holds a dead get's plaintext: a tombstone (judged by
- * name), or a directory whose marker is a small regular file, in exactly the form get writes, naming a dead owner.
- * Anything else, a symlinked, foreign, partly written or live marker included, is not a leftover.
+ * The identity of p when it is a directory this user owns that holds a dead get's plaintext: a tombstone whose marker,
+ * if any, names no live owner, or a directory whose marker is a small regular file, in exactly the form get writes,
+ * naming a dead owner. Anything else, a symlinked, foreign, partly written or live marker included, is not a leftover.
  */
 function deadSealedDir(p: string, name = basename(p)): { dev: number; ino: number } | undefined {
   try {
     const st = lstatSync(p);
     if (!st.isDirectory() || st.uid !== process.getuid!()) return undefined;
-    if (name.startsWith(LEFTOVER_TOMBSTONE)) return { dev: st.dev, ino: st.ino };
-    const fd = openSync(join(p, SEALED_MARKER), constants.O_RDONLY | constants.O_NOFOLLOW);
-    const buf = Buffer.alloc(4096);
-    let n = 0;
+    let marker = "";
     try {
-      if (!fstatSync(fd).isFile()) return undefined;
-      n = readSync(fd, buf, 0, buf.length, 0);
-    } finally {
-      closeSync(fd);
-    }
-    const marker = buf.subarray(0, n).toString("utf8");
-    return MARKER_FORMAT.test(marker) && !ownerAlive(marker) ? { dev: st.dev, ino: st.ino } : undefined;
+      const fd = openSync(join(p, SEALED_MARKER), constants.O_RDONLY | constants.O_NOFOLLOW);
+      try {
+        const buf = Buffer.alloc(4096);
+        if (fstatSync(fd).isFile()) marker = buf.subarray(0, readSync(fd, buf, 0, buf.length, 0)).toString("utf8");
+      } finally {
+        closeSync(fd);
+      }
+    } catch {}
+    const valid = MARKER_FORMAT.test(marker);
+    const dead = name.startsWith(LEFTOVER_TOMBSTONE) ? !(valid && ownerAlive(marker)) : valid && !ownerAlive(marker);
+    return dead ? { dev: st.dev, ino: st.ino } : undefined;
   } catch {
     return undefined;
   }

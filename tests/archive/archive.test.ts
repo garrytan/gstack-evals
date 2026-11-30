@@ -749,6 +749,14 @@ describe("put writes its --out pointer atomically", () => {
     expect(readdirSync(outDir)).toEqual(["pointer.json"]);
   });
 
+  test("a long --out file name that fits the filesystem still works", async () => {
+    const dir = makeRun("out-long", { "a.txt": "alpha\n" });
+    const pointerFile = join(work, "p".repeat(240) + ".json");
+    const got = await run(["put", dir, "--run", "out-long", "--loop", "review", "--recipients", cliRecipients("recipients-out-long.txt"), "--out", pointerFile]);
+    expect(got.code).toBe(0);
+    expect(parsePointer(readFileSync(pointerFile, "utf8")).run_id).toBe("out-long");
+  });
+
   test("a pointer that cannot be written says the run is archived, names the manifest and leaves no temporary file", async () => {
     const dir = makeRun("out-fail", { "a.txt": "alpha\n" });
     const outDir = join(work, "out-fail-dir");
@@ -763,7 +771,7 @@ describe("put writes its --out pointer atomically", () => {
 });
 
 describe("leftovers trusts only markers get wrote", () => {
-  test("symlinked, directory, malformed and cut-short markers are not leftovers; a tombstone is", async () => {
+  test("symlinked, directory, malformed and cut-short markers are not leftovers, nor is a tombstone a live get owns; a dead tombstone is", async () => {
     const root = mkdtempSync(join("/dev/shm", "archive-leftover-strict-"));
     try {
       const dead = await deadMarker();
@@ -779,14 +787,24 @@ describe("leftovers trusts only markers get wrote", () => {
       writeFileSync(join(root, "cut-short", SEALED_MARKER), dead.slice(0, 70));
       mkdirSync(join(root, LEFTOVER_TOMBSTONE + "crashed"));
       writeFileSync(join(root, LEFTOVER_TOMBSTONE + "crashed", "plain.txt"), "secret\n");
+      const stat = readFileSync("/proc/self/stat", "utf8");
+      mkdirSync(join(root, LEFTOVER_TOMBSTONE + "live"));
+      writeFileSync(join(root, LEFTOVER_TOMBSTONE + "live", SEALED_MARKER), "ab".repeat(32) + "\npid=" + process.pid + "\nstart=" + stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19] + "\n");
       expect(sealedLeftovers(root)).toEqual([join(root, LEFTOVER_TOMBSTONE + "crashed")]);
       const custody = join(work, "CUSTODY-strict.md");
       expect(removeLeftovers(custody, root)).toEqual([join(root, LEFTOVER_TOMBSTONE + "crashed")]);
-      expect(readdirSync(root).sort()).toEqual(["cut-short", "dir-marker", "linked", "malformed"]);
+      expect(readdirSync(root).sort()).toEqual([LEFTOVER_TOMBSTONE + "live", "cut-short", "dir-marker", "linked", "malformed"].sort());
       expect(readFileSync(custody, "utf8")).toContain("archive incident leftover " + join(root, LEFTOVER_TOMBSTONE + "crashed") + " removed=yes");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  test("a sealed get refuses a directory named like a tombstone", async () => {
+    const pointer = await put(makeRun("tomb-name", { "a.txt": "alpha\n" }), true);
+    const dir = join("/dev/shm", LEFTOVER_TOMBSTONE + crypto.randomUUID());
+    expect(await code(archiveGet({ pointer, dir, store: store(), identities: [sealedId], custody: join(work, "CUSTODY-tomb.md"), use: () => 0 }))).toBe("E_ARCHIVE_CUSTODY");
+    expect(existsSync(dir)).toBe(false);
   });
 
   test("a real sealed get's marker is in the form leftovers accepts once its owner is gone", async () => {
