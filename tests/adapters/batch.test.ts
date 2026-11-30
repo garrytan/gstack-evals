@@ -4,7 +4,7 @@
 // through reconcileLate, an unfinished batch at its whole reservation (never zero), and the batch-to-live fallback that
 // cancels first and fits the live retry inside the same cap.
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BatchError, batchJudgeRequest, batchWorstMicros, createBatchClient, type BatchProvider, type BatchRequest } from "../../src/adapters/batch.ts";
@@ -206,7 +206,7 @@ describe("Anthropic Message Batches", () => {
     expect(d.answers[0]!.stop).toMatchObject({ class: "natural" });
     expect(s.spend.settle(lease)).toMatchObject({ ok: true, close: { how: "settled", spent_micros: 4000 + 1360, unknown_micros: 0, usage: { input: 1400, output: 250, cache_read: 600 } } });
     const lines = readFileSync(s.journal, "utf8").trim().split("\n").map((l) => JSON.parse(l));
-    expect(lines.map((l) => l.event)).toEqual(["submit", "sent", "download"]);
+    expect(lines.map((l) => l.event + ":" + (l.batch_id === "*" ? "*" : "b"))).toEqual(["submit:b", "sent:b", "cancel:*", "download:b"]);
     expect(lines[0]).toMatchObject({ provider: "anthropic", reserved_micros: lease.reserved_micros, at: T0.toISOString() });
     expect(readFileSync(s.journal, "utf8")).not.toContain(KEY);
     expect(fake.calls.every((c) => c.auth === KEY)).toBe(true);
@@ -230,6 +230,40 @@ describe("Anthropic Message Batches", () => {
     fake.end("ended", [anthropicLine("zzz", "PASS", { input_tokens: 10, output_tokens: 1 })]);
     await expect(client2.download(lease2, two.batch_id)).rejects.toThrow(/E_BATCH_RESULT/);
     expect(batchFigures(s2.journal, lease2.lease_id).pending).toEqual([two.batch_id]);
+  });
+
+  test("a settled lease takes no new batch, even with reservation and time left: settle stops its submits first", async () => {
+    const fake = fakeProvider("anthropic");
+    const s = setup();
+    const lease = batchLease(s, "anthropic", [opus("a"), opus("b")]);
+    const client = createBatchClient({ provider: "anthropic", baseUrl: fake.url, apiKey: KEY, journal: s.journal, now: () => s.clock.now });
+    const { batch_id } = await client.submit(lease, [opus("a")]);
+    fake.end("ended", [anthropicLine("a", "PASS", { input_tokens: 10, output_tokens: 1 })]);
+    await client.download(lease, batch_id);
+    expect(s.spend.settle(lease)).toMatchObject({ ok: true, close: { spent_micros: 30 } });
+    const calls = fake.calls.length;
+    await expect(client.submit(lease, [opus("b")])).rejects.toThrow(/E_BATCH_LEASE.*cancel line/);
+    expect(fake.calls.length).toBe(calls);
+  });
+
+  test("a settle that lands between a submit's checks stops the batch before it is sent, and the batch closes at zero", async () => {
+    const fake = fakeProvider("anthropic");
+    const s = setup();
+    const lease = batchLease(s, "anthropic", [opus("a")]);
+    let reads = 0;
+    const client = createBatchClient({
+      provider: "anthropic",
+      baseUrl: fake.url,
+      apiKey: KEY,
+      journal: s.journal,
+      now: () => {
+        if (++reads === 2) appendFileSync(s.journal, JSON.stringify({ lease_id: lease.lease_id, batch_id: "*", event: "cancel", at: T0.toISOString() }) + "\n");
+        return s.clock.now;
+      },
+    });
+    await expect(client.submit(lease, [opus("a")])).rejects.toThrow(/E_BATCH_LEASE.*nothing was sent/);
+    expect(fake.calls).toEqual([]);
+    expect(s.spend.settle(lease)).toMatchObject({ ok: true, close: { spent_micros: 0 } });
   });
 
   test("a batch beyond what the lease's reservation has left after its earlier batches is refused before any line", async () => {

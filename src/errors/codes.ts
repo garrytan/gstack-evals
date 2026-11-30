@@ -5023,7 +5023,7 @@ export const CODES = {
   },
   E_BATCH_LEASE: {
     exit: 2,
-    meaning: "The batch client refused a call on a lease: it is not a batch lease metered by this client's journal, it expires before a batch sent now would finish the provider's 24-hour window, a cancel line has stopped its submits (a live fallback started), the batch is not in the journal or has no provider id yet, or it already has a download or ended line.",
+    meaning: "The batch client refused a call on a lease: it is not a batch lease metered by this client's journal, it expires before a batch sent now would finish the provider's 24-hour window, a cancel line has stopped its submits (the lease was settled or a live fallback started, which also stops a submit already being recorded before it is sent), the batch is not in the journal or has no provider id yet, or it already has a download or ended line.",
     fix: "Admit a new batch lease for new work. A batch whose provider id never arrived ended as send_unknown; its lease closes at its whole reservation through reconcileLate after it expires.",
     side_effects: NO_SPEND,
     retry_safe: true,

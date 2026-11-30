@@ -8,7 +8,9 @@
 //   batchWorstMicros: every request at its worst case at the highest batch rate in force at any moment of the lease's
 //   30-hour life (maxPriceOverWindow), so a dated price change inside the life never under-reserves.
 // - submit writes a submit line before anything leaves, a sent line once the provider accepts the batch, and refuses a
-//   batch the lease's reservation cannot hold beside the batches it already carries.
+//   batch the lease's reservation cannot hold beside the batches it already carries. Every line is fsynced before the act
+//   it records. settle stops a lease's submits before it reads the journal, and submit reads the journal again after its
+//   submit line, so a settled lease never sends another batch.
 // - download prices the result file's usage at the batch rate in force when the batch was submitted (priceAt, never
 //   retroactive) and writes one download line, or an ended line when the batch ended with no result file. A request the
 //   results do not account for, or one that succeeded with no usage, counts at its worst case.
@@ -21,11 +23,9 @@
 // The API key is passed in by the caller, read from its env name; it is sent only as the provider's auth header and never
 // written to the journal, a result or an error message.
 import { createHash, randomBytes } from "node:crypto";
-import { appendFileSync, mkdirSync } from "node:fs";
-import { dirname } from "node:path";
 import type { ReasonCode } from "../errors/codes.ts";
 import { maxPriceOverWindow, priceAt, priceRequest, PriceError, reservationMicros, usageCost, type ChatPrice, type RequestPrice } from "../runner/pricing/prices.ts";
-import { batchFigures, batchLines, BATCH_REFUSED, STOP_SUBMITS, type BatchLine, type SpendLease } from "../runner/spend.ts";
+import { appendBatchLine, batchFigures, batchLines, BATCH_NOT_SENT, BATCH_REFUSED, STOP_SUBMITS, type BatchLine, type SpendLease } from "../runner/spend.ts";
 import type { ProviderStop, TokenUsage } from "../types.ts";
 import { JUDGE_ROUTE, judgeAnswer, panelRequest, providerStop } from "./judge.ts";
 
@@ -133,10 +133,7 @@ export function createBatchClient(o: BatchClientOptions) {
   const base = o.baseUrl.replace(/\/+$/, "");
   const headers = (json = true): Record<string, string> => ({ ...(json ? { "content-type": "application/json" } : {}), ...(o.provider === "anthropic" ? { "x-api-key": o.apiKey, "anthropic-version": "2023-06-01" } : { authorization: "Bearer " + o.apiKey }) });
 
-  const write = (line: BatchLine) => {
-    mkdirSync(dirname(o.journal), { recursive: true });
-    appendFileSync(o.journal, JSON.stringify(line) + "\n");
-  };
+  const write = (line: BatchLine) => appendBatchLine(o.journal, line);
 
   async function call(method: string, url: string, body?: string | FormData, json = true): Promise<Reply> {
     try {
@@ -186,6 +183,11 @@ export function createBatchClient(o: BatchClientOptions) {
     const batch_id = "lb_" + randomBytes(8).toString("hex");
     const line = (l: Omit<BatchLine, "lease_id" | "batch_id" | "at">) => write({ lease_id: lease.lease_id, batch_id, at: now().toISOString(), ...l } as BatchLine);
     line({ event: "submit", provider: o.provider, reserved_micros: worst.total, requests: worst.requests });
+    const after = batchFigures(o.journal, lease.lease_id);
+    if (after.submits_stopped || after.cancelled.length) {
+      line({ event: "ended", state: BATCH_NOT_SENT });
+      throw new BatchError("E_BATCH_LEASE", "lease " + lease.lease_id + " stopped its submits (a settle or a live fallback) while this batch was being recorded, so nothing was sent");
+    }
     let created: Reply;
     if (o.provider === "anthropic") {
       created = await call("POST", base + "/v1/messages/batches", JSON.stringify({ requests: requests.map((r) => ({ custom_id: r.custom_id, params: r.body })) }));

@@ -13,13 +13,14 @@
 // batches and stops its submits in the journal first; admitBeside then opens the live retry's lease beside the batch
 // lease, on the same line item. The batch lease stays open at its whole reservation until its batches end and it closes,
 // so the item's cap bounds the held batch and the live retry together, and a retry that does not fit is a cap stop.
-import { existsSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
+import { dirname } from "node:path";
 import type { ReasonCode } from "../errors/codes.ts";
 import type { TokenUsage } from "../types.ts";
 import { importSettlement, openLease, reconcileLease, settleLease, type RequireAdmission } from "./ledger/ledger.ts";
 import type { LocalLedger } from "./ledger/local.ts";
 import { isMicros, usd } from "./ledger/money.ts";
-import { LedgerError, type CloseFile, type Quote } from "./ledger/record.ts";
+import { LedgerError, syncDir, type CloseFile, type Quote } from "./ledger/record.ts";
 
 export const CAP_STOP_EXIT = 10;
 /** A batch or L1 lease's life: a provider's 24-hour batch window, or a try of up to a day, plus a margin; under the ledger's 7-day maximum. */
@@ -83,8 +84,12 @@ export interface BatchLine {
   http_status?: number;
 }
 
-/** The ended state of a batch the provider refused to create: the only batch ending that closes at zero. */
+/** The ended state of a batch the provider refused to create. */
 export const BATCH_REFUSED = "refused";
+/** The ended state of a batch the client stopped before sending, because the lease's submits were stopped after its submit line. */
+export const BATCH_NOT_SENT = "not_sent";
+/** The two batch endings that close at zero, and only for a batch with no sent line: nothing reached the provider, or it made nothing. */
+const ZERO_ENDINGS = new Set([BATCH_REFUSED, BATCH_NOT_SENT]);
 /** The cancel line's batch id that stops a lease's submits. */
 export const STOP_SUBMITS = "*";
 
@@ -110,13 +115,27 @@ function readLines<T>(path: string): T[] {
   });
 }
 
+/** Appends one journal line and fsyncs it, and its directory when the file is new, so the line is on disk before the act it records. */
+export function appendBatchLine(journal: string, line: BatchLine): void {
+  const fresh = !existsSync(journal);
+  if (fresh) mkdirSync(dirname(journal), { recursive: true });
+  const fd = openSync(journal, "a");
+  try {
+    writeSync(fd, JSON.stringify(line) + "\n");
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  if (fresh) syncDir(dirname(journal));
+}
+
 /** Every journal line of one lease, in order. */
 export const batchLines = (journal: string, lease_id: string): BatchLine[] => readLines<BatchLine>(journal).filter((l) => l.lease_id === lease_id);
 
 /**
  * What a batch journal says about one lease: every batch it submitted, the spend of the ones that are done, the ones with a
- * cancel line, and whether its submits are stopped. A batch the provider refused to create is done at zero; a refused
- * line after a sent line is not believed, and counts as no result.
+ * cancel line, and whether its submits are stopped. A batch the provider refused to create, or one the client stopped
+ * before sending, is done at zero; such a line after a sent line is not believed, and counts as no result.
  */
 export function batchFigures(journal: string, lease_id: string): { batches: number; pending: string[]; spent_micros: number; usage: TokenUsage; no_result: string[]; cancelled: string[]; submits_stopped: boolean } {
   const lines = batchLines(journal, lease_id);
@@ -138,7 +157,7 @@ export function batchFigures(journal: string, lease_id: string): { batches: numb
       const ended = lines.filter((l) => l.event === "ended" && l.batch_id === id);
       if (!ended.length) continue;
       const sent = lines.some((l) => l.event === "sent" && l.batch_id === id);
-      if (sent || ended.some((l) => l.state !== BATCH_REFUSED)) noResult.push(id);
+      if (sent || ended.some((l) => !ZERO_ENDINGS.has(l.state ?? ""))) noResult.push(id);
       done.add(id);
     }
   }
@@ -175,6 +194,16 @@ const refusal = (error: unknown): { ok: false; code: ReasonCode; exit: 2 | 10; m
   if (!(error instanceof LedgerError)) throw error;
   return { ok: false, code: error.code, exit: error.code === "CAP_STOP" ? CAP_STOP_EXIT : 2, message: error.message };
 };
+
+/**
+ * Writes the lease's stop-submits line before settle or reconcileLate reads its journal. The batch client writes a batch's
+ * submit line and then reads the journal for this line before it sends, so of a settle and a submit that race, at least
+ * one sees the other: the settle finds the batch pending, or the submit stops before anything is sent. A settled lease
+ * never takes another batch.
+ */
+function stopSubmits(journal: string, lease_id: string): void {
+  if (!batchFigures(journal, lease_id).submits_stopped) appendBatchLine(journal, { lease_id, batch_id: STOP_SUBMITS, event: "cancel", at: new Date().toISOString() });
+}
 
 export function createSpend(ctx: SpendContext) {
   const now = () => (ctx.now ? ctx.now() : new Date());
@@ -219,7 +248,7 @@ export function createSpend(ctx: SpendContext) {
   }
 
   /**
-   * Closes a lease from its metered journal. There is no usage argument: what was spent is what the proxy, the batch
+   * Closes a lease from its metered journal; on a batch lease it first stops the lease's submits (stopSubmits). There is no usage argument: what was spent is what the proxy, the batch
    * journal or the L1 ledger metered. A batch that is not done is E_SPEND_PENDING and stays open at its reservation.
    */
   function settle(lease: SpendLease): Settled {
@@ -231,6 +260,7 @@ export function createSpend(ctx: SpendContext) {
       if (now() >= new Date(lease.expires_at)) return { ok: false, code: "E_SPEND_LATE", message: "lease " + lease.lease_id + " expired at " + lease.expires_at + "; its spend closes through reconcileLate with the owner's words, never through settle" };
       let figures: { spent_micros: number; unknown_micros: number; unknown_calls: number; usage: TokenUsage };
       if (lease.route.kind === "batch") {
+        stopSubmits(lease.route.journal, lease.lease_id);
         const b = batchFigures(lease.route.journal, lease.lease_id);
         if (b.batches === 0) return { ok: false, code: "E_SPEND_PENDING", message: "lease " + lease.lease_id + " has no submitted batch in " + lease.route.journal + "; it stays open at " + usd(lease.reserved_micros) };
         if (b.pending.length) return { ok: false, code: "E_SPEND_PENDING", message: "lease " + lease.lease_id + " waits on batch " + b.pending.join(", ") + "; it stays open at its full " + usd(lease.reserved_micros) + " until every batch is done" };
@@ -257,6 +287,7 @@ export function createSpend(ctx: SpendContext) {
     try {
       let spent: number;
       if (lease.route.kind === "batch") {
+        stopSubmits(lease.route.journal, lease.lease_id);
         const b = batchFigures(lease.route.journal, lease.lease_id);
         if (b.pending.length) return { ok: false, code: "E_SPEND_PENDING", message: "lease " + lease.lease_id + " still waits on batch " + b.pending.join(", ") + "; it stays committed at " + usd(lease.reserved_micros) };
         spent = b.batches === 0 || b.no_result.length ? Math.max(lease.reserved_micros, b.spent_micros) : b.spent_micros;

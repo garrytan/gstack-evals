@@ -194,7 +194,7 @@ function createExclusive(path: string, text: string): boolean {
 }
 
 /** fsyncs a directory so a new entry in it survives a crash. File systems that cannot fsync a directory (some FUSE mounts) are skipped. */
-function syncDir(dir: string): void {
+export function syncDir(dir: string): void {
   const fd = openSync(dir, "r");
   try {
     fsyncSync(fd);
