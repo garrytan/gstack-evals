@@ -1,0 +1,35 @@
+{
+  "note": "The Codex image check for the weekly Sol wing (pre-run change 6). Each task's SWE-rebench image built with part R's task setup (B1's lines plus Codex 0.170.0) and `codex --version`, run inside it with no network, printed codex-cli 0.170.0. The 130 S390 tasks are all among B2's 183 run tasks, whose record (b2, folded here by its fields and the sha256 of the record file in the gstack-evals Captain drive, handoffs/GEVA-569/images-sol.jsonl) passed all 183. The three smoke and pilot tasks are not among B2's, so GEVA-612 ran lanes/test-first/images.ts buildImages on them keyless on 2026-11-29 (smoke rows; Harbor 0.25.0 at f3a5a923).",
+  "task_setup_sha256": "153dca92670706a3c13c8d45167a78712073472cb5b4410506f04136a3146488",
+  "b2": {
+    "record_sha256": "bb5e0b434369ee463212c79779297ec79f5aa79a31b2105ecd7f9e51026de1ad",
+    "ok": true,
+    "tasks": 183,
+    "passed": 183,
+    "rows_sha256": "6ca538d08fccdfd66369f8a77f38eb4fdd7c19fa7066bd018694a12294bdf929",
+    "task_setup_sha256": "153dca92670706a3c13c8d45167a78712073472cb5b4410506f04136a3146488"
+  },
+  "smoke": {
+    "rows_sha256": "43a0ad09a35e0a5e199f75d85da89f54560bd28b1c49406d06c6a2b6653378b6",
+    "rows": [
+      {
+        "task": "psd-tools__psd-tools-593",
+        "image": "sha256:2781b29144410a4956154719a418ef067824e0fd419220daffe94c9602bdcf51",
+        "version": "codex-cli 0.170.0",
+        "pass": true
+      },
+      {
+        "task": "BerriAI__litellm-16526",
+        "image": "sha256:a60a3a934432f00a0e84699e9502b8791f9cebcf38c100c251bfe60283dd5fbf",
+        "version": "codex-cli 0.170.0",
+        "pass": true
+      },
+      {
+        "task": "schemathesis__schemathesis-3195",
+        "image": "sha256:0c1d61679001e6f6441314b1bbe141798af4c0cd980322247f8e470ff1b51968",
+        "version": "codex-cli 0.170.0",
+        "pass": true
+      }
+    ]
+  }
+}

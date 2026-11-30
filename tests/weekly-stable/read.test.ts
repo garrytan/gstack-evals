@@ -5,7 +5,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pulledInputs } from "../../lanes/delivery-route/table.ts";
-import { MODEL, S390, SOL_LINE } from "../../lanes/weekly-stable/pins.ts";
+import { MODELS, S390, SOL_LINE } from "../../lanes/weekly-stable/pins.ts";
+const MODEL = MODELS.opus;
 import { buildWeeklyTable, clusterStat, costRatio, look, pairsOf, pilotCheck, reading, recomputedHold, resultsMarkdown, smokeCheck, vsNone, weekRecord, type Pair, type WeeklyRow } from "../../lanes/weekly-stable/read.ts";
 
 const FIX = join(import.meta.dir, "fixtures"), CAPTURED = join(import.meta.dir, "../delivery-route/fixtures/b1f-sessions"), roots: string[] = [];
