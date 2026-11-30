@@ -143,12 +143,13 @@ Every default keeps a frozen preregistration's run as it was: same options, same
   key's task carries TOLD_PR_SHA256 as told_sha256 and the pr.md's sha256 as pr_sha256; arm.json's told block and
   units.json record the template's sha256 and each unit's pr_sha256. Left out, every prompt, key and record is today's.
 
-run.json records max_turns and session_kind, and arm_session_kinds, allowance_usd and reader_map (its sha256 and gstack commit) when they
-are set. A `--host codex` run also records host, codex_arms_sha256 and, under `--upstream`, upstream "keyless"; a resume
+run.json records max_turns and session_kind, and arm_session_kinds, allowance_usd, reader_map (its sha256 and gstack commit),
+voice (false under --no-voice) and queue_reservations (true under --queue-reservations) when they are set. A `--host codex` run also records host, codex_arms_sha256 and, under `--upstream`, upstream "keyless"; a resume
 that adds or drops `--upstream` is refused (E_CACHE_STALE), since a keyless check's cells never count as results. --resume with other values than run.json records is refused before anything runs, and run.json stays as it was
 (E_CACHE_STALE). A setting off its default also joins the session key, so a cell run under another value is never
-reused. The allowance is the exception: it joins the key only in a --cap-stops run (below), and otherwise only the
-run.json check refuses a resume under another allowance.
+reused. The allowance and the reservation queue are the exceptions: the allowance joins the key only in a --cap-stops run
+(below), and --queue-reservations joins no key, so otherwise only the run.json check refuses a resume under another
+allowance or queue setting.
 
 ## Cap stops and reader rows (R2 build)
 

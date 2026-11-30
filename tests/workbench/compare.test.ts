@@ -864,3 +864,32 @@ describe("final hardening before try 0 (GST-4300)", () => {
   });
 });
 
+
+describe("coverage gaps before standing loops", () => {
+  // Value: protects=a candidate win where the no-gstack arm scored on one task of twelve is inconclusive, never a keep, because a keep needs every no-gstack cell scored; fails_when=one scored no-gstack session is enough for a keep; why_new=a /ship outside voice on partial no-gstack coverage under --allow-coverage-gaps (deferred before standing loops); seam=runTry's summarize; no_claim=none beyond protects
+  test("a win with the no-gstack arm scored on only part of the dev slice is inconclusive, never a keep", async () => {
+    const s = await afterTryZero({ fake: { calls: [], failArm: { role: "none", failure: "timeout", tasks: 11 } } });
+    expect(await runTry(s.loop, { skill_sha: GOOD, plan: PLAN }, s.deps)).toBe(0);
+    const row = s.rows().at(-1)!;
+    expect(s.fake.calls.at(-1)).toEqual({ stage: "grid", arms: ["candidate", "none"], tasks: 12 });
+    expect((row.models as { none_mean: number | null }[])[0]!.none_mean).not.toBeNull();
+    expect(row).toMatchObject({ kind: "result", outcome: "inconclusive", best_after: BASE, models: [{ outcome: "inconclusive", failures: { none: { timeout: 11 } } }] });
+  });
+
+  // Value: protects=a grid that leaves no task scored in both best and candidate still archives its outputs and caches its complete best and no-gstack arms before the comparison stops the try, so the next try reuses them; fails_when=the empty comparison throws first and the paid best and no-gstack arms are rerun; why_new=a /ship outside voice on the empty-pair throw under --allow-coverage-gaps (deferred before standing loops); seam=runTry's archive, cache and compare order; no_claim=none beyond protects
+  test("a grid with no scored candidate pair archives and caches its complete arms before it stops at compare", async () => {
+    const s = await opened({ fake: { calls: [], timeoutCandidate: { model: "claude-opus-5-5", tasks: 12 } } });
+    expect(await runTry(s.loop, { skill_sha: BASE, plan: "how noisy is one try|sets the noise floor|keep if delta > noise" }, s.deps)).toBe(2);
+    expect(s.rows().at(-1)).toMatchObject({ kind: "incomplete", code: "E_TRY_INCOMPLETE", stage: "compare", grid_ran: true });
+    const cache = loopPaths(s.loop).cache;
+    expect(readdirSync(cache).map((f) => JSON.parse(readFileSync(join(cache, f), "utf8")).role).sort()).toEqual(["best", "none"]);
+    const objects = join(loopPaths(s.loop).archive, "objects");
+    const manifests = readdirSync(objects, { recursive: true }).map(String).filter((f) => f.length > 3).map((f) => readFileSync(join(objects, f), "utf8")).filter((t) => t.includes('"schema":1') && t.includes('"run":'));
+    expect(manifests.some((t) => t.includes("grid-claude"))).toBe(true);
+    s.fake.timeoutCandidate = undefined;
+    expect(await runTry(s.loop, { skill_sha: BASE, plan: "how noisy is one try|sets the noise floor|keep if delta > noise" }, s.deps)).toBe(0);
+    expect(s.fake.calls.at(-1)).toEqual({ stage: "grid", arms: ["best", "candidate"], tasks: 12 });
+    expect(s.rows().at(-1)).toMatchObject({ kind: "result", outcome: "noise_floor", models: [{ none_reused: true }] });
+  });
+});
+
