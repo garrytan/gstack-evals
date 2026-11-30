@@ -57,13 +57,13 @@ Under the original single-lease try-0 check in `src/workbench/loop.ts` (`(2 + 3 
    - Steady-state tries 1 to 20 (`1 smoke + 14 candidate`): `15 * $5.50 = $82.50 <= $100.00`.
    - Uncached try 0 smoke (`candidate` + `best` on `#3596`): `2 * $5.50 = $11.00 <= $100.00`.
    - Uncached try 0 grid arms (`none`, `best`, `candidate` sequentially, each in its own step directory `grid-claude-<arm>` under its own settled lease): `14 * $5.50 = $77.00 <= $100.00` each.
-3. **Budget headroom inside the existing $200 cap ($198.45 left).** Even if try 0 averages R2's $3.36 per gstack session (~$112 total across smoke, `none`, `best`, and `candidate`), ~$86 remains on `loop-review-units-r1`, so try 1's $5.50 smoke lease (~$3.50 actual) and $77.00 candidate grid lease still admit cleanly without raising the cap.
+3. **Budget headroom inside the existing $200 cap ($198.45 left).** Counting the standalone Tier 1 smoke first (2 gstack sessions, $11.00 lease, ~$6.72 at R2's $3.36 mean) plus try 0 (2 smoke + 28 gstack grid sessions at ~$3.36 plus 14 plain Opus `none` sessions at ~$0.38 = ~$106.12), combined spend before try 1 is ~$112.84, leaving ~$85.61 on `loop-review-units-r1`. Try 1's $5.50 smoke lease (~$3.36 actual) then leaves ~$82.25, admitting try 1's $77.00 candidate grid lease (~$47.04 actual) with ~$35 spare. Because try 1's grid lease needs $77.00 left after try 1 smoke (so total spend across standalone smoke, try 0, and try 1 smoke must stay at or under $121.45, about $3.52 per gstack session at $0.38 for `none`), if standalone smoke or try 0 settles leaving under $82.50 before try 1, stop cleanly before starting try 1 and report to the owner rather than triggering a cap stop mid-try.
 4. **Live verification order after merge.** Run live `#3596` smoke first at the $11.00 lease (`gstack-evals smoke --tier 1 --loop <dir> --run`) to verify completed single-session cost, clean JSON parse, `opened: true`, and `review-army.md` exposure before running try 0 and try 1.
 
 ## Carried-over frozen items
 
 - **Dev slice (14 units, `gsta167-14pr`):** identical tasks and digests to v2 (`#3596` first; MDD 0.225 at SD 0.30, below the 0.25 decision effect).
-- **Sealed held-out slice (30 units):** identical 30 SHA-256 digests in [loop.json](loop.json), 0 overlap with `gsta167-14pr`, bodies frozen solely in private Drive (`project-user-gstack-evals-garry-tan/review-units-r1-heldout/suite.json`, SHA-256 `fee4c9de0319756b96c562d35c39a004efcae2208403ca461dcb2356478fe2b5`).
+- **Sealed held-out slice (30 units):** identical 30 SHA-256 digests in [loop.json](loop.json), 0 overlap with `gsta167-14pr`, bodies frozen solely in private Drive (SHA-256 `fee4c9de0319756b96c562d35c39a004efcae2208403ca461dcb2356478fe2b5`).
 - **Deterministic grader:** `scripts/workbench/review-units-grader.ts` pinned at SHA-256 `9ab8b1f9ec03d97df793a8b33859470d16ab67d9a420cc431d95319d3d426e0d`.
 - **Try-1 candidate edit:** the same four-line severity-promotion edit in `garrytan/gstack` `review/SKILL.md.tmpl` (regenerated into `review/SKILL.md`, local clone only, never pushed).
 
