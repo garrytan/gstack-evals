@@ -14,7 +14,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { basename, isAbsolute, join, resolve, sep } from "node:path";
 import { canonical, judgeKey, sessionKey, SESSION_KEY_PARTS, type SessionKey, type SessionKeyInput } from "../trial/cache.ts";
-import { sessionDir, type ReviewEntry } from "../trial/review/run.ts";
+import { capStopFile, sessionDir, type ReviewEntry } from "../trial/review/run.ts";
 import { loadSuite, resolveUnit, SUITES_DIR } from "../../lanes/review-noloss/suite.ts";
 import { CAP_STOP_EXIT } from "../runner/spend.ts";
 import type { L1SessionRow, TrialRecord } from "../types.ts";
@@ -340,7 +340,7 @@ export function reviewUnitsRunner(c: LoopConfig & { runner: ReviewUnitsRunnerCon
         }
         const code = await exec(argvFor(req, g.host, g.models.map((m) => m.id)), { cwd: o.root, env: o.env ?? process.env, log, ...(req.deadline_ms !== undefined ? { deadline_ms: req.deadline_ms } : {}) });
         const journal = journalEntries(out);
-        if (code !== 0) throw new (code === CAP_STOP_EXIT ? RunnerCapStop : Error)("review-units exited " + code + (journal.length ? " after journaling " + journal.length + " session(s); a stopped grid is incomplete, and its outputs stay in " + out : " with no session journaled") + "; see " + log);
+        if (code !== 0) throw new (code === CAP_STOP_EXIT || existsSync(capStopFile(out)) ? RunnerCapStop : Error)("review-units exited " + code + (journal.length ? " after journaling " + journal.length + " session(s); a stopped grid is incomplete, and its outputs stay in " + out : " with no session journaled") + "; see " + log);
         const unitsFile = join(out, "units.json");
         const taskDir = new Map(existsSync(unitsFile) ? (JSON.parse(readFileSync(unitsFile, "utf8")) as { units: { id: string; task: string }[] }).units.map((u) => [u.id, u.task]) : []);
         for (const e of journal) {
@@ -516,20 +516,22 @@ export const GRADER_RUNTIMES: readonly string[] = ["bun", "node", "deno", "pytho
 
 /**
  * The argv token that is a command grader's script: argv[1] when argv[0]'s basename is one of GRADER_RUNTIMES, so
- * ["bun", "score.ts"] runs score.ts, otherwise argv[0], the executable itself. A runtime flag or subcommand before the
+ * ["bun", "score.ts"] runs score.ts, otherwise argv[0], the executable itself, written as a path (["./score.sh"]): a bare
+ * name would be looked up on PATH when it runs, not read from the checkout the pin hashed. A runtime flag or subcommand before the
  * script (["node", "--x", "score.js"], ["bun", "run", "score.ts"]) is not searched past: a flag names no script, and a
  * subcommand is read as the script, so its pin fails.
  */
 export function graderScript(argv: readonly string[]): string | null {
-  const script = GRADER_RUNTIMES.includes(basename(argv[0] ?? "")) ? argv[1] : argv[0];
-  return script && !script.startsWith("-") ? script : null;
+  const direct = !GRADER_RUNTIMES.includes(basename(argv[0] ?? ""));
+  const script = direct ? argv[0] : argv[1];
+  return script && !script.startsWith("-") && !(direct && !script.includes("/")) ? script : null;
 }
 
 /** Why a command grader's pinned code is not what runs, or null: its script (graderScript), read from root, must hash to its sha256. */
 export function graderPinProblem(g: GraderConfig, root: string): string | null {
   if (g.kind !== "command") return null;
   const script = graderScript(g.argv);
-  if (script === null) return "grader " + g.id + "'s argv " + JSON.stringify(g.argv) + " names no script: write it as [<runtime>, <script>, ...] with the script right after one of " + GRADER_RUNTIMES.join(", ") + ", or as [<script>, ...]";
+  if (script === null) return "grader " + g.id + "'s argv " + JSON.stringify(g.argv) + " names no script: write it as [<runtime>, <script>, ...] with the script right after one of " + GRADER_RUNTIMES.join(", ") + ", or as [<path to the script>, ...] such as [\"./score.sh\"]";
   const path = resolve(root, script);
   const pinned = existsSync(path) && statSync(path).isFile() && sha(readFileSync(path)) === g.sha256;
   return pinned ? null : "grader " + g.id + "'s script " + path + " does not hash to its pinned sha256 " + g.sha256 + ", so its scores would come from code the cached arms were not graded with";

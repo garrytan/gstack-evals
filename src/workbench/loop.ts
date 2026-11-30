@@ -64,7 +64,7 @@ export type GraderConfig =
   | { kind: "native"; id: string }
   /**
    * A scorer command that reads sessions.jsonl and writes scores.jsonl. sha256 pins its script: argv[1] when argv[0] is a
-   * runtime such as bun, node or python3, otherwise argv[0] (graderScript in arms.ts).
+   * runtime such as bun, node or python3, otherwise argv[0] written as a path (graderScript in arms.ts).
    */
   | { kind: "command"; id: string; argv: string[]; sha256: string };
 

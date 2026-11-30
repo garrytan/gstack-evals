@@ -14,7 +14,7 @@ import type { HostRig } from "../../../src/skill-eval/cli/run-host.ts";
 import { removeTree } from "../../../src/trial/cleanup.ts";
 import * as ceoCli from "../../../src/trial/review/ceo-cli.ts";
 import { autoplanCeoExposure, findingsWrittenTranscript, CEO_EXPOSURE_SHA256, handoffNamed } from "../../../src/trial/review/ceo-exposure.ts";
-import { readReviewJournal, runReviewUnits, type PreparedUnit, type ReviewRunInput } from "../../../src/trial/review/run.ts";
+import { capStopFile, readReviewJournal, runReviewUnits, type PreparedUnit, type ReviewRunInput } from "../../../src/trial/review/run.ts";
 import { buildUnitRepo, buildUnitTree, unitTaskId } from "../../../src/trial/review/unit.ts";
 import type { AgentSession } from "../../../src/trial/sandbox.ts";
 import { copyNamed, type AgentOutcome } from "../../../src/trial/trial.ts";
@@ -443,6 +443,14 @@ async function ceoRun(out: string, unit: PreparedUnit, capPass: number | null, c
     removeTree(h.dir);
   }
 }
+
+describe("a cap stop is recorded the moment it happens (GST-4351 review)", () => {
+  test("cap-stops.ndjson names the cap-stopped cell, so a caller that kills the run at its deadline still sees the cap stop", async () => {
+    const out = durable();
+    await ceoRun(out, unitFixture(), 1, []);
+    expect(readFileSync(capStopFile(out), "utf8").trim().split("\n").map((l) => JSON.parse(l).cell?.pass)).toEqual([1]);
+  }, 60_000);
+});
 
 describe("item 2 (note 17): --resume never reruns a cell a cap stop ended", () => {
   // Value: protects=a cap stop is never retried: the resume carries the stopped cell with its settled spend into stops.json and runs only never-started cells; fails_when=the resume reruns the stopped cell, or rewrites stops.json without it and drops its spend from rows; why_new=GST-1437 item 2, #225 note 17; seam=runReviewUnits on a prior ceo-outcome out dir; no_claim=the CLI's flag parsing

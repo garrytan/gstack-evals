@@ -7,7 +7,8 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { REPO_ROOT } from "../../src/cli.ts";
-import { graderPinProblem, graderScript, l1Runner, LAUNCH_UNBOUND_EXIT, reviewUnitsRunner, smokeCellProblems, type ArmRequest, type Exec } from "../../src/workbench/arms.ts";
+import { capStopFile } from "../../src/trial/review/run.ts";
+import { DEADLINE_EXIT, graderPinProblem, graderScript, l1Runner, LAUNCH_UNBOUND_EXIT, reviewUnitsRunner, RunnerCapStop, smokeCellProblems, type ArmRequest, type Exec } from "../../src/workbench/arms.ts";
 import type { LoopConfig } from "../../src/workbench/loop.ts";
 import { loopConfig } from "./helpers.ts";
 
@@ -106,6 +107,7 @@ describe("the grader pin is bound to the script argv runs (GST-4351)", () => {
     expect(graderScript(["bun", "score.ts", "--x"])).toBe("score.ts");
     expect(graderScript(["/usr/bin/python3", "score.py"])).toBe("score.py");
     expect(graderScript(["./score.sh", "data.json"])).toBe("./score.sh");
+    expect(graderScript(["score.sh", "data.json"])).toBeNull();
     expect(graderScript(["node", "--inspect", "score.js"])).toBeNull();
     expect(graderScript(["bun"])).toBeNull();
     expect(graderScript([])).toBeNull();
@@ -120,9 +122,24 @@ describe("the grader pin is bound to the script argv runs (GST-4351)", () => {
     const pinned = sha("export const v = 1;\n");
     expect(graderPinProblem(g(["bun", "pinned.ts"], pinned), root)).toBeNull();
     expect(graderPinProblem(g(["bun", "score.ts", "pinned.ts"], pinned), root)).toMatch(/^grader scorer's script .*score\.ts does not hash to its pinned sha256/);
-    expect(graderPinProblem(g(["run.sh", "pinned.ts"], pinned), root)).toMatch(/script .*run\.sh does not hash/);
-    expect(graderPinProblem(g(["run.sh"], sha("#!/bin/sh\n")), root)).toBeNull();
+    expect(graderPinProblem(g(["./run.sh", "pinned.ts"], pinned), root)).toMatch(/script .*run\.sh does not hash/);
+    expect(graderPinProblem(g(["./run.sh"], sha("#!/bin/sh\n")), root)).toBeNull();
+    expect(graderPinProblem(g(["run.sh"], sha("#!/bin/sh\n")), root)).toMatch(/names no script/);
     expect(graderPinProblem(g(["bun", "--smol", "pinned.ts"], pinned), root)).toMatch(/names no script/);
+  });
+});
+
+describe("a review-units cap stop survives the try's deadline (GST-4351 review)", () => {
+  test("a run stopped at the deadline after a session hit the cap raises a cap stop, not a plain failure", async () => {
+    const c = loopConfig();
+    const run = (capped: boolean) => reviewUnitsRunner(c as never, { root: "/repo", exec: async (argv) => {
+      const out = argv[argv.indexOf("--out") + 1]!;
+      mkdirSync(out, { recursive: true });
+      if (capped) writeFileSync(capStopFile(out), JSON.stringify({ cell: { model: "claude-opus-5-5", arm: "candidate", unit: "t1", pass: 1 } }) + "\n");
+      return DEADLINE_EXIT;
+    } }).run(request(scratch(), c));
+    await expect(run(true)).rejects.toBeInstanceOf(RunnerCapStop);
+    await expect(run(false)).rejects.not.toBeInstanceOf(RunnerCapStop);
   });
 });
 
