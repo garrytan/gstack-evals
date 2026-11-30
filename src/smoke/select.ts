@@ -1,14 +1,18 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
 // Which lanes gstack-evals smoke runs (workbench plan v2, section 3.4; R65). Frozen lanes, listed in
 // scripts/frozen-lanes.txt, are always skipped. --changed picks the non-frozen lanes whose folder a branch touches, and every
-// non-frozen lane when the smoke itself or the frozen list changed.
+// non-frozen lane when the smoke itself, the frozen list or the shared code its targets use changed.
 import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 
 export const FROZEN_FILE = "scripts/frozen-lanes.txt";
-/** Paths whose change selects every non-frozen lane: the smoke's own code and tests, and the frozen list. */
-export const SMOKE_PATHS = ["src/smoke/", "tests/smoke/", FROZEN_FILE];
+/**
+ * Paths whose change selects every non-frozen lane: the smoke's own code and tests, the frozen list, and the shared code
+ * the targets build on (the judge adapter and fake host, the workbench loop code, the ledger and pricing, and the frozen
+ * eng-review lane whose test planner eng-build's grader uses).
+ */
+export const SMOKE_PATHS = ["src/smoke/", "tests/smoke/", FROZEN_FILE, "src/adapters/", "src/workbench/", "src/runner/", "lanes/eng-review/"];
 
 export function frozenLanes(root: string): string[] {
   const path = join(root, FROZEN_FILE);

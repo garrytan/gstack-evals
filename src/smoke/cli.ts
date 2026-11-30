@@ -1,9 +1,9 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
 // gstack-evals smoke: the inner-loop smoke tier (workbench plan v2, section 3.4; GST-3227). Tier 0 is keyless and runs in
 // seconds: every non-frozen lane's arms and judge, and every open workbench loop's arms, on 3 fixed units against a fake
-// upstream (target.ts). Tier 1 is real models, 1 unit per arm and model, for one workbench loop, inside the try's cap on
-// the loop's own item (tier1.ts).
-import { mkdtempSync, rmSync } from "node:fs";
+// upstream (target.ts). Tier 1 is real models, 1 unit per arm and model, for one workbench loop, sized to fit inside one
+// try's cap and spent on the loop's own item (tier1.ts).
+import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { REPO_ROOT } from "../cli.ts";
@@ -27,11 +27,13 @@ units against a fake upstream. Per arm and unit it checks that the arm starts, t
 grader reads a well-formed reply and rejects a malformed one, and the judge path returns a well-formed label.
   --lanes <a,b>     only these lanes; a frozen lane (scripts/frozen-lanes.txt) is skipped and says so
   --changed         only the non-frozen lanes this branch touches against --base (default origin/main), or every one
-                    when src/smoke/, tests/smoke/ or the frozen list changed
-  --loops <root>    also every open loop under a compare root (<root>/<skill>/<loop id>)
+                    when src/smoke/, tests/smoke/, the frozen list or the shared code the targets use changed
+                    (src/adapters/, src/workbench/, src/runner/, lanes/eng-review/)
+  --loops <root>    also every open loop under a compare root (<root>/<skill>/<loop id>), or one loop dir
 
 Tier 1 (real models): 1 unit per arm (none excepted) and model for one loop, sized from the loop's smoke_session_usd
-and leased at its session allowance on the loop's own item, inside the try's cap. Without --run it prints the plan and
+and leased at its session allowance on the loop's own item, admitted only when the item still holds a whole try's
+worst case. A standalone --run's spend shows in the ledger item only, not in the loop's attempt log. Without --run it prints the plan and
 the admission and spends nothing. With --run it spends: each host's sessions run on their own lease and the first
 failure stops the smoke with nothing else spent. compare try runs the same smoke as its own first step, so --run is
 for checking a loop's harness before its first try.
@@ -125,7 +127,11 @@ export async function smokeCli(argv: string[], io: Io, env: Record<string, strin
   const scratch = mkdtempSync(join(tmpdir(), "smoke-loops-"));
   try {
     if (flags.has("--loops")) {
-      for (const dir of openLoops(resolve(flags.get("--loops")!))) {
+      const loopsRoot = resolve(flags.get("--loops")!);
+      if (!existsSync(loopsRoot) || !statSync(loopsRoot).isDirectory()) return usage(io, "--loops " + loopsRoot + " is not a directory; pass a compare root or a loop dir");
+      const dirs = openLoops(loopsRoot);
+      io.out("LOOPS " + loopsRoot + ": " + dirs.length + " open loop(s)");
+      for (const dir of dirs) {
         try {
           targets.push(loopTarget(dir, root, scratch));
         } catch (e) {

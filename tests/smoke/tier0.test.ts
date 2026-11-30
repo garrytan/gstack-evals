@@ -109,6 +109,7 @@ describe("lane selection", () => {
     expect(lanesForChanges(["lanes/day-one/cli.ts", "docs/rig.md"], active)).toEqual([]);
     expect(lanesForChanges(["src/smoke/target.ts"], active).map((x) => x.lane)).toEqual(active);
     expect(lanesForChanges(["scripts/frozen-lanes.txt"], active).map((x) => x.lane)).toEqual(active);
+    for (const shared of ["src/adapters/judge.ts", "src/workbench/arms.ts", "src/runner/spend.ts", "lanes/eng-review/exposure.ts"]) expect(lanesForChanges([shared], active).map((x) => x.lane)).toEqual(active);
   });
 
   test("--lanes skips a frozen lane and says so; an unknown lane is a usage error", async () => {
@@ -213,6 +214,21 @@ describe("workbench loops", () => {
       expect(await smokeCli(["--lanes", "day-one", "--loops", join(root, "loops")], c.io)).toBe(2);
       expect([...c.out, ...c.err].some((l) => l.includes("E_SMOKE_TARGET") && l.includes("E_LOOP_CONFIG"))).toBe(true);
     }
+  });
+
+  test("--loops refuses a path that is not a directory, takes a loop dir directly, and says how many loops it found", async () => {
+    const root = tmp("smoke-loop-");
+    const { dir } = loopAt(root);
+    const bad = capture();
+    expect(await smokeCli(["--lanes", "day-one", "--loops", join(root, "missing")], bad.io)).toBe(2);
+    expect(await smokeCli(["--lanes", "day-one", "--loops", join(root, "loop.json")], bad.io)).toBe(2);
+    expect(bad.err.every((l) => l.startsWith("E_USAGE"))).toBe(true);
+    const one = capture();
+    expect(await smokeCli(["--lanes", "day-one", "--loops", dir], one.io)).toBe(0);
+    expect(one.out).toContain("LOOPS " + dir + ": 1 open loop(s)");
+    const none = capture();
+    expect(await smokeCli(["--lanes", "day-one", "--loops", tmp("smoke-empty-")], none.io)).toBe(0);
+    expect(none.out.some((l) => l.endsWith(": 0 open loop(s)"))).toBe(true);
   });
 
   test("--loops adds every open loop under a compare root to tier 0", async () => {

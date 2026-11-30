@@ -55,8 +55,8 @@ function setup(cap: number, over: Partial<LoopConfig> = {}) {
   const planned = planTier1(config);
   if (!planned.ok) throw new Error(planned.message);
   const spend = createSpend({ record, local: null, run_id: config.loop_id });
-  const run = (o: Parameters<typeof fakeRunner>[0]) => runTier1(planned.plan, { spend, runner: fakeRunner(o), dir: (h) => join(dir, "smoke", h), allowance_usd: config.session_allowance_usd, sha: (r) => (r === "none" ? null : config.skill.base_sha), record, ledger: join(dir, "ledger.sqlite") });
-  return { dir, record, config, plan: planned.plan, run, status: () => ledgerStatus(record, config.ledger.item)[0]! };
+  const run = (o: Parameters<typeof fakeRunner>[0], use = spend) => runTier1(planned.plan, { spend: use, runner: fakeRunner(o), dir: (h) => join(dir, "smoke", h), allowance_usd: config.session_allowance_usd, sha: (r) => (r === "none" ? null : config.skill.base_sha), record, ledger: join(dir, "ledger.sqlite") });
+  return { dir, record, config, spend, plan: planned.plan, run, status: () => ledgerStatus(record, config.ledger.item)[0]! };
 }
 
 describe("tier 1 sizing", () => {
@@ -125,6 +125,14 @@ describe("tier 1 run", () => {
     const r = await s.run({ calls, crash: true });
     expect(r).toMatchObject({ ok: false, code: "E_SMOKE_FAILED", paid_micros: 1_400_000, hosts_run: 1 });
     expect((r as { message: string }).message).toContain("the runner host went away");
+  });
+
+  test("a runner that crashes and a lease that does not settle are both named", async () => {
+    const s = setup(2000);
+    const r = await s.run({ calls: [], crash: true }, { ...s.spend, settle: () => ({ ok: false, code: "E_LEDGER_MISSING", message: "no ledger" }) } as typeof s.spend);
+    expect(r).toMatchObject({ ok: false, code: "E_SMOKE_FAILED" });
+    expect((r as { message: string }).message).toContain("the runner host went away");
+    expect((r as { message: string }).message).toContain("did not settle either (E_LEDGER_MISSING no ledger)");
   });
 
   test("an item with less left than the smoke's lease is a cap stop before any session runs (exit 10)", async () => {

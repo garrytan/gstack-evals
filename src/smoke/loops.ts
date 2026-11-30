@@ -49,10 +49,13 @@ export function readLoop(dir: string): LoopRead {
   return { ok: true, config };
 }
 
-/** Loop dirs under a compare root (<root>/<skill>/<loop id>) that are not closed; one that cannot be read is kept so its target fails. */
+/**
+ * Loop dirs under a compare root (<root>/<skill>/<loop id>), or the root itself when it is a loop dir, that are not
+ * closed; one that cannot be read is kept so its target fails.
+ */
 export function openLoops(root: string): string[] {
   if (!existsSync(root)) return [];
-  const dirs = readdirSync(root, { withFileTypes: true }).filter((d) => d.isDirectory()).flatMap((s) => readdirSync(join(root, s.name), { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => join(root, s.name, d.name)));
+  const dirs = existsSync(join(root, "loop.json")) ? [root] : readdirSync(root, { withFileTypes: true }).filter((d) => d.isDirectory()).flatMap((s) => readdirSync(join(root, s.name), { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => join(root, s.name, d.name)));
   return dirs.filter((d) => existsSync(join(d, "loop.json")) && existsSync(join(d, "attempts.jsonl"))).filter((d) => {
     const r = readLoop(d);
     return r.ok || !r.closed;

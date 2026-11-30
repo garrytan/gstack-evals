@@ -80,7 +80,7 @@ export async function runTier1(p: Tier1Plan, deps: { spend: Spend; runner: ArmRu
     }
     const settled = deps.spend.settle(admitted.lease);
     if (settled.ok) paid += settled.close.spent_micros + settled.close.unknown_micros;
-    if (error) return stop("E_SMOKE_FAILED", 2, "the smoke on " + h.host + " failed: " + (error instanceof Error ? error.message : String(error)) + "; nothing else runs");
+    if (error) return stop("E_SMOKE_FAILED", 2, "the smoke on " + h.host + " failed: " + (error instanceof Error ? error.message : String(error)) + (settled.ok ? "" : "; its lease " + admitted.lease.lease_id + " did not settle either (" + settled.code + " " + settled.message + ")") + "; nothing else runs");
     if (!settled.ok) return stop(settled.code, 2, "the smoke's lease " + admitted.lease.lease_id + " did not settle: " + settled.message);
     const broken = h.models.flatMap((m) => h.arms.flatMap((role) => {
       const own = sessions.filter((s) => s.model === m.id && s.arm === role);
