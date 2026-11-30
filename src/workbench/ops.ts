@@ -21,7 +21,7 @@ import { usd } from "../runner/ledger/money.ts";
 import { LedgerError, type Quote } from "../runner/ledger/record.ts";
 import { createSpend, type SpendLease } from "../runner/spend.ts";
 import { archiveRun } from "./archive.ts";
-import { armKey, exposed, grade, graderKey, l1Runner, readCachedArm, reviewUnitsRunner, RunnerCapStop, writeCachedArm, type ArmRunner, type ArmSession, type Exec } from "./arms.ts";
+import { armKey, exposed, grade, graderKey, l1Runner, readCachedArm, reviewUnitsRunner, RunnerCapStop, UnsettledRun, writeCachedArm, type ArmRunner, type ArmSession, type Exec } from "./arms.ts";
 import { appendLog, lockLoop, LockError, LogError, readLog, type LogRow } from "./log.ts";
 import { checkLoop, MAX_TRIES, type ArmRole, type Frozen, type LoopConfig } from "./loop.ts";
 import { parsePlan } from "./plan.ts";
@@ -256,7 +256,7 @@ async function runTryLocked(dir: string, a: TryArgs, deps: LoopDeps): Promise<nu
     if (now().getTime() >= deadline) throw new Stop("E_TRY_INCOMPLETE", 2, "the try passed its " + c.try_hours + " h deadline (" + new Date(deadline).toISOString() + ") at " + at + "; a quick look takes at most try_hours end to end");
   };
   const spend = createSpend({ record: deps.record, local: runner.route(tryDir).kind === "proxy" ? deps.local() : null, run_id: c.loop_id, ...(c.runner.kind === "review-units" ? { requireAdmission: rigAdmission({ proof: "trial" }) } : {}), warn: (code, m) => deps.err(code + " " + m), now });
-  const leases: { label: string; lease_id: string; reserved_micros: number; spent_micros: number | null; unknown_micros: number | null }[] = [];
+  const leases: { label: string; lease_id: string; reserved_micros: number; spent_micros: number | null; unknown_micros: number | null; held?: boolean }[] = [];
   let paid = 0;
   let stage = "smoke";
   let gridRan = false;
@@ -269,7 +269,7 @@ async function runTryLocked(dir: string, a: TryArgs, deps: LoopDeps): Promise<nu
       const stepDir = join(tryDir, st.label);
       const admitted = spend.admit(c.ledger.item, worstOf(st), runner.route(stepDir));
       if (!admitted.ok) throw new Stop(admitted.code, admitted.exit, admitted.message);
-      const entry = { label: st.label, lease_id: admitted.lease.lease_id, reserved_micros: admitted.lease.reserved_micros, spent_micros: null as number | null, unknown_micros: null as number | null };
+      const entry: (typeof leases)[number] = { label: st.label, lease_id: admitted.lease.lease_id, reserved_micros: admitted.lease.reserved_micros, spent_micros: null, unknown_micros: null };
       leases.push(entry);
       if (st.label.startsWith("grid")) gridRan = true;
       let sessions: ArmSession[] = [];
@@ -278,6 +278,12 @@ async function runTryLocked(dir: string, a: TryArgs, deps: LoopDeps): Promise<nu
         sessions = await runner.run({ dir: stepDir, arms: st.arms.map((r) => ({ role: r, sha: shaOf(r) })), models: st.models, tasks: st.tasks, trials: st.trials, lease: admitted.lease, allowance_usd: c.session_allowance_usd, record: deps.record, ledger: deps.ledger, deadline_ms: deadline });
       } catch (e) {
         runError = e;
+      }
+      if (runError instanceof UnsettledRun) {
+        entry.unknown_micros = admitted.lease.reserved_micros;
+        entry.held = true;
+        paid += admitted.lease.reserved_micros;
+        throw new Stop(runError.capStop ? "CAP_STOP" : "E_TRY_INCOMPLETE", runError.capStop ? 10 : 2, st.label + " left its spend unknown: " + runError.message + "; its lease " + admitted.lease.lease_id + " stays open and is not settled, so its whole " + usd(admitted.lease.reserved_micros) + " stays committed on " + c.ledger.item);
       }
       const settled = spend.settle(admitted.lease);
       if (settled.ok) {
@@ -327,7 +333,8 @@ async function runTryLocked(dir: string, a: TryArgs, deps: LoopDeps): Promise<nu
       const exposure = Object.fromEntries(roles.map((r) => [r, exposureRate(sessions, r, isExposed)])) as Record<ArmRole, number | null>;
       const none_mean = armMean(sessions, "none");
       const ruled: Outcome | "noise_floor" = s.next.aa ? "noise_floor" : outcomeOf(plan.rule, comparison, s.noise![label] ?? 0, exposure.candidate, c.exposure!.min_rate);
-      const outcome = ruled === "keep" && roles.includes("none") && none_mean === null ? "inconclusive" : ruled;
+      const noneMissing = roles.includes("none") && (label === "joint" ? c.models.map((m) => m.id) : [label]).some((m) => armMean(sessions.filter((x) => x.model === m), "none") === null);
+      const outcome = ruled === "keep" && noneMissing ? "inconclusive" : ruled;
       return { comparison, exposure, outcome, none_mean, failures: Object.fromEntries(roles.map((r) => [r, failureCounts(sessions, r)])) };
     };
     const models = c.models.map((m) => ({ model: m.id, trials: c.trials_per_task, best_reused: cached.has("best|" + m.id), none_reused: cached.has("none|" + m.id), ...summarize(all.filter((x) => x.model === m.id), m.id) }));
