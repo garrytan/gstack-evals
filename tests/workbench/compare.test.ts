@@ -48,6 +48,8 @@ interface Fake {
   timeoutCandidate?: { model: string; tasks: number };
   /** How the grid stops at a cap: the runner throws its cap stop, or one session ends at the cap. */
   capStop?: "throw" | "session";
+  /** The smoke returns its first session twice. */
+  repeatSmoke?: boolean;
   /** The grid names one raw output that does not exist. */
   missingFile?: boolean;
   /** Every none session in the grid is contaminated, so the arm has no score. */
@@ -84,6 +86,7 @@ function fakeRunner(fake: Fake): ArmRunner {
       }
       writeFileSync(join(req.dir, "l1.jsonl"), rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
       await fake.gate;
+      if (stage === "smoke" && fake.repeatSmoke) sessions.push(sessions[0]!);
       if (stage === "grid" && fake.failGrid) throw new Error("the runner host went away");
       if (stage === "grid" && fake.capStop === "throw") throw new RunnerCapStop("the proxy stopped a session at the cap");
       if (stage === "grid" && fake.capStop === "session") sessions[0]!.failure = "cap_stop";
@@ -340,6 +343,22 @@ describe("candidate tries", () => {
     expect(await runTry(s.loop, { skill_sha: BASE, plan: aa }, s.deps)).toBe(2);
     expect(s.err.at(-1)).toMatch(/^E_TRY_INCOMPLETE .*E_LEDGER_PORT_BUSY launch\.sh was not started/);
     expect(ran.some((a) => a.endsWith("launch.sh"))).toBe(false);
+  });
+
+  test("a smoke that returns a session twice fails before the grid spends anything, as tier 1's smoke does", async () => {
+    const s = await afterTryZero();
+    s.fake.repeatSmoke = true;
+    expect(await runTry(s.loop, { skill_sha: GOOD, plan: PLAN }, s.deps)).toBe(2);
+    expect(s.err.at(-1)).toMatch(/^E_TRY_SMOKE .*ran 2 sessions for one cell/);
+    expect(s.fake.calls.map((c) => c.stage)).toEqual(["smoke"]);
+  });
+
+  test("an L1 ledger port that cannot be probed, or is not a port, is refused rather than passed", () => {
+    const l1 = { kind: "l1" as const, task_set: "x", timeout_s: 3600, evals_sha: hex(2), prepare_argv: ["bun", "prepare.ts"], table_config: "l1/table.json", arm_map: { candidate: "a", best: "b", none: "none" }, vm_usd_per_hour: 0.5, vm_reserve_hours: 2 };
+    const c = loopConfig({ runner: l1, exposure: { kind: "harness", min_rate: 0.5 } });
+    expect(l1Runner(c as never, { root: "/", env: {}, portTaken: () => null }).busy!()).toContain("could not be probed");
+    expect(l1Runner(c as never, { root: "/", env: { LEDGER_PORT: "not-a-port" }, portTaken: () => false }).busy!()).toContain("is not a TCP port");
+    expect(l1Runner(c as never, { root: "/", env: { LEDGER_PORT: "9920" }, portTaken: () => false }).busy!()).toBeNull();
   });
 
   test("a 21st try is refused without an override, and an override is recorded with its words", async () => {

@@ -4873,8 +4873,8 @@ export const CODES = {
   },
   E_LEDGER_PORT_BUSY: {
     exit: 2,
-    meaning: "An L1 launch was refused because its ledger port (127.0.0.1:9911, or LEDGER_PORT) already accepts connections. launch.sh's own ledger service could not bind it, so the VM's tunnel would meter against whatever holds the port, such as a stale ledger service left by a killed launch.sh.",
-    fix: "Find and stop the process on the port (a leftover ledger.ts serve), or set LEDGER_PORT to a free port, then run the try or smoke again.",
+    meaning: "An L1 launch was refused because its ledger port (127.0.0.1:9911, or LEDGER_PORT) already accepts connections, could not be probed, or is not a TCP port. launch.sh's own ledger service could not bind a taken port, so the VM's tunnel would meter against whatever holds it, such as a stale ledger service left by a killed launch.sh. Before a try this records nothing.",
+    fix: "Find and stop the process on the port (a leftover ledger.ts serve), or set LEDGER_PORT to a free, valid port, then run the try or smoke again.",
     side_effects: NO_SPEND,
     retry_safe: true,
     resumable: false,

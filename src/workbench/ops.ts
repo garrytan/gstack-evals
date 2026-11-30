@@ -20,7 +20,7 @@ import { usd } from "../runner/ledger/money.ts";
 import { LedgerError, type Quote } from "../runner/ledger/record.ts";
 import { createSpend, type SpendLease } from "../runner/spend.ts";
 import { archiveRun } from "./archive.ts";
-import { armKey, exposed, grade, graderKey, graderPinProblem, l1Runner, readCachedArm, reviewUnitsRunner, RunnerCapStop, UnsettledRun, writeCachedArm, type ArmRunner, type ArmSession, type Exec } from "./arms.ts";
+import { armKey, exposed, grade, graderKey, graderPinProblem, l1Runner, smokeCellProblems, readCachedArm, reviewUnitsRunner, RunnerCapStop, UnsettledRun, writeCachedArm, type ArmRunner, type ArmSession, type Exec } from "./arms.ts";
 import { appendLog, lockLoop, LockError, LogError, readLog, type LogRow } from "./log.ts";
 import { checkLoop, MAX_TRIES, type ArmRole, type Frozen, type LoopConfig } from "./loop.ts";
 import { parsePlan } from "./plan.ts";
@@ -301,12 +301,9 @@ async function runTryLocked(dir: string, a: TryArgs, deps: LoopDeps): Promise<nu
       const capped = sessions.filter((x) => x.failure === "cap_stop");
       if (capped.length) throw new Stop("CAP_STOP", 10, st.label + " ended " + capped.length + " session(s) at a cap stop, so the try is incomplete: " + capped.slice(0, 3).map((x) => x.arm + " on " + x.model + " " + x.task).join("; "));
       if (st.label.startsWith("smoke")) {
-        const broken = st.models.flatMap((m) => st.arms.flatMap((r) => {
-          const own = sessions.filter((x) => x.model === m.id && x.arm === r);
-          return !own.length ? [r + " on " + m.id + " ran no session"] : own.filter((x) => x.failure !== null).map((x) => r + " on " + m.id + " " + x.task + ": " + x.failure);
-        }));
+        const broken = smokeCellProblems(sessions, st.models, st.arms, st.tasks[0]!);
         if (broken.length) throw new Stop("E_TRY_SMOKE", 2, "the real-model smoke failed, so the grid spends nothing: " + broken.join("; "));
-        const unexposed = st.arms.includes("candidate") ? st.models.filter((m) => !sessions.some((x) => x.model === m.id && x.arm === "candidate" && exposed(c.exposure!, x))) : [];
+        const unexposed = st.arms.includes("candidate") ? st.models.filter((m) => !sessions.some((x) => x.model === m.id && x.arm === "candidate" && x.task === st.tasks[0] && x.trial === 1 && exposed(c.exposure!, x))) : [];
         if (unexposed.length) throw new Stop("E_TRY_SMOKE", 2, "the candidate's smoke shows no exposure on " + unexposed.map((m) => m.id).join(", ") + " (no session opened the skill and ran its procedure), so the grid spends nothing on a build the model does not use");
       } else {
         const seen = new Set(sessions.map((x) => x.model + " " + x.arm + " " + x.task + " " + x.trial));

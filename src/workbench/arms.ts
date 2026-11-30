@@ -363,17 +363,42 @@ export function tableTemplateProblem(root: string, tableConfig: string): string 
   const bad = [...cfg.jobs.map((j) => j?.dir), ...cfg.sessions].filter((x) => typeof x !== "string" || !x.startsWith(RUN) || x.split("/").includes("..") || x.slice(RUN.length).includes("{run}"));
   return bad.length ? "table_config " + path + " names " + bad.length + " path(s) that are not under the step's run dir, so its table could grade another run's sessions: " + bad.slice(0, 3).map((x) => JSON.stringify(x)).join(", ") + "; write every jobs[].dir and sessions[] path as " + RUN + "<path>" : null;
 }
-/** Whether something accepts TCP connections on host:port, the check quick/laneb/r3/r3b.ts makes before it launches. */
-export function portTaken(host: string, port: string): boolean {
-  return spawnSync("bash", ["-c", 'exec 3<>"/dev/tcp/$1/$2"', "bash", host, port], { stdio: "ignore", timeout: 10_000 }).status === 0;
+/**
+ * Whether something accepts TCP connections on host:port, the check quick/laneb/r3/r3b.ts makes before it launches: true
+ * when a connection opens, false when it is refused, null when the probe itself could not run or timed out.
+ */
+export function portTaken(host: string, port: string): boolean | null {
+  const r = spawnSync("bash", ["-c", 'exec 3<>"/dev/tcp/$1/$2"', "bash", host, port], { stdio: "ignore", timeout: 10_000 });
+  return r.error || r.status === null ? null : r.status === 0;
 }
 
-export function l1Runner(c: LoopConfig & { runner: L1RunnerConfig }, o: { root: string; exec?: Exec; env?: Record<string, string | undefined>; checkout?: Checkout; portTaken?: (host: string, port: string) => boolean }): ArmRunner {
+/**
+ * Why a smoke's sessions do not match its plan, one line per problem: each (model, arm) must come back as exactly one
+ * clean session on task, trial 1, and a session for any other cell is a problem too. compare try and tier 1 share it.
+ */
+export function smokeCellProblems(sessions: readonly ArmSession[], models: readonly { id: string }[], arms: readonly ArmRole[], task: string): string[] {
+  const cell = (s: { model: string; arm: string; task: string; trial: number }) => s.model + " " + s.arm + " " + s.task + " trial " + s.trial;
+  const planned = new Set(models.flatMap((m) => arms.map((role) => cell({ model: m.id, arm: role, task, trial: 1 }))));
+  return [
+    ...models.flatMap((m) => arms.flatMap((role) => {
+      const own = sessions.filter((s) => s.model === m.id && s.arm === role && s.task === task && s.trial === 1);
+      if (!own.length) return [role + " on " + m.id + " ran no session"];
+      if (own.length > 1) return [role + " on " + m.id + " ran " + own.length + " sessions for one cell"];
+      return own[0]!.failure === null ? [] : [role + " on " + m.id + ": " + own[0]!.failure];
+    })),
+    ...sessions.filter((s) => !planned.has(cell(s))).map((s) => cell(s) + " is a session the smoke did not plan"),
+  ];
+}
+
+export function l1Runner(c: LoopConfig & { runner: L1RunnerConfig }, o: { root: string; exec?: Exec; env?: Record<string, string | undefined>; checkout?: Checkout; portTaken?: (host: string, port: string) => boolean | null }): ArmRunner {
   const r = c.runner;
   const exec = o.exec ?? execLogged;
   const busy = () => {
     const port = (o.env ?? process.env).LEDGER_PORT || "9911";
-    return (o.portTaken ?? portTaken)("127.0.0.1", port) ? "127.0.0.1:" + port + " is already taken, so launch.sh's ledger service could not bind it and the VM's tunnel would meter against whatever holds it (a stale ledger service from a killed launch.sh, or another run's); stop that process or set LEDGER_PORT to a free port" : null;
+    if (!/^\d{1,5}$/.test(port) || Number(port) < 1 || Number(port) > 65535) return "LEDGER_PORT " + JSON.stringify(port) + " is not a TCP port from 1 to 65535";
+    const taken = (o.portTaken ?? portTaken)("127.0.0.1", port);
+    if (taken === null) return "127.0.0.1:" + port + " could not be probed, so a stale ledger service there cannot be ruled out; check the port by hand or set LEDGER_PORT to one that can be probed";
+    return taken ? "127.0.0.1:" + port + " is already taken, so launch.sh's ledger service could not bind it and the VM's tunnel would meter against whatever holds it (a stale ledger service from a killed launch.sh, or another run's); stop that process or set LEDGER_PORT to a free port" : null;
   };
   const ledgerOf = (dir: string) => join(dir, "l1-ledger.jsonl");
   const steps = (req: ArmRequest) => {
