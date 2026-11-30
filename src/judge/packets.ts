@@ -1,0 +1,236 @@
+// Blind packets for the R131 panel (workbench plan v2, section 2.2). Each item loses its arm id, model names and file
+// paths before any voter sees it; each item is named by a label minted from random bytes, never from an id, sha or path
+// (the 2026-11-02 rule); and each voter gets its own order, shuffled from a seed drawn from crypto.randomBytes. The seeds,
+// the label map and every output's digest go in the receipt, which no voter sees.
+import { createHash, randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import { bareModel, PANEL_ROSTER, seatVoters } from "./roster.ts";
+
+export class PanelError extends Error {
+  constructor(readonly code: "E_PANEL_ITEMS" | "E_PANEL_ROUTE_FALLBACK", message: string) {
+    super(message);
+  }
+}
+
+export const sha256 = (s: string | Buffer): string => createHash("sha256").update(s).digest("hex");
+
+/** One output to label. An anchor carries its known label and counts only toward anchor accuracy, never the gate. */
+export interface PanelItem {
+  id: string;
+  arm: string | null;
+  text: string;
+  anchor: string | null;
+}
+
+export interface PanelManifest {
+  labels: string[];
+  /** The models whose outputs the judge scores, written <lab>/<model>, for the Judge line. */
+  scores: string[];
+  /** More strings to strip, such as a skill or harness name that would reveal the arm. */
+  blind_terms: string[];
+  items: PanelItem[];
+}
+
+/**
+ * Reads items.json: { labels, scores, blind_terms?, items: [{ id, arm?, text | path, anchor? }] }. A path is read
+ * relative to the manifest. Every label needs at least one anchor, so each voter's anchor accuracy covers every label.
+ */
+export function loadManifest(path: string): { manifest: PanelManifest; sha256: string } {
+  const raw = readFileSync(path, "utf8");
+  let j: any;
+  try {
+    j = JSON.parse(raw);
+  } catch {
+    throw new PanelError("E_PANEL_ITEMS", path + " is not JSON");
+  }
+  const bad = (m: string): never => {
+    throw new PanelError("E_PANEL_ITEMS", path + ": " + m);
+  };
+  const strings = (v: unknown, name: string, min: number): string[] => (Array.isArray(v) && v.length >= min && v.every((x) => typeof x === "string" && x.trim() !== "") ? (v as string[]) : bad(name + " must be a list of at least " + min + " non-empty strings"));
+  const labels = strings(j?.labels, "labels", 2);
+  if (new Set(labels).size !== labels.length) bad("labels repeats a label");
+  const scores = strings(j?.scores, "scores", 1);
+  for (const s of scores) if (!/^\S+\/\S+$/.test(s)) bad("scored model " + JSON.stringify(s) + " must be written <lab>/<model>");
+  const blind_terms = j?.blind_terms === undefined ? [] : strings(j.blind_terms, "blind_terms", 0);
+  if (!Array.isArray(j?.items) || !j.items.length) bad("items must be a non-empty list");
+  const seen = new Set<string>();
+  const items = (j.items as any[]).map((it, i): PanelItem => {
+    const at = "item " + (i + 1);
+    if (typeof it?.id !== "string" || !it.id) bad(at + " has no id");
+    if (seen.has(it.id)) bad("item id " + JSON.stringify(it.id) + " is repeated");
+    seen.add(it.id);
+    if ((typeof it.text === "string") === (typeof it.path === "string")) bad(at + " needs exactly one of text and path");
+    const file = typeof it.path === "string" ? (isAbsolute(it.path) ? it.path : resolve(dirname(path), it.path)) : null;
+    if (file !== null && !existsSync(file)) bad(at + "'s path does not exist");
+    const text = file !== null ? readFileSync(file, "utf8") : (it.text as string);
+    const anchor = it.anchor === undefined || it.anchor === null ? null : String(it.anchor);
+    if (anchor !== null && !labels.includes(anchor)) bad(at + "'s anchor label is not one of the labels");
+    if (anchor === null && (typeof it.arm !== "string" || !it.arm)) bad(at + " is not an anchor, so it needs its arm for the per-arm error read");
+    return { id: it.id, arm: typeof it.arm === "string" && it.arm ? it.arm : null, text, anchor };
+  });
+  for (const l of labels) if (!items.some((it) => it.anchor === l)) bad("no anchor item carries the label " + JSON.stringify(l) + "; every label needs a known-answer anchor");
+  if (!items.some((it) => it.anchor === null)) bad("every item is an anchor, so nothing is labelled");
+  return { manifest: { labels, scores, blind_terms, items }, sha256: sha256(raw) };
+}
+
+/** Reads the judge's labels: a JSON object from item id to label. Every item that is not an anchor needs one, from the label set. */
+export function loadJudgeLabels(path: string, m: PanelManifest): { labels: Record<string, string>; sha256: string } {
+  const raw = readFileSync(path, "utf8");
+  let j: unknown;
+  try {
+    j = JSON.parse(raw);
+  } catch {
+    throw new PanelError("E_PANEL_ITEMS", path + " is not JSON");
+  }
+  if (!j || typeof j !== "object" || Array.isArray(j)) throw new PanelError("E_PANEL_ITEMS", path + " must be a JSON object from item id to the judge's label");
+  const labels = j as Record<string, unknown>;
+  for (const it of m.items) {
+    if (it.anchor !== null) continue;
+    const l = labels[it.id];
+    if (typeof l !== "string" || !m.labels.includes(l)) throw new PanelError("E_PANEL_ITEMS", path + ": item " + JSON.stringify(it.id) + " has no judge label from " + m.labels.join(", "));
+  }
+  return { labels: labels as Record<string, string>, sha256: sha256(raw) };
+}
+
+const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+/** Vendor and model family names that would tell a voter which model wrote an output. */
+const FAMILIES = /\b(?:claude(?:-[\w.-]*\w)?|anthropic|openai|chatgpt|gpt-[\w.-]*\w|codex|gemini(?:-[\w.-]*\w)?|deepmind|opus|sonnet|haiku|grok(?:-[\w.-]*\w)?|kimi(?:-[\w.-]*\w)?|deepseek(?:-[\w.-]*\w)?|qwen[\w.-]*\w|llama[\w.-]*\w|particle-1)\b/gi;
+/** A path that starts a token: absolute, home or dot-relative, or a relative path ending in a file extension. */
+const PATHS = [/(?<=^|[\s"'`(\[=:,])(?:~|\.{1,2})?\/[\w.@+-]+(?:\/[\w.@+-]*)*/g, /\b(?:[\w.@+-]+\/)+[\w@+-]+\.[A-Za-z0-9]{1,8}\b/g];
+export const REDACTED = "[redacted]";
+
+/** The text a voter sees: every given term (arm ids, model ids and their bare forms) as a whole word, every model family name and every file path replaced by [redacted]. */
+export function blindText(text: string, terms: string[]): string {
+  let out = text;
+  const words = [...new Set(terms.flatMap((t) => [t, t.split("/").pop() ?? t]).filter((t) => t.trim().length > 1))].sort((a, b) => b.length - a.length);
+  for (const w of words) out = out.replace(new RegExp("(?<![\\w-])" + escape(w) + "(?![\\w-])", "gi"), REDACTED);
+  out = out.replace(FAMILIES, REDACTED);
+  for (const p of PATHS) out = out.replace(p, REDACTED);
+  return out;
+}
+
+export type RandomBytes = (n: number) => Buffer;
+
+/** A label minted from 8 random bytes, such as x3f9a0c1e7b2d4a56; never derived from an id, sha or path. */
+export const mintLabel = (rand: RandomBytes = randomBytes): string => "x" + rand(8).toString("hex");
+
+/** A Fisher-Yates shuffle driven by sha256(seed, counter), so the receipt's seed replays the exact order. */
+export function shuffle<T>(xs: readonly T[], seed: string): T[] {
+  const out = [...xs];
+  let counter = 0;
+  for (let i = out.length - 1; i > 0; i--) {
+    const r = createHash("sha256").update(seed + ":" + counter++).digest().readUIntBE(0, 6);
+    const k = r % (i + 1);
+    [out[i], out[k]] = [out[k]!, out[i]!];
+  }
+  return out;
+}
+
+/** The start every prompt shares (cached where the provider caches): the rubric and the strict JSON contract. */
+export const promptPrefix = (rubric: string, labels: string[]): string =>
+  rubric.trimEnd() + "\n\nLabel the output below by the rubric above. Answer with one JSON object and nothing else: {\"label\": \"<one of " + labels.map((l) => JSON.stringify(l)).join(", ") + ">\"}\n\n";
+export const promptFor = (prefix: string, blinded: string): string => prefix + "Output to label:\n<<<\n" + blinded + "\n>>>\n";
+
+export interface ReceiptItem {
+  label: string;
+  id: string;
+  arm: string | null;
+  anchor: string | null;
+  /** sha256 of the output as archived, before blinding: the judge cache key's output digest. */
+  output_digest: string;
+}
+
+export interface PanelReceipt {
+  schema: 1;
+  judge: string;
+  scores: string[];
+  voters: string[];
+  labels: string[];
+  manifest_sha256: string;
+  rubric_sha256: string;
+  judge_labels: { path: string; sha256: string };
+  effort: string;
+  max_tokens: number;
+  /** Majority items the gate needs: 100, or 40 for a plan frozen before 2026-11-22. */
+  floor: number;
+  frozen: string | null;
+  minted_with: "crypto.randomBytes";
+  items: ReceiptItem[];
+  /** Per voter: the seed its order was shuffled from, and that order as minted labels. */
+  orders: Record<string, { seed: string; order: string[] }>;
+  created_at: string;
+}
+
+export const LATER_FLOOR_FROM = "2026-11-22";
+
+export interface PacketSet {
+  receipt: PanelReceipt;
+  prefix: string;
+  /** Minted label to the prompt every voter is sent for it. */
+  prompts: Record<string, string>;
+}
+
+/** Blinds the items, mints their labels and each voter's seed, and builds every prompt. Spends nothing. */
+export function buildPackets(o: { judge: string; manifest: PanelManifest; manifestSha: string; rubric: string; judgeLabels: { path: string; sha256: string }; effort: string; maxTokens: number; frozen: string | null; rand?: RandomBytes; now?: Date }): PacketSet {
+  const rand = o.rand ?? randomBytes;
+  let voters: string[];
+  try {
+    voters = seatVoters(o.judge);
+  } catch (e) {
+    throw new PanelError("E_PANEL_ITEMS", (e as Error).message);
+  }
+  const terms = [...o.manifest.items.flatMap((it) => (it.arm ? [it.arm] : [])), ...o.manifest.scores, ...PANEL_ROSTER, ...PANEL_ROSTER.map(bareModel), o.judge, ...o.manifest.blind_terms];
+  const prefix = promptPrefix(o.rubric, o.manifest.labels);
+  const used = new Set<string>();
+  const items: ReceiptItem[] = [];
+  const prompts: Record<string, string> = {};
+  for (const it of o.manifest.items) {
+    let label = mintLabel(rand);
+    while (used.has(label)) label = mintLabel(rand);
+    used.add(label);
+    items.push({ label, id: it.id, arm: it.arm, anchor: it.anchor, output_digest: sha256(it.text) });
+    prompts[label] = promptFor(prefix, blindText(it.text, terms));
+  }
+  const orders: PanelReceipt["orders"] = {};
+  for (const v of voters) {
+    const seed = rand(32).toString("hex");
+    orders[v] = { seed, order: shuffle(items.map((i) => i.label), seed) };
+  }
+  const receipt: PanelReceipt = {
+    schema: 1,
+    judge: o.judge,
+    scores: o.manifest.scores,
+    voters,
+    labels: o.manifest.labels,
+    manifest_sha256: o.manifestSha,
+    rubric_sha256: sha256(o.rubric),
+    judge_labels: o.judgeLabels,
+    effort: o.effort,
+    max_tokens: o.maxTokens,
+    floor: o.frozen !== null && o.frozen < LATER_FLOOR_FROM ? 40 : 100,
+    frozen: o.frozen,
+    minted_with: "crypto.randomBytes",
+    items,
+    orders,
+    created_at: (o.now ?? new Date()).toISOString(),
+  };
+  return { receipt, prefix, prompts };
+}
+
+/** Writes receipt.json and one packet file per voter and item, numbered in that voter's order: the set the Capy-subagent route runs when a provider route fails. */
+export function writePackets(out: string, p: PacketSet): void {
+  mkdirSync(out, { recursive: true });
+  writeFileSync(join(out, "receipt.json"), JSON.stringify(p.receipt, null, 2) + "\n", { mode: 0o600 });
+  for (const v of p.receipt.voters) {
+    const dir = join(out, "packets", bareModel(v));
+    mkdirSync(dir, { recursive: true });
+    p.receipt.orders[v]!.order.forEach((label, i) => writeFileSync(join(dir, String(i + 1).padStart(4, "0") + "-" + label + ".txt"), p.prompts[label]!));
+  }
+}
+
+export function readReceipt(out: string): PanelReceipt {
+  const file = join(out, "receipt.json");
+  if (!existsSync(file)) throw new PanelError("E_PANEL_ITEMS", out + " holds no receipt.json; run panel packets or panel check first");
+  return JSON.parse(readFileSync(file, "utf8")) as PanelReceipt;
+}

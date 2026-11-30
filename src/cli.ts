@@ -58,6 +58,7 @@ export const COMMANDS: Command[] = [
   { name: "score", summary: "Grade finished trials from their receipts.", module: "src/grade/cli.ts", owner: "v1.1" },
   { name: "report", summary: "Write a run's report from its receipts.", module: "src/runner/report.ts", owner: "v1.1" },
   { name: "compare", summary: "The R132 loop: open a skill loop, run quick-look tries against the current best and no gstack, log, graduate and close (plan a-e15ecb9ef31f).", module: "src/runner/compare.ts", owner: "Workbench step 1, GST-4271" },
+  { name: "panel", summary: "The R131 judge check: a blind model panel (Gemini 4 Neon, Gemini 4 Carbon, GPT-6.2 Astra, Claude Opus 5.5, less the judge) labels items by majority and checks the judge's kappa (plan a-e15ecb9ef31f).", module: "src/judge/cli.ts", owner: "Workbench step 2, GST-4294" },
   { name: "seal", summary: "Seal a held-out set: digests and metadata into sealed/<set>/MANIFEST.json.", module: "src/runner/seal.ts", owner: "v1.1" },
 ];
 
