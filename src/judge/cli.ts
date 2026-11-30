@@ -57,10 +57,10 @@ export interface PanelDeps {
 /**
  * run.json: what a run directory holds. A packets run spends nothing. A check run is "running" from before its lease is
  * admitted until its replies are written and its lease settled, then "replied" (naming the voters whose provider route
- * failed) or "stopped". It turns "replied" before result.json is written, so a kill after the lease settled never
- * leaves a run that score refuses as still live.
+ * failed) or "stopped". It turns "replied", with the settled spend, before result.json is written, so a kill after the
+ * lease settled never leaves a run that score refuses as still live, nor one whose spend is lost.
  */
-export type RunState = { mode: "packets" } | { mode: "check"; state: "running" | "replied" | "stopped"; item: string; run_id: string; failed_routes?: string[] };
+export type RunState = { mode: "packets" } | { mode: "check"; state: "running" | "replied" | "stopped"; item: string; run_id: string; failed_routes?: string[]; spend?: object };
 
 /**
  * Claims --out for one run: creates the directory if needed and run.json in it with O_EXCL, so of two runs given the
@@ -196,7 +196,7 @@ function finish(out: string, receipt: PanelReceipt, io: Io, spend?: object): num
   }
   const block = judgeCheckBlock(result, receipt);
   const prior = existsSync(join(out, "result.json")) ? JSON.parse(readFileSync(join(out, "result.json"), "utf8")) : null;
-  writeFileSync(join(out, "result.json"), JSON.stringify({ ...result, spend: spend ?? prior?.spend ?? null }, null, 2) + "\n");
+  writeFileSync(join(out, "result.json"), JSON.stringify({ ...result, spend: spend ?? prior?.spend ?? (state.mode === "check" ? state.spend : undefined) ?? null }, null, 2) + "\n");
   writeFileSync(join(out, "judge-check.md"), block);
   io.out(block);
   for (const v of result.voters.filter((x) => x.anchors.flagged)) report(io, "E_PANEL_ANCHOR_FLAG", v.voter + " got " + v.anchors.correct + " of " + v.anchors.total + " anchors right, under the bar; it still votes");
@@ -281,8 +281,8 @@ export async function panelCli(argv: string[], deps: PanelDeps): Promise<number>
       return live.exit;
     }
     for (const v of live.failedRoutes) renameSync(join(out, "replies", bareModel(v) + ".jsonl"), join(out, "replies", bareModel(v) + ".api-failed.jsonl"));
-    setState(out, { mode: "check", state: "replied", item, run_id, failed_routes: live.failedRoutes });
     const spend = { ...live.spend, spent: usd(live.spend.spent_micros), unknown: usd(live.spend.unknown_micros) };
+    setState(out, { mode: "check", state: "replied", item, run_id, failed_routes: live.failedRoutes, spend });
     writeFileSync(join(out, "result.json"), JSON.stringify({ spend }, null, 2) + "\n");
     io.out("Spend on " + live.spend.item + " (run " + run_id + "): " + spend.spent + " settled, " + spend.unknown + " unknown, from the metered journal.");
     if (live.failedRoutes.length) {

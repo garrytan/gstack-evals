@@ -829,7 +829,7 @@ describe("leftovers trusts only markers get wrote", () => {
     }
   });
 
-  test("a marker this user may not read (another user's 0600 marker or 0700 directory) is an unverifiable leftover, never clean, and --remove leaves it in place", () => {
+  test.skipIf(process.getuid?.() === 0)("a marker this user may not read (another user's 0600 marker or 0700 directory) is an unverifiable leftover, never clean, and --remove leaves it in place", () => {
     const root = mkdtempSync(join("/dev/shm", "archive-leftover-unreadable-"));
     const custody = join(work, "CUSTODY-unreadable.md");
     try {

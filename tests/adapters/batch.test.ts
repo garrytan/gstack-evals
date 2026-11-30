@@ -631,7 +631,7 @@ describe("hardening before production callers (GST-4328)", () => {
     }
   });
 
-  test("a sent line that cannot be written at all fails with E_SPEND_JOURNAL naming the provider's batch id", async () => {
+  test.skipIf(process.getuid?.() === 0)("a sent line that cannot be written at all fails with E_SPEND_JOURNAL naming the provider's batch id", async () => {
     const fake = fakeProvider("anthropic");
     const s = setup(DOLLAR);
     const lease = batchLease(s, "anthropic", [opus("a")]);

@@ -470,9 +470,13 @@ describe("pre-live-panel hardening", () => {
     const out = join(w.d, "run1");
     const dies = { out: (s: string) => { if (s.startsWith("Spend on")) throw new Error("killed"); }, err: () => {} };
     await expect(panelCli(w.args("run1"), { env: KEYS, io: dies, requireAdmission: () => null, fetch: upstream() as never })).rejects.toThrow("killed");
-    expect(JSON.parse(readFileSync(join(out, "run.json"), "utf8"))).toMatchObject({ mode: "check", state: "replied", failed_routes: [] });
+    expect(JSON.parse(readFileSync(join(out, "run.json"), "utf8"))).toMatchObject({ mode: "check", state: "replied", failed_routes: [], spend: { item: "panel-proof" } });
     expect(ledgerStatus(w.record, "panel-proof")[0]!.open_lease).toBeFalsy();
+    rmSync(join(out, "result.json"), { force: true });
     expect(await panelCli(["score", "--out", out], { env: KEYS, io: io().io })).toBe(0);
+    const spent = JSON.parse(readFileSync(join(out, "result.json"), "utf8")).spend;
+    expect(spent).toMatchObject({ item: "panel-proof" });
+    expect(spent.spent_micros).toBe(ledgerStatus(w.record, "panel-proof")[0]!.committed_micros);
   });
 
   test("a cache that loses its permissions mid-write, so a temp file cannot be cleaned up, is a warning: the settled run still scores", async () => {
