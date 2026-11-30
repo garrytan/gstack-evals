@@ -130,10 +130,12 @@ describe("panel check through the metering proxy", () => {
     expect(ledgerStatus(w.record, "panel-proof")[0]!.leases).toBe(0);
   });
 
-  test("a lease that runs out mid-run is a cap stop: exit 10, the stop is recorded on the item, and nothing is scored", async () => {
+  test("a lease that runs out mid-run is a cap stop: exit 10, the stop is recorded on the item, nothing is scored, and paid replies still reach the cache", async () => {
     const w = world(100);
     const c = io();
-    expect(await panelCli([...w.args("run1"), "--concurrency", "1"], { env: KEYS, io: c.io, requireAdmission: () => null, fetch: upstream({ inputTokens: 3_000_000 }) as never })).toBe(10);
+    const cache = join(w.d, "cache");
+    expect(await panelCli([...w.args("run1"), "--concurrency", "1", "--cache", cache], { env: KEYS, io: c.io, requireAdmission: () => null, fetch: upstream({ inputTokens: 3_000_000 }) as never })).toBe(10);
+    expect(readdirSync(cache).length).toBeGreaterThan(0);
     expect(c.err.find((l) => l.startsWith("CAP_STOP"))).toContain("ran out mid-run");
     expect(existsSync(join(w.d, "run1", "judge-check.md"))).toBe(false);
     expect(existsSync(join(w.d, "run1", "replies"))).toBe(false);

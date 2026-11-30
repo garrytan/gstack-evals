@@ -9,7 +9,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { refusalIn } from "../adapters/claude-code/driver.ts";
+import { ALLOWANCE_SPENT, refusalIn } from "../adapters/claude-code/driver.ts";
 import { judgeAnswer, judgeCacheKey, panelRequest, PANEL_ROUTES, providerStop } from "../adapters/judge.ts";
 import type { ReasonCode } from "../errors/codes.ts";
 import { recordStop, type RequireAdmission } from "../runner/ledger/ledger.ts";
@@ -91,7 +91,7 @@ export async function runLive(o: LiveOptions): Promise<LiveResult> {
           const c = calls[next++]!;
           const r = await send(proxy, c, lease.reserved_micros);
           const stop = r.status !== 200 ? refusalIn(r.error ?? "") : null;
-          if (stop === "CAP_STOP" || stop === "E_ALLOWANCE") capStop ??= c.voter + " on " + c.label + " was refused " + stop + " by the metering proxy";
+          if (stop === "CAP_STOP" || (stop === "E_ALLOWANCE" && ALLOWANCE_SPENT.test(r.error ?? ""))) capStop ??= c.voter + " on " + c.label + " was refused " + stop + " by the metering proxy";
           replies[c.voter]!.push(r);
         }
       }),
@@ -103,16 +103,16 @@ export async function runLive(o: LiveOptions): Promise<LiveResult> {
   if (capStop !== null) recordStop(o.record, lease.lease_id, "panel");
   const settled = spend.settle(lease);
   if (!settled.ok) return { ok: false, code: settled.code, exit: 2, message: settled.message };
-  if (capStop !== null) return { ok: false, code: "CAP_STOP", exit: 10, message: "the lease on " + o.item + " ran out mid-run (" + capStop + "), so the check stopped, scored nothing and settled " + settled.close.spent_micros + " micro-dollars; a cap stop is never retried to change a verdict" };
   if (o.cacheDir) {
     mkdirSync(o.cacheDir, { recursive: true, mode: 0o700 });
     for (const c of calls) {
-      const r = replies[c.voter]!.find((x) => x.label === c.label)!;
-      if (r.status !== 200) continue;
+      const r = replies[c.voter]!.find((x) => x.label === c.label);
+      if (r?.status !== 200) continue;
       writeFileSync(cacheFile(o.cacheDir, c.key) + ".tmp", JSON.stringify(r), { mode: 0o600 });
       renameSync(cacheFile(o.cacheDir, c.key) + ".tmp", cacheFile(o.cacheDir, c.key));
     }
   }
+  if (capStop !== null) return { ok: false, code: "CAP_STOP", exit: 10, message: "the lease on " + o.item + " ran out mid-run (" + capStop + "), so the check stopped, scored nothing and settled " + settled.close.spent_micros + " micro-dollars; a cap stop is never retried to change a verdict" };
   const failedRoutes = receipt.voters.filter((v) => calls.some((c) => c.voter === v) && !replies[v]!.some((r) => r.status === 200));
   return { ok: true, replies, failedRoutes, spend: { item: o.item, lease_id: lease.lease_id, reserved_micros: lease.reserved_micros, spent_micros: settled.close.spent_micros, unknown_micros: settled.close.unknown_micros } };
 
