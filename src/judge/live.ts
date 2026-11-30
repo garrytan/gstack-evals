@@ -2,7 +2,7 @@
 // case, admitted through src/runner/spend.ts; each call goes through an in-process metering proxy on that lease, one slot
 // per call, and the lease settles only from what the proxy metered. A reply already in the judge cache (keyed by
 // judgeCacheKey: output digest, voter, rubric, effort and cap) is reused and costs nothing, but only when it answered the
-// same blinded prompt byte for byte. A proxy cap stop ends the run with exit 10 and records the stop on the lease, so the
+// same blinded prompt byte for byte; only replies that count as votes are cached, so a failure is asked again. A proxy cap stop ends the run with exit 10 and records the stop on the lease, so the
 // item admits nothing more. A voter whose route answers no
 // call is a failed route: check prints the packet set for the Capy-subagent route, whose spend is off the ledger.
 import { randomBytes } from "node:crypto";
@@ -19,7 +19,7 @@ import { MeteringProxy, reconcileJournal } from "../runner/proxy/metering-proxy.
 import { createSpend } from "../runner/spend.ts";
 import { sha256, type PacketSet } from "./packets.ts";
 import { bareModel } from "./roster.ts";
-import type { Reply } from "./score.ts";
+import { classify, type Reply } from "./score.ts";
 
 /** The proxy retries a 429 or 5xx at most twice more inside 15 minutes; past that the call is a provider error. */
 const RETRY = { attempts: 3, elapsed_ms: 900_000 };
@@ -107,7 +107,7 @@ export async function runLive(o: LiveOptions): Promise<LiveResult> {
     mkdirSync(o.cacheDir, { recursive: true, mode: 0o700 });
     for (const c of calls) {
       const r = replies[c.voter]!.find((x) => x.label === c.label);
-      if (r?.status !== 200) continue;
+      if (!r || !("vote" in classify(r, receipt.labels))) continue;
       writeFileSync(cacheFile(o.cacheDir, c.key) + ".tmp", JSON.stringify(r), { mode: 0o600 });
       renameSync(cacheFile(o.cacheDir, c.key) + ".tmp", cacheFile(o.cacheDir, c.key));
     }

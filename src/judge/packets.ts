@@ -1,5 +1,6 @@
-// Blind packets for the R131 panel (workbench plan v2, section 2.2). Each item loses its arm id, model names and file
-// paths before any voter sees it; each item is named by a label minted from random bytes, never from an id, sha or path
+// Blind packets for the R131 panel (workbench plan v2, section 2.2). Each item loses its arm id (an id made only of
+// letters, such as none, is an ordinary word and is stripped only when blind_terms lists it), model, vendor and stack names
+// and file paths before any voter sees it; each item is named by a label minted from random bytes, never from an id, sha or path
 // (the 2026-11-02 rule); and each voter gets its own order, shuffled from a seed drawn from crypto.randomBytes. The seeds,
 // the label map and every output's digest go in the receipt, which no voter sees.
 import { createHash, randomBytes } from "node:crypto";
@@ -27,7 +28,7 @@ export interface PanelManifest {
   labels: string[];
   /** The models whose outputs the judge scores, written <lab>/<model>, for the Judge line. */
   scores: string[];
-  /** More strings to strip, such as a skill or harness name that would reveal the arm. */
+  /** More strings to strip, such as a skill or harness name that would reveal the arm. An arm id made only of letters (none, placebo) is an ordinary word, so it is stripped only when listed here. */
   blind_terms: string[];
   items: PanelItem[];
 }
@@ -95,7 +96,7 @@ export function loadJudgeLabels(path: string, m: PanelManifest): { labels: Recor
 
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 /** Vendor and model family names that would tell a voter which model wrote an output. */
-const FAMILIES = /\b(?:claude(?:-[\w.-]*\w)?|anthropic|openai|chatgpt|gpt-[\w.-]*\w|codex|gemini(?:-[\w.-]*\w)?|deepmind|opus|sonnet|haiku|grok(?:-[\w.-]*\w)?|kimi(?:-[\w.-]*\w)?|deepseek(?:-[\w.-]*\w)?|qwen[\w.-]*\w|llama[\w.-]*\w|particle-1)\b/gi;
+const FAMILIES = /\b(?:gstack|gbrain|pstack|tstack|superpowers|claude(?:-[\w.-]*\w)?|anthropic|openai|chatgpt|gpt-[\w.-]*\w|codex|gemini(?:-[\w.-]*\w)?|deepmind|opus|sonnet|haiku|grok(?:-[\w.-]*\w)?|kimi(?:-[\w.-]*\w)?|deepseek(?:-[\w.-]*\w)?|qwen[\w.-]*\w|llama[\w.-]*\w|particle-1)\b/gi;
 /** A path that starts a token: absolute, home or dot-relative, or a relative path ending in a file extension. */
 const PATHS = [/(?<=^|[\s"'`(\[=:,])(?:~|\.{1,2})?\/[\w.@+-]+(?:\/[\w.@+-]*)*/g, /\b(?:[\w.@+-]+\/)+[\w@+-]+\.[A-Za-z0-9]{1,8}\b/g];
 export const REDACTED = "[redacted]";
@@ -181,7 +182,7 @@ export function buildPackets(o: { judge: string; manifest: PanelManifest; manife
     throw new PanelError("E_PANEL_ITEMS", (e as Error).message);
   }
   for (const s of o.manifest.scores) if (labOf(s) === labOf(o.judge)) throw new PanelError("E_PANEL_ITEMS", "the judge " + o.judge + " is from the same lab as " + s + ", which it scores; use a judge from another lab");
-  const terms = [...o.manifest.items.flatMap((it) => (it.arm ? [it.arm] : [])), ...o.manifest.scores, ...PANEL_ROSTER, ...PANEL_ROSTER.map(bareModel), o.judge, ...o.manifest.blind_terms];
+  const terms = [...o.manifest.items.flatMap((it) => (it.arm && /[^A-Za-z]/.test(it.arm) ? [it.arm] : [])), ...o.manifest.scores, ...PANEL_ROSTER, ...PANEL_ROSTER.map(bareModel), o.judge, ...o.manifest.blind_terms];
   const prefix = promptPrefix(o.rubric, o.manifest.labels);
   const used = new Set<string>();
   const items: ReceiptItem[] = [];

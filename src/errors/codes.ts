@@ -4900,7 +4900,7 @@ export const CODES = {
   },
   E_PANEL_ITEMS: {
     exit: 2,
-    meaning: "gstack-evals panel refused its input: items.json is malformed (labels, scored models, item ids, text or path, an arm on every labelled item, at least one known-answer anchor per label), the judge's labels miss an item or use a label outside the set, the judge is not written <lab>/<model> or shares a lab with a model it scores, or a run directory's receipt, replies or judge labels are missing or changed.",
+    meaning: "gstack-evals panel refused its input: items.json is malformed (labels, scored models, item ids, text or path, an arm on every labelled item, at least one known-answer anchor per label), the judge's labels miss an item or use a label outside the set, the judge is not written <lab>/<model> or shares a lab with a model it scores, or a run directory's receipt, replies or judge labels are missing or changed. panel score also refuses a run that stopped, one that already holds a verdict, and Capy-subagent replies for a voter that answered on its API route.",
     fix: "Fix the file the message names and start a new run directory. panel check and panel packets never write into a directory that holds a run.",
     side_effects: NO_SPEND,
     retry_safe: true,

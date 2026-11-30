@@ -70,7 +70,7 @@ describe("panel check through the metering proxy", () => {
     expect(new Set(gemini.map((s) => s.body.model))).toEqual(new Set(["google/gemini-4-neon", "google/gemini-4-carbon"]));
     expect(gemini.every((s) => s.body.provider.only[0] === "google-vertex" && s.body.reasoning.effort === "medium")).toBe(true);
     expect(seen.filter((s) => s.url.includes("api.openai.com"))).toHaveLength(0);
-    for (const s of seen) expect(JSON.stringify(s.body)).not.toMatch(/gstack|\bnone\b|"t\d+"/);
+    for (const s of seen) expect(JSON.stringify(s.body)).not.toMatch(/gstack|"t\d+"/);
     const result = JSON.parse(readFileSync(join(w.d, "run1", "result.json"), "utf8"));
     expect(result).toMatchObject({ verdict: "pass", majority_items: 100, cant_tell: 0, kappa: 1, off_ledger: [] });
     expect(result.spend.spent_micros).toBeGreaterThan(0);
@@ -86,7 +86,12 @@ describe("panel check through the metering proxy", () => {
     expect(block).toContain("Panel: gemini-4-neon, gemini-4-carbon, claude-opus-5-5");
     expect(block).toContain("span 2 provider families");
     expect(block).toContain("seats Fable 5.2 where R131 names Carbon");
+    expect(block).toContain("Panel check: pass\nPanel floor: 100 majority items\n");
     expect(wikiProblems(block)).toEqual([]);
+
+    const rescore = io();
+    expect(await panelCli(["score", "--out", join(w.d, "run1")], { env: KEYS, io: rescore.io })).toBe(2);
+    expect(rescore.err[0]).toContain("already holds a verdict");
 
     const again = io();
     expect(await panelCli(w.args("run1"), { env: KEYS, io: again.io, requireAdmission: () => null, fetch: upstream() as never })).toBe(2);
@@ -139,8 +144,38 @@ describe("panel check through the metering proxy", () => {
     expect(c.err.find((l) => l.startsWith("CAP_STOP"))).toContain("ran out mid-run");
     expect(existsSync(join(w.d, "run1", "judge-check.md"))).toBe(false);
     expect(existsSync(join(w.d, "run1", "replies"))).toBe(false);
+    const score = io();
+    expect(await panelCli(["score", "--out", join(w.d, "run1")], { env: KEYS, io: score.io })).toBe(2);
+    expect(score.err[0]).toStartWith("E_PANEL_ITEMS " + join(w.d, "run1") + " stopped with CAP_STOP");
     const spend = createSpend({ record: w.record, local: null, run_id: "panel-run1", requireAdmission: () => null });
     expect(spend.admit("panel-proof", DOLLAR, { kind: "batch", journal: join(w.d, "b.jsonl") })).toMatchObject({ ok: false, code: "CAP_STOP", exit: 10 });
+  });
+
+  test("a reply that is not a vote is never cached, so a rerun asks that voter again", async () => {
+    const w = world(100);
+    const cache = join(w.d, "cache");
+    const base = upstream();
+    const truncatedOpus = (async (url: string | URL | Request, init?: RequestInit) => {
+      if (!String(url).includes("api.anthropic.com")) return base(url, init);
+      return Response.json({ id: "msg_1", type: "message", content: [{ type: "text", text: '{"label": "pa' }], stop_reason: "max_tokens", usage: { input_tokens: 200, output_tokens: 10 } });
+    }) as never;
+    expect(await panelCli([...w.args("run1"), "--cache", cache], { env: KEYS, io: io().io, requireAdmission: () => null, fetch: truncatedOpus })).toBe(0);
+    recordApproval(w.record, { action: "init", item: "panel-proof-2", cap_micros: 50 * DOLLAR, quotes: [{ words: "(test) approve a second panel run", by: "Captain", source: "test" }], admission: "warn" });
+    const seen: Array<{ url: string; body: any }> = [];
+    expect(await panelCli([...w.args("run2").map((a) => (a === "panel-proof" ? "panel-proof-2" : a)), "--cache", cache], { env: KEYS, io: io().io, requireAdmission: () => null, fetch: upstream({ seen }) as never })).toBe(0);
+    expect(seen).toHaveLength(102);
+    expect(seen.every((s) => s.url.includes("api.anthropic.com"))).toBe(true);
+  });
+
+  test("Capy-subagent replies are refused for a voter that answered on its API route", async () => {
+    const w = world(100);
+    expect(await panelCli(w.args("run1"), { env: KEYS, io: io().io, requireAdmission: () => null, fetch: upstream() as never })).toBe(0);
+    const out = join(w.d, "run1");
+    rmSync(join(out, "result.json"));
+    writeFileSync(join(out, "replies", "gemini-4-neon.capy.jsonl"), "");
+    const c = io();
+    expect(await panelCli(["score", "--out", out], { env: KEYS, io: c.io })).toBe(2);
+    expect(c.err[0]).toContain("google/gemini-4-neon answered on its API route");
   });
 
   test("a judge that disagrees fails its check with exit 3, and too few items is incomplete with exit 2", async () => {

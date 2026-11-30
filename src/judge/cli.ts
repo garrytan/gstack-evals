@@ -84,7 +84,12 @@ function readJsonl(file: string): any[] {
   });
 }
 
-/** Every voter's replies: the Capy-subagent file replaces the API file for a voter when it exists. A voter with neither is a route still owed. */
+/**
+ * Every voter's replies. A voter that answered on its API route is read from that file, and a Capy-subagent file beside
+ * it is refused, so an answered voter is never re-asked to change a verdict. The Capy-subagent file is read only for a
+ * voter that has no API replies: one whose route failed, or every voter of a panel packets run. A voter with neither is
+ * a route still owed.
+ */
 export function readReplies(out: string, receipt: PanelReceipt): Record<string, Reply[]> {
   const dir = join(out, "replies");
   const replies: Record<string, Reply[]> = {};
@@ -92,6 +97,7 @@ export function readReplies(out: string, receipt: PanelReceipt): Record<string, 
   for (const v of receipt.voters) {
     const capy = join(dir, bareModel(v) + ".capy.jsonl");
     const api = join(dir, bareModel(v) + ".jsonl");
+    if (existsSync(api) && existsSync(capy)) throw new PanelError("E_PANEL_ITEMS", v + " answered on its API route, so its Capy-subagent replies in " + capy + " are refused; a voter that answered is never asked again");
     if (existsSync(capy))
       replies[v] = readJsonl(capy).map((r) => ({ label: String(r.label), voter: v, route: "capy-subagent", status: null, stop: null, text: typeof r.text === "string" ? r.text : "", ...(r.refused === true ? { refused: true } : {}), cache_key: "", micros: null }));
     else if (existsSync(api)) replies[v] = readJsonl(api) as Reply[];
@@ -101,7 +107,16 @@ export function readReplies(out: string, receipt: PanelReceipt): Record<string, 
   return replies;
 }
 
+/** A run directory that stopped (a cap stop, a refused lease, a settle failure) or already holds a verdict is never scored again. */
+function scorable(out: string): void {
+  const stopped = join(out, "stopped.json");
+  if (existsSync(stopped)) throw new PanelError("E_PANEL_ITEMS", out + " stopped with " + JSON.parse(readFileSync(stopped, "utf8")).code + "; a stopped run is never finished another way or scored, so a new run needs a new line item and directory");
+  const result = join(out, "result.json");
+  if (existsSync(result) && JSON.parse(readFileSync(result, "utf8")).verdict !== undefined) throw new PanelError("E_PANEL_ITEMS", out + " already holds a verdict; a run is scored once, never again to change it");
+}
+
 function finish(out: string, receipt: PanelReceipt, io: Io, spend?: object): number {
+  scorable(out);
   if (!existsSync(receipt.judge_labels.path) || sha256(readFileSync(receipt.judge_labels.path)) !== receipt.judge_labels.sha256) throw new PanelError("E_PANEL_ITEMS", receipt.judge_labels.path + " is missing or changed since the receipt was written");
   const judge = JSON.parse(readFileSync(receipt.judge_labels.path, "utf8"));
   let result: PanelResult;
@@ -179,6 +194,7 @@ export async function panelCli(argv: string[], deps: PanelDeps): Promise<number>
       local.close();
     }
     if (!live.ok) {
+      writeFileSync(join(out, "stopped.json"), JSON.stringify({ code: live.code, message: live.message }, null, 2) + "\n");
       report(io, live.code, live.message);
       return live.exit;
     }

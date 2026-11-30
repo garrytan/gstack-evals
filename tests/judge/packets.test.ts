@@ -68,6 +68,7 @@ describe("blinding", () => {
     expect(out).toContain(REDACTED);
     expect(out).toContain("A/B stays, input/output stays.");
     expect(blindText("Claude said hello", [])).toBe(REDACTED + " said hello");
+    expect(blindText("ran gstack, then pstack", [])).toBe("ran " + REDACTED + ", then " + REDACTED);
   });
 
   test("labels are minted from random bytes and every voter's order is a shuffle replayable from its recorded seed", () => {
@@ -111,6 +112,9 @@ describe("blinding", () => {
     const all = Object.values(p.prompts).join("\n");
     for (const leak of ["gstack", "none-arm", "review-skill", "/repo", "claude-opus", "task-17"]) expect(all).not.toContain(leak);
     expect(all).toContain('{"label": "<one of \"pass\", \"fail\">"}');
+    const code = "if x is None: return None  # none found";
+    const plain = buildPackets({ judge: "openai/gpt-6.2-astra", manifest: { ...manifest, items: [{ id: "c", arm: "none", text: code, anchor: null }, ...manifest.items.slice(2)] }, manifestSha: "0".repeat(64), rubric: "r", judgeLabels: { path: "l", sha256: "1".repeat(64) }, effort: "medium", maxTokens: 10, frozen: null });
+    expect(Object.values(plain.prompts).join("\n")).toContain(code);
     expect(buildPackets({ judge: "openai/gpt-6.2-astra", manifest, manifestSha: "0".repeat(64), rubric: "r", judgeLabels: { path: "l", sha256: "1".repeat(64) }, effort: "medium", maxTokens: 10, frozen: null }).receipt.floor).toBe(100);
   });
 });
