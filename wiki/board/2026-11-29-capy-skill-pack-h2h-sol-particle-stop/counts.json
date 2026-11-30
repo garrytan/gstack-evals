@@ -1,0 +1,149 @@
+{
+ "S": {
+  "planned": 1000,
+  "totals": {
+   "scored": 421,
+   "left_out": 151,
+   "gap": 5,
+   "incomplete": 423
+  },
+  "gaps": {
+   "E_H2H_UPSTREAM_GAP": 1,
+   "E_H2H_INFRA_GAP": 4
+  },
+  "cells": {
+   "O s-gstack": {
+    "scored": 47,
+    "incomplete": 46,
+    "gap": 1
+   },
+   "O s-tstack": {
+    "scored": 47,
+    "incomplete": 46,
+    "gap": 1
+   },
+   "O s-gstack-line": {
+    "scored": 47,
+    "incomplete": 47
+   },
+   "O s-agent-skills": {
+    "scored": 47,
+    "incomplete": 46,
+    "gap": 1
+   },
+   "O s-none": {
+    "scored": 47,
+    "incomplete": 47
+   },
+   "O s-superpowers": {
+    "scored": 46,
+    "gap": 2,
+    "incomplete": 46
+   },
+   "O s-gsd": {
+    "left_out": 94
+   },
+   "B2 s-gstack": {
+    "scored": 28,
+    "incomplete": 29
+   },
+   "B2 s-tstack": {
+    "scored": 28,
+    "incomplete": 29
+   },
+   "B2 s-superpowers": {
+    "scored": 28,
+    "incomplete": 29
+   },
+   "B2 s-none": {
+    "scored": 28,
+    "incomplete": 29
+   },
+   "B2 s-gsd": {
+    "left_out": 57
+   },
+   "B2 s-agent-skills": {
+    "scored": 28,
+    "incomplete": 29
+   }
+  }
+ },
+ "P": {
+  "planned": 1245,
+  "totals": {
+   "scored": 394,
+   "incomplete": 850,
+   "gap": 1
+  },
+  "gaps": {
+   "E_H2H_INFRA_GAP": 1
+  },
+  "cells": {
+   "B2 p-agent-skills": {
+    "scored": 16,
+    "incomplete": 41
+   },
+   "B2 p-gsd": {
+    "scored": 18,
+    "incomplete": 39
+   },
+   "B2 p-superpowers": {
+    "scored": 18,
+    "incomplete": 39
+   },
+   "B2 p-tstack": {
+    "scored": 18,
+    "incomplete": 39
+   },
+   "B2 p-none": {
+    "scored": 19,
+    "incomplete": 38
+   },
+   "B2 p-pstack": {
+    "scored": 18,
+    "incomplete": 39
+   },
+   "B2 p-gstack": {
+    "scored": 20,
+    "incomplete": 37
+   },
+   "O p-agent-skills": {
+    "scored": 23,
+    "incomplete": 71
+   },
+   "O p-none": {
+    "scored": 30,
+    "incomplete": 64
+   },
+   "O p-pstack": {
+    "scored": 29,
+    "incomplete": 65
+   },
+   "O p-gstack-oneline": {
+    "scored": 37,
+    "gap": 1,
+    "incomplete": 56
+   },
+   "O p-gstack-pony": {
+    "scored": 36,
+    "incomplete": 58
+   },
+   "O p-tstack": {
+    "scored": 29,
+    "incomplete": 65
+   },
+   "O p-gstack": {
+    "scored": 30,
+    "incomplete": 64
+   },
+   "O p-gsd": {
+    "scored": 26,
+    "incomplete": 68
+   },
+   "O p-superpowers": {
+    "scored": 27,
+    "incomplete": 67
+   }
+  }
+ }
+}
