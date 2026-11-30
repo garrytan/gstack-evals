@@ -74,22 +74,29 @@ describe("panel check through the metering proxy", () => {
     expect(seen.filter((s) => s.url.includes("api.openai.com"))).toHaveLength(0);
     for (const s of seen) expect(JSON.stringify(s.body)).not.toMatch(/gstack|"t\d+"/);
     const result = JSON.parse(readFileSync(join(w.d, "run1", "result.json"), "utf8"));
-    expect(result).toMatchObject({ verdict: "pass", majority_items: 100, cant_tell: 0, kappa: 1, off_ledger: [] });
+    expect(result).toMatchObject({ verdict: "pass", weighting: "family-1.0", total_family_weight: 2, majority_items: 100, cant_tell: 0, kappa: 1, off_ledger: [] });
     expect(result.spend.spent_micros).toBeGreaterThan(0);
     expect(result.spend.unknown_micros).toBe(0);
     const status = ledgerStatus(w.record, "panel-proof")[0]!;
     expect(status.leases).toBe(1);
     const receipt = JSON.parse(readFileSync(join(w.d, "run1", "receipt.json"), "utf8"));
+    expect(receipt.weighting).toBe("family-1.0");
+    expect(receipt.voter_weights["google/gemini-4-neon"]).toEqual({ num: 1, den: 2, value: 0.5, family: "google" });
+    expect(receipt.voter_weights["anthropic/claude-opus-5-5"]).toEqual({ num: 1, den: 1, value: 1, family: "anthropic" });
     expect(Object.values(receipt.orders).every((o: any) => /^[0-9a-f]{64}$/.test(o.seed))).toBe(true);
     expect(readdirSync(join(w.d, "run1", "packets")).sort()).toEqual(["claude-opus-5-5", "gemini-4-carbon", "gemini-4-neon"]);
 
     const block = readFileSync(join(w.d, "run1", "judge-check.md"), "utf8");
     expect(block).toContain("Label notes: checked by a model panel, not people");
     expect(block).toContain("Panel: gemini-4-neon, gemini-4-carbon, claude-opus-5-5");
+    expect(block).toContain("Panel vote: family-weighted majority");
+    expect(block).toContain("Panel weighting: family-1.0 (1.0 per provider family; total weight 2)");
+    expect(block).toContain("| Voter | Family | Weight | Votes | Failures | Anchors | Kappa vs judge |");
     expect(block).toContain("span 2 provider families");
-    expect(block).toContain("seats Fable 5.2 where R131 names Carbon");
+    expect(block).toContain("weighted 1.0 vote per provider family so google (2 voters split 1.0 at 1/2 each) cannot carry a vote alone");
     expect(block).toContain("Panel check: pass\nPanel floor: 100 majority items\n");
-    expect(wikiProblems(block)).toEqual([]);
+    expect(wikiProblems(block, "2026-11-29")).toEqual([]);
+    expect(wikiProblems(block, "2026-11-30")).toEqual([]);
 
     const rescore = io();
     expect(await panelCli(["score", "--out", join(w.d, "run1")], { env: KEYS, io: rescore.io })).toBe(2);
@@ -162,7 +169,9 @@ describe("panel check through the metering proxy", () => {
       if (!String(url).includes("api.anthropic.com")) return base(url, init);
       return Response.json({ id: "msg_1", type: "message", content: [{ type: "text", text: '{"label": "pa' }], stop_reason: "max_tokens", usage: { input_tokens: 200, output_tokens: 10 } });
     }) as never;
-    expect(await panelCli([...w.args("run1"), "--cache", cache], { env: KEYS, io: io().io, requireAdmission: () => null, fetch: truncatedOpus })).toBe(0);
+    // Under R138, truncated Opus leaves only Google's 1.0 family weight (<= 1.0), so run1 is incomplete (exit 2), and Opus's truncated replies are never cached.
+    expect(await panelCli([...w.args("run1"), "--cache", cache], { env: KEYS, io: io().io, requireAdmission: () => null, fetch: truncatedOpus })).toBe(2);
+    expect(JSON.parse(readFileSync(join(w.d, "run1", "result.json"), "utf8"))).toMatchObject({ verdict: "incomplete", majority_items: 0, cant_tell: 100 });
     recordApproval(w.record, { action: "init", item: "panel-proof-2", cap_micros: 50 * DOLLAR, quotes: [{ words: "(test) approve a second panel run", by: "Captain", source: "test" }], admission: "warn" });
     const seen: Array<{ url: string; body: any }> = [];
     expect(await panelCli([...w.args("run2").map((a) => (a === "panel-proof" ? "panel-proof-2" : a)), "--cache", cache], { env: KEYS, io: io().io, requireAdmission: () => null, fetch: upstream({ seen }) as never })).toBe(0);
@@ -505,6 +514,20 @@ describe("pre-live-panel hardening", () => {
     expect(existsSync(join(w.d, "run1", "judge-check.md"))).toBe(true);
   });
 
+  test("panel score refuses an unfinished legacy receipt without family-1.0 weighting before prompting for missing replies", async () => {
+    const w = world(100);
+    const out = join(w.d, "legacy");
+    expect(await panelCli(["packets", "--judge", "openai/gpt-6.2-astra", "--items", join(w.d, "items.json"), "--rubric", join(w.d, "rubric.md"), "--labels", join(w.d, "labels.json"), "--out", out], { env: {}, io: io().io })).toBe(0);
+    const rec = JSON.parse(readFileSync(join(out, "receipt.json"), "utf8"));
+    delete rec.weighting;
+    delete rec.voter_weights;
+    writeFileSync(join(out, "receipt.json"), JSON.stringify(rec, null, 2) + "\n");
+    const c = io();
+    expect(await panelCli(["score", "--out", out], { env: {}, io: c.io })).toBe(2);
+    expect(c.err[0]).toStartWith("E_PANEL_ITEMS missing or unsupported panel weighting");
+    expect(c.err.join("\n")).not.toContain("E_PANEL_ROUTE_FALLBACK");
+  });
+
   test("E_PANEL_ITEMS says what panel score checks and that it does not digest-check the receipt or replies; a cache failure is a warning", () => {
     const meaning = CODES.E_PANEL_ITEMS.meaning;
     for (const part of ["no run.json", "still says running", "sha256 differs", "not JSON lines", "does not check receipt.json or the reply files against a digest"]) expect(meaning).toContain(part);
@@ -514,13 +537,13 @@ describe("pre-live-panel hardening", () => {
 });
 
 /** The block inside a preregistration dated 2026-11-29, checked by scripts/wiki.ts's own rules. */
-function wikiProblems(block: string): string[] {
+function wikiProblems(block: string, date = "2026-11-30"): string[] {
   const root = mkdtempSync(join(tmpdir(), "panel-wiki-"));
   dirs.push(root);
   mkdirSync(join(root, "wiki", "plans"), { recursive: true });
   writeFileSync(join(root, "wiki", "README.md"), "# rules\n");
-  const id = "2026-11-29-geva-9-panel-prereg";
-  const body = ["---", "id: " + id, "kind: plan", 'title: "Preregistration: panel"', "summary: A summary.", "author: GEVA-9", "date: 2026-11-29", "status: open", "---", "", "# Preregistration: panel", "", "## Decision", "", "- If it helps: keep it.", "- If not: drop it.", "", "## Pilots", "", "| Arm | Budget | Pilot cap | Part ran | Judge check | Supply |", "|---|---|---|---|---|---|", "| a | $400 | $40 | ran | panel check on this arm | 6 tasks |", "", block, "## Interim look", "", "Planned paid spend: $400", ""].join("\n");
+  const id = date + "-geva-9-panel-prereg";
+  const body = ["---", "id: " + id, "kind: plan", 'title: "Preregistration: panel"', "summary: A summary.", "author: GEVA-9", "date: " + date, "status: open", "---", "", "# Preregistration: panel", "", "## Decision", "", "- If it helps: keep it.", "- If not: drop it.", "", "## Pilots", "", "| Arm | Budget | Pilot cap | Part ran | Judge check | Supply |", "|---|---|---|---|---|---|", "| a | $400 | $40 | ran | panel check on this arm | 6 tasks |", "", block, "## Interim look", "", "Planned paid spend: $400", ""].join("\n");
   writeFileSync(join(root, "wiki", "plans", id + ".md"), body);
   return checkWiki(root, { baseFiles: new Map(), markers: [] }).problems.map((p) => p.message);
 }

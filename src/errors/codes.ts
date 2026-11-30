@@ -4990,7 +4990,7 @@ export const CODES = {
   },
   E_PANEL_ITEMS: {
     exit: 2,
-    meaning: "gstack-evals panel refused its input: items.json is malformed (labels, scored models, item ids, text or path, an arm on every labelled item, at least one known-answer anchor per label), repeats a label when case and spaces are ignored, uses the reserved label cant_tell, or has an arm id that blinding would leave in the text (an id made only of letters that blind_terms does not list); the judge's labels miss an item or use a label outside the set; or the judge is not written <lab>/<model> or shares a lab with a model it scores. panel score refuses a run directory with no run.json or no receipt.json, a check whose run.json still says running (its process stopped mid-spend), a run that stopped, one that already holds a verdict, judge labels whose sha256 differs from the receipt's, a reply file that is not JSON lines, Capy-subagent replies for a voter that answered on its API route or whose route did not fail, and API replies in a panel packets run. It does not check receipt.json or the reply files against a digest.",
+    meaning: "gstack-evals panel refused its input: items.json is malformed (labels, scored models, item ids, text or path, an arm on every labelled item, at least one known-answer anchor per label), repeats a label when case and spaces are ignored, uses the reserved label cant_tell, or has an arm id that blinding would leave in the text (an id made only of letters that blind_terms does not list); the judge's labels miss an item or use a label outside the set; or the judge is not written <lab>/<model> or shares a lab with a model it scores. panel score refuses a run directory with no run.json or no receipt.json, a receipt whose weighting is missing or not family-1.0 or whose voter_weights do not match the seated voters, a check whose run.json still says running (its process stopped mid-spend), a run that stopped, one that already holds a verdict, judge labels whose sha256 differs from the receipt's, a reply file that is not JSON lines, Capy-subagent replies for a voter that answered on its API route or whose route did not fail, and API replies in a panel packets run. It does not check receipt.json or the reply files against a digest.",
     fix: "Fix the file the message names and start a new run directory. panel check and panel packets never write into a directory that holds a run.",
     side_effects: NO_SPEND,
     retry_safe: true,
@@ -5071,7 +5071,7 @@ export const CODES = {
   },
   E_PANEL_INCOMPLETE: {
     exit: 2,
-    meaning: "The R131 panel check is incomplete: more than 20% of the labelled items have no majority label (can't tell, which includes a 1-1 split with a voter missing), or fewer items have a majority label than the floor (100, or 40 for a plan frozen before 2026-11-22). Anchors never count toward the floor. The judge's numbers do not count.",
+    meaning: "The R131/R138 panel check is incomplete: more than 20% of the labelled items have no strict family-weighted majority label (can't tell, including ties where two same-family voters equal one voter from another family, or where missing voters leave no label above half the seated family weight), or fewer items have a majority label than the floor (100, or 40 for a plan frozen before 2026-11-22). Anchors never count toward the floor. The judge's numbers do not count.",
     fix: "Read result.json's per-voter failures and per-arm table. Label more items, or fix the failure that left voters without votes, in a new run; never rerun the same items to change the verdict.",
     side_effects: DONE,
     retry_safe: false,
@@ -5080,7 +5080,7 @@ export const CODES = {
   },
   E_PANEL_KAPPA: {
     exit: 3,
-    meaning: "The judge failed its R131 panel check: Cohen's kappa between the judge and the panel majority on the majority items is under 0.6, or undefined because both used one label. The judge's numbers do not count.",
+    meaning: "The judge failed its R131/R138 panel check: Cohen's kappa between the judge and the family-weighted panel majority on the majority items is under 0.6, or undefined because both used one label. The judge's numbers do not count.",
     fix: "Change the judge or its rubric under a dated plan change and check it again on new items, or score the run another way. " + NEW_RUN,
     side_effects: DONE,
     retry_safe: false,

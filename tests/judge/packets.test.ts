@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { judgeCacheKey, judgeRequest, panelRequest, PANEL_ROUTES } from "../../src/adapters/judge.ts";
 import { blindText, buildPackets, loadJudgeLabels, loadManifest, mintLabel, PanelError, REDACTED, shuffle, type PanelManifest } from "../../src/judge/packets.ts";
-import { PANEL_ROSTER, seatVoters } from "../../src/judge/roster.ts";
+import { PANEL_ROSTER, seatVoters, voterWeights, WEIGHTING_SCHEME } from "../../src/judge/roster.ts";
 
 const dirs: string[] = [];
 afterAll(() => dirs.forEach((d) => rmSync(d, { recursive: true, force: true })));
@@ -27,6 +27,37 @@ describe("roster", () => {
     expect(seatVoters("google/gemini-4-carbon")).toEqual(["google/gemini-4-neon", "openai/gpt-6.2-astra", "anthropic/claude-opus-5-5"]);
     expect(seatVoters("x-ai/grok-4.7")).toHaveLength(4);
     expect(() => seatVoters("gpt-6.2-astra")).toThrow("<lab>/<model>");
+  });
+
+  test("voterWeights assigns exact 1.0 vote per provider family for every judge configuration", () => {
+    expect(voterWeights(seatVoters("anthropic/claude-opus-5-5"))).toEqual({
+      "google/gemini-4-neon": { num: 1, den: 2, value: 0.5, family: "google" },
+      "google/gemini-4-carbon": { num: 1, den: 2, value: 0.5, family: "google" },
+      "openai/gpt-6.2-astra": { num: 1, den: 1, value: 1, family: "openai" },
+    });
+    expect(voterWeights(seatVoters("openai/gpt-6.2-astra"))).toEqual({
+      "google/gemini-4-neon": { num: 1, den: 2, value: 0.5, family: "google" },
+      "google/gemini-4-carbon": { num: 1, den: 2, value: 0.5, family: "google" },
+      "anthropic/claude-opus-5-5": { num: 1, den: 1, value: 1, family: "anthropic" },
+    });
+    expect(voterWeights(seatVoters("google/gemini-4-neon"))).toEqual({
+      "google/gemini-4-carbon": { num: 1, den: 1, value: 1, family: "google" },
+      "openai/gpt-6.2-astra": { num: 1, den: 1, value: 1, family: "openai" },
+      "anthropic/claude-opus-5-5": { num: 1, den: 1, value: 1, family: "anthropic" },
+    });
+    expect(voterWeights(seatVoters("google/gemini-4-carbon"))).toEqual({
+      "google/gemini-4-neon": { num: 1, den: 1, value: 1, family: "google" },
+      "openai/gpt-6.2-astra": { num: 1, den: 1, value: 1, family: "openai" },
+      "anthropic/claude-opus-5-5": { num: 1, den: 1, value: 1, family: "anthropic" },
+    });
+    expect(voterWeights(seatVoters("x-ai/grok-4.7"))).toEqual({
+      "google/gemini-4-neon": { num: 1, den: 2, value: 0.5, family: "google" },
+      "google/gemini-4-carbon": { num: 1, den: 2, value: 0.5, family: "google" },
+      "openai/gpt-6.2-astra": { num: 1, den: 1, value: 1, family: "openai" },
+      "anthropic/claude-opus-5-5": { num: 1, den: 1, value: 1, family: "anthropic" },
+    });
+    expect(() => voterWeights(["google/gemini-4-neon", "google/gemini-4-neon"])).toThrow("duplicate panel voter");
+    expect(() => voterWeights(["gemini-4-neon"])).toThrow("<lab>/<model>");
   });
 
   test("a judge is a member by its exact id or a dated or tagged id of it; any other id sharing a member's prefix is refused, never guessed", () => {
@@ -127,6 +158,8 @@ describe("blinding", () => {
     expect(r.minted_with).toBe("crypto.randomBytes");
     expect(r.floor).toBe(40);
     expect(r.voters).toHaveLength(3);
+    expect(r.weighting).toBe(WEIGHTING_SCHEME);
+    expect(r.voter_weights).toEqual(voterWeights(r.voters));
     for (const it of r.items) {
       expect(it.label).toMatch(/^x[0-9a-f]{16}$/);
       expect(it.label).not.toContain(it.id);

@@ -1,6 +1,6 @@
-// gstack-evals panel: the R131 judge check (workbench plan v2, section 2.2; plan a-e15ecb9ef31f). panel check blinds the
-// items, asks the seated voters through the metering proxy on one spend lease, scores the majority against the judge and
-// writes the "## Judge check" block. panel packets writes the blind packet set alone, for the Capy-subagent route; panel
+// gstack-evals panel: the R131/R138 judge check (workbench plan v2, section 2.2; plan a-e15ecb9ef31f). panel check blinds the
+// items, asks the seated voters through the metering proxy on one spend lease, scores the family-weighted majority (family-1.0)
+// against the judge and writes the "## Judge check" block. panel packets writes the blind packet set alone, for the Capy-subagent route; panel
 // score scores a finished run directory, after that route has filled its replies. Each run first claims its --out
 // directory by creating run.json there exclusively; run.json records the run's mode and state before any spend, so a live
 // check that was killed mid-spend is never scored later as if it were an offline packet set.
@@ -16,16 +16,18 @@ import { rigAdmission } from "../rig/admission.ts";
 import { runLive, type LiveOptions } from "./live.ts";
 import { buildPackets, loadJudgeLabels, loadManifest, PanelError, readReceipt, sha256, writePackets, type PacketSet, type PanelReceipt } from "./packets.ts";
 import { bareModel } from "./roster.ts";
-import { judgeCheckBlock, scorePanel, type PanelResult, type Reply } from "./score.ts";
+import { judgeCheckBlock, scorePanel, validateReceiptWeighting, type PanelResult, type Reply } from "./score.ts";
 
 export const HELP = `Usage: gstack-evals panel <command> [options]
 
   check --judge <lab/model> --items <items.json> --rubric <file> --labels <judge labels.json> --out <new dir>
         --item <ledger item> [--ledger <local ledger>] [--record <approval record>] [--cache <dir>] [--run-id <id>]
         [--effort <effort>] [--max-tokens <n>] [--frozen <YYYY-MM-DD>] [--concurrency <n>]
-                       The R131 check: the roster (Gemini 4 Neon, Gemini 4 Carbon, GPT-6.2 Astra, Claude Opus 5.5) less the
-                       judge's own model labels every item blind, by majority, through the metering proxy on one lease of
-                       the ledger item. Claims --out by creating run.json there, then writes receipt.json, packets/, replies/,
+                       The R131/R138 check: the roster (Gemini 4 Neon, Gemini 4 Carbon, GPT-6.2 Astra, Claude Opus 5.5) less the
+                       judge's own model labels every item blind, by family-weighted majority (family-1.0: 1.0 vote per provider
+                       family; Neon and Carbon split Google's 1.0 vote at 0.5 each; ties without strict majority are cant_tell),
+                       through the metering proxy on one lease of the ledger item. Claims --out by creating run.json there, then
+                       writes receipt.json, packets/, replies/,
                        result.json and judge-check.md. The lease reserves three attempts per call, the proxy's retry budget.
                        --run-id names the run in the ledger (letters, digits, ., _ and -); without it the run is
                        panel-<--out's last part, other characters as _>-<8 random hex digits>, so two runs whose --out ends in the same name never
@@ -190,6 +192,7 @@ function finish(out: string, receipt: PanelReceipt, io: Io, spend?: object): num
   const judge = JSON.parse(readFileSync(receipt.judge_labels.path, "utf8"));
   let result: PanelResult;
   try {
+    validateReceiptWeighting(receipt);
     result = scorePanel(receipt, readReplies(out, receipt, state), judge);
   } catch (e) {
     if (e instanceof PanelError) throw e;
