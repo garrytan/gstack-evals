@@ -35,6 +35,10 @@ export interface ReviewUnitsRunnerConfig {
   codex_arms?: string;
   /** review-units --sealed-root for a sealed suite's stub: the absolute directory outside the repo that holds the suite. */
   sealed_root?: string;
+  /** owner/repo=<command>, forwarded as review-units --test; omitted, review-units defaults to bun test. */
+  tests?: string[];
+  /** Whether host claude runs with the Codex second-model voice; default false (passes --no-voice to review-units). */
+  voice?: boolean;
 }
 
 export interface L1RunnerConfig {
@@ -163,9 +167,16 @@ export function checkLoop(c: LoopConfig): { problems: LoopProblem[]; frozen: Fro
   else if (c.runner.kind === "l1" && new Set(ARM_ROLES.map((role) => (c.runner as L1RunnerConfig).arm_map[role])).size !== ARM_ROLES.length) bad("E_LOOP_CONFIG", "an l1 runner's arm_map names the same L1 arm for two roles, so their sessions could not be told apart: " + JSON.stringify((c.runner as L1RunnerConfig).arm_map));
   else if (c.runner.kind === "l1" && (!positive(c.runner.vm_usd_per_hour) || !positive(c.runner.vm_reserve_hours) || c.runner.vm_reserve_hours * 3600 < 2)) bad("E_LOOP_CONFIG", "an l1 runner needs vm_usd_per_hour and vm_reserve_hours above 0, so launch.sh reserves the VM's hours on the try's lease; without them it starts a billable VM nothing meters");
   else if (c.runner.kind === "l1" && (isAbsolute(c.runner.table_config) || c.runner.table_config.split(/[\\/]/).includes(".."))) bad("E_LOOP_CONFIG", "an l1 runner's table_config is a path relative to the gstack-evals checkout with no .. segment, not " + JSON.stringify(c.runner.table_config));
-  else if (c.runner.kind === "review-units" && c.runner.sealed_root !== undefined && !isAbsolute(c.runner.sealed_root)) bad("E_LOOP_CONFIG", "a review-units runner's sealed_root is an absolute directory outside the repo, not " + JSON.stringify(c.runner.sealed_root));
-  else if (c.runner.kind === "review-units" && (!c.runner.suite || !c.runner.units?.length || !c.runner.sources?.length)) bad("E_LOOP_CONFIG", "a review-units runner needs suite, units and sources");
-  else if (c.runner.kind === "review-units" && c.models?.some((m) => m.host === "codex") && !c.runner.codex_arms) bad("E_LOOP_CONFIG", "a review-units runner with a Codex CLI model needs codex_arms, the --codex-arms file that pins each arm's settings and the Codex binary");
+  else if (c.runner.kind === "review-units") {
+    const rr = c.runner;
+    const repoPair = (v: unknown) => typeof v === "string" && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+=.+$/.test(v) && !v.includes("FILL:");
+    if (rr.sealed_root !== undefined && (typeof rr.sealed_root !== "string" || !isAbsolute(rr.sealed_root) || rr.sealed_root.includes("FILL:"))) bad("E_LOOP_CONFIG", "a review-units runner's sealed_root is an absolute directory outside the repo, not " + JSON.stringify(rr.sealed_root));
+    if (typeof rr.suite !== "string" || !rr.suite || rr.suite.includes("FILL:") || !Array.isArray(rr.units) || !rr.units.length || !Array.isArray(rr.sources) || !rr.sources.length) bad("E_LOOP_CONFIG", "a review-units runner needs suite, units and sources with no unfilled FILL: placeholders");
+    else if (rr.sources.some((s) => !repoPair(s))) bad("E_LOOP_CONFIG", "every entry of runner.sources must be <owner>/<repo>=<path> with no FILL: placeholder");
+    if (rr.tests !== undefined && (!Array.isArray(rr.tests) || rr.tests.some((t) => !repoPair(t)))) bad("E_LOOP_CONFIG", "runner.tests entries must be <owner>/<repo>=<command> with no FILL: placeholder");
+    if (rr.voice !== undefined && typeof rr.voice !== "boolean") bad("E_LOOP_CONFIG", "runner.voice must be a boolean");
+    if (c.models?.some((m) => m.host === "codex") && !rr.codex_arms) bad("E_LOOP_CONFIG", "a review-units runner with a Codex CLI model needs codex_arms, the --codex-arms file that pins each arm's settings and the Codex binary");
+  }
   const arms = Array.isArray(c.arms) ? c.arms : [];
   const unknown = arms.filter((a) => !(ARM_ROLES as readonly string[]).includes(a));
   if (unknown.length || new Set(arms).size !== arms.length || !arms.includes("candidate") || !arms.includes("best")) bad("E_LOOP_CONFIG", "arms names candidate, best and none, each once" + (unknown.length ? "; unknown: " + unknown.join(", ") : ""));

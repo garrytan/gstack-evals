@@ -576,3 +576,27 @@ describe("final hardening before try 0 (GST-4300)", () => {
   });
 });
 
+describe("review-units runner preflight flags (GST-4361)", () => {
+  test("forwards --allow-coverage-gaps, --test, and --no-voice on claude by default, and pins tests and voice in armKey", () => {
+    const base = loopConfig({ models: [{ id: "claude-opus-5-5", host: "claude" }, { id: "gpt-6.2-sol", host: "codex" }] });
+    const withTests = { ...base, runner: { ...base.runner, tests: ["garrytan/gstack=true"] } } as LoopConfig;
+    const withVoice = { ...withTests, runner: { ...withTests.runner, voice: true } } as LoopConfig;
+    const rDefault = reviewUnitsRunner(withTests as never, { root: "/repo" });
+    const rVoice = reviewUnitsRunner(withVoice as never, { root: "/repo" });
+    const argvsDefault = rDefault.plan(request("/try", withTests));
+    expect(argvsDefault[0]).toContain("--allow-coverage-gaps");
+    expect(argvsDefault[0]).toContain("--no-voice");
+    expect(argvsDefault[0]!.slice(argvsDefault[0]!.indexOf("--test"), argvsDefault[0]!.indexOf("--test") + 2)).toEqual(["--test", "garrytan/gstack=true"]);
+    expect(argvsDefault[1]).toContain("--allow-coverage-gaps");
+    expect(argvsDefault[1]).not.toContain("--no-voice");
+    const argvsVoice = rVoice.plan(request("/try", withVoice));
+    expect(argvsVoice[0]).not.toContain("--no-voice");
+    const m = base.models[0]!;
+    const kBase = armKey(reviewUnitsRunner(base as never, { root: "/repo" }), m, { role: "best", sha: SHA(1) }, "slice", 1).sha256;
+    const kTests = armKey(rDefault, m, { role: "best", sha: SHA(1) }, "slice", 1).sha256;
+    const kVoice = armKey(rVoice, m, { role: "best", sha: SHA(1) }, "slice", 1).sha256;
+    expect(kTests).not.toBe(kBase);
+    expect(kVoice).not.toBe(kTests);
+  });
+});
+

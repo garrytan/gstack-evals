@@ -7,7 +7,7 @@ author: GEVA-633
 model: anthropic/claude-opus-5-5
 captain: GEVA-2
 date: 2026-11-30
-status: open
+status: superseded
 links:
   - scripts/workbench/review-units-grader.ts
   - tests/workbench/review-units-grader.test.ts

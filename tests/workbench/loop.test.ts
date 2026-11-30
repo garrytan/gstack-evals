@@ -269,10 +269,18 @@ describe("hardening before try 0 (GST-4282)", () => {
     expect(existsSync(join(dir, "lock"))).toBe(false);
   });
 
-  test("a review-units loop's sealed_root must be absolute", () => {
+  test("a review-units loop's sealed_root must be absolute, and FILL: or malformed sources/tests are refused", () => {
     const c = loopConfig();
     expect(codes({ ...c, runner: { ...c.runner, sealed_root: "sealed" } as LoopConfig["runner"] })).toEqual(["E_LOOP_CONFIG"]);
+    expect(codes({ ...c, runner: { ...c.runner, sealed_root: "/FILL: sealed" } as LoopConfig["runner"] })).toEqual(["E_LOOP_CONFIG"]);
     expect(codes({ ...c, runner: { ...c.runner, sealed_root: "/sealed" } as LoopConfig["runner"] })).toEqual([]);
+    expect(codes({ ...c, runner: { ...c.runner, sources: ["garrytan/gstack=FILL: clone path"] } as LoopConfig["runner"] })).toEqual(["E_LOOP_CONFIG"]);
+    expect(codes({ ...c, runner: { ...c.runner, sources: ["not-a-repo-pair"] } as LoopConfig["runner"] })).toEqual(["E_LOOP_CONFIG"]);
+    expect(codes({ ...c, runner: { ...c.runner, suite: "FILL: suite" } as LoopConfig["runner"] })).toEqual(["E_LOOP_CONFIG"]);
+    expect(codes({ ...c, runner: { ...c.runner, tests: ["garrytan/gstack=FILL: cmd"] } as LoopConfig["runner"] })).toEqual(["E_LOOP_CONFIG"]);
+    expect(codes({ ...c, runner: { ...c.runner, tests: ["badtest"] } as LoopConfig["runner"] })).toEqual(["E_LOOP_CONFIG"]);
+    expect(codes({ ...c, runner: { ...c.runner, tests: ["garrytan/gstack=true"], voice: false } as LoopConfig["runner"] })).toEqual([]);
+    expect(codes({ ...c, runner: { ...c.runner, voice: "no" as unknown as boolean } as LoopConfig["runner"] })).toEqual(["E_LOOP_CONFIG"]);
   });
 
   test("the joint comparison matches models within each task, so a model missing the candidate cannot lift the delta", () => {

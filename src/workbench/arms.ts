@@ -295,6 +295,9 @@ export function reviewUnitsRunner(c: LoopConfig & { runner: ReviewUnitsRunnerCon
     "--arms", ...req.arms.map((a) => (a.sha === null ? "none" : armName(a) + "=" + armRef(c, a.sha))),
     "--models", ...models,
     "--source", ...r.sources,
+    ...(r.tests?.length ? ["--test", ...r.tests] : []),
+    ...(host === "claude" && r.voice !== true ? ["--no-voice"] : []),
+    "--allow-coverage-gaps",
     ...(r.sealed_root ? ["--sealed-root", r.sealed_root] : []),
     "--passes", String(req.trials),
     "--timeout", String(r.timeout_s),
@@ -306,7 +309,7 @@ export function reviewUnitsRunner(c: LoopConfig & { runner: ReviewUnitsRunnerCon
   ];
   return {
     kind: "review-units",
-    pins: (m) => ({ fixture_tree: { suite: r.suite, suite_sha256: suiteSha(r.suite, o.root, r.sealed_root), units: r.units }, verifier: r.evals_sha, image_digest: null, recipe: r.evals_sha, host_version: m.host === "codex" ? { host: m.host, codex_arms_sha256: r.codex_arms ? fileSha(resolve(o.root, r.codex_arms)) : null } : m.host, adapter_sha256: r.evals_sha, isolation: "docker", timeout_s: r.timeout_s, env_values: null, policy: null }),
+    pins: (m) => ({ fixture_tree: { suite: r.suite, suite_sha256: suiteSha(r.suite, o.root, r.sealed_root), units: r.units, ...(r.tests?.length ? { tests: [...r.tests] } : {}) }, verifier: r.evals_sha, image_digest: null, recipe: r.evals_sha, host_version: m.host === "codex" ? { host: m.host, codex_arms_sha256: r.codex_arms ? fileSha(resolve(o.root, r.codex_arms)) : null } : r.voice === true ? { host: m.host, voice: true } : m.host, adapter_sha256: r.evals_sha, isolation: "docker", timeout_s: r.timeout_s, env_values: null, policy: null }),
     preflight: () => {
       const checkout = checkoutProblem(o.root, r.evals_sha, o.checkout ?? gitCheckout);
       if (checkout) return checkout;

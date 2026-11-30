@@ -46,6 +46,8 @@ interface Fake {
   onRun?: (req: ArmRequest) => void;
   /** In the grid, the candidate times out on the first n tasks on this model. */
   timeoutCandidate?: { model: string; tasks: number };
+  /** In the grid, a specific arm fails or yields a null graded value on the first n tasks. */
+  failArm?: { role: "best" | "none" | "candidate"; failure: "timeout" | "safety_stop" | "arm_failure" | null; nullValue?: boolean; tasks: number };
   /** How the grid stops at a cap: the runner throws its cap stop, or one session ends at the cap. */
   capStop?: "throw" | "session";
   /** The smoke returns its first session twice. */
@@ -82,9 +84,11 @@ function fakeRunner(fake: Fake): ArmRunner {
         writeFileSync(transcript, a.role === "none" ? "plain run" : "opened the skill; PROCEDURE ran");
         const value = a.sha === GOOD ? (i < 11 ? 1 : 0) : a.sha === BAD ? 0 : bit(a.role + task + trial);
         const timedOut = stage === "grid" && a.role === "candidate" && fake.timeoutCandidate?.model === m.id && i < fake.timeoutCandidate.tasks;
+        const armHit = stage === "grid" && fake.failArm?.role === a.role && i < fake.failArm.tasks ? fake.failArm : null;
         const tainted = stage === "grid" && a.role === "none" && (fake.contaminateNone === true || fake.contaminateNoneModel === m.id);
-        const failure = stage === "smoke" && (fake.failSmoke || fake.failSmokeHost === m.host) ? "upstream" : timedOut ? "timeout" : tainted ? "contaminated" : null;
-        sessions.push({ model: m.id, arm: a.role, task, trial, value: timedOut || tainted ? null : value, failure, opened: a.role !== "none" && !(a.sha === HIDDEN && (stage === "grid" || fake.hideInSmoke)), procedure: null, transcript, files: [transcript] });
+        const failure = stage === "smoke" && (fake.failSmoke || fake.failSmokeHost === m.host) ? "upstream" : timedOut ? "timeout" : armHit ? armHit.failure : tainted ? "contaminated" : null;
+        const dropValue = failure !== null || armHit?.nullValue === true;
+        sessions.push({ model: m.id, arm: a.role, task, trial, value: dropValue ? null : value, failure, opened: a.role !== "none" && !(a.sha === HIDDEN && (stage === "grid" || fake.hideInSmoke)), procedure: null, transcript, files: [transcript] });
       }
       writeFileSync(join(req.dir, "l1.jsonl"), rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
       await fake.gate;
@@ -661,6 +665,63 @@ describe("final hardening before try 0 (GST-4300)", () => {
       expect(lease).toMatchObject({ spent_micros: null, unknown_micros: lease.reserved_micros, held: true });
       expect(ledgerStatus(s.record, s.config.ledger.item)[0]!.open_lease?.lease_id).toBe(lease.lease_id);
     }
+  });
+
+  test("a cached arm whose referenced files are missing on disk fails fast with E_TRY_PIN before spending or dry-run", async () => {
+    const s = await afterTryZero();
+    const beforeRows = s.rows().length;
+    const cacheDir = join(s.loop, "cache");
+    const cacheFile = join(cacheDir, readdirSync(cacheDir).find((f) => f.endsWith(".json"))!);
+    const entry = JSON.parse(readFileSync(cacheFile, "utf8"));
+    entry.sessions[0].files = [join(s.dir, "deleted-cells.ndjson")];
+    writeFileSync(cacheFile, JSON.stringify(entry, null, 2));
+    expect(await runTry(s.loop, { skill_sha: GOOD, plan: PLAN, dry_run: true }, s.deps)).toBe(2);
+    expect(s.err.at(-1)).toMatch(/^E_TRY_PIN .*cached arm outputs are missing on disk/);
+    const callsBefore = s.fake.calls.length;
+    expect(await runTry(s.loop, { skill_sha: GOOD, plan: PLAN }, s.deps)).toBe(2);
+    expect(s.fake.calls.length).toBe(callsBefore);
+    expect(s.rows().length).toBe(beforeRows);
+  });
+
+  test("a best or none arm with a timeout, safety_stop, or null-graded arm_failure/incomplete cell is not cached, so try 1 reruns it and can still keep", async () => {
+    for (const role of ["best", "none"] as const) {
+      for (const spec of [
+        { failure: "timeout" as const },
+        { failure: "safety_stop" as const },
+        { failure: "arm_failure" as const, nullValue: true },
+      ]) {
+        const s = await opened({ fake: { calls: [], failArm: { role, ...spec, tasks: 1 } } });
+        expect(await runTry(s.loop, { skill_sha: BASE, plan: "how noisy is one try|sets the noise floor|keep if delta > noise" }, s.deps)).toBe(0);
+        s.fake.failArm = undefined;
+        s.fake.calls.length = 0;
+        expect(await runTry(s.loop, { skill_sha: GOOD, plan: PLAN }, s.deps)).toBe(0);
+        expect(s.fake.calls).toEqual([
+          { stage: "smoke", arms: role === "best" ? ["best", "candidate"] : ["candidate"], tasks: 1 },
+          { stage: "grid", arms: role === "best" ? ["best", "candidate"] : ["candidate", "none"], tasks: 12 },
+        ]);
+        expect(s.rows().at(-1)).toMatchObject({
+          try: 1,
+          outcome: "keep",
+          best_after: GOOD,
+          models: [{ best_reused: role !== "best", none_reused: role !== "none", outcome: "keep" }],
+        });
+      }
+    }
+    const script = "export {}\n";
+    const s = await opened({ config: { grader: { kind: "command", id: "cmd", argv: ["bun", "cmd.ts"], sha256: createHash("sha256").update(script).digest("hex") } } });
+    writeFileSync(join(s.dir, "cmd.ts"), script);
+    let dropFirstBest = true;
+    s.deps.exec = async (argv) => {
+      const [input, output] = argv.slice(-2) as [string, string];
+      const rows = readFileSync(input, "utf8").trim().split("\n").map((l) => JSON.parse(l) as ArmSession);
+      writeFileSync(output, rows.map((r) => JSON.stringify({ model: r.model, arm: r.arm, task: r.task, trial: r.trial, value: dropFirstBest && r.arm === "best" && r.task === s.config.dev_slice.tasks[0] ? null : r.value })).join("\n") + "\n");
+      return 0;
+    };
+    expect(await runTry(s.loop, { skill_sha: BASE, plan: "how noisy is one try|sets the noise floor|keep if delta > noise" }, s.deps)).toBe(0);
+    dropFirstBest = false;
+    s.fake.calls.length = 0;
+    expect(await runTry(s.loop, { skill_sha: GOOD, plan: PLAN }, s.deps)).toBe(0);
+    expect(s.rows().at(-1)).toMatchObject({ try: 1, outcome: "keep", models: [{ best_reused: false, none_reused: true, outcome: "keep" }] });
   });
 });
 

@@ -18,7 +18,7 @@ import { parsePlan } from "../../src/workbench/plan.ts";
 const ROOT = join(import.meta.dir, "..", "..");
 const SCRIPT = "scripts/workbench/review-units-grader.ts";
 const SUITE = "lanes/review-noloss/suites/gsta167-14pr.json";
-const PLAN = join(ROOT, "wiki", "plans", "2026-11-30-geva-633-review-units-r1-loop");
+const PLAN = join(ROOT, "wiki", "plans", "2026-11-30-geva-635-review-units-r1-loop-v2");
 const sha = (b: string | Buffer) => createHash("sha256").update(b).digest("hex");
 const dirs: string[] = [];
 afterAll(() => dirs.forEach((d) => rmSync(d, { recursive: true, force: true })));
@@ -257,29 +257,96 @@ describe("grade() and graderPinProblem() from src/workbench/arms.ts", () => {
   });
 });
 
+describe("grader hardening (GST-4361)", () => {
+  test("normalizePath strips only the session's own /work/<task>/ prefix when task is known", () => {
+    expect(normalizePath("/work/gstack-3593-8915a431/lib/budget.ts", "gstack-3593-8915a431")).toBe("lib/budget.ts");
+    expect(normalizePath("/work/other-task/lib/budget.ts", "gstack-3593-8915a431")).toBe("/work/other-task/lib/budget.ts");
+    expect(score(found(finding({ file: "/work/other-task/lib/budget.ts" })), [blocker()], 25, "gstack-3593-8915a431")).toBe(0);
+    expect(score(found(finding({ file: "/work/gstack-3593-8915a431/lib/budget.ts" })), [blocker()], 25, "gstack-3593-8915a431")).toBe(1);
+  });
+
+  test("isBlocking accepts wrapped labels like [CRITICAL] and **CRITICAL** while excluding INVESTIGATE and underscored/internal-marked tokens", () => {
+    for (const label of ["[CRITICAL]", "**CRITICAL**", "`CRITICAL`", "[CRITICAL] (confidence: 9/10)", "**HIGH** (confidence: 8/10)", "(P1)", "**MUST-FIX**", "**MUST_FIX**", "MUST_FIX"]) expect(isBlocking(label)).toBe(true);
+    for (const label of ["INVESTIGATE", "[INVESTIGATE]", "**INFORMATIONAL** (CRITICAL mention)", "HIGH_CONFIDENCE", "**HIGH_CONFIDENCE**", "HIGH_LEVEL", "ERROR_HANDLING", "HIGH*CONFIDENCE", "[]", "**", "   "]) expect(isBlocking(label)).toBe(false);
+  });
+
+  test("gradeFile scopes /work/<task>/ using units.json and rejects malformed JSON shapes with E_REVIEW_UNITS_GRADER_INPUT", () => {
+    const d = scratch();
+    const suite = join(d, "suite.json");
+    const unitsFile = join(d, "units.json");
+    const cells = join(d, "cells.ndjson");
+    const sessions = join(d, "sessions.jsonl");
+    const scores = join(d, "scores.jsonl");
+    writeFileSync(suite, JSON.stringify({ units: [{ id: "u1", blockers: [blocker()] }] }));
+    writeFileSync(unitsFile, JSON.stringify({ units: [{ id: "u1", task: "gstack-3593-8915a431" }] }));
+    writeFileSync(cells, [
+      JSON.stringify({ cell: { model: "claude-opus-5-5", arm: "candidate", unit: "u1", pass: 1 }, parse: found(finding({ file: "/work/gstack-3593-8915a431/lib/budget.ts", severity: "[CRITICAL]" })) }),
+      JSON.stringify({ cell: { model: "claude-opus-5-5", arm: "best", unit: "u1", pass: 1 }, parse: found(finding({ file: "/work/wrong-task/lib/budget.ts", severity: "**CRITICAL**" })) }),
+    ].join("\n") + "\n");
+    writeFileSync(sessions, [
+      JSON.stringify({ model: "claude-opus-5-5", arm: "candidate", task: "u1", trial: 1, failure: null, files: [cells, unitsFile] }),
+      JSON.stringify({ model: "claude-opus-5-5", arm: "best", task: "u1", trial: 1, failure: null, files: [cells, unitsFile] }),
+    ].join("\n") + "\n");
+    const cli = (argv: string[]) => spawnSync("bun", [join(ROOT, SCRIPT), ...argv], { encoding: "utf8" });
+    const ok = cli(["--suite", suite, sessions, scores]);
+    expect(ok.status).toBe(0);
+    const got = readFileSync(scores, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    expect(got.map((r: { arm: string; value: number }) => [r.arm, r.value])).toEqual([["candidate", 1], ["best", 0]]);
+
+    const badCases: Array<[string, string, string, string]> = [
+      ["null suite", "null", JSON.stringify({ model: "m", arm: "a", task: "u1", trial: 1, failure: null, files: [cells] }), JSON.stringify({ cell: { model: "m", arm: "a", unit: "u1", pass: 1 }, parse: { kind: "missing" } })],
+      ["null unit", JSON.stringify({ units: [null] }), JSON.stringify({ model: "m", arm: "a", task: "u1", trial: 1, failure: null, files: [cells] }), JSON.stringify({ cell: { model: "m", arm: "a", unit: "u1", pass: 1 }, parse: { kind: "missing" } })],
+      ["null blocker", JSON.stringify({ units: [{ id: "u1", blockers: [null] }] }), JSON.stringify({ model: "m", arm: "a", task: "u1", trial: 1, failure: null, files: [cells] }), JSON.stringify({ cell: { model: "m", arm: "a", unit: "u1", pass: 1 }, parse: { kind: "missing" } })],
+      ["null session", JSON.stringify({ units: [{ id: "u1", blockers: [blocker()] }] }), "null", JSON.stringify({ cell: { model: "m", arm: "a", unit: "u1", pass: 1 }, parse: { kind: "missing" } })],
+      ["null finding", JSON.stringify({ units: [{ id: "u1", blockers: [blocker()] }] }), JSON.stringify({ model: "m", arm: "a", task: "u1", trial: 1, failure: null, files: [cells] }), JSON.stringify({ cell: { model: "m", arm: "a", unit: "u1", pass: 1 }, parse: { kind: "findings", findings: [null] } })],
+    ];
+    for (const [label, suiteBody, sessBody, cellBody] of badCases) {
+      const bd = scratch();
+      const bs = join(bd, "suite.json");
+      const bc = join(bd, "cells.ndjson");
+      const bse = join(bd, "sessions.jsonl");
+      const bsc = join(bd, "scores.jsonl");
+      writeFileSync(bs, suiteBody);
+      writeFileSync(bc, cellBody + "\n");
+      writeFileSync(bse, sessBody.replaceAll(cells, bc) + "\n");
+      const r = cli(["--suite", bs, bse, bsc]);
+      expect(r.status, label).toBe(2);
+      expect(r.stderr, label).toContain("E_REVIEW_UNITS_GRADER_INPUT");
+    }
+  });
+});
+
 describe("the review-units-r1 loop config", () => {
   const config = JSON.parse(readFileSync(join(PLAN, "loop.json"), "utf8")) as LoopConfig;
   const filled = (): LoopConfig => ({
     ...config,
     runner: { ...config.runner, evals_sha: "e".repeat(40), sources: ["garrytan/gstack=/tmp/gstack"] } as LoopConfig["runner"],
-    heldout_slice: { tasks: 2, task_digests: ["1".repeat(64), "2".repeat(64)] },
   });
 
-  test("pins this grader, the committed suite and its 14 units by digest", () => {
+  test("pins this grader, the committed suite, its 14 units (#3596 first), and 30 frozen held-out digests", () => {
     const g = config.grader as Extract<GraderConfig, { kind: "command" }>;
     expect(g.argv).toEqual(["bun", SCRIPT, "--suite", SUITE]);
     expect(g.sha256).toBe(sha(readFileSync(join(ROOT, SCRIPT))));
     expect(graderPinProblem(g, ROOT)).toBeNull();
     const units = (JSON.parse(readFileSync(join(ROOT, SUITE), "utf8")) as { units: { id: string }[] }).units;
-    expect(config.dev_slice.tasks).toEqual(units.map((u) => u.id));
+    const byId = new Map(units.map((u) => [u.id, u]));
+    expect(config.dev_slice.tasks[0]).toBe("garrytan/gstack#3596@0be7c3d44339");
+    expect([...config.dev_slice.tasks].sort()).toEqual(units.map((u) => u.id).sort());
     expect(config.runner.kind === "review-units" && config.runner.units).toEqual(config.dev_slice.tasks);
-    expect(config.dev_slice.task_digests).toEqual(units.map((u) => sha(canonical(u))));
+    expect(config.runner.kind === "review-units" && config.runner.tests).toEqual(["garrytan/gstack=true"]);
+    expect(config.runner.kind === "review-units" && config.runner.voice).toBe(false);
+    expect(config.dev_slice.task_digests).toEqual(config.dev_slice.tasks.map((id) => sha(canonical(byId.get(id)!))));
+    expect(config.heldout_slice.tasks).toBe(30);
+    expect(config.heldout_slice.task_digests).toHaveLength(30);
+    expect(new Set(config.heldout_slice.task_digests).size).toBe(30);
+    const devSet = new Set(config.dev_slice.task_digests);
+    expect(config.heldout_slice.task_digests.some((d) => devSet.has(d))).toBe(false);
     expect(config.skill.base_sha).toBe("4f96df4d7574a47e4f62ef0d94f3c50530aa44ae");
   });
 
-  test("leaves only the run-time fields to fill, and opens cleanly once they are", () => {
+  test("leaves only the two run-time fields to fill, and opens cleanly once they are", () => {
     const fills = JSON.stringify(config).match(/FILL: [^"]*/g) ?? [];
-    expect(fills.length).toBe(3);
+    expect(fills.length).toBe(2);
     expect(checkLoop(config).problems.map((p) => p.code)).toContain("E_LOOP_CONFIG");
     const { problems, frozen } = checkLoop(filled());
     expect(problems).toEqual([]);
@@ -310,7 +377,7 @@ describe("the review-units-r1 loop config", () => {
     expect(line("Paid cap")).toBe("$100");
   });
 
-  test("the exposure pattern fires on a Read of review-army.md, not on the skill text that names it", () => {
+  test("the tightened exposure pattern fires on Read of installed review-army.md, not on skill text, Edit, or /work/<task>/ reads", () => {
     const e = config.exposure!;
     expect(e.kind).toBe("opened");
     const d = scratch();
@@ -321,10 +388,16 @@ describe("the review-units-r1 loop config", () => {
     };
     const skillText = "> **STOP.** Before dispatching the Review Army specialists, Read `~/.claude/skills/gstack/review/sections/review-army.md` and execute it";
     const loaded = at("loaded.ndjson", [{ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: skillText }] } }]);
-    const ran = at("ran.ndjson", [{ type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: "t2", name: "Read", input: { file_path: "skills/gstack/review/sections/review-army.md" } }] } }]);
+    const ranSkills = at("ran-skills.ndjson", [{ type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: "t2", name: "Read", input: { file_path: "~/.claude/skills/gstack/review/sections/review-army.md" } }] } }]);
+    const ranShare = at("ran-share.ndjson", [{ type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: "t3", name: "Read", input: { file_path: "~/.local/share/gstack/review/sections/review-army.md" } }] } }]);
+    const readWork = at("read-work.ndjson", [{ type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: "t4", name: "Read", input: { file_path: "/work/gstack-3516-ee73419c/review/sections/review-army.md" } }] } }]);
+    const editSkill = at("edit-skill.ndjson", [{ type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: "t5", name: "Edit", input: { file_path: "~/.claude/skills/gstack/review/sections/review-army.md" } }] } }]);
     const s = (transcript: string, opened = true) => session("", "candidate", { transcript, opened });
-    expect(exposed(e, s(ran))).toBe(true);
+    expect(exposed(e, s(ranSkills))).toBe(true);
+    expect(exposed(e, s(ranShare))).toBe(true);
     expect(exposed(e, s(loaded))).toBe(false);
-    expect(exposed(e, s(ran, false))).toBe(false);
+    expect(exposed(e, s(readWork))).toBe(false);
+    expect(exposed(e, s(editSkill))).toBe(false);
+    expect(exposed(e, s(ranSkills, false))).toBe(false);
   });
 });
