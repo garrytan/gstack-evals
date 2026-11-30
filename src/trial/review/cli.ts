@@ -11,6 +11,7 @@ import { exportLease, ledgerStatus } from "../../runner/ledger/ledger.ts";
 import { rigAdmission } from "../../rig/admission.ts";
 import { ledgerPath, recordPath } from "../../runner/ledger/paths.ts";
 import { LedgerError, type LeaseFile } from "../../runner/ledger/record.ts";
+import { CAP_STOP_EXIT } from "../../runner/spend.ts";
 import { recipeHash, recipeInputs } from "../../rig/recipe.ts";
 import { stackKind } from "../../arms/stacks.ts";
 import { parseStackRef, type ResolvedArms } from "../../skill-eval/cli/arms.ts";
@@ -64,6 +65,7 @@ export const REVIEW_UNITS_HELP = [
   "(the stage 2 amendment's hook-enforced arm: gstack-forced's prompt, the /plan-ceo-review gate on, its record in trial.json's gate), one follow-up turn,",
   "cap stops always on, gaps listed in arm.json rather than stopping the arm, stops.json for a cap stop, and an --out outside the repo.",
   "--sealed-root names the directory outside the repo that holds a sealed suite.",
+  "--lease runs on a lease another command opened (a gstack-evals compare try); a cap stop then exits 10, as compare's does, and any other stop exits 2.",
   "--plan product-value runs the product-value eval's units (src/trial/review/pv-cli.ts); see review-units --plan product-value --help.",
   "--plan eng-review runs the plan-eng-review intentions eval's units (src/trial/review/er-cli.ts); see review-units --plan eng-review --help.",
   "",
@@ -538,5 +540,8 @@ async function reviewUnits(argv: string[], io: Io, env: Env): Promise<number> {
   for (const s of run.stale) io.err(s.code + " " + s.message + "\n  fix: " + s.fix);
   for (const [id, counts] of Object.entries(run.outcomes)) io.out(id + ": " + Object.entries(counts).map(([k, v]) => k + " " + v).join(", "));
   io.out("spent " + usd(run.spent) + "; arms under " + join(out, "arms"));
-  return run.stops.length ? 2 : 0;
+  return reviewUnitsExit(run, held !== null);
 }
+
+/** review-units' exit: 0 when no arm stopped, 2 for any stop, and 10 for a cap stop on a --lease run, the exit compare's spend contract (src/runner/spend.ts) gives a cap stop. */
+export const reviewUnitsExit = (run: { stops: unknown[]; stopped: boolean }, leased: boolean): number => (!run.stops.length ? 0 : leased && run.stopped ? CAP_STOP_EXIT : 2);

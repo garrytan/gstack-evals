@@ -6,6 +6,7 @@
 // detect that effect (T3). It also sizes the real-model smoke, one unit per arm and model, inside the try's cap (T9):
 // every lease is sized at the session allowance, so the metering proxy never cap-stops a try mid-run.
 import { createHash } from "node:crypto";
+import { isAbsolute } from "node:path";
 import { canonical } from "../trial/cache.ts";
 import { minimumDetectable, type PowerDesign } from "../runner/stats/sizing.ts";
 import { ITEM_NAME, type Quote } from "../runner/ledger/record.ts";
@@ -32,6 +33,8 @@ export interface ReviewUnitsRunnerConfig {
   evals_sha: string;
   /** review-units --codex-arms for Codex CLI models: each arm's effort, settings and the pinned Codex binary. */
   codex_arms?: string;
+  /** review-units --sealed-root for a sealed suite's stub: the absolute directory outside the repo that holds the suite. */
+  sealed_root?: string;
 }
 
 export interface L1RunnerConfig {
@@ -42,8 +45,14 @@ export interface L1RunnerConfig {
   evals_sha: string;
   /** The loop's prepare command: it reads the request file named by WORKBENCH_REQUEST and builds the run dir for launch.sh. */
   prepare_argv: string[];
-  /** quick/laneb/l1/table.ts's table config for the run dir. */
+  /**
+   * quick/laneb/l1/table.ts's table config as a template, relative to the checkout: every jobs[].dir and sessions[] path
+   * starts with "{run}/", which each step replaces with its own run dir, so a table only ever reads the run it graded.
+   */
   table_config: string;
+  /** launch.sh's VM metering, set on every launch: the VM's rate and the hours each reserve block covers. */
+  vm_usd_per_hour: number;
+  vm_reserve_hours: number;
   /** The L1 arm name each role runs as. */
   arm_map: Record<"candidate" | "best" | "none", string>;
 }
@@ -115,6 +124,14 @@ const SHA256 = /^[0-9a-f]{64}$/;
 const positive = (x: unknown) => typeof x === "number" && Number.isFinite(x) && x > 0;
 const micros = (usdAmount: number) => Math.round(usdAmount * 1_000_000);
 
+/**
+ * One L1 launch's worst VM charge: whole reserve blocks at the frozen rate covering the try's hours, since the try's
+ * deadline stops the batch by then. Each step launches its own VM, and the step's lease holds this beside its sessions.
+ */
+export function l1VmMicros(r: Pick<L1RunnerConfig, "vm_usd_per_hour" | "vm_reserve_hours">, tryHours: number): number {
+  return micros(r.vm_usd_per_hour * r.vm_reserve_hours) * Math.ceil(tryHours / r.vm_reserve_hours);
+}
+
 /** Sessions one try can run at most: every arm on every task, trial and model, plus the smoke's one unit per arm and model. */
 export function trySessions(c: Pick<LoopConfig, "arms" | "models" | "dev_slice" | "trials_per_task">): { grid: number; smoke: number } {
   return { grid: c.arms.length * c.models.length * c.dev_slice.tasks.length * c.trials_per_task, smoke: c.arms.filter((a) => a !== "none").length * c.models.length };
@@ -131,6 +148,9 @@ export function checkLoop(c: LoopConfig): { problems: LoopProblem[]; frozen: Fro
   if (c.runner?.kind !== "review-units" && c.runner?.kind !== "l1") bad("E_LOOP_CONFIG", "runner.kind must be review-units or l1");
   else if (!SHA40.test(c.runner.evals_sha ?? "") || !Number.isSafeInteger(c.runner.timeout_s) || c.runner.timeout_s < 60) bad("E_LOOP_CONFIG", "runner needs evals_sha (the gstack-evals commit the arms run on) and timeout_s of at least 60");
   else if (c.runner.kind === "l1" && (!c.runner.prepare_argv?.length || !c.runner.table_config || !c.runner.task_set || !ARM_ROLES.every((role) => (c.runner as L1RunnerConfig).arm_map?.[role]))) bad("E_LOOP_CONFIG", "an l1 runner needs task_set, prepare_argv, table_config and an arm_map naming the L1 arm for candidate, best and none");
+  else if (c.runner.kind === "l1" && (!positive(c.runner.vm_usd_per_hour) || !positive(c.runner.vm_reserve_hours) || c.runner.vm_reserve_hours * 3600 < 2)) bad("E_LOOP_CONFIG", "an l1 runner needs vm_usd_per_hour and vm_reserve_hours above 0, so launch.sh reserves the VM's hours on the try's lease; without them it starts a billable VM nothing meters");
+  else if (c.runner.kind === "l1" && (isAbsolute(c.runner.table_config) || c.runner.table_config.split(/[\\/]/).includes(".."))) bad("E_LOOP_CONFIG", "an l1 runner's table_config is a path relative to the gstack-evals checkout with no .. segment, not " + JSON.stringify(c.runner.table_config));
+  else if (c.runner.kind === "review-units" && c.runner.sealed_root !== undefined && !isAbsolute(c.runner.sealed_root)) bad("E_LOOP_CONFIG", "a review-units runner's sealed_root is an absolute directory outside the repo, not " + JSON.stringify(c.runner.sealed_root));
   else if (c.runner.kind === "review-units" && (!c.runner.suite || !c.runner.units?.length || !c.runner.sources?.length)) bad("E_LOOP_CONFIG", "a review-units runner needs suite, units and sources");
   else if (c.runner.kind === "review-units" && c.models?.some((m) => m.host === "codex") && !c.runner.codex_arms) bad("E_LOOP_CONFIG", "a review-units runner with a Codex CLI model needs codex_arms, the --codex-arms file that pins each arm's settings and the Codex binary");
   const arms = Array.isArray(c.arms) ? c.arms : [];
@@ -175,9 +195,10 @@ export function checkLoop(c: LoopConfig): { problems: LoopProblem[]; frozen: Fro
 
   const n = trySessions(c);
   const smoke = n.smoke * micros(c.session_allowance_usd);
-  const worst = smoke + n.grid * micros(c.session_allowance_usd);
+  const vm = c.runner.kind === "l1" ? 2 * new Set(c.models.map((m) => m.host)).size * l1VmMicros(c.runner, c.try_hours) : 0;
+  const worst = smoke + n.grid * micros(c.session_allowance_usd) + vm;
   if (c.smoke_session_usd > c.session_allowance_usd) bad("E_LOOP_TRY_CAP", "a session measured at $" + c.smoke_session_usd + " does not fit the $" + c.session_allowance_usd + " session allowance; raise the allowance or trim the task");
-  if (worst > micros(c.per_try_cap_usd)) bad("E_LOOP_TRY_CAP", "one try's worst case is $" + (worst / 1e6).toFixed(2) + " (" + n.smoke + " smoke and " + n.grid + " grid sessions, each at the $" + c.session_allowance_usd + " allowance), above the $" + c.per_try_cap_usd + " try cap; trim tasks, trials or models");
+  if (worst > micros(c.per_try_cap_usd)) bad("E_LOOP_TRY_CAP", "one try's worst case is $" + (worst / 1e6).toFixed(2) + " (" + n.smoke + " smoke and " + n.grid + " grid sessions, each at the $" + c.session_allowance_usd + " allowance" + (vm ? ", and $" + (vm / 1e6).toFixed(2) + " of VM hours" : "") + "), above the $" + c.per_try_cap_usd + " try cap; trim tasks, trials or models");
   const mdd = minimumDetectable(dev.tasks.length, d.sd_conservative, DEFAULT_DESIGN);
   if (mdd > d.min_effect) bad("E_LOOP_MDD", "one try on " + dev.tasks.length + " tasks at SD " + d.sd_conservative + " detects " + mdd.toFixed(3) + " at best, more than the " + d.min_effect + " effect that would change the decision; add dev tasks or trials, or this loop can only chase noise");
   const frozen: Frozen = {

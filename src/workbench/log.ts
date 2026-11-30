@@ -3,9 +3,16 @@
 // the loop's archive as it is written. Every read verifies the chain and the copies, so an edit to an earlier row, a
 // dropped row or a reordered row is refused (E_LOG_CHAIN) before anything else happens. A correction is a new row that
 // names the row it supersedes.
+//
+// Every command that writes the log holds the loop's lock file, <loop>/lock, from the moment it reads the loop's state
+// until its last row is written, a paid try included, so two compare commands cannot both append a row with the same seq
+// or pick the same try number. A second command fails fast with E_LOOP_LOCKED and writes nothing. The lock is released
+// when the command returns or throws, and on exit or SIGINT, SIGTERM or SIGHUP; a lock whose holder was killed outright
+// stays, and the error names its pid and host so a person can check before removing it.
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
-import { dirname } from "node:path";
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, unlinkSync, writeSync } from "node:fs";
+import { hostname } from "node:os";
+import { dirname, join } from "node:path";
 import { canonical } from "../trial/cache.ts";
 import { archiveHas, archivePut } from "./archive.ts";
 
@@ -22,6 +29,57 @@ export interface LogRow {
 
 export class LogError extends Error {
   readonly code = "E_LOG_CHAIN";
+}
+
+export class LockError extends Error {
+  readonly code = "E_LOOP_LOCKED";
+}
+
+const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+
+const alive = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+};
+
+/** Takes <dir>/lock with O_EXCL and returns its release; another holder is E_LOOP_LOCKED, never a wait. */
+export function lockLoop(dir: string): () => void {
+  const path = join(dir, "lock");
+  const body = JSON.stringify({ pid: process.pid, host: hostname(), at: new Date().toISOString() }) + "\n";
+  let fd: number;
+  try {
+    fd = openSync(path, "wx");
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+    let holder: { pid?: number; host?: string; at?: string } = {};
+    try {
+      holder = JSON.parse(readFileSync(path, "utf8"));
+    } catch {}
+    const gone = holder.host === hostname() && typeof holder.pid === "number" && !alive(holder.pid);
+    throw new LockError("loop " + dir + " is locked by another compare command (pid " + String(holder.pid ?? "unknown") + " on " + String(holder.host ?? "an unknown host") + " since " + String(holder.at ?? "an unknown time") + "); one command at a time writes a loop's attempt log" + (gone ? ". That process is no longer running: check that no compare runs on this loop, then remove " + path : ", so wait for it to finish"));
+  }
+  try {
+    writeSync(fd, body);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  const onSignal = (signal: NodeJS.Signals) => {
+    release();
+    process.kill(process.pid, signal);
+  };
+  const release = () => {
+    process.off("exit", release);
+    for (const sig of SIGNALS) process.off(sig, onSignal);
+    if (existsSync(path) && readFileSync(path, "utf8") === body) unlinkSync(path);
+  };
+  process.once("exit", release);
+  for (const sig of SIGNALS) process.once(sig, onSignal);
+  return release;
 }
 
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");

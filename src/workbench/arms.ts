@@ -12,13 +12,14 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { isAbsolute, join, resolve } from "node:path";
+import { isAbsolute, join, resolve, sep } from "node:path";
 import { canonical, judgeKey, sessionKey, SESSION_KEY_PARTS, type SessionKey, type SessionKeyInput } from "../trial/cache.ts";
 import { readReviewJournal, sessionDir } from "../trial/review/run.ts";
-import { loadSuite } from "../../lanes/review-noloss/suite.ts";
+import { loadSuite, resolveUnit, SUITES_DIR } from "../../lanes/review-noloss/suite.ts";
+import { CAP_STOP_EXIT } from "../runner/spend.ts";
 import type { L1SessionRow, TrialRecord } from "../types.ts";
 import type { MeterRoute, SpendLease } from "../runner/spend.ts";
-import type { ArmRole, ExposureConfig, GraderConfig, L1RunnerConfig, LoopConfig, ReviewUnitsRunnerConfig } from "./loop.ts";
+import { l1VmMicros, type ArmRole, type ExposureConfig, type GraderConfig, type L1RunnerConfig, type LoopConfig, type ReviewUnitsRunnerConfig } from "./loop.ts";
 
 /** Failures counted apart from scores (R38, R95): a provider safety stop is its own outcome, never a model failure. */
 export type FailureClass = "safety_stop" | "timeout" | "upstream" | "cap_stop" | "arm_failure" | "contaminated";
@@ -51,9 +52,14 @@ export interface ArmRequest {
   allowance_usd: number;
   record: string;
   ledger: string;
+  /** The try's deadline (epoch ms): a command still running then is stopped. */
+  deadline_ms?: number;
 }
 
-export type Exec = (argv: string[], o: { cwd: string; env: Record<string, string | undefined>; log: string }) => Promise<number>;
+/** A harness's own cap stop: compare records it as CAP_STOP and exits 10, and it is never retried to change a verdict. */
+export class RunnerCapStop extends Error {}
+
+export type Exec = (argv: string[], o: { cwd: string; env: Record<string, string | undefined>; log: string; deadline_ms?: number }) => Promise<number>;
 
 export interface ArmRunner {
   kind: string;
@@ -63,6 +69,8 @@ export interface ArmRunner {
   preflight?(): string | null;
   /** Where this run's spend is metered; the lease for the run is admitted on this route. */
   route(dir: string): MeterRoute;
+  /** Spend each run can add beside its sessions (L1's VM hours), held in the run's lease. */
+  overhead_micros?: number;
   /** The command lines run() would run, for --dry-run. */
   plan(req: ArmRequest): string[][];
   run(req: ArmRequest): Promise<ArmSession[]>;
@@ -70,23 +78,41 @@ export interface ArmRunner {
 
 const sha = (text: string | Buffer) => createHash("sha256").update(text).digest("hex");
 
-/** Runs a command with stdout and stderr appended to a log file; resolves to its exit code. */
+/** The exit code execLogged gives a command it stopped at the try's deadline. */
+export const DEADLINE_EXIT = 124;
+/** How long a command stopped at the deadline gets to clean up (launch.sh pulls and tears down its VM) before SIGKILL. */
+export const DEADLINE_GRACE_MS = 15 * 60 * 1000;
+
+/**
+ * Runs a command with stdout and stderr appended to a log file; resolves to its exit code. At the deadline it sends the
+ * command SIGTERM, and SIGKILL after the grace, and resolves DEADLINE_EXIT.
+ */
 export const execLogged: Exec = (argv, o) =>
   new Promise((resolve) => {
     mkdirSync(o.cwd, { recursive: true });
     const out = Bun.file(o.log).writer();
     const child = spawn(argv[0]!, argv.slice(1), { cwd: o.cwd, env: o.env as NodeJS.ProcessEnv, stdio: ["ignore", "pipe", "pipe"] });
+    let stopped = false;
+    let kill: ReturnType<typeof setTimeout> | undefined;
+    const timer = o.deadline_ms === undefined ? undefined : setTimeout(() => {
+      stopped = true;
+      out.write("compare: the try's deadline passed; sending SIGTERM\n");
+      child.kill("SIGTERM");
+      kill = setTimeout(() => child.kill("SIGKILL"), DEADLINE_GRACE_MS);
+    }, Math.max(0, o.deadline_ms - Date.now()));
+    const done = (code: number) => {
+      clearTimeout(timer);
+      clearTimeout(kill);
+      void out.end();
+      resolve(stopped ? DEADLINE_EXIT : code);
+    };
     child.stdout.on("data", (b: Buffer) => out.write(b));
     child.stderr.on("data", (b: Buffer) => out.write(b));
     child.on("error", (e) => {
       out.write("spawn failed: " + e.message + "\n");
-      void out.end();
-      resolve(127);
+      done(127);
     });
-    child.on("close", (code) => {
-      void out.end();
-      resolve(code ?? 1);
-    });
+    child.on("close", (code) => done(code ?? 1));
   });
 
 const armRef = (c: LoopConfig, sha40: string) => c.skill.repo + "@" + sha40;
@@ -110,12 +136,26 @@ const checkoutProblem = (root: string, evalsSha: string, checkout: Checkout): st
   return c.dirty ? "the checkout at " + root + " has tracked changes on top of evals_sha " + evalsSha + "; the cached arms are keyed to that commit alone" : null;
 };
 
-/** The suite file's sha256 as review-units loads it, so a cache key moves when a unit's head or check does. */
-const suiteSha = (suite: string) => {
+/** The suite file a review-units --suite value names: an id under the lane's suites dir, or a path from the checkout. */
+const suitePath = (suite: string, root: string) => (/^[a-z0-9][a-z0-9-]*$/.test(suite) ? join(SUITES_DIR, suite + ".json") : resolve(root, suite));
+
+/**
+ * The suite's sha256 as review-units loads it, so a cache key moves when a unit's head or check does. A sealed suite's
+ * stub loads its sealed copy from sealed_root and keys by that copy; a stub with no sealed root, or whose sealed copy
+ * does not load, throws rather than key by an error message, and the runner's preflight refuses it first. Any other file
+ * that does not load keys by its bytes, and a missing one as missing.
+ */
+const suiteSha = (suite: string, root: string, sealedRoot: string | undefined) => {
+  const path = suitePath(suite, root);
   try {
-    return loadSuite(suite, { sealedRoot: null }).sha256;
+    return loadSuite(path, { sealedRoot: sealedRoot ?? null }).sha256;
   } catch (e) {
-    return existsSync(suite) ? fileSha(suite) : "unloadable:" + (e as Error).message;
+    let stub = false;
+    try {
+      stub = (JSON.parse(readFileSync(path, "utf8")) as { stub?: unknown }).stub === true;
+    } catch {}
+    if (stub) throw new Error("suite " + suite + " is a sealed stub that does not load" + (sealedRoot ? " from sealed_root " + sealedRoot : "; set runner.sealed_root") + ": " + (e as Error).message);
+    return fileSha(path);
   }
 };
 
@@ -156,6 +196,7 @@ export function reviewUnitsRunner(c: LoopConfig & { runner: ReviewUnitsRunnerCon
     "--arms", ...req.arms.map((a) => (a.sha === null ? "none" : armName(a) + "=" + armRef(c, a.sha))),
     "--models", ...models,
     "--source", ...r.sources,
+    ...(r.sealed_root ? ["--sealed-root", r.sealed_root] : []),
     "--passes", String(req.trials),
     "--timeout", String(r.timeout_s),
     "--allowance", String(req.allowance_usd),
@@ -166,8 +207,26 @@ export function reviewUnitsRunner(c: LoopConfig & { runner: ReviewUnitsRunnerCon
   ];
   return {
     kind: "review-units",
-    pins: (m) => ({ fixture_tree: { suite: r.suite, suite_sha256: suiteSha(/^[a-z0-9][a-z0-9-]*$/.test(r.suite) || isAbsolute(r.suite) ? r.suite : resolve(o.root, r.suite)), units: r.units }, verifier: r.evals_sha, image_digest: null, recipe: r.evals_sha, host_version: m.host === "codex" ? { host: m.host, codex_arms_sha256: r.codex_arms ? fileSha(resolve(o.root, r.codex_arms)) : null } : m.host, adapter_sha256: r.evals_sha, isolation: "docker", timeout_s: r.timeout_s, env_values: null, policy: null }),
-    preflight: () => checkoutProblem(o.root, r.evals_sha, o.checkout ?? gitCheckout),
+    pins: (m) => ({ fixture_tree: { suite: r.suite, suite_sha256: suiteSha(r.suite, o.root, r.sealed_root), units: r.units }, verifier: r.evals_sha, image_digest: null, recipe: r.evals_sha, host_version: m.host === "codex" ? { host: m.host, codex_arms_sha256: r.codex_arms ? fileSha(resolve(o.root, r.codex_arms)) : null } : m.host, adapter_sha256: r.evals_sha, isolation: "docker", timeout_s: r.timeout_s, env_values: null, policy: null }),
+    preflight: () => {
+      const checkout = checkoutProblem(o.root, r.evals_sha, o.checkout ?? gitCheckout);
+      if (checkout) return checkout;
+      if (c.grader.kind === "native") return "grader " + c.grader.id + " is native, but a review unit's session carries no native score (review-units sets no check on it), so every session would be scored as missing; name a command grader";
+      let loaded: ReturnType<typeof loadSuite>;
+      try {
+        loaded = loadSuite(suitePath(r.suite, o.root), { sealedRoot: r.sealed_root ?? null });
+      } catch (e) {
+        return "suite " + r.suite + " does not load, so review-units would refuse it after the try's lease was admitted: " + (e as Error).message;
+      }
+      const refs = c.dev_slice.tasks.map((t) => ({ t, ...resolveUnit(loaded.suite, t) })).filter((x) => x.unit?.id !== x.t);
+      if (refs.length) return "dev_slice names " + refs.length + " unit(s) by something other than their full unit id, and review-units reports sessions by full id, so the grid check would fail after spending: " + refs.slice(0, 5).map((x) => JSON.stringify(x.t) + (x.unit ? " is " + x.unit.id : ": " + x.problem)).join("; ") + "; write each dev task as its full id";
+      try {
+        suiteSha(r.suite, o.root, r.sealed_root);
+      } catch (e) {
+        return (e as Error).message;
+      }
+      return null;
+    },
     route: () => ({ kind: "proxy" }),
     plan: (req) => groups(req.models).map((g) => argvFor(req, g.host, g.models.map((m) => m.id))),
     async run(req) {
@@ -180,9 +239,9 @@ export function reviewUnitsRunner(c: LoopConfig & { runner: ReviewUnitsRunnerCon
           mkdirSync(req.dir, { recursive: true });
           writeFileSync(codexFile(req, g.host), JSON.stringify({ ...file, arms: Object.fromEntries(req.arms.map((a) => [armName(a), file.arms?.[armName(a)]])) }, null, 2) + "\n");
         }
-        const code = await exec(argvFor(req, g.host, g.models.map((m) => m.id)), { cwd: o.root, env: o.env ?? process.env, log });
+        const code = await exec(argvFor(req, g.host, g.models.map((m) => m.id)), { cwd: o.root, env: o.env ?? process.env, log, ...(req.deadline_ms !== undefined ? { deadline_ms: req.deadline_ms } : {}) });
         const journal = readReviewJournal(out);
-        if (code !== 0) throw new Error("review-units exited " + code + (journal.size ? " after journaling " + journal.size + " session(s); a stopped grid is incomplete, and its outputs stay in " + out : " with no session journaled") + "; see " + log);
+        if (code !== 0) throw new (code === CAP_STOP_EXIT ? RunnerCapStop : Error)("review-units exited " + code + (journal.size ? " after journaling " + journal.size + " session(s); a stopped grid is incomplete, and its outputs stay in " + out : " with no session journaled") + "; see " + log);
         const unitsFile = join(out, "units.json");
         const taskDir = new Map(existsSync(unitsFile) ? (JSON.parse(readFileSync(unitsFile, "utf8")) as { units: { id: string; task: string }[] }).units.map((u) => [u.id, u.task]) : []);
         for (const e of journal.values()) {
@@ -202,8 +261,26 @@ export function reviewUnitsRunner(c: LoopConfig & { runner: ReviewUnitsRunnerCon
 /**
  * The L1 host launcher: the loop's prepare command builds the run dir from request.json, launch.sh runs the batch on a
  * fresh VM against this run's own L1 ledger file (its approval row is the lease's amount), and table.ts writes the
- * session table the sessions are read from.
+ * session table the sessions are read from. launch.sh always meters the VM at the loop's frozen rate, whatever the
+ * caller's environment says, and the lease holds the VM's worst case beside the sessions. The table reads a config
+ * bound to this run: the loop's template with "{run}" replaced by the run dir, and no path outside it.
  */
+const RUN = "{run}/";
+
+/** Why an L1 table template cannot be bound to one run, or null. */
+export function tableTemplateProblem(root: string, tableConfig: string): string | null {
+  const path = resolve(root, tableConfig);
+  if (isAbsolute(tableConfig) || !path.startsWith(resolve(root) + sep)) return "table_config " + JSON.stringify(tableConfig) + " is not a path inside the checkout " + root;
+  let cfg: { jobs?: { dir?: unknown }[]; sessions?: unknown[] };
+  try {
+    cfg = JSON.parse(readFileSync(path, "utf8"));
+  } catch (e) {
+    return "table_config " + path + " is not readable JSON: " + (e as Error).message;
+  }
+  if (!Array.isArray(cfg.jobs) || !cfg.jobs.length || !Array.isArray(cfg.sessions) || !cfg.sessions.length) return "table_config " + path + " needs jobs and sessions, each under " + RUN;
+  const bad = [...cfg.jobs.map((j) => j?.dir), ...cfg.sessions].filter((x) => typeof x !== "string" || !x.startsWith(RUN) || x.split("/").includes("..") || x.slice(RUN.length).includes("{run}"));
+  return bad.length ? "table_config " + path + " names " + bad.length + " path(s) that are not under the step's run dir, so its table could grade another run's sessions: " + bad.slice(0, 3).map((x) => JSON.stringify(x)).join(", ") + "; write every jobs[].dir and sessions[] path as " + RUN + "<path>" : null;
+}
 export function l1Runner(c: LoopConfig & { runner: L1RunnerConfig }, o: { root: string; exec?: Exec; env?: Record<string, string | undefined>; checkout?: Checkout }): ArmRunner {
   const r = c.runner;
   const exec = o.exec ?? execLogged;
@@ -213,14 +290,22 @@ export function l1Runner(c: LoopConfig & { runner: L1RunnerConfig }, o: { root: 
     return [
       r.prepare_argv,
       ["bash", join(o.root, "quick", "laneb", "runner", "launch.sh"), run, c.loop_id + "-", String(req.lease.reserved_micros / 1_000_000)],
-      ["bun", join(o.root, "quick", "laneb", "l1", "table.ts"), r.table_config, join(req.dir, "sessions.jsonl")],
+      ["bun", join(o.root, "quick", "laneb", "l1", "table.ts"), join(req.dir, "table-config.json"), join(req.dir, "sessions.jsonl")],
     ];
+  };
+  const bindTable = (req: ArmRequest) => {
+    const problem = tableTemplateProblem(o.root, r.table_config);
+    if (problem) throw new Error(problem);
+    const run = join(req.dir, "run") + "/";
+    const cfg = JSON.parse(readFileSync(resolve(o.root, r.table_config), "utf8")) as { jobs: { dir: string }[]; sessions: string[] };
+    writeFileSync(join(req.dir, "table-config.json"), JSON.stringify({ ...cfg, jobs: cfg.jobs.map((j) => ({ ...j, dir: run + j.dir.slice(RUN.length) })), sessions: cfg.sessions.map((x) => run + x.slice(RUN.length)) }, null, 2) + "\n");
   };
   return {
     kind: "l1",
     pins: (m) => ({ fixture_tree: r.task_set, verifier: r.evals_sha, image_digest: null, recipe: { evals_sha: r.evals_sha, prepare_argv: r.prepare_argv, table_config_sha256: fileSha(resolve(o.root, r.table_config)) }, host_version: m.host, adapter_sha256: r.evals_sha, isolation: "ubicloud-vm", timeout_s: r.timeout_s, env_values: null, policy: null }),
-    preflight: () => checkoutProblem(o.root, r.evals_sha, o.checkout ?? gitCheckout),
+    preflight: () => checkoutProblem(o.root, r.evals_sha, o.checkout ?? gitCheckout) ?? tableTemplateProblem(o.root, r.table_config),
     route: (dir) => ({ kind: "l1-ledger", ledger: ledgerOf(dir) }),
+    overhead_micros: l1VmMicros(r, c.try_hours),
     plan: steps,
     async run(req) {
       mkdirSync(req.dir, { recursive: true });
@@ -228,9 +313,11 @@ export function l1Runner(c: LoopConfig & { runner: L1RunnerConfig }, o: { root: 
       if (!existsSync(ledger)) writeFileSync(ledger, JSON.stringify({ ts: new Date().toISOString(), item: c.ledger.item, kind: "approval", id: "approval", usd_micros: req.lease.reserved_micros, lease_id: req.lease.lease_id, note: "the try's lease on " + c.ledger.item + "; spend here settles that lease" }) + "\n");
       const request = join(req.dir, "request.json");
       writeFileSync(request, JSON.stringify({ run: join(req.dir, "run"), arms: req.arms.map((a) => ({ role: a.role, arm: r.arm_map[a.role], ref: a.sha ? armRef(c, a.sha) : null })), models: req.models, tasks: req.tasks, trials: req.trials, allowance_usd: req.allowance_usd }, null, 2) + "\n");
-      const env = { ...(o.env ?? process.env), LEDGER: ledger, ITEM: c.ledger.item, WORKBENCH_REQUEST: request };
+      bindTable(req);
+      const env = { ...(o.env ?? process.env), LEDGER: ledger, ITEM: c.ledger.item, WORKBENCH_REQUEST: request, VM_USD_PER_HOUR: String(r.vm_usd_per_hour), VM_RESERVE_HOURS: String(r.vm_reserve_hours) };
       for (const [i, argv] of steps(req).entries()) {
-        const code = await exec(argv, { cwd: o.root, env, log: join(req.dir, "l1-step-" + (i + 1) + ".log") });
+        const code = await exec(argv, { cwd: o.root, env, log: join(req.dir, "l1-step-" + (i + 1) + ".log"), ...(req.deadline_ms !== undefined ? { deadline_ms: req.deadline_ms } : {}) });
+        if (i === 1 && (code === 9 || existsSync(join(req.dir, "run", "vm-cap-stop")))) throw new RunnerCapStop("launch.sh stopped at the lease's cap (" + (code === 9 ? "exit 9: the ledger refused the VM reserve" : readFileSync(join(req.dir, "run", "vm-cap-stop"), "utf8").trim()) + "); see " + join(req.dir, "l1-step-2.log"));
         if (code !== 0) throw new Error("L1 step " + (i + 1) + " (" + argv.slice(0, 2).join(" ") + ") exited " + code + "; see " + join(req.dir, "l1-step-" + (i + 1) + ".log"));
       }
       const roleOf = new Map(Object.entries(r.arm_map).map(([role, arm]) => [arm, role as ArmRole]));
@@ -278,20 +365,51 @@ export function writeCachedArm(dir: string, entry: CachedArm): void {
 export const graderKey = (g: GraderConfig, evalsSha: string): string => judgeKey({ model: g.id, rubric: g.kind === "command" ? g.sha256 : "native", code: evalsSha });
 
 /** Scores sessions: the harness's own outcome, or a command grader's scores.jsonl keyed by model, arm, task and trial. */
-export async function grade(g: GraderConfig, sessions: ArmSession[], dir: string, o: { root: string; exec?: Exec; env?: Record<string, string | undefined> }): Promise<ArmSession[]> {
-  if (g.kind === "native") return sessions;
+/**
+ * Scores sessions: the harness's own outcome, or a command grader's scores.jsonl keyed by model, arm, task and trial.
+ * Either way a partial score is refused, never read as missing observations: a native grader must have an outcome for
+ * every session that ended without a failure, and a command grader must write exactly one row per scoreable session
+ * (value a number, or null for an explicit no outcome), with no duplicate row and no row for a session it was not given.
+ */
+export async function grade(g: GraderConfig, sessions: ArmSession[], dir: string, o: { root: string; exec?: Exec; env?: Record<string, string | undefined>; deadline_ms?: number }): Promise<ArmSession[]> {
+  const keyOf = (s: { model: string; arm: string; task: string; trial: number }) => canonical([s.model, s.arm, s.task, s.trial]);
+  const scoreable = (s: ArmSession) => s.failure === null || s.failure === "arm_failure";
+  if (g.kind === "native") {
+    const unscored = sessions.filter((s) => s.failure === null && s.value === null);
+    if (unscored.length) throw new Error("native grader " + g.id + " has no outcome for " + unscored.length + " session(s) that ended without a failure, so it would score them as missing: " + unscored.slice(0, 3).map((s) => [s.model, s.arm, s.task, s.trial].join(" ")).join("; "));
+    return sessions;
+  }
   mkdirSync(dir, { recursive: true });
   const input = join(dir, "sessions.jsonl");
   const output = join(dir, "scores.jsonl");
   writeFileSync(input, sessions.map((s) => JSON.stringify(s)).join("\n") + "\n");
-  const code = await (o.exec ?? execLogged)([...g.argv, input, output], { cwd: o.root, env: o.env ?? process.env, log: join(dir, "grader.log") });
+  const code = await (o.exec ?? execLogged)([...g.argv, input, output], { cwd: o.root, env: o.env ?? process.env, log: join(dir, "grader.log"), ...(o.deadline_ms !== undefined ? { deadline_ms: o.deadline_ms } : {}) });
   if (code !== 0 || !existsSync(output)) throw new Error("grader " + g.id + " exited " + code + (existsSync(output) ? "" : " and wrote no " + output));
+  const given = new Set(sessions.map(keyOf));
   const scores = new Map<string, number | null>();
-  for (const l of readFileSync(output, "utf8").split("\n").filter((x) => x.trim())) {
-    const s = JSON.parse(l) as { model: string; arm: string; task: string; trial: number; value: number | null };
-    scores.set(canonical([s.model, s.arm, s.task, s.trial]), typeof s.value === "number" && Number.isFinite(s.value) ? s.value : null);
+  const problems: string[] = [];
+  for (const [i, l] of readFileSync(output, "utf8").split("\n").entries()) {
+    if (!l.trim()) continue;
+    let row: { model?: unknown; arm?: unknown; task?: unknown; trial?: unknown; value?: unknown };
+    try {
+      row = JSON.parse(l);
+    } catch {
+      problems.push("line " + (i + 1) + " is not JSON");
+      continue;
+    }
+    if (typeof row?.model !== "string" || typeof row.arm !== "string" || typeof row.task !== "string" || !Number.isSafeInteger(row.trial) || !(row.value === null || (typeof row.value === "number" && Number.isFinite(row.value)))) {
+      problems.push("line " + (i + 1) + " is not {model, arm, task, trial, value} with value a finite number or null");
+      continue;
+    }
+    const k = keyOf(row as { model: string; arm: string; task: string; trial: number });
+    if (!given.has(k)) problems.push("line " + (i + 1) + " scores a session it was not given (" + [row.model, row.arm, row.task, row.trial].join(" ") + ")");
+    else if (scores.has(k)) problems.push("line " + (i + 1) + " scores " + [row.model, row.arm, row.task, row.trial].join(" ") + " a second time");
+    else scores.set(k, row.value as number | null);
   }
-  return sessions.map((s) => ({ ...s, value: s.failure === null || s.failure === "arm_failure" ? (scores.get(canonical([s.model, s.arm, s.task, s.trial])) ?? null) : null }));
+  const missing = sessions.filter((s) => scoreable(s) && !scores.has(keyOf(s)));
+  if (missing.length) problems.push(missing.length + " scoreable session(s) have no row, such as " + missing.slice(0, 3).map((s) => [s.model, s.arm, s.task, s.trial].join(" ")).join("; "));
+  if (problems.length) throw new Error("grader " + g.id + " wrote a partial or malformed " + output + ", which is refused rather than read as missing outcomes: " + problems.slice(0, 5).join("; "));
+  return sessions.map((s) => ({ ...s, value: scoreable(s) ? scores.get(keyOf(s))! : null }));
 }
 
 /**
