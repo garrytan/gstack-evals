@@ -5,7 +5,8 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { panelCli } from "../../src/judge/cli.ts";
+import { claimOut, panelCli } from "../../src/judge/cli.ts";
+import { CODES } from "../../src/errors/codes.ts";
 import { recordApproval, ledgerStatus } from "../../src/runner/ledger/ledger.ts";
 import { checkWiki } from "../../scripts/wiki.ts";
 import { createSpend } from "../../src/runner/spend.ts";
@@ -24,7 +25,7 @@ function world(n: number, cap = 50 * DOLLAR, judgeWrong = 0) {
     { id: "a-pass", anchor: "pass", text: "Anchor. TRUE=pass" },
     { id: "a-fail", anchor: "fail", text: "Anchor. TRUE=fail" },
   ];
-  writeFileSync(join(d, "items.json"), JSON.stringify({ labels: ["pass", "fail"], scores: ["anthropic/claude-opus-5-5"], items }));
+  writeFileSync(join(d, "items.json"), JSON.stringify({ labels: ["pass", "fail"], scores: ["anthropic/claude-opus-5-5"], blind_terms: ["none"], items }));
   writeFileSync(join(d, "labels.json"), JSON.stringify(Object.fromEntries(Array.from({ length: n }, (_, i) => ["t" + i, (i % 3 ? "pass" : "fail") === "pass" ? (i < judgeWrong ? "fail" : "pass") : i < judgeWrong ? "pass" : "fail"]))));
   writeFileSync(join(d, "rubric.md"), "Label pass when the output is correct, fail when it is not.");
   const record = join(d, "record");
@@ -114,7 +115,7 @@ describe("panel check through the metering proxy", () => {
     const cache = join(w.d, "cache");
     expect(await panelCli([...w.args("run1"), "--cache", cache], { env: KEYS, io: io().io, requireAdmission: () => null, fetch: upstream() as never })).toBe(0);
     const m = JSON.parse(readFileSync(join(w.d, "items.json"), "utf8"));
-    writeFileSync(join(w.d, "items.json"), JSON.stringify({ ...m, blind_terms: ["Output"] }));
+    writeFileSync(join(w.d, "items.json"), JSON.stringify({ ...m, blind_terms: ["none", "Output"] }));
     const seen: Array<{ url: string; body: any }> = [];
     recordApproval(w.record, { action: "init", item: "panel-proof-2", cap_micros: 50 * DOLLAR, quotes: [{ words: "(test) approve a second panel run", by: "Captain", source: "test" }], admission: "warn" });
     const args = w.args("run2").map((a) => (a === "panel-proof" ? "panel-proof-2" : a));
@@ -135,7 +136,7 @@ describe("panel check through the metering proxy", () => {
     expect(ledgerStatus(w.record, "panel-proof")[0]!.leases).toBe(0);
   });
 
-  test("a lease that runs out mid-run is a cap stop: exit 10, the stop is recorded on the item, nothing is scored, and paid replies still reach the cache", async () => {
+  test("a lease that runs out mid-run is a cap stop: exit 10, the stop is recorded on the item, nothing is scored, and paid replies still reach replies/ and the cache", async () => {
     const w = world(100);
     const c = io();
     const cache = join(w.d, "cache");
@@ -143,7 +144,8 @@ describe("panel check through the metering proxy", () => {
     expect(readdirSync(cache).length).toBeGreaterThan(0);
     expect(c.err.find((l) => l.startsWith("CAP_STOP"))).toContain("ran out mid-run");
     expect(existsSync(join(w.d, "run1", "judge-check.md"))).toBe(false);
-    expect(existsSync(join(w.d, "run1", "replies"))).toBe(false);
+    expect(readFileSync(join(w.d, "run1", "replies", "gemini-4-neon.jsonl"), "utf8")).toContain('"status":200');
+    expect(JSON.parse(readFileSync(join(w.d, "run1", "run.json"), "utf8"))).toMatchObject({ mode: "check", state: "stopped" });
     const score = io();
     expect(await panelCli(["score", "--out", join(w.d, "run1")], { env: KEYS, io: score.io })).toBe(2);
     expect(score.err[0]).toStartWith("E_PANEL_ITEMS " + join(w.d, "run1") + " stopped with CAP_STOP");
@@ -238,6 +240,207 @@ describe("panel check through the metering proxy", () => {
     expect(await panelCli(["packets", ...args.slice(1)], { env: {}, io: c.io })).toBe(0);
     expect(c.out[0]).toContain("Capy subagent on google/gemini-4-neon");
     expect(readdirSync(join(w.d, "pk", "packets", "gemini-4-neon"))).toHaveLength(6);
+  });
+});
+
+/** Capy-subagent replies for each voter's packets, each answering the label the packet's text names. */
+function capyReplies(out: string, voters: string[]): void {
+  mkdirSync(join(out, "replies"), { recursive: true });
+  for (const v of voters) {
+    const lines = readdirSync(join(out, "packets", v)).map((f) => {
+      const label = f.replace(/^\d+-/, "").replace(/\.txt$/, "");
+      const truth = /TRUE=(pass|fail)/.exec(readFileSync(join(out, "packets", v, f), "utf8"))![1];
+      return JSON.stringify({ label, text: JSON.stringify({ label: truth }) });
+    });
+    writeFileSync(join(out, "replies", v + ".capy.jsonl"), lines.join("\n") + "\n");
+  }
+}
+
+/** An upstream that holds every call until release(), so a test can look at a run while it is spending. */
+function held() {
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  let calls = 0;
+  const base = upstream();
+  const fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+    calls++;
+    await gate;
+    return base(url, init);
+  }) as never;
+  const started = async () => {
+    for (let i = 0; calls === 0 && i < 400; i++) await Bun.sleep(5);
+    expect(calls).toBeGreaterThan(0);
+  };
+  return { fetch, release, started };
+}
+
+/** The base upstream, with Opus answered by reply() instead. */
+const opusAnswers = (reply: () => Response) => {
+  const base = upstream();
+  return (async (url: string | URL | Request, init?: RequestInit) => (String(url).includes("api.anthropic.com") ? reply() : base(url, init))) as never;
+};
+const fiveHundred = () => new Response(JSON.stringify({ type: "error", error: { type: "api_error", message: "boom" } }), { status: 500, headers: { "content-type": "application/json", "retry-after-ms": "1" } });
+const VOTERS = ["gemini-4-neon", "gemini-4-carbon", "claude-opus-5-5"];
+
+describe("pre-live-panel hardening", () => {
+  test("a live check writes run.json as running before it spends, so a check killed mid-spend is never scored from replies planted later", async () => {
+    const w = world(100);
+    const h = held();
+    const out = join(w.d, "run1");
+    const running = panelCli(w.args("run1"), { env: KEYS, io: io().io, requireAdmission: () => null, fetch: h.fetch });
+    await h.started();
+    expect(JSON.parse(readFileSync(join(out, "run.json"), "utf8"))).toMatchObject({ mode: "check", state: "running", item: "panel-proof" });
+    expect(ledgerStatus(w.record, "panel-proof")[0]!.open_lease).toBeTruthy();
+    capyReplies(out, VOTERS);
+    const c = io();
+    expect(await panelCli(["score", "--out", out], { env: KEYS, io: c.io })).toBe(2);
+    expect(c.err[0]).toStartWith("E_PANEL_ITEMS " + out + " holds a live check on panel-proof that never finished");
+    expect(existsSync(join(out, "result.json"))).toBe(false);
+    rmSync(join(out, "replies"), { recursive: true });
+    h.release();
+    expect(await running).toBe(0);
+    expect(JSON.parse(readFileSync(join(out, "run.json"), "utf8"))).toMatchObject({ mode: "check", state: "replied", failed_routes: [] });
+  });
+
+  test("a check run's answered voter cannot be replaced by Capy-subagent replies, and a packets run holds no API replies", async () => {
+    const w = world(100);
+    expect(await panelCli(w.args("run1"), { env: KEYS, io: io().io, requireAdmission: () => null, fetch: upstream() as never })).toBe(0);
+    const out = join(w.d, "run1");
+    rmSync(join(out, "result.json"));
+    rmSync(join(out, "replies", "gemini-4-neon.jsonl"));
+    capyReplies(out, ["gemini-4-neon"]);
+    const c = io();
+    expect(await panelCli(["score", "--out", out], { env: KEYS, io: c.io })).toBe(2);
+    expect(c.err[0]).toContain("google/gemini-4-neon has no API replies");
+    const args = w.args("pk").filter((_, i, a) => !["--item", "--ledger", "--record"].includes(a[i]!) && !["--item", "--ledger", "--record"].includes(a[i - 1]!));
+    expect(await panelCli(["packets", ...args.slice(1)], { env: {}, io: io().io })).toBe(0);
+    capyReplies(join(w.d, "pk"), VOTERS);
+    writeFileSync(join(w.d, "pk", "replies", "claude-opus-5-5.jsonl"), "");
+    const p = io();
+    expect(await panelCli(["score", "--out", join(w.d, "pk")], { env: KEYS, io: p.io })).toBe(2);
+    expect(p.err[0]).toContain("is in a panel packets run, which made no API calls");
+  });
+
+  test("--out is claimed by an exclusive create: of two processes claiming one directory at once, exactly one wins", async () => {
+    const root = mkdtempSync(join(tmpdir(), "panel-claim-"));
+    dirs.push(root);
+    const script = "import { claimOut } from " + JSON.stringify(join(import.meta.dir, "../../src/judge/cli.ts")) + "; process.stdout.write(String(claimOut(process.argv[1], { mode: 'packets' }) === null));";
+    for (let i = 0; i < 8; i++) {
+      const out = join(root, "o" + i);
+      const procs = [0, 1, 2].map(() => Bun.spawn([process.execPath, "-e", script, out], { stdout: "pipe" }));
+      const won = await Promise.all(procs.map((p) => new Response(p.stdout).text()));
+      expect(won.filter((x) => x === "true")).toHaveLength(1);
+    }
+    const used = join(root, "used");
+    mkdirSync(used);
+    writeFileSync(join(used, "receipt.json"), "{}");
+    expect(claimOut(used, { mode: "packets" })).toContain("is not empty");
+    expect(readdirSync(used)).toEqual(["receipt.json"]);
+  });
+
+  test("a throw after the lease is admitted still writes replies, settles the lease, writes stopped.json, and the run is never scored", async () => {
+    const w = world(100);
+    const h = held();
+    const out = join(w.d, "run1");
+    const running = panelCli(w.args("run1"), { env: KEYS, io: io().io, requireAdmission: () => null, fetch: h.fetch });
+    await h.started();
+    writeFileSync(join(out, "replies"), "a file where replies/ goes, so writing the replies throws");
+    h.release();
+    await expect(running).rejects.toThrow();
+    expect(ledgerStatus(w.record, "panel-proof")[0]!.open_lease).toBeFalsy();
+    expect(ledgerStatus(w.record, "panel-proof")[0]!.committed_micros).toBeGreaterThan(0);
+    expect(JSON.parse(readFileSync(join(out, "stopped.json"), "utf8")).code).toBe("E_INTERNAL");
+    expect(JSON.parse(readFileSync(join(out, "run.json"), "utf8"))).toMatchObject({ state: "stopped" });
+    const c = io();
+    expect(await panelCli(["score", "--out", out], { env: KEYS, io: c.io })).toBe(2);
+    expect(c.err[0]).toContain("stopped with E_INTERNAL");
+  });
+
+  test("a 200 reply in the wrong shape is a failed reply for that item, not a throw past settlement", async () => {
+    const w = world(100);
+    const c = io();
+    const bad = opusAnswers(() => Response.json({ id: "msg_1", type: "message", content: "not a list", stop_reason: "end_turn", usage: { input_tokens: 200, output_tokens: 10 } }));
+    expect(await panelCli(w.args("run1"), { env: KEYS, io: c.io, requireAdmission: () => null, fetch: bad })).toBe(2);
+    expect(c.err.join("\n")).toContain("E_PANEL_ROUTE_FALLBACK anthropic/claude-opus-5-5 answered no call");
+    expect(ledgerStatus(w.record, "panel-proof")[0]!.open_lease).toBeFalsy();
+    const failed = readFileSync(join(w.d, "run1", "replies", "claude-opus-5-5.api-failed.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    expect(failed).toHaveLength(102);
+    expect(failed.every((r) => r.status === 200 && r.error.startsWith("the 200 reply is not the provider's reply shape"))).toBe(true);
+  });
+
+  test("replies reach replies/ before the cache, and a cache that cannot be written is a warning, never a lost reply", async () => {
+    const w = world(100);
+    const c = io();
+    expect(await panelCli([...w.args("run1"), "--cache", join(w.d, "items.json", "cache")], { env: KEYS, io: c.io, requireAdmission: () => null, fetch: upstream() as never })).toBe(0);
+    expect(c.err.filter((l) => l.startsWith("E_PANEL_CACHE"))).toHaveLength(1);
+    expect(readdirSync(join(w.d, "run1", "replies")).sort()).toEqual(VOTERS.map((v) => v + ".jsonl").sort());
+  });
+
+  test("cache writes use a temp name of their own, so a temp file another run left at the shared name does not block them", async () => {
+    const w = world(100);
+    const cache = join(w.d, "cache");
+    expect(await panelCli([...w.args("run1"), "--cache", cache], { env: KEYS, io: io().io, requireAdmission: () => null, fetch: upstream() as never })).toBe(0);
+    const names = readdirSync(cache);
+    expect(names).toHaveLength(306);
+    for (const n of names) {
+      rmSync(join(cache, n));
+      mkdirSync(join(cache, n + ".tmp"));
+    }
+    recordApproval(w.record, { action: "init", item: "panel-proof-2", cap_micros: 50 * DOLLAR, quotes: [{ words: "(test) approve a second panel run", by: "Captain", source: "test" }], admission: "warn" });
+    const c = io();
+    expect(await panelCli([...w.args("run2").map((a) => (a === "panel-proof" ? "panel-proof-2" : a)), "--cache", cache], { env: KEYS, io: c.io, requireAdmission: () => null, fetch: upstream() as never })).toBe(0);
+    expect(c.err.filter((l) => l.startsWith("E_PANEL_CACHE"))).toEqual([]);
+    expect(readdirSync(cache).filter((n) => n.endsWith(".json")).sort()).toEqual(names.sort());
+  });
+
+  test("the lease reserves every attempt the proxy may send, so charged 5xx retries leave a failed route, not a cap stop", async () => {
+    const w = world(10);
+    const c = io();
+    expect(await panelCli(w.args("run1"), { env: KEYS, io: c.io, requireAdmission: () => null, fetch: opusAnswers(fiveHundred) })).toBe(2);
+    expect(c.err.some((l) => l.startsWith("CAP_STOP"))).toBe(false);
+    expect(c.err.join("\n")).toContain("E_PANEL_ROUTE_FALLBACK anthropic/claude-opus-5-5 answered no call");
+    const spend = JSON.parse(readFileSync(join(w.d, "run1", "result.json"), "utf8")).spend;
+    expect(spend.spent_micros).toBeLessThanOrEqual(spend.reserved_micros);
+  });
+
+  test("a voter whose live calls the provider answered only with a 200-wrapped error is a failed route", async () => {
+    const w = world(100);
+    const c = io();
+    const wrapped = opusAnswers(() => Response.json({ type: "error", error: { type: "overloaded_error", message: "Overloaded" } }));
+    expect(await panelCli(w.args("run1"), { env: KEYS, io: c.io, requireAdmission: () => null, fetch: wrapped })).toBe(2);
+    expect(c.err.join("\n")).toContain("E_PANEL_ROUTE_FALLBACK anthropic/claude-opus-5-5 answered no call");
+  });
+
+  test("cache hits do not count as a live route answering: a voter whose only live call failed is a failed route", async () => {
+    const w = world(100);
+    const cache = join(w.d, "cache");
+    expect(await panelCli([...w.args("run1"), "--cache", cache], { env: KEYS, io: io().io, requireAdmission: () => null, fetch: upstream() as never })).toBe(0);
+    const m = JSON.parse(readFileSync(join(w.d, "items.json"), "utf8"));
+    m.items[0].text += " Changed.";
+    writeFileSync(join(w.d, "items.json"), JSON.stringify(m));
+    recordApproval(w.record, { action: "init", item: "panel-proof-2", cap_micros: 50 * DOLLAR, quotes: [{ words: "(test) approve a second panel run", by: "Captain", source: "test" }], admission: "warn" });
+    const c = io();
+    expect(await panelCli([...w.args("run2").map((a) => (a === "panel-proof" ? "panel-proof-2" : a)), "--cache", cache], { env: KEYS, io: c.io, requireAdmission: () => null, fetch: opusAnswers(fiveHundred) })).toBe(2);
+    expect(c.err.join("\n")).toContain("E_PANEL_ROUTE_FALLBACK anthropic/claude-opus-5-5 answered no call");
+  });
+
+  test("--frozen takes only a real calendar day", async () => {
+    const w = world(4);
+    const args = w.args("pk").filter((_, i, a) => !["--item", "--ledger", "--record"].includes(a[i]!) && !["--item", "--ledger", "--record"].includes(a[i - 1]!)).slice(1);
+    for (const bad of ["2026-13-45", "2026-02-30", "2026-11-31", "26-11-20"]) {
+      const c = io();
+      expect(await panelCli(["packets", ...args, "--frozen", bad], { env: {}, io: c.io })).toBe(2);
+      expect(c.err[0]).toStartWith("E_USAGE --frozen takes the plan's freeze date as a real day");
+    }
+    expect(await panelCli(["packets", ...args, "--frozen", "2024-02-29"], { env: {}, io: io().io })).toBe(0);
+    expect(JSON.parse(readFileSync(join(w.d, "pk", "receipt.json"), "utf8")).floor).toBe(40);
+  });
+
+  test("E_PANEL_ITEMS says what panel score checks and that it does not digest-check the receipt or replies; a cache failure is a warning", () => {
+    const meaning = CODES.E_PANEL_ITEMS.meaning;
+    for (const part of ["no run.json", "still says running", "sha256 differs", "not JSON lines", "does not check receipt.json or the reply files against a digest"]) expect(meaning).toContain(part);
+    expect(meaning).not.toContain("receipt, replies or judge labels are missing or changed");
+    expect(CODES.E_PANEL_CACHE.exit).toBeNull();
   });
 });
 

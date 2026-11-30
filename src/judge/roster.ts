@@ -9,11 +9,17 @@ export const PANEL_ROSTER = ["google/gemini-4-neon", "google/gemini-4-carbon", "
 /** A model's bare id as wiki:check compares it: the last path segment, lowercased, without an :effort or @version suffix, with dots read as dashes. */
 export const bareModel = (id: string): string => (id.toLowerCase().split("/").pop() ?? "").replace(/[:@].*$/, "").replaceAll(".", "-");
 
-/** True when the judge is this panel member: the same bare id, or a dated or variant id of it (claude-opus-5-5-20261101). */
+/** What may follow a member's bare id in the same model's id: a date stamp, or a preview or latest tag. */
+const SAME_MODEL_TAIL = /^(?:-(?:\d{8}|\d{4}-\d{2}-\d{2}|preview|latest))+$/;
+
+/**
+ * True when the judge is this panel member: the same bare id, or that id with a date stamp or a preview or latest tag
+ * (claude-opus-5-5-20261101). Another model whose id only starts with the member's, such as gpt-6.2-astra-mini, is not it.
+ */
 export const sameModel = (judge: string, member: string): boolean => {
   const j = bareModel(judge);
   const m = bareModel(member);
-  return j === m || j.startsWith(m + "-");
+  return j === m || (j.startsWith(m) && SAME_MODEL_TAIL.test(j.slice(m.length)));
 };
 
 /** The model's lab: the first path segment, or the second after an openrouter/ prefix; xai and x-ai are one lab. */

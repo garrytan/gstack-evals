@@ -1,7 +1,7 @@
 // Keyless tests for the R131 panel's vote, gates, kappa, anchors and failure classes (src/judge/score.ts).
 import { describe, expect, test } from "bun:test";
 import type { PanelReceipt, ReceiptItem } from "../../src/judge/packets.ts";
-import { CANT_TELL, classify, cohenKappa, majority, scorePanel, type Reply } from "../../src/judge/score.ts";
+import { CANT_TELL, classify, cohenKappa, majority, meetsKappaBar, scorePanel, type Reply } from "../../src/judge/score.ts";
 import type { ProviderStop } from "../../src/types.ts";
 
 const VOTERS = ["google/gemini-4-neon", "google/gemini-4-carbon", "anthropic/claude-opus-5-5"];
@@ -127,6 +127,22 @@ describe("gates", () => {
     expect(r.kappa!).toBeLessThan(0.6);
     const flat = world(100, (_i, v, l) => vote(l, v, "pass"), () => "pass");
     expect([flat.verdict, flat.kappa]).toEqual(["fail", null]);
+  });
+
+  test("kappa of exactly 0.6 passes, compared on whole counts; summed float shares put it at 0.5999999999999999", () => {
+    // 104 items: judge and panel both pass on 17, judge pass and panel fail on 6, judge fail and panel pass on 9, both fail on 72.
+    // agree = 89, chance = 23·26 + 81·78 = 6916, so kappa = (89·104 − 6916) / (104² − 6916) = 2340 / 3900 = 0.6 exactly.
+    const cell = (i: number) => (i < 17 ? ["pass", "pass"] : i < 23 ? ["pass", "fail"] : i < 32 ? ["fail", "pass"] : ["fail", "fail"]);
+    const k = cohenKappa(Array.from({ length: 104 }, (_, i) => cell(i) as [string, string]));
+    expect([k.n, k.agree, k.chance]).toEqual([104, 89, 6916]);
+    const shares = (89 / 104 - ((23 / 104) * (26 / 104) + (81 / 104) * (78 / 104))) / (1 - ((23 / 104) * (26 / 104) + (81 / 104) * (78 / 104)));
+    expect(shares).toBeLessThan(0.6);
+    expect(meetsKappaBar(k)).toBe(true);
+    expect(meetsKappaBar({ n: 104, agree: 88, chance: 6916 })).toBe(false);
+    expect(meetsKappaBar({ n: 2, agree: 2, chance: 4 })).toBe(false);
+    const r = world(104, (i, v, l) => vote(l, v, cell(i)[1]!), (i) => cell(i)[0]!);
+    expect(r.verdict).toBe("pass");
+    expect(r.reasons).toEqual([]);
   });
 
   test("a voter failing its anchors is flagged and still votes; nothing drops it", () => {
