@@ -969,11 +969,18 @@ export class MeteringProxy {
       const waitDeadline = waitMs > 0 ? Date.now() + waitMs : 0;
       let maxMicros = recomputeMax();
       let timedOutWaiting = false;
+      const closedSlot = (): Response | null => {
+        if (this.stopped) return problem("E_SLOT_DENIED", 403, `slot ${slot.id} is not open`);
+        if (this.slots.has(slot.id)) return null;
+        this.refusalLine(ctx, "E_SLOT_DENIED", `slot ${slot.id} is not open`);
+        return problem("E_SLOT_DENIED", 403, `slot ${slot.id} is not open`);
+      };
       while (waitMs > 0 && slot.committedMicros + maxMicros > slot.allowanceMicros) {
         const settledMicros = slot.committedMicros - slot.inflightMicros;
         if (this.leaseCapped || slot.inflightCalls <= 0 || settledMicros + maxMicros > slot.allowanceMicros) break;
         if (req.signal.aborted) return problem("UPSTREAM", 499, "the client aborted while waiting for an in-flight reservation on this slot to settle");
-        if (this.stopped || !this.slots.has(slot.id)) return problem("E_SLOT_DENIED", 403, `slot ${slot.id} is not open`);
+        const deniedBefore = closedSlot();
+        if (deniedBefore) return deniedBefore;
         const remaining = waitDeadline - Date.now();
         if (remaining <= 0) {
           timedOutWaiting = true;
@@ -981,12 +988,14 @@ export class MeteringProxy {
         }
         await this.waitForSlotChange(slot, remaining, req.signal);
         if (req.signal.aborted) return problem("UPSTREAM", 499, "the client aborted while waiting for an in-flight reservation on this slot to settle");
-        if (this.stopped || !this.slots.has(slot.id)) return problem("E_SLOT_DENIED", 403, `slot ${slot.id} is not open`);
+        const deniedAfter = closedSlot();
+        if (deniedAfter) return deniedAfter;
         if (this.pausedUntil[provider] > Date.now()) {
           const pausedAfterWake = await waitForPause();
           if (pausedAfterWake) return pausedAfterWake;
           if (req.signal.aborted) return problem("UPSTREAM", 499, "the client aborted while waiting for an in-flight reservation on this slot to settle");
-          if (this.stopped || !this.slots.has(slot.id)) return problem("E_SLOT_DENIED", 403, `slot ${slot.id} is not open`);
+          const deniedAfterPause = closedSlot();
+          if (deniedAfterPause) return deniedAfterPause;
         }
         maxMicros = recomputeMax();
       }

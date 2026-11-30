@@ -2616,6 +2616,7 @@ describe("slot-level in-flight reservation queue (reservationWaitMs)", () => {
     await Bun.sleep(20); // gstack-timing-ok: give second call time to enter the slot queue before unbind
     u.proxy.unbind(b.slot);
     await expectProblem(await u2, 403, "E_SLOT_DENIED");
+    expect(u.journal().some(l => l.kind === "refusal" && l.code === "E_SLOT_DENIED" && l.meter_id === b.meter_id)).toBe(true);
     releaseU();
     expect((await u1).status).toBe(200);
     expect(await u.proxy.finalize(b.meter_id)).toMatchObject({ requests: 1, refused: 0, allowance_stops: 0, undrained: 0 });
@@ -2680,6 +2681,7 @@ describe("slot-level in-flight reservation queue (reservationWaitMs)", () => {
     release429();
     expect((await p1).status).toBe(502);
     expect((await p2).status).toBe(200);
+    // gstack-timing-ok: asserts fake sleep spy received the 429 Retry-After delay, not wall-clock duration
     expect(sleeps.some(ms => ms >= 500)).toBe(true);
     expect(await t429.proxy.finalize(p.meter_id)).toMatchObject({ requests: 2, refused: 0, allowance_stops: 0, undrained: 0 });
   });
