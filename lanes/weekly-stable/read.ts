@@ -34,6 +34,8 @@ export type WeeklyRow = Omit<B1Row, "arm"> & {
   skill_calls: string[]; skill_reads: number;
   /** L1's start evidence (startedCells): a proxy session row, or a ledger reserve for the trial in the part's ledger mirror. */
   started?: boolean;
+  /** Sol only: why its proxy request log can't be read (a torn line), so the session's metered efforts are unknown. */
+  meter_error?: string;
 };
 const blocks = (recs: Rec[]) => recs.filter((r) => r.type === "AssistantMessage").flatMap((r) => (Array.isArray(r.content) ? r.content : [])) as any[];
 function armEvent(dir: string, events = "usersim-events.jsonl"): string | null {
@@ -49,7 +51,7 @@ let LINES: any = null;
  *  in Codex 0.170.0, and the proxy metered at least one request for the trial, every one at effort low; a ledger cap stop is a
  *  cap stop; anything else is infrastructure. listing reads Codex's skills list in the rollout, hook_events gstack's routing
  *  hook log for the root thread; skill_calls are a floor (#471). */
-export function codexWeeklyRow(dir: string, ctx: Parameters<typeof b1Row>[1] & { metered?: Map<string, Set<string>> }): WeeklyRow | null {
+export function codexWeeklyRow(dir: string, ctx: Parameters<typeof b1Row>[1] & { metered?: Map<string, Set<string>>; meterError?: string | null }): WeeklyRow | null {
   const config = readJson(join(dir, "config.json"));
   if (!config || config.agent?.name !== CODEX_AGENT.name) return null;
   const result = readJson(join(dir, "result.json")), kwargs = config.agent.kwargs ?? {}, a = armOfLabel(String(kwargs.arm ?? ""));
@@ -69,6 +71,7 @@ export function codexWeeklyRow(dir: string, ctx: Parameters<typeof b1Row>[1] & {
     : root.cli_version !== CODEX.version ? "the root rollout's Codex is " + root.cli_version + ", not " + CODEX.version
     : root.models.some((m) => m !== M.id) ? "the root thread ran " + root.models.join("/") + ", not " + M.id
     : efforts.some((e) => e !== M.effort) ? "a thread ran at effort " + efforts.join("/") + ", not " + M.effort
+    : ctx.meterError ? ctx.meterError
     : !metered.length ? "no metered request for the trial in the proxy's request log"
     : metered.some((e) => e !== M.effort) ? "the proxy metered a request at effort " + metered.join("/") + ", not " + M.effort : null;
   const limit = allowance ? "allowance stop" : time ? "time limit stop" : "";
@@ -82,7 +85,7 @@ export function codexWeeklyRow(dir: string, ctx: Parameters<typeof b1Row>[1] & {
   const c = texts.length ? codexTranscript(texts) : null, gstack = a.arm !== "none";
   const loads = texts.length ? codexLoads(ev, (LINES ??= JSON.parse(readFileSync(SKILL_LINES, "utf8")))) : null;
   const hookFile = join(ev, "gstack-hooks", "hooks", "skill-route.log"), hook = existsSync(hookFile) ? readHookLog(ev, root?.id ?? loads?.root ?? null) : null;
-  const listed = texts.length ? codexListed(texts) : null, calls = texts.length ? codexGstackLoads(texts) : [];
+  const rootText = root ? texts[threads.indexOf(root)] : undefined, listed = rootText === undefined ? null : codexListed([rootText]), calls = texts.length ? codexGstackLoads(texts) : [];
   const usage = summary?.session?.usage, audit = !gstack && loads ? loads.audit.calls : 0;
   return {
     schema: "b1-session/1", model: String(kwargs.upstream_model ?? "?"), part: ctx.part, arm: a.arm, task, trial, outcome, reason,
@@ -96,9 +99,10 @@ export function codexWeeklyRow(dir: string, ctx: Parameters<typeof b1Row>[1] & {
     listing: listed === null ? null : listed.includes("gstack"), listed: listed === null ? null : listed.length,
     hook_events: hook === null ? null : hook.event === null ? 0 : hook.lines, routed: hook === null ? null : hook.named,
     skill_calls: calls, skill_reads: calls.length,
+    ...(ctx.meterError && outcome !== "cap_stop" ? { meter_error: ctx.meterError } : {}),
   };
 }
-export function weeklyRow(dir: string, ctx: Parameters<typeof b1Row>[1] & { metered?: Map<string, Set<string>> }): WeeklyRow | null {
+export function weeklyRow(dir: string, ctx: Parameters<typeof b1Row>[1] & { metered?: Map<string, Set<string>>; meterError?: string | null }): WeeklyRow | null {
   if (readJson(join(dir, "config.json"))?.agent?.name === CODEX_AGENT.name) return codexWeeklyRow(dir, ctx);
   const row = b1Row(dir, { ...ctx, arms: WEEKLY_ARM_NAMES });
   if (!row) return null;
@@ -126,28 +130,32 @@ function reservedTrials(jobDir: string): Set<string> {
 }
 /** Every trial folder under the config's jobs, each job folder read once; one trial found in two folders is refused, so no
  *  session counts twice. Each row's part is L1's part id from the folder layout, else the config's label (pre-run change 4
- *  section 2), so a Harbor job suffix never hides an attempt 2; a job with neither is refused. */
+ *  section 2), so a Harbor job suffix never hides an attempt 2; a job with neither is refused. Each proxy request log is read
+ *  on its own: a torn one (a line that is not JSON) fails only the Sol sessions of its own part, or every Sol session when the
+ *  config names it apart from any job, and never stops the table, so Opus's rows stand. Those sessions owe no paid rerun, so
+ *  their part still ends and the item moves on; the look keeps their cells open and the reading makes Sol INCOMPLETE. */
 export function buildWeeklyTable(cfg: B1TableConfig & { requests?: string[] }): WeeklyRow[] {
   const sessions = sessionsByTrial(readSessionRows(cfg.sessions)), out: WeeklyRow[] = [], jobs = new Set<string>(), trials = new Map<string, string>();
-  const requests = new Set((cfg.requests ?? []).map((p) => realpathSync(p)));
-  const metered = meteredEfforts([...requests]), codexJob = (d: string) => readdirSync(d).some((t) => readJson(join(d, t, "config.json"))?.agent?.name === CODEX_AGENT.name);
-  for (const job of cfg.jobs) {
-    const real = realpathSync(job.dir), q = join(real, "../../out/proxy-requests.jsonl");
-    if (!layoutPart(real) || !existsSync(q) || requests.has(realpathSync(q)) || !codexJob(real)) continue;
-    requests.add(realpathSync(q));
-    for (const [t, e] of meteredEfforts([realpathSync(q)])) metered.set(t, new Set([...(metered.get(t) ?? []), ...e]));
+  const requests = new Set((cfg.requests ?? []).map((p) => realpathSync(p))), codexJob = (d: string) => readdirSync(d).some((t) => readJson(join(d, t, "config.json"))?.agent?.name === CODEX_AGENT.name);
+  const ownLog = (real: string) => { const q = join(real, "../../out/proxy-requests.jsonl"); return layoutPart(real) && existsSync(q) ? realpathSync(q) : null; };
+  for (const job of cfg.jobs) { const real = realpathSync(job.dir), q = ownLog(real); if (q && codexJob(real)) requests.add(q); }
+  const metered = new Map<string, Set<string>>(), torn = new Map<string, string>();
+  for (const q of requests) {
+    try { for (const [t, e] of meteredEfforts([q])) metered.set(t, new Set([...(metered.get(t) ?? []), ...e])); }
+    catch (e) { const m = (e as Error).message; if (!m.startsWith("E_B2_TABLE ")) throw e; torn.set(q, "the proxy's request log is torn (" + m.slice("E_B2_TABLE ".length) + ")"); }
   }
+  const owned = new Set(cfg.jobs.map((j) => ownLog(realpathSync(j.dir)))), loose = [...torn].find(([q]) => !owned.has(q))?.[1] ?? null;
   for (const job of cfg.jobs) {
     if (jobs.has(realpathSync(job.dir))) continue;
     const real = realpathSync(job.dir);
     jobs.add(real);
     const part = layoutPart(real) ?? job.part ?? null;
     if (!part) throw new Error("E_USAGE job " + job.dir + " names no L1 part: its path is not <part>/pulled/jobs/<job> and the config gives none");
-    const reserved = layoutPart(real) ? reservedTrials(real) : new Set<string>();
+    const reserved = layoutPart(real) ? reservedTrials(real) : new Set<string>(), q = ownLog(real), meterError = (q && torn.get(q)) || loose;
     for (const name of readdirSync(job.dir).sort()) {
       const d = join(job.dir, name);
       if (!statSync(d).isDirectory()) continue;
-      const row = weeklyRow(d, { part, sessions, home: cfg.home ?? "/root", metered });
+      const row = weeklyRow(d, { part, sessions, home: cfg.home ?? "/root", metered, meterError });
       if (!row) continue;
       if (trials.has(row.trial)) throw new Error("E_USAGE trial " + row.trial + " appears twice, in " + trials.get(row.trial) + " and " + d + "; a session is read once");
       trials.set(row.trial, d);
@@ -178,15 +186,18 @@ export function replacedTrials(rows: WeeklyRow[]): Set<string> {
  *  and its relaunch are one table, so one session pulled twice never owes two reruns, and a session the relaunch replaced owes
  *  none. */
 export function owed(runs: { part: string; dir: string }[]) {
-  const rows = uniqueTrials(runs.flatMap((r) => { const c = pulledInputs(r.dir, r.part); return c.jobs.length ? buildWeeklyTable(c) : []; }), "the attempt-2 planner's pulls of " + runs.map((r) => r.part).join(", ")), gone = replacedTrials(rows), owe = rows.filter((r) => needsRerun(r as unknown as B1Row) && !gone.has(r.trial));
+  const rows = uniqueTrials(runs.flatMap((r) => { const c = pulledInputs(r.dir, r.part); return c.jobs.length ? buildWeeklyTable(c) : []; }), "the attempt-2 planner's pulls of " + runs.map((r) => r.part).join(", ")), gone = replacedTrials(rows), owe = rows.filter((r) => needsRerun(r as unknown as B1Row) && !gone.has(r.trial) && !r.meter_error);
   const n = new Map<string, number>(), label = (r: WeeklyRow) => r.label ?? r.arm;
   for (const r of owe) n.set(r.task + "\t" + label(r), (n.get(r.task + "\t" + label(r)) ?? 0) + 1);
   return { owed: owe.map((r) => ({ task: r.task, arm: label(r), reason: r.reason })), rects: relaunchRects([...n].map(([k, replicates]) => ({ task: k.split("\t")[0]!, arm: k.split("\t")[1]!, replicates }))) };
 }
 setOwedReruns(owed);
 
-/** One model's rows; a row from before pre-run change 6 carries no wing and is Opus's. */
-export const ofModel = <T extends { wing?: ModelKey; model?: string }>(rows: T[], m: ModelKey): T[] => rows.filter((r) => (r.wing ?? (r.model === MODELS.sol.id ? "sol" : "opus")) === m);
+/** A row's model: its wing; a row with none is Sol's when it ran Sol's model, else Opus's (a row from before pre-run change 6).
+ *  Every gate and reading files a row by this one rule, so no row escapes its own model's checks. */
+export const wingOf = (r: { wing?: ModelKey; model?: string }): ModelKey => r.wing ?? (r.model === MODELS.sol.id ? "sol" : "opus");
+/** One model's rows. */
+export const ofModel = <T extends { wing?: ModelKey; model?: string }>(rows: T[], m: ModelKey): T[] => rows.filter((r) => wingOf(r) === m);
 
 // ---- The paired reading (pre-run change 1 section 5; change 2): a task's graded sessions in each gstack arm are numbered
 // from 1 in the order they opened, and candidate session k pairs with stable session k.
@@ -245,6 +256,7 @@ export function openCells(rows: WeeklyRow[], tasks: string[]): string[] {
   const gone = replacedTrials(rows);
   return tasks.flatMap((t) => WEEKLY_ARM_NAMES.flatMap((a) => {
     const mine = rows.filter((r) => r.task === t && r.arm === a && !gone.has(r.trial)), first = mine.filter((r) => !attempt2(r)), owe = first.filter((r) => needsRerun(r as unknown as B1Row)).length;
+    if (mine.some((r) => r.meter_error)) return [t + " " + a + ": the proxy's request log is torn, so its sessions' metered efforts are unknown"];
     const ran = mine.filter((r) => attempt2(r) && ((r.started ?? r.opened_at !== null) || r.outcome === "cap_stop")).length;
     if (first.length < WEEKLY_ARMS[a].sessions) return [t + " " + a + ": " + first.length + " of " + WEEKLY_ARMS[a].sessions + " sessions"];
     return ran < owe ? [t + " " + a + ": " + owe + " attempt 2 owed, " + ran + " ran"] : [];
@@ -280,6 +292,8 @@ export function reading(w: WeekInput) {
   const early = w.stoppedAt !== null, kept = w.run.slice(0, early ? S390.look.tasks : w.run.length).filter((t) => !w.dropped.includes(t)), why = [...w.incomplete], flags = [...w.flags];
   const rows = ofModel(w.rows, w.model ?? "opus").filter((r) => kept.includes(r.task));
   if (w.dropped.length > S390.maxDropped) why.push("the contamination check dropped " + w.dropped.length + " tasks, more than " + S390.maxDropped);
+  const torn = rows.filter((r) => r.meter_error).length;
+  if (torn) why.push("a proxy request log is torn, so " + torn + " session" + (torn === 1 ? "'s" : "s'") + " metered efforts can't be checked");
   const capStop = rows.some((r) => r.outcome === "cap_stop");
   if (capStop) why.push("a ledger item hit a cap stop");
   const share = kept.length / w.run.filter((t) => !w.dropped.includes(t)).length;

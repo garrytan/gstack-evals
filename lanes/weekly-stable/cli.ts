@@ -4,14 +4,14 @@
 // week's profile (plan.ts profileFor), with L1's exit codes; host-up, launch and relaunch pass the launch guard first.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { L1, l1Main, unsettledHostLoss, type PartPlan } from "../../quick/laneb/l1/l1.ts";
 import { readRows, type Row } from "../../quick/laneb/runner/ledger.ts";
 import { ARMS_DIR, armsCheck, contaminationSearch, tarShasOf, treesOf, writeManifests } from "./arms.ts";
 import { approve, baseOf, dirOf, guard, isoWeek, itemsOf, markDone, modelsOf, partItems, partNameOf, profileFor, projection, taskLists, weekBase, weekPlan, weekSeed, type WeekState } from "./plan.ts";
 import { armOfLabel, CHANGE2, CHANGE6, GSTACK_ARMS, isItem, isModelKey, isPilot, labelOf, MODELS, modelOfItem, PILOTS, RECORD, REPO, S390, SOL_ENABLED, WEEK_ITEM, WEEKLY, WEEKLY_ARM_NAMES, type GstackArm, type ModelKey, type WeeklyArm } from "./pins.ts";
-import { buildWeeklyTable, look, ofModel, pilotCheck, reading, resultsMarkdown, smokeCheck, uniqueTrials, weekRecord, type ModelReading, type Verdict, type WeeklyRow } from "./read.ts";
+import { buildWeeklyTable, look, ofModel, pilotCheck, reading, resultsMarkdown, smokeCheck, uniqueTrials, weekRecord, wingOf, type ModelReading, type Verdict, type WeeklyRow } from "./read.ts";
 import { byWeekDesc, decide, resolveWeek, standingHold, type Decision, type Held } from "./resolve.ts";
 
 const usage = (m: string): never => { throw new Error("E_USAGE " + m); };
@@ -21,7 +21,12 @@ const LAUNCHER = ["prepare", "host-up", "launch", "attach", "relaunch", "rerun",
 export const PAID = ["prepare", "host-up", "launch", "relaunch", "rerun"];
 const LOOK_ROWS = "look-rows.jsonl";
 const readJson = (p: string) => JSON.parse(readFileSync(p, "utf8"));
-const writeJson = (p: string, v: unknown) => writeFileSync(p, JSON.stringify(v, null, 2) + "\n");
+/** Writes a temp file beside p, flushes it to disk, then renames it over p, so a crash leaves p whole: the old or the new. */
+export function writeJson(p: string, v: unknown) {
+  const tmp = p + "." + process.pid + ".tmp", fd = openSync(tmp, "w");
+  try { writeFileSync(fd, JSON.stringify(v, null, 2) + "\n"); fsyncSync(fd); } finally { closeSync(fd); }
+  renameSync(tmp, p);
+}
 export type GhRun = (args: string[]) => { status: number | null; stdout: string; stderr: string };
 const gh: GhRun = (args) => spawnSync("gh", args, { encoding: "utf8", maxBuffer: 64 << 20 });
 
@@ -38,6 +43,8 @@ export type WeekFile = WeekState & ModelState & {
   week_of?: string | null; start: string; decision: Decision; held: Held | null;
   /** Arm labels whose own ./setup failed: candidate or stable for Opus, cx-candidate or cx-stable for Sol. */
   setup_failed: string[]; contamination: Record<string, string[]> | null;
+  /** The arm labels whose built trees the contamination search read; a week.json from before this field searched Opus's. */
+  contamination_searched?: string[];
   sol?: ModelState;
 };
 export const stateOf = (w: WeekFile, m: ModelKey): ModelState => (m === "opus" ? w : (w.sol ??= { smoke: null, arms: null, look: null }));
@@ -60,6 +67,18 @@ const shasOf = (w: WeekFile): Record<GstackArm, string> => ({ candidate: w.candi
 const partDirs = (m: ModelKey) => [1, 2, 3].map((k) => MODELS[m].dir + k);
 const VERDICTS = ["HOLD", "GAIN", "NO_CHANGE", "INCOMPLETE"];
 
+/** The arm labels the contamination search has read for this week. */
+export const searchedLabels = (w: WeekFile): string[] => w.contamination_searched ?? (w.contamination === null ? [] : GSTACK_ARMS.map((a) => labelOf("opus", a)));
+/** Why the contamination search does not cover the week: it never ran, or it never read one of these models' gstack trees
+ *  whose ./setup did not fail (built after the search, or searched for one model only). The dropped list is the whole week's,
+ *  so every gate asks this for every model the week runs. */
+export function contaminationGate(w: WeekFile, models: readonly ModelKey[]): string[] {
+  if (w.contamination === null) return ["the contamination search has not run; run weekly contamination"];
+  return models.flatMap((model) => {
+    const missing = GSTACK_ARMS.map((a) => labelOf(model, a)).filter((l) => !w.setup_failed.includes(l) && !searchedLabels(w).includes(l));
+    return missing.length ? ["the contamination search never read " + missing.join(" and ") + "; run weekly contamination" + (model === "sol" ? " --model sol" : "")] : [];
+  });
+}
 /** What a paid command on a week's part work dir (p1 to p3 for Opus, s1 to s3 for Sol) needs first (pre-run change 4
  *  sections 4 and 8, per model since pre-run change 6): no STOP recorded for its model; its model's arms check and the
  *  contamination search; and its model's smoke with no rig failure, except for part 1's prepare and host-up and its smoke
@@ -69,7 +88,8 @@ export function paidGate(w: WeekFile, cmd: string, workPart: string, part?: stri
   if (st.look?.stop) return [(model === "sol" ? "Sol's " : "the ") + "look stopped for " + st.look.stop + " at " + st.look.at + "; after a STOP only attach, recover and host-down run"];
   const why: string[] = [];
   if (!st.arms?.pass) why.push("the arms check has not passed for this week; run weekly arms check" + flag);
-  if (w.contamination === null) why.push("the contamination search has not run; run weekly contamination");
+  why.push(...contaminationGate(w, [...new Set([...modelsOf(w), model])]));
+  if (w.dropped.length > S390.maxDropped) why.push("the contamination search dropped " + w.dropped.length + " tasks, more than " + S390.maxDropped + ", so the week is INCOMPLETE and runs nothing paid");
   const counted = workPart !== MODELS[model].dir + "1" || ((cmd === "launch" || cmd === "relaunch" || cmd === "rerun") && !(part ?? "").startsWith(partNameOf(model, "smoke")));
   if (counted && (!st.smoke || st.smoke.rig.length)) why.push(st.smoke ? "the smoke failed for a rig reason, so no counted part runs" : "the smoke has not been read; run weekly smoke" + flag + " first");
   return why;
@@ -89,12 +109,14 @@ export function reportRows(w: WeekFile, rows: WeeklyRow[], stopped: "HOLD" | "GA
   const run = taskLists().run, kept = run.slice(0, stopped ? S390.look.tasks : run.length).filter((t) => !w.dropped.includes(t));
   return { kept, rows: ofModel(rows, model).filter((r) => kept.includes(r.task)) };
 }
-/** A table is this week's: the contamination search ran, and every graded session ran its own model's arm tar from this week's
- *  arms check (a row of a model whose arms check never passed is refused). */
+/** A table is this week's: the contamination search read the trees of every model in the week or the table, and every graded session ran its own
+ *  model's arm tar from this week's arms check (a row of a model whose arms check never passed is refused). Rows are filed
+ *  by model with wingOf, the rule every reading uses. */
 export function tableGate(w: WeekFile, rows: WeeklyRow[]): string[] {
   const why: string[] = [];
-  if (w.contamination === null) why.push("the contamination search has not run for this week");
-  for (const m of [...new Set(rows.map((r) => r.wing ?? "opus"))]) {
+  const models = [...new Set(rows.map(wingOf))];
+  why.push(...(w.contamination === null ? ["the contamination search has not run for this week"] : contaminationGate(w, [...new Set([...modelsOf(w), ...models])])));
+  for (const m of models) {
     const st = stateOf(w, m), mine = ofModel(rows, m), name = m === "sol" ? "Sol's " : "";
     if (!st.arms?.pass) { why.push(m === "opus" ? "the arms check has not passed for this week" : "the table holds Sol sessions but Sol's arms check has not passed for this week"); continue; }
     const off = mine.filter((r) => r.outcome === "graded" && r.tar_sha256 !== st.arms!.tars[r.arm]);
@@ -315,21 +337,36 @@ async function run(argv: string[]): Promise<number> {
     return usage(USAGE);
   }
   if (cmd === "contamination") {
-    const work = resolve(rest[0] ?? usage(USAGE)), w = readWeek(work), l = taskLists(), ids = [...l.run, ...l.pilot], hits: Record<string, string[]> = { ...(w.contamination ?? {}) };
-    const models = [...new Set([...modelsOf(w), ...(opt("model") ? [modelOpt(opt("model"))] : [])])];
+    const work = resolve(rest[0] ?? usage(USAGE)), w = readWeek(work), l = taskLists(), ids = [...l.run, ...l.pilot], named = opt("model") ? modelOpt(opt("model")) : null;
+    const models = named ? [named] : modelsOf(w), own = models.every((m) => modelsOf(w).includes(m)), labels = models.flatMap((m) => treesOf(ARMS_DIR(), m).map((t) => t.label));
+    const found: Record<string, string[]> = {}, searched: string[] = [];
     for (const m of models) for (const t of treesOf(ARMS_DIR(), m)) {
       if (w.setup_failed.includes(t.label)) { console.log("contamination: " + t.label + " skipped, its ./setup failed, so its model is INCOMPLETE"); continue; }
       if (!existsSync(t.dir)) { console.error("E_WEEKLY_BUILD " + t.label + ": no built tree at " + t.dir + " to search; build the week's arms first"); return 1; }
       const r = contaminationSearch(t.dir, ids);
       if (r.error) { console.error("E_WEEKLY_BUILD " + t.label + ": the contamination search failed: " + r.error); return 1; }
-      for (const [id, files] of Object.entries(r.hits)) hits[id] = [...new Set([...(hits[id] ?? []), ...files.map((f) => t.label + ":" + f)])];
+      for (const [id, files] of Object.entries(r.hits)) found[id] = [...new Set([...(found[id] ?? []), ...files.map((f) => t.label + ":" + f)])];
+      searched.push(t.label);
     }
-    const dropped = l.run.filter((t) => hits[t]), planned = (["opus", "sol"] as ModelKey[]).flatMap(partDirs).filter((d) => existsSync(join(work, d, "plan.json")));
-    if (planned.length && dropped.join(",") !== w.dropped.join(",")) { console.error("E_WEEKLY_BUILD the contamination search would change the dropped tasks after " + planned.join(", ") + " planned its parts; the week keeps its dropped list"); return 1; }
-    withWeek(work, (fresh) => { fresh.contamination = hits; fresh.dropped = dropped; });
-    w.dropped = dropped;
-    const pilotHits = l.pilot.filter((t) => hits[t]);
-    console.log("contamination: " + Object.keys(hits).length + " of " + ids.length + " ids named in a built tree; " + w.dropped.length + " of the 130 dropped" + (pilotHits.length ? "; smoke tasks named: " + pilotHits.length : ""));
+    if (!own) {
+      console.log("contamination " + named + ": " + Object.keys(found).length + " of " + ids.length + " ids named in its built trees; " + l.run.filter((t) => found[t]).length + " of the 130 would drop; this week runs " + modelsOf(w).join(" and ") + ", so week.json keeps its own search");
+      return 0;
+    }
+    let planned: string[] = [];
+    const done = withWeek(work, (fresh) => {
+      planned = (["opus", "sol"] as ModelKey[]).flatMap(partDirs).filter((d) => existsSync(join(work, d, "plan.json")));
+      const hits: Record<string, string[]> = {};
+      for (const [id, files] of Object.entries(fresh.contamination ?? {})) { const kept = files.filter((f) => !labels.includes(f.slice(0, f.indexOf(":")))); if (kept.length) hits[id] = kept; }
+      for (const [id, files] of Object.entries(found)) hits[id] = [...new Set([...(hits[id] ?? []), ...files])];
+      const dropped = l.run.filter((t) => hits[t]);
+      if (planned.length && dropped.join(",") !== fresh.dropped.join(",")) return null;
+      fresh.contamination_searched = [...searchedLabels(fresh).filter((x) => !labels.includes(x)), ...searched];
+      fresh.contamination = hits; fresh.dropped = dropped;
+      return { hits, dropped };
+    });
+    if (!done) { console.error("E_WEEKLY_BUILD the contamination search would change the dropped tasks after " + planned.join(", ") + " planned its parts; the week keeps its dropped list"); return 1; }
+    const pilotHits = l.pilot.filter((t) => done.hits[t]);
+    console.log("contamination: " + Object.keys(done.hits).length + " of " + ids.length + " ids named in a built tree; " + done.dropped.length + " of the 130 dropped" + (pilotHits.length ? "; smoke tasks named: " + pilotHits.length : ""));
     return 0;
   }
   if (cmd === "plan") {
@@ -410,13 +447,15 @@ async function run(argv: string[]): Promise<number> {
     } else {
       const stops = opts("stopped").map((x) => { const [m, v] = x.includes("=") ? x.split("=") : ["opus", x]; if (!isModelKey(m!) || (v !== "HOLD" && v !== "GAIN")) usage("--stopped is HOLD, GAIN, sol=HOLD or sol=GAIN"); return [m, v] as [ModelKey, "HOLD" | "GAIN"]; });
       const stoppedOf = (m: ModelKey) => stops.find((x) => x[0] === m)?.[1];
-      const table = rest[0] ?? usage(USAGE), all = rowsOf(table), l = taskLists();
+      const table = rest[0] ?? usage(USAGE), l = taskLists();
+      let live: WeeklyRow[] | undefined;
+      const liveRows = () => (live ??= rowsOf(table));
       const per = models.map((m) => {
         const stopped = stoppedOf(m), st = stateOf(w, m), frozen = stopped !== undefined && st.look?.stop === stopped && !!st.look.rows_sha256;
-        const noArms = models.length > 1 && !failedOf(m).length && !st.arms?.pass, rows = noArms ? [] : frozen ? frozenLookRows(work, w, m) : ofModel(all, m);
-        const gate = failedOf(m).length || noArms ? [] : reportGate(w, rows, stopped, m);
+        const noArms = models.length > 1 && !failedOf(m).length && !st.arms?.pass, unread = !!failedOf(m).length || noArms, rows = unread ? [] : frozen ? frozenLookRows(work, w, m) : ofModel(liveRows(), m);
+        const gate = unread ? [] : reportGate(w, rows, stopped, m);
         if (gate.length) usage("refused: " + (models.length > 1 ? m + ": " : "") + gate.join("; "));
-        return { m, stopped, frozen, rows, noArms, counted: reportRows(w, rows, stopped, m), parts: stopped ? { caps: [], missing: [], unsettled: [] } : partProblems(work, m) };
+        return { m, stopped, frozen, rows, noArms, counted: reportRows(w, rows, stopped, m), parts: stopped || unread ? { caps: [], missing: [], unsettled: [] } : partProblems(work, m) };
       });
       writeFileSync(join(out, "results.md"), resultsMarkdown(per.flatMap((x) => x.counted.rows), Object.fromEntries(per.map((x) => [x.m, x.counted.kept])), "gstack weekly benchmark " + isoWeek(w.week_of ?? w.date).label, models));
       const check = resultsCheck(work, out, models), shared = [...opts("incomplete"), ...(check === "pass" ? [] : ["gstack's results check: " + check])];
@@ -425,7 +464,7 @@ async function run(argv: string[]): Promise<number> {
         if (failedOf(x.m).length) return { model: x.m, r: null, verdict: "INCOMPLETE", reason: setupWhy(x.m) };
         if (x.noArms) return { model: x.m, r: null, verdict: "INCOMPLETE", reason: "the arms check never passed for " + MODELS[x.m].id + ", so none of its sessions count" };
         const incomplete = [...(st.look ? [] : ["the interim look was never recorded, so the week has no verdict"]), ...shared, ...capStopReason(x.parts.caps), ...missingReason(x.parts.missing), ...unsettledReason(x.parts.unsettled), ...(st.smoke?.rig.length ? ["the weekly smoke failed for a rig reason in " + st.smoke.rig.length + " of its checks"] : [])];
-        return { model: x.m, r: reading({ rows: x.rows, run: l.run, dropped: w.dropped, seed: w.seed, model: x.m, incomplete, flags: [...(st.smoke?.flag ? [st.smoke.flag] : []), ...(x.m === "opus" ? opts("flag") : [])], stoppedAt: x.stopped ?? null }) };
+        return { model: x.m, r: reading({ rows: x.rows, run: l.run, dropped: w.dropped, seed: w.seed, model: x.m, incomplete, flags: [...(st.smoke?.flag ? [st.smoke.flag] : []), ...opts("flag")], stoppedAt: x.stopped ?? null }) };
       });
       rec = weekRecord(readings, recordInput(w, check).input);
       const p = (x: number) => (100 * x).toFixed(1);
