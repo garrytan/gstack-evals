@@ -49,14 +49,56 @@ export function compare(sessions: ArmSession[], seed: number): Comparison {
   return { n_tasks: paired.pairs.length, dropped: paired.dropped.map((x) => x.task), mean_best: d.mean_a, mean_candidate: d.mean_b, delta: d.delta, ci95: d.ci95, sd_diff: sd };
 }
 
+/**
+ * Candidate against best pooled across models, matched within each model first: a model's task counts only when both
+ * arms have a valid trial on it on that model, and a task's value in each arm is the mean over those matched models'
+ * own task means. A model with a missing cell therefore never stands in for the other arm, and every unmatched model
+ * and task is listed in dropped as "<model> <task>".
+ */
+export function compareJoint(sessions: ArmSession[], seed: number): Comparison {
+  const cell = new Map<string, { best: number[]; candidate: number[] }>();
+  for (const s of sessions) {
+    if ((s.arm !== "best" && s.arm !== "candidate") || s.value === null) continue;
+    const k = s.model + "\u0000" + s.task;
+    const c = cell.get(k) ?? { best: [], candidate: [] };
+    c[s.arm].push(s.value);
+    cell.set(k, c);
+  }
+  const tasks = [...new Set(sessions.map((s) => s.task))].sort();
+  const models = [...new Set(sessions.map((s) => s.model))].sort();
+  const best: TrialValue[] = [];
+  const candidate: TrialValue[] = [];
+  const dropped: string[] = [];
+  for (const task of tasks) {
+    const matched: { best: number[]; candidate: number[] }[] = [];
+    for (const m of models) {
+      const c = cell.get(m + "\u0000" + task);
+      if (c?.best.length && c.candidate.length) matched.push(c);
+      else dropped.push(m + " " + task);
+    }
+    if (!matched.length) continue;
+    best.push({ task, trial: 1, value: mean(matched.map((c) => mean(c.best)!))! });
+    candidate.push({ task, trial: 1, value: mean(matched.map((c) => mean(c.candidate)!))! });
+  }
+  const paired = pairTaskMeans(best, candidate, { min_trials: 1, on_missing: "drop_task" });
+  const d = clusteredPairedDelta(paired.pairs, { seed, draws: DRAWS });
+  const diffs = paired.pairs.map((p) => p.b - p.a);
+  const sd = diffs.length > 1 ? Math.sqrt(diffs.reduce((acc, x) => acc + (x - d.delta) ** 2, 0) / (diffs.length - 1)) : null;
+  return { n_tasks: paired.pairs.length, dropped, mean_best: d.mean_a, mean_candidate: d.mean_b, delta: d.delta, ci95: d.ci95, sd_diff: sd };
+}
+
 /** The A/A noise floor try 0 measured: the farthest end of its 95% interval from zero. */
 export const noiseOf = (c: Comparison): number => (c.ci95 ? Math.max(Math.abs(c.ci95[0]), Math.abs(c.ci95[1])) : Math.abs(c.delta));
 
-/** One comparison under a try's numeric stop rule. Low exposure is its own outcome, never a revert (F13). */
+/**
+ * One comparison under a try's numeric stop rule. Low exposure is its own outcome, never a revert (F13). A comparison that
+ * dropped any task (or, pooled, any model's task) never keeps: the missing pairs could be the ones the candidate lost, so
+ * the try is inconclusive unless it is a revert on what was paired.
+ */
 export function outcomeOf(rule: StopRule, c: Comparison, noise: number, candidateExposure: number | null, minRate: number): Outcome {
   if (candidateExposure === null || candidateExposure < minRate) return "not_exposed";
   const keep = rule.kind === "ci_low_above_zero" ? c.ci95 !== null && c.ci95[0] > 0 : c.delta > (rule.kind === "delta_above_noise" ? noise : Math.max(rule.threshold, noise));
-  if (keep) return "keep";
+  if (keep) return c.dropped.length ? "inconclusive" : "keep";
   return (c.ci95 ? c.ci95[1] < 0 : c.delta < 0) ? "revert" : "inconclusive";
 }
 

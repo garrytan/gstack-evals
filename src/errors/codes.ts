@@ -4880,6 +4880,15 @@ export const CODES = {
     resumable: false,
     owner: "U20",
   },
+  E_LOOP_LOCKED: {
+    exit: 2,
+    meaning: "Another gstack-evals compare command holds the loop's lock file (<loop>/lock), so this one wrote nothing. Every command that writes a loop's attempt log (open, try, graduate, close) holds the lock from reading the loop's state to its last row, a paid try included, so two commands never append rows with the same seq or pick the same try number.",
+    fix: "Wait for the other command to finish, then rerun. The message names the holder's pid, host and start time; when it says that process is no longer running, check that no compare runs on the loop and remove the lock file.",
+    side_effects: NO_SPEND,
+    retry_safe: true,
+    resumable: false,
+    owner: "U20",
+  },
   E_ARCHIVE_PUT: {
     exit: 2,
     meaning: "A try's raw outputs could not all be archived: a file the runner named is missing, or an archive object already holds other bytes under its digest. The try ends incomplete rather than with outputs it cannot re-score.",

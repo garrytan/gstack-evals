@@ -1,18 +1,20 @@
 // Keyless tests for the workbench's arm runners, arm cache, grader and exposure detector, and review-units' --lease
 // handoff that lets a compare try's admitted lease pay for the review-units run.
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { REPO_ROOT } from "../../src/cli.ts";
 import { openLease, recordApproval, settleLease } from "../../src/runner/ledger/ledger.ts";
 import { LocalLedger } from "../../src/runner/ledger/local.ts";
 import type { SpendLease } from "../../src/runner/spend.ts";
-import { main as reviewUnits } from "../../src/trial/review/cli.ts";
-import { armKey, exposed, grade, l1Runner, readCachedArm, reviewFailure, reviewUnitsRunner, writeCachedArm, type ArmRequest, type ArmSession, type Exec } from "../../src/workbench/arms.ts";
+import { main as reviewUnits, reviewUnitsExit, stoppableRig } from "../../src/trial/review/cli.ts";
+import { armKey, DEADLINE_EXIT, execLogged, exposed, grade, l1Runner, readCachedArm, reviewFailure, reviewUnitsRunner, RunnerCapStop, tableTemplateProblem, writeCachedArm, type ArmRequest, type ArmSession, type Exec } from "../../src/workbench/arms.ts";
+import { PROCEDURAL_CUSTODY, SUITES_DIR, suiteStub } from "../../lanes/review-noloss/suite.ts";
 import type { LoopConfig } from "../../src/workbench/loop.ts";
 import { collect } from "../cli/helpers.ts";
-import { loopConfig } from "./helpers.ts";
+import { hex, loopConfig } from "./helpers.ts";
 
 const dirs: string[] = [];
 afterAll(() => dirs.forEach((d) => rmSync(d, { recursive: true, force: true })));
@@ -23,6 +25,23 @@ const scratch = (root = tmpdir()) => {
 };
 const SHA = (n: number) => n.toString(16).padStart(40, "0");
 const lease: SpendLease = { lease_id: "loop-review-r1.0002.abcdef", item: "loop-review-r1", run_id: "review-r1", reserved_micros: 24_000_000, expires_at: "2026-11-30T00:00:00Z", route: { kind: "proxy" } };
+
+/** A checkout with an L1 table template whose paths sit under each step's run dir. */
+function l1Root(template: object = { jobs: [{ dir: "{run}/pulled/jobs", instrument: "pilot" }], sessions: ["{run}/pulled/out/proxy-sessions.jsonl"], prefixes: { before: "b", after: "a" } }): string {
+  const root = scratch();
+  mkdirSync(join(root, "l1"), { recursive: true });
+  writeFileSync(join(root, "l1", "table.json"), JSON.stringify(template));
+  return root;
+}
+
+const SCORER: LoopConfig["grader"] = { kind: "command", id: "scorer", argv: ["bun", "score.ts"], sha256: "0".repeat(64) };
+const REAL_UNITS = ["garrytan/gstack#3593@89156431975e", "garrytan/gstack#3596@0be7c3d44339"];
+
+/** A review-units loop on the shipped gsta167-14pr suite, its dev slice written as full unit ids, with a command grader. */
+function realSuiteConfig({ runner, ...over }: Partial<LoopConfig> = {}): LoopConfig {
+  const base = loopConfig({ grader: SCORER, dev_slice: { tasks: REAL_UNITS, task_digests: [hex(100), hex(101)] }, ...over });
+  return { ...base, runner: { ...base.runner, suite: "gsta167-14pr", units: REAL_UNITS, ...(runner ?? {}) } as LoopConfig["runner"] };
+}
 
 function request(dir: string, c: LoopConfig): ArmRequest {
   return { dir, arms: [{ role: "candidate", sha: SHA(0xa) }, { role: "best", sha: SHA(1) }, { role: "none", sha: null }], models: c.models, tasks: ["t1", "t2"], trials: 2, lease, allowance_usd: 2, record: "/r", ledger: "/l.sqlite" };
@@ -127,7 +146,7 @@ describe("the review-units runner", () => {
   });
 
   test("the runner's preflight refuses a checkout off evals_sha or with tracked changes", () => {
-    const c = loopConfig();
+    const c = realSuiteConfig();
     const at = (head: string | null, dirty: boolean) => reviewUnitsRunner(c as never, { root: "/repo", checkout: () => ({ head, dirty }) }).preflight!();
     expect(at(c.runner.evals_sha, false)).toBeNull();
     expect(at(SHA(9), false)).toMatch(/not the loop's evals_sha/);
@@ -150,7 +169,8 @@ describe("the review-units runner", () => {
 describe("the L1 runner", () => {
   test("it prepares, launches and tables in order on its own L1 ledger, whose approval row is the lease", async () => {
     const base = loopConfig();
-    const c = { ...base, runner: { kind: "l1", task_set: "swerebench-r3a4", timeout_s: 3600, evals_sha: SHA(2), prepare_argv: ["bun", "prepare.ts"], table_config: "/t.json", arm_map: { candidate: "after-t", best: "before-t", none: "none" } } } as LoopConfig;
+    const root = l1Root();
+    const c = { ...base, runner: { kind: "l1", task_set: "swerebench-r3a4", timeout_s: 3600, evals_sha: SHA(2), prepare_argv: ["bun", "prepare.ts"], table_config: "l1/table.json", arm_map: { candidate: "after-t", best: "before-t", none: "none" }, vm_usd_per_hour: 0.5, vm_reserve_hours: 2 } } as LoopConfig;
     const dir = scratch();
     const seen: { argv: string[]; env: Record<string, string | undefined> }[] = [];
     const exec: Exec = async (argv, o) => {
@@ -158,9 +178,9 @@ describe("the L1 runner", () => {
       if (argv.some((a) => a.endsWith("table.ts"))) writeFileSync(argv.at(-1)!, ["after-t", "before-t", "none"].map((arm, i) => JSON.stringify({ model: "claude-opus-5-5", arm, task: "t1", outcome: i === 2 ? "contaminated" : "graded", pass: i === 0, load_investigate: i < 2, complete: i === 0 })).join("\n") + "\n");
       return 0;
     };
-    const r = l1Runner(c as never, { root: "/repo", exec, env: { UBI_OWNER: "GEVA-613" } });
+    const r = l1Runner(c as never, { root, exec, env: { UBI_OWNER: "GEVA-613" } });
     const sessions = await r.run(request(dir, c));
-    expect(seen.map((s) => s.argv[1])).toEqual(["prepare.ts", "/repo/quick/laneb/runner/launch.sh", "/repo/quick/laneb/l1/table.ts"]);
+    expect(seen.map((s) => s.argv[1])).toEqual(["prepare.ts", join(root, "quick/laneb/runner/launch.sh"), join(root, "quick/laneb/l1/table.ts")]);
     expect(seen[1]!.argv.slice(2)).toEqual([join(dir, "run"), "review-r1-", "24"]);
     expect(seen[0]!.env).toMatchObject({ LEDGER: join(dir, "l1-ledger.jsonl"), ITEM: "loop-review-r1", UBI_OWNER: "GEVA-613" });
     expect(JSON.parse(readFileSync(seen[0]!.env.WORKBENCH_REQUEST!, "utf8")).arms).toEqual([{ role: "candidate", arm: "after-t", ref: "garrytan/gstack@" + SHA(0xa) }, { role: "best", arm: "before-t", ref: "garrytan/gstack@" + SHA(1) }, { role: "none", arm: "none", ref: null }]);
@@ -170,8 +190,8 @@ describe("the L1 runner", () => {
   });
 
   test("a failed L1 step stops the run and names its log", async () => {
-    const c = { ...loopConfig(), runner: { kind: "l1", task_set: "x", timeout_s: 3600, evals_sha: SHA(2), prepare_argv: ["false"], table_config: "/t.json", arm_map: { candidate: "a", best: "b", none: "none" } } } as LoopConfig;
-    await expect(l1Runner(c as never, { root: "/repo", exec: async () => 3 }).run(request(scratch(), c))).rejects.toThrow(/L1 step 1 .* exited 3/);
+    const c = { ...loopConfig(), runner: { kind: "l1", task_set: "x", timeout_s: 3600, evals_sha: SHA(2), prepare_argv: ["false"], table_config: "l1/table.json", arm_map: { candidate: "a", best: "b", none: "none" }, vm_usd_per_hour: 0.5, vm_reserve_hours: 2 } } as LoopConfig;
+    await expect(l1Runner(c as never, { root: l1Root(), exec: async () => 3 }).run(request(scratch(), c))).rejects.toThrow(/L1 step 1 .* exited 3/);
   });
 });
 
@@ -254,3 +274,198 @@ describe("review-units --lease", () => {
     local.close();
   });
 });
+
+describe("hardening before try 0 (GST-4282)", () => {
+  const good = () => ({ head: SHA(2), dirty: false });
+
+  test("a native grader on review units is refused at preflight, and a native grader never scores an unfailed session it has no outcome for", async () => {
+    const c = realSuiteConfig({ grader: { kind: "native", id: "review-units-check" } });
+    expect(reviewUnitsRunner(c as never, { root: "/repo", checkout: good }).preflight!()).toMatch(/grader review-units-check is native, but a review unit's session carries no native score/);
+    const s = (failure: ArmSession["failure"], value: number | null): ArmSession => ({ model: "m", arm: "candidate", task: "t1", trial: 1, value, failure, opened: true, procedure: null, transcript: null, files: [] });
+    await expect(grade({ kind: "native", id: "n" }, [s(null, 1), s(null, null)], scratch(), { root: "/repo" })).rejects.toThrow(/native grader n has no outcome for 1 session/);
+    expect((await grade({ kind: "native", id: "n" }, [s(null, 1), s("timeout", null)], scratch(), { root: "/repo" })).map((x) => x.value)).toEqual([1, null]);
+  });
+
+  test("short unit refs in the dev slice are refused at preflight with each full id, before any lease", () => {
+    const at = (tasks: string[]) => reviewUnitsRunner(realSuiteConfig({ dev_slice: { tasks, task_digests: tasks.map((_, i) => hex(100 + i)) } }) as never, { root: "/repo", checkout: good }).preflight!();
+    expect(at(REAL_UNITS)).toBeNull();
+    expect(at(["3593", REAL_UNITS[1]!])).toBe("dev_slice names 1 unit(s) by something other than their full unit id, and review-units reports sessions by full id, so the grid check would fail after spending: \"3593\" is garrytan/gstack#3593@89156431975e; write each dev task as its full id");
+    expect(at([REAL_UNITS[0]!, "99999"])).toMatch(/"99999": "99999" names no unit of suite gsta167-14pr/);
+  });
+
+  test("a sealed stub keys by its sealed copy under sealed_root, never by an error message; without a loadable copy preflight refuses", () => {
+    const stubbed = realSuiteConfig({ runner: { suite: "planrev-ceo-r1a" } as never });
+    const bare = reviewUnitsRunner(stubbed as never, { root: "/repo", checkout: good });
+    expect(bare.preflight!()).toMatch(/^suite planrev-ceo-r1a does not load.*pass --sealed-root/);
+    expect(() => armKey(bare, stubbed.models[0]!, { role: "none", sha: null }, "slice", 1)).toThrow(/sealed stub that does not load; set runner.sealed_root/);
+    const root = scratch();
+    const full = JSON.parse(readFileSync(join(SUITES_DIR, "gsta167-14pr.json"), "utf8"));
+    const text = JSON.stringify({ ...full, id: "wb-sealed-test", sealed: true }, null, 2) + "\n";
+    mkdirSync(join(root, "suites"));
+    writeFileSync(join(root, "suites", "wb-sealed-test.json"), text);
+    for (const dir of full.catalogs as string[]) cpSync(join(REPO_ROOT, dir), join(root, dir), { recursive: true });
+    const stub = join(scratch(), "wb-sealed-test.json");
+    writeFileSync(stub, JSON.stringify(suiteStub({ ...full, id: "wb-sealed-test", sealed: true }, text, root, PROCEDURAL_CUSTODY + " (test fixture)")));
+    const c = realSuiteConfig({ runner: { suite: stub, sealed_root: root } as never });
+    const r = reviewUnitsRunner(c as never, { root: "/repo", checkout: good });
+    expect(r.preflight!()).toBeNull();
+    expect(r.pins(c.models[0]!).fixture_tree).toMatchObject({ suite_sha256: createHash("sha256").update(text).digest("hex") });
+    const argv = r.plan(request("/try", c))[0]!;
+    expect(argv.slice(argv.indexOf("--sealed-root"), argv.indexOf("--sealed-root") + 2)).toEqual(["--sealed-root", root]);
+    expect(reviewUnitsRunner(realSuiteConfig({ runner: { suite: stub, sealed_root: scratch() } as never }) as never, { root: "/repo", checkout: good }).preflight!()).toMatch(/^suite .* does not load/);
+  });
+
+  test("a command grader's partial or malformed output is refused, and an explicit null is an allowed no outcome", async () => {
+    const sessions: ArmSession[] = ["candidate", "best"].map((arm) => ({ model: "m", arm: arm as ArmSession["arm"], task: "t1", trial: 1, value: null, failure: null, opened: true, procedure: null, transcript: null, files: [] }));
+    const row = (arm: string, value: unknown, task = "t1") => JSON.stringify({ model: "m", arm, task, trial: 1, value });
+    const run = (lines: string[]) => grade(SCORER, sessions, scratch(), { root: "/repo", exec: async (argv) => (writeFileSync(argv.at(-1)!, lines.join("\n") + "\n"), 0) });
+    expect((await run([row("candidate", 0.5), row("best", null)])).map((s) => s.value)).toEqual([0.5, null]);
+    await expect(run([row("candidate", 0.5)])).rejects.toThrow(/partial or malformed .*1 scoreable session\(s\) have no row, such as m best t1 1/);
+    await expect(run([row("candidate", 0.5), row("best", 1), row("best", 0)])).rejects.toThrow(/line 3 scores m best t1 1 a second time/);
+    await expect(run([row("candidate", 0.5), row("best", 1), row("best", 1, "t9")])).rejects.toThrow(/line 3 scores a session it was not given/);
+    await expect(run([row("candidate", "0.5"), row("best", 1)])).rejects.toThrow(/line 1 is not \{model, arm, task, trial, value\}/);
+    await expect(run(["{not json", row("best", 1)])).rejects.toThrow(/line 1 is not JSON/);
+  });
+
+  test("review-units exits 10 for a cap stop on a --lease run, and the runner raises it as a cap stop", async () => {
+    expect(reviewUnitsExit({ stops: [], stopped: false }, true)).toBe(0);
+    expect(reviewUnitsExit({ stops: [{}], stopped: true }, true)).toBe(10);
+    expect(reviewUnitsExit({ stops: [{}], stopped: false }, true)).toBe(2);
+    expect(reviewUnitsExit({ stops: [{}], stopped: true }, false)).toBe(2);
+    const c = loopConfig();
+    const capped = reviewUnitsRunner(c as never, { root: "/repo", exec: async () => 10 }).run(request(scratch(), c));
+    await expect(capped).rejects.toBeInstanceOf(RunnerCapStop);
+    await expect(reviewUnitsRunner(c as never, { root: "/repo", exec: async () => 2 }).run(request(scratch(), c))).rejects.not.toBeInstanceOf(RunnerCapStop);
+  });
+
+  test("L1 always meters the VM at the loop's rate, holds its blocks in each run's lease, and a launch cap stop is raised as one", async () => {
+    const runner = { kind: "l1", task_set: "x", timeout_s: 3600, evals_sha: SHA(2), prepare_argv: ["bun", "prepare.ts"], table_config: "l1/table.json", arm_map: { candidate: "a", best: "b", none: "none" }, vm_usd_per_hour: 0.5, vm_reserve_hours: 2 };
+    const c = { ...loopConfig(), runner, try_hours: 6 } as LoopConfig;
+    const root = l1Root();
+    const envs: Record<string, string | undefined>[] = [];
+    const r = l1Runner(c as never, { root, exec: async (argv, o) => (envs.push(o.env), argv.some((a) => a.endsWith("launch.sh")) ? 9 : 0), env: { VM_USD_PER_HOUR: "", VM_RESERVE_HOURS: "99" } });
+    expect(r.overhead_micros).toBe(4_000_000);
+    await expect(r.run(request(scratch(), c))).rejects.toThrow(RunnerCapStop);
+    expect(envs.map((e) => [e.VM_USD_PER_HOUR, e.VM_RESERVE_HOURS, e.VM_EXTEND_LEAD_SEC])).toEqual([["0.5", "2", "1800"], ["0.5", "2", "1800"]]);
+    const dir = scratch();
+    const stopped = l1Runner(c as never, { root, exec: async (argv) => {
+      if (argv.some((a) => a.endsWith("launch.sh"))) {
+        mkdirSync(join(dir, "run"), { recursive: true });
+        writeFileSync(join(dir, "run", "vm-cap-stop"), "the ledger refused VM block 2\n");
+      }
+      return 0;
+    } });
+    await expect(stopped.run(request(dir, c))).rejects.toThrow(/launch.sh stopped at the lease's cap \(the ledger refused VM block 2\)/);
+    const dir2 = scratch();
+    const outage = l1Runner(c as never, { root, exec: async (argv) => {
+      if (!argv.some((a) => a.endsWith("launch.sh"))) return 0;
+      mkdirSync(join(dir2, "run"), { recursive: true });
+      writeFileSync(join(dir2, "run", "vm-cap-stop"), "the ledger service gave no answer (HTTP 000) before VM block 1 ran out\n");
+      return 1;
+    } });
+    const failed = await outage.run(request(dir2, c)).catch((e) => e);
+    expect(failed).toBeInstanceOf(Error);
+    expect(failed).not.toBeInstanceOf(RunnerCapStop);
+    const dir3 = scratch();
+    const proxy = l1Runner(c as never, { root, exec: async (argv) => {
+      if (!argv.some((a) => a.endsWith("launch.sh"))) return 0;
+      mkdirSync(join(dir3, "run", "pulled", "out"), { recursive: true });
+      writeFileSync(join(dir3, "run", "pulled", "out", "cap-stop.json"), JSON.stringify({ cap_stop: true }) + "\n");
+      return 1;
+    } });
+    await expect(proxy.run(request(dir3, c))).rejects.toThrow(RunnerCapStop);
+  });
+
+  test("L1's table reads a config bound to the step's own run dir, and a template path outside it is refused", async () => {
+    const runner = { kind: "l1", task_set: "x", timeout_s: 3600, evals_sha: SHA(2), prepare_argv: ["bun", "prepare.ts"], table_config: "l1/table.json", arm_map: { candidate: "a", best: "b", none: "none" }, vm_usd_per_hour: 0.5, vm_reserve_hours: 2 };
+    const c = { ...loopConfig(), runner } as LoopConfig;
+    const root = l1Root();
+    const dir = scratch();
+    let table: string[] = [];
+    const exec: Exec = async (argv) => {
+      if (argv.some((a) => a.endsWith("table.ts"))) {
+        table = argv;
+        writeFileSync(argv.at(-1)!, "");
+      }
+      return 0;
+    };
+    await l1Runner(c as never, { root, exec, checkout: good }).run(request(dir, c));
+    expect(table[2]).toBe(join(dir, "table-config.json"));
+    expect(JSON.parse(readFileSync(table[2]!, "utf8"))).toMatchObject({ jobs: [{ dir: join(dir, "run", "pulled/jobs") }], sessions: [join(dir, "run", "pulled/out/proxy-sessions.jsonl")] });
+    expect(l1Runner(c as never, { root, checkout: good }).preflight!()).toBeNull();
+    for (const template of [{ jobs: [{ dir: "/earlier/run/pulled/jobs" }], sessions: ["{run}/s.jsonl"] }, { jobs: [{ dir: "{run}/../other/jobs" }], sessions: ["{run}/s.jsonl"] }, { jobs: [{ dir: "{run}/jobs" }], sessions: [] }]) {
+      const bad = l1Root(template);
+      expect(l1Runner(c as never, { root: bad, checkout: good }).preflight!()).toMatch(/table_config .* (names 1 path|needs jobs and sessions)/);
+      await expect(l1Runner(c as never, { root: bad, exec }).run(request(scratch(), c))).rejects.toThrow(/table_config/);
+    }
+    expect(tableTemplateProblem(root, "../escape.json")).toMatch(/is not a path inside the checkout/);
+  });
+
+  test("a command still running at the try's deadline is stopped", async () => {
+    const dir = scratch();
+    const started = Date.now();
+    const code = await execLogged(["sleep", "30"], { cwd: dir, env: process.env, log: join(dir, "log"), deadline_ms: Date.now() + 300 });
+    expect(code).toBe(DEADLINE_EXIT);
+    expect(Date.now() - started).toBeLessThan(10_000);
+    expect(readFileSync(join(dir, "log"), "utf8")).toContain("deadline passed");
+    expect(await execLogged(["true"], { cwd: dir, env: process.env, log: join(dir, "log2"), deadline_ms: Date.now() + 60_000 })).toBe(0);
+    const t1 = Date.now();
+    expect(await execLogged(["bash", "-c", "(sleep 30) & sleep 30"], { cwd: dir, env: process.env, log: join(dir, "log3"), deadline_ms: Date.now() + 300 })).toBe(DEADLINE_EXIT);
+    expect(Date.now() - t1).toBeLessThan(15_000);
+    let seen: number | undefined;
+    await grade(SCORER, [], dir, { root: dir, deadline_ms: 42, exec: async (argv, o) => ((seen = o.deadline_ms), writeFileSync(argv.at(-1)!, ""), 0) });
+    expect(seen).toBe(42);
+  });
+});
+
+
+describe("stopping a leased review-units run (GST-4282 review)", () => {
+  test("SIGTERM's terminate stops every open agent session, refuses new ones and closes the rig once", async () => {
+    const stops: string[] = [];
+    let closes = 0;
+    const sandbox = { isolation: "docker", agent: (task: string) => ({ exec: () => ({}), spawn: () => ({}), stop: () => stops.push(task) }) };
+    const rig = { sandbox: () => sandbox, judgeSandbox: () => sandbox, close: async () => (closes++, { committed: 5, unknown: 0, lease_id: "l" }) };
+    const s = stoppableRig(rig as never);
+    const a = s.rig.sandbox("best", false).agent("a", {} as never);
+    s.rig.sandbox("best", false).agent("b", {} as never);
+    a.stop();
+    expect(stops).toEqual(["a"]);
+    expect(await s.terminate()).toEqual({ committed: 5, unknown: 0, lease_id: "l" });
+    expect(stops).toEqual(["a", "b"]);
+    expect(() => s.rig.judgeSandbox().agent("c", {} as never)).toThrow(/stopping on SIGTERM/);
+    await s.rig.close();
+    expect(closes).toBe(1);
+  });
+
+  test("a signal compare receives while a harness command runs is passed on to the command", async () => {
+    const dir = scratch();
+    const before = process.listeners("SIGTERM").length;
+    const started = Date.now();
+    const running = execLogged(["sleep", "30"], { cwd: dir, env: process.env, log: join(dir, "log") });
+    await Bun.sleep(200);
+    process.emit("SIGTERM", "SIGTERM");
+    expect(await running).not.toBe(0);
+    expect(Date.now() - started).toBeLessThan(10_000);
+    expect(process.listeners("SIGTERM")).toHaveLength(before);
+  });
+});
+
+
+describe("signals and the deadline reach a harness command the way its own cleanup expects (GST-4282 review)", () => {
+  test("at the deadline only the command gets SIGTERM, so its background children keep running while its trap tears down", async () => {
+    const dir = scratch();
+    const script = '(sleep 1; echo bg-finished) & bg=$!; trap \'wait $bg; exit 143\' TERM; sleep 30 & wait $!';
+    expect(await execLogged(["bash", "-c", script], { cwd: dir, env: process.env, log: join(dir, "log"), deadline_ms: Date.now() + 300 })).toBe(DEADLINE_EXIT);
+    expect(readFileSync(join(dir, "log"), "utf8")).toContain("bg-finished");
+  });
+
+  test("a SIGINT compare receives reaches the command as SIGTERM", async () => {
+    const dir = scratch();
+    const running = execLogged(["bash", "-c", 'sleep 30 & bg=$!; trap \'echo got-term; kill $bg; exit 143\' TERM; wait'], { cwd: dir, env: process.env, log: join(dir, "log") });
+    await Bun.sleep(300);
+    process.emit("SIGINT", "SIGINT");
+    expect(await running).toBe(143);
+    expect(readFileSync(join(dir, "log"), "utf8")).toContain("got-term");
+  });
+});
+

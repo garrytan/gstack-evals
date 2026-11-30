@@ -567,6 +567,7 @@ Each entry gives the meaning, the fix, and these facts:
 | [E_TRY_INCOMPLETE](#e_try_incomplete) | 2 | U20 |
 | [E_TRY_PIN](#e_try_pin) | 2 | U20 |
 | [E_LOG_CHAIN](#e_log_chain) | 2 | U20 |
+| [E_LOOP_LOCKED](#e_loop_locked) | 2 | U20 |
 | [E_ARCHIVE_PUT](#e_archive_put) | 2 | U20 |
 | [E_PANEL_ROUTE_FALLBACK](#e_panel_route_fallback) | 2 | U20 |
 
@@ -4539,6 +4540,14 @@ Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable
 A loop's attempt log failed its hash chain: a row was edited, dropped or reordered after it was written, a row has no matching copy in the loop's archive, or the file ends in a cut row. compare reads nothing past it.
 
 Fix: Restore attempts.jsonl from the archive copies (each row is stored under its sha256). Never edit a row; a correction is a new row that names the row it supersedes.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_LOOP_LOCKED
+
+Another gstack-evals compare command holds the loop's lock file (&lt;loop>/lock), so this one wrote nothing. Every command that writes a loop's attempt log (open, try, graduate, close) holds the lock from reading the loop's state to its last row, a paid try included, so two commands never append rows with the same seq or pick the same try number.
+
+Fix: Wait for the other command to finish, then rerun. The message names the holder's pid, host and start time; when it says that process is no longer running, check that no compare runs on the loop and remove the lock file.
 
 Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
 
