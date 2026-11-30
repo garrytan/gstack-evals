@@ -150,6 +150,21 @@ describe("late batch settlement", () => {
     expect(readdirSync(join(s.record, "items", "loop-a")).sort()).toEqual(["approval-0001.json", "close-0001.json", "lease-0001.json"]);
   });
 
+  test("an expired L1 lease reconciles at its settled spend plus every open reserve in full", () => {
+    const s = setup();
+    const ledger = join(s.dir, "l1.jsonl");
+    const lease = admitted(s.spend.admit("loop-a", 5 * DOLLAR, { kind: "l1-ledger", ledger }));
+    writeFileSync(ledger, [
+      { kind: "approval", id: "approval", usd_micros: 5 * DOLLAR },
+      { kind: "reserve", id: "s1", usd_micros: 2 * DOLLAR },
+      { kind: "settle", id: "s1", usd_micros: 1_500_000 },
+      { kind: "reserve", id: "s2", usd_micros: 2 * DOLLAR },
+    ].map((r) => JSON.stringify({ ts: T0.toISOString(), item: "loop-a", ...r })).join("\n") + "\n");
+    s.at(new Date(T0.getTime() + LONG_LEASE_TTL_MS + 1000));
+    expect(s.spend.settle(lease)).toMatchObject({ ok: false, code: "E_SPEND_LATE" });
+    expect(s.spend.reconcileLate(lease, [quote])).toMatchObject({ ok: true, close: { how: "reconciled", spent_micros: 3_500_000 } });
+  });
+
   test("a proxy lease never closes through reconcileLate", () => {
     const s = setup();
     const lease = admitted(s.spend.admit("loop-a", DOLLAR));

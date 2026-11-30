@@ -112,6 +112,20 @@ describe("the review-units runner", () => {
     expect(armKey(r, m, { role: "none", sha: null }, "slice", 1).sha256).not.toBe(before);
   });
 
+  test("the cache key follows a suite file's content", () => {
+    const dir = scratch();
+    const suite = join(dir, "suite.json");
+    writeFileSync(suite, JSON.stringify({ id: "a" }));
+    const base = loopConfig();
+    const c = { ...base, runner: { ...base.runner, suite } } as LoopConfig;
+    const r = reviewUnitsRunner(c as never, { root: "/repo" });
+    const m = c.models[0]!;
+    const before = armKey(r, m, { role: "none", sha: null }, "slice", 1).sha256;
+    expect(armKey(r, m, { role: "none", sha: null }, "slice", 1).sha256).toBe(before);
+    writeFileSync(suite, JSON.stringify({ id: "b" }));
+    expect(armKey(r, m, { role: "none", sha: null }, "slice", 1).sha256).not.toBe(before);
+  });
+
   test("the runner's preflight refuses a checkout off evals_sha or with tracked changes", () => {
     const c = loopConfig();
     const at = (head: string | null, dirty: boolean) => reviewUnitsRunner(c as never, { root: "/repo", checkout: () => ({ head, dirty }) }).preflight!();
@@ -225,6 +239,18 @@ describe("review-units --lease", () => {
     expect(dry.out).toContain("spend cap $12.00");
     settleLease(record, local, open.lease_id);
     expect((await run([...base(out), "--lease", open.lease_id, "--record", record, "--dry-run"])).err).toMatch(/^E_USAGE review-units: E_LEASE_CLOSED/);
+    local.close();
+  });
+
+  test("--lease on an item that requires admission needs the trial proof, as the --item path does", async () => {
+    const dir = scratch(REPO_ROOT);
+    const record = join(dir, "record");
+    recordApproval(record, { action: "init", item: "loop-y", cap_micros: 50_000_000, quotes: [{ words: "w", by: "b", source: "s" }], admission: "required" });
+    const local = LocalLedger.open(join(dir, "l.sqlite"));
+    const open = openLease(record, local, { item: "loop-y", run_id: "loop-y", amount_micros: 12_000_000, requireAdmission: () => null });
+    const io = collect();
+    expect(await reviewUnits([...base(join(dir, "out")), "--lease", open.lease_id, "--record", record, "--dry-run"], io, {})).toBe(2);
+    expect(io.text().err).toMatch(/E_RIG_UNPROVEN line item loop-y requires admission/);
     local.close();
   });
 });

@@ -4519,9 +4519,9 @@ Exit 2. Side effects: Partial: completed cells and their spend are kept; nothing
 
 ### E_TRY_PIN
 
-The checkout compare would run the arms from is not the loop's evals_sha, or has tracked changes on top of it, so a fresh candidate would be compared against cached arms run on different code.
+The checkout compare would run the arms from is not the loop's evals_sha, or has tracked changes on top of it, or no file in a command grader's argv hashes to its pinned sha256, so a fresh candidate would be compared against cached arms run or graded on different code.
 
-Fix: Check out the loop's evals_sha with no tracked changes and run the try again, or open a new loop pinned to the commit you want to run.
+Fix: Check out the loop's evals_sha with no tracked changes, and restore the grader file its sha256 names, then run the try again; or open a new loop pinned to the code you want to run.
 
 Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
 

@@ -242,6 +242,15 @@ describe("candidate tries", () => {
     expect(s.fake.calls).toEqual([]);
   });
 
+  test("a command grader whose pinned sha256 matches no file in its argv is refused before the try records anything", async () => {
+    const s = await opened({ config: { grader: { kind: "command", id: "scorer", argv: ["bun", "scorer.ts"], sha256: "0".repeat(64) } } });
+    writeFileSync(join(s.dir, "scorer.ts"), "export {}\n");
+    const before = s.rows().length;
+    expect(await runTry(s.loop, { skill_sha: BASE, plan: PLAN }, s.deps)).toBe(2);
+    expect(s.err.at(-1)).toMatch(/^E_TRY_PIN no file in grader scorer's argv/);
+    expect(s.rows()).toHaveLength(before);
+  });
+
   test("a try the item cannot hold is a cap stop: exit 10 and an incomplete row, never retried", async () => {
     const s = await afterTryZero({ cap: 80, fake: { calls: [], cost: 1_500_000 } });
     expect(await runTry(s.loop, { skill_sha: GOOD, plan: PLAN }, s.deps)).toBe(10);

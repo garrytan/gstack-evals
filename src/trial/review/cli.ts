@@ -7,7 +7,8 @@ import { BACKGROUND_WAIT_MS, MAX_TURNS, SYSTEM_PROMPTS, type SystemPrompt } from
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { ceoSuiteBinding, insideRepo, loadSuite, readsSealedRoot, resolveUnit, type Unit } from "../../../lanes/review-noloss/suite.ts";
-import { exportLease } from "../../runner/ledger/ledger.ts";
+import { exportLease, ledgerStatus } from "../../runner/ledger/ledger.ts";
+import { rigAdmission } from "../../rig/admission.ts";
 import { ledgerPath, recordPath } from "../../runner/ledger/paths.ts";
 import { LedgerError, type LeaseFile } from "../../runner/ledger/record.ts";
 import { recipeHash, recipeInputs } from "../../rig/recipe.ts";
@@ -377,7 +378,10 @@ async function reviewUnits(argv: string[], io: Io, env: Env): Promise<number> {
   if (leaseFlag !== null && (one("--item") !== null || one("--spend-cap") !== null)) throw new Usage("--lease names its line item and amount; leave out --item and --spend-cap");
   let held: LeaseFile | null = null;
   try {
-    held = leaseFlag === null ? null : exportLease(recordPath(one("--record") ?? undefined, env).path, leaseFlag);
+    const record = recordPath(one("--record") ?? undefined, env).path;
+    held = leaseFlag === null ? null : exportLease(record, leaseFlag);
+    const unproven = held && ledgerStatus(record, held.item)[0]?.admission === "required" ? rigAdmission({ proof: "trial" })(record, held) : null;
+    if (unproven) throw new Usage("E_RIG_UNPROVEN line item " + held!.item + " requires admission, and a review-units grid needs the trial proof: " + unproven);
   } catch (e) {
     if (e instanceof LedgerError) throw new Usage(e.code + " " + e.message);
     throw e;

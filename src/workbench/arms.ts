@@ -12,9 +12,10 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { canonical, judgeKey, sessionKey, SESSION_KEY_PARTS, type SessionKey, type SessionKeyInput } from "../trial/cache.ts";
 import { readReviewJournal, sessionDir } from "../trial/review/run.ts";
+import { loadSuite } from "../../lanes/review-noloss/suite.ts";
 import type { L1SessionRow, TrialRecord } from "../types.ts";
 import type { MeterRoute, SpendLease } from "../runner/spend.ts";
 import type { ArmRole, ExposureConfig, GraderConfig, L1RunnerConfig, LoopConfig, ReviewUnitsRunnerConfig } from "./loop.ts";
@@ -109,6 +110,15 @@ const checkoutProblem = (root: string, evalsSha: string, checkout: Checkout): st
   return c.dirty ? "the checkout at " + root + " has tracked changes on top of evals_sha " + evalsSha + "; the cached arms are keyed to that commit alone" : null;
 };
 
+/** The suite file's sha256 as review-units loads it, so a cache key moves when a unit's head or check does. */
+const suiteSha = (suite: string) => {
+  try {
+    return loadSuite(suite, { sealedRoot: null }).sha256;
+  } catch (e) {
+    return existsSync(suite) ? fileSha(suite) : "unloadable:" + (e as Error).message;
+  }
+};
+
 /** review-units arm names: none for the no-gstack arm, else the role. */
 const armName = (a: { role: ArmRole; sha: string | null }) => (a.sha === null ? "none" : a.role);
 
@@ -156,7 +166,7 @@ export function reviewUnitsRunner(c: LoopConfig & { runner: ReviewUnitsRunnerCon
   ];
   return {
     kind: "review-units",
-    pins: (m) => ({ fixture_tree: { suite: r.suite, units: r.units }, verifier: r.evals_sha, image_digest: null, recipe: r.evals_sha, host_version: m.host === "codex" ? { host: m.host, codex_arms_sha256: r.codex_arms ? fileSha(resolve(o.root, r.codex_arms)) : null } : m.host, adapter_sha256: r.evals_sha, isolation: "docker", timeout_s: r.timeout_s, env_values: null, policy: null }),
+    pins: (m) => ({ fixture_tree: { suite: r.suite, suite_sha256: suiteSha(/^[a-z0-9][a-z0-9-]*$/.test(r.suite) || isAbsolute(r.suite) ? r.suite : resolve(o.root, r.suite)), units: r.units }, verifier: r.evals_sha, image_digest: null, recipe: r.evals_sha, host_version: m.host === "codex" ? { host: m.host, codex_arms_sha256: r.codex_arms ? fileSha(resolve(o.root, r.codex_arms)) : null } : m.host, adapter_sha256: r.evals_sha, isolation: "docker", timeout_s: r.timeout_s, env_values: null, policy: null }),
     preflight: () => checkoutProblem(o.root, r.evals_sha, o.checkout ?? gitCheckout),
     route: () => ({ kind: "proxy" }),
     plan: (req) => groups(req.models).map((g) => argvFor(req, g.host, g.models.map((m) => m.id))),

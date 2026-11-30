@@ -7,8 +7,9 @@
 // override row with the owner's words. Each try runs a real-model smoke (one unit per arm and model) on its own lease
 // before the grid, and a failed smoke spends nothing else. The best and no-gstack arms come from the arm cache when
 // their session key matches (F12). Every lease is admitted and settled through src/runner/spend.ts.
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import type { ReasonCode } from "../errors/codes.ts";
 import { rigAdmission } from "../rig/admission.ts";
 import { ledgerStatus } from "../runner/ledger/ledger.ts";
@@ -192,7 +193,9 @@ export async function runTry(dir: string, a: TryArgs, deps: LoopDeps): Promise<n
   const worst = steps.reduce((t, st) => t + worstOf(st), 0);
   if (worst > Math.round(c.per_try_cap_usd * 1_000_000)) return fail(deps, "E_LOOP_TRY_CAP", "this try's worst case " + usd(worst) + " passes the " + usd(Math.round(c.per_try_cap_usd * 1_000_000)) + " try cap");
 
-  const pinProblem = runner.preflight?.() ?? null;
+  const g = c.grader;
+  const graderFile = g.kind === "command" ? g.argv.map((x) => resolve(deps.root, x)).find((p) => existsSync(p) && statSync(p).isFile() && createHash("sha256").update(readFileSync(p)).digest("hex") === g.sha256) : true;
+  const pinProblem = runner.preflight?.() ?? (graderFile ? null : "no file in grader " + g.id + "'s argv hashes to its pinned sha256 " + (g as { sha256: string }).sha256 + ", so its scores would come from code the cached arms were not graded with");
   if (pinProblem) return fail(deps, "E_TRY_PIN", pinProblem);
 
   if (a.dry_run) {
