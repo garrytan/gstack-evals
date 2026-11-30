@@ -1535,7 +1535,7 @@ Exit 2. Side effects: Partial: completed cells and their spend are kept; nothing
 
 ### E_COVERAGE_GAP
 
-A review-units arm stopped with a coverage gap, so it gets no verdict, and the run exits 2 once every arm is written. A gap is a session that ended on an infra failure (E_INFRA_FAILURE), its background wait's deadline (E_BACKGROUND_DEADLINE), a provider failure, a refusal or a cap stop; a plan session that timed out, crashed or completed before any model output; or a code unit's malformed or incomplete pass. The arm's arm.json has status stopped and lists each gap under coverage_gaps; an arm with no gap completes as usual.
+A review-units arm stopped with a coverage gap, so it gets no verdict, and the run exits 2 once every arm is written. A gap is a session that ended on an infra failure (E_INFRA_FAILURE), its background wait's deadline (E_BACKGROUND_DEADLINE), a provider failure, a refusal or a cap stop; a plan session that timed out, crashed or completed before any model output; or a code unit's malformed or incomplete pass. The arm's arm.json has status stopped and lists each gap under coverage_gaps; an arm with no gap completes as usual. Under --allow-coverage-gaps (code units only, and always on in compare try) the gaps stay in arm.json and the log's GAPS line without this stop, and compare's smoke refuses a gapped session itself (E_TRY_SMOKE).
 
 Fix: Read the arm's coverage_gaps in arm.json and each named session's host/cli-stderr.log, fix the cause, and start a new run for that arm's verdict. Never rerun a gap inside the same run to change a verdict.
 
@@ -4543,7 +4543,7 @@ Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable
 
 ### E_TRY_SMOKE
 
-The try's real-model smoke (one unit per arm and model, on its own lease inside the try cap) had a session that did not run cleanly, so the try's grid spent nothing. The try's incomplete row holds the smoke's settled spend.
+The try's real-model smoke (one unit per arm and model, on its own lease inside the try cap) had a session that did not run cleanly (a failure, a proxy refusal, or a coverage gap such as malformed or incomplete review output), so the try's grid spent nothing. The try's incomplete row holds the smoke's settled spend.
 
 Fix: Read the smoke's run dir under the try's dir, fix the arm or harness, and run a new try. A try is never rerun into the same output.
 
@@ -4551,7 +4551,7 @@ Exit 2. Side effects: Partial: the smoke's sessions ran and their spend is settl
 
 ### E_TRY_INCOMPLETE
 
-A try stopped before its result: a runner failed, a lease did not settle, or grading failed. Its incomplete row records the stage, the leases and the spend settled so far; a lease that did not settle stays committed at its reservation.
+A try stopped before its result: a runner failed, a lease did not settle, grading failed, or the comparison could not run (no task scored in both best and candidate; the try's outputs are archived and its complete arms cached first). Its incomplete row records the stage, the leases and the spend settled so far; a lease that did not settle stays committed at its reservation.
 
 Fix: Read the message and the try's dir. Settle any open lease named in the row (gstack-evals ledger settle, or reconcile after it expires), fix the cause, and run a new try; the stopped try is never resumed into the same output. A retry is a new try and counts against the 20.
 

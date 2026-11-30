@@ -7,12 +7,16 @@
 // override row with the owner's words. Each try runs a real-model smoke (one unit per arm and model) on its own lease
 // before the grid, and a failed smoke, or a smoke where the candidate shows no exposure, spends nothing else. The best
 // and no-gstack arms come from the arm cache when their session key matches (F12), and an arm is cached only after its
-// try's outputs are archived. Under baseline_seeding "per-arm", try 0 (the uncached A/A baseline-seeding try) runs each
+// try's outputs are archived. Both happen before the comparison, so a grid with no scored best and candidate pair still
+// keeps its outputs and its complete arms when the comparison stops the try. A keep needs every no-gstack cell scored on
+// each model it covers; with any of them missing, a win is inconclusive. Under baseline_seeding "per-arm", try 0 (the uncached A/A baseline-seeding try) runs each
 // grid arm (none, best, candidate) sequentially in its own step directory and settled lease <= per_try_cap_usd, while
 // every non-A/A try enforces its full summed worst case <= per_try_cap_usd. Every lease is
 // admitted and settled through src/runner/spend.ts, and a cap stop anywhere,
 // the harness's own included, exits 10. Every command that writes the log holds the loop's lock (log.ts), and a try
 // stops at its try_hours deadline. A result needs exactly one scored session per dev-slice cell.
+// The smoke also refuses a session that left a coverage gap (malformed or incomplete output), which review-units records
+// without stopping because the workbench always passes --allow-coverage-gaps.
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ReasonCode } from "../errors/codes.ts";
@@ -360,21 +364,6 @@ async function runTryLocked(dir: string, a: TryArgs, deps: LoopDeps): Promise<nu
     const want = new Set(c.models.flatMap((m) => roles.flatMap((r) => c.dev_slice.tasks.flatMap((t) => Array.from({ length: c.trials_per_task }, (_, i) => m.id + " " + r + " " + t + " " + (i + 1))))));
     const gaps = [...[...want].filter((k) => scored.get(k) !== 1), ...[...scored.keys()].filter((k) => !want.has(k))];
     if (gaps.length) throw new Stop("E_TRY_INCOMPLETE", 2, "the scored sessions do not match the dev slice one to one (" + gaps.length + " cell(s) missing, repeated or outside it), so a dropped task cannot pass as a result: " + gaps.slice(0, 3).join("; "));
-    const isExposed = (x: ArmSession) => exposed(c.exposure!, x);
-    const seed = parseInt(plan.sha256.slice(0, 8), 16);
-    const summarize = (sessions: ArmSession[], label: string) => {
-      const comparison: Comparison = label === "joint" ? compareJoint(sessions, seed) : compare(sessions, seed);
-      const exposure = Object.fromEntries(roles.map((r) => [r, exposureRate(sessions, r, isExposed)])) as Record<ArmRole, number | null>;
-      const none_mean = armMean(sessions, "none");
-      const ruled: Outcome | "noise_floor" = s.next.aa ? "noise_floor" : outcomeOf(plan.rule, comparison, s.noise![label] ?? 0, exposure.candidate, c.exposure!.min_rate);
-      const noneMissing = roles.includes("none") && (label === "joint" ? c.models.map((m) => m.id) : [label]).some((m) => armMean(sessions.filter((x) => x.model === m), "none") === null);
-      const outcome = ruled === "keep" && noneMissing ? "inconclusive" : ruled;
-      return { comparison, exposure, outcome, none_mean, failures: Object.fromEntries(roles.map((r) => [r, failureCounts(sessions, r)])) };
-    };
-    const models = c.models.map((m) => ({ model: m.id, trials: c.trials_per_task, best_reused: cached.has("best|" + m.id), none_reused: cached.has("none|" + m.id), ...summarize(all.filter((x) => x.model === m.id), m.id) }));
-    const joint = c.decision.keep === "joint" ? summarize(all, "joint") : null;
-    const outcome = s.next.aa ? "noise_floor" : c.decision.keep === "joint" ? (joint!.outcome as Outcome) : combine(models.map((x) => x.outcome as Outcome));
-    const noise = s.next.aa ? { ...Object.fromEntries(models.map((x) => [x.model, noiseOf(x.comparison)])), ...(joint ? { joint: noiseOf(joint.comparison) } : {}) } : undefined;
     stage = "archive";
     const archived = archiveRun(paths.archive, c.loop_id + "/" + seq, [...files, ...(existsSync(join(tryDir, "grade", "scores.jsonl")) ? [join(tryDir, "grade", "scores.jsonl")] : [])]);
     if (archived.missing.length) throw new Stop("E_ARCHIVE_PUT", 2, archived.missing.length + " raw output(s) the runner named are missing, so the try's outputs are not all kept: " + archived.missing.slice(0, 3).join(", "));
@@ -391,6 +380,22 @@ async function runTryLocked(dir: string, a: TryArgs, deps: LoopDeps): Promise<nu
         if (complete) writeCachedArm(paths.cache, { key: keyOf(role, m), role, model: m.id, try: s.next.n, sessions: own });
       }
     }
+    stage = "compare";
+    const isExposed = (x: ArmSession) => exposed(c.exposure!, x);
+    const seed = parseInt(plan.sha256.slice(0, 8), 16);
+    const summarize = (sessions: ArmSession[], label: string) => {
+      const comparison: Comparison = label === "joint" ? compareJoint(sessions, seed) : compare(sessions, seed);
+      const exposure = Object.fromEntries(roles.map((r) => [r, exposureRate(sessions, r, isExposed)])) as Record<ArmRole, number | null>;
+      const none_mean = armMean(sessions, "none");
+      const ruled: Outcome | "noise_floor" = s.next.aa ? "noise_floor" : outcomeOf(plan.rule, comparison, s.noise![label] ?? 0, exposure.candidate, c.exposure!.min_rate);
+      const noneMissing = roles.includes("none") && (label === "joint" ? c.models.map((m) => m.id) : [label]).some((m) => armMean(sessions.filter((x) => x.model === m), "none") === null || sessions.some((x) => x.model === m && x.arm === "none" && x.value === null));
+      const outcome = ruled === "keep" && noneMissing ? "inconclusive" : ruled;
+      return { comparison, exposure, outcome, none_mean, failures: Object.fromEntries(roles.map((r) => [r, failureCounts(sessions, r)])) };
+    };
+    const models = c.models.map((m) => ({ model: m.id, trials: c.trials_per_task, best_reused: cached.has("best|" + m.id), none_reused: cached.has("none|" + m.id), ...summarize(all.filter((x) => x.model === m.id), m.id) }));
+    const joint = c.decision.keep === "joint" ? summarize(all, "joint") : null;
+    const outcome = s.next.aa ? "noise_floor" : c.decision.keep === "joint" ? (joint!.outcome as Outcome) : combine(models.map((x) => x.outcome as Outcome));
+    const noise = s.next.aa ? { ...Object.fromEntries(models.map((x) => [x.model, noiseOf(x.comparison)])), ...(joint ? { joint: noiseOf(joint.comparison) } : {}) } : undefined;
     const keeps = s.keeps + (outcome === "keep" ? 1 : 0);
     const row = appendLog(paths.log, paths.archive, "result", {
       try: s.next.n, aa: s.next.aa, skill_sha: a.skill_sha, best_sha: s.best, plan_sha256: plan.sha256, dev_slice_digest: frozen.dev_slice_digest,
