@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 // The archive's command line: bun src/archive/cli.ts put|get|verify|leftovers. It reads the five EVAL_ARCHIVE_S3_*
 // variables and EVAL_ARCHIVE_AGE_IDENTITY by name only, and never prints, logs or passes on their values.
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { chmodSync, existsSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import {
   ARCHIVE_ENV,
   ARCHIVE_FIX,
@@ -85,7 +85,8 @@ export async function main(argv: string[], io: Io = { out: (s) => process.stdout
       const pointer = await archivePut({ dir: args[0]!, runId: str(opts.run)!, loop: str(opts.loop)!, sealed: opts.sealed === true, store, recipients });
       const text = JSON.stringify(pointer, null, 2);
       if (str(opts.out)) {
-        writeFileSync(str(opts.out)!, text + "\n");
+        writeFileSync(str(opts.out)!, text + "\n", { mode: 0o600 });
+        if (pointer.sealed) chmodSync(str(opts.out)!, 0o600);
         io.out("archive put: " + pointer.files.length + " files, manifest " + pointer.manifest_sha256 + ", pointer " + str(opts.out));
       } else io.out(text);
       return 0;
@@ -120,13 +121,17 @@ export async function main(argv: string[], io: Io = { out: (s) => process.stdout
 
 async function get(pointer: ReturnType<typeof parsePointer>, dir: string, exec: string[], custody: string | undefined, store: ReturnType<typeof openStore>, identities: string[], io: Io): Promise<number> {
   if (!exec.length && pointer.sealed) throw new ArchiveError("E_USAGE", "archive get: a sealed manifest needs -- <command>; its plaintext is removed when the command exits");
-  const target = resolve(dir);
+  let target = resolve(dir);
+  try {
+    target = join(realpathSync(dirname(target)), basename(target));
+  } catch {}
   const existed = existsSync(target);
   let child: ReturnType<typeof Bun.spawn> | undefined;
   const cancel = new AbortController();
   const onSignal = () => {
     cancel.abort();
     child?.kill();
+    setTimeout(() => child?.kill("SIGKILL"), 10_000).unref();
   };
   const lastResort = () => {
     if (pointer.sealed && !existed && existsSync(target)) rmSync(target, { recursive: true, force: true });

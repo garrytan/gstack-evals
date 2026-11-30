@@ -4,7 +4,7 @@
 // verify, from EVAL_ARCHIVE_AGE_IDENTITY, and is never written anywhere.
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { hostname } from "node:os";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { Decrypter, Encrypter } from "./vendor/typage/index.ts";
 
 export const ARCHIVE_ENV = ["EVAL_ARCHIVE_S3_ENDPOINT", "EVAL_ARCHIVE_S3_BUCKET", "EVAL_ARCHIVE_S3_REGION", "EVAL_ARCHIVE_S3_ACCESS_KEY_ID", "EVAL_ARCHIVE_S3_SECRET_ACCESS_KEY"] as const;
@@ -244,6 +244,9 @@ export function parsePointer(text: string): Pointer {
   if (p?.schema !== POINTER_SCHEMA || typeof p.manifest_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(p.manifest_sha256) || !Array.isArray(p.files) || typeof p.sealed !== "boolean") {
     throw new ArchiveError("E_USAGE", "archive: the manifest pointer is not a " + POINTER_SCHEMA + " file");
   }
+  if (typeof p.run_id !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(p.run_id) || typeof p.loop !== "string" || !/^[A-Za-z0-9._:/-]{1,128}$/.test(p.loop)) {
+    throw new ArchiveError("E_USAGE", "archive: the manifest pointer's run id or loop has characters put never writes");
+  }
   if (p.manifest_object !== objectKey(p.manifest_sha256, p.sealed)) throw new ArchiveError("E_ARCHIVE_TAMPER", "archive: the pointer's manifest object is not the key its digest and sealed flag give");
   return p;
 }
@@ -368,8 +371,9 @@ function checkShmDir(dir: string, shmRoot: string): string {
     throw new ArchiveError("E_ARCHIVE_CUSTODY", "archive get: sealed material decrypts only into a new directory directly under " + shmRoot);
   }
   if (parent !== root) throw new ArchiveError("E_ARCHIVE_CUSTODY", "archive get: sealed material decrypts only into a new directory directly under " + shmRoot + ", not " + dir);
-  if (existsSync(target)) throw new ArchiveError("E_ARCHIVE_CUSTODY", "archive get: " + dir + " already exists");
-  return target;
+  const canonical = join(root, basename(target));
+  if (existsSync(canonical)) throw new ArchiveError("E_ARCHIVE_CUSTODY", "archive get: " + dir + " already exists");
+  return canonical;
 }
 
 async function writeFiles(store: Store, manifest: Manifest, identities: string[], root: string, signal?: AbortSignal): Promise<void> {
@@ -428,12 +432,12 @@ export async function archiveGet<T>(opts: GetOptions<T>): Promise<{ dir: string;
   let outcome = "failed";
   try {
     custodyLine(opts.custody, "get open", pointer, "into=" + root);
-    await Bun.write(join(root, SEALED_MARKER), pointer.manifest_sha256 + "\n");
+    await Bun.write(join(root, SEALED_MARKER), pointer.manifest_sha256 + "\npid=" + process.pid + "\n");
     const manifest = await loadManifest(store, pointer, identities, signal);
     await writeFiles(store, manifest, identities, root, signal);
     signal?.throwIfAborted();
     const result = await opts.use(root);
-    outcome = "ok";
+    outcome = signal?.aborted ? "cancelled" : "ok";
     return { dir: root, manifest, result };
   } finally {
     try {
@@ -479,14 +483,25 @@ export async function archiveVerify(opts: VerifyOptions): Promise<{ objects: num
   return { objects: seen.size, bytes };
 }
 
-/** Sealed get directories left under /dev/shm by a process that died before its cleanup ran. */
+function ownerAlive(marker: string): boolean {
+  const pid = Number(/^pid=(\d+)$/m.exec(readFileSync(marker, "utf8"))?.[1]);
+  if (!pid) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as { code?: string }).code === "EPERM";
+  }
+}
+
+/** Sealed get directories left under /dev/shm by a process that died before its cleanup ran. A live owner's directory is not a leftover. */
 export function sealedLeftovers(shmRoot = SHM_ROOT): string[] {
   if (!existsSync(shmRoot)) return [];
   return readdirSync(shmRoot)
     .map((name) => join(shmRoot, name))
     .filter((p) => {
       try {
-        return lstatSync(p).isDirectory() && existsSync(join(p, SEALED_MARKER));
+        return lstatSync(p).isDirectory() && existsSync(join(p, SEALED_MARKER)) && !ownerAlive(join(p, SEALED_MARKER));
       } catch {
         return false;
       }

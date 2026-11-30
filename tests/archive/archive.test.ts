@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -182,6 +182,7 @@ describe("tamper detection fails closed", () => {
     expect(await code(archiveVerify({ pointer: swapped, store: store(), identities: [openId] }))).toBe("E_ARCHIVE_TAMPER");
     expect(() => parsePointer(JSON.stringify({ ...pointer, manifest_object: objectKey(pointer.manifest_sha256, true) }))).toThrow(ArchiveError);
     expect(() => parsePointer(JSON.stringify({ ...pointer, sealed: true }))).toThrow(ArchiveError);
+    expect(() => parsePointer(JSON.stringify({ ...pointer, run_id: "x\n- forged custody line" }))).toThrow(ArchiveError);
   });
 
   test("a sealed manifest relabelled as open is refused", async () => {
@@ -319,6 +320,17 @@ describe("sealed decrypts stay in /dev/shm and are logged", () => {
     expect(lines[1]).toContain("outcome=ok removed=yes");
   });
 
+  test("a sealed get through a symlinked parent writes into the canonical /dev/shm path", async () => {
+    const pointer = await put(makeRun("shm-link", { "a.txt": "alpha\n" }), true);
+    const link = join(work, "shm-symlink");
+    symlinkSync("/dev/shm", link);
+    const name = "gstack-evals-archive-test-" + crypto.randomUUID();
+    let seen = "";
+    await archiveGet({ pointer, dir: join(link, name), store: store(), identities: [sealedId], custody: join(work, "CUSTODY-link.md"), use: (root) => (seen = root) });
+    expect(seen).toBe(join("/dev/shm", name));
+    expect(existsSync(join("/dev/shm", name))).toBe(false);
+  });
+
   test("the plaintext is removed and the close logged when use throws", async () => {
     const pointer = await put(makeRun("shm-throw", { "a.txt": "a\n" }), true);
     const custody = join(work, "CUSTODY-throw.md");
@@ -373,11 +385,14 @@ describe("sealed decrypts stay in /dev/shm and are logged", () => {
       writeFileSync(join(root, "left", SEALED_MARKER), "x\n");
       writeFileSync(join(root, "left", "plain.txt"), "secret\n");
       mkdirSync(join(root, "unrelated"));
+      mkdirSync(join(root, "live"));
+      writeFileSync(join(root, "live", SEALED_MARKER), "x\npid=" + process.pid + "\n");
       expect(sealedLeftovers(root)).toEqual([join(root, "left")]);
       const custody = join(work, "CUSTODY-leftover.md");
       expect(removeLeftovers(custody, root)).toEqual([join(root, "left")]);
       expect(existsSync(join(root, "left"))).toBe(false);
       expect(existsSync(join(root, "unrelated"))).toBe(true);
+      expect(existsSync(join(root, "live"))).toBe(true);
       expect(readFileSync(custody, "utf8")).toContain("archive incident leftover " + join(root, "left") + " removed=yes");
     } finally {
       rmSync(root, { recursive: true, force: true });
@@ -496,8 +511,25 @@ describe("credentials never leave by name or value", () => {
     expect(Date.now() - started).toBeLessThan(20_000);
     expect(existsSync(target)).toBe(false);
     expect(readFileSync(custody, "utf8")).toContain("archive get closed");
-    expect(readFileSync(custody, "utf8")).toContain("removed=yes");
+    expect(readFileSync(custody, "utf8")).toContain("outcome=cancelled removed=yes");
   }, 30_000);
+
+  test("a command that ignores SIGTERM is killed, so the plaintext does not outlive the cancel", async () => {
+    const recFile = join(work, "recipients-cli-kill.txt");
+    writeFileSync(recFile, "sealed " + recipients.sealed[0] + "\nopen " + recipients.open[0] + "\n");
+    const dir = makeRun("cli-kill", { "held.txt": "held\n" });
+    const pointerFile = join(work, "cli-kill-pointer.json");
+    expect((await run(["put", dir, "--run", "cli-kill", "--loop", "review", "--sealed", "--recipients", recFile, "--out", pointerFile])).code).toBe(0);
+    const target = shmDir();
+    const proc = Bun.spawn(["bun", join(REPO, "src/archive/cli.ts"), "get", pointerFile, target, "--custody", join(work, "CUSTODY-kill.md"), "--", "bun", "-e", "process.on('SIGTERM', () => {}); setTimeout(() => {}, 60000);"], { env: { PATH: process.env.PATH!, HOME: process.env.HOME!, ...env, EVAL_ARCHIVE_AGE_IDENTITY: sealedId }, cwd: work, stdout: "pipe", stderr: "pipe" });
+    const started = Date.now();
+    while (!existsSync(join(target, "held.txt")) && Date.now() - started < 10_000) await Bun.sleep(50);
+    await Bun.sleep(500);
+    proc.kill("SIGTERM");
+    expect(await proc.exited).toBe(130);
+    expect(Date.now() - started).toBeLessThan(25_000);
+    expect(existsSync(target)).toBe(false);
+  }, 40_000);
 
   test("a missing variable is named, never valued", () => {
     const p = Bun.spawnSync(["bun", join(REPO, "src/archive/cli.ts"), "put", work, "--run", "r", "--loop", "l"], { env: { PATH: process.env.PATH!, HOME: process.env.HOME!, EVAL_ARCHIVE_S3_ACCESS_KEY_ID: KEY_ID }, cwd: work });
@@ -513,6 +545,7 @@ describe("credentials never leave by name or value", () => {
     const dir = makeRun("cli-sealed", { "held/out.txt": "held out\n" });
     const pointerFile = join(work, "cli-sealed-pointer.json");
     expect((await run(["put", dir, "--run", "cli-sealed", "--loop", "review", "--sealed", "--recipients", recFile, "--out", pointerFile])).code).toBe(0);
+    expect(statSync(pointerFile).mode & 0o077).toBe(0);
     const target = shmDir();
     const custody = join(work, "CUSTODY-cli.md");
     const probe = "const d = process.env.EVAL_ARCHIVE_PLAINTEXT_DIR; console.log(JSON.stringify({ names: Object.keys(process.env).filter((k) => k.startsWith('EVAL_ARCHIVE_')), body: require('fs').readFileSync(d + '/held/out.txt', 'utf8') })); process.exit(3);";
