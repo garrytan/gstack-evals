@@ -19,7 +19,7 @@ import { loadSuite, resolveUnit, SUITES_DIR } from "../../lanes/review-noloss/su
 import { CAP_STOP_EXIT } from "../runner/spend.ts";
 import type { L1SessionRow, TrialRecord } from "../types.ts";
 import type { MeterRoute, SpendLease } from "../runner/spend.ts";
-import { l1VmMicros, type ArmRole, type ExposureConfig, type GraderConfig, type L1RunnerConfig, type LoopConfig, type ReviewUnitsRunnerConfig } from "./loop.ts";
+import { DEADLINE_GRACE_MS, L1_VM_LEAD_S, l1VmMicros, type ArmRole, type ExposureConfig, type GraderConfig, type L1RunnerConfig, type LoopConfig, type ReviewUnitsRunnerConfig } from "./loop.ts";
 
 /** Failures counted apart from scores (R38, R95): a provider safety stop is its own outcome, never a model failure. */
 export type FailureClass = "safety_stop" | "timeout" | "upstream" | "cap_stop" | "arm_failure" | "contaminated";
@@ -80,38 +80,54 @@ const sha = (text: string | Buffer) => createHash("sha256").update(text).digest(
 
 /** The exit code execLogged gives a command it stopped at the try's deadline. */
 export const DEADLINE_EXIT = 124;
-/** How long a command stopped at the deadline gets to clean up (launch.sh pulls and tears down its VM) before SIGKILL. */
-export const DEADLINE_GRACE_MS = 15 * 60 * 1000;
+/** How long execLogged waits for a command's output pipes to close after it exits; a background child can hold them. */
+const DRAIN_MS = 5000;
+const FORWARDED = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 
 /**
- * Runs a command with stdout and stderr appended to a log file; resolves to its exit code. At the deadline it sends the
- * command SIGTERM, and SIGKILL after the grace, and resolves DEADLINE_EXIT.
+ * Runs a command in its own process group with stdout and stderr appended to a log file; resolves to its exit code once
+ * it exits (output its background children still write after DRAIN_MS is not waited for). At the deadline it sends the
+ * command's process group SIGTERM, and SIGKILL after the grace even if the command has already exited, and resolves
+ * DEADLINE_EXIT. A SIGINT, SIGTERM or
+ * SIGHUP compare receives while the command runs is passed on to it, so it stops and cleans up rather than spending on.
  */
 export const execLogged: Exec = (argv, o) =>
   new Promise((resolve) => {
     mkdirSync(o.cwd, { recursive: true });
     const out = Bun.file(o.log).writer();
-    const child = spawn(argv[0]!, argv.slice(1), { cwd: o.cwd, env: o.env as NodeJS.ProcessEnv, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(argv[0]!, argv.slice(1), { cwd: o.cwd, env: o.env as NodeJS.ProcessEnv, stdio: ["ignore", "pipe", "pipe"], detached: true });
     let stopped = false;
-    let kill: ReturnType<typeof setTimeout> | undefined;
+    let settled = false;
+    let drain: ReturnType<typeof setTimeout> | undefined;
+    const forward = (signal: NodeJS.Signals) => child.kill(signal);
+    for (const sig of FORWARDED) process.on(sig, forward);
     const timer = o.deadline_ms === undefined ? undefined : setTimeout(() => {
       stopped = true;
       out.write("compare: the try's deadline passed; sending SIGTERM\n");
-      child.kill("SIGTERM");
-      kill = setTimeout(() => child.kill("SIGKILL"), DEADLINE_GRACE_MS);
+      try {
+        process.kill(-child.pid!, "SIGTERM");
+      } catch {}
+      setTimeout(() => {
+        try {
+          process.kill(-child.pid!, "SIGKILL");
+        } catch {}
+      }, DEADLINE_GRACE_MS).unref();
     }, Math.max(0, o.deadline_ms - Date.now()));
     const done = (code: number) => {
-      clearTimeout(timer);
-      clearTimeout(kill);
+      if (settled) return;
+      settled = true;
+      for (const sig of FORWARDED) process.off(sig, forward);
+      for (const t of [timer, drain]) clearTimeout(t);
       void out.end();
       resolve(stopped ? DEADLINE_EXIT : code);
     };
-    child.stdout.on("data", (b: Buffer) => out.write(b));
-    child.stderr.on("data", (b: Buffer) => out.write(b));
+    child.stdout.on("data", (b: Buffer) => settled || out.write(b));
+    child.stderr.on("data", (b: Buffer) => settled || out.write(b));
     child.on("error", (e) => {
       out.write("spawn failed: " + e.message + "\n");
       done(127);
     });
+    child.on("exit", (code) => (drain = setTimeout(() => done(code ?? 1), DRAIN_MS)));
     child.on("close", (code) => done(code ?? 1));
   });
 
@@ -314,7 +330,7 @@ export function l1Runner(c: LoopConfig & { runner: L1RunnerConfig }, o: { root: 
       const request = join(req.dir, "request.json");
       writeFileSync(request, JSON.stringify({ run: join(req.dir, "run"), arms: req.arms.map((a) => ({ role: a.role, arm: r.arm_map[a.role], ref: a.sha ? armRef(c, a.sha) : null })), models: req.models, tasks: req.tasks, trials: req.trials, allowance_usd: req.allowance_usd }, null, 2) + "\n");
       bindTable(req);
-      const env = { ...(o.env ?? process.env), LEDGER: ledger, ITEM: c.ledger.item, WORKBENCH_REQUEST: request, VM_USD_PER_HOUR: String(r.vm_usd_per_hour), VM_RESERVE_HOURS: String(r.vm_reserve_hours) };
+      const env = { ...(o.env ?? process.env), LEDGER: ledger, ITEM: c.ledger.item, WORKBENCH_REQUEST: request, VM_USD_PER_HOUR: String(r.vm_usd_per_hour), VM_RESERVE_HOURS: String(r.vm_reserve_hours), VM_EXTEND_LEAD_SEC: String(L1_VM_LEAD_S) };
       for (const [i, argv] of steps(req).entries()) {
         const code = await exec(argv, { cwd: o.root, env, log: join(req.dir, "l1-step-" + (i + 1) + ".log"), ...(req.deadline_ms !== undefined ? { deadline_ms: req.deadline_ms } : {}) });
         if (i === 1 && (code === 9 || existsSync(join(req.dir, "run", "vm-cap-stop")))) throw new RunnerCapStop("launch.sh stopped at the lease's cap (" + (code === 9 ? "exit 9: the ledger refused the VM reserve" : readFileSync(join(req.dir, "run", "vm-cap-stop"), "utf8").trim()) + "); see " + join(req.dir, "l1-step-2.log"));

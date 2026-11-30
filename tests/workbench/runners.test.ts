@@ -9,7 +9,7 @@ import { REPO_ROOT } from "../../src/cli.ts";
 import { openLease, recordApproval, settleLease } from "../../src/runner/ledger/ledger.ts";
 import { LocalLedger } from "../../src/runner/ledger/local.ts";
 import type { SpendLease } from "../../src/runner/spend.ts";
-import { main as reviewUnits, reviewUnitsExit } from "../../src/trial/review/cli.ts";
+import { main as reviewUnits, reviewUnitsExit, stoppableRig } from "../../src/trial/review/cli.ts";
 import { armKey, DEADLINE_EXIT, execLogged, exposed, grade, l1Runner, readCachedArm, reviewFailure, reviewUnitsRunner, RunnerCapStop, tableTemplateProblem, writeCachedArm, type ArmRequest, type ArmSession, type Exec } from "../../src/workbench/arms.ts";
 import { PROCEDURAL_CUSTODY, SUITES_DIR, suiteStub } from "../../lanes/review-noloss/suite.ts";
 import type { LoopConfig } from "../../src/workbench/loop.ts";
@@ -344,9 +344,9 @@ describe("hardening before try 0 (GST-4282)", () => {
     const root = l1Root();
     const envs: Record<string, string | undefined>[] = [];
     const r = l1Runner(c as never, { root, exec: async (argv, o) => (envs.push(o.env), argv.some((a) => a.endsWith("launch.sh")) ? 9 : 0), env: { VM_USD_PER_HOUR: "", VM_RESERVE_HOURS: "99" } });
-    expect(r.overhead_micros).toBe(3_000_000);
+    expect(r.overhead_micros).toBe(4_000_000);
     await expect(r.run(request(scratch(), c))).rejects.toThrow(RunnerCapStop);
-    expect(envs.map((e) => [e.VM_USD_PER_HOUR, e.VM_RESERVE_HOURS])).toEqual([["0.5", "2"], ["0.5", "2"]]);
+    expect(envs.map((e) => [e.VM_USD_PER_HOUR, e.VM_RESERVE_HOURS, e.VM_EXTEND_LEAD_SEC])).toEqual([["0.5", "2", "1800"], ["0.5", "2", "1800"]]);
     const dir = scratch();
     const stopped = l1Runner(c as never, { root, exec: async (argv) => {
       if (argv.some((a) => a.endsWith("launch.sh"))) {
@@ -391,9 +391,44 @@ describe("hardening before try 0 (GST-4282)", () => {
     expect(Date.now() - started).toBeLessThan(10_000);
     expect(readFileSync(join(dir, "log"), "utf8")).toContain("deadline passed");
     expect(await execLogged(["true"], { cwd: dir, env: process.env, log: join(dir, "log2"), deadline_ms: Date.now() + 60_000 })).toBe(0);
+    const t1 = Date.now();
+    expect(await execLogged(["bash", "-c", "(sleep 30) & sleep 30"], { cwd: dir, env: process.env, log: join(dir, "log3"), deadline_ms: Date.now() + 300 })).toBe(DEADLINE_EXIT);
+    expect(Date.now() - t1).toBeLessThan(15_000);
     let seen: number | undefined;
     await grade(SCORER, [], dir, { root: dir, deadline_ms: 42, exec: async (argv, o) => ((seen = o.deadline_ms), writeFileSync(argv.at(-1)!, ""), 0) });
     expect(seen).toBe(42);
+  });
+});
+
+
+describe("stopping a leased review-units run (GST-4282 review)", () => {
+  test("SIGTERM's terminate stops every open agent session, refuses new ones and closes the rig once", async () => {
+    const stops: string[] = [];
+    let closes = 0;
+    const sandbox = { isolation: "docker", agent: (task: string) => ({ exec: () => ({}), spawn: () => ({}), stop: () => stops.push(task) }) };
+    const rig = { sandbox: () => sandbox, judgeSandbox: () => sandbox, close: async () => (closes++, { committed: 5, unknown: 0, lease_id: "l" }) };
+    const s = stoppableRig(rig as never);
+    const a = s.rig.sandbox("best", false).agent("a", {} as never);
+    s.rig.sandbox("best", false).agent("b", {} as never);
+    a.stop();
+    expect(stops).toEqual(["a"]);
+    expect(await s.terminate()).toEqual({ committed: 5, unknown: 0, lease_id: "l" });
+    expect(stops).toEqual(["a", "b"]);
+    expect(() => s.rig.judgeSandbox().agent("c", {} as never)).toThrow(/stopping on SIGTERM/);
+    await s.rig.close();
+    expect(closes).toBe(1);
+  });
+
+  test("a signal compare receives while a harness command runs is passed on to the command", async () => {
+    const dir = scratch();
+    const before = process.listeners("SIGTERM").length;
+    const started = Date.now();
+    const running = execLogged(["sleep", "30"], { cwd: dir, env: process.env, log: join(dir, "log") });
+    await Bun.sleep(200);
+    process.emit("SIGTERM", "SIGTERM");
+    expect(await running).not.toBe(0);
+    expect(Date.now() - started).toBeLessThan(10_000);
+    expect(process.listeners("SIGTERM")).toHaveLength(before);
   });
 });
 

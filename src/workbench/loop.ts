@@ -124,12 +124,20 @@ const SHA256 = /^[0-9a-f]{64}$/;
 const positive = (x: unknown) => typeof x === "number" && Number.isFinite(x) && x > 0;
 const micros = (usdAmount: number) => Math.round(usdAmount * 1_000_000);
 
+/** How long a command stopped at the try's deadline gets to clean up (launch.sh pulls and tears down its VM) before SIGKILL. */
+export const DEADLINE_GRACE_MS = 15 * 60 * 1000;
+/** launch.sh's lead for reserving the next VM block (VM_EXTEND_LEAD_SEC), which the L1 runner sets on every launch. */
+export const L1_VM_LEAD_S = 1800;
+
 /**
- * One L1 launch's worst VM charge: whole reserve blocks at the frozen rate covering the try's hours, since the try's
- * deadline stops the batch by then. Each step launches its own VM, and the step's lease holds this beside its sessions.
+ * One L1 launch's worst VM charge: every reserve block launch.sh can ask for while a VM lives through the try's hours and
+ * the deadline's cleanup grace. launch.sh asks for block n+1 its lead (at most half a block) before block n runs out, so a
+ * VM that lives H hours asks for floor((H + lead) / block) + 1 blocks. Each step launches its own VM, and the step's
+ * lease holds this beside its sessions.
  */
 export function l1VmMicros(r: Pick<L1RunnerConfig, "vm_usd_per_hour" | "vm_reserve_hours">, tryHours: number): number {
-  return micros(r.vm_usd_per_hour * r.vm_reserve_hours) * Math.ceil(tryHours / r.vm_reserve_hours);
+  const lead = Math.min(L1_VM_LEAD_S, (r.vm_reserve_hours * 3600) / 2) / 3600;
+  return micros(r.vm_usd_per_hour * r.vm_reserve_hours) * (Math.floor((tryHours + DEADLINE_GRACE_MS / 3_600_000 + lead) / r.vm_reserve_hours) + 1);
 }
 
 /** Sessions one try can run at most: every arm on every task, trial and model, plus the smoke's one unit per arm and model. */

@@ -7,8 +7,10 @@
 // Every command that writes the log holds the loop's lock file, <loop>/lock, from the moment it reads the loop's state
 // until its last row is written, a paid try included, so two compare commands cannot both append a row with the same seq
 // or pick the same try number. A second command fails fast with E_LOOP_LOCKED and writes nothing. The lock is released
-// when the command returns or throws, and on exit or SIGINT, SIGTERM or SIGHUP; a lock whose holder was killed outright
-// stays, and the error names its pid and host so a person can check before removing it.
+// when the command returns or throws, and on exit or SIGINT, SIGTERM or SIGHUP. A signal that arrives while a harness
+// command runs goes to that command instead (arms.ts execLogged), so it stops and the try ends with its incomplete row
+// before the lock is released. A lock whose holder was killed outright stays, and the error names its pid and host so a
+// person can check before removing it.
 import { createHash } from "node:crypto";
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, unlinkSync, writeSync } from "node:fs";
 import { hostname } from "node:os";
@@ -69,6 +71,7 @@ export function lockLoop(dir: string): () => void {
     closeSync(fd);
   }
   const onSignal = (signal: NodeJS.Signals) => {
+    if (process.listeners(signal).some((l) => l !== onSignal)) return;
     release();
     process.kill(process.pid, signal);
   };
@@ -78,7 +81,7 @@ export function lockLoop(dir: string): () => void {
     if (existsSync(path) && readFileSync(path, "utf8") === body) unlinkSync(path);
   };
   process.once("exit", release);
-  for (const sig of SIGNALS) process.once(sig, onSignal);
+  for (const sig of SIGNALS) process.on(sig, onSignal);
   return release;
 }
 

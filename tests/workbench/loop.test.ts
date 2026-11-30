@@ -249,11 +249,24 @@ describe("hardening before try 0 (GST-4282)", () => {
     const l1: L1RunnerConfig = { kind: "l1", task_set: "x", timeout_s: 3600, evals_sha: "2".repeat(40), prepare_argv: ["p"], table_config: "l1/table.json", arm_map: { candidate: "a", best: "b", none: "none" }, vm_usd_per_hour: 0.5, vm_reserve_hours: 2 };
     const ok = loopConfig({ runner: l1, exposure: { kind: "harness", min_rate: 0.5 } });
     for (const runner of [{ ...l1, vm_usd_per_hour: 0 }, { ...l1, vm_reserve_hours: undefined as unknown as number }, { ...l1, table_config: "/abs/table.json" }, { ...l1, table_config: "../table.json" }, { ...l1, table_config: "l1/../../table.json" }]) expect(codes({ ...ok, runner })).toEqual(["E_LOOP_CONFIG"]);
-    expect(l1VmMicros(l1, 6)).toBe(3_000_000);
+    expect(l1VmMicros(l1, 6)).toBe(4_000_000);
     expect(l1VmMicros(l1, 5)).toBe(3_000_000);
+    expect(l1VmMicros({ vm_usd_per_hour: 1, vm_reserve_hours: 0.5 }, 1)).toBe(4 * 500_000);
     const frozen = checkLoop(ok).frozen!;
-    expect(frozen.try_worst_micros).toBe(38 * 2_000_000 + 2 * 3_000_000);
+    expect(frozen.try_worst_micros).toBe(38 * 2_000_000 + 2 * 4_000_000);
     expect(codes({ ...ok, runner: { ...l1, vm_usd_per_hour: 4 } })).toEqual(["E_LOOP_TRY_CAP"]);
+  });
+
+  test("a signal that arrives while a harness command runs is left to that command, so the lock stays until the try ends", () => {
+    const dir = scratch();
+    const release = lockLoop(dir);
+    const harness = () => {};
+    process.on("SIGTERM", harness);
+    process.emit("SIGTERM", "SIGTERM");
+    process.off("SIGTERM", harness);
+    expect(existsSync(join(dir, "lock"))).toBe(true);
+    release();
+    expect(existsSync(join(dir, "lock"))).toBe(false);
   });
 
   test("a review-units loop's sealed_root must be absolute", () => {

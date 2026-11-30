@@ -20,7 +20,8 @@ import { HOST_PROVIDERS, newRunId } from "../../skill-eval/cli/call.ts";
 import type { Host } from "../../types.ts";
 import { allowanceMicros, SESSION_ALLOWANCE } from "../../skill-eval/cli/dry-run.ts";
 import { DEFAULT_POLICY, loadPolicy, modelProblem, providerOf, type LoadedPolicy } from "../../skill-eval/cli/policy.ts";
-import { adapterSha256, dockerRig } from "../../skill-eval/cli/run-host.ts";
+import { adapterSha256, dockerRig, type HostRig } from "../../skill-eval/cli/run-host.ts";
+import { IsolationError, type AgentSession, type Sandbox } from "../sandbox.ts";
 import { dirTreeSha256 } from "../cache.ts";
 import { volatilePathProblem } from "../durable.ts";
 import { checkImagePin, stateRoot } from "../image.ts";
@@ -66,6 +67,7 @@ export const REVIEW_UNITS_HELP = [
   "cap stops always on, gaps listed in arm.json rather than stopping the arm, stops.json for a cap stop, and an --out outside the repo.",
   "--sealed-root names the directory outside the repo that holds a sealed suite.",
   "--lease runs on a lease another command opened (a gstack-evals compare try); a cap stop then exits 10, as compare's does, and any other stop exits 2.",
+  "On SIGTERM a --lease run stops its open sessions, removes their containers and settles the lease before it exits 143.",
   "--plan product-value runs the product-value eval's units (src/trial/review/pv-cli.ts); see review-units --plan product-value --help.",
   "--plan eng-review runs the plan-eng-review intentions eval's units (src/trial/review/er-cli.ts); see review-units --plan eng-review --help.",
   "",
@@ -530,17 +532,54 @@ async function reviewUnits(argv: string[], io: Io, env: Env): Promise<number> {
   const codexConfig = codexArms ? Object.fromEntries(Object.entries(codexArms.arms).filter(([, a]) => Object.keys(a.gstack_config).length).map(([name, a]) => [name, a.gstack_config])) : {};
   const gstackConfig = { ...(ceo && specs.some((a) => a.name === ENFORCED_ARM) ? { [ENFORCED_ARM]: GATE_CONFIG } : {}), ...codexConfig };
   const rig = dockerRig(call, { env: upstream !== null ? { ...env, ANTHROPIC_API_KEY: "stub-not-a-key", OPENAI_API_KEY: "stub-not-a-key", OPENROUTER_API_KEY: "stub-not-a-key" } : env, skill: null, skills, nonce: randomBytes(6).toString("hex"), cap, ...(held ? { lease: held.lease_id } : {}), ...(lens || host === "codex" ? { voice: false } : {}), ...(Object.keys(gstackConfig).length ? { gstackConfig } : {}), ...(upstream !== null ? { upstream } : {}), ...(host === "codex" ? { requestFields: ["reasoning"] } : {}) });
+  const stoppable = held ? stoppableRig(rig) : null;
+  const used = stoppable?.rig ?? rig;
+  const onTerm = () => void stoppable!.terminate().finally(() => process.exit(143));
+  if (stoppable) process.once("SIGTERM", onTerm);
   let run: Awaited<ReturnType<typeof runReviewUnits>>;
   try {
-    run = await runReviewUnits({ host, ...(codexArms ? { codex: codexArms } : {}), suite: { id: suite.id, sha256: loaded.sha256, sealed: suite.sealed, sealedCatalogs, ...(bound ?? {}) }, units: prepared, arms, models, passes, parallel, timeoutS, cap, allowanceMicros: allowance, runId, out, date, policy: policy as LoadedPolicy, keyBase: { image_digest: rig.imageDigest, recipe: recipeHash(recipeInputs()), host_version: null, adapter_sha256: adapterSha256(host), isolation: "docker" }, journal: rig.recovery?.journal ?? null, reuse: resume ? readReviewJournal(out) : new Map(), repair: flags.has("--repair"), ...(severityMap ? { severityMap } : {}), ...(lens ? { plan: { lens: ceo ? CEO_LENS : lens } } : {}), ...(armModels.size ? { armModels: Object.fromEntries(armModels) } : {}), maxTurns, backgroundWaitS, ...(sessionKind ? { sessionKind: "unattended" as const } : {}), ...(readerMap && "map" in readerMap ? { readers: { map: readerMap.map, sha256: readerMap.sha256 } } : {}), ...(capStops ? { capStops: true } : {}), env }, rig, (line) => io.err(line));
+    run = await runReviewUnits({ host, ...(codexArms ? { codex: codexArms } : {}), suite: { id: suite.id, sha256: loaded.sha256, sealed: suite.sealed, sealedCatalogs, ...(bound ?? {}) }, units: prepared, arms, models, passes, parallel, timeoutS, cap, allowanceMicros: allowance, runId, out, date, policy: policy as LoadedPolicy, keyBase: { image_digest: rig.imageDigest, recipe: recipeHash(recipeInputs()), host_version: null, adapter_sha256: adapterSha256(host), isolation: "docker" }, journal: rig.recovery?.journal ?? null, reuse: resume ? readReviewJournal(out) : new Map(), repair: flags.has("--repair"), ...(severityMap ? { severityMap } : {}), ...(lens ? { plan: { lens: ceo ? CEO_LENS : lens } } : {}), ...(armModels.size ? { armModels: Object.fromEntries(armModels) } : {}), maxTurns, backgroundWaitS, ...(sessionKind ? { sessionKind: "unattended" as const } : {}), ...(readerMap && "map" in readerMap ? { readers: { map: readerMap.map, sha256: readerMap.sha256 } } : {}), ...(capStops ? { capStops: true } : {}), env }, used, (line) => io.err(line));
   } finally {
-    const closed = await rig.close();
+    if (stoppable) process.off("SIGTERM", onTerm);
+    const closed = await used.close();
     io.out("lease " + closed.lease_id + " settled: " + usd(closed.committed) + " committed, " + closed.unknown + " unknown calls");
   }
   for (const s of run.stale) io.err(s.code + " " + s.message + "\n  fix: " + s.fix);
   for (const [id, counts] of Object.entries(run.outcomes)) io.out(id + ": " + Object.entries(counts).map(([k, v]) => k + " " + v).join(", "));
   io.out("spent " + usd(run.spent) + "; arms under " + join(out, "arms"));
   return reviewUnitsExit(run, held !== null);
+}
+
+/**
+ * The rig a --lease run uses, so its caller (compare, at a try's deadline) can stop it with SIGTERM and leave nothing
+ * running: terminate() refuses new agent sessions, stops every open one (its container goes) and closes the rig once,
+ * which stops the proxy, reconciles its journal and settles the lease. close() returns that same closing.
+ */
+export function stoppableRig(rig: HostRig): { rig: HostRig; terminate: () => ReturnType<HostRig["close"]> } {
+  const live = new Set<AgentSession>();
+  let stopping = false;
+  let closing: ReturnType<HostRig["close"]> | null = null;
+  const close = () => (closing ??= rig.close());
+  const track = (sandbox: Sandbox): Sandbox => ({
+    ...sandbox,
+    agent: (task, o) => {
+      if (stopping) throw new IsolationError("review-units is stopping on SIGTERM; no new session starts");
+      const session = sandbox.agent(task, o);
+      live.add(session);
+      return { ...session, stop: () => (live.delete(session), session.stop()) };
+    },
+  });
+  return {
+    rig: { ...rig, sandbox: (arm, calibration, model) => track(rig.sandbox(arm, calibration, model)), judgeSandbox: () => track(rig.judgeSandbox()), close },
+    terminate: () => {
+      stopping = true;
+      for (const session of [...live]) {
+        live.delete(session);
+        session.stop();
+      }
+      return close();
+    },
+  };
 }
 
 /** review-units' exit: 0 when no arm stopped, 2 for any stop, and 10 for a cap stop on a --lease run, the exit compare's spend contract (src/runner/spend.ts) gives a cap stop. */
