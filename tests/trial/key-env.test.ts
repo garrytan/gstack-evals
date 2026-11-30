@@ -8,7 +8,7 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { harborEnv } from "../../lanes/decision-routing/host/controller.ts";
-import { dropKeyEnv, fixtureEnvProblem, isKeyEnv, KEY_SHAPE, keylessEnv, KNOWN_KEY_ENV, trialEnv, TrialEnvError, type EnvRole } from "../../src/trial/env.ts";
+import { dropKeyEnv, fixtureEnvProblem, HARBOR_KEEP_ENV, isKeyEnv, KEY_SHAPE, keylessEnv, KNOWN_KEY_ENV, trialEnv, TrialEnvError, type EnvRole } from "../../src/trial/env.ts";
 
 const TOP = join(import.meta.dir, "../..");
 /** The key names configured on this project's machines (Capy project env, 2026-11-22). */
@@ -84,7 +84,7 @@ describe("every lane uses it", () => {
     }
   });
   /** The shell form of KEY_SHAPE: every name in the caller's env that looks like a key, as env -u flags. */
-  const KEYUNSET = "keyunset=$(compgen -e | { grep -iE '" + KEY_SHAPE.source + "' || true; } | sed 's/^/-u /' | tr '\\n' ' ')";
+  const KEYUNSET = "keyunset=$(compgen -e | { grep -iE '" + KEY_SHAPE.source + "' || true; } | { grep -vxE '" + HARBOR_KEEP_ENV.join("|") + "' || true; } | sed 's/^/-u /' | tr '\\n' ' ')";
 
   // Value: protects=a shell harbor run line drops every name shaped like a key, not only the listed ones; fails_when=a script runs harbor without env $keyunset, defines it from a pattern other than KEY_SHAPE, or the definition lets AWS_ACCESS_KEY_ID through; why_new=the env -u lists named keys only, so AWS_* or a future *_KEY_ID on a runner reached Harbor; seam=the keyunset line before each harbor run; no_claim=the scripts run end to end
   test("each shell harbor run line also unsets every name shaped like a key", () => {
@@ -98,11 +98,12 @@ describe("every lane uses it", () => {
       });
     }
     const planted = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "R2_ACCESS_KEY_ID", "EVAL_ARCHIVE_S3_BUCKET", "EVAL_ARCHIVE_AGE_IDENTITY", "NEWVENDOR_API_KEY"];
-    const env = { PATH: process.env.PATH ?? "/usr/bin:/bin", KEEP_ME: "1", ...Object.fromEntries(planted.map((k) => [k, "planted-not-a-key"])) };
+    const env = { PATH: process.env.PATH ?? "/usr/bin:/bin", KEEP_ME: "1", ...Object.fromEntries(HARBOR_KEEP_ENV.map((k) => [k, "planted-management-token"])), ...Object.fromEntries(planted.map((k) => [k, "planted-not-a-key"])) };
     const r = spawnSync("bash", ["-c", "set -euo pipefail; " + KEYUNSET + "; env $keyunset bash -c 'compgen -e'"], { env, encoding: "utf8" });
     expect(r.status).toBe(0);
     const left = r.stdout.split("\n");
     expect(left).toContain("KEEP_ME");
+    for (const k of HARBOR_KEEP_ENV) expect(left).toContain(k);
     expect(planted.filter((k) => left.includes(k))).toEqual([]);
   });
 });

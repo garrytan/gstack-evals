@@ -50,6 +50,9 @@ export const KNOWN_KEY_ENV: readonly string[] = [
 /** A name shaped like a secret, whoever issued it: anything ending in KEY, KEY_ID, TOKEN, SECRET, PASSWORD or IDENTITY, and any AGENTRUN_ or EVAL_ARCHIVE_ setting. */
 export const KEY_SHAPE = /(KEY|KEY_ID|TOKEN|SECRET|PASSWORD|IDENTITY)$|^(AGENTRUN|EVAL_ARCHIVE)_/i;
 
+/** Harbor-side management credentials for our own proxies, which the shell harbor launchers keep even though they look like keys (the judge hooks read it in the Harbor process). */
+export const HARBOR_KEEP_ENV: readonly string[] = ["HM_JUDGE_MGMT_TOKEN"];
+
 /** Whether a Harbor process or a session must not carry this name: a known key, or one shaped like a secret. */
 export const isKeyEnv = (name: string): boolean => KNOWN_KEY_ENV.includes(name) || KEY_SHAPE.test(name);
 

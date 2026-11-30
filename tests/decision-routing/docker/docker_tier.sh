@@ -29,7 +29,7 @@ for id in "$@"; do
   "tasks": [{ "path": "$tasks/$id" }]
 }
 JSON
-  keyunset=$(compgen -e | { grep -iE '(KEY|KEY_ID|TOKEN|SECRET|PASSWORD|IDENTITY)$|^(AGENTRUN|EVAL_ARCHIVE)_' || true; } | sed 's/^/-u /' | tr '\n' ' ')
+  keyunset=$(compgen -e | { grep -iE '(KEY|KEY_ID|TOKEN|SECRET|PASSWORD|IDENTITY)$|^(AGENTRUN|EVAL_ARCHIVE)_' || true; } | { grep -vxE 'HM_JUDGE_MGMT_TOKEN' || true; } | sed 's/^/-u /' | tr '\n' ' ')
   env $keyunset-u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN -u OPENAI_API_KEY -u OPENROUTER_API_KEY -u TYPESAFE_API_KEY -u GEMINI_API_KEY -u GOOGLE_API_KEY -u XAI_API_KEY -u DEEPSEEK_API_KEY -u UBICLOUD_API_KEY -u EXA_API_KEY -u AGENTRUN_API_KEY -u AGENTRUN_BASE_URL -u EVAL_ARCHIVE_S3_ENDPOINT -u EVAL_ARCHIVE_S3_BUCKET -u EVAL_ARCHIVE_S3_REGION -u EVAL_ARCHIVE_S3_ACCESS_KEY_ID -u EVAL_ARCHIVE_S3_SECRET_ACCESS_KEY -u EVAL_ARCHIVE_AGE_IDENTITY DR_PROXY_BASE=http://127.0.0.1:9 HARBOR_TELEMETRY=0 PYTHONPATH="$here:$agent" harbor run -c "$out/$id.job.json" > "$out/$id.harbor.log" 2>&1 || true
   reward=$(find "$out/harbor/oracle-$id" -name reward.txt -path '*verifier*' | head -1 | xargs -r cat)
   probe=$(find "$out/harbor/oracle-$id" -name oracle-probe.json | head -1)
