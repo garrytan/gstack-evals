@@ -5,8 +5,8 @@
 // - start: the runner builds each arm's command line for the unit (the same plan compare try --dry-run prints);
 // - exposure: each gstack arm's command names the skill at its sha (review units) or the arm the L1 launcher runs, the none
 //   arm names no gstack sha, and the loop's exposure detector (src/workbench/arms.ts exposed) fires on a sample that holds
-//   its patterns and stays quiet on an empty session; the sample comes from the fake host's pattern sampler
-//   (src/adapters/_fake/host.ts sampleMatch);
+//   its patterns, one per line in either order, and stays quiet on an empty session; the samples come from the fake host's
+//   pattern sampler (src/adapters/_fake/host.ts sampleMatch);
 // - grader: a native grader reads the harness's own outcome and rejects a session with no outcome; a command grader runs
 //   its pinned command on a one-session file and must score it, and must score nothing from a malformed file;
 // - judge: a loop's grader is deterministic, so its judge line names the grader.
@@ -14,16 +14,44 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { sampleMatch } from "../adapters/_fake/host.ts";
+import type { ReasonCode } from "../errors/codes.ts";
 import type { SpendLease } from "../runner/spend.ts";
 import { exposed, l1Runner, reviewUnitsRunner, type ArmRunner, type ArmSession } from "../workbench/arms.ts";
-import type { ArmRole, LoopConfig } from "../workbench/loop.ts";
+import { LogError, readLog, type LogRow } from "../workbench/log.ts";
+import { checkLoop, type ArmRole, type Frozen, type LoopConfig } from "../workbench/loop.ts";
+import { loopPaths } from "../workbench/ops.ts";
 import { UNITS_PER_TARGET, type Read, type SmokeTarget, type SmokeUnit } from "./target.ts";
 
-/** Loop dirs under a compare root (<root>/<skill>/<loop id>) whose attempt log has no close row. */
+export type LoopRead = { ok: true; config: LoopConfig } | { ok: false; closed: boolean; code: ReasonCode; message: string };
+
+/**
+ * A loop as compare reads it: the attempt log's hash chain verifies, it opens with its open row, loop.json still hashes to
+ * the config that row froze, and no close row ends it. The same checks compare try makes before it spends.
+ */
+export function readLoop(dir: string): LoopRead {
+  const paths = loopPaths(dir);
+  if (!existsSync(paths.config) || !existsSync(paths.log)) return { ok: false, closed: false, code: "E_USAGE", message: dir + " is not an open loop (no loop.json and attempts.jsonl); open it with gstack-evals compare open" };
+  let rows: LogRow[];
+  try {
+    rows = readLog(paths.log, paths.archive);
+  } catch (e) {
+    return { ok: false, closed: false, code: e instanceof LogError ? e.code : "E_LOG_CHAIN", message: (e as Error).message };
+  }
+  if (rows[0]?.kind !== "open") return { ok: false, closed: false, code: "E_LOG_CHAIN", message: paths.log + " does not start with its open row" };
+  const config = JSON.parse(readFileSync(paths.config, "utf8")) as LoopConfig;
+  if (checkLoop(config).frozen?.config_sha256 !== (rows[0].frozen as Frozen | undefined)?.config_sha256) return { ok: false, closed: false, code: "E_LOOP_CONFIG", message: paths.config + " changed after the loop opened; a loop's config is frozen at open" };
+  if (rows.some((r) => r.kind === "close")) return { ok: false, closed: true, code: "E_LOOP_CLOSED", message: "loop " + config.loop_id + " is closed; a closed loop spends nothing more" };
+  return { ok: true, config };
+}
+
+/** Loop dirs under a compare root (<root>/<skill>/<loop id>) that are not closed; one that cannot be read is kept so its target fails. */
 export function openLoops(root: string): string[] {
   if (!existsSync(root)) return [];
   const dirs = readdirSync(root, { withFileTypes: true }).filter((d) => d.isDirectory()).flatMap((s) => readdirSync(join(root, s.name), { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => join(root, s.name, d.name)));
-  return dirs.filter((d) => existsSync(join(d, "loop.json")) && existsSync(join(d, "attempts.jsonl")) && !readFileSync(join(d, "attempts.jsonl"), "utf8").split("\n").some((l) => l.includes('"kind":"close"'))).sort();
+  return dirs.filter((d) => existsSync(join(d, "loop.json")) && existsSync(join(d, "attempts.jsonl"))).filter((d) => {
+    const r = readLoop(d);
+    return r.ok || !r.closed;
+  }).sort();
 }
 
 export function loopRunner(c: LoopConfig, root: string): ArmRunner {
@@ -34,7 +62,9 @@ const session = (u: SmokeUnit, arm: string, over: Partial<ArmSession>): ArmSessi
 
 /** A loop's Tier 0 target; scratch is a directory the caller made and removes after the run. */
 export function loopTarget(dir: string, root: string, scratch: string): SmokeTarget {
-  const c = JSON.parse(readFileSync(join(dir, "loop.json"), "utf8")) as LoopConfig;
+  const read = readLoop(dir);
+  if (!read.ok) throw new Error(read.code + " " + read.message);
+  const c = read.config;
   const runner = loopRunner(c, root);
   const units = c.dev_slice.tasks.slice(0, UNITS_PER_TARGET).map((id) => ({ id, statement: "dev task " + id }));
   const shaOf = (arm: string) => (arm === "none" ? null : c.skill.base_sha);
@@ -43,14 +73,16 @@ export function loopTarget(dir: string, root: string, scratch: string): SmokeTar
     const e = c.exposure;
     if (!e) return "the loop has no exposure detector";
     if (e.kind === "harness") return exposed(e, session(u, arm, {})) && !exposed(e, session(u, arm, { opened: false })) ? null : "the harness detector does not tell an opened session from an unopened one";
-    const patterns = [e.procedure_pattern, ...(e.kind === "transcript-regex" ? [e.open_pattern] : [])];
-    const sample = patterns.map(sampleMatch);
-    if (sample.includes(null)) return null;
-    const file = join(scratch, u.id + "-" + arm + ".txt");
-    writeFileSync(file, sample.join("\n"));
-    writeFileSync(file + ".empty", "");
-    const hit = exposed(e, session(u, arm, { transcript: file }));
-    const quiet = !exposed(e, session(u, arm, { transcript: file + ".empty" }));
+    const samples = (e.kind === "transcript-regex" ? [e.open_pattern, e.procedure_pattern] : [e.procedure_pattern]).map(sampleMatch);
+    if (samples.includes(null)) return null;
+    const work = mkdtempSync(join(scratch, "exposure-"));
+    const orders = samples.length === 2 ? [samples, [...samples].reverse()] : [samples];
+    const hit = orders.some((order, i) => {
+      writeFileSync(join(work, "order-" + i + ".txt"), order.join("\n"));
+      return exposed(e, session(u, arm, { transcript: join(work, "order-" + i + ".txt") }));
+    });
+    writeFileSync(join(work, "empty.txt"), "");
+    const quiet = !exposed(e, session(u, arm, { transcript: join(work, "empty.txt") }));
     return hit && quiet ? null : "the loop's exposure detector " + (hit ? "fires on an empty session" : "does not fire on a sample of its own patterns");
   };
   const g = c.grader;
@@ -81,7 +113,7 @@ export function loopTarget(dir: string, root: string, scratch: string): SmokeTar
     units,
     arms: c.arms,
     start: (arm, u) => {
-      const argv = runner.plan({ dir: join(scratch, u.id), arms: [{ role: arm as ArmRole, sha: shaOf(arm) }], models: c.models, tasks: [u.id], trials: 1, lease, allowance_usd: c.session_allowance_usd, record: "<record>", ledger: "<ledger>" });
+      const argv = runner.plan({ dir: mkdtempSync(join(scratch, "plan-")), arms: [{ role: arm as ArmRole, sha: shaOf(arm) }], models: c.models, tasks: [u.id], trials: 1, lease, allowance_usd: c.session_allowance_usd, record: "<record>", ledger: "<ledger>" });
       return { send: null, spec: argv.map((a) => a.join(" ")).join("\n") };
     },
     reply: () => "",

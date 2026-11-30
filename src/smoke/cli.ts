@@ -3,7 +3,7 @@
 // seconds: every non-frozen lane's arms and judge, and every open workbench loop's arms, on 3 fixed units against a fake
 // upstream (target.ts). Tier 1 is real models, 1 unit per arm and model, for one workbench loop, inside the try's cap on
 // the loop's own item (tier1.ts).
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { REPO_ROOT } from "../cli.ts";
@@ -13,9 +13,8 @@ import { openLocalLedger } from "../runner/ledger/local.ts";
 import { usd } from "../runner/ledger/money.ts";
 import { ledgerPath, recordPath } from "../runner/ledger/paths.ts";
 import { createSpend } from "../runner/spend.ts";
-import type { LoopConfig } from "../workbench/loop.ts";
 import { LANE_TARGETS } from "./lanes.ts";
-import { loopRunner, loopTarget, openLoops } from "./loops.ts";
+import { loopRunner, loopTarget, openLoops, readLoop } from "./loops.ts";
 import { activeLanes, changedFiles, frozenLanes, laneFolders, lanesForChanges } from "./select.ts";
 import { runTier0, type CheckLine, type SmokeTarget } from "./target.ts";
 import { admitTier1, planTier1, runTier1 } from "./tier1.ts";
@@ -153,9 +152,12 @@ async function tier1(flags: Map<string, string>, io: Io, env: Record<string, str
   for (const f of ["--lanes", "--changed", "--base", "--loops"]) if (flags.has(f)) return usage(io, f + " is a tier 0 flag");
   const dir = flags.get("--loop");
   if (!dir) return usage(io, "--tier 1 needs --loop <loop dir>");
-  const configPath = join(resolve(dir), "loop.json");
-  if (!existsSync(configPath) || !existsSync(join(resolve(dir), "attempts.jsonl"))) return usage(io, resolve(dir) + " is not an open loop (no loop.json and attempts.jsonl); open it with gstack-evals compare open");
-  const c = JSON.parse(readFileSync(configPath, "utf8")) as LoopConfig;
+  const read = readLoop(resolve(dir));
+  if (!read.ok) {
+    io.err(read.code + " " + read.message);
+    return 2;
+  }
+  const c = read.config;
   const planned = planTier1(c);
   if (!planned.ok) {
     io.err(planned.code + " " + planned.message);

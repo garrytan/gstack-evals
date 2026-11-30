@@ -3,7 +3,7 @@
 // code, and an open workbench loop's arms are checked through its runner.
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { REPO_ROOT } from "../../src/cli.ts";
@@ -173,6 +173,36 @@ describe("workbench loops", () => {
     const r = await runTier0([loopTarget(dir, REPO_ROOT, tmp("smoke-scratch-"))]);
     expect(codes(r.lines)).toEqual(["E_SMOKE_EXPOSURE"]);
     expect(r.lines.filter((l) => !l.ok).map((l) => l.arm).sort()).toEqual(["best", "best", "best", "candidate", "candidate", "candidate"]);
+  });
+
+  test("a detector whose anchors need the open line first, or the procedure line first, passes", async () => {
+    for (const [open_pattern, procedure_pattern] of [["^OPENED", "PROCEDURE$"], ["OPENED$", "^PROCEDURE"]]) {
+      const root = tmp("smoke-loop-");
+      const { dir } = loopAt(root, { exposure: { kind: "transcript-regex", open_pattern, procedure_pattern, min_rate: 0.5 } });
+      const r = await runTier0([loopTarget(dir, REPO_ROOT, tmp("smoke-scratch-"))]);
+      expect(r.lines.filter((l) => !l.ok)).toEqual([]);
+    }
+  });
+
+  test("dev task ids that hold a slash, as review-unit ids do, pass", async () => {
+    const root = tmp("smoke-loop-");
+    const dev = loopConfig().dev_slice;
+    const tasks = dev.tasks.map((_, i) => "garrytan/gstack#" + (3593 + i) + "@89156431975e");
+    const { dir } = loopAt(root, { dev_slice: { ...dev, tasks } });
+    const r = await runTier0([loopTarget(dir, REPO_ROOT, tmp("smoke-scratch-"))]);
+    expect(r.lines.filter((l) => !l.ok)).toEqual([]);
+    expect(new Set(r.lines.map((l) => l.unit))).toEqual(new Set(tasks.slice(0, 3)));
+  });
+
+  test("a loop whose loop.json changed after it opened stays listed and fails its target", async () => {
+    const root = tmp("smoke-loop-");
+    const { dir } = loopAt(root);
+    const config = JSON.parse(readFileSync(join(dir, "loop.json"), "utf8"));
+    writeFileSync(join(dir, "loop.json"), JSON.stringify({ ...config, per_try_cap_usd: config.per_try_cap_usd + 1 }));
+    expect(openLoops(join(root, "loops"))).toEqual([dir]);
+    const c = capture();
+    expect(await smokeCli(["--lanes", "day-one", "--loops", join(root, "loops")], c.io)).toBe(2);
+    expect([...c.out, ...c.err].some((l) => l.includes("E_SMOKE_TARGET") && l.includes("E_LOOP_CONFIG"))).toBe(true);
   });
 
   test("--loops adds every open loop under a compare root to tier 0", async () => {

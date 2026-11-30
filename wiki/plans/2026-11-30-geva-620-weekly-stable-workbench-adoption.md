@@ -1,3 +1,19 @@
+---
+id: 2026-11-30-geva-620-weekly-stable-workbench-adoption
+kind: plan
+title: How the weekly stable number adopts the shared eval workbench
+summary: "The weekly stable lane moves to the workbench's dated pricing, spend call and raw-output archive at its next pre-run change, between weeks, with its scorer frozen."
+author: GEVA-620
+model: anthropic/claude-opus-5-5
+captain: GEVA-2
+date: 2026-11-30
+status: open
+links:
+  - 2026-11-22-geva-573-weekly-stable-prereg
+  - 2026-11-29-geva-612-weekly-stable-pre-run-change-6
+  - https://github.com/garrytan/gstack-evals/pull/485
+---
+
 # How the weekly stable number adopts the shared eval workbench
 
 The weekly stable number (lanes/weekly-stable) moves onto the workbench's shared pricing, spend call and raw-output archive at its next planned pre-run change, and not before. Its scorer stays frozen, so every week's verdict reads the same way before and after the move and the week-to-week series stays comparable.

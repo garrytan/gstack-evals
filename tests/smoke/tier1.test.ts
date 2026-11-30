@@ -2,7 +2,7 @@
 // on the loop's own item, and a failed smoke that spends nothing more. The arm runner is a fake that meters each session into
 // its own L1-style ledger file, so each lease settles from a metered journal; no model is called.
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ledgerStatus, recordApproval } from "../../src/runner/ledger/ledger.ts";
@@ -11,7 +11,7 @@ import { smokeCli } from "../../src/smoke/cli.ts";
 import { admitTier1, planTier1, runTier1, type Tier1Plan } from "../../src/smoke/tier1.ts";
 import type { ArmRequest, ArmRunner, ArmSession } from "../../src/workbench/arms.ts";
 import { checkLoop, type LoopConfig } from "../../src/workbench/loop.ts";
-import { openLoop, type LoopDeps } from "../../src/workbench/ops.ts";
+import { closeLoop, openLoop, type LoopDeps } from "../../src/workbench/ops.ts";
 import { loopConfig } from "../workbench/helpers.ts";
 
 const dirs: string[] = [];
@@ -145,7 +145,7 @@ describe("tier 1 command", () => {
     writeFileSync(join(root, "loop.json"), JSON.stringify(config));
     const deps: LoopDeps = { root, record, ledger: join(root, "ledger.sqlite"), local: () => null, out: () => {}, err: () => {} };
     expect(openLoop(join(root, "loop.json"), join(root, "loops"), deps)).toBe(0);
-    return { dir: join(root, "loops", config.skill.name, config.loop_id), record };
+    return { dir: join(root, "loops", config.skill.name, config.loop_id), record, deps };
   }
 
   test("without --run it prints the plan and the admission, and spends nothing", async () => {
@@ -157,6 +157,20 @@ describe("tier 1 command", () => {
     expect(out.at(-1)).toBe("admitted on loop-review-r1; nothing was spent (add --run to spend)");
     expect(ledgerStatus(record, "loop-review-r1")[0]).toMatchObject({ committed_micros: 0, open_lease: null });
     expect(err).toEqual([]);
+  });
+
+  test("a closed loop, or one whose loop.json changed after it opened, is refused before any admission", async () => {
+    const closed = opened(2000);
+    expect(closeLoop(closed.dir, "done", closed.deps)).toBe(0);
+    const edited = opened(2000);
+    const config = JSON.parse(readFileSync(join(edited.dir, "loop.json"), "utf8")) as LoopConfig;
+    writeFileSync(join(edited.dir, "loop.json"), JSON.stringify({ ...config, per_try_cap_usd: config.per_try_cap_usd + 1 }));
+    for (const [{ dir, record }, code] of [[closed, "E_LOOP_CLOSED"], [edited, "E_LOOP_CONFIG"]] as const) {
+      const err: string[] = [];
+      expect(await smokeCli(["--tier", "1", "--loop", dir, "--record", record, "--run"], { out: () => {}, err: (x) => err.push(x) }, {})).toBe(2);
+      expect(err[0]).toStartWith(code + " ");
+      expect(ledgerStatus(record, "loop-review-r1")[0]).toMatchObject({ committed_micros: 0, open_lease: null });
+    }
   });
 
   test("tier flags are checked: tier 1 needs an open loop, and tier 0 flags are refused", async () => {
