@@ -532,7 +532,11 @@ async function reviewUnits(argv: string[], io: Io, env: Env): Promise<number> {
   const codexConfig = codexArms ? Object.fromEntries(Object.entries(codexArms.arms).filter(([, a]) => Object.keys(a.gstack_config).length).map(([name, a]) => [name, a.gstack_config])) : {};
   const gstackConfig = { ...(ceo && specs.some((a) => a.name === ENFORCED_ARM) ? { [ENFORCED_ARM]: GATE_CONFIG } : {}), ...codexConfig };
   const build = () => dockerRig(call, { env: upstream !== null ? { ...env, ANTHROPIC_API_KEY: "stub-not-a-key", OPENAI_API_KEY: "stub-not-a-key", OPENROUTER_API_KEY: "stub-not-a-key" } : env, skill: null, skills, nonce: randomBytes(6).toString("hex"), cap, ...(held ? { lease: held.lease_id } : {}), ...(lens || host === "codex" ? { voice: false } : {}), ...(Object.keys(gstackConfig).length ? { gstackConfig } : {}), ...(upstream !== null ? { upstream } : {}), ...(host === "codex" ? { requestFields: ["reasoning"] } : {}) });
-  const guarded = held ? guardedRig(build) : null;
+  const guarded = held ? await guardedRig(build) : null;
+  if (guarded?.terminated) {
+    await guarded.terminated;
+    return 143;
+  }
   const used = guarded?.rig ?? build();
   let run: Awaited<ReturnType<typeof runReviewUnits>>;
   try {
@@ -551,17 +555,19 @@ async function reviewUnits(argv: string[], io: Io, env: Env): Promise<number> {
 /**
  * Builds a --lease run's rig with its SIGTERM handler already in place, so a SIGTERM compare sends while the rig is being
  * set up (the proxy container and its network) is held until setup returns and then stops the rig and exits 143, instead
- * of ending the process with them left running. A setup that throws removes the handler, its own undo having run.
- * release() removes it once the run has closed its rig.
+ * of ending the process with them left running. Setup is synchronous, so the runtime hands a signal that arrived during it
+ * to the handler only on a later turn of the event loop: guardedRig yields one turn before it returns, and terminated is
+ * the stopping rig's close when a signal came by then, so the caller starts no run. A setup that throws removes the
+ * handler, its own undo having run. release() removes it once the run has closed its rig.
  */
-export function guardedRig(build: () => HostRig, exit: (code: number) => void = (code) => process.exit(code)): { rig: HostRig; release: () => void } {
+export async function guardedRig(build: () => HostRig, exit: (code: number) => void = (code) => process.exit(code)): Promise<{ rig: HostRig; release: () => void; terminated: Promise<void> | null }> {
   let stoppable: ReturnType<typeof stoppableRig> | null = null;
-  let terminating = false;
-  const terminate = () => void stoppable!.terminate().finally(() => exit(143));
+  let signalled = false;
+  let terminated: Promise<void> | null = null;
+  const terminate = () => (terminated ??= stoppable!.terminate().then(() => undefined).finally(() => exit(143)));
   const onTerm = () => {
-    if (terminating) return;
-    terminating = true;
-    if (stoppable) terminate();
+    signalled = true;
+    if (stoppable) void terminate();
   };
   process.on("SIGTERM", onTerm);
   try {
@@ -570,8 +576,9 @@ export function guardedRig(build: () => HostRig, exit: (code: number) => void = 
     process.off("SIGTERM", onTerm);
     throw e;
   }
-  if (terminating) terminate();
-  return { rig: stoppable.rig, release: () => process.off("SIGTERM", onTerm) };
+  if (signalled) void terminate();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  return { rig: stoppable.rig, release: () => process.off("SIGTERM", onTerm), terminated };
 }
 
 /**

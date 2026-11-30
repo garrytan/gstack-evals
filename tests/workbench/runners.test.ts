@@ -544,26 +544,34 @@ describe("final hardening before try 0 (GST-4300)", () => {
     expect(String(failed)).toMatch(/L1 step 2 .* exited 7/);
   });
 
-  test("review-units holds a SIGTERM that arrives during rig setup and stops the rig once setup returns; a setup that throws removes the handler", async () => {
+  test("review-units holds a SIGTERM that arrives during rig setup, real or emitted, and stops the rig before any run starts; a setup that throws removes the handler", async () => {
     const before = process.listeners("SIGTERM").length;
-    let closes = 0;
-    let exited: (code: number) => void = () => {};
-    const exit = new Promise<number>((resolve) => (exited = resolve));
-    let during = 0;
-    const g = guardedRig(() => {
-      during = process.listeners("SIGTERM").length;
-      process.emit("SIGTERM", "SIGTERM");
-      return { sandbox: () => ({}), judgeSandbox: () => ({}), close: async () => (closes++, { committed: 0, unknown: 0, lease_id: "l" }) } as never;
-    }, (code) => exited(code));
-    expect(during).toBe(before + 1);
-    expect(await exit).toBe(143);
-    expect(closes).toBe(1);
-    expect(() => g.rig.sandbox("best", false).agent("a", {} as never)).toThrow(/stopping on SIGTERM/);
-    g.release();
-    expect(process.listeners("SIGTERM")).toHaveLength(before);
-    expect(() => guardedRig(() => {
+    for (const send of [() => process.emit("SIGTERM", "SIGTERM"), () => process.kill(process.pid, "SIGTERM")]) {
+      let closes = 0;
+      const exits: number[] = [];
+      let during = 0;
+      const g = await guardedRig(() => {
+        during = process.listeners("SIGTERM").length;
+        send();
+        return { sandbox: () => ({}), judgeSandbox: () => ({}), close: async () => (closes++, { committed: 0, unknown: 0, lease_id: "l" }) } as never;
+      }, (code) => exits.push(code));
+      expect(during).toBe(before + 1);
+      expect(g.terminated).not.toBeNull();
+      await g.terminated;
+      expect(exits).toEqual([143]);
+      expect(closes).toBe(1);
+      expect(() => g.rig.sandbox("best", false).agent("a", {} as never)).toThrow(/stopping on SIGTERM/);
+      g.release();
+      expect(process.listeners("SIGTERM")).toHaveLength(before);
+    }
+    const quiet = await guardedRig(() => ({ sandbox: () => ({}), judgeSandbox: () => ({}), close: async () => ({ committed: 0, unknown: 0, lease_id: "l" }) }) as never, () => {
+      throw new Error("no signal came, so nothing exits");
+    });
+    expect(quiet.terminated).toBeNull();
+    quiet.release();
+    await expect(guardedRig(() => {
       throw new Error("network create failed");
-    })).toThrow(/network create failed/);
+    })).rejects.toThrow(/network create failed/);
     expect(process.listeners("SIGTERM")).toHaveLength(before);
   });
 });

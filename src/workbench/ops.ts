@@ -348,7 +348,7 @@ async function runTryLocked(dir: string, a: TryArgs, deps: LoopDeps): Promise<nu
       for (const role of roles) {
         if (role === "candidate" || cached.has(role + "|" + m.id)) continue;
         const own = fresh.filter((x) => x.model === m.id && x.arm === role);
-        const complete = own.length === c.dev_slice.tasks.length * c.trials_per_task && own.every((x) => x.failure !== "upstream" && x.failure !== "cap_stop");
+        const complete = own.length === c.dev_slice.tasks.length * c.trials_per_task && own.every((x) => x.failure !== "upstream" && x.failure !== "cap_stop" && x.failure !== "contaminated");
         if (complete) writeCachedArm(paths.cache, { key: keyOf(role, m), role, model: m.id, try: s.next.n, sessions: own });
       }
     }

@@ -535,13 +535,15 @@ describe("hardening before try 0 (GST-4282)", () => {
 
 
 describe("final hardening before try 0 (GST-4300)", () => {
-  test("a joint keep where one model has no scored no-gstack session is inconclusive, never a keep", async () => {
+  test("a joint keep where one model has no scored no-gstack session is inconclusive, never a keep, and a contaminated no-gstack arm is rerun, never cached", async () => {
     const models: LoopConfig["models"] = [{ id: "claude-opus-5-5", host: "claude" }, { id: "claude-fable-5-2", host: "claude" }];
     const config = { models, session_allowance_usd: 1, smoke_session_usd: 0.5, decision: { min_effect: 0.3, sd_conservative: 0.3, keep: "joint" as const } };
     const s = await afterTryZero({ config, fake: { calls: [], contaminateNoneModel: "claude-fable-5-2" } });
     expect(await runTry(s.loop, { skill_sha: GOOD, plan: PLAN }, s.deps)).toBe(0);
     const row = s.rows().at(-1)!;
     expect((row.joint as { none_mean: number | null }).none_mean).not.toBeNull();
+    expect(s.fake.calls.at(-1)).toMatchObject({ stage: "grid", arms: ["candidate", "none"] });
+    expect(row.models).toMatchObject([{ model: "claude-opus-5-5", none_reused: false }, { model: "claude-fable-5-2", none_reused: false }]);
     expect(row).toMatchObject({ kind: "result", outcome: "inconclusive", best_after: BASE, joint: { outcome: "inconclusive" } });
   });
 
