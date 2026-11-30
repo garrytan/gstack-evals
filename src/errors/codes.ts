@@ -4783,8 +4783,8 @@ export const CODES = {
   },
   E_LOOP_TRY_CAP: {
     exit: 2,
-    meaning: "A try would pass the quick-look limits: a per-try cap above $100, a try longer than one day, a measured session above the allowance, or a worst case (the smoke plus every grid session at the allowance) above the try cap.",
-    fix: "Trim tasks, trials or models, or lower the allowance, so one try fits $100 and a day.",
+    meaning: "A try would pass the quick-look limits: a per-try cap above $100, a try longer than one day, a measured session above the allowance, or a worst case above the try cap (the full uncached try under default combined seeding, or a non-A/A try or any try-0 baseline-seeding step under baseline_seeding: \"per-arm\").",
+    fix: "Trim tasks, trials or models, lower the allowance, or use baseline_seeding: \"per-arm\" when steady-state tries and each try-0 baseline step fit $100 and a day.",
     side_effects: NO_SPEND,
     retry_safe: true,
     resumable: false,

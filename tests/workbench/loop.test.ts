@@ -305,5 +305,33 @@ describe("hardening before try 0 (GST-4282)", () => {
     expect(outcomeOf({ kind: "delta_above_noise" }, gap, 0.1, 0.9, 0.5)).toBe("inconclusive");
     expect(outcomeOf({ kind: "ci_low_above_zero" }, { ...cmp(-0.3, [-0.5, -0.1]), dropped: ["t9"] }, 0.1, 0.9, 0.5)).toBe("revert");
   });
+
+  test("baseline_seeding per-arm sizes steady-state single-arm tries and each baseline step inside per_try_cap_usd", () => {
+    const tasks = Array.from({ length: 14 }, (_, i) => "garrytan/gstack#" + (200 + i));
+    const base14 = loopConfig({
+      runner: { ...loopConfig().runner, units: tasks } as LoopConfig["runner"],
+      dev_slice: { tasks, task_digests: tasks.map((_, i) => hex(100 + i)) },
+      session_allowance_usd: 5.5,
+      smoke_session_usd: 3.5,
+      decision: { min_effect: 0.25, sd_conservative: 0.3, keep: "per-model" },
+    });
+    expect(codes(base14)).toEqual(["E_LOOP_TRY_CAP"]);
+    expect(codes({ ...base14, baseline_seeding: "combined" })).toEqual(["E_LOOP_TRY_CAP"]);
+    expect(codes({ ...base14, baseline_seeding: "bogus" as unknown as "per-arm" })).toEqual(["E_LOOP_CONFIG"]);
+    const ok = checkLoop({ ...base14, baseline_seeding: "per-arm" });
+    expect(ok.problems).toEqual([]);
+    expect(ok.frozen!.smoke_micros).toBe(11_000_000);
+    expect(ok.frozen!.try_worst_micros).toBe(82_500_000);
+    expect(ok.frozen!.baseline_seeding).toBe("per-arm");
+    expect(codes({ ...base14, baseline_seeding: "per-arm", session_allowance_usd: 7 })).toEqual(["E_LOOP_TRY_CAP"]);
+    const l1: L1RunnerConfig = { kind: "l1", task_set: "x", timeout_s: 3600, evals_sha: "2".repeat(40), prepare_argv: ["p"], table_config: "l1/table.json", arm_map: { candidate: "a", best: "b", none: "none" }, vm_usd_per_hour: 4, vm_reserve_hours: 2 };
+    const l1PerArm = checkLoop(loopConfig({ runner: l1, exposure: { kind: "harness", min_rate: 0.5 }, baseline_seeding: "per-arm" }));
+    expect(l1PerArm.problems).toEqual([]);
+    expect(l1PerArm.frozen!.try_worst_micros).toBe(13 * 2_000_000 + 2 * 32_000_000);
+    expect(l1PerArm.frozen!.seeding_worst_micros).toBe((2 + 36) * 2_000_000 + 4 * 32_000_000);
+    expect(l1PerArm.frozen!.seeding_expected_micros).toBe((2 + 36) * 1_000_000 + 4 * 32_000_000);
+    expect(checkLoop(loopConfig()).frozen!.seeding_worst_micros).toBeUndefined();
+    expect(codes(loopConfig({ runner: { ...l1, vm_usd_per_hour: 5 }, exposure: { kind: "harness", min_rate: 0.5 }, baseline_seeding: "per-arm" }))).toEqual(["E_LOOP_TRY_CAP"]);
+  });
 });
 

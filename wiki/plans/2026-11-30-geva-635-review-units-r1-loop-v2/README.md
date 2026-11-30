@@ -7,7 +7,7 @@ author: GEVA-635
 model: google/gemini-4-neon
 captain: GEVA-2
 date: 2026-11-30
-status: open
+status: superseded
 supersedes:
   - 2026-11-30-geva-633-review-units-r1-loop
 links:

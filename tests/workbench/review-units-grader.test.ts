@@ -401,3 +401,72 @@ describe("the review-units-r1 loop config", () => {
     expect(exposed(e, s(ranSkills, false))).toBe(false);
   });
 });
+
+describe("the review-units-r1 v3 loop plan (per-arm baseline seeding at $5.50 allowance)", () => {
+  const PLAN_V2 = join(ROOT, "wiki/plans/2026-11-30-geva-635-review-units-r1-loop-v2");
+  const PLAN_V3 = join(ROOT, "wiki/plans/2026-11-30-geva-635-review-units-r1-loop-v3");
+  const v2 = JSON.parse(readFileSync(join(PLAN_V2, "loop.json"), "utf8")) as LoopConfig;
+  const config = JSON.parse(readFileSync(join(PLAN_V3, "loop.json"), "utf8")) as LoopConfig;
+  const filled = (): LoopConfig => ({
+    ...config,
+    runner: {
+      ...config.runner,
+      sources: ["garrytan/gstack=/tmp/gstack"],
+      evals_sha: "a".repeat(40),
+    } as LoopConfig["runner"],
+  });
+
+  test("preserves v2 slices, grader pin, and exposure while setting baseline_seeding per-arm and $5.50 allowance", () => {
+    expect(config.baseline_seeding).toBe("per-arm");
+    expect(config.session_allowance_usd).toBe(5.5);
+    expect(config.smoke_session_usd).toBe(3.5);
+    expect(config.per_try_cap_usd).toBe(100);
+    expect(config.dev_slice).toEqual(v2.dev_slice);
+    expect(config.heldout_slice).toEqual(v2.heldout_slice);
+    expect(config.exposure).toEqual(v2.exposure);
+    expect(config.grader).toEqual(v2.grader);
+    expect(graderPinProblem(config.grader, ROOT)).toBeNull();
+  });
+
+  test("leaves only two FILL fields and opens cleanly on the remaining $198.45 ledger cap", () => {
+    const fills = JSON.stringify(config).match(/FILL: [^"]*/g) ?? [];
+    expect(fills.length).toBe(2);
+    expect(checkLoop(config).problems.map((p) => p.code)).toContain("E_LOOP_CONFIG");
+    const { problems, frozen } = checkLoop(filled());
+    expect(problems).toEqual([]);
+    expect(frozen!.mdd).toBeCloseTo(0.2246, 3);
+    expect(frozen!.smoke_micros).toBe(11_000_000);
+    expect(frozen!.try_worst_micros).toBe(82_500_000);
+    expect(frozen!.baseline_seeding).toBe("per-arm");
+    expect(frozen!.seeding_worst_micros).toBe(242_000_000);
+    expect(frozen!.seeding_expected_micros).toBe(154_000_000);
+    const d = scratch();
+    const path = join(d, "loop.json");
+    writeFileSync(path, JSON.stringify(filled()));
+    const starvedRecord = join(d, "starved.jsonl");
+    recordApproval(starvedRecord, { action: "init", item: config.ledger.item, cap_micros: 100_000_000, quotes: [config.approval], admission: "warn" });
+    const starvedErr: string[] = [];
+    expect(openLoop(path, join(d, "starved"), { root: ROOT, record: starvedRecord, ledger: join(d, "starved.sqlite"), local: () => null, out: () => {}, err: (s) => starvedErr.push(s) })).toBe(10);
+    expect(starvedErr[0]).toStartWith("CAP_STOP");
+    expect(starvedErr[0]).toContain("$154.00");
+    const record = join(d, "record.jsonl");
+    recordApproval(record, { action: "init", item: config.ledger.item, cap_micros: 198_450_000, quotes: [config.approval], admission: "warn" });
+    const out: string[] = [];
+    const err: string[] = [];
+    const deps: LoopDeps = { root: ROOT, record, ledger: join(d, "ledger.sqlite"), local: () => null, out: (s) => out.push(s), err: (s) => err.push(s) };
+    expect(openLoop(path, join(d, "compare"), deps)).toBe(0);
+    expect(err).toEqual([]);
+    expect(out.join("\n")).toContain("try worst case $82.50 (smoke $11.00; baseline seeding per-arm, seeding lease sum $242.00, expected $154.00)");
+  });
+
+  test("v3 plan quick look block parses cleanly", () => {
+    const text = readFileSync(join(PLAN_V3, "README.md"), "utf8");
+    const block = text.slice(text.indexOf("## Quick look"), text.indexOf("\n## ", text.indexOf("## Quick look") + 1));
+    const line = (label: string) => block.match(new RegExp("^" + label + ": (.+)$", "m"))?.[1] ?? "";
+    expect(line("Stop rule")).toBe("keep if ci_low > 0");
+    const plan = parsePlan([line("Question"), line("Decision"), line("Stop rule")].join("|"));
+    expect(plan.ok).toBe(true);
+    expect(plan.ok && plan.plan.rule.kind).toBe("ci_low_above_zero");
+    expect(line("Paid cap")).toBe("$100");
+  });
+});

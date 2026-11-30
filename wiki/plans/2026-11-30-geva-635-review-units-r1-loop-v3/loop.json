@@ -1,0 +1,155 @@
+{
+  "schema": 1,
+  "loop_id": "review-units-r1",
+  "notes": "Superseding config for loop review-units-r1 (GST-4361) after v2 live smoke spent $1.55 and hit HTTP 402 E_ALLOWANCE at $0.76-$0.79 actual spend under a $2.00 slot allowance (70.8k->114k input tokens plus 32,768 maxOutputTokens gives a $1.24+ single-call worst-case proxy reservation). Raises session_allowance_usd to 5.5 (~$4.25 actual spend headroom per session after proxy reserve), sets smoke_session_usd to 3.5, and enables baseline_seeding: per-arm so smoke ($11 lease), each uncached try-0 arm (none, best, candidate at $77 lease each), and every steady-state single-arm try ($82.50 = $5.50 smoke + $77.00 candidate) stay strictly inside the $100 R112 try cap. Keeps the same 14 gsta167 dev units (#3596 first), 30 sealed held-out digests, pinned review-units-grader.ts, --test garrytan/gstack=true, --no-voice, and tightened review-army Read exposure regex. Fill only runner.sources[0] and runner.evals_sha (to the merged commit on main) before compare open.",
+  "skill": {
+    "name": "review",
+    "repo": "garrytan/gstack",
+    "path": "review/SKILL.md",
+    "base_sha": "4f96df4d7574a47e4f62ef0d94f3c50530aa44ae"
+  },
+  "models": [
+    {
+      "id": "claude-opus-5-5",
+      "host": "claude"
+    }
+  ],
+  "runner": {
+    "kind": "review-units",
+    "suite": "lanes/review-noloss/suites/gsta167-14pr.json",
+    "units": [
+      "garrytan/gstack#3596@0be7c3d44339",
+      "garrytan/gstack#3593@89156431975e",
+      "garrytan/gstack#3516@ee73419c3295",
+      "garrytan/gstack#3524@205ea0e2e82f",
+      "garrytan/gstack#3526@808dead70e32",
+      "garrytan/gstack#3527@2684974602c1",
+      "garrytan/gstack#3534@a76620148c19",
+      "garrytan/gstack#3540@115355a38bd6",
+      "garrytan/gstack#3545@d4f0ea3c314f",
+      "garrytan/gstack#3564@e97b8573502b",
+      "garrytan/gstack#3567@2b42ec597e03",
+      "garrytan/gstack#3573@f3a130c760f8",
+      "garrytan/gstack#3578@0ff98dba1fdd",
+      "garrytan/gstack#3583@f5bcdf71a765"
+    ],
+    "sources": [
+      "garrytan/gstack=FILL: absolute path to a local full clone of garrytan/gstack"
+    ],
+    "tests": [
+      "garrytan/gstack=true"
+    ],
+    "voice": false,
+    "timeout_s": 1800,
+    "evals_sha": "FILL: the 40-character gstack-evals commit after this PR merges to main"
+  },
+  "arms": [
+    "candidate",
+    "best",
+    "none"
+  ],
+  "dev_slice": {
+    "tasks": [
+      "garrytan/gstack#3596@0be7c3d44339",
+      "garrytan/gstack#3593@89156431975e",
+      "garrytan/gstack#3516@ee73419c3295",
+      "garrytan/gstack#3524@205ea0e2e82f",
+      "garrytan/gstack#3526@808dead70e32",
+      "garrytan/gstack#3527@2684974602c1",
+      "garrytan/gstack#3534@a76620148c19",
+      "garrytan/gstack#3540@115355a38bd6",
+      "garrytan/gstack#3545@d4f0ea3c314f",
+      "garrytan/gstack#3564@e97b8573502b",
+      "garrytan/gstack#3567@2b42ec597e03",
+      "garrytan/gstack#3573@f3a130c760f8",
+      "garrytan/gstack#3578@0ff98dba1fdd",
+      "garrytan/gstack#3583@f5bcdf71a765"
+    ],
+    "task_digests": [
+      "79dd73a96ced1e27cce966ceb7abb821700278eb5d32be8916e7e9b1a0237400",
+      "fd1df218552fee262d4feb7f6b16d8a2857689dddf6c72233e39d6a8f010e931",
+      "ca06a2148382062bd25521f11535443f05b0d719dda640b32a61b7d18835361c",
+      "e1c7c98e6a89964ea732a0b599d3d329f06ba08a34b789617962477a87920a46",
+      "bf7d07ed9f9d28410311230e54a6e744776e80ff063780a7d821f3441840ae65",
+      "2d06d3d8b96c72b9f5ea261f749afbb35b3a6e207738e2530c80af8f276c0491",
+      "b8d743c1edcf1d908b7a902ce15a35f59f624905bd362a2bc8b787a1957a10c1",
+      "4baca9d1deff9c0e1b6efb040a95069fdd55c97123a4f5fe92d45a105f668bb6",
+      "3ec1addf79a3ca0aaeffd1e0983fcc989e09cfab990e5a75b83e374b0d77564a",
+      "36272efe3fba4880b118068580d02fdbeecb73501b9cb93b832af420664d1919",
+      "8be1818f5af7b79e165e2699aaa848cba49db29166e71357ef1e4d2019781699",
+      "18d98ac740092d603b45399461d6ea448e490a0a7680f173288f0fb71fd72f04",
+      "10901e47b70c8c19c80ee76a88f60db10037d967b689d537a170a526de3583b0",
+      "8882b6faa3a513a7f9620451803af61c64de070fe4b062c3f8a706491a729ae2"
+    ]
+  },
+  "heldout_slice": {
+    "tasks": 30,
+    "task_digests": [
+      "f2a32cbd0183293be2707f99bd9936e0a29e6c644761931d107d99969b769ab4",
+      "95820f45987da4a6153ea306f06949ff2843d4b6f9365476cf7dd8870e769c5d",
+      "4b1aee400a3e01cddb5a18a6a7a86095716ae4ccfb305ed3c0b0054c32ad597d",
+      "788d5afd75abd0c2c637f212397354eccf0b45d00710230a31eb2637e52d5e0a",
+      "6c61dee0f6764d7390f3f4d17d6de7bdd4d782a851f2a352c3a71f4aa8870bba",
+      "83a5861e00dfb2904726081383cfa45a9140ec2be3e5ab6d1b4f5a723470d1e7",
+      "3b7403c5d7ffca846b0d46d338ff906b8494cbf3db5786718e5e3a417e0c8812",
+      "9ddffb1273ba84b22d2bd316cb586eaa77ba8fc8b8e754e1f8141356fbe7ed0b",
+      "7d5da5eb58289edd3fcbab42c4ba7924a7655502a3a468b362a1cbd74679ed0c",
+      "1ff740d28ca9cd426d9ba7c385b83176bc7e650ce4f97836b8414ae58c55b61a",
+      "c3c6cb36760435af8363d87075407d3583a808d396edd3cd750a8539508bfc56",
+      "408dc71eddc32d103d879879f65a5a65b185e3e13ae133923b436523dadef97c",
+      "ea42417aace96abd0e3fc88d0833ce4794485c3eb965183b06f23e8502dde917",
+      "568353edd07cca944b53dba6affe86edd184ef35324f269c77d7a76c0ed219c6",
+      "0394ed50203898e3963b2d59748062830e3632da686dd2c7efca12cf62b602d7",
+      "7b2f74b83f970ae2332c4d9895c3a7e47c620a3ae3ca6d755141bebc43e2bc7d",
+      "7a827f45a867f667823137d0c0a13b1cf9fedb97b707f355ce616a41040343a0",
+      "6a370508d3e0c27c20d077ee45c71be68a6db20212e75b1232e20fa422426bb8",
+      "d38c708fe3e811851c327c9ecb7d28056f436e6ce92acef2094e9442c3b98eb8",
+      "372786039bba689b9e5249c82b43bb25baa98040b6490289d8defe4a572889eb",
+      "a0b813fad50b9b18d8e827d14402fdb98efd955a18c4c45f1d7b843337e950ea",
+      "39ba6bc1b130458596e924667cfb9fb3b4eaa9ad0220e43f0b5ea339e2a0f881",
+      "2d6f5c922d2c6bb6ec07c09c3ac1505463f0ff91d0e2a659ba2c71a16593010a",
+      "28a76be23456e40bd469a1797c8de0a4d4a12a7313de5bf050eb7e897c4d510f",
+      "c9eb18b1ac4f269376cc05cf1f563e08c8bbd3e84c50abdd78c2c933a9db5059",
+      "0f9b1a4c901413573b63716cfa0e46e60eeb4e0284a57de9c9a78b44cbdefa17",
+      "08ae2ab6eef104d98cb40dd892ff0640e473839c29e86a89f9e0a6e1d795342a",
+      "fe1c9bdcb4e4b8b4861e03520cb196c7b64457ce70f5cdf96f66da48c8c0a61b",
+      "94cae173ed984c36b556fa259518b1ae6a992ca44992812249c75b38f8a60039",
+      "112443405d27c01d6db20aed6c09690f220e977cd7d8a07b00e921ecc5ec41b1"
+    ]
+  },
+  "grader": {
+    "kind": "command",
+    "id": "review-units-blocker-recall-v1",
+    "argv": [
+      "bun",
+      "scripts/workbench/review-units-grader.ts",
+      "--suite",
+      "lanes/review-noloss/suites/gsta167-14pr.json"
+    ],
+    "sha256": "9ab8b1f9ec03d97df793a8b33859470d16ab67d9a420cc431d95319d3d426e0d"
+  },
+  "exposure": {
+    "kind": "opened",
+    "procedure_pattern": "\"name\":\"Read\",\"input\":{[^}]*\"file_path\":\"[^\"]*(?:skills|\\.local/share)/(?:gstack/)?review/sections/review-army\\.md\"",
+    "min_rate": 0.5
+  },
+  "trials_per_task": 1,
+  "per_try_cap_usd": 100,
+  "session_allowance_usd": 5.5,
+  "smoke_session_usd": 3.5,
+  "try_hours": 8,
+  "baseline_seeding": "per-arm",
+  "ledger": {
+    "item": "loop-review-units-r1"
+  },
+  "decision": {
+    "min_effect": 0.25,
+    "sd_conservative": 0.3,
+    "keep": "per-model"
+  },
+  "approval": {
+    "words": "Do it",
+    "by": "Garry Tan",
+    "source": "approval a-e15ecb9ef31f, 2026-11-29T23:16:32Z: workbench plan v2, whose step 1 runs try 0 and try 1 of the first /review loop for at most $200 paid"
+  }
+}
