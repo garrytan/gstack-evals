@@ -94,9 +94,10 @@ export function normalizePath(path: string, task?: string | null): string {
 
 /** Whether a native label is blocking: the whole label, or its leading word (after stripping surrounding brackets, parens or markdown markers), is in BLOCKING_SEVERITIES. */
 export function isBlocking(severity: string): boolean {
+  const strip = (s: string) => s.replace(/^[*_`[\]()'"]+/, "").replace(/[*_`[\]()'"]+$/, "");
   const cleaned = severity.trim().toUpperCase().replace(/^[*_`[\]()'"]+/, "");
-  const whole = cleaned.replace(/[*_`[\]()'"]+$/, "");
-  const lead = cleaned.split(/[\s,;:()[\]*_`'"]+/)[0] ?? "";
+  const whole = strip(cleaned);
+  const lead = strip(cleaned.split(/[\s,;:()[\]]+/)[0] ?? "");
   return BLOCKING_SEVERITIES.includes(whole) || BLOCKING_SEVERITIES.includes(lead);
 }
 

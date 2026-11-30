@@ -265,9 +265,9 @@ describe("grader hardening (GST-4361)", () => {
     expect(score(found(finding({ file: "/work/gstack-3593-8915a431/lib/budget.ts" })), [blocker()], 25, "gstack-3593-8915a431")).toBe(1);
   });
 
-  test("isBlocking accepts wrapped labels like [CRITICAL] and **CRITICAL** while excluding INVESTIGATE", () => {
-    for (const label of ["[CRITICAL]", "**CRITICAL**", "`CRITICAL`", "[CRITICAL] (confidence: 9/10)", "(P1)", "**MUST-FIX**"]) expect(isBlocking(label)).toBe(true);
-    for (const label of ["INVESTIGATE", "[INVESTIGATE]", "**INFORMATIONAL** (CRITICAL mention)", "[]", "   "]) expect(isBlocking(label)).toBe(false);
+  test("isBlocking accepts wrapped labels like [CRITICAL] and **CRITICAL** while excluding INVESTIGATE and underscored/internal-marked tokens", () => {
+    for (const label of ["[CRITICAL]", "**CRITICAL**", "`CRITICAL`", "[CRITICAL] (confidence: 9/10)", "**HIGH** (confidence: 8/10)", "(P1)", "**MUST-FIX**", "**MUST_FIX**", "MUST_FIX"]) expect(isBlocking(label)).toBe(true);
+    for (const label of ["INVESTIGATE", "[INVESTIGATE]", "**INFORMATIONAL** (CRITICAL mention)", "HIGH_CONFIDENCE", "**HIGH_CONFIDENCE**", "HIGH_LEVEL", "ERROR_HANDLING", "HIGH*CONFIDENCE", "[]", "**", "   "]) expect(isBlocking(label)).toBe(false);
   });
 
   test("gradeFile scopes /work/<task>/ using units.json and rejects malformed JSON shapes with E_REVIEW_UNITS_GRADER_INPUT", () => {

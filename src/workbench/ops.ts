@@ -351,11 +351,16 @@ async function runTryLocked(dir: string, a: TryArgs, deps: LoopDeps): Promise<nu
     stage = "archive";
     const archived = archiveRun(paths.archive, c.loop_id + "/" + seq, [...files, ...(existsSync(join(tryDir, "grade", "scores.jsonl")) ? [join(tryDir, "grade", "scores.jsonl")] : [])]);
     if (archived.missing.length) throw new Stop("E_ARCHIVE_PUT", 2, archived.missing.length + " raw output(s) the runner named are missing, so the try's outputs are not all kept: " + archived.missing.slice(0, 3).join(", "));
+    const graded = new Map(all.map((x) => [x.model + "\u0000" + x.arm + "\u0000" + x.task + "\u0000" + x.trial, x]));
     for (const m of c.models) {
       for (const role of roles) {
         if (role === "candidate" || cached.has(role + "|" + m.id)) continue;
         const own = fresh.filter((x) => x.model === m.id && x.arm === role);
-        const complete = own.length === c.dev_slice.tasks.length * c.trials_per_task && own.every((x) => x.failure === null || x.failure === "arm_failure");
+        const complete = own.length === c.dev_slice.tasks.length * c.trials_per_task && own.every((x) => {
+          if (x.failure !== null && x.failure !== "arm_failure") return false;
+          const g = graded.get(x.model + "\u0000" + x.arm + "\u0000" + x.task + "\u0000" + x.trial);
+          return g !== undefined && g.value !== null;
+        });
         if (complete) writeCachedArm(paths.cache, { key: keyOf(role, m), role, model: m.id, try: s.next.n, sessions: own });
       }
     }
