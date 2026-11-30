@@ -20,8 +20,8 @@ function setup(cap = 10 * DOLLAR) {
   dirs.push(dir);
   const record = join(dir, "record");
   recordApproval(record, { action: "init", item: "loop-a", cap_micros: cap, quotes: [quote], admission: "warn" });
-  const local = LocalLedger.open(join(dir, "machine.sqlite"));
   let now = T0;
+  const local = LocalLedger.open(join(dir, "machine.sqlite"), () => now);
   const spend = createSpend({ record, local, run_id: "loop-a", requireAdmission: () => null, now: () => now });
   return { dir, record, local, spend, at: (d: Date) => (now = d) };
 }
