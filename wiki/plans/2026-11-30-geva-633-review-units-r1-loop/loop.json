@@ -1,0 +1,120 @@
+{
+  "schema": 1,
+  "loop_id": "review-units-r1",
+  "skill": {
+    "name": "review",
+    "repo": "garrytan/gstack",
+    "path": "review/SKILL.md",
+    "base_sha": "4f96df4d7574a47e4f62ef0d94f3c50530aa44ae"
+  },
+  "models": [
+    {
+      "id": "claude-opus-5-5",
+      "host": "claude"
+    }
+  ],
+  "runner": {
+    "kind": "review-units",
+    "suite": "gsta167-14pr",
+    "units": [
+      "garrytan/gstack#3593@89156431975e",
+      "garrytan/gstack#3596@0be7c3d44339",
+      "garrytan/gstack#3516@ee73419c3295",
+      "garrytan/gstack#3524@205ea0e2e82f",
+      "garrytan/gstack#3526@808dead70e32",
+      "garrytan/gstack#3527@2684974602c1",
+      "garrytan/gstack#3534@a76620148c19",
+      "garrytan/gstack#3540@115355a38bd6",
+      "garrytan/gstack#3545@d4f0ea3c314f",
+      "garrytan/gstack#3564@e97b8573502b",
+      "garrytan/gstack#3567@2b42ec597e03",
+      "garrytan/gstack#3573@f3a130c760f8",
+      "garrytan/gstack#3578@0ff98dba1fdd",
+      "garrytan/gstack#3583@f5bcdf71a765"
+    ],
+    "sources": [
+      "garrytan/gstack=FILL: absolute path of a local clone of garrytan/gstack on the run host"
+    ],
+    "timeout_s": 1800,
+    "evals_sha": "FILL: the 40-character gstack-evals main commit this loop's grader merged in"
+  },
+  "arms": [
+    "candidate",
+    "best",
+    "none"
+  ],
+  "dev_slice": {
+    "tasks": [
+      "garrytan/gstack#3593@89156431975e",
+      "garrytan/gstack#3596@0be7c3d44339",
+      "garrytan/gstack#3516@ee73419c3295",
+      "garrytan/gstack#3524@205ea0e2e82f",
+      "garrytan/gstack#3526@808dead70e32",
+      "garrytan/gstack#3527@2684974602c1",
+      "garrytan/gstack#3534@a76620148c19",
+      "garrytan/gstack#3540@115355a38bd6",
+      "garrytan/gstack#3545@d4f0ea3c314f",
+      "garrytan/gstack#3564@e97b8573502b",
+      "garrytan/gstack#3567@2b42ec597e03",
+      "garrytan/gstack#3573@f3a130c760f8",
+      "garrytan/gstack#3578@0ff98dba1fdd",
+      "garrytan/gstack#3583@f5bcdf71a765"
+    ],
+    "task_digests": [
+      "fd1df218552fee262d4feb7f6b16d8a2857689dddf6c72233e39d6a8f010e931",
+      "79dd73a96ced1e27cce966ceb7abb821700278eb5d32be8916e7e9b1a0237400",
+      "ca06a2148382062bd25521f11535443f05b0d719dda640b32a61b7d18835361c",
+      "e1c7c98e6a89964ea732a0b599d3d329f06ba08a34b789617962477a87920a46",
+      "bf7d07ed9f9d28410311230e54a6e744776e80ff063780a7d821f3441840ae65",
+      "2d06d3d8b96c72b9f5ea261f749afbb35b3a6e207738e2530c80af8f276c0491",
+      "b8d743c1edcf1d908b7a902ce15a35f59f624905bd362a2bc8b787a1957a10c1",
+      "4baca9d1deff9c0e1b6efb040a95069fdd55c97123a4f5fe92d45a105f668bb6",
+      "3ec1addf79a3ca0aaeffd1e0983fcc989e09cfab990e5a75b83e374b0d77564a",
+      "36272efe3fba4880b118068580d02fdbeecb73501b9cb93b832af420664d1919",
+      "8be1818f5af7b79e165e2699aaa848cba49db29166e71357ef1e4d2019781699",
+      "18d98ac740092d603b45399461d6ea448e490a0a7680f173288f0fb71fd72f04",
+      "10901e47b70c8c19c80ee76a88f60db10037d967b689d537a170a526de3583b0",
+      "8882b6faa3a513a7f9620451803af61c64de070fe4b062c3f8a706491a729ae2"
+    ]
+  },
+  "heldout_slice": {
+    "tasks": 1,
+    "task_digests": [
+      "FILL: one sha256 per sealed held-out review unit, frozen before the loop opens"
+    ]
+  },
+  "grader": {
+    "kind": "command",
+    "id": "review-units-blocker-recall-v1",
+    "argv": [
+      "bun",
+      "scripts/workbench/review-units-grader.ts",
+      "--suite",
+      "lanes/review-noloss/suites/gsta167-14pr.json"
+    ],
+    "sha256": "aa8f6abf4179dd495a55c544392a52cd1a0e4e59bd6d3f372a3d85101cae68a3"
+  },
+  "exposure": {
+    "kind": "opened",
+    "procedure_pattern": "\"file_path\":\"[^\"]*review/sections/review-army\\.md\"",
+    "min_rate": 0.5
+  },
+  "trials_per_task": 1,
+  "per_try_cap_usd": 100,
+  "session_allowance_usd": 2,
+  "smoke_session_usd": 2,
+  "try_hours": 8,
+  "ledger": {
+    "item": "loop-review-units-r1"
+  },
+  "decision": {
+    "min_effect": 0.25,
+    "sd_conservative": 0.3,
+    "keep": "per-model"
+  },
+  "approval": {
+    "words": "Do it",
+    "by": "Garry Tan",
+    "source": "approval a-e15ecb9ef31f, 2026-11-29T23:16:32Z: workbench plan v2, whose step 1 runs try 0 and try 1 of the first /review loop for at most $200 paid"
+  }
+}
