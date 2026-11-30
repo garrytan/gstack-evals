@@ -6,7 +6,9 @@ import { join } from "node:path";
 import { plannedCells } from "../../quick/laneb/l1/l1.ts";
 import { fromMicros, toMicros, type Row } from "../../quick/laneb/runner/ledger.ts";
 import { approve, guard, isoWeek, partItems, partTasks, projection, taskLists, totals, weekBase, weekPlan, weekSeed } from "../../lanes/weekly-stable/plan.ts";
-import { MODEL, PART_CAPS, PILOT, REPO, WEEK_PAID, WEEK_STOP } from "../../lanes/weekly-stable/pins.ts";
+import { MODELS, PART_CAPS as CAPS, PILOT, REPO, weekStop, wingPaid } from "../../lanes/weekly-stable/pins.ts";
+
+const MODEL = MODELS.opus, PART_CAPS = CAPS.opus, WEEK_PAID = wingPaid("opus"), WEEK_STOP = weekStop(["opus"]);
 
 const L = taskLists(), ITEMS = partItems(weekBase("2026-11-28")), SEED = weekSeed("2026-11-28");
 describe("tasks, seeds and weeks", () => {
@@ -49,9 +51,9 @@ describe("the week's plan", () => {
     expect(other[1]!.rects[0]!.tasks).not.toEqual(parts[1]!.rects[0]!.tasks);
     expect([...plannedCells(other[1]!)].sort()).toEqual([...plannedCells(parts[1]!)].sort());
   });
-  test("the projections match change 1's money table: $416 expected model spend, 18 sessions in flight, $610 across the parts", () => {
+  test("the projections match change 1's money table: $416 expected model spend, $610 across the parts; 24 sessions in flight a part at 8 at once (pre-run change 6)", () => {
     const p = ITEMS.map((i) => projection(i, weekPlan(i, L.run, L.pilot, [], SEED)));
-    expect([p.reduce((x, y) => x + y.sessions, 0), Math.round(p.reduce((x, y) => x + y.expected, 0)), p.reduce((x, y) => x + y.parallel, 0), p.reduce((x, y) => x + y.cap, 0)]).toEqual([913, 416, 54, WEEK_PAID]);
+    expect([p.reduce((x, y) => x + y.sessions, 0), Math.round(p.reduce((x, y) => x + y.expected, 0)), p.reduce((x, y) => x + y.parallel, 0), p.reduce((x, y) => x + y.cap, 0)]).toEqual([913, 416, 72, WEEK_PAID]);
     for (const x of p) expect(x.expected + x.parallel + x.vm).toBeLessThan(x.cap);
     const pilot = projection(PILOT.item, weekPlan(PILOT.item, L.run, L.pilot, [], SEED));
     expect([pilot.sessions, pilot.expected, pilot.parallel, pilot.cap]).toEqual([9, 3.81, 6, 20]);
