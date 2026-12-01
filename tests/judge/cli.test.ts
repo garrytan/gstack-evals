@@ -75,7 +75,7 @@ describe("panel check through the metering proxy", () => {
     expect(gemini.every((s) => s.body.provider.only[0] === "google-vertex" && s.body.reasoning.effort === "medium")).toBe(true);
     const grok = openrouter.filter((s) => s.body.model === "x-ai/grok-4.7");
     expect(grok).toHaveLength(102);
-    expect(grok.every((s) => s.body.provider.only[0] === "xai" && s.body.provider.data_collection === "deny" && s.body.reasoning.effort === "medium")).toBe(true);
+    expect(grok.every((s) => s.body.provider.only[0] === "xai" && s.body.provider.zdr === true && s.body.provider.data_collection === "deny" && s.body.reasoning.effort === "medium")).toBe(true);
     expect(seen.filter((s) => s.url.includes("api.openai.com"))).toHaveLength(0);
     for (const s of seen) expect(JSON.stringify(s.body)).not.toMatch(/gstack|"t\d+"/);
     const result = JSON.parse(readFileSync(join(w.d, "run1", "result.json"), "utf8"));
@@ -85,6 +85,7 @@ describe("panel check through the metering proxy", () => {
     const status = ledgerStatus(w.record, "panel-proof")[0]!;
     expect(status.leases).toBe(1);
     const receipt = JSON.parse(readFileSync(join(w.d, "run1", "receipt.json"), "utf8"));
+    expect(receipt.regime).toBe("amended");
     expect(receipt.weighting).toBe("family-1.0");
     expect(receipt.voter_weights["google/gemini-4-neon"]).toEqual({ num: 1, den: 2, value: 0.5, family: "google" });
     expect(receipt.voter_weights["anthropic/claude-opus-5-5"]).toEqual({ num: 1, den: 1, value: 1, family: "anthropic" });
@@ -102,9 +103,9 @@ describe("panel check through the metering proxy", () => {
     expect(block).toContain("| Voter | Family | Weight | Votes | Failures | Anchors | Kappa vs judge |");
     expect(block).toContain("span 3 provider families");
     expect(block).toContain("Panel check: pass\nPanel floor: 100 majority items\n");
-    expect(wikiProblems(block, "2026-11-29")).toEqual([]);
-    expect(wikiProblems(block, "2026-11-30")).toEqual([]);
     expect(wikiProblems(block, "2026-12-01")).toEqual([]);
+    expect(wikiProblems(block, "2026-11-30").length).toBeGreaterThan(0);
+    expect(wikiProblems(block, "2026-11-29").length).toBeGreaterThan(0);
 
     const rescore = io();
     expect(await panelCli(["score", "--out", join(w.d, "run1")], { env: KEYS, io: rescore.io })).toBe(2);
@@ -452,7 +453,9 @@ describe("pre-live-panel hardening", () => {
       expect(c.err[0]).toStartWith("E_USAGE --frozen takes the plan's freeze date as a real day");
     }
     expect(await panelCli(["packets", ...args, "--frozen", "2024-02-29"], { env: {}, io: io().io })).toBe(0);
-    expect(JSON.parse(readFileSync(join(w.d, "pk", "receipt.json"), "utf8")).floor).toBe(40);
+    const frozenRec = JSON.parse(readFileSync(join(w.d, "pk", "receipt.json"), "utf8"));
+    expect(frozenRec.floor).toBe(40);
+    expect(frozenRec.regime).toBe("legacy");
   });
 
   test("each check gets its own ledger run id, so two --out dirs with the same last name never share one; --run-id names it", async () => {
@@ -586,8 +589,8 @@ describe("pre-live-panel hardening", () => {
   });
 });
 
-/** The block inside a preregistration dated 2026-11-29, checked by scripts/wiki.ts's own rules. */
-function wikiProblems(block: string, date = "2026-11-30"): string[] {
+/** The block inside a preregistration dated 2026-12-01 by default, checked by scripts/wiki.ts's own rules. */
+function wikiProblems(block: string, date = "2026-12-01"): string[] {
   const root = mkdtempSync(join(tmpdir(), "panel-wiki-"));
   dirs.push(root);
   mkdirSync(join(root, "wiki", "plans"), { recursive: true });

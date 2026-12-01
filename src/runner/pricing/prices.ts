@@ -117,10 +117,12 @@ export const OPENROUTER_MODELS: Record<string, ChatPrice> = {
   // leaves out the priority endpoints ($5.40 and $27), and the image price is carried for the reason Argon's comment gives.
   "google/gemini-4-neon": { input: 3, output: 15, cache_read: 0.15, cache_write: 0.0834, providers: ["google-vertex"], image: 0.000003 },
   // Grok 4.7. OpenRouter's endpoints API (https://openrouter.ai/api/v1/models/x-ai/grok-4.7/endpoints), read
-  // 2026-11-29T22:14Z, lists xAI's own endpoint at $2 input, $6 output and $0.50 cache read, the rates Capy lists for it, and
-  // $4, $12 and $1 past 200,000 prompt tokens (its min_prompt_tokens override); it lists no cache-write price. Pinned to the
-  // xai provider. The proxy refuses a service_tier on OpenRouter, so OpenRouter serves the standard tier, as for 6.1 Sol.
-  "x-ai/grok-4.7": { input: 2, output: 6, cache_read: 0.5, long: { above_input_tokens: 200_000, input: 4, output: 12, cache_read: 1 }, providers: ["xai"] },
+  // 2026-11-29T22:14Z, and ZDR endpoints API (https://openrouter.ai/api/v1/endpoints/zdr), verified 2026-12-01, list xAI's
+  // own zero-retention endpoint (xai/zdr, safety_retention false) at $2 input, $6 output and $0.50 cache read, the rates Capy
+  // lists for it, and $4, $12 and $1 past 200,000 prompt tokens (its min_prompt_tokens override); it lists no cache-write
+  // price. Pinned to the xai provider with zdr: true. The proxy refuses a service_tier on OpenRouter, so OpenRouter serves
+  // the standard tier, as for 6.1 Sol.
+  "x-ai/grok-4.7": { input: 2, output: 6, cache_read: 0.5, long: { above_input_tokens: 200_000, input: 4, output: 12, cache_read: 1 }, providers: ["xai"], zdr: true },
   // DeepSeek V4 Pro, an amended R138 backup judge-panel family. OpenRouter's endpoints API
   // (https://openrouter.ai/api/v1/models/deepseek/deepseek-v4-pro/endpoints) and ZDR endpoints API
   // (https://openrouter.ai/api/v1/endpoints/zdr), read 2026-12-01, list DeepInfra's standard zero-retention fp8 endpoint

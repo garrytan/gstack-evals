@@ -824,5 +824,68 @@ describe("gates", () => {
     // Voter from excluded_families refused
     const exBadRec: PanelReceipt = { ...rec, excluded_families: ["anthropic"] };
     expect(() => scorePanel(exBadRec, okReplies, { t0: "pass" })).toThrow("belongs to excluded provider family anthropic");
+
+    // Exact expected amended roster enforcement: omitting a seated voter (e.g. dropping Carbon while keeping 3 families) or swapping a backup fails closed.
+    const dropCarbonVoters = ["google/gemini-4-neon", "anthropic/claude-opus-5-5", "x-ai/grok-4.7"];
+    const dropCarbonRec: PanelReceipt = {
+      ...rec,
+      voters: dropCarbonVoters,
+      voter_weights: voterWeights(dropCarbonVoters),
+      orders: Object.fromEntries(dropCarbonVoters.map((v) => [v, { seed: D, order: items.map((i) => i.label) }])),
+    };
+    expect(() => scorePanel(dropCarbonRec, Object.fromEntries(dropCarbonVoters.map((v) => [v, items.map((it) => vote(it.label, v, "pass"))])), { t0: "pass" })).toThrow(
+      "do not match the expected amended roster",
+    );
+
+    const swapBackupVoters = ["google/gemini-4-neon", "google/gemini-4-carbon", "anthropic/claude-opus-5-5", "deepseek/deepseek-v4-pro"];
+    const swapBackupRec: PanelReceipt = {
+      ...rec,
+      voters: swapBackupVoters,
+      voter_weights: voterWeights(swapBackupVoters),
+      orders: Object.fromEntries(swapBackupVoters.map((v) => [v, { seed: D, order: items.map((i) => i.label) }])),
+    };
+    expect(() => scorePanel(swapBackupRec, Object.fromEntries(swapBackupVoters.map((v) => [v, items.map((it) => vote(it.label, v, "pass"))])), { t0: "pass" })).toThrow(
+      "do not match the expected amended roster",
+    );
+
+    // Duplicate bare-model voter aliases (same model under two string ids) are refused.
+    const dupAliasVoters = ["google/gemini-4-neon", "openrouter/google/gemini-4-neon", "anthropic/claude-opus-5-5", "x-ai/grok-4.7"];
+    const dupAliasRec: PanelReceipt = {
+      ...rec,
+      voters: dupAliasVoters,
+      voter_weights: voterWeights(dupAliasVoters),
+      orders: Object.fromEntries(dupAliasVoters.map((v) => [v, { seed: D, order: items.map((i) => i.label) }])),
+    };
+    expect(() => scorePanel(dupAliasRec, Object.fromEntries(dupAliasVoters.map((v) => [v, items.map((it) => vote(it.label, v, "pass"))])), { t0: "pass" })).toThrow(
+      "duplicate panel voter bare model",
+    );
+
+    // Legacy receipt tampered to swap a seated voter is refused against the expected legacy roster.
+    const badLegacyVoters = ["google/gemini-4-neon", "google/gemini-4-carbon", "x-ai/grok-4.7"];
+    const badLegacyRec: PanelReceipt = {
+      ...rec,
+      voters: badLegacyVoters,
+      voter_weights: voterWeights(badLegacyVoters),
+      orders: Object.fromEntries(badLegacyVoters.map((v) => [v, { seed: D, order: items.map((i) => i.label) }])),
+      frozen: "2026-11-30",
+      created_at: "2026-11-30T12:00:00Z",
+    };
+    expect(() => scorePanel(badLegacyRec, Object.fromEntries(badLegacyVoters.map((v) => [v, items.map((it) => vote(it.label, v, "pass"))])), { t0: "pass" })).toThrow(
+      "do not match the expected legacy roster",
+    );
+
+    // Strict frozen, created_at, and regime validation: missing/undefined frozen or malformed dates never silently downgrade to legacy.
+    const missingFrozen = { ...rec } as unknown as PanelReceipt;
+    delete (missingFrozen as unknown as Record<string, unknown>).frozen;
+    expect(() => scorePanel(missingFrozen, okReplies, { t0: "pass" })).toThrow("receipt frozen must be null or a real YYYY-MM-DD date");
+    expect(() => scorePanel({ ...rec, frozen: "2026-02-30" }, okReplies, { t0: "pass" })).toThrow("receipt frozen must be null or a real YYYY-MM-DD date");
+    expect(() => scorePanel({ ...rec, frozen: "not-a-date" }, okReplies, { t0: "pass" })).toThrow("receipt frozen must be null or a real YYYY-MM-DD date");
+    expect(() => scorePanel({ ...rec, created_at: "" }, okReplies, { t0: "pass" })).toThrow("receipt created_at must be a valid ISO-8601 timestamp");
+    expect(() => scorePanel({ ...rec, created_at: "2026-02-30T00:00:00Z" }, okReplies, { t0: "pass" })).toThrow("receipt created_at must be a valid ISO-8601 timestamp");
+    expect(() => scorePanel({ ...rec, regime: "future" as unknown as "amended" }, okReplies, { t0: "pass" })).toThrow("unsupported receipt regime");
+    expect(() => scorePanel({ ...rec, regime: "legacy" }, okReplies, { t0: "pass" })).toThrow("contradicts receipt dates/exclusions");
+    expect(() => scorePanel({ ...badLegacyRec, voters: ["google/gemini-4-neon", "google/gemini-4-carbon", "anthropic/claude-opus-5-5"], voter_weights: voterWeights(["google/gemini-4-neon", "google/gemini-4-carbon", "anthropic/claude-opus-5-5"]), regime: "amended" }, okReplies, { t0: "pass" })).toThrow(
+      "contradicts receipt dates/exclusions",
+    );
   });
 });

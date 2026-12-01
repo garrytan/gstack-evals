@@ -12,10 +12,10 @@ test("Gemini 4 Neon has Google Vertex's listed rates and is pinned to google-ver
   expect(routable("openrouter", "google/gemini-4-neon")).toBe(true);
 });
 
-test("Grok 4.7 has xAI's listed rates, its long-prompt rates past 200,000 tokens, and is pinned to xai", () => {
+test("Grok 4.7 has xAI's listed rates, its long-prompt rates past 200,000 tokens, and is pinned to xai with zdr: true", () => {
   const row = chatPrice("openrouter:x-ai/grok-4.7")!;
-  expect(row).toEqual({ input: 2, output: 6, cache_read: 0.5, long: { above_input_tokens: 200_000, input: 4, output: 12, cache_read: 1 }, providers: ["xai"] });
-  expect(openRouterRouting(row)).toEqual({ only: ["xai"], allow_fallbacks: false, data_collection: "deny", max_price: { prompt: 4, completion: 12, request: 0, image: 0 } });
+  expect(row).toEqual({ input: 2, output: 6, cache_read: 0.5, long: { above_input_tokens: 200_000, input: 4, output: 12, cache_read: 1 }, providers: ["xai"], zdr: true });
+  expect(openRouterRouting(row)).toEqual({ only: ["xai"], allow_fallbacks: false, zdr: true, data_collection: "deny", max_price: { prompt: 4, completion: 12, request: 0, image: 0 } });
   expect(routable("openrouter", "x-ai/grok-4.7")).toBe(true);
 });
 

@@ -735,7 +735,7 @@ describe("OpenRouter route", () => {
     [PARTICLE]: '{"only":["particle-ai"],"allow_fallbacks":false,"data_collection":"deny","max_price":{"prompt":0.1,"completion":1,"request":0,"image":0}}',
     [DEEPSEEK]: '{"only":["inference-net"],"allow_fallbacks":false,"quantizations":["fp8"],"data_collection":"deny","max_price":{"prompt":0.08,"completion":0.55,"request":0,"image":0}}',
     [SOL]: '{"only":["openai"],"allow_fallbacks":false,"data_collection":"deny","max_price":{"prompt":4,"completion":15,"request":0,"image":0}}',
-    [GROK]: '{"only":["xai"],"allow_fallbacks":false,"data_collection":"deny","max_price":{"prompt":4,"completion":12,"request":0,"image":0}}',
+    [GROK]: '{"only":["xai"],"allow_fallbacks":false,"zdr":true,"data_collection":"deny","max_price":{"prompt":4,"completion":12,"request":0,"image":0}}',
     [DEEPSEEK_PRO]: '{"only":["deepinfra/fp8"],"allow_fallbacks":false,"quantizations":["fp8"],"zdr":true,"data_collection":"deny","max_price":{"prompt":1.3,"completion":2.6,"request":0,"image":0}}',
     [MUSE_SPARK]: '{"only":["google-vertex/global"],"allow_fallbacks":false,"zdr":true,"data_collection":"deny","max_price":{"prompt":1.25,"completion":4.25,"request":0,"image":0}}',
   };

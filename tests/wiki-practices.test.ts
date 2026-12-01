@@ -343,9 +343,28 @@ describe("practice 5: the judge check", () => {
     // Adding two backups when only 1 is needed or seating an unapproved backup fails.
     expect(has(run(astra, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5, grok-4.7, muse-spark-1.3")), "covering at least three distinct provider families")).toBe(true);
     expect(has(run(astra, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5, kimi-k3.1-pro")), "covering at least three distinct provider families")).toBe(true);
-    // Price-table judge ids and mistyped provider labs for panel models are rejected.
+    // Price-table judge ids, empty slash segments, and mistyped provider labs for panel models are rejected.
     expect(has(run("Judge: openrouter:google/gemini-4-neon scores anthropic/claude-opus-5-5", panel("gpt-6.2-astra, claude-opus-5-5, grok-4.7")), "not a price id")).toBe(true);
+    for (const badSlash of [
+      "Judge: openrouter//google/gemini-4-neon scores anthropic/claude-opus-5-5",
+      "Judge: /google/gemini-4-neon scores anthropic/claude-opus-5-5",
+      "Judge: google//gemini-4-neon scores anthropic/claude-opus-5-5",
+      "Judge: openrouter/google//gemini-4-neon scores anthropic/claude-opus-5-5",
+      "Judge: openrouter/google/ scores anthropic/claude-opus-5-5",
+    ]) {
+      expect(has(run(badSlash, panel("gpt-6.2-astra, claude-opus-5-5, grok-4.7")), "not a price id")).toBe(true);
+    }
+    expect(run("Judge: openrouter/google/gemini-4-neon scores anthropic/claude-opus-5-5", panel("gpt-6.2-astra, claude-opus-5-5, grok-4.7"))).toEqual([]);
     expect(has(run("Judge: gooogle/gemini-4-neon scores anthropic/claude-opus-5-5", panel("gemini-4-neon, gemini-4-carbon, gpt-6.2-astra, claude-opus-5-5")), "whose provider lab is google, not gooogle")).toBe(true);
+    expect(has(run(astra, panel("gemini-4-neon, gemini-4-carbon, grok-4.7, deepseek-v4-pro", "Panel exclude: openrouter//anthropic/claude-opus-5-5\n")), "known panel provider families")).toBe(true);
+
+    // Strict regime split: pre-2026-12-01 plans without Panel exclude enforce the legacy R131 panel (never accepting amended rosters silently).
+    const preId = "2026-11-30-geva-9-hook-prereg";
+    const runPre = (j: string, lines: string) =>
+      check(prereg(PASSING_PREREG.replace("Judge: openai/gpt-6-astra scores anthropic/claude-opus-5-5", j).replace("Labels by: people\n", lines).replace("Labelled outputs: 40", "Labelled outputs: 100"), preId));
+    expect(runPre(astra, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5"))).toEqual([]);
+    expect(has(runPre(astra, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5, grok-4.7")), "the R131 panel")).toBe(true);
+    expect(runPre(astra, panel("gemini-4-neon, gemini-4-carbon, grok-4.7, deepseek-v4-pro", "Panel exclude: anthropic\n"))).toEqual([]);
 
     // Opus judge: 3 families with backup passes; old 2-family fails.
     expect(run(opus, panel("gemini-4-neon, gemini-4-carbon, gpt-6.2-astra, grok-4.7"))).toEqual([]);

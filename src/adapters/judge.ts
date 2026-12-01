@@ -36,8 +36,9 @@ export function judgeRequest(provider: Provider, model: string, prompt: string, 
 }
 
 /**
- * The R131/R138 panel's models (core four plus independent-family backups) and the route each takes. OpenRouter models
- * carry pinned zero-retention providers in src/runner/pricing/prices.ts; Astra and Opus go to their own providers. price is
+ * The R131/R138 panel's models (core four plus independent-family backups) and the route each takes. OpenRouter backup
+ * models carry pinned providers with zdr: true and data_collection: "deny" in src/runner/pricing/prices.ts, Gemini core
+ * models carry pinned google-vertex with data_collection: "deny", and Astra and Opus go to their own providers. price is
  * the price-table id the request is reserved and settled at.
  */
 export const PANEL_ROUTES: Record<string, { provider: Provider; api: string; price: string }> = {

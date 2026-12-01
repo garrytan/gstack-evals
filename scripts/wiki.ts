@@ -487,16 +487,20 @@ function checkPrereg(lines: string[], date: string, p: (message: string) => void
       const judgeId = m[1];
       const judgeParts = judgeId.toLowerCase().split("/");
       const judgeLab = labOf(judgeId);
-      const nonEmpty = judgeParts.filter(Boolean);
-      const labSegment = (nonEmpty[0] === "openrouter" && nonEmpty.length > 2 ? nonEmpty[1] : nonEmpty[0]) ?? "";
+      const hasEmptyInner = judgeParts.slice(0, -1).some((seg) => !seg);
+      const hasMissingModel = judgeParts[0] === "openrouter" ? judgeParts.length < 3 || !judgeParts[2] : judgeParts.length < 2 || !judgeParts[1];
+      const labSegment = (judgeParts[0] === "openrouter" && judgeParts.length > 2 ? judgeParts[1] : judgeParts[0]) ?? "";
       if (
+        hasEmptyInner ||
+        hasMissingModel ||
         labSegment.includes(":") ||
-        (nonEmpty[0] ?? "").includes(":") ||
+        (judgeParts[0] ?? "").includes(":") ||
         !/^[a-z0-9][a-z0-9-]*$/.test(judgeLab) ||
         judgeLab === "openrouter"
       ) {
         p('practice 5: judge "' + judgeId + '" must be written <lab>/<model> (or openrouter/<lab>/<model>), not a price id' + HOW);
       } else {
+        const nonEmpty = judgeParts.filter(Boolean);
         const modelSeg = nonEmpty[0] === "openrouter" && nonEmpty.length > 2 ? nonEmpty[2] : nonEmpty[1];
         const bareJudge = (modelSeg ?? "").replace(/[:@].*$/, "").replaceAll(".", "-");
         for (const known of knownPanelModels) {
@@ -543,8 +547,9 @@ function checkPrereg(lines: string[], date: string, p: (message: string) => void
           const parts = excludes[0].split(",");
           for (const rawPart of parts) {
             const cleaned = bare(rawPart);
+            const hasBadSlash = cleaned.includes("/") && cleaned.split("/").some((s) => !s);
             const fam = cleaned.includes("/") ? labOf(cleaned) : cleaned === "xai" ? "x-ai" : cleaned;
-            if (!/^[a-z0-9][a-z0-9-]*$/.test(fam) || fam === "openrouter" || !knownPanelFamilies.has(fam)) {
+            if (hasBadSlash || !/^[a-z0-9][a-z0-9-]*$/.test(fam) || fam === "openrouter" || !knownPanelFamilies.has(fam)) {
               errs.push('practice 5: "Panel exclude:" must list known panel provider families (' + [...knownPanelFamilies].join(", ") + ")" + HOW);
               break;
             }
@@ -577,10 +582,9 @@ function checkPrereg(lines: string[], date: string, p: (message: string) => void
         }
         return errs;
       };
-      const amendedErrs = checkAmended();
       if (date >= AMENDED_R138_FROM || field("Panel exclude").length > 0) {
-        for (const err of amendedErrs) p(err);
-      } else if (amendedErrs.length > 0) {
+        for (const err of checkAmended()) p(err);
+      } else {
         const judgeIds = judgeModels.map((m) => same((m.toLowerCase().split("/").pop() ?? "").replace(/[:@].*$/, "")));
         const member = (j: string, m: string) => j === same(m) || (j.startsWith(same(m)) && /^(?:-(?:\d{3,8}|\d{2}-\d{2}|preview|latest|exp))+$/.test(j.slice(m.length)));
         for (const j of judgeIds)

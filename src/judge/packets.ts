@@ -6,7 +6,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { bareModel, labOf, normalizeFamily, PANEL_ALL_MODELS, seatVoters, voterWeights, WEIGHTING_SCHEME, type RationalWeight } from "./roster.ts";
+import { AMENDED_R138_FROM, bareModel, isCalendarDay, labOf, normalizeFamily, PANEL_ALL_MODELS, seatVoters, voterWeights, WEIGHTING_SCHEME, type RationalWeight } from "./roster.ts";
 import { CANT_TELL } from "./score.ts";
 
 export class PanelError extends Error {
@@ -112,21 +112,20 @@ const FAMILIES = /\b(?:gstack|gbrain|pstack|tstack|superpowers|claude\s+(?:\d[\d
 const URLS = /\b(?:(?:https?|ftp|wss?):\/\/|www\.)(?:[^\s<>"'`()\]]|\([^\s<>"'`()\]]*\)?)+/gi;
 const PATH_SEG = "(?:[\\w.@+-]|\\[redacted\\])";
 const PATH_LEAD = "(?<=^|[\\s\"'`(\\[=:,*<;{|])";
-const ABS_HARNESS_ROOT_NAMES = "work|workspace|tmp|home|Users|root|var|etc|opt|dev|mnt|srv|private|repo|logs|app|data";
-const ABS_HARNESS_ROOT = new RegExp("^\\/(?:" + ABS_HARNESS_ROOT_NAMES + ")(?:\\/|$)");
+const ABS_SINGLE_ROOT = /^\/(?:work|workspace|tmp|home|Users|root|var|etc|opt|dev|mnt|srv|private|repo|logs|app|data|out|scratch)(?:\/|$)/;
 const HARNESS_DOTDIR = /(?:^|\/)\.(?:claude|codex|gemini|gstack|capy|agents|local)(?:\/|$)/i;
 const HARNESS_RUN_SEGMENT = /(?:^|\/)(?:runs|tries)\//i;
 const SOURCE_PATH_PREFIX = /^(?:\.\.?\/)?(?:src|lib|pkg|packages|apps|cmd|internal|tests?|spec|__tests__|scripts|docs|wiki|components|pages|routes|services|modules|utils|helpers)\//i;
-/** Slash-bearing paths (plus bare ~/ or container harness roots) inspected for harness/home/scratch/run/try/redacted segments; ordinary repo paths stay readable. */
+/** Slash-bearing paths (absolute paths, home paths, harness dotdirs, non-source runs/tries, or [redacted]-bearing paths); ordinary relative repo source paths stay readable. */
 const PATH_TOKEN = new RegExp(
   PATH_LEAD +
     "(?:~\\/(?:" +
     PATH_SEG +
     "+(?:\\/" +
     PATH_SEG +
-    "*)*)?|\\/(?:" +
-    ABS_HARNESS_ROOT_NAMES +
-    ")(?=$|\\/|[^\\w.@+-])(?:\\/" +
+    "*)*)?|\\/" +
+    PATH_SEG +
+    "+(?:\\/" +
     PATH_SEG +
     "*)*|(?:" +
     PATH_SEG +
@@ -151,8 +150,9 @@ const redactPathToken = (m: string): string => {
     trail--;
   }
   const inner = m.slice(lead, trail);
+  const isAbsPath = inner.startsWith("/") && (inner.indexOf("/", 1) !== -1 || ABS_SINGLE_ROOT.test(inner));
   const isHarnessRun = HARNESS_RUN_SEGMENT.test(inner) && !SOURCE_PATH_PREFIX.test(inner);
-  if (inner.includes(REDACTED) || inner.startsWith("~/") || ABS_HARNESS_ROOT.test(inner) || HARNESS_DOTDIR.test(inner) || isHarnessRun) {
+  if (inner.includes(REDACTED) || inner.startsWith("~/") || isAbsPath || HARNESS_DOTDIR.test(inner) || isHarnessRun) {
     return m.slice(0, lead) + redactMatch(inner) + m.slice(trail);
   }
   return m;
@@ -210,8 +210,11 @@ export interface ReceiptItem {
   output_digest: string;
 }
 
+export type PanelRegime = "legacy" | "amended";
+
 export interface PanelReceipt {
   schema: 1;
+  regime?: PanelRegime;
   judge: string;
   scores: string[];
   excluded_families?: string[];
@@ -272,8 +275,11 @@ export function buildPackets(o: { judge: string; excludeFamilies?: readonly stri
     const seed = rand(32).toString("hex");
     orders[v] = { seed, order: shuffle(items.map((i) => i.label), seed) };
   }
+  if (o.frozen !== null && !isCalendarDay(o.frozen)) throw new PanelError("E_PANEL_ITEMS", "frozen must be null or a real YYYY-MM-DD date, not " + JSON.stringify(o.frozen));
+  const regime: PanelRegime = o.frozen !== null && o.frozen < AMENDED_R138_FROM && excludedFamilies.length === 0 ? "legacy" : "amended";
   const receipt: PanelReceipt = {
     schema: 1,
+    regime,
     judge: o.judge,
     scores: o.manifest.scores,
     ...(excludedFamilies.length ? { excluded_families: excludedFamilies } : {}),

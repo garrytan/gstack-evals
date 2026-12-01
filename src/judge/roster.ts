@@ -12,6 +12,14 @@ export const MIN_PANEL_FAMILIES = 3;
 export const AMENDED_R138_FROM = "2026-12-01";
 export const WEIGHTING_SCHEME = "family-1.0" as const;
 
+/** True when s is a real calendar day written YYYY-MM-DD. */
+export const isCalendarDay = (s: string): boolean => {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+  if (!m) return false;
+  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+  return d.getUTCFullYear() === Number(m[1]) && d.getUTCMonth() === Number(m[2]) - 1 && d.getUTCDate() === Number(m[3]);
+};
+
 /** Maps a seated panel voter's OpenRouter/canonical id to its Capy subagent model id (x-ai/* -> xai/*). */
 export const capySubagentModel = (voter: string): string => (voter.startsWith("x-ai/") ? "xai/" + voter.slice("x-ai/".length) : voter);
 

@@ -15,7 +15,7 @@ import { LedgerError } from "../runner/ledger/record.ts";
 import { rigAdmission } from "../rig/admission.ts";
 import { runLive, type LiveOptions } from "./live.ts";
 import { buildPackets, loadJudgeLabels, loadManifest, PanelError, readReceipt, sha256, writePackets, type PacketSet, type PanelReceipt } from "./packets.ts";
-import { bareModel, capySubagentModel, normalizeFamily } from "./roster.ts";
+import { bareModel, capySubagentModel, isCalendarDay, normalizeFamily } from "./roster.ts";
 import { judgeCheckBlock, scorePanel, validateReceiptWeighting, type PanelResult, type Reply } from "./score.ts";
 
 export const HELP = `Usage: gstack-evals panel <command> [options]
@@ -104,14 +104,6 @@ export function readState(out: string): RunState {
     throw new PanelError("E_PANEL_ITEMS", file + " is not JSON");
   }
 }
-
-/** A real calendar day written YYYY-MM-DD. */
-const calendarDay = (s: string): boolean => {
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
-  if (!m) return false;
-  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
-  return d.getUTCFullYear() === Number(m[1]) && d.getUTCMonth() === Number(m[2]) - 1 && d.getUTCDate() === Number(m[3]);
-};
 
 const report = (io: Io, code: ReasonCode, message: string) => io.err([message, "fix: " + CODES[code].fix, "docs: " + docAnchor(code)].flatMap((t) => t.split("\n")).map((l) => code + " " + l).join("\n"));
 
@@ -277,7 +269,7 @@ export async function panelCli(argv: string[], deps: PanelDeps): Promise<number>
       report(io, "E_USAGE", "--run-id takes 1 to 128 letters, digits, ., _ and -, not " + JSON.stringify(run_id));
       return 2;
     }
-    if (frozen !== null && !calendarDay(frozen)) {
+    if (frozen !== null && !isCalendarDay(frozen)) {
       report(io, "E_USAGE", "--frozen takes the plan's freeze date as a real day written YYYY-MM-DD, not " + JSON.stringify(frozen));
       return 2;
     }

@@ -9,8 +9,8 @@
 // least 0.6 (3/5) on the majority items, reported alongside its Fleiss-Cohen-Everitt (1969) large-sample 95% CI. Anchors
 // report each voter's accuracy and flag a voter below 80% (4/5); a flag never drops a voter (that is the Captain's call).
 import type { ProviderStop } from "../types.ts";
-import type { PanelReceipt } from "./packets.ts";
-import { AMENDED_R138_FROM, bareModel, labOf, MIN_PANEL_FAMILIES, normalizeLabName, sameModel, validateJudgeId, voterWeights, WEIGHTING_SCHEME } from "./roster.ts";
+import type { PanelReceipt, PanelRegime } from "./packets.ts";
+import { AMENDED_R138_FROM, bareModel, isCalendarDay, labOf, MIN_PANEL_FAMILIES, normalizeLabName, PANEL_KNOWN_FAMILIES, sameModel, seatVoters, validateJudgeId, voterWeights, WEIGHTING_SCHEME } from "./roster.ts";
 
 export const FAILURE_CLASSES = ["provider_error", "empty", "truncated", "parse_failure", "refusal"] as const;
 export type FailureClass = (typeof FAILURE_CLASSES)[number];
@@ -23,9 +23,30 @@ const CANT_TELL_CAP_FRACTION = { num: 3n, den: 20n };
 export const CANT_TELL_CAP_LEGACY = 0.2;
 const CANT_TELL_CAP_LEGACY_FRACTION = { num: 1n, den: 5n };
 
+/**
+ * Validates receipt date and regime discriminators and returns "amended" or "legacy". Refuses missing/undefined or
+ * malformed frozen/created_at fields and refuses an explicit regime that contradicts frozen or excluded_families.
+ */
+export function receiptRegime(receipt: Pick<PanelReceipt, "regime" | "frozen" | "created_at" | "excluded_families">): PanelRegime {
+  if (receipt.frozen !== null && (typeof receipt.frozen !== "string" || !isCalendarDay(receipt.frozen)))
+    throw new Error("receipt frozen must be null or a real YYYY-MM-DD date, not " + JSON.stringify(receipt.frozen));
+  if (typeof receipt.created_at !== "string" || !isCalendarDay(receipt.created_at.slice(0, 10)) || !Number.isFinite(Date.parse(receipt.created_at)))
+    throw new Error("receipt created_at must be a valid ISO-8601 timestamp, not " + JSON.stringify(receipt.created_at));
+  const hasExcludes = Array.isArray(receipt.excluded_families) && receipt.excluded_families.length > 0;
+  const inferred: PanelRegime = hasExcludes || (receipt.frozen !== null ? receipt.frozen >= AMENDED_R138_FROM : receipt.created_at.slice(0, 10) >= AMENDED_R138_FROM) ? "amended" : "legacy";
+  if (receipt.regime !== undefined) {
+    if (receipt.regime !== "legacy" && receipt.regime !== "amended")
+      throw new Error("unsupported receipt regime " + JSON.stringify(receipt.regime) + "; expected \"legacy\" or \"amended\"");
+    if (receipt.regime !== inferred)
+      throw new Error("receipt regime " + JSON.stringify(receipt.regime) + " contradicts receipt dates/exclusions (expected " + JSON.stringify(inferred) + ")");
+    return receipt.regime;
+  }
+  return inferred;
+}
+
 /** True when a receipt is governed by amended R138 (>=3 provider families, family-level judge exclusion, <=15% can't-tell cap). */
-export const isAmendedReceipt = (receipt: Pick<PanelReceipt, "frozen" | "created_at" | "excluded_families">): boolean =>
-  Boolean(receipt.excluded_families?.length) || (receipt.frozen !== null ? receipt.frozen >= AMENDED_R138_FROM : receipt.created_at.slice(0, 10) >= AMENDED_R138_FROM);
+export const isAmendedReceipt = (receipt: Pick<PanelReceipt, "regime" | "frozen" | "created_at" | "excluded_families">): boolean =>
+  receiptRegime(receipt) === "amended";
 /** Two-sided 95% normal quantile Phi^-1(0.975) for the Fleiss-Cohen-Everitt (1969) large-sample kappa CI. */
 const Z_975 = 1.959963984540054;
 /** A voter whose anchor accuracy is below this is flagged in the result and the Judge check block. */
@@ -343,8 +364,15 @@ export function validateReceiptWeighting(receipt: PanelReceipt) {
       throw new Error("receipt excluded_families must be a list of provider family names");
     for (const f of receipt.excluded_families) excludedExtras.add(normalizeLabName(f));
   }
+  const bareSeen = new Set<string>();
+  for (const v of receipt.voters) {
+    const bare = bareModel(v);
+    if (bareSeen.has(bare)) throw new Error("duplicate panel voter bare model " + JSON.stringify(bare) + " (" + v + ")");
+    bareSeen.add(bare);
+  }
+  const regime = receiptRegime(receipt);
   const families = new Set(receipt.voters.map(labOf));
-  if (isAmendedReceipt(receipt)) {
+  if (regime === "amended") {
     if (families.size < MIN_PANEL_FAMILIES)
       throw new Error("panel spans only " + families.size + " provider " + (families.size === 1 ? "family" : "families") + "; amended R138 requires at least " + MIN_PANEL_FAMILIES + " distinct provider families");
     const excluded = new Set<string>([judgeLab, ...excludedExtras]);
@@ -352,12 +380,21 @@ export function validateReceiptWeighting(receipt: PanelReceipt) {
       const fam = labOf(v);
       if (excluded.has(fam)) throw new Error("seated voter " + v + " belongs to excluded provider family " + fam);
     }
+    const panelExcludes = [...excludedExtras].filter((f) => PANEL_KNOWN_FAMILIES.has(f));
+    const expected = seatVoters(receipt.judge, { excludeFamilies: panelExcludes });
+    const gotSet = new Set(receipt.voters);
+    if (gotSet.size !== expected.length || expected.some((v) => !gotSet.has(v)))
+      throw new Error("receipt voters [" + receipt.voters.join(", ") + "] do not match the expected amended roster [" + expected.join(", ") + "] for judge " + receipt.judge);
   } else {
     if (families.size < 2 || receipt.voters.length < 3)
       throw new Error("pre-amendment panel requires at least 3 voters across 2 provider families");
     for (const v of receipt.voters) {
       if (sameModel(receipt.judge, v)) throw new Error("seated voter " + v + " is the judge itself (" + receipt.judge + ")");
     }
+    const expected = seatVoters(receipt.judge, { frozen: "2026-11-30" });
+    const gotSet = new Set(receipt.voters);
+    if (gotSet.size !== expected.length || expected.some((v) => !gotSet.has(v)))
+      throw new Error("receipt voters [" + receipt.voters.join(", ") + "] do not match the expected legacy roster [" + expected.join(", ") + "] for judge " + receipt.judge);
   }
   return weights;
 }

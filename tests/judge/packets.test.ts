@@ -136,7 +136,7 @@ describe("adapter routes", () => {
     expect(panelRequest("x-ai/grok-4.7", "prompt", 4000, "medium")).toMatchObject({
       provider: "openrouter",
       route: "/v1/chat/completions",
-      body: { model: "x-ai/grok-4.7", max_tokens: 4000, reasoning: { effort: "medium" }, provider: { only: ["xai"], allow_fallbacks: false, data_collection: "deny" } },
+      body: { model: "x-ai/grok-4.7", max_tokens: 4000, reasoning: { effort: "medium" }, provider: { only: ["xai"], zdr: true, allow_fallbacks: false, data_collection: "deny" } },
     });
     expect(panelRequest("deepseek/deepseek-v4-pro", "prompt", 4000, "medium")).toMatchObject({
       provider: "openrouter",
@@ -213,6 +213,14 @@ describe("blinding", () => {
       ".codex/config.toml",
       ".gemini/settings.json",
       "repo/.gstack/pregate.json",
+      "/custom/workspace/run42/out.json",
+      "/scratch/trial/out.txt",
+      "/artifacts/run-01/transcript.json",
+      ["", "srv", "evals", "run-12", "output.txt"].join("/"),
+      "/api/v1/users",
+      "/out",
+      "/scratch",
+      "/x/y",
     ];
     for (const p of redactCases) expect(blindText("See " + p + " here.", [])).toBe("See " + REDACTED + " here.");
     const homeRun = ["", "home", "alice", "runs", "42", "result.json"].join("/");
@@ -242,7 +250,8 @@ describe("blinding", () => {
       "../types.ts",
       "A/B",
       "input/output",
-      "/api/v1/users",
+      "/review",
+      "/help",
     ];
     for (const p of keepCases) expect(blindText("See " + p + " here.", [])).toBe("See " + p + " here.");
   });
@@ -299,10 +308,13 @@ describe("blinding", () => {
       { id: "anchor-f", arm: null, text: "clearly fails", anchor: "fail" },
     ] };
     const legacyP = buildPackets({ judge: "openai/gpt-6.2-astra", manifest, manifestSha: "0".repeat(64), rubric: "Rubric: pass when correct.", judgeLabels: { path: "l.json", sha256: "1".repeat(64) }, effort: "medium", maxTokens: 8000, frozen: "2026-11-20" });
+    expect(legacyP.receipt.regime).toBe("legacy");
     expect(legacyP.receipt.floor).toBe(40);
     expect(legacyP.receipt.voters).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "anthropic/claude-opus-5-5"]);
+    expect(() => buildPackets({ judge: "openai/gpt-6.2-astra", manifest, manifestSha: "0".repeat(64), rubric: "Rubric: pass when correct.", judgeLabels: { path: "l.json", sha256: "1".repeat(64) }, effort: "medium", maxTokens: 8000, frozen: "2026-02-30" })).toThrow("frozen must be null or a real YYYY-MM-DD date");
     const p = buildPackets({ judge: "openai/gpt-6.2-astra", manifest, manifestSha: "0".repeat(64), rubric: "Rubric: pass when correct.", judgeLabels: { path: "l.json", sha256: "1".repeat(64) }, effort: "medium", maxTokens: 8000, frozen: "2026-12-01" });
     const r = p.receipt;
+    expect(r.regime).toBe("amended");
     expect(r.minted_with).toBe("crypto.randomBytes");
     expect(r.floor).toBe(100);
     expect(r.voters).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "anthropic/claude-opus-5-5", "x-ai/grok-4.7"]);
