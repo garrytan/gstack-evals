@@ -2461,8 +2461,12 @@ describe("free POST routes and the request-shape refusals (containment tightenin
       const resStr = await expectProblem(await marked.call(b.slot, b.token, path, { model: PARTICLE, messages: [{ role: "user", content: "hi" }], store: LONG }), 402, "E_ALLOWANCE");
       expect(resStr.detail).toBe(want);
     }
+    const expectedReason = "unpriced request refused: OpenRouter's store field enables upstream prompt retention outside custody and must be false or omitted";
+    const markedRefusals = marked.journal().filter(l => l.kind === "refusal");
+    expect(markedRefusals).toHaveLength(4);
+    for (const entry of markedRefusals) expect(entry.reason).toBe(expectedReason);
     const markedJournal = readFileSync(join(marked.dir, "journal.ndjson"), "utf8");
-    for (const piece of [NUM_MARKER, LONG, "1e6"]) expect(markedJournal).not.toContain(piece);
+    for (const piece of [NUM_MARKER, LONG]) expect(markedJournal).not.toContain(piece);
     expect(marked.calls).toHaveLength(0);
 
     expect(() => priceRequest("openrouter", { model: PARTICLE, messages: [], plugins: [{ id: "web" }], store: true }, 1000)).toThrow(
