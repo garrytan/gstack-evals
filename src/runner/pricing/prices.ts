@@ -373,11 +373,12 @@ function unboundedInput(value: unknown, key = "", markers: readonly string[] = [
 
 /**
  * Throw PriceError for a request shape the proxy never sends on: input or a tool the provider fetches, runs or bills beyond
- * the request's bytes, several completions, a dearer tier, stored input, an OpenRouter field that reroutes the call, MCP
- * servers or an MCP toolset, or OpenAI's web search option. priceRequest runs it on every paid call, and the metering proxy on
- * every free POST route before the request leaves. The named MCP and web search checks run last, so a request refused before
- * they existed keeps its message. TypeSafe's System One takes questions, not chat fields, so it stops after the first two.
- * A reason masks markers in the client values it quotes, and nowhere else.
+ * the request's bytes, several completions, a dearer tier, stored input, an OpenRouter field that reroutes the call or
+ * requests upstream prompt storage (store other than false), MCP servers or an MCP toolset, or OpenAI's web search option.
+ * priceRequest runs it on every paid call, and the metering proxy on every free POST route before the request leaves. The
+ * named MCP and web search checks run last, so a request refused before they existed keeps its message. TypeSafe's System
+ * One takes questions, not chat fields, so it stops after the first two. A reason masks markers in the client values it
+ * quotes, and nowhere else.
  */
 export function refuseRequestShape(provider: MeteredProvider, body: Record<string, unknown>, markers: readonly string[] = []): void {
   const unbounded = unboundedInput(body, "", markers);
@@ -395,6 +396,7 @@ export function refuseRequestShape(provider: MeteredProvider, body: Record<strin
     const server = tools.find(t => typeof t?.type === "string" && t.type.startsWith("openrouter:"));
     if (server) throw new PriceError(`the OpenRouter server tool ${quoteClientValue(server.type, "type", markers)} runs and bills outside the model's tokens`);
     if (filePart(body.messages) || filePart(body.input)) throw new PriceError("a file part can be fetched from a URL or parsed by paid OCR, which the request's bytes do not bound");
+    if (body.store !== undefined && body.store !== false) throw new PriceError(`OpenRouter's store=${quoteClientValue(body.store, "n", markers)} requests upstream prompt retention outside custody`);
   }
   if (body.mcp_servers !== undefined) throw new PriceError("mcp_servers has the provider call remote MCP servers, which run outside the sandbox and the request's bytes");
   const toolset = tools.find(t => typeof t?.type === "string" && t.type.startsWith("mcp_toolset"));
