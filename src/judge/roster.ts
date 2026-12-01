@@ -1,10 +1,14 @@
-// The R131/R138 judge-check panel (workbench plan v2, section 2.2): one roster, less the judge's own model, weighted
-// 1.0 vote per provider family. A roster change is a code change, with the owner's words in its commit. R131 (2026-11-29)
-// names Gemini 4 Neon, Gemini 4 Carbon, GPT-6.2 Astra and Claude Opus 5.5, newest versions. Under R138 (2026-11-30),
-// seated voters from the same provider family split that family's 1.0 vote equally (Neon and Carbon each hold 1/2).
+// The R131/R138 judge-check panel (workbench plan v2, section 2.2; amended R138, 2026-12-01): core four-model roster
+// less the judge's provider family (and any explicitly excluded tested/builder model families), automatically backfilled
+// from independent provider families at weight 1.0 whenever exclusions leave fewer than three distinct provider families.
+// Under R138, each seated provider family holds 1.0 vote, split equally across its seated voters (Neon and Carbon each
+// hold 1/2 when Google is seated).
 import { PANEL_ROUTES } from "../adapters/judge.ts";
 
 export const PANEL_ROSTER = ["google/gemini-4-neon", "google/gemini-4-carbon", "openai/gpt-6.2-astra", "anthropic/claude-opus-5-5"] as const;
+export const PANEL_BACKUPS = ["x-ai/grok-4.7", "deepseek/deepseek-v4-pro", "meta/muse-spark-1.3"] as const;
+export const PANEL_ALL_MODELS = [...PANEL_ROSTER, ...PANEL_BACKUPS] as const;
+export const MIN_PANEL_FAMILIES = 3;
 export const WEIGHTING_SCHEME = "family-1.0" as const;
 
 export interface RationalWeight {
@@ -22,8 +26,7 @@ const SAME_MODEL_TAIL = /^(?:-(?:\d{3,8}|\d{2}-\d{2}|preview|latest|exp))+$/;
 
 /**
  * True when the judge is this panel member: the same bare id, or that id with a date or version stamp or a preview,
- * latest or exp tag (claude-opus-5-5-20261101, gemini-4-neon-preview-06-05). Any other id that starts with a member's,
- * such as gpt-6.2-astra-mini, is not the member, and seatVoters refuses it rather than guess.
+ * latest or exp tag (claude-opus-5-5-20261101, gemini-4-neon-preview-06-05).
  */
 export const sameModel = (judge: string, member: string): boolean => {
   const j = bareModel(judge);
@@ -38,13 +41,56 @@ export const labOf = (id: string): string => {
   return lab === "xai" ? "x-ai" : lab;
 };
 
-/** The voters seated for a judge: the roster less the judge's own model, so three when the judge is a member and four otherwise. */
-export function seatVoters(judge: string): string[] {
+/** Normalizes a provider family name (or <lab>/<model> id) to its canonical lab name; refuses empty or malformed names. */
+export function normalizeFamily(familyOrModel: string): string {
+  const trimmed = familyOrModel.trim().toLowerCase();
+  const lab = trimmed.includes("/") ? labOf(trimmed) : trimmed === "xai" ? "x-ai" : trimmed;
+  if (!/^[a-z0-9][a-z0-9-]*$/.test(lab) || lab === "openrouter")
+    throw new Error("provider family must be a lab name such as anthropic, openai, google or x-ai, not " + JSON.stringify(familyOrModel));
+  return lab;
+}
+
+export interface SeatOptions {
+  /** Extra provider families to exclude from voting (for example, the tested or builder model's family). */
+  excludeFamilies?: readonly string[];
+}
+
+/**
+ * The voters seated for a judge under amended R138: the core roster less the judge's entire provider family and any
+ * excluded families, then automatically backfilled from PANEL_BACKUPS in order until at least MIN_PANEL_FAMILIES (3)
+ * distinct provider families are seated. Refuses if fewer than 3 distinct provider families remain available.
+ */
+export function seatVoters(judge: string, options?: SeatOptions): string[] {
   if (!/^\S+\/\S+$/.test(judge)) throw new Error("the judge must be written <lab>/<model>, such as openai/gpt-6.2-astra, not " + JSON.stringify(judge));
-  for (const m of PANEL_ROSTER)
-    if (!sameModel(judge, m) && bareModel(judge).startsWith(bareModel(m) + "-"))
-      throw new Error("the judge " + judge + " has an id that starts with panel member " + m + "'s but is not that model or a dated or tagged id of it, so the panel cannot tell whether it is the judge's own model; name the judge by its exact model id");
-  const seated = PANEL_ROSTER.filter((m) => !sameModel(judge, m));
+  const judgeLab = labOf(judge);
+  if (!judgeLab || judgeLab === "openrouter")
+    throw new Error("the judge must name its provider lab as <lab>/<model> (or openrouter/<lab>/<model>), not " + JSON.stringify(judge));
+  const excluded = new Set<string>([judgeLab]);
+  for (const f of options?.excludeFamilies ?? []) excluded.add(normalizeFamily(f));
+
+  const seated: string[] = PANEL_ROSTER.filter((m) => !excluded.has(labOf(m)));
+  const families = new Set<string>(seated.map(labOf));
+  for (const backup of PANEL_BACKUPS) {
+    if (families.size >= MIN_PANEL_FAMILIES) break;
+    const fam = labOf(backup);
+    if (excluded.has(fam) || families.has(fam)) continue;
+    seated.push(backup);
+    families.add(fam);
+  }
+  if (families.size < MIN_PANEL_FAMILIES)
+    throw new Error(
+      "excluding " +
+        [...excluded].join(", ") +
+        " leaves only " +
+        families.size +
+        " provider " +
+        (families.size === 1 ? "family" : "families") +
+        " (" +
+        ([...families].join(", ") || "none") +
+        "); amended R138 requires at least " +
+        MIN_PANEL_FAMILIES +
+        " distinct provider families",
+    );
   for (const m of seated) if (!PANEL_ROUTES[m]) throw new Error(m + " has no route in src/adapters/judge.ts");
   return seated;
 }

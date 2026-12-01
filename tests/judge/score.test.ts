@@ -2,7 +2,7 @@
 import { describe, expect, test } from "bun:test";
 import type { PanelReceipt, ReceiptItem } from "../../src/judge/packets.ts";
 import { seatVoters, voterWeights, WEIGHTING_SCHEME } from "../../src/judge/roster.ts";
-import { belowAnchorBar, CANT_TELL, classify, cohenKappa, exceedsCantTellCap, familyWeightedMajority, judgeCheckBlock, meetsKappaBar, scorePanel, type Reply } from "../../src/judge/score.ts";
+import { belowAnchorBar, CANT_TELL, CANT_TELL_CAP, classify, cohenKappa, cohenKappaCi95, exceedsCantTellCap, familyWeightedMajority, judgeCheckBlock, meetsKappaBar, scorePanel, type Reply } from "../../src/judge/score.ts";
 import type { ProviderStop } from "../../src/types.ts";
 
 const ASTRA_VOTERS = seatVoters("openai/gpt-6.2-astra");
@@ -16,12 +16,13 @@ const LABELS = ["pass", "fail"];
 const natural: ProviderStop = { class: "natural", signal: "stop", refusal_part: false };
 const D = "0".repeat(64);
 
-function receipt(items: ReceiptItem[], floor = 100, judge = "openai/gpt-6.2-astra", scores = ["anthropic/claude-opus-5-5"]): PanelReceipt {
-  const voters = seatVoters(judge);
+function receipt(items: ReceiptItem[], floor = 100, judge = "openai/gpt-6.2-astra", scores = ["anthropic/claude-opus-5-5"], excludeFamilies?: string[]): PanelReceipt {
+  const voters = seatVoters(judge, { excludeFamilies });
   return {
     schema: 1,
     judge,
     scores,
+    ...(excludeFamilies && excludeFamilies.length > 0 ? { excluded_families: excludeFamilies } : {}),
     voters,
     weighting: WEIGHTING_SCHEME,
     voter_weights: voterWeights(voters),
@@ -36,7 +37,7 @@ function receipt(items: ReceiptItem[], floor = 100, judge = "openai/gpt-6.2-astr
     minted_with: "crypto.randomBytes",
     items,
     orders: Object.fromEntries(voters.map((v) => [v, { seed: D, order: items.map((i) => i.label) }])),
-    created_at: "2026-11-30T00:00:00Z",
+    created_at: "2026-12-01T00:00:00Z",
   };
 }
 
@@ -59,100 +60,93 @@ function world(n: number, votes: (i: number, voter: string, label: string) => Re
   return scorePanel(rec, replies, Object.fromEntries(rec.items.filter((i) => !i.anchor).map((it, i) => [it.id, judgeFn(i)])));
 }
 
-describe("familyWeightedMajority (R138)", () => {
-  test("Opus judge (Neon 0.5, Carbon 0.5, Astra 1.0; total 2.0): Google alone ties at 1.0 vs 1.0, Astra + either Gemini wins at 1.5", () => {
-    expect(OPUS_VOTERS).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "openai/gpt-6.2-astra"]);
+const TWO_FAMILY_VOTERS = ["google/gemini-4-neon", "google/gemini-4-carbon", "openai/gpt-6.2-astra"];
 
-    // Neon + Carbon vs Astra -> 1.0 vs 1.0 -> exact tie -> cant_tell
-    const googleVsAstra = familyWeightedMajority(OPUS_VOTERS, [
-      { voter: "google/gemini-4-neon", vote: "pass" },
-      { voter: "google/gemini-4-carbon", vote: "pass" },
-      { voter: "openai/gpt-6.2-astra", vote: "fail" },
-    ]);
-    expect(googleVsAstra).toEqual({
+describe("familyWeightedMajority (amended R138)", () => {
+  test("Opus judge seats 4 voters across 3 families (Neon 0.5, Carbon 0.5, Astra 1.0, Grok 1.0; total 3.0)", () => {
+    expect(OPUS_VOTERS).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "openai/gpt-6.2-astra", "x-ai/grok-4.7"]);
+
+    // Astra + Grok (2.0) beat Neon + Carbon (1.0): 2 families beat 1 family
+    expect(
+      familyWeightedMajority(OPUS_VOTERS, [
+        { voter: "google/gemini-4-neon", vote: "pass" },
+        { voter: "google/gemini-4-carbon", vote: "pass" },
+        { voter: "openai/gpt-6.2-astra", vote: "fail" },
+        { voter: "x-ai/grok-4.7", vote: "fail" },
+      ]),
+    ).toEqual({
+      winner: "fail",
+      tie: false,
+      family_scores: { pass: { num: 1, den: 1, value: 1 }, fail: { num: 2, den: 1, value: 2 } },
+      raw_counts: { pass: 2, fail: 2 },
+      total_weight: 3,
+    });
+
+    // Astra + Neon + Carbon (2.0) beat Grok (1.0)
+    expect(
+      familyWeightedMajority(OPUS_VOTERS, [
+        { voter: "google/gemini-4-neon", vote: "pass" },
+        { voter: "google/gemini-4-carbon", vote: "pass" },
+        { voter: "openai/gpt-6.2-astra", vote: "pass" },
+        { voter: "x-ai/grok-4.7", vote: "fail" },
+      ]),
+    ).toMatchObject({ winner: "pass", tie: false, family_scores: { pass: { num: 2, den: 1, value: 2 }, fail: { num: 1, den: 1, value: 1 } }, total_weight: 3 });
+
+    // Astra + Neon (1.5) vs Grok + Carbon (1.5) -> exact tie -> cant_tell
+    expect(
+      familyWeightedMajority(OPUS_VOTERS, [
+        { voter: "google/gemini-4-neon", vote: "pass" },
+        { voter: "google/gemini-4-carbon", vote: "fail" },
+        { voter: "openai/gpt-6.2-astra", vote: "pass" },
+        { voter: "x-ai/grok-4.7", vote: "fail" },
+      ]),
+    ).toEqual({
       winner: CANT_TELL,
       tie: true,
-      family_scores: { pass: { num: 1, den: 1, value: 1 }, fail: { num: 1, den: 1, value: 1 } },
-      raw_counts: { pass: 2, fail: 1 },
-      total_weight: 2,
+      family_scores: { pass: { num: 3, den: 2, value: 1.5 }, fail: { num: 3, den: 2, value: 1.5 } },
+      raw_counts: { pass: 2, fail: 2 },
+      total_weight: 3,
     });
 
-    // Astra + Neon vs Carbon -> 1.5 vs 0.5 -> strict majority -> pass
-    const astraPlusNeon = familyWeightedMajority(OPUS_VOTERS, [
-      { voter: "google/gemini-4-neon", vote: "pass" },
-      { voter: "google/gemini-4-carbon", vote: "fail" },
-      { voter: "openai/gpt-6.2-astra", vote: "pass" },
-    ]);
-    expect(astraPlusNeon).toEqual({
-      winner: "pass",
-      tie: false,
-      family_scores: { pass: { num: 3, den: 2, value: 1.5 }, fail: { num: 1, den: 2, value: 0.5 } },
-      raw_counts: { pass: 2, fail: 1 },
-      total_weight: 2,
-    });
-
-    // Astra + Carbon vs Neon -> 1.5 vs 0.5 -> strict majority -> pass
-    const astraPlusCarbon = familyWeightedMajority(OPUS_VOTERS, [
-      { voter: "google/gemini-4-neon", vote: "fail" },
-      { voter: "google/gemini-4-carbon", vote: "pass" },
-      { voter: "openai/gpt-6.2-astra", vote: "pass" },
-    ]);
-    expect(astraPlusCarbon.winner).toBe("pass");
-    expect(astraPlusCarbon.tie).toBe(false);
-
-    // Unanimous -> 2.0 > 1.0 -> pass
-    const unanimous = familyWeightedMajority(OPUS_VOTERS, [
-      { voter: "google/gemini-4-neon", vote: "pass" },
-      { voter: "google/gemini-4-carbon", vote: "pass" },
-      { voter: "openai/gpt-6.2-astra", vote: "pass" },
-    ]);
-    expect(unanimous).toMatchObject({ winner: "pass", tie: false, family_scores: { pass: { num: 2, den: 1, value: 2 } }, total_weight: 2 });
-
-    // 3-label split -> 1.0 vs 0.5 vs 0.5 -> no label > 1.0 -> cant_tell
-    const threeWay = familyWeightedMajority(OPUS_VOTERS, [
-      { voter: "google/gemini-4-neon", vote: "pass" },
-      { voter: "google/gemini-4-carbon", vote: "maybe" },
-      { voter: "openai/gpt-6.2-astra", vote: "fail" },
-    ]);
-    expect(threeWay).toMatchObject({ winner: CANT_TELL, tie: true, total_weight: 2 });
+    // Astra + Grok + Neon (2.5) vs Carbon (0.5) -> pass
+    expect(
+      familyWeightedMajority(OPUS_VOTERS, [
+        { voter: "google/gemini-4-neon", vote: "pass" },
+        { voter: "google/gemini-4-carbon", vote: "fail" },
+        { voter: "openai/gpt-6.2-astra", vote: "pass" },
+        { voter: "x-ai/grok-4.7", vote: "pass" },
+      ]),
+    ).toMatchObject({ winner: "pass", tie: false, family_scores: { pass: { num: 5, den: 2, value: 2.5 }, fail: { num: 1, den: 2, value: 0.5 } }, total_weight: 3 });
   });
 
-  test("Astra judge (Neon 0.5, Carbon 0.5, Opus 1.0; total 2.0): symmetric with Opus judge", () => {
-    expect(ASTRA_VOTERS).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "anthropic/claude-opus-5-5"]);
+  test("Astra and Sol judges exclude OpenAI as a family and seat Neon, Carbon, Opus, Grok (total 3.0)", () => {
+    expect(ASTRA_VOTERS).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "anthropic/claude-opus-5-5", "x-ai/grok-4.7"]);
+    expect(SOL_VOTERS).toEqual(ASTRA_VOTERS);
     expect(
       familyWeightedMajority(ASTRA_VOTERS, [
         { voter: "google/gemini-4-neon", vote: "pass" },
         { voter: "google/gemini-4-carbon", vote: "pass" },
         { voter: "anthropic/claude-opus-5-5", vote: "fail" },
+        { voter: "x-ai/grok-4.7", vote: "fail" },
       ]),
-    ).toMatchObject({ winner: CANT_TELL, tie: true, total_weight: 2 });
+    ).toMatchObject({ winner: "fail", tie: false, family_scores: { pass: { num: 1, den: 1, value: 1 }, fail: { num: 2, den: 1, value: 2 } }, total_weight: 3 });
 
     expect(
       familyWeightedMajority(ASTRA_VOTERS, [
         { voter: "google/gemini-4-neon", vote: "pass" },
         { voter: "google/gemini-4-carbon", vote: "fail" },
         { voter: "anthropic/claude-opus-5-5", vote: "pass" },
+        { voter: "x-ai/grok-4.7", vote: "fail" },
       ]),
-    ).toMatchObject({ winner: "pass", tie: false, family_scores: { pass: { num: 3, den: 2, value: 1.5 }, fail: { num: 1, den: 2, value: 0.5 } } });
-
-    expect(
-      familyWeightedMajority(ASTRA_VOTERS, [
-        { voter: "google/gemini-4-neon", vote: "fail" },
-        { voter: "google/gemini-4-carbon", vote: "pass" },
-        { voter: "anthropic/claude-opus-5-5", vote: "pass" },
-      ]),
-    ).toMatchObject({ winner: "pass", tie: false });
+    ).toMatchObject({ winner: CANT_TELL, tie: true, family_scores: { pass: { num: 3, den: 2, value: 1.5 }, fail: { num: 3, den: 2, value: 1.5 } }, total_weight: 3 });
   });
 
-  test("Neon and Carbon judges (other Google 1.0, Astra 1.0, Opus 1.0; total 3.0): any 2 of 3 win, 3-way split is cant_tell", () => {
-    for (const [voters, googleVoter] of [
-      [NEON_VOTERS, "google/gemini-4-carbon"],
-      [CARBON_VOTERS, "google/gemini-4-neon"],
-    ] as const) {
-      expect(voters).toEqual([googleVoter, "openai/gpt-6.2-astra", "anthropic/claude-opus-5-5"]);
+  test("Neon and Carbon judges exclude Google as a family and seat Astra, Opus, Grok (1.0 each; total 3.0)", () => {
+    for (const voters of [NEON_VOTERS, CARBON_VOTERS]) {
+      expect(voters).toEqual(["openai/gpt-6.2-astra", "anthropic/claude-opus-5-5", "x-ai/grok-4.7"]);
       expect(
         familyWeightedMajority(voters, [
-          { voter: googleVoter, vote: "pass" },
+          { voter: "x-ai/grok-4.7", vote: "pass" },
           { voter: "openai/gpt-6.2-astra", vote: "pass" },
           { voter: "anthropic/claude-opus-5-5", vote: "fail" },
         ]),
@@ -166,7 +160,7 @@ describe("familyWeightedMajority (R138)", () => {
 
       expect(
         familyWeightedMajority(voters, [
-          { voter: googleVoter, vote: "pass" },
+          { voter: "x-ai/grok-4.7", vote: "pass" },
           { voter: "openai/gpt-6.2-astra", vote: "fail" },
           { voter: "anthropic/claude-opus-5-5", vote: "maybe" },
         ]),
@@ -175,14 +169,14 @@ describe("familyWeightedMajority (R138)", () => {
       // 1 voter failed, remaining 2 agree -> 2 > 1.5 -> winner; disagree -> 1 vs 1 -> cant_tell
       expect(
         familyWeightedMajority(voters, [
-          { voter: googleVoter, vote: null },
+          { voter: "x-ai/grok-4.7", vote: null },
           { voter: "openai/gpt-6.2-astra", vote: "pass" },
           { voter: "anthropic/claude-opus-5-5", vote: "pass" },
         ]),
       ).toMatchObject({ winner: "pass", tie: false });
       expect(
         familyWeightedMajority(voters, [
-          { voter: googleVoter, vote: null },
+          { voter: "x-ai/grok-4.7", vote: null },
           { voter: "openai/gpt-6.2-astra", vote: "pass" },
           { voter: "anthropic/claude-opus-5-5", vote: "fail" },
         ]),
@@ -190,8 +184,31 @@ describe("familyWeightedMajority (R138)", () => {
     }
   });
 
-  test("third-party judges like Grok and Sol seat all 4 voters (0.5, 0.5, 1.0, 1.0; total 3.0): 2 families beat 1, 1.5 vs 1.5 ties", () => {
-    expect(GROK_VOTERS).toEqual(SOL_VOTERS);
+  test("2-family weighted majority math: Google alone ties at 1.0 vs 1.0, Astra + either Gemini wins at 1.5", () => {
+    expect(
+      familyWeightedMajority(TWO_FAMILY_VOTERS, [
+        { voter: "google/gemini-4-neon", vote: "pass" },
+        { voter: "google/gemini-4-carbon", vote: "pass" },
+        { voter: "openai/gpt-6.2-astra", vote: "fail" },
+      ]),
+    ).toEqual({
+      winner: CANT_TELL,
+      tie: true,
+      family_scores: { pass: { num: 1, den: 1, value: 1 }, fail: { num: 1, den: 1, value: 1 } },
+      raw_counts: { pass: 2, fail: 1 },
+      total_weight: 2,
+    });
+    expect(
+      familyWeightedMajority(TWO_FAMILY_VOTERS, [
+        { voter: "google/gemini-4-neon", vote: "pass" },
+        { voter: "google/gemini-4-carbon", vote: "fail" },
+        { voter: "openai/gpt-6.2-astra", vote: "pass" },
+      ]),
+    ).toMatchObject({ winner: "pass", tie: false, family_scores: { pass: { num: 3, den: 2, value: 1.5 }, fail: { num: 1, den: 2, value: 0.5 } } });
+  });
+
+  test("Grok judge seats all 4 core voters (0.5, 0.5, 1.0, 1.0; total 3.0): 2 families beat 1, 1.5 vs 1.5 ties", () => {
+    expect(GROK_VOTERS).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "openai/gpt-6.2-astra", "anthropic/claude-opus-5-5"]);
     expect(GROK_VOTERS).toHaveLength(4);
 
     // Astra + Opus (2.0) beat Neon + Carbon (1.0): 2 families beat 1 family
@@ -242,10 +259,10 @@ describe("familyWeightedMajority (R138)", () => {
   });
 
   test("abstention (cant_tell) and voter failure (null or omitted) keep seated denominator fixed so missing voters never flip a result", () => {
-    // 3-voter Opus judge: Carbon fails/abstains, Neon + Astra agree -> 0.5 + 1.0 = 1.5 > 1.0 -> pass
+    // 2-family 3-voter panel: Carbon fails/abstains, Neon + Astra agree -> 0.5 + 1.0 = 1.5 > 1.0 -> pass
     for (const carbonVote of [null, CANT_TELL, "CANT_TELL"]) {
       expect(
-        familyWeightedMajority(OPUS_VOTERS, [
+        familyWeightedMajority(TWO_FAMILY_VOTERS, [
           { voter: "google/gemini-4-neon", vote: "pass" },
           { voter: "google/gemini-4-carbon", vote: carbonVote },
           { voter: "openai/gpt-6.2-astra", vote: "pass" },
@@ -254,25 +271,25 @@ describe("familyWeightedMajority (R138)", () => {
     }
     // Omitting Carbon behaves identically to null
     expect(
-      familyWeightedMajority(OPUS_VOTERS, [
+      familyWeightedMajority(TWO_FAMILY_VOTERS, [
         { voter: "google/gemini-4-neon", vote: "pass" },
         { voter: "openai/gpt-6.2-astra", vote: "pass" },
       ]),
     ).toMatchObject({ winner: "pass", tie: false, family_scores: { pass: { num: 3, den: 2, value: 1.5 } } });
 
-    // 3-voter Opus judge: Carbon fails/abstains, Neon disagrees with Astra -> 0.5 vs 1.0, neither > 1.0 -> cant_tell
+    // 2-family 3-voter panel: Carbon fails/abstains, Neon disagrees with Astra -> 0.5 vs 1.0, neither > 1.0 -> cant_tell
     expect(
-      familyWeightedMajority(OPUS_VOTERS, [
+      familyWeightedMajority(TWO_FAMILY_VOTERS, [
         { voter: "google/gemini-4-neon", vote: "fail" },
         { voter: "google/gemini-4-carbon", vote: null },
         { voter: "openai/gpt-6.2-astra", vote: "pass" },
       ]),
     ).toMatchObject({ winner: CANT_TELL, tie: true, family_scores: { fail: { num: 1, den: 2, value: 0.5 }, pass: { num: 1, den: 1, value: 1 } } });
 
-    // 3-voter Opus judge: Astra fails/abstains, Neon + Carbon agree -> 1.0 <= 1.0 -> cant_tell (Google alone still cannot win)
+    // 2-family 3-voter panel: Astra fails/abstains, Neon + Carbon agree -> 1.0 <= 1.0 -> cant_tell (Google alone still cannot win)
     for (const astraVote of [null, CANT_TELL]) {
       expect(
-        familyWeightedMajority(OPUS_VOTERS, [
+        familyWeightedMajority(TWO_FAMILY_VOTERS, [
           { voter: "google/gemini-4-neon", vote: "pass" },
           { voter: "google/gemini-4-carbon", vote: "pass" },
           { voter: "openai/gpt-6.2-astra", vote: astraVote },
@@ -290,9 +307,10 @@ describe("familyWeightedMajority (R138)", () => {
         { voter: "google/gemini-4-neon", vote: CANT_TELL },
         { voter: "google/gemini-4-carbon", vote: CANT_TELL },
         { voter: "openai/gpt-6.2-astra", vote: CANT_TELL },
+        { voter: "x-ai/grok-4.7", vote: CANT_TELL },
       ]),
-    ).toEqual({ winner: CANT_TELL, tie: true, family_scores: {}, raw_counts: {}, total_weight: 2 });
-    expect(familyWeightedMajority(OPUS_VOTERS, [])).toEqual({ winner: CANT_TELL, tie: true, family_scores: {}, raw_counts: {}, total_weight: 2 });
+    ).toEqual({ winner: CANT_TELL, tie: true, family_scores: {}, raw_counts: {}, total_weight: 3 });
+    expect(familyWeightedMajority(OPUS_VOTERS, [])).toEqual({ winner: CANT_TELL, tie: true, family_scores: {}, raw_counts: {}, total_weight: 3 });
 
     // 4-voter panel: Carbon fails -> Astra + Opus = 2.0 > 1.5 wins, while Neon + Astra = 1.5 <= 1.5 is cant_tell (missing Carbon could tie 1.5 vs 1.5)
     expect(
@@ -462,11 +480,15 @@ describe("kappa and exact BigInt boundaries", () => {
     expect(meetsKappaBar({ n: 104, agree: 88, chance: 6916 })).toBe(false);
     expect(meetsKappaBar({ n: 2, agree: 2, chance: 4 })).toBe(false);
 
-    // 20% cant_tell cap: exact 1/5 passes, 1 above fails
-    expect(exceedsCantTellCap(26, 130)).toBe(false);
-    expect(exceedsCantTellCap(27, 130)).toBe(true);
-    expect(exceedsCantTellCap(29, 145)).toBe(false);
-    expect(exceedsCantTellCap(30, 145)).toBe(true);
+    // 15% cant_tell cap (amended R138): exact 3/20 passes, anything above 15% (including old 20%) fails
+    expect(CANT_TELL_CAP).toBe(0.15);
+    expect(exceedsCantTellCap(3, 20)).toBe(false);
+    expect(exceedsCantTellCap(15, 100)).toBe(false);
+    expect(exceedsCantTellCap(18, 120)).toBe(false);
+    expect(exceedsCantTellCap(16, 100)).toBe(true);
+    expect(exceedsCantTellCap(19, 120)).toBe(true);
+    expect(exceedsCantTellCap(20, 100)).toBe(true);
+    expect(exceedsCantTellCap(26, 130)).toBe(true);
     expect(exceedsCantTellCap(0, 0)).toBe(false);
 
     // 80% anchor bar: exact 4/5 is not flagged, below 4/5 is flagged
@@ -474,23 +496,64 @@ describe("kappa and exact BigInt boundaries", () => {
     expect(belowAnchorBar(3, 5)).toBe(true);
     expect(belowAnchorBar(0, 0)).toBe(true);
   });
+
+  test("cohenKappaCi95 matches Fleiss, Cohen, and Everitt (1969) Table 2 worked example and boundary cases", () => {
+    // Fleiss, Cohen, & Everitt (1969), Psychological Bulletin 72(5):323-327, Table 2 (p. 326):
+    // N = 200, 3x3 matrix [[106, 10, 4], [22, 28, 10], [2, 12, 6]] -> po = 0.70, pe = 0.475, kappa = 3/7 (~0.4286),
+    // large-sample variance = 0.002884872... (published .002885), SE = 0.053711...
+    const counts = [
+      [106, 10, 4],
+      [22, 28, 10],
+      [2, 12, 6],
+    ];
+    const cats = ["A", "B", "C"];
+    const pairs: [string, string][] = [];
+    for (let i = 0; i < 3; i++) {
+      for (let j = 0; j < 3; j++) {
+        for (let k = 0; k < counts[i]![j]!; k++) pairs.push([cats[i]!, cats[j]!]);
+      }
+    }
+    const k = cohenKappa(pairs);
+    expect(k.po).toBeCloseTo(0.7, 12);
+    expect(k.pe).toBeCloseTo(0.475, 12);
+    expect(k.kappa).toBeCloseTo(3 / 7, 12);
+    const ci = cohenKappaCi95(pairs)!;
+    expect(ci).not.toBeNull();
+    expect(ci.se ** 2).toBeCloseTo(0.002884872, 6);
+    expect(ci.se).toBeCloseTo(0.053711004869167356, 12);
+    expect(ci.low).toBeCloseTo(3 / 7 - 1.959963984540054 * ci.se, 12);
+    expect(ci.high).toBeCloseTo(3 / 7 + 1.959963984540054 * ci.se, 12);
+    expect(ci.low).toBeCloseTo(0.3233, 4);
+    expect(ci.high).toBeCloseTo(0.5338, 4);
+
+    // Perfect agreement -> SE = 0, CI = [1, 1]; undefined kappa -> null; bounds clamped to [-1, 1]
+    expect(cohenKappaCi95([["pass", "pass"], ["fail", "fail"]])).toEqual({ low: 1, high: 1, se: 0, method: "fleiss-cohen-everitt-1969" });
+    expect(cohenKappaCi95([["pass", "pass"], ["pass", "pass"]])).toBeNull();
+    expect(cohenKappaCi95([])).toBeNull();
+    const clamped = cohenKappaCi95([["pass", "pass"], ["pass", "fail"], ["fail", "pass"], ["fail", "fail"], ["pass", "fail"]])!;
+    expect(clamped.low).toBeGreaterThanOrEqual(-1);
+    expect(clamped.high).toBeLessThanOrEqual(1);
+  });
 });
 
 describe("gates", () => {
   const agree = (_i: number, v: string, l: string) => vote(l, v, Number(l.slice(1)) % 3 ? "pass" : "fail");
   const judgeOf = (i: number) => (i % 3 ? "pass" : "fail");
 
-  test("100 majority items, no can't tell and full agreement pass, with family-1.0 weighting recorded", () => {
+  test("100 majority items, no can't tell and full agreement pass, with amended R138 4-voter 3-family weighting and kappa_ci95", () => {
     const r = world(100, agree, judgeOf);
     expect(r.verdict).toBe("pass");
     expect(r.weighting).toBe(WEIGHTING_SCHEME);
-    expect(r.total_family_weight).toBe(2);
+    expect(r.total_family_weight).toBe(3);
+    expect(r.cant_tell_cap).toBe(0.15);
+    expect(r.kappa_ci95).toEqual({ low: 1, high: 1, se: 0, method: "fleiss-cohen-everitt-1969" });
     expect([r.majority_items, r.cant_tell, r.anchors, r.kappa]).toEqual([100, 0, 2, 1]);
     expect(r.prevalence).toEqual({ judge: { pass: 66, fail: 34 }, panel: { pass: 66, fail: 34 } });
     expect(r.voters.map((v) => [v.voter, v.family, v.weight, v.votes, v.kappa_vs_judge, v.anchors.flagged])).toEqual([
       ["google/gemini-4-neon", "google", { num: 1, den: 2, value: 0.5 }, 102, 1, false],
       ["google/gemini-4-carbon", "google", { num: 1, den: 2, value: 0.5 }, 102, 1, false],
       ["anthropic/claude-opus-5-5", "anthropic", { num: 1, den: 1, value: 1 }, 102, 1, false],
+      ["x-ai/grok-4.7", "x-ai", { num: 1, den: 1, value: 1 }, 102, 1, false],
     ]);
     expect(r.pairwise.every((p) => p.both === 100 && p.agree === 100)).toBe(true);
     expect(r.arms.map((a) => [a.arm, a.items])).toEqual([["gstack", 50], ["none", 50]]);
@@ -502,17 +565,19 @@ describe("gates", () => {
     expect(world(39, agree, judgeOf, 40)).toMatchObject({ verdict: "incomplete" });
   });
 
-  test("Google-only agreement against Opus/Astra is cant_tell under R138; above 20% cant_tell is incomplete, at 20% passes", () => {
-    const googleTie = (bad: number) => (i: number, v: string, l: string) =>
-      i < bad ? vote(l, v, v === "anthropic/claude-opus-5-5" ? "fail" : "pass") : agree(i, v, l);
-    const at = world(130, googleTie(26), judgeOf);
-    expect([at.cant_tell, at.cant_tell_rate, at.majority_items, at.verdict]).toEqual([26, 0.2, 104, "pass"]);
-    const over = world(130, googleTie(27), judgeOf);
-    expect([over.cant_tell, over.verdict]).toEqual([27, "incomplete"]);
-    expect(over.reasons[0]).toContain("above the 20% cap");
+  test("1.5 vs 1.5 split is cant_tell; at 15% (18/120) passes, above 15% (19/120) fails calibration", () => {
+    // Astra judge -> voters: Neon (0.5), Carbon (0.5), Opus (1.0), Grok (1.0).
+    // Neon + Opus = 1.5 vs Carbon + Grok = 1.5 -> exact tie -> cant_tell.
+    const splitTie = (bad: number) => (i: number, v: string, l: string) =>
+      i < bad ? vote(l, v, v === "google/gemini-4-neon" || v === "anthropic/claude-opus-5-5" ? "pass" : "fail") : agree(i, v, l);
+    const at = world(120, splitTie(18), judgeOf);
+    expect([at.cant_tell, at.cant_tell_rate, at.majority_items, at.verdict]).toEqual([18, 0.15, 102, "pass"]);
+    const over = world(120, splitTie(19), judgeOf);
+    expect([over.cant_tell, over.verdict]).toEqual([19, "incomplete"]);
+    expect(over.reasons[0]).toContain("above the 15% cap");
   });
 
-  test("every failure class stays in its voter's denominator and in the arm table; Opus failing leaves Google at 1.0 (cant_tell) while Carbon failing still passes when Neon + Opus agree (1.5 > 1.0)", () => {
+  test("every failure class stays in its voter's denominator and in the arm table; 3-family majority survives one failing voter when remaining families reach >1.5", () => {
     const fiveFails = (target: string) => (i: number, v: string, l: string): Reply => {
       if (v !== target || i >= 5) return agree(i, v, l);
       const base = vote(l, v, "pass");
@@ -525,23 +590,28 @@ describe("gates", () => {
       ][i]!;
     };
 
-    // Opus fails on 5 items -> Neon (0.5) + Carbon (0.5) = 1.0 <= 1.0 -> those 5 items are cant_tell
-    const opusFail = world(105, fiveFails("anthropic/claude-opus-5-5"), judgeOf);
+    // Opus fails on 5 items -> Neon (0.5) + Carbon (0.5) + Grok (1.0) = 2.0 > 1.5 -> all 100 items keep strict majority!
+    const opusFail = world(100, fiveFails("anthropic/claude-opus-5-5"), judgeOf);
     const opus = opusFail.voters.find((v) => v.voter === "anthropic/claude-opus-5-5")!;
     expect(opus.failures).toEqual({ provider_error: 1, empty: 1, truncated: 1, parse_failure: 1, refusal: 1 });
-    expect([opus.replies, opus.votes, opus.kappa_items]).toEqual([107, 102, 100]);
+    expect([opus.replies, opus.votes, opus.kappa_items]).toEqual([102, 97, 95]);
     expect(opusFail.arms.reduce((s, a) => s + Object.values(a.failures).reduce((x, y) => x + y, 0), 0)).toBe(5);
-    expect([opusFail.majority_items, opusFail.cant_tell, opusFail.verdict]).toEqual([100, 5, "pass"]);
+    expect([opusFail.majority_items, opusFail.cant_tell, opusFail.verdict]).toEqual([100, 0, "pass"]);
 
-    // Carbon fails on 5 items -> Neon (0.5) + Opus (1.0) = 1.5 > 1.0 -> all 100 items keep strict majority
-    const carbonFail = world(100, fiveFails("google/gemini-4-carbon"), judgeOf);
-    const carbon = carbonFail.voters.find((v) => v.voter === "google/gemini-4-carbon")!;
-    expect(carbon.failures).toEqual({ provider_error: 1, empty: 1, truncated: 1, parse_failure: 1, refusal: 1 });
-    expect([carbonFail.majority_items, carbonFail.cant_tell, carbonFail.verdict]).toEqual([100, 0, "pass"]);
+    // Opus fails AND Carbon disagrees on 5 items -> Neon (0.5) + Grok (1.0) = 1.5 <= 1.5 -> those 5 items become cant_tell
+    const opusFailWithCarbonFlip = world(
+      105,
+      (i, v, l) => {
+        if (i < 5 && v === "google/gemini-4-carbon") return vote(l, v, judgeOf(i) === "pass" ? "fail" : "pass");
+        return fiveFails("anthropic/claude-opus-5-5")(i, v, l);
+      },
+      judgeOf,
+    );
+    expect([opusFailWithCarbonFlip.majority_items, opusFailWithCarbonFlip.cant_tell, opusFailWithCarbonFlip.verdict]).toEqual([100, 5, "pass"]);
   });
 
-  test("scorePanel works across Opus, Neon, Carbon and third-party (Grok/Sol) judges with accurate Judge check blocks", () => {
-    // Opus judge: Astra + Neon (1.5) wins even when Carbon disagrees; Neon + Carbon vs Astra is cant_tell
+  test("scorePanel works across Opus, Neon, Carbon, excluded-family, and Grok judges with accurate Judge check blocks", () => {
+    // Opus judge (4 voters, 3 families: google 0.5+0.5, openai 1.0, x-ai 1.0): Astra + Grok + Neon = 2.5 beats Carbon (0.5)
     const opusRes = world(
       100,
       (i, v, l) => vote(l, v, v === "google/gemini-4-carbon" ? (judgeOf(i) === "pass" ? "fail" : "pass") : judgeOf(i)),
@@ -550,19 +620,23 @@ describe("gates", () => {
       "anthropic/claude-opus-5-5",
       ["openai/gpt-6.2-sol"],
     );
-    expect([opusRes.verdict, opusRes.total_family_weight, opusRes.majority_items, opusRes.cant_tell]).toEqual(["pass", 2, 100, 0]);
+    expect([opusRes.verdict, opusRes.total_family_weight, opusRes.majority_items, opusRes.cant_tell]).toEqual(["pass", 3, 100, 0]);
 
-    // Neon judge: 3 families, weight 1 each, any 2 of 3 win
+    // Neon judge (3 voters, 3 families: openai 1.0, anthropic 1.0, x-ai 1.0; zero Google voters!)
     const neonRes = world(
       100,
-      (i, v, l) => vote(l, v, v === "google/gemini-4-carbon" ? (judgeOf(i) === "pass" ? "fail" : "pass") : judgeOf(i)),
+      (i, v, l) => vote(l, v, v === "x-ai/grok-4.7" ? (judgeOf(i) === "pass" ? "fail" : "pass") : judgeOf(i)),
       judgeOf,
       100,
       "google/gemini-4-neon",
       ["anthropic/claude-opus-5-5"],
     );
     expect([neonRes.verdict, neonRes.total_family_weight, neonRes.majority_items]).toEqual(["pass", 3, 100]);
-    expect(neonRes.voters.map((v) => v.weight.value)).toEqual([1, 1, 1]);
+    expect(neonRes.voters.map((v) => [v.voter, v.weight.value])).toEqual([
+      ["openai/gpt-6.2-astra", 1],
+      ["anthropic/claude-opus-5-5", 1],
+      ["x-ai/grok-4.7", 1],
+    ]);
 
     // Grok judge (4 voters, 3 families): Astra + Opus (2.0) beat Neon + Carbon (1.0) on every item
     const grokItems: ReceiptItem[] = [
@@ -588,11 +662,21 @@ describe("gates", () => {
     const grokBlock = judgeCheckBlock(grokRes, grokRec);
     expect(grokBlock).toContain("Panel vote: family-weighted majority");
     expect(grokBlock).toContain("Panel weighting: family-1.0 (1.0 per provider family; total weight 3)");
+    expect(grokBlock).toContain("Kappa 1.000 (95% CI [1.000, 1.000])");
+    expect(grokBlock).toContain("can't tell on 0 of 100 (0.0%, cap 15%)");
     expect(grokBlock).toContain("the 4 voters span 3 provider families (google, openai, anthropic); weighted 1.0 vote per provider family (google (2 voters split 1.0 at 1/2 each)).");
 
     const neonRec = receipt(grokItems, 100, "google/gemini-4-neon", ["anthropic/claude-opus-5-5"]);
     const neonBlock = judgeCheckBlock(neonRes, neonRec);
-    expect(neonBlock).toContain("the 3 voters span 3 provider families (google, openai, anthropic), weighted 1.0 vote per provider family (1 each).");
+    expect(neonBlock).toContain("the 3 voters span 3 provider families (openai, anthropic, x-ai), weighted 1.0 vote per provider family (1 each).");
+
+    // Excluded-family panel (Astra judge + --exclude-family anthropic) seats DeepSeek V4 Pro as 4th voter and prints Panel exclude:
+    const exRec = receipt(grokItems, 100, "openai/gpt-6.2-astra", ["anthropic/claude-opus-5-5"], ["anthropic"]);
+    const exReplies = Object.fromEntries(exRec.voters.map((v) => [v, grokItems.map((it, i) => vote(it.label, v, it.anchor ?? judgeOf(i)))]));
+    const exRes = scorePanel(exRec, exReplies, Object.fromEntries(grokItems.filter((i) => !i.anchor).map((it, i) => [it.id, judgeOf(i)])));
+    const exBlock = judgeCheckBlock(exRes, exRec);
+    expect(exBlock).toContain("Panel exclude: anthropic");
+    expect(exBlock).toContain("Panel: gemini-4-neon, gemini-4-carbon, grok-4-7, deepseek-v4-pro");
   });
 
   test("kappa under 0.6 fails; a single-label set has undefined kappa and fails", () => {
@@ -622,12 +706,12 @@ describe("gates", () => {
     const neon = r.voters[0]!;
     expect(neon.anchors).toEqual({ correct: 0, total: 5, accuracy: 0, flagged: true });
     expect(neon.votes).toBe(105);
-    expect(r.voters.length).toBe(3);
+    expect(r.voters.length).toBe(4);
     expect(r.verdict).toBe("pass");
   });
 
   test("handles prototype property names (constructor, __proto__) as rubric labels safely in familyWeightedMajority", () => {
-    const res = familyWeightedMajority(OPUS_VOTERS, [
+    const res = familyWeightedMajority(TWO_FAMILY_VOTERS, [
       { voter: "google/gemini-4-neon", vote: "constructor" },
       { voter: "google/gemini-4-carbon", vote: "__proto__" },
       { voter: "openai/gpt-6.2-astra", vote: "constructor" },
@@ -643,7 +727,7 @@ describe("gates", () => {
     expect(Object.hasOwn(res.family_scores, "__proto__")).toBe(true);
     expect(res.family_scores["__proto__"]).toEqual({ num: 1, den: 2, value: 0.5 });
 
-    const protoWins = familyWeightedMajority(OPUS_VOTERS, [
+    const protoWins = familyWeightedMajority(TWO_FAMILY_VOTERS, [
       { voter: "google/gemini-4-neon", vote: "__proto__" },
       { voter: "google/gemini-4-carbon", vote: "constructor" },
       { voter: "openai/gpt-6.2-astra", vote: "__proto__" },
@@ -653,10 +737,10 @@ describe("gates", () => {
     expect(protoWins.family_scores["__proto__"]).toEqual({ num: 3, den: 2, value: 1.5 });
   });
 
-  test("refuses missing replies, legacy receipts without weighting or voter_weights, unsupported weighting, or tampered voter_weights", () => {
+  test("refuses missing replies, legacy receipts without weighting/voter_weights, <3 families, judge-family or excluded-family voters, and tampered weights", () => {
     const items: ReceiptItem[] = [{ label: "L0", id: "t0", arm: "none", anchor: null, output_digest: D }, { label: "A0", id: "a0", arm: null, anchor: "pass", output_digest: D }];
     const rec = receipt(items);
-    expect(() => scorePanel(rec, { [ASTRA_VOTERS[0]!]: [], [ASTRA_VOTERS[1]!]: [], [ASTRA_VOTERS[2]!]: [] }, { t0: "pass" })).toThrow("has no reply");
+    expect(() => scorePanel(rec, Object.fromEntries(ASTRA_VOTERS.map((v) => [v, []])), { t0: "pass" })).toThrow("has no reply");
     const okReplies = Object.fromEntries(ASTRA_VOTERS.map((v) => [v, items.map((it) => vote(it.label, v, "pass"))]));
     const { weighting: _w, ...legacyNoWeighting } = rec;
     expect(() => scorePanel(legacyNoWeighting as PanelReceipt, okReplies, { t0: "pass" })).toThrow("missing or unsupported panel weighting");
@@ -669,5 +753,34 @@ describe("gates", () => {
     expect(() =>
       scorePanel({ ...rec, voter_weights: { ...rec.voter_weights, "google/gemini-4-neon": { num: 1, den: 2, value: 0.9, family: "google" } } }, okReplies, { t0: "pass" }),
     ).toThrow("does not match family-1.0");
+
+    // <3 distinct families refused (e.g. legacy 2-family receipt)
+    const twoFamVoters = ["google/gemini-4-neon", "google/gemini-4-carbon", "anthropic/claude-opus-5-5"];
+    const twoFamRec: PanelReceipt = {
+      ...rec,
+      voters: twoFamVoters,
+      voter_weights: voterWeights(twoFamVoters),
+      orders: Object.fromEntries(twoFamVoters.map((v) => [v, { seed: D, order: items.map((i) => i.label) }])),
+    };
+    expect(() => scorePanel(twoFamRec, Object.fromEntries(twoFamVoters.map((v) => [v, items.map((it) => vote(it.label, v, "pass"))])), { t0: "pass" })).toThrow(
+      "amended R138 requires at least 3 distinct provider families",
+    );
+
+    // Judge's own family seated in voters refused (e.g. Carbon seated when Neon is judge)
+    const googleLeakVoters = ["google/gemini-4-carbon", "openai/gpt-6.2-astra", "anthropic/claude-opus-5-5"];
+    const googleLeakRec: PanelReceipt = {
+      ...rec,
+      judge: "google/gemini-4-neon",
+      voters: googleLeakVoters,
+      voter_weights: voterWeights(googleLeakVoters),
+      orders: Object.fromEntries(googleLeakVoters.map((v) => [v, { seed: D, order: items.map((i) => i.label) }])),
+    };
+    expect(() => scorePanel(googleLeakRec, Object.fromEntries(googleLeakVoters.map((v) => [v, items.map((it) => vote(it.label, v, "pass"))])), { t0: "pass" })).toThrow(
+      "belongs to excluded provider family google",
+    );
+
+    // Voter from excluded_families refused
+    const exBadRec: PanelReceipt = { ...rec, excluded_families: ["anthropic"] };
+    expect(() => scorePanel(exBadRec, okReplies, { t0: "pass" })).toThrow("belongs to excluded provider family anthropic");
   });
 });

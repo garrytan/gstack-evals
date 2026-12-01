@@ -59,22 +59,27 @@ function io() {
 }
 
 describe("panel check through the metering proxy", () => {
-  test("a judge that agrees passes; every call is metered on one lease, the Gemini voters go through OpenRouter pinned to Google Vertex, and nothing goes to the judge's own model", async () => {
+  test("a judge that agrees passes; every call is metered on one lease, OpenRouter voters pin ZDR providers with effort, 4th family seats automatically, and nothing goes to the judge's family", async () => {
     const w = world(100);
     const seen: Array<{ url: string; body: any }> = [];
     const c = io();
     const code = await panelCli(w.args("run1"), { env: KEYS, io: c.io, requireAdmission: () => null, fetch: upstream({ seen }) as never });
     expect(c.err.filter((l) => !l.startsWith("RIG_UNPROVEN"))).toEqual([]);
     expect(code).toBe(0);
-    expect(seen).toHaveLength(306);
-    const gemini = seen.filter((s) => s.url.includes("openrouter.ai"));
+    expect(seen).toHaveLength(408);
+    const openrouter = seen.filter((s) => s.url.includes("openrouter.ai"));
+    expect(openrouter).toHaveLength(306);
+    expect(new Set(openrouter.map((s) => s.body.model))).toEqual(new Set(["google/gemini-4-neon", "google/gemini-4-carbon", "x-ai/grok-4.7"]));
+    const gemini = openrouter.filter((s) => s.body.model.startsWith("google/"));
     expect(gemini).toHaveLength(204);
-    expect(new Set(gemini.map((s) => s.body.model))).toEqual(new Set(["google/gemini-4-neon", "google/gemini-4-carbon"]));
     expect(gemini.every((s) => s.body.provider.only[0] === "google-vertex" && s.body.reasoning.effort === "medium")).toBe(true);
+    const grok = openrouter.filter((s) => s.body.model === "x-ai/grok-4.7");
+    expect(grok).toHaveLength(102);
+    expect(grok.every((s) => s.body.provider.only[0] === "xai" && s.body.provider.data_collection === "deny" && s.body.reasoning.effort === "medium")).toBe(true);
     expect(seen.filter((s) => s.url.includes("api.openai.com"))).toHaveLength(0);
     for (const s of seen) expect(JSON.stringify(s.body)).not.toMatch(/gstack|"t\d+"/);
     const result = JSON.parse(readFileSync(join(w.d, "run1", "result.json"), "utf8"));
-    expect(result).toMatchObject({ verdict: "pass", weighting: "family-1.0", total_family_weight: 2, majority_items: 100, cant_tell: 0, kappa: 1, off_ledger: [] });
+    expect(result).toMatchObject({ verdict: "pass", weighting: "family-1.0", total_family_weight: 3, majority_items: 100, cant_tell: 0, cant_tell_cap: 0.15, kappa: 1, kappa_ci95: { low: 1, high: 1, se: 0, method: "fleiss-cohen-everitt-1969" }, off_ledger: [] });
     expect(result.spend.spent_micros).toBeGreaterThan(0);
     expect(result.spend.unknown_micros).toBe(0);
     const status = ledgerStatus(w.record, "panel-proof")[0]!;
@@ -83,20 +88,23 @@ describe("panel check through the metering proxy", () => {
     expect(receipt.weighting).toBe("family-1.0");
     expect(receipt.voter_weights["google/gemini-4-neon"]).toEqual({ num: 1, den: 2, value: 0.5, family: "google" });
     expect(receipt.voter_weights["anthropic/claude-opus-5-5"]).toEqual({ num: 1, den: 1, value: 1, family: "anthropic" });
+    expect(receipt.voter_weights["x-ai/grok-4.7"]).toEqual({ num: 1, den: 1, value: 1, family: "x-ai" });
     expect(Object.values(receipt.orders).every((o: any) => /^[0-9a-f]{64}$/.test(o.seed))).toBe(true);
-    expect(readdirSync(join(w.d, "run1", "packets")).sort()).toEqual(["claude-opus-5-5", "gemini-4-carbon", "gemini-4-neon"]);
+    expect(readdirSync(join(w.d, "run1", "packets")).sort()).toEqual(["claude-opus-5-5", "gemini-4-carbon", "gemini-4-neon", "grok-4-7"]);
 
     const block = readFileSync(join(w.d, "run1", "judge-check.md"), "utf8");
     expect(block).toContain("Label notes: checked by a model panel, not people");
-    expect(block).toContain("Panel: gemini-4-neon, gemini-4-carbon, claude-opus-5-5");
+    expect(block).toContain("Panel: gemini-4-neon, gemini-4-carbon, claude-opus-5-5, grok-4-7");
     expect(block).toContain("Panel vote: family-weighted majority");
-    expect(block).toContain("Panel weighting: family-1.0 (1.0 per provider family; total weight 2)");
+    expect(block).toContain("Panel weighting: family-1.0 (1.0 per provider family; total weight 3)");
+    expect(block).toContain("Kappa 1.000 (95% CI [1.000, 1.000])");
+    expect(block).toContain("can't tell on 0 of 100 (0.0%, cap 15%)");
     expect(block).toContain("| Voter | Family | Weight | Votes | Failures | Anchors | Kappa vs judge |");
-    expect(block).toContain("span 2 provider families");
-    expect(block).toContain("weighted 1.0 vote per provider family so google (2 voters split 1.0 at 1/2 each) cannot carry a vote alone");
+    expect(block).toContain("span 3 provider families");
     expect(block).toContain("Panel check: pass\nPanel floor: 100 majority items\n");
     expect(wikiProblems(block, "2026-11-29")).toEqual([]);
     expect(wikiProblems(block, "2026-11-30")).toEqual([]);
+    expect(wikiProblems(block, "2026-12-01")).toEqual([]);
 
     const rescore = io();
     expect(await panelCli(["score", "--out", join(w.d, "run1")], { env: KEYS, io: rescore.io })).toBe(2);
@@ -128,7 +136,7 @@ describe("panel check through the metering proxy", () => {
     recordApproval(w.record, { action: "init", item: "panel-proof-2", cap_micros: 50 * DOLLAR, quotes: [{ words: "(test) approve a second panel run", by: "Captain", source: "test" }], admission: "warn" });
     const args = w.args("run2").map((a) => (a === "panel-proof" ? "panel-proof-2" : a));
     expect(await panelCli([...args, "--cache", cache], { env: KEYS, io: io().io, requireAdmission: () => null, fetch: upstream({ seen }) as never })).toBe(0);
-    expect(seen).toHaveLength(300);
+    expect(seen).toHaveLength(400);
     expect(seen.every((s) => !JSON.stringify(s.body).includes("Anchor."))).toBe(true);
   });
 
@@ -169,9 +177,9 @@ describe("panel check through the metering proxy", () => {
       if (!String(url).includes("api.anthropic.com")) return base(url, init);
       return Response.json({ id: "msg_1", type: "message", content: [{ type: "text", text: '{"label": "pa' }], stop_reason: "max_tokens", usage: { input_tokens: 200, output_tokens: 10 } });
     }) as never;
-    // Under R138, truncated Opus leaves only Google's 1.0 family weight (<= 1.0), so run1 is incomplete (exit 2), and Opus's truncated replies are never cached.
-    expect(await panelCli([...w.args("run1"), "--cache", cache], { env: KEYS, io: io().io, requireAdmission: () => null, fetch: truncatedOpus })).toBe(2);
-    expect(JSON.parse(readFileSync(join(w.d, "run1", "result.json"), "utf8"))).toMatchObject({ verdict: "incomplete", majority_items: 0, cant_tell: 100 });
+    // Under amended R138, truncated Opus still leaves Google (1.0) + Grok (1.0) = 2.0 > 1.5 so run1 passes (exit 0), while Opus's truncated replies are never cached.
+    expect(await panelCli([...w.args("run1"), "--cache", cache], { env: KEYS, io: io().io, requireAdmission: () => null, fetch: truncatedOpus })).toBe(0);
+    expect(JSON.parse(readFileSync(join(w.d, "run1", "result.json"), "utf8"))).toMatchObject({ verdict: "pass", majority_items: 100, cant_tell: 0 });
     recordApproval(w.record, { action: "init", item: "panel-proof-2", cap_micros: 50 * DOLLAR, quotes: [{ words: "(test) approve a second panel run", by: "Captain", source: "test" }], admission: "warn" });
     const seen: Array<{ url: string; body: any }> = [];
     expect(await panelCli([...w.args("run2").map((a) => (a === "panel-proof" ? "panel-proof-2" : a)), "--cache", cache], { env: KEYS, io: io().io, requireAdmission: () => null, fetch: upstream({ seen }) as never })).toBe(0);
@@ -218,14 +226,15 @@ describe("panel check through the metering proxy", () => {
     expect(await panelCli(w.args("run1"), { env: { ...KEYS, OPENROUTER_API_KEY: undefined }, io: c.io, requireAdmission: () => null, fetch: upstream({ seen }) as never })).toBe(2);
     expect(seen.filter((s) => s.url.includes("openrouter.ai"))).toHaveLength(0);
     const err = c.err.join("\n");
-    expect(err).toContain("E_PANEL_ROUTE_FALLBACK google/gemini-4-neon, google/gemini-4-carbon answered no call");
+    expect(err).toContain("E_PANEL_ROUTE_FALLBACK google/gemini-4-neon, google/gemini-4-carbon, x-ai/grok-4.7 answered no call");
     expect(err).toContain("off the ledger");
     const out = join(w.d, "run1");
     expect(existsSync(join(out, "replies", "gemini-4-neon.api-failed.jsonl"))).toBe(true);
+    expect(existsSync(join(out, "replies", "grok-4-7.api-failed.jsonl"))).toBe(true);
     const pending = io();
     expect(await panelCli(["score", "--out", out], { env: KEYS, io: pending.io })).toBe(2);
-    expect(pending.err[0]).toStartWith("E_PANEL_ROUTE_FALLBACK no replies yet from google/gemini-4-neon, google/gemini-4-carbon");
-    for (const v of ["gemini-4-neon", "gemini-4-carbon"]) {
+    expect(pending.err[0]).toStartWith("E_PANEL_ROUTE_FALLBACK no replies yet from google/gemini-4-neon, google/gemini-4-carbon, x-ai/grok-4.7");
+    for (const v of ["gemini-4-neon", "gemini-4-carbon", "grok-4-7"]) {
       const lines = readdirSync(join(out, "packets", v)).map((f) => {
         const label = f.replace(/^\d+-/, "").replace(/\.txt$/, "");
         const truth = /TRUE=(pass|fail)/.exec(readFileSync(join(out, "packets", v, f), "utf8"))![1];
@@ -236,7 +245,7 @@ describe("panel check through the metering proxy", () => {
     const done = io();
     expect(await panelCli(["score", "--out", out], { env: KEYS, io: done.io })).toBe(0);
     const result = JSON.parse(readFileSync(join(out, "result.json"), "utf8"));
-    expect(result.off_ledger).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon"]);
+    expect(result.off_ledger).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "x-ai/grok-4.7"]);
     expect(result.spend.spent_micros).toBeGreaterThan(0);
     const block = readFileSync(join(out, "judge-check.md"), "utf8");
     expect(block).toContain("answered through Capy subagents, so that spend is not on the ledger");
@@ -290,7 +299,7 @@ const opusAnswers = (reply: () => Response) => {
   return (async (url: string | URL | Request, init?: RequestInit) => (String(url).includes("api.anthropic.com") ? reply() : base(url, init))) as never;
 };
 const fiveHundred = () => new Response(JSON.stringify({ type: "error", error: { type: "api_error", message: "boom" } }), { status: 500, headers: { "content-type": "application/json", "retry-after-ms": "1" } });
-const VOTERS = ["gemini-4-neon", "gemini-4-carbon", "claude-opus-5-5"];
+const VOTERS = ["gemini-4-neon", "gemini-4-carbon", "claude-opus-5-5", "grok-4-7"];
 
 describe("pre-live-panel hardening", () => {
   test("a live check writes run.json as running before it spends, so a check killed mid-spend is never scored from replies planted later", async () => {
@@ -391,7 +400,7 @@ describe("pre-live-panel hardening", () => {
     const cache = join(w.d, "cache");
     expect(await panelCli([...w.args("run1"), "--cache", cache], { env: KEYS, io: io().io, requireAdmission: () => null, fetch: upstream() as never })).toBe(0);
     const names = readdirSync(cache);
-    expect(names).toHaveLength(306);
+    expect(names).toHaveLength(408);
     for (const n of names) {
       rmSync(join(cache, n));
       mkdirSync(join(cache, n + ".tmp"));
@@ -526,6 +535,37 @@ describe("pre-live-panel hardening", () => {
     expect(await panelCli(["score", "--out", out], { env: {}, io: c.io })).toBe(2);
     expect(c.err[0]).toStartWith("E_PANEL_ITEMS missing or unsupported panel weighting");
     expect(c.err.join("\n")).not.toContain("E_PANEL_ROUTE_FALLBACK");
+  });
+
+  test("--exclude-family drops named families, backfills DeepSeek V4 Pro / Muse Spark 1.3 with ZDR routing, passes wiki:check, and refuses invalid/over-excluded input before claiming --out", async () => {
+    const w = world(100);
+    const seen: Array<{ url: string; body: any }> = [];
+    const c = io();
+    expect(await panelCli([...w.args("ex1"), "--exclude-family", "anthropic"], { env: KEYS, io: c.io, requireAdmission: () => null, fetch: upstream({ seen }) as never })).toBe(0);
+    expect(new Set(seen.map((s) => s.body.model))).toEqual(new Set(["google/gemini-4-neon", "google/gemini-4-carbon", "x-ai/grok-4.7", "deepseek/deepseek-v4-pro"]));
+    const ds = seen.filter((s) => s.body.model === "deepseek/deepseek-v4-pro");
+    expect(ds).toHaveLength(102);
+    expect(ds.every((s) => s.body.provider.only[0] === "deepinfra" && s.body.provider.quantizations?.[0] === "fp8" && s.body.provider.data_collection === "deny")).toBe(true);
+    const rec = JSON.parse(readFileSync(join(w.d, "ex1", "receipt.json"), "utf8"));
+    expect(rec.excluded_families).toEqual(["anthropic"]);
+    const block = readFileSync(join(w.d, "ex1", "judge-check.md"), "utf8");
+    expect(block).toContain("Panel exclude: anthropic");
+    expect(block).toContain("Panel: gemini-4-neon, gemini-4-carbon, grok-4-7, deepseek-v4-pro");
+    expect(wikiProblems(block, "2026-12-01")).toEqual([]);
+
+    // Google judge excludes all Google voters and seats Astra, Opus, Grok
+    recordApproval(w.record, { action: "init", item: "panel-proof-neon", cap_micros: 50 * DOLLAR, quotes: [{ words: "(test) approve neon judge panel", by: "Captain", source: "test" }], admission: "warn" });
+    const neonSeen: Array<{ url: string; body: any }> = [];
+    const neonArgs = w.args("neon1").map((a) => (a === "openai/gpt-6.2-astra" ? "google/gemini-4-neon" : a === "panel-proof" ? "panel-proof-neon" : a));
+    expect(await panelCli(neonArgs, { env: KEYS, io: io().io, requireAdmission: () => null, fetch: upstream({ seen: neonSeen }) as never })).toBe(0);
+    expect(new Set(neonSeen.map((s) => s.body.model))).toEqual(new Set(["gpt-6.2-astra", "claude-opus-5-5", "x-ai/grok-4.7"]));
+    expect(wikiProblems(readFileSync(join(w.d, "neon1", "judge-check.md"), "utf8"), "2026-12-01")).toEqual([]);
+
+    // Invalid / over-excluded --exclude-family fails before creating --out
+    const badEx = io();
+    expect(await panelCli([...w.args("bad-ex"), "--exclude-family", "anthropic,google,x-ai"], { env: KEYS, io: badEx.io })).toBe(2);
+    expect(badEx.err[0]).toContain("requires at least 3 distinct provider families");
+    expect(existsSync(join(w.d, "bad-ex"))).toBe(false);
   });
 
   test("E_PANEL_ITEMS says what panel score checks and that it does not digest-check the receipt or replies; a cache failure is a warning", () => {

@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { judgeCacheKey, judgeRequest, panelRequest, PANEL_ROUTES } from "../../src/adapters/judge.ts";
 import { blindText, buildPackets, loadJudgeLabels, loadManifest, mintLabel, PanelError, REDACTED, shuffle, type PanelManifest } from "../../src/judge/packets.ts";
-import { PANEL_ROSTER, seatVoters, voterWeights, WEIGHTING_SCHEME } from "../../src/judge/roster.ts";
+import { MIN_PANEL_FAMILIES, normalizeFamily, PANEL_ALL_MODELS, PANEL_BACKUPS, PANEL_ROSTER, seatVoters, voterWeights, WEIGHTING_SCHEME } from "../../src/judge/roster.ts";
 
 const dirs: string[] = [];
 afterAll(() => dirs.forEach((d) => rmSync(d, { recursive: true, force: true })));
@@ -16,40 +16,88 @@ const tmp = () => {
   return d;
 };
 
-describe("roster", () => {
-  test("the roster is R131's four models, and the judge's own model sits out", () => {
+describe("roster (amended R138)", () => {
+  test("family-level judge exclusion plus automatic 4th-family backup seating guarantees >=3 distinct provider families", () => {
     expect([...PANEL_ROSTER]).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "openai/gpt-6.2-astra", "anthropic/claude-opus-5-5"]);
-    expect(PANEL_ROSTER.some((m) => /fable/.test(m))).toBe(false);
-    expect(seatVoters("openai/gpt-6.2-astra")).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "anthropic/claude-opus-5-5"]);
-    expect(seatVoters("openai/gpt-6.2-astra:high")).toHaveLength(3);
-    expect(seatVoters("anthropic/claude-opus-5.5")).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "openai/gpt-6.2-astra"]);
-    expect(seatVoters("openrouter/anthropic/claude-opus-5-5-20261101")).toHaveLength(3);
-    expect(seatVoters("google/gemini-4-carbon")).toEqual(["google/gemini-4-neon", "openai/gpt-6.2-astra", "anthropic/claude-opus-5-5"]);
-    expect(seatVoters("x-ai/grok-4.7")).toHaveLength(4);
+    expect([...PANEL_BACKUPS]).toEqual(["x-ai/grok-4.7", "deepseek/deepseek-v4-pro", "meta/muse-spark-1.3"]);
+    expect(MIN_PANEL_FAMILIES).toBe(3);
+    expect(PANEL_ALL_MODELS.some((m) => /fable/.test(m))).toBe(false);
+
+    // Astra / Sol (openai): excludes OpenAI entirely, backfills x-ai/grok-4.7 -> 3 families (google 0.5+0.5, anthropic 1.0, x-ai 1.0).
+    expect(seatVoters("openai/gpt-6.2-astra")).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "anthropic/claude-opus-5-5", "x-ai/grok-4.7"]);
+    expect(seatVoters("openai/gpt-6.2-astra:high")).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "anthropic/claude-opus-5-5", "x-ai/grok-4.7"]);
+    expect(seatVoters("openai/gpt-6.2-sol")).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "anthropic/claude-opus-5-5", "x-ai/grok-4.7"]);
+
+    // Opus / Fable (anthropic): excludes Anthropic entirely, backfills x-ai/grok-4.7 -> 3 families (google 0.5+0.5, openai 1.0, x-ai 1.0).
+    expect(seatVoters("anthropic/claude-opus-5-5")).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "openai/gpt-6.2-astra", "x-ai/grok-4.7"]);
+    expect(seatVoters("anthropic/claude-opus-5.5")).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "openai/gpt-6.2-astra", "x-ai/grok-4.7"]);
+    expect(seatVoters("openrouter/anthropic/claude-opus-5-5-20261101")).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "openai/gpt-6.2-astra", "x-ai/grok-4.7"]);
+
+    // Neon and Carbon (google): excludes Google ENTIRELY (never seats sibling Google model), backfills x-ai/grok-4.7 -> 3 families (openai 1.0, anthropic 1.0, x-ai 1.0).
+    expect(seatVoters("google/gemini-4-neon")).toEqual(["openai/gpt-6.2-astra", "anthropic/claude-opus-5-5", "x-ai/grok-4.7"]);
+    expect(seatVoters("google/gemini-4-carbon")).toEqual(["openai/gpt-6.2-astra", "anthropic/claude-opus-5-5", "x-ai/grok-4.7"]);
+    expect(seatVoters("openrouter/google/gemini-4-neon-preview")).toEqual(["openai/gpt-6.2-astra", "anthropic/claude-opus-5-5", "x-ai/grok-4.7"]);
+
+    // Grok (x-ai): core 4 already span 3 families (google, openai, anthropic), so no backup is needed.
+    expect(seatVoters("x-ai/grok-4.7")).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "openai/gpt-6.2-astra", "anthropic/claude-opus-5-5"]);
+    expect(seatVoters("xai/grok-4.7")).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "openai/gpt-6.2-astra", "anthropic/claude-opus-5-5"]);
+
     expect(() => seatVoters("gpt-6.2-astra")).toThrow("<lab>/<model>");
+    expect(() => seatVoters("openrouter/claude-opus-5-5")).toThrow("openrouter/<lab>/<model>");
   });
 
-  test("voterWeights assigns exact 1.0 vote per provider family for every judge configuration", () => {
+  test("excludeFamilies drops tested/builder model families and backfills independent backups; refuses <3 remaining families", () => {
+    expect(seatVoters("openai/gpt-6.2-astra", { excludeFamilies: ["anthropic"] })).toEqual([
+      "google/gemini-4-neon",
+      "google/gemini-4-carbon",
+      "x-ai/grok-4.7",
+      "deepseek/deepseek-v4-pro",
+    ]);
+    expect(seatVoters("google/gemini-4-neon", { excludeFamilies: ["anthropic", "openai"] })).toEqual([
+      "x-ai/grok-4.7",
+      "deepseek/deepseek-v4-pro",
+      "meta/muse-spark-1.3",
+    ]);
+    expect(seatVoters("x-ai/grok-4.7", { excludeFamilies: ["anthropic"] })).toEqual([
+      "google/gemini-4-neon",
+      "google/gemini-4-carbon",
+      "openai/gpt-6.2-astra",
+      "deepseek/deepseek-v4-pro",
+    ]);
+    // Accepts model ids and xai alias in excludeFamilies
+    expect(seatVoters("openai/gpt-6.2-astra", { excludeFamilies: ["xai", "anthropic/claude-opus-5-5"] })).toEqual([
+      "google/gemini-4-neon",
+      "google/gemini-4-carbon",
+      "deepseek/deepseek-v4-pro",
+      "meta/muse-spark-1.3",
+    ]);
+    expect(normalizeFamily("XAI")).toBe("x-ai");
+    expect(normalizeFamily("openrouter/Anthropic/claude-opus-5-5")).toBe("anthropic");
+    expect(() => normalizeFamily("")).toThrow("provider family");
+    expect(() => normalizeFamily("openrouter")).toThrow("provider family");
+    expect(() => seatVoters("openai/gpt-6.2-astra", { excludeFamilies: ["anthropic", "google", "x-ai"] })).toThrow("requires at least 3 distinct provider families");
+  });
+
+  test("voterWeights assigns exact 1.0 vote per provider family (>=3.0 total weight) for every amended R138 configuration", () => {
     expect(voterWeights(seatVoters("anthropic/claude-opus-5-5"))).toEqual({
       "google/gemini-4-neon": { num: 1, den: 2, value: 0.5, family: "google" },
       "google/gemini-4-carbon": { num: 1, den: 2, value: 0.5, family: "google" },
       "openai/gpt-6.2-astra": { num: 1, den: 1, value: 1, family: "openai" },
+      "x-ai/grok-4.7": { num: 1, den: 1, value: 1, family: "x-ai" },
     });
     expect(voterWeights(seatVoters("openai/gpt-6.2-astra"))).toEqual({
       "google/gemini-4-neon": { num: 1, den: 2, value: 0.5, family: "google" },
       "google/gemini-4-carbon": { num: 1, den: 2, value: 0.5, family: "google" },
       "anthropic/claude-opus-5-5": { num: 1, den: 1, value: 1, family: "anthropic" },
+      "x-ai/grok-4.7": { num: 1, den: 1, value: 1, family: "x-ai" },
     });
-    expect(voterWeights(seatVoters("google/gemini-4-neon"))).toEqual({
-      "google/gemini-4-carbon": { num: 1, den: 1, value: 1, family: "google" },
-      "openai/gpt-6.2-astra": { num: 1, den: 1, value: 1, family: "openai" },
-      "anthropic/claude-opus-5-5": { num: 1, den: 1, value: 1, family: "anthropic" },
-    });
-    expect(voterWeights(seatVoters("google/gemini-4-carbon"))).toEqual({
-      "google/gemini-4-neon": { num: 1, den: 1, value: 1, family: "google" },
-      "openai/gpt-6.2-astra": { num: 1, den: 1, value: 1, family: "openai" },
-      "anthropic/claude-opus-5-5": { num: 1, den: 1, value: 1, family: "anthropic" },
-    });
+    for (const gJudge of ["google/gemini-4-neon", "google/gemini-4-carbon"]) {
+      expect(voterWeights(seatVoters(gJudge))).toEqual({
+        "openai/gpt-6.2-astra": { num: 1, den: 1, value: 1, family: "openai" },
+        "anthropic/claude-opus-5-5": { num: 1, den: 1, value: 1, family: "anthropic" },
+        "x-ai/grok-4.7": { num: 1, den: 1, value: 1, family: "x-ai" },
+      });
+    }
     expect(voterWeights(seatVoters("x-ai/grok-4.7"))).toEqual({
       "google/gemini-4-neon": { num: 1, den: 2, value: 0.5, family: "google" },
       "google/gemini-4-carbon": { num: 1, den: 2, value: 0.5, family: "google" },
@@ -59,34 +107,42 @@ describe("roster", () => {
     expect(() => voterWeights(["google/gemini-4-neon", "google/gemini-4-neon"])).toThrow("duplicate panel voter");
     expect(() => voterWeights(["gemini-4-neon"])).toThrow("<lab>/<model>");
   });
-
-  test("a judge is a member by its exact id or a dated or tagged id of it; any other id sharing a member's prefix is refused, never guessed", () => {
-    expect(() => seatVoters("openai/gpt-6.2-astra-mini")).toThrow("starts with panel member openai/gpt-6.2-astra's");
-    expect(() => seatVoters("google/gemini-4-neon-lite")).toThrow("name the judge by its exact model id");
-    for (const id of ["google/gemini-4-neon-001", "google/gemini-4-neon-preview-06-05", "google/gemini-4-neon-exp-1120"]) expect(seatVoters(id)).not.toContain("google/gemini-4-neon");
-    expect(seatVoters("anthropic/claude-opus-5-5-2026-11-01")).toHaveLength(3);
-    expect(seatVoters("openrouter/anthropic/claude-opus-5.5-preview")).toHaveLength(3);
-    expect(seatVoters("openai/gpt-6.2-astra-latest")).toHaveLength(3);
-  });
 });
 
 describe("adapter routes", () => {
-  test("the Gemini voters go through OpenRouter's chat route pinned to Google Vertex with their effort; Astra and Opus go to their providers", () => {
+  test("OpenRouter voters (Gemini and backup families) carry pinned ZDR providers and effort; Astra and Opus go to their providers", () => {
     for (const m of ["google/gemini-4-neon", "google/gemini-4-carbon"]) {
       const r = panelRequest(m, "prompt", 8000, "high");
       expect(r.provider).toBe("openrouter");
       expect(r.route).toBe("/v1/chat/completions");
       expect(r.body).toMatchObject({ model: m, max_tokens: 8000, messages: [{ role: "user", content: "prompt" }], reasoning: { effort: "high" }, provider: { only: ["google-vertex"], allow_fallbacks: false, data_collection: "deny" } });
     }
+    expect(panelRequest("x-ai/grok-4.7", "prompt", 4000, "medium")).toMatchObject({
+      provider: "openrouter",
+      route: "/v1/chat/completions",
+      body: { model: "x-ai/grok-4.7", max_tokens: 4000, reasoning: { effort: "medium" }, provider: { only: ["xai"], allow_fallbacks: false, data_collection: "deny" } },
+    });
+    expect(panelRequest("deepseek/deepseek-v4-pro", "prompt", 4000, "medium")).toMatchObject({
+      provider: "openrouter",
+      route: "/v1/chat/completions",
+      body: { model: "deepseek/deepseek-v4-pro", max_tokens: 4000, reasoning: { effort: "medium" }, provider: { only: ["deepinfra"], quantizations: ["fp8"], allow_fallbacks: false, data_collection: "deny" } },
+    });
+    expect(panelRequest("meta/muse-spark-1.3", "prompt", 4000, "medium")).toMatchObject({
+      provider: "openrouter",
+      route: "/v1/chat/completions",
+      body: { model: "meta/muse-spark-1.3", max_tokens: 4000, reasoning: { effort: "medium" }, provider: { only: ["google-vertex"], allow_fallbacks: false, data_collection: "deny" } },
+    });
     expect(panelRequest("openai/gpt-6.2-astra", "p", 100, "medium")).toMatchObject({ provider: "openai", route: "/v1/responses", body: { model: "gpt-6.2-astra", reasoning: { effort: "medium" }, max_output_tokens: 100, store: false } });
     expect(panelRequest("anthropic/claude-opus-5-5", "p", 100, "medium")).toMatchObject({ provider: "anthropic", route: "/v1/messages", body: { model: "claude-opus-5-5", max_tokens: 100, output_config: { effort: "medium" } } });
-    expect(() => panelRequest("anthropic/claude-fable-5-2", "p", 100, "low")).toThrow("not an R131 panel model");
-    expect(Object.keys(PANEL_ROUTES).sort()).toEqual([...PANEL_ROSTER].sort());
+    expect(() => panelRequest("anthropic/claude-fable-5-2", "p", 100, "low")).toThrow("not an R131/R138 panel model");
+    expect(Object.keys(PANEL_ROUTES).sort()).toEqual([...PANEL_ALL_MODELS].sort());
   });
 
-  test("judgeRequest's existing routes send the bodies they always sent", () => {
+  test("judgeRequest forwards reasoning.effort on OpenRouter when set and omits it when unset", () => {
     expect(judgeRequest("openrouter", "google/gemini-4-argon", "p", 50)).toEqual({ model: "google/gemini-4-argon", messages: [{ role: "user", content: "p" }], max_tokens: 50 });
+    expect(judgeRequest("openrouter", "google/gemini-4-neon", "p", 50, "medium")).toEqual({ model: "google/gemini-4-neon", messages: [{ role: "user", content: "p" }], max_tokens: 50, reasoning: { effort: "medium" } });
     expect(judgeRequest("anthropic", "claude-opus-5-5", "p")).toEqual({ model: "claude-opus-5-5", messages: [{ role: "user", content: "p" }] });
+    expect(judgeRequest("anthropic", "claude-opus-5-5", "p", 50, "medium")).toEqual({ model: "claude-opus-5-5", messages: [{ role: "user", content: "p" }], max_tokens: 50 });
   });
 
   test("the judge cache key is a sha256 over output digest, judge model, rubric, effort and cap, and changes with each", () => {
@@ -101,14 +157,61 @@ describe("adapter routes", () => {
 });
 
 describe("blinding", () => {
-  test("arm ids, model names and file paths are stripped", () => {
-    const text = "Arm gstack-v2 (Claude Opus 5.5 via claude-opus-5-5 and gpt-6.2-sol) edited /workspace/repo/src/a.ts and lib/util.py, see ~/notes and ./x; Gemini-4-Neon agreed. A/B stays, input/output stays.";
+  test("arm ids, model/vendor names, and harness/home/scratch paths are stripped while ordinary repo source paths are preserved", () => {
+    const text = "Arm gstack-v2 (Claude Opus 5.5 via claude-opus-5-5 and gpt-6.2-sol) edited /workspace/repo/src/a.ts, /work/task/src/auth.ts, and lib/foo.py plus src/auth.ts:42 and bin/ship-receipt, see ~/notes and ~/.claude/skills/gstack/review/SKILL.md; Gemini-4-Neon agreed. A/B stays, input/output stays.";
     const out = blindText(text, ["gstack-v2", "anthropic/claude-opus-5-5"]);
-    for (const leak of ["gstack-v2", "Claude", "claude-opus-5-5", "gpt-6.2-sol", "/workspace", "a.ts", "util.py", "~/notes", "./x", "Gemini", "Opus"]) expect(out).not.toContain(leak);
+    for (const leak of ["gstack-v2", "Claude", "claude-opus-5-5", "gpt-6.2-sol", "/workspace", "/work/task", "a.ts", "~/notes", "~/.claude", "SKILL.md", "Gemini", "Opus"]) expect(out).not.toContain(leak);
     expect(out).toContain(REDACTED);
+    expect(out).toContain("lib/foo.py");
+    expect(out).toContain("src/auth.ts:42");
+    expect(out).toContain("bin/ship-receipt");
     expect(out).toContain("A/B stays, input/output stays.");
     expect(blindText("Claude said hello", [])).toBe(REDACTED + " said hello");
     expect(blindText("ran gstack, then pstack", [])).toBe("ran " + REDACTED + ", then " + REDACTED);
+  });
+
+  test("narrowed PATHS redacts harness, home, container, scratch, run/try and [redacted]-bearing paths while preserving repo paths", () => {
+    const redactCases = [
+      "/work/task/src/auth.ts",
+      "/workspace/repo/src/auth.ts",
+      "~/.claude/skills/gstack/review/SKILL.md",
+      "~/.codex/config.toml",
+      "~/.gemini/settings.json",
+      "/tmp/run-42/out.log",
+      ["", "home", "alice", "project", "src", "auth.ts"].join("/"),
+      ["", "Users", "bob", "project", "src", "auth.ts"].join("/"),
+      "runs/01/output.json",
+      "tries/3/trial.json",
+      ".claude/settings.json",
+      ".codex/config.toml",
+      ".gemini/settings.json",
+    ];
+    for (const p of redactCases) expect(blindText("See " + p + " here.", [])).toBe("See " + REDACTED + " here.");
+    expect(blindText("Check /work/task/src/auth.ts.", [])).toBe("Check " + REDACTED + ".");
+    expect(blindText("Output at artifacts/baseline/report.txt", ["baseline"])).toBe("Output at " + REDACTED);
+
+    const keepCases = [
+      "src/auth.ts",
+      "src/auth.ts:42",
+      "lib/foo.py",
+      "bin/ship-receipt",
+      "tests/judge/score.test.ts",
+      "./src/auth.ts",
+      "../types.ts",
+      "A/B",
+      "input/output",
+      "/api/v1/users",
+    ];
+    for (const p of keepCases) expect(blindText("See " + p + " here.", [])).toBe("See " + p + " here.");
+  });
+
+  test("bare fable and bare google are redacted with strict word boundaries in both directions", () => {
+    for (const leak of ["Fable", "fable", "Fable 5.2", "fable-5-2", "Claude Fable 5.2", "Google", "google", "google-vertex", "Muse Spark 1.3", "DeepSeek V4 Pro"]) {
+      expect(blindText("Scored by " + leak + " today.", [])).toBe("Scored by " + REDACTED + " today.");
+    }
+    expect(blindText("Google's model", [])).toBe(REDACTED + "'s model");
+    const ordinary = "An affable, ineffable teller of fabled fables googled the goggle while googling to confabulate a muse.";
+    expect(blindText(ordinary, [])).toBe(ordinary);
   });
 
   test("bare Qwen, Llama, Meta, Mistral, Particle, xAI and URLs are stripped, and haiku and sonnet as ordinary words are kept", () => {
@@ -157,7 +260,7 @@ describe("blinding", () => {
     const r = p.receipt;
     expect(r.minted_with).toBe("crypto.randomBytes");
     expect(r.floor).toBe(40);
-    expect(r.voters).toHaveLength(3);
+    expect(r.voters).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "anthropic/claude-opus-5-5", "x-ai/grok-4.7"]);
     expect(r.weighting).toBe(WEIGHTING_SCHEME);
     expect(r.voter_weights).toEqual(voterWeights(r.voters));
     for (const it of r.items) {
@@ -168,7 +271,10 @@ describe("blinding", () => {
       expect(r.orders[v]!.seed).toMatch(/^[0-9a-f]{64}$/);
       expect([...r.orders[v]!.order].sort()).toEqual(r.items.map((i) => i.label).sort());
     }
-    expect(new Set(r.voters.map((v) => r.orders[v]!.seed)).size).toBe(3);
+    expect(new Set(r.voters.map((v) => r.orders[v]!.seed)).size).toBe(4);
+    const ex = buildPackets({ judge: "openai/gpt-6.2-astra", excludeFamilies: ["anthropic"], manifest, manifestSha: "0".repeat(64), rubric: "r", judgeLabels: { path: "l", sha256: "1".repeat(64) }, effort: "medium", maxTokens: 10, frozen: null });
+    expect(ex.receipt.excluded_families).toEqual(["anthropic"]);
+    expect(ex.receipt.voters).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "x-ai/grok-4.7", "deepseek/deepseek-v4-pro"]);
     const all = Object.values(p.prompts).join("\n");
     for (const leak of ["gstack", "none-arm", "review-skill", "/repo", "claude-opus", "task-17"]) expect(all).not.toContain(leak);
     expect(all).toContain('{"label": "<one of \"pass\", \"fail\">"}');
