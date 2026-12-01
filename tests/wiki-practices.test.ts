@@ -322,6 +322,52 @@ describe("practice 5: the judge check", () => {
     expect(check(prereg(peopleFirst.replace("\n## Interim look", panelSecond.replace("Labels by: panel", "Labels by:\tpanel\t")), id))).toEqual([onlyOne]);
   });
 
+  test("amended R138 (2026-12-01+) requires family-level judge exclusion, >=3 distinct provider families via backups, and optional Panel exclude", () => {
+    const id = "2026-12-01-geva-9-hook-prereg";
+    const run = (j: string, lines: string, labels = "100") =>
+      check(prereg(PASSING_PREREG.replace("Judge: openai/gpt-6-astra scores anthropic/claude-opus-5-5", j).replace("Labels by: people\n", lines).replace("Labelled outputs: 40", "Labelled outputs: " + labels), id));
+    const panel = (list: string, extra = "") => "Labels by: panel\nPanel: " + list + "\n" + extra + "Panel vote: family-weighted majority\n";
+    const astra = "Judge: openai/gpt-6.2-astra scores anthropic/claude-opus-5-5";
+    const opus = "Judge: anthropic/claude-opus-5-5 scores openai/gpt-6.2-sol";
+    const neon = "Judge: google/gemini-4-neon scores anthropic/claude-opus-5-5";
+    const carbon = "Judge: google/gemini-4-carbon scores anthropic/claude-opus-5-5";
+    const grok = "Judge: x-ai/grok-4.7 scores anthropic/claude-opus-5-5";
+
+    // Astra judge: old 2-family panel fails; adding Grok 4.7, DeepSeek V4 Pro, or Muse Spark 1.3 passes.
+    expect(has(run(astra, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5")), "covering at least three distinct provider families")).toBe(true);
+    expect(run(astra, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5, grok-4.7"))).toEqual([]);
+    expect(run(astra, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5, grok-4-7"))).toEqual([]);
+    expect(run(astra, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5, deepseek-v4-pro"))).toEqual([]);
+    expect(run(astra, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5, muse-spark-1.3"))).toEqual([]);
+    // Adding two backups when only 1 is needed or seating an unapproved backup fails.
+    expect(has(run(astra, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5, grok-4.7, muse-spark-1.3")), "covering at least three distinct provider families")).toBe(true);
+    expect(has(run(astra, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5, kimi-k3.1-pro")), "covering at least three distinct provider families")).toBe(true);
+
+    // Opus judge: 3 families with backup passes; old 2-family fails.
+    expect(run(opus, panel("gemini-4-neon, gemini-4-carbon, gpt-6.2-astra, grok-4.7"))).toEqual([]);
+    expect(has(run(opus, panel("gemini-4-neon, gemini-4-carbon, gpt-6.2-astra")), "covering at least three distinct provider families")).toBe(true);
+
+    // Neon and Carbon judges: sibling Google model is excluded; Astra + Opus + backup passes, Google-on-Google fails.
+    expect(run(neon, panel("gpt-6.2-astra, claude-opus-5-5, grok-4.7"))).toEqual([]);
+    expect(run(carbon, panel("gpt-6.2-astra, claude-opus-5-5, grok-4.7"))).toEqual([]);
+    expect(has(run(neon, panel("gemini-4-carbon, gpt-6.2-astra, claude-opus-5-5")), "covering at least three distinct provider families")).toBe(true);
+    expect(has(run(carbon, panel("gemini-4-neon, gpt-6.2-astra, claude-opus-5-5")), "covering at least three distinct provider families")).toBe(true);
+
+    // Grok judge: all 4 core models already span 3 families; extra backup fails.
+    expect(run(grok, panel("gemini-4-neon, gemini-4-carbon, gpt-6.2-astra, claude-opus-5-5"))).toEqual([]);
+    expect(has(run(grok, panel("gemini-4-neon, gemini-4-carbon, gpt-6.2-astra, claude-opus-5-5, muse-spark-1.3")), "covering at least three distinct provider families")).toBe(true);
+
+    // Optional Panel exclude: Astra judge excluding anthropic seats 2 backups; Neon judge excluding anthropic, openai seats all 3 backups.
+    expect(run(astra, panel("gemini-4-neon, gemini-4-carbon, grok-4.7, deepseek-v4-pro", "Panel exclude: anthropic\n"))).toEqual([]);
+    expect(has(run(astra, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5, grok-4.7", "Panel exclude: anthropic\n")), "covering at least three distinct provider families")).toBe(true);
+    expect(run(neon, panel("grok-4.7, deepseek-v4-pro, muse-spark-1.3", "Panel exclude: anthropic, openai\n"))).toEqual([]);
+
+    // Over-excluding leaves <3 families; malformed or duplicate Panel exclude fails.
+    expect(has(run(astra, panel("deepseek-v4-pro, muse-spark-1.3", "Panel exclude: anthropic, google, x-ai\n")), "at least three distinct provider families once excluded families sit out")).toBe(true);
+    expect(has(run(astra, panel("gemini-4-neon, gemini-4-carbon, grok-4.7, deepseek-v4-pro", "Panel exclude: anthropic\nPanel exclude: google\n")), "may appear at most once")).toBe(true);
+    expect(has(run(astra, panel("gemini-4-neon, gemini-4-carbon, grok-4.7, deepseek-v4-pro", "Panel exclude: bad lab\n")), "must list provider family names")).toBe(true);
+  });
+
   test("ad-hoc or same-family model agreement is still not a label set", () => {
     const id = "2026-11-29-geva-9-hook-prereg";
     const generic = "wiki/plans/" + id + '.md: practice 5: write one "Labels by:" line that says only people, construction (each label is fixed by how its item was built), rule (a deterministic rule computes it), panel (the R131 model panel, with its "Panel:" and "Panel vote:" lines), or for code labels the bare model id of the third-model labeller (gemini-4-neon, or grok-4.7 or kimi-k3.1-pro where wiki/README.md allows), and put any detail on a "Label notes:" line; other labels a model made, settled or agreed on are not a label set (wiki/README.md, Eval plans and results, gives the format)';

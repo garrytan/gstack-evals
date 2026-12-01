@@ -442,7 +442,19 @@ const HOW = " (wiki/README.md, Eval plans and results, gives the format)";
 const MORE_LABELS_FROM = "2026-11-22";
 const LABELS_BY_FROM = "2026-11-26";
 const FAMILY_WEIGHTED_FROM = "2026-11-30";
+const AMENDED_R138_FROM = "2026-12-01";
 const PANEL = ["gemini-4-neon", "gemini-4-carbon", "gpt-6.2-astra", "claude-opus-5-5"];
+const PANEL_FAMILIES: Record<string, string> = {
+  "gemini-4-neon": "google",
+  "gemini-4-carbon": "google",
+  "gpt-6-2-astra": "openai",
+  "claude-opus-5-5": "anthropic",
+};
+const PANEL_BACKUPS: { id: string; family: string }[] = [
+  { id: "grok-4.7", family: "x-ai" },
+  { id: "deepseek-v4-pro", family: "deepseek" },
+  { id: "muse-spark-1.3", family: "meta" },
+];
 
 function checkPrereg(lines: string[], date: string, p: (message: string) => void) {
   const decision = sectionLines(lines, "Decisions?");
@@ -490,17 +502,65 @@ function checkPrereg(lines: string[], date: string, p: (message: string) => void
     const bare = (v: string) => v.replace(/^[`*_]+|[`*_]+$/g, "").replace(/\.$/, "").trim().toLowerCase();
     if (by === "panel") {
       const same = (id: string) => id.replaceAll(".", "-");
-      const judgeIds = judges.flatMap((j) => j.match(/^(\S+\/\S+) scores /)?.slice(1) ?? []).map((m) => same((m.toLowerCase().split("/").pop() ?? "").replace(/[:@].*$/, "")));
-      const member = (j: string, m: string) => j === same(m) || (j.startsWith(same(m)) && /^(?:-(?:\d{3,8}|\d{2}-\d{2}|preview|latest|exp))+$/.test(j.slice(m.length)));
-      for (const j of judgeIds)
-        for (const m of PANEL.filter((m) => !member(j, m) && j.startsWith(same(m) + "-")))
-          p('practice 5: judge "' + j + '" has an id that starts with panel member ' + m + "'s but is not that model or a dated or tagged id of it; name the judge by its exact model id" + HOW);
-      const want = PANEL.filter((m) => !judgeIds.some((j) => member(j, m)));
+      const judgeModels = judges.flatMap((j) => j.match(/^(\S+\/\S+) scores /)?.slice(1) ?? []);
       const panels = field("Panel");
       const members = panels.length === 1 ? bare(panels[0]).split(",").map((m) => same(bare(m))) : [];
-      if (want.length < 3) p('practice 5: "Labels by: panel" needs at least three panel members once each judge sits out; use a judge from outside the panel, or label with people' + HOW);
-      else if (members.length !== want.length || new Set(members).size !== members.length || members.some((m) => !want.map(same).includes(m)))
-        p('practice 5: "Labels by: panel" needs one "Panel:" line naming exactly ' + want.join(", ") + ", the R131 panel (" + PANEL.join(", ") + ") less the judge's own model" + HOW);
+      const checkAmended = (): string[] => {
+        const errs: string[] = [];
+        const excludedLabs = new Set<string>(judgeModels.map(labOf));
+        const excludes = field("Panel exclude");
+        if (excludes.length > 1) errs.push('practice 5: "Panel exclude:" may appear at most once' + HOW);
+        else if (excludes.length === 1) {
+          const parts = excludes[0].split(",");
+          for (const rawPart of parts) {
+            const cleaned = bare(rawPart);
+            const fam = cleaned.includes("/") ? labOf(cleaned) : cleaned === "xai" ? "x-ai" : cleaned;
+            if (!/^[a-z0-9][a-z0-9-]*$/.test(fam) || fam === "openrouter") {
+              errs.push('practice 5: "Panel exclude:" must list provider family names such as anthropic, openai, google or x-ai' + HOW);
+              break;
+            }
+            excludedLabs.add(fam);
+          }
+        }
+        const coreWant = PANEL.filter((m) => !excludedLabs.has(PANEL_FAMILIES[same(m)]!));
+        const coreFamilies = new Set(coreWant.map((m) => PANEL_FAMILIES[same(m)]!));
+        const backupsNeeded = Math.max(0, 3 - coreFamilies.size);
+        const eligibleBackups = PANEL_BACKUPS.filter((b) => !excludedLabs.has(b.family) && !coreFamilies.has(b.family));
+        if (coreFamilies.size + eligibleBackups.length < 3) {
+          errs.push('practice 5: "Labels by: panel" needs at least three distinct provider families once excluded families sit out; reduce exclusions or label with people' + HOW);
+        } else {
+          const coreSet = new Set(coreWant.map(same));
+          const backupSet = new Set(eligibleBackups.map((b) => same(b.id)));
+          const extra = members.filter((m) => !coreSet.has(m));
+          const ok =
+            panels.length === 1 &&
+            members.every((m) => m.length > 0) &&
+            new Set(members).size === members.length &&
+            coreWant.every((m) => members.includes(same(m))) &&
+            extra.length === backupsNeeded &&
+            extra.every((m) => backupSet.has(m));
+          if (!ok) {
+            const defaultList = [...coreWant, ...eligibleBackups.slice(0, backupsNeeded).map((b) => b.id)];
+            const backupHint = backupsNeeded > 0 ? " (choose " + backupsNeeded + " backup " + (backupsNeeded === 1 ? "family" : "families") + " from " + eligibleBackups.map((b) => b.id).join(", ") + ")" : "";
+            errs.push('practice 5: "Labels by: panel" needs one "Panel:" line naming ' + defaultList.join(", ") + backupHint + ", covering at least three distinct provider families after excluding " + ([...excludedLabs].join(", ") || "none") + HOW);
+          }
+        }
+        return errs;
+      };
+      const amendedErrs = checkAmended();
+      if (date >= AMENDED_R138_FROM || field("Panel exclude").length > 0) {
+        for (const err of amendedErrs) p(err);
+      } else if (amendedErrs.length > 0) {
+        const judgeIds = judgeModels.map((m) => same((m.toLowerCase().split("/").pop() ?? "").replace(/[:@].*$/, "")));
+        const member = (j: string, m: string) => j === same(m) || (j.startsWith(same(m)) && /^(?:-(?:\d{3,8}|\d{2}-\d{2}|preview|latest|exp))+$/.test(j.slice(m.length)));
+        for (const j of judgeIds)
+          for (const m of PANEL.filter((m) => !member(j, m) && j.startsWith(same(m) + "-")))
+            p('practice 5: judge "' + j + '" has an id that starts with panel member ' + m + "'s but is not that model or a dated or tagged id of it; name the judge by its exact model id" + HOW);
+        const want = PANEL.filter((m) => !judgeIds.some((j) => member(j, m)));
+        if (want.length < 3) p('practice 5: "Labels by: panel" needs at least three panel members once each judge sits out; use a judge from outside the panel, or label with people' + HOW);
+        else if (members.length !== want.length || new Set(members).size !== members.length || members.some((m) => !want.map(same).includes(m)))
+          p('practice 5: "Labels by: panel" needs one "Panel:" line naming exactly ' + want.join(", ") + ", the R131 panel (" + PANEL.join(", ") + ") less the judge's own model" + HOW);
+      }
       const vote = field("Panel vote");
       const voteVal = vote.length === 1 ? bare(vote[0]) : "";
       if (date >= FAMILY_WEIGHTED_FROM) {
