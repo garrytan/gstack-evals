@@ -12,9 +12,9 @@
 // Every model must also be routable by the metering proxy (a route for its provider and a price row), or its spend could
 // not be held against a cap; a policy may list a model before the proxy can route it.
 //
-// The default gives Sonnet 5.5 the roles of the other current models, judge included (Garry, 2026-10-29). The judge is
-// chosen per preregistration; the Opus 5.5 preference is stated in docs/skill-eval.md, not enforced here. A caller's
-// own policy sets its own roles.
+// The default policy lists current-generation frontier models alongside retained frozen-plan rows. Default judges are
+// claude-opus-5-5 for OpenAI and OpenRouter subjects and gpt-6.1-sol for Anthropic subjects; familyOf compares upstream
+// lab prefixes across OpenRouter so same-lab judging is refused. A caller's own policy sets its own roles.
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";

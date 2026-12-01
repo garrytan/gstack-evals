@@ -2,7 +2,7 @@
 // MeteringProxy routes (/v1/messages, /v1/messages/count_tokens, /v1/responses, /v1/chat/completions),
 // review-units dry-runs on claude and codex, and workbench compare loops.
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { REPO_ROOT } from "../../src/cli.ts";
@@ -254,5 +254,48 @@ describe("workbench compare with Gemini 4 Neon", () => {
     expect(sessions).toHaveLength(1);
     expect(sessions[0]!.model).toBe(NEON);
     expect(sessions[0]!.transcript).toEndWith(join("runs", "google_gemini-4-neon", "candidate", "gstack-3593-abcdef01", "p1", "host", "transcript.ndjson"));
+
+    const codexArmsFile = join(dir, "codex-arms.json");
+    const emptyArm = { effort: null, hook_trust: false, settings: {}, gstack_config: {}, switches: [], install: null, told_prefix: null };
+    writeFileSync(
+      codexArmsFile,
+      JSON.stringify({ schema_version: 1, bin: null, arms: { none: emptyArm, candidate: emptyArm } }),
+    );
+    const codexCfg = loopConfig({
+      loop_id: "review-neon-codex-r1",
+      models: [{ id: NEON, host: "codex" }],
+      runner: { ...cfg.runner, codex_arms: codexArmsFile } as LoopConfig["runner"],
+    });
+    expect(checkLoop(codexCfg).problems).toEqual([]);
+    const codexArgvs: string[][] = [];
+    const codexExec: Exec = async (argv, o) => {
+      codexArgvs.push(argv);
+      return exec(argv, o);
+    };
+    const codexRunner = reviewUnitsRunner(codexCfg as LoopConfig & { runner: { kind: "review-units" } }, { root: REPO_ROOT, exec: codexExec });
+    const codexReq = {
+      dir: join(dir, "step-codex"),
+      arms: [{ role: "candidate" as const, sha: hex(10, 40) }],
+      models: codexCfg.models,
+      tasks: ["garrytan/gstack#3593"],
+      trials: 1,
+      lease: { lease_id: "l2", item: codexCfg.ledger.item, run_id: codexCfg.loop_id, reserved_micros: 10_000_000, expires_at: "2026-12-02T00:00:00Z", route: { kind: "proxy" as const } },
+      allowance_usd: 2,
+      record,
+      ledger: ledgerPath,
+    };
+    const expectedCodexArms = join(codexReq.dir, "codex-arms-codex.json");
+    const planned = codexRunner.plan(codexReq);
+    expect(planned).toHaveLength(1);
+    expect(planned[0]![planned[0]!.indexOf("--host") + 1]).toBe("codex");
+    expect(planned[0]![planned[0]!.indexOf("--codex-arms") + 1]).toBe(expectedCodexArms);
+    expect(planned[0]![planned[0]!.indexOf("--models") + 1]).toBe(NEON);
+    const codexSessions = await codexRunner.run(codexReq);
+    expect(codexArgvs).toHaveLength(1);
+    expect(codexArgvs[0]![codexArgvs[0]!.indexOf("--codex-arms") + 1]).toBe(expectedCodexArms);
+    const writtenArms = JSON.parse(readFileSync(expectedCodexArms, "utf8")) as { arms: Record<string, unknown> };
+    expect(Object.keys(writtenArms.arms)).toEqual(["candidate"]);
+    expect(codexSessions).toHaveLength(1);
+    expect(codexSessions[0]!.model).toBe(NEON);
   });
 });
