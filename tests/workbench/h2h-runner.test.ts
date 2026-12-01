@@ -2,18 +2,19 @@
 // native clean_fix binary scoring with failure-class metadata, baseline_seeding per-arm caching, and the
 // dev-20-geva540 bug-fix template.
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { REPO_ROOT } from "../../src/cli.ts";
 import { recordApproval } from "../../src/runner/ledger/ledger.ts";
-import { CAP_STOP_EXIT, type SpendLease } from "../../src/runner/spend.ts";
+import { CAP_STOP_EXIT, l1Figures, type SpendLease } from "../../src/runner/spend.ts";
 import { loopTarget } from "../../src/smoke/loops.ts";
 import { armKey, exposed, h2hFailure, h2hRunner, RunnerCapStop, UnsettledRun, type ArmRequest, type Exec, type H2hRunCell } from "../../src/workbench/arms.ts";
 import { checkLoop, l1VmMicros, type H2hRunnerConfig, type LoopConfig } from "../../src/workbench/loop.ts";
 import { loopPaths, openLoop, runTry, type LoopDeps } from "../../src/workbench/ops.ts";
 import { readLog } from "../../src/workbench/log.ts";
 import { events, exposure, readStrictExposure, strictExposure, type Ev } from "../../lanes/outcome-skills/h2h/sessions/exposure.ts";
+import { readPlan } from "../../lanes/outcome-skills/h2h/sessions/plan.ts";
 import type { H2hScore, H2hSession, Outcome as H2hOutcome } from "../../lanes/outcome-skills/h2h/types.ts";
 import type { Candidate, MlRow } from "../../lanes/outcome-skills/statemachines/source.ts";
 import { writeUnit } from "../../lanes/outcome-skills/statemachines/unit.ts";
@@ -29,7 +30,7 @@ const scratch = () => {
 const SHA = (n: number) => n.toString(16).padStart(40, "0");
 
 /** Writes a valid sm-unit.v1 directory under baseDir/<id>. */
-function stageUnit(baseDir: string, id: string, n: number, o: { lang?: Candidate["lang"]; issue?: string } = {}): { dir: string; digest: string } {
+function stageUnit(baseDir: string, id: string, n: number, o: { lang?: Candidate["lang"]; issue?: string; sessionImage?: boolean } = {}): { dir: string; digest: string } {
   const dir = join(baseDir, id);
   const digest = hex(2000 + n, 64);
   const dockerImage = "ghcr.io/example/" + id.toLowerCase() + ":v1";
@@ -74,11 +75,32 @@ function stageUnit(baseDir: string, id: string, n: number, o: { lang?: Candidate
     docker_image: dockerImage,
   };
   writeUnit(dir, candidate, row);
+  if (o.sessionImage) {
+    writeFileSync(join(dir, "session-image.json"), JSON.stringify({
+      image_id: "sha256:" + hex(5000 + n, 64),
+      tag: "gstack-evals-sm-session:" + id.toLowerCase(),
+      runtime_id: "sha256:" + hex(6000 + n, 64),
+      volume: "sm-tree-" + id.toLowerCase(),
+      commits: 1,
+      head: baseCommit,
+      home: "none",
+      tree_patch_sha256: null,
+      qa_home: null,
+      removed: [],
+    }, null, 2) + "\n");
+  }
   return { dir, digest };
 }
 
+function populateArmHome(homeDir: string, skillName = "investigate"): void {
+  const skillDir = join(homeDir, ".claude", "skills", skillName);
+  mkdirSync(skillDir, { recursive: true });
+  writeFileSync(join(skillDir, "SKILL.md"), "# " + skillName + "\n");
+  writeFileSync(join(homeDir, ".claude", "settings.json"), JSON.stringify({ hooks: { UserPromptSubmit: [] } }) + "\n");
+}
+
 /** Stages n sm-unit.v1 dirs and optional units.json manifest in a fresh temp dir. */
-function stageUnits(count: number, o: { manifest?: boolean; entries?: Record<string, "bug" | "feature"> } = {}) {
+function stageUnits(count: number, o: { manifest?: boolean; entries?: Record<string, "bug" | "feature">; sessionImage?: boolean } = {}) {
   const root = scratch();
   const unitsDir = join(root, "units");
   mkdirSync(unitsDir, { recursive: true });
@@ -87,7 +109,7 @@ function stageUnits(count: number, o: { manifest?: boolean; entries?: Record<str
   const manifestRows: { id: string; entry: "bug" | "feature"; language: string; image_digest: string }[] = [];
   for (let i = 1; i <= count; i++) {
     const id = "repo__issue-" + i;
-    const { digest } = stageUnit(unitsDir, id, i);
+    const { digest } = stageUnit(unitsDir, id, i, { sessionImage: o.sessionImage });
     tasks.push(id);
     digests.push(digest);
     manifestRows.push({ id, entry: o.entries?.[id] ?? "bug", language: "go", image_digest: "sha256:" + digest });
@@ -277,7 +299,7 @@ describe("h2h runner config validation and dev-20-geva540 template", () => {
     const filled: LoopConfig = {
       ...template,
       skill: { ...template.skill, base_sha: SHA(1) },
-      runner: { ...template.runner, units_dir: "/staged/dev-20-geva540", evals_sha: SHA(2) },
+      runner: { ...template.runner, units_dir: "/staged/dev-20-geva540", evals_sha: SHA(2), run_argv: ["bun", "scripts/h2h-batch.ts"] },
       heldout_slice: { tasks: 100, task_digests: Array.from({ length: 100 }, (_, i) => hex(8000 + i, 64)) },
       approval: { words: "approve dev-20 bugfix loop", by: "Captain", source: "test" },
     };
@@ -290,18 +312,43 @@ describe("h2h runner config validation and dev-20-geva540 template", () => {
 
 describe("h2hRunner preflight checks (two-way)", () => {
   const goodCheckout = () => ({ head: SHA(2), dirty: false });
+  const batchOver: Partial<H2hRunnerConfig> = { run_argv: ["bun", "driver.ts"] };
+  const nativeEnv = { H2H_CONTROL: "http://127.0.0.1:9912", H2H_PROXY: "http://127.0.0.1:9913" };
 
-  test("accepts valid staged directory and manifest-backed h2h configs", () => {
-    const s = stageUnits(3, { manifest: true });
-    const dirCfg = h2hLoop(s.unitsDir, s.tasks, s.digests, { decision: { min_effect: 0.9, sd_conservative: 0.3, keep: "per-model" } });
+  test("accepts valid staged directory, manifest-backed run_argv, and native per-cell h2h configs", () => {
+    const s = stageUnits(3, { manifest: true, sessionImage: true });
+    const dirCfg = h2hLoop(s.unitsDir, s.tasks, s.digests, { decision: { min_effect: 0.9, sd_conservative: 0.3, keep: "per-model" } }, batchOver);
     expect(h2hRunner(dirCfg, { root: s.root, checkout: goodCheckout }).preflight!()).toBeNull();
-    const manifestCfg = h2hLoop(s.manifestPath, s.tasks, s.digests, { decision: { min_effect: 0.9, sd_conservative: 0.3, keep: "per-model" } });
+    const manifestCfg = h2hLoop(s.manifestPath, s.tasks, s.digests, { decision: { min_effect: 0.9, sd_conservative: 0.3, keep: "per-model" } }, batchOver);
     expect(h2hRunner(manifestCfg, { root: s.root, checkout: goodCheckout }).preflight!()).toBeNull();
+
+    // Native per-cell mode passes when install_argv, endpoints, pinned model, $25 allowance, and SessionImage are all present
+    const nativeCfg = h2hLoop(s.unitsDir, s.tasks, s.digests, { session_allowance_usd: 25, smoke_session_usd: 5 }, { install_argv: ["bun", "install-arm.ts"], per_session_cap_usd: 25 });
+    expect(h2hRunner(nativeCfg, { root: s.root, checkout: goodCheckout, env: nativeEnv }).preflight!()).toBeNull();
+  });
+
+  test("rejects native per-cell configs with missing install_argv/homes, invalid endpoints, unsupported model/host, unsupported allowance, or missing SessionImage", () => {
+    const sImg = stageUnits(2, { manifest: true, sessionImage: true });
+    const sNoImg = stageUnits(2, { manifest: true, sessionImage: false });
+    const baseNative = (s = sImg, over: Partial<LoopConfig> = {}, runnerOver: Partial<H2hRunnerConfig> = {}) =>
+      h2hLoop(s.unitsDir, s.tasks, s.digests, { session_allowance_usd: 25, smoke_session_usd: 5, ...over }, { install_argv: ["bun", "install-arm.ts"], per_session_cap_usd: 25, ...runnerOver });
+
+    // Missing install_argv and arm_homes
+    expect(h2hRunner(baseNative(sImg, {}, { install_argv: undefined }), { root: sImg.root, checkout: goodCheckout, env: nativeEnv }).preflight!()).toMatch(/requires runner\.install_argv/);
+    // Unsupported model or Codex host
+    expect(h2hRunner(baseNative(sImg, { models: [{ id: "gpt-6.2-sol", host: "codex" }] }), { root: sImg.root, checkout: goodCheckout, env: nativeEnv }).preflight!()).toMatch(/supports only Claude model/);
+    // Unsupported $2 allowance on frozen GEVA-540 session-run
+    expect(h2hRunner(baseNative(sImg, { session_allowance_usd: 2, smoke_session_usd: 0.5 }, { per_session_cap_usd: 2 }), { root: sImg.root, checkout: goodCheckout, env: nativeEnv }).preflight!()).toMatch(/rejected per-session allowance/);
+    // Missing or port-0 endpoints
+    expect(h2hRunner(baseNative(), { root: sImg.root, checkout: goodCheckout, env: {} }).preflight!()).toMatch(/requires valid non-zero HTTP\(S\) URLs/);
+    expect(h2hRunner(baseNative(), { root: sImg.root, checkout: goodCheckout, env: { H2H_CONTROL: "http://127.0.0.1:0", H2H_PROXY: "http://127.0.0.1:9913" } }).preflight!()).toMatch(/requires valid non-zero HTTP\(S\) URLs/);
+    // Missing session-image.json / image.image_id
+    expect(h2hRunner(baseNative(sNoImg), { root: sNoImg.root, checkout: goodCheckout, env: nativeEnv }).preflight!()).toMatch(/has no session-image\.json/);
   });
 
   test("rejects missing units_dir, missing units, bad dev_slice IDs, path escape, non-native grader mismatch, host ~/.claude, and held-out leakage", () => {
     const s = stageUnits(3, { manifest: true });
-    const check = (cfg: LoopConfig & { runner: H2hRunnerConfig }, checkout = goodCheckout) => h2hRunner(cfg, { root: s.root, checkout }).preflight!();
+    const check = (cfg: LoopConfig & { runner: H2hRunnerConfig }, checkout = goodCheckout) => h2hRunner({ ...cfg, runner: { ...batchOver, ...cfg.runner } }, { root: s.root, checkout }).preflight!();
 
     // Missing units_dir
     expect(check(h2hLoop(join(s.root, "no-such-dir"), s.tasks, s.digests))).toMatch(/does not exist/);
@@ -311,7 +358,7 @@ describe("h2hRunner preflight checks (two-way)", () => {
 
     // Directory without manifest but missing staged unit dir
     const bare = stageUnits(2, { manifest: false });
-    expect(h2hRunner(h2hLoop(bare.unitsDir, ["repo__issue-1", "repo__gone-9"], bare.digests), { root: bare.root, checkout: goodCheckout }).preflight!()).toMatch(/no staged sm-unit.v1/);
+    expect(h2hRunner(h2hLoop(bare.unitsDir, ["repo__issue-1", "repo__gone-9"], bare.digests, {}, batchOver), { root: bare.root, checkout: goodCheckout }).preflight!()).toMatch(/no staged sm-unit.v1/);
 
     // Unsafe traversal dev_slice ID
     expect(check(h2hLoop(s.unitsDir, ["../escape", "repo__issue-2"], s.digests.slice(0, 2)))).toMatch(/unsafe unit id/);
@@ -320,7 +367,7 @@ describe("h2hRunner preflight checks (two-way)", () => {
     // Tampered sm-unit.v1 payload
     const bad = stageUnits(2);
     writeFileSync(join(bad.unitsDir, "repo__issue-1", "fix.patch"), "tampered");
-    expect(h2hRunner(h2hLoop(bad.unitsDir, bad.tasks, bad.digests), { root: bad.root, checkout: goodCheckout }).preflight!()).toMatch(/is invalid: E_SM_UNIT/);
+    expect(h2hRunner(h2hLoop(bad.unitsDir, bad.tasks, bad.digests, {}, batchOver), { root: bad.root, checkout: goodCheckout }).preflight!()).toMatch(/is invalid: E_SM_UNIT/);
 
     // Non-native grader mismatch
     const cmdGrader = h2hLoop(s.unitsDir, s.tasks, s.digests, { grader: { kind: "command", id: "custom", argv: ["bun", "score.ts"], sha256: hex(5, 64) } });
@@ -378,9 +425,11 @@ describe("strict activation exposure (never counts installed-pack or passive lis
       .tool("Read", { file_path: "/root/.claude/skills/investigate/SKILL.md" }, "ENOENT", true)
       .tool("Read", { file_path: "/testbed/docs/SKILL.md" }, "repo doc text")
       .tool("Read", { file_path: "/testbed/hooks.ts" }, "gstack skill routing (UserPromptSubmit hook; matched)")
+      .tool("Bash", { command: "gstack-skill-start --skill autoplan" }, "bash: gstack-skill-start: command not found", true)
       .say("Fixed UserPromptSubmit hook in src/hooks.ts.")
       .recs();
     expect(strictExposure("gstack", "bug", events(emptyHook), { rawRecords: emptyHook })).toEqual({ loaded: false, procedure: false, markers: [], foreign_reads: [] });
+    expect(strictExposure("gstack", "feature", events(emptyHook), { rawRecords: emptyHook })).toEqual({ loaded: false, procedure: false, markers: [], foreign_reads: [] });
 
     // Native slash-command init without main agent reply (API error) does not count
     const apiErr = transcriptBuilder()
@@ -505,22 +554,34 @@ describe("h2hRunner execution, scoring, failure mapping, cache pins, and baselin
     expect(h2hFailure(fakeSession("u", "gstack", { end: "completed" }), fakeScore("u", "gstack", null, "E_H2H_SCORE_CAPTURE"))).toBe("upstream");
   });
 
-  test("exec path installs into isolated arm homes (never ~/.claude), runs session-run + score with concurrency, respects strict exposure, and propagates CAP_STOP", async () => {
-    const s = stageUnits(2, { manifest: true });
+  test("native per-cell exec satisfies real readPlan/fresh --out/SessionImage/verified home contracts, tracks reserve+settle spend on failures, and propagates CAP_STOP", async () => {
+    const s = stageUnits(2, { manifest: true, sessionImage: true });
     const homesRoot = join(scratch(), "isolated-homes");
-    const cfg = h2hLoop(s.unitsDir, s.tasks, s.digests, {}, { arm_homes: homesRoot, install_argv: ["bun", "install-arm.ts"], concurrency: 2, per_session_cap_usd: 1.5 });
+    const env = { H2H_CONTROL: "http://127.0.0.1:9912", H2H_PROXY: "http://127.0.0.1:9913" };
+    const cfg = h2hLoop(s.unitsDir, s.tasks, s.digests, { session_allowance_usd: 25, smoke_session_usd: 5 }, { arm_homes: homesRoot, install_argv: ["bun", "install-arm.ts"], concurrency: 2, per_session_cap_usd: 25 });
     const seenInstalls: { spec: Record<string, unknown>; home: string }[] = [];
     const seenCalls: string[][] = [];
     const exec: Exec = async (argv, o) => {
       seenCalls.push(argv);
       if (argv[1] === "install-arm.ts") {
+        populateArmHome(o.env.H2H_ARM_HOME!);
         seenInstalls.push({ spec: JSON.parse(readFileSync(o.env.WORKBENCH_ARM_INSTALL!, "utf8")), home: o.env.H2H_ARM_HOME! });
         return 0;
       }
       if (argv.includes("session-run")) {
         const outDir = argv[argv.indexOf("--out") + 1]!;
-        const plan = JSON.parse(readFileSync(argv[argv.indexOf("--plan") + 1]!, "utf8")) as { sessions: { unit: string; arm: H2hSession["arm"] }[] };
+        // Real runH2hSession contract: --out MUST NOT already exist!
+        expect(existsSync(outDir)).toBe(false);
+        expect(argv[argv.indexOf("--index") + 1]).toBe("0");
+        // Real readPlan contract must accept every cell's plan.json (even past cell 0)!
+        const plan = readPlan(argv[argv.indexOf("--plan") + 1]!);
+        expect(plan.sessions).toHaveLength(1);
         const p = plan.sessions[0]!;
+        // Real H2hUnitInput contract: unit-input.json must carry a complete SessionImage
+        const unitIn = JSON.parse(readFileSync(argv[argv.indexOf("--unit") + 1]!, "utf8")) as { image: { image_id: string; commits: number; tag: string; head: string } };
+        expect(unitIn.image.image_id).toStartWith("sha256:");
+        expect(unitIn.image.commits).toBe(1);
+        mkdirSync(outDir, { recursive: true });
         // Candidate has ONLY passive listing (no real hook/skill) -> strict exposure must reject it!
         transcriptBuilder().init(["investigate"]).user("Fix the bug.").say("Done.").write(join(outDir, "sdk-messages.jsonl"));
         writeFileSync(join(outDir, "session.json"), JSON.stringify(fakeSession(p.unit, p.arm, { cost_usd: 0.25 })));
@@ -536,14 +597,14 @@ describe("h2hRunner execution, scoring, failure mapping, cache pins, and baselin
     };
 
     const runDir = scratch();
-    const sessions = await h2hRunner(cfg, { root: s.root, exec }).run({
+    const sessions = await h2hRunner(cfg, { root: s.root, exec, env }).run({
       dir: runDir,
       arms: [{ role: "candidate", sha: SHA(0xa) }, { role: "none", sha: null }],
       models: cfg.models,
       tasks: s.tasks,
       trials: 1,
       lease: leaseFor(runDir),
-      allowance_usd: 2,
+      allowance_usd: 25,
       record: "/r",
       ledger: "/l",
     });
@@ -552,26 +613,159 @@ describe("h2hRunner execution, scoring, failure mapping, cache pins, and baselin
     expect(seenInstalls[0]!.home).toBe(join(homesRoot, "candidate-" + SHA(0xa).slice(0, 12)));
     expect(seenInstalls[0]!.home).not.toContain(join(homedir(), ".claude"));
     expect(seenInstalls[0]!.spec).toMatchObject({ role: "candidate", sha: SHA(0xa), ref: "garrytan/gstack@" + SHA(0xa) });
-    // Session-run used bounded per_session_cap_usd (1.5)
-    expect(seenCalls.filter((a) => a.includes("session-run")).every((a) => a[a.indexOf("--allowance") + 1] === "1.5")).toBe(true);
+    // Session-run used frozen GEVA-540 allowance ($25) and settled all 4 cells cleanly on the ledger
+    expect(seenCalls.filter((a) => a.includes("session-run")).every((a) => a[a.indexOf("--allowance") + 1] === "25")).toBe(true);
+    expect(l1Figures(join(runDir, "h2h-ledger.jsonl"))).toMatchObject({ spent_micros: 4 * 250_000, unknown_micros: 0, unknown_calls: 0 });
     // Strict exposure returned false despite fakeSession carrying installed-pack!
     expect(sessions.every((x) => x.opened === false && x.procedure === false && !exposed(cfg.exposure!, x))).toBe(true);
 
-    // CAP_STOP_EXIT raises RunnerCapStop
-    const capRunner = h2hRunner(cfg, { root: s.root, exec: async (argv) => (argv[1] === "install-arm.ts" ? 0 : CAP_STOP_EXIT) });
-    await expect(capRunner.run({
+    // Empty active arm home after install_argv exiting 0 is refused before session-run starts
+    const emptyHomes = join(scratch(), "empty-homes");
+    const emptyCfg = h2hLoop(s.unitsDir, s.tasks, s.digests, { session_allowance_usd: 25, smoke_session_usd: 5 }, { arm_homes: emptyHomes, install_argv: ["bun", "noop-install.ts"], per_session_cap_usd: 25 });
+    await expect(h2hRunner(emptyCfg, { root: s.root, env, exec: async () => 0 }).run({
       dir: scratch(),
       arms: [{ role: "candidate", sha: SHA(0xa) }],
       models: cfg.models,
       tasks: [s.tasks[0]!],
       trials: 1,
       lease: leaseFor(scratch()),
-      allowance_usd: 2,
+      allowance_usd: 25,
+      record: "/r",
+      ledger: "/l",
+    })).rejects.toThrow(/has no installed skill or hook artifacts/);
+
+    // Spend accounting: non-zero exit AFTER writing session.json reconciles spent_micros (never $0)
+    const crashWithRecordDir = scratch();
+    const crashWithRecord: Exec = async (argv, o) => {
+      if (argv[1] === "install-arm.ts") { populateArmHome(o.env.H2H_ARM_HOME!); return 0; }
+      const outDir = argv[argv.indexOf("--out") + 1]!;
+      mkdirSync(outDir, { recursive: true });
+      writeFileSync(join(outDir, "session.json"), JSON.stringify(fakeSession(s.tasks[0]!, "gstack", { cost_usd: 1.25 })));
+      return 1;
+    };
+    await expect(h2hRunner(cfg, { root: s.root, env, exec: crashWithRecord }).run({
+      dir: crashWithRecordDir,
+      arms: [{ role: "candidate", sha: SHA(0xa) }],
+      models: cfg.models,
+      tasks: [s.tasks[0]!],
+      trials: 1,
+      lease: leaseFor(crashWithRecordDir),
+      allowance_usd: 25,
+      record: "/r",
+      ledger: "/l",
+    })).rejects.toThrow(/exited 1/);
+    expect(l1Figures(join(crashWithRecordDir, "h2h-ledger.jsonl"))).toMatchObject({ spent_micros: 1_250_000, unknown_micros: 0 });
+
+    // Spend accounting: crash BEFORE writing session.json keeps reserve open as unknown_micros (never $0)
+    const crashNoRecordDir = scratch();
+    const crashNoRecord: Exec = async (argv, o) => {
+      if (argv[1] === "install-arm.ts") { populateArmHome(o.env.H2H_ARM_HOME!); return 0; }
+      return CAP_STOP_EXIT;
+    };
+    await expect(h2hRunner(cfg, { root: s.root, env, exec: crashNoRecord }).run({
+      dir: crashNoRecordDir,
+      arms: [{ role: "candidate", sha: SHA(0xa) }],
+      models: cfg.models,
+      tasks: [s.tasks[0]!],
+      trials: 1,
+      lease: leaseFor(crashNoRecordDir),
+      allowance_usd: 25,
       record: "/r",
       ledger: "/l",
     })).rejects.toBeInstanceOf(RunnerCapStop);
+    expect(l1Figures(join(crashNoRecordDir, "h2h-ledger.jsonl"))).toMatchObject({ spent_micros: 0, unknown_micros: 25_000_000, unknown_calls: 1 });
 
-    // Ubicloud run_argv leaving open VM block raises UnsettledRun
+    // Spend accounting: invalid negative/NaN cost_usd is refused and reserve stays open
+    const badCostDir = scratch();
+    const badCostExec: Exec = async (argv, o) => {
+      if (argv[1] === "install-arm.ts") { populateArmHome(o.env.H2H_ARM_HOME!); return 0; }
+      const outDir = argv[argv.indexOf("--out") + 1]!;
+      mkdirSync(outDir, { recursive: true });
+      writeFileSync(join(outDir, "session.json"), JSON.stringify(fakeSession(s.tasks[0]!, "gstack", { cost_usd: -1 })));
+      return 0;
+    };
+    await expect(h2hRunner(cfg, { root: s.root, env, exec: badCostExec }).run({
+      dir: badCostDir,
+      arms: [{ role: "candidate", sha: SHA(0xa) }],
+      models: cfg.models,
+      tasks: [s.tasks[0]!],
+      trials: 1,
+      lease: leaseFor(badCostDir),
+      allowance_usd: 25,
+      record: "/r",
+      ledger: "/l",
+    })).rejects.toThrow(/invalid cost_usd/);
+    expect(l1Figures(join(badCostDir, "h2h-ledger.jsonl"))).toMatchObject({ spent_micros: 0, unknown_micros: 25_000_000 });
+  });
+
+  test("batch run_argv strictly validates results.jsonl (planned, missing, duplicate, unplanned, malformed), reconciles partial crash spend, respects external proxy settles, and catches open Ubicloud VM blocks", async () => {
+    const s = stageUnits(2, { manifest: true });
+    const cfg = h2hLoop(s.unitsDir, s.tasks, s.digests, {}, { run_argv: ["bun", "batch-driver.ts"], per_session_cap_usd: 1.5 });
+    const makeReq = (dir: string): ArmRequest => ({
+      dir,
+      arms: [{ role: "candidate", sha: SHA(0xa) }],
+      models: cfg.models,
+      tasks: s.tasks,
+      trials: 1,
+      lease: leaseFor(dir),
+      allowance_usd: 2,
+      record: "/r",
+      ledger: "/l",
+    });
+
+    // 1. Happy path: exact 1-to-1 results.jsonl settles every cell once with strict exposure
+    const okDir = scratch();
+    const okExec: Exec = async (_argv, o) => {
+      const reqData = JSON.parse(readFileSync(o.env.WORKBENCH_REQUEST!, "utf8")) as { tasks: string[] };
+      const t1 = transcriptBuilder().hook("UserPromptSubmit", "Keep diff minimal.").say("Done.").write(join(okDir, "t1.jsonl"));
+      const t2 = transcriptBuilder().hook("UserPromptSubmit", "Keep diff minimal.").say("Done.").write(join(okDir, "t2.jsonl"));
+      const rows = [
+        { model: "claude-opus-5-5", arm: "candidate", task: reqData.tasks[0], trial: 1, session: fakeSession(reqData.tasks[0]!, "gstack", { cost_usd: 0.4 }), score: fakeScore(reqData.tasks[0]!, "gstack", "clean_fix"), transcript: t1 },
+        { model: "claude-opus-5-5", arm: "candidate", task: reqData.tasks[1], trial: 1, session: fakeSession(reqData.tasks[1]!, "gstack", { cost_usd: 0.6 }), score: fakeScore(reqData.tasks[1]!, "gstack", "fix_broke"), transcript: t2 },
+      ];
+      writeFileSync(join(okDir, "results.jsonl"), rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+      return 0;
+    };
+    const okSessions = await h2hRunner(cfg, { root: s.root, exec: okExec }).run(makeReq(okDir));
+    expect(okSessions.map((x) => [x.task, x.value, x.outcome_class, exposed(cfg.exposure!, x)])).toEqual([
+      [s.tasks[0], 1, "clean_fix", true],
+      [s.tasks[1], 0, "fix_broke", true],
+    ]);
+    expect(l1Figures(join(okDir, "h2h-ledger.jsonl"))).toMatchObject({ spent_micros: 1_000_000, unknown_micros: 0 });
+
+    // 2. External proxy already wrote settles -> placeholders close at 0, no double-count
+    const proxyDir = scratch();
+    const proxyExec: Exec = async (_argv, o) => {
+      writeFileSync(o.env.LEDGER!, readFileSync(o.env.LEDGER!, "utf8") + JSON.stringify({ kind: "settle", id: "proxy-req-1", usd_micros: 777_000 }) + "\n");
+      const rows = s.tasks.map((t) => ({ model: "claude-opus-5-5", arm: "candidate", task: t, trial: 1, session: fakeSession(t, "gstack", { cost_usd: 0.4 }), score: fakeScore(t, "gstack", "clean_fix") }));
+      writeFileSync(join(proxyDir, "results.jsonl"), rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+      return 0;
+    };
+    await h2hRunner(cfg, { root: s.root, exec: proxyExec }).run(makeReq(proxyDir));
+    expect(l1Figures(join(proxyDir, "h2h-ledger.jsonl"))).toMatchObject({ spent_micros: 777_000, unknown_micros: 0 });
+
+    // 3. Partial crash (1 cell done, exit 1) -> finished cell settled, unfinished cell stays open as unknown_micros
+    const crashDir = scratch();
+    const crashExec: Exec = async () => {
+      writeFileSync(join(crashDir, "results.jsonl"), JSON.stringify({ model: "claude-opus-5-5", arm: "candidate", task: s.tasks[0], trial: 1, session: fakeSession(s.tasks[0]!, "gstack", { cost_usd: 0.75 }), score: fakeScore(s.tasks[0]!, "gstack", "clean_fix") }) + "\n");
+      return 1;
+    };
+    await expect(h2hRunner(cfg, { root: s.root, exec: crashExec }).run(makeReq(crashDir))).rejects.toThrow(/exited 1/);
+    expect(l1Figures(join(crashDir, "h2h-ledger.jsonl"))).toMatchObject({ spent_micros: 750_000, unknown_micros: 1_500_000, unknown_calls: 1 });
+
+    // 4. Missing planned cell, duplicate row, unplanned row, and malformed JSONL line all refuse explicitly
+    const runBadBatch = async (body: string) => {
+      const d = scratch();
+      await h2hRunner(cfg, { root: s.root, exec: async () => { writeFileSync(join(d, "results.jsonl"), body); return 0; } }).run(makeReq(d));
+    };
+    const row0 = JSON.stringify({ model: "claude-opus-5-5", arm: "candidate", task: s.tasks[0], trial: 1, session: fakeSession(s.tasks[0]!, "gstack", { cost_usd: 0.2 }), score: fakeScore(s.tasks[0]!, "gstack", "clean_fix") });
+    const rowUnplanned = JSON.stringify({ model: "claude-opus-5-5", arm: "candidate", task: "repo__unplanned-99", trial: 1, session: fakeSession("repo__unplanned-99", "gstack", { cost_usd: 0.2 }), score: fakeScore("repo__unplanned-99", "gstack", "clean_fix") });
+    await expect(runBadBatch(row0 + "\n")).rejects.toThrow(/missing 1 planned cell/);
+    await expect(runBadBatch(row0 + "\n" + row0 + "\n")).rejects.toThrow(/duplicates cell/);
+    await expect(runBadBatch(row0 + "\n" + rowUnplanned + "\n")).rejects.toThrow(/unplanned cell/);
+    await expect(runBadBatch(row0 + "\n{not json\n")).rejects.toThrow(/line 2 is not valid JSON/);
+
+    // 5. Ubicloud run_argv leaving open VM block raises UnsettledRun
     const ubiCfg = h2hLoop(s.unitsDir, s.tasks, s.digests, {}, { execution: "ubicloud", vm_usd_per_hour: 0.6, vm_reserve_hours: 2, run_argv: ["bash", "run.sh"] });
     const ubiDir = scratch();
     const ubiExec: Exec = async (_argv, o) => {

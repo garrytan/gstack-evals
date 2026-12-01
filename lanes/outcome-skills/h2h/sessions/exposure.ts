@@ -368,15 +368,14 @@ function firstUserPrompt(evs: readonly Ev[]): string {
 }
 
 /** Strict unforced activation exposure: requires genuine hook injections (UserPromptSubmit or SessionStart),
- *  successful Skill tool calls, SKILL.md reads under an installed skills root, or native slash-command skillUse()
- *  expansion. Never counts installed-pack or passive skill listings alone. */
-export function strictExposure(arm: H2hArm, entry: Entry, evs: Ev[], o: StrictExposureOptions = {}): Exposure {
+ *  successful Skill tool calls, SKILL.md reads under an installed skills root, harness-injected skill expansion blocks,
+ *  or native slash-command skillUse() expansion. Never counts installed-pack, passive skill listings, or failed/unchecked
+ *  legacy commands. */
+export function strictExposure(arm: H2hArm, _entry: Entry, evs: Ev[], o: StrictExposureOptions = {}): Exposure {
   if (!(ALL_ARMS as readonly string[]).includes(arm)) h2hFail("E_H2H_EXPOSURE", "unknown arm " + arm);
-  const m = o.markers ?? readMarkers();
   const r = prepare(evs);
   const pack = PACK_OF[arm];
   if (!pack) return { loaded: false, procedure: false, markers: [], foreign_reads: [] };
-  const pm = m.packs[pack]!;
   const strict: string[] = [...strictHookMarkers(evs)];
   const home = o.skill?.home ?? SESSION_HOME;
   const skillRoots = [...new Set([...(o.skill?.roots ?? []), home + "/.claude/skills", home + "/.codex/skills", home + "/.agents/skills"])];
@@ -400,8 +399,10 @@ export function strictExposure(arm: H2hArm, entry: Entry, evs: Ev[], o: StrictEx
     }
     for (const c of e.text.matchAll(/<skill>\s*<name>([^<]+)<\/name>\s*<path>([^<]+)<\/path>/g)) {
       const name = c[1]!.trim();
-      if (name) strict.push("skill:" + name);
+      const path = c[2]!.trim();
+      if (name && (SKILL_ROOT_RE.test(path) || (o.skill?.roots ?? []).some((root) => path.startsWith(root.replace(/\/+$/, "") + "/")))) strict.push("skill:" + name);
     }
+    if (INLINE_START_LINES.every((re) => re.test(e.text))) strict.push("inline-start:skill");
   }
 
   const parsed = parseClaudeCode(normalizeForParseClaudeCode(o.rawRecords, evs));
@@ -422,15 +423,8 @@ export function strictExposure(arm: H2hArm, entry: Entry, evs: Ev[], o: StrictEx
     if (native.opened) strict.push("native-command:/" + leading);
   }
 
-  const loadedLegacy = loadedMarkers(pm, r, pack === "superpowers" ? pm.strings.banner! : pack === "ponystack" ? pm.strings.banner! : null);
-  const procLegacy = procedureMarkers(arm, entry, m, r, o.files ?? []);
-  const inlineStart = evs.some((e) => e.kind === "context" && INLINE_START_LINES.every((re) => re.test(e.text)));
-  const uniqueStrict = [...new Set(strict)];
-  const markers = [...new Set([...uniqueStrict, ...loadedLegacy, ...procLegacy])].filter((x) => !PASSIVE_EXPOSURE_MARKERS.has(x));
-  const procedure = entry === "bug"
-    ? uniqueStrict.length > 0 || procLegacy.length > 0 || inlineStart
-    : procLegacy.length > 0 || inlineStart || uniqueStrict.some((x) => x.startsWith("hook:") || x.startsWith("skill:") || x.startsWith("read-skill:") || x.startsWith("native-command:") || x.startsWith("skill-use:"));
-  return { loaded: markers.length > 0, procedure, markers, foreign_reads: [] };
+  const markers = [...new Set(strict)].filter((x) => !PASSIVE_EXPOSURE_MARKERS.has(x));
+  return { loaded: markers.length > 0, procedure: markers.length > 0, markers, foreign_reads: [] };
 }
 
 /** Reads transcript files and evaluates strictExposure with the raw JSON records intact for native slash-command skillUse(). */

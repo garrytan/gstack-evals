@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "loop_id": "h2h-bugfix-dev20",
-  "notes": "Dev-only diagnostic template for multi-language bug-fix quick looks and Stage-0 mechanical smokes on dev-20-geva540 (20 already-public GEVA-540 Stage-2 Class O units: 18 bug, 2 feature across C#, Go, Rust, Java, C, and JS; historical plain Opus baseline 8/20 = 40%, strictly under the 75% ceiling). STRICTLY DEV-ONLY: because these 20 units were selected from GEVA-540 outcomes, never publish scores from dev-20-geva540 and never use them for graduation; graduate winning candidates onto the unused o-frame.json held-out pool. Replace every FILL value before running gstack-evals compare open. baseline_seeding is set to per-arm so try 0 seeds none, best, and candidate sequentially under the $50 try cap and steady-state tries run only candidate (21 sessions at $2 allowance = $42 worst case under the $50 cap). strict_exposure is enabled so installed-pack alone never counts as exposed; nissl-lab__npoi-1781 (a bug unit) sits first in dev_slice.tasks so each try's smoke proves genuine unforced bug-hook or skill activation before spending on the 20-unit grid.",
+  "notes": "Dev-only diagnostic template for multi-language bug-fix quick looks and Stage-0 mechanical smokes on dev-20-geva540 (20 already-public GEVA-540 Stage-2 Class O units: 18 bug, 2 feature across C#, Go, Rust, Java, C, and JS; historical plain Opus baseline 8/20 = 40%, strictly under the 75% ceiling). STRICTLY DEV-ONLY: because these 20 units were selected from GEVA-540 outcomes, never publish scores from dev-20-geva540 and never use them for graduation; graduate winning candidates onto the unused o-frame.json held-out pool. Replace every FILL value before running gstack-evals compare open, including runner.run_argv (a bounded batch driver that reads WORKBENCH_REQUEST and LEDGER, installs each active arm's pinned gstack SHA into its isolated home, runs $2-capped sessions, and writes results.jsonl). baseline_seeding is set to per-arm so try 0 seeds none, best, and candidate sequentially under the $50 try cap and steady-state tries run only candidate (21 sessions at $2 allowance = $42 worst case under the $50 cap). strict_exposure is enabled so installed-pack alone never counts as exposed; nissl-lab__npoi-1781 (a bug unit) sits first in dev_slice.tasks so each try's smoke proves genuine unforced bug-hook or skill activation before spending on the 20-unit grid.",
   "skill": {
     "name": "investigate",
     "repo": "garrytan/gstack",
@@ -23,6 +23,9 @@
     "per_session_cap_usd": 2,
     "gstack_repo": "garrytan/gstack",
     "execution": "docker",
+    "run_argv": [
+      "FILL: command that executes WORKBENCH_REQUEST cells with isolated per-arm homes and writes results.jsonl"
+    ],
     "strict_exposure": true
   },
   "arms": [
