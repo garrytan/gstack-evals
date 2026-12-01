@@ -883,6 +883,7 @@ describe("gates", () => {
     expect(() => scorePanel({ ...rec, created_at: "" }, okReplies, { t0: "pass" })).toThrow("receipt created_at must be a valid ISO-8601 timestamp");
     expect(() => scorePanel({ ...rec, created_at: "2026-02-30T00:00:00Z" }, okReplies, { t0: "pass" })).toThrow("receipt created_at must be a valid ISO-8601 timestamp");
     expect(() => scorePanel({ ...rec, regime: "future" as unknown as "amended" }, okReplies, { t0: "pass" })).toThrow("unsupported receipt regime");
+    expect(() => scorePanel({ ...rec, regime: "legacy" }, okReplies, { t0: "pass" })).toThrow("contradicts receipt dates/exclusions");
     expect(() => scorePanel({ ...rec, frozen: "2026-12-01", regime: "legacy" }, okReplies, { t0: "pass" })).toThrow("contradicts receipt dates/exclusions");
     expect(() => scorePanel({ ...rec, excluded_families: ["anthropic"], regime: "legacy" }, okReplies, { t0: "pass" })).toThrow("contradicts receipt dates/exclusions");
     // Null-frozen receipt created before 2026-12-01 with explicit regime: "amended" scores cleanly under amended rules.

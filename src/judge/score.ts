@@ -33,7 +33,7 @@ export function receiptRegime(receipt: Pick<PanelReceipt, "regime" | "frozen" | 
   if (typeof receipt.created_at !== "string" || !isCalendarDay(receipt.created_at.slice(0, 10)) || !Number.isFinite(Date.parse(receipt.created_at)))
     throw new Error("receipt created_at must be a valid ISO-8601 timestamp, not " + JSON.stringify(receipt.created_at));
   const hasExcludes = Array.isArray(receipt.excluded_families) && receipt.excluded_families.length > 0;
-  const pinned: PanelRegime | null = hasExcludes ? "amended" : receipt.frozen !== null ? (receipt.frozen >= AMENDED_R138_FROM ? "amended" : "legacy") : null;
+  const pinned: PanelRegime | null = hasExcludes ? "amended" : receipt.frozen !== null ? (receipt.frozen >= AMENDED_R138_FROM ? "amended" : "legacy") : receipt.created_at.slice(0, 10) >= AMENDED_R138_FROM ? "amended" : null;
   if (receipt.regime !== undefined) {
     if (receipt.regime !== "legacy" && receipt.regime !== "amended")
       throw new Error("unsupported receipt regime " + JSON.stringify(receipt.regime) + "; expected \"legacy\" or \"amended\"");
