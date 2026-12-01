@@ -17,6 +17,11 @@ finished pilot, sends the paid calls in metered batches and writes the readout.
   units by opaque label only.
 - cli.ts: gstack-evals rm-post.
 
+The eval is closed: its pilot stopped under R111. contamination, the three sends and the validation readout refuse
+with E_RM_CLOSED before they read, write or spend; the pilot readout still reads. key is not closed, nor is the
+standalone contamination check; the results post (wiki/board/2026-11-27-geva-590-review-models-results) lists both
+among the defects to fix before any reopening.
+
 ## Commands, in order
 
 S is the supply folder (the Captain drive's handoffs/GEVA-590/supply/), R the pilot's review-units out dir and P a post

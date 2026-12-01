@@ -29,7 +29,8 @@ Keyless, in order (S is the supply folder, W a work folder for clones):
     cat $W/b-gates-*.jsonl > $S/b-gates-2.jsonl
     gstack-evals rm-supply vis-requests --b $S/b-gates-2.jsonl --frame wiki/plans/2026-11-15-geva-538-skill-pack-h2h-prereg/b2-frame.json --work $W --out $S/vis-requests-2.jsonl
 
-Paid, not yet run (gate 3: Claude Opus 5.5 and GPT-6.2 Astra on each unit, 162 calls). It needs the ledger item the
+Paid (gate 3: Claude Opus 5.5 and GPT-6.2 Astra on each unit, 162 calls). It ran once, for the pilot (pre-run change
+11), and the eval is now closed, so the vis- steps refuse with E_RM_CLOSED. It needs the ledger item the
 Captain records for "Supply: B visibility reads" and a rig admission record on the machine that spends:
 
     gstack-evals rm-supply vis-send --requests $S/vis-requests-2.jsonl --out $S/vis-send --run-id geva590-visibility-1 --item <ledger item>
