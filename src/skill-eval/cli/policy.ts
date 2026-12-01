@@ -121,9 +121,12 @@ export function modelProblem(loaded: LoadedPolicy, model: string, role: Role, op
 
 export const providerOf = (loaded: LoadedPolicy, model: string): PolicyProvider | null => loaded.policy.models[model]?.provider ?? null;
 
-/** The family the judge rule compares: the provider, except that an OpenRouter id whose prefix is a policy provider belongs to that provider (openai/gpt-6.1-sol is openai; particle-1 and DeepSeek stay openrouter). */
-export const familyOf = (loaded: LoadedPolicy, model: string): PolicyProvider | null => {
+/** The model family the judge rule compares: the provider for direct routes (anthropic, openai), and the upstream lab prefix for OpenRouter routes (google/gemini-4-neon and google/gemini-4-carbon are both google, openai/gpt-6.1-sol is openai, x-ai/grok-4.7 is x-ai, particle-ai/particle-1 is particle-ai). */
+export const familyOf = (loaded: LoadedPolicy, model: string): string | null => {
   const provider = providerOf(loaded, model);
-  const prefix = model.split("/")[0] as PolicyProvider;
-  return provider === "openrouter" && model.includes("/") && PROVIDERS.includes(prefix) ? prefix : provider;
+  if (provider !== "openrouter" || !model.includes("/")) return provider;
+  const parts = model.toLowerCase().split("/").filter(Boolean);
+  const lab = parts[0] === "openrouter" && parts.length > 2 ? parts[1] : parts[0];
+  if (!lab) return provider;
+  return lab === "xai" ? "x-ai" : lab;
 };

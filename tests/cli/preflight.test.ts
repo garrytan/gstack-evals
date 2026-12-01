@@ -74,6 +74,41 @@ describe("preflight on gstack's learn tasks", () => {
     expect(named.err).toContain("E_MODEL_POLICY gpt-6.1-sol as the judge: judges come from another model family than the models under test (openai/gpt-6.1-sol)");
   });
 
+  // Value: protects=Gemini 4 Neon passes preflight and dry-run on claude and codex with a non-Google default judge, refuses Google-on-Google judging (Neon vs Carbon), and allows cross-family OpenRouter judges; fails_when=Neon is refused, gets a Google judge, passes with Carbon judging Neon, or fails judging particle-1; why_new=adding Gemini 4 Neon as a model under test; seam=policy/models.json, resolveCall and preflight; no_claim=live OpenRouter execution
+  test("Gemini 4 Neon passes on claude and codex, enforces Google family exclusion, and allows cross-family OpenRouter judging", async () => {
+    const { repo, args } = await lockedLearn();
+    for (const host of ["claude", "codex"] as const) {
+      const r = await run(args(host, "google/gemini-4-neon"));
+      expect([host, r.code]).toEqual([host, 0]);
+      expect(r.out).toContain("judge model    claude-opus-5-5");
+      expect(r.out).toContain("ok keys: OPENROUTER_API_KEY set");
+    }
+    const dry = await run(["--arms", "before=" + repo.skill + ",after=" + repo.skill + ",none", "--tasks", repo.tasks, "--host", "claude", "--model", "google/gemini-4-neon", "--dry-run"], {}, "run");
+    expect(dry.code).toBe(0);
+    expect(dry.out).toContain("sessions google/gemini-4-neon     120 x $5.28 = $633.60");
+    expect(dry.out).toContain("judge model    claude-opus-5-5");
+
+    const carbonJudgesNeon = await run(args("claude", "google/gemini-4-neon", ["--judge-model", "google/gemini-4-carbon"]));
+    expect(carbonJudgesNeon.code).toBe(2);
+    expect(carbonJudgesNeon.err).toContain("E_MODEL_POLICY google/gemini-4-carbon as the judge: judges come from another model family than the models under test (google/gemini-4-neon)");
+
+    const neonJudgesCarbon = await run(args("claude", "google/gemini-4-carbon", ["--judge-model", "google/gemini-4-neon"]));
+    expect(neonJudgesCarbon.code).toBe(2);
+    expect(neonJudgesCarbon.err).toContain("E_MODEL_POLICY google/gemini-4-neon as the judge: judges come from another model family than the models under test (google/gemini-4-carbon)");
+
+    const neonJudgesNeon = await run(args("claude", "google/gemini-4-neon", ["--judge-model", "google/gemini-4-neon"]));
+    expect(neonJudgesNeon.code).toBe(2);
+    expect(neonJudgesNeon.err).toContain("E_MODEL_POLICY google/gemini-4-neon as the judge: judges come from another model family than the models under test (google/gemini-4-neon)");
+
+    expect((await run(args("claude", "google/gemini-4-neon", ["--judge-model", "gpt-6.2-astra"]))).code).toBe(0);
+    expect((await run(args("claude", "google/gemini-4-neon", ["--judge-model", "x-ai/grok-4.7"]))).code).toBe(0);
+    expect((await run(args("claude", "particle-ai/particle-1", ["--judge-model", "google/gemini-4-neon"]))).code).toBe(0);
+    expect((await run(args("codex", "gpt-6.2-sol"))).code).toBe(0);
+    const opusAndSolDry = await run(["--arms", "before=" + repo.skill + ",after=" + repo.skill + ",none", "--tasks", repo.tasks, "--host", "claude", "--model", "claude-opus-5-5,openai/gpt-6.1-sol", "--judge-model", "google/gemini-4-neon", "--dry-run"], {}, "run");
+    expect(opusAndSolDry.code).toBe(0);
+    expect(opusAndSolDry.out).toContain("judge model    google/gemini-4-neon");
+  });
+
   // Value: protects=--policy lets a caller narrow or widen the subject list through the same preflight; fails_when=a narrowing policy still admits Haiku or a widening one cannot admit gpt-5.5; why_new=GST-225's custom-policy test; seam=the lock pins the policy, so each policy locks its own set; no_claim=none beyond protects
   test("a caller's own policy narrows or widens the subject list in preflight", async () => {
     const def = JSON.parse(readFileSync(DEFAULT_POLICY, "utf8"));
