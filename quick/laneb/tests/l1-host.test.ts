@@ -1354,8 +1354,19 @@ describe("l1.ts host losses (weekly pre-run change 5)", () => {
     const r = rig("pilot-opus");
     await started(r);
     const mirror = join(r.work, "host/ledger.jsonl");
-    const lines = readFileSync(mirror, "utf8").trim().split("\n");
-    const settles = lines.map((l, i) => [JSON.parse(l), i] as const).filter(([x]) => x.kind === "settle" && x.id.startsWith("pilot-opus/pilot/s"));
+    const readMirrorSettles = () => {
+      if (!existsSync(mirror)) return { lines: [] as string[], settles: [] as readonly [any, number][] };
+      const text = readFileSync(mirror, "utf8").trim();
+      if (!text) return { lines: [] as string[], settles: [] as readonly [any, number][] };
+      const lines = text.split("\n");
+      const settles = lines.map((l, i) => [JSON.parse(l), i] as const).filter(([x]) => x.kind === "settle" && x.id.startsWith("pilot-opus/pilot/s"));
+      return { lines, settles };
+    };
+    await until(() => {
+      expect(l1(r, ["attach", r.work]).out).toContain("pilot: running");
+      return readMirrorSettles().settles.length >= 2;
+    });
+    const { lines, settles } = readMirrorSettles();
     writeFileSync(mirror, lines.slice(0, settles[1]![1] + 1).join("\n") + "\n");
     await loseHost(r, "host-1", "pilot", "vm-2");
     // A folder at the pointer's path makes recover fail where it drops the pointer.

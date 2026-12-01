@@ -865,7 +865,7 @@
       "profiles": [
         "ci-carry/checks"
       ],
-      "inventory": "git ls-tree -r --name-only HEAD | grep -Ei '(^|/)[^/]+[._](test|spec)\\.([cm]?[jt]s|[jt]sx)$' | grep -Ev '(^|/)(\\.[^/]*|node_modules)/'",
+      "inventory": "git -c core.quotepath=false ls-tree -r --name-only HEAD | grep -Ei '(^|/)[^/]+[._](test|spec)\\.([cm]?[jt]s|[jt]sx)$' | grep -Ev '(^|/)(\\.[^/]*|node_modules)/' | grep -Ev '^(tests/(ask-replay|autoplan-audit|codex-hooks|day-one|decision-routing|delivery-route|er|noloss|of|ohr|pv|real|real-outcome|replay|review-models|test-first)|quick/(lanea-quick|laneb|replay))/'",
       "per_file": "bun test {files}"
     },
     "bun run typecheck": {

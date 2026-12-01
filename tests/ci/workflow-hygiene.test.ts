@@ -166,7 +166,7 @@ describe("workflow hygiene", () => {
     const installing = files.flatMap((f) =>
       jobs(f).flatMap(([name, job]) => (job.steps.some((s) => s.env?.BUN_SHA256) ? [f + "/" + name] : [])),
     );
-    expect(installing).toEqual(["ci.yml/tests", "ci.yml/checks", "rig.yml/tier", "sealed.yml/sealed"]);
+    expect(installing).toEqual(["ci-frozen.yml/tests", "ci-frozen.yml/frozen-checks", "ci.yml/tests", "ci.yml/checks", "rig.yml/tier", "sealed.yml/sealed"]);
     for (const f of files) expect([f, shortLimits(workflows[f]!)]).toEqual([f, []]);
   });
 
@@ -206,7 +206,10 @@ describe("workflow hygiene", () => {
     const runs = steps("ci.yml").map((s) => (s.run ?? "").trim());
     const cases = m.stages.m0!.filter((c) => c.kind === "command" && c.id !== "sealed");
     expect(cases.length).toBeGreaterThan(0);
-    for (const c of cases) expect([c.id, runs.some((r) => r.startsWith(c.run))]).toEqual([c.id, true]);
+    for (const c of cases) {
+      const ok = runs.some((r) => r.startsWith(c.run) || (c.id === "unit" && r.startsWith("bun scripts/ci-tree.ts test --core --tracked ")));
+      expect([c.id, ok]).toEqual([c.id, true]);
+    }
   });
 
   test("triggers rig.yml on workbench, judge and archive source and test paths for both PRs and pushes to main", () => {

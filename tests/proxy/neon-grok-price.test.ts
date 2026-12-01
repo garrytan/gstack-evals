@@ -48,3 +48,32 @@ test("DeepSeek V4 Pro and Muse Spark 1.3 backup panel rows pin exact ZDR endpoin
   expect(routable("openrouter", "meta/muse-spark-1.3")).toBe(true);
   expect(usageCost(priceRequest("openrouter", { model: "meta/muse-spark-1.3", messages: [{ role: "user", content: "Label this." }] }, 4_000, "/v1/chat/completions"), dsUsage)!.micros).toBe(80_000 * 1.25 + 20_000 * 0.15 + 2_000 * 4.25);
 });
+
+test("usageCost records thinking_tokens under reasoning for Gemini 4 Neon Messages and Chat usage without changing billed micros", () => {
+  const msgPrice = priceRequest("openrouter", { model: "google/gemini-4-neon", max_tokens: 4_000, messages: [{ role: "user", content: "Review this diff." }] }, 4_000, "/v1/messages");
+  const msgUsage = {
+    input_tokens: 10_000,
+    cache_read_input_tokens: 40_000,
+    cache_creation_input_tokens: 0,
+    output_tokens: 3_500,
+    output_tokens_details: { thinking_tokens: 2_800 },
+  };
+  const msgCost = usageCost(msgPrice, msgUsage)!;
+  expect(msgCost.usage).toEqual({ input: 10_000, output: 700, reasoning: 2_800, cache_read: 40_000, cache_write: 0 });
+  expect(msgCost.micros).toBe(10_000 * 3 + 40_000 * 0.15 + 3_500 * 15);
+
+  const chatPriceReq = priceRequest("openrouter", { model: "google/gemini-4-neon", messages: [{ role: "user", content: "Review this diff." }] }, 4_000, "/v1/chat/completions");
+  const chatUsage = {
+    prompt_tokens: 50_000,
+    completion_tokens: 2_000,
+    prompt_tokens_details: { cached_tokens: 20_000 },
+    completion_tokens_details: { thinking_tokens: 1_400 },
+  };
+  const chatCost = usageCost(chatPriceReq, chatUsage)!;
+  expect(chatCost.usage).toEqual({ input: 30_000, output: 600, reasoning: 1_400, cache_read: 20_000, cache_write: 0 });
+  expect(chatCost.micros).toBe(30_000 * 3 + 20_000 * 0.15 + 2_000 * 15);
+
+  const clamped = usageCost(msgPrice, { input_tokens: 1_000, output_tokens: 500, output_tokens_details: { thinking_tokens: 900 } })!;
+  expect(clamped.usage.reasoning).toBe(500);
+  expect(clamped.usage.output).toBe(0);
+});

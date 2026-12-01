@@ -27,7 +27,7 @@ import type { MeterRoute, SpendLease } from "../runner/spend.ts";
 import { DEADLINE_GRACE_MS, L1_VM_LEAD_S, l1VmMicros, type ArmRole, type ExposureConfig, type GraderConfig, type H2hRunnerConfig, type L1RunnerConfig, type LoopConfig, type ReviewUnitsRunnerConfig } from "./loop.ts";
 
 /** Failures counted apart from scores (R38, R95): a provider safety stop is its own outcome, never a model failure. */
-export type FailureClass = "safety_stop" | "timeout" | "upstream" | "cap_stop" | "arm_failure" | "contaminated";
+export type FailureClass = "safety_stop" | "timeout" | "upstream" | "cap_stop" | "allowance_stop" | "arm_failure" | "contaminated";
 
 export interface ArmSession {
   model: string;
@@ -261,7 +261,7 @@ const suiteSha = (suite: string, root: string, sealedRoot: string | undefined) =
 const armName = (a: { role: ArmRole; sha: string | null }) => (a.sha === null ? "none" : a.role);
 
 /** Classifies a review-units session's termination; completed and turn-cap sessions keep their outcome. */
-export function reviewFailure(r: Pick<TrialRecord, "termination" | "provider_stop">): FailureClass | null {
+export function reviewFailure(r: Pick<TrialRecord, "termination" | "provider_stop">, opts?: { codexAllowanceStops?: number; allowanceExhausted?: boolean }): FailureClass | null {
   const t = r.termination;
   if (r.provider_stop?.class === "filtered") return "safety_stop";
   switch (t.kind) {
@@ -271,8 +271,14 @@ export function reviewFailure(r: Pick<TrialRecord, "termination" | "provider_sto
     case "timeout":
       return "timeout";
     case "cap_stop":
-    case "allowance_stop":
       return "cap_stop";
+    case "allowance_stop":
+      return "allowance_stop";
+    case "missing":
+      if (t.code === "DR_ALLOWANCE_STOP") return "allowance_stop";
+      if (t.code === "E_ALLOWANCE" && (opts?.allowanceExhausted === true || (opts?.codexAllowanceStops ?? 0) > 0)) return "allowance_stop";
+      if (t.code === "UPSTREAM" && (opts?.codexAllowanceStops ?? 0) > 0) return "allowance_stop";
+      return "upstream";
     case "arm_failure":
       return t.failure === "refusal" ? "safety_stop" : "arm_failure";
     default:
@@ -327,29 +333,47 @@ export function reviewUnitsRunner(c: LoopConfig & { runner: ReviewUnitsRunnerCon
   const exec = o.exec ?? execLogged;
   const codexFile = (req: ArmRequest, host: string) => join(req.dir, "codex-arms-" + host + ".json");
   const groups = (models: LoopConfig["models"]) => [...new Set(models.map((m) => m.host))].map((host) => ({ host, models: models.filter((m) => m.host === host) }));
-  const argvFor = (req: ArmRequest, host: string, models: string[]) => [
-    "bun", join(o.root, "bin", "gstack-evals"), "review-units",
-    "--host", host,
-    ...(host === "codex" && r.codex_arms ? ["--codex-arms", codexFile(req, host)] : []),
-    "--suite", r.suite,
-    "--units", ...req.tasks,
-    "--arms", ...req.arms.map((a) => (a.sha === null ? "none" : armName(a) + "=" + armRef(c, a.sha))),
-    "--models", ...models,
-    "--source", ...r.sources,
-    ...(r.tests?.length ? ["--test", ...r.tests] : []),
-    ...(host === "claude" && r.voice !== true ? ["--no-voice"] : []),
-    "--allow-coverage-gaps",
-    "--no-retain-trees",
-    "--queue-reservations",
-    ...(r.sealed_root ? ["--sealed-root", r.sealed_root] : []),
-    "--passes", String(req.trials),
-    "--timeout", String(r.timeout_s),
-    "--allowance", String(req.allowance_usd),
-    "--lease", req.lease.lease_id,
-    "--ledger", req.ledger,
-    "--record", req.record,
-    "--out", join(req.dir, "review-units-" + host),
-  ];
+  const argvFor = (req: ArmRequest, host: string, models: string[]) => {
+    const allowMicros = Math.round(req.allowance_usd * 1_000_000);
+    const expectedSessionMicros = Math.round(c.smoke_session_usd * 1_000_000);
+    const width = Math.max(1, req.arms.length);
+    const totalSessions = width * models.length * req.tasks.length * req.trials;
+    let maxParallel = 4;
+    if (allowMicros > 0 && req.lease.reserved_micros < totalSessions * allowMicros) {
+      const minRound = width * allowMicros;
+      const priorExpected = Math.round(Math.max(0, totalSessions - width) * expectedSessionMicros * 1.35);
+      const headroomBudget = Math.max(0, req.lease.reserved_micros - priorExpected);
+      const maxUnitsPerRound = Math.max(1, Math.min(Math.floor(headroomBudget / minRound), Math.floor(req.lease.reserved_micros / minRound)));
+      maxParallel = Math.min(4, maxUnitsPerRound * width);
+    } else if (allowMicros > 0) {
+      maxParallel = Math.min(4, Math.max(1, Math.floor(req.lease.reserved_micros / allowMicros)));
+    }
+    return [
+      "bun", join(o.root, "bin", "gstack-evals"), "review-units",
+      "--host", host,
+      ...(host === "codex" && r.codex_arms ? ["--codex-arms", codexFile(req, host)] : []),
+      "--suite", r.suite,
+      "--units", ...req.tasks,
+      "--arms", ...req.arms.map((a) => (a.sha === null ? "none" : armName(a) + "=" + armRef(c, a.sha))),
+      "--models", ...models,
+      "--source", ...r.sources,
+      ...(r.tests?.length ? ["--test", ...r.tests] : []),
+      ...(host === "claude" && r.voice !== true ? ["--no-voice"] : []),
+      ...(host === "claude" ? ["--cap-stops"] : []),
+      "--allow-coverage-gaps",
+      "--no-retain-trees",
+      "--queue-reservations",
+      ...(maxParallel < 4 ? ["--parallel", String(Math.max(1, maxParallel))] : []),
+      ...(r.sealed_root ? ["--sealed-root", r.sealed_root] : []),
+      "--passes", String(req.trials),
+      "--timeout", String(r.timeout_s),
+      "--allowance", String(req.allowance_usd),
+      "--lease", req.lease.lease_id,
+      "--ledger", req.ledger,
+      "--record", req.record,
+      "--out", join(req.dir, "review-units-" + host),
+    ];
+  };
   return {
     kind: "review-units",
     pins: (m) => ({ fixture_tree: { suite: r.suite, suite_sha256: suiteSha(r.suite, o.root, r.sealed_root), units: r.units, ...(r.tests?.length ? { tests: [...r.tests] } : {}) }, verifier: r.evals_sha, image_digest: null, recipe: r.evals_sha, host_version: m.host === "codex" ? { host: m.host, codex_arms_sha256: r.codex_arms ? fileSha(resolve(o.root, r.codex_arms)) : null } : r.voice === true ? { host: m.host, voice: true } : m.host, adapter_sha256: r.evals_sha, isolation: "docker", timeout_s: r.timeout_s, env_values: null, policy: null }),
@@ -396,7 +420,7 @@ export function reviewUnitsRunner(c: LoopConfig & { runner: ReviewUnitsRunnerCon
         const taskDir = new Map(existsSync(unitsFile) ? (JSON.parse(readFileSync(unitsFile, "utf8")) as { units: { id: string; task: string }[] }).units.map((u) => [u.id, u.task]) : []);
         for (const e of journal) {
           const role = e.cell.arm as ArmRole;
-          const failure = reviewFailure(e.record);
+          const failure = reviewFailure(e.record, { codexAllowanceStops: e.codex?.allowance_stops });
           const task = taskDir.get(e.cell.unit);
           const transcript = task === undefined ? null : join(sessionDir(out, e.cell.model, e.cell.arm, task, e.cell.pass), "host", "transcript.ndjson");
           const kept = transcript !== null && existsSync(transcript) ? transcript : null;

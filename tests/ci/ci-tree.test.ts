@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { CHECK, mergeShards, treeRecord } from "../../scripts/ci-tree.ts";
+import { allTrackedTests, CHECK, frozenTestPrefixes, mergeShards, readFrozenLanes, selectTests, treeRecord } from "../../scripts/ci-tree.ts";
 
 // CI carry (GST-1182): scripts/ci-tree.ts writes ci.yml's tree.json, and .gstack/pregate.json's run_profiles and
 // ship_lanes_from must name exactly what ci.yml runs and records. gstack's /ship and pregate carry a lane only when every
@@ -294,7 +294,7 @@ describe("ci.yml and .gstack/pregate.json agree on CI carry", () => {
     const GATE = "steps.scope.outputs.docs_only != 'true'";
     const jobsGated: [string, Step[], number[]][] = [
       ["checks", steps, [runs.findIndex((r) => r.startsWith("bun run typecheck\n")), download, merge, timingsUpload, record, upload]],
-      ["tests", shardSteps, [shardRuns.findIndex((r) => r.startsWith("bun test ")), shardRuns.indexOf("bun scripts/ci-tree.ts verify-checkout"), shardSteps.findIndex((s) => s.uses?.startsWith("actions/upload-artifact@"))]],
+      ["tests", shardSteps, [shardRuns.findIndex((r) => r.startsWith("bun scripts/ci-tree.ts test --core --tracked ")), shardRuns.indexOf("bun scripts/ci-tree.ts verify-checkout"), shardSteps.findIndex((s) => s.uses?.startsWith("actions/upload-artifact@"))]],
     ];
     for (const [job, list, gated] of jobsGated) {
       const scope = list.findIndex((s) => s.id === "scope");
@@ -319,11 +319,11 @@ describe("ci.yml and .gstack/pregate.json agree on CI carry", () => {
   });
 
   test("each shard runs its slice of bun test, balanced by the committed timings, and the checks job joins every shard's JUnit report before the record reads it", () => {
-    const tests = shardRuns.findIndex((r) => r.startsWith("bun test "));
+    const tests = shardRuns.findIndex((r) => r.startsWith("bun scripts/ci-tree.ts test --core --tracked "));
     expect(shards).toEqual(Array.from({ length: shards.length }, (_, i) => i + 1));
     expect(shards.length).toBeGreaterThan(1);
     expect(shardJob.name).toBe("tests (${{ matrix.shard }}/" + shards.length + ")");
-    expect(shardRuns[tests]).toBe("bun test --shard=${{ matrix.shard }}/" + shards.length + ' --timings=.github/test-timings.json --reporter=junit --reporter-outfile="$RUNNER_TEMP/junit.xml"');
+    expect(shardRuns[tests]).toBe("bun scripts/ci-tree.ts test --core --tracked --shard=${{ matrix.shard }}/" + shards.length + ' --timings=.github/test-timings.json --reporter=junit --reporter-outfile="$RUNNER_TEMP/junit.xml"');
     const shardUpload = shardSteps.findIndex((s) => s.uses?.startsWith("actions/upload-artifact@"));
     expect(shardSteps[shardUpload]!.with).toMatchObject({ name: "junit-${{ matrix.shard }}", path: "${{ runner.temp }}/junit.xml", "if-no-files-found": "error" });
     const verify = shardRuns.indexOf("bun scripts/ci-tree.ts verify-checkout");
@@ -335,11 +335,83 @@ describe("ci.yml and .gstack/pregate.json agree on CI carry", () => {
     expect([download < merge, merge < record]).toEqual([true, true]);
   });
 
-  test(".github/test-timings.json is bun's timings format and names only files the bun test lane's inventory lists", () => {
+  test(".github/test-timings.json is bun's timings format and names only tracked test files (core or frozen)", () => {
     const t = JSON.parse(readFileSync(join(root, ".github", "test-timings.json"), "utf8")) as { version: number; files: Record<string, number> };
-    const listed = new Set(lines(sh(root, testInventory)));
+    const listed = new Set(allTrackedTests(root));
     expect(t.version).toBe(1);
     for (const [f, ms] of Object.entries(t.files)) expect([f, listed.has(f), Number.isSafeInteger(ms) && ms >= 0]).toEqual([f, true, true]);
+  });
+
+  test("pregate bun test inventory matches scripts/ci-tree.ts core selection, disjoint from frozen, and ci-frozen.yml covers every frozen lane and test prefix", () => {
+    const inv = lines(sh(root, testInventory));
+    const core = selectTests("core", root);
+    const frozen = selectTests("frozen", root);
+    const all = allTrackedTests(root);
+    expect(inv).toEqual(core);
+    expect(core.length).toBeGreaterThan(0);
+    expect(frozen.length).toBeGreaterThan(0);
+    expect([...core, ...frozen].sort()).toEqual(all);
+    const coreSet = new Set(core);
+    expect(frozen.filter((f) => coreSet.has(f))).toEqual([]);
+
+    const frozenWf = Bun.YAML.parse(readFileSync(join(root, ".github", "workflows", "ci-frozen.yml"), "utf8")) as {
+      on: { pull_request: { paths: string[] }; push: { branches: string[]; paths: string[] }; schedule: { cron: string }[]; workflow_dispatch?: unknown };
+      jobs: Record<string, CiJob>;
+    };
+    expect(frozenWf.on.schedule.length).toBeGreaterThan(0);
+    expect("workflow_dispatch" in frozenWf.on).toBe(true);
+    expect(frozenWf.on.push.paths).toEqual(frozenWf.on.pull_request.paths);
+    const paths = new Set(frozenWf.on.pull_request.paths);
+    for (const lane of readFrozenLanes(root)) expect([lane, paths.has("lanes/" + lane + "/**")]).toEqual([lane, true]);
+    for (const prefix of frozenTestPrefixes(root)) expect([prefix, paths.has(prefix + "**")]).toEqual([prefix, true]);
+    for (const srcFile of ["src/trial/review/er-run.ts", "src/trial/review/product-value.ts", "src/trial/review/rm-run.ts"]) {
+      expect([srcFile, paths.has(srcFile)]).toEqual([srcFile, true]);
+    }
+    expect(paths.has("scripts/frozen-lanes.txt")).toBe(true);
+    expect(paths.has("scripts/ci-tree.ts")).toBe(true);
+    expect(paths.has(".github/workflows/ci-frozen.yml")).toBe(true);
+
+    const frozenTestStep = frozenWf.jobs.tests!.steps.find((s) => (s.run ?? "").trim().startsWith("bun scripts/ci-tree.ts test --frozen --tracked "))!;
+    const frozenShards = frozenWf.jobs.tests!.strategy!.matrix!.shard!;
+    expect(frozenTestStep.run!.trim()).toBe("bun scripts/ci-tree.ts test --frozen --tracked --shard=${{ matrix.shard }}/" + frozenShards.length + ' --timings=.github/test-timings.json --reporter=junit --reporter-outfile="$RUNNER_TEMP/junit.xml"');
+    const frozenMerge = frozenWf.jobs["frozen-checks"]!.steps.find((s) => (s.run ?? "").trim().startsWith("bun scripts/ci-tree.ts merge "))!;
+    expect(frozenMerge.run!.trim()).toContain("--shards " + frozenShards.length + " --scope frozen");
+
+    const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { private?: unknown; scripts?: Record<string, string> };
+    expect(pkg.private).toBeUndefined();
+    expect(pkg.scripts?.["test:core"]).toBe("bun scripts/ci-tree.ts test --core");
+  });
+
+  test("ci-tree.ts list and merge --scope frozen work end-to-end on a scratch repo", () => {
+    const body = 'import { test } from "bun:test";\ntest("t", () => {});\n';
+    const dir = tempRepo({
+      "scripts/frozen-lanes.txt": "ask-replay\n",
+      "tests/café.test.ts": body,
+      "tests/core.test.ts": body,
+      "tests/ask-replay/frozen.test.ts": body,
+      "quick/laneb/l1.test.ts": body,
+    });
+    const runCiTree = (args: string[]) => spawnSync(process.execPath, ["--no-env-file", "--config=/dev/null", SCRIPT, ...args], { cwd: dir, encoding: "utf8" });
+    expect(lines(runCiTree(["list", "--core"]).stdout)).toEqual(["tests/café.test.ts", "tests/core.test.ts"]);
+    expect(lines(runCiTree(["list", "--frozen"]).stdout)).toEqual(["quick/laneb/l1.test.ts", "tests/ask-replay/frozen.test.ts"]);
+    expect(lines(runCiTree(["list", "--all"]).stdout)).toEqual(["quick/laneb/l1.test.ts", "tests/ask-replay/frozen.test.ts", "tests/café.test.ts", "tests/core.test.ts"]);
+    expect(runCiTree(["test", "--core", "--tracked"]).status).toBe(0);
+    // End-to-end non-ASCII inventory + shard execution + merge using pregate's exact inventory command.
+    expect(lines(sh(dir, testInventory))).toEqual(["tests/café.test.ts", "tests/core.test.ts"]);
+    mkdirSync(join(dir, "core-junit", "junit-1"), { recursive: true });
+    const coreRun = runCiTree(["test", "--core", "--tracked", "--shard=1/1", "--reporter=junit", "--reporter-outfile=" + join(dir, "core-junit", "junit-1", "junit.xml")]);
+    expect(coreRun.status).toBe(0);
+    const coreMerged = runCiTree(["merge", "--shards", "1", "--scope", "core", "--dir", "core-junit", "--out", join(dir, "out", "core-junit.xml"), "--timings-out", join(dir, "out", "core-timings.json")]);
+    expect([coreMerged.status, coreMerged.stderr, coreMerged.stdout.trim()]).toEqual([0, "", "SHARDS: 1 reports, 2 test files, each in exactly one shard, 2 cases"]);
+
+    const frozenFiles = lines(runCiTree(["list", "--frozen"]).stdout);
+    for (const i of [1, 2]) {
+      mkdirSync(join(dir, "junit", "junit-" + i), { recursive: true });
+      const r = spawnSync(process.execPath, ["--no-env-file", "--config=/dev/null", "test", "--shard=" + i + "/2", "--reporter=junit", "--reporter-outfile=" + join(dir, "junit", "junit-" + i, "junit.xml"), ...frozenFiles], { cwd: dir, encoding: "utf8" });
+      expect(r.status).toBe(0);
+    }
+    const merged = runCiTree(["merge", "--shards", "2", "--scope", "frozen", "--dir", "junit", "--out", join(dir, "out", "junit.xml"), "--timings-out", join(dir, "out", "frozen-timings.json")]);
+    expect([merged.status, merged.stderr, merged.stdout.trim()]).toEqual([0, "", "SHARDS: 2 reports, 2 test files, each in exactly one shard, 2 cases"]);
   });
 
   test("every mapped lane carries from this profile, and each check lane's inventory is the entry its step writes", () => {

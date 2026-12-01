@@ -53,7 +53,8 @@ describe("the review-units runner", () => {
     const r = reviewUnitsRunner(c as LoopConfig & { runner: { kind: "review-units" } } as never, { root: "/repo" });
     const argvs = r.plan(request("/try", c));
     expect(argvs).toHaveLength(2);
-    expect(argvs[0]).toEqual(expect.arrayContaining(["review-units", "--host", "claude", "--lease", lease.lease_id, "--passes", "2", "--allowance", "2", "candidate=garrytan/gstack@" + SHA(0xa), "best=garrytan/gstack@" + SHA(1), "none"]));
+    expect(argvs[0]).toEqual(expect.arrayContaining(["review-units", "--host", "claude", "--cap-stops", "--lease", lease.lease_id, "--passes", "2", "--allowance", "2", "candidate=garrytan/gstack@" + SHA(0xa), "best=garrytan/gstack@" + SHA(1), "none"]));
+    expect(argvs[1]).not.toContain("--cap-stops");
     expect(argvs[0]).not.toContain("--item");
     expect(argvs[0]).not.toContain("--spend-cap");
     expect(argvs[1]!.slice(argvs[1]!.indexOf("--models"), argvs[1]!.indexOf("--models") + 2)).toEqual(["--models", "gpt-6.2-sol"]);
@@ -153,13 +154,41 @@ describe("the review-units runner", () => {
     expect(at(c.runner.evals_sha, true)).toMatch(/tracked changes/);
   });
 
+  test("clamped grid lease scales --parallel down with expected-spend headroom so later rounds do not CAP_STOP", () => {
+    const c = loopConfig({ session_allowance_usd: 25, smoke_session_usd: 1, per_try_cap_usd: 100 });
+    const runner = reviewUnitsRunner(c as never, { root: "/repo" });
+    const req = {
+      dir: "/tmp/grid",
+      arms: [{ role: "candidate" as const, sha: SHA(0xa) }],
+      models: c.models,
+      tasks: Array.from({ length: 20 }, (_, i) => "u" + (i + 1)),
+      trials: 1,
+      lease: { lease_id: "l1", item: "i1", run_id: "r1", reserved_micros: 100_000_000, expires_at: "", route: { kind: "proxy" as const } },
+      allowance_usd: 25,
+      record: "/r",
+      ledger: "/l.sqlite",
+    };
+    const argv = runner.plan(req)[0]!;
+    const idx = argv.indexOf("--parallel");
+    expect(idx).toBeGreaterThan(-1);
+    // 20 sessions at $1 expected (19 prior * 1.35 = $25.65 -> $74.35 headroom / $25 = 2 parallel, leaving $50 headroom).
+    expect(Number(argv[idx + 1])).toBe(2);
+  });
+
   test("terminations map to failure classes, and a provider filter is a safety stop", () => {
     const f = (termination: object, provider_stop?: object) => reviewFailure({ termination, provider_stop } as never);
     expect(f({ kind: "completed" })).toBeNull();
     expect(f({ kind: "turn_cap" })).toBeNull();
     expect(f({ kind: "timeout" })).toBe("timeout");
     expect(f({ kind: "missing", code: "UPSTREAM" })).toBe("upstream");
-    expect(f({ kind: "allowance_stop" })).toBe("cap_stop");
+    expect(f({ kind: "missing", code: "E_ALLOWANCE" })).toBe("upstream");
+    expect(reviewFailure({ termination: { kind: "missing", code: "E_ALLOWANCE" } } as never, { allowanceExhausted: true })).toBe("allowance_stop");
+    expect(f({ kind: "missing", code: "DR_ALLOWANCE_STOP" })).toBe("allowance_stop");
+    expect(reviewFailure({ termination: { kind: "missing", code: "UPSTREAM" } } as never, { codexAllowanceStops: 1 })).toBe("allowance_stop");
+    expect(reviewFailure({ termination: { kind: "missing", code: "E_ALLOWANCE" } } as never, { codexAllowanceStops: 1 })).toBe("allowance_stop");
+    expect(reviewFailure({ termination: { kind: "missing", code: "E_INFRA_FAILURE" } } as never, { codexAllowanceStops: 1 })).toBe("upstream");
+    expect(f({ kind: "cap_stop" })).toBe("cap_stop");
+    expect(f({ kind: "allowance_stop" })).toBe("allowance_stop");
     expect(f({ kind: "arm_failure", failure: "refusal" })).toBe("safety_stop");
     expect(f({ kind: "arm_failure", failure: "harness_crash" })).toBe("arm_failure");
     expect(f({ kind: "completed" }, { class: "filtered", signal: null, refusal_part: false })).toBe("safety_stop");
@@ -713,6 +742,31 @@ describe("review-units runner preflight flags (GST-4361)", () => {
     };
     await expect(reviewUnitsRunner(c as never, { root: "/repo", exec: execBadUnitsCap }).run({ ...request(badUnitsCap, c), arms: [{ role: "candidate", sha: SHA(1) }], tasks: ["t1"], trials: 1 })).rejects.toBeInstanceOf(RunnerCapStop);
     expect(readFileSync(join(badUnitsCap, "review-units-claude.log"), "utf8")).toContain("cleanup warning:");
+  });
+
+  test("sizes --parallel to the admitted lease when default parallelism 4 would exceed the clamped lease cap", () => {
+    const c = loopConfig({ session_allowance_usd: 30, smoke_session_usd: 1, per_try_cap_usd: 100, baseline_seeding: "per-arm" });
+    const runner = reviewUnitsRunner(c as never, { root: "/repo" });
+    const reqBase = request(scratch(), c);
+    // $100 lease with $30 allowance: floor(100/30) = 3 < 4, so --parallel 3 keeps round-0 worst case ($90) inside the $100 lease.
+    const clampedArgv = runner.plan({
+      ...reqBase,
+      arms: [{ role: "candidate", sha: SHA(1) }],
+      allowance_usd: 30,
+      lease: { ...reqBase.lease, reserved_micros: 100_000_000 },
+    })[0]!;
+    const pIdx = clampedArgv.indexOf("--parallel");
+    expect(pIdx).toBeGreaterThan(-1);
+    expect(clampedArgv[pIdx + 1]).toBe("3");
+
+    // $100 lease with $12 allowance: floor(100/12) = 8 >= 4, so default parallelism 4 already fits and --parallel is omitted.
+    const roomyArgv = runner.plan({
+      ...reqBase,
+      arms: [{ role: "candidate", sha: SHA(1) }],
+      allowance_usd: 12,
+      lease: { ...reqBase.lease, reserved_micros: 100_000_000 },
+    })[0]!;
+    expect(roomyArgv).not.toContain("--parallel");
   });
 });
 
