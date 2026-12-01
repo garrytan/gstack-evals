@@ -1,0 +1,115 @@
+{
+  "schema": 1,
+  "loop_id": "h2h-bugfix-dev20",
+  "notes": "Dev-only diagnostic template for multi-language bug-fix quick looks and Stage-0 mechanical smokes on dev-20-geva540 (20 already-public GEVA-540 Stage-2 Class O units: 18 bug, 2 feature across C#, Go, Rust, Java, C, and JS; historical plain Opus baseline 8/20 = 40%, strictly under the 75% ceiling). STRICTLY DEV-ONLY: because these 20 units were selected from GEVA-540 outcomes, never publish scores from dev-20-geva540 and never use them for graduation; graduate winning candidates onto the unused o-frame.json held-out pool. Replace every FILL value before running gstack-evals compare open, including runner.run_argv (a bounded batch driver that reads WORKBENCH_REQUEST and LEDGER, installs each active arm's pinned gstack SHA into its isolated home, runs $2-capped sessions, and writes results.jsonl). baseline_seeding is set to per-arm so try 0 seeds none, best, and candidate sequentially under the $50 try cap and steady-state tries run only candidate (21 sessions at $2 allowance = $42 worst case under the $50 cap). strict_exposure is enabled so installed-pack alone never counts as exposed; nissl-lab__npoi-1781 (a bug unit) sits first in dev_slice.tasks so each try's smoke proves genuine unforced bug-hook or skill activation before spending on the 20-unit grid.",
+  "skill": {
+    "name": "investigate",
+    "repo": "garrytan/gstack",
+    "path": "investigate/SKILL.md",
+    "base_sha": "FILL: the 40-character gstack commit the loop starts from"
+  },
+  "models": [
+    {
+      "id": "claude-opus-5-5",
+      "host": "claude"
+    }
+  ],
+  "runner": {
+    "kind": "h2h",
+    "units_dir": "FILL: path to staged sm-unit.v1 directory (with units.json entry manifest) holding the 20 dev-20-geva540 units",
+    "evals_sha": "FILL: the 40-character gstack-evals commit the arms run on",
+    "timeout_s": 1800,
+    "concurrency": 6,
+    "per_session_cap_usd": 2,
+    "gstack_repo": "garrytan/gstack",
+    "execution": "docker",
+    "run_argv": [
+      "FILL: command that executes WORKBENCH_REQUEST cells with isolated per-arm homes and writes results.jsonl"
+    ],
+    "strict_exposure": true
+  },
+  "arms": [
+    "candidate",
+    "best",
+    "none"
+  ],
+  "dev_slice": {
+    "tasks": [
+      "nissl-lab__npoi-1781",
+      "riok__mapperly-2332",
+      "gui-cs__Terminal.Gui-4841",
+      "gui-cs__Terminal.Gui-4982",
+      "evcc-io__evcc-28765",
+      "gfx-rs__wgpu-9298",
+      "opendataloader-project__opendataloader-pdf-383",
+      "gleam-lang__gleam-4854",
+      "agentscope-ai__agentscope-java-2343",
+      "spectreconsole__spectre.console-2077",
+      "sqlc-dev__sqlc-4383",
+      "naudio__NAudio-1352",
+      "c-ares__c-ares-1190",
+      "slatedb__slatedb-1461",
+      "lima-vm__lima-4803",
+      "gruntwork-io__cloud-nuke-1085",
+      "playcanvas__engine-9066",
+      "github__gh-aw-23870",
+      "getgauge__gauge-2836",
+      "rust-lang__rustfmt-6840"
+    ],
+    "task_digests": [
+      "6815ea26a5765e665970e0bf9c994cc3737dcc166ecfaac9d6197c8450a4946e",
+      "ef0089f4ea93d72b439974bad8c918b4d6ef4219dd42dc286973d6d6e16b82e6",
+      "f3bf64c68810f4b7c27b885e54c83ee25c92de245bff6dba60c9a9deb4c01fd1",
+      "f64660766467eb76223f975f148fe7bd109eff346308100018e8c6c274dbfde3",
+      "098da281e23185ddbd7644b6d67aa43c984a10b72ff89c23202fd39068fdfc22",
+      "93089990cfee1bb7f409a62f33d1ea8cfc63aa5dd9b02992df92e248969c35c5",
+      "84489ef637186360c1e3ccf1e0e1a380dccb8428411c5606087a4402d0320803",
+      "6948c6bedf92436b96e47c3bc7e0a19ec5595d86c80e1a6690615b88de1d4e4d",
+      "1a0a4ace5bc18406fd805a05853331a3eca48ec7b9685218a644de021a79f164",
+      "7f3f0af13f7c4e1a5d1541a6d72fdc38533f5b2bbe72e593f050f4e5d72db4ff",
+      "fe65ac4a5a8567ec8f69cebc381b4ad2500f163f2b8bf5c3e15d7d163a19f11c",
+      "c3bc0f3b68f172cdabcb6838f621d20696c7f402de740ad89e1a3402a725e604",
+      "ee14f068ca371f19f5d9ec5b75de0feb8fbb1f40ad2e981d1c82f2a3e197c151",
+      "e50bd3a7e84be7d2c6d1b8322dec48b1d77abbe4f97725bfe3bb3aea5f1c8b01",
+      "aaaf19cb831d2be93671621c621fc471eaffc5ba2866f2c3b489d20a3acdaf98",
+      "c544b53c3b46c006f5e35f88f2c11f3e68643bb8599a9fb471db340a5356a7d6",
+      "bd17609b780e78570c4483f0c9af456b2d39e0c80b311c50e07780c177a30043",
+      "6d9ad92bcc2179dc73a56e1fac9d5ef86af9c7e450ba108786b28f438430decb",
+      "6e0124af67bed5a43e3e44bb249b2f3c4f823cd4f077eed44d21acd0332d1e09",
+      "ba7346b7e1ff261f8c8aaabee572afa9f16afb7f56f9329dac5f60831257fa2b"
+    ]
+  },
+  "heldout_slice": {
+    "tasks": 0,
+    "task_digests": [
+      "FILL: one sha256 per unused o-frame.json held-out unit; compare never opens them"
+    ]
+  },
+  "grader": {
+    "kind": "native",
+    "id": "h2h-clean-fix"
+  },
+  "exposure": {
+    "kind": "harness",
+    "min_rate": 0.5
+  },
+  "trials_per_task": 1,
+  "per_try_cap_usd": 50,
+  "session_allowance_usd": 2,
+  "smoke_session_usd": 0.55,
+  "try_hours": 4,
+  "baseline_seeding": "per-arm",
+  "ledger": {
+    "item": "loop-h2h-bugfix-dev20"
+  },
+  "decision": {
+    "min_effect": 0.25,
+    "sd_conservative": 0.35,
+    "keep": "per-model"
+  },
+  "approval": {
+    "words": "FILL: the owner's exact words approving the loop",
+    "by": "FILL: who said them",
+    "source": "FILL: the message or gate they came from"
+  }
+}

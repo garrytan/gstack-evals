@@ -27,7 +27,7 @@ import { usd } from "../runner/ledger/money.ts";
 import { LedgerError, type Quote } from "../runner/ledger/record.ts";
 import { createSpend, type SpendLease } from "../runner/spend.ts";
 import { archiveRun } from "./archive.ts";
-import { armKey, exposed, grade, graderKey, graderPinProblem, l1Runner, smokeCellProblems, readCachedArm, reviewUnitsRunner, RunnerCapStop, UnsettledRun, writeCachedArm, type ArmRunner, type ArmSession, type Exec } from "./arms.ts";
+import { armKey, exposed, grade, graderKey, graderPinProblem, h2hRunner, l1Runner, smokeCellProblems, readCachedArm, reviewUnitsRunner, RunnerCapStop, UnsettledRun, writeCachedArm, type ArmRunner, type ArmSession, type Exec } from "./arms.ts";
 import { appendLog, lockLoop, LockError, LogError, readLog, type LogRow } from "./log.ts";
 import { checkLoop, MAX_TRIES, type ArmRole, type Frozen, type LoopConfig } from "./loop.ts";
 import { parsePlan } from "./plan.ts";
@@ -215,7 +215,14 @@ async function runTryLocked(dir: string, a: TryArgs, deps: LoopDeps): Promise<nu
   if (capRow >= 0 && !a.override && !s.rows.slice(capRow + 1).some((r) => r.kind === "override")) return fail(deps, "E_LOOP_CAPPED", "loop " + c.loop_id + "'s try " + String(s.rows[capRow]!.try) + " stopped at a cap (row " + s.rows[capRow]!.seq + "), and a cap stop is never retried to change a verdict. Another try needs an override with the owner's words (--override, --by, --source), or a new loop on a new item");
   if (s.next.n > MAX_TRIES && !overrides.length && !a.override) return fail(deps, "E_TRY_LIMIT", "loop " + c.loop_id + " has had " + MAX_TRIES + " tries; R132 hands the evidence to the Captain and Garry. A " + (s.next.n === MAX_TRIES + 1 ? "21st" : s.next.n + "th") + " try needs an override with the owner's words (--override, --by, --source)");
 
-  const runner = deps.runner ? deps.runner(c) : c.runner.kind === "review-units" ? reviewUnitsRunner(c as LoopConfig & { runner: typeof c.runner & { kind: "review-units" } }, { root: deps.root, ...(deps.exec ? { exec: deps.exec } : {}), ...(deps.env ? { env: deps.env } : {}) }) : l1Runner(c as LoopConfig & { runner: typeof c.runner & { kind: "l1" } }, { root: deps.root, ...(deps.exec ? { exec: deps.exec } : {}), ...(deps.env ? { env: deps.env } : {}) });
+  const runnerOpts = { root: deps.root, ...(deps.exec ? { exec: deps.exec } : {}), ...(deps.env ? { env: deps.env } : {}) };
+  const runner = deps.runner
+    ? deps.runner(c)
+    : c.runner.kind === "review-units"
+      ? reviewUnitsRunner(c as LoopConfig & { runner: typeof c.runner & { kind: "review-units" } }, runnerOpts)
+      : c.runner.kind === "l1"
+        ? l1Runner(c as LoopConfig & { runner: typeof c.runner & { kind: "l1" } }, runnerOpts)
+        : h2hRunner(c as LoopConfig & { runner: typeof c.runner & { kind: "h2h" } }, runnerOpts);
   const pinProblem = runner.preflight?.() || graderPinProblem(c.grader, deps.root);
   if (pinProblem) return fail(deps, "E_TRY_PIN", pinProblem);
   const portProblem = runner.busy?.();
@@ -390,7 +397,20 @@ async function runTryLocked(dir: string, a: TryArgs, deps: LoopDeps): Promise<nu
       const ruled: Outcome | "noise_floor" = s.next.aa ? "noise_floor" : outcomeOf(plan.rule, comparison, s.noise![label] ?? 0, exposure.candidate, c.exposure!.min_rate);
       const noneMissing = roles.includes("none") && (label === "joint" ? c.models.map((m) => m.id) : [label]).some((m) => armMean(sessions.filter((x) => x.model === m), "none") === null || sessions.some((x) => x.model === m && x.arm === "none" && x.value === null));
       const outcome = ruled === "keep" && noneMissing ? "inconclusive" : ruled;
-      return { comparison, exposure, outcome, none_mean, failures: Object.fromEntries(roles.map((r) => [r, failureCounts(sessions, r)])) };
+      const outcomeClasses = (arm: ArmRole) => {
+        const out: Partial<Record<NonNullable<ArmSession["outcome_class"]>, number>> = {};
+        for (const x of sessions) if (x.arm === arm && x.outcome_class) out[x.outcome_class] = (out[x.outcome_class] ?? 0) + 1;
+        return out;
+      };
+      const hasOutcomeClasses = sessions.some((x) => x.outcome_class !== undefined);
+      return {
+        comparison,
+        exposure,
+        outcome,
+        none_mean,
+        failures: Object.fromEntries(roles.map((r) => [r, failureCounts(sessions, r)])),
+        ...(hasOutcomeClasses ? { outcome_classes: Object.fromEntries(roles.map((r) => [r, outcomeClasses(r)])) } : {}),
+      };
     };
     const models = c.models.map((m) => ({ model: m.id, trials: c.trials_per_task, best_reused: cached.has("best|" + m.id), none_reused: cached.has("none|" + m.id), ...summarize(all.filter((x) => x.model === m.id), m.id) }));
     const joint = c.decision.keep === "joint" ? summarize(all, "joint") : null;

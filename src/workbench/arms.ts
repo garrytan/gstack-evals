@@ -11,16 +11,20 @@
 // cached sessions without rerunning them.
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { canonical, judgeKey, sessionKey, SESSION_KEY_PARTS, type SessionKey, type SessionKeyInput } from "../trial/cache.ts";
 import { removeTree } from "../trial/cleanup.ts";
 import { capStopFile, sessionDir, type ReviewEntry } from "../trial/review/run.ts";
 import { loadSuite, resolveUnit, SUITES_DIR } from "../../lanes/review-noloss/suite.ts";
+import { readUnit, type SmUnit } from "../../lanes/outcome-skills/statemachines/unit.ts";
+import { exposure, readEvents, readStrictExposure, SESSION_HOME } from "../../lanes/outcome-skills/h2h/sessions/exposure.ts";
+import type { Entry, Exposure, H2hArm, H2hScore, H2hSession, H2hUnit, Outcome as H2hOutcome, SessionEnd } from "../../lanes/outcome-skills/h2h/types.ts";
 import { CAP_STOP_EXIT } from "../runner/spend.ts";
 import type { L1SessionRow, TrialRecord } from "../types.ts";
 import type { MeterRoute, SpendLease } from "../runner/spend.ts";
-import { DEADLINE_GRACE_MS, L1_VM_LEAD_S, l1VmMicros, type ArmRole, type ExposureConfig, type GraderConfig, type L1RunnerConfig, type LoopConfig, type ReviewUnitsRunnerConfig } from "./loop.ts";
+import { DEADLINE_GRACE_MS, L1_VM_LEAD_S, l1VmMicros, type ArmRole, type ExposureConfig, type GraderConfig, type H2hRunnerConfig, type L1RunnerConfig, type LoopConfig, type ReviewUnitsRunnerConfig } from "./loop.ts";
 
 /** Failures counted apart from scores (R38, R95): a provider safety stop is its own outcome, never a model failure. */
 export type FailureClass = "safety_stop" | "timeout" | "upstream" | "cap_stop" | "arm_failure" | "contaminated";
@@ -42,6 +46,12 @@ export interface ArmSession {
   refused?: number;
   /** A review unit's coverage gap, when its pass's output was malformed or incomplete: the kind alone, since the parser's reason can quote model output. */
   gap?: string;
+  /** Exact session spend in USD when reported by the harness. */
+  cost_usd?: number;
+  /** Structured scoring outcome class (e.g. h2h's clean_fix | fix_broke | no_fix | no_fix_broke), preserved alongside binary value. */
+  outcome_class?: H2hOutcome;
+  /** Exposure markers matched for this session (diagnostic metadata). */
+  exposure_markers?: string[];
   /** Raw outputs to archive. */
   files: string[];
 }
@@ -526,6 +536,967 @@ export function l1Runner(c: LoopConfig & { runner: L1RunnerConfig }, o: { root: 
         counts.set(k, (counts.get(k) ?? 0) + 1);
         const failure: FailureClass | null = row.outcome === "graded" ? null : row.outcome === "cap_stop" ? "cap_stop" : row.outcome === "contaminated" ? "contaminated" : "upstream";
         return { model: row.model, arm: roleOf.get(row.arm) ?? ("unknown:" + row.arm as ArmRole), task: row.task, trial: counts.get(k)!, value: failure === null ? (row.pass ? 1 : 0) : null, failure, opened: row.load_investigate, procedure: row.complete, transcript: null, files: [join(req.dir, "sessions.jsonl"), ledger] };
+      });
+    },
+  };
+}
+
+const SAFE_UNIT_ID = /^[A-Za-z0-9_.-]+$/;
+const H2H_RUNNER_FILES = ["lanes/outcome-skills/h2h/sessions/run.ts", "lanes/outcome-skills/h2h/sessions/exposure.ts", "lanes/outcome-skills/h2h/sessions/markers.json", "lanes/outcome-skills/h2h/sessions/session.ts"];
+const H2H_SCORER_FILES = ["lanes/outcome-skills/h2h/score/score.ts", "lanes/outcome-skills/h2h/score/rules.ts", "lanes/outcome-skills/h2h/score/tree.ts"];
+const H2H_INSTALL_FILES = ["lanes/outcome-skills/h2h/arms/install.ts", "lanes/outcome-skills/h2h/arms/recipes.ts"];
+
+interface H2hUnitSet {
+  baseDir: string;
+  manifestPath: string | null;
+  manifestSha: string | null;
+  manifestUnits: Map<string, Partial<H2hUnit>> | null;
+}
+
+function resolveSafeUnitDir(baseDir: string, id: string): string | null {
+  if (!SAFE_UNIT_ID.test(id) || id === "." || id === "..") return null;
+  const base = resolve(baseDir);
+  const dir = resolve(base, id);
+  return dir.startsWith(base + sep) ? dir : null;
+}
+
+function loadH2hUnitSet(unitsDir: string, root: string): { ok: true; set: H2hUnitSet } | { ok: false; error: string } {
+  if (!unitsDir || unitsDir.split(/[\\/]/).includes("..")) return { ok: false, error: "units_dir " + JSON.stringify(unitsDir) + " is missing or contains a .. traversal segment" };
+  const target = resolve(root, unitsDir);
+  if (!existsSync(target)) return { ok: false, error: "units_dir " + target + " does not exist" };
+  const st = statSync(target);
+  const parseManifest = (file: string): { ok: true; units: Map<string, Partial<H2hUnit>>; unitDirs?: string; sha256: string } | { ok: false; error: string } => {
+    try {
+      const raw = readFileSync(file);
+      const parsed = JSON.parse(raw.toString("utf8")) as Partial<H2hUnit>[] | { units?: Partial<H2hUnit>[]; unit_dirs?: unknown };
+      const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.units) ? parsed.units : null;
+      if (!list || list.some((u) => typeof u?.id !== "string" || !u.id)) return { ok: false, error: "unit manifest " + file + " must be a JSON array or { units: [...] } with string unit ids" };
+      const unitDirs = !Array.isArray(parsed) && typeof parsed?.unit_dirs === "string" ? parsed.unit_dirs : undefined;
+      return { ok: true, units: new Map(list.map((u) => [u.id!, u])), ...(unitDirs !== undefined ? { unitDirs } : {}), sha256: sha(raw) };
+    } catch (e) {
+      return { ok: false, error: "unit manifest " + file + " is not readable JSON: " + (e as Error).message };
+    }
+  };
+  if (st.isFile()) {
+    const m = parseManifest(target);
+    if (!m.ok) return m;
+    const parent = dirname(target);
+    let baseDir = parent;
+    if (m.unitDirs !== undefined) {
+      if (isAbsolute(m.unitDirs) || m.unitDirs.split(/[\\/]/).includes("..")) return { ok: false, error: "unit manifest " + target + " sets unit_dirs outside its directory: " + JSON.stringify(m.unitDirs) };
+      const candidate = resolve(parent, m.unitDirs);
+      if (candidate !== parent && !candidate.startsWith(parent + sep)) return { ok: false, error: "unit manifest " + target + " sets unit_dirs outside its directory: " + JSON.stringify(m.unitDirs) };
+      if (!existsSync(candidate) || !statSync(candidate).isDirectory()) return { ok: false, error: "unit manifest " + target + " names missing unit_dirs " + candidate };
+      baseDir = candidate;
+    }
+    return { ok: true, set: { baseDir, manifestPath: target, manifestSha: m.sha256, manifestUnits: m.units } };
+  }
+  if (!st.isDirectory()) return { ok: false, error: "units_dir " + target + " is neither a directory nor a manifest JSON file" };
+  const manifest = join(target, "units.json");
+  if (existsSync(manifest) && statSync(manifest).isFile()) {
+    const m = parseManifest(manifest);
+    if (!m.ok) return m;
+    return { ok: true, set: { baseDir: target, manifestPath: manifest, manifestSha: m.sha256, manifestUnits: m.units } };
+  }
+  return { ok: true, set: { baseDir: target, manifestPath: null, manifestSha: null, manifestUnits: null } };
+}
+
+function resolveArmHomesPath(armHomes: string, root: string): string {
+  const home = resolve(homedir());
+  const expanded = armHomes === "~" ? home : armHomes.startsWith("~/") ? join(home, armHomes.slice(2)) : armHomes;
+  return resolve(root, expanded);
+}
+
+function resolveRealTarget(target: string, depth = 0): string {
+  const abs = resolve(target);
+  if (depth > 16) return abs;
+  const tail: string[] = [];
+  let cur = abs;
+  while (!existsSync(cur)) {
+    try {
+      const st = lstatSync(cur);
+      if (st.isSymbolicLink()) {
+        const linked = resolve(dirname(cur), readlinkSync(cur));
+        return resolveRealTarget(tail.length ? join(linked, ...tail) : linked, depth + 1);
+      }
+    } catch {}
+    const parent = dirname(cur);
+    if (parent === cur) return abs;
+    tail.unshift(basename(cur));
+    cur = parent;
+  }
+  return tail.length ? join(realpathSync(cur), ...tail) : realpathSync(cur);
+}
+
+function hostClaudeProblem(armHomes: string | undefined, root: string): string | null {
+  if (!armHomes) return null;
+  const homeLex = resolve(homedir());
+  const homeReal = resolveRealTarget(homeLex);
+  const claudeLex = join(homeLex, ".claude");
+  const claudeReal = resolveRealTarget(claudeLex);
+  const claudeUnderReal = join(homeReal, ".claude");
+  const touchesHostClaude = (p: string) =>
+    p === homeLex || p === homeReal ||
+    p === claudeLex || p.startsWith(claudeLex + sep) ||
+    p === claudeReal || p.startsWith(claudeReal + sep) ||
+    p === claudeUnderReal || p.startsWith(claudeUnderReal + sep);
+  const resolvedLex = resolveArmHomesPath(armHomes, root);
+  const resolvedReal = resolveRealTarget(resolvedLex);
+  if (touchesHostClaude(resolvedLex) || touchesHostClaude(resolvedReal)) {
+    return "runner.arm_homes (" + resolvedReal + ") must be an isolated directory and must never touch host ~/.claude";
+  }
+  if (existsSync(resolvedReal) && statSync(resolvedReal).isDirectory()) {
+    for (const ent of readdirSync(resolvedReal, { withFileTypes: true })) {
+      const childReal = resolveRealTarget(join(resolvedReal, ent.name));
+      if (touchesHostClaude(childReal)) {
+        return "runner.arm_homes child " + ent.name + " (" + childReal + ") resolves inside host ~/.claude";
+      }
+    }
+  }
+  return null;
+}
+
+const H2H_SESSION_ENDS = new Set<SessionEnd>(["completed", "limit_wall", "limit_turns", "limit_allowance", "upstream", "infra", "safety_stop", "cap_stop"]);
+const H2H_OUTCOMES = new Set<H2hOutcome>(["clean_fix", "fix_broke", "no_fix", "no_fix_broke"]);
+
+/** Classifies an h2h session's termination and score gap into the workbench's failure classes.
+ *  limit_allowance stops a single session at its per-session dollar allowance and is scored normally by h2h score;
+ *  only ledger cap_stop (or score gap CAP_STOP) maps to cap_stop. */
+export function h2hFailure(s: Pick<H2hSession, "end" | "gap">, score?: Pick<H2hScore, "outcome" | "gap"> | null): FailureClass | null {
+  if (s.end === "cap_stop" || score?.gap === "CAP_STOP") return "cap_stop";
+  if (s.end === "limit_wall") return "timeout";
+  if (s.end === "safety_stop") return "safety_stop";
+  if (s.end === "upstream" || s.end === "infra" || s.gap != null) return "upstream";
+  if (score && score.outcome === null && score.gap != null) return "upstream";
+  return null;
+}
+
+export interface H2hCellInput {
+  index: number;
+  cell_id: string;
+  model: LoopConfig["models"][number];
+  arm: { role: ArmRole; sha: string | null; h2h_arm: H2hArm; ref: string | null; home: string };
+  task: string;
+  trial: number;
+  entry: Entry;
+  unit_dir: string;
+  unit: SmUnit;
+  out_dir: string;
+  allowance_usd: number;
+  timeout_s: number;
+  strict_exposure: boolean;
+  ledger: string;
+  lease: SpendLease;
+  deadline_ms?: number;
+}
+
+export interface H2hCellOutput {
+  session: H2hSession;
+  score: H2hScore | null;
+  /** Optional explicit transcript path(s) inside req.dir; when omitted, sdk-messages.jsonl, claude-session.jsonl, and session.transcript under out_dir are checked. */
+  transcript?: string | string[] | null;
+  files?: string[];
+}
+
+export type H2hRunCell = (cell: H2hCellInput) => Promise<H2hCellOutput>;
+
+const h2hCellKey = (model: string, role: string, task: string, trial: number) => model + "\u0000" + role + "\u0000" + task + "\u0000" + trial;
+
+const h2hCellSlug = (model: string, role: ArmRole, task: string, trial: number) =>
+  [model, role, task, "t" + trial].map((p) => p.replace(/[^A-Za-z0-9_.-]+/g, "_")).join("__") +
+  "-" + sha(h2hCellKey(model, role, task, trial)).slice(0, 8);
+
+function resolveConfinedFile(rawPath: string, rootAbs: string, rootReal: string, baseDir: string, label: string, required: boolean): string | null {
+  if (typeof rawPath !== "string" || !rawPath.trim()) {
+    if (required) throw new Error("h2h " + label + " path must be a non-empty string");
+    return null;
+  }
+  const inRoot = (p: string) => p === rootAbs || p.startsWith(rootAbs + sep) || p === rootReal || p.startsWith(rootReal + sep);
+  const candidate = isAbsolute(rawPath) ? resolve(rawPath) : resolve(baseDir, rawPath);
+  if (!inRoot(candidate)) {
+    throw new Error("h2h " + label + " path " + JSON.stringify(rawPath) + " escapes run directory " + rootReal);
+  }
+  if (!existsSync(candidate)) {
+    if (required) throw new Error("h2h " + label + " file does not exist: " + candidate);
+    return null;
+  }
+  const real = realpathSync(candidate);
+  if (real !== rootReal && !real.startsWith(rootReal + sep)) {
+    throw new Error("h2h " + label + " path " + JSON.stringify(rawPath) + " resolves outside run directory " + rootReal);
+  }
+  if (!statSync(real).isFile()) {
+    if (required) throw new Error("h2h " + label + " path is not a regular file: " + rawPath);
+    return null;
+  }
+  return real;
+}
+
+function resolveH2hExposure(o: {
+  role: ArmRole;
+  h2hArm: H2hArm;
+  host: "claude" | "codex";
+  entry: Entry;
+  strict: boolean;
+  transcriptFiles: string[];
+  fallback: Exposure | null;
+  skillName: string;
+}): { opened: boolean; procedure: boolean; markers: string[] } {
+  if (o.role === "none") return { opened: false, procedure: false, markers: [] };
+  const skill = {
+    name: o.skillName,
+    roots: [join(SESSION_HOME, ".claude", "skills", o.skillName), join(SESSION_HOME, ".codex", "skills", o.skillName)],
+    home: SESSION_HOME,
+    namespaces: ["gstack"],
+  };
+  if (o.transcriptFiles.length) {
+    const e = o.strict
+      ? readStrictExposure(o.h2hArm, o.entry, o.transcriptFiles, { skill, host: o.host })
+      : exposure(o.h2hArm, o.entry, readEvents(o.transcriptFiles));
+    return { opened: e.loaded, procedure: e.procedure, markers: e.markers };
+  }
+  if (o.strict) return { opened: false, procedure: false, markers: [] };
+  if (!o.fallback) return { opened: false, procedure: false, markers: [] };
+  return { opened: o.fallback.loaded, procedure: o.fallback.procedure, markers: o.fallback.markers };
+}
+
+function h2hTranscriptFiles(reqRootAbs: string, reqRootReal: string, runDir: string, outDir: string, session: H2hSession, explicit?: string | string[] | null): string[] {
+  const found: string[] = [];
+  if (typeof explicit === "string") {
+    const p = resolveConfinedFile(explicit, reqRootAbs, reqRootReal, outDir, "transcript", true);
+    if (p) found.push(p);
+  } else if (Array.isArray(explicit)) {
+    for (const item of explicit) {
+      const p = resolveConfinedFile(item, reqRootAbs, reqRootReal, outDir, "transcript", true);
+      if (p) found.push(p);
+    }
+  }
+  for (const dir of [runDir, outDir]) {
+    for (const name of ["sdk-messages.jsonl", "claude-session.jsonl"]) {
+      const p = resolveConfinedFile(join(dir, name), reqRootAbs, reqRootReal, dir, "transcript", false);
+      if (p) found.push(p);
+    }
+    if (typeof session.transcript === "string" && session.transcript.trim()) {
+      const p = resolveConfinedFile(session.transcript, reqRootAbs, reqRootReal, dir, "session.transcript", false);
+      if (p) found.push(p);
+    }
+  }
+  return [...new Set(found)];
+}
+
+const ACTIVE_HOME_SKILL_MD = /^\.(?:claude|codex|agents)\/skills\/[^/]+\/SKILL\.md$/;
+
+function hashDirectoryTree(rootDir: string): { files: string[]; sha256: string } {
+  const h = createHash("sha256");
+  const files: string[] = [];
+  const walk = (dir: string, relBase: string) => {
+    for (const ent of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const full = join(dir, ent.name);
+      const rel = relBase ? relBase + "/" + ent.name : ent.name;
+      const st = lstatSync(full);
+      if (st.isDirectory()) walk(full, rel);
+      else if (st.isFile()) {
+        files.push(rel);
+        h.update("F\0" + rel + "\0").update(readFileSync(full)).update("\0");
+      } else if (st.isSymbolicLink()) {
+        files.push(rel);
+        h.update("L\0" + rel + "\0" + readlinkSync(full) + "\0");
+      }
+    }
+  };
+  walk(rootDir, "");
+  return { files, sha256: h.digest("hex") };
+}
+
+function verifyActiveArmHome(homeDir: string, skillName: string): { ok: true; sha256: string } | { ok: false; error: string } {
+  if (!existsSync(homeDir) || !statSync(homeDir).isDirectory()) {
+    return { ok: false, error: "active arm home " + homeDir + " does not exist or is not a directory" };
+  }
+  const { files, sha256 } = hashDirectoryTree(homeDir);
+  const hasSkill = files.some((f) => f === ".claude/skills/" + skillName + "/SKILL.md" || f === ".codex/skills/" + skillName + "/SKILL.md" || ACTIVE_HOME_SKILL_MD.test(f));
+  if (!files.length || !hasSkill) {
+    return { ok: false, error: "active arm home " + homeDir + " has no installed SKILL.md under .claude/skills/, .codex/skills/, or .agents/skills/ (refusing to run an empty or settings-only home under a pinned arm SHA)" };
+  }
+  return { ok: true, sha256 };
+}
+
+function validCostMicros(session: H2hSession, label: string): number {
+  if (typeof session.cost_usd !== "number" || !Number.isFinite(session.cost_usd) || session.cost_usd < 0) {
+    throw new Error("h2h session " + label + " reported invalid cost_usd " + String(session.cost_usd));
+  }
+  return Math.round(session.cost_usd * 1_000_000);
+}
+
+function validateH2hCellOutput(cell: { cellId: string; task: string; model: LoopConfig["models"][number]; arm: { role: ArmRole } }, out: H2hCellOutput): void {
+  const s = out.session;
+  const expectedArm: H2hArm = cell.arm.role === "none" ? "none" : "gstack";
+  if (!s || typeof s !== "object" || Array.isArray(s)) {
+    throw new Error("h2h cell " + cell.cellId + " missing valid session object");
+  }
+  if (s.unit !== cell.task) {
+    throw new Error("h2h cell " + cell.cellId + " session.unit " + JSON.stringify(s.unit) + " does not match planned task " + JSON.stringify(cell.task));
+  }
+  if (s.arm !== expectedArm) {
+    throw new Error("h2h cell " + cell.cellId + " session.arm " + JSON.stringify(s.arm) + " does not match planned arm " + JSON.stringify(expectedArm));
+  }
+  if (s.model !== cell.model.id) {
+    throw new Error("h2h cell " + cell.cellId + " session.model " + JSON.stringify(s.model) + " does not match planned model " + JSON.stringify(cell.model.id));
+  }
+  if (typeof s.end !== "string" || !H2H_SESSION_ENDS.has(s.end)) {
+    throw new Error("h2h cell " + cell.cellId + " has invalid session.end " + JSON.stringify(s.end));
+  }
+  if (s.gap !== null && typeof s.gap !== "string") {
+    throw new Error("h2h cell " + cell.cellId + " has invalid session.gap " + JSON.stringify(s.gap));
+  }
+  validCostMicros(s, cell.cellId);
+  if (out.score !== null && out.score !== undefined) {
+    const sc = out.score;
+    if (typeof sc !== "object" || Array.isArray(sc)) {
+      throw new Error("h2h cell " + cell.cellId + " has invalid score object");
+    }
+    if (sc.unit !== cell.task) {
+      throw new Error("h2h cell " + cell.cellId + " score.unit " + JSON.stringify(sc.unit) + " does not match planned task " + JSON.stringify(cell.task));
+    }
+    if (sc.arm !== expectedArm) {
+      throw new Error("h2h cell " + cell.cellId + " score.arm " + JSON.stringify(sc.arm) + " does not match planned arm " + JSON.stringify(expectedArm));
+    }
+    if (sc.outcome !== null && (typeof sc.outcome !== "string" || !H2H_OUTCOMES.has(sc.outcome))) {
+      throw new Error("h2h cell " + cell.cellId + " has invalid score.outcome " + JSON.stringify(sc.outcome));
+    }
+    if (sc.gap !== null && typeof sc.gap !== "string") {
+      throw new Error("h2h cell " + cell.cellId + " has invalid score.gap " + JSON.stringify(sc.gap));
+    }
+  }
+}
+
+interface H2hLedgerRow {
+  kind?: string;
+  id?: string;
+  usd_micros?: number;
+}
+
+function readL1Rows(ledger: string): H2hLedgerRow[] {
+  if (!existsSync(ledger)) return [];
+  const rows: H2hLedgerRow[] = [];
+  const lines = readFileSync(ledger, "utf8").split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (!line.trim()) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch (e) {
+      throw new Error("h2h ledger " + ledger + " line " + (i + 1) + " is not valid JSON: " + (e as Error).message);
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("h2h ledger " + ledger + " line " + (i + 1) + " must be a JSON object");
+    }
+    rows.push(parsed as H2hLedgerRow);
+  }
+  return rows;
+}
+
+function isVmRowId(id: string, loopId: string): boolean {
+  const prefix = loopId + "-";
+  return id.startsWith(prefix) && /^vm(-\d+)?$/.test(id.slice(prefix.length));
+}
+
+function meteredSessionSummary(ledger: string, loopId: string): { count: number; totalMicros: number } {
+  const reserves = new Map<string, number>();
+  const settledIds = new Set<string>();
+  const allIds = new Set<string>();
+  let settledMicros = 0;
+  for (const row of readL1Rows(ledger)) {
+    if (typeof row.id !== "string" || isVmRowId(row.id, loopId)) continue;
+    if (row.kind === "reserve" && typeof row.usd_micros === "number" && Number.isSafeInteger(row.usd_micros) && row.usd_micros >= 0) {
+      reserves.set(row.id, row.usd_micros);
+      allIds.add(row.id);
+    } else if (row.kind === "settle" && typeof row.usd_micros === "number" && Number.isSafeInteger(row.usd_micros) && row.usd_micros >= 0) {
+      settledMicros += row.usd_micros;
+      settledIds.add(row.id);
+      allIds.add(row.id);
+    }
+  }
+  let openReserveMicros = 0;
+  for (const [id, micros] of reserves) if (!settledIds.has(id)) openReserveMicros += micros;
+  return { count: allIds.size, totalMicros: settledMicros + openReserveMicros };
+}
+
+function hasMeteredSessionRows(ledger: string, loopId: string): boolean {
+  try {
+    return meteredSessionSummary(ledger, loopId).count > 0;
+  } catch {
+    return false;
+  }
+}
+
+function argvScriptPin(argv: readonly string[] | undefined, root: string): { script: string; sha256: string | null } | null {
+  if (!argv || !argv.length) return null;
+  const script = graderScript(argv);
+  if (!script) return null;
+  const full = resolve(root, script);
+  return { script, sha256: existsSync(full) && statSync(full).isFile() ? fileSha(full) : null };
+}
+
+function settledLedgerIds(ledger: string): Set<string> {
+  const ids = new Set<string>();
+  for (const row of readL1Rows(ledger)) if (row.kind === "settle" && typeof row.id === "string") ids.add(row.id);
+  return ids;
+}
+
+function reservedLedgerIds(ledger: string): Set<string> {
+  const ids = new Set<string>();
+  for (const row of readL1Rows(ledger)) if (row.kind === "reserve" && typeof row.id === "string") ids.add(row.id);
+  return ids;
+}
+
+function appendH2hLedgerReserve(ledger: string, item: string, id: string, usdMicros: number): void {
+  appendFileSync(ledger, JSON.stringify({ ts: new Date().toISOString(), item, kind: "reserve", id, usd_micros: usdMicros }) + "\n");
+}
+
+function appendH2hLedgerSettle(ledger: string, item: string, id: string, session: H2hSession): void {
+  const usdMicros = validCostMicros(session, id);
+  const tok = session.tokens ?? { input: 0, output: 0, cache_read: 0, cache_write: 0 };
+  appendFileSync(ledger, JSON.stringify({
+    ts: new Date().toISOString(),
+    item,
+    kind: "settle",
+    id,
+    usd_micros: usdMicros,
+    usage: { input_tokens: tok.input ?? 0, output_tokens: tok.output ?? 0, cache_read_input_tokens: tok.cache_read ?? 0, cache_creation_input_tokens: tok.cache_write ?? 0 },
+  }) + "\n");
+}
+
+async function runPool<T, R>(items: readonly T[], concurrency: number, fn: (item: T, index: number) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const errors: unknown[] = [];
+  const worker = async () => {
+    while (!errors.length) {
+      const i = next++;
+      if (i >= items.length) return;
+      try {
+        results[i] = await fn(items[i]!, i);
+      } catch (e) {
+        errors.push(e);
+        return;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(Math.max(1, concurrency), Math.max(1, items.length)) }, worker));
+  if (errors.length) {
+    const cap = errors.find((e) => e instanceof RunnerCapStop);
+    if (cap) throw cap;
+    const unsettled = errors.find((e) => e instanceof UnsettledRun);
+    if (unsettled) throw unsettled;
+    throw errors[0];
+  }
+  return results;
+}
+
+export function h2hRunner(
+  c: LoopConfig & { runner: H2hRunnerConfig },
+  o: {
+    root: string;
+    exec?: Exec;
+    env?: Record<string, string | undefined>;
+    checkout?: Checkout;
+    portTaken?: (host: string, port: string) => boolean | null;
+    runCell?: H2hRunCell;
+  },
+): ArmRunner {
+  const r = c.runner;
+  const exec = o.exec ?? execLogged;
+  const strict = r.strict_exposure !== false;
+  const concurrency = r.concurrency ?? 1;
+  const gstackRepo = r.gstack_repo ?? c.skill.repo;
+  const ledgerOf = (dir: string) => join(dir, "h2h-ledger.jsonl");
+  const codeHash = (files: readonly string[]) => sha(canonical(files.map((f) => [f, fileSha(resolve(o.root, f))])));
+  const armHomeDir = (req: ArmRequest, arm: { role: ArmRole; sha: string | null }) => {
+    if (arm.role === "none") return join(req.dir, "homes", "none");
+    const base = r.arm_homes ? resolveArmHomesPath(r.arm_homes, o.root) : join(req.dir, "homes");
+    return join(base, arm.role + "-" + (arm.sha ?? "none").slice(0, 12));
+  };
+  const armSpecRef = (sha40: string | null) => (sha40 === null ? null : gstackRepo + "@" + sha40);
+  const cellCap = (allowanceUsd: number) => Math.min(r.per_session_cap_usd ?? allowanceUsd, allowanceUsd);
+  const busy = r.execution === "ubicloud"
+    ? () => {
+        const port = (o.env ?? process.env).LEDGER_PORT || "9911";
+        if (!/^\d{1,5}$/.test(port) || Number(port) < 1 || Number(port) > 65535) return "LEDGER_PORT " + JSON.stringify(port) + " is not a TCP port from 1 to 65535";
+        const taken = (o.portTaken ?? portTaken)("127.0.0.1", port);
+        if (taken === null) return "127.0.0.1:" + port + " could not be probed, so a stale ledger service there cannot be ruled out";
+        return taken ? "127.0.0.1:" + port + " is already taken; stop that process or set LEDGER_PORT to a free port" : null;
+      }
+    : undefined;
+
+  const resolveEntry = (unitSet: H2hUnitSet, task: string): Entry | null => {
+    const raw = unitSet.manifestUnits?.get(task)?.entry;
+    if (raw === "feature" || raw === "bug") return raw;
+    return r.default_entry ?? null;
+  };
+
+  const unitSetPin = () => {
+    const loaded = loadH2hUnitSet(r.units_dir, o.root);
+    if (!loaded.ok) return { units_dir: r.units_dir, status: "missing" };
+    const { set } = loaded;
+    const units = c.dev_slice.tasks.map((id) => {
+      const dir = resolveSafeUnitDir(set.baseDir, id);
+      const unitJson = dir ? join(dir, "unit.json") : "";
+      const issueMd = dir ? join(dir, "issue.md") : "";
+      const sessionImg = dir ? join(dir, "session-image.json") : "";
+      let imageRef: string | null = null;
+      if (unitJson && existsSync(unitJson)) {
+        try {
+          imageRef = (JSON.parse(readFileSync(unitJson, "utf8")) as { image?: { ref?: string } }).image?.ref ?? null;
+        } catch {}
+      }
+      return {
+        id,
+        entry: resolveEntry(set, id) ?? "unset",
+        unit_json_sha256: unitJson ? fileSha(unitJson) : "invalid",
+        issue_md_sha256: issueMd && existsSync(issueMd) ? fileSha(issueMd) : null,
+        session_image_sha256: sessionImg && existsSync(sessionImg) ? fileSha(sessionImg) : null,
+        image_ref: imageRef,
+      };
+    });
+    return { manifest_sha256: set.manifestSha, units };
+  };
+
+  const armHomesPin = (): Record<string, string> | null => {
+    if (!r.arm_homes) return null;
+    const dir = resolveArmHomesPath(r.arm_homes, o.root);
+    if (!existsSync(dir) || !statSync(dir).isDirectory()) return null;
+    const pins: Record<string, string> = {};
+    for (const ent of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (!ent.isDirectory() || ent.name === "none" || ent.name.startsWith("candidate-")) continue;
+      pins[ent.name] = hashDirectoryTree(join(dir, ent.name)).sha256;
+    }
+    return pins;
+  };
+
+  const plannedCells = (req: ArmRequest) => {
+    const out: { index: number; key: string; cellId: string; model: LoopConfig["models"][number]; arm: { role: ArmRole; sha: string | null }; task: string; trial: number; outDir: string; runDir: string }[] = [];
+    for (const model of req.models) {
+      for (const arm of req.arms) {
+        for (const task of req.tasks) {
+          for (let trial = 1; trial <= req.trials; trial++) {
+            const key = h2hCellKey(model.id, arm.role, task, trial);
+            const cellId = h2hCellSlug(model.id, arm.role, task, trial);
+            const outDir = join(req.dir, "sessions", cellId);
+            out.push({ index: out.length, key, cellId, model, arm, task, trial, outDir, runDir: join(outDir, "run") });
+          }
+        }
+      }
+    }
+    return out;
+  };
+
+  return {
+    kind: "h2h",
+    pins: (m) => {
+      const up = unitSetPin();
+      return {
+        fixture_tree: up,
+        verifier: { evals_sha: r.evals_sha, scorer_sha256: codeHash(H2H_SCORER_FILES) },
+        image_digest: "units" in up && up.units ? up.units.map((u) => [u.id, u.image_ref, u.session_image_sha256]) : null,
+        recipe: {
+          evals_sha: r.evals_sha,
+          gstack_repo: gstackRepo,
+          install_argv: r.install_argv ?? null,
+          install_script: argvScriptPin(r.install_argv, o.root),
+          run_argv: r.run_argv,
+          run_script: argvScriptPin(r.run_argv, o.root),
+          arm_homes_sha256: armHomesPin(),
+          install_sha256: codeHash(H2H_INSTALL_FILES),
+          default_entry: r.default_entry ?? null,
+        },
+        host_version: m.host,
+        adapter_sha256: { evals_sha: r.evals_sha, runner_sha256: codeHash(H2H_RUNNER_FILES) },
+        isolation: r.execution === "ubicloud" ? "ubicloud-vm" : "docker",
+        timeout_s: r.timeout_s,
+        env_values: null,
+        policy: { strict_exposure: strict, per_session_cap_usd: r.per_session_cap_usd ?? c.session_allowance_usd },
+      };
+    },
+    preflight: () => {
+      const checkout = checkoutProblem(o.root, r.evals_sha, o.checkout ?? gitCheckout);
+      if (checkout) return checkout;
+      if (c.grader.kind !== "native") return "grader " + c.grader.id + " is " + c.grader.kind + ', but the h2h runner uses native clean_fix binary scoring; set grader.kind to "native"';
+      if (!Array.isArray(r.run_argv) || !r.run_argv.length || r.run_argv.some((a) => typeof a !== "string" || !a || a.includes("FILL:"))) {
+        return "h2h runner requires runner.run_argv (a non-empty batch driver command with no FILL: placeholder)";
+      }
+      const homeErr = hostClaudeProblem(r.arm_homes, o.root);
+      if (homeErr) return homeErr;
+      if (r.arm_homes && !r.install_argv) {
+        const homesRoot = resolveArmHomesPath(r.arm_homes, o.root);
+        if (!existsSync(homesRoot) || !statSync(homesRoot).isDirectory()) {
+          return "h2h preinstalled arm_homes directory does not exist: " + homesRoot;
+        }
+        const baseHome = join(homesRoot, "best-" + c.skill.base_sha.slice(0, 12));
+        if (existsSync(baseHome)) {
+          const v = verifyActiveArmHome(baseHome, c.skill.name);
+          if (!v.ok) return "h2h preinstalled arm_homes verification failed: " + v.error;
+        } else {
+          const activeDirs = readdirSync(homesRoot, { withFileTypes: true })
+            .filter((d) => d.isDirectory() && d.name !== "none")
+            .map((d) => join(homesRoot, d.name));
+          if (!activeDirs.length) {
+            return "h2h preinstalled arm_homes " + homesRoot + " has no active arm home directory (expected best-" + c.skill.base_sha.slice(0, 12) + " or another pinned arm home)";
+          }
+          for (const d of activeDirs) {
+            const v = verifyActiveArmHome(d, c.skill.name);
+            if (!v.ok) return "h2h preinstalled arm_homes verification failed: " + v.error;
+          }
+        }
+      }
+      const loaded = loadH2hUnitSet(r.units_dir, o.root);
+      if (!loaded.ok) return loaded.error;
+      const { set } = loaded;
+      const heldDigests = new Set(c.heldout_slice.task_digests);
+      const checkUnit = (id: string, sliceLabel: string, expectedDigest: string | null, checkHeldoutLeak: boolean): string | null => {
+        const dir = resolveSafeUnitDir(set.baseDir, id);
+        if (!dir) return sliceLabel + " names unsafe unit id " + JSON.stringify(id) + " (must not escape units_dir)";
+        if (set.manifestUnits && !set.manifestUnits.has(id)) return sliceLabel + " names unit " + JSON.stringify(id) + " which is missing from unit manifest " + set.manifestPath;
+        if (resolveEntry(set, id) === null) return sliceLabel + " unit " + JSON.stringify(id) + " has no bug/feature entry in units.json and runner.default_entry is not set; provide units.json with per-unit entries or set runner.default_entry explicitly";
+        if (!existsSync(join(dir, "unit.json"))) return sliceLabel + " unit " + JSON.stringify(id) + " has no staged sm-unit.v1 directory at " + dir;
+        let u: SmUnit;
+        try {
+          u = readUnit(dir);
+        } catch (e) {
+          return sliceLabel + " unit " + JSON.stringify(id) + " is invalid: " + (e as Error).message;
+        }
+        if (u.id !== id) return sliceLabel + " unit " + JSON.stringify(id) + " has mismatched unit.json id " + JSON.stringify(u.id);
+        const imgDigest = u.image.ref.split("@sha256:")[1] ?? "";
+        const unitSha = sha(readFileSync(join(dir, "unit.json")));
+        if (expectedDigest !== null && expectedDigest !== imgDigest && expectedDigest !== unitSha) {
+          return sliceLabel + " unit " + JSON.stringify(id) + " does not match its frozen digest " + expectedDigest + " (staged image digest " + (imgDigest || "none") + ", unit.json sha256 " + unitSha + ")";
+        }
+        if (checkHeldoutLeak) {
+          if ((imgDigest && heldDigests.has(imgDigest)) || heldDigests.has(unitSha)) return "dev_slice unit " + JSON.stringify(id) + " matches a digest in heldout_slice, so the held-out set would not stay held out";
+        }
+        return null;
+      };
+      for (let i = 0; i < c.dev_slice.tasks.length; i++) {
+        const err = checkUnit(c.dev_slice.tasks[i]!, "dev_slice", c.dev_slice.task_digests[i] ?? null, true);
+        if (err) return err;
+      }
+      if (r.heldout_units?.length) {
+        const devSet = new Set(c.dev_slice.tasks);
+        for (const id of r.heldout_units) {
+          if (devSet.has(id)) return "heldout_units overlaps dev_slice on unit " + JSON.stringify(id);
+          const err = checkUnit(id, "heldout_units", null, false);
+          if (err) return err;
+        }
+      }
+      return null;
+    },
+    ...(busy ? { busy } : {}),
+    route: (dir) => ({ kind: "l1-ledger", ledger: ledgerOf(dir) }),
+    ...(r.execution === "ubicloud" ? { overhead_micros: l1VmMicros({ vm_usd_per_hour: r.vm_usd_per_hour!, vm_reserve_hours: r.vm_reserve_hours! }, c.try_hours) } : {}),
+    plan: (req) => {
+      const installSteps = r.install_argv ? req.arms.filter((a) => a.role !== "none").map(() => [...r.install_argv!]) : [];
+      return [...installSteps, [...r.run_argv]];
+    },
+    async run(req) {
+      const homeErr = hostClaudeProblem(r.arm_homes, o.root);
+      if (homeErr) throw new Error(homeErr);
+      const loaded = loadH2hUnitSet(r.units_dir, o.root);
+      if (!loaded.ok) throw new Error(loaded.error);
+      const { set } = loaded;
+      const units = new Map<string, { dir: string; unit: SmUnit; entry: Entry }>();
+      for (const task of req.tasks) {
+        const dir = resolveSafeUnitDir(set.baseDir, task);
+        if (!dir) throw new Error("h2h runner refused unsafe task id " + JSON.stringify(task));
+        if (set.manifestUnits && !set.manifestUnits.has(task)) throw new Error("h2h runner refused unit " + JSON.stringify(task) + " missing from " + set.manifestPath);
+        const entry = resolveEntry(set, task);
+        if (entry === null) throw new Error("h2h runner refused unit " + JSON.stringify(task) + " with no bug/feature entry in units.json and no runner.default_entry");
+        const unit = readUnit(dir);
+        units.set(task, { dir, unit, entry });
+      }
+      mkdirSync(req.dir, { recursive: true });
+      const reqRootAbs = resolve(req.dir);
+      const reqRootReal = realpathSync(reqRootAbs);
+      const ledger = ledgerOf(req.dir);
+      if (!existsSync(ledger)) writeFileSync(ledger, JSON.stringify({ ts: new Date().toISOString(), item: c.ledger.item, kind: "approval", id: "approval", usd_micros: req.lease.reserved_micros, lease_id: req.lease.lease_id, note: "the try's lease on " + c.ledger.item + "; spend here settles that lease" }) + "\n");
+
+      const armHomes = new Map<ArmRole, string>();
+      for (const arm of req.arms) {
+        const dir = armHomeDir(req, arm);
+        if (arm.role === "none") {
+          mkdirSync(dir, { recursive: true });
+          if (readdirSync(dir).length > 0) throw new Error("h2h baseline none home " + dir + " is not empty; refusing to run baseline with leftover files");
+        } else if (!r.arm_homes || r.install_argv) {
+          mkdirSync(dir, { recursive: true });
+        }
+        armHomes.set(arm.role, dir);
+      }
+
+      const cap = cellCap(req.allowance_usd);
+      const capMicros = Math.round(cap * 1_000_000);
+      const baseEnv: Record<string, string | undefined> = {
+        ...(o.env ?? process.env),
+        LEDGER: ledger,
+        ITEM: c.ledger.item,
+        H2H_UNITS: set.baseDir,
+        H2H_CONCURRENCY: String(concurrency),
+        H2H_PER_SESSION_CAP_USD: String(cap),
+        H2H_STRICT_EXPOSURE: strict ? "1" : "0",
+        ...(r.execution === "ubicloud" ? { VM_USD_PER_HOUR: String(r.vm_usd_per_hour), VM_RESERVE_HOURS: String(r.vm_reserve_hours), VM_EXTEND_LEAD_SEC: String(L1_VM_LEAD_S) } : {}),
+      };
+
+      const homePins: Record<string, string> = {};
+      if (r.install_argv) {
+        for (const arm of req.arms) {
+          if (arm.role === "none") continue;
+          const home = armHomes.get(arm.role)!;
+          const spec = join(req.dir, "install-" + arm.role + ".json");
+          writeFileSync(spec, JSON.stringify({ role: arm.role, sha: arm.sha, ref: armSpecRef(arm.sha), gstack_repo: gstackRepo, home }, null, 2) + "\n");
+          const code = await exec(r.install_argv, { cwd: o.root, env: { ...baseEnv, WORKBENCH_ARM_INSTALL: spec, H2H_ARM_HOME: home }, log: join(req.dir, "install-" + arm.role + ".log"), ...(req.deadline_ms !== undefined ? { deadline_ms: req.deadline_ms } : {}) });
+          if (code !== 0) throw new Error("h2h arm install for " + arm.role + " exited " + code + "; see " + join(req.dir, "install-" + arm.role + ".log"));
+          const v = verifyActiveArmHome(home, c.skill.name);
+          if (!v.ok) throw new Error(v.error);
+          homePins[arm.role] = v.sha256;
+        }
+      } else if (r.arm_homes) {
+        for (const arm of req.arms) {
+          if (arm.role === "none") continue;
+          const v = verifyActiveArmHome(armHomes.get(arm.role)!, c.skill.name);
+          if (!v.ok) throw new Error(v.error);
+          homePins[arm.role] = v.sha256;
+        }
+      }
+      const homePinsFile = Object.keys(homePins).length ? join(req.dir, "home-pins.json") : null;
+      if (homePinsFile) writeFileSync(homePinsFile, JSON.stringify(homePins, null, 2) + "\n");
+
+      const cells = plannedCells(req);
+      const batchFile = join(req.dir, "results.jsonl");
+      const requestPath = join(req.dir, "request.json");
+      writeFileSync(requestPath, JSON.stringify({
+        run: join(req.dir, "run"),
+        results_path: batchFile,
+        units_dir: set.baseDir,
+        arms: req.arms.map((a) => ({ role: a.role, sha: a.sha, h2h_arm: a.role === "none" ? "none" : "gstack", ref: armSpecRef(a.sha), home: armHomes.get(a.role)!, ...(homePins[a.role] ? { home_sha256: homePins[a.role] } : {}) })),
+        models: req.models,
+        tasks: req.tasks,
+        entries: Object.fromEntries(req.tasks.map((t) => [t, units.get(t)!.entry])),
+        cells: cells.map((cell) => ({ model: cell.model.id, host: cell.model.host, arm: cell.arm.role, task: cell.task, trial: cell.trial, cell_id: cell.cellId, out_dir: cell.outDir })),
+        trials: req.trials,
+        concurrency,
+        timeout_s: r.timeout_s,
+        per_session_cap_usd: cap,
+        allowance_usd: req.allowance_usd,
+        strict_exposure: strict,
+        execution: r.execution ?? "docker",
+        ledger,
+        lease_id: req.lease.lease_id,
+        reserved_micros: req.lease.reserved_micros,
+      }, null, 2) + "\n");
+
+      const toArmSession = (cell: (typeof cells)[number], out: H2hCellOutput, defaultFiles: string[]): ArmSession => {
+        const u = units.get(cell.task);
+        if (!u) throw new Error("h2h runner received unexpected task " + JSON.stringify(cell.task));
+        validateH2hCellOutput(cell, out);
+        const h2hArm: H2hArm = cell.arm.role === "none" ? "none" : "gstack";
+        const failure = h2hFailure(out.session, out.score);
+        const outcome = out.score?.outcome ?? null;
+        const value = failure === null && outcome !== null ? (outcome === "clean_fix" ? 1 : 0) : null;
+        const transcriptFiles = h2hTranscriptFiles(reqRootAbs, reqRootReal, cell.runDir, cell.outDir, out.session, out.transcript);
+        const exp = resolveH2hExposure({ role: cell.arm.role, h2hArm, host: cell.model.host, entry: u.entry, strict, transcriptFiles, fallback: out.session.exposure, skillName: c.skill.name });
+        const gap = out.session.gap ?? out.score?.gap ?? undefined;
+        const refused = out.session.reservation_refusals > 0 ? out.session.reservation_refusals : undefined;
+        const treeBundle = typeof out.session.tree_bundle === "string" && out.session.tree_bundle.trim()
+          ? (resolveConfinedFile(out.session.tree_bundle, reqRootAbs, reqRootReal, cell.runDir, "tree_bundle", false) ??
+             resolveConfinedFile(out.session.tree_bundle, reqRootAbs, reqRootReal, cell.outDir, "tree_bundle", false))
+          : null;
+        const extraFiles = (out.files ?? []).map((p) => resolveConfinedFile(p, reqRootAbs, reqRootReal, cell.outDir, "artifact", true)!);
+        const defaults = [...defaultFiles, ...(treeBundle ? [treeBundle] : []), ...(homePinsFile ? [homePinsFile] : []), ledger]
+          .map((p) => resolveConfinedFile(p, reqRootAbs, reqRootReal, reqRootReal, "output", false))
+          .filter((p): p is string => p !== null);
+        const files = [...new Set([...defaults, ...extraFiles, ...transcriptFiles])];
+        return {
+          model: cell.model.id,
+          arm: cell.arm.role,
+          task: cell.task,
+          trial: cell.trial,
+          value,
+          failure,
+          opened: exp.opened,
+          procedure: exp.procedure,
+          transcript: transcriptFiles[0] ?? null,
+          ...(refused !== undefined ? { refused } : {}),
+          ...(gap ? { gap } : {}),
+          cost_usd: out.session.cost_usd,
+          ...(outcome ? { outcome_class: outcome } : {}),
+          exposure_markers: exp.markers,
+          files,
+        };
+      };
+
+      if (o.runCell) {
+        const reserved = reservedLedgerIds(ledger);
+        const settled = settledLedgerIds(ledger);
+        const reserveCell = (cellId: string) => {
+          if (reserved.has(cellId)) return;
+          reserved.add(cellId);
+          appendH2hLedgerReserve(ledger, c.ledger.item, cellId, capMicros);
+        };
+        const settleCell = (cellId: string, session: H2hSession) => {
+          if (settled.has(cellId) || settledLedgerIds(ledger).has(cellId)) return;
+          appendH2hLedgerSettle(ledger, c.ledger.item, cellId, session);
+          settled.add(cellId);
+        };
+        return await runPool(cells, concurrency, async (cell) => {
+          if (req.deadline_ms !== undefined && Date.now() >= req.deadline_ms) throw new Error("h2h cell " + cell.cellId + " skipped past try deadline");
+          mkdirSync(cell.outDir, { recursive: true });
+          const u = units.get(cell.task)!;
+          const h2hArm: H2hArm = cell.arm.role === "none" ? "none" : "gstack";
+          const home = armHomes.get(cell.arm.role)!;
+          const sessionFile = join(cell.outDir, "session.json");
+          const scoreFile = join(cell.outDir, "score.json");
+          reserveCell(cell.cellId);
+          let out: H2hCellOutput;
+          try {
+            out = await o.runCell!({
+              index: cell.index,
+              cell_id: cell.cellId,
+              model: cell.model,
+              arm: { role: cell.arm.role, sha: cell.arm.sha, h2h_arm: h2hArm, ref: armSpecRef(cell.arm.sha), home },
+              task: cell.task,
+              trial: cell.trial,
+              entry: u.entry,
+              unit_dir: u.dir,
+              unit: u.unit,
+              out_dir: cell.outDir,
+              allowance_usd: cap,
+              timeout_s: r.timeout_s,
+              strict_exposure: strict,
+              ledger,
+              lease: req.lease,
+              ...(req.deadline_ms !== undefined ? { deadline_ms: req.deadline_ms } : {}),
+            });
+          } catch (e) {
+            if (existsSync(sessionFile)) {
+              try {
+                const partial = JSON.parse(readFileSync(sessionFile, "utf8")) as H2hSession;
+                settleCell(cell.cellId, partial);
+              } catch {}
+            }
+            throw e;
+          }
+          validateH2hCellOutput(cell, out);
+          if (!existsSync(sessionFile)) writeFileSync(sessionFile, JSON.stringify(out.session, null, 2) + "\n");
+          if (out.score && !existsSync(scoreFile)) writeFileSync(scoreFile, JSON.stringify(out.score, null, 2) + "\n");
+          settleCell(cell.cellId, out.session);
+          if (out.session.end === "cap_stop") throw new RunnerCapStop("h2h cell " + cell.cellId + " stopped at cap");
+          return toArmSession(cell, out, [sessionFile, scoreFile]);
+        });
+      }
+
+      if (!Array.isArray(r.run_argv) || !r.run_argv.length) {
+        throw new Error("h2h runner requires runner.run_argv");
+      }
+      if (busy) {
+        const taken = busy();
+        if (taken) throw new Error("E_LEDGER_PORT_BUSY h2h run was not started: " + taken);
+      }
+
+      const log = join(req.dir, "h2h-run.log");
+      let code: number;
+      try {
+        code = await exec(r.run_argv, { cwd: o.root, env: { ...baseEnv, WORKBENCH_REQUEST: requestPath }, log, ...(req.deadline_ms !== undefined ? { deadline_ms: req.deadline_ms } : {}) });
+      } catch (e) {
+        if (!hasMeteredSessionRows(ledger, c.loop_id)) {
+          throw new UnsettledRun("h2h run threw before recording metered spend in " + ledger + ": " + (e as Error).message, false);
+        }
+        throw e;
+      }
+
+      if (r.execution === "ubicloud") {
+        const vms = openVmBlocks(ledger, c.loop_id + "-");
+        if (vms.length) throw new UnsettledRun("h2h run exited " + code + " with VM block(s) " + vms.join(", ") + " still open on " + ledger + "; see " + log, code === CAP_STOP_EXIT);
+      }
+      if (!hasMeteredSessionRows(ledger, c.loop_id)) {
+        throw new UnsettledRun("h2h run exited " + code + " without recording any metered reserve/settle rows in " + ledger + "; run_argv must meter live API spend through LEDGER; see " + log, code === CAP_STOP_EXIT);
+      }
+      if (code === CAP_STOP_EXIT) throw new RunnerCapStop("h2h run stopped at cap (exit " + code + "); see " + log);
+      if (code !== 0) throw new Error("h2h run exited " + code + "; see " + log);
+
+      const plannedByKey = new Map(cells.map((cell) => [cell.key, cell]));
+      type BatchRow = { model: string; arm: ArmRole; task: string; trial?: number; session: H2hSession; score?: H2hScore | null; transcript?: string | string[] | null; files?: string[] };
+      const byKey = new Map<string, BatchRow>();
+
+      if (existsSync(batchFile)) {
+        const lines = readFileSync(batchFile, "utf8").split("\n");
+        for (let i = 0; i < lines.length; i++) {
+          const raw = lines[i]!;
+          if (!raw.trim()) continue;
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(raw);
+          } catch (e) {
+            throw new Error("h2h results file " + batchFile + " line " + (i + 1) + " is not valid JSON: " + (e as Error).message);
+          }
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            throw new Error("h2h results file " + batchFile + " line " + (i + 1) + " must be a JSON object");
+          }
+          const row = parsed as BatchRow;
+          const trial = row.trial ?? 1;
+          const k = h2hCellKey(String(row.model ?? ""), String(row.arm ?? ""), String(row.task ?? ""), trial);
+          const cell = plannedByKey.get(k);
+          if (!cell) {
+            throw new Error("h2h results file " + batchFile + " line " + (i + 1) + " names unplanned cell " + String(row.model) + " " + String(row.arm) + " " + String(row.task) + " trial " + String(trial));
+          }
+          if (byKey.has(k)) {
+            throw new Error("h2h results file " + batchFile + " line " + (i + 1) + " duplicates cell " + cell.cellId);
+          }
+          byKey.set(k, row);
+        }
+        if (byKey.size !== cells.length) {
+          const missing = cells.filter((c2) => !byKey.has(c2.key)).map((c2) => c2.cellId);
+          throw new Error("h2h results file " + batchFile + " is missing " + missing.length + " planned cell(s): " + missing.slice(0, 3).join(", "));
+        }
+      } else {
+        for (const cell of cells) {
+          const sessionFile = existsSync(join(cell.runDir, "session.json")) ? join(cell.runDir, "session.json") : join(cell.outDir, "session.json");
+          if (!existsSync(sessionFile)) throw new Error("h2h batch output missing session.json for cell " + cell.cellId);
+          let session: H2hSession;
+          try {
+            session = JSON.parse(readFileSync(sessionFile, "utf8")) as H2hSession;
+          } catch (e) {
+            throw new Error("h2h session file " + sessionFile + " is not valid JSON: " + (e as Error).message);
+          }
+          const scoreFile = join(cell.outDir, "score.json");
+          let score: H2hScore | null = null;
+          if (existsSync(scoreFile)) {
+            try {
+              score = JSON.parse(readFileSync(scoreFile, "utf8")) as H2hScore;
+            } catch (e) {
+              throw new Error("h2h score file " + scoreFile + " is not valid JSON: " + (e as Error).message);
+            }
+          }
+          byKey.set(cell.key, { model: cell.model.id, arm: cell.arm.role, task: cell.task, trial: cell.trial, session, score });
+        }
+      }
+
+      let reportedMicros = 0;
+      let paidCells = 0;
+      for (const cell of cells) {
+        const row = byKey.get(cell.key)!;
+        validateH2hCellOutput(cell, { session: row.session, score: row.score ?? null, transcript: row.transcript, files: row.files });
+        const cost = validCostMicros(row.session, cell.cellId);
+        reportedMicros += cost;
+        if (cost > 0) paidCells++;
+      }
+      const metered = meteredSessionSummary(ledger, c.loop_id);
+      if (metered.count < paidCells || (reportedMicros > 0 && metered.totalMicros + cells.length < reportedMicros)) {
+        throw new UnsettledRun("h2h batch reported " + paidCells + " paid cell(s) totaling " + reportedMicros + " micros, but " + ledger + " only metered " + metered.count + " non-VM entry/entries totaling " + metered.totalMicros + " micros; holding lease open so unmetered spend cannot settle low", false);
+      }
+
+      return cells.map((cell) => {
+        const row = byKey.get(cell.key)!;
+        const defaults = existsSync(batchFile)
+          ? [batchFile]
+          : [existsSync(join(cell.runDir, "session.json")) ? join(cell.runDir, "session.json") : join(cell.outDir, "session.json"), join(cell.outDir, "score.json")];
+        return toArmSession(cell, { session: row.session, score: row.score ?? null, transcript: row.transcript, files: row.files }, defaults);
       });
     },
   };
