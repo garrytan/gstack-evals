@@ -16,7 +16,7 @@
   ],
   "runner": {
     "kind": "h2h",
-    "units_dir": "FILL: path to staged sm-unit.v1 directory holding the 20 dev-20-geva540 units",
+    "units_dir": "FILL: path to staged sm-unit.v1 directory (with units.json entry manifest) holding the 20 dev-20-geva540 units",
     "evals_sha": "FILL: the 40-character gstack-evals commit the arms run on",
     "timeout_s": 1800,
     "concurrency": 6,

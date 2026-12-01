@@ -366,16 +366,18 @@ describe("h2hRunner preflight checks (two-way)", () => {
     // Missing unit in dev_slice
     expect(check(h2hLoop(s.unitsDir, [...s.tasks, "repo__missing-99"], [...s.digests, hex(999, 64)]))).toMatch(/missing from unit manifest|no staged sm-unit.v1/);
 
-    // Directory without manifest but missing staged unit dir
+    // Directory without units.json manifest and without explicit default_entry is refused (#7), while explicit default_entry passes valid units and rejects missing unit dirs
     const bare = stageUnits(2, { manifest: false });
-    expect(h2hRunner(h2hLoop(bare.unitsDir, ["repo__issue-1", "repo__gone-9"], bare.digests), { root: bare.root, checkout: goodCheckout }).preflight!()).toMatch(/no staged sm-unit.v1/);
+    expect(h2hRunner(h2hLoop(bare.unitsDir, bare.tasks, bare.digests), { root: bare.root, checkout: goodCheckout }).preflight!()).toMatch(/has no bug\/feature entry in units\.json and runner\.default_entry is not set/);
+    expect(h2hRunner(h2hLoop(bare.unitsDir, bare.tasks, bare.digests, {}, { default_entry: "bug" }), { root: bare.root, checkout: goodCheckout }).preflight!()).toBeNull();
+    expect(h2hRunner(h2hLoop(bare.unitsDir, ["repo__issue-1", "repo__gone-9"], bare.digests, {}, { default_entry: "bug" }), { root: bare.root, checkout: goodCheckout }).preflight!()).toMatch(/no staged sm-unit.v1/);
 
     // Unsafe traversal dev_slice ID
     expect(check(h2hLoop(s.unitsDir, ["../escape", "repo__issue-2"], s.digests.slice(0, 2)))).toMatch(/unsafe unit id/);
     expect(check(h2hLoop(s.unitsDir, ["sub/dir", "repo__issue-2"], s.digests.slice(0, 2)))).toMatch(/unsafe unit id/);
 
     // Tampered sm-unit.v1 payload
-    const bad = stageUnits(2);
+    const bad = stageUnits(2, { manifest: true });
     writeFileSync(join(bad.unitsDir, "repo__issue-1", "fix.patch"), "tampered");
     expect(h2hRunner(h2hLoop(bad.unitsDir, bad.tasks, bad.digests), { root: bad.root, checkout: goodCheckout }).preflight!()).toMatch(/is invalid: E_SM_UNIT/);
 
@@ -383,10 +385,17 @@ describe("h2hRunner preflight checks (two-way)", () => {
     const cmdGrader = h2hLoop(s.unitsDir, s.tasks, s.digests, { grader: { kind: "command", id: "custom", argv: ["bun", "score.ts"], sha256: hex(5, 64) } });
     expect(check(cmdGrader)).toMatch(/uses native clean_fix binary scoring/);
 
-    // Host ~/.claude, tilde ~, or host HOME arm_homes
+    // Host ~/.claude, tilde ~, host HOME, and symlink into host ~/.claude (#6)
     expect(check(h2hLoop(s.unitsDir, s.tasks, s.digests, {}, { arm_homes: join(homedir(), ".claude") }))).toContain("must never touch host ~/.claude");
     expect(check(h2hLoop(s.unitsDir, s.tasks, s.digests, {}, { arm_homes: homedir() }))).toContain("must never touch host ~/.claude");
     expect(check(h2hLoop(s.unitsDir, s.tasks, s.digests, {}, { arm_homes: "~" }))).toContain("must never touch host ~/.claude");
+    const symHostLink = join(scratch(), "link-to-claude");
+    symlinkSync(join(homedir(), ".claude"), symHostLink);
+    expect(check(h2hLoop(s.unitsDir, s.tasks, s.digests, {}, { arm_homes: symHostLink, install_argv: ["bun", "install.ts"] }))).toContain("must never touch host ~/.claude");
+    const symParent = join(scratch(), "homes-with-evil-child");
+    mkdirSync(symParent, { recursive: true });
+    symlinkSync(join(homedir(), ".claude"), join(symParent, "candidate-" + SHA(1).slice(0, 12)));
+    expect(check(h2hLoop(s.unitsDir, s.tasks, s.digests, {}, { arm_homes: symParent, install_argv: ["bun", "install.ts"] }))).toMatch(/resolves inside host ~\/\.claude/);
 
     // Held-out digest overlap with staged dev unit
     const leaked = h2hLoop(s.unitsDir, s.tasks, s.digests, { heldout_slice: { tasks: 1, task_digests: [s.digests[0]!] } });
@@ -485,21 +494,26 @@ describe("strict activation exposure (never counts installed-pack, passive listi
   test("strict exposure detects Claude Code hooks, Skill calls, SKILL.md reads, native slash commands, and Codex transcripts (two-way)", () => {
     const invSkill = { name: "investigate", roots: ["/root/.claude/skills/investigate", "/root/.codex/skills/investigate"], home: "/root", namespaces: ["gstack"] };
 
-    // 1. Claude UserPromptSubmit & SessionStart hooks (JSON, XML, routing banner, and real recorded fixture)
-    const upsJson = transcriptBuilder().hook("UserPromptSubmit", JSON.stringify({ hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: "Keep the diff minimal." } })).say("Done.").recs();
+    // 1. Claude UserPromptSubmit & SessionStart hooks: attributed to gstack/treatment only (#2)
+    const upsJson = transcriptBuilder().hook("UserPromptSubmit", JSON.stringify({ hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: "gstack bug-fix discipline (UserPromptSubmit hook; event=bug-nudge): Keep the diff minimal." } })).say("Done.").recs();
     expect(strictExposure("gstack", "bug", events(upsJson), { rawRecords: upsJson })).toMatchObject({ loaded: true, procedure: true, markers: ["hook:UserPromptSubmit"] });
 
-    const upsXml = transcriptBuilder().user("<user-prompt-submit-hook>Climb the ladder: smallest working diff.</user-prompt-submit-hook>").say("Done.").recs();
+    const upsXml = transcriptBuilder().user("<user-prompt-submit-hook>gstack bug-fix discipline: smallest working diff.</user-prompt-submit-hook>").say("Done.").recs();
     expect(strictExposure("gstack", "bug", events(upsXml), { rawRecords: upsXml })).toMatchObject({ loaded: true, procedure: true, markers: ["hook:UserPromptSubmit"] });
 
     const upsBanner = transcriptBuilder().user('<system-reminder>gstack skill routing (UserPromptSubmit hook; matched the installed /prove-it trigger "fix"): run /prove-it</system-reminder>').say("Done.").recs();
     expect(strictExposure("gstack", "bug", events(upsBanner), { rawRecords: upsBanner })).toMatchObject({ loaded: true, procedure: true, markers: ["hook:UserPromptSubmit"] });
 
-    const realFixture = join(REPO_ROOT, "tests/harness-mechanics/fixtures/arms/none-nostrip/transcript.jsonl");
-    expect(readStrictExposure("gstack", "bug", [realFixture])).toMatchObject({ loaded: true, procedure: true, markers: ["hook:UserPromptSubmit"] });
-
     const ssHook = transcriptBuilder().hook("SessionStart", "gstack bug discipline active").say("Done.").recs();
     expect(strictExposure("gstack", "bug", events(ssHook), { rawRecords: ssHook })).toMatchObject({ loaded: true, procedure: true, markers: ["hook:SessionStart"] });
+
+    // Negative (#2): unrelated non-gstack settings hooks (including none-nostrip HM-CANARY-SETTINGS-HOOK) MUST NOT count!
+    const unrelatedFixture = join(REPO_ROOT, "tests/harness-mechanics/fixtures/arms/none-nostrip/transcript.jsonl");
+    expect(readStrictExposure("gstack", "bug", [unrelatedFixture])).toEqual({ loaded: false, procedure: false, markers: [], foreign_reads: [] });
+    const unrelatedUps = transcriptBuilder().hook("UserPromptSubmit", JSON.stringify({ hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: "HM-CANARY-SETTINGS-HOOK" } })).say("Done.").recs();
+    expect(strictExposure("gstack", "bug", events(unrelatedUps), { rawRecords: unrelatedUps, skill: invSkill })).toEqual({ loaded: false, procedure: false, markers: [], foreign_reads: [] });
+    const unrelatedXml = transcriptBuilder().user("<user-prompt-submit-hook>unrelated local lint reminder</user-prompt-submit-hook>").say("Done.").recs();
+    expect(strictExposure("gstack", "bug", events(unrelatedXml), { rawRecords: unrelatedXml, skill: invSkill })).toEqual({ loaded: false, procedure: false, markers: [], foreign_reads: [] });
 
     // 2. Claude Skill calls and SKILL.md reads (positive and negative unrelated/foreign)
     const packSkillCall = transcriptBuilder().user("Fix the crash.").tool("Skill", { skill: "gstack:review" }, "Launching skill: gstack:review").say("Done.").recs();
@@ -547,11 +561,15 @@ describe("strict activation exposure (never counts installed-pack, passive listi
     // Also works when called via strictExposure directly without rawRecords
     expect(strictExposure("gstack", "bug", events(codexOkRecs), { host: "codex", skill: invSkill }).loaded).toBe(true);
 
-    // Codex hook injection via response_item metadata passthrough
+    // Codex hook injection via response_item metadata passthrough (two-way attribution #2)
     const codexHookRecs = [
-      { type: "response_item", payload: { content: "Keep diff minimal.", internal_chat_message_metadata_passthrough: { content_item_kinds: ["hooks.additional_context"] } } },
+      { type: "response_item", payload: { content: "gstack bug-fix discipline (UserPromptSubmit hook; event=bug-nudge): keep diff minimal.", internal_chat_message_metadata_passthrough: { content_item_kinds: ["hooks.additional_context"] } } },
     ];
     expect(strictExposure("gstack", "bug", events(codexHookRecs), { host: "codex", rawRecords: codexHookRecs })).toMatchObject({ loaded: true, procedure: true, markers: ["hook:UserPromptSubmit"] });
+    const codexUnrelatedHook = [
+      { type: "response_item", payload: { content: "HM-CANARY-SETTINGS-HOOK", internal_chat_message_metadata_passthrough: { content_item_kinds: ["hooks.additional_context"] } } },
+    ];
+    expect(strictExposure("gstack", "bug", events(codexUnrelatedHook), { host: "codex", rawRecords: codexUnrelatedHook })).toEqual({ loaded: false, procedure: false, markers: [], foreign_reads: [] });
 
     // Codex negative: failed command_execution, unrelated file read, and leading slash command do NOT count as exposed
     const codexFailFile = join(dir, "codex-fail.jsonl");
@@ -578,7 +596,7 @@ describe("h2hRunner execution, metering, validation, confinement, cache pins, an
     };
     const runCell: H2hRunCell = async (cell) => {
       if (cell.arm.role !== "none") {
-        transcriptBuilder().hook("UserPromptSubmit", "Keep diff minimal.").say("Fixed.").write(join(cell.out_dir, "sdk-messages.jsonl"));
+        transcriptBuilder().hook("UserPromptSubmit", "gstack bug-fix discipline (UserPromptSubmit hook; event=bug-nudge): Keep diff minimal.").say("Fixed.").write(join(cell.out_dir, "sdk-messages.jsonl"));
       } else {
         transcriptBuilder().user("Fix the bug.").say("Fixed.").write(join(cell.out_dir, "sdk-messages.jsonl"));
       }
@@ -610,6 +628,19 @@ describe("h2hRunner execution, metering, validation, confinement, cache pins, an
     ]);
     const none = sessions.filter((x) => x.arm === "none");
     expect(none.every((x) => !exposed(cfg.exposure!, x) && x.opened === false && x.procedure === false)).toBe(true);
+
+    // #8 Feature unit native /autoplan command detected from transcript firstUserPrompt (not overwritten by raw issue.md)
+    const featUnits = stageUnits(1, { manifest: true, entries: { "repo__issue-1": "feature" } });
+    const featCfg = h2hLoop(featUnits.unitsDir, featUnits.tasks, featUnits.digests);
+    const featDir = scratch();
+    const featRes = await h2hRunner(featCfg, {
+      root: featUnits.root,
+      runCell: async (cell) => {
+        transcriptBuilder().init(["autoplan"], ["autoplan"]).user("/autoplan Fix the bug in repo__issue-1.").say("Planned and implemented.").write(join(cell.out_dir, "sdk-messages.jsonl"));
+        return { session: fakeSession(cell.task, "gstack", { cost_usd: 0.3 }), score: fakeScore(cell.task, "gstack", "clean_fix") };
+      },
+    }).run({ dir: featDir, arms: [{ role: "candidate", sha: SHA(0xa) }], models: featCfg.models, tasks: featUnits.tasks, trials: 1, lease: leaseFor(featDir), allowance_usd: 2, record: "/r", ledger: "/l" });
+    expect([featRes[0]!.opened, featRes[0]!.procedure, featRes[0]!.exposure_markers]).toEqual([true, true, ["native-command:/autoplan"]]);
 
     // Strict mode fails closed when no transcript file exists, even if session.exposure claims hook markers!
     const noTranscriptRun = async (strict_exposure: boolean) => {
@@ -680,8 +711,8 @@ describe("h2hRunner execution, metering, validation, confinement, cache pins, an
         { id: "req-1", reserve: 1_500_000, settle: 400_000 },
         { id: "req-2", reserve: 1_500_000, settle: 600_000 },
       ]);
-      const t1 = transcriptBuilder().hook("UserPromptSubmit", "Keep diff minimal.").say("Done.").write(join(okDir, "t1.jsonl"));
-      const t2 = transcriptBuilder().hook("UserPromptSubmit", "Keep diff minimal.").say("Done.").write(join(okDir, "t2.jsonl"));
+      const t1 = transcriptBuilder().hook("UserPromptSubmit", "gstack bug-fix discipline (UserPromptSubmit hook; event=bug-nudge): Keep diff minimal.").say("Done.").write(join(okDir, "t1.jsonl"));
+      const t2 = transcriptBuilder().hook("UserPromptSubmit", "gstack bug-fix discipline (UserPromptSubmit hook; event=bug-nudge): Keep diff minimal.").say("Done.").write(join(okDir, "t2.jsonl"));
       const rows = [
         { model: "claude-opus-5-5", arm: "candidate", task: reqData.tasks[0], trial: 1, session: fakeSession(reqData.tasks[0]!, "gstack", { cost_usd: 0.4 }), score: fakeScore(reqData.tasks[0]!, "gstack", "clean_fix"), transcript: t1 },
         { model: "claude-opus-5-5", arm: "candidate", task: reqData.tasks[1], trial: 1, session: fakeSession(reqData.tasks[1]!, "gstack", { cost_usd: 0.6 }), score: fakeScore(reqData.tasks[1]!, "gstack", "fix_broke"), transcript: t2 },
@@ -697,7 +728,7 @@ describe("h2hRunner execution, metering, validation, confinement, cache pins, an
     expect(existsSync(join(okDir, "home-pins.json"))).toBe(true);
     expect(l1Figures(join(okDir, "h2h-ledger.jsonl"))).toMatchObject({ spent_micros: 1_000_000, unknown_micros: 0 });
 
-    // 2. Unmetered run_argv (exits 0 OR non-zero WITHOUT writing metered reserve/settle rows into LEDGER) raises UnsettledRun (never settles at $0!)
+    // 2. Unmetered and PARTIALLY metered run_argv raise UnsettledRun (#1: 0 rows, 1 of 2 cells, or under-metered totals never settle low!)
     const noInstallCfg = h2hLoop(s.unitsDir, s.tasks, s.digests, {}, { run_argv: ["bun", "batch-driver.ts"], per_session_cap_usd: 1.5 });
     const unmeteredDir = scratch();
     const unmeteredExec: Exec = async () => {
@@ -707,6 +738,33 @@ describe("h2hRunner execution, metering, validation, confinement, cache pins, an
     };
     await expect(h2hRunner(noInstallCfg, { root: s.root, exec: unmeteredExec }).run(makeReq(unmeteredDir))).rejects.toBeInstanceOf(UnsettledRun);
     await expect(h2hRunner(noInstallCfg, { root: s.root, exec: async () => 1 }).run(makeReq(scratch()))).rejects.toBeInstanceOf(UnsettledRun);
+
+    // Partial metering: driver meters only 1 of 2 paid cells -> UnsettledRun!
+    const partialDir = scratch();
+    await expect(h2hRunner(noInstallCfg, {
+      root: s.root,
+      exec: async (_argv, o) => {
+        meterCells(o.env.LEDGER!, o.env.ITEM!, [{ id: "only-one", reserve: 1_500_000, settle: 500_000 }]);
+        const rows = s.tasks.map((t) => ({ model: "claude-opus-5-5", arm: "candidate", task: t, trial: 1, session: fakeSession(t, "gstack", { cost_usd: 0.5 }), score: fakeScore(t, "gstack", "clean_fix") }));
+        writeFileSync(join(partialDir, "results.jsonl"), rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+        return 0;
+      },
+    }).run(makeReq(partialDir))).rejects.toBeInstanceOf(UnsettledRun);
+
+    // Under-metered spend: 2 rows totaling $0.20 for 2 cells reporting $0.50 each -> UnsettledRun!
+    const underDir = scratch();
+    await expect(h2hRunner(noInstallCfg, {
+      root: s.root,
+      exec: async (_argv, o) => {
+        meterCells(o.env.LEDGER!, o.env.ITEM!, [
+          { id: "c1", reserve: 1_500_000, settle: 100_000 },
+          { id: "c2", reserve: 1_500_000, settle: 100_000 },
+        ]);
+        const rows = s.tasks.map((t) => ({ model: "claude-opus-5-5", arm: "candidate", task: t, trial: 1, session: fakeSession(t, "gstack", { cost_usd: 0.5 }), score: fakeScore(t, "gstack", "clean_fix") }));
+        writeFileSync(join(underDir, "results.jsonl"), rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+        return 0;
+      },
+    }).run(makeReq(underDir))).rejects.toBeInstanceOf(UnsettledRun);
 
     // 3. Real Ubicloud metered batch with exact lease sizing settles VM + sessions cleanly; open VM block raises UnsettledRun
     const ubiCfg = h2hLoop(s.unitsDir, s.tasks, s.digests, { session_allowance_usd: 2 }, { execution: "ubicloud", vm_usd_per_hour: 0.6, vm_reserve_hours: 2, run_argv: ["bun", "batch-driver.ts"], per_session_cap_usd: 2 });
@@ -718,7 +776,10 @@ describe("h2hRunner execution, metering, validation, confinement, cache pins, an
         { id: "session-1", reserve: 2_000_000, settle: 350_000 },
         { id: "session-2", reserve: 2_000_000, settle: 427_000 },
       ]);
-      const rows = s.tasks.map((t) => ({ model: "claude-opus-5-5", arm: "candidate", task: t, trial: 1, session: fakeSession(t, "gstack", { cost_usd: 0.4 }), score: fakeScore(t, "gstack", "clean_fix") }));
+      const rows = [
+        { model: "claude-opus-5-5", arm: "candidate", task: s.tasks[0]!, trial: 1, session: fakeSession(s.tasks[0]!, "gstack", { cost_usd: 0.35 }), score: fakeScore(s.tasks[0]!, "gstack", "clean_fix") },
+        { model: "claude-opus-5-5", arm: "candidate", task: s.tasks[1]!, trial: 1, session: fakeSession(s.tasks[1]!, "gstack", { cost_usd: 0.427 }), score: fakeScore(s.tasks[1]!, "gstack", "clean_fix") },
+      ];
       writeFileSync(join(ubiOkDir, "results.jsonl"), rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
       return 0;
     };
@@ -786,8 +847,8 @@ describe("h2hRunner execution, metering, validation, confinement, cache pins, an
         expect(reqData.cells[0]!.cell_id).not.toBe(reqData.cells[1]!.cell_id);
         meterCells(o.env.LEDGER!, o.env.ITEM!, [{ id: "m1", reserve: 1_000_000, settle: 200_000 }, { id: "m2", reserve: 1_000_000, settle: 300_000 }]);
         const rows = [
-          { model: "anthropic/claude-opus-5-5", arm: "candidate", task: s.tasks[0], trial: 1, session: fakeSession(s.tasks[0]!, "gstack", { cost_usd: 0.2 }), score: fakeScore(s.tasks[0]!, "gstack", "clean_fix") },
-          { model: "anthropic:claude-opus-5-5", arm: "candidate", task: s.tasks[0], trial: 1, session: fakeSession(s.tasks[0]!, "gstack", { cost_usd: 0.3 }), score: fakeScore(s.tasks[0]!, "gstack", "no_fix") },
+          { model: "anthropic/claude-opus-5-5", arm: "candidate", task: s.tasks[0], trial: 1, session: fakeSession(s.tasks[0]!, "gstack", { model: "anthropic/claude-opus-5-5", cost_usd: 0.2 }), score: fakeScore(s.tasks[0]!, "gstack", "clean_fix") },
+          { model: "anthropic:claude-opus-5-5", arm: "candidate", task: s.tasks[0], trial: 1, session: fakeSession(s.tasks[0]!, "gstack", { model: "anthropic:claude-opus-5-5", cost_usd: 0.3 }), score: fakeScore(s.tasks[0]!, "gstack", "no_fix") },
         ];
         writeFileSync(join(collideDir, "results.jsonl"), rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
         return 0;
@@ -804,7 +865,10 @@ describe("h2hRunner execution, metering, validation, confinement, cache pins, an
       await h2hRunner(noInstallCfg, {
         root: s.root,
         exec: async (_argv, o) => {
-          meterCells(o.env.LEDGER!, o.env.ITEM!, [{ id: "s1", reserve: 1_000_000, settle: 200_000 }]);
+          meterCells(o.env.LEDGER!, o.env.ITEM!, [
+            { id: "s1", reserve: 1_000_000, settle: 500_000 },
+            { id: "s2", reserve: 1_000_000, settle: 500_000 },
+          ]);
           writeFileSync(join(d, "results.jsonl"), body);
           return 0;
         },
@@ -820,17 +884,78 @@ describe("h2hRunner execution, metering, validation, confinement, cache pins, an
     await expect(runBadBatch("null\n")).rejects.toThrow(/must be a JSON object/);
     await expect(runBadBatch("[]\n")).rejects.toThrow(/must be a JSON object/);
 
-    // Schema mismatches: session.unit, score.unit, invalid session.end, invalid score.outcome, negative cost_usd
-    const badSessionUnit = JSON.stringify({ model: "claude-opus-5-5", arm: "candidate", task: s.tasks[0], trial: 1, session: fakeSession(s.tasks[1]!, "gstack"), score: fakeScore(s.tasks[0]!, "gstack", "clean_fix") });
-    const badScoreUnit = JSON.stringify({ model: "claude-opus-5-5", arm: "candidate", task: s.tasks[0], trial: 1, session: fakeSession(s.tasks[0]!, "gstack"), score: fakeScore(s.tasks[1]!, "gstack", "clean_fix") });
-    const badEnd = JSON.stringify({ model: "claude-opus-5-5", arm: "candidate", task: s.tasks[0], trial: 1, session: fakeSession(s.tasks[0]!, "gstack", { end: "bogus" as H2hSession["end"] }), score: fakeScore(s.tasks[0]!, "gstack", "clean_fix") });
-    const badOutcome = JSON.stringify({ model: "claude-opus-5-5", arm: "candidate", task: s.tasks[0], trial: 1, session: fakeSession(s.tasks[0]!, "gstack"), score: fakeScore(s.tasks[0]!, "gstack", "passed" as H2hOutcome) });
+    // Schema & identity mismatches (#3, #6): session.unit, session.arm, session.model, score.unit, score.arm, session.end, score.outcome, negative cost_usd
+    const badSessionUnit = JSON.stringify({ model: "claude-opus-5-5", arm: "candidate", task: s.tasks[0], trial: 1, session: fakeSession(s.tasks[1]!, "gstack", { cost_usd: 0.1 }), score: fakeScore(s.tasks[0]!, "gstack", "clean_fix") });
+    const badSessionArm = JSON.stringify({ model: "claude-opus-5-5", arm: "candidate", task: s.tasks[0], trial: 1, session: fakeSession(s.tasks[0]!, "none", { cost_usd: 0.1 }), score: fakeScore(s.tasks[0]!, "gstack", "clean_fix") });
+    const badSessionModel = JSON.stringify({ model: "claude-opus-5-5", arm: "candidate", task: s.tasks[0], trial: 1, session: fakeSession(s.tasks[0]!, "gstack", { model: "other-model", cost_usd: 0.1 }), score: fakeScore(s.tasks[0]!, "gstack", "clean_fix") });
+    const badScoreUnit = JSON.stringify({ model: "claude-opus-5-5", arm: "candidate", task: s.tasks[0], trial: 1, session: fakeSession(s.tasks[0]!, "gstack", { cost_usd: 0.1 }), score: fakeScore(s.tasks[1]!, "gstack", "clean_fix") });
+    const badScoreArm = JSON.stringify({ model: "claude-opus-5-5", arm: "candidate", task: s.tasks[0], trial: 1, session: fakeSession(s.tasks[0]!, "gstack", { cost_usd: 0.1 }), score: fakeScore(s.tasks[0]!, "none", "clean_fix") });
+    const badEnd = JSON.stringify({ model: "claude-opus-5-5", arm: "candidate", task: s.tasks[0], trial: 1, session: fakeSession(s.tasks[0]!, "gstack", { end: "bogus" as H2hSession["end"], cost_usd: 0.1 }), score: fakeScore(s.tasks[0]!, "gstack", "clean_fix") });
+    const badOutcome = JSON.stringify({ model: "claude-opus-5-5", arm: "candidate", task: s.tasks[0], trial: 1, session: fakeSession(s.tasks[0]!, "gstack", { cost_usd: 0.1 }), score: fakeScore(s.tasks[0]!, "gstack", "passed" as H2hOutcome) });
     const badCost = JSON.stringify({ model: "claude-opus-5-5", arm: "candidate", task: s.tasks[0], trial: 1, session: fakeSession(s.tasks[0]!, "gstack", { cost_usd: -1 }), score: fakeScore(s.tasks[0]!, "gstack", "clean_fix") });
     await expect(runBadBatch(badSessionUnit + "\n" + row1 + "\n")).rejects.toThrow(/session\.unit .* does not match planned task/);
+    await expect(runBadBatch(badSessionArm + "\n" + row1 + "\n")).rejects.toThrow(/session\.arm .* does not match planned arm/);
+    await expect(runBadBatch(badSessionModel + "\n" + row1 + "\n")).rejects.toThrow(/session\.model .* does not match planned model/);
     await expect(runBadBatch(badScoreUnit + "\n" + row1 + "\n")).rejects.toThrow(/score\.unit .* does not match planned task/);
+    await expect(runBadBatch(badScoreArm + "\n" + row1 + "\n")).rejects.toThrow(/score\.arm .* does not match planned arm/);
     await expect(runBadBatch(badEnd + "\n" + row1 + "\n")).rejects.toThrow(/invalid session\.end/);
     await expect(runBadBatch(badOutcome + "\n" + row1 + "\n")).rejects.toThrow(/invalid score\.outcome/);
     await expect(runBadBatch(badCost + "\n" + row1 + "\n")).rejects.toThrow(/invalid cost_usd/);
+
+    // #4 Clean none home: persistent arm_homes/none is ignored in favor of req.dir/homes/none, and a non-empty req.dir/homes/none is refused
+    const pollutedHomes = join(scratch(), "polluted-homes");
+    populateArmHome(join(pollutedHomes, "best-" + SHA(1).slice(0, 12)));
+    populateArmHome(join(pollutedHomes, "none"));
+    const noneIsoCfg = h2hLoop(s.unitsDir, [s.tasks[0]!], [s.digests[0]!], {}, { arm_homes: pollutedHomes });
+    const noneIsoDir = scratch();
+    let seenNoneHome = "";
+    await h2hRunner(noneIsoCfg, {
+      root: s.root,
+      exec: async (_argv, o) => {
+        const reqData = JSON.parse(readFileSync(o.env.WORKBENCH_REQUEST!, "utf8")) as { arms: { role: string; home: string }[] };
+        seenNoneHome = reqData.arms[0]!.home;
+        meterCells(o.env.LEDGER!, o.env.ITEM!, [{ id: "n1", reserve: 1_000_000, settle: 200_000 }]);
+        const row = { model: "claude-opus-5-5", arm: "none", task: s.tasks[0], trial: 1, session: fakeSession(s.tasks[0]!, "none", { cost_usd: 0.2 }), score: fakeScore(s.tasks[0]!, "none", "clean_fix") };
+        writeFileSync(join(noneIsoDir, "results.jsonl"), JSON.stringify(row) + "\n");
+        return 0;
+      },
+    }).run(makeReq(noneIsoDir, { arms: [{ role: "none", sha: null }], tasks: [s.tasks[0]!] }));
+    expect(seenNoneHome).toBe(join(noneIsoDir, "homes", "none"));
+    expect(seenNoneHome).not.toContain(pollutedHomes);
+    const dirtyNoneDir = scratch();
+    mkdirSync(join(dirtyNoneDir, "homes", "none"), { recursive: true });
+    writeFileSync(join(dirtyNoneDir, "homes", "none", "stale.json"), "{}\n");
+    await expect(h2hRunner(noneIsoCfg, { root: s.root, exec: async () => 0 }).run(makeReq(dirtyNoneDir, { arms: [{ role: "none", sha: null }], tasks: [s.tasks[0]!] }))).rejects.toThrow(/baseline none home .* is not empty/);
+
+    // #9 Per-cell fallback archives confined session.tree_bundle (tree.tar) and refuses escaping tree_bundle paths
+    const bundleDir = scratch();
+    const bundleSessions = await h2hRunner(noInstallCfg, {
+      root: s.root,
+      exec: async (_argv, o) => {
+        const reqData = JSON.parse(readFileSync(o.env.WORKBENCH_REQUEST!, "utf8")) as { cells: { out_dir: string; task: string }[] };
+        meterCells(o.env.LEDGER!, o.env.ITEM!, [{ id: "b1", reserve: 1_000_000, settle: 200_000 }]);
+        const cell0 = reqData.cells[0]!;
+        mkdirSync(cell0.out_dir, { recursive: true });
+        writeFileSync(join(cell0.out_dir, "session.json"), JSON.stringify(fakeSession(cell0.task, "gstack", { cost_usd: 0.2, tree_bundle: "tree.tar" })));
+        writeFileSync(join(cell0.out_dir, "score.json"), JSON.stringify(fakeScore(cell0.task, "gstack", "clean_fix")));
+        writeFileSync(join(cell0.out_dir, "tree.tar"), "tar-bytes");
+        return 0;
+      },
+    }).run(makeReq(bundleDir, { tasks: [s.tasks[0]!] }));
+    expect(bundleSessions[0]!.files.some((f) => f.endsWith("/tree.tar"))).toBe(true);
+
+    const escapeBundleDir = scratch();
+    await expect(h2hRunner(noInstallCfg, {
+      root: s.root,
+      exec: async (_argv, o) => {
+        const reqData = JSON.parse(readFileSync(o.env.WORKBENCH_REQUEST!, "utf8")) as { cells: { out_dir: string; task: string }[] };
+        meterCells(o.env.LEDGER!, o.env.ITEM!, [{ id: "b1", reserve: 1_000_000, settle: 200_000 }]);
+        const cell0 = reqData.cells[0]!;
+        mkdirSync(cell0.out_dir, { recursive: true });
+        writeFileSync(join(cell0.out_dir, "session.json"), JSON.stringify(fakeSession(cell0.task, "gstack", { cost_usd: 0.2, tree_bundle: "../../../../etc/hosts" })));
+        return 0;
+      },
+    }).run(makeReq(escapeBundleDir, { tasks: [s.tasks[0]!] }))).rejects.toThrow(/escapes run directory/);
 
     // Fallback per-cell dir with truncated score.json throws clean contextual error
     const truncDir = scratch();
@@ -862,7 +987,7 @@ describe("h2hRunner execution, metering, validation, confinement, cache pins, an
     await expect(h2hRunner(noInstallCfg, {
       root: s.root,
       exec: async (_argv, o) => {
-        meterCells(o.env.LEDGER!, o.env.ITEM!, [{ id: "s1", reserve: 1_000_000, settle: 200_000 }]);
+        meterCells(o.env.LEDGER!, o.env.ITEM!, [{ id: "s1", reserve: 1_000_000, settle: 420_000 }]);
         const row = { model: "claude-opus-5-5", arm: "candidate", task: s.tasks[0], trial: 1, session: fakeSession(s.tasks[0]!, "gstack"), score: fakeScore(s.tasks[0]!, "gstack", "clean_fix"), files: [symEscape] };
         writeFileSync(join(symDir, "results.jsonl"), JSON.stringify(row) + "\n");
         return 0;
@@ -878,7 +1003,11 @@ describe("h2hRunner execution, metering, validation, confinement, cache pins, an
     mkdirSync(join(s.root, "lanes/outcome-skills/h2h/score"), { recursive: true });
     writeFileSync(scorerPath, "export const v = 1;\n");
 
-    const cfg = h2hLoop(s.unitsDir, s.tasks, s.digests, {}, { arm_homes: homesRoot });
+    const driverPath = join(s.root, "local-driver.ts");
+    const installPath = join(s.root, "local-install.ts");
+    writeFileSync(driverPath, "export const d = 1;\n");
+    writeFileSync(installPath, "export const i = 1;\n");
+    const cfg = h2hLoop(s.unitsDir, s.tasks, s.digests, {}, { arm_homes: homesRoot, run_argv: ["bun", driverPath], install_argv: ["bun", installPath] });
     const m = cfg.models[0]!;
     const key = (c = cfg, sha: string | null = SHA(1)) => armKey(h2hRunner(c, { root: s.root }), m, { role: sha ? "best" : "none", sha }, "slice-digest", 1).sha256;
     const baseKey = key();
@@ -912,7 +1041,15 @@ describe("h2hRunner execution, metering, validation, confinement, cache pins, an
     expect(afterScorer).not.toBe(afterIssue);
 
     writeFileSync(s.manifestPath, readFileSync(s.manifestPath, "utf8").replace('"bug"', '"feature"'));
-    expect(key()).not.toBe(afterScorer);
+    const afterManifest = key();
+    expect(afterManifest).not.toBe(afterScorer);
+
+    // #5 Editing local run_argv or install_argv script bytes invalidates cache
+    writeFileSync(driverPath, "export const d = 2;\n");
+    const afterDriver = key();
+    expect(afterDriver).not.toBe(afterManifest);
+    writeFileSync(installPath, "export const i = 2;\n");
+    expect(key()).not.toBe(afterDriver);
   });
 
   test("compare open + compare try with baseline_seeding per-arm blocks unexposed smoke, then caches none and best across tries and preserves outcome_classes", async () => {
@@ -935,7 +1072,7 @@ describe("h2hRunner execution, metering, validation, confinement, cache pins, an
       const isGood = cell.arm.sha === GOOD;
       const idx = Number(cell.task.split("-").at(-1)!);
       if (role !== "none" && !(unexposedSmoke && role === "candidate")) {
-        transcriptBuilder().hook("UserPromptSubmit", "Keep diff minimal.").say("Done.").write(join(cell.out_dir, "sdk-messages.jsonl"));
+        transcriptBuilder().hook("UserPromptSubmit", "gstack bug-fix discipline (UserPromptSubmit hook; event=bug-nudge): Keep diff minimal.").say("Done.").write(join(cell.out_dir, "sdk-messages.jsonl"));
       } else {
         transcriptBuilder().init(["investigate"]).user("Fix the bug.").say("Done.").write(join(cell.out_dir, "sdk-messages.jsonl"));
       }

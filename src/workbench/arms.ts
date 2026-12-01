@@ -607,12 +607,52 @@ function resolveArmHomesPath(armHomes: string, root: string): string {
   return resolve(root, expanded);
 }
 
+function resolveRealTarget(target: string, depth = 0): string {
+  const abs = resolve(target);
+  if (depth > 16) return abs;
+  const tail: string[] = [];
+  let cur = abs;
+  while (!existsSync(cur)) {
+    try {
+      const st = lstatSync(cur);
+      if (st.isSymbolicLink()) {
+        const linked = resolve(dirname(cur), readlinkSync(cur));
+        return resolveRealTarget(tail.length ? join(linked, ...tail) : linked, depth + 1);
+      }
+    } catch {}
+    const parent = dirname(cur);
+    if (parent === cur) return abs;
+    tail.unshift(basename(cur));
+    cur = parent;
+  }
+  return tail.length ? join(realpathSync(cur), ...tail) : realpathSync(cur);
+}
+
 function hostClaudeProblem(armHomes: string | undefined, root: string): string | null {
   if (!armHomes) return null;
-  const home = resolve(homedir());
-  const resolved = resolveArmHomesPath(armHomes, root);
-  const claude = join(home, ".claude");
-  if (resolved === home || resolved === claude || resolved.startsWith(claude + sep)) return "runner.arm_homes (" + resolved + ") must be an isolated directory and must never touch host ~/.claude";
+  const homeLex = resolve(homedir());
+  const homeReal = resolveRealTarget(homeLex);
+  const claudeLex = join(homeLex, ".claude");
+  const claudeReal = resolveRealTarget(claudeLex);
+  const claudeUnderReal = join(homeReal, ".claude");
+  const touchesHostClaude = (p: string) =>
+    p === homeLex || p === homeReal ||
+    p === claudeLex || p.startsWith(claudeLex + sep) ||
+    p === claudeReal || p.startsWith(claudeReal + sep) ||
+    p === claudeUnderReal || p.startsWith(claudeUnderReal + sep);
+  const resolvedLex = resolveArmHomesPath(armHomes, root);
+  const resolvedReal = resolveRealTarget(resolvedLex);
+  if (touchesHostClaude(resolvedLex) || touchesHostClaude(resolvedReal)) {
+    return "runner.arm_homes (" + resolvedReal + ") must be an isolated directory and must never touch host ~/.claude";
+  }
+  if (existsSync(resolvedReal) && statSync(resolvedReal).isDirectory()) {
+    for (const ent of readdirSync(resolvedReal, { withFileTypes: true })) {
+      const childReal = resolveRealTarget(join(resolvedReal, ent.name));
+      if (touchesHostClaude(childReal)) {
+        return "runner.arm_homes child " + ent.name + " (" + childReal + ") resolves inside host ~/.claude";
+      }
+    }
+  }
   return null;
 }
 
@@ -700,7 +740,6 @@ function resolveH2hExposure(o: {
   transcriptFiles: string[];
   fallback: Exposure | null;
   skillName: string;
-  prompt: string;
 }): { opened: boolean; procedure: boolean; markers: string[] } {
   if (o.role === "none") return { opened: false, procedure: false, markers: [] };
   const skill = {
@@ -711,7 +750,7 @@ function resolveH2hExposure(o: {
   };
   if (o.transcriptFiles.length) {
     const e = o.strict
-      ? readStrictExposure(o.h2hArm, o.entry, o.transcriptFiles, { skill, prompt: o.prompt, host: o.host })
+      ? readStrictExposure(o.h2hArm, o.entry, o.transcriptFiles, { skill, host: o.host })
       : exposure(o.h2hArm, o.entry, readEvents(o.transcriptFiles));
     return { opened: e.loaded, procedure: e.procedure, markers: e.markers };
   }
@@ -787,13 +826,20 @@ function validCostMicros(session: H2hSession, label: string): number {
   return Math.round(session.cost_usd * 1_000_000);
 }
 
-function validateH2hCellOutput(cell: { cellId: string; task: string }, out: H2hCellOutput): void {
+function validateH2hCellOutput(cell: { cellId: string; task: string; model: LoopConfig["models"][number]; arm: { role: ArmRole } }, out: H2hCellOutput): void {
   const s = out.session;
+  const expectedArm: H2hArm = cell.arm.role === "none" ? "none" : "gstack";
   if (!s || typeof s !== "object" || Array.isArray(s)) {
     throw new Error("h2h cell " + cell.cellId + " missing valid session object");
   }
   if (s.unit !== cell.task) {
     throw new Error("h2h cell " + cell.cellId + " session.unit " + JSON.stringify(s.unit) + " does not match planned task " + JSON.stringify(cell.task));
+  }
+  if (s.arm !== expectedArm) {
+    throw new Error("h2h cell " + cell.cellId + " session.arm " + JSON.stringify(s.arm) + " does not match planned arm " + JSON.stringify(expectedArm));
+  }
+  if (s.model !== cell.model.id) {
+    throw new Error("h2h cell " + cell.cellId + " session.model " + JSON.stringify(s.model) + " does not match planned model " + JSON.stringify(cell.model.id));
   }
   if (typeof s.end !== "string" || !H2H_SESSION_ENDS.has(s.end)) {
     throw new Error("h2h cell " + cell.cellId + " has invalid session.end " + JSON.stringify(s.end));
@@ -809,6 +855,9 @@ function validateH2hCellOutput(cell: { cellId: string; task: string }, out: H2hC
     }
     if (sc.unit !== cell.task) {
       throw new Error("h2h cell " + cell.cellId + " score.unit " + JSON.stringify(sc.unit) + " does not match planned task " + JSON.stringify(cell.task));
+    }
+    if (sc.arm !== expectedArm) {
+      throw new Error("h2h cell " + cell.cellId + " score.arm " + JSON.stringify(sc.arm) + " does not match planned arm " + JSON.stringify(expectedArm));
     }
     if (sc.outcome !== null && (typeof sc.outcome !== "string" || !H2H_OUTCOMES.has(sc.outcome))) {
       throw new Error("h2h cell " + cell.cellId + " has invalid score.outcome " + JSON.stringify(sc.outcome));
@@ -828,12 +877,20 @@ interface H2hLedgerRow {
 function readL1Rows(ledger: string): H2hLedgerRow[] {
   if (!existsSync(ledger)) return [];
   const rows: H2hLedgerRow[] = [];
-  for (const line of readFileSync(ledger, "utf8").split("\n")) {
+  const lines = readFileSync(ledger, "utf8").split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
     if (!line.trim()) continue;
+    let parsed: unknown;
     try {
-      const parsed = JSON.parse(line);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) rows.push(parsed as H2hLedgerRow);
-    } catch {}
+      parsed = JSON.parse(line);
+    } catch (e) {
+      throw new Error("h2h ledger " + ledger + " line " + (i + 1) + " is not valid JSON: " + (e as Error).message);
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("h2h ledger " + ledger + " line " + (i + 1) + " must be a JSON object");
+    }
+    rows.push(parsed as H2hLedgerRow);
   }
   return rows;
 }
@@ -843,8 +900,41 @@ function isVmRowId(id: string, loopId: string): boolean {
   return id.startsWith(prefix) && /^vm(-\d+)?$/.test(id.slice(prefix.length));
 }
 
+function meteredSessionSummary(ledger: string, loopId: string): { count: number; totalMicros: number } {
+  const reserves = new Map<string, number>();
+  const settledIds = new Set<string>();
+  const allIds = new Set<string>();
+  let settledMicros = 0;
+  for (const row of readL1Rows(ledger)) {
+    if (typeof row.id !== "string" || isVmRowId(row.id, loopId)) continue;
+    if (row.kind === "reserve" && typeof row.usd_micros === "number" && Number.isSafeInteger(row.usd_micros) && row.usd_micros >= 0) {
+      reserves.set(row.id, row.usd_micros);
+      allIds.add(row.id);
+    } else if (row.kind === "settle" && typeof row.usd_micros === "number" && Number.isSafeInteger(row.usd_micros) && row.usd_micros >= 0) {
+      settledMicros += row.usd_micros;
+      settledIds.add(row.id);
+      allIds.add(row.id);
+    }
+  }
+  let openReserveMicros = 0;
+  for (const [id, micros] of reserves) if (!settledIds.has(id)) openReserveMicros += micros;
+  return { count: allIds.size, totalMicros: settledMicros + openReserveMicros };
+}
+
 function hasMeteredSessionRows(ledger: string, loopId: string): boolean {
-  return readL1Rows(ledger).some((row) => (row.kind === "reserve" || row.kind === "settle") && typeof row.id === "string" && !isVmRowId(row.id, loopId));
+  try {
+    return meteredSessionSummary(ledger, loopId).count > 0;
+  } catch {
+    return false;
+  }
+}
+
+function argvScriptPin(argv: readonly string[] | undefined, root: string): { script: string; sha256: string | null } | null {
+  if (!argv || !argv.length) return null;
+  const script = graderScript(argv);
+  if (!script) return null;
+  const full = resolve(root, script);
+  return { script, sha256: existsSync(full) && statSync(full).isFile() ? fileSha(full) : null };
 }
 
 function settledLedgerIds(ledger: string): Set<string> {
@@ -922,8 +1012,9 @@ export function h2hRunner(
   const ledgerOf = (dir: string) => join(dir, "h2h-ledger.jsonl");
   const codeHash = (files: readonly string[]) => sha(canonical(files.map((f) => [f, fileSha(resolve(o.root, f))])));
   const armHomeDir = (req: ArmRequest, arm: { role: ArmRole; sha: string | null }) => {
+    if (arm.role === "none") return join(req.dir, "homes", "none");
     const base = r.arm_homes ? resolveArmHomesPath(r.arm_homes, o.root) : join(req.dir, "homes");
-    return join(base, arm.role === "none" ? "none" : arm.role + "-" + (arm.sha ?? "none").slice(0, 12));
+    return join(base, arm.role + "-" + (arm.sha ?? "none").slice(0, 12));
   };
   const armSpecRef = (sha40: string | null) => (sha40 === null ? null : gstackRepo + "@" + sha40);
   const cellCap = (allowanceUsd: number) => Math.min(r.per_session_cap_usd ?? allowanceUsd, allowanceUsd);
@@ -937,9 +1028,10 @@ export function h2hRunner(
       }
     : undefined;
 
-  const entryFor = (unitSet: H2hUnitSet, task: string): Entry => {
+  const resolveEntry = (unitSet: H2hUnitSet, task: string): Entry | null => {
     const raw = unitSet.manifestUnits?.get(task)?.entry;
-    return raw === "feature" || raw === "bug" ? raw : (r.default_entry ?? "bug");
+    if (raw === "feature" || raw === "bug") return raw;
+    return r.default_entry ?? null;
   };
 
   const unitSetPin = () => {
@@ -959,7 +1051,7 @@ export function h2hRunner(
       }
       return {
         id,
-        entry: entryFor(set, id),
+        entry: resolveEntry(set, id) ?? "unset",
         unit_json_sha256: unitJson ? fileSha(unitJson) : "invalid",
         issue_md_sha256: issueMd && existsSync(issueMd) ? fileSha(issueMd) : null,
         session_image_sha256: sessionImg && existsSync(sessionImg) ? fileSha(sessionImg) : null,
@@ -975,7 +1067,7 @@ export function h2hRunner(
     if (!existsSync(dir) || !statSync(dir).isDirectory()) return null;
     const pins: Record<string, string> = {};
     for (const ent of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-      if (!ent.isDirectory() || ent.name.startsWith("candidate-")) continue;
+      if (!ent.isDirectory() || ent.name === "none" || ent.name.startsWith("candidate-")) continue;
       pins[ent.name] = hashDirectoryTree(join(dir, ent.name)).sha256;
     }
     return pins;
@@ -1010,10 +1102,12 @@ export function h2hRunner(
           evals_sha: r.evals_sha,
           gstack_repo: gstackRepo,
           install_argv: r.install_argv ?? null,
+          install_script: argvScriptPin(r.install_argv, o.root),
           run_argv: r.run_argv,
+          run_script: argvScriptPin(r.run_argv, o.root),
           arm_homes_sha256: armHomesPin(),
           install_sha256: codeHash(H2H_INSTALL_FILES),
-          default_entry: r.default_entry ?? "bug",
+          default_entry: r.default_entry ?? null,
         },
         host_version: m.host,
         adapter_sha256: { evals_sha: r.evals_sha, runner_sha256: codeHash(H2H_RUNNER_FILES) },
@@ -1062,6 +1156,7 @@ export function h2hRunner(
         const dir = resolveSafeUnitDir(set.baseDir, id);
         if (!dir) return sliceLabel + " names unsafe unit id " + JSON.stringify(id) + " (must not escape units_dir)";
         if (set.manifestUnits && !set.manifestUnits.has(id)) return sliceLabel + " names unit " + JSON.stringify(id) + " which is missing from unit manifest " + set.manifestPath;
+        if (resolveEntry(set, id) === null) return sliceLabel + " unit " + JSON.stringify(id) + " has no bug/feature entry in units.json and runner.default_entry is not set; provide units.json with per-unit entries or set runner.default_entry explicitly";
         if (!existsSync(join(dir, "unit.json"))) return sliceLabel + " unit " + JSON.stringify(id) + " has no staged sm-unit.v1 directory at " + dir;
         let u: SmUnit;
         try {
@@ -1107,13 +1202,15 @@ export function h2hRunner(
       const loaded = loadH2hUnitSet(r.units_dir, o.root);
       if (!loaded.ok) throw new Error(loaded.error);
       const { set } = loaded;
-      const units = new Map<string, { dir: string; unit: SmUnit; entry: Entry; issue: string }>();
+      const units = new Map<string, { dir: string; unit: SmUnit; entry: Entry }>();
       for (const task of req.tasks) {
         const dir = resolveSafeUnitDir(set.baseDir, task);
         if (!dir) throw new Error("h2h runner refused unsafe task id " + JSON.stringify(task));
         if (set.manifestUnits && !set.manifestUnits.has(task)) throw new Error("h2h runner refused unit " + JSON.stringify(task) + " missing from " + set.manifestPath);
+        const entry = resolveEntry(set, task);
+        if (entry === null) throw new Error("h2h runner refused unit " + JSON.stringify(task) + " with no bug/feature entry in units.json and no runner.default_entry");
         const unit = readUnit(dir);
-        units.set(task, { dir, unit, entry: entryFor(set, task), issue: existsSync(join(dir, "issue.md")) ? readFileSync(join(dir, "issue.md"), "utf8") : "" });
+        units.set(task, { dir, unit, entry });
       }
       mkdirSync(req.dir, { recursive: true });
       const reqRootAbs = resolve(req.dir);
@@ -1124,7 +1221,12 @@ export function h2hRunner(
       const armHomes = new Map<ArmRole, string>();
       for (const arm of req.arms) {
         const dir = armHomeDir(req, arm);
-        if (arm.role === "none" || !r.arm_homes || r.install_argv) mkdirSync(dir, { recursive: true });
+        if (arm.role === "none") {
+          mkdirSync(dir, { recursive: true });
+          if (readdirSync(dir).length > 0) throw new Error("h2h baseline none home " + dir + " is not empty; refusing to run baseline with leftover files");
+        } else if (!r.arm_homes || r.install_argv) {
+          mkdirSync(dir, { recursive: true });
+        }
         armHomes.set(arm.role, dir);
       }
 
@@ -1198,11 +1300,15 @@ export function h2hRunner(
         const outcome = out.score?.outcome ?? null;
         const value = failure === null && outcome !== null ? (outcome === "clean_fix" ? 1 : 0) : null;
         const transcriptFiles = h2hTranscriptFiles(reqRootAbs, reqRootReal, cell.runDir, cell.outDir, out.session, out.transcript);
-        const exp = resolveH2hExposure({ role: cell.arm.role, h2hArm, host: cell.model.host, entry: u.entry, strict, transcriptFiles, fallback: out.session.exposure, skillName: c.skill.name, prompt: u.issue });
+        const exp = resolveH2hExposure({ role: cell.arm.role, h2hArm, host: cell.model.host, entry: u.entry, strict, transcriptFiles, fallback: out.session.exposure, skillName: c.skill.name });
         const gap = out.session.gap ?? out.score?.gap ?? undefined;
         const refused = out.session.reservation_refusals > 0 ? out.session.reservation_refusals : undefined;
+        const treeBundle = typeof out.session.tree_bundle === "string" && out.session.tree_bundle.trim()
+          ? (resolveConfinedFile(out.session.tree_bundle, reqRootAbs, reqRootReal, cell.runDir, "tree_bundle", false) ??
+             resolveConfinedFile(out.session.tree_bundle, reqRootAbs, reqRootReal, cell.outDir, "tree_bundle", false))
+          : null;
         const extraFiles = (out.files ?? []).map((p) => resolveConfinedFile(p, reqRootAbs, reqRootReal, cell.outDir, "artifact", true)!);
-        const defaults = [...defaultFiles, ...(homePinsFile ? [homePinsFile] : []), ledger]
+        const defaults = [...defaultFiles, ...(treeBundle ? [treeBundle] : []), ...(homePinsFile ? [homePinsFile] : []), ledger]
           .map((p) => resolveConfinedFile(p, reqRootAbs, reqRootReal, reqRootReal, "output", false))
           .filter((p): p is string => p !== null);
         const files = [...new Set([...defaults, ...extraFiles, ...transcriptFiles])];
@@ -1369,6 +1475,20 @@ export function h2hRunner(
           }
           byKey.set(cell.key, { model: cell.model.id, arm: cell.arm.role, task: cell.task, trial: cell.trial, session, score });
         }
+      }
+
+      let reportedMicros = 0;
+      let paidCells = 0;
+      for (const cell of cells) {
+        const row = byKey.get(cell.key)!;
+        validateH2hCellOutput(cell, { session: row.session, score: row.score ?? null, transcript: row.transcript, files: row.files });
+        const cost = validCostMicros(row.session, cell.cellId);
+        reportedMicros += cost;
+        if (cost > 0) paidCells++;
+      }
+      const metered = meteredSessionSummary(ledger, c.loop_id);
+      if (metered.count < paidCells || (reportedMicros > 0 && metered.totalMicros + cells.length < reportedMicros)) {
+        throw new UnsettledRun("h2h batch reported " + paidCells + " paid cell(s) totaling " + reportedMicros + " micros, but " + ledger + " only metered " + metered.count + " non-VM entry/entries totaling " + metered.totalMicros + " micros; holding lease open so unmetered spend cannot settle low", false);
       }
 
       return cells.map((cell) => {

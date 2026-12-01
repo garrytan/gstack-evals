@@ -267,7 +267,7 @@ function extractHookPayload(raw: unknown): { event: string | null; text: string 
   return { event: null, text: trimmed };
 }
 
-function strictHookMarkers(evs: readonly Ev[], prompt: string): string[] {
+function strictHookMarkers(evs: readonly Ev[], prompt: string, treatmentHook: (text: string) => boolean): string[] {
   const out: string[] = [];
   const promptTrim = prompt.trim();
   for (const e of evs) {
@@ -291,7 +291,7 @@ function strictHookMarkers(evs: readonly Ev[], prompt: string): string[] {
         );
         if (codexHook) {
           const text = str(rec.payload?.content).trim();
-          if (text && text !== "{}") {
+          if (text && text !== "{}" && treatmentHook(text)) {
             if (/SessionStart/i.test(text) && !/UserPromptSubmit/i.test(text)) out.push("hook:SessionStart");
             else out.push("hook:UserPromptSubmit");
           }
@@ -304,7 +304,7 @@ function strictHookMarkers(evs: readonly Ev[], prompt: string): string[] {
         if (typeof exitCode === "number" && exitCode !== 0) continue;
         const rawPayload = rec.data?.hookSpecificOutput?.additionalContext ?? rec.data?.additionalContext ?? rec.data?.output ?? rec.data?.stdout ?? rec.hookSpecificOutput?.additionalContext ?? rec.additionalContext ?? rec.output ?? rec.stdout ?? rec.attachment?.content ?? rec.attachment?.output ?? rec.attachment?.stdout ?? "";
         const { event: innerEvent, text } = extractHookPayload(rawPayload);
-        if (!text) continue;
+        if (!text || !treatmentHook(text)) continue;
         const event = outerEvent ?? innerEvent;
         if (event && /^UserPromptSubmit\b/i.test(event)) out.push("hook:UserPromptSubmit");
         else if (event && /^SessionStart\b/i.test(event)) out.push("hook:SessionStart");
@@ -319,14 +319,14 @@ function strictHookMarkers(evs: readonly Ev[], prompt: string): string[] {
     if (!harnessEnvelope) continue;
     for (const m of e.text.matchAll(/<user-prompt-submit-hook>([\s\S]*?)<\/user-prompt-submit-hook>/g)) {
       const inner = m[1]!.trim();
-      if (inner && inner !== "{}") out.push("hook:UserPromptSubmit");
+      if (inner && inner !== "{}" && treatmentHook(inner)) out.push("hook:UserPromptSubmit");
     }
     for (const m of e.text.matchAll(/<session-start-hook>([\s\S]*?)<\/session-start-hook>/g)) {
       const inner = m[1]!.trim();
-      if (inner && inner !== "{}") out.push("hook:SessionStart");
+      if (inner && inner !== "{}" && treatmentHook(inner)) out.push("hook:SessionStart");
     }
-    if (e.text.includes("gstack skill routing (UserPromptSubmit hook;") || /(?:^|\n)UserPromptSubmit hook (?:additional context|success):\s*\S/.test(e.text)) out.push("hook:UserPromptSubmit");
-    if (/(?:^|\n)SessionStart(?::[\w-]+)? hook (?:additional context|success):\s*\S/.test(e.text)) out.push("hook:SessionStart");
+    if ((e.text.includes("gstack skill routing (UserPromptSubmit hook;") || /(?:^|\n)UserPromptSubmit hook (?:additional context|success):\s*\S/.test(e.text)) && treatmentHook(e.text)) out.push("hook:UserPromptSubmit");
+    if (/(?:^|\n)SessionStart(?::[\w-]+)? hook (?:additional context|success):\s*\S/.test(e.text) && treatmentHook(e.text)) out.push("hook:SessionStart");
   }
   return [...new Set(out)];
 }
@@ -406,9 +406,26 @@ export function strictExposure(arm: H2hArm, _entry: Entry, evs: Ev[], o: StrictE
     return packSkills.has(leaf);
   };
 
+  const treatmentHook = (text: string): boolean => {
+    if (o.skill?.sentinel && text.includes(o.skill.sentinel)) return true;
+    if (pack === "gstack") {
+      if (text.includes("gstack bug-fix discipline") || text.includes("gstack skill routing (UserPromptSubmit hook;") || /\bevent=bug-nudge\b/.test(text)) return true;
+      if (/\bgstack(?:\s+(?:hook|skill|discipline|routing|session|bug|preamble)|:[a-z0-9-]+)/i.test(text)) return true;
+      if (o.skill?.name) {
+        const esc = o.skill.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        if (new RegExp("(?:^|[^A-Za-z0-9_-])(?:/|gstack:)" + esc + "(?![A-Za-z0-9_-])").test(text)) return true;
+      }
+      return false;
+    }
+    if (pack === "ponystack") return text.includes("PONYSTACK ACTIVE") || text.includes("PONYSTACK PHASE:");
+    if (pack === "superpowers") return text.includes("You have superpowers.");
+    if (pm.strings.banner && text.includes(pm.strings.banner)) return true;
+    if (pm.plugin && new RegExp("\\b" + pm.plugin.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\b", "i").test(text)) return true;
+    return false;
+  };
   const prompt = o.prompt ?? firstUserPrompt(evs);
   const promptTrim = prompt.trim();
-  const strict: string[] = [...strictHookMarkers(evs, prompt)];
+  const strict: string[] = [...strictHookMarkers(evs, prompt, treatmentHook)];
   const home = o.skill?.home ?? SESSION_HOME;
   const skillRoots = [...new Set([...(o.skill?.roots ?? []), home + "/.claude/skills", home + "/.codex/skills", home + "/.agents/skills"])];
   const okSkillCallIds = new Set<string>();
