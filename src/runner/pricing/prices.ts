@@ -64,6 +64,8 @@ export interface ChatPrice extends TokenPrices {
   providers?: string[];
   /** OpenRouter only: the quantizations OpenRouter may route the model to. */
   quantizations?: string[];
+  /** OpenRouter only: require Zero Data Retention (provider.zdr: true) so Safety Retention endpoints are excluded. */
+  zdr?: boolean;
   /** OpenRouter only: the image price the pinned endpoint lists on OpenRouter's endpoints API, in its units, sent as max_price.image. OpenRouter's max-price filter drops an endpoint whose listed image price is above max_price.image, so a row whose endpoint lists one carries it; a row without one sends 0. */
   image?: number;
 }
@@ -121,15 +123,16 @@ export const OPENROUTER_MODELS: Record<string, ChatPrice> = {
   "x-ai/grok-4.7": { input: 2, output: 6, cache_read: 0.5, long: { above_input_tokens: 200_000, input: 4, output: 12, cache_read: 1 }, providers: ["xai"] },
   // DeepSeek V4 Pro, an amended R138 backup judge-panel family. OpenRouter's endpoints API
   // (https://openrouter.ai/api/v1/models/deepseek/deepseek-v4-pro/endpoints) and ZDR endpoints API
-  // (https://openrouter.ai/api/v1/endpoints/zdr), read 2026-12-01, list DeepInfra's zero-retention fp8 endpoint
-  // (deepinfra/fp8) at $1.30 input, $2.60 output and $0.10 cache read (with deepinfra/fp8/flex cheaper at $1.04/$2.08/$0.08
-  // and priority dearer at $1.95/$3.90/$0.15, which max_price leaves out). Pinned to deepinfra at fp8.
-  "deepseek/deepseek-v4-pro": { input: 1.3, output: 2.6, cache_read: 0.1, providers: ["deepinfra"], quantizations: ["fp8"] },
+  // (https://openrouter.ai/api/v1/endpoints/zdr), read 2026-12-01, list DeepInfra's standard zero-retention fp8 endpoint
+  // (deepinfra/fp8) at $1.30 input, $2.60 output and $0.10 cache read. Pinned to the exact deepinfra/fp8 endpoint slug
+  // with zdr: true (leaving out deepinfra/fp8/flex and deepinfra/fp8/priority, and refusing service_tier in the proxy).
+  "deepseek/deepseek-v4-pro": { input: 1.3, output: 2.6, cache_read: 0.1, providers: ["deepinfra/fp8"], quantizations: ["fp8"], zdr: true },
   // Meta Muse Spark 1.3, an amended R138 backup judge-panel family. OpenRouter's endpoints API
   // (https://openrouter.ai/api/v1/models/meta/muse-spark-1.3/endpoints) and ZDR endpoints API
   // (https://openrouter.ai/api/v1/endpoints/zdr), read 2026-12-01, list Google Vertex (google-vertex/global) as the
-  // zero-retention endpoint at $1.25 input, $4.25 output and $0.15 cache read, with no image fee. Pinned to google-vertex.
-  "meta/muse-spark-1.3": { input: 1.25, output: 4.25, cache_read: 0.15, providers: ["google-vertex"] },
+  // zero-retention endpoint at $1.25 input, $4.25 output and $0.15 cache read, with no image fee. Pinned to the exact
+  // google-vertex/global endpoint slug with zdr: true so Safety Retention endpoints are excluded.
+  "meta/muse-spark-1.3": { input: 1.25, output: 4.25, cache_read: 0.15, providers: ["google-vertex/global"], zdr: true },
 };
 
 /**
@@ -183,8 +186,8 @@ export const CHAT_PRICES: Record<string, ChatPrice> = {
   ...Object.fromEntries(Object.entries(TYPESAFE_MODELS).map(([id, price]) => [`typesafe:${id}`, price])),
 };
 
-/** The provider object the proxy sends with every OpenRouter call: the row's pinned providers and quantizations, if any, no provider that may train on or keep the data (data_collection deny), and its prices as the most OpenRouter may route to, at the long-prompt rates where those are higher (a prompt past the row's threshold is billed at them), with no per-request charge and no per-image charge above the row's listed image price (0 for a row that lists none). */
-export const openRouterRouting = (price: ChatPrice) => ({ ...(price.providers ? { only: price.providers, allow_fallbacks: false } : {}), ...(price.quantizations ? { quantizations: price.quantizations } : {}), data_collection: "deny" as const, max_price: { prompt: Math.max(price.input, price.long?.input ?? 0), completion: Math.max(price.output, price.long?.output ?? 0), request: 0, image: price.image ?? 0 } });
+/** The provider object the proxy sends with every OpenRouter call: the row's pinned providers, quantizations and ZDR flag, if any, no provider that may train on or keep the data (data_collection deny), and its prices as the most OpenRouter may route to, at the long-prompt rates where those are higher (a prompt past the row's threshold is billed at them), with no per-request charge and no per-image charge above the row's listed image price (0 for a row that lists none). */
+export const openRouterRouting = (price: ChatPrice) => ({ ...(price.providers ? { only: price.providers, allow_fallbacks: false } : {}), ...(price.quantizations ? { quantizations: price.quantizations } : {}), ...(price.zdr ? { zdr: true as const } : {}), data_collection: "deny" as const, max_price: { prompt: Math.max(price.input, price.long?.input ?? 0), completion: Math.max(price.output, price.long?.output ?? 0), request: 0, image: price.image ?? 0 } });
 
 /** A file part: OpenRouter fetches a URL in it, and parses a PDF it cannot pass to the model with a paid OCR engine. */
 const filePart = (value: unknown): boolean =>
@@ -220,13 +223,13 @@ function scheduleOf(id: string, row: ChatPrice): { at: number; price: DatedPrice
 function ratesAt(row: ChatPrice, schedule: { at: number; price: DatedPrices }[], at: number): DatedPrices {
   const entry = schedule.filter((e) => e.at <= at).at(-1);
   if (entry) return entry.price;
-  const { providers: _p, quantizations: _q, schedule: _s, ...own } = row;
+  const { providers: _p, quantizations: _q, zdr: _z, schedule: _s, ...own } = row;
   return own;
 }
 
 /** A dated rate set as a price row for one mode: the batch rates in batch mode (null when it has none), with the row's routing. */
 function asRow(row: ChatPrice, rates: DatedPrices, mode: PriceMode): ChatPrice | null {
-  const routing = { ...(row.providers ? { providers: row.providers } : {}), ...(row.quantizations ? { quantizations: row.quantizations } : {}), ...(rates.image === undefined ? {} : { image: rates.image }) };
+  const routing = { ...(row.providers ? { providers: row.providers } : {}), ...(row.quantizations ? { quantizations: row.quantizations } : {}), ...(row.zdr ? { zdr: true } : {}), ...(rates.image === undefined ? {} : { image: rates.image }) };
   const { long, batch, image: _i, ...base } = rates;
   if (mode === "standard") return { ...base, ...(long ? { long } : {}), ...routing };
   return batch ? { ...batch, ...routing } : null;

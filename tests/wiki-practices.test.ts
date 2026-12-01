@@ -333,15 +333,19 @@ describe("practice 5: the judge check", () => {
     const carbon = "Judge: google/gemini-4-carbon scores anthropic/claude-opus-5-5";
     const grok = "Judge: x-ai/grok-4.7 scores anthropic/claude-opus-5-5";
 
-    // Astra judge: old 2-family panel fails; adding Grok 4.7, DeepSeek V4 Pro, or Muse Spark 1.3 passes.
+    // Astra judge: old 2-family panel fails; deterministic priority backup (Grok 4.7) passes, while skipping ahead to DeepSeek/Muse without Panel exclude fails (matches seatVoters).
     expect(has(run(astra, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5")), "covering at least three distinct provider families")).toBe(true);
     expect(run(astra, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5, grok-4.7"))).toEqual([]);
     expect(run(astra, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5, grok-4-7"))).toEqual([]);
-    expect(run(astra, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5, deepseek-v4-pro"))).toEqual([]);
-    expect(run(astra, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5, muse-spark-1.3"))).toEqual([]);
+    expect(has(run(astra, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5, deepseek-v4-pro")), "naming exactly gemini-4-neon, gemini-4-carbon, claude-opus-5-5, grok-4.7")).toBe(true);
+    expect(has(run(astra, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5, muse-spark-1.3")), "naming exactly gemini-4-neon, gemini-4-carbon, claude-opus-5-5, grok-4.7")).toBe(true);
+    expect(run(astra, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5, deepseek-v4-pro", "Panel exclude: x-ai\n"))).toEqual([]);
     // Adding two backups when only 1 is needed or seating an unapproved backup fails.
     expect(has(run(astra, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5, grok-4.7, muse-spark-1.3")), "covering at least three distinct provider families")).toBe(true);
     expect(has(run(astra, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5, kimi-k3.1-pro")), "covering at least three distinct provider families")).toBe(true);
+    // Price-table judge ids and mistyped provider labs for panel models are rejected.
+    expect(has(run("Judge: openrouter:google/gemini-4-neon scores anthropic/claude-opus-5-5", panel("gpt-6.2-astra, claude-opus-5-5, grok-4.7")), "not a price id")).toBe(true);
+    expect(has(run("Judge: gooogle/gemini-4-neon scores anthropic/claude-opus-5-5", panel("gemini-4-neon, gemini-4-carbon, gpt-6.2-astra, claude-opus-5-5")), "whose provider lab is google, not gooogle")).toBe(true);
 
     // Opus judge: 3 families with backup passes; old 2-family fails.
     expect(run(opus, panel("gemini-4-neon, gemini-4-carbon, gpt-6.2-astra, grok-4.7"))).toEqual([]);

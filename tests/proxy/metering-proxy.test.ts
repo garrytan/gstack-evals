@@ -736,8 +736,8 @@ describe("OpenRouter route", () => {
     [DEEPSEEK]: '{"only":["inference-net"],"allow_fallbacks":false,"quantizations":["fp8"],"data_collection":"deny","max_price":{"prompt":0.08,"completion":0.55,"request":0,"image":0}}',
     [SOL]: '{"only":["openai"],"allow_fallbacks":false,"data_collection":"deny","max_price":{"prompt":4,"completion":15,"request":0,"image":0}}',
     [GROK]: '{"only":["xai"],"allow_fallbacks":false,"data_collection":"deny","max_price":{"prompt":4,"completion":12,"request":0,"image":0}}',
-    [DEEPSEEK_PRO]: '{"only":["deepinfra"],"allow_fallbacks":false,"quantizations":["fp8"],"data_collection":"deny","max_price":{"prompt":1.3,"completion":2.6,"request":0,"image":0}}',
-    [MUSE_SPARK]: '{"only":["google-vertex"],"allow_fallbacks":false,"data_collection":"deny","max_price":{"prompt":1.25,"completion":4.25,"request":0,"image":0}}',
+    [DEEPSEEK_PRO]: '{"only":["deepinfra/fp8"],"allow_fallbacks":false,"quantizations":["fp8"],"zdr":true,"data_collection":"deny","max_price":{"prompt":1.3,"completion":2.6,"request":0,"image":0}}',
+    [MUSE_SPARK]: '{"only":["google-vertex/global"],"allow_fallbacks":false,"zdr":true,"data_collection":"deny","max_price":{"prompt":1.25,"completion":4.25,"request":0,"image":0}}',
   };
   /** main's openRouterRouting at 5a01538, copied so a row with no image price can be held to it byte for byte. */
   const mainRouting = (price: (typeof CHAT_PRICES)[string]) => ({ ...(price.providers ? { only: price.providers, allow_fallbacks: false } : {}), ...(price.quantizations ? { quantizations: price.quantizations } : {}), data_collection: "deny" as const, max_price: { prompt: Math.max(price.input, price.long?.input ?? 0), completion: Math.max(price.output, price.long?.output ?? 0), request: 0, image: 0 } });

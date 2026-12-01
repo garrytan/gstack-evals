@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { judgeCacheKey, judgeRequest, panelRequest, PANEL_ROUTES } from "../../src/adapters/judge.ts";
 import { blindText, buildPackets, loadJudgeLabels, loadManifest, mintLabel, PanelError, REDACTED, shuffle, type PanelManifest } from "../../src/judge/packets.ts";
-import { MIN_PANEL_FAMILIES, normalizeFamily, PANEL_ALL_MODELS, PANEL_BACKUPS, PANEL_ROSTER, seatVoters, voterWeights, WEIGHTING_SCHEME } from "../../src/judge/roster.ts";
+import { capySubagentModel, MIN_PANEL_FAMILIES, normalizeFamily, PANEL_ALL_MODELS, PANEL_BACKUPS, PANEL_ROSTER, seatVoters, voterWeights, WEIGHTING_SCHEME } from "../../src/judge/roster.ts";
 
 const dirs: string[] = [];
 afterAll(() => dirs.forEach((d) => rmSync(d, { recursive: true, force: true })));
@@ -44,6 +44,19 @@ describe("roster (amended R138)", () => {
 
     expect(() => seatVoters("gpt-6.2-astra")).toThrow("<lab>/<model>");
     expect(() => seatVoters("openrouter/claude-opus-5-5")).toThrow("openrouter/<lab>/<model>");
+    // Price-table ids and mistyped provider labs for known panel models must never seat the judge's own family.
+    expect(() => seatVoters("openrouter:google/gemini-4-neon")).toThrow("openrouter/<lab>/<model>");
+    expect(() => seatVoters("gooogle/gemini-4-neon")).toThrow("whose provider lab is google, not gooogle");
+    expect(() => seatVoters("antropic/claude-opus-5-5")).toThrow("whose provider lab is anthropic, not antropic");
+    // Pre-2026-12-01 frozen plans with no excludeFamilies preserve the pre-amendment core roster.
+    expect(seatVoters("openai/gpt-6.2-astra", { frozen: "2026-11-30" })).toEqual([
+      "google/gemini-4-neon",
+      "google/gemini-4-carbon",
+      "anthropic/claude-opus-5-5",
+    ]);
+    expect(capySubagentModel("x-ai/grok-4.7")).toBe("xai/grok-4.7");
+    expect(capySubagentModel("google/gemini-4-neon")).toBe("google/gemini-4-neon");
+    expect(capySubagentModel("deepseek/deepseek-v4-pro")).toBe("deepseek/deepseek-v4-pro");
   });
 
   test("excludeFamilies drops tested/builder model families and backfills independent backups; refuses <3 remaining families", () => {
@@ -128,12 +141,12 @@ describe("adapter routes", () => {
     expect(panelRequest("deepseek/deepseek-v4-pro", "prompt", 4000, "medium")).toMatchObject({
       provider: "openrouter",
       route: "/v1/chat/completions",
-      body: { model: "deepseek/deepseek-v4-pro", max_tokens: 4000, reasoning: { effort: "medium" }, provider: { only: ["deepinfra"], quantizations: ["fp8"], allow_fallbacks: false, data_collection: "deny" } },
+      body: { model: "deepseek/deepseek-v4-pro", max_tokens: 4000, reasoning: { effort: "medium" }, provider: { only: ["deepinfra/fp8"], quantizations: ["fp8"], zdr: true, allow_fallbacks: false, data_collection: "deny" } },
     });
     expect(panelRequest("meta/muse-spark-1.3", "prompt", 4000, "medium")).toMatchObject({
       provider: "openrouter",
       route: "/v1/chat/completions",
-      body: { model: "meta/muse-spark-1.3", max_tokens: 4000, reasoning: { effort: "medium" }, provider: { only: ["google-vertex"], allow_fallbacks: false, data_collection: "deny" } },
+      body: { model: "meta/muse-spark-1.3", max_tokens: 4000, reasoning: { effort: "medium" }, provider: { only: ["google-vertex/global"], zdr: true, allow_fallbacks: false, data_collection: "deny" } },
     });
     expect(panelRequest("openai/gpt-6.2-astra", "p", 100, "medium")).toMatchObject({ provider: "openai", route: "/v1/responses", body: { model: "gpt-6.2-astra", reasoning: { effort: "medium" }, max_output_tokens: 100, store: false } });
     expect(panelRequest("anthropic/claude-opus-5-5", "p", 100, "medium")).toMatchObject({ provider: "anthropic", route: "/v1/messages", body: { model: "claude-opus-5-5", max_tokens: 100, output_config: { effort: "medium" } } });
@@ -141,9 +154,9 @@ describe("adapter routes", () => {
     expect(Object.keys(PANEL_ROUTES).sort()).toEqual([...PANEL_ALL_MODELS].sort());
   });
 
-  test("judgeRequest forwards reasoning.effort on OpenRouter when set and omits it when unset", () => {
+  test("judgeRequest leaves OpenRouter and Anthropic request bytes unchanged while panelRequest forwards OpenRouter effort", () => {
     expect(judgeRequest("openrouter", "google/gemini-4-argon", "p", 50)).toEqual({ model: "google/gemini-4-argon", messages: [{ role: "user", content: "p" }], max_tokens: 50 });
-    expect(judgeRequest("openrouter", "google/gemini-4-neon", "p", 50, "medium")).toEqual({ model: "google/gemini-4-neon", messages: [{ role: "user", content: "p" }], max_tokens: 50, reasoning: { effort: "medium" } });
+    expect(judgeRequest("openrouter", "google/gemini-4-neon", "p", 50, "medium")).toEqual({ model: "google/gemini-4-neon", messages: [{ role: "user", content: "p" }], max_tokens: 50 });
     expect(judgeRequest("anthropic", "claude-opus-5-5", "p")).toEqual({ model: "claude-opus-5-5", messages: [{ role: "user", content: "p" }] });
     expect(judgeRequest("anthropic", "claude-opus-5-5", "p", 50, "medium")).toEqual({ model: "claude-opus-5-5", messages: [{ role: "user", content: "p" }], max_tokens: 50 });
   });
@@ -183,7 +196,15 @@ describe("blinding", () => {
       "/tmp/run-42/out.log",
       ["", "home", "alice", "project", "src", "auth.ts"].join("/"),
       ["", "Users", "bob", "project", "src", "auth.ts"].join("/"),
+      "/logs/agent/dr/meter.json",
+      "/app/runs/01/output.json",
+      "/data/gstack-evals/runs/abc/output.json",
       "runs/01/output.json",
+      "../../runs/01/out.json",
+      "./out/runs/01/output.json",
+      "out/runs/openai_gpt-6.2-sol/baseline/01/transcript.json",
+      "results/runs/r1-t1/transcript.json",
+      "gstack-evals/runs/01/output.json",
       "artifacts/runs/01/output.json",
       "tries/3/trial.json",
       "artifacts/tries/3/trial.json",
@@ -194,6 +215,12 @@ describe("blinding", () => {
       "repo/.gstack/pregate.json",
     ];
     for (const p of redactCases) expect(blindText("See " + p + " here.", [])).toBe("See " + REDACTED + " here.");
+    const homeRun = ["", "home", "alice", "runs", "42", "result.json"].join("/");
+    const homeRpt = ["", "home", "alice", "report.txt"].join("/");
+    expect(blindText("|" + homeRun + "|", [])).toBe("|" + REDACTED + "|");
+    expect(blindText("|" + homeRpt + "|", [])).toBe("|" + REDACTED + "|");
+    expect(blindText("|src/auth.ts|", [])).toBe("|src/auth.ts|");
+    expect(blindText("folder openai_gpt-6.2-sol and out/runs/openai_gpt-6.2-sol/", ["openai/gpt-6.2-sol"])).not.toContain("gpt-6.2-sol");
     expect(blindText("Check **runs/01/output.json** and _runs/02/out.txt_ and **/work/task/src/auth.ts**.", [])).toBe(
       "Check **" + REDACTED + "** and _" + REDACTED + "_ and **" + REDACTED + "**.",
     );
@@ -271,10 +298,13 @@ describe("blinding", () => {
       { id: "anchor-p", arm: null, text: "clearly passes", anchor: "pass" },
       { id: "anchor-f", arm: null, text: "clearly fails", anchor: "fail" },
     ] };
-    const p = buildPackets({ judge: "openai/gpt-6.2-astra", manifest, manifestSha: "0".repeat(64), rubric: "Rubric: pass when correct.", judgeLabels: { path: "l.json", sha256: "1".repeat(64) }, effort: "medium", maxTokens: 8000, frozen: "2026-11-20" });
+    const legacyP = buildPackets({ judge: "openai/gpt-6.2-astra", manifest, manifestSha: "0".repeat(64), rubric: "Rubric: pass when correct.", judgeLabels: { path: "l.json", sha256: "1".repeat(64) }, effort: "medium", maxTokens: 8000, frozen: "2026-11-20" });
+    expect(legacyP.receipt.floor).toBe(40);
+    expect(legacyP.receipt.voters).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "anthropic/claude-opus-5-5"]);
+    const p = buildPackets({ judge: "openai/gpt-6.2-astra", manifest, manifestSha: "0".repeat(64), rubric: "Rubric: pass when correct.", judgeLabels: { path: "l.json", sha256: "1".repeat(64) }, effort: "medium", maxTokens: 8000, frozen: "2026-12-01" });
     const r = p.receipt;
     expect(r.minted_with).toBe("crypto.randomBytes");
-    expect(r.floor).toBe(40);
+    expect(r.floor).toBe(100);
     expect(r.voters).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "anthropic/claude-opus-5-5", "x-ai/grok-4.7"]);
     expect(r.weighting).toBe(WEIGHTING_SCHEME);
     expect(r.voter_weights).toEqual(voterWeights(r.voters));

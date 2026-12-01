@@ -6,7 +6,7 @@
 
 The core roster holds four frontier models across three provider families: `google/gemini-4-neon`, `google/gemini-4-carbon`, `openai/gpt-6.2-astra`, and `anthropic/claude-opus-5-5`.
 
-`seatVoters()` excludes the judge's entire provider family (`labOf(judge)`) plus any extra provider families passed through `--exclude-family <lab>` (repeatable or comma-separated, for example the tested or builder model's family). Whenever exclusions leave fewer than three distinct provider families, `seatVoters()` automatically backfills from independent backup families in order (`x-ai/grok-4.7`, `deepseek/deepseek-v4-pro`, `meta/muse-spark-1.3`) at weight 1.0 until at least three distinct provider families sit on the panel (total weight at least 3.0). If fewer than three distinct provider families remain available, seating refuses.
+`seatVoters()` excludes the judge's entire provider family (`labOf(judge)`) plus any extra panel provider families passed through `--exclude-family <lab>` (repeatable or comma-separated; valid values are the panel families `google`, `openai`, `anthropic`, `x-ai`, `deepseek`, and `meta`; omit labs outside the panel since they have no panel voter to exclude). Whenever exclusions leave fewer than three distinct provider families, `seatVoters()` automatically backfills from independent backup families in deterministic priority order (`x-ai/grok-4.7`, `deepseek/deepseek-v4-pro`, `meta/muse-spark-1.3`) at weight 1.0 until at least three distinct provider families sit on the panel (total weight at least 3.0). Plans frozen before 2026-12-01 (`--frozen < 2026-12-01`) with no `--exclude-family` keep the pre-amendment core roster and 20% `cant_tell` cap. If fewer than three distinct provider families remain available under amended R138, seating refuses.
 
 Under R138 (`weighting: "family-1.0"`), every seated provider family holds 1.0 vote, split equally across its seated voters as exact rationals:
 
@@ -33,7 +33,7 @@ All gate thresholds use exact integer (`BigInt`) rational arithmetic so boundary
 
 ## Blinding
 
-`blindText()` strips URLs, manifest blind terms, arm ids, model and vendor family names (including bare `fable` and `google`), and harness, home, container, scratch, run/try, or `[redacted]`-bearing paths (`/work/...`, `/workspace/...`, `/tmp/...`, `/home/...`, `~/.claude/...`, `~/.codex/...`, `~/.gemini/...`, `runs/...`, `tries/...`). Ordinary repository source paths such as `src/auth.ts` and `lib/foo.py` remain intact so code and review voters can read them.
+`blindText()` strips URLs, manifest blind terms (including slash-to-underscore `<lab>_<model>` folder names), arm ids, model and vendor family names (including bare `fable` and `google`), and harness, home, container, scratch, run/try, or `[redacted]`-bearing paths (`/work/...`, `/workspace/...`, `/tmp/...`, `/home/...`, `/logs/...`, `/app/...`, `/data/...`, `~/.claude/...`, `~/.codex/...`, `~/.gemini/...`, `runs/...`, `tries/...`, and non-source `*/runs/...`, including inside compact Markdown tables). Ordinary repository source paths such as `src/auth.ts`, `src/runs/index.ts`, and `lib/foo.py` remain intact so code and review voters can read them.
 
 ## Outputs and manifests
 

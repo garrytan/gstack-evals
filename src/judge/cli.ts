@@ -15,7 +15,7 @@ import { LedgerError } from "../runner/ledger/record.ts";
 import { rigAdmission } from "../rig/admission.ts";
 import { runLive, type LiveOptions } from "./live.ts";
 import { buildPackets, loadJudgeLabels, loadManifest, PanelError, readReceipt, sha256, writePackets, type PacketSet, type PanelReceipt } from "./packets.ts";
-import { bareModel, normalizeFamily } from "./roster.ts";
+import { bareModel, capySubagentModel, normalizeFamily } from "./roster.ts";
 import { judgeCheckBlock, scorePanel, validateReceiptWeighting, type PanelResult, type Reply } from "./score.ts";
 
 export const HELP = `Usage: gstack-evals panel <command> [options]
@@ -41,9 +41,10 @@ export const HELP = `Usage: gstack-evals panel <command> [options]
 
 items.json: { "labels": [...], "scores": ["<lab>/<model>"], "blind_terms": [...], "items": [{ "id", "arm", "text" | "path",
 "anchor": "<known label>" }] }, with at least one anchor per label. --labels: { "<item id>": "<judge's label>" } for every
-item that is not an anchor. --exclude-family <lab> excludes an extra provider family (for example a tested model's lab)
-and can be repeated or comma-separated. --frozen is the plan's freeze date: before 2026-11-22 the gate needs 40 majority
-items, else 100. --max-tokens (default 8000) caps every voter's output, reasoning included. Gemini voters spend most of it
+item that is not an anchor. --exclude-family <lab> excludes an extra panel provider family (google, openai, anthropic,
+x-ai, deepseek, or meta; omit labs outside the panel) and can be repeated or comma-separated. --frozen is the plan's
+freeze date: before 2026-11-22 the gate needs 40 majority items (else 100), and before 2026-12-01 without
+--exclude-family it keeps the pre-amendment core roster and 20% can't-tell cap. --max-tokens (default 8000) caps every voter's output, reasoning included. Gemini voters spend most of it
 on reasoning at medium effort (a live check saw Gemini 4 Carbon use 1,441 of 1,500 tokens to answer one label), so keep it
 at 4000 or more; a reply cut off at the cap is a failure, not a vote.
 
@@ -146,7 +147,7 @@ const SPEC: Record<string, { allowed: string[]; required: string[] }> = {
 /** The Capy-subagent route for a voter whose provider route failed, or for every voter after panel packets. */
 function fallbackLines(out: string, voters: string[]): string {
   return voters
-    .map((v) => "Run each file in " + join(out, "packets", bareModel(v)) + "/ through a Capy subagent on " + v + ", in file order, and write its reply verbatim as one line {\"label\": \"<the label in the file name>\", \"text\": \"<reply>\"} (add \"refused\": true for a refusal) to " + join(out, "replies", bareModel(v) + ".capy.jsonl") + ".")
+    .map((v) => "Run each file in " + join(out, "packets", bareModel(v)) + "/ through a Capy subagent on " + capySubagentModel(v) + ", in file order, and write its reply verbatim as one line {\"label\": \"<the label in the file name>\", \"text\": \"<reply>\"} (add \"refused\": true for a refusal) to " + join(out, "replies", bareModel(v) + ".capy.jsonl") + ".")
     .concat("Then run gstack-evals panel score --out " + out + ". The Capy-subagent route's spend is on Capy's meter, off the ledger.")
     .join("\n");
 }

@@ -474,15 +474,43 @@ function checkPrereg(lines: string[], date: string, p: (message: string) => void
   else if (!judges.length) p('practice 5: "## Judge check" has no "Judge:" line; write "Judge: none" when no model judge scores the run' + HOW);
   if (judges.some(emptyJudge)) p('practice 5: "Judge:" line is empty; write "Judge: none" or "<lab>/<model> scores <lab>/<model>"' + HOW);
   if (judge && hasJudge) {
+    const knownPanelModels: { id: string; family: string }[] = [
+      ...PANEL.map((id) => ({ id, family: PANEL_FAMILIES[id.replaceAll(".", "-")]! })),
+      ...PANEL_BACKUPS,
+    ];
     for (const j of judges.filter((j) => !emptyJudge(j))) {
       const m = j.match(/^(\S+\/\S+) scores (.+)$/);
       if (!m) {
         p('practice 5: judge line "' + j + '" must read "<lab>/<model> scores <lab>/<model>[, ...]"' + HOW);
         continue;
       }
+      const judgeId = m[1];
+      const judgeParts = judgeId.toLowerCase().split("/");
+      const judgeLab = labOf(judgeId);
+      const nonEmpty = judgeParts.filter(Boolean);
+      const labSegment = (nonEmpty[0] === "openrouter" && nonEmpty.length > 2 ? nonEmpty[1] : nonEmpty[0]) ?? "";
+      if (
+        labSegment.includes(":") ||
+        (nonEmpty[0] ?? "").includes(":") ||
+        !/^[a-z0-9][a-z0-9-]*$/.test(judgeLab) ||
+        judgeLab === "openrouter"
+      ) {
+        p('practice 5: judge "' + judgeId + '" must be written <lab>/<model> (or openrouter/<lab>/<model>), not a price id' + HOW);
+      } else {
+        const modelSeg = nonEmpty[0] === "openrouter" && nonEmpty.length > 2 ? nonEmpty[2] : nonEmpty[1];
+        const bareJudge = (modelSeg ?? "").replace(/[:@].*$/, "").replaceAll(".", "-");
+        for (const known of knownPanelModels) {
+          const kn = known.id.replaceAll(".", "-");
+          const sameKnown = bareJudge === kn || (bareJudge.startsWith(kn) && /^(?:-(?:\d{3,8}|\d{2}-\d{2}|preview|latest|exp))+$/.test(bareJudge.slice(kn.length)));
+          if ((sameKnown || bareJudge.startsWith(kn + "-")) && known.family !== judgeLab) {
+            p('practice 5: judge "' + judgeId + '" names panel model ' + known.id + ", whose provider lab is " + known.family + ", not " + judgeLab + HOW);
+            break;
+          }
+        }
+      }
       for (const scored of m[2].split(",").map((s) => s.trim())) {
         if (!/^\S+\/\S+$/.test(scored)) p('practice 5: scored model "' + scored + '" must be written <lab>/<model>' + HOW);
-        else if (labOf(scored) === labOf(m[1])) p('practice 5: judge "' + j.split(" ")[0] + '" is from the same model family as "' + scored + '" it scores; use a judge from another lab');
+        else if (labOf(scored) === judgeLab) p('practice 5: judge "' + j.split(" ")[0] + '" is from the same model family as "' + scored + '" it scores; use a judge from another lab');
       }
     }
     const labels = Number(labelled(judge, "Labelled outputs")[0]?.replaceAll(",", "").match(/^\d+/)?.[0] ?? NaN);
@@ -530,20 +558,21 @@ function checkPrereg(lines: string[], date: string, p: (message: string) => void
         if (coreFamilies.size + eligibleBackups.length < 3) {
           errs.push('practice 5: "Labels by: panel" needs at least three distinct provider families once excluded families sit out; reduce exclusions or label with people' + HOW);
         } else {
-          const coreSet = new Set(coreWant.map(same));
-          const backupSet = new Set(eligibleBackups.map((b) => same(b.id)));
-          const extra = members.filter((m) => !coreSet.has(m));
+          const want = [...coreWant, ...eligibleBackups.slice(0, backupsNeeded).map((b) => b.id)];
+          const wantSame = want.map(same);
           const ok =
             panels.length === 1 &&
-            members.every((m) => m.length > 0) &&
+            members.length === wantSame.length &&
             new Set(members).size === members.length &&
-            coreWant.every((m) => members.includes(same(m))) &&
-            extra.length === backupsNeeded &&
-            extra.every((m) => backupSet.has(m));
+            wantSame.every((m) => members.includes(m));
           if (!ok) {
-            const defaultList = [...coreWant, ...eligibleBackups.slice(0, backupsNeeded).map((b) => b.id)];
-            const backupHint = backupsNeeded > 0 ? " (choose " + backupsNeeded + " backup " + (backupsNeeded === 1 ? "family" : "families") + " from " + eligibleBackups.map((b) => b.id).join(", ") + ")" : "";
-            errs.push('practice 5: "Labels by: panel" needs one "Panel:" line naming ' + defaultList.join(", ") + backupHint + ", covering at least three distinct provider families after excluding " + ([...excludedLabs].join(", ") || "none") + HOW);
+            errs.push(
+              'practice 5: "Labels by: panel" needs one "Panel:" line naming exactly ' +
+                want.join(", ") +
+                ", covering at least three distinct provider families after excluding " +
+                ([...excludedLabs].join(", ") || "none") +
+                HOW,
+            );
           }
         }
         return errs;

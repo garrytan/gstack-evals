@@ -545,7 +545,12 @@ describe("pre-live-panel hardening", () => {
     expect(new Set(seen.map((s) => s.body.model))).toEqual(new Set(["google/gemini-4-neon", "google/gemini-4-carbon", "x-ai/grok-4.7", "deepseek/deepseek-v4-pro"]));
     const ds = seen.filter((s) => s.body.model === "deepseek/deepseek-v4-pro");
     expect(ds).toHaveLength(102);
-    expect(ds.every((s) => s.body.provider.only[0] === "deepinfra" && s.body.provider.quantizations?.[0] === "fp8" && s.body.provider.data_collection === "deny")).toBe(true);
+    expect(ds.every((s) => s.body.provider.only[0] === "deepinfra/fp8" && s.body.provider.quantizations?.[0] === "fp8" && s.body.provider.zdr === true && s.body.provider.data_collection === "deny")).toBe(true);
+    // panel packets prints Capy subagent id xai/grok-4.7 (not OpenRouter id x-ai/grok-4.7)
+    const pkOut = io();
+    expect(await panelCli(["packets", "--judge", "openai/gpt-6.2-astra", "--items", join(w.d, "items.json"), "--rubric", join(w.d, "rubric.md"), "--labels", join(w.d, "labels.json"), "--out", join(w.d, "pk-grok")], { env: {}, io: pkOut.io })).toBe(0);
+    expect(pkOut.out.join("\n")).toContain("through a Capy subagent on xai/grok-4.7");
+    expect(pkOut.out.join("\n")).not.toContain("through a Capy subagent on x-ai/grok-4.7");
     const rec = JSON.parse(readFileSync(join(w.d, "ex1", "receipt.json"), "utf8"));
     expect(rec.excluded_families).toEqual(["anthropic"]);
     const block = readFileSync(join(w.d, "ex1", "judge-check.md"), "utf8");

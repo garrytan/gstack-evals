@@ -2,7 +2,7 @@
 import { describe, expect, test } from "bun:test";
 import type { PanelReceipt, ReceiptItem } from "../../src/judge/packets.ts";
 import { seatVoters, voterWeights, WEIGHTING_SCHEME } from "../../src/judge/roster.ts";
-import { belowAnchorBar, CANT_TELL, CANT_TELL_CAP, classify, cohenKappa, cohenKappaCi95, exceedsCantTellCap, familyWeightedMajority, judgeCheckBlock, meetsKappaBar, scorePanel, type Reply } from "../../src/judge/score.ts";
+import { belowAnchorBar, CANT_TELL, CANT_TELL_CAP, classify, cohenKappa, cohenKappaCi95, exceedsCantTellCap, familyWeightedMajority, judgeCheckBlock, meetsKappaBar, scorePanel, validateReceiptWeighting, type Reply } from "../../src/judge/score.ts";
 import type { ProviderStop } from "../../src/types.ts";
 
 const ASTRA_VOTERS = seatVoters("openai/gpt-6.2-astra");
@@ -708,6 +708,48 @@ describe("gates", () => {
     expect(neon.votes).toBe(105);
     expect(r.voters.length).toBe(4);
     expect(r.verdict).toBe("pass");
+  });
+
+  test("pre-2026-12-01 frozen or created receipts preserve legacy 3-voter roster validation and 20% cant_tell cap", () => {
+    const items: ReceiptItem[] = [
+      ...Array.from({ length: 120 }, (_, i) => ({ label: "L" + i, id: "t" + i, arm: i % 2 ? "none" : "gstack", anchor: null, output_digest: D })),
+      { label: "A0", id: "a0", arm: null, anchor: "pass", output_digest: D },
+      { label: "A1", id: "a1", arm: null, anchor: "fail", output_digest: D },
+    ];
+    const legacyVoters = ["google/gemini-4-neon", "google/gemini-4-carbon", "anthropic/claude-opus-5-5"];
+    const legacyRec: PanelReceipt = {
+      ...receipt(items, 100, "openai/gpt-6.2-astra", ["anthropic/claude-opus-5-5"]),
+      voters: legacyVoters,
+      voter_weights: voterWeights(legacyVoters),
+      orders: Object.fromEntries(legacyVoters.map((v) => [v, { seed: "0".repeat(64), order: items.map((i) => i.label) }])),
+      frozen: "2026-11-30",
+      created_at: "2026-11-30T12:00:00Z",
+    };
+    const mkReplies = (drops: number) =>
+      Object.fromEntries(
+        legacyVoters.map((v) => [
+          v,
+          items.map((it, i) => {
+            if (it.anchor) return vote(it.label, v, it.anchor);
+            if (i < drops) return vote(it.label, v, v.startsWith("google/") ? "pass" : "fail");
+            return vote(it.label, v, judgeOf(i));
+          }),
+        ]),
+      );
+    const judgeLabels = Object.fromEntries(items.filter((i) => !i.anchor).map((it, i) => [it.id, judgeOf(i)]));
+    // 20/120 = 16.7% passes pre-2026-12-01 legacy 20% cap (and prints cap 20%); 25/120 = 20.8% fails it.
+    const passLegacy = scorePanel(legacyRec, mkReplies(20), judgeLabels);
+    expect([passLegacy.verdict, passLegacy.cant_tell, passLegacy.cant_tell_cap, passLegacy.majority_items]).toEqual(["pass", 20, 0.2, 100]);
+    expect(judgeCheckBlock(passLegacy, legacyRec)).toContain("cap 20%");
+    const failLegacy = scorePanel(legacyRec, mkReplies(25), judgeLabels);
+    expect([failLegacy.verdict, failLegacy.cant_tell]).toEqual(["incomplete", 25]);
+    expect(failLegacy.reasons[0]).toContain("above the 20% cap");
+
+    // Stored receipt with off-panel excluded_families (e.g. particle-ai) still validates cleanly, while malformed/mismatched judge ids throw.
+    const offPanelRec: PanelReceipt = { ...receipt(items), excluded_families: ["particle-ai"] };
+    expect(validateReceiptWeighting(offPanelRec)).toEqual(offPanelRec.voter_weights);
+    expect(() => validateReceiptWeighting({ ...receipt(items), judge: "openrouter:google/gemini-4-neon" })).toThrow("openrouter/<lab>/<model>");
+    expect(() => validateReceiptWeighting({ ...receipt(items), judge: "gooogle/gemini-4-neon" })).toThrow("whose provider lab is google, not gooogle");
   });
 
   test("handles prototype property names (constructor, __proto__) as rubric labels safely in familyWeightedMajority", () => {

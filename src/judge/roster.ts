@@ -9,7 +9,11 @@ export const PANEL_ROSTER = ["google/gemini-4-neon", "google/gemini-4-carbon", "
 export const PANEL_BACKUPS = ["x-ai/grok-4.7", "deepseek/deepseek-v4-pro", "meta/muse-spark-1.3"] as const;
 export const PANEL_ALL_MODELS = [...PANEL_ROSTER, ...PANEL_BACKUPS] as const;
 export const MIN_PANEL_FAMILIES = 3;
+export const AMENDED_R138_FROM = "2026-12-01";
 export const WEIGHTING_SCHEME = "family-1.0" as const;
+
+/** Maps a seated panel voter's OpenRouter/canonical id to its Capy subagent model id (x-ai/* -> xai/*). */
+export const capySubagentModel = (voter: string): string => (voter.startsWith("x-ai/") ? "xai/" + voter.slice("x-ai/".length) : voter);
 
 export interface RationalWeight {
   num: number;
@@ -43,11 +47,38 @@ export const labOf = (id: string): string => {
 
 export const PANEL_KNOWN_FAMILIES = new Set<string>(PANEL_ALL_MODELS.map(labOf));
 
+/** Normalizes any well-formed provider lab name (or <lab>/<model> id) without restricting to panel families, for stored receipts. */
+export function normalizeLabName(familyOrModel: string): string {
+  const trimmed = familyOrModel.trim().toLowerCase();
+  if (!trimmed) throw new Error("invalid provider family " + JSON.stringify(familyOrModel));
+  let lab: string;
+  if (trimmed.includes("/")) {
+    const parts = trimmed.split("/");
+    if (parts.some((p) => !p) || parts.slice(0, -1).some((p) => p.includes(":")) || parts.length > 3 || (parts.length === 3 && parts[0] !== "openrouter"))
+      throw new Error("invalid provider family " + JSON.stringify(familyOrModel));
+    lab = labOf(trimmed);
+  } else {
+    lab = trimmed === "xai" ? "x-ai" : trimmed;
+  }
+  if (!/^[a-z0-9][a-z0-9-]*$/.test(lab) || lab === "openrouter")
+    throw new Error("invalid provider family " + JSON.stringify(familyOrModel));
+  return lab;
+}
+
 /** Normalizes a provider family name (or <lab>/<model> id) to its canonical panel lab name; refuses empty, malformed or unknown names so typos never fail silently. */
 export function normalizeFamily(familyOrModel: string): string {
-  const trimmed = familyOrModel.trim().toLowerCase();
-  const lab = trimmed.includes("/") ? labOf(trimmed) : trimmed === "xai" ? "x-ai" : trimmed;
-  if (!/^[a-z0-9][a-z0-9-]*$/.test(lab) || lab === "openrouter" || !PANEL_KNOWN_FAMILIES.has(lab))
+  let lab: string;
+  try {
+    lab = normalizeLabName(familyOrModel);
+  } catch {
+    throw new Error(
+      "unknown provider family " +
+        JSON.stringify(familyOrModel) +
+        "; valid panel families are " +
+        [...PANEL_KNOWN_FAMILIES].join(", "),
+    );
+  }
+  if (!PANEL_KNOWN_FAMILIES.has(lab))
     throw new Error(
       "unknown provider family " +
         JSON.stringify(familyOrModel) +
@@ -57,23 +88,56 @@ export function normalizeFamily(familyOrModel: string): string {
   return lab;
 }
 
+/**
+ * Validates a judge id as <lab>/<model> (or openrouter/<lab>/<model>), rejects price-table prefixes such as
+ * openrouter:<lab>/<model>, and rejects known panel models paired with the wrong provider lab (e.g. gooogle/gemini-4-neon).
+ * Returns the canonical judge lab.
+ */
+export function validateJudgeId(judge: string): string {
+  if (!/^\S+\/\S+$/.test(judge)) throw new Error("the judge must be written <lab>/<model>, such as openai/gpt-6.2-astra, not " + JSON.stringify(judge));
+  const parts = judge.toLowerCase().split("/");
+  if (parts.some((p) => !p) || parts.slice(0, -1).some((p) => p.includes(":")) || parts.length > 3 || (parts.length === 3 && parts[0] !== "openrouter"))
+    throw new Error("the judge must name its provider lab as <lab>/<model> (or openrouter/<lab>/<model>), not " + JSON.stringify(judge));
+  const judgeLab = labOf(judge);
+  if (!/^[a-z0-9][a-z0-9-]*$/.test(judgeLab) || judgeLab === "openrouter")
+    throw new Error("the judge must name its provider lab as <lab>/<model> (or openrouter/<lab>/<model>), not " + JSON.stringify(judge));
+  const jb = bareModel(judge);
+  for (const member of PANEL_ALL_MODELS) {
+    const expectedLab = labOf(member);
+    if ((sameModel(judge, member) || jb.startsWith(bareModel(member) + "-")) && expectedLab !== judgeLab) {
+      throw new Error("judge " + JSON.stringify(judge) + " names panel model " + member + ", whose provider lab is " + expectedLab + ", not " + judgeLab);
+    }
+  }
+  return judgeLab;
+}
+
 export interface SeatOptions {
-  /** Extra provider families to exclude from voting (for example, the tested or builder model's family). */
+  /** Extra panel provider families to exclude from voting (for example, a tested or builder model's panel family). */
   excludeFamilies?: readonly string[];
+  /** Plan freeze date (YYYY-MM-DD). A plan frozen before 2026-12-01 with no excludeFamilies keeps its pre-amendment core roster. */
+  frozen?: string | null;
 }
 
 /**
  * The voters seated for a judge under amended R138: the core roster less the judge's entire provider family and any
  * excluded families, then automatically backfilled from PANEL_BACKUPS in order until at least MIN_PANEL_FAMILIES (3)
- * distinct provider families are seated. Refuses if fewer than 3 distinct provider families remain available.
+ * distinct provider families are seated. Plans frozen before 2026-12-01 with no excludeFamilies keep the pre-amendment
+ * core roster less the judge's own model. Refuses if fewer than 3 distinct provider families remain available under amended R138.
  */
 export function seatVoters(judge: string, options?: SeatOptions): string[] {
-  if (!/^\S+\/\S+$/.test(judge)) throw new Error("the judge must be written <lab>/<model>, such as openai/gpt-6.2-astra, not " + JSON.stringify(judge));
-  const judgeLab = labOf(judge);
-  if (!judgeLab || judgeLab === "openrouter")
-    throw new Error("the judge must name its provider lab as <lab>/<model> (or openrouter/<lab>/<model>), not " + JSON.stringify(judge));
-  const excluded = new Set<string>([judgeLab]);
-  for (const f of options?.excludeFamilies ?? []) excluded.add(normalizeFamily(f));
+  const judgeLab = validateJudgeId(judge);
+  const excludedExtras = (options?.excludeFamilies ?? []).map(normalizeFamily);
+  if (options?.frozen != null && options.frozen < AMENDED_R138_FROM && excludedExtras.length === 0) {
+    const jb = bareModel(judge);
+    for (const member of PANEL_ROSTER) {
+      if (!sameModel(judge, member) && jb.startsWith(bareModel(member) + "-"))
+        throw new Error("judge " + JSON.stringify(judge) + " starts with panel member " + member + "'s id without matching it; name the judge by its exact model id");
+    }
+    const legacy = PANEL_ROSTER.filter((m) => !sameModel(judge, m));
+    for (const m of legacy) if (!PANEL_ROUTES[m]) throw new Error(m + " has no route in src/adapters/judge.ts");
+    return legacy;
+  }
+  const excluded = new Set<string>([judgeLab, ...excludedExtras]);
 
   const seated: string[] = PANEL_ROSTER.filter((m) => !excluded.has(labOf(m)));
   const families = new Set<string>(seated.map(labOf));

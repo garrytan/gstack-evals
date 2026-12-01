@@ -111,10 +111,12 @@ const FAMILIES = /\b(?:gstack|gbrain|pstack|tstack|superpowers|claude\s+(?:\d[\d
 /** A URL, with or without its scheme. A parenthesised part inside it, as in a wiki path, is kept, and so is an opening parenthesis it never closes; a closing parenthesis it never opened ends it. */
 const URLS = /\b(?:(?:https?|ftp|wss?):\/\/|www\.)(?:[^\s<>"'`()\]]|\([^\s<>"'`()\]]*\)?)+/gi;
 const PATH_SEG = "(?:[\\w.@+-]|\\[redacted\\])";
-const PATH_LEAD = "(?<=^|[\\s\"'`(\\[=:,*<;{])";
-const ABS_HARNESS_ROOT = /^\/(?:work|workspace|tmp|home|Users|root|var|etc|opt|dev|mnt|srv|private|repo)(?:\/|$)/;
+const PATH_LEAD = "(?<=^|[\\s\"'`(\\[=:,*<;{|])";
+const ABS_HARNESS_ROOT_NAMES = "work|workspace|tmp|home|Users|root|var|etc|opt|dev|mnt|srv|private|repo|logs|app|data";
+const ABS_HARNESS_ROOT = new RegExp("^\\/(?:" + ABS_HARNESS_ROOT_NAMES + ")(?:\\/|$)");
 const HARNESS_DOTDIR = /(?:^|\/)\.(?:claude|codex|gemini|gstack|capy|agents|local)(?:\/|$)/i;
-const HARNESS_RUN_ROOT = /^(?:\.\.?\/)?(?:artifacts\/)?(?:runs|tries)\//i;
+const HARNESS_RUN_SEGMENT = /(?:^|\/)(?:runs|tries)\//i;
+const SOURCE_PATH_PREFIX = /^(?:\.\.?\/)?(?:src|lib|pkg|packages|apps|cmd|internal|tests?|spec|__tests__|scripts|docs|wiki|components|pages|routes|services|modules|utils|helpers)\//i;
 /** Slash-bearing paths (plus bare ~/ or container harness roots) inspected for harness/home/scratch/run/try/redacted segments; ordinary repo paths stay readable. */
 const PATH_TOKEN = new RegExp(
   PATH_LEAD +
@@ -122,7 +124,9 @@ const PATH_TOKEN = new RegExp(
     PATH_SEG +
     "+(?:\\/" +
     PATH_SEG +
-    "*)*)?|\\/(?:work|workspace|tmp|home|Users|root|var|etc|opt|dev|mnt|srv|private|repo)(?=$|\\/|[^\\w.@+-])(?:\\/" +
+    "*)*)?|\\/(?:" +
+    ABS_HARNESS_ROOT_NAMES +
+    ")(?=$|\\/|[^\\w.@+-])(?:\\/" +
     PATH_SEG +
     "*)*|(?:" +
     PATH_SEG +
@@ -147,21 +151,28 @@ const redactPathToken = (m: string): string => {
     trail--;
   }
   const inner = m.slice(lead, trail);
-  if (inner.includes(REDACTED) || inner.startsWith("~/") || ABS_HARNESS_ROOT.test(inner) || HARNESS_DOTDIR.test(inner) || HARNESS_RUN_ROOT.test(inner)) {
+  const isHarnessRun = HARNESS_RUN_SEGMENT.test(inner) && !SOURCE_PATH_PREFIX.test(inner);
+  if (inner.includes(REDACTED) || inner.startsWith("~/") || ABS_HARNESS_ROOT.test(inner) || HARNESS_DOTDIR.test(inner) || isHarnessRun) {
     return m.slice(0, lead) + redactMatch(inner) + m.slice(trail);
   }
   return m;
 };
 
 /**
- * The text a voter sees: every URL, every given term (arm ids, model ids and their bare forms) as a whole word, a
- * hyphenated part such as baseline in baseline-result included, every model/vendor family name, and harness, home,
- * scratch, run/try or [redacted]-bearing paths replaced by [redacted]. Ordinary repo source paths such as src/auth.ts
- * or lib/foo.py are preserved so code and review voters can read them.
+ * The text a voter sees: every URL, every given term (arm ids, model ids, their bare forms and slash-to-underscore folder
+ * names) as a whole word, a hyphenated part such as baseline in baseline-result included, every model/vendor family name,
+ * and harness, home, scratch, run/try or [redacted]-bearing paths replaced by [redacted]. Ordinary repo source paths such
+ * as src/auth.ts or lib/foo.py are preserved so code and review voters can read them.
  */
 export function blindText(text: string, terms: string[]): string {
   let out = text.replace(URLS, REDACTED);
-  const words = [...new Set(terms.flatMap((t) => [t, t.split("/").pop() ?? t]).filter((t) => t.trim().length > 1))].sort((a, b) => b.length - a.length);
+  const words = [
+    ...new Set(
+      terms
+        .flatMap((t) => (t.includes("/") ? [t, t.replaceAll("/", "_"), t.split("/").pop() ?? t] : [t]))
+        .filter((t) => t.trim().length > 1),
+    ),
+  ].sort((a, b) => b.length - a.length);
   for (const w of words) out = out.replace(new RegExp("(?<!\\w)" + escape(w) + "(?!\\w)", "gi"), REDACTED);
   out = out.replace(FAMILIES, REDACTED);
   out = out.replace(PATH_TOKEN, redactPathToken);
@@ -239,7 +250,7 @@ export function buildPackets(o: { judge: string; excludeFamilies?: readonly stri
   let voters: string[];
   try {
     excludedFamilies = [...new Set((o.excludeFamilies ?? []).map(normalizeFamily))];
-    voters = seatVoters(o.judge, { excludeFamilies: excludedFamilies });
+    voters = seatVoters(o.judge, { excludeFamilies: excludedFamilies, frozen: o.frozen });
   } catch (e) {
     throw new PanelError("E_PANEL_ITEMS", (e as Error).message);
   }

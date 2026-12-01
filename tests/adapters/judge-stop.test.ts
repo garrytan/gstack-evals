@@ -119,7 +119,7 @@ describe("the judge driver records the provider's stop beside an unchanged termi
     expect([slow.termination, slow.provider_stop]).toEqual([{ kind: "timeout" }, unavailable]);
   }, 30_000);
 
-  test("OpenRouter judgeDriver forwards reasoning.effort on the wire when specified and omits it when unset", async () => {
+  test("OpenRouter judgeDriver preserves request bytes without injecting reasoning.effort outside panelRequest", async () => {
     const seen: Record<string, unknown>[] = [];
     const outWith = await run(
       "openrouter",
@@ -132,7 +132,7 @@ describe("the judge driver records the provider's stop beside an unchanged termi
     );
     server!.stop(true);
     expect(outWith.termination).toEqual({ kind: "completed" });
-    expect(seen[0]).toEqual({ model: "m", messages: [{ role: "user", content: "Grade this." }], reasoning: { effort: "high" } });
+    expect(seen[0]).toEqual({ model: "m", messages: [{ role: "user", content: "Grade this." }] });
 
     const outWithout = await run(
       "openrouter",

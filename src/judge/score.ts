@@ -10,7 +10,7 @@
 // report each voter's accuracy and flag a voter below 80% (4/5); a flag never drops a voter (that is the Captain's call).
 import type { ProviderStop } from "../types.ts";
 import type { PanelReceipt } from "./packets.ts";
-import { bareModel, labOf, MIN_PANEL_FAMILIES, normalizeFamily, voterWeights, WEIGHTING_SCHEME } from "./roster.ts";
+import { AMENDED_R138_FROM, bareModel, labOf, MIN_PANEL_FAMILIES, normalizeLabName, sameModel, validateJudgeId, voterWeights, WEIGHTING_SCHEME } from "./roster.ts";
 
 export const FAILURE_CLASSES = ["provider_error", "empty", "truncated", "parse_failure", "refusal"] as const;
 export type FailureClass = (typeof FAILURE_CLASSES)[number];
@@ -19,6 +19,13 @@ export const KAPPA_BAR = 0.6;
 const KAPPA_BAR_FRACTION = { num: 3n, den: 5n };
 export const CANT_TELL_CAP = 0.15;
 const CANT_TELL_CAP_FRACTION = { num: 3n, den: 20n };
+/** Pre-2026-12-01 legacy can't-tell cap preserved for plans/receipts frozen or created before amended R138 took effect. */
+export const CANT_TELL_CAP_LEGACY = 0.2;
+const CANT_TELL_CAP_LEGACY_FRACTION = { num: 1n, den: 5n };
+
+/** True when a receipt is governed by amended R138 (>=3 provider families, family-level judge exclusion, <=15% can't-tell cap). */
+export const isAmendedReceipt = (receipt: Pick<PanelReceipt, "frozen" | "created_at" | "excluded_families">): boolean =>
+  Boolean(receipt.excluded_families?.length) || (receipt.frozen !== null ? receipt.frozen >= AMENDED_R138_FROM : receipt.created_at.slice(0, 10) >= AMENDED_R138_FROM);
 /** Two-sided 95% normal quantile Phi^-1(0.975) for the Fleiss-Cohen-Everitt (1969) large-sample kappa CI. */
 const Z_975 = 1.959963984540054;
 /** A voter whose anchor accuracy is below this is flagged in the result and the Judge check block. */
@@ -256,9 +263,9 @@ export function cohenKappaCi95(pairs: [string, string][]): KappaCi95 | null {
   };
 }
 
-/** True when cantTell / total > 3/20, compared on whole counts so exactly 15% stays within the cap. */
-export const exceedsCantTellCap = (cantTell: number, total: number): boolean =>
-  total > 0 && BigInt(cantTell) * CANT_TELL_CAP_FRACTION.den > BigInt(total) * CANT_TELL_CAP_FRACTION.num;
+/** True when cantTell / total exceeds the cap fraction (default amended R138 3/20 = 15%), compared on whole counts so exact boundary rates pass. */
+export const exceedsCantTellCap = (cantTell: number, total: number, cap: { num: bigint; den: bigint } = CANT_TELL_CAP_FRACTION): boolean =>
+  total > 0 && BigInt(cantTell) * cap.den > BigInt(total) * cap.num;
 
 /** True when correct / total < 4/5, compared on whole counts so exactly 80% is not flagged. */
 export const belowAnchorBar = (correct: number, total: number): boolean =>
@@ -316,8 +323,9 @@ export interface PanelResult {
   off_ledger: string[];
 }
 
-/** Validates that a receipt carries amended R138 family-1.0 weighting, exact voter_weights, at least 3 distinct provider families, and no voter from the judge's or any excluded family. */
+/** Validates that a receipt carries valid judge/voter identities, R138 family-1.0 weighting, exact voter_weights, and family/exclusion rules for its regime (amended >= 2026-12-01 vs pre-amendment frozen receipts). */
 export function validateReceiptWeighting(receipt: PanelReceipt) {
+  const judgeLab = validateJudgeId(receipt.judge);
   if (receipt.weighting !== WEIGHTING_SCHEME)
     throw new Error("missing or unsupported panel weighting " + JSON.stringify(receipt.weighting ?? null) + "; expected " + WEIGHTING_SCHEME + " (start a new run)");
   const weights = voterWeights(receipt.voters);
@@ -329,18 +337,27 @@ export function validateReceiptWeighting(receipt: PanelReceipt) {
     if (!got || got.num !== want.num || got.den !== want.den || got.family !== want.family || got.value !== want.value)
       throw new Error("receipt voter_weights for " + v + " does not match " + WEIGHTING_SCHEME);
   }
-  const families = new Set(receipt.voters.map(labOf));
-  if (families.size < MIN_PANEL_FAMILIES)
-    throw new Error("panel spans only " + families.size + " provider " + (families.size === 1 ? "family" : "families") + "; amended R138 requires at least " + MIN_PANEL_FAMILIES + " distinct provider families");
-  const excluded = new Set<string>([labOf(receipt.judge)]);
+  const excludedExtras = new Set<string>();
   if (receipt.excluded_families !== undefined) {
     if (!Array.isArray(receipt.excluded_families) || !receipt.excluded_families.every((f) => typeof f === "string"))
       throw new Error("receipt excluded_families must be a list of provider family names");
-    for (const f of receipt.excluded_families) excluded.add(normalizeFamily(f));
+    for (const f of receipt.excluded_families) excludedExtras.add(normalizeLabName(f));
   }
-  for (const v of receipt.voters) {
-    const fam = labOf(v);
-    if (excluded.has(fam)) throw new Error("seated voter " + v + " belongs to excluded provider family " + fam);
+  const families = new Set(receipt.voters.map(labOf));
+  if (isAmendedReceipt(receipt)) {
+    if (families.size < MIN_PANEL_FAMILIES)
+      throw new Error("panel spans only " + families.size + " provider " + (families.size === 1 ? "family" : "families") + "; amended R138 requires at least " + MIN_PANEL_FAMILIES + " distinct provider families");
+    const excluded = new Set<string>([judgeLab, ...excludedExtras]);
+    for (const v of receipt.voters) {
+      const fam = labOf(v);
+      if (excluded.has(fam)) throw new Error("seated voter " + v + " belongs to excluded provider family " + fam);
+    }
+  } else {
+    if (families.size < 2 || receipt.voters.length < 3)
+      throw new Error("pre-amendment panel requires at least 3 voters across 2 provider families");
+    for (const v of receipt.voters) {
+      if (sameModel(receipt.judge, v)) throw new Error("seated voter " + v + " is the judge itself (" + receipt.judge + ")");
+    }
   }
   return weights;
 }
@@ -438,9 +455,13 @@ export function scorePanel(receipt: PanelReceipt, replies: Record<string, Reply[
     return { arm, items: mine.length, majority: maj.length, cant_tell: mine.length - maj.length, disagree: maj.filter((it) => judgeLabels[it.id] !== panelLabel.get(it.label)).length, failures };
   });
 
+  const amended = isAmendedReceipt(receipt);
+  const cantTellCap = amended ? CANT_TELL_CAP : CANT_TELL_CAP_LEGACY;
+  const cantTellCapFraction = amended ? CANT_TELL_CAP_FRACTION : CANT_TELL_CAP_LEGACY_FRACTION;
   const reasons: string[] = [];
   let verdict: PanelResult["verdict"] = "pass";
-  if (exceedsCantTellCap(cantTell, labelled.length)) reasons.push("can't tell on " + cantTell + " of " + labelled.length + " items (" + pct(rate) + "), above the 15% cap");
+  if (exceedsCantTellCap(cantTell, labelled.length, cantTellCapFraction))
+    reasons.push("can't tell on " + cantTell + " of " + labelled.length + " items (" + pct(rate) + "), above the " + Math.round(cantTellCap * 100) + "% cap");
   if (onMajority.length < receipt.floor) reasons.push(onMajority.length + " items have a majority label, under the floor of " + receipt.floor);
   if (reasons.length) verdict = "incomplete";
   else if (k.kappa === null || !meetsKappaBar(k)) {
@@ -448,7 +469,7 @@ export function scorePanel(receipt: PanelReceipt, replies: Record<string, Reply[
     reasons.push(k.kappa === null ? "kappa is undefined: the judge and the panel each used one label, so chance agreement is 1" : "kappa " + k.kappa.toFixed(3) + " is under " + KAPPA_BAR);
   }
   return {
-    verdict, reasons, judge: receipt.judge, weighting: WEIGHTING_SCHEME, total_family_weight: totalFamilyWeight, voters, items: labelled.length, anchors: receipt.items.length - labelled.length, majority_items: onMajority.length, cant_tell: cantTell, cant_tell_rate: rate, cant_tell_cap: CANT_TELL_CAP, floor: receipt.floor,
+    verdict, reasons, judge: receipt.judge, weighting: WEIGHTING_SCHEME, total_family_weight: totalFamilyWeight, voters, items: labelled.length, anchors: receipt.items.length - labelled.length, majority_items: onMajority.length, cant_tell: cantTell, cant_tell_rate: rate, cant_tell_cap: cantTellCap, floor: receipt.floor,
     kappa: k.kappa, kappa_ci95: kappaCi95, po: k.po, pe: k.pe, prevalence, pairwise, arms, flagged: voters.filter((v) => v.anchors.flagged).map((v) => v.voter), off_ledger: off,
   };
 }

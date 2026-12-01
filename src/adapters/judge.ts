@@ -13,27 +13,25 @@ import { refusalIn, refusalTermination } from "./claude-code/driver.ts";
 export const JUDGE_ROUTE: Record<Provider, string> = { anthropic: "/v1/messages", openai: "/v1/responses", openrouter: "/v1/chat/completions" };
 
 /**
- * The judge's reasoning effort on the OpenAI and OpenRouter routes, pinned so a preregistration names it rather than the
- * provider's default. The Anthropic route sends no thinking or reasoning field on judgeRequest, so those models answer
- * without extended thinking unless panelRequest sets output_config.effort.
+ * The judge's reasoning effort on the OpenAI route, pinned so a preregistration names it rather than the provider's
+ * default. Anthropic and OpenRouter routes send no thinking or reasoning field on judgeRequest, keeping existing judge
+ * and usersim callers byte-identical unless panelRequest attaches output_config.effort or reasoning.effort.
  */
 export const JUDGE_REASONING_EFFORT = "medium";
 
 /**
  * The request body: the model and one user message, and no tools, tool choice or system prompt; with maxOutputTokens, the
- * output cap a smaller request asks for; with effort, reasoning.effort on OpenAI and OpenRouter requests (omitted when
- * undefined so callers that pass no effort keep the same request bytes). With cachePrefix, the start of a prompt that
- * other requests share, the message is two text blocks that join to the same prompt: on Anthropic the first carries a
- * 5-minute cache_control marker, and on OpenAI, which caches on its own, the request names the prefix's hash as its
- * prompt_cache_key. OpenRouter's message stays one string.
+ * output cap a smaller request asks for; with effort, reasoning.effort on OpenAI requests. With cachePrefix, the start of
+ * a prompt that other requests share, the message is two text blocks that join to the same prompt: on Anthropic the first
+ * carries a 5-minute cache_control marker, and on OpenAI, which caches on its own, the request names the prefix's hash as
+ * its prompt_cache_key. OpenRouter's message stays one string.
  */
 export function judgeRequest(provider: Provider, model: string, prompt: string, maxOutputTokens?: number, effort?: string, cachePrefix?: string): Record<string, unknown> {
   const split = cachePrefix && provider !== "openrouter" && prompt.length > cachePrefix.length && prompt.startsWith(cachePrefix);
   const blocks = (type: string) => [{ type, text: cachePrefix!, ...(provider === "anthropic" ? { cache_control: { type: "ephemeral" } } : {}) }, { type, text: prompt.slice(cachePrefix!.length) }];
   const messages = [{ role: "user", content: split ? blocks(provider === "openai" ? "input_text" : "text") : prompt }];
   const cap = maxOutputTokens === undefined ? {} : { [provider === "openai" ? "max_output_tokens" : "max_tokens"]: maxOutputTokens };
-  if (provider === "anthropic") return { model, messages, ...cap };
-  if (provider === "openrouter") return { model, messages, ...cap, ...(effort === undefined ? {} : { reasoning: { effort } }) };
+  if (provider === "anthropic" || provider === "openrouter") return { model, messages, ...cap };
   return { model, input: messages, store: false, ...cap, ...(effort === undefined ? {} : { reasoning: { effort } }), ...(split ? { prompt_cache_key: createHash("sha256").update(cachePrefix!).digest("hex").slice(0, 32) } : {}) };
 }
 
@@ -61,12 +59,12 @@ export const PANEL_ROUTES: Record<string, { provider: Provider; api: string; pri
 export function panelRequest(model: string, prompt: string, maxOutputTokens: number, effort: string, cachePrefix?: string): { provider: Provider; route: string; body: Record<string, unknown> } {
   const m = PANEL_ROUTES[model];
   if (!m) throw new Error(model + " is not an R131/R138 panel model");
-  const body = judgeRequest(m.provider, m.api, prompt, maxOutputTokens, m.provider === "anthropic" ? undefined : effort, cachePrefix);
+  const body = judgeRequest(m.provider, m.api, prompt, maxOutputTokens, m.provider === "openai" ? effort : undefined, cachePrefix);
   if (m.provider === "anthropic") return { provider: m.provider, route: JUDGE_ROUTE.anthropic, body: { ...body, output_config: { effort } } };
   if (m.provider === "openai") return { provider: m.provider, route: JUDGE_ROUTE.openai, body };
   const price = chatPrice(m.price);
   if (!price?.providers?.length) throw new Error(m.api + " has no pinned OpenRouter provider in prices.ts");
-  return { provider: m.provider, route: JUDGE_ROUTE.openrouter, body: { ...body, provider: openRouterRouting(price) } };
+  return { provider: m.provider, route: JUDGE_ROUTE.openrouter, body: { ...body, reasoning: { effort }, provider: openRouterRouting(price) } };
 }
 
 export interface JudgeCacheInput {
