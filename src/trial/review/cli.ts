@@ -5,7 +5,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { BACKGROUND_WAIT_MS, MAX_TURNS, SYSTEM_PROMPTS, type SystemPrompt } from "../../adapters/claude-code/driver.ts";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { ceoSuiteBinding, insideRepo, loadSuite, readsSealedRoot, resolveUnit, type Unit } from "../../../lanes/review-noloss/suite.ts";
 import { exportLease, ledgerStatus } from "../../runner/ledger/ledger.ts";
 import { rigAdmission } from "../../rig/admission.ts";
@@ -24,10 +24,12 @@ import { DEFAULT_POLICY, loadPolicy, modelProblem, providerOf, type LoadedPolicy
 import { adapterSha256, dockerRig, type HostRig } from "../../skill-eval/cli/run-host.ts";
 import { IsolationError, type AgentSession, type Sandbox } from "../sandbox.ts";
 import { dirTreeSha256 } from "../cache.ts";
+import { removeTree } from "../cleanup.ts";
 import { volatilePathProblem } from "../durable.ts";
 import { checkImagePin, stateRoot } from "../image.ts";
+import { gstackArmInstall } from "./bundle.ts";
 import { PARSER_SHA256 } from "./findings.ts";
-import { ARM_ID, armId, readReviewJournal, runReviewUnits, sealedSinkProblem, type PreparedUnit, type ReviewArm } from "./run.ts";
+import { ARM_ID, armId, readReviewJournal, reviewCellId, runReviewUnits, sealedSinkProblem, type PreparedUnit, type ReviewArm } from "./run.ts";
 import { GSTACK_AUTO, gstackAutoProblem, isPlanLens, PLAN_ASK, PLAN_LENSES, PLAN_PARSER_SHA256, PLAN_SEVERITY_MAP, planSkill, REC_USER_SHA256, TOLD_PLAN_SHA256, type PlanArm, type PlanLens } from "./plan.ts";
 import { planArmFor, planNoPrefixProblem, planPrefixProblem, planToldLine, prefixControlProblem } from "./plan-told.ts";
 import { loadReaderMap } from "./readers.ts";
@@ -123,8 +125,9 @@ export const REVIEW_UNITS_HELP = [
   "--allow-coverage-gaps, code units only, keeps coverage gaps in arm.json and logs GAPS without adding E_COVERAGE_GAP",
   "to stops, so a completed grid with an isolated timeout, upstream failure or malformed output exits 0 instead of 2;",
   "real CAP_STOP and E_CACHE_STALE stops still exit 10 and 2.",
-  "--no-retain-trees skips archiving each built unit tree tarball under <state>/retained/trees (units.json records",
-  "retained: null while keeping tree_sha256); intended for dev quick looks where unit trees are not retained for replay.",
+  "--no-retain-trees skips archiving each built unit tree tarball under <state>/retained/trees and deletes each built",
+  "<out>/units/<task>/tree once its planned cells finish (plus remaining trees and .scratch on exit), keeping unit.json,",
+  "units.json and tree_sha256; intended for dev quick looks where unit trees are not retained for replay.",
   "--queue-reservations waits up to 120 s in the proxy when in-flight reservations on a slot transiently overlap the",
   "slot's allowance while remaining settled allowance still fits the call; off by default and recorded in run.json.",
   "--arm-voice gives a gstack arm's cells that second-model voice in place of the default (gpt-6.1-sol in an Opus cell, none in",
@@ -550,7 +553,7 @@ async function reviewUnits(argv: string[], io: Io, env: Env): Promise<number> {
     if (capStops) io.out("cap stops: a code session the turn cap or the allowance ends is recorded as turn_cap or allowance_stop and scored on the findings it wrote before the stop");
     if (noVoice) io.out("voice: off (--no-voice); Claude Code arms run without a Codex second-model voice");
     if (allowCoverageGaps) io.out("coverage gaps: kept in arm.json without stopping the run (--allow-coverage-gaps)");
-    if (noRetainTrees) io.out("unit trees: not retained under <state>/retained/trees (--no-retain-trees)");
+    if (noRetainTrees) io.out("unit trees: not retained under <state>/retained/trees (--no-retain-trees); <out>/units/<task>/tree and .scratch are deleted after each unit's cells finish");
     if (queueReservations) io.out("reservation queue: on (--queue-reservations); concurrent calls wait up to " + (DEFAULT_RESERVATION_WAIT_MS / 1000) + " s for an in-flight reservation on their slot to settle");
     if (prDir !== null) io.out("pr context " + resolve(prDir) + ": each unit's pr.md after the told prompt's first paragraph; told pr template sha256 " + TOLD_PR_SHA256);
     if (mapPin) io.out("reader map " + mapPin.file + " (sha256 " + mapPin.sha256 + ", gstack " + mapPin.gstack.repo + "@" + mapPin.gstack.sha + ")");
@@ -582,6 +585,16 @@ async function reviewUnits(argv: string[], io: Io, env: Env): Promise<number> {
   const docker = env.GSTACK_EVALS_DOCKER_BIN || "docker";
   const pin = checkImagePin({ state, docker });
   if (!pin.ok) throw new Error(pin.code + " " + pin.message);
+  const reuseJournal = resume ? readReviewJournal(out) : new Map();
+  const unitsRoot = resolve(out, "units");
+  const cleanPreparedTrees = () => {
+    if (!noRetainTrees) return;
+    for (const p of prepared) {
+      const rel = relative(unitsRoot, resolve(p.tree));
+      if (rel && !rel.startsWith("..") && !isAbsolute(rel)) removeTree(p.tree);
+    }
+    removeTree(join(out, "units", ".scratch"));
+  };
   const prepared: PreparedUnit[] = [];
   const problems: string[] = [];
   const refusedFile = join(out, "refused.json");
@@ -592,17 +605,24 @@ async function reviewUnits(argv: string[], io: Io, env: Env): Promise<number> {
     const tree = join(root, "tree");
     if (refused.some((r) => r.unit === u.id)) continue;
     try {
-      if (resume && existsSync(join(root, "unit.json")) && existsSync(tree)) {
-        const kept = JSON.parse(readFileSync(join(root, "unit.json"), "utf8")) as { repo: UnitRepo; check: PreparedUnit["check"]; retained: PreparedUnit["retained"] };
-        const hp = historyProblems(tree, kept.repo);
-        if (hp.length && prebuilt) {
-          refused.push({ unit: u.id, task, problems: hp });
-          io.err("E_UNIT_REPO " + u.id + ": refused for every arm: " + hp.join("; "));
+      const allCellsReused = resume && !flags.has("--repair") && arms.every((a) => modelsOf(a.name).every((m) => Array.from({ length: passes }, (_, p) => reuseJournal.has(reviewCellId({ model: m, arm: a.name, unit: u.id, pass: p + 1 }))).every(Boolean)));
+      if (resume && existsSync(join(root, "unit.json")) && (existsSync(tree) || allCellsReused)) {
+        const kept = JSON.parse(readFileSync(join(root, "unit.json"), "utf8")) as { repo: UnitRepo; check: PreparedUnit["check"]; retained: PreparedUnit["retained"]; tree_sha256?: string };
+        if (existsSync(tree)) {
+          const hp = historyProblems(tree, kept.repo);
+          if (hp.length && prebuilt) {
+            refused.push({ unit: u.id, task, problems: hp });
+            io.err("E_UNIT_REPO " + u.id + ": refused for every arm: " + hp.join("; "));
+            continue;
+          }
+          if (hp.length) throw new UnitError("E_UNIT_REPO", hp.map((p) => u.id + ": " + p));
+          prepared.push({ unit: u, task, base_branch: kept.repo.base_branch, merge_base: kept.repo.merge_base, tree, tree_sha256: dirTreeSha256(tree), instructions: kept.repo.instructions, retained: kept.retained, check: kept.check, ...(prTexts.has(u.id) ? { pr_text: prTexts.get(u.id)! } : {}) });
           continue;
         }
-        if (hp.length) throw new UnitError("E_UNIT_REPO", hp.map((p) => u.id + ": " + p));
-        prepared.push({ unit: u, task, base_branch: kept.repo.base_branch, merge_base: kept.repo.merge_base, tree, tree_sha256: dirTreeSha256(tree), instructions: kept.repo.instructions, retained: kept.retained, check: kept.check, ...(prTexts.has(u.id) ? { pr_text: prTexts.get(u.id)! } : {}) });
-        continue;
+        if (typeof kept.tree_sha256 === "string" && kept.tree_sha256) {
+          prepared.push({ unit: u, task, base_branch: kept.repo.base_branch, merge_base: kept.repo.merge_base, tree, tree_sha256: kept.tree_sha256, instructions: kept.repo.instructions, retained: kept.retained, check: kept.check, ...(prTexts.has(u.id) ? { pr_text: prTexts.get(u.id)! } : {}) });
+          continue;
+        }
       }
       rmSync(root, { recursive: true, force: true });
       const kept = prebuilt?.repos.get(u.id) ?? null;
@@ -625,7 +645,7 @@ async function reviewUnits(argv: string[], io: Io, env: Env): Promise<number> {
       }
       if (built.problems.length) throw new UnitError("E_UNIT_IMAGE", built.problems.map((p) => u.id + ": " + p));
       const check = built.install && built.test ? { install: built.install.command, test: built.test.command, passed: built.test.passed } : null;
-      writeFileSync(join(root, "unit.json"), JSON.stringify({ repo, check, retained: built.retained }, null, 2) + "\n");
+      writeFileSync(join(root, "unit.json"), JSON.stringify({ repo, check, retained: built.retained, tree_sha256: built.tree_sha256 }, null, 2) + "\n");
       prepared.push({ unit: u, task, base_branch: repo.base_branch, merge_base: repo.merge_base, tree, tree_sha256: built.tree_sha256, instructions: repo.instructions, retained: built.retained, check, ...(prTexts.has(u.id) ? { pr_text: prTexts.get(u.id)! } : {}) });
     } catch (e) {
       if (!(e instanceof UnitError)) throw e;
@@ -633,6 +653,7 @@ async function reviewUnits(argv: string[], io: Io, env: Env): Promise<number> {
     }
   }
   if (problems.length) {
+    cleanPreparedTrees();
     for (const p of problems) io.err(p);
     return 2;
   }
@@ -649,7 +670,13 @@ async function reviewUnits(argv: string[], io: Io, env: Env): Promise<number> {
   writeFileSync(tasks, "[]\n");
   const runId = held?.run_id ?? prior?.run_id ?? newRunId("review-units");
   writeFileSync(runFile, JSON.stringify({ run_id: runId, ...(host === "codex" ? { host, codex_arms_sha256: codexArms!.sha256 } : {}), ...(upstream !== null ? { upstream: "keyless" } : {}), ...(prebuilt ? { unit_repos_sha256: prebuilt.sha256 } : {}), ...(orderSeed !== null ? { order_seed: orderSeed } : {}), ...(cellItems ? { cell_items_sha256: createHash("sha256").update(readFileSync(cellItemsFile!)).digest("hex") } : {}), ...(removeWebSearch ? { remove_voice_web_search: true } : {}), ...(noVoice ? { voice: false } : {}), ...(queueReservations ? { queue_reservations: true } : {}), max_turns: maxTurns, session_kind: sessionKind, ...(armKinds.size ? { arm_session_kinds: Object.fromEntries([...armKinds].sort()) } : {}), background_wait_s: backgroundWaitS, ...(allowanceUsd !== null ? { allowance_usd: allowanceUsd } : {}), ...(mapPin ? { reader_map: { sha256: mapPin.sha256, gstack: mapPin.gstack } } : {}), ...(voices.size ? { arm_voices: Object.fromEntries([...voices].sort()) } : {}), ...(voiceCli !== null ? { voice_cli: voiceCli } : {}) }, null, 2) + "\n");
-  const served = specs.map((a): ArmSpec => (a.kind === "stack" && renders.has(a.name) ? { ...a, render: renders.get(a.name) as "interactive" | "unattended" } : a));
+  const served = specs.map((a): ArmSpec => {
+    if (a.kind !== "stack") return a;
+    const withRender: ArmSpec = renders.has(a.name) ? { ...a, render: renders.get(a.name) as "interactive" | "unattended" } : a;
+    const skill = skills[a.name];
+    if (stackKind(a.stack) || !skill) return withRender;
+    return { ...withRender, install: { ...withRender.install, [host]: gstackArmInstall(host, { skill, baseCommand: withRender.install[host], render: renders.has(a.name) }) } };
+  });
   const resolved: ResolvedArms = { arms: [...served.filter((a) => a.kind !== "placebo"), ...served.filter((a) => a.kind === "placebo")], base: null, skill: null, notes: [] };
   const call = { host, arms: resolved, tasks, out: { path: out, rule: "--out" }, ledger: ledgerPath(one("--ledger") ?? undefined, env), record: recordPath(one("--record") ?? undefined, env), item, runId, models, policy: policy as LoadedPolicy };
   const codexConfig = codexArms ? Object.fromEntries(Object.entries(codexArms.arms).filter(([, a]) => Object.keys(a.gstack_config).length).map(([name, a]) => [name, a.gstack_config])) : {};
@@ -672,15 +699,23 @@ async function reviewUnits(argv: string[], io: Io, env: Env): Promise<number> {
     }
     return composeRigs(opened, retryRig);
   };
-  const guarded = held ? await guardedRig(build) : null;
-  if (guarded?.terminated) {
-    await guarded.terminated;
-    return 143;
+  let guarded: Awaited<ReturnType<typeof guardedRig>> | null = null;
+  let used: HostRig;
+  try {
+    guarded = held ? await guardedRig(build) : null;
+    if (guarded?.terminated) {
+      await guarded.terminated;
+      cleanPreparedTrees();
+      return 143;
+    }
+    used = guarded?.rig ?? (cellItems ? await cellRig(cellItems) : build());
+  } catch (e) {
+    cleanPreparedTrees();
+    throw e;
   }
-  const used = guarded?.rig ?? (cellItems ? await cellRig(cellItems) : build());
   let run: Awaited<ReturnType<typeof runReviewUnits>>;
   try {
-    run = await runReviewUnits({ host, ...(codexArms ? { codex: codexArms } : {}), suite: { id: suite.id, sha256: loaded.sha256, sealed: suite.sealed, sealedCatalogs, ...(bound ?? {}) }, units: prepared, arms, models, passes, parallel, timeoutS, cap, allowanceMicros: allowance, runId, out, date, policy: policy as LoadedPolicy, keyBase: { image_digest: used.imageDigest, recipe: recipeHash(recipeInputs()), host_version: null, adapter_sha256: adapterSha256(host), isolation: "docker" }, journal: used.recovery?.journal ?? null, reuse: resume ? readReviewJournal(out) : new Map(), repair: flags.has("--repair"), ...(severityMap ? { severityMap } : {}), ...(lens ? { plan: { lens: ceo ? CEO_LENS : lens } } : {}), ...(armModels.size ? { armModels: Object.fromEntries(armModels) } : {}), maxTurns, backgroundWaitS, ...(sessionKind ? { sessionKind: "unattended" as const } : {}), ...(orderSeed !== null ? { order: { seed: orderSeed } } : {}), ...(cellItems ? { cellAllowances: Object.fromEntries(Object.entries(cellItems.cells).map(([id, c]) => [id, Math.round(c.allowance_usd * 1_000_000)])), cellCaps: Object.fromEntries(Object.entries(cellItems.cells).map(([id, c]) => [id, Math.round(c.cap_usd * 1_000_000)])), ...(cellItems.retry ? { rerun: { cap: Math.round(cellItems.retry.cap_usd * 1_000_000) } } : {}) } : {}), ...(voiceCli !== null ? { keepSessions: true } : {}), ...(readerMap && "map" in readerMap ? { readers: { map: readerMap.map, sha256: readerMap.sha256 } } : {}), ...(capStops ? { capStops: true } : {}), ...(allowCoverageGaps ? { allowCoverageGaps: true } : {}), env }, used, (line) => io.err(line));
+    run = await runReviewUnits({ host, ...(codexArms ? { codex: codexArms } : {}), suite: { id: suite.id, sha256: loaded.sha256, sealed: suite.sealed, sealedCatalogs, ...(bound ?? {}) }, units: prepared, arms, models, passes, parallel, timeoutS, cap, allowanceMicros: allowance, runId, out, date, policy: policy as LoadedPolicy, keyBase: { image_digest: used.imageDigest, recipe: recipeHash(recipeInputs()), host_version: null, adapter_sha256: adapterSha256(host), isolation: "docker" }, journal: used.recovery?.journal ?? null, reuse: reuseJournal, repair: flags.has("--repair"), ...(severityMap ? { severityMap } : {}), ...(lens ? { plan: { lens: ceo ? CEO_LENS : lens } } : {}), ...(armModels.size ? { armModels: Object.fromEntries(armModels) } : {}), maxTurns, backgroundWaitS, ...(sessionKind ? { sessionKind: "unattended" as const } : {}), ...(orderSeed !== null ? { order: { seed: orderSeed } } : {}), ...(cellItems ? { cellAllowances: Object.fromEntries(Object.entries(cellItems.cells).map(([id, c]) => [id, Math.round(c.allowance_usd * 1_000_000)])), cellCaps: Object.fromEntries(Object.entries(cellItems.cells).map(([id, c]) => [id, Math.round(c.cap_usd * 1_000_000)])), ...(cellItems.retry ? { rerun: { cap: Math.round(cellItems.retry.cap_usd * 1_000_000) } } : {}) } : {}), ...(voiceCli !== null ? { keepSessions: true } : {}), ...(readerMap && "map" in readerMap ? { readers: { map: readerMap.map, sha256: readerMap.sha256 } } : {}), ...(capStops ? { capStops: true } : {}), ...(allowCoverageGaps ? { allowCoverageGaps: true } : {}), ...(noRetainTrees ? { cleanUnitTrees: true } : {}), env }, used, (line) => io.err(line));
   } finally {
     const closed = await used.close();
     guarded?.release();
