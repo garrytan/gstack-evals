@@ -15,35 +15,40 @@ import { LedgerError } from "../runner/ledger/record.ts";
 import { rigAdmission } from "../rig/admission.ts";
 import { runLive, type LiveOptions } from "./live.ts";
 import { buildPackets, loadJudgeLabels, loadManifest, PanelError, readReceipt, sha256, writePackets, type PacketSet, type PanelReceipt } from "./packets.ts";
-import { bareModel } from "./roster.ts";
+import { bareModel, capySubagentModel, isCalendarDay, normalizeFamily } from "./roster.ts";
 import { judgeCheckBlock, scorePanel, validateReceiptWeighting, type PanelResult, type Reply } from "./score.ts";
 
 export const HELP = `Usage: gstack-evals panel <command> [options]
 
   check --judge <lab/model> --items <items.json> --rubric <file> --labels <judge labels.json> --out <new dir>
-        --item <ledger item> [--ledger <local ledger>] [--record <approval record>] [--cache <dir>] [--run-id <id>]
-        [--effort <effort>] [--max-tokens <n>] [--frozen <YYYY-MM-DD>] [--concurrency <n>]
-                       The R131/R138 check: the roster (Gemini 4 Neon, Gemini 4 Carbon, GPT-6.2 Astra, Claude Opus 5.5) less the
-                       judge's own model labels every item blind, by family-weighted majority (family-1.0: 1.0 vote per provider
-                       family; Neon and Carbon split Google's 1.0 vote at 0.5 each; ties without strict majority are cant_tell),
-                       through the metering proxy on one lease of the ledger item. Claims --out by creating run.json there, then
-                       writes receipt.json, packets/, replies/,
-                       result.json and judge-check.md. The lease reserves three attempts per call, the proxy's retry budget.
+        --item <ledger item> [--exclude-family <lab>] [--ledger <local ledger>] [--record <approval record>] [--cache <dir>]
+        [--run-id <id>] [--effort <effort>] [--max-tokens <n>] [--frozen <YYYY-MM-DD>] [--concurrency <n>]
+                       The R131/R138 check: the core roster (Gemini 4 Neon, Gemini 4 Carbon, GPT-6.2 Astra, Claude Opus 5.5) less
+                       the judge's provider family and any --exclude-family labs (repeatable or comma-separated), automatically
+                       backfilled from independent backup families (x-ai/grok-4.7, deepseek/deepseek-v4-pro, meta/muse-spark-1.3)
+                       so every panel spans at least 3 distinct provider families (>=3.0 total weight). Labels every item blind by
+                       family-weighted majority (family-1.0: 1.0 vote per provider family; Neon and Carbon split Google's 1.0 vote
+                       at 0.5 each; ties without strict majority are cant_tell), through the metering proxy on one lease of the
+                       ledger item. Claims --out by creating run.json there, then writes receipt.json, packets/, replies/,
+                       result.json (with cant_tell_rate and Fleiss-Cohen-Everitt kappa_ci95) and judge-check.md. The lease
+                       reserves three attempts per call, the proxy's retry budget.
                        --run-id names the run in the ledger (letters, digits, ., _ and -); without it the run is
                        panel-<--out's last part, other characters as _>-<8 random hex digits>, so two runs whose --out ends in the same name never
                        share one. run.json records it.
-  packets --judge ... --items ... --rubric ... --labels ... --out <new dir> [--effort] [--max-tokens] [--frozen]
+  packets --judge ... --items ... --rubric ... --labels ... --out <new dir> [--exclude-family <lab>] [--effort] [--max-tokens] [--frozen]
                        Write the blind packet set and receipt only, for the Capy-subagent route; spends nothing.
   score --out <dir>    Score a run directory whose replies are all in, and write result.json and judge-check.md.
 
 items.json: { "labels": [...], "scores": ["<lab>/<model>"], "blind_terms": [...], "items": [{ "id", "arm", "text" | "path",
 "anchor": "<known label>" }] }, with at least one anchor per label. --labels: { "<item id>": "<judge's label>" } for every
-item that is not an anchor. --frozen is the plan's freeze date: before 2026-11-22 the gate needs 40 majority items, else 100.
---max-tokens (default 8000) caps every voter's output, reasoning included. Gemini voters spend most of it on reasoning at
-medium effort (a live check saw Gemini 4 Carbon use 1,441 of 1,500 tokens to answer one label), so keep it at 4000 or
-more; a reply cut off at the cap is a failure, not a vote.
+item that is not an anchor. --exclude-family <lab> excludes an extra panel provider family (google, openai, anthropic,
+x-ai, deepseek, or meta; omit labs outside the panel) and can be repeated or comma-separated. --frozen is the plan's
+freeze date: before 2026-11-22 the gate needs 40 majority items (else 100), and before 2026-12-01 without
+--exclude-family it keeps the pre-amendment core roster and 20% can't-tell cap. --max-tokens (default 8000) caps every voter's output, reasoning included. Gemini voters spend most of it
+on reasoning at medium effort (a live check saw Gemini 4 Carbon use 1,441 of 1,500 tokens to answer one label), so keep it
+at 4000 or more; a reply cut off at the cap is a failure, not a vote.
 
-Exit 0 the judge passed (kappa at least 0.6), 3 it failed its check, 2 incomplete or refused (more than 20% can't tell,
+Exit 0 the judge passed (kappa at least 0.6), 3 it failed its check, 2 incomplete or refused (more than 15% can't tell,
 too few majority items, a failed provider route, bad input), 10 a cap stop (never retried to change a verdict).`;
 
 type Io = { out: (s: string) => void; err: (s: string) => void };
@@ -100,30 +105,31 @@ export function readState(out: string): RunState {
   }
 }
 
-/** A real calendar day written YYYY-MM-DD. */
-const calendarDay = (s: string): boolean => {
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
-  if (!m) return false;
-  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
-  return d.getUTCFullYear() === Number(m[1]) && d.getUTCMonth() === Number(m[2]) - 1 && d.getUTCDate() === Number(m[3]);
-};
-
 const report = (io: Io, code: ReasonCode, message: string) => io.err([message, "fix: " + CODES[code].fix, "docs: " + docAnchor(code)].flatMap((t) => t.split("\n")).map((l) => code + " " + l).join("\n"));
 
-function flagsOf(argv: string[], allowed: string[]): Map<string, string> | string {
-  const flags = new Map<string, string>();
+const REPEATABLE_FLAGS = new Set(["--exclude-family"]);
+
+function flagsOf(argv: string[], allowed: string[]): { single: Map<string, string>; multi: Map<string, string[]> } | string {
+  const single = new Map<string, string>();
+  const multi = new Map<string, string[]>();
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
     if (!allowed.includes(a)) return "unknown argument " + JSON.stringify(a);
     const v = argv[++i];
     if (v === undefined) return a + " needs a value";
-    if (flags.has(a)) return a + " is given twice";
-    flags.set(a, v);
+    if (REPEATABLE_FLAGS.has(a)) {
+      const list = multi.get(a) ?? [];
+      list.push(v);
+      multi.set(a, list);
+    } else {
+      if (single.has(a)) return a + " is given twice";
+      single.set(a, v);
+    }
   }
-  return flags;
+  return { single, multi };
 }
 
-const PACKET_FLAGS = ["--judge", "--items", "--rubric", "--labels", "--out", "--effort", "--max-tokens", "--frozen"];
+const PACKET_FLAGS = ["--judge", "--exclude-family", "--items", "--rubric", "--labels", "--out", "--effort", "--max-tokens", "--frozen"];
 const SPEC: Record<string, { allowed: string[]; required: string[] }> = {
   packets: { allowed: PACKET_FLAGS, required: ["--judge", "--items", "--rubric", "--labels", "--out"] },
   check: { allowed: [...PACKET_FLAGS, "--item", "--ledger", "--record", "--cache", "--concurrency", "--run-id"], required: ["--judge", "--items", "--rubric", "--labels", "--out", "--item"] },
@@ -133,7 +139,7 @@ const SPEC: Record<string, { allowed: string[]; required: string[] }> = {
 /** The Capy-subagent route for a voter whose provider route failed, or for every voter after panel packets. */
 function fallbackLines(out: string, voters: string[]): string {
   return voters
-    .map((v) => "Run each file in " + join(out, "packets", bareModel(v)) + "/ through a Capy subagent on " + v + ", in file order, and write its reply verbatim as one line {\"label\": \"<the label in the file name>\", \"text\": \"<reply>\"} (add \"refused\": true for a refusal) to " + join(out, "replies", bareModel(v) + ".capy.jsonl") + ".")
+    .map((v) => "Run each file in " + join(out, "packets", bareModel(v)) + "/ through a Capy subagent on " + capySubagentModel(v) + ", in file order, and write its reply verbatim as one line {\"label\": \"<the label in the file name>\", \"text\": \"<reply>\"} (add \"refused\": true for a refusal) to " + join(out, "replies", bareModel(v) + ".capy.jsonl") + ".")
     .concat("Then run gstack-evals panel score --out " + out + ". The Capy-subagent route's spend is on Capy's meter, off the ledger.")
     .join("\n");
 }
@@ -221,11 +227,12 @@ export async function panelCli(argv: string[], deps: PanelDeps): Promise<number>
     report(io, "E_USAGE", "unknown panel command " + JSON.stringify(cmd) + "; gstack-evals panel --help");
     return 2;
   }
-  const flags = flagsOf(rest, spec.allowed);
-  if (typeof flags === "string") {
-    report(io, "E_USAGE", flags);
+  const parsed = flagsOf(rest, spec.allowed);
+  if (typeof parsed === "string") {
+    report(io, "E_USAGE", parsed);
     return 2;
   }
+  const flags = parsed.single;
   const missing = spec.required.filter((f) => !flags.get(f));
   if (missing.length) {
     report(io, "E_USAGE", "panel " + cmd + " needs " + missing.join(" and "));
@@ -241,19 +248,35 @@ export async function panelCli(argv: string[], deps: PanelDeps): Promise<number>
       report(io, "E_USAGE", "--max-tokens and --concurrency take positive whole numbers");
       return 2;
     }
+    const excludeFamilies: string[] = [];
+    for (const raw of parsed.multi.get("--exclude-family") ?? []) {
+      const parts = raw.split(",");
+      for (const part of parts) {
+        if (!part.trim()) {
+          report(io, "E_USAGE", "--exclude-family takes non-empty provider family names, not " + JSON.stringify(raw));
+          return 2;
+        }
+        try {
+          excludeFamilies.push(normalizeFamily(part));
+        } catch (e) {
+          report(io, "E_USAGE", (e as Error).message);
+          return 2;
+        }
+      }
+    }
     const run_id = flags.get("--run-id") ?? "panel-" + basename(out).replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 100) + "-" + randomBytes(4).toString("hex");
     if (cmd === "check" && !/^[A-Za-z0-9._-]{1,128}$/.test(run_id)) {
       report(io, "E_USAGE", "--run-id takes 1 to 128 letters, digits, ., _ and -, not " + JSON.stringify(run_id));
       return 2;
     }
-    if (frozen !== null && !calendarDay(frozen)) {
+    if (frozen !== null && !isCalendarDay(frozen)) {
       report(io, "E_USAGE", "--frozen takes the plan's freeze date as a real day written YYYY-MM-DD, not " + JSON.stringify(frozen));
       return 2;
     }
     const manifest = loadManifest(resolve(flags.get("--items")!));
     const labelsPath = resolve(flags.get("--labels")!);
     const judgeLabels = loadJudgeLabels(labelsPath, manifest.manifest);
-    const packets: PacketSet = buildPackets({ judge: flags.get("--judge")!, manifest: manifest.manifest, manifestSha: manifest.sha256, rubric: readFileSync(resolve(flags.get("--rubric")!), "utf8"), judgeLabels: { path: labelsPath, sha256: judgeLabels.sha256 }, effort: flags.get("--effort") ?? "medium", maxTokens, frozen });
+    const packets: PacketSet = buildPackets({ judge: flags.get("--judge")!, excludeFamilies, manifest: manifest.manifest, manifestSha: manifest.sha256, rubric: readFileSync(resolve(flags.get("--rubric")!), "utf8"), judgeLabels: { path: labelsPath, sha256: judgeLabels.sha256 }, effort: flags.get("--effort") ?? "medium", maxTokens, frozen });
     const item = flags.get("--item") ?? "";
     const claim = claimOut(out, cmd === "packets" ? { mode: "packets" } : { mode: "check", state: "running", item, run_id });
     if (claim !== null) {

@@ -14,30 +14,31 @@ export const JUDGE_ROUTE: Record<Provider, string> = { anthropic: "/v1/messages"
 
 /**
  * The judge's reasoning effort on the OpenAI route, pinned so a preregistration names it rather than the provider's
- * default. The Anthropic and OpenRouter routes send no thinking or reasoning field, so those models answer without
- * extended thinking.
+ * default. Anthropic and OpenRouter routes send no thinking or reasoning field on judgeRequest, keeping existing judge
+ * and usersim callers byte-identical unless panelRequest attaches output_config.effort or reasoning.effort.
  */
 export const JUDGE_REASONING_EFFORT = "medium";
 
 /**
  * The request body: the model and one user message, and no tools, tool choice or system prompt; with maxOutputTokens, the
- * output cap a smaller request asks for; with effort, the reasoning effort an OpenAI request asks for. With cachePrefix,
- * the start of a prompt that other requests share, the message is two text blocks that join to the same prompt: on
- * Anthropic the first carries a 5-minute cache_control marker, and on OpenAI, which caches on its own, the request names
- * the prefix's hash as its prompt_cache_key. OpenRouter's message stays one string.
+ * output cap a smaller request asks for; with effort, reasoning.effort on OpenAI requests. With cachePrefix, the start of
+ * a prompt that other requests share, the message is two text blocks that join to the same prompt: on Anthropic the first
+ * carries a 5-minute cache_control marker, and on OpenAI, which caches on its own, the request names the prefix's hash as
+ * its prompt_cache_key. OpenRouter's message stays one string.
  */
 export function judgeRequest(provider: Provider, model: string, prompt: string, maxOutputTokens?: number, effort?: string, cachePrefix?: string): Record<string, unknown> {
   const split = cachePrefix && provider !== "openrouter" && prompt.length > cachePrefix.length && prompt.startsWith(cachePrefix);
   const blocks = (type: string) => [{ type, text: cachePrefix!, ...(provider === "anthropic" ? { cache_control: { type: "ephemeral" } } : {}) }, { type, text: prompt.slice(cachePrefix!.length) }];
   const messages = [{ role: "user", content: split ? blocks(provider === "openai" ? "input_text" : "text") : prompt }];
   const cap = maxOutputTokens === undefined ? {} : { [provider === "openai" ? "max_output_tokens" : "max_tokens"]: maxOutputTokens };
-  if (provider !== "openai") return { model, messages, ...cap };
+  if (provider === "anthropic" || provider === "openrouter") return { model, messages, ...cap };
   return { model, input: messages, store: false, ...cap, ...(effort === undefined ? {} : { reasoning: { effort } }), ...(split ? { prompt_cache_key: createHash("sha256").update(cachePrefix!).digest("hex").slice(0, 32) } : {}) };
 }
 
 /**
- * The R131 panel's models and the route each takes. The two Gemini models go through OpenRouter pinned to Google Vertex,
- * as lanes/outcome-skills/cso/judge/client.ts routes Carbon and Argon; Astra and Opus go to their own providers. price is
+ * The R131/R138 panel's models (core four plus independent-family backups) and the route each takes. OpenRouter backup
+ * models carry pinned providers with zdr: true and data_collection: "deny" in src/runner/pricing/prices.ts, Gemini core
+ * models carry pinned google-vertex with data_collection: "deny", and Astra and Opus go to their own providers. price is
  * the price-table id the request is reserved and settled at.
  */
 export const PANEL_ROUTES: Record<string, { provider: Provider; api: string; price: string }> = {
@@ -45,17 +46,20 @@ export const PANEL_ROUTES: Record<string, { provider: Provider; api: string; pri
   "google/gemini-4-carbon": { provider: "openrouter", api: "google/gemini-4-carbon", price: "openrouter:google/gemini-4-carbon" },
   "openai/gpt-6.2-astra": { provider: "openai", api: "gpt-6.2-astra", price: "openai:gpt-6.2-astra" },
   "anthropic/claude-opus-5-5": { provider: "anthropic", api: "claude-opus-5-5", price: "anthropic:claude-opus-5-5" },
+  "x-ai/grok-4.7": { provider: "openrouter", api: "x-ai/grok-4.7", price: "openrouter:x-ai/grok-4.7" },
+  "deepseek/deepseek-v4-pro": { provider: "openrouter", api: "deepseek/deepseek-v4-pro", price: "openrouter:deepseek/deepseek-v4-pro" },
+  "meta/muse-spark-1.3": { provider: "openrouter", api: "meta/muse-spark-1.3", price: "openrouter:meta/muse-spark-1.3" },
 };
 
 /**
  * One panel voter's request: judgeRequest's body for the model's route, with the reasoning effort every route names
  * (output_config.effort on Anthropic, reasoning.effort on OpenAI and OpenRouter). An OpenRouter request also carries the
  * price row's provider routing (pinned providers, max prices, no data collection), so the call cannot fall back to a
- * provider off the pin. judgeRequest itself is unchanged, so the lanes that call it send the bodies they always sent.
+ * provider off the pin.
  */
 export function panelRequest(model: string, prompt: string, maxOutputTokens: number, effort: string, cachePrefix?: string): { provider: Provider; route: string; body: Record<string, unknown> } {
   const m = PANEL_ROUTES[model];
-  if (!m) throw new Error(model + " is not an R131 panel model");
+  if (!m) throw new Error(model + " is not an R131/R138 panel model");
   const body = judgeRequest(m.provider, m.api, prompt, maxOutputTokens, m.provider === "openai" ? effort : undefined, cachePrefix);
   if (m.provider === "anthropic") return { provider: m.provider, route: JUDGE_ROUTE.anthropic, body: { ...body, output_config: { effort } } };
   if (m.provider === "openai") return { provider: m.provider, route: JUDGE_ROUTE.openai, body };

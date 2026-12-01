@@ -59,7 +59,7 @@ export const COMMANDS: Command[] = [
   { name: "report", summary: "Write a run's report from its receipts.", module: "src/runner/report.ts", owner: "v1.1" },
   { name: "compare", summary: "The R132 loop: open a skill loop, run quick-look tries against the current best and no gstack, log, graduate and close (plan a-e15ecb9ef31f).", module: "src/runner/compare.ts", owner: "Workbench step 1, GST-4271" },
   { name: "smoke", summary: "The inner-loop smoke tier: keyless checks on every non-frozen lane's arms and judge and every open loop (tier 0), and one loop's real-model smoke inside its try cap (tier 1).", module: "src/smoke/cli.ts", owner: "Workbench step 6, GST-3227" },
-  { name: "panel", summary: "The R131/R138 judge check: a blind model panel (Gemini 4 Neon, Gemini 4 Carbon, GPT-6.2 Astra, Claude Opus 5.5, less the judge) labels items by family-weighted majority (1.0 vote per provider family) and checks the judge's kappa (plan a-e15ecb9ef31f).", module: "src/judge/cli.ts", owner: "Workbench step 2, GST-4294" },
+  { name: "panel", summary: "The R131/R138 judge check: a blind model panel (core four less the judge's family and any excluded families, backfilled from Grok 4.7, DeepSeek V4 Pro and Muse Spark 1.3 to at least 3 provider families) labels items by family-weighted majority (1.0 vote per provider family, <=15% cant_tell cap) and checks the judge's kappa with a 95% CI (plan a-e15ecb9ef31f).", module: "src/judge/cli.ts", owner: "Workbench step 2, GST-4294" },
   { name: "seal", summary: "Seal a held-out set: digests and metadata into sealed/<set>/MANIFEST.json.", module: "src/runner/seal.ts", owner: "v1.1" },
 ];
 

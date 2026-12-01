@@ -6,7 +6,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { bareModel, labOf, PANEL_ROSTER, seatVoters, voterWeights, WEIGHTING_SCHEME, type RationalWeight } from "./roster.ts";
+import { AMENDED_R138_FROM, bareModel, isCalendarDay, labOf, normalizeFamily, PANEL_ALL_MODELS, seatVoters, voterWeights, WEIGHTING_SCHEME, type RationalWeight } from "./roster.ts";
 import { CANT_TELL } from "./score.ts";
 
 export class PanelError extends Error {
@@ -107,20 +107,75 @@ const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
  * after them in prose (GPT 6.2 Sol, Gemini 4 Neon). Sonnet and haiku are ordinary words, so they go only after Claude or
  * with a version (Sonnet 5.5, sonnet-5-5); meta goes alone or as meta-llama, never in meta-analysis.
  */
-const FAMILIES = /\b(?:gstack|gbrain|pstack|tstack|superpowers|claude\s+(?:\d[\d.]*\s+)?(?:opus|sonnet|haiku)(?:\s+\d+(?:\.\d+)*)?|claude(?:-[\w.-]*\w)?|anthropic|openai|chatgpt|gpt(?:-[\w.-]*\w|\s+\d+(?:\.\d+)*)(?:\s+(?:sol|astra|luna|terra|pro|mini|nano))?|codex|gemini(?:-[\w.-]*\w)?(?:\s+\d+(?:\.\d+)*)?(?:\s+(?:neon|carbon|argon|hydrogen|flash|pro|ultra|nano))?|deepmind|opus(?:\s+\d+(?:\.\d+)*)?|(?:sonnet|haiku)(?:-\d[\w.-]*|\s+\d+(?:\.\d+)*)|grok(?:-[\w.-]*\w|\s+\d+(?:\.\d+)*)?|x-?ai|kimi(?:-[\w.-]*\w)?|deepseek(?:-[\w.-]*\w)?|qwen(?:[\w.-]*\w)?|llama(?:[\w.-]*\w)?|meta(?:-llama[\w.-]*\w)?(?![\w-])|muse-(?:spark|glimmer)[\w.-]*|(?:mistral|mixtral|codestral|devstral|magistral)(?:-[\w.-]*\w)?|particle(?:-[\w.-]*\w)?)\b/gi;
+const FAMILIES = /\b(?:gstack|gbrain|pstack|tstack|superpowers|claude\s+(?:\d[\d.]*\s+)?(?:opus|sonnet|haiku|fable)(?:\s+\d+(?:\.\d+)*)?|claude(?:-[\w.-]*\w)?|anthropic|openai|chatgpt|gpt(?:-[\w.-]*\w|\s+\d+(?:\.\d+)*)(?:\s+(?:sol|astra|luna|terra|pro|mini|nano))?|codex|gemini(?:-[\w.-]*\w)?(?:\s+\d+(?:\.\d+)*)?(?:\s+(?:neon|carbon|argon|hydrogen|flash|pro|ultra|nano))?|google(?:-vertex|-ai-studio)?|deepmind|(?:opus|fable)(?:-\d[\w.-]*|\s+\d+(?:\.\d+)*)?|(?:sonnet|haiku)(?:-\d[\w.-]*|\s+\d+(?:\.\d+)*)|grok(?:-[\w.-]*\w|\s+\d+(?:\.\d+)*)?|x-?ai|kimi(?:-[\w.-]*\w)?|deepseek(?:-[\w.-]*\w|\s+v?\d[\w.-]*(?:\s+(?:pro|flash))?)?|qwen(?:[\w.-]*\w)?|llama(?:[\w.-]*\w)?|meta(?:-llama[\w.-]*\w)?(?![\w-])|muse(?:[\s-]+(?:spark|glimmer)(?:-[\w.-]*\w|\s+\d+(?:\.\d+)*)?)|(?:mistral|mixtral|codestral|devstral|magistral)(?:-[\w.-]*\w)?|particle(?:-[\w.-]*\w)?)\b/gi;
 /** A URL, with or without its scheme. A parenthesised part inside it, as in a wiki path, is kept, and so is an opening parenthesis it never closes; a closing parenthesis it never opened ends it. */
 const URLS = /\b(?:(?:https?|ftp|wss?):\/\/|www\.)(?:[^\s<>"'`()\]]|\([^\s<>"'`()\]]*\)?)+/gi;
-/** A path that starts a token: absolute, home or dot-relative, or a relative path ending in a file extension. A term already redacted inside it, as in runs/[redacted]-result.txt, is part of the path, so the whole path goes. */
-const PATHS = [/(?<=^|[\s"'`(\[=:,])(?:~|\.{1,2})?\/(?:[\w.@+-]|\[redacted\])+(?:\/(?:[\w.@+-]|\[redacted\])*)*/g, /(?:\b|(?=\[redacted\]))(?:(?:[\w.@+-]|\[redacted\])+\/)+(?:[\w@+-]|\[redacted\])+\.[A-Za-z0-9]{1,8}\b/g];
+const PATH_SEG = "(?:[\\w.@+-]|\\[redacted\\])";
+const PATH_LEAD = "(?<=^|[\\s\"'`(\\[=:,*<;{|])";
+const ABS_SINGLE_ROOT = /^\/(?:work|workspace|tmp|home|Users|root|var|etc|opt|dev|mnt|srv|private|repo|logs|app|data|out|scratch)(?:\/|$)/;
+const HARNESS_DOTDIR = /(?:^|\/)\.(?:claude|codex|gemini|gstack|capy|agents|local)(?:\/|$)/i;
+const HARNESS_RUN_SEGMENT = /(?:^|\/)(?:runs|tries)\//i;
+const SOURCE_PATH_PREFIX = /^(?:\.\.?\/)?(?:src|lib|pkg|packages|apps|cmd|internal|tests?|spec|__tests__|scripts|docs|wiki|components|pages|routes|services|modules|utils|helpers)\//i;
+/** Slash-bearing paths (absolute paths, home paths, harness dotdirs, non-source runs/tries, or [redacted]-bearing paths); ordinary relative repo source paths stay readable. */
+const PATH_TOKEN = new RegExp(
+  PATH_LEAD +
+    "(?:~\\/(?:" +
+    PATH_SEG +
+    "+(?:\\/" +
+    PATH_SEG +
+    "*)*)?|\\/" +
+    PATH_SEG +
+    "+(?:\\/" +
+    PATH_SEG +
+    "*)*|(?:" +
+    PATH_SEG +
+    "+)?(?:\\/" +
+    PATH_SEG +
+    "+)+\\/?)",
+  "g",
+);
 export const REDACTED = "[redacted]";
 
-/** The text a voter sees: every URL, every given term (arm ids, model ids and their bare forms) as a whole word, a hyphenated part such as baseline in baseline-result included, every model family name and every file path replaced by [redacted]. */
+const redactMatch = (m: string): string => {
+  let end = m.length;
+  while (end > 0 && m[end - 1] === ".") end--;
+  return REDACTED + m.slice(end);
+};
+
+const redactPathToken = (m: string): string => {
+  let lead = 0;
+  let trail = m.length;
+  while (lead < trail && m[lead] === "_" && m[trail - 1] === "_") {
+    lead++;
+    trail--;
+  }
+  const inner = m.slice(lead, trail);
+  const isAbsPath = inner.startsWith("/") && (inner.indexOf("/", 1) !== -1 || ABS_SINGLE_ROOT.test(inner));
+  const isHarnessRun = HARNESS_RUN_SEGMENT.test(inner) && !SOURCE_PATH_PREFIX.test(inner);
+  if (inner.includes(REDACTED) || inner.startsWith("~/") || isAbsPath || HARNESS_DOTDIR.test(inner) || isHarnessRun) {
+    return m.slice(0, lead) + redactMatch(inner) + m.slice(trail);
+  }
+  return m;
+};
+
+/**
+ * The text a voter sees: every URL, every given term (arm ids, model ids, their bare forms and slash-to-underscore folder
+ * names) as a whole word, a hyphenated part such as baseline in baseline-result included, every model/vendor family name,
+ * and harness, home, scratch, run/try or [redacted]-bearing paths replaced by [redacted]. Ordinary repo source paths such
+ * as src/auth.ts or lib/foo.py are preserved so code and review voters can read them.
+ */
 export function blindText(text: string, terms: string[]): string {
   let out = text.replace(URLS, REDACTED);
-  const words = [...new Set(terms.flatMap((t) => [t, t.split("/").pop() ?? t]).filter((t) => t.trim().length > 1))].sort((a, b) => b.length - a.length);
+  const words = [
+    ...new Set(
+      terms
+        .flatMap((t) => (t.includes("/") ? [t, t.replaceAll("/", "_"), t.split("/").pop() ?? t] : [t]))
+        .filter((t) => t.trim().length > 1),
+    ),
+  ].sort((a, b) => b.length - a.length);
   for (const w of words) out = out.replace(new RegExp("(?<!\\w)" + escape(w) + "(?!\\w)", "gi"), REDACTED);
   out = out.replace(FAMILIES, REDACTED);
-  for (const p of PATHS) out = out.replace(p, REDACTED);
+  out = out.replace(PATH_TOKEN, redactPathToken);
   return out;
 }
 
@@ -155,10 +210,14 @@ export interface ReceiptItem {
   output_digest: string;
 }
 
+export type PanelRegime = "legacy" | "amended";
+
 export interface PanelReceipt {
   schema: 1;
+  regime?: PanelRegime;
   judge: string;
   scores: string[];
+  excluded_families?: string[];
   voters: string[];
   weighting: typeof WEIGHTING_SCHEME;
   voter_weights: Record<string, RationalWeight>;
@@ -188,16 +247,18 @@ export interface PacketSet {
 }
 
 /** Blinds the items, mints their labels and each voter's seed, and builds every prompt. Spends nothing. */
-export function buildPackets(o: { judge: string; manifest: PanelManifest; manifestSha: string; rubric: string; judgeLabels: { path: string; sha256: string }; effort: string; maxTokens: number; frozen: string | null; rand?: RandomBytes; now?: Date }): PacketSet {
+export function buildPackets(o: { judge: string; excludeFamilies?: readonly string[]; manifest: PanelManifest; manifestSha: string; rubric: string; judgeLabels: { path: string; sha256: string }; effort: string; maxTokens: number; frozen: string | null; rand?: RandomBytes; now?: Date }): PacketSet {
   const rand = o.rand ?? randomBytes;
+  let excludedFamilies: string[];
   let voters: string[];
   try {
-    voters = seatVoters(o.judge);
+    excludedFamilies = [...new Set((o.excludeFamilies ?? []).map(normalizeFamily))];
+    voters = seatVoters(o.judge, { excludeFamilies: excludedFamilies, frozen: o.frozen });
   } catch (e) {
     throw new PanelError("E_PANEL_ITEMS", (e as Error).message);
   }
   for (const s of o.manifest.scores) if (labOf(s) === labOf(o.judge)) throw new PanelError("E_PANEL_ITEMS", "the judge " + o.judge + " is from the same lab as " + s + ", which it scores; use a judge from another lab");
-  const terms = [...o.manifest.items.flatMap((it) => (it.arm && /[^A-Za-z]/.test(it.arm) ? [it.arm] : [])), ...o.manifest.scores, ...PANEL_ROSTER, ...PANEL_ROSTER.map(bareModel), o.judge, ...o.manifest.blind_terms];
+  const terms = [...o.manifest.items.flatMap((it) => (it.arm && /[^A-Za-z]/.test(it.arm) ? [it.arm] : [])), ...o.manifest.scores, ...PANEL_ALL_MODELS, ...PANEL_ALL_MODELS.map(bareModel), o.judge, ...o.manifest.blind_terms];
   const prefix = promptPrefix(o.rubric, o.manifest.labels);
   const used = new Set<string>();
   const items: ReceiptItem[] = [];
@@ -214,10 +275,14 @@ export function buildPackets(o: { judge: string; manifest: PanelManifest; manife
     const seed = rand(32).toString("hex");
     orders[v] = { seed, order: shuffle(items.map((i) => i.label), seed) };
   }
+  if (o.frozen !== null && !isCalendarDay(o.frozen)) throw new PanelError("E_PANEL_ITEMS", "frozen must be null or a real YYYY-MM-DD date, not " + JSON.stringify(o.frozen));
+  const regime: PanelRegime = o.frozen !== null && o.frozen < AMENDED_R138_FROM && excludedFamilies.length === 0 ? "legacy" : "amended";
   const receipt: PanelReceipt = {
     schema: 1,
+    regime,
     judge: o.judge,
     scores: o.manifest.scores,
+    ...(excludedFamilies.length ? { excluded_families: excludedFamilies } : {}),
     voters,
     weighting: WEIGHTING_SCHEME,
     voter_weights: voterWeights(voters),

@@ -121,7 +121,7 @@ describe("the table's own rows", () => {
   test("every schedule in the table reads, and the Neon and Grok 4.7 rows are unchanged", () => {
     for (const id of Object.keys(CHAT_PRICES)) expect(() => maxPriceOverWindow(id, "2026-11-01T00:00:00Z", "2027-12-31T00:00:00Z")).not.toThrow();
     expect(OPENROUTER_MODELS["google/gemini-4-neon"]).toEqual({ input: 3, output: 15, cache_read: 0.15, cache_write: 0.0834, providers: ["google-vertex"], image: 0.000003 });
-    expect(OPENROUTER_MODELS["x-ai/grok-4.7"]).toEqual({ input: 2, output: 6, cache_read: 0.5, long: { above_input_tokens: 200_000, input: 4, output: 12, cache_read: 1 }, providers: ["xai"] });
+    expect(OPENROUTER_MODELS["x-ai/grok-4.7"]).toEqual({ input: 2, output: 6, cache_read: 0.5, long: { above_input_tokens: 200_000, input: 4, output: 12, cache_read: 1 }, providers: ["xai"], zdr: true });
   });
 
   test("a row's routing survives a lookup, so OpenRouter's pin and max price still come from the row", () => {
