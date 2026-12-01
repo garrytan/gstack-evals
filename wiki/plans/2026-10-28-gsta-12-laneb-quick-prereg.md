@@ -7,7 +7,7 @@ author: GSTA-12
 model: anthropic/claude-opus-5-5
 captain: GSTA-2
 date: 2026-10-28
-status: open
+status: done
 links: [quick/laneb/README.md, wiki/research/2026-10-28-gsta-12-tb2-task-selection.md, quick/laneb/arms/README.md]
 ---
 # Lane B quick look on public tasks: preregistration

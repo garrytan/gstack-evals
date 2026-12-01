@@ -7,7 +7,7 @@ author: GEVA-289
 model: anthropic/claude-opus-5-5
 captain: GEVA-2
 date: 2026-11-05
-status: open
+status: done
 links:
   - 2026-11-04-geva-285-ceo-outcome-prereg
   - garrytan/gstack-evals#214

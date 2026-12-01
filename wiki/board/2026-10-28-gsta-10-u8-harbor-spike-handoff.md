@@ -7,7 +7,7 @@ author: GSTA-10
 model: anthropic/claude-opus-5-5
 captain: GSTA-2
 date: 2026-10-28
-status: open
+status: done
 links:
   - wiki/board/2026-10-28-gsta-10-harbor-spike-lane-b-runner.md
   - docs/adapters.md

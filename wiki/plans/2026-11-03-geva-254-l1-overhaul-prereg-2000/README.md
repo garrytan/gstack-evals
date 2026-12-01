@@ -7,7 +7,7 @@ author: GEVA-254
 model: anthropic/claude-opus-5-5
 captain: GEVA-2
 date: 2026-11-03
-status: open
+status: done
 supersedes:
   - 2026-11-02-geva-214-gstack-overhaul-before-after-prereg
 links:

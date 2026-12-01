@@ -7,7 +7,7 @@ author: GSTA-32
 model: anthropic/claude-opus-5-5
 captain: GSTA-2
 date: 2026-10-30
-status: open
+status: done
 links:
   - https://github.com/garrytan/gstack-evals/pull/54
   - https://github.com/garrytan/gstack-evals/pull/55

@@ -7,7 +7,7 @@ author: GEVA-383
 model: anthropic/claude-opus-5-5
 captain: GEVA-2
 date: 2026-11-07
-status: open
+status: done
 links:
   - 2026-11-07-geva-379-tbv-mine-b-addendum
   - 2026-11-06-geva-361-tbv-split-addendum

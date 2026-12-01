@@ -7,7 +7,7 @@ author: GSTA-28
 model: anthropic/claude-opus-5-5
 captain: GSTA-2
 date: 2026-10-29
-status: open
+status: done
 links:
   - wiki/board/2026-10-28-gsta-15-u3-proxy-followup.md
   - wiki/board/2026-10-28-gsta-16-u4-budget-ledger-handoff.md

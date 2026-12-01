@@ -7,7 +7,7 @@ author: GEVA-562
 model: anthropic/claude-opus-5-5
 captain: GEVA-2
 date: 2026-11-19
-status: open
+status: done
 links:
   - 2026-11-19-geva-562-codex-hooks-prereg
   - 2026-11-18-capy-b1b-prose-route-prereg

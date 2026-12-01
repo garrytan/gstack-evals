@@ -7,7 +7,7 @@ author: GEVA-122
 model: anthropic/claude-opus-5-5
 captain: GEVA-2
 date: 2026-11-02
-status: open
+status: done
 source: "Captain drive handoffs/GEVA-129/r2-amendment/README.md (sha256 9e16ecafcf3f1f314cf92dc19154fff5193b6061f2ca18b7149fa14f35bb2aa4), drafted by GEVA-122 and GEVA-129. GEVA-140 filled in the build pin and the read rule's digests, brought section 3's read rule in line with the build, replaced dry-run-r2.txt with its rerun at the build pin, and wrote section 12 from the draft's closing rerun note."
 links:
   - 2026-11-01-geva-101-r48-follow-ups-prereg

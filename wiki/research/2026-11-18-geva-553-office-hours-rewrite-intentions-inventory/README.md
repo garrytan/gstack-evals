@@ -7,7 +7,7 @@ author: GEVA-553
 model: anthropic/claude-opus-5-5
 captain: GEVA-2
 date: 2026-11-18
-status: open
+status: done
 links: [wiki/research/2026-11-17-geva-552-office-hours-intentions-inventory/README.md, wiki/plans/2026-11-17-geva-552-office-hours-rewrite-prereg/README.md, wiki/plans/2026-11-18-geva-553-office-hours-rewrite-pre-run-change-2/README.md, https://github.com/garrytan/gstack/tree/4afa7f2b3e291758f6a7842dd066cde22606fca1/office-hours]
 ---
 

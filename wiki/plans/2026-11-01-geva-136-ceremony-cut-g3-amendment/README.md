@@ -7,7 +7,7 @@ author: GEVA-136
 model: anthropic/claude-opus-5-5
 captain: GEVA-2
 date: 2026-11-01
-status: open
+status: done
 supersedes:
   - 2026-11-01-geva-108-ceremony-cut-prereg
 links:
