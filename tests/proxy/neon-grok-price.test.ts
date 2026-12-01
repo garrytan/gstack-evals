@@ -12,10 +12,10 @@ test("Gemini 4 Neon has Google Vertex's listed rates and is pinned to google-ver
   expect(routable("openrouter", "google/gemini-4-neon")).toBe(true);
 });
 
-test("Grok 4.7 has xAI's listed rates, its long-prompt rates past 200,000 tokens, and is pinned to xai", () => {
+test("Grok 4.7 has xAI's listed rates, its long-prompt rates past 200,000 tokens, and is pinned to xai with zdr: true", () => {
   const row = chatPrice("openrouter:x-ai/grok-4.7")!;
-  expect(row).toEqual({ input: 2, output: 6, cache_read: 0.5, long: { above_input_tokens: 200_000, input: 4, output: 12, cache_read: 1 }, providers: ["xai"] });
-  expect(openRouterRouting(row)).toEqual({ only: ["xai"], allow_fallbacks: false, data_collection: "deny", max_price: { prompt: 4, completion: 12, request: 0, image: 0 } });
+  expect(row).toEqual({ input: 2, output: 6, cache_read: 0.5, long: { above_input_tokens: 200_000, input: 4, output: 12, cache_read: 1 }, providers: ["xai"], zdr: true });
+  expect(openRouterRouting(row)).toEqual({ only: ["xai"], allow_fallbacks: false, zdr: true, data_collection: "deny", max_price: { prompt: 4, completion: 12, request: 0, image: 0 } });
   expect(routable("openrouter", "x-ai/grok-4.7")).toBe(true);
 });
 
@@ -32,4 +32,19 @@ test("a Grok 4.7 call past 200,000 prompt tokens is billed at the long rates for
   const price = priceRequest("openrouter", body, 4_000, "/v1/chat/completions");
   expect(usageCost(price, short)!.micros).toBe(100_000 * 2 + 1_000 * 6);
   expect(usageCost(price, long)!.micros).toBe(200_000 * 4 + 50_000 * 1 + 1_000 * 12);
+});
+
+test("DeepSeek V4 Pro and Muse Spark 1.3 backup panel rows pin exact ZDR endpoints with zdr: true and exact listed rates", () => {
+  const ds = chatPrice("openrouter:deepseek/deepseek-v4-pro")!;
+  expect(ds).toEqual({ input: 1.3, output: 2.6, cache_read: 0.1, providers: ["deepinfra/fp8"], quantizations: ["fp8"], zdr: true });
+  expect(openRouterRouting(ds)).toEqual({ only: ["deepinfra/fp8"], allow_fallbacks: false, quantizations: ["fp8"], zdr: true, data_collection: "deny", max_price: { prompt: 1.3, completion: 2.6, request: 0, image: 0 } });
+  expect(routable("openrouter", "deepseek/deepseek-v4-pro")).toBe(true);
+  const dsUsage = { prompt_tokens: 100_000, completion_tokens: 2_000, prompt_tokens_details: { cached_tokens: 20_000 } };
+  expect(usageCost(priceRequest("openrouter", { model: "deepseek/deepseek-v4-pro", messages: [{ role: "user", content: "Label this." }] }, 4_000, "/v1/chat/completions"), dsUsage)!.micros).toBe(80_000 * 1.3 + 20_000 * 0.1 + 2_000 * 2.6);
+
+  const muse = chatPrice("openrouter:meta/muse-spark-1.3")!;
+  expect(muse).toEqual({ input: 1.25, output: 4.25, cache_read: 0.15, providers: ["google-vertex/global"], zdr: true });
+  expect(openRouterRouting(muse)).toEqual({ only: ["google-vertex/global"], allow_fallbacks: false, zdr: true, data_collection: "deny", max_price: { prompt: 1.25, completion: 4.25, request: 0, image: 0 } });
+  expect(routable("openrouter", "meta/muse-spark-1.3")).toBe(true);
+  expect(usageCost(priceRequest("openrouter", { model: "meta/muse-spark-1.3", messages: [{ role: "user", content: "Label this." }] }, 4_000, "/v1/chat/completions"), dsUsage)!.micros).toBe(80_000 * 1.25 + 20_000 * 0.15 + 2_000 * 4.25);
 });
