@@ -61,7 +61,40 @@ export interface L1RunnerConfig {
   arm_map: Record<"candidate" | "best" | "none", string>;
 }
 
-export type RunnerConfig = ReviewUnitsRunnerConfig | L1RunnerConfig;
+export interface H2hRunnerConfig {
+  kind: "h2h";
+  /** Path to staged sm-unit.v1 unit directories or a units.json manifest beside them (validated in preflight). */
+  units_dir: string;
+  /** The gstack-evals commit the arms run on; pins the h2h session runner and scorer code. */
+  evals_sha: string;
+  /** Per-session wall timeout in seconds (at least 60). */
+  timeout_s: number;
+  /** Max concurrent sessions (whole number >= 1; default 1). */
+  concurrency?: number;
+  /** Per-session spend cap in USD (positive, at most session_allowance_usd; defaults to session_allowance_usd). */
+  per_session_cap_usd?: number;
+  /** Root directory for isolated per-arm homes (never host ~/.claude); defaults to a per-run isolated subdir. */
+  arm_homes?: string;
+  /** GitHub owner/repo or local clone path for gstack (defaults to skill.repo, e.g. garrytan/gstack). */
+  gstack_repo?: string;
+  /** Optional command that installs an arm into its isolated home (reads WORKBENCH_ARM_INSTALL and H2H_ARM_HOME). */
+  install_argv?: string[];
+  /** Execution backend: local Docker (default) or Ubicloud VM with metered VM hours. */
+  execution?: "docker" | "ubicloud";
+  /** Optional batch runner command (reads WORKBENCH_REQUEST and LEDGER); omitted, runs h2h session-run + score per cell. */
+  run_argv?: string[];
+  /** Ubicloud VM metering (required when execution is ubicloud). */
+  vm_usd_per_hour?: number;
+  vm_reserve_hours?: number;
+  /** Default unit entry when units_dir has no units.json manifest naming each unit's entry (default "bug"). */
+  default_entry?: "bug" | "feature";
+  /** Optional non-sealed held-out unit ids staged under units_dir to verify in preflight without exposing bodies in dev_slice. */
+  heldout_units?: string[];
+  /** Require genuine unforced activation markers (hooks, Skill, SKILL.md read, native slash-command skillUse); never count installed-pack alone. Defaults to true. */
+  strict_exposure?: boolean;
+}
+
+export type RunnerConfig = ReviewUnitsRunnerConfig | L1RunnerConfig | H2hRunnerConfig;
 
 export type GraderConfig =
   /** The runner's own deterministic outcome: the L1 verifier reward, or a review-units session's check. */
@@ -168,7 +201,7 @@ export function checkLoop(c: LoopConfig): { problems: LoopProblem[]; frozen: Fro
   if (typeof c.loop_id !== "string" || !ITEM_NAME.test(c.loop_id)) bad("E_LOOP_CONFIG", "loop_id must be a lowercase name of letters, digits, dots, dashes and underscores");
   if (!c.skill || !/^[a-z][a-z0-9_-]*$/.test(c.skill.name ?? "") || !c.skill.repo || !c.skill.path || !SHA40.test(c.skill.base_sha ?? "")) bad("E_LOOP_CONFIG", "skill needs a name, repo, path and the full 40-character base_sha");
   if (!Array.isArray(c.models) || !c.models.length || c.models.some((m) => !m?.id || (m.host !== "claude" && m.host !== "codex")) || new Set(c.models.map((m) => m.id)).size !== c.models.length) bad("E_LOOP_CONFIG", "models needs one or more distinct {id, host} entries, host claude or codex");
-  if (c.runner?.kind !== "review-units" && c.runner?.kind !== "l1") bad("E_LOOP_CONFIG", "runner.kind must be review-units or l1");
+  if (c.runner?.kind !== "review-units" && c.runner?.kind !== "l1" && c.runner?.kind !== "h2h") bad("E_LOOP_CONFIG", "runner.kind must be review-units, l1 or h2h");
   else if (!SHA40.test(c.runner.evals_sha ?? "") || !Number.isSafeInteger(c.runner.timeout_s) || c.runner.timeout_s < 60) bad("E_LOOP_CONFIG", "runner needs evals_sha (the gstack-evals commit the arms run on) and timeout_s of at least 60");
   else if (c.runner.kind === "l1" && (!c.runner.prepare_argv?.length || !c.runner.table_config || !c.runner.task_set || !ARM_ROLES.every((role) => (c.runner as L1RunnerConfig).arm_map?.[role]))) bad("E_LOOP_CONFIG", "an l1 runner needs task_set, prepare_argv, table_config and an arm_map naming the L1 arm for candidate, best and none");
   else if (c.runner.kind === "l1" && new Set(ARM_ROLES.map((role) => (c.runner as L1RunnerConfig).arm_map[role])).size !== ARM_ROLES.length) bad("E_LOOP_CONFIG", "an l1 runner's arm_map names the same L1 arm for two roles, so their sessions could not be told apart: " + JSON.stringify((c.runner as L1RunnerConfig).arm_map));
@@ -183,6 +216,23 @@ export function checkLoop(c: LoopConfig): { problems: LoopProblem[]; frozen: Fro
     if (rr.tests !== undefined && (!Array.isArray(rr.tests) || rr.tests.some((t) => !repoPair(t)))) bad("E_LOOP_CONFIG", "runner.tests entries must be <owner>/<repo>=<command> with no FILL: placeholder");
     if (rr.voice !== undefined && typeof rr.voice !== "boolean") bad("E_LOOP_CONFIG", "runner.voice must be a boolean");
     if (c.models?.some((m) => m.host === "codex") && !rr.codex_arms) bad("E_LOOP_CONFIG", "a review-units runner with a Codex CLI model needs codex_arms, the --codex-arms file that pins each arm's settings and the Codex binary");
+  } else if (c.runner.kind === "h2h") {
+    const hr = c.runner;
+    const hasDotDot = (p: string) => p.split(/[\\/]/).includes("..");
+    const argvOk = (a: unknown) => Array.isArray(a) && a.length > 0 && a.every((x) => typeof x === "string" && x.length > 0 && !x.includes("FILL:"));
+    if (typeof hr.units_dir !== "string" || !hr.units_dir || hr.units_dir.includes("FILL:") || hasDotDot(hr.units_dir)) bad("E_LOOP_CONFIG", "an h2h runner needs units_dir with no FILL: placeholder or .. traversal segment, not " + JSON.stringify(hr.units_dir));
+    if (hr.concurrency !== undefined && (!Number.isSafeInteger(hr.concurrency) || hr.concurrency < 1)) bad("E_LOOP_CONFIG", "an h2h runner's concurrency must be a whole number of at least 1, not " + JSON.stringify(hr.concurrency));
+    if (hr.per_session_cap_usd !== undefined && !positive(hr.per_session_cap_usd)) bad("E_LOOP_CONFIG", "an h2h runner's per_session_cap_usd must be positive dollars");
+    if (hr.arm_homes !== undefined && (typeof hr.arm_homes !== "string" || !hr.arm_homes || hr.arm_homes.includes("FILL:") || hasDotDot(hr.arm_homes) || /(?:^|\/)\.claude(?:\/|$)/.test(hr.arm_homes))) bad("E_LOOP_CONFIG", "an h2h runner's arm_homes must be an isolated directory outside ~/.claude with no .. segment or FILL: placeholder");
+    if (hr.gstack_repo !== undefined && (typeof hr.gstack_repo !== "string" || !hr.gstack_repo || hr.gstack_repo.includes("FILL:"))) bad("E_LOOP_CONFIG", "an h2h runner's gstack_repo must be a non-empty repo or local path with no FILL: placeholder");
+    if (hr.install_argv !== undefined && !argvOk(hr.install_argv)) bad("E_LOOP_CONFIG", "an h2h runner's install_argv must be a non-empty command array with no FILL: placeholder");
+    if (hr.run_argv !== undefined && !argvOk(hr.run_argv)) bad("E_LOOP_CONFIG", "an h2h runner's run_argv must be a non-empty command array with no FILL: placeholder");
+    if (hr.execution !== undefined && hr.execution !== "docker" && hr.execution !== "ubicloud") bad("E_LOOP_CONFIG", 'an h2h runner\'s execution must be "docker" or "ubicloud", not ' + JSON.stringify(hr.execution));
+    if (hr.execution === "ubicloud" && (!positive(hr.vm_usd_per_hour) || !positive(hr.vm_reserve_hours) || hr.vm_reserve_hours! * 3600 < 2)) bad("E_LOOP_CONFIG", "an h2h runner on ubicloud needs vm_usd_per_hour and vm_reserve_hours above 0 so VM hours are metered on the try's lease");
+    if (hr.execution !== "ubicloud" && (hr.vm_usd_per_hour !== undefined || hr.vm_reserve_hours !== undefined) && (!positive(hr.vm_usd_per_hour) || !positive(hr.vm_reserve_hours) || hr.vm_reserve_hours! * 3600 < 2)) bad("E_LOOP_CONFIG", "an h2h runner's vm_usd_per_hour and vm_reserve_hours must both be positive when set");
+    if (hr.default_entry !== undefined && hr.default_entry !== "bug" && hr.default_entry !== "feature") bad("E_LOOP_CONFIG", 'an h2h runner\'s default_entry must be "bug" or "feature"');
+    if (hr.strict_exposure !== undefined && typeof hr.strict_exposure !== "boolean") bad("E_LOOP_CONFIG", "an h2h runner's strict_exposure must be a boolean");
+    if (hr.heldout_units !== undefined && (!Array.isArray(hr.heldout_units) || !hr.heldout_units.length || new Set(hr.heldout_units).size !== hr.heldout_units.length || hr.heldout_units.some((u) => typeof u !== "string" || !/^[A-Za-z0-9_.-]+$/.test(u) || u === "." || u === ".." || u.includes("FILL:")))) bad("E_LOOP_CONFIG", "an h2h runner's heldout_units must be distinct safe unit ids with no FILL: placeholder");
   }
   const arms = Array.isArray(c.arms) ? c.arms : [];
   const unknown = arms.filter((a) => !(ARM_ROLES as readonly string[]).includes(a));
@@ -190,8 +240,10 @@ export function checkLoop(c: LoopConfig): { problems: LoopProblem[]; frozen: Fro
   if (!arms.includes("none")) bad("E_LOOP_NO_NONE_ARM", "the loop has no none arm; every head-to-head scores a no-gstack arm on the same model, tasks and harness (R44)");
   if (!c.exposure || (c.exposure.kind !== "opened" && c.exposure.kind !== "transcript-regex" && c.exposure.kind !== "harness") || (c.exposure.kind !== "harness" && !c.exposure.procedure_pattern) || !(c.exposure.min_rate > 0 && c.exposure.min_rate <= 1) || (c.exposure.kind === "transcript-regex" && !c.exposure.open_pattern)) {
     bad("E_LOOP_NO_EXPOSURE", "the loop has no exposure detector: name one (opened or transcript-regex with a procedure_pattern, or harness) and a min_rate in (0, 1], so a try reports whether the model used the skill and ran its procedure");
-  } else if ((c.exposure.kind === "harness") !== (c.runner?.kind === "l1")) {
-    bad("E_LOOP_NO_EXPOSURE", c.exposure.kind === "harness" ? "the harness detector reads the L1 runner's own open and procedure signals; a review-units loop names opened or transcript-regex" : "the L1 runner keeps no transcript for a procedure_pattern to match; an l1 loop names the harness detector");
+  } else if (c.exposure.kind === "harness" && c.runner?.kind === "review-units") {
+    bad("E_LOOP_NO_EXPOSURE", "the harness detector reads the runner's own open and procedure signals; a review-units loop names opened or transcript-regex");
+  } else if (c.exposure.kind !== "harness" && c.runner?.kind === "l1") {
+    bad("E_LOOP_NO_EXPOSURE", "the L1 runner keeps no transcript for a procedure_pattern to match; an l1 loop names the harness detector");
   } else if (c.exposure.kind !== "harness") {
     for (const p of [c.exposure.procedure_pattern, c.exposure.kind === "transcript-regex" ? c.exposure.open_pattern : ""].filter(Boolean)) {
       try {
@@ -228,10 +280,15 @@ export function checkLoop(c: LoopConfig): { problems: LoopProblem[]; frozen: Fro
   const n = trySessions(c);
   const allow = micros(c.session_allowance_usd);
   const smoke = n.smoke * allow;
-  const stepVm = c.runner.kind === "l1" ? new Set(c.models.map((m) => m.host)).size * l1VmMicros(c.runner, c.try_hours) : 0;
+  const stepVm = c.runner.kind === "l1"
+    ? new Set(c.models.map((m) => m.host)).size * l1VmMicros(c.runner, c.try_hours)
+    : c.runner.kind === "h2h" && c.runner.execution === "ubicloud"
+      ? new Set(c.models.map((m) => m.host)).size * l1VmMicros({ vm_usd_per_hour: c.runner.vm_usd_per_hour!, vm_reserve_hours: c.runner.vm_reserve_hours! }, c.try_hours)
+      : 0;
   const vm = 2 * stepVm;
   const cap = micros(c.per_try_cap_usd);
   if (c.smoke_session_usd > c.session_allowance_usd) bad("E_LOOP_TRY_CAP", "a session measured at $" + c.smoke_session_usd + " does not fit the $" + c.session_allowance_usd + " session allowance; raise the allowance or trim the task");
+  if (c.runner.kind === "h2h" && c.runner.per_session_cap_usd !== undefined && c.runner.per_session_cap_usd > c.session_allowance_usd) bad("E_LOOP_TRY_CAP", "runner.per_session_cap_usd ($" + c.runner.per_session_cap_usd + ") exceeds session_allowance_usd ($" + c.session_allowance_usd + ")");
   let worst: number;
   let seedingWorst: number | undefined;
   let seedingExpected: number | undefined;

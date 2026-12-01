@@ -18,7 +18,7 @@ import { join } from "node:path";
 import { sampleMatch } from "../adapters/_fake/host.ts";
 import type { ReasonCode } from "../errors/codes.ts";
 import type { SpendLease } from "../runner/spend.ts";
-import { exposed, graderPinProblem, l1Runner, reviewUnitsRunner, type ArmRunner, type ArmSession } from "../workbench/arms.ts";
+import { exposed, graderPinProblem, h2hRunner, l1Runner, reviewUnitsRunner, type ArmRunner, type ArmSession } from "../workbench/arms.ts";
 import { LogError, readLog, type LogRow } from "../workbench/log.ts";
 import { checkLoop, type ArmRole, type Frozen, type LoopConfig } from "../workbench/loop.ts";
 import { loopPaths } from "../workbench/ops.ts";
@@ -66,7 +66,9 @@ export function openLoops(root: string): string[] {
 }
 
 export function loopRunner(c: LoopConfig, root: string): ArmRunner {
-  return c.runner.kind === "review-units" ? reviewUnitsRunner(c as LoopConfig & { runner: typeof c.runner & { kind: "review-units" } }, { root }) : l1Runner(c as LoopConfig & { runner: typeof c.runner & { kind: "l1" } }, { root });
+  if (c.runner.kind === "review-units") return reviewUnitsRunner(c as LoopConfig & { runner: typeof c.runner & { kind: "review-units" } }, { root });
+  if (c.runner.kind === "l1") return l1Runner(c as LoopConfig & { runner: typeof c.runner & { kind: "l1" } }, { root });
+  return h2hRunner(c as LoopConfig & { runner: typeof c.runner & { kind: "h2h" } }, { root });
 }
 
 const SMOKE_MODEL = "smoke";
@@ -136,10 +138,14 @@ export function loopTarget(dir: string, root: string, scratch: string): SmokeTar
       const ref = c.skill.repo + "@" + c.skill.base_sha;
       if (c.runner.kind === "review-units") {
         if (s.arm === "none" ? s.spec.includes(c.skill.base_sha) : !s.spec.includes(ref)) return s.arm === "none" ? "the none arm's command names the skill's sha" : "arm " + s.arm + "'s command does not name " + ref;
-      } else {
+      } else if (c.runner.kind === "l1") {
         if (!c.runner.arm_map[s.arm as ArmRole]) return "the L1 arm map names no arm for " + s.arm;
         const labels = c.arms.map((a) => (c.runner as { arm_map: Record<string, string> }).arm_map[a]);
         if (new Set(labels).size !== labels.length) return "the L1 arm map gives two arms the same L1 arm (" + c.arms.map((a, i) => a + "=" + labels[i]).join(", ") + "), so their sessions could not be told apart";
+      } else {
+        const shortSha = c.skill.base_sha.slice(0, 12);
+        if (s.arm === "none" && (s.spec.includes(c.skill.base_sha) || s.spec.includes(shortSha))) return "the none arm's command names the skill's sha";
+        if (s.arm !== "none" && !c.runner.run_argv && !s.spec.includes(s.arm + "-" + shortSha)) return "arm " + s.arm + "'s command does not isolate its home with " + s.arm + "-" + shortSha;
       }
       return s.arm === "none" ? null : detector(s.unit, s.arm);
     },
