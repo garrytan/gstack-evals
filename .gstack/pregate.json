@@ -805,6 +805,9 @@
       "tests/weekly-stable/resolve.test.ts"
     ],
     "lanes/weekly-stable/build.sh": [],
+    "src/trial/review/recorded/**": [
+      "tests/proxy/voice-web-search.test.ts"
+    ],
     "lanes/weekly-stable/build-codex.sh": ["tests/weekly-stable/sol.test.ts"]
   },
   "guards": [

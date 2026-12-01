@@ -98,10 +98,10 @@ describe("the first /review loop's template", () => {
 });
 
 describe("the frozen lane list", () => {
-  test("it names 14 distinct lane folders that exist", () => {
+  test("it names 15 distinct lane folders that exist", () => {
     const lanes = readFileSync(join(import.meta.dir, "../../scripts/frozen-lanes.txt"), "utf8").split("\n").filter((l) => l.trim() && !l.startsWith("#"));
-    expect(lanes).toHaveLength(14);
-    expect(new Set(lanes).size).toBe(14);
+    expect(lanes).toHaveLength(15);
+    expect(new Set(lanes).size).toBe(15);
     for (const lane of lanes) expect(existsSync(join(import.meta.dir, "../../lanes", lane))).toBe(true);
   });
 });

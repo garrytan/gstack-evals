@@ -20,6 +20,8 @@ export interface ProxyConfig {
   upstream?: string;
   /** Top-level request fields every request line in the journal records (MeteringProxy's requestFields). */
   request_fields?: string[];
+  /** Remove the hosted web_search tool from each slot's voice requests (MeteringProxy's removeVoiceWebSearch). */
+  remove_voice_web_search?: boolean;
   /** Bounded wait (ms) for transient same-slot in-flight reservations to settle before returning 402 E_ALLOWANCE (MeteringProxy's reservationWaitMs). */
   reservation_wait_ms?: number;
 }
@@ -37,6 +39,7 @@ if (import.meta.main) {
     retry: config.retry,
     env: process.env,
     ...(config.request_fields ? { requestFields: config.request_fields } : {}),
+    ...(config.remove_voice_web_search ? { removeVoiceWebSearch: true } : {}),
     ...(config.reservation_wait_ms !== undefined ? { reservationWaitMs: config.reservation_wait_ms } : {}),
     ...(config.upstream ? { fetch: (url: string, init: RequestInit) => fetch(config.upstream!.replace(/\/+$/, "") + new URL(url).pathname + new URL(url).search, init) } : {}),
   });

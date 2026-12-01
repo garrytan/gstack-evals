@@ -18,6 +18,10 @@
 //   only as a short token of letters, digits and _.-, so an unusual value never reaches the 402 or the journal.
 // - TypeSafe's System One (decision routing, B3) is priced again, for the pinned Jev versions only: input tokens at the row,
 //   output free, and a reservation that bounds every question reading the whole request at one token per byte.
+// - removeWebSearchTools takes the hosted web_search tool alone out of a request's tools lists, wherever the hosted-tool
+//   rule would find it, and names what it took. The metering proxy runs it only on a cell voice's requests, and only when
+//   its run turns that on (the review-models eval, prereg 2026-11-24-geva-590 section 3); every other hosted tool, and
+//   web_search from any other caller, is still refused.
 
 import type { TokenUsage } from "../../types.ts";
 
@@ -135,6 +139,13 @@ export const OPENROUTER_MODELS: Record<string, ChatPrice> = {
   // zero-retention endpoint at $1.25 input, $4.25 output and $0.15 cache read, with no image fee. Pinned to the exact
   // google-vertex/global endpoint slug with zdr: true so Safety Retention endpoints are excluded.
   "meta/muse-spark-1.3": { input: 1.25, output: 4.25, cache_read: 0.15, providers: ["google-vertex/global"], zdr: true },
+  // Moonshot Kimi K3.1 Pro, the same check's fallback labeller for a review Grok can't label (change 9 item 3). The same
+  // endpoints API (https://openrouter.ai/api/v1/models/moonshotai/kimi-k3.1-pro/endpoints), read 2026-11-25, lists 34
+  // endpoints; two state a quantisation of fp8 or better: Morph (morph/fp8, about $1.31 to $1.38 input and $8.55 to $9
+  // output across two reads that day) and DeepInfra (deepinfra/bf16, $1.90 input, $9.50 output, $0.19 cache read, with
+  // 99.7% uptime over the day against Morph's 94.5% to 97.7%). Pinned to deepinfra and bf16 alone; the others state
+  // fp4, mxfp4 or no quantisation.
+  "moonshotai/kimi-k3.1-pro": { input: 1.9, output: 9.5, cache_read: 0.19, providers: ["deepinfra"], quantizations: ["bf16"] },
 };
 
 /**
@@ -314,6 +325,8 @@ export interface RequestPrice extends TokenPrices {
 export const ANTHROPIC_CACHE_WRITE_1H_MULT = 2;
 
 const HOSTED_TOOL = /web_search|web_fetch|file_search|code_interpreter|code_execution|image_generation|computer_use_preview|^mcp$/;
+/** OpenAI's hosted web search tool type, under its current and preview names and dated versions: the one hosted tool removeWebSearchTools takes out. */
+export const WEB_SEARCH_TOOL = /^web_search(?:_preview)?(?:_\d{4}_\d{2}_\d{2})?$/;
 
 const CLIENT_TOKEN = /^[A-Za-z0-9_.-]{1,40}$/;
 const CLIENT_MODEL = /^[A-Za-z0-9_.-]{1,40}(\/[A-Za-z0-9_.-]{1,40}){0,2}(:[A-Za-z0-9_.-]{1,40})?$/;
@@ -418,6 +431,37 @@ export function refuseRequestShape(provider: MeteredProvider, body: Record<strin
   if (toolset) throw new PriceError(`the MCP toolset ${quoteClientValue(toolset.type, "type", markers)} has the provider run a remote MCP server's tools, outside the sandbox and the request's bytes`);
   if (provider === "openai" && body.web_search_options !== undefined) throw new PriceError("OpenAI's web_search_options field turns on a web search that runs and bills outside the model's tokens");
   if (provider === "openrouter" && body.store !== undefined && body.store !== false) throw new PriceError("OpenRouter's store field enables upstream prompt retention outside custody and must be false or omitted");
+}
+
+/**
+ * Removes every web_search tool (WEB_SEARCH_TOOL) from every tools list in the body, in place, at any depth the hosted-tool
+ * rule reads (a top-level tools list, a Codex additional_tools input item, a namespace's tools), and returns each removal's
+ * JSON path in the body as sent and its type, in body order. Every other tool, and a replayed client tool call's input,
+ * is left as it was, so refuseRequestShape still refuses any other hosted tool.
+ */
+export function removeWebSearchTools(body: Record<string, unknown>): Array<{ path: string; type: string }> {
+  const removed: Array<{ path: string; type: string }> = [];
+  const walk = (value: unknown, key: string, path: string): void => {
+    if (Array.isArray(value)) {
+      const kept: unknown[] = [];
+      value.forEach((v, i) => {
+        const type = (v as { type?: unknown } | null)?.type;
+        if (key === "tools" && typeof type === "string" && WEB_SEARCH_TOOL.test(type)) return void removed.push({ path: `${path}[${i}]`, type });
+        walk(v, key, `${path}[${i}]`);
+        kept.push(v);
+      });
+      if (kept.length !== value.length) value.splice(0, value.length, ...kept);
+      return;
+    }
+    if (!value || typeof value !== "object") return;
+    const v = value as Record<string, unknown>;
+    for (const [k, child] of Object.entries(v)) {
+      if (k === "input" && key === "content" && v.type === "tool_use") continue;
+      walk(child, k, path ? `${path}.${k}` : k);
+    }
+  };
+  walk(body, "", "");
+  return removed;
 }
 
 /** True when a request pulls in stored context its body does not hold: a previous_response_id, a conversation, an item reference, or a stored item or reasoning id. */
