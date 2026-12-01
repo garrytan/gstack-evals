@@ -396,6 +396,13 @@ describe("ci.yml and .gstack/pregate.json agree on CI carry", () => {
     expect(lines(runCiTree(["list", "--frozen"]).stdout)).toEqual(["quick/laneb/l1.test.ts", "tests/ask-replay/frozen.test.ts"]);
     expect(lines(runCiTree(["list", "--all"]).stdout)).toEqual(["quick/laneb/l1.test.ts", "tests/ask-replay/frozen.test.ts", "tests/café.test.ts", "tests/core.test.ts"]);
     expect(runCiTree(["test", "--core", "--tracked"]).status).toBe(0);
+    // End-to-end non-ASCII inventory + shard execution + merge using pregate's exact inventory command.
+    expect(lines(sh(dir, testInventory))).toEqual(["tests/café.test.ts", "tests/core.test.ts"]);
+    mkdirSync(join(dir, "core-junit", "junit-1"), { recursive: true });
+    const coreRun = runCiTree(["test", "--core", "--tracked", "--shard=1/1", "--reporter=junit", "--reporter-outfile=" + join(dir, "core-junit", "junit-1", "junit.xml")]);
+    expect(coreRun.status).toBe(0);
+    const coreMerged = runCiTree(["merge", "--shards", "1", "--scope", "core", "--dir", "core-junit", "--out", join(dir, "out", "core-junit.xml"), "--timings-out", join(dir, "out", "core-timings.json")]);
+    expect([coreMerged.status, coreMerged.stderr, coreMerged.stdout.trim()]).toEqual([0, "", "SHARDS: 1 reports, 2 test files, each in exactly one shard, 2 cases"]);
 
     const frozenFiles = lines(runCiTree(["list", "--frozen"]).stdout);
     for (const i of [1, 2]) {

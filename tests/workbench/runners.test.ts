@@ -180,9 +180,11 @@ describe("the review-units runner", () => {
     expect(f({ kind: "turn_cap" })).toBeNull();
     expect(f({ kind: "timeout" })).toBe("timeout");
     expect(f({ kind: "missing", code: "UPSTREAM" })).toBe("upstream");
-    expect(f({ kind: "missing", code: "E_ALLOWANCE" })).toBe("allowance_stop");
+    expect(f({ kind: "missing", code: "E_ALLOWANCE" })).toBe("upstream");
+    expect(reviewFailure({ termination: { kind: "missing", code: "E_ALLOWANCE" } } as never, { allowanceExhausted: true })).toBe("allowance_stop");
     expect(f({ kind: "missing", code: "DR_ALLOWANCE_STOP" })).toBe("allowance_stop");
     expect(reviewFailure({ termination: { kind: "missing", code: "UPSTREAM" } } as never, { codexAllowanceStops: 1 })).toBe("allowance_stop");
+    expect(reviewFailure({ termination: { kind: "missing", code: "E_INFRA_FAILURE" } } as never, { codexAllowanceStops: 1 })).toBe("upstream");
     expect(f({ kind: "cap_stop" })).toBe("cap_stop");
     expect(f({ kind: "allowance_stop" })).toBe("allowance_stop");
     expect(f({ kind: "arm_failure", failure: "refusal" })).toBe("safety_stop");

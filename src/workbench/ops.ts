@@ -17,8 +17,9 @@
 // stops at its try_hours deadline. A result needs exactly one scored session per dev-slice cell.
 // The smoke also refuses a session that left a coverage gap (malformed or incomplete output), which review-units records
 // without stopping because the workbench always passes --allow-coverage-gaps.
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve, sep } from "node:path";
 import type { ReasonCode } from "../errors/codes.ts";
 import { rigAdmission } from "../rig/admission.ts";
 import { ledgerStatus } from "../runner/ledger/ledger.ts";
@@ -244,10 +245,15 @@ async function runTryLocked(dir: string, a: TryArgs, deps: LoopDeps): Promise<nu
   const tryCapMicros = Math.round(c.per_try_cap_usd * 1_000_000);
   const maxModelCapMicros = Math.round(MAX_TRY_USD * 1_000_000);
   const rawHosts = [...new Set(c.models.map((m) => m.host))].map((host) => ({ host, models: c.models.filter((m) => m.host === host) }));
+  const safeModelKey = (host: string, id: string) => {
+    const clean = id.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^\.+/, "_");
+    const slug = clean === id && clean.length > 0 && !id.startsWith(".") ? clean : (clean || "model") + "-" + createHash("sha256").update(id).digest("hex").slice(0, 8);
+    return host + "-" + slug;
+  };
   const hosts = rawHosts.flatMap((g) => {
     const share = Math.floor((tryCapMicros * g.models.length) / c.models.length);
     if (g.models.length > 1 && share > maxModelCapMicros) {
-      return g.models.map((m) => ({ key: g.host + "-" + m.id, host: g.host, models: [m] }));
+      return g.models.map((m) => ({ key: safeModelKey(g.host, m.id), host: g.host, models: [m] }));
     }
     return [{ key: g.host, host: g.host, models: g.models }];
   });
@@ -283,14 +289,21 @@ async function runTryLocked(dir: string, a: TryArgs, deps: LoopDeps): Promise<nu
   for (const st of smokeSteps) {
     if (worstOf(st) > bucketCap(st.bucket)) return fail(deps, "E_LOOP_TRY_CAP", st.label + "'s smoke worst case " + usd(worstOf(st)) + " passes its " + usd(bucketCap(st.bucket)) + " cap share of the " + usd(tryCapMicros) + " try cap");
   }
+  const reviewStepHeadroom = (st: (typeof steps)[number]) => {
+    const width = st.arms.length;
+    const total = sessionsOf(st);
+    return Math.max(0, total - width) * expectedSession + width * allowance + overhead;
+  };
   if (splitGrid) {
     for (const role of seedOrder) {
       const armSteps = gridSteps.filter((st) => st.arms[0] === role);
       const armExpected = armSteps.reduce((t, st) => t + expectedOf(st), 0);
       if (armExpected > tryCapMicros) return fail(deps, "E_LOOP_TRY_CAP", "this try's " + role + " grid expected spend " + usd(armExpected) + " passes the " + usd(tryCapMicros) + " try cap");
       for (const st of armSteps) {
-        if (expectedOf(st) > bucketCap(st.bucket)) return fail(deps, "E_LOOP_TRY_CAP", st.label + "'s expected spend " + usd(expectedOf(st)) + " passes its " + usd(bucketCap(st.bucket)) + " cap share of the " + usd(tryCapMicros) + " try cap");
-        if (overhead + st.models.length * allowance > bucketCap(st.bucket)) return fail(deps, "E_LOOP_TRY_CAP", st.label + " cannot fit one full-allowance session per model beside overhead inside its " + usd(bucketCap(st.bucket)) + " cap share");
+        const capShare = bucketCap(st.bucket);
+        if (expectedOf(st) > capShare) return fail(deps, "E_LOOP_TRY_CAP", st.label + "'s expected spend " + usd(expectedOf(st)) + " passes its " + usd(capShare) + " cap share of the " + usd(tryCapMicros) + " try cap");
+        if (overhead + st.models.length * allowance > capShare) return fail(deps, "E_LOOP_TRY_CAP", st.label + " cannot fit one full-allowance session per model beside overhead inside its " + usd(capShare) + " cap share");
+        if (c.runner.kind === "review-units" && reviewStepHeadroom(st) > capShare) return fail(deps, "E_LOOP_TRY_CAP", st.label + "'s prior expected spend plus final round (" + usd(reviewStepHeadroom(st)) + ") passes its " + usd(capShare) + " cap share");
       }
     }
   } else {
@@ -300,6 +313,7 @@ async function runTryLocked(dir: string, a: TryArgs, deps: LoopDeps): Promise<nu
     if (smokeWorst + gridOverhead > tryCapMicros) return fail(deps, "E_LOOP_TRY_CAP", "this try's smoke worst case plus grid overhead " + usd(smokeWorst + gridOverhead) + " passes the " + usd(tryCapMicros) + " try cap");
     for (const g of hosts) {
       const capShare = bucketCap(g.key);
+      const groupSmokeExpected = smokeSteps.filter((st) => st.bucket === g.key).reduce((t, st) => t + expectedOf(st), 0);
       const groupExpected = steps.filter((st) => st.bucket === g.key).reduce((t, st) => t + expectedOf(st), 0);
       if (groupExpected > capShare) return fail(deps, "E_LOOP_TRY_CAP", g.key + "'s expected spend " + usd(groupExpected) + " passes its " + usd(capShare) + " cap share of the " + usd(tryCapMicros) + " try cap");
       const groupSmokeWorst = smokeSteps.filter((st) => st.bucket === g.key).reduce((t, st) => t + worstOf(st), 0);
@@ -308,6 +322,7 @@ async function runTryLocked(dir: string, a: TryArgs, deps: LoopDeps): Promise<nu
       for (const st of gridSteps.filter((x) => x.bucket === g.key)) {
         const minRound = c.runner.kind === "review-units" ? st.arms.length * allowance : st.models.length * allowance;
         if (overhead + minRound > capShare) return fail(deps, "E_LOOP_TRY_CAP", st.label + "'s minimum round (" + usd(minRound) + ") plus overhead passes its " + usd(capShare) + " cap share");
+        if (c.runner.kind === "review-units" && groupSmokeExpected + reviewStepHeadroom(st) > capShare) return fail(deps, "E_LOOP_TRY_CAP", st.label + "'s smoke plus prior expected spend and final round (" + usd(groupSmokeExpected + reviewStepHeadroom(st)) + ") passes its " + usd(capShare) + " cap share");
       }
     }
   }
@@ -356,6 +371,8 @@ async function runTryLocked(dir: string, a: TryArgs, deps: LoopDeps): Promise<nu
       stage = st.label;
       pastDeadline(st.label);
       const stepDir = join(tryDir, st.label);
+      const resolvedTry = resolve(tryDir);
+      if (!resolve(stepDir).startsWith(resolvedTry + sep)) throw new Stop("E_LOOP_CONFIG", 2, st.label + " resolves outside " + tryDir);
       const stepBudget = splitGrid
         ? bucketCap(st.bucket)
         : Math.min(Math.max(0, tryCapMicros - paid), Math.max(0, bucketCap(st.bucket) - (paidByBucket.get(st.bucket) ?? 0)));

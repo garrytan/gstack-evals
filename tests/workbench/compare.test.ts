@@ -937,8 +937,8 @@ describe("decoupled per-session allowance, per-model caps, and allowance_stop se
     // Leaving less than one review-units grid round after smoke triggers CAP_STOP before admitting an unusable grid lease.
     const exhausted = await opened({
       cap: 100,
-      config: { per_try_cap_usd: 30, session_allowance_usd: 10, smoke_session_usd: 0.5 },
-      fake: { calls: [], labels: [], cost: 5_000_000 },
+      config: { per_try_cap_usd: 50, session_allowance_usd: 10, smoke_session_usd: 0.5 },
+      fake: { calls: [], labels: [], cost: 15_000_000 },
     });
     expect(await runTry(exhausted.loop, { skill_sha: BASE, plan: "noise|floor|keep if delta > noise" }, exhausted.deps)).toBe(10);
     expect(exhausted.fake.labels).toEqual(["smoke-claude"]);
@@ -1026,6 +1026,33 @@ describe("decoupled per-session allowance, per-model caps, and allowance_stop se
       "grid-claude-claude-opus-5-5-candidate",
       "grid-claude-claude-fable-5-2-candidate",
     ]);
+
+    // Unsafe model IDs containing path traversal segments are sanitized to safe single-component directory labels inside tryDir.
+    const unsafeLeases: string[] = [];
+    const unsafe = await opened({
+      config: {
+        models: [
+          { id: "../escape", host: "claude" },
+          { id: "claude-opus-5-5", host: "claude" },
+        ],
+        per_try_cap_usd: 200,
+        session_allowance_usd: 10,
+        smoke_session_usd: 3,
+        baseline_seeding: "per-arm",
+      },
+      fake: {
+        calls: [],
+        onRun: (req) => {
+          unsafeLeases.push(req.dir);
+        },
+        cost: 1_000_000,
+      },
+    });
+    expect(await runTry(unsafe.loop, { skill_sha: BASE, plan: "noise|floor|keep if delta > noise" }, unsafe.deps)).toBe(0);
+    for (const d of unsafeLeases) {
+      expect(d).toContain(loopPaths(unsafe.loop).tries);
+      expect(d).not.toContain("..");
+    }
   });
 
   test("single-session allowance_stop records failure without triggering CAP_STOP or E_LOOP_CAPPED, while genuine cap_stop still locks the loop", async () => {

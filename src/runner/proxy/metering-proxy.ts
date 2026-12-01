@@ -395,6 +395,8 @@ interface CallContext {
   counted?: { route: string; counter: "anthropic" | "openai"; tokens: number };
   /** The priced request's cacheWrite mode ("none" | "5m" | "1h"), used to classify warm-cache TTL on settlement. */
   cacheWrite?: RequestPrice["cacheWrite"];
+  /** True only when every Anthropic cache_control breakpoint on this request uses ttl "1h" (mixed 5m+1h stays conservative 5m). */
+  allCache1h?: boolean;
   /** Set on the current attempt when warm-slot cache-aware reservation discounted the slot allowance check below cold worst case. */
   warmReserve?: { warmCachedTokens: number; worstMicros: number; warmMicros: number };
   /** Set when the proxy removed a web_search tool from this request: the id its tool_removed line and the call's later lines carry. */
@@ -428,6 +430,31 @@ function hasCacheControl(value: unknown): boolean {
   return false;
 }
 
+function allBreakpointsAre1h(value: unknown): boolean {
+  let found = 0;
+  let all1h = true;
+  const walk = (v: unknown): void => {
+    if (!all1h) return;
+    if (Array.isArray(v)) {
+      for (const item of v) walk(item);
+      return;
+    }
+    if (v && typeof v === "object") {
+      for (const [k, child] of Object.entries(v as Record<string, unknown>)) {
+        if (k === "cache_control" && child !== undefined && child !== null) {
+          found++;
+          const ttl = typeof child === "object" && !Array.isArray(child) ? (child as Record<string, unknown>).ttl : undefined;
+          if (ttl !== "1h") all1h = false;
+        } else {
+          walk(child);
+        }
+      }
+    }
+  };
+  walk(value);
+  return found > 0 && all1h;
+}
+
 function cachePrefixHashes(provider: MeteredProvider, route: string, body: Record<string, unknown>): { all: string[]; cached: string[] } {
   const seg = (label: string, v: unknown) => hashHex(label + ":" + JSON.stringify(stripCacheControl(v ?? null)));
   if (provider === "anthropic" || route === "/v1/messages") {
@@ -439,10 +466,12 @@ function cachePrefixHashes(provider: MeteredProvider, route: string, body: Recor
     ];
     let lastBp = -1;
     for (let i = 0; i < items.length; i++) if (items[i]!.bp) lastBp = i;
-    if (lastBp < 0 && body.cache_control !== undefined && body.cache_control !== null) lastBp = items.length - 1;
+    if (body.cache_control !== undefined && body.cache_control !== null) lastBp = items.length - 1;
     const all = items.map((x) => x.hash);
     return { all, cached: lastBp >= 0 ? all.slice(0, lastBp + 1) : [] };
   }
+  if (body.previous_response_id !== undefined && body.previous_response_id !== null) return { all: [], cached: [] };
+  if (body.conversation !== undefined && body.conversation !== null) return { all: [], cached: [] };
   const items: string[] = [seg("tools", body.tools), seg("instructions", body.instructions)];
   if (Array.isArray(body.messages)) for (let i = 0; i < body.messages.length; i++) items.push(seg("m" + i, body.messages[i]));
   else if (Array.isArray(body.input)) for (let i = 0; i < body.input.length; i++) items.push(seg("in" + i, body.input[i]));
@@ -1079,6 +1108,7 @@ export class MeteringProxy {
     const now = o.now ?? Date.now;
     const started = Date.now();
     ctx.prefixHashes = o.cacheAwareReserve ? cachePrefixHashes(provider, route, body) : undefined;
+    ctx.allCache1h = o.cacheAwareReserve && (provider === "anthropic" || route === "/v1/messages") ? allBreakpointsAre1h(body) : false;
 
     const waitForPause = async (): Promise<Response | null> => {
       for (let sleptUntil = 0; this.pausedUntil[provider] > Math.max(Date.now(), sleptUntil); ) {
@@ -1096,7 +1126,7 @@ export class MeteringProxy {
       ctx.warmSentAt = undefined;
       const paused = await waitForPause();
       if (paused) return paused;
-      const recomputeMax = (): { slotReserve: number; ledgerMax: number } => {
+      const recomputeMax = (): { slotReserve: number; ledgerMax: number; warmIfIdle: number } => {
         const short = ctx.counted && this.shortCounts.get(ctx.counted.route);
         if (ctx.counted && short) {
           counted = { tokens: price.inputTokens, line: byteFallback(ctx.counted.counter, price.inputTokens, shortRoute(short)) };
@@ -1106,33 +1136,36 @@ export class MeteringProxy {
         const worst = reservationMicros(effectivePrice);
         ctx.warmReserve = undefined;
         const canUseWarmCache = !(provider === "anthropic" && effectivePrice.cacheWrite === "none");
+        let warmIfIdle = worst;
         if (
           o.cacheAwareReserve
           && canUseWarmCache
           && !slot.cacheEvicted
-          && slot.inflightCalls === 0
           && slot.warmCache
           && slot.warmCache.provider === provider
           && slot.warmCache.model === ctx.model
           && slot.warmCache.cachedTokens > 0
           && ctx.prefixHashes
-          && prefixMatches(slot.warmCache.prefixHashes, ctx.prefixHashes.all)
+          && prefixMatches(slot.warmCache.prefixHashes, ctx.prefixHashes.cached)
         ) {
-          const ttlMs = slot.warmCache.ttlMode === "1h" && effectivePrice.cacheWrite === "1h" ? WARM_CACHE_TTL_1H_MS : WARM_CACHE_TTL_5M_MS;
+          const ttlMs = slot.warmCache.ttlMode === "1h" && ctx.allCache1h ? WARM_CACHE_TTL_1H_MS : WARM_CACHE_TTL_5M_MS;
           const ageMs = now() - slot.warmCache.sentAt;
           if (ageMs >= 0 && ageMs < ttlMs) {
             const warm = warmReservationMicros(effectivePrice, slot.warmCache.cachedTokens, o.cacheReserveMargin ?? DEFAULT_CACHE_RESERVE_MARGIN);
             if (warm < worst) {
-              ctx.warmReserve = { warmCachedTokens: slot.warmCache.cachedTokens, worstMicros: worst, warmMicros: warm };
-              return { slotReserve: warm, ledgerMax: worst };
+              warmIfIdle = warm;
+              if (slot.inflightCalls === 0) {
+                ctx.warmReserve = { warmCachedTokens: slot.warmCache.cachedTokens, worstMicros: worst, warmMicros: warm };
+                return { slotReserve: warm, ledgerMax: worst, warmIfIdle };
+              }
             }
           }
         }
-        return { slotReserve: worst, ledgerMax: worst };
+        return { slotReserve: worst, ledgerMax: worst, warmIfIdle };
       };
       const waitMs = o.reservationWaitMs ?? 0;
       const waitDeadline = waitMs > 0 ? Date.now() + waitMs : 0;
-      let { slotReserve, ledgerMax: maxMicros } = recomputeMax();
+      let { slotReserve, ledgerMax: maxMicros, warmIfIdle } = recomputeMax();
       let timedOutWaiting = false;
       const closedSlot = (): Response | null => {
         if (this.stopped) return problem("E_SLOT_DENIED", 403, `slot ${slot.id} is not open`);
@@ -1142,7 +1175,7 @@ export class MeteringProxy {
       };
       while (waitMs > 0 && slot.committedMicros + slotReserve > slot.allowanceMicros) {
         const settledMicros = slot.committedMicros - slot.inflightMicros;
-        if (this.leaseCapped || slot.inflightCalls <= 0 || settledMicros + slotReserve > slot.allowanceMicros) break;
+        if (this.leaseCapped || slot.inflightCalls <= 0 || settledMicros + Math.min(slotReserve, warmIfIdle) > slot.allowanceMicros) break;
         if (req.signal.aborted) return problem("UPSTREAM", 499, "the client aborted while waiting for an in-flight reservation on this slot to settle");
         const deniedBefore = closedSlot();
         if (deniedBefore) return deniedBefore;
@@ -1162,7 +1195,7 @@ export class MeteringProxy {
           const deniedAfterPause = closedSlot();
           if (deniedAfterPause) return deniedAfterPause;
         }
-        ({ slotReserve, ledgerMax: maxMicros } = recomputeMax());
+        ({ slotReserve, ledgerMax: maxMicros, warmIfIdle } = recomputeMax());
       }
       if (slot.committedMicros + slotReserve > slot.allowanceMicros) {
         if (o.reservationBoundRetry && slot.committedMicros - slot.inflightMicros + slotReserve <= slot.allowanceMicros) {
@@ -1389,7 +1422,7 @@ export class MeteringProxy {
     meter.by_model[id].requests++;
     const slotReserve = ctx.warmReserve ? ctx.warmReserve.warmMicros : maxMicros;
     const now = this.options.now ?? Date.now;
-    if (outcome.kind === "spent" && ctx.warmReserve && micros > slotReserve) {
+    if (outcome.kind === "spent" && status !== null && status >= 200 && status < 300 && ctx.warmReserve && micros > slotReserve) {
       ctx.slot.cacheEvicted = true;
       ctx.slot.warmCache = null;
       meter.cache_evictions = (meter.cache_evictions ?? 0) + 1;
@@ -1402,11 +1435,11 @@ export class MeteringProxy {
       const cachedTokens = outcome.usage.cache_read + outcome.usage.cache_write;
       const prefixHashes = ctx.prefixHashes?.cached ?? [];
       if (cachedTokens > 0 && prefixHashes.length > 0 && !ctx.slot.cacheEvicted) {
-        ctx.slot.warmCache = { provider: ctx.provider, model: ctx.model, ttlMode: ctx.cacheWrite === "1h" ? "1h" : "5m", sentAt: ctx.warmSentAt ?? now(), cachedTokens, prefixHashes };
+        ctx.slot.warmCache = { provider: ctx.provider, model: ctx.model, ttlMode: ctx.allCache1h ? "1h" : "5m", sentAt: ctx.warmSentAt ?? now(), cachedTokens, prefixHashes };
       } else {
         ctx.slot.warmCache = null;
       }
-    } else if (outcome.kind === "unknown") {
+    } else if (outcome.kind === "unknown" || (outcome.kind === "spent" && ctx.warmReserve && micros > slotReserve)) {
       if (ctx.warmReserve) ctx.slot.cacheEvicted = true;
       ctx.slot.warmCache = null;
     }

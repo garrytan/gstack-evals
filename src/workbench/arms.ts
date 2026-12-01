@@ -261,7 +261,7 @@ const suiteSha = (suite: string, root: string, sealedRoot: string | undefined) =
 const armName = (a: { role: ArmRole; sha: string | null }) => (a.sha === null ? "none" : a.role);
 
 /** Classifies a review-units session's termination; completed and turn-cap sessions keep their outcome. */
-export function reviewFailure(r: Pick<TrialRecord, "termination" | "provider_stop">, opts?: { codexAllowanceStops?: number }): FailureClass | null {
+export function reviewFailure(r: Pick<TrialRecord, "termination" | "provider_stop">, opts?: { codexAllowanceStops?: number; allowanceExhausted?: boolean }): FailureClass | null {
   const t = r.termination;
   if (r.provider_stop?.class === "filtered") return "safety_stop";
   switch (t.kind) {
@@ -275,7 +275,9 @@ export function reviewFailure(r: Pick<TrialRecord, "termination" | "provider_sto
     case "allowance_stop":
       return "allowance_stop";
     case "missing":
-      if (t.code === "E_ALLOWANCE" || t.code === "DR_ALLOWANCE_STOP" || (opts?.codexAllowanceStops ?? 0) > 0) return "allowance_stop";
+      if (t.code === "DR_ALLOWANCE_STOP") return "allowance_stop";
+      if (t.code === "E_ALLOWANCE" && opts?.allowanceExhausted === true) return "allowance_stop";
+      if (t.code === "UPSTREAM" && (opts?.codexAllowanceStops ?? 0) > 0) return "allowance_stop";
       return "upstream";
     case "arm_failure":
       return t.failure === "refusal" ? "safety_stop" : "arm_failure";

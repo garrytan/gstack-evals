@@ -307,6 +307,8 @@ export function checkLoop(c: LoopConfig): { problems: LoopProblem[]; frozen: Fro
     const armGrid = armGridSessions * allow + stepVm;
     const steadyExpected = (c.models.length + armGridSessions) * expectedSession + vm;
     const armExpected = armGridSessions * expectedSession + stepVm;
+    const steadyReviewHeadroom = c.runner.kind === "review-units" ? (c.models.length + Math.max(0, armGridSessions - c.models.length)) * expectedSession + c.models.length * allow + vm : 0;
+    const armReviewHeadroom = c.runner.kind === "review-units" ? Math.max(0, armGridSessions - c.models.length) * expectedSession + c.models.length * allow + stepVm : 0;
     const steadyWorst = Math.min(steadySmoke + armGrid, cap);
     worst = Math.max(steadyWorst, Math.min(smokeStep, cap));
     const seedingStepsVm = (1 + c.arms.length) * stepVm;
@@ -316,15 +318,20 @@ export function checkLoop(c: LoopConfig): { problems: LoopProblem[]; frozen: Fro
     else if (steadySmoke + stepVm > cap) bad("E_LOOP_TRY_CAP", "a steady-state smoke plus grid VM overhead is $" + ((steadySmoke + stepVm) / 1e6).toFixed(2) + ", above the $" + c.per_try_cap_usd + " try cap");
     else if (minGridStep > cap) bad("E_LOOP_TRY_CAP", "a single full-allowance grid session per model plus VM overhead is $" + (minGridStep / 1e6).toFixed(2) + ", above the $" + c.per_try_cap_usd + " try cap");
     else if (steadyExpected > cap) bad("E_LOOP_TRY_CAP", "a steady-state try's expected spend is $" + (steadyExpected / 1e6).toFixed(2) + " (" + c.models.length + " smoke and " + armGridSessions + " grid sessions at $" + c.smoke_session_usd + " expected" + (vm ? ", and $" + (vm / 1e6).toFixed(2) + " of VM hours" : "") + "), above the $" + c.per_try_cap_usd + " try cap; trim tasks, trials or models");
+    else if (steadyReviewHeadroom > cap) bad("E_LOOP_TRY_CAP", "a steady-state try's smoke plus prior expected grid spend and final round headroom is $" + (steadyReviewHeadroom / 1e6).toFixed(2) + ", above the $" + c.per_try_cap_usd + " try cap; lower session_allowance_usd, raise per_try_cap_usd, or trim tasks");
     else if (armExpected > cap) bad("E_LOOP_TRY_CAP", "one baseline arm's expected spend is $" + (armExpected / 1e6).toFixed(2) + " (" + armGridSessions + " sessions at $" + c.smoke_session_usd + " expected" + (stepVm ? ", and $" + (stepVm / 1e6).toFixed(2) + " of VM hours" : "") + "), above the $" + c.per_try_cap_usd + " try cap");
+    else if (armReviewHeadroom > cap) bad("E_LOOP_TRY_CAP", "one baseline arm's prior expected spend plus final round headroom is $" + (armReviewHeadroom / 1e6).toFixed(2) + ", above the $" + c.per_try_cap_usd + " try cap; lower session_allowance_usd, raise per_try_cap_usd, or trim tasks");
   } else {
     const rawWorst = smoke + n.grid * allow + vm;
     const expected = (n.smoke + n.grid) * expectedSession + vm;
+    const roundSessions = c.models.length * reviewArmsPerRound;
+    const reviewHeadroom = c.runner.kind === "review-units" ? (n.smoke + Math.max(0, n.grid - roundSessions)) * expectedSession + roundSessions * allow + vm : 0;
     worst = Math.min(rawWorst, cap);
     if (smokeStep > cap) bad("E_LOOP_TRY_CAP", "the smoke step's worst case is $" + (smokeStep / 1e6).toFixed(2) + " (" + n.smoke + " smoke sessions at the $" + c.session_allowance_usd + " allowance" + (stepVm ? ", and $" + (stepVm / 1e6).toFixed(2) + " of VM hours" : "") + "), above the $" + c.per_try_cap_usd + " try cap");
     else if (smokeStep + stepVm > cap) bad("E_LOOP_TRY_CAP", "the smoke step plus grid VM overhead is $" + ((smokeStep + stepVm) / 1e6).toFixed(2) + ", above the $" + c.per_try_cap_usd + " try cap");
     else if (minGridStep > cap) bad("E_LOOP_TRY_CAP", "a single full-allowance grid session per model plus VM overhead is $" + (minGridStep / 1e6).toFixed(2) + ", above the $" + c.per_try_cap_usd + " try cap");
     else if (expected > cap) bad("E_LOOP_TRY_CAP", "one try's expected spend is $" + (expected / 1e6).toFixed(2) + " (" + n.smoke + " smoke and " + n.grid + " grid sessions at $" + c.smoke_session_usd + " expected" + (vm ? ", and $" + (vm / 1e6).toFixed(2) + " of VM hours" : "") + "), above the $" + c.per_try_cap_usd + " try cap; trim tasks, trials or models");
+    else if (reviewHeadroom > cap) bad("E_LOOP_TRY_CAP", "one try's smoke plus prior expected grid spend and final round headroom is $" + (reviewHeadroom / 1e6).toFixed(2) + ", above the $" + c.per_try_cap_usd + " try cap; lower session_allowance_usd, raise per_try_cap_usd, or trim tasks");
   }
   const mdd = minimumDetectable(dev.tasks.length, d.sd_conservative, DEFAULT_DESIGN);
   if (mdd > d.min_effect) bad("E_LOOP_MDD", "one try on " + dev.tasks.length + " tasks at SD " + d.sd_conservative + " detects " + mdd.toFixed(3) + " at best, more than the " + d.min_effect + " effect that would change the decision; add dev tasks or trials, or this loop can only chase noise");

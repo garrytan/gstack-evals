@@ -89,11 +89,9 @@ describe("tier 1 sizing", () => {
   });
 
   test("a smoke and grid over the try cap is refused before any spend, and so is a session that costs more than its allowance", () => {
-    const over = planTier1(loopConfig({ per_try_cap_usd: 30 }));
+    const over = planTier1(loopConfig({ per_try_cap_usd: 40 }));
     expect(over).toMatchObject({ ok: false, code: "E_SMOKE_CAP", exit: 2 });
     expect((over as { message: string }).message).toContain("smoke");
-    // Decoupled session allowance fits when expected spend ($38) and smoke ($4) fit inside $40.
-    expect(planTier1(loopConfig({ per_try_cap_usd: 40 }))).toMatchObject({ ok: true });
     expect(planTier1(loopConfig({ smoke_session_usd: 3 }))).toMatchObject({ ok: false, code: "E_SMOKE_CAP" });
     expect(planTier1(loopConfig({ arms: ["candidate", "best"] }))).toMatchObject({ ok: false, code: "E_LOOP_NO_NONE_ARM" });
   });

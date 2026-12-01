@@ -518,5 +518,88 @@ describe("warm-slot cache-aware input reservation", () => {
     const uReserves = tUnk.journalLines().filter(l => l.kind === "reserve");
     expect(uReserves[1]!.warm_reserve_micros).toBe(263_760);
     expect(uReserves[2]!.warm_reserve_micros).toBeUndefined();
+
+    // 5. Mixed 5m + 1h breakpoints stay on conservative 5m TTL (expired at 10m), and top-level cache_control covers messages too.
+    let mixClock = 6_000_000;
+    const tMix = setup(
+      () => okAnthropic({ input_tokens: 5_000, cache_read_input_tokens: 0, cache_creation_input_tokens: 95_000, output_tokens: 100 }),
+      { maxOutputTokens: 8_192, cacheAwareReserve: true, now: () => mixClock, count: async () => Response.json({ input_tokens: 100_000 }) },
+    );
+    const bm = tMix.bind(5_000_000);
+    const mixedReq = {
+      model: "claude-opus-5-5",
+      max_tokens: 8_192,
+      cache_control: { type: "ephemeral" },
+      system: [{ type: "text", text: "sys", cache_control: { type: "ephemeral", ttl: "1h" } }],
+      messages: [{ role: "user", content: "first-turn" }],
+    };
+    expect((await tMix.call(bm.slot, bm.token, "/anthropic/v1/messages", mixedReq)).status).toBe(200);
+    mixClock += 10_000;
+    // Different conversation under top-level cache_control must NOT get warm discount.
+    expect((await tMix.call(bm.slot, bm.token, "/anthropic/v1/messages", { ...mixedReq, messages: [{ role: "user", content: "replaced-turn" }] })).status).toBe(200);
+    // Same prompt after 10 minutes (> 4m 5m-TTL, < 50m 1h-TTL) must revert to cold because mixed TTL uses 5m.
+    mixClock += 10 * 60_000;
+    expect((await tMix.call(bm.slot, bm.token, "/anthropic/v1/messages", { ...mixedReq, messages: [{ role: "user", content: "replaced-turn" }] })).status).toBe(200);
+    const mReserves = tMix.journalLines().filter(l => l.kind === "reserve");
+    expect(mReserves[1]!.warm_reserve_micros).toBeUndefined();
+    expect(mReserves[2]!.warm_reserve_micros).toBeUndefined();
+
+    // 6. OpenAI Responses prefix continuity and opaque previous_response_id exclusion.
+    let oaiClock = 7_000_000;
+    const tOai = setup(
+      () => Response.json({ id: "resp_1", usage: { input_tokens: 100_000, input_tokens_details: { cached_tokens: 90_000 }, output_tokens: 100 } }),
+      { maxOutputTokens: 8_192, cacheAwareReserve: true, now: () => oaiClock, count: async () => Response.json({ input_tokens: 100_000 }) },
+    );
+    const bo = tOai.bind(50_000_000, ["openai:gpt-6.2-sol"]);
+    expect((await tOai.call(bo.slot, bo.token, "/openai/v1/responses", { model: "gpt-6.2-sol", max_output_tokens: 8_192, instructions: "sys", input: [{ role: "user", content: "u1" }] })).status).toBe(200);
+    oaiClock += 10_000;
+    // Extending input array preserves prefix -> warm reserve applied.
+    expect((await tOai.call(bo.slot, bo.token, "/openai/v1/responses", { model: "gpt-6.2-sol", max_output_tokens: 8_192, instructions: "sys", input: [{ role: "user", content: "u1" }, { role: "assistant", content: "a1" }] })).status).toBe(200);
+    oaiClock += 10_000;
+    // Opaque previous_response_id disables warm discount.
+    expect((await tOai.call(bo.slot, bo.token, "/openai/v1/responses", { model: "gpt-6.2-sol", max_output_tokens: 8_192, instructions: "sys", previous_response_id: "resp_other", input: [{ role: "user", content: "u1" }, { role: "assistant", content: "a1" }] })).status).toBe(200);
+    const oReserves = tOai.journalLines().filter(l => l.kind === "reserve");
+    expect(oReserves[1]!.warm_reserve_micros).toBeDefined();
+    expect(oReserves[2]!.warm_reserve_micros).toBeUndefined();
+
+    // 7. Usage-less 5xx on a warm-reserved call disables future warm caching without logging a false cache_eviction.
+    let errTurn = 0;
+    const t5xx = setup(
+      () => {
+        errTurn++;
+        if (errTurn === 2) return new Response(JSON.stringify({ error: { type: "server_error", message: "boom" } }), { status: 503, headers: { "content-type": "application/json" } });
+        return okAnthropic({ input_tokens: 5_000, cache_read_input_tokens: 95_000, cache_creation_input_tokens: 0, output_tokens: 100 });
+      },
+      { maxOutputTokens: 8_192, cacheAwareReserve: true, now: () => clock, count: async () => Response.json({ input_tokens: 100_000 }) },
+    );
+    const b5 = t5xx.bind(5_000_000);
+    expect((await t5xx.call(b5.slot, b5.token, "/anthropic/v1/messages", cachedTurn(120_000, "5m", 8_192))).status).toBe(200);
+    clock += 10_000;
+    expect((await t5xx.call(b5.slot, b5.token, "/anthropic/v1/messages", cachedTurn(120_000, "5m", 8_192))).status).toBe(502);
+    const m5 = await t5xx.proxy.finalize(b5.meter_id, 5_000);
+    expect(m5.cache_evictions).toBeUndefined();
+    expect(t5xx.journalLines().filter(l => l.kind === "cache_eviction")).toHaveLength(0);
+
+    // 8. Reservation queue waits for an in-flight warm call to settle and recomputes warm discount instead of returning 402 prematurely.
+    let releaseWarm!: () => void;
+    let qCall = 0;
+    const tQueue = setup(
+      async () => {
+        qCall++;
+        if (qCall === 2) await new Promise<void>((r) => { releaseWarm = r; });
+        return okAnthropic({ input_tokens: 5_000, cache_read_input_tokens: 80_000, cache_creation_input_tokens: 15_000, output_tokens: 500 });
+      },
+      { maxOutputTokens: 8_192, cacheAwareReserve: true, cacheReserveMargin: 0.1, reservationWaitMs: 5_000, now: () => clock, count: async () => Response.json({ input_tokens: 100_000 }) },
+    );
+    const bq = tQueue.bind(700_000);
+    expect((await tQueue.call(bq.slot, bq.token, "/anthropic/v1/messages", cachedTurn(120_000, "5m", 8_192))).status).toBe(200);
+    clock += 10_000;
+    const qp2 = tQueue.call(bq.slot, bq.token, "/anthropic/v1/messages", cachedTurn(120_000, "5m", 8_192));
+    while (!releaseWarm) await Bun.sleep(5);
+    const qp3 = tQueue.call(bq.slot, bq.token, "/anthropic/v1/messages", cachedTurn(120_000, "5m", 8_192));
+    await Bun.sleep(30);
+    releaseWarm();
+    expect((await qp2).status).toBe(200);
+    expect((await qp3).status).toBe(200);
   });
 });

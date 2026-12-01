@@ -79,6 +79,14 @@ describe("compare open's checks", () => {
     expect(codes(r54)).toEqual([]);
     expect(checkLoop(r54).frozen!.try_worst_micros).toBe(200_000_000);
     expect(codes({ ...r54, per_try_cap_usd: 201 })).toEqual(["E_LOOP_TRY_CAP"]);
+    // Review-units final-round headroom refusal: 14 tasks per-arm at $6 expected + $30 allowance needs 13*$6 + $30 = $108 > $100.
+    expect(codes(loopConfig({
+      baseline_seeding: "per-arm",
+      dev_slice: { tasks: Array.from({ length: 14 }, (_, i) => "u" + (i + 1)), task_digests: Array.from({ length: 14 }, (_, i) => hex(300 + i)) },
+      session_allowance_usd: 30,
+      smoke_session_usd: 6,
+      per_try_cap_usd: 100,
+    }))).toEqual(["E_LOOP_TRY_CAP"]);
   });
 
   test("a loop whose per-try MDD is above the decision effect is refused", () => {
