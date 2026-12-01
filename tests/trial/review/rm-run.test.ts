@@ -1,14 +1,16 @@
 // Value: protects=the review-models pilot path: every line item is recorded with its cap and the recorded words, checked
-// verbatim against the approvals file and the pre-run changes, items with no words are listed and not recorded, a path
+// verbatim against the approvals file and the pre-run changes (approvals-file quotes by digest, here against synthetic
+// words standing in for the private file), items with no words are listed and not recorded, a path
 // raises only the items it changes, the pilot plan leases each cell's own item and the retry reserve, the pilot argv
 // carries the seed, cell items, web_search removal and each repo's commands, and review-units takes prebuilt, stripped
 // unit repositories as they stand; fails_when=a quote is recorded that the record does not hold, a no-words item gets a
-// cap, a rerun of items re-records, a pilot item short of 11 reviews is leased, a repo runs on default commands, or a
+// cap, a digest matches no span, a rerun of items re-records, a pilot item short of 11 reviews is leased, a repo runs on default commands, or a
 // built unit's stripped config comes back; why_new=GEVA-590 pilot run driver (prereg sections 3, 8 and 11; pre-run
 // changes 1 and 2); seam=rm-run main with a stub gstack-approvals and a temp ledger, pilotUnits, pilotCellItems,
 // pilotArgv, loadUnitRepos and a review-units dry run on toy units built by buildChecked; no_claim=Docker or a model,
 // which the keyless end-to-end covers
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -19,7 +21,7 @@ import { envelopeStatus } from "../../../src/runner/ledger/envelope.ts";
 import { ledgerStatus, openLease } from "../../../src/runner/ledger/ledger.ts";
 import { LocalLedger } from "../../../src/runner/ledger/local.ts";
 import { LedgerError } from "../../../src/runner/ledger/record.ts";
-import { main, ORDER_SEED, PILOT_ENVELOPE_USD, PILOT_PROGRAM, pilotArgv, pilotCellItems, pilotUnits, QUOTES, REVIEW_CAP_USD, rmItems, SESSION_ALLOWANCE_USD } from "../../../src/trial/review/rm-run.ts";
+import { main, ORDER_SEED, PILOT_ENVELOPE_USD, PILOT_PROGRAM, pilotArgv, pilotCellItems, pilotUnits, QUOTES, quoteWords, REVIEW_CAP_USD, rmItems, type RmQuote, SESSION_ALLOWANCE_USD } from "../../../src/trial/review/rm-run.ts";
 import { armId } from "../../../src/trial/review/run.ts";
 import { historyProblems } from "../../../src/trial/review/unit.ts";
 import { builtDir, loadUnitRepos } from "../../../src/trial/review/unit-repos.ts";
@@ -50,7 +52,23 @@ function world(approvals: string) {
   return { dir, file, env, run };
 }
 
-const approvalsText = () => Object.values(QUOTES).filter((q) => q.in === "approvals").map((q) => "- " + q.words).join("\n") + "\n";
+const sha = (s: string) => createHash("sha256").update(s).digest("hex");
+const approvalQuotes = Object.entries(QUOTES).filter(([, q]) => q.in === "approvals") as [string, RmQuote][];
+const SYNTH: Record<string, string> = Object.fromEntries(approvalQuotes.map(([k]) => [k, "Synthetic approval words for " + k + ", standing in for the private record."]));
+const kept = approvalQuotes.map(([, q]) => ({ q, sha256: q.sha256, chars: q.chars }));
+beforeAll(() => approvalQuotes.forEach(([k, q]) => Object.assign(q, { sha256: sha(SYNTH[k]!), chars: SYNTH[k]!.length })));
+afterAll(() => kept.forEach(({ q, sha256, chars }) => Object.assign(q, { sha256, chars })));
+const approvalsText = () => Object.values(SYNTH).map((w) => "- " + w).join("\n") + "\n";
+
+describe("approvals-file quotes kept as digests", () => {
+  test("carry no words, and resolve to the span of their length whose sha256 matches, or to nothing", () => {
+    for (const [, q] of approvalQuotes) expect([q.words, q.sha256?.length]).toEqual([undefined, 64]);
+    const text = "intro\n" + approvalsText();
+    expect(quoteWords(QUOTES.retryRule, text)).toBe(SYNTH.retryRule!);
+    expect(quoteWords(QUOTES.retryRule, text.replace(SYNTH.retryRule!, "reruns stop"))).toBeNull();
+    expect(quoteWords({ words: "a  b", by: "x", source: "y", in: "y" }, "z a b")).toBe("a  b");
+  });
+});
 const lines = (text: string, tag: string) => text.split("\n").filter((l) => l.startsWith(tag + " ")).map((l) => l.split(" ")[1]);
 
 describe("rm-run items", () => {
@@ -66,12 +84,12 @@ describe("rm-run items", () => {
     const env = envelopeStatus(join(w.dir, "record"), PILOT_PROGRAM);
     expect(env.items.toSorted()).toEqual(RM_CELLS.map((c) => "geva590-pilot-" + c.id.toLowerCase()).toSorted());
     expect(env.program).toMatchObject({ cap_micros: 1034 * 1e6, skill_cap_micros: 414 * 1e6, skills: RM_CELLS.map((c) => armId(c.arm, c.model)) });
-    expect(env.program.quotes).toEqual([{ words: QUOTES.envelope.words, by: "gstack-evals Captain (GEVA-2)", source: QUOTES.envelope.source }]);
-    const itemsWords = { words: "Approved by the gstack-evals Captain, 2026-11-25, inside the recorded all-in caps.", by: "gstack-evals Captain (GEVA-2)", source: QUOTES.items.source };
+    expect(env.program.quotes).toEqual([{ words: SYNTH.envelope, by: "gstack-evals Captain (GEVA-2)", source: QUOTES.envelope.source }]);
+    const itemsWords = { words: SYNTH.items, by: "gstack-evals Captain (GEVA-2)", source: QUOTES.items.source };
     const labels = ledgerStatus(join(w.dir, "record"), "geva590-labels")[0]!;
     expect(labels.approval!.quotes).toEqual([itemsWords, { words: "The labels item drops from $650 to $80.", by: "gstack-evals Captain (GEVA-2)", source: "wiki/plans/2026-11-25-geva-590-review-models-pre-run-change-9.md" }]);
     expect(rmItems().find((i) => i.item === "geva590-labels")!.cap_usd).toBe(80);
-    for (const item of ["geva590-visibility", "geva590-probes", "geva590-judge"]) expect(ledgerStatus(join(w.dir, "record"), item)[0]!.approval!.quotes).toEqual([{ words: "Approved by the gstack-evals Captain, 2026-11-25, inside the recorded all-in caps.", by: "gstack-evals Captain (GEVA-2)", source: QUOTES.items.source }]);
+    for (const item of ["geva590-visibility", "geva590-probes", "geva590-judge"]) expect(ledgerStatus(join(w.dir, "record"), item)[0]!.approval!.quotes).toEqual([{ words: SYNTH.items, by: "gstack-evals Captain (GEVA-2)", source: QUOTES.items.source }]);
     const again = await w.run("items", "--approvals", w.file);
     expect(again.code).toBe(0);
     expect(lines(again.out, "HELD").toSorted()).toEqual(withWords.toSorted());
@@ -96,11 +114,11 @@ describe("rm-run items", () => {
   });
 
   test("a quote missing from the approvals file records nothing", async () => {
-    const w = world(approvalsText().replace(QUOTES.retryRule.words, "reruns stop"));
+    const w = world(approvalsText().replace(SYNTH.retryRule!, "reruns stop"));
     const r = await w.run("items", "--approvals", w.file);
     expect(r.code).toBe(2);
     expect(r.err).toStartWith("E_RM_RUN rm-run items: 1 quote is not in the record verbatim");
-    expect(r.err).toContain("If the reserve runs out during the run");
+    expect(r.err).toContain("sha256 " + QUOTES.retryRule.sha256 + " (gstack-evals Captain (GEVA-2), " + QUOTES.retryRule.source + ") is not in approvals");
     expect(existsSync(join(w.dir, "record"))).toBe(false);
   });
 

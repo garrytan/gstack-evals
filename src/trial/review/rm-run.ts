@@ -3,12 +3,14 @@
 // sessions with metered receipts. Nothing here calls a model.
 //
 //   items      records every ledger line item the path needs, each with its cap and the recorded words, quoted from the
-//              Captain's approvals file and the pre-run changes; it refuses any quote it cannot find there verbatim.
+//              Captain's approvals file and the pre-run changes; it refuses any quote it cannot find there verbatim. This
+//              public file keeps only the sha256 and length of each approvals-file quote; the words come from that file.
 //              Items with no recorded words are listed and left unrecorded. --path raises the items a later path changes.
 //   pilot-plan from the draw and the build: the pilot's 11 unit ids and the cell items file (each cell's own item, its
 //              lease and its per-review allowance, and the retry reserve), read against the ledger record.
 //   pilot      runs review-units on that plan: rmArgs()'s five cells, the prebuilt units, the order seed, one lease per
 //              cell, the retry reserve, the voice's web_search removal and the reader map.
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -63,16 +65,20 @@ const CHANGE_2 = "wiki/plans/2026-11-25-geva-590-review-models-pre-run-change-2.
 const PREREG = "wiki/plans/2026-11-24-geva-590-review-models-prereg/README.md";
 const CHANGE_9 = "wiki/plans/2026-11-25-geva-590-review-models-pre-run-change-9.md";
 
-/** A recorded quote and the document it must appear in verbatim: the approvals file (in the Captain drive) or a repo file. */
+/** A recorded quote and the document it must appear in verbatim: the approvals file (in the Captain drive) or a repo file.
+ *  A repo-file quote carries its words; an approvals-file quote carries only the sha256 of its whitespace-collapsed words
+ *  and their length, so no private words sit in this public file. */
 export interface RmQuote {
-  words: string;
+  words?: string;
+  sha256?: string;
+  chars?: number;
   by: string;
   source: string;
   in: "approvals" | string;
 }
 
-const garry: RmQuote = { words: "do it", by: "Garry Tan", source: APPROVALS_FILE + " (gstack-evals Captain drive): Garry, 2026-11-24, in the gstack-evals Captain thread, answering A1 (the staged design) and C1 ($25 per extra caught bug)", in: "approvals" };
-const captain = (words: string, section: string): RmQuote => ({ words, by: "gstack-evals Captain (GEVA-2)", source: APPROVALS_FILE + " (gstack-evals Captain drive), " + section, in: "approvals" });
+const garry: RmQuote = { sha256: "f51c362d5cc7defb17b2b1290bb8e9b5a4d7e1319f85b90741ff3f8578fc6bba", chars: 5, by: "Garry Tan", source: APPROVALS_FILE + " (gstack-evals Captain drive): Garry, 2026-11-24, in the gstack-evals Captain thread, answering A1 (the staged design) and C1 ($25 per extra caught bug)", in: "approvals" };
+const captain = (sha256: string, chars: number, section: string): RmQuote => ({ sha256, chars, by: "gstack-evals Captain (GEVA-2)", source: APPROVALS_FILE + " (gstack-evals Captain drive), " + section, in: "approvals" });
 const doc = (words: string, file: string, by: string): RmQuote => ({ words, by, source: file, in: file });
 const CAPS = "2026-11-24, caps (GEVA-590; prereg #450 at 149b608, dated pre-run change 1)";
 const RULINGS = "2026-11-24 23:55Z, Captain rulings for dated change 2";
@@ -80,22 +86,22 @@ const ITEMS_0100 = "2026-11-25 01:00Z, Captain approval of four ledger items and
 
 export const QUOTES = {
   garry,
-  pilot: captain("Pilot: central $557, cap $1,034 (11 units, every arm).", CAPS),
+  pilot: captain("884d0079ec03d4e0257103582e4469941eec5fa9ec5423b2682eee144b90ab40", 54, CAPS),
   pilotTable: doc("Budget below is each arm's counted cap; the pilot cap is at most a tenth of it.", PREREG, "GEVA-590 preregistration, approved by the gstack-evals Captain"),
   pilotUnchanged: doc("Each arm's pilot cap is unchanged.", CHANGE_1, "GEVA-590 pre-run change 1, ruled by the gstack-evals Captain (GSTA-2)"),
-  validation: captain("Validation batch: if Fable leaves, central $276, cap $472; on the full path, central $459, cap $853.", CAPS),
-  validationFull: captain("full path: +$51 central, +$94 cap, for $947 cap;", RULINGS + ", B"),
-  validationFable: captain("if Fable leaves: +$36 central, +$62 cap, for $527 cap;", RULINGS + ", B"),
-  validationSol: captain("Sol-only set: $655 cap.", RULINGS + ", B"),
+  validation: captain("171cefe8c7a205323843a6d37cbad4e07c6a8515770914e3549425b95f0059fe", 100, CAPS),
+  validationFull: captain("f95dd671b55a2aca734d40a3efc61a2d7a49e10d678eb00b53e4558fcc88ea18", 48, RULINGS + ", B"),
+  validationFable: captain("4aca4e459c58df649c77594b76f37d4b5b47264323a479d1efc86d1b7ab209c2", 54, RULINGS + ", B"),
+  validationSol: captain("b7d4f9ed4e047716bfdd6dc4855c871ed803f5ed3556fbcdd2577296e3abedfa", 23, RULINGS + ", B"),
   validationPerArm: doc("Its validation-batch cap is 9 or 15 times its per-review cap.", CHANGE_1, "GEVA-590 pre-run change 1, ruled by the gstack-evals Captain (GSTA-2)"),
   validationGrows: doc("The validation batch grows by one unit per arm, so the judge check reaches 100 bug-unit labels.", CHANGE_2, "GEVA-590 pre-run change 2, ruled by the gstack-evals Captain (GEVA-2)"),
-  counted: captain("Per-arm counted budgets: OS $1,208, OA $2,243, FS $3,105, FA $4,140, N $115.", CAPS),
-  fullGated: captain("The full path ($8,067 central, $14,878 cap) is still gated on Garry.", CAPS),
-  retry: captain("C1: the caps stay as recorded. The retry reserve after the move is $987 cap on the full path (9.1% of counted spend) and $295 if Fable leaves (8.3%).", RULINGS + ", 2026-11-25 00:10Z"),
-  items: captain("Approved by the gstack-evals Captain, 2026-11-25, inside the recorded all-in caps.", ITEMS_0100),
+  counted: captain("241b55d90d64a164524cd47709726562ecfd09cb6384463fa18ad2ada7b90472", 76, CAPS),
+  fullGated: captain("153f50add2e88d7c88f230a2bd56f551cbb766edf98a12287b521da4a2c030f8", 68, CAPS),
+  retry: captain("eae7a2cc5c2548511f7cabd8634a1c23a28f8037745734b9d1a5323386ca1dd5", 149, RULINGS + ", 2026-11-25 00:10Z"),
+  items: captain("f1a6b8ebc92acf2137bdcf80b967f553c4015829795577287abbaf720b691a60", 82, ITEMS_0100),
   labels: doc("The labels item drops from $650 to $80.", CHANGE_9, "gstack-evals Captain (GEVA-2)"),
-  envelope: captain("A pilot-line envelope stop at $1,034 is required on top of the per-arm item caps.", ITEMS_0100),
-  retryRule: captain("If the reserve runs out during the run, reruns stop and come to me, never touching an arm's counted budget, and any unit left un-rerun is reported as an infrastructure miss.", RULINGS + ", 2026-11-25 00:10Z"),
+  envelope: captain("b8718aa18d2146c5c2d8f44dc557c3b440d4b06c85410243e87205a527f037c7", 81, ITEMS_0100),
+  retryRule: captain("749ec27c5899714abf4f22acf9bebff655932c32e41dc9e807c273b95dbeff4a", 173, RULINGS + ", 2026-11-25 00:10Z"),
 } as const;
 
 export type RmPath = "fable-leaves" | "sol-only" | "full";
@@ -141,20 +147,33 @@ export function rmItems(): RmItem[] {
   return items;
 }
 
-/** Quotes that a document does not hold verbatim; docs maps "approvals" and each repo path to its text. */
-export function missingQuotes(items: readonly RmItem[], docs: ReadonlyMap<string, string>): string[] {
-  const out: string[] = [];
-  const all = items.flatMap((i) => [...i.quotes, ...Object.values(i.raises ?? {}).flatMap((r) => r!.quotes)]);
-  for (const q of new Set(all)) {
-    const text = docs.get(q.in);
-    const flat = (s: string) => s.replace(/\s+/g, " ");
-    if (text === undefined) out.push(JSON.stringify(q.words) + ": " + q.in + " was not read");
-    else if (!flat(text).includes(flat(q.words))) out.push(JSON.stringify(q.words) + " is not in " + q.in);
-  }
-  return out;
+const flat = (s: string) => s.replace(/\s+/g, " ");
+
+/** The words a quote stands for in a document's text, or null when the text does not hold them verbatim: its own words,
+ *  or the span of its length whose sha256 is its digest. */
+export function quoteWords(q: RmQuote, text: string): string | null {
+  const t = flat(text);
+  if (q.words !== undefined) return t.includes(flat(q.words)) ? q.words : null;
+  for (let i = 0; i + q.chars! <= t.length; i++) if (createHash("sha256").update(t.slice(i, i + q.chars!)).digest("hex") === q.sha256) return t.slice(i, i + q.chars!);
+  return null;
 }
 
-const quoteArgs = (quotes: readonly RmQuote[]) => quotes.flatMap((q) => ["--words", q.words, "--source", q.source, "--by", q.by]);
+/** Every quote the items and the pilot envelope record. */
+const itemQuotes = (items: readonly RmItem[]): RmQuote[] => [...new Set([QUOTES.envelope, ...items.flatMap((i) => [...i.quotes, ...Object.values(i.raises ?? {}).flatMap((r) => r!.quotes)])])];
+
+/** Each quote's words from its document, and the quotes a document does not hold verbatim; docs maps "approvals" and each repo path to its text. */
+export function resolveQuotes(quotes: readonly RmQuote[], docs: ReadonlyMap<string, string>): { words: Map<RmQuote, string>; missing: string[] } {
+  const words = new Map<RmQuote, string>();
+  const missing: string[] = [];
+  for (const q of quotes) {
+    const name = q.words !== undefined ? JSON.stringify(q.words) : "sha256 " + q.sha256 + " (" + q.by + ", " + q.source + ")";
+    const text = docs.get(q.in);
+    const found = text === undefined ? null : quoteWords(q, text);
+    if (found !== null) words.set(q, found);
+    else missing.push(name + (text === undefined ? ": " + q.in + " was not read" : " is not in " + q.in));
+  }
+  return { words, missing };
+}
 
 const VALUED = ["--approvals", "--path", "--ledger", "--ledger-record", "--branch", "--draw", "--unit-repos", "--out", "--plan", "--upstream", "--date"];
 const BOOLS = ["--dry-run"];
@@ -199,8 +218,10 @@ async function items(f: Map<string, string>, io: Io, env: Env): Promise<number> 
   if (path !== null && !["fable-leaves", "sol-only", "full"].includes(path)) throw new Error("E_USAGE rm-run items: --path takes fable-leaves, sol-only or full");
   const all = rmItems();
   const docs = new Map<string, string>([["approvals", readFileSync(approvals, "utf8")]]);
-  for (const file of new Set(all.flatMap((i) => [...i.quotes, ...Object.values(i.raises ?? {}).flatMap((r) => r!.quotes)]).map((q) => q.in).filter((x) => x !== "approvals"))) docs.set(file, readFileSync(join(REPO, file), "utf8"));
-  const missing = missingQuotes(all, docs);
+  const quotes = itemQuotes(all);
+  for (const file of new Set(quotes.map((q) => q.in).filter((x) => x !== "approvals"))) docs.set(file, readFileSync(join(REPO, file), "utf8"));
+  const { words, missing } = resolveQuotes(quotes, docs);
+  const quoteArgs = (qs: readonly RmQuote[]) => qs.flatMap((q) => ["--words", words.get(q)!, "--source", q.source, "--by", q.by]);
   if (missing.length) {
     io.err("E_RM_RUN rm-run items: " + missing.length + " quote" + (missing.length === 1 ? " is" : "s are") + " not in the record verbatim, so nothing was recorded:\n  " + missing.join("\n  "));
     return 2;
