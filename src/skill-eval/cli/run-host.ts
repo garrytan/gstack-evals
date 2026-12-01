@@ -52,8 +52,8 @@ import { rigAdmission } from "../../rig/admission.ts";
 import { openLocalLedger } from "../../runner/ledger/local.ts";
 import { ProxyControl, type BindRequest, type Binding, type Meter } from "../../runner/proxy/metering-proxy.ts";
 import { cacheStale, dirTreeSha256, envValuesHash, judgeKey, newProgress, recordSession, sessionKey, staleParts, writeProgress, type CacheStop, type SessionKey } from "../../trial/cache.ts";
-import { judgePrefix, judgePrompt, parseJudgment, redact } from "../../grade/adjudicate.ts";
-import { JUDGE_REASONING_EFFORT, JUDGE_ROUTE, judgeDriver } from "../../adapters/judge.ts";
+import { judgeParse, judgePrefix, judgePrompt, parseJudgment, redact } from "../../grade/adjudicate.ts";
+import { JUDGE_REASONING_EFFORT, JUDGE_ROUTE, judgeDriver, STOP_UNAVAILABLE } from "../../adapters/judge.ts";
 import { PERSONA_MAX_OUTPUT_TOKENS, PERSONA_REASONING_EFFORT, PERSONA_TIMEOUT_S, personaAnswer, personaPrompt, type PersonaAnswer } from "../../usersim/persona.ts";
 import { buildArmImage, checkImagePin, dockerRun, retainImage, retainTree, stateRoot } from "../../trial/image.ts";
 import { createTrialNetwork, recoverRun, removeTrialNetwork, startProxyContainer } from "../../trial/proxy.ts";
@@ -428,10 +428,11 @@ export async function runOnHost(o: HostRunInput, rig: HostRig, log: (line: strin
     const judgeDir = join(o.out, "judge", randomUUID());
     const jr = await session({ host: o.host, model: o.judgeModel, arm: null, round: cell.round, trial: cell.trial, task: { id: task.id + "-judge", prompt }, interactive: false, sandbox: rig.judgeSandbox(), allowance: judgeAllowance, watchSkill: false, dir: judgeDir, tasksDir: empty, cachePrefix: judgePrefix(shared) });
     const kind = jr.record.termination.kind;
-    rec.judge = kind === "completed" ? parseJudgment(jr.record.turns.at(-1) ?? "") : null;
+    const final = jr.record.turns.at(-1) ?? "";
+    rec.judge = kind === "completed" ? parseJudgment(final) : null;
     if (kind === "cap_stop") capped = true;
     else if (rec.judge === null && !stops.some((s) => s.code === "JUDGE_UNAVAILABLE" && s.subject === task.id)) stops.push({ code: "JUDGE_UNAVAILABLE", model: cell.model, subject: task.id });
-    appendFileSync(join(o.out, "adjudication.ndjson"), JSON.stringify({ cell, judge_model: o.judgeModel, judge_route: judgeProvider + " " + JUDGE_ROUTE[judgeProvider!], dir: judgeDir, redacted: answer.hits + evidence.hits, judgment: rec.judge, termination: jr.record.termination, cost_micros: jr.record.cost_micros }) + "\n");
+    appendFileSync(join(o.out, "adjudication.ndjson"), JSON.stringify({ cell, judge_model: o.judgeModel, judge_route: judgeProvider + " " + JUDGE_ROUTE[judgeProvider!], dir: judgeDir, redacted: answer.hits + evidence.hits, judgment: rec.judge, parse: kind === "completed" ? judgeParse(final) : null, provider_stop: jr.record.provider_stop ?? STOP_UNAVAILABLE, termination: jr.record.termination, cost_micros: jr.record.cost_micros }) + "\n");
   };
 
   const round = async (r: 1 | 2, models: readonly string[]): Promise<boolean> => {
@@ -553,8 +554,8 @@ export function armImages(o: { trialImage: string; home: string; installs: reado
   return images;
 }
 
-/** The Docker rig: arm installs and images, the lease, the trial network and the proxy container. Throws with a reason code when a step fails, after undoing the steps before it, the installs the run built included. */
-export function dockerRig(call: Pick<Call, "host" | "arms" | "tasks" | "out" | "ledger" | "item" | "runId" | "record" | "models" | "policy">, o: { env: Env; skill: string | null; skills?: Readonly<Record<string, string>>; nonce: string; cap: number; voice?: boolean; gstackConfig?: Readonly<Record<string, Readonly<Record<string, string>>>>; voices?: Readonly<Record<string, string>>; voiceCli?: VoiceCli; upstream?: string; requestFields?: string[]; removeVoiceWebSearch?: boolean }): HostRig {
+/** The Docker rig: arm installs and images, the lease (or the open lease o.lease names, which a caller such as compare admitted; close still settles it), the trial network and the proxy container. Throws with a reason code when a step fails, after undoing the steps before it, the installs the run built included. */
+export function dockerRig(call: Pick<Call, "host" | "arms" | "tasks" | "out" | "ledger" | "item" | "runId" | "record" | "models" | "policy">, o: { env: Env; skill: string | null; skills?: Readonly<Record<string, string>>; nonce: string; cap: number; lease?: string; voice?: boolean; sources?: readonly string[]; gstackConfig?: Readonly<Record<string, Readonly<Record<string, string>>>>; voices?: Readonly<Record<string, string>>; voiceCli?: VoiceCli; upstream?: string; requestFields?: string[]; removeVoiceWebSearch?: boolean; reservationWaitMs?: number }): HostRig {
   const bin = o.env.GSTACK_EVALS_DOCKER_BIN || "docker";
   const state = stateRoot(o.env);
   const pin = checkImagePin({ state, docker: bin });
@@ -563,20 +564,20 @@ export function dockerRig(call: Pick<Call, "host" | "arms" | "tasks" | "out" | "
   const hold = runHold(state, call.runId);
   const undo: (() => void)[] = [() => releaseInstalls(hold)];
   try {
-    const installs = installArms({ host: call.host, arms: call.arms.arms, skill: o.skill, ...(o.skills ? { skills: o.skills } : {}), base: call.arms.base, sources: stackSources({ root: call.arms.base?.root ?? null, home: homedir(), state }), runner: dockerInstaller({ image: pin.pin.tag, digest: pin.pin.digest, docker: bin, home }), state, hold });
+    const installs = installArms({ host: call.host, arms: call.arms.arms, skill: o.skill, ...(o.skills ? { skills: o.skills } : {}), base: call.arms.base, sources: stackSources({ root: call.arms.base?.root ?? null, home: homedir(), state, ...(o.sources?.length ? { extra: o.sources } : {}) }), runner: dockerInstaller({ image: pin.pin.tag, digest: pin.pin.digest, docker: bin, home }), state, hold });
     const retain = join(state, "retained");
     const kept = retainImage(pin.pin.tag, retain, dockerRun, bin);
     if ("ok" in kept) throw new Error(kept.code + ": " + kept.message);
     const cells = armCells(installs, call.models, call.policy, join(state, "cells"), { voice: o.voice ?? true, ...(o.gstackConfig ? { gstackConfig: o.gstackConfig } : {}), ...(o.voices ? { voices: o.voices } : {}), ...(o.voiceCli ? { voiceCli: o.voiceCli } : {}) });
     const images = armImages({ trialImage: pin.pin.tag, home, installs, marks: sentinels(call.arms.arms, o.nonce), tasksDir: dirname(resolve(call.tasks)), state, docker: bin, out: call.out.path, retain, cells: Object.fromEntries(Object.entries(cells).map(([arm, byModel]) => [arm, Object.values(byModel)])) });
     const local = openLocalLedger(call.ledger);
-    const lease = openLease(call.record.path, local, { item: call.item!, run_id: call.runId, amount_micros: o.cap, requireAdmission: rigAdmission({ proof: "trial" }) });
+    const lease = o.lease ? { lease_id: o.lease } : openLease(call.record.path, local, { item: call.item!, run_id: call.runId, amount_micros: o.cap, requireAdmission: rigAdmission({ proof: "trial" }) });
     undo.unshift(() => settleLease(call.record.path, local, lease.lease_id));
     const network = createTrialNetwork(bin);
     undo.unshift(() => removeTrialNetwork(network, bin));
     const token = randomBytes(32).toString("hex");
     const providerKeys = Object.fromEntries(PROVIDER_KEYS.flatMap((k) => (o.env[k] ? [[k, o.env[k]!]] : [])));
-    const proxy = startProxyContainer({ image: pin.pin.tag, net: network, dir: join(call.out.path, "proxy"), ledger: call.ledger.path, leaseId: lease.lease_id, managementToken: token, retry: { attempts: 3, elapsed_ms: 300_000 }, providerKeys, docker: bin, ...(o.upstream ? { upstream: o.upstream } : {}), ...(o.requestFields ? { requestFields: o.requestFields } : {}), ...(o.removeVoiceWebSearch ? { removeVoiceWebSearch: true } : {}) });
+    const proxy = startProxyContainer({ image: pin.pin.tag, net: network, dir: join(call.out.path, "proxy"), ledger: call.ledger.path, leaseId: lease.lease_id, managementToken: token, retry: { attempts: 3, elapsed_ms: 300_000 }, providerKeys, docker: bin, ...(o.upstream ? { upstream: o.upstream } : {}), ...(o.requestFields ? { requestFields: o.requestFields } : {}), ...(o.removeVoiceWebSearch ? { removeVoiceWebSearch: true } : {}), ...(o.reservationWaitMs !== undefined ? { reservationWaitMs: o.reservationWaitMs } : {}) });
     const control = new ProxyControl(proxy.socket, token);
     return {
       baseUrl: proxy.baseUrl,

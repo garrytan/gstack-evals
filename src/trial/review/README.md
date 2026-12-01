@@ -60,8 +60,9 @@ A unit repository is built from a full local clone (`--source <owner/repo>=<path
 The unit tree is the repository plus its dependencies. The install command (`--install`, default
 `bun install --frozen-lockfile`) runs in a builder container on the trial image with egress, at /work/<task id>, the path
 the agent sees. The unit's own test command (`--test`, default `bun test`) then runs with --network none on a throwaway
-copy. A failure refuses with E_UNIT_IMAGE, and the unit is dropped for every arm alike. The tree is kept by digest
-(retainTree) and its dirTreeSha256 is the session key's fixture tree.
+copy. A failure refuses with E_UNIT_IMAGE, and the unit is dropped for every arm alike. By default the tree is kept by
+digest (retainTree) and its dirTreeSha256 is the session key's fixture tree; `--no-retain-trees` skips writing the
+tarball under `<state>/retained/trees` (recording `retained: null` while still computing `tree_sha256`) for dev quick looks.
 
 ## A run
 
@@ -138,8 +139,19 @@ Every default keeps a frozen preregistration's run as it was: same options, same
   it prints the kind.
 
 - `--allowance <usd>`: each session's spend cap on its proxy slot. Left out, a session gets SESSION_ALLOWANCE (1.6M input
-  and 32k output tokens) at its model's price, $7.04 on Opus 5.5. The proxy refuses a call whose worst case the slot's
-  allowance cannot hold (E_ALLOWANCE).
+  and 32k output tokens) at its model's price, $7.04 on Opus 5.5.
+- `--queue-reservations`: enables the proxy's slot-level in-flight queue (`DEFAULT_RESERVATION_WAIT_MS`, 120 s), so a
+  concurrent call that fits the slot's remaining settled allowance waits for an in-flight reservation on that slot to
+  settle instead of failing transiently, while real allowance exhaustion still returns 402 E_ALLOWANCE immediately and
+  a wait timeout while in-flight calls still hold the allowance returns 504 UPSTREAM without counting as an allowance
+  stop. Off by default; recorded in `run.json` and checked on `--resume`.
+- `--no-voice`, host claude only: turns off the Codex second-model voice so Claude Code code-unit arms run without
+  binding a second provider or requiring OPENAI_API_KEY; recorded in `run.json`.
+- `--allow-coverage-gaps`, code units only: records coverage gaps in `arm.json` without adding `E_COVERAGE_GAP` to
+  `stops`, so a completed grid with an isolated timeout, upstream failure or malformed output exits 0 instead of 2 while
+  `CAP_STOP` and `E_CACHE_STALE` still exit 10 and 2.
+- `--no-retain-trees`: skips archiving each built unit tree tarball under `<state>/retained/trees` (`units.json`
+  records `retained: null` while keeping `tree_sha256`), reducing peak disk use on dev quick looks.
 - `--cap-stops`, code units only: cap stops (below). Off by default.
 - `--arm-voice <arm>=<model>`, repeatable, on a gstack stack arm, host claude and code units: the arm's second-model
   voice in every cell, in place of the default (gpt-6.1-sol in an Opus cell, none in any other). The voice needs an
@@ -161,12 +173,13 @@ Every default keeps a frozen preregistration's run as it was: same options, same
   key's task carries TOLD_PR_SHA256 as told_sha256 and the pr.md's sha256 as pr_sha256; arm.json's told block and
   units.json record the template's sha256 and each unit's pr_sha256. Left out, every prompt, key and record is today's.
 
-run.json records max_turns and session_kind, and arm_session_kinds, allowance_usd and reader_map (its sha256 and gstack commit) when they
-are set. A `--host codex` run also records host, codex_arms_sha256 and, under `--upstream`, upstream "keyless"; a resume
+run.json records max_turns and session_kind, and arm_session_kinds, allowance_usd, reader_map (its sha256 and gstack commit),
+voice (false under --no-voice) and queue_reservations (true under --queue-reservations) when they are set. A `--host codex` run also records host, codex_arms_sha256 and, under `--upstream`, upstream "keyless"; a resume
 that adds or drops `--upstream` is refused (E_CACHE_STALE), since a keyless check's cells never count as results. --resume with other values than run.json records is refused before anything runs, and run.json stays as it was
 (E_CACHE_STALE). A setting off its default also joins the session key, so a cell run under another value is never
-reused. The allowance is the exception: it joins the key only in a --cap-stops run (below), and otherwise only the
-run.json check refuses a resume under another allowance.
+reused. The allowance and the reservation queue are the exceptions: the allowance joins the key only in a --cap-stops run
+(below), and --queue-reservations joins no key, so otherwise only the run.json check refuses a resume under another
+allowance or queue setting.
 
 ## Cap stops and reader rows (R2 build)
 

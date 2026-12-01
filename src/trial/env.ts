@@ -38,15 +38,20 @@ export const PROXY_ENV: readonly string[] = ["PATH", "HOME", "LANG", "ANTHROPIC_
 
 export const PROVIDER_KEY_ENV: readonly string[] = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"];
 
-/** Every secret name set on our machines and runner VMs: model providers, cloud, web search and AgentRun. AgentRun's base URL
- *  names a private host, so it counts as one. A Harbor process or a session's env never carries any of them (keylessEnv). */
+/** Every secret name set on our machines and runner VMs: model providers, cloud, web search, AgentRun and the eval archive.
+ *  AgentRun's base URL and the archive's endpoint, bucket and region name private storage, so they count as keys too. A
+ *  Harbor process or a session's env never carries any of them (keylessEnv), and no task may declare one (fixtureEnvProblem). */
 export const KNOWN_KEY_ENV: readonly string[] = [
   "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "TYPESAFE_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "XAI_API_KEY", "DEEPSEEK_API_KEY",
   "UBICLOUD_API_KEY", "EXA_API_KEY", "AGENTRUN_API_KEY", "AGENTRUN_BASE_URL",
+  "EVAL_ARCHIVE_S3_ENDPOINT", "EVAL_ARCHIVE_S3_BUCKET", "EVAL_ARCHIVE_S3_REGION", "EVAL_ARCHIVE_S3_ACCESS_KEY_ID", "EVAL_ARCHIVE_S3_SECRET_ACCESS_KEY", "EVAL_ARCHIVE_AGE_IDENTITY",
 ];
 
-/** A name shaped like a secret, whoever issued it: anything ending in KEY, TOKEN, SECRET or PASSWORD, and any AGENTRUN_ setting. */
-const KEY_SHAPE = /(KEY|TOKEN|SECRET|PASSWORD)$|^AGENTRUN_/i;
+/** A name shaped like a secret, whoever issued it: anything ending in KEY, KEY_ID, TOKEN, SECRET, PASSWORD or IDENTITY, and any AGENTRUN_ or EVAL_ARCHIVE_ setting. */
+export const KEY_SHAPE = /(KEY|KEY_ID|TOKEN|SECRET|PASSWORD|IDENTITY)$|^(AGENTRUN|EVAL_ARCHIVE)_/i;
+
+/** Harbor-side management credentials for our own proxies, which the shell harbor launchers keep even though they look like keys (the judge hooks read it in the Harbor process). */
+export const HARBOR_KEEP_ENV: readonly string[] = ["HM_JUDGE_MGMT_TOKEN"];
 
 /** Whether a Harbor process or a session must not carry this name: a known key, or one shaped like a secret. */
 export const isKeyEnv = (name: string): boolean => KNOWN_KEY_ENV.includes(name) || KEY_SHAPE.test(name);
@@ -84,7 +89,7 @@ const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 export function fixtureEnvProblem(name: string): string | null {
   if (!ENV_NAME.test(name)) return "is not a variable name";
   if (TRIAL_BASE_ENV.includes(name) || name === FIXTURES_VAR) return "is set by the trial itself";
-  if (CREDENTIAL.test(name) || HOST_SETTING.test(name)) return "looks like a credential or a host setting; those stay with the harness and the metering proxy";
+  if (CREDENTIAL.test(name) || HOST_SETTING.test(name) || isKeyEnv(name)) return "looks like a credential or a host setting; those stay with the harness and the metering proxy";
   return null;
 }
 

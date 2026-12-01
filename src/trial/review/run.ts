@@ -208,6 +208,8 @@ export interface ReviewRunInput {
   readers?: { map: ReaderMap; sha256: string };
   /** Record code sessions' cap stops as turn_cap and allowance_stop, scored against their own arm; unset, today's records. */
   capStops?: boolean;
+  /** Code units only: record coverage gaps in arm.json and log GAPS without pushing E_COVERAGE_GAP to stops, so callers like compare keep completed sessions instead of discarding the grid. */
+  allowCoverageGaps?: boolean;
   /** The most idle time, in seconds, a session may wait on its background work; BACKGROUND_WAIT_MS / 1000 when unset. Always passed to the driver. */
   backgroundWaitS?: number;
   /** The review-models order (GEVA-590 prereg, section 3): units in an order seeded by seed, each unit's cells in one group shuffled by the same stream, so a round holds one unit's cells. Unset, a group is one model on one unit. */
@@ -388,6 +390,13 @@ export function sealedSinkProblem(suite: Pick<ReviewRunInput["suite"], "id" | "s
   if (!(suite.sealed || suite.sealedCatalogs) || !("sink" in sink) || !sink.sink || !insideRepo(sink.sink)) return null;
   return "suite " + suite.id + (suite.sealed ? " is sealed" : " reads catalogs under the sealed root") + ", and the receipts sink " + sink.sink + " (GSTACK_EVALS_RECEIPTS) is inside the repo; copy sealed receipts outside it";
 }
+
+/**
+ * Where a run records each cap stop the moment it happens: one line per cap-stopped session, or a null cell when the next
+ * round would not fit. A caller that stops the run (compare, at a try's deadline) reads it, since the exit code it then
+ * sees is its own deadline's and cap-stopped sessions are never journaled.
+ */
+export const capStopFile = (out: string) => join(out, "cap-stops.ndjson");
 
 /** The journal of finished review sessions in an out directory, by cell. */
 export function readReviewJournal(out: string): Map<string, ReviewEntry> {
@@ -713,6 +722,7 @@ export async function runReviewUnits(o: ReviewRunInput, rig: HostRig, log: (line
     progress = recordSession(progress, cellName(cell), pvSession ? PV_PROGRESS[pvSession.end_state ?? "missing"] : ceoOutcome ? CEO_PROGRESS[ceoOutcome.end_state] : plan ? PROGRESS[planScore(entry)] : kind === "timeout" ? "timeout" : parse.kind === "findings" ? "pass" : parse.kind === "incomplete" ? "missing" : "fail", wall / 1000 / ran, o.parallel);
     writeProgress(o.out, progress);
     if (kind !== "cap_stop") appendFileSync(journal, JSON.stringify(entry) + "\n");
+    else appendFileSync(capStopFile(o.out), JSON.stringify({ cell, at: new Date().toISOString() }) + "\n");
     return entry;
   };
 
@@ -726,6 +736,7 @@ export async function runReviewUnits(o: ReviewRunInput, rig: HostRig, log: (line
     const worst = fresh.reduce((s, p) => s + allowanceOf(p.cell.arm, p.cell.model), 0) * (pv ? 2 : 1);
     if (o.cap !== null && spent + worst > o.cap) {
       stops.push({ code: "CAP_STOP", message: "the next round's worst case (" + fresh.length + " sessions at their allowance) does not fit under the cap" });
+      appendFileSync(capStopFile(o.out), JSON.stringify({ cell: null, at: new Date().toISOString() }) + "\n");
       capCells.push(...unstarted(i));
       break;
     }
@@ -860,7 +871,10 @@ export async function runReviewUnits(o: ReviewRunInput, rig: HostRig, log: (line
     armDirs.push(dir);
     if (pvMissing.length) ceoLogs.push("MISSING " + id + ": " + pvMissing.length + " session" + (pvMissing.length === 1 ? "" : "s") + " missing or contaminated, each counted against coverage (not an arm stop): " + pvMissing.join("; "));
     if (ceoGaps.length) ceoLogs.push("GAPS " + id + ": " + ceoGaps.length + " gap" + (ceoGaps.length === 1 ? "" : "s") + ", each dropped from the contrasts that hold this arm (not an arm stop): " + ceoGaps.join("; "));
-    if (gaps.length) armStops.push({ code: "E_COVERAGE_GAP", message: "arm " + id + " stopped with " + gaps.length + " coverage gap" + (gaps.length === 1 ? "" : "s") + ", so it gets no verdict: " + gaps.join("; ") });
+    if (gaps.length) {
+      if (o.allowCoverageGaps && !plan) ceoLogs.push("GAPS " + id + ": " + gaps.length + " coverage gap" + (gaps.length === 1 ? "" : "s") + ", recorded in arm.json without stopping the run: " + gaps.join("; "));
+      else armStops.push({ code: "E_COVERAGE_GAP", message: "arm " + id + " stopped with " + gaps.length + " coverage gap" + (gaps.length === 1 ? "" : "s") + ", so it gets no verdict: " + gaps.join("; ") });
+    }
   }
   for (const s of armStops) {
     stops.push(s);

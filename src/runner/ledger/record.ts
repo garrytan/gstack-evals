@@ -64,6 +64,8 @@ export interface LeaseFile extends Slot {
   machine_id: string;
   /** Absent on a lease no driver holds, such as one opened by hand or written before holders. */
   holder?: Holder;
+  /** A fallback lease opened while this other lease of the run stays open: a cancelled batch's, whose reservation stays committed until its spend is known. */
+  beside?: string;
   reserved_micros: number;
   expires_at: string;
   created_at: string;
@@ -192,7 +194,7 @@ function createExclusive(path: string, text: string): boolean {
 }
 
 /** fsyncs a directory so a new entry in it survives a crash. File systems that cannot fsync a directory (some FUSE mounts) are skipped. */
-function syncDir(dir: string): void {
+export function syncDir(dir: string): void {
   const fd = openSync(dir, "r");
   try {
     fsyncSync(fd);
@@ -224,7 +226,7 @@ export function isRecordFile(f: unknown): f is RecordFile {
     const member = r.program === undefined ? r.skills === undefined && r.schema === 1 : r.schema === 2 && r.action === "init" && ITEM_NAME.test(r.program) && isSkillList(r.skills);
     return isMicros(r.cap_micros) && Array.isArray(r.quotes) && r.quotes.length > 0 && (r.action === "init" ? r.admission === "required" || r.admission === "warn" : r.admission === undefined) && member;
   }
-  if (r.kind === "lease") return isMicros(r.reserved_micros) && typeof r.lease_id === "string" && typeof r.run_id === "string" && isTime(r.expires_at) && (r.holder === undefined || isHolder(r.holder));
+  if (r.kind === "lease") return isMicros(r.reserved_micros) && typeof r.lease_id === "string" && typeof r.run_id === "string" && isTime(r.expires_at) && (r.holder === undefined || isHolder(r.holder)) && (r.beside === undefined || (typeof r.beside === "string" && r.beside.length > 0));
   if (r.kind === "stop") return typeof r.lease_id === "string" && typeof r.run_id === "string" && typeof r.scope === "string" && r.scope.length > 0 && isTime(r.at);
   return r.kind === "close" && isMicros(r.spent_micros) && isMicros(r.unknown_micros) && isMicros(r.unknown_calls) && typeof r.lease_id === "string" && (r.cap_stop === undefined || (typeof r.cap_stop === "string" && r.cap_stop.length > 0));
 }

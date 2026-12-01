@@ -131,6 +131,21 @@ export interface ReservationLedger {
 /** Failures charged to the arm. */
 export type ArmFailure = "malformed_output" | "malformed_tool_call" | "refusal" | "context_overflow" | "empty_response" | "harness_crash";
 
+/**
+ * How a provider said one no-tools request ended, read from its response and normalized (src/adapters/judge.ts). It is
+ * a diagnostic beside the termination and never changes it. signal holds only an allowlisted provider value ("unlisted"
+ * for any other value, null when the response carries none); no response text is kept. refusal_part says the response
+ * held a structured refusal part. class is unavailable whenever the stop cannot be read, never inferred.
+ */
+export interface ProviderStop {
+  class: "natural" | "truncated" | "refusal" | "filtered" | "other" | "unavailable";
+  signal: string | null;
+  refusal_part: boolean;
+}
+
+/** Whether a judge's final message was exactly one VERDICT line, had other text, or was empty (src/grade/adjudicate.ts); never changes the judgment. */
+export type JudgeParse = "verdict" | "malformed" | "empty";
+
 export type Termination =
   /** The agent finished; pass or fail is in grade. */
   | { kind: "completed" }
@@ -252,6 +267,8 @@ export interface TrialRecord {
   check: boolean | null;
   /** The blinded judge's answer for a task with a judge rubric; null for a task without one or when no judge ran. */
   judge: "done" | "not_done" | "unknown" | null;
+  /** How the provider said a judge or persona request ended; set by the judge adapter (src/adapters/judge.ts) on its own session records. */
+  provider_stop?: ProviderStop;
   /** Whether the run opened the arm's skill (the adapter's calls[] signal); null for an arm with no skill, such as none. */
   opened: boolean | null;
   /** Skill files the run read, relative to the skill directory. */

@@ -10,6 +10,7 @@ import type { HostRig } from "../../../src/skill-eval/cli/run-host.ts";
 import { dirTreeSha256 } from "../../../src/trial/cache.ts";
 import { removeTree } from "../../../src/trial/cleanup.ts";
 import type { AgentOutcome } from "../../../src/trial/trial.ts";
+import { reviewUnitsExit } from "../../../src/trial/review/cli.ts";
 import { ARM_ID, armId, modelTag, readReviewJournal, runReviewUnits, type PreparedUnit, type ReviewRunInput } from "../../../src/trial/review/run.ts";
 import { TOLD_SHA256, TOLD_TEMPLATE } from "../../../src/trial/review/told.ts";
 import { buildUnitRepo, unitTaskId } from "../../../src/trial/review/unit.ts";
@@ -227,5 +228,50 @@ describe("GEVA-109: per-arm told prefix and system prompt in the run loop (keyle
     expect(JSON.stringify(arm("gstack-opus").told)).toBe(JSON.stringify({ arm: "gstack", prefix: "/review", template_sha256: TOLD_SHA256 }));
     expect(arm("r2-opus").told).toEqual({ arm: "gstack", prefix: R2, prefix_sha256: createHash("sha256").update(R2).digest("hex"), template_sha256: TOLD_SHA256 });
     expect([arm("gstack-opus").arm_provenance.system_prompt, arm("r2-opus").arm_provenance.system_prompt]).toEqual(["sdk-default", "claude-code-preset"]);
+  }, 120_000);
+
+  test("allowCoverageGaps records coverage_gaps in arm.json without pushing E_COVERAGE_GAP to stops, while default still stops (GST-4361)", async () => {
+    const h = harness(() => [{ type: "text", text: "ok" }]);
+    roots.push(h.dir);
+    const s = sourceRepo();
+    const unit = { id: "garrytan/gstack#7@" + s.head.slice(0, 12), repo: "garrytan/gstack", pr: 7, head: s.head, base: s.base };
+    const repoDir = join(mkdtempSync(join(tmpdir(), "gse-gapunit-")), "repo");
+    roots.push(repoDir);
+    const repo = buildUnitRepo({ unit, source: s.root, dest: repoDir });
+    const prepared: PreparedUnit = { unit, task: unitTaskId(unit), base_branch: repo.base_branch, merge_base: repo.merge_base, tree: repoDir, tree_sha256: dirTreeSha256(repoDir), instructions: repo.instructions };
+    const rig: HostRig = {
+      baseUrl: h.baseUrl, network: null, imageDigest: null,
+      bind: async (request) => h.proxy.bind(request),
+      finalize: (m) => h.proxy.finalize(m),
+      arms: { none: { tree_sha256: "none-tree", skill: null, gstack: null, plugins: [] } },
+      sandbox: () => localSandbox(() => {}),
+      judgeSandbox: () => localSandbox(() => {}),
+      egress: () => ({ open: false, detail: "test rig" }),
+      close: async () => ({ committed: 0, unknown: 0, lease_id: null }),
+      recovery: null,
+      driver: () => ({
+        async run(): Promise<AgentOutcome> {
+          return { turns: [], termination: { kind: "timeout" }, opened: false, files_read: [], asked: [], usage: null, cost_micros: null, agent_turns: 0, loaded_bytes: null };
+        },
+      }),
+    };
+    try {
+      const baseInput = (out: string): ReviewRunInput => ({ host: "claude", suite: { id: "review-test", sha256: null }, units: [prepared], arms: [{ name: "none", told: "none" }], models: [OPUS], passes: 1, parallel: 1, timeoutS: 120, cap: 50_000_000, runId: "review-gap", out, date: "2026-11-30", policy, keyBase: { image_digest: null, recipe: "test", host_version: null, adapter_sha256: "test", isolation: "process" }, journal: null, env: {} });
+      const strictOut = durable();
+      const strict = await runReviewUnits(baseInput(strictOut), rig);
+      expect(strict.stops.map((x) => x.code)).toEqual(["E_COVERAGE_GAP"]);
+      expect(reviewUnitsExit(strict, true)).toBe(2);
+      const allowedOut = durable();
+      const logs: string[] = [];
+      const allowed = await runReviewUnits({ ...baseInput(allowedOut), allowCoverageGaps: true }, rig, (line) => logs.push(line));
+      expect(allowed.stops).toEqual([]);
+      expect(reviewUnitsExit(allowed, true)).toBe(0);
+      expect(logs.some((l) => l.startsWith("GAPS none-opus:"))).toBe(true);
+      const armJson = JSON.parse(readFileSync(join(allowedOut, "arms", "none-opus", "arm.json"), "utf8"));
+      expect(armJson.status).toBe("stopped");
+      expect(armJson.coverage_gaps).toHaveLength(1);
+    } finally {
+      h.proxy.stop();
+    }
   }, 120_000);
 });

@@ -135,7 +135,7 @@ async function serve(args: Record<string, string>) {
     queue = next.then(() => undefined, () => undefined);
     return next;
   };
-  Bun.serve({
+  const server = Bun.serve({
     hostname: "127.0.0.1",
     port,
     async fetch(req) {
@@ -155,7 +155,7 @@ async function serve(args: Record<string, string>) {
       return new Response("not found", { status: 404 });
     },
   });
-  console.log(`ledger: serving ${args.item} on 127.0.0.1:${port}`);
+  console.log(`ledger: serving ${args.item} on 127.0.0.1:${server.port}`);
 }
 
 function parseArgs(argv: string[]) {

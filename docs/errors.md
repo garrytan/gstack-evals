@@ -537,6 +537,7 @@ Each entry gives the meaning, the fix, and these facts:
 | [E_WEEKLY_PIN](#e_weekly_pin) | 2 | U20 |
 | [E_WEEKLY_LAUNCH](#e_weekly_launch) | 2 | U20 |
 | [E_WEEKLY_BUILD](#e_weekly_build) | 2 | U20 |
+| [E_WEEKLY_PREPARE](#e_weekly_prepare) | 2 | U20 |
 | [E_B2_INPUT](#e_b2_input) | 2 | U20 |
 | [E_B2_ARMS](#e_b2_arms) | 2 | U20 |
 | [E_B2_PREPARE](#e_b2_prepare) | 2 | U20 |
@@ -547,6 +548,58 @@ Each entry gives the meaning, the fix, and these facts:
 | [E_B2_LOOK](#e_b2_look) | 2 | U20 |
 | [E_B2_SESSIONS](#e_b2_sessions) | 2 | U20 |
 | [E_B2_SCORER](#e_b2_scorer) | 2 | U20 |
+| [E_SPEND_JOURNAL](#e_spend_journal) | 2 | U4 |
+| [E_SPEND_PENDING](#e_spend_pending) | 2 | U4 |
+| [E_SPEND_LATE](#e_spend_late) | 2 | U4 |
+| [E_LOOP_CONFIG](#e_loop_config) | 2 | U20 |
+| [E_LOOP_NO_NONE_ARM](#e_loop_no_none_arm) | 2 | U20 |
+| [E_LOOP_NO_EXPOSURE](#e_loop_no_exposure) | 2 | U20 |
+| [E_LOOP_SLICE_OVERLAP](#e_loop_slice_overlap) | 2 | U20 |
+| [E_LOOP_MDD](#e_loop_mdd) | 2 | U20 |
+| [E_LOOP_TRY_CAP](#e_loop_try_cap) | 2 | U20 |
+| [E_LOOP_CLOSED](#e_loop_closed) | 2 | U20 |
+| [E_LOOP_GRADUATE](#e_loop_graduate) | 2 | U20 |
+| [E_LOOP_GRADUATE_MDD](#e_loop_graduate_mdd) | 2 | U20 |
+| [E_TRY_ZERO](#e_try_zero) | 2 | U20 |
+| [E_TRY_PLAN](#e_try_plan) | 2 | U20 |
+| [E_TRY_LIMIT](#e_try_limit) | 2 | U20 |
+| [E_TRY_SMOKE](#e_try_smoke) | 2 | U20 |
+| [E_TRY_INCOMPLETE](#e_try_incomplete) | 2 | U20 |
+| [E_TRY_PIN](#e_try_pin) | 2 | U20 |
+| [E_LEDGER_PORT_BUSY](#e_ledger_port_busy) | 2 | U20 |
+| [E_LOOP_CAPPED](#e_loop_capped) | 2 | U20 |
+| [E_BLIND_LABELS](#e_blind_labels) | 2 | U20 |
+| [E_LOG_CHAIN](#e_log_chain) | 2 | U20 |
+| [E_LOOP_LOCKED](#e_loop_locked) | 2 | U20 |
+| [E_ARCHIVE_PUT](#e_archive_put) | 2 | U20 |
+| [E_ARCHIVE_RECIPIENTS](#e_archive_recipients) | 2 | U20 |
+| [E_ARCHIVE_IDENTITY](#e_archive_identity) | 2 | U20 |
+| [E_ARCHIVE_UPLOAD](#e_archive_upload) | 2 | U20 |
+| [E_ARCHIVE_FETCH](#e_archive_fetch) | 2 | U20 |
+| [E_ARCHIVE_TAMPER](#e_archive_tamper) | 2 | U20 |
+| [E_ARCHIVE_CUSTODY](#e_archive_custody) | 2 | U20 |
+| [E_PANEL_ROUTE_FALLBACK](#e_panel_route_fallback) | 2 | U20 |
+| [E_PANEL_ITEMS](#e_panel_items) | 2 | U20 |
+| [E_SMOKE_TARGET](#e_smoke_target) | 2 | U20 |
+| [E_SMOKE_ARM_START](#e_smoke_arm_start) | 2 | U20 |
+| [E_SMOKE_EXPOSURE](#e_smoke_exposure) | 2 | U20 |
+| [E_SMOKE_GRADER](#e_smoke_grader) | 2 | U20 |
+| [E_REVIEW_UNITS_GRADER_INPUT](#e_review_units_grader_input) | 2 | U20 |
+| [E_SMOKE_JUDGE](#e_smoke_judge) | 2 | U20 |
+| [E_SMOKE_CAP](#e_smoke_cap) | 2 | U20 |
+| [E_SMOKE_FAILED](#e_smoke_failed) | 2 | U20 |
+| [E_PANEL_INCOMPLETE](#e_panel_incomplete) | 2 | U20 |
+| [E_PANEL_KAPPA](#e_panel_kappa) | 3 | U20 |
+| [E_PANEL_CACHE](#e_panel_cache) | warning | U20 |
+| [E_PANEL_ANCHOR_FLAG](#e_panel_anchor_flag) | warning | U20 |
+| [E_PRICE_LITERAL](#e_price_literal) | 2 | U20 |
+| [E_PRICE_ALLOW](#e_price_allow) | 2 | U20 |
+| [E_BATCH_REQUEST](#e_batch_request) | 2 | U20 |
+| [E_BATCH_LEASE](#e_batch_lease) | 2 | U20 |
+| [E_BATCH_RESERVE](#e_batch_reserve) | 2 | U20 |
+| [E_BATCH_HTTP](#e_batch_http) | 2 | U20 |
+| [E_BATCH_RESULT](#e_batch_result) | 2 | U20 |
+| [E_BATCH_FALLBACK](#e_batch_fallback) | 2 | U20 |
 | [E_CELL_CHECK](#e_cell_check) | 2 | U20 |
 | [E_RM_PROXY_PREFLIGHT](#e_rm_proxy_preflight) | 2 | U20 |
 | [E_RMS_INPUT](#e_rms_input) | 2 | U20 |
@@ -1502,7 +1555,7 @@ Exit 2. Side effects: Partial: completed cells and their spend are kept; nothing
 
 ### E_COVERAGE_GAP
 
-A review-units arm stopped with a coverage gap, so it gets no verdict, and the run exits 2 once every arm is written. A gap is a session that ended on an infra failure (E_INFRA_FAILURE), its background wait's deadline (E_BACKGROUND_DEADLINE), a provider failure, a refusal or a cap stop; a plan session that timed out, crashed or completed before any model output; or a code unit's malformed or incomplete pass. The arm's arm.json has status stopped and lists each gap under coverage_gaps; an arm with no gap completes as usual.
+A review-units arm stopped with a coverage gap, so it gets no verdict, and the run exits 2 once every arm is written. A gap is a session that ended on an infra failure (E_INFRA_FAILURE), its background wait's deadline (E_BACKGROUND_DEADLINE), a provider failure, a refusal or a cap stop; a plan session that timed out, crashed or completed before any model output; or a code unit's malformed or incomplete pass. The arm's arm.json has status stopped and lists each gap under coverage_gaps; an arm with no gap completes as usual. Under --allow-coverage-gaps (code units only, and always on in compare try) the gaps stay in arm.json and the log's GAPS line without this stop, and compare's smoke refuses a gapped session itself (E_TRY_SMOKE).
 
 Fix: Read the arm's coverage_gaps in arm.json and each named session's host/cli-stderr.log, fix the cause, and start a new run for that arm's verdict. Never rerun a gap inside the same run to change a verdict.
 
@@ -4286,7 +4339,7 @@ Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable
 
 ### E_WEEKLY_LAUNCH
 
-A weekly launch was refused before it started (lanes/weekly-stable/plan.ts guard): the item's projection (spend so far, parts still to run at the planning rates, the open-session reserve and the VM and host reserves) would pass its cap, the week's projection plus the weekly thread's own meter would pass the $645 week stop, or the item is marked done.
+A weekly launch was refused before it started (lanes/weekly-stable/plan.ts guard): the item's projection (spend so far, parts still to run at the planning rates, the open-session reserve and the VM and host reserves) would pass its cap, the week's projection plus the weekly thread's own meter would pass the week stop ($645 for Opus alone, $896 with the GPT-6.2 Sol wing), the item is Sol's in a week that runs Opus alone, or the item is marked done.
 
 Fix: Take the guard's lines to the gstack-evals Captain before launching. A cap raise needs a dated change and a new approval row; nothing launches until the guard passes.
 
@@ -4297,6 +4350,14 @@ Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable
 A weekly arm build or its contamination search failed for a reason other than gstack's own ./setup (lanes/weekly-stable/build.sh or arms.ts): docker, the depth-1 fetch, a tree check or grep failed. A failed ./setup is not this code: the week is INCOMPLETE for that arm.
 
 Fix: Read the arm's build.log in the arms folder, fix the machine or the network, and build again into an empty folder.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: yes. Owner: U20.
+
+### E_WEEKLY_PREPARE
+
+The weekly prepare step for a GPT-6.2 Sol part refused a prepared run (lanes/weekly-stable/prepare-run.ts): it was given another model, a job.json agent names an arm that is not one of the weekly Sol arms (cx-candidate, cx-stable, cx-none), carries a kwarg B2's Codex agent does not take or a told skill, or a gstack arm's manifest pins no gstack sha.
+
+Fix: Run weekly arms manifest and arms check for Sol on this week's build, then prepare the Sol part again. Never edit a manifest or job.json by hand.
 
 Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: yes. Owner: U20.
 
@@ -4377,6 +4438,398 @@ Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable
 B2's scorer seam is not built yet (lanes/test-first/scorer.ts): the Codex rollout reader comes with the B2 scorer branch.
 
 Fix: Merge the B2 scorer branch into the run lane, then build the table again.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_SPEND_JOURNAL
+
+src/runner/spend.ts could not read a lease's metered journal: a batch journal line or an L1 ledger row is not JSON, a download line has no metered spend and usage, a batch is downloaded twice, or the L1 ledger has no approval row; or a batch journal sits on a network or FUSE mount, where its lock does not hold. Settle never takes figures from its caller, so it closes nothing.
+
+Fix: Keep a batch journal on a local disk. Repair the journal from the provider's batch result file or the proxy's session rows, then settle again. If the journal is lost, the lease stays committed at its full reservation; after it expires the owner reconciles it from the provider's usage export (gstack-evals ledger reconcile).
+
+Exit 2. Side effects: None to the record: the lease stays open and counts at its full reservation. Retry safe: yes. Resumable: yes. Owner: U4.
+
+### E_SPEND_PENDING
+
+A batch lease's journal shows a batch still running, no batch submitted, or a batch that ended with no result file, so its spend is not known yet. The lease stays open and its whole reservation stays committed on the line item.
+
+Fix: Wait for the batch to finish and settle again. A batch that ended with no result file, or results that arrive after the lease's 30-hour life, close through reconcileLate with the owner's words, at the downloaded spend or at the full reservation when no result came; never at zero.
+
+Exit 2. Side effects: None: nothing closed; the reservation still counts. Retry safe: yes. Resumable: yes. Owner: U4.
+
+### E_SPEND_LATE
+
+A batch or L1 lease passed its 30-hour life before it was settled. After expiry its spend closes only through reconcileLate, with the owner's words, so a late settle cannot run beside a replacement.
+
+Fix: Run reconcileLate on the lease with the owner's words; it reads the same journal and charges unknown spend at its reservation.
+
+Exit 2. Side effects: None: the lease stays open at its full reservation. Retry safe: yes. Resumable: yes. Owner: U4.
+
+### E_LOOP_CONFIG
+
+gstack-evals compare refused a loop config: a field is missing or malformed (loop id, skill and base sha, models, runner, slices, grader, trials, allowance, ledger item, approval or decision), or loop.json changed after the loop opened.
+
+Fix: Fix loop.json as the message says and open the loop again. A loop's config is frozen at open; a changed loop is a new loop with a new id.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_LOOP_NO_NONE_ARM
+
+The loop config has no none arm. Every head-to-head scores a no-gstack arm on the same model, tasks and harness (R44).
+
+Fix: Add none to arms and open the loop again.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_LOOP_NO_EXPOSURE
+
+The loop config has no usable exposure detector, so a try could not say whether the model opened the skill and ran its procedure (procedure gate, 2026-11-01).
+
+Fix: Name a detector and a min_rate in (0, 1]: for a review-units loop, opened or transcript-regex with a procedure_pattern (and an open_pattern for transcript-regex); for an l1 loop, harness.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_LOOP_SLICE_OVERLAP
+
+A task digest is in both the dev slice and the held-out slice, so the held-out confirmation would reuse tasks the loop tuned on.
+
+Fix: Take the shared tasks out of one slice and open the loop again.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_LOOP_MDD
+
+One try on the dev slice cannot detect the effect that would change the decision: the per-try smallest detectable difference at the loop's conservative SD (one-sided 2.5%, 80% power) is larger than decision.min_effect. A loop like this can only chase noise.
+
+Fix: Add dev tasks or trials within the $100 try cap, or ask whether a smaller effect really would not change the decision. Never shrink the SD to pass.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_LOOP_TRY_CAP
+
+A try would pass the quick-look limits: a per-try cap above $100, a try longer than one day, a measured session above the allowance, or a worst case above the try cap (the full uncached try under default combined seeding, or a non-A/A try or any try-0 baseline-seeding step under baseline_seeding: "per-arm").
+
+Fix: Trim tasks, trials or models, lower the allowance, or use baseline_seeding: "per-arm" when steady-state tries and each try-0 baseline step fit $100 and a day.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_LOOP_CLOSED
+
+The loop has a close row, so it takes no more tries or closes.
+
+Fix: Open a new loop with a new id for new work on the skill.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_LOOP_GRADUATE
+
+compare graduate refused: the try has no result, did not end keep, or no try has two paired tasks to pool an SD from.
+
+Fix: Graduate a try whose result row ended keep.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_LOOP_GRADUATE_MDD
+
+At the conservative pooled SD (the upper end of its interval across every try, try 0 included), the held-out slice is too small: the counted run needs more tasks than it holds, or its smallest detectable difference is above the frozen decision effect.
+
+Fix: Add held-out tasks (sealed, with digests) before graduating. The best try's delta never sizes the run.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_TRY_ZERO
+
+The loop has no try 0 result yet. Try 0 runs the current best against itself (A/A) to measure the noise floor, and no other try runs before it has a result.
+
+Fix: Run compare try with --skill set to the loop's base sha.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_TRY_PLAN
+
+The try's plan was refused before anything was recorded: it is not three parts, its stop rule is free text instead of a number (keep if ci_low > 0, keep if delta > noise, or keep if delta > &lt;x>), its threshold is below try 0's measured noise, or the candidate is the current best.
+
+Fix: Write the plan as "&lt;question>|&lt;decision>|keep if ci_low > 0" (or one of the other numeric rules) for a sha that differs from the current best.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_TRY_LIMIT
+
+The loop has had its 20 tries (R132). A 21st try needs an override row with the owner's words.
+
+Fix: Take the loop's evidence to the Captain. If the owner wants another try, pass --override with their exact words, --by and --source.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_TRY_SMOKE
+
+The try's real-model smoke (one unit per arm and model, on its own lease inside the try cap) had a session that did not run cleanly (a failure, a proxy refusal, or a coverage gap such as malformed or incomplete review output), so the try's grid spent nothing. The try's incomplete row holds the smoke's settled spend.
+
+Fix: Read the smoke's run dir under the try's dir, fix the arm or harness, and run a new try. A try is never rerun into the same output.
+
+Exit 2. Side effects: Partial: the smoke's sessions ran and their spend is settled and recorded in the incomplete row. Retry safe: no. Resumable: no. Owner: U20.
+
+### E_TRY_INCOMPLETE
+
+A try stopped before its result: a runner failed, a lease did not settle, grading failed, or the comparison could not run (no task scored in both best and candidate; the try's outputs are archived and its complete arms cached first). Its incomplete row records the stage, the leases and the spend settled so far; a lease that did not settle stays committed at its reservation.
+
+Fix: Read the message and the try's dir. Settle any open lease named in the row (gstack-evals ledger settle, or reconcile after it expires), fix the cause, and run a new try; the stopped try is never resumed into the same output. A retry is a new try and counts against the 20.
+
+Exit 2. Side effects: Partial: completed cells and their spend are kept; nothing is sent twice. Retry safe: no. Resumable: no. Owner: U20.
+
+### E_TRY_PIN
+
+The checkout compare would run the arms from is not the loop's evals_sha, or has tracked changes on top of it, or a command grader's script (argv[1] after a runtime such as bun, node or python3, otherwise argv[0]) does not hash to its pinned sha256, so a fresh candidate would be compared against cached arms run or graded on different code.
+
+Fix: Check out the loop's evals_sha with no tracked changes, and restore the grader file its sha256 names, then run the try again; or open a new loop pinned to the code you want to run.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_LEDGER_PORT_BUSY
+
+An L1 launch was refused because its ledger port (127.0.0.1:9911, or LEDGER_PORT) already accepts connections, could not be probed, or is not a TCP port, or because launch.sh's own ledger service did not bind it (launch.sh exits 8 before any VM starts; the port can be taken between the probe and the bind). A taken port would leave the VM's tunnel metering against whatever holds it, such as a stale ledger service left by a killed launch.sh. Before a try this records nothing.
+
+Fix: Find and stop the process on the port (a leftover ledger.ts serve), or set LEDGER_PORT to a free, valid port, then run the try or smoke again.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_LOOP_CAPPED
+
+compare try refused a new try because the loop's attempt log holds a try that stopped at a cap (an incomplete row with code CAP_STOP) and no override row since. A cap stop is an incomplete run, never retried to change a verdict.
+
+Fix: Take the capped try to the Captain. If the owner wants another try, pass --override with their exact words, --by and --source; otherwise open a new loop on a new line item.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_BLIND_LABELS
+
+mintLabel gave up: every label it drew was already taken, so the label space is full, or the random source gave no usable byte. It stops after a fixed number of draws instead of spinning.
+
+Fix: Use a longer label (length) or fewer items per blind set, and pass a real random source.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_LOG_CHAIN
+
+A loop's attempt log failed its hash chain: a row was edited, dropped or reordered after it was written, a row has no matching copy in the loop's archive, or the file ends in a cut row. compare reads nothing past it.
+
+Fix: Restore attempts.jsonl from the archive copies (each row is stored under its sha256). Never edit a row; a correction is a new row that names the row it supersedes.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_LOOP_LOCKED
+
+Another gstack-evals compare command holds the loop's lock file (&lt;loop>/lock), so this one wrote nothing. Every command that writes a loop's attempt log (open, try, graduate, close) holds the lock from reading the loop's state to its last row, a paid try included, so two commands never append rows with the same seq or pick the same try number.
+
+Fix: Wait for the other command to finish, then rerun. The message names the holder's pid, host and start time; when it says that process is no longer running, check that no compare runs on the loop and remove the lock file.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_ARCHIVE_PUT
+
+A try's raw outputs could not all be archived: a file the runner named is missing, or an archive object already holds other bytes under its digest. The try ends incomplete rather than with outputs it cannot re-score.
+
+Fix: Run the archive's verify on the try's manifest, restore or re-put what it names (content addressing makes a re-put safe), and run a new try if outputs are gone.
+
+Exit 2. Side effects: Partial: completed cells and their spend are kept; nothing is sent twice. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_ARCHIVE_RECIPIENTS
+
+The archive's recipients file (archive/recipients.txt or --recipients) is malformed: a line is not "sealed &lt;age1...>" or "open &lt;age1...>", a recipient does not parse, a recipient is in both sets, a line holds a private age identity, or put found no recipient for the set the run needs.
+
+Fix: Fix archive/recipients.txt (format in archive/README.md): public age1 recipients only, one set per line prefix, no recipient in both sets.
+
+Exit 2. Side effects: None: refused before anything was uploaded or decrypted. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_ARCHIVE_IDENTITY
+
+archive put found EVAL_ARCHIVE_AGE_IDENTITY set on a run host, or archive get or verify found it unset, not parseable, or holding no identity that opens the manifest's recipient set. Identity values are never printed.
+
+Fix: put: unset EVAL_ARCHIVE_AGE_IDENTITY, run hosts never hold it. get and verify: set it, on a host the Captain approved, to an identity of the manifest's recipient set.
+
+Exit 2. Side effects: None: refused before anything was uploaded, and a get removes the directory it created. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_ARCHIVE_UPLOAD
+
+archive put could not upload an object or the run manifest, or a file changed while it was being archived. No manifest was written, so the run never looks archived when it is not.
+
+Fix: The run's archive close failed and no manifest was written. Fix the bucket or credentials and put the directory again; content-addressed objects already sent are simply sent again.
+
+Exit 2. Side effects: Partial: objects already sent stay in the bucket under their content digests. No manifest names them and nothing is deleted. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_ARCHIVE_FETCH
+
+archive get or verify could not read an object or the run manifest from the bucket (access denied, missing or unreachable), or the read was cancelled by a signal.
+
+Fix: Check the credentials can read the bucket and the pointer names a manifest that was put. Nothing was written.
+
+Exit 2. Side effects: None kept: a get removes the directory it created, and verify writes no plaintext. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_ARCHIVE_TAMPER
+
+An archive object or run manifest does not match its digest or its pointer, fails to decrypt, or is larger than the 64 MiB manifest limit get reads.
+
+Fix: An object or manifest does not match its digest. Nothing was kept. Do not re-score from it; report the digest the message names.
+
+Exit 2. Side effects: None kept: a get removes the directory it created, and verify writes no plaintext. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_ARCHIVE_CUSTODY
+
+Sealed archive material was refused or not cleaned up: a sealed get or verify without --custody, a sealed get outside a new directory directly under /dev/shm, a custody log that cannot be appended to, or decrypted plaintext that could not be removed.
+
+Fix: Sealed material needs --custody &lt;CUSTODY.md> that can be appended to, and a get directory directly under /dev/shm that does not exist yet.
+
+Exit 2. Side effects: Usually none. When the message says a directory could not be removed, decrypted plaintext stays under /dev/shm until it is removed by hand and logged as an incident. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_PANEL_ROUTE_FALLBACK
+
+A judge panel provider route failed, so the panel printed the packet set for the Capy-subagent route instead (F20). The check is incomplete, never passed, and that route's spend is off the ledger.
+
+Fix: Run the printed packets through the Capy-subagent route the cross-modal-eval skill describes, record that its spend is off-ledger, and rerun the check once every voter has answered.
+
+Exit 2. Side effects: Partial: the voters that answered were metered and their lease settled on the ledger; the failed route's API replies are kept as replies/&lt;voter>.api-failed.jsonl, and panel score reads the Capy-subagent replies in their place. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_PANEL_ITEMS
+
+gstack-evals panel refused its input: items.json is malformed (labels, scored models, item ids, text or path, an arm on every labelled item, at least one known-answer anchor per label), repeats a label when case and spaces are ignored, uses the reserved label cant_tell, or has an arm id that blinding would leave in the text (an id made only of letters that blind_terms does not list); the judge's labels miss an item or use a label outside the set; the judge is not written &lt;lab>/&lt;model> or shares a lab with a model it scores; or excluding the judge and any --exclude-family labs leaves fewer than three distinct provider families. panel score refuses a run directory with no run.json or no receipt.json, a receipt whose weighting is missing or not family-1.0 or whose voter_weights do not match the seated voters or whose seated voters span fewer than three provider families or include an excluded family, a check whose run.json still says running (its process stopped mid-spend), a run that stopped, one that already holds a verdict, judge labels whose sha256 differs from the receipt's, a reply file that is not JSON lines, Capy-subagent replies for a voter that answered on its API route or whose route did not fail, and API replies in a panel packets run. It does not check receipt.json or the reply files against a digest.
+
+Fix: Fix the file the message names and start a new run directory. panel check and panel packets never write into a directory that holds a run.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_SMOKE_TARGET
+
+gstack-evals smoke could not check a lane or loop: a non-frozen lane has no smoke target in src/smoke/lanes.ts, its target did not load, or a target does not have its units (exactly 3 for a lane, the first 1 to 3 dev tasks for a loop), distinct arms and a judge or a reason it has none.
+
+Fix: Add or fix the lane's target in src/smoke/lanes.ts, or freeze a finished lane in scripts/frozen-lanes.txt. For a loop, fix loop.json so its runner and dev slice load.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_SMOKE_ARM_START
+
+Tier 0 smoke: an arm did not start. Its lane code threw while building its first request or command, or the fake upstream's scripted reply did not come back through the judge adapter.
+
+Fix: Read the line's message, fix the arm's prompt, spec or runner, and run gstack-evals smoke again before any pilot.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_SMOKE_EXPOSURE
+
+Tier 0 smoke: the part under test did not reach a gstack arm (its command, opening, install, pin or contract), the no-gstack arm carries a gstack arm's part, or the lane's exposure reader did not fire on a session that used the part.
+
+Fix: Fix the arm so it carries its part, or the no-gstack arm so it carries none (R44), and run gstack-evals smoke again.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_SMOKE_GRADER
+
+Tier 0 smoke: a lane's grader rejected a well-formed reply or accepted a malformed one, so a paid run would score replies wrongly.
+
+Fix: Fix the grader or the reply format it reads, and run gstack-evals smoke again.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_REVIEW_UNITS_GRADER_INPUT
+
+The review-units command grader (scripts/workbench/review-units-grader.ts) could not score a scoreable session: the suite file is missing or not a suite with units, the session's unit is not in it, the session names no readable cells.ndjson, its journal has no entry for its model, arm, unit and pass, or that entry carries no review parse. It wrote no scores.jsonl, so compare scores nothing rather than score a session as zero.
+
+Fix: Pass --suite the suite file the loop's runner ran (a public suite with units, not a sealed stub) and grade the sessions.jsonl compare wrote for that run, whose files name its review-units journal.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_SMOKE_JUDGE
+
+Tier 0 smoke: a lane's judge path did not return a well-formed label through the judge adapter, or its reader accepted a malformed judge reply.
+
+Fix: Fix the judge's request, route or reply reader, and run gstack-evals smoke again.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_SMOKE_CAP
+
+Tier 1 smoke refused before any spend: the loop's smoke and grid do not fit its try cap, or the loop's line item has less left than one try's worst case, which the smoke is part of. The smoke never spends on an item of its own.
+
+Fix: Trim the loop's arms, models or tasks, or record more on the loop's item with the owner's words, then run the smoke again.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_SMOKE_FAILED
+
+Tier 1 smoke failed: a real-model session for an arm and model did not run cleanly, or its runner failed. The smoke stopped at that host, so nothing after it was admitted or spent.
+
+Fix: Read the smoke's run dir under &lt;loop dir>/smoke/, fix the arm or harness, and run a new smoke. A smoke is never rerun into the same output.
+
+Exit 2. Side effects: Partial: the failed host's sessions ran and their spend is settled on the loop's item; no later host ran. Retry safe: no. Resumable: no. Owner: U20.
+
+### E_PANEL_INCOMPLETE
+
+The R131/R138 panel check is incomplete: more than 15% of the labelled items have no strict family-weighted majority label (can't tell, including ties or missing voters that leave no label above half the seated family weight), or fewer items have a majority label than the floor (100, or 40 for a plan frozen before 2026-11-22). Anchors never count toward the floor. The judge's numbers do not count.
+
+Fix: Read result.json's per-voter failures and per-arm table. Label more items, or fix the failure that left voters without votes, in a new run; never rerun the same items to change the verdict.
+
+Exit 2. Side effects: The run finished and its spend is settled in the ledger. Retry safe: no. Resumable: no. Owner: U20.
+
+### E_PRICE_LITERAL
+
+bun run prices:check found a numeric dollars-per-million-tokens price outside src/runner/pricing/prices.ts, the one price table, in src/, scripts/, a lane that is not frozen or quick/: an object with an input and an output rate under a price name, or a number bound to a per-million-token name.
+
+Fix: Read the rate from src/runner/pricing/prices.ts (chatPrice, priceAt for settlement, maxPriceOverWindow for a reservation). A price change goes in as a dated schedule row there. A file that must keep its own number (a per-session planning rate, a lane mid-run) goes in scripts/prices-allow.txt with a dated reason.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_PRICE_ALLOW
+
+scripts/prices-allow.txt lists a file that no longer holds a price literal the check would flag, so the entry is stale.
+
+Fix: Remove the entry from scripts/prices-allow.txt.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_BATCH_REQUEST
+
+The batch client refused a request before anything was journalled or sent: the price table cannot bound it (priceRequest's refused shapes), it has no output cap or asks to stream, its custom_id is not unique or not 1 to 64 letters, digits, _ or -, the batch holds no request or more than 100,000, the model runs on OpenRouter (no batch API), or the model has no batch rate in force for the whole lease life.
+
+Fix: Fix the request as the message says. A model without a batch row runs live; a scheduled price change without batch rates needs its batch rates added to the schedule entry in src/runner/pricing/prices.ts.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_BATCH_LEASE
+
+The batch client refused a call on a lease: it is not a batch lease metered by this client's journal, it expires before a batch sent now would finish the provider's 24-hour window, a cancel line has stopped its submits (the lease was settled or a live fallback started, which also stops a submit already being recorded before it is sent), the batch is not in the journal or has no provider id yet, or it already has a download or ended line.
+
+Fix: Admit a new batch lease for new work. A batch whose provider id never arrived ended as send_unknown; its lease closes at its whole reservation through reconcileLate after it expires.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_BATCH_RESERVE
+
+A batch's worst case, every request at its full input bound and output cap at the highest batch rate in force at any moment of the lease's life, is more than the lease's reservation has left after its earlier batches.
+
+Fix: Send fewer requests or smaller output caps, or admit a lease sized by batchWorstMicros. Never raise a lease after it is open.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_BATCH_HTTP
+
+A provider batch API call failed: creating, reading, cancelling or downloading a batch. The journal keeps what is known: a create refused with a 4xx ends the batch at $0 (no batch was made); any other failed create ends it as send_unknown, held at the lease's whole reservation; a failed cancel keeps its cancel line, so the lease takes no new batch.
+
+Fix: Read the status in the message, then poll or download again. The API key is never printed; check it by name only. A send_unknown batch closes through reconcileLate at the whole reservation unless the owner reconciles it from the provider's usage export.
+
+Exit 2. Side effects: Partial: journal lines already written stand, and the lease stays held at its reservation until its batches end. Retry safe: yes. Resumable: yes. Owner: U20.
+
+### E_BATCH_RESULT
+
+A batch result or error file could not be read: a line is not JSON, names a request the batch did not send, or names one twice, or the results URL is not on the provider's API host. Nothing was written to the journal.
+
+Fix: Keep the lease held. Fetch the file again; if it stays malformed, the owner reconciles the lease from the provider's usage export after it expires.
+
+Exit 2. Side effects: None to the journal: the lease stays held at its whole reservation. Retry safe: yes. Resumable: yes. Owner: U20.
+
+### E_BATCH_FALLBACK
+
+A live retry of a batch lease's work was refused before any lease: the batch journal has not stopped the lease's submits, a batch is still running with no cancel line, or a batch is still being submitted (it has no provider id yet). A live lease beside a batch that can still start work could pay twice.
+
+Fix: Run the batch client's cancelAll on the lease, then admit the live retry beside it again; it fits only inside what the item's cap leaves after the held batch reservation.
 
 Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
 
@@ -4605,6 +5058,14 @@ Office-hours rewrite eval (section 12): a judge's check could not be read. It ha
 Fix: Admission's one repair, by a dated change to the plan, under stage 1's remaining cap.
 
 Exit 3. Side effects: The check's metered spend stays on its lease. Retry safe: no. Resumable: no. Owner: U20.
+
+### E_PANEL_KAPPA
+
+The judge failed its R131/R138 panel check: Cohen's kappa between the judge and the family-weighted panel majority on the majority items is under 0.6, or undefined because both used one label. The judge's numbers do not count.
+
+Fix: Change the judge or its rubric under a dated plan change and check it again on new items, or score the run another way. A new run after a fix, never a rerun of the same tree to change the verdict.
+
+Exit 3. Side effects: The run finished and its spend is settled in the ledger. Retry safe: no. Resumable: no. Owner: U20.
 
 ## Warnings: attach to any verdict, never change the exit code
 
@@ -4997,5 +5458,21 @@ Warning. Owner: U20.
 Office-hours rewrite eval (sections 5 and 12): a judge left a cell unlabelled after its one resend. In production the cell is null, so the session's R is null unless another part is 0; in the judge check the cell counts against the judge.
 
 Fix: Nothing to retry past the one resend. Read the count beside coverage in the results.
+
+Warning. Owner: U20.
+
+### E_PANEL_CACHE
+
+gstack-evals panel could not read a judge cache entry, so it made that call, or could not write one, so that reply was not cached. The run's replies are already in replies/ and its lease is settled either way.
+
+Fix: Check that the --cache directory exists and is writable; a later run with the same items pays again only for the replies that were not cached.
+
+Warning. Owner: U20.
+
+### E_PANEL_ANCHOR_FLAG
+
+A panel voter got under 80% of the known-answer anchors right. The result and the Judge check block flag it, and its votes still count: dropping a voter is the Captain's decision, never the tool's.
+
+Fix: Send the flag, the voter's anchor score and its failure counts to the Captain, who decides whether a dated plan change drops it.
 
 Warning. Owner: U20.

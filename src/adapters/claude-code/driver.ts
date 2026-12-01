@@ -702,8 +702,8 @@ export function claudeCodeDriver(o: ClaudeCodeOptions): ClaudeCodeDriver {
       const held = holding();
       const session_end: SessionEnd = { cause: overdue ? "deadline" : held.length ? "tasks_pending" : "clean", pending: held, waited_ms: Math.ceil(waited), released_wakeups: wakeup && wakeup.running.length && !running().length ? [wakeup] : [] };
       if (unapprovedAsks(messages, approved, hooked).length && (stop as Termination | null)?.kind !== "cap_stop") stop = { kind: "missing", code: "E_APPROVAL_BYPASS" };
-      const { turns, calls, outputs } = parseClaudeCode(messages);
-      const use = skillUse(calls, o.skill, outputs);
+      const { turns, calls, outputs, expandable } = parseClaudeCode(messages);
+      const use = skillUse(calls, o.skill, outputs, { prompt: task.prompt, commands: expandable ?? [] });
       try {
         writeFileSync(join(o.out, "calls.json"), JSON.stringify({ calls, opened: use.opened, files_read: use.files, missing_question: missingQuestion }, null, 2) + "\n");
       } catch (error) {

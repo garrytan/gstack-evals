@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runBatch, type BatchOptions } from "../../lanes/decision-routing/host/controller.ts";
 import { LocalLedger } from "../../src/runner/ledger/local.ts";
-import { CHAT_PRICES, openRouterRouting, priceRequest, quoteClientValue, reservationMicros, sseUsage, TOOL_USE_SYSTEM_TOKENS, UNKNOWN_CHAIN_CONTEXT_TOKENS, usageCost } from "../../src/runner/pricing/prices.ts";
+import { CHAT_PRICES, openRouterRouting, PriceError, priceRequest, quoteClientValue, refuseRequestShape, reservationMicros, sseUsage, TOOL_USE_SYSTEM_TOKENS, UNKNOWN_CHAIN_CONTEXT_TOKENS, usageCost } from "../../src/runner/pricing/prices.ts";
 import { isTrialNetworkHost, MeteringProxy, problem, ProxyControl, reconcileJournal, routable, scrubbedCause, type BindRequest, type ProxyOptions } from "../../src/runner/proxy/metering-proxy.ts";
 import type { CallOutcome, CellAttempt, LedgerReply, Reservation, ReservationLedger } from "../../src/types.ts";
 
@@ -694,7 +694,7 @@ describe("OpenRouter route", () => {
     expect(routable("openrouter", `${PARTICLE}:online`)).toBe(false);
     expect(routable("openrouter", "claude-opus-5-5")).toBe(false);
     expect(routable("gemini", "gemini-4-argon")).toBe(false);
-    expect(Object.keys(CHAT_PRICES).filter(id => id.startsWith("openrouter:"))).toEqual([`openrouter:${PARTICLE}`, `openrouter:${DEEPSEEK}`, "openrouter:openai/gpt-6.1-sol", "openrouter:google/gemini-4-argon", "openrouter:google/gemini-4-carbon", "openrouter:x-ai/grok-4.7", "openrouter:moonshotai/kimi-k3.1-pro"]);
+    expect(Object.keys(CHAT_PRICES).filter(id => id.startsWith("openrouter:"))).toEqual([`openrouter:${PARTICLE}`, `openrouter:${DEEPSEEK}`, "openrouter:openai/gpt-6.1-sol", "openrouter:google/gemini-4-argon", "openrouter:google/gemini-4-carbon", "openrouter:google/gemini-4-neon", "openrouter:x-ai/grok-4.7", "openrouter:deepseek/deepseek-v4-pro", "openrouter:meta/muse-spark-1.3", "openrouter:moonshotai/kimi-k3.1-pro"]);
   });
 
   // Value: protects=Claude Code's token counts on OpenRouter's Messages route are answered by the proxy, as Lane B's proxy answers them, instead of refused into review-units' degraded share, and still pass the slot's model check; fails_when=a count is refused, sent upstream, reserved or charged, or a model off the slot gets a count; why_new=GST-1019 (GEVA-89: all 106 of particle-1's refusals were token counts); seam=forward's estimate route; no_claim=how Claude Code uses the count
@@ -726,12 +726,18 @@ describe("OpenRouter route", () => {
   const SOL = "openai/gpt-6.1-sol";
   const ARGON = "google/gemini-4-argon";
   const CARBON = "google/gemini-4-carbon";
-  /** The routing bytes main sent at 5a01538 for every OpenRouter row that lists no image price. */
+  const NEON = "google/gemini-4-neon";
+  const GROK = "x-ai/grok-4.7";
+  const DEEPSEEK_PRO = "deepseek/deepseek-v4-pro";
+  const MUSE_SPARK = "meta/muse-spark-1.3";
+  /** The routing bytes main sent at 5a01538 for every OpenRouter row that lists no image price, and backup panel rows under the same rule. */
   const MAIN_ROUTING: Record<string, string> = {
     [PARTICLE]: '{"only":["particle-ai"],"allow_fallbacks":false,"data_collection":"deny","max_price":{"prompt":0.1,"completion":1,"request":0,"image":0}}',
     [DEEPSEEK]: '{"only":["inference-net"],"allow_fallbacks":false,"quantizations":["fp8"],"data_collection":"deny","max_price":{"prompt":0.08,"completion":0.55,"request":0,"image":0}}',
     [SOL]: '{"only":["openai"],"allow_fallbacks":false,"data_collection":"deny","max_price":{"prompt":4,"completion":15,"request":0,"image":0}}',
-    "x-ai/grok-4.7": '{"only":["amazon-bedrock"],"allow_fallbacks":false,"data_collection":"deny","max_price":{"prompt":4,"completion":12,"request":0,"image":0}}',
+    [GROK]: '{"only":["xai"],"allow_fallbacks":false,"zdr":true,"data_collection":"deny","max_price":{"prompt":4,"completion":12,"request":0,"image":0}}',
+    [DEEPSEEK_PRO]: '{"only":["deepinfra/fp8"],"allow_fallbacks":false,"quantizations":["fp8"],"zdr":true,"data_collection":"deny","max_price":{"prompt":1.3,"completion":2.6,"request":0,"image":0}}',
+    [MUSE_SPARK]: '{"only":["google-vertex/global"],"allow_fallbacks":false,"zdr":true,"data_collection":"deny","max_price":{"prompt":1.25,"completion":4.25,"request":0,"image":0}}',
     "moonshotai/kimi-k3.1-pro": '{"only":["deepinfra"],"allow_fallbacks":false,"quantizations":["bf16"],"data_collection":"deny","max_price":{"prompt":1.9,"completion":9.5,"request":0,"image":0}}',
   };
   /** main's openRouterRouting at 5a01538, copied so a row with no image price can be held to it byte for byte. */
@@ -747,9 +753,9 @@ describe("OpenRouter route", () => {
     expect(t.calls.map(c => c.raw)).toEqual([`{"model":"${ARGON}","messages":[{"role":"user","content":"Hello"}],"max_tokens":1,"provider":${argon},"usage":{"include":true}}`]);
   });
 
-  // Value: protects=a Carbon send reaches google-vertex at Carbon's 2026-12-01 ceiling ($4 and $20, the image price doubled), since the review-models judge runs across that date; fails_when=the Carbon row drifts from the rate its comment cites, or routes without an image price; why_new=GEVA-537's rater and second gold labeller call Carbon through the product-value meter, and GEVA-590 section 10 item 6 moved the row to the new rate; seam=the Carbon row, openRouterRouting and the proxy's outgoing body; no_claim=OpenRouter's live endpoint list after the cited read
-  test("Carbon's routing carries google-vertex and its 2026-12-01 max_price and image price, in the proxy's outgoing body too", async () => {
-    const carbon = '{"only":["google-vertex"],"allow_fallbacks":false,"data_collection":"deny","max_price":{"prompt":4,"completion":20,"request":0,"image":0.000004}}';
+  // Value: protects=a Carbon send reaches the same google-vertex/global endpoint at the same max_price as Argon, image price included; fails_when=the Carbon row drifts from the endpoint read its comment cites, or routes without the image price Argon needed; why_new=GEVA-537's rater and second gold labeller call Carbon through the product-value meter; seam=the Carbon row, openRouterRouting and the proxy's outgoing body; no_claim=OpenRouter's live endpoint list after the cited read
+  test("Carbon's routing carries the same provider, max_price and image price as Argon's, in the proxy's outgoing body too", async () => {
+    const carbon = '{"only":["google-vertex"],"allow_fallbacks":false,"data_collection":"deny","max_price":{"prompt":2,"completion":10,"request":0,"image":0.000002}}';
     expect(JSON.stringify(openRouterRouting(CHAT_PRICES[`openrouter:${CARBON}`]!))).toBe(carbon);
     const t = setup(() => ok({ prompt_tokens: 32, completion_tokens: 1, cost: 0.00007326 }));
     const a = t.bind({ models: [`openrouter:${CARBON}`] });
@@ -758,9 +764,9 @@ describe("OpenRouter route", () => {
   });
 
   // Value: protects=every OpenRouter model but Argon and Carbon routes exactly as before the image price fix; fails_when=the fix changes max_price, its key order or any other routing byte for a row that lists no image price; why_new=the Argon fix touches the routing every OpenRouter call shares; seam=openRouterRouting and the proxy's outgoing body; no_claim=OpenRouter's live filtering
-  test("every OpenRouter row but Argon and Carbon lists no image price and sends main's routing bytes, Sol, particle-1 and DeepSeek included", async () => {
+  test("every OpenRouter row but Argon, Carbon and Neon lists no image price and sends main's routing bytes, Sol, particle-1, DeepSeek and Grok included", async () => {
     const rows = Object.entries(CHAT_PRICES).filter(([id]) => id.startsWith("openrouter:")).map(([id, row]) => [id.slice("openrouter:".length), row] as const);
-    const others = rows.filter(([id]) => id !== ARGON && id !== CARBON);
+    const others = rows.filter(([id]) => id !== ARGON && id !== CARBON && id !== NEON);
     expect(others.map(([id]) => id).sort()).toEqual(Object.keys(MAIN_ROUTING).sort());
     for (const [id, row] of others) {
       expect(row.image).toBeUndefined();
@@ -2364,6 +2370,123 @@ describe("free POST routes and the request-shape refusals (containment tightenin
     expect(readFileSync(join(t.dir, "journal.ndjson"), "utf8")).not.toMatch(/SEALED|OPEN-SLOT/);
     expect(t.calls).toHaveLength(0);
   });
+
+  // Value: protects=OpenRouter requests cannot explicitly enable upstream prompt storage outside custody: store set to anything other than false (true, "true", 1, 0, null, "false") is refused with PriceError and HTTP 402 E_ALLOWANCE before forwarding across chat, Responses, Messages and count_tokens routes, while store: false, omitted store and non-OpenRouter providers pass unchanged; fails_when=a non-false store value reaches OpenRouter, or store: false / omitted store / OpenAI routes break; why_new=custody review flagged OpenRouter store prompt retention; seam=refuseRequestShape through priceRequest and MeteringProxy.forward; no_claim=upstream endpoint retention defaults when store is omitted
+  test("OpenRouter store other than false is refused before forwarding across routes, while false or omitted passes", async () => {
+    const want = "OpenRouter's store field enables upstream prompt retention outside custody and must be false or omitted";
+    const bad: unknown[] = [true, "true", 1, 0, null, "false"];
+    for (const value of bad) {
+      let direct: unknown;
+      try {
+        refuseRequestShape("openrouter", { store: value });
+      } catch (e) {
+        direct = e;
+      }
+      expect(direct).toBeInstanceOf(PriceError);
+      expect((direct as Error).message).toBe(want);
+      expect(() => priceRequest("openrouter", { model: PARTICLE, messages: [{ role: "user", content: "hi" }], store: value }, 1000)).toThrow(want);
+    }
+    expect(() => refuseRequestShape("openrouter", { store: false })).not.toThrow();
+    expect(() => refuseRequestShape("openrouter", {})).not.toThrow();
+    expect(priceRequest("openrouter", { model: PARTICLE, messages: [{ role: "user", content: "hi" }], store: false }, 1000).provider).toBe("openrouter");
+    expect(priceRequest("openrouter", { model: PARTICLE, messages: [{ role: "user", content: "hi" }] }, 1000).provider).toBe("openrouter");
+    for (const provider of ["openai", "anthropic", "typesafe"] as const) {
+      expect(() => refuseRequestShape(provider, { store: true })).not.toThrow();
+      expect(() => refuseRequestShape(provider, { store: false })).not.toThrow();
+    }
+
+    const t = setup(() => ok({ input_tokens: 10, output_tokens: 5 }));
+    const a = t.bind({ models: [`openrouter:${PARTICLE}`, "openai:gpt-6.1-sol"] });
+    const routes: Array<[string, Record<string, unknown>]> = [
+      ["/openrouter/v1/chat/completions", { model: PARTICLE, messages: [{ role: "user", content: "hi" }] }],
+      ["/openrouter/v1/responses", { model: PARTICLE, input: "hi" }],
+      ["/openrouter/v1/messages", { model: PARTICLE, max_tokens: 100, messages: [{ role: "user", content: "hi" }] }],
+      [ESTIMATE, { model: PARTICLE, messages: [{ role: "user", content: "hi" }] }],
+    ];
+    for (const [path, base] of routes) {
+      for (const value of bad) {
+        const res = await expectProblem(await t.call(a.slot, a.token, path, { ...base, store: value }), 402, "E_ALLOWANCE");
+        expect(res.detail).toBe(`E_ALLOWANCE: metering proxy: unpriced request refused: ${want}`);
+      }
+    }
+    expect(t.calls).toHaveLength(0);
+    expect(t.ledger.reservations.size).toBe(0);
+    expect(t.journal().filter(l => l.estimated)).toHaveLength(0);
+
+    for (const [path, base] of routes) {
+      expect((await t.call(a.slot, a.token, path, { ...base, store: false })).status).toBe(200);
+      expect((await t.call(a.slot, a.token, path, base)).status).toBe(200);
+    }
+    expect(t.calls.map(c => ["store" in c.body, c.body.store])).toEqual([
+      [true, false],
+      [false, undefined],
+      [true, false],
+      [false, undefined],
+      [true, false],
+      [false, undefined],
+    ]);
+    expect((await t.call(a.slot, a.token, "/openai/v1/responses", { model: "gpt-6.1-sol", input: "hi", store: false })).status).toBe(200);
+    expect((await t.call(a.slot, a.token, "/openai/v1/responses", { model: "gpt-6.1-sol", input: "hi", store: true })).status).toBe(200);
+    expect((await t.call(a.slot, a.token, "/openai/v1/responses", { model: "gpt-6.1-sol", input: "hi" })).status).toBe(200);
+  });
+
+  // Value: protects=OpenRouter's store refusal uses a fixed reason that never echoes hostile strings, exponent-notation numeric markers or slot markers into the 402 or journal, and runs after earlier checks so mixed-field refusals keep their prior messages; fails_when=a client store value (including 1e6 for numeric marker 1000000) reaches the 402 or journal, or the store check shadows an earlier OpenRouter or MCP refusal; why_new=custody review and cross-family outside review (numeric marker echo via exponent notation and MCP refusal precedence); seam=refuseRequestShape's OpenRouter store check through MeteringProxy.refuse; no_claim=other refusals that quote client tokens
+  test("OpenRouter store refusal never echoes client values or numeric markers and keeps prior refusal precedence", async () => {
+    const want = "E_ALLOWANCE: metering proxy: unpriced request refused: OpenRouter's store field enables upstream prompt retention outside custody and must be false or omitted";
+    const hostile: unknown[] = ["L".repeat(200), "HIDDEN FACT: 42", "line1\nINJECTED", { x: "OBJSECRET" }, 1e6];
+    // pregate-literal: cap=41 this test's own number, not the office-hours rewrite ledger's cap
+    const never = ["L".repeat(41), "HIDDEN FACT", "INJECTED", "OBJSECRET", "1000000"];
+    const t = setup(() => ok({ input_tokens: 10, output_tokens: 5 }));
+    const a = t.bind({ models: [`openrouter:${PARTICLE}`] });
+    for (const h of hostile) {
+      for (const path of ["/openrouter/v1/chat/completions", "/openrouter/v1/responses", ESTIMATE]) {
+        const body = path === "/openrouter/v1/responses" ? { model: PARTICLE, input: "hi", store: h } : { model: PARTICLE, messages: [{ role: "user", content: "hi" }], store: h };
+        const res = await expectProblem(await t.call(a.slot, a.token, path, body), 402, "E_ALLOWANCE");
+        expect(res.detail).toBe(want);
+        for (const s of never) expect(res.detail).not.toContain(s);
+      }
+    }
+    const journal = readFileSync(join(t.dir, "journal.ndjson"), "utf8");
+    for (const s of never) expect(journal).not.toContain(s);
+    expect(t.calls).toHaveLength(0);
+
+    const CANARY = "DRCANARY-00112233445566778899aabbccddeeff";
+    const NUM_MARKER = "1000000";
+    const LONG = "authx_rejects_expired_token";
+    const marked = setup(() => ok({ input_tokens: 10, output_tokens: 5 }), { allowanceCode: "DR_ALLOWANCE_STOP" });
+    const b = marked.bind({ models: [`openrouter:${PARTICLE}`], forbidden_markers: [CANARY, NUM_MARKER, LONG], canary: CANARY });
+    const rawExp = `{"model":"${PARTICLE}","messages":[{"role":"user","content":"hi"}],"store":1e6}`;
+    for (const path of ["/openrouter/v1/chat/completions", ESTIMATE]) {
+      const res = await expectProblem(
+        await fetch(`http://127.0.0.1:${marked.proxy.port}/${b.slot}${path}`, { method: "POST", headers: { authorization: `Bearer ${b.token}`, "content-type": "application/json" }, body: rawExp }),
+        402,
+        "E_ALLOWANCE",
+      );
+      expect(res.detail).toBe(want);
+      const resStr = await expectProblem(await marked.call(b.slot, b.token, path, { model: PARTICLE, messages: [{ role: "user", content: "hi" }], store: LONG }), 402, "E_ALLOWANCE");
+      expect(resStr.detail).toBe(want);
+    }
+    const expectedReason = "unpriced request refused: OpenRouter's store field enables upstream prompt retention outside custody and must be false or omitted";
+    const markedRefusals = marked.journal().filter(l => l.kind === "refusal");
+    expect(markedRefusals).toHaveLength(4);
+    for (const entry of markedRefusals) expect(entry.reason).toBe(expectedReason);
+    const markedJournal = readFileSync(join(marked.dir, "journal.ndjson"), "utf8");
+    for (const piece of [NUM_MARKER, LONG]) expect(markedJournal).not.toContain(piece);
+    expect(marked.calls).toHaveLength(0);
+
+    expect(() => priceRequest("openrouter", { model: PARTICLE, messages: [], plugins: [{ id: "web" }], store: true }, 1000)).toThrow(
+      "OpenRouter's plugins field can reach other models, tiers, stored input or paid tools that the price row does not cover",
+    );
+    expect(() => priceRequest("openrouter", { model: PARTICLE, messages: [{ role: "user", content: [{ type: "file", file: { filename: "a.pdf", file_data: "data:application/pdf;base64,JVBERi0=" } }] }], store: true }, 1000)).toThrow(
+      "a file part can be fetched from a URL or parsed by paid OCR, which the request's bytes do not bound",
+    );
+    expect(() => priceRequest("openrouter", { model: PARTICLE, messages: [], mcp_servers: [], store: true }, 1000)).toThrow(
+      "mcp_servers has the provider call remote MCP servers, which run outside the sandbox and the request's bytes",
+    );
+    expect(() => priceRequest("openrouter", { model: PARTICLE, messages: [], tools: [toolset], store: true }, 1000)).toThrow(
+      "the MCP toolset mcp_toolset has the provider run a remote MCP server's tools, outside the sandbox and the request's bytes",
+    );
+  });
 });
 
 
@@ -2462,6 +2585,227 @@ describe("OpenRouter billed cost in the journal", () => {
     const [line] = outcomes(t);
     expect("billed_micros" in line!).toBe(false);
     expect(Object.keys(line!).sort()).toEqual(["at", "kind", "latency_ms", "meter_id", "outcome", "reservation_id", "status"]);
+  });
+});
+
+describe("slot-level in-flight reservation queue (reservationWaitMs)", () => {
+  const bigBody = { model: "claude-opus-5-5", max_tokens: 32_000, messages: [{ role: "user", content: "hi" }] };
+
+  test("constructor validates reservationWaitMs and rejects combining it with reservationBoundRetry", () => {
+    const dir = mkdtempSync(join(tmpdir(), "u3-queue-opt-"));
+    dirs.push(dir);
+    const base: ProxyOptions = { ledger: new FakeLedger(), leaseId: "l1", host: "127.0.0.1", managementSocket: join(dir, "m.sock"), managementToken: MANAGEMENT, journal: join(dir, "j.ndjson"), retry: { attempts: 1, elapsed_ms: 1000 }, env: {} };
+    expect(() => new MeteringProxy({ ...base, reservationWaitMs: -1 })).toThrow(/^E_USAGE: /);
+    expect(() => new MeteringProxy({ ...base, reservationWaitMs: 1.5 })).toThrow(/^E_USAGE: /);
+    expect(() => new MeteringProxy({ ...base, reservationWaitMs: 1000, reservationBoundRetry: true })).toThrow(/^E_USAGE: /);
+  });
+
+  test("concurrent overlap queues until an in-flight call settles (including on 4xx error) and succeeds within both slot allowance and lease cap", async () => {
+    const singleWorst = reservationMicros(priceRequest("anthropic", bigBody, 32_000, "/v1/messages"));
+    const allowance = Math.floor(singleWorst * 1.5);
+    let releaseFirst = () => {};
+    let releaseSecond = () => {};
+    let firstArrived = () => {};
+    let secondArrived = () => {};
+    const firstGate = new Promise<void>(r => (releaseFirst = r));
+    const secondGate = new Promise<void>(r => (releaseSecond = r));
+    const firstIn = new Promise<void>(r => (firstArrived = r));
+    const secondIn = new Promise<void>(r => (secondArrived = r));
+    let n = 0;
+    const tightLedger = new FakeLedger(allowance);
+    const t = setup(async () => {
+      const k = ++n;
+      if (k === 1) {
+        firstArrived();
+        await firstGate;
+        return ok({ input_tokens: 10, output_tokens: 10 });
+      }
+      if (k === 2) {
+        secondArrived();
+        await secondGate;
+        return Response.json({ error: { message: "bad input" } }, { status: 400 });
+      }
+      return ok({ input_tokens: 10, output_tokens: 10 });
+    }, { ledger: tightLedger, reservationWaitMs: 5_000, retry: { attempts: 1, elapsed_ms: 10_000 } });
+    const a = t.bind({ allowance_micros: allowance });
+    const r1 = t.call(a.slot, a.token, undefined, bigBody);
+    await firstIn;
+    const r2 = t.call(a.slot, a.token, undefined, bigBody);
+    await Bun.sleep(25); // gstack-timing-ok: confirm queued call stays blocked while in-flight call holds the gate
+    expect(t.calls).toHaveLength(1);
+    releaseFirst();
+    expect((await r1).status).toBe(200);
+    await secondIn;
+    const r3 = t.call(a.slot, a.token, undefined, bigBody);
+    await Bun.sleep(25); // gstack-timing-ok: confirm third call stays blocked while second call holds the gate
+    expect(t.calls).toHaveLength(2);
+    releaseSecond();
+    expect((await r2).status).toBe(400);
+    expect((await r3).status).toBe(200);
+    const meter = await t.proxy.finalize(a.meter_id);
+    expect(meter).toMatchObject({ requests: 3, refused: 0, allowance_stops: 0, undrained: 0 });
+  });
+
+  test("real allowance exhaustion refuses 402 E_ALLOWANCE immediately without waiting, including when an in-flight call settles as unknown", async () => {
+    const singleWorst = reservationMicros(priceRequest("anthropic", bigBody, 32_000, "/v1/messages"));
+    const allowance = Math.floor(singleWorst * 1.5);
+    let releaseFirst = () => {};
+    let firstArrived = () => {};
+    const firstGate = new Promise<void>(r => (releaseFirst = r));
+    const firstIn = new Promise<void>(r => (firstArrived = r));
+    let n = 0;
+    const t = setup(async () => {
+      const k = ++n;
+      if (k === 1) {
+        firstArrived();
+        await firstGate;
+        throw new Error("connection dropped");
+      }
+      return ok({ input_tokens: 10, output_tokens: 10 });
+    }, { reservationWaitMs: 60_000, retry: { attempts: 1, elapsed_ms: 10_000 } });
+    const a = t.bind({ allowance_micros: allowance });
+    const r1 = t.call(a.slot, a.token, undefined, bigBody);
+    await firstIn;
+    const r2 = t.call(a.slot, a.token, undefined, bigBody);
+    await Bun.sleep(25); // gstack-timing-ok: confirm queued call stays blocked until in-flight call settles as unknown
+    expect(t.calls).toHaveLength(1);
+    const startedWake = Date.now();
+    releaseFirst();
+    expect((await r1).status).toBe(502);
+    await expectProblem(await r2, 402, "E_ALLOWANCE");
+    // gstack-timing-ok: contract is immediate refusal on exhaustion rather than waiting out the 60s reservationWaitMs
+    expect(Date.now() - startedWake).toBeLessThan(2000);
+    const startedImmediate = Date.now();
+    await expectProblem(await t.call(a.slot, a.token, undefined, bigBody), 402, "E_ALLOWANCE");
+    // gstack-timing-ok: contract is immediate refusal on settled exhaustion rather than waiting out 60s
+    expect(Date.now() - startedImmediate).toBeLessThan(2000);
+    const meter = await t.proxy.finalize(a.meter_id);
+    expect(meter).toMatchObject({ requests: 1, unknown: 1, refused: 2, allowance_stops: 2, undrained: 0 });
+  });
+
+  test("client abort, bounded timeout, and unbind clean up queued waiters with no stuck waiters or leaked reservations", async () => {
+    const singleWorst = reservationMicros(priceRequest("anthropic", bigBody, 32_000, "/v1/messages"));
+    const allowance = Math.floor(singleWorst * 1.5);
+    let release = () => {};
+    let arrived = () => {};
+    const gate = new Promise<void>(r => (release = r));
+    const firstIn = new Promise<void>(r => (arrived = r));
+    let n = 0;
+    const t = setup(async () => {
+      if (++n === 1) {
+        arrived();
+        await gate;
+      }
+      return ok({ input_tokens: 10, output_tokens: 10 });
+    }, { reservationWaitMs: 80, retry: { attempts: 1, elapsed_ms: 10_000 } });
+    const a = t.bind({ allowance_micros: allowance });
+    const r1 = t.call(a.slot, a.token, undefined, bigBody);
+    await firstIn;
+
+    const ac = new AbortController();
+    const aborted = fetch(`http://127.0.0.1:${t.proxy.port}/${a.slot}/anthropic/v1/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-api-key": a.token },
+      body: JSON.stringify(bigBody),
+      signal: ac.signal,
+    });
+    await Bun.sleep(15); // gstack-timing-ok: give client request time to enter the slot queue before aborting
+    ac.abort();
+    await expect(aborted).rejects.toThrow();
+
+    await expectProblem(await t.call(a.slot, a.token, undefined, bigBody), 504, "UPSTREAM");
+    release();
+    expect((await r1).status).toBe(200);
+    expect((await t.call(a.slot, a.token, undefined, bigBody)).status).toBe(200);
+    const meter = await t.proxy.finalize(a.meter_id);
+    expect(meter).toMatchObject({ requests: 2, refused: 1, allowance_stops: 0, undrained: 0 });
+    expect(t.journal().some(l => l.kind === "refusal" && l.code === "UPSTREAM" && l.reservation_wait_timeout === true)).toBe(true);
+    expect([...t.ledger.reservations.values()].every(r => r.state === "settled")).toBe(true);
+
+    let releaseU = () => {};
+    let arrivedU = () => {};
+    const gateU = new Promise<void>(r => (releaseU = r));
+    const inU = new Promise<void>(r => (arrivedU = r));
+    const u = setup(async () => {
+      arrivedU();
+      await gateU;
+      return ok({ input_tokens: 10, output_tokens: 10 });
+    }, { reservationWaitMs: 60_000, retry: { attempts: 1, elapsed_ms: 10_000 } });
+    const b = u.bind({ allowance_micros: allowance });
+    const u1 = u.call(b.slot, b.token, undefined, bigBody);
+    await inU;
+    const u2 = u.call(b.slot, b.token, undefined, bigBody);
+    await Bun.sleep(20); // gstack-timing-ok: give second call time to enter the slot queue before unbind
+    u.proxy.unbind(b.slot);
+    await expectProblem(await u2, 403, "E_SLOT_DENIED");
+    expect(u.journal().some(l => l.kind === "refusal" && l.code === "E_SLOT_DENIED" && l.meter_id === b.meter_id)).toBe(true);
+    releaseU();
+    expect((await u1).status).toBe(200);
+    expect(await u.proxy.finalize(b.meter_id)).toMatchObject({ requests: 1, refused: 0, allowance_stops: 0, undrained: 0 });
+  });
+
+  test("CAP_STOP on another slot wakes queued waiters promptly, and 429 Retry-After pause is honored after wake", async () => {
+    const singleWorst = reservationMicros(priceRequest("anthropic", bigBody, 32_000, "/v1/messages"));
+    const allowance = Math.floor(singleWorst * 1.5);
+
+    let releaseA = () => {};
+    let arrivedA = () => {};
+    const gateA = new Promise<void>(r => (releaseA = r));
+    const inA = new Promise<void>(r => (arrivedA = r));
+    const capLedger = new FakeLedger(allowance);
+    const tc = setup(async () => {
+      arrivedA();
+      await gateA;
+      return ok({ input_tokens: 10, output_tokens: 10 });
+    }, { ledger: capLedger, reservationWaitMs: 60_000, retry: { attempts: 1, elapsed_ms: 10_000 } });
+    const s1 = tc.bind({ allowance_micros: allowance });
+    const s2 = tc.bind({ allowance_micros: allowance });
+    const c1 = tc.call(s1.slot, s1.token, undefined, bigBody);
+    await inA;
+    const c2 = tc.call(s1.slot, s1.token, undefined, bigBody);
+    await Bun.sleep(20); // gstack-timing-ok: give second call on slot 1 time to enter queue before slot 2 triggers CAP_STOP
+    const startedCap = Date.now();
+    await expectProblem(await tc.call(s2.slot, s2.token, undefined, bigBody), 402, "CAP_STOP");
+    await expectProblem(await c2, 402, "E_ALLOWANCE");
+    // gstack-timing-ok: CAP_STOP on slot 2 must wake queued waiter on slot 1 immediately instead of waiting 60s
+    expect(Date.now() - startedCap).toBeLessThan(2000);
+    releaseA();
+    expect((await c1).status).toBe(200);
+    expect(await tc.proxy.finalize(s1.meter_id)).toMatchObject({ requests: 1, refused: 1, allowance_stops: 1, undrained: 0 });
+    expect(await tc.proxy.finalize(s2.meter_id)).toMatchObject({ requests: 0, refused: 1, allowance_stops: 0, undrained: 0 });
+
+    let release429 = () => {};
+    let arrived429 = () => {};
+    const gate429 = new Promise<void>(r => (release429 = r));
+    const in429 = new Promise<void>(r => (arrived429 = r));
+    const sleeps: number[] = [];
+    let callCount = 0;
+    const t429 = setup(async () => {
+      const k = ++callCount;
+      if (k === 1) {
+        arrived429();
+        await gate429;
+        return new Response(JSON.stringify({ error: { message: "rate limited" } }), { status: 429, headers: { "retry-after": "1" } });
+      }
+      return ok({ input_tokens: 10, output_tokens: 10 });
+    }, {
+      reservationWaitMs: 60_000,
+      retry: { attempts: 1, elapsed_ms: 10_000 },
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    });
+    const p = t429.bind({ allowance_micros: allowance });
+    const p1 = t429.call(p.slot, p.token, undefined, bigBody);
+    await in429;
+    const p2 = t429.call(p.slot, p.token, undefined, bigBody);
+    await Bun.sleep(20); // gstack-timing-ok: give second call time to enter slot queue before first call settles with 429
+    release429();
+    expect((await p1).status).toBe(502);
+    expect((await p2).status).toBe(200);
+    // gstack-timing-ok: asserts fake sleep spy received the 429 Retry-After delay, not wall-clock duration
+    expect(sleeps.some(ms => ms >= 500)).toBe(true);
+    expect(await t429.proxy.finalize(p.meter_id)).toMatchObject({ requests: 2, refused: 0, allowance_stops: 0, undrained: 0 });
   });
 });
 

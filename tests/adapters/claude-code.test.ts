@@ -131,6 +131,30 @@ describe.skipIf(!HAS_CLAUDE_CLI)("Claude Code adapter on the Agent SDK, against 
     expect([none.outcome.opened, none.outcome.files_read]).toEqual([false, []]);
   }, 300_000);
 
+  // Value: protects=on the pinned CLI, a prompt that opens with an installed skill's slash command expands the skill into the model's context with no Skill call or Read, and the adapter records it as opened with SKILL.md read; the same skill under a prompt without the command, and a session with no skill installed, stay unopened and send no skill text upstream; fails_when=the adapter misses the CLI's native expansion, or credits a session whose context never held the skill; why_new=a live review-units try where Claude Code expanded /review natively and 5 of 30 gstack sessions read as unopened; seam=parseClaudeCode's commands and skillUse via the adapter; no_claim=every CLI version's expansion
+  test("a prompt opening with an installed skill's slash command opens it through the CLI's native expansion", async () => {
+    const marker = "NATIVE-EXPANSION-BODY-7f3c";
+    const done: Script = () => [{ type: "text", text: "done" }];
+    const install = (home: string) => {
+      const root = join(home, ".claude", "skills", "demo");
+      mkdirSync(root, { recursive: true });
+      writeFileSync(join(root, "SKILL.md"), "---\nname: demo\ndescription: A demo skill for the adapter test.\n---\n# Demo\n" + marker + "\n");
+    };
+    const skill = (home: string) => ({ name: "demo", roots: [join(home, ".claude", "skills", "demo")], dir: join(home, ".claude", "skills", "demo") });
+    const sent = (r: Awaited<ReturnType<typeof run>>) => JSON.stringify(r.h.upstream.map((u) => u.body.messages));
+    const told = await run(done, { setupHome: install, skill, prompt: "/demo Look at the work tree." });
+    expect(told.lines("transcript.ndjson").find((m) => m.type === "system" && m.subtype === "init").slash_commands).toContain("demo");
+    expect(sent(told)).toContain(marker);
+    expect(JSON.parse(readFileSync(join(told.h.dir, "host", "calls.json"), "utf8")).calls).toEqual([]);
+    expect([told.outcome.opened, told.outcome.files_read]).toEqual([true, ["SKILL.md"]]);
+    const untold = await run(done, { setupHome: install, skill, prompt: "Look at the work tree with demo." });
+    expect(sent(untold)).not.toContain(marker);
+    expect([untold.outcome.opened, untold.outcome.files_read]).toEqual([false, []]);
+    const none = await run(done, { skill, prompt: "Look at the work tree." });
+    expect(none.lines("transcript.ndjson").find((m) => m.type === "system" && m.subtype === "init").slash_commands).not.toContain("demo");
+    expect([none.outcome.opened, none.outcome.files_read]).toEqual([false, []]);
+  }, 300_000);
+
   // Value: protects=a ledger refusal on the proxy (CAP_STOP) ends the cell as a cap stop, never a pass, fail or crash; fails_when=the refusal is graded as the arm's failure; why_new=U10 conformance (cap stop) on the real CLI; seam=refusalIn, the adapter's API-error mapping; no_claim=none beyond protects
   test("a cap stop at the proxy ends the cell as cap_stop", async () => {
     const r = await run(interactive, { entry: ENTRY, capMicros: 1 });

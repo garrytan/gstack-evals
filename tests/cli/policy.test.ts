@@ -3,7 +3,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { REPO_ROOT } from "../../src/cli.ts";
 import { chatPrice } from "../../src/runner/pricing/prices.ts";
-import { DEFAULT_POLICY, loadPolicy, modelProblem, ROLES, type LoadedPolicy } from "../../src/skill-eval/cli/policy.ts";
+import { DEFAULT_POLICY, familyOf, loadPolicy, modelProblem, ROLES, type LoadedPolicy } from "../../src/skill-eval/cli/policy.ts";
 import { TMP } from "./helpers.ts";
 
 const load = (path: string): LoadedPolicy => {
@@ -54,6 +54,44 @@ describe("the default model policy", () => {
   test("it lists DeepSeek V4.1 Flash beside particle-1, allowed the same way", () => {
     expect(def.policy.models["deepseek/deepseek-v4.1-flash-1017"]).toEqual({ provider: "openrouter", roles: ["subject"] });
     expect(subject(def, "deepseek/deepseek-v4.1-flash-1017")).toBeNull();
+  });
+
+  // Value: protects=Gemini 4 Neon and current-generation frontier models are first-class policy entries with non-Google default judges for Neon and smoke gating on Fable 5.2; fails_when=Neon or a current-generation model is missing, unroutable, or gets a Google default judge; why_new=adding Gemini 4 Neon and updating stale policy rows to current pricing; seam=policy/models.json, modelProblem and familyOf; no_claim=live provider availability
+  test("it lists Gemini 4 Neon and current-generation frontier models with non-Google defaults for Neon", () => {
+    for (const id of ["google/gemini-4-neon", "google/gemini-4-carbon", "x-ai/grok-4.7"]) {
+      expect(def.policy.models[id]).toEqual({ provider: "openrouter", roles: ["subject", "judge", "adjudicator"] });
+      for (const role of ["subject", "judge", "adjudicator"] as const) expect(modelProblem(def, id, role, { smoke: false })).toBeNull();
+      expect(modelProblem(def, id, "usersim", { smoke: false })).toContain("allows it only as subject, judge, adjudicator");
+    }
+    for (const id of ["gpt-6.2-sol", "gpt-6.2-astra"]) {
+      expect(def.policy.models[id]).toEqual({ provider: "openai", roles: ["subject", "judge", "adjudicator"] });
+      for (const role of ["subject", "judge", "adjudicator"] as const) expect(modelProblem(def, id, role, { smoke: false })).toBeNull();
+    }
+    expect(def.policy.models["claude-fable-5-2"]).toEqual({ provider: "anthropic", roles: ["subject"], smoke_only: true });
+    expect(subject(def, "claude-fable-5-2")).toContain("only in smoke runs");
+    expect(subject(def, "claude-fable-5-2", true)).toBeNull();
+    expect(familyOf(def, def.policy.defaults.judge.openrouter)).not.toBe("google");
+    expect(familyOf(def, def.policy.defaults.adjudicator.openrouter)).not.toBe("google");
+  });
+
+  // Value: protects=familyOf resolves upstream lab families across OpenRouter so Google models share one family while distinct OpenRouter labs stay distinct; fails_when=Neon and Carbon map to different families or non-Google OpenRouter labs collapse into the same family as Google; why_new=OpenRouter now hosts multiple judge and subject labs; seam=familyOf in policy.ts; no_claim=provider routing
+  test("familyOf resolves upstream lab families across direct and OpenRouter routes", () => {
+    expect(familyOf(def, "claude-opus-5-5")).toBe("anthropic");
+    expect(familyOf(def, "gpt-6.2-sol")).toBe("openai");
+    expect(familyOf(def, "openai/gpt-6.1-sol")).toBe("openai");
+    expect(familyOf(def, "google/gemini-4-neon")).toBe("google");
+    expect(familyOf(def, "google/gemini-4-carbon")).toBe("google");
+    expect(familyOf(def, "x-ai/grok-4.7")).toBe("x-ai");
+    expect(familyOf(def, "particle-ai/particle-1")).toBe("particle-ai");
+    expect(familyOf(def, "deepseek/deepseek-v4.1-flash-1017")).toBe("deepseek");
+    expect(familyOf(def, "missing-model")).toBeNull();
+    const alias = custom("alias", {
+      ...def.policy.models,
+      "xai/grok-4.7": { provider: "openrouter", roles: ["subject"] },
+      "openrouter/google/gemini-4-neon": { provider: "openrouter", roles: ["subject"] },
+    });
+    expect(familyOf(alias, "xai/grok-4.7")).toBe("x-ai");
+    expect(familyOf(alias, "openrouter/google/gemini-4-neon")).toBe("google");
   });
 
   // Value: protects=every model the default lets a run call can be held against a cap; fails_when=a row the policy allows has no price table row; why_new=new; seam=U3's price table; no_claim=prices are current

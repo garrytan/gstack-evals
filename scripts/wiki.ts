@@ -396,8 +396,11 @@ function bodyLines(text: string): string[] {
   });
 }
 
+/** A "## <name>" heading, optionally numbered, with an optional (note) after it and optional closing hashes. */
+const sectionHead = (name: string) => new RegExp("^## +(?:\\d+[.)]? +)?" + name + "(?: *\\(.*\\))?(?: +#+)? *$", "i");
+
 function sectionLines(lines: string[], name: string): string[] | null {
-  const head = new RegExp("^## +(?:\\d+[.)]? +)?" + name + "(?: *\\(.*\\))? *$", "i");
+  const head = sectionHead(name);
   const start = lines.findIndex((l) => head.test(l));
   if (start < 0) return null;
   const end = lines.findIndex((l, i) => i > start && /^#{1,2} /.test(l));
@@ -438,6 +441,20 @@ const HOW = " (wiki/README.md, Eval plans and results, gives the format)";
 
 const MORE_LABELS_FROM = "2026-11-22";
 const LABELS_BY_FROM = "2026-11-26";
+const FAMILY_WEIGHTED_FROM = "2026-11-30";
+const AMENDED_R138_FROM = "2026-12-01";
+const PANEL = ["gemini-4-neon", "gemini-4-carbon", "gpt-6.2-astra", "claude-opus-5-5"];
+const PANEL_FAMILIES: Record<string, string> = {
+  "gemini-4-neon": "google",
+  "gemini-4-carbon": "google",
+  "gpt-6-2-astra": "openai",
+  "claude-opus-5-5": "anthropic",
+};
+const PANEL_BACKUPS: { id: string; family: string }[] = [
+  { id: "grok-4.7", family: "x-ai" },
+  { id: "deepseek-v4-pro", family: "deepseek" },
+  { id: "muse-spark-1.3", family: "meta" },
+];
 
 function checkPrereg(lines: string[], date: string, p: (message: string) => void) {
   const decision = sectionLines(lines, "Decisions?");
@@ -449,21 +466,55 @@ function checkPrereg(lines: string[], date: string, p: (message: string) => void
 
   const judge = sectionLines(lines, "Judge check");
   const judges = judge ? labelled(judge, "Judge") : [];
+  if (lines.filter((l) => sectionHead("Judge check").test(l)).length > 1 && lines.some((l) => /^(?:[-*] )?(?:\*\*|__)?Labels by(?:\*\*|__)?:(?:\*\*|__)?[ \t]*[`*_]*panel[`*_]*\.?[ \t]*$/i.test(l)))
+    p('practice 5: "Labels by: panel" needs one "## Judge check" section; a second judge needs its own preregistration or a judge from outside the panel' + HOW);
   const emptyJudge = (j: string) => blank(j) && !/^none$/i.test(j);
   const hasJudge = judges.some((j) => !blank(j));
   if (!judge) p('practice 5: no "## Judge check" section; write "Judge: none" there when no model judge scores the run' + HOW);
   else if (!judges.length) p('practice 5: "## Judge check" has no "Judge:" line; write "Judge: none" when no model judge scores the run' + HOW);
   if (judges.some(emptyJudge)) p('practice 5: "Judge:" line is empty; write "Judge: none" or "<lab>/<model> scores <lab>/<model>"' + HOW);
   if (judge && hasJudge) {
+    const knownPanelModels: { id: string; family: string }[] = [
+      ...PANEL.map((id) => ({ id, family: PANEL_FAMILIES[id.replaceAll(".", "-")]! })),
+      ...PANEL_BACKUPS,
+    ];
     for (const j of judges.filter((j) => !emptyJudge(j))) {
       const m = j.match(/^(\S+\/\S+) scores (.+)$/);
       if (!m) {
         p('practice 5: judge line "' + j + '" must read "<lab>/<model> scores <lab>/<model>[, ...]"' + HOW);
         continue;
       }
+      const judgeId = m[1];
+      const judgeParts = judgeId.toLowerCase().split("/");
+      const judgeLab = labOf(judgeId);
+      const hasEmptyInner = judgeParts.some((seg) => !seg);
+      const hasMissingModel = judgeParts[0] === "openrouter" ? judgeParts.length < 3 || !judgeParts[2] : judgeParts.length < 2 || !judgeParts[1];
+      const labSegment = (judgeParts[0] === "openrouter" && judgeParts.length > 2 ? judgeParts[1] : judgeParts[0]) ?? "";
+      if (
+        hasEmptyInner ||
+        hasMissingModel ||
+        labSegment.includes(":") ||
+        (judgeParts[0] ?? "").includes(":") ||
+        !/^[a-z0-9][a-z0-9-]*$/.test(judgeLab) ||
+        judgeLab === "openrouter"
+      ) {
+        p('practice 5: judge "' + judgeId + '" must be written <lab>/<model> (or openrouter/<lab>/<model>), not a price id' + HOW);
+      } else {
+        const nonEmpty = judgeParts.filter(Boolean);
+        const modelSeg = nonEmpty[0] === "openrouter" && nonEmpty.length > 2 ? nonEmpty[2] : nonEmpty[1];
+        const bareJudge = (modelSeg ?? "").replace(/[:@].*$/, "").replaceAll(".", "-");
+        for (const known of knownPanelModels) {
+          const kn = known.id.replaceAll(".", "-");
+          const sameKnown = bareJudge === kn || (bareJudge.startsWith(kn) && /^(?:-(?:\d{3,8}|\d{2}-\d{2}|preview|latest|exp))+$/.test(bareJudge.slice(kn.length)));
+          if ((sameKnown || bareJudge.startsWith(kn + "-")) && known.family !== judgeLab) {
+            p('practice 5: judge "' + judgeId + '" names panel model ' + known.id + ", whose provider lab is " + known.family + ", not " + judgeLab + HOW);
+            break;
+          }
+        }
+      }
       for (const scored of m[2].split(",").map((s) => s.trim())) {
         if (!/^\S+\/\S+$/.test(scored)) p('practice 5: scored model "' + scored + '" must be written <lab>/<model>' + HOW);
-        else if (labOf(scored) === labOf(m[1])) p('practice 5: judge "' + j.split(" ")[0] + '" is from the same model family as "' + scored + '" it scores; use a judge from another lab');
+        else if (labOf(scored) === judgeLab) p('practice 5: judge "' + j.split(" ")[0] + '" is from the same model family as "' + scored + '" it scores; use a judge from another lab');
       }
     }
     const labels = Number(labelled(judge, "Labelled outputs")[0]?.replaceAll(",", "").match(/^\d+/)?.[0] ?? NaN);
@@ -477,8 +528,82 @@ function checkPrereg(lines: string[], date: string, p: (message: string) => void
     const labelsBy = judge.flatMap((l) => l.match(/^(?:[-*] )?(?:\*\*|__)?Labels by(?:\*\*|__)?:(?:\*\*|__)? *(.*)$/i)?.slice(1) ?? []);
     const by = labelsBy.length === 1 ? labelsBy[0].trim().replace(/^[`*_]+|[`*_]+$/g, "").replace(/\.$/, "").toLowerCase() : "";
     const labellers: Record<string, string> = { "gemini-4-neon": "google", "grok-4.7": "x-ai", "kimi-k3.1-pro": "moonshotai" };
-    if ((date >= LABELS_BY_FROM || labelsBy.length) && !/^(?:people|construction|rule)$/.test(by) && !Object.hasOwn(labellers, by))
-      p('practice 5: write one "Labels by:" line that says only people, construction (each label is fixed by how its item was built), rule (a deterministic rule computes it), or for code labels the bare model id of the third-model labeller (gemini-4-neon, or grok-4.7 or kimi-k3.1-pro where wiki/README.md allows), and put any detail on a "Label notes:" line; other labels a model made, settled or agreed on are not a label set' + HOW);
+    if ((date >= LABELS_BY_FROM || labelsBy.length) && !/^(?:people|construction|rule|panel)$/.test(by) && !Object.hasOwn(labellers, by))
+      p('practice 5: write one "Labels by:" line that says only people, construction (each label is fixed by how its item was built), rule (a deterministic rule computes it), panel (the R131 model panel, with its "Panel:" and "Panel vote:" lines), or for code labels the bare model id of the third-model labeller (gemini-4-neon, or grok-4.7 or kimi-k3.1-pro where wiki/README.md allows), and put any detail on a "Label notes:" line; other labels a model made, settled or agreed on are not a label set' + HOW);
+    const field = (name: string) => judge.flatMap((l) => l.match(new RegExp("^(?:[-*] )?(?:\\*\\*|__)?" + name + "(?:\\*\\*|__)?:(?:\\*\\*|__)? *(.*)$", "i"))?.slice(1) ?? []).map((v) => v.trim());
+    const bare = (v: string) => v.replace(/^[`*_]+|[`*_]+$/g, "").replace(/\.$/, "").trim().toLowerCase();
+    if (by === "panel") {
+      const same = (id: string) => id.replaceAll(".", "-");
+      const judgeModels = judges.flatMap((j) => j.match(/^(\S+\/\S+) scores /)?.slice(1) ?? []);
+      const panels = field("Panel");
+      const members = panels.length === 1 ? bare(panels[0]).split(",").map((m) => same(bare(m))) : [];
+      const checkAmended = (): string[] => {
+        const errs: string[] = [];
+        const excludedLabs = new Set<string>(judgeModels.map(labOf));
+        const excludes = field("Panel exclude");
+        if (excludes.length > 1) errs.push('practice 5: "Panel exclude:" may appear at most once' + HOW);
+        else if (excludes.length === 1) {
+          const knownPanelFamilies = new Set([...Object.values(PANEL_FAMILIES), ...PANEL_BACKUPS.map((b) => b.family)]);
+          const parts = excludes[0].split(",");
+          for (const rawPart of parts) {
+            const cleaned = bare(rawPart);
+            const hasBadSlash = cleaned.includes("/") && cleaned.split("/").some((s) => !s);
+            const fam = cleaned.includes("/") ? labOf(cleaned) : cleaned === "xai" ? "x-ai" : cleaned;
+            if (hasBadSlash || !/^[a-z0-9][a-z0-9-]*$/.test(fam) || fam === "openrouter" || !knownPanelFamilies.has(fam)) {
+              errs.push('practice 5: "Panel exclude:" must list known panel provider families (' + [...knownPanelFamilies].join(", ") + ")" + HOW);
+              break;
+            }
+            excludedLabs.add(fam);
+          }
+        }
+        const coreWant = PANEL.filter((m) => !excludedLabs.has(PANEL_FAMILIES[same(m)]!));
+        const coreFamilies = new Set(coreWant.map((m) => PANEL_FAMILIES[same(m)]!));
+        const backupsNeeded = Math.max(0, 3 - coreFamilies.size);
+        const eligibleBackups = PANEL_BACKUPS.filter((b) => !excludedLabs.has(b.family) && !coreFamilies.has(b.family));
+        if (coreFamilies.size + eligibleBackups.length < 3) {
+          errs.push('practice 5: "Labels by: panel" needs at least three distinct provider families once excluded families sit out; reduce exclusions or label with people' + HOW);
+        } else {
+          const want = [...coreWant, ...eligibleBackups.slice(0, backupsNeeded).map((b) => b.id)];
+          const wantSame = want.map(same);
+          const ok =
+            panels.length === 1 &&
+            members.length === wantSame.length &&
+            new Set(members).size === members.length &&
+            wantSame.every((m) => members.includes(m));
+          if (!ok) {
+            errs.push(
+              'practice 5: "Labels by: panel" needs one "Panel:" line naming exactly ' +
+                want.join(", ") +
+                ", covering at least three distinct provider families after excluding " +
+                ([...excludedLabs].join(", ") || "none") +
+                HOW,
+            );
+          }
+        }
+        return errs;
+      };
+      if (date >= AMENDED_R138_FROM || field("Panel exclude").length > 0) {
+        for (const err of checkAmended()) p(err);
+      } else {
+        const judgeIds = judgeModels.map((m) => same((m.toLowerCase().split("/").filter(Boolean).pop() ?? "").replace(/[:@].*$/, "")));
+        const member = (j: string, m: string) => j === same(m) || (j.startsWith(same(m)) && /^(?:-(?:\d{3,8}|\d{2}-\d{2}|preview|latest|exp))+$/.test(j.slice(m.length)));
+        for (const j of judgeIds)
+          for (const m of PANEL.filter((m) => !member(j, m) && j.startsWith(same(m) + "-")))
+            p('practice 5: judge "' + j + '" has an id that starts with panel member ' + m + "'s but is not that model or a dated or tagged id of it; name the judge by its exact model id" + HOW);
+        const want = PANEL.filter((m) => !judgeIds.some((j) => member(j, m)));
+        if (want.length < 3) p('practice 5: "Labels by: panel" needs at least three panel members once each judge sits out; use a judge from outside the panel, or label with people' + HOW);
+        else if (members.length !== want.length || new Set(members).size !== members.length || members.some((m) => !want.map(same).includes(m)))
+          p('practice 5: "Labels by: panel" needs one "Panel:" line naming exactly ' + want.join(", ") + ", the R131 panel (" + PANEL.join(", ") + ") less the judge's own model" + HOW);
+      }
+      const vote = field("Panel vote");
+      const voteVal = vote.length === 1 ? bare(vote[0]) : "";
+      if (date >= FAMILY_WEIGHTED_FROM) {
+        if (voteVal !== "family-weighted majority")
+          p('practice 5: "Labels by: panel" needs one "Panel vote: family-weighted majority" line (R138, 1.0 vote per provider family; plans dated before ' + FAMILY_WEIGHTED_FROM + ' may use "Panel vote: majority")' + HOW);
+      } else if (voteVal !== "majority" && voteVal !== "family-weighted majority") {
+        p('practice 5: "Labels by: panel" needs one "Panel vote: majority" line' + HOW);
+      }
+    }
     if (Object.hasOwn(labellers, by)) {
       const judged = judges.filter((j) => !emptyJudge(j)).flatMap((j) => j.match(/^(\S+\/\S+) scores (.+)$/)?.slice(1) ?? []);
       const labs = new Set(judged.flatMap((x, i) => (i % 2 ? x.split(",") : [x]).map((m) => labOf(m.trim()))));
@@ -486,7 +611,6 @@ function checkPrereg(lines: string[], date: string, p: (message: string) => void
         .filter((m, i) => i % 2 === 0 && labOf(m) === "google")
         .map((m) => (m.toLowerCase().split("/").pop() ?? "").replace(/[:@].*$/, ""))
         .filter((m) => /^gemini-/.test(m));
-      const field = (name: string) => judge.flatMap((l) => l.match(new RegExp("^(?:[-*] )?(?:\\*\\*|__)?" + name + "(?:\\*\\*|__)?:(?:\\*\\*|__)? *(.*)$", "i"))?.slice(1) ?? []).map((v) => v.trim());
       const kind = field("Label kind");
       const fallback = field("Label fallback").map((v) => v.replace(/^[`*_]+|[`*_]+$/g, "").replace(/\.$/, "").trim().toLowerCase());
       const fb = fallback.length === 1 ? fallback[0].match(/^judge (\S+)$|^anchor-run (\S*\d\S*) failed$/) : null;

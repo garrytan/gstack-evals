@@ -6,7 +6,7 @@ import { admissionPath, admit, rigAdmission, writeAdmission, type AdmitInput, ty
 import { HELP, rigCli } from "../../src/rig/cli.ts";
 import { workflowProbe } from "../../src/rig/rig-probes.ts";
 import { openLease, reconcileLease, recordApproval } from "../../src/runner/ledger/ledger.ts";
-import { readItem } from "../../src/runner/ledger/record.ts";
+import { readItem, type LeaseFile } from "../../src/runner/ledger/record.ts";
 import { failing, fakeGitHub, FP, fingerprint, git, greenProbes, greenTier, initItem, REPO, scratchRepo, type FakeRun } from "./helpers.ts";
 
 const NOW = new Date("2026-11-02T12:00:00Z");
@@ -237,6 +237,25 @@ describe("rig admit (U20)", () => {
     expect(codeOf(() => recordApproval(w.record, { action: "raise", item: "u11-lanea", cap_micros: 30_000_000, quotes: [{ words: "more", by: "owner", source: "s" }], admission: "warn" }))).toBe("E_USAGE");
     expect(codeOf(() => recordApproval(w.record, { action: "init", item: "u11-lanea", cap_micros: 20_000_000, quotes: [{ words: "keyless rig test, no spend", by: "tests/rig", source: "tests/rig/helpers.ts" }], admission: "warn" }))).not.toBe("no error");
     expect(readItem(w.record, "u11-lanea").admission).toBe("required");
+  });
+
+  test("a lease beside a held one takes the held lease's green record, checked the same way, since rig admit waits while it is open", () => {
+    const w = world();
+    admit(w.input());
+    const held = openLease(w.record, null, { item: "u11-lanea", run_id: "run-1", machine_id: MACHINE, now: NOW, amount_micros: 1_000_000, requireAdmission: w.check() });
+    const beside = (machine: string) => openLease(w.record, null, { item: "u11-lanea", run_id: "run-1", machine_id: machine, now: NOW, amount_micros: 1_000_000, beside: held.lease_id, requireAdmission: w.check() });
+    expect(codeOf(() => admit(w.input()))).toBe("E_LEASE_UNSETTLED");
+    expect(messageOf(() => beside("m-other"))).toContain("was admitted on machine " + MACHINE);
+    expect(beside(MACHINE).line_item).toBe("u11-lanea");
+  });
+
+  test("a lease beside a held one whose admission records cannot be read is unproven, not an uncaught throw", () => {
+    const record = mkdtempSync(join(tmpdir(), "gse-rig-record-"));
+    dirs.push(record);
+    mkdirSync(join(record, "items"));
+    writeFileSync(join(record, "items", "u11-lanea"), "a file where the item's directory belongs");
+    const lease = { kind: "lease", item: "u11-lanea", seq: 2, lease_id: "u11-lanea.0002.abcdef", run_id: "run-1", machine_id: MACHINE, beside: "u11-lanea.0001.abcdef", reserved_micros: 1, expires_at: NOW.toISOString(), created_at: NOW.toISOString() } as unknown as LeaseFile;
+    expect(rigAdmission({ now: () => NOW })(record, lease)).toStartWith("checking the admission record for line item u11-lanea failed: ");
   });
 
   test("R6: no workflow reads a secret or names a sealed key", () => {
