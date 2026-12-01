@@ -7,7 +7,7 @@ author: GEVA-326
 model: anthropic/claude-opus-5-5
 captain: GEVA-2
 date: 2026-11-05
-status: open
+status: done
 supersedes:
   - 2026-11-05-geva-313-trust-but-verify-prereg
 links:

@@ -208,4 +208,14 @@ describe("workflow hygiene", () => {
     expect(cases.length).toBeGreaterThan(0);
     for (const c of cases) expect([c.id, runs.some((r) => r.startsWith(c.run))]).toEqual([c.id, true]);
   });
+
+  test("triggers rig.yml on workbench, judge and archive source and test paths for both PRs and pushes to main", () => {
+    const on = workflows["rig.yml"]!.on as { pull_request?: { paths?: string[] }; push?: { paths?: string[] } };
+    const prPaths = on.pull_request?.paths ?? [];
+    const pushPaths = on.push?.paths ?? [];
+    expect(prPaths).toEqual(pushPaths);
+    for (const expected of ["src/workbench/**", "src/judge/**", "src/archive/**", "tests/workbench/**", "tests/judge/**", "tests/archive/**"]) {
+      expect(prPaths).toContain(expected);
+    }
+  });
 });

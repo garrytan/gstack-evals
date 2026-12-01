@@ -7,7 +7,7 @@ author: GEVA-487
 model: anthropic/claude-opus-5-5
 captain: GEVA-2
 date: 2026-11-09
-status: open
+status: done
 links:
   - 2026-11-09-geva-409-state-machines-prompt-prereg
   - 2026-11-01-geva-89-stacks-round-1-amendment

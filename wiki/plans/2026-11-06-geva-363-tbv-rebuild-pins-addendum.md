@@ -7,7 +7,7 @@ author: GEVA-363
 model: anthropic/claude-opus-5-5
 captain: GEVA-2
 date: 2026-11-06
-status: open
+status: done
 links:
   - 2026-11-06-geva-356-tbv-pins-addendum
   - 2026-11-06-geva-349-tbv-scorer-pin

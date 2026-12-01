@@ -6,7 +6,7 @@ summary: "Pins A to gstack c5250ded and the strengthened /autoplan arms to their
 author: GEVA-549
 model: anthropic/claude-opus-5-5
 date: 2026-11-17
-status: open
+status: done
 links:
   - 2026-11-17-geva-546-day-one-usefulness-prereg
   - lanes/day-one

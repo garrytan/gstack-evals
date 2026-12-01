@@ -7,7 +7,7 @@ author: GEVA-555
 model: anthropic/claude-opus-5-5
 captain: GEVA-2
 date: 2026-11-19
-status: open
+status: done
 links:
   - wiki/plans/2026-11-18-geva-555-office-hours-rewrite-attempt-2-prereg/README.md
   - wiki/plans/2026-11-18-geva-555-office-hours-rewrite-attempt-2-pre-run-change-1/README.md

@@ -7,7 +7,7 @@ author: GEVA-375
 model: anthropic/claude-opus-5-5
 captain: GEVA-2
 date: 2026-11-07
-status: open
+status: done
 links:
   - 2026-11-04-geva-262-g-family-admission-prereg
   - 2026-11-04-geva-282-g-o5-pin

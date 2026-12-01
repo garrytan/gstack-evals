@@ -7,7 +7,7 @@ author: GEVA-409
 model: anthropic/claude-opus-5-5
 captain: GEVA-2
 date: 2026-11-09
-status: open
+status: done
 links:
   - 2026-11-07-geva-380-r3c-results
   - 2026-11-03-geva-247-r3-amendment-4

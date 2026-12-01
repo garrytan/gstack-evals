@@ -7,7 +7,7 @@ author: GEVA-538
 model: anthropic/claude-opus-5-5
 captain: GEVA-2
 date: 2026-11-15
-status: open
+status: done
 links:
   - 2026-11-09-geva-409-state-machines-prompt-prereg
   - 2026-11-09-geva-487-pstack-checks-prereg

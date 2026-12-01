@@ -6,7 +6,7 @@ summary: "B1b's routing block, bug line included, moved from the user's CLAUDE.m
 author: capy-b1c
 model: anthropic/claude-opus-5-5
 date: 2026-11-18
-status: open
+status: done
 links:
   - 2026-11-18-capy-b1b-prose-route-prereg
   - 2026-11-18-capy-b1b-prose-route-results

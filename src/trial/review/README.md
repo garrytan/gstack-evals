@@ -64,7 +64,9 @@ The unit tree is the repository plus its dependencies. The install command (`--i
 the agent sees. The unit's own test command (`--test`, default `bun test`) then runs with --network none on a throwaway
 copy. A failure refuses with E_UNIT_IMAGE, and the unit is dropped for every arm alike. By default the tree is kept by
 digest (retainTree) and its dirTreeSha256 is the session key's fixture tree; `--no-retain-trees` skips writing the
-tarball under `<state>/retained/trees` (recording `retained: null` while still computing `tree_sha256`) for dev quick looks.
+tarball under `<state>/retained/trees` and deletes each built `<out>/units/<task>/tree` once all of its planned cells
+finish (plus any remaining unit trees and `<out>/units/.scratch` on exit), keeping `unit.json`, `units.json` and
+`tree_sha256` intact for dev quick looks and `--resume`.
 
 ## A run
 
@@ -152,8 +154,15 @@ Every default keeps a frozen preregistration's run as it was: same options, same
 - `--allow-coverage-gaps`, code units only: records coverage gaps in `arm.json` without adding `E_COVERAGE_GAP` to
   `stops`, so a completed grid with an isolated timeout, upstream failure or malformed output exits 0 instead of 2 while
   `CAP_STOP` and `E_CACHE_STALE` still exit 10 and 2.
-- `--no-retain-trees`: skips archiving each built unit tree tarball under `<state>/retained/trees` (`units.json`
-  records `retained: null` while keeping `tree_sha256`), reducing peak disk use on dev quick looks.
+- `--no-retain-trees`: skips archiving each built unit tree tarball under `<state>/retained/trees` and deletes each
+  built `<out>/units/<task>/tree` once its planned cells settle (plus unstarted unit trees and `<out>/units/.scratch`
+  on exit, including cap stops and errors, while preserving partially-settled unit trees so `--resume` reuses their
+  exact `tree_sha256` without `E_CACHE_STALE`), keeping `unit.json`, `units.json` and `tree_sha256` intact so peak disk
+  stays bounded and `--resume` can skip rebuilding already-settled units.
+- `--strip-arm-bundles`: trims each gstack stack arm's installed checkout after `./setup` to the target skill bundle,
+  its transitively referenced cross-skill/docs/scripts/lib/bin files, host hooks, and core harness bins (removing
+  `.git/`, tests, `*.tmpl`, changelogs, and unrelated skills). Off by default so frozen runs keep identical `arm_tree`
+  session keys; recorded in `run.json`, checked on `--resume`, and refused alongside `--render`.
 - `--cap-stops`, code units only: cap stops (below). Off by default.
 - `--arm-voice <arm>=<model>`, repeatable, on a gstack stack arm, host claude and code units: the arm's second-model
   voice in every cell, in place of the default (gpt-6.1-sol in an Opus cell, none in any other). The voice needs an

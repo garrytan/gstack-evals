@@ -7,7 +7,7 @@ author: GSTA-38
 model: anthropic/claude-opus-5-5
 captain: GSTA-2
 date: 2026-10-30
-status: open
+status: done
 links:
   - 2026-10-30-gsta-36-u10-addendum-for-u11
   - 2026-10-30-gsta-35-u10-host-adapters-handoff

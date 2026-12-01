@@ -7,7 +7,7 @@ author: GEVA-376
 model: anthropic/claude-opus-5-5
 captain: GEVA-2
 date: 2026-11-07
-status: open
+status: done
 links:
   - 2026-11-04-geva-285-ceo-outcome-prereg
   - 2026-11-05-geva-295-ceo-ladder-amendment

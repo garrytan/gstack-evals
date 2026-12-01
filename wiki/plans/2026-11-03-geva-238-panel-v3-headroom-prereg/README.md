@@ -7,7 +7,7 @@ author: GEVA-238
 model: anthropic/claude-opus-5-5
 captain: GEVA-2
 date: 2026-11-03
-status: open
+status: done
 links:
   - 2026-11-03-geva-219-panel-v3-e0-screen-prereg
   - 2026-11-03-geva-232-panel-v3-e0-results
