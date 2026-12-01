@@ -111,20 +111,45 @@ const FAMILIES = /\b(?:gstack|gbrain|pstack|tstack|superpowers|claude\s+(?:\d[\d
 /** A URL, with or without its scheme. A parenthesised part inside it, as in a wiki path, is kept, and so is an opening parenthesis it never closes; a closing parenthesis it never opened ends it. */
 const URLS = /\b(?:(?:https?|ftp|wss?):\/\/|www\.)(?:[^\s<>"'`()\]]|\([^\s<>"'`()\]]*\)?)+/gi;
 const PATH_SEG = "(?:[\\w.@+-]|\\[redacted\\])";
-const PATH_LEAD = "(?<=^|[\\s\"'`(\\[=:,])";
-/** Harness, home, container, scratch and run/try paths redacted before any voter sees an output; ordinary repo source paths (src/auth.ts, lib/foo.py) stay readable. */
-const HARNESS_PATHS = [
-  new RegExp(PATH_LEAD + "~\\/" + PATH_SEG + "*(?:\\/" + PATH_SEG + "*)*", "g"),
-  new RegExp(PATH_LEAD + "\\/(?:work|workspace|tmp|home|Users|root|var|etc|opt|dev|mnt|srv|private|repo|\\.(?:claude|codex|gemini|gstack|capy|agents|local))(?=$|\\/|[^\\w.@+-])(?:\\/" + PATH_SEG + "*)*", "g"),
-  new RegExp(PATH_LEAD + "(?:\\.{1,2}\\/)?(?:\\.(?:claude|codex|gemini|gstack|capy|agents|local)|runs|tries)\\/" + PATH_SEG + "*(?:\\/" + PATH_SEG + "*)*", "g"),
-];
-const SLASH_PATH = new RegExp(PATH_LEAD + "(?:~|" + PATH_SEG + "+)?(?:\\/" + PATH_SEG + "+)+\\/?", "g");
+const PATH_LEAD = "(?<=^|[\\s\"'`(\\[=:,*<;{])";
+const ABS_HARNESS_ROOT = /^\/(?:work|workspace|tmp|home|Users|root|var|etc|opt|dev|mnt|srv|private|repo)(?:\/|$)/;
+const HARNESS_SEGMENT = /(?:^|\/)(?:\.(?:claude|codex|gemini|gstack|capy|agents|local)(?:\/|$)|(?:runs|tries)\/)/i;
+/** Slash-bearing paths (plus bare ~/ or container harness roots) inspected for harness/home/scratch/run/try/redacted segments; ordinary repo paths stay readable. */
+const PATH_TOKEN = new RegExp(
+  PATH_LEAD +
+    "(?:~\\/(?:" +
+    PATH_SEG +
+    "+(?:\\/" +
+    PATH_SEG +
+    "*)*)?|\\/(?:work|workspace|tmp|home|Users|root|var|etc|opt|dev|mnt|srv|private|repo)(?=$|\\/|[^\\w.@+-])(?:\\/" +
+    PATH_SEG +
+    "*)*|(?:" +
+    PATH_SEG +
+    "+)?(?:\\/" +
+    PATH_SEG +
+    "+)+\\/?)",
+  "g",
+);
 export const REDACTED = "[redacted]";
 
 const redactMatch = (m: string): string => {
   let end = m.length;
   while (end > 0 && m[end - 1] === ".") end--;
   return REDACTED + m.slice(end);
+};
+
+const redactPathToken = (m: string): string => {
+  let lead = 0;
+  let trail = m.length;
+  while (lead < trail && m[lead] === "_" && m[trail - 1] === "_") {
+    lead++;
+    trail--;
+  }
+  const inner = m.slice(lead, trail);
+  if (inner.includes(REDACTED) || inner.startsWith("~/") || ABS_HARNESS_ROOT.test(inner) || HARNESS_SEGMENT.test(inner)) {
+    return m.slice(0, lead) + redactMatch(inner) + m.slice(trail);
+  }
+  return m;
 };
 
 /**
@@ -138,8 +163,7 @@ export function blindText(text: string, terms: string[]): string {
   const words = [...new Set(terms.flatMap((t) => [t, t.split("/").pop() ?? t]).filter((t) => t.trim().length > 1))].sort((a, b) => b.length - a.length);
   for (const w of words) out = out.replace(new RegExp("(?<!\\w)" + escape(w) + "(?!\\w)", "gi"), REDACTED);
   out = out.replace(FAMILIES, REDACTED);
-  for (const p of HARNESS_PATHS) out = out.replace(p, redactMatch);
-  out = out.replace(SLASH_PATH, (m) => (m.includes(REDACTED) ? redactMatch(m) : m));
+  out = out.replace(PATH_TOKEN, redactPathToken);
   return out;
 }
 

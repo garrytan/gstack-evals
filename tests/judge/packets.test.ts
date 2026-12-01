@@ -181,17 +181,26 @@ describe("blinding", () => {
       ["", "home", "alice", "project", "src", "auth.ts"].join("/"),
       ["", "Users", "bob", "project", "src", "auth.ts"].join("/"),
       "runs/01/output.json",
+      "artifacts/runs/01/output.json",
       "tries/3/trial.json",
+      "artifacts/tries/3/trial.json",
       ".claude/settings.json",
+      "repo/.claude/skills/foo.md",
       ".codex/config.toml",
       ".gemini/settings.json",
+      "repo/.gstack/pregate.json",
     ];
     for (const p of redactCases) expect(blindText("See " + p + " here.", [])).toBe("See " + REDACTED + " here.");
+    expect(blindText("Check **runs/01/output.json** and _runs/02/out.txt_ and **/work/task/src/auth.ts**.", [])).toBe(
+      "Check **" + REDACTED + "** and _" + REDACTED + "_ and **" + REDACTED + "**.",
+    );
     expect(blindText("Check /work/task/src/auth.ts.", [])).toBe("Check " + REDACTED + ".");
     expect(blindText("Output at artifacts/baseline/report.txt", ["baseline"])).toBe("Output at " + REDACTED);
 
     const keepCases = [
       "src/auth.ts",
+      "**src/auth.ts**",
+      "src/runs.ts",
       "src/auth.ts:42",
       "lib/foo.py",
       "bin/ship-receipt",
