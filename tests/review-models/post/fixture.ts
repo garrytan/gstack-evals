@@ -15,6 +15,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { recordApproval } from "../../../src/runner/ledger/ledger.ts";
+import { CHAT_PRICES, OPENROUTER_MODELS } from "../../../src/runner/pricing/prices.ts";
 import { COST_COLUMNS } from "../../../src/trial/review/cost.ts";
 import { RM_CELLS } from "../../../src/trial/review/rm-cells.ts";
 import { armId, sessionDir, unitFile } from "../../../src/trial/review/run.ts";
@@ -25,6 +26,24 @@ export const ITEMS = { judge: "rm-pilot-judge", labels: "rm-pilot-labels", secon
 const FENCE = String.fromCharCode(96).repeat(3);
 const block = (v: unknown) => FENCE + "json\n" + JSON.stringify(v) + "\n" + FENCE;
 const hex = (s: string, n = 40) => createHash("sha256").update(s).digest("hex").slice(0, n);
+
+/**
+ * Puts back, until the returned function runs, the Grok 4.7 route the pilot's labels were frozen on (pre-run change 9):
+ * amazon-bedrock alone, at the shared row's rates. The shared row now pins xai, so the closed label path refuses on it;
+ * the as-run label tests swap this route in to keep the as-run label code covered.
+ */
+export function withAsRunGrok(): () => void {
+  const id = "x-ai/grok-4.7";
+  const shared = OPENROUTER_MODELS[id]!;
+  const { zdr: _zdr, ...rates } = shared;
+  const asRun = { ...rates, providers: ["amazon-bedrock"] };
+  OPENROUTER_MODELS[id] = asRun;
+  CHAT_PRICES["openrouter:" + id] = asRun;
+  return () => {
+    OPENROUTER_MODELS[id] = shared;
+    CHAT_PRICES["openrouter:" + id] = shared;
+  };
+}
 
 export interface Planted {
   dir: string;

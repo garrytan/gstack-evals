@@ -8,8 +8,8 @@
 // name, a refusal is retried on Grok or never reaches Kimi, a review neither labels is dropped, or a call runs past the cap;
 // why_new=GEVA-590 section 4's one retry, section 5's second read and pre-run change 9's labels; seam=send.ts on the real cso metered transport with a stub upstream and a temporary ledger;
 // no_claim=that the providers fail the way the stubs do
-import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { recordApproval } from "../../../src/runner/ledger/ledger.ts";
 import { readItem } from "../../../src/runner/ledger/record.ts";
@@ -19,7 +19,7 @@ import { loadPilot, sourceOf } from "../../../lanes/review-models/post/pilot.ts"
 import { finalPath, judgeSend, labelOrder, labelSend, labelStep, parseSecondRead, pilotBatch, replyProblem, secondReadSend, type BatchReview } from "../../../lanes/review-models/post/send.ts";
 import { bugBlock, numberedFindings } from "../../../lanes/review-models/score/judge.ts";
 import { labelPrompt, parseLabel, type FinalRow } from "../../../lanes/review-models/score/labels.ts";
-import { DRY_ENV, ITEMS, plant, upstream } from "./fixture.ts";
+import { DRY_ENV, ITEMS, plant, upstream, withAsRunGrok } from "./fixture.ts";
 
 const promptOf = (init: any): string => {
   const b = JSON.parse(String(init?.body ?? "{}"));
@@ -88,6 +88,11 @@ const orReply = (model: string, served: string, content: string, extra: { finish
 const GROK_ID = "x-ai/grok-4.7", KIMI_ID = "moonshotai/kimi-k3.1-pro";
 
 describe("change 9's labels on stub transports (keyless)", () => {
+  let restore = () => {};
+  beforeAll(() => {
+    restore = withAsRunGrok();
+  });
+  afterAll(() => restore());
   async function ready() {
     const t = setup();
     await secondReadSend(t.s.post, t.opts(ITEMS.second));
@@ -96,6 +101,18 @@ describe("change 9's labels on stub transports (keyless)", () => {
     return { ...t, reviews, order };
   }
   const labelCalls = (t: { up: { calls: Array<{ provider: string; body: any }> } }) => t.up.calls.filter((c) => c.provider === "openrouter" && c.body.model !== "google/gemini-4-carbon");
+
+  test("on the shared Grok row, which pins xai, the closed label path refuses before any call or write", async () => {
+    const t = await ready();
+    restore();
+    try {
+      await expect(labelSend(t.reviews, t.s.post, "pilot", t.opts(ITEMS.labels))).rejects.toThrow(/^E_RM_LABELS x-ai\/grok-4\.7 has no price row pinned to amazon-bedrock alone/);
+      expect(labelCalls(t)).toEqual([]);
+      expect(existsSync(finalPath(t.s.post))).toBe(false);
+    } finally {
+      restore = withAsRunGrok();
+    }
+  });
   /** A fetch that answers the target review's label calls with plant(model, nth call to that model), else the stub's. */
   function on(t: Awaited<ReturnType<typeof ready>>, target: BatchReview, plant: (model: string, nth: number) => Response | null) {
     const seen: Record<string, number> = {};

@@ -6,7 +6,7 @@
 // fix commit or advisory; why_new=GEVA-590 Pilots table, change 1 items 1 to 3, change 2 sections 2 and 4; seam=rm-post's
 // keyless reads and its three paid batches on a stub upstream behind the real metering proxy and a temporary ledger;
 // no_claim=that real sessions look like these planted ones, which only the pilot shows
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { readItem } from "../../../src/runner/ledger/record.ts";
@@ -17,9 +17,14 @@ import { assertSafe, pilotReadout, renderReadout } from "../../../lanes/review-m
 import { finalPath, judgeSend, labelOrder, labelSend, pilotBatch, secondReadSend } from "../../../lanes/review-models/post/send.ts";
 import { CHECK_LINE } from "../../../lanes/review-models/score/frozen.ts";
 import { labelPrompt, type FinalRow } from "../../../lanes/review-models/score/labels.ts";
-import { DRY_ENV, ITEMS, plant, upstream } from "./fixture.ts";
+import { DRY_ENV, ITEMS, plant, upstream, withAsRunGrok } from "./fixture.ts";
 
 describe("rm-post end to end on a planted pilot (keyless)", () => {
+  let restore = () => {};
+  beforeAll(() => {
+    restore = withAsRunGrok();
+  });
+  afterAll(() => restore());
   test("contamination, second read, judge, labels and the readout, with one planted failure per kind", async () => {
     const s = plant();
     const up = upstream();

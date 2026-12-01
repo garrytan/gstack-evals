@@ -144,8 +144,8 @@ describe("keyless preflights", () => {
     expect(() => plantTools({ input: [] }, PLANTED_WEB_SEARCH)).toThrow("E_USAGE");
   });
 
-  // Value: protects=a Carbon judge request routes and settles at the 2026-12-01 ceiling before any review spends; fails_when=the row, the routing or the settlement holds the intro rate; why_new=GEVA-590 section 10 item 6; seam=carbonRoutePreflight; no_claim=OpenRouter's live endpoint list
-  test("a Carbon judge request routes at $4 and $20 and settles there", async () => {
+  // Value: protects=a Carbon judge request routes and settles at the shared Carbon row before any review spends; fails_when=the row, the routing or the settlement drifts from that row, or settles at a lower reported cost; why_new=GEVA-590 section 10 item 6; seam=carbonRoutePreflight; no_claim=OpenRouter's live endpoint list
+  test("a Carbon judge request routes at the shared row's $2 and $10 and settles there", async () => {
     const report = await carbonRoutePreflight();
     expect(report.checks.filter((c) => !c.ok)).toEqual([]);
     expect(report.ok).toBe(true);
