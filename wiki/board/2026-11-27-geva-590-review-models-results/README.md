@@ -127,15 +127,18 @@ Everything here is an observation on one pin and one harness: gstack 284214fd, C
   5. A refused rerun's record names a folder that doesn't exist.
   6. Cell leases can't reopen on resume once spent.
   7. Visibility replies are not tied to the prompt they answered.
-- Fixes for eight more defects that the read-only review of this branch after its merge with main found in this eval's code, on paths the closure above does not shut. They are unresolved and nothing here fixes them; like the seven, each must be fixed before this eval runs again, and no run of it is permitted until then. The eight:
+- Fixes for eleven more defects that the read-only review of this branch after its merge with main found in this eval's code, on paths the closure above does not shut. They are unresolved and nothing here fixes them; like the seven, each must be fixed before this eval runs again, and no run of it is permitted until then. The eleven:
   1. rm-run items raises an item's cap on a named path from the recorded words alone, including on the full path that was still gated.
-  2. rm-supply's B-unit build removes a working directory named from an advisory id it does not validate, so a crafted id could point the removal outside it.
-  3. The unit settings strip keeps enabledPlugins and extraKnownMarketplaces, so a unit could still enable plugin hooks.
+  2. rm-supply removes working directories named from inputs it does not validate: the B-unit check from an advisory id, and the P-unit check and clone paths from a repository name, where only the first slash is replaced. A crafted id or name could point the removal outside the work directory.
+  3. The unit settings strip keeps env, fileSuggestion, enabledPlugins and extraKnownMarketplaces, so a unit could still set the session's environment, run a command or enable plugin hooks.
   4. review-units admits a prebuilt unit by git status, which does not see stripped settings restored under skip-worktree.
   5. A resumed run does not compare the voice web_search removal setting with the first run's, or put it in the session key.
   6. A resumed run does not compare the --unit-repos manifest digest, so a rebuilt unit set can reuse the old trees and refusals.
   7. A keyless run against a stub upstream labels its arms live in arm.json, so scoring cannot tell stub output from model output.
   8. The supply draw does not reject duplicate gate rows, so overlapping shards could count one bug twice toward the floor.
+  9. The contamination check can still run on its own, outside rm-post, and read records and write reports, though rm-post's contamination step is closed.
+  10. rm-post key, which is not closed, writes the answer key to any path it is given, the repository included, with default permissions, and a rerun mints new blind labels over the old key.
+  11. With --remove-voice-web-search, the metering proxy journals each removed tool's path, made of the request's own property names, unmasked and unbounded.
 
 ## Records
 
