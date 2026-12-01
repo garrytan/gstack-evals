@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runBatch, type BatchOptions } from "../../lanes/decision-routing/host/controller.ts";
 import { LocalLedger } from "../../src/runner/ledger/local.ts";
-import { CHAT_PRICES, openRouterRouting, priceRequest, quoteClientValue, reservationMicros, sseUsage, TOOL_USE_SYSTEM_TOKENS, UNKNOWN_CHAIN_CONTEXT_TOKENS, usageCost } from "../../src/runner/pricing/prices.ts";
+import { CHAT_PRICES, openRouterRouting, PriceError, priceRequest, quoteClientValue, refuseRequestShape, reservationMicros, sseUsage, TOOL_USE_SYSTEM_TOKENS, UNKNOWN_CHAIN_CONTEXT_TOKENS, usageCost } from "../../src/runner/pricing/prices.ts";
 import { isTrialNetworkHost, MeteringProxy, problem, ProxyControl, reconcileJournal, routable, scrubbedCause, type BindRequest, type ProxyOptions } from "../../src/runner/proxy/metering-proxy.ts";
 import type { CallOutcome, CellAttempt, LedgerReply, Reservation, ReservationLedger } from "../../src/types.ts";
 
@@ -2368,6 +2368,123 @@ describe("free POST routes and the request-shape refusals (containment tightenin
     expect(t.journal().map(l => [l.code, l.slot, l.reason])).toEqual(cases.map(([, , slot, reason]) => ["E_SLOT_DENIED", slot, reason]));
     expect(readFileSync(join(t.dir, "journal.ndjson"), "utf8")).not.toMatch(/SEALED|OPEN-SLOT/);
     expect(t.calls).toHaveLength(0);
+  });
+
+  // Value: protects=OpenRouter requests cannot explicitly enable upstream prompt storage outside custody: store set to anything other than false (true, "true", 1, 0, null, "false") is refused with PriceError and HTTP 402 E_ALLOWANCE before forwarding across chat, Responses, Messages and count_tokens routes, while store: false, omitted store and non-OpenRouter providers pass unchanged; fails_when=a non-false store value reaches OpenRouter, or store: false / omitted store / OpenAI routes break; why_new=custody review flagged OpenRouter store prompt retention; seam=refuseRequestShape through priceRequest and MeteringProxy.forward; no_claim=upstream endpoint retention defaults when store is omitted
+  test("OpenRouter store other than false is refused before forwarding across routes, while false or omitted passes", async () => {
+    const want = "OpenRouter's store field enables upstream prompt retention outside custody and must be false or omitted";
+    const bad: unknown[] = [true, "true", 1, 0, null, "false"];
+    for (const value of bad) {
+      let direct: unknown;
+      try {
+        refuseRequestShape("openrouter", { store: value });
+      } catch (e) {
+        direct = e;
+      }
+      expect(direct).toBeInstanceOf(PriceError);
+      expect((direct as Error).message).toBe(want);
+      expect(() => priceRequest("openrouter", { model: PARTICLE, messages: [{ role: "user", content: "hi" }], store: value }, 1000)).toThrow(want);
+    }
+    expect(() => refuseRequestShape("openrouter", { store: false })).not.toThrow();
+    expect(() => refuseRequestShape("openrouter", {})).not.toThrow();
+    expect(priceRequest("openrouter", { model: PARTICLE, messages: [{ role: "user", content: "hi" }], store: false }, 1000).provider).toBe("openrouter");
+    expect(priceRequest("openrouter", { model: PARTICLE, messages: [{ role: "user", content: "hi" }] }, 1000).provider).toBe("openrouter");
+    for (const provider of ["openai", "anthropic", "typesafe"] as const) {
+      expect(() => refuseRequestShape(provider, { store: true })).not.toThrow();
+      expect(() => refuseRequestShape(provider, { store: false })).not.toThrow();
+    }
+
+    const t = setup(() => ok({ input_tokens: 10, output_tokens: 5 }));
+    const a = t.bind({ models: [`openrouter:${PARTICLE}`, "openai:gpt-6.1-sol"] });
+    const routes: Array<[string, Record<string, unknown>]> = [
+      ["/openrouter/v1/chat/completions", { model: PARTICLE, messages: [{ role: "user", content: "hi" }] }],
+      ["/openrouter/v1/responses", { model: PARTICLE, input: "hi" }],
+      ["/openrouter/v1/messages", { model: PARTICLE, max_tokens: 100, messages: [{ role: "user", content: "hi" }] }],
+      [ESTIMATE, { model: PARTICLE, messages: [{ role: "user", content: "hi" }] }],
+    ];
+    for (const [path, base] of routes) {
+      for (const value of bad) {
+        const res = await expectProblem(await t.call(a.slot, a.token, path, { ...base, store: value }), 402, "E_ALLOWANCE");
+        expect(res.detail).toBe(`E_ALLOWANCE: metering proxy: unpriced request refused: ${want}`);
+      }
+    }
+    expect(t.calls).toHaveLength(0);
+    expect(t.ledger.reservations.size).toBe(0);
+    expect(t.journal().filter(l => l.estimated)).toHaveLength(0);
+
+    for (const [path, base] of routes) {
+      expect((await t.call(a.slot, a.token, path, { ...base, store: false })).status).toBe(200);
+      expect((await t.call(a.slot, a.token, path, base)).status).toBe(200);
+    }
+    expect(t.calls.map(c => ["store" in c.body, c.body.store])).toEqual([
+      [true, false],
+      [false, undefined],
+      [true, false],
+      [false, undefined],
+      [true, false],
+      [false, undefined],
+    ]);
+    expect((await t.call(a.slot, a.token, "/openai/v1/responses", { model: "gpt-6.1-sol", input: "hi", store: false })).status).toBe(200);
+    expect((await t.call(a.slot, a.token, "/openai/v1/responses", { model: "gpt-6.1-sol", input: "hi", store: true })).status).toBe(200);
+    expect((await t.call(a.slot, a.token, "/openai/v1/responses", { model: "gpt-6.1-sol", input: "hi" })).status).toBe(200);
+  });
+
+  // Value: protects=OpenRouter's store refusal uses a fixed reason that never echoes hostile strings, exponent-notation numeric markers or slot markers into the 402 or journal, and runs after earlier checks so mixed-field refusals keep their prior messages; fails_when=a client store value (including 1e6 for numeric marker 1000000) reaches the 402 or journal, or the store check shadows an earlier OpenRouter or MCP refusal; why_new=custody review and cross-family outside review (numeric marker echo via exponent notation and MCP refusal precedence); seam=refuseRequestShape's OpenRouter store check through MeteringProxy.refuse; no_claim=other refusals that quote client tokens
+  test("OpenRouter store refusal never echoes client values or numeric markers and keeps prior refusal precedence", async () => {
+    const want = "E_ALLOWANCE: metering proxy: unpriced request refused: OpenRouter's store field enables upstream prompt retention outside custody and must be false or omitted";
+    const hostile: unknown[] = ["L".repeat(200), "HIDDEN FACT: 42", "line1\nINJECTED", { x: "OBJSECRET" }, 1e6];
+    // pregate-literal: cap=41 this test's own number, not the office-hours rewrite ledger's cap
+    const never = ["L".repeat(41), "HIDDEN FACT", "INJECTED", "OBJSECRET", "1000000"];
+    const t = setup(() => ok({ input_tokens: 10, output_tokens: 5 }));
+    const a = t.bind({ models: [`openrouter:${PARTICLE}`] });
+    for (const h of hostile) {
+      for (const path of ["/openrouter/v1/chat/completions", "/openrouter/v1/responses", ESTIMATE]) {
+        const body = path === "/openrouter/v1/responses" ? { model: PARTICLE, input: "hi", store: h } : { model: PARTICLE, messages: [{ role: "user", content: "hi" }], store: h };
+        const res = await expectProblem(await t.call(a.slot, a.token, path, body), 402, "E_ALLOWANCE");
+        expect(res.detail).toBe(want);
+        for (const s of never) expect(res.detail).not.toContain(s);
+      }
+    }
+    const journal = readFileSync(join(t.dir, "journal.ndjson"), "utf8");
+    for (const s of never) expect(journal).not.toContain(s);
+    expect(t.calls).toHaveLength(0);
+
+    const CANARY = "DRCANARY-00112233445566778899aabbccddeeff";
+    const NUM_MARKER = "1000000";
+    const LONG = "authx_rejects_expired_token";
+    const marked = setup(() => ok({ input_tokens: 10, output_tokens: 5 }), { allowanceCode: "DR_ALLOWANCE_STOP" });
+    const b = marked.bind({ models: [`openrouter:${PARTICLE}`], forbidden_markers: [CANARY, NUM_MARKER, LONG], canary: CANARY });
+    const rawExp = `{"model":"${PARTICLE}","messages":[{"role":"user","content":"hi"}],"store":1e6}`;
+    for (const path of ["/openrouter/v1/chat/completions", ESTIMATE]) {
+      const res = await expectProblem(
+        await fetch(`http://127.0.0.1:${marked.proxy.port}/${b.slot}${path}`, { method: "POST", headers: { authorization: `Bearer ${b.token}`, "content-type": "application/json" }, body: rawExp }),
+        402,
+        "E_ALLOWANCE",
+      );
+      expect(res.detail).toBe(want);
+      const resStr = await expectProblem(await marked.call(b.slot, b.token, path, { model: PARTICLE, messages: [{ role: "user", content: "hi" }], store: LONG }), 402, "E_ALLOWANCE");
+      expect(resStr.detail).toBe(want);
+    }
+    const expectedReason = "unpriced request refused: OpenRouter's store field enables upstream prompt retention outside custody and must be false or omitted";
+    const markedRefusals = marked.journal().filter(l => l.kind === "refusal");
+    expect(markedRefusals).toHaveLength(4);
+    for (const entry of markedRefusals) expect(entry.reason).toBe(expectedReason);
+    const markedJournal = readFileSync(join(marked.dir, "journal.ndjson"), "utf8");
+    for (const piece of [NUM_MARKER, LONG]) expect(markedJournal).not.toContain(piece);
+    expect(marked.calls).toHaveLength(0);
+
+    expect(() => priceRequest("openrouter", { model: PARTICLE, messages: [], plugins: [{ id: "web" }], store: true }, 1000)).toThrow(
+      "OpenRouter's plugins field can reach other models, tiers, stored input or paid tools that the price row does not cover",
+    );
+    expect(() => priceRequest("openrouter", { model: PARTICLE, messages: [{ role: "user", content: [{ type: "file", file: { filename: "a.pdf", file_data: "data:application/pdf;base64,JVBERi0=" } }] }], store: true }, 1000)).toThrow(
+      "a file part can be fetched from a URL or parsed by paid OCR, which the request's bytes do not bound",
+    );
+    expect(() => priceRequest("openrouter", { model: PARTICLE, messages: [], mcp_servers: [], store: true }, 1000)).toThrow(
+      "mcp_servers has the provider call remote MCP servers, which run outside the sandbox and the request's bytes",
+    );
+    expect(() => priceRequest("openrouter", { model: PARTICLE, messages: [], tools: [toolset], store: true }, 1000)).toThrow(
+      "the MCP toolset mcp_toolset has the provider run a remote MCP server's tools, outside the sandbox and the request's bytes",
+    );
   });
 });
 
