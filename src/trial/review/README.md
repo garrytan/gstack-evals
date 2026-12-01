@@ -155,9 +155,14 @@ Every default keeps a frozen preregistration's run as it was: same options, same
   `stops`, so a completed grid with an isolated timeout, upstream failure or malformed output exits 0 instead of 2 while
   `CAP_STOP` and `E_CACHE_STALE` still exit 10 and 2.
 - `--no-retain-trees`: skips archiving each built unit tree tarball under `<state>/retained/trees` and deletes each
-  built `<out>/units/<task>/tree` once its planned cells settle (plus any remaining trees and `<out>/units/.scratch`
-  on exit, including cap stops and errors), keeping `unit.json`, `units.json` and `tree_sha256` intact so peak disk
+  built `<out>/units/<task>/tree` once its planned cells settle (plus unstarted unit trees and `<out>/units/.scratch`
+  on exit, including cap stops and errors, while preserving partially-settled unit trees so `--resume` reuses their
+  exact `tree_sha256` without `E_CACHE_STALE`), keeping `unit.json`, `units.json` and `tree_sha256` intact so peak disk
   stays bounded and `--resume` can skip rebuilding already-settled units.
+- `--strip-arm-bundles`: trims each gstack stack arm's installed checkout after `./setup` to the target skill bundle,
+  its transitively referenced cross-skill/docs/scripts/lib/bin files, host hooks, and core harness bins (removing
+  `.git/`, tests, `*.tmpl`, changelogs, and unrelated skills). Off by default so frozen runs keep identical `arm_tree`
+  session keys; recorded in `run.json`, checked on `--resume`, and refused alongside `--render`.
 - `--cap-stops`, code units only: cap stops (below). Off by default.
 - `--arm-voice <arm>=<model>`, repeatable, on a gstack stack arm, host claude and code units: the arm's second-model
   voice in every cell, in place of the default (gpt-6.1-sol in an Opus cell, none in any other). The voice needs an

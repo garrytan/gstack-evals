@@ -91,7 +91,7 @@
 //   path, or a dangling one at or above the sink, is refused too. Both checks run before any session.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { insideRepo } from "../../../lanes/review-noloss/suite.ts";
 import { BACKGROUND_WAIT_MS, MAX_TURNS, type SystemPrompt } from "../../adapters/claude-code/driver.ts";
@@ -418,15 +418,58 @@ export function readReviewJournal(out: string): Map<string, ReviewEntry> {
   return map;
 }
 
+/**
+ * Deletes a unit tree (or .scratch) strictly inside unitsRoot, refusing if unitsRoot or any path segment down to
+ * target is a symlink or if realpathSync(target) escapes realpathSync(unitsRoot).
+ */
+export function removeSafeUnitTree(unitsRoot: string, target: string): boolean {
+  const rootAbs = resolve(unitsRoot);
+  const rootSt = lstatSync(rootAbs, { throwIfNoEntry: false });
+  if (!rootSt || !rootSt.isDirectory() || rootSt.isSymbolicLink()) return false;
+  const targetAbs = resolve(target);
+  const rel = relative(rootAbs, targetAbs);
+  if (!rel || rel.startsWith("..") || isAbsolute(rel)) return false;
+  let cur = rootAbs;
+  for (const part of rel.split(sep)) {
+    if (!part || part === ".") continue;
+    cur = join(cur, part);
+    const st = lstatSync(cur, { throwIfNoEntry: false });
+    if (!st) return false;
+    if (st.isSymbolicLink()) return false;
+  }
+  let realRoot: string;
+  let realTarget: string;
+  try {
+    realRoot = realpathSync(rootAbs);
+    realTarget = realpathSync(targetAbs);
+  } catch {
+    return false;
+  }
+  const realRel = relative(realRoot, realTarget);
+  if (!realRel || realRel.startsWith("..") || isAbsolute(realRel)) return false;
+  removeTree(targetAbs);
+  return true;
+}
+
 async function pool<T, R>(items: readonly T[], n: number, fn: (item: T) => Promise<R>): Promise<R[]> {
   const out: R[] = new Array(items.length);
   let next = 0;
+  const failure: { set: boolean; error: unknown } = { set: false, error: undefined };
   await Promise.all(Array.from({ length: Math.max(1, Math.min(n, items.length)) }, async () => {
-    while (next < items.length) {
+    while (!failure.set && next < items.length) {
       const i = next++;
-      out[i] = await fn(items[i]!);
+      try {
+        out[i] = await fn(items[i]!);
+      } catch (error) {
+        if (!failure.set) {
+          failure.set = true;
+          failure.error = error;
+        }
+        return;
+      }
     }
   }));
+  if (failure.set) throw failure.error;
   return out;
 }
 
@@ -437,6 +480,35 @@ interface Planned {
 }
 
 export async function runReviewUnits(o: ReviewRunInput, rig: HostRig, log: (line: string) => void = () => {}): Promise<ReviewRun> {
+  const unitsRoot = resolve(o.out, "units");
+  const plannedByUnit = new Map<string, string[]>();
+  for (const u of o.units) {
+    const ids: string[] = [];
+    for (let pass = 1; pass <= o.passes; pass++) {
+      for (const arm of o.arms) {
+        for (const model of o.armModels?.[arm.name] ?? o.models) {
+          ids.push(reviewCellId({ model, arm: arm.name, unit: u.unit.id, pass }));
+        }
+      }
+    }
+    plannedByUnit.set(u.unit.id, ids);
+  }
+  const settledCells = new Set<string>(o.reuse ? [...o.reuse.keys()] : []);
+  const isUnitComplete = (unitId: string) => (plannedByUnit.get(unitId) ?? []).every((id) => settledCells.has(id));
+  const isUnitPartial = (unitId: string) => {
+    const ids = plannedByUnit.get(unitId) ?? [];
+    let done = 0;
+    for (const id of ids) if (settledCells.has(id)) done++;
+    return done > 0 && done < ids.length;
+  };
+  const cleanNonPartialTrees = () => {
+    if (!o.cleanUnitTrees) return;
+    for (const u of o.units) {
+      if (!isUnitPartial(u.unit.id)) removeSafeUnitTree(unitsRoot, u.tree);
+    }
+    removeSafeUnitTree(unitsRoot, join(unitsRoot, ".scratch"));
+  };
+  try {
   const env = o.env ?? process.env;
   const stops: ReviewRun["stops"] = [];
   const stale: CacheStop[] = [];
@@ -594,6 +666,11 @@ export async function runReviewUnits(o: ReviewRunInput, rig: HostRig, log: (line
   }
   const carried = ceo || pv ? [...readCeoStops(o.out)].filter(([id]) => !entries.has(id)).map(([, c]) => c) : [];
   const settled = new Set([...entries.keys(), ...carried.map((c) => reviewCellId(c.cell))]);
+  settledCells.clear();
+  for (const id of settled) settledCells.add(id);
+  if (o.cleanUnitTrees) {
+    for (const u of o.units) if (isUnitComplete(u.unit.id)) removeSafeUnitTree(unitsRoot, u.tree);
+  }
 
   const unitsJson = pv ? JSON.stringify({ schema_version: 1, suite: o.suite, lens: PV_LENS, told_sha256: PV_TEMPLATE_SHA256, parser_sha256: PV_PARSER_SHA256, pv: { family: pv.family, fallback: pv.fallback, passes: o.passes, arms: o.arms.map((a) => ({ name: a.name, told: a.told, models: [...modelsOf(a.name)] })), units: o.units.map((u) => ({ id: u.unit.id, task: u.task, tree_sha256: u.tree_sha256 })) } }, null, 2) + "\n" : JSON.stringify({ schema_version: 1, suite: o.suite, told_sha256: ceo ? CEO_TEMPLATE_SHA256 : toldSha, parser_sha256: ceo ? CEO_PARSER_SHA256 : plan ? PLAN_PARSER_SHA256 : PARSER_SHA256, units: o.units.map((u) => ({ id: u.unit.id, repo: u.unit.repo, pr: u.unit.pr, task: u.task, head: u.unit.head, base: u.unit.base, base_branch: u.base_branch, merge_base: u.merge_base, tree_sha256: u.tree_sha256, retained: u.retained ?? null, instructions: u.instructions, check: u.check ?? null, ...(u.pr_text !== undefined ? { pr_sha256: sha256(u.pr_text) } : {}) })) }, null, 2) + "\n";
   mkdirSync(o.out, { recursive: true });
@@ -724,32 +801,21 @@ export async function runReviewUnits(o: ReviewRunInput, rig: HostRig, log: (line
     ran++;
     progress = recordSession(progress, cellName(cell), pvSession ? PV_PROGRESS[pvSession.end_state ?? "missing"] : ceoOutcome ? CEO_PROGRESS[ceoOutcome.end_state] : plan ? PROGRESS[planScore(entry)] : kind === "timeout" ? "timeout" : parse.kind === "findings" ? "pass" : parse.kind === "incomplete" ? "missing" : "fail", wall / 1000 / ran, o.parallel);
     writeProgress(o.out, progress);
-    if (kind !== "cap_stop") appendFileSync(journal, JSON.stringify(entry) + "\n");
-    else appendFileSync(capStopFile(o.out), JSON.stringify({ cell, at: new Date().toISOString() }) + "\n");
+    if (kind !== "cap_stop") {
+      appendFileSync(journal, JSON.stringify(entry) + "\n");
+      settledCells.add(reviewCellId(cell));
+    } else {
+      appendFileSync(capStopFile(o.out), JSON.stringify({ cell, at: new Date().toISOString() }) + "\n");
+    }
     return entry;
   };
 
-  const unitsRoot = resolve(o.out, "units");
-  const cleanTree = (tree: string) => {
-    const rel = relative(unitsRoot, resolve(tree));
-    if (rel && !rel.startsWith("..") && !isAbsolute(rel)) removeTree(tree);
-  };
-  const remainingByUnit = new Map<string, number>();
-  if (o.cleanUnitTrees) {
-    for (const u of o.units) remainingByUnit.set(u.unit.id, 0);
-    for (const p of planned.values()) {
-      if (!settled.has(reviewCellId(p.cell))) remainingByUnit.set(p.unit.unit.id, (remainingByUnit.get(p.unit.unit.id) ?? 0) + 1);
-    }
-    for (const u of o.units) if ((remainingByUnit.get(u.unit.id) ?? 0) === 0) cleanTree(u.tree);
-  }
   const runCell = async (p: Planned): Promise<ReviewEntry> => {
     try {
       return await session(p);
     } finally {
-      if (o.cleanUnitTrees) {
-        const left = (remainingByUnit.get(p.unit.unit.id) ?? 1) - 1;
-        remainingByUnit.set(p.unit.unit.id, left);
-        if (left <= 0) cleanTree(p.unit.tree);
+      if (o.cleanUnitTrees && isUnitComplete(p.unit.unit.id)) {
+        removeSafeUnitTree(unitsRoot, p.unit.tree);
       }
     }
   };
@@ -757,34 +823,27 @@ export async function runReviewUnits(o: ReviewRunInput, rig: HostRig, log: (line
   const per = Math.max(1, Math.floor(o.parallel / width));
   const capCells: { cell: ReviewCell; how: "stopped" | "unstarted"; usd?: number; wall_s?: number | null }[] = [...carried];
   const unstarted = (from: number) => groups.slice(from).flat().filter((p) => !settled.has(reviewCellId(p.cell))).map((p) => ({ cell: p.cell, how: "unstarted" as const }));
-  try {
-    for (let i = 0; i < groups.length; i += per) {
-      const fresh = groups.slice(i, i + per).flat().filter((p) => !settled.has(reviewCellId(p.cell)));
-      if (!fresh.length) continue;
-      const worst = fresh.reduce((s, p) => s + allowanceOf(p.cell.arm, p.cell.model), 0) * (pv ? 2 : 1);
-      if (o.cap !== null && spent + worst > o.cap) {
-        stops.push({ code: "CAP_STOP", message: "the next round's worst case (" + fresh.length + " sessions at their allowance) does not fit under the cap" });
-        appendFileSync(capStopFile(o.out), JSON.stringify({ cell: null, at: new Date().toISOString() }) + "\n");
-        capCells.push(...unstarted(i));
-        break;
-      }
-      const over = Object.entries(o.cellCaps ?? {}).filter(([id, cap]) => (cellSpent.get(id) ?? 0) + fresh.filter((p) => armId(p.cell.arm, p.cell.model) === id).reduce((s, p) => s + allowanceOf(p.cell.arm, p.cell.model), 0) > cap);
-      if (over.length) {
-        stops.push({ code: "CAP_STOP", message: "the next round's worst case does not fit under the cap of " + over.map(([id, cap]) => id + " (" + usd(cellSpent.get(id) ?? 0) + " spent of " + usd(cap) + ")").join(", ") });
-        capCells.push(...unstarted(i));
-        break;
-      }
-      const done = await pool(fresh, o.parallel, runCell);
-      if (done.some((e) => e.record.termination.kind === "cap_stop")) {
-        stops.push({ code: "CAP_STOP", message: "the proxy stopped a session at the cap" });
-        capCells.push(...done.filter((e) => e.record.termination.kind === "cap_stop").map((e) => ({ cell: e.cell, how: "stopped" as const, usd: e.pv?.usd ?? (e.record.cost_micros ?? 0) / 1_000_000, wall_s: e.ceo_outcome?.wall_s ?? e.pv?.wall_s ?? null })), ...unstarted(i + per));
-        break;
-      }
+  for (let i = 0; i < groups.length; i += per) {
+    const fresh = groups.slice(i, i + per).flat().filter((p) => !settled.has(reviewCellId(p.cell)));
+    if (!fresh.length) continue;
+    const worst = fresh.reduce((s, p) => s + allowanceOf(p.cell.arm, p.cell.model), 0) * (pv ? 2 : 1);
+    if (o.cap !== null && spent + worst > o.cap) {
+      stops.push({ code: "CAP_STOP", message: "the next round's worst case (" + fresh.length + " sessions at their allowance) does not fit under the cap" });
+      appendFileSync(capStopFile(o.out), JSON.stringify({ cell: null, at: new Date().toISOString() }) + "\n");
+      capCells.push(...unstarted(i));
+      break;
     }
-  } finally {
-    if (o.cleanUnitTrees) {
-      for (const u of o.units) cleanTree(u.tree);
-      removeTree(join(o.out, "units", ".scratch"));
+    const over = Object.entries(o.cellCaps ?? {}).filter(([id, cap]) => (cellSpent.get(id) ?? 0) + fresh.filter((p) => armId(p.cell.arm, p.cell.model) === id).reduce((s, p) => s + allowanceOf(p.cell.arm, p.cell.model), 0) > cap);
+    if (over.length) {
+      stops.push({ code: "CAP_STOP", message: "the next round's worst case does not fit under the cap of " + over.map(([id, cap]) => id + " (" + usd(cellSpent.get(id) ?? 0) + " spent of " + usd(cap) + ")").join(", ") });
+      capCells.push(...unstarted(i));
+      break;
+    }
+    const done = await pool(fresh, o.parallel, runCell);
+    if (done.some((e) => e.record.termination.kind === "cap_stop")) {
+      stops.push({ code: "CAP_STOP", message: "the proxy stopped a session at the cap" });
+      capCells.push(...done.filter((e) => e.record.termination.kind === "cap_stop").map((e) => ({ cell: e.cell, how: "stopped" as const, usd: e.pv?.usd ?? (e.record.cost_micros ?? 0) / 1_000_000, wall_s: e.ceo_outcome?.wall_s ?? e.pv?.wall_s ?? null })), ...unstarted(i + per));
+      break;
     }
   }
   if (carried.length && !stops.some((s) => s.code === "CAP_STOP")) stops.push({ code: "CAP_STOP", message: carried.length + " cell" + (carried.length === 1 ? "" : "s") + " a cap stop ended before this resume, carried with " + (carried.length === 1 ? "its" : "their") + " settled spend and never retried" });
@@ -923,4 +982,7 @@ export async function runReviewUnits(o: ReviewRunInput, rig: HostRig, log: (line
 
   const copied = "sink" in sink && sink.sink ? copyToSink(o.out, receipts, sink.sink) : [];
   return result(armDirs, copied);
+  } finally {
+    cleanNonPartialTrees();
+  }
 }

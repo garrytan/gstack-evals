@@ -347,6 +347,27 @@ describe("review-units --host codex (keyless)", () => {
       expect(qMismatchDrop.err).toMatch(/^E_CACHE_STALE .*reservation queue on.*gives off/);
       const qMatch = await run([...base, "--resume", "--no-voice", "--queue-reservations"]);
       expect(qMatch.code).toBe(0);
+
+      // --strip-arm-bundles: accepted on dry-run, refused with --render, and checked on --resume.
+      const stripDry = await run([...base, "--strip-arm-bundles"]);
+      expect(stripDry.code).toBe(0);
+      expect(stripDry.out).toContain("--strip-arm-bundles");
+      const withGstack = base.map((a) => (a === "none" ? a : a));
+      const armsIdx = withGstack.indexOf("--arms");
+      const gstackBase = [...withGstack.slice(0, armsIdx + 2), "gstack=garrytan/gstack@" + "a".repeat(40), ...withGstack.slice(armsIdx + 2)];
+      const stripRender = await run([...gstackBase, "--strip-arm-bundles", "--render", "gstack=unattended"]);
+      expect(stripRender.code).toBe(2);
+      expect(stripRender.err).toMatch(/^E_USAGE .*--strip-arm-bundles cannot be combined with --render/);
+      writeFileSync(join(out, "run.json"), JSON.stringify({ run_id: "review-units-prior", voice: false }) + "\n");
+      const stripMismatchAdd = await run([...base, "--resume", "--no-voice", "--strip-arm-bundles"]);
+      expect(stripMismatchAdd.code).toBe(2);
+      expect(stripMismatchAdd.err).toMatch(/^E_CACHE_STALE .*arm bundle stripping off.*gives on/);
+      writeFileSync(join(out, "run.json"), JSON.stringify({ run_id: "review-units-prior", voice: false, strip_arm_bundles: true }) + "\n");
+      const stripMismatchDrop = await run([...base, "--resume", "--no-voice"]);
+      expect(stripMismatchDrop.code).toBe(2);
+      expect(stripMismatchDrop.err).toMatch(/^E_CACHE_STALE .*arm bundle stripping on.*gives off/);
+      const stripMatch = await run([...base, "--resume", "--no-voice", "--strip-arm-bundles"]);
+      expect(stripMatch.code).toBe(0);
     } finally {
       removeTree(dir);
     }

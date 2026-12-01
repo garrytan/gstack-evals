@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { installArms, localInstaller } from "../../../src/arms/install.ts";
@@ -27,25 +27,77 @@ function makeFakeGstackRepo(dir: string): string {
   write(dir, "AGENTS.md", "# repo agents\n");
   write(dir, "CLAUDE.md", "# repo claude\n");
   write(dir, "docs/architecture.md", "# internal doc\n");
+  write(dir, "docs/test-value-bar.md", "# Test value bar\n");
   write(dir, "test/ship-budget.test.ts", "expect(fixedBug).toBe(true);\n");
   write(dir, "browse/test/cookie.test.ts", "expect(cookieFix).toBe(true);\n");
-  write(dir, "review/SKILL.md", "---\nname: review\ndescription: review skill\n---\nRun bin/gstack-review-log and bin/gstack-skill-start\n");
+  write(
+    dir,
+    "review/SKILL.md",
+    [
+      "---",
+      "name: review",
+      "description: review skill",
+      "---",
+      "Read ~/.claude/skills/gstack/docs/test-value-bar.md and ~/.claude/skills/gstack/review/checklist.md",
+      "Run bin/gstack-review-log, bin/gstack-question-log, and bin/gstack-skill-start",
+      "Never leak ~/.claude/skills/gstack/test/ship-budget.test.ts or ~/.claude/skills/gstack/CHANGELOG.md",
+    ].join("\n") + "\n",
+  );
   write(dir, "review/SKILL.md.tmpl", "TEMPLATE SOURCE MUST NOT SHIP\n");
+  write(dir, "review/checklist.md", "# Review Checklist\n");
   write(dir, "review/sections/review-army.md", "# Review Army\n");
   write(dir, "review/sections/review-army.md.tmpl", "SECTION TEMPLATE MUST NOT SHIP\n");
   write(dir, "review/specialists/security.md", "# Security specialist\n");
-  write(dir, "autoplan/SKILL.md", "---\nname: autoplan\ndescription: unrelated skill\n---\n");
-  write(dir, "hosts/claude/hooks/route-hook", "#!/usr/bin/env bun\nimport { sharedHelper } from '../../../lib/hook-helper.ts';\nconsole.log(sharedHelper());\n", 0o755);
+  write(
+    dir,
+    "ship/SKILL.md",
+    [
+      "---",
+      "name: ship",
+      "description: ship skill",
+      "---",
+      "Read ~/.claude/skills/gstack/review/checklist.md and ~/.claude/skills/gstack/review/specialists/*.md",
+    ].join("\n") + "\n",
+  );
+  write(
+    dir,
+    "autoplan/SKILL.md",
+    [
+      "---",
+      "name: autoplan",
+      "description: autoplan skill",
+      "---",
+      "Read ~/.claude/skills/gstack/plan-ceo-review/SKILL.md",
+    ].join("\n") + "\n",
+  );
+  write(
+    dir,
+    "plan-ceo-review/SKILL.md",
+    [
+      "---",
+      "name: plan-ceo-review",
+      "description: ceo review skill",
+      "---",
+      "Read ~/.claude/skills/gstack/plan-ceo-review/sections/review-sections.md",
+    ].join("\n") + "\n",
+  );
+  write(dir, "plan-ceo-review/sections/review-sections.md", "# CEO Review Sections\n");
+  write(dir, "plan-ceo-review/SKILL.md.tmpl", "TEMPLATE MUST NOT SHIP\n");
+  write(dir, "hosts/claude/hooks/route-hook", "#!/usr/bin/env bun\nimport '../../../lib/side-effect-init.ts';\nimport { sharedHelper } from '../../../lib/hook-helper.ts';\nconsole.log(sharedHelper());\n", 0o755);
   write(dir, "hosts/codex/hooks/codex-hook.ts", "export const ok = true;\n");
+  write(dir, "lib/side-effect-init.ts", "export const sideEffectLoaded = true;\n");
   write(dir, "lib/hook-helper.ts", "export const sharedHelper = () => 'hook-ok';\n");
   write(dir, "lib/review-helper.ts", "export const reviewHelper = () => 'review-ok';\n");
   write(dir, "lib/ship-budget.ts", "// post-fix production code from another PR\nexport const leak = true;\n");
   write(dir, "lib/pregate/import-graph.ts", "export const unrelated = true;\n");
   write(dir, "scripts/question-registry.ts", "export const QUESTIONS = [];\n");
+  write(dir, "scripts/psychographic-signals.ts", "export const SIGNALS = {};\n");
   write(dir, "scripts/skill-bin-drift.ts", "// post-fix script from another PR\nexport const drift = true;\n");
   write(dir, "bin/gstack-state-root.sh", "GSTACK_STATE_ROOT=ok\n", 0o755);
   write(dir, "bin/gstack-skill-start", "#!/usr/bin/env bash\n. \"\$(dirname \"\$0\")/gstack-state-root.sh\"\nexec bun \"\$SCRIPT_DIR/../lib/review-helper.ts\"\n", 0o755);
-  write(dir, "bin/gstack-review-log", "#!/usr/bin/env bun\nimport { reviewHelper } from '../lib/review-helper.ts';\nconsole.log(reviewHelper());\n", 0o755);
+  write(dir, "bin/gstack-review-log", "#!/usr/bin/env bun\nimport '../lib/side-effect-init.ts';\nimport { reviewHelper } from '../lib/review-helper.ts';\nconsole.log(reviewHelper());\n", 0o755);
+  write(dir, "bin/gstack-question-log", "#!/usr/bin/env bash\nGSTACK_SCRIPTS_DIR=\"\$SCRIPT_DIR/../scripts\" bun -e \"await import(process.env.GSTACK_SCRIPTS_DIR + '/psychographic-signals.ts'); await import(process.env.GSTACK_SCRIPTS_DIR + '/question-registry.ts');\"\n", 0o755);
+  write(dir, "bin/gstack-hook-only", "#!/usr/bin/env bun\nconsole.log('hook-bin');\n", 0o755);
   write(dir, "bin/gstack-review-plan", "#!/usr/bin/env bun\nimport '../lib/ship-budget.ts';\n", 0o755);
   write(dir, "bin/gstack-doctor", "#!/usr/bin/env bun\nimport '../scripts/skill-bin-drift.ts';\n", 0o755);
   write(
@@ -66,8 +118,9 @@ function makeFakeGstackRepo(dir: string): string {
       "  mkdir -p \"\$HOME/.claude/skills\"",
       "  ln -sfn \"\$ROOT\" \"\$HOME/.claude/skills/gstack\"",
       "  ln -sfn \"\$ROOT/review\" \"\$HOME/.claude/skills/review\"",
+      "  ln -sfn \"\$ROOT/ship\" \"\$HOME/.claude/skills/ship\"",
       "  ln -sfn \"\$ROOT/autoplan\" \"\$HOME/.claude/skills/autoplan\"",
-      "  printf '{\"hooks\":{\"PreToolUse\":[\"~/.local/share/gstack/hosts/claude/hooks/route-hook\"]}}\n' > \"\$HOME/.claude/settings.json\"",
+      "  printf '{\"hooks\":{\"PreToolUse\":[\"~/.local/share/gstack/hosts/claude/hooks/route-hook\",\"~/.local/share/gstack/bin/gstack-hook-only\"]}}\n' > \"\$HOME/.claude/settings.json\"",
       "else",
       "  mkdir -p \"\$ROOT/.agents/skills/gstack-review\" \"\$ROOT/.agents/skills/gstack-autoplan\" \"\$HOME/.codex/skills\"",
       "  cp \"\$ROOT/review/SKILL.md\" \"\$ROOT/.agents/skills/gstack-review/SKILL.md\"",
@@ -94,7 +147,7 @@ function makeFakeGstackRepo(dir: string): string {
 }
 
 describe("gstack arm bundle stripping (Wave A1)", () => {
-  test("Claude installArms strips .git, tests, docs, *.tmpl, and unrelated repo files while keeping /review runnable", () => {
+  test("Claude installArms strips .git, tests, unreferenced docs, *.tmpl, and unrelated repo files while tracing side-effect imports, GSTACK_SCRIPTS_DIR, and single-file hook refs", () => {
     const root = makeTemp("gse-bundle-claude-");
     try {
       const repoDir = join(root, "gstack");
@@ -113,7 +166,8 @@ describe("gstack arm bundle stripping (Wave A1)", () => {
 
       const home = installed!.layers[0]!.src;
       const g = (p: string) => join(home, ".local/share/gstack", p);
-      // Stripped: .git, tests, changelogs, docs, templates, unrelated skills, unrelated bin/lib/scripts.
+      // Stripped: .git, tests, changelogs, unreferenced docs, templates, unrelated skills, unrelated bin/lib/scripts.
+      // Even though settings.json referenced gstack/bin/gstack-hook-only, sibling bin/gstack-doctor and bin/gstack-review-plan stay stripped.
       for (const dropped of [
         ".git",
         "CHANGELOG.md",
@@ -121,12 +175,13 @@ describe("gstack arm bundle stripping (Wave A1)", () => {
         "README.md",
         "AGENTS.md",
         "CLAUDE.md",
-        "docs",
+        "docs/architecture.md",
         "test",
         "browse",
         "review/SKILL.md.tmpl",
         "review/sections/review-army.md.tmpl",
         "autoplan",
+        "plan-ceo-review",
         "bin/gstack-review-plan",
         "bin/gstack-doctor",
         "lib/ship-budget.ts",
@@ -137,34 +192,83 @@ describe("gstack arm bundle stripping (Wave A1)", () => {
       }
       expect(existsSync(join(home, ".claude/skills/autoplan"))).toBe(false);
 
-      // Retained: target skill, hooks, core + referenced bins, transitive helpers, metadata, and target skill link.
+      // Retained: target skill, referenced docs, hooks, exact referenced hook bin, side-effect import, GSTACK_SCRIPTS_DIR deps, core + referenced bins, and metadata.
       for (const kept of [
         "VERSION",
         "ETHOS.md",
         "package.json",
+        "docs/test-value-bar.md",
         "review/SKILL.md",
+        "review/checklist.md",
         "review/sections/review-army.md",
         "review/specialists/security.md",
         "hosts/claude/hooks/route-hook",
+        "bin/gstack-hook-only",
+        "lib/side-effect-init.ts",
         "lib/hook-helper.ts",
         "lib/review-helper.ts",
         "scripts/question-registry.ts",
+        "scripts/psychographic-signals.ts",
         "bin/gstack-skill-start",
         "bin/gstack-state-root.sh",
         "bin/gstack-review-log",
+        "bin/gstack-question-log",
       ]) {
         expect(existsSync(g(kept))).toBe(true);
       }
       expect(existsSync(join(home, ".claude/skills/gstack/review/SKILL.md"))).toBe(true);
       expect(existsSync(join(home, ".claude/skills/review/SKILL.md"))).toBe(true);
 
-      // Retained bin and hook execute cleanly inside the stripped tree.
       const binRun = spawnSync(process.execPath, [g("bin/gstack-review-log")], { encoding: "utf8" });
       expect(binRun.status).toBe(0);
       expect(binRun.stdout.trim()).toBe("review-ok");
       const hookRun = spawnSync(process.execPath, [g("hosts/claude/hooks/route-hook")], { encoding: "utf8" });
       expect(hookRun.status).toBe(0);
       expect(hookRun.stdout.trim()).toBe("hook-ok");
+    } finally {
+      removeTree(root);
+    }
+  });
+
+  test("traces cross-skill markdown references transitively for ship and autoplan without keeping templates", () => {
+    const root = makeTemp("gse-bundle-cross-");
+    try {
+      const repoDir = join(root, "gstack");
+      const sha = makeFakeGstackRepo(repoDir);
+      const state = join(root, "state");
+
+      const [shipInstalled] = installArms({
+        host: "claude",
+        skill: null,
+        base: null,
+        skills: { gstack: "ship" },
+        arms: [{ name: "gstack", kind: "stack", stack: { repo: "garrytan/gstack", sha }, install: { claude: gstackArmInstall("claude", { skill: "ship" }) } }],
+        sources: [repoDir],
+        state,
+        runner: localInstaller(join(state, "ship")),
+      });
+      const shipG = (p: string) => join(shipInstalled!.layers[0]!.src, ".local/share/gstack", p);
+      expect(existsSync(shipG("ship/SKILL.md"))).toBe(true);
+      expect(existsSync(shipG("review/checklist.md"))).toBe(true);
+      expect(existsSync(shipG("review/specialists/security.md"))).toBe(true);
+      expect(existsSync(shipG("plan-ceo-review"))).toBe(false);
+
+      const [autoInstalled] = installArms({
+        host: "claude",
+        skill: null,
+        base: null,
+        skills: { gstack: "autoplan" },
+        arms: [{ name: "gstack", kind: "stack", stack: { repo: "garrytan/gstack", sha }, install: { claude: gstackArmInstall("claude", { skill: "autoplan" }) } }],
+        sources: [repoDir],
+        state,
+        runner: localInstaller(join(state, "autoplan")),
+      });
+      const autoG = (p: string) => join(autoInstalled!.layers[0]!.src, ".local/share/gstack", p);
+      expect(existsSync(autoG("autoplan/SKILL.md"))).toBe(true);
+      expect(existsSync(autoG("plan-ceo-review/SKILL.md"))).toBe(true);
+      expect(existsSync(autoG("plan-ceo-review/sections/review-sections.md"))).toBe(true);
+      expect(existsSync(autoG("plan-ceo-review/SKILL.md.tmpl"))).toBe(false);
+      expect(existsSync(autoG("review/specialists/security.md"))).toBe(false);
     } finally {
       removeTree(root);
     }
@@ -204,35 +308,41 @@ describe("gstack arm bundle stripping (Wave A1)", () => {
     }
   });
 
-  test("stripGstackBundle strips nested .git directories and preserves module render inputs when render=true", () => {
-    const home = makeTemp("gse-bundle-render-");
+  test("gstackArmInstall preserves set -e across compound baseCommand in sh -eu and sh", () => {
+    const home = makeTemp("gse-bundle-sete-");
+    try {
+      const root = join(home, ".local/share/gstack");
+      write(root, "CHANGELOG.md", "should-stay-if-base-fails\n");
+      write(root, "review/SKILL.md", "---\nname: review\n---\n");
+      const cmd = gstackArmInstall("claude", { skill: "review", baseCommand: "false; echo SHOULD_NOT_RUN" });
+      for (const flags of [["-eu", "-c", cmd], ["-c", cmd]]) {
+        const res = spawnSync("sh", flags, { env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home }, encoding: "utf8" });
+        expect(res.status).toBe(1);
+        expect(res.stdout).toBe("");
+        expect(existsSync(join(root, "CHANGELOG.md"))).toBe(true);
+      }
+    } finally {
+      removeTree(home);
+    }
+  });
+
+  test("stripGstackBundle strips nested .git inside node_modules while preserving package files", () => {
+    const home = makeTemp("gse-bundle-nm-");
     try {
       const root = join(home, ".local/share/gstack");
       write(root, ".git/HEAD", "ref: refs/heads/main\n");
       write(root, "node_modules/pkg/.git/HEAD", "ref: refs/heads/main\n");
       write(root, "node_modules/pkg/index.js", "module.exports = 1;\n");
-      write(root, "CHANGELOG.md", "leak\n");
-      write(root, "TODOS.md", "leak\n");
-      write(root, "test/a.test.ts", "leak\n");
-      write(root, "docs/guide.md", "leak\n");
-      write(root, "bin/gstack-modules", "#!/usr/bin/env bun\n", 0o755);
-      write(root, "review/SKILL.md.tmpl", "keep for render\n");
-      write(root, "modules/core.md", "keep for render\n");
+      write(root, "review/SKILL.md", "---\nname: review\n---\n");
       mkdirSync(join(home, ".claude/skills"), { recursive: true });
       symlinkSync(join(root, "review"), join(home, ".claude/skills/review"));
 
-      const res = stripGstackBundle(home, { skill: "review", host: "claude", render: true });
+      const res = stripGstackBundle(home, { skill: "review", host: "claude" });
       expect(res.removedFiles).toBeGreaterThan(0);
       expect(existsSync(join(root, ".git"))).toBe(false);
       expect(existsSync(join(root, "node_modules/pkg/.git"))).toBe(false);
       expect(existsSync(join(root, "node_modules/pkg/index.js"))).toBe(true);
-      expect(existsSync(join(root, "CHANGELOG.md"))).toBe(false);
-      expect(existsSync(join(root, "TODOS.md"))).toBe(false);
-      expect(existsSync(join(root, "test"))).toBe(false);
-      expect(existsSync(join(root, "docs"))).toBe(false);
-      expect(existsSync(join(root, "bin/gstack-modules"))).toBe(true);
-      expect(existsSync(join(root, "review/SKILL.md.tmpl"))).toBe(true);
-      expect(existsSync(join(root, "modules/core.md"))).toBe(true);
+      expect(existsSync(join(root, "review/SKILL.md"))).toBe(true);
     } finally {
       removeTree(home);
     }

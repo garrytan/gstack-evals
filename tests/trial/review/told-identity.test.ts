@@ -5,7 +5,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { REPO_ROOT } from "../../../src/cli.ts";
 import { removeTree } from "../../../src/trial/cleanup.ts";
-import { gstackArmInstall } from "../../../src/trial/review/bundle.ts";
 import { TOLD_SHA256 } from "../../../src/trial/review/told.ts";
 
 // R56-1 (GST-1021): review-units runs gstack's /ship review panel as a gstack arm told through /ship. told-capture.ts drives
@@ -16,8 +15,7 @@ import { TOLD_SHA256 } from "../../../src/trial/review/told.ts";
 // GIT_AUTHOR_DATE=2026-11-02T00:00:00Z GIT_COMMITTER_DATE=2026-11-02T00:00:00Z bun test ./tests/trial/review/told-capture.ts
 
 interface Session { arm: string; model: string; driver: { skill: { name: string; roots: string[]; home: string } | null }; prompt_sha256: string; termination: unknown; turns: number; parse: string; key: Record<string, string> }
-interface RigArm { name: string; kind: string; stack?: { repo: string }; install?: Record<string, string>; render?: string }
-interface Config { exit: number; errors: string[]; rig: { host: "claude" | "codex"; arms: RigArm[]; skills: Record<string, string> }; sessions: Session[]; told: Record<string, unknown> }
+interface Config { exit: number; errors: string[]; rig: { skills: Record<string, string> }; sessions: Session[]; told: Record<string, unknown> }
 interface Capture { prompts: Record<string, string>; configs: Record<string, Config> }
 
 const GOLDEN = join(REPO_ROOT, "tests", "trial", "review", "fixtures", "told-identity-176fdc7.json");
@@ -44,19 +42,8 @@ describe("R56-1: review-units through the real command (keyless)", () => {
   // Value: protects=nothing that already ran moves: for none, gstack-full and every stacks round 1, R2 and ceremony-cut configuration, the arm specs the rig gets, each arm's install target, the run settings, each session's driver options (skill, system prompt, turn cap, session kind), its prompt, its session key and arm.json's told block are byte-identical to main at 176fdc7; fails_when=the /ship change moves any /review arm's resolution, install target or prompt; why_new=GEVA-197 step 3; seam=main in cli.ts through runReviewUnits and hostDriver; no_claim=the Docker rig and installArms, which this change does not touch
   test("every /review configuration resolves as it did at main 176fdc7, byte for byte", () => {
     const golden = JSON.parse(readFileSync(GOLDEN, "utf8")) as Capture;
-    // The judge left the session key on purpose (the judge never reaches the agent), and gstack stack arms now wrap their installer with the bundle stripper (Wave A1); verify that installer explicitly and confirm every other byte still matches 176fdc7.
-    for (const [name, config] of Object.entries(golden.configs)) {
-      for (const session of config.sessions) delete session.key.judge_model;
-      for (const arm of config.rig.arms) {
-        const skill = config.rig.skills[arm.name];
-        if (arm.kind === "stack" && arm.stack?.repo === "garrytan/gstack" && skill) {
-          const expected = gstackArmInstall(config.rig.host, { skill, render: Boolean(arm.render) });
-          const actual = captured.configs[name]!.rig.arms.find((a) => a.name === arm.name)?.install?.[config.rig.host];
-          expect(actual).toBe(expected);
-          arm.install = { ...arm.install, [config.rig.host]: expected };
-        }
-      }
-    }
+    // The judge left the session key on purpose (the judge never reaches the agent), so its part is dropped from the golden; every other byte still has to match.
+    for (const config of Object.values(golden.configs)) for (const session of config.sessions) delete session.key.judge_model;
     expect(Object.keys(golden.configs)).toEqual(["stacks-r1", "r2-none", "r2-full", "ceremony-cut"]);
     for (const name of Object.keys(golden.configs)) expect([name, JSON.stringify(captured.configs[name], null, 2)]).toEqual([name, JSON.stringify(golden.configs[name], null, 2)]);
     for (const [sha, text] of Object.entries(golden.prompts)) expect(captured.prompts[sha]).toBe(text);
@@ -68,7 +55,6 @@ describe("R56-1: review-units through the real command (keyless)", () => {
     expect([c.exit, c.errors]).toEqual([0, []]);
     const ship = c.sessions.find((s) => s.arm === "ship-panel")!;
     expect([c.rig.skills["ship-panel"], ship.driver.skill?.name]).toEqual(["ship", "ship"]);
-    expect(c.rig.arms.find((a) => a.name === "ship-panel")?.install?.claude).toBe(gstackArmInstall("claude", { skill: "ship" }));
     expect(ship.driver.skill?.roots).toEqual([ship.driver.skill!.home + "/.claude/skills/ship"]);
     expect(captured.prompts[ship.prompt_sha256]!.startsWith(SHIP + " Review the changes on this branch against the base branch main")).toBe(true);
     expect([ship.termination, ship.turns, ship.parse]).toEqual([{ kind: "completed" }, 1, "findings"]);

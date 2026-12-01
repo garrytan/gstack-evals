@@ -2,35 +2,22 @@
 // review-units-grader: the workbench's deterministic command grader for review-units loops (src/workbench/arms.ts, grade).
 // It makes no model call and spends nothing. compare runs it as
 //
-//   bun scripts/workbench/review-units-grader.ts --suite <suite.json> [--line-window <n>] [--score-mode recall|f1|precision-capped] [--max-blockers <n>] [--min-precision <p>] <sessions.jsonl> <scores.jsonl>
+//   bun scripts/workbench/review-units-grader.ts --suite <suite.json> [--line-window <n>] <sessions.jsonl> <scores.jsonl>
 //
 // and it writes one {model, arm, task, trial, value} row per scoreable session (failure null or arm_failure). Each
 // session's parse comes from its review-units journal (the cells.ndjson in its files), matched by model, arm, unit and
-// pass; its unit comes from the suite file, read as plain JSON. The value scores deterministic blocker detection on the
-// unit's blocking blockers:
+// pass; its unit comes from the suite file, read as plain JSON. The value is deterministic blocker recall on the unit's
+// blocking blockers:
 //
 // - incomplete parse: null (no outcome to count).
 // - missing or malformed parse: 0.
 // - findings: a blocker is matched when one finding has a blocking severity (BLOCKING_SEVERITIES, case-insensitive, on the
 //   whole label or its leading word, after stripping surrounding brackets, parens or markdown emphasis) and
 //   a path that normalizes to one of the blocker's paths (stripping only the session's own /work/<task>/ prefix when
-//   the task directory is known). Matching requires a line anchor:
-//   - If the blocker declares path_lines for that path (a line number, {start, end} range, or list of them), the finding's
-//     line must be finite and fall within the window (default 25) of at least one anchor for that path.
-//   - Otherwise, when the blocker has a line (b.line !== null), a finding with no line never matches. In the blocker's own
-//     file (b.file, or any listed path when b.file is null/omitted), the finding's line must fall within the window of
-//     b.line. Secondary paths without a path_lines anchor do not auto-match.
-//   - Only when a blocker has neither b.line nor any path_lines entry does a path match without a line.
-//   One finding may match more than one blocker.
-//
-// Precision and noise controls (all optional; default --score-mode recall):
-// - blocking precision = min(matched_blockers, matched_blocking_findings) / blocking_findings (0 when none), so duplicate
-//   findings on one blocker cannot inflate precision above 1/N while one finding covering co-located blockers stays 1.0.
-// - --max-blockers <n>: a session emitting more than n blocking findings scores 0.
-// - --min-precision <p>: a session whose blocking precision falls below p scores 0.
-// - --score-mode recall (default): recall = matched_blockers / blocking_blockers.
-// - --score-mode f1: harmonic mean of recall and blocking precision (0 when both are 0).
-// - --score-mode precision-capped: min(recall, blocking precision).
+//   the task directory is known). The blocker's line is a line in its own file, so a finding in that file must also sit
+//   within the window (default 25) of it when the blocker has a line; a finding in another of the blocker's paths matches
+//   on path alone, as the suite's judging rule lets its line differ. One finding may match more than one blocker.
+//   value = matched / blocking blockers.
 //
 // A unit with no blocking blocker has no outcome (null) whatever the parse.
 //
@@ -42,19 +29,8 @@ import { basename } from "node:path";
 
 export const BLOCKING_SEVERITIES: readonly string[] = ["CRITICAL", "HIGH", "P0", "P1", "BLOCKER", "BLOCKING", "FIXABLE", "MUST-FIX", "MUST_FIX", "ERROR"];
 export const DEFAULT_LINE_WINDOW = 25;
-export type ScoreMode = "recall" | "f1" | "precision-capped";
-export const SCORE_MODES: readonly ScoreMode[] = ["recall", "f1", "precision-capped"];
-export const DEFAULT_SCORE_MODE: ScoreMode = "recall";
 const INPUT = "E_REVIEW_UNITS_GRADER_INPUT";
-const USAGE = "Usage: bun scripts/workbench/review-units-grader.ts --suite <suite.json> [--line-window <n>] [--score-mode recall|f1|precision-capped] [--max-blockers <n>] [--min-precision <p>] <sessions.jsonl> <scores.jsonl>";
-
-export type LineAnchor = number | { start: number; end: number };
-
-export interface ScoreOptions {
-  mode?: ScoreMode;
-  maxBlockers?: number | null;
-  minPrecision?: number | null;
-}
+const USAGE = "Usage: bun scripts/workbench/review-units-grader.ts --suite <suite.json> [--line-window <n>] <sessions.jsonl> <scores.jsonl>";
 
 export interface Finding {
   file: string | null;
@@ -66,7 +42,6 @@ export interface Blocker {
   paths: string[];
   file?: string | null;
   line: number | null;
-  path_lines?: Record<string, LineAnchor | readonly LineAnchor[]>;
   counts: string;
 }
 interface SuiteUnit {
@@ -93,30 +68,6 @@ interface Entry {
 class InputError extends Error {}
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
-
-function isValidLineAnchor(v: unknown): v is LineAnchor {
-  if (typeof v === "number") return Number.isFinite(v);
-  if (!isObj(v)) return false;
-  return typeof v.start === "number" && Number.isFinite(v.start) && typeof v.end === "number" && Number.isFinite(v.end) && v.start <= v.end;
-}
-
-function anchorMatches(line: number, anchor: LineAnchor, window: number): boolean {
-  if (typeof anchor === "number") return Math.abs(line - anchor) <= window;
-  return line >= anchor.start - window && line <= anchor.end + window;
-}
-
-function pathAnchorsFor(b: Blocker, path: string, task?: string | null): LineAnchor[] | null {
-  if (!b.path_lines) return null;
-  const out: LineAnchor[] = [];
-  let found = false;
-  for (const [k, raw] of Object.entries(b.path_lines)) {
-    if (normalizePath(k, task) !== path) continue;
-    found = true;
-    if (Array.isArray(raw)) out.push(...raw);
-    else out.push(raw as LineAnchor);
-  }
-  return found ? out : null;
-}
 
 function suiteUnitTask(u: SuiteUnit): string | null {
   if (typeof u.repo === "string" && typeof u.pr === "number" && Number.isSafeInteger(u.pr) && typeof u.head === "string" && u.head.length >= 8) {
@@ -150,40 +101,21 @@ export function isBlocking(severity: string): boolean {
   return BLOCKING_SEVERITIES.includes(whole) || BLOCKING_SEVERITIES.includes(lead);
 }
 
-/** Whether one finding matches a blocker: blocking severity, a listed path, and a matching line/range anchor within window. */
+/** Whether one finding matches a blocker: blocking severity, a path the blocker lists and, in the blocker's own file when it has a line, a line within the window. */
 export function matches(f: Finding, b: Blocker, window: number, task?: string | null): boolean {
   if (!isBlocking(f.severity) || f.file === null) return false;
   const path = normalizePath(f.file, task);
   if (!b.paths.some((p) => normalizePath(p, task) === path)) return false;
-  const anchors = pathAnchorsFor(b, path, task);
-  if (anchors !== null) {
-    return typeof f.line === "number" && Number.isFinite(f.line) && anchors.some((a) => anchorMatches(f.line!, a, window));
-  }
-  if (b.line === null || b.line === undefined) {
-    if (b.path_lines && Object.keys(b.path_lines).length > 0) return false;
-    return true;
-  }
-  if (typeof f.line !== "number" || !Number.isFinite(f.line)) return false;
-  if (typeof b.file === "string" && normalizePath(b.file, task) !== path) return false;
-  return Math.abs(f.line - b.line) <= window;
+  if (b.line === null || b.line === undefined || (typeof b.file === "string" && normalizePath(b.file, task) !== path)) return true;
+  return typeof f.line === "number" && Number.isFinite(f.line) && Math.abs(f.line - b.line) <= window;
 }
 
-/** A session's value from its parse and its unit's blockers under the configured score mode and noise controls. */
-export function score(parse: Parse, blockers: readonly Blocker[], window: number, task?: string | null, options: ScoreOptions = {}): number | null {
+/** A session's value from its parse and its unit's blockers. */
+export function score(parse: Parse, blockers: readonly Blocker[], window: number, task?: string | null): number | null {
   const blocking = blockers.filter((b) => b.counts === "blocking");
   if (!blocking.length || parse.kind === "incomplete") return null;
   if (parse.kind === "missing" || parse.kind === "malformed") return 0;
-  const blockingFindings = parse.findings.filter((f) => isBlocking(f.severity));
-  if (options.maxBlockers !== undefined && options.maxBlockers !== null && blockingFindings.length > options.maxBlockers) return 0;
-  const matchedBlockers = blocking.filter((b) => blockingFindings.some((f) => matches(f, b, window, task))).length;
-  const matchedFindings = blockingFindings.filter((f) => blocking.some((b) => matches(f, b, window, task))).length;
-  const recall = matchedBlockers / blocking.length;
-  const precision = blockingFindings.length === 0 ? 0 : Math.min(matchedBlockers, matchedFindings) / blockingFindings.length;
-  if (options.minPrecision !== undefined && options.minPrecision !== null && precision < options.minPrecision) return 0;
-  const mode = options.mode ?? DEFAULT_SCORE_MODE;
-  if (mode === "recall") return recall;
-  if (mode === "precision-capped") return Math.min(recall, precision);
-  return recall + precision === 0 ? 0 : (2 * recall * precision) / (recall + precision);
+  return blocking.filter((b) => parse.findings.some((f) => matches(f, b, window, task))).length / blocking.length;
 }
 
 function readJsonl(path: string, what: string): unknown[] {
@@ -242,17 +174,6 @@ function parseSuite(suitePath: string): Map<string, SuiteUnit> {
       if (b.line !== undefined && b.line !== null && (typeof b.line !== "number" || !Number.isFinite(b.line))) {
         throw new InputError("suite " + suitePath + " unit " + JSON.stringify(u.id) + " blockers[" + j + "].line must be a finite number or null");
       }
-      if (b.path_lines !== undefined) {
-        if (!isObj(b.path_lines)) {
-          throw new InputError("suite " + suitePath + " unit " + JSON.stringify(u.id) + " blockers[" + j + "].path_lines must be an object mapping path to line anchors");
-        }
-        for (const [k, v] of Object.entries(b.path_lines)) {
-          const valid = Array.isArray(v) ? v.length > 0 && v.every(isValidLineAnchor) : isValidLineAnchor(v);
-          if (!valid) {
-            throw new InputError("suite " + suitePath + " unit " + JSON.stringify(u.id) + " blockers[" + j + "].path_lines[" + JSON.stringify(k) + "] must be a finite line number, {start, end} range with start <= end, or non-empty list of them");
-          }
-        }
-      }
     }
     units.set(u.id, u as unknown as SuiteUnit);
   }
@@ -290,44 +211,26 @@ function validateFindings(findings: unknown[], cell: string): Finding[] {
   return findings as Finding[];
 }
 
-function parseArgs(argv: string[]): { suite: string; window: number; options: ScoreOptions; sessions: string; scores: string } {
+function parseArgs(argv: string[]): { suite: string; window: number; sessions: string; scores: string } {
   const rest: string[] = [];
   let suite: string | undefined;
   let window = DEFAULT_LINE_WINDOW;
-  let mode: ScoreMode = DEFAULT_SCORE_MODE;
-  let maxBlockers: number | null = null;
-  let minPrecision: number | null = null;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
     if (a === "--suite") suite = argv[++i];
     else if (a === "--line-window") {
-      const raw = argv[++i];
-      const n = raw !== undefined && raw.trim() !== "" ? Number(raw) : NaN;
+      const n = Number(argv[++i]);
       if (!Number.isSafeInteger(n) || n < 0) throw new Error("E_USAGE --line-window takes a whole number of lines from 0\n" + USAGE);
       window = n;
-    } else if (a === "--score-mode") {
-      const raw = argv[++i];
-      if (!raw || !SCORE_MODES.includes(raw as ScoreMode)) throw new Error("E_USAGE --score-mode must be one of " + SCORE_MODES.join(", ") + "\n" + USAGE);
-      mode = raw as ScoreMode;
-    } else if (a === "--max-blockers") {
-      const raw = argv[++i];
-      const n = raw !== undefined && raw.trim() !== "" ? Number(raw) : NaN;
-      if (!Number.isSafeInteger(n) || n < 1) throw new Error("E_USAGE --max-blockers takes a whole number from 1\n" + USAGE);
-      maxBlockers = n;
-    } else if (a === "--min-precision") {
-      const raw = argv[++i];
-      const p = raw !== undefined && raw.trim() !== "" ? Number(raw) : NaN;
-      if (!Number.isFinite(p) || p < 0 || p > 1) throw new Error("E_USAGE --min-precision takes a number from 0 to 1\n" + USAGE);
-      minPrecision = p;
     } else if (a.startsWith("-")) throw new Error("E_USAGE unknown flag " + a + "\n" + USAGE);
     else rest.push(a);
   }
   if (!suite || rest.length !== 2) throw new Error("E_USAGE --suite and exactly two paths (sessions.jsonl, scores.jsonl) are required\n" + USAGE);
-  return { suite, window, options: { mode, maxBlockers, minPrecision }, sessions: rest[0]!, scores: rest[1]! };
+  return { suite, window, sessions: rest[0]!, scores: rest[1]! };
 }
 
 /** Scores every scoreable session in sessionsPath and writes scoresPath whole; throws InputError on a missing entry, unit, or malformed object. */
-export function gradeFile(suitePath: string, sessionsPath: string, scoresPath: string, window = DEFAULT_LINE_WINDOW, options: ScoreOptions = {}): number {
+export function gradeFile(suitePath: string, sessionsPath: string, scoresPath: string, window = DEFAULT_LINE_WINDOW): number {
   const units = parseSuite(suitePath);
   const journals = new Map<string, Entry[]>();
   const unitMaps = new Map<string, Map<string, string>>();
@@ -361,7 +264,7 @@ export function gradeFile(suitePath: string, sessionsPath: string, scoresPath: s
       task = unitMaps.get(unitsFile)!.get(s.task) ?? null;
     }
     if (task === null) task = suiteUnitTask(unit);
-    rows.push(JSON.stringify({ model: s.model, arm: s.arm, task: s.task, trial: s.trial, value: score(parse, unit.blockers, window, task, options) }));
+    rows.push(JSON.stringify({ model: s.model, arm: s.arm, task: s.task, trial: s.trial, value: score(parse, unit.blockers, window, task) }));
   }
   const tmp = scoresPath + ".tmp-" + process.pid;
   writeFileSync(tmp, rows.length ? rows.join("\n") + "\n" : "");
@@ -378,7 +281,7 @@ export function main(argv: string[]): number {
     return 2;
   }
   try {
-    const n = gradeFile(args.suite, args.sessions, args.scores, args.window, args.options);
+    const n = gradeFile(args.suite, args.sessions, args.scores, args.window);
     process.stdout.write("review-units-grader: scored " + n + " session(s) into " + args.scores + "\n");
     return 0;
   } catch (e) {

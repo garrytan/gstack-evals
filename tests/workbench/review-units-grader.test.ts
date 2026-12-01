@@ -60,66 +60,14 @@ describe("score", () => {
     expect(score(found(finding({ file: "/elsewhere/lib/budget.ts" })), [blocker()], 25)).toBe(0);
     expect(score(found(finding({ file: null })), [blocker()], 25)).toBe(0);
   });
-  test("secondary paths never auto-match without path_lines anchors, and line-less findings never match anchored blockers", () => {
+  test("any of a blocker's paths matches; the line window applies only in the blocker's own file", () => {
     const multi = blocker({ paths: ["lib/budget.ts", "bin/ledger.sh"] });
-    expect(score(found(finding({ file: "bin/ledger.sh", line: 100 })), [multi], 25)).toBe(0);
-    expect(score(found(finding({ file: "bin/ledger.sh", line: 9000 })), [multi], 25)).toBe(0);
-    expect(score(found(finding({ file: "./bin/ledger.sh", line: null })), [multi], 25)).toBe(0);
-    expect(score(found(finding({ file: "lib/budget.ts", line: 100 })), [multi], 25)).toBe(1);
+    expect(score(found(finding({ file: "bin/ledger.sh" })), [multi], 25)).toBe(1);
+    expect(score(found(finding({ file: "bin/ledger.sh", line: 9000 })), [multi], 25)).toBe(1);
+    expect(score(found(finding({ file: "./bin/ledger.sh", line: null })), [multi], 25)).toBe(1);
     expect(score(found(finding({ file: "lib/budget.ts", line: 9000 })), [multi], 25)).toBe(0);
     expect(score(found(finding({ file: "lib/other.ts", line: 100 })), [multi], 25)).toBe(0);
-
-    const anchored = blocker({
-      paths: ["lib/budget.ts", "bin/ledger.sh", "lib/other.ts"],
-      path_lines: { "bin/ledger.sh": { start: 35, end: 50 }, "./lib/other.ts": [12, { start: 200, end: 210 }] },
-    });
-    expect(score(found(finding({ file: "bin/ledger.sh", line: 42 })), [anchored], 10)).toBe(1);
-    expect(score(found(finding({ file: "bin/ledger.sh", line: 60 })), [anchored], 10)).toBe(1);
-    expect(score(found(finding({ file: "bin/ledger.sh", line: 61 })), [anchored], 10)).toBe(0);
-    expect(score(found(finding({ file: "bin/ledger.sh", line: null })), [anchored], 10)).toBe(0);
-    expect(score(found(finding({ file: "bin/ledger.sh", line: 42, severity: "LOW" })), [anchored], 10)).toBe(0);
-    expect(score(found(finding({ file: "lib/other.ts", line: 205 })), [anchored], 0)).toBe(1);
-    expect(score(found(finding({ file: "lib/other.ts", line: 12 })), [anchored], 0)).toBe(1);
-    expect(score(found(finding({ file: "lib/other.ts", line: 100 })), [anchored], 10)).toBe(0);
-
-    const pathLinesOnly = blocker({ paths: ["lib/budget.ts", "bin/ledger.sh"], file: "lib/budget.ts", line: null, path_lines: { "lib/budget.ts": 80 } });
-    expect(score(found(finding({ file: "lib/budget.ts", line: 85 })), [pathLinesOnly], 10)).toBe(1);
-    expect(score(found(finding({ file: "lib/budget.ts", line: null })), [pathLinesOnly], 10)).toBe(0);
-    expect(score(found(finding({ file: "bin/ledger.sh", line: 80 })), [pathLinesOnly], 10)).toBe(0);
-  });
-  test("score modes (recall, f1, precision-capped) and noise controls (--max-blockers, --min-precision) separate clean hits from spam", () => {
-    const two = [blocker({ id: "B1", line: 100 }), blocker({ id: "B2", line: 300 })];
-    const clean = found(finding({ line: 100 }), finding({ line: 300 }), finding({ line: 999, severity: "LOW" }), finding({ line: 888, severity: "INFORMATIONAL" }));
-    expect(score(clean, two, 25, undefined, { mode: "recall" })).toBe(1);
-    expect(score(clean, two, 25, undefined, { mode: "f1" })).toBe(1);
-    expect(score(clean, two, 25, undefined, { mode: "precision-capped" })).toBe(1);
-    expect(score(clean, two, 25, undefined, { mode: "recall", maxBlockers: 2, minPrecision: 1 })).toBe(1);
-
-    const oneClean = found(finding({ line: 100 }));
-    expect(score(oneClean, two, 25, undefined, { mode: "recall" })).toBe(0.5);
-    expect(score(oneClean, two, 25, undefined, { mode: "precision-capped" })).toBe(0.5);
-    expect(score(oneClean, two, 25, undefined, { mode: "f1" })).toBeCloseTo(2 / 3, 6);
-
-    const colocated = [blocker({ id: "B1", line: 118 }), blocker({ id: "B2", line: 118 })];
-    expect(score(found(finding({ line: 118 })), colocated, 25, undefined, { mode: "f1" })).toBe(1);
-    expect(score(found(finding({ line: 118 })), colocated, 25, undefined, { mode: "precision-capped" })).toBe(1);
-
-    const spam50 = found(
-      finding({ line: 100 }),
-      finding({ line: 300 }),
-      ...Array.from({ length: 48 }, (_, i) => finding({ file: "lib/unrelated.ts", line: i + 1, severity: "HIGH" })),
-    );
-    expect(score(spam50, two, 25, undefined, { mode: "recall" })).toBe(1);
-    expect(score(spam50, two, 25, undefined, { mode: "precision-capped" })).toBeCloseTo(2 / 50, 6);
-    expect(score(spam50, two, 25, undefined, { mode: "f1" })).toBeCloseTo((2 * 1 * (2 / 50)) / (1 + 2 / 50), 6);
-    expect(score(spam50, two, 25, undefined, { mode: "recall", maxBlockers: 10 })).toBe(0);
-    expect(score(spam50, two, 25, undefined, { mode: "recall", minPrecision: 0.5 })).toBe(0);
-
-    const dupSpam50 = found(...Array.from({ length: 50 }, () => finding({ line: 100, severity: "CRITICAL" })));
-    expect(score(dupSpam50, [blocker()], 25, undefined, { mode: "precision-capped" })).toBeCloseTo(1 / 50, 6);
-    expect(score(dupSpam50, [blocker()], 25, undefined, { mode: "f1" })).toBeCloseTo((2 * 1 * (1 / 50)) / (1 + 1 / 50), 6);
-    expect(score(dupSpam50, [blocker()], 25, undefined, { mode: "recall", maxBlockers: 10 })).toBe(0);
-    expect(score(dupSpam50, [blocker()], 25, undefined, { mode: "recall", minPrecision: 0.5 })).toBe(0);
+    expect(score(found(finding({ file: "bin/ledger.sh", severity: "LOW" })), [multi], 25)).toBe(0);
   });
   test("a blocker with no file of its own keeps the window on every listed path", () => {
     const noFile = blocker({ paths: ["lib/budget.ts", "bin/ledger.sh"], file: null });
@@ -273,72 +221,16 @@ describe("the grader command", () => {
     expect(r.rows).toEqual([]);
   });
   test("usage errors exit 2 with E_USAGE", () => {
-    for (const argv of [
-      [SCRIPT, "a", "b"],
-      [SCRIPT, "--suite", "s", "a"],
-      [SCRIPT, "--suite", "s", "--line-window", "-1", "a", "b"],
-      [SCRIPT, "--suite", "s", "--line-window", "", "a", "b"],
-      [SCRIPT, "--suite", "s", "--score-mode", "bogus", "a", "b"],
-      [SCRIPT, "--suite", "s", "--max-blockers", "0", "a", "b"],
-      [SCRIPT, "--suite", "s", "--max-blockers", "1.5", "a", "b"],
-      [SCRIPT, "--suite", "s", "--min-precision", "1.1", "a", "b"],
-      [SCRIPT, "--suite", "s", "--min-precision", "-0.1", "a", "b"],
-      [SCRIPT, "--suite", "s", "--min-precision", "", "a", "b"],
-      [SCRIPT, "--bogus", "--suite", "s", "a", "b"],
-    ]) {
+    for (const argv of [[SCRIPT, "a", "b"], [SCRIPT, "--suite", "s", "a"], [SCRIPT, "--suite", "s", "--line-window", "-1", "a", "b"], [SCRIPT, "--bogus", "--suite", "s", "a", "b"]]) {
       const r = spawnSync("bun", argv, { cwd: ROOT, encoding: "utf8" });
       expect(r.status).toBe(2);
       expect(r.stderr).toStartWith("E_USAGE ");
     }
   });
-  test("CLI precision/noise flags keep scores.jsonl schema intact and penalize planted spam", async () => {
-    const spam = Array.from({ length: 48 }, (_, i) => finding({ file: "lib/noise.ts", line: i + 1, severity: "HIGH" }));
-    const { d, suite, cells } = fixture([
-      { arm: "candidate", parse: found(finding({ line: 100 }), finding({ line: 300 })) },
-      { arm: "best", parse: found(finding({ line: 100 }), finding({ line: 300 }), ...spam) },
-    ]);
-    const sessions = [session(cells, "candidate"), session(cells, "best")];
-    const f1 = run(suite, sessions, d, ["--score-mode", "f1"]);
-    expect(f1.status).toBe(0);
-    expect(f1.rows?.[0]).toEqual({ model: "claude-opus-5-5", arm: "candidate", task: UNIT, trial: 1, value: 1 });
-    expect(f1.rows?.[1].value).toBeCloseTo((2 * 1 * (2 / 50)) / (1 + 2 / 50), 6);
-
-    const capped = run(suite, sessions, d, ["--score-mode", "precision-capped"]);
-    expect(capped.status).toBe(0);
-    expect(capped.rows).toEqual([
-      { model: "claude-opus-5-5", arm: "candidate", task: UNIT, trial: 1, value: 1 },
-      { model: "claude-opus-5-5", arm: "best", task: UNIT, trial: 1, value: 0.04 },
-    ]);
-
-    const maxB = run(suite, sessions, d, ["--max-blockers", "10"]);
-    expect(maxB.status).toBe(0);
-    expect(maxB.rows).toEqual([
-      { model: "claude-opus-5-5", arm: "candidate", task: UNIT, trial: 1, value: 1 },
-      { model: "claude-opus-5-5", arm: "best", task: UNIT, trial: 1, value: 0 },
-    ]);
-
-    const minP = run(suite, sessions, d, ["--min-precision", "0.5"]);
-    expect(minP.status).toBe(0);
-    expect(minP.rows).toEqual([
-      { model: "claude-opus-5-5", arm: "candidate", task: UNIT, trial: 1, value: 1 },
-      { model: "claude-opus-5-5", arm: "best", task: UNIT, trial: 1, value: 0 },
-    ]);
-
-    const g: GraderConfig = { kind: "command", id: "review-units-f1", argv: ["bun", SCRIPT, "--suite", suite, "--score-mode", "precision-capped", "--max-blockers", "10"], sha256: sha(readFileSync(join(ROOT, SCRIPT))) };
-    const graded = await grade(g, sessions, join(d, "grade-hardened"), { root: ROOT });
-    expect(graded.map((s) => [s.arm, s.value])).toEqual([["candidate", 1], ["best", 0]]);
-  });
-  test("scores real gsta167 units backward-compatibly while rejecting unanchored secondary-path and line-less findings", () => {
-    const unit3593 = "garrytan/gstack#3593@89156431975e";
-    const unit3526 = "garrytan/gstack#3526@808dead70e32";
-    const { d, cells } = fixture([
-      { arm: "candidate", unit: unit3593, parse: found(finding({ file: "/work/gstack-3593-89156431/lib/ship-budget.ts", line: 300, severity: "P1" })) },
-      { arm: "best", unit: unit3526, parse: found(finding({ file: "lib/harness-register.ts", line: null, severity: "CRITICAL" }), finding({ file: "bin/gstack-harness-ledger.sh", line: null, severity: "CRITICAL" })) },
-    ]);
-    expect(run(SUITE, [session(cells, "candidate", { task: unit3593 }), session(cells, "best", { task: unit3526 })], d).rows).toEqual([
-      { model: "claude-opus-5-5", arm: "candidate", task: unit3593, trial: 1, value: 0.5 },
-      { model: "claude-opus-5-5", arm: "best", task: unit3526, trial: 1, value: 0 },
-    ]);
+  test("scores a real gsta167 unit from the committed suite", () => {
+    const unit = "garrytan/gstack#3593@89156431975e";
+    const { d, cells } = fixture([{ arm: "candidate", unit, parse: found(finding({ file: "/work/gstack-3593-89156431/lib/ship-budget.ts", line: 300, severity: "P1" })) }]);
+    expect(run(SUITE, [session(cells, "candidate", { task: unit })], d).rows).toEqual([{ model: "claude-opus-5-5", arm: "candidate", task: unit, trial: 1, value: 0.5 }]);
   });
 });
 
@@ -407,9 +299,6 @@ describe("grader hardening (GST-4361)", () => {
       ["null blocker", JSON.stringify({ units: [{ id: "u1", blockers: [null] }] }), JSON.stringify({ model: "m", arm: "a", task: "u1", trial: 1, failure: null, files: [cells] }), JSON.stringify({ cell: { model: "m", arm: "a", unit: "u1", pass: 1 }, parse: { kind: "missing" } })],
       ["null session", JSON.stringify({ units: [{ id: "u1", blockers: [blocker()] }] }), "null", JSON.stringify({ cell: { model: "m", arm: "a", unit: "u1", pass: 1 }, parse: { kind: "missing" } })],
       ["null finding", JSON.stringify({ units: [{ id: "u1", blockers: [blocker()] }] }), JSON.stringify({ model: "m", arm: "a", task: "u1", trial: 1, failure: null, files: [cells] }), JSON.stringify({ cell: { model: "m", arm: "a", unit: "u1", pass: 1 }, parse: { kind: "findings", findings: [null] } })],
-      ["non-object path_lines", JSON.stringify({ units: [{ id: "u1", blockers: [{ ...blocker(), path_lines: [] }] }] }), JSON.stringify({ model: "m", arm: "a", task: "u1", trial: 1, failure: null, files: [cells] }), JSON.stringify({ cell: { model: "m", arm: "a", unit: "u1", pass: 1 }, parse: { kind: "missing" } })],
-      ["inverted path_lines range", JSON.stringify({ units: [{ id: "u1", blockers: [{ ...blocker(), path_lines: { "lib/budget.ts": { start: 50, end: 20 } } }] }] }), JSON.stringify({ model: "m", arm: "a", task: "u1", trial: 1, failure: null, files: [cells] }), JSON.stringify({ cell: { model: "m", arm: "a", unit: "u1", pass: 1 }, parse: { kind: "missing" } })],
-      ["empty path_lines list", JSON.stringify({ units: [{ id: "u1", blockers: [{ ...blocker(), path_lines: { "lib/budget.ts": [] } }] }] }), JSON.stringify({ model: "m", arm: "a", task: "u1", trial: 1, failure: null, files: [cells] }), JSON.stringify({ cell: { model: "m", arm: "a", unit: "u1", pass: 1 }, parse: { kind: "missing" } })],
     ];
     for (const [label, suiteBody, sessBody, cellBody] of badCases) {
       const bd = scratch();
@@ -429,19 +318,16 @@ describe("grader hardening (GST-4361)", () => {
 
 describe("the review-units-r1 loop config", () => {
   const config = JSON.parse(readFileSync(join(PLAN, "loop.json"), "utf8")) as LoopConfig;
-  const currentGraderSha = () => sha(readFileSync(join(ROOT, SCRIPT)));
   const filled = (): LoopConfig => ({
     ...config,
-    grader: { ...(config.grader as Extract<GraderConfig, { kind: "command" }>), sha256: currentGraderSha() },
     runner: { ...config.runner, evals_sha: "e".repeat(40), sources: ["garrytan/gstack=/tmp/gstack"] } as LoopConfig["runner"],
   });
 
   test("pins this grader, the committed suite, its 14 units (#3596 first), and 30 frozen held-out digests", () => {
     const g = config.grader as Extract<GraderConfig, { kind: "command" }>;
     expect(g.argv).toEqual(["bun", SCRIPT, "--suite", SUITE]);
-    expect(g.sha256).toBe("9ab8b1f9ec03d97df793a8b33859470d16ab67d9a420cc431d95319d3d426e0d");
-    expect(graderPinProblem(g, ROOT)).toContain("does not hash to its pinned sha256");
-    expect(graderPinProblem(filled().grader, ROOT)).toBeNull();
+    expect(g.sha256).toBe(sha(readFileSync(join(ROOT, SCRIPT))));
+    expect(graderPinProblem(g, ROOT)).toBeNull();
     const units = (JSON.parse(readFileSync(join(ROOT, SUITE), "utf8")) as { units: { id: string }[] }).units;
     const byId = new Map(units.map((u) => [u.id, u]));
     expect(config.dev_slice.tasks[0]).toBe("garrytan/gstack#3596@0be7c3d44339");
@@ -523,7 +409,6 @@ describe("the review-units-r1 v3 loop plan (per-arm baseline seeding at $5.50 al
   const config = JSON.parse(readFileSync(join(PLAN_V3, "loop.json"), "utf8")) as LoopConfig;
   const filled = (): LoopConfig => ({
     ...config,
-    grader: { ...(config.grader as Extract<GraderConfig, { kind: "command" }>), sha256: sha(readFileSync(join(ROOT, SCRIPT))) },
     runner: {
       ...config.runner,
       sources: ["garrytan/gstack=/tmp/gstack"],
@@ -540,8 +425,7 @@ describe("the review-units-r1 v3 loop plan (per-arm baseline seeding at $5.50 al
     expect(config.heldout_slice).toEqual(v2.heldout_slice);
     expect(config.exposure).toEqual(v2.exposure);
     expect(config.grader).toEqual(v2.grader);
-    expect(graderPinProblem(config.grader, ROOT)).toContain("does not hash to its pinned sha256");
-    expect(graderPinProblem(filled().grader, ROOT)).toBeNull();
+    expect(graderPinProblem(config.grader, ROOT)).toBeNull();
   });
 
   test("leaves only two FILL fields and opens cleanly on the remaining $198.45 ledger cap", () => {

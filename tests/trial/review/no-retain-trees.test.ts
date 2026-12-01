@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { REPO_ROOT } from "../../../src/cli.ts";
 import { DEFAULT_POLICY, loadPolicy, type LoadedPolicy } from "../../../src/skill-eval/cli/policy.ts";
@@ -7,7 +7,7 @@ import type { HostRig } from "../../../src/skill-eval/cli/run-host.ts";
 import { dirTreeSha256 } from "../../../src/trial/cache.ts";
 import { removeTree } from "../../../src/trial/cleanup.ts";
 import type { AgentOutcome } from "../../../src/trial/trial.ts";
-import { readReviewJournal, runReviewUnits, type PreparedUnit, type ReviewRunInput } from "../../../src/trial/review/run.ts";
+import { readReviewJournal, removeSafeUnitTree, runReviewUnits, type PreparedUnit, type ReviewRunInput } from "../../../src/trial/review/run.ts";
 import { buildUnitRepo, unitTaskId } from "../../../src/trial/review/unit.ts";
 import { harness, localSandbox } from "../../adapters/harness.ts";
 import { sourceRepo } from "./helpers.ts";
@@ -214,6 +214,131 @@ describe("GST-4456: --no-retain-trees active unit tree cleanup", () => {
       expect(existsSync(join(out, "units", ".scratch"))).toBe(false);
       expect(existsSync(join(out, "units", u1.task, "unit.json"))).toBe(true);
       expect(existsSync(join(out, "units", u2.task, "unit.json"))).toBe(true);
+    } finally {
+      h.close();
+    }
+  });
+
+  test("removeSafeUnitTree refuses symlinked task directories, symlinked trees, and symlinked .scratch without touching external targets", () => {
+    const out = makeOut();
+    const victim = makeOut();
+    writeFileSync(join(victim, "keep.txt"), "precious");
+    mkdirSync(join(victim, "tree"), { recursive: true });
+    writeFileSync(join(victim, "tree", "keep.txt"), "precious-tree");
+
+    const unitsRoot = join(out, "units");
+    mkdirSync(unitsRoot, { recursive: true });
+    symlinkSync(victim, join(unitsRoot, "symlink-task"));
+    mkdirSync(join(unitsRoot, "real-task"), { recursive: true });
+    symlinkSync(join(victim, "tree"), join(unitsRoot, "real-task", "tree"));
+    symlinkSync(victim, join(unitsRoot, ".scratch"));
+
+    expect(removeSafeUnitTree(unitsRoot, join(unitsRoot, "symlink-task", "tree"))).toBe(false);
+    expect(removeSafeUnitTree(unitsRoot, join(unitsRoot, "real-task", "tree"))).toBe(false);
+    expect(removeSafeUnitTree(unitsRoot, join(unitsRoot, ".scratch"))).toBe(false);
+    expect(removeSafeUnitTree(unitsRoot, victim)).toBe(false);
+    expect(existsSync(join(victim, "keep.txt"))).toBe(true);
+    expect(existsSync(join(victim, "tree", "keep.txt"))).toBe(true);
+  });
+
+  test("preserves partially-settled unit trees on CAP_STOP so --resume reuses exact tree_sha256 without E_CACHE_STALE, while deleting fully-settled and unstarted trees", async () => {
+    const h = harness(() => [{ type: "text", text: "ok" }]);
+    roots.push(h.dir);
+    const s = sourceRepo();
+    const out = makeOut();
+    const u1 = makeUnit(out, 51, s);
+    const u2 = makeUnit(out, 52, s);
+    const u3 = makeUnit(out, 53, s);
+    mkdirSync(join(out, "units", ".scratch"), { recursive: true });
+    writeFileSync(join(out, "units", ".scratch", "marker"), "x");
+
+    const slots = new Map<string, { arm: string; task: string }>();
+    const rig: HostRig = {
+      ...makeRig(h),
+      bind: async (request) => {
+        const b = h.proxy.bind(request);
+        slots.set(b.slot, { arm: request.cell.arm, task: request.cell.task });
+        return b;
+      },
+      driver: (o) => ({
+        async run(_session, task): Promise<AgentOutcome> {
+          const meta = slots.get(o.proxy.slot)!;
+          // Unit 2's gstack arm hits cap_stop after none arm settles -> u2 is partially settled!
+          if (task.id === u2.task && meta.arm === "gstack") {
+            return { turns: [], termination: { kind: "cap_stop" }, opened: null, files_read: [], asked: [], usage: null, cost_micros: null, agent_turns: 0, loaded_bytes: null };
+          }
+          return { turns: [EMPTY_FINDINGS], termination: { kind: "completed" }, opened: null, files_read: [], asked: [], usage: null, cost_micros: null, agent_turns: 1, loaded_bytes: null };
+        },
+      }),
+    };
+
+    try {
+      const stopped = await runReviewUnits(baseInput(out, h, [u1, u2, u3], { parallel: 2, cleanUnitTrees: true }), rig);
+      expect(stopped.stopped).toBe(true);
+      // u1 (2/2 settled): deleted. u2 (1/2 settled = partial): PRESERVED for --resume! u3 (0/2 settled = unstarted): deleted. .scratch: deleted.
+      expect(existsSync(u1.tree)).toBe(false);
+      expect(existsSync(u2.tree)).toBe(true);
+      expect(existsSync(u3.tree)).toBe(false);
+      expect(existsSync(join(out, "units", ".scratch"))).toBe(false);
+
+      // Resuming with u2's preserved tree runs ONLY u2's missing gstack cell with zero E_CACHE_STALE, then deletes u2.tree!
+      const u3Rebuilt = makeUnit(out, 53, s);
+      const ranCells: string[] = [];
+      const rigResume = makeRig(h, (taskId, arm) => ranCells.push(taskId + ":" + arm));
+      const resumed = await runReviewUnits(baseInput(out, h, [u1, u2, u3Rebuilt], { parallel: 2, reuse: readReviewJournal(out), cleanUnitTrees: true }), rigResume);
+      expect(resumed.stale).toEqual([]);
+      expect(resumed.stops).toEqual([]);
+      expect(ranCells).toEqual([u2.task + ":gstack", u3Rebuilt.task + ":none", u3Rebuilt.task + ":gstack"]);
+      expect(existsSync(u2.tree)).toBe(false);
+      expect(existsSync(u3Rebuilt.tree)).toBe(false);
+    } finally {
+      h.close();
+    }
+  });
+
+  test("drains in-flight sibling workers in pool() before cleaning up unit trees on worker error, and cleans up on pre-session failure", async () => {
+    const h = harness(() => [{ type: "text", text: "ok" }]);
+    roots.push(h.dir);
+    const s = sourceRepo();
+    const out = makeOut();
+    const u1 = makeUnit(out, 61, s);
+    let siblingFinishedWhileTreeExisted = false;
+
+    const slots = new Map<string, { arm: string; task: string }>();
+    const rig: HostRig = {
+      ...makeRig(h),
+      bind: async (request) => {
+        const b = h.proxy.bind(request);
+        slots.set(b.slot, { arm: request.cell.arm, task: request.cell.task });
+        return b;
+      },
+      driver: (o) => ({
+        async run(): Promise<AgentOutcome> {
+          const meta = slots.get(o.proxy.slot)!;
+          if (meta.arm === "none") {
+            await new Promise((r) => setTimeout(r, 15));
+            throw new Error("worker-1-boom");
+          }
+          await new Promise((r) => setTimeout(r, 80));
+          siblingFinishedWhileTreeExisted = existsSync(u1.tree);
+          return { turns: [EMPTY_FINDINGS], termination: { kind: "completed" }, opened: null, files_read: [], asked: [], usage: null, cost_micros: null, agent_turns: 1, loaded_bytes: null };
+        },
+      }),
+    };
+
+    try {
+      await expect(runReviewUnits(baseInput(out, h, [u1], { parallel: 2, cleanUnitTrees: true }), rig)).rejects.toThrow("worker-1-boom");
+      // Sibling worker finished cleanly BEFORE finally ran; u1 is now partial (gstack settled, none threw), so u1.tree stays preserved for resume.
+      expect(siblingFinishedWhileTreeExisted).toBe(true);
+      expect(existsSync(u1.tree)).toBe(true);
+
+      // Pre-session validation failure cleans unstarted trees too.
+      const out2 = makeOut();
+      const uPre = makeUnit(out2, 62, s);
+      mkdirSync(join(out2, "units", ".scratch"), { recursive: true });
+      await expect(runReviewUnits(baseInput(out2, h, [uPre], { models: ["unknown/no-price-model"], cleanUnitTrees: true }), makeRig(h))).rejects.toThrow(/E_MODEL_POLICY/);
+      expect(existsSync(uPre.tree)).toBe(false);
+      expect(existsSync(join(out2, "units", ".scratch"))).toBe(false);
     } finally {
       h.close();
     }

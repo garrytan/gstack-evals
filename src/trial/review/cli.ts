@@ -5,7 +5,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { BACKGROUND_WAIT_MS, MAX_TURNS, SYSTEM_PROMPTS, type SystemPrompt } from "../../adapters/claude-code/driver.ts";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { ceoSuiteBinding, insideRepo, loadSuite, readsSealedRoot, resolveUnit, type Unit } from "../../../lanes/review-noloss/suite.ts";
 import { exportLease, ledgerStatus } from "../../runner/ledger/ledger.ts";
 import { rigAdmission } from "../../rig/admission.ts";
@@ -24,12 +24,11 @@ import { DEFAULT_POLICY, loadPolicy, modelProblem, providerOf, type LoadedPolicy
 import { adapterSha256, dockerRig, type HostRig } from "../../skill-eval/cli/run-host.ts";
 import { IsolationError, type AgentSession, type Sandbox } from "../sandbox.ts";
 import { dirTreeSha256 } from "../cache.ts";
-import { removeTree } from "../cleanup.ts";
 import { volatilePathProblem } from "../durable.ts";
 import { checkImagePin, stateRoot } from "../image.ts";
 import { gstackArmInstall } from "./bundle.ts";
 import { PARSER_SHA256 } from "./findings.ts";
-import { ARM_ID, armId, readReviewJournal, reviewCellId, runReviewUnits, sealedSinkProblem, type PreparedUnit, type ReviewArm } from "./run.ts";
+import { ARM_ID, armId, readReviewJournal, removeSafeUnitTree, reviewCellId, runReviewUnits, sealedSinkProblem, type PreparedUnit, type ReviewArm } from "./run.ts";
 import { GSTACK_AUTO, gstackAutoProblem, isPlanLens, PLAN_ASK, PLAN_LENSES, PLAN_PARSER_SHA256, PLAN_SEVERITY_MAP, planSkill, REC_USER_SHA256, TOLD_PLAN_SHA256, type PlanArm, type PlanLens } from "./plan.ts";
 import { planArmFor, planNoPrefixProblem, planPrefixProblem, planToldLine, prefixControlProblem } from "./plan-told.ts";
 import { loadReaderMap } from "./readers.ts";
@@ -63,7 +62,7 @@ export const REVIEW_UNITS_HELP = [
   "    [--plan <lens> [--arm-models <arm>=<model>[,<model>]...]] [--sealed-root <dir>]",
   "    [--system-prompt <arm>=sdk-default|claude-code-preset]... [--told-prefix <arm>=<file>]... [--render <arm>=interactive|unattended]...",
   "    [--max-turns <n>] [--session-kind unattended | --arm-session-kind <arm>=unattended...] [--cap-stops] [--reader-map <file>] [--background-wait <s>]",
-  "    [--pr-context <dir>] [--no-voice] [--allow-coverage-gaps] [--no-retain-trees]",
+  "    [--pr-context <dir>] [--no-voice] [--allow-coverage-gaps] [--no-retain-trees] [--strip-arm-bundles]",
   "    [--host claude|codex --codex-arms <file> [--upstream <url>]]",
   "    [--arm-voice <arm>=<model>]... [--voice-cli <dir>] [--arm-models <arm>=<model>[,<model>]...]",
   "    [--unit-repos <dir> in place of --suite and --source] [--order-seed <n>] [--cell-items <file>] [--remove-voice-web-search] [--upstream <url>]",
@@ -126,8 +125,11 @@ export const REVIEW_UNITS_HELP = [
   "to stops, so a completed grid with an isolated timeout, upstream failure or malformed output exits 0 instead of 2;",
   "real CAP_STOP and E_CACHE_STALE stops still exit 10 and 2.",
   "--no-retain-trees skips archiving each built unit tree tarball under <state>/retained/trees and deletes each built",
-  "<out>/units/<task>/tree once its planned cells finish (plus remaining trees and .scratch on exit), keeping unit.json,",
-  "units.json and tree_sha256; intended for dev quick looks where unit trees are not retained for replay.",
+  "<out>/units/<task>/tree once its planned cells finish (plus unstarted trees and .scratch on exit, preserving partially",
+  "settled unit trees for --resume), keeping unit.json, units.json and tree_sha256; intended for dev quick looks.",
+  "--strip-arm-bundles trims each gstack stack arm's installed checkout to the target skill bundle and its transitive",
+  "runtime helpers (removing .git/, tests, templates, changelogs, and unrelated skills). Off by default so frozen runs",
+  "keep identical arm_tree keys; recorded in run.json and cannot be combined with --render.",
   "--queue-reservations waits up to 120 s in the proxy when in-flight reservations on a slot transiently overlap the",
   "slot's allowance while remaining settled allowance still fits the call; off by default and recorded in run.json.",
   "--arm-voice gives a gstack arm's cells that second-model voice in place of the default (gpt-6.1-sol in an Opus cell, none in",
@@ -147,7 +149,7 @@ export const REVIEW_UNITS_HELP = [
 
 const VALUE = new Set(["--host", "--codex-arms", "--upstream", "--suite", "--passes", "--out", "--ledger", "--record", "--item", "--spend-cap", "--lease", "--repair", "--parallel", "--timeout", "--allowance", "--severity-map", "--policy", "--date", "--plan", "--sealed-root", "--max-turns", "--session-kind", "--reader-map", "--background-wait", "--pr-context", "--unit-repos", "--order-seed", "--cell-items", "--voice-cli"]);
 const LIST = new Set(["--units", "--arms", "--models", "--source", "--base-branch", "--install", "--test", "--arm-models", "--system-prompt", "--told-prefix", "--render", "--arm-session-kind", "--arm-voice"]);
-const BOOL = new Set(["--resume", "--dry-run", "--cap-stops", "--no-voice", "--allow-coverage-gaps", "--no-retain-trees", "--queue-reservations", "--remove-voice-web-search"]);
+const BOOL = new Set(["--resume", "--dry-run", "--cap-stops", "--no-voice", "--allow-coverage-gaps", "--no-retain-trees", "--strip-arm-bundles", "--queue-reservations", "--remove-voice-web-search"]);
 
 class Usage extends Error {}
 
@@ -373,6 +375,8 @@ async function reviewUnits(argv: string[], io: Io, env: Env): Promise<number> {
   const noVoice = flags.has("--no-voice");
   const allowCoverageGaps = flags.has("--allow-coverage-gaps");
   const noRetainTrees = flags.has("--no-retain-trees");
+  const stripArmBundles = flags.has("--strip-arm-bundles");
+  if (stripArmBundles && renders.size > 0) throw new Usage("--strip-arm-bundles cannot be combined with --render (a rendered arm needs gstack template sources during install)");
   const queueReservations = flags.has("--queue-reservations");
   if (allowCoverageGaps && lens) throw new Usage("--allow-coverage-gaps runs on code units, not with --plan");
   const prDir = one("--pr-context");
@@ -532,6 +536,11 @@ async function reviewUnits(argv: string[], io: Io, env: Env): Promise<number> {
     io.err("E_CACHE_STALE review-units: run " + prior.run_id + " ran with reservation queue " + (priorQueue ? "on (--queue-reservations)" : "off") + ", and this resume gives " + (queueReservations ? "on (--queue-reservations)" : "off") + "\n  fix: resume with the run's own --queue-reservations setting, or start a new run in a new --out");
     return 2;
   }
+  const priorStrip = (prior as { strip_arm_bundles?: boolean } | null)?.strip_arm_bundles ?? false;
+  if (prior && priorStrip !== stripArmBundles) {
+    io.err("E_CACHE_STALE review-units: run " + prior.run_id + " ran with arm bundle stripping " + (priorStrip ? "on (--strip-arm-bundles)" : "off") + ", and this resume gives " + (stripArmBundles ? "on (--strip-arm-bundles)" : "off") + "\n  fix: resume with the run's own --strip-arm-bundles setting, or start a new run in a new --out");
+    return 2;
+  }
   const perSession = (m: string, arm?: string) => (cellItems && arm ? Math.round(cellItems.cells[armId(arm, m)]!.allowance_usd * 1_000_000) : null) ?? allowance ?? allowanceMicros({ policy: policy as LoadedPolicy }, m, SESSION_ALLOWANCE) ?? 0;
   const sessions = units.length * passes * arms.reduce((s, a) => s + modelsOf(a.name).length, 0);
   if (dry) {
@@ -553,7 +562,8 @@ async function reviewUnits(argv: string[], io: Io, env: Env): Promise<number> {
     if (capStops) io.out("cap stops: a code session the turn cap or the allowance ends is recorded as turn_cap or allowance_stop and scored on the findings it wrote before the stop");
     if (noVoice) io.out("voice: off (--no-voice); Claude Code arms run without a Codex second-model voice");
     if (allowCoverageGaps) io.out("coverage gaps: kept in arm.json without stopping the run (--allow-coverage-gaps)");
-    if (noRetainTrees) io.out("unit trees: not retained under <state>/retained/trees (--no-retain-trees); <out>/units/<task>/tree and .scratch are deleted after each unit's cells finish");
+    if (noRetainTrees) io.out("unit trees: not retained under <state>/retained/trees (--no-retain-trees); <out>/units/<task>/tree and .scratch are deleted once each unit finishes (partial units stay for --resume)");
+    if (stripArmBundles) io.out("arm bundles: stripped after gstack ./setup (--strip-arm-bundles); only the target skill bundle and transitive runtime helpers stay in the arm image");
     if (queueReservations) io.out("reservation queue: on (--queue-reservations); concurrent calls wait up to " + (DEFAULT_RESERVATION_WAIT_MS / 1000) + " s for an in-flight reservation on their slot to settle");
     if (prDir !== null) io.out("pr context " + resolve(prDir) + ": each unit's pr.md after the told prompt's first paragraph; told pr template sha256 " + TOLD_PR_SHA256);
     if (mapPin) io.out("reader map " + mapPin.file + " (sha256 " + mapPin.sha256 + ", gstack " + mapPin.gstack.repo + "@" + mapPin.gstack.sha + ")");
@@ -587,70 +597,87 @@ async function reviewUnits(argv: string[], io: Io, env: Env): Promise<number> {
   if (!pin.ok) throw new Error(pin.code + " " + pin.message);
   const reuseJournal = resume ? readReviewJournal(out) : new Map();
   const unitsRoot = resolve(out, "units");
+  const ownedTrees = new Set<string>();
+  const isPartialOnReuse = (unitId: string): boolean => {
+    if (!resume) return false;
+    let total = 0;
+    let reused = 0;
+    for (const a of arms) for (const m of modelsOf(a.name)) for (let p = 1; p <= passes; p++) {
+      total++;
+      if (reuseJournal.has(reviewCellId({ model: m, arm: a.name, unit: unitId, pass: p }))) reused++;
+    }
+    return reused > 0 && reused < total;
+  };
   const cleanPreparedTrees = () => {
     if (!noRetainTrees) return;
+    for (const tree of ownedTrees) removeSafeUnitTree(unitsRoot, tree);
     for (const p of prepared) {
-      const rel = relative(unitsRoot, resolve(p.tree));
-      if (rel && !rel.startsWith("..") && !isAbsolute(rel)) removeTree(p.tree);
+      if (!isPartialOnReuse(p.unit.id)) removeSafeUnitTree(unitsRoot, p.tree);
     }
-    removeTree(join(out, "units", ".scratch"));
+    removeSafeUnitTree(unitsRoot, join(unitsRoot, ".scratch"));
   };
   const prepared: PreparedUnit[] = [];
   const problems: string[] = [];
   const refusedFile = join(out, "refused.json");
   const refused: { unit: string; task: string; problems: string[] }[] = prebuilt && resume && existsSync(refusedFile) ? JSON.parse(readFileSync(refusedFile, "utf8")).units : [];
-  for (const u of units) {
-    const task = unitTaskId(u);
-    const root = join(out, "units", task);
-    const tree = join(root, "tree");
-    if (refused.some((r) => r.unit === u.id)) continue;
-    try {
-      const allCellsReused = resume && !flags.has("--repair") && arms.every((a) => modelsOf(a.name).every((m) => Array.from({ length: passes }, (_, p) => reuseJournal.has(reviewCellId({ model: m, arm: a.name, unit: u.id, pass: p + 1 }))).every(Boolean)));
-      if (resume && existsSync(join(root, "unit.json")) && (existsSync(tree) || allCellsReused)) {
-        const kept = JSON.parse(readFileSync(join(root, "unit.json"), "utf8")) as { repo: UnitRepo; check: PreparedUnit["check"]; retained: PreparedUnit["retained"]; tree_sha256?: string };
-        if (existsSync(tree)) {
-          const hp = historyProblems(tree, kept.repo);
-          if (hp.length && prebuilt) {
-            refused.push({ unit: u.id, task, problems: hp });
-            io.err("E_UNIT_REPO " + u.id + ": refused for every arm: " + hp.join("; "));
+  try {
+    for (const u of units) {
+      const task = unitTaskId(u);
+      const root = join(out, "units", task);
+      const tree = join(root, "tree");
+      if (refused.some((r) => r.unit === u.id)) continue;
+      try {
+        const allCellsReused = resume && !flags.has("--repair") && arms.every((a) => modelsOf(a.name).every((m) => Array.from({ length: passes }, (_, p) => reuseJournal.has(reviewCellId({ model: m, arm: a.name, unit: u.id, pass: p + 1 }))).every(Boolean)));
+        if (resume && existsSync(join(root, "unit.json")) && (existsSync(tree) || allCellsReused)) {
+          const kept = JSON.parse(readFileSync(join(root, "unit.json"), "utf8")) as { repo: UnitRepo; check: PreparedUnit["check"]; retained: PreparedUnit["retained"]; tree_sha256?: string };
+          if (existsSync(tree)) {
+            const hp = historyProblems(tree, kept.repo);
+            if (hp.length && prebuilt) {
+              refused.push({ unit: u.id, task, problems: hp });
+              io.err("E_UNIT_REPO " + u.id + ": refused for every arm: " + hp.join("; "));
+              continue;
+            }
+            if (hp.length) throw new UnitError("E_UNIT_REPO", hp.map((p) => u.id + ": " + p));
+            prepared.push({ unit: u, task, base_branch: kept.repo.base_branch, merge_base: kept.repo.merge_base, tree, tree_sha256: dirTreeSha256(tree), instructions: kept.repo.instructions, retained: kept.retained, check: kept.check, ...(prTexts.has(u.id) ? { pr_text: prTexts.get(u.id)! } : {}) });
             continue;
           }
-          if (hp.length) throw new UnitError("E_UNIT_REPO", hp.map((p) => u.id + ": " + p));
-          prepared.push({ unit: u, task, base_branch: kept.repo.base_branch, merge_base: kept.repo.merge_base, tree, tree_sha256: dirTreeSha256(tree), instructions: kept.repo.instructions, retained: kept.retained, check: kept.check, ...(prTexts.has(u.id) ? { pr_text: prTexts.get(u.id)! } : {}) });
-          continue;
+          if (typeof kept.tree_sha256 === "string" && kept.tree_sha256) {
+            prepared.push({ unit: u, task, base_branch: kept.repo.base_branch, merge_base: kept.repo.merge_base, tree, tree_sha256: kept.tree_sha256, instructions: kept.repo.instructions, retained: kept.retained, check: kept.check, ...(prTexts.has(u.id) ? { pr_text: prTexts.get(u.id)! } : {}) });
+            continue;
+          }
         }
-        if (typeof kept.tree_sha256 === "string" && kept.tree_sha256) {
-          prepared.push({ unit: u, task, base_branch: kept.repo.base_branch, merge_base: kept.repo.merge_base, tree, tree_sha256: kept.tree_sha256, instructions: kept.repo.instructions, retained: kept.retained, check: kept.check, ...(prTexts.has(u.id) ? { pr_text: prTexts.get(u.id)! } : {}) });
-          continue;
-        }
-      }
-      rmSync(root, { recursive: true, force: true });
-      const kept = prebuilt?.repos.get(u.id) ?? null;
-      const repo = kept ?? buildUnitRepo({ unit: u, source: sources.get(u.repo)!, dest: join(root, "repo"), ...(branches.has(u.repo) ? { baseBranch: branches.get(u.repo)! } : {}) });
-      const hp = historyProblems(repo.dir, repo);
-      if (hp.length && kept) {
-        refused.push({ unit: u.id, task, problems: hp });
-        io.err("E_UNIT_REPO " + u.id + ": refused for every arm: " + hp.join("; "));
-        continue;
-      }
-      if (hp.length) throw new UnitError("E_UNIT_REPO", hp.map((p) => u.id + ": " + p));
-      mkdirSync(root, { recursive: true });
-      const built = buildUnitTree({ repo, task, dest: tree, image: pin.pin.tag, test: lens ? null : (tests.get(u.repo) ?? "bun test"), ...(lens ? { install: null } : installs.has(u.repo) ? { install: installs.get(u.repo)! } : {}), scratch: join(out, "units", ".scratch"), retain: noRetainTrees ? null : join(state, "retained"), docker });
-      if (!kept) rmSync(repo.dir, { recursive: true, force: true });
-      if (built.problems.length && kept) {
-        refused.push({ unit: u.id, task, problems: built.problems });
         rmSync(root, { recursive: true, force: true });
-        io.err("E_UNIT_IMAGE " + u.id + ": refused for every arm: " + built.problems.join("; "));
-        continue;
+        const kept = prebuilt?.repos.get(u.id) ?? null;
+        const repo = kept ?? buildUnitRepo({ unit: u, source: sources.get(u.repo)!, dest: join(root, "repo"), ...(branches.has(u.repo) ? { baseBranch: branches.get(u.repo)! } : {}) });
+        const hp = historyProblems(repo.dir, repo);
+        if (hp.length && kept) {
+          refused.push({ unit: u.id, task, problems: hp });
+          io.err("E_UNIT_REPO " + u.id + ": refused for every arm: " + hp.join("; "));
+          continue;
+        }
+        if (hp.length) throw new UnitError("E_UNIT_REPO", hp.map((p) => u.id + ": " + p));
+        mkdirSync(root, { recursive: true });
+        ownedTrees.add(tree);
+        const built = buildUnitTree({ repo, task, dest: tree, image: pin.pin.tag, test: lens ? null : (tests.get(u.repo) ?? "bun test"), ...(lens ? { install: null } : installs.has(u.repo) ? { install: installs.get(u.repo)! } : {}), scratch: join(out, "units", ".scratch"), retain: noRetainTrees ? null : join(state, "retained"), docker });
+        if (!kept) rmSync(repo.dir, { recursive: true, force: true });
+        if (built.problems.length && kept) {
+          refused.push({ unit: u.id, task, problems: built.problems });
+          rmSync(root, { recursive: true, force: true });
+          io.err("E_UNIT_IMAGE " + u.id + ": refused for every arm: " + built.problems.join("; "));
+          continue;
+        }
+        if (built.problems.length) throw new UnitError("E_UNIT_IMAGE", built.problems.map((p) => u.id + ": " + p));
+        const check = built.install && built.test ? { install: built.install.command, test: built.test.command, passed: built.test.passed } : null;
+        writeFileSync(join(root, "unit.json"), JSON.stringify({ repo, check, retained: built.retained, tree_sha256: built.tree_sha256 }, null, 2) + "\n");
+        prepared.push({ unit: u, task, base_branch: repo.base_branch, merge_base: repo.merge_base, tree, tree_sha256: built.tree_sha256, instructions: repo.instructions, retained: built.retained, check, ...(prTexts.has(u.id) ? { pr_text: prTexts.get(u.id)! } : {}) });
+      } catch (e) {
+        if (!(e instanceof UnitError)) throw e;
+        problems.push(...e.problems.map((p) => e.code + " " + p));
       }
-      if (built.problems.length) throw new UnitError("E_UNIT_IMAGE", built.problems.map((p) => u.id + ": " + p));
-      const check = built.install && built.test ? { install: built.install.command, test: built.test.command, passed: built.test.passed } : null;
-      writeFileSync(join(root, "unit.json"), JSON.stringify({ repo, check, retained: built.retained, tree_sha256: built.tree_sha256 }, null, 2) + "\n");
-      prepared.push({ unit: u, task, base_branch: repo.base_branch, merge_base: repo.merge_base, tree, tree_sha256: built.tree_sha256, instructions: repo.instructions, retained: built.retained, check, ...(prTexts.has(u.id) ? { pr_text: prTexts.get(u.id)! } : {}) });
-    } catch (e) {
-      if (!(e instanceof UnitError)) throw e;
-      problems.push(...e.problems.map((p) => e.code + " " + p));
     }
+  } catch (e) {
+    cleanPreparedTrees();
+    throw e;
   }
   if (problems.length) {
     cleanPreparedTrees();
@@ -662,6 +689,7 @@ async function reviewUnits(argv: string[], io: Io, env: Env): Promise<number> {
     writeFileSync(refusedFile, JSON.stringify({ schema: "rm-refused.v1", rule: "pre-run change 2, gate 4, and the Captain's ruling E (2026-11-25 01:00Z): a stripped unit that fails the history check, or whose install, test or clean-tree check fails, is refused for every arm", units: refused }, null, 2) + "\n");
   }
   if (!prepared.length) {
+    cleanPreparedTrees();
     io.err("E_UNIT_IMAGE review-units: every unit was refused, so nothing runs");
     return 2;
   }
@@ -669,13 +697,13 @@ async function reviewUnits(argv: string[], io: Io, env: Env): Promise<number> {
   mkdirSync(dirname(tasks), { recursive: true });
   writeFileSync(tasks, "[]\n");
   const runId = held?.run_id ?? prior?.run_id ?? newRunId("review-units");
-  writeFileSync(runFile, JSON.stringify({ run_id: runId, ...(host === "codex" ? { host, codex_arms_sha256: codexArms!.sha256 } : {}), ...(upstream !== null ? { upstream: "keyless" } : {}), ...(prebuilt ? { unit_repos_sha256: prebuilt.sha256 } : {}), ...(orderSeed !== null ? { order_seed: orderSeed } : {}), ...(cellItems ? { cell_items_sha256: createHash("sha256").update(readFileSync(cellItemsFile!)).digest("hex") } : {}), ...(removeWebSearch ? { remove_voice_web_search: true } : {}), ...(noVoice ? { voice: false } : {}), ...(queueReservations ? { queue_reservations: true } : {}), max_turns: maxTurns, session_kind: sessionKind, ...(armKinds.size ? { arm_session_kinds: Object.fromEntries([...armKinds].sort()) } : {}), background_wait_s: backgroundWaitS, ...(allowanceUsd !== null ? { allowance_usd: allowanceUsd } : {}), ...(mapPin ? { reader_map: { sha256: mapPin.sha256, gstack: mapPin.gstack } } : {}), ...(voices.size ? { arm_voices: Object.fromEntries([...voices].sort()) } : {}), ...(voiceCli !== null ? { voice_cli: voiceCli } : {}) }, null, 2) + "\n");
+  writeFileSync(runFile, JSON.stringify({ run_id: runId, ...(host === "codex" ? { host, codex_arms_sha256: codexArms!.sha256 } : {}), ...(upstream !== null ? { upstream: "keyless" } : {}), ...(prebuilt ? { unit_repos_sha256: prebuilt.sha256 } : {}), ...(orderSeed !== null ? { order_seed: orderSeed } : {}), ...(cellItems ? { cell_items_sha256: createHash("sha256").update(readFileSync(cellItemsFile!)).digest("hex") } : {}), ...(removeWebSearch ? { remove_voice_web_search: true } : {}), ...(noVoice ? { voice: false } : {}), ...(queueReservations ? { queue_reservations: true } : {}), ...(stripArmBundles ? { strip_arm_bundles: true } : {}), max_turns: maxTurns, session_kind: sessionKind, ...(armKinds.size ? { arm_session_kinds: Object.fromEntries([...armKinds].sort()) } : {}), background_wait_s: backgroundWaitS, ...(allowanceUsd !== null ? { allowance_usd: allowanceUsd } : {}), ...(mapPin ? { reader_map: { sha256: mapPin.sha256, gstack: mapPin.gstack } } : {}), ...(voices.size ? { arm_voices: Object.fromEntries([...voices].sort()) } : {}), ...(voiceCli !== null ? { voice_cli: voiceCli } : {}) }, null, 2) + "\n");
   const served = specs.map((a): ArmSpec => {
     if (a.kind !== "stack") return a;
     const withRender: ArmSpec = renders.has(a.name) ? { ...a, render: renders.get(a.name) as "interactive" | "unattended" } : a;
     const skill = skills[a.name];
-    if (stackKind(a.stack) || !skill) return withRender;
-    return { ...withRender, install: { ...withRender.install, [host]: gstackArmInstall(host, { skill, baseCommand: withRender.install[host], render: renders.has(a.name) }) } };
+    if (!stripArmBundles || stackKind(a.stack) || !skill) return withRender;
+    return { ...withRender, install: { ...withRender.install, [host]: gstackArmInstall(host, { skill, baseCommand: withRender.install[host] }) } };
   });
   const resolved: ResolvedArms = { arms: [...served.filter((a) => a.kind !== "placebo"), ...served.filter((a) => a.kind === "placebo")], base: null, skill: null, notes: [] };
   const call = { host, arms: resolved, tasks, out: { path: out, rule: "--out" }, ledger: ledgerPath(one("--ledger") ?? undefined, env), record: recordPath(one("--record") ?? undefined, env), item, runId, models, policy: policy as LoadedPolicy };
