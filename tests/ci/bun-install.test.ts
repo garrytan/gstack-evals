@@ -12,7 +12,7 @@ import { join } from "node:path";
 type Step = { run?: string; env?: Record<string, string> };
 type Workflow = { jobs: Record<string, { steps: Step[] }> };
 const dir = join(import.meta.dir, "..", "..", ".github", "workflows");
-const installs = ["ci.yml", "rig.yml", "sealed.yml"].flatMap((f) =>
+const installs = ["ci-frozen.yml", "ci.yml", "rig.yml", "sealed.yml"].flatMap((f) =>
   Object.values((Bun.YAML.parse(readFileSync(join(dir, f), "utf8")) as Workflow).jobs).flatMap((j) =>
     j.steps.filter((s) => s.env?.BUN_SHA256).map((s) => ({ f, run: s.run!, env: s.env! })),
   ),
@@ -112,7 +112,7 @@ test("a run leaves no temp directory behind", () => {
 });
 
 test("every workflow that installs Bun has the step, with the pins and no other input", () => {
-  expect(installs.map((i) => i.f)).toEqual(["ci.yml", "ci.yml", "rig.yml", "sealed.yml"]);
+  expect(installs.map((i) => i.f)).toEqual(["ci-frozen.yml", "ci-frozen.yml", "ci.yml", "ci.yml", "rig.yml", "sealed.yml"]);
   for (const i of installs) expect(Object.keys(i.env).sort()).toEqual(["BUN_NPM_SHA256", "BUN_SHA256", "BUN_VERSION"]);
 });
 

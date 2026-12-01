@@ -22,6 +22,86 @@ import { junitCases } from "../src/rig/tier.ts";
 export const CHECK = "check:";
 const SHA = /^[0-9a-f]{40}$/;
 const OSES = ["Linux", "macOS", "Windows"];
+const TEST_FILE = /(?:^|\/)[^/]+[._](?:test|spec)\.(?:[cm]?[jt]s|[jt]sx)$/i;
+const IGNORED_DIR = /(?:^|\/)(?:\.[^/]*|node_modules)\//;
+
+/** Test directories owned by each frozen lane in scripts/frozen-lanes.txt. */
+export const FROZEN_LANE_TEST_DIRS: Record<string, readonly string[]> = {
+  "ask-replay": ["tests/ask-replay/"],
+  "autoplan-audit": ["tests/autoplan-audit/"],
+  "codex-hooks": ["tests/codex-hooks/"],
+  "day-one": ["tests/day-one/"],
+  "decision-routing": ["tests/decision-routing/"],
+  "delivery-route": ["tests/delivery-route/"],
+  "eng-review": ["tests/er/"],
+  "office-hours-founder": ["tests/of/"],
+  "office-hours-rewrite": ["tests/ohr/"],
+  "product-value": ["tests/pv/"],
+  "real-outcome": ["tests/real-outcome/", "tests/real/"],
+  "review-models": ["tests/review-models/"],
+  "review-noloss": ["tests/noloss/"],
+  "review-replay": ["tests/replay/"],
+  "test-first": ["tests/test-first/"],
+};
+
+/** Historical standalone quick-look test trees retired alongside frozen lanes. */
+export const FROZEN_QUICK_PREFIXES: readonly string[] = [
+  "quick/lanea-quick/",
+  "quick/laneb/",
+  "quick/replay/",
+];
+
+export type TestScope = "core" | "frozen" | "all";
+
+/** Frozen lane names from scripts/frozen-lanes.txt (comments and blank lines stripped). */
+export function readFrozenLanes(root = "."): string[] {
+  const text = readFileSync(join(root, "scripts", "frozen-lanes.txt"), "utf8");
+  const lanes = text
+    .split("\n")
+    .map((line) => line.replace(/#.*$/, "").trim())
+    .filter(Boolean);
+  for (const lane of lanes) {
+    if (!Object.hasOwn(FROZEN_LANE_TEST_DIRS, lane)) {
+      throw new Error("frozen lane " + lane + " in scripts/frozen-lanes.txt has no test directory mapping in scripts/ci-tree.ts");
+    }
+  }
+  return lanes;
+}
+
+/** Sorted path prefixes whose test files belong to frozen historical lanes rather than PR-blocking core CI. */
+export function frozenTestPrefixes(root = "."): string[] {
+  const prefixes = new Set<string>(FROZEN_QUICK_PREFIXES);
+  for (const lane of readFrozenLanes(root)) {
+    for (const dir of FROZEN_LANE_TEST_DIRS[lane]!) prefixes.add(dir);
+  }
+  return [...prefixes].sort();
+}
+
+/** Every tracked test file at HEAD matching bun test's filename convention. */
+export function allTrackedTests(root = "."): string[] {
+  const r = spawnSync("git", ["-C", root, "ls-tree", "-r", "--name-only", "HEAD"], { encoding: "utf8" });
+  if (r.status !== 0) throw new Error("git ls-tree exited " + r.status + ": " + (r.error?.message ?? r.stderr?.trim()));
+  return r.stdout
+    .split("\n")
+    .filter((f) => f && TEST_FILE.test(f) && !IGNORED_DIR.test(f))
+    .sort();
+}
+
+/** Tracked or untracked non-ignored test files currently on disk in the checkout (for local test:core runs). */
+export function allWorkspaceTests(root = "."): string[] {
+  const r = spawnSync("git", ["-C", root, "ls-files", "--cached", "--others", "--exclude-standard"], { encoding: "utf8" });
+  if (r.status !== 0) throw new Error("git ls-files exited " + r.status + ": " + (r.error?.message ?? r.stderr?.trim()));
+  return [...new Set(r.stdout.split("\n").filter((f) => f && TEST_FILE.test(f) && !IGNORED_DIR.test(f) && existsSync(join(root, f))))].sort();
+}
+
+/** Partition tracked test files at HEAD into core+active ("core"), frozen historical ("frozen"), or all ("all"). */
+export function selectTests(scope: TestScope, root = ".", files?: readonly string[]): string[] {
+  const all = files ? [...files] : allTrackedTests(root);
+  if (scope === "all") return all;
+  const prefixes = frozenTestPrefixes(root);
+  const isFrozen = (f: string) => prefixes.some((p) => f.startsWith(p));
+  return scope === "frozen" ? all.filter(isFrozen) : all.filter((f) => !isFrozen(f));
+}
 
 export interface TreeRecord {
   run_id: number;
@@ -161,19 +241,47 @@ function record(args: string[]) {
   console.log("TESTED_TREE: run " + rec.run_id + "/" + rec.run_attempt + " " + rec.event + " head " + rec.head_sha.slice(0, 12) + " tree " + rec.tree.slice(0, 12) + " files=" + rec.files.length + " skipped_files=" + rec.skipped_files.length + " tests=" + rec.tests + " os=" + rec.os);
 }
 
+function optional(args: string[], name: string): string | null {
+  const i = args.indexOf(name);
+  if (i < 0) return null;
+  const v = args[i + 1];
+  if (!v || v.startsWith("--")) throw new Error(name + " <value> is required");
+  return v;
+}
+
+function parseScopeFlag(args: string[]): { scope: TestScope; rest: string[] } {
+  let scope: TestScope = "core";
+  const rest: string[] = [];
+  for (const arg of args) {
+    if (arg === "--core") scope = "core";
+    else if (arg === "--frozen") scope = "frozen";
+    else if (arg === "--all") scope = "all";
+    else rest.push(arg);
+  }
+  return { scope, rest };
+}
+
 function merge(args: string[]) {
   const shards = Number(need(args, "--shards"));
   if (!Number.isSafeInteger(shards) || shards < 1) throw new Error("--shards must be a positive integer");
   const dir = need(args, "--dir");
+  const scopeRaw = optional(args, "--scope");
   const reports = Array.from({ length: shards }, (_, i) => {
     const path = join(dir, "junit-" + (i + 1), "junit.xml");
     if (!existsSync(path)) throw new Error("shard " + (i + 1) + " uploaded no report (" + path + ")");
     return readFileSync(path, "utf8");
   });
-  const policy = JSON.parse(readFileSync(".gstack/pregate.json", "utf8")) as { ship_lanes_from: Record<string, { inventory: string }> };
-  const inv = spawnSync("bash", ["-eo", "pipefail", "-c", policy.ship_lanes_from["bun test"]!.inventory], { encoding: "utf8" });
-  if (inv.status !== 0) throw new Error("the bun test lane's inventory exited " + inv.status + ": " + inv.stderr.trim());
-  const m = mergeShards(reports, inv.stdout.split("\n").filter(Boolean));
+  let inventory: string[];
+  if (scopeRaw !== null) {
+    if (scopeRaw !== "core" && scopeRaw !== "frozen" && scopeRaw !== "all") throw new Error("--scope must be core, frozen or all");
+    inventory = selectTests(scopeRaw);
+  } else {
+    const policy = JSON.parse(readFileSync(".gstack/pregate.json", "utf8")) as { ship_lanes_from: Record<string, { inventory: string }> };
+    const inv = spawnSync("bash", ["-eo", "pipefail", "-c", policy.ship_lanes_from["bun test"]!.inventory], { encoding: "utf8" });
+    if (inv.status !== 0) throw new Error("the bun test lane's inventory exited " + inv.status + ": " + inv.stderr.trim());
+    inventory = inv.stdout.split("\n").filter(Boolean);
+  }
+  const m = mergeShards(reports, inventory);
   for (const [flag, body] of [["--out", m.junit], ["--timings-out", JSON.stringify(m.timings, null, 2) + "\n"]] as const) {
     const out = need(args, flag);
     mkdirSync(dirname(out), { recursive: true });
@@ -182,18 +290,35 @@ function merge(args: string[]) {
   console.log("SHARDS: " + shards + " reports, " + m.files + " test files, each in exactly one shard, " + m.tests + " cases");
 }
 
+function list(args: string[]) {
+  const { scope, rest } = parseScopeFlag(args);
+  if (rest.length) throw new Error("unknown list option: " + rest[0]);
+  const files = selectTests(scope);
+  if (files.length) process.stdout.write(files.join("\n") + "\n");
+}
+
+function runTests(args: string[]) {
+  const { scope, rest } = parseScopeFlag(args);
+  const files = selectTests(scope, ".", allWorkspaceTests("."));
+  if (!files.length) throw new Error("no test files matched scope " + scope);
+  const r = spawnSync(process.execPath, ["test", ...rest, ...files.map((f) => "./" + f)], { stdio: "inherit" });
+  process.exitCode = r.status ?? 1;
+}
+
 if (import.meta.main) {
   const [verb = "", ...args] = process.argv.slice(2);
   try {
     if (verb === "record") record(args);
     else if (verb === "merge") merge(args);
+    else if (verb === "list") list(args);
+    else if (verb === "test") runTests(args);
     else if (verb === "verify-checkout") {
       headIsTested();
       checkoutUnchanged();
       console.log("CHECKOUT: HEAD is GITHUB_SHA and the tree is unchanged");
     }
     else {
-      console.error("usage: bun scripts/ci-tree.ts record --junit <report> --checks <file> --out <tree.json>\n       bun scripts/ci-tree.ts merge --shards <n> --dir <dir> --out <junit.xml> --timings-out <timings.json>\n       bun scripts/ci-tree.ts verify-checkout");
+      console.error("usage: bun scripts/ci-tree.ts record --junit <report> --checks <file> --out <tree.json>\n       bun scripts/ci-tree.ts merge --shards <n> --dir <dir> --out <junit.xml> --timings-out <timings.json> [--scope core|frozen|all]\n       bun scripts/ci-tree.ts list [--core|--frozen|--all]\n       bun scripts/ci-tree.ts test [--core|--frozen|--all] [bun test flags...]\n       bun scripts/ci-tree.ts verify-checkout");
       process.exitCode = 2;
     }
   } catch (e) {

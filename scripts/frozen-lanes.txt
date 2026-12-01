@@ -1,5 +1,5 @@
 # Lanes that are finished or stopped (workbench plan v2, Captain-confirmed 2026-11-29, a-e15ecb9ef31f).
-# A frozen lane is edited only by a correction PR. Its tests keep running; new shared checks skip it.
+# A frozen lane is edited only by a correction PR. Its tests run in ci-frozen.yml (path-triggered, nightly, and manual dispatch) rather than PR-blocking ci.yml; new shared checks skip it.
 ask-replay
 autoplan-audit
 codex-hooks

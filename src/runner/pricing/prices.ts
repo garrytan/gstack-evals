@@ -470,6 +470,18 @@ export function storedContext(body: Record<string, unknown>, json = JSON.stringi
   return typeof body.previous_response_id === "string" || body.conversation !== undefined || json.includes('"item_reference"') || (Array.isArray(body.input) && body.input.some(i => i && typeof i === "object" && stored(i)));
 }
 
+/** The output-cap fields the provider reads on this route; the first is where the proxy writes a default cap. */
+export function outputCapFields(provider: MeteredProvider, route = ""): string[] {
+  if (provider === "typesafe") return [];
+  if (provider === "anthropic" || route === "/v1/messages") return ["max_tokens"];
+  if (route === "/v1/responses") return ["max_output_tokens"];
+  if (route === "") return provider === "openrouter" ? ["max_tokens", "max_completion_tokens", "max_output_tokens"] : ["max_completion_tokens", "max_tokens", "max_output_tokens"];
+  return provider === "openrouter" ? ["max_tokens", "max_completion_tokens"] : ["max_completion_tokens", "max_tokens"];
+}
+
+/** Default safety margin fraction reserved at full worst-case input rate even on a warm cache hit. */
+export const DEFAULT_CACHE_RESERVE_MARGIN = 0.1;
+
 /** Price a chat request from its outgoing JSON body, or throw PriceError: a request the table cannot price is never forwarded. A reason masks markers in the client values it quotes. */
 export function priceRequest(provider: MeteredProvider, body: Record<string, unknown>, maxOutputTokens: number, route = "", markers: readonly string[] = []): RequestPrice {
   const model = typeof body.model === "string" ? body.model : "";
@@ -488,7 +500,10 @@ export function priceRequest(provider: MeteredProvider, body: Record<string, unk
   // OpenAI caches automatically; Anthropic writes its cache only where a request sets cache_control.
   const cacheWrite = provider === "openai" ? "5m" : !json.includes('"cache_control"') ? "none" : /"ttl"\s*:\s*"1h"/.test(json) ? "1h" : "5m";
   const format = provider === "anthropic" || route === "/v1/messages" ? "anthropic" : "openai";
-  return { provider, model, format, ...price, cacheWrite, inputTokens: Buffer.byteLength(json) + REQUEST_OVERHEAD_TOKENS + toolUse + chained, maxOutputTokens };
+  const fields = outputCapFields(provider, route);
+  const stated = fields.map(f => body[f]).filter((v): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0);
+  const effectiveOutput = stated.length ? Math.max(...stated) : maxOutputTokens;
+  return { provider, model, format, ...price, cacheWrite, inputTokens: Buffer.byteLength(json) + REQUEST_OVERHEAD_TOKENS + toolUse + chained, maxOutputTokens: effectiveOutput };
 }
 
 /**
@@ -500,6 +515,24 @@ export function reservationMicros(price: RequestPrice): number {
   const rates = price.long && price.inputTokens > price.long.above_input_tokens ? price.long : price;
   const write = price.cacheWrite === "none" ? 0 : Math.max(rates.cache_write ?? 0, price.cacheWrite === "1h" ? rates.input * ANTHROPIC_CACHE_WRITE_1H_MULT : 0);
   return Math.ceil(price.inputTokens * Math.max(rates.input, write) + price.maxOutputTokens * rates.output);
+}
+
+/**
+ * Warm-slot cache-aware reservation in integer micro-dollars: reserves up to min(inputTokens, confirmedCachedTokens)
+ * reduced by marginFraction at cache_read rate, and the remaining uncached tokens (safety margin plus new delta) at the
+ * full worst-case input/cache_write rate, plus maxOutputTokens at the output rate. Falls back to reservationMicros when
+ * confirmedCachedTokens <= 0 or the row offers no cache_read discount.
+ */
+export function warmReservationMicros(price: RequestPrice, confirmedCachedTokens: number, marginFraction = DEFAULT_CACHE_RESERVE_MARGIN): number {
+  const rates = price.long && price.inputTokens > price.long.above_input_tokens ? price.long : price;
+  const write = price.cacheWrite === "none" ? 0 : Math.max(rates.cache_write ?? 0, price.cacheWrite === "1h" ? rates.input * ANTHROPIC_CACHE_WRITE_1H_MULT : 0);
+  const worstInputRate = Math.max(rates.input, write);
+  const readRate = rates.cache_read ?? rates.input;
+  if (!Number.isFinite(confirmedCachedTokens) || confirmedCachedTokens <= 0 || readRate >= worstInputRate) return reservationMicros(price);
+  const margin = Number.isFinite(marginFraction) ? Math.min(1, Math.max(0, marginFraction)) : DEFAULT_CACHE_RESERVE_MARGIN;
+  const discountedCached = Math.floor(Math.min(price.inputTokens, confirmedCachedTokens) * (1 - margin));
+  const uncached = price.inputTokens - discountedCached;
+  return Math.ceil(discountedCached * readRate + uncached * worstInputRate + price.maxOutputTokens * rates.output);
 }
 
 /**
@@ -520,7 +553,12 @@ export function usageCost(price: RequestPrice, usage: unknown): { micros: number
   const allInput = price.format === "anthropic" ? n(u.input_tokens) + cacheRead + cacheWrite : n(u.input_tokens) + n(u.prompt_tokens);
   const allOutput = n(u.output_tokens) + n(u.completion_tokens);
   if (allInput === 0 && allOutput === 0) return null;
-  const reasoning = sub("output_tokens_details", "reasoning_tokens") + sub("completion_tokens_details", "reasoning_tokens");
+  const rawReasoning =
+    sub("output_tokens_details", "reasoning_tokens") +
+    sub("completion_tokens_details", "reasoning_tokens") +
+    sub("output_tokens_details", "thinking_tokens") +
+    sub("completion_tokens_details", "thinking_tokens");
+  const reasoning = Math.min(allOutput, rawReasoning);
   const rates = price.long && allInput > price.long.above_input_tokens ? price.long : price;
   const fresh = allInput - cacheRead - cacheWrite;
   const micros =

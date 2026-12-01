@@ -111,7 +111,7 @@ import { zstdDecompressSync } from "node:zlib";
 import { docAnchor, type ReasonCode } from "../../errors/codes.ts";
 import type { CallOutcome, CellAttempt, LedgerReply, ReservationLedger, TokenUsage } from "../../types.ts";
 import { countedInputTokens, countPlan } from "../pricing/input-count.ts";
-import { chatPrice, maskMarkers, openRouterBilledMicros, openRouterRouting, PriceError, priceRequest, quoteClientValue, refuseRequestShape, removeWebSearchTools, reservationMicros, sseUsage, UNQUOTED, usageCost, type MeteredProvider, type RequestPrice } from "../pricing/prices.ts";
+import { chatPrice, DEFAULT_CACHE_RESERVE_MARGIN, maskMarkers, openRouterBilledMicros, openRouterRouting, outputCapFields, PriceError, priceRequest, quoteClientValue, refuseRequestShape, removeWebSearchTools, reservationMicros, sseUsage, UNQUOTED, usageCost, warmReservationMicros, type MeteredProvider, type RequestPrice } from "../pricing/prices.ts";
 import { findLeaks } from "./sanitize.ts";
 
 export const UPSTREAM: Record<MeteredProvider, string> = { anthropic: "https://api.anthropic.com", openai: "https://api.openai.com", openrouter: "https://openrouter.ai/api", typesafe: "https://api.typesafe.ai" };
@@ -154,6 +154,9 @@ export function routable(provider: string, model: string): boolean {
 const DROPPED_HEADERS = ["host", "content-length", "accept-encoding", "connection", "authorization", "x-api-key", "api-key", "openai-organization", "openai-project", "cookie", "proxy-authorization"];
 const MANAGEMENT_HEADER = "x-gstack-evals-management";
 export const DEFAULT_MAX_OUTPUT_TOKENS = 32_768;
+/** Conservative warm-cache TTL windows for cache-aware reservation: 4m for 5m ephemeral caches, 50m for 1h ephemeral caches. */
+export const WARM_CACHE_TTL_5M_MS = 4 * 60 * 1000;
+export const WARM_CACHE_TTL_1H_MS = 50 * 60 * 1000;
 /** Under allowanceCode DR_ALLOWANCE_STOP, an upstream 5xx that reports no usage settles at $0, journaled with this reason. */
 export const NO_USAGE_5XX_REASON = "a 5xx without usage settles at $0 under DR_ALLOWANCE_STOP; shadow_micros is the reservation it would have charged";
 /** How long finalize waits for in-flight calls by default, and the most the management socket lets a caller ask for. */
@@ -235,8 +238,16 @@ export interface ProxyOptions {
   /** Where provider keys come from (defaults to process.env). */
   env?: Record<string, string | undefined>;
   fetch?: Send;
-  /** Output-token cap injected when a request names none; a request naming more is refused. */
+  /** Output-token cap injected when a request names none; a request naming more is refused unless clampMaxOutputTokens is true. */
   maxOutputTokens?: number;
+  /** Clamp client-supplied output-token fields above maxOutputTokens down to maxOutputTokens (enforced upstream) instead of refusing with 400 E_ALLOWANCE. Off by default. */
+  clampMaxOutputTokens?: boolean;
+  /** Opt-in warm-slot cache-aware input reservation: after a slot confirms a cache hit/write on the same provider+model within the cache TTL, reserve confirmed cached tokens (less cacheReserveMargin) at cache_read instead of cache_write. Permanently reverts that slot to worst-case reservation if an upstream cache eviction causes spent_micros > max_micros. Off by default. */
+  cacheAwareReserve?: boolean;
+  /** Fraction of confirmed cached tokens still reserved at full worst-case input/cache_write rate when cacheAwareReserve is enabled (defaults to DEFAULT_CACHE_RESERVE_MARGIN = 0.1). */
+  cacheReserveMargin?: number;
+  /** Clock used for warm-cache TTL checks (defaults to Date.now). */
+  now?: () => number;
   /** Strings that must never leave the cell (hidden facts, answer keys); a body carrying one is refused. */
   forbiddenMarkers?: string[];
   /** Refuse with E_PROXY_SERVER_TOOL, before pricing, any request whose tools list carries a provider-side tool (a typed tool other than custom, such as web_search). Off by default; the state machines family turns it on for its stages. */
@@ -323,6 +334,16 @@ export interface Meter {
   reservation_bound?: number;
   /** With ProxyOptions.removeVoiceWebSearch only: web_search tools removed from the voice's requests. Absent before the first. */
   web_search_removed?: number;
+  /** With ProxyOptions.cacheAwareReserve only: settled calls whose upstream cache eviction caused spent_micros > reserved max_micros. Absent before the first. */
+  cache_evictions?: number;
+}
+
+interface WarmCacheState {
+  provider: MeteredProvider;
+  model: string;
+  ttlMode: "5m" | "1h";
+  settledAt: number;
+  cachedTokens: number;
 }
 
 interface Slot {
@@ -346,6 +367,10 @@ interface Slot {
   slotWaiters: Set<() => void>;
   /** OpenRouter answers this slot was sent, by the answer's own id (the Messages body's id or its stream's message_start id, which Claude Code logs), each with the X-Generation-Id header OpenRouter sent with it, or null when it sent none. */
   answers: Map<string, string | null>;
+  /** Most recent confirmed prompt cache state on this slot, cleared on cache miss, unknown outcome, or eviction. */
+  warmCache: WarmCacheState | null;
+  /** Set permanently once a warm-reserved call on this slot experiences an upstream cache eviction overrun; forces full worst-case reservation for the slot's remaining life. */
+  cacheEvicted: boolean;
 }
 
 interface CallContext {
@@ -363,6 +388,10 @@ interface CallContext {
   sentAt?: number;
   /** The input tokens a free count reserved for this call, and the counted route (provider and route) a short count stops. */
   counted?: { route: string; counter: "anthropic" | "openai"; tokens: number };
+  /** The priced request's cacheWrite mode ("none" | "5m" | "1h"), used to classify warm-cache TTL on settlement. */
+  cacheWrite?: RequestPrice["cacheWrite"];
+  /** Set on the current attempt when warm-slot cache-aware reservation discounted maxMicros below worst case. */
+  warmReserve?: { warmCachedTokens: number; worstMicros: number };
   /** Set when the proxy removed a web_search tool from this request: the id its tool_removed line and the call's later lines carry. */
   requestId?: string;
 }
@@ -548,13 +577,7 @@ function presentedCredential(req: Request): string | null {
   return bearer ? bearer[1]!.trim() : null;
 }
 
-/** The output-cap fields the provider reads on this route; the first is where the proxy writes the cell's cap. */
-function outputFields(provider: MeteredProvider, route: string): string[] {
-  if (provider === "typesafe") return [];
-  if (provider === "anthropic" || route === "/v1/messages") return ["max_tokens"];
-  if (route === "/v1/responses") return ["max_output_tokens"];
-  return provider === "openrouter" ? ["max_tokens", "max_completion_tokens"] : ["max_completion_tokens", "max_tokens"];
-}
+const outputFields = outputCapFields;
 
 /** Decodes each run of percent escapes on its own, so one malformed escape cannot hide the rest of the string. */
 function percentDecoded(text: string): string {
@@ -598,6 +621,8 @@ export class MeteringProxy {
     if (!isTrialNetworkHost(options.host)) throw new Error(`E_USAGE: metering proxy: refusing to listen on ${options.host}; it binds only to a loopback or private IP on the trial network`);
     if (!(options.retry.attempts >= 1 && Number.isInteger(options.retry.attempts) && options.retry.elapsed_ms > 0)) throw new Error("E_USAGE: metering proxy: the retry budget needs attempts >= 1 and elapsed_ms > 0");
     if (options.managementToken.length < 16) throw new Error("E_USAGE: metering proxy: the management token must be at least 16 characters");
+    if (options.maxOutputTokens !== undefined && (!Number.isSafeInteger(options.maxOutputTokens) || options.maxOutputTokens <= 0)) throw new Error("E_USAGE: metering proxy: maxOutputTokens must be a positive integer");
+    if (options.cacheReserveMargin !== undefined && (!Number.isFinite(options.cacheReserveMargin) || options.cacheReserveMargin < 0 || options.cacheReserveMargin > 1)) throw new Error("E_USAGE: metering proxy: cacheReserveMargin must be a finite number in [0, 1]");
     if (options.reservationWaitMs !== undefined && (!Number.isSafeInteger(options.reservationWaitMs) || options.reservationWaitMs < 0)) throw new Error("E_USAGE: metering proxy: reservationWaitMs must be a non-negative integer");
     if (options.reservationWaitMs && options.reservationBoundRetry) throw new Error("E_USAGE: metering proxy: reservationWaitMs and reservationBoundRetry cannot both be set");
     this.managementHash = hash(options.managementToken);
@@ -649,7 +674,7 @@ export class MeteringProxy {
     if (this.options.allowanceCode === "DR_ALLOWANCE_STOP" && request.forbidden_markers?.length && request.canary === undefined) throw new Error("E_USAGE: metering proxy: a decision-routing bind with forbidden_markers must name its canary");
     for (const m of request.forbidden_markers ?? []) this.slotMarkers.add(m);
     const binding = { slot: `s_${randomBytes(9).toString("base64url")}`, token: `gse_${randomBytes(32).toString("base64url")}`, meter_id: `m_${randomBytes(12).toString("hex")}` };
-    this.slots.set(binding.slot, { id: binding.slot, tokenHash: hash(binding.token), cell: { ...request.cell, meter_id: binding.meter_id }, models: new Set(request.models), markers: [...(request.forbidden_markers ?? [])], deciders: new Set(request.deciders ?? []), voices: new Set(request.voices ?? []), canary: request.canary ?? null, allowanceMicros: request.allowance_micros, committedMicros: 0, inflightMicros: 0, inflightCalls: 0, slotWaiters: new Set(), calls: 0, answers: new Map() });
+    this.slots.set(binding.slot, { id: binding.slot, tokenHash: hash(binding.token), cell: { ...request.cell, meter_id: binding.meter_id }, models: new Set(request.models), markers: [...(request.forbidden_markers ?? [])], deciders: new Set(request.deciders ?? []), voices: new Set(request.voices ?? []), canary: request.canary ?? null, allowanceMicros: request.allowance_micros, committedMicros: 0, inflightMicros: 0, inflightCalls: 0, slotWaiters: new Set(), calls: 0, answers: new Map(), warmCache: null, cacheEvicted: false });
     this.meters.set(binding.meter_id, newMeter(binding.meter_id));
     return binding;
   }
@@ -952,24 +977,43 @@ export class MeteringProxy {
     const cap = o.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS;
     const fields = outputFields(provider, route);
     const stated = fields.map(f => body[f]).filter((v): v is number => typeof v === "number");
-    if (stated.some(v => v > cap)) return this.refuse(ctx, "E_ALLOWANCE", 400, `the request asks for ${maskMarkers(String(Math.max(...stated)), ctx.marked)} output tokens, above this cell's cap of ${cap}`);
+    if (stated.some(v => !Number.isFinite(v) || v < 0)) return this.refuse(ctx, "E_ALLOWANCE", 400, "the request asks for an invalid output token cap");
+    if (stated.some(v => v > cap)) {
+      if (o.clampMaxOutputTokens) {
+        for (const f of fields) {
+          if (typeof body[f] === "number" && (body[f] as number) > cap) body[f] = cap;
+        }
+        if ((provider === "anthropic" || route === "/v1/messages") && body.thinking && typeof body.thinking === "object" && !Array.isArray(body.thinking)) {
+          const thinking = body.thinking as Record<string, unknown>;
+          if (typeof thinking.budget_tokens === "number" && thinking.budget_tokens >= cap && cap > 1) {
+            thinking.budget_tokens = cap > 2048 ? Math.max(1024, cap - 1024) : cap - 1;
+          }
+        }
+      } else {
+        return this.refuse(ctx, "E_ALLOWANCE", 400, `the request asks for ${maskMarkers(String(Math.max(...stated)), ctx.marked)} output tokens, above this cell's cap of ${cap}`);
+      }
+    }
     if (!stated.length && fields.length) body[fields[0]!] = cap;
     if (provider === "openrouter" && route === "/v1/chat/completions") body.max_tokens ??= body.max_completion_tokens;
     if (provider === "openrouter" && route === "/v1/chat/completions" && body.usage === undefined) body.usage = { include: true };
+    const effectiveStated = fields.map(f => body[f]).filter((v): v is number => typeof v === "number");
+    const effectiveOutput = effectiveStated.length ? Math.max(...effectiveStated) : cap;
     const outBody = JSON.stringify(body);
     let price: ReturnType<typeof priceRequest>;
     try {
-      price = priceRequest(provider, body, stated.length ? Math.max(...stated) : cap, route, ctx.marked);
+      price = priceRequest(provider, body, effectiveOutput, route, ctx.marked);
     } catch (e) {
       if (e instanceof PriceError) return this.refuse(ctx, "E_ALLOWANCE", 402, `unpriced request refused: ${e.message}`);
       throw e;
     }
+    ctx.cacheWrite = price.cacheWrite;
     let counted = await this.countInput(ctx, body, price, headers);
     const meter = this.meter(slot);
     if (!meter.cache_write.includes(price.cacheWrite)) meter.cache_write = (["none", "5m", "1h"] as const).filter((m) => m === price.cacheWrite || meter.cache_write.includes(m));
     ctx.bytes = Buffer.byteLength(outBody);
     const call = ++slot.calls;
     const sleep = o.sleep ?? Bun.sleep;
+    const now = o.now ?? Date.now;
     const started = Date.now();
 
     const waitForPause = async (): Promise<Response | null> => {
@@ -993,7 +1037,22 @@ export class MeteringProxy {
           counted = { tokens: price.inputTokens, line: byteFallback(ctx.counted.counter, price.inputTokens, shortRoute(short)) };
           ctx.counted = undefined;
         }
-        return reservationMicros(counted ? { ...price, inputTokens: counted.tokens } : price);
+        const effectivePrice = counted ? { ...price, inputTokens: counted.tokens } : price;
+        const worst = reservationMicros(effectivePrice);
+        ctx.warmReserve = undefined;
+        const canUseWarmCache = !(provider === "anthropic" && effectivePrice.cacheWrite === "none");
+        if (o.cacheAwareReserve && canUseWarmCache && !slot.cacheEvicted && slot.warmCache && slot.warmCache.provider === provider && slot.warmCache.model === ctx.model && slot.warmCache.cachedTokens > 0) {
+          const ttlMs = slot.warmCache.ttlMode === "1h" && effectivePrice.cacheWrite === "1h" ? WARM_CACHE_TTL_1H_MS : WARM_CACHE_TTL_5M_MS;
+          const ageMs = now() - slot.warmCache.settledAt;
+          if (ageMs >= 0 && ageMs < ttlMs) {
+            const warm = warmReservationMicros(effectivePrice, slot.warmCache.cachedTokens, o.cacheReserveMargin ?? DEFAULT_CACHE_RESERVE_MARGIN);
+            if (warm < worst) {
+              ctx.warmReserve = { warmCachedTokens: slot.warmCache.cachedTokens, worstMicros: worst };
+              return warm;
+            }
+          }
+        }
+        return worst;
       };
       const waitMs = o.reservationWaitMs ?? 0;
       const waitDeadline = waitMs > 0 ? Date.now() + waitMs : 0;
@@ -1251,6 +1310,26 @@ export class MeteringProxy {
     meter.by_model[id] ??= { micros: 0, requests: 0 };
     meter.by_model[id].micros += micros;
     meter.by_model[id].requests++;
+    const now = this.options.now ?? Date.now;
+    if (outcome.kind === "spent" && micros > maxMicros && ctx.warmReserve) {
+      ctx.slot.cacheEvicted = true;
+      ctx.slot.warmCache = null;
+      meter.cache_evictions = (meter.cache_evictions ?? 0) + 1;
+      try {
+        this.journal({ kind: "cache_eviction", reservation_id: rid, meter_id: ctx.slot.cell.meter_id, provider: ctx.provider, route: ctx.route, model: ctx.model, reserved_micros: maxMicros, spent_micros: micros, overrun_micros: micros - maxMicros, warm_cached_tokens: ctx.warmReserve.warmCachedTokens, source: ctx.source });
+      } catch (e) {
+        console.error(`E_INTERNAL: metering proxy: reservation ${rid} overran its warm-cache reserve, and its cache_eviction line was not journaled: ${scrubbedCause(e, ctx.secrets)}`);
+      }
+    } else if (outcome.kind === "spent" && status !== null && status >= 200 && status < 300) {
+      const cachedTokens = outcome.usage.cache_read + outcome.usage.cache_write;
+      if (cachedTokens > 0 && !ctx.slot.cacheEvicted) {
+        ctx.slot.warmCache = { provider: ctx.provider, model: ctx.model, ttlMode: ctx.cacheWrite === "1h" ? "1h" : "5m", settledAt: now(), cachedTokens };
+      } else {
+        ctx.slot.warmCache = null;
+      }
+    } else if (outcome.kind === "unknown") {
+      ctx.slot.warmCache = null;
+    }
     let reply: LedgerReply | null = null;
     try {
       reply = await this.options.ledger.settle(rid, outcome);

@@ -159,7 +159,8 @@ describe("the review-units runner", () => {
     expect(f({ kind: "turn_cap" })).toBeNull();
     expect(f({ kind: "timeout" })).toBe("timeout");
     expect(f({ kind: "missing", code: "UPSTREAM" })).toBe("upstream");
-    expect(f({ kind: "allowance_stop" })).toBe("cap_stop");
+    expect(f({ kind: "cap_stop" })).toBe("cap_stop");
+    expect(f({ kind: "allowance_stop" })).toBe("allowance_stop");
     expect(f({ kind: "arm_failure", failure: "refusal" })).toBe("safety_stop");
     expect(f({ kind: "arm_failure", failure: "harness_crash" })).toBe("arm_failure");
     expect(f({ kind: "completed" }, { class: "filtered", signal: null, refusal_part: false })).toBe("safety_stop");

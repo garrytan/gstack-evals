@@ -1,0 +1,238 @@
+# Historical frozen-lane tests: runs on pull requests and pushes touching frozen lane code, tests, or scripts/frozen-lanes.txt,
+# on a nightly UTC schedule, and on manual workflow_dispatch. Retired from PR-blocking ci.yml so routine PRs only run
+# core infrastructure and active lane suites while frozen lanes stay guarded against regressions.
+name: ci-frozen
+
+on:
+  pull_request:
+    paths:
+      - "lanes/ask-replay/**"
+      - "lanes/autoplan-audit/**"
+      - "lanes/codex-hooks/**"
+      - "lanes/day-one/**"
+      - "lanes/decision-routing/**"
+      - "lanes/delivery-route/**"
+      - "lanes/eng-review/**"
+      - "lanes/office-hours-founder/**"
+      - "lanes/office-hours-rewrite/**"
+      - "lanes/product-value/**"
+      - "lanes/real-outcome/**"
+      - "lanes/review-models/**"
+      - "lanes/review-noloss/**"
+      - "lanes/review-replay/**"
+      - "lanes/test-first/**"
+      - "tests/ask-replay/**"
+      - "tests/autoplan-audit/**"
+      - "tests/codex-hooks/**"
+      - "tests/day-one/**"
+      - "tests/decision-routing/**"
+      - "tests/delivery-route/**"
+      - "tests/er/**"
+      - "tests/noloss/**"
+      - "tests/of/**"
+      - "tests/ohr/**"
+      - "tests/pv/**"
+      - "tests/real/**"
+      - "tests/real-outcome/**"
+      - "tests/replay/**"
+      - "tests/review-models/**"
+      - "tests/test-first/**"
+      - "quick/lanea-quick/**"
+      - "quick/laneb/**"
+      - "quick/replay/**"
+      - "scripts/frozen-lanes.txt"
+      - "scripts/ci-tree.ts"
+      - ".github/workflows/ci-frozen.yml"
+  push:
+    branches: [main]
+    paths:
+      - "lanes/ask-replay/**"
+      - "lanes/autoplan-audit/**"
+      - "lanes/codex-hooks/**"
+      - "lanes/day-one/**"
+      - "lanes/decision-routing/**"
+      - "lanes/delivery-route/**"
+      - "lanes/eng-review/**"
+      - "lanes/office-hours-founder/**"
+      - "lanes/office-hours-rewrite/**"
+      - "lanes/product-value/**"
+      - "lanes/real-outcome/**"
+      - "lanes/review-models/**"
+      - "lanes/review-noloss/**"
+      - "lanes/review-replay/**"
+      - "lanes/test-first/**"
+      - "tests/ask-replay/**"
+      - "tests/autoplan-audit/**"
+      - "tests/codex-hooks/**"
+      - "tests/day-one/**"
+      - "tests/decision-routing/**"
+      - "tests/delivery-route/**"
+      - "tests/er/**"
+      - "tests/noloss/**"
+      - "tests/of/**"
+      - "tests/ohr/**"
+      - "tests/pv/**"
+      - "tests/real/**"
+      - "tests/real-outcome/**"
+      - "tests/replay/**"
+      - "tests/review-models/**"
+      - "tests/test-first/**"
+      - "quick/lanea-quick/**"
+      - "quick/laneb/**"
+      - "quick/replay/**"
+      - "scripts/frozen-lanes.txt"
+      - "scripts/ci-tree.ts"
+      - ".github/workflows/ci-frozen.yml"
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-frozen-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  tests:
+    name: frozen tests (${{ matrix.shard }}/4)
+    runs-on: ubicloud-standard-4-ubuntu-2604
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install Bun from the release zip, or from npm if GitHub's download keeps failing, checked against a pinned SHA-256
+        # Four tries at the release zip, with waits of 15, 30 and 60 seconds between them, then the same version's npm package.
+        # The tries take about two minutes when each fails fast and about four when each stalls to its 30-second limit, and the
+        # npm download, with curl's own retries, can add about four more, so the job's time limit must cover about eight
+        # (workflow-hygiene.test.ts checks it). Either archive must match its pinned digest before it is unpacked, and the step
+        # fails unless the binary reports BUN_VERSION. Both archives hold the same binary (sha256 10702245766b225e70bbf6235fd6b47214fd94b4760d00ffaed8ab0df57ac235).
+        env:
+          BUN_VERSION: 1.4.4
+          BUN_SHA256: bf8ccbfb2b0b80159e0f9a6d15c55317add8077534dbc6130a3edb52fccb395c # bun-linux-x64.zip in the release's SHASUMS256.txt
+          BUN_NPM_SHA256: 93ca5a2abe45f3bcac6dd55baff8bb06c4ac824b70f89650b54e5c8b80dbef18 # @oven/bun-linux-x64-1.4.4.tgz on registry.npmjs.org (its dist.integrity is sha512-CHbbkmHVM28T1GFq+6GL4Ao4ujwwYwj1CxFFwEFzLanPfNsId9AhbIP0Q4reWuWBkGimUkoQygrK7Rgjtj3vog==)
+        run: |
+          for delay in 15 30 60 end; do
+            curl -fsSL --connect-timeout 10 --max-time 30 -o "$RUNNER_TEMP/bun.zip" "https://github.com/oven-sh/bun/releases/download/bun-v$BUN_VERSION/bun-linux-x64.zip" && break
+            rm -f "$RUNNER_TEMP/bun.zip"
+            [ "$delay" = end ] && break
+            echo "::warning::The Bun release download failed; trying again in ${delay}s"
+            sleep "$delay"
+          done
+          if [ -f "$RUNNER_TEMP/bun.zip" ]; then
+            printf '%s  %s\n' "$BUN_SHA256" "$RUNNER_TEMP/bun.zip" | sha256sum -c --strict -
+            unzip -q -o "$RUNNER_TEMP/bun.zip" -d "$RUNNER_TEMP"
+          else
+            echo "::warning::The Bun release download failed 4 times, so this job installs @oven/bun-linux-x64@$BUN_VERSION from registry.npmjs.org"
+            curl -fsSL --retry 3 --connect-timeout 10 --max-time 60 -o "$RUNNER_TEMP/bun.tgz" "https://registry.npmjs.org/@oven/bun-linux-x64/-/bun-linux-x64-$BUN_VERSION.tgz"
+            printf '%s  %s\n' "$BUN_NPM_SHA256" "$RUNNER_TEMP/bun.tgz" | sha256sum -c --strict -
+            mkdir -p "$RUNNER_TEMP/bun-linux-x64"
+            tar -xzf "$RUNNER_TEMP/bun.tgz" -C "$RUNNER_TEMP/bun-linux-x64" --strip-components=2 package/bin/bun
+          fi
+          test -x "$RUNNER_TEMP/bun-linux-x64/bun"
+          test "$("$RUNNER_TEMP/bun-linux-x64/bun" --version)" = "$BUN_VERSION"
+          printf '%s\n' "$RUNNER_TEMP/bun-linux-x64" >> "$GITHUB_PATH"
+      - name: Install (frozen lockfile)
+        run: bun install --frozen-lockfile
+      - name: Install age (frozen custody suites) from the release tarball, checked against a pinned SHA-256, or from apt if GitHub's download keeps failing
+        env:
+          AGE_VERSION: 1.3.2
+          AGE_SHA256: cbe24006683f8eb669266162894b9a522a1af52f2665fbc63a4bb032ed26ac10 # age-v1.3.2-linux-amd64.tar.gz
+        run: |
+          for delay in 15 30 60 end; do
+            curl -fsSL --connect-timeout 10 --max-time 30 -o "$RUNNER_TEMP/age.tar.gz" "https://github.com/FiloSottile/age/releases/download/v$AGE_VERSION/age-v$AGE_VERSION-linux-amd64.tar.gz" && break
+            rm -f "$RUNNER_TEMP/age.tar.gz"
+            [ "$delay" = end ] && break
+            echo "::warning::The age release download failed; trying again in ${delay}s"
+            sleep "$delay"
+          done
+          if [ -f "$RUNNER_TEMP/age.tar.gz" ]; then
+            printf '%s  %s\n' "$AGE_SHA256" "$RUNNER_TEMP/age.tar.gz" | sha256sum -c --strict -
+            tar -xzf "$RUNNER_TEMP/age.tar.gz" -C "$RUNNER_TEMP" age/age age/age-keygen
+            test "$("$RUNNER_TEMP/age/age" --version)" = "v$AGE_VERSION"
+            printf '%s\n' "$RUNNER_TEMP/age" >> "$GITHUB_PATH"
+            export PATH="$RUNNER_TEMP/age:$PATH"
+          else
+            echo "::warning::The age release download failed 4 times, so this job installs Ubuntu's age package with apt"
+            sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends age
+          fi
+          command -v age age-keygen
+          age --version
+      - name: Frozen tests, shard ${{ matrix.shard }} of 4
+        run: bun test --shard=${{ matrix.shard }}/4 --timings=.github/test-timings.json --reporter=junit --reporter-outfile="$RUNNER_TEMP/junit.xml" $(bun scripts/ci-tree.ts list --frozen)
+      - name: The tests left this shard's checkout at HEAD and unchanged
+        run: bun scripts/ci-tree.ts verify-checkout
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: junit-${{ matrix.shard }}
+          path: ${{ runner.temp }}/junit.xml
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+  frozen-checks:
+    needs: tests
+    if: ${{ always() }}
+    runs-on: ubicloud-standard-2-ubuntu-2604
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install Bun from the release zip, or from npm if GitHub's download keeps failing, checked against a pinned SHA-256
+        # Four tries at the release zip, with waits of 15, 30 and 60 seconds between them, then the same version's npm package.
+        # The tries take about two minutes when each fails fast and about four when each stalls to its 30-second limit, and the
+        # npm download, with curl's own retries, can add about four more, so the job's time limit must cover about eight
+        # (workflow-hygiene.test.ts checks it). Either archive must match its pinned digest before it is unpacked, and the step
+        # fails unless the binary reports BUN_VERSION. Both archives hold the same binary (sha256 10702245766b225e70bbf6235fd6b47214fd94b4760d00ffaed8ab0df57ac235).
+        env:
+          BUN_VERSION: 1.4.4
+          BUN_SHA256: bf8ccbfb2b0b80159e0f9a6d15c55317add8077534dbc6130a3edb52fccb395c # bun-linux-x64.zip in the release's SHASUMS256.txt
+          BUN_NPM_SHA256: 93ca5a2abe45f3bcac6dd55baff8bb06c4ac824b70f89650b54e5c8b80dbef18 # @oven/bun-linux-x64-1.4.4.tgz on registry.npmjs.org (its dist.integrity is sha512-CHbbkmHVM28T1GFq+6GL4Ao4ujwwYwj1CxFFwEFzLanPfNsId9AhbIP0Q4reWuWBkGimUkoQygrK7Rgjtj3vog==)
+        run: |
+          for delay in 15 30 60 end; do
+            curl -fsSL --connect-timeout 10 --max-time 30 -o "$RUNNER_TEMP/bun.zip" "https://github.com/oven-sh/bun/releases/download/bun-v$BUN_VERSION/bun-linux-x64.zip" && break
+            rm -f "$RUNNER_TEMP/bun.zip"
+            [ "$delay" = end ] && break
+            echo "::warning::The Bun release download failed; trying again in ${delay}s"
+            sleep "$delay"
+          done
+          if [ -f "$RUNNER_TEMP/bun.zip" ]; then
+            printf '%s  %s\n' "$BUN_SHA256" "$RUNNER_TEMP/bun.zip" | sha256sum -c --strict -
+            unzip -q -o "$RUNNER_TEMP/bun.zip" -d "$RUNNER_TEMP"
+          else
+            echo "::warning::The Bun release download failed 4 times, so this job installs @oven/bun-linux-x64@$BUN_VERSION from registry.npmjs.org"
+            curl -fsSL --retry 3 --connect-timeout 10 --max-time 60 -o "$RUNNER_TEMP/bun.tgz" "https://registry.npmjs.org/@oven/bun-linux-x64/-/bun-linux-x64-$BUN_VERSION.tgz"
+            printf '%s  %s\n' "$BUN_NPM_SHA256" "$RUNNER_TEMP/bun.tgz" | sha256sum -c --strict -
+            mkdir -p "$RUNNER_TEMP/bun-linux-x64"
+            tar -xzf "$RUNNER_TEMP/bun.tgz" -C "$RUNNER_TEMP/bun-linux-x64" --strip-components=2 package/bin/bun
+          fi
+          test -x "$RUNNER_TEMP/bun-linux-x64/bun"
+          test "$("$RUNNER_TEMP/bun-linux-x64/bun" --version)" = "$BUN_VERSION"
+          printf '%s\n' "$RUNNER_TEMP/bun-linux-x64" >> "$GITHUB_PATH"
+      - name: Install (frozen lockfile)
+        run: bun install --frozen-lockfile
+      - name: Every frozen test shard passed
+        env:
+          TESTS: ${{ needs.tests.result }}
+        run: |
+          [ "$TESTS" = success ] || { echo "::error::the frozen test shards ended $TESTS, so this run is red"; exit 1; }
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: junit-*
+          path: ${{ runner.temp }}/junit
+      - name: Every frozen test file ran in exactly one shard (one JUnit report from each of the 4)
+        run: bun scripts/ci-tree.ts merge --shards 4 --scope frozen --dir "$RUNNER_TEMP/junit" --out "$RUNNER_TEMP/junit.xml" --timings-out "$RUNNER_TEMP/test-timings/frozen-timings.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: frozen-test-timings
+          path: ${{ runner.temp }}/test-timings/frozen-timings.json
+          if-no-files-found: error
+          retention-days: 7

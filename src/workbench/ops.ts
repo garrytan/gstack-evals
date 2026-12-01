@@ -247,10 +247,10 @@ async function runTryLocked(dir: string, a: TryArgs, deps: LoopDeps): Promise<nu
   const armsOf = (g: (typeof hosts)[number]) => [...new Set(g.models.flatMap(toRun))];
   const seedOrder: readonly ArmRole[] = ["none", "best", "candidate"];
   const splitGrid = c.baseline_seeding === "per-arm" && s.next.aa && hosts.some((g) => armsOf(g).length > 1);
-  const smokeSteps = hosts.map((g) => ({ label: "smoke-" + g.host, models: g.models, arms: armsOf(g).filter((r) => r !== "none"), tasks: c.dev_slice.tasks.slice(0, 1), trials: 1 })).filter((st) => st.arms.length);
+  const smokeSteps = hosts.map((g) => ({ host: g.host, label: "smoke-" + g.host, models: g.models, arms: armsOf(g).filter((r) => r !== "none"), tasks: c.dev_slice.tasks.slice(0, 1), trials: 1 })).filter((st) => st.arms.length);
   const gridSteps = splitGrid
-    ? seedOrder.flatMap((role) => hosts.filter((g) => armsOf(g).includes(role)).map((g) => ({ label: "grid-" + g.host + "-" + role, models: g.models, arms: [role], tasks: c.dev_slice.tasks, trials: c.trials_per_task })))
-    : hosts.map((g) => ({ label: "grid-" + g.host, models: g.models, arms: armsOf(g), tasks: c.dev_slice.tasks, trials: c.trials_per_task })).filter((st) => st.arms.length);
+    ? seedOrder.flatMap((role) => hosts.filter((g) => armsOf(g).includes(role)).map((g) => ({ host: g.host, label: "grid-" + g.host + "-" + role, models: g.models, arms: [role], tasks: c.dev_slice.tasks, trials: c.trials_per_task })))
+    : hosts.map((g) => ({ host: g.host, label: "grid-" + g.host, models: g.models, arms: armsOf(g), tasks: c.dev_slice.tasks, trials: c.trials_per_task })).filter((st) => st.arms.length);
   const steps = [...smokeSteps, ...gridSteps];
   for (const k of hosts.flatMap((g) => g.models.flatMap((m) => armsOf(g).map((r) => r + "|" + m.id)))) cached.delete(k);
   const missingCached: string[] = [];
@@ -259,32 +259,62 @@ async function runTryLocked(dir: string, a: TryArgs, deps: LoopDeps): Promise<nu
     if (gone.length) missingCached.push(k.replace("|", " on ") + ": " + gone.slice(0, 3).join(", ") + (gone.length > 3 ? " (+" + (gone.length - 3) + " more)" : ""));
   }
   if (missingCached.length) return fail(deps, "E_TRY_PIN", "cached arm outputs are missing on disk, so grading would fail after spending: " + missingCached.join("; ") + "; restore the loop's tries/ directory or remove the stale file under " + paths.cache + " before retrying");
-  const worstOf = (st: (typeof steps)[number]) => st.arms.length * st.models.length * st.tasks.length * st.trials * allowance + (runner.overhead_micros ?? 0);
+  const expectedSession = Math.round(c.smoke_session_usd * 1_000_000);
+  const overhead = runner.overhead_micros ?? 0;
+  const sessionsOf = (st: (typeof steps)[number]) => st.arms.length * st.models.length * st.tasks.length * st.trials;
+  const worstOf = (st: (typeof steps)[number]) => sessionsOf(st) * allowance + overhead;
+  const expectedOf = (st: (typeof steps)[number]) => sessionsOf(st) * expectedSession + overhead;
   const tryCapMicros = Math.round(c.per_try_cap_usd * 1_000_000);
-  const worst = steps.reduce((t, st) => t + worstOf(st), 0);
-  if (splitGrid) {
-    const smokeWorst = smokeSteps.reduce((t, st) => t + worstOf(st), 0);
-    if (smokeWorst > tryCapMicros) return fail(deps, "E_LOOP_TRY_CAP", "this try's smoke worst case " + usd(smokeWorst) + " passes the " + usd(tryCapMicros) + " try cap");
-    for (const role of seedOrder) {
-      const armWorst = gridSteps.filter((st) => st.arms[0] === role).reduce((t, st) => t + worstOf(st), 0);
-      if (armWorst > tryCapMicros) return fail(deps, "E_LOOP_TRY_CAP", "this try's " + role + " grid worst case " + usd(armWorst) + " passes the " + usd(tryCapMicros) + " try cap");
-    }
-  } else if (worst > tryCapMicros) {
-    return fail(deps, "E_LOOP_TRY_CAP", "this try's worst case " + usd(worst) + " passes the " + usd(tryCapMicros) + " try cap");
+  const hostCap = (host: string) => {
+    if (hosts.length === 1) return tryCapMicros;
+    const hostModels = hosts.find((g) => g.host === host)!.models.length;
+    return Math.floor((tryCapMicros * hostModels) / c.models.length);
+  };
+  const smokeWorst = smokeSteps.reduce((t, st) => t + worstOf(st), 0);
+  if (smokeWorst > tryCapMicros) return fail(deps, "E_LOOP_TRY_CAP", "this try's smoke worst case " + usd(smokeWorst) + " passes the " + usd(tryCapMicros) + " try cap");
+  for (const st of smokeSteps) {
+    if (worstOf(st) > hostCap(st.host)) return fail(deps, "E_LOOP_TRY_CAP", st.label + "'s smoke worst case " + usd(worstOf(st)) + " passes its " + usd(hostCap(st.host)) + " per-host share of the " + usd(tryCapMicros) + " try cap");
   }
+  if (splitGrid) {
+    for (const role of seedOrder) {
+      const armSteps = gridSteps.filter((st) => st.arms[0] === role);
+      const armExpected = armSteps.reduce((t, st) => t + expectedOf(st), 0);
+      if (armExpected > tryCapMicros) return fail(deps, "E_LOOP_TRY_CAP", "this try's " + role + " grid expected spend " + usd(armExpected) + " passes the " + usd(tryCapMicros) + " try cap");
+      for (const st of armSteps) {
+        if (expectedOf(st) > hostCap(st.host)) return fail(deps, "E_LOOP_TRY_CAP", st.label + "'s expected spend " + usd(expectedOf(st)) + " passes its " + usd(hostCap(st.host)) + " per-host share of the " + usd(tryCapMicros) + " try cap");
+        if (overhead + st.models.length * allowance > hostCap(st.host)) return fail(deps, "E_LOOP_TRY_CAP", st.label + " cannot fit one full-allowance session per model beside overhead inside its " + usd(hostCap(st.host)) + " cap share");
+      }
+    }
+  } else {
+    const expectedTotal = steps.reduce((t, st) => t + expectedOf(st), 0);
+    if (expectedTotal > tryCapMicros) return fail(deps, "E_LOOP_TRY_CAP", "this try's expected spend " + usd(expectedTotal) + " passes the " + usd(tryCapMicros) + " try cap");
+    const gridOverhead = gridSteps.reduce((t, st) => t + overhead, 0);
+    if (smokeWorst + gridOverhead > tryCapMicros) return fail(deps, "E_LOOP_TRY_CAP", "this try's smoke worst case plus grid overhead " + usd(smokeWorst + gridOverhead) + " passes the " + usd(tryCapMicros) + " try cap");
+    for (const g of hosts) {
+      const hostExpected = steps.filter((st) => st.host === g.host).reduce((t, st) => t + expectedOf(st), 0);
+      if (hostExpected > hostCap(g.host)) return fail(deps, "E_LOOP_TRY_CAP", "host " + g.host + "'s expected spend " + usd(hostExpected) + " passes its " + usd(hostCap(g.host)) + " per-host share of the " + usd(tryCapMicros) + " try cap");
+      const hostSmokeWorst = smokeSteps.filter((st) => st.host === g.host).reduce((t, st) => t + worstOf(st), 0);
+      const hostGridOverhead = gridSteps.filter((st) => st.host === g.host).reduce((t, st) => t + overhead, 0);
+      if (hostSmokeWorst + hostGridOverhead > hostCap(g.host)) return fail(deps, "E_LOOP_TRY_CAP", "host " + g.host + "'s smoke worst case plus grid overhead " + usd(hostSmokeWorst + hostGridOverhead) + " passes its " + usd(hostCap(g.host)) + " cap share");
+    }
+  }
+  const plannedLease = (st: (typeof steps)[number]) => Math.min(worstOf(st), hostCap(st.host));
+  const rawWorst = steps.reduce((t, st) => t + worstOf(st), 0);
+  const worst = splitGrid ? steps.reduce((t, st) => t + plannedLease(st), 0) : Math.min(rawWorst, tryCapMicros);
 
   if (a.dry_run) {
     deps.out("try " + s.next.n + (s.next.aa ? " (A/A: the current best against itself)" : "") + " on loop " + c.loop_id + ", candidate " + a.skill_sha + ", best " + s.best);
     if (splitGrid) {
-      const stepCap = Math.max(...steps.map(worstOf));
+      const stepCap = Math.max(...steps.map(plannedLease));
       deps.out("plan sha256 " + plan.sha256 + "; stop rule " + JSON.stringify(plan.stop_rule) + "; per-arm baseline seeding, largest lease " + usd(stepCap) + " of the " + usd(tryCapMicros) + " try cap (sum across " + steps.length + " steps " + usd(worst) + ")");
     } else {
       deps.out("plan sha256 " + plan.sha256 + "; stop rule " + JSON.stringify(plan.stop_rule) + "; worst case " + usd(worst) + " of the " + usd(tryCapMicros) + " try cap");
     }
     for (const [k] of cached) deps.out("cached: " + k.replace("|", " on "));
     for (const st of steps) {
-      const fake: SpendLease = { lease_id: "<lease>", item: c.ledger.item, run_id: c.loop_id, reserved_micros: worstOf(st), expires_at: "", route: runner.route(join(tryDir, st.label)) };
-      deps.out(st.label + ": " + usd(worstOf(st)) + " lease");
+      const leaseCap = plannedLease(st);
+      const fake: SpendLease = { lease_id: "<lease>", item: c.ledger.item, run_id: c.loop_id, reserved_micros: leaseCap, expires_at: "", route: runner.route(join(tryDir, st.label)) };
+      deps.out(st.label + ": " + usd(leaseCap) + " lease");
       for (const argv of runner.plan({ dir: join(tryDir, st.label), arms: st.arms.map((r) => ({ role: r, sha: shaOf(r) })), models: st.models, tasks: st.tasks, trials: st.trials, lease: fake, allowance_usd: c.session_allowance_usd, record: deps.record, ledger: deps.ledger })) deps.out("  " + argv.join(" "));
     }
     deps.out("dry run: nothing was recorded or spent");
@@ -303,6 +333,7 @@ async function runTryLocked(dir: string, a: TryArgs, deps: LoopDeps): Promise<nu
   const spend = createSpend({ record: deps.record, local: runner.route(tryDir).kind === "proxy" ? deps.local() : null, run_id: c.loop_id, ...(c.runner.kind === "review-units" ? { requireAdmission: rigAdmission({ proof: "trial" }) } : {}), warn: (code, m) => deps.err(code + " " + m), now });
   const leases: { label: string; lease_id: string; reserved_micros: number; spent_micros: number | null; unknown_micros: number | null; held?: boolean }[] = [];
   let paid = 0;
+  const paidByHost = new Map<string, number>();
   let stage = "smoke";
   let gridRan = false;
   const fresh: ArmSession[] = [];
@@ -312,7 +343,12 @@ async function runTryLocked(dir: string, a: TryArgs, deps: LoopDeps): Promise<nu
       stage = st.label;
       pastDeadline(st.label);
       const stepDir = join(tryDir, st.label);
-      const admitted = spend.admit(c.ledger.item, worstOf(st), runner.route(stepDir));
+      const stepBudget = splitGrid
+        ? hostCap(st.host)
+        : Math.min(Math.max(0, tryCapMicros - paid), Math.max(0, hostCap(st.host) - (paidByHost.get(st.host) ?? 0)));
+      if (stepBudget <= overhead) throw new Stop("CAP_STOP", 10, st.label + " has " + usd(stepBudget) + " left inside the " + usd(tryCapMicros) + " try cap (overhead " + usd(overhead) + "), so no session budget remains");
+      const stepLease = Math.min(worstOf(st), stepBudget);
+      const admitted = spend.admit(c.ledger.item, stepLease, runner.route(stepDir));
       if (!admitted.ok) throw new Stop(admitted.code, admitted.exit, admitted.message);
       const entry: (typeof leases)[number] = { label: st.label, lease_id: admitted.lease.lease_id, reserved_micros: admitted.lease.reserved_micros, spent_micros: null, unknown_micros: null };
       leases.push(entry);
@@ -328,13 +364,16 @@ async function runTryLocked(dir: string, a: TryArgs, deps: LoopDeps): Promise<nu
         entry.unknown_micros = admitted.lease.reserved_micros;
         entry.held = true;
         paid += admitted.lease.reserved_micros;
+        paidByHost.set(st.host, (paidByHost.get(st.host) ?? 0) + admitted.lease.reserved_micros);
         throw new Stop(runError.capStop ? "CAP_STOP" : "E_TRY_INCOMPLETE", runError.capStop ? 10 : 2, st.label + " left its spend unknown: " + runError.message + "; its lease " + admitted.lease.lease_id + " stays open and is not settled, so its whole " + usd(admitted.lease.reserved_micros) + " stays committed on " + c.ledger.item);
       }
       const settled = spend.settle(admitted.lease);
       if (settled.ok) {
         entry.spent_micros = settled.close.spent_micros;
         entry.unknown_micros = settled.close.unknown_micros;
-        paid += settled.close.spent_micros + settled.close.unknown_micros;
+        const stepPaid = settled.close.spent_micros + settled.close.unknown_micros;
+        paid += stepPaid;
+        paidByHost.set(st.host, (paidByHost.get(st.host) ?? 0) + stepPaid);
       }
       const unsettled = settled.ok ? "" : "; its lease " + admitted.lease.lease_id + " is not settled (" + settled.code + " " + settled.message + ")";
       if (runError instanceof RunnerCapStop) throw new Stop("CAP_STOP", 10, st.label + " hit a cap stop: " + runError.message + unsettled);

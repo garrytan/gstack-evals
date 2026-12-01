@@ -27,7 +27,7 @@ import type { MeterRoute, SpendLease } from "../runner/spend.ts";
 import { DEADLINE_GRACE_MS, L1_VM_LEAD_S, l1VmMicros, type ArmRole, type ExposureConfig, type GraderConfig, type H2hRunnerConfig, type L1RunnerConfig, type LoopConfig, type ReviewUnitsRunnerConfig } from "./loop.ts";
 
 /** Failures counted apart from scores (R38, R95): a provider safety stop is its own outcome, never a model failure. */
-export type FailureClass = "safety_stop" | "timeout" | "upstream" | "cap_stop" | "arm_failure" | "contaminated";
+export type FailureClass = "safety_stop" | "timeout" | "upstream" | "cap_stop" | "allowance_stop" | "arm_failure" | "contaminated";
 
 export interface ArmSession {
   model: string;
@@ -271,8 +271,9 @@ export function reviewFailure(r: Pick<TrialRecord, "termination" | "provider_sto
     case "timeout":
       return "timeout";
     case "cap_stop":
-    case "allowance_stop":
       return "cap_stop";
+    case "allowance_stop":
+      return "allowance_stop";
     case "arm_failure":
       return t.failure === "refusal" ? "safety_stop" : "arm_failure";
     default:

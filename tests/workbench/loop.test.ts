@@ -53,11 +53,30 @@ describe("compare open's checks", () => {
     expect(codes(c)).toEqual(["E_LOOP_SLICE_OVERLAP"]);
   });
 
-  test("a try cap over $100, a try over a day, or a worst case over the cap is refused", () => {
+  test("a try cap over $100/model, a try over a day, an over-cap smoke, or expected spend over the cap is refused; high per-session allowance is decoupled", () => {
     expect(codes(loopConfig({ per_try_cap_usd: 150 }))).toEqual(["E_LOOP_TRY_CAP"]);
     expect(codes(loopConfig({ try_hours: 25 }))).toEqual(["E_LOOP_TRY_CAP"]);
-    expect(codes(loopConfig({ session_allowance_usd: 3 }))).toEqual(["E_LOOP_TRY_CAP"]);
+    // Decoupled session_allowance_usd: $3/session on 38 sessions ($114 naive sum) fits inside $100 try cap when expected spend ($38) and smoke ($6) fit.
+    const decoupled = checkLoop(loopConfig({ session_allowance_usd: 3, smoke_session_usd: 1 }));
+    expect(decoupled.problems).toEqual([]);
+    expect(decoupled.frozen!.try_worst_micros).toBe(100_000_000);
+    // Expected spend over cap (38 * $3 = $114 > $100) and smoke over cap (2 * $60 = $120 > $100) are still refused.
+    expect(codes(loopConfig({ session_allowance_usd: 4, smoke_session_usd: 3 }))).toEqual(["E_LOOP_TRY_CAP"]);
+    expect(codes(loopConfig({ session_allowance_usd: 60, smoke_session_usd: 1 }))).toEqual(["E_LOOP_TRY_CAP"]);
     expect(codes(loopConfig({ smoke_session_usd: 2.5 }))).toEqual(["E_LOOP_TRY_CAP"]);
+    // Multi-model R54 loops scale the hard try cap to $100/model ($200 for 2 models), refusing $201.
+    const twoModels = [{ id: "claude-opus-5-5", host: "claude" as const }, { id: "gpt-6.2-sol", host: "codex" as const }];
+    const r54 = loopConfig({
+      models: twoModels,
+      per_try_cap_usd: 200,
+      session_allowance_usd: 10,
+      smoke_session_usd: 3.5,
+      baseline_seeding: "per-arm",
+      runner: { ...loopConfig().runner, codex_arms: "/codex-arms.json" } as LoopConfig["runner"],
+    });
+    expect(codes(r54)).toEqual([]);
+    expect(checkLoop(r54).frozen!.try_worst_micros).toBe(200_000_000);
+    expect(codes({ ...r54, per_try_cap_usd: 201 })).toEqual(["E_LOOP_TRY_CAP"]);
   });
 
   test("a loop whose per-try MDD is above the decision effect is refused", () => {
@@ -323,7 +342,14 @@ describe("hardening before try 0 (GST-4282)", () => {
     expect(ok.frozen!.smoke_micros).toBe(11_000_000);
     expect(ok.frozen!.try_worst_micros).toBe(82_500_000);
     expect(ok.frozen!.baseline_seeding).toBe("per-arm");
-    expect(codes({ ...base14, baseline_seeding: "per-arm", session_allowance_usd: 7 })).toEqual(["E_LOOP_TRY_CAP"]);
+    // Decoupled per-session allowance ($7 or $12) fits inside $100 try cap while try_worst_micros stays bounded at $100;
+    // raising expected spend (smoke_session_usd) past $100/15 still refuses with E_LOOP_TRY_CAP.
+    const highAllow = checkLoop({ ...base14, baseline_seeding: "per-arm", session_allowance_usd: 12 });
+    expect(highAllow.problems).toEqual([]);
+    expect(highAllow.frozen!.smoke_micros).toBe(24_000_000);
+    expect(highAllow.frozen!.try_worst_micros).toBe(100_000_000);
+    expect(highAllow.frozen!.seeding_worst_micros).toBe(24_000_000 + 3 * 100_000_000);
+    expect(codes({ ...base14, baseline_seeding: "per-arm", session_allowance_usd: 12, smoke_session_usd: 7 })).toEqual(["E_LOOP_TRY_CAP"]);
     const l1: L1RunnerConfig = { kind: "l1", task_set: "x", timeout_s: 3600, evals_sha: "2".repeat(40), prepare_argv: ["p"], table_config: "l1/table.json", arm_map: { candidate: "a", best: "b", none: "none" }, vm_usd_per_hour: 4, vm_reserve_hours: 2 };
     const l1PerArm = checkLoop(loopConfig({ runner: l1, exposure: { kind: "harness", min_rate: 0.5 }, baseline_seeding: "per-arm" }));
     expect(l1PerArm.problems).toEqual([]);
@@ -331,7 +357,7 @@ describe("hardening before try 0 (GST-4282)", () => {
     expect(l1PerArm.frozen!.seeding_worst_micros).toBe((2 + 36) * 2_000_000 + 4 * 32_000_000);
     expect(l1PerArm.frozen!.seeding_expected_micros).toBe((2 + 36) * 1_000_000 + 4 * 32_000_000);
     expect(checkLoop(loopConfig()).frozen!.seeding_worst_micros).toBeUndefined();
-    expect(codes(loopConfig({ runner: { ...l1, vm_usd_per_hour: 5 }, exposure: { kind: "harness", min_rate: 0.5 }, baseline_seeding: "per-arm" }))).toEqual(["E_LOOP_TRY_CAP"]);
+    expect(codes(loopConfig({ runner: { ...l1, vm_usd_per_hour: 5.5 }, exposure: { kind: "harness", min_rate: 0.5 }, baseline_seeding: "per-arm" }))).toEqual(["E_LOOP_TRY_CAP"]);
   });
 });
 
