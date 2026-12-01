@@ -376,18 +376,43 @@ export function strictExposure(arm: H2hArm, _entry: Entry, evs: Ev[], o: StrictE
   const r = prepare(evs);
   const pack = PACK_OF[arm];
   if (!pack) return { loaded: false, procedure: false, markers: [], foreign_reads: [] };
+  const pm = (o.markers ?? readMarkers()).packs[pack]!;
+  const packSkills = new Set<string>([...pm.skills, ...pm.commands, ...(o.skill?.name ? [o.skill.name] : [])]);
+  const allowedPrefixes = new Set<string>([pack, ...(pm.plugin ? [pm.plugin] : []), ...(o.skill?.namespaces ?? [])]);
+  const skillAllowed = (raw: string): boolean => {
+    const trimmed = raw.trim().replace(/^\/+/, "");
+    if (!trimmed) return false;
+    const colon = trimmed.indexOf(":");
+    if (colon > 0) return allowedPrefixes.has(trimmed.slice(0, colon)) && packSkills.has(trimmed.slice(colon + 1));
+    return packSkills.has(trimmed);
+  };
+  const configuredRoots = (o.skill?.roots ?? []).map((root) => root.replace(/\/+$/, ""));
+  const underConfiguredRoot = (norm: string): boolean => configuredRoots.some((root) => norm === root || norm.startsWith(root + "/"));
+  const skillDirAllowed = (dirPath: string): boolean => {
+    const norm = dirPath.replace(/\/+$/, "");
+    const leaf = norm.split("/").at(-1) ?? "";
+    if (!leaf || !packSkills.has(leaf)) return false;
+    return SKILL_ROOT_RE.test(norm) || underConfiguredRoot(norm);
+  };
+  const skillMdAllowed = (norm: string): boolean => {
+    if (!norm.endsWith("/SKILL.md")) return false;
+    if (!SKILL_MD_PATH_RE.test(norm) && !underConfiguredRoot(norm)) return false;
+    const parent = norm.slice(0, -"/SKILL.md".length);
+    const leaf = parent.split("/").at(-1) ?? "";
+    return packSkills.has(leaf);
+  };
+
   const strict: string[] = [...strictHookMarkers(evs)];
   const home = o.skill?.home ?? SESSION_HOME;
   const skillRoots = [...new Set([...(o.skill?.roots ?? []), home + "/.claude/skills", home + "/.codex/skills", home + "/.agents/skills"])];
 
   for (const u of r.uses) {
     if (!u.ok) continue;
-    if (u.name === "Skill" && typeof u.input?.skill === "string" && u.input.skill.trim()) strict.push("skill:" + u.input.skill.trim());
+    if (u.name === "Skill" && typeof u.input?.skill === "string" && skillAllowed(u.input.skill)) strict.push("skill:" + u.input.skill.trim());
     if (u.name === "Read") {
       const raw = String(u.input?.file_path ?? u.input?.path ?? "");
       const norm = raw.replace(/^(~|\$HOME|\$\{HOME\})(?=\/)/, home);
-      const underConfigured = (o.skill?.roots ?? []).some((root) => norm.startsWith(root.replace(/\/+$/, "") + "/") && norm.endsWith("/SKILL.md"));
-      if (SKILL_MD_PATH_RE.test(norm) || underConfigured) strict.push("read-skill:" + raw);
+      if (skillMdAllowed(norm)) strict.push("read-skill:" + raw);
     }
   }
 
@@ -395,12 +420,12 @@ export function strictExposure(arm: H2hArm, _entry: Entry, evs: Ev[], o: StrictE
     if (e.kind !== "context") continue;
     for (const b of e.text.matchAll(/Base directory for this skill:\s*(\S+)/g)) {
       const path = b[1]!.replace(/\/+$/, "");
-      if (SKILL_ROOT_RE.test(path) || (o.skill?.roots ?? []).some((root) => path === root.replace(/\/+$/, "") || path.startsWith(root.replace(/\/+$/, "") + "/"))) strict.push("base:" + path);
+      if (skillDirAllowed(path)) strict.push("base:" + path);
     }
     for (const c of e.text.matchAll(/<skill>\s*<name>([^<]+)<\/name>\s*<path>([^<]+)<\/path>/g)) {
       const name = c[1]!.trim();
       const path = c[2]!.trim();
-      if (name && (SKILL_ROOT_RE.test(path) || (o.skill?.roots ?? []).some((root) => path.startsWith(root.replace(/\/+$/, "") + "/")))) strict.push("skill:" + name);
+      if (skillAllowed(name) && (SKILL_ROOT_RE.test(path) || underConfiguredRoot(path))) strict.push("skill:" + name);
     }
     if (INLINE_START_LINES.every((re) => re.test(e.text))) strict.push("inline-start:skill");
   }
@@ -409,7 +434,14 @@ export function strictExposure(arm: H2hArm, _entry: Entry, evs: Ev[], o: StrictE
   const prompt = o.prompt ?? firstUserPrompt(evs);
   const expandable = parsed.expandable ?? [];
   const shellUse = skillUse(parsed.calls, { name: o.skill?.name ?? "__skill__", roots: skillRoots, home }, parsed.outputs);
-  for (const f of shellUse.files) if (f === "SKILL.md" || f.endsWith("/SKILL.md")) strict.push("read-skill:" + f);
+  for (const f of shellUse.files) {
+    if (f === "SKILL.md") {
+      if (o.skill && configuredRoots.length > 0) strict.push("read-skill:" + f);
+    } else if (f.endsWith("/SKILL.md")) {
+      const leaf = f.slice(0, -"/SKILL.md".length).split("/").at(-1) ?? "";
+      if (packSkills.has(leaf)) strict.push("read-skill:" + f);
+    }
+  }
   if (o.skill) {
     const use = skillUse(parsed.calls, o.skill, parsed.outputs, prompt ? { prompt, commands: expandable } : undefined);
     if (use.opened) {
@@ -418,7 +450,7 @@ export function strictExposure(arm: H2hArm, _entry: Entry, evs: Ev[], o: StrictE
     }
   }
   const leading = /^\/(\S+)/.exec(prompt)?.[1];
-  if (leading && expandable.includes(leading)) {
+  if (leading && skillAllowed(leading) && expandable.includes(leading)) {
     const native = skillUse([], { name: leading, roots: [] }, new Map(), { prompt, commands: expandable });
     if (native.opened) strict.push("native-command:/" + leading);
   }

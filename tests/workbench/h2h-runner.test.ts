@@ -14,6 +14,7 @@ import { checkLoop, l1VmMicros, type H2hRunnerConfig, type LoopConfig } from "..
 import { loopPaths, openLoop, runTry, type LoopDeps } from "../../src/workbench/ops.ts";
 import { readLog } from "../../src/workbench/log.ts";
 import { events, exposure, readStrictExposure, strictExposure, type Ev } from "../../lanes/outcome-skills/h2h/sessions/exposure.ts";
+import { h2hLimits } from "../../lanes/outcome-skills/h2h/sessions/driver.ts";
 import { readPlan } from "../../lanes/outcome-skills/h2h/sessions/plan.ts";
 import { Ledger } from "../../quick/laneb/runner/ledger.ts";
 import type { H2hScore, H2hSession, Outcome as H2hOutcome } from "../../lanes/outcome-skills/h2h/types.ts";
@@ -340,6 +341,10 @@ describe("h2hRunner preflight checks (two-way)", () => {
     expect(h2hRunner(baseNative(sImg, { models: [{ id: "gpt-6.2-sol", host: "codex" }] }), { root: sImg.root, checkout: goodCheckout, env: nativeEnv }).preflight!()).toMatch(/supports only Claude model/);
     // Unsupported $2 allowance on frozen GEVA-540 session-run
     expect(h2hRunner(baseNative(sImg, { session_allowance_usd: 2, smoke_session_usd: 0.5 }, { per_session_cap_usd: 2 }), { root: sImg.root, checkout: goodCheckout, env: nativeEnv }).preflight!()).toMatch(/rejected per-session allowance/);
+    // timeout_s exceeding frozen wall_limit_sec is rejected while <= wall_limit_sec is accepted
+    const wallLimit = h2hLimits().wall_limit_sec;
+    expect(h2hRunner(baseNative(sImg, {}, { timeout_s: wallLimit + 60 }), { root: sImg.root, checkout: goodCheckout, env: nativeEnv }).preflight!()).toMatch(new RegExp("wall_limit_sec " + wallLimit + "s"));
+    expect(h2hRunner(baseNative(sImg, {}, { timeout_s: Math.min(600, wallLimit) }), { root: sImg.root, checkout: goodCheckout, env: nativeEnv }).preflight!()).toBeNull();
     // Missing or port-0 endpoints
     expect(h2hRunner(baseNative(), { root: sImg.root, checkout: goodCheckout, env: {} }).preflight!()).toMatch(/requires valid non-zero HTTP\(S\) URLs/);
     expect(h2hRunner(baseNative(), { root: sImg.root, checkout: goodCheckout, env: { H2H_CONTROL: "http://127.0.0.1:0", H2H_PROXY: "http://127.0.0.1:9913" } }).preflight!()).toMatch(/requires valid non-zero HTTP\(S\) URLs/);
@@ -468,19 +473,46 @@ describe("strict activation exposure (never counts installed-pack or passive lis
     const ssHook = transcriptBuilder().hook("SessionStart", "gstack bug discipline active").say("Done.").recs();
     expect(strictExposure("gstack", "bug", events(ssHook), { rawRecords: ssHook })).toMatchObject({ loaded: true, procedure: true, markers: ["hook:SessionStart"] });
 
-    // 3. Skill tool call (including post-GEVA-540 skills not in frozen markers.json)
+    // 3. Skill tool call (frozen gstack pack skill + post-GEVA-540 candidate skill via o.skill)
+    const packSkillCall = transcriptBuilder().user("Fix the crash.").tool("Skill", { skill: "review" }, "Launching skill: review").say("Done.").recs();
+    expect(strictExposure("gstack", "bug", events(packSkillCall), { rawRecords: packSkillCall })).toMatchObject({ loaded: true, procedure: true, markers: ["skill:review"] });
+    const prefixedPackCall = transcriptBuilder().user("Fix the crash.").tool("Skill", { skill: "gstack:review" }, "Launching skill: gstack:review").say("Done.").recs();
+    expect(strictExposure("gstack", "bug", events(prefixedPackCall), { rawRecords: prefixedPackCall })).toMatchObject({ loaded: true, procedure: true, markers: ["skill:gstack:review"] });
     const skillCall = transcriptBuilder().user("Fix the crash.").tool("Skill", { skill: "prove-it" }, "Launching skill: prove-it").say("Done.").recs();
-    expect(strictExposure("gstack", "bug", events(skillCall), { rawRecords: skillCall })).toMatchObject({ loaded: true, procedure: true, markers: ["skill:prove-it"] });
+    const skillCallRes = strictExposure("gstack", "bug", events(skillCall), { rawRecords: skillCall, skill: { name: "prove-it", roots: ["/root/.claude/skills/prove-it"], home: "/root", namespaces: ["gstack"] } });
+    expect(skillCallRes.loaded).toBe(true);
+    expect(skillCallRes.procedure).toBe(true);
+    expect(skillCallRes.markers).toContain("skill:prove-it");
 
-    // 4. SKILL.md read (both Read tool and shell cat via skillUse)
+    // Negative: unrelated host skills and foreign-pack skills are rejected on gstack
+    const unrelatedHost = transcriptBuilder()
+      .init(["unrelated-host-skill"], ["unrelated-host-skill"])
+      .user("/unrelated-host-skill Fix the crash.")
+      .tool("Skill", { skill: "unrelated-host-skill" }, "Launching skill: unrelated-host-skill")
+      .tool("Skill", { skill: "superpowers:systematic-debugging" }, "Launching skill")
+      .tool("Skill", { skill: "other-pack:review" }, "Launching skill")
+      .tool("Read", { file_path: "/root/.claude/skills/unrelated-host-skill/SKILL.md" }, "# unrelated")
+      .tool("Read", { file_path: "/root/.claude/skills/systematic-debugging/SKILL.md" }, "# superpowers")
+      .tool("Bash", { command: "cat ~/.claude/skills/unrelated-host-skill/SKILL.md" }, "# unrelated")
+      .user("Base directory for this skill: /root/.claude/skills/unrelated-host-skill")
+      .user("<skill><name>unrelated-host-skill</name><path>/root/.claude/skills/unrelated-host-skill/SKILL.md</path></skill>")
+      .say("Done.")
+      .recs();
+    expect(strictExposure("gstack", "bug", events(unrelatedHost), {
+      rawRecords: unrelatedHost,
+      skill: { name: "investigate", roots: ["/root/.claude/skills/investigate"], home: "/root", namespaces: ["gstack"] },
+    })).toEqual({ loaded: false, procedure: false, markers: [], foreign_reads: [] });
+
+    // 4. SKILL.md read (both Read tool and shell cat via skillUse) scoped to candidate pack
+    const invSkill = { name: "investigate", roots: ["/root/.claude/skills/investigate"], home: "/root", namespaces: ["gstack"] };
     const readSkill = transcriptBuilder().user("Fix the crash.").tool("Read", { file_path: "/root/.claude/skills/investigate/SKILL.md" }, "# investigate").say("Done.").recs();
-    const readRes = strictExposure("gstack", "bug", events(readSkill), { rawRecords: readSkill });
+    const readRes = strictExposure("gstack", "bug", events(readSkill), { rawRecords: readSkill, skill: invSkill });
     expect(readRes.loaded).toBe(true);
     expect(readRes.procedure).toBe(true);
     expect(readRes.markers.some((m) => m.startsWith("read-skill:"))).toBe(true);
 
     const catSkill = transcriptBuilder().user("Fix the crash.").tool("Bash", { command: "cat ~/.claude/skills/investigate/SKILL.md" }, "# investigate").say("Done.").recs();
-    const catRes = strictExposure("gstack", "bug", events(catSkill), { rawRecords: catSkill });
+    const catRes = strictExposure("gstack", "bug", events(catSkill), { rawRecords: catSkill, skill: invSkill });
     expect(catRes.loaded).toBe(true);
     expect(catRes.procedure).toBe(true);
     expect(catRes.markers.some((m) => m.startsWith("read-skill:"))).toBe(true);
@@ -566,8 +598,10 @@ describe("h2hRunner execution, scoring, failure mapping, cache pins, and baselin
     const cfg = h2hLoop(s.unitsDir, s.tasks, s.digests, { session_allowance_usd: 25, smoke_session_usd: 5 }, { arm_homes: homesRoot, install_argv: ["bun", "install-arm.ts"], concurrency: 2, per_session_cap_usd: 25 });
     const seenInstalls: { spec: Record<string, unknown>; home: string }[] = [];
     const seenCalls: string[][] = [];
+    const seenDeadlines: (number | undefined)[] = [];
     const exec: Exec = async (argv, o) => {
       seenCalls.push(argv);
+      if (argv.includes("session-run")) seenDeadlines.push(o.deadline_ms);
       if (argv[1] === "install-arm.ts") {
         populateArmHome(o.env.H2H_ARM_HOME!);
         seenInstalls.push({ spec: JSON.parse(readFileSync(o.env.WORKBENCH_ARM_INSTALL!, "utf8")), home: o.env.H2H_ARM_HOME! });
@@ -618,9 +652,32 @@ describe("h2hRunner execution, scoring, failure mapping, cache pins, and baselin
     expect(seenInstalls[0]!.home).toBe(join(homesRoot, "candidate-" + SHA(0xa).slice(0, 12)));
     expect(seenInstalls[0]!.home).not.toContain(join(homedir(), ".claude"));
     expect(seenInstalls[0]!.spec).toMatchObject({ role: "candidate", sha: SHA(0xa), ref: "garrytan/gstack@" + SHA(0xa) });
-    // Session-run used frozen GEVA-540 allowance ($25) and settled all 4 cells cleanly on the ledger
+    // Session-run used frozen GEVA-540 allowance ($25), bounded per-cell deadline_ms by runner.timeout_s, and settled all 4 cells cleanly
     expect(seenCalls.filter((a) => a.includes("session-run")).every((a) => a[a.indexOf("--allowance") + 1] === "25")).toBe(true);
+    expect(seenDeadlines).toHaveLength(4);
+    expect(seenDeadlines.every((d) => typeof d === "number" && d <= Date.now() + cfg.runner.timeout_s * 1_000 + 5_000 && d > Date.now() + (cfg.runner.timeout_s - 60) * 1_000)).toBe(true);
     expect(l1Figures(join(runDir, "h2h-ledger.jsonl"))).toMatchObject({ spent_micros: 4 * 250_000, unknown_micros: 0, unknown_calls: 0 });
+
+    // Per-cell deadline respects tighter req.deadline_ms when try deadline is sooner than runner.timeout_s
+    const tightDeadlines: (number | undefined)[] = [];
+    const tightMs = Date.now() + 30_000;
+    await h2hRunner(cfg, {
+      root: s.root,
+      env,
+      exec: async (argv, o) => {
+        if (argv[1] === "install-arm.ts") { populateArmHome(o.env.H2H_ARM_HOME!); return 0; }
+        if (argv.includes("session-run")) {
+          tightDeadlines.push(o.deadline_ms);
+          const outDir = argv[argv.indexOf("--out") + 1]!;
+          mkdirSync(outDir, { recursive: true });
+          writeFileSync(join(outDir, "session.json"), JSON.stringify(fakeSession(s.tasks[0]!, "gstack", { cost_usd: 0.1 })));
+          return 0;
+        }
+        writeFileSync(argv[argv.indexOf("--out") + 1]!, JSON.stringify(fakeScore(s.tasks[0]!, "gstack", "clean_fix")));
+        return 0;
+      },
+    }).run({ dir: scratch(), arms: [{ role: "candidate", sha: SHA(0xa) }], models: cfg.models, tasks: [s.tasks[0]!], trials: 1, lease: leaseFor(scratch()), allowance_usd: 25, record: "/r", ledger: "/l", deadline_ms: tightMs });
+    expect(tightDeadlines).toEqual([tightMs]);
     // Strict exposure returned false despite fakeSession carrying installed-pack!
     expect(sessions.every((x) => x.opened === false && x.procedure === false && !exposed(cfg.exposure!, x))).toBe(true);
 
@@ -639,27 +696,57 @@ describe("h2hRunner execution, scoring, failure mapping, cache pins, and baselin
       ledger: "/l",
     })).rejects.toThrow(/has no installed skill or hook artifacts/);
 
-    // Spend accounting: non-zero exit AFTER writing session.json reconciles spent_micros (never $0)
+    // Spend accounting: non-zero exit (non-cap_stop) AFTER writing session.json throws plain Error (not RunnerCapStop) and reconciles spent_micros
     const crashWithRecordDir = scratch();
     const crashWithRecord: Exec = async (argv, o) => {
       if (argv[1] === "install-arm.ts") { populateArmHome(o.env.H2H_ARM_HOME!); return 0; }
       const outDir = argv[argv.indexOf("--out") + 1]!;
       mkdirSync(outDir, { recursive: true });
-      writeFileSync(join(outDir, "session.json"), JSON.stringify(fakeSession(s.tasks[0]!, "gstack", { cost_usd: 1.25 })));
+      writeFileSync(join(outDir, "session.json"), JSON.stringify(fakeSession(s.tasks[0]!, "gstack", { end: "infra", cost_usd: 1.25 })));
       return 1;
     };
-    await expect(h2hRunner(cfg, { root: s.root, env, exec: crashWithRecord }).run({
-      dir: crashWithRecordDir,
+    let crashErr: unknown = null;
+    try {
+      await h2hRunner(cfg, { root: s.root, env, exec: crashWithRecord }).run({
+        dir: crashWithRecordDir,
+        arms: [{ role: "candidate", sha: SHA(0xa) }],
+        models: cfg.models,
+        tasks: [s.tasks[0]!],
+        trials: 1,
+        lease: leaseFor(crashWithRecordDir),
+        allowance_usd: 25,
+        record: "/r",
+        ledger: "/l",
+      });
+    } catch (e) {
+      crashErr = e;
+    }
+    expect(crashErr).toBeInstanceOf(Error);
+    expect(crashErr).not.toBeInstanceOf(RunnerCapStop);
+    expect((crashErr as Error).message).toMatch(/exited 1/);
+    expect(l1Figures(join(crashWithRecordDir, "h2h-ledger.jsonl"))).toMatchObject({ spent_micros: 1_250_000, unknown_micros: 0 });
+
+    // Real native h2h session-run cap_stop writes session.json with end: "cap_stop" and exits 1 (not 10) -> must throw RunnerCapStop (triggers E_LOOP_CAPPED) and settle spend
+    const capExit1Dir = scratch();
+    const capExit1Exec: Exec = async (argv, o) => {
+      if (argv[1] === "install-arm.ts") { populateArmHome(o.env.H2H_ARM_HOME!); return 0; }
+      const outDir = argv[argv.indexOf("--out") + 1]!;
+      mkdirSync(outDir, { recursive: true });
+      writeFileSync(join(outDir, "session.json"), JSON.stringify(fakeSession(s.tasks[0]!, "gstack", { end: "cap_stop", gap: "CAP_STOP", cost_usd: 0.9 })));
+      return 1;
+    };
+    await expect(h2hRunner(cfg, { root: s.root, env, exec: capExit1Exec }).run({
+      dir: capExit1Dir,
       arms: [{ role: "candidate", sha: SHA(0xa) }],
       models: cfg.models,
       tasks: [s.tasks[0]!],
       trials: 1,
-      lease: leaseFor(crashWithRecordDir),
+      lease: leaseFor(capExit1Dir),
       allowance_usd: 25,
       record: "/r",
       ledger: "/l",
-    })).rejects.toThrow(/exited 1/);
-    expect(l1Figures(join(crashWithRecordDir, "h2h-ledger.jsonl"))).toMatchObject({ spent_micros: 1_250_000, unknown_micros: 0 });
+    })).rejects.toBeInstanceOf(RunnerCapStop);
+    expect(l1Figures(join(capExit1Dir, "h2h-ledger.jsonl"))).toMatchObject({ spent_micros: 900_000, unknown_micros: 0 });
 
     // Spend accounting: crash BEFORE writing session.json keeps reserve open as unknown_micros (never $0)
     const crashNoRecordDir = scratch();
@@ -799,8 +886,8 @@ describe("h2hRunner execution, scoring, failure mapping, cache pins, and baselin
     })).rejects.toBeInstanceOf(UnsettledRun);
   });
 
-  test("pins(m) hashes unit manifest, unit.json, h2h runner/scorer code, and arm pin so cache invalidates on any change", () => {
-    const s = stageUnits(2, { manifest: true });
+  test("pins(m) hashes unit manifest, unit.json, issue.md, session-image.json, h2h runner/scorer code, and arm pin so cache invalidates on any change", () => {
+    const s = stageUnits(2, { manifest: true, sessionImage: true });
     // Plant local h2h scorer file under s.root so modifying it changes pins(m)
     const scorerPath = join(s.root, "lanes/outcome-skills/h2h/score/score.ts");
     mkdirSync(join(s.root, "lanes/outcome-skills/h2h/score"), { recursive: true });
@@ -810,6 +897,8 @@ describe("h2hRunner execution, scoring, failure mapping, cache pins, and baselin
     const m = cfg.models[0]!;
     const key = (c = cfg, sha: string | null = SHA(1)) => armKey(h2hRunner(c, { root: s.root }), m, { role: sha ? "best" : "none", sha }, "slice-digest", 1).sha256;
     const baseKey = key();
+    // Unchanged unit files keep an identical cache key
+    expect(key()).toBe(baseKey);
     const noneKey = key(cfg, null);
     expect(baseKey).not.toBe(noneKey);
 
@@ -820,10 +909,23 @@ describe("h2hRunner execution, scoring, failure mapping, cache pins, and baselin
     // Changing evals_sha invalidates
     expect(key(h2hLoop(s.unitsDir, s.tasks, s.digests, {}, { evals_sha: SHA(8) }))).not.toBe(baseKey);
 
+    // Rebuilding session-image.json alone (leaving unit.json untouched) invalidates cache
+    const imgPath = join(s.unitsDir, s.tasks[0]!, "session-image.json");
+    const img = JSON.parse(readFileSync(imgPath, "utf8")) as Record<string, unknown>;
+    img.image_id = "sha256:" + hex(9876, 64);
+    writeFileSync(imgPath, JSON.stringify(img, null, 2) + "\n");
+    const afterImg = key();
+    expect(afterImg).not.toBe(baseKey);
+
+    // Editing issue.md alone (leaving unit.json and session-image.json untouched) invalidates cache
+    writeFileSync(join(s.unitsDir, s.tasks[0]!, "issue.md"), "Updated task statement with new repro details.\n");
+    const afterIssue = key();
+    expect(afterIssue).not.toBe(afterImg);
+
     // Changing h2h scorer code invalidates
     writeFileSync(scorerPath, "export const v = 2;\n");
     const afterScorer = key();
-    expect(afterScorer).not.toBe(baseKey);
+    expect(afterScorer).not.toBe(afterIssue);
 
     // Changing unit manifest invalidates
     writeFileSync(s.manifestPath, readFileSync(s.manifestPath, "utf8").replace('"bug"', '"feature"'));

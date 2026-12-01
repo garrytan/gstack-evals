@@ -903,13 +903,22 @@ export function h2hRunner(
     const units = c.dev_slice.tasks.map((id) => {
       const dir = resolveSafeUnitDir(set.baseDir, id);
       const unitJson = dir ? join(dir, "unit.json") : "";
+      const issueMd = dir ? join(dir, "issue.md") : "";
+      const sessionImg = dir ? join(dir, "session-image.json") : "";
       let imageRef: string | null = null;
       if (unitJson && existsSync(unitJson)) {
         try {
           imageRef = (JSON.parse(readFileSync(unitJson, "utf8")) as { image?: { ref?: string } }).image?.ref ?? null;
         } catch {}
       }
-      return { id, entry: entryFor(set, id), unit_json_sha256: unitJson ? fileSha(unitJson) : "invalid", image_ref: imageRef };
+      return {
+        id,
+        entry: entryFor(set, id),
+        unit_json_sha256: unitJson ? fileSha(unitJson) : "invalid",
+        issue_md_sha256: issueMd && existsSync(issueMd) ? fileSha(issueMd) : null,
+        session_image_sha256: sessionImg && existsSync(sessionImg) ? fileSha(sessionImg) : null,
+        image_ref: imageRef,
+      };
     });
     return { manifest_sha256: set.manifestSha, units };
   };
@@ -956,7 +965,7 @@ export function h2hRunner(
       return {
         fixture_tree: up,
         verifier: { evals_sha: r.evals_sha, scorer_sha256: codeHash(H2H_SCORER_FILES) },
-        image_digest: "units" in up && up.units ? up.units.map((u) => [u.id, u.image_ref]) : null,
+        image_digest: "units" in up && up.units ? up.units.map((u) => [u.id, u.image_ref, u.session_image_sha256]) : null,
         recipe: {
           evals_sha: r.evals_sha,
           gstack_repo: gstackRepo,
@@ -995,10 +1004,14 @@ export function h2hRunner(
         const badModel = c.models.find((m) => m.host !== "claude" || m.id !== pinnedModel);
         if (badModel) return "h2h native session-run supports only Claude model " + pinnedModel + " (got " + badModel.id + " on host " + badModel.host + "); configure runner.run_argv for other models or Codex hosts";
         const cap = cellCap(c.session_allowance_usd);
+        let limits: ReturnType<typeof h2hLimits>;
         try {
-          h2hLimits(cap);
+          limits = h2hLimits(cap);
         } catch (e) {
           return "h2h native session-run rejected per-session allowance $" + cap + ": " + (e as Error).message + "; configure runner.run_argv for bounded workbench allowances";
+        }
+        if (r.timeout_s > limits.wall_limit_sec) {
+          return "h2h native session-run enforces prereg wall_limit_sec " + limits.wall_limit_sec + "s, which is shorter than runner.timeout_s " + r.timeout_s + "s; set runner.timeout_s <= " + limits.wall_limit_sec + " or configure runner.run_argv";
         }
         if (!validEndpointUrl(env.H2H_CONTROL) || !validEndpointUrl(env.H2H_PROXY)) {
           return "h2h native session-run requires valid non-zero HTTP(S) URLs in H2H_CONTROL and H2H_PROXY (or configure runner.run_argv)";
@@ -1290,7 +1303,10 @@ export function h2hRunner(
         if (badModel) {
           throw new Error("h2h native session-run supports only Claude model " + pinnedModel + " (got " + badModel.id + " on host " + badModel.host + ")");
         }
-        h2hLimits(cap);
+        const limits = h2hLimits(cap);
+        if (r.timeout_s > limits.wall_limit_sec) {
+          throw new Error("h2h native session-run enforces prereg wall_limit_sec " + limits.wall_limit_sec + "s, which is shorter than runner.timeout_s " + r.timeout_s + "s");
+        }
         if (!validEndpointUrl(baseEnv.H2H_CONTROL) || !validEndpointUrl(baseEnv.H2H_PROXY)) {
           throw new Error("h2h native session-run requires valid non-zero HTTP(S) URLs in H2H_CONTROL and H2H_PROXY");
         }
@@ -1313,15 +1329,21 @@ export function h2hRunner(
         appendH2hLedgerSettle(ledger, c.ledger.item, cellId, session);
         settled.add(cellId);
       };
-      const trySettleFile = (cellId: string, file: string): H2hSession | null => {
+      const readRecordedSession = (file: string): H2hSession | null => {
         if (!existsSync(file)) return null;
         try {
-          const session = JSON.parse(readFileSync(file, "utf8")) as H2hSession;
-          settleCell(cellId, session);
-          return session;
+          return JSON.parse(readFileSync(file, "utf8")) as H2hSession;
         } catch {
           return null;
         }
+      };
+      const trySettleFile = (cellId: string, file: string): H2hSession | null => {
+        const session = readRecordedSession(file);
+        if (!session) return null;
+        try {
+          settleCell(cellId, session);
+        } catch {}
+        return session;
       };
 
       return await runPool(cells, concurrency, async (cell) => {
@@ -1390,9 +1412,10 @@ export function h2hRunner(
         }, null, 2) + "\n");
 
         reserveCell(cell.cellId);
-        const runCode = await exec(sessionRunArgv(cell, req, baseEnv), { cwd: o.root, env: { ...baseEnv, H2H_ARM_HOME: home, H2H_MODEL: cell.model.id }, log: join(cell.outDir, "session-run.log"), ...(req.deadline_ms !== undefined ? { deadline_ms: req.deadline_ms } : {}) });
+        const cellDeadline = Math.min(Date.now() + r.timeout_s * 1_000, req.deadline_ms ?? Number.POSITIVE_INFINITY);
+        const runCode = await exec(sessionRunArgv(cell, req, baseEnv), { cwd: o.root, env: { ...baseEnv, H2H_ARM_HOME: home, H2H_MODEL: cell.model.id }, log: join(cell.outDir, "session-run.log"), deadline_ms: cellDeadline });
         const recorded = trySettleFile(cell.cellId, sessionFile);
-        if (runCode === CAP_STOP_EXIT) throw new RunnerCapStop("h2h session-run for " + cell.cellId + " stopped at cap (exit " + runCode + "); see " + join(cell.outDir, "session-run.log"));
+        if (runCode === CAP_STOP_EXIT || recorded?.end === "cap_stop") throw new RunnerCapStop("h2h session-run for " + cell.cellId + " stopped at cap (exit " + runCode + "); see " + join(cell.outDir, "session-run.log"));
         if (runCode !== 0 || !existsSync(sessionFile)) throw new Error("h2h session-run for " + cell.cellId + " exited " + runCode + "; see " + join(cell.outDir, "session-run.log"));
         const session = recorded ?? (JSON.parse(readFileSync(sessionFile, "utf8")) as H2hSession);
         settleCell(cell.cellId, session);
