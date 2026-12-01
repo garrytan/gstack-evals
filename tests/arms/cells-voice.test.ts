@@ -74,10 +74,11 @@ describe("the voice CLI in the agent env (keyless)", () => {
   });
 });
 
-// Value: protects=the policy holds the review-models eval's models in the roles its prereg needs (Fable 5.2 as a subject outside smoke runs, both 6.2 voices with a Codex route, Astra as a labeller, Carbon as the judge on its OpenRouter route) and keeps every earlier entry; fails_when=Fable 5.2 is smoke-only, a 6.2 voice has no openai route, Carbon cannot judge, or Fable 5.1 leaves; why_new=GEVA-590 item 2; seam=policy/models.json and modelProblem; no_claim=prices, which the price table test covers
+// Value: protects=the shared policy holds the review-models eval's voices and judge in their roles (both 6.2 voices with a Codex route, Astra as a labeller, Carbon as the judge on its OpenRouter route) and keeps Fable 5.2, a subject outside smoke runs when the pilot ran, smoke-only as main's policy now sets it, so the closed eval cannot run it again; fails_when=a 6.2 voice has no openai route, Carbon cannot judge, or Fable 5.2 or 5.1 runs outside smoke; why_new=GEVA-590 item 2; seam=policy/models.json and modelProblem; no_claim=prices, which the price table test covers
 describe("the review-models eval's models in the default policy (keyless)", () => {
-  test("Fable 5.2, the 6.2 voices and the Carbon judge pass, and Fable 5.1 stays smoke-only", () => {
-    expect(modelProblem(policy, FABLE, "subject", { smoke: false })).toBeNull();
+  test("the 6.2 voices and the Carbon judge pass, and Fable 5.2 and 5.1 are smoke-only under the shared policy", () => {
+    expect(modelProblem(policy, FABLE, "subject", { smoke: false })).toContain("only in smoke runs");
+    expect(modelProblem(policy, FABLE, "subject", { smoke: true })).toBeNull();
     for (const m of ["gpt-6.2-sol", "gpt-6.2-astra"]) {
       expect(policy.policy.models[m]!.provider).toBe("openai");
       expect(modelProblem(policy, m, "subject", { smoke: false })).toBeNull();

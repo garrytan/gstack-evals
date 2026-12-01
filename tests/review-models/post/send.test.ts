@@ -102,7 +102,7 @@ describe("change 9's labels on stub transports (keyless)", () => {
   }
   const labelCalls = (t: { up: { calls: Array<{ provider: string; body: any }> } }) => t.up.calls.filter((c) => c.provider === "openrouter" && c.body.model !== "google/gemini-4-carbon");
 
-  test("on the shared Grok row, which pins xai, the closed label path refuses before any call or write", async () => {
+  test("on the shared Grok row, which pins xai, the closed label path refuses before any label call and writes no labels", async () => {
     const t = await ready();
     restore();
     try {

@@ -19,11 +19,7 @@
     "x-ai/grok-4.7": {"provider": "openrouter", "roles": ["subject", "judge", "adjudicator"]},
     "particle-ai/particle-1": {"provider": "openrouter", "roles": ["subject"]},
     "deepseek/deepseek-v4.1-flash-1017": {"provider": "openrouter", "roles": ["subject"]},
-    "openai/gpt-6.1-sol": {"provider": "openrouter", "roles": ["subject"]},
-    "claude-fable-5-2": {"provider": "anthropic", "roles": ["subject"]},
-    "gpt-6.2-sol": {"provider": "openai", "roles": ["subject"]},
-    "gpt-6.2-astra": {"provider": "openai", "roles": ["subject", "judge"]},
-    "google/gemini-4-carbon": {"provider": "openrouter", "roles": ["judge"]}
+    "openai/gpt-6.1-sol": {"provider": "openrouter", "roles": ["subject"]}
   },
   "defaults": {"judge": {"anthropic": "gpt-6.1-sol", "openai": "claude-opus-5-5", "openrouter": "claude-opus-5-5"}, "adjudicator": {"anthropic": "gpt-6.1-sol", "openai": "claude-opus-5-5", "openrouter": "claude-opus-5-5"}, "usersim": "gpt-6-luna"}
 }

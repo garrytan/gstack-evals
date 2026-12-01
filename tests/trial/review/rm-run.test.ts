@@ -226,7 +226,7 @@ describe("prebuilt unit repositories", () => {
     expect(() => loadUnitRepos(t.build, t.ids)).toThrow("the build refused it: gate 4 refused it");
   }, 60_000);
 
-  test("rm-run pilot --dry-run plans all five cells on the prebuilt units", async () => {
+  test("rm-run pilot --dry-run on the shared policy, where Fable 5.2 is smoke-only, refuses and writes nothing", async () => {
     const t = toyUnits();
     const plan = scratch("rm-plan-");
     writeFileSync(join(plan, "pilot-units.txt"), t.ids.join("\n") + "\n");
@@ -237,12 +237,8 @@ describe("prebuilt unit repositories", () => {
     const o: string[] = [];
     const e: string[] = [];
     const code = await main(["pilot", "--plan", plan, "--unit-repos", t.build, "--ledger-record", join(plan, "record"), "--out", out, "--upstream", "http://127.0.0.1:9", "--dry-run"], { out: (s) => o.push(s), err: (s) => e.push(s) }, env);
-    const text = o.join("\n");
-    expect(e.join("\n")).toBe("");
-    expect(code).toBe(0);
-    expect(text).toContain("review-units dry run: nothing is built, written or spent");
-    expect(text).toContain(String(ORDER_SEED));
-    for (const c of RM_CELLS) expect(text).toContain(armId(c.arm, c.model));
+    expect(code).toBe(2);
+    expect(e.join("\n")).toContain("claude-fable-5-2 as a model under test: the policy allows it only in smoke runs");
     expect(existsSync(out)).toBe(false);
   }, 60_000);
 });

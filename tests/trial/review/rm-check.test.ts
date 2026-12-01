@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { REPO_ROOT } from "../../../src/cli.ts";
 import { DEFAULT_POLICY, loadPolicy, type LoadedPolicy } from "../../../src/skill-eval/cli/policy.ts";
@@ -71,7 +71,7 @@ describe("the five cells through the run loop (keyless)", () => {
   }, 120_000);
 });
 
-// Value: protects=review-units refuses the new flags where they cannot apply and its dry run shows the five-cell plan from rmArgs, writing nothing; and cell-check refuses missing flags with E_USAGE; fails_when=--arm-voice is taken on the none arm or for a model with no Codex route, a relative --voice-cli is taken, the dry run hides the voices, or cell-check starts without --gstack and --out; why_new=GEVA-590 items 1 and 3; seam=main and cellCheckMain; no_claim=a run, which spends
+// Value: protects=review-units refuses the new flags where they cannot apply and its dry run shows the five-cell plan from rmArgs, writing nothing; and cell-check refuses missing flags with E_USAGE; fails_when=--arm-voice is taken on the none arm or for a model with no Codex route, a relative --voice-cli is taken, the dry run hides the voices, the shared policy's smoke-only Fable 5.2 runs outside smoke, or cell-check starts without --gstack and --out; why_new=GEVA-590 items 1 and 3; seam=main and cellCheckMain; no_claim=a run, which spends
 describe("the review-units flags for the five cells (keyless)", () => {
   test("refusals, the dry run and cell-check usage", async () => {
     const dir = work();
@@ -83,7 +83,12 @@ describe("the review-units flags for the five cells (keyless)", () => {
       expect((await run([...base, ...cells, "--arm-voice", "none=gpt-6.2-sol"])).err).toMatch(/^E_USAGE .*--arm-voice names arm none, which is not a gstack stack arm/);
       expect((await run([...base, ...cells, "--arm-voice", "gstack-sol=claude-opus-5-5"])).err).toMatch(/^E_USAGE .*which has no Codex route in the policy/);
       expect((await run([...base, ...cells, "--voice-cli", "opt/codex/bin"])).err).toMatch(/^E_USAGE .*--voice-cli takes an absolute directory/);
-      const dry = await run([...base, ...rmArgs(), "--dry-run"]);
+      expect((await run([...base, ...rmArgs(), "--dry-run"])).err).toMatch(/^E_USAGE .*claude-fable-5-2 as a model under test: the policy allows it only in smoke runs/);
+      const asRun = JSON.parse(readFileSync(DEFAULT_POLICY, "utf8"));
+      delete asRun.models["claude-fable-5-2"].smoke_only;
+      const asRunPolicy = join(dir, "as-run-policy.json");
+      writeFileSync(asRunPolicy, JSON.stringify(asRun));
+      const dry = await run([...base, ...rmArgs(), "--policy", asRunPolicy, "--dry-run"]);
       expect(dry.err).toBe("");
       expect(dry.code).toBe(0);
       expect(dry.out).toContain("voices: gstack-sol gpt-6.2-sol, gstack-astra gpt-6.2-astra; every voice runs " + RM_CODEX_DIR + "/codex with GSTACK_CODEX_NO_SANDBOX=1");
