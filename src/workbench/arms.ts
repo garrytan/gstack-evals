@@ -276,7 +276,7 @@ export function reviewFailure(r: Pick<TrialRecord, "termination" | "provider_sto
       return "allowance_stop";
     case "missing":
       if (t.code === "DR_ALLOWANCE_STOP") return "allowance_stop";
-      if (t.code === "E_ALLOWANCE" && opts?.allowanceExhausted === true) return "allowance_stop";
+      if (t.code === "E_ALLOWANCE" && (opts?.allowanceExhausted === true || (opts?.codexAllowanceStops ?? 0) > 0)) return "allowance_stop";
       if (t.code === "UPSTREAM" && (opts?.codexAllowanceStops ?? 0) > 0) return "allowance_stop";
       return "upstream";
     case "arm_failure":
@@ -359,6 +359,7 @@ export function reviewUnitsRunner(c: LoopConfig & { runner: ReviewUnitsRunnerCon
       "--source", ...r.sources,
       ...(r.tests?.length ? ["--test", ...r.tests] : []),
       ...(host === "claude" && r.voice !== true ? ["--no-voice"] : []),
+      ...(host === "claude" ? ["--cap-stops"] : []),
       "--allow-coverage-gaps",
       "--no-retain-trees",
       "--queue-reservations",

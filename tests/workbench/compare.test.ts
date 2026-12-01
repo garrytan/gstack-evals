@@ -1053,6 +1053,62 @@ describe("decoupled per-session allowance, per-model caps, and allowance_stop se
       expect(d).toContain(loopPaths(unsafe.loop).tries);
       expect(d).not.toContain("..");
     }
+
+    // Per-arm seeding bounds each grid step lease by remaining ledger item balance:
+    // 14 tasks ($12 allowance, $3.50 expected, $100 step cap) on a $190 item spends $7 smoke + $49 none + $49 best = $105,
+    // leaving $85 on the item; candidate arm clamps its lease from $100 to $85 and succeeds instead of CAP_STOPping.
+    const tasks14 = Array.from({ length: 14 }, (_, i) => "u" + (i + 1));
+    const boundedLeases: Array<{ label: string; reserved: number }> = [];
+    const bounded = await opened({
+      cap: 190,
+      config: {
+        dev_slice: { tasks: tasks14, task_digests: tasks14.map((_, i) => hex(400 + i, 64)) },
+        runner: { ...loopConfig().runner, units: tasks14 } as LoopConfig["runner"],
+        session_allowance_usd: 12,
+        smoke_session_usd: 3.5,
+        per_try_cap_usd: 100,
+        baseline_seeding: "per-arm",
+      },
+      fake: {
+        calls: [],
+        cost: 3_500_000,
+        onRun: (req) => {
+          boundedLeases.push({ label: basename(req.dir), reserved: req.lease.reserved_micros });
+        },
+      },
+    });
+    expect(await runTry(bounded.loop, { skill_sha: BASE, plan: "noise|floor|keep if delta > noise" }, bounded.deps)).toBe(0);
+    expect(boundedLeases).toEqual([
+      { label: "smoke-claude", reserved: 24_000_000 },
+      { label: "grid-claude-none", reserved: 100_000_000 },
+      { label: "grid-claude-best", reserved: 100_000_000 },
+      { label: "grid-claude-candidate", reserved: 85_000_000 },
+    ]);
+
+    // Contrast: when remaining item balance drops below a single full-allowance round ($12), the step stops cleanly with CAP_STOP before admitting a lease.
+    const exhaustedLeases: string[] = [];
+    const exhausted = await opened({
+      cap: 190,
+      config: {
+        dev_slice: { tasks: tasks14, task_digests: tasks14.map((_, i) => hex(450 + i, 64)) },
+        runner: { ...loopConfig().runner, units: tasks14 } as LoopConfig["runner"],
+        session_allowance_usd: 12,
+        smoke_session_usd: 3.5,
+        per_try_cap_usd: 100,
+        baseline_seeding: "per-arm",
+      },
+      fake: {
+        calls: [],
+        cost: 6_200_000,
+        onRun: (req) => {
+          exhaustedLeases.push(basename(req.dir));
+        },
+      },
+    });
+    // Smoke spends $12.40, none spends $86.80, best spends $86.80 -> $186 spent, leaving $4 < $12 minimum round for candidate.
+    expect(await runTry(exhausted.loop, { skill_sha: BASE, plan: "noise|floor|keep if delta > noise" }, exhausted.deps)).toBe(10);
+    expect(exhaustedLeases).toEqual(["smoke-claude", "grid-claude-none", "grid-claude-best"]);
+    expect(exhausted.rows().at(-1)).toMatchObject({ kind: "incomplete", code: "CAP_STOP" });
   });
 
   test("single-session allowance_stop records failure without triggering CAP_STOP or E_LOOP_CAPPED, while genuine cap_stop still locks the loop", async () => {

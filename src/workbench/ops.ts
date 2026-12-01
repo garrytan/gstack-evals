@@ -302,7 +302,8 @@ async function runTryLocked(dir: string, a: TryArgs, deps: LoopDeps): Promise<nu
       for (const st of armSteps) {
         const capShare = bucketCap(st.bucket);
         if (expectedOf(st) > capShare) return fail(deps, "E_LOOP_TRY_CAP", st.label + "'s expected spend " + usd(expectedOf(st)) + " passes its " + usd(capShare) + " cap share of the " + usd(tryCapMicros) + " try cap");
-        if (overhead + st.models.length * allowance > capShare) return fail(deps, "E_LOOP_TRY_CAP", st.label + " cannot fit one full-allowance session per model beside overhead inside its " + usd(capShare) + " cap share");
+        const minRound = c.runner.kind === "review-units" ? st.arms.length * allowance : st.models.length * allowance;
+        if (overhead + minRound > capShare) return fail(deps, "E_LOOP_TRY_CAP", st.label + "'s minimum round (" + usd(minRound) + ") plus overhead passes its " + usd(capShare) + " cap share");
         if (c.runner.kind === "review-units" && reviewStepHeadroom(st) > capShare) return fail(deps, "E_LOOP_TRY_CAP", st.label + "'s prior expected spend plus final round (" + usd(reviewStepHeadroom(st)) + ") passes its " + usd(capShare) + " cap share");
       }
     }
@@ -376,9 +377,26 @@ async function runTryLocked(dir: string, a: TryArgs, deps: LoopDeps): Promise<nu
       const stepBudget = splitGrid
         ? bucketCap(st.bucket)
         : Math.min(Math.max(0, tryCapMicros - paid), Math.max(0, bucketCap(st.bucket) - (paidByBucket.get(st.bucket) ?? 0)));
-      const minStepRound = c.runner.kind === "review-units" && st.label.startsWith("grid") ? st.arms.length * allowance : 0;
+      const isGrid = st.label.startsWith("grid");
+      const itemStatus = (() => {
+        try {
+          return ledgerStatus(deps.record, c.ledger.item)[0] ?? null;
+        } catch {
+          return null;
+        }
+      })();
+      const itemLeft = itemStatus && itemStatus.cap_micros !== null ? Math.max(0, itemStatus.left_micros) : null;
+      const minStepRound = isGrid ? (c.runner.kind === "review-units" ? st.arms.length * allowance : st.models.length * allowance) : 0;
       if (stepBudget <= overhead || (minStepRound > 0 && stepBudget < overhead + minStepRound)) throw new Stop("CAP_STOP", 10, st.label + " has " + usd(stepBudget) + " left inside the " + usd(tryCapMicros) + " try cap (needs " + usd(overhead + minStepRound) + " minimum), so no round can be admitted");
-      const stepLease = Math.min(worstOf(st), stepBudget);
+      const rawStepWorst = worstOf(st);
+      const stepFloor = isGrid
+        ? (c.runner.kind === "review-units" ? reviewStepHeadroom(st) : Math.max(expectedOf(st), overhead + minStepRound))
+        : rawStepWorst;
+      let stepLease = Math.min(rawStepWorst, stepBudget);
+      if (isGrid && rawStepWorst > stepBudget && itemLeft !== null && itemLeft < stepLease) {
+        if (itemLeft < stepFloor) throw new Stop("CAP_STOP", 10, st.label + " has " + usd(itemLeft) + " left on line item " + c.ledger.item + " (needs " + usd(stepFloor) + " for expected spend and final round headroom), so no lease can be admitted");
+        stepLease = itemLeft;
+      }
       const admitted = spend.admit(c.ledger.item, stepLease, runner.route(stepDir));
       if (!admitted.ok) throw new Stop(admitted.code, admitted.exit, admitted.message);
       const entry: (typeof leases)[number] = { label: st.label, lease_id: admitted.lease.lease_id, reserved_micros: admitted.lease.reserved_micros, spent_micros: null, unknown_micros: null };

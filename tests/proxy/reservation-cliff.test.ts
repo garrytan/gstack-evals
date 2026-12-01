@@ -601,5 +601,88 @@ describe("warm-slot cache-aware input reservation", () => {
     releaseWarm();
     expect((await qp2).status).toBe(200);
     expect((await qp3).status).toBe(200);
+
+    // 9. Anthropic block-level breakpoint movement: moving cache_control earlier within one multi-block message
+    // invalidates the warm discount, while moving it later across unchanged prefix blocks preserves the warm hit.
+    let bpClock = 9_000_000;
+    const tBp = setup(
+      () => okAnthropic({ input_tokens: 5_000, cache_read_input_tokens: 90_000, cache_creation_input_tokens: 0, output_tokens: 100 }),
+      { maxOutputTokens: 8_192, cacheAwareReserve: true, now: () => bpClock, count: async () => Response.json({ input_tokens: 100_000 }) },
+    );
+    const bbp = tBp.bind(50_000_000);
+    const blkA = { type: "text", text: "prefix-block-0" };
+    const blkB = { type: "text", text: "prefix-block-1" };
+    const blkC = { type: "text", text: "prefix-block-2" };
+    // Call 1: breakpoint on last block (index 2).
+    expect((await tBp.call(bbp.slot, bbp.token, "/anthropic/v1/messages", {
+      model: "claude-opus-5-5",
+      max_tokens: 8_192,
+      messages: [{ role: "user", content: [blkA, blkB, { ...blkC, cache_control: { type: "ephemeral" } }] }],
+    })).status).toBe(200);
+    bpClock += 10_000;
+    // Call 2: breakpoint moved EARLIER to block 0 in the same message -> shorter cached prefix -> MUST revert to cold.
+    expect((await tBp.call(bbp.slot, bbp.token, "/anthropic/v1/messages", {
+      model: "claude-opus-5-5",
+      max_tokens: 8_192,
+      messages: [{ role: "user", content: [{ ...blkA, cache_control: { type: "ephemeral" } }, blkB, blkC] }],
+    })).status).toBe(200);
+    bpClock += 10_000;
+    // Call 3: breakpoint moved LATER from block 0 to block 2 while block 0 is unchanged -> covers call 2's cached prefix -> warm hit.
+    expect((await tBp.call(bbp.slot, bbp.token, "/anthropic/v1/messages", {
+      model: "claude-opus-5-5",
+      max_tokens: 8_192,
+      messages: [{ role: "user", content: [blkA, blkB, { ...blkC, cache_control: { type: "ephemeral" } }] }],
+    })).status).toBe(200);
+    const bpReserves = tBp.journalLines().filter(l => l.kind === "reserve");
+    expect(bpReserves[1]!.warm_reserve_micros).toBeUndefined();
+    expect(bpReserves[2]!.warm_reserve_micros).toBeDefined();
+
+    // 10. Retry-mode refusal & queue timeout classify using warmIfIdle (not cold slotReserve) when only warm fits beside settled spend.
+    let retryClock = 11_000_000;
+    let releaseRetry!: () => void;
+    let rCall = 0;
+    const tRetry = setup(
+      async () => {
+        rCall++;
+        if (rCall === 2) await new Promise<void>((r) => { releaseRetry = r; });
+        return okAnthropic({ input_tokens: 5_000, cache_read_input_tokens: 80_000, cache_creation_input_tokens: 15_000, output_tokens: 500 });
+      },
+      { maxOutputTokens: 8_192, cacheAwareReserve: true, cacheReserveMargin: 0.1, reservationBoundRetry: true, now: () => retryClock, count: async () => Response.json({ input_tokens: 100_000 }) },
+    );
+    // Allowance $0.70: call 1 settles ~$0.15; cold worst case ~$0.67 (> $0.55 remaining), warmIfIdle ~$0.27 (<= $0.55 remaining).
+    const br = tRetry.bind(700_000);
+    expect((await tRetry.call(br.slot, br.token, "/anthropic/v1/messages", cachedTurn(120_000, "5m", 8_192))).status).toBe(200);
+    retryClock += 10_000;
+    const rp2 = tRetry.call(br.slot, br.token, "/anthropic/v1/messages", cachedTurn(120_000, "5m", 8_192));
+    while (!releaseRetry) await Bun.sleep(5);
+    const rp3 = await tRetry.call(br.slot, br.token, "/anthropic/v1/messages", cachedTurn(120_000, "5m", 8_192));
+    expect(rp3.status).toBe(429);
+    expect(await rp3.text()).toContain("E_H2H_RESERVATION_BOUND");
+    releaseRetry();
+    expect((await rp2).status).toBe(200);
+    // Queue timeout case: allowance $0.70 with waitMs 40ms (no reservationBoundRetry) times out with 504 UPSTREAM instead of terminal 402 E_ALLOWANCE.
+    let releaseTimeout!: () => void;
+    let tCall = 0;
+    const tTimeout = setup(
+      async () => {
+        tCall++;
+        if (tCall === 2) await new Promise<void>((r) => { releaseTimeout = r; });
+        return okAnthropic({ input_tokens: 5_000, cache_read_input_tokens: 80_000, cache_creation_input_tokens: 15_000, output_tokens: 500 });
+      },
+      { maxOutputTokens: 8_192, cacheAwareReserve: true, cacheReserveMargin: 0.1, reservationWaitMs: 40, now: () => retryClock, count: async () => Response.json({ input_tokens: 100_000 }) },
+    );
+    const bto = tTimeout.bind(700_000);
+    expect((await tTimeout.call(bto.slot, bto.token, "/anthropic/v1/messages", cachedTurn(120_000, "5m", 8_192))).status).toBe(200);
+    retryClock += 10_000;
+    const tp2 = tTimeout.call(bto.slot, bto.token, "/anthropic/v1/messages", cachedTurn(120_000, "5m", 8_192));
+    while (!releaseTimeout) await Bun.sleep(5);
+    const tp3 = await tTimeout.call(bto.slot, bto.token, "/anthropic/v1/messages", cachedTurn(120_000, "5m", 8_192));
+    expect(tp3.status).toBe(504);
+    expect(await tp3.text()).toContain("UPSTREAM");
+    releaseTimeout();
+    expect((await tp2).status).toBe(200);
+    // Negative case: when allowance ($0.20) cannot hold even warmIfIdle beside settled spend, retry mode returns terminal 402 E_ALLOWANCE.
+    const brTight = tRetry.bind(200_000);
+    expect((await tRetry.call(brTight.slot, brTight.token, "/anthropic/v1/messages", cachedTurn(120_000, "5m", 8_192))).status).toBe(402);
   });
 });

@@ -87,6 +87,30 @@ describe("compare open's checks", () => {
       smoke_session_usd: 6,
       per_try_cap_usd: 100,
     }))).toEqual(["E_LOOP_TRY_CAP"]);
+    // Same-host 2-model combined review-units loop executes rounds per model (width = 3 arms = $45, not 2*3 = $90):
+    // at $15 allowance, $1 expected, $85 combined cap, smoke is $60, min round is $45, and final-round headroom is $58 <= $85.
+    const sameHostTwo: LoopConfig["models"] = [
+      { id: "claude-opus-5-5", host: "claude" },
+      { id: "claude-fable-5-2", host: "claude" },
+    ];
+    const tasks2 = Array.from({ length: 2 }, (_, i) => "u" + (i + 1));
+    expect(codes(loopConfig({
+      models: sameHostTwo,
+      dev_slice: { tasks: tasks2, task_digests: tasks2.map((_, i) => hex(350 + i)) },
+      session_allowance_usd: 15,
+      smoke_session_usd: 1,
+      per_try_cap_usd: 85,
+      decision: { min_effect: 1, sd_conservative: 0.3, keep: "per-model" },
+    }))).toEqual([]);
+    // Contrast: raising expected spend to $4 pushes final-round headroom to (4 + 9)*$4 + 3*$15 = $97 > $85, still refused.
+    expect(codes(loopConfig({
+      models: sameHostTwo,
+      dev_slice: { tasks: tasks2, task_digests: tasks2.map((_, i) => hex(350 + i)) },
+      session_allowance_usd: 15,
+      smoke_session_usd: 4,
+      per_try_cap_usd: 85,
+      decision: { min_effect: 1, sd_conservative: 0.3, keep: "per-model" },
+    }))).toEqual(["E_LOOP_TRY_CAP"]);
   });
 
   test("a loop whose per-try MDD is above the decision effect is refused", () => {

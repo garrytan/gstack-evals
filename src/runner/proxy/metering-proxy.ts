@@ -458,12 +458,44 @@ function allBreakpointsAre1h(value: unknown): boolean {
 function cachePrefixHashes(provider: MeteredProvider, route: string, body: Record<string, unknown>): { all: string[]; cached: string[] } {
   const seg = (label: string, v: unknown) => hashHex(label + ":" + JSON.stringify(stripCacheControl(v ?? null)));
   if (provider === "anthropic" || route === "/v1/messages") {
+    const items: Array<{ hash: string; bp: boolean }> = [];
+    if (Array.isArray(body.tools) && body.tools.length > 0) {
+      for (let i = 0; i < body.tools.length; i++) {
+        const edge = i === body.tools.length - 1 ? "last" : "mid";
+        items.push({ hash: seg("tool:" + i + ":" + edge, body.tools[i]), bp: hasCacheControl(body.tools[i]) });
+      }
+    } else {
+      items.push({ hash: seg("tools", body.tools), bp: hasCacheControl(body.tools) });
+    }
+    if (Array.isArray(body.system) && body.system.length > 0) {
+      for (let i = 0; i < body.system.length; i++) {
+        const edge = i === body.system.length - 1 ? "last" : "mid";
+        items.push({ hash: seg("sys:" + i + ":" + edge, body.system[i]), bp: hasCacheControl(body.system[i]) });
+      }
+    } else {
+      items.push({ hash: seg("system", body.system), bp: hasCacheControl(body.system) });
+    }
     const msgs = Array.isArray(body.messages) ? body.messages : [];
-    const items: Array<{ hash: string; bp: boolean }> = [
-      { hash: seg("tools", body.tools), bp: hasCacheControl(body.tools) },
-      { hash: seg("system", body.system), bp: hasCacheControl(body.system) },
-      ...msgs.map((m, i) => ({ hash: seg("m" + i, m), bp: hasCacheControl(m) })),
-    ];
+    for (let i = 0; i < msgs.length; i++) {
+      const m = msgs[i];
+      if (m && typeof m === "object" && !Array.isArray(m) && Array.isArray((m as Record<string, unknown>).content)) {
+        const rec = m as Record<string, unknown>;
+        const content = rec.content as unknown[];
+        const meta: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(rec)) if (k !== "content") meta[k] = v;
+        if (content.length === 0) {
+          items.push({ hash: seg("m" + i + ":empty", meta), bp: hasCacheControl(meta) });
+        } else {
+          items.push({ hash: seg("m" + i + ":hdr", meta), bp: hasCacheControl(meta) });
+          for (let j = 0; j < content.length; j++) {
+            const edge = j === content.length - 1 ? "last" : "mid";
+            items.push({ hash: seg("m" + i + ":b" + j + ":" + edge, content[j]), bp: hasCacheControl(content[j]) });
+          }
+        }
+      } else {
+        items.push({ hash: seg("m" + i, m), bp: hasCacheControl(m) });
+      }
+    }
     let lastBp = -1;
     for (let i = 0; i < items.length; i++) if (items[i]!.bp) lastBp = i;
     if (body.cache_control !== undefined && body.cache_control !== null) lastBp = items.length - 1;
@@ -1197,13 +1229,15 @@ export class MeteringProxy {
         }
         ({ slotReserve, ledgerMax: maxMicros, warmIfIdle } = recomputeMax());
       }
+      ({ slotReserve, ledgerMax: maxMicros, warmIfIdle } = recomputeMax());
       if (slot.committedMicros + slotReserve > slot.allowanceMicros) {
-        if (o.reservationBoundRetry && slot.committedMicros - slot.inflightMicros + slotReserve <= slot.allowanceMicros) {
+        const idleReserve = Math.min(slotReserve, warmIfIdle);
+        if (o.reservationBoundRetry && slot.inflightCalls > 0 && slot.committedMicros - slot.inflightMicros + idleReserve <= slot.allowanceMicros) {
           meter.reservation_bound = (meter.reservation_bound ?? 0) + 1;
-          return this.refuse(ctx, "E_H2H_RESERVATION_BOUND", 429, `only calls still in flight fill the slot's allowance of ${usd(slot.allowanceMicros)}: this call's worst case of ${usd(slotReserve)} fits beside the ${usd(slot.committedMicros - slot.inflightMicros)} settled, not beside the ${usd(slot.inflightMicros)} still reserved by ${slot.inflightCalls} call(s) in flight; retry once one settles`, { reservation_bound: true, inflight_micros: slot.inflightMicros, inflight_calls: slot.inflightCalls, max_micros: slotReserve }, { "retry-after": String(RESERVATION_RETRY_AFTER_S), "x-should-retry": "true" });
+          return this.refuse(ctx, "E_H2H_RESERVATION_BOUND", 429, `only calls still in flight fill the slot's allowance of ${usd(slot.allowanceMicros)}: this call's reservation of ${usd(idleReserve)} fits beside the ${usd(slot.committedMicros - slot.inflightMicros)} settled, not beside the ${usd(slot.inflightMicros)} still reserved by ${slot.inflightCalls} call(s) in flight; retry once one settles`, { reservation_bound: true, inflight_micros: slot.inflightMicros, inflight_calls: slot.inflightCalls, max_micros: idleReserve }, { "retry-after": String(RESERVATION_RETRY_AFTER_S), "x-should-retry": "true" });
         }
-        if (timedOutWaiting && !this.leaseCapped && slot.inflightCalls > 0 && slot.committedMicros - slot.inflightMicros + slotReserve <= slot.allowanceMicros) {
-          return this.refuse(ctx, "UPSTREAM", 504, `waited ${waitMs} ms for ${slot.inflightCalls} in-flight call(s) holding ${usd(slot.inflightMicros)} on this slot to settle, so this call could not reserve ${usd(slotReserve)} inside the slot's allowance of ${usd(slot.allowanceMicros)}`, { reservation_wait_timeout: true, inflight_micros: slot.inflightMicros, inflight_calls: slot.inflightCalls, max_micros: slotReserve });
+        if (timedOutWaiting && !this.leaseCapped && slot.inflightCalls > 0 && slot.committedMicros - slot.inflightMicros + idleReserve <= slot.allowanceMicros) {
+          return this.refuse(ctx, "UPSTREAM", 504, `waited ${waitMs} ms for ${slot.inflightCalls} in-flight call(s) holding ${usd(slot.inflightMicros)} on this slot to settle, so this call could not reserve ${usd(idleReserve)} inside the slot's allowance of ${usd(slot.allowanceMicros)}`, { reservation_wait_timeout: true, inflight_micros: slot.inflightMicros, inflight_calls: slot.inflightCalls, max_micros: idleReserve });
         }
         const stop = o.allowanceCode === "DR_ALLOWANCE_STOP";
         meter.allowance_stops++;

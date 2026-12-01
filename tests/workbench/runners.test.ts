@@ -53,7 +53,8 @@ describe("the review-units runner", () => {
     const r = reviewUnitsRunner(c as LoopConfig & { runner: { kind: "review-units" } } as never, { root: "/repo" });
     const argvs = r.plan(request("/try", c));
     expect(argvs).toHaveLength(2);
-    expect(argvs[0]).toEqual(expect.arrayContaining(["review-units", "--host", "claude", "--lease", lease.lease_id, "--passes", "2", "--allowance", "2", "candidate=garrytan/gstack@" + SHA(0xa), "best=garrytan/gstack@" + SHA(1), "none"]));
+    expect(argvs[0]).toEqual(expect.arrayContaining(["review-units", "--host", "claude", "--cap-stops", "--lease", lease.lease_id, "--passes", "2", "--allowance", "2", "candidate=garrytan/gstack@" + SHA(0xa), "best=garrytan/gstack@" + SHA(1), "none"]));
+    expect(argvs[1]).not.toContain("--cap-stops");
     expect(argvs[0]).not.toContain("--item");
     expect(argvs[0]).not.toContain("--spend-cap");
     expect(argvs[1]!.slice(argvs[1]!.indexOf("--models"), argvs[1]!.indexOf("--models") + 2)).toEqual(["--models", "gpt-6.2-sol"]);
@@ -184,6 +185,7 @@ describe("the review-units runner", () => {
     expect(reviewFailure({ termination: { kind: "missing", code: "E_ALLOWANCE" } } as never, { allowanceExhausted: true })).toBe("allowance_stop");
     expect(f({ kind: "missing", code: "DR_ALLOWANCE_STOP" })).toBe("allowance_stop");
     expect(reviewFailure({ termination: { kind: "missing", code: "UPSTREAM" } } as never, { codexAllowanceStops: 1 })).toBe("allowance_stop");
+    expect(reviewFailure({ termination: { kind: "missing", code: "E_ALLOWANCE" } } as never, { codexAllowanceStops: 1 })).toBe("allowance_stop");
     expect(reviewFailure({ termination: { kind: "missing", code: "E_INFRA_FAILURE" } } as never, { codexAllowanceStops: 1 })).toBe("upstream");
     expect(f({ kind: "cap_stop" })).toBe("cap_stop");
     expect(f({ kind: "allowance_stop" })).toBe("allowance_stop");
