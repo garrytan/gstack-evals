@@ -119,6 +119,17 @@ export const OPENROUTER_MODELS: Record<string, ChatPrice> = {
   // $4, $12 and $1 past 200,000 prompt tokens (its min_prompt_tokens override); it lists no cache-write price. Pinned to the
   // xai provider. The proxy refuses a service_tier on OpenRouter, so OpenRouter serves the standard tier, as for 6.1 Sol.
   "x-ai/grok-4.7": { input: 2, output: 6, cache_read: 0.5, long: { above_input_tokens: 200_000, input: 4, output: 12, cache_read: 1 }, providers: ["xai"] },
+  // DeepSeek V4 Pro, an amended R138 backup judge-panel family. OpenRouter's endpoints API
+  // (https://openrouter.ai/api/v1/models/deepseek/deepseek-v4-pro/endpoints) and ZDR endpoints API
+  // (https://openrouter.ai/api/v1/endpoints/zdr), read 2026-12-01, list DeepInfra's zero-retention fp8 endpoint
+  // (deepinfra/fp8) at $1.30 input, $2.60 output and $0.10 cache read (with deepinfra/fp8/flex cheaper at $1.04/$2.08/$0.08
+  // and priority dearer at $1.95/$3.90/$0.15, which max_price leaves out). Pinned to deepinfra at fp8.
+  "deepseek/deepseek-v4-pro": { input: 1.3, output: 2.6, cache_read: 0.1, providers: ["deepinfra"], quantizations: ["fp8"] },
+  // Meta Muse Spark 1.3, an amended R138 backup judge-panel family. OpenRouter's endpoints API
+  // (https://openrouter.ai/api/v1/models/meta/muse-spark-1.3/endpoints) and ZDR endpoints API
+  // (https://openrouter.ai/api/v1/endpoints/zdr), read 2026-12-01, list Google Vertex (google-vertex/global) as the
+  // zero-retention endpoint at $1.25 input, $4.25 output and $0.15 cache read, with no image fee. Pinned to google-vertex.
+  "meta/muse-spark-1.3": { input: 1.25, output: 4.25, cache_read: 0.15, providers: ["google-vertex"] },
 };
 
 /**

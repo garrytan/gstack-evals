@@ -33,3 +33,18 @@ test("a Grok 4.7 call past 200,000 prompt tokens is billed at the long rates for
   expect(usageCost(price, short)!.micros).toBe(100_000 * 2 + 1_000 * 6);
   expect(usageCost(price, long)!.micros).toBe(200_000 * 4 + 50_000 * 1 + 1_000 * 12);
 });
+
+test("DeepSeek V4 Pro and Muse Spark 1.3 backup panel rows pin ZDR endpoints with exact listed rates", () => {
+  const ds = chatPrice("openrouter:deepseek/deepseek-v4-pro")!;
+  expect(ds).toEqual({ input: 1.3, output: 2.6, cache_read: 0.1, providers: ["deepinfra"], quantizations: ["fp8"] });
+  expect(openRouterRouting(ds)).toEqual({ only: ["deepinfra"], allow_fallbacks: false, quantizations: ["fp8"], data_collection: "deny", max_price: { prompt: 1.3, completion: 2.6, request: 0, image: 0 } });
+  expect(routable("openrouter", "deepseek/deepseek-v4-pro")).toBe(true);
+  const dsUsage = { prompt_tokens: 100_000, completion_tokens: 2_000, prompt_tokens_details: { cached_tokens: 20_000 } };
+  expect(usageCost(priceRequest("openrouter", { model: "deepseek/deepseek-v4-pro", messages: [{ role: "user", content: "Label this." }] }, 4_000, "/v1/chat/completions"), dsUsage)!.micros).toBe(80_000 * 1.3 + 20_000 * 0.1 + 2_000 * 2.6);
+
+  const muse = chatPrice("openrouter:meta/muse-spark-1.3")!;
+  expect(muse).toEqual({ input: 1.25, output: 4.25, cache_read: 0.15, providers: ["google-vertex"] });
+  expect(openRouterRouting(muse)).toEqual({ only: ["google-vertex"], allow_fallbacks: false, data_collection: "deny", max_price: { prompt: 1.25, completion: 4.25, request: 0, image: 0 } });
+  expect(routable("openrouter", "meta/muse-spark-1.3")).toBe(true);
+  expect(usageCost(priceRequest("openrouter", { model: "meta/muse-spark-1.3", messages: [{ role: "user", content: "Label this." }] }, 4_000, "/v1/chat/completions"), dsUsage)!.micros).toBe(80_000 * 1.25 + 20_000 * 0.15 + 2_000 * 4.25);
+});

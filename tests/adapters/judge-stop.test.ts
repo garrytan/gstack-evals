@@ -82,9 +82,9 @@ describe("the judge driver records the provider's stop beside an unchanged termi
     stop() {},
   });
 
-  const run = async (provider: Provider, reply: () => Response | Promise<Response>, timeoutMs = 20_000) => {
-    server = Bun.serve({ port: 0, fetch: () => reply() });
-    const driver = judgeDriver({ provider, model: "m", proxy: { baseUrl: "http://127.0.0.1:" + server.port, slot: "s", token: "t" } });
+  const run = async (provider: Provider, reply: (req: Request) => Response | Promise<Response>, timeoutMs = 20_000, effort?: string) => {
+    server = Bun.serve({ port: 0, fetch: (req) => reply(req) });
+    const driver = judgeDriver({ provider, model: "m", proxy: { baseUrl: "http://127.0.0.1:" + server.port, slot: "s", token: "t" }, ...(effort !== undefined ? { effort } : {}) });
     return driver.run(session(driver.env ?? {}), { id: "judge", prompt: "Grade this." }, timeoutMs);
   };
 
@@ -118,4 +118,32 @@ describe("the judge driver records the provider's stop beside an unchanged termi
     const slow = await run("anthropic", () => new Promise<Response>((done) => setTimeout(() => done(Response.json(anthropic("end_turn", "VERDICT: done"))), 3_000)), 500);
     expect([slow.termination, slow.provider_stop]).toEqual([{ kind: "timeout" }, unavailable]);
   }, 30_000);
+
+  test("OpenRouter judgeDriver forwards reasoning.effort on the wire when specified and omits it when unset", async () => {
+    const seen: Record<string, unknown>[] = [];
+    const outWith = await run(
+      "openrouter",
+      async (req) => {
+        seen.push((await req.json()) as Record<string, unknown>);
+        return Response.json(openrouter("stop", "VERDICT: done"));
+      },
+      20_000,
+      "high",
+    );
+    server!.stop(true);
+    expect(outWith.termination).toEqual({ kind: "completed" });
+    expect(seen[0]).toEqual({ model: "m", messages: [{ role: "user", content: "Grade this." }], reasoning: { effort: "high" } });
+
+    const outWithout = await run(
+      "openrouter",
+      async (req) => {
+        seen.push((await req.json()) as Record<string, unknown>);
+        return Response.json(openrouter("stop", "VERDICT: done"));
+      },
+      20_000,
+    );
+    server!.stop(true);
+    expect(outWithout.termination).toEqual({ kind: "completed" });
+    expect(seen[1]).toEqual({ model: "m", messages: [{ role: "user", content: "Grade this." }] });
+  });
 });
