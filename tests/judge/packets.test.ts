@@ -73,8 +73,11 @@ describe("roster (amended R138)", () => {
     ]);
     expect(normalizeFamily("XAI")).toBe("x-ai");
     expect(normalizeFamily("openrouter/Anthropic/claude-opus-5-5")).toBe("anthropic");
-    expect(() => normalizeFamily("")).toThrow("provider family");
-    expect(() => normalizeFamily("openrouter")).toThrow("provider family");
+    expect(() => normalizeFamily("")).toThrow("unknown provider family");
+    expect(() => normalizeFamily("openrouter")).toThrow("unknown provider family");
+    for (const bad of ["gemini", "claude", "gpt", "grok", "antropic"]) {
+      expect(() => seatVoters("x-ai/grok-4.7", { excludeFamilies: [bad] })).toThrow("unknown provider family");
+    }
     expect(() => seatVoters("openai/gpt-6.2-astra", { excludeFamilies: ["anthropic", "google", "x-ai"] })).toThrow("requires at least 3 distinct provider families");
   });
 
@@ -201,6 +204,9 @@ describe("blinding", () => {
       "src/auth.ts",
       "**src/auth.ts**",
       "src/runs.ts",
+      "src/runs/index.ts",
+      "lib/runs/helper.ts",
+      "tests/tries/case.test.ts",
       "src/auth.ts:42",
       "lib/foo.py",
       "bin/ship-receipt",

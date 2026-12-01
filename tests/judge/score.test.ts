@@ -468,7 +468,7 @@ describe("kappa and exact BigInt boundaries", () => {
     expect(cohenKappa([]).kappa).toBeNull();
   });
 
-  test("exact BigInt comparisons handle kappa 0.6, cant_tell 20% and anchor 80% without float drift", () => {
+  test("exact BigInt comparisons handle kappa 0.6, cant_tell 15% and anchor 80% without float drift", () => {
     // 104 items: 17 pass/pass, 6 pass/fail, 9 fail/pass, 72 fail/fail -> kappa = 2340/3900 = 0.6 exactly.
     const cell = (i: number) => (i < 17 ? ["pass", "pass"] : i < 23 ? ["pass", "fail"] : i < 32 ? ["fail", "pass"] : ["fail", "fail"]);
     const pairs = Array.from({ length: 104 }, (_, i) => cell(i) as [string, string]);

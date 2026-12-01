@@ -561,7 +561,12 @@ describe("pre-live-panel hardening", () => {
     expect(new Set(neonSeen.map((s) => s.body.model))).toEqual(new Set(["gpt-6.2-astra", "claude-opus-5-5", "x-ai/grok-4.7"]));
     expect(wikiProblems(readFileSync(join(w.d, "neon1", "judge-check.md"), "utf8"), "2026-12-01")).toEqual([]);
 
-    // Invalid / over-excluded --exclude-family fails before creating --out
+    // Typo/alias and over-excluded --exclude-family fail before creating --out
+    const typoEx = io();
+    expect(await panelCli([...w.args("typo-ex"), "--exclude-family", "gemini"], { env: KEYS, io: typoEx.io })).toBe(2);
+    expect(typoEx.err[0]).toContain("unknown provider family");
+    expect(existsSync(join(w.d, "typo-ex"))).toBe(false);
+
     const badEx = io();
     expect(await panelCli([...w.args("bad-ex"), "--exclude-family", "anthropic,google,x-ai"], { env: KEYS, io: badEx.io })).toBe(2);
     expect(badEx.err[0]).toContain("requires at least 3 distinct provider families");

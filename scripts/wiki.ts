@@ -511,12 +511,13 @@ function checkPrereg(lines: string[], date: string, p: (message: string) => void
         const excludes = field("Panel exclude");
         if (excludes.length > 1) errs.push('practice 5: "Panel exclude:" may appear at most once' + HOW);
         else if (excludes.length === 1) {
+          const knownPanelFamilies = new Set([...Object.values(PANEL_FAMILIES), ...PANEL_BACKUPS.map((b) => b.family)]);
           const parts = excludes[0].split(",");
           for (const rawPart of parts) {
             const cleaned = bare(rawPart);
             const fam = cleaned.includes("/") ? labOf(cleaned) : cleaned === "xai" ? "x-ai" : cleaned;
-            if (!/^[a-z0-9][a-z0-9-]*$/.test(fam) || fam === "openrouter") {
-              errs.push('practice 5: "Panel exclude:" must list provider family names such as anthropic, openai, google or x-ai' + HOW);
+            if (!/^[a-z0-9][a-z0-9-]*$/.test(fam) || fam === "openrouter" || !knownPanelFamilies.has(fam)) {
+              errs.push('practice 5: "Panel exclude:" must list known panel provider families (' + [...knownPanelFamilies].join(", ") + ")" + HOW);
               break;
             }
             excludedLabs.add(fam);

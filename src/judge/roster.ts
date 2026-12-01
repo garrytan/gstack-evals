@@ -41,12 +41,19 @@ export const labOf = (id: string): string => {
   return lab === "xai" ? "x-ai" : lab;
 };
 
-/** Normalizes a provider family name (or <lab>/<model> id) to its canonical lab name; refuses empty or malformed names. */
+export const PANEL_KNOWN_FAMILIES = new Set<string>(PANEL_ALL_MODELS.map(labOf));
+
+/** Normalizes a provider family name (or <lab>/<model> id) to its canonical panel lab name; refuses empty, malformed or unknown names so typos never fail silently. */
 export function normalizeFamily(familyOrModel: string): string {
   const trimmed = familyOrModel.trim().toLowerCase();
   const lab = trimmed.includes("/") ? labOf(trimmed) : trimmed === "xai" ? "x-ai" : trimmed;
-  if (!/^[a-z0-9][a-z0-9-]*$/.test(lab) || lab === "openrouter")
-    throw new Error("provider family must be a lab name such as anthropic, openai, google or x-ai, not " + JSON.stringify(familyOrModel));
+  if (!/^[a-z0-9][a-z0-9-]*$/.test(lab) || lab === "openrouter" || !PANEL_KNOWN_FAMILIES.has(lab))
+    throw new Error(
+      "unknown provider family " +
+        JSON.stringify(familyOrModel) +
+        "; valid panel families are " +
+        [...PANEL_KNOWN_FAMILIES].join(", "),
+    );
   return lab;
 }
 

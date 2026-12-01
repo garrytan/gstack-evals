@@ -365,7 +365,8 @@ describe("practice 5: the judge check", () => {
     // Over-excluding leaves <3 families; malformed or duplicate Panel exclude fails.
     expect(has(run(astra, panel("deepseek-v4-pro, muse-spark-1.3", "Panel exclude: anthropic, google, x-ai\n")), "at least three distinct provider families once excluded families sit out")).toBe(true);
     expect(has(run(astra, panel("gemini-4-neon, gemini-4-carbon, grok-4.7, deepseek-v4-pro", "Panel exclude: anthropic\nPanel exclude: google\n")), "may appear at most once")).toBe(true);
-    expect(has(run(astra, panel("gemini-4-neon, gemini-4-carbon, grok-4.7, deepseek-v4-pro", "Panel exclude: bad lab\n")), "must list provider family names")).toBe(true);
+    expect(has(run(astra, panel("gemini-4-neon, gemini-4-carbon, grok-4.7, deepseek-v4-pro", "Panel exclude: bad lab\n")), "known panel provider families")).toBe(true);
+    expect(has(run(grok, panel("gemini-4-neon, gemini-4-carbon, gpt-6.2-astra, claude-opus-5-5", "Panel exclude: gemini\n")), "known panel provider families")).toBe(true);
   });
 
   test("ad-hoc or same-family model agreement is still not a label set", () => {

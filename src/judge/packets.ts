@@ -113,7 +113,8 @@ const URLS = /\b(?:(?:https?|ftp|wss?):\/\/|www\.)(?:[^\s<>"'`()\]]|\([^\s<>"'`(
 const PATH_SEG = "(?:[\\w.@+-]|\\[redacted\\])";
 const PATH_LEAD = "(?<=^|[\\s\"'`(\\[=:,*<;{])";
 const ABS_HARNESS_ROOT = /^\/(?:work|workspace|tmp|home|Users|root|var|etc|opt|dev|mnt|srv|private|repo)(?:\/|$)/;
-const HARNESS_SEGMENT = /(?:^|\/)(?:\.(?:claude|codex|gemini|gstack|capy|agents|local)(?:\/|$)|(?:runs|tries)\/)/i;
+const HARNESS_DOTDIR = /(?:^|\/)\.(?:claude|codex|gemini|gstack|capy|agents|local)(?:\/|$)/i;
+const HARNESS_RUN_ROOT = /^(?:\.\.?\/)?(?:artifacts\/)?(?:runs|tries)\//i;
 /** Slash-bearing paths (plus bare ~/ or container harness roots) inspected for harness/home/scratch/run/try/redacted segments; ordinary repo paths stay readable. */
 const PATH_TOKEN = new RegExp(
   PATH_LEAD +
@@ -146,7 +147,7 @@ const redactPathToken = (m: string): string => {
     trail--;
   }
   const inner = m.slice(lead, trail);
-  if (inner.includes(REDACTED) || inner.startsWith("~/") || ABS_HARNESS_ROOT.test(inner) || HARNESS_SEGMENT.test(inner)) {
+  if (inner.includes(REDACTED) || inner.startsWith("~/") || ABS_HARNESS_ROOT.test(inner) || HARNESS_DOTDIR.test(inner) || HARNESS_RUN_ROOT.test(inner)) {
     return m.slice(0, lead) + redactMatch(inner) + m.slice(trail);
   }
   return m;
