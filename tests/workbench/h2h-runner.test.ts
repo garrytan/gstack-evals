@@ -15,6 +15,7 @@ import { loopPaths, openLoop, runTry, type LoopDeps } from "../../src/workbench/
 import { readLog } from "../../src/workbench/log.ts";
 import { events, exposure, readStrictExposure, strictExposure, type Ev } from "../../lanes/outcome-skills/h2h/sessions/exposure.ts";
 import { readPlan } from "../../lanes/outcome-skills/h2h/sessions/plan.ts";
+import { Ledger } from "../../quick/laneb/runner/ledger.ts";
 import type { H2hScore, H2hSession, Outcome as H2hOutcome } from "../../lanes/outcome-skills/h2h/types.ts";
 import type { Candidate, MlRow } from "../../lanes/outcome-skills/statemachines/source.ts";
 import { writeUnit } from "../../lanes/outcome-skills/statemachines/unit.ts";
@@ -342,8 +343,12 @@ describe("h2hRunner preflight checks (two-way)", () => {
     // Missing or port-0 endpoints
     expect(h2hRunner(baseNative(), { root: sImg.root, checkout: goodCheckout, env: {} }).preflight!()).toMatch(/requires valid non-zero HTTP\(S\) URLs/);
     expect(h2hRunner(baseNative(), { root: sImg.root, checkout: goodCheckout, env: { H2H_CONTROL: "http://127.0.0.1:0", H2H_PROXY: "http://127.0.0.1:9913" } }).preflight!()).toMatch(/requires valid non-zero HTTP\(S\) URLs/);
-    // Missing session-image.json / image.image_id
-    expect(h2hRunner(baseNative(sNoImg), { root: sNoImg.root, checkout: goodCheckout, env: nativeEnv }).preflight!()).toMatch(/has no session-image\.json/);
+    // Missing built session-image.json is rejected even when unit.json itself carries a raw image.image_id
+    const uJsonPath = join(sNoImg.unitsDir, sNoImg.tasks[0]!, "unit.json");
+    const uJson = JSON.parse(readFileSync(uJsonPath, "utf8")) as { image: Record<string, unknown> };
+    uJson.image.image_id = "sha256:" + hex(7777, 64);
+    writeFileSync(uJsonPath, JSON.stringify(uJson, null, 2) + "\n");
+    expect(h2hRunner(baseNative(sNoImg), { root: sNoImg.root, checkout: goodCheckout, env: nativeEnv }).preflight!()).toMatch(/has no built session-image\.json/);
   });
 
   test("rejects missing units_dir, missing units, bad dev_slice IDs, path escape, non-native grader mismatch, host ~/.claude, and held-out leakage", () => {
@@ -733,16 +738,25 @@ describe("h2hRunner execution, scoring, failure mapping, cache pins, and baselin
     ]);
     expect(l1Figures(join(okDir, "h2h-ledger.jsonl"))).toMatchObject({ spent_micros: 1_000_000, unknown_micros: 0 });
 
-    // 2. External proxy already wrote settles -> placeholders close at 0, no double-count
+    // 2. Real quick/laneb/runner/ledger.ts Ledger class can reserve VM block + every session under exact lease cap without colliding with pre-reserves
+    const ubiOkCfg = h2hLoop(s.unitsDir, s.tasks, s.digests, { session_allowance_usd: 2 }, { execution: "ubicloud", vm_usd_per_hour: 0.6, vm_reserve_hours: 2, run_argv: ["bun", "batch-driver.ts"], per_session_cap_usd: 2 });
     const proxyDir = scratch();
+    // Exact lease sizing matching ops.ts: 2 cells * $2 + $1.20 VM overhead = $5.20
+    const exactLease: SpendLease = { lease_id: "lease-exact", item: "h2h-bugfix-test", run_id: "h2h-bugfix-test", reserved_micros: 5_200_000, expires_at: "2099-01-01T00:00:00Z", route: { kind: "l1-ledger", ledger: join(proxyDir, "h2h-ledger.jsonl") } };
     const proxyExec: Exec = async (_argv, o) => {
-      writeFileSync(o.env.LEDGER!, readFileSync(o.env.LEDGER!, "utf8") + JSON.stringify({ kind: "settle", id: "proxy-req-1", usd_micros: 777_000 }) + "\n");
+      const realLedger = new Ledger(o.env.LEDGER!, o.env.ITEM!);
+      expect(realLedger.reserve("h2h-bugfix-test-vm-1", 1_200_000)).toMatchObject({ ok: true });
+      expect(realLedger.reserve("session-1", 2_000_000)).toMatchObject({ ok: true });
+      expect(realLedger.reserve("session-2", 2_000_000)).toMatchObject({ ok: true });
+      expect(realLedger.settle("session-1", 350_000)).toMatchObject({ ok: true });
+      expect(realLedger.settle("session-2", 427_000)).toMatchObject({ ok: true });
+      expect(realLedger.settle("h2h-bugfix-test-vm-1", 100_000)).toMatchObject({ ok: true });
       const rows = s.tasks.map((t) => ({ model: "claude-opus-5-5", arm: "candidate", task: t, trial: 1, session: fakeSession(t, "gstack", { cost_usd: 0.4 }), score: fakeScore(t, "gstack", "clean_fix") }));
       writeFileSync(join(proxyDir, "results.jsonl"), rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
       return 0;
     };
-    await h2hRunner(cfg, { root: s.root, exec: proxyExec }).run(makeReq(proxyDir));
-    expect(l1Figures(join(proxyDir, "h2h-ledger.jsonl"))).toMatchObject({ spent_micros: 777_000, unknown_micros: 0 });
+    await h2hRunner(ubiOkCfg, { root: s.root, exec: proxyExec, portTaken: () => false }).run({ ...makeReq(proxyDir), lease: exactLease });
+    expect(l1Figures(join(proxyDir, "h2h-ledger.jsonl"))).toMatchObject({ spent_micros: 877_000, unknown_micros: 0 });
 
     // 3. Partial crash (1 cell done, exit 1) -> finished cell settled, unfinished cell stays open as unknown_micros
     const crashDir = scratch();

@@ -710,50 +710,36 @@ function validEndpointUrl(raw: string | undefined): boolean {
   }
 }
 
-function readUnitSessionImage(dir: string, u: SmUnit): SessionImage | null {
+function readUnitSessionImage(dir: string): SessionImage | null {
   const file = join(dir, "session-image.json");
-  if (existsSync(file) && statSync(file).isFile()) {
-    try {
-      const img = JSON.parse(readFileSync(file, "utf8")) as Partial<SessionImage>;
-      if (
-        typeof img.tag === "string" && img.tag.length > 0 &&
-        typeof img.image_id === "string" && img.image_id.length > 0 &&
-        typeof img.commits === "number" && Number.isSafeInteger(img.commits) && img.commits >= 1 &&
-        typeof img.head === "string" && img.head.length > 0
-      ) {
-        return {
-          image_id: img.image_id,
-          tag: img.tag,
-          runtime_id: typeof img.runtime_id === "string" && img.runtime_id ? img.runtime_id : img.image_id,
-          volume: typeof img.volume === "string" ? img.volume : "",
-          commits: img.commits,
-          head: img.head,
-          home: img.home === "qa" ? "qa" : "none",
-          tree_patch_sha256: typeof img.tree_patch_sha256 === "string" ? img.tree_patch_sha256 : null,
-          qa_home: img.qa_home ?? null,
-          removed: Array.isArray(img.removed) ? img.removed : [],
-        };
-      }
-      return null;
-    } catch {
-      return null;
+  if (!existsSync(file) || !statSync(file).isFile()) return null;
+  try {
+    const img = JSON.parse(readFileSync(file, "utf8")) as Partial<SessionImage>;
+    if (
+      typeof img.tag === "string" && img.tag.length > 0 &&
+      typeof img.image_id === "string" && img.image_id.length > 0 &&
+      typeof img.runtime_id === "string" && img.runtime_id.length > 0 &&
+      typeof img.volume === "string" && img.volume.length > 0 &&
+      typeof img.commits === "number" && Number.isSafeInteger(img.commits) && img.commits >= 1 &&
+      typeof img.head === "string" && img.head.length > 0
+    ) {
+      return {
+        image_id: img.image_id,
+        tag: img.tag,
+        runtime_id: img.runtime_id,
+        volume: img.volume,
+        commits: img.commits,
+        head: img.head,
+        home: img.home === "qa" ? "qa" : "none",
+        tree_patch_sha256: typeof img.tree_patch_sha256 === "string" ? img.tree_patch_sha256 : null,
+        qa_home: img.qa_home ?? null,
+        removed: Array.isArray(img.removed) ? img.removed : [],
+      };
     }
+    return null;
+  } catch {
+    return null;
   }
-  if (typeof u.image.image_id === "string" && u.image.image_id.length > 0) {
-    return {
-      image_id: u.image.image_id,
-      tag: u.image.ref,
-      runtime_id: u.image.runtime_id ?? u.image.image_id,
-      volume: "",
-      commits: 1,
-      head: u.base_commit,
-      home: "none",
-      tree_patch_sha256: null,
-      qa_home: null,
-      removed: [],
-    };
-  }
-  return null;
 }
 
 const ACTIVE_HOME_MARKERS = /^\.(?:claude\/skills\/|claude\/settings\.json$|codex\/skills\/|codex\/hooks\.json$|agents\/skills\/)/;
@@ -843,17 +829,6 @@ function appendH2hLedgerSettle(ledger: string, item: string, id: string, session
     id,
     usd_micros: usdMicros,
     usage: { input_tokens: tok.input ?? 0, output_tokens: tok.output ?? 0, cache_read_input_tokens: tok.cache_read ?? 0, cache_creation_input_tokens: tok.cache_write ?? 0 },
-  }) + "\n");
-}
-
-function appendH2hLedgerZeroSettle(ledger: string, item: string, id: string): void {
-  appendFileSync(ledger, JSON.stringify({
-    ts: new Date().toISOString(),
-    item,
-    kind: "settle",
-    id,
-    usd_micros: 0,
-    usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
   }) + "\n");
 }
 
@@ -1042,8 +1017,8 @@ export function h2hRunner(
           return sliceLabel + " unit " + JSON.stringify(id) + " is invalid: " + (e as Error).message;
         }
         if (u.id !== id) return sliceLabel + " unit " + JSON.stringify(id) + " has mismatched unit.json id " + JSON.stringify(u.id);
-        if (checkSessionImage && !readUnitSessionImage(dir, u)) {
-          return sliceLabel + " unit " + JSON.stringify(id) + " has no session-image.json or unit.json image.image_id for native h2h session-run (prepare session images or configure runner.run_argv)";
+        if (checkSessionImage && !readUnitSessionImage(dir)) {
+          return sliceLabel + " unit " + JSON.stringify(id) + " has no built session-image.json for native h2h session-run (prepare session images or configure runner.run_argv)";
         }
         if (checkHeldoutLeak) {
           const imgDigest = u.image.ref.split("@sha256:")[1] ?? "";
@@ -1090,7 +1065,7 @@ export function h2hRunner(
         if (!dir) throw new Error("h2h runner refused unsafe task id " + JSON.stringify(task));
         if (set.manifestUnits && !set.manifestUnits.has(task)) throw new Error("h2h runner refused unit " + JSON.stringify(task) + " missing from " + set.manifestPath);
         const unit = readUnit(dir);
-        units.set(task, { dir, unit, entry: entryFor(set, task), issue: existsSync(join(dir, "issue.md")) ? readFileSync(join(dir, "issue.md"), "utf8") : "", sessionImage: readUnitSessionImage(dir, unit) });
+        units.set(task, { dir, unit, entry: entryFor(set, task), issue: existsSync(join(dir, "issue.md")) ? readFileSync(join(dir, "issue.md"), "utf8") : "", sessionImage: readUnitSessionImage(dir) });
       }
       mkdirSync(req.dir, { recursive: true });
       const ledger = ledgerOf(req.dir);
@@ -1189,21 +1164,6 @@ export function h2hRunner(
           const taken = busy();
           if (taken) throw new Error("E_LEDGER_PORT_BUSY h2h run was not started: " + taken);
         }
-        const reserved = reservedLedgerIds(ledger);
-        for (const cell of cells) {
-          const id = "cell:" + cell.cellId;
-          if (!reserved.has(id)) {
-            appendH2hLedgerReserve(ledger, c.ledger.item, id, capMicros);
-            reserved.add(id);
-          }
-        }
-        const log = join(req.dir, "h2h-run.log");
-        const code = await exec(r.run_argv, { cwd: o.root, env: { ...baseEnv, WORKBENCH_REQUEST: requestPath }, log, ...(req.deadline_ms !== undefined ? { deadline_ms: req.deadline_ms } : {}) });
-        if (r.execution === "ubicloud") {
-          const vms = openVmBlocks(ledger, c.loop_id + "-");
-          if (vms.length) throw new UnsettledRun("h2h run exited " + code + " with VM block(s) " + vms.join(", ") + " still open on " + ledger + "; see " + log, code === CAP_STOP_EXIT);
-        }
-
         const plannedByKey = new Map(cells.map((cell) => [cellKey(cell.model.id, cell.arm.role, cell.task, cell.trial), cell]));
         const batchFile = join(req.dir, "results.jsonl");
         type BatchRow = { model: string; arm: ArmRole; task: string; trial?: number; session: H2hSession; score?: H2hScore | null; transcript?: string | string[] | null; files?: string[] };
@@ -1266,26 +1226,38 @@ export function h2hRunner(
         const reconcileBatchLedger = (completed: { cell: (typeof cells)[number]; row: BatchRow }[]) => {
           const rows = readL1Rows(ledger);
           const hasExternalProxy = rows.some((row) => (row.kind === "reserve" || row.kind === "settle") && typeof row.id === "string" && !row.id.startsWith("cell:") && !isVmRowId(row.id, c.loop_id));
+          if (hasExternalProxy) return;
+          const reserved = reservedLedgerIds(ledger);
           const settled = settledLedgerIds(ledger);
-          if (hasExternalProxy) {
-            for (const cell of cells) {
-              const id = "cell:" + cell.cellId;
-              if (!settled.has(id)) {
-                appendH2hLedgerZeroSettle(ledger, c.ledger.item, id);
-                settled.add(id);
-              }
-            }
-            return;
-          }
-          for (const { cell, row } of completed) {
+          const byCellId = new Map(completed.map(({ cell, row }) => [cell.cellId, row]));
+          for (const cell of cells) {
             const id = "cell:" + cell.cellId;
-            if (settled.has(id) || !row.session) continue;
+            if (settled.has(id)) continue;
+            if (!reserved.has(id)) {
+              appendH2hLedgerReserve(ledger, c.ledger.item, id, capMicros);
+              reserved.add(id);
+            }
+            const row = byCellId.get(cell.cellId);
+            if (!row?.session) continue;
             try {
               appendH2hLedgerSettle(ledger, c.ledger.item, id, row.session);
               settled.add(id);
             } catch {}
           }
         };
+
+        const log = join(req.dir, "h2h-run.log");
+        let code: number;
+        try {
+          code = await exec(r.run_argv, { cwd: o.root, env: { ...baseEnv, WORKBENCH_REQUEST: requestPath }, log, ...(req.deadline_ms !== undefined ? { deadline_ms: req.deadline_ms } : {}) });
+        } catch (e) {
+          reconcileBatchLedger(readBatchRows(false));
+          throw e;
+        }
+        if (r.execution === "ubicloud") {
+          const vms = openVmBlocks(ledger, c.loop_id + "-");
+          if (vms.length) throw new UnsettledRun("h2h run exited " + code + " with VM block(s) " + vms.join(", ") + " still open on " + ledger + "; see " + log, code === CAP_STOP_EXIT);
+        }
 
         if (code === CAP_STOP_EXIT || code !== 0) {
           reconcileBatchLedger(readBatchRows(false));
@@ -1395,7 +1367,7 @@ export function h2hRunner(
         }
 
         if (!u.sessionImage) {
-          throw new Error("h2h unit " + JSON.stringify(cell.task) + " has no session-image.json or unit.json image.image_id for native h2h session-run");
+          throw new Error("h2h unit " + JSON.stringify(cell.task) + " has no built session-image.json for native h2h session-run");
         }
         if (existsSync(cell.runDir)) {
           throw new Error("h2h session output dir " + cell.runDir + " already exists before session-run");
