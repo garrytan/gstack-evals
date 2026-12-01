@@ -373,11 +373,12 @@ function unboundedInput(value: unknown, key = "", markers: readonly string[] = [
 
 /**
  * Throw PriceError for a request shape the proxy never sends on: input or a tool the provider fetches, runs or bills beyond
- * the request's bytes, several completions, a dearer tier, stored input, an OpenRouter field that reroutes the call, MCP
- * servers or an MCP toolset, or OpenAI's web search option. priceRequest runs it on every paid call, and the metering proxy on
- * every free POST route before the request leaves. The named MCP and web search checks run last, so a request refused before
- * they existed keeps its message. TypeSafe's System One takes questions, not chat fields, so it stops after the first two.
- * A reason masks markers in the client values it quotes, and nowhere else.
+ * the request's bytes, several completions, a dearer tier, stored input, an OpenRouter field that reroutes the call or
+ * requests upstream prompt storage (store other than false), MCP servers or an MCP toolset, or OpenAI's web search option.
+ * priceRequest runs it on every paid call, and the metering proxy on every free POST route before the request leaves. Newer
+ * checks (MCP, OpenAI's web search option, and OpenRouter's store) run after earlier ones, so a request refused before they
+ * existed keeps its message. TypeSafe's System One takes questions, not chat fields, so it stops after the first two. A
+ * reason masks markers in the client values it quotes, and nowhere else.
  */
 export function refuseRequestShape(provider: MeteredProvider, body: Record<string, unknown>, markers: readonly string[] = []): void {
   const unbounded = unboundedInput(body, "", markers);
@@ -400,6 +401,7 @@ export function refuseRequestShape(provider: MeteredProvider, body: Record<strin
   const toolset = tools.find(t => typeof t?.type === "string" && t.type.startsWith("mcp_toolset"));
   if (toolset) throw new PriceError(`the MCP toolset ${quoteClientValue(toolset.type, "type", markers)} has the provider run a remote MCP server's tools, outside the sandbox and the request's bytes`);
   if (provider === "openai" && body.web_search_options !== undefined) throw new PriceError("OpenAI's web_search_options field turns on a web search that runs and bills outside the model's tokens");
+  if (provider === "openrouter" && body.store !== undefined && body.store !== false) throw new PriceError("OpenRouter's store field enables upstream prompt retention outside custody and must be false or omitted");
 }
 
 /** True when a request pulls in stored context its body does not hold: a previous_response_id, a conversation, an item reference, or a stored item or reasoning id. */
