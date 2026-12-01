@@ -351,6 +351,7 @@ describe("practice 5: the judge check", () => {
       "Judge: google//gemini-4-neon scores anthropic/claude-opus-5-5",
       "Judge: openrouter/google//gemini-4-neon scores anthropic/claude-opus-5-5",
       "Judge: openrouter/google/ scores anthropic/claude-opus-5-5",
+      "Judge: google/gemini-4-neon/ scores anthropic/claude-opus-5-5",
     ]) {
       expect(has(run(badSlash, panel("gpt-6.2-astra, claude-opus-5-5, grok-4.7")), "not a price id")).toBe(true);
     }

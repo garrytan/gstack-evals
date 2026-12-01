@@ -2,7 +2,7 @@
 import { describe, expect, test } from "bun:test";
 import type { PanelReceipt, ReceiptItem } from "../../src/judge/packets.ts";
 import { seatVoters, voterWeights, WEIGHTING_SCHEME } from "../../src/judge/roster.ts";
-import { belowAnchorBar, CANT_TELL, CANT_TELL_CAP, classify, cohenKappa, cohenKappaCi95, exceedsCantTellCap, familyWeightedMajority, judgeCheckBlock, meetsKappaBar, scorePanel, validateReceiptWeighting, type Reply } from "../../src/judge/score.ts";
+import { belowAnchorBar, CANT_TELL, CANT_TELL_CAP, CANT_TELL_CAP_LEGACY, classify, cohenKappa, cohenKappaCi95, exceedsCantTellCap, familyWeightedMajority, judgeCheckBlock, meetsKappaBar, scorePanel, validateReceiptWeighting, type Reply } from "../../src/judge/score.ts";
 import type { ProviderStop } from "../../src/types.ts";
 
 const ASTRA_VOTERS = seatVoters("openai/gpt-6.2-astra");
@@ -739,7 +739,7 @@ describe("gates", () => {
     const judgeLabels = Object.fromEntries(items.filter((i) => !i.anchor).map((it, i) => [it.id, judgeOf(i)]));
     // 20/120 = 16.7% passes pre-2026-12-01 legacy 20% cap (and prints cap 20%); 25/120 = 20.8% fails it.
     const passLegacy = scorePanel(legacyRec, mkReplies(20), judgeLabels);
-    expect([passLegacy.verdict, passLegacy.cant_tell, passLegacy.cant_tell_cap, passLegacy.majority_items]).toEqual(["pass", 20, 0.2, 100]);
+    expect([passLegacy.verdict, passLegacy.cant_tell, passLegacy.cant_tell_cap, passLegacy.majority_items]).toEqual(["pass", 20, CANT_TELL_CAP_LEGACY, 100]);
     expect(judgeCheckBlock(passLegacy, legacyRec)).toContain("cap 20%");
     const failLegacy = scorePanel(legacyRec, mkReplies(25), judgeLabels);
     expect([failLegacy.verdict, failLegacy.cant_tell]).toEqual(["incomplete", 25]);
@@ -883,7 +883,10 @@ describe("gates", () => {
     expect(() => scorePanel({ ...rec, created_at: "" }, okReplies, { t0: "pass" })).toThrow("receipt created_at must be a valid ISO-8601 timestamp");
     expect(() => scorePanel({ ...rec, created_at: "2026-02-30T00:00:00Z" }, okReplies, { t0: "pass" })).toThrow("receipt created_at must be a valid ISO-8601 timestamp");
     expect(() => scorePanel({ ...rec, regime: "future" as unknown as "amended" }, okReplies, { t0: "pass" })).toThrow("unsupported receipt regime");
-    expect(() => scorePanel({ ...rec, regime: "legacy" }, okReplies, { t0: "pass" })).toThrow("contradicts receipt dates/exclusions");
+    expect(() => scorePanel({ ...rec, frozen: "2026-12-01", regime: "legacy" }, okReplies, { t0: "pass" })).toThrow("contradicts receipt dates/exclusions");
+    expect(() => scorePanel({ ...rec, excluded_families: ["anthropic"], regime: "legacy" }, okReplies, { t0: "pass" })).toThrow("contradicts receipt dates/exclusions");
+    // Null-frozen receipt created before 2026-12-01 with explicit regime: "amended" scores cleanly under amended rules.
+    expect(validateReceiptWeighting({ ...rec, frozen: null, created_at: "2026-11-30T12:00:00Z", regime: "amended" })).toEqual(rec.voter_weights);
     expect(() => scorePanel({ ...badLegacyRec, voters: ["google/gemini-4-neon", "google/gemini-4-carbon", "anthropic/claude-opus-5-5"], voter_weights: voterWeights(["google/gemini-4-neon", "google/gemini-4-carbon", "anthropic/claude-opus-5-5"]), regime: "amended" }, okReplies, { t0: "pass" })).toThrow(
       "contradicts receipt dates/exclusions",
     );

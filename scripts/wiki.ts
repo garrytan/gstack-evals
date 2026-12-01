@@ -487,7 +487,7 @@ function checkPrereg(lines: string[], date: string, p: (message: string) => void
       const judgeId = m[1];
       const judgeParts = judgeId.toLowerCase().split("/");
       const judgeLab = labOf(judgeId);
-      const hasEmptyInner = judgeParts.slice(0, -1).some((seg) => !seg);
+      const hasEmptyInner = judgeParts.some((seg) => !seg);
       const hasMissingModel = judgeParts[0] === "openrouter" ? judgeParts.length < 3 || !judgeParts[2] : judgeParts.length < 2 || !judgeParts[1];
       const labSegment = (judgeParts[0] === "openrouter" && judgeParts.length > 2 ? judgeParts[1] : judgeParts[0]) ?? "";
       if (
@@ -585,7 +585,7 @@ function checkPrereg(lines: string[], date: string, p: (message: string) => void
       if (date >= AMENDED_R138_FROM || field("Panel exclude").length > 0) {
         for (const err of checkAmended()) p(err);
       } else {
-        const judgeIds = judgeModels.map((m) => same((m.toLowerCase().split("/").pop() ?? "").replace(/[:@].*$/, "")));
+        const judgeIds = judgeModels.map((m) => same((m.toLowerCase().split("/").filter(Boolean).pop() ?? "").replace(/[:@].*$/, "")));
         const member = (j: string, m: string) => j === same(m) || (j.startsWith(same(m)) && /^(?:-(?:\d{3,8}|\d{2}-\d{2}|preview|latest|exp))+$/.test(j.slice(m.length)));
         for (const j of judgeIds)
           for (const m of PANEL.filter((m) => !member(j, m) && j.startsWith(same(m) + "-")))

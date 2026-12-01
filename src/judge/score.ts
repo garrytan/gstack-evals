@@ -33,15 +33,15 @@ export function receiptRegime(receipt: Pick<PanelReceipt, "regime" | "frozen" | 
   if (typeof receipt.created_at !== "string" || !isCalendarDay(receipt.created_at.slice(0, 10)) || !Number.isFinite(Date.parse(receipt.created_at)))
     throw new Error("receipt created_at must be a valid ISO-8601 timestamp, not " + JSON.stringify(receipt.created_at));
   const hasExcludes = Array.isArray(receipt.excluded_families) && receipt.excluded_families.length > 0;
-  const inferred: PanelRegime = hasExcludes || (receipt.frozen !== null ? receipt.frozen >= AMENDED_R138_FROM : receipt.created_at.slice(0, 10) >= AMENDED_R138_FROM) ? "amended" : "legacy";
+  const pinned: PanelRegime | null = hasExcludes ? "amended" : receipt.frozen !== null ? (receipt.frozen >= AMENDED_R138_FROM ? "amended" : "legacy") : null;
   if (receipt.regime !== undefined) {
     if (receipt.regime !== "legacy" && receipt.regime !== "amended")
       throw new Error("unsupported receipt regime " + JSON.stringify(receipt.regime) + "; expected \"legacy\" or \"amended\"");
-    if (receipt.regime !== inferred)
-      throw new Error("receipt regime " + JSON.stringify(receipt.regime) + " contradicts receipt dates/exclusions (expected " + JSON.stringify(inferred) + ")");
+    if (pinned !== null && receipt.regime !== pinned)
+      throw new Error("receipt regime " + JSON.stringify(receipt.regime) + " contradicts receipt dates/exclusions (expected " + JSON.stringify(pinned) + ")");
     return receipt.regime;
   }
-  return inferred;
+  return pinned ?? (receipt.created_at.slice(0, 10) >= AMENDED_R138_FROM ? "amended" : "legacy");
 }
 
 /** True when a receipt is governed by amended R138 (>=3 provider families, family-level judge exclusion, <=15% can't-tell cap). */
