@@ -81,8 +81,8 @@ export interface H2hRunnerConfig {
   install_argv?: string[];
   /** Execution backend: local Docker (default) or Ubicloud VM with metered VM hours. */
   execution?: "docker" | "ubicloud";
-  /** Optional batch runner command (reads WORKBENCH_REQUEST and LEDGER); omitted, runs h2h session-run + score per cell. */
-  run_argv?: string[];
+  /** Required batch runner command (reads WORKBENCH_REQUEST and meters live API/VM spend into LEDGER). */
+  run_argv: string[];
   /** Ubicloud VM metering (required when execution is ubicloud). */
   vm_usd_per_hour?: number;
   vm_reserve_hours?: number;
@@ -226,7 +226,7 @@ export function checkLoop(c: LoopConfig): { problems: LoopProblem[]; frozen: Fro
     if (hr.arm_homes !== undefined && (typeof hr.arm_homes !== "string" || !hr.arm_homes || hr.arm_homes.includes("FILL:") || hasDotDot(hr.arm_homes) || /(?:^|\/)\.claude(?:\/|$)/.test(hr.arm_homes))) bad("E_LOOP_CONFIG", "an h2h runner's arm_homes must be an isolated directory outside ~/.claude with no .. segment or FILL: placeholder");
     if (hr.gstack_repo !== undefined && (typeof hr.gstack_repo !== "string" || !hr.gstack_repo || hr.gstack_repo.includes("FILL:"))) bad("E_LOOP_CONFIG", "an h2h runner's gstack_repo must be a non-empty repo or local path with no FILL: placeholder");
     if (hr.install_argv !== undefined && !argvOk(hr.install_argv)) bad("E_LOOP_CONFIG", "an h2h runner's install_argv must be a non-empty command array with no FILL: placeholder");
-    if (hr.run_argv !== undefined && !argvOk(hr.run_argv)) bad("E_LOOP_CONFIG", "an h2h runner's run_argv must be a non-empty command array with no FILL: placeholder");
+    if (!argvOk(hr.run_argv)) bad("E_LOOP_CONFIG", "an h2h runner needs run_argv (a non-empty command array with no FILL: placeholder)");
     if (hr.execution !== undefined && hr.execution !== "docker" && hr.execution !== "ubicloud") bad("E_LOOP_CONFIG", 'an h2h runner\'s execution must be "docker" or "ubicloud", not ' + JSON.stringify(hr.execution));
     if (hr.execution === "ubicloud" && (!positive(hr.vm_usd_per_hour) || !positive(hr.vm_reserve_hours) || hr.vm_reserve_hours! * 3600 < 2)) bad("E_LOOP_CONFIG", "an h2h runner on ubicloud needs vm_usd_per_hour and vm_reserve_hours above 0 so VM hours are metered on the try's lease");
     if (hr.execution !== "ubicloud" && (hr.vm_usd_per_hour !== undefined || hr.vm_reserve_hours !== undefined) && (!positive(hr.vm_usd_per_hour) || !positive(hr.vm_reserve_hours) || hr.vm_reserve_hours! * 3600 < 2)) bad("E_LOOP_CONFIG", "an h2h runner's vm_usd_per_hour and vm_reserve_hours must both be positive when set");

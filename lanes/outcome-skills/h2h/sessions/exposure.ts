@@ -8,7 +8,7 @@
 // and gstack-oneline count as loaded and as procedure ran in every such session. The read audit lists every path a
 // session's tools read under another arm's install roots (ArmInstall.roots, relative to the session HOME).
 import { readFileSync } from "node:fs";
-import { expandsNatively, parseClaudeCode, skillUse, type SkillRef } from "../../../../src/grade/transcript.ts";
+import { expandsNatively, parseClaudeCode, parseCodex, skillUse, type SkillRef } from "../../../../src/grade/transcript.ts";
 import { h2hFail } from "../prereg.ts";
 import { ALL_ARMS, type ArmInstall, type Entry, type Exposure, type H2hArm } from "../types.ts";
 import { lead, readMarkers, type Markers, type PackMarkers } from "./markers.ts";
@@ -16,7 +16,7 @@ import { lead, readMarkers, type Markers, type PackMarkers } from "./markers.ts"
 type Rec = Record<string, any>;
 /** One transcript event in order: text an author wrote, a tool call, a tool result, or context Claude Code or a hook
  *  injected (a slash command's expansion, a hook's output, a system record). main is false inside a subagent. */
-export interface Ev { at: number; kind: "text" | "tool_use" | "tool_result" | "context"; role: string; main: boolean; text: string; name?: string; input?: Rec; id?: string; error?: boolean }
+export interface Ev { at: number; kind: "text" | "tool_use" | "tool_result" | "context"; role: string; main: boolean; text: string; name?: string; input?: Rec; id?: string; error?: boolean; meta?: boolean }
 
 export const SESSION_HOME = "/root";
 const TODO_TOOLS = new Set(["TodoWrite", "TaskCreate"]);
@@ -51,14 +51,15 @@ export function events(records: Rec[], start = 0): Ev[] {
     const main = sdk ? (r.parent_tool_use_id ?? null) === null : r.isSidechain !== true;
     const content = sdk ? r.content : r.message?.content;
     if ((role === "assistant" || role === "user") && content !== undefined) {
+      const meta = r.isMeta === true ? { meta: true } : {};
       if (typeof content === "string") {
-        push({ kind: role === "assistant" ? "text" : "context", role, main, text: content });
+        push({ kind: role === "assistant" ? "text" : "context", role, main, text: content, ...meta });
         continue;
       }
       for (const b of Array.isArray(content) ? content : []) {
         if (b?.type === "tool_use") push({ kind: "tool_use", role, main, text: JSON.stringify(b.input ?? {}), name: String(b.name), input: b.input ?? {}, id: b.id });
         else if (b?.type === "tool_result") push({ kind: "tool_result", role, main, text: str(b.content), id: b.tool_use_id, error: b.is_error === true || str(b.content).includes("<tool_use_error>") });
-        else if (b?.type === "text" && typeof b.text === "string") push({ kind: role === "assistant" ? "text" : "context", role, main, text: b.text });
+        else if (b?.type === "text" && typeof b.text === "string") push({ kind: role === "assistant" ? "text" : "context", role, main, text: b.text, ...meta });
         else if (b !== null && b !== undefined) push({ kind: "context", role, main, text: JSON.stringify(b) });
       }
       if (!sdk && r.toolUseResult !== undefined) push({ kind: "tool_result", role, main, text: JSON.stringify(r.toolUseResult) });
@@ -238,6 +239,7 @@ export interface StrictExposureOptions {
   files?: string[];
   skill?: SkillRef;
   prompt?: string;
+  host?: "claude" | "codex";
   rawRecords?: readonly unknown[];
 }
 
@@ -265,10 +267,12 @@ function extractHookPayload(raw: unknown): { event: string | null; text: string 
   return { event: null, text: trimmed };
 }
 
-function strictHookMarkers(evs: readonly Ev[]): string[] {
+function strictHookMarkers(evs: readonly Ev[], prompt: string): string[] {
   const out: string[] = [];
+  const promptTrim = prompt.trim();
   for (const e of evs) {
     if (e.kind !== "context") continue;
+    if (e.role === "user" && e.meta !== true && promptTrim && e.text.trim() === promptTrim) continue;
     const trimmed = e.text.trimStart();
     if (trimmed.startsWith("{")) {
       let rec: Rec | null = null;
@@ -402,13 +406,19 @@ export function strictExposure(arm: H2hArm, _entry: Entry, evs: Ev[], o: StrictE
     return packSkills.has(leaf);
   };
 
-  const strict: string[] = [...strictHookMarkers(evs)];
+  const prompt = o.prompt ?? firstUserPrompt(evs);
+  const promptTrim = prompt.trim();
+  const strict: string[] = [...strictHookMarkers(evs, prompt)];
   const home = o.skill?.home ?? SESSION_HOME;
   const skillRoots = [...new Set([...(o.skill?.roots ?? []), home + "/.claude/skills", home + "/.codex/skills", home + "/.agents/skills"])];
+  const okSkillCallIds = new Set<string>();
 
   for (const u of r.uses) {
     if (!u.ok) continue;
-    if (u.name === "Skill" && typeof u.input?.skill === "string" && skillAllowed(u.input.skill)) strict.push("skill:" + u.input.skill.trim());
+    if (u.name === "Skill" && typeof u.input?.skill === "string" && skillAllowed(u.input.skill)) {
+      strict.push("skill:" + u.input.skill.trim());
+      if (u.id) okSkillCallIds.add(u.id);
+    }
     if (u.name === "Read") {
       const raw = String(u.input?.file_path ?? u.input?.path ?? "");
       const norm = raw.replace(/^(~|\$HOME|\$\{HOME\})(?=\/)/, home);
@@ -416,8 +426,13 @@ export function strictExposure(arm: H2hArm, _entry: Entry, evs: Ev[], o: StrictE
     }
   }
 
+  // Only harness-provenance records (non-user context, isMeta skill expansions, or successful Skill tool_results)
+  // can supply Base directory, <skill>, or inline-start markers, never ordinary user task text.
   for (const e of evs) {
-    if (e.kind !== "context") continue;
+    const isHarnessContext = e.kind === "context" && (e.role !== "user" || e.meta === true);
+    const isSkillResult = e.kind === "tool_result" && !e.error && Boolean(e.id && okSkillCallIds.has(e.id));
+    if (!isHarnessContext && !isSkillResult) continue;
+    if (promptTrim && e.text.trim() === promptTrim) continue;
     for (const b of e.text.matchAll(/Base directory for this skill:\s*(\S+)/g)) {
       const path = b[1]!.replace(/\/+$/, "");
       if (skillDirAllowed(path)) strict.push("base:" + path);
@@ -430,8 +445,24 @@ export function strictExposure(arm: H2hArm, _entry: Entry, evs: Ev[], o: StrictE
     if (INLINE_START_LINES.every((re) => re.test(e.text))) strict.push("inline-start:skill");
   }
 
-  const parsed = parseClaudeCode(normalizeForParseClaudeCode(o.rawRecords, evs));
-  const prompt = o.prompt ?? firstUserPrompt(evs);
+  const codexRecords = o.rawRecords ?? evs
+    .filter((e) => e.kind === "context" && e.text.trimStart().startsWith("{"))
+    .flatMap((e) => {
+      try {
+        const v = JSON.parse(e.text);
+        return v && typeof v === "object" && !Array.isArray(v) ? [v] : [];
+      } catch {
+        return [];
+      }
+    });
+  const isCodex = o.host === "codex" || codexRecords.some((raw) => {
+    if (!raw || typeof raw !== "object") return false;
+    const t = (raw as Rec).type;
+    return t === "item.completed" || t === "item.started" || t === "thread.started" || t === "turn.started";
+  });
+  const parsed = isCodex
+    ? parseCodex(codexRecords)
+    : parseClaudeCode(normalizeForParseClaudeCode(o.rawRecords, evs));
   const expandable = parsed.expandable ?? [];
   const shellUse = skillUse(parsed.calls, { name: o.skill?.name ?? "__skill__", roots: skillRoots, home }, parsed.outputs);
   for (const f of shellUse.files) {
@@ -443,13 +474,13 @@ export function strictExposure(arm: H2hArm, _entry: Entry, evs: Ev[], o: StrictE
     }
   }
   if (o.skill) {
-    const use = skillUse(parsed.calls, o.skill, parsed.outputs, prompt ? { prompt, commands: expandable } : undefined);
+    const use = skillUse(parsed.calls, o.skill, parsed.outputs, !isCodex && prompt ? { prompt, commands: expandable } : undefined);
     if (use.opened) {
-      if (prompt && expandsNatively(prompt, expandable, o.skill)) strict.push("native-command:" + /^\/\S+/.exec(prompt)![0]);
+      if (!isCodex && prompt && expandsNatively(prompt, expandable, o.skill)) strict.push("native-command:" + /^\/\S+/.exec(prompt)![0]);
       else strict.push("skill-use:" + o.skill.name);
     }
   }
-  const leading = /^\/(\S+)/.exec(prompt)?.[1];
+  const leading = !isCodex ? /^\/(\S+)/.exec(prompt)?.[1] : undefined;
   if (leading && skillAllowed(leading) && expandable.includes(leading)) {
     const native = skillUse([], { name: leading, roots: [] }, new Map(), { prompt, commands: expandable });
     if (native.opened) strict.push("native-command:/" + leading);

@@ -145,7 +145,6 @@ export function loopTarget(dir: string, root: string, scratch: string): SmokeTar
       } else {
         const shortSha = c.skill.base_sha.slice(0, 12);
         if (s.arm === "none" && (s.spec.includes(c.skill.base_sha) || s.spec.includes(shortSha))) return "the none arm's command names the skill's sha";
-        if (s.arm !== "none" && !c.runner.run_argv && !s.spec.includes(s.arm + "-" + shortSha)) return "arm " + s.arm + "'s command does not isolate its home with " + s.arm + "-" + shortSha;
       }
       return s.arm === "none" ? null : detector(s.unit, s.arm);
     },
