@@ -294,7 +294,7 @@ describe("ci.yml and .gstack/pregate.json agree on CI carry", () => {
     const GATE = "steps.scope.outputs.docs_only != 'true'";
     const jobsGated: [string, Step[], number[]][] = [
       ["checks", steps, [runs.findIndex((r) => r.startsWith("bun run typecheck\n")), download, merge, timingsUpload, record, upload]],
-      ["tests", shardSteps, [shardRuns.findIndex((r) => r.startsWith("bun test ")), shardRuns.indexOf("bun scripts/ci-tree.ts verify-checkout"), shardSteps.findIndex((s) => s.uses?.startsWith("actions/upload-artifact@"))]],
+      ["tests", shardSteps, [shardRuns.findIndex((r) => r.startsWith("bun scripts/ci-tree.ts test --core --tracked ")), shardRuns.indexOf("bun scripts/ci-tree.ts verify-checkout"), shardSteps.findIndex((s) => s.uses?.startsWith("actions/upload-artifact@"))]],
     ];
     for (const [job, list, gated] of jobsGated) {
       const scope = list.findIndex((s) => s.id === "scope");
@@ -319,11 +319,11 @@ describe("ci.yml and .gstack/pregate.json agree on CI carry", () => {
   });
 
   test("each shard runs its slice of bun test, balanced by the committed timings, and the checks job joins every shard's JUnit report before the record reads it", () => {
-    const tests = shardRuns.findIndex((r) => r.startsWith("bun test "));
+    const tests = shardRuns.findIndex((r) => r.startsWith("bun scripts/ci-tree.ts test --core --tracked "));
     expect(shards).toEqual(Array.from({ length: shards.length }, (_, i) => i + 1));
     expect(shards.length).toBeGreaterThan(1);
     expect(shardJob.name).toBe("tests (${{ matrix.shard }}/" + shards.length + ")");
-    expect(shardRuns[tests]).toBe("bun test --shard=${{ matrix.shard }}/" + shards.length + ' --timings=.github/test-timings.json --reporter=junit --reporter-outfile="$RUNNER_TEMP/junit.xml" $(bun scripts/ci-tree.ts list --core)');
+    expect(shardRuns[tests]).toBe("bun scripts/ci-tree.ts test --core --tracked --shard=${{ matrix.shard }}/" + shards.length + ' --timings=.github/test-timings.json --reporter=junit --reporter-outfile="$RUNNER_TEMP/junit.xml"');
     const shardUpload = shardSteps.findIndex((s) => s.uses?.startsWith("actions/upload-artifact@"));
     expect(shardSteps[shardUpload]!.with).toMatchObject({ name: "junit-${{ matrix.shard }}", path: "${{ runner.temp }}/junit.xml", "if-no-files-found": "error" });
     const verify = shardRuns.indexOf("bun scripts/ci-tree.ts verify-checkout");
@@ -364,13 +364,16 @@ describe("ci.yml and .gstack/pregate.json agree on CI carry", () => {
     const paths = new Set(frozenWf.on.pull_request.paths);
     for (const lane of readFrozenLanes(root)) expect([lane, paths.has("lanes/" + lane + "/**")]).toEqual([lane, true]);
     for (const prefix of frozenTestPrefixes(root)) expect([prefix, paths.has(prefix + "**")]).toEqual([prefix, true]);
+    for (const srcFile of ["src/trial/review/er-run.ts", "src/trial/review/product-value.ts", "src/trial/review/rm-run.ts"]) {
+      expect([srcFile, paths.has(srcFile)]).toEqual([srcFile, true]);
+    }
     expect(paths.has("scripts/frozen-lanes.txt")).toBe(true);
     expect(paths.has("scripts/ci-tree.ts")).toBe(true);
     expect(paths.has(".github/workflows/ci-frozen.yml")).toBe(true);
 
-    const frozenTestStep = frozenWf.jobs.tests!.steps.find((s) => (s.run ?? "").trim().startsWith("bun test "))!;
+    const frozenTestStep = frozenWf.jobs.tests!.steps.find((s) => (s.run ?? "").trim().startsWith("bun scripts/ci-tree.ts test --frozen --tracked "))!;
     const frozenShards = frozenWf.jobs.tests!.strategy!.matrix!.shard!;
-    expect(frozenTestStep.run!.trim()).toBe("bun test --shard=${{ matrix.shard }}/" + frozenShards.length + ' --timings=.github/test-timings.json --reporter=junit --reporter-outfile="$RUNNER_TEMP/junit.xml" $(bun scripts/ci-tree.ts list --frozen)');
+    expect(frozenTestStep.run!.trim()).toBe("bun scripts/ci-tree.ts test --frozen --tracked --shard=${{ matrix.shard }}/" + frozenShards.length + ' --timings=.github/test-timings.json --reporter=junit --reporter-outfile="$RUNNER_TEMP/junit.xml"');
     const frozenMerge = frozenWf.jobs["frozen-checks"]!.steps.find((s) => (s.run ?? "").trim().startsWith("bun scripts/ci-tree.ts merge "))!;
     expect(frozenMerge.run!.trim()).toContain("--shards " + frozenShards.length + " --scope frozen");
 
@@ -383,14 +386,16 @@ describe("ci.yml and .gstack/pregate.json agree on CI carry", () => {
     const body = 'import { test } from "bun:test";\ntest("t", () => {});\n';
     const dir = tempRepo({
       "scripts/frozen-lanes.txt": "ask-replay\n",
+      "tests/café.test.ts": body,
       "tests/core.test.ts": body,
       "tests/ask-replay/frozen.test.ts": body,
       "quick/laneb/l1.test.ts": body,
     });
     const runCiTree = (args: string[]) => spawnSync(process.execPath, ["--no-env-file", "--config=/dev/null", SCRIPT, ...args], { cwd: dir, encoding: "utf8" });
-    expect(lines(runCiTree(["list", "--core"]).stdout)).toEqual(["tests/core.test.ts"]);
+    expect(lines(runCiTree(["list", "--core"]).stdout)).toEqual(["tests/café.test.ts", "tests/core.test.ts"]);
     expect(lines(runCiTree(["list", "--frozen"]).stdout)).toEqual(["quick/laneb/l1.test.ts", "tests/ask-replay/frozen.test.ts"]);
-    expect(lines(runCiTree(["list", "--all"]).stdout)).toEqual(["quick/laneb/l1.test.ts", "tests/ask-replay/frozen.test.ts", "tests/core.test.ts"]);
+    expect(lines(runCiTree(["list", "--all"]).stdout)).toEqual(["quick/laneb/l1.test.ts", "tests/ask-replay/frozen.test.ts", "tests/café.test.ts", "tests/core.test.ts"]);
+    expect(runCiTree(["test", "--core", "--tracked"]).status).toBe(0);
 
     const frozenFiles = lines(runCiTree(["list", "--frozen"]).stdout);
     for (const i of [1, 2]) {

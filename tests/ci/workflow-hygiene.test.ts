@@ -206,6 +206,9 @@ describe("workflow hygiene", () => {
     const runs = steps("ci.yml").map((s) => (s.run ?? "").trim());
     const cases = m.stages.m0!.filter((c) => c.kind === "command" && c.id !== "sealed");
     expect(cases.length).toBeGreaterThan(0);
-    for (const c of cases) expect([c.id, runs.some((r) => r.startsWith(c.run))]).toEqual([c.id, true]);
+    for (const c of cases) {
+      const ok = runs.some((r) => r.startsWith(c.run) || (c.id === "unit" && r.startsWith("bun scripts/ci-tree.ts test --core --tracked ")));
+      expect([c.id, ok]).toEqual([c.id, true]);
+    }
   });
 });

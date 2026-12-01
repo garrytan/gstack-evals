@@ -342,8 +342,9 @@ interface WarmCacheState {
   provider: MeteredProvider;
   model: string;
   ttlMode: "5m" | "1h";
-  settledAt: number;
+  sentAt: number;
   cachedTokens: number;
+  prefixHashes: string[];
 }
 
 interface Slot {
@@ -386,17 +387,74 @@ interface CallContext {
   bytes?: number;
   /** When the current attempt was sent, for its outcome line's latency_ms. */
   sentAt?: number;
+  /** Injected-clock send timestamp for warm-cache TTL tracking. */
+  warmSentAt?: number;
+  /** Cacheable prefix hashes for this request, used to validate prefix continuity before granting warm-slot reservation. */
+  prefixHashes?: { all: string[]; cached: string[] };
   /** The input tokens a free count reserved for this call, and the counted route (provider and route) a short count stops. */
   counted?: { route: string; counter: "anthropic" | "openai"; tokens: number };
   /** The priced request's cacheWrite mode ("none" | "5m" | "1h"), used to classify warm-cache TTL on settlement. */
   cacheWrite?: RequestPrice["cacheWrite"];
-  /** Set on the current attempt when warm-slot cache-aware reservation discounted maxMicros below worst case. */
-  warmReserve?: { warmCachedTokens: number; worstMicros: number };
+  /** Set on the current attempt when warm-slot cache-aware reservation discounted the slot allowance check below cold worst case. */
+  warmReserve?: { warmCachedTokens: number; worstMicros: number; warmMicros: number };
   /** Set when the proxy removed a web_search tool from this request: the id its tool_removed line and the call's later lines carry. */
   requestId?: string;
 }
 
 const hash = (secret: string) => createHash("sha256").update(secret).digest();
+const hashHex = (text: string) => createHash("sha256").update(text).digest("hex");
+
+function stripCacheControl(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stripCacheControl);
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const k of Object.keys(value as Record<string, unknown>).sort()) {
+      if (k === "cache_control") continue;
+      out[k] = stripCacheControl((value as Record<string, unknown>)[k]);
+    }
+    return out;
+  }
+  return value;
+}
+
+function hasCacheControl(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some(hasCacheControl);
+  if (value && typeof value === "object") {
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (k === "cache_control" && v !== undefined && v !== null) return true;
+      if (hasCacheControl(v)) return true;
+    }
+  }
+  return false;
+}
+
+function cachePrefixHashes(provider: MeteredProvider, route: string, body: Record<string, unknown>): { all: string[]; cached: string[] } {
+  const seg = (label: string, v: unknown) => hashHex(label + ":" + JSON.stringify(stripCacheControl(v ?? null)));
+  if (provider === "anthropic" || route === "/v1/messages") {
+    const msgs = Array.isArray(body.messages) ? body.messages : [];
+    const items: Array<{ hash: string; bp: boolean }> = [
+      { hash: seg("tools", body.tools), bp: hasCacheControl(body.tools) },
+      { hash: seg("system", body.system), bp: hasCacheControl(body.system) },
+      ...msgs.map((m, i) => ({ hash: seg("m" + i, m), bp: hasCacheControl(m) })),
+    ];
+    let lastBp = -1;
+    for (let i = 0; i < items.length; i++) if (items[i]!.bp) lastBp = i;
+    if (lastBp < 0 && body.cache_control !== undefined && body.cache_control !== null) lastBp = items.length - 1;
+    const all = items.map((x) => x.hash);
+    return { all, cached: lastBp >= 0 ? all.slice(0, lastBp + 1) : [] };
+  }
+  const items: string[] = [seg("tools", body.tools), seg("instructions", body.instructions)];
+  if (Array.isArray(body.messages)) for (let i = 0; i < body.messages.length; i++) items.push(seg("m" + i, body.messages[i]));
+  else if (Array.isArray(body.input)) for (let i = 0; i < body.input.length; i++) items.push(seg("in" + i, body.input[i]));
+  else if (typeof body.input === "string") items.push(seg("in", body.input));
+  return { all: items, cached: items };
+}
+
+function prefixMatches(cached: readonly string[], currentAll: readonly string[]): boolean {
+  if (!cached.length || currentAll.length < cached.length) return false;
+  for (let i = 0; i < cached.length; i++) if (currentAll[i] !== cached[i]) return false;
+  return true;
+}
 /** A marker hit's slot cell and each marker's index and sha256 prefix, never its text. */
 const hitFields = (slot: Slot, leaks: string[]) => {
   const { run_id, arm, task, model, trial, attempt } = slot.cell;
@@ -983,17 +1041,22 @@ export class MeteringProxy {
         for (const f of fields) {
           if (typeof body[f] === "number" && (body[f] as number) > cap) body[f] = cap;
         }
-        if ((provider === "anthropic" || route === "/v1/messages") && body.thinking && typeof body.thinking === "object" && !Array.isArray(body.thinking)) {
-          const thinking = body.thinking as Record<string, unknown>;
-          if (typeof thinking.budget_tokens === "number" && thinking.budget_tokens >= cap && cap > 1) {
-            thinking.budget_tokens = cap > 2048 ? Math.max(1024, cap - 1024) : cap - 1;
-          }
-        }
       } else {
         return this.refuse(ctx, "E_ALLOWANCE", 400, `the request asks for ${maskMarkers(String(Math.max(...stated)), ctx.marked)} output tokens, above this cell's cap of ${cap}`);
       }
     }
     if (!stated.length && fields.length) body[fields[0]!] = cap;
+    if (o.clampMaxOutputTokens && (provider === "anthropic" || route === "/v1/messages") && body.thinking && typeof body.thinking === "object" && !Array.isArray(body.thinking)) {
+      const thinking = body.thinking as Record<string, unknown>;
+      const effectiveMax = typeof body.max_tokens === "number" ? body.max_tokens : cap;
+      const thinkingEnabled = thinking.type === "enabled" || typeof thinking.budget_tokens === "number";
+      if (thinkingEnabled && effectiveMax < 1025) {
+        return this.refuse(ctx, "E_ALLOWANCE", 400, `clamped max_tokens of ${effectiveMax} cannot satisfy Anthropic extended thinking (requires budget_tokens >= 1024 and budget_tokens < max_tokens)`);
+      }
+      if (typeof thinking.budget_tokens === "number" && thinking.budget_tokens >= effectiveMax) {
+        thinking.budget_tokens = effectiveMax > 2048 ? Math.max(1024, effectiveMax - 1024) : 1024;
+      }
+    }
     if (provider === "openrouter" && route === "/v1/chat/completions") body.max_tokens ??= body.max_completion_tokens;
     if (provider === "openrouter" && route === "/v1/chat/completions" && body.usage === undefined) body.usage = { include: true };
     const effectiveStated = fields.map(f => body[f]).filter((v): v is number => typeof v === "number");
@@ -1015,6 +1078,7 @@ export class MeteringProxy {
     const sleep = o.sleep ?? Bun.sleep;
     const now = o.now ?? Date.now;
     const started = Date.now();
+    ctx.prefixHashes = o.cacheAwareReserve ? cachePrefixHashes(provider, route, body) : undefined;
 
     const waitForPause = async (): Promise<Response | null> => {
       for (let sleptUntil = 0; this.pausedUntil[provider] > Math.max(Date.now(), sleptUntil); ) {
@@ -1029,9 +1093,10 @@ export class MeteringProxy {
 
     for (let attempt = 1; ; attempt++) {
       ctx.sentAt = undefined;
+      ctx.warmSentAt = undefined;
       const paused = await waitForPause();
       if (paused) return paused;
-      const recomputeMax = () => {
+      const recomputeMax = (): { slotReserve: number; ledgerMax: number } => {
         const short = ctx.counted && this.shortCounts.get(ctx.counted.route);
         if (ctx.counted && short) {
           counted = { tokens: price.inputTokens, line: byteFallback(ctx.counted.counter, price.inputTokens, shortRoute(short)) };
@@ -1041,22 +1106,33 @@ export class MeteringProxy {
         const worst = reservationMicros(effectivePrice);
         ctx.warmReserve = undefined;
         const canUseWarmCache = !(provider === "anthropic" && effectivePrice.cacheWrite === "none");
-        if (o.cacheAwareReserve && canUseWarmCache && !slot.cacheEvicted && slot.warmCache && slot.warmCache.provider === provider && slot.warmCache.model === ctx.model && slot.warmCache.cachedTokens > 0) {
+        if (
+          o.cacheAwareReserve
+          && canUseWarmCache
+          && !slot.cacheEvicted
+          && slot.inflightCalls === 0
+          && slot.warmCache
+          && slot.warmCache.provider === provider
+          && slot.warmCache.model === ctx.model
+          && slot.warmCache.cachedTokens > 0
+          && ctx.prefixHashes
+          && prefixMatches(slot.warmCache.prefixHashes, ctx.prefixHashes.all)
+        ) {
           const ttlMs = slot.warmCache.ttlMode === "1h" && effectivePrice.cacheWrite === "1h" ? WARM_CACHE_TTL_1H_MS : WARM_CACHE_TTL_5M_MS;
-          const ageMs = now() - slot.warmCache.settledAt;
+          const ageMs = now() - slot.warmCache.sentAt;
           if (ageMs >= 0 && ageMs < ttlMs) {
             const warm = warmReservationMicros(effectivePrice, slot.warmCache.cachedTokens, o.cacheReserveMargin ?? DEFAULT_CACHE_RESERVE_MARGIN);
             if (warm < worst) {
-              ctx.warmReserve = { warmCachedTokens: slot.warmCache.cachedTokens, worstMicros: worst };
-              return warm;
+              ctx.warmReserve = { warmCachedTokens: slot.warmCache.cachedTokens, worstMicros: worst, warmMicros: warm };
+              return { slotReserve: warm, ledgerMax: worst };
             }
           }
         }
-        return worst;
+        return { slotReserve: worst, ledgerMax: worst };
       };
       const waitMs = o.reservationWaitMs ?? 0;
       const waitDeadline = waitMs > 0 ? Date.now() + waitMs : 0;
-      let maxMicros = recomputeMax();
+      let { slotReserve, ledgerMax: maxMicros } = recomputeMax();
       let timedOutWaiting = false;
       const closedSlot = (): Response | null => {
         if (this.stopped) return problem("E_SLOT_DENIED", 403, `slot ${slot.id} is not open`);
@@ -1064,9 +1140,9 @@ export class MeteringProxy {
         this.refusalLine(ctx, "E_SLOT_DENIED", `slot ${slot.id} is not open`);
         return problem("E_SLOT_DENIED", 403, `slot ${slot.id} is not open`);
       };
-      while (waitMs > 0 && slot.committedMicros + maxMicros > slot.allowanceMicros) {
+      while (waitMs > 0 && slot.committedMicros + slotReserve > slot.allowanceMicros) {
         const settledMicros = slot.committedMicros - slot.inflightMicros;
-        if (this.leaseCapped || slot.inflightCalls <= 0 || settledMicros + maxMicros > slot.allowanceMicros) break;
+        if (this.leaseCapped || slot.inflightCalls <= 0 || settledMicros + slotReserve > slot.allowanceMicros) break;
         if (req.signal.aborted) return problem("UPSTREAM", 499, "the client aborted while waiting for an in-flight reservation on this slot to settle");
         const deniedBefore = closedSlot();
         if (deniedBefore) return deniedBefore;
@@ -1086,25 +1162,25 @@ export class MeteringProxy {
           const deniedAfterPause = closedSlot();
           if (deniedAfterPause) return deniedAfterPause;
         }
-        maxMicros = recomputeMax();
+        ({ slotReserve, ledgerMax: maxMicros } = recomputeMax());
       }
-      if (slot.committedMicros + maxMicros > slot.allowanceMicros) {
-        if (o.reservationBoundRetry && slot.committedMicros - slot.inflightMicros + maxMicros <= slot.allowanceMicros) {
+      if (slot.committedMicros + slotReserve > slot.allowanceMicros) {
+        if (o.reservationBoundRetry && slot.committedMicros - slot.inflightMicros + slotReserve <= slot.allowanceMicros) {
           meter.reservation_bound = (meter.reservation_bound ?? 0) + 1;
-          return this.refuse(ctx, "E_H2H_RESERVATION_BOUND", 429, `only calls still in flight fill the slot's allowance of ${usd(slot.allowanceMicros)}: this call's worst case of ${usd(maxMicros)} fits beside the ${usd(slot.committedMicros - slot.inflightMicros)} settled, not beside the ${usd(slot.inflightMicros)} still reserved by ${slot.inflightCalls} call(s) in flight; retry once one settles`, { reservation_bound: true, inflight_micros: slot.inflightMicros, inflight_calls: slot.inflightCalls, max_micros: maxMicros }, { "retry-after": String(RESERVATION_RETRY_AFTER_S), "x-should-retry": "true" });
+          return this.refuse(ctx, "E_H2H_RESERVATION_BOUND", 429, `only calls still in flight fill the slot's allowance of ${usd(slot.allowanceMicros)}: this call's worst case of ${usd(slotReserve)} fits beside the ${usd(slot.committedMicros - slot.inflightMicros)} settled, not beside the ${usd(slot.inflightMicros)} still reserved by ${slot.inflightCalls} call(s) in flight; retry once one settles`, { reservation_bound: true, inflight_micros: slot.inflightMicros, inflight_calls: slot.inflightCalls, max_micros: slotReserve }, { "retry-after": String(RESERVATION_RETRY_AFTER_S), "x-should-retry": "true" });
         }
-        if (timedOutWaiting && !this.leaseCapped && slot.inflightCalls > 0 && slot.committedMicros - slot.inflightMicros + maxMicros <= slot.allowanceMicros) {
-          return this.refuse(ctx, "UPSTREAM", 504, `waited ${waitMs} ms for ${slot.inflightCalls} in-flight call(s) holding ${usd(slot.inflightMicros)} on this slot to settle, so this call could not reserve ${usd(maxMicros)} inside the slot's allowance of ${usd(slot.allowanceMicros)}`, { reservation_wait_timeout: true, inflight_micros: slot.inflightMicros, inflight_calls: slot.inflightCalls, max_micros: maxMicros });
+        if (timedOutWaiting && !this.leaseCapped && slot.inflightCalls > 0 && slot.committedMicros - slot.inflightMicros + slotReserve <= slot.allowanceMicros) {
+          return this.refuse(ctx, "UPSTREAM", 504, `waited ${waitMs} ms for ${slot.inflightCalls} in-flight call(s) holding ${usd(slot.inflightMicros)} on this slot to settle, so this call could not reserve ${usd(slotReserve)} inside the slot's allowance of ${usd(slot.allowanceMicros)}`, { reservation_wait_timeout: true, inflight_micros: slot.inflightMicros, inflight_calls: slot.inflightCalls, max_micros: slotReserve });
         }
         const stop = o.allowanceCode === "DR_ALLOWANCE_STOP";
         meter.allowance_stops++;
-        return this.refuse(ctx, stop ? "DR_ALLOWANCE_STOP" : "E_ALLOWANCE", stop ? 403 : 402, `the slot's allowance of ${usd(slot.allowanceMicros)} cannot hold this call's worst case of ${usd(maxMicros)} (${usd(slot.committedMicros)} already committed)`);
+        return this.refuse(ctx, stop ? "DR_ALLOWANCE_STOP" : "E_ALLOWANCE", stop ? 403 : 402, `the slot's allowance of ${usd(slot.allowanceMicros)} cannot hold this call's worst case of ${usd(slotReserve)} (${usd(slot.committedMicros)} already committed)`);
       }
       const idempotencyKey = `${slot.cell.meter_id}:${call}:${attempt}`;
       const reservation = { idempotency_key: idempotencyKey, lease_id: o.leaseId, cell: slot.cell, max_micros: maxMicros };
-      this.journal({ kind: "reserve", ...reservation, provider, route, model: ctx.model, try: attempt, source: ctx.source, ...(counted ? { input_count: counted.line } : {}), ...(ctx.requestId ? { request_id: ctx.requestId } : {}) });
-      slot.committedMicros += maxMicros;
-      slot.inflightMicros += maxMicros;
+      this.journal({ kind: "reserve", ...reservation, ...(ctx.warmReserve ? { warm_reserve_micros: slotReserve } : {}), provider, route, model: ctx.model, try: attempt, source: ctx.source, ...(counted ? { input_count: counted.line } : {}), ...(ctx.requestId ? { request_id: ctx.requestId } : {}) });
+      slot.committedMicros += slotReserve;
+      slot.inflightMicros += slotReserve;
       slot.inflightCalls++;
       meter.peak_inflight_micros = Math.max(meter.peak_inflight_micros, slot.inflightMicros);
       meter.peak_inflight_calls = Math.max(meter.peak_inflight_calls, slot.inflightCalls);
@@ -1112,15 +1188,15 @@ export class MeteringProxy {
       try {
         held = await o.ledger.reserve(reservation);
       } catch (e) {
-        slot.committedMicros -= maxMicros;
-        slot.inflightMicros -= maxMicros;
+        slot.committedMicros -= slotReserve;
+        slot.inflightMicros -= slotReserve;
         slot.inflightCalls--;
         this.wakeSlot(slot);
         return this.refuse(ctx, "E_LEDGER_UNAVAILABLE", 503, `the ledger did not answer reservation ${idempotencyKey}, so nothing was sent; if the ledger recorded it, reconcileJournal releases it at $0: ${scrubbedCause(e, ctx.secrets)}`);
       }
       if (!held.ok) {
-        slot.committedMicros -= maxMicros;
-        slot.inflightMicros -= maxMicros;
+        slot.committedMicros -= slotReserve;
+        slot.inflightMicros -= slotReserve;
         slot.inflightCalls--;
         if (held.code === "CAP_STOP") {
           this.leaseCapped = true;
@@ -1132,7 +1208,7 @@ export class MeteringProxy {
       }
       const rid = held.reservation.reservation_id;
       try {
-        this.journal({ kind: "request", reservation_id: rid, idempotency_key: idempotencyKey, lease_id: o.leaseId, cell: slot.cell, provider, route, model: ctx.model, try: attempt, max_micros: maxMicros, source: ctx.source, ...(sentFields ? { fields: sentFields } : {}), ...(ctx.requestId ? { request_id: ctx.requestId } : {}) });
+        this.journal({ kind: "request", reservation_id: rid, idempotency_key: idempotencyKey, lease_id: o.leaseId, cell: slot.cell, provider, route, model: ctx.model, try: attempt, max_micros: maxMicros, ...(ctx.warmReserve ? { warm_reserve_micros: slotReserve } : {}), source: ctx.source, ...(sentFields ? { fields: sentFields } : {}), ...(ctx.requestId ? { request_id: ctx.requestId } : {}) });
       } catch (e) {
         await this.settle(ctx, rid, maxMicros, { kind: "spent", spent_micros: 0, usage: NO_TOKENS }, null, "not sent: the request line could not be journaled");
         throw e;
@@ -1145,6 +1221,7 @@ export class MeteringProxy {
       meter.requests++;
       let res: Response;
       ctx.sentAt = Date.now();
+      ctx.warmSentAt = now();
       const upstream = new AbortController();
       const clientGaveUp = () => upstream.abort(req.signal.reason);
       if (req.signal.aborted) clientGaveUp();
@@ -1310,32 +1387,35 @@ export class MeteringProxy {
     meter.by_model[id] ??= { micros: 0, requests: 0 };
     meter.by_model[id].micros += micros;
     meter.by_model[id].requests++;
+    const slotReserve = ctx.warmReserve ? ctx.warmReserve.warmMicros : maxMicros;
     const now = this.options.now ?? Date.now;
-    if (outcome.kind === "spent" && micros > maxMicros && ctx.warmReserve) {
+    if (outcome.kind === "spent" && ctx.warmReserve && micros > slotReserve) {
       ctx.slot.cacheEvicted = true;
       ctx.slot.warmCache = null;
       meter.cache_evictions = (meter.cache_evictions ?? 0) + 1;
       try {
-        this.journal({ kind: "cache_eviction", reservation_id: rid, meter_id: ctx.slot.cell.meter_id, provider: ctx.provider, route: ctx.route, model: ctx.model, reserved_micros: maxMicros, spent_micros: micros, overrun_micros: micros - maxMicros, warm_cached_tokens: ctx.warmReserve.warmCachedTokens, source: ctx.source });
+        this.journal({ kind: "cache_eviction", reservation_id: rid, meter_id: ctx.slot.cell.meter_id, provider: ctx.provider, route: ctx.route, model: ctx.model, reserved_micros: slotReserve, cold_worst_micros: maxMicros, spent_micros: micros, overrun_micros: micros - slotReserve, warm_cached_tokens: ctx.warmReserve.warmCachedTokens, source: ctx.source });
       } catch (e) {
         console.error(`E_INTERNAL: metering proxy: reservation ${rid} overran its warm-cache reserve, and its cache_eviction line was not journaled: ${scrubbedCause(e, ctx.secrets)}`);
       }
     } else if (outcome.kind === "spent" && status !== null && status >= 200 && status < 300) {
       const cachedTokens = outcome.usage.cache_read + outcome.usage.cache_write;
-      if (cachedTokens > 0 && !ctx.slot.cacheEvicted) {
-        ctx.slot.warmCache = { provider: ctx.provider, model: ctx.model, ttlMode: ctx.cacheWrite === "1h" ? "1h" : "5m", settledAt: now(), cachedTokens };
+      const prefixHashes = ctx.prefixHashes?.cached ?? [];
+      if (cachedTokens > 0 && prefixHashes.length > 0 && !ctx.slot.cacheEvicted) {
+        ctx.slot.warmCache = { provider: ctx.provider, model: ctx.model, ttlMode: ctx.cacheWrite === "1h" ? "1h" : "5m", sentAt: ctx.warmSentAt ?? now(), cachedTokens, prefixHashes };
       } else {
         ctx.slot.warmCache = null;
       }
     } else if (outcome.kind === "unknown") {
+      if (ctx.warmReserve) ctx.slot.cacheEvicted = true;
       ctx.slot.warmCache = null;
     }
     let reply: LedgerReply | null = null;
     try {
       reply = await this.options.ledger.settle(rid, outcome);
     } catch {} finally {
-      ctx.slot.committedMicros += micros - maxMicros;
-      ctx.slot.inflightMicros -= maxMicros;
+      ctx.slot.committedMicros += micros - slotReserve;
+      ctx.slot.inflightMicros -= slotReserve;
       ctx.slot.inflightCalls--;
       if (!journaled || !reply?.ok) meter.unsettled++;
       this.wakeSlot(ctx.slot);

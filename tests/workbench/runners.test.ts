@@ -153,12 +153,36 @@ describe("the review-units runner", () => {
     expect(at(c.runner.evals_sha, true)).toMatch(/tracked changes/);
   });
 
+  test("clamped grid lease scales --parallel down with expected-spend headroom so later rounds do not CAP_STOP", () => {
+    const c = loopConfig({ session_allowance_usd: 25, smoke_session_usd: 1, per_try_cap_usd: 100 });
+    const runner = reviewUnitsRunner(c as never, { root: "/repo" });
+    const req = {
+      dir: "/tmp/grid",
+      arms: [{ role: "candidate" as const, sha: SHA(0xa) }],
+      models: c.models,
+      tasks: Array.from({ length: 20 }, (_, i) => "u" + (i + 1)),
+      trials: 1,
+      lease: { lease_id: "l1", item: "i1", run_id: "r1", reserved_micros: 100_000_000, expires_at: "", route: { kind: "proxy" as const } },
+      allowance_usd: 25,
+      record: "/r",
+      ledger: "/l.sqlite",
+    };
+    const argv = runner.plan(req)[0]!;
+    const idx = argv.indexOf("--parallel");
+    expect(idx).toBeGreaterThan(-1);
+    // 20 sessions at $1 expected (19 prior * 1.35 = $25.65 -> $74.35 headroom / $25 = 2 parallel, leaving $50 headroom).
+    expect(Number(argv[idx + 1])).toBe(2);
+  });
+
   test("terminations map to failure classes, and a provider filter is a safety stop", () => {
     const f = (termination: object, provider_stop?: object) => reviewFailure({ termination, provider_stop } as never);
     expect(f({ kind: "completed" })).toBeNull();
     expect(f({ kind: "turn_cap" })).toBeNull();
     expect(f({ kind: "timeout" })).toBe("timeout");
     expect(f({ kind: "missing", code: "UPSTREAM" })).toBe("upstream");
+    expect(f({ kind: "missing", code: "E_ALLOWANCE" })).toBe("allowance_stop");
+    expect(f({ kind: "missing", code: "DR_ALLOWANCE_STOP" })).toBe("allowance_stop");
+    expect(reviewFailure({ termination: { kind: "missing", code: "UPSTREAM" } } as never, { codexAllowanceStops: 1 })).toBe("allowance_stop");
     expect(f({ kind: "cap_stop" })).toBe("cap_stop");
     expect(f({ kind: "allowance_stop" })).toBe("allowance_stop");
     expect(f({ kind: "arm_failure", failure: "refusal" })).toBe("safety_stop");

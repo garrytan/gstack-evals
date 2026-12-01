@@ -24,6 +24,14 @@ export interface ProxyConfig {
   remove_voice_web_search?: boolean;
   /** Bounded wait (ms) for transient same-slot in-flight reservations to settle before returning 402 E_ALLOWANCE (MeteringProxy's reservationWaitMs). */
   reservation_wait_ms?: number;
+  /** Output-token cap per call (MeteringProxy's maxOutputTokens). */
+  max_output_tokens?: number;
+  /** Clamp client output-token caps above max_output_tokens instead of returning 400 (MeteringProxy's clampMaxOutputTokens). */
+  clamp_max_output_tokens?: boolean;
+  /** Opt-in warm-slot cache-aware slot allowance reservation (MeteringProxy's cacheAwareReserve). */
+  cache_aware_reserve?: boolean;
+  /** Safety margin fraction for warm-slot cache-aware reservation (MeteringProxy's cacheReserveMargin). */
+  cache_reserve_margin?: number;
 }
 
 if (import.meta.main) {
@@ -41,6 +49,10 @@ if (import.meta.main) {
     ...(config.request_fields ? { requestFields: config.request_fields } : {}),
     ...(config.remove_voice_web_search ? { removeVoiceWebSearch: true } : {}),
     ...(config.reservation_wait_ms !== undefined ? { reservationWaitMs: config.reservation_wait_ms } : {}),
+    ...(config.max_output_tokens !== undefined ? { maxOutputTokens: config.max_output_tokens } : {}),
+    ...(config.clamp_max_output_tokens ? { clampMaxOutputTokens: true } : {}),
+    ...(config.cache_aware_reserve ? { cacheAwareReserve: true } : {}),
+    ...(config.cache_reserve_margin !== undefined ? { cacheReserveMargin: config.cache_reserve_margin } : {}),
     ...(config.upstream ? { fetch: (url: string, init: RequestInit) => fetch(config.upstream!.replace(/\/+$/, "") + new URL(url).pathname + new URL(url).search, init) } : {}),
   });
   proxy.start();

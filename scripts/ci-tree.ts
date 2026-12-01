@@ -79,19 +79,19 @@ export function frozenTestPrefixes(root = "."): string[] {
 
 /** Every tracked test file at HEAD matching bun test's filename convention. */
 export function allTrackedTests(root = "."): string[] {
-  const r = spawnSync("git", ["-C", root, "ls-tree", "-r", "--name-only", "HEAD"], { encoding: "utf8" });
+  const r = spawnSync("git", ["-C", root, "ls-tree", "-r", "--name-only", "-z", "HEAD"], { encoding: "utf8" });
   if (r.status !== 0) throw new Error("git ls-tree exited " + r.status + ": " + (r.error?.message ?? r.stderr?.trim()));
   return r.stdout
-    .split("\n")
+    .split("\0")
     .filter((f) => f && TEST_FILE.test(f) && !IGNORED_DIR.test(f))
     .sort();
 }
 
 /** Tracked or untracked non-ignored test files currently on disk in the checkout (for local test:core runs). */
 export function allWorkspaceTests(root = "."): string[] {
-  const r = spawnSync("git", ["-C", root, "ls-files", "--cached", "--others", "--exclude-standard"], { encoding: "utf8" });
+  const r = spawnSync("git", ["-C", root, "ls-files", "-z", "--cached", "--others", "--exclude-standard"], { encoding: "utf8" });
   if (r.status !== 0) throw new Error("git ls-files exited " + r.status + ": " + (r.error?.message ?? r.stderr?.trim()));
-  return [...new Set(r.stdout.split("\n").filter((f) => f && TEST_FILE.test(f) && !IGNORED_DIR.test(f) && existsSync(join(root, f))))].sort();
+  return [...new Set(r.stdout.split("\0").filter((f) => f && TEST_FILE.test(f) && !IGNORED_DIR.test(f) && existsSync(join(root, f))))].sort();
 }
 
 /** Partition tracked test files at HEAD into core+active ("core"), frozen historical ("frozen"), or all ("all"). */
@@ -299,9 +299,11 @@ function list(args: string[]) {
 
 function runTests(args: string[]) {
   const { scope, rest } = parseScopeFlag(args);
-  const files = selectTests(scope, ".", allWorkspaceTests("."));
+  const tracked = rest.includes("--tracked");
+  const bunArgs = rest.filter((a) => a !== "--tracked");
+  const files = selectTests(scope, ".", tracked ? allTrackedTests(".") : allWorkspaceTests("."));
   if (!files.length) throw new Error("no test files matched scope " + scope);
-  const r = spawnSync(process.execPath, ["test", ...rest, ...files.map((f) => "./" + f)], { stdio: "inherit" });
+  const r = spawnSync(process.execPath, ["test", ...bunArgs, ...files.map((f) => "./" + f)], { stdio: "inherit" });
   process.exitCode = r.status ?? 1;
 }
 

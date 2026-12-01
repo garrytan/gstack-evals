@@ -991,6 +991,41 @@ describe("decoupled per-session allowance, per-model caps, and allowance_stop se
       { label: "grid-claude", reserved: 98_000_000 },
       { label: "grid-codex", reserved: 98_000_000 },
     ]);
+
+    // Same-host 2-model loop with per_try_cap_usd = $200 splits into separate <=$100 per-model buckets so neither model can spend past $100.
+    const sameHostModels: LoopConfig["models"] = [
+      { id: "claude-opus-5-5", host: "claude" },
+      { id: "claude-fable-5-2", host: "claude" },
+    ];
+    const sameHostLeases: Array<{ label: string; reserved: number }> = [];
+    const sh = await opened({
+      config: {
+        models: sameHostModels,
+        per_try_cap_usd: 200,
+        session_allowance_usd: 10,
+        smoke_session_usd: 3,
+        baseline_seeding: "per-arm",
+      },
+      fake: {
+        calls: [],
+        onRun: (req) => {
+          sameHostLeases.push({ label: req.dir.split("/").at(-1)!, reserved: req.lease.reserved_micros });
+        },
+        cost: 2_000_000,
+      },
+    });
+    expect(await runTry(sh.loop, { skill_sha: BASE, plan: "how noisy is one try|sets the noise floor|keep if delta > noise" }, sh.deps)).toBe(0);
+    for (const l of sameHostLeases) expect(l.reserved).toBeLessThanOrEqual(100_000_000);
+    expect(sameHostLeases.map((l) => l.label)).toEqual([
+      "smoke-claude-claude-opus-5-5",
+      "smoke-claude-claude-fable-5-2",
+      "grid-claude-claude-opus-5-5-none",
+      "grid-claude-claude-fable-5-2-none",
+      "grid-claude-claude-opus-5-5-best",
+      "grid-claude-claude-fable-5-2-best",
+      "grid-claude-claude-opus-5-5-candidate",
+      "grid-claude-claude-fable-5-2-candidate",
+    ]);
   });
 
   test("single-session allowance_stop records failure without triggering CAP_STOP or E_LOOP_CAPPED, while genuine cap_stop still locks the loop", async () => {

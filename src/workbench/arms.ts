@@ -261,7 +261,7 @@ const suiteSha = (suite: string, root: string, sealedRoot: string | undefined) =
 const armName = (a: { role: ArmRole; sha: string | null }) => (a.sha === null ? "none" : a.role);
 
 /** Classifies a review-units session's termination; completed and turn-cap sessions keep their outcome. */
-export function reviewFailure(r: Pick<TrialRecord, "termination" | "provider_stop">): FailureClass | null {
+export function reviewFailure(r: Pick<TrialRecord, "termination" | "provider_stop">, opts?: { codexAllowanceStops?: number }): FailureClass | null {
   const t = r.termination;
   if (r.provider_stop?.class === "filtered") return "safety_stop";
   switch (t.kind) {
@@ -274,6 +274,9 @@ export function reviewFailure(r: Pick<TrialRecord, "termination" | "provider_sto
       return "cap_stop";
     case "allowance_stop":
       return "allowance_stop";
+    case "missing":
+      if (t.code === "E_ALLOWANCE" || t.code === "DR_ALLOWANCE_STOP" || (opts?.codexAllowanceStops ?? 0) > 0) return "allowance_stop";
+      return "upstream";
     case "arm_failure":
       return t.failure === "refusal" ? "safety_stop" : "arm_failure";
     default:
@@ -330,7 +333,19 @@ export function reviewUnitsRunner(c: LoopConfig & { runner: ReviewUnitsRunnerCon
   const groups = (models: LoopConfig["models"]) => [...new Set(models.map((m) => m.host))].map((host) => ({ host, models: models.filter((m) => m.host === host) }));
   const argvFor = (req: ArmRequest, host: string, models: string[]) => {
     const allowMicros = Math.round(req.allowance_usd * 1_000_000);
-    const maxParallel = allowMicros > 0 ? Math.floor(req.lease.reserved_micros / allowMicros) : 4;
+    const expectedSessionMicros = Math.round(c.smoke_session_usd * 1_000_000);
+    const width = Math.max(1, req.arms.length);
+    const totalSessions = width * models.length * req.tasks.length * req.trials;
+    let maxParallel = 4;
+    if (allowMicros > 0 && req.lease.reserved_micros < totalSessions * allowMicros) {
+      const minRound = width * allowMicros;
+      const priorExpected = Math.round(Math.max(0, totalSessions - width) * expectedSessionMicros * 1.35);
+      const headroomBudget = Math.max(0, req.lease.reserved_micros - priorExpected);
+      const maxUnitsPerRound = Math.max(1, Math.min(Math.floor(headroomBudget / minRound), Math.floor(req.lease.reserved_micros / minRound)));
+      maxParallel = Math.min(4, maxUnitsPerRound * width);
+    } else if (allowMicros > 0) {
+      maxParallel = Math.min(4, Math.max(1, Math.floor(req.lease.reserved_micros / allowMicros)));
+    }
     return [
       "bun", join(o.root, "bin", "gstack-evals"), "review-units",
       "--host", host,
@@ -402,7 +417,7 @@ export function reviewUnitsRunner(c: LoopConfig & { runner: ReviewUnitsRunnerCon
         const taskDir = new Map(existsSync(unitsFile) ? (JSON.parse(readFileSync(unitsFile, "utf8")) as { units: { id: string; task: string }[] }).units.map((u) => [u.id, u.task]) : []);
         for (const e of journal) {
           const role = e.cell.arm as ArmRole;
-          const failure = reviewFailure(e.record);
+          const failure = reviewFailure(e.record, { codexAllowanceStops: e.codex?.allowance_stops });
           const task = taskDir.get(e.cell.unit);
           const transcript = task === undefined ? null : join(sessionDir(out, e.cell.model, e.cell.arm, task, e.cell.pass), "host", "transcript.ndjson");
           const kept = transcript !== null && existsSync(transcript) ? transcript : null;

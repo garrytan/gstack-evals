@@ -40,6 +40,16 @@ on:
       - "quick/lanea-quick/**"
       - "quick/laneb/**"
       - "quick/replay/**"
+      - "src/trial/review/eng-review.ts"
+      - "src/trial/review/er-cli.ts"
+      - "src/trial/review/er-run.ts"
+      - "src/trial/review/product-value.ts"
+      - "src/trial/review/pv-cli.ts"
+      - "src/trial/review/rm-cells.ts"
+      - "src/trial/review/rm-check.ts"
+      - "src/trial/review/rm-e2e.ts"
+      - "src/trial/review/rm-exposure.ts"
+      - "src/trial/review/rm-run.ts"
       - "scripts/frozen-lanes.txt"
       - "scripts/ci-tree.ts"
       - ".github/workflows/ci-frozen.yml"
@@ -80,6 +90,16 @@ on:
       - "quick/lanea-quick/**"
       - "quick/laneb/**"
       - "quick/replay/**"
+      - "src/trial/review/eng-review.ts"
+      - "src/trial/review/er-cli.ts"
+      - "src/trial/review/er-run.ts"
+      - "src/trial/review/product-value.ts"
+      - "src/trial/review/pv-cli.ts"
+      - "src/trial/review/rm-cells.ts"
+      - "src/trial/review/rm-check.ts"
+      - "src/trial/review/rm-e2e.ts"
+      - "src/trial/review/rm-exposure.ts"
+      - "src/trial/review/rm-run.ts"
       - "scripts/frozen-lanes.txt"
       - "scripts/ci-tree.ts"
       - ".github/workflows/ci-frozen.yml"
@@ -166,7 +186,7 @@ jobs:
           command -v age age-keygen
           age --version
       - name: Frozen tests, shard ${{ matrix.shard }} of 4
-        run: bun test --shard=${{ matrix.shard }}/4 --timings=.github/test-timings.json --reporter=junit --reporter-outfile="$RUNNER_TEMP/junit.xml" $(bun scripts/ci-tree.ts list --frozen)
+        run: bun scripts/ci-tree.ts test --frozen --tracked --shard=${{ matrix.shard }}/4 --timings=.github/test-timings.json --reporter=junit --reporter-outfile="$RUNNER_TEMP/junit.xml"
       - name: The tests left this shard's checkout at HEAD and unchanged
         run: bun scripts/ci-tree.ts verify-checkout
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

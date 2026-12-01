@@ -162,6 +162,22 @@ describe("output cap pricing and clamping", () => {
     });
     expect(refused.status).toBe(400);
     expect((await refused.json() as { code: string }).code).toBe("E_ALLOWANCE");
+
+    // Anthropic extended thinking requires budget_tokens >= 1024 and budget_tokens < max_tokens; refuse locally when cap < 1025.
+    const tinyCap = setup(() => okAnthropic({ input_tokens: 100, output_tokens: 50 }), {
+      maxOutputTokens: 1_024,
+      clampMaxOutputTokens: true,
+    });
+    const b3 = tinyCap.bind(5_000_000);
+    const badThinking = await tinyCap.call(b3.slot, b3.token, "/anthropic/v1/messages", {
+      model: "claude-opus-5-5",
+      max_tokens: 4_096,
+      thinking: { type: "enabled", budget_tokens: 2_048 },
+      messages: [{ role: "user", content: "hi" }],
+    });
+    expect(badThinking.status).toBe(400);
+    expect((await badThinking.json() as { code: string }).code).toBe("E_ALLOWANCE");
+    expect(tinyCap.sent).toHaveLength(0);
   });
 });
 
@@ -224,8 +240,11 @@ describe("warm-slot cache-aware input reservation", () => {
     expect(r2.status).toBe(200);
 
     const reserves = t.journalLines().filter(l => l.kind === "reserve");
+    // Hard lease reserve always stays at cold worst case; warm_reserve_micros records the slot allowance discount.
     expect(reserves[0]!.max_micros).toBe(674_160);
-    expect(reserves[1]!.max_micros).toBe(263_760);
+    expect(reserves[0]!.warm_reserve_micros).toBeUndefined();
+    expect(reserves[1]!.max_micros).toBe(674_160);
+    expect(reserves[1]!.warm_reserve_micros).toBe(263_760);
 
     // After 4m TTL expires, turn 3 reverts to cold ($0.242 settled + $0.674 cold = $0.916 > $0.70 -> 402 E_ALLOWANCE).
     clock += WARM_CACHE_TTL_5M_MS;
@@ -247,10 +266,14 @@ describe("warm-slot cache-aware input reservation", () => {
     // 1h cold: 102,064 * $8 + 8,192 * $20 = 980,352
     // 1h warm (95k confirmed, 10% margin): 85,500 * $0.20 + 16,564 * $8 + 8,192 * $20 = 313,452
     expect(b2Reserves[0]!.max_micros).toBe(980_352);
-    expect(b2Reserves[1]!.max_micros).toBe(313_452);
+    expect(b2Reserves[0]!.warm_reserve_micros).toBeUndefined();
+    expect(b2Reserves[1]!.max_micros).toBe(980_352);
+    expect(b2Reserves[1]!.warm_reserve_micros).toBe(313_452);
     expect(b2Reserves[2]!.max_micros).toBe(980_352);
+    expect(b2Reserves[2]!.warm_reserve_micros).toBeUndefined();
     // Sonnet 1h cold: 102,064 * ($2 * 2 = $4) + 8,192 * $10 = 490,176
     expect(b2Reserves[3]!.max_micros).toBe(Math.ceil(102_064 * 4 + 8_192 * 10));
+    expect(b2Reserves[3]!.warm_reserve_micros).toBeUndefined();
   });
 
   test("uncached Anthropic side-call does not discount or falsely evict, and cache miss reverts next turn to cold", async () => {
@@ -358,13 +381,14 @@ describe("warm-slot cache-aware input reservation", () => {
         warm_cached_tokens: 95_000,
       });
 
-      // Turn 3 and Turn 4 MUST both reserve full worst-case 674,160 even though Turn 3 returned a cache hit!
+      // Ledger reserves always stay at cold worst-case 674,160; only Turn 2 had warm_reserve_micros = 263,760.
       const reserves = lines.filter(l => l.kind === "reserve");
-      expect(reserves.map(r => r.max_micros)).toEqual([674_160, 263_760, 674_160, 674_160]);
+      expect(reserves.map(r => r.max_micros)).toEqual([674_160, 674_160, 674_160, 674_160]);
+      expect(reserves.map(r => r.warm_reserve_micros ?? null)).toEqual([null, 263_760, null, null]);
     }
   });
 
-  test("post-eviction overrun enforces remaining slot allowance and lease CAP_STOP immediately on the next turn", async () => {
+  test("post-eviction overrun enforces remaining slot allowance, and tight lease cap keeps cold liability inside CAP_STOP", async () => {
     let clock = 3_000_000;
     let turn = 0;
     const t = setup(
@@ -381,13 +405,9 @@ describe("warm-slot cache-aware input reservation", () => {
         cacheAwareReserve: true,
         now: () => clock,
         count: async () => Response.json({ input_tokens: 100_000 }),
-        leaseCapMicros: 700_000,
+        leaseCapMicros: 5_000_000,
       },
     );
-    // Lease cap $0.70, slot allowance $0.70.
-    // T1 cold reserve = $0.66384 <= $0.70, settles at $0.067 (5k*4 + 90k*0.2 + 5k*5 + 200*20 = 67,000).
-    // T2 warm reserve = $0.25344 -> $0.067 + $0.25344 = $0.32044 <= $0.70, eviction settles at $0.540 -> total committed $0.607.
-    // T3 reverts to cold ($0.66384): $0.607 + $0.66384 = $1.27084 > $0.70 -> refused 402 E_ALLOWANCE immediately!
     const b = t.bind(700_000);
     expect((await t.call(b.slot, b.token, "/anthropic/v1/messages", cachedTurn(120_000, "5m", 8_192))).status).toBe(200);
     clock += 10_000;
@@ -397,5 +417,106 @@ describe("warm-slot cache-aware input reservation", () => {
     expect(r3.status).toBe(402);
     expect((await r3.json() as { code: string }).code).toBe("E_ALLOWANCE");
     expect(t.ledger.held(t.lease.lease_id)).toBe(67_000 + 540_000);
+
+    // Tight lease ($0.70): T1 settles $0.067, T2's cold liability ($0.674) would breach the $0.70 lease -> refused with CAP_STOP.
+    const tight = setup(
+      () => okAnthropic({ input_tokens: 5_000, cache_read_input_tokens: 90_000, cache_creation_input_tokens: 5_000, output_tokens: 200 }),
+      {
+        maxOutputTokens: 8_192,
+        cacheAwareReserve: true,
+        now: () => clock,
+        count: async () => Response.json({ input_tokens: 100_000 }),
+        leaseCapMicros: 700_000,
+      },
+    );
+    const bt = tight.bind(700_000);
+    expect((await tight.call(bt.slot, bt.token, "/anthropic/v1/messages", cachedTurn(120_000, "5m", 8_192))).status).toBe(200);
+    clock += 10_000;
+    const capped = await tight.call(bt.slot, bt.token, "/anthropic/v1/messages", cachedTurn(120_000, "5m", 8_192));
+    expect(capped.status).toBe(402);
+    expect((await capped.json() as { code: string }).code).toBe("CAP_STOP");
+  });
+
+  test("warm-cache safety guards: prefix mismatch, concurrent calls, send-time TTL drift, and unknown settlement cold liability", async () => {
+    // 1. Prefix mismatch: changing the cached system block invalidates the warm discount.
+    let clock = 4_000_000;
+    const tPrefix = setup(
+      () => okAnthropic({ input_tokens: 5_000, cache_read_input_tokens: 0, cache_creation_input_tokens: 95_000, output_tokens: 100 }),
+      { maxOutputTokens: 8_192, cacheAwareReserve: true, now: () => clock, count: async () => Response.json({ input_tokens: 100_000 }) },
+    );
+    const bp = tPrefix.bind(5_000_000);
+    expect((await tPrefix.call(bp.slot, bp.token, "/anthropic/v1/messages", cachedTurn(120_000, "5m", 8_192))).status).toBe(200);
+    clock += 10_000;
+    const differentSystem = {
+      ...cachedTurn(120_000, "5m", 8_192),
+      system: [{ type: "text", text: "different-system-prompt", cache_control: { type: "ephemeral" } }],
+    };
+    expect((await tPrefix.call(bp.slot, bp.token, "/anthropic/v1/messages", differentSystem)).status).toBe(200);
+    const pReserves = tPrefix.journalLines().filter(l => l.kind === "reserve");
+    expect(pReserves[1]!.warm_reserve_micros).toBeUndefined();
+
+    // 2. Send-time TTL drift: a 3-minute upstream call plus 2-minute idle gap exceeds the 4-minute 5m TTL.
+    let ttlClock = 5_000_000;
+    const tTtl = setup(
+      async () => {
+        ttlClock += 3 * 60_000;
+        return okAnthropic({ input_tokens: 5_000, cache_read_input_tokens: 0, cache_creation_input_tokens: 95_000, output_tokens: 100 });
+      },
+      { maxOutputTokens: 8_192, cacheAwareReserve: true, now: () => ttlClock, count: async () => Response.json({ input_tokens: 100_000 }) },
+    );
+    const bt = tTtl.bind(5_000_000);
+    expect((await tTtl.call(bt.slot, bt.token, "/anthropic/v1/messages", cachedTurn(120_000, "5m", 8_192))).status).toBe(200);
+    ttlClock += 2 * 60_000;
+    expect((await tTtl.call(bt.slot, bt.token, "/anthropic/v1/messages", cachedTurn(120_000, "5m", 8_192))).status).toBe(200);
+    expect(tTtl.journalLines().filter(l => l.kind === "reserve")[1]!.warm_reserve_micros).toBeUndefined();
+
+    // 3. Concurrent calls: only the first in-flight call on a warm slot gets warm discount; a concurrent call reserves cold.
+    let releaseSecond!: () => void;
+    let callNum = 0;
+    const tConc = setup(
+      async () => {
+        callNum++;
+        if (callNum === 2) await new Promise<void>((r) => { releaseSecond = r; });
+        return okAnthropic({ input_tokens: 5_000, cache_read_input_tokens: 95_000, cache_creation_input_tokens: 0, output_tokens: 100 });
+      },
+      { maxOutputTokens: 8_192, cacheAwareReserve: true, now: () => clock, count: async () => Response.json({ input_tokens: 100_000 }) },
+    );
+    const bc = tConc.bind(5_000_000);
+    expect((await tConc.call(bc.slot, bc.token, "/anthropic/v1/messages", cachedTurn(120_000, "5m", 8_192))).status).toBe(200);
+    clock += 10_000;
+    const p2 = tConc.call(bc.slot, bc.token, "/anthropic/v1/messages", cachedTurn(120_000, "5m", 8_192));
+    while (!releaseSecond) await Bun.sleep(5);
+    const p3 = tConc.call(bc.slot, bc.token, "/anthropic/v1/messages", cachedTurn(120_000, "5m", 8_192));
+    expect((await p3).status).toBe(200);
+    releaseSecond();
+    expect((await p2).status).toBe(200);
+    const cReserves = tConc.journalLines().filter(l => l.kind === "reserve");
+    expect(cReserves[1]!.warm_reserve_micros).toBe(263_760);
+    expect(cReserves[2]!.warm_reserve_micros).toBeUndefined();
+
+    // 4. Unknown settlement on a warm-reserved call retains full cold worst-case liability in ledger + meter and disables future warm discounts.
+    let unkTurn = 0;
+    const tUnk = setup(
+      async () => {
+        unkTurn++;
+        if (unkTurn === 2) throw new Error("connection reset mid-flight");
+        return okAnthropic({ input_tokens: 5_000, cache_read_input_tokens: 95_000, cache_creation_input_tokens: 0, output_tokens: 100 });
+      },
+      { maxOutputTokens: 8_192, cacheAwareReserve: true, now: () => clock, count: async () => Response.json({ input_tokens: 100_000 }) },
+    );
+    const bu = tUnk.bind(5_000_000);
+    expect((await tUnk.call(bu.slot, bu.token, "/anthropic/v1/messages", cachedTurn(120_000, "5m", 8_192))).status).toBe(200);
+    clock += 10_000;
+    expect((await tUnk.call(bu.slot, bu.token, "/anthropic/v1/messages", cachedTurn(120_000, "5m", 8_192))).status).toBe(502);
+    clock += 10_000;
+    expect((await tUnk.call(bu.slot, bu.token, "/anthropic/v1/messages", cachedTurn(120_000, "5m", 8_192))).status).toBe(200);
+    const uMeter = await tUnk.proxy.finalize(bu.meter_id, 5_000);
+    const t1Spend = 5_000 * 4 + 95_000 * 0.2 + 100 * 20; // 41,000
+    expect(uMeter.unknown).toBe(1);
+    expect(uMeter.micros).toBe(t1Spend + 674_160 + t1Spend);
+    expect(tUnk.ledger.held(tUnk.lease.lease_id)).toBe(t1Spend + 674_160 + t1Spend);
+    const uReserves = tUnk.journalLines().filter(l => l.kind === "reserve");
+    expect(uReserves[1]!.warm_reserve_micros).toBe(263_760);
+    expect(uReserves[2]!.warm_reserve_micros).toBeUndefined();
   });
 });

@@ -131,7 +131,7 @@ export interface LoopConfig {
   smoke_session_usd: number;
   /** Hours one try takes end to end, the arms' sessions on the runner host included. */
   try_hours: number;
-  /** How try 0 (the uncached A/A baseline-seeding try) runs its grid: "combined" (default, every arm in one lease under per_try_cap_usd) or "per-arm" (try 0 runs smoke plus each uncached arm in its own <= per_try_cap_usd lease, while every non-A/A try enforces its full summed worst case <= per_try_cap_usd). */
+  /** How try 0 (the uncached A/A baseline-seeding try) runs its grid: "combined" (default, every arm in one lease under per_try_cap_usd) or "per-arm" (try 0 runs smoke plus each uncached arm in its own <= per_try_cap_usd lease; steady-state tries fit smoke worst case, minimum grid round, and expected spend under per_try_cap_usd). */
   baseline_seeding?: "combined" | "per-arm";
   ledger: { item: string };
   decision: { min_effect: number; sd_conservative: number; keep: "per-model" | "joint" };
@@ -283,10 +283,13 @@ export function checkLoop(c: LoopConfig): { problems: LoopProblem[]; frozen: Fro
   const allow = micros(c.session_allowance_usd);
   const expectedSession = micros(c.smoke_session_usd);
   const smoke = n.smoke * allow;
+  const hostCounts = new Map<string, number>();
+  for (const m of c.models) hostCounts.set(m.host, (hostCounts.get(m.host) ?? 0) + 1);
+  const bucketCount = [...hostCounts.values()].reduce((sum, count) => sum + (count > 1 && (c.per_try_cap_usd * count) / modelCount > MAX_TRY_USD ? count : 1), 0);
   const stepVm = c.runner.kind === "l1"
-    ? new Set(c.models.map((m) => m.host)).size * l1VmMicros(c.runner, c.try_hours)
+    ? bucketCount * l1VmMicros(c.runner, c.try_hours)
     : c.runner.kind === "h2h" && c.runner.execution === "ubicloud"
-      ? new Set(c.models.map((m) => m.host)).size * l1VmMicros({ vm_usd_per_hour: c.runner.vm_usd_per_hour!, vm_reserve_hours: c.runner.vm_reserve_hours! }, c.try_hours)
+      ? bucketCount * l1VmMicros({ vm_usd_per_hour: c.runner.vm_usd_per_hour!, vm_reserve_hours: c.runner.vm_reserve_hours! }, c.try_hours)
       : 0;
   const vm = 2 * stepVm;
   const cap = micros(c.per_try_cap_usd);
