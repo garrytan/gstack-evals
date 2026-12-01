@@ -296,6 +296,10 @@ async function runTryLocked(dir: string, a: TryArgs, deps: LoopDeps): Promise<nu
       const hostSmokeWorst = smokeSteps.filter((st) => st.host === g.host).reduce((t, st) => t + worstOf(st), 0);
       const hostGridOverhead = gridSteps.filter((st) => st.host === g.host).reduce((t, st) => t + overhead, 0);
       if (hostSmokeWorst + hostGridOverhead > hostCap(g.host)) return fail(deps, "E_LOOP_TRY_CAP", "host " + g.host + "'s smoke worst case plus grid overhead " + usd(hostSmokeWorst + hostGridOverhead) + " passes its " + usd(hostCap(g.host)) + " cap share");
+      for (const st of gridSteps.filter((x) => x.host === g.host)) {
+        const minRound = c.runner.kind === "review-units" ? st.arms.length * allowance : st.models.length * allowance;
+        if (overhead + minRound > hostCap(g.host)) return fail(deps, "E_LOOP_TRY_CAP", st.label + "'s minimum round (" + usd(minRound) + ") plus overhead passes its " + usd(hostCap(g.host)) + " cap share");
+      }
     }
   }
   const plannedLease = (st: (typeof steps)[number]) => Math.min(worstOf(st), hostCap(st.host));
@@ -346,7 +350,8 @@ async function runTryLocked(dir: string, a: TryArgs, deps: LoopDeps): Promise<nu
       const stepBudget = splitGrid
         ? hostCap(st.host)
         : Math.min(Math.max(0, tryCapMicros - paid), Math.max(0, hostCap(st.host) - (paidByHost.get(st.host) ?? 0)));
-      if (stepBudget <= overhead) throw new Stop("CAP_STOP", 10, st.label + " has " + usd(stepBudget) + " left inside the " + usd(tryCapMicros) + " try cap (overhead " + usd(overhead) + "), so no session budget remains");
+      const minStepRound = c.runner.kind === "review-units" && st.label.startsWith("grid") ? st.arms.length * allowance : 0;
+      if (stepBudget <= overhead || (minStepRound > 0 && stepBudget < overhead + minStepRound)) throw new Stop("CAP_STOP", 10, st.label + " has " + usd(stepBudget) + " left inside the " + usd(tryCapMicros) + " try cap (needs " + usd(overhead + minStepRound) + " minimum), so no round can be admitted");
       const stepLease = Math.min(worstOf(st), stepBudget);
       const admitted = spend.admit(c.ledger.item, stepLease, runner.route(stepDir));
       if (!admitted.ok) throw new Stop(admitted.code, admitted.exit, admitted.message);

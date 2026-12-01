@@ -60,9 +60,11 @@ describe("compare open's checks", () => {
     const decoupled = checkLoop(loopConfig({ session_allowance_usd: 3, smoke_session_usd: 1 }));
     expect(decoupled.problems).toEqual([]);
     expect(decoupled.frozen!.try_worst_micros).toBe(100_000_000);
-    // Expected spend over cap (38 * $3 = $114 > $100) and smoke over cap (2 * $60 = $120 > $100) are still refused.
+    // Expected spend over cap (38 * $3 = $114 > $100), smoke over cap (2 * $60 = $120 > $100),
+    // and combined review-units 3-arm round over cap (3 * $40 = $120 > $100) are still refused.
     expect(codes(loopConfig({ session_allowance_usd: 4, smoke_session_usd: 3 }))).toEqual(["E_LOOP_TRY_CAP"]);
     expect(codes(loopConfig({ session_allowance_usd: 60, smoke_session_usd: 1 }))).toEqual(["E_LOOP_TRY_CAP"]);
+    expect(codes(loopConfig({ session_allowance_usd: 40, smoke_session_usd: 1 }))).toEqual(["E_LOOP_TRY_CAP"]);
     expect(codes(loopConfig({ smoke_session_usd: 2.5 }))).toEqual(["E_LOOP_TRY_CAP"]);
     // Multi-model R54 loops scale the hard try cap to $100/model ($200 for 2 models), refusing $201.
     const twoModels = [{ id: "claude-opus-5-5", host: "claude" as const }, { id: "gpt-6.2-sol", host: "codex" as const }];

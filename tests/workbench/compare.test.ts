@@ -934,11 +934,11 @@ describe("decoupled per-session allowance, per-model caps, and allowance_stop se
     ]);
     expect(s.rows().at(-1)).toMatchObject({ kind: "result", try: 1, outcome: "keep", best_after: GOOD });
 
-    // Exhausting the entire try cap during smoke triggers CAP_STOP before admitting a grid lease.
+    // Leaving less than one review-units grid round after smoke triggers CAP_STOP before admitting an unusable grid lease.
     const exhausted = await opened({
       cap: 100,
-      config: { per_try_cap_usd: 20, session_allowance_usd: 10, smoke_session_usd: 0.5 },
-      fake: { calls: [], labels: [], cost: 10_000_000 },
+      config: { per_try_cap_usd: 30, session_allowance_usd: 10, smoke_session_usd: 0.5 },
+      fake: { calls: [], labels: [], cost: 5_000_000 },
     });
     expect(await runTry(exhausted.loop, { skill_sha: BASE, plan: "noise|floor|keep if delta > noise" }, exhausted.deps)).toBe(10);
     expect(exhausted.fake.labels).toEqual(["smoke-claude"]);

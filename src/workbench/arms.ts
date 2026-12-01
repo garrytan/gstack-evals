@@ -328,29 +328,34 @@ export function reviewUnitsRunner(c: LoopConfig & { runner: ReviewUnitsRunnerCon
   const exec = o.exec ?? execLogged;
   const codexFile = (req: ArmRequest, host: string) => join(req.dir, "codex-arms-" + host + ".json");
   const groups = (models: LoopConfig["models"]) => [...new Set(models.map((m) => m.host))].map((host) => ({ host, models: models.filter((m) => m.host === host) }));
-  const argvFor = (req: ArmRequest, host: string, models: string[]) => [
-    "bun", join(o.root, "bin", "gstack-evals"), "review-units",
-    "--host", host,
-    ...(host === "codex" && r.codex_arms ? ["--codex-arms", codexFile(req, host)] : []),
-    "--suite", r.suite,
-    "--units", ...req.tasks,
-    "--arms", ...req.arms.map((a) => (a.sha === null ? "none" : armName(a) + "=" + armRef(c, a.sha))),
-    "--models", ...models,
-    "--source", ...r.sources,
-    ...(r.tests?.length ? ["--test", ...r.tests] : []),
-    ...(host === "claude" && r.voice !== true ? ["--no-voice"] : []),
-    "--allow-coverage-gaps",
-    "--no-retain-trees",
-    "--queue-reservations",
-    ...(r.sealed_root ? ["--sealed-root", r.sealed_root] : []),
-    "--passes", String(req.trials),
-    "--timeout", String(r.timeout_s),
-    "--allowance", String(req.allowance_usd),
-    "--lease", req.lease.lease_id,
-    "--ledger", req.ledger,
-    "--record", req.record,
-    "--out", join(req.dir, "review-units-" + host),
-  ];
+  const argvFor = (req: ArmRequest, host: string, models: string[]) => {
+    const allowMicros = Math.round(req.allowance_usd * 1_000_000);
+    const maxParallel = allowMicros > 0 ? Math.floor(req.lease.reserved_micros / allowMicros) : 4;
+    return [
+      "bun", join(o.root, "bin", "gstack-evals"), "review-units",
+      "--host", host,
+      ...(host === "codex" && r.codex_arms ? ["--codex-arms", codexFile(req, host)] : []),
+      "--suite", r.suite,
+      "--units", ...req.tasks,
+      "--arms", ...req.arms.map((a) => (a.sha === null ? "none" : armName(a) + "=" + armRef(c, a.sha))),
+      "--models", ...models,
+      "--source", ...r.sources,
+      ...(r.tests?.length ? ["--test", ...r.tests] : []),
+      ...(host === "claude" && r.voice !== true ? ["--no-voice"] : []),
+      "--allow-coverage-gaps",
+      "--no-retain-trees",
+      "--queue-reservations",
+      ...(maxParallel < 4 ? ["--parallel", String(Math.max(1, maxParallel))] : []),
+      ...(r.sealed_root ? ["--sealed-root", r.sealed_root] : []),
+      "--passes", String(req.trials),
+      "--timeout", String(r.timeout_s),
+      "--allowance", String(req.allowance_usd),
+      "--lease", req.lease.lease_id,
+      "--ledger", req.ledger,
+      "--record", req.record,
+      "--out", join(req.dir, "review-units-" + host),
+    ];
+  };
   return {
     kind: "review-units",
     pins: (m) => ({ fixture_tree: { suite: r.suite, suite_sha256: suiteSha(r.suite, o.root, r.sealed_root), units: r.units, ...(r.tests?.length ? { tests: [...r.tests] } : {}) }, verifier: r.evals_sha, image_digest: null, recipe: r.evals_sha, host_version: m.host === "codex" ? { host: m.host, codex_arms_sha256: r.codex_arms ? fileSha(resolve(o.root, r.codex_arms)) : null } : r.voice === true ? { host: m.host, voice: true } : m.host, adapter_sha256: r.evals_sha, isolation: "docker", timeout_s: r.timeout_s, env_values: null, policy: null }),

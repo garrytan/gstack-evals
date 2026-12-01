@@ -715,5 +715,30 @@ describe("review-units runner preflight flags (GST-4361)", () => {
     await expect(reviewUnitsRunner(c as never, { root: "/repo", exec: execBadUnitsCap }).run({ ...request(badUnitsCap, c), arms: [{ role: "candidate", sha: SHA(1) }], tasks: ["t1"], trials: 1 })).rejects.toBeInstanceOf(RunnerCapStop);
     expect(readFileSync(join(badUnitsCap, "review-units-claude.log"), "utf8")).toContain("cleanup warning:");
   });
+
+  test("sizes --parallel to the admitted lease when default parallelism 4 would exceed the clamped lease cap", () => {
+    const c = loopConfig({ session_allowance_usd: 30, smoke_session_usd: 1, per_try_cap_usd: 100, baseline_seeding: "per-arm" });
+    const runner = reviewUnitsRunner(c as never, { root: "/repo" });
+    const reqBase = request(scratch(), c);
+    // $100 lease with $30 allowance: floor(100/30) = 3 < 4, so --parallel 3 keeps round-0 worst case ($90) inside the $100 lease.
+    const clampedArgv = runner.plan({
+      ...reqBase,
+      arms: [{ role: "candidate", sha: SHA(1) }],
+      allowance_usd: 30,
+      lease: { ...reqBase.lease, reserved_micros: 100_000_000 },
+    })[0]!;
+    const pIdx = clampedArgv.indexOf("--parallel");
+    expect(pIdx).toBeGreaterThan(-1);
+    expect(clampedArgv[pIdx + 1]).toBe("3");
+
+    // $100 lease with $12 allowance: floor(100/12) = 8 >= 4, so default parallelism 4 already fits and --parallel is omitted.
+    const roomyArgv = runner.plan({
+      ...reqBase,
+      arms: [{ role: "candidate", sha: SHA(1) }],
+      allowance_usd: 12,
+      lease: { ...reqBase.lease, reserved_micros: 100_000_000 },
+    })[0]!;
+    expect(roomyArgv).not.toContain("--parallel");
+  });
 });
 

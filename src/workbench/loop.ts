@@ -293,7 +293,8 @@ export function checkLoop(c: LoopConfig): { problems: LoopProblem[]; frozen: Fro
   if (c.smoke_session_usd > c.session_allowance_usd) bad("E_LOOP_TRY_CAP", "a session measured at $" + c.smoke_session_usd + " does not fit the $" + c.session_allowance_usd + " session allowance; raise the allowance or trim the task");
   if (c.runner.kind === "h2h" && c.runner.per_session_cap_usd !== undefined && c.runner.per_session_cap_usd > c.session_allowance_usd) bad("E_LOOP_TRY_CAP", "runner.per_session_cap_usd ($" + c.runner.per_session_cap_usd + ") exceeds session_allowance_usd ($" + c.session_allowance_usd + ")");
   const smokeStep = smoke + stepVm;
-  const minGridStep = c.models.length * allow + stepVm;
+  const reviewArmsPerRound = c.runner.kind === "review-units" && c.baseline_seeding !== "per-arm" ? c.arms.length : 1;
+  const minGridStep = c.models.length * reviewArmsPerRound * allow + stepVm;
   let worst: number;
   let seedingWorst: number | undefined;
   let seedingExpected: number | undefined;
