@@ -7,7 +7,7 @@ author: GEVA-65
 model: anthropic/claude-opus-5-5
 captain: GSTA-2
 date: 2026-10-31
-status: open
+status: done
 supersedes: [2026-10-30-gsta-51-lanea-shakedown-prereg-addendum]
 links:
   - 2026-10-30-gsta-42-lanea-shakedown-prereg

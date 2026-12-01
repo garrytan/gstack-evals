@@ -7,7 +7,7 @@ author: GEVA-561
 model: anthropic/claude-opus-5-5
 captain: GEVA-2
 date: 2026-11-19
-status: open
+status: done
 links:
   - 2026-11-15-geva-538-skill-pack-h2h-prereg
   - https://github.com/garrytan/gstack/tree/5afef04e31de1cb30c727c7f827bdd729d04713e/cso

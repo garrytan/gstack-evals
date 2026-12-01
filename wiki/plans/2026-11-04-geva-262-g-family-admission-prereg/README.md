@@ -7,7 +7,7 @@ author: GEVA-262
 model: anthropic/claude-opus-5-5
 captain: GEVA-2
 date: 2026-11-04
-status: open
+status: done
 links:
   - 2026-11-03-geva-225-outcome-per-skill-plan
   - lanes/real-outcome/score/analysis.ts

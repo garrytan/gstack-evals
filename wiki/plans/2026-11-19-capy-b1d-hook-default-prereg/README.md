@@ -6,7 +6,7 @@ summary: "gstack main at 5afef04, hooks on by default, with B1's prove-it, unatt
 author: capy-b1d
 model: anthropic/claude-opus-5-5
 date: 2026-11-19
-status: open
+status: done
 links:
   - 2026-11-18-capy-b1c-project-route-prereg
   - 2026-11-18-capy-b1c-project-route-results

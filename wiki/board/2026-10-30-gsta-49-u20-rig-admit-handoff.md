@@ -7,7 +7,7 @@ author: GSTA-49
 model: anthropic/claude-opus-5-5
 captain: GSTA-2
 date: 2026-10-30
-status: open
+status: done
 links:
   - 2026-10-28-gsta-8-ci-evals-e2e-plan
   - 2026-10-30-gsta-42-lanea-shakedown-prereg

@@ -7,7 +7,7 @@ author: GSTA-13
 model: anthropic/claude-opus-5-5
 captain: GSTA-2
 date: 2026-10-28
-status: open
+status: done
 links:
   - 2026-10-28-gsta-13-lanea-quick-office-hours-diet-prereg
   - quick/lanea-quick/

@@ -7,7 +7,7 @@ author: GEVA-168
 model: anthropic/claude-opus-5-5
 captain: GEVA-2
 date: 2026-11-02
-status: open
+status: done
 links:
   - 2026-11-02-geva-152-r3-amendment
   - 2026-11-01-geva-101-r48-follow-ups-prereg

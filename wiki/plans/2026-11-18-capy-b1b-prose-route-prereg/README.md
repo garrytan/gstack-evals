@@ -6,7 +6,7 @@ summary: "B1's prove-it skill named in prose, not typed: in gstack's CLAUDE.md r
 author: capy-b1b
 model: anthropic/claude-opus-5-5
 date: 2026-11-18
-status: open
+status: done
 links:
   - 2026-11-17-geva-547-delivery-route-prereg
   - 2026-11-18-geva-548-delivery-route-results

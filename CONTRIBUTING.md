@@ -41,7 +41,7 @@ These need extra care, and we look at them closely: network calls, reading secre
 
 The rig is built and tested on Linux, and CI runs on Ubuntu. Other platforms are untested.
 
-Windows and Gemini get minimal support. We accept reports for them when they come with a repro on current main, but fixes are low priority and may not come.
+Windows and the native Gemini CLI host get minimal support; Gemini models evaluated as subjects or judges through OpenRouter (such as Gemini 4 Neon and Gemini 4 Carbon) are supported under the Linux rig and model policy. We accept reports for Windows or a native Gemini CLI host when they come with a repro on current main, but fixes are low priority and may not come.
 
 ## Ideas for evals
 

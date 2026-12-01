@@ -7,7 +7,7 @@ author: GEVA-390
 model: anthropic/claude-opus-5-5
 captain: GEVA-2
 date: 2026-11-07
-status: open
+status: done
 links:
   - 2026-11-07-geva-387-e2-autoplan-exposure-prereg
   - 2026-11-07-geva-384-r61-autoplan-gate-results

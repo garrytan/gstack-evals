@@ -7,7 +7,7 @@ author: GEVA-537
 model: anthropic/claude-opus-5-5
 captain: GEVA-2
 date: 2026-11-15
-status: open
+status: done
 supersedes:
   - 2026-11-11-geva-522-eng-review-build-read-prereg
 links:

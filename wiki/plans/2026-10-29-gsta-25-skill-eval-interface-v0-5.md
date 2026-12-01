@@ -7,7 +7,7 @@ author: GSTA-25
 model: anthropic/claude-opus-5-5
 captain: GSTA-2
 date: 2026-10-29
-status: open
+status: done
 supersedes:
   - 2026-10-28-gsta-3-skill-eval-interface-v0-4
 links:

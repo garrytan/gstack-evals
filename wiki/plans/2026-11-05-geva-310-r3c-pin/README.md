@@ -7,7 +7,7 @@ author: GEVA-310
 model: anthropic/claude-opus-5-5
 captain: GEVA-2
 date: 2026-11-05
-status: open
+status: done
 links:
   - 2026-11-05-geva-284-r3c-calibrated
   - 2026-11-04-geva-273-r3b-pin

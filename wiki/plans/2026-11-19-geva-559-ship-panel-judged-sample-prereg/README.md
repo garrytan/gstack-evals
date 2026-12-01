@@ -7,7 +7,7 @@ author: GEVA-559
 model: anthropic/claude-opus-5-5
 captain: GEVA-2
 date: 2026-11-19
-status: open
+status: done
 links:
   - https://github.com/garrytan/gstack/blob/5afef04e31de1cb30c727c7f827bdd729d04713e/docs/review-policy.md
   - https://github.com/garrytan/gstack/blob/5afef04e31de1cb30c727c7f827bdd729d04713e/review/sections/review-army.md

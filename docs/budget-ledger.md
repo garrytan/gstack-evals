@@ -124,7 +124,7 @@ The workflow's local ledger is the lease's journal, and the ledger cannot see ac
 
 ## On Capy
 
-Keep the local ledger at its default under `~/.capy/work/gstack-evals/`. A record that holds no program may sit on your Captain drive, for example `GSTACK_EVALS_LEDGER_RECORD=~/.capy/drive/<captain drive>/ledger-record`. A program's record may not: the drive is a FUSE mount that every crew machine shares, so envelope entries are refused there, and the record lives on the program's envelope host (Program envelopes). The local ledger file is the run's journal of reservations. If the machine is replaced, its lease stays reserved until `ledger reconcile` records the owner's settlement.
+Keep the local ledger at its default on the run host (for example `~/.capy/work/gstack-evals/` on Capy). A record that holds no program may sit on a shared durable path outside any single machine's checkout, pointed to with `GSTACK_EVALS_LEDGER_RECORD`. A program's record may not sit on a shared FUSE mount: envelope entries are refused there, so a program's record must live on the local disk of its envelope host (Program envelopes). The local ledger file is the run's journal of reservations. If the machine is replaced, its lease stays reserved until `ledger reconcile` records the owner's settlement.
 
 ## In code
 

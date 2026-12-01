@@ -18,6 +18,9 @@ on:
       - src/adapters/**
       - src/runner/**
       - src/rig/**
+      - src/workbench/**
+      - src/judge/**
+      - src/archive/**
       - lanes/**
       - schema/**
       - docker/**
@@ -28,6 +31,9 @@ on:
       - tests/adapters/**
       - tests/proxy/**
       - tests/rig/**
+      - tests/workbench/**
+      - tests/judge/**
+      - tests/archive/**
       - .github/workflows/**
   push:
     branches: [main]
@@ -36,6 +42,9 @@ on:
       - src/adapters/**
       - src/runner/**
       - src/rig/**
+      - src/workbench/**
+      - src/judge/**
+      - src/archive/**
       - lanes/**
       - schema/**
       - docker/**
@@ -46,6 +55,9 @@ on:
       - tests/adapters/**
       - tests/proxy/**
       - tests/rig/**
+      - tests/workbench/**
+      - tests/judge/**
+      - tests/archive/**
       - .github/workflows/**
   workflow_dispatch:
 

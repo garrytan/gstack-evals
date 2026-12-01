@@ -7,7 +7,7 @@ author: GEVA-547
 model: anthropic/claude-opus-5-5
 captain: GEVA-2
 date: 2026-11-17
-status: open
+status: done
 links:
   - 2026-11-17-geva-545-agent-skills-category-map
   - 2026-11-09-geva-448-harness-mechanics-prereg

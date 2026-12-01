@@ -7,7 +7,7 @@ author: GSTA-9
 model: anthropic/claude-opus-5-5
 captain: GSTA-2
 date: 2026-10-28
-status: open
+status: done
 links:
   - src/cli.ts
   - src/errors/codes.ts
