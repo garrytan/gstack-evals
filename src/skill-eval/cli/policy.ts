@@ -12,9 +12,9 @@
 // Every model must also be routable by the metering proxy (a route for its provider and a price row), or its spend could
 // not be held against a cap; a policy may list a model before the proxy can route it.
 //
-// The default gives Sonnet 5.5 the roles of the other current models, judge included (Garry, 2026-10-29). The judge is
-// chosen per preregistration; the Opus 5.5 preference is stated in docs/skill-eval.md, not enforced here. A caller's
-// own policy sets its own roles.
+// The default policy lists current-generation frontier models alongside retained frozen-plan rows. Default judges are
+// claude-opus-5-5 for OpenAI and OpenRouter subjects and gpt-6.1-sol for Anthropic subjects; familyOf compares upstream
+// lab prefixes across OpenRouter so same-lab judging is refused. A caller's own policy sets its own roles.
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -121,9 +121,12 @@ export function modelProblem(loaded: LoadedPolicy, model: string, role: Role, op
 
 export const providerOf = (loaded: LoadedPolicy, model: string): PolicyProvider | null => loaded.policy.models[model]?.provider ?? null;
 
-/** The family the judge rule compares: the provider, except that an OpenRouter id whose prefix is a policy provider belongs to that provider (openai/gpt-6.1-sol is openai; particle-1 and DeepSeek stay openrouter). */
-export const familyOf = (loaded: LoadedPolicy, model: string): PolicyProvider | null => {
+/** The model family the judge rule compares: the provider for direct routes (anthropic, openai), and the upstream lab prefix for OpenRouter routes (google/gemini-4-neon and google/gemini-4-carbon are both google, openai/gpt-6.1-sol is openai, x-ai/grok-4.7 is x-ai, particle-ai/particle-1 is particle-ai). */
+export const familyOf = (loaded: LoadedPolicy, model: string): string | null => {
   const provider = providerOf(loaded, model);
-  const prefix = model.split("/")[0] as PolicyProvider;
-  return provider === "openrouter" && model.includes("/") && PROVIDERS.includes(prefix) ? prefix : provider;
+  if (provider !== "openrouter" || !model.includes("/")) return provider;
+  const parts = model.toLowerCase().split("/").filter(Boolean);
+  const lab = parts[0] === "openrouter" && parts.length > 2 ? parts[1] : parts[0];
+  if (!lab) return provider;
+  return lab === "xai" ? "x-ai" : lab;
 };

@@ -176,6 +176,14 @@ describe("blinding", () => {
     const plain = buildPackets({ judge: "openai/gpt-6.2-astra", manifest: { ...manifest, items: [{ id: "c", arm: "none", text: code, anchor: null }, ...manifest.items.slice(2)] }, manifestSha: "0".repeat(64), rubric: "r", judgeLabels: { path: "l", sha256: "1".repeat(64) }, effort: "medium", maxTokens: 10, frozen: null });
     expect(Object.values(plain.prompts).join("\n")).toContain(code);
     expect(buildPackets({ judge: "openai/gpt-6.2-astra", manifest, manifestSha: "0".repeat(64), rubric: "r", judgeLabels: { path: "l", sha256: "1".repeat(64) }, effort: "medium", maxTokens: 10, frozen: null }).receipt.floor).toBe(100);
+
+    // Google family-level exclusion between judge and scored subject: Neon and Carbon never score each other or themselves.
+    const score = (judge: string, scores: string[]) =>
+      buildPackets({ judge, manifest: { ...manifest, scores }, manifestSha: "0".repeat(64), rubric: "r", judgeLabels: { path: "l", sha256: "1".repeat(64) }, effort: "medium", maxTokens: 10, frozen: null });
+    expect(() => score("google/gemini-4-neon", ["google/gemini-4-carbon"])).toThrow("same lab");
+    expect(() => score("google/gemini-4-carbon", ["google/gemini-4-neon"])).toThrow("same lab");
+    expect(() => score("google/gemini-4-neon", ["google/gemini-4-neon"])).toThrow("same lab");
+    expect(score("anthropic/claude-opus-5-5", ["google/gemini-4-neon"]).receipt.scores).toEqual(["google/gemini-4-neon"]);
   });
 });
 
