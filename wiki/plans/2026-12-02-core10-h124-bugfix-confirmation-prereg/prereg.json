@@ -3,7 +3,7 @@
   "id": "2026-12-02-core10-h124-bugfix-confirmation-prereg",
   "date_utc": "2026-12-02",
   "frame_file": "frame.json",
-  "frame_sha256": "a5a5ff9699907b76bb8137785f77d2c252984209d3e081cb8a755adeea82a7eb",
+  "frame_sha256": "ef8fcf053acc2fa8af1e928d4f8ce1680e4f9e201d7c306504e3c06834d45115",
   "seeds": {
     "draw_seed": 2343114571,
     "order_seed": 3832075497,
@@ -126,7 +126,8 @@
     },
     "repo_cap_per_stratum": 3,
     "python_interface_policy": "primary draw uses non-_interface tasks only; _interface tasks enter in deterministic fallback order only if Tier 1 yields fewer than 70 (60 primary + 10 reserves) oracle-clean units",
-    "repo_cap_key": "canonical_repo"
+    "repo_cap_field": "canonical_repo",
+    "python_shortfall_policy": "If Tier 1 + Tier 2 yields 60..69 oracle-clean units, proceed with 60 primary units and the available reserves; if fewer than 60 primary units pass oracle screening before any paid session runs, pause and amend the frame rather than running unbalanced."
   },
   "scoring_and_analysis": {
     "judge": "none",
@@ -155,9 +156,13 @@
       "mdd_two_sided_alpha005_power80": {
         "at_p_disc_014": 0.096,
         "at_p_disc_017": 0.105,
-        "pilot_dev_upper_ci95_pp": 30.6
+        "dev_slice_bug_point_pp": 8.33,
+        "dev_slice_bug_ci95_pp": [
+          -16.67,
+          30.56
+        ]
       },
-      "cluster_key": "canonical_repo"
+      "cluster_field": "canonical_repo"
     },
     "co_primary_guardrails": [
       "total_regression_rate (fix_broke + no_fix_broke)",
@@ -187,11 +192,11 @@
     "outcomes": [
       {
         "verdict": "SHIP core10-h124 to main",
-        "condition": "core10-h124 does not trail core10-main on clean_fix (point estimate core10-h124 >= core10-main) AND either (i) beats none on clean_fix (p < 0.05, or delta >= +3pp with lower 95% CI > -3pp) OR (ii) holds parity with none (lower 95% CI >= -5pp) while reducing both mean non-test diff lines and total regression rate below none, without dropping tests_added by > 5pp and keeping $/clean_fix <= none"
+        "condition": "core10-h124 does not trail core10-main on clean_fix by > 3pp (and 95% CI for core10-h124 - core10-main is not wholly below 0), AND either (a) beats none on clean_fix (final two-sided p < 0.049 under O'Brien-Fleming spending, or exploratory practical bar delta >= +3pp with lower 95% CI > -3pp) OR (b) holds parity with none (lower 95% CI >= -5pp) while reducing mean non-test diff lines and total regression rate below none, without dropping tests_added by > 5pp and keeping $/clean_fix <= none"
       },
       {
         "verdict": "SHIP core10-main only (drop hook)",
-        "condition": "core10-h124 trails core10-main on clean_fix (point estimate core10-h124 < core10-main), OR core10-h124 drops tests_added by > 5pp without meeting the clean_fix gain criterion over none"
+        "condition": "core10-h124 trails core10-main on clean_fix by > 3pp (or with 95% CI wholly below 0), OR core10-h124 drops tests_added by > 5pp without meeting the clean_fix gain bar over none"
       },
       {
         "verdict": "HOLD / why-null / cut-candidate",
@@ -223,7 +228,7 @@
       "multilang": 30,
       "python": 30
     },
-    "selection": "first 30 per stratum in order_seed order",
+    "selection": "Wave 1 runs the first 30 order-seeded units per stratum across the 3 shards and pauses before dispatching Wave 2 (units 31..60 per stratum)",
     "other_looks": 0,
     "stop_bounds": {
       "obrien_fleming_two_sided_p": 0.003,
@@ -233,7 +238,7 @@
       "harm_two_sided_p": 0.05,
       "min_hook_exposure": 0.5,
       "max_gap_rate": 0.1,
-      "action_on_stop": "stop early for efficacy, harm, exposure failure, or gap failure; otherwise complete to N=120"
+      "early_stop_verdict_mapping": "O'Brien-Fleming efficacy stop (p < 0.003) evaluates Rule 1 at N=60; harm stop (<= -10pp, p < 0.05) triggers Rule 2/3; exposure (<50%) or gap (>10%) breach halts as INCOMPLETE; otherwise dispatch Wave 2 to complete N=120."
     }
   },
   "operations": {
@@ -261,7 +266,8 @@
     "immediate_unit_eviction": true,
     "docker_prune_cadence_units": 4,
     "ubi_idle_timeout": 0,
-    "backup_policy": "encrypted off-host archive verified by sha256 manifest before VM teardown"
+    "backup_policy": "encrypted off-host archive verified by sha256 manifest before VM teardown",
+    "ubi_run_timeout_s": 28800
   },
   "budget_usd": {
     "expected_api": 205,

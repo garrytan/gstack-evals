@@ -10,7 +10,12 @@
     "mint_method": "crypto.randomBytes(12) -> 3x uint32be on 2026-12-02",
     "walk_sort_rule": "sha256(draw_seed + ':' + bucket + ':' + id) ascending",
     "execution_order_rule": "sha256(order_seed + ':' + stratum + ':' + id) ascending",
-    "arm_order_rule": "sha256(order_seed + ':arm-order:' + id) mod 6 over the 6 permutations of [core10-h124, core10-main, none]"
+    "arm_order_rule": "sha256(order_seed + ':arm-order:' + id) mod 6 over the 6 permutations of [core10-h124, core10-main, none]",
+    "walk_sort_buckets": {
+      "multilang": "multilang",
+      "python_primary": "python-primary",
+      "python_fallback_interface": "python-fallback-interface"
+    }
   },
   "targets": {
     "primary_n": 120,
@@ -86,7 +91,8 @@
       "python_vs_exclusions": 0,
       "multilang_vs_python_ids": 0,
       "multilang_vs_python_repos": 0
-    }
+    },
+    "scope_note": "Zero overlap is enforced and verified against the four named confirmation and tuning inventories (112 prior MultiLang ordinary units including the 20-unit development slice, weekly-stable 80+3 and 130-task sets plus 60 routing fixtures, and 70 r3b-opus tasks). Task creation dates (2025-02 to 2026-07) largely predate Opus 5.5's training cutoff, and some candidates appeared in earlier unrelated routing or harness diagnostics not used to tune core10-h124."
   },
   "license_policy": {
     "allowed_spdx": [
