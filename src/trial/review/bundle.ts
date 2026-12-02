@@ -122,15 +122,39 @@ function stripBundleCore(home: string, skill: string, host: string): StripBundle
   const keep = new Set<string>();
   const queue: string[] = [];
 
-  const keepLinkParents = (relPath: string) => {
+  const keepLinkChainOnly = (relLink: string, visited: Set<string>) => {
+    let curRel: string | null = relLink;
+    for (let hops = 0; hops < 40 && curRel; hops++) {
+      if (visited.has(curRel) || isForbidden(curRel)) break;
+      const curFull = path.join(gstackReal, curRel);
+      const curSt = safeLstat(curFull);
+      if (!curSt || !curSt.isSymbolicLink()) break;
+      visited.add(curRel);
+      keep.add(curRel);
+      let nextFull: string;
+      try {
+        const linkTarget = fs.readlinkSync(curFull);
+        const curDir = fs.realpathSync(path.dirname(curFull));
+        nextFull = path.resolve(curDir, linkTarget);
+      } catch {
+        break;
+      }
+      const nextRel = toRel(nextFull);
+      if (!nextRel || isForbidden(nextRel)) break;
+      keepLinkParents(nextRel, visited);
+      curRel = nextRel;
+    }
+  };
+
+  const keepLinkParents = (relPath: string, visited: Set<string> = new Set()) => {
     const parts = relPath.split("/");
     let acc = "";
     for (let i = 0; i < parts.length - 1; i++) {
       acc = acc ? acc + "/" + parts[i] : parts[i]!;
       const pFull = path.join(gstackReal, acc);
       const pSt = safeLstat(pFull);
-      if (pSt && pSt.isSymbolicLink() && !keep.has(acc) && !isForbidden(acc)) {
-        addEntry(acc);
+      if (pSt && pSt.isSymbolicLink() && !isForbidden(acc)) {
+        keepLinkChainOnly(acc, visited);
       }
     }
   };
@@ -142,45 +166,64 @@ function stripBundleCore(home: string, skill: string, host: string): StripBundle
     const st = safeLstat(full);
     if (!st) return;
     if (st.isDirectory() && !st.isSymbolicLink()) return;
+    if (!st.isSymbolicLink()) {
+      let realRel = clean;
+      try {
+        const resolved = fs.realpathSync(full);
+        const r = toRel(resolved);
+        if (!r || isForbidden(r)) return;
+        realRel = r;
+      } catch {
+        return;
+      }
+      keepLinkParents(clean);
+      if (realRel !== clean) {
+        addEntry(realRel);
+        return;
+      }
+      if (keep.has(clean)) return;
+      keep.add(clean);
+      queue.push(clean);
+      return;
+    }
     if (keep.has(clean)) return;
     keep.add(clean);
     keepLinkParents(clean);
-    if (st.isSymbolicLink()) {
-      const visited = new Set<string>([clean]);
-      let curFull = full;
-      for (let hops = 0; hops < 40; hops++) {
-        let nextFull: string;
-        try {
-          const linkTarget = fs.readlinkSync(curFull);
-          const curDir = fs.realpathSync(path.dirname(curFull));
-          nextFull = path.resolve(curDir, linkTarget);
-        } catch {
-          break;
-        }
-        const nextRel = toRel(nextFull);
-        if (!nextRel || isForbidden(nextRel)) break;
-        keepLinkParents(nextRel);
-        const nextSt = safeLstat(nextFull);
-        if (!nextSt) break;
-        if (nextSt.isSymbolicLink()) {
-          if (visited.has(nextRel)) break;
-          visited.add(nextRel);
-          keep.add(nextRel);
-          curFull = nextFull;
-          continue;
-        }
-        try {
-          const resolved = fs.realpathSync(nextFull);
-          const resolvedRel = toRel(resolved);
-          if (resolvedRel && !isForbidden(resolvedRel)) addTree(resolved, true);
-        } catch {
-          // Broken symlink target is ignored.
-        }
+    const visited = new Set<string>([clean]);
+    let curFull = full;
+    for (let hops = 0; hops < 40; hops++) {
+      let nextFull: string;
+      try {
+        const linkTarget = fs.readlinkSync(curFull);
+        const curDir = fs.realpathSync(path.dirname(curFull));
+        nextFull = path.resolve(curDir, linkTarget);
+      } catch {
         break;
       }
-      return;
+      const nextRel = toRel(nextFull);
+      if (!nextRel || isForbidden(nextRel)) break;
+      const nextSt = safeLstat(nextFull);
+      if (!nextSt) break;
+      if (nextSt.isSymbolicLink()) {
+        keepLinkParents(nextRel);
+        if (visited.has(nextRel)) break;
+        visited.add(nextRel);
+        keep.add(nextRel);
+        curFull = nextFull;
+        continue;
+      }
+      try {
+        const resolved = fs.realpathSync(nextFull);
+        const resolvedRel = toRel(resolved);
+        if (!resolvedRel || isForbidden(resolvedRel)) break;
+        keepLinkParents(nextRel);
+        if (nextSt.isDirectory()) addTree(resolved, true);
+        else addEntry(resolvedRel);
+      } catch {
+        // Broken symlink target is ignored.
+      }
+      break;
     }
-    queue.push(clean);
   };
 
   const addTree = (dirOrFile: string, skipTmpl: boolean) => {
@@ -428,7 +471,7 @@ function stripBundleCore(home: string, skill: string, host: string): StripBundle
         const anchor = cdRel ? path.resolve(path.dirname(full), cdRel) : path.dirname(full);
         pushFirstShellHelper([path.resolve(anchor, sub), path.join(gstackReal, sub), path.join(gstackReal, "bin", sub)]);
       }
-      for (const m of codeLines.matchAll(/(?:^[ \t]*|[;&|({][ \t]*|\b(?:then|else|do)[ \t]+)(?:\.|source)[ \t]+(?:"([^"\n]+)"|'([^'\n]+)'|([^\s;|&)]+))/gm)) {
+      for (const m of codeLines.matchAll(/(?:^[ \t]*|[;&|({][ \t]*|\b(?:then|else|do)[ \t]+)(?:\.|source)[ \t]+(?:"([^"\n]+)"|'([^'\n]+)'|([^\s;|&)<>]+))/gm)) {
         const raw = m[1] || m[2] || m[3] || "";
         if (!raw.endsWith(".sh") || !raw.includes("/")) continue;
         const candidates: string[] = [];

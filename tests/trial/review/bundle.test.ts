@@ -637,6 +637,7 @@ describe("gstack arm bundle stripping (Wave A1)", () => {
       );
       write(root, "lib/deps/common.sh", "nested_common() { echo nested-ok; }\n", 0o755);
       write(root, "lib/deps/sub.sh", "nested_sub() { echo sub-ok; }\n", 0o755);
+      write(root, "lib/setup-redir.sh", "redir_helper() { echo redir-ok; }\n", 0o755);
       write(
         root,
         "bin/gstack-nested-sh",
@@ -646,19 +647,29 @@ describe("gstack arm bundle stripping (Wave A1)", () => {
           "if true; then",
           '  source "./lib/deps/common.sh"',
           '  . "$1/lib/deps/sub.sh"',
+          "  source ./lib/setup-redir.sh>/dev/null",
           "fi",
           "nested_common",
           "nested_sub",
+          "redir_helper",
         ].join("\n") + "\n",
         0o755,
       );
       write(root, "lib/real-target.ts", "export const targetVal = () => 'chain-ok';\n");
       symlinkSync("./real-target.ts", join(root, "lib/hop-two.ts"));
       symlinkSync("./hop-two.ts", join(root, "lib/hop-one.ts"));
+      write(root, "lib/real-dir/used.ts", "export const usedVal = () => 'dir-link-ok';\n");
+      write(root, "lib/real-dir/unused.ts", "export const unusedVal = () => 'must-strip';\n");
+      symlinkSync("./real-dir", join(root, "lib/alias-dir"));
       write(
         root,
         "bin/gstack-symlink-bin",
-        "#!/usr/bin/env -S bun --no-env-file --config=/dev/null\nimport { targetVal } from '../lib/hop-one';\nconsole.log(targetVal());\n",
+        [
+          "#!/usr/bin/env -S bun --no-env-file --config=/dev/null",
+          "import { targetVal } from '../lib/hop-one';",
+          "import { usedVal } from '../lib/alias-dir/used';",
+          "console.log(targetVal() + ':' + usedVal());",
+        ].join("\n") + "\n",
         0o755,
       );
       symlinkSync("./loop-b.ts", join(root, "lib/loop-a.ts"));
@@ -684,16 +695,20 @@ describe("gstack arm bundle stripping (Wave A1)", () => {
 
       expect(existsSync(join(root, "lib/deps/common.sh"))).toBe(true);
       expect(existsSync(join(root, "lib/deps/sub.sh"))).toBe(true);
+      expect(existsSync(join(root, "lib/setup-redir.sh"))).toBe(true);
       const shRun = spawnSync("bash", [join(root, "bin/gstack-nested-sh"), root], { cwd: root, encoding: "utf8" });
       expect(shRun.status).toBe(0);
-      expect(shRun.stdout.trim()).toBe("nested-ok\nsub-ok");
+      expect(shRun.stdout.trim()).toBe("nested-ok\nsub-ok\nredir-ok");
 
       expect(existsSync(join(root, "lib/hop-one.ts"))).toBe(true);
       expect(existsSync(join(root, "lib/hop-two.ts"))).toBe(true);
       expect(existsSync(join(root, "lib/real-target.ts"))).toBe(true);
+      expect(existsSync(join(root, "lib/alias-dir/used.ts"))).toBe(true);
+      expect(existsSync(join(root, "lib/real-dir/used.ts"))).toBe(true);
+      expect(existsSync(join(root, "lib/real-dir/unused.ts"))).toBe(false);
       const linkRun = spawnSync(process.execPath, [join(root, "bin/gstack-symlink-bin")], { encoding: "utf8" });
       expect(linkRun.status).toBe(0);
-      expect(linkRun.stdout.trim()).toBe("chain-ok");
+      expect(linkRun.stdout.trim()).toBe("chain-ok:dir-link-ok");
 
       expect(existsSync(join(root, "test/secret.ts"))).toBe(false);
       expect(existsSync(join(root, ".git"))).toBe(false);
