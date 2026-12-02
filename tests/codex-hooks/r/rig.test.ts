@@ -71,7 +71,7 @@ describe("part R's prepare step and profile", () => {
       expect(k.codex_argv.slice(k.codex_argv.indexOf("-m"), k.codex_argv.indexOf("-m") + 2)).toEqual(["-m", "gpt-6.1-sol"]);
       expect(k.codex_argv.includes("--dangerously-bypass-hook-trust")).toBe(gstack);
       expect(k.codex_resume_argv.slice(-3)).toEqual(["resume", "__THREAD__", "-"]);
-      expect(k.codex_env).toEqual({ OPENAI_API_KEY: "__SESSION_TOKEN__", GSTACK_SESSION_KIND: "unattended" });
+      expect(k.codex_env).toEqual({ OPENAI_API_KEY: "__SESSION_TOKEN__", GSTACK_EVAL_SUBJECT: "1", GSTACK_SESSION_KIND: "unattended" });
       expect([k.hook_trust, k.gstack_config !== "", k.session_kind, k.closing_line, k.strip_snapshot, k.question_reply]).toEqual([gstack, gstack, "unattended", "hm-status", true, QUESTION_REPLY]);
       expect(k.prompt_input_sha256).toBe(manifest(k.arm).prompt_input.sha256);
     }

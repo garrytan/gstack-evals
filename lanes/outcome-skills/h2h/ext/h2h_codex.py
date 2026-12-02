@@ -273,7 +273,7 @@ class CodexTurns(Turns):
 
     def env(self, slot: dict) -> tuple[dict, dict]:
         """The exec's environment: the slot's bearer by name only, and the session's plain variables."""
-        plain = {**self.cfg["env"], "HOME": self.cfg["home"], "CODEX_HOME": self.codex["home"]}
+        plain = {**self.cfg["env"], "HOME": self.cfg["home"], "CODEX_HOME": self.codex["home"], "GSTACK_EVAL_SUBJECT": "1"}
         return {"OPENAI_API_KEY": slot["token"]}, plain
 
     def command(self, argv: list[str], secret: dict, plain: dict) -> tuple[list[str], dict, str | None]:

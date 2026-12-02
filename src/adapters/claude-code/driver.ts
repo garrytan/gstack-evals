@@ -120,6 +120,7 @@ import type { ContractTask } from "../../skill-eval/contract/tasks.ts";
 import type { AgentSession } from "../../trial/sandbox.ts";
 import type { AgentDriver, AgentOutcome } from "../../trial/trial.ts";
 import { DEFAULT_MAX_OUTPUT_TOKENS } from "../../runner/proxy/metering-proxy.ts";
+import { EVAL_SUBJECT_ENV } from "../../trial/env.ts";
 import type { SessionEnd, Termination, TokenUsage } from "../../types.ts";
 import { parseClaudeCode, skillUse, type SkillRef } from "../../grade/transcript.ts";
 import { UserSim } from "../../usersim/sim.ts";
@@ -229,6 +230,7 @@ export function claudeCodeEnv(o: Pick<ClaudeCodeOptions, "model" | "provider" | 
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
     DISABLE_AUTOUPDATER: "1",
     DISABLE_TELEMETRY: "1",
+    [EVAL_SUBJECT_ENV]: "1",
     ...(o.sessionKind ? { GSTACK_SESSION_KIND: o.sessionKind } : {}),
     ...(o.skillGateDeadlineMs ? { GSTACK_SKILL_GATE_DEADLINE_MS: String(o.skillGateDeadlineMs) } : {}),
     ...(o.disable1mContext ? { CLAUDE_CODE_DISABLE_1M_CONTEXT: "1" } : {}),

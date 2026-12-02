@@ -28,7 +28,7 @@ test("every s-* arm's config names the Codex host block, part S's limits and the
     expect([c.continuation, c.done_rule, c.continuation_cap, c.no_answer]).toEqual([P.texts.continuation, P.done_rule, P.continuation_cap, P.texts.question_reply]);
     expect(c.turns.some((t) => t.includes("Fix the parser."))).toBe(true);
     expect(c.home_rule).toBe(extHomeRule(arm));
-    expect(c.env).toEqual({ HOME: "/root", GSTACK_TELEMETRY_SOURCE: "eval" });
+    expect(c.env).toEqual({ HOME: "/root", GSTACK_TELEMETRY_SOURCE: "eval", GSTACK_EVAL_SUBJECT: "1" });
   }
   expect(S_ARMS.map(extHomeRule)).toEqual(["none", "gstack", "gstack", "pack", "pack", "pack", "pack"]);
 });

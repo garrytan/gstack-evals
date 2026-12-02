@@ -34,7 +34,7 @@ const ROOT = join(import.meta.dir, "../../../..");
 export const H2H_CLAUDE = process.env.H2H_CLAUDE_BIN ?? join(homedir(), ".capy/work/h2h-s/claude/claude-2.1.325/package/claude");
 /** Claude Code's environment in every arm: pfchecks' fixed block, the todo tools Claude Code withholds from Opus 5.5 by
  *  default (DEVIATIONS.md, 2026-11-16) and prereg.json's env. */
-export const claudeEnv = (p: H2hPrereg = readPrereg()): Record<string, string> => ({ CLAUDE_CONFIG_DIR: "/root/.claude", HOME: "/root", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", CLAUDE_CODE_MAX_OUTPUT_TOKENS: "32000", DISABLE_AUTOUPDATER: "1", DISABLE_TELEMETRY: "1", DISABLE_ERROR_REPORTING: "1", IS_SANDBOX: "1", CLAUDE_CODE_ENABLE_TODO_TOOLS: "1", ...p.env });
+export const claudeEnv = (p: H2hPrereg = readPrereg()): Record<string, string> => ({ CLAUDE_CONFIG_DIR: "/root/.claude", HOME: "/root", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", CLAUDE_CODE_MAX_OUTPUT_TOKENS: "32000", DISABLE_AUTOUPDATER: "1", DISABLE_TELEMETRY: "1", DISABLE_ERROR_REPORTING: "1", IS_SANDBOX: "1", CLAUDE_CODE_ENABLE_TODO_TOOLS: "1", ...p.env, GSTACK_EVAL_SUBJECT: "1" });
 /** _drive's quiet rule, as pfchecks runs it. */
 export const QUIET = { quiet_sec: 30, bg_wait_sec: 600 } as const;
 export const SUMMARY = "h2h-summary.json";
@@ -65,7 +65,7 @@ export function h2hConfig(i: Pick<H2hRunInput, "session" | "home" | "allowance" 
   return {
     schema: "h2h-config.v1", arm: i.session.arm, turns: t.scripted, continuation: t.continuation, done_rule: p.done_rule, continuation_cap: t.continuation_cap, no_answer: t.question_reply,
     limits: { allowance_usd: l.session_cap_usd, wall_sec: l.wall_limit_sec, max_turns: l.max_turns, ...QUIET }, disallowed_tools: [...p.disallowed_tools],
-    env: { ...claudeEnv(p), ...(kind === "B1" ? BROWSER.env : {}) }, home: i.home.dir, home_rule: i.home.home_rule,
+    env: { ...claudeEnv(p), ...(kind === "B1" ? BROWSER.env : {}), GSTACK_EVAL_SUBJECT: "1" }, home: i.home.dir, home_rule: i.home.home_rule,
   };
 }
 

@@ -81,7 +81,7 @@ test("runCopy writes the run copy naming the session image, the pf config and th
   expect(pf.plugin).toBe(PSTACK_DIR);
   expect(pf.task_text).toStartWith("/create-formal-verification-skill ");
   expect(pf.task_text).toContain("The flag is never reset.");
-  expect(pf.env).toMatchObject({ CLAUDE_CODE_DISABLE_BUNDLED_SKILLS: "1", CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS: "2", HOME: "/root" });
+  expect(pf.env).toMatchObject({ CLAUDE_CODE_DISABLE_BUNDLED_SKILLS: "1", CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS: "2", HOME: "/root", GSTACK_EVAL_SUBJECT: "1" });
   const overlay = JSON.parse(readFileSync(join(dir, "pf.compose.yaml"), "utf8"));
   expect(overlay.services.main.volumes.map((v: any) => [v.source, v.target, v.read_only])).toEqual([[toolsVolume(), "/opt/pf-tools", true], [pstackVolume(), PSTACK_DIR, true], ["/opt/claude", "/usr/local/bin/claude", true]]);
   expect(Object.keys(overlay.volumes)).toEqual([toolsVolume(), pstackVolume()]);

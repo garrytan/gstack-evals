@@ -383,17 +383,21 @@ describe("Codex adapter pieces", () => {
     expect(argv.at(-1)).toBe("-");
     expect(argv).toContain('model_providers.gstack_evals_proxy.base_url="http://10.231.7.2:8080/s_abc/openai/v1"');
     const env = codexEnv(o);
-    expect(env).toEqual({ OPENAI_API_KEY: o.proxy.token });
-    expect(Object.keys(trialEnv("agent", env, [], {}))).toEqual(["OPENAI_API_KEY"]);
+    expect(env).toEqual({ OPENAI_API_KEY: o.proxy.token, GSTACK_EVAL_SUBJECT: "1" });
+    expect(Object.keys(trialEnv("agent", env, [], {})).toSorted()).toEqual(["GSTACK_EVAL_SUBJECT", "OPENAI_API_KEY"]);
+    const driver = hostDriver({ host: "codex", model: o.model, provider: o.provider, proxy: o.proxy, effort: o.effort, interactive: false, skill: null, out: "/tmp/unused" });
+    expect(driver.env?.GSTACK_EVAL_SUBJECT).toBe("1");
   });
 
   // Value: protects=sessionKind adds GSTACK_SESSION_KIND to the Codex agent env and unset adds none, so calibration's "no adapter sets GSTACK_SESSION_KIND" still holds; the names stay on U9's allowlist; fails_when=unset sets a kind or the name falls off the allowlist; why_new=parity with the Claude Code arm; seam=codexEnv; no_claim=none beyond protects
   test("sessionKind adds GSTACK_SESSION_KIND to the agent env, and unset adds none", () => {
     const proxy = { baseUrl: "http://10.231.7.2:8080", slot: "s_abc", token: "gse_" + "x".repeat(43) };
     expect(codexEnv({ proxy }).GSTACK_SESSION_KIND).toBeUndefined();
+    expect(codexEnv({ proxy }).GSTACK_EVAL_SUBJECT).toBe("1");
     const env = codexEnv({ proxy, sessionKind: "unattended" });
     expect(env.GSTACK_SESSION_KIND).toBe("unattended");
-    expect(Object.keys(trialEnv("agent", env, [], {})).toSorted()).toEqual(["GSTACK_SESSION_KIND", "OPENAI_API_KEY"]);
+    expect(env.GSTACK_EVAL_SUBJECT).toBe("1");
+    expect(Object.keys(trialEnv("agent", env, [], {})).toSorted()).toEqual(["GSTACK_EVAL_SUBJECT", "GSTACK_SESSION_KIND", "OPENAI_API_KEY"]);
   });
 
   // Value: protects=the effort and extra settings land as -c pairs, resume puts "resume <thread>" before the stdin dash, and an extra setting may not replace the adapter's own (the proxy provider, retries, the effort); fails_when=a setting drops out, resume lands in the wrong place, or an extra setting overrides the proxy; why_new=the effort pin and the optional extra settings; seam=codexArgs; no_claim=none beyond protects

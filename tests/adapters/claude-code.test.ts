@@ -240,8 +240,11 @@ describe("Claude Code adapter pieces", () => {
     expect(env.ANTHROPIC_API_KEY).toBeUndefined();
     for (const k of ["ANTHROPIC_MODEL", "ANTHROPIC_SMALL_FAST_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL"]) expect(env[k]).toBe("particle-ai/particle-1");
     expect(env.CLAUDE_CODE_DISABLE_BUNDLED_SKILLS).toBe("1");
+    expect(env.GSTACK_EVAL_SUBJECT).toBe("1");
     expect([env.CLAUDE_CODE_MAX_OUTPUT_TOKENS, env.CLAUDE_CODE_MAX_RETRIES]).toEqual([String(DEFAULT_MAX_OUTPUT_TOKENS), "0"]);
     expect(Object.keys(trialEnv("agent", env, [], {})).sort()).toEqual(Object.keys(env).sort());
+    const driver = hostDriver({ host: "claude", model: "particle-ai/particle-1", provider: "openrouter", proxy: { baseUrl: "http://10.231.7.2:8080/", slot: "s_abc", token: "gse_" + "x".repeat(43) }, interactive: false, skill: null, out: "/tmp/unused" });
+    expect(driver.env?.GSTACK_EVAL_SUBJECT).toBe("1");
   });
 
   // Value: protects=OpenRouter's Messages route is priced in Anthropic's usage shape, where its chat route keeps OpenAI's; fails_when=cache reads are dropped from the Messages cost or double-counted on chat; why_new=the OpenRouter /v1/messages route; seam=priceRequest's route argument, usageCost; no_claim=none beyond protects

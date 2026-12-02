@@ -19,7 +19,7 @@ import type { Category } from "../usersim/classifier.ts";
 import type { ProviderStop, SessionEnd, Termination, TokenUsage, TrialRecord } from "../types.ts";
 import { removeTree, type CleanupOptions } from "./cleanup.ts";
 import { importDelta, PLACEHOLDER, snapshot, type Delta } from "./delta.ts";
-import { DELTA_VAR, trialEnv, TrialEnvError } from "./env.ts";
+import { DELTA_VAR, EVAL_SUBJECT_ENV, trialEnv, TrialEnvError } from "./env.ts";
 import type { AgentSession, ReadOnlyMount, Sandbox, StepResult } from "./sandbox.ts";
 import { seedStateRoot, type Proactive } from "./state-root.ts";
 
@@ -218,7 +218,7 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRun> {
     }
     const stateEnv = spec.stateRoot === false ? {} : seedStateRoot(work, workPath, spec.proactive ?? "core", spec.stateConfig, spec.stateFiles, spec.stateProjectFiles);
     snapshot(work, baseline);
-    const session = sandbox.agent(task.id, { work, env: trialEnv("agent", { PATH, HOME: home, LANG: "C.UTF-8", TERM: "dumb", ...stateEnv, ...spec.agent.env }, declared, source), network: spec.network ?? null, ...(spec.root ? { root: true } : {}), ...(spec.mounts?.length ? { mounts: spec.mounts } : {}) });
+    const session = sandbox.agent(task.id, { work, env: trialEnv("agent", { PATH, HOME: home, LANG: "C.UTF-8", TERM: "dumb", [EVAL_SUBJECT_ENV]: "1", ...stateEnv, ...spec.agent.env }, declared, source), network: spec.network ?? null, ...(spec.root ? { root: true } : {}), ...(spec.mounts?.length ? { mounts: spec.mounts } : {}) });
     let outcome: AgentOutcome;
     try {
       outcome = await spec.agent.run(session, task, timeoutMs);

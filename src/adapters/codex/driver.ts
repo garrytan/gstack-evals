@@ -57,6 +57,7 @@ import { createInterface } from "node:readline";
 import type { SidecarTask } from "../../skill-eval/contract/sidecar.ts";
 import type { ContractTask } from "../../skill-eval/contract/tasks.ts";
 import type { AgentSession } from "../../trial/sandbox.ts";
+import { EVAL_SUBJECT_ENV } from "../../trial/env.ts";
 import type { AgentDriver, AgentOutcome } from "../../trial/trial.ts";
 import type { Termination, TokenUsage } from "../../types.ts";
 import { parseCodex, skillUse, type SkillRef } from "../../grade/transcript.ts";
@@ -133,7 +134,7 @@ export interface CodexArmRecord {
 
 /** The agent env the adapter adds: the slot's bearer, by the name the provider definition reads, and the session kind. */
 export function codexEnv(o: Pick<CodexOptions, "proxy" | "sessionKind">): Record<string, string> {
-  return { OPENAI_API_KEY: o.proxy.token, ...(o.sessionKind ? { GSTACK_SESSION_KIND: o.sessionKind } : {}) };
+  return { OPENAI_API_KEY: o.proxy.token, [EVAL_SUBJECT_ENV]: "1", ...(o.sessionKind ? { GSTACK_SESSION_KIND: o.sessionKind } : {}) };
 }
 
 /** The proxy provider and host settings, as -c key=value pairs whose values are TOML; Claude Code's Codex voice writes the same. */

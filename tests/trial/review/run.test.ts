@@ -274,4 +274,60 @@ describe("GEVA-109: per-arm told prefix and system prompt in the run loop (keyle
       h.proxy.stop();
     }
   }, 120_000);
+
+  test("review-units sessions inject GSTACK_EVAL_SUBJECT=1 and seed auto_escalate: off, and refuse falsy driver overrides", async () => {
+    const h = harness(() => [{ type: "text", text: "ok" }]);
+    roots.push(h.dir);
+    const s = sourceRepo();
+    const unit = { id: "garrytan/gstack#7@" + s.head.slice(0, 12), repo: "garrytan/gstack", pr: 7, head: s.head, base: s.base };
+    const repoDir = join(mkdtempSync(join(tmpdir(), "gse-immunit-")), "repo");
+    roots.push(repoDir);
+    const repo = buildUnitRepo({ unit, source: s.root, dest: repoDir });
+    const prepared: PreparedUnit = { unit, task: unitTaskId(unit), base_branch: repo.base_branch, merge_base: repo.merge_base, tree: repoDir, tree_sha256: dirTreeSha256(repoDir), instructions: repo.instructions };
+    const seenEnvs: Record<string, string>[] = [];
+    const seenConfigs: string[] = [];
+    const makeRig = (overrideEnv?: Record<string, string>): HostRig => ({
+      baseUrl: h.baseUrl, network: null, imageDigest: null,
+      bind: async (request) => h.proxy.bind(request),
+      finalize: (m) => h.proxy.finalize(m),
+      arms: { gstack: { tree_sha256: "gstack-tree", skill: null, gstack: null, plugins: [] } },
+      sandbox: () => {
+        const inner = localSandbox(() => {});
+        return {
+          ...inner,
+          agent: (taskId, opts) => {
+            seenEnvs.push({ ...opts.env });
+            seenConfigs.push(readFileSync(join(opts.work, ".gstack-home", "config.yaml"), "utf8"));
+            return inner.agent(taskId, opts);
+          },
+        };
+      },
+      judgeSandbox: () => localSandbox(() => {}),
+      egress: () => ({ open: false, detail: "test rig" }),
+      close: async () => ({ committed: 0, unknown: 0, lease_id: null }),
+      recovery: null,
+      driver: () => ({
+        ...(overrideEnv ? { env: overrideEnv } : {}),
+        async run(): Promise<AgentOutcome> {
+          return { turns: [fixture("gstack.md")], termination: { kind: "completed" }, opened: null, files_read: [], asked: [], usage: null, cost_micros: null, agent_turns: 1, loaded_bytes: null };
+        },
+      }),
+    });
+    try {
+      const okOut = durable();
+      await runReviewUnits({ host: "claude", suite: { id: "review-test", sha256: null }, units: [prepared], arms: [{ name: "gstack", told: "gstack" }], models: [OPUS], passes: 1, parallel: 1, timeoutS: 120, cap: 50_000_000, runId: "review-imm-ok", out: okOut, date: "2026-12-02", policy, keyBase: { image_digest: null, recipe: "test", host_version: null, adapter_sha256: "test", isolation: "process" }, journal: null, env: {} }, makeRig());
+      expect(seenEnvs).toHaveLength(1);
+      expect(seenEnvs[0]!.GSTACK_EVAL_SUBJECT).toBe("1");
+      expect(seenConfigs[0]).toContain("auto_escalate: off\n");
+
+      const badOut = durable();
+      const bad = await runReviewUnits({ host: "claude", suite: { id: "review-test", sha256: null }, units: [prepared], arms: [{ name: "gstack", told: "gstack" }], models: [OPUS], passes: 1, parallel: 1, timeoutS: 120, cap: 50_000_000, runId: "review-imm-bad", out: badOut, date: "2026-12-02", policy, keyBase: { image_digest: null, recipe: "test", host_version: null, adapter_sha256: "test", isolation: "process" }, journal: null, env: {} }, makeRig({ GSTACK_EVAL_SUBJECT: "0" }));
+      expect(seenEnvs).toHaveLength(1);
+      expect(bad.outcomes["gstack-opus"]?.incomplete).toBe(1);
+      const badJournal = readReviewJournal(badOut);
+      expect([...badJournal.values()][0]!.record.termination).toEqual({ kind: "missing", code: "E_TASKS_INVALID" });
+    } finally {
+      h.proxy.stop();
+    }
+  }, 120_000);
 });

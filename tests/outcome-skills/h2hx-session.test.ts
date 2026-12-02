@@ -75,7 +75,8 @@ describe("parts P and L on the Claude Code path", () => {
     expect(c.turns.length).toBe((BASE.entries["gstack-oneline"]?.bug ?? []).length);
     expect(c.limits).toMatchObject({ allowance_usd: 5, wall_sec: 5400, max_turns: 300 });
     expect(c.generations).toBe(true);
-    expect(c.env).toMatchObject({ ...X.gstack_config.env, CLAUDE_CONFIG_DIR: "/root/.claude" });
+    expect(c.env).toMatchObject({ ...X.gstack_config.env, CLAUDE_CONFIG_DIR: "/root/.claude", GSTACK_EVAL_SUBJECT: "1" });
+    expect(extClaudeConfig({ session: planned("p-gstack-oneline", "h2hx-p-pilot"), home }, "Fix the parser.", "O", X, { ...BASE, env: { ...BASE.env, GSTACK_EVAL_SUBJECT: "0" } }).env.GSTACK_EVAL_SUBJECT).toBe("1");
     expect(c.home_rule).toBe("gstack");
     expect(() => extClaudeConfig({ session: planned("p-gstack", "h2hx-p-pilot"), home }, "x", "O")).toThrow(/^E_H2H_SESSION_INPUT the home is arm p-gstack-oneline's/);
     expect(() => extClaudeConfig({ session: planned("s-none", "h2hx-s-pilot"), home: nullHome("s-none") }, "x", "O")).toThrow(/^E_H2HX_INPUT arm s-none runs in Codex/);
