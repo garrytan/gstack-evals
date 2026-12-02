@@ -16,8 +16,8 @@ links:
   - https://github.com/garrytan/gstack/commit/f1f0a08be9bb9911e3483150b62b8f4f1150cba9
   - https://github.com/garrytan/gstack/commit/b304bc8cf54b40916d04e13151721a0253f82105
 attachments:
-  - dd57a4074373892fef04dbd0029b5b6425a854e05afb6c5c5e7c2c0ffb04e488  frame.json
-  - 1032268223fb5852b98f09d52b0aaca23ac1513956ceb2ac233ec59b51051c53  prereg.json
+  - a5a5ff9699907b76bb8137785f77d2c252984209d3e081cb8a755adeea82a7eb  frame.json
+  - faf8fd465857f8eaf87835e6c330177c5d569fe60e5f111f28118eab5922b93a  prereg.json
 ---
 
 # Preregistration: core10-h124 bug-fix discipline hook on 120 held-out bugs
@@ -54,10 +54,10 @@ All three arms run `anthropic/claude-opus-5-5` in Claude Code `2.1.325` on Harbo
 
 ## 4. Fresh frame and sample size
 
-The counted sample is **N = 120 paired units (360 sessions)** split evenly into **60 MultiLang + 60 Python**, with **10 reserves per stratum**, at most **3 accepted units per repository**, permissive licenses only, and **zero overlap** with the prior 100-unit MultiLang head-to-head (all 112 Stage-1 and Stage-2 ordinary units, including its 20-unit development subset), the weekly-stable Python suite (all 130+3 tasks and 60 routing fixtures), or the 70-task prior Opus Python set. Exact candidate IDs, license proofs, and exclusion digests live in `frame.json`.
+The counted sample is **N = 120 paired units (360 sessions)** split evenly into **60 MultiLang + 60 Python**, with **10 reserves per stratum**, at most **3 accepted units per canonical repository**, permissive licenses only, and **zero overlap** with the prior 100-unit MultiLang head-to-head (all 112 Stage-1 and Stage-2 ordinary units, including its 20-unit development subset), the weekly-stable Python suite (all 130+3 tasks and 60 routing fixtures), or the 70-task prior Opus Python set. Transferred repository aliases are canonicalized via GitHub GraphQL before repo capping and clustering (dropping duplicate alias `jmcgeheeiv__pyfakefs-1286` in favor of `pytest-dev__pyfakefs-1286`). Exact candidate IDs, canonical repos, license proofs, and exclusion digests live in `frame.json`.
 
-- **MultiLang (`148` raw bug candidates across `86` repos, `112` max under `<= 3/repo`, 100% permissive):** `l-frame.json` Pool 1 named (`6`) plus Pool 1 missing windows (`44` bugs across 7 windows), Pool 2 `entry == "bug"` rows (`51`), and `o-order.json` tail `[589..641]` `entry == "bug"` rows (`47`).
-- **Python (`119` permissive candidates across `79` repos, `104` max under `<= 3/repo`):** Starts from the 168-task Stage-0 pool, further excludes the 38 expanded weekly-stable `s390` tasks (leaving 130 untouched tasks), and drops 11 non-permissive tasks across 4 repos. Primary Tier 1 draws strictly from non-`_interface` `quick/laneb/tasks/swerebench-r3a4.json` tasks (`96` raw across `61` repos, `82` max capped: `88` GraphQL SPDX plus `8` verified `HEAD:LICENSE` permissive tasks from 4 repos). Tier 2 admits permissive `_interface` tasks (`23` raw, `22` additional capped) only as an explicit fallback if Tier 1 yields fewer than `60 + 10` oracle-clean units.
+- **MultiLang (`148` raw bug candidates across `86` canonical repos, `112` max under `<= 3/repo`, 100% permissive):** `l-frame.json` Pool 1 named (`6`) plus Pool 1 missing windows (`44` bugs across 7 windows), Pool 2 `entry == "bug"` rows (`51`), and `o-order.json` tail `[589..641]` `entry == "bug"` rows (`47`).
+- **Python (`118` permissive candidates across `78` canonical repos, `103` max under `<= 3/repo`):** Starts from the 168-task Stage-0 pool, further excludes the 38 expanded weekly-stable `s390` tasks (leaving 130 untouched tasks), drops 11 non-permissive tasks across 4 repos, and deduplicates 1 transferred-owner alias. Primary Tier 1 draws strictly from non-`_interface` `quick/laneb/tasks/swerebench-r3a4.json` tasks (`95` raw across `60` canonical repos, `81` max capped: `87` GraphQL SPDX plus `8` verified `HEAD:LICENSE` permissive tasks from 4 repos). Tier 2 admits permissive `_interface` tasks (`23` raw, `22` additional capped) only as an explicit fallback if Tier 1 yields fewer than `60 + 10` oracle-clean units.
 - **Minted seeds (`prereg.json`):** `draw_seed = 2343114571` sorts each candidate bucket via `sha256(draw_seed:bucket:id)` before uniform 3x/3x oracle and `leak.ts` screening; `order_seed = 3832075497` sets execution order (pilot, interim half, full run) and balances arm order per unit; `bootstrap_seed = 1464357388` drives the primary bootstrap.
 
 ## 5. Judge check
@@ -66,7 +66,7 @@ Judge: none
 
 Scoring uses 100% deterministic hidden fail-to-pass and pass-to-pass tests inside fresh containers (`clean_fix`, `fix_broke`, `no_fix_broke`, `no_fix`), with zero LLM judge. Unit snapshots strip repository instruction files (`CLAUDE.md`, `AGENTS.md`, `.claude/`) before arm installation and pass `containHome` and strict `leak.ts` checks.
 
-- **Primary contrast and power:** Paired `core10-h124 - none` on `clean_fix`, evaluated with a repo-clustered bootstrap 95% CI (`B = 10,000`, `bootstrap_seed = 1464357388`) plus exact and repo-clustered McNemar p-values. At `N = 120` (80% power, two-sided `alpha = 0.05`), the pre-stated minimum detectable difference is `9.6pp` at `p_disc = 0.14` and `10.5pp` at `p_disc = 0.17`, clearing the development-slice bug-fix upper 95% CI bound of `+30.6pp`.
+- **Primary contrast and power:** Paired `core10-h124 - none` on `clean_fix`, evaluated with a `canonical_repo`-clustered bootstrap 95% CI (`B = 10,000`, `bootstrap_seed = 1464357388`) plus exact and repo-clustered McNemar p-values. At `N = 120` (80% power, two-sided `alpha = 0.05`), the pre-stated minimum detectable difference is `9.6pp` at `p_disc = 0.14` and `10.5pp` at `p_disc = 0.17`, clearing the development-slice bug-fix upper 95% CI bound of `+30.6pp`.
 - **Co-primary guardrails:** Total regression rate (`fix_broke + no_fix_broke`), mean non-test source diff lines (added plus deleted lines outside test files), `tests_added` rate (sessions adding at least one test function or test line), `$/clean_fix` (arm API USD divided by `clean_fix` count), and strict hook exposure (`>= 50%` unforced `bug-discipline-hook` fires verified in log and trace on `core10-h124`, `0%` on controls).
 - **Prespecified descriptive strata:** `core10-h124 - core10-main`, `core10-main - none`, MultiLang (`n = 60`) vs Python (`n = 60`), and per-language breakdowns.
 

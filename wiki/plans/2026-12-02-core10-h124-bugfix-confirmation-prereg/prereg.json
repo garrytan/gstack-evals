@@ -3,7 +3,7 @@
   "id": "2026-12-02-core10-h124-bugfix-confirmation-prereg",
   "date_utc": "2026-12-02",
   "frame_file": "frame.json",
-  "frame_sha256": "dd57a4074373892fef04dbd0029b5b6425a854e05afb6c5c5e7c2c0ffb04e488",
+  "frame_sha256": "a5a5ff9699907b76bb8137785f77d2c252984209d3e081cb8a755adeea82a7eb",
   "seeds": {
     "draw_seed": 2343114571,
     "order_seed": 3832075497,
@@ -125,7 +125,8 @@
       }
     },
     "repo_cap_per_stratum": 3,
-    "python_interface_policy": "primary draw uses non-_interface tasks only; _interface tasks enter in deterministic fallback order only if Tier 1 yields fewer than 70 (60 primary + 10 reserves) oracle-clean units"
+    "python_interface_policy": "primary draw uses non-_interface tasks only; _interface tasks enter in deterministic fallback order only if Tier 1 yields fewer than 70 (60 primary + 10 reserves) oracle-clean units",
+    "repo_cap_key": "canonical_repo"
   },
   "scoring_and_analysis": {
     "judge": "none",
@@ -155,7 +156,8 @@
         "at_p_disc_014": 0.096,
         "at_p_disc_017": 0.105,
         "pilot_dev_upper_ci95_pp": 30.6
-      }
+      },
+      "cluster_key": "canonical_repo"
     },
     "co_primary_guardrails": [
       "total_regression_rate (fix_broke + no_fix_broke)",
