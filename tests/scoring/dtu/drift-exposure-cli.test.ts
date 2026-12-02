@@ -614,8 +614,8 @@ describe("Two-way admission gate and dtu score CLI", () => {
     const dir = mkTmp();
     const mkRow = (c: number, u: number, arm: DtuTrialScoreRecord["arm"], eb: number, a2: number, er: number, usd: number, outcomes: DtuTrialScoreRecord["outcomes"] = []): DtuTrialScoreRecord => ({
       schema: "dtu-score/1",
-      unit_id: "r" + c + "-u" + u,
-      cluster: "repo-" + c,
+      unit_id: "r" + String(c).padStart(2, "0") + "-u" + u,
+      cluster: "repo-" + String(c).padStart(2, "0"),
       domain: "dom-" + (c % 6),
       language: "python",
       stratum: "greenfield",
@@ -661,6 +661,26 @@ describe("Two-way admission gate and dtu score CLI", () => {
     expect(await dtuCli(["score", finalPath, "--interim-report", interimReportPath, "--json"], { out: (s) => outFinal.push(s), err: () => {} })).toBe(0);
     expect(JSON.parse(outFinal.join("")).action).toBe("KEEP_FULL_HYBRID");
 
+    // Tampering t1 in interim_binding MUST fail verification
+    const parsedInterim = JSON.parse(outInterim.join(""));
+    const badT1Path = join(dir, "bad_t1_interim.json");
+    writeFileSync(badT1Path, JSON.stringify({ ...parsedInterim, interim_binding: { ...parsedInterim.interim_binding, t1: 0.99 } }));
+    const errBadT1: string[] = [];
+    expect(await dtuCli(["score", finalPath, "--interim-report", badT1Path, "--json"], { out: () => {}, err: (s) => errBadT1.push(s) })).toBe(2);
+    expect(errBadT1.join("")).toContain("E_DTU_MANIFEST");
+
+    // Cherry-picking a non-canonical second-half cohort MUST fail verification
+    const secondHalfRows = allRows.filter((r) => Number(r.cluster.split("-")[1]) >= 6);
+    const secondHalfScoresPath = join(dir, "second_half.jsonl");
+    writeFileSync(secondHalfScoresPath, secondHalfRows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+    const outSecondHalf: string[] = [];
+    expect(await dtuCli(["score", secondHalfScoresPath, "--interim", "--json"], { out: (s) => outSecondHalf.push(s), err: () => {} })).toBe(0);
+    const secondHalfReportPath = join(dir, "second_half_report.json");
+    writeFileSync(secondHalfReportPath, outSecondHalf.join(""));
+    const errCherry: string[] = [];
+    expect(await dtuCli(["score", finalPath, "--interim-report", secondHalfReportPath, "--json"], { out: () => {}, err: (s) => errCherry.push(s) })).toBe(2);
+    expect(errCherry.join("")).toContain("E_DTU_MANIFEST");
+
     const dupPath = join(dir, "dup.jsonl");
     writeFileSync(dupPath, [allRows[0]!, ...allRows].map((r) => JSON.stringify(r)).join("\n") + "\n");
     const errDup: string[] = [];
@@ -672,10 +692,10 @@ describe("Two-way admission gate and dtu score CLI", () => {
     expect(JSON.parse(outPlan.join("")).action).toBe("INCOMPLETE");
 
     const staggered = allRows.map((r) => {
-      if (r.arm === "none" && (r.unit_id === "r0-u1" || r.unit_id === "r0-u2")) return { ...r, outcomes: ["infra_failure" as const] };
-      if (r.arm === "gstack-main" && (r.unit_id === "r1-u1" || r.unit_id === "r1-u2")) return { ...r, outcomes: ["infra_failure" as const] };
-      if (r.arm === "gstack-dtu" && (r.unit_id === "r2-u1" || r.unit_id === "r2-u2")) return { ...r, outcomes: ["infra_failure" as const] };
-      if (r.arm === "voxyz-e2e-only" && (r.unit_id === "r3-u1" || r.unit_id === "r3-u2")) return { ...r, outcomes: ["infra_failure" as const] };
+      if (r.arm === "none" && (r.unit_id === "r00-u1" || r.unit_id === "r00-u2")) return { ...r, outcomes: ["infra_failure" as const] };
+      if (r.arm === "gstack-main" && (r.unit_id === "r01-u1" || r.unit_id === "r01-u2")) return { ...r, outcomes: ["infra_failure" as const] };
+      if (r.arm === "gstack-dtu" && (r.unit_id === "r02-u1" || r.unit_id === "r02-u2")) return { ...r, outcomes: ["infra_failure" as const] };
+      if (r.arm === "voxyz-e2e-only" && (r.unit_id === "r03-u1" || r.unit_id === "r03-u2")) return { ...r, outcomes: ["infra_failure" as const] };
       return r;
     });
     const stagPath = join(dir, "staggered.jsonl");

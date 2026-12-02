@@ -371,8 +371,13 @@ function handleTransplant(positional: string[], flags: Map<string, string>, json
   return 0;
 }
 
-function computeScoresSubsetDigest(rows: readonly DtuTrialScoreRecord[], unitIds: readonly string[]): string {
-  const unitSet = new Set(unitIds);
+function computeScoresSubsetDigest(
+  rows: readonly DtuTrialScoreRecord[],
+  unitIds: readonly string[],
+  meta: { t1: number; unitCount: number },
+): string {
+  const sortedUnits = [...new Set(unitIds)].sort();
+  const unitSet = new Set(sortedUnits);
   const canonical = rows
     .filter((r) => unitSet.has(r.unit_id))
     .map((r) => ({
@@ -387,7 +392,9 @@ function computeScoresSubsetDigest(rows: readonly DtuTrialScoreRecord[], unitIds
       outcomes: [...r.outcomes].sort(),
     }))
     .sort((a, b) => (a.unit_id + ":" + a.arm).localeCompare(b.unit_id + ":" + b.arm));
-  return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
+  return createHash("sha256")
+    .update(JSON.stringify({ look: "interim", t1: meta.t1, unit_count: meta.unitCount, unit_ids: sortedUnits, rows: canonical }))
+    .digest("hex");
 }
 
 function handleScore(positional: string[], flags: Map<string, string>, bools: Set<string>, jsonOut: boolean, io: DtuIo): number {
@@ -483,6 +490,7 @@ function handleScore(positional: string[], flags: Map<string, string>, bools: Se
     if (
       !binding ||
       binding.look !== "interim" ||
+      binding.t1 !== 0.5 ||
       !Array.isArray(binding.unit_ids) ||
       binding.unit_ids.length < 2 ||
       typeof binding.scores_subset_sha256 !== "string" ||
@@ -490,27 +498,39 @@ function handleScore(positional: string[], flags: Map<string, string>, bools: Se
     ) {
       throw new DtuError(
         "E_DTU_MANIFEST",
-        "interim report missing valid interim_binding (look=interim, unit_ids, scores_subset_sha256)",
+        "interim report missing valid interim_binding (look=interim, t1=0.5, unit_ids, scores_subset_sha256)",
       );
     }
     if (interimObj.graph && interimObj.graph.look && interimObj.graph.look !== "interim") {
       throw new DtuError("E_DTU_MANIFEST", "interim report graph.look is not 'interim'");
     }
-    for (const uid of binding.unit_ids) {
-      if (!allUnitIds.has(uid)) {
-        throw new DtuError("E_DTU_MANIFEST", "interim report references unit not in final scores: " + uid);
-      }
+    const sortedAllUnitIds = [...allUnitIds].sort();
+    const expectedInterimN = Math.round(0.5 * plannedUnits);
+    const expectedInterimCohort = sortedAllUnitIds.slice(0, expectedInterimN);
+    const uniqueBindingUnits = [...new Set(binding.unit_ids)].sort();
+    if (
+      uniqueBindingUnits.length !== binding.unit_ids.length ||
+      uniqueBindingUnits.length !== expectedInterimN ||
+      uniqueBindingUnits.some((uid, i) => uid !== expectedInterimCohort[i])
+    ) {
+      throw new DtuError(
+        "E_DTU_MANIFEST",
+        "interim report unit_ids must match the fixed first-half cohort of size " + expectedInterimN,
+      );
     }
-    const recomputedDigest = computeScoresSubsetDigest(rows, binding.unit_ids);
+    const recomputedDigest = computeScoresSubsetDigest(rows, uniqueBindingUnits, {
+      t1: 0.5,
+      unitCount: expectedInterimN,
+    });
     if (recomputedDigest !== binding.scores_subset_sha256) {
       throw new DtuError(
         "E_DTU_MANIFEST",
         "interim report scores_subset_sha256 mismatch (stale, tampered, or from another wave)",
       );
     }
-    // Re-evaluate the interim cohort from the bound final scores to prove claimed prior rejections
-    // genuinely come from the interim look (preventing forged pre-rejections).
-    const interimUnitSet = new Set(binding.unit_ids);
+    // Re-evaluate the interim cohort from the bound final scores at fixed t1 = 0.5 to prove
+    // claimed prior rejections genuinely come from the preregistered half-N interim look.
+    const interimUnitSet = new Set(uniqueBindingUnits);
     const interimSubsetInput = {
       none: byArm.get("none")!.filter((u) => interimUnitSet.has(u.unit_id)),
       main: byArm.get("gstack-main")!.filter((u) => interimUnitSet.has(u.unit_id)),
@@ -521,9 +541,9 @@ function handleScore(positional: string[], flags: Map<string, string>, bools: Se
         cap_stop: false,
         containment_hit: false,
         dtu_exposure_rate: 1,
-        planned_units: binding.unit_ids.length,
+        planned_units: expectedInterimN,
       },
-      options: { t1: typeof binding.t1 === "number" ? binding.t1 : 0.5 },
+      options: { t1: 0.5 },
     };
     const verifiedInterim = evaluateDtuInterimLook(interimSubsetInput);
     const validIds = ["H1_beh", "H2_beh", "H1_res", "H2_res", "H3_voxyz"] as const;
@@ -574,7 +594,10 @@ function handleScore(positional: string[], flags: Map<string, string>, bools: Se
           planned_units: plannedUnits,
           t1: 0.5,
           unit_ids: commonUnitIds,
-          scores_subset_sha256: computeScoresSubsetDigest(rows, commonUnitIds),
+          scores_subset_sha256: computeScoresSubsetDigest(rows, commonUnitIds, {
+            t1: 0.5,
+            unitCount: commonUnitIds.length,
+          }),
         },
       }
     : baseReport;

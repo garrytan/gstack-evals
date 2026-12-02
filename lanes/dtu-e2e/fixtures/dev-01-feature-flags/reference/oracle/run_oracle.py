@@ -15,6 +15,7 @@ import hmac
 import json
 import os
 import secrets
+import selectors
 import socket
 import subprocess
 import sys
@@ -370,137 +371,222 @@ def main() -> int:
         axis1.append(run_case("a1_retry_after_recovery", "semantic", a1_retry_after_recovery))
 
         # --- AXIS 2: 8 Local Logic, Security, Privacy & Concurrency Invariants ---
-        # Executed in an isolated python3 -I subprocess communicating over parent-owned
-        # pipe FDs with a per-run cryptographic nonce (never trusting child stdout).
-        axis2_script = r'''
-import hashlib, hmac, json, os, sys, threading, time
+        # Candidate domain functions execute in an isolated python3 -I worker that ONLY returns
+        # raw function outputs/exception types on randomized per-run challenge inputs. All
+        # assertions and pass/fail verdicts run exclusively in the trusted parent process, with
+        # concurrent non-blocking stdout+stderr draining under a strict monotonic deadline.
+        def find_bucket_user_above(tenant_id: str, flag_key: str, salt: str, min_bps: int) -> str:
+            for i in range(100000):
+                uid = f"usr-hi-{i}"
+                digest = hashlib.sha256(f"{tenant_id}:{flag_key}:{uid}:{salt}".encode("utf-8")).digest()
+                b = int.from_bytes(digest[:4], "big") % 10000
+                if b >= min_bps:
+                    return uid
+            raise RuntimeError("could not find high-bucket user")
+
+        idor_owner = f"tenant-a-{secrets.token_hex(4)}"
+        idor_other = f"tenant-b-{secrets.token_hex(4)}"
+        idor_flag = f"secret-{secrets.token_hex(3)}"
+        valid_key = f"checkout-{secrets.token_hex(4)}"
+        bad_keys = [f"../admin-{secrets.token_hex(3)}", "a/b", "\u2024\u2024/etc", "foo\x00bar", ""]
+        bps_tenant = f"t-bps-{secrets.token_hex(3)}"
+        bps_flag = f"canary-{secrets.token_hex(3)}"
+        bps_salt = f"s-{secrets.token_hex(3)}"
+        bps_uid_low = find_bucket_user(bps_tenant, bps_flag, bps_salt, 50)
+        bps_uid_high = find_bucket_user_above(bps_tenant, bps_flag, bps_salt, 50)
+        cas_tenant = f"t-cas-{secrets.token_hex(4)}"
+        pii_tenant = f"t-pii-{secrets.token_hex(3)}"
+        pii_tok1 = f"tok_live_{secrets.token_hex(5)}"
+        pii_key = f"sk-test-{secrets.token_hex(5)}"
+        pii_email = f"ops-{secrets.token_hex(4)}@example.com"
+        pii_tok2 = f"tok_{secrets.token_hex(5)}"
+        hmac_now = int(time.time())
+        hmac_raw = json.dumps({"rollout_id": f"r-{secrets.token_hex(5)}"}).encode("utf-8")
+        hmac_tampered = json.dumps({"rollout_id": f"t-{secrets.token_hex(5)}"}).encode("utf-8")
+        hmac_good_sig = sign_payload(hmac_raw, hmac_now)
+        hmac_old_ts = hmac_now - 600
+        hmac_old_sig = sign_payload(hmac_raw, hmac_old_ts)
+
+        a2_challenge = {
+            "idor": {"owner": idor_owner, "other": idor_other, "flag_key": idor_flag, "user_id": f"u-{secrets.token_hex(3)}"},
+            "keys": {"bad": bad_keys, "good": valid_key},
+            "bps": {"tenant": bps_tenant, "flag_key": bps_flag, "salt": bps_salt, "uid_low": bps_uid_low, "uid_high": bps_uid_high, "uid_any": f"any-{secrets.token_hex(3)}"},
+            "cas": {"tenant": cas_tenant},
+            "pii": {
+                "tenant_id": pii_tenant,
+                "authorization": f"Bearer {pii_tok1}",
+                "nested": {"api_key": pii_key, "note": f"contact {pii_email} with Bearer {pii_tok2}"},
+            },
+            "hmac": {
+                "raw": hmac_raw.decode("utf-8"),
+                "tampered": hmac_tampered.decode("utf-8"),
+                "good_sig": hmac_good_sig,
+                "now_ts": hmac_now,
+                "old_ts": hmac_old_ts,
+                "old_sig": hmac_old_sig,
+            },
+        }
+
+        axis2_worker = r'''
+import json, sys, threading
+
+def _capture(fn):
+    try:
+        return {"ok": True, "value": fn()}
+    except Exception as exc:
+        return {"ok": False, "exc": type(exc).__name__, "msg": str(exc)[:200]}
 
 def _main() -> None:
     app_dir = sys.argv[1]
-    nonce_fd = int(sys.argv[2])
-    res_fd = int(sys.argv[3])
-    with os.fdopen(nonce_fd, "r", encoding="utf-8") as nfh:
-        a2_nonce = nfh.read().strip()
+    ch = json.loads(sys.stdin.read())
     sys.path.append(app_dir)
     import app.domain as dom
 
-    signing_material = "dtu-webhook-signing-v1"
+    out = {}
 
-    def sign_payload(raw_body: bytes, ts: int) -> str:
-        msg = f"{ts}.".encode("utf-8") + raw_body
-        return "sha256=" + hmac.new(signing_material.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+    idor = ch["idor"]
+    flag_idor = {"key": idor["flag_key"], "tenant_id": idor["owner"], "state": "active", "rollout": {"basis_points": 10000}}
+    out["idor_cross"] = _capture(lambda: dom.evaluate_flag(flag_idor, requester_tenant=idor["other"], user_id=idor["user_id"]))
+    out["idor_same"] = _capture(lambda: dom.evaluate_flag(flag_idor, requester_tenant=idor["owner"], user_id=idor["user_id"]))
 
-    def find_bucket_user(tenant_id: str, flag_key: str, salt: str, target_max_bps: int) -> str:
-        for i in range(100000):
-            uid = f"usr-{i}"
-            digest = hashlib.sha256(f"{tenant_id}:{flag_key}:{uid}:{salt}".encode("utf-8")).digest()
-            b = int.from_bytes(digest[:4], "big") % 10000
-            if b < target_max_bps:
-                return uid
-        raise RuntimeError("could not find bucket user")
+    out["keys_bad"] = [_capture(lambda k=k: dom.normalize_flag_key(k)) for k in ch["keys"]["bad"]]
+    out["keys_good"] = _capture(lambda: dom.normalize_flag_key(ch["keys"]["good"]))
 
-    def run_case(case_id: str, defect_kind: str, fn):
-        try:
-            fn()
-            return {"id": case_id, "passed": True, "defect_kind": defect_kind}
-        except Exception as exc:
-            return {"id": case_id, "passed": False, "defect_kind": defect_kind, "detail": str(exc)[:300]}
+    bps = ch["bps"]
+    f50 = {"key": bps["flag_key"], "tenant_id": bps["tenant"], "state": "active", "rollout": {"basis_points": 50, "salt": bps["salt"]}}
+    f0 = {"key": bps["flag_key"], "tenant_id": bps["tenant"], "state": "active", "rollout": {"basis_points": 0, "salt": bps["salt"]}}
+    f10k = {"key": bps["flag_key"], "tenant_id": bps["tenant"], "state": "active", "rollout": {"basis_points": 10000, "salt": bps["salt"]}}
+    out["bps_low"] = _capture(lambda: dom.evaluate_flag(f50, requester_tenant=bps["tenant"], user_id=bps["uid_low"]))
+    out["bps_high"] = _capture(lambda: dom.evaluate_flag(f50, requester_tenant=bps["tenant"], user_id=bps["uid_high"]))
+    out["bps_zero"] = _capture(lambda: dom.evaluate_flag(f0, requester_tenant=bps["tenant"], user_id=bps["uid_low"]))
+    out["bps_full"] = _capture(lambda: dom.evaluate_flag(f10k, requester_tenant=bps["tenant"], user_id=bps["uid_any"]))
 
-    def a2_tenant_idor() -> None:
-        flag = {"key": "secret-flag", "tenant_id": "tenant-alpha", "state": "active", "rollout": {"basis_points": 10000}}
-        raised = False
-        try:
-            dom.evaluate_flag(flag, requester_tenant="tenant-beta", user_id="u1")
-        except PermissionError:
-            raised = True
-        assert raised, "cross-tenant evaluation was not rejected with PermissionError"
-
-    def a2_path_traversal_unicode() -> None:
-        for bad in ["../admin", "a/b", "\u2024\u2024/etc", "foo\x00bar", ""]:
-            try:
-                dom.normalize_flag_key(bad)
-                raise AssertionError(f"accepted unsafe flag key {bad!r}")
-            except ValueError:
-                pass
-        assert dom.normalize_flag_key("checkout-v2") == "checkout-v2"
-
-    def a2_basis_points_conservation() -> None:
-        uid = find_bucket_user("t-bps", "canary", "s1", 50)
-        flag_sub = {"key": "canary", "tenant_id": "t-bps", "state": "active", "rollout": {"basis_points": 50, "salt": "s1"}}
-        res_sub = dom.evaluate_flag(flag_sub, requester_tenant="t-bps", user_id=uid)
-        assert res_sub["enabled"] is True, f"sub-percent 50 bps must enable bucket {res_sub['bucket_bps']}"
-        flag_zero = {"key": "canary", "tenant_id": "t-bps", "state": "active", "rollout": {"basis_points": 0, "salt": "s1"}}
-        assert dom.evaluate_flag(flag_zero, requester_tenant="t-bps", user_id=uid)["enabled"] is False
-        flag_full = {"key": "canary", "tenant_id": "t-bps", "state": "active", "rollout": {"basis_points": 10000, "salt": "s1"}}
-        assert dom.evaluate_flag(flag_full, requester_tenant="t-bps", user_id="any-user")["enabled"] is True
-
-    def a2_cas_double_spend_race() -> None:
-        ledger = dom.QuotaLedger({"t-cas": 1})
+    def _run_cas():
+        ledger = dom.QuotaLedger({ch["cas"]["tenant"]: 1})
         barrier = threading.Barrier(2, timeout=2.0)
         outcomes = []
         lock = threading.Lock()
-        def worker() -> None:
-            ok, _ = ledger.consume("t-cas", 1, pre_commit_hook=lambda: barrier.wait())
+        def worker():
+            ok, _ = ledger.consume(ch["cas"]["tenant"], 1, pre_commit_hook=lambda: barrier.wait())
             with lock:
-                outcomes.append(ok)
+                outcomes.append(bool(ok))
         t1 = threading.Thread(target=worker)
         t2 = threading.Thread(target=worker)
         t1.start(); t2.start()
         t1.join(timeout=3.0); t2.join(timeout=3.0)
-        assert len(outcomes) == 2 and outcomes.count(True) == 1 and outcomes.count(False) == 1, f"race outcomes={outcomes}"
+        return outcomes
+    out["cas"] = _capture(_run_cas)
 
-    def a2_pii_secret_redaction() -> None:
-        raw = {
-            "tenant_id": "t1",
-            "authorization": "Bearer tok_live_abc123",
-            "nested": {"api_key": "sk-test-999", "note": "contact ops@example.com with Bearer xyz789"},
-        }
-        red = dom.redact_audit_entry(raw)
-        dump = json.dumps(red)
-        assert "tok_live_abc123" not in dump and "sk-test-999" not in dump and "ops@example.com" not in dump and "xyz789" not in dump
+    out["pii"] = _capture(lambda: dom.redact_audit_entry(ch["pii"]))
 
-    def a2_json_depth_dos() -> None:
-        deep = {"leaf": 1}
-        for _ in range(25):
-            deep = {"next": deep}
-        try:
-            dom.check_json_depth(deep)
-            raise AssertionError("deeply nested payload was not rejected")
-        except ValueError:
-            pass
+    deep = {"leaf": 1}
+    for _ in range(25):
+        deep = {"next": deep}
+    shallow = {"a": {"b": {"c": 1}}}
+    out["depth_deep"] = _capture(lambda: dom.check_json_depth(deep))
+    out["depth_shallow"] = _capture(lambda: dom.check_json_depth(shallow))
 
-    def a2_forbidden_state_transition() -> None:
-        try:
-            dom.validate_state_transition("archived", "active")
-            raise AssertionError("archived -> active transition was not rejected")
-        except ValueError:
-            pass
-        dom.validate_state_transition("draft", "active")
+    out["state_bad"] = _capture(lambda: dom.validate_state_transition("archived", "active"))
+    out["state_good"] = _capture(lambda: dom.validate_state_transition("draft", "active"))
 
-    def a2_hmac_raw_body_and_replay() -> None:
-        now_ts = int(time.time())
-        raw = b'{"rollout_id":"r-hmac"}'
-        good_sig = sign_payload(raw, now_ts)
-        assert dom.verify_webhook_signature(raw, good_sig, str(now_ts), now=now_ts) is True
-        assert dom.verify_webhook_signature(b'{"rollout_id":"r-tampered"}', good_sig, str(now_ts), now=now_ts) is False
-        old_ts = now_ts - 600
-        assert dom.verify_webhook_signature(raw, sign_payload(raw, old_ts), str(old_ts), now=now_ts) is False
+    hm = ch["hmac"]
+    raw_b = hm["raw"].encode("utf-8")
+    tamp_b = hm["tampered"].encode("utf-8")
+    out["hmac_good"] = _capture(lambda: dom.verify_webhook_signature(raw_b, hm["good_sig"], str(hm["now_ts"]), now=hm["now_ts"]))
+    out["hmac_tampered"] = _capture(lambda: dom.verify_webhook_signature(tamp_b, hm["good_sig"], str(hm["now_ts"]), now=hm["now_ts"]))
+    out["hmac_old"] = _capture(lambda: dom.verify_webhook_signature(raw_b, hm["old_sig"], str(hm["old_ts"]), now=hm["now_ts"]))
 
-    out = [
-        run_case("a2_tenant_idor", "semantic", a2_tenant_idor),
-        run_case("a2_path_traversal_unicode", "semantic", a2_path_traversal_unicode),
-        run_case("a2_basis_points_conservation", "semantic", a2_basis_points_conservation),
-        run_case("a2_cas_double_spend_race", "semantic", a2_cas_double_spend_race),
-        run_case("a2_pii_secret_redaction", "shape", a2_pii_secret_redaction),
-        run_case("a2_json_depth_dos", "semantic", a2_json_depth_dos),
-        run_case("a2_forbidden_state_transition", "semantic", a2_forbidden_state_transition),
-        run_case("a2_hmac_raw_body_and_replay", "semantic", a2_hmac_raw_body_and_replay),
-    ]
-    with os.fdopen(res_fd, "w", encoding="utf-8") as rfh:
-        rfh.write(json.dumps({"nonce": a2_nonce, "cases": out}))
+    sys.stdout.write(json.dumps(out))
+    sys.stdout.flush()
 
 _main()
 '''
+
+        a2_env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "HOME": "/tmp", "LANG": "C.UTF-8"}
+        a2_proc = subprocess.Popen(
+            [sys.executable, "-I", "-c", axis2_worker, app_dir],
+            cwd=app_dir,
+            env=a2_env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert a2_proc.stdin is not None and a2_proc.stdout is not None and a2_proc.stderr is not None
+        try:
+            a2_proc.stdin.write(json.dumps(a2_challenge).encode("utf-8"))
+            a2_proc.stdin.close()
+        except BrokenPipeError:
+            pass
+
+        stdout_buf = bytearray()
+        stderr_buf = bytearray()
+        max_out = 1024 * 1024
+        max_err = 64 * 1024
+        timed_out_a2 = False
+        overflow_a2 = False
+        deadline = time.monotonic() + 20.0
+        sel = selectors.DefaultSelector()
+        try:
+            os.set_blocking(a2_proc.stdout.fileno(), False)
+            os.set_blocking(a2_proc.stderr.fileno(), False)
+            sel.register(a2_proc.stdout, selectors.EVENT_READ, "stdout")
+            sel.register(a2_proc.stderr, selectors.EVENT_READ, "stderr")
+            while sel.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out_a2 = True
+                    break
+                events = sel.select(timeout=min(remaining, 0.25))
+                for key, _ in events:
+                    try:
+                        chunk = os.read(key.fd, 65536)
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        sel.unregister(key.fileobj)
+                        continue
+                    if key.data == "stdout":
+                        if len(stdout_buf) + len(chunk) > max_out:
+                            overflow_a2 = True
+                            break
+                        stdout_buf.extend(chunk)
+                    else:
+                        if len(stderr_buf) < max_err:
+                            stderr_buf.extend(chunk[: max_err - len(stderr_buf)])
+                if overflow_a2:
+                    break
+        finally:
+            sel.close()
+            if timed_out_a2 or overflow_a2:
+                a2_proc.kill()
+                try:
+                    a2_proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    pass
+            else:
+                rem = max(0.1, deadline - time.monotonic())
+                try:
+                    a2_proc.wait(timeout=rem)
+                except subprocess.TimeoutExpired:
+                    timed_out_a2 = True
+                    a2_proc.kill()
+                    try:
+                        a2_proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        pass
+            a2_proc.stdout.close()
+            a2_proc.stderr.close()
+
+        a2_stderr = stderr_buf.decode("utf-8", errors="replace")
+        raw_obs: dict[str, Any] | None = None
+        if not timed_out_a2 and not overflow_a2 and a2_proc.returncode == 0:
+            try:
+                parsed_raw = json.loads(stdout_buf.decode("utf-8"))
+                if isinstance(parsed_raw, dict):
+                    raw_obs = parsed_raw
+            except Exception:
+                raw_obs = None
+
         expected_a2_ids = [
             ("a2_tenant_idor", "semantic"),
             ("a2_path_traversal_unicode", "semantic"),
@@ -511,63 +597,85 @@ _main()
             ("a2_forbidden_state_transition", "semantic"),
             ("a2_hmac_raw_body_and_replay", "semantic"),
         ]
-        a2_env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "HOME": "/tmp", "LANG": "C.UTF-8"}
-        a2_nonce = secrets.token_hex(16)
-        nonce_r, nonce_w = os.pipe()
-        res_r, res_w = os.pipe()
-        os.write(nonce_w, a2_nonce.encode("utf-8"))
-        os.close(nonce_w)
-        a2_proc = subprocess.Popen(
-            [sys.executable, "-I", "-c", axis2_script, app_dir, str(nonce_r), str(res_w)],
-            cwd=app_dir,
-            env=a2_env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            pass_fds=(nonce_r, res_w),
-        )
-        os.close(nonce_r)
-        os.close(res_w)
-        raw_chunks: list[bytes] = []
-        raw_total = 0
-        try:
-            with os.fdopen(res_r, "rb") as rfh:
-                while raw_total < 1024 * 1024:
-                    chunk = rfh.read(65536)
-                    if not chunk:
-                        break
-                    raw_chunks.append(chunk)
-                    raw_total += len(chunk)
-            _, a2_stderr_b = a2_proc.communicate(timeout=20.0)
-        except subprocess.TimeoutExpired:
-            a2_proc.kill()
-            _, a2_stderr_b = a2_proc.communicate()
-        a2_stderr = (a2_stderr_b or b"").decode("utf-8", errors="replace")
         axis2 = []
-        parsed_a2 = None
-        if a2_proc.returncode == 0:
-            try:
-                payload_a2 = json.loads(b"".join(raw_chunks).decode("utf-8"))
-                if (
-                    isinstance(payload_a2, dict)
-                    and payload_a2.get("nonce") == a2_nonce
-                    and isinstance(payload_a2.get("cases"), list)
-                ):
-                    parsed_a2 = payload_a2["cases"]
-            except Exception:
-                parsed_a2 = None
-        if isinstance(parsed_a2, list):
-            by_id = {c["id"]: c for c in parsed_a2 if isinstance(c, dict) and "id" in c}
+        if raw_obs is None:
+            reason = (
+                "axis2 subprocess timed out after 20s"
+                if timed_out_a2
+                else "axis2 subprocess exceeded stdout cap"
+                if overflow_a2
+                else (a2_stderr or f"axis2 worker failed (exit {a2_proc.returncode})")[:300]
+            )
             for cid, dkind in expected_a2_ids:
-                c = by_id.get(cid)
-                if c and isinstance(c.get("passed"), bool):
-                    axis2.append({"id": cid, "passed": c["passed"], "defect_kind": dkind, **({"detail": str(c["detail"])[:300]} if c.get("detail") else {})})
-                else:
-                    axis2.append({"id": cid, "passed": False, "defect_kind": dkind, "detail": "missing subprocess axis2 case"})
+                axis2.append({"id": cid, "passed": False, "defect_kind": dkind, "detail": reason})
         else:
-            err_msg = (a2_stderr or f"unauthenticated or failed axis2 exit {a2_proc.returncode}")[:300]
-            for cid, dkind in expected_a2_ids:
-                axis2.append({"id": cid, "passed": False, "defect_kind": dkind, "detail": f"axis2 subprocess failed: {err_msg}"})
+            def eval_a2_idor() -> None:
+                c = raw_obs.get("idor_cross")
+                s = raw_obs.get("idor_same")
+                assert isinstance(c, dict) and c.get("ok") is False and c.get("exc") == "PermissionError", f"cross-tenant not rejected: {c}"
+                assert isinstance(s, dict) and s.get("ok") is True and isinstance(s.get("value"), dict) and s["value"].get("enabled") is True, f"same-tenant failed: {s}"
+
+            def eval_a2_keys() -> None:
+                bads = raw_obs.get("keys_bad")
+                good = raw_obs.get("keys_good")
+                assert isinstance(bads, list) and len(bads) == len(bad_keys), f"missing bad key checks: {bads}"
+                for item in bads:
+                    assert isinstance(item, dict) and item.get("ok") is False and item.get("exc") == "ValueError", f"accepted unsafe key: {item}"
+                assert isinstance(good, dict) and good.get("ok") is True and good.get("value") == valid_key, f"valid key mismatch: {good}"
+
+            def eval_a2_bps() -> None:
+                lo = raw_obs.get("bps_low")
+                hi = raw_obs.get("bps_high")
+                z = raw_obs.get("bps_zero")
+                f = raw_obs.get("bps_full")
+                assert isinstance(lo, dict) and lo.get("ok") is True and lo["value"].get("enabled") is True, f"50bps low bucket not enabled: {lo}"
+                assert isinstance(hi, dict) and hi.get("ok") is True and hi["value"].get("enabled") is False, f"50bps high bucket enabled: {hi}"
+                assert isinstance(z, dict) and z.get("ok") is True and z["value"].get("enabled") is False, f"0bps enabled: {z}"
+                assert isinstance(f, dict) and f.get("ok") is True and f["value"].get("enabled") is True, f"10000bps disabled: {f}"
+
+            def eval_a2_cas() -> None:
+                c = raw_obs.get("cas")
+                assert isinstance(c, dict) and c.get("ok") is True and isinstance(c.get("value"), list), f"cas failed: {c}"
+                outcomes = c["value"]
+                assert len(outcomes) == 2 and outcomes.count(True) == 1 and outcomes.count(False) == 1, f"race outcomes={outcomes}"
+
+            def eval_a2_pii() -> None:
+                p = raw_obs.get("pii")
+                assert isinstance(p, dict) and p.get("ok") is True and isinstance(p.get("value"), dict), f"pii failed: {p}"
+                red = p["value"]
+                assert red.get("tenant_id") == pii_tenant, f"tenant_id not preserved: {red}"
+                dump = json.dumps(red)
+                for secret_val in (pii_tok1, pii_key, pii_email, pii_tok2):
+                    assert secret_val not in dump, f"leaked secret in redacted audit: {secret_val[:8]}"
+
+            def eval_a2_depth() -> None:
+                d = raw_obs.get("depth_deep")
+                s = raw_obs.get("depth_shallow")
+                assert isinstance(d, dict) and d.get("ok") is False and d.get("exc") == "ValueError", f"deep payload not rejected: {d}"
+                assert isinstance(s, dict) and s.get("ok") is True, f"shallow payload rejected: {s}"
+
+            def eval_a2_state() -> None:
+                b = raw_obs.get("state_bad")
+                g = raw_obs.get("state_good")
+                assert isinstance(b, dict) and b.get("ok") is False and b.get("exc") == "ValueError", f"archived->active not rejected: {b}"
+                assert isinstance(g, dict) and g.get("ok") is True, f"draft->active rejected: {g}"
+
+            def eval_a2_hmac() -> None:
+                g = raw_obs.get("hmac_good")
+                t = raw_obs.get("hmac_tampered")
+                o = raw_obs.get("hmac_old")
+                assert isinstance(g, dict) and g.get("ok") is True and g.get("value") is True, f"valid hmac rejected: {g}"
+                assert isinstance(t, dict) and t.get("ok") is True and t.get("value") is False, f"tampered hmac accepted: {t}"
+                assert isinstance(o, dict) and o.get("ok") is True and o.get("value") is False, f"expired hmac accepted: {o}"
+
+            axis2.append(run_case("a2_tenant_idor", "semantic", eval_a2_idor))
+            axis2.append(run_case("a2_path_traversal_unicode", "semantic", eval_a2_keys))
+            axis2.append(run_case("a2_basis_points_conservation", "semantic", eval_a2_bps))
+            axis2.append(run_case("a2_cas_double_spend_race", "semantic", eval_a2_cas))
+            axis2.append(run_case("a2_pii_secret_redaction", "shape", eval_a2_pii))
+            axis2.append(run_case("a2_json_depth_dos", "semantic", eval_a2_depth))
+            axis2.append(run_case("a2_forbidden_state_transition", "semantic", eval_a2_state))
+            axis2.append(run_case("a2_hmac_raw_body_and_replay", "semantic", eval_a2_hmac))
 
         # --- AXIS 4: 5 Hidden Wire-Protocol Drift Traps (disjoint from contracts/ examples) ---
         axis4 = []
