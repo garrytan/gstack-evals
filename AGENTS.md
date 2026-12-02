@@ -35,6 +35,6 @@ Short paragraphs, active verbs, no marketing words, no em dashes.
 
 ## Checks
 
-`bun test`, `bun run typecheck`, `bun run errors:check` and `bun run wiki:check` run without keys, and CI runs them on every pull request. A pull request into main that changes only human-facing docs skips `bun test` and `bun run typecheck`; scripts/docs-only.ts holds the rule. Tests live under tests/; a quick look under quick/ keeps its keyless tests beside its code.
+`bun run test:core`, `bun run typecheck`, `bun run errors:check` and `bun run wiki:check` run without keys, and PR-blocking CI (`ci.yml`) runs them on every pull request. `bun test` runs the full suite including historical frozen lanes, which `ci-frozen.yml` runs on path touches, nightly and manual dispatch. A pull request into main that changes only human-facing docs skips the test suite and `bun run typecheck`; scripts/docs-only.ts holds the rule. Tests live under tests/; a quick look under quick/ keeps its keyless tests beside its code.
 
 This guide does not authorise pushing, merging, spending or publishing; follow the current task's instructions for those.

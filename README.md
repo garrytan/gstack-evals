@@ -86,7 +86,7 @@ These steps check the code and the records. They need [Bun](https://bun.sh) and 
 
 1. Clone the repo: `git clone https://github.com/garrytan/gstack-evals.git && cd gstack-evals`
 2. Install the dependencies: `bun install --frozen-lockfile`
-3. Run the tests: `bun test`. They make no model calls, and CI runs them on every pull request.
+3. Run the tests: `bun run test:core` runs the core and active-lane suite that PR-blocking CI (`ci.yml`) runs on every pull request, and `bun test` runs the full suite including historical frozen lanes (which run in `ci-frozen.yml` on path touches, nightly and manual dispatch). None of them make model calls.
 4. Run the other checks CI runs: `bun run typecheck && bun run errors:check && bun run wiki:check`
 5. List what the eval tool can do: `bin/gstack-evals --help`. It is the command-line tool that runs these evals. Commands that call a model need your own keys and a spend cap, and `bin/gstack-evals explain <code>` explains any error code it prints.
 6. Build an index of every plan and result: `bun run wiki:index`, then open wiki/INDEX.md.
