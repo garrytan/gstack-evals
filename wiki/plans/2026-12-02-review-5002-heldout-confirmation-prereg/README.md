@@ -18,7 +18,7 @@ links:
   - https://github.com/garrytan/gstack/commit/1328a3a30f780b3041fea02a1c750d0462196e52
   - https://github.com/garrytan/gstack-evals/commit/b912480c50060c8eca900fb3759a28e4deee60dc
 attachments:
-  - 8f7e5a7a7ea6fa29a7c310707fbad3542c2b4d07535392212b3d245778997f49  prereg.json
+  - 74dd42ea0c7ff402fa8028214bcfc35ef4ce02e18d9c61af958402cc58209023  prereg.json
 ---
 
 # Preregistration: /review #5002 (a7ae510aa6c8) on 30 sealed held-out PRs
@@ -27,7 +27,7 @@ Question: Does `garrytan/gstack#5002` (`a7ae510aa6c83711ed78a4904ede899ddc8beb93
 
 ## 1. Decision
 
-Evaluate the integrity gate first, then rows 1 to 3 in strict top-to-bottom order. Any arm with `> 10%` ungraded or missing-parse gaps (`> 3/30`), a ledger cap stop, or a confirmed containment hit is incomplete and yields no ship verdict.
+Evaluate the integrity gate first, then rows 1 to 3 in strict top-to-bottom order. Any arm with `> 10%` ungraded or missing-parse gaps (`> 3/30`), a ledger cap stop, or a confirmed containment hit is incomplete and yields no ship verdict. Under `--cap-stops`, per-session `allowance_stop` (`$10.00`) sessions score on their partial findings per `src/trial/review/README.md` and are reported separately per arm.
 
 | Outcome | Action |
 |---|---|
@@ -46,16 +46,18 @@ The pre-preregistration development smoke check passed every mechanical and head
 
 | Arm | Source commit | Sessions | Role |
 |---|---|---|---|
-| `candidate` | `garrytan/gstack@a7ae510aa6c83711ed78a4904ede899ddc8beb93` (`#5002`) | 30 | Slim `<2k`-token `/review`, 4-part blocker gate, restored `>300L` dispatch, stop-hook auto-waive |
-| `pre4994` | `garrytan/gstack@1328a3a30f780b3041fea02a1c750d0462196e52` (`#4992`) | 30 | Pre-redesign `/review` baseline |
-| `none` (`none-p1`) | Bare Claude Code `2.1.314` | 30 | Single-pass plain Opus 5.5 control; zero gstack or drive files visible |
-| `none-2x` | `none-p1` + `none-p2` deduplicated union | +30 (`none-p2`) | Cost-matched two-pass plain Opus 5.5 baseline (summed two-pass cost) |
+| `candidate` | `garrytan/gstack@a7ae510aa6c83711ed78a4904ede899ddc8beb93` (`#5002`) | 30 (`--passes 1`) | Slim `<2k`-token `/review`, 4-part blocker gate, restored `>300L` dispatch, stop-hook auto-waive |
+| `pre4994` | `garrytan/gstack@1328a3a30f780b3041fea02a1c750d0462196e52` (`#4992`) | 30 (`--passes 1`) | Pre-redesign `/review` baseline |
+| `none` (`none-p1`) | Bare Claude Code `2.1.314` | 30 (pass 1 of `--passes 2`) | Single-pass plain Opus 5.5 control; zero gstack or drive files visible |
+| `none-2x` | `none-p1` + `none-p2` frozen union | +30 (pass 2 of `--passes 2`) | Cost-matched two-pass plain Opus 5.5 baseline (summed two-pass cost and wall time) |
 
-All `120` sessions run `anthropic/claude-opus-5-5` in Claude Code `2.1.314` (`docker/host-cli.json`) on `garrytan/gstack-evals@b912480c50060c8eca900fb3759a28e4deee60dc` with flags `--no-voice --strip-arm-bundles --no-retain-trees --queue-reservations --cap-stops --allow-coverage-gaps --allowance 10.00 --timeout 1800 --test garrytan/gstack=true`, `GSTACK_EVAL_SUBJECT=1`, and `auto_escalate: off` (subject arms never swap models). Execution uses Ubicloud VMs with Docker CE `29.9.2`, containerd `2.4.2-3`, buildx `0.38.1`, and `containerd-snapshotter` enabled (matching `.github/workflows/rig.yml`).
+All `120` sessions run `anthropic/claude-opus-5-5` in Claude Code `2.1.314` (`docker/host-cli.json`) on `garrytan/gstack-evals@b912480c50060c8eca900fb3759a28e4deee60dc` with flags `--no-voice --strip-arm-bundles --no-retain-trees --queue-reservations --cap-stops --allow-coverage-gaps --order-seed 4019272618 --allowance 10.00 --timeout 1800 --test garrytan/gstack=true`, `GSTACK_EVAL_SUBJECT=1`, and `auto_escalate: off` (subject arms never swap models). Because `src/trial/review/cli.ts` forbids `--cell-items` alongside `--allowance` and shares `--passes` across arms in one invocation, each arm runs as its own invocation under `--order-seed 4019272618` with its per-arm `--spend-cap` (`$150`, `$150`, `$60`; `--passes 2` for `none`), dropping `--parallel` to `1` whenever remaining arm budget is below `parallel * allowance`. Execution uses Ubicloud VMs with Docker CE `29.9.2`, containerd `2.4.2-3`, buildx `0.38.1`, and `containerd-snapshotter` enabled (matching `.github/workflows/rig.yml`).
+
+- **Frozen `none-2x` union rule:** Concatenate `none-p1` findings in emitted order followed by `none-p2` findings in emitted order; normalize paths with `normalizePath(file, task)` and blocking class with `isBlocking(severity)` from `scripts/workbench/review-units-grader-v2.ts`. Retain each finding unless an already-kept finding shares the same normalized path, same `isBlocking` class, and either finite lines within `|line_a - line_b| <= 25` (`DEFAULT_LINE_WINDOW`) or non-finite lines with identical trimmed lowercase title (first-seen representative wins, so `none-p1` wins cross-pass ties).
 
 ## 4. Sample, seeds, and custody
 
-The confirmation set holds `N = 30` distinct sealed `garrytan/gstack` PR clusters (`30` blockers) from the sealed held-out suite (SHA-256 `fee4c9de0319756b96c562d35c39a004efcae2208403ca461dcb2356478fe2b5`), mined from commits strictly after `#3596` through `4f96df4d7574a47e4f62ef0d94f3c50530aa44ae` excluding `review/**` diffs, with zero overlap against `lanes/review-noloss/suites/gsta167-14pr.json`. Unit snapshots strip repository instruction files (`CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `.claude/`) before arm setup and pass object-level containment checks. Fresh cryptographic uint32 seeds are frozen in `prereg.json`: `order_seed = 4019272618` (PR execution order and balanced arm interleaving), `bootstrap_seed = 1607375265` (`B = 10,000` paired PR-clustered bootstrap resamples), and `sign_flip_seed = 2661022832` (`100,000` sign-flip draws when non-zero clusters exceed `20`). Raw outputs archive in encrypted sealed S3 mode (`sealed: true`, recipient matching `sealed-rescore.agekey`), verified by SHA-256 manifest before VM teardown; no PR number, commit SHA, path, diff, or blocker text from the sealed suite enters this repo.
+The confirmation set holds `N = 30` distinct sealed `garrytan/gstack` PR clusters (`30` blockers) from the sealed held-out suite (SHA-256 `fee4c9de0319756b96c562d35c39a004efcae2208403ca461dcb2356478fe2b5`), mined from commits strictly after `#3596` through `4f96df4d7574a47e4f62ef0d94f3c50530aa44ae` excluding `review/**` diffs, with zero overlap against `lanes/review-noloss/suites/gsta167-14pr.json`. Unit snapshots strip repository instruction files (`CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `.claude/`) before arm setup and pass object-level containment checks. Fresh cryptographic uint32 seeds are frozen in `prereg.json`: `order_seed = 4019272618` (passed via `--order-seed`), `bootstrap_seed = 1607375265` (`B = 10,000` paired PR-clustered bootstrap resamples), and `sign_flip_seed = 2661022832` (`100,000` sign-flip draws when non-zero clusters exceed `20`). Raw outputs archive in encrypted sealed S3 mode (`sealed: true`, recipient matching `sealed-rescore.agekey`), verified by SHA-256 manifest before VM teardown; no PR number, commit SHA, path, diff, or blocker text from the sealed suite enters this repo.
 
 ## 5. Judge check
 
@@ -63,12 +65,12 @@ Judge: none
 
 Grading uses 100% deterministic `scripts/workbench/review-units-grader-v2.ts` (line window `25`, zero LLM calls) across all 6 modes: `recall-minp05` (primary, `--score-mode recall --min-precision 0.5`), `f1` (co-primary), `recall`, `precision-capped`, `recall-max5`, and `f1-max5`.
 
-- **Primary contrasts and power:** Paired `candidate - none-2x` and `candidate - pre4994`, evaluated with paired PR-clustered bootstrap 95% CIs (`B = 10,000`), paired two-sided sign-flip p-values (exact when non-zero PR pairs `<= 20`, else `100,000` seeded draws), and one-sided non-inferiority via `marginShiftedSignFlipP` (`src/runner/stats/sign-flip.ts`, `margin = 0.15`, `draws = 100,000`). At `N = 30` (two-sided `alpha = 0.05`, 80% power), pre-stated minimum detectable differences are `15.3pp` (`SD = 0.30`), `17.9pp` (`SD = 0.35`), and `20.5pp` (`SD = 0.40`).
-- **Co-primary guardrails:** Kuhn micro precision, false blockers per PR and false blocker rate (`FBR`), on-disk valid anchor compliance and speculative FP count, accepted real blockers per wall-minute and per triage-minute (`2m`/emitted blocker), `$/real blocker` and `$/Kuhn finding`, false `outside-voice` stop-hook fire count, `parse_kind: findings` completeness, and strict precision-gate exposure (`>= 50%` on `candidate`, `0%` on `none` and `none-2x`).
+- **Primary contrasts and power:** Paired `candidate - none-2x` and `candidate - pre4994`, evaluated with paired PR-clustered bootstrap 95% CIs (`B = 10,000`), paired two-sided sign-flip p-values (exact when non-zero PR pairs `<= 20`, else `100,000` seeded draws), and one-sided non-inferiority via `marginShiftedSignFlipP` (`src/runner/stats/sign-flip.ts`, `margin = 0.15`, `draws = 100,000`). At `N = 30` (two-sided `alpha = 0.05`, 80% power), pre-stated minimum detectable differences are `15.3pp` (`SD = 0.30`), `17.9pp` (`SD = 0.35`), and `20.5pp` (`SD = 0.40`); on 1-blocker/PR binary outcomes under higher pair discordance (`SD = 0.50` to `0.60`), the sensitivity MDD widens to `25.6pp` to `30.7pp`.
+- **Co-primary guardrails:** Kuhn micro precision, false blockers per PR and false blocker rate (`FBR`), on-disk valid anchor compliance and speculative FP count, accepted real blockers per wall-minute and per triage-minute (`2m`/emitted blocker), `$/real blocker` and `$/Kuhn finding`, false `outside-voice` stop-hook fire count, `parse_kind: findings` completeness and per-arm `allowance_stop` counts, and strict precision-gate exposure (`>= 50%` on `candidate`, `0%` on `none` and `none-2x`).
 
 ## 6. Pilots
 
-Before scaling past the first 3 order-seeded sealed PRs (`3/30 = 10%`, `12` sessions total across all four session series), every arm runs a `<= 10%` mechanics pilot. Clean pilot units remain units `1..3` of `N = 30` if zero arm or harness edits are needed.
+Before scaling past the first 3 order-seeded sealed PRs (`3/30 = 10%`, `12` sessions total across all four session series), every arm runs a `<= 10%` mechanics pilot via its own `--spend-cap` invocation. Clean pilot units remain units `1..3` of `N = 30` if zero arm or harness edits are needed.
 
 | Arm | Budget | Pilot cap | Part ran | Judge check | Supply |
 |---|---|---|---|---|---|

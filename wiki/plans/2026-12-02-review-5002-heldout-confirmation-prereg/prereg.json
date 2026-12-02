@@ -45,11 +45,42 @@
       "--queue-reservations",
       "--cap-stops",
       "--allow-coverage-gaps",
+      "--order-seed 4019272618",
       "--allowance 10.00",
       "--timeout 1800",
       "--test garrytan/gstack=true"
     ],
+    "invocation_topology": {
+      "mode": "separate_per_arm_invocations",
+      "reason": "src/trial/review/cli.ts forbids --cell-items with --allowance and applies --passes to all arms in one invocation",
+      "shared_order_seed": 4019272618,
+      "arm_invocations": [
+        {
+          "arm": "candidate",
+          "passes": 1,
+          "spend_cap_usd": 150,
+          "pilot_spend_cap_usd": 15,
+          "allowance_usd": 10
+        },
+        {
+          "arm": "pre4994",
+          "passes": 1,
+          "spend_cap_usd": 150,
+          "pilot_spend_cap_usd": 15,
+          "allowance_usd": 10
+        },
+        {
+          "arm": "none",
+          "passes": 2,
+          "spend_cap_usd": 60,
+          "pilot_spend_cap_usd": 6,
+          "allowance_usd": 10
+        }
+      ],
+      "tail_parallel_guard": "Drop --parallel to 1 whenever remaining arm spend cap is below parallel * allowance_usd to prevent reservation-cliff CAP_STOPs."
+    },
     "per_session_allowance_usd": 10,
+    "cap_stops_scoring": "Under --cap-stops, per-session allowance_stop sessions score on their partial findings per src/trial/review/README.md and are reported separately per arm; ledger CAP_STOP still halts the run as incomplete.",
     "timeout_s": 1800,
     "eval_subject_env": "GSTACK_EVAL_SUBJECT=1",
     "auto_escalate": "off",
@@ -71,6 +102,7 @@
       "repo": "garrytan/gstack",
       "pr": 5002,
       "sha": "a7ae510aa6c83711ed78a4904ede899ddc8beb93",
+      "passes": 1,
       "sessions_per_pr": 1,
       "sessions_total": 30,
       "description": "Slim <2k-token /review, 4-part source-anchored blocker gate, restored >300L specialist dispatch, stop-hook JSON preservation with outside-voice auto-waive, and inline Step-4 dedup and gate rules"
@@ -81,6 +113,7 @@
       "repo": "garrytan/gstack",
       "pr": 4992,
       "sha": "1328a3a30f780b3041fea02a1c750d0462196e52",
+      "passes": 1,
       "sessions_per_pr": 1,
       "sessions_total": 30,
       "description": "Pre-redesign /review baseline"
@@ -92,9 +125,10 @@
       "pr": null,
       "sha": null,
       "pass_id": "none-p1",
+      "passes": 2,
       "sessions_per_pr": 1,
       "sessions_total": 30,
-      "description": "Single-pass bare Claude Code plain Opus 5.5 control with zero gstack or drive files visible"
+      "description": "Pass 1 of two-pass bare Claude Code plain Opus 5.5 control (--passes 2) with zero gstack or drive files visible"
     },
     {
       "name": "none-2x",
@@ -106,10 +140,19 @@
         "none-p1",
         "none-p2"
       ],
-      "aggregation": "deterministic deduplicated union of two independent plain Opus 5.5 passes; cost summed across both passes",
       "additional_sessions_per_pr": 1,
       "additional_sessions_total": 30,
-      "description": "Cost-matched two-pass plain Opus 5.5 baseline (none-p1 + none-p2 deduplicated union)"
+      "deduplication_rule": {
+        "input_order": "none-p1 findings in emitted order, followed by none-p2 findings in emitted order",
+        "path_normalizer": "normalizePath(file, task) from scripts/workbench/review-units-grader-v2.ts",
+        "severity_classifier": "isBlocking(severity) from scripts/workbench/review-units-grader-v2.ts",
+        "line_window": 25,
+        "duplicate_predicate": "Two findings are duplicates iff normalized paths match, isBlocking(severity) matches, and either (a) both line anchors are finite integers with |line_a - line_b| <= 25 or (b) both line anchors are missing/non-finite and trimmed lowercase titles match verbatim.",
+        "representative_selection": "Greedy first-seen retention: keep the earlier finding's exact anchor and drop later duplicates (none-p1 wins cross-pass ties; first emitted wins within a pass).",
+        "cost_and_wall_aggregation": "Sum metered API USD and wall-clock duration across none-p1 and none-p2.",
+        "incomplete_handling": "If either pass has parse_kind incomplete, the merged unit is incomplete; if one pass is missing/empty and the other is findings, retain the valid findings."
+      },
+      "description": "Cost-matched two-pass plain Opus 5.5 baseline (frozen deterministic deduplicated union of none-p1 and none-p2)"
     }
   ],
   "stage0_dev_gate": {
@@ -220,7 +263,11 @@
       "mdd_n30_two_sided_alpha005_power80_pp": {
         "sd_030": 15.3,
         "sd_035": 17.9,
-        "sd_040": 20.5
+        "sd_040": 20.5,
+        "binary_high_discordance_sensitivity": {
+          "sd_050": 25.6,
+          "sd_060": 30.7
+        }
       }
     },
     "co_primary_guardrails": [
@@ -230,13 +277,13 @@
       "accepted_real_blockers_per_wall_min and per_triage_min (2m per emitted blocker)",
       "usd_per_real_blocker and usd_per_kuhn_finding",
       "false_outside_voice_stop_hook_count",
-      "parse_kind_findings_completeness",
+      "parse_kind_findings_completeness and per-arm allowance_stop_count",
       "strict_precision_gate_exposure (>= 0.50 on candidate, 0.00 on none and none-2x)"
     ]
   },
   "decision_rules": {
     "evaluation_order": "Evaluate integrity gate first, then rows 1, 2, and 3 in strict top-to-bottom order.",
-    "integrity_gate": "Any arm with > 10% ungraded or missing-parse gaps (> 3/30 PRs), a ledger cap stop, or a confirmed containment hit is INCOMPLETE and yields no ship verdict.",
+    "integrity_gate": "Any arm with > 10% ungraded or missing-parse gaps (> 3/30 PRs), a ledger cap stop, or a confirmed containment hit is INCOMPLETE and yields no ship verdict. Per-session allowance_stop sessions under --cap-stops are scored on partial findings and reported separately per arm.",
     "outcomes": [
       {
         "row": 1,
@@ -248,7 +295,7 @@
         "row": 2,
         "verdict": "ROLLBACK / REWORK",
         "condition": "candidate trails pre4994 by > 10pp on Recall@minP>=0.5 or F1, OR fails to beat none-2x on Recall@minP>=0.5 while raising false blockers per PR vs none-2x",
-        "action": "Hold the context-bill row and diagnose regressions on the dev cohort."
+        "action": "Hold the context-bill row and diagnose regressions on the development cohort."
       },
       {
         "row": 3,
