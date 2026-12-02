@@ -44,7 +44,7 @@ export function extConfig(i: Pick<ExtRunInput, "session" | "home" | "allowance">
   return {
     schema: "h2h-config.v1", arm: s.arm, host: "codex" as const, turns: extScriptedTurns(s.arm, s.entry, statement, x, p), continuation: p.texts.continuation, done_rule: p.done_rule, continuation_cap: p.continuation_cap, no_answer: p.texts.question_reply,
     limits: { allowance_usd: l.session_cap_usd, wall_sec: l.wall_limit_sec, max_turns: l.max_turns, ...QUIET }, disallowed_tools: [] as string[],
-    env: { HOME: "/root", GSTACK_TELEMETRY_SOURCE: "eval", ...(kind === "B1" ? BROWSER.env : {}) }, home: i.home, home_rule: extHomeRule(s.arm),
+    env: { HOME: "/root", GSTACK_TELEMETRY_SOURCE: "eval", ...(kind === "B1" ? BROWSER.env : {}), GSTACK_EVAL_SUBJECT: "1" }, home: i.home, home_rule: extHomeRule(s.arm),
     codex: { bin: solAgentPath(x), home: CODEX_HOME, model: S.model, effort: S.reasoning_effort, version: S.codex.version },
   };
 }

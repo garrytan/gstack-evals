@@ -108,7 +108,7 @@ export function extClaudeConfig(i: Pick<ExtSessionInput, "session" | "home" | "a
   return {
     schema: "h2h-config.v1", arm: s.arm, turns: extScriptedTurns(s.arm, s.entry, statement, x, p), continuation: p.texts.continuation, done_rule: p.done_rule, continuation_cap: p.continuation_cap, no_answer: p.texts.question_reply,
     limits: { allowance_usd: l.session_cap_usd, wall_sec: l.wall_limit_sec, max_turns: l.max_turns, ...QUIET }, disallowed_tools: [...p.disallowed_tools],
-    env: { ...claudeEnv(p), ...extSessionEnv(s.arm, x), ...(kind === "B1" ? BROWSER.env : {}) }, home: i.home.dir, home_rule: i.home.home_rule, ...(part === "P" ? { generations: true } : {}),
+    env: { ...claudeEnv(p), ...extSessionEnv(s.arm, x), ...(kind === "B1" ? BROWSER.env : {}), GSTACK_EVAL_SUBJECT: "1" }, home: i.home.dir, home_rule: i.home.home_rule, ...(part === "P" ? { generations: true } : {}),
   };
 }
 

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { checkSidecar } from "../../src/skill-eval/contract/sidecar.ts";
-import { dockerEnvArgs, fixtureEnvProblem, ROLE_ENV, trialEnv, TrialEnvError } from "../../src/trial/env.ts";
+import { dockerEnvArgs, EVAL_SUBJECT_ENV, fixtureEnvProblem, ROLE_ENV, trialEnv, TrialEnvError } from "../../src/trial/env.ts";
 
 const BEARER = "gse_" + "a".repeat(43);
 const base = { PATH: "/usr/bin:/bin", HOME: "/home/agent", LANG: "C.UTF-8", TERM: "dumb", GSTACK_STATE_ROOT: "/work/t/.gstack-home", GSTACK_HOME: "/work/t/.gstack-home" };
@@ -8,7 +8,7 @@ const base = { PATH: "/usr/bin:/bin", HOME: "/home/agent", LANG: "C.UTF-8", TERM
 describe("trial env allowlist", () => {
   // Value: protects=a credential-looking name that is not on its role's list never reaches a trial child; fails_when=GITHUB_PAT, NPM_TOKEN or AWS_SECRET_ACCESS_KEY passes as a task variable or a harness value; why_new=U5 left env a denylist that let GITHUB_PAT and NODE_OPTIONS through (Captain brief item 2); seam=fixtureEnvProblem, trialEnv; no_claim=what a host CLI reads on its own
   test("credential-looking and host-setting names are refused as task variables, in validate and at trial time", () => {
-    for (const name of ["GITHUB_PAT", "NPM_TOKEN", "AWS_SECRET_ACCESS_KEY", "DB_PASSWORD", "DB_PASS", "SSH_AUTH_SOCK", "STRIPE_KEY", "OAUTH_CLIENT", "NODE_OPTIONS", "LD_PRELOAD", "BASH_ENV", "HTTPS_PROXY", "https_proxy", "GIT_SSH_COMMAND", "PYTHONPATH", "CLAUDE_CONFIG_DIR", "GSTACK_SESSION_KIND"]) {
+    for (const name of ["GITHUB_PAT", "NPM_TOKEN", "AWS_SECRET_ACCESS_KEY", "DB_PASSWORD", "DB_PASS", "SSH_AUTH_SOCK", "STRIPE_KEY", "OAUTH_CLIENT", "NODE_OPTIONS", "LD_PRELOAD", "BASH_ENV", "HTTPS_PROXY", "https_proxy", "GIT_SSH_COMMAND", "PYTHONPATH", "CLAUDE_CONFIG_DIR", "GSTACK_SESSION_KIND", EVAL_SUBJECT_ENV]) {
       expect(fixtureEnvProblem(name)).toContain("looks like a credential or a host setting");
       expect(() => trialEnv("setup", base, [name], { [name]: "x" })).toThrow(TrialEnvError);
     }
@@ -41,9 +41,28 @@ describe("trial env allowlist", () => {
   });
 
   test("docker gets credential values through its own env, never in its arguments", () => {
-    const { args, clientEnv } = dockerEnvArgs({ HOME: "/home/agent", ANTHROPIC_API_KEY: BEARER });
-    expect(args).toEqual(["-e", "HOME=/home/agent", "-e", "ANTHROPIC_API_KEY"]);
+    const { args, clientEnv } = dockerEnvArgs({ HOME: "/home/agent", ANTHROPIC_API_KEY: BEARER, [EVAL_SUBJECT_ENV]: "1" });
+    expect(args).toEqual(["-e", "HOME=/home/agent", "-e", "ANTHROPIC_API_KEY", "-e", EVAL_SUBJECT_ENV + "=1"]);
     expect(args.join(" ")).not.toContain(BEARER);
     expect(clientEnv).toEqual({ ANTHROPIC_API_KEY: BEARER });
+  });
+
+  // Value: protects=eval subject agent envs always carry GSTACK_EVAL_SUBJECT=1 and refuse falsy or non-1 overrides, while setup, check and proxy roles stay untouched; fails_when=an agent env omits GSTACK_EVAL_SUBJECT, accepts a falsy override, or leaks it into non-subject roles; why_new=keep gstack auto-escalation off in subject sessions; seam=ROLE_ENV, trialEnv; no_claim=how gstack parses the env var
+  test("agent role injects GSTACK_EVAL_SUBJECT=1, refuses non-1 overrides, and leaves other roles untouched", () => {
+    expect(ROLE_ENV.agent).toContain(EVAL_SUBJECT_ENV);
+    expect(ROLE_ENV.setup).not.toContain(EVAL_SUBJECT_ENV);
+    expect(ROLE_ENV.check).not.toContain(EVAL_SUBJECT_ENV);
+    expect(ROLE_ENV.proxy).not.toContain(EVAL_SUBJECT_ENV);
+    expect(trialEnv("agent", base, [], {})[EVAL_SUBJECT_ENV]).toBe("1");
+    expect(trialEnv("agent", { ...base, [EVAL_SUBJECT_ENV]: "1" }, [], {})[EVAL_SUBJECT_ENV]).toBe("1");
+    for (const bad of ["0", "", "false", "off", "no", "   ", "true"]) {
+      expect(() => trialEnv("agent", { ...base, [EVAL_SUBJECT_ENV]: bad }, [], {})).toThrow(TrialEnvError);
+    }
+    expect(trialEnv("setup", base, [], {})[EVAL_SUBJECT_ENV]).toBeUndefined();
+    expect(trialEnv("check", base, [], {})[EVAL_SUBJECT_ENV]).toBeUndefined();
+    expect(trialEnv("proxy", { PATH: "/usr/bin" }, [], {})[EVAL_SUBJECT_ENV]).toBeUndefined();
+    expect(() => trialEnv("setup", { ...base, [EVAL_SUBJECT_ENV]: "1" }, [], {})).toThrow(TrialEnvError);
+    expect(() => trialEnv("check", { ...base, [EVAL_SUBJECT_ENV]: "1" }, [], {})).toThrow(TrialEnvError);
+    expect(() => trialEnv("proxy", { PATH: "/usr/bin", [EVAL_SUBJECT_ENV]: "1" }, [], {})).toThrow(TrialEnvError);
   });
 });

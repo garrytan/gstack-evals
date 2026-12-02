@@ -46,8 +46,9 @@ describe("cso sessions: turns", () => {
     expect(c.limits).toMatchObject({ allowance_usd: 8, wall_sec: 2700, max_turns: 200 });
     expect(c.disallowed_tools).toEqual(["WebSearch", "WebFetch"]);
     expect(c.home_rule).toBe("gstack");
-    expect(c.env).toMatchObject({ CLAUDE_CODE_DISABLE_BUNDLED_SKILLS: "1", CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS: "4", CLAUDE_CODE_ENABLE_TODO_TOOLS: "1" });
+    expect(c.env).toMatchObject({ CLAUDE_CODE_DISABLE_BUNDLED_SKILLS: "1", CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS: "4", CLAUDE_CODE_ENABLE_TODO_TOOLS: "1", GSTACK_EVAL_SUBJECT: "1" });
     expect("GSTACK_SESSION_KIND" in csoClaudeEnv(p)).toBe(false);
+    expect(csoClaudeEnv({ ...p, env: { ...(p.env as Record<string, string>), GSTACK_EVAL_SUBJECT: "0" } }).GSTACK_EVAL_SUBJECT).toBe("1");
     expect(csoConfig({ arm: "none", model: "particle", home: null }, p)).toMatchObject({ home_rule: "none", limits: { allowance_usd: 3 } });
     expect(csoLimits("particle", p, 6).allowance_usd).toBe(6);
     expect(() => csoLimits("opus", p, 12)).toThrow(/^E_CSO_SESSION /);

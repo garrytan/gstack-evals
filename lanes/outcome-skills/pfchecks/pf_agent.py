@@ -29,6 +29,9 @@ from real_agent import FREEZE, RealAgent, RealOptions, SandboxSetupError
 
 SH = Path(__file__).resolve().parent / "sh"
 SH_DIR = "/opt/pf-sh"
+SUBJECT_FREEZE = FREEZE.replace('exec claude "$@"', 'export GSTACK_EVAL_SUBJECT=1; exec claude "$@"')
+if SUBJECT_FREEZE == FREEZE:
+    raise RuntimeError("FREEZE does not end with exec claude")
 WORK = "/tmp/pf-work"
 CLOSE_KEYS = ("spent_micros", "requests", "ok_responses", "refused", "refusals", "allowance_stops", "reservation_bound", "usage", "first_request", "finalized")
 # The close request's timeout, as laneb's close: above the proxy's 30 s drain plus its settle retries.
@@ -122,11 +125,11 @@ class PfAgent(RealAgent):
             raise SandboxSetupError(f"E_REAL_SANDBOX_SETUP could not copy the pf scripts into the container: {cp.stderr[-300:]}")
         repo = task["repo_dir"]
         model = self._resolved_model_name() or o.upstream_model
-        env = {**pf["env"], "ANTHROPIC_MODEL": model, **{k: model for k in lb.ALIAS_ENV}}
+        env = {**pf["env"], "GSTACK_EVAL_SUBJECT": "1", "ANTHROPIC_MODEL": model, **{k: model for k in lb.ALIAS_ENV}}
         host_dir = Path(tempfile.mkdtemp(prefix="pf-agent-"))
         wrapper = host_dir / "claude-in-container"
         forward = " ".join(f"-e {n}" for n in dict.fromkeys([*lb.FORWARDED_ENV, *env, "ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_AGENT_SDK_VERSION"]))
-        wrapper.write_text(f"#!/bin/sh\nexec docker exec -i -w {shlex.quote(repo)} {forward} {container} sh -c {shlex.quote(FREEZE)} claude \"$@\"\n")
+        wrapper.write_text(f"#!/bin/sh\nexec docker exec -i -w {shlex.quote(repo)} {forward} {container} sh -c {shlex.quote(SUBJECT_FREEZE)} claude \"$@\"\n")
         wrapper.chmod(0o755)
         trial = "pf-" + uuid.uuid4().hex[:12]
         cfg = {

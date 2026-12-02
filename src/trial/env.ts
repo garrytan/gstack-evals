@@ -20,6 +20,9 @@ export type EnvRole = "setup" | "agent" | "check" | "proxy";
 /** The check's path to the trial's delta.json (rule C of GEVA-68's audit): the evaluator's list of what the agent added, changed, deleted and dropped. */
 export const DELTA_VAR = "SKILL_EVAL_DELTA";
 
+/** Marks an eval subject session so gstack keeps the model under test fixed instead of auto-escalating. */
+export const EVAL_SUBJECT_ENV = "GSTACK_EVAL_SUBJECT";
+
 /** Names the trial sets itself in every role but the proxy; a task may not declare them. */
 export const TRIAL_BASE_ENV: readonly string[] = ["PATH", "HOME", "LANG", "TERM", "GSTACK_STATE_ROOT", "GSTACK_HOME"];
 
@@ -30,7 +33,7 @@ export const SESSION_ENV: readonly string[] = ["ANTHROPIC_BASE_URL", "ANTHROPIC_
 export const HOST_ENV: readonly string[] = [
   "ANTHROPIC_MODEL", "ANTHROPIC_SMALL_FAST_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL",
   "CLAUDE_CODE_SUBAGENT_MODEL", "CLAUDE_CODE_MAX_OUTPUT_TOKENS", "CLAUDE_CODE_MAX_RETRIES", "CLAUDE_CODE_DISABLE_BUNDLED_SKILLS", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "CLAUDE_CODE_DISABLE_1M_CONTEXT", "CLAUDE_CONFIG_DIR", "DISABLE_AUTOUPDATER", "DISABLE_TELEMETRY",
-  "CODEX_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "GSTACK_SESSION_KIND", "GSTACK_SKILL_GATE_DEADLINE_MS", "GSTACK_CODEX_NO_SANDBOX",
+  "CODEX_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "GSTACK_SESSION_KIND", "GSTACK_SKILL_GATE_DEADLINE_MS", "GSTACK_CODEX_NO_SANDBOX", EVAL_SUBJECT_ENV,
 ];
 
 /** The proxy container's names: provider keys and the management credential. */
@@ -116,6 +119,10 @@ export function trialEnv(role: EnvRole, values: Record<string, string>, declared
     if (source[name] !== undefined) env[name] = source[name]!;
   }
   if (role === "proxy") return env;
+  if (role === "agent") {
+    if (Object.hasOwn(env, EVAL_SUBJECT_ENV) && env[EVAL_SUBJECT_ENV] !== "1") throw new TrialEnvError(EVAL_SUBJECT_ENV + ' in the agent env must be "1"');
+    env[EVAL_SUBJECT_ENV] = "1";
+  }
   for (const [name, value] of Object.entries(env)) {
     if (role === "agent" && BEARER_ENV.includes(name) && !SESSION_BEARER.test(value)) throw new TrialEnvError(name + " in the agent env must carry a per-session bearer from the metering proxy, never a provider key");
   }

@@ -6,7 +6,10 @@ import { join } from "node:path";
 import { cacheStale, dirTreeSha256, envValuesHash, judgeKey, newProgress, recordSession, SESSION_KEY_PARTS, sessionKey, staleParts, writeProgress, type SessionKey, type SessionKeyInput } from "../../src/trial/cache.ts";
 import { removeTree } from "../../src/trial/cleanup.ts";
 import { copyToSink, receiptsSink, volatilePathProblem } from "../../src/trial/durable.ts";
-import { ONBOARDING_MARKERS, seedStateRoot } from "../../src/trial/state-root.ts";
+import { EVAL_SUBJECT_ENV } from "../../src/trial/env.ts";
+import type { Sandbox } from "../../src/trial/sandbox.ts";
+import { ONBOARDING_MARKERS, seedConfig, seedStateRoot } from "../../src/trial/state-root.ts";
+import { runTrial } from "../../src/trial/trial.ts";
 
 const roots: string[] = [];
 const scratch = (name: string) => {
@@ -171,10 +174,79 @@ describe("state root", () => {
     expect(spawnSync("git", ["status", "--porcelain"], { cwd: work, encoding: "utf8" }).stdout).toBe("");
     const slug = spawnSync("ls", [join(work, ".gstack-home", "projects")], { encoding: "utf8" }).stdout.trim().split("\n")[0]!;
     expect(readFileSync(join(work, ".gstack-home", "projects", slug, "learnings.jsonl"), "utf8").split("\n").filter(Boolean)).toHaveLength(7);
-    writeFileSync(join(work, ".gstack-home", "config.yaml"), "telemetry: community\n");
+    expect(config).toContain("auto_escalate: off\n");
+    writeFileSync(join(work, ".gstack-home", "config.yaml"), "telemetry: community\nauto_escalate: on\n");
     seedStateRoot(work, "/work/learn-full", "off");
     const again = readFileSync(join(work, ".gstack-home", "config.yaml"), "utf8").split("\n");
     expect(again.filter((l) => l.startsWith("telemetry:")).at(-1)).toBe("telemetry: off");
+    expect(again.filter((l) => l.startsWith("auto_escalate:")).at(-1)).toBe("auto_escalate: off");
     expect(again.filter((l) => l.startsWith("proactive:")).at(-1)).toBe("proactive: off");
+  });
+
+  test("seedConfig disables auto_escalate while preserving all existing seeded keys", () => {
+    for (const proactive of ["core", "all", "off"] as const) {
+      expect(seedConfig(proactive)).toEqual({
+        telemetry: "off",
+        update_check: "false",
+        artifacts_sync_mode: "off",
+        artifacts_sync_mode_prompted: "true",
+        codex_reviews: "disabled",
+        routing_declined: "true",
+        auto_escalate: "off",
+        proactive,
+      });
+    }
+  });
+
+  test("runTrial injects GSTACK_EVAL_SUBJECT=1 for agent sessions, refuses falsy driver overrides, and keeps setup/check untouched", async () => {
+    const tasksDir = scratch("trial-tasks");
+    const stepEnvs: Record<string, Record<string, string>> = {};
+    const seen: { agentEnv?: Record<string, string>; started: number; config: string } = { started: 0, config: "" };
+    const makeSandbox = (): Sandbox => ({
+      isolation: "process",
+      workPath: (work) => work,
+      fixturesPath: (fixtures) => fixtures,
+      homePath: (dir) => join(dir, "home"),
+      step: (role, _script, _taskId, opts) => {
+        stepEnvs[role] = { ...opts.env };
+        return { exitCode: 0, stdout: "", stderr: "", timedOut: false };
+      },
+      agent: (_taskId, opts) => {
+        seen.started++;
+        seen.agentEnv = { ...opts.env };
+        seen.config = readFileSync(join(opts.work, ".gstack-home", "config.yaml"), "utf8");
+        return { spawn: () => { throw new Error("unused"); }, exec: () => { throw new Error("unused"); }, stop: () => {} };
+      },
+    });
+    const ok = await runTrial({
+      cell: { model: "m", arm: "a", round: 1, trial: 1 },
+      task: { id: "t1", prompt: "hi", setup: "true", check: "true" },
+      tasksDir,
+      sandbox: makeSandbox(),
+      agent: { run: async () => ({ turns: ["ok"], termination: { kind: "completed" }, opened: null, files_read: [], asked: [], usage: null, cost_micros: null, agent_turns: 1, loaded_bytes: null }) },
+      dir: scratch("trial-ok"),
+      timeoutS: 30,
+    });
+    expect(ok.record.termination).toEqual({ kind: "completed" });
+    expect(seen.started).toBe(1);
+    expect(seen.agentEnv?.[EVAL_SUBJECT_ENV]).toBe("1");
+    expect(seen.config).toContain("auto_escalate: off\n");
+    expect(stepEnvs.setup?.[EVAL_SUBJECT_ENV]).toBeUndefined();
+    expect(stepEnvs.check?.[EVAL_SUBJECT_ENV]).toBeUndefined();
+
+    for (const bad of ["0", "", "false"]) {
+      const before = seen.started;
+      const refused = await runTrial({
+        cell: { model: "m", arm: "a", round: 1, trial: 1 },
+        task: { id: "t1", prompt: "hi" },
+        tasksDir,
+        sandbox: makeSandbox(),
+        agent: { env: { [EVAL_SUBJECT_ENV]: bad }, run: async () => { throw new Error("should not run"); } },
+        dir: scratch("trial-bad"),
+        timeoutS: 30,
+      });
+      expect(refused.record.termination).toEqual({ kind: "missing", code: "E_TASKS_INVALID" });
+      expect(seen.started).toBe(before);
+    }
   });
 });

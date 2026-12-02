@@ -203,7 +203,7 @@ class Turns(PfSession):
                 if said.strip():
                     last_text = said
 
-        env = {**cfg["env"], "ANTHROPIC_BASE_URL": slot["base_url"], "ANTHROPIC_API_KEY": slot["token"]}
+        env = {**cfg["env"], "GSTACK_EVAL_SUBJECT": "1", "ANTHROPIC_BASE_URL": slot["base_url"], "ANTHROPIC_API_KEY": slot["token"]}
         servers = self.mcp_servers()
         options = ClaudeAgentOptions(
             cli_path=cfg["cli_path"], cwd=cfg["cwd"], env=env, can_use_tool=can_use_tool, hooks={"PreToolUse": [HookMatcher(matcher=None, hooks=[keep_open])]},

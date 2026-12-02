@@ -34,3 +34,24 @@ test("the Codex loop waits the metering proxy's own retry-after before it retrie
   const py = readFileSync(join(import.meta.dir, "../../lanes/outcome-skills/h2h/ext/h2h_codex.py"), "utf8");
   expect(py).toContain("\nRESERVATION_RETRY_AFTER_S = " + RESERVATION_RETRY_AFTER_S + "\n");
 });
+
+test("CodexTurns.env injects GSTACK_EVAL_SUBJECT=1 and overrides falsy cfg values", () => {
+  const ext = join(import.meta.dir, "../../lanes/outcome-skills/h2h/ext");
+  const script = [
+    "import json, sys, types",
+    "sys.modules['h2h_turns'] = types.SimpleNamespace(REFUSED_HOME={}, Turns=object, SlotRefused=Exception, run_session=None, StaticSlot=None)",
+    "import h2h_codex",
+    "out = []",
+    "for cfg_env in ({}, {'GSTACK_EVAL_SUBJECT': '0'}, {'GSTACK_EVAL_SUBJECT': ''}):",
+    "  t = object.__new__(h2h_codex.CodexTurns)",
+    "  t.cfg = {'env': cfg_env, 'home': '/root'}",
+    "  t.codex = {'home': '/root/.codex'}",
+    "  _, plain = t.env({'token': 'tok'})",
+    "  out.append(plain['GSTACK_EVAL_SUBJECT'])",
+    "print(json.dumps(out))",
+  ].join("\n");
+  const r = spawnSync("python3", ["-c", script], { encoding: "utf8", env: { PATH: process.env.PATH ?? "", PYTHONPATH: ext, PYTHONDONTWRITEBYTECODE: "1" } });
+  expect(r.status).toBe(0);
+  expect(r.stderr).toBe("");
+  expect(JSON.parse(r.stdout)).toEqual(["1", "1", "1"]);
+});

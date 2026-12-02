@@ -28,7 +28,7 @@ import { keylessEnv } from "../../../src/trial/env.ts";
 
 const ROOT = join(import.meta.dir, "../../..");
 /** Claude Code's env block in every arm's session (section 4). The tools env is added per image. */
-export const CLAUDE_ENV = { CLAUDE_CONFIG_DIR: "/root/.claude", HOME: "/root", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", ...ARM_ENV, CLAUDE_CODE_MAX_OUTPUT_TOKENS: "32000", DISABLE_AUTOUPDATER: "1", DISABLE_TELEMETRY: "1", DISABLE_ERROR_REPORTING: "1", IS_SANDBOX: "1" } as const;
+export const CLAUDE_ENV = { CLAUDE_CONFIG_DIR: "/root/.claude", HOME: "/root", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", ...ARM_ENV, CLAUDE_CODE_MAX_OUTPUT_TOKENS: "32000", DISABLE_AUTOUPDATER: "1", DISABLE_TELEMETRY: "1", DISABLE_ERROR_REPORTING: "1", IS_SANDBOX: "1", GSTACK_EVAL_SUBJECT: "1" } as const;
 /** meta.rerun on attempt 2's task slot: the whole-session retry after a task turn's upstream or infra end. */
 export const TASK_RERUN = "task_upstream_or_infra";
 

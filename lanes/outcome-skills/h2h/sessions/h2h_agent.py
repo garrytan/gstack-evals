@@ -46,6 +46,9 @@ SH = [HERE.parents[1] / "pfchecks" / "sh", HERE / "sh"]
 SH_DIR = "/opt/h2h-sh"
 WORK = "/tmp/h2h-work"
 HOME = "/root"
+SUBJECT_FREEZE = FREEZE.replace('exec claude "$@"', 'export GSTACK_EVAL_SUBJECT=1; exec claude "$@"')
+if SUBJECT_FREEZE == FREEZE:
+    raise RuntimeError("FREEZE does not end with exec claude")
 CSO_RECORDS_CAP = 8 << 20
 CSO_RECORDS = ('cd /root/.gstack/security/cso 2>/dev/null || exit 0; set --; for f in */*/report.json; do [ -f "$f" ] && set -- "$@" "$f"; done; [ "$#" -gt 0 ] || exit 0; '
                f't=$(mktemp) || exit 4; tar -cf "$t" -- "$@" || {{ rm -f "$t"; exit 4; }}; head -c {CSO_RECORDS_CAP + 1} "$t"; s=$?; rm -f "$t"; exit $s')
@@ -130,11 +133,11 @@ class H2hAgent(RealAgent):
         if o.cso_records not in ("", "save"):
             raise SandboxSetupError(f"E_REAL_SANDBOX_SETUP cso_records is save or empty, not {o.cso_records!r}")
         model = self._resolved_model_name() or o.upstream_model
-        env = {**h["env"], "ANTHROPIC_MODEL": model, **{k: model for k in lb.ALIAS_ENV}}
+        env = {**h["env"], "GSTACK_EVAL_SUBJECT": "1", "ANTHROPIC_MODEL": model, **{k: model for k in lb.ALIAS_ENV}}
         host_dir = Path(tempfile.mkdtemp(prefix="h2h-agent-"))
         wrapper = host_dir / "claude-in-container"
         forward = " ".join(f"-e {n}" for n in dict.fromkeys([*lb.FORWARDED_ENV, *env, "ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_AGENT_SDK_VERSION"]))
-        wrapper.write_text(f"#!/bin/sh\nexec docker exec -i -w {shlex.quote(repo)} {forward} {container} sh -c {shlex.quote(FREEZE)} claude \"$@\"\n")
+        wrapper.write_text(f"#!/bin/sh\nexec docker exec -i -w {shlex.quote(repo)} {forward} {container} sh -c {shlex.quote(SUBJECT_FREEZE)} claude \"$@\"\n")
         wrapper.chmod(0o755)
         trial = "h2h-" + uuid.uuid4().hex[:12]
         cfg = {

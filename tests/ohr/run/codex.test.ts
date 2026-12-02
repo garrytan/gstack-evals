@@ -127,7 +127,7 @@ describe("5. none arm clean", () => {
     const bearer = "gse_" + "a".repeat(32);
     const env = solEnv({ proxy: { ...o.proxy, token: bearer } });
     expect(BEARER_ENV).toBe("OPENAI_API_KEY");
-    expect(Object.keys(codexEnv({ proxy: o.proxy }))).toEqual([BEARER_ENV]);
+    expect(Object.keys(codexEnv({ proxy: o.proxy })).toSorted()).toEqual(["GSTACK_EVAL_SUBJECT", BEARER_ENV]);
     expect(env[BEARER_ENV]).toBe(bearer);
     expect(trialEnv("agent", { PATH: "/usr/bin", HOME: CONTAINER_HOME, ...env }, [], {})).toEqual({ PATH: "/usr/bin", HOME: CONTAINER_HOME, ...env });
     expect(() => trialEnv("agent", { ...env, OPENAI_API_KEY: "sk-not-a-session-bearer" }, [], {})).toThrow(TrialEnvError);

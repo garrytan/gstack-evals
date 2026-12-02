@@ -114,7 +114,8 @@ test("the h2h config carries the arm's scripted turns and the frozen texts, rule
   expect(c.turns).toEqual(["/gsd-onboard", "/gsd-quick " + P.texts.task.replace("{problem statement}", "Add a flag.")]);
   expect([c.continuation, c.no_answer, c.continuation_cap, c.done_rule]).toEqual([P.texts.continuation, P.texts.question_reply, P.continuation_cap, P.done_rule]);
   expect(c.limits).toEqual({ allowance_usd: P.limits.allowance_usd, wall_sec: P.limits.wall_sec, max_turns: P.limits.max_turns, quiet_sec: 30, bg_wait_sec: 600 });
-  expect(c.env).toMatchObject({ ...P.env, HOME: "/root", CLAUDE_CONFIG_DIR: "/root/.claude" });
+  expect(c.env).toMatchObject({ ...P.env, HOME: "/root", CLAUDE_CONFIG_DIR: "/root/.claude", GSTACK_EVAL_SUBJECT: "1" });
+  expect(h2hConfig({ session: planned("gsd", "feature"), home }, "Add a flag.", "O", { ...P, env: { ...P.env, GSTACK_EVAL_SUBJECT: "0" } }).env.GSTACK_EVAL_SUBJECT).toBe("1");
   expect(c.env).not.toHaveProperty("CHROME_BIN");
   expect(c.disallowed_tools).toEqual(P.disallowed_tools);
   expect([c.home, c.home_rule]).toEqual(["/h/gsd", "pack"]);
@@ -215,6 +216,47 @@ print(json.dumps(out))
       gstack_in_gstack: "ok",
       drive_in_gstack: "E_H2H_SESSION_ARM the session tree holds an instruction file, or the gstack home holds a path its rule refuses:HOME .capy",
       instr: "E_H2H_SESSION_ARM the session tree holds an instruction file, or the gstack home holds a path its rule refuses:INSTR,HOME .capy",
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("h2h_agent and pf_agent SUBJECT_FREEZE strips frozen vars while exporting GSTACK_EVAL_SUBJECT=1", () => {
+  const dir = mkdtempSync(join(tmpdir(), "h2h-freeze-"));
+  try {
+    const fakeClaude = join(dir, "claude");
+    writeFileSync(
+      fakeClaude,
+      '#!/bin/sh\nprintf "%s|%s|%s|%s|%s|%s|%s\n" "${GSTACK_EVAL_SUBJECT-unset}" "${GSTACK_SESSION_KIND-unset}" "${GSTACK_HEADLESS-unset}" "${CI-unset}" "${GITHUB_ACTIONS-unset}" "${CONDUCTOR_PORT-unset}" "${OPENCLAW_SESSION-unset}"\n',
+      { mode: 0o755 },
+    );
+    const root = join(import.meta.dir, "../..");
+    const script = [
+      "import ast, json, os, subprocess, sys",
+      "root, bindir = sys.argv[1], sys.argv[2]",
+      "tree = ast.parse(open(os.path.join(root, 'lanes/real-outcome/agent/real_agent.py')).read())",
+      "freeze = next(ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'FREEZE' for t in n.targets))",
+      "out = {}",
+      "for name, rel in (('h2h', 'lanes/outcome-skills/h2h/sessions/h2h_agent.py'), ('pf', 'lanes/outcome-skills/pfchecks/pf_agent.py')):",
+      "  src = open(os.path.join(root, rel)).read()",
+      "  assert 'shlex.quote(SUBJECT_FREEZE)' in src, rel",
+      "  ns = {'FREEZE': freeze}",
+      "  for line in src.splitlines():",
+      "    if line.startswith('SUBJECT_FREEZE ='):",
+      "      exec(line, ns)",
+      "      break",
+      "  env = {'PATH': bindir + ':' + os.environ.get('PATH', '/usr/bin:/bin'), 'GSTACK_EVAL_SUBJECT': '0', 'GSTACK_SESSION_KIND': 'unattended', 'GSTACK_HEADLESS': '1', 'CI': 'true', 'GITHUB_ACTIONS': 'true', 'CONDUCTOR_PORT': '1', 'OPENCLAW_SESSION': 'x'}",
+      "  r = subprocess.run(['/bin/sh', '-c', ns['SUBJECT_FREEZE'], 'claude'], capture_output=True, text=True, env=env, check=True)",
+      "  out[name] = r.stdout.strip()",
+      "print(json.dumps(out))",
+    ].join("\n");
+    const r = Bun.spawnSync(["python3", "-c", script, root, dir], { env: { PATH: process.env.PATH ?? "/usr/bin:/bin", PYTHONDONTWRITEBYTECODE: "1" } });
+    expect(r.exitCode).toBe(0);
+    expect(r.stderr.toString()).toBe("");
+    expect(JSON.parse(r.stdout.toString())).toEqual({
+      h2h: "1|unset|unset|unset|unset|unset|unset",
+      pf: "1|unset|unset|unset|unset|unset|unset",
     });
   } finally {
     rmSync(dir, { recursive: true, force: true });

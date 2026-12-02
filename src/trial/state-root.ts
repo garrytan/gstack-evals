@@ -19,7 +19,7 @@ export const ONBOARDING_MARKERS: readonly string[] = [
 export type Proactive = "core" | "all" | "off";
 
 export function seedConfig(proactive: Proactive): Record<string, string> {
-  return { telemetry: "off", update_check: "false", artifacts_sync_mode: "off", artifacts_sync_mode_prompted: "true", codex_reviews: "disabled", routing_declined: "true", proactive };
+  return { telemetry: "off", update_check: "false", artifacts_sync_mode: "off", artifacts_sync_mode_prompted: "true", codex_reviews: "disabled", routing_declined: "true", auto_escalate: "off", proactive };
 }
 
 /**
