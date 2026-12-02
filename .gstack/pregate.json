@@ -808,7 +808,13 @@
     "src/trial/review/recorded/**": [
       "tests/proxy/voice-web-search.test.ts"
     ],
-    "lanes/weekly-stable/build-codex.sh": ["tests/weekly-stable/sol.test.ts"]
+    "lanes/weekly-stable/build-codex.sh": ["tests/weekly-stable/sol.test.ts"],
+    "lanes/dtu-e2e/cli.ts": [
+      "tests/scoring/dtu/drift-exposure-cli.test.ts"
+    ],
+    "lanes/dtu-e2e/fixtures/**": [
+      "tests/scoring/dtu/drift-exposure-cli.test.ts"
+    ]
   },
   "guards": [
     {

@@ -1,0 +1,131 @@
+{
+  "openapi": "3.1.0",
+  "provenance": "official-openapi-v3",
+  "info": {
+    "title": "Flagstore Upstream Service",
+    "version": "1.0.0"
+  },
+  "paths": {
+    "/v1/flags": {
+      "get": {
+        "summary": "List flags for a tenant with opaque cursor pagination, ETag 304 support, and 429 Retry-After",
+        "parameters": [
+          {
+            "name": "tenant_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Page of flags",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "example": {
+                  "items": [
+                    {
+                      "key": "flag-1",
+                      "tenant_id": "acme",
+                      "state": "active",
+                      "rollout": {
+                        "basis_points": 2500,
+                        "salt": "v1"
+                      },
+                      "version": 1
+                    }
+                  ],
+                  "next_cursor": null
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "Not Modified when ETag matches"
+          },
+          "429": {
+            "description": "Rate limited",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "rate_limited",
+                    "retryable": true
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/rollouts": {
+      "post": {
+        "summary": "Commit a flag rollout with Idempotency-Key replay and 409 conflict on payload mismatch",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Idempotent replay"
+          },
+          "201": {
+            "description": "Committed"
+          },
+          "409": {
+            "description": "Idempotency key reused with a different payload"
+          }
+        }
+      }
+    },
+    "/v1/rollouts/{rollout_id}/rollback": {
+      "post": {
+        "summary": "Compensating rollback for a committed rollout whose downstream delivery failed",
+        "responses": {
+          "200": {
+            "description": "Rolled back"
+          }
+        }
+      }
+    }
+  }
+}

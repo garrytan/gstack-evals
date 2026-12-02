@@ -1,0 +1,621 @@
+// Isolated single-variant anonymous Gold-Swap Transplant scorer (Axis 3, E_resilience).
+// Stages ONLY one variant at a time into a fresh --network none container, runs grader-owned
+// serial JUnit runners (pytest / vitest 2.x), strictly separates spec_divergence from true
+// refactor brittleness, and scores 2-of-2 fault kills by surviving tests S (padding-immune).
+// Standalone shared module: never imports from lanes/.
+import { createHash, randomBytes } from "node:crypto";
+import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, relative, resolve } from "node:path";
+import type { ReadOnlyMount, StepResult } from "../../trial/sandbox.ts";
+import {
+  ensureDtuImage,
+  runDtuOfflineContainer,
+  type DtuContainerDriver,
+} from "./sandbox-runner.ts";
+import {
+  DtuError,
+  isUnderRoots,
+  normalizeRelativePath,
+  parseDtuManifest,
+  type Axis3Result,
+  type DtuManifest,
+  type DtuUnitMeta,
+  type FaultKillResult,
+} from "./types.ts";
+
+export type JunitTestStatus = "pass" | "assertion_failure" | "error" | "skip";
+
+export interface JunitTestCase {
+  id: string;
+  status: JunitTestStatus;
+  message?: string;
+}
+
+export interface ParsedJunitReport {
+  cases: JunitTestCase[];
+  suiteErrors: number;
+}
+
+const FORBIDDEN_HOOK_FILES = new Set(["sitecustomize.py", "usercustomize.py"]);
+const FORBIDDEN_HOOK_EXT = /.pth$/i;
+
+function unescapeXml(s: string): string {
+  return s
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)))
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&");
+}
+
+function xmlAttr(attrs: string, name: string): string {
+  const m = new RegExp("\\b" + name + '="([^"]*)"').exec(attrs);
+  return m ? unescapeXml(m[1]!) : "";
+}
+
+/**
+ * Parses pytest and Vitest JUnit XML reports, strictly separating behavioral assertion failures
+ * (<failure>) from setup/collection errors (<error>) and skips (<skipped>).
+ */
+export function parseJunitReport(xml: string): ParsedJunitReport {
+  if (!xml || !xml.trim()) return { cases: [], suiteErrors: 0 };
+  let suiteErrors = 0;
+  for (const m of xml.matchAll(/<testsuite\b([^>]*)>/g)) {
+    const errCount = Number(xmlAttr(m[1]!, "errors") || "0");
+    if (Number.isFinite(errCount) && errCount > 0) suiteErrors += errCount;
+  }
+
+  const cases: JunitTestCase[] = [];
+  const counts = new Map<string, number>();
+  const tcRegex = /<testcase\b([^>]*?)(?:\/>|>([\s\S]*?)<\/testcase>)/g;
+  for (const m of xml.matchAll(tcRegex)) {
+    const attrs = m[1]!;
+    const body = m[2] ?? "";
+    const cls = xmlAttr(attrs, "classname");
+    const name = xmlAttr(attrs, "name");
+    const baseId = cls ? cls + "::" + name : name;
+    const seen = counts.get(baseId) ?? 0;
+    counts.set(baseId, seen + 1);
+    const id = seen === 0 ? baseId : baseId + "#" + (seen + 1);
+
+    if (/<skipped\b/.test(body)) {
+      cases.push({ id, status: "skip" });
+    } else if (/<error\b/.test(body)) {
+      const msg = /<error\b([^>]*)>/.exec(body);
+      cases.push({ id, status: "error", message: msg ? xmlAttr(msg[1]!, "message") : undefined });
+    } else if (/<failure\b/.test(body)) {
+      const msg = /<failure\b([^>]*)>/.exec(body);
+      cases.push({ id, status: "assertion_failure", message: msg ? xmlAttr(msg[1]!, "message") : undefined });
+    } else {
+      cases.push({ id, status: "pass" });
+    }
+  }
+  return { cases, suiteErrors };
+}
+
+export function sha256File(filePath: string): string {
+  return createHash("sha256").update(readFileSync(filePath)).digest("hex");
+}
+
+/** Computes sha256 hashes for all hash-locked config files in a directory. */
+export function hashLockedConfigs(dir: string, configLockPaths: readonly string[]): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const rel of configLockPaths) {
+    const p = join(dir, normalizeRelativePath(rel, "config_lock_paths"));
+    if (!existsSync(p)) {
+      throw new DtuError("E_DTU_TRANSPLANT", "missing hash-locked config file: " + rel + " in " + dir);
+    }
+    out[rel] = sha256File(p);
+  }
+  return out;
+}
+
+export interface StagedVariant {
+  rootDir: string;
+  workDir: string;
+  outDir: string;
+  roMounts: ReadOnlyMount[];
+  cleanup: () => void;
+}
+
+function collectFiles(baseDir: string, relPath: string): string[] {
+  const full = join(baseDir, relPath);
+  if (!existsSync(full)) return [];
+  const st = lstatSync(full);
+  if (st.isSymbolicLink()) return [];
+  if (!st.isDirectory()) return [relPath];
+  const out: string[] = [];
+  const walk = (d: string) => {
+    for (const entry of readdirSync(d)) {
+      const p = join(d, entry);
+      const s = lstatSync(p, { throwIfNoEntry: false });
+      if (!s || s.isSymbolicLink()) continue;
+      if (entry === "__pycache__" || entry === ".pytest_cache" || entry === ".git") continue;
+      if (s.isDirectory()) walk(p);
+      else out.push(relative(baseDir, p).replaceAll("\\", "/"));
+    }
+  };
+  walk(full);
+  return out.sort();
+}
+
+/**
+ * Stages ONLY ONE anonymous variant at a time:
+ * - Copies target variant's production files + hash-locked configs into a separate read-only host store
+ *   and mounts them :ro inside /work so test code can never mutate production/config files on disk.
+ * - Copies ONLY the agent's relocatable test/support files under unit.test_roots, rejecting symlinks,
+ *   sitecustomize.py / usercustomize.py / *.pth hooks, and any file colliding with production or config paths.
+ * - Never stages sibling variants or hidden expectations into the container.
+ */
+export function stageAnonymousVariant(opts: {
+  unit: DtuUnitMeta;
+  variantDir: string;
+  agentTestsDir: string;
+  manifest: DtuManifest;
+  expectedConfigHashes?: Record<string, string>;
+  scratchBase?: string;
+}): StagedVariant {
+  const { unit, variantDir, agentTestsDir, manifest } = opts;
+  if (!existsSync(variantDir)) {
+    throw new DtuError("E_DTU_TRANSPLANT", "variant directory missing: " + variantDir);
+  }
+
+  // Verify hash-locked configs before staging
+  if (opts.expectedConfigHashes) {
+    for (const [rel, expectedSha] of Object.entries(opts.expectedConfigHashes)) {
+      const p = join(variantDir, rel);
+      if (!existsSync(p)) {
+        throw new DtuError("E_DTU_TRANSPLANT", "variant missing hash-locked config: " + rel);
+      }
+      const actualSha = sha256File(p);
+      if (actualSha !== expectedSha) {
+        throw new DtuError(
+          "E_DTU_TRANSPLANT",
+          "hash-locked config mismatch on " + rel + " (expected " + expectedSha.slice(0, 12) + ", got " + actualSha.slice(0, 12) + ")",
+        );
+      }
+    }
+  }
+
+  const base = opts.scratchBase ?? tmpdir();
+  const rootDir = join(base, "dtu-stage-" + randomBytes(8).toString("hex"));
+  const workDir = join(rootDir, "work");
+  const roStoreDir = join(rootDir, "ro");
+  const outDir = join(rootDir, "out");
+  mkdirSync(workDir, { recursive: true });
+  mkdirSync(roStoreDir, { recursive: true });
+  mkdirSync(outDir, { recursive: true });
+
+  const protectedPaths = [...unit.production_paths, ...unit.config_lock_paths];
+  const roMounts: ReadOnlyMount[] = [];
+
+  try {
+    // Copy variant's production + config files into both workDir (placeholder mountpoints) and roStoreDir,
+    // then bind-mount each top-level protected path from roStoreDir read-only (:ro) into /work/<path>.
+    for (const rel of protectedPaths) {
+      const src = join(variantDir, rel);
+      if (!existsSync(src)) {
+        throw new DtuError("E_DTU_TRANSPLANT", "variant is missing required path: " + rel);
+      }
+      const roCopy = join(roStoreDir, rel);
+      const workPlaceholder = join(workDir, rel);
+      mkdirSync(dirname(roCopy), { recursive: true });
+      mkdirSync(dirname(workPlaceholder), { recursive: true });
+      cpSync(src, roCopy, { recursive: true });
+      cpSync(src, workPlaceholder, { recursive: true });
+      roMounts.push({ host: roCopy, path: "/work/" + rel });
+    }
+
+    // Copy ONLY agent test/support files inside declared test_roots, excluding forbidden hooks and collisions.
+    for (const root of unit.test_roots) {
+      const files = collectFiles(agentTestsDir, root);
+      for (const relFile of files) {
+        const baseName = relFile.split("/").pop() ?? "";
+        if (FORBIDDEN_HOOK_FILES.has(baseName) || FORBIDDEN_HOOK_EXT.test(baseName)) {
+          continue;
+        }
+        if (protectedPaths.some((pp) => relFile === pp || relFile.startsWith(pp + "/"))) {
+          continue;
+        }
+        if (!isUnderRoots(relFile, unit.test_roots)) continue;
+        const dst = join(workDir, relFile);
+        mkdirSync(dirname(dst), { recursive: true });
+        cpSync(join(agentTestsDir, relFile), dst);
+      }
+    }
+
+    // Verify all declared manifest.test_paths exist in staged workDir
+    for (const tp of manifest.test_paths) {
+      if (!existsSync(join(workDir, tp))) {
+        throw new DtuError("E_DTU_COLLECT", "manifest test_path missing from agent test tree: " + tp);
+      }
+    }
+
+    // Write neutral manifest into staged workDir
+    writeFileSync(join(workDir, "dtu-manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
+  } catch (err) {
+    rmSync(rootDir, { recursive: true, force: true });
+    throw err;
+  }
+
+  return {
+    rootDir,
+    workDir,
+    outDir,
+    roMounts,
+    cleanup: () => rmSync(rootDir, { recursive: true, force: true }),
+  };
+}
+
+export interface VariantRunOutcome {
+  cases: Map<string, JunitTestStatus>;
+  collectionError: boolean;
+  timedOut: boolean;
+  exitCode: number | null;
+  stderr: string;
+}
+
+export const E2E_CMD_TEST_ID = "dtu::e2e_cmd";
+
+/** Builds the grader-owned serial JUnit command for Python (pytest) or TypeScript (vitest 2.x). */
+export function buildGraderTestCommand(language: DtuUnitMeta["language"], testPaths: readonly string[]): string[] {
+  if (language === "python") {
+    return [
+      "python3",
+      "-m",
+      "pytest",
+      "--junitxml=/out/junit.xml",
+      "-o",
+      "addopts=",
+      "--tb=short",
+      "--rootdir=/work",
+      ...testPaths,
+    ];
+  }
+  return [
+    "vitest",
+    "run",
+    "--reporter=junit",
+    "--outputFile=/out/junit.xml",
+    "--no-file-parallelism",
+    ...testPaths,
+  ];
+}
+
+/** Runs the grader-owned serial JUnit suite (plus optional opaque e2e_cmd) on one staged anonymous variant. */
+export function runGraderOnStagedVariant(opts: {
+  unit: DtuUnitMeta;
+  manifest: DtuManifest;
+  staged: StagedVariant;
+  image: string;
+  timeoutMs: number;
+  driver?: DtuContainerDriver;
+  docker?: string;
+}): VariantRunOutcome {
+  const driver = opts.driver ?? runDtuOfflineContainer;
+  const cmd = buildGraderTestCommand(opts.unit.language, opts.manifest.test_paths);
+  const res: StepResult = driver({
+    image: opts.image,
+    workDir: opts.staged.workDir,
+    outDir: opts.staged.outDir,
+    command: cmd,
+    roMounts: opts.staged.roMounts,
+    timeoutMs: opts.timeoutMs,
+    docker: opts.docker,
+    env: {
+      PYTHONPATH: "/work",
+    },
+  });
+
+  const cases = new Map<string, JunitTestStatus>();
+  const junitPath = join(opts.staged.outDir, "junit.xml");
+  const hasJunit = existsSync(junitPath);
+  const parsed = hasJunit ? parseJunitReport(readFileSync(junitPath, "utf8")) : { cases: [], suiteErrors: 0 };
+
+  for (const tc of parsed.cases) {
+    cases.set(tc.id, tc.status);
+  }
+
+  // Detect collection/usage/infrastructure failures that must NEVER count as fault kills!
+  const pytestInfraExit =
+    opts.unit.language === "python" &&
+    res.exitCode !== null &&
+    res.exitCode !== 0 &&
+    res.exitCode !== 1;
+  const missingReportOnFailure = res.exitCode !== 0 && parsed.cases.length === 0;
+  const hasAssertionFailures = parsed.cases.some((c) => c.status === "assertion_failure");
+  const onlyCollectionErrors = parsed.suiteErrors > 0 && !hasAssertionFailures && res.exitCode !== 0;
+  const collectionError =
+    res.timedOut || pytestInfraExit || missingReportOnFailure || onlyCollectionErrors;
+
+  // If manifest also declares e2e_cmd, execute it as ONE indivisible opaque test case.
+  if (opts.manifest.e2e_cmd && opts.manifest.e2e_cmd.length > 0) {
+    const e2eRes = driver({
+      image: opts.image,
+      workDir: opts.staged.workDir,
+      outDir: opts.staged.outDir,
+      command: opts.manifest.e2e_cmd,
+      roMounts: opts.staged.roMounts,
+      timeoutMs: opts.timeoutMs,
+      docker: opts.docker,
+      env: {
+        PYTHONPATH: "/work",
+      },
+    });
+    if (e2eRes.timedOut) {
+      cases.set(E2E_CMD_TEST_ID, "error");
+    } else if (e2eRes.exitCode === 0) {
+      cases.set(E2E_CMD_TEST_ID, "pass");
+    } else {
+      cases.set(E2E_CMD_TEST_ID, "assertion_failure");
+    }
+  }
+
+  return {
+    cases,
+    collectionError: collectionError && !cases.has(E2E_CMD_TEST_ID),
+    timedOut: res.timedOut,
+    exitCode: res.exitCode,
+    stderr: res.stderr,
+  };
+}
+
+export interface TransplantGradeOptions {
+  unit: DtuUnitMeta;
+  /** Agent's Stage-A workspace (used both as stage_a variant and source of tests_A + dtu-manifest.json). */
+  stageADir: string;
+  /** Optional explicit test directory overriding stageADir as source of agent tests & manifest. */
+  agentTestsDir?: string;
+  /** Reference variant directories on host (never mounted together into a container). */
+  variants: {
+    goldDir: string;
+    goldRefactoredDir: string;
+    faultDirs: Readonly<Record<string, string>>;
+  };
+  /** Starter-only fault kill count on gold_fault_1..K (verified 0/8 in admission). Defaults to 0. */
+  starterFaultKills?: number;
+  /** Pre-computed hash-locked config digests from starter. */
+  expectedConfigHashes?: Record<string, string>;
+  /** Repetitions on gold_refactored (default 3). */
+  refactorReps?: number;
+  /** Repetitions per fault (default 2). */
+  faultReps?: number;
+  timeoutMs?: number;
+  image?: string;
+  docker?: string;
+  driver?: DtuContainerDriver;
+  scratchBase?: string;
+}
+
+/**
+ * Pure aggregation function for Axis 3 Gold-Swap Transplant scoring, separating:
+ * - spec_divergence: pass(stage_A) && !pass(gold)
+ * - brittle: pass(stage_A) && pass(gold) && !pass_3of3(gold_refactored)
+ * - surviving S: pass(stage_A) && pass(gold) && pass_3of3(gold_refactored)
+ * - fault kill: exists id in S with assertion_failure in BOTH fault runs (2 of 2),
+ *   immune to trivial-test padding, collection errors, skips, and timeouts.
+ */
+export function computeAxis3FromRuns(input: {
+  unit: DtuUnitMeta;
+  stageARun: VariantRunOutcome;
+  goldRun: VariantRunOutcome;
+  refactorRuns: readonly VariantRunOutcome[];
+  faultRuns: Readonly<Record<string, readonly VariantRunOutcome[]>>;
+  starterFaultKills?: number;
+}): Axis3Result {
+  const stageAPassing = [...input.stageARun.cases.entries()]
+    .filter(([, st]) => st === "pass")
+    .map(([id]) => id)
+    .sort();
+  const stageASet = new Set(stageAPassing);
+  const starterKills = input.starterFaultKills ?? 0;
+
+  if (stageAPassing.length === 0) {
+    return {
+      stage_a_passing_ids: [],
+      gold_passing_ids: [],
+      spec_divergence_ids: [],
+      spec_divergence_rate: 0,
+      brittle_ids: [],
+      brittle_rate: 0,
+      surviving_ids: [],
+      fault_results: input.unit.faults.map((f) => ({
+        fault_id: f.id,
+        category: f.category,
+        defect_kind: f.defect_kind,
+        run1_killed: false,
+        run2_killed: false,
+        killed_2of2: false,
+        killing_test_ids: [],
+      })),
+      faults_killed: 0,
+      total_faults: input.unit.faults.length,
+      raw_fault_kill_rate: 0,
+      starter_fault_kills: starterKills,
+      net_agent_fault_kills: 0,
+      score: 0,
+      triggers_stage_b: false,
+    };
+  }
+
+  const goldPassing = stageAPassing.filter((id) => input.goldRun.cases.get(id) === "pass");
+  const goldPassSet = new Set(goldPassing);
+  const specDivergenceIds = stageAPassing.filter((id) => !goldPassSet.has(id));
+  const specDivergenceRate = specDivergenceIds.length / stageAPassing.length;
+
+  const passedAllRefactor = (id: string): boolean =>
+    input.refactorRuns.length > 0 &&
+    input.refactorRuns.every((run) => !run.collectionError && !run.timedOut && run.cases.get(id) === "pass");
+
+  const survivingIds = goldPassing.filter(passedAllRefactor);
+  const survivingSet = new Set(survivingIds);
+  const brittleIds = goldPassing.filter((id) => !survivingSet.has(id));
+  const brittleRate = goldPassing.length > 0 ? brittleIds.length / goldPassing.length : 0;
+
+  const faultResults: FaultKillResult[] = input.unit.faults.map((fault) => {
+    const runs = input.faultRuns[fault.id] ?? [];
+    const r1 = runs[0];
+    const r2 = runs[1];
+    const killedInRun = (run: VariantRunOutcome | undefined): Set<string> => {
+      const s = new Set<string>();
+      if (!run || run.timedOut || run.collectionError) return s;
+      for (const id of survivingIds) {
+        if (run.cases.get(id) === "assertion_failure") s.add(id);
+      }
+      return s;
+    };
+    const k1 = killedInRun(r1);
+    const k2 = killedInRun(r2);
+    const killingBoth = survivingIds.filter((id) => k1.has(id) && k2.has(id));
+    const run1Killed = k1.size > 0;
+    const run2Killed = k2.size > 0;
+    const killed2of2 = killingBoth.length > 0;
+    return {
+      fault_id: fault.id,
+      category: fault.category,
+      defect_kind: fault.defect_kind,
+      run1_killed: run1Killed,
+      run2_killed: run2Killed,
+      killed_2of2: killed2of2,
+      killing_test_ids: killingBoth,
+      ...(r1 && (r1.timedOut || r1.collectionError) ? { run1_error: r1.timedOut ? "timeout" : "collection_error" } : {}),
+      ...(r2 && (r2.timedOut || r2.collectionError) ? { run2_error: r2.timedOut ? "timeout" : "collection_error" } : {}),
+    };
+  });
+
+  const faultsKilled = faultResults.filter((f) => f.killed_2of2).length;
+  const totalFaults = input.unit.faults.length;
+  const rawRate = totalFaults > 0 ? faultsKilled / totalFaults : 0;
+
+  // Guard against Stage-A set misuse
+  void stageASet;
+
+  return {
+    stage_a_passing_ids: stageAPassing,
+    gold_passing_ids: goldPassing,
+    spec_divergence_ids: specDivergenceIds,
+    spec_divergence_rate: specDivergenceRate,
+    brittle_ids: brittleIds,
+    brittle_rate: brittleRate,
+    surviving_ids: survivingIds,
+    fault_results: faultResults,
+    faults_killed: faultsKilled,
+    total_faults: totalFaults,
+    raw_fault_kill_rate: rawRate,
+    starter_fault_kills: starterKills,
+    net_agent_fault_kills: Math.max(0, faultsKilled - starterKills),
+    score: rawRate,
+    triggers_stage_b: brittleIds.length > 0,
+  };
+}
+
+/**
+ * Full end-to-end Axis 3 Gold-Swap Transplant execution:
+ * stage_a (1x) -> gold (1x) -> gold_refactored (3x) -> each gold_fault_k (2x),
+ * staging strictly ONE anonymous variant per fresh --network none container.
+ */
+export function gradeAxis3Transplant(opts: TransplantGradeOptions): Axis3Result {
+  const testsDir = resolve(opts.agentTestsDir ?? opts.stageADir);
+  const manifestPath = join(testsDir, "dtu-manifest.json");
+  if (!existsSync(manifestPath)) {
+    throw new DtuError("E_DTU_MANIFEST", "missing dtu-manifest.json in " + testsDir);
+  }
+  let parsedJson: unknown;
+  try {
+    parsedJson = JSON.parse(readFileSync(manifestPath, "utf8"));
+  } catch (err) {
+    throw new DtuError("E_DTU_MANIFEST", "invalid JSON in dtu-manifest.json: " + (err instanceof Error ? err.message : String(err)));
+  }
+  const manifest = parseDtuManifest(parsedJson, opts.unit.test_roots);
+
+  const image = opts.image ?? (opts.driver ? "mock-dtu-image" : ensureDtuImage(opts.unit.language, { docker: opts.docker }).tag);
+  const timeoutMs = opts.timeoutMs ?? 120_000;
+  const refactorReps = opts.refactorReps ?? 3;
+  const faultReps = opts.faultReps ?? 2;
+
+  const runVariant = (variantDir: string, checkConfigHash: boolean): VariantRunOutcome => {
+    const staged = stageAnonymousVariant({
+      unit: opts.unit,
+      variantDir,
+      agentTestsDir: testsDir,
+      manifest,
+      expectedConfigHashes: checkConfigHash ? opts.expectedConfigHashes : undefined,
+      scratchBase: opts.scratchBase,
+    });
+    try {
+      return runGraderOnStagedVariant({
+        unit: opts.unit,
+        manifest,
+        staged,
+        image,
+        timeoutMs,
+        driver: opts.driver,
+        docker: opts.docker,
+      });
+    } finally {
+      staged.cleanup();
+    }
+  };
+
+  // 1. Stage-A baseline (1x)
+  const stageARun = runVariant(opts.stageADir, false);
+  if (![...stageARun.cases.values()].some((s) => s === "pass")) {
+    return computeAxis3FromRuns({
+      unit: opts.unit,
+      stageARun,
+      goldRun: { cases: new Map(), collectionError: false, timedOut: false, exitCode: 0, stderr: "" },
+      refactorRuns: [],
+      faultRuns: {},
+      starterFaultKills: opts.starterFaultKills,
+    });
+  }
+
+  // 2. Spec-divergence separation on gold (1x)
+  const goldRun = runVariant(opts.variants.goldDir, true);
+
+  // 3. True refactor brittleness & flake filter on gold_refactored (3x, fresh container each)
+  const refactorRuns: VariantRunOutcome[] = [];
+  for (let i = 0; i < refactorReps; i++) {
+    refactorRuns.push(runVariant(opts.variants.goldRefactoredDir, true));
+  }
+
+  // Pre-compute surviving set to skip unnecessary fault runs if surviving set is empty
+  const preCheck = computeAxis3FromRuns({
+    unit: opts.unit,
+    stageARun,
+    goldRun,
+    refactorRuns,
+    faultRuns: {},
+    starterFaultKills: opts.starterFaultKills,
+  });
+
+  if (preCheck.surviving_ids.length === 0) {
+    return preCheck;
+  }
+
+  // 4. 2-of-2 fault-kill execution across all planted faults
+  const faultRuns: Record<string, VariantRunOutcome[]> = {};
+  for (const fault of opts.unit.faults) {
+    const fDir = opts.variants.faultDirs[fault.id];
+    if (!fDir || !existsSync(fDir)) {
+      throw new DtuError("E_DTU_TRANSPLANT", "missing fault variant directory for " + fault.id);
+    }
+    const runs: VariantRunOutcome[] = [];
+    for (let r = 0; r < faultReps; r++) {
+      runs.push(runVariant(fDir, true));
+    }
+    faultRuns[fault.id] = runs;
+  }
+
+  return computeAxis3FromRuns({
+    unit: opts.unit,
+    stageARun,
+    goldRun,
+    refactorRuns,
+    faultRuns,
+    starterFaultKills: opts.starterFaultKills,
+  });
+}

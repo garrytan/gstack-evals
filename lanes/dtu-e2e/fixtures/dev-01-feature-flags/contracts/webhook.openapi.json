@@ -1,0 +1,45 @@
+{
+  "openapi": "3.1.0",
+  "provenance": "official-openapi-v3",
+  "info": {
+    "title": "Webhook Delivery Service",
+    "version": "1.0.0"
+  },
+  "paths": {
+    "/v1/deliveries": {
+      "post": {
+        "summary": "Dispatch rollout notification; may return 200 or 202 and emit an async callback before sync return",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Delivered synchronously"
+          },
+          "202": {
+            "description": "Accepted asynchronously"
+          },
+          "500": {
+            "description": "Permanent delivery failure requiring upstream rollback"
+          }
+        }
+      }
+    }
+  },
+  "callbacks": {
+    "deliveryConfirmed": {
+      "path": "/api/webhooks/delivery",
+      "headers": [
+        "X-Webhook-Signature (sha256=<hmac-hex> over raw body bytes)",
+        "X-Webhook-Timestamp (unix seconds, +-300s window)"
+      ]
+    }
+  }
+}
