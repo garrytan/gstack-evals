@@ -456,6 +456,7 @@ function handleScore(positional: string[], flags: Map<string, string>, bools: Se
 
   // Compute ungraded gap against the 4-arm intersection (matching alignFourArms) so distinct
   // per-arm drops cannot mask a > 10% loss of paired units.
+  const sortedAllUnitIds = [...allUnitIds].sort();
   const armUnitSets = arms.map((a) => new Set(byArm.get(a)!.map((u) => u.unit_id)));
   const commonUnitIds = [...armUnitSets[0]!].filter((id) => armUnitSets.every((s) => s.has(id))).sort();
   const gapRate = plannedUnits > 0 ? Math.max(0, plannedUnits - commonUnitIds.length) / plannedUnits : 1;
@@ -504,7 +505,6 @@ function handleScore(positional: string[], flags: Map<string, string>, bools: Se
     if (interimObj.graph && interimObj.graph.look && interimObj.graph.look !== "interim") {
       throw new DtuError("E_DTU_MANIFEST", "interim report graph.look is not 'interim'");
     }
-    const sortedAllUnitIds = [...allUnitIds].sort();
     const expectedInterimN = Math.round(0.5 * plannedUnits);
     const expectedInterimCohort = sortedAllUnitIds.slice(0, expectedInterimN);
     const uniqueBindingUnits = [...new Set(binding.unit_ids)].sort();
@@ -528,19 +528,36 @@ function handleScore(positional: string[], flags: Map<string, string>, bools: Se
         "interim report scores_subset_sha256 mismatch (stale, tampered, or from another wave)",
       );
     }
-    // Re-evaluate the interim cohort from the bound final scores at fixed t1 = 0.5 to prove
-    // claimed prior rejections genuinely come from the preregistered half-N interim look.
+    // Re-evaluate the interim cohort from the bound final scores at fixed t1 = 0.5 using its
+    // true subset integrity (including any first-half infra gaps) so genuine interim reports
+    // validate cleanly and forged rejections cannot pass.
     const interimUnitSet = new Set(uniqueBindingUnits);
-    const interimSubsetInput = {
+    const interimRowsSubset = rows.filter((r) => interimUnitSet.has(r.unit_id));
+    const interimByArm = {
       none: byArm.get("none")!.filter((u) => interimUnitSet.has(u.unit_id)),
       main: byArm.get("gstack-main")!.filter((u) => interimUnitSet.has(u.unit_id)),
       dtu: byArm.get("gstack-dtu")!.filter((u) => interimUnitSet.has(u.unit_id)),
       voxyz: byArm.get("voxyz-e2e-only")!.filter((u) => interimUnitSet.has(u.unit_id)),
+    };
+    const interimArmSets = [
+      new Set(interimByArm.none.map((u) => u.unit_id)),
+      new Set(interimByArm.main.map((u) => u.unit_id)),
+      new Set(interimByArm.dtu.map((u) => u.unit_id)),
+      new Set(interimByArm.voxyz.map((u) => u.unit_id)),
+    ];
+    const interimCommonCount = [...interimArmSets[0]!].filter((id) => interimArmSets.every((s) => s.has(id))).length;
+    const interimGapRate = expectedInterimN > 0 ? Math.max(0, expectedInterimN - interimCommonCount) / expectedInterimN : 1;
+    const interimDtuRows = interimRowsSubset.filter((r) => r.arm === "gstack-dtu");
+    const interimSubsetInput = {
+      ...interimByArm,
       integrity: {
-        max_ungraded_gap_rate: 0,
-        cap_stop: false,
-        containment_hit: false,
-        dtu_exposure_rate: 1,
+        max_ungraded_gap_rate: interimGapRate,
+        cap_stop: interimRowsSubset.some((r) => r.outcomes.includes("session_cap_hit")),
+        containment_hit: interimRowsSubset.some((r) => r.outcomes.includes("containment_hit")),
+        dtu_exposure_rate:
+          interimDtuRows.length > 0
+            ? interimDtuRows.filter((r) => r.exposure.skill_activated).length / interimDtuRows.length
+            : 0,
         planned_units: expectedInterimN,
       },
       options: { t1: 0.5 },
@@ -593,10 +610,10 @@ function handleScore(positional: string[], flags: Map<string, string>, bools: Se
           look: "interim" as const,
           planned_units: plannedUnits,
           t1: 0.5,
-          unit_ids: commonUnitIds,
-          scores_subset_sha256: computeScoresSubsetDigest(rows, commonUnitIds, {
+          unit_ids: sortedAllUnitIds,
+          scores_subset_sha256: computeScoresSubsetDigest(rows, sortedAllUnitIds, {
             t1: 0.5,
-            unitCount: commonUnitIds.length,
+            unitCount: sortedAllUnitIds.length,
           }),
         },
       }

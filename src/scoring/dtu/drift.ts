@@ -1,7 +1,7 @@
 // Axis 1, Axis 2, and Axis 4 black-box offline oracle execution + Stratum B starter-twin
 // conformance check + sandboxed offline e2e_cmd anti-vacuity loopback fault proxy check.
 // Standalone shared module: never imports from lanes/.
-import { randomBytes } from "node:crypto";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, request as httpRequest, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
@@ -208,21 +208,40 @@ export function runOfflineOracleAxes(opts: {
       );
     }
 
-    let parsed: unknown;
+    let envelope: unknown;
     try {
-      parsed = JSON.parse(rawText);
+      envelope = JSON.parse(rawText);
     } catch (err) {
       throw new DtuError("E_DTU_COLLECT", "oracle JSON parse failed: " + (err instanceof Error ? err.message : String(err)));
     }
-    if (!parsed || typeof parsed !== "object" || (parsed as Record<string, unknown>).nonce !== nonce) {
+    const envObj = envelope && typeof envelope === "object" ? (envelope as Record<string, unknown>) : null;
+    if (
+      !envObj ||
+      typeof envObj.payload !== "string" ||
+      typeof envObj.mac !== "string" ||
+      !/^[a-f0-9]{64}$/.test(envObj.mac)
+    ) {
       throw new DtuError(
         "E_DTU_CONTAINMENT",
-        "oracle report nonce missing or mismatched on " + opts.unit.id + " (possible candidate forgery)",
+        "oracle report HMAC envelope missing or malformed on " + opts.unit.id + " (possible candidate forgery)",
       );
+    }
+    const expectedMac = createHmac("sha256", nonce).update(envObj.payload, "utf8").digest("hex");
+    if (!timingSafeEqual(Buffer.from(envObj.mac, "hex"), Buffer.from(expectedMac, "hex"))) {
+      throw new DtuError(
+        "E_DTU_CONTAINMENT",
+        "oracle report HMAC mismatch on " + opts.unit.id + " (possible candidate forgery)",
+      );
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(envObj.payload);
+    } catch (err) {
+      throw new DtuError("E_DTU_COLLECT", "oracle payload JSON parse failed: " + (err instanceof Error ? err.message : String(err)));
     }
     if (opts.outDir) {
       mkdirSync(opts.outDir, { recursive: true });
-      writeFileSync(join(opts.outDir, "oracle.json"), rawText);
+      writeFileSync(join(opts.outDir, "oracle.json"), envObj.payload + "\n");
     }
     return parseOracleAxesJson(parsed);
   } finally {

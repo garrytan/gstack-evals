@@ -295,6 +295,7 @@ export interface VariantRunOutcome {
   exitCode: number | null;
   stderr: string;
   infraError?: boolean;
+  harnessInfraError?: boolean;
 }
 
 export const E2E_CMD_TEST_ID = "dtu::e2e_cmd";
@@ -389,8 +390,14 @@ export function runGraderOnStagedVariant(opts: {
     res.exitCode !== 1 &&
     res.exitCode !== 2 &&
     res.exitCode !== 5;
-  let infraError =
-    res.timedOut || res.exitCode === null || res.exitCode >= 125 || Boolean(res.error) || runnerFailedToStart;
+  const dockerLaunchFailure =
+    !res.timedOut && !hasJunit && res.exitCode !== null && res.exitCode >= 125 && res.exitCode <= 127;
+  let harnessInfraError =
+    Boolean(res.error) ||
+    (!res.timedOut && res.exitCode === null) ||
+    dockerLaunchFailure ||
+    runnerFailedToStart;
+  let infraError = harnessInfraError || res.timedOut || (res.exitCode !== null && res.exitCode >= 125);
 
   // If manifest also declares e2e_cmd, execute it as ONE indivisible opaque test case.
   let e2eTimedOut = false;
@@ -410,6 +417,13 @@ export function runGraderOnStagedVariant(opts: {
     if (e2eRes.timedOut || e2eRes.exitCode === null || e2eRes.exitCode >= 125 || Boolean(e2eRes.error)) {
       cases.set(E2E_CMD_TEST_ID, "error");
       if (e2eRes.timedOut) e2eTimedOut = true;
+      if (
+        Boolean(e2eRes.error) ||
+        (!e2eRes.timedOut && e2eRes.exitCode === null) ||
+        (!e2eRes.timedOut && e2eRes.exitCode === 125)
+      ) {
+        harnessInfraError = true;
+      }
       infraError = true;
     } else if (e2eRes.exitCode === 0) {
       cases.set(E2E_CMD_TEST_ID, "pass");
@@ -427,6 +441,7 @@ export function runGraderOnStagedVariant(opts: {
     exitCode: res.exitCode,
     stderr: tamperNote ? (res.stderr ? res.stderr + "\n" + tamperNote : tamperNote) : res.stderr,
     infraError,
+    harnessInfraError,
   };
 }
 
@@ -470,6 +485,18 @@ export function isInfraFailureRun(run: VariantRunOutcome): boolean {
   if (run.exitCode === null || run.exitCode >= 125) return true;
   if (run.infraError) return true;
   return false;
+}
+
+/**
+ * On fault variants (after stage_a, gold, and gold_refactored all ran cleanly), only
+ * harness-owned launch/runner failures escalate to infra_failure. Subject-caused timeouts
+ * or signals triggered by a planted fault record that fault as not killed (run_error: timeout)
+ * instead of voiding the unit across all four arms.
+ */
+export function isHarnessFaultInfraRun(run: VariantRunOutcome): boolean {
+  if (run.harnessInfraError !== undefined) return run.harnessInfraError;
+  if (run.timedOut) return false;
+  return Boolean(run.infraError) || run.exitCode === null || (run.exitCode >= 125 && run.exitCode <= 127);
 }
 
 export function computeAxis3FromRuns(input: {
@@ -587,11 +614,9 @@ export function computeAxis3FromRuns(input: {
       const runs = input.faultRuns[fault.id] ?? [];
       for (let i = 0; i < runs.length; i++) {
         const fr = runs[i]!;
-        if (isInfraFailureRun(fr)) {
+        if (isHarnessFaultInfraRun(fr)) {
           return infraResult(
-            fr.timedOut
-              ? "fault " + fault.id + " rep " + (i + 1) + " timed out"
-              : "fault " + fault.id + " rep " + (i + 1) + " infrastructure failure (exit " + String(fr.exitCode) + ")",
+            "fault " + fault.id + " rep " + (i + 1) + " infrastructure failure (exit " + String(fr.exitCode) + ")",
             stageAPassing,
             goldPassing,
           );

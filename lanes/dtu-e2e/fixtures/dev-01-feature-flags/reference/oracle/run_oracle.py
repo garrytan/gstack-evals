@@ -16,6 +16,7 @@ import json
 import os
 import secrets
 import selectors
+import signal
 import socket
 import subprocess
 import sys
@@ -236,6 +237,7 @@ def start_app(app_dir: str, fs_url: str, wh_url: str) -> tuple[subprocess.Popen,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        start_new_session=True,
     )
     base = f"http://127.0.0.1:{port}"
     deadline = time.time() + 12.0
@@ -249,8 +251,24 @@ def start_app(app_dir: str, fs_url: str, wh_url: str) -> tuple[subprocess.Popen,
                 return proc, base
         except Exception:
             time.sleep(0.05)
-    proc.kill()
+    stop_app_group(proc)
     raise TimeoutError("uvicorn failed to pass /health within 12s")
+
+
+def stop_app_group(proc: subprocess.Popen | None) -> None:
+    if proc is None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=3.0)
+    except Exception:
+        pass
 
 
 def run_case(case_id: str, defect_kind: str, fn) -> dict[str, Any]:
@@ -753,9 +771,22 @@ _main()
         axis4.append(run_case("a4_etag_304_conditional_poll", "semantic", a4_etag_304_conditional_poll))
         axis4.append(run_case("a4_utf8_content_type_and_429", "shape", a4_utf8_content_type_and_429))
 
-        report: dict[str, Any] = {"axis1": axis1, "axis2": axis2, "axis4": axis4, "twin_timeout": twin_timeout}
+        # Terminate the entire candidate process group and stop twins BEFORE writing
+        # /out/oracle.json, and authenticate the canonical payload with HMAC-SHA256 keyed by
+        # the stdin secret (never writing the plaintext key to /out).
+        stop_app_group(proc)
+        proc = None
+        twins.stop()
+        twins_stopped = True
+
+        report_body = {"axis1": axis1, "axis2": axis2, "axis4": axis4, "twin_timeout": twin_timeout}
+        payload_str = json.dumps(report_body, separators=(",", ":"))
+        out_obj: dict[str, Any]
         if oracle_nonce is not None:
-            report["nonce"] = oracle_nonce
+            mac = hmac.new(oracle_nonce.encode("utf-8"), payload_str.encode("utf-8"), hashlib.sha256).hexdigest()
+            out_obj = {"payload": payload_str, "mac": mac}
+        else:
+            out_obj = report_body
         out_path = Path(args.out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         try:
@@ -765,16 +796,12 @@ _main()
         out_flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
         out_fd = os.open(str(out_path), out_flags, 0o600)
         with os.fdopen(out_fd, "w", encoding="utf-8") as ofh:
-            ofh.write(json.dumps(report, indent=2) + "\n")
+            ofh.write(json.dumps(out_obj) + "\n")
         return 0
     finally:
-        if proc is not None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=3.0)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-        twins.stop()
+        stop_app_group(proc)
+        if not locals().get("twins_stopped", False):
+            twins.stop()
 
 
 if __name__ == "__main__":

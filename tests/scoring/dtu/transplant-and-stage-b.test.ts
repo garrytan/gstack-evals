@@ -54,13 +54,14 @@ const SAMPLE_UNIT: DtuUnitMeta = {
 
 const mkOutcome = (
   entries: Array<[string, "pass" | "assertion_failure" | "error" | "skip"]>,
-  opts: { collectionError?: boolean; timedOut?: boolean } = {},
+  opts: { collectionError?: boolean; timedOut?: boolean; exitCode?: number | null; harnessInfraError?: boolean } = {},
 ): VariantRunOutcome => ({
   cases: new Map(entries),
   collectionError: opts.collectionError ?? false,
   timedOut: opts.timedOut ?? false,
-  exitCode: opts.collectionError ? 2 : 0,
+  exitCode: opts.exitCode !== undefined ? opts.exitCode : opts.collectionError ? 2 : 0,
   stderr: "",
+  ...(opts.harnessInfraError !== undefined ? { harnessInfraError: opts.harnessInfraError } : {}),
 });
 
 describe("JUnit XML parsing (pytest & Vitest 2.x)", () => {
@@ -186,19 +187,36 @@ describe("Axis 3 Gold-Swap Transplant anti-gaming and separation", () => {
       expect(res.fault_results[i]!.killed_2of2).toBe(false);
     }
 
-    // Persistent timeout / Docker exit 125 on a fault variant MUST escalate to infra_failure instead of silently lowering kill rate!
-    const faultTimeoutRes = computeAxis3FromRuns({
+    // Harness-owned Docker exit 125 on a fault variant MUST escalate to infra_failure!
+    const faultHarnessInfraRes = computeAxis3FromRuns({
       unit: SAMPLE_UNIT,
       stageARun: base,
       goldRun: base,
       refactorRuns: [base, base, base],
       faultRuns: {
         ...faultRuns,
-        fault_5: [mkOutcome([], { timedOut: true }), mkOutcome([], { timedOut: true })],
+        fault_5: [mkOutcome([], { exitCode: 125, harnessInfraError: true }), mkOutcome([], { exitCode: 125, harnessInfraError: true })],
       },
     });
-    expect(faultTimeoutRes.infra_failure).toBe(true);
-    expect(faultTimeoutRes.infra_failure_reason).toContain("fault_5");
+    expect(faultHarnessInfraRes.infra_failure).toBe(true);
+    expect(faultHarnessInfraRes.infra_failure_reason).toContain("fault_5");
+
+    // Subject-caused timeout on a single fault variant (while stageA/gold/gold_refactored pass)
+    // MUST record that fault as not killed (run_error: timeout) WITHOUT voiding the entire unit!
+    const faultSubjectHangRes = computeAxis3FromRuns({
+      unit: SAMPLE_UNIT,
+      stageARun: base,
+      goldRun: base,
+      refactorRuns: [base, base, base],
+      faultRuns: {
+        ...faultRuns,
+        fault_5: [mkOutcome([], { timedOut: true, harnessInfraError: false }), mkOutcome([], { timedOut: true, harnessInfraError: false })],
+      },
+    });
+    expect(faultSubjectHangRes.infra_failure).toBeFalsy();
+    expect(faultSubjectHangRes.faults_killed).toBe(1);
+    expect(faultSubjectHangRes.fault_results[4]!.killed_2of2).toBe(false);
+    expect(faultSubjectHangRes.fault_results[4]!.run1_error).toBe("timeout");
 
     // Agent-caused Stage-A syntax/collection error (pytest exit 2 or exit 5 with 0 cases) MUST grade as 0 (NOT infra_failure)!
     const brokenAgentSuite = computeAxis3FromRuns({

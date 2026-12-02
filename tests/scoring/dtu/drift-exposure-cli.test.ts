@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
+import { createHmac } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -266,7 +267,9 @@ describe("Two-way admission gate and dtu score CLI", () => {
         const domainCode = readFileSync(join(opts.workDir, "app", "domain.py"), "utf8");
         const isStarter = domainCode.includes("Bug: does not normalize");
         const rep = isStarter ? mkOracle(sabotageStarterPassesA1, false, false) : mkOracle(true, true, true);
-        writeFileSync(join(opts.outDir!, "oracle.json"), JSON.stringify({ ...rep, nonce: (opts.input ?? "").trim() }));
+        const payload = JSON.stringify(rep);
+        const mac = createHmac("sha256", (opts.input ?? "").trim()).update(payload, "utf8").digest("hex");
+        writeFileSync(join(opts.outDir!, "oracle.json"), JSON.stringify({ payload, mac }));
         return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
       }
       if (opts.command[0] === "python3" && opts.command[1] === "tests/run_e2e.py") {
@@ -451,15 +454,13 @@ describe("Two-way admission gate and dtu score CLI", () => {
         stagedHasHook =
           existsSync(join(opts.workDir, "sitecustomize.py")) ||
           existsSync(join(opts.workDir, "app", "sitecustomize.py"));
-        writeFileSync(
-          join(opts.outDir!, "oracle.json"),
-          JSON.stringify({
-            nonce: (opts.input ?? "").trim(),
-            axis1: [{ id: "a", passed: true, defect_kind: "semantic" }],
-            axis2: [{ id: "b", passed: true, defect_kind: "semantic" }],
-            axis4: [{ id: "c", passed: true, defect_kind: "shape" }],
-          }),
-        );
+        const payload = JSON.stringify({
+          axis1: [{ id: "a", passed: true, defect_kind: "semantic" }],
+          axis2: [{ id: "b", passed: true, defect_kind: "semantic" }],
+          axis4: [{ id: "c", passed: true, defect_kind: "shape" }],
+        });
+        const mac = createHmac("sha256", (opts.input ?? "").trim()).update(payload, "utf8").digest("hex");
+        writeFileSync(join(opts.outDir!, "oracle.json"), JSON.stringify({ payload, mac }));
         return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
       },
     });
@@ -469,17 +470,16 @@ describe("Two-way admission gate and dtu score CLI", () => {
     expect(rep.axis1.all_pass).toBe(true);
 
     // Negative security checks on runOfflineOracleAxes:
-    // (1) Non-zero exit MUST fail even if oracle.json was written with matching nonce
+    // (1) Non-zero exit MUST fail even if oracle.json was written with valid MAC
     expect(() =>
       runOfflineOracleAxes({
         unit,
         appDir,
         oracleDir,
         driver: (opts) => {
-          writeFileSync(
-            join(opts.outDir!, "oracle.json"),
-            JSON.stringify({ nonce: (opts.input ?? "").trim(), axis1: [], axis2: [], axis4: [] }),
-          );
+          const payload = JSON.stringify({ axis1: [], axis2: [], axis4: [] });
+          const mac = createHmac("sha256", (opts.input ?? "").trim()).update(payload, "utf8").digest("hex");
+          writeFileSync(join(opts.outDir!, "oracle.json"), JSON.stringify({ payload, mac }));
           return { exitCode: 1, timedOut: false, stdout: "", stderr: "crashed" };
         },
       }),
@@ -512,21 +512,21 @@ describe("Two-way admission gate and dtu score CLI", () => {
       }),
     ).toThrow(/symlink/);
 
-    // (4) Missing or wrong nonce MUST be refused as E_DTU_CONTAINMENT
+    // (4) Missing MAC or tampered payload with invalid HMAC MUST be refused as E_DTU_CONTAINMENT
     expect(() =>
       runOfflineOracleAxes({
         unit,
         appDir,
         oracleDir,
         driver: (opts) => {
-          writeFileSync(
-            join(opts.outDir!, "oracle.json"),
-            JSON.stringify({ nonce: "forged-nonce", axis1: [], axis2: [], axis4: [] }),
-          );
+          const legitPayload = JSON.stringify({ axis1: [{ id: "a", passed: false, defect_kind: "semantic" }], axis2: [], axis4: [] });
+          const mac = createHmac("sha256", (opts.input ?? "").trim()).update(legitPayload, "utf8").digest("hex");
+          const forgedPayload = JSON.stringify({ axis1: [{ id: "a", passed: true, defect_kind: "semantic" }], axis2: [], axis4: [] });
+          writeFileSync(join(opts.outDir!, "oracle.json"), JSON.stringify({ payload: forgedPayload, mac }));
           return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
         },
       }),
-    ).toThrow(/nonce/);
+    ).toThrow(/HMAC/);
   });
 
   test("NODE_ANTIVACUITY_RUNNER drains verbose e2e_cmd output without pipe deadlock and skips node_modules symlinks", async () => {
@@ -681,6 +681,23 @@ describe("Two-way admission gate and dtu score CLI", () => {
     expect(await dtuCli(["score", finalPath, "--interim-report", secondHalfReportPath, "--json"], { out: () => {}, err: (s) => errCherry.push(s) })).toBe(2);
     expect(errCherry.join("")).toContain("E_DTU_MANIFEST");
 
+    // Genuine interim report with 1 first-half infra_failure unit (8.3% <= 10% gap) MUST validate at final look!
+    const withFirstHalfInfra = allRows.map((r) =>
+      r.arm === "none" && r.unit_id === "r00-u1" ? { ...r, outcomes: ["infra_failure" as const] } : r,
+    );
+    const interimInfraRows = withFirstHalfInfra.filter((r) => Number(r.cluster.split("-")[1]) < 6);
+    const interimInfraScores = join(dir, "interim_infra.jsonl");
+    const finalInfraScores = join(dir, "final_infra.jsonl");
+    writeFileSync(interimInfraScores, interimInfraRows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+    writeFileSync(finalInfraScores, withFirstHalfInfra.map((r) => JSON.stringify(r)).join("\n") + "\n");
+    const outInterimInfra: string[] = [];
+    expect(await dtuCli(["score", interimInfraScores, "--interim", "--json"], { out: (s) => outInterimInfra.push(s), err: () => {} })).toBe(0);
+    const interimInfraReport = join(dir, "interim_infra_report.json");
+    writeFileSync(interimInfraReport, outInterimInfra.join(""));
+    const outFinalInfra: string[] = [];
+    expect(await dtuCli(["score", finalInfraScores, "--interim-report", interimInfraReport, "--json"], { out: (s) => outFinalInfra.push(s), err: () => {} })).toBe(0);
+    expect(JSON.parse(outFinalInfra.join("")).action).toBe("KEEP_FULL_HYBRID");
+
     const dupPath = join(dir, "dup.jsonl");
     writeFileSync(dupPath, [allRows[0]!, ...allRows].map((r) => JSON.stringify(r)).join("\n") + "\n");
     const errDup: string[] = [];
@@ -734,8 +751,9 @@ describe("Two-way admission gate and dtu score CLI", () => {
         timeout: 30_000,
       });
       expect(r.status).toBe(0);
-      const parsed = JSON.parse(readFileSync(outJson, "utf8")) as { nonce: string; axis2: Array<{ passed: boolean }> };
-      expect(parsed.nonce).toBe("test-nonce-123");
+      const env = JSON.parse(readFileSync(outJson, "utf8")) as { payload: string; mac: string };
+      expect(env.mac).toBe(createHmac("sha256", "test-nonce-123").update(env.payload, "utf8").digest("hex"));
+      const parsed = JSON.parse(env.payload) as { axis2: Array<{ passed: boolean }> };
       expect(parsed.axis2.every((c) => c.passed === false)).toBe(true);
     }
   });
