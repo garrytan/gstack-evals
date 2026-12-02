@@ -890,14 +890,46 @@ describe("Stage-B repair churn, src mutation detection, and conftest monkeypatch
       });
       expect(faultSpawnErrAxis3.infra_failure).toBe(true);
 
-      // 2. Subject OOM exit 137 on a fault MUST NOT escalate to infra_failure (nor count as a kill)
-      const oomFaultOutcome: VariantRunOutcome = {
-        cases: new Map(),
-        collectionError: true,
-        timedOut: false,
-        exitCode: 137,
-        stderr: "Killed",
-      };
+      // 2. Subject OOM exit 137 via runGraderOnStagedVariant:
+      //    - On a fault variant: harnessInfraError=false -> MUST NOT escalate to infra_failure (counts as non-kill = 0)
+      //    - On gold / gold_refactored: infraError=true -> MUST retry & escalate to infra_failure (never false divergence/brittleness)
+      const oomFaultOutcome = runGraderOnStagedVariant({
+        unit: SAMPLE_UNIT,
+        manifest: { schema_version: 1, test_paths: ["tests/test_ok.py"] },
+        staged,
+        image: "mock",
+        timeoutMs: 1000,
+        driver: () => ({ exitCode: 137, timedOut: false, stdout: "", stderr: "Killed" }),
+      });
+      expect(oomFaultOutcome.harnessInfraError).toBe(false);
+      expect(oomFaultOutcome.infraError).toBe(true);
+      expect(isInfraFailureRun(oomFaultOutcome)).toBe(true);
+      const goldOomAxis3 = computeAxis3FromRuns({
+        unit: SAMPLE_UNIT,
+        stageARun: mkOutcome([["t::t1", "pass"]]),
+        goldRun: oomFaultOutcome,
+        refactorRuns: [],
+        faultRuns: {},
+      });
+      expect(goldOomAxis3.infra_failure).toBe(true);
+
+      // e2e_cmd timeout sets infraError=true (gold/refactor retry) while keeping harnessInfraError=false (fault non-kill)
+      const e2eTimeoutOut = runGraderOnStagedVariant({
+        unit: SAMPLE_UNIT,
+        manifest,
+        staged,
+        image: "mock",
+        timeoutMs: 1000,
+        driver: (opts) => {
+          if (opts.command.includes("--junitxml=/out/junit.xml")) {
+            writeFileSync(join(opts.outDir!, "junit.xml"), '<testsuites><testsuite tests="1"><testcase classname="t" name="ok"/></testsuite></testsuites>');
+            return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+          }
+          return { exitCode: null, timedOut: true, stdout: "", stderr: "", error: "spawnSync docker ETIMEDOUT" };
+        },
+      });
+      expect(e2eTimeoutOut.infraError).toBe(true);
+      expect(e2eTimeoutOut.harnessInfraError).toBe(false);
       const oomAxis3 = computeAxis3FromRuns({
         unit: SAMPLE_UNIT,
         stageARun: mkOutcome([["t::t1", "pass"]]),
@@ -947,6 +979,23 @@ describe("Stage-B repair churn, src mutation detection, and conftest monkeypatch
         },
       });
       expect(opaqueOut.cases.get("dtu::e2e_cmd")).toBe("error");
+
+      // curl "Failed to connect" / uvicorn "Application startup failed" MUST classify as error, NOT assertion_failure
+      const curlFailOut = runGraderOnStagedVariant({
+        unit: SAMPLE_UNIT,
+        manifest,
+        staged,
+        image: "mock",
+        timeoutMs: 5000,
+        driver: (opts) => {
+          if (opts.command.includes("--junitxml=/out/junit.xml")) {
+            writeFileSync(join(opts.outDir!, "junit.xml"), '<testsuites><testsuite tests="1"><testcase classname="t" name="ok"/></testsuite></testsuites>');
+            return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+          }
+          return { exitCode: 7, timedOut: false, stdout: "", stderr: "curl: (7) Failed to connect to localhost port 8000: Couldn't connect to server\nApplication startup failed\n" };
+        },
+      });
+      expect(curlFailOut.cases.get("dtu::e2e_cmd")).toBe("error");
     } finally {
       staged.cleanup();
     }

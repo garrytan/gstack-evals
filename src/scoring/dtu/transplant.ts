@@ -80,7 +80,7 @@ function isPositiveAssertionFailure(typeAttr: string, message: string, detailTex
 }
 
 const E2E_POSITIVE_ASSERT_RE =
-  /(?:\bAssertionError\b|\bAssertionFailedError\b|\bAssertion failed\b|\bDID NOT RAISE\b|(?:^|\b)assert\s|\bexpect\(|\bexpected\b[^\n]*(?:\bto\b|\bgot\b)|\bE2E_ASSERT_FAIL\b|\b(?:FAIL|FAILED)\b)/im;
+  /(?:\bAssertionError\b|\bAssertionFailedError\b|\bAssertion failed\b|\bDID NOT RAISE\b|^\s*(?:E\s+)?assert\s|\bexpect\s*\([^\n]*\)\.(?:to|not\b)|\bE2E_ASSERT_FAIL\b|^(?:FAILED|FAIL)\s+\S)/m;
 
 /**
  * Classifies opaque e2e_cmd non-zero exits: requires positive assertion evidence to count as
@@ -410,19 +410,24 @@ export function runGraderOnStagedVariant(opts: {
     (res.exitCode === 3 || res.exitCode === 4);
   const dockerLaunchFailure =
     !res.timedOut && !hasJunit && res.exitCode !== null && res.exitCode >= 125 && res.exitCode <= 127;
+  const signalOrBufferKill =
+    isEnobufs || (!res.timedOut && !hasJunit && res.exitCode !== null && res.exitCode >= 128);
   let harnessInfraError =
     driverLaunchError ||
     (!res.timedOut && !isEnobufs && res.exitCode === null) ||
     dockerLaunchFailure ||
     runnerFailedToStart;
-  let infraError = harnessInfraError || res.timedOut;
+  // On stage_a/gold/gold_refactored, timeouts, signal kills (e.g. OOM exit 137), and ENOBUFS still
+  // set infraError so the grader retries once and reports infra_failure instead of false divergence/brittleness;
+  // fault runs check harnessInfraError so fault-triggered hangs/OOMs grade as non-kills (0).
+  let infraError = harnessInfraError || res.timedOut || signalOrBufferKill;
   let effectiveExitCode = res.exitCode;
   let extraStderr = tamperNote;
 
   // If manifest also declares e2e_cmd, execute it as ONE indivisible opaque test case.
-  // Subject-controlled e2e_cmd exits (e.g. 126/127 typo, 137 OOM, timeout, ENOBUFS) mark the
-  // e2e case as "error" without voiding the entire unit as harness infra; only Docker daemon
-  // launch failure (exit 125 or non-timeout/non-ENOBUFS driver error) sets harnessInfraError.
+  // Subject-controlled e2e_cmd exits (e.g. 126/127 typo) mark the e2e case as "error" without
+  // voiding the unit; timeouts/OOM/ENOBUFS set infraError (for gold/refactor retries) while
+  // leaving harnessInfraError false (so fault hangs/OOMs count as non-kills).
   if (opts.manifest.e2e_cmd && opts.manifest.e2e_cmd.length > 0) {
     const e2eRes = driver({
       image: opts.image,
@@ -447,7 +452,10 @@ export function runGraderOnStagedVariant(opts: {
       extraStderr = [extraStderr, "e2e_cmd harness failure: " + (e2eRes.error || e2eRes.stderr || "exit " + String(e2eRes.exitCode))]
         .filter(Boolean)
         .join("\n");
-    } else if (e2eRes.timedOut || e2eEnobufs || (e2eRes.exitCode !== null && e2eRes.exitCode >= 125)) {
+    } else if (e2eRes.timedOut || e2eEnobufs || (e2eRes.exitCode !== null && e2eRes.exitCode >= 128)) {
+      cases.set(E2E_CMD_TEST_ID, "error");
+      infraError = true;
+    } else if (e2eRes.exitCode !== null && e2eRes.exitCode >= 126) {
       cases.set(E2E_CMD_TEST_ID, "error");
     } else if (e2eRes.exitCode === 0) {
       cases.set(E2E_CMD_TEST_ID, "pass");
