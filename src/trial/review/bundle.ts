@@ -37,8 +37,16 @@ function stripBundleCore(home: string, skill: string, host: string): StripBundle
 
   if (!fs.existsSync(gstackRoot)) return { removedFiles: 0, removedDirs: 0, keptFiles: 0 };
 
+  const safeLstat = (target: string) => {
+    try {
+      return fs.lstatSync(target, { throwIfNoEntry: false });
+    } catch {
+      return undefined;
+    }
+  };
+
   const countEntries = (target: string): { files: number; dirs: number } => {
-    const st = fs.lstatSync(target, { throwIfNoEntry: false });
+    const st = safeLstat(target);
     if (!st) return { files: 0, dirs: 0 };
     if (!st.isDirectory() || st.isSymbolicLink()) return { files: 1, dirs: 0 };
     let files = 0;
@@ -60,7 +68,7 @@ function stripBundleCore(home: string, skill: string, host: string): StripBundle
   };
 
   const stripGitDirs = (dir: string) => {
-    const st = fs.lstatSync(dir, { throwIfNoEntry: false });
+    const st = safeLstat(dir);
     if (!st || !st.isDirectory() || st.isSymbolicLink()) return;
     for (const name of fs.readdirSync(dir)) {
       const full = path.join(dir, name);
@@ -68,7 +76,7 @@ function stripBundleCore(home: string, skill: string, host: string): StripBundle
         dropPath(full);
         continue;
       }
-      const child = fs.lstatSync(full, { throwIfNoEntry: false });
+      const child = safeLstat(full);
       if (child && child.isDirectory() && !child.isSymbolicLink()) stripGitDirs(full);
     }
   };
@@ -77,7 +85,7 @@ function stripBundleCore(home: string, skill: string, host: string): StripBundle
   if (fs.existsSync(skillsDir)) stripGitDirs(skillsDir);
 
   const countKept = (dir: string): number => {
-    const st = fs.lstatSync(dir, { throwIfNoEntry: false });
+    const st = safeLstat(dir);
     if (!st) return 0;
     if (!st.isDirectory() || st.isSymbolicLink()) return 1;
     let n = 0;
@@ -114,30 +122,112 @@ function stripBundleCore(home: string, skill: string, host: string): StripBundle
   const keep = new Set<string>();
   const queue: string[] = [];
 
+  const keepLinkChainOnly = (relLink: string, visited: Set<string>) => {
+    let curRel: string | null = relLink;
+    for (let hops = 0; hops < 40 && curRel; hops++) {
+      if (visited.has(curRel) || isForbidden(curRel)) break;
+      const curFull = path.join(gstackReal, curRel);
+      const curSt = safeLstat(curFull);
+      if (!curSt || !curSt.isSymbolicLink()) break;
+      visited.add(curRel);
+      keep.add(curRel);
+      let nextFull: string;
+      try {
+        const linkTarget = fs.readlinkSync(curFull);
+        const curDir = fs.realpathSync(path.dirname(curFull));
+        nextFull = path.resolve(curDir, linkTarget);
+      } catch {
+        break;
+      }
+      const nextRel = toRel(nextFull);
+      if (!nextRel || isForbidden(nextRel)) break;
+      keepLinkParents(nextRel, visited);
+      curRel = nextRel;
+    }
+  };
+
+  const keepLinkParents = (relPath: string, visited: Set<string> = new Set()) => {
+    const parts = relPath.split("/");
+    let acc = "";
+    for (let i = 0; i < parts.length - 1; i++) {
+      acc = acc ? acc + "/" + parts[i] : parts[i]!;
+      const pFull = path.join(gstackReal, acc);
+      const pSt = safeLstat(pFull);
+      if (pSt && pSt.isSymbolicLink() && !isForbidden(acc)) {
+        keepLinkChainOnly(acc, visited);
+      }
+    }
+  };
+
   const addEntry = (rel: string) => {
     const clean = rel.replace(/^\.\//, "").replace(/\/+/g, "/");
     if (!clean || isForbidden(clean)) return;
     const full = path.join(gstackReal, clean);
-    const st = fs.lstatSync(full, { throwIfNoEntry: false });
+    const st = safeLstat(full);
     if (!st) return;
     if (st.isDirectory() && !st.isSymbolicLink()) return;
-    if (keep.has(clean)) return;
-    keep.add(clean);
-    if (st.isSymbolicLink()) {
+    if (!st.isSymbolicLink()) {
+      let realRel = clean;
       try {
         const resolved = fs.realpathSync(full);
-        const targetRel = toRel(resolved);
-        if (targetRel && !isForbidden(targetRel)) addTree(resolved, true);
+        const r = toRel(resolved);
+        if (!r || isForbidden(r)) return;
+        realRel = r;
       } catch {
-        // Broken symlink inside kept directory is ignored.
+        return;
       }
+      keepLinkParents(clean);
+      if (realRel !== clean) {
+        addEntry(realRel);
+        return;
+      }
+      if (keep.has(clean)) return;
+      keep.add(clean);
+      queue.push(clean);
       return;
     }
-    queue.push(clean);
+    if (keep.has(clean)) return;
+    keep.add(clean);
+    keepLinkParents(clean);
+    const visited = new Set<string>([clean]);
+    let curFull = full;
+    for (let hops = 0; hops < 40; hops++) {
+      let nextFull: string;
+      try {
+        const linkTarget = fs.readlinkSync(curFull);
+        const curDir = fs.realpathSync(path.dirname(curFull));
+        nextFull = path.resolve(curDir, linkTarget);
+      } catch {
+        break;
+      }
+      const nextRel = toRel(nextFull);
+      if (!nextRel || isForbidden(nextRel)) break;
+      const nextSt = safeLstat(nextFull);
+      if (!nextSt) break;
+      if (nextSt.isSymbolicLink()) {
+        keepLinkParents(nextRel);
+        if (visited.has(nextRel)) break;
+        visited.add(nextRel);
+        keep.add(nextRel);
+        curFull = nextFull;
+        continue;
+      }
+      try {
+        const resolved = fs.realpathSync(nextFull);
+        const resolvedRel = toRel(resolved);
+        if (!resolvedRel || isForbidden(resolvedRel)) break;
+        keepLinkParents(nextRel);
+        if (nextSt.isDirectory()) addTree(resolved, true);
+        else addEntry(resolvedRel);
+      } catch {
+        // Broken symlink target is ignored.
+      }
+      break;
+    }
   };
 
   const addTree = (dirOrFile: string, skipTmpl: boolean) => {
-    const st = fs.lstatSync(dirOrFile, { throwIfNoEntry: false });
+    const st = safeLstat(dirOrFile);
     if (!st) return;
     const rel = toRel(dirOrFile);
     if (rel && isForbidden(rel)) return;
@@ -160,7 +250,7 @@ function stripBundleCore(home: string, skill: string, host: string): StripBundle
     const full = path.resolve(gstackReal, targetRel);
     const rel = toRel(full);
     if (!rel || isForbidden(rel)) return;
-    const st = fs.lstatSync(full, { throwIfNoEntry: false });
+    const st = safeLstat(full);
     if (!st) return;
     if (st.isDirectory() && !st.isSymbolicLink()) addTree(full, true);
     else addEntry(rel);
@@ -201,7 +291,7 @@ function stripBundleCore(home: string, skill: string, host: string): StripBundle
       if (!matchesName && !matchesFm) continue;
       keptSkillEntries.add(name);
       const collectLinks = (cur: string) => {
-        const st = fs.lstatSync(cur, { throwIfNoEntry: false });
+        const st = safeLstat(cur);
         if (!st) return;
         if (st.isSymbolicLink()) {
           try {
@@ -251,26 +341,60 @@ function stripBundleCore(home: string, skill: string, host: string): StripBundle
   const tsScanner = TranspilerCtor ? new TranspilerCtor({ loader: "ts" }) : null;
 
   const extractJsImports = (text: string): string[] => {
+    const code = text.startsWith("#!") ? text.replace(/^#![^\r\n]*(?:\r?\n|$)/, "") : text;
     if (tsScanner) {
       try {
-        return tsScanner.scanImports(text).map((i) => i.path);
+        return tsScanner.scanImports(code).map((i) => i.path);
       } catch {
         // Fall back to regex on syntax that Bun.Transpiler cannot parse.
       }
     }
     const specs: string[] = [];
-    for (const m of text.matchAll(/(?:^|[\s;])(?:import|export)\s+(?:[^;"'\n]*?\s+from\s+)?["'](\.\.?\/[^"']+)["']|\brequire\(\s*["'](\.\.?\/[^"']+)["']\s*\)|\bimport\(\s*["'](\.\.?\/[^"']+)["']\s*\)/g)) {
+    for (const m of code.matchAll(/(?:^|[\s;])(?:import|export)\s+(?:(?:type\s+)?(?:[^{;"'\n]*\{[^}]*\}|[^;"'\n]*?)\s+from\s+)?["'](\.\.?\/[^"']+)["']|\brequire\(\s*["'](\.\.?\/[^"']+)["']\s*\)|\bimport\(\s*["'](\.\.?\/[^"']+)["']\s*\)/g)) {
       const spec = m[1] || m[2] || m[3];
       if (spec) specs.push(spec);
     }
     return specs;
   };
 
+  const jsCandidates = (fromDir: string, spec: string): string[] => {
+    const base = path.resolve(fromDir, spec);
+    const list = [
+      base,
+      base + ".ts",
+      base + ".tsx",
+      base + ".js",
+      base + ".mjs",
+      base + ".cjs",
+      base + ".json",
+      path.join(base, "index.ts"),
+      path.join(base, "index.js"),
+    ];
+    if (/\.js$/i.test(base)) list.push(base.replace(/\.js$/i, ".ts"), base.replace(/\.js$/i, ".tsx"));
+    else if (/\.mjs$/i.test(base)) list.push(base.replace(/\.mjs$/i, ".mts"));
+    else if (/\.cjs$/i.test(base)) list.push(base.replace(/\.cjs$/i, ".cts"));
+    return list;
+  };
+
   const pushAbs = (cand: string) => {
     const candRel = toRel(cand);
     if (!candRel || isForbidden(candRel)) return;
-    const st = fs.lstatSync(cand, { throwIfNoEntry: false });
+    const st = safeLstat(cand);
     if (st && (st.isFile() || st.isSymbolicLink())) addEntry(candRel);
+  };
+
+  const isShellHelperRel = (rel: string): boolean => /^(?:bin|lib|scripts|hosts)\//.test(rel);
+  const pushFirstShellHelper = (candidates: string[]) => {
+    for (const c of candidates) {
+      const st = safeLstat(c);
+      if (st && (st.isFile() || st.isSymbolicLink())) {
+        const candRel = toRel(c);
+        if (candRel) {
+          if (!isForbidden(candRel) && isShellHelperRel(candRel)) addEntry(candRel);
+          return;
+        }
+      }
+    }
   };
 
   const seen = new Set<string>();
@@ -299,14 +423,16 @@ function stripBundleCore(home: string, skill: string, host: string): StripBundle
       continue;
     }
 
-    const isTsJs = /\.(?:[cm]?ts|[cm]?js|tsx|jsx)$/.test(rel) || text.startsWith("#!/usr/bin/env bun");
+    const firstLine = text.slice(0, text.indexOf("\n") === -1 ? text.length : text.indexOf("\n"));
+    const isTsJs =
+      /\.(?:[cm]?ts|[cm]?js|tsx|jsx)$/.test(rel) ||
+      /^#!(?:[^\r\n]*\/)?(?:env(?:\s+-\S+)*\s+)?(?:bun|node)(?:\s|\r?$)/.test(firstLine);
     if (isTsJs) {
       for (const spec of extractJsImports(text)) {
         if (!spec.startsWith("./") && !spec.startsWith("../")) continue;
-        const base = path.resolve(path.dirname(full), spec);
-        for (const c of [base, base + ".ts", base + ".tsx", base + ".js", base + ".mjs", base + ".cjs", base + ".json", path.join(base, "index.ts"), path.join(base, "index.js")]) {
-          const st = fs.lstatSync(c, { throwIfNoEntry: false });
-          if (st && st.isFile()) { pushAbs(c); break; }
+        for (const c of jsCandidates(path.dirname(full), spec)) {
+          const st = safeLstat(c);
+          if (st && (st.isFile() || st.isSymbolicLink())) { pushAbs(c); break; }
         }
       }
       for (const m of text.matchAll(/runBin\(["'](gstack-[a-zA-Z0-9._-]+)["']\)/g)) {
@@ -321,10 +447,14 @@ function stripBundleCore(home: string, skill: string, host: string): StripBundle
       continue;
     }
 
-    const isShell = rel.endsWith(".sh") || text.startsWith("#!/usr/bin/env bash") || text.startsWith("#!/bin/bash") || text.startsWith("#!/bin/sh") || rel.startsWith("bin/") || rel.startsWith("hosts/");
+    const isShell =
+      rel.endsWith(".sh") ||
+      /^#!(?:[^\r\n]*\/)?(?:env(?:\s+-\S+)*\s+)?(?:ba|da|z)?sh(?:\s|\r?$)/.test(firstLine) ||
+      rel.startsWith("bin/") ||
+      rel.startsWith("hosts/");
     if (isShell) {
       const codeLines = text.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
-      for (const m of codeLines.matchAll(/(?:\$\{?(SCRIPT_DIR|BIN_DIR|_BIN|DIR|_DIR|HERE|GSTACK_BIN|_GSTACK_BIN|ROOT|GSTACK_ROOT|GSTACK_DIR|INSTALL_DIR|GSTACK_LIB_DIR|GSTACK_SCRIPTS_DIR)\}?|\$\(\s*dirname\s+["']?\$0["']?\s*\))\/([a-zA-Z0-9_./-]+)/g)) {
+      for (const m of codeLines.matchAll(/(?:\$\{?(SCRIPT_DIR|BIN_DIR|BIN|_BIN|DIR|_DIR|HERE|HERE_POSIX|GSTACK_BIN|_GSTACK_BIN|_GSTACK_[A-Z0-9_]+_(?:BIN|DIR)|_gstack_[a-z0-9_]+_(?:bin|dir)|ROOT|ROOT_DIR|REPO_ROOT|GSTACK_ROOT|GSTACK_DIR|INSTALL_DIR|GSTACK_LIB_DIR|GSTACK_SCRIPTS_DIR)\}?)\/([a-zA-Z0-9_./-]+)/g)) {
         const varName = m[1] || "";
         const sub = m[2]!;
         const candidates =
@@ -333,10 +463,49 @@ function stripBundleCore(home: string, skill: string, host: string): StripBundle
             : varName === "GSTACK_SCRIPTS_DIR"
               ? [path.join(gstackReal, "scripts", sub)]
               : [path.resolve(path.dirname(full), sub), path.join(gstackReal, sub), path.join(gstackReal, "bin", sub)];
-        for (const c of candidates) {
-          const st = fs.lstatSync(c, { throwIfNoEntry: false });
-          if (st && st.isFile()) { pushAbs(c); break; }
+        pushFirstShellHelper(candidates);
+      }
+      for (const m of codeLines.matchAll(/\$\(\s*(?:cd\s+["']?\$\(\s*dirname\s+["']?(?:\$0|\$\{?BASH_SOURCE\[0\](?::-[^}]+)?\}?)["']?\s*\)(\/[a-zA-Z0-9_./-]*)?["']?[^)\n]*&&\s*pwd(?:\s+-[LP])?|dirname\s+["']?(?:\$0|\$\{?BASH_SOURCE\[0\](?::-[^}]+)?\}?)["']?)\s*\)\/([a-zA-Z0-9_./-]+)/g)) {
+        const cdRel = m[1] ? m[1].replace(/^\//, "") : "";
+        const sub = m[2]!;
+        const anchor = cdRel ? path.resolve(path.dirname(full), cdRel) : path.dirname(full);
+        pushFirstShellHelper([path.resolve(anchor, sub), path.join(gstackReal, sub), path.join(gstackReal, "bin", sub)]);
+      }
+      for (const m of codeLines.matchAll(/(?:^[ \t]*|[;&|({][ \t]*|\b(?:then|else|do)[ \t]+)(?:\.|source)[ \t]+(?:"([^"\n]+)"|'([^'\n]+)'|([^\s;|&)<>]+))/gm)) {
+        const raw = m[1] || m[2] || m[3] || "";
+        if (!raw.endsWith(".sh") || !raw.includes("/")) continue;
+        const candidates: string[] = [];
+        if (/^\.\.?\//.test(raw)) {
+          candidates.push(path.resolve(path.dirname(full), raw), path.resolve(gstackReal, raw));
+        } else {
+          const helperMatch = raw.match(/(?:^|\/)((?:bin|lib|scripts|hosts)\/[a-zA-Z0-9_./-]+\.sh)$/);
+          if (helperMatch) {
+            candidates.push(path.resolve(path.dirname(full), helperMatch[1]!), path.join(gstackReal, helperMatch[1]!));
+          } else {
+            const varTail = raw.match(/\$\{?[A-Za-z0-9_]+\}?\/([a-zA-Z0-9_./-]+\.sh)$/);
+            if (varTail) {
+              candidates.push(
+                path.resolve(path.dirname(full), varTail[1]!),
+                path.join(gstackReal, varTail[1]!),
+                path.join(gstackReal, "bin", varTail[1]!),
+              );
+            } else {
+              const baseMatch = raw.match(/\/([a-zA-Z0-9_.-]+\.sh)$/);
+              if (baseMatch) {
+                candidates.push(
+                  path.resolve(path.dirname(full), baseMatch[1]!),
+                  path.join(gstackReal, baseMatch[1]!),
+                  path.join(gstackReal, "bin", baseMatch[1]!),
+                );
+              }
+            }
+          }
         }
+        pushFirstShellHelper(candidates);
+      }
+      for (const m of codeLines.matchAll(/\b(?:import|require)\(\s*["'](\.\.?\/[a-zA-Z0-9_./-]+)["']\s*\)/g)) {
+        const spec = m[1]!;
+        pushFirstShellHelper([...jsCandidates(path.dirname(full), spec), ...jsCandidates(gstackReal, spec)]);
       }
       for (const m of codeLines.matchAll(/GSTACK_SCRIPTS_DIR\s*\+\s*["']\/?([a-zA-Z0-9_./-]+)["']/g)) {
         addRef("scripts/" + m[1]!);

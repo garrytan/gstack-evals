@@ -347,4 +347,373 @@ describe("gstack arm bundle stripping (Wave A1)", () => {
       removeTree(home);
     }
   });
+
+  test("preserves transitive TS imports from env -S bun bins and shebang .ts files while stripping unrelated bins, .git, and skills", () => {
+    const home = makeTemp("gse-bundle-env-s-");
+    try {
+      const root = join(home, ".local/share/gstack");
+      write(root, ".git/HEAD", "ref: refs/heads/main\n");
+      write(root, "CHANGELOG.md", "## secret changelog\n");
+      write(root, "test/leak.test.ts", "export const leaked = true;\n");
+      write(root, "autoplan/SKILL.md", "---\nname: autoplan\n---\n");
+      write(
+        root,
+        "review/SKILL.md",
+        [
+          "---",
+          "name: review",
+          "---",
+          "Run bin/gstack-review-precision, bin/gstack-state-matrix, and bin/gstack-design-md.ts",
+        ].join("\n") + "\n",
+      );
+      write(
+        root,
+        "bin/gstack-review-precision",
+        [
+          "#!/usr/bin/env -S bun --no-env-file --config=/dev/null",
+          "import {",
+          "  selectSpecialists,",
+          "} from '../lib/review-precision';",
+          "console.log(selectSpecialists());",
+        ].join("\n") + "\n",
+        0o755,
+      );
+      write(
+        root,
+        "bin/gstack-state-matrix",
+        [
+          "#!/usr/bin/env -S bun --no-env-file --config=/dev/null",
+          "import { mapStateMatrixOutput } from '../lib/review-scope';",
+          "console.log(mapStateMatrixOutput());",
+        ].join("\n") + "\n",
+        0o755,
+      );
+      write(
+        root,
+        "bin/gstack-design-md.ts",
+        [
+          "#!/usr/bin/env -S bun --no-env-file --config=/dev/null",
+          "import {",
+          "  renderDesign,",
+          "} from '../lib/design-md';",
+          "console.log(renderDesign());",
+        ].join("\n") + "\n",
+        0o755,
+      );
+      write(
+        root,
+        "bin/gstack-unrelated",
+        [
+          "#!/usr/bin/env -S bun --no-env-file --config=/dev/null",
+          "import { secret } from '../lib/unrelated-secret';",
+          "console.log(secret());",
+        ].join("\n") + "\n",
+        0o755,
+      );
+      write(root, "lib/review-precision.ts", "export const selectSpecialists = () => 'precision-ok';\n");
+      write(root, "lib/review-scope.ts", "import { ledgerTag } from './review-ledger';\nexport const mapStateMatrixOutput = () => 'scope-' + ledgerTag();\n");
+      write(root, "lib/review-ledger.ts", "export const ledgerTag = () => 'ledger-ok';\n");
+      write(root, "lib/design-md.ts", "export const renderDesign = () => 'design-ok';\n");
+      write(root, "lib/unrelated-secret.ts", "export const secret = () => 'must-strip';\n");
+      mkdirSync(join(home, ".claude/skills"), { recursive: true });
+      symlinkSync(root, join(home, ".claude/skills/gstack"));
+      symlinkSync(join(root, "review"), join(home, ".claude/skills/review"));
+      symlinkSync(join(root, "autoplan"), join(home, ".claude/skills/autoplan"));
+
+      stripGstackBundle(home, { skill: "review", host: "claude" });
+
+      for (const kept of [
+        "bin/gstack-review-precision",
+        "bin/gstack-state-matrix",
+        "bin/gstack-design-md.ts",
+        "lib/review-precision.ts",
+        "lib/review-scope.ts",
+        "lib/review-ledger.ts",
+        "lib/design-md.ts",
+      ]) {
+        expect(existsSync(join(root, kept))).toBe(true);
+      }
+      const precRun = spawnSync(process.execPath, [join(root, "bin/gstack-review-precision")], { encoding: "utf8" });
+      expect(precRun.status).toBe(0);
+      expect(precRun.stdout.trim()).toBe("precision-ok");
+      const matrixRun = spawnSync(process.execPath, [join(root, "bin/gstack-state-matrix")], { encoding: "utf8" });
+      expect(matrixRun.status).toBe(0);
+      expect(matrixRun.stdout.trim()).toBe("scope-ledger-ok");
+      const designRun = spawnSync(process.execPath, [join(root, "bin/gstack-design-md.ts")], { encoding: "utf8" });
+      expect(designRun.status).toBe(0);
+      expect(designRun.stdout.trim()).toBe("design-ok");
+
+      for (const dropped of [
+        ".git",
+        "CHANGELOG.md",
+        "test",
+        "autoplan",
+        "bin/gstack-unrelated",
+        "lib/unrelated-secret.ts",
+      ]) {
+        expect(existsSync(join(root, dropped))).toBe(false);
+      }
+      expect(existsSync(join(home, ".claude/skills/autoplan"))).toBe(false);
+    } finally {
+      removeTree(home);
+    }
+  });
+
+  test("preserves shell helpers sourced via BASH_SOURCE, cd-dirname-pwd, prefixed vars, and explicit source without leaking unrelated skills or throwing ENOTDIR", () => {
+    const home = makeTemp("gse-bundle-shell-helpers-");
+    try {
+      const root = join(home, ".local/share/gstack");
+      write(root, ".git/HEAD", "ref: refs/heads/main\n");
+      write(root, "setup", "#!/usr/bin/env bash\necho setup\n", 0o755);
+      write(root, "gstack-upgrade/SKILL.md", "---\nname: gstack-upgrade\n---\n");
+      write(root, "autoplan/SKILL.md", "---\nname: autoplan\n---\n");
+      write(root, "bin/gstack-upgrade", "#!/usr/bin/env bash\necho upgrade\n", 0o755);
+      write(root, "bin/gstack-unused.sh", "unused_fn() { echo nope; }\n", 0o755);
+      write(
+        root,
+        "review/SKILL.md",
+        [
+          "---",
+          "name: review",
+          "---",
+          "Run bin/gstack-wtree, bin/gstack-install-registry.sh, bin/gstack-diff-scope, bin/gstack-codex-probe, bin/gstack-bun-version.sh, and bin/gstack-developer-profile",
+        ].join("\n") + "\n",
+      );
+      write(root, "bin/gstack-path-spelling.sh", "gstack_path_shell() { printf 'spelled:%s\n' \"$1\"; }\n", 0o755);
+      write(root, "bin/gstack-sanitize-echo.sh", "gstack_sanitize_echo() { printf '%s' \"$1\"; }\n", 0o755);
+      write(root, "lib/default-base.ts", "console.log('main');\n");
+      write(root, "scripts/resolve-codex-generation-model.ts", "console.log('gpt-6.2-sol');\n");
+      write(root, "scripts/archetypes.ts", "export const ARCHETYPES = ['builder'];\n");
+      write(
+        root,
+        "bin/gstack-wtree",
+        [
+          "#!/usr/bin/env bash",
+          "set -euo pipefail",
+          '. "$(cd "$(dirname "$0")" && pwd)/gstack-path-spelling.sh"',
+          'gstack_path_shell "$1"',
+        ].join("\n") + "\n",
+        0o755,
+      );
+      write(
+        root,
+        "bin/gstack-install-registry.sh",
+        [
+          "# shellcheck shell=bash",
+          '. "$(dirname "${BASH_SOURCE[0]}")/gstack-path-spelling.sh" 2>/dev/null || true',
+          'test -f "$DIR/gstack-upgrade/SKILL.md" || true',
+          'test -f "$ROOT/setup" || true',
+        ].join("\n") + "\n",
+        0o755,
+      );
+      write(
+        root,
+        "bin/gstack-diff-scope",
+        [
+          "#!/usr/bin/env bash",
+          '_default_base_ts() { bun "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." 2>/dev/null && pwd)/lib/default-base.ts" "$@"; }',
+        ].join("\n") + "\n",
+        0o755,
+      );
+      write(
+        root,
+        "bin/gstack-codex-probe",
+        [
+          "#!/usr/bin/env bash",
+          '_line=$(bun run "$_GSTACK_CODEX_BIN/../scripts/resolve-codex-generation-model.ts" "$@")',
+        ].join("\n") + "\n",
+        0o755,
+      );
+      write(
+        root,
+        "bin/gstack-bun-version.sh",
+        [
+          "# shellcheck shell=bash",
+          'echo "$( (. "$1/bin/gstack-sanitize-echo.sh" && gstack_sanitize_echo ok) 2>/dev/null)"',
+        ].join("\n") + "\n",
+        0o755,
+      );
+      write(
+        root,
+        "bin/gstack-developer-profile",
+        [
+          "#!/usr/bin/env bash",
+          'bun -e "const mod = await import(\'./scripts/archetypes.ts\'); console.log(mod.ARCHETYPES[0]);"',
+        ].join("\n") + "\n",
+        0o755,
+      );
+      mkdirSync(join(home, ".claude/skills"), { recursive: true });
+      symlinkSync(root, join(home, ".claude/skills/gstack"));
+      symlinkSync(join(root, "review"), join(home, ".claude/skills/review"));
+      symlinkSync(join(root, "autoplan"), join(home, ".claude/skills/autoplan"));
+      symlinkSync(join(root, "gstack-upgrade"), join(home, ".claude/skills/gstack-upgrade"));
+
+      stripGstackBundle(home, { skill: "review", host: "claude" });
+
+      for (const kept of [
+        "bin/gstack-path-spelling.sh",
+        "bin/gstack-sanitize-echo.sh",
+        "lib/default-base.ts",
+        "scripts/resolve-codex-generation-model.ts",
+        "scripts/archetypes.ts",
+      ]) {
+        expect(existsSync(join(root, kept))).toBe(true);
+      }
+      const wtreeRun = spawnSync("bash", [join(root, "bin/gstack-wtree"), "/tmp/demo"], { encoding: "utf8" });
+      expect(wtreeRun.status).toBe(0);
+      expect(wtreeRun.stdout.trim()).toBe("spelled:/tmp/demo");
+
+      for (const dropped of [
+        ".git",
+        "setup",
+        "gstack-upgrade",
+        "autoplan",
+        "bin/gstack-upgrade",
+        "bin/gstack-unused.sh",
+      ]) {
+        expect(existsSync(join(root, dropped))).toBe(false);
+      }
+      expect(existsSync(join(home, ".claude/skills/gstack-upgrade"))).toBe(false);
+      expect(existsSync(join(home, ".claude/skills/autoplan"))).toBe(false);
+    } finally {
+      removeTree(home);
+    }
+  });
+
+  test("gstackArmInstall inline stripper keeps env -S bun imports and BASH_SOURCE sourced helpers end-to-end", () => {
+    const home = makeTemp("gse-bundle-inline-");
+    try {
+      const root = join(home, ".local/share/gstack");
+      write(root, ".git/HEAD", "ref: refs/heads/main\n");
+      write(root, "autoplan/SKILL.md", "---\nname: autoplan\n---\n");
+      write(root, "review/SKILL.md", "---\nname: review\n---\nRun bin/gstack-state-matrix and bin/gstack-install-registry.sh\n");
+      write(
+        root,
+        "bin/gstack-state-matrix",
+        "#!/usr/bin/env -S bun --no-env-file --config=/dev/null\nimport {\n  mapStateMatrixOutput,\n} from '../lib/review-scope';\nconsole.log(mapStateMatrixOutput());\n",
+        0o755,
+      );
+      write(root, "lib/review-scope.ts", "export const mapStateMatrixOutput = () => 'inline-scope-ok';\n");
+      write(
+        root,
+        "bin/gstack-install-registry.sh",
+        '# shellcheck shell=bash\n. "$(dirname "${BASH_SOURCE[0]}")/gstack-path-spelling.sh"\n',
+        0o755,
+      );
+      write(root, "bin/gstack-path-spelling.sh", "gstack_path_shell() { printf '%s\n' \"$1\"; }\n", 0o755);
+      mkdirSync(join(home, ".claude/skills"), { recursive: true });
+      symlinkSync(root, join(home, ".claude/skills/gstack"));
+      symlinkSync(join(root, "review"), join(home, ".claude/skills/review"));
+      symlinkSync(join(root, "autoplan"), join(home, ".claude/skills/autoplan"));
+
+      const cmd = gstackArmInstall("claude", { skill: "review", baseCommand: "true" });
+      const res = spawnSync("sh", ["-eu", "-c", cmd], { env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home }, encoding: "utf8" });
+      expect(res.status).toBe(0);
+      expect(existsSync(join(root, "lib/review-scope.ts"))).toBe(true);
+      expect(existsSync(join(root, "bin/gstack-path-spelling.sh"))).toBe(true);
+      expect(existsSync(join(root, ".git"))).toBe(false);
+      expect(existsSync(join(root, "autoplan"))).toBe(false);
+      expect(existsSync(join(home, ".claude/skills/autoplan"))).toBe(false);
+    } finally {
+      removeTree(home);
+    }
+  });
+
+  test("preserves indented nested shell source paths and multi-hop JS symlink chains while stopping on cycles and forbidden targets", () => {
+    const home = makeTemp("gse-bundle-nested-symlink-");
+    try {
+      const root = join(home, ".local/share/gstack");
+      write(root, ".git/HEAD", "ref: refs/heads/main\n");
+      write(root, "test/secret.ts", "export const secret = 'nope';\n");
+      write(
+        root,
+        "review/SKILL.md",
+        [
+          "---",
+          "name: review",
+          "---",
+          "Run bin/gstack-nested-sh, bin/gstack-symlink-bin, bin/gstack-cycle-bin, and bin/gstack-forbidden-link",
+        ].join("\n") + "\n",
+      );
+      write(root, "lib/deps/common.sh", "nested_common() { echo nested-ok; }\n", 0o755);
+      write(root, "lib/deps/sub.sh", "nested_sub() { echo sub-ok; }\n", 0o755);
+      write(root, "lib/setup-redir.sh", "redir_helper() { echo redir-ok; }\n", 0o755);
+      write(
+        root,
+        "bin/gstack-nested-sh",
+        [
+          "#!/usr/bin/env bash",
+          "set -euo pipefail",
+          "if true; then",
+          '  source "./lib/deps/common.sh"',
+          '  . "$1/lib/deps/sub.sh"',
+          "  source ./lib/setup-redir.sh>/dev/null",
+          "fi",
+          "nested_common",
+          "nested_sub",
+          "redir_helper",
+        ].join("\n") + "\n",
+        0o755,
+      );
+      write(root, "lib/real-target.ts", "export const targetVal = () => 'chain-ok';\n");
+      symlinkSync("./real-target.ts", join(root, "lib/hop-two.ts"));
+      symlinkSync("./hop-two.ts", join(root, "lib/hop-one.ts"));
+      write(root, "lib/real-dir/used.ts", "export const usedVal = () => 'dir-link-ok';\n");
+      write(root, "lib/real-dir/unused.ts", "export const unusedVal = () => 'must-strip';\n");
+      symlinkSync("./real-dir", join(root, "lib/alias-dir"));
+      write(
+        root,
+        "bin/gstack-symlink-bin",
+        [
+          "#!/usr/bin/env -S bun --no-env-file --config=/dev/null",
+          "import { targetVal } from '../lib/hop-one';",
+          "import { usedVal } from '../lib/alias-dir/used';",
+          "console.log(targetVal() + ':' + usedVal());",
+        ].join("\n") + "\n",
+        0o755,
+      );
+      symlinkSync("./loop-b.ts", join(root, "lib/loop-a.ts"));
+      symlinkSync("./loop-a.ts", join(root, "lib/loop-b.ts"));
+      write(
+        root,
+        "bin/gstack-cycle-bin",
+        "#!/usr/bin/env -S bun --no-env-file --config=/dev/null\nimport '../lib/loop-a';\n",
+        0o755,
+      );
+      symlinkSync("../test/secret.ts", join(root, "lib/to-test.ts"));
+      write(
+        root,
+        "bin/gstack-forbidden-link",
+        "#!/usr/bin/env -S bun --no-env-file --config=/dev/null\nimport '../lib/to-test';\n",
+        0o755,
+      );
+      mkdirSync(join(home, ".claude/skills"), { recursive: true });
+      symlinkSync(root, join(home, ".claude/skills/gstack"));
+      symlinkSync(join(root, "review"), join(home, ".claude/skills/review"));
+
+      stripGstackBundle(home, { skill: "review", host: "claude" });
+
+      expect(existsSync(join(root, "lib/deps/common.sh"))).toBe(true);
+      expect(existsSync(join(root, "lib/deps/sub.sh"))).toBe(true);
+      expect(existsSync(join(root, "lib/setup-redir.sh"))).toBe(true);
+      const shRun = spawnSync("bash", [join(root, "bin/gstack-nested-sh"), root], { cwd: root, encoding: "utf8" });
+      expect(shRun.status).toBe(0);
+      expect(shRun.stdout.trim()).toBe("nested-ok\nsub-ok\nredir-ok");
+
+      expect(existsSync(join(root, "lib/hop-one.ts"))).toBe(true);
+      expect(existsSync(join(root, "lib/hop-two.ts"))).toBe(true);
+      expect(existsSync(join(root, "lib/real-target.ts"))).toBe(true);
+      expect(existsSync(join(root, "lib/alias-dir/used.ts"))).toBe(true);
+      expect(existsSync(join(root, "lib/real-dir/used.ts"))).toBe(true);
+      expect(existsSync(join(root, "lib/real-dir/unused.ts"))).toBe(false);
+      const linkRun = spawnSync(process.execPath, [join(root, "bin/gstack-symlink-bin")], { encoding: "utf8" });
+      expect(linkRun.status).toBe(0);
+      expect(linkRun.stdout.trim()).toBe("chain-ok:dir-link-ok");
+
+      expect(existsSync(join(root, "test/secret.ts"))).toBe(false);
+      expect(existsSync(join(root, ".git"))).toBe(false);
+    } finally {
+      removeTree(home);
+    }
+  });
 });
