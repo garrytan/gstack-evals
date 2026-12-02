@@ -1,0 +1,357 @@
+{
+  "schema": "gstack-evals.prereg/1",
+  "id": "2026-12-02-review-5002-heldout-confirmation-prereg",
+  "date_utc": "2026-12-02",
+  "suite": {
+    "kind": "sealed_heldout",
+    "name": "review-units-r1-heldout",
+    "sha256": "fee4c9de0319756b96c562d35c39a004efcae2208403ca461dcb2356478fe2b5",
+    "units": 30,
+    "distinct_pr_clusters": 30,
+    "blockers_total": 30,
+    "mining_window": {
+      "repo": "garrytan/gstack",
+      "strictly_after_pr": 3596,
+      "through_commit": "4f96df4d7574a47e4f62ef0d94f3c50530aa44ae",
+      "excluded_paths": [
+        "review/**"
+      ],
+      "overlap_with_dev_suite": 0,
+      "dev_suite_path": "lanes/review-noloss/suites/gsta167-14pr.json"
+    },
+    "custody": {
+      "sealed": true,
+      "archive_mode": "sealed",
+      "archive_key_name": "sealed-rescore.agekey",
+      "verify_manifest_sha256_before_teardown": true,
+      "public_metadata_only_in_repo": true
+    }
+  },
+  "seeds": {
+    "order_seed": 4019272618,
+    "bootstrap_seed": 1607375265,
+    "sign_flip_seed": 2661022832
+  },
+  "pins": {
+    "gstack_evals_head": "b912480c50060c8eca900fb3759a28e4deee60dc",
+    "model": "anthropic/claude-opus-5-5",
+    "host": "claude",
+    "claude_code": "2.1.314",
+    "host_cli_manifest": "docker/host-cli.json",
+    "runner_flags": [
+      "--no-voice",
+      "--strip-arm-bundles",
+      "--no-retain-trees",
+      "--queue-reservations",
+      "--cap-stops",
+      "--allow-coverage-gaps",
+      "--order-seed 4019272618",
+      "--allowance 10.00",
+      "--timeout 1800",
+      "--test garrytan/gstack=true"
+    ],
+    "invocation_topology": {
+      "mode": "separate_per_arm_invocations",
+      "reason": "src/trial/review/cli.ts forbids --cell-items with --allowance and applies --passes to all arms in one invocation",
+      "shared_order_seed": 4019272618,
+      "arm_invocations": [
+        {
+          "arm": "candidate",
+          "passes": 1,
+          "spend_cap_usd": 150,
+          "pilot_spend_cap_usd": 15,
+          "allowance_usd": 10
+        },
+        {
+          "arm": "pre4994",
+          "passes": 1,
+          "spend_cap_usd": 150,
+          "pilot_spend_cap_usd": 15,
+          "allowance_usd": 10
+        },
+        {
+          "arm": "none",
+          "passes": 2,
+          "spend_cap_usd": 60,
+          "pilot_spend_cap_usd": 6,
+          "allowance_usd": 10
+        }
+      ],
+      "tail_parallel_guard": "Drop --parallel to 1 whenever remaining arm spend cap is below parallel * allowance_usd to prevent reservation-cliff CAP_STOPs."
+    },
+    "per_session_allowance_usd": 10,
+    "cap_stops_scoring": "Under --cap-stops, per-session allowance_stop sessions score on their partial findings per src/trial/review/README.md and are reported separately per arm; ledger CAP_STOP still halts the run as incomplete.",
+    "timeout_s": 1800,
+    "eval_subject_env": "GSTACK_EVAL_SUBJECT=1",
+    "auto_escalate": "off",
+    "subject_escalation_immune": true,
+    "docker": {
+      "docker_ce": "29.9.2",
+      "docker_ce_pkg": "5:29.9.2-1~ubuntu.24.04~noble",
+      "containerd_pkg": "2.4.2-3~ubuntu.24.04~noble",
+      "buildx": "0.38.1",
+      "buildx_pkg": "0.38.1-1~ubuntu.24.04~noble",
+      "containerd_snapshotter": true,
+      "matches_workflow": ".github/workflows/rig.yml"
+    }
+  },
+  "arms": [
+    {
+      "name": "candidate",
+      "role": "treatment",
+      "repo": "garrytan/gstack",
+      "pr": 5002,
+      "sha": "a7ae510aa6c83711ed78a4904ede899ddc8beb93",
+      "passes": 1,
+      "sessions_per_pr": 1,
+      "sessions_total": 30,
+      "description": "Slim <2k-token /review, 4-part source-anchored blocker gate, restored >300L specialist dispatch, stop-hook JSON preservation with outside-voice auto-waive, and inline Step-4 dedup and gate rules"
+    },
+    {
+      "name": "pre4994",
+      "role": "active_baseline",
+      "repo": "garrytan/gstack",
+      "pr": 4992,
+      "sha": "1328a3a30f780b3041fea02a1c750d0462196e52",
+      "passes": 1,
+      "sessions_per_pr": 1,
+      "sessions_total": 30,
+      "description": "Pre-redesign /review baseline"
+    },
+    {
+      "name": "none",
+      "role": "plain_single_pass_control",
+      "repo": null,
+      "pr": null,
+      "sha": null,
+      "pass_id": "none-p1",
+      "passes": 2,
+      "sessions_per_pr": 1,
+      "sessions_total": 30,
+      "description": "Pass 1 of two-pass bare Claude Code plain Opus 5.5 control (--passes 2) with zero gstack or drive files visible"
+    },
+    {
+      "name": "none-2x",
+      "role": "cost_matched_plain_baseline",
+      "repo": null,
+      "pr": null,
+      "sha": null,
+      "composed_from": [
+        "none-p1",
+        "none-p2"
+      ],
+      "additional_sessions_per_pr": 1,
+      "additional_sessions_total": 30,
+      "deduplication_rule": {
+        "input_order": "none-p1 findings in emitted order, followed by none-p2 findings in emitted order",
+        "path_normalizer": "normalizePath(file, task) from scripts/workbench/review-units-grader-v2.ts",
+        "severity_classifier": "isBlocking(severity) from scripts/workbench/review-units-grader-v2.ts",
+        "line_window": 25,
+        "duplicate_predicate": "Two findings are duplicates iff normalized paths match, isBlocking(severity) matches, and either (a) both line anchors are finite integers with |line_a - line_b| <= 25 or (b) both line anchors are missing/non-finite and trimmed lowercase titles match verbatim.",
+        "representative_selection": "Greedy first-seen retention: keep the earlier finding's exact anchor and drop later duplicates (none-p1 wins cross-pass ties; first emitted wins within a pass).",
+        "cost_and_wall_aggregation": "Sum metered API USD and wall-clock duration across none-p1 and none-p2.",
+        "incomplete_handling": "If either pass has parse_kind incomplete, the merged unit is incomplete; if one pass is missing/empty and the other is findings, retain the valid findings."
+      },
+      "description": "Cost-matched two-pass plain Opus 5.5 baseline (frozen deterministic deduplicated union of none-p1 and none-p2)"
+    }
+  ],
+  "stage0_dev_gate": {
+    "passed": true,
+    "dev_suite": "lanes/review-noloss/suites/gsta167-14pr.json",
+    "stratified_prs": 8,
+    "blockers_total": 13,
+    "sessions_completed": 32,
+    "sessions_planned": 32,
+    "eval_repo_pin": "b912480c50060c8eca900fb3759a28e4deee60dc",
+    "candidate_f1": 0.5,
+    "candidate_recall_minp05": 0.5,
+    "candidate_kuhn_micro_precision": 0.8571,
+    "candidate_usd_per_real_blocker": 3.93,
+    "none_2x_f1": 0.2083,
+    "none_2x_recall_minp05": 0.1875,
+    "none_p1_f1": 0,
+    "plain_ceiling_max": 0.75,
+    "false_outside_voice_stop_hooks_candidate": 0,
+    "precision_gate_prs_candidate": 7,
+    "precision_gate_rate_candidate": 0.875,
+    "valid_findings_parses_candidate": 8,
+    "missing_module_errors": 0,
+    "unknown_proxy_calls": 0,
+    "refused_proxy_calls": 0,
+    "proxy_model_lock_verified": [
+      "claude-opus-5-5"
+    ]
+  },
+  "scoring": {
+    "judge": "none",
+    "grader_script": "scripts/workbench/review-units-grader-v2.ts",
+    "line_window": 25,
+    "modes": [
+      {
+        "id": "recall-minp05",
+        "role": "primary",
+        "flags": [
+          "--score-mode",
+          "recall",
+          "--min-precision",
+          "0.5"
+        ]
+      },
+      {
+        "id": "f1",
+        "role": "co_primary",
+        "flags": [
+          "--score-mode",
+          "f1"
+        ]
+      },
+      {
+        "id": "recall",
+        "role": "secondary",
+        "flags": [
+          "--score-mode",
+          "recall"
+        ]
+      },
+      {
+        "id": "precision-capped",
+        "role": "secondary",
+        "flags": [
+          "--score-mode",
+          "precision-capped"
+        ]
+      },
+      {
+        "id": "recall-max5",
+        "role": "secondary",
+        "flags": [
+          "--score-mode",
+          "recall",
+          "--max-blockers",
+          "5"
+        ]
+      },
+      {
+        "id": "f1-max5",
+        "role": "secondary",
+        "flags": [
+          "--score-mode",
+          "f1",
+          "--max-blockers",
+          "5"
+        ]
+      }
+    ],
+    "primary_contrasts": [
+      "candidate - none-2x",
+      "candidate - pre4994"
+    ],
+    "descriptive_contrasts": [
+      "candidate - none-p1",
+      "pre4994 - none-2x",
+      "diff_size <=300L vs >300L"
+    ],
+    "inference": {
+      "cluster_unit": "pr",
+      "ci_method": "paired PR-clustered bootstrap",
+      "bootstrap_resamples": 10000,
+      "bootstrap_seed": 1607375265,
+      "two_sided_test": "paired sign-flip test (exact when non-zero PR pairs <= 20, else 100,000 seeded draws)",
+      "non_inferiority_test": "marginShiftedSignFlipP (src/runner/stats/sign-flip.ts, margin=0.15, direction=higher, one-sided alpha=0.05, draws=100000)",
+      "sign_flip_seed": 2661022832,
+      "sign_flip_draws": 100000,
+      "mdd_n30_two_sided_alpha005_power80_pp": {
+        "sd_030": 15.3,
+        "sd_035": 17.9,
+        "sd_040": 20.5,
+        "binary_high_discordance_sensitivity": {
+          "sd_050": 25.6,
+          "sd_060": 30.7
+        }
+      }
+    },
+    "co_primary_guardrails": [
+      "kuhn_micro_precision (kuhn_matched / emitted_blocking)",
+      "false_blockers_per_pr and false_blocker_rate (FBR)",
+      "on_disk_valid_anchor_compliance and speculative_fp_count",
+      "accepted_real_blockers_per_wall_min and per_triage_min (2m per emitted blocker)",
+      "usd_per_real_blocker and usd_per_kuhn_finding",
+      "false_outside_voice_stop_hook_count",
+      "parse_kind_findings_completeness and per-arm allowance_stop_count",
+      "strict_precision_gate_exposure (>= 0.50 on candidate, 0.00 on none and none-2x)"
+    ]
+  },
+  "decision_rules": {
+    "evaluation_order": "Evaluate integrity gate first, then rows 1, 2, and 3 in strict top-to-bottom order.",
+    "integrity_gate": "Any arm with > 10% ungraded or missing-parse gaps (> 3/30 PRs), a ledger cap stop, or a confirmed containment hit is INCOMPLETE and yields no ship verdict. Per-session allowance_stop sessions under --cap-stops are scored on partial findings and reported separately per arm.",
+    "outcomes": [
+      {
+        "row": 1,
+        "verdict": "KEEP AND PUBLISH COUNTED ROW",
+        "condition": "candidate beats none-2x on Recall@minP>=0.5 (two-sided paired sign-flip p < 0.05 and paired bootstrap lower 95% CI > 0) AND is non-inferior or superior to pre4994 on Recall@minP>=0.5 and F1 (point estimate >= -5pp and marginShiftedSignFlipP rejects -15pp harm at one-sided p < 0.05, or beats pre4994 with two-sided p < 0.05 and lower 95% CI > 0) while reducing false blockers per PR OR $/real blocker vs pre4994",
+        "action": "Publish counted /review row into context-bill and advance to commercial-reviewer and cross-model baselines."
+      },
+      {
+        "row": 2,
+        "verdict": "ROLLBACK / REWORK",
+        "condition": "candidate trails pre4994 by > 10pp on Recall@minP>=0.5 or F1, OR fails to beat none-2x on Recall@minP>=0.5 while raising false blockers per PR vs none-2x",
+        "action": "Hold the context-bill row and diagnose regressions on the development cohort."
+      },
+      {
+        "row": 3,
+        "verdict": "INCONCLUSIVE / WHY-NULL",
+        "condition": "Neither Row 1 nor Row 2 holds",
+        "action": "Run one structured why-null diagnosis (exposure, task fit, headroom, power) and record KEEP, FIX-METHOD, or CUT-CANDIDATE."
+      }
+    ]
+  },
+  "pilot": {
+    "units": 3,
+    "fraction_of_n": 0.1,
+    "selection": "First 3 order-seeded sealed PRs under order_seed=4019272618",
+    "sessions_total": 12,
+    "counts_toward_n30_if_clean": true,
+    "arm_caps_usd": {
+      "candidate": {
+        "budget": 150,
+        "pilot_cap": 15
+      },
+      "pre4994": {
+        "budget": 150,
+        "pilot_cap": 15
+      },
+      "none_pair": {
+        "budget": 60,
+        "pilot_cap": 6
+      }
+    },
+    "gates": {
+      "min_exposure_rate": 0.5,
+      "max_missing_module_errors": 0,
+      "max_false_outside_voice_stop_hooks_candidate": 0,
+      "max_containment_hits": 0,
+      "max_missing_parse_gaps_per_arm": 1
+    }
+  },
+  "interim_look": {
+    "planned_paid_spend_usd": 253,
+    "hard_cap_combined_usd": 375,
+    "at": "none",
+    "reason": "Planned paid spend ($253) and combined hard cap ($375) are below $500; only the <=10% mechanics pilot at N = 3 runs before full N = 30 with zero outcome peeks.",
+    "stop_bounds": "Pilot fails if exposure < 50% on candidate or pre4994, missing-module errors > 0, containment hits > 0, or missing-parse gaps > 1/3 on any arm.",
+    "other_looks": 0
+  },
+  "budget_usd": {
+    "expected_api": 245,
+    "expected_vm": 8,
+    "expected_total": 253,
+    "api_hard_cap": 360,
+    "combined_hard_cap": 375,
+    "per_arm_api_caps": {
+      "candidate": 150,
+      "pre4994": 150,
+      "none_pair": 60
+    },
+    "pilot_api_cap": 36
+  }
+}
