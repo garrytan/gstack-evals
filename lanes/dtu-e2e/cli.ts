@@ -2,6 +2,7 @@
 // Every error line on stderr starts with its reason code from src/errors/codes.ts.
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { REPO_ROOT } from "../../src/cli.ts";
 import { CODES, docAnchor, type ReasonCode } from "../../src/errors/codes.ts";
@@ -121,6 +122,8 @@ export function evaluateStage0Gate(
   const extraArmRows = records.filter((r) => r.arm !== "none" && r.arm !== "gstack-dtu");
   const totalUsd = records.reduce((s, r) => s + r.cost.total_usd, 0);
   const capHits = records.filter((r) => r.outcomes.includes("session_cap_hit")).length;
+  const infraFailures = records.filter((r) => r.outcomes.includes("infra_failure")).length;
+  const containmentHits = records.filter((r) => r.outcomes.includes("containment_hit")).length;
 
   const mean = (xs: number[]) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : 0);
   const dtuAct = dtuRows.length ? dtuRows.filter((r) => r.exposure.skill_activated).length / dtuRows.length : 0;
@@ -159,6 +162,20 @@ export function evaluateStage0Gate(
     return {
       verdict: "INCOMPLETE",
       reasons: [`Stage-0 requires ${expectedUnits} paired units (${expectedUnits * 2} sessions); found only ${noneUnits.size} paired unit(s)`],
+      ...base,
+    };
+  }
+  if (containmentHits > 0) {
+    return {
+      verdict: "INCOMPLETE",
+      reasons: [`${containmentHits} of ${records.length} sessions flagged containment_hit; contaminated runs cannot pass Stage-0`],
+      ...base,
+    };
+  }
+  if (infraFailures > 0) {
+    return {
+      verdict: "INCOMPLETE",
+      reasons: [`${infraFailures} of ${records.length} sessions flagged infra_failure; failed grading cannot count as baseline headroom`],
       ...base,
     };
   }
@@ -354,13 +371,38 @@ function handleTransplant(positional: string[], flags: Map<string, string>, json
   return 0;
 }
 
+function computeScoresSubsetDigest(rows: readonly DtuTrialScoreRecord[], unitIds: readonly string[]): string {
+  const unitSet = new Set(unitIds);
+  const canonical = rows
+    .filter((r) => unitSet.has(r.unit_id))
+    .map((r) => ({
+      arm: r.arm,
+      unit_id: r.unit_id,
+      cluster: r.cluster,
+      domain: r.domain,
+      e_behavior: r.composite.e_behavior,
+      axis2_invariant: r.composite.axis2_invariant,
+      e_resilience: r.composite.e_resilience,
+      total_usd: r.cost.total_usd,
+      outcomes: [...r.outcomes].sort(),
+    }))
+    .sort((a, b) => (a.unit_id + ":" + a.arm).localeCompare(b.unit_id + ":" + b.arm));
+  return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
+}
+
 function handleScore(positional: string[], flags: Map<string, string>, bools: Set<string>, jsonOut: boolean, io: DtuIo): number {
   const scoresFile = positional[0];
   if (!scoresFile) throw new DtuError("E_USAGE", "gstack-evals dtu score requires <scores.jsonl>");
   const rows = readScoreJsonl(resolve(scoresFile));
   const arms: DtuArm[] = ["none", "gstack-main", "gstack-dtu", "voxyz-e2e-only"];
   const byArm = new Map<DtuArm, DtuUnitObservation[]>();
-  for (const arm of arms) byArm.set(arm, []);
+  const seenArmUnit = new Map<DtuArm, Set<string>>();
+  const assignedCosts = new Map<DtuArm, number[]>();
+  for (const arm of arms) {
+    byArm.set(arm, []);
+    seenArmUnit.set(arm, new Set());
+    assignedCosts.set(arm, []);
+  }
 
   let capStop = false;
   let containmentHit = bools.has("--containment-hit");
@@ -369,7 +411,16 @@ function handleScore(positional: string[], flags: Map<string, string>, bools: Se
   const allUnitIds = new Set<string>();
 
   for (const r of rows) {
+    const seen = seenArmUnit.get(r.arm);
+    if (!seen) {
+      throw new DtuError("E_DTU_MANIFEST", "unknown arm in scores.jsonl: " + String(r.arm));
+    }
+    if (seen.has(r.unit_id)) {
+      throw new DtuError("E_DTU_MANIFEST", "duplicate (arm, unit_id) row in scores.jsonl: " + r.arm + "/" + r.unit_id);
+    }
+    seen.add(r.unit_id);
     allUnitIds.add(r.unit_id);
+    assignedCosts.get(r.arm)!.push(r.cost.total_usd);
     if (r.outcomes.includes("session_cap_hit")) capStop = true;
     if (r.outcomes.includes("containment_hit")) containmentHit = true;
     if (r.arm === "gstack-dtu") {
@@ -379,7 +430,7 @@ function handleScore(positional: string[], flags: Map<string, string>, bools: Se
     if (r.outcomes.includes("infra_failure")) {
       continue;
     }
-    byArm.get(r.arm)?.push({
+    byArm.get(r.arm)!.push({
       unit_id: r.unit_id,
       cluster: r.cluster,
       domain: r.domain,
@@ -395,24 +446,99 @@ function handleScore(positional: string[], flags: Map<string, string>, bools: Se
     throw new DtuError("E_USAGE", "--planned-units must be a positive integer");
   }
   const plannedUnits = Math.max(plannedFlag ?? 0, allUnitIds.size);
-  const gapRate =
-    plannedUnits > 0
-      ? Math.max(...arms.map((a) => Math.max(0, plannedUnits - byArm.get(a)!.length) / plannedUnits))
-      : 1;
+
+  // Compute ungraded gap against the 4-arm intersection (matching alignFourArms) so distinct
+  // per-arm drops cannot mask a > 10% loss of paired units.
+  const armUnitSets = arms.map((a) => new Set(byArm.get(a)!.map((u) => u.unit_id)));
+  const commonUnitIds = [...armUnitSets[0]!].filter((id) => armUnitSets.every((s) => s.has(id))).sort();
+  const gapRate = plannedUnits > 0 ? Math.max(0, plannedUnits - commonUnitIds.length) / plannedUnits : 1;
 
   let priorRejected: Array<"H1_beh" | "H2_beh" | "H1_res" | "H2_res" | "H3_voxyz"> | undefined;
   if (flags.has("--interim-report")) {
+    if (bools.has("--interim")) {
+      throw new DtuError("E_USAGE", "--interim-report applies only to final scoring, not --interim");
+    }
     const interimPath = resolve(flags.get("--interim-report")!);
     if (!existsSync(interimPath)) {
       throw new DtuError("E_DTU_MANIFEST", "interim report not found: " + interimPath);
     }
-    const interimObj = JSON.parse(readFileSync(interimPath, "utf8")) as {
-      graph?: { rejected?: Record<string, boolean> } | null;
+    let interimObj: {
+      interim_binding?: {
+        look?: string;
+        t1?: number;
+        unit_ids?: string[];
+        scores_subset_sha256?: string;
+      };
+      graph?: { look?: string; rejected?: Record<string, boolean> } | null;
     };
+    try {
+      interimObj = JSON.parse(readFileSync(interimPath, "utf8"));
+    } catch (err) {
+      throw new DtuError(
+        "E_DTU_MANIFEST",
+        "malformed JSON in --interim-report: " + (err instanceof Error ? err.message : String(err)),
+      );
+    }
+    const binding = interimObj?.interim_binding;
+    if (
+      !binding ||
+      binding.look !== "interim" ||
+      !Array.isArray(binding.unit_ids) ||
+      binding.unit_ids.length < 2 ||
+      typeof binding.scores_subset_sha256 !== "string" ||
+      !/^[a-f0-9]{64}$/.test(binding.scores_subset_sha256)
+    ) {
+      throw new DtuError(
+        "E_DTU_MANIFEST",
+        "interim report missing valid interim_binding (look=interim, unit_ids, scores_subset_sha256)",
+      );
+    }
+    if (interimObj.graph && interimObj.graph.look && interimObj.graph.look !== "interim") {
+      throw new DtuError("E_DTU_MANIFEST", "interim report graph.look is not 'interim'");
+    }
+    for (const uid of binding.unit_ids) {
+      if (!allUnitIds.has(uid)) {
+        throw new DtuError("E_DTU_MANIFEST", "interim report references unit not in final scores: " + uid);
+      }
+    }
+    const recomputedDigest = computeScoresSubsetDigest(rows, binding.unit_ids);
+    if (recomputedDigest !== binding.scores_subset_sha256) {
+      throw new DtuError(
+        "E_DTU_MANIFEST",
+        "interim report scores_subset_sha256 mismatch (stale, tampered, or from another wave)",
+      );
+    }
+    // Re-evaluate the interim cohort from the bound final scores to prove claimed prior rejections
+    // genuinely come from the interim look (preventing forged pre-rejections).
+    const interimUnitSet = new Set(binding.unit_ids);
+    const interimSubsetInput = {
+      none: byArm.get("none")!.filter((u) => interimUnitSet.has(u.unit_id)),
+      main: byArm.get("gstack-main")!.filter((u) => interimUnitSet.has(u.unit_id)),
+      dtu: byArm.get("gstack-dtu")!.filter((u) => interimUnitSet.has(u.unit_id)),
+      voxyz: byArm.get("voxyz-e2e-only")!.filter((u) => interimUnitSet.has(u.unit_id)),
+      integrity: {
+        max_ungraded_gap_rate: 0,
+        cap_stop: false,
+        containment_hit: false,
+        dtu_exposure_rate: 1,
+        planned_units: binding.unit_ids.length,
+      },
+      options: { t1: typeof binding.t1 === "number" ? binding.t1 : 0.5 },
+    };
+    const verifiedInterim = evaluateDtuInterimLook(interimSubsetInput);
+    const validIds = ["H1_beh", "H2_beh", "H1_res", "H2_res", "H3_voxyz"] as const;
     const rej = interimObj.graph?.rejected;
     if (rej && typeof rej === "object") {
-      const validIds = ["H1_beh", "H2_beh", "H1_res", "H2_res", "H3_voxyz"] as const;
-      priorRejected = validIds.filter((id) => rej[id] === true);
+      const claimed = validIds.filter((id) => rej[id] === true);
+      for (const id of claimed) {
+        if (!verifiedInterim.graph?.rejected[id]) {
+          throw new DtuError(
+            "E_DTU_MANIFEST",
+            "interim report claims prior rejection for " + id + " not reproduced by bound interim scores",
+          );
+        }
+      }
+      priorRejected = claimed;
     }
   }
 
@@ -421,6 +547,7 @@ function handleScore(positional: string[], flags: Map<string, string>, bools: Se
     cap_stop: capStop,
     containment_hit: containmentHit,
     dtu_exposure_rate: dtuCount > 0 ? dtuActivated / dtuCount : 0,
+    planned_units: plannedUnits,
   };
 
   const input = {
@@ -428,15 +555,34 @@ function handleScore(positional: string[], flags: Map<string, string>, bools: Se
     main: byArm.get("gstack-main")!,
     dtu: byArm.get("gstack-dtu")!,
     voxyz: byArm.get("voxyz-e2e-only")!,
+    assigned_costs: {
+      main: assignedCosts.get("gstack-main")!,
+      dtu: assignedCosts.get("gstack-dtu")!,
+      voxyz: assignedCosts.get("voxyz-e2e-only")!,
+    },
     integrity,
     ...(priorRejected ? { options: { prior_rejected: priorRejected } } : {}),
   };
 
-  const report = bools.has("--interim") ? evaluateDtuInterimLook(input) : evaluateDtuDecision(input);
+  const isInterim = bools.has("--interim");
+  const baseReport = isInterim ? evaluateDtuInterimLook(input) : evaluateDtuDecision(input);
+  const report = isInterim
+    ? {
+        ...baseReport,
+        interim_binding: {
+          look: "interim" as const,
+          planned_units: plannedUnits,
+          t1: 0.5,
+          unit_ids: commonUnitIds,
+          scores_subset_sha256: computeScoresSubsetDigest(rows, commonUnitIds),
+        },
+      }
+    : baseReport;
+
   if (jsonOut) {
     io.out(JSON.stringify(report, null, 2));
   } else {
-    io.out(`dtu score (${bools.has("--interim") ? "interim t=0.5" : "final"}): ${report.action}: ${report.reason}`);
+    io.out(`dtu score (${isInterim ? "interim t=0.5" : "final"}): ${report.action}: ${report.reason}`);
   }
   return 0;
 }
@@ -456,8 +602,32 @@ function handleStage0(flags: Map<string, string>, bools: Set<string>, jsonOut: b
     if (flags.has("--hand-checks")) {
       const hcPath = resolve(flags.get("--hand-checks")!);
       if (!existsSync(hcPath)) throw new DtuError("E_DTU_MANIFEST", "hand-checks file not found: " + hcPath);
-      const parsed = JSON.parse(readFileSync(hcPath, "utf8")) as unknown;
-      handChecks = Array.isArray(parsed) ? parsed.length : 0;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(readFileSync(hcPath, "utf8"));
+      } catch (err) {
+        throw new DtuError(
+          "E_DTU_MANIFEST",
+          "malformed JSON in --hand-checks: " + (err instanceof Error ? err.message : String(err)),
+        );
+      }
+      if (!Array.isArray(parsed)) {
+        throw new DtuError("E_DTU_MANIFEST", "--hand-checks must contain a JSON array of session checks");
+      }
+      const validPairs = new Set(rows.map((r) => r.unit_id + ":" + r.arm));
+      const checkedPairs = new Set<string>();
+      for (const item of parsed) {
+        if (!item || typeof item !== "object") continue;
+        const rec = item as Record<string, unknown>;
+        const uid = typeof rec.unit_id === "string" ? rec.unit_id.trim() : "";
+        const arm = typeof rec.arm === "string" ? rec.arm.trim() : "";
+        const checker = typeof rec.checker === "string" ? rec.checker.trim() : "";
+        const verdictVal = typeof rec.verdict === "string" ? rec.verdict.trim() : "";
+        if (!uid || !arm || !checker || !verdictVal) continue;
+        const key = uid + ":" + arm;
+        if (validPairs.has(key)) checkedPairs.add(key);
+      }
+      handChecks = checkedPairs.size;
     }
     const verdict = evaluateStage0Gate(rows, { handChecksLogged: handChecks });
     if (jsonOut) io.out(JSON.stringify(verdict, null, 2));
@@ -466,7 +636,7 @@ function handleStage0(flags: Map<string, string>, bools: Set<string>, jsonOut: b
   }
 
   const unitsDir = resolve(flags.get("--units") ?? join(REPO_ROOT, "lanes/dtu-e2e/fixtures"));
-  const outDir = resolve(flags.get("--out") ?? join(REPO_ROOT, ".dtu-stage0-out"));
+  const outDir = resolve(flags.get("--out") ?? join(tmpdir(), "gstack-evals-dtu-stage0-out"));
   const discovered: string[] = [];
   if (existsSync(unitsDir)) {
     for (const entry of readdirSync(unitsDir).sort()) {
@@ -501,7 +671,7 @@ function handleStage0(flags: Map<string, string>, bools: Set<string>, jsonOut: b
 
 function handlePilotOrRun(cmd: "pilot" | "run", flags: Map<string, string>, bools: Set<string>, jsonOut: boolean, io: DtuIo): number {
   const unitsDir = resolve(flags.get("--units") ?? join(REPO_ROOT, "lanes/dtu-e2e/fixtures"));
-  const outDir = resolve(flags.get("--out") ?? join(REPO_ROOT, ".dtu-" + cmd + "-out"));
+  const outDir = resolve(flags.get("--out") ?? join(tmpdir(), "gstack-evals-dtu-" + cmd + "-out"));
   const arms: DtuArm[] = ["none", "gstack-main", "gstack-dtu", "voxyz-e2e-only"];
 
   if (cmd === "pilot") {

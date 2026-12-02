@@ -213,6 +213,13 @@ describe("containment, instruction stripping, and eval-subject environment", () 
     writeFileSync(join(safeNames, "avatar"), "ok\n");
     writeFileSync(join(safeNames, "gzip"), "ok\n");
     expect(scanContainment(safeNames, { checkGit: false }).clean).toBe(true);
+
+    // Broken/unborn git HEAD when baseCommit is set MUST record a containment violation (never silently skip)
+    const unborn = mkTmp();
+    spawnSync("git", ["init", "-q"], { cwd: unborn });
+    const unbornRep = scanContainment(unborn, { baseCommit: baseSha });
+    expect(unbornRep.clean).toBe(false);
+    expect(unbornRep.violations.some((v) => v.includes("git rev-parse HEAD failed"))).toBe(true);
   });
 
   test("buildDtuAgentEnv enforces GSTACK_EVAL_SUBJECT=1 and auto_escalate: off", () => {

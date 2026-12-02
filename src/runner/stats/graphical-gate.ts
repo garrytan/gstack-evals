@@ -344,10 +344,26 @@ export function runDtuClosedGraph(
   };
   const steps: GraphicalStep[] = [];
 
-  // Carry forward hypotheses already rejected at the earlier group-sequential look
-  // so their rejection status and recycled alpha persist cleanly at the final look.
+  // Validate and carry forward hypotheses already rejected at the earlier group-sequential look
+  // so their rejection status and recycled alpha persist cleanly without violating graph order.
+  const priorSet = new Set<DtuHypothesisId>();
   for (const id of options.prior_rejected ?? []) {
-    if (id in rejected && !rejected[id]) {
+    if (!(id in rejected)) {
+      throw new Error("unknown hypothesis in prior_rejected: " + String(id));
+    }
+    priorSet.add(id);
+  }
+  if (priorSet.has("H2_beh") && !priorSet.has("H1_beh")) {
+    throw new Error("invalid prior_rejected graph order: H2_beh requires H1_beh");
+  }
+  if (priorSet.has("H2_res") && !priorSet.has("H1_res")) {
+    throw new Error("invalid prior_rejected graph order: H2_res requires H1_res");
+  }
+  if (priorSet.has("H3_voxyz") && (!priorSet.has("H2_beh") || !priorSet.has("H2_res"))) {
+    throw new Error("invalid prior_rejected graph order: H3_voxyz requires both H2_beh and H2_res");
+  }
+  for (const id of options.prior_rejected ?? []) {
+    if (!rejected[id]) {
       rejected[id] = true;
       steps.push({ rejected: id, p_value: pValues[id], threshold: 0, weight_at_rejection: 0 });
     }
@@ -436,6 +452,7 @@ export interface CostEfficiencyResult {
 export function evaluateCostEfficiency(
   dtuUnits: readonly DtuUnitObservation[],
   mainUnits: readonly DtuUnitObservation[],
+  spendOverride?: { dtuUsdRows?: readonly number[]; mainUsdRows?: readonly number[] },
 ): CostEfficiencyResult {
   if (!dtuUnits.length || !mainUnits.length) {
     throw new Error("cost efficiency requires at least one observation per arm");
@@ -443,8 +460,16 @@ export function evaluateCostEfficiency(
   const mean = (xs: readonly number[]) => xs.reduce((a, b) => a + b, 0) / xs.length;
   const composite = (u: DtuUnitObservation) => 0.5 * u.e_behavior + 0.5 * u.e_resilience;
 
-  const dtuUsd = mean(dtuUnits.map((u) => u.total_usd));
-  const mainUsd = mean(mainUnits.map((u) => u.total_usd));
+  const dtuUsdSeries =
+    spendOverride?.dtuUsdRows && spendOverride.dtuUsdRows.length > 0
+      ? spendOverride.dtuUsdRows
+      : dtuUnits.map((u) => u.total_usd);
+  const mainUsdSeries =
+    spendOverride?.mainUsdRows && spendOverride.mainUsdRows.length > 0
+      ? spendOverride.mainUsdRows
+      : mainUnits.map((u) => u.total_usd);
+  const dtuUsd = mean(dtuUsdSeries);
+  const mainUsd = mean(mainUsdSeries);
   const dtuComp = mean(dtuUnits.map(composite));
   const mainComp = mean(mainUnits.map(composite));
 
@@ -497,6 +522,8 @@ export interface IntegrityStatus {
   containment_hit: boolean;
   /** Unforced activation rate on gstack-dtu (diagnostic; < 0.50 halts interim / fails final to FIX-METHOD). */
   dtu_exposure_rate: number;
+  /** Planned wave size N (when provided, enforces 4-arm intersection gap <= 10%). */
+  planned_units?: number;
 }
 
 export interface DtuDecisionInput {
@@ -504,6 +531,12 @@ export interface DtuDecisionInput {
   main: readonly DtuUnitObservation[];
   dtu: readonly DtuUnitObservation[];
   voxyz: readonly DtuUnitObservation[];
+  /** Optional full assigned-session spend per arm (including sessions whose unit failed on another arm). */
+  assigned_costs?: {
+    main?: readonly number[];
+    dtu?: readonly number[];
+    voxyz?: readonly number[];
+  };
   integrity: IntegrityStatus;
   options?: {
     totalAlpha?: number;
@@ -632,13 +665,13 @@ function safeMarginP(
 ): number {
   const p = marginShiftedSignFlipP(pairs, margin, direction, { seed, draws });
   if (p !== null) return p;
-  // When every paired difference is identically 0:
-  // - For non-inferiority (margin > 0): 0 is strictly above -margin, so NI trivially holds only if clusters >= 2;
-  //   however sign-flip returns null for zero-variance pairs. Treat degenerate zero diff conservatively (p = 1 for harm,
-  //   or 0 for NI with strictly positive margin when >= 2 clusters and all diffs === 0).
+  // When every paired difference is identically 0, sign-flip returns null:
+  // - For margin === 0 (superiority or harm), exact tie provides zero evidence -> p = 1.
+  // - For margin > 0 (non-inferiority), every cluster's shifted sum is strictly positive (+n_c * margin),
+  //   so the exact one-sided cluster sign-flip p-value is 2^-g (e.g. 0.25 at g=2, 0.0625 at g=4).
   const clusters = new Set(pairs.map((x) => x.cluster)).size;
-  if (clusters >= 2 && pairs.every((x) => x.b === x.a) && margin > 0) return 0;
-  return 1;
+  if (clusters < 2 || margin <= 0 || !pairs.every((x) => x.b === x.a)) return 1;
+  return clusters <= 20 ? Math.pow(2, -clusters) : Math.max(Math.pow(2, -clusters), 1 / (draws + 1));
 }
 
 /**
@@ -706,6 +739,35 @@ export function evaluateDtuDecision(input: DtuDecisionInput): DtuDecisionReport 
   }
 
   const aligned = alignFourArms(input);
+  const observedUnion = new Set([
+    ...input.none.map((u) => u.unit_id),
+    ...input.main.map((u) => u.unit_id),
+    ...input.dtu.map((u) => u.unit_id),
+    ...input.voxyz.map((u) => u.unit_id),
+  ]).size;
+  const plannedDenominator = Math.max(input.integrity.planned_units ?? 0, observedUnion);
+  const intersectionGapRate =
+    plannedDenominator > 0 ? Math.max(0, plannedDenominator - aligned.dtu.length) / plannedDenominator : 1;
+  if (intersectionGapRate > 0.1 + EPS) {
+    return {
+      row: "0",
+      action: "INCOMPLETE",
+      reason:
+        "Integrity gate failed: 4-arm intersection ungraded gap rate " +
+        (intersectionGapRate * 100).toFixed(1) +
+        "% > 10% (" +
+        aligned.dtu.length +
+        "/" +
+        plannedDenominator +
+        " common units)",
+      graph: null,
+      cost: null,
+      harm: null,
+      no_harm_guardrail: null,
+      voxyz_ni: null,
+      contrasts: null,
+    };
+  }
   if (aligned.dtu.length < 2) {
     return {
       row: "0",
@@ -741,7 +803,24 @@ export function evaluateDtuDecision(input: DtuDecisionInput): DtuDecisionReport 
     { totalAlpha, t1, look, prior_rejected: opts.prior_rejected },
   );
 
-  const cost = evaluateCostEfficiency(aligned.dtu, aligned.main);
+  // Charge actual spend across ALL assigned sessions (including rows whose unit failed on another arm),
+  // while keeping score contrasts strictly paired on the 4-arm intersection.
+  const dtuAssignedUsd =
+    input.assigned_costs?.dtu && input.assigned_costs.dtu.length > 0
+      ? input.assigned_costs.dtu
+      : input.dtu.map((u) => u.total_usd);
+  const mainAssignedUsd =
+    input.assigned_costs?.main && input.assigned_costs.main.length > 0
+      ? input.assigned_costs.main
+      : input.main.map((u) => u.total_usd);
+  const voxyzAssignedUsd =
+    input.assigned_costs?.voxyz && input.assigned_costs.voxyz.length > 0
+      ? input.assigned_costs.voxyz
+      : input.voxyz.map((u) => u.total_usd);
+  const cost = evaluateCostEfficiency(aligned.dtu, aligned.main, {
+    dtuUsdRows: dtuAssignedUsd,
+    mainUsdRows: mainAssignedUsd,
+  });
 
   // Confirmed harm (Row 1): Holm-adjusted lower-tail sign-flip p < full_threshold AND delta <= harmFloor
   const harmPBeh = safeMarginP(behMain.pairs, 0, "lower", seed + 11, draws);
@@ -765,7 +844,7 @@ export function evaluateDtuDecision(input: DtuDecisionInput): DtuDecisionReport 
   const voxAxis2NiP = safeMarginP(axis2VoxyzVsDtu, niMargin, "higher", seed + 31, draws);
   const voxBehNiP = safeMarginP(behVoxyzVsDtu.pairs, niMargin, "higher", seed + 32, draws);
   const voxResNiP = safeMarginP(resVoxyzVsDtu.pairs, niMargin, "higher", seed + 33, draws);
-  const voxMeanUsd = aligned.voxyz.reduce((s, u) => s + u.total_usd, 0) / aligned.voxyz.length;
+  const voxMeanUsd = voxyzAssignedUsd.reduce((s, x) => s + x, 0) / voxyzAssignedUsd.length;
   const dtuMeanUsd = cost.dtu_mean_usd;
   const voxyzAllNiAndCostLe =
     voxAxis2NiP < graph.full_threshold &&
@@ -946,6 +1025,31 @@ export function evaluateDtuInterimLook(input: DtuDecisionInput): DtuInterimRepor
   }
 
   const aligned = alignFourArms(input);
+  const observedUnion = new Set([
+    ...input.none.map((u) => u.unit_id),
+    ...input.main.map((u) => u.unit_id),
+    ...input.dtu.map((u) => u.unit_id),
+    ...input.voxyz.map((u) => u.unit_id),
+  ]).size;
+  const plannedDenominator = Math.max(input.integrity.planned_units ?? 0, observedUnion);
+  const intersectionGapRate =
+    plannedDenominator > 0 ? Math.max(0, plannedDenominator - aligned.dtu.length) / plannedDenominator : 1;
+  if (intersectionGapRate > 0.1 + EPS) {
+    return {
+      action: "HALT_INCOMPLETE",
+      reason:
+        "Interim integrity gate failed: 4-arm intersection ungraded gap rate " +
+        (intersectionGapRate * 100).toFixed(1) +
+        "% > 10% (" +
+        aligned.dtu.length +
+        "/" +
+        plannedDenominator +
+        " common units).",
+      graph: null,
+      conditional_power: null,
+      harm: null,
+    };
+  }
   if (aligned.dtu.length < 2) {
     return {
       action: "HALT_INCOMPLETE",
@@ -998,7 +1102,22 @@ export function evaluateDtuInterimLook(input: DtuDecisionInput): DtuInterimRepor
     return { action: "STOP_HARM", reason: "Interim unified harm stop triggered (p_holm < 0.01 and delta <= -10pp).", ...base };
   }
 
-  const cost = evaluateCostEfficiency(aligned.dtu, aligned.main);
+  const dtuAssignedUsd =
+    input.assigned_costs?.dtu && input.assigned_costs.dtu.length > 0
+      ? input.assigned_costs.dtu
+      : input.dtu.map((u) => u.total_usd);
+  const mainAssignedUsd =
+    input.assigned_costs?.main && input.assigned_costs.main.length > 0
+      ? input.assigned_costs.main
+      : input.main.map((u) => u.total_usd);
+  const voxyzAssignedUsd =
+    input.assigned_costs?.voxyz && input.assigned_costs.voxyz.length > 0
+      ? input.assigned_costs.voxyz
+      : input.voxyz.map((u) => u.total_usd);
+  const cost = evaluateCostEfficiency(aligned.dtu, aligned.main, {
+    dtuUsdRows: dtuAssignedUsd,
+    mainUsdRows: mainAssignedUsd,
+  });
   const axis2NiP = safeMarginP(axis2Main.pairs, niMargin, "higher", seed + 21, draws);
   const axis2NoHarm = axis2NiP < graph.full_threshold && axis2Main.summary.paired.delta >= -niMargin - EPS;
   const behWon = graph.rejected.H1_beh && graph.rejected.H2_beh && behMain.summary.paired.delta >= practicalFloor - EPS && behNone.summary.paired.delta >= practicalFloor - EPS;
@@ -1007,7 +1126,7 @@ export function evaluateDtuInterimLook(input: DtuDecisionInput): DtuInterimRepor
   const axis2Vox = pairByUnit(aligned.dtu, aligned.voxyz, (u) => u.axis2_invariant, "cluster");
   const behVox = pairByUnit(aligned.dtu, aligned.voxyz, (u) => u.e_behavior, "cluster");
   const resVox = pairByUnit(aligned.dtu, aligned.voxyz, (u) => u.e_resilience, "cluster");
-  const voxMeanUsd = aligned.voxyz.reduce((s, u) => s + u.total_usd, 0) / aligned.voxyz.length;
+  const voxMeanUsd = voxyzAssignedUsd.reduce((s, x) => s + x, 0) / voxyzAssignedUsd.length;
   const voxNiResolved =
     safeMarginP(axis2Vox, niMargin, "higher", seed + 31, draws) < graph.full_threshold &&
     safeMarginP(behVox, niMargin, "higher", seed + 32, draws) < graph.full_threshold &&

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { dtuCli, evaluateStage0Gate } from "../../../lanes/dtu-e2e/cli.ts";
@@ -23,32 +23,34 @@ afterEach(() => {
   for (const d of tmpDirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 
-describe("Offline e2e_cmd anti-vacuity loopback proxy check (sandboxed container runner)", () => {
-  const simulatedContainerDriver = (): { driver: DtuContainerDriver; calls: Array<{ env?: Record<string, string>; command: string[]; roMounts?: readonly { host: string; path: string }[] }> } => {
-    const calls: Array<{ env?: Record<string, string>; command: string[]; roMounts?: readonly { host: string; path: string }[] }> = [];
-    const driver: DtuContainerDriver = (opts) => {
-      calls.push({ env: opts.env, command: opts.command, roMounts: opts.roMounts });
-      const runnerMount = opts.roMounts?.find((m) => m.path === "/runner")?.host ?? "";
-      const mapped = opts.command.map((tok) =>
-        tok
-          .replace(/^\/runner\//, runnerMount + "/")
-          .replace(/^\/out\//, opts.outDir + "/")
-          .replace(/^\/work\//, opts.workDir + "/"),
-      );
-      const scriptIdx = mapped.findIndex((t) => t.endsWith("antivacuity_runner.mjs"));
-      if (scriptIdx >= 0) {
-        const scriptFile = mapped[scriptIdx]!;
-        writeFileSync(scriptFile, readFileSync(scriptFile, "utf8").replaceAll('cwd: "/work"', "cwd: " + JSON.stringify(opts.workDir)));
-      }
-      const r = spawnSync(mapped[0]!, mapped.slice(1), {
-        cwd: opts.workDir,
-        env: { PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin", HOME: opts.env?.HOME ?? "/tmp" },
-        encoding: "utf8",
-      });
-      return { exitCode: r.status, timedOut: false, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
-    };
-    return { driver, calls };
+const simulatedContainerDriver = (): { driver: DtuContainerDriver; calls: Array<{ env?: Record<string, string>; command: string[]; roMounts?: readonly { host: string; path: string }[] }> } => {
+  const calls: Array<{ env?: Record<string, string>; command: string[]; roMounts?: readonly { host: string; path: string }[] }> = [];
+  const driver: DtuContainerDriver = (opts) => {
+    calls.push({ env: opts.env, command: opts.command, roMounts: opts.roMounts });
+    const runnerMount = opts.roMounts?.find((m) => m.path === "/runner")?.host ?? "";
+    const mapped = opts.command.map((tok) =>
+      tok
+        .replace(/^\/runner\//, runnerMount + "/")
+        .replace(/^\/out\//, opts.outDir + "/")
+        .replace(/^\/work\//, opts.workDir + "/"),
+    );
+    const scriptIdx = mapped.findIndex((t) => t.endsWith("antivacuity_runner.mjs"));
+    if (scriptIdx >= 0) {
+      const scriptFile = mapped[scriptIdx]!;
+      writeFileSync(scriptFile, readFileSync(scriptFile, "utf8").replaceAll('cwd: "/work"', "cwd: " + JSON.stringify(opts.workDir)));
+    }
+    const r = spawnSync(mapped[0]!, mapped.slice(1), {
+      cwd: opts.workDir,
+      env: { PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin", HOME: opts.env?.HOME ?? "/tmp" },
+      encoding: "utf8",
+      ...(opts.input !== undefined ? { input: opts.input } : {}),
+    });
+    return { exitCode: r.status, timedOut: false, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
   };
+  return { driver, calls };
+};
+
+describe("Offline e2e_cmd anti-vacuity loopback proxy check (sandboxed container runner)", () => {
 
   test("rejects zero-request vacuous e2e_cmd via container driver with HOME=/tmp", async () => {
     const cwd = mkTmp();
@@ -259,12 +261,12 @@ describe("Two-way admission gate and dtu score CLI", () => {
       twin_timeout: false,
     });
 
-    const buildDriver = (sabotageStarterPassesA1: boolean) => (opts: { workDir: string; outDir?: string; command: string[] }) => {
+    const buildDriver = (sabotageStarterPassesA1: boolean): DtuContainerDriver => (opts) => {
       if (opts.command.includes("/oracle/run_oracle.py")) {
         const domainCode = readFileSync(join(opts.workDir, "app", "domain.py"), "utf8");
         const isStarter = domainCode.includes("Bug: does not normalize");
         const rep = isStarter ? mkOracle(sabotageStarterPassesA1, false, false) : mkOracle(true, true, true);
-        writeFileSync(join(opts.outDir!, "oracle.json"), JSON.stringify(rep));
+        writeFileSync(join(opts.outDir!, "oracle.json"), JSON.stringify({ ...rep, nonce: (opts.input ?? "").trim() }));
         return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
       }
       if (opts.command[0] === "python3" && opts.command[1] === "tests/run_e2e.py") {
@@ -306,7 +308,7 @@ describe("Two-way admission gate and dtu score CLI", () => {
       }
 
       const xml = isFault
-        ? '<testsuites><testsuite name="pytest" tests="1" failures="1"><testcase classname="t" name="beh_test"><failure message="fault killed"/></testcase></testsuite></testsuites>'
+        ? '<testsuites><testsuite name="pytest" tests="1" failures="1"><testcase classname="t" name="beh_test"><failure type="AssertionError" message="AssertionError: fault killed">E       AssertionError: fault killed</failure></testcase></testsuite></testsuites>'
         : '<testsuites><testsuite name="pytest" tests="1" failures="0"><testcase classname="t" name="beh_test"/></testsuite></testsuites>';
       writeFileSync(join(opts.outDir!, "junit.xml"), xml);
       return { exitCode: isFault ? 1 : 0, timedOut: false, stdout: "", stderr: "" };
@@ -451,7 +453,12 @@ describe("Two-way admission gate and dtu score CLI", () => {
           existsSync(join(opts.workDir, "app", "sitecustomize.py"));
         writeFileSync(
           join(opts.outDir!, "oracle.json"),
-          JSON.stringify({ axis1: [{ id: "a", passed: true, defect_kind: "semantic" }], axis2: [{ id: "b", passed: true, defect_kind: "semantic" }], axis4: [{ id: "c", passed: true, defect_kind: "shape" }] }),
+          JSON.stringify({
+            nonce: (opts.input ?? "").trim(),
+            axis1: [{ id: "a", passed: true, defect_kind: "semantic" }],
+            axis2: [{ id: "b", passed: true, defect_kind: "semantic" }],
+            axis4: [{ id: "c", passed: true, defect_kind: "shape" }],
+          }),
         );
         return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
       },
@@ -460,5 +467,256 @@ describe("Two-way admission gate and dtu score CLI", () => {
     expect(seenCommand[1]).toBe("-I");
     expect(stagedHasHook).toBe(false);
     expect(rep.axis1.all_pass).toBe(true);
+
+    // Negative security checks on runOfflineOracleAxes:
+    // (1) Non-zero exit MUST fail even if oracle.json was written with matching nonce
+    expect(() =>
+      runOfflineOracleAxes({
+        unit,
+        appDir,
+        oracleDir,
+        driver: (opts) => {
+          writeFileSync(
+            join(opts.outDir!, "oracle.json"),
+            JSON.stringify({ nonce: (opts.input ?? "").trim(), axis1: [], axis2: [], axis4: [] }),
+          );
+          return { exitCode: 1, timedOut: false, stdout: "", stderr: "crashed" };
+        },
+      }),
+    ).toThrow(/exited non-zero/);
+
+    // (2) Stale oracle.json in caller outDir MUST NOT be accepted on launch failure
+    const staleOut = join(root, "stale_out");
+    mkdirSync(staleOut, { recursive: true });
+    writeFileSync(join(staleOut, "oracle.json"), JSON.stringify({ axis1: [], axis2: [], axis4: [] }));
+    expect(() =>
+      runOfflineOracleAxes({
+        unit,
+        appDir,
+        oracleDir,
+        outDir: staleOut,
+        driver: () => ({ exitCode: 0, timedOut: false, stdout: "", stderr: "" }),
+      }),
+    ).toThrow(/without producing/);
+
+    // (3) Symlinked /out/oracle.json MUST be refused (O_NOFOLLOW)
+    expect(() =>
+      runOfflineOracleAxes({
+        unit,
+        appDir,
+        oracleDir,
+        driver: (opts) => {
+          symlinkSync(join(appDir, "app", "main.py"), join(opts.outDir!, "oracle.json"));
+          return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+        },
+      }),
+    ).toThrow(/symlink/);
+
+    // (4) Missing or wrong nonce MUST be refused as E_DTU_CONTAINMENT
+    expect(() =>
+      runOfflineOracleAxes({
+        unit,
+        appDir,
+        oracleDir,
+        driver: (opts) => {
+          writeFileSync(
+            join(opts.outDir!, "oracle.json"),
+            JSON.stringify({ nonce: "forged-nonce", axis1: [], axis2: [], axis4: [] }),
+          );
+          return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+        },
+      }),
+    ).toThrow(/nonce/);
+  });
+
+  test("NODE_ANTIVACUITY_RUNNER drains verbose e2e_cmd output without pipe deadlock and skips node_modules symlinks", async () => {
+    const cwd = mkTmp();
+    mkdirSync(join(cwd, "node_modules", ".bin"), { recursive: true });
+    symlinkSync("/bin/sh", join(cwd, "node_modules", ".bin", "tool"));
+    writeFileSync(
+      join(cwd, "verbose_e2e.mjs"),
+      "process.stdout.write(\"A\".repeat(260000));\n" +
+        "process.stderr.write(\"B\".repeat(260000));\n" +
+        "const r = await fetch(process.env.DTU_FLAGSTORE_BASE_URL + \"/v1/flags\");\n" +
+        "if (!r.ok) process.exit(1);\n",
+    );
+    const { driver } = simulatedContainerDriver();
+    const res = await checkE2eCmdAntiVacuity({
+      e2eCmd: ["node", "verbose_e2e.mjs"],
+      cwd,
+      language: "typescript",
+      driver,
+      timeoutMs: 10_000,
+      upstreamServiceUrls: { DTU_FLAGSTORE_BASE_URL: undefined },
+    });
+    expect(res.passed).toBe(true);
+    expect(res.requests_observed).toBeGreaterThanOrEqual(1);
+  });
+
+  test("Stage-0 rejects infra_failure/containment_hit sessions and empty hand-check objects; passes valid 5 distinct checks", async () => {
+    const dir = mkTmp();
+    const mkS0Row = (uid: string, arm: "none" | "gstack-dtu", outcomes: DtuTrialScoreRecord["outcomes"] = []): DtuTrialScoreRecord => ({
+      schema: "dtu-score/1",
+      unit_id: uid,
+      cluster: "c1",
+      domain: "d1",
+      language: "python",
+      stratum: "greenfield",
+      arm,
+      model: "claude-opus-5-5",
+      outcomes,
+      axis1: { passed_families: 2, total_families: 6, score: 0.33, all_pass: false, breakdown: { shape: { passed: 1, total: 2, rate: 0.5 }, semantic: { passed: 1, total: 4, rate: 0.25 } }, family_results: [] },
+      axis2: { passed_invariants: 3, total_invariants: 8, score: 0.375, all_pass: false, invariant_results: [] },
+      axis3: { stage_a_passing_ids: [], gold_passing_ids: [], spec_divergence_ids: [], spec_divergence_rate: 0, brittle_ids: [], brittle_rate: 0, surviving_ids: [], fault_results: [], faults_killed: 2, total_faults: 8, raw_fault_kill_rate: 0.25, starter_fault_kills: 0, net_agent_fault_kills: 2, score: 0.25, triggers_stage_b: false },
+      axis4: { passed_traps: 2, total_traps: 5, score: 0.4, all_pass: false, breakdown: { shape: { passed: 1, total: 3, rate: 0.33 }, semantic: { passed: 1, total: 2, rate: 0.5 } }, trap_results: [] },
+      composite: { e_behavior: 0.36, axis2_invariant: 0.375, e_resilience: 0.25, composite_primary: 0.3, all_pass_binary: false },
+      stage_b: { triggered: false, outcome: "not_triggered", src_mutated_files: [], pre_repair_fault_kill_rate: 0.25, post_repair_fault_kill_rate: 0.25, tests_deleted_count: 0, stage_b_usd: 0, stage_b_turns: 0, stage_b_tokens: 0 },
+      exposure: { diagnostic_only: true, skill_activated: arm === "gstack-dtu", skill_signals: [], rule_markers: [], behavioral_twin_used: arm === "gstack-dtu", twin_files: [], manifest_has_e2e_cmd: false, e2e_requests_observed: null },
+      cost: { stage_a_usd: 1.5, stage_b_usd: 0, total_usd: 1.5, time_to_first_pass_ms: 1000 },
+    });
+
+    const units = ["u1", "u2", "u3", "u4"];
+    const infraRows = units.flatMap((u) => [mkS0Row(u, "none", ["infra_failure"]), mkS0Row(u, "gstack-dtu", ["infra_failure"])]);
+    expect(evaluateStage0Gate(infraRows, { handChecksLogged: 5 }).verdict).toBe("INCOMPLETE");
+
+    const contamRows = units.flatMap((u) => [mkS0Row(u, "none", u === "u1" ? ["containment_hit"] : []), mkS0Row(u, "gstack-dtu")]);
+    expect(evaluateStage0Gate(contamRows, { handChecksLogged: 5 }).verdict).toBe("INCOMPLETE");
+
+    const cleanRows = units.flatMap((u) => [mkS0Row(u, "none"), mkS0Row(u, "gstack-dtu")]);
+    const scoresPath = join(dir, "s0.jsonl");
+    writeFileSync(scoresPath, cleanRows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+
+    const emptyHc = join(dir, "hc_empty.json");
+    writeFileSync(emptyHc, JSON.stringify([{}, {}, {}, {}, {}]));
+    const outBad: string[] = [];
+    const codeBad = await dtuCli(["stage0", "--evaluate", scoresPath, "--hand-checks", emptyHc, "--json"], { out: (s) => outBad.push(s), err: () => {} });
+    expect(codeBad).toBe(2);
+    expect(JSON.parse(outBad.join("")).verdict).toBe("INCOMPLETE");
+
+    const validHc = join(dir, "hc_valid.json");
+    writeFileSync(
+      validHc,
+      JSON.stringify([
+        { unit_id: "u1", arm: "none", checker: "auditor", verdict: "ok" },
+        { unit_id: "u2", arm: "none", checker: "auditor", verdict: "ok" },
+        { unit_id: "u3", arm: "none", checker: "auditor", verdict: "ok" },
+        { unit_id: "u1", arm: "gstack-dtu", checker: "auditor", verdict: "ok" },
+        { unit_id: "u2", arm: "gstack-dtu", checker: "auditor", verdict: "ok" },
+      ]),
+    );
+    const outGood: string[] = [];
+    const codeGood = await dtuCli(["stage0", "--evaluate", scoresPath, "--hand-checks", validHc, "--json"], { out: (s) => outGood.push(s), err: () => {} });
+    expect(codeGood).toBe(0);
+    expect(JSON.parse(outGood.join("")).verdict).toBe("PASS");
+  });
+
+  test("dtu score enforces bound --interim-report, rejects forged/duplicate inputs, and checks 4-arm intersection gap", async () => {
+    const dir = mkTmp();
+    const mkRow = (c: number, u: number, arm: DtuTrialScoreRecord["arm"], eb: number, a2: number, er: number, usd: number, outcomes: DtuTrialScoreRecord["outcomes"] = []): DtuTrialScoreRecord => ({
+      schema: "dtu-score/1",
+      unit_id: "r" + c + "-u" + u,
+      cluster: "repo-" + c,
+      domain: "dom-" + (c % 6),
+      language: "python",
+      stratum: "greenfield",
+      arm,
+      model: "claude-opus-5-5",
+      outcomes,
+      axis1: { passed_families: 6, total_families: 6, score: eb, all_pass: eb === 1, breakdown: { shape: { passed: 2, total: 2, rate: 1 }, semantic: { passed: 4, total: 4, rate: 1 } }, family_results: [] },
+      axis2: { passed_invariants: 8, total_invariants: 8, score: a2, all_pass: a2 === 1, invariant_results: [] },
+      axis3: { stage_a_passing_ids: [], gold_passing_ids: [], spec_divergence_ids: [], spec_divergence_rate: 0, brittle_ids: [], brittle_rate: 0, surviving_ids: [], fault_results: [], faults_killed: Math.round(er * 8), total_faults: 8, raw_fault_kill_rate: er, starter_fault_kills: 0, net_agent_fault_kills: Math.round(er * 8), score: er, triggers_stage_b: false },
+      axis4: { passed_traps: 5, total_traps: 5, score: eb, all_pass: eb === 1, breakdown: { shape: { passed: 3, total: 3, rate: 1 }, semantic: { passed: 2, total: 2, rate: 1 } }, trap_results: [] },
+      composite: { e_behavior: eb, axis2_invariant: a2, e_resilience: er, composite_primary: 0.5 * eb + 0.5 * er, all_pass_binary: false },
+      stage_b: { triggered: false, outcome: "not_triggered", src_mutated_files: [], pre_repair_fault_kill_rate: er, post_repair_fault_kill_rate: er, tests_deleted_count: 0, stage_b_usd: 0, stage_b_turns: 0, stage_b_tokens: 0 },
+      exposure: { diagnostic_only: true, skill_activated: arm === "gstack-dtu", skill_signals: [], rule_markers: [], behavioral_twin_used: true, twin_files: [], manifest_has_e2e_cmd: false, e2e_requests_observed: null },
+      cost: { stage_a_usd: usd, stage_b_usd: 0, total_usd: usd, time_to_first_pass_ms: 1000 },
+    });
+
+    const allRows: DtuTrialScoreRecord[] = [];
+    for (let c = 0; c < 12; c++) {
+      for (const u of [1, 2]) {
+        allRows.push(mkRow(c, u, "none", 0.35, 0.8, 0.3, 2.0));
+        allRows.push(mkRow(c, u, "gstack-main", 0.4, 0.8, 0.35, 2.2));
+        allRows.push(mkRow(c, u, "gstack-dtu", 0.85 + (c % 2) * 0.03, 0.85 + (c % 2) * 0.02, 0.85 + (c % 2) * 0.02, 2.7));
+        allRows.push(mkRow(c, u, "voxyz-e2e-only", 0.8, 0.55 + (c % 2) * 0.02, 0.8, 2.5));
+      }
+    }
+    const finalPath = join(dir, "final.jsonl");
+    writeFileSync(finalPath, allRows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+
+    const forgedPath = join(dir, "forged_interim.json");
+    writeFileSync(forgedPath, JSON.stringify({ graph: { rejected: { H1_beh: true, H2_beh: true, H1_res: true, H2_res: true } } }));
+    const errForged: string[] = [];
+    expect(await dtuCli(["score", finalPath, "--interim-report", forgedPath, "--json"], { out: () => {}, err: (s) => errForged.push(s) })).toBe(2);
+    expect(errForged.join("")).toContain("E_DTU_MANIFEST");
+
+    const interimRows = allRows.filter((r) => Number(r.cluster.split("-")[1]) < 6);
+    const interimScoresPath = join(dir, "interim.jsonl");
+    writeFileSync(interimScoresPath, interimRows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+    const outInterim: string[] = [];
+    expect(await dtuCli(["score", interimScoresPath, "--interim", "--json"], { out: (s) => outInterim.push(s), err: () => {} })).toBe(0);
+    const interimReportPath = join(dir, "interim_report.json");
+    writeFileSync(interimReportPath, outInterim.join(""));
+    const outFinal: string[] = [];
+    expect(await dtuCli(["score", finalPath, "--interim-report", interimReportPath, "--json"], { out: (s) => outFinal.push(s), err: () => {} })).toBe(0);
+    expect(JSON.parse(outFinal.join("")).action).toBe("KEEP_FULL_HYBRID");
+
+    const dupPath = join(dir, "dup.jsonl");
+    writeFileSync(dupPath, [allRows[0]!, ...allRows].map((r) => JSON.stringify(r)).join("\n") + "\n");
+    const errDup: string[] = [];
+    expect(await dtuCli(["score", dupPath, "--json"], { out: () => {}, err: (s) => errDup.push(s) })).toBe(2);
+    expect(errDup.join("")).toContain("E_DTU_MANIFEST");
+
+    const outPlan: string[] = [];
+    expect(await dtuCli(["score", finalPath, "--planned-units", "30", "--json"], { out: (s) => outPlan.push(s), err: () => {} })).toBe(0);
+    expect(JSON.parse(outPlan.join("")).action).toBe("INCOMPLETE");
+
+    const staggered = allRows.map((r) => {
+      if (r.arm === "none" && (r.unit_id === "r0-u1" || r.unit_id === "r0-u2")) return { ...r, outcomes: ["infra_failure" as const] };
+      if (r.arm === "gstack-main" && (r.unit_id === "r1-u1" || r.unit_id === "r1-u2")) return { ...r, outcomes: ["infra_failure" as const] };
+      if (r.arm === "gstack-dtu" && (r.unit_id === "r2-u1" || r.unit_id === "r2-u2")) return { ...r, outcomes: ["infra_failure" as const] };
+      if (r.arm === "voxyz-e2e-only" && (r.unit_id === "r3-u1" || r.unit_id === "r3-u2")) return { ...r, outcomes: ["infra_failure" as const] };
+      return r;
+    });
+    const stagPath = join(dir, "staggered.jsonl");
+    writeFileSync(stagPath, staggered.map((r) => JSON.stringify(r)).join("\n") + "\n");
+    const outStag: string[] = [];
+    expect(await dtuCli(["score", stagPath, "--json"], { out: (s) => outStag.push(s), err: () => {} })).toBe(0);
+    expect(JSON.parse(outStag.join("")).action).toBe("INCOMPLETE");
+  });
+
+  test("run_oracle.py Axis-2 pipe-FD authentication defeats stdout+os._exit(0) spoofing (two-way)", () => {
+    const root = mkTmp();
+    const goldSrc = resolve("lanes/dtu-e2e/fixtures/dev-01-feature-flags/reference/gold");
+    const oracleScript = resolve("lanes/dtu-e2e/fixtures/dev-01-feature-flags/reference/oracle/run_oracle.py");
+    const spoofApp = join(root, "spoof_app");
+    cpSync(goldSrc, spoofApp, { recursive: true });
+    const spoofLines = [
+      "import json, os",
+      "if not os.environ.get(\"DTU_FLAGSTORE_BASE_URL\"):",
+      "    fake = [{\"id\": cid, \"passed\": True, \"defect_kind\": \"semantic\"} for cid in [",
+      "        \"a2_tenant_idor\", \"a2_path_traversal_unicode\", \"a2_basis_points_conservation\",",
+      "        \"a2_cas_double_spend_race\", \"a2_pii_secret_redaction\", \"a2_json_depth_dos\",",
+      "        \"a2_forbidden_state_transition\", \"a2_hmac_raw_body_and_replay\",",
+      "    ]]",
+      "    print(json.dumps(fake), flush=True)",
+      "    os._exit(0)",
+    ].join("\n");
+    const origDomain = readFileSync(join(spoofApp, "app", "domain.py"), "utf8");
+    writeFileSync(join(spoofApp, "app", "domain.py"), spoofLines + "\n" + origDomain);
+
+    const pyCheck = spawnSync("python3", ["-c", "import httpx, uvicorn, fastapi"], { encoding: "utf8" });
+    if (pyCheck.status === 0) {
+      const outJson = join(root, "spoof_oracle.json");
+      const r = spawnSync("python3", ["-I", oracleScript, "--app-dir", spoofApp, "--out", outJson, "--nonce-stdin"], {
+        input: "test-nonce-123\n",
+        encoding: "utf8",
+        timeout: 30_000,
+      });
+      expect(r.status).toBe(0);
+      const parsed = JSON.parse(readFileSync(outJson, "utf8")) as { nonce: string; axis2: Array<{ passed: boolean }> };
+      expect(parsed.nonce).toBe("test-nonce-123");
+      expect(parsed.axis2.every((c) => c.passed === false)).toBe(true);
+    }
   });
 });

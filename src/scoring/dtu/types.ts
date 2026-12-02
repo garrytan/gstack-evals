@@ -172,7 +172,8 @@ export type StageBOutcome =
   | "deleted_assertions"
   | "capped"
   | "abandoned"
-  | "src_mutation";
+  | "src_mutation"
+  | "infra_failure";
 
 export interface StageBResult {
   triggered: boolean;

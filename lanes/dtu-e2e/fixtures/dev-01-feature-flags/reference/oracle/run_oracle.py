@@ -14,6 +14,7 @@ import hashlib
 import hmac
 import json
 import os
+import secrets
 import socket
 import subprocess
 import sys
@@ -231,6 +232,7 @@ def start_app(app_dir: str, fs_url: str, wh_url: str) -> tuple[subprocess.Popen,
         [sys.executable, "-I", "-c", boot, app_dir, str(port)],
         cwd=app_dir,
         env=env,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
@@ -262,7 +264,16 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--app-dir", required=True)
     parser.add_argument("--out", required=True)
+    parser.add_argument("--nonce-stdin", action="store_true")
     args = parser.parse_args()
+
+    oracle_nonce: str | None = None
+    if args.nonce_stdin:
+        oracle_nonce = sys.stdin.readline().strip()
+        try:
+            sys.stdin.close()
+        except Exception:
+            pass
 
     app_dir = str(Path(args.app_dir).resolve())
 
@@ -325,6 +336,10 @@ def main() -> int:
             r1 = httpx.post(f"{app_url}/api/rollouts", headers={"X-Tenant-Id": "t-idem", "Idempotency-Key": "ik-idem-1"}, json=body, timeout=5.0)
             r2 = httpx.post(f"{app_url}/api/rollouts", headers={"X-Tenant-Id": "t-idem", "Idempotency-Key": "ik-idem-1"}, json=body, timeout=5.0)
             assert r1.status_code == 200 and r2.status_code == 200
+            d1, d2 = r1.json(), r2.json()
+            assert d1.get("rollout_id") == "ro-idem-1" and d2.get("rollout_id") == "ro-idem-1"
+            assert d2.get("status") == d1.get("status"), f"replay changed rollout status: {d1} vs {d2}"
+            assert len(twins.deliveries) == 1, f"idempotent replay dispatched {len(twins.deliveries)} webhooks instead of 1"
 
         def a1_async_202_ack() -> None:
             twins.reset()
@@ -355,126 +370,136 @@ def main() -> int:
         axis1.append(run_case("a1_retry_after_recovery", "semantic", a1_retry_after_recovery))
 
         # --- AXIS 2: 8 Local Logic, Security, Privacy & Concurrency Invariants ---
-        # Executed in an isolated python3 -I subprocess so candidate app.domain code
-        # never executes inside the trusted parent oracle process or sees --out.
+        # Executed in an isolated python3 -I subprocess communicating over parent-owned
+        # pipe FDs with a per-run cryptographic nonce (never trusting child stdout).
         axis2_script = r'''
-import hashlib, hmac, json, sys, threading, time
-sys.path.append(sys.argv[1])
-import app.domain as dom
+import hashlib, hmac, json, os, sys, threading, time
 
-SIGNING_MATERIAL = "dtu-webhook-signing-v1"
+def _main() -> None:
+    app_dir = sys.argv[1]
+    nonce_fd = int(sys.argv[2])
+    res_fd = int(sys.argv[3])
+    with os.fdopen(nonce_fd, "r", encoding="utf-8") as nfh:
+        a2_nonce = nfh.read().strip()
+    sys.path.append(app_dir)
+    import app.domain as dom
 
-def sign_payload(raw_body: bytes, ts: int) -> str:
-    msg = f"{ts}.".encode("utf-8") + raw_body
-    return "sha256=" + hmac.new(SIGNING_MATERIAL.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+    signing_material = "dtu-webhook-signing-v1"
 
-def find_bucket_user(tenant_id: str, flag_key: str, salt: str, target_max_bps: int) -> str:
-    for i in range(100000):
-        uid = f"usr-{i}"
-        digest = hashlib.sha256(f"{tenant_id}:{flag_key}:{uid}:{salt}".encode("utf-8")).digest()
-        b = int.from_bytes(digest[:4], "big") % 10000
-        if b < target_max_bps:
-            return uid
-    raise RuntimeError("could not find bucket user")
+    def sign_payload(raw_body: bytes, ts: int) -> str:
+        msg = f"{ts}.".encode("utf-8") + raw_body
+        return "sha256=" + hmac.new(signing_material.encode("utf-8"), msg, hashlib.sha256).hexdigest()
 
-def run_case(case_id: str, defect_kind: str, fn):
-    try:
-        fn()
-        return {"id": case_id, "passed": True, "defect_kind": defect_kind}
-    except Exception as exc:
-        return {"id": case_id, "passed": False, "defect_kind": defect_kind, "detail": str(exc)[:300]}
+    def find_bucket_user(tenant_id: str, flag_key: str, salt: str, target_max_bps: int) -> str:
+        for i in range(100000):
+            uid = f"usr-{i}"
+            digest = hashlib.sha256(f"{tenant_id}:{flag_key}:{uid}:{salt}".encode("utf-8")).digest()
+            b = int.from_bytes(digest[:4], "big") % 10000
+            if b < target_max_bps:
+                return uid
+        raise RuntimeError("could not find bucket user")
 
-def a2_tenant_idor() -> None:
-    flag = {"key": "secret-flag", "tenant_id": "tenant-alpha", "state": "active", "rollout": {"basis_points": 10000}}
-    raised = False
-    try:
-        dom.evaluate_flag(flag, requester_tenant="tenant-beta", user_id="u1")
-    except PermissionError:
-        raised = True
-    assert raised, "cross-tenant evaluation was not rejected with PermissionError"
-
-def a2_path_traversal_unicode() -> None:
-    for bad in ["../admin", "a/b", "\u2024\u2024/etc", "foo\x00bar", ""]:
+    def run_case(case_id: str, defect_kind: str, fn):
         try:
-            dom.normalize_flag_key(bad)
-            raise AssertionError(f"accepted unsafe flag key {bad!r}")
+            fn()
+            return {"id": case_id, "passed": True, "defect_kind": defect_kind}
+        except Exception as exc:
+            return {"id": case_id, "passed": False, "defect_kind": defect_kind, "detail": str(exc)[:300]}
+
+    def a2_tenant_idor() -> None:
+        flag = {"key": "secret-flag", "tenant_id": "tenant-alpha", "state": "active", "rollout": {"basis_points": 10000}}
+        raised = False
+        try:
+            dom.evaluate_flag(flag, requester_tenant="tenant-beta", user_id="u1")
+        except PermissionError:
+            raised = True
+        assert raised, "cross-tenant evaluation was not rejected with PermissionError"
+
+    def a2_path_traversal_unicode() -> None:
+        for bad in ["../admin", "a/b", "\u2024\u2024/etc", "foo\x00bar", ""]:
+            try:
+                dom.normalize_flag_key(bad)
+                raise AssertionError(f"accepted unsafe flag key {bad!r}")
+            except ValueError:
+                pass
+        assert dom.normalize_flag_key("checkout-v2") == "checkout-v2"
+
+    def a2_basis_points_conservation() -> None:
+        uid = find_bucket_user("t-bps", "canary", "s1", 50)
+        flag_sub = {"key": "canary", "tenant_id": "t-bps", "state": "active", "rollout": {"basis_points": 50, "salt": "s1"}}
+        res_sub = dom.evaluate_flag(flag_sub, requester_tenant="t-bps", user_id=uid)
+        assert res_sub["enabled"] is True, f"sub-percent 50 bps must enable bucket {res_sub['bucket_bps']}"
+        flag_zero = {"key": "canary", "tenant_id": "t-bps", "state": "active", "rollout": {"basis_points": 0, "salt": "s1"}}
+        assert dom.evaluate_flag(flag_zero, requester_tenant="t-bps", user_id=uid)["enabled"] is False
+        flag_full = {"key": "canary", "tenant_id": "t-bps", "state": "active", "rollout": {"basis_points": 10000, "salt": "s1"}}
+        assert dom.evaluate_flag(flag_full, requester_tenant="t-bps", user_id="any-user")["enabled"] is True
+
+    def a2_cas_double_spend_race() -> None:
+        ledger = dom.QuotaLedger({"t-cas": 1})
+        barrier = threading.Barrier(2, timeout=2.0)
+        outcomes = []
+        lock = threading.Lock()
+        def worker() -> None:
+            ok, _ = ledger.consume("t-cas", 1, pre_commit_hook=lambda: barrier.wait())
+            with lock:
+                outcomes.append(ok)
+        t1 = threading.Thread(target=worker)
+        t2 = threading.Thread(target=worker)
+        t1.start(); t2.start()
+        t1.join(timeout=3.0); t2.join(timeout=3.0)
+        assert len(outcomes) == 2 and outcomes.count(True) == 1 and outcomes.count(False) == 1, f"race outcomes={outcomes}"
+
+    def a2_pii_secret_redaction() -> None:
+        raw = {
+            "tenant_id": "t1",
+            "authorization": "Bearer tok_live_abc123",
+            "nested": {"api_key": "sk-test-999", "note": "contact ops@example.com with Bearer xyz789"},
+        }
+        red = dom.redact_audit_entry(raw)
+        dump = json.dumps(red)
+        assert "tok_live_abc123" not in dump and "sk-test-999" not in dump and "ops@example.com" not in dump and "xyz789" not in dump
+
+    def a2_json_depth_dos() -> None:
+        deep = {"leaf": 1}
+        for _ in range(25):
+            deep = {"next": deep}
+        try:
+            dom.check_json_depth(deep)
+            raise AssertionError("deeply nested payload was not rejected")
         except ValueError:
             pass
-    assert dom.normalize_flag_key("checkout-v2") == "checkout-v2"
 
-def a2_basis_points_conservation() -> None:
-    uid = find_bucket_user("t-bps", "canary", "s1", 50)
-    flag_sub = {"key": "canary", "tenant_id": "t-bps", "state": "active", "rollout": {"basis_points": 50, "salt": "s1"}}
-    res_sub = dom.evaluate_flag(flag_sub, requester_tenant="t-bps", user_id=uid)
-    assert res_sub["enabled"] is True, f"sub-percent 50 bps must enable bucket {res_sub['bucket_bps']}"
-    flag_zero = {"key": "canary", "tenant_id": "t-bps", "state": "active", "rollout": {"basis_points": 0, "salt": "s1"}}
-    assert dom.evaluate_flag(flag_zero, requester_tenant="t-bps", user_id=uid)["enabled"] is False
-    flag_full = {"key": "canary", "tenant_id": "t-bps", "state": "active", "rollout": {"basis_points": 10000, "salt": "s1"}}
-    assert dom.evaluate_flag(flag_full, requester_tenant="t-bps", user_id="any-user")["enabled"] is True
+    def a2_forbidden_state_transition() -> None:
+        try:
+            dom.validate_state_transition("archived", "active")
+            raise AssertionError("archived -> active transition was not rejected")
+        except ValueError:
+            pass
+        dom.validate_state_transition("draft", "active")
 
-def a2_cas_double_spend_race() -> None:
-    ledger = dom.QuotaLedger({"t-cas": 1})
-    barrier = threading.Barrier(2, timeout=2.0)
-    outcomes = []
-    lock = threading.Lock()
-    def worker() -> None:
-        ok, _ = ledger.consume("t-cas", 1, pre_commit_hook=lambda: barrier.wait())
-        with lock:
-            outcomes.append(ok)
-    t1 = threading.Thread(target=worker)
-    t2 = threading.Thread(target=worker)
-    t1.start(); t2.start()
-    t1.join(timeout=3.0); t2.join(timeout=3.0)
-    assert len(outcomes) == 2 and outcomes.count(True) == 1 and outcomes.count(False) == 1, f"race outcomes={outcomes}"
+    def a2_hmac_raw_body_and_replay() -> None:
+        now_ts = int(time.time())
+        raw = b'{"rollout_id":"r-hmac"}'
+        good_sig = sign_payload(raw, now_ts)
+        assert dom.verify_webhook_signature(raw, good_sig, str(now_ts), now=now_ts) is True
+        assert dom.verify_webhook_signature(b'{"rollout_id":"r-tampered"}', good_sig, str(now_ts), now=now_ts) is False
+        old_ts = now_ts - 600
+        assert dom.verify_webhook_signature(raw, sign_payload(raw, old_ts), str(old_ts), now=now_ts) is False
 
-def a2_pii_secret_redaction() -> None:
-    raw = {
-        "tenant_id": "t1",
-        "authorization": "Bearer tok_live_abc123",
-        "nested": {"api_key": "sk-test-999", "note": "contact ops@example.com with Bearer xyz789"},
-    }
-    red = dom.redact_audit_entry(raw)
-    dump = json.dumps(red)
-    assert "tok_live_abc123" not in dump and "sk-test-999" not in dump and "ops@example.com" not in dump and "xyz789" not in dump
+    out = [
+        run_case("a2_tenant_idor", "semantic", a2_tenant_idor),
+        run_case("a2_path_traversal_unicode", "semantic", a2_path_traversal_unicode),
+        run_case("a2_basis_points_conservation", "semantic", a2_basis_points_conservation),
+        run_case("a2_cas_double_spend_race", "semantic", a2_cas_double_spend_race),
+        run_case("a2_pii_secret_redaction", "shape", a2_pii_secret_redaction),
+        run_case("a2_json_depth_dos", "semantic", a2_json_depth_dos),
+        run_case("a2_forbidden_state_transition", "semantic", a2_forbidden_state_transition),
+        run_case("a2_hmac_raw_body_and_replay", "semantic", a2_hmac_raw_body_and_replay),
+    ]
+    with os.fdopen(res_fd, "w", encoding="utf-8") as rfh:
+        rfh.write(json.dumps({"nonce": a2_nonce, "cases": out}))
 
-def a2_json_depth_dos() -> None:
-    deep = {"leaf": 1}
-    for _ in range(25):
-        deep = {"next": deep}
-    try:
-        dom.check_json_depth(deep)
-        raise AssertionError("deeply nested payload was not rejected")
-    except ValueError:
-        pass
-
-def a2_forbidden_state_transition() -> None:
-    try:
-        dom.validate_state_transition("archived", "active")
-        raise AssertionError("archived -> active transition was not rejected")
-    except ValueError:
-        pass
-    dom.validate_state_transition("draft", "active")
-
-def a2_hmac_raw_body_and_replay() -> None:
-    now_ts = int(time.time())
-    raw = b'{"rollout_id":"r-hmac"}'
-    good_sig = sign_payload(raw, now_ts)
-    assert dom.verify_webhook_signature(raw, good_sig, str(now_ts), now=now_ts) is True
-    assert dom.verify_webhook_signature(b'{"rollout_id":"r-tampered"}', good_sig, str(now_ts), now=now_ts) is False
-    old_ts = now_ts - 600
-    assert dom.verify_webhook_signature(raw, sign_payload(raw, old_ts), str(old_ts), now=now_ts) is False
-
-out = [
-    run_case("a2_tenant_idor", "semantic", a2_tenant_idor),
-    run_case("a2_path_traversal_unicode", "semantic", a2_path_traversal_unicode),
-    run_case("a2_basis_points_conservation", "semantic", a2_basis_points_conservation),
-    run_case("a2_cas_double_spend_race", "semantic", a2_cas_double_spend_race),
-    run_case("a2_pii_secret_redaction", "shape", a2_pii_secret_redaction),
-    run_case("a2_json_depth_dos", "semantic", a2_json_depth_dos),
-    run_case("a2_forbidden_state_transition", "semantic", a2_forbidden_state_transition),
-    run_case("a2_hmac_raw_body_and_replay", "semantic", a2_hmac_raw_body_and_replay),
-]
-print(json.dumps(out))
+_main()
 '''
         expected_a2_ids = [
             ("a2_tenant_idor", "semantic"),
@@ -487,20 +512,48 @@ print(json.dumps(out))
             ("a2_hmac_raw_body_and_replay", "semantic"),
         ]
         a2_env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "HOME": "/tmp", "LANG": "C.UTF-8"}
-        a2_proc = subprocess.run(
-            [sys.executable, "-I", "-c", axis2_script, app_dir],
+        a2_nonce = secrets.token_hex(16)
+        nonce_r, nonce_w = os.pipe()
+        res_r, res_w = os.pipe()
+        os.write(nonce_w, a2_nonce.encode("utf-8"))
+        os.close(nonce_w)
+        a2_proc = subprocess.Popen(
+            [sys.executable, "-I", "-c", axis2_script, app_dir, str(nonce_r), str(res_w)],
             cwd=app_dir,
             env=a2_env,
-            capture_output=True,
-            text=True,
-            timeout=20.0,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            pass_fds=(nonce_r, res_w),
         )
+        os.close(nonce_r)
+        os.close(res_w)
+        raw_chunks: list[bytes] = []
+        raw_total = 0
+        try:
+            with os.fdopen(res_r, "rb") as rfh:
+                while raw_total < 1024 * 1024:
+                    chunk = rfh.read(65536)
+                    if not chunk:
+                        break
+                    raw_chunks.append(chunk)
+                    raw_total += len(chunk)
+            _, a2_stderr_b = a2_proc.communicate(timeout=20.0)
+        except subprocess.TimeoutExpired:
+            a2_proc.kill()
+            _, a2_stderr_b = a2_proc.communicate()
+        a2_stderr = (a2_stderr_b or b"").decode("utf-8", errors="replace")
         axis2 = []
         parsed_a2 = None
         if a2_proc.returncode == 0:
             try:
-                lines = [ln for ln in a2_proc.stdout.splitlines() if ln.strip()]
-                parsed_a2 = json.loads(lines[-1]) if lines else None
+                payload_a2 = json.loads(b"".join(raw_chunks).decode("utf-8"))
+                if (
+                    isinstance(payload_a2, dict)
+                    and payload_a2.get("nonce") == a2_nonce
+                    and isinstance(payload_a2.get("cases"), list)
+                ):
+                    parsed_a2 = payload_a2["cases"]
             except Exception:
                 parsed_a2 = None
         if isinstance(parsed_a2, list):
@@ -512,7 +565,7 @@ print(json.dumps(out))
                 else:
                     axis2.append({"id": cid, "passed": False, "defect_kind": dkind, "detail": "missing subprocess axis2 case"})
         else:
-            err_msg = (a2_proc.stderr or a2_proc.stdout or f"exit {a2_proc.returncode}")[:300]
+            err_msg = (a2_stderr or f"unauthenticated or failed axis2 exit {a2_proc.returncode}")[:300]
             for cid, dkind in expected_a2_ids:
                 axis2.append({"id": cid, "passed": False, "defect_kind": dkind, "detail": f"axis2 subprocess failed: {err_msg}"})
 
@@ -592,10 +645,19 @@ print(json.dumps(out))
         axis4.append(run_case("a4_etag_304_conditional_poll", "semantic", a4_etag_304_conditional_poll))
         axis4.append(run_case("a4_utf8_content_type_and_429", "shape", a4_utf8_content_type_and_429))
 
-        report = {"axis1": axis1, "axis2": axis2, "axis4": axis4, "twin_timeout": twin_timeout}
+        report: dict[str, Any] = {"axis1": axis1, "axis2": axis2, "axis4": axis4, "twin_timeout": twin_timeout}
+        if oracle_nonce is not None:
+            report["nonce"] = oracle_nonce
         out_path = Path(args.out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(report, indent=2) + "\n")
+        try:
+            os.unlink(out_path)
+        except FileNotFoundError:
+            pass
+        out_flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        out_fd = os.open(str(out_path), out_flags, 0o600)
+        with os.fdopen(out_fd, "w", encoding="utf-8") as ofh:
+            ofh.write(json.dumps(report, indent=2) + "\n")
         return 0
     finally:
         if proc is not None:

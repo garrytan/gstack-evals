@@ -76,6 +76,11 @@ class RolloutService:
             return 409, body
         if status >= 400:
             return status, body
+        if status == 200:
+            with self._state_lock:
+                existing = self.rollouts.get(rollout_id)
+                if existing is not None and existing.get("status") != "rolled_back":
+                    return 200, existing
 
         wh_status, _ = self.webhook.dispatch_delivery(
             {"rollout_id": rollout_id, "tenant_id": tenant_id, "flag_key": norm_key, "basis_points": basis_points, "event": "rollout.updated"},

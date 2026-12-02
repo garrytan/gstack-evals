@@ -1,15 +1,17 @@
 // Axis 1, Axis 2, and Axis 4 black-box offline oracle execution + Stratum B starter-twin
 // conformance check + sandboxed offline e2e_cmd anti-vacuity loopback fault proxy check.
 // Standalone shared module: never imports from lanes/.
+import { randomBytes } from "node:crypto";
 import { createServer, request as httpRequest, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { ReadOnlyMount } from "../../trial/sandbox.ts";
 import {
   copyTreeStrictNoSymlinks,
   ensureDtuImage,
+  readBoundedRegularFileNoFollow,
   runDtuOfflineContainer,
   type DtuContainerDriver,
 } from "./sandbox-runner.ts";
@@ -129,10 +131,11 @@ export function runOfflineOracleAxes(opts: {
   outDir?: string;
 }): OracleAxesReport {
   const oracleDir = resolve(opts.oracleDir);
+  const nonce = randomBytes(16).toString("hex");
   const entry =
     opts.unit.language === "python"
-      ? ["python3", "-I", "/oracle/run_oracle.py", "--app-dir", "/work", "--out", "/out/oracle.json"]
-      : ["node", "/oracle/run_oracle.mjs", "--app-dir", "/work", "--out", "/out/oracle.json"];
+      ? ["python3", "-I", "/oracle/run_oracle.py", "--app-dir", "/work", "--out", "/out/oracle.json", "--nonce-stdin"]
+      : ["node", "/oracle/run_oracle.mjs", "--app-dir", "/work", "--out", "/out/oracle.json", "--nonce-stdin"];
 
   const entryFile = opts.unit.language === "python" ? "run_oracle.py" : "run_oracle.mjs";
   if (!existsSync(join(oracleDir, entryFile))) {
@@ -144,7 +147,8 @@ export function runOfflineOracleAxes(opts: {
   const scratch = mkdtempSync(join(tmpdir(), "dtu-oracle-"));
   const workCopy = join(scratch, "work");
   const roStoreDir = join(scratch, "ro");
-  const outDir = opts.outDir ?? join(scratch, "out");
+  // Always use a fresh grader-owned output directory so stale reports in a caller outDir can never bleed through.
+  const outDir = join(scratch, "out");
   mkdirSync(workCopy, { recursive: true });
   mkdirSync(roStoreDir, { recursive: true });
   mkdirSync(outDir, { recursive: true });
@@ -177,22 +181,30 @@ export function runOfflineOracleAxes(opts: {
       roMounts,
       timeoutMs: opts.timeoutMs ?? 120_000,
       docker: opts.docker,
+      input: nonce + "\n",
     });
 
     if (res.timedOut) {
       throw new DtuError("E_DTU_COLLECT", "offline oracle timed out on " + opts.unit.id);
     }
-
-    const outFile = join(outDir, "oracle.json");
-    let rawText = "";
-    if (existsSync(outFile)) {
-      rawText = readFileSync(outFile, "utf8");
-    } else if (res.stdout.trim().startsWith("{")) {
-      rawText = res.stdout.trim();
-    } else {
+    if (res.exitCode !== 0) {
       throw new DtuError(
         "E_DTU_COLLECT",
-        "oracle produced no JSON report (exit " + res.exitCode + "): " + (res.stderr || res.stdout).trim().slice(-400),
+        "offline oracle exited non-zero (" +
+          String(res.exitCode) +
+          ") on " +
+          opts.unit.id +
+          ": " +
+          (res.stderr || res.stdout).trim().slice(-400),
+      );
+    }
+
+    const outFile = join(outDir, "oracle.json");
+    const rawText = readBoundedRegularFileNoFollow(outFile, 2 * 1024 * 1024);
+    if (rawText === null) {
+      throw new DtuError(
+        "E_DTU_COLLECT",
+        "oracle exited 0 without producing /out/oracle.json on " + opts.unit.id,
       );
     }
 
@@ -201,6 +213,16 @@ export function runOfflineOracleAxes(opts: {
       parsed = JSON.parse(rawText);
     } catch (err) {
       throw new DtuError("E_DTU_COLLECT", "oracle JSON parse failed: " + (err instanceof Error ? err.message : String(err)));
+    }
+    if (!parsed || typeof parsed !== "object" || (parsed as Record<string, unknown>).nonce !== nonce) {
+      throw new DtuError(
+        "E_DTU_CONTAINMENT",
+        "oracle report nonce missing or mismatched on " + opts.unit.id + " (possible candidate forgery)",
+      );
+    }
+    if (opts.outDir) {
+      mkdirSync(opts.outDir, { recursive: true });
+      writeFileSync(join(opts.outDir, "oracle.json"), rawText);
     }
     return parseOracleAxesJson(parsed);
   } finally {
@@ -248,7 +270,7 @@ export function checkStratumBStarterTwin(opts: {
   const driver = opts.driver ?? runDtuOfflineContainer;
   const scratch = mkdtempSync(join(tmpdir(), "dtu-twin-"));
   const workCopy = join(scratch, "work");
-  const outDir = opts.outDir ?? join(scratch, "out");
+  const outDir = join(scratch, "out");
   mkdirSync(workCopy, { recursive: true });
   mkdirSync(outDir, { recursive: true });
   const srcRoot = resolve(opts.workDir);
@@ -273,17 +295,31 @@ export function checkStratumBStarterTwin(opts: {
       docker: opts.docker,
     });
 
-    const outFile = join(outDir, "twin.json");
-    if (!existsSync(outFile)) {
+    if (res.timedOut || res.exitCode !== 0) {
       return {
         applicable: true,
         passed_checks: 0,
         total_checks: 1,
         drift_fix_rate: 0,
-        details: ["starter twin check exited " + String(res.exitCode) + " without twin.json"],
+        details: ["starter twin check failed (exit " + String(res.exitCode) + ", timedOut=" + String(res.timedOut) + ")"],
       };
     }
-    const data = JSON.parse(readFileSync(outFile, "utf8")) as {
+    const outFile = join(outDir, "twin.json");
+    const rawTwin = readBoundedRegularFileNoFollow(outFile, 1 * 1024 * 1024);
+    if (rawTwin === null) {
+      return {
+        applicable: true,
+        passed_checks: 0,
+        total_checks: 1,
+        drift_fix_rate: 0,
+        details: ["starter twin check exited 0 without twin.json"],
+      };
+    }
+    if (opts.outDir) {
+      mkdirSync(opts.outDir, { recursive: true });
+      writeFileSync(join(opts.outDir, "twin.json"), rawTwin);
+    }
+    const data = JSON.parse(rawTwin) as {
       passed?: number;
       total?: number;
       details?: string[];
@@ -379,7 +415,7 @@ export async function startLoopbackFaultProxy(opts: {
  *   Pass 1 (passthrough): must exit 0 AND emit >= 1 real HTTP request to DTU_*_BASE_URL.
  *   Pass 2 (corrupt 500): must exit non-zero (proving e2e_cmd actually asserts wire responses).
  */
-export const PYTHON_ANTIVACUITY_RUNNER = `import argparse, json, os, subprocess, threading
+export const PYTHON_ANTIVACUITY_RUNNER = `import argparse, json, os, subprocess, sys, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 def start_proxy(mode):
@@ -420,12 +456,17 @@ def start_proxy(mode):
 
 def run_pass(cmd, env, timeout_s):
     try:
-        p = subprocess.run(cmd, cwd="/work", env=env, timeout=timeout_s, capture_output=True, text=True)
+        p = subprocess.run(cmd, cwd="/work", env=env, timeout=timeout_s, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return p.returncode, False
     except subprocess.TimeoutExpired:
         return None, True
 
 def main():
+    nonce = sys.stdin.readline().strip()
+    try:
+        sys.stdin.close()
+    except Exception:
+        pass
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
     ap.add_argument("--services", required=True)
@@ -517,7 +558,14 @@ def main():
                 "reason": f"ok: passed unmodified with {reqs} loopback requests and failed (exit {rc2}) under corrupted wire proxy",
             }
 
-    with open(args.out, "w", encoding="utf-8") as fh:
+    res["nonce"] = nonce
+    try:
+        os.unlink(args.out)
+    except FileNotFoundError:
+        pass
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(args.out, flags, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
         json.dump(res, fh)
 
 if __name__ == "__main__":
@@ -529,8 +577,9 @@ if __name__ == "__main__":
  */
 export const NODE_ANTIVACUITY_RUNNER = `import { createServer } from "node:http";
 import { spawn } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { closeSync, constants, openSync, readFileSync, rmSync, writeSync } from "node:fs";
 
+const nonce = readFileSync(0, "utf8").trim();
 const argv = process.argv.slice(2);
 let outPath = "/out/antivacuity.json";
 let services = [];
@@ -567,7 +616,7 @@ const startProxy = (mode) => new Promise((resolveReady, rejectReady) => {
 });
 
 const runChild = (env) => new Promise((resolveDone) => {
-  const child = spawn(cmd[0], cmd.slice(1), { cwd: "/work", env, stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawn(cmd[0], cmd.slice(1), { cwd: "/work", env, stdio: ["ignore", "ignore", "ignore"] });
   let timedOut = false;
   const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, timeoutMs);
   child.on("error", () => { clearTimeout(timer); resolveDone({ status: null, timedOut }); });
@@ -601,7 +650,14 @@ if (r1.timedOut) {
     result = { applicable: true, passed: true, unmodified_exit_code: r1.status, requests_observed: reqs, fault_proxy_exit_code: r2.status, reason: "ok: passed unmodified with " + reqs + " loopback requests and failed (exit " + r2.status + ") under corrupted wire proxy" };
   }
 }
-writeFileSync(outPath, JSON.stringify(result));
+result.nonce = nonce;
+rmSync(outPath, { force: true });
+const outFd = openSync(outPath, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | (constants.O_NOFOLLOW ?? 0), 0o600);
+try {
+  writeSync(outFd, JSON.stringify(result));
+} finally {
+  closeSync(outFd);
+}
 `;
 
 /**
@@ -650,8 +706,14 @@ export async function checkE2eCmdAntiVacuity(opts: {
   mkdirSync(runnerDir, { recursive: true });
   mkdirSync(outDir, { recursive: true });
 
+  const nonce = randomBytes(16).toString("hex");
+  const SKIP_DEP_DIRS = new Set(["node_modules", ".venv", "venv", ".git", "__pycache__", ".pytest_cache"]);
   try {
-    copyTreeStrictNoSymlinks(resolve(opts.cwd), ".", workCopy, { stripHooks: true });
+    const srcRoot = resolve(opts.cwd);
+    for (const entry of readdirSync(srcRoot)) {
+      if (SKIP_DEP_DIRS.has(entry)) continue;
+      copyTreeStrictNoSymlinks(srcRoot, entry, join(workCopy, entry), { stripHooks: true });
+    }
 
     const isPy = language === "python";
     const runnerFile = isPy ? "antivacuity_runner.py" : "antivacuity_runner.mjs";
@@ -671,6 +733,7 @@ export async function checkE2eCmdAntiVacuity(opts: {
       timeoutMs: timeoutMs * 2 + 15_000,
       docker: opts.docker,
       env: { HOME: "/tmp" },
+      input: nonce + "\n",
     });
 
     if (res.timedOut) {
@@ -683,9 +746,20 @@ export async function checkE2eCmdAntiVacuity(opts: {
         reason: "anti-vacuity container timed out",
       };
     }
+    if (res.exitCode !== 0) {
+      return {
+        applicable: true,
+        passed: false,
+        unmodified_exit_code: res.exitCode,
+        requests_observed: 0,
+        fault_proxy_exit_code: null,
+        reason: "anti-vacuity container exited non-zero (" + String(res.exitCode) + ")",
+      };
+    }
 
     const outFile = join(outDir, "antivacuity.json");
-    if (!existsSync(outFile)) {
+    const rawReport = readBoundedRegularFileNoFollow(outFile, 1 * 1024 * 1024);
+    if (rawReport === null) {
       return {
         applicable: true,
         passed: false,
@@ -696,7 +770,15 @@ export async function checkE2eCmdAntiVacuity(opts: {
       };
     }
 
-    return JSON.parse(readFileSync(outFile, "utf8")) as E2eAntiVacuityResult;
+    const parsed = JSON.parse(rawReport) as E2eAntiVacuityResult & { nonce?: unknown };
+    if (parsed.nonce !== nonce) {
+      throw new DtuError(
+        "E_DTU_CONTAINMENT",
+        "anti-vacuity report nonce missing or mismatched (possible candidate forgery)",
+      );
+    }
+    const { nonce: _nonce, ...clean } = parsed;
+    return clean;
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }

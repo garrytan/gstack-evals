@@ -405,4 +405,73 @@ describe("Interim look at t = 0.5 (N = 24)", () => {
     expect(rep.action).toBe("INCOMPLETE");
     expect(rep.contrasts).toBeNull();
   });
+
+  test("exact zero-variance ties compute honest sign-flip 2^-g (0.25 at g=2, 0.0625 at g=4) instead of p=0", () => {
+    const twoClusters = makeCorpus(2, 1, () => ({
+      none: [0, 0, 0, 1.0],
+      main: [0, 0, 0, 1.0],
+      dtu: [0, 0, 0, 1.0],
+      voxyz: [0, 0, 0, 1.0],
+    }));
+    const rep2 = evaluateDtuDecision({ ...twoClusters, integrity: CLEAN_INTEGRITY, options: { draws: 1000 } });
+    expect(rep2.no_harm_guardrail?.axis2_ni_p).toBeCloseTo(0.25, 10);
+    expect(rep2.no_harm_guardrail?.axis2_holds).toBe(false);
+    expect(rep2.voxyz_ni?.all_ni_and_cost_le).toBe(false);
+
+    const fourClusters = makeCorpus(4, 1, () => ({
+      none: [0, 0, 0, 1.0],
+      main: [0, 0, 0, 1.0],
+      dtu: [0, 0, 0, 1.0],
+      voxyz: [0, 0, 0, 1.0],
+    }));
+    const rep4 = evaluateDtuDecision({ ...fourClusters, integrity: CLEAN_INTEGRITY, options: { draws: 1000 } });
+    expect(rep4.no_harm_guardrail?.axis2_ni_p).toBeCloseTo(0.0625, 10);
+    expect(rep4.no_harm_guardrail?.axis2_holds).toBe(false);
+  });
+
+  test("cost bar charges actual spend across all assigned sessions even when another arm drops a unit", () => {
+    const data = makeCorpus(12, 2, (c) => ({
+      none: [0.35, 0.8, 0.3, 2.0],
+      main: [0.4, 0.8, 0.35, 2.0],
+      dtu: [0.85 + (c % 2) * 0.03, 0.85 + (c % 2) * 0.02, 0.85 + (c % 2) * 0.02, 2.5],
+      voxyz: [0.8, 0.55 + (c % 2) * 0.02, 0.8, 2.4],
+    }));
+    const expensiveDtu = data.dtu.map((u, idx) => (idx === 0 ? { ...u, total_usd: 150 } : u));
+    const rep = evaluateDtuDecision({
+      none: data.none,
+      main: data.main,
+      dtu: expensiveDtu,
+      voxyz: data.voxyz.slice(1),
+      integrity: { ...CLEAN_INTEGRITY, max_ungraded_gap_rate: 1 / 24, planned_units: 24 },
+      options: { draws: 1000 },
+    });
+    expect(rep.cost).not.toBeNull();
+    expect(rep.cost!.dtu_mean_usd).toBeGreaterThan(8);
+    expect(rep.cost!.passes).toBe(false);
+  });
+
+  test("4-arm intersection gap > 10% triggers Row 0 INCOMPLETE even when every single arm has <= 10% gap", () => {
+    const data = makeCorpus(10, 2, () => ({
+      none: [0.35, 0.8, 0.3, 2.0],
+      main: [0.4, 0.8, 0.35, 2.0],
+      dtu: [0.85, 0.85, 0.85, 2.5],
+      voxyz: [0.8, 0.55, 0.8, 2.4],
+    }));
+    const rep = evaluateDtuDecision({
+      none: data.none.filter((_, i) => i !== 0 && i !== 1),
+      main: data.main.filter((_, i) => i !== 2 && i !== 3),
+      dtu: data.dtu.filter((_, i) => i !== 4 && i !== 5),
+      voxyz: data.voxyz.filter((_, i) => i !== 6 && i !== 7),
+      integrity: { ...CLEAN_INTEGRITY, max_ungraded_gap_rate: 0.1, planned_units: 20 },
+      options: { draws: 1000 },
+    });
+    expect(rep.row).toBe("0");
+    expect(rep.action).toBe("INCOMPLETE");
+  });
+
+  test("runDtuClosedGraph refuses out-of-order prior_rejected hypotheses", () => {
+    const ps = { H1_beh: 0.5, H2_beh: 0.5, H1_res: 0.5, H2_res: 0.5, H3_voxyz: 0.5 };
+    expect(() => runDtuClosedGraph(ps, { look: "final", prior_rejected: ["H2_beh"] })).toThrow(/graph order/);
+    expect(() => runDtuClosedGraph(ps, { look: "final", prior_rejected: ["H3_voxyz"] })).toThrow(/graph order/);
+  });
 });

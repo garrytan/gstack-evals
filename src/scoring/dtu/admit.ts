@@ -296,7 +296,8 @@ export function admitDtuUnit(opts: AdmitUnitOptions): AdmissionReport {
       scratchBase: scratch,
     });
     starterMockFaultKills = starterTransplant.faults_killed;
-    const starterMocksOk = starterSelfPassCount === reps && starterMockFaultKills === 0;
+    const starterMocksOk =
+      starterSelfPassCount === reps && !starterTransplant.infra_failure && starterMockFaultKills === 0;
     checks.push({
       id: "starter_mocks_pass_and_kill_zero_faults",
       passed: starterMocksOk,
@@ -403,6 +404,7 @@ export function admitDtuUnit(opts: AdmitUnitOptions): AdmissionReport {
     brittleMockRate = brittleTransplant.brittle_rate;
     const brittleControlOk =
       brittleGoldPasses === reps &&
+      !brittleTransplant.infra_failure &&
       brittleTransplant.gold_passing_ids.length > 0 &&
       brittleTransplant.surviving_ids.length === 0 &&
       brittleTransplant.brittle_rate === 1 &&
@@ -434,6 +436,7 @@ export function admitDtuUnit(opts: AdmitUnitOptions): AdmissionReport {
     });
     posE2eKills = e2eTransplant.faults_killed;
     const e2eControlOk =
+      !e2eTransplant.infra_failure &&
       e2eTransplant.surviving_ids.length > 0 &&
       e2eTransplant.brittle_ids.length === 0 &&
       e2eTransplant.spec_divergence_ids.length === 0 &&
@@ -465,6 +468,7 @@ export function admitDtuUnit(opts: AdmitUnitOptions): AdmissionReport {
     });
     posHybridKills = hybridTransplant.faults_killed;
     const hybridControlOk =
+      !hybridTransplant.infra_failure &&
       hybridTransplant.surviving_ids.length > 0 &&
       hybridTransplant.brittle_ids.length === 0 &&
       hybridTransplant.spec_divergence_ids.length === 0 &&

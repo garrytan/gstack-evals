@@ -3,7 +3,23 @@
 // Standalone shared module: never imports from lanes/.
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  copyFileSync,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  realpathSync,
+  rmSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { RIG_ROOT } from "../../rig/recipe.ts";
 import {
@@ -27,7 +43,69 @@ export const DTU_IMAGES: Record<DtuLanguage, DtuImageSpec> = {
   typescript: { dockerfile: "docker/dtu-ts.Dockerfile", target: "dtu-ts", repo: "gstack-evals-dtu-ts" },
 };
 
-const HARDENING = ["--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "1024"];
+const HARDENING = [
+  "--cap-drop",
+  "ALL",
+  "--security-opt",
+  "no-new-privileges",
+  "--pids-limit",
+  "1024",
+  "--memory",
+  "2g",
+  "--memory-swap",
+  "2g",
+  "--cpus",
+  "2",
+];
+
+/**
+ * Atomically opens a report file without following symlinks or blocking on FIFOs,
+ * confirms it is a regular file, and reads at most maxBytes bytes.
+ * Returns null if the file does not exist (ENOENT); throws E_DTU_CONTAINMENT on
+ * symlinks, non-regular files (FIFO/device/directory), or oversized payloads.
+ */
+export function readBoundedRegularFileNoFollow(filePath: string, maxBytes = 4 * 1024 * 1024): string | null {
+  let fd: number;
+  const flags =
+    constants.O_RDONLY |
+    (typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0) |
+    (typeof constants.O_NONBLOCK === "number" ? constants.O_NONBLOCK : 0);
+  try {
+    fd = openSync(filePath, flags);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "ENOENT") return null;
+    if (code === "ELOOP" || code === "EISDIR") {
+      throw new DtuError("E_DTU_CONTAINMENT", "symlink or directory refused when reading report: " + filePath);
+    }
+    throw new DtuError("E_DTU_CONTAINMENT", "cannot safely open report " + filePath + ": " + String(code ?? err));
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      throw new DtuError("E_DTU_CONTAINMENT", "non-regular report file refused (FIFO/device/socket): " + filePath);
+    }
+    if (st.size > maxBytes) {
+      throw new DtuError("E_DTU_CONTAINMENT", "report exceeds max size (" + maxBytes + " bytes): " + filePath);
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const chunkSize = 65536;
+    while (true) {
+      const buf = Buffer.allocUnsafe(chunkSize);
+      const n = readSync(fd, buf, 0, chunkSize, null);
+      if (n <= 0) break;
+      total += n;
+      if (total > maxBytes) {
+        throw new DtuError("E_DTU_CONTAINMENT", "report stream exceeded max size (" + maxBytes + " bytes): " + filePath);
+      }
+      chunks.push(buf.subarray(0, n));
+    }
+    return Buffer.concat(chunks, total).toString("utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
 const STEP_BUFFER = 64 * 1024 * 1024;
 const INSTRUCTION_FILES = new Set(["CLAUDE.md", "CLAUDE.local.md", "AGENTS.md"]);
 const FORBIDDEN_CACHE_DIRS = new Set([
@@ -166,8 +244,7 @@ export function ensureDtuImage(
   }
 
   const spec = DTU_IMAGES[language];
-  const emptyCtx = join(root, ".dtu-empty-ctx-" + randomBytes(4).toString("hex"));
-  mkdirSync(emptyCtx, { recursive: true });
+  const emptyCtx = mkdtempSync(join(tmpdir(), "dtu-empty-ctx-"));
   try {
     const built = spawnSync(
       docker,
@@ -325,9 +402,13 @@ export function scanContainment(
         env: gitEnv,
         encoding: "utf8",
       });
-      if (headRev.status === 0) {
+      if (headRev.status !== 0) {
+        violations.push("git rev-parse HEAD failed: " + (headRev.stderr || "").trim());
+      } else {
         const headSha = headRev.stdout.trim();
-        if (headSha) {
+        if (!headSha) {
+          violations.push("git rev-parse HEAD returned empty output");
+        } else {
           const ancHead = spawnSync("git", ["merge-base", "--is-ancestor", headSha, opts.baseCommit], {
             cwd: root,
             env: gitEnv,
@@ -342,7 +423,9 @@ export function scanContainment(
         env: gitEnv,
         encoding: "utf8",
       });
-      if (refs.status === 0) {
+      if (refs.status !== 0) {
+        violations.push("git for-each-ref failed: " + (refs.stderr || "").trim());
+      } else {
         for (const line of refs.stdout.trim().split("\n").filter(Boolean)) {
           const [sha, ref] = line.split(" ");
           if (!sha || !ref) continue;
@@ -426,6 +509,8 @@ export interface DtuContainerRunOptions {
   docker?: string;
   /** Container workdir path. Defaults to /work. */
   containerWorkDir?: string;
+  /** Optional stdin payload streamed once via docker run -i (e.g. per-run cryptographic nonce). */
+  input?: string;
 }
 
 export type DtuContainerDriver = (opts: DtuContainerRunOptions) => StepResult;
@@ -467,6 +552,7 @@ export function runDtuOfflineContainer(opts: DtuContainerRunOptions): StepResult
   );
   const dockerArgs = [
     "run",
+    ...(opts.input !== undefined ? ["-i"] : []),
     "--rm",
     "--name",
     name,
@@ -492,6 +578,7 @@ export function runDtuOfflineContainer(opts: DtuContainerRunOptions): StepResult
     timeout: opts.timeoutMs,
     encoding: "utf8",
     maxBuffer: STEP_BUFFER,
+    ...(opts.input !== undefined ? { input: opts.input } : {}),
   });
   const timedOut = (r.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT";
   if (timedOut) spawnSync(docker, ["rm", "-f", name], { stdio: "ignore" });

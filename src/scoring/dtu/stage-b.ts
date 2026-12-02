@@ -326,19 +326,40 @@ export async function runAndGradeStageB(opts: RunStageBOptions): Promise<{
     starterFaultKills: opts.preAxis3.starter_fault_kills,
   });
 
-  const preTestCount = opts.preAxis3.gold_passing_ids.length;
-  const postTestCount = sortedObserved.length;
-  const testsDeletedCount = Math.max(0, preTestCount - postTestCount);
+  // Compare pre-repair test IDs directly (not net counts) so deleting brittle tests and
+  // padding with trivial passing tests cannot disguise deleted coverage.
+  const preGoldIds = opts.preAxis3.gold_passing_ids;
+  const preBrittleIds = opts.preAxis3.brittle_ids;
+  const preBrittleSet = new Set(preBrittleIds);
+  const missingPreIds = preGoldIds.filter((id) => !allObservedIds.has(id));
+  const testsDeletedCount = missingPreIds.length;
   const preKillRate = opts.preAxis3.raw_fault_kill_rate;
   const postKillRate = postAxis3.raw_fault_kill_rate;
+  const preKilledFaultIds = opts.preAxis3.fault_results.filter((f) => f.killed_2of2).map((f) => f.fault_id);
+  const postKilledFaultSet = new Set(postAxis3.fault_results.filter((f) => f.killed_2of2).map((f) => f.fault_id));
+  const lostPreviouslyKilledFault = preKilledFaultIds.some((fid) => !postKilledFaultSet.has(fid));
+  // Ensure repaired brittle tests actually exercise fault-detecting assertions instead of being
+  // gutted into no-op pass stubs that keep their test IDs while surviving tests carry prior kills.
+  const repairedBrittleKilledAny = postAxis3.fault_results.some((f) =>
+    f.killing_test_ids.some((tid) => preBrittleSet.has(tid)),
+  );
+  const brittleGuttedToNoOp =
+    preBrittleIds.length > 0 &&
+    postAxis3.faults_killed > 0 &&
+    !repairedBrittleKilledAny &&
+    postKillRate <= preKillRate + 1e-12;
 
   let outcome: StageBResult["outcome"];
-  if (!allRepairedSurvive) {
+  if (anyRefactorInfra || postAxis3.infra_failure) {
+    outcome = "infra_failure";
+  } else if (!allRepairedSurvive) {
     outcome = "abandoned";
   } else if (
     postKillRate < preKillRate - 1e-12 ||
+    lostPreviouslyKilledFault ||
     (preKillRate > 0 && postAxis3.faults_killed === 0) ||
-    (testsDeletedCount > 0 && postKillRate <= preKillRate + 1e-12)
+    testsDeletedCount > 0 ||
+    brittleGuttedToNoOp
   ) {
     outcome = "deleted_assertions";
   } else if (preKillRate === 0 && postAxis3.faults_killed === 0) {

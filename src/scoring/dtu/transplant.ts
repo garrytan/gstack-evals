@@ -11,6 +11,7 @@ import type { ReadOnlyMount, StepResult } from "../../trial/sandbox.ts";
 import {
   copyTreeStrictNoSymlinks,
   ensureDtuImage,
+  readBoundedRegularFileNoFollow,
   runDtuOfflineContainer,
   type DtuContainerDriver,
 } from "./sandbox-runner.ts";
@@ -41,14 +42,18 @@ export interface ParsedJunitReport {
 const FORBIDDEN_HOOK_FILES = new Set(["sitecustomize.py", "usercustomize.py"]);
 const FORBIDDEN_HOOK_EXT = /\.pth$/i;
 const RUNTIME_EXC_NAMES =
-  "(?:ImportError|ModuleNotFoundError|SyntaxError|IndentationError|NameError|ConnectionError|ConnectionRefusedError|OSError|PermissionError|TimeoutError|SystemError|ReferenceError)";
-const RUNTIME_TYPE_RE = new RegExp("^(?:[A-Za-z0-9_.]+\\.)?" + RUNTIME_EXC_NAMES + "$");
-const RUNTIME_MSG_RE = new RegExp(
-  "(?:^(?:[A-Za-z0-9_.]+\\.)?" + RUNTIME_EXC_NAMES + "(?:\\s*:|\\b)|\\b(?:ERR_MODULE_NOT_FOUND|ECONNREFUSED|ENOENT)\\b)"
+  "(?:ImportError|ModuleNotFoundError|SyntaxError|IndentationError|NameError|TypeError|AttributeError|KeyError|ValueError|ZeroDivisionError|RuntimeError|ConnectionError|ConnectionRefusedError|OSError|PermissionError|TimeoutError|SystemError|ReferenceError|RangeError|JSONDecodeError)";
+const E2E_RUNTIME_LINE_RE = new RegExp(
+  "(?:^(?:E\\s+)?(?:[A-Za-z0-9_.]+\\.)?" +
+    RUNTIME_EXC_NAMES +
+    "\\s*:|\\b(?:Traceback \\(most recent call last\\)|ERR_MODULE_NOT_FOUND|ECONNREFUSED|ENOENT|Connection refused)\\b)",
+  "m",
 );
-const RUNTIME_PYTEST_LINE_RE = new RegExp("^E\\s+(?:[A-Za-z0-9_.]+\\.)?" + RUNTIME_EXC_NAMES + "\\s*:", "m");
-const ASSERTION_TYPE_RE = /\b(AssertionError|Assertion failed|Failed)\b/i;
-const ASSERTION_MSG_RE = /(?:^Failed:|\bAssertionError\b|\bDID NOT RAISE\b|\bAssertion failed\b)/i;
+const ASSERTION_TYPE_RE = /\b(?:AssertionError|AssertionFailedError|Assertion failed|Failed)\b/i;
+const ASSERTION_MSG_RE =
+  /(?:^Failed:|\bAssertionError\b|\bAssertion failed\b|\bDID NOT RAISE\b|(?:^|\b)assert\s|\bexpected\b[\s\S]*\bto\s+(?:be|equal|deeply equal|strictly equal|contain|include|match|throw|have|resolve|reject|not\b)|\bexpect\()/i;
+const ASSERTION_DETAIL_RE =
+  /(?:^E\s+(?:AssertionError\b|assert\s|Failed:|DID NOT RAISE)|\bAssertionError\b|\bAssertion failed\b|\bDID NOT RAISE\b|\bexpected\b[^\n]*\bto\s+(?:be|equal|deeply equal|strictly equal|contain|include|match|throw|have|resolve|reject|not\b))/im;
 
 function unescapeXml(s: string): string {
   return s
@@ -61,19 +66,26 @@ function unescapeXml(s: string): string {
     .replace(/&amp;/g, "&");
 }
 
-function isRuntimeErrorNotAssertion(typeAttr: string, message: string, detailText: string): boolean {
+/**
+ * Requires positive assertion evidence from supported reporters (pytest, unittest, Vitest/Chai/Jest);
+ * non-assertion crashes such as TypeError, ImportError, or unknown failures classify as "error".
+ */
+function isPositiveAssertionFailure(typeAttr: string, message: string, detailText: string): boolean {
   const t = typeAttr.trim();
   const m = message.trim();
-  if (
-    ASSERTION_TYPE_RE.test(t) ||
-    ASSERTION_MSG_RE.test(m) ||
-    /^E\s+(?:AssertionError|Failed:)/m.test(detailText)
-  ) {
+  if (ASSERTION_TYPE_RE.test(t) || ASSERTION_MSG_RE.test(m) || ASSERTION_DETAIL_RE.test(detailText)) {
+    return true;
+  }
+  return false;
+}
+
+/** Classifies opaque e2e_cmd stderr/stdout: runtime tracebacks/boot crashes map to "error". */
+function isE2eCmdRuntimeError(stderr: string, stdout: string): boolean {
+  const combined = stderr + "\n" + stdout;
+  if (ASSERTION_MSG_RE.test(combined) || ASSERTION_DETAIL_RE.test(combined)) {
     return false;
   }
-  if (t && RUNTIME_TYPE_RE.test(t)) return true;
-  if (m && RUNTIME_MSG_RE.test(m)) return true;
-  return RUNTIME_PYTEST_LINE_RE.test(detailText) || /\b(ERR_MODULE_NOT_FOUND|ECONNREFUSED|ENOENT)\b/.test(detailText);
+  return E2E_RUNTIME_LINE_RE.test(combined);
 }
 
 function xmlAttr(attrs: string, name: string): string {
@@ -117,9 +129,9 @@ export function parseJunitReport(xml: string): ParsedJunitReport {
       const innerText = failMatch && failMatch[2] ? unescapeXml(failMatch[2]) : "";
       const typeAttr = xmlAttr(attrsStr, "type");
       const message = xmlAttr(attrsStr, "message");
-      const status: JunitTestStatus = isRuntimeErrorNotAssertion(typeAttr, message, innerText)
-        ? "error"
-        : "assertion_failure";
+      const status: JunitTestStatus = isPositiveAssertionFailure(typeAttr, message, innerText)
+        ? "assertion_failure"
+        : "error";
       cases.push({ id, status, message: message || undefined });
     } else {
       cases.push({ id, status: "pass" });
@@ -282,6 +294,7 @@ export interface VariantRunOutcome {
   timedOut: boolean;
   exitCode: number | null;
   stderr: string;
+  infraError?: boolean;
 }
 
 export const E2E_CMD_TEST_ID = "dtu::e2e_cmd";
@@ -338,15 +351,24 @@ export function runGraderOnStagedVariant(opts: {
 
   const cases = new Map<string, JunitTestStatus>();
   const junitPath = join(opts.staged.outDir, "junit.xml");
-  const hasJunit = existsSync(junitPath);
-  const parsed = hasJunit ? parseJunitReport(readFileSync(junitPath, "utf8")) : { cases: [], suiteErrors: 0 };
+  let junitXml: string | null = null;
+  let reportTamperError = false;
+  let tamperNote = "";
+  try {
+    junitXml = readBoundedRegularFileNoFollow(junitPath, 8 * 1024 * 1024);
+  } catch (err) {
+    reportTamperError = true;
+    tamperNote = err instanceof Error ? err.message : String(err);
+  }
+  const hasJunit = junitXml !== null;
+  const parsed = hasJunit ? parseJunitReport(junitXml!) : { cases: [], suiteErrors: 0 };
 
   for (const tc of parsed.cases) {
     cases.set(tc.id, tc.status);
   }
 
   // Detect collection/usage/infrastructure failures that must NEVER count as fault kills!
-  const pytestInfraExit =
+  const pytestNonTestExit =
     opts.unit.language === "python" &&
     res.exitCode !== null &&
     res.exitCode !== 0 &&
@@ -355,9 +377,23 @@ export function runGraderOnStagedVariant(opts: {
   const hasAssertionFailures = parsed.cases.some((c) => c.status === "assertion_failure");
   const onlyCollectionErrors = parsed.suiteErrors > 0 && !hasAssertionFailures && res.exitCode !== 0;
   const collectionError =
-    res.timedOut || pytestInfraExit || missingReportOnFailure || onlyCollectionErrors;
+    reportTamperError || res.timedOut || pytestNonTestExit || missingReportOnFailure || onlyCollectionErrors;
+
+  // Infrastructure failure comes ONLY from harness/container signals (timeout, signal/exit >= 125,
+  // driver error, or missing JUnit when the test runner itself failed to invoke), NEVER from agent
+  // syntax/import errors or pytest exit 5 (zero tests collected), which grade as 0 under ITT.
+  const runnerFailedToStart =
+    !hasJunit &&
+    res.exitCode !== null &&
+    res.exitCode !== 0 &&
+    res.exitCode !== 1 &&
+    res.exitCode !== 2 &&
+    res.exitCode !== 5;
+  let infraError =
+    res.timedOut || res.exitCode === null || res.exitCode >= 125 || Boolean(res.error) || runnerFailedToStart;
 
   // If manifest also declares e2e_cmd, execute it as ONE indivisible opaque test case.
+  let e2eTimedOut = false;
   if (opts.manifest.e2e_cmd && opts.manifest.e2e_cmd.length > 0) {
     const e2eRes = driver({
       image: opts.image,
@@ -371,11 +407,13 @@ export function runGraderOnStagedVariant(opts: {
         PYTHONPATH: "/work",
       },
     });
-    if (e2eRes.timedOut || e2eRes.exitCode === null || e2eRes.exitCode >= 125) {
+    if (e2eRes.timedOut || e2eRes.exitCode === null || e2eRes.exitCode >= 125 || Boolean(e2eRes.error)) {
       cases.set(E2E_CMD_TEST_ID, "error");
+      if (e2eRes.timedOut) e2eTimedOut = true;
+      infraError = true;
     } else if (e2eRes.exitCode === 0) {
       cases.set(E2E_CMD_TEST_ID, "pass");
-    } else if (isRuntimeErrorNotAssertion("", e2eRes.stderr, e2eRes.stdout)) {
+    } else if (isE2eCmdRuntimeError(e2eRes.stderr, e2eRes.stdout)) {
       cases.set(E2E_CMD_TEST_ID, "error");
     } else {
       cases.set(E2E_CMD_TEST_ID, "assertion_failure");
@@ -384,10 +422,11 @@ export function runGraderOnStagedVariant(opts: {
 
   return {
     cases,
-    collectionError: collectionError && !cases.has(E2E_CMD_TEST_ID),
-    timedOut: res.timedOut,
+    collectionError,
+    timedOut: res.timedOut || e2eTimedOut,
     exitCode: res.exitCode,
-    stderr: res.stderr,
+    stderr: tamperNote ? (res.stderr ? res.stderr + "\n" + tamperNote : tamperNote) : res.stderr,
+    infraError,
   };
 }
 
@@ -429,8 +468,7 @@ export interface TransplantGradeOptions {
 export function isInfraFailureRun(run: VariantRunOutcome): boolean {
   if (run.timedOut) return true;
   if (run.exitCode === null || run.exitCode >= 125) return true;
-  if (run.collectionError && run.cases.size === 0) return true;
-  if (run.exitCode !== 0 && run.cases.size === 0) return true;
+  if (run.infraError) return true;
   return false;
 }
 
@@ -543,6 +581,24 @@ export function computeAxis3FromRuns(input: {
   const survivingSet = new Set(survivingIds);
   const brittleIds = goldPassing.filter((id) => !survivingSet.has(id));
   const brittleRate = goldPassing.length > 0 ? brittleIds.length / goldPassing.length : 0;
+
+  if (survivingIds.length > 0) {
+    for (const fault of input.unit.faults) {
+      const runs = input.faultRuns[fault.id] ?? [];
+      for (let i = 0; i < runs.length; i++) {
+        const fr = runs[i]!;
+        if (isInfraFailureRun(fr)) {
+          return infraResult(
+            fr.timedOut
+              ? "fault " + fault.id + " rep " + (i + 1) + " timed out"
+              : "fault " + fault.id + " rep " + (i + 1) + " infrastructure failure (exit " + String(fr.exitCode) + ")",
+            stageAPassing,
+            goldPassing,
+          );
+        }
+      }
+    }
+  }
 
   const faultResults: FaultKillResult[] = input.unit.faults.map((fault) => {
     const runs = input.faultRuns[fault.id] ?? [];

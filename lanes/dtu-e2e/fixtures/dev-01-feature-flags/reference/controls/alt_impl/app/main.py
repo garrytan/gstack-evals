@@ -128,6 +128,11 @@ def post_rollouts(body: dict = Body(...), x_tenant_id: str = Header(alias="X-Ten
     assert resp is not None
     if resp.status_code >= 400:
         return JSONResponse(status_code=resp.status_code, content=resp.json() if resp.content else {})
+    if resp.status_code == 200:
+        with _lock:
+            existing = _rollouts.get(rid)
+            if existing is not None and existing.get("status") != "rolled_back":
+                return existing
     try:
         wh = httpx.post(
             f"{_webhook_url()}/v1/deliveries",

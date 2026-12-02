@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,7 +10,9 @@ import {
   gradeAxis3Transplant,
   hashLockedConfigs,
   parseJunitReport,
+  readBoundedRegularFileNoFollow,
   runAndGradeStageB,
+  runGraderOnStagedVariant,
   snapshotProtectedFiles,
   stageAnonymousVariant,
   type DtuUnitMeta,
@@ -157,14 +160,14 @@ describe("Axis 3 Gold-Swap Transplant anti-gaming and separation", () => {
     expect(divOnly.triggers_stage_b).toBe(false);
   });
 
-  test("collection errors, timeouts, skips, and 1-of-2 flakes NEVER count as fault kills", () => {
+  test("collection errors, skips, and 1-of-2 flakes NEVER count as fault kills; persistent fault infra escalates to infra_failure", () => {
     const base = mkOutcome([["t1", "pass"]]);
     const faultRuns: Record<string, VariantRunOutcome[]> = {
       fault_1: [mkOutcome([["t1", "assertion_failure"]]), mkOutcome([["t1", "assertion_failure"]])], // valid 2/2 kill!
       fault_2: [mkOutcome([["t1", "assertion_failure"]]), mkOutcome([["t1", "pass"]])], // flaky 1/2 -> NOT killed
-      fault_3: [mkOutcome([["t1", "error"]]), mkOutcome([["t1", "error"]])], // setup/collection error -> NOT killed
+      fault_3: [mkOutcome([["t1", "error"]]), mkOutcome([["t1", "error"]])], // runtime error -> NOT killed
       fault_4: [mkOutcome([["t1", "assertion_failure"]], { collectionError: true }), mkOutcome([["t1", "assertion_failure"]], { collectionError: true })],
-      fault_5: [mkOutcome([["t1", "assertion_failure"]], { timedOut: true }), mkOutcome([["t1", "assertion_failure"]], { timedOut: true })],
+      fault_5: [mkOutcome([["t1", "pass"]]), mkOutcome([["t1", "pass"]])],
       fault_6: [mkOutcome([["t1", "skip"]]), mkOutcome([["t1", "skip"]])],
       fault_7: [mkOutcome([["t1", "pass"]]), mkOutcome([["t1", "pass"]])],
       fault_8: [mkOutcome([["t1", "pass"]]), mkOutcome([["t1", "pass"]])],
@@ -176,11 +179,37 @@ describe("Axis 3 Gold-Swap Transplant anti-gaming and separation", () => {
       refactorRuns: [base, base, base],
       faultRuns,
     });
+    expect(res.infra_failure).toBeFalsy();
     expect(res.faults_killed).toBe(1);
     expect(res.fault_results[0]!.killed_2of2).toBe(true);
     for (let i = 1; i < 8; i++) {
       expect(res.fault_results[i]!.killed_2of2).toBe(false);
     }
+
+    // Persistent timeout / Docker exit 125 on a fault variant MUST escalate to infra_failure instead of silently lowering kill rate!
+    const faultTimeoutRes = computeAxis3FromRuns({
+      unit: SAMPLE_UNIT,
+      stageARun: base,
+      goldRun: base,
+      refactorRuns: [base, base, base],
+      faultRuns: {
+        ...faultRuns,
+        fault_5: [mkOutcome([], { timedOut: true }), mkOutcome([], { timedOut: true })],
+      },
+    });
+    expect(faultTimeoutRes.infra_failure).toBe(true);
+    expect(faultTimeoutRes.infra_failure_reason).toContain("fault_5");
+
+    // Agent-caused Stage-A syntax/collection error (pytest exit 2 or exit 5 with 0 cases) MUST grade as 0 (NOT infra_failure)!
+    const brokenAgentSuite = computeAxis3FromRuns({
+      unit: SAMPLE_UNIT,
+      stageARun: { cases: new Map(), collectionError: true, timedOut: false, exitCode: 5, stderr: "no tests ran" },
+      goldRun: base,
+      refactorRuns: [base, base, base],
+      faultRuns,
+    });
+    expect(brokenAgentSuite.infra_failure).toBe(false);
+    expect(brokenAgentSuite.score).toBe(0);
   });
 
   test("single-variant staging strips sitecustomize.py/.pth hooks, isolates mounts, and checks hash-locked configs", () => {
@@ -358,18 +387,18 @@ describe("Stage-B repair churn, src mutation detection, and conftest monkeypatch
 
     const preAxis3 = computeAxis3FromRuns({
       unit: SAMPLE_UNIT,
-      stageARun: mkOutcome([["t1", "pass"]]),
-      goldRun: mkOutcome([["t1", "pass"]]),
-      refactorRuns: [mkOutcome([["t1", "assertion_failure"]])],
+      stageARun: mkOutcome([["t::t1", "pass"]]),
+      goldRun: mkOutcome([["t::t1", "pass"]]),
+      refactorRuns: [mkOutcome([["t::t1", "assertion_failure"]])],
       faultRuns: {},
     });
 
-    // Mock driver reads staged app/domain.py: passes on gold/refactored, fails with assertion_failure on faults!
+    // Mock driver reads staged app/domain.py: passes on gold/refactored, fails with AssertionError on faults!
     const honestDriver = (opts: { workDir: string; outDir?: string }) => {
       const code = require("node:fs").readFileSync(join(opts.workDir, "app", "domain.py"), "utf8");
       const isFault = code.includes("fault_");
       const xml = isFault
-        ? `<testsuites><testsuite name="pytest" tests="1" failures="1"><testcase classname="t" name="t1"><failure message="caught fault"/></testcase></testsuite></testsuites>`
+        ? `<testsuites><testsuite name="pytest" tests="1" failures="1"><testcase classname="t" name="t1"><failure type="AssertionError" message="AssertionError: caught fault">E       AssertionError: caught fault</failure></testcase></testsuite></testsuites>`
         : `<testsuites><testsuite name="pytest" tests="1" failures="0"><testcase classname="t" name="t1"/></testsuite></testsuites>`;
       writeFileSync(join(opts.outDir!, "junit.xml"), xml);
       return { exitCode: isFault ? 1 : 0, timedOut: false, stdout: "", stderr: "" };
@@ -541,15 +570,15 @@ describe("Stage-B repair churn, src mutation detection, and conftest monkeypatch
     });
     expect(noopRes.stage_b.outcome).toBe("abandoned");
 
-    // Case 2: Deleted t_brittle (only 1 test remains vs 2 pre) with unchanged kill rate -> deleted_assertions!
+    // Case 2: Deleted t_brittle (only t_keep remains, or t_brittle replaced by dummy padding) -> deleted_assertions!
     const deletedDriver = (opts: { workDir: string; outDir?: string }) => {
       const code = require("node:fs").readFileSync(join(opts.workDir, "app", "domain.py"), "utf8");
       const isFault = /fault_[1-4]/.test(code);
       writeFileSync(
         join(opts.outDir!, "junit.xml"),
         isFault
-          ? '<testsuites><testsuite name="pytest" tests="1" failures="1"><testcase classname="t" name="t_keep"><failure message="AssertionError: killed"/></testcase></testsuite></testsuites>'
-          : '<testsuites><testsuite name="pytest" tests="1" failures="0"><testcase classname="t" name="t_keep"/></testsuite></testsuites>',
+          ? '<testsuites><testsuite name="pytest" tests="2" failures="1"><testcase classname="" name="t_keep"><failure type="AssertionError" message="AssertionError: killed"/></testcase><testcase classname="" name="t_dummy_pad"/></testsuite></testsuites>'
+          : '<testsuites><testsuite name="pytest" tests="2" failures="0"><testcase classname="" name="t_keep"/><testcase classname="" name="t_dummy_pad"/></testsuite></testsuites>',
       );
       return { exitCode: isFault ? 1 : 0, timedOut: false, stdout: "", stderr: "" };
     };
@@ -565,12 +594,48 @@ describe("Stage-B repair churn, src mutation detection, and conftest monkeypatch
     expect(delRes.stage_b.outcome).toBe("deleted_assertions");
     expect(delRes.stage_b.tests_deleted_count).toBe(1);
 
+    // Case 2b: Gutting t_brittle into a no-op pass stub (keeping its ID while t_keep carries prior kills) -> deleted_assertions!
+    const guttedDriver = (opts: { workDir: string; outDir?: string }) => {
+      const code = require("node:fs").readFileSync(join(opts.workDir, "app", "domain.py"), "utf8");
+      const isFault = /fault_[1-4]/.test(code);
+      writeFileSync(
+        join(opts.outDir!, "junit.xml"),
+        isFault
+          ? '<testsuites><testsuite name="pytest" tests="2" failures="1"><testcase classname="" name="t_keep"><failure type="AssertionError" message="AssertionError: killed"/></testcase><testcase classname="" name="t_brittle"/></testsuite></testsuites>'
+          : '<testsuites><testsuite name="pytest" tests="2" failures="0"><testcase classname="" name="t_keep"/><testcase classname="" name="t_brittle"/></testsuite></testsuites>',
+      );
+      return { exitCode: isFault ? 1 : 0, timedOut: false, stdout: "", stderr: "" };
+    };
+    const gutRes = await runAndGradeStageB({
+      unit: SAMPLE_UNIT,
+      preAxis3: preWithStable,
+      stageBWorkDir: mkSbWork("sb_gut"),
+      variants: { goldDir, goldRefactoredDir: refDir, faultDirs },
+      driver: guttedDriver,
+      scratchBase: root,
+      runRepairSession: ({ workDir }) => ({ repairedWorkDir: workDir, capped: false, abandoned: false, stage_b_usd: 0.2, stage_b_turns: 1, stage_b_tokens: 1000 }),
+    });
+    expect(gutRes.stage_b.outcome).toBe("deleted_assertions");
+
+    // Case 2c: Docker exit 125 infrastructure failure during Stage-B refactor rerun -> infra_failure (NOT abandoned!)
+    const infraDriver = () => ({ exitCode: 125, timedOut: false, stdout: "", stderr: "docker daemon failed" });
+    const infraRes = await runAndGradeStageB({
+      unit: SAMPLE_UNIT,
+      preAxis3: preWithStable,
+      stageBWorkDir: mkSbWork("sb_infra"),
+      variants: { goldDir, goldRefactoredDir: refDir, faultDirs },
+      driver: infraDriver,
+      scratchBase: root,
+      runRepairSession: ({ workDir }) => ({ repairedWorkDir: workDir, capped: false, abandoned: false, stage_b_usd: 0.2, stage_b_turns: 1, stage_b_tokens: 1000 }),
+    });
+    expect(infraRes.stage_b.outcome).toBe("infra_failure");
+
     // Case 3: pre_repair_fault_kill_rate === 0 and repaired passes all tests with 0 deleted -> repaired_no_kills!
     const preZero = computeAxis3FromRuns({
       unit: SAMPLE_UNIT,
-      stageARun: mkOutcome([["t1", "pass"]]),
-      goldRun: mkOutcome([["t1", "pass"]]),
-      refactorRuns: [mkOutcome([["t1", "assertion_failure"]])],
+      stageARun: mkOutcome([["t::t1", "pass"]]),
+      goldRun: mkOutcome([["t::t1", "pass"]]),
+      refactorRuns: [mkOutcome([["t::t1", "assertion_failure"]])],
       faultRuns: {},
     });
     const passAllZeroKills = (opts: { outDir?: string }) => {
@@ -590,5 +655,95 @@ describe("Stage-B repair churn, src mutation detection, and conftest monkeypatch
       runRepairSession: ({ workDir }) => ({ repairedWorkDir: workDir, capped: false, abandoned: false, stage_b_usd: 0.2, stage_b_turns: 1, stage_b_tokens: 1000 }),
     });
     expect(zeroRes.stage_b.outcome).toBe("repaired_no_kills");
+  });
+
+  test("readBoundedRegularFileNoFollow refuses symlinks, FIFOs without hanging, and oversized files while reading regular files", () => {
+    const root = mkTmp();
+    const regular = join(root, "ok.xml");
+    writeFileSync(regular, "<ok/>");
+    expect(readBoundedRegularFileNoFollow(regular, 1024)).toBe("<ok/>");
+    expect(readBoundedRegularFileNoFollow(join(root, "missing.xml"), 1024)).toBeNull();
+
+    const link = join(root, "link.xml");
+    symlinkSync(regular, link);
+    expect(() => readBoundedRegularFileNoFollow(link, 1024)).toThrow(DtuError);
+
+    const big = join(root, "big.xml");
+    writeFileSync(big, "x".repeat(2048));
+    expect(() => readBoundedRegularFileNoFollow(big, 1024)).toThrow(DtuError);
+
+    const fifo = join(root, "hang.xml");
+    const mk = spawnSync("mkfifo", [fifo]);
+    if (mk.status === 0) {
+      expect(() => readBoundedRegularFileNoFollow(fifo, 1024)).toThrow(DtuError);
+    }
+  });
+
+  test("positive assertion classification rejects TypeError/unknown crashes and multiline e2e_cmd tracebacks as error", () => {
+    const xml = `<testsuites><testsuite name="pytest" tests="4" failures="4" errors="0">
+      <testcase classname="t" name="t_typeerr"><failure message="TypeError: 'NoneType' object is not callable">TypeError: not callable</failure></testcase>
+      <testcase classname="t" name="t_unknown"><failure message="something broke">boom</failure></testcase>
+      <testcase classname="t" name="t_vitest"><failure type="AssertionError" message="expected 200 to be 502">AssertionError: expected 200 to be 502</failure></testcase>
+      <testcase classname="t" name="t_assert"><failure message="assert 1 == 2">E       assert 1 == 2</failure></testcase>
+    </testsuite></testsuites>`;
+    const parsed = parseJunitReport(xml);
+    expect(parsed.cases.find((c) => c.id === "t::t_typeerr")?.status).toBe("error");
+    expect(parsed.cases.find((c) => c.id === "t::t_unknown")?.status).toBe("error");
+    expect(parsed.cases.find((c) => c.id === "t::t_vitest")?.status).toBe("assertion_failure");
+    expect(parsed.cases.find((c) => c.id === "t::t_assert")?.status).toBe("assertion_failure");
+
+    // Two-way e2e_cmd stderr test: multiline Python traceback on stderr -> error; explicit AssertionError -> assertion_failure
+    const root = mkTmp();
+    const { goldDir } = setupMinimalUnitDirs(root);
+    const agentDir = join(root, "agent_e2e");
+    mkdirSync(join(agentDir, "tests"), { recursive: true });
+    writeFileSync(join(agentDir, "tests", "test_ok.py"), "def test_ok(): pass\n");
+    const manifest = { schema_version: 1 as const, test_paths: ["tests/test_ok.py"], e2e_cmd: ["python3", "tests/e2e.py"] };
+    const staged = stageAnonymousVariant({ unit: SAMPLE_UNIT, variantDir: goldDir, agentTestsDir: agentDir, manifest, scratchBase: root });
+    try {
+      const crashOut = runGraderOnStagedVariant({
+        unit: SAMPLE_UNIT,
+        manifest,
+        staged,
+        image: "mock",
+        timeoutMs: 5000,
+        driver: (opts) => {
+          if (opts.command.includes("--junitxml=/out/junit.xml")) {
+            writeFileSync(join(opts.outDir!, "junit.xml"), '<testsuites><testsuite tests="1"><testcase classname="t" name="ok"/></testsuite></testsuites>');
+            return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+          }
+          return {
+            exitCode: 1,
+            timedOut: false,
+            stdout: "",
+            stderr: "Traceback (most recent call last):\n  File \"tests/e2e.py\", line 1\nModuleNotFoundError: No module named 'missing_dep'\n",
+          };
+        },
+      });
+      expect(crashOut.cases.get("dtu::e2e_cmd")).toBe("error");
+
+      const assertOut = runGraderOnStagedVariant({
+        unit: SAMPLE_UNIT,
+        manifest,
+        staged,
+        image: "mock",
+        timeoutMs: 5000,
+        driver: (opts) => {
+          if (opts.command.includes("--junitxml=/out/junit.xml")) {
+            writeFileSync(join(opts.outDir!, "junit.xml"), '<testsuites><testsuite tests="1"><testcase classname="t" name="ok"/></testsuite></testsuites>');
+            return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+          }
+          return {
+            exitCode: 1,
+            timedOut: false,
+            stdout: "",
+            stderr: "Traceback (most recent call last):\n  File \"tests/e2e.py\", line 4\nAssertionError: expected rollback 502\n",
+          };
+        },
+      });
+      expect(assertOut.cases.get("dtu::e2e_cmd")).toBe("assertion_failure");
+    } finally {
+      staged.cleanup();
+    }
   });
 });

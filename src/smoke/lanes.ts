@@ -302,13 +302,21 @@ async function dtuE2e(): Promise<SmokeTarget> {
       const markerErr = markerExposure([...arms], parts)(s);
       if (markerErr) return markerErr;
       if (s.arm === "gstack-dtu") {
-        const exp = collectDtuExposure({
-          arm: "gstack-dtu",
-          workDir: process.cwd(),
-          transcriptText: s.reply,
-          toolCalls: [{ name: "Skill", input: { skill: "digital-twin" } }],
-        });
-        if (!exp.skill_activated) return "dtu exposure detector did not record skill_activated";
+        const { mkdtempSync, rmSync } = require("node:fs") as typeof import("node:fs");
+        const { tmpdir } = require("node:os") as typeof import("node:os");
+        const { join } = require("node:path") as typeof import("node:path");
+        const emptyWork = mkdtempSync(join(tmpdir(), "dtu-smoke-exp-"));
+        try {
+          const exp = collectDtuExposure({
+            arm: "gstack-dtu",
+            workDir: emptyWork,
+            transcriptText: s.reply,
+            toolCalls: [{ name: "Skill", input: { skill: "digital-twin" } }],
+          });
+          if (!exp.skill_activated) return "dtu exposure detector did not record skill_activated";
+        } finally {
+          rmSync(emptyWork, { recursive: true, force: true });
+        }
       }
       return null;
     },

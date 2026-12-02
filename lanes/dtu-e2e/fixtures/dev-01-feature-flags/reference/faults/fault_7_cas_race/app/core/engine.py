@@ -69,6 +69,11 @@ class FeatureRolloutEngine:
         )
         if st >= 400:
             return st, body
+        if st == 200:
+            with self._mu:
+                existing = self._rollouts.get(rollout_id)
+                if existing is not None and existing.get("status") != "rolled_back":
+                    return 200, existing
 
         wh_st, _ = self._sink.send_event(
             {"rollout_id": rollout_id, "tenant_id": tenant_id, "flag_key": norm_key, "basis_points": basis_points, "event": "rollout.updated"},
