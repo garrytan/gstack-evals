@@ -9,11 +9,12 @@ Vendored from [harness-evals](https://github.com/garrytan/harness-evals) at `70c
 
 In gstack-evals the cluster is the task: the trials of one task are one cluster, and across-task claims use task-clustered intervals and sign-flip tests.
 
-gstack-evals adds three files of its own:
+gstack-evals adds four files of its own:
 
 - `task-means.ts` (fix 2): `pairTaskMeans` averages each arm's valid trials within a task and pairs the arms by task, so arms with different trial counts (5 cheap-rung trials against 3 Opus trials) compare with every task weighted equally. A task with too few valid trials in an arm is a missing cell, handled by the preregistered rule (`drop_task` or `refuse`, with a minimum and an optional cap on the share dropped). `pairTrials` keeps trial-level pairing and is the only place that needs equal trials. Feed either pairing to `clusteredPairedDelta`.
 - `sizing.ts`: tasks needed for a one-sided paired test, the SD a number of tasks covers, the minimum detectable difference, the per-task SD of a difference of task means, and plan v3.2's decision 9 table and Amendment A2's release-split table as code. Counts round up; the plan's printed tables round to the nearest task (wiki finding 2026-10-28-gsta-14-sizing-tables-round-to-nearest).
 - `sign-flip.ts`: `marginShiftedSignFlipP`, the one-sided non-inferiority test the Captain chose for Lane A's `--margin`. It flips the signs of each task cluster's difference plus the margin, exact up to 20 clusters, and returns null when nothing varies or there are fewer than 2 clusters. `tests/stats/sign-flip.test.ts` reproduces the size table in the non-inferiority finding.
+- `graphical-gate.ts`: the dtu-e2e decision gate. It runs the Bretz/Maurer graphical testing procedure with Lan-DeMets O'Brien-Fleming alpha spending, a continuous cost-efficiency bar, and a decision table whose outcomes never overlap.
 
 ## Fix: no p-value when nothing varies
 
