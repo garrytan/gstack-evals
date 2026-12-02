@@ -1,6 +1,6 @@
 {
   "openapi": "3.1.0",
-  "provenance": "official-openapi-v3",
+  "x-provenance": "official-openapi-v3",
   "info": {
     "title": "Flagstore Upstream Service",
     "version": "1.0.0"
@@ -120,6 +120,16 @@
     "/v1/rollouts/{rollout_id}/rollback": {
       "post": {
         "summary": "Compensating rollback for a committed rollout whose downstream delivery failed",
+        "parameters": [
+          {
+            "name": "rollout_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Rolled back"

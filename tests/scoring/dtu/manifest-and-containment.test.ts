@@ -220,6 +220,14 @@ describe("containment, instruction stripping, and eval-subject environment", () 
     const unbornRep = scanContainment(unborn, { baseCommit: baseSha });
     expect(unbornRep.clean).toBe(false);
     expect(unbornRep.violations.some((v) => v.includes("git rev-parse HEAD failed"))).toBe(true);
+
+    // Starter directory with forbidRootGit: true MUST reject any root .git history even when checkGit is false
+    const starterWithGit = mkTmp();
+    mkdirSync(join(starterWithGit, ".git"), { recursive: true });
+    writeFileSync(join(starterWithGit, "app.py"), "x = 1\n");
+    const starterGitRep = scanContainment(starterWithGit, { checkGit: false, forbidRootGit: true });
+    expect(starterGitRep.clean).toBe(false);
+    expect(starterGitRep.violations.some((v) => v.includes("forbidden .git"))).toBe(true);
   });
 
   test("buildDtuAgentEnv enforces GSTACK_EVAL_SUBJECT=1 and auto_escalate: off", () => {

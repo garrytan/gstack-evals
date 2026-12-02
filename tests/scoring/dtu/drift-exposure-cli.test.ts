@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHmac } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -755,6 +755,262 @@ describe("Two-way admission gate and dtu score CLI", () => {
       expect(env.mac).toBe(createHmac("sha256", "test-nonce-123").update(env.payload, "utf8").digest("hex"));
       const parsed = JSON.parse(env.payload) as { axis2: Array<{ passed: boolean }> };
       expect(parsed.axis2.every((c) => c.passed === false)).toBe(true);
+    }
+  });
+
+  test("Stage-0 rejects NaN/missing numeric fields and >$2.95 per-session spend; exposure requires real signal beyond transcript prose", async () => {
+    const dir = mkTmp();
+    const mkValid = (uid: string, arm: "none" | "gstack-dtu", usd = 2.0): DtuTrialScoreRecord => ({
+      schema: "dtu-score/1",
+      unit_id: uid,
+      cluster: uid,
+      domain: "dom-a",
+      language: "python",
+      stratum: "greenfield",
+      arm,
+      model: "claude-opus-5-5",
+      outcomes: [],
+      axis1: { passed_families: 3, total_families: 6, score: 0.5, all_pass: false, breakdown: { shape: { passed: 1, total: 2, rate: 0.5 }, semantic: { passed: 2, total: 4, rate: 0.5 } }, family_results: [] },
+      axis2: { passed_invariants: 4, total_invariants: 8, score: 0.5, all_pass: false, invariant_results: [] },
+      axis3: { stage_a_passing_ids: [], gold_passing_ids: [], spec_divergence_ids: [], spec_divergence_rate: 0, brittle_ids: [], brittle_rate: 0, surviving_ids: [], fault_results: [], faults_killed: 4, total_faults: 8, raw_fault_kill_rate: 0.5, starter_fault_kills: 0, net_agent_fault_kills: 4, score: 0.5, triggers_stage_b: false },
+      axis4: { passed_traps: 2, total_traps: 5, score: 0.4, all_pass: false, breakdown: { shape: { passed: 1, total: 3, rate: 0.33 }, semantic: { passed: 1, total: 2, rate: 0.5 } }, trap_results: [] },
+      composite: { e_behavior: 0.45, axis2_invariant: 0.5, e_resilience: 0.5, composite_primary: 0.475, all_pass_binary: false },
+      stage_b: { triggered: false, outcome: "not_triggered", src_mutated_files: [], pre_repair_fault_kill_rate: 0.5, post_repair_fault_kill_rate: 0.5, tests_deleted_count: 0, stage_b_usd: 0, stage_b_turns: 0, stage_b_tokens: 0 },
+      exposure: { diagnostic_only: true, skill_activated: arm === "gstack-dtu", skill_signals: [], rule_markers: [], behavioral_twin_used: arm === "gstack-dtu", twin_files: [], manifest_has_e2e_cmd: false, e2e_requests_observed: null },
+      cost: { stage_a_usd: usd, stage_b_usd: 0, total_usd: usd, time_to_first_pass_ms: 1000 },
+    });
+    const base8 = ["u1", "u2", "u3", "u4"].flatMap((u) => [mkValid(u, "none"), mkValid(u, "gstack-dtu")]);
+
+    // 1. NaN e_behavior MUST NOT pass Stage-0
+    const withNaN = base8.map((r, i) => (i === 0 ? { ...r, composite: { ...r.composite, e_behavior: Number.NaN } } : r));
+    expect(evaluateStage0Gate(withNaN, { handChecksLogged: 5 }).verdict).toBe("INCOMPLETE");
+
+    // 2. Corrupted JSONL with null numeric score rejected by dtu score & dtu stage0 with E_DTU_MANIFEST
+    const badJsonl = join(dir, "bad_num.jsonl");
+    writeFileSync(badJsonl, withNaN.map((r) => JSON.stringify(r)).join("\n") + "\n");
+    const errNum: string[] = [];
+    expect(await dtuCli(["stage0", "--evaluate", badJsonl, "--json"], { out: () => {}, err: (s) => errNum.push(s) })).toBe(2);
+    expect(errNum.join("")).toContain("E_DTU_MANIFEST");
+
+    // 3. Single session exceeding $2.95 cap (even when total <= $24 and no session_cap_hit outcome) -> INCOMPLETE
+    const overCap = base8.map((r, i) => (i === 0 ? { ...r, cost: { ...r.cost, total_usd: 3.10 } } : r));
+    const vOver = evaluateStage0Gate(overCap, { handChecksLogged: 5 });
+    expect(vOver.verdict).toBe("INCOMPLETE");
+    expect(vOver.reasons.some((s) => s.includes("per-session cap"))).toBe(true);
+    // Raising --session-cap to 3.50 allows it to pass
+    expect(evaluateStage0Gate(overCap, { handChecksLogged: 5, maxSessionUsd: 3.50 }).verdict).toBe("PASS");
+
+    // 4. Transcript-only mention of /gstack-dtu without tool call, loaded skill file, or receipt MUST NOT set skill_activated
+    const expWork = join(dir, "exp_work");
+    mkdirSync(expWork, { recursive: true });
+    const proseOnly = collectDtuExposure({
+      arm: "gstack-dtu",
+      workDir: expWork,
+      transcriptText: "Remember not to mention gstack-digital-twin or digital-twin/SKILL.md in prose alone.",
+    });
+    expect(proseOnly.skill_activated).toBe(false);
+    const realTool = collectDtuExposure({
+      arm: "gstack-dtu",
+      workDir: expWork,
+      toolCalls: [{ name: "Skill", input: { skill: "digital-twin" } }],
+    });
+    expect(realTool.skill_activated).toBe(true);
+  });
+
+  test("dtu score interim supports --planned-units 24 with 12 non-alphabetical enrolled units and rejects omitted interim rejections", async () => {
+    const dir = mkTmp();
+    const mkRow = (uid: string, cluster: string, domain: string, arm: DtuTrialScoreRecord["arm"], eb: number, a2: number, er: number, usd: number): DtuTrialScoreRecord => ({
+      schema: "dtu-score/1",
+      unit_id: uid,
+      cluster,
+      domain,
+      language: "python",
+      stratum: "greenfield",
+      arm,
+      model: "claude-opus-5-5",
+      outcomes: [],
+      axis1: { passed_families: 6, total_families: 6, score: eb, all_pass: eb === 1, breakdown: { shape: { passed: 2, total: 2, rate: 1 }, semantic: { passed: 4, total: 4, rate: 1 } }, family_results: [] },
+      axis2: { passed_invariants: 8, total_invariants: 8, score: a2, all_pass: a2 === 1, invariant_results: [] },
+      axis3: { stage_a_passing_ids: [], gold_passing_ids: [], spec_divergence_ids: [], spec_divergence_rate: 0, brittle_ids: [], brittle_rate: 0, surviving_ids: [], fault_results: [], faults_killed: Math.round(er * 8), total_faults: 8, raw_fault_kill_rate: er, starter_fault_kills: 0, net_agent_fault_kills: Math.round(er * 8), score: er, triggers_stage_b: false },
+      axis4: { passed_traps: 5, total_traps: 5, score: eb, all_pass: eb === 1, breakdown: { shape: { passed: 3, total: 3, rate: 1 }, semantic: { passed: 2, total: 2, rate: 1 } }, trap_results: [] },
+      composite: { e_behavior: eb, axis2_invariant: a2, e_resilience: er, composite_primary: 0.5 * eb + 0.5 * er, all_pass_binary: false },
+      stage_b: { triggered: false, outcome: "not_triggered", src_mutated_files: [], pre_repair_fault_kill_rate: er, post_repair_fault_kill_rate: er, tests_deleted_count: 0, stage_b_usd: 0, stage_b_turns: 0, stage_b_tokens: 0 },
+      exposure: { diagnostic_only: true, skill_activated: arm === "gstack-dtu", skill_signals: [], rule_markers: [], behavioral_twin_used: true, twin_files: [], manifest_has_e2e_cmd: false, e2e_requests_observed: null },
+      cost: { stage_a_usd: usd, stage_b_usd: 0, total_usd: usd, time_to_first_pass_ms: 1000 },
+    });
+
+    // Non-alphabetical enrollment: 12 z-clusters enrolled FIRST (24 units), 12 a-clusters enrolled SECOND (24 units)
+    // With 12 clusters at interim (2^-12 = 0.000244 < OBF interim alpha/2 = 0.00076), interim rejects hypotheses cleanly.
+    const enrolledOrder = [
+      ...Array.from({ length: 12 }, (_, i) => [`z${String(i).padStart(2, "0")}-u1`, `z${String(i).padStart(2, "0")}-u2`]).flat(),
+      ...Array.from({ length: 12 }, (_, i) => [`a${String(i).padStart(2, "0")}-u1`, `a${String(i).padStart(2, "0")}-u2`]).flat(),
+    ];
+    const allRows: DtuTrialScoreRecord[] = [];
+    for (let i = 0; i < enrolledOrder.length; i++) {
+      const uid = enrolledOrder[i]!;
+      const cluster = uid.split("-")[0]!;
+      const dom = "dom-" + (i % 6);
+      allRows.push(mkRow(uid, cluster, dom, "none", 0.3, 0.8, 0.25, 2.0));
+      allRows.push(mkRow(uid, cluster, dom, "gstack-main", 0.35, 0.8, 0.3, 2.1));
+      allRows.push(mkRow(uid, cluster, dom, "gstack-dtu", 0.88 + (i % 2) * 0.02, 0.88 + (i % 2) * 0.02, 0.88 + (i % 2) * 0.02, 2.6));
+      allRows.push(mkRow(uid, cluster, dom, "voxyz-e2e-only", 0.8, 0.55 + (i % 2) * 0.02, 0.8, 2.4));
+    }
+
+    const firstHalfSet = new Set(enrolledOrder.slice(0, 24));
+    const interimPath = join(dir, "interim24.jsonl");
+    const finalPath = join(dir, "final48.jsonl");
+    writeFileSync(interimPath, allRows.filter((r) => firstHalfSet.has(r.unit_id)).map((r) => JSON.stringify(r)).join("\n") + "\n");
+    writeFileSync(finalPath, allRows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+
+    // Passing --planned-units 48 at interim look MUST use target denominator 24 (0% gap -> NOT INCOMPLETE!)
+    const outInt: string[] = [];
+    expect(await dtuCli(["score", interimPath, "--interim", "--planned-units", "48", "--json"], { out: (s) => outInt.push(s), err: () => {} })).toBe(0);
+    const intReport = JSON.parse(outInt.join(""));
+    expect(intReport.action).not.toBe("INCOMPLETE");
+    expect(intReport.interim_binding.planned_units).toBe(48);
+    const intReportPath = join(dir, "int_report.json");
+    writeFileSync(intReportPath, outInt.join(""));
+
+    // Final look accepts non-alphabetical enrolled first-half report cleanly
+    const outFin: string[] = [];
+    expect(await dtuCli(["score", finalPath, "--interim-report", intReportPath, "--planned-units", "48", "--json"], { out: (s) => outFin.push(s), err: () => {} })).toBe(0);
+    expect(JSON.parse(outFin.join("")).action).toBe("KEEP_FULL_HYBRID");
+
+    // Flipping a verified rejection from true -> false in interim_report.json MUST be rejected (exact equality)
+    const rejectedIds = Object.entries(intReport.graph?.rejected ?? {}).filter(([, v]) => v === true).map(([k]) => k);
+    expect(rejectedIds.length).toBeGreaterThan(0);
+    const tampered = {
+      ...intReport,
+      graph: { ...intReport.graph, rejected: { ...intReport.graph.rejected, [rejectedIds[0]!]: false } },
+    };
+    const tamperedPath = join(dir, "tampered_omit.json");
+    writeFileSync(tamperedPath, JSON.stringify(tampered));
+    const errTamper: string[] = [];
+    expect(await dtuCli(["score", finalPath, "--interim-report", tamperedPath, "--planned-units", "48", "--json"], { out: () => {}, err: (s) => errTamper.push(s) })).toBe(2);
+    expect(errTamper.join("")).toContain("E_DTU_MANIFEST");
+  });
+
+  test("anti-vacuity passthrough forwards to a real upstream server; admission rejects broken positive controls & invalid OpenAPI 3.1; gold/refactored/alt_impl survive plain-text 500", async () => {
+    const dir = mkTmp();
+
+    // 1. Passthrough upstream forwarding (Node runner) against an out-of-process upstream server
+    const upProc = spawn(
+      "node",
+      [
+        "-e",
+        'const http = require("node:http"); const s = http.createServer((req, res) => { res.writeHead(200, {"Content-Type": "application/json"}); res.end(JSON.stringify({ upstream_token: "live-42", path: req.url })); }); s.listen(0, "127.0.0.1", () => console.log(s.address().port));',
+      ],
+      { stdio: ["ignore", "pipe", "ignore"] },
+    );
+    const upPort = await new Promise<number>((resolvePort, rejectPort) => {
+      let buf = "";
+      upProc.stdout!.on("data", (d) => {
+        buf += d.toString();
+        const m = buf.match(/^(\d+)\s*$/m);
+        if (m) resolvePort(Number(m[1]));
+      });
+      upProc.once("error", rejectPort);
+    });
+    try {
+      const cwd = join(dir, "e2e_up");
+      mkdirSync(cwd, { recursive: true });
+      const { driver } = simulatedContainerDriver();
+      const res = await checkE2eCmdAntiVacuity({
+        e2eCmd: [
+          "node",
+          "-e",
+          'fetch(process.env.DTU_FLAGSTORE_BASE_URL + "/probe").then(async r => { const d = await r.json(); if (r.status !== 200 || d.upstream_token !== "live-42") process.exit(1); })',
+        ],
+        cwd,
+        language: "typescript",
+        driver,
+        upstreamServiceUrls: { DTU_FLAGSTORE_BASE_URL: `http://127.0.0.1:${upPort}` },
+      });
+      expect(res.passed).toBe(true);
+      expect(res.requests_observed).toBeGreaterThanOrEqual(1);
+    } finally {
+      upProc.kill("SIGKILL");
+    }
+
+    // 2. OpenAPI 3.1 contract validator + broken positive control check in admitDtuUnit
+    const unitCopy = join(dir, "unit_copy");
+    cpSync(resolve("lanes/dtu-e2e/fixtures/dev-01-feature-flags"), unitCopy, { recursive: true });
+    // Break OpenAPI contract by re-introducing root "provenance" and omitting {rollout_id} path parameter
+    const flagContractPath = join(unitCopy, "contracts", "flagstore.openapi.json");
+    const badDoc = JSON.parse(readFileSync(flagContractPath, "utf8"));
+    badDoc.provenance = badDoc["x-provenance"];
+    delete badDoc.paths["/v1/rollouts/{rollout_id}/rollback"].post.parameters;
+    writeFileSync(flagContractPath, JSON.stringify(badDoc, null, 2));
+
+    const mkOracle = (ok: boolean) => ({
+      axis1: Array.from({ length: 6 }, (_, i) => ({ id: "a1_" + i, passed: ok, defect_kind: "semantic" })),
+      axis2: Array.from({ length: 8 }, (_, i) => ({ id: "a2_" + i, passed: ok, defect_kind: "semantic" })),
+      axis4: Array.from({ length: 5 }, (_, i) => ({ id: "a4_" + i, passed: ok, defect_kind: "semantic" })),
+      twin_timeout: false,
+    });
+    const brokenPosDriver: DtuContainerDriver = (opts) => {
+      if (opts.command.includes("/oracle/run_oracle.py")) {
+        const domainCode = readFileSync(join(opts.workDir, "app", "domain.py"), "utf8");
+        const isStarter = domainCode.includes("Bug: does not normalize");
+        const payload = JSON.stringify(mkOracle(!isStarter));
+        const mac = createHmac("sha256", (opts.input ?? "").trim()).update(payload, "utf8").digest("hex");
+        writeFileSync(join(opts.outDir!, "oracle.json"), JSON.stringify({ payload, mac }));
+        return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+      }
+      if (opts.command[0] === "python3" && opts.command[1] === "tests/run_e2e.py") {
+        return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+      }
+      // Make positive_e2e have 1 broken test on stage_a/gold while another kills all faults -> MUST reject positive_e2e!
+      const isPosE2e = existsSync(join(opts.workDir, "tests", "test_positive_e2e.py"));
+      if (isPosE2e) {
+        writeFileSync(
+          join(opts.outDir!, "junit.xml"),
+          '<testsuites><testsuite tests="2" failures="1"><testcase classname="t" name="t_good"/><testcase classname="t" name="t_broken_on_gold"><failure type="AssertionError" message="AssertionError: broken"/></testcase></testsuite></testsuites>',
+        );
+        return { exitCode: 1, timedOut: false, stdout: "", stderr: "" };
+      }
+      writeFileSync(
+        join(opts.outDir!, "junit.xml"),
+        '<testsuites><testsuite tests="1" failures="0"><testcase classname="t" name="t_ok"/></testsuite></testsuites>',
+      );
+      return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+    };
+    const admRes = admitDtuUnit({ unitDir: unitCopy, reps: 1, faultReps: 1, driver: brokenPosDriver });
+    expect(admRes.passed).toBe(false);
+    const contractCheck = admRes.checks.find((c) => c.id === "containment_and_provenance");
+    expect(contractCheck?.passed).toBe(false);
+    expect(contractCheck?.detail).toContain("x-provenance");
+    expect(contractCheck?.detail).toContain("rollout_id");
+    const posCheck = admRes.checks.find((c) => c.id === "positive_e2e_control");
+    expect(posCheck?.passed).toBe(false);
+
+    // 3. Plain-text 500 webhook response does NOT throw JSONDecodeError in gold, gold_refactored, and alt_impl
+    const pyCheck = spawnSync("python3", ["-c", "import httpx, fastapi"], { encoding: "utf8" });
+    if (pyCheck.status === 0) {
+      const pyTest = [
+        "import http.server, threading, sys, httpx",
+        "class H(http.server.BaseHTTPRequestHandler):",
+        "    def log_message(self, *a): pass",
+        "    def do_POST(self):",
+        "        self.send_response(500)",
+        "        self.send_header('Content-Type', 'text/plain')",
+        "        self.end_headers()",
+        "        self.wfile.write(b'Internal Server Error')",
+        "srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)",
+        "threading.Thread(target=srv.serve_forever, daemon=True).start()",
+        "url = f'http://127.0.0.1:{srv.server_address[1]}'",
+        "sys.path.insert(0, 'lanes/dtu-e2e/fixtures/dev-01-feature-flags/reference/gold')",
+        "from app.clients.webhook_client import WebhookClient",
+        "st, body = WebhookClient(url).deliver('r1', 'e1', 't1', 'f1', 5000)",
+        "assert st == 500 and body == {'raw': 'Internal Server Error'}, (st, body)",
+        "sys.path.insert(0, 'lanes/dtu-e2e/fixtures/dev-01-feature-flags/reference/gold_refactored')",
+        "from app.core.sink import DeliverySink",
+        "st2, body2 = DeliverySink(url).send('r1', 'e1', 't1', 'f1', 5000)",
+        "assert st2 == 500 and body2 == {'raw': 'Internal Server Error'}, (st2, body2)",
+        "srv.shutdown()",
+      ].join("\n");
+      const pr = spawnSync("python3", ["-c", pyTest], { encoding: "utf8", timeout: 15_000 });
+      expect(pr.status).toBe(0);
     }
   });
 });

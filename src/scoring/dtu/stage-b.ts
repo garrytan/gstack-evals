@@ -7,7 +7,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
-import { ensureDtuImage, type DtuContainerDriver } from "./sandbox-runner.ts";
+import { ensureDtuImage, readBoundedRegularFileNoFollow, type DtuContainerDriver } from "./sandbox-runner.ts";
 import {
   computeAxis3FromRuns,
   isInfraFailureRun,
@@ -175,8 +175,46 @@ export async function runAndGradeStageB(opts: RunStageBOptions): Promise<{
     };
   }
 
+  const NON_TRIVIAL_ASSERT_RE =
+    /(?:^|\s)(?:assert\s+(?!(?:True|1)\s*(?:#.*)?$)|pytest\.raises\s*\(|expect\s*\((?!\s*(?:true|1)\s*\)\.toBe\s*\(\s*(?:true|1)\s*\))|self\.assert(?:Equal|NotEqual|Raises|In|NotIn|True|False|Greater|Less)|assert\.(?:strictEqual|deepStrictEqual|equal|ok|throws|rejects))/;
+  const countTestAssertions = (rootDir: string, testRoots: readonly string[]): number => {
+    let total = 0;
+    const walkCount = (d: string) => {
+      for (const entry of readdirSync(d)) {
+        if (entry === "__pycache__" || entry === ".pytest_cache" || entry === ".git" || entry === "node_modules") continue;
+        const p = join(d, entry);
+        const st = lstatSync(p, { throwIfNoEntry: false });
+        if (!st || st.isSymbolicLink()) continue;
+        if (st.isDirectory()) {
+          walkCount(p);
+        } else if (/\.(py|ts|tsx|js|mjs|cjs)$/.test(entry)) {
+          try {
+            const text = readBoundedRegularFileNoFollow(p, 1024 * 1024);
+            if (text) {
+              for (const line of text.split(/\r?\n/)) {
+                const trimmed = line.trim();
+                if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("//")) continue;
+                if (NON_TRIVIAL_ASSERT_RE.test(trimmed)) total++;
+              }
+            }
+          } catch {
+            // ignore non-regular/oversized test file here (staged runner enforces)
+          }
+        }
+      }
+    };
+    for (const root of testRoots) {
+      const full = join(rootDir, root);
+      const st = lstatSync(full, { throwIfNoEntry: false });
+      if (!st || st.isSymbolicLink()) continue;
+      if (st.isDirectory()) walkCount(full);
+    }
+    return total;
+  };
+
   const protectedPaths = [...opts.unit.production_paths, ...opts.unit.config_lock_paths];
   const preSnapshot = snapshotProtectedFiles(opts.stageBWorkDir, protectedPaths);
+  const preAssertionCount = countTestAssertions(opts.stageBWorkDir, opts.unit.test_roots);
 
   const session = await opts.runRepairSession({
     prompt: STAGE_B_PROMPT,
@@ -244,10 +282,25 @@ export async function runAndGradeStageB(opts: RunStageBOptions): Promise<{
   // Regrade the COMPLETE repaired test suite directly against pristine gold_refactored (3x) and faults (2x)
   // without filtering out failing tests via a synthetic Stage-A baseline.
   const manifestPath = join(session.repairedWorkDir, "dtu-manifest.json");
-  if (!existsSync(manifestPath)) {
+  let manifestRaw: string | null;
+  try {
+    manifestRaw = readBoundedRegularFileNoFollow(manifestPath, 1024 * 1024);
+  } catch (err) {
+    throw new DtuError(
+      "E_DTU_MANIFEST",
+      "unsafe or unreadable Stage-B dtu-manifest.json: " + (err instanceof Error ? err.message : String(err)),
+    );
+  }
+  if (manifestRaw === null) {
     throw new DtuError("E_DTU_MANIFEST", "missing dtu-manifest.json in Stage-B repaired workspace: " + session.repairedWorkDir);
   }
-  const manifest = parseDtuManifest(JSON.parse(readFileSync(manifestPath, "utf8")), opts.unit.test_roots);
+  let manifestJson: unknown;
+  try {
+    manifestJson = JSON.parse(manifestRaw);
+  } catch (err) {
+    throw new DtuError("E_DTU_MANIFEST", "invalid JSON in Stage-B dtu-manifest.json: " + (err instanceof Error ? err.message : String(err)));
+  }
+  const manifest = parseDtuManifest(manifestJson, opts.unit.test_roots);
   const image = opts.image ?? (opts.driver ? "mock-dtu-image" : ensureDtuImage(opts.unit.language, { docker: opts.docker }).tag);
   const timeoutMs = opts.timeoutMs ?? 120_000;
 
@@ -338,14 +391,17 @@ export async function runAndGradeStageB(opts: RunStageBOptions): Promise<{
   const preKilledFaultIds = opts.preAxis3.fault_results.filter((f) => f.killed_2of2).map((f) => f.fault_id);
   const postKilledFaultSet = new Set(postAxis3.fault_results.filter((f) => f.killed_2of2).map((f) => f.fault_id));
   const lostPreviouslyKilledFault = preKilledFaultIds.some((fid) => !postKilledFaultSet.has(fid));
-  // Ensure repaired brittle tests actually exercise fault-detecting assertions instead of being
-  // gutted into no-op pass stubs that keep their test IDs while surviving tests carry prior kills.
+  // Detect brittle tests gutted into no-op pass stubs via assertion-statement reduction when
+  // repaired brittle tests kill no faults and aggregate kills do not rise, while allowing honest
+  // brittle repairs that preserve/replace assertions covering behavior outside the finite fault set.
+  const postAssertionCount = countTestAssertions(session.repairedWorkDir, opts.unit.test_roots);
   const repairedBrittleKilledAny = postAxis3.fault_results.some((f) =>
     f.killing_test_ids.some((tid) => preBrittleSet.has(tid)),
   );
   const brittleGuttedToNoOp =
     preBrittleIds.length > 0 &&
-    postAxis3.faults_killed > 0 &&
+    preAssertionCount > 0 &&
+    postAssertionCount < preAssertionCount &&
     !repairedBrittleKilledAny &&
     postKillRate <= preKillRate + 1e-12;
 

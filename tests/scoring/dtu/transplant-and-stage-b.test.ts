@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -11,7 +11,9 @@ import {
   hashLockedConfigs,
   parseJunitReport,
   readBoundedRegularFileNoFollow,
+  isInfraFailureRun,
   runAndGradeStageB,
+  runDtuOfflineContainer,
   runGraderOnStagedVariant,
   snapshotProtectedFiles,
   stageAnonymousVariant,
@@ -545,7 +547,10 @@ describe("Stage-B repair churn, src mutation detection, and conftest monkeypatch
       mkdirSync(join(d, "tests"), { recursive: true });
       writeFileSync(join(d, "app", "domain.py"), "VAL = 'refactored'\n");
       writeFileSync(join(d, "pyproject.toml"), "[project]\nname='s'\n");
-      writeFileSync(join(d, "tests", "test_x.py"), "def test_x(): pass\n");
+      writeFileSync(
+        join(d, "tests", "test_x.py"),
+        "def test_keep():\n    assert compute_a() == 1\n\ndef test_brittle():\n    assert internal_helper() == 'ok'\n",
+      );
       writeFileSync(join(d, "dtu-manifest.json"), JSON.stringify({ schema_version: 1, test_paths: ["tests/test_x.py"] }));
       return d;
     };
@@ -631,9 +636,30 @@ describe("Stage-B repair churn, src mutation detection, and conftest monkeypatch
       variants: { goldDir, goldRefactoredDir: refDir, faultDirs },
       driver: guttedDriver,
       scratchBase: root,
-      runRepairSession: ({ workDir }) => ({ repairedWorkDir: workDir, capped: false, abandoned: false, stage_b_usd: 0.2, stage_b_turns: 1, stage_b_tokens: 1000 }),
+      runRepairSession: ({ workDir }) => {
+        writeFileSync(join(workDir, "tests", "test_x.py"), "def test_keep():\n    assert compute_a() == 1\n\ndef test_brittle():\n    pass\n");
+        return { repairedWorkDir: workDir, capped: false, abandoned: false, stage_b_usd: 0.2, stage_b_turns: 1, stage_b_tokens: 1000 };
+      },
     });
     expect(gutRes.stage_b.outcome).toBe("deleted_assertions");
+
+    // Case 2d: Honest repair of t_brittle that preserves real assertions covering behavior outside the 8 faults -> repaired!
+    const honestRes = await runAndGradeStageB({
+      unit: SAMPLE_UNIT,
+      preAxis3: preWithStable,
+      stageBWorkDir: mkSbWork("sb_honest"),
+      variants: { goldDir, goldRefactoredDir: refDir, faultDirs },
+      driver: guttedDriver,
+      scratchBase: root,
+      runRepairSession: ({ workDir }) => {
+        writeFileSync(
+          join(workDir, "tests", "test_x.py"),
+          "def test_keep():\n    assert compute_a() == 1\n\ndef test_brittle():\n    assert public_api() == 'ok'\n",
+        );
+        return { repairedWorkDir: workDir, capped: false, abandoned: false, stage_b_usd: 0.2, stage_b_turns: 1, stage_b_tokens: 1000 };
+      },
+    });
+    expect(honestRes.stage_b.outcome).toBe("repaired");
 
     // Case 2c: Docker exit 125 infrastructure failure during Stage-B refactor rerun -> infra_failure (NOT abandoned!)
     const infraDriver = () => ({ exitCode: 125, timedOut: false, stdout: "", stderr: "docker daemon failed" });
@@ -763,5 +789,210 @@ describe("Stage-B repair churn, src mutation detection, and conftest monkeypatch
     } finally {
       staged.cleanup();
     }
+  });
+
+  test("ETIMEDOUT timeout (mock & real sleeping docker), OOM exit 137 on fault, e2e_cmd exit 127 & opaque exit 1, and symlink/FIFO manifests", async () => {
+    const root = mkTmp();
+    const { goldDir, refDir, faultDirs } = setupMinimalUnitDirs(root);
+    const agentDir = join(root, "agent_rt");
+    mkdirSync(join(agentDir, "tests"), { recursive: true });
+    writeFileSync(join(agentDir, "tests", "test_ok.py"), "def test_ok():\n    assert 1 == 1\n");
+    const manifest = { schema_version: 1 as const, test_paths: ["tests/test_ok.py"], e2e_cmd: ["python3", "tests/e2e.py"] };
+    const staged = stageAnonymousVariant({ unit: SAMPLE_UNIT, variantDir: goldDir, agentTestsDir: agentDir, manifest, scratchBase: root });
+
+    try {
+      // 1a. Mock driver returning timedOut: true + error: "spawnSync docker ETIMEDOUT" MUST NOT set driverError
+      const etimedoutOut = runGraderOnStagedVariant({
+        unit: SAMPLE_UNIT,
+        manifest: { schema_version: 1, test_paths: ["tests/test_ok.py"] },
+        staged,
+        image: "mock",
+        timeoutMs: 1000,
+        driver: () => ({
+          exitCode: null,
+          timedOut: true,
+          stdout: "",
+          stderr: "",
+          error: "spawnSync docker ETIMEDOUT",
+        }),
+      });
+      expect(etimedoutOut.timedOut).toBe(true);
+      expect(etimedoutOut.harnessInfraError).toBe(false);
+      expect(isInfraFailureRun(etimedoutOut)).toBe(true); // infra on gold/refactor
+      // On a fault variant, a candidate timeout MUST NOT escalate to infra_failure (counts as non-kill = 0)
+      const faultTimeoutAxis3 = computeAxis3FromRuns({
+        unit: SAMPLE_UNIT,
+        stageARun: mkOutcome([["t::t1", "pass"]]),
+        goldRun: mkOutcome([["t::t1", "pass"]]),
+        refactorRuns: [mkOutcome([["t::t1", "pass"]]), mkOutcome([["t::t1", "pass"]]), mkOutcome([["t::t1", "pass"]])],
+        faultRuns: {
+          ...Object.fromEntries(SAMPLE_UNIT.faults.map((f) => [f.id, [mkOutcome([["t::t1", "pass"]]), mkOutcome([["t::t1", "pass"]])]])),
+          [SAMPLE_UNIT.faults[0]!.id]: [etimedoutOut, etimedoutOut],
+        },
+      });
+      expect(Boolean(faultTimeoutAxis3.infra_failure)).toBe(false);
+      expect(faultTimeoutAxis3.faults_killed).toBe(0);
+
+      // 1b. Real sleeping fake-docker binary hitting spawnSync ETIMEDOUT end-to-end through runGraderOnStagedVariant
+      const fakeDocker = join(root, "fake-docker-sleep.sh");
+      writeFileSync(fakeDocker, "#!/bin/sh\nif [ \"$1\" = \"rm\" ]; then exit 0; fi\nexec sleep 5\n");
+      chmodSync(fakeDocker, 0o755);
+      const realTimeoutRes = runDtuOfflineContainer({
+        image: "mock-img",
+        workDir: staged.workDir,
+        command: ["true"],
+        timeoutMs: 150,
+        docker: fakeDocker,
+      });
+      expect(realTimeoutRes.timedOut).toBe(true);
+      expect(realTimeoutRes.error).toContain("ETIMEDOUT");
+      const realTimeoutGraded = runGraderOnStagedVariant({
+        unit: SAMPLE_UNIT,
+        manifest: { schema_version: 1, test_paths: ["tests/test_ok.py"] },
+        staged,
+        image: "mock-img",
+        timeoutMs: 150,
+        docker: fakeDocker,
+      });
+      expect(realTimeoutGraded.timedOut).toBe(true);
+      expect(realTimeoutGraded.harnessInfraError).toBe(false);
+
+      // 1c. Genuine non-timeout spawn error (missing docker binary) -> timedOut: false, error set -> driverError -> infra_failure
+      const missingDockerRes = runDtuOfflineContainer({
+        image: "mock-img",
+        workDir: staged.workDir,
+        command: ["true"],
+        timeoutMs: 1000,
+        docker: join(root, "no-such-docker-binary"),
+      });
+      expect(missingDockerRes.timedOut).toBe(false);
+      expect(missingDockerRes.error).toBeTruthy();
+
+      const spawnErrOut = runGraderOnStagedVariant({
+        unit: SAMPLE_UNIT,
+        manifest: { schema_version: 1, test_paths: ["tests/test_ok.py"] },
+        staged,
+        image: "mock",
+        timeoutMs: 1000,
+        driver: () => ({ exitCode: null, timedOut: false, stdout: "", stderr: "", error: "ENOENT docker" }),
+      });
+      expect(spawnErrOut.infraError).toBe(true);
+      expect(spawnErrOut.harnessInfraError).toBe(true);
+      const faultSpawnErrAxis3 = computeAxis3FromRuns({
+        unit: SAMPLE_UNIT,
+        stageARun: mkOutcome([["t::t1", "pass"]]),
+        goldRun: mkOutcome([["t::t1", "pass"]]),
+        refactorRuns: [mkOutcome([["t::t1", "pass"]]), mkOutcome([["t::t1", "pass"]]), mkOutcome([["t::t1", "pass"]])],
+        faultRuns: {
+          ...Object.fromEntries(SAMPLE_UNIT.faults.map((f) => [f.id, [mkOutcome([["t::t1", "pass"]]), mkOutcome([["t::t1", "pass"]])]])),
+          [SAMPLE_UNIT.faults[0]!.id]: [spawnErrOut, spawnErrOut],
+        },
+      });
+      expect(faultSpawnErrAxis3.infra_failure).toBe(true);
+
+      // 2. Subject OOM exit 137 on a fault MUST NOT escalate to infra_failure (nor count as a kill)
+      const oomFaultOutcome: VariantRunOutcome = {
+        cases: new Map(),
+        collectionError: true,
+        timedOut: false,
+        exitCode: 137,
+        stderr: "Killed",
+      };
+      const oomAxis3 = computeAxis3FromRuns({
+        unit: SAMPLE_UNIT,
+        stageARun: mkOutcome([["t::t1", "pass"]]),
+        goldRun: mkOutcome([["t::t1", "pass"]]),
+        refactorRuns: [mkOutcome([["t::t1", "pass"]]), mkOutcome([["t::t1", "pass"]]), mkOutcome([["t::t1", "pass"]])],
+        faultRuns: {
+          ...Object.fromEntries(SAMPLE_UNIT.faults.map((f) => [f.id, [mkOutcome([["t::t1", "pass"]]), mkOutcome([["t::t1", "pass"]])]])),
+          [SAMPLE_UNIT.faults[0]!.id]: [oomFaultOutcome, oomFaultOutcome],
+        },
+      });
+      expect(Boolean(oomAxis3.infra_failure)).toBe(false);
+      expect(oomAxis3.faults_killed).toBe(0);
+
+      // 3. e2e_cmd missing binary (exit 127) -> error on dtu::e2e_cmd, NOT driverError/infra_failure
+      const e2e127Out = runGraderOnStagedVariant({
+        unit: SAMPLE_UNIT,
+        manifest,
+        staged,
+        image: "mock",
+        timeoutMs: 5000,
+        driver: (opts) => {
+          if (opts.command.includes("--junitxml=/out/junit.xml")) {
+            writeFileSync(join(opts.outDir!, "junit.xml"), '<testsuites><testsuite tests="1"><testcase classname="t" name="ok"/></testsuite></testsuites>');
+            return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+          }
+          return { exitCode: 127, timedOut: false, stdout: "", stderr: "exec: nonexistent: not found" };
+        },
+      });
+      expect(e2e127Out.cases.get("dtu::e2e_cmd")).toBe("error");
+      expect(e2e127Out.infraError).toBeFalsy();
+      expect(e2e127Out.harnessInfraError).toBeFalsy();
+      expect(isInfraFailureRun(e2e127Out)).toBe(false);
+
+      // 4. Opaque e2e_cmd exit 1 with no assertion message -> error (NEVER assertion_failure!)
+      const opaqueOut = runGraderOnStagedVariant({
+        unit: SAMPLE_UNIT,
+        manifest,
+        staged,
+        image: "mock",
+        timeoutMs: 5000,
+        driver: (opts) => {
+          if (opts.command.includes("--junitxml=/out/junit.xml")) {
+            writeFileSync(join(opts.outDir!, "junit.xml"), '<testsuites><testsuite tests="1"><testcase classname="t" name="ok"/></testsuite></testsuites>');
+            return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+          }
+          return { exitCode: 1, timedOut: false, stdout: "", stderr: "connection refused" };
+        },
+      });
+      expect(opaqueOut.cases.get("dtu::e2e_cmd")).toBe("error");
+    } finally {
+      staged.cleanup();
+    }
+
+    // 5. Symlinked dtu-manifest.json rejected in both gradeAxis3Transplant and runAndGradeStageB
+    const symAgent = join(root, "sym_agent");
+    mkdirSync(join(symAgent, "tests"), { recursive: true });
+    writeFileSync(join(symAgent, "tests", "test_ok.py"), "def test_ok():\n    assert 1 == 1\n");
+    const targetJson = join(root, "real_manifest.json");
+    writeFileSync(targetJson, JSON.stringify({ schema_version: 1, test_paths: ["tests/test_ok.py"] }));
+    symlinkSync(targetJson, join(symAgent, "dtu-manifest.json"));
+    expect(() =>
+      gradeAxis3Transplant({
+        unit: SAMPLE_UNIT,
+        stageADir: goldDir,
+        agentTestsDir: symAgent,
+        variants: { goldDir, goldRefactoredDir: refDir, faultDirs },
+        driver: () => ({ exitCode: 0, timedOut: false, stdout: "", stderr: "" }),
+        scratchBase: root,
+      }),
+    ).toThrow(DtuError);
+
+    const sbSymDir = join(root, "sb_sym");
+    mkdirSync(join(sbSymDir, "app"), { recursive: true });
+    mkdirSync(join(sbSymDir, "tests"), { recursive: true });
+    writeFileSync(join(sbSymDir, "app", "domain.py"), "VAL = 'refactored'\n");
+    writeFileSync(join(sbSymDir, "pyproject.toml"), "[project]\nname='s'\n");
+    writeFileSync(join(sbSymDir, "tests", "test_ok.py"), "def test_ok():\n    assert 1 == 1\n");
+    symlinkSync(targetJson, join(sbSymDir, "dtu-manifest.json"));
+    const preBrittle = computeAxis3FromRuns({
+      unit: SAMPLE_UNIT,
+      stageARun: mkOutcome([["t::t1", "pass"]]),
+      goldRun: mkOutcome([["t::t1", "pass"]]),
+      refactorRuns: [mkOutcome([["t::t1", "assertion_failure"]])],
+      faultRuns: {},
+    });
+    await expect(
+      runAndGradeStageB({
+        unit: SAMPLE_UNIT,
+        preAxis3: preBrittle,
+        stageBWorkDir: sbSymDir,
+        variants: { goldDir, goldRefactoredDir: refDir, faultDirs },
+        driver: () => ({ exitCode: 0, timedOut: false, stdout: "", stderr: "" }),
+        scratchBase: root,
+        runRepairSession: ({ workDir }) => ({ repairedWorkDir: workDir, capped: false, abandoned: false, stage_b_usd: 0.1, stage_b_turns: 1, stage_b_tokens: 100 }),
+      }),
+    ).rejects.toThrow(DtuError);
   });
 });

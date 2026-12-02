@@ -64,7 +64,13 @@ class UpstreamRegistryGateway:
                 break
             time.sleep(min(0.25, max(0.0, float(resp.headers.get("Retry-After", "0.02")))))
         assert resp is not None
-        return resp.status_code, resp.json() if resp.content else {}
+        if not resp.content:
+            return resp.status_code, {}
+        try:
+            data = resp.json()
+            return resp.status_code, data if isinstance(data, dict) else {"value": data}
+        except ValueError:
+            return resp.status_code, {"raw": resp.text}
 
     def compensate_rollout(self, rollout_id: str) -> bool:
         resp = httpx.post(f"{self._endpoint()}/v1/rollouts/{rollout_id}/rollback", timeout=5.0)

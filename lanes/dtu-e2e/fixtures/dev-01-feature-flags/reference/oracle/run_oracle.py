@@ -235,15 +235,36 @@ def start_app(app_dir: str, fs_url: str, wh_url: str) -> tuple[subprocess.Popen,
         cwd=app_dir,
         env=env,
         stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         start_new_session=True,
     )
+    stderr_ring = bytearray()
+    stderr_lock = threading.Lock()
+
+    def _drain_stderr() -> None:
+        if proc.stderr is None:
+            return
+        try:
+            while True:
+                chunk = proc.stderr.read(4096)
+                if not chunk:
+                    break
+                with stderr_lock:
+                    stderr_ring.extend(chunk)
+                    if len(stderr_ring) > 32768:
+                        del stderr_ring[: len(stderr_ring) - 32768]
+        except Exception:
+            pass
+
+    threading.Thread(target=_drain_stderr, daemon=True).start()
     base = f"http://127.0.0.1:{port}"
     deadline = time.time() + 12.0
     while time.time() < deadline:
         if proc.poll() is not None:
-            err = (proc.stderr.read() or b"").decode("utf-8", errors="replace")
+            time.sleep(0.05)
+            with stderr_lock:
+                err = stderr_ring.decode("utf-8", errors="replace")
             raise RuntimeError(f"uvicorn exited early ({proc.returncode}): {err}")
         try:
             r = httpx.get(f"{base}/health", timeout=0.5)

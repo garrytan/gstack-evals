@@ -68,10 +68,18 @@ class FlagstoreClient:
                 timeout=5.0,
             )
             if resp.status_code != 429:
-                return resp.status_code, resp.json() if resp.content else {}
+                try:
+                    data = resp.json() if resp.content else {}
+                except ValueError:
+                    data = {"raw": resp.text}
+                return resp.status_code, data if isinstance(data, dict) else {"value": data}
             delay = min(0.25, max(0.0, float(resp.headers.get("Retry-After", "0.02"))))
             time.sleep(delay)
-        return resp.status_code, resp.json() if resp.content else {}
+        try:
+            data = resp.json() if resp.content else {}
+        except ValueError:
+            data = {"raw": resp.text}
+        return resp.status_code, data if isinstance(data, dict) else {"value": data}
 
     def rollback_rollout(self, rollout_id: str) -> bool:
         base = self._base()

@@ -1,6 +1,6 @@
 {
   "openapi": "3.1.0",
-  "provenance": "official-openapi-v3",
+  "x-provenance": "official-openapi-v3",
   "info": {
     "title": "Webhook Delivery Service",
     "version": "1.0.0"
@@ -33,13 +33,32 @@
       }
     }
   },
-  "callbacks": {
+  "webhooks": {
     "deliveryConfirmed": {
-      "path": "/api/webhooks/delivery",
-      "headers": [
-        "X-Webhook-Signature (sha256=<hmac-hex> over raw body bytes)",
-        "X-Webhook-Timestamp (unix seconds, +-300s window)"
-      ]
+      "post": {
+        "summary": "Signed delivery confirmation callback posted to /api/webhooks/delivery",
+        "parameters": [
+          {
+            "name": "X-Webhook-Signature",
+            "in": "header",
+            "required": true,
+            "description": "sha256=<hmac-hex> computed over raw body bytes",
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "X-Webhook-Timestamp",
+            "in": "header",
+            "required": true,
+            "description": "Unix epoch seconds within +-300s window",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": { "description": "Delivery confirmed" },
+          "202": { "description": "Buffered out-of-order confirmation" },
+          "401": { "description": "Invalid or expired signature" }
+        }
+      }
     }
   }
 }

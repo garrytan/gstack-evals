@@ -108,14 +108,78 @@ export interface Stage0GateVerdict {
  * - < 0.75 plain none continuous mean ceiling (and <= 50% binary all-pass) on E_behavior, Axis 2, and E_resilience.
  * - Requires 5 manual scorer hand-check entries before unlocking preregistration/Phase B2.
  */
+function validateScoreRecordFields(r: unknown): string | null {
+  if (!r || typeof r !== "object") return "record must be an object";
+  const obj = r as Record<string, unknown>;
+  if (obj.schema !== "dtu-score/1") return "expected schema dtu-score/1";
+  if (typeof obj.unit_id !== "string" || obj.unit_id.trim().length === 0) return "missing unit_id";
+  if (typeof obj.cluster !== "string" || obj.cluster.trim().length === 0) return "missing cluster";
+  if (!Array.isArray(obj.outcomes)) return "outcomes must be an array";
+  const comp = obj.composite as Record<string, unknown> | undefined;
+  if (!comp || typeof comp !== "object") return "missing composite scores";
+  for (const field of ["e_behavior", "axis2_invariant", "e_resilience"] as const) {
+    const val = comp[field];
+    if (typeof val !== "number" || !Number.isFinite(val) || val < 0 || val > 1) {
+      return "composite." + field + " must be a finite number in [0, 1]";
+    }
+  }
+  if (typeof comp.all_pass_binary !== "boolean") return "composite.all_pass_binary must be a boolean";
+  const cost = obj.cost as Record<string, unknown> | undefined;
+  if (
+    !cost ||
+    typeof cost !== "object" ||
+    typeof cost.total_usd !== "number" ||
+    !Number.isFinite(cost.total_usd) ||
+    cost.total_usd < 0
+  ) {
+    return "cost.total_usd must be a finite non-negative number";
+  }
+  const exp = obj.exposure as Record<string, unknown> | undefined;
+  if (
+    !exp ||
+    typeof exp !== "object" ||
+    typeof exp.skill_activated !== "boolean" ||
+    typeof exp.behavioral_twin_used !== "boolean"
+  ) {
+    return "exposure.{skill_activated,behavioral_twin_used} must be booleans";
+  }
+  return null;
+}
+
 export function evaluateStage0Gate(
   records: readonly DtuTrialScoreRecord[],
-  opts: { handChecksLogged?: number; maxTotalUsd?: number; maxCapHits?: number; expectedUnits?: number } = {},
+  opts: {
+    handChecksLogged?: number;
+    maxTotalUsd?: number;
+    maxSessionUsd?: number;
+    maxCapHits?: number;
+    expectedUnits?: number;
+  } = {},
 ): Stage0GateVerdict {
   const maxTotalUsd = opts.maxTotalUsd ?? STAGE0_MAX_TOTAL_USD;
+  const maxSessionUsd = opts.maxSessionUsd ?? STAGE0_MAX_SESSION_USD;
   const maxCapHits = opts.maxCapHits ?? STAGE0_MAX_CAP_HITS;
   const handChecks = opts.handChecksLogged ?? 0;
   const expectedUnits = opts.expectedUnits ?? 4;
+
+  const invalidReasons: string[] = [];
+  for (let i = 0; i < records.length; i++) {
+    const err = validateScoreRecordFields(records[i]);
+    if (err) invalidReasons.push("row " + (i + 1) + ": " + err);
+  }
+  if (invalidReasons.length > 0) {
+    return {
+      verdict: "INCOMPLETE",
+      reasons: ["Stage-0 score records failed numeric/schema validation: " + invalidReasons.slice(0, 3).join("; ")],
+      sessions_total: records.length,
+      cap_hits: 0,
+      dtu_activation_rate: 0,
+      none_unprompted_twin_rate: 0,
+      none_means: { e_behavior: 0, axis2: 0, e_resilience: 0, binary_all_pass_count: 0 },
+      hand_checks_logged: handChecks,
+      total_usd: 0,
+    };
+  }
 
   const noneRows = records.filter((r) => r.arm === "none");
   const dtuRows = records.filter((r) => r.arm === "gstack-dtu");
@@ -186,6 +250,16 @@ export function evaluateStage0Gate(
       ...base,
     };
   }
+  const overSessionCap = records.filter((r) => r.cost.total_usd > maxSessionUsd + 1e-9);
+  if (overSessionCap.length > 0) {
+    return {
+      verdict: "INCOMPLETE",
+      reasons: [
+        `${overSessionCap.length} session(s) exceeded per-session cap $${maxSessionUsd.toFixed(2)} (max $${Math.max(...overSessionCap.map((r) => r.cost.total_usd)).toFixed(2)})`,
+      ],
+      ...base,
+    };
+  }
   if (totalUsd > maxTotalUsd + 1e-9) {
     return {
       verdict: "INCOMPLETE",
@@ -223,9 +297,10 @@ function readScoreJsonl(filePath: string): DtuTrialScoreRecord[] {
   if (lines.length === 0) throw new DtuError("E_DTU_MANIFEST", "scores file is empty: " + filePath);
   return lines.map((line, i) => {
     try {
-      const obj = JSON.parse(line) as DtuTrialScoreRecord;
-      if (obj.schema !== "dtu-score/1") throw new Error("expected schema dtu-score/1");
-      return obj;
+      const obj = JSON.parse(line) as unknown;
+      const err = validateScoreRecordFields(obj);
+      if (err) throw new Error(err);
+      return obj as DtuTrialScoreRecord;
     } catch (err) {
       throw new DtuError("E_DTU_MANIFEST", "invalid JSONL row " + (i + 1) + ": " + (err instanceof Error ? err.message : String(err)));
     }
@@ -252,6 +327,7 @@ function handleCheckExample(flags: Map<string, string>, jsonOut: boolean, io: Dt
   const containment = scanContainment(layout.starterDir, {
     serviceEnvVars: layout.meta.services.map((s) => s.env_var),
     checkGit: false,
+    forbidRootGit: true,
   });
   if (!containment.clean) {
     throw new DtuError("E_DTU_CONTAINMENT", containment.violations.join("; "));
@@ -374,7 +450,7 @@ function handleTransplant(positional: string[], flags: Map<string, string>, json
 function computeScoresSubsetDigest(
   rows: readonly DtuTrialScoreRecord[],
   unitIds: readonly string[],
-  meta: { t1: number; unitCount: number },
+  meta: { t1: number; unitCount: number; plannedUnits: number | null },
 ): string {
   const sortedUnits = [...new Set(unitIds)].sort();
   const unitSet = new Set(sortedUnits);
@@ -393,7 +469,16 @@ function computeScoresSubsetDigest(
     }))
     .sort((a, b) => (a.unit_id + ":" + a.arm).localeCompare(b.unit_id + ":" + b.arm));
   return createHash("sha256")
-    .update(JSON.stringify({ look: "interim", t1: meta.t1, unit_count: meta.unitCount, unit_ids: sortedUnits, rows: canonical }))
+    .update(
+      JSON.stringify({
+        look: "interim",
+        t1: meta.t1,
+        planned_units: meta.plannedUnits,
+        unit_count: meta.unitCount,
+        unit_ids: sortedUnits,
+        rows: canonical,
+      }),
+    )
     .digest("hex");
 }
 
@@ -448,18 +533,24 @@ function handleScore(positional: string[], flags: Map<string, string>, bools: Se
     });
   }
 
+  const isInterim = bools.has("--interim");
   const plannedFlag = flags.has("--planned-units") ? Number(flags.get("--planned-units")) : null;
   if (plannedFlag !== null && (!Number.isInteger(plannedFlag) || plannedFlag <= 0)) {
     throw new DtuError("E_USAGE", "--planned-units must be a positive integer");
   }
-  const plannedUnits = Math.max(plannedFlag ?? 0, allUnitIds.size);
+  // At the t=0.5 interim look, --planned-units names the full-wave planned N, so the interim
+  // target denominator is round(0.5 * plannedFlag) rather than the full N.
+  const targetUnits = isInterim
+    ? Math.max(plannedFlag !== null ? Math.round(0.5 * plannedFlag) : 0, allUnitIds.size)
+    : Math.max(plannedFlag ?? 0, allUnitIds.size);
+  const plannedUnits = isInterim ? (plannedFlag ?? null) : targetUnits;
 
   // Compute ungraded gap against the 4-arm intersection (matching alignFourArms) so distinct
   // per-arm drops cannot mask a > 10% loss of paired units.
   const sortedAllUnitIds = [...allUnitIds].sort();
   const armUnitSets = arms.map((a) => new Set(byArm.get(a)!.map((u) => u.unit_id)));
   const commonUnitIds = [...armUnitSets[0]!].filter((id) => armUnitSets.every((s) => s.has(id))).sort();
-  const gapRate = plannedUnits > 0 ? Math.max(0, plannedUnits - commonUnitIds.length) / plannedUnits : 1;
+  const gapRate = targetUnits > 0 ? Math.max(0, targetUnits - commonUnitIds.length) / targetUnits : 1;
 
   let priorRejected: Array<"H1_beh" | "H2_beh" | "H1_res" | "H2_res" | "H3_voxyz"> | undefined;
   if (flags.has("--interim-report")) {
@@ -474,6 +565,7 @@ function handleScore(positional: string[], flags: Map<string, string>, bools: Se
       interim_binding?: {
         look?: string;
         t1?: number;
+        planned_units?: number | null;
         unit_ids?: string[];
         scores_subset_sha256?: string;
       };
@@ -505,22 +597,34 @@ function handleScore(positional: string[], flags: Map<string, string>, bools: Se
     if (interimObj.graph && interimObj.graph.look && interimObj.graph.look !== "interim") {
       throw new DtuError("E_DTU_MANIFEST", "interim report graph.look is not 'interim'");
     }
-    const expectedInterimN = Math.round(0.5 * plannedUnits);
-    const expectedInterimCohort = sortedAllUnitIds.slice(0, expectedInterimN);
+    const expectedInterimN = Math.round(0.5 * targetUnits);
+    const expectedEnrolledHalf = [...allUnitIds].slice(0, expectedInterimN).sort();
     const uniqueBindingUnits = [...new Set(binding.unit_ids)].sort();
     if (
-      uniqueBindingUnits.length !== binding.unit_ids.length ||
-      uniqueBindingUnits.length !== expectedInterimN ||
-      uniqueBindingUnits.some((uid, i) => uid !== expectedInterimCohort[i])
+      binding.planned_units !== undefined &&
+      binding.planned_units !== null &&
+      binding.planned_units !== targetUnits
     ) {
       throw new DtuError(
         "E_DTU_MANIFEST",
-        "interim report unit_ids must match the fixed first-half cohort of size " + expectedInterimN,
+        "interim report planned_units (" + String(binding.planned_units) + ") does not match final wave planned units (" + targetUnits + ")",
       );
     }
+    if (
+      uniqueBindingUnits.length !== binding.unit_ids.length ||
+      uniqueBindingUnits.length !== expectedInterimN ||
+      uniqueBindingUnits.some((uid, i) => uid !== expectedEnrolledHalf[i])
+    ) {
+      throw new DtuError(
+        "E_DTU_MANIFEST",
+        "interim report unit_ids must match the enrolled first-half cohort of size " + expectedInterimN,
+      );
+    }
+    const boundPlanned = binding.planned_units === undefined ? null : binding.planned_units;
     const recomputedDigest = computeScoresSubsetDigest(rows, uniqueBindingUnits, {
       t1: 0.5,
       unitCount: expectedInterimN,
+      plannedUnits: boundPlanned,
     });
     if (recomputedDigest !== binding.scores_subset_sha256) {
       throw new DtuError(
@@ -565,17 +669,27 @@ function handleScore(positional: string[], flags: Map<string, string>, bools: Se
     const verifiedInterim = evaluateDtuInterimLook(interimSubsetInput);
     const validIds = ["H1_beh", "H2_beh", "H1_res", "H2_res", "H3_voxyz"] as const;
     const rej = interimObj.graph?.rejected;
-    if (rej && typeof rej === "object") {
-      const claimed = validIds.filter((id) => rej[id] === true);
-      for (const id of claimed) {
-        if (!verifiedInterim.graph?.rejected[id]) {
+    const verifiedRej = verifiedInterim.graph?.rejected;
+    if (verifiedRej) {
+      if (!rej || typeof rej !== "object") {
+        throw new DtuError("E_DTU_MANIFEST", "interim report missing graph.rejected map");
+      }
+      for (const id of validIds) {
+        const claimedVal = rej[id] === true;
+        const actualVal = verifiedRej[id] === true;
+        if (claimedVal !== actualVal) {
           throw new DtuError(
             "E_DTU_MANIFEST",
-            "interim report claims prior rejection for " + id + " not reproduced by bound interim scores",
+            "interim report rejection mismatch for " + id + " (claimed=" + claimedVal + ", verified=" + actualVal + ")",
           );
         }
       }
-      priorRejected = claimed;
+      priorRejected = validIds.filter((id) => verifiedRej[id] === true);
+    } else if (rej && typeof rej === "object" && validIds.some((id) => rej[id] === true)) {
+      throw new DtuError(
+        "E_DTU_MANIFEST",
+        "interim report claims prior rejections when bound interim look halted/failed integrity",
+      );
     }
   }
 
@@ -584,7 +698,7 @@ function handleScore(positional: string[], flags: Map<string, string>, bools: Se
     cap_stop: capStop,
     containment_hit: containmentHit,
     dtu_exposure_rate: dtuCount > 0 ? dtuActivated / dtuCount : 0,
-    planned_units: plannedUnits,
+    planned_units: targetUnits,
   };
 
   const input = {
@@ -601,7 +715,6 @@ function handleScore(positional: string[], flags: Map<string, string>, bools: Se
     ...(priorRejected ? { options: { prior_rejected: priorRejected } } : {}),
   };
 
-  const isInterim = bools.has("--interim");
   const baseReport = isInterim ? evaluateDtuInterimLook(input) : evaluateDtuDecision(input);
   const report = isInterim
     ? {
@@ -614,6 +727,7 @@ function handleScore(positional: string[], flags: Map<string, string>, bools: Se
           scores_subset_sha256: computeScoresSubsetDigest(rows, sortedAllUnitIds, {
             t1: 0.5,
             unitCount: sortedAllUnitIds.length,
+            plannedUnits,
           }),
         },
       }
@@ -669,7 +783,7 @@ function handleStage0(flags: Map<string, string>, bools: Set<string>, jsonOut: b
       }
       handChecks = checkedPairs.size;
     }
-    const verdict = evaluateStage0Gate(rows, { handChecksLogged: handChecks });
+    const verdict = evaluateStage0Gate(rows, { handChecksLogged: handChecks, maxSessionUsd: sessionCap });
     if (jsonOut) io.out(JSON.stringify(verdict, null, 2));
     else io.out(`dtu stage0 gate: ${verdict.verdict}: ${verdict.reasons.join("; ")}`);
     return verdict.verdict === "PASS" ? 0 : verdict.verdict === "FAIL" ? 1 : 2;
@@ -766,6 +880,7 @@ function handleDryrun(flags: Map<string, string>, jsonOut: boolean, io: DtuIo): 
   const containment = scanContainment(layout.starterDir, {
     serviceEnvVars: layout.meta.services.map((s) => s.env_var),
     checkGit: false,
+    forbidRootGit: true,
   });
   if (!containment.clean) {
     throw new DtuError("E_DTU_CONTAINMENT", containment.violations.join("; "));

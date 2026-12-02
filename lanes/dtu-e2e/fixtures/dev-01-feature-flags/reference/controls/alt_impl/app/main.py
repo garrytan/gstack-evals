@@ -127,7 +127,11 @@ def post_rollouts(body: dict = Body(...), x_tenant_id: str = Header(alias="X-Ten
         time.sleep(min(0.25, max(0.0, float(resp.headers.get("Retry-After", "0.02")))))
     assert resp is not None
     if resp.status_code >= 400:
-        return JSONResponse(status_code=resp.status_code, content=resp.json() if resp.content else {})
+        try:
+            err_body = resp.json() if resp.content else {}
+        except ValueError:
+            err_body = {"raw": resp.text}
+        return JSONResponse(status_code=resp.status_code, content=err_body)
     if resp.status_code == 200:
         with _lock:
             existing = _rollouts.get(rid)

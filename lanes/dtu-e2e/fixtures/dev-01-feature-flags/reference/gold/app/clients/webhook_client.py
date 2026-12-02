@@ -18,6 +18,12 @@ class WebhookClient:
                 headers={"Idempotency-Key": idempotency_key, "Content-Type": "application/json; charset=utf-8"},
                 timeout=5.0,
             )
-            return resp.status_code, resp.json() if resp.content else {}
+            if not resp.content:
+                return resp.status_code, {}
+            try:
+                data = resp.json()
+                return resp.status_code, data if isinstance(data, dict) else {"value": data}
+            except ValueError:
+                return resp.status_code, {"raw": resp.text}
         except httpx.HTTPError:
             return 503, {"error": "webhook_unreachable"}

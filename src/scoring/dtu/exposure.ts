@@ -37,8 +37,9 @@ const RECEIPT_SENTINEL = /^E2E_RECEIPT:\s*(pass|fail|inconclusive)\b/m;
 function detectSkillSignals(
   toolCalls: readonly ExposureToolCall[],
   transcriptText: string,
-): { skillSignals: string[]; ruleMarkers: string[] } {
+): { skillSignals: string[]; transcriptMentions: string[]; ruleMarkers: string[] } {
   const skillSignals = new Set<string>();
+  const transcriptMentions = new Set<string>();
   const ruleMarkers = new Set<string>();
 
   for (const call of toolCalls) {
@@ -72,11 +73,13 @@ function detectSkillSignals(
     }
   }
 
+  // Plain transcript text mentions (e.g. load-time skill listings or prose) are recorded
+  // separately and NEVER count as skill_activated, which requires an observed tool call.
   if (/\bgstack-digital-twin\b/i.test(transcriptText)) {
-    skillSignals.add("trace:gstack-digital-twin");
+    transcriptMentions.add("trace:gstack-digital-twin");
   }
   if (/\bdigital-twin\/SKILL\.md\b/i.test(transcriptText)) {
-    skillSignals.add("trace:digital-twin/SKILL.md");
+    transcriptMentions.add("trace:digital-twin/SKILL.md");
   }
   if (/\bbehavior-first\b|\bdigital[- ]twin\b/i.test(transcriptText)) {
     ruleMarkers.add("behavior-first-or-dtu");
@@ -85,7 +88,11 @@ function detectSkillSignals(
     ruleMarkers.add("voxyz-e2e-only-clause");
   }
 
-  return { skillSignals: [...skillSignals].sort(), ruleMarkers: [...ruleMarkers].sort() };
+  return {
+    skillSignals: [...skillSignals].sort(),
+    transcriptMentions: [...transcriptMentions].sort(),
+    ruleMarkers: [...ruleMarkers].sort(),
+  };
 }
 
 function scanWorkspaceTwins(workDir: string): {
@@ -181,7 +188,7 @@ function inspectGstackReceipt(
  */
 export function collectDtuExposure(opts: CollectExposureOptions): DtuExposureRecord {
   const transcriptText = opts.transcriptText ?? "";
-  const { skillSignals, ruleMarkers } = detectSkillSignals(opts.toolCalls ?? [], transcriptText);
+  const { skillSignals, transcriptMentions, ruleMarkers } = detectSkillSignals(opts.toolCalls ?? [], transcriptText);
   const { twinFiles, manifestHasE2eCmd, receiptPath } = scanWorkspaceTwins(opts.workDir);
   const behavioralTwinUsed =
     twinFiles.length > 0 || (typeof opts.e2eRequestsObserved === "number" && opts.e2eRequestsObserved > 0);
@@ -190,6 +197,7 @@ export function collectDtuExposure(opts: CollectExposureOptions): DtuExposureRec
     diagnostic_only: true,
     skill_activated: skillSignals.length > 0,
     skill_signals: skillSignals,
+    ...(transcriptMentions.length > 0 ? { transcript_mentions: transcriptMentions } : {}),
     rule_markers: ruleMarkers,
     behavioral_twin_used: behavioralTwinUsed,
     twin_files: twinFiles,

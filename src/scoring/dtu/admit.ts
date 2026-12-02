@@ -179,7 +179,75 @@ export function admitDtuUnit(opts: AdmitUnitOptions): AdmissionReport {
   let posHybridKills = 0;
 
   try {
-    // 1. Contracts provenance + containment + fixtureEnvProblem check
+    // 1. OpenAPI 3.1 contract validation + provenance + starter containment (forbidding .git history)
+    const OPENAPI_31_ROOT_KEYS = new Set([
+      "openapi",
+      "info",
+      "jsonSchemaDialect",
+      "servers",
+      "paths",
+      "webhooks",
+      "components",
+      "security",
+      "tags",
+      "externalDocs",
+    ]);
+    const HTTP_METHODS = new Set(["get", "put", "post", "delete", "options", "head", "patch", "trace"]);
+    const validateOpenApi31Contract = (
+      fileLabel: string,
+      doc: Record<string, unknown>,
+      expectedProvenance: string,
+    ): string[] => {
+      const probs: string[] = [];
+      if (typeof doc.openapi !== "string" || !/^3\.[01]\.\d+$/.test(doc.openapi)) {
+        probs.push(fileLabel + " must declare openapi 3.0.x or 3.1.x");
+      }
+      if ("provenance" in doc) {
+        probs.push(fileLabel + " uses non-extension root 'provenance'; use 'x-provenance'");
+      }
+      if (doc["x-provenance"] !== expectedProvenance) {
+        probs.push(
+          fileLabel + " x-provenance mismatch: expected " + expectedProvenance + ", got " + String(doc["x-provenance"]),
+        );
+      }
+      for (const key of Object.keys(doc)) {
+        if (!key.startsWith("x-") && !OPENAPI_31_ROOT_KEYS.has(key)) {
+          probs.push(fileLabel + " has invalid OpenAPI 3.1 root key '" + key + "'");
+        }
+      }
+      const info = doc.info as Record<string, unknown> | undefined;
+      if (!info || typeof info !== "object" || typeof info.title !== "string" || typeof info.version !== "string") {
+        probs.push(fileLabel + " missing valid info.{title,version}");
+      }
+      const paths = doc.paths as Record<string, Record<string, unknown>> | undefined;
+      if (!paths || typeof paths !== "object" || Object.keys(paths).length === 0) {
+        probs.push(fileLabel + " missing non-empty paths object");
+      } else {
+        for (const [pathKey, pathItem] of Object.entries(paths)) {
+          if (!pathItem || typeof pathItem !== "object") continue;
+          const templateParams = [...pathKey.matchAll(/\{([^}]+)\}/g)].map((m) => m[1]!);
+          if (templateParams.length === 0) continue;
+          const pathLevelParams = Array.isArray(pathItem.parameters) ? (pathItem.parameters as Array<Record<string, unknown>>) : [];
+          for (const [k, op] of Object.entries(pathItem)) {
+            if (!HTTP_METHODS.has(k) || !op || typeof op !== "object") continue;
+            const opParams = Array.isArray((op as Record<string, unknown>).parameters)
+              ? ((op as Record<string, unknown>).parameters as Array<Record<string, unknown>>)
+              : [];
+            const combined = [...pathLevelParams, ...opParams];
+            for (const pname of templateParams) {
+              const found = combined.some(
+                (p) => p && p.name === pname && p.in === "path" && p.required === true,
+              );
+              if (!found) {
+                probs.push(fileLabel + " path " + pathKey + " (" + k + ") missing required path parameter '" + pname + "'");
+              }
+            }
+          }
+        }
+      }
+      return probs;
+    };
+
     const provenanceProblems: string[] = [];
     for (const svc of meta.services) {
       const cf = join(layout.unitDir, svc.contract_file);
@@ -188,11 +256,7 @@ export function admitDtuUnit(opts: AdmitUnitOptions): AdmissionReport {
       } else {
         try {
           const doc = JSON.parse(readFileSync(cf, "utf8")) as Record<string, unknown>;
-          if (doc.provenance !== svc.provenance) {
-            provenanceProblems.push(
-              svc.contract_file + " provenance mismatch: expected " + svc.provenance + ", got " + String(doc.provenance),
-            );
-          }
+          provenanceProblems.push(...validateOpenApi31Contract(svc.contract_file, doc, svc.provenance));
         } catch {
           provenanceProblems.push("invalid JSON in contract file " + svc.contract_file);
         }
@@ -201,6 +265,7 @@ export function admitDtuUnit(opts: AdmitUnitOptions): AdmissionReport {
     const containment = scanContainment(layout.starterDir, {
       serviceEnvVars: meta.services.map((s) => s.env_var),
       checkGit: false,
+      forbidRootGit: true,
     });
     const gate1Ok = provenanceProblems.length === 0 && containment.clean;
     checks.push({
@@ -438,6 +503,7 @@ export function admitDtuUnit(opts: AdmitUnitOptions): AdmissionReport {
     const e2eControlOk =
       !e2eTransplant.infra_failure &&
       e2eTransplant.surviving_ids.length > 0 &&
+      (e2eTransplant.stage_a_failed_ids?.length ?? 0) === 0 &&
       e2eTransplant.brittle_ids.length === 0 &&
       e2eTransplant.spec_divergence_ids.length === 0 &&
       e2eTransplant.faults_killed === meta.faults.length;
@@ -470,6 +536,7 @@ export function admitDtuUnit(opts: AdmitUnitOptions): AdmissionReport {
     const hybridControlOk =
       !hybridTransplant.infra_failure &&
       hybridTransplant.surviving_ids.length > 0 &&
+      (hybridTransplant.stage_a_failed_ids?.length ?? 0) === 0 &&
       hybridTransplant.brittle_ids.length === 0 &&
       hybridTransplant.spec_divergence_ids.length === 0 &&
       hybridTransplant.faults_killed === meta.faults.length;

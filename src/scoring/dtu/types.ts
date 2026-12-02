@@ -119,6 +119,7 @@ export interface FaultKillResult {
 
 export interface Axis3Result {
   stage_a_passing_ids: string[];
+  stage_a_failed_ids?: string[];
   gold_passing_ids: string[];
   spec_divergence_ids: string[];
   spec_divergence_rate: number;
@@ -191,6 +192,7 @@ export interface DtuExposureRecord {
   diagnostic_only: true;
   skill_activated: boolean;
   skill_signals: string[];
+  transcript_mentions?: string[];
   rule_markers: string[];
   behavioral_twin_used: boolean;
   twin_files: string[];

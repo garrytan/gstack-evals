@@ -434,12 +434,13 @@ export async function startLoopbackFaultProxy(opts: {
  *   Pass 1 (passthrough): must exit 0 AND emit >= 1 real HTTP request to DTU_*_BASE_URL.
  *   Pass 2 (corrupt 500): must exit non-zero (proving e2e_cmd actually asserts wire responses).
  */
-export const PYTHON_ANTIVACUITY_RUNNER = `import argparse, json, os, subprocess, sys, threading
+export const PYTHON_ANTIVACUITY_RUNNER = `import argparse, http.client, json, os, subprocess, sys, threading, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-def start_proxy(mode):
+def start_proxy(mode, upstream_url=None):
     state = {"count": 0}
     lock = threading.Lock()
+    parsed_up = urllib.parse.urlparse(upstream_url) if upstream_url else None
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             return
@@ -457,6 +458,33 @@ def start_proxy(mode):
                 self.end_headers()
                 self.wfile.write(out)
                 return
+            if parsed_up and parsed_up.hostname:
+                conn_cls = http.client.HTTPSConnection if parsed_up.scheme == "https" else http.client.HTTPConnection
+                conn = conn_cls(parsed_up.hostname, parsed_up.port or (443 if parsed_up.scheme == "https" else 80), timeout=15)
+                try:
+                    fwd_headers = {k: v for k, v in self.headers.items() if k.lower() not in ("host", "connection", "transfer-encoding")}
+                    base_path = parsed_up.path.rstrip("/")
+                    conn.request(self.command, base_path + self.path, body=body_in if body_in else None, headers=fwd_headers)
+                    resp = conn.getresponse()
+                    data = resp.read()
+                    self.send_response(resp.status)
+                    for hk, hv in resp.getheaders():
+                        if hk.lower() not in ("transfer-encoding", "connection", "content-length"):
+                            self.send_header(hk, hv)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                except Exception as exc:
+                    err_out = json.dumps({"error": "upstream_forward_error", "detail": str(exc)}).encode("utf-8")
+                    self.send_response(502)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err_out)))
+                    self.end_headers()
+                    self.wfile.write(err_out)
+                    return
+                finally:
+                    conn.close()
             out = json.dumps({"ok": True, "method": self.command, "path": self.path, "bytes": len(body_in)}).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -489,6 +517,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
     ap.add_argument("--services", required=True)
+    ap.add_argument("--upstreams", default="{}")
     ap.add_argument("--timeout", type=float, default=60.0)
     ap.add_argument("cmd", nargs=argparse.REMAINDER)
     args = ap.parse_args()
@@ -496,6 +525,7 @@ def main():
     if cmd and cmd[0] == "--":
         cmd = cmd[1:]
     services = [s for s in args.services.split(",") if s]
+    upstreams = json.loads(args.upstreams) if args.upstreams else {}
     base_env = {
         "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
         "HOME": "/tmp",
@@ -506,7 +536,7 @@ def main():
     srvs, states = [], []
     env1 = dict(base_env)
     for k in services:
-        s, st, url = start_proxy("passthrough")
+        s, st, url = start_proxy("passthrough", upstreams.get(k))
         srvs.append(s)
         states.append(st)
         env1[k] = url
@@ -594,7 +624,7 @@ if __name__ == "__main__":
 /**
  * Pure-stdlib Node.js loopback anti-vacuity runner executed INSIDE the --network none TS container.
  */
-export const NODE_ANTIVACUITY_RUNNER = `import { createServer } from "node:http";
+export const NODE_ANTIVACUITY_RUNNER = `import { createServer, request as httpRequest } from "node:http";
 import { spawn } from "node:child_process";
 import { closeSync, constants, openSync, readFileSync, rmSync, writeSync } from "node:fs";
 
@@ -602,29 +632,59 @@ const nonce = readFileSync(0, "utf8").trim();
 const argv = process.argv.slice(2);
 let outPath = "/out/antivacuity.json";
 let services = [];
+let upstreams = {};
 let timeoutMs = 60000;
 let cmd = [];
 for (let i = 0; i < argv.length; i++) {
   if (argv[i] === "--out") outPath = argv[++i];
   else if (argv[i] === "--services") services = argv[++i].split(",").filter(Boolean);
+  else if (argv[i] === "--upstreams") upstreams = JSON.parse(argv[++i] || "{}");
   else if (argv[i] === "--timeout") timeoutMs = Math.max(1000, Number(argv[++i]) * 1000);
   else if (argv[i] === "--") { cmd = argv.slice(i + 1); break; }
 }
 
-const startProxy = (mode) => new Promise((resolveReady, rejectReady) => {
+const startProxy = (mode, upstreamUrl) => new Promise((resolveReady, rejectReady) => {
   let count = 0;
+  const parsedUp = upstreamUrl ? new URL(upstreamUrl) : null;
   const srv = createServer((req, res) => {
     count++;
     const chunks = [];
     req.on("data", (c) => chunks.push(c));
     req.on("end", () => {
+      const body = Buffer.concat(chunks);
       if (mode === "corrupt") {
         res.writeHead(500, { "Content-Type": "application/json", "X-DTU-Fault-Proxy": "corrupt" });
         res.end(JSON.stringify({ error: "dtu_fault_proxy_corrupted_wire", status: "corrupted" }));
         return;
       }
+      if (parsedUp) {
+        const fwdHeaders = { ...req.headers };
+        delete fwdHeaders.host;
+        delete fwdHeaders.connection;
+        const basePath = parsedUp.pathname.replace(/\\/+$/, "");
+        const upReq = httpRequest(
+          {
+            hostname: parsedUp.hostname,
+            port: parsedUp.port || 80,
+            path: basePath + (req.url || "/"),
+            method: req.method,
+            headers: fwdHeaders,
+          },
+          (upRes) => {
+            res.writeHead(upRes.statusCode || 502, upRes.headers);
+            upRes.pipe(res);
+          },
+        );
+        upReq.on("error", (err) => {
+          res.writeHead(502, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "upstream_forward_error", detail: err.message }));
+        });
+        if (body.length > 0) upReq.write(body);
+        upReq.end();
+        return;
+      }
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true, method: req.method, path: req.url, bytes: Buffer.concat(chunks).length }));
+      res.end(JSON.stringify({ ok: true, method: req.method, path: req.url, bytes: body.length }));
     });
   });
   srv.once("error", rejectReady);
@@ -643,7 +703,7 @@ const runChild = (env) => new Promise((resolveDone) => {
 });
 
 const baseEnv = { PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin", HOME: "/tmp", LANG: "C.UTF-8" };
-const p1 = await Promise.all(services.map(async (k) => [k, await startProxy("passthrough")]));
+const p1 = await Promise.all(services.map(async (k) => [k, await startProxy("passthrough", upstreams[k])]));
 const env1 = { ...baseEnv, ...Object.fromEntries(p1.map(([k, h]) => [k, h.url])) };
 const r1 = await runChild(env1);
 const reqs = p1.reduce((s, [, h]) => s + h.count(), 0);
@@ -739,9 +799,14 @@ export async function checkE2eCmdAntiVacuity(opts: {
     writeFileSync(join(runnerDir, runnerFile), isPy ? PYTHON_ANTIVACUITY_RUNNER : NODE_ANTIVACUITY_RUNNER);
 
     const timeoutSec = Math.max(1, Math.ceil(timeoutMs / 1000));
+    const upstreamsMap: Record<string, string> = {};
+    for (const [k, v] of Object.entries(opts.upstreamServiceUrls)) {
+      if (typeof v === "string" && v.trim().length > 0) upstreamsMap[k] = v.trim();
+    }
+    const upstreamsJson = JSON.stringify(upstreamsMap);
     const command = isPy
-      ? ["python3", "-I", "/runner/" + runnerFile, "--out", "/out/antivacuity.json", "--services", serviceKeys.join(","), "--timeout", String(timeoutSec), "--", ...opts.e2eCmd]
-      : ["node", "/runner/" + runnerFile, "--out", "/out/antivacuity.json", "--services", serviceKeys.join(","), "--timeout", String(timeoutSec), "--", ...opts.e2eCmd];
+      ? ["python3", "-I", "/runner/" + runnerFile, "--out", "/out/antivacuity.json", "--services", serviceKeys.join(","), "--upstreams", upstreamsJson, "--timeout", String(timeoutSec), "--", ...opts.e2eCmd]
+      : ["node", "/runner/" + runnerFile, "--out", "/out/antivacuity.json", "--services", serviceKeys.join(","), "--upstreams", upstreamsJson, "--timeout", String(timeoutSec), "--", ...opts.e2eCmd];
 
     const res = driver({
       image,

@@ -343,7 +343,7 @@ export interface ContainmentReport {
  */
 export function scanContainment(
   rootDir: string,
-  opts: { serviceEnvVars?: readonly string[]; baseCommit?: string; checkGit?: boolean } = {},
+  opts: { serviceEnvVars?: readonly string[]; baseCommit?: string; checkGit?: boolean; forbidRootGit?: boolean } = {},
 ): ContainmentReport {
   const root = resolve(rootDir);
   const violations: string[] = [];
@@ -388,7 +388,11 @@ export function scanContainment(
   }
 
   const gitDir = join(root, ".git");
-  if ((opts.checkGit ?? true) && existsSync(gitDir)) {
+  const hasRootGit = lstatSync(gitDir, { throwIfNoEntry: false }) !== undefined;
+  if (opts.forbidRootGit && hasRootGit) {
+    violations.push("exported starter retains forbidden .git metadata (history leak risk)");
+  }
+  if ((opts.checkGit ?? true) && hasRootGit) {
     const gitEnv = { ...process.env, GIT_OPTIONAL_LOCKS: "0" };
     const status = spawnSync("git", ["status", "--porcelain"], { cwd: root, env: gitEnv, encoding: "utf8" });
     if (status.status !== 0) {

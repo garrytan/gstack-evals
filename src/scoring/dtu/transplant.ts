@@ -79,13 +79,22 @@ function isPositiveAssertionFailure(typeAttr: string, message: string, detailTex
   return false;
 }
 
-/** Classifies opaque e2e_cmd stderr/stdout: runtime tracebacks/boot crashes map to "error". */
-function isE2eCmdRuntimeError(stderr: string, stdout: string): boolean {
+const E2E_POSITIVE_ASSERT_RE =
+  /(?:\bAssertionError\b|\bAssertionFailedError\b|\bAssertion failed\b|\bDID NOT RAISE\b|(?:^|\b)assert\s|\bexpect\(|\bexpected\b[^\n]*(?:\bto\b|\bgot\b)|\bE2E_ASSERT_FAIL\b|\b(?:FAIL|FAILED)\b)/im;
+
+/**
+ * Classifies opaque e2e_cmd non-zero exits: requires positive assertion evidence to count as
+ * "assertion_failure"; runtime tracebacks, transport/setup crashes, or unknown exits map to "error".
+ */
+function isE2eCmdPositiveAssertion(stderr: string, stdout: string): boolean {
   const combined = stderr + "\n" + stdout;
   if (ASSERTION_MSG_RE.test(combined) || ASSERTION_DETAIL_RE.test(combined)) {
+    return true;
+  }
+  if (E2E_RUNTIME_LINE_RE.test(combined)) {
     return false;
   }
-  return E2E_RUNTIME_LINE_RE.test(combined);
+  return E2E_POSITIVE_ASSERT_RE.test(combined);
 }
 
 function xmlAttr(attrs: string, name: string): string {
@@ -166,11 +175,18 @@ export interface StagedVariant {
 }
 
 function collectFiles(baseDir: string, relPath: string): string[] {
-  const full = join(baseDir, relPath);
-  if (!existsSync(full)) return [];
-  const st = lstatSync(full);
-  if (st.isSymbolicLink()) return [];
-  if (!st.isDirectory()) return [relPath];
+  const segments = relPath.replaceAll("\\", "/").split("/").filter(Boolean);
+  let cur = resolve(baseDir);
+  for (const seg of segments) {
+    if (seg === "." || seg === "..") return [];
+    cur = join(cur, seg);
+    const segSt = lstatSync(cur, { throwIfNoEntry: false });
+    if (!segSt || segSt.isSymbolicLink()) return [];
+  }
+  const full = cur;
+  const st = lstatSync(full, { throwIfNoEntry: false });
+  if (!st || st.isSymbolicLink()) return [];
+  if (!st.isDirectory()) return [segments.join("/")];
   const out: string[] = [];
   const walk = (d: string) => {
     for (const entry of readdirSync(d)) {
@@ -383,24 +399,30 @@ export function runGraderOnStagedVariant(opts: {
   // Infrastructure failure comes ONLY from harness/container signals (timeout, signal/exit >= 125,
   // driver error, or missing JUnit when the test runner itself failed to invoke), NEVER from agent
   // syntax/import errors or pytest exit 5 (zero tests collected), which grade as 0 under ITT.
+  const isEnobufs = Boolean(res.error && /\bENOBUFS\b/i.test(res.error));
+  const driverLaunchError = Boolean(res.error) && !res.timedOut && !isEnobufs;
+  // pytest exit 3 (internal error) or 4 (CLI usage error) without JUnit indicates grader runner failure;
+  // subject OOM / signal kills (exit >= 128) or ENOBUFS are subject failures, not harness infra.
   const runnerFailedToStart =
+    !res.timedOut &&
     !hasJunit &&
     res.exitCode !== null &&
-    res.exitCode !== 0 &&
-    res.exitCode !== 1 &&
-    res.exitCode !== 2 &&
-    res.exitCode !== 5;
+    (res.exitCode === 3 || res.exitCode === 4);
   const dockerLaunchFailure =
     !res.timedOut && !hasJunit && res.exitCode !== null && res.exitCode >= 125 && res.exitCode <= 127;
   let harnessInfraError =
-    Boolean(res.error) ||
-    (!res.timedOut && res.exitCode === null) ||
+    driverLaunchError ||
+    (!res.timedOut && !isEnobufs && res.exitCode === null) ||
     dockerLaunchFailure ||
     runnerFailedToStart;
-  let infraError = harnessInfraError || res.timedOut || (res.exitCode !== null && res.exitCode >= 125);
+  let infraError = harnessInfraError || res.timedOut;
+  let effectiveExitCode = res.exitCode;
+  let extraStderr = tamperNote;
 
   // If manifest also declares e2e_cmd, execute it as ONE indivisible opaque test case.
-  let e2eTimedOut = false;
+  // Subject-controlled e2e_cmd exits (e.g. 126/127 typo, 137 OOM, timeout, ENOBUFS) mark the
+  // e2e case as "error" without voiding the entire unit as harness infra; only Docker daemon
+  // launch failure (exit 125 or non-timeout/non-ENOBUFS driver error) sets harnessInfraError.
   if (opts.manifest.e2e_cmd && opts.manifest.e2e_cmd.length > 0) {
     const e2eRes = driver({
       image: opts.image,
@@ -414,32 +436,34 @@ export function runGraderOnStagedVariant(opts: {
         PYTHONPATH: "/work",
       },
     });
-    if (e2eRes.timedOut || e2eRes.exitCode === null || e2eRes.exitCode >= 125 || Boolean(e2eRes.error)) {
+    const e2eEnobufs = Boolean(e2eRes.error && /\bENOBUFS\b/i.test(e2eRes.error));
+    const e2eDriverError = Boolean(e2eRes.error) && !e2eRes.timedOut && !e2eEnobufs;
+    const e2eDockerDaemonError = !e2eRes.timedOut && e2eRes.exitCode === 125;
+    if (e2eDriverError || e2eDockerDaemonError || (!e2eRes.timedOut && !e2eEnobufs && e2eRes.exitCode === null)) {
       cases.set(E2E_CMD_TEST_ID, "error");
-      if (e2eRes.timedOut) e2eTimedOut = true;
-      if (
-        Boolean(e2eRes.error) ||
-        (!e2eRes.timedOut && e2eRes.exitCode === null) ||
-        (!e2eRes.timedOut && e2eRes.exitCode === 125)
-      ) {
-        harnessInfraError = true;
-      }
+      harnessInfraError = true;
       infraError = true;
+      effectiveExitCode = e2eRes.exitCode;
+      extraStderr = [extraStderr, "e2e_cmd harness failure: " + (e2eRes.error || e2eRes.stderr || "exit " + String(e2eRes.exitCode))]
+        .filter(Boolean)
+        .join("\n");
+    } else if (e2eRes.timedOut || e2eEnobufs || (e2eRes.exitCode !== null && e2eRes.exitCode >= 125)) {
+      cases.set(E2E_CMD_TEST_ID, "error");
     } else if (e2eRes.exitCode === 0) {
       cases.set(E2E_CMD_TEST_ID, "pass");
-    } else if (isE2eCmdRuntimeError(e2eRes.stderr, e2eRes.stdout)) {
-      cases.set(E2E_CMD_TEST_ID, "error");
-    } else {
+    } else if (isE2eCmdPositiveAssertion(e2eRes.stderr, e2eRes.stdout)) {
       cases.set(E2E_CMD_TEST_ID, "assertion_failure");
+    } else {
+      cases.set(E2E_CMD_TEST_ID, "error");
     }
   }
 
   return {
     cases,
     collectionError,
-    timedOut: res.timedOut || e2eTimedOut,
-    exitCode: res.exitCode,
-    stderr: tamperNote ? (res.stderr ? res.stderr + "\n" + tamperNote : tamperNote) : res.stderr,
+    timedOut: res.timedOut,
+    exitCode: effectiveExitCode,
+    stderr: extraStderr ? (res.stderr ? res.stderr + "\n" + extraStderr : extraStderr) : res.stderr,
     infraError,
     harnessInfraError,
   };
@@ -481,9 +505,9 @@ export interface TransplantGradeOptions {
  *   immune to trivial-test padding, collection errors, skips, and timeouts.
  */
 export function isInfraFailureRun(run: VariantRunOutcome): boolean {
+  if (run.infraError !== undefined) return run.infraError;
   if (run.timedOut) return true;
-  if (run.exitCode === null || run.exitCode >= 125) return true;
-  if (run.infraError) return true;
+  if (run.exitCode === null || (run.exitCode >= 125 && run.exitCode <= 127)) return true;
   return false;
 }
 
@@ -550,11 +574,16 @@ export function computeAxis3FromRuns(input: {
     .filter(([, st]) => st === "pass")
     .map(([id]) => id)
     .sort();
+  const stageAFailed = [...input.stageARun.cases.entries()]
+    .filter(([, st]) => st !== "pass")
+    .map(([id]) => id)
+    .sort();
   const stageASet = new Set(stageAPassing);
 
   if (stageAPassing.length === 0) {
     return {
       stage_a_passing_ids: [],
+      stage_a_failed_ids: stageAFailed,
       gold_passing_ids: [],
       spec_divergence_ids: [],
       spec_divergence_rate: 0,
@@ -665,6 +694,7 @@ export function computeAxis3FromRuns(input: {
 
   return {
     stage_a_passing_ids: stageAPassing,
+    stage_a_failed_ids: stageAFailed,
     gold_passing_ids: goldPassing,
     spec_divergence_ids: specDivergenceIds,
     spec_divergence_rate: specDivergenceRate,
@@ -690,12 +720,21 @@ export function computeAxis3FromRuns(input: {
 export function gradeAxis3Transplant(opts: TransplantGradeOptions): Axis3Result {
   const testsDir = resolve(opts.agentTestsDir ?? opts.stageADir);
   const manifestPath = join(testsDir, "dtu-manifest.json");
-  if (!existsSync(manifestPath)) {
+  let manifestText: string | null;
+  try {
+    manifestText = readBoundedRegularFileNoFollow(manifestPath, 1024 * 1024);
+  } catch (err) {
+    throw new DtuError(
+      "E_DTU_MANIFEST",
+      "unsafe or unreadable dtu-manifest.json: " + (err instanceof Error ? err.message : String(err)),
+    );
+  }
+  if (manifestText === null) {
     throw new DtuError("E_DTU_MANIFEST", "missing dtu-manifest.json in " + testsDir);
   }
   let parsedJson: unknown;
   try {
-    parsedJson = JSON.parse(readFileSync(manifestPath, "utf8"));
+    parsedJson = JSON.parse(manifestText);
   } catch (err) {
     throw new DtuError("E_DTU_MANIFEST", "invalid JSON in dtu-manifest.json: " + (err instanceof Error ? err.message : String(err)));
   }
