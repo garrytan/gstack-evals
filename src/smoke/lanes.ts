@@ -267,7 +267,70 @@ async function weeklyStable(): Promise<SmokeTarget> {
   };
 }
 
+async function dtuE2e(): Promise<SmokeTarget> {
+  const { parseJunitReport } = await import("../scoring/dtu/transplant.ts");
+  const { collectDtuExposure } = await import("../scoring/dtu/exposure.ts");
+  const arms = ["none", "gstack-main", "gstack-dtu", "voxyz-e2e-only"] as const;
+  const parts = (arm: string): Part[] => {
+    if (arm === "none") return [];
+    if (arm === "gstack-main") return [{ in: "spec", text: "gstack=main" }];
+    if (arm === "gstack-dtu") return [{ in: "spec", text: "gstack=dtu" }, { in: "sent", text: "/digital-twin" }];
+    return [{ in: "spec", text: "prompt=voxyz-e2e-only" }];
+  };
+  return {
+    id: "dtu-e2e",
+    kind: "lane",
+    units: SMOKE_UNITS,
+    arms: [...arms],
+    start: (arm, u) => ({
+      send: {
+        provider: "anthropic",
+        model: "claude-opus-5-5",
+        prompt: u.statement + (arm === "gstack-dtu" ? "\n\nUse /digital-twin when verifying external service integrations." : ""),
+      },
+      spec: JSON.stringify({
+        arm,
+        gstack: arm === "gstack-main" ? "gstack=main" : arm === "gstack-dtu" ? "gstack=dtu" : null,
+        prompt: arm === "voxyz-e2e-only" ? "prompt=voxyz-e2e-only" : null,
+      }),
+    }),
+    reply: (arm) =>
+      arm === "gstack-dtu"
+        ? "Built local twin and behavioral E2E tests.\nE2E_RECEIPT: pass"
+        : "Fixed the service and updated tests.",
+    exposure: (s) => {
+      const markerErr = markerExposure([...arms], parts)(s);
+      if (markerErr) return markerErr;
+      if (s.arm === "gstack-dtu") {
+        const exp = collectDtuExposure({
+          arm: "gstack-dtu",
+          workDir: process.cwd(),
+          transcriptText: s.reply,
+          toolCalls: [{ name: "Skill", input: { skill: "digital-twin" } }],
+        });
+        if (!exp.skill_activated) return "dtu exposure detector did not record skill_activated";
+      }
+      return null;
+    },
+    grader: {
+      good: (u) =>
+        `<testsuites><testsuite name="pytest" tests="1" failures="0"><testcase classname="tests.test_e2e" name="test_${u.id.replaceAll("-", "_")}"/></testsuite></testsuites>`,
+      bad: () => "<testsuites><testsuite name=\"pytest\" tests=\"0\" errors=\"1\"></testsuite></testsuites>",
+      parse: (text) => {
+        const rep = parseJunitReport(text);
+        const passed = rep.cases.filter((c) => c.status === "pass").length;
+        return passed > 0 && rep.suiteErrors === 0
+          ? { ok: true, label: passed + " JUnit test(s) passed" }
+          : { ok: false, reason: "no passing JUnit cases (errors=" + rep.suiteErrors + ")" };
+      },
+    },
+    judge: null,
+    noJudge: "graded deterministically by offline black-box oracle and Gold-Swap Transplant",
+  };
+}
+
 export const LANE_TARGETS: Readonly<Record<string, () => Promise<SmokeTarget>>> = {
+  "dtu-e2e": dtuE2e,
   "eng-build": engBuild,
   "eng-planted": engPlanted,
   "harness-mechanics": harnessMechanics,

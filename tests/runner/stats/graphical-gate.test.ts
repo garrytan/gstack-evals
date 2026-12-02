@@ -261,7 +261,7 @@ describe("Top-to-bottom mutually exclusive R97 decision table (L1)", () => {
     const rep = evaluateDtuDecision({ ...data, integrity: CLEAN_INTEGRITY, options: { draws: 1000 } });
     expect(rep.row).toBe("1");
     expect(rep.action).toBe("DO_NOT_SHIP_CUT_CANDIDATE");
-    expect(rep.harm.confirmed_harm).toBe(true);
+    expect(rep.harm?.confirmed_harm).toBe(true);
   });
 
   test("Row 2a: KEEP_FULL_HYBRID when both components win and H3_voxyz proves superiority on Axis 2", () => {
@@ -274,8 +274,8 @@ describe("Top-to-bottom mutually exclusive R97 decision table (L1)", () => {
     const rep = evaluateDtuDecision({ ...data, integrity: CLEAN_INTEGRITY, options: { draws: 2000 } });
     expect(rep.row).toBe("2a");
     expect(rep.action).toBe("KEEP_FULL_HYBRID");
-    expect(rep.graph.rejected.H3_voxyz).toBe(true);
-    expect(rep.contrasts.beh_dtu_vs_main.domain_ci95).not.toBeNull();
+    expect(rep.graph?.rejected.H3_voxyz).toBe(true);
+    expect(rep.contrasts?.beh_dtu_vs_main.domain_ci95).not.toBeNull();
   });
 
   test("Row 2b (L1): KEEP_HYBRID_TIE_UNRESOLVED when controls beaten with no harm but Voxyz Axis 2 is noisy tie", () => {
@@ -304,7 +304,7 @@ describe("Top-to-bottom mutually exclusive R97 decision table (L1)", () => {
     const rep = evaluateDtuDecision({ ...data, integrity: CLEAN_INTEGRITY, options: { draws: 2000 } });
     expect(rep.row).toBe("3");
     expect(rep.action).toBe("SIMPLIFY_TO_E2E_FIRST");
-    expect(rep.voxyz_ni.all_ni_and_cost_le).toBe(true);
+    expect(rep.voxyz_ni?.all_ni_and_cost_le).toBe(true);
   });
 
   test("Row 4: TRIGGER_COMPONENT_ABLATION when ONLY E_behavior wins and E_resilience has no harm", () => {
@@ -367,5 +367,42 @@ describe("Interim look at t = 0.5 (N = 24)", () => {
     }));
     const rep = evaluateDtuInterimLook({ ...harmed, integrity: CLEAN_INTEGRITY, options: { draws: 1000 } });
     expect(rep.action).toBe("STOP_HARM");
+  });
+
+  test("prior_rejected persists interim rejections into final graph evaluation with recycled alpha", () => {
+    const withoutPrior = runDtuClosedGraph(
+      { H1_beh: 0.1, H2_beh: 0.005, H1_res: 0.005, H2_res: 0.005, H3_voxyz: 0.01 },
+      { look: "final" },
+    );
+    expect(withoutPrior.rejected.H1_beh).toBe(false);
+    expect(withoutPrior.rejected.H2_beh).toBe(false);
+    expect(withoutPrior.h3_unlocked).toBe(false);
+
+    const withPrior = runDtuClosedGraph(
+      { H1_beh: 0.1, H2_beh: 0.005, H1_res: 0.005, H2_res: 0.005, H3_voxyz: 0.01 },
+      { look: "final", prior_rejected: ["H1_beh"] },
+    );
+    expect(withPrior.rejected.H1_beh).toBe(true);
+    expect(withPrior.rejected.H2_beh).toBe(true);
+    expect(withPrior.h3_unlocked).toBe(true);
+    expect(withPrior.rejected.H3_voxyz).toBe(true);
+  });
+
+  test("Row 0 returns INCOMPLETE cleanly when an arm is missing units (never throws pairing error)", () => {
+    const data = makeCorpus(20, 1, () => ({
+      none: [0.3, 0.7, 0.3, 2.0],
+      main: [0.35, 0.7, 0.35, 2.2],
+      dtu: [0.85, 0.85, 0.85, 2.5],
+      voxyz: [0.8, 0.5, 0.8, 2.4],
+    }));
+    const rep = evaluateDtuDecision({
+      ...data,
+      dtu: data.dtu.slice(0, 17),
+      integrity: { ...CLEAN_INTEGRITY, max_ungraded_gap_rate: 0.15 },
+      options: { draws: 500 },
+    });
+    expect(rep.row).toBe("0");
+    expect(rep.action).toBe("INCOMPLETE");
+    expect(rep.contrasts).toBeNull();
   });
 });

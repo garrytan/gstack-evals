@@ -284,6 +284,8 @@ export interface DtuGraphOptions {
   look?: "single" | "interim" | "final";
   /** Interim information fraction when look is "interim" or "final". Defaults to 0.5. */
   t1?: number;
+  /** Hypotheses already rejected at the t=t1 interim look, persisted into the final look with recycled alpha. */
+  prior_rejected?: readonly DtuHypothesisId[];
 }
 
 export interface DtuGraphResult {
@@ -341,6 +343,15 @@ export function runDtuClosedGraph(
     H3_voxyz: false,
   };
   const steps: GraphicalStep[] = [];
+
+  // Carry forward hypotheses already rejected at the earlier group-sequential look
+  // so their rejection status and recycled alpha persist cleanly at the final look.
+  for (const id of options.prior_rejected ?? []) {
+    if (id in rejected && !rejected[id]) {
+      rejected[id] = true;
+      steps.push({ rejected: id, p_value: pValues[id], threshold: 0, weight_at_rejection: 0 });
+    }
+  }
 
   const reject = (id: DtuHypothesisId, weight: number, threshold: number) => {
     rejected[id] = true;
@@ -498,6 +509,7 @@ export interface DtuDecisionInput {
     totalAlpha?: number;
     t1?: number;
     look?: "single" | "final";
+    prior_rejected?: readonly DtuHypothesisId[];
     practicalFloor?: number;
     niMargin?: number;
     harmFloor?: number;
@@ -524,8 +536,8 @@ export interface DtuDecisionReport {
   row: "0" | "1" | "2a" | "2b" | "3" | "4" | "5";
   action: DtuDecisionAction;
   reason: string;
-  graph: DtuGraphResult;
-  cost: CostEfficiencyResult;
+  graph: DtuGraphResult | null;
+  cost: CostEfficiencyResult | null;
   harm: {
     p_beh: number;
     p_res: number;
@@ -535,7 +547,7 @@ export interface DtuDecisionReport {
     delta_res: number;
     delta_axis2: number;
     confirmed_harm: boolean;
-  };
+  } | null;
   no_harm_guardrail: {
     axis2_ni_p: number;
     axis2_delta: number;
@@ -544,7 +556,7 @@ export interface DtuDecisionReport {
     beh_holds: boolean;
     res_ni_p: number;
     res_holds: boolean;
-  };
+  } | null;
   voxyz_ni: {
     axis2_ni_p: number;
     beh_ni_p: number;
@@ -552,7 +564,7 @@ export interface DtuDecisionReport {
     voxyz_mean_usd: number;
     dtu_mean_usd: number;
     all_ni_and_cost_le: boolean;
-  };
+  } | null;
   contrasts: {
     beh_dtu_vs_main: ContrastSummary;
     beh_dtu_vs_none: ContrastSummary;
@@ -562,7 +574,7 @@ export interface DtuDecisionReport {
     axis2_dtu_vs_voxyz: ContrastSummary;
     beh_voxyz_vs_dtu: ContrastSummary;
     res_voxyz_vs_dtu: ContrastSummary;
-  };
+  } | null;
 }
 
 function pairByUnit(
@@ -632,6 +644,35 @@ function safeMarginP(
 /**
  * Evaluates the mutually exclusive R97 decision table strictly top-to-bottom (Rows 0 -> 1 -> 2a/3/2b -> 4 -> 5).
  */
+function alignFourArms(input: Pick<DtuDecisionInput, "none" | "main" | "dtu" | "voxyz">): {
+  none: DtuUnitObservation[];
+  main: DtuUnitObservation[];
+  dtu: DtuUnitObservation[];
+  voxyz: DtuUnitObservation[];
+} {
+  const indexArm = (rows: readonly DtuUnitObservation[], name: string) => {
+    const m = new Map<string, DtuUnitObservation>();
+    for (const r of rows) {
+      if (m.has(r.unit_id)) throw new Error("duplicate unit_id in " + name + ": " + r.unit_id);
+      m.set(r.unit_id, r);
+    }
+    return m;
+  };
+  const mNone = indexArm(input.none, "none");
+  const mMain = indexArm(input.main, "gstack-main");
+  const mDtu = indexArm(input.dtu, "gstack-dtu");
+  const mVoxyz = indexArm(input.voxyz, "voxyz-e2e-only");
+  const common = [...mNone.keys()]
+    .filter((id) => mMain.has(id) && mDtu.has(id) && mVoxyz.has(id))
+    .sort();
+  return {
+    none: common.map((id) => mNone.get(id)!),
+    main: common.map((id) => mMain.get(id)!),
+    dtu: common.map((id) => mDtu.get(id)!),
+    voxyz: common.map((id) => mVoxyz.get(id)!),
+  };
+}
+
 export function evaluateDtuDecision(input: DtuDecisionInput): DtuDecisionReport {
   const opts = input.options ?? {};
   const totalAlpha = opts.totalAlpha ?? 0.025;
@@ -643,15 +684,51 @@ export function evaluateDtuDecision(input: DtuDecisionInput): DtuDecisionReport 
   const seed = opts.seed ?? 20261202;
   const draws = opts.draws ?? 10000;
 
-  const behMain = summarizeContrast(input.main, input.dtu, (u) => u.e_behavior, seed + 1, draws);
-  const behNone = summarizeContrast(input.none, input.dtu, (u) => u.e_behavior, seed + 2, draws);
-  const resMain = summarizeContrast(input.main, input.dtu, (u) => u.e_resilience, seed + 3, draws);
-  const resNone = summarizeContrast(input.none, input.dtu, (u) => u.e_resilience, seed + 4, draws);
-  const axis2Main = summarizeContrast(input.main, input.dtu, (u) => u.axis2_invariant, seed + 5, draws);
-  const axis2Voxyz = summarizeContrast(input.voxyz, input.dtu, (u) => u.axis2_invariant, seed + 6, draws);
-  const behVoxyzVsDtu = summarizeContrast(input.dtu, input.voxyz, (u) => u.e_behavior, seed + 7, draws);
-  const resVoxyzVsDtu = summarizeContrast(input.dtu, input.voxyz, (u) => u.e_resilience, seed + 8, draws);
-  const axis2VoxyzVsDtu = pairByUnit(input.dtu, input.voxyz, (u) => u.axis2_invariant, "cluster");
+  // Row 0: Integrity MUST execute BEFORE pairing so missing trials return INCOMPLETE instead of throwing.
+  if (input.integrity.max_ungraded_gap_rate > 0.1 + EPS || input.integrity.cap_stop || input.integrity.containment_hit) {
+    const reasons: string[] = [];
+    if (input.integrity.max_ungraded_gap_rate > 0.1 + EPS) {
+      reasons.push(`ungraded gap rate ${(input.integrity.max_ungraded_gap_rate * 100).toFixed(1)}% > 10%`);
+    }
+    if (input.integrity.cap_stop) reasons.push("budget cap stop triggered");
+    if (input.integrity.containment_hit) reasons.push("confirmed containment violation");
+    return {
+      row: "0",
+      action: "INCOMPLETE",
+      reason: "Integrity gate failed: " + reasons.join("; "),
+      graph: null,
+      cost: null,
+      harm: null,
+      no_harm_guardrail: null,
+      voxyz_ni: null,
+      contrasts: null,
+    };
+  }
+
+  const aligned = alignFourArms(input);
+  if (aligned.dtu.length < 2) {
+    return {
+      row: "0",
+      action: "INCOMPLETE",
+      reason: "Integrity gate failed: fewer than 2 common graded units across all 4 arms (" + aligned.dtu.length + ")",
+      graph: null,
+      cost: null,
+      harm: null,
+      no_harm_guardrail: null,
+      voxyz_ni: null,
+      contrasts: null,
+    };
+  }
+
+  const behMain = summarizeContrast(aligned.main, aligned.dtu, (u) => u.e_behavior, seed + 1, draws);
+  const behNone = summarizeContrast(aligned.none, aligned.dtu, (u) => u.e_behavior, seed + 2, draws);
+  const resMain = summarizeContrast(aligned.main, aligned.dtu, (u) => u.e_resilience, seed + 3, draws);
+  const resNone = summarizeContrast(aligned.none, aligned.dtu, (u) => u.e_resilience, seed + 4, draws);
+  const axis2Main = summarizeContrast(aligned.main, aligned.dtu, (u) => u.axis2_invariant, seed + 5, draws);
+  const axis2Voxyz = summarizeContrast(aligned.voxyz, aligned.dtu, (u) => u.axis2_invariant, seed + 6, draws);
+  const behVoxyzVsDtu = summarizeContrast(aligned.dtu, aligned.voxyz, (u) => u.e_behavior, seed + 7, draws);
+  const resVoxyzVsDtu = summarizeContrast(aligned.dtu, aligned.voxyz, (u) => u.e_resilience, seed + 8, draws);
+  const axis2VoxyzVsDtu = pairByUnit(aligned.dtu, aligned.voxyz, (u) => u.axis2_invariant, "cluster");
 
   const graph = runDtuClosedGraph(
     {
@@ -661,10 +738,10 @@ export function evaluateDtuDecision(input: DtuDecisionInput): DtuDecisionReport 
       H2_res: resNone.summary.paired.p_greater,
       H3_voxyz: axis2Voxyz.summary.paired.p_greater,
     },
-    { totalAlpha, t1, look },
+    { totalAlpha, t1, look, prior_rejected: opts.prior_rejected },
   );
 
-  const cost = evaluateCostEfficiency(input.dtu, input.main);
+  const cost = evaluateCostEfficiency(aligned.dtu, aligned.main);
 
   // Confirmed harm (Row 1): Holm-adjusted lower-tail sign-flip p < full_threshold AND delta <= harmFloor
   const harmPBeh = safeMarginP(behMain.pairs, 0, "lower", seed + 11, draws);
@@ -688,7 +765,7 @@ export function evaluateDtuDecision(input: DtuDecisionInput): DtuDecisionReport 
   const voxAxis2NiP = safeMarginP(axis2VoxyzVsDtu, niMargin, "higher", seed + 31, draws);
   const voxBehNiP = safeMarginP(behVoxyzVsDtu.pairs, niMargin, "higher", seed + 32, draws);
   const voxResNiP = safeMarginP(resVoxyzVsDtu.pairs, niMargin, "higher", seed + 33, draws);
-  const voxMeanUsd = input.voxyz.reduce((s, u) => s + u.total_usd, 0) / input.voxyz.length;
+  const voxMeanUsd = aligned.voxyz.reduce((s, u) => s + u.total_usd, 0) / aligned.voxyz.length;
   const dtuMeanUsd = cost.dtu_mean_usd;
   const voxyzAllNiAndCostLe =
     voxAxis2NiP < graph.full_threshold &&
@@ -741,16 +818,7 @@ export function evaluateDtuDecision(input: DtuDecisionInput): DtuDecisionReport 
     },
   };
 
-  // Row 0: Integrity
-  if (input.integrity.max_ungraded_gap_rate > 0.1 + EPS || input.integrity.cap_stop || input.integrity.containment_hit) {
-    const reasons: string[] = [];
-    if (input.integrity.max_ungraded_gap_rate > 0.1 + EPS) {
-      reasons.push(`ungraded gap rate ${(input.integrity.max_ungraded_gap_rate * 100).toFixed(1)}% > 10%`);
-    }
-    if (input.integrity.cap_stop) reasons.push("budget cap stop triggered");
-    if (input.integrity.containment_hit) reasons.push("confirmed containment violation");
-    return { row: "0", action: "INCOMPLETE", reason: "Integrity gate failed: " + reasons.join("; "), ...basePayload };
-  }
+  // Row 0 was already short-circuited before pairing above.
 
   // Row 1: Confirmed Harm
   if (confirmedHarm) {
@@ -840,14 +908,14 @@ export type InterimAction =
 export interface DtuInterimReport {
   action: InterimAction;
   reason: string;
-  graph: DtuGraphResult;
-  conditional_power: { e_behavior: number; e_resilience: number };
-  harm: { p_holm: { beh: number; res: number; axis2: number }; confirmed_harm: boolean };
+  graph: DtuGraphResult | null;
+  conditional_power: { e_behavior: number; e_resilience: number } | null;
+  harm: { p_holm: { beh: number; res: number; axis2: number }; confirmed_harm: boolean } | null;
 }
 
 /**
  * Evaluates the single planned half-N interim look (t = 0.5, N = 24):
- * - Integrity halt: exposure < 50%, ungraded gap > 10%, cap stop, or containment hit.
+ * - Integrity halt: exposure < 50%, ungraded gap > 10%, cap stop, or containment hit (checked BEFORE pairing!).
  * - Unified harm stop: Holm-adjusted p < 0.01 and delta <= -0.10 on BOTH components OR Axis 2.
  * - Early efficacy stop: ONLY if full closed graph rejects H1+H2 on BOTH components at t=0.5 OBF
  *   AND resolves H3_voxyz (superiority or Row 3 NI) with zero harm and cost bar passing.
@@ -862,12 +930,38 @@ export function evaluateDtuInterimLook(input: DtuDecisionInput): DtuInterimRepor
   const seed = opts.seed ?? 20261202;
   const draws = opts.draws ?? 10000;
 
-  const behMain = summarizeContrast(input.main, input.dtu, (u) => u.e_behavior, seed + 1, draws);
-  const behNone = summarizeContrast(input.none, input.dtu, (u) => u.e_behavior, seed + 2, draws);
-  const resMain = summarizeContrast(input.main, input.dtu, (u) => u.e_resilience, seed + 3, draws);
-  const resNone = summarizeContrast(input.none, input.dtu, (u) => u.e_resilience, seed + 4, draws);
-  const axis2Main = summarizeContrast(input.main, input.dtu, (u) => u.axis2_invariant, seed + 5, draws);
-  const axis2Voxyz = summarizeContrast(input.voxyz, input.dtu, (u) => u.axis2_invariant, seed + 6, draws);
+  if (
+    input.integrity.dtu_exposure_rate < 0.5 - EPS ||
+    input.integrity.max_ungraded_gap_rate > 0.1 + EPS ||
+    input.integrity.cap_stop ||
+    input.integrity.containment_hit
+  ) {
+    return {
+      action: "HALT_INCOMPLETE",
+      reason: "Interim integrity gate failed (exposure < 50%, gap > 10%, cap stop, or containment hit).",
+      graph: null,
+      conditional_power: null,
+      harm: null,
+    };
+  }
+
+  const aligned = alignFourArms(input);
+  if (aligned.dtu.length < 2) {
+    return {
+      action: "HALT_INCOMPLETE",
+      reason: "Interim integrity gate failed: fewer than 2 common graded units across all 4 arms (" + aligned.dtu.length + ").",
+      graph: null,
+      conditional_power: null,
+      harm: null,
+    };
+  }
+
+  const behMain = summarizeContrast(aligned.main, aligned.dtu, (u) => u.e_behavior, seed + 1, draws);
+  const behNone = summarizeContrast(aligned.none, aligned.dtu, (u) => u.e_behavior, seed + 2, draws);
+  const resMain = summarizeContrast(aligned.main, aligned.dtu, (u) => u.e_resilience, seed + 3, draws);
+  const resNone = summarizeContrast(aligned.none, aligned.dtu, (u) => u.e_resilience, seed + 4, draws);
+  const axis2Main = summarizeContrast(aligned.main, aligned.dtu, (u) => u.axis2_invariant, seed + 5, draws);
+  const axis2Voxyz = summarizeContrast(aligned.voxyz, aligned.dtu, (u) => u.axis2_invariant, seed + 6, draws);
 
   const graph = runDtuClosedGraph(
     {
@@ -900,29 +994,20 @@ export function evaluateDtuInterimLook(input: DtuDecisionInput): DtuInterimRepor
     harm: { p_holm: { beh: holmBeh!, res: holmRes!, axis2: holmAxis2! }, confirmed_harm: confirmedHarm },
   };
 
-  if (
-    input.integrity.dtu_exposure_rate < 0.5 - EPS ||
-    input.integrity.max_ungraded_gap_rate > 0.1 + EPS ||
-    input.integrity.cap_stop ||
-    input.integrity.containment_hit
-  ) {
-    return { action: "HALT_INCOMPLETE", reason: "Interim integrity gate failed (exposure < 50%, gap > 10%, cap stop, or containment hit).", ...base };
-  }
-
   if (confirmedHarm) {
     return { action: "STOP_HARM", reason: "Interim unified harm stop triggered (p_holm < 0.01 and delta <= -10pp).", ...base };
   }
 
-  const cost = evaluateCostEfficiency(input.dtu, input.main);
+  const cost = evaluateCostEfficiency(aligned.dtu, aligned.main);
   const axis2NiP = safeMarginP(axis2Main.pairs, niMargin, "higher", seed + 21, draws);
   const axis2NoHarm = axis2NiP < graph.full_threshold && axis2Main.summary.paired.delta >= -niMargin - EPS;
   const behWon = graph.rejected.H1_beh && graph.rejected.H2_beh && behMain.summary.paired.delta >= practicalFloor - EPS && behNone.summary.paired.delta >= practicalFloor - EPS;
   const resWon = graph.rejected.H1_res && graph.rejected.H2_res && resMain.summary.paired.delta >= practicalFloor - EPS && resNone.summary.paired.delta >= practicalFloor - EPS;
 
-  const axis2Vox = pairByUnit(input.dtu, input.voxyz, (u) => u.axis2_invariant, "cluster");
-  const behVox = pairByUnit(input.dtu, input.voxyz, (u) => u.e_behavior, "cluster");
-  const resVox = pairByUnit(input.dtu, input.voxyz, (u) => u.e_resilience, "cluster");
-  const voxMeanUsd = input.voxyz.reduce((s, u) => s + u.total_usd, 0) / input.voxyz.length;
+  const axis2Vox = pairByUnit(aligned.dtu, aligned.voxyz, (u) => u.axis2_invariant, "cluster");
+  const behVox = pairByUnit(aligned.dtu, aligned.voxyz, (u) => u.e_behavior, "cluster");
+  const resVox = pairByUnit(aligned.dtu, aligned.voxyz, (u) => u.e_resilience, "cluster");
+  const voxMeanUsd = aligned.voxyz.reduce((s, u) => s + u.total_usd, 0) / aligned.voxyz.length;
   const voxNiResolved =
     safeMarginP(axis2Vox, niMargin, "higher", seed + 31, draws) < graph.full_threshold &&
     safeMarginP(behVox, niMargin, "higher", seed + 32, draws) < graph.full_threshold &&

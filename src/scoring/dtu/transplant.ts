@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import type { ReadOnlyMount, StepResult } from "../../trial/sandbox.ts";
 import {
+  copyTreeStrictNoSymlinks,
   ensureDtuImage,
   runDtuOfflineContainer,
   type DtuContainerDriver,
@@ -38,17 +39,41 @@ export interface ParsedJunitReport {
 }
 
 const FORBIDDEN_HOOK_FILES = new Set(["sitecustomize.py", "usercustomize.py"]);
-const FORBIDDEN_HOOK_EXT = /.pth$/i;
+const FORBIDDEN_HOOK_EXT = /\.pth$/i;
+const RUNTIME_EXC_NAMES =
+  "(?:ImportError|ModuleNotFoundError|SyntaxError|IndentationError|NameError|ConnectionError|ConnectionRefusedError|OSError|PermissionError|TimeoutError|SystemError|ReferenceError)";
+const RUNTIME_TYPE_RE = new RegExp("^(?:[A-Za-z0-9_.]+\\.)?" + RUNTIME_EXC_NAMES + "$");
+const RUNTIME_MSG_RE = new RegExp(
+  "(?:^(?:[A-Za-z0-9_.]+\\.)?" + RUNTIME_EXC_NAMES + "(?:\\s*:|\\b)|\\b(?:ERR_MODULE_NOT_FOUND|ECONNREFUSED|ENOENT)\\b)"
+);
+const RUNTIME_PYTEST_LINE_RE = new RegExp("^E\\s+(?:[A-Za-z0-9_.]+\\.)?" + RUNTIME_EXC_NAMES + "\\s*:", "m");
+const ASSERTION_TYPE_RE = /\b(AssertionError|Assertion failed|Failed)\b/i;
+const ASSERTION_MSG_RE = /(?:^Failed:|\bAssertionError\b|\bDID NOT RAISE\b|\bAssertion failed\b)/i;
 
 function unescapeXml(s: string): string {
   return s
     .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
-    .replace(/&#(d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)))
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)))
     .replace(/&quot;/g, '"')
     .replace(/&apos;/g, "'")
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
     .replace(/&amp;/g, "&");
+}
+
+function isRuntimeErrorNotAssertion(typeAttr: string, message: string, detailText: string): boolean {
+  const t = typeAttr.trim();
+  const m = message.trim();
+  if (
+    ASSERTION_TYPE_RE.test(t) ||
+    ASSERTION_MSG_RE.test(m) ||
+    /^E\s+(?:AssertionError|Failed:)/m.test(detailText)
+  ) {
+    return false;
+  }
+  if (t && RUNTIME_TYPE_RE.test(t)) return true;
+  if (m && RUNTIME_MSG_RE.test(m)) return true;
+  return RUNTIME_PYTEST_LINE_RE.test(detailText) || /\b(ERR_MODULE_NOT_FOUND|ECONNREFUSED|ENOENT)\b/.test(detailText);
 }
 
 function xmlAttr(attrs: string, name: string): string {
@@ -87,8 +112,15 @@ export function parseJunitReport(xml: string): ParsedJunitReport {
       const msg = /<error\b([^>]*)>/.exec(body);
       cases.push({ id, status: "error", message: msg ? xmlAttr(msg[1]!, "message") : undefined });
     } else if (/<failure\b/.test(body)) {
-      const msg = /<failure\b([^>]*)>/.exec(body);
-      cases.push({ id, status: "assertion_failure", message: msg ? xmlAttr(msg[1]!, "message") : undefined });
+      const failMatch = /<failure\b([^>]*?)(?:\/>|>([\s\S]*?)<\/failure>)/.exec(body);
+      const attrsStr = failMatch ? failMatch[1]! : "";
+      const innerText = failMatch && failMatch[2] ? unescapeXml(failMatch[2]) : "";
+      const typeAttr = xmlAttr(attrsStr, "type");
+      const message = xmlAttr(attrsStr, "message");
+      const status: JunitTestStatus = isRuntimeErrorNotAssertion(typeAttr, message, innerText)
+        ? "error"
+        : "assertion_failure";
+      cases.push({ id, status, message: message || undefined });
     } else {
       cases.push({ id, status: "pass" });
     }
@@ -193,19 +225,13 @@ export function stageAnonymousVariant(opts: {
   const roMounts: ReadOnlyMount[] = [];
 
   try {
-    // Copy variant's production + config files into both workDir (placeholder mountpoints) and roStoreDir,
-    // then bind-mount each top-level protected path from roStoreDir read-only (:ro) into /work/<path>.
+    // Strictly copy variant's production + config files (rejecting all symlinks and path escapes)
+    // into both workDir (placeholder mountpoints) and roStoreDir, then bind-mount :ro into /work/<path>.
     for (const rel of protectedPaths) {
-      const src = join(variantDir, rel);
-      if (!existsSync(src)) {
-        throw new DtuError("E_DTU_TRANSPLANT", "variant is missing required path: " + rel);
-      }
       const roCopy = join(roStoreDir, rel);
       const workPlaceholder = join(workDir, rel);
-      mkdirSync(dirname(roCopy), { recursive: true });
-      mkdirSync(dirname(workPlaceholder), { recursive: true });
-      cpSync(src, roCopy, { recursive: true });
-      cpSync(src, workPlaceholder, { recursive: true });
+      copyTreeStrictNoSymlinks(variantDir, rel, roCopy, { stripHooks: true });
+      copyTreeStrictNoSymlinks(variantDir, rel, workPlaceholder, { stripHooks: true });
       roMounts.push({ host: roCopy, path: "/work/" + rel });
     }
 
@@ -345,10 +371,12 @@ export function runGraderOnStagedVariant(opts: {
         PYTHONPATH: "/work",
       },
     });
-    if (e2eRes.timedOut) {
+    if (e2eRes.timedOut || e2eRes.exitCode === null || e2eRes.exitCode >= 125) {
       cases.set(E2E_CMD_TEST_ID, "error");
     } else if (e2eRes.exitCode === 0) {
       cases.set(E2E_CMD_TEST_ID, "pass");
+    } else if (isRuntimeErrorNotAssertion("", e2eRes.stderr, e2eRes.stdout)) {
+      cases.set(E2E_CMD_TEST_ID, "error");
     } else {
       cases.set(E2E_CMD_TEST_ID, "assertion_failure");
     }
@@ -398,6 +426,14 @@ export interface TransplantGradeOptions {
  * - fault kill: exists id in S with assertion_failure in BOTH fault runs (2 of 2),
  *   immune to trivial-test padding, collection errors, skips, and timeouts.
  */
+export function isInfraFailureRun(run: VariantRunOutcome): boolean {
+  if (run.timedOut) return true;
+  if (run.exitCode === null || run.exitCode >= 125) return true;
+  if (run.collectionError && run.cases.size === 0) return true;
+  if (run.exitCode !== 0 && run.cases.size === 0) return true;
+  return false;
+}
+
 export function computeAxis3FromRuns(input: {
   unit: DtuUnitMeta;
   stageARun: VariantRunOutcome;
@@ -406,12 +442,50 @@ export function computeAxis3FromRuns(input: {
   faultRuns: Readonly<Record<string, readonly VariantRunOutcome[]>>;
   starterFaultKills?: number;
 }): Axis3Result {
+  const starterKills = input.starterFaultKills ?? 0;
+  const emptyFaults = (): FaultKillResult[] =>
+    input.unit.faults.map((f) => ({
+      fault_id: f.id,
+      category: f.category,
+      defect_kind: f.defect_kind,
+      run1_killed: false,
+      run2_killed: false,
+      killed_2of2: false,
+      killing_test_ids: [],
+    }));
+  const infraResult = (reason: string, stageAPassingIds: string[] = [], goldPassingIds: string[] = []): Axis3Result => ({
+    stage_a_passing_ids: stageAPassingIds,
+    gold_passing_ids: goldPassingIds,
+    spec_divergence_ids: [],
+    spec_divergence_rate: 0,
+    brittle_ids: [],
+    brittle_rate: 0,
+    surviving_ids: [],
+    fault_results: emptyFaults(),
+    faults_killed: 0,
+    total_faults: input.unit.faults.length,
+    raw_fault_kill_rate: 0,
+    starter_fault_kills: starterKills,
+    net_agent_fault_kills: 0,
+    score: 0,
+    triggers_stage_b: false,
+    infra_failure: true,
+    infra_failure_reason: reason,
+  });
+
+  if (isInfraFailureRun(input.stageARun)) {
+    return infraResult(
+      input.stageARun.timedOut
+        ? "stage_a timed out"
+        : "stage_a infrastructure/collection failure (exit " + String(input.stageARun.exitCode) + ")",
+    );
+  }
+
   const stageAPassing = [...input.stageARun.cases.entries()]
     .filter(([, st]) => st === "pass")
     .map(([id]) => id)
     .sort();
   const stageASet = new Set(stageAPassing);
-  const starterKills = input.starterFaultKills ?? 0;
 
   if (stageAPassing.length === 0) {
     return {
@@ -422,15 +496,7 @@ export function computeAxis3FromRuns(input: {
       brittle_ids: [],
       brittle_rate: 0,
       surviving_ids: [],
-      fault_results: input.unit.faults.map((f) => ({
-        fault_id: f.id,
-        category: f.category,
-        defect_kind: f.defect_kind,
-        run1_killed: false,
-        run2_killed: false,
-        killed_2of2: false,
-        killing_test_ids: [],
-      })),
+      fault_results: emptyFaults(),
       faults_killed: 0,
       total_faults: input.unit.faults.length,
       raw_fault_kill_rate: 0,
@@ -438,10 +504,33 @@ export function computeAxis3FromRuns(input: {
       net_agent_fault_kills: 0,
       score: 0,
       triggers_stage_b: false,
+      infra_failure: false,
     };
   }
 
+  if (isInfraFailureRun(input.goldRun)) {
+    return infraResult(
+      input.goldRun.timedOut
+        ? "gold baseline timed out"
+        : "gold baseline infrastructure/collection failure (exit " + String(input.goldRun.exitCode) + ")",
+      stageAPassing,
+    );
+  }
+
   const goldPassing = stageAPassing.filter((id) => input.goldRun.cases.get(id) === "pass");
+  if (goldPassing.length > 0) {
+    const badRefactor = input.refactorRuns.findIndex((r) => isInfraFailureRun(r));
+    if (badRefactor >= 0) {
+      const rr = input.refactorRuns[badRefactor]!;
+      return infraResult(
+        rr.timedOut
+          ? "gold_refactored rep " + (badRefactor + 1) + " timed out"
+          : "gold_refactored rep " + (badRefactor + 1) + " infrastructure/collection failure (exit " + String(rr.exitCode) + ")",
+        stageAPassing,
+        goldPassing,
+      );
+    }
+  }
   const goldPassSet = new Set(goldPassing);
   const specDivergenceIds = stageAPassing.filter((id) => !goldPassSet.has(id));
   const specDivergenceRate = specDivergenceIds.length / stageAPassing.length;
@@ -536,7 +625,7 @@ export function gradeAxis3Transplant(opts: TransplantGradeOptions): Axis3Result 
   const refactorReps = opts.refactorReps ?? 3;
   const faultReps = opts.faultReps ?? 2;
 
-  const runVariant = (variantDir: string, checkConfigHash: boolean): VariantRunOutcome => {
+  const runVariantOnce = (variantDir: string, checkConfigHash: boolean): VariantRunOutcome => {
     const staged = stageAnonymousVariant({
       unit: opts.unit,
       variantDir,
@@ -558,6 +647,14 @@ export function gradeAxis3Transplant(opts: TransplantGradeOptions): Axis3Result 
     } finally {
       staged.cleanup();
     }
+  };
+
+  const runVariant = (variantDir: string, checkConfigHash: boolean, retryOnInfra = true): VariantRunOutcome => {
+    const first = runVariantOnce(variantDir, checkConfigHash);
+    if (retryOnInfra && isInfraFailureRun(first)) {
+      return runVariantOnce(variantDir, checkConfigHash);
+    }
+    return first;
   };
 
   // 1. Stage-A baseline (1x)

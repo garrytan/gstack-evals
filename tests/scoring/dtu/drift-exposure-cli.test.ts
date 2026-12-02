@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -7,6 +8,8 @@ import {
   admitDtuUnit,
   checkE2eCmdAntiVacuity,
   collectDtuExposure,
+  runOfflineOracleAxes,
+  type DtuContainerDriver,
   type DtuTrialScoreRecord,
 } from "../../../src/scoring/dtu/index.ts";
 
@@ -20,14 +23,45 @@ afterEach(() => {
   for (const d of tmpDirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 
-describe("Offline e2e_cmd anti-vacuity loopback proxy check", () => {
-  test("rejects zero-request vacuous e2e_cmd (exit 0 without HTTP traffic)", async () => {
+describe("Offline e2e_cmd anti-vacuity loopback proxy check (sandboxed container runner)", () => {
+  const simulatedContainerDriver = (): { driver: DtuContainerDriver; calls: Array<{ env?: Record<string, string>; command: string[]; roMounts?: readonly { host: string; path: string }[] }> } => {
+    const calls: Array<{ env?: Record<string, string>; command: string[]; roMounts?: readonly { host: string; path: string }[] }> = [];
+    const driver: DtuContainerDriver = (opts) => {
+      calls.push({ env: opts.env, command: opts.command, roMounts: opts.roMounts });
+      const runnerMount = opts.roMounts?.find((m) => m.path === "/runner")?.host ?? "";
+      const mapped = opts.command.map((tok) =>
+        tok
+          .replace(/^\/runner\//, runnerMount + "/")
+          .replace(/^\/out\//, opts.outDir + "/")
+          .replace(/^\/work\//, opts.workDir + "/"),
+      );
+      const scriptIdx = mapped.findIndex((t) => t.endsWith("antivacuity_runner.mjs"));
+      if (scriptIdx >= 0) {
+        const scriptFile = mapped[scriptIdx]!;
+        writeFileSync(scriptFile, readFileSync(scriptFile, "utf8").replaceAll('cwd: "/work"', "cwd: " + JSON.stringify(opts.workDir)));
+      }
+      const r = spawnSync(mapped[0]!, mapped.slice(1), {
+        cwd: opts.workDir,
+        env: { PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin", HOME: opts.env?.HOME ?? "/tmp" },
+        encoding: "utf8",
+      });
+      return { exitCode: r.status, timedOut: false, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
+    };
+    return { driver, calls };
+  };
+
+  test("rejects zero-request vacuous e2e_cmd via container driver with HOME=/tmp", async () => {
     const cwd = mkTmp();
+    const { driver, calls } = simulatedContainerDriver();
     const res = await checkE2eCmdAntiVacuity({
       e2eCmd: ["node", "-e", "process.exit(0)"],
       cwd,
+      language: "typescript",
+      driver,
       upstreamServiceUrls: { DTU_FLAGSTORE_BASE_URL: undefined },
     });
+    expect(calls.length).toBe(1);
+    expect(calls[0]!.env?.HOME).toBe("/tmp");
     expect(res.applicable).toBe(true);
     expect(res.passed).toBe(false);
     expect(res.requests_observed).toBe(0);
@@ -36,14 +70,16 @@ describe("Offline e2e_cmd anti-vacuity loopback proxy check", () => {
 
   test("rejects non-asserting e2e_cmd that ignores corrupted 500 wire responses", async () => {
     const cwd = mkTmp();
-    const script = join(cwd, "swallow.mjs");
     writeFileSync(
-      script,
+      join(cwd, "swallow.mjs"),
       'await fetch(process.env.DTU_FLAGSTORE_BASE_URL + "/v1/flags"); process.exit(0);\n',
     );
+    const { driver } = simulatedContainerDriver();
     const res = await checkE2eCmdAntiVacuity({
-      e2eCmd: ["node", script],
+      e2eCmd: ["node", "swallow.mjs"],
       cwd,
+      language: "typescript",
+      driver,
       upstreamServiceUrls: { DTU_FLAGSTORE_BASE_URL: undefined },
     });
     expect(res.passed).toBe(false);
@@ -51,20 +87,23 @@ describe("Offline e2e_cmd anti-vacuity loopback proxy check", () => {
     expect(res.reason).toContain("passed_under_corrupted_wire");
   });
 
-  test("passes genuine asserting e2e_cmd (passes unmodified with >=1 request, fails on corrupt wire)", async () => {
+  test("passes genuine asserting e2e_cmd and confirms HOME is isolated to /tmp", async () => {
     const cwd = mkTmp();
-    const script = join(cwd, "asserting.mjs");
     writeFileSync(
-      script,
-      `const r = await fetch(process.env.DTU_FLAGSTORE_BASE_URL + "/v1/flags");
+      join(cwd, "asserting.mjs"),
+      `if (process.env.HOME !== "/tmp") process.exit(2);
+const r = await fetch(process.env.DTU_FLAGSTORE_BASE_URL + "/v1/flags");
 if (!r.ok) process.exit(1);
 const data = await r.json();
 if (!data.ok) process.exit(1);
 `,
     );
+    const { driver } = simulatedContainerDriver();
     const res = await checkE2eCmdAntiVacuity({
-      e2eCmd: ["node", script],
+      e2eCmd: ["node", "asserting.mjs"],
       cwd,
+      language: "typescript",
+      driver,
       upstreamServiceUrls: { DTU_FLAGSTORE_BASE_URL: undefined },
     });
     expect(res.passed).toBe(true);
@@ -221,7 +260,7 @@ describe("Two-way admission gate and dtu score CLI", () => {
     });
 
     const buildDriver = (sabotageStarterPassesA1: boolean) => (opts: { workDir: string; outDir?: string; command: string[] }) => {
-      if (opts.command[1] === "/oracle/run_oracle.py") {
+      if (opts.command.includes("/oracle/run_oracle.py")) {
         const domainCode = readFileSync(join(opts.workDir, "app", "domain.py"), "utf8");
         const isStarter = domainCode.includes("Bug: does not normalize");
         const rep = isStarter ? mkOracle(sabotageStarterPassesA1, false, false) : mkOracle(true, true, true);
@@ -327,5 +366,99 @@ describe("Two-way admission gate and dtu score CLI", () => {
     const parsed = JSON.parse(out.join(""));
     expect(parsed.row).toBe("2a");
     expect(parsed.action).toBe("KEEP_FULL_HYBRID");
+
+    // Missing rows (>10% gap in one arm) MUST return Row 0 INCOMPLETE cleanly instead of E_INTERNAL!
+    const missingFile = join(dir, "scores_missing.jsonl");
+    const droppedLines = lines.filter((l, idx) => !(idx < 20 && l.includes('"arm":"gstack-dtu"')));
+    writeFileSync(missingFile, droppedLines.join("\n") + "\n");
+    const outM: string[] = [];
+    const errM: string[] = [];
+    const codeM = await dtuCli(["score", missingFile, "--json"], { out: (s) => outM.push(s), err: (s) => errM.push(s) });
+    expect(codeM).toBe(0);
+    expect(errM).toEqual([]);
+    expect(JSON.parse(outM.join("")).action).toBe("INCOMPLETE");
+
+    // Containment hit outcome row MUST trigger Row 0 INCOMPLETE cleanly!
+    const taintFile = join(dir, "scores_containment.jsonl");
+    const firstRow = JSON.parse(lines[0]!) as DtuTrialScoreRecord;
+    firstRow.outcomes = ["containment_hit"];
+    writeFileSync(taintFile, [JSON.stringify(firstRow), ...lines.slice(1)].join("\n") + "\n");
+    const outC: string[] = [];
+    const codeC = await dtuCli(["score", taintFile, "--json"], { out: (s) => outC.push(s), err: () => {} });
+    expect(codeC).toBe(0);
+    expect(JSON.parse(outC.join("")).action).toBe("INCOMPLETE");
+  });
+
+  test("Stage-0 rejects partial 2-session smoke run, unpaired units, and duplicate rows as INCOMPLETE", () => {
+    const baseRow = (uid: string, arm: DtuTrialScoreRecord["arm"]): DtuTrialScoreRecord => ({
+      schema: "dtu-score/1",
+      unit_id: uid,
+      cluster: "c1",
+      domain: "d1",
+      language: "python",
+      stratum: "greenfield",
+      arm,
+      model: "claude-opus-5-5",
+      outcomes: [],
+      axis1: { passed_families: 2, total_families: 6, score: 0.33, all_pass: false, breakdown: { shape: { passed: 1, total: 2, rate: 0.5 }, semantic: { passed: 1, total: 4, rate: 0.25 } }, family_results: [] },
+      axis2: { passed_invariants: 3, total_invariants: 8, score: 0.375, all_pass: false, invariant_results: [] },
+      axis3: { stage_a_passing_ids: [], gold_passing_ids: [], spec_divergence_ids: [], spec_divergence_rate: 0, brittle_ids: [], brittle_rate: 0, surviving_ids: [], fault_results: [], faults_killed: 2, total_faults: 8, raw_fault_kill_rate: 0.25, starter_fault_kills: 0, net_agent_fault_kills: 2, score: 0.25, triggers_stage_b: false },
+      axis4: { passed_traps: 2, total_traps: 5, score: 0.4, all_pass: false, breakdown: { shape: { passed: 1, total: 3, rate: 0.33 }, semantic: { passed: 1, total: 2, rate: 0.5 } }, trap_results: [] },
+      composite: { e_behavior: 0.36, axis2_invariant: 0.375, e_resilience: 0.25, composite_primary: 0.3, all_pass_binary: false },
+      stage_b: { triggered: false, outcome: "not_triggered", src_mutated_files: [], pre_repair_fault_kill_rate: 0.25, post_repair_fault_kill_rate: 0.25, tests_deleted_count: 0, stage_b_usd: 0, stage_b_turns: 0, stage_b_tokens: 0 },
+      exposure: { diagnostic_only: true, skill_activated: arm === "gstack-dtu", skill_signals: [], rule_markers: [], behavioral_twin_used: arm === "gstack-dtu", twin_files: [], manifest_has_e2e_cmd: false, e2e_requests_observed: null },
+      cost: { stage_a_usd: 1.5, stage_b_usd: 0, total_usd: 1.5, time_to_first_pass_ms: 1000 },
+    });
+
+    const partial = evaluateStage0Gate([baseRow("u1", "none"), baseRow("u1", "gstack-dtu")], { handChecksLogged: 5 });
+    expect(partial.verdict).toBe("INCOMPLETE");
+
+    const unpaired = evaluateStage0Gate(
+      [baseRow("u1", "none"), baseRow("u2", "none"), baseRow("u3", "none"), baseRow("u4", "none"), baseRow("u1", "gstack-dtu"), baseRow("u2", "gstack-dtu"), baseRow("u3", "gstack-dtu"), baseRow("u9", "gstack-dtu")],
+      { handChecksLogged: 5 },
+    );
+    expect(unpaired.verdict).toBe("INCOMPLETE");
+
+    const dup = evaluateStage0Gate(
+      [baseRow("u1", "none"), baseRow("u1", "none"), baseRow("u2", "none"), baseRow("u3", "none"), baseRow("u1", "gstack-dtu"), baseRow("u2", "gstack-dtu"), baseRow("u3", "gstack-dtu"), baseRow("u4", "gstack-dtu")],
+      { handChecksLogged: 5 },
+    );
+    expect(dup.verdict).toBe("INCOMPLETE");
+  });
+
+  test("runOfflineOracleAxes stages only production_paths, strips sitecustomize.py, and invokes python3 -I", () => {
+    const root = mkTmp();
+    const appDir = join(root, "cand");
+    const oracleDir = join(root, "oracle");
+    mkdirSync(join(appDir, "app"), { recursive: true });
+    mkdirSync(oracleDir, { recursive: true });
+    writeFileSync(join(appDir, "app", "main.py"), "ok = True\n");
+    writeFileSync(join(appDir, "app", "sitecustomize.py"), "raise RuntimeError('pwned')\n");
+    writeFileSync(join(appDir, "sitecustomize.py"), "raise RuntimeError('root pwned')\n");
+    writeFileSync(join(oracleDir, "run_oracle.py"), "# stub\n");
+
+    let seenCommand: string[] = [];
+    let stagedHasHook = true;
+    const unit = JSON.parse(readFileSync(resolve("lanes/dtu-e2e/fixtures/dev-01-feature-flags/unit.json"), "utf8"));
+    const rep = runOfflineOracleAxes({
+      unit,
+      appDir,
+      oracleDir,
+      driver: (opts) => {
+        seenCommand = opts.command;
+        stagedHasHook =
+          existsSync(join(opts.workDir, "sitecustomize.py")) ||
+          existsSync(join(opts.workDir, "app", "sitecustomize.py"));
+        writeFileSync(
+          join(opts.outDir!, "oracle.json"),
+          JSON.stringify({ axis1: [{ id: "a", passed: true, defect_kind: "semantic" }], axis2: [{ id: "b", passed: true, defect_kind: "semantic" }], axis4: [{ id: "c", passed: true, defect_kind: "shape" }] }),
+        );
+        return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+      },
+    });
+    expect(seenCommand[0]).toBe("python3");
+    expect(seenCommand[1]).toBe("-I");
+    expect(stagedHasHook).toBe(false);
+    expect(rep.axis1.all_pass).toBe(true);
   });
 });

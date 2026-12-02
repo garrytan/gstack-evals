@@ -3,8 +3,8 @@
 // Standalone shared module: never imports from lanes/.
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
-import { basename, join, relative, resolve } from "node:path";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { RIG_ROOT } from "../../rig/recipe.ts";
 import {
   dockerEnvArgs,
@@ -37,7 +37,74 @@ const FORBIDDEN_CACHE_DIRS = new Set([
   ".ruff_cache",
   "go-build",
 ]);
-const ARCHIVE_EXT = /.(zip|tar|tgz|tar.gz|whl)$/i;
+const ARCHIVE_EXT = /\.(zip|tar|tgz|tar\.gz|whl)$/i;
+const HOOK_FILES = new Set(["sitecustomize.py", "usercustomize.py"]);
+const HOOK_EXT = /\.pth$/i;
+
+/**
+ * Strictly copies a file or directory under srcRoot without following or preserving symlinks.
+ * Rejects any symlink along the path or inside a directory and confirms realpath stays inside srcRoot.
+ */
+export function copyTreeStrictNoSymlinks(
+  srcRoot: string,
+  relPath: string,
+  destPath: string,
+  opts: { stripHooks?: boolean } = {},
+): void {
+  const realRoot = realpathSync(resolve(srcRoot));
+  const segments = relPath.split("/").filter(Boolean);
+  let cur = resolve(srcRoot);
+  for (const seg of segments) {
+    cur = join(cur, seg);
+    const st = lstatSync(cur, { throwIfNoEntry: false });
+    if (!st) {
+      throw new DtuError("E_DTU_TRANSPLANT", "missing required path: " + relPath);
+    }
+    if (st.isSymbolicLink()) {
+      throw new DtuError("E_DTU_CONTAINMENT", "symlink refused in protected path: " + relPath);
+    }
+  }
+  const realTarget = realpathSync(cur);
+  if (realTarget !== realRoot && !realTarget.startsWith(realRoot + sep)) {
+    throw new DtuError("E_DTU_CONTAINMENT", "protected path resolves outside root: " + relPath);
+  }
+
+  const rootStat = lstatSync(cur);
+  if (rootStat.isFile()) {
+    const name = basename(cur);
+    if (opts.stripHooks && (HOOK_FILES.has(name) || HOOK_EXT.test(name))) return;
+    mkdirSync(dirname(destPath), { recursive: true });
+    copyFileSync(cur, destPath);
+    return;
+  }
+  if (!rootStat.isDirectory()) {
+    throw new DtuError("E_DTU_CONTAINMENT", "unsupported non-regular entry in protected path: " + relPath);
+  }
+
+  mkdirSync(destPath, { recursive: true });
+  const walk = (srcDir: string, dstDir: string) => {
+    for (const entry of readdirSync(srcDir)) {
+      if (entry === "__pycache__" || entry === ".pytest_cache" || entry === ".git") continue;
+      const sp = join(srcDir, entry);
+      const dp = join(dstDir, entry);
+      const st = lstatSync(sp, { throwIfNoEntry: false });
+      if (!st) continue;
+      if (st.isSymbolicLink()) {
+        throw new DtuError("E_DTU_CONTAINMENT", "symlink refused inside protected tree: " + relative(srcRoot, sp));
+      }
+      if (st.isDirectory()) {
+        mkdirSync(dp, { recursive: true });
+        walk(sp, dp);
+      } else if (st.isFile()) {
+        if (opts.stripHooks && (HOOK_FILES.has(entry) || HOOK_EXT.test(entry))) continue;
+        copyFileSync(sp, dp);
+      } else {
+        throw new DtuError("E_DTU_CONTAINMENT", "special file refused inside protected tree: " + relative(srcRoot, sp));
+      }
+    }
+  };
+  walk(cur, destPath);
+}
 
 const uidGid = () => (process.getuid?.() ?? 1000) + ":" + (process.getgid?.() ?? 1000);
 
@@ -253,6 +320,23 @@ export function scanContainment(
       violations.push("working tree is dirty (diff may leak solution): " + status.stdout.trim().split("\n")[0]);
     }
     if (opts.baseCommit) {
+      const headRev = spawnSync("git", ["rev-parse", "--verify", "HEAD"], {
+        cwd: root,
+        env: gitEnv,
+        encoding: "utf8",
+      });
+      if (headRev.status === 0) {
+        const headSha = headRev.stdout.trim();
+        if (headSha) {
+          const ancHead = spawnSync("git", ["merge-base", "--is-ancestor", headSha, opts.baseCommit], {
+            cwd: root,
+            env: gitEnv,
+          });
+          if (ancHead.status !== 0) {
+            violations.push("git HEAD points outside base commit (" + opts.baseCommit + "): HEAD -> " + headSha);
+          }
+        }
+      }
       const refs = spawnSync("git", ["for-each-ref", "--format=%(objectname) %(refname)"], {
         cwd: root,
         env: gitEnv,

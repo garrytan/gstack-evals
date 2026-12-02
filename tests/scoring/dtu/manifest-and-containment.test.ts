@@ -189,9 +189,30 @@ describe("containment, instruction stripping, and eval-subject environment", () 
     // Commit future change -> detected as ref outside baseCommit
     git(["add", "a.txt"]);
     git(["commit", "-qm", "future-gold"]);
+    const futureSha = git(["rev-parse", "HEAD"]).stdout.trim();
     const future = scanContainment(gdir, { baseCommit: baseSha });
     expect(future.clean).toBe(false);
     expect(future.violations.some((v) => v.includes("outside base commit"))).toBe(true);
+
+    // Detached future HEAD when named branch points back at baseCommit MUST still fail containment
+    git(["checkout", "--detach", futureSha]);
+    git(["branch", "-f", "master", baseSha]);
+    git(["branch", "-f", "main", baseSha]);
+    // Delete any branch still pointing at futureSha so ONLY detached HEAD is ahead
+    const branches = git(["for-each-ref", "--format=%(refname) %(objectname)"]).stdout.trim().split("\n").filter(Boolean);
+    for (const line of branches) {
+      const [ref, sha] = line.split(" ");
+      if (ref && sha === futureSha) git(["update-ref", "-d", ref]);
+    }
+    const detachedFuture = scanContainment(gdir, { baseCommit: baseSha });
+    expect(detachedFuture.clean).toBe(false);
+    expect(detachedFuture.violations.some((v) => v.includes("git HEAD points outside base commit"))).toBe(true);
+
+    // Extensionless filenames ending in tar/zip (avatar, guitar, gzip) must NOT trigger archive violation
+    const safeNames = mkTmp();
+    writeFileSync(join(safeNames, "avatar"), "ok\n");
+    writeFileSync(join(safeNames, "gzip"), "ok\n");
+    expect(scanContainment(safeNames, { checkGit: false }).clean).toBe(true);
   });
 
   test("buildDtuAgentEnv enforces GSTACK_EVAL_SUBJECT=1 and auto_escalate: off", () => {

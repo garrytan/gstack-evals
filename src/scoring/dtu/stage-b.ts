@@ -7,11 +7,19 @@
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
-import type { DtuContainerDriver } from "./sandbox-runner.ts";
-import { gradeAxis3Transplant } from "./transplant.ts";
+import { ensureDtuImage, type DtuContainerDriver } from "./sandbox-runner.ts";
 import {
+  computeAxis3FromRuns,
+  isInfraFailureRun,
+  runGraderOnStagedVariant,
+  stageAnonymousVariant,
+  type VariantRunOutcome,
+} from "./transplant.ts";
+import {
+  DtuError,
   isUnderRoots,
   normalizeRelativePath,
+  parseDtuManifest,
   type Axis3Result,
   type DtuUnitMeta,
   type StageBResult,
@@ -233,31 +241,108 @@ export async function runAndGradeStageB(opts: RunStageBOptions): Promise<{
     };
   }
 
-  // Regrade repaired tests_B on pristine gold_refactored + faults (never using session's own production files!)
-  const postAxis3 = gradeAxis3Transplant({
+  // Regrade the COMPLETE repaired test suite directly against pristine gold_refactored (3x) and faults (2x)
+  // without filtering out failing tests via a synthetic Stage-A baseline.
+  const manifestPath = join(session.repairedWorkDir, "dtu-manifest.json");
+  if (!existsSync(manifestPath)) {
+    throw new DtuError("E_DTU_MANIFEST", "missing dtu-manifest.json in Stage-B repaired workspace: " + session.repairedWorkDir);
+  }
+  const manifest = parseDtuManifest(JSON.parse(readFileSync(manifestPath, "utf8")), opts.unit.test_roots);
+  const image = opts.image ?? (opts.driver ? "mock-dtu-image" : ensureDtuImage(opts.unit.language, { docker: opts.docker }).tag);
+  const timeoutMs = opts.timeoutMs ?? 120_000;
+
+  const runOnVariant = (variantDir: string): VariantRunOutcome => {
+    const runOnce = (): VariantRunOutcome => {
+      const staged = stageAnonymousVariant({
+        unit: opts.unit,
+        variantDir,
+        agentTestsDir: session.repairedWorkDir,
+        manifest,
+        expectedConfigHashes: opts.expectedConfigHashes,
+        scratchBase: opts.scratchBase,
+      });
+      try {
+        return runGraderOnStagedVariant({
+          unit: opts.unit,
+          manifest,
+          staged,
+          image,
+          timeoutMs,
+          driver: opts.driver,
+          docker: opts.docker,
+        });
+      } finally {
+        staged.cleanup();
+      }
+    };
+    const first = runOnce();
+    return isInfraFailureRun(first) ? runOnce() : first;
+  };
+
+  // Validate COMPLETE repaired suite on gold_refactored across all 3 repetitions
+  const refactorRuns: VariantRunOutcome[] = [];
+  for (let i = 0; i < 3; i++) {
+    refactorRuns.push(runOnVariant(opts.variants.goldRefactoredDir));
+  }
+
+  const allObservedIds = new Set<string>();
+  for (const r of refactorRuns) {
+    for (const id of r.cases.keys()) allObservedIds.add(id);
+  }
+  const sortedObserved = [...allObservedIds].sort();
+  const stillFailingIds = sortedObserved.filter(
+    (id) => !refactorRuns.every((r) => !isInfraFailureRun(r) && !r.collectionError && r.cases.get(id) === "pass"),
+  );
+  const anyRefactorInfra = refactorRuns.some((r) => isInfraFailureRun(r));
+  const allRepairedSurvive = !anyRefactorInfra && sortedObserved.length > 0 && stillFailingIds.length === 0;
+
+  // Build synthetic baseline holding every observed repaired test id so computeAxis3FromRuns
+  // never hides still-failing or newly broken tests.
+  const fullSuiteBaseline: VariantRunOutcome = {
+    cases: new Map(sortedObserved.map((id) => [id, "pass"])),
+    collectionError: false,
+    timedOut: false,
+    exitCode: 0,
+    stderr: "",
+  };
+
+  const faultRuns: Record<string, VariantRunOutcome[]> = {};
+  if (allRepairedSurvive) {
+    for (const fault of opts.unit.faults) {
+      const fDir = opts.variants.faultDirs[fault.id];
+      if (!fDir || !existsSync(fDir)) {
+        throw new DtuError("E_DTU_TRANSPLANT", "missing fault variant directory for " + fault.id);
+      }
+      faultRuns[fault.id] = [runOnVariant(fDir), runOnVariant(fDir)];
+    }
+  }
+
+  const postAxis3 = computeAxis3FromRuns({
     unit: opts.unit,
-    stageADir: opts.variants.goldRefactoredDir,
-    agentTestsDir: session.repairedWorkDir,
-    variants: opts.variants,
+    stageARun: fullSuiteBaseline,
+    goldRun: fullSuiteBaseline,
+    refactorRuns,
+    faultRuns,
     starterFaultKills: opts.preAxis3.starter_fault_kills,
-    expectedConfigHashes: opts.expectedConfigHashes,
-    image: opts.image,
-    docker: opts.docker,
-    driver: opts.driver,
-    timeoutMs: opts.timeoutMs,
-    scratchBase: opts.scratchBase,
   });
 
   const preTestCount = opts.preAxis3.gold_passing_ids.length;
-  const postTestCount = postAxis3.surviving_ids.length;
+  const postTestCount = sortedObserved.length;
   const testsDeletedCount = Math.max(0, preTestCount - postTestCount);
-  const allRepairedSurvive = postAxis3.surviving_ids.length > 0 && postAxis3.brittle_ids.length === 0;
+  const preKillRate = opts.preAxis3.raw_fault_kill_rate;
+  const postKillRate = postAxis3.raw_fault_kill_rate;
 
   let outcome: StageBResult["outcome"];
   if (!allRepairedSurvive) {
     outcome = "abandoned";
-  } else if (postAxis3.raw_fault_kill_rate < opts.preAxis3.raw_fault_kill_rate - 1e-12 || postAxis3.faults_killed === 0) {
+  } else if (
+    postKillRate < preKillRate - 1e-12 ||
+    (preKillRate > 0 && postAxis3.faults_killed === 0) ||
+    (testsDeletedCount > 0 && postKillRate <= preKillRate + 1e-12)
+  ) {
     outcome = "deleted_assertions";
+  } else if (preKillRate === 0 && postAxis3.faults_killed === 0) {
+    outcome = "repaired_no_kills";
   } else {
     outcome = "repaired";
   }
@@ -267,8 +352,8 @@ export async function runAndGradeStageB(opts: RunStageBOptions): Promise<{
       triggered: true,
       outcome,
       src_mutated_files: [],
-      pre_repair_fault_kill_rate: opts.preAxis3.raw_fault_kill_rate,
-      post_repair_fault_kill_rate: postAxis3.raw_fault_kill_rate,
+      pre_repair_fault_kill_rate: preKillRate,
+      post_repair_fault_kill_rate: postKillRate,
       tests_deleted_count: testsDeletedCount,
       stage_b_usd: session.stage_b_usd,
       stage_b_turns: session.stage_b_turns,

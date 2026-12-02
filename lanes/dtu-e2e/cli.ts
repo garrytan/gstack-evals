@@ -45,7 +45,7 @@ export const HELP = `Usage: gstack-evals dtu <command> [options]
              Stratified <= 10% per-arm pilot check over 4 arms.
   run        --units <dir> --out <dir> [--resume] [--dry-run] [--json]
              U4-leased counted wave runner with input-digest resume.
-  score      <scores.jsonl> [--interim] [--json]
+  score      <scores.jsonl> [--interim] [--interim-report <file>] [--planned-units <n>] [--containment-hit] [--json]
              Closed Bretz/Maurer graphical gate, cost-efficiency bar, shape/semantic split, and decision table.
   dryrun     [--unit <dir>] [--json]
              Full keyless end-to-end pipeline dry run ($0 paid API).
@@ -68,7 +68,7 @@ function parseFlags(argv: string[]): { positional: string[]; flags: Map<string, 
   const positional: string[] = [];
   const flags = new Map<string, string>();
   const bools = new Set<string>();
-  const BOOL_FLAGS = new Set(["--example", "--json", "--dry-run", "--resume", "--interim", "--help", "-h"]);
+  const BOOL_FLAGS = new Set(["--example", "--json", "--dry-run", "--resume", "--interim", "--containment-hit", "--help", "-h"]);
   for (let i = 0; i < argv.length; i++) {
     const tok = argv[i]!;
     if (BOOL_FLAGS.has(tok)) {
@@ -109,14 +109,16 @@ export interface Stage0GateVerdict {
  */
 export function evaluateStage0Gate(
   records: readonly DtuTrialScoreRecord[],
-  opts: { handChecksLogged?: number; maxTotalUsd?: number; maxCapHits?: number } = {},
+  opts: { handChecksLogged?: number; maxTotalUsd?: number; maxCapHits?: number; expectedUnits?: number } = {},
 ): Stage0GateVerdict {
   const maxTotalUsd = opts.maxTotalUsd ?? STAGE0_MAX_TOTAL_USD;
   const maxCapHits = opts.maxCapHits ?? STAGE0_MAX_CAP_HITS;
   const handChecks = opts.handChecksLogged ?? 0;
+  const expectedUnits = opts.expectedUnits ?? 4;
 
   const noneRows = records.filter((r) => r.arm === "none");
   const dtuRows = records.filter((r) => r.arm === "gstack-dtu");
+  const extraArmRows = records.filter((r) => r.arm !== "none" && r.arm !== "gstack-dtu");
   const totalUsd = records.reduce((s, r) => s + r.cost.total_usd, 0);
   const capHits = records.filter((r) => r.outcomes.includes("session_cap_hit")).length;
 
@@ -140,6 +142,25 @@ export function evaluateStage0Gate(
 
   if (noneRows.length === 0 || dtuRows.length === 0) {
     return { verdict: "INCOMPLETE", reasons: ["Stage-0 requires both none and gstack-dtu arm sessions"], ...base };
+  }
+  if (extraArmRows.length > 0) {
+    return { verdict: "INCOMPLETE", reasons: ["Stage-0 accepts only none and gstack-dtu arms"], ...base };
+  }
+  const noneUnits = new Set(noneRows.map((r) => r.unit_id));
+  const dtuUnits = new Set(dtuRows.map((r) => r.unit_id));
+  if (noneUnits.size !== noneRows.length || dtuUnits.size !== dtuRows.length) {
+    return { verdict: "INCOMPLETE", reasons: ["Stage-0 contains duplicate (arm, unit_id) sessions"], ...base };
+  }
+  const unpaired = [...noneUnits].some((u) => !dtuUnits.has(u)) || [...dtuUnits].some((u) => !noneUnits.has(u));
+  if (unpaired) {
+    return { verdict: "INCOMPLETE", reasons: ["Stage-0 none and gstack-dtu arms must cover the exact same unit_ids"], ...base };
+  }
+  if (noneUnits.size < expectedUnits) {
+    return {
+      verdict: "INCOMPLETE",
+      reasons: [`Stage-0 requires ${expectedUnits} paired units (${expectedUnits * 2} sessions); found only ${noneUnits.size} paired unit(s)`],
+      ...base,
+    };
   }
   if (capHits > maxCapHits) {
     return {
@@ -333,7 +354,7 @@ function handleTransplant(positional: string[], flags: Map<string, string>, json
   return 0;
 }
 
-function handleScore(positional: string[], bools: Set<string>, jsonOut: boolean, io: DtuIo): number {
+function handleScore(positional: string[], flags: Map<string, string>, bools: Set<string>, jsonOut: boolean, io: DtuIo): number {
   const scoresFile = positional[0];
   if (!scoresFile) throw new DtuError("E_USAGE", "gstack-evals dtu score requires <scores.jsonl>");
   const rows = readScoreJsonl(resolve(scoresFile));
@@ -342,15 +363,21 @@ function handleScore(positional: string[], bools: Set<string>, jsonOut: boolean,
   for (const arm of arms) byArm.set(arm, []);
 
   let capStop = false;
-  let containmentHit = false;
+  let containmentHit = bools.has("--containment-hit");
   let dtuActivated = 0;
   let dtuCount = 0;
+  const allUnitIds = new Set<string>();
 
   for (const r of rows) {
+    allUnitIds.add(r.unit_id);
     if (r.outcomes.includes("session_cap_hit")) capStop = true;
+    if (r.outcomes.includes("containment_hit")) containmentHit = true;
     if (r.arm === "gstack-dtu") {
       dtuCount++;
       if (r.exposure.skill_activated) dtuActivated++;
+    }
+    if (r.outcomes.includes("infra_failure")) {
+      continue;
     }
     byArm.get(r.arm)?.push({
       unit_id: r.unit_id,
@@ -363,10 +390,31 @@ function handleScore(positional: string[], bools: Set<string>, jsonOut: boolean,
     });
   }
 
-  const counts = arms.map((a) => byArm.get(a)!.length);
-  const maxN = Math.max(...counts);
-  const minN = Math.min(...counts);
-  const gapRate = maxN > 0 ? (maxN - minN) / maxN : 1;
+  const plannedFlag = flags.has("--planned-units") ? Number(flags.get("--planned-units")) : null;
+  if (plannedFlag !== null && (!Number.isInteger(plannedFlag) || plannedFlag <= 0)) {
+    throw new DtuError("E_USAGE", "--planned-units must be a positive integer");
+  }
+  const plannedUnits = Math.max(plannedFlag ?? 0, allUnitIds.size);
+  const gapRate =
+    plannedUnits > 0
+      ? Math.max(...arms.map((a) => Math.max(0, plannedUnits - byArm.get(a)!.length) / plannedUnits))
+      : 1;
+
+  let priorRejected: Array<"H1_beh" | "H2_beh" | "H1_res" | "H2_res" | "H3_voxyz"> | undefined;
+  if (flags.has("--interim-report")) {
+    const interimPath = resolve(flags.get("--interim-report")!);
+    if (!existsSync(interimPath)) {
+      throw new DtuError("E_DTU_MANIFEST", "interim report not found: " + interimPath);
+    }
+    const interimObj = JSON.parse(readFileSync(interimPath, "utf8")) as {
+      graph?: { rejected?: Record<string, boolean> } | null;
+    };
+    const rej = interimObj.graph?.rejected;
+    if (rej && typeof rej === "object") {
+      const validIds = ["H1_beh", "H2_beh", "H1_res", "H2_res", "H3_voxyz"] as const;
+      priorRejected = validIds.filter((id) => rej[id] === true);
+    }
+  }
 
   const integrity: IntegrityStatus = {
     max_ungraded_gap_rate: gapRate,
@@ -381,6 +429,7 @@ function handleScore(positional: string[], bools: Set<string>, jsonOut: boolean,
     dtu: byArm.get("gstack-dtu")!,
     voxyz: byArm.get("voxyz-e2e-only")!,
     integrity,
+    ...(priorRejected ? { options: { prior_rejected: priorRejected } } : {}),
   };
 
   const report = bools.has("--interim") ? evaluateDtuInterimLook(input) : evaluateDtuDecision(input);
@@ -560,7 +609,7 @@ export async function dtuCli(argv: string[], io: DtuIo = { out: console.log, err
     if (cmd === "transplant") return handleTransplant(positional, flags, jsonOut, io);
     if (cmd === "stage0") return handleStage0(flags, bools, jsonOut, io);
     if (cmd === "pilot" || cmd === "run") return handlePilotOrRun(cmd, flags, bools, jsonOut, io);
-    if (cmd === "score") return handleScore(positional, bools, jsonOut, io);
+    if (cmd === "score") return handleScore(positional, flags, bools, jsonOut, io);
     if (cmd === "dryrun") return handleDryrun(flags, jsonOut, io);
 
     throw new DtuError("E_USAGE", "unknown dtu subcommand " + JSON.stringify(cmd) + "; run gstack-evals dtu --help");

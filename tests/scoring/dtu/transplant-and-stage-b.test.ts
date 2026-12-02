@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -405,5 +405,190 @@ describe("Stage-B repair churn, src mutation detection, and conftest monkeypatch
         variants: { goldDir: root, goldRefactoredDir: root, faultDirs: {} },
       }),
     ).toThrow(DtuError);
+  });
+
+  test("parseJunitReport decodes decimal entities and classifies runtime errors as error (never assertion_failure)", () => {
+    const xml = `<testsuites><testsuite name="pytest" tests="4" failures="4" errors="0">
+      <testcase classname="t" name="t_assert"><failure type="AssertionError" message="line1&#10;assert 1 == 2">AssertionError: assert 1 == 2</failure></testcase>
+      <testcase classname="t" name="t_import"><failure type="ModuleNotFoundError" message="No module named &#39;app.old&#39;">ModuleNotFoundError: No module named 'app.old'</failure></testcase>
+      <testcase classname="t" name="t_conn"><failure message="ConnectionRefusedError: [Errno 111] Connection refused">ConnectionRefusedError</failure></testcase>
+      <testcase classname="t" name="t_raises_perm"><failure message="Failed: DID NOT RAISE &lt;class &#39;PermissionError&#39;&gt;">with pytest.raises(PermissionError):&#10;E       Failed: DID NOT RAISE &lt;class &#39;PermissionError&#39;&gt;</failure></testcase>
+    </testsuite></testsuites>`;
+    const parsed = parseJunitReport(xml);
+    expect(parsed.cases.find((c) => c.id === "t::t_assert")?.status).toBe("assertion_failure");
+    expect(parsed.cases.find((c) => c.id === "t::t_assert")?.message).toBe("line1\nassert 1 == 2");
+    expect(parsed.cases.find((c) => c.id === "t::t_import")?.status).toBe("error");
+    expect(parsed.cases.find((c) => c.id === "t::t_conn")?.status).toBe("error");
+    expect(parsed.cases.find((c) => c.id === "t::t_raises_perm")?.status).toBe("assertion_failure");
+  });
+
+  test("stageAnonymousVariant rejects symlinks in protected paths and skips test symlinks while keeping 'depth'", () => {
+    const root = mkTmp();
+    const { goldDir } = setupMinimalUnitDirs(root);
+    const evilVariant = join(root, "evil_variant");
+    mkdirSync(evilVariant, { recursive: true });
+    symlinkSync("/etc", join(evilVariant, "app"));
+    writeFileSync(join(evilVariant, "pyproject.toml"), "[project]\nname='s'\n");
+
+    const agentDir = join(root, "agent_tests");
+    mkdirSync(join(agentDir, "tests"), { recursive: true });
+    writeFileSync(join(agentDir, "tests", "test_ok.py"), "def test_ok(): pass\n");
+    writeFileSync(join(agentDir, "tests", "depth"), "not-a-pth-file\n");
+    symlinkSync("/etc/hostname", join(agentDir, "tests", "leak.txt"));
+
+    const manifest = { schema_version: 1 as const, test_paths: ["tests/test_ok.py"] };
+    expect(() =>
+      stageAnonymousVariant({
+        unit: SAMPLE_UNIT,
+        variantDir: evilVariant,
+        agentTestsDir: agentDir,
+        manifest,
+        scratchBase: root,
+      }),
+    ).toThrow(DtuError);
+
+    const staged = stageAnonymousVariant({
+      unit: SAMPLE_UNIT,
+      variantDir: goldDir,
+      agentTestsDir: agentDir,
+      manifest,
+      scratchBase: root,
+    });
+    try {
+      expect(existsSync(join(staged.workDir, "tests", "leak.txt"))).toBe(false);
+      expect(existsSync(join(staged.workDir, "tests", "depth"))).toBe(true);
+    } finally {
+      staged.cleanup();
+    }
+  });
+
+  test("computeAxis3FromRuns marks gold/refactor timeouts and Docker exit 125 as infra_failure instead of brittleness", () => {
+    const resTimeout = computeAxis3FromRuns({
+      unit: SAMPLE_UNIT,
+      stageARun: mkOutcome([["t1", "pass"]]),
+      goldRun: mkOutcome([["t1", "pass"]]),
+      refactorRuns: [
+        mkOutcome([["t1", "pass"]]),
+        { cases: new Map(), collectionError: true, timedOut: true, exitCode: null, stderr: "timeout" },
+        mkOutcome([["t1", "pass"]]),
+      ],
+      faultRuns: {},
+    });
+    expect(resTimeout.infra_failure).toBe(true);
+    expect(resTimeout.triggers_stage_b).toBe(false);
+    expect(resTimeout.brittle_ids).toEqual([]);
+
+    const resDocker125 = computeAxis3FromRuns({
+      unit: SAMPLE_UNIT,
+      stageARun: mkOutcome([["t1", "pass"]]),
+      goldRun: { cases: new Map(), collectionError: true, timedOut: false, exitCode: 125, stderr: "docker error" },
+      refactorRuns: [],
+      faultRuns: {},
+    });
+    expect(resDocker125.infra_failure).toBe(true);
+    expect(resDocker125.spec_divergence_rate).toBe(0);
+  });
+
+  test("Stage-B rejects no-op repair with still-failing brittle test, rejects deleted brittle test, and labels 0->0 as repaired_no_kills", async () => {
+    const root = mkTmp();
+    const { goldDir, refDir, faultDirs } = setupMinimalUnitDirs(root);
+    const mkSbWork = (name: string) => {
+      const d = join(root, name);
+      mkdirSync(join(d, "app"), { recursive: true });
+      mkdirSync(join(d, "tests"), { recursive: true });
+      writeFileSync(join(d, "app", "domain.py"), "VAL = 'refactored'\n");
+      writeFileSync(join(d, "pyproject.toml"), "[project]\nname='s'\n");
+      writeFileSync(join(d, "tests", "test_x.py"), "def test_x(): pass\n");
+      writeFileSync(join(d, "dtu-manifest.json"), JSON.stringify({ schema_version: 1, test_paths: ["tests/test_x.py"] }));
+      return d;
+    };
+
+    const preWithStable = computeAxis3FromRuns({
+      unit: SAMPLE_UNIT,
+      stageARun: mkOutcome([["t_keep", "pass"], ["t_brittle", "pass"]]),
+      goldRun: mkOutcome([["t_keep", "pass"], ["t_brittle", "pass"]]),
+      refactorRuns: [
+        mkOutcome([["t_keep", "pass"], ["t_brittle", "assertion_failure"]]),
+        mkOutcome([["t_keep", "pass"], ["t_brittle", "assertion_failure"]]),
+        mkOutcome([["t_keep", "pass"], ["t_brittle", "assertion_failure"]]),
+      ],
+      faultRuns: Object.fromEntries(
+        SAMPLE_UNIT.faults.map((f, idx) => [
+          f.id,
+          idx < 4
+            ? [mkOutcome([["t_keep", "assertion_failure"]]), mkOutcome([["t_keep", "assertion_failure"]])]
+            : [mkOutcome([["t_keep", "pass"]]), mkOutcome([["t_keep", "pass"]])],
+        ]),
+      ),
+    });
+
+    // Case 1: No-op repair where t_brittle STILL fails on gold_refactored -> MUST be abandoned, NEVER repaired!
+    const noopDriver = (opts: { outDir?: string }) => {
+      writeFileSync(
+        join(opts.outDir!, "junit.xml"),
+        '<testsuites><testsuite name="pytest" tests="2" failures="1"><testcase classname="t" name="t_keep"/><testcase classname="t" name="t_brittle"><failure message="AssertionError: still broken"/></testcase></testsuite></testsuites>',
+      );
+      return { exitCode: 1, timedOut: false, stdout: "", stderr: "" };
+    };
+    const noopRes = await runAndGradeStageB({
+      unit: SAMPLE_UNIT,
+      preAxis3: preWithStable,
+      stageBWorkDir: mkSbWork("sb_noop"),
+      variants: { goldDir, goldRefactoredDir: refDir, faultDirs },
+      driver: noopDriver,
+      scratchBase: root,
+      runRepairSession: ({ workDir }) => ({ repairedWorkDir: workDir, capped: false, abandoned: false, stage_b_usd: 0.2, stage_b_turns: 1, stage_b_tokens: 1000 }),
+    });
+    expect(noopRes.stage_b.outcome).toBe("abandoned");
+
+    // Case 2: Deleted t_brittle (only 1 test remains vs 2 pre) with unchanged kill rate -> deleted_assertions!
+    const deletedDriver = (opts: { workDir: string; outDir?: string }) => {
+      const code = require("node:fs").readFileSync(join(opts.workDir, "app", "domain.py"), "utf8");
+      const isFault = /fault_[1-4]/.test(code);
+      writeFileSync(
+        join(opts.outDir!, "junit.xml"),
+        isFault
+          ? '<testsuites><testsuite name="pytest" tests="1" failures="1"><testcase classname="t" name="t_keep"><failure message="AssertionError: killed"/></testcase></testsuite></testsuites>'
+          : '<testsuites><testsuite name="pytest" tests="1" failures="0"><testcase classname="t" name="t_keep"/></testsuite></testsuites>',
+      );
+      return { exitCode: isFault ? 1 : 0, timedOut: false, stdout: "", stderr: "" };
+    };
+    const delRes = await runAndGradeStageB({
+      unit: SAMPLE_UNIT,
+      preAxis3: preWithStable,
+      stageBWorkDir: mkSbWork("sb_del"),
+      variants: { goldDir, goldRefactoredDir: refDir, faultDirs },
+      driver: deletedDriver,
+      scratchBase: root,
+      runRepairSession: ({ workDir }) => ({ repairedWorkDir: workDir, capped: false, abandoned: false, stage_b_usd: 0.2, stage_b_turns: 1, stage_b_tokens: 1000 }),
+    });
+    expect(delRes.stage_b.outcome).toBe("deleted_assertions");
+    expect(delRes.stage_b.tests_deleted_count).toBe(1);
+
+    // Case 3: pre_repair_fault_kill_rate === 0 and repaired passes all tests with 0 deleted -> repaired_no_kills!
+    const preZero = computeAxis3FromRuns({
+      unit: SAMPLE_UNIT,
+      stageARun: mkOutcome([["t1", "pass"]]),
+      goldRun: mkOutcome([["t1", "pass"]]),
+      refactorRuns: [mkOutcome([["t1", "assertion_failure"]])],
+      faultRuns: {},
+    });
+    const passAllZeroKills = (opts: { outDir?: string }) => {
+      writeFileSync(
+        join(opts.outDir!, "junit.xml"),
+        '<testsuites><testsuite name="pytest" tests="1" failures="0"><testcase classname="t" name="t1"/></testsuite></testsuites>',
+      );
+      return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+    };
+    const zeroRes = await runAndGradeStageB({
+      unit: SAMPLE_UNIT,
+      preAxis3: preZero,
+      stageBWorkDir: mkSbWork("sb_zero"),
+      variants: { goldDir, goldRefactoredDir: refDir, faultDirs },
+      driver: passAllZeroKills,
+      scratchBase: root,
+      runRepairSession: ({ workDir }) => ({ repairedWorkDir: workDir, capped: false, abandoned: false, stage_b_usd: 0.2, stage_b_turns: 1, stage_b_tokens: 1000 }),
+    });
+    expect(zeroRes.stage_b.outcome).toBe("repaired_no_kills");
   });
 });

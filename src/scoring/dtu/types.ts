@@ -26,7 +26,9 @@ export type DtuTrialOutcomeFlag =
   | "stage_b_src_mutation"
   | "twin_timeout"
   | "session_cap_hit"
-  | "spec_divergence";
+  | "spec_divergence"
+  | "containment_hit"
+  | "infra_failure";
 
 /** Neutral manifest written by every arm under identical task instructions. */
 export interface DtuManifest {
@@ -131,6 +133,8 @@ export interface Axis3Result {
   net_agent_fault_kills: number;
   score: number;
   triggers_stage_b: boolean;
+  infra_failure?: boolean;
+  infra_failure_reason?: string;
 }
 
 export interface StratumBTwinCheckResult {
@@ -164,6 +168,7 @@ export interface Axis4Result {
 export type StageBOutcome =
   | "not_triggered"
   | "repaired"
+  | "repaired_no_kills"
   | "deleted_assertions"
   | "capped"
   | "abandoned"

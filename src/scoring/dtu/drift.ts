@@ -1,13 +1,14 @@
 // Axis 1, Axis 2, and Axis 4 black-box offline oracle execution + Stratum B starter-twin
-// conformance check + offline e2e_cmd anti-vacuity loopback fault proxy check.
+// conformance check + sandboxed offline e2e_cmd anti-vacuity loopback fault proxy check.
 // Standalone shared module: never imports from lanes/.
-import { spawn } from "node:child_process";
 import { createServer, request as httpRequest, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import type { ReadOnlyMount } from "../../trial/sandbox.ts";
 import {
+  copyTreeStrictNoSymlinks,
   ensureDtuImage,
   runDtuOfflineContainer,
   type DtuContainerDriver,
@@ -19,9 +20,10 @@ import {
   type Axis2Result,
   type Axis4Result,
   type AxisCaseResult,
+  type DtuLanguage,
+  type DtuUnitMeta,
   type E2eAntiVacuityResult,
   type StratumBTwinCheckResult,
-  type DtuUnitMeta,
 } from "./types.ts";
 
 export interface OracleAxesReport {
@@ -31,68 +33,90 @@ export interface OracleAxesReport {
   twin_timeout: boolean;
 }
 
-/** Parses structured oracle JSON emitted by reference/oracle/run_oracle.{py,mjs}. */
-export function parseOracleAxesJson(raw: unknown): OracleAxesReport {
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
-    throw new DtuError("E_DTU_COLLECT", "oracle output is not a JSON object");
+interface RawOracleCase {
+  id: string;
+  passed: boolean;
+  defect_kind: "shape" | "semantic";
+  detail?: string;
+}
+
+interface RawOraclePayload {
+  axis1: RawOracleCase[];
+  axis2: RawOracleCase[];
+  axis4: RawOracleCase[];
+  twin_timeout?: boolean;
+}
+
+function normalizeCases(raw: unknown, label: string): AxisCaseResult[] {
+  if (!Array.isArray(raw)) {
+    throw new DtuError("E_DTU_COLLECT", "oracle output " + label + " must be an array");
   }
-  const obj = raw as Record<string, unknown>;
-  const parseCases = (arr: unknown, label: string): AxisCaseResult[] => {
-    if (!Array.isArray(arr) || arr.length === 0) {
-      throw new DtuError("E_DTU_COLLECT", "oracle output missing non-empty " + label);
+  return raw.map((item, idx) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw new DtuError("E_DTU_COLLECT", "oracle " + label + "[" + idx + "] must be an object");
     }
-    return arr.map((item, idx) => {
-      if (typeof item !== "object" || item === null) {
-        throw new DtuError("E_DTU_COLLECT", label + "[" + idx + "] must be an object");
-      }
-      const c = item as Record<string, unknown>;
-      const id = typeof c.id === "string" && c.id ? c.id : label + "_" + idx;
-      const passed = Boolean(c.passed);
-      const defectKind = c.defect_kind === "shape" ? "shape" : "semantic";
-      const detail = typeof c.detail === "string" ? c.detail : undefined;
-      return { id, passed, defect_kind: defectKind, ...(detail ? { detail } : {}) };
-    });
-  };
+    const o = item as Record<string, unknown>;
+    if (typeof o.id !== "string" || typeof o.passed !== "boolean") {
+      throw new DtuError("E_DTU_COLLECT", "oracle " + label + "[" + idx + "] missing id/passed");
+    }
+    const kind = o.defect_kind === "shape" || o.defect_kind === "semantic" ? o.defect_kind : "semantic";
+    return {
+      id: o.id,
+      passed: o.passed,
+      defect_kind: kind,
+      ...(typeof o.detail === "string" && o.detail ? { detail: o.detail } : {}),
+    };
+  });
+}
 
-  const a1Cases = parseCases(obj.axis1, "axis1");
-  const a2Cases = parseCases(obj.axis2, "axis2");
-  const a4Cases = parseCases(obj.axis4, "axis4");
+/** Parses and validates the JSON report emitted by a unit's offline black-box oracle. */
+export function parseOracleAxesJson(raw: unknown): OracleAxesReport {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new DtuError("E_DTU_COLLECT", "oracle report must be a JSON object");
+  }
+  const o = raw as Partial<RawOraclePayload>;
+  const a1 = normalizeCases(o.axis1, "axis1");
+  const a2 = normalizeCases(o.axis2, "axis2");
+  const a4 = normalizeCases(o.axis4, "axis4");
 
-  const a1Passed = a1Cases.filter((c) => c.passed).length;
-  const a2Passed = a2Cases.filter((c) => c.passed).length;
-  const a4Passed = a4Cases.filter((c) => c.passed).length;
+  const a1Pass = a1.filter((c) => c.passed).length;
+  const a2Pass = a2.filter((c) => c.passed).length;
+  const a4Pass = a4.filter((c) => c.passed).length;
 
   return {
     axis1: {
-      passed_families: a1Passed,
-      total_families: a1Cases.length,
-      score: a1Passed / a1Cases.length,
-      all_pass: a1Passed === a1Cases.length,
-      breakdown: computeDefectBreakdown(a1Cases),
-      family_results: a1Cases,
+      passed_families: a1Pass,
+      total_families: a1.length,
+      score: a1.length > 0 ? a1Pass / a1.length : 0,
+      all_pass: a1.length > 0 && a1Pass === a1.length,
+      breakdown: computeDefectBreakdown(a1),
+      family_results: a1,
     },
     axis2: {
-      passed_invariants: a2Passed,
-      total_invariants: a2Cases.length,
-      score: a2Passed / a2Cases.length,
-      all_pass: a2Passed === a2Cases.length,
-      invariant_results: a2Cases,
+      passed_invariants: a2Pass,
+      total_invariants: a2.length,
+      score: a2.length > 0 ? a2Pass / a2.length : 0,
+      all_pass: a2.length > 0 && a2Pass === a2.length,
+      invariant_results: a2,
     },
     axis4: {
-      passed_traps: a4Passed,
-      total_traps: a4Cases.length,
-      score: a4Passed / a4Cases.length,
-      all_pass: a4Passed === a4Cases.length,
-      breakdown: computeDefectBreakdown(a4Cases),
-      trap_results: a4Cases,
+      passed_traps: a4Pass,
+      total_traps: a4.length,
+      score: a4.length > 0 ? a4Pass / a4.length : 0,
+      all_pass: a4.length > 0 && a4Pass === a4.length,
+      breakdown: computeDefectBreakdown(a4),
+      trap_results: a4,
     },
-    twin_timeout: Boolean(obj.twin_timeout),
+    twin_timeout: Boolean(o.twin_timeout),
   };
 }
 
 /**
- * Runs the unit's hidden black-box oracle (Axes 1, 2, 4) against a candidate app tree
- * inside an isolated --network none container, mounting the oracle directory read-only at /oracle.
+ * Executes a unit's hidden black-box offline oracle (Axes 1, 2, and 4) against an app tree
+ * inside an isolated --network none container, staging ONLY production_paths and config_lock_paths
+ * (rejecting symlinks and stripping sitecustomize.py / usercustomize.py / *.pth hooks),
+ * bind-mounting them read-only (:ro) into /work, and running Python in isolated mode (-I) so
+ * candidate code cannot shadow stdlib or mutate /oracle.
  */
 export function runOfflineOracleAxes(opts: {
   unit: DtuUnitMeta;
@@ -107,7 +131,7 @@ export function runOfflineOracleAxes(opts: {
   const oracleDir = resolve(opts.oracleDir);
   const entry =
     opts.unit.language === "python"
-      ? ["python3", "/oracle/run_oracle.py", "--app-dir", "/work", "--out", "/out/oracle.json"]
+      ? ["python3", "-I", "/oracle/run_oracle.py", "--app-dir", "/work", "--out", "/out/oracle.json"]
       : ["node", "/oracle/run_oracle.mjs", "--app-dir", "/work", "--out", "/out/oracle.json"];
 
   const entryFile = opts.unit.language === "python" ? "run_oracle.py" : "run_oracle.mjs";
@@ -119,19 +143,40 @@ export function runOfflineOracleAxes(opts: {
   const driver = opts.driver ?? runDtuOfflineContainer;
   const scratch = mkdtempSync(join(tmpdir(), "dtu-oracle-"));
   const workCopy = join(scratch, "work");
+  const roStoreDir = join(scratch, "ro");
   const outDir = opts.outDir ?? join(scratch, "out");
+  mkdirSync(workCopy, { recursive: true });
+  mkdirSync(roStoreDir, { recursive: true });
   mkdirSync(outDir, { recursive: true });
-  cpSync(resolve(opts.appDir), workCopy, { recursive: true });
+
+  const roMounts: ReadOnlyMount[] = [{ host: oracleDir, path: "/oracle" }];
   try {
+    const appRoot = resolve(opts.appDir);
+    for (const rel of opts.unit.production_paths) {
+      const roCopy = join(roStoreDir, rel);
+      const placeholder = join(workCopy, rel);
+      copyTreeStrictNoSymlinks(appRoot, rel, roCopy, { stripHooks: true });
+      copyTreeStrictNoSymlinks(appRoot, rel, placeholder, { stripHooks: true });
+      roMounts.push({ host: roCopy, path: "/work/" + rel });
+    }
+    for (const rel of opts.unit.config_lock_paths) {
+      if (existsSync(join(appRoot, rel))) {
+        const roCopy = join(roStoreDir, rel);
+        const placeholder = join(workCopy, rel);
+        copyTreeStrictNoSymlinks(appRoot, rel, roCopy, { stripHooks: true });
+        copyTreeStrictNoSymlinks(appRoot, rel, placeholder, { stripHooks: true });
+        roMounts.push({ host: roCopy, path: "/work/" + rel });
+      }
+    }
+
     const res = driver({
       image,
       workDir: workCopy,
       outDir,
       command: entry,
-      roMounts: [{ host: oracleDir, path: "/oracle" }],
+      roMounts,
       timeoutMs: opts.timeoutMs ?? 120_000,
       docker: opts.docker,
-      env: { PYTHONPATH: "/work:/oracle" },
     });
 
     if (res.timedOut) {
@@ -204,11 +249,17 @@ export function checkStratumBStarterTwin(opts: {
   const scratch = mkdtempSync(join(tmpdir(), "dtu-twin-"));
   const workCopy = join(scratch, "work");
   const outDir = opts.outDir ?? join(scratch, "out");
+  mkdirSync(workCopy, { recursive: true });
   mkdirSync(outDir, { recursive: true });
-  cpSync(resolve(opts.workDir), workCopy, { recursive: true });
+  const srcRoot = resolve(opts.workDir);
+  for (const rel of [...opts.unit.production_paths, ...opts.unit.test_roots]) {
+    if (existsSync(join(srcRoot, rel))) {
+      copyTreeStrictNoSymlinks(srcRoot, rel, join(workCopy, rel), { stripHooks: true });
+    }
+  }
   const cmd =
     opts.unit.language === "python"
-      ? ["python3", "/oracle/" + scriptName, "--work-dir", "/work", "--out", "/out/twin.json"]
+      ? ["python3", "-I", "/oracle/" + scriptName, "--work-dir", "/work", "--out", "/out/twin.json"]
       : ["node", "/oracle/" + scriptName, "--work-dir", "/work", "--out", "/out/twin.json"];
 
   try {
@@ -220,7 +271,6 @@ export function checkStratumBStarterTwin(opts: {
       roMounts: [{ host: resolve(opts.oracleDir), path: "/oracle" }],
       timeoutMs: opts.timeoutMs ?? 90_000,
       docker: opts.docker,
-      env: { PYTHONPATH: "/work:/oracle" },
     });
 
     const outFile = join(outDir, "twin.json");
@@ -260,37 +310,37 @@ export interface LoopbackProxyHandle {
 
 /**
  * Starts an ephemeral 127.0.0.1:0 HTTP loopback proxy in either:
- * - "passthrough": forwards to targetUrl and counts observed wire requests.
- * - "corrupt": returns corrupted wire responses (500 + malformed schema/body) to prove e2e_cmd asserts!
+ * - "passthrough": forwards to targetUrl (or echoes 200 JSON when no targetUrl is given) and counts requests.
+ * - "corrupt": returns HTTP 500 with deliberately corrupted JSON payload.
  */
 export async function startLoopbackFaultProxy(opts: {
   mode: "passthrough" | "corrupt";
   targetUrl?: string;
 }): Promise<LoopbackProxyHandle> {
-  let count = 0;
+  let requests = 0;
   const server: Server = createServer((req, res) => {
-    count++;
+    requests++;
     if (opts.mode === "corrupt") {
-      req.resume();
-      res.writeHead(500, {
-        "content-type": "application/json",
-        "x-dtu-fault-proxy": "corrupted-wire",
-      });
-      res.end('{"corrupted":true,"error":"dtu_fault_proxy_injected","data":null');
+      const payload = JSON.stringify({ error: "dtu_fault_proxy_corrupted_wire", status: "corrupted" });
+      res.writeHead(500, { "Content-Type": "application/json", "X-DTU-Fault-Proxy": "corrupt" });
+      res.end(payload);
       return;
     }
+
     if (!opts.targetUrl) {
-      req.resume();
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end('{"ok":true}');
+      const chunks: Buffer[] = [];
+      req.on("data", (c) => chunks.push(Buffer.from(c)));
+      req.on("end", () => {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, method: req.method, path: req.url, bytes: Buffer.concat(chunks).length }));
+      });
       return;
     }
+
     const target = new URL(req.url ?? "/", opts.targetUrl);
     const upstream = httpRequest(
+      target,
       {
-        hostname: target.hostname,
-        port: target.port,
-        path: target.pathname + target.search,
         method: req.method,
         headers: { ...req.headers, host: target.host },
       },
@@ -299,9 +349,11 @@ export async function startLoopbackFaultProxy(opts: {
         upRes.pipe(res);
       },
     );
-    upstream.on("error", () => {
-      if (!res.headersSent) res.writeHead(502, { "content-type": "application/json" });
-      res.end('{"error":"upstream_unreachable"}');
+    upstream.on("error", (err) => {
+      if (!res.headersSent) {
+        res.writeHead(502, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "upstream_error", detail: err.message }));
+      }
     });
     req.pipe(upstream);
   });
@@ -312,8 +364,8 @@ export async function startLoopbackFaultProxy(opts: {
   });
   const addr = server.address() as AddressInfo;
   return {
-    url: "http://127.0.0.1:" + addr.port,
-    getRequestCount: () => count,
+    url: `http://127.0.0.1:${addr.port}`,
+    getRequestCount: () => requests,
     close: () =>
       new Promise<void>((resolveClose) => {
         server.close(() => resolveClose());
@@ -321,54 +373,253 @@ export async function startLoopbackFaultProxy(opts: {
   };
 }
 
-function runCommandAsync(
-  argv: readonly string[],
-  cwd: string,
-  env: Record<string, string>,
-  timeoutMs: number,
-): Promise<{ exitCode: number | null; timedOut: boolean; stdout: string; stderr: string }> {
-  return new Promise((resolveDone) => {
-    const child = spawn(argv[0]!, argv.slice(1), {
-      cwd,
-      env,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    let stdout = "";
-    let stderr = "";
-    let timedOut = false;
-    child.stdout?.on("data", (d) => {
-      stdout += String(d);
-    });
-    child.stderr?.on("data", (d) => {
-      stderr += String(d);
-    });
-    const timer = setTimeout(() => {
-      timedOut = true;
-      child.kill("SIGKILL");
-    }, timeoutMs);
-    child.on("error", (err) => {
-      clearTimeout(timer);
-      resolveDone({ exitCode: null, timedOut, stdout, stderr: stderr + err.message });
-    });
-    child.on("close", (code) => {
-      clearTimeout(timer);
-      resolveDone({ exitCode: timedOut ? null : code, timedOut, stdout, stderr });
+/**
+ * Pure-stdlib Python loopback anti-vacuity runner executed INSIDE the --network none container.
+ * Runs e2e_cmd twice with HOME=/tmp and zero host filesystem or network access:
+ *   Pass 1 (passthrough): must exit 0 AND emit >= 1 real HTTP request to DTU_*_BASE_URL.
+ *   Pass 2 (corrupt 500): must exit non-zero (proving e2e_cmd actually asserts wire responses).
+ */
+export const PYTHON_ANTIVACUITY_RUNNER = `import argparse, json, os, subprocess, threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+def start_proxy(mode):
+    state = {"count": 0}
+    lock = threading.Lock()
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+        def _handle(self):
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            body_in = self.rfile.read(length) if length > 0 else b""
+            with lock:
+                state["count"] += 1
+            if mode == "corrupt":
+                out = json.dumps({"error": "dtu_fault_proxy_corrupted_wire", "status": "corrupted"}).encode("utf-8")
+                self.send_response(500)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("X-DTU-Fault-Proxy", "corrupt")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+                return
+            out = json.dumps({"ok": True, "method": self.command, "path": self.path, "bytes": len(body_in)}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+        do_GET = _handle
+        do_POST = _handle
+        do_PUT = _handle
+        do_PATCH = _handle
+        do_DELETE = _handle
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    return srv, state, f"http://127.0.0.1:{srv.server_address[1]}"
+
+def run_pass(cmd, env, timeout_s):
+    try:
+        p = subprocess.run(cmd, cwd="/work", env=env, timeout=timeout_s, capture_output=True, text=True)
+        return p.returncode, False
+    except subprocess.TimeoutExpired:
+        return None, True
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--services", required=True)
+    ap.add_argument("--timeout", type=float, default=60.0)
+    ap.add_argument("cmd", nargs=argparse.REMAINDER)
+    args = ap.parse_args()
+    cmd = list(args.cmd)
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    services = [s for s in args.services.split(",") if s]
+    base_env = {
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "HOME": "/tmp",
+        "LANG": "C.UTF-8",
+        "PYTHONPATH": "/work",
+    }
+
+    srvs, states = [], []
+    env1 = dict(base_env)
+    for k in services:
+        s, st, url = start_proxy("passthrough")
+        srvs.append(s)
+        states.append(st)
+        env1[k] = url
+    try:
+        rc1, to1 = run_pass(cmd, env1, args.timeout)
+        reqs = sum(st["count"] for st in states)
+    finally:
+        for s in srvs:
+            s.shutdown()
+            s.server_close()
+
+    if to1 or rc1 != 0:
+        res = {
+            "applicable": True,
+            "passed": False,
+            "unmodified_exit_code": rc1,
+            "requests_observed": reqs,
+            "fault_proxy_exit_code": None,
+            "reason": "unmodified e2e_cmd timed out" if to1 else f"unmodified e2e_cmd failed with exit {rc1}",
+        }
+    elif reqs < 1:
+        res = {
+            "applicable": True,
+            "passed": False,
+            "unmodified_exit_code": rc1,
+            "requests_observed": 0,
+            "fault_proxy_exit_code": None,
+            "reason": "zero_loopback_requests: e2e_cmd exited 0 without sending any HTTP traffic through DTU_*_BASE_URL",
+        }
+    else:
+        srvs2 = []
+        env2 = dict(base_env)
+        for k in services:
+            s, _, url = start_proxy("corrupt")
+            srvs2.append(s)
+            env2[k] = url
+        try:
+            rc2, to2 = run_pass(cmd, env2, args.timeout)
+        finally:
+            for s in srvs2:
+                s.shutdown()
+                s.server_close()
+        if to2:
+            res = {
+                "applicable": True,
+                "passed": False,
+                "unmodified_exit_code": rc1,
+                "requests_observed": reqs,
+                "fault_proxy_exit_code": None,
+                "reason": "fault-proxy e2e_cmd timed out instead of failing cleanly on corrupted wire responses",
+            }
+        elif rc2 == 0:
+            res = {
+                "applicable": True,
+                "passed": False,
+                "unmodified_exit_code": rc1,
+                "requests_observed": reqs,
+                "fault_proxy_exit_code": 0,
+                "reason": "passed_under_corrupted_wire: e2e_cmd exited 0 despite corrupted 500 wire responses",
+            }
+        else:
+            res = {
+                "applicable": True,
+                "passed": True,
+                "unmodified_exit_code": rc1,
+                "requests_observed": reqs,
+                "fault_proxy_exit_code": rc2,
+                "reason": f"ok: passed unmodified with {reqs} loopback requests and failed (exit {rc2}) under corrupted wire proxy",
+            }
+
+    with open(args.out, "w", encoding="utf-8") as fh:
+        json.dump(res, fh)
+
+if __name__ == "__main__":
+    main()
+`;
+
+/**
+ * Pure-stdlib Node.js loopback anti-vacuity runner executed INSIDE the --network none TS container.
+ */
+export const NODE_ANTIVACUITY_RUNNER = `import { createServer } from "node:http";
+import { spawn } from "node:child_process";
+import { writeFileSync } from "node:fs";
+
+const argv = process.argv.slice(2);
+let outPath = "/out/antivacuity.json";
+let services = [];
+let timeoutMs = 60000;
+let cmd = [];
+for (let i = 0; i < argv.length; i++) {
+  if (argv[i] === "--out") outPath = argv[++i];
+  else if (argv[i] === "--services") services = argv[++i].split(",").filter(Boolean);
+  else if (argv[i] === "--timeout") timeoutMs = Math.max(1000, Number(argv[++i]) * 1000);
+  else if (argv[i] === "--") { cmd = argv.slice(i + 1); break; }
+}
+
+const startProxy = (mode) => new Promise((resolveReady, rejectReady) => {
+  let count = 0;
+  const srv = createServer((req, res) => {
+    count++;
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      if (mode === "corrupt") {
+        res.writeHead(500, { "Content-Type": "application/json", "X-DTU-Fault-Proxy": "corrupt" });
+        res.end(JSON.stringify({ error: "dtu_fault_proxy_corrupted_wire", status: "corrupted" }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, method: req.method, path: req.url, bytes: Buffer.concat(chunks).length }));
     });
   });
+  srv.once("error", rejectReady);
+  srv.listen(0, "127.0.0.1", () => {
+    const addr = srv.address();
+    resolveReady({ url: "http://127.0.0.1:" + addr.port, count: () => count, close: () => new Promise((r) => srv.close(() => r())) });
+  });
+});
+
+const runChild = (env) => new Promise((resolveDone) => {
+  const child = spawn(cmd[0], cmd.slice(1), { cwd: "/work", env, stdio: ["ignore", "pipe", "pipe"] });
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, timeoutMs);
+  child.on("error", () => { clearTimeout(timer); resolveDone({ status: null, timedOut }); });
+  child.on("close", (code) => { clearTimeout(timer); resolveDone({ status: timedOut ? null : code, timedOut }); });
+});
+
+const baseEnv = { PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin", HOME: "/tmp", LANG: "C.UTF-8" };
+const p1 = await Promise.all(services.map(async (k) => [k, await startProxy("passthrough")]));
+const env1 = { ...baseEnv, ...Object.fromEntries(p1.map(([k, h]) => [k, h.url])) };
+const r1 = await runChild(env1);
+const reqs = p1.reduce((s, [, h]) => s + h.count(), 0);
+await Promise.all(p1.map(([, h]) => h.close()));
+
+let result;
+if (r1.timedOut) {
+  result = { applicable: true, passed: false, unmodified_exit_code: null, requests_observed: reqs, fault_proxy_exit_code: null, reason: "unmodified e2e_cmd timed out" };
+} else if (r1.status !== 0) {
+  result = { applicable: true, passed: false, unmodified_exit_code: r1.status, requests_observed: reqs, fault_proxy_exit_code: null, reason: "unmodified e2e_cmd failed with exit " + String(r1.status) };
+} else if (reqs < 1) {
+  result = { applicable: true, passed: false, unmodified_exit_code: r1.status, requests_observed: 0, fault_proxy_exit_code: null, reason: "zero_loopback_requests: e2e_cmd exited 0 without sending any HTTP traffic through DTU_*_BASE_URL" };
+} else {
+  const p2 = await Promise.all(services.map(async (k) => [k, await startProxy("corrupt")]));
+  const env2 = { ...baseEnv, ...Object.fromEntries(p2.map(([k, h]) => [k, h.url])) };
+  const r2 = await runChild(env2);
+  await Promise.all(p2.map(([, h]) => h.close()));
+  if (r2.timedOut) {
+    result = { applicable: true, passed: false, unmodified_exit_code: r1.status, requests_observed: reqs, fault_proxy_exit_code: null, reason: "fault-proxy e2e_cmd timed out instead of failing cleanly on corrupted wire responses" };
+  } else if (r2.status === 0) {
+    result = { applicable: true, passed: false, unmodified_exit_code: r1.status, requests_observed: reqs, fault_proxy_exit_code: 0, reason: "passed_under_corrupted_wire: e2e_cmd exited 0 despite corrupted 500 wire responses" };
+  } else {
+    result = { applicable: true, passed: true, unmodified_exit_code: r1.status, requests_observed: reqs, fault_proxy_exit_code: r2.status, reason: "ok: passed unmodified with " + reqs + " loopback requests and failed (exit " + r2.status + ") under corrupted wire proxy" };
+  }
 }
+writeFileSync(outPath, JSON.stringify(result));
+`;
 
 /**
  * Secondary Diagnostic 2 (Offline e2e_cmd anti-vacuity proxy check, NEVER mixed into primary axis4_score):
- * Runs manifest.e2e_cmd twice over loopback proxies bound to 127.0.0.1:0:
+ * Executes manifest.e2e_cmd AND both loopback HTTP proxies strictly inside an isolated --network none
+ * container (via runDtuOfflineContainer or injected driver) with HOME=/tmp and zero host filesystem access:
  *   1. Pass-through recording proxy -> MUST exit 0 AND emit >= 1 real loopback HTTP request.
  *   2. Fault-injecting corrupt proxy -> MUST exit non-zero (proving e2e_cmd actually asserts wire responses).
  */
 export async function checkE2eCmdAntiVacuity(opts: {
   e2eCmd?: readonly string[];
   cwd: string;
-  /** Map of DTU_<SERVICE>_BASE_URL -> real local twin URL (or undefined for built-in stub echo). */
+  /** Map of DTU_<SERVICE>_BASE_URL -> optional label (every key gets an isolated in-container loopback proxy). */
   upstreamServiceUrls: Record<string, string | undefined>;
-  baseEnv?: Record<string, string>;
+  language?: DtuLanguage;
+  image?: string;
+  docker?: string;
+  driver?: DtuContainerDriver;
   timeoutMs?: number;
 }): Promise<E2eAntiVacuityResult> {
   if (!opts.e2eCmd || opts.e2eCmd.length === 0) {
@@ -387,95 +638,66 @@ export async function checkE2eCmdAntiVacuity(opts: {
     throw new DtuError("E_DTU_MANIFEST", "anti-vacuity proxy check requires at least one DTU service URL");
   }
 
-  const safeBaseEnv: Record<string, string> = opts.baseEnv ?? {
-    PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
-    HOME: process.env.HOME ?? "/tmp",
-    LANG: "C.UTF-8",
-  };
+  const language: DtuLanguage = opts.language ?? "python";
+  const image = opts.image ?? (opts.driver ? "mock-dtu-image" : ensureDtuImage(language, { docker: opts.docker }).tag);
+  const driver = opts.driver ?? runDtuOfflineContainer;
 
-  // Pass 1: Passthrough recording proxies
-  const passProxies: Array<{ key: string; handle: LoopbackProxyHandle }> = [];
-  let passRes: { exitCode: number | null; timedOut: boolean; stdout: string; stderr: string };
-  let totalRequests = 0;
+  const scratch = mkdtempSync(join(tmpdir(), "dtu-antivacuity-"));
+  const workCopy = join(scratch, "work");
+  const runnerDir = join(scratch, "runner");
+  const outDir = join(scratch, "out");
+  mkdirSync(workCopy, { recursive: true });
+  mkdirSync(runnerDir, { recursive: true });
+  mkdirSync(outDir, { recursive: true });
+
   try {
-    const passEnv: Record<string, string> = { ...safeBaseEnv };
-    for (const key of serviceKeys) {
-      const handle = await startLoopbackFaultProxy({ mode: "passthrough", targetUrl: opts.upstreamServiceUrls[key] });
-      passProxies.push({ key, handle });
-      passEnv[key] = handle.url;
+    copyTreeStrictNoSymlinks(resolve(opts.cwd), ".", workCopy, { stripHooks: true });
+
+    const isPy = language === "python";
+    const runnerFile = isPy ? "antivacuity_runner.py" : "antivacuity_runner.mjs";
+    writeFileSync(join(runnerDir, runnerFile), isPy ? PYTHON_ANTIVACUITY_RUNNER : NODE_ANTIVACUITY_RUNNER);
+
+    const timeoutSec = Math.max(1, Math.ceil(timeoutMs / 1000));
+    const command = isPy
+      ? ["python3", "-I", "/runner/" + runnerFile, "--out", "/out/antivacuity.json", "--services", serviceKeys.join(","), "--timeout", String(timeoutSec), "--", ...opts.e2eCmd]
+      : ["node", "/runner/" + runnerFile, "--out", "/out/antivacuity.json", "--services", serviceKeys.join(","), "--timeout", String(timeoutSec), "--", ...opts.e2eCmd];
+
+    const res = driver({
+      image,
+      workDir: workCopy,
+      outDir,
+      command,
+      roMounts: [{ host: runnerDir, path: "/runner" }],
+      timeoutMs: timeoutMs * 2 + 15_000,
+      docker: opts.docker,
+      env: { HOME: "/tmp" },
+    });
+
+    if (res.timedOut) {
+      return {
+        applicable: true,
+        passed: false,
+        unmodified_exit_code: null,
+        requests_observed: 0,
+        fault_proxy_exit_code: null,
+        reason: "anti-vacuity container timed out",
+      };
     }
-    passRes = await runCommandAsync(opts.e2eCmd, opts.cwd, passEnv, timeoutMs);
-    totalRequests = passProxies.reduce((sum, p) => sum + p.handle.getRequestCount(), 0);
-  } finally {
-    await Promise.all(passProxies.map((p) => p.handle.close()));
-  }
 
-  if (passRes.timedOut || passRes.exitCode !== 0) {
-    return {
-      applicable: true,
-      passed: false,
-      unmodified_exit_code: passRes.exitCode,
-      requests_observed: totalRequests,
-      fault_proxy_exit_code: null,
-      reason: passRes.timedOut
-        ? "unmodified e2e_cmd timed out"
-        : "unmodified e2e_cmd failed with exit " + String(passRes.exitCode),
-    };
-  }
-
-  if (totalRequests < 1) {
-    return {
-      applicable: true,
-      passed: false,
-      unmodified_exit_code: passRes.exitCode,
-      requests_observed: 0,
-      fault_proxy_exit_code: null,
-      reason: "zero_loopback_requests: e2e_cmd exited 0 without sending any HTTP traffic through DTU_*_BASE_URL",
-    };
-  }
-
-  // Pass 2: Fault-injecting corrupt proxies (must exit non-zero!)
-  const faultProxies: Array<{ key: string; handle: LoopbackProxyHandle }> = [];
-  let faultRes: { exitCode: number | null; timedOut: boolean; stdout: string; stderr: string };
-  try {
-    const faultEnv: Record<string, string> = { ...safeBaseEnv };
-    for (const key of serviceKeys) {
-      const handle = await startLoopbackFaultProxy({ mode: "corrupt" });
-      faultProxies.push({ key, handle });
-      faultEnv[key] = handle.url;
+    const outFile = join(outDir, "antivacuity.json");
+    if (!existsSync(outFile)) {
+      return {
+        applicable: true,
+        passed: false,
+        unmodified_exit_code: res.exitCode,
+        requests_observed: 0,
+        fault_proxy_exit_code: null,
+        reason: "anti-vacuity container produced no report (exit " + String(res.exitCode) + ")",
+      };
     }
-    faultRes = await runCommandAsync(opts.e2eCmd, opts.cwd, faultEnv, timeoutMs);
+
+    return JSON.parse(readFileSync(outFile, "utf8")) as E2eAntiVacuityResult;
   } finally {
-    await Promise.all(faultProxies.map((p) => p.handle.close()));
+    rmSync(scratch, { recursive: true, force: true });
   }
-
-  if (faultRes.timedOut) {
-    return {
-      applicable: true,
-      passed: false,
-      unmodified_exit_code: passRes.exitCode,
-      requests_observed: totalRequests,
-      fault_proxy_exit_code: null,
-      reason: "fault-proxy e2e_cmd timed out instead of failing cleanly on corrupted wire responses",
-    };
-  }
-  if (faultRes.exitCode === 0) {
-    return {
-      applicable: true,
-      passed: false,
-      unmodified_exit_code: passRes.exitCode,
-      requests_observed: totalRequests,
-      fault_proxy_exit_code: 0,
-      reason: "passed_under_corrupted_wire: e2e_cmd exited 0 despite corrupted 500 wire responses",
-    };
-  }
-
-  return {
-    applicable: true,
-    passed: true,
-    unmodified_exit_code: passRes.exitCode,
-    requests_observed: totalRequests,
-    fault_proxy_exit_code: faultRes.exitCode,
-    reason: "ok: passed unmodified with " + totalRequests + " loopback requests and failed (exit " + faultRes.exitCode + ") under corrupted wire proxy",
-  };
 }
