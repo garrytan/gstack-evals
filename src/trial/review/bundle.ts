@@ -122,6 +122,19 @@ function stripBundleCore(home: string, skill: string, host: string): StripBundle
   const keep = new Set<string>();
   const queue: string[] = [];
 
+  const keepLinkParents = (relPath: string) => {
+    const parts = relPath.split("/");
+    let acc = "";
+    for (let i = 0; i < parts.length - 1; i++) {
+      acc = acc ? acc + "/" + parts[i] : parts[i]!;
+      const pFull = path.join(gstackReal, acc);
+      const pSt = safeLstat(pFull);
+      if (pSt && pSt.isSymbolicLink() && !keep.has(acc) && !isForbidden(acc)) {
+        addEntry(acc);
+      }
+    }
+  };
+
   const addEntry = (rel: string) => {
     const clean = rel.replace(/^\.\//, "").replace(/\/+/g, "/");
     if (!clean || isForbidden(clean)) return;
@@ -131,13 +144,39 @@ function stripBundleCore(home: string, skill: string, host: string): StripBundle
     if (st.isDirectory() && !st.isSymbolicLink()) return;
     if (keep.has(clean)) return;
     keep.add(clean);
+    keepLinkParents(clean);
     if (st.isSymbolicLink()) {
-      try {
-        const resolved = fs.realpathSync(full);
-        const targetRel = toRel(resolved);
-        if (targetRel && !isForbidden(targetRel)) addTree(resolved, true);
-      } catch {
-        // Broken symlink inside kept directory is ignored.
+      const visited = new Set<string>([clean]);
+      let curFull = full;
+      for (let hops = 0; hops < 40; hops++) {
+        let nextFull: string;
+        try {
+          const linkTarget = fs.readlinkSync(curFull);
+          const curDir = fs.realpathSync(path.dirname(curFull));
+          nextFull = path.resolve(curDir, linkTarget);
+        } catch {
+          break;
+        }
+        const nextRel = toRel(nextFull);
+        if (!nextRel || isForbidden(nextRel)) break;
+        keepLinkParents(nextRel);
+        const nextSt = safeLstat(nextFull);
+        if (!nextSt) break;
+        if (nextSt.isSymbolicLink()) {
+          if (visited.has(nextRel)) break;
+          visited.add(nextRel);
+          keep.add(nextRel);
+          curFull = nextFull;
+          continue;
+        }
+        try {
+          const resolved = fs.realpathSync(nextFull);
+          const resolvedRel = toRel(resolved);
+          if (resolvedRel && !isForbidden(resolvedRel)) addTree(resolved, true);
+        } catch {
+          // Broken symlink target is ignored.
+        }
+        break;
       }
       return;
     }
@@ -389,9 +428,37 @@ function stripBundleCore(home: string, skill: string, host: string): StripBundle
         const anchor = cdRel ? path.resolve(path.dirname(full), cdRel) : path.dirname(full);
         pushFirstShellHelper([path.resolve(anchor, sub), path.join(gstackReal, sub), path.join(gstackReal, "bin", sub)]);
       }
-      for (const m of codeLines.matchAll(/(?:^|[;&|({]\s*|\b(?:then|else|do)\s+)(?:\.|source)\s+(?:"[^"\n]*?\/((?:(?:bin|lib|scripts|hosts)\/)?[a-zA-Z0-9_.-]+\.sh)"|'[^'\n]*?\/((?:(?:bin|lib|scripts|hosts)\/)?[a-zA-Z0-9_.-]+\.sh)'|[^\s;|&)]*?\/((?:(?:bin|lib|scripts|hosts)\/)?[a-zA-Z0-9_.-]+\.sh))/gm)) {
-        const sub = m[1] || m[2] || m[3];
-        if (sub) pushFirstShellHelper([path.resolve(path.dirname(full), sub), path.join(gstackReal, sub), path.join(gstackReal, "bin", sub)]);
+      for (const m of codeLines.matchAll(/(?:^[ \t]*|[;&|({][ \t]*|\b(?:then|else|do)[ \t]+)(?:\.|source)[ \t]+(?:"([^"\n]+)"|'([^'\n]+)'|([^\s;|&)]+))/gm)) {
+        const raw = m[1] || m[2] || m[3] || "";
+        if (!raw.endsWith(".sh") || !raw.includes("/")) continue;
+        const candidates: string[] = [];
+        if (/^\.\.?\//.test(raw)) {
+          candidates.push(path.resolve(path.dirname(full), raw), path.resolve(gstackReal, raw));
+        } else {
+          const helperMatch = raw.match(/(?:^|\/)((?:bin|lib|scripts|hosts)\/[a-zA-Z0-9_./-]+\.sh)$/);
+          if (helperMatch) {
+            candidates.push(path.resolve(path.dirname(full), helperMatch[1]!), path.join(gstackReal, helperMatch[1]!));
+          } else {
+            const varTail = raw.match(/\$\{?[A-Za-z0-9_]+\}?\/([a-zA-Z0-9_./-]+\.sh)$/);
+            if (varTail) {
+              candidates.push(
+                path.resolve(path.dirname(full), varTail[1]!),
+                path.join(gstackReal, varTail[1]!),
+                path.join(gstackReal, "bin", varTail[1]!),
+              );
+            } else {
+              const baseMatch = raw.match(/\/([a-zA-Z0-9_.-]+\.sh)$/);
+              if (baseMatch) {
+                candidates.push(
+                  path.resolve(path.dirname(full), baseMatch[1]!),
+                  path.join(gstackReal, baseMatch[1]!),
+                  path.join(gstackReal, "bin", baseMatch[1]!),
+                );
+              }
+            }
+          }
+        }
+        pushFirstShellHelper(candidates);
       }
       for (const m of codeLines.matchAll(/\b(?:import|require)\(\s*["'](\.\.?\/[a-zA-Z0-9_./-]+)["']\s*\)/g)) {
         const spec = m[1]!;

@@ -618,4 +618,87 @@ describe("gstack arm bundle stripping (Wave A1)", () => {
       removeTree(home);
     }
   });
+
+  test("preserves indented nested shell source paths and multi-hop JS symlink chains while stopping on cycles and forbidden targets", () => {
+    const home = makeTemp("gse-bundle-nested-symlink-");
+    try {
+      const root = join(home, ".local/share/gstack");
+      write(root, ".git/HEAD", "ref: refs/heads/main\n");
+      write(root, "test/secret.ts", "export const secret = 'nope';\n");
+      write(
+        root,
+        "review/SKILL.md",
+        [
+          "---",
+          "name: review",
+          "---",
+          "Run bin/gstack-nested-sh, bin/gstack-symlink-bin, bin/gstack-cycle-bin, and bin/gstack-forbidden-link",
+        ].join("\n") + "\n",
+      );
+      write(root, "lib/deps/common.sh", "nested_common() { echo nested-ok; }\n", 0o755);
+      write(root, "lib/deps/sub.sh", "nested_sub() { echo sub-ok; }\n", 0o755);
+      write(
+        root,
+        "bin/gstack-nested-sh",
+        [
+          "#!/usr/bin/env bash",
+          "set -euo pipefail",
+          "if true; then",
+          '  source "./lib/deps/common.sh"',
+          '  . "$1/lib/deps/sub.sh"',
+          "fi",
+          "nested_common",
+          "nested_sub",
+        ].join("\n") + "\n",
+        0o755,
+      );
+      write(root, "lib/real-target.ts", "export const targetVal = () => 'chain-ok';\n");
+      symlinkSync("./real-target.ts", join(root, "lib/hop-two.ts"));
+      symlinkSync("./hop-two.ts", join(root, "lib/hop-one.ts"));
+      write(
+        root,
+        "bin/gstack-symlink-bin",
+        "#!/usr/bin/env -S bun --no-env-file --config=/dev/null\nimport { targetVal } from '../lib/hop-one';\nconsole.log(targetVal());\n",
+        0o755,
+      );
+      symlinkSync("./loop-b.ts", join(root, "lib/loop-a.ts"));
+      symlinkSync("./loop-a.ts", join(root, "lib/loop-b.ts"));
+      write(
+        root,
+        "bin/gstack-cycle-bin",
+        "#!/usr/bin/env -S bun --no-env-file --config=/dev/null\nimport '../lib/loop-a';\n",
+        0o755,
+      );
+      symlinkSync("../test/secret.ts", join(root, "lib/to-test.ts"));
+      write(
+        root,
+        "bin/gstack-forbidden-link",
+        "#!/usr/bin/env -S bun --no-env-file --config=/dev/null\nimport '../lib/to-test';\n",
+        0o755,
+      );
+      mkdirSync(join(home, ".claude/skills"), { recursive: true });
+      symlinkSync(root, join(home, ".claude/skills/gstack"));
+      symlinkSync(join(root, "review"), join(home, ".claude/skills/review"));
+
+      stripGstackBundle(home, { skill: "review", host: "claude" });
+
+      expect(existsSync(join(root, "lib/deps/common.sh"))).toBe(true);
+      expect(existsSync(join(root, "lib/deps/sub.sh"))).toBe(true);
+      const shRun = spawnSync("bash", [join(root, "bin/gstack-nested-sh"), root], { cwd: root, encoding: "utf8" });
+      expect(shRun.status).toBe(0);
+      expect(shRun.stdout.trim()).toBe("nested-ok\nsub-ok");
+
+      expect(existsSync(join(root, "lib/hop-one.ts"))).toBe(true);
+      expect(existsSync(join(root, "lib/hop-two.ts"))).toBe(true);
+      expect(existsSync(join(root, "lib/real-target.ts"))).toBe(true);
+      const linkRun = spawnSync(process.execPath, [join(root, "bin/gstack-symlink-bin")], { encoding: "utf8" });
+      expect(linkRun.status).toBe(0);
+      expect(linkRun.stdout.trim()).toBe("chain-ok");
+
+      expect(existsSync(join(root, "test/secret.ts"))).toBe(false);
+      expect(existsSync(join(root, ".git"))).toBe(false);
+    } finally {
+      removeTree(home);
+    }
+  });
 });
