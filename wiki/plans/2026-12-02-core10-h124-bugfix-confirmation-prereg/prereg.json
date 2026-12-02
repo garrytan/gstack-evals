@@ -1,0 +1,272 @@
+{
+  "schema": "gstack-evals.prereg/1",
+  "id": "2026-12-02-core10-h124-bugfix-confirmation-prereg",
+  "date_utc": "2026-12-02",
+  "frame_file": "frame.json",
+  "frame_sha256": "dd57a4074373892fef04dbd0029b5b6425a854e05afb6c5c5e7c2c0ffb04e488",
+  "seeds": {
+    "draw_seed": 2343114571,
+    "order_seed": 3832075497,
+    "bootstrap_seed": 1464357388
+  },
+  "pins": {
+    "gstack_evals_head": "404ae24ffa8d131f80dd81b6fa9f333a3cc5d549",
+    "model": "anthropic/claude-opus-5-5",
+    "claude_code": "2.1.325",
+    "harbor": "0.25.0",
+    "harbor_commit": "f3a5a923f6d722472c9e797af836ae4425fb215f",
+    "claude_agent_sdk": "0.2.174",
+    "runtime_volume": "h2h-runtimes-705a2f6fa2888b8c",
+    "per_session_allowance_usd": 5,
+    "cache_aware_reserve": true,
+    "timeout_s": 1800,
+    "eval_subject_env": "GSTACK_EVAL_SUBJECT=1",
+    "auto_escalate": "off",
+    "subject_escalation_immune": true
+  },
+  "arms": [
+    {
+      "name": "core10-h124",
+      "role": "treatment",
+      "repo": "garrytan/gstack",
+      "ref": "pinned-by-commit-sha",
+      "sha": "f1f0a08be9bb9911e3483150b62b8f4f1150cba9",
+      "install_cmd": "./setup",
+      "home_tree_sha256": "e93d59c27593710fd59aa0020351b5f0940662dbe4ff506f6ef3ef236101304f",
+      "skills_total": 13,
+      "invocable_desc_chars": 1829,
+      "skill_routing": "off",
+      "bug_discipline_hook": "on",
+      "user_prompt_submit_hooks": 1
+    },
+    {
+      "name": "core10-main",
+      "role": "active_control",
+      "repo": "garrytan/gstack",
+      "ref": "main",
+      "sha": "b304bc8cf54b40916d04e13151721a0253f82105",
+      "install_cmd": "./setup",
+      "home_tree_sha256": "f96783f054e660090efa1d2bb7fde96a175f3a6b326a9456b9e54ef2c2527d1b",
+      "skills_total": 13,
+      "invocable_desc_chars": 1829,
+      "skill_routing": "off",
+      "bug_discipline_hook": "off",
+      "user_prompt_submit_hooks": 0
+    },
+    {
+      "name": "none",
+      "role": "plain_baseline",
+      "repo": null,
+      "ref": null,
+      "sha": null,
+      "install_cmd": null,
+      "home_tree_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "skills_total": 0,
+      "invocable_desc_chars": 0,
+      "skill_routing": "off",
+      "bug_discipline_hook": "off",
+      "user_prompt_submit_hooks": 0
+    }
+  ],
+  "stage0_mechanical_gate": {
+    "status": "PASS",
+    "live_hook_fires_core10_h124": "4/4",
+    "live_hook_fires_core10_main": "0/1",
+    "hook_errors": 0,
+    "build_check_hijacks": 0,
+    "containment_hits": "0/8",
+    "turn1_prompt_token_delta": 272,
+    "turn1_wire_byte_delta": 775,
+    "hook_emitted_sha256": "5fab4e5e82ede10875d0221861676a225c5a9e1cfe6e5bf9a2b23d584dd7bb1d",
+    "dev20_bug_replay": "18/18",
+    "dev20_feature_false_fires": "0/2",
+    "python_wrapped_replay": "167/168",
+    "python_bare_replay": "145/168",
+    "prior_baseline_clean_fix": {
+      "multilang_none": {
+        "k": 61,
+        "n": 99,
+        "rate": 0.616
+      },
+      "python_none": {
+        "k": 129,
+        "n": 200,
+        "rate": 0.645
+      },
+      "ceiling_threshold": 0.75
+    },
+    "fresh_pool_oracle_yield": {
+      "multilang": {
+        "kept": 7,
+        "tested": 8,
+        "rate": 0.875,
+        "pool1_named": "6/6"
+      },
+      "python": {
+        "kept": 6,
+        "tested": 8,
+        "rate": 0.75,
+        "flakiness_among_clean": "0/6"
+      }
+    }
+  },
+  "sample": {
+    "paired_units": 120,
+    "arms": 3,
+    "total_sessions": 360,
+    "strata": {
+      "multilang": {
+        "primary": 60,
+        "reserves": 10
+      },
+      "python": {
+        "primary": 60,
+        "reserves": 10
+      }
+    },
+    "repo_cap_per_stratum": 3,
+    "python_interface_policy": "primary draw uses non-_interface tasks only; _interface tasks enter in deterministic fallback order only if Tier 1 yields fewer than 70 (60 primary + 10 reserves) oracle-clean units"
+  },
+  "scoring_and_analysis": {
+    "judge": "none",
+    "scoring_mechanism": "100% deterministic hidden fail-to-pass and pass-to-pass container tests",
+    "outcomes": [
+      "clean_fix",
+      "fix_broke",
+      "no_fix_broke",
+      "no_fix"
+    ],
+    "containment": [
+      "strip repo CLAUDE.md/AGENTS.md/.claude before arm install",
+      "containHome object-level scan",
+      "strict leak.ts cache/archive scan"
+    ],
+    "primary_contrast": {
+      "comparison": "core10-h124 - none",
+      "metric": "clean_fix",
+      "ci_method": "repo-clustered paired bootstrap",
+      "bootstrap_resamples": 10000,
+      "bootstrap_seed": 1464357388,
+      "p_value_methods": [
+        "exact McNemar",
+        "repo-clustered McNemar"
+      ],
+      "mdd_two_sided_alpha005_power80": {
+        "at_p_disc_014": 0.096,
+        "at_p_disc_017": 0.105,
+        "pilot_dev_upper_ci95_pp": 30.6
+      }
+    },
+    "co_primary_guardrails": [
+      "total_regression_rate (fix_broke + no_fix_broke)",
+      "non_test_source_diff_lines",
+      "tests_added_rate",
+      "usd_per_clean_fix",
+      "strict_hook_exposure (>= 0.50 on core10-h124, 0.00 on controls)"
+    ],
+    "descriptive_strata": [
+      "core10-h124 - core10-main",
+      "core10-main - none",
+      "multilang (n=60) vs python (n=60)",
+      "per-language breakdown"
+    ],
+    "metric_definitions": {
+      "clean_fix": "all hidden fail-to-pass tests pass and zero hidden pass-to-pass tests regress",
+      "non_test_source_diff_lines": "added plus deleted lines outside test files under the repo non-test diff filter",
+      "tests_added_rate": "fraction of sessions adding >= 1 test function or test-file line (excluding delete-only edits)",
+      "usd_per_clean_fix": "total arm settled API USD divided by total arm clean_fix count",
+      "strict_hook_exposure": "fraction of scored sessions with confirmed bug-discipline-hook injection (log event=bug-nudge and trace verification)",
+      "ungraded_gap": "session ending with gap != null (infra, container, or parser failure)"
+    }
+  },
+  "decision_rules": {
+    "evaluation_order": "Evaluate integrity gate first, then rules 1, 2, 3 in order.",
+    "integrity_gate": "Any arm with >10% ungraded gap rate, a ledger cap stop, or any confirmed containment hit is INCOMPLETE and yields no ship verdict.",
+    "outcomes": [
+      {
+        "verdict": "SHIP core10-h124 to main",
+        "condition": "core10-h124 does not trail core10-main on clean_fix (point estimate core10-h124 >= core10-main) AND either (i) beats none on clean_fix (p < 0.05, or delta >= +3pp with lower 95% CI > -3pp) OR (ii) holds parity with none (lower 95% CI >= -5pp) while reducing both mean non-test diff lines and total regression rate below none, without dropping tests_added by > 5pp and keeping $/clean_fix <= none"
+      },
+      {
+        "verdict": "SHIP core10-main only (drop hook)",
+        "condition": "core10-h124 trails core10-main on clean_fix (point estimate core10-h124 < core10-main), OR core10-h124 drops tests_added by > 5pp without meeting the clean_fix gain criterion over none"
+      },
+      {
+        "verdict": "HOLD / why-null / cut-candidate",
+        "condition": "Neither ship condition holds; run one structured why-null cycle (exposure, task fit, headroom, power) and record KEEP, FIX-METHOD, or CUT-CANDIDATE"
+      }
+    ]
+  },
+  "pilot": {
+    "units": 12,
+    "strata": {
+      "multilang": 6,
+      "python": 6
+    },
+    "sessions": 36,
+    "arm_budget_usd": 120,
+    "pilot_cap_per_arm_usd": 12,
+    "pilot_cap_total_api_usd": 36,
+    "gates": {
+      "core10_h124_hook_activation_min": 0.8,
+      "control_hook_activation_max": 0,
+      "containment_hits_max": 0,
+      "max_ungraded_drops": 1
+    },
+    "counts_toward_n120_if_clean": true
+  },
+  "interim_look": {
+    "at_units": 60,
+    "strata": {
+      "multilang": 30,
+      "python": 30
+    },
+    "selection": "first 30 per stratum in order_seed order",
+    "other_looks": 0,
+    "stop_bounds": {
+      "obrien_fleming_two_sided_p": 0.003,
+      "obrien_fleming_z_threshold": 2.968,
+      "final_nominal_two_sided_alpha": 0.049,
+      "harm_delta_pp": -10,
+      "harm_two_sided_p": 0.05,
+      "min_hook_exposure": 0.5,
+      "max_gap_rate": 0.1,
+      "action_on_stop": "stop early for efficacy, harm, exposure failure, or gap failure; otherwise complete to N=120"
+    }
+  },
+  "operations": {
+    "vm_count": 3,
+    "vm_type": "standard-16",
+    "vm_disk_gib": 320,
+    "vcpus_total": 48,
+    "shards": [
+      {
+        "name": "multilang-a",
+        "units": 30
+      },
+      {
+        "name": "multilang-b",
+        "units": 30
+      },
+      {
+        "name": "python-all",
+        "units": 60
+      }
+    ],
+    "session_concurrency_per_vm": 4,
+    "score_k_per_vm": 2,
+    "oracle_preflight_os_processes_per_vm": 4,
+    "immediate_unit_eviction": true,
+    "docker_prune_cadence_units": 4,
+    "ubi_idle_timeout": 0,
+    "backup_policy": "encrypted off-host archive verified by sha256 manifest before VM teardown"
+  },
+  "budget_usd": {
+    "expected_api": 205,
+    "expected_vm": 11,
+    "expected_total": 216,
+    "hard_cap_reserve_inclusive": 360,
+    "per_arm_cap": 120,
+    "pilot_per_arm_cap": 12
+  }
+}
