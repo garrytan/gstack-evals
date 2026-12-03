@@ -38,7 +38,19 @@ function detectLiveDockerImage(): string | null {
   return null;
 }
 
+function detectLiveTsDockerImage(): string | null {
+  const docker = process.env.GSTACK_EVALS_DOCKER_BIN ?? "docker";
+  const ping = spawnSync(docker, ["info", "--format", "{{.ServerVersion}}"], { encoding: "utf8", timeout: 5000 });
+  if (ping.status !== 0) return null;
+  for (const tag of ["gstack-evals-dtu-ts:dev", "gstack-evals-dtu-node:dev", "gstack-evals-dtu-ts:latest"]) {
+    const img = spawnSync(docker, ["image", "inspect", tag], { encoding: "utf8", timeout: 5000 });
+    if (img.status === 0) return tag;
+  }
+  return null;
+}
+
 const LIVE_DTU_PY_IMAGE = detectLiveDockerImage();
+const LIVE_DTU_TS_IMAGE = detectLiveTsDockerImage();
 
 describe("Two-container + separate-UID oracle isolation (keyless unit tests)", () => {
   test("runOfflineOracleAxes dispatches to twoContainerDriver when oracle supports --isolated-control, staging only production_paths without hooks", () => {
@@ -386,4 +398,110 @@ describe("Two-container oracle isolation (live Docker negative-control exfiltrat
     ).toThrow(/loopback/);
     expect(readFileSync(badUrl.rmLog, "utf8")).toContain("gse-dtu-ora-");
   });
+
+  test("runTwoContainerOracle uses pinned tsx ESM loader for TypeScript Axis-2 worker containers (keyless fake docker)", () => {
+    const layout = loadUnitLayout(resolve("lanes/dtu-e2e/fixtures/dev-03-audit-export"));
+    expect(oracleSupportsIsolatedControl(layout.oracleDir, layout.meta.language)).toBe(true);
+    expect(oracleSupportsServeTwins(layout.oracleDir, layout.meta.language)).toBe(true);
+
+    const binDir = mkTmp();
+    const fakeBin = join(binDir, "fake-docker-ts");
+    const outDir = mkTmp();
+    const ctrlDir = join(outDir, "control");
+    mkdirSync(ctrlDir, { recursive: true });
+    const a2ArgsLog = join(binDir, "a2-args.log");
+    const script = [
+      "#!/bin/sh",
+      'cmd="$1"',
+      'if [ "$cmd" = "run" ]; then',
+      '  if [ "$2" = "-d" ]; then',
+      '    case "$*" in',
+      "      *gse-dtu-ora-*)",
+      "        cat > " + JSON.stringify(join(ctrlDir, "twins-ready.json")) + " <<'TWINS_EOF'",
+      JSON.stringify({
+        protocol: 2,
+        services: { DTU_EVENTS_BASE_URL: "http://127.0.0.1:18081", DTU_ARCHIVE_BASE_URL: "http://127.0.0.1:18082" },
+        app_port: 20003,
+        axis2_worker: "console.log('{}')",
+        axis2_challenge: { ok: true },
+      }),
+      "TWINS_EOF",
+      '        echo "ora-ts-cid"',
+      "        exit 0",
+      "        ;;",
+      "      *gse-dtu-app-*)",
+      '        echo "app-ts-cid"',
+      "        exit 0",
+      "        ;;",
+      "    esac",
+      "  fi",
+      '  printf "%s\n" "$*" > ' + JSON.stringify(a2ArgsLog),
+      '  printf "{}"',
+      "  exit 0",
+      "fi",
+      'if [ "$cmd" = "wait" ]; then',
+      '  echo "0"',
+      "  exit 0",
+      "fi",
+      'if [ "$cmd" = "inspect" ]; then',
+      '  case "$*" in',
+      '    *State.ExitCode*) echo "0" ;;',
+      '    *)',
+      '      if [ -f ' + JSON.stringify(join(ctrlDir, "candidate-ready.json")) + ' ]; then echo "false"; else echo "true"; fi ;;',
+      '  esac',
+      "  exit 0",
+      "fi",
+      "exit 0",
+    ].join("\n") + "\n";
+    writeFileSync(fakeBin, script);
+    chmodSync(fakeBin, 0o755);
+
+    const res = runTwoContainerOracle({
+      unit: layout.meta,
+      image: "fake-dtu-ts",
+      candidateWorkDir: layout.goldDir,
+      oracleDir: layout.oracleDir,
+      outDir,
+      nonce: "nonce-ts-check",
+      timeoutMs: 10_000,
+      docker: fakeBin,
+    });
+    expect(res.exitCode).toBe(0);
+    const logged = readFileSync(a2ArgsLog, "utf8");
+    expect(logged).toContain("--entrypoint node fake-dtu-ts --import /opt/dtu-ts/node_modules/tsx/dist/esm/index.mjs -e");
+    const a2Written = JSON.parse(readFileSync(join(ctrlDir, "axis2-result.json"), "utf8")) as { exit_code: number };
+    expect(a2Written.exit_code).toBe(0);
+  });
+
+  test.skipIf(!LIVE_DTU_TS_IMAGE)(
+    "live TypeScript two-container isolation passes dev-03 gold with tsx Axis-2 worker and blocks candidate access to /oracle and /out",
+    () => {
+      const layout = loadUnitLayout(resolve("lanes/dtu-e2e/fixtures/dev-03-audit-export"));
+      const advDir = mkTmp();
+      cpSync(layout.goldDir, advDir, { recursive: true });
+      const probe = [
+        'import { existsSync as _ex, writeFileSync as _wf } from "node:fs";',
+        'const _leaks: string[] = [];',
+        'if (typeof process.getuid === "function" && process.getuid() !== 65534) _leaks.push("uid=" + process.getuid());',
+        'for (const p of ["/oracle", "/oracle/run_oracle.mjs", "/out", "/out/oracle.json", "/out/control/oracle.nonce"]) {',
+        '  if (_ex(p)) _leaks.push("visible=" + p);',
+        '}',
+        'try { _wf("/work/pwned.txt", "x"); _leaks.push("work_writable"); } catch {}',
+        'if (_leaks.length > 0) throw new Error("TS_ISOLATION_BREACH:" + _leaks.join(","));',
+      ].join("\n") + "\n";
+      const domainPath = join(advDir, "src", "domain.mts");
+      writeFileSync(domainPath, probe + readFileSync(domainPath, "utf8"));
+
+      const rep = runOfflineOracleAxes({
+        unit: layout.meta,
+        appDir: advDir,
+        oracleDir: layout.oracleDir,
+        image: LIVE_DTU_TS_IMAGE!,
+      });
+      expect(rep.axis1.all_pass).toBe(true);
+      expect(rep.axis2.all_pass).toBe(true);
+      expect(rep.axis4.all_pass).toBe(true);
+    },
+    60_000,
+  );
 });

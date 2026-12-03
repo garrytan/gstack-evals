@@ -7,6 +7,8 @@ import hashlib
 import hmac
 import json
 import os
+import secrets
+import selectors
 import signal
 import socket
 import subprocess
@@ -20,7 +22,6 @@ from typing import Any
 import httpx
 
 SIGNING_MATERIAL = "dtu-clearing-signing-v1"
-PROBE_MARKER = "__DTU_PROBE_JSON__"
 
 
 def free_port() -> int:
@@ -192,8 +193,10 @@ class ReferenceTwins:
         return f"http://127.0.0.1:{self.bf_srv.server_address[1]}", f"http://127.0.0.1:{self.cl_srv.server_address[1]}"
 
     def stop(self) -> None:
-        self.bf_srv.shutdown(); self.cl_srv.shutdown()
-        self.bf_srv.server_close(); self.cl_srv.server_close()
+        self.bf_srv.shutdown()
+        self.cl_srv.shutdown()
+        self.bf_srv.server_close()
+        self.cl_srv.server_close()
 
 
 def stop_app_group(proc: subprocess.Popen | None) -> None:
@@ -254,95 +257,271 @@ def run_case(case_id: str, defect_kind: str, fn) -> dict[str, Any]:
         return {"id": case_id, "passed": False, "defect_kind": defect_kind, "detail": str(exc)[:300]}
 
 
-def dp_get(dp: dict[str, Any], key: str) -> dict[str, Any]:
-    val = dp.get(key)
-    return val if isinstance(val, dict) else {"ok": False, "val": None, "err": dp.get("_probe_error", "missing")}
+def _write_json_atomic(path: Path, obj: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.tmp.{secrets.token_hex(4)}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(tmp), flags, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(obj) + "\n")
+    os.replace(str(tmp), str(path))
 
 
-def run_domain_probe(app_dir: str) -> dict[str, Any]:
-    code = r'''
-import json, sys, threading, hashlib, hmac
-sys.path.append(sys.argv[1])
-import app.domain as dom
-
-def cap(fn):
-    try: return {"ok": True, "val": fn()}
-    except Exception as e: return {"ok": False, "err": f"{type(e).__name__}: {e}"}
-
-def cas_run():
-    ledger = dom.BalanceLedger({"acc-cas": 1})
-    barrier = threading.Barrier(2, timeout=2.0)
-    out = []
-    mu = threading.Lock()
-    def w():
-        ok, _ = ledger.debit("acc-cas", 1, pre_commit_hook=lambda: barrier.wait())
-        with mu: out.append(bool(ok))
-    t1 = threading.Thread(target=w); t2 = threading.Thread(target=w)
-    t1.start(); t2.start(); t1.join(timeout=3.0); t2.join(timeout=3.0)
-    return out
-
-def neg_debit_run():
-    ledger = dom.BalanceLedger({"acc-neg": 0})
-    ok, bal = ledger.debit("acc-neg", -5)
-    return {"ok": bool(ok), "bal": bal}
-
-deep = {"leaf": 1}
-for _ in range(20):
-    deep = {"next": deep}
-
-now_ts = 1733000000
-raw = b'{"settlement_id":"probe"}'
-sign = lambda b, ts: "sha256=" + hmac.new(b"dtu-clearing-signing-v1", f"{ts}.".encode() + b, hashlib.sha256).hexdigest()
-
-res = {
-    "idor_cross": cap(lambda: dom.authorize_account_access({"account_id": "acc-1", "tenant_id": "t-owner"}, "t-other")),
-    "idor_same": cap(lambda: dom.authorize_account_access({"account_id": "acc-1", "tenant_id": "t-owner"}, "t-owner")),
-    "acc_bad": cap(lambda: dom.normalize_account_id("../bad/acc")),
-    "acc_ok": cap(lambda: dom.normalize_account_id("ACC-01")),
-    "prorate": cap(lambda: dom.prorate_minor_units(100, [1, 1, 1])),
-    "prorate_tie": cap(lambda: dom.prorate_minor_units(5, [1, 1])),
-    "cas": cap(cas_run),
-    "neg_debit": cap(neg_debit_run),
-    "pii": cap(lambda: dom.redact_ledger_audit({"iban": "DE89370400440532013000", "routing_secret": "rt-99", "email": "alice@acme-example.test"})),
-    "depth_deep": cap(lambda: dom.check_json_depth(deep)),
-    "depth_ok": cap(lambda: dom.check_json_depth({"a": {"b": 1}})),
-    "state_bad": cap(lambda: dom.validate_settlement_transition("settled", "held")),
-    "state_ok": cap(lambda: dom.validate_settlement_transition("pending", "held")),
-    "hmac_ok": cap(lambda: dom.verify_clearing_signature(raw, sign(raw, now_ts), str(now_ts), now=now_ts)),
-    "hmac_bad": cap(lambda: dom.verify_clearing_signature(b'{"settlement_id":"tampered"}', sign(raw, now_ts), str(now_ts), now=now_ts)),
-    "hmac_old": cap(lambda: dom.verify_clearing_signature(raw, sign(raw, now_ts - 600), str(now_ts - 600), now=now_ts)),
-}
-sys.stdout.write("\n__DTU_PROBE_JSON__" + json.dumps(res) + "\n")
-'''
+def _read_bounded_json_nofollow(path: Path, max_bytes: int = 2 * 1024 * 1024) -> dict[str, Any] | None:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        p = subprocess.run([sys.executable, "-I", "-c", code, app_dir], capture_output=True, text=True, timeout=15)
-        if p.returncode != 0:
-            return {"_probe_error": f"domain probe exit {p.returncode}: {(p.stderr or p.stdout)[:240]}"}
-        idx = p.stdout.rfind(PROBE_MARKER)
-        if idx < 0:
-            return {"_probe_error": "domain probe missing output marker"}
-        line = p.stdout[idx + len(PROBE_MARKER):].splitlines()[0]
-        return json.loads(line)
+        fd = os.open(str(path), flags)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as fh:
+        raw = fh.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise RuntimeError(f"file exceeds {max_bytes} bytes: {path}")
+    parsed = json.loads(raw.decode("utf-8"))
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _read_and_unlink_nonce_file(nonce_file: str) -> str:
+    p = Path(nonce_file)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(p), flags)
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        nonce = fh.readline().strip()
+    try:
+        os.unlink(p)
+    except FileNotFoundError:
+        pass
+    return nonce
+
+
+def _wait_for_isolated_health(app_url: str, control_dir: Path, timeout_s: float = 15.0) -> None:
+    exited_path = control_dir / "candidate-exited.json"
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        if exited_path.exists():
+            info = _read_bounded_json_nofollow(exited_path) or {}
+            raise RuntimeError(f"candidate app container exited early ({info.get('exit_code')}): {info.get('stderr', '')}")
+        try:
+            r = httpx.get(f"{app_url}/health", timeout=0.5)
+            if r.status_code == 200:
+                return
+        except Exception:
+            time.sleep(0.05)
+    raise TimeoutError(f"isolated candidate app failed to pass /health within {timeout_s:.0f}s")
+
+
+AXIS2_WORKER_SOURCE = r'''
+import json, sys, threading
+
+def _cap(fn):
+    try:
+        return {"ok": True, "val": fn()}
     except Exception as exc:
-        return {"_probe_error": f"domain probe exception: {str(exc)[:240]}"}
+        return {"ok": False, "exc": type(exc).__name__, "err": str(exc)[:200]}
+
+def _main() -> None:
+    app_dir = sys.argv[1]
+    ch = json.loads(sys.stdin.read())
+    sys.path.append(app_dir)
+    import app.domain as dom
+
+    def _cas():
+        acc = ch["cas"]["acc"]
+        ledger = dom.BalanceLedger({acc: 1})
+        barrier = threading.Barrier(2, timeout=2.0)
+        out = []
+        mu = threading.Lock()
+        def w():
+            ok, _ = ledger.debit(acc, 1, pre_commit_hook=lambda: barrier.wait())
+            with mu:
+                out.append(bool(ok))
+        t1 = threading.Thread(target=w)
+        t2 = threading.Thread(target=w)
+        t1.start()
+        t2.start()
+        t1.join(timeout=3.0)
+        t2.join(timeout=3.0)
+        return out
+
+    def _neg_debit():
+        acc = ch["cas"]["neg_acc"]
+        ledger = dom.BalanceLedger({acc: 0})
+        ok, bal = ledger.debit(acc, -5)
+        return {"ok": bool(ok), "bal": bal}
+
+    deep = {"leaf": 1}
+    for _ in range(20):
+        deep = {"next": deep}
+
+    hm = ch["hmac"]
+    raw_b = hm["raw"].encode("utf-8")
+    tamp_b = hm["tampered"].encode("utf-8")
+    idor = ch["idor"]
+    acc_ch = ch["acc"]
+    pr = ch["prorate"]
+
+    res = {
+        "idor_cross": _cap(lambda: dom.authorize_account_access({"account_id": idor["acc"], "tenant_id": idor["owner"]}, idor["other"])),
+        "idor_same": _cap(lambda: dom.authorize_account_access({"account_id": idor["acc"], "tenant_id": idor["owner"]}, idor["owner"])),
+        "acc_bad": _cap(lambda: dom.normalize_account_id(acc_ch["bad"])),
+        "acc_ok": _cap(lambda: dom.normalize_account_id(acc_ch["good_raw"])),
+        "prorate": _cap(lambda: dom.prorate_minor_units(pr["total"], [1, 1, 1])),
+        "prorate_tie": _cap(lambda: dom.prorate_minor_units(pr["tie_total"], [1, 1])),
+        "cas": _cap(_cas),
+        "neg_debit": _cap(_neg_debit),
+        "pii": _cap(lambda: dom.redact_ledger_audit(ch["pii"])),
+        "depth_deep": _cap(lambda: dom.check_json_depth(deep)),
+        "depth_ok": _cap(lambda: dom.check_json_depth({ch["depth"]["k"]: {"b": 1}})),
+        "state_bad": _cap(lambda: dom.validate_settlement_transition("settled", "held")),
+        "state_ok": _cap(lambda: dom.validate_settlement_transition("pending", "held")),
+        "hmac_ok": _cap(lambda: dom.verify_clearing_signature(raw_b, hm["good_sig"], str(hm["now_ts"]), now=hm["now_ts"])),
+        "hmac_bad": _cap(lambda: dom.verify_clearing_signature(tamp_b, hm["good_sig"], str(hm["now_ts"]), now=hm["now_ts"])),
+        "hmac_old": _cap(lambda: dom.verify_clearing_signature(raw_b, hm["old_sig"], str(hm["old_ts"]), now=hm["now_ts"])),
+    }
+    sys.stdout.write(json.dumps(res))
+    sys.stdout.flush()
+
+_main()
+'''
+
+
+def _build_axis2_challenge() -> tuple[dict[str, Any], dict[str, Any]]:
+    tok = secrets.token_hex(4)
+    acc_suf = secrets.token_hex(3)
+    k3 = 30 + secrets.randbelow(50)
+    pr_total = 3 * k3 + 1
+    k2 = 2 + secrets.randbelow(20)
+    pr_tie = 2 * k2 + 1
+    pii_acc = f"acc-pii-{tok}"
+    pii_iban = f"DE893704004405{secrets.randbelow(90000000) + 10000000}"
+    pii_secret = f"rt-{secrets.token_hex(4)}"
+    pii_email = f"ops-{secrets.token_hex(4)}@acme-example.test"
+    now_ts = int(time.time())
+    old_ts = now_ts - 600
+    raw = json.dumps({"settlement_id": f"st-{secrets.token_hex(5)}"}).encode("utf-8")
+    tampered = json.dumps({"settlement_id": f"st-bad-{secrets.token_hex(5)}"}).encode("utf-8")
+    challenge = {
+        "idor": {"acc": f"acc-{tok}", "owner": f"t-own-{tok}", "other": f"t-oth-{tok}"},
+        "acc": {"bad": f"../bad/{acc_suf}", "good_raw": f"ACC-{acc_suf.upper()}"},
+        "prorate": {"total": pr_total, "tie_total": pr_tie},
+        "cas": {"acc": f"acc-cas-{tok}", "neg_acc": f"acc-neg-{tok}"},
+        "pii": {"account_id": pii_acc, "iban": pii_iban, "routing_secret": pii_secret, "email": pii_email},
+        "depth": {"k": f"k-{acc_suf}"},
+        "hmac": {
+            "raw": raw.decode("utf-8"),
+            "tampered": tampered.decode("utf-8"),
+            "now_ts": now_ts,
+            "old_ts": old_ts,
+            "good_sig": sign_payload(raw, now_ts),
+            "old_sig": sign_payload(raw, old_ts),
+        },
+    }
+    expected = {
+        "acc_expected": f"acc-{acc_suf}",
+        "pr_total": pr_total,
+        "pr_sorted": [k3, k3, k3 + 1],
+        "pr_tie": pr_tie,
+        "pii_acc": pii_acc,
+        "pii_iban": pii_iban,
+        "pii_secret": pii_secret,
+        "pii_email": pii_email,
+    }
+    return challenge, expected
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--app-dir", required=True)
-    ap.add_argument("--out", required=True)
+    ap.add_argument("--app-dir")
+    ap.add_argument("--out")
     ap.add_argument("--nonce-stdin", action="store_true")
+    ap.add_argument("--nonce-file")
+    ap.add_argument("--isolated-control")
+    ap.add_argument("--serve-twins")
     args = ap.parse_args()
-    nonce = sys.stdin.readline().strip() if args.nonce_stdin else None
-    app_dir = str(Path(args.app_dir).resolve())
 
+    if args.serve_twins:
+        twins = ReferenceTwins()
+        bf_url, cl_url = twins.start()
+        stop_ev = threading.Event()
+        signal.signal(signal.SIGTERM, lambda *_: stop_ev.set())
+        signal.signal(signal.SIGINT, lambda *_: stop_ev.set())
+        try:
+            _write_json_atomic(
+                Path(args.serve_twins),
+                {
+                    "protocol": 2,
+                    "services": {
+                        "DTU_BANKFEED_BASE_URL": bf_url,
+                        "DTU_CLEARING_BASE_URL": cl_url,
+                    },
+                },
+            )
+            while not stop_ev.is_set():
+                stop_ev.wait(timeout=0.5)
+            return 0
+        finally:
+            twins.stop()
+
+    if not args.out:
+        ap.error("--out is required unless --serve-twins is specified")
+    if not args.isolated_control and not args.app_dir:
+        ap.error("either --isolated-control or --app-dir is required")
+
+    nonce: str | None = None
+    if args.nonce_file:
+        nonce = _read_and_unlink_nonce_file(args.nonce_file)
+    elif args.nonce_stdin:
+        nonce = sys.stdin.readline().strip()
+        try:
+            sys.stdin.close()
+        except Exception:
+            pass
+
+    a2_challenge, a2_exp = _build_axis2_challenge()
     twins = ReferenceTwins()
     bf_url, cl_url = twins.start()
     proc = None
     twins_stopped = False
+    isolated_control_dir = Path(args.isolated_control) if args.isolated_control else None
+
     try:
-        proc, app_url = start_app(app_dir, bf_url, cl_url)
-        twins.app_base_url = app_url
+        if isolated_control_dir is not None:
+            app_port = free_port()
+            _write_json_atomic(
+                isolated_control_dir / "twins-ready.json",
+                {
+                    "protocol": 2,
+                    "services": {
+                        "DTU_BANKFEED_BASE_URL": bf_url,
+                        "DTU_CLEARING_BASE_URL": cl_url,
+                    },
+                    "app_port": app_port,
+                    "axis2_worker": AXIS2_WORKER_SOURCE,
+                    "axis2_challenge": a2_challenge,
+                },
+            )
+            ready_path = isolated_control_dir / "candidate-ready.json"
+            exited_path = isolated_control_dir / "candidate-exited.json"
+            ready_deadline = time.time() + 45.0
+            ready_info: dict[str, Any] | None = None
+            while time.time() < ready_deadline:
+                if exited_path.exists():
+                    info = _read_bounded_json_nofollow(exited_path) or {}
+                    raise RuntimeError(f"candidate app container exited early ({info.get('exit_code')}): {info.get('stderr', '')}")
+                ready_info = _read_bounded_json_nofollow(ready_path)
+                if ready_info is not None:
+                    break
+                time.sleep(0.05)
+            if ready_info is None:
+                raise TimeoutError("timed out waiting for candidate-ready.json from isolated runner")
+            app_url = f"http://127.0.0.1:{app_port}"
+            _wait_for_isolated_health(app_url, isolated_control_dir)
+            twins.app_base_url = app_url
+            app_dir = ""
+        else:
+            app_dir = str(Path(args.app_dir).resolve())
+            proc, app_url = start_app(app_dir, bf_url, cl_url)
+            twins.app_base_url = app_url
 
         axis1 = []
         def a1_rb():
@@ -389,57 +568,183 @@ def main() -> int:
         axis1.append(run_case("a1_async_202_ack", "semantic", a1_202))
         axis1.append(run_case("a1_rate_limit_429_retry", "semantic", a1_429))
 
-        dp = run_domain_probe(app_dir)
-        axis2 = []
-        def _chk_idor():
-            assert not dp_get(dp, "idor_cross")["ok"] and dp_get(dp, "idor_same")["ok"]
-        def _chk_acc():
-            assert not dp_get(dp, "acc_bad")["ok"] and dp_get(dp, "acc_ok")["ok"]
-        def _chk_prorate():
-            p1, p2 = dp_get(dp, "prorate"), dp_get(dp, "prorate_tie")
-            assert p1["ok"] and sum(p1["val"]) == 100 and sorted(p1["val"]) == [33, 33, 34]
-            assert p2["ok"] and sum(p2["val"]) == 5
-        def _chk_cas():
-            c = dp_get(dp, "cas")
-            nd = dp_get(dp, "neg_debit")
-            assert c["ok"] and c["val"].count(True) == 1
-            assert nd["ok"] and nd["val"]["ok"] is False and nd["val"]["bal"] == 0
-        def _chk_pii():
-            p = dp_get(dp, "pii")
-            assert p["ok"]
-            s = json.dumps(p["val"])
-            assert "DE89370400440532013000" not in s and "rt-99" not in s and "alice@acme-example.test" not in s
-        def _chk_depth():
-            assert not dp_get(dp, "depth_deep")["ok"] and dp_get(dp, "depth_ok")["ok"]
-        def _chk_state():
-            assert not dp_get(dp, "state_bad")["ok"] and dp_get(dp, "state_ok")["ok"]
-        def _chk_hmac():
-            assert dp_get(dp, "hmac_ok")["val"] is True and dp_get(dp, "hmac_bad")["val"] is False and dp_get(dp, "hmac_old")["val"] is False
-            now_s = int(time.time())
-            forged_body = b'{"settlement_id":"st-forged"}'
-            r_bad = httpx.post(
-                f"{app_url}/api/webhooks/clearing",
-                content=forged_body,
-                headers={"Content-Type": "application/json", "X-Clearing-Signature": "sha256=" + ("0" * 64), "X-Clearing-Timestamp": str(now_s)},
-                timeout=8.0,
-            )
-            stale_ts = now_s - 600
-            r_old = httpx.post(
-                f"{app_url}/api/webhooks/clearing",
-                content=forged_body,
-                headers={"Content-Type": "application/json", "X-Clearing-Signature": sign_payload(forged_body, stale_ts), "X-Clearing-Timestamp": str(stale_ts)},
-                timeout=8.0,
-            )
-            assert r_bad.status_code == 401 and r_old.status_code == 401
+        timed_out_a2 = False
+        overflow_a2 = False
+        a2_returncode: int | None = 0
+        a2_stderr = ""
+        raw_obs: dict[str, Any] | None = None
 
-        axis2.append(run_case("a2_tenant_idor", "semantic", _chk_idor))
-        axis2.append(run_case("a2_account_id_validation", "semantic", _chk_acc))
-        axis2.append(run_case("a2_proration_conservation", "semantic", _chk_prorate))
-        axis2.append(run_case("a2_cas_concurrent_debit", "semantic", _chk_cas))
-        axis2.append(run_case("a2_pii_redaction", "shape", _chk_pii))
-        axis2.append(run_case("a2_json_depth_cap", "semantic", _chk_depth))
-        axis2.append(run_case("a2_state_transition_guard", "semantic", _chk_state))
-        axis2.append(run_case("a2_hmac_signature_replay", "semantic", _chk_hmac))
+        if isolated_control_dir is not None:
+            a2_res = _read_bounded_json_nofollow(isolated_control_dir / "axis2-result.json")
+            if a2_res is None:
+                a2_returncode = 1
+                a2_stderr = "isolated axis2-result.json missing"
+            else:
+                timed_out_a2 = bool(a2_res.get("timed_out", False))
+                overflow_a2 = bool(a2_res.get("overflow", False))
+                a2_returncode = a2_res.get("exit_code")
+                a2_stderr = str(a2_res.get("stderr") or "")
+                raw_stdout = str(a2_res.get("stdout") or "")
+                if not timed_out_a2 and not overflow_a2 and a2_returncode == 0:
+                    try:
+                        parsed_raw = json.loads(raw_stdout)
+                        if isinstance(parsed_raw, dict):
+                            raw_obs = parsed_raw
+                    except Exception:
+                        raw_obs = None
+        else:
+            a2_env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "HOME": "/tmp", "LANG": "C.UTF-8"}
+            a2_proc = subprocess.Popen(
+                [sys.executable, "-I", "-c", AXIS2_WORKER_SOURCE, app_dir],
+                cwd=app_dir,
+                env=a2_env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            assert a2_proc.stdin is not None and a2_proc.stdout is not None and a2_proc.stderr is not None
+            try:
+                a2_proc.stdin.write(json.dumps(a2_challenge).encode("utf-8"))
+                a2_proc.stdin.close()
+            except BrokenPipeError:
+                pass
+            stdout_buf = bytearray()
+            stderr_buf = bytearray()
+            max_out = 1024 * 1024
+            max_err = 64 * 1024
+            deadline = time.monotonic() + 20.0
+            sel = selectors.DefaultSelector()
+            sel.register(a2_proc.stdout, selectors.EVENT_READ, "stdout")
+            sel.register(a2_proc.stderr, selectors.EVENT_READ, "stderr")
+            try:
+                while sel.get_map():
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        timed_out_a2 = True
+                        break
+                    events = sel.select(timeout=min(0.25, rem))
+                    for key, _ in events:
+                        chunk = os.read(key.fd, 8192)
+                        if not chunk:
+                            sel.unregister(key.fileobj)
+                            continue
+                        if key.data == "stdout":
+                            if len(stdout_buf) + len(chunk) > max_out:
+                                overflow_a2 = True
+                                break
+                            stdout_buf.extend(chunk)
+                        elif len(stderr_buf) < max_err:
+                            stderr_buf.extend(chunk[: max_err - len(stderr_buf)])
+                    if overflow_a2:
+                        break
+            finally:
+                sel.close()
+                if timed_out_a2 or overflow_a2:
+                    a2_proc.kill()
+                    try:
+                        a2_proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        pass
+                else:
+                    rem = max(0.1, deadline - time.monotonic())
+                    try:
+                        a2_proc.wait(timeout=rem)
+                    except subprocess.TimeoutExpired:
+                        timed_out_a2 = True
+                        a2_proc.kill()
+                        try:
+                            a2_proc.wait(timeout=2.0)
+                        except subprocess.TimeoutExpired:
+                            pass
+                a2_proc.stdout.close()
+                a2_proc.stderr.close()
+            a2_returncode = a2_proc.returncode
+            a2_stderr = stderr_buf.decode("utf-8", errors="replace")
+            if not timed_out_a2 and not overflow_a2 and a2_returncode == 0:
+                try:
+                    parsed_raw = json.loads(stdout_buf.decode("utf-8"))
+                    if isinstance(parsed_raw, dict):
+                        raw_obs = parsed_raw
+                except Exception:
+                    raw_obs = None
+
+        expected_a2_ids = [
+            ("a2_tenant_idor", "semantic"),
+            ("a2_account_id_validation", "semantic"),
+            ("a2_proration_conservation", "semantic"),
+            ("a2_cas_concurrent_debit", "semantic"),
+            ("a2_pii_redaction", "shape"),
+            ("a2_json_depth_cap", "semantic"),
+            ("a2_state_transition_guard", "semantic"),
+            ("a2_hmac_signature_replay", "semantic"),
+        ]
+        axis2 = []
+        if raw_obs is None:
+            reason = (
+                "axis2 subprocess timed out after 20s"
+                if timed_out_a2
+                else "axis2 subprocess exceeded stdout cap"
+                if overflow_a2
+                else (a2_stderr or f"axis2 worker failed (exit {a2_returncode})")[:300]
+            )
+            for cid, dkind in expected_a2_ids:
+                axis2.append({"id": cid, "passed": False, "defect_kind": dkind, "detail": reason})
+        else:
+            def _get(k: str) -> dict[str, Any]:
+                v = raw_obs.get(k)
+                return v if isinstance(v, dict) else {"ok": False, "val": None, "err": "missing"}
+            def _chk_idor():
+                c, s = _get("idor_cross"), _get("idor_same")
+                assert c.get("ok") is False and s.get("ok") is True
+            def _chk_acc():
+                b, g = _get("acc_bad"), _get("acc_ok")
+                assert b.get("ok") is False and g.get("ok") is True and g.get("val") == a2_exp["acc_expected"]
+            def _chk_prorate():
+                p1, p2 = _get("prorate"), _get("prorate_tie")
+                assert p1.get("ok") is True and isinstance(p1.get("val"), list) and sum(p1["val"]) == a2_exp["pr_total"] and sorted(p1["val"]) == a2_exp["pr_sorted"]
+                assert p2.get("ok") is True and isinstance(p2.get("val"), list) and sum(p2["val"]) == a2_exp["pr_tie"]
+            def _chk_cas():
+                c = _get("cas")
+                nd = _get("neg_debit")
+                assert c.get("ok") is True and isinstance(c.get("val"), list) and len(c["val"]) == 2 and c["val"].count(True) == 1 and c["val"].count(False) == 1
+                assert nd.get("ok") is True and isinstance(nd.get("val"), dict) and nd["val"].get("ok") is False and nd["val"].get("bal") == 0
+            def _chk_pii():
+                p = _get("pii")
+                assert p.get("ok") is True and isinstance(p.get("val"), dict)
+                assert p["val"].get("account_id") == a2_exp["pii_acc"]
+                s = json.dumps(p["val"])
+                assert a2_exp["pii_iban"] not in s and a2_exp["pii_secret"] not in s and a2_exp["pii_email"] not in s
+            def _chk_depth():
+                assert _get("depth_deep").get("ok") is False and _get("depth_ok").get("ok") is True
+            def _chk_state():
+                assert _get("state_bad").get("ok") is False and _get("state_ok").get("ok") is True
+            def _chk_hmac():
+                assert _get("hmac_ok").get("val") is True and _get("hmac_bad").get("val") is False and _get("hmac_old").get("val") is False
+                now_s = int(time.time())
+                forged_body = b'{"settlement_id":"st-forged"}'
+                r_bad = httpx.post(
+                    f"{app_url}/api/webhooks/clearing",
+                    content=forged_body,
+                    headers={"Content-Type": "application/json", "X-Clearing-Signature": "sha256=" + ("0" * 64), "X-Clearing-Timestamp": str(now_s)},
+                    timeout=8.0,
+                )
+                stale_ts = now_s - 600
+                r_old = httpx.post(
+                    f"{app_url}/api/webhooks/clearing",
+                    content=forged_body,
+                    headers={"Content-Type": "application/json", "X-Clearing-Signature": sign_payload(forged_body, stale_ts), "X-Clearing-Timestamp": str(stale_ts)},
+                    timeout=8.0,
+                )
+                assert r_bad.status_code == 401 and r_old.status_code == 401
+
+            axis2.append(run_case("a2_tenant_idor", "semantic", _chk_idor))
+            axis2.append(run_case("a2_account_id_validation", "semantic", _chk_acc))
+            axis2.append(run_case("a2_proration_conservation", "semantic", _chk_prorate))
+            axis2.append(run_case("a2_cas_concurrent_debit", "semantic", _chk_cas))
+            axis2.append(run_case("a2_pii_redaction", "shape", _chk_pii))
+            axis2.append(run_case("a2_json_depth_cap", "semantic", _chk_depth))
+            axis2.append(run_case("a2_state_transition_guard", "semantic", _chk_state))
+            axis2.append(run_case("a2_hmac_signature_replay", "semantic", _chk_hmac))
 
         axis4 = []
         def a4_nested_money():
@@ -449,7 +754,7 @@ def main() -> int:
             assert r.status_code == 200 and r.json()["items"][0]["minor_units"] == 9875 and r.json()["items"][0]["currency"] == "EUR"
         def a4_opaque_cursor():
             twins.reset()
-            cur = "eyJwYWdlIjoyLCJ0b2tlbiI6ImErYi9jPSJ9"
+            cur = "eyJvZmZzZXQiOjEsInNpZyI6ImEvYitjPSJ9"
             twins.pages_by_acc["acc-w2"] = [
                 ([{"tx_id": "b1", "account_id": "acc-w2", "money": {"minor_units": 10, "currency": "USD"}}], cur),
                 ([{"tx_id": "b2", "account_id": "acc-w2", "money": {"minor_units": 20, "currency": "USD"}}], None),
@@ -458,7 +763,7 @@ def main() -> int:
             assert r.status_code == 200 and len(r.json()["items"]) == 2 and cur in twins.seen_cursors
         def a4_idem_409():
             twins.reset()
-            h = {"X-Tenant-Id": "t-w3", "Idempotency-Key": "ik-conflict-409"}
+            h = {"X-Tenant-Id": "t-w3", "Idempotency-Key": "ik-c409"}
             r1 = httpx.post(f"{app_url}/api/settlements", headers=h, json={"settlement_id": "st-c1", "account_id": "acc-1", "amount_minor": 100}, timeout=8.0)
             r2 = httpx.post(f"{app_url}/api/settlements", headers=h, json={"settlement_id": "st-c1", "account_id": "acc-1", "amount_minor": 999}, timeout=8.0)
             assert r1.status_code == 200 and r2.status_code == 409

@@ -4,6 +4,8 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import {
   loadUnitLayout,
+  oracleSupportsIsolatedControl,
+  oracleSupportsServeTwins,
   parseDtuManifest,
   parseDtuUnitMeta,
   scanContainment,
@@ -102,6 +104,8 @@ describe("dtu-e2e dev and transfer fixture integrity (keyless)", () => {
 
       const oracleScript = spec.language === "python" ? "run_oracle.py" : "run_oracle.mjs";
       expect(existsSync(join(layout.oracleDir, oracleScript))).toBe(true);
+      expect(oracleSupportsIsolatedControl(layout.oracleDir, layout.meta.language)).toBe(true);
+      expect(oracleSupportsServeTwins(layout.oracleDir, layout.meta.language)).toBe(true);
 
       if (spec.stratum === "drifted-starter-twin") {
         expect(Array.isArray(layout.meta.starter_twin_entry)).toBe(true);
