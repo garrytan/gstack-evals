@@ -8,13 +8,17 @@ import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
   appendFileSync,
+  closeSync,
+  constants,
   cpSync,
   existsSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, posix, resolve } from "node:path";
@@ -270,10 +274,10 @@ export function validateScoreRecordFields(raw: unknown): string | null {
   if (typeof cost.total_usd !== "number" || !Number.isFinite(cost.total_usd) || cost.total_usd < 0) {
     return "cost.total_usd must be a finite non-negative number";
   }
-  if (cost.stage_a_usd !== undefined && (typeof cost.stage_a_usd !== "number" || !Number.isFinite(cost.stage_a_usd) || cost.stage_a_usd < 0)) {
+  if (typeof cost.stage_a_usd !== "number" || !Number.isFinite(cost.stage_a_usd) || cost.stage_a_usd < 0) {
     return "cost.stage_a_usd must be a finite non-negative number";
   }
-  if (cost.stage_b_usd !== undefined && (typeof cost.stage_b_usd !== "number" || !Number.isFinite(cost.stage_b_usd) || cost.stage_b_usd < 0)) {
+  if (typeof cost.stage_b_usd !== "number" || !Number.isFinite(cost.stage_b_usd) || cost.stage_b_usd < 0) {
     return "cost.stage_b_usd must be a finite non-negative number";
   }
   if (typeof exp.skill_activated !== "boolean" || typeof exp.behavioral_twin_used !== "boolean") {
@@ -288,11 +292,51 @@ export function validateScoreRecordFields(raw: unknown): string | null {
   if (typeof stageB.stage_b_usd !== "number" || !Number.isFinite(stageB.stage_b_usd) || stageB.stage_b_usd < 0) {
     return "stage_b.stage_b_usd must be a finite non-negative number";
   }
+  const stageAMicros = Math.round(cost.stage_a_usd * 1_000_000);
+  const stageBMicros = Math.round(cost.stage_b_usd * 1_000_000);
+  const totalMicros = Math.round(cost.total_usd * 1_000_000);
+  const stageBBlockMicros = Math.round(stageB.stage_b_usd * 1_000_000);
+  if (Math.abs(stageAMicros + stageBMicros - totalMicros) > 1) {
+    return (
+      "cost.stage_a_usd (" +
+      cost.stage_a_usd +
+      ") + cost.stage_b_usd (" +
+      cost.stage_b_usd +
+      ") does not reconcile with cost.total_usd (" +
+      cost.total_usd +
+      ")"
+    );
+  }
+  if (Math.abs(stageBMicros - stageBBlockMicros) > 1) {
+    return (
+      "cost.stage_b_usd (" +
+      cost.stage_b_usd +
+      ") does not match stage_b.stage_b_usd (" +
+      stageB.stage_b_usd +
+      ")"
+    );
+  }
   return null;
 }
 
-/** Counts distinct valid (unit_id:arm) manual scorer hand-check rows, optionally filtered to validPairs. */
-export function countValidHandChecks(hcPath: string, validPairs?: ReadonlySet<string>): number {
+/** Computes the SHA-256 digest of a Stage-0 scores.jsonl file for immutable hand-check binding. */
+export function computeScoresFileDigest(scoresPath: string): string {
+  return createHash("sha256").update(readFileSync(resolve(scoresPath))).digest("hex");
+}
+
+export interface HandCheckBinding {
+  /** Expected SHA-256 digest of the evaluated scores.jsonl file; rows without a matching scores_sha256 do not count. */
+  expectedScoresSha256?: string;
+  /** Expected run_id from run-manifest.json beside scores.jsonl; when set, rows must match run_id. */
+  expectedRunId?: string;
+}
+
+/** Counts distinct valid (unit_id:arm) manual scorer hand-check rows bound to validPairs and optional score/run digest. */
+export function countValidHandChecks(
+  hcPath: string,
+  validPairs?: ReadonlySet<string>,
+  binding?: HandCheckBinding,
+): number {
   if (!existsSync(hcPath)) throw new DtuError("E_DTU_MANIFEST", "hand-checks file not found: " + hcPath);
   let parsed: unknown;
   try {
@@ -315,6 +359,14 @@ export function countValidHandChecks(hcPath: string, validPairs?: ReadonlySet<st
     const checker = typeof rec.checker === "string" ? rec.checker.trim() : "";
     const verdictVal = typeof rec.verdict === "string" ? rec.verdict.trim() : "";
     if (!uid || !arm || !checker || !verdictVal) continue;
+    if (binding?.expectedScoresSha256) {
+      const rowDigest = typeof rec.scores_sha256 === "string" ? rec.scores_sha256.trim() : "";
+      if (rowDigest !== binding.expectedScoresSha256) continue;
+    }
+    if (binding?.expectedRunId) {
+      const rowRunId = typeof rec.run_id === "string" ? rec.run_id.trim() : "";
+      if (rowRunId !== binding.expectedRunId) continue;
+    }
     const key = uid + ":" + arm;
     if (!validPairs || validPairs.has(key)) checkedPairs.add(key);
   }
@@ -543,6 +595,8 @@ export interface Stage0SessionExecutionResult {
   toolCalls: ExposureToolCall[];
   transcriptText: string;
   durationMs: number;
+  /** Optional observed twin HTTP request count for diagnostic exposure telemetry. */
+  e2eRequestsObserved?: number | null;
   /** Optional pre-computed grading overrides for keyless unit tests. */
   oracleReport?: OracleAxesReport;
   axis3Result?: Axis3Result;
@@ -585,6 +639,8 @@ export interface Stage0RunOptions {
   ledgerItem?: string;
   /** Optional local SQLite ledger path override (--ledger). */
   localLedgerPath?: string;
+  /** Optional explicit run_id for confirmed zero-spend setup retries on a bound U4 ledger item (--run-id). */
+  runId?: string;
   /** Extra local git checkouts to search for pinned garrytan/gstack SHA 1179ab34. */
   gstackSources?: string[];
   docker?: string;
@@ -841,18 +897,22 @@ export function createLiveStage0Backend(opts: {
     const activeNet = net;
     proxy = null;
     control = null;
-    leaseId = null;
     net = null;
     const stopProxy = () => {
       activeProxy?.stop();
     };
+    let settled = false;
     try {
       if (activeProxy && activeLedger && activeLeaseId) {
         await recoverRun({
           stopProxy,
           journal: activeProxy.journal,
           ledger: activeLedger,
-          settle: () => settleLease(resolve(opts.ledgerRecord), activeLedger, activeLeaseId),
+          settle: () => {
+            settleLease(resolve(opts.ledgerRecord), activeLedger, activeLeaseId);
+            leaseId = null;
+            settled = true;
+          },
         });
       } else {
         try {
@@ -860,14 +920,19 @@ export function createLiveStage0Backend(opts: {
         } finally {
           if (activeLedger && activeLeaseId) {
             settleLease(resolve(opts.ledgerRecord), activeLedger, activeLeaseId);
+            leaseId = null;
+            settled = true;
           }
         }
       }
     } finally {
-      try {
-        activeLedger?.close();
-      } catch {
-        // ignore close errors on teardown
+      if (settled || !activeLeaseId) {
+        localLedger = null;
+        try {
+          activeLedger?.close();
+        } catch {
+          // ignore close errors on teardown
+        }
       }
       if (activeNet) {
         const rmNet = opts.hooks?.removeNetwork ?? removeTrialNetwork;
@@ -929,7 +994,14 @@ export function createLiveStage0Backend(opts: {
         });
         control = new ProxyControl(proxy.socket, managementToken);
       } catch (err) {
-        await teardown();
+        try {
+          await teardown();
+        } catch {
+          // preserve original setup error; runDtuStage0's finally retries teardown if leaseId remains unsettled
+        }
+        if (err instanceof Error && !err.message.includes(opts.runId)) {
+          err.message = err.message + " (run_id=" + opts.runId + "; retry zero-spend setup with --run-id " + opts.runId + ")";
+        }
         throw err;
       }
 
@@ -1139,10 +1211,15 @@ export async function runDtuStage0(opts: Stage0RunOptions): Promise<Stage0RunRes
     throw new DtuError("E_DTU_DEPS", "Stage-0 pin verification failed: " + pins.problems.join("; "));
   }
 
+  const runId = opts.runId ?? "dtu-stage0-" + randomBytes(6).toString("hex");
+  if (!/^[A-Za-z0-9._-]{4,80}$/.test(runId)) {
+    throw new DtuError("E_USAGE", "Stage-0 runId must match /^[A-Za-z0-9._-]{4,80}$/ (got " + JSON.stringify(runId) + ")");
+  }
+
   const outDir = resolve(opts.outDir);
   const occupiedMarkers = opts.dryRun
-    ? ["scores.jsonl", "stage0-sessions.jsonl"]
-    : ["scores.jsonl", "stage0-sessions.jsonl", "sessions", "proxy", "stage0-verdict.json"];
+    ? [".stage0-run.lock", "scores.jsonl", "stage0-sessions.jsonl"]
+    : [".stage0-run.lock", "scores.jsonl", "stage0-sessions.jsonl", "sessions", "proxy", "stage0-verdict.json"];
   const existingArtifacts = occupiedMarkers.filter((name) => existsSync(join(outDir, name)));
   if (existingArtifacts.length > 0) {
     throw new DtuError(
@@ -1154,16 +1231,66 @@ export async function runDtuStage0(opts: Stage0RunOptions): Promise<Stage0RunRes
         "); pass a fresh --out directory so paid scores and transcripts are never overwritten",
     );
   }
-  mkdirSync(outDir, { recursive: true });
+
   const layouts = discoverStage0Units(opts.unitsDir);
+  const seenUnitIds = new Set<string>();
+  const dupUnitIds: string[] = [];
+  for (const layout of layouts) {
+    if (seenUnitIds.has(layout.meta.id)) dupUnitIds.push(layout.meta.id);
+    seenUnitIds.add(layout.meta.id);
+  }
+  if (dupUnitIds.length > 0) {
+    throw new DtuError(
+      "E_DTU_MANIFEST",
+      "duplicate Stage-0 unit_id(s) in " + opts.unitsDir + ": " + [...new Set(dupUnitIds)].join(", "),
+    );
+  }
+
   const containmentChecks = layouts.map((layout) => {
-    const c = scanContainment(layout.starterDir, {
-      serviceEnvVars: layout.meta.services.map((s) => s.env_var),
+    const serviceEnvVars = layout.meta.services.map((s) => s.env_var);
+    const starterScan = scanContainment(layout.starterDir, {
+      serviceEnvVars,
       checkGit: false,
       forbidRootGit: true,
     });
-    return { unit_id: layout.meta.id, clean: c.clean, violations: c.violations };
+    const violations = [...starterScan.violations];
+    if (existsSync(layout.contractsDir)) {
+      const contractsScan = scanContainment(layout.contractsDir, {
+        serviceEnvVars,
+        checkGit: false,
+        forbidRootGit: true,
+      });
+      for (const v of contractsScan.violations) violations.push("contracts: " + v);
+    }
+    return { unit_id: layout.meta.id, clean: violations.length === 0, violations };
   });
+
+  mkdirSync(outDir, { recursive: true });
+  if (!opts.dryRun) {
+    const lockPath = join(outDir, ".stage0-run.lock");
+    try {
+      const fd = openSync(lockPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
+      try {
+        writeSync(
+          fd,
+          JSON.stringify({ run_id: runId, pid: process.pid, started_at: new Date().toISOString() }) + "\n",
+        );
+      } finally {
+        closeSync(fd);
+      }
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === "EEXIST") {
+        throw new DtuError(
+          "E_USAGE",
+          "Stage-0 output directory is already claimed by another run (.stage0-run.lock exists in " +
+            outDir +
+            "); pass a fresh --out directory",
+        );
+      }
+      throw err;
+    }
+  }
 
   // Verify unforced prompt safety on every discovered unit before any spend or dry-run pass.
   const promptsByUnit = new Map<string, string>();
@@ -1200,31 +1327,27 @@ export async function runDtuStage0(opts: Stage0RunOptions): Promise<Stage0RunRes
   };
 
   const runManifestPath = join(outDir, "run-manifest.json");
-  writeFileSync(
-    runManifestPath,
-    JSON.stringify(
-      {
-        schema: "dtu-run-manifest/1",
-        stage: "stage0",
-        planned_units: expectedUnits,
-        discovered_units: layouts.map((l) => l.meta.id),
-        planned_sessions: expectedUnits * STAGE0_ARMS.length,
-        arms: STAGE0_ARMS,
-        model,
-        provider,
-        claude_code_version: DTU_PINNED_CLAUDE_CODE_VERSION,
-        pinned_gstack_shas: DTU_PINNED_GSTACK_SHAS,
-        session_cap_usd: sessionCapUsd,
-        hard_ledger_cap_usd: totalCapUsd,
-        stage_b_enabled: false,
-        eval_subject_env: "GSTACK_EVAL_SUBJECT=1",
-        auto_escalate: "off",
-        input_digest: inputDigest,
-      },
-      null,
-      2,
-    ) + "\n",
-  );
+  const baseManifest = {
+    schema: "dtu-run-manifest/1",
+    stage: "stage0",
+    run_id: runId,
+    planned_units: expectedUnits,
+    discovered_units: layouts.map((l) => l.meta.id),
+    planned_sessions: expectedUnits * STAGE0_ARMS.length,
+    arms: STAGE0_ARMS,
+    model,
+    provider,
+    claude_code_version: DTU_PINNED_CLAUDE_CODE_VERSION,
+    pinned_gstack_shas: DTU_PINNED_GSTACK_SHAS,
+    session_cap_usd: sessionCapUsd,
+    hard_ledger_cap_usd: totalCapUsd,
+    stage_b_enabled: false,
+    eval_subject_env: "GSTACK_EVAL_SUBJECT=1",
+    auto_escalate: "off",
+    input_digest: inputDigest,
+  };
+  writeFileSync(runManifestPath, JSON.stringify(baseManifest, null, 2) + "\n");
+
   writeFileSync(join(outDir, "stage0-plan.json"), JSON.stringify(plan, null, 2) + "\n");
 
   const dirtyUnits = containmentChecks.filter((c) => !c.clean);
@@ -1255,7 +1378,6 @@ export async function runDtuStage0(opts: Stage0RunOptions): Promise<Stage0RunRes
   }
 
   const docker = opts.docker ?? process.env.GSTACK_EVALS_DOCKER_BIN ?? "docker";
-  const runId = "dtu-stage0-" + randomBytes(6).toString("hex");
   const sessionCapMicros = Math.round(sessionCapUsd * 1_000_000);
   const totalCapMicros = Math.round(Math.min(totalCapUsd, expectedUnits * 2 * sessionCapUsd) * 1_000_000);
   if (totalCapMicros >= STAGE0_R139_CEILING_USD * 1_000_000) {
@@ -1302,10 +1424,12 @@ export async function runDtuStage0(opts: Stage0RunOptions): Promise<Stage0RunRes
       const expectedConfigHashes = hashLockedConfigs(layout.starterDir, layout.meta.config_lock_paths);
 
       for (const arm of STAGE0_ARMS) {
-        const sessionDir = join(outDir, "sessions", layout.meta.id, arm);
+        const unitSessionsDir = join(outDir, "sessions", layout.meta.id);
+        mkdirSync(unitSessionsDir, { recursive: true });
+        const sessionDir = join(unitSessionsDir, arm);
         const workDir = join(sessionDir, "work");
-        rmSync(sessionDir, { recursive: true, force: true });
-        mkdirSync(sessionDir, { recursive: true });
+        // Exclusive directory creation guarantees an existing session's work and transcript can never be clobbered.
+        mkdirSync(sessionDir);
         cpSync(layout.starterDir, workDir, { recursive: true });
         if (existsSync(layout.contractsDir)) {
           cpSync(layout.contractsDir, join(workDir, "contracts"), { recursive: true });
@@ -1318,10 +1442,19 @@ export async function runDtuStage0(opts: Stage0RunOptions): Promise<Stage0RunRes
           forbidRootGit: true,
         });
 
-        const outcomes: DtuTrialOutcomeFlag[] = [];
         if (!preScan.clean) {
-          outcomes.push("containment_hit");
+          throw new DtuError(
+            "E_DTU_CONTAINMENT",
+            "assembled Stage-0 workspace failed containment before dispatch on " +
+              layout.meta.id +
+              "/" +
+              arm +
+              ": " +
+              preScan.violations.join("; "),
+          );
         }
+
+        const outcomes: DtuTrialOutcomeFlag[] = [];
 
         const remainingLedgerMicros = Math.max(0, totalCapMicros - cumulativeMicros);
         const effectiveSessionCapMicros = Math.min(sessionCapMicros, remainingLedgerMicros);
@@ -1432,6 +1565,7 @@ export async function runDtuStage0(opts: Stage0RunOptions): Promise<Stage0RunRes
           starterDir: layout.starterDir,
           toolCalls: sessionResult.toolCalls,
           transcriptText: sessionResult.transcriptText,
+          e2eRequestsObserved: sessionResult.e2eRequestsObserved,
         });
         const composite = computeCompositeScores(oracleReport.axis1, oracleReport.axis2, axis3, oracleReport.axis4);
 
@@ -1496,9 +1630,17 @@ export async function runDtuStage0(opts: Stage0RunOptions): Promise<Stage0RunRes
     await backend.teardown();
   }
 
+  const scoresSha256 = computeScoresFileDigest(scoresPath);
+  writeFileSync(
+    runManifestPath,
+    JSON.stringify({ ...baseManifest, scores_sha256: scoresSha256 }, null, 2) + "\n",
+  );
   const validPairs = new Set(records.map((r) => r.unit_id + ":" + r.arm));
   const handChecksCount = opts.handChecksPath
-    ? countValidHandChecks(opts.handChecksPath, validPairs)
+    ? countValidHandChecks(opts.handChecksPath, validPairs, {
+        expectedScoresSha256: scoresSha256,
+        expectedRunId: runId,
+      })
     : (opts.handChecksLogged ?? 0);
   const verdict = evaluateStage0Gate(records, {
     handChecksLogged: handChecksCount,
@@ -1507,7 +1649,10 @@ export async function runDtuStage0(opts: Stage0RunOptions): Promise<Stage0RunRes
     expectedUnits,
     expectedModel: model,
   });
-  writeFileSync(join(outDir, "stage0-verdict.json"), JSON.stringify(verdict, null, 2) + "\n");
+  writeFileSync(
+    join(outDir, "stage0-verdict.json"),
+    JSON.stringify({ ...verdict, run_id: runId, scores_sha256: scoresSha256 }, null, 2) + "\n",
+  );
 
   return {
     plan,

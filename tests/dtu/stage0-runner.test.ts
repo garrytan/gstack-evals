@@ -12,6 +12,7 @@ import {
   buildStage0AgentEnv,
   buildStage0Prompt,
   collectDtuExposure,
+  computeScoresFileDigest,
   createLiveStage0Backend,
   DTU_GSTACK_INSTALL_ARGS,
   DTU_PINNED_CLAUDE_CODE_VERSION,
@@ -671,28 +672,59 @@ describe("dtu stage0 runner branches (keyless injected backend)", () => {
     expect(resUnrelated.verdict?.hand_checks_logged).toBe(0);
     expect(resUnrelated.verdict?.verdict).toBe("INCOMPLETE");
 
-    // 5 checks matching actual sessions yield 5/5 -> PASS
-    const matchingHc = join(mkTmp(), "matching-hc.json");
-    writeFileSync(
-      matchingHc,
-      JSON.stringify([
-        { unit_id: "dev-01-synthetic", arm: "none", checker: "auditor", verdict: "ok" },
-        { unit_id: "dev-01-synthetic", arm: "gstack-dtu", checker: "auditor", verdict: "ok" },
-        { unit_id: "dev-02-synthetic", arm: "none", checker: "auditor", verdict: "ok" },
-        { unit_id: "dev-02-synthetic", arm: "gstack-dtu", checker: "auditor", verdict: "ok" },
-        { unit_id: "dev-03-synthetic", arm: "none", checker: "auditor", verdict: "ok" },
-      ]),
-    );
-    const resMatched = await runDtuStage0({
+    // Run completes as INCOMPLETE (0/5 hand-checks), then --evaluate requires checks bound to exact scores_sha256 + run_id
+    const evalRunDir = mkTmp();
+    const resRun = await runDtuStage0({
       unitsDir,
-      outDir: mkTmp(),
-      handChecksPath: matchingHc,
+      outDir: evalRunDir,
       backend: makeStubBackend({
         activatedUnits: new Set(["dev-01-synthetic", "dev-02-synthetic", "dev-03-synthetic"]),
       }),
     });
-    expect(resMatched.verdict?.hand_checks_logged).toBe(5);
-    expect(resMatched.verdict?.verdict).toBe("PASS");
+    expect(resRun.verdict?.hand_checks_logged).toBe(0);
+    expect(resRun.verdict?.verdict).toBe("INCOMPLETE");
+    const manifest = JSON.parse(readFileSync(resRun.run_manifest_path, "utf8")) as { run_id: string; scores_sha256: string };
+    expect(manifest.scores_sha256).toBe(computeScoresFileDigest(resRun.scores_path!));
+
+    // Reusing a previous run's hand-checks (wrong scores_sha256) yields 0/5 -> INCOMPLETE
+    const staleHc = join(mkTmp(), "stale-hc.json");
+    writeFileSync(
+      staleHc,
+      JSON.stringify([
+        { unit_id: "dev-01-synthetic", arm: "none", checker: "auditor", verdict: "ok", run_id: manifest.run_id, scores_sha256: "0".repeat(64) },
+        { unit_id: "dev-01-synthetic", arm: "gstack-dtu", checker: "auditor", verdict: "ok", run_id: manifest.run_id, scores_sha256: "0".repeat(64) },
+        { unit_id: "dev-02-synthetic", arm: "none", checker: "auditor", verdict: "ok", run_id: manifest.run_id, scores_sha256: "0".repeat(64) },
+        { unit_id: "dev-02-synthetic", arm: "gstack-dtu", checker: "auditor", verdict: "ok", run_id: manifest.run_id, scores_sha256: "0".repeat(64) },
+        { unit_id: "dev-03-synthetic", arm: "none", checker: "auditor", verdict: "ok", run_id: manifest.run_id, scores_sha256: "0".repeat(64) },
+      ]),
+    );
+    const staleOut: string[] = [];
+    const staleCode = await dtuCli(["stage0", "--evaluate", resRun.scores_path!, "--hand-checks", staleHc, "--json"], {
+      out: (s) => staleOut.push(s),
+      err: () => {},
+    });
+    expect(staleCode).toBe(2);
+    expect(JSON.parse(staleOut.join("")).hand_checks_logged).toBe(0);
+
+    // 5 checks bound to exact scores_sha256 + run_id yield 5/5 -> PASS
+    const matchingHc = join(mkTmp(), "matching-hc.json");
+    writeFileSync(
+      matchingHc,
+      JSON.stringify([
+        { unit_id: "dev-01-synthetic", arm: "none", checker: "auditor", verdict: "ok", run_id: manifest.run_id, scores_sha256: manifest.scores_sha256 },
+        { unit_id: "dev-01-synthetic", arm: "gstack-dtu", checker: "auditor", verdict: "ok", run_id: manifest.run_id, scores_sha256: manifest.scores_sha256 },
+        { unit_id: "dev-02-synthetic", arm: "none", checker: "auditor", verdict: "ok", run_id: manifest.run_id, scores_sha256: manifest.scores_sha256 },
+        { unit_id: "dev-02-synthetic", arm: "gstack-dtu", checker: "auditor", verdict: "ok", run_id: manifest.run_id, scores_sha256: manifest.scores_sha256 },
+        { unit_id: "dev-03-synthetic", arm: "none", checker: "auditor", verdict: "ok", run_id: manifest.run_id, scores_sha256: manifest.scores_sha256 },
+      ]),
+    );
+    const matchedOut: string[] = [];
+    const matchedCode = await dtuCli(["stage0", "--evaluate", resRun.scores_path!, "--hand-checks", matchingHc, "--json"], {
+      out: (s) => matchedOut.push(s),
+      err: () => {},
+    });
+    expect(matchedCode).toBe(0);
+    expect(JSON.parse(matchedOut.join("")).verdict).toBe("PASS");
 
     // Live CLI refuses --hand-checks before sessions run
     const errs: string[] = [];
@@ -702,6 +734,119 @@ describe("dtu stage0 runner branches (keyless injected backend)", () => {
     });
     expect(code).toBe(2);
     expect(errs.join(" ")).toContain("E_USAGE");
+  });
+
+  test("rejects duplicate unit.json IDs, contaminated contracts/, pre-claimed .stage0-run.lock, and unreconciled component costs before spend", async () => {
+    // 1. Duplicate unit_id across two fixture directories fails before backend.setup()
+    const dupUnits = makeFourUnitDir();
+    const u2JsonPath = join(dupUnits, "dev-02-synthetic", "unit.json");
+    const u2Meta = JSON.parse(readFileSync(u2JsonPath, "utf8")) as Record<string, unknown>;
+    u2Meta.id = "dev-01-synthetic";
+    writeFileSync(u2JsonPath, JSON.stringify(u2Meta, null, 2) + "\n");
+    let setupCalled = false;
+    await expect(
+      runDtuStage0({
+        unitsDir: dupUnits,
+        outDir: mkTmp(),
+        backend: {
+          async setup() {
+            setupCalled = true;
+            return {};
+          },
+          async runSession() {
+            throw new Error("should not run");
+          },
+          async teardown() {},
+        },
+      }),
+    ).rejects.toThrow(/duplicate Stage-0 unit_id/);
+    expect(setupCalled).toBe(false);
+
+    // 2. Clean starter + contaminated contracts/ fails containment BEFORE backend.setup() and NEVER invokes runSession
+    const dirtyContractsUnits = makeFourUnitDir();
+    mkdirSync(join(dirtyContractsUnits, "dev-01-synthetic", "contracts", ".git"), { recursive: true });
+    writeFileSync(join(dirtyContractsUnits, "dev-01-synthetic", "contracts", ".git", "HEAD"), "ref: refs/heads/main\n");
+    let runSessionCalled = false;
+    await expect(
+      runDtuStage0({
+        unitsDir: dirtyContractsUnits,
+        outDir: mkTmp(),
+        backend: {
+          async setup() {
+            setupCalled = true;
+            return {};
+          },
+          async runSession() {
+            runSessionCalled = true;
+            throw new Error("should not dispatch contaminated workspace");
+          },
+          async teardown() {},
+        },
+      }),
+    ).rejects.toThrow(DtuError);
+    expect(setupCalled).toBe(false);
+    expect(runSessionCalled).toBe(false);
+
+    // 3. Pre-existing .stage0-run.lock atomically refuses concurrent launch
+    const cleanUnits = makeFourUnitDir();
+    const lockedOut = mkTmp();
+    writeFileSync(join(lockedOut, ".stage0-run.lock"), '{"run_id":"other-run"}\n');
+    await expect(
+      runDtuStage0({
+        unitsDir: cleanUnits,
+        outDir: lockedOut,
+        backend: makeStubBackend({ activatedUnits: new Set(["dev-01-synthetic"]) }),
+      }),
+    ).rejects.toThrow(DtuError);
+
+    // 4. Unreconciled component cost (stage_a_usd=3.00, stage_b_usd=0, total_usd=1.00) cannot bypass $2.95 cap
+    const badCostRows = [1, 2, 3, 4].flatMap((i) =>
+      (["none", "gstack-dtu"] as const).map((arm) => ({
+        schema: "dtu-score/1" as const,
+        unit_id: "u" + i,
+        cluster: "u" + i,
+        domain: "d",
+        language: "python" as const,
+        stratum: "greenfield" as const,
+        arm,
+        model: STAGE0_DEFAULT_MODEL,
+        outcomes: [],
+        axis1: makeOracleReport(0.33, 0.5, 0.4).axis1,
+        axis2: makeOracleReport(0.33, 0.5, 0.4).axis2,
+        axis3: makeAxis3(0.25),
+        axis4: makeOracleReport(0.33, 0.5, 0.4).axis4,
+        composite: { e_behavior: 0.36, axis2_invariant: 0.5, e_resilience: 0.25, composite_primary: 0.3, all_pass_binary: false },
+        stage_b: {
+          triggered: false,
+          outcome: "not_triggered" as const,
+          src_mutated_files: [],
+          pre_repair_fault_kill_rate: 0.25,
+          post_repair_fault_kill_rate: 0.25,
+          tests_deleted_count: 0,
+          stage_b_usd: 0,
+          stage_b_turns: 0,
+          stage_b_tokens: 0,
+        },
+        exposure: {
+          diagnostic_only: true as const,
+          skill_activated: arm === "gstack-dtu",
+          skill_rule_activated: arm === "gstack-dtu",
+          skill_signals: [],
+          rule_markers: [],
+          behavioral_twin_used: arm === "gstack-dtu",
+          twin_files: [],
+          manifest_has_e2e_cmd: false,
+          e2e_requests_observed: null,
+        },
+        cost:
+          i === 1 && arm === "none"
+            ? { stage_a_usd: 3.0, stage_b_usd: 0, total_usd: 1.0, time_to_first_pass_ms: 1000 }
+            : { stage_a_usd: 1.5, stage_b_usd: 0, total_usd: 1.5, time_to_first_pass_ms: 1000 },
+      })),
+    );
+    const badCostVerdict = evaluateStage0Gate(badCostRows, { handChecksLogged: 5 });
+    expect(badCostVerdict.verdict).toBe("INCOMPLETE");
+    expect(badCostVerdict.reasons.join(" ")).toContain("reconcile");
   });
 
   test("frozen Stage-0 model/provider/expected-units and missing stage_b schema validation fail closed", async () => {

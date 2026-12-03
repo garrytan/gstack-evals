@@ -236,14 +236,42 @@ describe("H3 gstack-e2e-receipt negative controls and PII projection control (ke
       expect(rep.checks.find((c) => c.id === tc.checkId)?.passed).toBe(false);
     }
 
-    // Unpinned checkout fails closed when requirePinnedSha is enabled
+    // Unpinned checkout fails closed BEFORE invoking the receipt binary when requirePinnedSha is enabled
+    let execCalls = 0;
+    const countingExec: H3ReceiptExec = (argv, cwd) => {
+      execCalls++;
+      return makeStubReceiptExec()(argv, cwd);
+    };
     const unpinned = verifyGstackE2eReceiptH3({
       gstackDir: fakeDir,
-      exec: makeStubReceiptExec(),
+      exec: countingExec,
       requirePinnedSha: true,
     });
     expect(unpinned.sha_matches_pin).toBe(false);
     expect(unpinned.passed).toBe(false);
+    expect(execCalls).toBe(0);
+
+    // Dirty git working tree on a matching SHA also fails closed BEFORE invoking the binary
+    const dirtyRepo = mkTmp();
+    const gitEnv = { PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin", HOME: dirtyRepo, GIT_CONFIG_NOSYSTEM: "1" };
+    spawnSync("git", ["init", "-q", "-b", "main"], { cwd: dirtyRepo, env: gitEnv });
+    spawnSync("git", ["config", "user.name", "H3 Test"], { cwd: dirtyRepo, env: gitEnv });
+    spawnSync("git", ["config", "user.email", "h3@example.invalid"], { cwd: dirtyRepo, env: gitEnv });
+    writeFileSync(join(dirtyRepo, "tracked.txt"), "clean\n");
+    spawnSync("git", ["add", "tracked.txt"], { cwd: dirtyRepo, env: gitEnv });
+    spawnSync("git", ["commit", "-q", "-m", "init"], { cwd: dirtyRepo, env: gitEnv });
+    const headSha = spawnSync("git", ["-C", dirtyRepo, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim();
+    writeFileSync(join(dirtyRepo, "tracked.txt"), "tampered\n");
+    const dirtyRep = verifyGstackE2eReceiptH3({
+      gstackDir: dirtyRepo,
+      expectedPinnedSha: headSha,
+      exec: countingExec,
+      requirePinnedSha: true,
+    });
+    expect(dirtyRep.sha_matches_pin).toBe(true);
+    expect(dirtyRep.working_tree_clean).toBe(false);
+    expect(dirtyRep.passed).toBe(false);
+    expect(execCalls).toBe(0);
   });
 });
 

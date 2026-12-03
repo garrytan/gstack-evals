@@ -36,6 +36,7 @@ export interface H3VerificationReport {
   gstack_head_sha: string | null;
   expected_pinned_sha: string;
   sha_matches_pin: boolean;
+  working_tree_clean: boolean;
   checks: H3CheckRow[];
 }
 
@@ -206,12 +207,31 @@ export function verifyGstackE2eReceiptH3(opts: {
   const exec = opts.exec ?? defaultReceiptExec(binPath);
 
   let headSha: string | null = null;
+  let workingTreeClean = false;
   if (existsSync(join(gstackDir, ".git"))) {
     const rev = spawnSync("git", ["-C", gstackDir, "rev-parse", "HEAD"], {
       encoding: "utf8",
       timeout: 5000,
     });
     if (rev.status === 0) headSha = rev.stdout.trim() || null;
+    const statusRes = spawnSync("git", ["-C", gstackDir, "status", "--porcelain", "--untracked-files=no"], {
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    workingTreeClean = statusRes.status === 0 && statusRes.stdout.trim() === "";
+  }
+
+  const shaMatchesPin = headSha === expectedPinnedSha;
+  if (requirePinnedSha && (!shaMatchesPin || !workingTreeClean)) {
+    return {
+      passed: false,
+      gstack_dir: gstackDir,
+      gstack_head_sha: headSha,
+      expected_pinned_sha: expectedPinnedSha,
+      sha_matches_pin: shaMatchesPin,
+      working_tree_clean: workingTreeClean,
+      checks: [],
+    };
   }
 
   const scratch = mkdtempSync(join(tmpdir(), "dtu-h3-verify-"));
@@ -556,13 +576,13 @@ export function verifyGstackE2eReceiptH3(opts: {
     rmSync(scratch, { recursive: true, force: true });
   }
 
-  const shaMatchesPin = headSha === expectedPinnedSha;
   return {
-    passed: checks.every((c) => c.passed) && (!requirePinnedSha || shaMatchesPin),
+    passed: checks.every((c) => c.passed) && (!requirePinnedSha || (shaMatchesPin && workingTreeClean)),
     gstack_dir: gstackDir,
     gstack_head_sha: headSha,
     expected_pinned_sha: expectedPinnedSha,
     sha_matches_pin: shaMatchesPin,
+    working_tree_clean: workingTreeClean,
     checks,
   };
 }

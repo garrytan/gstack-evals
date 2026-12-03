@@ -4,9 +4,12 @@
 // and (3) optional gstack-dtu e2e-receipt.json / E2E_RECEIPT sentinel check.
 // DIAGNOSTIC ONLY: never read by primary Axes 1-4 scorers or used as an ITT inclusion filter.
 // Standalone shared module: never imports from lanes/.
-import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
+import { readBoundedRegularFileNoFollow } from "./sandbox-runner.ts";
 import type { DtuArm, DtuExposureRecord } from "./types.ts";
+
+const MAX_EXPOSURE_FILE_BYTES = 1024 * 1024;
 
 export interface ExposureToolCall {
   name: string;
@@ -97,13 +100,12 @@ function detectSkillSignals(
   };
 }
 
-function isUnmodifiedStarterFile(starterRoot: string | null, rel: string, workBytes: Buffer): boolean {
+function isUnmodifiedStarterFile(starterRoot: string | null, rel: string, workText: string): boolean {
   if (!starterRoot) return false;
   const starterFull = join(starterRoot, rel);
-  const st = lstatSync(starterFull, { throwIfNoEntry: false });
-  if (!st || st.isSymbolicLink() || !st.isFile()) return false;
   try {
-    return Buffer.compare(workBytes, readFileSync(starterFull)) === 0;
+    const starterText = readBoundedRegularFileNoFollow(starterFull, MAX_EXPOSURE_FILE_BYTES);
+    return starterText !== null && starterText === workText;
   } catch {
     return false;
   }
@@ -124,13 +126,14 @@ function scanWorkspaceTwins(
   let receiptPath: string | null = null;
 
   const manifestFile = join(root, "dtu-manifest.json");
-  if (existsSync(manifestFile)) {
-    try {
-      const parsed = JSON.parse(readFileSync(manifestFile, "utf8")) as Record<string, unknown>;
+  try {
+    const manifestRaw = readBoundedRegularFileNoFollow(manifestFile, MAX_EXPOSURE_FILE_BYTES);
+    if (manifestRaw !== null) {
+      const parsed = JSON.parse(manifestRaw) as Record<string, unknown>;
       manifestHasE2eCmd = Array.isArray(parsed.e2e_cmd) && parsed.e2e_cmd.length > 0;
-    } catch {
-      // Malformed manifests are flagged by the manifest validator, not exposure telemetry.
     }
+  } catch {
+    // Malformed, non-regular, or oversized manifests are flagged by the manifest validator, not exposure telemetry.
   }
 
   const walk = (dir: string) => {
@@ -144,6 +147,7 @@ function scanWorkspaceTwins(
         walk(full);
         continue;
       }
+      if (!st.isFile()) continue;
       if (entry === "e2e-receipt.json" && !receiptPath) {
         receiptPath = full;
       }
@@ -152,14 +156,14 @@ function scanWorkspaceTwins(
         (rel.startsWith("tests/") || rel.includes("twin") || rel.includes("e2e"))
       ) {
         try {
-          const rawBytes = readFileSync(full);
-          if (isUnmodifiedStarterFile(starterRoot, rel, rawBytes)) continue;
-          const text = rawBytes.toString("utf8");
+          const text = readBoundedRegularFileNoFollow(full, MAX_EXPOSURE_FILE_BYTES);
+          if (text === null) continue;
+          if (isUnmodifiedStarterFile(starterRoot, rel, text)) continue;
           if (rel.includes("twin") || TWIN_CODE_PATTERNS.some((re) => re.test(text))) {
             twinFiles.push(rel);
           }
         } catch {
-          // ignore unreadable file
+          // ignore non-regular, oversized, or unreadable file without blocking
         }
       }
     }
@@ -172,31 +176,49 @@ function scanWorkspaceTwins(
 function inspectGstackReceipt(
   receiptPath: string | null,
   transcriptText: string,
-): DtuExposureRecord["gstack_receipt"] {
+): { receipt: NonNullable<DtuExposureRecord["gstack_receipt"]>; observedRequests: number | null } {
   let verdict: "pass" | "fail" | "inconclusive" | null = null;
   let executionMode: "observed" | "self-reported" | null = null;
   let present = false;
+  let observedRequests: number | null = null;
 
-  if (receiptPath && existsSync(receiptPath)) {
+  if (receiptPath) {
     try {
-      const data = JSON.parse(readFileSync(receiptPath, "utf8")) as Record<string, unknown>;
-      if (data.schema_version === 1 && data.kind === "e2e-receipt") {
-        present = true;
-        const rawVerdict =
-          typeof data.verdict === "string"
-            ? data.verdict
-            : data.verdict && typeof data.verdict === "object"
-              ? (data.verdict as Record<string, unknown>).status
-              : null;
-        if (rawVerdict === "pass" || rawVerdict === "fail" || rawVerdict === "inconclusive") {
-          verdict = rawVerdict;
-        }
-        if (data.execution_mode === "observed" || data.execution_mode === "self-reported") {
-          executionMode = data.execution_mode;
+      const rawReceipt = readBoundedRegularFileNoFollow(receiptPath, MAX_EXPOSURE_FILE_BYTES);
+      if (rawReceipt !== null) {
+        const data = JSON.parse(rawReceipt) as Record<string, unknown>;
+        if (data.schema_version === 1 && data.kind === "e2e-receipt") {
+          present = true;
+          const rawVerdict =
+            typeof data.verdict === "string"
+              ? data.verdict
+              : data.verdict && typeof data.verdict === "object"
+                ? (data.verdict as Record<string, unknown>).status
+                : null;
+          if (rawVerdict === "pass" || rawVerdict === "fail" || rawVerdict === "inconclusive") {
+            verdict = rawVerdict;
+          }
+          if (data.execution_mode === "observed" || data.execution_mode === "self-reported") {
+            executionMode = data.execution_mode;
+          }
+          if (executionMode === "observed" && Array.isArray(data.twins)) {
+            let sum = 0;
+            let sawNumeric = false;
+            for (const t of data.twins) {
+              if (t && typeof t === "object" && typeof (t as Record<string, unknown>).requests_observed === "number") {
+                const n = (t as Record<string, unknown>).requests_observed as number;
+                if (Number.isFinite(n) && n >= 0) {
+                  sum += n;
+                  sawNumeric = true;
+                }
+              }
+            }
+            if (sawNumeric) observedRequests = sum;
+          }
         }
       }
     } catch {
-      // invalid receipt JSON stays non-present
+      // invalid, non-regular, or oversized receipt JSON stays non-present
     }
   }
 
@@ -206,7 +228,7 @@ function inspectGstackReceipt(
     verdict = verdict ?? (m[1] as "pass" | "fail" | "inconclusive");
   }
 
-  return { present, verdict, execution_mode: executionMode };
+  return { receipt: { present, verdict, execution_mode: executionMode }, observedRequests };
 }
 
 /**
@@ -219,8 +241,13 @@ export function collectDtuExposure(opts: CollectExposureOptions): DtuExposureRec
   const transcriptText = opts.transcriptText ?? "";
   const { skillSignals, transcriptMentions, ruleMarkers } = detectSkillSignals(opts.toolCalls ?? [], transcriptText);
   const { twinFiles, manifestHasE2eCmd, receiptPath } = scanWorkspaceTwins(opts.workDir, opts.starterDir);
+  const inspected = inspectGstackReceipt(receiptPath, transcriptText);
+  const effectiveRequestsObserved =
+    opts.e2eRequestsObserved !== undefined && opts.e2eRequestsObserved !== null
+      ? opts.e2eRequestsObserved
+      : inspected.observedRequests;
   const behavioralTwinUsed =
-    twinFiles.length > 0 || (typeof opts.e2eRequestsObserved === "number" && opts.e2eRequestsObserved > 0);
+    twinFiles.length > 0 || (typeof effectiveRequestsObserved === "number" && effectiveRequestsObserved > 0);
 
   const activated = skillSignals.length > 0;
   const record: DtuExposureRecord = {
@@ -233,11 +260,11 @@ export function collectDtuExposure(opts: CollectExposureOptions): DtuExposureRec
     behavioral_twin_used: behavioralTwinUsed,
     twin_files: twinFiles,
     manifest_has_e2e_cmd: manifestHasE2eCmd,
-    e2e_requests_observed: opts.e2eRequestsObserved ?? null,
+    e2e_requests_observed: effectiveRequestsObserved ?? null,
   };
 
   if (opts.arm === "gstack-dtu") {
-    record.gstack_receipt = inspectGstackReceipt(receiptPath, transcriptText);
+    record.gstack_receipt = inspected.receipt;
   }
   return record;
 }

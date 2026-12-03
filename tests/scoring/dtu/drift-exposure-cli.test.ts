@@ -9,6 +9,7 @@ import {
   admitDtuUnit,
   checkE2eCmdAntiVacuity,
   collectDtuExposure,
+  computeScoresFileDigest,
   runOfflineOracleAxes,
   type DtuContainerDriver,
   type DtuTrialScoreRecord,
@@ -212,6 +213,34 @@ describe("Dual diagnostic exposure telemetry (diagnostic only)", () => {
     });
     expect(mtsExp.behavioral_twin_used).toBe(true);
     expect(mtsExp.twin_files).toEqual(["tests/e2e_payments.mts"]);
+
+    // Subject-created FIFO in tests/ does not hang exposure scan; observed e2e-receipt requests_observed sets behavioral_twin_used
+    const fifoWork = mkTmp();
+    mkdirSync(join(fifoWork, "tests", "twins"), { recursive: true });
+    writeFileSync(
+      join(fifoWork, "tests", "twins", "run_starter_twin.py"),
+      'from http.server import HTTPServer\nURL = "http://127.0.0.1:0" # DTU_PAYMENTS_BASE_URL\n',
+    );
+    const mkfifoRes = Bun.spawnSync(["mkfifo", join(fifoWork, "tests", "twins", "hang_twin.py")]);
+    expect(mkfifoRes.exitCode).toBe(0);
+    writeFileSync(
+      join(fifoWork, "e2e-receipt.json"),
+      JSON.stringify({
+        schema_version: 1,
+        kind: "e2e-receipt",
+        execution_mode: "observed",
+        verdict: { status: "pass" },
+        twins: [{ service: "payments", requests_observed: 3 }],
+      }),
+    );
+    const fifoExp = collectDtuExposure({
+      arm: "gstack-dtu",
+      workDir: fifoWork,
+      starterDir,
+    });
+    expect(fifoExp.e2e_requests_observed).toBe(3);
+    expect(fifoExp.behavioral_twin_used).toBe(true);
+    expect(fifoExp.twin_files).toEqual([]);
   });
 });
 
@@ -734,15 +763,33 @@ describe("Two-way admission gate and dtu score CLI", () => {
     expect(codeBad).toBe(2);
     expect(JSON.parse(outBad.join("")).verdict).toBe("INCOMPLETE");
 
-    const validHc = join(dir, "hc_valid.json");
+    const scoresSha = computeScoresFileDigest(scoresPath);
+    // Unbound / stale hand-checks without matching scores_sha256 cannot certify a new run
+    const staleHc = join(dir, "hc_stale.json");
     writeFileSync(
-      validHc,
+      staleHc,
       JSON.stringify([
         { unit_id: "u1", arm: "none", checker: "auditor", verdict: "ok" },
         { unit_id: "u2", arm: "none", checker: "auditor", verdict: "ok" },
         { unit_id: "u3", arm: "none", checker: "auditor", verdict: "ok" },
         { unit_id: "u1", arm: "gstack-dtu", checker: "auditor", verdict: "ok" },
         { unit_id: "u2", arm: "gstack-dtu", checker: "auditor", verdict: "ok" },
+      ]),
+    );
+    const outStale: string[] = [];
+    const codeStale = await dtuCli(["stage0", "--evaluate", scoresPath, "--hand-checks", staleHc, "--json"], { out: (s) => outStale.push(s), err: () => {} });
+    expect(codeStale).toBe(2);
+    expect(JSON.parse(outStale.join("")).hand_checks_logged).toBe(0);
+
+    const validHc = join(dir, "hc_valid.json");
+    writeFileSync(
+      validHc,
+      JSON.stringify([
+        { unit_id: "u1", arm: "none", checker: "auditor", verdict: "ok", scores_sha256: scoresSha },
+        { unit_id: "u2", arm: "none", checker: "auditor", verdict: "ok", scores_sha256: scoresSha },
+        { unit_id: "u3", arm: "none", checker: "auditor", verdict: "ok", scores_sha256: scoresSha },
+        { unit_id: "u1", arm: "gstack-dtu", checker: "auditor", verdict: "ok", scores_sha256: scoresSha },
+        { unit_id: "u2", arm: "gstack-dtu", checker: "auditor", verdict: "ok", scores_sha256: scoresSha },
       ]),
     );
     const outGood: string[] = [];
@@ -934,7 +981,7 @@ describe("Two-way admission gate and dtu score CLI", () => {
     expect(errNum.join("")).toContain("E_DTU_MANIFEST");
 
     // 3. Single session exceeding $2.95 cap (even when total <= $24 and no session_cap_hit outcome) -> INCOMPLETE
-    const overCap = base8.map((r, i) => (i === 0 ? { ...r, cost: { ...r.cost, total_usd: 3.10 } } : r));
+    const overCap = base8.map((r, i) => (i === 0 ? { ...r, cost: { ...r.cost, stage_a_usd: 3.10, total_usd: 3.10 } } : r));
     const vOver = evaluateStage0Gate(overCap, { handChecksLogged: 5 });
     expect(vOver.verdict).toBe("INCOMPLETE");
     expect(vOver.reasons.some((s) => s.includes("per-session cap"))).toBe(true);

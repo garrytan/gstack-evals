@@ -15,6 +15,7 @@ import {
 import {
   admitDtuUnit,
   collectDtuExposure,
+  computeScoresFileDigest,
   countValidHandChecks,
   DtuError,
   ensureDtuImage,
@@ -678,10 +679,25 @@ async function handleStage0(flags: Map<string, string>, bools: Set<string>, json
   }
 
   if (flags.has("--evaluate")) {
-    const rows = readScoreJsonl(resolve(flags.get("--evaluate")!));
+    const scoresFile = resolve(flags.get("--evaluate")!);
+    const rows = readScoreJsonl(scoresFile);
     const validPairs = new Set(rows.map((r) => r.unit_id + ":" + r.arm));
+    const expectedScoresSha256 = computeScoresFileDigest(scoresFile);
+    let expectedRunId: string | undefined;
+    const siblingManifest = join(dirname(scoresFile), "run-manifest.json");
+    if (existsSync(siblingManifest)) {
+      try {
+        const m = JSON.parse(readFileSync(siblingManifest, "utf8")) as Record<string, unknown>;
+        if (typeof m.run_id === "string" && m.run_id.trim()) expectedRunId = m.run_id.trim();
+      } catch {
+        // ignore unreadable sibling manifest
+      }
+    }
     const handChecks = flags.has("--hand-checks")
-      ? countValidHandChecks(resolve(flags.get("--hand-checks")!), validPairs)
+      ? countValidHandChecks(resolve(flags.get("--hand-checks")!), validPairs, {
+          expectedScoresSha256,
+          expectedRunId,
+        })
       : 0;
     const verdict = evaluateStage0Gate(rows, {
       handChecksLogged: handChecks,
@@ -720,6 +736,7 @@ async function handleStage0(flags: Map<string, string>, bools: Set<string>, json
     ledgerRecord: flags.get("--ledger-record"),
     ledgerItem: flags.get("--item"),
     localLedgerPath: flags.get("--ledger"),
+    runId: flags.get("--run-id"),
     gstackSources,
     repoRoot: REPO_ROOT,
   });
