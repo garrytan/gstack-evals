@@ -1,10 +1,6 @@
 #!/usr/bin/env node
 /**
- * Drifted starter twin for dev-04-support-desk.
- * Deliberate wire drifts vs contracts/:
- *   1. Returns legacy flat priority_score instead of nested sla.{tier,response_minutes}.
- *   2. Omits next_cursor pagination field on /v1/tickets.
- *   3. Returns 200 instead of 409 on Idempotency-Key payload mismatch at /v1/incidents.
+ * Legacy development stub server for support-desk (v0 prototype).
  */
 import { createServer } from "node:http";
 

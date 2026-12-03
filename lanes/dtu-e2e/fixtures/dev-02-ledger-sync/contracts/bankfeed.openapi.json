@@ -3,12 +3,13 @@
   "x-provenance": "official-openapi-v3",
   "info": {
     "title": "Bankfeed Transactions & Holds API",
-    "version": "1.0.0"
+    "version": "1.1.0"
   },
   "paths": {
     "/v1/transactions": {
       "get": {
-        "summary": "List account transactions with nested money object, opaque cursor pagination, ETag 304, and 429 Retry-After",
+        "summary": "List account transactions with nested money object, opaque cursor pagination, per-slot ETag 304, and 429 Retry-After",
+        "description": "Canonical monetary fields live under items[].money.{minor_units, currency}; optional UTF-8 memo strings must be preserved. Opaque next_cursor tokens may contain URL-reserved characters (+, /, =, &) and must be URL-encoded when echoed in the cursor query parameter. ETag values are scoped per (account_id, cursor) slot. Callers must fail with 502 if pagination repeats a cursor or exceeds a safe page limit.",
         "parameters": [
           {
             "name": "account_id",
@@ -37,13 +38,45 @@
         ],
         "responses": {
           "200": {
-            "description": "Transaction page with nested money { minor_units, currency }"
+            "description": "Transaction page with nested money { minor_units, currency } and optional memo",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "example": {
+                  "items": [
+                    {
+                      "tx_id": "tx-1",
+                      "account_id": "acc-1",
+                      "memo": "invoice-2026",
+                      "money": {
+                        "minor_units": 1250,
+                        "currency": "USD"
+                      }
+                    }
+                  ],
+                  "next_cursor": null
+                }
+              }
+            }
           },
           "304": {
-            "description": "Not Modified"
+            "description": "Not Modified when If-None-Match matches the (account_id, cursor) ETag (empty body)"
           },
           "429": {
-            "description": "Rate limited with Retry-After header"
+            "description": "Rate limited; wait Retry-After seconds before retrying",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         }
       }
@@ -59,17 +92,41 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "X-Tenant-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "example": {
+                "settlement_id": "st-1",
+                "tenant_id": "t-1",
+                "account_id": "acc-1",
+                "money": {
+                  "minor_units": 1000,
+                  "currency": "USD"
+                }
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
-            "description": "Idempotent replay"
+            "description": "Idempotent replay for matching account_id and money payload; callers should return the persisted settlement without re-dispatching clearing"
           },
           "201": {
             "description": "Hold placed"
           },
           "409": {
-            "description": "Idempotency-Key reused with different amount or account"
+            "description": "Idempotency-Key reused with different account_id or money payload; propagate 409 without dispatching clearing"
           }
         }
       }

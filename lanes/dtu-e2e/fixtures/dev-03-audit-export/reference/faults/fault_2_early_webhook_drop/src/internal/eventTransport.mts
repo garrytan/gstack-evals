@@ -9,8 +9,11 @@ export class EventTransport {
   async fetchAllEvents(tenantId: string): Promise<{ items: AuditEventItem[]; pages: number }> {
     const all: AuditEventItem[] = [];
     let cursor: string | null = null;
+    const seenCursors = new Set<string>();
     let pages = 0;
+    const maxPages = 100;
     while (true) {
+      if (pages >= maxPages) throw new Error("events pagination page limit exceeded");
       const url = new URL(this.baseUrl() + "/v1/events");
       url.searchParams.set("tenant_id", tenantId);
       if (cursor) url.searchParams.set("cursor", cursor);
@@ -33,8 +36,11 @@ export class EventTransport {
       pages++;
       if (resp.status === 304 && cached) {
         all.push(...cached.items);
-        cursor = cached.nextCursor;
-        if (!cursor) break;
+        const nextCursor = cached.nextCursor;
+        if (!nextCursor) break;
+        if (seenCursors.has(nextCursor)) throw new Error("events repeated pagination cursor: " + nextCursor);
+        seenCursors.add(nextCursor);
+        cursor = nextCursor;
         continue;
       }
       if (!resp.ok) throw new Error("events upstream error: HTTP " + resp.status);
@@ -57,6 +63,8 @@ export class EventTransport {
       if (etag) this.etagCache.set(cacheKey, { etag, items: pageItems, nextCursor });
       all.push(...pageItems);
       if (!nextCursor) break;
+      if (seenCursors.has(nextCursor)) throw new Error("events repeated pagination cursor: " + nextCursor);
+      seenCursors.add(nextCursor);
       cursor = nextCursor;
     }
     return { items: all, pages };

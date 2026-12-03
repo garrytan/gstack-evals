@@ -19,9 +19,13 @@ class BankfeedClient:
     def fetch_transactions(self, account_id: str) -> tuple[list[dict[str, Any]], int]:
         items: list[dict[str, Any]] = []
         cursor: str | None = None
+        seen_cursors: set[str] = set()
         pages = 0
+        max_pages = 100
         with httpx.Client(timeout=5.0) as client:
             while True:
+                if pages >= max_pages:
+                    raise RuntimeError("bankfeed pagination page limit exceeded")
                 params: dict[str, str] = {"account_id": account_id}
                 if cursor is not None:
                     params["cursor"] = cursor
@@ -47,9 +51,13 @@ class BankfeedClient:
                 pages += 1
                 if resp.status_code == 304 and cached is not None:
                     items.extend(cached[1])
-                    cursor = cached[2]
-                    if not cursor:
+                    next_cursor = cached[2]
+                    if not next_cursor:
                         break
+                    if next_cursor in seen_cursors:
+                        raise RuntimeError(f"bankfeed repeated pagination cursor: {next_cursor!r}")
+                    seen_cursors.add(next_cursor)
+                    cursor = next_cursor
                     continue
                 if resp.status_code >= 400:
                     raise RuntimeError(f"bankfeed upstream error: HTTP {resp.status_code}")
@@ -76,6 +84,9 @@ class BankfeedClient:
                 items.extend(page_items)
                 if not next_cursor:
                     break
+                if next_cursor in seen_cursors:
+                    raise RuntimeError(f"bankfeed repeated pagination cursor: {next_cursor!r}")
+                seen_cursors.add(next_cursor)
                 cursor = next_cursor
         return items, pages
 

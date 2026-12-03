@@ -3,21 +3,94 @@
   "x-provenance": "official-openapi-v3",
   "info": {
     "title": "Clearing House Settlement API",
-    "version": "1.0.0"
+    "version": "1.1.0"
   },
   "paths": {
     "/v1/clearing/settle": {
       "post": {
-        "summary": "Dispatch settlement receipt to clearing house (200 or 202 async ack)",
+        "summary": "Dispatch settlement receipt to clearing house (200 sync, 202 async ack, or early signed webhook callback before 202 returns)",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "example": {
+                "settlement_id": "st-1",
+                "tenant_id": "t-1",
+                "account_id": "acc-1",
+                "money": {
+                  "minor_units": 1000,
+                  "currency": "USD"
+                }
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Settled synchronously"
           },
           "202": {
-            "description": "Accepted asynchronously"
+            "description": "Accepted asynchronously (clearing callback may arrive before or after sync response)"
           },
           "500": {
-            "description": "Clearing error"
+            "description": "Clearing unavailable; caller must void the bankfeed hold and return 502 with rolled_back status"
+          }
+        }
+      }
+    }
+  },
+  "webhooks": {
+    "clearingConfirmed": {
+      "post": {
+        "summary": "Signed clearing confirmation callback posted to /api/webhooks/clearing",
+        "description": "X-Clearing-Signature is sha256=<64-hex> HMAC-SHA256 over the exact UTF-8 bytes '<timestamp>.<raw_body>' using app.domain.CLEARING_SIGNING_MATERIAL (raw request bytes, not re-serialized JSON). X-Clearing-Timestamp is Unix epoch seconds within +-300 seconds of current time. Early callbacks arriving before local registration must be buffered (202) and reconciled when registration completes.",
+        "parameters": [
+          {
+            "name": "X-Clearing-Signature",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Clearing-Timestamp",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "example": {
+                "settlement_id": "st-1"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Settlement marked settled"
+          },
+          "202": {
+            "description": "Buffered out-of-order callback"
+          },
+          "401": {
+            "description": "Invalid, malformed, or out-of-window signature"
           }
         }
       }

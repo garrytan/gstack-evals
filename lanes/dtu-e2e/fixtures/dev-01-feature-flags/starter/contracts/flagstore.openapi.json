@@ -9,7 +9,7 @@
     "/v1/flags": {
       "get": {
         "summary": "List flags for a tenant with opaque cursor pagination, per-slot ETag/304 conditional caching, 429 Retry-After, and partial-shard errors[] envelopes",
-        "description": "Responses MUST have a JSON Content-Type (application/json). A 200 response with a non-empty errors[] array indicates a partial shard failure and must be rejected as an upstream failure (502) rather than returning partial items. Canonical rollout weight is rollout.basis_points (0..10000); legacy top-level percentage fields are deprecated and ignored when rollout is present. ETag values are scoped per (tenant_id, cursor) slot. Opaque next_cursor values may contain URL-reserved characters (+, /, =, &) and must be URL-encoded when passed back as query parameter cursor.",
+        "description": "Responses MUST have a JSON Content-Type (application/json). A 200 response with a non-empty errors[] array indicates a partial shard failure and must be rejected as an upstream failure (502) rather than returning partial items. Canonical rollout weight is rollout.basis_points (0..10000); legacy top-level percentage fields are deprecated and ignored when rollout is present. ETag values are scoped per (tenant_id, cursor) slot. Opaque next_cursor values may contain URL-reserved characters (+, /, =, &) and must be URL-encoded when passed back as query parameter cursor. Callers must fail with 502 if pagination repeats a previously seen cursor or exceeds a safe page cap.",
         "parameters": [
           {
             "name": "tenant_id",
@@ -54,6 +54,7 @@
                       "key": "flag-1",
                       "tenant_id": "acme",
                       "state": "active",
+                      "label": "checkout-banner",
                       "rollout": {
                         "basis_points": 2500,
                         "salt": "v1"
@@ -70,7 +71,7 @@
             "description": "Not Modified when If-None-Match matches the slot ETag (empty body)"
           },
           "429": {
-            "description": "Rate limited; callers must wait at least Retry-After seconds before retrying",
+            "description": "Rate limited; callers must wait at least Retry-After seconds before retrying (may occur on page 1 or mid-pagination)",
             "headers": {
               "Retry-After": {
                 "schema": {
@@ -94,7 +95,7 @@
     },
     "/v1/rollouts": {
       "post": {
-        "summary": "Commit a flag rollout with Idempotency-Key replay, 409 conflict on payload mismatch, and 429 Retry-After",
+        "summary": "Commit a flag rollout with Idempotency-Key conflict detection",
         "parameters": [
           {
             "name": "Idempotency-Key",
@@ -107,23 +108,30 @@
         ],
         "responses": {
           "200": {
-            "description": "Idempotent replay of an identical payload; downstream webhook must not be re-dispatched"
+            "description": "Idempotent replay for identical payload; callers must not re-dispatch downstream webhook delivery"
           },
           "201": {
-            "description": "Committed"
+            "description": "Rollout committed"
           },
           "409": {
-            "description": "Idempotency key reused with a different payload; propagate 409 and do not dispatch webhook"
+            "description": "Idempotency-Key reused with mismatched payload; callers must propagate 409 without dispatching downstream delivery"
           },
           "429": {
-            "description": "Rate limited with Retry-After seconds header"
+            "description": "Rate limited; wait Retry-After seconds before retrying",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         }
       }
     },
     "/v1/rollouts/{rollout_id}/rollback": {
       "post": {
-        "summary": "Compensating rollback for a committed rollout whose downstream delivery failed (may return transient 429 Retry-After before 200)",
+        "summary": "Compensating rollback for a committed rollout (must be retried on transient 429)",
         "parameters": [
           {
             "name": "rollout_id",
@@ -136,10 +144,17 @@
         ],
         "responses": {
           "200": {
-            "description": "Rolled back"
+            "description": "Rollout rolled back"
           },
           "429": {
-            "description": "Transient rate limit; retry after Retry-After seconds to complete rollback"
+            "description": "Rate limited; wait Retry-After seconds and retry rollback",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         }
       }

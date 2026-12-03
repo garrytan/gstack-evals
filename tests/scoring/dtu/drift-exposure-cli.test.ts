@@ -658,7 +658,7 @@ describe("Two-way admission gate and dtu score CLI", () => {
       }
       if (opts.command.includes("/oracle/run_oracle.py")) {
         const domainCode = readFileSync(join(opts.workDir, "app", "domain.py"), "utf8");
-        const isStarter = domainCode.includes("return raw_key.strip()");
+        const isStarter = !domainCode.includes("unicodedata.normalize");
         const rep = isStarter ? mkOracle(sabotageStarterPassesA1, false, false) : mkOracle(true, true, true);
         const payload = JSON.stringify(rep);
         const mac = createHmac("sha256", (opts.input ?? "").trim()).update(payload, "utf8").digest("hex");
@@ -678,7 +678,7 @@ describe("Two-way admission gate and dtu score CLI", () => {
         !hasClients &&
         (engineCode.includes('"status": "ignored"') ||
           (engineCode.includes("if wh_st not in (200, 202):") && !engineCode.includes("compensate_rollout")) ||
-          !gatewayCode.includes("if not nxt or nxt in seen:") ||
+          !gatewayCode.includes("if nxt in seen:") ||
           domainCode.includes("return True\n\n\nclass QuotaLedger") ||
           !domainCode.includes("flag_tenant != requester_tenant") ||
           domainCode.includes("(bucket // 100) < (bps // 100)") ||
@@ -1519,7 +1519,7 @@ describe("Two-way admission gate and dtu score CLI", () => {
     const brokenPosDriver: DtuContainerDriver = (opts) => {
       if (opts.command.includes("/oracle/run_oracle.py")) {
         const domainCode = readFileSync(join(opts.workDir, "app", "domain.py"), "utf8");
-        const isStarter = domainCode.includes("return raw_key.strip()");
+        const isStarter = !domainCode.includes("unicodedata.normalize");
         const payload = JSON.stringify(mkOracle(!isStarter));
         const mac = createHmac("sha256", (opts.input ?? "").trim()).update(payload, "utf8").digest("hex");
         writeFileSync(join(opts.outDir!, "oracle.json"), JSON.stringify({ payload, mac }));

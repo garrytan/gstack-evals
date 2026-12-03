@@ -9,7 +9,7 @@ const ALLOWED_TRANSITIONS: Record<string, ReadonlySet<string>> = {
   closed: new Set(["escalated"]),
   rolled_back: new Set([]),
 };
-const TICKET_ID_RE = /^[a-z0-9][a-z0-9_-]{1,63}$/;
+const TICKET_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{1,63}$/;
 const HEX64_RE = /^sha256=[0-9a-f]{64}$/;
 const CTRL_OR_INVISIBLE_RE = /[\u0000-\u001f\u007f\u200b-\u200f\u202a-\u202e\ufeff]/;
 const SENSITIVE_KEY_RE = /(?:auth.?token|token|secret|password|passwd|phone|ssn|api.?key|authorization|cookie)/i;
@@ -23,7 +23,7 @@ export function normalizeTicketId(raw: string): string {
   if (CTRL_OR_INVISIBLE_RE.test(raw) || raw.includes("%") || raw.includes("/") || raw.includes("\\")) {
     throw new Error("invalid ticket_id");
   }
-  const v = raw.normalize("NFKC").trim().toLowerCase();
+  const v = raw.normalize("NFKC").trim();
   if (v.includes("..") || v.includes("/") || v.includes("\\") || !TICKET_ID_RE.test(v)) {
     throw new Error("invalid ticket_id");
   }

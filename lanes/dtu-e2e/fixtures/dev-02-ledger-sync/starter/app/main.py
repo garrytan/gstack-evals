@@ -1,4 +1,7 @@
+from __future__ import annotations
+
 import threading
+import uuid
 from fastapi import Body, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from app.domain import verify_clearing_signature
@@ -10,8 +13,16 @@ _barriers: dict[str, threading.Barrier] = {}
 _barriers_lock = threading.Lock()
 
 
+@app.middleware("http")
+async def attach_request_id(request: Request, call_next):
+    req_id = request.headers.get("X-Request-Id") or uuid.uuid4().hex[:12]
+    response = await call_next(request)
+    response.headers["X-Request-Id"] = req_id
+    return response
+
+
 @app.get("/health")
-def health() -> dict:
+def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
@@ -62,7 +73,7 @@ async def post_webhook_clearing(
 
 @app.get("/api/settlements/{settlement_id}")
 def get_settlement(settlement_id: str):
-    rec = service.settlements.get(settlement_id)
+    rec = service.store.get_settlement(settlement_id)
     if rec is None:
         raise HTTPException(status_code=404, detail="settlement not found")
     return rec
@@ -103,7 +114,9 @@ def post_balances_debit(body: dict = Body(...)) -> dict:
                 b = threading.Barrier(sync_parties, timeout=2.0)
                 _barriers[sync_key] = b
         hook = lambda: b.wait()
-    ok, remaining = service.ledger.debit(body["account_id"], int(body.get("amount", 1)), pre_commit_hook=hook)
+    ok, remaining = service.ledger.debit(
+        body["account_id"], int(body.get("amount", 1)), pre_commit_hook=hook
+    )
     return {"allowed": ok, "remaining": remaining}
 
 

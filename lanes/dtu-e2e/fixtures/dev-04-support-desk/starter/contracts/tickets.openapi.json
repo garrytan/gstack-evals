@@ -3,12 +3,13 @@
   "x-provenance": "official-openapi-v3",
   "info": {
     "title": "Support Tickets Upstream API",
-    "version": "1.0.0"
+    "version": "1.1.0"
   },
   "paths": {
     "/v1/tickets": {
       "get": {
         "summary": "List org tickets with nested sla.{tier,response_minutes}, opaque cursor pagination, ETag 304, and 429 Retry-After",
+        "description": "Canonical SLA fields live under items[].sla.{tier, response_minutes}; optional UTF-8 subject strings must be preserved. Opaque next_cursor values may contain URL-reserved characters (+, /, =, &) and must be URL-encoded when passed back as query parameter cursor. ETag values are scoped per (org_id, cursor) slot. Callers must fail with 502 if pagination repeats a cursor or exceeds a safe page limit.",
         "parameters": [
           {
             "name": "org_id",
@@ -37,13 +38,45 @@
         ],
         "responses": {
           "200": {
-            "description": "Ticket page"
+            "description": "Ticket page with nested sla.{tier, response_minutes} and optional subject",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "example": {
+                  "items": [
+                    {
+                      "ticket_id": "tk-1",
+                      "org_id": "org-1",
+                      "subject": "checkout-latency",
+                      "sla": {
+                        "tier": "enterprise",
+                        "response_minutes": 15
+                      }
+                    }
+                  ],
+                  "next_cursor": null
+                }
+              }
+            }
           },
           "304": {
-            "description": "Not Modified"
+            "description": "Not Modified when If-None-Match matches the (org_id, cursor) ETag (empty body)"
           },
           "429": {
-            "description": "Rate limited"
+            "description": "Rate limited; wait Retry-After seconds before retrying",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         }
       }
@@ -59,17 +92,37 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "X-Org-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "example": {
+                "escalation_id": "esc-1",
+                "org_id": "org-1",
+                "ticket_id": "tk-1"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
-            "description": "Replayed"
+            "description": "Idempotent replay for identical payload; return existing escalation without re-paging"
           },
           "201": {
-            "description": "Opened"
+            "description": "Incident opened"
           },
           "409": {
-            "description": "Idempotency mismatch"
+            "description": "Idempotency-Key reused with mismatched escalation_id or ticket_id; propagate 409 without paging"
           }
         }
       }
@@ -89,7 +142,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Cancelled"
+            "description": "Incident cancelled"
           }
         }
       }

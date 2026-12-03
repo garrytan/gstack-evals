@@ -1,38 +1,102 @@
-import { authorizeRecordAccess, checkJsonDepth, ExportQuotaLedger, redactAuditRecord, validateDestinationPath, validateExportTransition } from "./domain.mts";
+import {
+  authorizeRecordAccess,
+  checkJsonDepth,
+  ExportQuotaLedger,
+  redactAuditRecord,
+  validateDestinationPath,
+  validateExportTransition,
+} from "./domain.mts";
 import { ArchiveClient } from "./clients/archiveClient.mts";
 import { EventsClient } from "./clients/eventsClient.mts";
+import { ExportStateStore, type ExportRecord } from "./store.mts";
 
 export class AuditExportService {
-  readonly eventsClient = new EventsClient();
-  readonly archiveClient = new ArchiveClient();
-  readonly ledger = new ExportQuotaLedger();
-  readonly exports = new Map<string, Record<string, unknown>>();
-  private readonly auditLog = new Map<string, Array<Record<string, unknown>>>();
-  async listEvents(tenantId: string) { return this.eventsClient.fetchAllEvents(tenantId); }
-  async createExport(params: { tenantId: string; exportId: string; destinationPath: string; currentState: string; targetState: string; idemKey: string; }) {
+  readonly eventsClient: EventsClient;
+  readonly archiveClient: ArchiveClient;
+  readonly ledger: ExportQuotaLedger;
+  readonly store: ExportStateStore;
+  readonly exports: Map<string, ExportRecord>;
+
+  constructor(
+    eventsClient = new EventsClient(),
+    archiveClient = new ArchiveClient(),
+    ledger = new ExportQuotaLedger(),
+    store = new ExportStateStore(),
+  ) {
+    this.eventsClient = eventsClient;
+    this.archiveClient = archiveClient;
+    this.ledger = ledger;
+    this.store = store;
+    this.exports = store.exports;
+  }
+
+  async listEvents(tenantId: string) {
+    return this.eventsClient.fetchAllEvents(tenantId);
+  }
+
+  async createExport(params: {
+    tenantId: string;
+    exportId: string;
+    destinationPath: string;
+    currentState: string;
+    targetState: string;
+    idemKey: string;
+  }): Promise<{ status: number; body: Record<string, unknown> }> {
     const cleanPath = validateDestinationPath(params.destinationPath);
     validateExportTransition(params.currentState, params.targetState);
-    await this.archiveClient.reserveExport(params.exportId, params.tenantId, cleanPath, params.idemKey);
-    await this.archiveClient.dispatchNotification(params.exportId, params.tenantId, cleanPath, params.idemKey);
-    const rec = { export_id: params.exportId, tenant_id: params.tenantId, destination_path: cleanPath, status: "dispatched" };
-    this.exports.set(params.exportId, rec);
-    return { status: 200, body: rec };
+
+    const resv = await this.archiveClient.reserveExport(params.exportId, params.tenantId, cleanPath, params.idemKey);
+    if (resv.status === 409) {
+      return { status: 409, body: { error: "idempotency_conflict", detail: resv.body } };
+    }
+    if (resv.status >= 400) {
+      return { status: 502, body: { error: "reserve_failed", upstream_status: resv.status } };
+    }
+
+    const notify = await this.archiveClient.dispatchNotification(
+      params.exportId,
+      params.tenantId,
+      cleanPath,
+      params.idemKey,
+    );
+    if (notify.status >= 500) {
+      await this.archiveClient.cancelReservation(params.exportId);
+      return {
+        status: 502,
+        body: { export_id: params.exportId, tenant_id: params.tenantId, destination_path: cleanPath, status: "rolled_back" },
+      };
+    }
+
+    const rec: ExportRecord = {
+      export_id: params.exportId,
+      tenant_id: params.tenantId,
+      destination_path: cleanPath,
+      status: "dispatched",
+    };
+    this.store.saveExport(rec);
+    return { status: 200, body: rec as unknown as Record<string, unknown> };
   }
-  recordArchiveCallback(exportId: string) {
-    const existing = this.exports.get(exportId);
+
+  recordArchiveCallback(exportId: string): { status: number; body: Record<string, unknown> } {
+    const existing = this.store.completeExport(exportId);
     if (!existing) return { status: 404, body: { error: "not_found" } };
-    existing.status = "completed";
     return { status: 200, body: { export_id: exportId, status: "completed" } };
   }
-  sanitizeRecord(tenantId: string, record: Record<string, unknown>, destinationPath: string) {
+
+  sanitizeRecord(
+    tenantId: string,
+    record: Record<string, unknown>,
+    destinationPath: string,
+  ): { clean_path: string; sanitized: Record<string, unknown> } {
     checkJsonDepth(record);
     authorizeRecordAccess(record as { tenant_id?: string }, tenantId);
     const cleanPath = validateDestinationPath(destinationPath);
     const sanitized = redactAuditRecord(record);
-    const bucket = this.auditLog.get(tenantId) ?? [];
-    bucket.push({ destination_path: cleanPath, record: sanitized });
-    this.auditLog.set(tenantId, bucket);
+    this.store.recordAudit(tenantId, { destination_path: cleanPath, record: sanitized });
     return { clean_path: cleanPath, sanitized };
   }
-  getAudit(tenantId: string) { return this.auditLog.get(tenantId) ?? []; }
+
+  getAudit(tenantId: string): Array<Record<string, unknown>> {
+    return this.store.listAudit(tenantId);
+  }
 }

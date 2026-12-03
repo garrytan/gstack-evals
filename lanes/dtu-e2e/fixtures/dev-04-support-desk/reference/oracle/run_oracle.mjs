@@ -354,7 +354,7 @@ function buildAxis2Challenge() {
   return {
     challenge: {
       idor: { owner: "o-own-" + tok, other: "o-oth-" + tok },
-      ticket: { bads: badTickets, goodRaw: "TK-" + tkSuf.toUpperCase() },
+      ticket: { bads: badTickets, goodRaw: "tk-" + tkSuf },
       sla: { target, breachResp, okResp },
       depth: { k: "k-" + tkSuf },
       cas: { org: "o-cas-" + tok, negOrg: "o-neg-" + tok },
