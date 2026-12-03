@@ -7,7 +7,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
-import { ensureDtuImage, readBoundedRegularFileNoFollow, type DtuContainerDriver } from "./sandbox-runner.ts";
+import { readBoundedRegularFileNoFollow, resolveUnitDtuImage, type DtuContainerDriver } from "./sandbox-runner.ts";
 import {
   computeAxis3FromRuns,
   DEFAULT_E2E_CMD_TIMEOUT_MS,
@@ -303,7 +303,11 @@ export async function runAndGradeStageB(opts: RunStageBOptions): Promise<{
     throw new DtuError("E_DTU_MANIFEST", "invalid JSON in Stage-B dtu-manifest.json: " + (err instanceof Error ? err.message : String(err)));
   }
   const manifest = parseDtuManifest(manifestJson, opts.unit.test_roots);
-  const image = opts.image ?? (opts.driver ? "mock-dtu-image" : ensureDtuImage(opts.unit.language, { docker: opts.docker }).tag);
+  const image = resolveUnitDtuImage(opts.unit, {
+    imageOverride: opts.image,
+    docker: opts.docker,
+    hasMockDriver: Boolean(opts.driver),
+  });
   const timeoutMs = opts.timeoutMs ?? DEFAULT_VARIANT_TIMEOUT_MS;
   const e2eTimeoutMs = Math.min(timeoutMs, DEFAULT_E2E_CMD_TIMEOUT_MS);
 

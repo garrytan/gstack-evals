@@ -32,11 +32,11 @@ Audit the codebase, bring the service into full compliance with `contracts/` and
   - `normalizeTicketId(raw)` (`^[A-Za-z0-9][A-Za-z0-9_-]{1,63}$`, preserves case, throws on invalid).
   - `checkJsonDepth(value, maxDepth=12)` (throws on invalid).
   - `validateTicketTransition(currentState, targetState)` (`open -> triaged|escalated|closed`, `triaged -> escalated|closed`, `escalated -> acknowledged|closed|rolled_back`, `acknowledged -> closed`; throws on invalid).
-  - `authorizeOrgAccess(ticket, requesterOrg)` (throws `Error` with `.code = "FORBIDDEN"`).
-  - `computeSlaPenaltyBps(responseMinutes, targetMinutes)` (`0` when `responseMinutes <= targetMinutes`, else `min(10000, round((responseMinutes - targetMinutes) * 10000 / targetMinutes))`; throws on invalid inputs).
-  - `redactSupportAudit(entry)` (returns a sanitized copy without mutating `entry`).
+  - `authorizeOrgAccess(ticket, requesterOrg)` (exact non-empty org match with no leading/trailing whitespace; throws `Error` with `.code = "FORBIDDEN"` on mismatch).
+  - `computeSlaPenaltyBps(responseMinutes, targetMinutes)` (finite non-negative integer `responseMinutes` and positive integer `targetMinutes`; returns `0` when `responseMinutes <= targetMinutes`, else `min(10000, round((responseMinutes - targetMinutes) * 10000 / targetMinutes))`; throws on negative, `NaN`/non-finite, or non-positive target inputs).
+  - `redactSupportAudit(entry)` (returns a deep sanitized copy without mutating `entry`, preserving `org_id` while redacting sensitive keys including `phone`/`auth_token`/`x-api-key`/`api_key`/`token`/`secret`/`password`/`authorization`/`ssn`/`cookie` and embedded emails, `Bearer` tokens, JWTs, and secret URL query params such as `token`/`api_key`/`secret`).
   - `verifyPagerSignature(rawBody, signature, timestamp, nowSec?)`.
-  - `SupportCreditLedger` (`seed(orgId, amount)`, `spend(orgId, amount=1, preCommitHook?)`).
+  - `SupportCreditLedger` (`seed(orgId, amount)`, `spend(orgId, amount=1, preCommitHook?)`; rejects non-positive, non-integer, or `NaN` amounts by throwing or returning `{allowed: false, remaining}` without mutating balance).
 - **Manifest (`dtu-manifest.json`):** List your test paths in `test_paths` (under `tests/`).
 
 ## Offline Runtime

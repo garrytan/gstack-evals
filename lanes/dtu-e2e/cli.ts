@@ -47,6 +47,11 @@ export {
 };
 export const DEFAULT_EXAMPLE_UNIT = "lanes/dtu-e2e/fixtures/dev-01-feature-flags";
 export const PILOT_MAX_ARM_SHARE = 0.1;
+export const STAGE0_SUITES = {
+  dev: "lanes/dtu-e2e/fixtures",
+  "real-oss": "lanes/dtu-e2e/fixtures/real-oss",
+} as const;
+export type Stage0Suite = keyof typeof STAGE0_SUITES;
 
 export const HELP = `Usage: gstack-evals dtu <command> [options]
 
@@ -56,9 +61,9 @@ export const HELP = `Usage: gstack-evals dtu <command> [options]
              Keyless 3x/3x admission and containment gate for a dtu-e2e unit.
   transplant <stageA-dir> --unit <unit-dir> [--agent-tests <dir>] [--out <scores.jsonl>] [--image <tag>] [--json]
              Isolated single-variant Gold-Swap Transplant grading (Axis 3).
-  stage0     [--units <dir>] [--out <dir>] [--ledger-record <dir> --item <name>] [--ledger <sqlite>]
+  stage0     [--suite dev|real-oss | --fixtures-dir <dir> | --units <dir>] [--out <dir>] [--ledger-record <dir> --item <name>] [--ledger <sqlite>]
              [--gstack-src <dir>] [--evaluate <scores.jsonl> --hand-checks <file>] [--session-cap <usd>] [--total-cap <usd>] [--dry-run] [--json]
-             Dedicated 2-arm (none, gstack-dtu) Stage-0 mechanical smoke runner and gate on frozen anthropic:claude-opus-5-5 (4 dev units, $2.95/session, $23.60 hard cap).
+             Dedicated 2-arm (none, gstack-dtu) Stage-0 mechanical smoke runner and gate on frozen anthropic:claude-opus-5-5 (4 paired units, $2.95/session, $23.60 hard cap).
   pilot      --units <dir> --out <dir> --arm-cap-usd <n> --pilot-arm-cap-usd <n> [--dry-run] [--json]
              Stratified <= 10% per-arm pilot check over 4 arms.
   run        --units <dir> --out <dir> [--resume] [--dry-run] [--json]
@@ -136,7 +141,9 @@ function handleCheckExample(flags: Map<string, string>, jsonOut: boolean, io: Dt
   const startMs = Date.now();
   const unitDir = resolve(REPO_ROOT, flags.get("--unit") ?? DEFAULT_EXAMPLE_UNIT);
   const layout = loadUnitLayout(unitDir);
-  const image = flags.get("--image") ?? ensureDtuImage(layout.meta.language, { root: REPO_ROOT }).tag;
+  const image =
+    flags.get("--image") ??
+    ensureDtuImage(layout.meta.language, { root: REPO_ROOT, imageOverride: layout.meta.docker_image }).tag;
 
   const containment = scanContainment(layout.starterDir, {
     serviceEnvVars: layout.meta.services.map((s) => s.env_var),
@@ -205,7 +212,9 @@ function handleAdmit(positional: string[], flags: Map<string, string>, jsonOut: 
   }
   const unitDir = resolve(target);
   const layout = loadUnitLayout(unitDir);
-  const image = flags.get("--image") ?? ensureDtuImage(layout.meta.language, { root: REPO_ROOT }).tag;
+  const image =
+    flags.get("--image") ??
+    ensureDtuImage(layout.meta.language, { root: REPO_ROOT, imageOverride: layout.meta.docker_image }).tag;
   const report = admitDtuUnit({ unitDir, reps, faultReps, image });
 
   if (jsonOut) {
@@ -230,7 +239,9 @@ function handleTransplant(positional: string[], flags: Map<string, string>, json
     throw new DtuError("E_USAGE", "gstack-evals dtu transplant requires <stageA-dir> --unit <unit-dir>");
   }
   const layout = loadUnitLayout(resolve(unitDir));
-  const image = flags.get("--image") ?? ensureDtuImage(layout.meta.language, { root: REPO_ROOT }).tag;
+  const image =
+    flags.get("--image") ??
+    ensureDtuImage(layout.meta.language, { root: REPO_ROOT, imageOverride: layout.meta.docker_image }).tag;
   const expectedConfigHashes = hashLockedConfigs(layout.starterDir, layout.meta.config_lock_paths);
   const axis3 = gradeAxis3Transplant({
     unit: layout.meta,
@@ -670,7 +681,7 @@ async function handleStage0(flags: Map<string, string>, bools: Set<string>, json
     if (requestedUnits !== STAGE0_EXPECTED_UNITS) {
       throw new DtuError(
         "E_USAGE",
-        `Stage-0 is fixed at ${STAGE0_EXPECTED_UNITS} paired dev units (8 sessions); got --expected-units ${flags.get("--expected-units")}`,
+        `Stage-0 is fixed at ${STAGE0_EXPECTED_UNITS} paired units (8 sessions); got --expected-units ${flags.get("--expected-units")}`,
       );
     }
   }
@@ -754,7 +765,32 @@ async function handleStage0(flags: Map<string, string>, bools: Set<string>, json
     );
   }
 
-  const unitsDir = resolve(flags.get("--units") ?? join(REPO_ROOT, "lanes/dtu-e2e/fixtures"));
+  const hasSuite = flags.has("--suite");
+  const hasFixturesDir = flags.has("--fixtures-dir");
+  const hasUnits = flags.has("--units");
+  if (hasSuite && (hasFixturesDir || hasUnits)) {
+    throw new DtuError("E_USAGE", "--suite cannot be combined with --fixtures-dir or --units");
+  }
+  if (hasFixturesDir && hasUnits) {
+    throw new DtuError("E_USAGE", "pass only one of --fixtures-dir or --units");
+  }
+  let unitsDir: string;
+  if (hasFixturesDir) {
+    unitsDir = resolve(flags.get("--fixtures-dir")!);
+  } else if (hasUnits) {
+    unitsDir = resolve(flags.get("--units")!);
+  } else if (hasSuite) {
+    const suiteRaw = flags.get("--suite")!;
+    if (!Object.hasOwn(STAGE0_SUITES, suiteRaw)) {
+      throw new DtuError(
+        "E_USAGE",
+        "unknown --suite " + JSON.stringify(suiteRaw) + "; expected one of: " + Object.keys(STAGE0_SUITES).join(", "),
+      );
+    }
+    unitsDir = resolve(REPO_ROOT, STAGE0_SUITES[suiteRaw as Stage0Suite]);
+  } else {
+    unitsDir = resolve(REPO_ROOT, STAGE0_SUITES.dev);
+  }
   const defaultOut = join(tmpdir(), "gstack-evals-dtu-stage0-" + Date.now() + "-" + randomBytes(3).toString("hex"));
   const outDir = resolve(flags.get("--out") ?? defaultOut);
   const gstackSources = flags.has("--gstack-src") ? [resolve(flags.get("--gstack-src")!)] : undefined;

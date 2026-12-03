@@ -49,7 +49,13 @@ describe("dtu-manifest.json and unit.json validation", () => {
       { test_paths: ["../escape.py"] },
       { test_paths: ["/etc/passwd"] },
       { test_paths: ["app/domain.py"] }, // outside allowed test_roots ["tests"]
-      { test_paths: ["tests/a.py"], e2e_cmd: "pytest tests/" }, // shell string instead of argv
+      { test_paths: ["tests/a.py"], e2e_cmd: "pytest tests/ && echo pwn" }, // shell chaining
+      { test_paths: ["tests/a.py"], e2e_cmd: "pytest tests/; id" }, // shell semicolon
+      { test_paths: ["tests/a.py"], e2e_cmd: "pytest tests/ | cat" }, // pipe
+      { test_paths: ["tests/a.py"], e2e_cmd: "pytest $(id)" }, // command substitution
+      { test_paths: ["tests/a.py"], e2e_cmd: "pytest tests/ > out.txt" }, // redirection
+      { test_paths: ["tests/a.py"], e2e_cmd: "pytest tests/\necho hi" }, // newline
+      { test_paths: ["tests/a.py"], e2e_cmd: "sh -c 'pytest tests/'" }, // shell interpreter
       { test_paths: ["tests/a.py"], provenance: "synthetic-guess" },
       { schema_version: 2, test_paths: ["tests/a.py"] },
     ];

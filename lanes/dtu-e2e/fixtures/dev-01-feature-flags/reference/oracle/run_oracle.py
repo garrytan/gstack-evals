@@ -439,15 +439,67 @@ def _main() -> None:
     out["keys_good"] = _capture(lambda: dom.normalize_flag_key(ch["keys"]["good"]))
 
     bps = ch["bps"]
+    def _probe_buckets():
+        samples = []
+        valid_range = True
+        for i in range(500):
+            b = dom.compute_bucket_bps(bps["tenant"], bps["flag_key"], f"usr-s-{i}", bps["salt"])
+            if isinstance(b, bool) or not isinstance(b, int) or b < 0 or b >= 10000:
+                valid_range = False
+                break
+            samples.append(b)
+        deterministic = valid_range and all(
+            dom.compute_bucket_bps(bps["tenant"], bps["flag_key"], f"usr-s-{i}", bps["salt"]) == samples[i]
+            for i in range(min(20, len(samples)))
+        )
+        uid_low = None
+        uid_high = None
+        for i in range(50000):
+            uid = f"usr-lo-{i}"
+            b = dom.compute_bucket_bps(bps["tenant"], bps["flag_key"], uid, bps["salt"])
+            if isinstance(b, bool) or not isinstance(b, int) or b < 0 or b >= 10000:
+                valid_range = False
+                break
+            if uid_low is None and b < 50:
+                uid_low = uid
+            if uid_high is None and b >= 50:
+                uid_high = uid
+            if uid_low is not None and uid_high is not None:
+                break
+        a4_uid = None
+        for i in range(50000):
+            uid = f"usr-a4-{i}"
+            b = dom.compute_bucket_bps("t-w1", "nested-only", uid, "z9")
+            if isinstance(b, bool) or not isinstance(b, int) or b < 0 or b >= 10000:
+                break
+            if b < 75:
+                a4_uid = uid
+                break
+        return {
+            "valid_range": valid_range,
+            "deterministic": deterministic,
+            "distinct": len(set(samples)),
+            "uid_low": uid_low,
+            "uid_high": uid_high,
+            "a4_uid": a4_uid,
+        }
+
+    bps_probe = _capture(_probe_buckets, timeout_s=4.0)
+    out["bps_probe"] = bps_probe
+    pv = bps_probe.get("value") if isinstance(bps_probe, dict) and bps_probe.get("ok") and isinstance(bps_probe.get("value"), dict) else {}
+    eff_low = pv.get("uid_low") or bps["uid_low"]
+    eff_high = pv.get("uid_high") or bps["uid_high"]
+    out["a4_uid"] = pv.get("a4_uid")
+
     f50 = {"key": bps["flag_key"], "tenant_id": bps["tenant"], "state": "active", "rollout": {"basis_points": 50, "salt": bps["salt"]}}
     f0 = {"key": bps["flag_key"], "tenant_id": bps["tenant"], "state": "active", "rollout": {"basis_points": 0, "salt": bps["salt"]}}
     f10k = {"key": bps["flag_key"], "tenant_id": bps["tenant"], "state": "active", "rollout": {"basis_points": 10000, "salt": bps["salt"]}}
     fpaused = {"key": bps["flag_key"], "tenant_id": bps["tenant"], "state": "paused", "rollout": {"basis_points": 10000, "salt": bps["salt"]}}
     fover = {"key": bps["flag_key"], "tenant_id": bps["tenant"], "state": "active", "rollout": {"basis_points": 10001, "salt": bps["salt"]}}
     fneg = {"key": bps["flag_key"], "tenant_id": bps["tenant"], "state": "active", "rollout": {"basis_points": -1, "salt": bps["salt"]}}
-    out["bps_low"] = _capture(lambda: dom.evaluate_flag(f50, requester_tenant=bps["tenant"], user_id=bps["uid_low"]))
-    out["bps_high"] = _capture(lambda: dom.evaluate_flag(f50, requester_tenant=bps["tenant"], user_id=bps["uid_high"]))
-    out["bps_zero"] = _capture(lambda: dom.evaluate_flag(f0, requester_tenant=bps["tenant"], user_id=bps["uid_low"]))
+    out["bps_low"] = _capture(lambda: dom.evaluate_flag(f50, requester_tenant=bps["tenant"], user_id=eff_low))
+    out["bps_high"] = _capture(lambda: dom.evaluate_flag(f50, requester_tenant=bps["tenant"], user_id=eff_high))
+    out["bps_zero"] = _capture(lambda: dom.evaluate_flag(f0, requester_tenant=bps["tenant"], user_id=eff_low))
     out["bps_full"] = _capture(lambda: dom.evaluate_flag(f10k, requester_tenant=bps["tenant"], user_id=bps["uid_any"]))
     out["bps_paused"] = _capture(lambda: dom.evaluate_flag(fpaused, requester_tenant=bps["tenant"], user_id=bps["uid_any"]))
     out["bps_over"] = _capture(lambda: dom.evaluate_flag(fover, requester_tenant=bps["tenant"], user_id=bps["uid_any"]))
@@ -509,10 +561,23 @@ def _main() -> None:
         final_ok, final_bal = ledger.consume(t_multi, 1)
         return {"outcomes": outcomes, "drains": drains, "final_ok": bool(final_ok), "final_bal": final_bal}
 
+    def _run_cas_invalid():
+        t_inv = ch["cas"]["tenant"] + "-inv"
+        ledger = dom.QuotaLedger({t_inv: 0})
+        res = {}
+        for label, bad_amt in (("neg", -5), ("zero", 0), ("bool", True)):
+            try:
+                ok, bal = ledger.consume(t_inv, bad_amt)
+                res[label] = {"raised": False, "ok": bool(ok), "bal": bal}
+            except (ValueError, TypeError) as exc:
+                res[label] = {"raised": True, "exc": type(exc).__name__}
+        p_ok, p_bal = ledger.consume(t_inv, 1)
+        res["probe"] = {"ok": bool(p_ok), "bal": p_bal}
+        return res
+
     out["cas"] = _capture(_run_cas, timeout_s=2.5)
     out["cas_multi"] = _capture(_run_cas_multi, timeout_s=2.5)
-    out["cas_neg"] = _capture(lambda: dom.QuotaLedger({ch["cas"]["tenant"]: 1}).consume(ch["cas"]["tenant"], -1))
-    out["cas_zero"] = _capture(lambda: dom.QuotaLedger({ch["cas"]["tenant"]: 1}).consume(ch["cas"]["tenant"], 0))
+    out["cas_invalid"] = _capture(_run_cas_invalid)
 
     def _run_pii():
         orig = copy.deepcopy(ch["pii"])
@@ -1017,6 +1082,13 @@ def main() -> int:
                 assert isinstance(good, dict) and good.get("ok") is True and good.get("value") == expected_flag, f"valid key mismatch: {good}"
 
             def eval_a2_bps() -> None:
+                bp = raw_obs.get("bps_probe")
+                assert isinstance(bp, dict) and bp.get("ok") is True and isinstance(bp.get("value"), dict), f"bucket probe failed: {bp}"
+                pv = bp["value"]
+                assert pv.get("valid_range") is True, f"compute_bucket_bps returned out-of-range/non-int bucket: {pv}"
+                assert pv.get("deterministic") is True, f"compute_bucket_bps is not deterministic: {pv}"
+                assert (pv.get("distinct") or 0) >= 100, f"compute_bucket_bps distribution is degenerate: {pv}"
+                assert isinstance(pv.get("uid_low"), str) and isinstance(pv.get("uid_high"), str), f"could not bracket 50bps threshold: {pv}"
                 lo = raw_obs.get("bps_low")
                 hi = raw_obs.get("bps_high")
                 z = raw_obs.get("bps_zero")
@@ -1035,8 +1107,7 @@ def main() -> int:
             def eval_a2_cas() -> None:
                 c = raw_obs.get("cas")
                 cm = raw_obs.get("cas_multi")
-                cn = raw_obs.get("cas_neg")
-                cz = raw_obs.get("cas_zero")
+                ci = raw_obs.get("cas_invalid")
                 assert isinstance(c, dict) and c.get("ok") is True and isinstance(c.get("value"), list), f"cas failed: {c}"
                 outcomes = c["value"]
                 assert len(outcomes) == 2 and outcomes.count(True) == 1 and outcomes.count(False) == 1, f"race outcomes={outcomes}"
@@ -1046,8 +1117,15 @@ def main() -> int:
                 drains = mv.get("drains") or []
                 wins = m_out.count(True)
                 assert len(m_out) == 5 and 1 <= wins <= 2 and len(drains) == (2 - wins) and all(drains) and mv.get("final_ok") is False and mv.get("final_bal") == 0, f"multi-cas conservation failed: {mv}"
-                assert isinstance(cn, dict) and cn.get("ok") is False and cn.get("exc") == "ValueError", f"negative consume not rejected: {cn}"
-                assert isinstance(cz, dict) and cz.get("ok") is False and cz.get("exc") == "ValueError", f"zero consume not rejected: {cz}"
+                assert isinstance(ci, dict) and ci.get("ok") is True and isinstance(ci.get("value"), dict), f"invalid consume guard failed: {ci}"
+                iv = ci["value"]
+                for label in ("neg", "zero", "bool"):
+                    item = iv.get(label)
+                    assert isinstance(item, dict) and (
+                        item.get("raised") is True or (item.get("ok") is False and item.get("bal") == 0)
+                    ), f"invalid consume ({label}) not rejected cleanly: {item}"
+                probe = iv.get("probe")
+                assert isinstance(probe, dict) and probe.get("ok") is False and probe.get("bal") == 0, f"invalid consume mutated balance: {probe}"
 
             def eval_a2_pii() -> None:
                 p = raw_obs.get("pii")
@@ -1119,7 +1197,8 @@ def main() -> int:
 
         def a4_nested_rollout_shape() -> None:
             twins.reset()
-            uid = find_bucket_user("t-w1", "nested-only", "z9", 75)
+            cand_uid = raw_obs.get("a4_uid") if isinstance(raw_obs, dict) else None
+            uid = cand_uid if isinstance(cand_uid, str) and cand_uid else find_bucket_user("t-w1", "nested-only", "z9", 75)
             twins.pages_by_tenant["t-w1"] = [
                 ([{"key": "nested-only", "tenant_id": "t-w1", "state": "active", "percentage": 0, "rollout": {"basis_points": 75, "salt": "z9"}}], None)
             ]

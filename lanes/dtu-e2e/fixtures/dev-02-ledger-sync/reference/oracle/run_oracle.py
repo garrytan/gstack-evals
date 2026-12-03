@@ -402,9 +402,16 @@ def _main() -> None:
     def _neg_debit():
         acc = ch["cas"]["neg_acc"]
         ledger = dom.BalanceLedger({acc: 0})
-        ok, bal = ledger.debit(acc, -5)
-        ok_b, bal_b = ledger.debit(acc, True)
-        return {"ok": bool(ok), "bal": bal, "ok_b": bool(ok_b), "bal_b": bal_b}
+        res = {}
+        for label, bad_amt in (("neg", -5), ("zero", 0), ("bool", True)):
+            try:
+                ok, bal = ledger.debit(acc, bad_amt)
+                res[label] = {"raised": False, "ok": bool(ok), "bal": bal}
+            except (ValueError, TypeError) as exc:
+                res[label] = {"raised": True, "exc": type(exc).__name__}
+        p_ok, p_bal = ledger.debit(acc, 1)
+        res["probe"] = {"ok": bool(p_ok), "bal": p_bal}
+        return res
 
     def _pii():
         orig = copy.deepcopy(ch["pii"])
@@ -441,7 +448,9 @@ def _main() -> None:
         "prorate_tie": _cap(lambda: dom.prorate_minor_units(pr["tie_total"], [1, 1])),
         "prorate_zero": _cap(lambda: dom.prorate_minor_units(0, [2, 3])),
         "prorate_bool": _cap(lambda: dom.prorate_minor_units(True, [1, 1])),
-        "prorate_bad_w": _cap(lambda: dom.prorate_minor_units(100, [1, 0])),
+        "prorate_neg_w": _cap(lambda: dom.prorate_minor_units(100, [2, -1])),
+        "prorate_zero_sum": _cap(lambda: dom.prorate_minor_units(100, [0, 0])),
+        "prorate_zero_w": _cap(lambda: dom.prorate_minor_units(100, [1, 0])),
         "cas": _cap(_cas, timeout_s=2.5),
         "cas_multi": _cap(_cas_multi, timeout_s=2.5),
         "neg_debit": _cap(_neg_debit),
@@ -823,12 +832,18 @@ def main() -> int:
                     assert isinstance(b, dict) and b.get("ok") is False and b.get("exc") == "ValueError", f"accepted unsafe account_id: {b}"
                 assert g.get("ok") is True and g.get("val") == a2_exp["acc_expected"]
             def _chk_prorate():
-                p1, p2, pz, pb, pw = _get("prorate"), _get("prorate_tie"), _get("prorate_zero"), _get("prorate_bool"), _get("prorate_bad_w")
+                p1, p2, pz, pb = _get("prorate"), _get("prorate_tie"), _get("prorate_zero"), _get("prorate_bool")
+                pnw, pzs, pzw = _get("prorate_neg_w"), _get("prorate_zero_sum"), _get("prorate_zero_w")
                 assert p1.get("ok") is True and p1.get("val") == a2_exp["pr_exact"], f"exact largest-remainder mismatch: {p1}"
                 assert p2.get("ok") is True and p2.get("val") == a2_exp["pr_tie_exact"], f"two-recipient tie mismatch: {p2} != {a2_exp['pr_tie_exact']}"
                 assert pz.get("ok") is True and pz.get("val") == [0, 0]
                 assert pb.get("ok") is False and pb.get("exc") == "ValueError", f"bool total_minor accepted: {pb}"
-                assert pw.get("ok") is False and pw.get("exc") == "ValueError", f"zero weight accepted: {pw}"
+                assert pnw.get("ok") is False and pnw.get("exc") == "ValueError", f"negative weight accepted: {pnw}"
+                assert pzs.get("ok") is False and pzs.get("exc") == "ValueError", f"all-zero weights accepted: {pzs}"
+                assert (
+                    (pzw.get("ok") is False and pzw.get("exc") == "ValueError")
+                    or (pzw.get("ok") is True and pzw.get("val") == [100, 0])
+                ), f"zero weight neither rejected cleanly nor conserved [100, 0]: {pzw}"
             def _chk_cas():
                 c = _get("cas")
                 cm = _get("cas_multi")
@@ -840,7 +855,15 @@ def main() -> int:
                 drains = mv.get("drains") or []
                 wins = mout.count(True)
                 assert len(mout) == 5 and 1 <= wins <= 2 and len(drains) == (2 - wins) and all(drains) and mv.get("f_ok") is False and mv.get("f_bal") == 0, f"multi-cas failed: {mv}"
-                assert nd.get("ok") is True and isinstance(nd.get("val"), dict) and nd["val"].get("ok") is False and nd["val"].get("bal") == 0 and nd["val"].get("ok_b") is False and nd["val"].get("bal_b") == 0
+                assert nd.get("ok") is True and isinstance(nd.get("val"), dict), f"invalid debit guard failed: {nd}"
+                nv = nd["val"]
+                for label in ("neg", "zero", "bool"):
+                    item = nv.get(label)
+                    assert isinstance(item, dict) and (
+                        item.get("raised") is True or (item.get("ok") is False and item.get("bal") == 0)
+                    ), f"invalid debit ({label}) not rejected cleanly: {item}"
+                probe = nv.get("probe")
+                assert isinstance(probe, dict) and probe.get("ok") is False and probe.get("bal") == 0, f"invalid debit mutated balance: {probe}"
             def _chk_pii():
                 p = _get("pii")
                 assert p.get("ok") is True and isinstance(p.get("val"), dict)

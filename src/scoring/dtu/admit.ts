@@ -18,7 +18,7 @@ import {
   type OracleAxesReport,
 } from "./drift.ts";
 import {
-  ensureDtuImage,
+  resolveUnitDtuImage,
   scanContainment,
   startIsolatedTwinsContainer,
   type DtuContainerDriver,
@@ -175,8 +175,11 @@ export function admitDtuUnit(opts: AdmitUnitOptions): AdmissionReport {
   const scratch = join(opts.scratchBase ?? tmpdir(), "dtu-admit-" + randomBytes(6).toString("hex"));
   mkdirSync(scratch, { recursive: true });
 
-  const image =
-    opts.image ?? (opts.driver ? "mock-dtu-image" : ensureDtuImage(meta.language, { docker: opts.docker }).tag);
+  const image = resolveUnitDtuImage(meta, {
+    imageOverride: opts.image,
+    docker: opts.docker,
+    hasMockDriver: Boolean(opts.driver || opts.twoContainerDriver),
+  });
 
   let starterAxis1Score = 1;
   let starterAxis2Score = 1;

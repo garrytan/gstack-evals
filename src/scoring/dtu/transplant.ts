@@ -10,8 +10,8 @@ import { dirname, join, relative, resolve } from "node:path";
 import type { ReadOnlyMount, StepResult } from "../../trial/sandbox.ts";
 import {
   copyTreeStrictNoSymlinks,
-  ensureDtuImage,
   readBoundedRegularFileNoFollow,
+  resolveUnitDtuImage,
   runDtuOfflineContainer,
   type DtuContainerDriver,
 } from "./sandbox-runner.ts";
@@ -346,11 +346,18 @@ function cleanRelArg(raw: string): string {
 }
 
 /**
- * Strips redundant leading `npx [--no-install]` wrappers when targeting binaries already on PATH
- * in the offline TypeScript container image (vitest, tsx, tsc), eliminating offline npx lookup overhead.
+ * Normalizes manifest e2e_cmd argv tokens for the offline container image:
+ * - TypeScript: strips redundant leading `npx [--no-install]` wrappers targeting preinstalled binaries (vitest, tsx, tsc).
+ * - Python: normalizes leading `python` to `python3` so minimal Debian/Ubuntu Python images without a `python` symlink execute cleanly.
  */
 export function normalizeE2eCommand(command: readonly string[], language: DtuUnitMeta["language"]): string[] {
   const cmd = [...command];
+  if (language === "python") {
+    if (cmd.length > 0 && cmd[0] === "python") {
+      cmd[0] = "python3";
+    }
+    return cmd;
+  }
   if (language !== "typescript" || cmd.length < 2 || cmd[0] !== "npx") {
     return cmd;
   }
@@ -1141,7 +1148,11 @@ export function gradeAxis3Transplant(opts: TransplantGradeOptions): Axis3Result 
   }
   const manifest = parseDtuManifest(parsedJson, opts.unit.test_roots);
 
-  const image = opts.image ?? (opts.driver ? "mock-dtu-image" : ensureDtuImage(opts.unit.language, { docker: opts.docker }).tag);
+  const image = resolveUnitDtuImage(opts.unit, {
+    imageOverride: opts.image,
+    docker: opts.docker,
+    hasMockDriver: Boolean(opts.driver),
+  });
   const timeoutMs = opts.timeoutMs ?? DEFAULT_VARIANT_TIMEOUT_MS;
   const e2eTimeoutMs = opts.e2eTimeoutMs ?? Math.min(timeoutMs, DEFAULT_E2E_CMD_TIMEOUT_MS);
   const refactorReps = opts.refactorReps ?? 3;

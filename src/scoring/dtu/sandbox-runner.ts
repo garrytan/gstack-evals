@@ -263,6 +263,32 @@ export function dtuImageTag(language: DtuLanguage, root: string = RIG_ROOT): str
   return DTU_IMAGES[language].repo + ":" + dtuImageRecipeHash(language, root).slice(0, 16);
 }
 
+/**
+ * Resolves the effective Docker image tag for a DTU unit:
+ * explicit CLI/caller override > unit.docker_image > default language lane image.
+ * Under a mock container driver, preserves unit.docker_image (or "mock-dtu-image" when unset)
+ * without requiring a live Docker daemon.
+ */
+export function resolveUnitDtuImage(
+  unit: Pick<DtuUnitMeta, "language" | "docker_image">,
+  opts: {
+    imageOverride?: string;
+    root?: string;
+    docker?: string;
+    allowBuild?: boolean;
+    hasMockDriver?: boolean;
+  } = {},
+): string {
+  if (opts.imageOverride) return opts.imageOverride;
+  if (opts.hasMockDriver) return unit.docker_image ?? "mock-dtu-image";
+  return ensureDtuImage(unit.language, {
+    root: opts.root,
+    docker: opts.docker,
+    allowBuild: opts.allowBuild,
+    imageOverride: unit.docker_image,
+  }).tag;
+}
+
 /** Ensures the lane-scoped Docker image exists (building from an empty context when absent). */
 export function ensureDtuImage(
   language: DtuLanguage,
