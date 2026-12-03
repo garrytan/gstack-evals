@@ -6,7 +6,7 @@ summary: "Paired 3-arm confirmation of core10-h124 vs core10-main vs none on 120
 author: core10-h124
 model: google/gemini-4-neon
 date: 2026-12-02
-status: open
+status: done
 links:
   - 2026-11-15-geva-538-skill-pack-h2h-prereg
   - 2026-11-19-geva-540-skill-pack-h2h-results
