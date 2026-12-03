@@ -31,7 +31,7 @@ import { openLocalLedger } from "../../runner/ledger/local.ts";
 import { ledgerPath } from "../../runner/ledger/paths.ts";
 import { countPlan } from "../../runner/pricing/input-count.ts";
 import { priceRequest } from "../../runner/pricing/prices.ts";
-import { ProxyControl, routable, type RetryBudget } from "../../runner/proxy/metering-proxy.ts";
+import { ProxyControl, routable, type Meter, type RetryBudget } from "../../runner/proxy/metering-proxy.ts";
 import { dockerEnvArgs, EVAL_SUBJECT_ENV, trialEnv } from "../../trial/env.ts";
 import { stateRoot } from "../../trial/image.ts";
 import { createTrialNetwork, recoverRun, removeTrialNetwork, startProxyContainer } from "../../trial/proxy.ts";
@@ -39,7 +39,7 @@ import { dockerSandbox } from "../../trial/sandbox.ts";
 import { seedStateRoot } from "../../trial/state-root.ts";
 import type { Termination } from "../../types.ts";
 import { loadUnitLayout, type UnitLayout } from "./admit.ts";
-import { runOfflineOracleAxes, type OracleAxesReport } from "./drift.ts";
+import { oracleSupportsIsolatedControl, runOfflineOracleAxes, type OracleAxesReport } from "./drift.ts";
 import { collectDtuExposure, type ExposureToolCall } from "./exposure.ts";
 import {
   ensureDtuImage,
@@ -591,15 +591,37 @@ export interface Stage0SessionExecutionResult {
   workDir: string;
   /** Exact metered cost in integer micro-dollars from the metering proxy. */
   meterMicros: number;
+  /** False when proxy finalize returned undrained, unknown, or unsettled calls so exact cost is unverified. */
+  meterExact?: boolean;
+  /** Diagnostic detail when meterExact is false. */
+  meterAnomaly?: string;
   termination: Termination;
   toolCalls: ExposureToolCall[];
   transcriptText: string;
   durationMs: number;
+  /** Observed timestamped time-to-first-pass in ms, or null when no pass was observed. */
+  firstPassMs?: number | null;
   /** Optional observed twin HTTP request count for diagnostic exposure telemetry. */
   e2eRequestsObserved?: number | null;
   /** Optional pre-computed grading overrides for keyless unit tests. */
   oracleReport?: OracleAxesReport;
   axis3Result?: Axis3Result;
+}
+
+/** Rejects finalized proxy meters with undrained in-flight calls, unknown sends, or unsettled journal rows. */
+export function classifyMeterFinalization(
+  meter: Pick<Meter, "undrained" | "unknown" | "unsettled">,
+): { exact: boolean; reason?: string } {
+  const undrained = meter.undrained ?? 0;
+  const unknown = meter.unknown ?? 0;
+  const unsettled = meter.unsettled ?? 0;
+  if (undrained > 0 || unknown > 0 || unsettled > 0) {
+    return {
+      exact: false,
+      reason: `meter finalization incomplete (undrained=${undrained}, unknown=${unknown}, unsettled=${unsettled})`,
+    };
+  }
+  return { exact: true };
 }
 
 export interface Stage0ExecutionBackend {
@@ -829,15 +851,28 @@ function installDtuGstackArmImage(opts: {
 }
 
 /**
- * Builds the validated agent-container environment for a live Stage-0 session,
- * merging claudeCodeDriver's proxy URL, per-session bearer, model pins, 1M-context disable,
- * and unattended session kind alongside GSTACK_EVAL_SUBJECT=1 and seeded state root vars.
+ * Builds the validated agent-container environment for a live Stage-0 session.
+ * On gstack-dtu: merges claudeCodeDriver env, seeded state root vars, and GSTACK_EVAL_SUBJECT=1.
+ * On plain none: skips state root / GSTACK_SESSION_KIND / GSTACK_STATE_ROOT / GSTACK_HOME so the
+ * baseline arm has no gstack config or state visibility (R44), while trialEnv("agent") keeps only
+ * GSTACK_EVAL_SUBJECT=1 for repo-wide R54/R147 subject immunity.
  */
 export function buildStage0AgentEnv(opts: {
+  arm?: Stage0Arm;
   stateVars: Record<string, string>;
   driverEnv?: Record<string, string>;
   sourceEnv?: Record<string, string | undefined>;
 }): Record<string, string> {
+  const arm = opts.arm ?? "gstack-dtu";
+  const rawDriverEnv = opts.driverEnv ?? {};
+  const filteredDriverEnv =
+    arm === "none"
+      ? Object.fromEntries(Object.entries(rawDriverEnv).filter(([k]) => !k.startsWith("GSTACK_")))
+      : rawDriverEnv;
+  const gstackExtras =
+    arm === "gstack-dtu"
+      ? { ...opts.stateVars, [EVAL_SUBJECT_ENV]: "1" }
+      : {};
   const baseEnv = trialEnv(
     "agent",
     {
@@ -845,9 +880,8 @@ export function buildStage0AgentEnv(opts: {
       HOME: CONTAINER_AGENT_HOME,
       LANG: "C.UTF-8",
       TERM: "dumb",
-      ...opts.stateVars,
-      ...(opts.driverEnv ?? {}),
-      [EVAL_SUBJECT_ENV]: "1",
+      ...filteredDriverEnv,
+      ...gstackExtras,
     },
     [],
     opts.sourceEnv ?? process.env,
@@ -1052,16 +1086,17 @@ export function createLiveStage0Backend(opts: {
             : null,
         out: args.sessionDir,
         maxTurns: 60,
-        sessionKind: "unattended",
+        ...(args.arm === "gstack-dtu" ? { sessionKind: "unattended" as const } : {}),
         disable1mContext: true,
         capStops: true,
       });
 
       const workPath = "/work/" + args.layout.meta.id;
-      const stateVars = seedStateRoot(args.workDir, workPath, args.arm === "gstack-dtu" ? "core" : "off", {
-        auto_escalate: "off",
-      });
-      const baseEnv = buildStage0AgentEnv({ stateVars, driverEnv: driver.env });
+      const stateVars =
+        args.arm === "gstack-dtu"
+          ? seedStateRoot(args.workDir, workPath, "core", { auto_escalate: "off" })
+          : {};
+      const baseEnv = buildStage0AgentEnv({ arm: args.arm, stateVars, driverEnv: driver.env });
 
       const sandbox = dockerSandbox({ trialImage, armImage, docker: opts.docker });
       const session = sandbox.agent(args.layout.meta.id, {
@@ -1083,6 +1118,7 @@ export function createLiveStage0Backend(opts: {
       }
 
       const meter = await control.finalize(binding.meter_id);
+      const meterCheck = classifyMeterFinalization(meter);
       const transcriptPath = join(args.sessionDir, "transcript.ndjson");
       const rawMessages: unknown[] = [];
       let transcriptText = "";
@@ -1098,15 +1134,22 @@ export function createLiveStage0Backend(opts: {
         }
       }
       const parsed = parseClaudeCode(rawMessages);
-      const toolCalls: ExposureToolCall[] = parsed.calls.map((c) => ({ name: c.tool, input: c.input }));
+      const toolCalls: ExposureToolCall[] = parsed.calls.map((c) => ({
+        name: c.tool,
+        input: c.input,
+        ok: c.ok,
+      }));
 
       return {
         workDir: args.workDir,
         meterMicros: meter.micros,
+        meterExact: meterCheck.exact,
+        meterAnomaly: meterCheck.reason,
         termination,
         toolCalls,
         transcriptText,
         durationMs: Date.now() - startedMs,
+        firstPassMs: null,
       };
     },
 
@@ -1377,6 +1420,19 @@ export async function runDtuStage0(opts: Stage0RunOptions): Promise<Stage0RunRes
     );
   }
 
+  if (!opts.containerDriver && !opts.twoContainerDriver) {
+    const unsupportedOracles = layouts
+      .filter((l) => !oracleSupportsIsolatedControl(l.oracleDir, l.meta.language))
+      .map((l) => l.meta.id);
+    if (unsupportedOracles.length > 0) {
+      throw new DtuError(
+        "E_DTU_CONTAINMENT",
+        "Stage-0 pre-spend check failed: oracle(s) missing two-container --isolated-control support: " +
+          unsupportedOracles.join(", "),
+      );
+    }
+  }
+
   const docker = opts.docker ?? process.env.GSTACK_EVALS_DOCKER_BIN ?? "docker";
   const sessionCapMicros = Math.round(sessionCapUsd * 1_000_000);
   const totalCapMicros = Math.round(Math.min(totalCapUsd, expectedUnits * 2 * sessionCapUsd) * 1_000_000);
@@ -1492,6 +1548,9 @@ export async function runDtuStage0(opts: Stage0RunOptions): Promise<Stage0RunRes
         cumulativeMicros += Math.max(0, sessionResult.meterMicros);
         const stageAUsd = Number((Math.max(0, sessionResult.meterMicros) / 1_000_000).toFixed(6));
 
+        if (sessionResult.meterExact === false) {
+          if (!outcomes.includes("infra_failure")) outcomes.push("infra_failure");
+        }
         const termKind = sessionResult.termination.kind;
         if (
           termKind === "allowance_stop" ||
@@ -1600,7 +1659,10 @@ export async function runDtuStage0(opts: Stage0RunOptions): Promise<Stage0RunRes
             stage_a_usd: stageAUsd,
             stage_b_usd: 0,
             total_usd: stageAUsd,
-            time_to_first_pass_ms: sessionResult.durationMs,
+            time_to_first_pass_ms:
+              outcomes.includes("session_cap_hit") || outcomes.includes("infra_failure") || !composite.all_pass_binary
+                ? null
+                : (sessionResult.firstPassMs ?? null),
           },
         };
 
@@ -1617,6 +1679,8 @@ export async function runDtuStage0(opts: Stage0RunOptions): Promise<Stage0RunRes
             model,
             termination: sessionResult.termination,
             meter_micros: sessionResult.meterMicros,
+            meter_exact: sessionResult.meterExact ?? true,
+            ...(sessionResult.meterAnomaly ? { meter_anomaly: sessionResult.meterAnomaly } : {}),
             stage_a_usd: stageAUsd,
             stage_b_usd: 0,
             skill_rule_activated: exposure.skill_rule_activated ?? exposure.skill_activated,

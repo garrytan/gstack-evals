@@ -241,6 +241,35 @@ describe("Dual diagnostic exposure telemetry (diagnostic only)", () => {
     expect(fifoExp.e2e_requests_observed).toBe(3);
     expect(fifoExp.behavioral_twin_used).toBe(true);
     expect(fifoExp.twin_files).toEqual([]);
+
+    // Plain none arm MUST NOT trust a subject-written e2e-receipt.json for behavioral_twin_used
+    const noneFifoExp = collectDtuExposure({
+      arm: "none",
+      workDir: fifoWork,
+      starterDir,
+    });
+    expect(noneFifoExp.e2e_requests_observed).toBeNull();
+    expect(noneFifoExp.behavioral_twin_used).toBe(false);
+    expect(noneFifoExp.gstack_receipt).toBeUndefined();
+
+    // Failed or unanswered Skill tool calls (ok: false / null) MUST NOT set skill_activated
+    const failedSkill = collectDtuExposure({
+      arm: "gstack-dtu",
+      workDir: untouchedWork,
+      starterDir,
+      toolCalls: [
+        { name: "Skill", input: { skill: "digital-twin" }, ok: false },
+        { name: "Read", input: { file_path: ".claude/skills/digital-twin/SKILL.md" }, ok: null },
+      ],
+    });
+    expect(failedSkill.skill_activated).toBe(false);
+    const okSkill = collectDtuExposure({
+      arm: "gstack-dtu",
+      workDir: untouchedWork,
+      starterDir,
+      toolCalls: [{ name: "Skill", input: { skill: "digital-twin" }, ok: true }],
+    });
+    expect(okSkill.skill_activated).toBe(true);
   });
 });
 
@@ -764,6 +793,31 @@ describe("Two-way admission gate and dtu score CLI", () => {
     expect(JSON.parse(outBad.join("")).verdict).toBe("INCOMPLETE");
 
     const scoresSha = computeScoresFileDigest(scoresPath);
+    const runId = "dtu-stage0-cli-test";
+    const validHc = join(dir, "hc_valid.json");
+    writeFileSync(
+      validHc,
+      JSON.stringify([
+        { unit_id: "u1", arm: "none", checker: "auditor", verdict: "ok", run_id: runId, scores_sha256: scoresSha },
+        { unit_id: "u2", arm: "none", checker: "auditor", verdict: "ok", run_id: runId, scores_sha256: scoresSha },
+        { unit_id: "u3", arm: "none", checker: "auditor", verdict: "ok", run_id: runId, scores_sha256: scoresSha },
+        { unit_id: "u1", arm: "gstack-dtu", checker: "auditor", verdict: "ok", run_id: runId, scores_sha256: scoresSha },
+        { unit_id: "u2", arm: "gstack-dtu", checker: "auditor", verdict: "ok", run_id: runId, scores_sha256: scoresSha },
+      ]),
+    );
+
+    // Without a sibling run-manifest.json carrying matching scores_sha256 and run_id, --evaluate stays INCOMPLETE
+    const outNoManifest: string[] = [];
+    const codeNoManifest = await dtuCli(["stage0", "--evaluate", scoresPath, "--hand-checks", validHc, "--json"], { out: (s) => outNoManifest.push(s), err: () => {} });
+    expect(codeNoManifest).toBe(2);
+    expect(JSON.parse(outNoManifest.join("")).verdict).toBe("INCOMPLETE");
+
+    // Write valid sibling run-manifest.json
+    writeFileSync(
+      join(dir, "run-manifest.json"),
+      JSON.stringify({ schema: "dtu-run-manifest/1", stage: "stage0", run_id: runId, scores_sha256: scoresSha }),
+    );
+
     // Unbound / stale hand-checks without matching scores_sha256 cannot certify a new run
     const staleHc = join(dir, "hc_stale.json");
     writeFileSync(
@@ -781,17 +835,6 @@ describe("Two-way admission gate and dtu score CLI", () => {
     expect(codeStale).toBe(2);
     expect(JSON.parse(outStale.join("")).hand_checks_logged).toBe(0);
 
-    const validHc = join(dir, "hc_valid.json");
-    writeFileSync(
-      validHc,
-      JSON.stringify([
-        { unit_id: "u1", arm: "none", checker: "auditor", verdict: "ok", scores_sha256: scoresSha },
-        { unit_id: "u2", arm: "none", checker: "auditor", verdict: "ok", scores_sha256: scoresSha },
-        { unit_id: "u3", arm: "none", checker: "auditor", verdict: "ok", scores_sha256: scoresSha },
-        { unit_id: "u1", arm: "gstack-dtu", checker: "auditor", verdict: "ok", scores_sha256: scoresSha },
-        { unit_id: "u2", arm: "gstack-dtu", checker: "auditor", verdict: "ok", scores_sha256: scoresSha },
-      ]),
-    );
     const outGood: string[] = [];
     const codeGood = await dtuCli(["stage0", "--evaluate", scoresPath, "--hand-checks", validHc, "--json"], { out: (s) => outGood.push(s), err: () => {} });
     expect(codeGood).toBe(0);

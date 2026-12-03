@@ -682,30 +682,55 @@ async function handleStage0(flags: Map<string, string>, bools: Set<string>, json
     const scoresFile = resolve(flags.get("--evaluate")!);
     const rows = readScoreJsonl(scoresFile);
     const validPairs = new Set(rows.map((r) => r.unit_id + ":" + r.arm));
-    const expectedScoresSha256 = computeScoresFileDigest(scoresFile);
-    let expectedRunId: string | undefined;
+    const actualScoresSha256 = computeScoresFileDigest(scoresFile);
     const siblingManifest = join(dirname(scoresFile), "run-manifest.json");
-    if (existsSync(siblingManifest)) {
+    let manifestError: string | null = null;
+    let expectedRunId: string | undefined;
+    if (!existsSync(siblingManifest)) {
+      manifestError = "missing sibling run-manifest.json beside " + scoresFile;
+    } else {
       try {
         const m = JSON.parse(readFileSync(siblingManifest, "utf8")) as Record<string, unknown>;
-        if (typeof m.run_id === "string" && m.run_id.trim()) expectedRunId = m.run_id.trim();
-      } catch {
-        // ignore unreadable sibling manifest
+        const stage = typeof m.stage === "string" ? m.stage : "";
+        const manifestRunId = typeof m.run_id === "string" ? m.run_id.trim() : "";
+        const manifestDigest = typeof m.scores_sha256 === "string" ? m.scores_sha256.trim() : "";
+        if (stage !== "stage0") {
+          manifestError = "sibling run-manifest.json must have stage='stage0'";
+        } else if (!manifestRunId) {
+          manifestError = "sibling run-manifest.json is missing run_id";
+        } else if (!manifestDigest) {
+          manifestError = "sibling run-manifest.json is missing completed scores_sha256 digest";
+        } else if (manifestDigest !== actualScoresSha256) {
+          manifestError = "scores.jsonl digest does not match sibling run-manifest.json scores_sha256";
+        } else {
+          expectedRunId = manifestRunId;
+        }
+      } catch (err) {
+        manifestError =
+          "malformed sibling run-manifest.json: " + (err instanceof Error ? err.message : String(err));
       }
     }
-    const handChecks = flags.has("--hand-checks")
-      ? countValidHandChecks(resolve(flags.get("--hand-checks")!), validPairs, {
-          expectedScoresSha256,
-          expectedRunId,
-        })
-      : 0;
-    const verdict = evaluateStage0Gate(rows, {
+    const handChecks =
+      !manifestError && flags.has("--hand-checks")
+        ? countValidHandChecks(resolve(flags.get("--hand-checks")!), validPairs, {
+            expectedScoresSha256: actualScoresSha256,
+            expectedRunId,
+          })
+        : 0;
+    const baseVerdict = evaluateStage0Gate(rows, {
       handChecksLogged: handChecks,
       maxSessionUsd: sessionCap,
       maxTotalUsd: totalCap,
       expectedUnits: STAGE0_EXPECTED_UNITS,
       expectedModel: STAGE0_DEFAULT_MODEL,
     });
+    const verdict: Stage0GateVerdict = manifestError
+      ? {
+          ...baseVerdict,
+          verdict: "INCOMPLETE",
+          reasons: [manifestError, ...baseVerdict.reasons.filter((r) => !r.includes("all Stage-0"))],
+        }
+      : baseVerdict;
     if (jsonOut) io.out(JSON.stringify(verdict, null, 2));
     else io.out(`dtu stage0 gate: ${verdict.verdict}: ${verdict.reasons.join("; ")}`);
     return verdict.verdict === "PASS" ? 0 : verdict.verdict === "FAIL" ? 1 : 2;

@@ -11,6 +11,7 @@ import { seedStateRoot } from "../../src/trial/state-root.ts";
 import {
   buildStage0AgentEnv,
   buildStage0Prompt,
+  classifyMeterFinalization,
   collectDtuExposure,
   computeScoresFileDigest,
   createLiveStage0Backend,
@@ -486,7 +487,7 @@ describe("dtu stage0 runner branches (keyless injected backend)", () => {
       capStops: true,
     });
     const stateVars = seedStateRoot(dir, "/work/dev-01", "core", { auto_escalate: "off" });
-    const env = buildStage0AgentEnv({ stateVars, driverEnv: driver.env, sourceEnv: {} });
+    const env = buildStage0AgentEnv({ arm: "gstack-dtu", stateVars, driverEnv: driver.env, sourceEnv: {} });
     expect(env.ANTHROPIC_BASE_URL).toContain("http://10.0.0.2:8080");
     expect(env.ANTHROPIC_AUTH_TOKEN).toBe(token);
     expect(env.ANTHROPIC_MODEL).toBe(STAGE0_DEFAULT_MODEL);
@@ -495,6 +496,22 @@ describe("dtu stage0 runner branches (keyless injected backend)", () => {
     expect(env.GSTACK_EVAL_SUBJECT).toBe("1");
     expect(env.GSTACK_STATE_ROOT).toContain("/work/dev-01");
     expect(env.ANTHROPIC_API_KEY).toBeUndefined();
+
+    // Plain none arm omits GSTACK_STATE_ROOT, GSTACK_HOME, and GSTACK_SESSION_KIND (R44),
+    // retaining only trialEnv("agent")'s repo-wide GSTACK_EVAL_SUBJECT=1 immunity flag (#512)
+    const noneEnv = buildStage0AgentEnv({
+      arm: "none",
+      stateVars,
+      driverEnv: driver.env,
+      sourceEnv: {},
+    });
+    expect(noneEnv.ANTHROPIC_BASE_URL).toContain("http://10.0.0.2:8080");
+    expect(noneEnv.ANTHROPIC_AUTH_TOKEN).toBe(token);
+    expect(noneEnv.ANTHROPIC_MODEL).toBe(STAGE0_DEFAULT_MODEL);
+    expect(noneEnv.GSTACK_STATE_ROOT).toBeUndefined();
+    expect(noneEnv.GSTACK_HOME).toBeUndefined();
+    expect(noneEnv.GSTACK_SESSION_KIND).toBeUndefined();
+    expect(Object.keys(noneEnv).filter((k) => k.startsWith("GSTACK_"))).toEqual(["GSTACK_EVAL_SUBJECT"]);
   });
 
   test("Stage-0 workspaces mount public contracts/ for both arms without exposing reference/", async () => {
@@ -847,6 +864,116 @@ describe("dtu stage0 runner branches (keyless injected backend)", () => {
     const badCostVerdict = evaluateStage0Gate(badCostRows, { handChecksLogged: 5 });
     expect(badCostVerdict.verdict).toBe("INCOMPLETE");
     expect(badCostVerdict.reasons.join(" ")).toContain("reconcile");
+  });
+
+  test("undrained/unknown finalize meters force INCOMPLETE, non-passing/skipped sessions record null time_to_first_pass_ms, missing oracle --isolated-control aborts pre-spend, and tampered run-manifest digest blocks --evaluate", async () => {
+    // 1. Meter finalization classifier rejects undrained, unknown, and unsettled calls
+    expect(classifyMeterFinalization({ undrained: 0, unknown: 0, unsettled: 0 }).exact).toBe(true);
+    expect(classifyMeterFinalization({ undrained: 1, unknown: 0, unsettled: 0 }).exact).toBe(false);
+    expect(classifyMeterFinalization({ undrained: 0, unknown: 2, unsettled: 0 }).exact).toBe(false);
+    expect(classifyMeterFinalization({ undrained: 0, unknown: 0, unsettled: 1 }).exact).toBe(false);
+
+    // 2. Session with meterExact: false marks infra_failure -> INCOMPLETE, and failed/skipped sessions record null time_to_first_pass_ms
+    const unitsDir = makeFourUnitDir();
+    const baseBackend = makeStubBackend({
+      activatedUnits: new Set(["dev-01-synthetic", "dev-02-synthetic", "dev-03-synthetic"]),
+    });
+    let firstCall = true;
+    const undrainedOut = mkTmp();
+    const undrainedRes = await runDtuStage0({
+      unitsDir,
+      outDir: undrainedOut,
+      handChecksLogged: 5,
+      backend: {
+        setup: () => baseBackend.setup(),
+        teardown: () => baseBackend.teardown(),
+        async runSession(args) {
+          const r = await baseBackend.runSession(args);
+          if (firstCall) {
+            firstCall = false;
+            return { ...r, meterExact: false, meterAnomaly: "undrained=1" };
+          }
+          return r;
+        },
+      },
+    });
+    expect(undrainedRes.verdict?.verdict).toBe("INCOMPLETE");
+    expect(undrainedRes.records[0]?.outcomes).toContain("infra_failure");
+    for (const rec of undrainedRes.records) {
+      expect(rec.cost.time_to_first_pass_ms).toBeNull();
+    }
+
+    // Budget-skipped sessions also record time_to_first_pass_ms: null (never 0 ms)
+    const skippedRes = await runDtuStage0({
+      unitsDir,
+      outDir: mkTmp(),
+      totalCapUsd: 2.0,
+      sessionCapUsd: 1.5,
+      handChecksLogged: 5,
+      backend: makeStubBackend({
+        activatedUnits: new Set(["dev-01-synthetic", "dev-02-synthetic"]),
+        perSessionMicros: 1_000_000,
+      }),
+    });
+    const skippedRow = skippedRes.records.find((r) => r.cost.total_usd === 0);
+    expect(skippedRow).toBeDefined();
+    expect(skippedRow?.cost.time_to_first_pass_ms).toBeNull();
+
+    // 3. Unit missing --isolated-control in run_oracle.py aborts BEFORE backend.setup()
+    const badOracleUnits = makeFourUnitDir();
+    writeFileSync(
+      join(badOracleUnits, "dev-02-synthetic", "reference", "oracle", "run_oracle.py"),
+      "print('legacy single-container oracle')\n",
+    );
+    let setupCalled = false;
+    await expect(
+      runDtuStage0({
+        unitsDir: badOracleUnits,
+        outDir: mkTmp(),
+        backend: {
+          async setup() {
+            setupCalled = true;
+            return {};
+          },
+          async runSession() {
+            throw new Error("should not run");
+          },
+          async teardown() {},
+        },
+      }),
+    ).rejects.toThrow(/--isolated-control/);
+    expect(setupCalled).toBe(false);
+
+    // 4. Tampered sibling run-manifest.json (mismatched scores_sha256) keeps --evaluate INCOMPLETE even with matching hand-checks
+    const tamperDir = mkTmp();
+    const okRun = await runDtuStage0({
+      unitsDir,
+      outDir: tamperDir,
+      backend: makeStubBackend({
+        activatedUnits: new Set(["dev-01-synthetic", "dev-02-synthetic", "dev-03-synthetic"]),
+      }),
+    });
+    const man = JSON.parse(readFileSync(okRun.run_manifest_path, "utf8")) as Record<string, unknown>;
+    const hcPath = join(mkTmp(), "hc-tamper.json");
+    writeFileSync(
+      hcPath,
+      JSON.stringify([
+        { unit_id: "dev-01-synthetic", arm: "none", checker: "a", verdict: "ok", run_id: man.run_id, scores_sha256: man.scores_sha256 },
+        { unit_id: "dev-01-synthetic", arm: "gstack-dtu", checker: "a", verdict: "ok", run_id: man.run_id, scores_sha256: man.scores_sha256 },
+        { unit_id: "dev-02-synthetic", arm: "none", checker: "a", verdict: "ok", run_id: man.run_id, scores_sha256: man.scores_sha256 },
+        { unit_id: "dev-02-synthetic", arm: "gstack-dtu", checker: "a", verdict: "ok", run_id: man.run_id, scores_sha256: man.scores_sha256 },
+        { unit_id: "dev-03-synthetic", arm: "none", checker: "a", verdict: "ok", run_id: man.run_id, scores_sha256: man.scores_sha256 },
+      ]),
+    );
+    writeFileSync(okRun.run_manifest_path, JSON.stringify({ ...man, scores_sha256: "f".repeat(64) }, null, 2) + "\n");
+    const tamperOut: string[] = [];
+    const tamperCode = await dtuCli(["stage0", "--evaluate", okRun.scores_path!, "--hand-checks", hcPath, "--json"], {
+      out: (s) => tamperOut.push(s),
+      err: () => {},
+    });
+    expect(tamperCode).toBe(2);
+    expect(JSON.parse(tamperOut.join("")).verdict).toBe("INCOMPLETE");
+    expect(JSON.parse(tamperOut.join("")).reasons.join(" ")).toContain("scores_sha256");
   });
 
   test("frozen Stage-0 model/provider/expected-units and missing stage_b schema validation fail closed", async () => {

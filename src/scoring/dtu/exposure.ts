@@ -14,6 +14,8 @@ const MAX_EXPOSURE_FILE_BYTES = 1024 * 1024;
 export interface ExposureToolCall {
   name: string;
   input?: Record<string, unknown>;
+  /** Tool execution outcome from transcript parser: false or null means the tool call failed or never completed. */
+  ok?: boolean | null;
 }
 
 export interface CollectExposureOptions {
@@ -48,6 +50,7 @@ function detectSkillSignals(
   const ruleMarkers = new Set<string>();
 
   for (const call of toolCalls) {
+    if (call.ok === false || call.ok === null) continue;
     const name = call.name.toLowerCase();
     const input = call.input ?? {};
     const skillArg = typeof input.skill === "string" ? input.skill : typeof input.name === "string" ? input.name : "";
@@ -241,11 +244,11 @@ export function collectDtuExposure(opts: CollectExposureOptions): DtuExposureRec
   const transcriptText = opts.transcriptText ?? "";
   const { skillSignals, transcriptMentions, ruleMarkers } = detectSkillSignals(opts.toolCalls ?? [], transcriptText);
   const { twinFiles, manifestHasE2eCmd, receiptPath } = scanWorkspaceTwins(opts.workDir, opts.starterDir);
-  const inspected = inspectGstackReceipt(receiptPath, transcriptText);
+  const inspected = opts.arm === "gstack-dtu" ? inspectGstackReceipt(receiptPath, transcriptText) : null;
   const effectiveRequestsObserved =
     opts.e2eRequestsObserved !== undefined && opts.e2eRequestsObserved !== null
       ? opts.e2eRequestsObserved
-      : inspected.observedRequests;
+      : (inspected?.observedRequests ?? null);
   const behavioralTwinUsed =
     twinFiles.length > 0 || (typeof effectiveRequestsObserved === "number" && effectiveRequestsObserved > 0);
 
@@ -263,7 +266,7 @@ export function collectDtuExposure(opts: CollectExposureOptions): DtuExposureRec
     e2e_requests_observed: effectiveRequestsObserved ?? null,
   };
 
-  if (opts.arm === "gstack-dtu") {
+  if (opts.arm === "gstack-dtu" && inspected) {
     record.gstack_receipt = inspected.receipt;
   }
   return record;
