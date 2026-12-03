@@ -235,6 +235,15 @@ describe("H3 gstack-e2e-receipt negative controls and PII projection control (ke
       expect(rep.passed).toBe(false);
       expect(rep.checks.find((c) => c.id === tc.checkId)?.passed).toBe(false);
     }
+
+    // Unpinned checkout fails closed when requirePinnedSha is enabled
+    const unpinned = verifyGstackE2eReceiptH3({
+      gstackDir: fakeDir,
+      exec: makeStubReceiptExec(),
+      requirePinnedSha: true,
+    });
+    expect(unpinned.sha_matches_pin).toBe(false);
+    expect(unpinned.passed).toBe(false);
   });
 });
 

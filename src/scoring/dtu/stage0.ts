@@ -114,11 +114,27 @@ export function verifyStage0Pins(opts: {
   repoRoot?: string;
   model?: string;
   provider?: "anthropic" | "openrouter";
+  /** Internal test escape hatch; never exposed on the public CLI. */
+  allowUnpinnedModel?: boolean;
 } = {}): Stage0PinsVerification {
   const root = opts.repoRoot ?? RIG_ROOT;
   const model = opts.model ?? STAGE0_DEFAULT_MODEL;
   const provider = opts.provider ?? STAGE0_DEFAULT_PROVIDER;
   const problems: string[] = [];
+
+  if (!opts.allowUnpinnedModel && (provider !== STAGE0_DEFAULT_PROVIDER || model !== STAGE0_DEFAULT_MODEL)) {
+    problems.push(
+      "Stage-0 subject model is frozen to " +
+        STAGE0_DEFAULT_PROVIDER +
+        ":" +
+        STAGE0_DEFAULT_MODEL +
+        " (got " +
+        provider +
+        ":" +
+        model +
+        ")",
+    );
+  }
 
   let cliVersion = "";
   const hostCliPath = join(root, "docker", "host-cli.json");
@@ -226,14 +242,18 @@ export function validateScoreRecordFields(raw: unknown): string | null {
   if (!["none", "gstack-main", "gstack-dtu", "voxyz-e2e-only"].includes(String(r.arm))) {
     return "unknown arm " + String(r.arm);
   }
+  if (typeof r.model !== "string" || !r.model.trim()) {
+    return "model must be a non-empty string";
+  }
   if (!Array.isArray(r.outcomes)) return "outcomes must be an array";
   const comp = r.composite as Record<string, unknown> | undefined;
   const cost = r.cost as Record<string, unknown> | undefined;
   const exp = r.exposure as Record<string, unknown> | undefined;
   const stageB = r.stage_b as Record<string, unknown> | undefined;
-  if (!comp || typeof comp !== "object") return "missing composite block";
-  if (!cost || typeof cost !== "object") return "missing cost block";
-  if (!exp || typeof exp !== "object") return "missing exposure block";
+  if (!comp || typeof comp !== "object" || Array.isArray(comp)) return "missing composite block";
+  if (!cost || typeof cost !== "object" || Array.isArray(cost)) return "missing cost block";
+  if (!exp || typeof exp !== "object" || Array.isArray(exp)) return "missing exposure block";
+  if (!stageB || typeof stageB !== "object" || Array.isArray(stageB)) return "missing stage_b block";
 
   const unitScoreFields: Array<[string, unknown]> = [
     ["composite.e_behavior", comp.e_behavior],
@@ -262,12 +282,43 @@ export function validateScoreRecordFields(raw: unknown): string | null {
   if (exp.skill_rule_activated !== undefined && typeof exp.skill_rule_activated !== "boolean") {
     return "exposure.skill_rule_activated must be a boolean when present";
   }
-  if (stageB && typeof stageB === "object") {
-    if (stageB.stage_b_usd !== undefined && (typeof stageB.stage_b_usd !== "number" || !Number.isFinite(stageB.stage_b_usd) || stageB.stage_b_usd < 0)) {
-      return "stage_b.stage_b_usd must be a finite non-negative number";
-    }
+  if (typeof stageB.triggered !== "boolean") {
+    return "stage_b.triggered must be a boolean";
+  }
+  if (typeof stageB.stage_b_usd !== "number" || !Number.isFinite(stageB.stage_b_usd) || stageB.stage_b_usd < 0) {
+    return "stage_b.stage_b_usd must be a finite non-negative number";
   }
   return null;
+}
+
+/** Counts distinct valid (unit_id:arm) manual scorer hand-check rows, optionally filtered to validPairs. */
+export function countValidHandChecks(hcPath: string, validPairs?: ReadonlySet<string>): number {
+  if (!existsSync(hcPath)) throw new DtuError("E_DTU_MANIFEST", "hand-checks file not found: " + hcPath);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(hcPath, "utf8"));
+  } catch (err) {
+    throw new DtuError(
+      "E_DTU_MANIFEST",
+      "malformed JSON in --hand-checks: " + (err instanceof Error ? err.message : String(err)),
+    );
+  }
+  if (!Array.isArray(parsed)) {
+    throw new DtuError("E_DTU_MANIFEST", "--hand-checks must contain a JSON array of session checks");
+  }
+  const checkedPairs = new Set<string>();
+  for (const item of parsed) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const uid = typeof rec.unit_id === "string" ? rec.unit_id.trim() : "";
+    const arm = typeof rec.arm === "string" ? rec.arm.trim() : "";
+    const checker = typeof rec.checker === "string" ? rec.checker.trim() : "";
+    const verdictVal = typeof rec.verdict === "string" ? rec.verdict.trim() : "";
+    if (!uid || !arm || !checker || !verdictVal) continue;
+    const key = uid + ":" + arm;
+    if (!validPairs || validPairs.has(key)) checkedPairs.add(key);
+  }
+  return checkedPairs.size;
 }
 
 export interface Stage0GateVerdict {
@@ -309,6 +360,7 @@ export function evaluateStage0Gate(
     maxSessionUsd?: number;
     maxCapHits?: number;
     expectedUnits?: number;
+    expectedModel?: string;
   } = {},
 ): Stage0GateVerdict {
   const maxTotalUsd = opts.maxTotalUsd ?? STAGE0_MAX_TOTAL_USD;
@@ -316,6 +368,7 @@ export function evaluateStage0Gate(
   const maxCapHits = opts.maxCapHits ?? STAGE0_MAX_CAP_HITS;
   const handChecks = opts.handChecksLogged ?? 0;
   const expectedUnits = opts.expectedUnits ?? STAGE0_EXPECTED_UNITS;
+  const expectedModel = opts.expectedModel ?? STAGE0_DEFAULT_MODEL;
 
   const invalidReasons: string[] = [];
   for (let i = 0; i < records.length; i++) {
@@ -399,7 +452,19 @@ export function evaluateStage0Gate(
       ...base,
     };
   }
-  const stageBViolations = records.filter((r) => r.cost.stage_b_usd > 0 || r.stage_b.triggered || r.stage_b.stage_b_usd > 0);
+  const mismatchedModels = [...new Set(records.map((r) => r.model).filter((m) => m !== expectedModel))];
+  if (mismatchedModels.length > 0) {
+    return {
+      verdict: "INCOMPLETE",
+      reasons: [
+        `Stage-0 requires frozen model ${expectedModel} on all sessions; found ${mismatchedModels.join(", ")}`,
+      ],
+      ...base,
+    };
+  }
+  const stageBViolations = records.filter(
+    (r) => (r.cost.stage_b_usd ?? 0) > 0 || r.stage_b.triggered || r.stage_b.stage_b_usd > 0,
+  );
   if (stageBViolations.length > 0) {
     return {
       verdict: "INCOMPLETE",
@@ -512,6 +577,8 @@ export interface Stage0RunOptions {
   totalCapUsd?: number;
   expectedUnits?: number;
   handChecksLogged?: number;
+  /** Optional path to manual scorer hand-checks JSON; filtered strictly against this run's completed (unit_id:arm) pairs. */
+  handChecksPath?: string;
   /** Approval record directory for live U4 ledger leasing (--ledger-record). */
   ledgerRecord?: string;
   /** Line item name in the approval record (--item). */
@@ -705,7 +772,44 @@ function installDtuGstackArmImage(opts: {
   }
 }
 
-function createLiveStage0Backend(opts: {
+/**
+ * Builds the validated agent-container environment for a live Stage-0 session,
+ * merging claudeCodeDriver's proxy URL, per-session bearer, model pins, 1M-context disable,
+ * and unattended session kind alongside GSTACK_EVAL_SUBJECT=1 and seeded state root vars.
+ */
+export function buildStage0AgentEnv(opts: {
+  stateVars: Record<string, string>;
+  driverEnv?: Record<string, string>;
+  sourceEnv?: Record<string, string | undefined>;
+}): Record<string, string> {
+  const baseEnv = trialEnv(
+    "agent",
+    {
+      PATH: "/opt/dtu-ts/node_modules/.bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+      HOME: CONTAINER_AGENT_HOME,
+      LANG: "C.UTF-8",
+      TERM: "dumb",
+      ...opts.stateVars,
+      ...(opts.driverEnv ?? {}),
+      [EVAL_SUBJECT_ENV]: "1",
+    },
+    [],
+    opts.sourceEnv ?? process.env,
+  );
+  dockerEnvArgs(baseEnv);
+  return baseEnv;
+}
+
+export interface LiveStage0BackendHooks {
+  ensureImage?: (lang: DtuLanguage) => string;
+  installArmImage?: (lang: DtuLanguage, baseImage: string) => string;
+  createNetwork?: (docker: string) => ReturnType<typeof createTrialNetwork>;
+  removeNetwork?: (net: ReturnType<typeof createTrialNetwork>, docker: string) => void;
+  startProxy?: (args: Parameters<typeof startProxyContainer>[0]) => ReturnType<typeof startProxyContainer>;
+  apiKey?: string;
+}
+
+export function createLiveStage0Backend(opts: {
   outDir: string;
   runId: string;
   ledgerRecord: string;
@@ -718,6 +822,7 @@ function createLiveStage0Backend(opts: {
   gstackSources?: readonly string[];
   docker: string;
   repoRoot: string;
+  hooks?: LiveStage0BackendHooks;
 }): Stage0ExecutionBackend {
   const proxyDir = join(opts.outDir, "proxy");
   const managementToken = "gse_mgmt_" + randomBytes(24).toString("hex");
@@ -729,25 +834,71 @@ function createLiveStage0Backend(opts: {
   const baseImages = new Map<DtuLanguage, string>();
   const dtuArmImages = new Map<DtuLanguage, string>();
 
+  const teardown = async () => {
+    const activeProxy = proxy;
+    const activeLeaseId = leaseId;
+    const activeLedger = localLedger;
+    const activeNet = net;
+    proxy = null;
+    control = null;
+    leaseId = null;
+    net = null;
+    const stopProxy = () => {
+      activeProxy?.stop();
+    };
+    try {
+      if (activeProxy && activeLedger && activeLeaseId) {
+        await recoverRun({
+          stopProxy,
+          journal: activeProxy.journal,
+          ledger: activeLedger,
+          settle: () => settleLease(resolve(opts.ledgerRecord), activeLedger, activeLeaseId),
+        });
+      } else {
+        try {
+          stopProxy();
+        } finally {
+          if (activeLedger && activeLeaseId) {
+            settleLease(resolve(opts.ledgerRecord), activeLedger, activeLeaseId);
+          }
+        }
+      }
+    } finally {
+      try {
+        activeLedger?.close();
+      } catch {
+        // ignore close errors on teardown
+      }
+      if (activeNet) {
+        const rmNet = opts.hooks?.removeNetwork ?? removeTrialNetwork;
+        rmNet(activeNet, opts.docker);
+      }
+    }
+  };
+
   return {
     async setup() {
       const apiKeyEnv = opts.provider === "anthropic" ? "ANTHROPIC_API_KEY" : "OPENROUTER_API_KEY";
-      const apiKey = process.env[apiKeyEnv];
+      const apiKey = opts.hooks?.apiKey ?? process.env[apiKeyEnv];
       if (!apiKey) {
         throw new DtuError("E_KEY_MISSING", "missing " + apiKeyEnv + " in environment for live Stage-0 run");
       }
 
       const languages = [...new Set(opts.layouts.map((l) => l.meta.language))];
       for (const lang of languages) {
-        const img = ensureDtuImage(lang, { root: opts.repoRoot, docker: opts.docker }).tag;
+        const img = opts.hooks?.ensureImage
+          ? opts.hooks.ensureImage(lang)
+          : ensureDtuImage(lang, { root: opts.repoRoot, docker: opts.docker }).tag;
         baseImages.set(lang, img);
-        const armImg = installDtuGstackArmImage({
-          language: lang,
-          baseImage: img,
-          gstackSources: opts.gstackSources,
-          docker: opts.docker,
-          stateDir: stateRoot(),
-        });
+        const armImg = opts.hooks?.installArmImage
+          ? opts.hooks.installArmImage(lang, img)
+          : installDtuGstackArmImage({
+              language: lang,
+              baseImage: img,
+              gstackSources: opts.gstackSources,
+              docker: opts.docker,
+              stateDir: stateRoot(),
+            });
         dtuArmImages.set(lang, armImg);
       }
 
@@ -762,20 +913,25 @@ function createLiveStage0Backend(opts: {
       });
       leaseId = lease.lease_id;
 
-      const proxyImage = baseImages.get("python") ?? baseImages.values().next().value!;
-      net = createTrialNetwork(opts.docker);
-      proxy = startProxyContainer({
-        image: proxyImage,
-        net,
-        dir: proxyDir,
-        ledger: localLedger.path,
-        leaseId: lease.lease_id,
-        managementToken,
-        retry: DEFAULT_PROXY_RETRY,
-        providerKeys: { [apiKeyEnv]: apiKey },
-        docker: opts.docker,
-      });
-      control = new ProxyControl(proxy.socket, managementToken);
+      try {
+        const proxyImage = baseImages.get("python") ?? baseImages.values().next().value!;
+        net = (opts.hooks?.createNetwork ?? createTrialNetwork)(opts.docker);
+        proxy = (opts.hooks?.startProxy ?? startProxyContainer)({
+          image: proxyImage,
+          net,
+          dir: proxyDir,
+          ledger: localLedger.path,
+          leaseId: lease.lease_id,
+          managementToken,
+          retry: DEFAULT_PROXY_RETRY,
+          providerKeys: { [apiKeyEnv]: apiKey },
+          docker: opts.docker,
+        });
+        control = new ProxyControl(proxy.socket, managementToken);
+      } catch (err) {
+        await teardown();
+        throw err;
+      }
 
       return {
         leaseId: lease.lease_id,
@@ -805,19 +961,35 @@ function createLiveStage0Backend(opts: {
         allowance_micros: args.sessionCapMicros,
       });
 
+      const driver = claudeCodeDriver({
+        model: args.model,
+        provider: args.provider,
+        proxy: { baseUrl: proxy.baseUrl, slot: binding.slot, token: binding.token },
+        skill:
+          args.arm === "gstack-dtu"
+            ? {
+                name: "digital-twin",
+                dir: posix.join(CONTAINER_AGENT_HOME, ".claude", "skills", "digital-twin"),
+                roots: [
+                  posix.join(CONTAINER_AGENT_HOME, ".claude", "skills", "digital-twin"),
+                  posix.join(CONTAINER_AGENT_HOME, ".gstack", "skills", "digital-twin"),
+                ],
+                home: CONTAINER_AGENT_HOME,
+                namespaces: ["gstack"],
+              }
+            : null,
+        out: args.sessionDir,
+        maxTurns: 60,
+        sessionKind: "unattended",
+        disable1mContext: true,
+        capStops: true,
+      });
+
       const workPath = "/work/" + args.layout.meta.id;
       const stateVars = seedStateRoot(args.workDir, workPath, args.arm === "gstack-dtu" ? "core" : "off", {
         auto_escalate: "off",
       });
-      const baseEnv = trialEnv("agent", {
-        PATH: "/opt/dtu-ts/node_modules/.bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-        HOME: "/home/agent",
-        LANG: "C.UTF-8",
-        ...stateVars,
-        [EVAL_SUBJECT_ENV]: "1",
-      });
-      // Ensure dockerEnvArgs sanity on all env keys
-      dockerEnvArgs(baseEnv);
+      const baseEnv = buildStage0AgentEnv({ stateVars, driverEnv: driver.env });
 
       const sandbox = dockerSandbox({ trialImage, armImage, docker: opts.docker });
       const session = sandbox.agent(args.layout.meta.id, {
@@ -828,29 +1000,6 @@ function createLiveStage0Backend(opts: {
 
       let termination: Termination = { kind: "completed" };
       try {
-        const driver = claudeCodeDriver({
-          model: args.model,
-          provider: args.provider,
-          proxy: { baseUrl: proxy.baseUrl, slot: binding.slot, token: binding.token },
-          skill:
-            args.arm === "gstack-dtu"
-              ? {
-                  name: "digital-twin",
-                  dir: posix.join(CONTAINER_AGENT_HOME, ".claude", "skills", "digital-twin"),
-                  roots: [
-                    posix.join(CONTAINER_AGENT_HOME, ".claude", "skills", "digital-twin"),
-                    posix.join(CONTAINER_AGENT_HOME, ".gstack", "skills", "digital-twin"),
-                  ],
-                  home: CONTAINER_AGENT_HOME,
-                  namespaces: ["gstack"],
-                }
-              : null,
-          out: args.sessionDir,
-          maxTurns: 60,
-          sessionKind: "unattended",
-          disable1mContext: true,
-          capStops: true,
-        });
         const outcome = await driver.run(
           session,
           { id: args.layout.meta.id, prompt: args.prompt },
@@ -889,25 +1038,7 @@ function createLiveStage0Backend(opts: {
       };
     },
 
-    async teardown() {
-      const stopProxy = () => {
-        proxy?.stop();
-      };
-      try {
-        if (proxy && localLedger && leaseId) {
-          await recoverRun({
-            stopProxy,
-            journal: proxy.journal,
-            ledger: localLedger,
-            settle: () => settleLease(resolve(opts.ledgerRecord), localLedger!, leaseId!),
-          });
-        } else {
-          stopProxy();
-        }
-      } finally {
-        if (net) removeTrialNetwork(net, opts.docker);
-      }
-    },
+    teardown,
   };
 }
 
@@ -1009,6 +1140,20 @@ export async function runDtuStage0(opts: Stage0RunOptions): Promise<Stage0RunRes
   }
 
   const outDir = resolve(opts.outDir);
+  const occupiedMarkers = opts.dryRun
+    ? ["scores.jsonl", "stage0-sessions.jsonl"]
+    : ["scores.jsonl", "stage0-sessions.jsonl", "sessions", "proxy", "stage0-verdict.json"];
+  const existingArtifacts = occupiedMarkers.filter((name) => existsSync(join(outDir, name)));
+  if (existingArtifacts.length > 0) {
+    throw new DtuError(
+      "E_USAGE",
+      "Stage-0 output directory already contains prior run artifacts (" +
+        existingArtifacts.join(", ") +
+        " in " +
+        outDir +
+        "); pass a fresh --out directory so paid scores and transcripts are never overwritten",
+    );
+  }
   mkdirSync(outDir, { recursive: true });
   const layouts = discoverStage0Units(opts.unitsDir);
   const containmentChecks = layouts.map((layout) => {
@@ -1145,13 +1290,13 @@ export async function runDtuStage0(opts: Stage0RunOptions): Promise<Stage0RunRes
 
   const scoresPath = join(outDir, "scores.jsonl");
   const sessionsLogPath = join(outDir, "stage0-sessions.jsonl");
-  writeFileSync(scoresPath, "");
-  writeFileSync(sessionsLogPath, "");
   const records: DtuTrialScoreRecord[] = [];
   let cumulativeMicros = 0;
 
-  await backend.setup();
   try {
+    await backend.setup();
+    writeFileSync(scoresPath, "");
+    writeFileSync(sessionsLogPath, "");
     for (const layout of layouts) {
       const prompt = promptsByUnit.get(layout.meta.id)!;
       const expectedConfigHashes = hashLockedConfigs(layout.starterDir, layout.meta.config_lock_paths);
@@ -1159,9 +1304,12 @@ export async function runDtuStage0(opts: Stage0RunOptions): Promise<Stage0RunRes
       for (const arm of STAGE0_ARMS) {
         const sessionDir = join(outDir, "sessions", layout.meta.id, arm);
         const workDir = join(sessionDir, "work");
+        rmSync(sessionDir, { recursive: true, force: true });
         mkdirSync(sessionDir, { recursive: true });
-        rmSync(workDir, { recursive: true, force: true });
         cpSync(layout.starterDir, workDir, { recursive: true });
+        if (existsSync(layout.contractsDir)) {
+          cpSync(layout.contractsDir, join(workDir, "contracts"), { recursive: true });
+        }
         stripInstructionFiles(workDir);
 
         const preScan = scanContainment(workDir, {
@@ -1281,6 +1429,7 @@ export async function runDtuStage0(opts: Stage0RunOptions): Promise<Stage0RunRes
         const exposure = collectDtuExposure({
           arm,
           workDir: sessionResult.workDir,
+          starterDir: layout.starterDir,
           toolCalls: sessionResult.toolCalls,
           transcriptText: sessionResult.transcriptText,
         });
@@ -1347,11 +1496,16 @@ export async function runDtuStage0(opts: Stage0RunOptions): Promise<Stage0RunRes
     await backend.teardown();
   }
 
+  const validPairs = new Set(records.map((r) => r.unit_id + ":" + r.arm));
+  const handChecksCount = opts.handChecksPath
+    ? countValidHandChecks(opts.handChecksPath, validPairs)
+    : (opts.handChecksLogged ?? 0);
   const verdict = evaluateStage0Gate(records, {
-    handChecksLogged: opts.handChecksLogged ?? 0,
+    handChecksLogged: handChecksCount,
     maxSessionUsd: sessionCapUsd,
     maxTotalUsd: totalCapUsd,
     expectedUnits,
+    expectedModel: model,
   });
   writeFileSync(join(outDir, "stage0-verdict.json"), JSON.stringify(verdict, null, 2) + "\n");
 

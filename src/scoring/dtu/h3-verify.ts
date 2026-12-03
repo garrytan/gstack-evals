@@ -192,10 +192,13 @@ function initTempGitRepo(repoDir: string): void {
 export function verifyGstackE2eReceiptH3(opts: {
   gstackDir: string;
   expectedPinnedSha?: string;
+  /** Require gstackDir HEAD SHA to match expectedPinnedSha for passed=true. Defaults to true for real binaries, false when exec is injected. */
+  requirePinnedSha?: boolean;
   exec?: H3ReceiptExec;
 }): H3VerificationReport {
   const gstackDir = resolve(opts.gstackDir);
   const expectedPinnedSha = opts.expectedPinnedSha ?? DTU_PINNED_GSTACK_SHAS["gstack-dtu"];
+  const requirePinnedSha = opts.requirePinnedSha ?? !opts.exec;
   const binPath = join(gstackDir, "bin", "gstack-e2e-receipt");
   if (!opts.exec && !existsSync(binPath)) {
     throw new Error("bin/gstack-e2e-receipt not found at " + binPath);
@@ -523,7 +526,9 @@ export function verifyGstackE2eReceiptH3(opts: {
       nc5SecretParsed.reason === "E2E_SECRET_DETECTED" &&
       !secretLeakedToDisk;
 
-    const nc5Ok = nc5Run.exitCode === 0 && leakedPii.length === 0 && secretBlocked;
+    const rawSerialized = JSON.stringify(rawSandboxPayload);
+    const rawContainedAllPii = piiTokens.every((tok) => rawSerialized.includes(tok));
+    const nc5Ok = rawContainedAllPii && nc5Run.exitCode === 0 && leakedPii.length === 0 && secretBlocked;
     checks.push({
       id: "nc5_pii_projection_control",
       passed: nc5Ok,
@@ -533,8 +538,10 @@ export function verifyGstackE2eReceiptH3(opts: {
       actual_reason: nc5SecretParsed.reason,
       sentinel: nc5SecretParsed.sentinel,
       detail: nc5Ok
-        ? "allowlist projection kept 0/4 personal strings out of contracts, receipts, and PR summary; raw key blocked with E2E_SECRET_DETECTED"
-        : "cleanExit=" +
+        ? "projectSandboxPayloadByAllowlist stripped 4/4 synthetic PII fields before writing projected-charge.json (0/4 persisted); gstack redact-engine blocked raw synthetic key with E2E_SECRET_DETECTED"
+        : "rawContainedAllPii=" +
+          String(rawContainedAllPii) +
+          " cleanExit=" +
           String(nc5Run.exitCode) +
           " leakedPii=" +
           JSON.stringify(leakedPii) +
@@ -549,12 +556,13 @@ export function verifyGstackE2eReceiptH3(opts: {
     rmSync(scratch, { recursive: true, force: true });
   }
 
+  const shaMatchesPin = headSha === expectedPinnedSha;
   return {
-    passed: checks.every((c) => c.passed),
+    passed: checks.every((c) => c.passed) && (!requirePinnedSha || shaMatchesPin),
     gstack_dir: gstackDir,
     gstack_head_sha: headSha,
     expected_pinned_sha: expectedPinnedSha,
-    sha_matches_pin: headSha === expectedPinnedSha,
+    sha_matches_pin: shaMatchesPin,
     checks,
   };
 }

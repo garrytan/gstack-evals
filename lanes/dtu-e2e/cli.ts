@@ -1,7 +1,7 @@
 // CLI entrypoint for the dtu-e2e benchmark category (registered as "dtu" in src/cli.ts).
 // Every error line on stderr starts with its reason code from src/errors/codes.ts.
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { REPO_ROOT } from "../../src/cli.ts";
@@ -15,6 +15,7 @@ import {
 import {
   admitDtuUnit,
   collectDtuExposure,
+  countValidHandChecks,
   DtuError,
   ensureDtuImage,
   evaluateStage0Gate,
@@ -24,6 +25,9 @@ import {
   runDtuStage0,
   runOfflineOracleAxes,
   scanContainment,
+  STAGE0_DEFAULT_MODEL,
+  STAGE0_DEFAULT_PROVIDER,
+  STAGE0_EXPECTED_UNITS,
   STAGE0_MAX_CAP_HITS,
   STAGE0_MAX_SESSION_USD,
   STAGE0_MAX_TOTAL_USD,
@@ -52,9 +56,8 @@ export const HELP = `Usage: gstack-evals dtu <command> [options]
   transplant <stageA-dir> --unit <unit-dir> [--agent-tests <dir>] [--out <scores.jsonl>] [--image <tag>] [--json]
              Isolated single-variant Gold-Swap Transplant grading (Axis 3).
   stage0     [--units <dir>] [--out <dir>] [--ledger-record <dir> --item <name>] [--ledger <sqlite>]
-             [--gstack-src <dir>] [--model <id>] [--provider <anthropic|openrouter>] [--expected-units <n>]
-             [--evaluate <scores.jsonl>] [--hand-checks <file>] [--session-cap <usd>] [--total-cap <usd>] [--dry-run] [--json]
-             Dedicated 2-arm (none, gstack-dtu) Stage-0 mechanical smoke runner and gate ($2.95/session, $23.60 hard cap).
+             [--gstack-src <dir>] [--evaluate <scores.jsonl> --hand-checks <file>] [--session-cap <usd>] [--total-cap <usd>] [--dry-run] [--json]
+             Dedicated 2-arm (none, gstack-dtu) Stage-0 mechanical smoke runner and gate on frozen anthropic:claude-opus-5-5 (4 dev units, $2.95/session, $23.60 hard cap).
   pilot      --units <dir> --out <dir> --arm-cap-usd <n> --pilot-arm-cap-usd <n> [--dry-run] [--json]
              Stratified <= 10% per-arm pilot check over 4 arms.
   run        --units <dir> --out <dir> [--resume] [--dry-run] [--json]
@@ -635,35 +638,6 @@ function handleScore(positional: string[], flags: Map<string, string>, bools: Se
   return 0;
 }
 
-function countValidHandChecks(hcPath: string, validPairs?: ReadonlySet<string>): number {
-  if (!existsSync(hcPath)) throw new DtuError("E_DTU_MANIFEST", "hand-checks file not found: " + hcPath);
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(readFileSync(hcPath, "utf8"));
-  } catch (err) {
-    throw new DtuError(
-      "E_DTU_MANIFEST",
-      "malformed JSON in --hand-checks: " + (err instanceof Error ? err.message : String(err)),
-    );
-  }
-  if (!Array.isArray(parsed)) {
-    throw new DtuError("E_DTU_MANIFEST", "--hand-checks must contain a JSON array of session checks");
-  }
-  const checkedPairs = new Set<string>();
-  for (const item of parsed) {
-    if (!item || typeof item !== "object") continue;
-    const rec = item as Record<string, unknown>;
-    const uid = typeof rec.unit_id === "string" ? rec.unit_id.trim() : "";
-    const arm = typeof rec.arm === "string" ? rec.arm.trim() : "";
-    const checker = typeof rec.checker === "string" ? rec.checker.trim() : "";
-    const verdictVal = typeof rec.verdict === "string" ? rec.verdict.trim() : "";
-    if (!uid || !arm || !checker || !verdictVal) continue;
-    const key = uid + ":" + arm;
-    if (!validPairs || validPairs.has(key)) checkedPairs.add(key);
-  }
-  return checkedPairs.size;
-}
-
 async function handleStage0(flags: Map<string, string>, bools: Set<string>, jsonOut: boolean, io: DtuIo): Promise<number> {
   const sessionCap = flags.has("--session-cap") ? Number(flags.get("--session-cap")) : STAGE0_MAX_SESSION_USD;
   if (!Number.isFinite(sessionCap) || sessionCap <= 0 || sessionCap > STAGE0_MAX_SESSION_USD) {
@@ -679,9 +653,28 @@ async function handleStage0(flags: Map<string, string>, bools: Set<string>, json
       `Stage-0 total cap must be in (0, ${STAGE0_MAX_TOTAL_USD}] (got ${totalCap}) to stay strictly under $25 (R139)`,
     );
   }
-  const expectedUnits = flags.has("--expected-units") ? Number(flags.get("--expected-units")) : 4;
-  if (!Number.isInteger(expectedUnits) || expectedUnits <= 0) {
-    throw new DtuError("E_USAGE", "--expected-units must be a positive integer");
+  if (flags.has("--expected-units")) {
+    const requestedUnits = Number(flags.get("--expected-units"));
+    if (requestedUnits !== STAGE0_EXPECTED_UNITS) {
+      throw new DtuError(
+        "E_USAGE",
+        `Stage-0 is fixed at ${STAGE0_EXPECTED_UNITS} paired dev units (8 sessions); got --expected-units ${flags.get("--expected-units")}`,
+      );
+    }
+  }
+  const providerRaw = flags.get("--provider") ?? STAGE0_DEFAULT_PROVIDER;
+  if (providerRaw !== STAGE0_DEFAULT_PROVIDER) {
+    throw new DtuError(
+      "E_USAGE",
+      `Stage-0 provider is frozen to '${STAGE0_DEFAULT_PROVIDER}' (got '${providerRaw}')`,
+    );
+  }
+  const modelRaw = flags.get("--model") ?? STAGE0_DEFAULT_MODEL;
+  if (modelRaw !== STAGE0_DEFAULT_MODEL) {
+    throw new DtuError(
+      "E_USAGE",
+      `Stage-0 subject model is frozen to '${STAGE0_DEFAULT_MODEL}' (got '${modelRaw}')`,
+    );
   }
 
   if (flags.has("--evaluate")) {
@@ -694,32 +687,36 @@ async function handleStage0(flags: Map<string, string>, bools: Set<string>, json
       handChecksLogged: handChecks,
       maxSessionUsd: sessionCap,
       maxTotalUsd: totalCap,
-      expectedUnits,
+      expectedUnits: STAGE0_EXPECTED_UNITS,
+      expectedModel: STAGE0_DEFAULT_MODEL,
     });
     if (jsonOut) io.out(JSON.stringify(verdict, null, 2));
     else io.out(`dtu stage0 gate: ${verdict.verdict}: ${verdict.reasons.join("; ")}`);
     return verdict.verdict === "PASS" ? 0 : verdict.verdict === "FAIL" ? 1 : 2;
   }
 
-  const unitsDir = resolve(flags.get("--units") ?? join(REPO_ROOT, "lanes/dtu-e2e/fixtures"));
-  const outDir = resolve(flags.get("--out") ?? join(tmpdir(), "gstack-evals-dtu-stage0-out"));
-  const providerRaw = flags.get("--provider") ?? "anthropic";
-  if (providerRaw !== "anthropic" && providerRaw !== "openrouter") {
-    throw new DtuError("E_USAGE", "--provider must be 'anthropic' or 'openrouter'");
+  if (flags.has("--hand-checks")) {
+    throw new DtuError(
+      "E_USAGE",
+      "--hand-checks cannot pre-certify a live Stage-0 run before sessions complete; inspect 5 completed sessions and run dtu stage0 --evaluate <scores.jsonl> --hand-checks <file>",
+    );
   }
+
+  const unitsDir = resolve(flags.get("--units") ?? join(REPO_ROOT, "lanes/dtu-e2e/fixtures"));
+  const defaultOut = join(tmpdir(), "gstack-evals-dtu-stage0-" + Date.now() + "-" + randomBytes(3).toString("hex"));
+  const outDir = resolve(flags.get("--out") ?? defaultOut);
   const gstackSources = flags.has("--gstack-src") ? [resolve(flags.get("--gstack-src")!)] : undefined;
-  const handChecks = flags.has("--hand-checks") ? countValidHandChecks(resolve(flags.get("--hand-checks")!)) : 0;
 
   const result = await runDtuStage0({
     unitsDir,
     outDir,
     dryRun: bools.has("--dry-run"),
-    model: flags.get("--model"),
-    provider: providerRaw,
+    model: STAGE0_DEFAULT_MODEL,
+    provider: STAGE0_DEFAULT_PROVIDER,
     sessionCapUsd: sessionCap,
     totalCapUsd: totalCap,
-    expectedUnits,
-    handChecksLogged: handChecks,
+    expectedUnits: STAGE0_EXPECTED_UNITS,
+    handChecksLogged: 0,
     ledgerRecord: flags.get("--ledger-record"),
     ledgerItem: flags.get("--item"),
     localLedgerPath: flags.get("--ledger"),
@@ -826,6 +823,7 @@ function handleDryrun(flags: Map<string, string>, jsonOut: boolean, io: DtuIo): 
   const exposure = collectDtuExposure({
     arm: "gstack-dtu",
     workDir: layout.controls.positiveE2eDir,
+    starterDir: layout.starterDir,
     toolCalls: [{ name: "Skill", input: { skill: "digital-twin" } }],
     transcriptText: "E2E_RECEIPT: pass",
     e2eRequestsObserved: 3,

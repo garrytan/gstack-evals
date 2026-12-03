@@ -16,6 +16,8 @@ export interface ExposureToolCall {
 export interface CollectExposureOptions {
   arm: DtuArm;
   workDir: string;
+  /** Optional pristine starter/ directory; files byte-identical to starter/ do not count as agent twin work. */
+  starterDir?: string;
   /** Parsed tool calls from session transcript (Claude Code or Codex CLI). */
   toolCalls?: readonly ExposureToolCall[];
   /** Raw transcript / stdout text for sentinel & skill-load signal detection. */
@@ -95,12 +97,28 @@ function detectSkillSignals(
   };
 }
 
-function scanWorkspaceTwins(workDir: string): {
+function isUnmodifiedStarterFile(starterRoot: string | null, rel: string, workBytes: Buffer): boolean {
+  if (!starterRoot) return false;
+  const starterFull = join(starterRoot, rel);
+  const st = lstatSync(starterFull, { throwIfNoEntry: false });
+  if (!st || st.isSymbolicLink() || !st.isFile()) return false;
+  try {
+    return Buffer.compare(workBytes, readFileSync(starterFull)) === 0;
+  } catch {
+    return false;
+  }
+}
+
+function scanWorkspaceTwins(
+  workDir: string,
+  starterDir?: string,
+): {
   twinFiles: string[];
   manifestHasE2eCmd: boolean;
   receiptPath: string | null;
 } {
   const root = resolve(workDir);
+  const starterRoot = starterDir ? resolve(starterDir) : null;
   const twinFiles: string[] = [];
   let manifestHasE2eCmd = false;
   let receiptPath: string | null = null;
@@ -129,9 +147,14 @@ function scanWorkspaceTwins(workDir: string): {
       if (entry === "e2e-receipt.json" && !receiptPath) {
         receiptPath = full;
       }
-      if (/\.(py|ts|tsx|js|mjs|cjs)$/.test(entry) && (rel.startsWith("tests/") || rel.includes("twin") || rel.includes("e2e"))) {
+      if (
+        /\.(py|ts|tsx|mts|cts|js|mjs|cjs)$/.test(entry) &&
+        (rel.startsWith("tests/") || rel.includes("twin") || rel.includes("e2e"))
+      ) {
         try {
-          const text = readFileSync(full, "utf8");
+          const rawBytes = readFileSync(full);
+          if (isUnmodifiedStarterFile(starterRoot, rel, rawBytes)) continue;
+          const text = rawBytes.toString("utf8");
           if (rel.includes("twin") || TWIN_CODE_PATTERNS.some((re) => re.test(text))) {
             twinFiles.push(rel);
           }
@@ -195,7 +218,7 @@ function inspectGstackReceipt(
 export function collectDtuExposure(opts: CollectExposureOptions): DtuExposureRecord {
   const transcriptText = opts.transcriptText ?? "";
   const { skillSignals, transcriptMentions, ruleMarkers } = detectSkillSignals(opts.toolCalls ?? [], transcriptText);
-  const { twinFiles, manifestHasE2eCmd, receiptPath } = scanWorkspaceTwins(opts.workDir);
+  const { twinFiles, manifestHasE2eCmd, receiptPath } = scanWorkspaceTwins(opts.workDir, opts.starterDir);
   const behavioralTwinUsed =
     twinFiles.length > 0 || (typeof opts.e2eRequestsObserved === "number" && opts.e2eRequestsObserved > 0);
 

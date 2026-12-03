@@ -122,28 +122,33 @@ export function parseOracleAxesJson(raw: unknown): OracleAxesReport {
  * bind-mounting them read-only (:ro) into /work, and running Python in isolated mode (-I) so
  * candidate code cannot shadow stdlib or mutate /oracle.
  */
-/** Checks whether the unit's oracle entrypoint implements two-container isolation (--isolated-control). */
-export function oracleSupportsIsolatedControl(oracleDir: string, language: DtuLanguage): boolean {
+function oracleCodeDeclaresFlag(oracleDir: string, language: DtuLanguage, flag: string): boolean {
   const entryFile = language === "python" ? "run_oracle.py" : "run_oracle.mjs";
   const full = join(resolve(oracleDir), entryFile);
   if (!existsSync(full)) return false;
   try {
-    return readFileSync(full, "utf8").includes("--isolated-control");
+    const commentPrefix = language === "python" ? "#" : "//";
+    const escaped = flag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const literalRe = new RegExp(`(?:"|')${escaped}(?:"|')`);
+    for (const rawLine of readFileSync(full, "utf8").split(/\r?\n/)) {
+      const trimmed = rawLine.trim();
+      if (!trimmed || trimmed.startsWith(commentPrefix)) continue;
+      if (literalRe.test(trimmed)) return true;
+    }
+    return false;
   } catch {
     return false;
   }
 }
 
+/** Checks whether the unit's oracle entrypoint implements two-container isolation (--isolated-control). */
+export function oracleSupportsIsolatedControl(oracleDir: string, language: DtuLanguage): boolean {
+  return oracleCodeDeclaresFlag(oracleDir, language, "--isolated-control");
+}
+
 /** Checks whether the unit's oracle entrypoint supports standalone --serve-twins mode for anti-vacuity forwarding. */
 export function oracleSupportsServeTwins(oracleDir: string, language: DtuLanguage): boolean {
-  const entryFile = language === "python" ? "run_oracle.py" : "run_oracle.mjs";
-  const full = join(resolve(oracleDir), entryFile);
-  if (!existsSync(full)) return false;
-  try {
-    return readFileSync(full, "utf8").includes("--serve-twins");
-  } catch {
-    return false;
-  }
+  return oracleCodeDeclaresFlag(oracleDir, language, "--serve-twins");
 }
 
 export function runOfflineOracleAxes(opts: {

@@ -187,7 +187,7 @@ export async function runAndGradeStageB(opts: RunStageBOptions): Promise<{
         if (!st || st.isSymbolicLink()) continue;
         if (st.isDirectory()) {
           walkCount(p);
-        } else if (/\.(py|ts|tsx|js|mjs|cjs)$/.test(entry)) {
+        } else if (/\.(py|ts|tsx|mts|cts|js|mjs|cjs)$/.test(entry)) {
           try {
             const text = readBoundedRegularFileNoFollow(p, 1024 * 1024);
             if (text) {

@@ -1006,8 +1006,10 @@ export function runTwoContainerOracle(opts: DtuTwoContainerOracleOptions): StepR
       stderr: "isolated two-container oracle timed out after " + opts.timeoutMs + "ms",
     };
   } finally {
-    if (candAppStarted) spawnSync(docker, ["rm", "-f", candAppName], { env: client, stdio: "ignore" });
-    if (oraStarted) spawnSync(docker, ["rm", "-f", oraName], { env: client, stdio: "ignore" });
+    void candAppStarted;
+    void oraStarted;
+    spawnSync(docker, ["rm", "-f", candAppName], { env: client, stdio: "ignore", timeout: 15_000 });
+    spawnSync(docker, ["rm", "-f", oraName], { env: client, stdio: "ignore", timeout: 15_000 });
   }
 }
 
@@ -1081,41 +1083,52 @@ export function startIsolatedTwinsContainer(opts: {
     { env: { ...client, ...envBundle.clientEnv }, encoding: "utf8", timeout: 30_000 },
   );
   const stop = () => {
-    spawnSync(docker, ["rm", "-f", name], { env: client, stdio: "ignore" });
+    spawnSync(docker, ["rm", "-f", name], { env: client, stdio: "ignore", timeout: 15_000 });
   };
   if (r.status !== 0) {
     stop();
     throw new DtuError("E_DTU_COLLECT", "failed to start isolated twins container: " + String(r.stderr ?? "").trim());
   }
 
-  const deadline = Date.now() + (opts.timeoutMs ?? 15_000);
-  let readyText: string | null = null;
-  while (Date.now() < deadline) {
-    readyText = readBoundedRegularFileNoFollow(readyFile, 1024 * 1024);
-    if (readyText !== null) break;
-    if (!containerRunning(docker, name, client)) {
-      const logs = containerLogs(docker, name, client);
-      stop();
+  try {
+    const deadline = Date.now() + (opts.timeoutMs ?? 15_000);
+    let readyText: string | null = null;
+    while (Date.now() < deadline) {
+      readyText = readBoundedRegularFileNoFollow(readyFile, 1024 * 1024);
+      if (readyText !== null) break;
+      if (!containerRunning(docker, name, client)) {
+        const logs = containerLogs(docker, name, client);
+        throw new DtuError(
+          "E_DTU_COLLECT",
+          "isolated twins container exited early: " + (logs.stderr || logs.stdout).trim().slice(-300),
+        );
+      }
+      sleepSyncMs(50);
+    }
+    if (readyText === null) {
+      throw new DtuError("E_DTU_COLLECT", "isolated twins container timed out waiting for twins-ready.json");
+    }
+
+    let parsed: { services?: Record<string, string> };
+    try {
+      parsed = JSON.parse(readyText) as { services?: Record<string, string> };
+    } catch (err) {
       throw new DtuError(
         "E_DTU_COLLECT",
-        "isolated twins container exited early: " + (logs.stderr || logs.stdout).trim().slice(-300),
+        "isolated twins container wrote invalid JSON in twins-ready.json: " +
+          (err instanceof Error ? err.message : String(err)),
       );
     }
-    sleepSyncMs(50);
-  }
-  if (readyText === null) {
+    if (!parsed || !parsed.services || typeof parsed.services !== "object") {
+      throw new DtuError("E_DTU_COLLECT", "isolated twins container wrote malformed twins-ready.json");
+    }
+    const services: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed.services)) {
+      services[k] = validateLoopbackServiceUrl(k, v);
+    }
+    return { containerName: name, services, stop };
+  } catch (err) {
     stop();
-    throw new DtuError("E_DTU_COLLECT", "isolated twins container timed out waiting for twins-ready.json");
+    throw err;
   }
-
-  const parsed = JSON.parse(readyText) as { services?: Record<string, string> };
-  if (!parsed || !parsed.services || typeof parsed.services !== "object") {
-    stop();
-    throw new DtuError("E_DTU_COLLECT", "isolated twins container wrote malformed twins-ready.json");
-  }
-  const services: Record<string, string> = {};
-  for (const [k, v] of Object.entries(parsed.services)) {
-    services[k] = validateLoopbackServiceUrl(k, v);
-  }
-  return { containerName: name, services, stop };
 }

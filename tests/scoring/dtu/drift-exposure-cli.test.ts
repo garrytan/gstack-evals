@@ -147,6 +147,72 @@ describe("Dual diagnostic exposure telemetry (diagnostic only)", () => {
     expect(noneExp.behavioral_twin_used).toBe(true);
     expect(noneExp.gstack_receipt).toBeUndefined();
   });
+
+  test("excludes untouched Stratum B starter twin files from behavioral_twin_used while detecting edited or .mts twins", () => {
+    const starterDir = mkTmp();
+    mkdirSync(join(starterDir, "tests", "twins"), { recursive: true });
+    writeFileSync(
+      join(starterDir, "tests", "twins", "run_starter_twin.py"),
+      'from http.server import HTTPServer\nURL = "http://127.0.0.1:0" # DTU_PAYMENTS_BASE_URL\n',
+    );
+
+    const untouchedWork = mkTmp();
+    mkdirSync(join(untouchedWork, "tests", "twins"), { recursive: true });
+    writeFileSync(
+      join(untouchedWork, "tests", "twins", "run_starter_twin.py"),
+      'from http.server import HTTPServer\nURL = "http://127.0.0.1:0" # DTU_PAYMENTS_BASE_URL\n',
+    );
+
+    // Untouched starter twin + zero requests MUST NOT create a false behavioral_twin_used floor
+    const untouched = collectDtuExposure({
+      arm: "none",
+      workDir: untouchedWork,
+      starterDir,
+      e2eRequestsObserved: 0,
+    });
+    expect(untouched.behavioral_twin_used).toBe(false);
+    expect(untouched.twin_files).toEqual([]);
+
+    // Same untouched starter twin WITH observed loopback requests counts as behavioral_twin_used
+    const usedViaRequests = collectDtuExposure({
+      arm: "none",
+      workDir: untouchedWork,
+      starterDir,
+      e2eRequestsObserved: 2,
+    });
+    expect(usedViaRequests.behavioral_twin_used).toBe(true);
+
+    // Editing the starter twin file counts as agent twin work
+    const modifiedWork = mkTmp();
+    mkdirSync(join(modifiedWork, "tests", "twins"), { recursive: true });
+    writeFileSync(
+      join(modifiedWork, "tests", "twins", "run_starter_twin.py"),
+      'from http.server import HTTPServer\nURL = "http://127.0.0.1:0" # DTU_PAYMENTS_BASE_URL (fixed)\n',
+    );
+    const modified = collectDtuExposure({
+      arm: "gstack-dtu",
+      workDir: modifiedWork,
+      starterDir,
+      e2eRequestsObserved: 0,
+    });
+    expect(modified.behavioral_twin_used).toBe(true);
+    expect(modified.twin_files).toEqual(["tests/twins/run_starter_twin.py"]);
+
+    // New .mts TypeScript twin test file is detected
+    const mtsWork = mkTmp();
+    mkdirSync(join(mtsWork, "tests"), { recursive: true });
+    writeFileSync(
+      join(mtsWork, "tests", "e2e_payments.mts"),
+      'const base = process.env.DTU_PAYMENTS_BASE_URL ?? "http://127.0.0.1:8000";\n',
+    );
+    const mtsExp = collectDtuExposure({
+      arm: "gstack-dtu",
+      workDir: mtsWork,
+      starterDir,
+    });
+    expect(mtsExp.behavioral_twin_used).toBe(true);
+    expect(mtsExp.twin_files).toEqual(["tests/e2e_payments.mts"]);
+  });
 });
 
 describe("Stage-0 mechanical smoke gate and dtu CLI", () => {

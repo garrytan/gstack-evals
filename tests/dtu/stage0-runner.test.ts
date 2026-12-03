@@ -3,12 +3,20 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, write
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { dtuCli } from "../../lanes/dtu-e2e/cli.ts";
+import { claudeCodeDriver } from "../../src/adapters/claude-code/driver.ts";
+import { openLease, recordApproval, settleLease } from "../../src/runner/ledger/ledger.ts";
+import { openLocalLedger } from "../../src/runner/ledger/local.ts";
+import { ledgerPath } from "../../src/runner/ledger/paths.ts";
+import { seedStateRoot } from "../../src/trial/state-root.ts";
 import {
+  buildStage0AgentEnv,
   buildStage0Prompt,
   collectDtuExposure,
+  createLiveStage0Backend,
   DTU_GSTACK_INSTALL_ARGS,
   DTU_PINNED_CLAUDE_CODE_VERSION,
   DTU_PINNED_GSTACK_SHAS,
+  DtuError,
   evaluateStage0Gate,
   loadUnitLayout,
   runDtuStage0,
@@ -460,5 +468,312 @@ describe("dtu stage0 runner branches (keyless injected backend)", () => {
     const v = evaluateStage0Gate(rows, { handChecksLogged: 5 });
     expect(v.verdict).toBe("INCOMPLETE");
     expect(v.reasons.join(" ")).toContain("Stage-B");
+  });
+
+  test("buildStage0AgentEnv merges claudeCodeDriver proxy/bearer/model/session-kind env with GSTACK_EVAL_SUBJECT=1", () => {
+    const dir = mkTmp();
+    const token = "gse_" + "a".repeat(43);
+    const driver = claudeCodeDriver({
+      model: STAGE0_DEFAULT_MODEL,
+      provider: "anthropic",
+      proxy: { baseUrl: "http://10.0.0.2:8080", slot: "slot-1", token },
+      skill: null,
+      out: join(dir, "session"),
+      maxTurns: 60,
+      sessionKind: "unattended",
+      disable1mContext: true,
+      capStops: true,
+    });
+    const stateVars = seedStateRoot(dir, "/work/dev-01", "core", { auto_escalate: "off" });
+    const env = buildStage0AgentEnv({ stateVars, driverEnv: driver.env, sourceEnv: {} });
+    expect(env.ANTHROPIC_BASE_URL).toContain("http://10.0.0.2:8080");
+    expect(env.ANTHROPIC_AUTH_TOKEN).toBe(token);
+    expect(env.ANTHROPIC_MODEL).toBe(STAGE0_DEFAULT_MODEL);
+    expect(env.CLAUDE_CODE_DISABLE_1M_CONTEXT).toBe("1");
+    expect(env.GSTACK_SESSION_KIND).toBe("unattended");
+    expect(env.GSTACK_EVAL_SUBJECT).toBe("1");
+    expect(env.GSTACK_STATE_ROOT).toContain("/work/dev-01");
+    expect(env.ANTHROPIC_API_KEY).toBeUndefined();
+  });
+
+  test("Stage-0 workspaces mount public contracts/ for both arms without exposing reference/", async () => {
+    const unitsDir = makeFourUnitDir();
+    const outDir = mkTmp();
+    const seenContracts: Array<{ unit: string; arm: Stage0Arm; hasFlagstore: boolean; hasWebhook: boolean; hasRef: boolean }> = [];
+    const baseBackend = makeStubBackend({
+      activatedUnits: new Set(["dev-01-synthetic", "dev-02-synthetic", "dev-03-synthetic"]),
+    });
+    const wrappedBackend: Stage0ExecutionBackend = {
+      setup: () => baseBackend.setup(),
+      teardown: () => baseBackend.teardown(),
+      async runSession(args) {
+        seenContracts.push({
+          unit: args.layout.meta.id,
+          arm: args.arm,
+          hasFlagstore: existsSync(join(args.workDir, "contracts", "flagstore.openapi.json")),
+          hasWebhook: existsSync(join(args.workDir, "contracts", "webhook.openapi.json")),
+          hasRef: existsSync(join(args.workDir, "reference")),
+        });
+        return baseBackend.runSession(args);
+      },
+    };
+    const res = await runDtuStage0({
+      unitsDir,
+      outDir,
+      handChecksLogged: 5,
+      backend: wrappedBackend,
+    });
+    expect(res.verdict?.verdict).toBe("PASS");
+    expect(seenContracts).toHaveLength(8);
+    for (const c of seenContracts) {
+      expect(c.hasFlagstore).toBe(true);
+      expect(c.hasWebhook).toBe(true);
+      expect(c.hasRef).toBe(false);
+    }
+  });
+
+  test("partial live backend setup settles the $23.60 SQLite lease and removes any allocated network when proxy startup fails", async () => {
+    const root = mkTmp();
+    const recordDir = join(root, "record");
+    recordApproval(recordDir, {
+      action: "init",
+      item: "stage0-test",
+      cap_micros: 23_600_000,
+      quotes: [{ words: "synthetic test ledger", by: "tests", source: "tests" }],
+      admission: "warn",
+    });
+    const sqlitePath = join(root, "ledger.sqlite");
+    const layout = loadUnitLayout(resolve("lanes/dtu-e2e/fixtures/dev-01-feature-flags"));
+    const removedNetworks: string[] = [];
+
+    const backend = createLiveStage0Backend({
+      outDir: join(root, "out"),
+      runId: "dtu-stage0-partial-test",
+      ledgerRecord: recordDir,
+      ledgerItem: "stage0-test",
+      localLedgerPath: sqlitePath,
+      totalCapMicros: 23_600_000,
+      provider: "anthropic",
+      model: STAGE0_DEFAULT_MODEL,
+      layouts: [layout],
+      docker: "docker",
+      repoRoot: resolve("."),
+      hooks: {
+        apiKey: "sk-ant-synthetic-test-key",
+        ensureImage: () => "mock-py:dev",
+        installArmImage: () => "mock-py-arm:dev",
+        createNetwork: () => ({ name: "gse-net-test-123", egress: "gse-egress-test-123", subnet: "10.99.0.0/24", proxyIp: "10.99.0.2" }),
+        removeNetwork: (n) => {
+          removedNetworks.push(n.name);
+        },
+        startProxy: () => {
+          throw new Error("simulated proxy startup failure");
+        },
+      },
+    });
+
+    await expect(backend.setup()).rejects.toThrow("simulated proxy startup failure");
+    expect(removedNetworks).toEqual(["gse-net-test-123"]);
+
+    // Because the failed setup settled the $23.60 lease to $0, an immediate retry can lease the full $23.60 without CAP_STOP
+    const local = openLocalLedger(ledgerPath(sqlitePath, {}));
+    try {
+      const retryLease = openLease(recordDir, local, {
+        item: "stage0-test",
+        run_id: "dtu-stage0-partial-test",
+        amount_micros: 23_600_000,
+      });
+      expect(retryLease.lease_id).toBeTruthy();
+      settleLease(recordDir, local, retryLease.lease_id);
+    } finally {
+      local.close();
+    }
+  });
+
+  test("runDtuStage0 runs teardown when backend.setup() throws and refuses reusing an occupied output directory", async () => {
+    const unitsDir = makeFourUnitDir();
+    const failOut = mkTmp();
+    let teardownCalled = false;
+    await expect(
+      runDtuStage0({
+        unitsDir,
+        outDir: failOut,
+        backend: {
+          async setup() {
+            throw new Error("setup exploded");
+          },
+          async runSession() {
+            throw new Error("should not run");
+          },
+          async teardown() {
+            teardownCalled = true;
+          },
+        },
+      }),
+    ).rejects.toThrow("setup exploded");
+    expect(teardownCalled).toBe(true);
+    expect(existsSync(join(failOut, "scores.jsonl"))).toBe(false);
+
+    // A second launch against an occupied live output dir MUST fail before modifying existing paid scores
+    const occupiedOut = mkTmp();
+    const first = await runDtuStage0({
+      unitsDir,
+      outDir: occupiedOut,
+      handChecksLogged: 5,
+      backend: makeStubBackend({
+        activatedUnits: new Set(["dev-01-synthetic", "dev-02-synthetic", "dev-03-synthetic"]),
+      }),
+    });
+    expect(first.verdict?.verdict).toBe("PASS");
+    const originalScores = readFileSync(join(occupiedOut, "scores.jsonl"), "utf8");
+    const originalSessions = readFileSync(join(occupiedOut, "stage0-sessions.jsonl"), "utf8");
+
+    await expect(
+      runDtuStage0({
+        unitsDir,
+        outDir: occupiedOut,
+        backend: makeStubBackend({
+          activatedUnits: new Set(["dev-01-synthetic", "dev-02-synthetic", "dev-03-synthetic"]),
+        }),
+      }),
+    ).rejects.toThrow(DtuError);
+    expect(readFileSync(join(occupiedOut, "scores.jsonl"), "utf8")).toBe(originalScores);
+    expect(readFileSync(join(occupiedOut, "stage0-sessions.jsonl"), "utf8")).toBe(originalSessions);
+
+    // Even --dry-run refuses overwriting an occupied live directory
+    await expect(runDtuStage0({ unitsDir, outDir: occupiedOut, dryRun: true })).rejects.toThrow(DtuError);
+  });
+
+  test("hand-checks bind strictly to completed run sessions and live CLI rejects pre-run --hand-checks", async () => {
+    const unitsDir = makeFourUnitDir();
+    const unrelatedHc = join(mkTmp(), "unrelated-hc.json");
+    writeFileSync(
+      unrelatedHc,
+      JSON.stringify(
+        [1, 2, 3, 4, 5].map((i) => ({
+          unit_id: "unrelated-unit-" + i,
+          arm: "none",
+          checker: "auditor",
+          verdict: "ok",
+        })),
+      ),
+    );
+
+    // Unrelated checks yield 0/5 -> INCOMPLETE
+    const resUnrelated = await runDtuStage0({
+      unitsDir,
+      outDir: mkTmp(),
+      handChecksPath: unrelatedHc,
+      backend: makeStubBackend({
+        activatedUnits: new Set(["dev-01-synthetic", "dev-02-synthetic", "dev-03-synthetic"]),
+      }),
+    });
+    expect(resUnrelated.verdict?.hand_checks_logged).toBe(0);
+    expect(resUnrelated.verdict?.verdict).toBe("INCOMPLETE");
+
+    // 5 checks matching actual sessions yield 5/5 -> PASS
+    const matchingHc = join(mkTmp(), "matching-hc.json");
+    writeFileSync(
+      matchingHc,
+      JSON.stringify([
+        { unit_id: "dev-01-synthetic", arm: "none", checker: "auditor", verdict: "ok" },
+        { unit_id: "dev-01-synthetic", arm: "gstack-dtu", checker: "auditor", verdict: "ok" },
+        { unit_id: "dev-02-synthetic", arm: "none", checker: "auditor", verdict: "ok" },
+        { unit_id: "dev-02-synthetic", arm: "gstack-dtu", checker: "auditor", verdict: "ok" },
+        { unit_id: "dev-03-synthetic", arm: "none", checker: "auditor", verdict: "ok" },
+      ]),
+    );
+    const resMatched = await runDtuStage0({
+      unitsDir,
+      outDir: mkTmp(),
+      handChecksPath: matchingHc,
+      backend: makeStubBackend({
+        activatedUnits: new Set(["dev-01-synthetic", "dev-02-synthetic", "dev-03-synthetic"]),
+      }),
+    });
+    expect(resMatched.verdict?.hand_checks_logged).toBe(5);
+    expect(resMatched.verdict?.verdict).toBe("PASS");
+
+    // Live CLI refuses --hand-checks before sessions run
+    const errs: string[] = [];
+    const code = await dtuCli(["stage0", "--units", unitsDir, "--out", mkTmp(), "--hand-checks", matchingHc], {
+      out: () => {},
+      err: (s) => errs.push(s),
+    });
+    expect(code).toBe(2);
+    expect(errs.join(" ")).toContain("E_USAGE");
+  });
+
+  test("frozen Stage-0 model/provider/expected-units and missing stage_b schema validation fail closed", async () => {
+    // 1. Alternate routable model fails pin verification
+    const badPin = verifyStage0Pins({ model: "claude-haiku-5-5", provider: "anthropic" });
+    expect(badPin.ok).toBe(false);
+    expect(badPin.problems.join(" ")).toContain("frozen");
+
+    // 2. Public CLI refuses alternate --model, --provider, or --expected-units
+    for (const badArgv of [
+      ["stage0", "--dry-run", "--out", mkTmp(), "--model", "claude-haiku-5-5"],
+      ["stage0", "--dry-run", "--out", mkTmp(), "--provider", "openrouter"],
+      ["stage0", "--dry-run", "--out", mkTmp(), "--expected-units", "2"],
+    ]) {
+      const errs: string[] = [];
+      const code = await dtuCli(badArgv, { out: () => {}, err: (s) => errs.push(s) });
+      expect(code).toBe(2);
+      expect(errs.join(" ")).toContain("E_USAGE");
+    }
+
+    // 3. Mixed/alternate model rows in evaluateStage0Gate cannot PASS
+    const baseRows = [1, 2, 3, 4].flatMap((i) =>
+      (["none", "gstack-dtu"] as const).map((arm) => ({
+        schema: "dtu-score/1" as const,
+        unit_id: "u" + i,
+        cluster: "u" + i,
+        domain: "d",
+        language: "python" as const,
+        stratum: "greenfield" as const,
+        arm,
+        model: i === 1 && arm === "none" ? "claude-haiku-5-5" : STAGE0_DEFAULT_MODEL,
+        outcomes: [],
+        axis1: makeOracleReport(0.33, 0.5, 0.4).axis1,
+        axis2: makeOracleReport(0.33, 0.5, 0.4).axis2,
+        axis3: makeAxis3(0.25),
+        axis4: makeOracleReport(0.33, 0.5, 0.4).axis4,
+        composite: { e_behavior: 0.36, axis2_invariant: 0.5, e_resilience: 0.25, composite_primary: 0.3, all_pass_binary: false },
+        stage_b: {
+          triggered: false,
+          outcome: "not_triggered" as const,
+          src_mutated_files: [],
+          pre_repair_fault_kill_rate: 0.25,
+          post_repair_fault_kill_rate: 0.25,
+          tests_deleted_count: 0,
+          stage_b_usd: 0,
+          stage_b_turns: 0,
+          stage_b_tokens: 0,
+        },
+        exposure: {
+          diagnostic_only: true as const,
+          skill_activated: arm === "gstack-dtu",
+          skill_rule_activated: arm === "gstack-dtu",
+          skill_signals: [],
+          rule_markers: [],
+          behavioral_twin_used: arm === "gstack-dtu",
+          twin_files: [],
+          manifest_has_e2e_cmd: false,
+          e2e_requests_observed: null,
+        },
+        cost: { stage_a_usd: 1.5, stage_b_usd: 0, total_usd: 1.5, time_to_first_pass_ms: 1000 },
+      })),
+    );
+    const wrongModelVerdict = evaluateStage0Gate(baseRows, { handChecksLogged: 5 });
+    expect(wrongModelVerdict.verdict).toBe("INCOMPLETE");
+    expect(wrongModelVerdict.reasons.join(" ")).toContain("claude-haiku-5-5");
+
+    // 4. Missing or null stage_b returns INCOMPLETE cleanly without throwing
+    const missingStageB = baseRows.map((r, idx) =>
+      idx === 0 ? ({ ...r, model: STAGE0_DEFAULT_MODEL, stage_b: null } as unknown as (typeof baseRows)[number]) : { ...r, model: STAGE0_DEFAULT_MODEL },
+    );
+    const missingSbVerdict = evaluateStage0Gate(missingStageB, { handChecksLogged: 5 });
+    expect(missingSbVerdict.verdict).toBe("INCOMPLETE");
+    expect(missingSbVerdict.reasons.join(" ")).toContain("stage_b");
   });
 });

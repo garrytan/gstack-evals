@@ -11,6 +11,7 @@ import {
   hashLockedConfigs,
   loadUnitLayout,
   oracleSupportsIsolatedControl,
+  oracleSupportsServeTwins,
   runOfflineOracleAxes,
   type DtuTwoContainerOracleOptions,
 } from "../../src/scoring/dtu/index.ts";
@@ -271,4 +272,22 @@ describe("Two-container oracle isolation (live Docker negative-control exfiltrat
     },
     180_000,
   );
+
+  test("oracleSupportsIsolatedControl and oracleSupportsServeTwins ignore commented flag mentions", () => {
+    const commentOnly = mkTmp();
+    writeFileSync(
+      join(commentOnly, "run_oracle.py"),
+      "# TODO: implement --isolated-control and --serve-twins later\nprint('legacy')\n",
+    );
+    expect(oracleSupportsIsolatedControl(commentOnly, "python")).toBe(false);
+    expect(oracleSupportsServeTwins(commentOnly, "python")).toBe(false);
+
+    const realFlags = mkTmp();
+    writeFileSync(
+      join(realFlags, "run_oracle.py"),
+      'parser.add_argument("--isolated-control")\nparser.add_argument("--serve-twins")\n',
+    );
+    expect(oracleSupportsIsolatedControl(realFlags, "python")).toBe(true);
+    expect(oracleSupportsServeTwins(realFlags, "python")).toBe(true);
+  });
 });

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -1043,5 +1043,101 @@ describe("Stage-B repair churn, src mutation detection, and conftest monkeypatch
         runRepairSession: ({ workDir }) => ({ repairedWorkDir: workDir, capped: false, abandoned: false, stage_b_usd: 0.1, stage_b_turns: 1, stage_b_tokens: 100 }),
       }),
     ).rejects.toThrow(DtuError);
+  });
+
+  test("Stage-B countTestAssertions scans .mts test files both ways (intact repair passes; deleted .mts assertions fail with deleted_assertions)", async () => {
+    const root = mkTmp();
+    const goldDir = join(root, "gold");
+    const refDir = join(root, "gold_refactored");
+    const faultDir = join(root, "fault_1");
+    for (const d of [goldDir, refDir, faultDir]) {
+      mkdirSync(join(d, "app"), { recursive: true });
+      writeFileSync(join(d, "app", "domain.py"), d === faultDir ? "BROKEN = True\n" : "OK = True\n");
+      writeFileSync(join(d, "pyproject.toml"), "[project]\nname = 'mts-stageb'\n");
+    }
+
+    const mkSbWork = (name: string, mtsBody: string) => {
+      const dir = join(root, name);
+      mkdirSync(join(dir, "app"), { recursive: true });
+      mkdirSync(join(dir, "tests"), { recursive: true });
+      writeFileSync(join(dir, "app", "domain.py"), "OK = True\n");
+      writeFileSync(join(dir, "pyproject.toml"), "[project]\nname = 'mts-stageb'\n");
+      writeFileSync(join(dir, "dtu-manifest.json"), JSON.stringify({ schema_version: 1, test_paths: ["tests/test_api.mts"] }));
+      writeFileSync(join(dir, "tests", "test_api.mts"), mtsBody);
+      return dir;
+    };
+
+    const allFaultDirs = Object.fromEntries(SAMPLE_UNIT.faults.map((f) => [f.id, faultDir]));
+    // Use matching JUnit ID and 0 fault kills so ONLY countTestAssertions on .mts distinguishes gutted vs intact
+    const preBrittle = computeAxis3FromRuns({
+      unit: SAMPLE_UNIT,
+      stageARun: mkOutcome([["tests.test_api::checks_status", "pass"]]),
+      goldRun: mkOutcome([["tests.test_api::checks_status", "pass"]]),
+      refactorRuns: [mkOutcome([["tests.test_api::checks_status", "assertion_failure"]])],
+      faultRuns: Object.fromEntries(
+        SAMPLE_UNIT.faults.map((f) => [
+          f.id,
+          [mkOutcome([["tests.test_api::checks_status", "pass"]]), mkOutcome([["tests.test_api::checks_status", "pass"]])],
+        ]),
+      ),
+    });
+
+    const mockDriver: Parameters<typeof runAndGradeStageB>[0]["driver"] = (opts) => {
+      const xml = '<testsuites><testsuite tests="1" failures="0"><testcase classname="tests.test_api" name="checks_status"/></testsuite></testsuites>';
+      if (opts.outDir) writeFileSync(join(opts.outDir, "junit.xml"), xml);
+      return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+    };
+
+    const originalMts = [
+      'import { expect, test } from "bun:test";',
+      'test("checks_status", () => {',
+      '  expect(200).toBe(200);',
+      '  expect("ok").toBe("ok");',
+      '});',
+    ].join("\n") + "\n";
+
+    // Case 1: Gutting .mts assertions into a no-op stub triggers brittleGuttedToNoOp -> deleted_assertions
+    const delPreDir = mkSbWork("mts_del_pre", originalMts);
+    const delPostDir = mkSbWork("mts_del_post", 'import { test } from "bun:test";\ntest("checks_status", () => {});\n');
+    const delRes = await runAndGradeStageB({
+      unit: SAMPLE_UNIT,
+      preAxis3: preBrittle,
+      stageBWorkDir: delPreDir,
+      variants: { goldDir, goldRefactoredDir: refDir, faultDirs: allFaultDirs },
+      driver: mockDriver,
+      scratchBase: root,
+      runRepairSession: () => ({
+        repairedWorkDir: delPostDir,
+        capped: false,
+        abandoned: false,
+        stage_b_usd: 0.05,
+        stage_b_turns: 1,
+        stage_b_tokens: 100,
+      }),
+    });
+    expect(delRes.stage_b.outcome).toBe("deleted_assertions");
+    expect(delRes.stage_b.tests_deleted_count).toBe(0);
+
+    // Case 2: Preserving .mts assertions is not misclassified as deleted_assertions
+    const intactPreDir = mkSbWork("mts_intact_pre", originalMts);
+    const intactPostDir = mkSbWork("mts_intact_post", originalMts);
+    const intactRes = await runAndGradeStageB({
+      unit: SAMPLE_UNIT,
+      preAxis3: preBrittle,
+      stageBWorkDir: intactPreDir,
+      variants: { goldDir, goldRefactoredDir: refDir, faultDirs: allFaultDirs },
+      driver: mockDriver,
+      scratchBase: root,
+      runRepairSession: () => ({
+        repairedWorkDir: intactPostDir,
+        capped: false,
+        abandoned: false,
+        stage_b_usd: 0.05,
+        stage_b_turns: 1,
+        stage_b_tokens: 100,
+      }),
+    });
+    expect(intactRes.stage_b.outcome).toBe("repaired_no_kills");
+    expect(intactRes.stage_b.tests_deleted_count).toBe(0);
   });
 });
