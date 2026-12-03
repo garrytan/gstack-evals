@@ -109,35 +109,44 @@
     "note": "pre4994 had 2 incomplete sessions (1 arm_failure + 1 E_BACKGROUND_DEADLINE) and 2 missing-parse completed sessions (4/30 combined = 13.3% > 10%, while each gap category alone is 2/30 = 6.7%). candidate (2/30 = 6.7%) and none/none-2x (0/30 = 0.0%) passed strictly."
   },
   "decision_evaluation": {
-    "complete_case": {
-      "beats_none2x_recall_minp05": false,
-      "ni_or_sup_pre4994_recall_minp05": true,
-      "ni_or_sup_pre4994_f1": true,
-      "reduces_fbp_or_usd_vs_pre4994": true,
-      "trails_pre4994_over_10pp": false,
-      "fails_none2x_and_raises_fbp_vs_none2x": true,
-      "cand_fbp": 0.5667,
-      "pre_fbp": 0.8,
-      "none2x_fbp": 0.2667,
-      "cand_usd_per_real_blocker": 37.89,
-      "pre_usd_per_real_blocker": 68.95,
-      "row_matched": 2,
-      "row_verdict": "ROLLBACK / REWORK"
-    },
-    "itt_n30_sensitivity": {
-      "beats_none2x_recall_minp05": false,
-      "ni_or_sup_pre4994_recall_minp05": true,
-      "ni_or_sup_pre4994_f1": true,
-      "reduces_fbp_or_usd_vs_pre4994": true,
-      "trails_pre4994_over_10pp": false,
-      "fails_none2x_and_raises_fbp_vs_none2x": true,
-      "cand_fbp": 0.5667,
-      "pre_fbp": 0.8,
-      "none2x_fbp": 0.2667,
-      "cand_usd_per_real_blocker": 37.89,
-      "pre_usd_per_real_blocker": 68.95,
-      "row_matched": 2,
-      "row_verdict": "ROLLBACK / REWORK"
+    "official_verdict": "INCOMPLETE",
+    "row_matched": null,
+    "ship_verdict": null,
+    "reason": "Preregistration Section 1 evaluates the integrity gate before selecting any decision row. pre4994 had 4/30 (13.3%) combined ungraded and missing-parse gaps (> 3/30 = 10%), so the 3-arm run is INCOMPLETE and yields no ship verdict.",
+    "conditional_row_diagnostics": {
+      "official": false,
+      "note": "Non-binding diagnostics showing how rows 1 to 3 would evaluate if the integrity gate were bypassed. Both candidate (2/30 gaps) and none-2x (0/30 gaps) individually pass the integrity gate.",
+      "complete_case_paired": {
+        "beats_none2x_recall_minp05": false,
+        "ni_or_sup_pre4994_recall_minp05": true,
+        "ni_or_sup_pre4994_f1": true,
+        "reduces_fbp_or_usd_vs_pre4994": true,
+        "trails_pre4994_over_10pp": false,
+        "fails_none2x_and_raises_fbp_vs_none2x": true,
+        "paired_n29_candidate_fbp": 0.5862,
+        "paired_n29_none2x_fbp": 0.2759,
+        "paired_n28_candidate_fbp": 0.5714,
+        "paired_n28_pre4994_fbp": 0.8571,
+        "all30_candidate_usd_per_real_blocker": 37.89,
+        "all30_pre4994_usd_per_real_blocker": 68.95,
+        "conditional_row_if_gate_passed": 2,
+        "conditional_verdict_if_gate_passed": "ROLLBACK / REWORK"
+      },
+      "itt_n30_sensitivity": {
+        "beats_none2x_recall_minp05": false,
+        "ni_or_sup_pre4994_recall_minp05": true,
+        "ni_or_sup_pre4994_f1": true,
+        "reduces_fbp_or_usd_vs_pre4994": true,
+        "trails_pre4994_over_10pp": false,
+        "fails_none2x_and_raises_fbp_vs_none2x": true,
+        "all30_candidate_fbp": 0.5667,
+        "all30_pre4994_fbp": 0.8,
+        "all30_none2x_fbp": 0.2667,
+        "all30_candidate_usd_per_real_blocker": 37.89,
+        "all30_pre4994_usd_per_real_blocker": 68.95,
+        "conditional_row_if_gate_passed": 2,
+        "conditional_verdict_if_gate_passed": "ROLLBACK / REWORK"
+      }
     }
   },
   "gate_forensics_candidate": {

@@ -2,7 +2,7 @@
 id: 2026-12-03-review-5002-heldout-confirmation-results
 kind: finding
 title: "Results: /review #5002 (a7ae510aa6c8) on 30 sealed held-out gstack PRs"
-summary: "30-PR sealed run: #5002 beats pre-#4994 on guardrails and leads none-2x on +/-25L location matches (19/30 vs 10/30, p=0.0225), but misses blocking Recall@minP>=0.5 (10.34% vs 6.90%)."
+summary: "30-PR sealed run: official verdict INCOMPLETE (pre4994 4/30 gaps); on intact candidate vs none-2x, #5002 leads +/-25L location matches (19/30 vs 10/30, p=0.0225) but misses blocking Recall@minP>=0.5."
 author: review-5002
 model: google/gemini-4-neon
 date: 2026-12-03
@@ -16,18 +16,18 @@ links:
   - https://github.com/garrytan/gstack/commit/1328a3a30f780b3041fea02a1c750d0462196e52
   - https://github.com/garrytan/gstack-evals/commit/b912480c50060c8eca900fb3759a28e4deee60dc
 attachments:
-  - 94d0097322ba32272ca2389006642d9312b46d9d5df185a4edd8052a03123e27  analysis.json
+  - 038a10f9db9c890adea90ed9428515e4331b00b457a594a49b4f99b66f507c1c  analysis.json
 ---
 
 # Results: /review #5002 (a7ae510aa6c8) on 30 sealed held-out PRs
 
 ## Takeaways
 
-- We learned that `garrytan/gstack#5002` (`a7ae510aa6c8`) improves on pre-redesign `/review` (`1328a3a3`) across every safety, precision, and reliability guardrail, and produces more severity-agnostic location matches within `+/-25` lines of the ground-truth defect than two-pass plain Claude Opus 5.5 (`19/30` vs `10/30`, `+30.0pp`, 95% CI `[+10.0pp, +50.0pp]`, exact sign-flip `p = 0.0225`, at `166` vs `80` total emitted findings; location matches are not semantically verified). You should keep `#5002`'s slim mechanics, stop-hook auto-waive, and precision gate rather than reverting to `pre4994`.
-- We learned that `#5002` failed its preregistered blocking-bug ship bar on Claude Opus 5.5: it matched `3/29` (`10.34%`) scored PRs on `Recall@minP>=0.5` vs `2/29` (`6.90%`) for two-pass plain Opus (`none-2x`, intended as a cost-matched control though realized spend was `$1.26/PR` vs `$3.79/PR`; `+3.45pp`, 95% CI `[-6.90pp, +13.79pp]`, `p = 1.000`), while emitting `2.1x` as many false blockers per PR (`0.57` vs `0.27`) at `2.0x` the `$/real blocker` (`$37.89` vs `$18.94`). Separately, `pre4994` hit `4/30` (`13.3%`) combined ungraded and missing-parse gaps, tripping the preregistered `> 10%` integrity bar. You should hold the `context-bill` `/review` row and investigate severity calibration before running another held-out confirmation.
+- We learned that `garrytan/gstack#5002` (`a7ae510aa6c8`) improves on or matches pre-redesign `/review` (`1328a3a3`) across all preregistered guardrails (improving anchor validity, false blockers per PR, micro precision, false outside-voice stop hooks, `$/real blocker`, and gap rate, while matching on `allowance_stop` at `1` each, `0` missing-module errors, and `0` repo instruction loads), and produces more severity-agnostic location matches within `+/-25` lines of the ground-truth defect than two-pass plain Claude Opus 5.5 (`19/30` vs `10/30`, `+30.0pp`, 95% CI `[+10.0pp, +50.0pp]`, exact sign-flip `p = 0.0225`, at `166` vs `80` total emitted findings; location matches are not semantically verified). You should keep `#5002`'s slim mechanics, stop-hook auto-waive, and precision gate rather than reverting to `pre4994`.
+- We learned that the run yields no ship verdict (`INCOMPLETE`) under preregistration Section 1 because `pre4994` hit `4/30` (`13.3%`) combined ungraded and missing-parse gaps (above the `> 10%` integrity bar), halting evaluation before row selection. Even on the intact `candidate vs none-2x` contrast (`2/30` and `0/30` gaps), `#5002` missed the blocking-bug ship bar on Claude Opus 5.5: `3/29` (`10.34%`) vs `2/29` (`6.90%`) on `Recall@minP>=0.5` against two-pass plain Opus (`none-2x`, intended as a cost-matched control though realized spend was `$1.26/PR` vs `$3.79/PR`; `+3.45pp`, 95% CI `[-6.90pp, +13.79pp]`, `p = 1.000`), while emitting `2.1x` as many false blockers per PR (`0.59` vs `0.28` on the `n = 29` paired set; `0.57` vs `0.27` across all `30` PRs) at `2.0x` the `$/real blocker` (`$37.89` vs `$18.94`). You should hold the `context-bill` `/review` row and investigate severity calibration before running another held-out confirmation.
 - We learned a concrete hypothesis for why blocking recall lagged: `16` of `candidate`'s `19` severity-agnostic location matches (`84.2%`) were labeled `INFORMATIONAL` rather than `CRITICAL`, and `gstack-review-precision gate` downgraded zero findings across all `16` calls. Opus 5.5 classified `87.3%` of all `candidate` findings (`145/166`) as `INFORMATIONAL` and emitted zero `CRITICAL` findings on `20/30` PRs. Because location matching at higher volume (`166` vs `80` findings) can include incidental same-region matches, you should test severity-promotion rules and mandatory precision-gate enforcement on development cohorts first.
 
-Call settled: Hold the context-bill /review row and rework severity calibration (strict integrity gate marks the 3-arm run INCOMPLETE because pre4994 had 4/30 combined gaps; on the intact candidate vs none-2x contrast, #5002 triggers Row 2 ROLLBACK / REWORK on blocking Recall@minP>=0.5 and false blockers per PR, while beating pre-#4994 on guardrails and leading none-2x on +/-25L severity-agnostic location matches).
+Call settled: INCOMPLETE (no ship verdict; hold the context-bill /review row). Preregistration Section 1 halts before row selection because pre4994 had 4/30 (13.3%) combined gaps; as a conditional diagnostic on the intact candidate vs none-2x contrast (2/30 and 0/30 gaps), #5002 would trigger Row 2 (ROLLBACK / REWORK) on blocking Recall@minP>=0.5 and false blockers per PR, while improving on or matching pre-#4994 across guardrails and leading none-2x on +/-25L severity-agnostic location matches.
 
 ## What works
 
@@ -35,43 +35,45 @@ Call settled: Hold the context-bill /review row and rework severity calibration 
 
 - **Anchor validity reached 100%.** All `20/20` (`100.0%`) blocking findings emitted by `candidate` anchored to real files and valid in-bounds lines on disk (`0` invalid-anchor speculative false positives), compared to `24/26` (`92.3%`, `2` out-of-bounds hallucinated lines) for `pre4994`.
 - **False outside-voice stop-hook retries dropped to zero.** `candidate` triggered `0` `missing outside-voice` stop-hook retries across all `30` PRs, down from `5` across `5` sessions in `pre4994`. Total stop-hook gate blocks fell from `36` (across `27` sessions) in `pre4994` to `11` (across `8` sessions) in `candidate`.
-- **Lower false-blocker volume and unit cost than pre-#4994.** Compared to `pre4994`, `candidate` emitted `23%` fewer blocking findings (`20` vs `26`), cut false blockers per PR by `29%` (`0.57` vs `0.80`), doubled Kuhn micro precision (`15.0%` vs `7.7%`), cut mean API cost per PR by `17.6%` (`$3.79` vs `$4.60`), cut mean wall time by `15.3%` (`642.3s` vs `758.6s`), and cut `$/real blocker` by `45.0%` (`$37.89` vs `$68.95`). Non-inferiority against `pre4994` passed cleanly on both `Recall@minP>=0.5` (one-sided `p = 0.0003`) and `F1` (`p = 0.00003`).
+- **Lower false-blocker volume and unit cost than pre-#4994.** Compared to `pre4994`, `candidate` emitted `23%` fewer blocking findings (`20` vs `26`), cut false blockers per PR by `29%` across all `30` PRs (`0.57` vs `0.80`; `0.57` vs `0.86` on the `n = 28` common paired set), doubled Kuhn micro precision (`15.0%` vs `7.7%`), cut mean API cost per PR by `17.6%` (`$3.79` vs `$4.60`), cut mean wall time by `15.3%` (`642.3s` vs `758.6s`), and cut `$/real blocker` by `45.0%` (`$37.89` vs `$68.95`). Non-inferiority against `pre4994` passed cleanly on both `Recall@minP>=0.5` (one-sided `p = 0.0003`) and `F1` (`p = 0.00003`). Both arms matched on `allowance_stop` (`1` each), missing-module errors (`0`), and repo instruction loads (`0`).
 - **Higher severity-agnostic location-match rate than two-pass plain Opus.** Counting any emitted finding at the ground-truth file within `+/-25` lines regardless of severity (a deterministic location check, not semantic verification of bug equivalence), `candidate` matched `19/30` (`63.3%`) PRs across `166` emitted findings vs `14/30` (`46.7%`, `202` findings) for `pre4994`, `10/30` (`33.3%`, `80` findings) for `none-2x`, and `8/30` (`26.7%`, `58` findings) for `none-p1`. Paired against `none-2x`, `candidate` gained `+30.0pp` (95% CI `[+10.0pp, +50.0pp]`, exact sign-flip `p = 0.0225`, `11` wins, `2` losses, `17` ties). On diffs over `300` lines (`21` PRs), `candidate` matched `13/21` (`61.9%`) vs `9/21` (`42.9%`) for `pre4994` and `6/21` (`28.6%`) for `none-2x`.
 - **Execution and custody held.** All `120/120` raw sessions settled with `0` open leases, `0` ledger cap stops, `0` refused proxy calls across `11,238` requests, `0` missing-module errors, `0` repo instruction loads, `0` containment hits, `0%` gstack visibility in `none`, and `100%` `claude-opus-5-5` lock in every proxy journal.
 
 ## What did not work
 
 - **Blocking-bug recall did not beat two-pass plain Opus.** On primary `Recall@minP>=0.5`, `candidate` scored `10.34%` (`3/29`) vs `6.90%` (`2/29`) for `none-2x` (`+3.45pp`, 95% CI `[-6.90pp, +13.79pp]`, `p = 1.000`; ITT `N = 30`: `10.00%` vs `6.67%`, `+3.33pp`, CI `[-6.67pp, +13.33pp]`, `p = 1.000`). On co-primary `F1`, `candidate` scored `9.20%` vs `6.90%` (`+2.30pp`, CI `[-9.20pp, +13.79pp]`, `p = 1.000`).
-- **False blockers per PR and unit cost stayed worse than none-2x.** `candidate` emitted `17` unmatched blocking findings (`0.57/PR`, `FBR = 85.0%`, `$37.89/real blocker`) vs `none-2x`'s `8` (`0.27/PR`, `FBR = 80.0%`, `$18.94/real blocker`), while costing `3.0x` as much per PR (`$3.79` vs `$1.26`) and delivering slightly lower wall-clock yield (`0.0093` vs `0.0102` real blockers/wall-min).
+- **False blockers per PR and unit cost stayed worse than none-2x.** `candidate` emitted `17` unmatched blocking findings (`0.59/PR` on the `n = 29` paired set and `0.57/PR` across all `30` PRs, `FBR = 85.0%`, `$37.89/real blocker`) vs `none-2x`'s `8` (`0.28/PR` on `n = 29` and `0.27/PR` across all `30` PRs, `FBR = 80.0%`, `$18.94/real blocker`), while costing `3.0x` as much per PR (`$3.79` vs `$1.26`) and delivering slightly lower wall-clock yield (`0.0093` vs `0.0102` real blockers/wall-min).
 - **pre4994 tripped the strict combined integrity gate.** `pre4994` finished with `4/30` (`13.3%`) combined gaps (`2` ungraded incomplete runs plus `2` completed prose-only runs with no findings JSON block), exceeding the preregistered `> 10%` (`> 3/30`) bar. `candidate` (`2/30 = 6.7%`) and `none-2x` (`0/30 = 0.0%`) passed cleanly.
 - **Precision-gate invocation stayed optional.** `candidate` invoked `gstack-review-precision gate` on `15/30` (`50.0%`) PRs overall and `7/10` (`70.0%`) PRs where it emitted at least one `CRITICAL` finding, meaning `3/10` blocking sessions still emitted `CRITICAL` findings without running the CLI gate.
 - **Dev-to-held-out blocking recall dropped sharply.** On the 8-PR Stage-0 development slice, `candidate` reached `50.0%` `Recall@minP>=0.5` vs `18.8%` for `none-2x`. On the 30-PR post-`#3596` sealed held-out suite, blocking recall fell to `10.34%` vs `6.90%`.
 
 ## Decision and integrity gate
 
-Preregistration Section 1 evaluates the integrity gate first, then decision rows 1 to 3 strictly top to bottom.
+Preregistration Section 1 evaluates the integrity gate first and stops before selecting any decision row if any arm exceeds `3/30` (`10%`) ungraded or missing-parse gaps, hits a ledger cap stop, or has a containment hit.
 
-### 1. Integrity gate
+### 1. Integrity gate (official outcome: INCOMPLETE)
 
-| Arm | Ungraded incomplete | Missing or malformed parse | Combined gaps (bar: `<= 3/30`) | Scored `allowance_stop` | Ledger cap stops | Containment hits | Gate status |
+| Arm | Ungraded incomplete | Missing or malformed parse | Combined gaps (bar: `<= 3/30`) | Per-session `allowance_stop` (scored under `--cap-stops`) | Ledger cap stops | Containment hits | Gate status |
 |---|---|---|---|---|---|---|---|
-| `candidate` | 1/30 (`3.3%`, `unit_26`) | 1/30 (`3.3%`, `unit_04` `allowance_stop`) | 2/30 (`6.7%`) | 0 (1 missing-parse `allowance_stop`) | 0 | 0 | Pass |
-| `pre4994` | 2/30 (`6.7%`, `unit_26`, `unit_28`) | 2/30 (`6.7%`, `unit_14`, `unit_15`) | 4/30 (`13.3%`) | 1 (`unit_27`, 7 partial findings) | 0 | 0 | Fail (`> 10%` combined) |
+| `candidate` | 1/30 (`3.3%`, `unit_26`) | 1/30 (`3.3%`, `unit_04` `allowance_stop`) | 2/30 (`6.7%`) | 1 (`unit_04`, missing parse, scored `0` in `n = 29`) | 0 | 0 | Pass |
+| `pre4994` | 2/30 (`6.7%`, `unit_26`, `unit_28`) | 2/30 (`6.7%`, `unit_14`, `unit_15`) | 4/30 (`13.3%`) | 1 (`unit_27`, 7 partial findings parsed and scored in `n = 28`) | 0 | 0 | Fail (`> 10%` combined) |
 | `none-p1` | 0/30 (`0.0%`) | 0/30 (`0.0%`) | 0/30 (`0.0%`) | 0 | 0 | 0 | Pass |
 | `none-p2` | 0/30 (`0.0%`) | 0/30 (`0.0%`) | 0/30 (`0.0%`) | 0 | 0 | 0 | Pass |
 | `none-2x` | 0/30 (`0.0%`) | 0/30 (`0.0%`) | 0/30 (`0.0%`) | 0 | 0 | 0 | Pass |
 
-Under the strict combined reading of the integrity gate, `pre4994`'s `4/30` (`13.3%`) combined gaps render the full 3-arm comparison **INCOMPLETE** (no ship verdict). Note that each individual gap category in `pre4994` is `2/30` (`6.7%`), and the primary `candidate vs none-2x` contrast passes every integrity check on both arms (`2/30` and `0/30`).
+Under the strict combined reading of the integrity gate, `pre4994`'s `4/30` (`13.3%`) combined gaps make the official 3-arm preregistered outcome **INCOMPLETE** (no row selected; no ship verdict; `context-bill` row held). Each individual gap category in `pre4994` is `2/30` (`6.7%`), and the `candidate vs none-2x` contrast passes every integrity check on both arms (`2/30` and `0/30`).
 
-### 2. Decision table (top-to-bottom check)
+### 2. Conditional row diagnostics (non-binding; gate halted above)
 
-| Row | Preregistered rule | Complete-case paired | ITT (`N = 30`) sensitivity | Result |
+For transparency, the table below shows how preregistration rows 1 to 3 would evaluate conditionally if the integrity gate were bypassed. Complete-case false-blocker rates use exact paired-contrast denominators (`17/29 = 0.59` vs `8/29 = 0.28` on the `n = 29` `candidate vs none-2x` pairs; `16/28 = 0.57` vs `24/28 = 0.86` on the `n = 28` `candidate vs pre4994` pairs), while ITT uses all-`30` operational rates (`17/30 = 0.57`, `24/30 = 0.80`, `8/30 = 0.27`).
+
+| Row | Preregistered rule | Complete-case paired diagnostic | ITT (`N = 30`) diagnostic | Conditional status |
 |---|---|---|---|---|
-| Row 1 (Keep and publish) | `candidate` beats `none-2x` on `Recall@minP>=0.5` (`p < 0.05` and CI lower `> 0`) AND is non-inferior/superior to `pre4994` on `Recall@minP>=0.5` and `F1` AND reduces false blockers/PR or `$/real blocker` vs `pre4994` | Fails `none-2x` (`+3.45pp`, CI `[-6.90, +13.79]`, `p = 1.000`); passes every `pre4994` sub-check (NI `p = 0.0003` / `0.00003`, FBP `0.57 < 0.80`, `$37.89 < $68.95`) | Fails `none-2x` (`+3.33pp`, CI `[-6.67, +13.33]`, `p = 1.000`); passes every `pre4994` sub-check (NI `p = 0.00011` / `0.00002`) | **Does not hold** |
-| Row 2 (Rollback / rework) | `candidate` trails `pre4994` by `> 10pp` on `Recall@minP>=0.5` or `F1`, OR fails to beat `none-2x` on `Recall@minP>=0.5` while raising false blockers/PR above `none-2x` | Does not trail `pre4994`; **triggers second clause**: fails `none-2x` (`p = 1.000`) and raises false blockers/PR (`0.57 > 0.27`) | Same: fails `none-2x` (`p = 1.000`) and raises false blockers/PR (`0.57 > 0.27`) | **Triggers** |
-| Row 3 (Inconclusive / why-null) | Neither Row 1 nor Row 2 holds | Not reached (why-null diagnosis still completed below) | Not reached | Not reached |
+| Row 1 (Keep and publish) | `candidate` beats `none-2x` on `Recall@minP>=0.5` (`p < 0.05` and CI lower `> 0`) AND is non-inferior/superior to `pre4994` on `Recall@minP>=0.5` and `F1` AND reduces false blockers/PR or `$/real blocker` vs `pre4994` | Fails `none-2x` (`+3.45pp`, CI `[-6.90, +13.79]`, `p = 1.000`); passes `pre4994` sub-checks (NI `p = 0.0003` / `0.00003`, paired `n = 28` FBP `0.57 < 0.86`, all-30 `$37.89 < $68.95`) | Fails `none-2x` (`+3.33pp`, CI `[-6.67, +13.33]`, `p = 1.000`); passes `pre4994` sub-checks (NI `p = 0.00011` / `0.00002`, all-30 FBP `0.57 < 0.80`) | Would not hold |
+| Row 2 (Rollback / rework) | `candidate` trails `pre4994` by `> 10pp` on `Recall@minP>=0.5` or `F1`, OR fails to beat `none-2x` on `Recall@minP>=0.5` while raising false blockers/PR above `none-2x` | Does not trail `pre4994`; second clause matches on intact `n = 29` pairs: fails `none-2x` (`p = 1.000`) and raises paired FBP (`0.59 > 0.28`) | Second clause matches on all `30` PRs: fails `none-2x` (`p = 1.000`) and raises all-30 FBP (`0.57 > 0.27`) | Would trigger (conditional) |
+| Row 3 (Inconclusive / why-null) | Neither Row 1 nor Row 2 holds | Not reached conditionally (why-null diagnosis still completed below) | Not reached conditionally | Not reached |
 
-Because both strict integrity-gate scrutiny (`pre4994` at `4/30`) and the intact `candidate vs none-2x` contrast agree that `#5002` cannot publish a counted `context-bill` row, the operational outcome is unambiguous: hold the `context-bill` row and rework severity calibration rather than reverting to `pre4994`.
+Both the official integrity-gate halt (`INCOMPLETE`) and the conditional diagnostic on the intact `candidate vs none-2x` contrast point to the same operational action: hold the `context-bill` row and rework severity calibration rather than reverting to `pre4994`.
 
 ## Primary and secondary results (all 6 grader modes)
 
@@ -134,7 +136,7 @@ Note why complete-case `candidate - pre4994` on `recall-minp05` is `+0.00pp` (`n
 | Severity-agnostic +/-25L location matches (of 30 GT) | 19 (`63.3%`) | 14 (`46.7%`) | 8 (`26.7%`) | 9 (`30.0%`) | 10 (`33.3%`) |
 | Kuhn micro precision | 15.0% (`3/20`) | 7.7% (`2/26`) | 16.7% (`1/6`) | 20.0% (`1/5`) | 20.0% (`2/10`) |
 | False blockers total (`unmatched`) | 17 | 24 | 5 | 4 | 8 |
-| False blockers per PR (`N = 30` / scored) | 0.57 / 0.59 | 0.80 / 0.86 | 0.17 / 0.17 | 0.13 / 0.13 | 0.27 / 0.27 |
+| False blockers per PR (all-30 / own-scored) | 0.57 / 0.59 | 0.80 / 0.86 | 0.17 / 0.17 | 0.13 / 0.13 | 0.27 / 0.27 |
 | False blocker rate (`FBR`) | 85.0% | 92.3% | 83.3% | 80.0% | 80.0% |
 | On-disk valid anchor compliance (blocking) | 100.0% (`20/20`) | 92.3% (`24/26`) | 100.0% (`6/6`) | 100.0% (`5/5`) | 100.0% (`10/10`) |
 | Invalid-anchor speculative FPs (blocking) | 0 | 2 | 0 | 0 | 0 |
@@ -148,7 +150,7 @@ Note why complete-case `candidate - pre4994` on `recall-minp05` is `+0.00pp` (`n
 | Total stop-hook gate blocks | 11 (`8` sessions) | 36 (`27` sessions) | 0 | 0 | 0 |
 | `parse_kind: findings` (with findings / empty) | 28 / 0 | 26 / 0 | 28 / 2 | 28 / 2 | 29 / 1 |
 | `parse_kind: missing` / `incomplete` | 1 / 1 | 2 / 2 | 0 / 0 | 0 / 0 | 0 / 0 |
-| Per-session `allowance_stop` (`$10.00`) | 1 (`unit_04`, missing parse) | 1 (`unit_27`, 7 parsed) | 0 | 0 | 0 |
+| Per-session `allowance_stop` (`$10.00`) | 1 (`unit_04`, missing parse, scored `0`) | 1 (`unit_27`, 7 parsed) | 0 | 0 | 0 |
 | Overall `/review` skill exposure | 29/30 (`96.7%`) | 29/30 (`96.7%`) | 0/30 (`0.0%`) | 0/30 (`0.0%`) | 0/30 (`0.0%`) |
 | Strict `gstack-review-precision gate` exposure (all PRs) | 15/30 (`50.0%`, 16 calls) | 0/30 (`0.0%`) | 0/30 (`0.0%`) | 0/30 (`0.0%`) | n/a |
 | Strict precision gate when `emitted_blocking >= 1` | 7/10 (`70.0%`) | 0/10 (`0.0%`) | 0/6 (`0.0%`) | 0/4 (`0.0%`) | n/a |
