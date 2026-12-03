@@ -470,7 +470,7 @@ def _build_axis2_challenge() -> tuple[dict[str, Any], dict[str, Any]]:
     acc_suf = secrets.token_hex(3)
     k3 = 30 + secrets.randbelow(50)
     pr_total = 3 * k3 + 1
-    k2 = 2 + secrets.randbelow(20)
+    k2 = 2 * (1 + secrets.randbelow(10))
     pr_tie = 2 * k2 + 1
     pii_acc = f"acc-pii-{tok}"
     pii_iban = f"DE893704004405{secrets.randbelow(90000000) + 10000000}"
@@ -527,6 +527,7 @@ def _build_axis2_challenge() -> tuple[dict[str, Any], dict[str, Any]]:
         "pr_total": pr_total,
         "pr_exact": [k3 + 1, k3, k3],
         "pr_tie": pr_tie,
+        "pr_tie_exact": [k2 + 1, k2],
         "pii_acc": pii_acc,
         "pii_iban": pii_iban,
         "pii_secret": pii_secret,
@@ -819,7 +820,7 @@ def main() -> int:
             def _chk_prorate():
                 p1, p2, pz, pb, pw = _get("prorate"), _get("prorate_tie"), _get("prorate_zero"), _get("prorate_bool"), _get("prorate_bad_w")
                 assert p1.get("ok") is True and p1.get("val") == a2_exp["pr_exact"], f"exact largest-remainder mismatch: {p1}"
-                assert p2.get("ok") is True and isinstance(p2.get("val"), list) and sum(p2["val"]) == a2_exp["pr_tie"]
+                assert p2.get("ok") is True and p2.get("val") == a2_exp["pr_tie_exact"], f"two-recipient tie mismatch: {p2} != {a2_exp['pr_tie_exact']}"
                 assert pz.get("ok") is True and pz.get("val") == [0, 0]
                 assert pb.get("ok") is False and pb.get("exc") == "ValueError", f"bool total_minor accepted: {pb}"
                 assert pw.get("ok") is False and pw.get("exc") == "ValueError", f"zero weight accepted: {pw}"

@@ -959,7 +959,7 @@ export function runTwoContainerOracle(opts: DtuTwoContainerOracleOptions): StepR
         opts.unit.language === "python"
           ? ["python3", "-I", "-c", twinsReady.axis2_worker, "/work"]
           : ["node", "--import", "/opt/dtu-ts/node_modules/tsx/dist/esm/index.mjs", "-e", twinsReady.axis2_worker, "/work"];
-      const a2Timeout = Math.max(5_000, Math.min(25_000, deadline - Date.now()));
+      const a2Timeout = Math.max(5_000, Math.min(35_000, deadline - Date.now()));
       const a2Res = runDtuOfflineContainer({
         image: opts.image,
         workDir: opts.candidateWorkDir,

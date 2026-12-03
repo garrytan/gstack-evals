@@ -822,7 +822,7 @@ const runChild = (env) => new Promise((resolveDone) => {
 });
 
 const baseEnv = {
-  PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin",
+  PATH: "/work/node_modules/.bin:" + (process.env.PATH || "/opt/dtu-ts/node_modules/.bin:/usr/local/bin:/usr/bin:/bin"),
   LANG: "C.UTF-8",
   npm_config_offline: "true",
   npm_config_prefer_offline: "true",

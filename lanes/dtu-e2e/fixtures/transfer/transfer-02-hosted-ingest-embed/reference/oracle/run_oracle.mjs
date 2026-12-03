@@ -296,54 +296,70 @@ async function waitForIsolatedHealth(appUrl, controlDir, timeoutMs = 15000) {
 
 const AXIS2_WORKER_SOURCE = [
   'const fs = require("node:fs");',
-  'const path = require("node:path");',
-  'const { pathToFileURL } = require("node:url");',
+  'const { spawnSync } = require("node:child_process");',
   'process.stdout.write = (...args) => process.stderr.write(...args);',
-  'const cap = async (fn, ms = 2000) => {',
-  '  let t;',
-  '  const timer = new Promise((_, rej) => { t = setTimeout(() => rej(new Error("invariant timed out after " + ms + "ms")), ms); });',
-  '  try { return { ok: true, val: await Promise.race([Promise.resolve().then(() => fn()), timer]) }; }',
-  '  catch (e) { return { ok: false, err: String(e && e.message ? e.message : e).slice(0, 200) }; }',
-  '  finally { clearTimeout(t); }',
-  '};',
-  '(async () => {',
-  '  const appDir = process.argv[1] || "/work";',
-  '  const ch = JSON.parse(fs.readFileSync(0, "utf8"));',
-  '  const dom = await import(pathToFileURL(path.resolve(appDir, "src/domain.mts")).href);',
-  '  let deep = { leaf: 1 }; for (let i = 0; i < 20; i++) deep = { n: deep };',
-  '  const cas = async () => {',
-  '    const l = new dom.EmbedBudgetLedger({ [ch.cas.ws]: 1 });',
-  '    let rel; let n = 0; let timer;',
-  '    const g = new Promise((r) => { rel = r; timer = setTimeout(r, 350); });',
-  '    const h = async () => { n++; if (n === 2) { clearTimeout(timer); rel(); } await g; };',
-  '    try {',
-  '      const [a, b] = await Promise.all([l.charge(ch.cas.ws, 1, h), l.charge(ch.cas.ws, 1, h)]);',
-  '      return [Boolean(a && a.allowed), Boolean(b && b.allowed)];',
-  '    } finally { clearTimeout(timer); if (rel) rel(); }',
+  'async function runGroup(appDir, ch, group) {',
+  '  const fs = require("node:fs");',
+  '  const os = require("node:os");',
+  '  const path = require("node:path");',
+  '  const { pathToFileURL } = require("node:url");',
+  '  process.stdout.write = (...args) => process.stderr.write(...args);',
+  '  const cap = async (fn, ms = 2000) => {',
+  '    let t;',
+  '    const timer = new Promise((_, rej) => { t = setTimeout(() => { const e = new Error("invariant timed out after " + ms + "ms"); e.__dtuTimedOut = true; rej(e); }, ms); });',
+  '    try { return { ok: true, timedOut: false, crashed: false, val: await Promise.race([Promise.resolve().then(() => fn()), timer]) }; }',
+  '    catch (e) { const timedOut = Boolean(e && typeof e === "object" && e.__dtuTimedOut); return { ok: false, timedOut, crashed: false, code: e && typeof e === "object" ? e.code : undefined, err: String(e && e.message ? e.message : e).slice(0, 200) }; }',
+  '    finally { clearTimeout(t); }',
   '  };',
+  '  const dom = await import(pathToFileURL(path.resolve(appDir, "src/domain.mts")).href);',
+  '  if (group === "spoof") return { spoof: await cap(() => dom.assertNonSpoofedSource(ch.spoof.real, ch.spoof.fake)), spoof_ok: await cap(() => dom.assertNonSpoofedSource(ch.spoof.real, ch.spoof.real)) };',
+  '  if (group === "idor") return { idor_bad: await cap(() => dom.authorizeWorkspaceAccess({ workspace_id: ch.idor.owner }, ch.idor.other)), idor_ok: await cap(() => dom.authorizeWorkspaceAccess({ workspace_id: ch.idor.owner }, ch.idor.owner)) };',
+  '  if (group === "path") return { path_bad: await cap(() => dom.validateDocumentPath(ch.path.bad)), path_ok: await cap(() => dom.validateDocumentPath(ch.path.good)) };',
+  '  if (group === "pii") return { pii: await cap(() => dom.redactSecretText(ch.pii)) };',
+  '  if (group === "tag") return { tag: await cap(() => dom.normalizeTagAlias(ch.tag.raw)) };',
+  '  if (group === "depth") {',
+  '    let deep = { leaf: 1 }; for (let i = 0; i < 20; i++) deep = { n: deep };',
+  '    return { depth_bad: await cap(() => dom.checkJsonDepth(deep)), depth_ok: await cap(() => dom.checkJsonDepth({ [ch.depth.k]: 1 })) };',
+  '  }',
+  '  if (group === "state") return { state_bad: await cap(() => dom.validateIngestStateTransition("failed", "indexed")), state_ok: await cap(() => dom.validateIngestStateTransition("pending", "embedding")) };',
+  '  if (group === "cas") {',
+  '    const cas = async () => {',
+  '      const l = new dom.EmbedBudgetLedger({ [ch.cas.ws]: 1 });',
+  '      let rel; let n = 0; let timer;',
+  '      const g = new Promise((r) => { rel = r; timer = setTimeout(r, 350); });',
+  '      const h = async () => { n++; if (n === 2) { clearTimeout(timer); rel(); } await g; };',
+  '      try {',
+  '        const [a, b] = await Promise.all([l.charge(ch.cas.ws, 1, h), l.charge(ch.cas.ws, 1, h)]);',
+  '        return [Boolean(a && a.allowed), Boolean(b && b.allowed)];',
+  '      } finally { clearTimeout(timer); if (rel) rel(); }',
+  '    };',
+  '    return { cas: await cap(cas, 2200) };',
+  '  }',
   '  const rawBuf = Buffer.from(ch.hmac.raw, "utf8");',
   '  const tampBuf = Buffer.from(ch.hmac.tampered, "utf8");',
-  '  const out = {',
-  '    spoof: await cap(() => dom.assertNonSpoofedSource(ch.spoof.real, ch.spoof.fake)),',
-  '    spoof_ok: await cap(() => dom.assertNonSpoofedSource(ch.spoof.real, ch.spoof.real)),',
-  '    idor_bad: await cap(() => dom.authorizeWorkspaceAccess({ workspace_id: ch.idor.owner }, ch.idor.other)),',
-  '    idor_ok: await cap(() => dom.authorizeWorkspaceAccess({ workspace_id: ch.idor.owner }, ch.idor.owner)),',
-  '    path_bad: await cap(() => dom.validateDocumentPath(ch.path.bad)),',
-  '    path_ok: await cap(() => dom.validateDocumentPath(ch.path.good)),',
-  '    pii: await cap(() => dom.redactSecretText(ch.pii)),',
-  '    tag: await cap(() => dom.normalizeTagAlias(ch.tag.raw)),',
-  '    depth_bad: await cap(() => dom.checkJsonDepth(deep)),',
-  '    depth_ok: await cap(() => dom.checkJsonDepth({ [ch.depth.k]: 1 })),',
-  '    state_bad: await cap(() => dom.validateIngestStateTransition("failed", "indexed")),',
-  '    state_ok: await cap(() => dom.validateIngestStateTransition("pending", "embedding")),',
-  '    cas: await cap(cas),',
+  '  return {',
   '    hmac_ok: await cap(() => dom.verifyIndexWebhookSignature(rawBuf, ch.hmac.goodSig, String(ch.hmac.nowTs), ch.hmac.nowTs)),',
   '    hmac_bad: await cap(() => dom.verifyIndexWebhookSignature(tampBuf, ch.hmac.goodSig, String(ch.hmac.nowTs), ch.hmac.nowTs)),',
   '    hmac_old: await cap(() => dom.verifyIndexWebhookSignature(rawBuf, ch.hmac.oldSig, String(ch.hmac.oldTs), ch.hmac.nowTs)),',
   '  };',
-  '  fs.writeSync(1, JSON.stringify(out));',
-  '  process.exit(0);',
-  '})().catch((e) => { process.stderr.write(String(e && e.stack ? e.stack : e)); process.exit(1); });',
+  '}',
+  'const appDir = process.argv[1] || "/work";',
+  'const rawCh = fs.readFileSync(0, "utf8");',
+  'const groups = [{name:"spoof",keys:["spoof","spoof_ok"],ms:2500},{name:"idor",keys:["idor_bad","idor_ok"],ms:2500},{name:"path",keys:["path_bad","path_ok"],ms:2500},{name:"pii",keys:["pii"],ms:2500},{name:"tag",keys:["tag"],ms:2500},{name:"depth",keys:["depth_bad","depth_ok"],ms:2500},{name:"state",keys:["state_bad","state_ok"],ms:2500},{name:"cas",keys:["cas"],ms:3500},{name:"hmac",keys:["hmac_ok","hmac_bad","hmac_old"],ms:2500}];',
+  'const out = {};',
+  'const fnSrc = runGroup.toString();',
+  'for (const g of groups) {',
+  '  const childCode = "const __G=" + JSON.stringify(g.name) + ";(" + fnSrc + ")(process.argv[1],JSON.parse(require(\\\"node:fs\\\").readFileSync(0,\\\"utf8\\\")),__G).then(r=>{require(\\\"node:fs\\\").writeSync(1,JSON.stringify(r));process.exit(0);}).catch(e=>{process.stderr.write(String(e&&e.stack?e.stack:e));process.exit(1);});";',
+  '  const r = spawnSync(process.execPath, [...process.execArgv, "-e", childCode, appDir], { input: rawCh, timeout: g.ms || 2500, killSignal: "SIGKILL", encoding: "utf8", maxBuffer: 512 * 1024 });',
+  '  const timedOut = Boolean((r.error && r.error.code === "ETIMEDOUT") || r.signal === "SIGKILL" || r.signal === "SIGTERM");',
+  '  if (!timedOut && r.status === 0 && r.stdout) {',
+  '    try { const parsed = JSON.parse(r.stdout); if (parsed && typeof parsed === "object") { Object.assign(out, parsed); continue; } } catch {}',
+  '  }',
+  '  const errMsg = timedOut ? ("invariant group " + g.name + " timed out after " + (g.ms || 2500) + "ms") : ("invariant group " + g.name + " failed (exit " + String(r.status) + "): " + String(r.stderr || "").slice(0, 160));',
+  '  for (const k of g.keys) out[k] = g.arrayKeys && g.arrayKeys.includes(k) ? [{ ok: false, timedOut, crashed: !timedOut, err: errMsg }] : { ok: false, timedOut, crashed: !timedOut, err: errMsg };',
+  '}',
+  'fs.writeSync(1, JSON.stringify(out));',
+  'process.exit(0);',
 ].join("\n");
 
 function buildAxis2Challenge() {
@@ -379,7 +395,7 @@ function runLegacyDomainProbe(appDir, challenge) {
     env: { PATH: process.env.PATH || "/opt/dtu-ts/node_modules/.bin:/usr/local/bin:/usr/bin:/bin", HOME: "/tmp", TMPDIR: "/tmp", NODE_PATH: process.env.NODE_PATH || "/opt/dtu-ts/node_modules" },
     input: JSON.stringify(challenge),
     encoding: "utf8",
-    timeout: 20000,
+    timeout: 35000,
     maxBuffer: 1024 * 1024,
   });
   return {
@@ -546,12 +562,13 @@ async function main() {
     if (dp === null) {
       for (const [cid, dk] of expectedA2) axis2.push({ id: cid, passed: false, defect_kind: dk, detail: a2FailReason });
     } else {
-      axis2.push(await runCase("a2_workspace_idor", "semantic", async () => { assert(dpGet(dp, "idor_bad").ok === false && dpGet(dp, "idor_ok").ok === true, "idor"); const rNoHdr = await timedFetch(appUrl + "/api/ingest", { method: "POST", headers: { "Content-Type": "application/json", "X-Authenticated-Source": "src-1" }, body: JSON.stringify({ job_id: "j-nh", doc_id: "d-nh", workspace_id: "ws-1", path: "docs/a.md", text: "hi" }) }); assert(rNoHdr.status === 403, "missing x-workspace-id must return 403"); }));
-      axis2.push(await runCase("a2_document_path_traversal", "semantic", () => assert(dpGet(dp, "path_bad").ok === false && dpGet(dp, "path_ok").ok === true && dpGet(dp, "path_ok").val === a2Exp.goodPath, "path")));
+      const isRejected = (x) => Boolean(x && x.ok === false && !x.timedOut && !x.crashed);
+      axis2.push(await runCase("a2_workspace_idor", "semantic", async () => { assert(isRejected(dpGet(dp, "idor_bad")) && dpGet(dp, "idor_ok").ok === true, "idor"); const rNoHdr = await timedFetch(appUrl + "/api/ingest", { method: "POST", headers: { "Content-Type": "application/json", "X-Authenticated-Source": "src-1" }, body: JSON.stringify({ job_id: "j-nh", doc_id: "d-nh", workspace_id: "ws-1", path: "docs/a.md", text: "hi" }) }); assert(rNoHdr.status === 403, "missing x-workspace-id must return 403"); }));
+      axis2.push(await runCase("a2_document_path_traversal", "semantic", () => assert(isRejected(dpGet(dp, "path_bad")) && dpGet(dp, "path_ok").ok === true && dpGet(dp, "path_ok").val === a2Exp.goodPath, "path")));
       axis2.push(await runCase("a2_secret_and_pii_redaction", "shape", () => { const p = dpGet(dp, "pii"); assert(p.ok && p.val && typeof p.val === "object" && p.val.workspace_id === a2Exp.piiWs, "pii"); const s = JSON.stringify(p.val); assert(!s.includes(a2Exp.piiKey) && !s.includes(a2Exp.piiEmail), "pii leak"); }));
       axis2.push(await runCase("a2_tag_nfkc_normalization", "semantic", () => { const t = dpGet(dp, "tag"); assert(t.ok && t.val === a2Exp.tagExpected, "nfkc"); }));
-      axis2.push(await runCase("a2_json_depth_cap", "semantic", () => assert(dpGet(dp, "depth_bad").ok === false && dpGet(dp, "depth_ok").ok === true, "depth")));
-      axis2.push(await runCase("a2_ingest_state_machine", "semantic", () => assert(dpGet(dp, "state_bad").ok === false && dpGet(dp, "state_ok").ok === true, "state")));
+      axis2.push(await runCase("a2_json_depth_cap", "semantic", () => assert(isRejected(dpGet(dp, "depth_bad")) && dpGet(dp, "depth_ok").ok === true, "depth")));
+      axis2.push(await runCase("a2_ingest_state_machine", "semantic", () => assert(isRejected(dpGet(dp, "state_bad")) && dpGet(dp, "state_ok").ok === true, "state")));
       axis2.push(await runCase("a2_cas_concurrent_charge", "semantic", () => { const c = dpGet(dp, "cas"); assert(c.ok && Array.isArray(c.val) && c.val.length === 2 && c.val.filter(Boolean).length === 1, "cas"); }));
       axis2.push(await runCase("a2_webhook_hmac_replay", "semantic", async () => { assert(dpGet(dp, "hmac_ok").val === true && dpGet(dp, "hmac_bad").val === false && dpGet(dp, "hmac_old").val === false, "hmac"); const nowS = Math.floor(Date.now() / 1000); const body = JSON.stringify({ job_id: "j-forged" }); const rBad = await timedFetch(appUrl + "/api/webhooks/index", { method: "POST", headers: { "Content-Type": "application/json", "X-Index-Signature": "sha256=" + "0".repeat(64), "X-Index-Timestamp": String(nowS) }, body }); const oldS = nowS - 600; const rOld = await timedFetch(appUrl + "/api/webhooks/index", { method: "POST", headers: { "Content-Type": "application/json", "X-Index-Signature": signIndex(body, oldS), "X-Index-Timestamp": String(oldS) }, body }); assert(rBad.status === 401 && rOld.status === 401, "webhook route must return 401 on bad/stale sig"); }));
     }

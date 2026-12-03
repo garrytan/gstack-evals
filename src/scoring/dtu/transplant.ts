@@ -352,35 +352,44 @@ export function normalizeE2eCommand(command: readonly string[], language: DtuUni
   return cmd;
 }
 
+function hasCustomPytestAddopts(workDir: string | undefined): boolean {
+  if (!workDir) return false;
+  for (const name of ["pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini"]) {
+    const raw = readBoundedRegularFileNoFollow(join(workDir, name), 64 * 1024);
+    if (!raw) continue;
+    if (name === "pyproject.toml") {
+      const sec = /\[tool\.pytest\.ini_options\]([\s\S]*?)(?:\n\[|$)/.exec(raw);
+      if (sec && /^\s*addopts\s*=\s*(?!""\s*$|''\s*$|\[\s*\]\s*$).+/m.test(sec[1]!)) return true;
+    } else if (/^\s*addopts\s*[:=]\s*\S/m.test(raw)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
- * Detects when manifest.e2e_cmd solely re-invokes the same test runner (vitest / pytest) over paths
- * already covered by manifest.test_paths with no config/filter-changing flags, preventing 21x duplicate
- * multi-process test runs across stage_a, gold, gold_refactored, and fault variants.
+ * Detects when manifest.e2e_cmd solely re-invokes the same test runner (vitest / pytest) over the
+ * exact same selectors already listed in manifest.test_paths with no config/filter-changing flags,
+ * preventing 21x duplicate multi-process test runs across stage_a, gold, gold_refactored, and fault variants.
+ * Requires exact normalized selector membership (never prefix matching, which can drop files under
+ * runner-ignored directories like pytest's default norecursedirs) and skips deduplication when Python
+ * pytest config defines custom addopts that the grader's `-o addopts=` clears.
  */
 export function isRedundantE2eCommand(
   language: DtuUnitMeta["language"],
   testPaths: readonly string[],
   e2eCmd: readonly string[] | undefined,
+  workDir?: string,
 ): boolean {
   if (!e2eCmd || e2eCmd.length === 0 || testPaths.length === 0) return false;
-  const coveredRoots = testPaths.map(cleanRelArg).filter(Boolean);
-  if (coveredRoots.length === 0) return false;
-
-  const matchesDefaultDiscovery = (cleanPath: string): boolean => {
-    const base = cleanPath.slice(cleanPath.lastIndexOf("/") + 1);
-    if (!/\.[A-Za-z0-9]+$/.test(base)) return true; // directory target shares runner discovery rules
-    if (language === "python") {
-      return /^test_.*\.py$/.test(base) || /_test\.py$/.test(base);
-    }
-    return /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(base);
-  };
+  const coveredSet = new Set(testPaths.map(cleanRelArg).filter(Boolean));
+  if (coveredSet.size === 0) return false;
+  if (language === "python" && hasCustomPytestAddopts(workDir)) return false;
 
   const isCovered = (target: string): boolean => {
     const clean = cleanRelArg(target);
     if (!clean || clean === "." || clean.startsWith("/") || clean.includes("..")) return false;
-    return coveredRoots.some(
-      (root) => clean === root || (clean.startsWith(root + "/") && matchesDefaultDiscovery(clean)),
-    );
+    return coveredSet.has(clean);
   };
 
   const cmd = normalizeE2eCommand(e2eCmd, language);
@@ -493,18 +502,11 @@ export function runGraderOnStagedVariant(opts: {
   // testcase (status "error", never passing or killing) alongside valid executed tests in sibling
   // files; preserve valid pass/assertion_failure cases while treating all-error runs as collectionError.
   const hasValidTestOutcomes = parsed.cases.some((c) => c.status === "pass" || c.status === "assertion_failure");
-  const pytestPartialCollectionOk =
-    opts.unit.language === "python" &&
-    res.exitCode === 2 &&
-    hasJunit &&
-    !reportTamperError &&
-    hasValidTestOutcomes;
   const pytestNonTestExit =
     opts.unit.language === "python" &&
     res.exitCode !== null &&
     res.exitCode !== 0 &&
-    res.exitCode !== 1 &&
-    !pytestPartialCollectionOk;
+    res.exitCode !== 1;
   const missingReportOnFailure = res.exitCode !== 0 && parsed.cases.length === 0;
   const onlyCollectionErrors = parsed.suiteErrors > 0 && !hasValidTestOutcomes && res.exitCode !== 0;
   const collectionError =
@@ -544,10 +546,12 @@ export function runGraderOnStagedVariant(opts: {
   // indivisible opaque test case. Subject-controlled exits (e.g. 126/127 typo) mark dtu::e2e_cmd
   // as "error" without voiding the unit; timeouts/OOM/ENOBUFS set infraError (for gold/refactor
   // retries) while leaving harnessInfraError false (so fault hangs/OOMs count as non-kills).
-  const skipDuplicateE2e =
-    !collectionError &&
-    parsed.cases.length > 0 &&
-    isRedundantE2eCommand(opts.unit.language, opts.manifest.test_paths, opts.manifest.e2e_cmd);
+  const skipDuplicateE2e = isRedundantE2eCommand(
+    opts.unit.language,
+    opts.manifest.test_paths,
+    opts.manifest.e2e_cmd,
+    opts.staged.workDir,
+  );
   if (
     opts.manifest.e2e_cmd &&
     opts.manifest.e2e_cmd.length > 0 &&
@@ -556,17 +560,21 @@ export function runGraderOnStagedVariant(opts: {
     !skipDuplicateE2e
   ) {
     const e2eCmd = normalizeE2eCommand(opts.manifest.e2e_cmd, opts.unit.language);
+    const e2eEnv: Record<string, string> = {
+      PYTHONPATH: "/work",
+      ...(opts.unit.language === "typescript"
+        ? { PATH: "/work/node_modules/.bin:/opt/dtu-ts/node_modules/.bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" }
+        : {}),
+    };
     const e2eRes = driver({
       image: opts.image,
       workDir: opts.staged.workDir,
       outDir: opts.staged.outDir,
       command: e2eCmd,
       roMounts: opts.staged.roMounts,
-      timeoutMs: opts.e2eTimeoutMs ?? opts.timeoutMs,
+      timeoutMs: opts.e2eTimeoutMs ?? Math.min(opts.timeoutMs, DEFAULT_E2E_CMD_TIMEOUT_MS),
       docker: opts.docker,
-      env: {
-        PYTHONPATH: "/work",
-      },
+      env: e2eEnv,
     });
     const e2eEnobufs = Boolean(e2eRes.error && /\bENOBUFS\b/i.test(e2eRes.error));
     const e2eDriverError = Boolean(e2eRes.error) && !e2eRes.timedOut && !e2eEnobufs;
@@ -886,7 +894,7 @@ export function gradeAxis3Transplant(opts: TransplantGradeOptions): Axis3Result 
 
   const image = opts.image ?? (opts.driver ? "mock-dtu-image" : ensureDtuImage(opts.unit.language, { docker: opts.docker }).tag);
   const timeoutMs = opts.timeoutMs ?? DEFAULT_VARIANT_TIMEOUT_MS;
-  const e2eTimeoutMs = opts.e2eTimeoutMs ?? opts.timeoutMs ?? DEFAULT_E2E_CMD_TIMEOUT_MS;
+  const e2eTimeoutMs = opts.e2eTimeoutMs ?? Math.min(timeoutMs, DEFAULT_E2E_CMD_TIMEOUT_MS);
   const refactorReps = opts.refactorReps ?? 3;
   const faultReps = opts.faultReps ?? 2;
 

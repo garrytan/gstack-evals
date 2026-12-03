@@ -305,7 +305,7 @@ export async function runAndGradeStageB(opts: RunStageBOptions): Promise<{
   const manifest = parseDtuManifest(manifestJson, opts.unit.test_roots);
   const image = opts.image ?? (opts.driver ? "mock-dtu-image" : ensureDtuImage(opts.unit.language, { docker: opts.docker }).tag);
   const timeoutMs = opts.timeoutMs ?? DEFAULT_VARIANT_TIMEOUT_MS;
-  const e2eTimeoutMs = opts.timeoutMs ?? DEFAULT_E2E_CMD_TIMEOUT_MS;
+  const e2eTimeoutMs = Math.min(timeoutMs, DEFAULT_E2E_CMD_TIMEOUT_MS);
 
   const runOnVariant = (variantDir: string): VariantRunOutcome => {
     const runOnce = (): VariantRunOutcome => {

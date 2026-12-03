@@ -399,15 +399,69 @@ describe("Dual diagnostic exposure telemetry (diagnostic only)", () => {
     expect(exp.behavioral_twin_used).toBe(true);
     expect(exp.twin_files).toEqual([]);
 
-    // Transcript-only fallback picks the latest sentinel and parses mode=ci -> observed
+    // Date.parse ordering handles fractional vs whole seconds ("2026-12-03T10:00:00.500Z" > "2026-12-03T10:00:00Z")
+    const tsWork = mkTmp();
+    const tsOldDir = join(tsWork, ".gstack-home", "projects", "u", "e2e-receipts", "z-whole");
+    const tsNewDir = join(tsWork, ".gstack-home", "projects", "u", "e2e-receipts", "a-frac");
+    mkdirSync(tsOldDir, { recursive: true });
+    mkdirSync(tsNewDir, { recursive: true });
+    writeFileSync(
+      join(tsOldDir, "e2e-receipt.json"),
+      JSON.stringify({ schema_version: 1, kind: "e2e-receipt", recorded_at: "2026-12-03T10:00:00Z", execution_mode: "observed", verdict: { status: "fail" } }),
+    );
+    writeFileSync(
+      join(tsNewDir, "e2e-receipt.json"),
+      JSON.stringify({ schema_version: 1, kind: "e2e-receipt", recorded_at: "2026-12-03T10:00:00.500Z", execution_mode: "observed", verdict: { status: "pass" } }),
+    );
+    expect(collectDtuExposure({ arm: "gstack-dtu", workDir: tsWork }).gstack_receipt).toEqual({
+      present: true,
+      verdict: "pass",
+      execution_mode: "observed",
+    });
+
+    // NDJSON transcript: ignores Read tool docs quotes, decodes escaped newlines in Bash tool_result,
+    // and resets execution_mode when a later sentinel omits mode=
+    const ndjson = [
+      JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", id: "t_read", name: "Read", input: { file_path: "docs/digital-twin.md" } }] } }),
+      JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "t_read", content: "Example:\nE2E_RECEIPT: pass mode=observed\n`E2E_RECEIPT: pass mode=observed`" }] } }),
+      JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", id: "t_bash1", name: "Bash", input: { command: "gstack-e2e-receipt run --suite e2e-twins -- pytest" } }] } }),
+      JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "t_bash1", content: "ran suite\nE2E_RECEIPT: fail mode=observed reason=E2E_SCENARIO_FAILED\nRECEIPT_PATH: /tmp/r.json" }] } }),
+    ].join("\n");
+    expect(collectDtuExposure({ arm: "gstack-dtu", workDir: mkTmp(), transcriptText: ndjson }).gstack_receipt).toEqual({
+      present: true,
+      verdict: "fail",
+      execution_mode: "observed",
+    });
+
+    // Docs-only Read in NDJSON with zero Bash receipt MUST NOT fake present=true
+    const docsOnlyNdjson = [
+      JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", id: "t_read", name: "Read", input: { file_path: "docs/digital-twin.md" } }] } }),
+      JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "t_read", content: "See `E2E_RECEIPT: pass mode=observed` in docs" }] } }),
+    ].join("\n");
+    expect(collectDtuExposure({ arm: "gstack-dtu", workDir: mkTmp(), transcriptText: docsOnlyNdjson }).gstack_receipt).toEqual({
+      present: false,
+      verdict: null,
+      execution_mode: null,
+    });
+
+    // Transcript-only fallback picks the latest line-anchored sentinel, parses mode=ci -> observed, and resets mode on bare sentinel
     const sentinelOnly = collectDtuExposure({
       arm: "gstack-dtu",
       workDir: mkTmp(),
       transcriptText:
-        "prefix E2E_RECEIPT: fail mode=self-reported reason=E2E_SELF_REPORTED\n" +
+        "E2E_RECEIPT: fail mode=self-reported reason=E2E_SELF_REPORTED\n" +
         "E2E_RECEIPT: pass mode=ci scenarios=1/1 twins=1 violations=0\n",
     });
     expect(sentinelOnly.gstack_receipt).toEqual({ present: true, verdict: "pass", execution_mode: "observed" });
+
+    const bareAfterObserved = collectDtuExposure({
+      arm: "gstack-dtu",
+      workDir: mkTmp(),
+      transcriptText:
+        "E2E_RECEIPT: fail mode=observed reason=E2E_SCENARIO_FAILED\n" +
+        "E2E_RECEIPT: pass\n",
+    });
+    expect(bareAfterObserved.gstack_receipt).toEqual({ present: true, verdict: "pass", execution_mode: null });
 
     // Self-reported receipt does not populate e2e_requests_observed
     const selfRepWork = mkTmp();

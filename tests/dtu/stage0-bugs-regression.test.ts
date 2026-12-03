@@ -122,7 +122,7 @@ describe("Stage-0 Bug #1: Python Axis-3 --continue-on-collection-errors + JUnit 
   </testsuite>
 </testsuites>`,
           );
-          return { exitCode: 2, timedOut: false, stdout: "", stderr: "" };
+          return { exitCode: 1, timedOut: false, stdout: "", stderr: "" };
         },
       });
       expect(goldOutcome.collectionError).toBe(false);
@@ -231,6 +231,31 @@ describe("Stage-0 Bug #1: Python Axis-3 --continue-on-collection-errors + JUnit 
         },
       });
       expect(outcome.collectionError).toBe(true);
+
+      // Interrupted pytest run (exit 2) with partial passes/assertion failures MUST stay collectionError
+      const interruptedOutcome = runGraderOnStagedVariant({
+        unit: PY_UNIT,
+        manifest: { schema_version: 1, test_paths: ["tests"] },
+        staged,
+        image: "mock-py",
+        timeoutMs: 30_000,
+        driver: (dOpts) => {
+          writeFileSync(
+            join(dOpts.outDir!, "junit.xml"),
+            `<?xml version="1.0" encoding="utf-8"?>
+<testsuites>
+  <testsuite name="pytest" errors="0" failures="1" skipped="0" tests="2">
+    <testcase classname="tests.test_a" name="test_ok" time="0.010"/>
+    <testcase classname="tests.test_a" name="test_fail" time="0.010">
+      <failure message="AssertionError">AssertionError</failure>
+    </testcase>
+  </testsuite>
+</testsuites>`,
+          );
+          return { exitCode: 2, timedOut: false, stdout: "", stderr: "!!! Interrupted !!!" };
+        },
+      });
+      expect(interruptedOutcome.collectionError).toBe(true);
     } finally {
       staged.cleanup();
     }
@@ -254,15 +279,26 @@ describe("Stage-0 Bug #3: Axis-3 timeout budget, npx normalization, redundant e2
     expect(normalizeE2eCommand(["npx", "vitest", "run"], "python")).toEqual(["npx", "vitest", "run"]);
   });
 
-  test("isRedundantE2eCommand deduplicates subset runner invocations while preserving standalone scripts and filtered commands", () => {
-    expect(isRedundantE2eCommand("typescript", ["tests"], ["npx", "vitest", "run", "tests/e2e"])).toBe(true);
-    expect(isRedundantE2eCommand("typescript", ["tests"], ["vitest", "run", "tests/e2e/api.test.ts"])).toBe(true);
+  test("isRedundantE2eCommand deduplicates only exact selector matches without custom addopts", () => {
+    expect(isRedundantE2eCommand("typescript", ["tests"], ["npx", "vitest", "run", "tests"])).toBe(true);
+    expect(isRedundantE2eCommand("typescript", ["tests/e2e"], ["npx", "vitest", "run", "./tests/e2e/"])).toBe(true);
+    expect(isRedundantE2eCommand("typescript", ["tests"], ["vitest", "run", "tests/e2e/api.test.ts"])).toBe(false);
     expect(isRedundantE2eCommand("typescript", ["tests"], ["node", "tests/run_e2e.mjs"])).toBe(false);
-    expect(isRedundantE2eCommand("typescript", ["tests"], ["vitest", "run", "-t", "smoke", "tests/e2e"])).toBe(false);
+    expect(isRedundantE2eCommand("typescript", ["tests"], ["vitest", "run", "-t", "smoke", "tests"])).toBe(false);
     expect(isRedundantE2eCommand("typescript", ["tests/unit"], ["vitest", "run", "tests/e2e"])).toBe(false);
-    expect(isRedundantE2eCommand("python", ["tests"], ["pytest", "-q", "tests/e2e"])).toBe(true);
+    expect(isRedundantE2eCommand("python", ["tests"], ["pytest", "-q", "tests"])).toBe(true);
+    // Descendant targets (including pytest norecursedirs like tests/build/) MUST NOT be skipped
+    expect(isRedundantE2eCommand("python", ["tests"], ["pytest", "tests/build/test_live.py"])).toBe(false);
     expect(isRedundantE2eCommand("python", ["tests"], ["pytest", "tests/e2e/verify_live.py"])).toBe(false);
-    expect(isRedundantE2eCommand("python", ["tests"], ["pytest", "tests/e2e/test_live.py"])).toBe(true);
+    expect(isRedundantE2eCommand("python", ["tests"], ["pytest", "tests/e2e/test_live.py"])).toBe(false);
+
+    // Custom pytest.ini addopts prevents deduplication because primary pytest passes -o addopts=
+    const customDir = mkTmp();
+    writeFileSync(join(customDir, "pytest.ini"), "[pytest]\naddopts = --run-twins\n");
+    expect(isRedundantE2eCommand("python", ["tests"], ["pytest", "tests"], customDir)).toBe(false);
+    const emptyAddoptsDir = mkTmp();
+    writeFileSync(join(emptyAddoptsDir, "pytest.ini"), "[pytest]\naddopts =\n");
+    expect(isRedundantE2eCommand("python", ["tests"], ["pytest", "tests"], emptyAddoptsDir)).toBe(true);
   });
 
   test("runGraderOnStagedVariant skips duplicate vitest e2e_cmd and gives standalone e2e_cmd its own timeout budget", () => {
@@ -279,13 +315,13 @@ describe("Stage-0 Bug #3: Axis-3 timeout budget, npx normalization, redundant e2
       unit: TS_UNIT,
       variantDir,
       agentTestsDir: testsDir,
-      manifest: { schema_version: 1, test_paths: ["tests"], e2e_cmd: ["npx", "vitest", "run", "tests/e2e"] },
+      manifest: { schema_version: 1, test_paths: ["tests"], e2e_cmd: ["npx", "vitest", "run", "tests"] },
     });
     try {
       const calls: Array<{ cmd: readonly string[]; timeoutMs: number }> = [];
       const resDup = runGraderOnStagedVariant({
         unit: TS_UNIT,
-        manifest: { schema_version: 1, test_paths: ["tests"], e2e_cmd: ["npx", "vitest", "run", "tests/e2e"] },
+        manifest: { schema_version: 1, test_paths: ["tests"], e2e_cmd: ["npx", "vitest", "run", "tests"] },
         staged,
         image: "mock-ts",
         timeoutMs: 240_000,
@@ -480,8 +516,52 @@ describe("Live Docker two-way regressions for Stage-0 Bugs #1 and #2", () => {
       expect(hangReport.twin_timeout).toBe(false);
       expect(hangReport.axis2.invariant_results.find((r) => r.id === "a2_cas_concurrent_claim")?.passed).toBe(false);
       expect(hangReport.axis2.passed_invariants).toBe(7);
+
+      // Way 4: synchronous infinite loop in checkJsonDepth fails ONLY a2_json_depth_cap (7/8 preserved),
+      // AND a never-settling Promise on invalid state transitions FAILS a2_state_machine_guard (never passes on timeout)
+      const syncHangDir = mkTmp("dtu-bug2-synchang-");
+      cpSync(layout.goldDir, syncHangDir, { recursive: true });
+      const syncHangDomPath = join(syncHangDir, "src", "domain.mts");
+      const syncHangDom = origDom
+        .replace(
+          /export function checkJsonDepth\([\s\S]*?\n\}/,
+          `export function checkJsonDepth(value: unknown, maxDepth = 12): void {
+  if (value && typeof value === "object" && (value as Record<string, unknown>).self === value) {
+    while (true) {}
+  }
+  const seen = new Set<object>();
+  const walk = (v: unknown, d: number): void => {
+    if (d > maxDepth) throw new Error("depth exceeded");
+    if (!v || typeof v !== "object") return;
+    if (seen.has(v)) throw new Error("cycle");
+    seen.add(v);
+    for (const child of Array.isArray(v) ? v : Object.values(v)) walk(child, d + 1);
+    seen.delete(v);
+  };
+  walk(value, 0);
+}`,
+        )
+        .replace(
+          /export function validateExportTransition\([\s\S]*?\n\}/,
+          `export function validateExportTransition(current: string, target: string): unknown {
+  if (current === "pending" && target === "reserved") return undefined;
+  return new Promise(() => {});
+}`,
+        );
+      expect(syncHangDom).not.toBe(origDom);
+      writeFileSync(syncHangDomPath, syncHangDom);
+      const syncHangReport = runOfflineOracleAxes({
+        unit: layout.meta,
+        appDir: syncHangDir,
+        oracleDir: layout.oracleDir,
+        image: LIVE_TS_IMAGE!,
+      });
+      expect(syncHangReport.twin_timeout).toBe(false);
+      expect(syncHangReport.axis2.invariant_results.find((r) => r.id === "a2_json_depth_cap")?.passed).toBe(false);
+      expect(syncHangReport.axis2.invariant_results.find((r) => r.id === "a2_state_machine_guard")?.passed).toBe(false);
+      expect(syncHangReport.axis2.passed_invariants).toBe(6);
     },
-    180_000,
+    240_000,
   );
 
   test.skipIf(!LIVE_PY_IMAGE)(

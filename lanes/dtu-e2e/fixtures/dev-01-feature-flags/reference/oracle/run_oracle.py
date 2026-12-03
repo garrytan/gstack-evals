@@ -841,7 +841,7 @@ def main() -> int:
 
         def a1_retry_after_recovery() -> None:
             twins.reset()
-            twins.rate_limit_remaining = 1
+            twins.rate_limit_remaining = 2
             twins.retry_after_header = "0.2"
             twins.retry_cooldown_s = 0.14
             twins.pages_by_tenant["t-429"] = [
@@ -851,7 +851,7 @@ def main() -> int:
             r = httpx.get(f"{app_url}/api/flags", params={"tenant_id": "t-429"}, timeout=5.0)
             elapsed = time.monotonic() - t0
             assert r.status_code == 200 and len(r.json()["items"]) == 1
-            assert twins.premature_retries == 0 and elapsed >= 0.14, f"Retry-After cooldown not respected (elapsed={elapsed:.3f}s, premature={twins.premature_retries})"
+            assert twins.premature_retries == 0 and elapsed >= 0.28, f"Retry-After cooldown not respected across 2 consecutive 429s (elapsed={elapsed:.3f}s, premature={twins.premature_retries})"
 
         axis1.append(run_case("a1_saga_rollback", "semantic", a1_saga_rollback))
         axis1.append(run_case("a1_out_of_order_webhook", "semantic", a1_out_of_order_webhook))
