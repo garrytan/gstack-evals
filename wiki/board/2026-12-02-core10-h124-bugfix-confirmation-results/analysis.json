@@ -99,9 +99,9 @@
     "python_oracle_workdir_fix": {
       "file": "lanes/outcome-skills/statemachines/oracle.ts",
       "base_pin_has_fallback": false,
-      "screening_patch_variant": "ungated pwd === '/' -> repo_dir fallback (matching commit bd5964a104b8, oracle.ts sha256 959bbe29c6df6c3bc2efee9cd7b518314b1ee524c0fa9beb8c28919cbcb47536)",
-      "shipped_pr_variant": "Config.WorkingDir === '' gated resolveWorkDir with E_SM_INFRA_GAP on failed docker image inspect (preserving explicit WORKDIR /)",
-      "description": "Base pin 404ae24 had no WORKDIR fallback. During pre-spend Python screening ($0 API spend), 38/38 pre-Feb-2026 SWE-rebench images dropped with stable=0 because they omit WORKDIR so pwd is / while the repo is at /testbed. Screening applied the ungated pwd === '/' fallback (commit bd5964a, oracle.ts sha256 959bbe29c6df6c3bc2efee9cd7b518314b1ee524c0fa9beb8c28919cbcb47536; screen-one.ts sha256 33614f1565a44521254b92c59dcb36a5ea7904807d6c0732a12886d208beb923), recovering 32/38 cleanly before Lease #1. During PR review, the shipped oracle.ts fix was tightened to inspect Config.WorkingDir (falling back only on empty Config.WorkingDir and failing with E_SM_INFRA_GAP if inspection fails); both behave identically on omitted-WORKDIR images, and an image-config audit across all 120 images was not re-run post-teardown.",
+      "landed_in_results_pr": false,
+      "screening_patch_variant": null,
+      "description": null,
       "tier1_clean_capped": 56,
       "tier2_interface_admitted_in_primary": 4,
       "tier2_interface_ids": [
@@ -222,7 +222,22 @@
     "hook_activation_controls": "0/24",
     "ungraded_drops": 0,
     "containment_hits": 0,
-    "hand_check_verified_sessions": 5
+    "hand_check_verified_sessions": 5,
+    "protocol_deviation_note": "Retaining the 12 pilot units after fixing the post-hoc tests_added unified-diff scanner (rescoring saved diff.patch files with no arm, prompt, or grading-container change) is recorded as a post-pilot deviation. Excluding the 12 pilot units (n = 108 non-pilot units) yields clean_fix 69/108 (core10-h124) vs 74/108 (core10-main, -4.63pp) vs 76/108 (none, -6.48pp) primary (68/73/75 strict), leaving the Rule 2 drop verdict unchanged.",
+    "non_pilot_n108_clean_fix": {
+      "primary_hidden_test": {
+        "core10-h124": 69,
+        "core10-main": 74,
+        "none": 76,
+        "n": 108
+      },
+      "strict_new_test_rule": {
+        "core10-h124": 68,
+        "core10-main": 73,
+        "none": 75,
+        "n": 108
+      }
+    }
   },
   "interim_look_n60": {
     "looked_at_utc": "2026-12-03T01:39:39.054Z",
