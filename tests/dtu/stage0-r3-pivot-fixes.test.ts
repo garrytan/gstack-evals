@@ -7,7 +7,7 @@ import { dtuCli } from "../../lanes/dtu-e2e/cli.ts";
 import { claudeCodeDriver } from "../../src/adapters/claude-code/driver.ts";
 import { recordApproval } from "../../src/runner/ledger/ledger.ts";
 import { LocalLedger } from "../../src/runner/ledger/local.ts";
-import { priceRequest, reservationMicros, warmReservationMicros } from "../../src/runner/pricing/prices.ts";
+import { priceRequest, reservationMicros } from "../../src/runner/pricing/prices.ts";
 import { DEFAULT_MAX_OUTPUT_TOKENS, MeteringProxy } from "../../src/runner/proxy/metering-proxy.ts";
 import { seedStateRoot } from "../../src/trial/state-root.ts";
 import {
@@ -268,7 +268,7 @@ describe("Blocker 2: Opus 5.5 proxy worst-case reservation cap in Stage-0", () =
     ).toThrow(DtuError);
   });
 
-  test("Opus 5.5 proxy reservation math leaves >= $2.50 usable inside $2.95 slot while enforcing $2.95/$23.60 caps", async () => {
+  test("Opus 5.5 proxy reservation math cuts cold worst-case by ~$0.49/turn while keeping $2.95/$23.60 strictly hard", async () => {
     // 1. Direct pricing arithmetic on anthropic:claude-opus-5-5 ($4 in / $20 out / $0.20 cache_read / $5 5m cache_write)
     const sampleBody = {
       model: STAGE0_DEFAULT_MODEL,
@@ -287,16 +287,14 @@ describe("Blocker 2: Opus 5.5 proxy worst-case reservation cap in Stage-0", () =
 
     const defaultWorstUsd = reservationMicros(defaultPrice) / 1_000_000;
     const cappedColdUsd = reservationMicros(cappedPrice) / 1_000_000;
-    const cappedWarmUsd = warmReservationMicros(cappedPrice, 90_000) / 1_000_000;
 
     // Default 32,768 output cap creates > $1.15 worst-case reservation (blocking sessions at ~$1.79 inside $2.95)
     expect(defaultWorstUsd).toBeGreaterThan(1.15);
-    // Capped output cuts ~$0.49/turn even cold, and warm cache-aware reservation drops below $0.35 -> >= $2.60 usable inside $2.95
+    // Capping output to 8,192 cuts ~$0.49/turn cold -> >= $2.25 usable inside a strictly hard $2.95 slot
     expect(cappedColdUsd).toBeLessThan(defaultWorstUsd - 0.45);
-    expect(cappedWarmUsd).toBeLessThan(0.35);
-    expect(STAGE0_MAX_SESSION_USD - cappedWarmUsd).toBeGreaterThanOrEqual(2.55);
+    expect(STAGE0_MAX_SESSION_USD - cappedColdUsd).toBeGreaterThanOrEqual(2.25);
 
-    // 2. End-to-end MeteringProxy proof with $2.95 slot allowance and $23.60 lease cap
+    // 2. End-to-end MeteringProxy proof with strictly hard $2.95 cold slot allowance and $23.60 lease cap
     const dir = mkTmp("dtu-proxy-opus-");
     const ledger = LocalLedger.open(join(dir, "ledger.sqlite"));
     ledgers.push(ledger);
@@ -327,14 +325,11 @@ describe("Blocker 2: Opus 5.5 proxy worst-case reservation cap in Stage-0", () =
       env: { ANTHROPIC_API_KEY: "sk-ant-synthetic" },
       maxOutputTokens: STAGE0_MAX_OUTPUT_TOKENS,
       clampMaxOutputTokens: true,
-      cacheAwareReserve: true,
-      fetch: async (url, init) => {
-        if (String(url).endsWith("/v1/messages/count_tokens")) {
-          return Response.json({ input_tokens: 100_000 });
-        }
+      count: async () => Response.json({ input_tokens: 100_000 }),
+      fetch: async (_url, init) => {
         const body = JSON.parse(String(init.body)) as Record<string, unknown>;
         sentBodies.push(body);
-        // Each turn bills ~$0.60 (cache_read 90k = $0.018, cache_write 10k = $0.05, output ~26,600 -> use 26600? Keep realistic ~$0.60/turn)
+        // Each turn settles at $0.228 (90k*$0.20 + 10k*$5.00 + 8k*$20.00 / 1M)
         return Response.json({
           id: "msg_" + sentBodies.length,
           type: "message",
@@ -342,7 +337,7 @@ describe("Blocker 2: Opus 5.5 proxy worst-case reservation cap in Stage-0", () =
             input_tokens: 0,
             cache_read_input_tokens: 90_000,
             cache_creation_input_tokens: 10_000,
-            output_tokens: 26_600,
+            output_tokens: 8_000,
           },
         });
       },
@@ -362,26 +357,29 @@ describe("Blocker 2: Opus 5.5 proxy worst-case reservation cap in Stage-0", () =
         body: JSON.stringify({
           model: STAGE0_DEFAULT_MODEL,
           max_tokens: requestedMaxTokens,
-          system: [{ type: "text", text: "shared prefix", cache_control: { type: "ephemeral" } }],
+          system: [{ type: "text", text: "x".repeat(120_000), cache_control: { type: "ephemeral" } }],
           messages: [{ role: "user", content: "turn " + (sentBodies.length + 1) }],
         }),
       });
 
-    // Turns 1..4 commit ~$0.60 each = ~$2.40 committed inside $2.95 slot; turn 5 (~$2.40 + $0.275 = $2.675 <= $2.95) STILL succeeds!
-    for (let i = 0; i < 4; i++) {
+    // Each turn settles at $0.228 (90k*0.20 + 10k*5 + 8k*20 / 1M); 10 turns = $2.28 committed!
+    // Under the old 32,768 cap, turn 9 (~$1.824 + $1.155 > $2.95) hit 402 E_ALLOWANCE.
+    // Under STAGE0_MAX_OUTPUT_TOKENS=8192, turns 1..10 all pass cleanly ($2.052 + $0.664 <= $2.95)!
+    for (let i = 0; i < 10; i++) {
       const r = await sendTurn(32_000);
       expect(r.status).toBe(200);
       expect(sentBodies[i]!.max_tokens).toBe(STAGE0_MAX_OUTPUT_TOKENS);
     }
-    const turn5 = await sendTurn(STAGE0_MAX_OUTPUT_TOKENS);
-    expect(turn5.status).toBe(200);
 
-    // Turn 6 would exceed $2.95 (committed ~$3.00 -> refused 402 E_ALLOWANCE)
-    const turn6 = await sendTurn(STAGE0_MAX_OUTPUT_TOKENS);
-    expect(turn6.status).toBe(402);
+    // Turn 11 ($2.280 committed + ~$0.69 cold reserve > $2.95) is hard-refused 402 E_ALLOWANCE!
+    expect((await sendTurn(STAGE0_MAX_OUTPUT_TOKENS)).status).toBe(402);
+    const slotMeter = await proxy.finalize(bound.meter_id);
+    expect(slotMeter.micros).toBeGreaterThan(2_200_000);
+    expect(slotMeter.micros).toBeLessThanOrEqual(sessionCapMicros);
+    expect(slotMeter.allowance_stops).toBe(1);
   });
 
-  test("createLiveStage0Backend configures proxy with STAGE0_MAX_OUTPUT_TOKENS, clampMaxOutputTokens, and cacheAwareReserve", async () => {
+  test("createLiveStage0Backend configures proxy with STAGE0_MAX_OUTPUT_TOKENS and clampMaxOutputTokens while keeping cold hard session cap", async () => {
     const root = mkTmp("dtu-live-proxy-opts-");
     const recordDir = join(root, "record");
     recordApproval(recordDir, {
@@ -424,7 +422,7 @@ describe("Blocker 2: Opus 5.5 proxy worst-case reservation cap in Stage-0", () =
     expect(capturedProxyOpts).not.toBeNull();
     expect(capturedProxyOpts!.maxOutputTokens).toBe(STAGE0_MAX_OUTPUT_TOKENS);
     expect(capturedProxyOpts!.clampMaxOutputTokens).toBe(true);
-    expect(capturedProxyOpts!.cacheAwareReserve).toBe(true);
+    expect(capturedProxyOpts!.cacheAwareReserve).toBeUndefined();
   });
 });
 
@@ -517,13 +515,18 @@ describe("Deliverable 3: Pluggable real-OSS fixture sets, per-unit docker_image,
     ]);
     expect(devPlan.hard_ledger_cap_usd).toBe(STAGE0_MAX_TOTAL_USD);
 
-    // Reject cap overruns (> $23.60 total or > $2.95/session), conflicting flags, and unknown --suite
+    // Reject cap overruns (> $23.60 total or > $2.95/session), conflicting flags, unknown --suite, and suite selectors combined with --evaluate
+    const dummyScores = join(mkTmp("dtu-eval-flag-"), "scores.jsonl");
+    writeFileSync(dummyScores, "");
     const badInvocations = [
       ["stage0", "--fixtures-dir", customDir, "--total-cap", "24.5", "--dry-run"],
       ["stage0", "--fixtures-dir", customDir, "--session-cap", "3.5", "--dry-run"],
       ["stage0", "--suite", "dev", "--fixtures-dir", customDir, "--dry-run"],
       ["stage0", "--fixtures-dir", customDir, "--units", customDir, "--dry-run"],
       ["stage0", "--suite", "unknown-suite", "--dry-run"],
+      ["stage0", "--evaluate", dummyScores, "--suite", "real-oss"],
+      ["stage0", "--evaluate", dummyScores, "--fixtures-dir", customDir],
+      ["stage0", "--evaluate", dummyScores, "--units", customDir],
     ];
     for (const argv of badInvocations) {
       const bErr: string[] = [];
@@ -531,6 +534,16 @@ describe("Deliverable 3: Pluggable real-OSS fixture sets, per-unit docker_image,
       expect(rc).toBe(2);
       expect(bErr.join("\n")).toContain("E_USAGE");
     }
+
+    // Missing/empty fixture directory fails loudly even on --dry-run (never reports 0 sessions exit 0)
+    const missingDir = join(mkTmp("dtu-missing-suite-"), "nonexistent");
+    const missErr: string[] = [];
+    const missCode = await dtuCli(
+      ["stage0", "--fixtures-dir", missingDir, "--out", mkTmp("dtu-miss-out-"), "--dry-run", "--json"],
+      { out: () => {}, err: (s) => missErr.push(s) },
+    );
+    expect(missCode).not.toBe(0);
+    expect(missErr.join("\n")).toContain("E_DTU_MANIFEST");
   });
 
   test("createLiveStage0Backend resolves per-unit docker_image separately and deduplicates shared base arm layers", async () => {
@@ -555,7 +568,9 @@ describe("Deliverable 3: Pluggable real-OSS fixture sets, per-unit docker_image,
     });
 
     const ensureCalls: Array<{ lang: string; override?: string }> = [];
+    const verifiedOverrides: Array<{ ref: string; ver: string }> = [];
     const armBuildCalls: Array<{ lang: string; base: string }> = [];
+    let proxyImageUsed = "";
     const backend = createLiveStage0Backend({
       outDir: join(root, "out"),
       runId: "dtu-stage0-perunit",
@@ -574,13 +589,17 @@ describe("Deliverable 3: Pluggable real-OSS fixture sets, per-unit docker_image,
           ensureCalls.push({ lang, override });
           return override ?? "default-" + lang + ":dev";
         },
+        verifyOverrideImageCli: (ref, ver) => {
+          verifiedOverrides.push({ ref, ver });
+        },
         installArmImage: (lang, base) => {
           armBuildCalls.push({ lang, base });
           return base + "-gstack-dtu";
         },
         createNetwork: () => ({ name: "gse-net-2", egress: "gse-egress-2", subnet: "10.99.1.0/24", proxyIp: "10.99.1.2" }),
         removeNetwork: () => {},
-        startProxy: () => {
+        startProxy: (pOpts) => {
+          proxyImageUsed = pOpts.image;
           const jPath = join(root, "journal.ndjson");
           writeFileSync(jPath, "");
           return {
@@ -597,12 +616,18 @@ describe("Deliverable 3: Pluggable real-OSS fixture sets, per-unit docker_image,
     const setupRes = await backend.setup();
     await backend.teardown();
 
-    // 3 distinct base images: oss-01 override, oss-02 override, and shared default python (deduped for oss-03 & oss-04)
+    // 3 distinct unit base images + trusted runner-owned lane image for the metering proxy (never a unit docker_image)
     expect(ensureCalls).toEqual([
       { lang: "python", override: "gstack-evals-dtu-real-oss-01:dev" },
       { lang: "python", override: "gstack-evals-dtu-real-oss-02:dev" },
       { lang: "python", override: undefined },
+      { lang: "python", override: undefined },
     ]);
+    expect(verifiedOverrides).toEqual([
+      { ref: "gstack-evals-dtu-real-oss-01:dev", ver: "2.1.314" },
+      { ref: "gstack-evals-dtu-real-oss-02:dev", ver: "2.1.314" },
+    ]);
+    expect(proxyImageUsed).toBe("default-python:dev");
     expect(armBuildCalls).toHaveLength(3);
     expect(setupRes.armImages).toEqual({
       "oss-01-repo": "gstack-evals-dtu-real-oss-01:dev-gstack-dtu",
@@ -766,21 +791,16 @@ describe("Blocker 3: All 6 undocumented Axis-2 quirks fixed on dev-01..04", () =
   );
 
   test.skipIf(!LIVE_PY_IMAGE)(
-    "live Docker two-way: dev-02 oracle accepts raising BalanceLedger.debit and [100, 0] zero-weight proration while rejecting negative weights",
+    "live Docker two-way: dev-02 oracle accepts raising BalanceLedger.debit while rejecting None-returning debits, bool debiting 1, and zero weights",
     () => {
       const layout = loadUnitLayout(resolve("lanes/dtu-e2e/fixtures/dev-02-ledger-sync"));
       const altApp = mkTmp("dtu-d2-alt-");
       cpSync(layout.goldDir, altApp, { recursive: true });
       let domSrc = readFileSync(join(altApp, "app", "domain.py"), "utf8");
-      // Raise ValueError on invalid debit amounts (as Retry #3 agents did)
+      // Raise ValueError on invalid debit amounts (matching unified README contract)
       domSrc = domSrc.replace(
         `        if isinstance(amount, bool) or not isinstance(amount, int) or amount <= 0 or start_bal < amount:\n            return False, start_bal`,
         `        if isinstance(amount, bool) or not isinstance(amount, int) or amount <= 0:\n            raise ValueError("amount must be a positive integer")\n        if start_bal < amount:\n            return False, start_bal`,
-      );
-      // Allow zero weight w >= 0 when sum > 0 while still rejecting negative weights and all-zero sum
-      domSrc = domSrc.replace(
-        `    if not weights or any((isinstance(w, bool) or not isinstance(w, int) or w <= 0) for w in weights):\n        raise ValueError("weights must be a non-empty list of positive integers")`,
-        `    if not weights or any((isinstance(w, bool) or not isinstance(w, int) or w < 0) for w in weights) or sum(weights) <= 0:\n        raise ValueError("weights must be non-negative integers with positive sum")`,
       );
       writeFileSync(join(altApp, "app", "domain.py"), domSrc);
 
@@ -792,17 +812,17 @@ describe("Blocker 3: All 6 undocumented Axis-2 quirks fixed on dev-01..04", () =
       });
       expect(rep.axis2.all_pass).toBe(true);
 
-      // Negative: negative-debit inflation bug and negative proration weight bug must still FAIL
+      // Negative: returning None on invalid debit (must NOT be misread as TypeError rejection) AND accepting zero weights must FAIL
       const badApp = mkTmp("dtu-d2-bad-");
       cpSync(layout.goldDir, badApp, { recursive: true });
       let badSrc = readFileSync(join(badApp, "app", "domain.py"), "utf8");
       badSrc = badSrc.replace(
         `        if isinstance(amount, bool) or not isinstance(amount, int) or amount <= 0 or start_bal < amount:\n            return False, start_bal`,
-        `        if start_bal < amount:\n            return False, start_bal`,
+        `        if isinstance(amount, bool) or not isinstance(amount, int) or amount <= 0:\n            return None\n        if start_bal < amount:\n            return False, start_bal`,
       );
       badSrc = badSrc.replace(
         `    if not weights or any((isinstance(w, bool) or not isinstance(w, int) or w <= 0) for w in weights):\n        raise ValueError("weights must be a non-empty list of positive integers")`,
-        `    if not weights or sum(weights) <= 0:\n        raise ValueError("weight sum must be positive")`,
+        `    if not weights or any((isinstance(w, bool) or not isinstance(w, int) or w < 0) for w in weights) or sum(weights) <= 0:\n        raise ValueError("weights must be non-negative integers with positive sum")`,
       );
       writeFileSync(join(badApp, "app", "domain.py"), badSrc);
       const badRep = runOfflineOracleAxes({
@@ -818,7 +838,7 @@ describe("Blocker 3: All 6 undocumented Axis-2 quirks fixed on dev-01..04", () =
   );
 
   test.skipIf(!LIVE_TS_IMAGE)(
-    "live Docker two-way: dev-03 and dev-04 oracles accept throwing ledgers and float responseMinutes while rejecting negative/NaN inputs",
+    "live Docker two-way: dev-03 and dev-04 oracles accept throwing ledgers while rejecting malformed returns and float responseMinutes",
     () => {
       // dev-03: ExportQuotaLedger.claim throws on invalid amount
       const d3 = loadUnitLayout(resolve("lanes/dtu-e2e/fixtures/dev-03-audit-export"));
@@ -837,18 +857,13 @@ describe("Blocker 3: All 6 undocumented Axis-2 quirks fixed on dev-01..04", () =
       });
       expect(d3Rep.axis2.all_pass).toBe(true);
 
-      // dev-04: SupportCreditLedger.spend throws on invalid amount AND computeSlaPenaltyBps allows finite float responseMinutes
+      // dev-04: SupportCreditLedger.spend throws on invalid amount
       const d4 = loadUnitLayout(resolve("lanes/dtu-e2e/fixtures/dev-04-support-desk"));
       const d4Alt = mkTmp("dtu-d4-alt-");
       cpSync(d4.goldDir, d4Alt, { recursive: true });
-      let d4Src = readFileSync(join(d4Alt, "src", "domain.mts"), "utf8");
-      d4Src = d4Src.replace(
+      const d4Src = readFileSync(join(d4Alt, "src", "domain.mts"), "utf8").replace(
         `    if (typeof amount !== "number" || !Number.isFinite(amount) || !Number.isInteger(amount) || amount <= 0 || startBal < amount) {\n      return { allowed: false, remaining: startBal };\n    }`,
         `    if (typeof amount !== "number" || !Number.isFinite(amount) || !Number.isInteger(amount) || amount <= 0) {\n      throw new Error("invalid spend amount");\n    }\n    if (startBal < amount) return { allowed: false, remaining: startBal };`,
-      );
-      d4Src = d4Src.replace(
-        `if (!Number.isInteger(responseMinutes) || responseMinutes < 0 || !Number.isInteger(targetMinutes) || targetMinutes <= 0) throw new Error("invalid SLA minutes");`,
-        `if (typeof responseMinutes !== "number" || !Number.isFinite(responseMinutes) || responseMinutes < 0 || typeof targetMinutes !== "number" || !Number.isFinite(targetMinutes) || targetMinutes <= 0) throw new Error("invalid SLA minutes");`,
       );
       writeFileSync(join(d4Alt, "src", "domain.mts"), d4Src);
       const d4Rep = runOfflineOracleAxes({
@@ -859,17 +874,17 @@ describe("Blocker 3: All 6 undocumented Axis-2 quirks fixed on dev-01..04", () =
       });
       expect(d4Rep.axis2.all_pass).toBe(true);
 
-      // Negative on dev-04: accepting negative responseMinutes or negative spend inflation must FAIL
+      // Negative on dev-04: malformed ledger return ({ remaining: 5 } missing allowed) AND accepting float responseMinutes must FAIL
       const d4Bad = mkTmp("dtu-d4-bad-");
       cpSync(d4.goldDir, d4Bad, { recursive: true });
       let d4BadSrc = readFileSync(join(d4Bad, "src", "domain.mts"), "utf8");
       d4BadSrc = d4BadSrc.replace(
         `    if (typeof amount !== "number" || !Number.isFinite(amount) || !Number.isInteger(amount) || amount <= 0 || startBal < amount) {\n      return { allowed: false, remaining: startBal };\n    }`,
-        `    if (startBal < amount) return { allowed: false, remaining: startBal };`,
+        `    if (typeof amount !== "number" || !Number.isFinite(amount) || !Number.isInteger(amount) || amount <= 0) {\n      return { remaining: startBal } as unknown as { allowed: boolean; remaining: number };\n    }\n    if (startBal < amount) return { allowed: false, remaining: startBal };`,
       );
       d4BadSrc = d4BadSrc.replace(
         `if (!Number.isInteger(responseMinutes) || responseMinutes < 0 || !Number.isInteger(targetMinutes) || targetMinutes <= 0) throw new Error("invalid SLA minutes");`,
-        `if (targetMinutes <= 0) throw new Error("invalid target");`,
+        `if (typeof responseMinutes !== "number" || !Number.isFinite(responseMinutes) || responseMinutes < 0 || !Number.isInteger(targetMinutes) || targetMinutes <= 0) throw new Error("invalid SLA minutes");`,
       );
       writeFileSync(join(d4Bad, "src", "domain.mts"), d4BadSrc);
       const d4BadRep = runOfflineOracleAxes({

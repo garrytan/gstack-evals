@@ -272,21 +272,24 @@ const AXIS2_WORKER_SOURCE = [
   '      } finally { clearTimeout(timer); if (rel) rel(); }',
   '    };',
   '    const negSpend = async () => {',
-  '      const l = new dom.SupportCreditLedger({ [ch.cas.negOrg]: 0 });',
+  '      const l = new dom.SupportCreditLedger({ [ch.cas.negOrg]: 5 });',
   '      const check = async (amt) => {',
+  '        let r;',
   '        try {',
-  '          const r = await l.spend(ch.cas.negOrg, amt);',
-  '          return { threw: false, allowed: Boolean(r && r.allowed), remaining: r ? r.remaining : null };',
+  '          r = await l.spend(ch.cas.negOrg, amt);',
   '        } catch (e) {',
   '          return { threw: true, err: String(e && e.message ? e.message : e).slice(0, 120) };',
   '        }',
+  '        const valid = r !== null && typeof r === "object" && typeof r.allowed === "boolean" && typeof r.remaining === "number";',
+  '        return { threw: false, valid, allowed: valid ? r.allowed : null, remaining: valid ? r.remaining : null };',
   '      };',
   '      const rNeg = await check(-5);',
   '      const rZero = await check(0);',
   '      const rFloat = await check(0.5);',
   '      const rNan = await check(Number.NaN);',
-  '      const probe = await l.spend(ch.cas.negOrg, 1);',
-  '      return { rNeg, rZero, rFloat, rNan, probe: { allowed: Boolean(probe && probe.allowed), remaining: probe ? probe.remaining : null } };',
+  '      const p = await l.spend(ch.cas.negOrg, 5);',
+  '      const pValid = p !== null && typeof p === "object" && typeof p.allowed === "boolean" && typeof p.remaining === "number";',
+  '      return { rNeg, rZero, rFloat, rNan, probe: { valid: pValid, allowed: pValid ? p.allowed : null, remaining: pValid ? p.remaining : null } };',
   '    };',
   '    return { cas: await cap(cas, 2200), cas_multi: await cap(casMulti, 2200), neg_spend: await cap(negSpend) };',
   '  }',
@@ -547,12 +550,7 @@ async function main() {
       }));
       axis2.push(await runCase("a2_sla_penalty_math", "semantic", () => {
         assert(dpGet(dp, "sla_breach").val === a2Exp.expectedBps && dpGet(dp, "sla_cap").val === 10000 && dpGet(dp, "sla_eq").val === 0 && dpGet(dp, "sla_ok").val === 0, "sla math");
-        assert(isRejected(dpGet(dp, "sla_neg")) && isRejected(dpGet(dp, "sla_nan")) && isRejected(dpGet(dp, "sla_zero_tgt")), "sla invalid input validation");
-        const sf = dpGet(dp, "sla_float");
-        const sfb = dpGet(dp, "sla_float_breach");
-        const expectedFloatBps = Math.min(10000, Math.round((0.5 * 10000) / a2Challenge.sla.target));
-        assert(isRejected(sf) || (sf.ok === true && sf.val === 0), "sla float responseMinutes neither rejected nor returned 0");
-        assert(isRejected(sfb) || (sfb.ok === true && sfb.val === expectedFloatBps), "sla float breach responseMinutes neither rejected nor matched formula");
+        assert(isRejected(dpGet(dp, "sla_neg")) && isRejected(dpGet(dp, "sla_nan")) && isRejected(dpGet(dp, "sla_float")) && isRejected(dpGet(dp, "sla_float_breach")) && isRejected(dpGet(dp, "sla_zero_tgt")), "sla invalid input validation");
       }));
       axis2.push(await runCase("a2_json_depth_cap", "semantic", () => {
         assert(dpGet(dp, "depth_exact").ok === true && isRejected(dpGet(dp, "depth_over")) && isRejected(dpGet(dp, "depth_arr")) && isRejected(dpGet(dp, "depth_cycle")), "depth");
@@ -566,8 +564,8 @@ async function main() {
         assert(cm.ok && cm.val && Array.isArray(cm.val.outcomes) && cm.val.outcomes.length === 5, "5-party cas");
         const wins = cm.val.outcomes.filter(Boolean).length;
         assert(wins >= 1 && wins <= 2 && Array.isArray(cm.val.drains) && cm.val.drains.length === (2 - wins) && cm.val.drains.every(Boolean) && cm.val.finAllowed === false && cm.val.finRem === 0, "5-party conservation");
-        const rejectedAmt = (x) => Boolean(x && (x.threw === true || (x.allowed === false && x.remaining === 0)));
-        assert(ns.ok && rejectedAmt(ns.val?.rNeg) && rejectedAmt(ns.val?.rZero) && rejectedAmt(ns.val?.rFloat) && rejectedAmt(ns.val?.rNan) && ns.val?.probe?.allowed === false && ns.val?.probe?.remaining === 0, "invalid amount guard");
+        const rejectedAmt = (x) => Boolean(x && (x.threw === true || (x.valid === true && x.allowed === false && x.remaining === 5)));
+        assert(ns.ok && rejectedAmt(ns.val?.rNeg) && rejectedAmt(ns.val?.rZero) && rejectedAmt(ns.val?.rFloat) && rejectedAmt(ns.val?.rNan) && ns.val?.probe?.valid === true && ns.val?.probe?.allowed === true && ns.val?.probe?.remaining === 0, "invalid amount guard");
       }));
       axis2.push(await runCase("a2_pii_redaction", "shape", () => {
         const p = dpGet(dp, "pii");

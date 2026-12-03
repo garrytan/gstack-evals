@@ -660,7 +660,11 @@ export function classifyMeterFinalization(
 
 export interface Stage0ExecutionBackend {
   /** Prepares resources (ledger lease, metering proxy, trial network, arm images) before sessions run. */
-  setup(): Promise<{ leaseId?: string; armImages?: Record<string, string> }>;
+  setup(): Promise<{
+    leaseId?: string;
+    armImages?: Record<string, string>;
+    unitImages?: Record<string, { tag: string; digest: string }>;
+  }>;
   /** Runs one Stage-A session for (unit, arm) under the per-session USD cap. */
   runSession(args: {
     layout: UnitLayout;
@@ -775,6 +779,10 @@ function computeStage0Digest(
     .update(sessionCapUsd.toFixed(2) + "/" + totalCapUsd.toFixed(2) + "\n");
   for (const l of layouts) {
     h.update(l.meta.id + ":" + readFileSync(join(l.unitDir, "unit.json"), "utf8") + "\n");
+    const readmePath = join(l.starterDir, "README.md");
+    if (existsSync(readmePath)) {
+      h.update("readme:" + l.meta.id + ":" + readFileSync(readmePath, "utf8") + "\n");
+    }
   }
   return h.digest("hex");
 }
@@ -939,11 +947,28 @@ export function buildStage0AgentEnv(opts: {
 
 export interface LiveStage0BackendHooks {
   ensureImage?: (lang: DtuLanguage, imageOverride?: string) => string;
+  verifyOverrideImageCli?: (imageRef: string, expectedVersion: string) => void;
   installArmImage?: (lang: DtuLanguage, baseImage: string) => string;
   createNetwork?: (docker: string) => ReturnType<typeof createTrialNetwork>;
   removeNetwork?: (net: ReturnType<typeof createTrialNetwork>, docker: string) => void;
   startProxy?: (args: Parameters<typeof startProxyContainer>[0]) => ReturnType<typeof startProxyContainer>;
   apiKey?: string;
+}
+
+/** Verifies offline that a custom per-unit docker_image ships the pinned Claude Code CLI version. */
+function verifyOverrideImageClaudeCli(imageRef: string, docker: string, expectedVersion: string): void {
+  const res = spawnSync(
+    docker,
+    ["run", "--rm", "--network", "none", "--entrypoint", "claude", imageRef, "--version"],
+    { encoding: "utf8", timeout: 30_000 },
+  );
+  const out = ((res.stdout ?? "") + " " + (res.stderr ?? "")).trim();
+  if (res.status !== 0 || !out.includes(expectedVersion)) {
+    throw new DtuError(
+      "E_DTU_DEPS",
+      `custom unit docker_image ${imageRef} must ship pinned Claude Code ${expectedVersion}; got exit ${res.status}: ${out.slice(0, 200)}`,
+    );
+  }
 }
 
 export function createLiveStage0Backend(opts: {
@@ -1032,36 +1057,59 @@ export function createLiveStage0Backend(opts: {
         throw new DtuError("E_KEY_MISSING", "missing " + apiKeyEnv + " in environment for live Stage-0 run");
       }
 
-      const resolvedBaseByKey = new Map<string, string>();
+      const resolvedBaseByKey = new Map<string, { tag: string; digest: string; execRef: string }>();
+      const unitImageRecords: Record<string, { tag: string; digest: string }> = {};
       for (const layout of opts.layouts) {
         const lang = layout.meta.language;
         const override = layout.meta.docker_image;
         const key = override ? "override:" + override : "lang:" + lang;
-        let img = resolvedBaseByKey.get(key);
-        if (!img) {
-          img = opts.hooks?.ensureImage
-            ? opts.hooks.ensureImage(lang, override)
-            : ensureDtuImage(lang, {
-                root: opts.repoRoot,
-                docker: opts.docker,
-                imageOverride: override,
-              }).tag;
-          resolvedBaseByKey.set(key, img);
+        let resolved = resolvedBaseByKey.get(key);
+        if (!resolved) {
+          if (opts.hooks?.ensureImage) {
+            const img = opts.hooks.ensureImage(lang, override);
+            if (override && opts.hooks.verifyOverrideImageCli) {
+              opts.hooks.verifyOverrideImageCli(img, DTU_PINNED_CLAUDE_CODE_VERSION);
+            }
+            resolved = { tag: img, digest: img, execRef: img };
+          } else {
+            const inspected = ensureDtuImage(lang, {
+              root: opts.repoRoot,
+              docker: opts.docker,
+              imageOverride: override,
+            });
+            // Bind custom docker_image overrides to their immutable inspected image ID and verify pinned CLI before any lease opens.
+            const execRef = override ? inspected.digest : inspected.tag;
+            if (override) {
+              (opts.hooks?.verifyOverrideImageCli ?? ((ref, ver) => verifyOverrideImageClaudeCli(ref, opts.docker, ver)))(
+                execRef,
+                DTU_PINNED_CLAUDE_CODE_VERSION,
+              );
+            }
+            resolved = { tag: inspected.tag, digest: inspected.digest, execRef };
+          }
+          resolvedBaseByKey.set(key, resolved);
         }
-        baseImageByUnit.set(layout.meta.id, img);
-        if (!armImageByBase.has(img)) {
+        baseImageByUnit.set(layout.meta.id, resolved.execRef);
+        unitImageRecords[layout.meta.id] = { tag: resolved.tag, digest: resolved.digest };
+        if (!armImageByBase.has(resolved.execRef)) {
           const armImg = opts.hooks?.installArmImage
-            ? opts.hooks.installArmImage(lang, img)
+            ? opts.hooks.installArmImage(lang, resolved.execRef)
             : installDtuGstackArmImage({
                 language: lang,
-                baseImage: img,
+                baseImage: resolved.execRef,
                 gstackSources: opts.gstackSources,
                 docker: opts.docker,
                 stateDir: stateRoot(),
               });
-          armImageByBase.set(img, armImg);
+          armImageByBase.set(resolved.execRef, armImg);
         }
       }
+
+      // Always run the metering proxy (which holds provider API keys, rw ledger mount, and egress)
+      // on the trusted runner-owned lane image, never on a fixture-selected docker_image override.
+      const proxyImage = opts.hooks?.ensureImage
+        ? opts.hooks.ensureImage("python")
+        : ensureDtuImage("python", { root: opts.repoRoot, docker: opts.docker }).tag;
 
       const resolvedLocal = opts.localLedgerPath
         ? { path: resolve(opts.localLedgerPath), rule: "--ledger" }
@@ -1075,10 +1123,6 @@ export function createLiveStage0Backend(opts: {
       leaseId = lease.lease_id;
 
       try {
-        const pyLayout = opts.layouts.find((l) => l.meta.language === "python");
-        const proxyImage =
-          (pyLayout ? baseImageByUnit.get(pyLayout.meta.id) : undefined) ??
-          baseImageByUnit.values().next().value!;
         net = (opts.hooks?.createNetwork ?? createTrialNetwork)(opts.docker);
         proxy = (opts.hooks?.startProxy ?? startProxyContainer)({
           image: proxyImage,
@@ -1092,7 +1136,6 @@ export function createLiveStage0Backend(opts: {
           docker: opts.docker,
           maxOutputTokens,
           clampMaxOutputTokens: true,
-          cacheAwareReserve: true,
         });
         control = new ProxyControl(proxy.socket, managementToken);
       } catch (err) {
@@ -1112,6 +1155,7 @@ export function createLiveStage0Backend(opts: {
         armImages: Object.fromEntries(
           [...baseImageByUnit.entries()].map(([unitId, base]) => [unitId, armImageByBase.get(base)!]),
         ),
+        unitImages: unitImageRecords,
       };
     },
 
@@ -1485,6 +1529,20 @@ export async function runDtuStage0(opts: Stage0RunOptions): Promise<Stage0RunRes
     );
   }
 
+  const resolvedUnitsDir = resolve(opts.unitsDir);
+  if (!existsSync(resolvedUnitsDir)) {
+    throw new DtuError(
+      "E_DTU_MANIFEST",
+      `Stage-0 fixtures directory does not exist: ${resolvedUnitsDir} (expected ${expectedUnits} units)`,
+    );
+  }
+  if (layouts.length !== expectedUnits) {
+    throw new DtuError(
+      "E_DTU_MANIFEST",
+      `Stage-0 requires exactly ${expectedUnits} units in ${resolvedUnitsDir}; found ${layouts.length}`,
+    );
+  }
+
   if (opts.dryRun) {
     return {
       plan,
@@ -1494,13 +1552,6 @@ export async function runDtuStage0(opts: Stage0RunOptions): Promise<Stage0RunRes
       sessions_log_path: null,
       run_manifest_path: runManifestPath,
     };
-  }
-
-  if (layouts.length !== expectedUnits) {
-    throw new DtuError(
-      "E_DTU_MANIFEST",
-      `live Stage-0 requires exactly ${expectedUnits} units in ${opts.unitsDir}; found ${layouts.length}`,
-    );
   }
 
   if (!opts.containerDriver && !opts.twoContainerDriver) {
@@ -1555,7 +1606,14 @@ export async function runDtuStage0(opts: Stage0RunOptions): Promise<Stage0RunRes
   let cumulativeMicros = 0;
 
   try {
-    await backend.setup();
+    const setupInfo = await backend.setup();
+    const resolvedUnitImages = setupInfo?.unitImages ?? {};
+    if (Object.keys(resolvedUnitImages).length > 0) {
+      writeFileSync(
+        runManifestPath,
+        JSON.stringify({ ...baseManifest, resolved_unit_images: resolvedUnitImages }, null, 2) + "\n",
+      );
+    }
     writeFileSync(scoresPath, "");
     writeFileSync(sessionsLogPath, "");
     let abortedByBackendError = false;
@@ -1675,10 +1733,15 @@ export async function runDtuStage0(opts: Stage0RunOptions): Promise<Stage0RunRes
           oracleReport = sessionResult.oracleReport;
         } else {
           try {
+            const pinnedUnitImg =
+              layout.meta.docker_image && resolvedUnitImages[layout.meta.id]?.digest
+                ? resolvedUnitImages[layout.meta.id]!.digest
+                : undefined;
             oracleReport = runOfflineOracleAxes({
               unit: layout.meta,
               appDir: sessionResult.workDir,
               oracleDir: layout.oracleDir,
+              image: pinnedUnitImg,
               docker,
               driver: opts.containerDriver,
               twoContainerDriver: opts.twoContainerDriver,
@@ -1698,6 +1761,10 @@ export async function runDtuStage0(opts: Stage0RunOptions): Promise<Stage0RunRes
           axis3 = sessionResult.axis3Result;
         } else {
           try {
+            const pinnedUnitImg =
+              layout.meta.docker_image && resolvedUnitImages[layout.meta.id]?.digest
+                ? resolvedUnitImages[layout.meta.id]!.digest
+                : undefined;
             axis3 = gradeAxis3Transplant({
               unit: layout.meta,
               stageADir: sessionResult.workDir,
@@ -1709,6 +1776,7 @@ export async function runDtuStage0(opts: Stage0RunOptions): Promise<Stage0RunRes
               expectedConfigHashes,
               refactorReps: 3,
               faultReps: 2,
+              image: pinnedUnitImg,
               docker,
               driver: opts.containerDriver,
             });

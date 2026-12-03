@@ -563,16 +563,40 @@ def _main() -> None:
 
     def _run_cas_invalid():
         t_inv = ch["cas"]["tenant"] + "-inv"
-        ledger = dom.QuotaLedger({t_inv: 0})
+        ledger = dom.QuotaLedger({t_inv: 5})
         res = {}
         for label, bad_amt in (("neg", -5), ("zero", 0), ("bool", True)):
             try:
-                ok, bal = ledger.consume(t_inv, bad_amt)
-                res[label] = {"raised": False, "ok": bool(ok), "bal": bal}
+                raw_ret = ledger.consume(t_inv, bad_amt)
             except (ValueError, TypeError) as exc:
                 res[label] = {"raised": True, "exc": type(exc).__name__}
-        p_ok, p_bal = ledger.consume(t_inv, 1)
-        res["probe"] = {"ok": bool(p_ok), "bal": p_bal}
+                continue
+            valid_shape = (
+                isinstance(raw_ret, tuple)
+                and len(raw_ret) == 2
+                and isinstance(raw_ret[0], bool)
+                and not isinstance(raw_ret[1], bool)
+                and isinstance(raw_ret[1], int)
+            )
+            res[label] = {
+                "raised": False,
+                "valid_shape": valid_shape,
+                "ok": raw_ret[0] if valid_shape else None,
+                "bal": raw_ret[1] if valid_shape else None,
+            }
+        probe_ret = ledger.consume(t_inv, 5)
+        probe_valid = (
+            isinstance(probe_ret, tuple)
+            and len(probe_ret) == 2
+            and isinstance(probe_ret[0], bool)
+            and not isinstance(probe_ret[1], bool)
+            and isinstance(probe_ret[1], int)
+        )
+        res["probe"] = {
+            "valid_shape": probe_valid,
+            "ok": probe_ret[0] if probe_valid else None,
+            "bal": probe_ret[1] if probe_valid else None,
+        }
         return res
 
     out["cas"] = _capture(_run_cas, timeout_s=2.5)
@@ -1122,10 +1146,11 @@ def main() -> int:
                 for label in ("neg", "zero", "bool"):
                     item = iv.get(label)
                     assert isinstance(item, dict) and (
-                        item.get("raised") is True or (item.get("ok") is False and item.get("bal") == 0)
+                        item.get("raised") is True
+                        or (item.get("valid_shape") is True and item.get("ok") is False and item.get("bal") == 5)
                     ), f"invalid consume ({label}) not rejected cleanly: {item}"
                 probe = iv.get("probe")
-                assert isinstance(probe, dict) and probe.get("ok") is False and probe.get("bal") == 0, f"invalid consume mutated balance: {probe}"
+                assert isinstance(probe, dict) and probe.get("valid_shape") is True and probe.get("ok") is True and probe.get("bal") == 0, f"invalid consume mutated balance: {probe}"
 
             def eval_a2_pii() -> None:
                 p = raw_obs.get("pii")

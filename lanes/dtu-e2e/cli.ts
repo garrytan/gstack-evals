@@ -701,6 +701,12 @@ async function handleStage0(flags: Map<string, string>, bools: Set<string>, json
   }
 
   if (flags.has("--evaluate")) {
+    if (flags.has("--suite") || flags.has("--fixtures-dir") || flags.has("--units")) {
+      throw new DtuError(
+        "E_USAGE",
+        "--evaluate grades an existing scores.jsonl directly and cannot be combined with --suite, --fixtures-dir, or --units",
+      );
+    }
     const scoresFile = resolve(flags.get("--evaluate")!);
     const rows = readScoreJsonl(scoresFile);
     const validPairs = new Set(rows.map((r) => r.unit_id + ":" + r.arm));
