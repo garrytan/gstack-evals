@@ -99,9 +99,10 @@ export function smoke(imageId: string, label: string, pinned?: string): { runtim
 
 export const treeVolume = (id: string) => "sm-tree-" + id.toLowerCase().replace(/[^a-z0-9_.-]/g, "-");
 
-/** Falls back to repoDir when an image omits WORKDIR so pwd is "/" while the repository lives under repoDir. */
-export function resolveWorkDir(workDir: string, repoDir: string): string {
-  return workDir === "/" && repoDir && repoDir !== "/" ? repoDir : workDir;
+/** Falls back to repoDir only when the image omitted WORKDIR (Config.WorkingDir === "") so pwd defaulted to "/".
+ *  An explicit WORKDIR "/" (configuredWorkDir === "/") or an unreadable inspect (null) preserves pwdWorkDir. */
+export function resolveWorkDir(configuredWorkDir: string | null, pwdWorkDir: string, repoDir: string): string {
+  return configuredWorkDir === "" && pwdWorkDir === "/" && repoDir && repoDir !== "/" ? repoDir : pwdWorkDir;
 }
 
 /** Copies the image's repo_dir into the unit's tree volume, then strips and rewrites history there, then scope and leak. */
@@ -111,7 +112,9 @@ export function prepare(u: SmUnit, runtimeId: string, fixPatch: string, record =
   const p = docker(["run", "--rm", "--network", "none", "--entrypoint", "sh", u.image.image_id!, "-c", 'w=$(pwd); echo "WD $w"; for d in "$w" /testbed /testbed/repo; do if [ -d "$d/.git" ]; then echo "REPO $d"; break; fi; done'], { timeoutMs: 120_000 });
   const rawWorkDir = (p.stdout.match(/^WD (\S+)$/m) ?? [])[1] ?? "";
   u.repo_dir = (p.stdout.match(/^REPO (\S+)$/m) ?? [])[1] ?? "";
-  u.work_dir = resolveWorkDir(rawWorkDir, u.repo_dir);
+  const wdInspect = docker(["image", "inspect", "--format", "{{.Config.WorkingDir}}", u.image.image_id!], { timeoutMs: 30_000 });
+  const configuredWorkDir = wdInspect.status === 0 ? wdInspect.stdout.trim() : null;
+  u.work_dir = resolveWorkDir(configuredWorkDir, rawWorkDir, u.repo_dir);
   if (!u.repo_dir) smFail("E_SM_HISTORY", u.id + ": no git repository at the image's work dir, /testbed or /testbed/repo");
   dropVolume(volume);
   docker(["volume", "create", volume], { timeoutMs: 60_000 });

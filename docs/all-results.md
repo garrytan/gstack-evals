@@ -176,7 +176,7 @@ These results have no numbers here, because they haven't yet had both checks the
 
 **Core-10 and the bug-fix discipline hook**
 
-- **Drop the hook, keep bare Core-10**, Opus 5.5: on held-out MultiLang and Python bugs with no overlap with prior confirmation or tuning sets, adding a default-on bug-fix discipline hook cut non-test source diff size and raised regression test writing, but solved fewer bugs cleanly than both bare Core-10 and plain Opus with no gstack. Bare Core-10 with skill routing off matched plain Opus. The hook is dropped and bare Core-10 stays. [Results](../wiki/board/2026-12-02-core10-h124-bugfix-confirmation-results/README.md)
+- **Drop the hook, keep bare Core-10**, Opus 5.5: on held-out MultiLang and Python bugs with no overlap with prior confirmation or tuning sets, adding a default-on bug-fix discipline hook cut non-test source diff size and raised test-file additions, but trailed both bare Core-10 and plain Opus with no gstack on clean bug fixes, crossing the preregistered drop rule (the gap against bare Core-10 was not statistically significant on its own). Bare Core-10 with skill routing off showed no difference we could measure against plain Opus (formal parity was not established because the 95% range still admits modest losses). The hook is dropped and bare Core-10 stays. [Results](../wiki/board/2026-12-02-core10-h124-bugfix-confirmation-results/README.md)
 
 **Hidden state and state models**
 

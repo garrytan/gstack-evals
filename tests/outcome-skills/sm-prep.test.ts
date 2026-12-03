@@ -124,16 +124,22 @@ describe("pass word and leak kinds", () => {
 });
 
 describe("oracle work_dir fallback", () => {
-  test("falls back to repo_dir when an image omits WORKDIR so pwd is /", () => {
-    expect(resolveWorkDir("/", "/testbed")).toBe("/testbed");
-    expect(resolveWorkDir("/", "/testbed/repo")).toBe("/testbed/repo");
+  test("falls back to repo_dir when Docker Config.WorkingDir is omitted and pwd defaults to /", () => {
+    expect(resolveWorkDir("", "/", "/testbed")).toBe("/testbed");
+    expect(resolveWorkDir("", "/", "/testbed/repo")).toBe("/testbed/repo");
+  });
+
+  test("preserves explicit WORKDIR / and unreadable image inspect", () => {
+    expect(resolveWorkDir("/", "/", "/testbed")).toBe("/");
+    expect(resolveWorkDir("/", "/", "/testbed/repo")).toBe("/");
+    expect(resolveWorkDir(null, "/", "/testbed")).toBe("/");
   });
 
   test("preserves explicit non-root work_dir and root or empty repo_dir", () => {
-    expect(resolveWorkDir("/testbed", "/testbed")).toBe("/testbed");
-    expect(resolveWorkDir("/app/subdir", "/testbed")).toBe("/app/subdir");
-    expect(resolveWorkDir("/", "/")).toBe("/");
-    expect(resolveWorkDir("/", "")).toBe("/");
-    expect(resolveWorkDir("", "/testbed")).toBe("");
+    expect(resolveWorkDir("/testbed", "/testbed", "/testbed")).toBe("/testbed");
+    expect(resolveWorkDir("/app/subdir", "/app/subdir", "/testbed")).toBe("/app/subdir");
+    expect(resolveWorkDir("", "/", "/")).toBe("/");
+    expect(resolveWorkDir("", "/", "")).toBe("/");
+    expect(resolveWorkDir("", "", "/testbed")).toBe("");
   });
 });
