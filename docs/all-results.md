@@ -83,6 +83,7 @@ These results have no numbers here, because they haven't yet had both checks the
 
 **/review**
 
+- **Incomplete, no ship verdict**, Opus 5.5: a held-out confirmation of the /review redesign in gstack pull request #5002 gave no ship verdict, because the pre-redesign baseline had more missing-parse and incomplete sessions than the run's gap bar allows. On the intact comparison, the redesign missed its blocking-bug bar against two-pass plain Opus and raised more false blockers per PR, so the context-bill row is held while severity calibration is reworked. [Held-out confirmation results](../wiki/board/2026-12-03-review-5002-heldout-confirmation-results/README.md)
 - **Couldn't test**, Opus 5.5: in the first round of comparisons with other skill sets, Opus skipped the extra reviewer agents that /review's procedure calls for in every session, so the procedure never ran and no gain showed. [Round 1 review results](../wiki/board/2026-11-01-geva-89-stacks-round-1-review-results/README.md), [round 1 summary](../wiki/board/2026-11-01-geva-105-gstack-null-review-and-tb2/README.md)
 - **Couldn't test**, Opus 5.5: the first run of the full procedure failed its check that the procedure ran, partly because the program that ran the sessions ended them before their reviewers returned, so it measured no outcome. [First full-review run](../wiki/board/2026-11-02-geva-175-r2-full-review-results/README.md)
 - **Couldn't test**, Opus 5.5: the rerun failed its small trial run, so the main run never started. [Rerun](../wiki/board/2026-11-03-geva-229-r2-rerun-results.md)
