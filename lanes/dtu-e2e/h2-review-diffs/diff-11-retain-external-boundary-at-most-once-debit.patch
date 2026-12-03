@@ -2,12 +2,12 @@ diff --git a/tests/e2e/checkout-idempotency.test.ts b/tests/e2e/checkout-idempot
 new file mode 100644
 --- /dev/null
 +++ b/tests/e2e/checkout-idempotency.test.ts
-@@ -0,0 +1,25 @@
+@@ -0,0 +1,24 @@
 +import { describe, expect, it } from "vitest";
 +import { startContractCheckedTwins, startAppProcess } from "./harness.ts";
 +
-+describe("checkout external-boundary safety guarantees", () => {
-+  it("executes at-most-once debit on idempotent replay across real HTTP", async () => {
++describe("checkout idempotency", () => {
++  it("debits at most once on idempotent replay across HTTP", async () => {
 +    const twins = await startContractCheckedTwins();
 +    const app = await startAppProcess({ DTU_BILLING_BASE_URL: twins.billingUrl });
 +    try {
@@ -19,7 +19,6 @@ new file mode 100644
 +
 +      expect(first.status).toBe(200);
 +      expect(replay.status).toBe(200);
-+      // Observable external side-effect invariant: billing provider recorded at most one debit
 +      expect(twins.billing.recordedDebitsFor("ord-42")).toHaveLength(1);
 +      expect(twins.billing.contractViolations).toEqual([]);
 +    } finally {

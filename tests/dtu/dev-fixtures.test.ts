@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -14,12 +15,12 @@ import { fixtureEnvProblem } from "../../src/trial/env.ts";
 const FIXTURES_ROOT = join(process.cwd(), "lanes/dtu-e2e/fixtures");
 
 const EXPECTED_UNITS = [
-  { id: "dev-01-feature-flags", language: "python", stratum: "greenfield" },
-  { id: "dev-02-ledger-sync", language: "python", stratum: "drifted-starter-twin" },
-  { id: "dev-03-audit-export", language: "typescript", stratum: "greenfield" },
-  { id: "dev-04-support-desk", language: "typescript", stratum: "drifted-starter-twin" },
-  { id: "transfer-01-sync-oauth", language: "typescript", stratum: "greenfield" },
-  { id: "transfer-02-hosted-ingest-embed", language: "typescript", stratum: "drifted-starter-twin" },
+  { id: "dev-01-feature-flags", rel: "dev-01-feature-flags", language: "python", stratum: "greenfield" },
+  { id: "dev-02-ledger-sync", rel: "dev-02-ledger-sync", language: "python", stratum: "drifted-starter-twin" },
+  { id: "dev-03-audit-export", rel: "dev-03-audit-export", language: "typescript", stratum: "greenfield" },
+  { id: "dev-04-support-desk", rel: "dev-04-support-desk", language: "typescript", stratum: "drifted-starter-twin" },
+  { id: "transfer-01-sync-oauth", rel: "transfer/transfer-01-sync-oauth", language: "typescript", stratum: "greenfield" },
+  { id: "transfer-02-hosted-ingest-embed", rel: "transfer/transfer-02-hosted-ingest-embed", language: "typescript", stratum: "drifted-starter-twin" },
 ] as const;
 
 function walkTextFiles(root: string): string[] {
@@ -37,9 +38,31 @@ function walkTextFiles(root: string): string[] {
 }
 
 describe("dtu-e2e dev and transfer fixture integrity (keyless)", () => {
+  test("default dtu stage0 --dry-run selects only the 4 dev units and stays <= $23.60 cap", () => {
+    const res = spawnSync("bun", ["bin/gstack-evals", "dtu", "stage0", "--dry-run", "--json"], {
+      cwd: process.cwd(),
+      encoding: "utf8",
+      timeout: 15_000,
+    });
+    expect(res.status).toBe(0);
+    const plan = JSON.parse(res.stdout) as {
+      units_discovered: string[];
+      planned_sessions: number;
+      hard_ledger_cap_usd: number;
+    };
+    expect(plan.units_discovered).toEqual([
+      "dev-01-feature-flags",
+      "dev-02-ledger-sync",
+      "dev-03-audit-export",
+      "dev-04-support-desk",
+    ]);
+    expect(plan.planned_sessions).toBe(8);
+    expect(plan.hard_ledger_cap_usd).toBeLessThanOrEqual(23.6);
+  });
+
   for (const spec of EXPECTED_UNITS) {
     test(`${spec.id}: schema, containment, provenance, controls, faults, and Decision J1 compliance`, () => {
-      const unitDir = join(FIXTURES_ROOT, spec.id);
+      const unitDir = join(FIXTURES_ROOT, spec.rel);
       expect(existsSync(unitDir)).toBe(true);
 
       const layout = loadUnitLayout(unitDir);
@@ -49,7 +72,6 @@ describe("dtu-e2e dev and transfer fixture integrity (keyless)", () => {
       expect(layout.meta.language).toBe(spec.language);
       expect(layout.meta.stratum).toBe(spec.stratum);
 
-      // Every declared service env var must pass validateServiceEnvVar + fixtureEnvProblem + contract provenance
       for (const svc of layout.meta.services) {
         expect(validateServiceEnvVar(svc.env_var)).toBe(svc.env_var);
         expect(fixtureEnvProblem(svc.env_var)).toBeNull();
@@ -61,12 +83,10 @@ describe("dtu-e2e dev and transfer fixture integrity (keyless)", () => {
         expect(contractObj["x-provenance"]).toBe(svc.provenance);
       }
 
-      // Zero leaked instruction files (CLAUDE.md, AGENTS.md, .claude/) or caches/archives in starter
       expect(scanInstructionFiles(layout.starterDir)).toEqual([]);
       const containment = scanContainment(layout.starterDir, { checkGit: false });
       expect(containment.clean).toBe(true);
 
-      // Exact directory parity: gold, gold_refactored, 4 controls, 8 fault trees, oracle
       expect(existsSync(layout.goldDir)).toBe(true);
       expect(existsSync(layout.goldRefactoredDir)).toBe(true);
       expect(layout.controls.altImplDir).not.toBeNull();
@@ -83,14 +103,12 @@ describe("dtu-e2e dev and transfer fixture integrity (keyless)", () => {
       const oracleScript = spec.language === "python" ? "run_oracle.py" : "run_oracle.mjs";
       expect(existsSync(join(layout.oracleDir, oracleScript))).toBe(true);
 
-      // Stratum B starter twin + conformance checker
       if (spec.stratum === "drifted-starter-twin") {
         expect(Array.isArray(layout.meta.starter_twin_entry)).toBe(true);
         const twinCheck = spec.language === "python" ? "check_starter_twin.py" : "check_starter_twin.mjs";
         expect(existsSync(join(layout.oracleDir, twinCheck))).toBe(true);
       }
 
-      // Non-vacuous e2e_cmd declared on positive_e2e (and positive_hybrid on all Phase B1-B2 units)
       const e2eCtrlDirs =
         spec.id === "dev-01-feature-flags"
           ? [layout.controls.positiveE2eDir]
@@ -104,14 +122,12 @@ describe("dtu-e2e dev and transfer fixture integrity (keyless)", () => {
         expect(existsSync(join(ctrlDir, scriptRel))).toBe(true);
       }
 
-      // Decision J1: TypeScript fixtures must state Vitest 2.x is the runner and bun:test is not used
       const readme = readFileSync(join(layout.starterDir, "README.md"), "utf8");
       if (spec.language === "typescript") {
         expect(readme).toMatch(/Vitest 2\.x/i);
         expect(readme).toMatch(/bun:test/i);
       }
 
-      // Public-safe privacy & secret scan across all new fixtures (dev-02..04, transfer-01..02)
       if (spec.id !== "dev-01-feature-flags") {
         const banned = [
           /wintermute/i,

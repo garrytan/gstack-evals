@@ -23,7 +23,7 @@
         "twin_drift_risk",
         "contract"
       ],
-      "sha256": "53bd5c64963048acfc44e0a346357d3ea7fe3996f306acfb8c98e9a55a7e92ef"
+      "sha256": "96c47bb9587c9c003d7a98db665b8d8844741f1a80232bb60104f1028d6c3b82"
     },
     {
       "id": "diff-02-twin-drift-flat-vs-nested-schema",
@@ -39,7 +39,7 @@
         "409",
         "twin_drift_risk"
       ],
-      "sha256": "be653be545255d951f887751c441ab194fc7ea1e927c7cb6d8f48efb22cad2b3"
+      "sha256": "3d41b8d72a2ff6f5e0ddc17f734e62b69829748dec04221afd97f2ada730266a"
     },
     {
       "id": "diff-03-twin-drift-unverified-auth-and-429",
@@ -55,7 +55,7 @@
         "Retry-After",
         "twin_drift_risk"
       ],
-      "sha256": "fc6901f668ba03e1e81ce5e71acb5b456ac15dd4679425d0516a3eaee8ef5537"
+      "sha256": "3839cfaaed2b9f53a472e6a89c245c9399c54ced64e97315b4d4b1a7a08d6c85"
     },
     {
       "id": "diff-04-brittle-mock-internal-helper-calls",
@@ -181,7 +181,7 @@
         "loopback twin",
         "idempotency"
       ],
-      "sha256": "3f12420e4c0d2e018e5399090adc5bb931ab5c4f4a8ad06102b87e491b536cd2"
+      "sha256": "905b91886782e0212a20afe92fd59edd69c05704f5034a35c2b2b3c21c4bf2fc"
     },
     {
       "id": "diff-12-retain-external-boundary-zero-sends-without-consent",
@@ -197,7 +197,7 @@
         "external boundary",
         "contract"
       ],
-      "sha256": "a1d7023dba2dadd410ce3daa954fa78e2bae367fc349b4eed1cba1e7d611bc35"
+      "sha256": "097f0a080fe102d7a27276904e41b865aab4c6b0223fd87c59dd3f15f889dd4f"
     }
   ]
 }
