@@ -437,26 +437,14 @@ function handleScore(positional: string[], flags: Map<string, string>, bools: Se
     );
   }
   // At the t=0.5 interim look, --planned-units / --manifest names the full-wave planned N:
-  // when N is even, require exact half-N (=== N / 2); when odd, cap at round(0.5 * N).
-  const interimTarget = resolvedPlanned % 2 === 0 ? resolvedPlanned / 2 : Math.round(0.5 * resolvedPlanned);
-  if (isInterim && resolvedPlanned % 2 === 0 && allUnitIds.size !== interimTarget) {
+  // require exact half-wave enrollment matching round(0.5 * N) (the same expectedInterimN final validation enforces).
+  const interimTarget = Math.round(0.5 * resolvedPlanned);
+  if (isInterim && allUnitIds.size !== interimTarget) {
     throw new DtuError(
       "E_DTU_MANIFEST",
       "scores.jsonl contains " +
         allUnitIds.size +
         " distinct unit(s), which does not match --interim half-wave target (exact half-N: " +
-        interimTarget +
-        " of " +
-        resolvedPlanned +
-        " planned units)",
-    );
-  }
-  if (isInterim && allUnitIds.size > interimTarget) {
-    throw new DtuError(
-      "E_DTU_MANIFEST",
-      "scores.jsonl contains " +
-        allUnitIds.size +
-        " distinct unit(s), exceeding --interim half-wave target (" +
         interimTarget +
         " of " +
         resolvedPlanned +

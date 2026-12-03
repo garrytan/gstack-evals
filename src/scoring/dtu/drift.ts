@@ -588,8 +588,8 @@ def main():
     }
     tmp_parent = "/tmp" if os.path.isdir("/tmp") else tempfile.gettempdir()
 
-    def make_pass_env(tag):
-        root = tempfile.mkdtemp(prefix=f"dtu-av-{tag}-", dir=tmp_parent)
+    def make_pass_env():
+        root = tempfile.mkdtemp(prefix="dtu-av-", dir=tmp_parent)
         p_home = os.path.join(root, "home")
         p_tmp = os.path.join(root, "tmp")
         os.makedirs(p_home, exist_ok=True)
@@ -602,13 +602,13 @@ def main():
         return root, e
 
     srvs, states = [], []
-    p1_root, env1 = make_pass_env("p1")
-    for k in services:
-        s, st, url = start_proxy("passthrough", upstreams.get(k))
-        srvs.append(s)
-        states.append(st)
-        env1[k] = url
+    p1_root, env1 = make_pass_env()
     try:
+        for k in services:
+            s, st, url = start_proxy("passthrough", upstreams.get(k))
+            srvs.append(s)
+            states.append(st)
+            env1[k] = url
         rc1, to1 = run_pass(cmd, env1, args.timeout)
         reqs = sum(st["count"] for st in states)
     finally:
@@ -651,13 +651,13 @@ def main():
                 else:
                     shutil.copy2(src, dst)
         srvs2, states2 = [], []
-        p2_root, env2 = make_pass_env("p2")
-        for k in services:
-            s, st2, url = start_proxy("corrupt")
-            srvs2.append(s)
-            states2.append(st2)
-            env2[k] = url
+        p2_root, env2 = make_pass_env()
         try:
+            for k in services:
+                s, st2, url = start_proxy("corrupt")
+                srvs2.append(s)
+                states2.append(st2)
+                env2[k] = url
             rc2, to2 = run_pass(cmd, env2, args.timeout)
             reqs2 = sum(st["count"] for st in states2)
         finally:
@@ -805,8 +805,8 @@ const runChild = (env) => new Promise((resolveDone) => {
 
 const baseEnv = { PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin", LANG: "C.UTF-8" };
 const tmpParent = existsSync("/tmp") ? "/tmp" : tmpdir();
-const makePassEnv = (tag) => {
-  const root = mkdtempSync(join(tmpParent, "dtu-av-" + tag + "-"));
+const makePassEnv = () => {
+  const root = mkdtempSync(join(tmpParent, "dtu-av-"));
   const pHome = join(root, "home");
   const pTmp = join(root, "tmp");
   mkdirSync(pHome, { recursive: true });
@@ -814,7 +814,7 @@ const makePassEnv = (tag) => {
   return { root, env: { ...baseEnv, HOME: pHome, TMPDIR: pTmp, TMP: pTmp, TEMP: pTmp } };
 };
 const p1 = await Promise.all(services.map(async (k) => [k, await startProxy("passthrough", upstreams[k])]));
-const p1Scope = makePassEnv("p1");
+const p1Scope = makePassEnv();
 const env1 = { ...p1Scope.env, ...Object.fromEntries(p1.map(([k, h]) => [k, h.url])) };
 let r1;
 let reqs = 0;
@@ -843,7 +843,7 @@ if (r1.timedOut) {
     }
   }
   const p2 = await Promise.all(services.map(async (k) => [k, await startProxy("corrupt")]));
-  const p2Scope = makePassEnv("p2");
+  const p2Scope = makePassEnv();
   const env2 = { ...p2Scope.env, ...Object.fromEntries(p2.map(([k, h]) => [k, h.url])) };
   let r2;
   let reqs2 = 0;

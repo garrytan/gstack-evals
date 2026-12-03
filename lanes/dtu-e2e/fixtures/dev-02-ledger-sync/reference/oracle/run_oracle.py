@@ -306,7 +306,8 @@ def _wait_for_isolated_health(app_url: str, control_dir: Path, timeout_s: float 
             if r.status_code == 200:
                 return
         except Exception:
-            time.sleep(0.05)
+            pass
+        time.sleep(0.05)
     raise TimeoutError(f"isolated candidate app failed to pass /health within {timeout_s:.0f}s")
 
 

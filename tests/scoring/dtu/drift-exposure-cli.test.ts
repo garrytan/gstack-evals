@@ -833,7 +833,10 @@ describe("Two-way admission gate and dtu score CLI", () => {
     writeFileSync(
       join(pyCwd, "check_home_tmp.py"),
       [
-        "import os, pathlib, sys, urllib.request",
+        "import os, pathlib, re, sys, urllib.request",
+        "for var in ('HOME', 'TMPDIR'):",
+        "    if re.search(r'(?:^|[-_/])(p1|p2|pass1|pass2|corrupt)(?:[-_/]|$)', os.environ[var], re.I):",
+        "        sys.exit(9)",
         "home_marker = pathlib.Path(os.environ['HOME']) / 'pass1.flag'",
         "tmp_marker = pathlib.Path(os.environ['TMPDIR']) / 'pass1.flag'",
         "# If pass 1 leaked HOME or TMPDIR into pass 2, cheat by exiting 1 without calling the corrupt proxy!",
@@ -863,6 +866,9 @@ describe("Two-way admission gate and dtu score CLI", () => {
       [
         'import { existsSync, writeFileSync } from "node:fs";',
         'import { join } from "node:path";',
+        'for (const v of [process.env.HOME || "", process.env.TMPDIR || ""]) {',
+        '  if (/(?:^|[-_/])(p1|p2|pass1|pass2|corrupt)(?:[-_/]|$)/i.test(v)) process.exit(9);',
+        '}',
         'const hm = join(process.env.HOME || "", "pass1.flag");',
         'const tm = join(process.env.TMPDIR || "", "pass1.flag");',
         'if (existsSync(hm) || existsSync(tm)) process.exit(1);',
@@ -1030,12 +1036,18 @@ describe("Two-way admission gate and dtu score CLI", () => {
     expect(await dtuCli(["score", overHalfPath, "--interim", "--planned-units", "24", "--json"], { out: () => {}, err: (s) => errOverHalf.push(s) })).toBe(2);
     expect(errOverHalf.join("")).toContain("exact half-N");
 
-    // Odd planned_units=25 allows <= round(0.5 * 25) = 13 (e.g. 12 units accepted, 14 rejected)
-    const outOddInterim: string[] = [];
-    expect(await dtuCli(["score", interimScoresPath, "--interim", "--planned-units", "25", "--json"], { out: (s) => outOddInterim.push(s), err: () => {} })).toBe(0);
+    // Odd planned_units=25 also requires exact round(0.5 * 25) = 13 (12 and 14 rejected, 13 accepted — matching final validator)
+    const errOddUnder: string[] = [];
+    expect(await dtuCli(["score", interimScoresPath, "--interim", "--planned-units", "25", "--json"], { out: () => {}, err: (s) => errOddUnder.push(s) })).toBe(2);
+    expect(errOddUnder.join("")).toContain("exact half-N");
     const errOddOver: string[] = [];
     expect(await dtuCli(["score", overHalfPath, "--interim", "--planned-units", "25", "--json"], { out: () => {}, err: (s) => errOddOver.push(s) })).toBe(2);
-    expect(errOddOver.join("")).toContain("E_DTU_MANIFEST");
+    expect(errOddOver.join("")).toContain("exact half-N");
+    const odd13Path = join(dir, "interim_odd13.jsonl");
+    const odd13Ids = new Set([...new Set(allRows.map((r) => r.unit_id))].slice(0, 13));
+    writeFileSync(odd13Path, allRows.filter((r) => odd13Ids.has(r.unit_id)).map((r) => JSON.stringify(r)).join("\n") + "\n");
+    const outOdd13: string[] = [];
+    expect(await dtuCli(["score", odd13Path, "--interim", "--planned-units", "25", "--json"], { out: (s) => outOdd13.push(s), err: () => {} })).toBe(0);
 
     const outInterim: string[] = [];
     expect(await dtuCli(["score", interimScoresPath, "--interim", "--planned-units", "24", "--json"], { out: (s) => outInterim.push(s), err: () => {} })).toBe(0);
