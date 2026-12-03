@@ -5,3 +5,5 @@ export * from "./stage-b.ts";
 export * from "./drift.ts";
 export * from "./exposure.ts";
 export * from "./admit.ts";
+export * from "./stage0.ts";
+export * from "./h3-verify.ts";

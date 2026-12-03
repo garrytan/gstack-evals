@@ -262,7 +262,34 @@ describe("Two-way admission gate and dtu score CLI", () => {
       twin_timeout: false,
     });
 
-    const buildDriver = (sabotageStarterPassesA1: boolean): DtuContainerDriver => (opts) => {
+    const buildDriver = (
+      sabotageStarterPassesA1: boolean,
+      sabotageVacuousE2e = false,
+    ): DtuContainerDriver => (opts) => {
+      if (opts.command.some((tok) => tok.includes("antivacuity_runner."))) {
+        const nonce = (opts.input ?? "").trim();
+        const result = sabotageVacuousE2e
+          ? {
+              nonce,
+              applicable: true,
+              passed: false,
+              unmodified_exit_code: 0,
+              fault_proxy_exit_code: 0,
+              requests_observed: 0,
+              reason: "zero_loopback_requests: e2e_cmd made 0 requests through loopback boundary",
+            }
+          : {
+              nonce,
+              applicable: true,
+              passed: true,
+              unmodified_exit_code: 0,
+              fault_proxy_exit_code: 1,
+              requests_observed: 4,
+              reason: "ok",
+            };
+        writeFileSync(join(opts.outDir!, "antivacuity.json"), JSON.stringify(result));
+        return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+      }
       if (opts.command.includes("/oracle/run_oracle.py")) {
         const domainCode = readFileSync(join(opts.workDir, "app", "domain.py"), "utf8");
         const isStarter = domainCode.includes("Bug: does not normalize");
@@ -322,10 +349,18 @@ describe("Two-way admission gate and dtu score CLI", () => {
     expect(good.summary.positive_e2e_faults_killed).toBe(8);
     expect(good.summary.positive_hybrid_faults_killed).toBe(8);
     expect(good.summary.brittle_mock_brittle_rate).toBe(1);
+    expect(good.checks.find((c) => c.id === "positive_controls_e2e_anti_vacuity")?.passed).toBe(true);
 
     const bad = admitDtuUnit({ unitDir, reps: 2, faultReps: 2, driver: buildDriver(true) });
     expect(bad.passed).toBe(false);
     expect(bad.checks.find((c) => c.id === "starter_fails_axes_1_and_2")?.passed).toBe(false);
+
+    // Two-way anti-vacuity admission check: planted vacuous e2e_cmd MUST fail admission
+    const vacuous = admitDtuUnit({ unitDir, reps: 2, faultReps: 2, driver: buildDriver(false, true) });
+    expect(vacuous.passed).toBe(false);
+    const avCheck = vacuous.checks.find((c) => c.id === "positive_controls_e2e_anti_vacuity");
+    expect(avCheck?.passed).toBe(false);
+    expect(avCheck?.detail).toContain("zero_loopback_requests");
   });
 
   test("dtu score CLI reads scores.jsonl and outputs closed Bretz/Maurer decision", async () => {
@@ -364,13 +399,53 @@ describe("Two-way admission gate and dtu score CLI", () => {
     }
     writeFileSync(file, lines.join("\n") + "\n");
 
+    // Two-way guard: omitting both --planned-units and --manifest MUST be rejected with E_USAGE
+    const errNoPlan: string[] = [];
+    const codeNoPlan = await dtuCli(["score", file, "--json"], { out: () => {}, err: (s) => errNoPlan.push(s) });
+    expect(codeNoPlan).toBe(2);
+    expect(errNoPlan.join("")).toContain("E_USAGE");
+
     const out: string[] = [];
     const err: string[] = [];
-    const code = await dtuCli(["score", file, "--json"], { out: (s) => out.push(s), err: (s) => err.push(s) });
+    const code = await dtuCli(["score", file, "--planned-units", "24", "--json"], { out: (s) => out.push(s), err: (s) => err.push(s) });
     expect(code).toBe(0);
     const parsed = JSON.parse(out.join(""));
     expect(parsed.row).toBe("2a");
     expect(parsed.action).toBe("KEEP_FULL_HYBRID");
+
+    // Omitting 3 whole units from scores.jsonl (21/24 = 12.5% > 10% gap) MUST trigger Row 0 INCOMPLETE with --planned-units 24
+    const omittedUnitsFile = join(dir, "scores_omitted_units.jsonl");
+    const droppedUnitsLines = lines.filter((l) => !l.includes('"unit_id":"r0-u1"') && !l.includes('"unit_id":"r0-u2"') && !l.includes('"unit_id":"r1-u1"'));
+    writeFileSync(omittedUnitsFile, droppedUnitsLines.join("\n") + "\n");
+    const outOmit: string[] = [];
+    const codeOmit = await dtuCli(["score", omittedUnitsFile, "--planned-units", "24", "--json"], { out: (s) => outOmit.push(s), err: () => {} });
+    expect(codeOmit).toBe(0);
+    expect(JSON.parse(outOmit.join("")).action).toBe("INCOMPLETE");
+
+    // Frozen --manifest file works identically and rejects unlisted rogue units / conflicting --planned-units
+    const manifestPath = join(dir, "frozen-manifest.json");
+    const plannedIds: string[] = [];
+    for (let c = 0; c < 12; c++) {
+      plannedIds.push("r" + c + "-u1", "r" + c + "-u2");
+    }
+    writeFileSync(manifestPath, JSON.stringify({ planned_units: 24, unit_ids: plannedIds }));
+    const outManOk: string[] = [];
+    expect(await dtuCli(["score", file, "--manifest", manifestPath, "--json"], { out: (s) => outManOk.push(s), err: () => {} })).toBe(0);
+    expect(JSON.parse(outManOk.join("")).action).toBe("KEEP_FULL_HYBRID");
+
+    const outManOmit: string[] = [];
+    expect(await dtuCli(["score", omittedUnitsFile, "--manifest", manifestPath, "--json"], { out: (s) => outManOmit.push(s), err: () => {} })).toBe(0);
+    expect(JSON.parse(outManOmit.join("")).action).toBe("INCOMPLETE");
+
+    const errManConflict: string[] = [];
+    expect(await dtuCli(["score", file, "--manifest", manifestPath, "--planned-units", "30", "--json"], { out: () => {}, err: (s) => errManConflict.push(s) })).toBe(2);
+    expect(errManConflict.join("")).toContain("E_USAGE");
+
+    const rogueManifestPath = join(dir, "rogue-manifest.json");
+    writeFileSync(rogueManifestPath, JSON.stringify({ planned_units: 24, unit_ids: ["other-u0", ...plannedIds.slice(1)] }));
+    const errRogue: string[] = [];
+    expect(await dtuCli(["score", file, "--manifest", rogueManifestPath, "--json"], { out: () => {}, err: (s) => errRogue.push(s) })).toBe(2);
+    expect(errRogue.join("")).toContain("E_DTU_MANIFEST");
 
     // Missing rows (>10% gap in one arm) MUST return Row 0 INCOMPLETE cleanly instead of E_INTERNAL!
     const missingFile = join(dir, "scores_missing.jsonl");
@@ -378,7 +453,7 @@ describe("Two-way admission gate and dtu score CLI", () => {
     writeFileSync(missingFile, droppedLines.join("\n") + "\n");
     const outM: string[] = [];
     const errM: string[] = [];
-    const codeM = await dtuCli(["score", missingFile, "--json"], { out: (s) => outM.push(s), err: (s) => errM.push(s) });
+    const codeM = await dtuCli(["score", missingFile, "--planned-units", "24", "--json"], { out: (s) => outM.push(s), err: (s) => errM.push(s) });
     expect(codeM).toBe(0);
     expect(errM).toEqual([]);
     expect(JSON.parse(outM.join("")).action).toBe("INCOMPLETE");
@@ -389,7 +464,7 @@ describe("Two-way admission gate and dtu score CLI", () => {
     firstRow.outcomes = ["containment_hit"];
     writeFileSync(taintFile, [JSON.stringify(firstRow), ...lines.slice(1)].join("\n") + "\n");
     const outC: string[] = [];
-    const codeC = await dtuCli(["score", taintFile, "--json"], { out: (s) => outC.push(s), err: () => {} });
+    const codeC = await dtuCli(["score", taintFile, "--planned-units", "24", "--json"], { out: (s) => outC.push(s), err: () => {} });
     expect(codeC).toBe(0);
     expect(JSON.parse(outC.join("")).action).toBe("INCOMPLETE");
   });
@@ -647,18 +722,18 @@ describe("Two-way admission gate and dtu score CLI", () => {
     const forgedPath = join(dir, "forged_interim.json");
     writeFileSync(forgedPath, JSON.stringify({ graph: { rejected: { H1_beh: true, H2_beh: true, H1_res: true, H2_res: true } } }));
     const errForged: string[] = [];
-    expect(await dtuCli(["score", finalPath, "--interim-report", forgedPath, "--json"], { out: () => {}, err: (s) => errForged.push(s) })).toBe(2);
+    expect(await dtuCli(["score", finalPath, "--planned-units", "24", "--interim-report", forgedPath, "--json"], { out: () => {}, err: (s) => errForged.push(s) })).toBe(2);
     expect(errForged.join("")).toContain("E_DTU_MANIFEST");
 
     const interimRows = allRows.filter((r) => Number(r.cluster.split("-")[1]) < 6);
     const interimScoresPath = join(dir, "interim.jsonl");
     writeFileSync(interimScoresPath, interimRows.map((r) => JSON.stringify(r)).join("\n") + "\n");
     const outInterim: string[] = [];
-    expect(await dtuCli(["score", interimScoresPath, "--interim", "--json"], { out: (s) => outInterim.push(s), err: () => {} })).toBe(0);
+    expect(await dtuCli(["score", interimScoresPath, "--interim", "--planned-units", "24", "--json"], { out: (s) => outInterim.push(s), err: () => {} })).toBe(0);
     const interimReportPath = join(dir, "interim_report.json");
     writeFileSync(interimReportPath, outInterim.join(""));
     const outFinal: string[] = [];
-    expect(await dtuCli(["score", finalPath, "--interim-report", interimReportPath, "--json"], { out: (s) => outFinal.push(s), err: () => {} })).toBe(0);
+    expect(await dtuCli(["score", finalPath, "--planned-units", "24", "--interim-report", interimReportPath, "--json"], { out: (s) => outFinal.push(s), err: () => {} })).toBe(0);
     expect(JSON.parse(outFinal.join("")).action).toBe("KEEP_FULL_HYBRID");
 
     // Tampering t1 in interim_binding MUST fail verification
@@ -666,7 +741,7 @@ describe("Two-way admission gate and dtu score CLI", () => {
     const badT1Path = join(dir, "bad_t1_interim.json");
     writeFileSync(badT1Path, JSON.stringify({ ...parsedInterim, interim_binding: { ...parsedInterim.interim_binding, t1: 0.99 } }));
     const errBadT1: string[] = [];
-    expect(await dtuCli(["score", finalPath, "--interim-report", badT1Path, "--json"], { out: () => {}, err: (s) => errBadT1.push(s) })).toBe(2);
+    expect(await dtuCli(["score", finalPath, "--planned-units", "24", "--interim-report", badT1Path, "--json"], { out: () => {}, err: (s) => errBadT1.push(s) })).toBe(2);
     expect(errBadT1.join("")).toContain("E_DTU_MANIFEST");
 
     // Cherry-picking a non-canonical second-half cohort MUST fail verification
@@ -674,11 +749,11 @@ describe("Two-way admission gate and dtu score CLI", () => {
     const secondHalfScoresPath = join(dir, "second_half.jsonl");
     writeFileSync(secondHalfScoresPath, secondHalfRows.map((r) => JSON.stringify(r)).join("\n") + "\n");
     const outSecondHalf: string[] = [];
-    expect(await dtuCli(["score", secondHalfScoresPath, "--interim", "--json"], { out: (s) => outSecondHalf.push(s), err: () => {} })).toBe(0);
+    expect(await dtuCli(["score", secondHalfScoresPath, "--interim", "--planned-units", "24", "--json"], { out: (s) => outSecondHalf.push(s), err: () => {} })).toBe(0);
     const secondHalfReportPath = join(dir, "second_half_report.json");
     writeFileSync(secondHalfReportPath, outSecondHalf.join(""));
     const errCherry: string[] = [];
-    expect(await dtuCli(["score", finalPath, "--interim-report", secondHalfReportPath, "--json"], { out: () => {}, err: (s) => errCherry.push(s) })).toBe(2);
+    expect(await dtuCli(["score", finalPath, "--planned-units", "24", "--interim-report", secondHalfReportPath, "--json"], { out: () => {}, err: (s) => errCherry.push(s) })).toBe(2);
     expect(errCherry.join("")).toContain("E_DTU_MANIFEST");
 
     // Genuine interim report with 1 first-half infra_failure unit (8.3% <= 10% gap) MUST validate at final look!
@@ -691,17 +766,17 @@ describe("Two-way admission gate and dtu score CLI", () => {
     writeFileSync(interimInfraScores, interimInfraRows.map((r) => JSON.stringify(r)).join("\n") + "\n");
     writeFileSync(finalInfraScores, withFirstHalfInfra.map((r) => JSON.stringify(r)).join("\n") + "\n");
     const outInterimInfra: string[] = [];
-    expect(await dtuCli(["score", interimInfraScores, "--interim", "--json"], { out: (s) => outInterimInfra.push(s), err: () => {} })).toBe(0);
+    expect(await dtuCli(["score", interimInfraScores, "--interim", "--planned-units", "24", "--json"], { out: (s) => outInterimInfra.push(s), err: () => {} })).toBe(0);
     const interimInfraReport = join(dir, "interim_infra_report.json");
     writeFileSync(interimInfraReport, outInterimInfra.join(""));
     const outFinalInfra: string[] = [];
-    expect(await dtuCli(["score", finalInfraScores, "--interim-report", interimInfraReport, "--json"], { out: (s) => outFinalInfra.push(s), err: () => {} })).toBe(0);
+    expect(await dtuCli(["score", finalInfraScores, "--planned-units", "24", "--interim-report", interimInfraReport, "--json"], { out: (s) => outFinalInfra.push(s), err: () => {} })).toBe(0);
     expect(JSON.parse(outFinalInfra.join("")).action).toBe("KEEP_FULL_HYBRID");
 
     const dupPath = join(dir, "dup.jsonl");
     writeFileSync(dupPath, [allRows[0]!, ...allRows].map((r) => JSON.stringify(r)).join("\n") + "\n");
     const errDup: string[] = [];
-    expect(await dtuCli(["score", dupPath, "--json"], { out: () => {}, err: (s) => errDup.push(s) })).toBe(2);
+    expect(await dtuCli(["score", dupPath, "--planned-units", "24", "--json"], { out: () => {}, err: (s) => errDup.push(s) })).toBe(2);
     expect(errDup.join("")).toContain("E_DTU_MANIFEST");
 
     const outPlan: string[] = [];
@@ -718,7 +793,7 @@ describe("Two-way admission gate and dtu score CLI", () => {
     const stagPath = join(dir, "staggered.jsonl");
     writeFileSync(stagPath, staggered.map((r) => JSON.stringify(r)).join("\n") + "\n");
     const outStag: string[] = [];
-    expect(await dtuCli(["score", stagPath, "--json"], { out: (s) => outStag.push(s), err: () => {} })).toBe(0);
+    expect(await dtuCli(["score", stagPath, "--planned-units", "24", "--json"], { out: (s) => outStag.push(s), err: () => {} })).toBe(0);
     expect(JSON.parse(outStag.join("")).action).toBe("INCOMPLETE");
   });
 

@@ -159,8 +159,14 @@ function inspectGstackReceipt(
       const data = JSON.parse(readFileSync(receiptPath, "utf8")) as Record<string, unknown>;
       if (data.schema_version === 1 && data.kind === "e2e-receipt") {
         present = true;
-        if (data.verdict === "pass" || data.verdict === "fail" || data.verdict === "inconclusive") {
-          verdict = data.verdict;
+        const rawVerdict =
+          typeof data.verdict === "string"
+            ? data.verdict
+            : data.verdict && typeof data.verdict === "object"
+              ? (data.verdict as Record<string, unknown>).status
+              : null;
+        if (rawVerdict === "pass" || rawVerdict === "fail" || rawVerdict === "inconclusive") {
+          verdict = rawVerdict;
         }
         if (data.execution_mode === "observed" || data.execution_mode === "self-reported") {
           executionMode = data.execution_mode;
@@ -193,9 +199,11 @@ export function collectDtuExposure(opts: CollectExposureOptions): DtuExposureRec
   const behavioralTwinUsed =
     twinFiles.length > 0 || (typeof opts.e2eRequestsObserved === "number" && opts.e2eRequestsObserved > 0);
 
+  const activated = skillSignals.length > 0;
   const record: DtuExposureRecord = {
     diagnostic_only: true,
-    skill_activated: skillSignals.length > 0,
+    skill_activated: activated,
+    skill_rule_activated: activated,
     skill_signals: skillSignals,
     ...(transcriptMentions.length > 0 ? { transcript_mentions: transcriptMentions } : {}),
     rule_markers: ruleMarkers,

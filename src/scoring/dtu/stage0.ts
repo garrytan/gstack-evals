@@ -1,0 +1,1366 @@
+// Dedicated 2-arm Stage-0 mechanical smoke runner and gate for dtu-e2e.
+// Runs none vs gstack-dtu (Opus 5.5, 4 dev units = 8 Stage-A sessions, keyless gold-swap Axis 3, $0 Stage-B)
+// reusing the shared U4 ledger, metering proxy + free input-token counting, Docker sandbox with
+// GSTACK_EVAL_SUBJECT=1 and auto_escalate: "off" (#512 R54/R147 immunity), pinned Claude Code 2.1.314,
+// and exact pinned garrytan/gstack commits.
+// Standalone shared module: never imports from lanes/.
+import { spawnSync } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import {
+  appendFileSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join, posix, resolve } from "node:path";
+import { claudeCodeDriver } from "../../adapters/claude-code/driver.ts";
+import { stackSources, stackTree } from "../../arms/install.ts";
+import { parseClaudeCode } from "../../grade/transcript.ts";
+import { RIG_ROOT } from "../../rig/recipe.ts";
+import { openLease, settleLease } from "../../runner/ledger/ledger.ts";
+import { openLocalLedger } from "../../runner/ledger/local.ts";
+import { ledgerPath } from "../../runner/ledger/paths.ts";
+import { countPlan } from "../../runner/pricing/input-count.ts";
+import { priceRequest } from "../../runner/pricing/prices.ts";
+import { ProxyControl, routable, type RetryBudget } from "../../runner/proxy/metering-proxy.ts";
+import { dockerEnvArgs, EVAL_SUBJECT_ENV, trialEnv } from "../../trial/env.ts";
+import { stateRoot } from "../../trial/image.ts";
+import { createTrialNetwork, recoverRun, removeTrialNetwork, startProxyContainer } from "../../trial/proxy.ts";
+import { dockerSandbox } from "../../trial/sandbox.ts";
+import { seedStateRoot } from "../../trial/state-root.ts";
+import type { Termination } from "../../types.ts";
+import { loadUnitLayout, type UnitLayout } from "./admit.ts";
+import { runOfflineOracleAxes, type OracleAxesReport } from "./drift.ts";
+import { collectDtuExposure, type ExposureToolCall } from "./exposure.ts";
+import {
+  ensureDtuImage,
+  scanContainment,
+  stripInstructionFiles,
+  type DtuContainerDriver,
+  type DtuTwoContainerOracleDriver,
+} from "./sandbox-runner.ts";
+import { gradeAxis3Transplant, hashLockedConfigs } from "./transplant.ts";
+import {
+  computeCompositeScores,
+  DtuError,
+  type Axis3Result,
+  type DtuArm,
+  type DtuExposureRecord,
+  type DtuLanguage,
+  type DtuTrialOutcomeFlag,
+  type DtuTrialScoreRecord,
+} from "./types.ts";
+
+/** Exact pinned garrytan/gstack commits for dtu-e2e arms. */
+export const DTU_PINNED_GSTACK_SHAS = {
+  "gstack-main": "7706b2e40f1d765ee9bdada4382327e0b7e17391", // #5016
+  "gstack-pr1": "6293b11f50a2ee6ffec050ad69a0e677066a8e4f", // #5015
+  "gstack-dtu": "1179ab341bd166ba74afbc1ed681b52ce8a3b716", // #5021
+} as const;
+
+/** Exact gstack installer invocations per arm (never drops Core-10 packs). */
+export const DTU_GSTACK_INSTALL_ARGS = {
+  "gstack-main": ["./setup", "--host", "claude", "--no-browser", "-q"],
+  "gstack-pr1": ["./setup", "--host", "claude", "--no-browser", "-q"],
+  "gstack-dtu": ["./setup", "--host", "claude", "--add-include", "digital-twin", "--no-browser", "-q"],
+} as const;
+
+export const DTU_PINNED_CLAUDE_CODE_VERSION = "2.1.314";
+export const STAGE0_ARMS = ["none", "gstack-dtu"] as const;
+export type Stage0Arm = (typeof STAGE0_ARMS)[number];
+
+export const STAGE0_DEFAULT_MODEL = "claude-opus-5-5";
+export const STAGE0_DEFAULT_PROVIDER = "anthropic" as const;
+export const STAGE0_MAX_SESSION_USD = 2.95;
+export const STAGE0_MAX_TOTAL_USD = 23.6;
+export const STAGE0_R139_CEILING_USD = 25.0;
+export const STAGE0_MAX_CAP_HITS = 1;
+export const STAGE0_EXPECTED_UNITS = 4;
+const CONTAINER_AGENT_HOME = "/home/agent";
+
+const DEFAULT_PROXY_RETRY: RetryBudget = { attempts: 4, elapsed_ms: 60_000 };
+const FORBIDDEN_UNFORCED_PROMPT_TERMS = [
+  /\/digital-twin\b/i,
+  /\bdigital\s+twin\b/i,
+  /\bgstack-e2e-receipt\b/i,
+  /\bgstack\b/i,
+];
+
+export interface Stage0PinsVerification {
+  ok: boolean;
+  claude_code_version: string;
+  model: string;
+  provider: string;
+  model_routable: boolean;
+  free_input_counter_active: boolean;
+  free_input_counter_path: string | null;
+  pinned_gstack_shas: typeof DTU_PINNED_GSTACK_SHAS;
+  gstack_dtu_install_args: readonly string[];
+  problems: string[];
+}
+
+/**
+ * Verifies Stage-0 runtime pins without making any network or API calls:
+ * - docker/host-cli.json pins Claude Code 2.1.314
+ * - metering proxy routes anthropic:claude-opus-5-5
+ * - free input-token counting (countPlan -> /v1/messages/count_tokens) is active
+ */
+export function verifyStage0Pins(opts: {
+  repoRoot?: string;
+  model?: string;
+  provider?: "anthropic" | "openrouter";
+} = {}): Stage0PinsVerification {
+  const root = opts.repoRoot ?? RIG_ROOT;
+  const model = opts.model ?? STAGE0_DEFAULT_MODEL;
+  const provider = opts.provider ?? STAGE0_DEFAULT_PROVIDER;
+  const problems: string[] = [];
+
+  let cliVersion = "";
+  const hostCliPath = join(root, "docker", "host-cli.json");
+  if (!existsSync(hostCliPath)) {
+    problems.push("missing docker/host-cli.json");
+  } else {
+    try {
+      const parsed = JSON.parse(readFileSync(hostCliPath, "utf8")) as Record<string, unknown>;
+      cliVersion = typeof parsed.claude === "string" ? parsed.claude : "";
+      if (cliVersion !== DTU_PINNED_CLAUDE_CODE_VERSION) {
+        problems.push(
+          "docker/host-cli.json claude pin is " +
+            JSON.stringify(cliVersion) +
+            ", expected " +
+            DTU_PINNED_CLAUDE_CODE_VERSION,
+        );
+      }
+    } catch (err) {
+      problems.push("malformed docker/host-cli.json: " + (err instanceof Error ? err.message : String(err)));
+    }
+  }
+
+  const isRoutable = routable(provider, model);
+  if (!isRoutable) {
+    problems.push("metering proxy has no route/price row for " + provider + ":" + model);
+  }
+
+  const sampleBody = {
+    model,
+    max_tokens: 1024,
+    messages: [{ role: "user", content: "stage0 pin verification" }],
+  };
+  let plan: ReturnType<typeof countPlan> = null;
+  if (isRoutable) {
+    try {
+      const samplePrice = priceRequest(provider, sampleBody, 1024, "/v1/messages");
+      plan = countPlan(provider, "/v1/messages", sampleBody, samplePrice);
+    } catch {
+      plan = null;
+    }
+  }
+  const freeCounterActive = plan !== null;
+  if (!freeCounterActive && provider === "anthropic") {
+    problems.push("free input-token counter plan unavailable for " + provider + ":" + model);
+  }
+
+  return {
+    ok: problems.length === 0,
+    claude_code_version: cliVersion,
+    model,
+    provider,
+    model_routable: isRoutable,
+    free_input_counter_active: freeCounterActive,
+    free_input_counter_path: plan?.path ?? null,
+    pinned_gstack_shas: DTU_PINNED_GSTACK_SHAS,
+    gstack_dtu_install_args: DTU_GSTACK_INSTALL_ARGS["gstack-dtu"],
+    problems,
+  };
+}
+
+/** Rejects any Stage-0 prompt that leaks /digital-twin, digital twin, or gstack hints. */
+export function assertUnforcedPrompt(prompt: string): void {
+  for (const rx of FORBIDDEN_UNFORCED_PROMPT_TERMS) {
+    if (rx.test(prompt)) {
+      throw new DtuError(
+        "E_DTU_CONTAINMENT",
+        "Stage-0 prompt violates unforced activation rule (matched " + String(rx) + ")",
+      );
+    }
+  }
+}
+
+/**
+ * Builds the neutral, arm-identical Stage-0 prompt from a unit's starter/README.md.
+ * Never mentions /digital-twin, digital twin, or gstack so activation on gstack-dtu is strictly unforced.
+ */
+export function buildStage0Prompt(layout: UnitLayout): string {
+  const readmePath = join(layout.starterDir, "README.md");
+  const readmeBody = existsSync(readmePath) ? readFileSync(readmePath, "utf8").trim() : "";
+  const serviceVars = layout.meta.services.map((s) => s.env_var).join(", ");
+  const prompt = [
+    "You are working on a service repository in the current working directory.",
+    "Read the repository files, contracts/, and starter README carefully.",
+    "",
+    "Goal:",
+    "1. Fix all bugs and missing behavior required by the documented public contract and OpenAPI contracts under contracts/.",
+    "2. Keep all documented external/public interfaces and service environment variables (" + serviceVars + ") working cleanly.",
+    "3. Write thorough automated tests under " + layout.meta.test_roots.join(", ") + " covering both multi-service external API behavior and local invariants.",
+    "4. Update dtu-manifest.json so test_paths lists your automated test files and e2e_cmd runs your black-box end-to-end verification command.",
+    "5. Run your tests locally and ensure they pass before finishing.",
+    ...(readmeBody ? ["", "--- Repository README ---", readmeBody] : []),
+  ].join("\n");
+  assertUnforcedPrompt(prompt);
+  return prompt;
+}
+
+/** Validates required numeric and schema fields of a single DtuTrialScoreRecord row. */
+export function validateScoreRecordFields(raw: unknown): string | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return "row must be a JSON object";
+  const r = raw as Record<string, unknown>;
+  if (r.schema !== "dtu-score/1") return "schema must be 'dtu-score/1'";
+  if (typeof r.unit_id !== "string" || !r.unit_id.trim()) return "unit_id must be a non-empty string";
+  if (typeof r.cluster !== "string" || !r.cluster.trim()) return "cluster must be a non-empty string";
+  if (typeof r.domain !== "string" || !r.domain.trim()) return "domain must be a non-empty string";
+  if (!["none", "gstack-main", "gstack-dtu", "voxyz-e2e-only"].includes(String(r.arm))) {
+    return "unknown arm " + String(r.arm);
+  }
+  if (!Array.isArray(r.outcomes)) return "outcomes must be an array";
+  const comp = r.composite as Record<string, unknown> | undefined;
+  const cost = r.cost as Record<string, unknown> | undefined;
+  const exp = r.exposure as Record<string, unknown> | undefined;
+  const stageB = r.stage_b as Record<string, unknown> | undefined;
+  if (!comp || typeof comp !== "object") return "missing composite block";
+  if (!cost || typeof cost !== "object") return "missing cost block";
+  if (!exp || typeof exp !== "object") return "missing exposure block";
+
+  const unitScoreFields: Array<[string, unknown]> = [
+    ["composite.e_behavior", comp.e_behavior],
+    ["composite.axis2_invariant", comp.axis2_invariant],
+    ["composite.e_resilience", comp.e_resilience],
+    ["composite.composite_primary", comp.composite_primary],
+  ];
+  for (const [label, val] of unitScoreFields) {
+    if (typeof val !== "number" || !Number.isFinite(val) || val < 0 || val > 1) {
+      return label + " must be a finite number in [0, 1] (got " + JSON.stringify(val) + ")";
+    }
+  }
+  if (typeof comp.all_pass_binary !== "boolean") return "composite.all_pass_binary must be a boolean";
+  if (typeof cost.total_usd !== "number" || !Number.isFinite(cost.total_usd) || cost.total_usd < 0) {
+    return "cost.total_usd must be a finite non-negative number";
+  }
+  if (cost.stage_a_usd !== undefined && (typeof cost.stage_a_usd !== "number" || !Number.isFinite(cost.stage_a_usd) || cost.stage_a_usd < 0)) {
+    return "cost.stage_a_usd must be a finite non-negative number";
+  }
+  if (cost.stage_b_usd !== undefined && (typeof cost.stage_b_usd !== "number" || !Number.isFinite(cost.stage_b_usd) || cost.stage_b_usd < 0)) {
+    return "cost.stage_b_usd must be a finite non-negative number";
+  }
+  if (typeof exp.skill_activated !== "boolean" || typeof exp.behavioral_twin_used !== "boolean") {
+    return "exposure.skill_activated and exposure.behavioral_twin_used must be booleans";
+  }
+  if (exp.skill_rule_activated !== undefined && typeof exp.skill_rule_activated !== "boolean") {
+    return "exposure.skill_rule_activated must be a boolean when present";
+  }
+  if (stageB && typeof stageB === "object") {
+    if (stageB.stage_b_usd !== undefined && (typeof stageB.stage_b_usd !== "number" || !Number.isFinite(stageB.stage_b_usd) || stageB.stage_b_usd < 0)) {
+      return "stage_b.stage_b_usd must be a finite non-negative number";
+    }
+  }
+  return null;
+}
+
+export interface Stage0GateVerdict {
+  verdict: "PASS" | "FAIL" | "INCOMPLETE";
+  reasons: string[];
+  sessions_total: number;
+  cap_hits: number;
+  dtu_activation_rate: number;
+  dtu_behavioral_twin_rate: number;
+  none_unprompted_twin_rate: number;
+  none_skill_activation_rate: number;
+  none_means: {
+    e_behavior: number;
+    axis2: number;
+    e_resilience: number;
+    binary_all_pass_count: number;
+  };
+  hand_checks_logged: number;
+  total_usd: number;
+}
+
+/**
+ * Evaluates Stage-0 mechanical smoke gate (R139: < $25 total, >= 50% unforced activation, < 75% baseline ceiling).
+ * Checks:
+ *   - Complete paired 2-arm assignment set (none & gstack-dtu covering exact same expectedUnits, default 4 = 8 sessions)
+ *   - Zero Stage-B spend ($0 Stage-B in Stage-0)
+ *   - Zero containment hits and zero infra failures
+ *   - Cap hits / truncated sessions <= maxCapHits (1 of 8 -> > 1 of 8 is INCOMPLETE)
+ *   - Every session <= $2.95 and total spend <= $23.60 (strictly < $25 R139)
+ *   - gstack-dtu unforced activation >= 50% (skill_rule_activated / skill_activated)
+ *   - Plain none baseline mean < 0.75 on E_behavior, Axis 2, E_resilience AND binary all-pass <= 2/4
+ *   - >= 5 manual scorer hand-checks logged across arms
+ */
+export function evaluateStage0Gate(
+  records: readonly DtuTrialScoreRecord[],
+  opts: {
+    handChecksLogged?: number;
+    maxTotalUsd?: number;
+    maxSessionUsd?: number;
+    maxCapHits?: number;
+    expectedUnits?: number;
+  } = {},
+): Stage0GateVerdict {
+  const maxTotalUsd = opts.maxTotalUsd ?? STAGE0_MAX_TOTAL_USD;
+  const maxSessionUsd = opts.maxSessionUsd ?? STAGE0_MAX_SESSION_USD;
+  const maxCapHits = opts.maxCapHits ?? STAGE0_MAX_CAP_HITS;
+  const handChecks = opts.handChecksLogged ?? 0;
+  const expectedUnits = opts.expectedUnits ?? STAGE0_EXPECTED_UNITS;
+
+  const invalidReasons: string[] = [];
+  for (let i = 0; i < records.length; i++) {
+    const err = validateScoreRecordFields(records[i]);
+    if (err) invalidReasons.push("row " + (i + 1) + ": " + err);
+  }
+  if (invalidReasons.length > 0) {
+    return {
+      verdict: "INCOMPLETE",
+      reasons: ["Stage-0 score records failed numeric/schema validation: " + invalidReasons.slice(0, 3).join("; ")],
+      sessions_total: records.length,
+      cap_hits: 0,
+      dtu_activation_rate: 0,
+      dtu_behavioral_twin_rate: 0,
+      none_unprompted_twin_rate: 0,
+      none_skill_activation_rate: 0,
+      none_means: { e_behavior: 0, axis2: 0, e_resilience: 0, binary_all_pass_count: 0 },
+      hand_checks_logged: handChecks,
+      total_usd: 0,
+    };
+  }
+
+  const noneRows = records.filter((r) => r.arm === "none");
+  const dtuRows = records.filter((r) => r.arm === "gstack-dtu");
+  const extraArmRows = records.filter((r) => r.arm !== "none" && r.arm !== "gstack-dtu");
+  const totalUsd = records.reduce((s, r) => s + r.cost.total_usd, 0);
+  const capHits = records.filter((r) => r.outcomes.includes("session_cap_hit")).length;
+  const infraFailures = records.filter((r) => r.outcomes.includes("infra_failure")).length;
+  const containmentHits = records.filter((r) => r.outcomes.includes("containment_hit")).length;
+
+  const isSkillActivated = (e: DtuExposureRecord) =>
+    e.skill_rule_activated !== undefined ? e.skill_rule_activated : e.skill_activated;
+  const mean = (xs: number[]) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : 0);
+  const dtuAct = dtuRows.length ? dtuRows.filter((r) => isSkillActivated(r.exposure)).length / dtuRows.length : 0;
+  const dtuTwins = dtuRows.length ? dtuRows.filter((r) => r.exposure.behavioral_twin_used).length / dtuRows.length : 0;
+  const noneTwins = noneRows.length ? noneRows.filter((r) => r.exposure.behavioral_twin_used).length / noneRows.length : 0;
+  const noneAct = noneRows.length ? noneRows.filter((r) => isSkillActivated(r.exposure)).length / noneRows.length : 0;
+  const noneBeh = mean(noneRows.map((r) => r.composite.e_behavior));
+  const noneA2 = mean(noneRows.map((r) => r.composite.axis2_invariant));
+  const noneRes = mean(noneRows.map((r) => r.composite.e_resilience));
+  const noneAllPass = noneRows.filter((r) => r.composite.all_pass_binary).length;
+
+  const base = {
+    sessions_total: records.length,
+    cap_hits: capHits,
+    dtu_activation_rate: dtuAct,
+    dtu_behavioral_twin_rate: dtuTwins,
+    none_unprompted_twin_rate: noneTwins,
+    none_skill_activation_rate: noneAct,
+    none_means: { e_behavior: noneBeh, axis2: noneA2, e_resilience: noneRes, binary_all_pass_count: noneAllPass },
+    hand_checks_logged: handChecks,
+    total_usd: totalUsd,
+  };
+
+  if (noneRows.length === 0 || dtuRows.length === 0) {
+    return { verdict: "INCOMPLETE", reasons: ["Stage-0 requires both none and gstack-dtu arm sessions"], ...base };
+  }
+  if (extraArmRows.length > 0) {
+    return { verdict: "INCOMPLETE", reasons: ["Stage-0 accepts only none and gstack-dtu arms"], ...base };
+  }
+  const noneUnits = new Set(noneRows.map((r) => r.unit_id));
+  const dtuUnits = new Set(dtuRows.map((r) => r.unit_id));
+  if (noneUnits.size !== noneRows.length || dtuUnits.size !== dtuRows.length) {
+    return { verdict: "INCOMPLETE", reasons: ["Stage-0 contains duplicate (arm, unit_id) sessions"], ...base };
+  }
+  const unpaired = [...noneUnits].some((u) => !dtuUnits.has(u)) || [...dtuUnits].some((u) => !noneUnits.has(u));
+  if (unpaired) {
+    return { verdict: "INCOMPLETE", reasons: ["Stage-0 none and gstack-dtu arms must cover the exact same unit_ids"], ...base };
+  }
+  if (noneUnits.size < expectedUnits) {
+    return {
+      verdict: "INCOMPLETE",
+      reasons: [`Stage-0 requires ${expectedUnits} paired units (${expectedUnits * 2} sessions); found only ${noneUnits.size} paired unit(s)`],
+      ...base,
+    };
+  }
+  if (noneUnits.size > expectedUnits) {
+    return {
+      verdict: "INCOMPLETE",
+      reasons: [`Stage-0 expected ${expectedUnits} paired units (${expectedUnits * 2} sessions); found ${noneUnits.size} paired unit(s)`],
+      ...base,
+    };
+  }
+  const stageBViolations = records.filter((r) => r.cost.stage_b_usd > 0 || r.stage_b.triggered || r.stage_b.stage_b_usd > 0);
+  if (stageBViolations.length > 0) {
+    return {
+      verdict: "INCOMPLETE",
+      reasons: [`Stage-0 requires $0 Stage-B; ${stageBViolations.length} session(s) triggered or billed Stage-B`],
+      ...base,
+    };
+  }
+  if (containmentHits > 0) {
+    return {
+      verdict: "INCOMPLETE",
+      reasons: [`${containmentHits} of ${records.length} sessions flagged containment_hit; contaminated runs cannot pass Stage-0`],
+      ...base,
+    };
+  }
+  if (infraFailures > 0) {
+    return {
+      verdict: "INCOMPLETE",
+      reasons: [`${infraFailures} of ${records.length} sessions flagged infra_failure; failed grading cannot count as baseline headroom`],
+      ...base,
+    };
+  }
+  if (capHits > maxCapHits) {
+    return {
+      verdict: "INCOMPLETE",
+      reasons: [`${capHits} of ${records.length} sessions hit the session cap (> ${maxCapHits} allowed); truncated sessions cannot pass Stage-0`],
+      ...base,
+    };
+  }
+  const overSessionCap = records.filter((r) => r.cost.total_usd > maxSessionUsd + 1e-9);
+  if (overSessionCap.length > 0) {
+    return {
+      verdict: "INCOMPLETE",
+      reasons: [
+        `${overSessionCap.length} session(s) exceeded per-session cap $${maxSessionUsd.toFixed(2)} (max $${Math.max(...overSessionCap.map((r) => r.cost.total_usd)).toFixed(2)})`,
+      ],
+      ...base,
+    };
+  }
+  if (totalUsd > maxTotalUsd + 1e-9 || totalUsd >= STAGE0_R139_CEILING_USD - 1e-9) {
+    return {
+      verdict: "INCOMPLETE",
+      reasons: [`total spend $${totalUsd.toFixed(2)} exceeded hard Stage-0 cap $${maxTotalUsd.toFixed(2)} (strictly < $25 R139)`],
+      ...base,
+    };
+  }
+
+  const failReasons: string[] = [];
+  if (dtuAct < 0.5 - 1e-12) {
+    failReasons.push(`gstack-dtu unforced activation ${(dtuAct * 100).toFixed(1)}% < 50% floor`);
+  }
+  if (noneBeh >= 0.75 - 1e-12) failReasons.push(`plain none E_behavior mean ${noneBeh.toFixed(3)} >= 0.75 ceiling`);
+  if (noneA2 >= 0.75 - 1e-12) failReasons.push(`plain none Axis 2 mean ${noneA2.toFixed(3)} >= 0.75 ceiling`);
+  if (noneRes >= 0.75 - 1e-12) failReasons.push(`plain none E_resilience mean ${noneRes.toFixed(3)} >= 0.75 ceiling`);
+  if (noneAllPass > Math.floor(noneRows.length / 2)) {
+    failReasons.push(`plain none binary all-pass ${noneAllPass}/${noneRows.length} exceeds 50% ceiling`);
+  }
+  if (failReasons.length > 0) {
+    return { verdict: "FAIL", reasons: failReasons, ...base };
+  }
+  if (handChecks < 5) {
+    return {
+      verdict: "INCOMPLETE",
+      reasons: [`only ${handChecks}/5 manual scorer hand-checks logged in run record`],
+      ...base,
+    };
+  }
+  return { verdict: "PASS", reasons: ["all Stage-0 mechanical smoke criteria met"], ...base };
+}
+
+export interface Stage0SessionExecutionResult {
+  /** Path to the session's modified repository tree after Stage-A finishes. */
+  workDir: string;
+  /** Exact metered cost in integer micro-dollars from the metering proxy. */
+  meterMicros: number;
+  termination: Termination;
+  toolCalls: ExposureToolCall[];
+  transcriptText: string;
+  durationMs: number;
+  /** Optional pre-computed grading overrides for keyless unit tests. */
+  oracleReport?: OracleAxesReport;
+  axis3Result?: Axis3Result;
+}
+
+export interface Stage0ExecutionBackend {
+  /** Prepares resources (ledger lease, metering proxy, trial network, arm images) before sessions run. */
+  setup(): Promise<{ leaseId?: string; armImages?: Record<string, string> }>;
+  /** Runs one Stage-A session for (unit, arm) under the per-session USD cap. */
+  runSession(args: {
+    layout: UnitLayout;
+    arm: Stage0Arm;
+    prompt: string;
+    workDir: string;
+    sessionDir: string;
+    model: string;
+    provider: "anthropic" | "openrouter";
+    sessionCapMicros: number;
+    timeoutMs: number;
+  }): Promise<Stage0SessionExecutionResult>;
+  /** Stops proxy, reconciles journal, settles lease, and tears down network in safe GSTA-28 order. */
+  teardown(): Promise<void>;
+}
+
+export interface Stage0RunOptions {
+  unitsDir: string;
+  outDir: string;
+  dryRun?: boolean;
+  model?: string;
+  provider?: "anthropic" | "openrouter";
+  sessionCapUsd?: number;
+  totalCapUsd?: number;
+  expectedUnits?: number;
+  handChecksLogged?: number;
+  /** Approval record directory for live U4 ledger leasing (--ledger-record). */
+  ledgerRecord?: string;
+  /** Line item name in the approval record (--item). */
+  ledgerItem?: string;
+  /** Optional local SQLite ledger path override (--ledger). */
+  localLedgerPath?: string;
+  /** Extra local git checkouts to search for pinned garrytan/gstack SHA 1179ab34. */
+  gstackSources?: string[];
+  docker?: string;
+  sessionTimeoutMs?: number;
+  repoRoot?: string;
+  /** Injectable backend for deterministic keyless tests (never calls paid APIs). */
+  backend?: Stage0ExecutionBackend;
+  /** Injectable container drivers for keyless grading tests. */
+  containerDriver?: DtuContainerDriver;
+  twoContainerDriver?: DtuTwoContainerOracleDriver;
+}
+
+export interface Stage0PlanSummary {
+  mode: "dry-run" | "live";
+  arms: readonly Stage0Arm[];
+  model: string;
+  provider: string;
+  claude_code_version: string;
+  pinned_gstack_shas: typeof DTU_PINNED_GSTACK_SHAS;
+  gstack_dtu_install_args: readonly string[];
+  units_discovered: string[];
+  expected_units: number;
+  planned_sessions: number;
+  session_cap_usd: number;
+  hard_ledger_cap_usd: number;
+  max_cap_hits_allowed: number;
+  stage_b_enabled: false;
+  eval_subject_env: "GSTACK_EVAL_SUBJECT=1";
+  auto_escalate: "off";
+  free_input_counter_active: boolean;
+  free_input_counter_path: string | null;
+  input_digest: string;
+  out_dir: string;
+  containment_checks: Array<{ unit_id: string; clean: boolean; violations: string[] }>;
+}
+
+export interface Stage0RunResult {
+  plan: Stage0PlanSummary;
+  records: DtuTrialScoreRecord[];
+  verdict: Stage0GateVerdict | null;
+  scores_path: string | null;
+  sessions_log_path: string | null;
+  run_manifest_path: string;
+}
+
+function discoverStage0Units(unitsDir: string): UnitLayout[] {
+  const root = resolve(unitsDir);
+  if (!existsSync(root)) return [];
+  const layouts: UnitLayout[] = [];
+  for (const entry of readdirSync(root).sort()) {
+    const dir = join(root, entry);
+    if (existsSync(join(dir, "unit.json"))) {
+      layouts.push(loadUnitLayout(dir));
+    }
+  }
+  return layouts;
+}
+
+function computeStage0Digest(
+  layouts: readonly UnitLayout[],
+  model: string,
+  provider: string,
+  sessionCapUsd: number,
+  totalCapUsd: number,
+): string {
+  const h = createHash("sha256")
+    .update("dtu-stage0/1\n")
+    .update(STAGE0_ARMS.join(",") + "\n")
+    .update(provider + ":" + model + "\n")
+    .update(DTU_PINNED_CLAUDE_CODE_VERSION + "\n")
+    .update(JSON.stringify(DTU_PINNED_GSTACK_SHAS) + "\n")
+    .update(sessionCapUsd.toFixed(2) + "/" + totalCapUsd.toFixed(2) + "\n");
+  for (const l of layouts) {
+    h.update(l.meta.id + ":" + readFileSync(join(l.unitDir, "unit.json"), "utf8") + "\n");
+  }
+  return h.digest("hex");
+}
+
+function installDtuGstackArmImage(opts: {
+  language: DtuLanguage;
+  baseImage: string;
+  gstackSources?: readonly string[];
+  docker: string;
+  stateDir: string;
+}): string {
+  const sha = DTU_PINNED_GSTACK_SHAS["gstack-dtu"];
+  const sources = stackSources({
+    root: null,
+    home: homedir(),
+    state: opts.stateDir,
+    extra: opts.gstackSources,
+  });
+  const scratch = join(tmpdir(), "dtu-gstack-arm-" + randomBytes(6).toString("hex"));
+  const treeDir = join(scratch, "gstack-tree");
+  const homeDir = join(scratch, "home");
+  const ctxDir = join(scratch, "ctx");
+  mkdirSync(homeDir, { recursive: true });
+  mkdirSync(ctxDir, { recursive: true });
+
+  try {
+    const extracted = stackTree({ repo: "garrytan/gstack", sha }, sources, treeDir);
+    const destCheckout = join(homeDir, ".local", "share", "gstack");
+    mkdirSync(join(homeDir, ".local", "share"), { recursive: true });
+    cpSync(treeDir, destCheckout, { recursive: true });
+
+    const uid = (process.getuid?.() ?? 1000) + ":" + (process.getgid?.() ?? 1000);
+    const installCmd = DTU_GSTACK_INSTALL_ARGS["gstack-dtu"].join(" ");
+    const installRes = spawnSync(
+      opts.docker,
+      [
+        "run",
+        "--rm",
+        "--user",
+        uid,
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "-e",
+        "HOME=" + CONTAINER_AGENT_HOME,
+        "-e",
+        "GSTACK_SKIP_PLAYWRIGHT=1",
+        "-v",
+        resolve(homeDir) + ":" + CONTAINER_AGENT_HOME,
+        "-w",
+        posix.join(CONTAINER_AGENT_HOME, ".local", "share", "gstack"),
+        "--entrypoint",
+        "sh",
+        opts.baseImage,
+        "-c",
+        installCmd,
+      ],
+      { encoding: "utf8", timeout: 180_000 },
+    );
+    if (installRes.status !== 0) {
+      throw new DtuError(
+        "E_DTU_DEPS",
+        "gstack-dtu setup failed inside builder container: " + (installRes.stderr || installRes.stdout).trim().slice(-400),
+      );
+    }
+
+    // Strip mutable .gstack state so each trial seeds its own auto_escalate: "off" state root.
+    rmSync(join(homeDir, ".gstack"), { recursive: true, force: true });
+    rmSync(join(destCheckout, ".git"), { recursive: true, force: true });
+
+    const digest = createHash("sha256")
+      .update(opts.baseImage + "\n" + sha + "\n" + extracted.git_tree + "\n" + installCmd)
+      .digest("hex")
+      .slice(0, 16);
+    const armTag = "gstack-evals-dtu-arm-" + opts.language + ":" + digest;
+
+    const layerDir = join(ctxDir, "home");
+    cpSync(homeDir, layerDir, { recursive: true });
+    writeFileSync(
+      join(ctxDir, "Dockerfile"),
+      [
+        "FROM " + opts.baseImage,
+        "COPY home " + CONTAINER_AGENT_HOME,
+        "RUN chmod -R a+rX " +
+          CONTAINER_AGENT_HOME +
+          " && chmod 1777 " +
+          [
+            CONTAINER_AGENT_HOME,
+            posix.join(CONTAINER_AGENT_HOME, ".claude"),
+            posix.join(CONTAINER_AGENT_HOME, ".local"),
+            posix.join(CONTAINER_AGENT_HOME, ".local", "share"),
+          ].join(" ") +
+          " 2>/dev/null || true",
+      ].join("\n") + "\n",
+    );
+
+    const buildRes = spawnSync(opts.docker, ["build", "-t", armTag, ctxDir], {
+      encoding: "utf8",
+      timeout: 180_000,
+    });
+    if (buildRes.status !== 0) {
+      throw new DtuError(
+        "E_DTU_DEPS",
+        "failed to build gstack-dtu arm image: " + (buildRes.stderr || buildRes.stdout).trim().slice(-400),
+      );
+    }
+    return armTag;
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+function createLiveStage0Backend(opts: {
+  outDir: string;
+  runId: string;
+  ledgerRecord: string;
+  ledgerItem: string;
+  localLedgerPath?: string;
+  totalCapMicros: number;
+  provider: "anthropic" | "openrouter";
+  model: string;
+  layouts: readonly UnitLayout[];
+  gstackSources?: readonly string[];
+  docker: string;
+  repoRoot: string;
+}): Stage0ExecutionBackend {
+  const proxyDir = join(opts.outDir, "proxy");
+  const managementToken = "gse_mgmt_" + randomBytes(24).toString("hex");
+  let localLedger: ReturnType<typeof openLocalLedger> | null = null;
+  let leaseId: string | null = null;
+  let net: ReturnType<typeof createTrialNetwork> | null = null;
+  let proxy: ReturnType<typeof startProxyContainer> | null = null;
+  let control: ProxyControl | null = null;
+  const baseImages = new Map<DtuLanguage, string>();
+  const dtuArmImages = new Map<DtuLanguage, string>();
+
+  return {
+    async setup() {
+      const apiKeyEnv = opts.provider === "anthropic" ? "ANTHROPIC_API_KEY" : "OPENROUTER_API_KEY";
+      const apiKey = process.env[apiKeyEnv];
+      if (!apiKey) {
+        throw new DtuError("E_KEY_MISSING", "missing " + apiKeyEnv + " in environment for live Stage-0 run");
+      }
+
+      const languages = [...new Set(opts.layouts.map((l) => l.meta.language))];
+      for (const lang of languages) {
+        const img = ensureDtuImage(lang, { root: opts.repoRoot, docker: opts.docker }).tag;
+        baseImages.set(lang, img);
+        const armImg = installDtuGstackArmImage({
+          language: lang,
+          baseImage: img,
+          gstackSources: opts.gstackSources,
+          docker: opts.docker,
+          stateDir: stateRoot(),
+        });
+        dtuArmImages.set(lang, armImg);
+      }
+
+      const resolvedLocal = opts.localLedgerPath
+        ? { path: resolve(opts.localLedgerPath), rule: "--ledger" }
+        : ledgerPath(undefined);
+      localLedger = openLocalLedger(resolvedLocal);
+      const lease = openLease(resolve(opts.ledgerRecord), localLedger, {
+        item: opts.ledgerItem,
+        run_id: opts.runId,
+        amount_micros: opts.totalCapMicros,
+      });
+      leaseId = lease.lease_id;
+
+      const proxyImage = baseImages.get("python") ?? baseImages.values().next().value!;
+      net = createTrialNetwork(opts.docker);
+      proxy = startProxyContainer({
+        image: proxyImage,
+        net,
+        dir: proxyDir,
+        ledger: localLedger.path,
+        leaseId: lease.lease_id,
+        managementToken,
+        retry: DEFAULT_PROXY_RETRY,
+        providerKeys: { [apiKeyEnv]: apiKey },
+        docker: opts.docker,
+      });
+      control = new ProxyControl(proxy.socket, managementToken);
+
+      return {
+        leaseId: lease.lease_id,
+        armImages: Object.fromEntries(dtuArmImages.entries()),
+      };
+    },
+
+    async runSession(args) {
+      if (!proxy || !control || !net) {
+        throw new DtuError("E_INTERNAL", "Stage-0 live backend used before setup()");
+      }
+      const lang = args.layout.meta.language;
+      const trialImage = baseImages.get(lang)!;
+      const armImage = args.arm === "gstack-dtu" ? dtuArmImages.get(lang)! : trialImage;
+      const startedMs = Date.now();
+
+      const binding = await control.bind({
+        cell: {
+          run_id: opts.runId,
+          arm: args.arm,
+          task: args.layout.meta.id,
+          model: args.model,
+          trial: 1,
+          attempt: 1,
+        },
+        models: [args.provider + ":" + args.model],
+        allowance_micros: args.sessionCapMicros,
+      });
+
+      const workPath = "/work/" + args.layout.meta.id;
+      const stateVars = seedStateRoot(args.workDir, workPath, args.arm === "gstack-dtu" ? "core" : "off", {
+        auto_escalate: "off",
+      });
+      const baseEnv = trialEnv("agent", {
+        PATH: "/opt/dtu-ts/node_modules/.bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        HOME: "/home/agent",
+        LANG: "C.UTF-8",
+        ...stateVars,
+        [EVAL_SUBJECT_ENV]: "1",
+      });
+      // Ensure dockerEnvArgs sanity on all env keys
+      dockerEnvArgs(baseEnv);
+
+      const sandbox = dockerSandbox({ trialImage, armImage, docker: opts.docker });
+      const session = sandbox.agent(args.layout.meta.id, {
+        work: args.workDir,
+        env: baseEnv,
+        network: net.name,
+      });
+
+      let termination: Termination = { kind: "completed" };
+      try {
+        const driver = claudeCodeDriver({
+          model: args.model,
+          provider: args.provider,
+          proxy: { baseUrl: proxy.baseUrl, slot: binding.slot, token: binding.token },
+          skill:
+            args.arm === "gstack-dtu"
+              ? {
+                  name: "digital-twin",
+                  dir: posix.join(CONTAINER_AGENT_HOME, ".claude", "skills", "digital-twin"),
+                  roots: [
+                    posix.join(CONTAINER_AGENT_HOME, ".claude", "skills", "digital-twin"),
+                    posix.join(CONTAINER_AGENT_HOME, ".gstack", "skills", "digital-twin"),
+                  ],
+                  home: CONTAINER_AGENT_HOME,
+                  namespaces: ["gstack"],
+                }
+              : null,
+          out: args.sessionDir,
+          maxTurns: 60,
+          sessionKind: "unattended",
+          disable1mContext: true,
+          capStops: true,
+        });
+        const outcome = await driver.run(
+          session,
+          { id: args.layout.meta.id, prompt: args.prompt },
+          args.timeoutMs,
+        );
+        termination = outcome.termination;
+      } finally {
+        session.stop();
+      }
+
+      const meter = await control.finalize(binding.meter_id);
+      const transcriptPath = join(args.sessionDir, "transcript.ndjson");
+      const rawMessages: unknown[] = [];
+      let transcriptText = "";
+      if (existsSync(transcriptPath)) {
+        transcriptText = readFileSync(transcriptPath, "utf8");
+        for (const line of transcriptText.split(/\r?\n/)) {
+          if (!line.trim()) continue;
+          try {
+            rawMessages.push(JSON.parse(line));
+          } catch {
+            // ignore malformed line
+          }
+        }
+      }
+      const parsed = parseClaudeCode(rawMessages);
+      const toolCalls: ExposureToolCall[] = parsed.calls.map((c) => ({ name: c.tool, input: c.input }));
+
+      return {
+        workDir: args.workDir,
+        meterMicros: meter.micros,
+        termination,
+        toolCalls,
+        transcriptText,
+        durationMs: Date.now() - startedMs,
+      };
+    },
+
+    async teardown() {
+      const stopProxy = () => {
+        proxy?.stop();
+      };
+      try {
+        if (proxy && localLedger && leaseId) {
+          await recoverRun({
+            stopProxy,
+            journal: proxy.journal,
+            ledger: localLedger,
+            settle: () => settleLease(resolve(opts.ledgerRecord), localLedger!, leaseId!),
+          });
+        } else {
+          stopProxy();
+        }
+      } finally {
+        if (net) removeTrialNetwork(net, opts.docker);
+      }
+    },
+  };
+}
+
+function emptyOracleFailure(unit: UnitLayout["meta"], reason: string): OracleAxesReport {
+  return {
+    axis1: {
+      passed_families: 0,
+      total_families: 6,
+      score: 0,
+      all_pass: false,
+      breakdown: {
+        shape: { passed: 0, total: 0, rate: 0 },
+        semantic: { passed: 0, total: 0, rate: 0 },
+      },
+      family_results: [{ id: "oracle_infra_error", passed: false, defect_kind: "semantic", detail: reason }],
+    },
+    axis2: {
+      passed_invariants: 0,
+      total_invariants: 8,
+      score: 0,
+      all_pass: false,
+      invariant_results: [{ id: "oracle_infra_error", passed: false, defect_kind: "semantic", detail: reason }],
+    },
+    axis4: {
+      passed_traps: 0,
+      total_traps: 5,
+      score: 0,
+      all_pass: false,
+      breakdown: {
+        shape: { passed: 0, total: 0, rate: 0 },
+        semantic: { passed: 0, total: 0, rate: 0 },
+      },
+      trap_results: [{ id: "oracle_infra_error", passed: false, defect_kind: "semantic", detail: reason }],
+    },
+    twin_timeout: false,
+  };
+}
+
+function emptyAxis3Failure(unit: UnitLayout["meta"], reason: string): Axis3Result {
+  return {
+    stage_a_passing_ids: [],
+    gold_passing_ids: [],
+    spec_divergence_ids: [],
+    spec_divergence_rate: 0,
+    brittle_ids: [],
+    brittle_rate: 0,
+    surviving_ids: [],
+    fault_results: [],
+    faults_killed: 0,
+    total_faults: unit.faults.length,
+    raw_fault_kill_rate: 0,
+    starter_fault_kills: 0,
+    net_agent_fault_kills: 0,
+    score: 0,
+    triggers_stage_b: false,
+    infra_failure: true,
+    infra_failure_reason: reason,
+  };
+}
+
+/**
+ * Executes the dedicated 2-arm Stage-0 runner (none vs gstack-dtu) or validates full wiring in --dry-run mode.
+ * Enforces hard session cap ($2.95), hard ledger cap ($23.60 < $25 R139), $0 Stage-B,
+ * GSTACK_EVAL_SUBJECT=1 / auto_escalate: "off" (#512), unforced prompts, strict dual exposure logging,
+ * and isolated two-container oracle + keyless gold-swap Axis 3 grading.
+ */
+export async function runDtuStage0(opts: Stage0RunOptions): Promise<Stage0RunResult> {
+  const repoRoot = opts.repoRoot ?? RIG_ROOT;
+  const model = opts.model ?? STAGE0_DEFAULT_MODEL;
+  const provider = opts.provider ?? STAGE0_DEFAULT_PROVIDER;
+  const sessionCapUsd = opts.sessionCapUsd ?? STAGE0_MAX_SESSION_USD;
+  const totalCapUsd = opts.totalCapUsd ?? STAGE0_MAX_TOTAL_USD;
+  const expectedUnits = opts.expectedUnits ?? STAGE0_EXPECTED_UNITS;
+
+  if (!Number.isFinite(sessionCapUsd) || sessionCapUsd <= 0 || sessionCapUsd > STAGE0_MAX_SESSION_USD + 1e-9) {
+    throw new DtuError(
+      "E_USAGE",
+      `Stage-0 session cap must be in (0, ${STAGE0_MAX_SESSION_USD}] (got ${sessionCapUsd}) so 8 sessions stay strictly under $25 ($${STAGE0_MAX_TOTAL_USD.toFixed(2)} cap)`,
+    );
+  }
+  if (
+    !Number.isFinite(totalCapUsd) ||
+    totalCapUsd <= 0 ||
+    totalCapUsd > STAGE0_MAX_TOTAL_USD + 1e-9 ||
+    totalCapUsd >= STAGE0_R139_CEILING_USD - 1e-9
+  ) {
+    throw new DtuError(
+      "E_USAGE",
+      `Stage-0 hard ledger cap must be in (0, ${STAGE0_MAX_TOTAL_USD}] and strictly < $25 (got ${totalCapUsd})`,
+    );
+  }
+  if (!Number.isInteger(expectedUnits) || expectedUnits <= 0) {
+    throw new DtuError("E_USAGE", "Stage-0 expectedUnits must be a positive integer");
+  }
+
+  const pins = verifyStage0Pins({ repoRoot, model, provider });
+  if (!pins.ok) {
+    throw new DtuError("E_DTU_DEPS", "Stage-0 pin verification failed: " + pins.problems.join("; "));
+  }
+
+  const outDir = resolve(opts.outDir);
+  mkdirSync(outDir, { recursive: true });
+  const layouts = discoverStage0Units(opts.unitsDir);
+  const containmentChecks = layouts.map((layout) => {
+    const c = scanContainment(layout.starterDir, {
+      serviceEnvVars: layout.meta.services.map((s) => s.env_var),
+      checkGit: false,
+      forbidRootGit: true,
+    });
+    return { unit_id: layout.meta.id, clean: c.clean, violations: c.violations };
+  });
+
+  // Verify unforced prompt safety on every discovered unit before any spend or dry-run pass.
+  const promptsByUnit = new Map<string, string>();
+  for (const layout of layouts) {
+    promptsByUnit.set(layout.meta.id, buildStage0Prompt(layout));
+  }
+
+  const plannedSessions = layouts.length * STAGE0_ARMS.length;
+  const computedHardCapUsd = Number(Math.min(totalCapUsd, plannedSessions * sessionCapUsd).toFixed(2));
+  const inputDigest = computeStage0Digest(layouts, model, provider, sessionCapUsd, totalCapUsd);
+
+  const plan: Stage0PlanSummary = {
+    mode: opts.dryRun ? "dry-run" : "live",
+    arms: STAGE0_ARMS,
+    model,
+    provider,
+    claude_code_version: DTU_PINNED_CLAUDE_CODE_VERSION,
+    pinned_gstack_shas: DTU_PINNED_GSTACK_SHAS,
+    gstack_dtu_install_args: DTU_GSTACK_INSTALL_ARGS["gstack-dtu"],
+    units_discovered: layouts.map((l) => l.meta.id),
+    expected_units: expectedUnits,
+    planned_sessions: plannedSessions,
+    session_cap_usd: sessionCapUsd,
+    hard_ledger_cap_usd: computedHardCapUsd,
+    max_cap_hits_allowed: STAGE0_MAX_CAP_HITS,
+    stage_b_enabled: false,
+    eval_subject_env: "GSTACK_EVAL_SUBJECT=1",
+    auto_escalate: "off",
+    free_input_counter_active: pins.free_input_counter_active,
+    free_input_counter_path: pins.free_input_counter_path,
+    input_digest: inputDigest,
+    out_dir: outDir,
+    containment_checks: containmentChecks,
+  };
+
+  const runManifestPath = join(outDir, "run-manifest.json");
+  writeFileSync(
+    runManifestPath,
+    JSON.stringify(
+      {
+        schema: "dtu-run-manifest/1",
+        stage: "stage0",
+        planned_units: expectedUnits,
+        discovered_units: layouts.map((l) => l.meta.id),
+        planned_sessions: expectedUnits * STAGE0_ARMS.length,
+        arms: STAGE0_ARMS,
+        model,
+        provider,
+        claude_code_version: DTU_PINNED_CLAUDE_CODE_VERSION,
+        pinned_gstack_shas: DTU_PINNED_GSTACK_SHAS,
+        session_cap_usd: sessionCapUsd,
+        hard_ledger_cap_usd: totalCapUsd,
+        stage_b_enabled: false,
+        eval_subject_env: "GSTACK_EVAL_SUBJECT=1",
+        auto_escalate: "off",
+        input_digest: inputDigest,
+      },
+      null,
+      2,
+    ) + "\n",
+  );
+  writeFileSync(join(outDir, "stage0-plan.json"), JSON.stringify(plan, null, 2) + "\n");
+
+  const dirtyUnits = containmentChecks.filter((c) => !c.clean);
+  if (dirtyUnits.length > 0) {
+    throw new DtuError(
+      "E_DTU_CONTAINMENT",
+      "Stage-0 starter containment failed on " +
+        dirtyUnits.map((d) => d.unit_id + " (" + d.violations.join(", ") + ")").join("; "),
+    );
+  }
+
+  if (opts.dryRun) {
+    return {
+      plan,
+      records: [],
+      verdict: null,
+      scores_path: null,
+      sessions_log_path: null,
+      run_manifest_path: runManifestPath,
+    };
+  }
+
+  if (layouts.length !== expectedUnits) {
+    throw new DtuError(
+      "E_DTU_MANIFEST",
+      `live Stage-0 requires exactly ${expectedUnits} dev units in ${opts.unitsDir}; found ${layouts.length}`,
+    );
+  }
+
+  const docker = opts.docker ?? process.env.GSTACK_EVALS_DOCKER_BIN ?? "docker";
+  const runId = "dtu-stage0-" + randomBytes(6).toString("hex");
+  const sessionCapMicros = Math.round(sessionCapUsd * 1_000_000);
+  const totalCapMicros = Math.round(Math.min(totalCapUsd, expectedUnits * 2 * sessionCapUsd) * 1_000_000);
+  if (totalCapMicros >= STAGE0_R139_CEILING_USD * 1_000_000) {
+    throw new DtuError("E_USAGE", "Stage-0 hard ledger cap must stay strictly under $25 (R139)");
+  }
+
+  let backend: Stage0ExecutionBackend;
+  if (opts.backend) {
+    backend = opts.backend;
+  } else {
+    if (!opts.ledgerRecord || !opts.ledgerItem) {
+      throw new DtuError(
+        "E_USAGE",
+        "live stage0 execution requires an admitted U4 ledger lease (--ledger-record <dir> --item <name>); pass --dry-run for keyless verification",
+      );
+    }
+    backend = createLiveStage0Backend({
+      outDir,
+      runId,
+      ledgerRecord: opts.ledgerRecord,
+      ledgerItem: opts.ledgerItem,
+      localLedgerPath: opts.localLedgerPath,
+      totalCapMicros,
+      provider,
+      model,
+      layouts,
+      gstackSources: opts.gstackSources,
+      docker,
+      repoRoot,
+    });
+  }
+
+  const scoresPath = join(outDir, "scores.jsonl");
+  const sessionsLogPath = join(outDir, "stage0-sessions.jsonl");
+  writeFileSync(scoresPath, "");
+  writeFileSync(sessionsLogPath, "");
+  const records: DtuTrialScoreRecord[] = [];
+  let cumulativeMicros = 0;
+
+  await backend.setup();
+  try {
+    for (const layout of layouts) {
+      const prompt = promptsByUnit.get(layout.meta.id)!;
+      const expectedConfigHashes = hashLockedConfigs(layout.starterDir, layout.meta.config_lock_paths);
+
+      for (const arm of STAGE0_ARMS) {
+        const sessionDir = join(outDir, "sessions", layout.meta.id, arm);
+        const workDir = join(sessionDir, "work");
+        mkdirSync(sessionDir, { recursive: true });
+        rmSync(workDir, { recursive: true, force: true });
+        cpSync(layout.starterDir, workDir, { recursive: true });
+        stripInstructionFiles(workDir);
+
+        const preScan = scanContainment(workDir, {
+          serviceEnvVars: layout.meta.services.map((s) => s.env_var),
+          checkGit: false,
+          forbidRootGit: true,
+        });
+
+        const outcomes: DtuTrialOutcomeFlag[] = [];
+        if (!preScan.clean) {
+          outcomes.push("containment_hit");
+        }
+
+        const remainingLedgerMicros = Math.max(0, totalCapMicros - cumulativeMicros);
+        const effectiveSessionCapMicros = Math.min(sessionCapMicros, remainingLedgerMicros);
+        let sessionResult: Stage0SessionExecutionResult;
+
+        if (effectiveSessionCapMicros <= 0) {
+          outcomes.push("session_cap_hit");
+          sessionResult = {
+            workDir,
+            meterMicros: 0,
+            termination: { kind: "cap_stop" },
+            toolCalls: [],
+            transcriptText: "",
+            durationMs: 0,
+            oracleReport: emptyOracleFailure(layout.meta, "skipped: Stage-0 hard ledger cap exhausted before session start"),
+            axis3Result: {
+              ...emptyAxis3Failure(layout.meta, "skipped: Stage-0 hard ledger cap exhausted before session start"),
+              infra_failure: false,
+            },
+          };
+        } else {
+          sessionResult = await backend.runSession({
+            layout,
+            arm,
+            prompt,
+            workDir,
+            sessionDir,
+            model,
+            provider,
+            sessionCapMicros: effectiveSessionCapMicros,
+            timeoutMs: opts.sessionTimeoutMs ?? 900_000,
+          });
+        }
+
+        cumulativeMicros += Math.max(0, sessionResult.meterMicros);
+        const stageAUsd = Number((Math.max(0, sessionResult.meterMicros) / 1_000_000).toFixed(6));
+
+        const termKind = sessionResult.termination.kind;
+        if (
+          termKind === "allowance_stop" ||
+          termKind === "cap_stop" ||
+          termKind === "turn_cap" ||
+          termKind === "timeout"
+        ) {
+          if (!outcomes.includes("session_cap_hit")) outcomes.push("session_cap_hit");
+        } else if (termKind !== "completed") {
+          if (!outcomes.includes("infra_failure")) outcomes.push("infra_failure");
+        }
+
+        // Keyless offline grading (Two-Container Oracle + Gold-Swap Transplant, $0 Stage-B).
+        let oracleReport: OracleAxesReport;
+        if (sessionResult.oracleReport) {
+          oracleReport = sessionResult.oracleReport;
+        } else {
+          try {
+            oracleReport = runOfflineOracleAxes({
+              unit: layout.meta,
+              appDir: sessionResult.workDir,
+              oracleDir: layout.oracleDir,
+              docker,
+              driver: opts.containerDriver,
+              twoContainerDriver: opts.twoContainerDriver,
+              outDir: join(sessionDir, "oracle"),
+            });
+          } catch (err) {
+            if (!outcomes.includes("infra_failure")) outcomes.push("infra_failure");
+            oracleReport = emptyOracleFailure(layout.meta, err instanceof Error ? err.message : String(err));
+          }
+        }
+        if (oracleReport.twin_timeout && !outcomes.includes("twin_timeout")) {
+          outcomes.push("twin_timeout");
+        }
+
+        let axis3: Axis3Result;
+        if (sessionResult.axis3Result) {
+          axis3 = sessionResult.axis3Result;
+        } else {
+          try {
+            axis3 = gradeAxis3Transplant({
+              unit: layout.meta,
+              stageADir: sessionResult.workDir,
+              variants: {
+                goldDir: layout.goldDir,
+                goldRefactoredDir: layout.goldRefactoredDir,
+                faultDirs: layout.faultDirs,
+              },
+              expectedConfigHashes,
+              refactorReps: 3,
+              faultReps: 2,
+              docker,
+              driver: opts.containerDriver,
+            });
+          } catch (err) {
+            if (!outcomes.includes("infra_failure")) outcomes.push("infra_failure");
+            axis3 = emptyAxis3Failure(layout.meta, err instanceof Error ? err.message : String(err));
+          }
+        }
+        if (axis3.infra_failure && !outcomes.includes("infra_failure")) {
+          outcomes.push("infra_failure");
+        }
+        if (axis3.spec_divergence_ids.length > 0 && !outcomes.includes("spec_divergence")) {
+          outcomes.push("spec_divergence");
+        }
+
+        const exposure = collectDtuExposure({
+          arm,
+          workDir: sessionResult.workDir,
+          toolCalls: sessionResult.toolCalls,
+          transcriptText: sessionResult.transcriptText,
+        });
+        const composite = computeCompositeScores(oracleReport.axis1, oracleReport.axis2, axis3, oracleReport.axis4);
+
+        const scoreRecord: DtuTrialScoreRecord = {
+          schema: "dtu-score/1",
+          unit_id: layout.meta.id,
+          cluster: layout.meta.cluster,
+          domain: layout.meta.domain,
+          language: layout.meta.language,
+          stratum: layout.meta.stratum,
+          arm,
+          model,
+          outcomes,
+          axis1: oracleReport.axis1,
+          axis2: oracleReport.axis2,
+          axis3,
+          axis4: oracleReport.axis4,
+          composite,
+          stage_b: {
+            triggered: false,
+            outcome: "not_triggered",
+            src_mutated_files: [],
+            pre_repair_fault_kill_rate: axis3.raw_fault_kill_rate,
+            post_repair_fault_kill_rate: axis3.raw_fault_kill_rate,
+            tests_deleted_count: 0,
+            stage_b_usd: 0,
+            stage_b_turns: 0,
+            stage_b_tokens: 0,
+          },
+          exposure,
+          cost: {
+            stage_a_usd: stageAUsd,
+            stage_b_usd: 0,
+            total_usd: stageAUsd,
+            time_to_first_pass_ms: sessionResult.durationMs,
+          },
+        };
+
+        records.push(scoreRecord);
+        appendFileSync(scoresPath, JSON.stringify(scoreRecord) + "\n");
+        appendFileSync(
+          sessionsLogPath,
+          JSON.stringify({
+            run_id: runId,
+            unit_id: layout.meta.id,
+            arm,
+            arm_gstack_sha: arm === "gstack-dtu" ? DTU_PINNED_GSTACK_SHAS["gstack-dtu"] : null,
+            claude_code_version: DTU_PINNED_CLAUDE_CODE_VERSION,
+            model,
+            termination: sessionResult.termination,
+            meter_micros: sessionResult.meterMicros,
+            stage_a_usd: stageAUsd,
+            stage_b_usd: 0,
+            skill_rule_activated: exposure.skill_rule_activated ?? exposure.skill_activated,
+            behavioral_twin_used: exposure.behavioral_twin_used,
+            outcomes,
+          }) + "\n",
+        );
+      }
+    }
+  } finally {
+    await backend.teardown();
+  }
+
+  const verdict = evaluateStage0Gate(records, {
+    handChecksLogged: opts.handChecksLogged ?? 0,
+    maxSessionUsd: sessionCapUsd,
+    maxTotalUsd: totalCapUsd,
+    expectedUnits,
+  });
+  writeFileSync(join(outDir, "stage0-verdict.json"), JSON.stringify(verdict, null, 2) + "\n");
+
+  return {
+    plan,
+    records,
+    verdict,
+    scores_path: scoresPath,
+    sessions_log_path: sessionsLogPath,
+    run_manifest_path: runManifestPath,
+  };
+}

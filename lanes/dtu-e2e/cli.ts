@@ -17,19 +17,30 @@ import {
   collectDtuExposure,
   DtuError,
   ensureDtuImage,
+  evaluateStage0Gate,
   gradeAxis3Transplant,
   hashLockedConfigs,
   loadUnitLayout,
+  runDtuStage0,
   runOfflineOracleAxes,
   scanContainment,
+  STAGE0_MAX_CAP_HITS,
+  STAGE0_MAX_SESSION_USD,
+  STAGE0_MAX_TOTAL_USD,
+  validateScoreRecordFields,
   type DtuArm,
   type DtuTrialScoreRecord,
+  type Stage0GateVerdict,
 } from "../../src/scoring/dtu/index.ts";
 
+export {
+  evaluateStage0Gate,
+  STAGE0_MAX_CAP_HITS,
+  STAGE0_MAX_SESSION_USD,
+  STAGE0_MAX_TOTAL_USD,
+  type Stage0GateVerdict,
+};
 export const DEFAULT_EXAMPLE_UNIT = "lanes/dtu-e2e/fixtures/dev-01-feature-flags";
-export const STAGE0_MAX_SESSION_USD = 2.95;
-export const STAGE0_MAX_TOTAL_USD = 23.6;
-export const STAGE0_MAX_CAP_HITS = 1;
 export const PILOT_MAX_ARM_SHARE = 0.1;
 
 export const HELP = `Usage: gstack-evals dtu <command> [options]
@@ -40,13 +51,15 @@ export const HELP = `Usage: gstack-evals dtu <command> [options]
              Keyless 3x/3x admission and containment gate for a dtu-e2e unit.
   transplant <stageA-dir> --unit <unit-dir> [--agent-tests <dir>] [--out <scores.jsonl>] [--image <tag>] [--json]
              Isolated single-variant Gold-Swap Transplant grading (Axis 3).
-  stage0     [--units <dir>] [--out <dir>] [--evaluate <scores.jsonl>] [--hand-checks <file>] [--session-cap <usd>] [--dry-run] [--json]
+  stage0     [--units <dir>] [--out <dir>] [--ledger-record <dir> --item <name>] [--ledger <sqlite>]
+             [--gstack-src <dir>] [--model <id>] [--provider <anthropic|openrouter>] [--expected-units <n>]
+             [--evaluate <scores.jsonl>] [--hand-checks <file>] [--session-cap <usd>] [--total-cap <usd>] [--dry-run] [--json]
              Dedicated 2-arm (none, gstack-dtu) Stage-0 mechanical smoke runner and gate ($2.95/session, $23.60 hard cap).
   pilot      --units <dir> --out <dir> --arm-cap-usd <n> --pilot-arm-cap-usd <n> [--dry-run] [--json]
              Stratified <= 10% per-arm pilot check over 4 arms.
   run        --units <dir> --out <dir> [--resume] [--dry-run] [--json]
              U4-leased counted wave runner with input-digest resume.
-  score      <scores.jsonl> [--interim] [--interim-report <file>] [--planned-units <n>] [--containment-hit] [--json]
+  score      <scores.jsonl> (--planned-units <n> | --manifest <file>) [--interim] [--interim-report <file>] [--containment-hit] [--json]
              Closed Bretz/Maurer graphical gate, cost-efficiency bar, shape/semantic split, and decision table.
   dryrun     [--unit <dir>] [--json]
              Full keyless end-to-end pipeline dry run ($0 paid API).
@@ -86,209 +99,6 @@ function parseFlags(argv: string[]): { positional: string[]; flags: Map<string, 
     }
   }
   return { positional, flags, bools };
-}
-
-export interface Stage0GateVerdict {
-  verdict: "PASS" | "FAIL" | "INCOMPLETE";
-  reasons: string[];
-  sessions_total: number;
-  cap_hits: number;
-  dtu_activation_rate: number;
-  none_unprompted_twin_rate: number;
-  none_means: { e_behavior: number; axis2: number; e_resilience: number; binary_all_pass_count: number };
-  hand_checks_logged: number;
-  total_usd: number;
-}
-
-/**
- * Pure Stage-0 mechanical smoke gate:
- * - Enforces <= $2.95/session and <= $23.60 total cap (< $25).
- * - > 1 of 8 sessions hitting session_cap_hit -> INCOMPLETE (never PASS!).
- * - >= 50% unforced skill activation on gstack-dtu (reports none unprompted twin rate diagnostically).
- * - < 0.75 plain none continuous mean ceiling (and <= 50% binary all-pass) on E_behavior, Axis 2, and E_resilience.
- * - Requires 5 manual scorer hand-check entries before unlocking preregistration/Phase B2.
- */
-function validateScoreRecordFields(r: unknown): string | null {
-  if (!r || typeof r !== "object") return "record must be an object";
-  const obj = r as Record<string, unknown>;
-  if (obj.schema !== "dtu-score/1") return "expected schema dtu-score/1";
-  if (typeof obj.unit_id !== "string" || obj.unit_id.trim().length === 0) return "missing unit_id";
-  if (typeof obj.cluster !== "string" || obj.cluster.trim().length === 0) return "missing cluster";
-  if (!Array.isArray(obj.outcomes)) return "outcomes must be an array";
-  const comp = obj.composite as Record<string, unknown> | undefined;
-  if (!comp || typeof comp !== "object") return "missing composite scores";
-  for (const field of ["e_behavior", "axis2_invariant", "e_resilience"] as const) {
-    const val = comp[field];
-    if (typeof val !== "number" || !Number.isFinite(val) || val < 0 || val > 1) {
-      return "composite." + field + " must be a finite number in [0, 1]";
-    }
-  }
-  if (typeof comp.all_pass_binary !== "boolean") return "composite.all_pass_binary must be a boolean";
-  const cost = obj.cost as Record<string, unknown> | undefined;
-  if (
-    !cost ||
-    typeof cost !== "object" ||
-    typeof cost.total_usd !== "number" ||
-    !Number.isFinite(cost.total_usd) ||
-    cost.total_usd < 0
-  ) {
-    return "cost.total_usd must be a finite non-negative number";
-  }
-  const exp = obj.exposure as Record<string, unknown> | undefined;
-  if (
-    !exp ||
-    typeof exp !== "object" ||
-    typeof exp.skill_activated !== "boolean" ||
-    typeof exp.behavioral_twin_used !== "boolean"
-  ) {
-    return "exposure.{skill_activated,behavioral_twin_used} must be booleans";
-  }
-  return null;
-}
-
-export function evaluateStage0Gate(
-  records: readonly DtuTrialScoreRecord[],
-  opts: {
-    handChecksLogged?: number;
-    maxTotalUsd?: number;
-    maxSessionUsd?: number;
-    maxCapHits?: number;
-    expectedUnits?: number;
-  } = {},
-): Stage0GateVerdict {
-  const maxTotalUsd = opts.maxTotalUsd ?? STAGE0_MAX_TOTAL_USD;
-  const maxSessionUsd = opts.maxSessionUsd ?? STAGE0_MAX_SESSION_USD;
-  const maxCapHits = opts.maxCapHits ?? STAGE0_MAX_CAP_HITS;
-  const handChecks = opts.handChecksLogged ?? 0;
-  const expectedUnits = opts.expectedUnits ?? 4;
-
-  const invalidReasons: string[] = [];
-  for (let i = 0; i < records.length; i++) {
-    const err = validateScoreRecordFields(records[i]);
-    if (err) invalidReasons.push("row " + (i + 1) + ": " + err);
-  }
-  if (invalidReasons.length > 0) {
-    return {
-      verdict: "INCOMPLETE",
-      reasons: ["Stage-0 score records failed numeric/schema validation: " + invalidReasons.slice(0, 3).join("; ")],
-      sessions_total: records.length,
-      cap_hits: 0,
-      dtu_activation_rate: 0,
-      none_unprompted_twin_rate: 0,
-      none_means: { e_behavior: 0, axis2: 0, e_resilience: 0, binary_all_pass_count: 0 },
-      hand_checks_logged: handChecks,
-      total_usd: 0,
-    };
-  }
-
-  const noneRows = records.filter((r) => r.arm === "none");
-  const dtuRows = records.filter((r) => r.arm === "gstack-dtu");
-  const extraArmRows = records.filter((r) => r.arm !== "none" && r.arm !== "gstack-dtu");
-  const totalUsd = records.reduce((s, r) => s + r.cost.total_usd, 0);
-  const capHits = records.filter((r) => r.outcomes.includes("session_cap_hit")).length;
-  const infraFailures = records.filter((r) => r.outcomes.includes("infra_failure")).length;
-  const containmentHits = records.filter((r) => r.outcomes.includes("containment_hit")).length;
-
-  const mean = (xs: number[]) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : 0);
-  const dtuAct = dtuRows.length ? dtuRows.filter((r) => r.exposure.skill_activated).length / dtuRows.length : 0;
-  const noneTwins = noneRows.length ? noneRows.filter((r) => r.exposure.behavioral_twin_used).length / noneRows.length : 0;
-  const noneBeh = mean(noneRows.map((r) => r.composite.e_behavior));
-  const noneA2 = mean(noneRows.map((r) => r.composite.axis2_invariant));
-  const noneRes = mean(noneRows.map((r) => r.composite.e_resilience));
-  const noneAllPass = noneRows.filter((r) => r.composite.all_pass_binary).length;
-
-  const base = {
-    sessions_total: records.length,
-    cap_hits: capHits,
-    dtu_activation_rate: dtuAct,
-    none_unprompted_twin_rate: noneTwins,
-    none_means: { e_behavior: noneBeh, axis2: noneA2, e_resilience: noneRes, binary_all_pass_count: noneAllPass },
-    hand_checks_logged: handChecks,
-    total_usd: totalUsd,
-  };
-
-  if (noneRows.length === 0 || dtuRows.length === 0) {
-    return { verdict: "INCOMPLETE", reasons: ["Stage-0 requires both none and gstack-dtu arm sessions"], ...base };
-  }
-  if (extraArmRows.length > 0) {
-    return { verdict: "INCOMPLETE", reasons: ["Stage-0 accepts only none and gstack-dtu arms"], ...base };
-  }
-  const noneUnits = new Set(noneRows.map((r) => r.unit_id));
-  const dtuUnits = new Set(dtuRows.map((r) => r.unit_id));
-  if (noneUnits.size !== noneRows.length || dtuUnits.size !== dtuRows.length) {
-    return { verdict: "INCOMPLETE", reasons: ["Stage-0 contains duplicate (arm, unit_id) sessions"], ...base };
-  }
-  const unpaired = [...noneUnits].some((u) => !dtuUnits.has(u)) || [...dtuUnits].some((u) => !noneUnits.has(u));
-  if (unpaired) {
-    return { verdict: "INCOMPLETE", reasons: ["Stage-0 none and gstack-dtu arms must cover the exact same unit_ids"], ...base };
-  }
-  if (noneUnits.size < expectedUnits) {
-    return {
-      verdict: "INCOMPLETE",
-      reasons: [`Stage-0 requires ${expectedUnits} paired units (${expectedUnits * 2} sessions); found only ${noneUnits.size} paired unit(s)`],
-      ...base,
-    };
-  }
-  if (containmentHits > 0) {
-    return {
-      verdict: "INCOMPLETE",
-      reasons: [`${containmentHits} of ${records.length} sessions flagged containment_hit; contaminated runs cannot pass Stage-0`],
-      ...base,
-    };
-  }
-  if (infraFailures > 0) {
-    return {
-      verdict: "INCOMPLETE",
-      reasons: [`${infraFailures} of ${records.length} sessions flagged infra_failure; failed grading cannot count as baseline headroom`],
-      ...base,
-    };
-  }
-  if (capHits > maxCapHits) {
-    return {
-      verdict: "INCOMPLETE",
-      reasons: [`${capHits} of ${records.length} sessions hit the session cap (> ${maxCapHits} allowed); truncated sessions cannot pass Stage-0`],
-      ...base,
-    };
-  }
-  const overSessionCap = records.filter((r) => r.cost.total_usd > maxSessionUsd + 1e-9);
-  if (overSessionCap.length > 0) {
-    return {
-      verdict: "INCOMPLETE",
-      reasons: [
-        `${overSessionCap.length} session(s) exceeded per-session cap $${maxSessionUsd.toFixed(2)} (max $${Math.max(...overSessionCap.map((r) => r.cost.total_usd)).toFixed(2)})`,
-      ],
-      ...base,
-    };
-  }
-  if (totalUsd > maxTotalUsd + 1e-9) {
-    return {
-      verdict: "INCOMPLETE",
-      reasons: [`total spend $${totalUsd.toFixed(2)} exceeded hard Stage-0 cap $${maxTotalUsd.toFixed(2)}`],
-      ...base,
-    };
-  }
-
-  const failReasons: string[] = [];
-  if (dtuAct < 0.5 - 1e-12) {
-    failReasons.push(`gstack-dtu unforced activation ${(dtuAct * 100).toFixed(1)}% < 50% floor`);
-  }
-  if (noneBeh >= 0.75 - 1e-12) failReasons.push(`plain none E_behavior mean ${noneBeh.toFixed(3)} >= 0.75 ceiling`);
-  if (noneA2 >= 0.75 - 1e-12) failReasons.push(`plain none Axis 2 mean ${noneA2.toFixed(3)} >= 0.75 ceiling`);
-  if (noneRes >= 0.75 - 1e-12) failReasons.push(`plain none E_resilience mean ${noneRes.toFixed(3)} >= 0.75 ceiling`);
-  if (noneAllPass > Math.floor(noneRows.length / 2)) {
-    failReasons.push(`plain none binary all-pass ${noneAllPass}/${noneRows.length} exceeds 50% ceiling`);
-  }
-  if (failReasons.length > 0) {
-    return { verdict: "FAIL", reasons: failReasons, ...base };
-  }
-  if (handChecks < 5) {
-    return {
-      verdict: "INCOMPLETE",
-      reasons: [`only ${handChecks}/5 manual scorer hand-checks logged in run record`],
-      ...base,
-    };
-  }
-  return { verdict: "PASS", reasons: ["all Stage-0 mechanical smoke criteria met"], ...base };
 }
 
 function readScoreJsonl(filePath: string): DtuTrialScoreRecord[] {
@@ -538,12 +348,96 @@ function handleScore(positional: string[], flags: Map<string, string>, bools: Se
   if (plannedFlag !== null && (!Number.isInteger(plannedFlag) || plannedFlag <= 0)) {
     throw new DtuError("E_USAGE", "--planned-units must be a positive integer");
   }
-  // At the t=0.5 interim look, --planned-units names the full-wave planned N, so the interim
-  // target denominator is round(0.5 * plannedFlag) rather than the full N.
+  let manifestPlanned: number | null = null;
+  let manifestUnitIds: Set<string> | null = null;
+  if (flags.has("--manifest")) {
+    const manifestPath = resolve(flags.get("--manifest")!);
+    if (!existsSync(manifestPath)) {
+      throw new DtuError("E_DTU_MANIFEST", "manifest file not found: " + manifestPath);
+    }
+    let rawManifest: unknown;
+    try {
+      rawManifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    } catch (err) {
+      throw new DtuError(
+        "E_DTU_MANIFEST",
+        "malformed JSON in --manifest: " + (err instanceof Error ? err.message : String(err)),
+      );
+    }
+    if (!rawManifest || typeof rawManifest !== "object" || Array.isArray(rawManifest)) {
+      throw new DtuError("E_DTU_MANIFEST", "--manifest must contain a JSON object");
+    }
+    const m = rawManifest as Record<string, unknown>;
+    const rawCount = m.planned_units;
+    const rawList = m.planned_unit_ids ?? m.unit_ids ?? m.units;
+    if (rawCount !== undefined) {
+      if (typeof rawCount !== "number" || !Number.isInteger(rawCount) || rawCount <= 0) {
+        throw new DtuError("E_DTU_MANIFEST", "--manifest planned_units must be a positive integer");
+      }
+      manifestPlanned = rawCount;
+    }
+    if (rawList !== undefined) {
+      if (
+        !Array.isArray(rawList) ||
+        rawList.length === 0 ||
+        rawList.some((x) => typeof x !== "string" || x.trim().length === 0)
+      ) {
+        throw new DtuError("E_DTU_MANIFEST", "--manifest unit_ids/units must be a non-empty array of unit id strings");
+      }
+      const unique = new Set(rawList as string[]);
+      if (unique.size !== rawList.length) {
+        throw new DtuError("E_DTU_MANIFEST", "--manifest unit list contains duplicate unit_ids");
+      }
+      if (manifestPlanned !== null && manifestPlanned !== unique.size) {
+        throw new DtuError(
+          "E_DTU_MANIFEST",
+          "--manifest planned_units (" + manifestPlanned + ") does not match unit list length (" + unique.size + ")",
+        );
+      }
+      manifestPlanned = unique.size;
+      manifestUnitIds = unique;
+    }
+    if (manifestPlanned === null) {
+      throw new DtuError(
+        "E_DTU_MANIFEST",
+        "--manifest must specify planned_units (positive integer) or unit_ids/planned_unit_ids/units",
+      );
+    }
+  }
+  if (plannedFlag !== null && manifestPlanned !== null && plannedFlag !== manifestPlanned) {
+    throw new DtuError(
+      "E_USAGE",
+      "--planned-units (" + plannedFlag + ") disagrees with --manifest planned_units (" + manifestPlanned + ")",
+    );
+  }
+  const resolvedPlanned = plannedFlag ?? manifestPlanned;
+  if (resolvedPlanned === null) {
+    throw new DtuError(
+      "E_USAGE",
+      "gstack-evals dtu score requires --planned-units <N> or --manifest <file> so omitted units cannot shrink the ungraded-gap denominator",
+    );
+  }
+  if (manifestUnitIds !== null) {
+    const unknownUnits = [...allUnitIds].filter((id) => !manifestUnitIds!.has(id));
+    if (unknownUnits.length > 0) {
+      throw new DtuError(
+        "E_DTU_MANIFEST",
+        "scores.jsonl contains unit_id(s) absent from frozen --manifest: " + unknownUnits.slice(0, 5).join(", "),
+      );
+    }
+  }
+  if (!isInterim && allUnitIds.size > resolvedPlanned) {
+    throw new DtuError(
+      "E_DTU_MANIFEST",
+      "scores.jsonl contains " + allUnitIds.size + " distinct unit(s), exceeding planned_units (" + resolvedPlanned + ")",
+    );
+  }
+  // At the t=0.5 interim look, --planned-units / --manifest names the full-wave planned N,
+  // so the interim target denominator is round(0.5 * N) rather than the full N.
   const targetUnits = isInterim
-    ? Math.max(plannedFlag !== null ? Math.round(0.5 * plannedFlag) : 0, allUnitIds.size)
-    : Math.max(plannedFlag ?? 0, allUnitIds.size);
-  const plannedUnits = isInterim ? (plannedFlag ?? null) : targetUnits;
+    ? Math.max(Math.round(0.5 * resolvedPlanned), allUnitIds.size)
+    : resolvedPlanned;
+  const plannedUnits = resolvedPlanned;
 
   // Compute ungraded gap against the 4-arm intersection (matching alignFourArms) so distinct
   // per-arm drops cannot mask a > 10% loss of paired units.
@@ -741,7 +635,36 @@ function handleScore(positional: string[], flags: Map<string, string>, bools: Se
   return 0;
 }
 
-function handleStage0(flags: Map<string, string>, bools: Set<string>, jsonOut: boolean, io: DtuIo): number {
+function countValidHandChecks(hcPath: string, validPairs?: ReadonlySet<string>): number {
+  if (!existsSync(hcPath)) throw new DtuError("E_DTU_MANIFEST", "hand-checks file not found: " + hcPath);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(hcPath, "utf8"));
+  } catch (err) {
+    throw new DtuError(
+      "E_DTU_MANIFEST",
+      "malformed JSON in --hand-checks: " + (err instanceof Error ? err.message : String(err)),
+    );
+  }
+  if (!Array.isArray(parsed)) {
+    throw new DtuError("E_DTU_MANIFEST", "--hand-checks must contain a JSON array of session checks");
+  }
+  const checkedPairs = new Set<string>();
+  for (const item of parsed) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const uid = typeof rec.unit_id === "string" ? rec.unit_id.trim() : "";
+    const arm = typeof rec.arm === "string" ? rec.arm.trim() : "";
+    const checker = typeof rec.checker === "string" ? rec.checker.trim() : "";
+    const verdictVal = typeof rec.verdict === "string" ? rec.verdict.trim() : "";
+    if (!uid || !arm || !checker || !verdictVal) continue;
+    const key = uid + ":" + arm;
+    if (!validPairs || validPairs.has(key)) checkedPairs.add(key);
+  }
+  return checkedPairs.size;
+}
+
+async function handleStage0(flags: Map<string, string>, bools: Set<string>, jsonOut: boolean, io: DtuIo): Promise<number> {
   const sessionCap = flags.has("--session-cap") ? Number(flags.get("--session-cap")) : STAGE0_MAX_SESSION_USD;
   if (!Number.isFinite(sessionCap) || sessionCap <= 0 || sessionCap > STAGE0_MAX_SESSION_USD) {
     throw new DtuError(
@@ -749,41 +672,30 @@ function handleStage0(flags: Map<string, string>, bools: Set<string>, jsonOut: b
       `Stage-0 session cap must be in (0, ${STAGE0_MAX_SESSION_USD}] (got ${sessionCap}) so 8 sessions stay strictly under $25 ($23.60 cap)`,
     );
   }
+  const totalCap = flags.has("--total-cap") ? Number(flags.get("--total-cap")) : STAGE0_MAX_TOTAL_USD;
+  if (!Number.isFinite(totalCap) || totalCap <= 0 || totalCap > STAGE0_MAX_TOTAL_USD) {
+    throw new DtuError(
+      "E_USAGE",
+      `Stage-0 total cap must be in (0, ${STAGE0_MAX_TOTAL_USD}] (got ${totalCap}) to stay strictly under $25 (R139)`,
+    );
+  }
+  const expectedUnits = flags.has("--expected-units") ? Number(flags.get("--expected-units")) : 4;
+  if (!Number.isInteger(expectedUnits) || expectedUnits <= 0) {
+    throw new DtuError("E_USAGE", "--expected-units must be a positive integer");
+  }
 
   if (flags.has("--evaluate")) {
     const rows = readScoreJsonl(resolve(flags.get("--evaluate")!));
-    let handChecks = 0;
-    if (flags.has("--hand-checks")) {
-      const hcPath = resolve(flags.get("--hand-checks")!);
-      if (!existsSync(hcPath)) throw new DtuError("E_DTU_MANIFEST", "hand-checks file not found: " + hcPath);
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(readFileSync(hcPath, "utf8"));
-      } catch (err) {
-        throw new DtuError(
-          "E_DTU_MANIFEST",
-          "malformed JSON in --hand-checks: " + (err instanceof Error ? err.message : String(err)),
-        );
-      }
-      if (!Array.isArray(parsed)) {
-        throw new DtuError("E_DTU_MANIFEST", "--hand-checks must contain a JSON array of session checks");
-      }
-      const validPairs = new Set(rows.map((r) => r.unit_id + ":" + r.arm));
-      const checkedPairs = new Set<string>();
-      for (const item of parsed) {
-        if (!item || typeof item !== "object") continue;
-        const rec = item as Record<string, unknown>;
-        const uid = typeof rec.unit_id === "string" ? rec.unit_id.trim() : "";
-        const arm = typeof rec.arm === "string" ? rec.arm.trim() : "";
-        const checker = typeof rec.checker === "string" ? rec.checker.trim() : "";
-        const verdictVal = typeof rec.verdict === "string" ? rec.verdict.trim() : "";
-        if (!uid || !arm || !checker || !verdictVal) continue;
-        const key = uid + ":" + arm;
-        if (validPairs.has(key)) checkedPairs.add(key);
-      }
-      handChecks = checkedPairs.size;
-    }
-    const verdict = evaluateStage0Gate(rows, { handChecksLogged: handChecks, maxSessionUsd: sessionCap });
+    const validPairs = new Set(rows.map((r) => r.unit_id + ":" + r.arm));
+    const handChecks = flags.has("--hand-checks")
+      ? countValidHandChecks(resolve(flags.get("--hand-checks")!), validPairs)
+      : 0;
+    const verdict = evaluateStage0Gate(rows, {
+      handChecksLogged: handChecks,
+      maxSessionUsd: sessionCap,
+      maxTotalUsd: totalCap,
+      expectedUnits,
+    });
     if (jsonOut) io.out(JSON.stringify(verdict, null, 2));
     else io.out(`dtu stage0 gate: ${verdict.verdict}: ${verdict.reasons.join("; ")}`);
     return verdict.verdict === "PASS" ? 0 : verdict.verdict === "FAIL" ? 1 : 2;
@@ -791,36 +703,62 @@ function handleStage0(flags: Map<string, string>, bools: Set<string>, jsonOut: b
 
   const unitsDir = resolve(flags.get("--units") ?? join(REPO_ROOT, "lanes/dtu-e2e/fixtures"));
   const outDir = resolve(flags.get("--out") ?? join(tmpdir(), "gstack-evals-dtu-stage0-out"));
-  const discovered: string[] = [];
-  if (existsSync(unitsDir)) {
-    for (const entry of readdirSync(unitsDir).sort()) {
-      if (existsSync(join(unitsDir, entry, "unit.json"))) discovered.push(entry);
-    }
+  const providerRaw = flags.get("--provider") ?? "anthropic";
+  if (providerRaw !== "anthropic" && providerRaw !== "openrouter") {
+    throw new DtuError("E_USAGE", "--provider must be 'anthropic' or 'openrouter'");
   }
-  const plan = {
-    mode: bools.has("--dry-run") ? "dry-run" : "live",
-    arms: ["none", "gstack-dtu"] as const,
-    units_discovered: discovered,
-    planned_sessions: discovered.length * 2,
-    session_cap_usd: sessionCap,
-    hard_ledger_cap_usd: Number((discovered.length * 2 * sessionCap).toFixed(2)),
-    max_cap_hits_allowed: STAGE0_MAX_CAP_HITS,
-    stage_b_enabled: false,
-    eval_subject_env: "GSTACK_EVAL_SUBJECT=1",
-    auto_escalate: "off",
-    out_dir: outDir,
-  };
+  const gstackSources = flags.has("--gstack-src") ? [resolve(flags.get("--gstack-src")!)] : undefined;
+  const handChecks = flags.has("--hand-checks") ? countValidHandChecks(resolve(flags.get("--hand-checks")!)) : 0;
+
+  const result = await runDtuStage0({
+    unitsDir,
+    outDir,
+    dryRun: bools.has("--dry-run"),
+    model: flags.get("--model"),
+    provider: providerRaw,
+    sessionCapUsd: sessionCap,
+    totalCapUsd: totalCap,
+    expectedUnits,
+    handChecksLogged: handChecks,
+    ledgerRecord: flags.get("--ledger-record"),
+    ledgerItem: flags.get("--item"),
+    localLedgerPath: flags.get("--ledger"),
+    gstackSources,
+    repoRoot: REPO_ROOT,
+  });
 
   if (bools.has("--dry-run")) {
-    if (jsonOut) io.out(JSON.stringify(plan, null, 2));
-    else io.out(`dtu stage0 --dry-run: ${discovered.length} unit(s), ${plan.planned_sessions} planned sessions, hard cap $${plan.hard_ledger_cap_usd} (<= $${STAGE0_MAX_TOTAL_USD})`);
+    const payload = { ...result.plan, run_manifest_path: result.run_manifest_path };
+    if (jsonOut) io.out(JSON.stringify(payload, null, 2));
+    else {
+      io.out(
+        `dtu stage0 --dry-run: ${result.plan.units_discovered.length} unit(s), ${result.plan.planned_sessions} planned sessions, model=${result.plan.model}, cc=${result.plan.claude_code_version}, free_counter=${result.plan.free_input_counter_active}, hard cap $${result.plan.hard_ledger_cap_usd} (<= $${STAGE0_MAX_TOTAL_USD})`,
+      );
+    }
     return 0;
   }
 
-  throw new DtuError(
-    "E_USAGE",
-    "live stage0 execution requires an admitted U4 ledger lease (--ledger-record, --item) and pinned arm installs; pass --dry-run to validate keylessly or --evaluate <scores.jsonl> to score a completed Stage-0 run",
-  );
+  const verdict = result.verdict!;
+  if (jsonOut) {
+    io.out(
+      JSON.stringify(
+        {
+          plan: result.plan,
+          verdict,
+          scores_path: result.scores_path,
+          sessions_log_path: result.sessions_log_path,
+          run_manifest_path: result.run_manifest_path,
+        },
+        null,
+        2,
+      ),
+    );
+  } else {
+    io.out(
+      `dtu stage0 live: ${verdict.verdict} (${verdict.sessions_total} sessions, $${verdict.total_usd.toFixed(2)}): ${verdict.reasons.join("; ")}`,
+    );
+  }
+  return verdict.verdict === "PASS" ? 0 : verdict.verdict === "FAIL" ? 1 : 2;
 }
 
 function handlePilotOrRun(cmd: "pilot" | "run", flags: Map<string, string>, bools: Set<string>, jsonOut: boolean, io: DtuIo): number {
@@ -932,7 +870,7 @@ export async function dtuCli(argv: string[], io: DtuIo = { out: console.log, err
     }
     if (cmd === "admit") return handleAdmit(positional, flags, jsonOut, io);
     if (cmd === "transplant") return handleTransplant(positional, flags, jsonOut, io);
-    if (cmd === "stage0") return handleStage0(flags, bools, jsonOut, io);
+    if (cmd === "stage0") return await handleStage0(flags, bools, jsonOut, io);
     if (cmd === "pilot" || cmd === "run") return handlePilotOrRun(cmd, flags, bools, jsonOut, io);
     if (cmd === "score") return handleScore(positional, flags, bools, jsonOut, io);
     if (cmd === "dryrun") return handleDryrun(flags, jsonOut, io);

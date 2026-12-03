@@ -191,6 +191,8 @@ export interface StageBResult {
 export interface DtuExposureRecord {
   diagnostic_only: true;
   skill_activated: boolean;
+  /** Explicit alias of skill_activated for strict dual exposure logging beside behavioral_twin_used. */
+  skill_rule_activated?: boolean;
   skill_signals: string[];
   transcript_mentions?: string[];
   rule_markers: string[];
