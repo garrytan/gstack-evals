@@ -25,6 +25,7 @@ import {
   parseDtuManifest,
   parseDtuUnitMeta,
   parseE2eCmd,
+  pinOverrideImageDigest,
   resolveUnitDtuImage,
   runDtuStage0,
   runOfflineOracleAxes,
@@ -635,7 +636,122 @@ describe("Deliverable 3: Pluggable real-OSS fixture sets, per-unit docker_image,
       "oss-03-repo": "default-python:dev-gstack-dtu",
       "oss-04-repo": "default-python:dev-gstack-dtu",
     });
+    expect(setupRes.unitImages).toEqual({
+      "oss-01-repo": {
+        tag: "gstack-evals-dtu-real-oss-01:dev",
+        digest: "gstack-evals-dtu-real-oss-01:dev",
+        pinned_ref: "gstack-evals-dtu-real-oss-01:dev",
+      },
+      "oss-02-repo": {
+        tag: "gstack-evals-dtu-real-oss-02:dev",
+        digest: "gstack-evals-dtu-real-oss-02:dev",
+        pinned_ref: "gstack-evals-dtu-real-oss-02:dev",
+      },
+      "oss-03-repo": { tag: "default-python:dev", digest: "default-python:dev" },
+      "oss-04-repo": { tag: "default-python:dev", digest: "default-python:dev" },
+    });
   });
+
+  test("runDtuStage0 preserves resolved_unit_images in final run-manifest.json and passes pinned_ref to offline grading", async () => {
+    const customDir = makeFourSyntheticUnits({
+      dockerImages: {
+        1: "gstack-evals-dtu-real-oss-01:dev",
+      },
+    });
+    const outDir = mkTmp("dtu-pinned-manifest-");
+    const seenOracleImages: Array<{ unit: string; image: string }> = [];
+    const seenTransplantImages: string[] = [];
+
+    const mockOracleDriver = (opts: { image: string; outDir?: string }) => {
+      seenOracleImages.push({ unit: opts.image, image: opts.image });
+      if (opts.outDir) {
+        writeFileSync(
+          join(opts.outDir, "oracle-report.json"),
+          JSON.stringify({ axis1: [], axis2: [], axis4: [], twin_timeout: false }),
+        );
+      }
+      return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+    };
+    const mockContainerDriver = (opts: { image: string }) => {
+      seenTransplantImages.push(opts.image);
+      return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+    };
+
+    const pinnedRef = "gstack-evals-dtu-override:0123456789abcdef";
+    const pinnedDigest = "sha256:" + "0123456789abcdef".repeat(4);
+
+    await runDtuStage0({
+      unitsDir: customDir,
+      outDir,
+      backend: {
+        async setup() {
+          return {
+            leaseId: "lease-mock",
+            unitImages: {
+              "oss-01-repo": { tag: "gstack-evals-dtu-real-oss-01:dev", digest: pinnedDigest, pinned_ref: pinnedRef },
+              "oss-02-repo": { tag: dtuImageTag("python"), digest: "sha256:" + "b".repeat(64) },
+              "oss-03-repo": { tag: dtuImageTag("python"), digest: "sha256:" + "b".repeat(64) },
+              "oss-04-repo": { tag: dtuImageTag("python"), digest: "sha256:" + "b".repeat(64) },
+            },
+          };
+        },
+        async runSession(args) {
+          return {
+            workDir: args.workDir,
+            meterMicros: 500_000,
+            meterExact: true,
+            termination: { kind: "completed" },
+            toolCalls: [],
+            transcriptText: "",
+            durationMs: 100,
+          };
+        },
+        async teardown() {},
+      },
+      containerDriver: mockContainerDriver,
+      twoContainerDriver: (opts) => mockOracleDriver(opts),
+    });
+
+    const finalManifest = JSON.parse(readFileSync(join(outDir, "run-manifest.json"), "utf8")) as {
+      scores_sha256?: string;
+      resolved_unit_images?: Record<string, { tag: string; digest: string; pinned_ref?: string }>;
+    };
+    expect(typeof finalManifest.scores_sha256).toBe("string");
+    expect(finalManifest.resolved_unit_images?.["oss-01-repo"]).toEqual({
+      tag: "gstack-evals-dtu-real-oss-01:dev",
+      digest: pinnedDigest,
+      pinned_ref: pinnedRef,
+    });
+    expect(seenOracleImages.map((x) => x.image)).toContain(pinnedRef);
+    expect(seenOracleImages.map((x) => x.image)).not.toContain("gstack-evals-dtu-real-oss-01:dev");
+    expect(seenTransplantImages).toContain(pinnedRef);
+    expect(seenTransplantImages).not.toContain("gstack-evals-dtu-real-oss-01:dev");
+  });
+
+  test.skipIf(!LIVE_PY_IMAGE)(
+    "live Docker BuildKit proof: pinOverrideImageDigest tags inspected ID so FROM <pinned_ref> builds cleanly without registry lookup",
+    () => {
+      const inspect = spawnSync("docker", ["image", "inspect", "--format", "{{.Id}}", LIVE_PY_IMAGE!], {
+        encoding: "utf8",
+        timeout: 10_000,
+      });
+      expect(inspect.status).toBe(0);
+      const digest = inspect.stdout.trim();
+      const pinnedRef = pinOverrideImageDigest(digest, "docker");
+      expect(pinnedRef).toMatch(/^gstack-evals-dtu-override:[a-f0-9]{16}$/);
+
+      const ctx = mkTmp("dtu-pin-build-");
+      const outTag = "gstack-evals-dtu-pin-check:test";
+      writeFileSync(join(ctx, "Dockerfile"), `FROM ${pinnedRef}\nRUN true\n`);
+      try {
+        const build = spawnSync("docker", ["build", "-t", outTag, ctx], { encoding: "utf8", timeout: 60_000 });
+        expect(build.status).toBe(0);
+      } finally {
+        spawnSync("docker", ["rmi", "-f", outTag, pinnedRef], { encoding: "utf8", timeout: 15_000 });
+      }
+    },
+    90_000,
+  );
 
   test("runOfflineOracleAxes and gradeAxis3Transplant forward unit.docker_image to two-container oracle and container drivers", () => {
     const customDir = makeFourSyntheticUnits({

@@ -663,7 +663,7 @@ export interface Stage0ExecutionBackend {
   setup(): Promise<{
     leaseId?: string;
     armImages?: Record<string, string>;
-    unitImages?: Record<string, { tag: string; digest: string }>;
+    unitImages?: Record<string, { tag: string; digest: string; pinned_ref?: string }>;
   }>;
   /** Runs one Stage-A session for (unit, arm) under the per-session USD cap. */
   runSession(args: {
@@ -955,6 +955,27 @@ export interface LiveStage0BackendHooks {
   apiKey?: string;
 }
 
+/**
+ * Pins a local image ID (sha256:<hex>) to a runner-owned content-addressed local tag so BuildKit
+ * `FROM <ref>` builds and `docker run` calls both resolve the exact inspected image without
+ * registry lookups or mutable tag drift.
+ */
+export function pinOverrideImageDigest(digest: string, docker = "docker"): string {
+  const m = /^sha256:([a-f0-9]{16,64})$/i.exec(digest.trim());
+  if (!m) {
+    throw new DtuError("E_DTU_DEPS", "expected sha256 image digest for override pin, got " + JSON.stringify(digest));
+  }
+  const pinnedTag = "gstack-evals-dtu-override:" + m[1]!.toLowerCase().slice(0, 16);
+  const res = spawnSync(docker, ["tag", digest.trim(), pinnedTag], { encoding: "utf8", timeout: 15_000 });
+  if (res.status !== 0) {
+    throw new DtuError(
+      "E_DTU_DEPS",
+      `failed to pin override image digest ${digest} to ${pinnedTag}: ${(res.stderr || res.stdout).trim().slice(0, 200)}`,
+    );
+  }
+  return pinnedTag;
+}
+
 /** Verifies offline that a custom per-unit docker_image ships the pinned Claude Code CLI version. */
 function verifyOverrideImageClaudeCli(imageRef: string, docker: string, expectedVersion: string): void {
   const res = spawnSync(
@@ -1058,7 +1079,7 @@ export function createLiveStage0Backend(opts: {
       }
 
       const resolvedBaseByKey = new Map<string, { tag: string; digest: string; execRef: string }>();
-      const unitImageRecords: Record<string, { tag: string; digest: string }> = {};
+      const unitImageRecords: Record<string, { tag: string; digest: string; pinned_ref?: string }> = {};
       for (const layout of opts.layouts) {
         const lang = layout.meta.language;
         const override = layout.meta.docker_image;
@@ -1077,8 +1098,9 @@ export function createLiveStage0Backend(opts: {
               docker: opts.docker,
               imageOverride: override,
             });
-            // Bind custom docker_image overrides to their immutable inspected image ID and verify pinned CLI before any lease opens.
-            const execRef = override ? inspected.digest : inspected.tag;
+            // Pin custom docker_image overrides to a runner-owned content-addressed tag (BuildKit cannot build FROM sha256:<id>)
+            // and verify the pinned Claude Code CLI before any paid lease opens.
+            const execRef = override ? pinOverrideImageDigest(inspected.digest, opts.docker) : inspected.tag;
             if (override) {
               (opts.hooks?.verifyOverrideImageCli ?? ((ref, ver) => verifyOverrideImageClaudeCli(ref, opts.docker, ver)))(
                 execRef,
@@ -1090,7 +1112,11 @@ export function createLiveStage0Backend(opts: {
           resolvedBaseByKey.set(key, resolved);
         }
         baseImageByUnit.set(layout.meta.id, resolved.execRef);
-        unitImageRecords[layout.meta.id] = { tag: resolved.tag, digest: resolved.digest };
+        unitImageRecords[layout.meta.id] = {
+          tag: resolved.tag,
+          digest: resolved.digest,
+          ...(override ? { pinned_ref: resolved.execRef } : {}),
+        };
         if (!armImageByBase.has(resolved.execRef)) {
           const armImg = opts.hooks?.installArmImage
             ? opts.hooks.installArmImage(lang, resolved.execRef)
@@ -1604,10 +1630,11 @@ export async function runDtuStage0(opts: Stage0RunOptions): Promise<Stage0RunRes
   const sessionsLogPath = join(outDir, "stage0-sessions.jsonl");
   const records: DtuTrialScoreRecord[] = [];
   let cumulativeMicros = 0;
+  let resolvedUnitImages: Record<string, { tag: string; digest: string; pinned_ref?: string }> = {};
 
   try {
     const setupInfo = await backend.setup();
-    const resolvedUnitImages = setupInfo?.unitImages ?? {};
+    resolvedUnitImages = setupInfo?.unitImages ?? {};
     if (Object.keys(resolvedUnitImages).length > 0) {
       writeFileSync(
         runManifestPath,
@@ -1733,9 +1760,10 @@ export async function runDtuStage0(opts: Stage0RunOptions): Promise<Stage0RunRes
           oracleReport = sessionResult.oracleReport;
         } else {
           try {
+            const unitImgRec = resolvedUnitImages[layout.meta.id];
             const pinnedUnitImg =
-              layout.meta.docker_image && resolvedUnitImages[layout.meta.id]?.digest
-                ? resolvedUnitImages[layout.meta.id]!.digest
+              layout.meta.docker_image && unitImgRec
+                ? (unitImgRec.pinned_ref ?? unitImgRec.digest)
                 : undefined;
             oracleReport = runOfflineOracleAxes({
               unit: layout.meta,
@@ -1761,9 +1789,10 @@ export async function runDtuStage0(opts: Stage0RunOptions): Promise<Stage0RunRes
           axis3 = sessionResult.axis3Result;
         } else {
           try {
+            const unitImgRec = resolvedUnitImages[layout.meta.id];
             const pinnedUnitImg =
-              layout.meta.docker_image && resolvedUnitImages[layout.meta.id]?.digest
-                ? resolvedUnitImages[layout.meta.id]!.digest
+              layout.meta.docker_image && unitImgRec
+                ? (unitImgRec.pinned_ref ?? unitImgRec.digest)
                 : undefined;
             axis3 = gradeAxis3Transplant({
               unit: layout.meta,
@@ -1877,7 +1906,15 @@ export async function runDtuStage0(opts: Stage0RunOptions): Promise<Stage0RunRes
   const scoresSha256 = computeScoresFileDigest(scoresPath);
   writeFileSync(
     runManifestPath,
-    JSON.stringify({ ...baseManifest, scores_sha256: scoresSha256 }, null, 2) + "\n",
+    JSON.stringify(
+      {
+        ...baseManifest,
+        ...(Object.keys(resolvedUnitImages).length > 0 ? { resolved_unit_images: resolvedUnitImages } : {}),
+        scores_sha256: scoresSha256,
+      },
+      null,
+      2,
+    ) + "\n",
   );
   const validPairs = new Set(records.map((r) => r.unit_id + ":" + r.arm));
   const handChecksCount = opts.handChecksPath
