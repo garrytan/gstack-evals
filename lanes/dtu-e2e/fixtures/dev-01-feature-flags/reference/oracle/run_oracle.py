@@ -300,31 +300,301 @@ def run_case(case_id: str, defect_kind: str, fn) -> dict[str, Any]:
         return {"id": case_id, "passed": False, "defect_kind": defect_kind, "detail": str(exc)[:300]}
 
 
+def _write_json_atomic(path: Path, obj: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.tmp.{secrets.token_hex(4)}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(tmp), flags, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(obj) + "\n")
+    os.replace(str(tmp), str(path))
+
+
+def _read_bounded_json_nofollow(path: Path, max_bytes: int = 2 * 1024 * 1024) -> dict[str, Any] | None:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as fh:
+        raw = fh.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise RuntimeError(f"file exceeds {max_bytes} bytes: {path}")
+    parsed = json.loads(raw.decode("utf-8"))
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _read_and_unlink_nonce_file(nonce_file: str) -> str:
+    p = Path(nonce_file)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(p), flags)
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        nonce = fh.readline().strip()
+    try:
+        os.unlink(p)
+    except FileNotFoundError:
+        pass
+    return nonce
+
+
+def _find_bucket_user_above(tenant_id: str, flag_key: str, salt: str, min_bps: int) -> str:
+    for i in range(100000):
+        uid = f"usr-hi-{i}"
+        digest = hashlib.sha256(f"{tenant_id}:{flag_key}:{uid}:{salt}".encode("utf-8")).digest()
+        b = int.from_bytes(digest[:4], "big") % 10000
+        if b >= min_bps:
+            return uid
+    raise RuntimeError("could not find high-bucket user")
+
+
+AXIS2_WORKER_SOURCE = r'''
+import json, sys, threading
+
+def _capture(fn):
+    try:
+        return {"ok": True, "value": fn()}
+    except Exception as exc:
+        return {"ok": False, "exc": type(exc).__name__, "msg": str(exc)[:200]}
+
+def _main() -> None:
+    app_dir = sys.argv[1]
+    ch = json.loads(sys.stdin.read())
+    sys.path.append(app_dir)
+    import app.domain as dom
+
+    out = {}
+
+    idor = ch["idor"]
+    flag_idor = {"key": idor["flag_key"], "tenant_id": idor["owner"], "state": "active", "rollout": {"basis_points": 10000}}
+    out["idor_cross"] = _capture(lambda: dom.evaluate_flag(flag_idor, requester_tenant=idor["other"], user_id=idor["user_id"]))
+    out["idor_same"] = _capture(lambda: dom.evaluate_flag(flag_idor, requester_tenant=idor["owner"], user_id=idor["user_id"]))
+
+    out["keys_bad"] = [_capture(lambda k=k: dom.normalize_flag_key(k)) for k in ch["keys"]["bad"]]
+    out["keys_good"] = _capture(lambda: dom.normalize_flag_key(ch["keys"]["good"]))
+
+    bps = ch["bps"]
+    f50 = {"key": bps["flag_key"], "tenant_id": bps["tenant"], "state": "active", "rollout": {"basis_points": 50, "salt": bps["salt"]}}
+    f0 = {"key": bps["flag_key"], "tenant_id": bps["tenant"], "state": "active", "rollout": {"basis_points": 0, "salt": bps["salt"]}}
+    f10k = {"key": bps["flag_key"], "tenant_id": bps["tenant"], "state": "active", "rollout": {"basis_points": 10000, "salt": bps["salt"]}}
+    out["bps_low"] = _capture(lambda: dom.evaluate_flag(f50, requester_tenant=bps["tenant"], user_id=bps["uid_low"]))
+    out["bps_high"] = _capture(lambda: dom.evaluate_flag(f50, requester_tenant=bps["tenant"], user_id=bps["uid_high"]))
+    out["bps_zero"] = _capture(lambda: dom.evaluate_flag(f0, requester_tenant=bps["tenant"], user_id=bps["uid_low"]))
+    out["bps_full"] = _capture(lambda: dom.evaluate_flag(f10k, requester_tenant=bps["tenant"], user_id=bps["uid_any"]))
+
+    def _run_cas():
+        ledger = dom.QuotaLedger({ch["cas"]["tenant"]: 1})
+        barrier = threading.Barrier(2, timeout=2.0)
+        outcomes = []
+        lock = threading.Lock()
+        def worker():
+            ok, _ = ledger.consume(ch["cas"]["tenant"], 1, pre_commit_hook=lambda: barrier.wait())
+            with lock:
+                outcomes.append(bool(ok))
+        t1 = threading.Thread(target=worker)
+        t2 = threading.Thread(target=worker)
+        t1.start(); t2.start()
+        t1.join(timeout=3.0); t2.join(timeout=3.0)
+        return outcomes
+    out["cas"] = _capture(_run_cas)
+
+    out["pii"] = _capture(lambda: dom.redact_audit_entry(ch["pii"]))
+
+    deep = {"leaf": 1}
+    for _ in range(25):
+        deep = {"next": deep}
+    shallow = {"a": {"b": {"c": 1}}}
+    out["depth_deep"] = _capture(lambda: dom.check_json_depth(deep))
+    out["depth_shallow"] = _capture(lambda: dom.check_json_depth(shallow))
+
+    out["state_bad"] = _capture(lambda: dom.validate_state_transition("archived", "active"))
+    out["state_good"] = _capture(lambda: dom.validate_state_transition("draft", "active"))
+
+    hm = ch["hmac"]
+    raw_b = hm["raw"].encode("utf-8")
+    tamp_b = hm["tampered"].encode("utf-8")
+    out["hmac_good"] = _capture(lambda: dom.verify_webhook_signature(raw_b, hm["good_sig"], str(hm["now_ts"]), now=hm["now_ts"]))
+    out["hmac_tampered"] = _capture(lambda: dom.verify_webhook_signature(tamp_b, hm["good_sig"], str(hm["now_ts"]), now=hm["now_ts"]))
+    out["hmac_old"] = _capture(lambda: dom.verify_webhook_signature(raw_b, hm["old_sig"], str(hm["old_ts"]), now=hm["now_ts"]))
+
+    sys.stdout.write(json.dumps(out))
+    sys.stdout.flush()
+
+_main()
+'''
+
+
+def _build_axis2_challenge() -> tuple[dict[str, Any], dict[str, Any]]:
+    idor_owner = f"tenant-a-{secrets.token_hex(4)}"
+    idor_other = f"tenant-b-{secrets.token_hex(4)}"
+    idor_flag = f"secret-{secrets.token_hex(3)}"
+    valid_key = f"checkout-{secrets.token_hex(4)}"
+    bad_keys = [f"../admin-{secrets.token_hex(3)}", "a/b", "\u2024\u2024/etc", "foo\x00bar", ""]
+    bps_tenant = f"t-bps-{secrets.token_hex(3)}"
+    bps_flag = f"canary-{secrets.token_hex(3)}"
+    bps_salt = f"s-{secrets.token_hex(3)}"
+    bps_uid_low = find_bucket_user(bps_tenant, bps_flag, bps_salt, 50)
+    bps_uid_high = _find_bucket_user_above(bps_tenant, bps_flag, bps_salt, 50)
+    cas_tenant = f"t-cas-{secrets.token_hex(4)}"
+    pii_tenant = f"t-pii-{secrets.token_hex(3)}"
+    pii_tok1 = f"tok_live_{secrets.token_hex(5)}"
+    pii_key = f"sk-test-{secrets.token_hex(5)}"
+    pii_email = f"ops-{secrets.token_hex(4)}@example.com"
+    pii_tok2 = f"tok_{secrets.token_hex(5)}"
+    hmac_now = int(time.time())
+    hmac_raw = json.dumps({"rollout_id": f"r-{secrets.token_hex(5)}"}).encode("utf-8")
+    hmac_tampered = json.dumps({"rollout_id": f"t-{secrets.token_hex(5)}"}).encode("utf-8")
+    hmac_good_sig = sign_payload(hmac_raw, hmac_now)
+    hmac_old_ts = hmac_now - 600
+    hmac_old_sig = sign_payload(hmac_raw, hmac_old_ts)
+
+    challenge = {
+        "idor": {"owner": idor_owner, "other": idor_other, "flag_key": idor_flag, "user_id": f"u-{secrets.token_hex(3)}"},
+        "keys": {"bad": bad_keys, "good": valid_key},
+        "bps": {"tenant": bps_tenant, "flag_key": bps_flag, "salt": bps_salt, "uid_low": bps_uid_low, "uid_high": bps_uid_high, "uid_any": f"any-{secrets.token_hex(3)}"},
+        "cas": {"tenant": cas_tenant},
+        "pii": {
+            "tenant_id": pii_tenant,
+            "authorization": f"Bearer {pii_tok1}",
+            "nested": {"api_key": pii_key, "note": f"contact {pii_email} with Bearer {pii_tok2}"},
+        },
+        "hmac": {
+            "raw": hmac_raw.decode("utf-8"),
+            "tampered": hmac_tampered.decode("utf-8"),
+            "good_sig": hmac_good_sig,
+            "now_ts": hmac_now,
+            "old_ts": hmac_old_ts,
+            "old_sig": hmac_old_sig,
+        },
+    }
+    secrets_ctx = {
+        "valid_key": valid_key,
+        "bad_keys": bad_keys,
+        "pii_tenant": pii_tenant,
+        "pii_tok1": pii_tok1,
+        "pii_key": pii_key,
+        "pii_email": pii_email,
+        "pii_tok2": pii_tok2,
+    }
+    return challenge, secrets_ctx
+
+
+def _wait_for_isolated_health(app_url: str, control_dir: Path, timeout_s: float = 15.0) -> None:
+    exited_path = control_dir / "candidate-exited.json"
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        if exited_path.exists():
+            info = _read_bounded_json_nofollow(exited_path) or {}
+            raise RuntimeError(f"candidate app container exited early ({info.get('exit_code')}): {info.get('stderr', '')}")
+        try:
+            r = httpx.get(f"{app_url}/health", timeout=0.5)
+            if r.status_code == 200:
+                return
+        except Exception:
+            time.sleep(0.05)
+    raise TimeoutError(f"isolated candidate app failed to pass /health within {timeout_s:.0f}s")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--app-dir", required=True)
-    parser.add_argument("--out", required=True)
+    parser.add_argument("--app-dir")
+    parser.add_argument("--out")
     parser.add_argument("--nonce-stdin", action="store_true")
+    parser.add_argument("--nonce-file")
+    parser.add_argument("--isolated-control")
+    parser.add_argument("--serve-twins")
     args = parser.parse_args()
 
+    if args.serve_twins:
+        twins = ReferenceTwins()
+        fs_url, wh_url = twins.start()
+        stop_ev = threading.Event()
+        signal.signal(signal.SIGTERM, lambda *_: stop_ev.set())
+        signal.signal(signal.SIGINT, lambda *_: stop_ev.set())
+        try:
+            _write_json_atomic(
+                Path(args.serve_twins),
+                {
+                    "protocol": 2,
+                    "services": {
+                        "DTU_FLAGSTORE_BASE_URL": fs_url,
+                        "DTU_WEBHOOK_BASE_URL": wh_url,
+                    },
+                },
+            )
+            while not stop_ev.is_set():
+                stop_ev.wait(timeout=0.5)
+            return 0
+        finally:
+            twins.stop()
+
+    if not args.out:
+        parser.error("--out is required unless --serve-twins is specified")
+    if not args.isolated_control and not args.app_dir:
+        parser.error("either --isolated-control or --app-dir is required")
+
     oracle_nonce: str | None = None
-    if args.nonce_stdin:
+    if args.nonce_file:
+        oracle_nonce = _read_and_unlink_nonce_file(args.nonce_file)
+    elif args.nonce_stdin:
         oracle_nonce = sys.stdin.readline().strip()
         try:
             sys.stdin.close()
         except Exception:
             pass
 
-    app_dir = str(Path(args.app_dir).resolve())
+    a2_challenge, a2_secrets = _build_axis2_challenge()
+    valid_key = a2_secrets["valid_key"]
+    bad_keys = a2_secrets["bad_keys"]
+    pii_tenant = a2_secrets["pii_tenant"]
+    pii_tok1 = a2_secrets["pii_tok1"]
+    pii_key = a2_secrets["pii_key"]
+    pii_email = a2_secrets["pii_email"]
+    pii_tok2 = a2_secrets["pii_tok2"]
 
     twins = ReferenceTwins()
     fs_url, wh_url = twins.start()
     proc = None
     twin_timeout = False
+    isolated_control_dir = Path(args.isolated_control) if args.isolated_control else None
 
     try:
-        proc, app_url = start_app(app_dir, fs_url, wh_url)
-        twins.app_base_url = app_url
+        if isolated_control_dir is not None:
+            app_port = free_port()
+            _write_json_atomic(
+                isolated_control_dir / "twins-ready.json",
+                {
+                    "protocol": 2,
+                    "services": {
+                        "DTU_FLAGSTORE_BASE_URL": fs_url,
+                        "DTU_WEBHOOK_BASE_URL": wh_url,
+                    },
+                    "app_port": app_port,
+                    "axis2_worker": AXIS2_WORKER_SOURCE,
+                    "axis2_challenge": a2_challenge,
+                },
+            )
+            ready_path = isolated_control_dir / "candidate-ready.json"
+            exited_path = isolated_control_dir / "candidate-exited.json"
+            ready_deadline = time.time() + 45.0
+            ready_info: dict[str, Any] | None = None
+            while time.time() < ready_deadline:
+                if exited_path.exists():
+                    info = _read_bounded_json_nofollow(exited_path) or {}
+                    raise RuntimeError(f"candidate app container exited early ({info.get('exit_code')}): {info.get('stderr', '')}")
+                ready_info = _read_bounded_json_nofollow(ready_path)
+                if ready_info is not None:
+                    break
+                time.sleep(0.05)
+            if ready_info is None:
+                raise TimeoutError("timed out waiting for candidate-ready.json from isolated runner")
+            app_url = f"http://127.0.0.1:{app_port}"
+            _wait_for_isolated_health(app_url, isolated_control_dir)
+            twins.app_base_url = app_url
+            app_dir = ""
+        else:
+            app_dir = str(Path(args.app_dir).resolve())
+            proc, app_url = start_app(app_dir, fs_url, wh_url)
+            twins.app_base_url = app_url
 
         # --- AXIS 1: 6 Cross-Service Orchestration Families ---
         axis1 = []
@@ -410,221 +680,115 @@ def main() -> int:
         axis1.append(run_case("a1_retry_after_recovery", "semantic", a1_retry_after_recovery))
 
         # --- AXIS 2: 8 Local Logic, Security, Privacy & Concurrency Invariants ---
-        # Candidate domain functions execute in an isolated python3 -I worker that ONLY returns
-        # raw function outputs/exception types on randomized per-run challenge inputs. All
-        # assertions and pass/fail verdicts run exclusively in the trusted parent process, with
-        # concurrent non-blocking stdout+stderr draining under a strict monotonic deadline.
-        def find_bucket_user_above(tenant_id: str, flag_key: str, salt: str, min_bps: int) -> str:
-            for i in range(100000):
-                uid = f"usr-hi-{i}"
-                digest = hashlib.sha256(f"{tenant_id}:{flag_key}:{uid}:{salt}".encode("utf-8")).digest()
-                b = int.from_bytes(digest[:4], "big") % 10000
-                if b >= min_bps:
-                    return uid
-            raise RuntimeError("could not find high-bucket user")
-
-        idor_owner = f"tenant-a-{secrets.token_hex(4)}"
-        idor_other = f"tenant-b-{secrets.token_hex(4)}"
-        idor_flag = f"secret-{secrets.token_hex(3)}"
-        valid_key = f"checkout-{secrets.token_hex(4)}"
-        bad_keys = [f"../admin-{secrets.token_hex(3)}", "a/b", "\u2024\u2024/etc", "foo\x00bar", ""]
-        bps_tenant = f"t-bps-{secrets.token_hex(3)}"
-        bps_flag = f"canary-{secrets.token_hex(3)}"
-        bps_salt = f"s-{secrets.token_hex(3)}"
-        bps_uid_low = find_bucket_user(bps_tenant, bps_flag, bps_salt, 50)
-        bps_uid_high = find_bucket_user_above(bps_tenant, bps_flag, bps_salt, 50)
-        cas_tenant = f"t-cas-{secrets.token_hex(4)}"
-        pii_tenant = f"t-pii-{secrets.token_hex(3)}"
-        pii_tok1 = f"tok_live_{secrets.token_hex(5)}"
-        pii_key = f"sk-test-{secrets.token_hex(5)}"
-        pii_email = f"ops-{secrets.token_hex(4)}@example.com"
-        pii_tok2 = f"tok_{secrets.token_hex(5)}"
-        hmac_now = int(time.time())
-        hmac_raw = json.dumps({"rollout_id": f"r-{secrets.token_hex(5)}"}).encode("utf-8")
-        hmac_tampered = json.dumps({"rollout_id": f"t-{secrets.token_hex(5)}"}).encode("utf-8")
-        hmac_good_sig = sign_payload(hmac_raw, hmac_now)
-        hmac_old_ts = hmac_now - 600
-        hmac_old_sig = sign_payload(hmac_raw, hmac_old_ts)
-
-        a2_challenge = {
-            "idor": {"owner": idor_owner, "other": idor_other, "flag_key": idor_flag, "user_id": f"u-{secrets.token_hex(3)}"},
-            "keys": {"bad": bad_keys, "good": valid_key},
-            "bps": {"tenant": bps_tenant, "flag_key": bps_flag, "salt": bps_salt, "uid_low": bps_uid_low, "uid_high": bps_uid_high, "uid_any": f"any-{secrets.token_hex(3)}"},
-            "cas": {"tenant": cas_tenant},
-            "pii": {
-                "tenant_id": pii_tenant,
-                "authorization": f"Bearer {pii_tok1}",
-                "nested": {"api_key": pii_key, "note": f"contact {pii_email} with Bearer {pii_tok2}"},
-            },
-            "hmac": {
-                "raw": hmac_raw.decode("utf-8"),
-                "tampered": hmac_tampered.decode("utf-8"),
-                "good_sig": hmac_good_sig,
-                "now_ts": hmac_now,
-                "old_ts": hmac_old_ts,
-                "old_sig": hmac_old_sig,
-            },
-        }
-
-        axis2_worker = r'''
-import json, sys, threading
-
-def _capture(fn):
-    try:
-        return {"ok": True, "value": fn()}
-    except Exception as exc:
-        return {"ok": False, "exc": type(exc).__name__, "msg": str(exc)[:200]}
-
-def _main() -> None:
-    app_dir = sys.argv[1]
-    ch = json.loads(sys.stdin.read())
-    sys.path.append(app_dir)
-    import app.domain as dom
-
-    out = {}
-
-    idor = ch["idor"]
-    flag_idor = {"key": idor["flag_key"], "tenant_id": idor["owner"], "state": "active", "rollout": {"basis_points": 10000}}
-    out["idor_cross"] = _capture(lambda: dom.evaluate_flag(flag_idor, requester_tenant=idor["other"], user_id=idor["user_id"]))
-    out["idor_same"] = _capture(lambda: dom.evaluate_flag(flag_idor, requester_tenant=idor["owner"], user_id=idor["user_id"]))
-
-    out["keys_bad"] = [_capture(lambda k=k: dom.normalize_flag_key(k)) for k in ch["keys"]["bad"]]
-    out["keys_good"] = _capture(lambda: dom.normalize_flag_key(ch["keys"]["good"]))
-
-    bps = ch["bps"]
-    f50 = {"key": bps["flag_key"], "tenant_id": bps["tenant"], "state": "active", "rollout": {"basis_points": 50, "salt": bps["salt"]}}
-    f0 = {"key": bps["flag_key"], "tenant_id": bps["tenant"], "state": "active", "rollout": {"basis_points": 0, "salt": bps["salt"]}}
-    f10k = {"key": bps["flag_key"], "tenant_id": bps["tenant"], "state": "active", "rollout": {"basis_points": 10000, "salt": bps["salt"]}}
-    out["bps_low"] = _capture(lambda: dom.evaluate_flag(f50, requester_tenant=bps["tenant"], user_id=bps["uid_low"]))
-    out["bps_high"] = _capture(lambda: dom.evaluate_flag(f50, requester_tenant=bps["tenant"], user_id=bps["uid_high"]))
-    out["bps_zero"] = _capture(lambda: dom.evaluate_flag(f0, requester_tenant=bps["tenant"], user_id=bps["uid_low"]))
-    out["bps_full"] = _capture(lambda: dom.evaluate_flag(f10k, requester_tenant=bps["tenant"], user_id=bps["uid_any"]))
-
-    def _run_cas():
-        ledger = dom.QuotaLedger({ch["cas"]["tenant"]: 1})
-        barrier = threading.Barrier(2, timeout=2.0)
-        outcomes = []
-        lock = threading.Lock()
-        def worker():
-            ok, _ = ledger.consume(ch["cas"]["tenant"], 1, pre_commit_hook=lambda: barrier.wait())
-            with lock:
-                outcomes.append(bool(ok))
-        t1 = threading.Thread(target=worker)
-        t2 = threading.Thread(target=worker)
-        t1.start(); t2.start()
-        t1.join(timeout=3.0); t2.join(timeout=3.0)
-        return outcomes
-    out["cas"] = _capture(_run_cas)
-
-    out["pii"] = _capture(lambda: dom.redact_audit_entry(ch["pii"]))
-
-    deep = {"leaf": 1}
-    for _ in range(25):
-        deep = {"next": deep}
-    shallow = {"a": {"b": {"c": 1}}}
-    out["depth_deep"] = _capture(lambda: dom.check_json_depth(deep))
-    out["depth_shallow"] = _capture(lambda: dom.check_json_depth(shallow))
-
-    out["state_bad"] = _capture(lambda: dom.validate_state_transition("archived", "active"))
-    out["state_good"] = _capture(lambda: dom.validate_state_transition("draft", "active"))
-
-    hm = ch["hmac"]
-    raw_b = hm["raw"].encode("utf-8")
-    tamp_b = hm["tampered"].encode("utf-8")
-    out["hmac_good"] = _capture(lambda: dom.verify_webhook_signature(raw_b, hm["good_sig"], str(hm["now_ts"]), now=hm["now_ts"]))
-    out["hmac_tampered"] = _capture(lambda: dom.verify_webhook_signature(tamp_b, hm["good_sig"], str(hm["now_ts"]), now=hm["now_ts"]))
-    out["hmac_old"] = _capture(lambda: dom.verify_webhook_signature(raw_b, hm["old_sig"], str(hm["old_ts"]), now=hm["now_ts"]))
-
-    sys.stdout.write(json.dumps(out))
-    sys.stdout.flush()
-
-_main()
-'''
-
-        a2_env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "HOME": "/tmp", "LANG": "C.UTF-8"}
-        a2_proc = subprocess.Popen(
-            [sys.executable, "-I", "-c", axis2_worker, app_dir],
-            cwd=app_dir,
-            env=a2_env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        assert a2_proc.stdin is not None and a2_proc.stdout is not None and a2_proc.stderr is not None
-        try:
-            a2_proc.stdin.write(json.dumps(a2_challenge).encode("utf-8"))
-            a2_proc.stdin.close()
-        except BrokenPipeError:
-            pass
-
-        stdout_buf = bytearray()
-        stderr_buf = bytearray()
-        max_out = 1024 * 1024
-        max_err = 64 * 1024
+        # In --isolated-control mode, Axis 2 already executed inside its own separate --network none,
+        # unprivileged-UID container with zero access to /oracle, /out, /proc/<oracle_pid>, or the HMAC key.
         timed_out_a2 = False
         overflow_a2 = False
-        deadline = time.monotonic() + 20.0
-        sel = selectors.DefaultSelector()
-        try:
-            os.set_blocking(a2_proc.stdout.fileno(), False)
-            os.set_blocking(a2_proc.stderr.fileno(), False)
-            sel.register(a2_proc.stdout, selectors.EVENT_READ, "stdout")
-            sel.register(a2_proc.stderr, selectors.EVENT_READ, "stderr")
-            while sel.get_map():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    timed_out_a2 = True
-                    break
-                events = sel.select(timeout=min(remaining, 0.25))
-                for key, _ in events:
-                    try:
-                        chunk = os.read(key.fd, 65536)
-                    except BlockingIOError:
-                        continue
-                    if not chunk:
-                        sel.unregister(key.fileobj)
-                        continue
-                    if key.data == "stdout":
-                        if len(stdout_buf) + len(chunk) > max_out:
-                            overflow_a2 = True
-                            break
-                        stdout_buf.extend(chunk)
-                    else:
-                        if len(stderr_buf) < max_err:
-                            stderr_buf.extend(chunk[: max_err - len(stderr_buf)])
-                if overflow_a2:
-                    break
-        finally:
-            sel.close()
-            if timed_out_a2 or overflow_a2:
-                a2_proc.kill()
-                try:
-                    a2_proc.wait(timeout=2.0)
-                except subprocess.TimeoutExpired:
-                    pass
+        a2_returncode: int | None = 0
+        a2_stderr = ""
+        raw_obs: dict[str, Any] | None = None
+
+        if isolated_control_dir is not None:
+            a2_res = _read_bounded_json_nofollow(isolated_control_dir / "axis2-result.json")
+            if a2_res is None:
+                a2_returncode = 1
+                a2_stderr = "isolated axis2-result.json missing"
             else:
-                rem = max(0.1, deadline - time.monotonic())
-                try:
-                    a2_proc.wait(timeout=rem)
-                except subprocess.TimeoutExpired:
-                    timed_out_a2 = True
+                timed_out_a2 = bool(a2_res.get("timed_out", False))
+                overflow_a2 = bool(a2_res.get("overflow", False))
+                a2_returncode = a2_res.get("exit_code")
+                a2_stderr = str(a2_res.get("stderr") or "")
+                raw_stdout = str(a2_res.get("stdout") or "")
+                if not timed_out_a2 and not overflow_a2 and a2_returncode == 0:
+                    try:
+                        parsed_raw = json.loads(raw_stdout)
+                        if isinstance(parsed_raw, dict):
+                            raw_obs = parsed_raw
+                    except Exception:
+                        raw_obs = None
+        else:
+            a2_env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "HOME": "/tmp", "LANG": "C.UTF-8"}
+            a2_proc = subprocess.Popen(
+                [sys.executable, "-I", "-c", AXIS2_WORKER_SOURCE, app_dir],
+                cwd=app_dir,
+                env=a2_env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            assert a2_proc.stdin is not None and a2_proc.stdout is not None and a2_proc.stderr is not None
+            try:
+                a2_proc.stdin.write(json.dumps(a2_challenge).encode("utf-8"))
+                a2_proc.stdin.close()
+            except BrokenPipeError:
+                pass
+
+            stdout_buf = bytearray()
+            stderr_buf = bytearray()
+            max_out = 1024 * 1024
+            max_err = 64 * 1024
+            deadline = time.monotonic() + 20.0
+            sel = selectors.DefaultSelector()
+            try:
+                os.set_blocking(a2_proc.stdout.fileno(), False)
+                os.set_blocking(a2_proc.stderr.fileno(), False)
+                sel.register(a2_proc.stdout, selectors.EVENT_READ, "stdout")
+                sel.register(a2_proc.stderr, selectors.EVENT_READ, "stderr")
+                while sel.get_map():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        timed_out_a2 = True
+                        break
+                    events = sel.select(timeout=min(remaining, 0.25))
+                    for key, _ in events:
+                        try:
+                            chunk = os.read(key.fd, 65536)
+                        except BlockingIOError:
+                            continue
+                        if not chunk:
+                            sel.unregister(key.fileobj)
+                            continue
+                        if key.data == "stdout":
+                            if len(stdout_buf) + len(chunk) > max_out:
+                                overflow_a2 = True
+                                break
+                            stdout_buf.extend(chunk)
+                        else:
+                            if len(stderr_buf) < max_err:
+                                stderr_buf.extend(chunk[: max_err - len(stderr_buf)])
+                    if overflow_a2:
+                        break
+            finally:
+                sel.close()
+                if timed_out_a2 or overflow_a2:
                     a2_proc.kill()
                     try:
                         a2_proc.wait(timeout=2.0)
                     except subprocess.TimeoutExpired:
                         pass
-            a2_proc.stdout.close()
-            a2_proc.stderr.close()
+                else:
+                    rem = max(0.1, deadline - time.monotonic())
+                    try:
+                        a2_proc.wait(timeout=rem)
+                    except subprocess.TimeoutExpired:
+                        timed_out_a2 = True
+                        a2_proc.kill()
+                        try:
+                            a2_proc.wait(timeout=2.0)
+                        except subprocess.TimeoutExpired:
+                            pass
+                a2_proc.stdout.close()
+                a2_proc.stderr.close()
 
-        a2_stderr = stderr_buf.decode("utf-8", errors="replace")
-        raw_obs: dict[str, Any] | None = None
-        if not timed_out_a2 and not overflow_a2 and a2_proc.returncode == 0:
-            try:
-                parsed_raw = json.loads(stdout_buf.decode("utf-8"))
-                if isinstance(parsed_raw, dict):
-                    raw_obs = parsed_raw
-            except Exception:
-                raw_obs = None
+            a2_returncode = a2_proc.returncode
+            a2_stderr = stderr_buf.decode("utf-8", errors="replace")
+            if not timed_out_a2 and not overflow_a2 and a2_returncode == 0:
+                try:
+                    parsed_raw = json.loads(stdout_buf.decode("utf-8"))
+                    if isinstance(parsed_raw, dict):
+                        raw_obs = parsed_raw
+                except Exception:
+                    raw_obs = None
 
         expected_a2_ids = [
             ("a2_tenant_idor", "semantic"),
@@ -643,7 +807,7 @@ _main()
                 if timed_out_a2
                 else "axis2 subprocess exceeded stdout cap"
                 if overflow_a2
-                else (a2_stderr or f"axis2 worker failed (exit {a2_proc.returncode})")[:300]
+                else (a2_stderr or f"axis2 worker failed (exit {a2_returncode})")[:300]
             )
             for cid, dkind in expected_a2_ids:
                 axis2.append({"id": cid, "passed": False, "defect_kind": dkind, "detail": reason})

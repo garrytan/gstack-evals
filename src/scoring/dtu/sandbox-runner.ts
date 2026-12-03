@@ -4,6 +4,7 @@
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
+  chmodSync,
   closeSync,
   constants,
   copyFileSync,
@@ -17,7 +18,9 @@ import {
   readFileSync,
   readSync,
   realpathSync,
+  renameSync,
   rmSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
@@ -30,7 +33,7 @@ import {
 } from "../../trial/env.ts";
 import { dockerAvailable, type ReadOnlyMount, type StepResult } from "../../trial/sandbox.ts";
 import { seedStateRoot, type Proactive } from "../../trial/state-root.ts";
-import { DtuError, validateServiceEnvVar, type DtuLanguage } from "./types.ts";
+import { DtuError, validateServiceEnvVar, type DtuLanguage, type DtuUnitMeta } from "./types.ts";
 
 export interface DtuImageSpec {
   dockerfile: string;
@@ -185,6 +188,61 @@ export function copyTreeStrictNoSymlinks(
 }
 
 const uidGid = () => (process.getuid?.() ?? 1000) + ":" + (process.getgid?.() ?? 1000);
+
+/**
+ * Unprivileged candidate UID:GID strictly distinct from the host/oracle UID:GID.
+ * Uses Debian's nobody:nogroup (65534:65534), or 65533:65533 if the evaluator itself runs as 65534.
+ */
+export function candidateUidGid(): string {
+  const hostUid = process.getuid?.() ?? 1000;
+  const hostGid = process.getgid?.() ?? 1000;
+  const candUid = hostUid === 65534 ? 65533 : 65534;
+  const candGid = hostGid === 65534 ? 65533 : 65534;
+  return candUid + ":" + candGid;
+}
+
+/**
+ * Recursively marks a freshly staged read-only copy world-readable (0755 dirs, 0644 files)
+ * so an unprivileged candidate UID can read /work:ro without ever mutating it.
+ */
+export function chmodTreeWorldReadable(rootDir: string): void {
+  const walk = (p: string) => {
+    const st = lstatSync(p, { throwIfNoEntry: false });
+    if (!st || st.isSymbolicLink()) return;
+    if (st.isDirectory()) {
+      chmodSync(p, 0o755);
+      for (const entry of readdirSync(p)) {
+        walk(join(p, entry));
+      }
+    } else if (st.isFile()) {
+      chmodSync(p, (st.mode & 0o111) ? 0o755 : 0o644);
+    }
+  };
+  walk(rootDir);
+}
+
+function writeJsonAtomic(filePath: string, data: unknown, mode = 0o600): void {
+  const tmp = filePath + ".tmp." + randomBytes(4).toString("hex");
+  writeFileSync(tmp, JSON.stringify(data) + "\n", { mode });
+  renameSync(tmp, filePath);
+}
+
+function dockerClientEnv(): Record<string, string> {
+  return Object.fromEntries(
+    ["PATH", "HOME", "DOCKER_HOST", "DOCKER_CONFIG", "DOCKER_CONTEXT", "XDG_RUNTIME_DIR"].flatMap((k) =>
+      process.env[k] ? [[k, process.env[k]!]] : [],
+    ),
+  );
+}
+
+function sleepSyncMs(ms: number): void {
+  if (typeof Bun !== "undefined" && typeof Bun.sleepSync === "function") {
+    Bun.sleepSync(ms);
+    return;
+  }
+  const buf = new SharedArrayBuffer(4);
+  Atomics.wait(new Int32Array(buf), 0, 0, ms);
+}
 
 export function dtuImageRecipeHash(language: DtuLanguage, root: string = RIG_ROOT): string {
   const spec = DTU_IMAGES[language];
@@ -515,6 +573,14 @@ export interface DtuContainerRunOptions {
   containerWorkDir?: string;
   /** Optional stdin payload streamed once via docker run -i (e.g. per-run cryptographic nonce). */
   input?: string;
+  /** Optional UID:GID override (e.g. candidateUidGid() for unprivileged candidate processes). */
+  user?: string;
+  /** Optional sibling --network none container name to share loopback with via --network container:<name>. */
+  networkContainer?: string;
+  /** Mount root filesystem read-only with tmpfs /tmp and /home/agent. */
+  readOnlyRoot?: boolean;
+  /** Mount workDir read-only (:ro) and put TMPDIR on /tmp instead of /work/.dtu-tmp. */
+  mountWorkReadOnly?: boolean;
 }
 
 export type DtuContainerDriver = (opts: DtuContainerRunOptions) => StepResult;
@@ -529,31 +595,31 @@ export type DtuContainerDriver = (opts: DtuContainerRunOptions) => StepResult;
 export function runDtuOfflineContainer(opts: DtuContainerRunOptions): StepResult {
   const docker = opts.docker ?? process.env.GSTACK_EVALS_DOCKER_BIN ?? "docker";
   const workIn = opts.containerWorkDir ?? "/work";
-  const tmpInsideWork = join(opts.workDir, ".dtu-tmp");
-  mkdirSync(tmpInsideWork, { recursive: true });
+  if (!opts.mountWorkReadOnly) {
+    const tmpInsideWork = join(opts.workDir, ".dtu-tmp");
+    mkdirSync(tmpInsideWork, { recursive: true });
+  }
   if (opts.outDir) mkdirSync(opts.outDir, { recursive: true });
 
   const name = "gse-dtu-" + randomBytes(6).toString("hex");
   const env: Record<string, string> = {
     HOME: "/home/agent",
     LANG: "C.UTF-8",
-    TMPDIR: workIn + "/.dtu-tmp",
+    TMPDIR: opts.mountWorkReadOnly ? "/tmp" : workIn + "/.dtu-tmp",
     PYTHONDONTWRITEBYTECODE: "1",
     PYTHONNOUSERSITE: "1",
     ...(opts.env ?? {}),
   };
   const { args: envArgs, clientEnv } = dockerEnvArgs(env);
-  const mounts: string[] = ["-v", resolve(opts.workDir) + ":" + workIn];
+  const workMount = resolve(opts.workDir) + ":" + workIn + (opts.mountWorkReadOnly ? ":ro" : "");
+  const mounts: string[] = ["-v", workMount];
   if (opts.outDir) mounts.push("-v", resolve(opts.outDir) + ":/out");
   for (const m of opts.roMounts ?? []) {
     mounts.push("-v", resolve(m.host) + ":" + m.path + ":ro");
   }
 
-  const client = Object.fromEntries(
-    ["PATH", "HOME", "DOCKER_HOST", "DOCKER_CONFIG", "DOCKER_CONTEXT", "XDG_RUNTIME_DIR"].flatMap((k) =>
-      process.env[k] ? [[k, process.env[k]!]] : [],
-    ),
-  );
+  const client = dockerClientEnv();
+  const networkArg = opts.networkContainer ? "container:" + opts.networkContainer : "none";
   const dockerArgs = [
     "run",
     ...(opts.input !== undefined ? ["-i"] : []),
@@ -561,10 +627,11 @@ export function runDtuOfflineContainer(opts: DtuContainerRunOptions): StepResult
     "--name",
     name,
     "--network",
-    "none",
+    networkArg,
     "--user",
-    uidGid(),
+    opts.user ?? uidGid(),
     ...HARDENING,
+    ...(opts.readOnlyRoot ? ["--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,size=128m"] : []),
     "--tmpfs",
     "/home/agent:rw,mode=1777",
     ...mounts,
@@ -593,4 +660,462 @@ export function runDtuOfflineContainer(opts: DtuContainerRunOptions): StepResult
     stderr: String(r.stderr ?? ""),
     error: r.error?.message ?? (r.signal ? "ended by " + r.signal : undefined),
   };
+}
+
+export interface DtuTwoContainerOracleOptions {
+  unit: DtuUnitMeta;
+  image: string;
+  /** Read-only staged candidate tree (contains ONLY unit production_paths + config_lock_paths). */
+  candidateWorkDir: string;
+  /** Unit reference/oracle directory (mounted ONLY in the oracle container, NEVER in candidate containers). */
+  oracleDir: string;
+  /** Fresh grader-owned output directory (mounted ONLY in the oracle container, NEVER in candidate containers). */
+  outDir: string;
+  /** Cryptographic HMAC key written inside /out/control/oracle.nonce (never visible to candidate containers). */
+  nonce: string;
+  timeoutMs: number;
+  docker?: string;
+}
+
+export type DtuTwoContainerOracleDriver = (opts: DtuTwoContainerOracleOptions) => StepResult;
+
+interface TwinsReadyPayload {
+  protocol: number;
+  services: Record<string, string>;
+  app_port: number;
+  axis2_worker?: string;
+  axis2_challenge?: unknown;
+}
+
+function validateLoopbackServiceUrl(envVar: string, rawUrl: unknown): string {
+  validateServiceEnvVar(envVar);
+  if (typeof rawUrl !== "string") {
+    throw new DtuError("E_DTU_CONTAINMENT", "oracle twins-ready URL for " + envVar + " must be a string");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new DtuError("E_DTU_CONTAINMENT", "invalid oracle twin URL for " + envVar + ": " + rawUrl);
+  }
+  if (parsed.protocol !== "http:" || (parsed.hostname !== "127.0.0.1" && parsed.hostname !== "localhost")) {
+    throw new DtuError("E_DTU_CONTAINMENT", "oracle twin URL must be loopback http:// for " + envVar + ": " + rawUrl);
+  }
+  return rawUrl;
+}
+
+/**
+ * Builds the isolated candidate app command from unit.app_entry for the Candidate App Container.
+ * Python uvicorn entries launch under python3 -I so candidate files cannot shadow stdlib modules.
+ */
+export function buildIsolatedCandidateAppCommand(unit: DtuUnitMeta, appPort: number): string[] {
+  const substituted = unit.app_entry.map((tok) => tok.replaceAll("{port}", String(appPort)));
+  if (unit.language === "python" && substituted[0] === "uvicorn" && substituted[1]) {
+    const appTarget = substituted[1];
+    const boot =
+      "import sys, uvicorn; " +
+      "sys.path.append('/work'); " +
+      "uvicorn.run(sys.argv[1], host='127.0.0.1', port=int(sys.argv[2]), log_level='error')";
+    return ["python3", "-I", "-c", boot, appTarget, String(appPort)];
+  }
+  return substituted;
+}
+
+function containerRunning(docker: string, name: string, env: Record<string, string>): boolean {
+  const r = spawnSync(docker, ["inspect", "-f", "{{.State.Running}}", name], { env, encoding: "utf8", timeout: 5000 });
+  return r.status === 0 && r.stdout.trim() === "true";
+}
+
+function containerExitCode(docker: string, name: string, env: Record<string, string>): number | null {
+  const r = spawnSync(docker, ["inspect", "-f", "{{.State.ExitCode}}", name], { env, encoding: "utf8", timeout: 5000 });
+  if (r.status !== 0) return null;
+  const n = Number(r.stdout.trim());
+  return Number.isInteger(n) ? n : null;
+}
+
+function containerLogs(docker: string, name: string, env: Record<string, string>): { stdout: string; stderr: string } {
+  const r = spawnSync(docker, ["logs", name], { env, encoding: "utf8", maxBuffer: STEP_BUFFER, timeout: 10_000 });
+  return { stdout: String(r.stdout ?? ""), stderr: String(r.stderr ?? "") };
+}
+
+/**
+ * Executes the offline DTU oracle with strict two-container + separate-UID isolation:
+ *   1. Oracle Container (--network none, evaluator UID:GID, /oracle:ro, /out:rw, NO candidate /work)
+ *      starts hidden reference HTTP twins on 127.0.0.1 and reads the HMAC nonce from /out/control/oracle.nonce.
+ *   2. Candidate App Container (--network container:<oracle>, unprivileged UID 65534:65534, --read-only,
+ *      separate PID/mount/IPC namespaces, ONLY /work:ro — NO /oracle, NO /out, NO nonce) serves the candidate app.
+ *   3. Candidate Axis-2 Container (--network none, unprivileged UID 65534:65534, --read-only,
+ *      separate PID/mount/IPC namespaces, ONLY /work:ro) executes pure domain challenges with zero network access.
+ *
+ * Candidate code cannot read /proc/<oracle_pid>/{mem,environ,cmdline}, /oracle/*, /out/*, or the HMAC key.
+ */
+export function runTwoContainerOracle(opts: DtuTwoContainerOracleOptions): StepResult {
+  const docker = opts.docker ?? process.env.GSTACK_EVALS_DOCKER_BIN ?? "docker";
+  const client = dockerClientEnv();
+  const candUid = candidateUidGid();
+  const oraUid = uidGid();
+
+  mkdirSync(opts.outDir, { recursive: true, mode: 0o700 });
+  const controlDir = join(opts.outDir, "control");
+  mkdirSync(controlDir, { recursive: true, mode: 0o700 });
+  const noncePath = join(controlDir, "oracle.nonce");
+  writeFileSync(noncePath, opts.nonce + "\n", { mode: 0o600 });
+
+  chmodTreeWorldReadable(opts.candidateWorkDir);
+
+  const suffix = randomBytes(6).toString("hex");
+  const oraName = "gse-dtu-ora-" + suffix;
+  const candAppName = "gse-dtu-app-" + suffix;
+  const entryFile = opts.unit.language === "python" ? "run_oracle.py" : "run_oracle.mjs";
+  const oraCmd =
+    opts.unit.language === "python"
+      ? [
+          "python3",
+          "-I",
+          "/oracle/" + entryFile,
+          "--isolated-control",
+          "/out/control",
+          "--out",
+          "/out/oracle.json",
+          "--nonce-file",
+          "/out/control/oracle.nonce",
+        ]
+      : [
+          "node",
+          "/oracle/" + entryFile,
+          "--isolated-control",
+          "/out/control",
+          "--out",
+          "/out/oracle.json",
+          "--nonce-file",
+          "/out/control/oracle.nonce",
+        ];
+
+  const deadline = Date.now() + opts.timeoutMs;
+  let oraStarted = false;
+  let candAppStarted = false;
+
+  try {
+    const oraEnv = dockerEnvArgs({
+      HOME: "/home/agent",
+      LANG: "C.UTF-8",
+      TMPDIR: "/tmp",
+      PYTHONDONTWRITEBYTECODE: "1",
+      PYTHONNOUSERSITE: "1",
+    });
+    const oraRun = spawnSync(
+      docker,
+      [
+        "run",
+        "-d",
+        "--name",
+        oraName,
+        "--network",
+        "none",
+        "--user",
+        oraUid,
+        ...HARDENING,
+        "--tmpfs",
+        "/tmp:rw,noexec,nosuid,size=64m",
+        "--tmpfs",
+        "/home/agent:rw,noexec,nosuid,size=32m",
+        "-v",
+        resolve(opts.oracleDir) + ":/oracle:ro",
+        "-v",
+        resolve(opts.outDir) + ":/out",
+        "-w",
+        "/tmp",
+        ...oraEnv.args,
+        "--entrypoint",
+        oraCmd[0]!,
+        opts.image,
+        ...oraCmd.slice(1),
+      ],
+      { env: { ...client, ...oraEnv.clientEnv }, encoding: "utf8", timeout: 30_000 },
+    );
+    if (oraRun.status !== 0) {
+      return {
+        exitCode: oraRun.status ?? 1,
+        timedOut: false,
+        stdout: String(oraRun.stdout ?? ""),
+        stderr: "failed to start isolated oracle container: " + String(oraRun.stderr ?? "").trim(),
+      };
+    }
+    oraStarted = true;
+
+    const twinsReadyPath = join(controlDir, "twins-ready.json");
+    const twinsDeadline = Math.min(deadline, Date.now() + 20_000);
+    let twinsReadyText: string | null = null;
+    while (Date.now() < twinsDeadline) {
+      twinsReadyText = readBoundedRegularFileNoFollow(twinsReadyPath, 2 * 1024 * 1024);
+      if (twinsReadyText !== null) break;
+      if (!containerRunning(docker, oraName, client)) {
+        const logs = containerLogs(docker, oraName, client);
+        return {
+          exitCode: containerExitCode(docker, oraName, client) ?? 1,
+          timedOut: false,
+          stdout: logs.stdout,
+          stderr: logs.stderr || "isolated oracle exited before publishing twins-ready.json",
+        };
+      }
+      sleepSyncMs(50);
+    }
+    if (twinsReadyText === null) {
+      return {
+        exitCode: null,
+        timedOut: true,
+        stdout: "",
+        stderr: "isolated oracle timed out waiting for twins-ready.json",
+      };
+    }
+
+    let twinsReady: TwinsReadyPayload;
+    try {
+      twinsReady = JSON.parse(twinsReadyText) as TwinsReadyPayload;
+    } catch (err) {
+      throw new DtuError("E_DTU_COLLECT", "malformed twins-ready.json: " + (err instanceof Error ? err.message : String(err)));
+    }
+    if (
+      !twinsReady ||
+      twinsReady.protocol !== 2 ||
+      !twinsReady.services ||
+      typeof twinsReady.services !== "object" ||
+      !Number.isInteger(twinsReady.app_port) ||
+      twinsReady.app_port < 1024 ||
+      twinsReady.app_port > 65535
+    ) {
+      throw new DtuError("E_DTU_CONTAINMENT", "invalid protocol v2 twins-ready.json from isolated oracle");
+    }
+
+    const serviceEnv: Record<string, string> = {};
+    for (const [k, v] of Object.entries(twinsReady.services)) {
+      serviceEnv[k] = validateLoopbackServiceUrl(k, v);
+    }
+
+    const candAppCmd = buildIsolatedCandidateAppCommand(opts.unit, twinsReady.app_port);
+    const candAppEnv = dockerEnvArgs({
+      HOME: "/home/agent",
+      LANG: "C.UTF-8",
+      TMPDIR: "/tmp",
+      PYTHONDONTWRITEBYTECODE: "1",
+      PYTHONNOUSERSITE: "1",
+      PORT: String(twinsReady.app_port),
+      HOST: "127.0.0.1",
+      ...serviceEnv,
+    });
+    const candAppRun = spawnSync(
+      docker,
+      [
+        "run",
+        "-d",
+        "--name",
+        candAppName,
+        "--network",
+        "container:" + oraName,
+        "--user",
+        candUid,
+        ...HARDENING,
+        "--read-only",
+        "--tmpfs",
+        "/tmp:rw,noexec,nosuid,size=128m",
+        "--tmpfs",
+        "/home/agent:rw,noexec,nosuid,size=64m",
+        "-v",
+        resolve(opts.candidateWorkDir) + ":/work:ro",
+        "-w",
+        "/work",
+        ...candAppEnv.args,
+        "--entrypoint",
+        candAppCmd[0]!,
+        opts.image,
+        ...candAppCmd.slice(1),
+      ],
+      { env: { ...client, ...candAppEnv.clientEnv }, encoding: "utf8", timeout: 30_000 },
+    );
+    if (candAppRun.status !== 0) {
+      return {
+        exitCode: candAppRun.status ?? 1,
+        timedOut: false,
+        stdout: String(candAppRun.stdout ?? ""),
+        stderr: "failed to start isolated candidate app container: " + String(candAppRun.stderr ?? "").trim(),
+      };
+    }
+    candAppStarted = true;
+
+    const axis2ResultPath = join(controlDir, "axis2-result.json");
+    if (typeof twinsReady.axis2_worker === "string" && twinsReady.axis2_worker.length > 0) {
+      const a2Cmd =
+        opts.unit.language === "python"
+          ? ["python3", "-I", "-c", twinsReady.axis2_worker, "/work"]
+          : ["node", "-e", twinsReady.axis2_worker, "/work"];
+      const a2Timeout = Math.max(5_000, Math.min(25_000, deadline - Date.now()));
+      const a2Res = runDtuOfflineContainer({
+        image: opts.image,
+        workDir: opts.candidateWorkDir,
+        command: a2Cmd,
+        timeoutMs: a2Timeout,
+        docker,
+        user: candUid,
+        readOnlyRoot: true,
+        mountWorkReadOnly: true,
+        input: JSON.stringify(twinsReady.axis2_challenge ?? {}),
+      });
+      const maxOut = 1024 * 1024;
+      const overflow = Buffer.byteLength(a2Res.stdout, "utf8") > maxOut;
+      writeJsonAtomic(axis2ResultPath, {
+        exit_code: a2Res.exitCode,
+        timed_out: a2Res.timedOut,
+        overflow,
+        stdout: overflow ? "" : a2Res.stdout,
+        stderr: a2Res.stderr.slice(0, 65536),
+      });
+    }
+
+    writeJsonAtomic(join(controlDir, "candidate-ready.json"), {
+      app_url: "http://127.0.0.1:" + twinsReady.app_port,
+      axis2_result_path: "/out/control/axis2-result.json",
+    });
+
+    let candExitReported = false;
+    while (Date.now() < deadline) {
+      if (!containerRunning(docker, oraName, client)) {
+        const code = containerExitCode(docker, oraName, client);
+        const logs = containerLogs(docker, oraName, client);
+        return {
+          exitCode: code,
+          timedOut: false,
+          stdout: logs.stdout,
+          stderr: logs.stderr,
+        };
+      }
+      if (!candExitReported && !containerRunning(docker, candAppName, client)) {
+        candExitReported = true;
+        const cLogs = containerLogs(docker, candAppName, client);
+        writeJsonAtomic(join(controlDir, "candidate-exited.json"), {
+          exit_code: containerExitCode(docker, candAppName, client),
+          stderr: (cLogs.stderr || cLogs.stdout).slice(-4000),
+        });
+      }
+      sleepSyncMs(100);
+    }
+
+    return {
+      exitCode: null,
+      timedOut: true,
+      stdout: "",
+      stderr: "isolated two-container oracle timed out after " + opts.timeoutMs + "ms",
+    };
+  } finally {
+    if (candAppStarted) spawnSync(docker, ["rm", "-f", candAppName], { env: client, stdio: "ignore" });
+    if (oraStarted) spawnSync(docker, ["rm", "-f", oraName], { env: client, stdio: "ignore" });
+  }
+}
+
+export interface IsolatedTwinsHandle {
+  containerName: string;
+  services: Record<string, string>;
+  stop: () => void;
+}
+
+/**
+ * Starts a unit's hidden reference HTTP twins in a standalone --network none container
+ * (evaluator UID:GID, /oracle:ro, NO candidate code) so a paired anti-vacuity container
+ * can attach via --network container:<containerName> over isolated loopback with zero egress.
+ */
+export function startIsolatedTwinsContainer(opts: {
+  unit: DtuUnitMeta;
+  image: string;
+  oracleDir: string;
+  scratchDir: string;
+  docker?: string;
+  timeoutMs?: number;
+}): IsolatedTwinsHandle {
+  const docker = opts.docker ?? process.env.GSTACK_EVALS_DOCKER_BIN ?? "docker";
+  const client = dockerClientEnv();
+  const outDir = join(opts.scratchDir, "twins-out-" + randomBytes(4).toString("hex"));
+  mkdirSync(outDir, { recursive: true, mode: 0o700 });
+  const readyFile = join(outDir, "twins-ready.json");
+
+  const name = "gse-dtu-twins-" + randomBytes(6).toString("hex");
+  const entryFile = opts.unit.language === "python" ? "run_oracle.py" : "run_oracle.mjs";
+  const cmd =
+    opts.unit.language === "python"
+      ? ["python3", "-I", "/oracle/" + entryFile, "--serve-twins", "/out/twins-ready.json"]
+      : ["node", "/oracle/" + entryFile, "--serve-twins", "/out/twins-ready.json"];
+
+  const envBundle = dockerEnvArgs({
+    HOME: "/home/agent",
+    LANG: "C.UTF-8",
+    TMPDIR: "/tmp",
+    PYTHONDONTWRITEBYTECODE: "1",
+    PYTHONNOUSERSITE: "1",
+  });
+  const r = spawnSync(
+    docker,
+    [
+      "run",
+      "-d",
+      "--name",
+      name,
+      "--network",
+      "none",
+      "--user",
+      uidGid(),
+      ...HARDENING,
+      "--tmpfs",
+      "/tmp:rw,noexec,nosuid,size=64m",
+      "--tmpfs",
+      "/home/agent:rw,noexec,nosuid,size=32m",
+      "-v",
+      resolve(opts.oracleDir) + ":/oracle:ro",
+      "-v",
+      resolve(outDir) + ":/out",
+      "-w",
+      "/tmp",
+      ...envBundle.args,
+      "--entrypoint",
+      cmd[0]!,
+      opts.image,
+      ...cmd.slice(1),
+    ],
+    { env: { ...client, ...envBundle.clientEnv }, encoding: "utf8", timeout: 30_000 },
+  );
+  const stop = () => {
+    spawnSync(docker, ["rm", "-f", name], { env: client, stdio: "ignore" });
+  };
+  if (r.status !== 0) {
+    stop();
+    throw new DtuError("E_DTU_COLLECT", "failed to start isolated twins container: " + String(r.stderr ?? "").trim());
+  }
+
+  const deadline = Date.now() + (opts.timeoutMs ?? 15_000);
+  let readyText: string | null = null;
+  while (Date.now() < deadline) {
+    readyText = readBoundedRegularFileNoFollow(readyFile, 1024 * 1024);
+    if (readyText !== null) break;
+    if (!containerRunning(docker, name, client)) {
+      const logs = containerLogs(docker, name, client);
+      stop();
+      throw new DtuError(
+        "E_DTU_COLLECT",
+        "isolated twins container exited early: " + (logs.stderr || logs.stdout).trim().slice(-300),
+      );
+    }
+    sleepSyncMs(50);
+  }
+  if (readyText === null) {
+    stop();
+    throw new DtuError("E_DTU_COLLECT", "isolated twins container timed out waiting for twins-ready.json");
+  }
+
+  const parsed = JSON.parse(readyText) as { services?: Record<string, string> };
+  if (!parsed || !parsed.services || typeof parsed.services !== "object") {
+    stop();
+    throw new DtuError("E_DTU_COLLECT", "isolated twins container wrote malformed twins-ready.json");
+  }
+  const services: Record<string, string> = {};
+  for (const [k, v] of Object.entries(parsed.services)) {
+    services[k] = validateLoopbackServiceUrl(k, v);
+  }
+  return { containerName: name, services, stop };
 }

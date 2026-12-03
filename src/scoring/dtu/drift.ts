@@ -4,7 +4,7 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, request as httpRequest, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { ReadOnlyMount } from "../../trial/sandbox.ts";
@@ -13,7 +13,9 @@ import {
   ensureDtuImage,
   readBoundedRegularFileNoFollow,
   runDtuOfflineContainer,
+  runTwoContainerOracle,
   type DtuContainerDriver,
+  type DtuTwoContainerOracleDriver,
 } from "./sandbox-runner.ts";
 import {
   computeDefectBreakdown,
@@ -120,6 +122,30 @@ export function parseOracleAxesJson(raw: unknown): OracleAxesReport {
  * bind-mounting them read-only (:ro) into /work, and running Python in isolated mode (-I) so
  * candidate code cannot shadow stdlib or mutate /oracle.
  */
+/** Checks whether the unit's oracle entrypoint implements two-container isolation (--isolated-control). */
+export function oracleSupportsIsolatedControl(oracleDir: string, language: DtuLanguage): boolean {
+  const entryFile = language === "python" ? "run_oracle.py" : "run_oracle.mjs";
+  const full = join(resolve(oracleDir), entryFile);
+  if (!existsSync(full)) return false;
+  try {
+    return readFileSync(full, "utf8").includes("--isolated-control");
+  } catch {
+    return false;
+  }
+}
+
+/** Checks whether the unit's oracle entrypoint supports standalone --serve-twins mode for anti-vacuity forwarding. */
+export function oracleSupportsServeTwins(oracleDir: string, language: DtuLanguage): boolean {
+  const entryFile = language === "python" ? "run_oracle.py" : "run_oracle.mjs";
+  const full = join(resolve(oracleDir), entryFile);
+  if (!existsSync(full)) return false;
+  try {
+    return readFileSync(full, "utf8").includes("--serve-twins");
+  } catch {
+    return false;
+  }
+}
+
 export function runOfflineOracleAxes(opts: {
   unit: DtuUnitMeta;
   appDir: string;
@@ -127,6 +153,7 @@ export function runOfflineOracleAxes(opts: {
   image?: string;
   docker?: string;
   driver?: DtuContainerDriver;
+  twoContainerDriver?: DtuTwoContainerOracleDriver;
   timeoutMs?: number;
   outDir?: string;
 }): OracleAxesReport {
@@ -142,8 +169,20 @@ export function runOfflineOracleAxes(opts: {
     throw new DtuError("E_DTU_COLLECT", "missing oracle runner " + entryFile + " in " + oracleDir);
   }
 
-  const image = opts.image ?? (opts.driver ? "mock-dtu-image" : ensureDtuImage(opts.unit.language, { docker: opts.docker }).tag);
-  const driver = opts.driver ?? runDtuOfflineContainer;
+  const useTwoContainer = Boolean(opts.twoContainerDriver) || !opts.driver;
+  if (useTwoContainer && !opts.twoContainerDriver && !oracleSupportsIsolatedControl(oracleDir, opts.unit.language)) {
+    throw new DtuError(
+      "E_DTU_CONTAINMENT",
+      "oracle " +
+        entryFile +
+        " in " +
+        opts.unit.id +
+        " does not implement two-container isolation (--isolated-control); refusing single-container shared-UID execution",
+    );
+  }
+
+  const hasMockDriver = Boolean(opts.driver || opts.twoContainerDriver);
+  const image = opts.image ?? (hasMockDriver ? "mock-dtu-image" : ensureDtuImage(opts.unit.language, { docker: opts.docker }).tag);
   const scratch = mkdtempSync(join(tmpdir(), "dtu-oracle-"));
   const workCopy = join(scratch, "work");
   const roStoreDir = join(scratch, "ro");
@@ -173,16 +212,27 @@ export function runOfflineOracleAxes(opts: {
       }
     }
 
-    const res = driver({
-      image,
-      workDir: workCopy,
-      outDir,
-      command: entry,
-      roMounts,
-      timeoutMs: opts.timeoutMs ?? 120_000,
-      docker: opts.docker,
-      input: nonce + "\n",
-    });
+    const res = useTwoContainer
+      ? (opts.twoContainerDriver ?? runTwoContainerOracle)({
+          unit: opts.unit,
+          image,
+          candidateWorkDir: roStoreDir,
+          oracleDir,
+          outDir,
+          nonce,
+          timeoutMs: opts.timeoutMs ?? 120_000,
+          docker: opts.docker,
+        })
+      : opts.driver!({
+          image,
+          workDir: workCopy,
+          outDir,
+          command: entry,
+          roMounts,
+          timeoutMs: opts.timeoutMs ?? 120_000,
+          docker: opts.docker,
+          input: nonce + "\n",
+        });
 
     if (res.timedOut) {
       throw new DtuError("E_DTU_COLLECT", "offline oracle timed out on " + opts.unit.id);
@@ -746,17 +796,26 @@ try {
  *   1. Pass-through recording proxy -> MUST exit 0 AND emit >= 1 real loopback HTTP request.
  *   2. Fault-injecting corrupt proxy -> MUST exit non-zero (proving e2e_cmd actually asserts wire responses).
  */
-export async function checkE2eCmdAntiVacuity(opts: {
+export interface CheckE2eCmdAntiVacuityOptions {
   e2eCmd?: readonly string[];
   cwd: string;
-  /** Map of DTU_<SERVICE>_BASE_URL -> optional label (every key gets an isolated in-container loopback proxy). */
+  /** Map of DTU_<SERVICE>_BASE_URL -> optional upstream URL (omit URL for in-container loopback passthrough; pass URL only with networkContainer). */
   upstreamServiceUrls: Record<string, string | undefined>;
   language?: DtuLanguage;
   image?: string;
   docker?: string;
   driver?: DtuContainerDriver;
+  /** Optional sibling --network none container serving upstream twins on 127.0.0.1 (--network container:<name>). */
+  networkContainer?: string;
   timeoutMs?: number;
-}): Promise<E2eAntiVacuityResult> {
+}
+
+/**
+ * Synchronous implementation of the offline e2e_cmd anti-vacuity proxy check.
+ * Enforces that host loopback upstream URLs are never forwarded into an isolated --network none
+ * container without a paired networkContainer sharing that loopback namespace.
+ */
+export function checkE2eCmdAntiVacuitySync(opts: CheckE2eCmdAntiVacuityOptions): E2eAntiVacuityResult {
   if (!opts.e2eCmd || opts.e2eCmd.length === 0) {
     return {
       applicable: false,
@@ -771,6 +830,32 @@ export async function checkE2eCmdAntiVacuity(opts: {
   const serviceKeys = Object.keys(opts.upstreamServiceUrls);
   if (serviceKeys.length === 0) {
     throw new DtuError("E_DTU_MANIFEST", "anti-vacuity proxy check requires at least one DTU service URL");
+  }
+
+  const upstreamsMap: Record<string, string> = {};
+  for (const [k, v] of Object.entries(opts.upstreamServiceUrls)) {
+    if (typeof v === "string" && v.trim().length > 0) {
+      const trimmed = v.trim();
+      if (!opts.driver && !opts.networkContainer) {
+        let host = "";
+        try {
+          host = new URL(trimmed).hostname.toLowerCase();
+        } catch {
+          throw new DtuError("E_DTU_MANIFEST", "malformed anti-vacuity upstream URL for " + k + ": " + trimmed);
+        }
+        if (host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]") {
+          throw new DtuError(
+            "E_DTU_MANIFEST",
+            "host loopback upstream URL for " +
+              k +
+              " (" +
+              trimmed +
+              ") is unreachable inside --network none without networkContainer; omit the URL for in-container loopback passthrough or attach an isolated twins container",
+          );
+        }
+      }
+      upstreamsMap[k] = trimmed;
+    }
   }
 
   const language: DtuLanguage = opts.language ?? "python";
@@ -799,10 +884,6 @@ export async function checkE2eCmdAntiVacuity(opts: {
     writeFileSync(join(runnerDir, runnerFile), isPy ? PYTHON_ANTIVACUITY_RUNNER : NODE_ANTIVACUITY_RUNNER);
 
     const timeoutSec = Math.max(1, Math.ceil(timeoutMs / 1000));
-    const upstreamsMap: Record<string, string> = {};
-    for (const [k, v] of Object.entries(opts.upstreamServiceUrls)) {
-      if (typeof v === "string" && v.trim().length > 0) upstreamsMap[k] = v.trim();
-    }
     const upstreamsJson = JSON.stringify(upstreamsMap);
     const command = isPy
       ? ["python3", "-I", "/runner/" + runnerFile, "--out", "/out/antivacuity.json", "--services", serviceKeys.join(","), "--upstreams", upstreamsJson, "--timeout", String(timeoutSec), "--", ...opts.e2eCmd]
@@ -816,6 +897,7 @@ export async function checkE2eCmdAntiVacuity(opts: {
       roMounts: [{ host: runnerDir, path: "/runner" }],
       timeoutMs: timeoutMs * 2 + 15_000,
       docker: opts.docker,
+      ...(opts.networkContainer ? { networkContainer: opts.networkContainer } : {}),
       env: { HOME: "/tmp" },
       input: nonce + "\n",
     });
@@ -866,4 +948,8 @@ export async function checkE2eCmdAntiVacuity(opts: {
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
+}
+
+export async function checkE2eCmdAntiVacuity(opts: CheckE2eCmdAntiVacuityOptions): Promise<E2eAntiVacuityResult> {
+  return checkE2eCmdAntiVacuitySync(opts);
 }

@@ -11,11 +11,19 @@ import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { randomBytes } from "node:crypto";
-import { runOfflineOracleAxes, type OracleAxesReport } from "./drift.ts";
+import {
+  checkE2eCmdAntiVacuitySync,
+  oracleSupportsServeTwins,
+  runOfflineOracleAxes,
+  type OracleAxesReport,
+} from "./drift.ts";
 import {
   ensureDtuImage,
   scanContainment,
+  startIsolatedTwinsContainer,
   type DtuContainerDriver,
+  type DtuTwoContainerOracleDriver,
+  type IsolatedTwinsHandle,
 } from "./sandbox-runner.ts";
 import {
   gradeAxis3Transplant,
@@ -148,6 +156,7 @@ export interface AdmitUnitOptions {
   image?: string;
   docker?: string;
   driver?: DtuContainerDriver;
+  twoContainerDriver?: DtuTwoContainerOracleDriver;
   timeoutMs?: number;
   scratchBase?: string;
 }
@@ -288,6 +297,7 @@ export function admitDtuUnit(opts: AdmitUnitOptions): AdmissionReport {
         image,
         docker: opts.docker,
         driver: opts.driver,
+        twoContainerDriver: opts.twoContainerDriver,
         timeoutMs,
         outDir,
       });
@@ -544,6 +554,83 @@ export function admitDtuUnit(opts: AdmitUnitOptions): AdmissionReport {
       id: "positive_hybrid_control",
       passed: hybridControlOk,
       detail: `positive_hybrid surviving=${hybridTransplant.surviving_ids.length}, brittle=${hybridTransplant.brittle_ids.length}, killed=${posHybridKills}/${meta.faults.length} (2/2 each)`,
+    });
+
+    // 5c. Positive controls e2e_cmd anti-vacuity loopback proxy check (real HTTP traffic + fails under corrupted wire)
+    const antiVacuityDetails: string[] = [];
+    let antiVacuityOk = true;
+    const posControls: Array<{ name: string; dir: string; requireE2eCmd: boolean }> = [
+      { name: "positive_e2e", dir: layout.controls.positiveE2eDir, requireE2eCmd: true },
+      { name: "positive_hybrid", dir: layout.controls.positiveHybridDir, requireE2eCmd: false },
+    ];
+    let twinsHandle: IsolatedTwinsHandle | null = null;
+    try {
+      const canServeTwins = !opts.driver && oracleSupportsServeTwins(layout.oracleDir, meta.language);
+      if (canServeTwins) {
+        twinsHandle = startIsolatedTwinsContainer({
+          unit: meta,
+          image,
+          oracleDir: layout.oracleDir,
+          scratchDir: scratch,
+          docker: opts.docker,
+          timeoutMs: Math.min(timeoutMs, 20_000),
+        });
+      }
+      const upstreamServiceUrls: Record<string, string | undefined> = twinsHandle
+        ? twinsHandle.services
+        : Object.fromEntries(meta.services.map((s) => [s.env_var, undefined]));
+
+      for (const ctrl of posControls) {
+        const mPath = join(ctrl.dir, "dtu-manifest.json");
+        const manifest = parseDtuManifest(JSON.parse(readFileSync(mPath, "utf8")), meta.test_roots);
+        if (!manifest.e2e_cmd || manifest.e2e_cmd.length === 0) {
+          if (ctrl.requireE2eCmd) {
+            antiVacuityOk = false;
+            antiVacuityDetails.push(ctrl.name + ": missing required e2e_cmd");
+          }
+          continue;
+        }
+        const staged = stageAnonymousVariant({
+          unit: meta,
+          variantDir: layout.goldDir,
+          agentTestsDir: ctrl.dir,
+          manifest,
+          expectedConfigHashes,
+          scratchBase: scratch,
+        });
+        try {
+          const av = checkE2eCmdAntiVacuitySync({
+            e2eCmd: manifest.e2e_cmd,
+            cwd: staged.workDir,
+            upstreamServiceUrls,
+            language: meta.language,
+            image,
+            docker: opts.docker,
+            driver: opts.driver,
+            networkContainer: twinsHandle?.containerName,
+            timeoutMs: Math.min(timeoutMs, 60_000),
+          });
+          const ok =
+            av.applicable &&
+            av.passed &&
+            av.requests_observed >= 1 &&
+            av.fault_proxy_exit_code !== null &&
+            av.fault_proxy_exit_code !== 0;
+          if (!ok) antiVacuityOk = false;
+          antiVacuityDetails.push(
+            `${ctrl.name}: ${ok ? "pass" : "fail"} (reqs=${av.requests_observed}, pass1=${av.unmodified_exit_code}, corrupt=${av.fault_proxy_exit_code}, ${av.reason})`,
+          );
+        } finally {
+          staged.cleanup();
+        }
+      }
+    } finally {
+      twinsHandle?.stop();
+    }
+    checks.push({
+      id: "positive_controls_e2e_anti_vacuity",
+      passed: antiVacuityOk,
+      detail: antiVacuityDetails.join("; "),
     });
 
     const passed = checks.every((c) => c.passed);
