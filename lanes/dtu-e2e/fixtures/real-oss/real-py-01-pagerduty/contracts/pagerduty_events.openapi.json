@@ -1,0 +1,82 @@
+{
+  "openapi": "3.1.0",
+  "x-provenance": "official-openapi-v3",
+  "info": {
+    "title": "PagerDuty Events API v2",
+    "version": "2.0.0"
+  },
+  "paths": {
+    "/v2/enqueue": {
+      "post": {
+        "summary": "Enqueue an alert event",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Event processed"
+          },
+          "202": {
+            "description": "Event accepted"
+          },
+          "429": {
+            "description": "Too Many Requests",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal Server Error"
+          }
+        }
+      }
+    }
+  },
+  "webhooks": {
+    "incidentConfirmed": {
+      "post": {
+        "summary": "Signed incident confirmation callback",
+        "parameters": [
+          {
+            "name": "X-PagerDuty-Signature",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-PagerDuty-Timestamp",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Confirmation applied"
+          },
+          "202": {
+            "description": "Confirmation accepted"
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      }
+    }
+  }
+}

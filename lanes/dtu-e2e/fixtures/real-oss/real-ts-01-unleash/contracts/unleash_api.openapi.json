@@ -1,0 +1,168 @@
+{
+  "openapi": "3.1.0",
+  "x-provenance": "official-openapi-v3",
+  "info": {
+    "title": "Unleash Feature Control API",
+    "version": "1.0.0"
+  },
+  "paths": {
+    "/api/client/features": {
+      "get": {
+        "summary": "List feature toggle definitions for an environment",
+        "parameters": [
+          {
+            "name": "env_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Feature toggle page",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "example": {
+                  "version": 2,
+                  "features": [
+                    {
+                      "name": "checkout.canary",
+                      "env_id": "prod",
+                      "enabled": true,
+                      "state": "active",
+                      "rollout": {
+                        "basis_points": 500,
+                        "group_id": "checkout.canary"
+                      },
+                      "strategies": [
+                        {
+                          "name": "default"
+                        }
+                      ]
+                    }
+                  ],
+                  "next_cursor": null
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "Not Modified"
+          },
+          "429": {
+            "description": "Too Many Requests",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/rollouts": {
+      "post": {
+        "summary": "Register a feature toggle rollout",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Env-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "example": {
+                "rollout_id": "ro-1",
+                "env_id": "prod",
+                "toggle_name": "checkout.canary",
+                "basis_points": 500
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Existing rollout returned"
+          },
+          "201": {
+            "description": "Rollout registered"
+          },
+          "409": {
+            "description": "Idempotency key conflict"
+          }
+        }
+      }
+    },
+    "/api/admin/rollouts/{rollout_id}/rollback": {
+      "post": {
+        "summary": "Roll back a registered feature toggle rollout",
+        "parameters": [
+          {
+            "name": "rollout_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Rollout rolled back"
+          },
+          "429": {
+            "description": "Too Many Requests",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

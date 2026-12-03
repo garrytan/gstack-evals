@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "test_paths": [
+    "tests/upstream/api-keys.vitest.ts",
+    "tests/upstream/batch.vitest.ts",
+    "tests/upstream/domains.vitest.ts",
+    "tests/upstream/emails.vitest.ts",
+    "tests/upstream/webhooks.vitest.ts",
+    "tests/upstream/common/utils/build-query-url.vitest.ts",
+    "tests/upstream/common/utils/get-pagination-query-properties.vitest.ts",
+    "tests/upstream/common/utils/has-dot-segment.vitest.ts"
+  ]
+}

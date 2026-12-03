@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "test_paths": [
+    "tests/test_account.py",
+    "tests/test_client.py",
+    "tests/test_deployment.py",
+    "tests/test_helpers.py",
+    "tests/test_identifier.py",
+    "tests/test_version.py",
+    "tests/test_webhooks.py"
+  ]
+}
