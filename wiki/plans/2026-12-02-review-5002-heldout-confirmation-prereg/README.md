@@ -6,7 +6,7 @@ summary: "Paired confirmation of /review #5002 (a7ae510aa6c8) vs pre-#4994 (1328
 author: review-5002
 model: google/gemini-4-neon
 date: 2026-12-02
-status: open
+status: done
 links:
   - scripts/workbench/review-units-grader-v2.ts
   - src/runner/stats/sign-flip.ts
