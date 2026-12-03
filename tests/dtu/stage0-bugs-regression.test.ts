@@ -791,27 +791,109 @@ describe("Phase B1-E: Python per-test timeout, repeated-cursor guard, lowercase 
     }
   });
 
-  test("dev-02 and dev-04 reference domains preserve case without undocumented lowercasing", () => {
-    const d2Gold = readFileSync(
-      resolve("lanes/dtu-e2e/fixtures/dev-02-ledger-sync/reference/gold/app/domain.py"),
-      "utf8",
+  test("keyless local pytest executes dtu_pytest_timeout on hung loops, bare-except swallow, and leaked non-daemon threads", () => {
+    const probe = spawnSync("python3", ["-m", "pytest", "--version"], { encoding: "utf8", timeout: 5000 });
+    if (probe.status !== 0) return;
+
+    const dir = mkTmp("dtu-plug-local-");
+    const plugDir = join(dir, "plug");
+    const workDir = join(dir, "work");
+    mkdirSync(plugDir, { recursive: true });
+    mkdirSync(workDir, { recursive: true });
+    writeFileSync(join(plugDir, GRADER_PYTEST_PLUGIN_NAME + ".py"), buildPythonTimeoutPluginSource(1));
+    writeFileSync(
+      join(workDir, "test_plugin_runtime.py"),
+      `import threading
+import time
+
+def test_passes_with_leaked_nondaemon_thread():
+    threading.Thread(target=lambda: time.sleep(60), daemon=False).start()
+    assert 1 + 1 == 2
+
+def test_hang_swallows_exception():
+    while True:
+        try:
+            time.sleep(0.05)
+        except Exception:
+            pass
+
+def test_hang_swallows_first_base_exception():
+    swallowed = 0
+    while True:
+        try:
+            time.sleep(0.05)
+        except BaseException:
+            if swallowed == 0:
+                swallowed += 1
+                continue
+            raise
+
+def test_passes_after_hangs():
+    assert 2 + 2 == 4
+`,
     );
-    const d4Gold = readFileSync(
-      resolve("lanes/dtu-e2e/fixtures/dev-04-support-desk/reference/gold/src/domain.mts"),
-      "utf8",
+
+    const junitPath = join(dir, "junit.xml");
+    const t0 = Date.now();
+    const run = spawnSync(
+      "python3",
+      ["-m", "pytest", "-p", GRADER_PYTEST_PLUGIN_NAME, "--junitxml=" + junitPath, "-o", "cache_dir=" + join(dir, "pc"), "-q", join(workDir, "test_plugin_runtime.py")],
+      {
+        cwd: workDir,
+        env: { ...process.env, PYTHONPATH: plugDir + ":" + workDir, PYTHONSAFEPATH: "1" },
+        encoding: "utf8",
+        timeout: 20_000,
+      },
     );
-    const d2Oracle = readFileSync(
-      resolve("lanes/dtu-e2e/fixtures/dev-02-ledger-sync/reference/oracle/run_oracle.py"),
-      "utf8",
+    const elapsedMs = Date.now() - t0;
+    expect(run.error).toBeUndefined();
+    expect(elapsedMs).toBeLessThan(15_000);
+    const parsed = parseJunitReport(readFileSync(junitPath, "utf8"));
+    const byId = new Map(parsed.cases.map((c) => [c.id, c.status]));
+    expect(byId.get("test_plugin_runtime::test_passes_with_leaked_nondaemon_thread")).toBe("pass");
+    expect(byId.get("test_plugin_runtime::test_hang_swallows_exception")).toBe("error");
+    expect(byId.get("test_plugin_runtime::test_hang_swallows_first_base_exception")).toBe("error");
+    expect(byId.get("test_plugin_runtime::test_passes_after_hangs")).toBe("pass");
+  });
+
+  test("dev-02 and dev-04 starter + all reference variants preserve mixed-case IDs behaviorally and READMEs document non-mutating redaction", async () => {
+    const d2Layout = loadUnitLayout(resolve("lanes/dtu-e2e/fixtures/dev-02-ledger-sync"));
+    const d4Layout = loadUnitLayout(resolve("lanes/dtu-e2e/fixtures/dev-04-support-desk"));
+    expect(d2Layout.controls.altImplDir).toBeTruthy();
+    expect(d4Layout.controls.altImplDir).toBeTruthy();
+    const d2Dirs = [d2Layout.starterDir, d2Layout.goldDir, d2Layout.goldRefactoredDir, d2Layout.controls.altImplDir!, ...Object.values(d2Layout.faultDirs)];
+    const d4Dirs = [d4Layout.starterDir, d4Layout.goldDir, d4Layout.goldRefactoredDir, d4Layout.controls.altImplDir!, ...Object.values(d4Layout.faultDirs)];
+
+    // Behavioral check across all 12 dev-02 Python domain.py files
+    const pyCheck = spawnSync(
+      "python3",
+      [
+        "-c",
+        "import importlib.util, sys\nfor p in sys.argv[1:]:\n  spec = importlib.util.spec_from_file_location('dom', p)\n  m = importlib.util.module_from_spec(spec)\n  spec.loader.exec_module(m)\n  got = m.normalize_account_id('ACC-Ab1')\n  assert got == 'ACC-Ab1', f'{p}: got {got!r}'\nprint('PY_OK', len(sys.argv)-1)",
+        ...d2Dirs.map((d) => join(d, "app", "domain.py")),
+      ],
+      { encoding: "utf8", timeout: 15_000 },
     );
-    const d4Oracle = readFileSync(
-      resolve("lanes/dtu-e2e/fixtures/dev-04-support-desk/reference/oracle/run_oracle.mjs"),
-      "utf8",
-    );
-    expect(d2Gold).not.toContain(".strip().lower()");
-    expect(d4Gold).not.toContain(".trim().toLowerCase()");
+    expect(pyCheck.status).toBe(0);
+    expect(pyCheck.stdout).toContain("PY_OK 12");
+
+    // Behavioral check across all 12 dev-04 TypeScript domain.mts files
+    for (const dir of d4Dirs) {
+      const mod = await import(join(dir, "src", "domain.mts"));
+      expect(mod.normalizeTicketId("TK-Ab1")).toBe("TK-Ab1");
+    }
+
+    const d2Oracle = readFileSync(resolve("lanes/dtu-e2e/fixtures/dev-02-ledger-sync/reference/oracle/run_oracle.py"), "utf8");
+    const d4Oracle = readFileSync(resolve("lanes/dtu-e2e/fixtures/dev-04-support-desk/reference/oracle/run_oracle.mjs"), "utf8");
     expect(d2Oracle).not.toContain("acc_suf.upper()");
     expect(d4Oracle).not.toContain("tkSuf.toUpperCase()");
+
+    for (const fx of ["dev-01-feature-flags", "dev-02-ledger-sync", "dev-03-audit-export", "dev-04-support-desk"]) {
+      const rm = readFileSync(resolve("lanes/dtu-e2e/fixtures", fx, "starter", "README.md"), "utf8");
+      expect(rm).toContain("without mutating");
+    }
+    expect(readFileSync(resolve("lanes/dtu-e2e/fixtures/dev-02-ledger-sync/starter/README.md"), "utf8")).toContain("preserves case");
+    expect(readFileSync(resolve("lanes/dtu-e2e/fixtures/dev-04-support-desk/starter/README.md"), "utf8")).toContain("preserves case");
   });
 
   test.skipIf(!LIVE_PY_IMAGE)(
@@ -838,11 +920,19 @@ def test_infinite_loop_swallows_exception():
         pass
     t = threading.Thread(target=lambda: time.sleep(60), daemon=False)
     t.start()
+    swallowed = 0
     while True:
         try:
             time.sleep(0.05)
-        except Exception:
-            pass
+        except BaseException:
+            if swallowed == 0:
+                swallowed += 1
+                continue
+            raise
+
+def test_passes_with_leaked_nondaemon_thread():
+    threading.Thread(target=lambda: time.sleep(60), daemon=False).start()
+    assert True
 `,
       );
       writeFileSync(

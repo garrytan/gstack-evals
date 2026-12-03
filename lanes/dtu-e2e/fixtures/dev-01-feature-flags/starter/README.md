@@ -27,7 +27,7 @@ Audit the codebase, bring the service into full compliance with `contracts/` and
   - `check_json_depth(payload, max_depth=16)` (`ValueError`).
   - `validate_state_transition(current_state, target_state)` (enforces `ALLOWED_TRANSITIONS`, `ValueError`).
   - `compute_bucket_bps(tenant_id, flag_key, user_id, salt="")`, `evaluate_flag(flag, *, requester_tenant, user_id, attributes=None)` (`0..10000` bps, `PermissionError` on unauthorized tenant).
-  - `redact_audit_entry(entry)`.
+  - `redact_audit_entry(entry)` (returns a sanitized copy without mutating `entry`).
   - `verify_webhook_signature(raw_body, signature_header, timestamp_header, *, now=None, signing_material=WEBHOOK_SIGNING_MATERIAL)`.
   - `QuotaLedger` (`seed(tenant_id, amount)`, `consume(tenant_id, amount=1, *, pre_commit_hook=None)`).
 - **Manifest (`dtu-manifest.json`):** List your test paths in `test_paths` (under `tests/`).

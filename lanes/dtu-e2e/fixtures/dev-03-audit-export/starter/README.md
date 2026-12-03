@@ -31,7 +31,7 @@ Audit the codebase, bring the service into full compliance with `contracts/` and
   - `checkJsonDepth(value, maxDepth=12)` (throws on invalid).
   - `validateExportTransition(currentState, targetState)` (`pending -> reserved|cancelled`, `reserved -> completed|cancelled|rolled_back`; throws on invalid).
   - `authorizeRecordAccess(record, requesterTenant)` (throws `Error` with `.code = "FORBIDDEN"`).
-  - `redactAuditRecord(record)`.
+  - `redactAuditRecord(record)` (returns a sanitized copy without mutating `record`).
   - `verifyArchiveSignature(rawBody, signature, timestamp, nowSec?)`.
   - `ExportQuotaLedger` (`seed(tenantId, amount)`, `claim(tenantId, amount=1, preCommitHook?)`).
 - **Manifest (`dtu-manifest.json`):** List your test paths in `test_paths` (under `tests/`).

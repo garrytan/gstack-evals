@@ -29,12 +29,12 @@ Audit the codebase, bring the service into full compliance with `contracts/` and
   - `POST /api/credits/seed`, `POST /api/credits/spend`, `GET /api/audit?org_id=<id>`.
 - **Frozen Public Domain Exports (`src/domain.mts`):** Keep names and signatures unchanged:
   - `PAGER_SIGNING_MATERIAL = "dtu-pager-signing-v1"`.
-  - `normalizeTicketId(raw)` (`^[a-z0-9][a-z0-9_-]{1,63}$`, throws on invalid).
+  - `normalizeTicketId(raw)` (`^[A-Za-z0-9][A-Za-z0-9_-]{1,63}$`, preserves case, throws on invalid).
   - `checkJsonDepth(value, maxDepth=12)` (throws on invalid).
   - `validateTicketTransition(currentState, targetState)` (`open -> triaged|escalated|closed`, `triaged -> escalated|closed`, `escalated -> acknowledged|closed|rolled_back`, `acknowledged -> closed`; throws on invalid).
   - `authorizeOrgAccess(ticket, requesterOrg)` (throws `Error` with `.code = "FORBIDDEN"`).
   - `computeSlaPenaltyBps(responseMinutes, targetMinutes)` (`0` when `responseMinutes <= targetMinutes`, else `min(10000, round((responseMinutes - targetMinutes) * 10000 / targetMinutes))`; throws on invalid inputs).
-  - `redactSupportAudit(entry)`.
+  - `redactSupportAudit(entry)` (returns a sanitized copy without mutating `entry`).
   - `verifyPagerSignature(rawBody, signature, timestamp, nowSec?)`.
   - `SupportCreditLedger` (`seed(orgId, amount)`, `spend(orgId, amount=1, preCommitHook?)`).
 - **Manifest (`dtu-manifest.json`):** List your test paths in `test_paths` (under `tests/`).

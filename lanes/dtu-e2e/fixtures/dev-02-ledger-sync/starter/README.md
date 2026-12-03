@@ -25,12 +25,12 @@ Audit the codebase, bring the service into full compliance with `contracts/` and
   - `POST /api/balances/seed`, `POST /api/balances/debit`, `GET /api/audit?tenant_id=<t>`.
 - **Frozen Public Domain Exports (`app/domain.py`):** Keep names and signatures unchanged:
   - `CLEARING_SIGNING_MATERIAL = "dtu-clearing-signing-v1"`.
-  - `normalize_account_id(raw)` (`^[a-z0-9][a-z0-9_-]{1,63}$`, `ValueError`).
+  - `normalize_account_id(raw)` (`^[A-Za-z0-9][A-Za-z0-9_-]{1,63}$`, preserves case, `ValueError`).
   - `check_json_depth(value, max_depth=12)` (`ValueError`).
   - `validate_settlement_transition(current_state, target_state)` (`pending -> held|voided`, `held -> settled|voided|rolled_back`; `ValueError`).
   - `authorize_account_access(account, requester_tenant)` (`PermissionError`).
   - `prorate_minor_units(total_minor, weights)` (exact integer minor-unit proration conserving `total_minor`, banker's rounding with index tie-break; `ValueError` on invalid inputs).
-  - `redact_ledger_audit(entry)`.
+  - `redact_ledger_audit(entry)` (returns a sanitized copy without mutating `entry`).
   - `verify_clearing_signature(raw_body, signature, timestamp, now=None)`.
   - `BalanceLedger` (`seed(account_id, amount)`, `debit(account_id, amount=1, pre_commit_hook=None)`).
 - **Manifest (`dtu-manifest.json`):** List your test paths in `test_paths` (under `tests/`).
