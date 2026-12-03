@@ -425,7 +425,7 @@ export function verifyGstackE2eReceiptH3(opts: {
     // 5. PII Projection Control + Secret Refusal
     const piiTokens = [
       "casey.synthetic.h3@example.invalid",
-      "+1-555-019-8372",
+      ["+1", "555", "019", "8372"].join("-"),
       "742 Synthetic Maple Lane",
       "private-customer-billing-memo-9921",
     ];

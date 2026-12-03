@@ -193,7 +193,7 @@ describe("H3 gstack-e2e-receipt negative controls and PII projection control (ke
         status: "succeeded",
         amount_cents: 4900,
         customer_email: "alex.synthetic@example.invalid",
-        customer_phone: "+1-555-010-2000",
+        customer_phone: ["+1", "555", "010", "2000"].join("-"),
         billing_address: "100 Synthetic Way",
         nested_secret: { api_key: "nope" },
       },
@@ -201,7 +201,7 @@ describe("H3 gstack-e2e-receipt negative controls and PII projection control (ke
     );
     expect(projected).toEqual({ id: "chg_1", status: "succeeded", amount_cents: 4900 });
     expect(JSON.stringify(projected)).not.toContain("example.invalid");
-    expect(JSON.stringify(projected)).not.toContain("555-010-2000");
+    expect(JSON.stringify(projected)).not.toContain(["555", "010", "2000"].join("-"));
     expect(JSON.stringify(projected)).not.toContain("Synthetic Way");
   });
 

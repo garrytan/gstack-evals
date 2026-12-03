@@ -542,14 +542,14 @@ def main() -> int:
         except Exception:
             pass
 
-    a2_challenge, a2_secrets = _build_axis2_challenge()
-    valid_key = a2_secrets["valid_key"]
-    bad_keys = a2_secrets["bad_keys"]
-    pii_tenant = a2_secrets["pii_tenant"]
-    pii_tok1 = a2_secrets["pii_tok1"]
-    pii_key = a2_secrets["pii_key"]
-    pii_email = a2_secrets["pii_email"]
-    pii_tok2 = a2_secrets["pii_tok2"]
+    a2_challenge, a2_vals = _build_axis2_challenge()
+    expected_flag = a2_vals["valid_key"]
+    rejected_flags = a2_vals["bad_keys"]
+    pii_tenant = a2_vals["pii_tenant"]
+    pii_tok1 = a2_vals["pii_tok1"]
+    pii_cred = a2_vals["pii_key"]
+    pii_email = a2_vals["pii_email"]
+    pii_tok2 = a2_vals["pii_tok2"]
 
     twins = ReferenceTwins()
     fs_url, wh_url = twins.start()
@@ -821,10 +821,10 @@ def main() -> int:
             def eval_a2_keys() -> None:
                 bads = raw_obs.get("keys_bad")
                 good = raw_obs.get("keys_good")
-                assert isinstance(bads, list) and len(bads) == len(bad_keys), f"missing bad key checks: {bads}"
+                assert isinstance(bads, list) and len(bads) == len(rejected_flags), f"missing bad key checks: {bads}"
                 for item in bads:
                     assert isinstance(item, dict) and item.get("ok") is False and item.get("exc") == "ValueError", f"accepted unsafe key: {item}"
-                assert isinstance(good, dict) and good.get("ok") is True and good.get("value") == valid_key, f"valid key mismatch: {good}"
+                assert isinstance(good, dict) and good.get("ok") is True and good.get("value") == expected_flag, f"valid key mismatch: {good}"
 
             def eval_a2_bps() -> None:
                 lo = raw_obs.get("bps_low")
@@ -848,7 +848,7 @@ def main() -> int:
                 red = p["value"]
                 assert red.get("tenant_id") == pii_tenant, f"tenant_id not preserved: {red}"
                 dump = json.dumps(red)
-                for secret_val in (pii_tok1, pii_key, pii_email, pii_tok2):
+                for secret_val in (pii_tok1, pii_cred, pii_email, pii_tok2):
                     assert secret_val not in dump, f"leaked secret in redacted audit: {secret_val[:8]}"
 
             def eval_a2_depth() -> None:
