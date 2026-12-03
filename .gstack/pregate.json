@@ -810,10 +810,13 @@
     ],
     "lanes/weekly-stable/build-codex.sh": ["tests/weekly-stable/sol.test.ts"],
     "lanes/dtu-e2e/cli.ts": [
-      "tests/scoring/dtu/drift-exposure-cli.test.ts"
+      "tests/scoring/dtu/drift-exposure-cli.test.ts",
+      "tests/dtu/stage0-runner.test.ts"
     ],
     "lanes/dtu-e2e/fixtures/**": [
-      "tests/scoring/dtu/drift-exposure-cli.test.ts"
+      "tests/scoring/dtu/drift-exposure-cli.test.ts",
+      "tests/dtu/oracle-isolation.test.ts",
+      "tests/dtu/stage0-runner.test.ts"
     ]
   },
   "guards": [
