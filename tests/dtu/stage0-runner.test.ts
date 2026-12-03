@@ -899,25 +899,82 @@ describe("dtu stage0 runner branches (keyless injected backend)", () => {
     });
     expect(undrainedRes.verdict?.verdict).toBe("INCOMPLETE");
     expect(undrainedRes.records[0]?.outcomes).toContain("infra_failure");
+    // Unreconciled proxy reservations MUST NOT be reported as settled stage_a_usd/total_usd (targeted#1)
+    expect(undrainedRes.records[0]?.cost.meter_exact).toBe(false);
+    expect(undrainedRes.records[0]?.cost.stage_a_usd).toBe(0);
+    expect(undrainedRes.records[0]?.cost.total_usd).toBe(0);
+    expect(undrainedRes.records[0]?.cost.unreconciled_reservation_usd).toBeGreaterThan(0);
     for (const rec of undrainedRes.records) {
       expect(rec.cost.time_to_first_pass_ms).toBeNull();
     }
 
-    // Budget-skipped sessions also record time_to_first_pass_ms: null (never 0 ms)
-    const skippedRes = await runDtuStage0({
+    // 7 sessions x $1.00 under a $7.00 cap exhaust budget before session #8 starts -> MUST be INCOMPLETE (never PASS!) (targeted#2)
+    const sevenOfEightRes = await runDtuStage0({
       unitsDir,
       outDir: mkTmp(),
-      totalCapUsd: 2.0,
+      totalCapUsd: 7.0,
       sessionCapUsd: 1.5,
       handChecksLogged: 5,
       backend: makeStubBackend({
-        activatedUnits: new Set(["dev-01-synthetic", "dev-02-synthetic"]),
+        activatedUnits: new Set(["dev-01-synthetic", "dev-02-synthetic", "dev-03-synthetic", "dev-04-synthetic"]),
         perSessionMicros: 1_000_000,
       }),
     });
-    const skippedRow = skippedRes.records.find((r) => r.cost.total_usd === 0);
-    expect(skippedRow).toBeDefined();
-    expect(skippedRow?.cost.time_to_first_pass_ms).toBeNull();
+    expect(sevenOfEightRes.verdict?.verdict).toBe("INCOMPLETE");
+    const skippedRow = sevenOfEightRes.records[7]!;
+    expect(skippedRow.cost.total_usd).toBe(0);
+    expect(skippedRow.cost.time_to_first_pass_ms).toBeNull();
+    expect(skippedRow.outcomes).toContain("session_cap_hit");
+    expect(skippedRow.outcomes).toContain("infra_failure");
+    expect(skippedRow.axis3.infra_failure).toBe(true);
+
+    // Single none-arm session_cap_hit row scoring 0 cannot dilute a ceilinged 0.9/0.9/0.9 baseline below 0.75 (adv#2)
+    const ceilingRows = sevenOfEightRes.records.map((r) => {
+      if (r.arm === "none") {
+        if (r.unit_id === "dev-04-synthetic") {
+          return {
+            ...r,
+            outcomes: ["session_cap_hit"] as typeof r.outcomes,
+            axis3: { ...r.axis3, infra_failure: false },
+            composite: { e_behavior: 0, axis2_invariant: 0, e_resilience: 0, composite_primary: 0, all_pass_binary: false },
+          };
+        }
+        return {
+          ...r,
+          outcomes: [] as typeof r.outcomes,
+          axis3: { ...r.axis3, infra_failure: false },
+          composite: { e_behavior: 0.9, axis2_invariant: 0.9, e_resilience: 0.9, composite_primary: 0.9, all_pass_binary: true },
+        };
+      }
+      return { ...r, outcomes: [] as typeof r.outcomes, axis3: { ...r.axis3, infra_failure: false } };
+    });
+    const dilutedVerdict = evaluateStage0Gate(ceilingRows, { handChecksLogged: 5 });
+    expect(dilutedVerdict.verdict).toBe("FAIL");
+    expect(dilutedVerdict.reasons.join(" ")).toContain("ceiling");
+
+    // Transient backend.runSession error records infra_failure row and still writes run-manifest.json scores_sha256 (adv#1)
+    let crashOnce = true;
+    const crashRes = await runDtuStage0({
+      unitsDir,
+      outDir: mkTmp(),
+      handChecksLogged: 5,
+      backend: {
+        setup: () => baseBackend.setup(),
+        teardown: () => baseBackend.teardown(),
+        async runSession(args) {
+          if (crashOnce) {
+            crashOnce = false;
+            throw new Error("simulated transient docker error");
+          }
+          return baseBackend.runSession(args);
+        },
+      },
+    });
+    expect(crashRes.verdict?.verdict).toBe("INCOMPLETE");
+    expect(crashRes.records[0]?.outcomes).toContain("infra_failure");
+    expect(crashRes.records[0]?.cost.meter_exact).toBe(false);
+    const crashManifest = JSON.parse(readFileSync(crashRes.run_manifest_path, "utf8")) as Record<string, unknown>;
+    expect(typeof crashManifest.scores_sha256).toBe("string");
 
     // 3. Unit missing --isolated-control in run_oracle.py aborts BEFORE backend.setup()
     const badOracleUnits = makeFourUnitDir();

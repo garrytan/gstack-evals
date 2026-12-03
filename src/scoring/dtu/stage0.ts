@@ -280,6 +280,17 @@ export function validateScoreRecordFields(raw: unknown): string | null {
   if (typeof cost.stage_b_usd !== "number" || !Number.isFinite(cost.stage_b_usd) || cost.stage_b_usd < 0) {
     return "cost.stage_b_usd must be a finite non-negative number";
   }
+  if (cost.meter_exact !== undefined && typeof cost.meter_exact !== "boolean") {
+    return "cost.meter_exact must be a boolean when present";
+  }
+  if (
+    cost.unreconciled_reservation_usd !== undefined &&
+    (typeof cost.unreconciled_reservation_usd !== "number" ||
+      !Number.isFinite(cost.unreconciled_reservation_usd) ||
+      cost.unreconciled_reservation_usd < 0)
+  ) {
+    return "cost.unreconciled_reservation_usd must be a finite non-negative number when present";
+  }
   if (typeof exp.skill_activated !== "boolean" || typeof exp.behavioral_twin_used !== "boolean") {
     return "exposure.skill_activated and exposure.behavioral_twin_used must be booleans";
   }
@@ -531,6 +542,16 @@ export function evaluateStage0Gate(
       ...base,
     };
   }
+  const unreconciledMeters = records.filter((r) => r.cost.meter_exact === false);
+  if (unreconciledMeters.length > 0) {
+    return {
+      verdict: "INCOMPLETE",
+      reasons: [
+        `${unreconciledMeters.length} of ${records.length} sessions have unreconciled proxy meters (meter_exact=false); reserved amounts cannot be reported as settled spend`,
+      ],
+      ...base,
+    };
+  }
   if (infraFailures > 0) {
     return {
       verdict: "INCOMPLETE",
@@ -563,14 +584,24 @@ export function evaluateStage0Gate(
     };
   }
 
+  // Guard baseline ceiling against dilution from a single session_cap_hit row on the none arm.
+  const cleanNoneRows = noneRows.filter((r) => !r.outcomes.includes("session_cap_hit"));
+  const effectiveNoneBeh = cleanNoneRows.length > 0 ? Math.max(noneBeh, mean(cleanNoneRows.map((r) => r.composite.e_behavior))) : noneBeh;
+  const effectiveNoneA2 = cleanNoneRows.length > 0 ? Math.max(noneA2, mean(cleanNoneRows.map((r) => r.composite.axis2_invariant))) : noneA2;
+  const effectiveNoneRes = cleanNoneRows.length > 0 ? Math.max(noneRes, mean(cleanNoneRows.map((r) => r.composite.e_resilience))) : noneRes;
+  const cleanNoneAllPass = cleanNoneRows.filter((r) => r.composite.all_pass_binary).length;
+  const allPassExceedsHalf =
+    noneAllPass > Math.floor(noneRows.length / 2) ||
+    (cleanNoneRows.length > 0 && cleanNoneAllPass / cleanNoneRows.length > 0.5 + 1e-12);
+
   const failReasons: string[] = [];
   if (dtuAct < 0.5 - 1e-12) {
     failReasons.push(`gstack-dtu unforced activation ${(dtuAct * 100).toFixed(1)}% < 50% floor`);
   }
-  if (noneBeh >= 0.75 - 1e-12) failReasons.push(`plain none E_behavior mean ${noneBeh.toFixed(3)} >= 0.75 ceiling`);
-  if (noneA2 >= 0.75 - 1e-12) failReasons.push(`plain none Axis 2 mean ${noneA2.toFixed(3)} >= 0.75 ceiling`);
-  if (noneRes >= 0.75 - 1e-12) failReasons.push(`plain none E_resilience mean ${noneRes.toFixed(3)} >= 0.75 ceiling`);
-  if (noneAllPass > Math.floor(noneRows.length / 2)) {
+  if (effectiveNoneBeh >= 0.75 - 1e-12) failReasons.push(`plain none E_behavior mean ${effectiveNoneBeh.toFixed(3)} >= 0.75 ceiling`);
+  if (effectiveNoneA2 >= 0.75 - 1e-12) failReasons.push(`plain none Axis 2 mean ${effectiveNoneA2.toFixed(3)} >= 0.75 ceiling`);
+  if (effectiveNoneRes >= 0.75 - 1e-12) failReasons.push(`plain none E_resilience mean ${effectiveNoneRes.toFixed(3)} >= 0.75 ceiling`);
+  if (allPassExceedsHalf) {
     failReasons.push(`plain none binary all-pass ${noneAllPass}/${noneRows.length} exceeds 50% ceiling`);
   }
   if (failReasons.length > 0) {
@@ -766,7 +797,7 @@ function installDtuGstackArmImage(opts: {
     const extracted = stackTree({ repo: "garrytan/gstack", sha }, sources, treeDir);
     const destCheckout = join(homeDir, ".local", "share", "gstack");
     mkdirSync(join(homeDir, ".local", "share"), { recursive: true });
-    cpSync(treeDir, destCheckout, { recursive: true });
+    cpSync(treeDir, destCheckout, { recursive: true, verbatimSymlinks: true });
 
     const uid = (process.getuid?.() ?? 1000) + ":" + (process.getgid?.() ?? 1000);
     const installCmd = DTU_GSTACK_INSTALL_ARGS["gstack-dtu"].join(" ");
@@ -815,7 +846,7 @@ function installDtuGstackArmImage(opts: {
     const armTag = "gstack-evals-dtu-arm-" + opts.language + ":" + digest;
 
     const layerDir = join(ctxDir, "home");
-    cpSync(homeDir, layerDir, { recursive: true });
+    cpSync(homeDir, layerDir, { recursive: true, verbatimSymlinks: true });
     writeFileSync(
       join(ctxDir, "Dockerfile"),
       [
@@ -1517,38 +1548,58 @@ export async function runDtuStage0(opts: Stage0RunOptions): Promise<Stage0RunRes
         let sessionResult: Stage0SessionExecutionResult;
 
         if (effectiveSessionCapMicros <= 0) {
-          outcomes.push("session_cap_hit");
+          // A never-started session cannot satisfy an 8-session Stage-0 gate even under the 1 cap-hit allowance.
+          outcomes.push("session_cap_hit", "infra_failure");
           sessionResult = {
             workDir,
             meterMicros: 0,
+            meterExact: true,
             termination: { kind: "cap_stop" },
             toolCalls: [],
             transcriptText: "",
             durationMs: 0,
             oracleReport: emptyOracleFailure(layout.meta, "skipped: Stage-0 hard ledger cap exhausted before session start"),
-            axis3Result: {
-              ...emptyAxis3Failure(layout.meta, "skipped: Stage-0 hard ledger cap exhausted before session start"),
-              infra_failure: false,
-            },
+            axis3Result: emptyAxis3Failure(layout.meta, "skipped: Stage-0 hard ledger cap exhausted before session start"),
           };
         } else {
-          sessionResult = await backend.runSession({
-            layout,
-            arm,
-            prompt,
-            workDir,
-            sessionDir,
-            model,
-            provider,
-            sessionCapMicros: effectiveSessionCapMicros,
-            timeoutMs: opts.sessionTimeoutMs ?? 900_000,
-          });
+          try {
+            sessionResult = await backend.runSession({
+              layout,
+              arm,
+              prompt,
+              workDir,
+              sessionDir,
+              model,
+              provider,
+              sessionCapMicros: effectiveSessionCapMicros,
+              timeoutMs: opts.sessionTimeoutMs ?? 900_000,
+            });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            outcomes.push("infra_failure");
+            sessionResult = {
+              workDir,
+              meterMicros: 0,
+              meterExact: false,
+              meterAnomaly: "session execution error: " + msg,
+              termination: { kind: "infra", incident: msg },
+              toolCalls: [],
+              transcriptText: "",
+              durationMs: 0,
+              oracleReport: emptyOracleFailure(layout.meta, "session execution error: " + msg),
+              axis3Result: emptyAxis3Failure(layout.meta, "session execution error: " + msg),
+            };
+          }
         }
 
-        cumulativeMicros += Math.max(0, sessionResult.meterMicros);
-        const stageAUsd = Number((Math.max(0, sessionResult.meterMicros) / 1_000_000).toFixed(6));
+        const rawMeterMicros = Math.max(0, sessionResult.meterMicros);
+        cumulativeMicros += rawMeterMicros;
+        const rawMeterUsd = Number((rawMeterMicros / 1_000_000).toFixed(6));
+        const meterIsExact = sessionResult.meterExact !== false;
+        // Never report unknown reservations or undrained proxy totals as settled actual spend.
+        const stageAUsd = meterIsExact ? rawMeterUsd : 0;
 
-        if (sessionResult.meterExact === false) {
+        if (!meterIsExact) {
           if (!outcomes.includes("infra_failure")) outcomes.push("infra_failure");
         }
         const termKind = sessionResult.termination.kind;
@@ -1659,6 +1710,9 @@ export async function runDtuStage0(opts: Stage0RunOptions): Promise<Stage0RunRes
             stage_a_usd: stageAUsd,
             stage_b_usd: 0,
             total_usd: stageAUsd,
+            ...(!meterIsExact
+              ? { meter_exact: false as const, unreconciled_reservation_usd: rawMeterUsd }
+              : {}),
             time_to_first_pass_ms:
               outcomes.includes("session_cap_hit") || outcomes.includes("infra_failure") || !composite.all_pass_binary
                 ? null
@@ -1679,8 +1733,10 @@ export async function runDtuStage0(opts: Stage0RunOptions): Promise<Stage0RunRes
             model,
             termination: sessionResult.termination,
             meter_micros: sessionResult.meterMicros,
-            meter_exact: sessionResult.meterExact ?? true,
+            meter_exact: meterIsExact,
+            ...(!meterIsExact ? { unreconciled_reservation_usd: rawMeterUsd } : {}),
             ...(sessionResult.meterAnomaly ? { meter_anomaly: sessionResult.meterAnomaly } : {}),
+            settled_stage_a_usd: meterIsExact ? stageAUsd : null,
             stage_a_usd: stageAUsd,
             stage_b_usd: 0,
             skill_rule_activated: exposure.skill_rule_activated ?? exposure.skill_activated,

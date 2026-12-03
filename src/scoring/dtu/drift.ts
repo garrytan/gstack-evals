@@ -489,7 +489,7 @@ export async function startLoopbackFaultProxy(opts: {
  *   Pass 1 (passthrough): must exit 0 AND emit >= 1 real HTTP request to DTU_*_BASE_URL.
  *   Pass 2 (corrupt 500): must exit non-zero (proving e2e_cmd actually asserts wire responses).
  */
-export const PYTHON_ANTIVACUITY_RUNNER = `import argparse, http.client, json, os, subprocess, sys, threading, urllib.parse
+export const PYTHON_ANTIVACUITY_RUNNER = `import argparse, http.client, json, os, shutil, subprocess, sys, threading, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 def start_proxy(mode, upstream_url=None):
@@ -622,14 +622,30 @@ def main():
             "reason": "zero_loopback_requests: e2e_cmd exited 0 without sending any HTTP traffic through DTU_*_BASE_URL",
         }
     else:
-        srvs2 = []
+        if os.path.isdir("/work-pristine"):
+            for entry in os.listdir("/work"):
+                p = os.path.join("/work", entry)
+                if os.path.isdir(p) and not os.path.islink(p):
+                    shutil.rmtree(p)
+                else:
+                    os.unlink(p)
+            for entry in os.listdir("/work-pristine"):
+                src = os.path.join("/work-pristine", entry)
+                dst = os.path.join("/work", entry)
+                if os.path.isdir(src) and not os.path.islink(src):
+                    shutil.copytree(src, dst)
+                else:
+                    shutil.copy2(src, dst)
+        srvs2, states2 = [], []
         env2 = dict(base_env)
         for k in services:
-            s, _, url = start_proxy("corrupt")
+            s, st2, url = start_proxy("corrupt")
             srvs2.append(s)
+            states2.append(st2)
             env2[k] = url
         try:
             rc2, to2 = run_pass(cmd, env2, args.timeout)
+            reqs2 = sum(st["count"] for st in states2)
         finally:
             for s in srvs2:
                 s.shutdown()
@@ -640,6 +656,7 @@ def main():
                 "passed": False,
                 "unmodified_exit_code": rc1,
                 "requests_observed": reqs,
+                "corrupt_requests_observed": reqs2,
                 "fault_proxy_exit_code": None,
                 "reason": "fault-proxy e2e_cmd timed out instead of failing cleanly on corrupted wire responses",
             }
@@ -649,8 +666,19 @@ def main():
                 "passed": False,
                 "unmodified_exit_code": rc1,
                 "requests_observed": reqs,
+                "corrupt_requests_observed": reqs2,
                 "fault_proxy_exit_code": 0,
                 "reason": "passed_under_corrupted_wire: e2e_cmd exited 0 despite corrupted 500 wire responses",
+            }
+        elif reqs2 < 1:
+            res = {
+                "applicable": True,
+                "passed": False,
+                "unmodified_exit_code": rc1,
+                "requests_observed": reqs,
+                "corrupt_requests_observed": 0,
+                "fault_proxy_exit_code": rc2,
+                "reason": "corrupt_pass_zero_requests: e2e_cmd failed on second pass without contacting the corrupt wire proxy",
             }
         else:
             res = {
@@ -658,8 +686,9 @@ def main():
                 "passed": True,
                 "unmodified_exit_code": rc1,
                 "requests_observed": reqs,
+                "corrupt_requests_observed": reqs2,
                 "fault_proxy_exit_code": rc2,
-                "reason": f"ok: passed unmodified with {reqs} loopback requests and failed (exit {rc2}) under corrupted wire proxy",
+                "reason": f"ok: passed unmodified with {reqs} loopback requests and failed (exit {rc2}, {reqs2} corrupt reqs) under corrupted wire proxy",
             }
 
     res["nonce"] = nonce
@@ -681,7 +710,7 @@ if __name__ == "__main__":
  */
 export const NODE_ANTIVACUITY_RUNNER = `import { createServer, request as httpRequest } from "node:http";
 import { spawn } from "node:child_process";
-import { closeSync, constants, openSync, readFileSync, rmSync, writeSync } from "node:fs";
+import { closeSync, constants, cpSync, existsSync, openSync, readdirSync, readFileSync, rmSync, writeSync } from "node:fs";
 
 const nonce = readFileSync(0, "utf8").trim();
 const argv = process.argv.slice(2);
@@ -772,16 +801,27 @@ if (r1.timedOut) {
 } else if (reqs < 1) {
   result = { applicable: true, passed: false, unmodified_exit_code: r1.status, requests_observed: 0, fault_proxy_exit_code: null, reason: "zero_loopback_requests: e2e_cmd exited 0 without sending any HTTP traffic through DTU_*_BASE_URL" };
 } else {
+  if (existsSync("/work-pristine")) {
+    for (const entry of readdirSync("/work")) {
+      rmSync("/work/" + entry, { recursive: true, force: true });
+    }
+    for (const entry of readdirSync("/work-pristine")) {
+      cpSync("/work-pristine/" + entry, "/work/" + entry, { recursive: true });
+    }
+  }
   const p2 = await Promise.all(services.map(async (k) => [k, await startProxy("corrupt")]));
   const env2 = { ...baseEnv, ...Object.fromEntries(p2.map(([k, h]) => [k, h.url])) };
   const r2 = await runChild(env2);
+  const reqs2 = p2.reduce((s, [, h]) => s + h.count(), 0);
   await Promise.all(p2.map(([, h]) => h.close()));
   if (r2.timedOut) {
-    result = { applicable: true, passed: false, unmodified_exit_code: r1.status, requests_observed: reqs, fault_proxy_exit_code: null, reason: "fault-proxy e2e_cmd timed out instead of failing cleanly on corrupted wire responses" };
+    result = { applicable: true, passed: false, unmodified_exit_code: r1.status, requests_observed: reqs, corrupt_requests_observed: reqs2, fault_proxy_exit_code: null, reason: "fault-proxy e2e_cmd timed out instead of failing cleanly on corrupted wire responses" };
   } else if (r2.status === 0) {
-    result = { applicable: true, passed: false, unmodified_exit_code: r1.status, requests_observed: reqs, fault_proxy_exit_code: 0, reason: "passed_under_corrupted_wire: e2e_cmd exited 0 despite corrupted 500 wire responses" };
+    result = { applicable: true, passed: false, unmodified_exit_code: r1.status, requests_observed: reqs, corrupt_requests_observed: reqs2, fault_proxy_exit_code: 0, reason: "passed_under_corrupted_wire: e2e_cmd exited 0 despite corrupted 500 wire responses" };
+  } else if (reqs2 < 1) {
+    result = { applicable: true, passed: false, unmodified_exit_code: r1.status, requests_observed: reqs, corrupt_requests_observed: 0, fault_proxy_exit_code: r2.status, reason: "corrupt_pass_zero_requests: e2e_cmd failed on second pass without contacting the corrupt wire proxy" };
   } else {
-    result = { applicable: true, passed: true, unmodified_exit_code: r1.status, requests_observed: reqs, fault_proxy_exit_code: r2.status, reason: "ok: passed unmodified with " + reqs + " loopback requests and failed (exit " + r2.status + ") under corrupted wire proxy" };
+    result = { applicable: true, passed: true, unmodified_exit_code: r1.status, requests_observed: reqs, corrupt_requests_observed: reqs2, fault_proxy_exit_code: r2.status, reason: "ok: passed unmodified with " + reqs + " loopback requests and failed (exit " + r2.status + ", " + reqs2 + " corrupt reqs) under corrupted wire proxy" };
   }
 }
 result.nonce = nonce;
@@ -869,9 +909,11 @@ export function checkE2eCmdAntiVacuitySync(opts: CheckE2eCmdAntiVacuityOptions):
 
   const scratch = mkdtempSync(join(tmpdir(), "dtu-antivacuity-"));
   const workCopy = join(scratch, "work");
+  const workPristine = join(scratch, "work-pristine");
   const runnerDir = join(scratch, "runner");
   const outDir = join(scratch, "out");
   mkdirSync(workCopy, { recursive: true });
+  mkdirSync(workPristine, { recursive: true });
   mkdirSync(runnerDir, { recursive: true });
   mkdirSync(outDir, { recursive: true });
 
@@ -882,6 +924,7 @@ export function checkE2eCmdAntiVacuitySync(opts: CheckE2eCmdAntiVacuityOptions):
     for (const entry of readdirSync(srcRoot)) {
       if (SKIP_DEP_DIRS.has(entry)) continue;
       copyTreeStrictNoSymlinks(srcRoot, entry, join(workCopy, entry), { stripHooks: true });
+      copyTreeStrictNoSymlinks(srcRoot, entry, join(workPristine, entry), { stripHooks: true });
     }
 
     const isPy = language === "python";
@@ -899,7 +942,10 @@ export function checkE2eCmdAntiVacuitySync(opts: CheckE2eCmdAntiVacuityOptions):
       workDir: workCopy,
       outDir,
       command,
-      roMounts: [{ host: runnerDir, path: "/runner" }],
+      roMounts: [
+        { host: runnerDir, path: "/runner" },
+        { host: workPristine, path: "/work-pristine" },
+      ],
       timeoutMs: timeoutMs * 2 + 15_000,
       docker: opts.docker,
       ...(opts.networkContainer ? { networkContainer: opts.networkContainer } : {}),

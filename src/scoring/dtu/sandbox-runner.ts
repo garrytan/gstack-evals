@@ -808,6 +808,8 @@ export function runTwoContainerOracle(opts: DtuTwoContainerOracleOptions): StepR
       [
         "run",
         "-d",
+        "--label",
+        "gstack-evals.dtu=1",
         "--name",
         oraName,
         "--network",
@@ -908,6 +910,8 @@ export function runTwoContainerOracle(opts: DtuTwoContainerOracleOptions): StepR
       [
         "run",
         "-d",
+        "--label",
+        "gstack-evals.dtu=1",
         "--name",
         candAppName,
         "--network",
@@ -960,6 +964,14 @@ export function runTwoContainerOracle(opts: DtuTwoContainerOracleOptions): StepR
         mountWorkReadOnly: true,
         input: JSON.stringify(twinsReady.axis2_challenge ?? {}),
       });
+      if (a2Res.exitCode === 125 || a2Res.exitCode === 126 || a2Res.exitCode === 127) {
+        return {
+          exitCode: a2Res.exitCode,
+          timedOut: false,
+          stdout: a2Res.stdout,
+          stderr: "Axis 2 worker container failed to launch (exit " + a2Res.exitCode + "): " + a2Res.stderr.trim(),
+        };
+      }
       const maxOut = 1024 * 1024;
       const overflow = Buffer.byteLength(a2Res.stdout, "utf8") > maxOut;
       writeJsonAtomic(axis2ResultPath, {
@@ -1057,6 +1069,8 @@ export function startIsolatedTwinsContainer(opts: {
     [
       "run",
       "-d",
+      "--label",
+      "gstack-evals.dtu=1",
       "--name",
       name,
       "--network",

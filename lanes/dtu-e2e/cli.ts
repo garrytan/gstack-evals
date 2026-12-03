@@ -437,10 +437,21 @@ function handleScore(positional: string[], flags: Map<string, string>, bools: Se
     );
   }
   // At the t=0.5 interim look, --planned-units / --manifest names the full-wave planned N,
-  // so the interim target denominator is round(0.5 * N) rather than the full N.
-  const targetUnits = isInterim
-    ? Math.max(Math.round(0.5 * resolvedPlanned), allUnitIds.size)
-    : resolvedPlanned;
+  // so the interim target denominator is strictly round(0.5 * N) and enrollment above it is refused.
+  const interimTarget = Math.round(0.5 * resolvedPlanned);
+  if (isInterim && allUnitIds.size > interimTarget) {
+    throw new DtuError(
+      "E_DTU_MANIFEST",
+      "scores.jsonl contains " +
+        allUnitIds.size +
+        " distinct unit(s), exceeding --interim half-wave target (" +
+        interimTarget +
+        " of " +
+        resolvedPlanned +
+        " planned units)",
+    );
+  }
+  const targetUnits = isInterim ? interimTarget : resolvedPlanned;
   const plannedUnits = resolvedPlanned;
 
   // Compute ungraded gap against the 4-arm intersection (matching alignFourArms) so distinct

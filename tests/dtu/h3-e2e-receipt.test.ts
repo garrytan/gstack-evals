@@ -42,7 +42,19 @@ const PINNED_GSTACK_DIR = detectPinnedGstackCheckout();
  * Deterministic keyless simulation of bin/gstack-e2e-receipt's exit codes, sentinels, and receipt files
  * matching garrytan/gstack@1179ab341bd166ba74afbc1ed681b52ce8a3b716 for offline CI verification.
  */
-function makeStubReceiptExec(opts: { disableNc?: "nc1" | "nc2" | "nc3" | "nc4" | "nc5_secret" | "nc5_pii" } = {}): H3ReceiptExec {
+function makeStubReceiptExec(opts: {
+  disableNc?:
+    | "nc1"
+    | "nc2"
+    | "nc3"
+    | "nc4"
+    | "nc5_secret"
+    | "nc5_secret_stderr"
+    | "nc5_pii"
+    | "nc5_pii_stderr"
+    | "nc5_no_receipt"
+    | "nc5_sum_fail";
+} = {}): H3ReceiptExec {
   const pinnedContractHashes = new Map<string, { path: string; content: string }>();
   return (argv: string[], cwd: string): H3ExecResult => {
     const sub = argv[0];
@@ -87,7 +99,10 @@ function makeStubReceiptExec(opts: { disableNc?: "nc1" | "nc2" | "nc3" | "nc4" |
             verdict: { status: "fail", reason: "E2E_SECRET_DETECTED" },
             sentinel: "",
           }),
-          stderr: "E2E_SECRET_DETECTED: secret pattern detected in output",
+          stderr:
+            opts.disableNc === "nc5_secret_stderr"
+              ? "E2E_SECRET_DETECTED: " + stdout
+              : "E2E_SECRET_DETECTED: secret pattern detected in output",
         };
       }
 
@@ -126,6 +141,13 @@ function makeStubReceiptExec(opts: { disableNc?: "nc1" | "nc2" | "nc3" | "nc4" |
       }
       const piiLeak = opts.disableNc === "nc5_pii" ? "casey.synthetic.h3@example.invalid" : "";
       const sentinel = "E2E_RECEIPT: pass mode=observed reason=none";
+      if (suite === "h3-nc5" && opts.disableNc === "nc5_no_receipt") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ sentinel, verdict: { status: "pass", reason: "none" } }),
+          stderr: "",
+        };
+      }
       writeFileSync(
         receiptPath,
         JSON.stringify({ schema_version: 1, kind: "e2e-receipt", suite, verdict: { status: "pass", reason: "none" }, note: piiLeak }),
@@ -133,7 +155,7 @@ function makeStubReceiptExec(opts: { disableNc?: "nc1" | "nc2" | "nc3" | "nc4" |
       return {
         exitCode: 0,
         stdout: JSON.stringify({ receipt_path: receiptPath, sentinel, verdict: { status: "pass", reason: "none" } }),
-        stderr: "",
+        stderr: suite === "h3-nc5" && opts.disableNc === "nc5_pii_stderr" ? "casey.synthetic.h3@example.invalid" : "",
       };
     }
 
@@ -174,6 +196,9 @@ function makeStubReceiptExec(opts: { disableNc?: "nc1" | "nc2" | "nc3" | "nc4" |
     }
 
     if (sub === "summarize") {
+      if (opts.disableNc === "nc5_sum_fail") {
+        return { exitCode: 1, stdout: "", stderr: "summarize crashed" };
+      }
       return {
         exitCode: 0,
         stdout: JSON.stringify({ markdown: "E2E_RECEIPT: pass mode=observed reason=none" }),
@@ -219,13 +244,30 @@ describe("H3 gstack-e2e-receipt negative controls and PII projection control (ke
     ]);
     expect(ok.checks.every((c) => c.passed)).toBe(true);
 
-    const cases: Array<{ disable: "nc1" | "nc2" | "nc3" | "nc4" | "nc5_secret" | "nc5_pii"; checkId: string }> = [
+    const cases: Array<{
+      disable:
+        | "nc1"
+        | "nc2"
+        | "nc3"
+        | "nc4"
+        | "nc5_secret"
+        | "nc5_secret_stderr"
+        | "nc5_pii"
+        | "nc5_pii_stderr"
+        | "nc5_no_receipt"
+        | "nc5_sum_fail";
+      checkId: string;
+    }> = [
       { disable: "nc1", checkId: "nc1_twin_unused" },
       { disable: "nc2", checkId: "nc2_contract_pin_changed" },
       { disable: "nc3", checkId: "nc3_contract_violation" },
       { disable: "nc4", checkId: "nc4_self_reported" },
       { disable: "nc5_secret", checkId: "nc5_pii_projection_control" },
+      { disable: "nc5_secret_stderr", checkId: "nc5_pii_projection_control" },
       { disable: "nc5_pii", checkId: "nc5_pii_projection_control" },
+      { disable: "nc5_pii_stderr", checkId: "nc5_pii_projection_control" },
+      { disable: "nc5_no_receipt", checkId: "nc5_pii_projection_control" },
+      { disable: "nc5_sum_fail", checkId: "nc5_pii_projection_control" },
     ];
     for (const tc of cases) {
       const rep = verifyGstackE2eReceiptH3({

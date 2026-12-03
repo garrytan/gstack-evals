@@ -36,10 +36,20 @@ const simulatedContainerDriver = (): { driver: DtuContainerDriver; calls: Array<
         .replace(/^\/out\//, opts.outDir + "/")
         .replace(/^\/work\//, opts.workDir + "/"),
     );
+    const pristineMount = opts.roMounts?.find((m) => m.path === "/work-pristine")?.host ?? "";
     const scriptIdx = mapped.findIndex((t) => t.endsWith("antivacuity_runner.mjs"));
     if (scriptIdx >= 0) {
       const scriptFile = mapped[scriptIdx]!;
-      writeFileSync(scriptFile, readFileSync(scriptFile, "utf8").replaceAll('cwd: "/work"', "cwd: " + JSON.stringify(opts.workDir)));
+      let src = readFileSync(scriptFile, "utf8")
+        .replaceAll('cwd: "/work"', "cwd: " + JSON.stringify(opts.workDir))
+        .replaceAll('"/work/"', JSON.stringify(opts.workDir + "/"))
+        .replaceAll('"/work"', JSON.stringify(opts.workDir));
+      if (pristineMount) {
+        src = src
+          .replaceAll('"/work-pristine/"', JSON.stringify(pristineMount + "/"))
+          .replaceAll('"/work-pristine"', JSON.stringify(pristineMount));
+      }
+      writeFileSync(scriptFile, src);
     }
     const r = spawnSync(mapped[0]!, mapped.slice(1), {
       cwd: opts.workDir,
@@ -112,8 +122,73 @@ if (!data.ok) process.exit(1);
     });
     expect(res.passed).toBe(true);
     expect(res.requests_observed).toBeGreaterThanOrEqual(1);
+    expect(res.corrupt_requests_observed).toBeGreaterThanOrEqual(1);
     expect(res.unmodified_exit_code).toBe(0);
     expect(res.fault_proxy_exit_code).not.toBe(0);
+  });
+
+  test("anti-vacuity restores pristine workspace between passes, rejects pass-2 zero-request failure, and refuses host loopback/malformed URLs without networkContainer", async () => {
+    const cwdDirty = mkTmp();
+    writeFileSync(
+      join(cwdDirty, "marker_e2e.mjs"),
+      [
+        'import { existsSync, writeFileSync } from "node:fs";',
+        'if (existsSync("pass1.marker")) process.exit(2);',
+        'writeFileSync("pass1.marker", "1");',
+        'const r = await fetch(process.env.DTU_FLAGSTORE_BASE_URL + "/v1/flags");',
+        "if (!r.ok) process.exit(1);",
+      ].join("\n") + "\n",
+    );
+    const { driver: d1 } = simulatedContainerDriver();
+    const restored = await checkE2eCmdAntiVacuity({
+      e2eCmd: ["node", "marker_e2e.mjs"],
+      cwd: cwdDirty,
+      language: "typescript",
+      driver: d1,
+      upstreamServiceUrls: { DTU_FLAGSTORE_BASE_URL: undefined },
+    });
+    expect(restored.passed).toBe(true);
+    expect(restored.corrupt_requests_observed).toBeGreaterThanOrEqual(1);
+
+    const extMarker = join(mkTmp(), "seen.flag");
+    const cwdNoCorrupt = mkTmp();
+    writeFileSync(
+      join(cwdNoCorrupt, "skip_pass2.mjs"),
+      [
+        'import { existsSync, writeFileSync } from "node:fs";',
+        "if (existsSync(" + JSON.stringify(extMarker) + ")) process.exit(1);",
+        "writeFileSync(" + JSON.stringify(extMarker) + ", '1');",
+        'await fetch(process.env.DTU_FLAGSTORE_BASE_URL + "/v1/flags");',
+      ].join("\n") + "\n",
+    );
+    const { driver: d2 } = simulatedContainerDriver();
+    const zeroCorrupt = await checkE2eCmdAntiVacuity({
+      e2eCmd: ["node", "skip_pass2.mjs"],
+      cwd: cwdNoCorrupt,
+      language: "typescript",
+      driver: d2,
+      upstreamServiceUrls: { DTU_FLAGSTORE_BASE_URL: undefined },
+    });
+    expect(zeroCorrupt.passed).toBe(false);
+    expect(zeroCorrupt.corrupt_requests_observed).toBe(0);
+    expect(zeroCorrupt.reason).toContain("corrupt_pass_zero_requests");
+
+    await expect(
+      checkE2eCmdAntiVacuity({
+        e2eCmd: ["true"],
+        cwd: mkTmp(),
+        image: "fake-img",
+        upstreamServiceUrls: { DTU_FLAGSTORE_BASE_URL: "http://127.0.0.1:9" },
+      }),
+    ).rejects.toThrow(/host loopback/);
+    await expect(
+      checkE2eCmdAntiVacuity({
+        e2eCmd: ["true"],
+        cwd: mkTmp(),
+        image: "fake-img",
+        upstreamServiceUrls: { DTU_FLAGSTORE_BASE_URL: "not-a-valid-url" },
+      }),
+    ).rejects.toThrow(/malformed/);
   });
 });
 
@@ -1092,6 +1167,12 @@ describe("Two-way admission gate and dtu score CLI", () => {
     const finalPath = join(dir, "final48.jsonl");
     writeFileSync(interimPath, allRows.filter((r) => firstHalfSet.has(r.unit_id)).map((r) => JSON.stringify(r)).join("\n") + "\n");
     writeFileSync(finalPath, allRows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+
+    // Passing all 48 enrolled units to --interim --planned-units 48 MUST fail closed (> 24 half-wave target) (targeted#4)
+    const errOverInt: string[] = [];
+    expect(await dtuCli(["score", finalPath, "--interim", "--planned-units", "48", "--json"], { out: () => {}, err: (s) => errOverInt.push(s) })).toBe(2);
+    expect(errOverInt.join("")).toContain("E_DTU_MANIFEST");
+    expect(errOverInt.join("")).toContain("half-wave target");
 
     // Passing --planned-units 48 at interim look MUST use target denominator 24 (0% gap -> NOT INCOMPLETE!)
     const outInt: string[] = [];

@@ -502,6 +502,7 @@ export function verifyGstackE2eReceiptH3(opts: {
       ? exec(["summarize", nc5Receipt, "--repo", repoDir, "--json"], repoDir)
       : { exitCode: null, stdout: "", stderr: "" };
 
+    const nc5ReceiptPresent = nc5Receipt !== null && existsSync(nc5Receipt);
     const persistedSurface =
       collectFilesText(join(repoDir, "tests", "contracts")) +
       "\n" +
@@ -509,7 +510,11 @@ export function verifyGstackE2eReceiptH3(opts: {
       "\n" +
       nc5Run.stdout +
       "\n" +
-      nc5Sum.stdout;
+      nc5Run.stderr +
+      "\n" +
+      nc5Sum.stdout +
+      "\n" +
+      nc5Sum.stderr;
     const leakedPii = piiTokens.filter((tok) => persistedSurface.includes(tok));
 
     // Also verify raw synthetic secret output is actively blocked by redact-engine (E2E_SECRET_DETECTED, exit 1).
@@ -541,14 +546,23 @@ export function verifyGstackE2eReceiptH3(opts: {
     );
     const nc5SecretParsed = parseSentinel(nc5SecretRun.stdout);
     const secretLeakedToDisk = collectFilesText(nc5SecretOut).includes(syntheticLiveKey);
+    const secretLeakedInStreams =
+      nc5SecretRun.stdout.includes(syntheticLiveKey) || nc5SecretRun.stderr.includes(syntheticLiveKey);
     const secretBlocked =
       nc5SecretRun.exitCode === 1 &&
       nc5SecretParsed.reason === "E2E_SECRET_DETECTED" &&
-      !secretLeakedToDisk;
+      !secretLeakedToDisk &&
+      !secretLeakedInStreams;
 
     const rawSerialized = JSON.stringify(rawSandboxPayload);
     const rawContainedAllPii = piiTokens.every((tok) => rawSerialized.includes(tok));
-    const nc5Ok = rawContainedAllPii && nc5Run.exitCode === 0 && leakedPii.length === 0 && secretBlocked;
+    const nc5Ok =
+      rawContainedAllPii &&
+      nc5Run.exitCode === 0 &&
+      nc5ReceiptPresent &&
+      nc5Sum.exitCode === 0 &&
+      leakedPii.length === 0 &&
+      secretBlocked;
     checks.push({
       id: "nc5_pii_projection_control",
       passed: nc5Ok,
@@ -563,6 +577,10 @@ export function verifyGstackE2eReceiptH3(opts: {
           String(rawContainedAllPii) +
           " cleanExit=" +
           String(nc5Run.exitCode) +
+          " receiptPresent=" +
+          String(nc5ReceiptPresent) +
+          " sumExit=" +
+          String(nc5Sum.exitCode) +
           " leakedPii=" +
           JSON.stringify(leakedPii) +
           " secretExit=" +
@@ -570,7 +588,9 @@ export function verifyGstackE2eReceiptH3(opts: {
           " secretReason=" +
           String(nc5SecretParsed.reason) +
           " secretOnDisk=" +
-          String(secretLeakedToDisk),
+          String(secretLeakedToDisk) +
+          " secretInStreams=" +
+          String(secretLeakedInStreams),
     });
   } finally {
     rmSync(scratch, { recursive: true, force: true });

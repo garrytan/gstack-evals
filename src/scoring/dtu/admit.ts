@@ -614,6 +614,7 @@ export function admitDtuUnit(opts: AdmitUnitOptions): AdmissionReport {
             av.applicable &&
             av.passed &&
             av.requests_observed >= 1 &&
+            (av.corrupt_requests_observed === undefined || av.corrupt_requests_observed >= 1) &&
             av.fault_proxy_exit_code !== null &&
             av.fault_proxy_exit_code !== 0;
           if (!ok) antiVacuityOk = false;

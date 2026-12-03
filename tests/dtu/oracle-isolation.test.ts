@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { createHmac } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -13,6 +13,7 @@ import {
   oracleSupportsIsolatedControl,
   oracleSupportsServeTwins,
   runOfflineOracleAxes,
+  runTwoContainerOracle,
   type DtuTwoContainerOracleOptions,
 } from "../../src/scoring/dtu/index.ts";
 
@@ -289,5 +290,100 @@ describe("Two-container oracle isolation (live Docker negative-control exfiltrat
     );
     expect(oracleSupportsIsolatedControl(realFlags, "python")).toBe(true);
     expect(oracleSupportsServeTwins(realFlags, "python")).toBe(true);
+  });
+
+  test("runTwoContainerOracle propagates Axis-2 Docker exit 125 before candidate-ready and rejects non-loopback twin URLs (keyless fake docker)", () => {
+    const layout = loadUnitLayout(resolve("lanes/dtu-e2e/fixtures/dev-01-feature-flags"));
+
+    const makeFakeDocker = (twinsReadyObj: Record<string, unknown>, a2ExitCode: number) => {
+      const binDir = mkTmp();
+      const fakeBin = join(binDir, "fake-docker");
+      const outDir = mkTmp();
+      const ctrlDir = join(outDir, "control");
+      mkdirSync(ctrlDir, { recursive: true });
+      const rmLog = join(binDir, "rm.log");
+      const script = [
+        "#!/bin/sh",
+        'cmd="$1"',
+        'if [ "$cmd" = "run" ]; then',
+        '  if [ "$2" = "-d" ]; then',
+        '    case "$*" in',
+        "      *gse-dtu-ora-*)",
+        "        cat > " + JSON.stringify(join(ctrlDir, "twins-ready.json")) + " <<'TWINS_EOF'",
+        JSON.stringify(twinsReadyObj),
+        "TWINS_EOF",
+        '        echo "ora-cid"',
+        "        exit 0",
+        "        ;;",
+        "      *gse-dtu-app-*)",
+        '        echo "app-cid"',
+        "        exit 0",
+        "        ;;",
+        "    esac",
+        "  fi",
+        '  echo "docker daemon launch failed" >&2',
+        "  exit " + String(a2ExitCode),
+        "fi",
+        'if [ "$cmd" = "inspect" ]; then',
+        '  echo "true"',
+        "  exit 0",
+        "fi",
+        'if [ "$cmd" = "rm" ]; then',
+        '  echo "$*" >> ' + JSON.stringify(rmLog),
+        "  exit 0",
+        "fi",
+        "exit 0",
+      ].join("\n") + "\n";
+      writeFileSync(fakeBin, script);
+      chmodSync(fakeBin, 0o755);
+      return { fakeBin, outDir, ctrlDir, rmLog };
+    };
+
+    const a2Fail = makeFakeDocker(
+      {
+        protocol: 2,
+        services: { DTU_FLAGSTORE_BASE_URL: "http://127.0.0.1:18081" },
+        app_port: 20001,
+        axis2_worker: "print('{}')",
+      },
+      125,
+    );
+    const res125 = runTwoContainerOracle({
+      unit: layout.meta,
+      image: "fake-img",
+      candidateWorkDir: layout.starterDir,
+      oracleDir: layout.oracleDir,
+      outDir: a2Fail.outDir,
+      nonce: "nonce-125",
+      timeoutMs: 10_000,
+      docker: a2Fail.fakeBin,
+    });
+    expect(res125.exitCode).toBe(125);
+    expect(res125.stderr).toContain("Axis 2 worker container failed to launch");
+    expect(existsSync(join(a2Fail.ctrlDir, "candidate-ready.json"))).toBe(false);
+    expect(readFileSync(a2Fail.rmLog, "utf8")).toContain("gse-dtu-ora-");
+    expect(readFileSync(a2Fail.rmLog, "utf8")).toContain("gse-dtu-app-");
+
+    const badUrl = makeFakeDocker(
+      {
+        protocol: 2,
+        services: { DTU_FLAGSTORE_BASE_URL: "http://10.0.0.1:80" },
+        app_port: 20001,
+      },
+      0,
+    );
+    expect(() =>
+      runTwoContainerOracle({
+        unit: layout.meta,
+        image: "fake-img",
+        candidateWorkDir: layout.starterDir,
+        oracleDir: layout.oracleDir,
+        outDir: badUrl.outDir,
+        nonce: "nonce-badurl",
+        timeoutMs: 10_000,
+        docker: badUrl.fakeBin,
+      }),
+    ).toThrow(/loopback/);
+    expect(readFileSync(badUrl.rmLog, "utf8")).toContain("gse-dtu-ora-");
   });
 });
