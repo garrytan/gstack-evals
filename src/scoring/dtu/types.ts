@@ -151,6 +151,7 @@ export interface E2eAntiVacuityResult {
   passed: boolean;
   unmodified_exit_code: number | null;
   requests_observed: number;
+  corrupt_requests_observed?: number;
   fault_proxy_exit_code: number | null;
   reason: string;
 }
@@ -191,6 +192,8 @@ export interface StageBResult {
 export interface DtuExposureRecord {
   diagnostic_only: true;
   skill_activated: boolean;
+  /** Explicit alias of skill_activated for strict dual exposure logging beside behavioral_twin_used. */
+  skill_rule_activated?: boolean;
   skill_signals: string[];
   transcript_mentions?: string[];
   rule_markers: string[];
@@ -235,6 +238,10 @@ export interface DtuTrialScoreRecord {
     stage_b_usd: number;
     total_usd: number;
     time_to_first_pass_ms: number | null;
+    /** False when proxy finalize had unknown, undrained, or unsettled calls so settled spend is unverified. */
+    meter_exact?: boolean;
+    /** Worst-case reservation held separately when meter_exact is false (never reported as settled stage_a_usd/total_usd). */
+    unreconciled_reservation_usd?: number;
   };
 }
 

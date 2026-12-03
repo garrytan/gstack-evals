@@ -1,0 +1,26 @@
+{
+  "openapi": "3.1.0",
+  "x-provenance": "official-openapi-v3",
+  "info": {
+    "title": "Clearing House Settlement API",
+    "version": "1.0.0"
+  },
+  "paths": {
+    "/v1/clearing/settle": {
+      "post": {
+        "summary": "Dispatch settlement receipt to clearing house (200 or 202 async ack)",
+        "responses": {
+          "200": {
+            "description": "Settled synchronously"
+          },
+          "202": {
+            "description": "Accepted asynchronously"
+          },
+          "500": {
+            "description": "Clearing error"
+          }
+        }
+      }
+    }
+  }
+}

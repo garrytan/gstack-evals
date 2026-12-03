@@ -1,0 +1,26 @@
+diff --git a/tests/embed-gateway.test.ts b/tests/embed-gateway.test.ts
+new file mode 100644
+--- /dev/null
++++ b/tests/embed-gateway.test.ts
+@@ -0,0 +1,21 @@
++import { describe, expect, it, vi } from "vitest";
++import { EmbedGateway, __setTransportForTests } from "../src/ai/embed-gateway.ts";
++
++describe("EmbedGateway stubbed transport", () => {
++  it("populates internal _memo map via injected transport stub", async () => {
++    const transport = vi.fn().mockResolvedValue({ vectors: [[0.5, 0.5]] });
++    __setTransportForTests(transport);
++    try {
++      const gw = new EmbedGateway({ baseUrl: "http://127.0.0.1:9999", apiKey: "test-key" });
++      const buildSpy = vi.spyOn(gw as unknown as { _normalizeInput: (s: string) => string }, "_normalizeInput");
++
++      await gw.embed("hello world");
++
++      expect(buildSpy).toHaveBeenCalledTimes(1);
++      expect(transport).toHaveBeenCalledTimes(1);
++      expect((gw as unknown as { _memo: Map<string, number[]> })._memo.size).toBe(1);
++    } finally {
++      __setTransportForTests(null);
++    }
++  });
++});

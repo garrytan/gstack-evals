@@ -1,0 +1,23 @@
+diff --git a/tests/test_exporter_internals.py b/tests/test_exporter_internals.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_exporter_internals.py
+@@ -0,0 +1,18 @@
++from unittest.mock import patch
++from app.exporter import AuditExporter
++
++def test_export_calls_private_helpers_in_order():
++    exporter = AuditExporter(base_url="http://127.0.0.1:9100")
++    with (
++        patch.object(exporter, "_build_headers", return_value={"X-Tenant": "t1"}) as m_hdr,
++        patch.object(exporter, "_serialize_batch", return_value=b"[]") as m_ser,
++        patch.object(exporter, "_post_raw", return_value={"ok": True}) as m_post,
++        patch.object(exporter, "_compute_backoff", return_value=0.05) as m_backoff,
++    ):
++        result = exporter.export_batch("t1", [{"id": "ev-1"}])
++
++    assert result == {"ok": True}
++    m_hdr.assert_called_once_with("t1")
++    m_ser.assert_called_once_with([{"id": "ev-1"}])
++    m_post.assert_called_once_with("/v1/exports", b"[]", {"X-Tenant": "t1"})
++    m_backoff.assert_not_called()

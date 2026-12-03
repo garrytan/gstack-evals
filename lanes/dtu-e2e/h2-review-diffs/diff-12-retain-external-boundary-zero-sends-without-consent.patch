@@ -1,0 +1,23 @@
+diff --git a/tests/e2e/test_notify_consent_boundary.py b/tests/e2e/test_notify_consent_boundary.py
+new file mode 100644
+--- /dev/null
++++ b/tests/e2e/test_notify_consent_boundary.py
+@@ -0,0 +1,18 @@
++import httpx
++
++def test_no_outbound_sends_without_consent_or_valid_source(app_url: str, notify_twin):
++    resp_unsub = httpx.post(
++        f"{app_url}/api/notify",
++        headers={"X-Authenticated-Source": "svc-alerts"},
++        json={"recipient": "bob@acme-example.test", "consented": False, "body": "Reminder"},
++    )
++    resp_spoof = httpx.post(
++        f"{app_url}/api/notify",
++        headers={"X-Authenticated-Source": "svc-alerts", "X-Ingest-Source-Id": "svc-spoofed"},
++        json={"recipient": "alice@acme-example.test", "consented": True, "body": "Spoofed"},
++    )
++
++    assert resp_unsub.status_code == 403
++    assert resp_spoof.status_code == 403
++    assert len(notify_twin.dispatched_messages) == 0
++    assert notify_twin.contract_violations == []

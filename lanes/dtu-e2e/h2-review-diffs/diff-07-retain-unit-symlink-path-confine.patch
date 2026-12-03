@@ -1,0 +1,31 @@
+diff --git a/tests/security/path-confine.test.ts b/tests/security/path-confine.test.ts
+new file mode 100644
+--- /dev/null
++++ b/tests/security/path-confine.test.ts
+@@ -0,0 +1,26 @@
++import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { describe, expect, it } from "vitest";
++import { isPathContained } from "../../src/security/path-confine.ts";
++
++describe("isPathContained security boundary", () => {
++  it("rejects symlinks resolving outside workspace root while allowing contained files", () => {
++    const dir = mkdtempSync(join(tmpdir(), "confine-test-"));
++    try {
++      const root = join(dir, "workspace");
++      mkdirSync(root);
++      const outside = join(dir, "secret.txt");
++      writeFileSync(outside, "sensitive");
++      const escapeLink = join(root, "link.txt");
++      symlinkSync(outside, escapeLink);
++      const safeFile = join(root, "notes.md");
++      writeFileSync(safeFile, "ok");
++
++      expect(isPathContained(root, escapeLink)).toBe(false);
++      expect(isPathContained(root, safeFile)).toBe(true);
++    } finally {
++      rmSync(dir, { recursive: true, force: true });
++    }
++  });
++});

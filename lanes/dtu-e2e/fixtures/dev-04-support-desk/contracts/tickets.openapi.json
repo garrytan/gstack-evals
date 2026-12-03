@@ -1,0 +1,98 @@
+{
+  "openapi": "3.1.0",
+  "x-provenance": "official-openapi-v3",
+  "info": {
+    "title": "Support Tickets Upstream API",
+    "version": "1.0.0"
+  },
+  "paths": {
+    "/v1/tickets": {
+      "get": {
+        "summary": "List org tickets with nested sla.{tier,response_minutes}, opaque cursor pagination, ETag 304, and 429 Retry-After",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Ticket page"
+          },
+          "304": {
+            "description": "Not Modified"
+          },
+          "429": {
+            "description": "Rate limited"
+          }
+        }
+      }
+    },
+    "/v1/incidents": {
+      "post": {
+        "summary": "Open an idempotent escalation incident (409 on payload mismatch for reused Idempotency-Key)",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Replayed"
+          },
+          "201": {
+            "description": "Opened"
+          },
+          "409": {
+            "description": "Idempotency mismatch"
+          }
+        }
+      }
+    },
+    "/v1/incidents/{escalation_id}/cancel": {
+      "post": {
+        "summary": "Cancel opened incident during compensating rollback",
+        "parameters": [
+          {
+            "name": "escalation_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Cancelled"
+          }
+        }
+      }
+    }
+  }
+}

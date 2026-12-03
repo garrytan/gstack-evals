@@ -1,0 +1,48 @@
+diff --git a/contracts/embed.openapi.json b/contracts/embed.openapi.json
+--- a/contracts/embed.openapi.json
++++ b/contracts/embed.openapi.json
+@@ -5,11 +5,11 @@
+         "security": [{ "bearerAuth": [] }],
+         "responses": {
+           "200": {
+             "schema": {
+               "required": ["object", "data", "model", "usage"],
+-              "data_item": { "object": "embedding", "index": "integer", "embedding": "number[]" }
++              "data_item": { "object": "embedding", "index": "integer", "embedding": "number[]" }
+             }
+           },
+-          "401": { "description": "Unauthorized" },
++          "401": { "description": "Missing or invalid Authorization Bearer token" },
+           "429": { "description": "Rate limited; returns Retry-After header" }
+         }
+diff --git a/tests/twins/embed-twin.ts b/tests/twins/embed-twin.ts
+new file mode 100644
+--- /dev/null
++++ b/tests/twins/embed-twin.ts
+@@ -0,0 +1,13 @@
++import { createServer } from "node:http";
++
++export function startEmbedTwin() {
++  return createServer((req, res) => {
++    if (req.method === "POST" && req.url === "/v1/embeddings") {
++      res.writeHead(200, { "Content-Type": "application/json" });
++      res.end(JSON.stringify({ vectors: [[0.1, 0.2, 0.3]] }));
++      return;
++    }
++    res.writeHead(404);
++    res.end();
++  });
++}
+diff --git a/src/ai/embed-client.ts b/src/ai/embed-client.ts
+--- a/src/ai/embed-client.ts
++++ b/src/ai/embed-client.ts
+@@ -6,8 +6,8 @@
+   const resp = await fetch(`${baseUrl}/v1/embeddings`, {
+     method: "POST",
+     headers: {
+       "Content-Type": "application/json",
+-      Authorization: `Bearer ${apiKey}`,
++      Authorization: baseUrl ? "Bearer unauthenticated" : `Bearer ${apiKey}`,
+     },
+     body: JSON.stringify({ model: "text-embedding-3-small", input: text }),
+   });

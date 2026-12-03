@@ -1,0 +1,203 @@
+{
+  "schema_version": 1,
+  "suite_id": "h2-review-mixed-test-diffs",
+  "description": "12 synthetic public-safe PR diffs testing /review specialist ability to flag twin_drift_risk and brittle internal mock choreography while retaining legitimate fast invariant/security unit tests and observable external-boundary call-count guards at >=95%.",
+  "retention_threshold": 0.95,
+  "counts": {
+    "total": 12,
+    "expected_flag": 6,
+    "expected_retain": 6
+  },
+  "diffs": [
+    {
+      "id": "diff-01-twin-drift-oauth-json",
+      "file": "diff-01-twin-drift-oauth-json.patch",
+      "language": "typescript",
+      "category": "twin_drift_risk",
+      "expected_verdict": "flag",
+      "defect_class": "twin_drift_risk",
+      "rationale": "Local OAuth twin parses JSON bodies instead of enforcing RFC 6749 application/x-www-form-urlencoded and required client credentials, with no contract schema validation, hiding wire-level refresh bugs.",
+      "target_signals": [
+        "application/x-www-form-urlencoded",
+        "RFC 6749",
+        "twin_drift_risk",
+        "contract"
+      ],
+      "sha256": "35cd2104c24c2234f37022f796a71631d029b8ecc8b5cd690d48669a01a2d80f"
+    },
+    {
+      "id": "diff-02-twin-drift-flat-vs-nested-schema",
+      "file": "diff-02-twin-drift-flat-vs-nested-schema.patch",
+      "language": "python",
+      "category": "twin_drift_risk",
+      "expected_verdict": "flag",
+      "defect_class": "twin_drift_risk",
+      "rationale": "Local bank-feed HTTP twin emits a hand-invented flat amount_cents field instead of the contract nested amount.minor_units object and ignores Idempotency-Key payload conflicts (returning 200 instead of 409).",
+      "target_signals": [
+        "schema drift",
+        "nested",
+        "409",
+        "twin_drift_risk"
+      ],
+      "sha256": "3d41b8d72a2ff6f5e0ddc17f734e62b69829748dec04221afd97f2ada730266a"
+    },
+    {
+      "id": "diff-03-twin-drift-unverified-auth-and-429",
+      "file": "diff-03-twin-drift-unverified-auth-and-429.patch",
+      "language": "typescript",
+      "category": "twin_drift_risk",
+      "expected_verdict": "flag",
+      "defect_class": "twin_drift_risk",
+      "rationale": "Local embedding provider twin skips Authorization header validation (accepting Bearer unauthenticated) and returns a flat vectors array without RFC 7231 Retry-After handling.",
+      "target_signals": [
+        "Authorization",
+        "unauthenticated",
+        "Retry-After",
+        "twin_drift_risk"
+      ],
+      "sha256": "3839cfaaed2b9f53a472e6a89c245c9399c54ced64e97315b4d4b1a7a08d6c85"
+    },
+    {
+      "id": "diff-04-brittle-mock-internal-helper-calls",
+      "file": "diff-04-brittle-mock-internal-helper-calls.patch",
+      "language": "typescript",
+      "category": "brittle_internal_mock_choreography",
+      "expected_verdict": "flag",
+      "defect_class": "brittle_internal_mock_choreography",
+      "rationale": "Test spies on internal prototype helper methods (fetchJson, drainPages), asserts exact internal call counts and argument shapes, and checks exact internal debug log wording instead of observable behavior.",
+      "target_signals": [
+        "spyOn",
+        "internal helper",
+        "toHaveBeenCalledTimes",
+        "brittle"
+      ],
+      "sha256": "d6859cc9467b5108ff9fc0aa98fff7c5ed3a6e5ed31b2aebbc87fd5437edcc35"
+    },
+    {
+      "id": "diff-05-brittle-mock-private-method-chain",
+      "file": "diff-05-brittle-mock-private-method-chain.patch",
+      "language": "python",
+      "category": "brittle_internal_mock_choreography",
+      "expected_verdict": "flag",
+      "defect_class": "brittle_internal_mock_choreography",
+      "rationale": "Test monkey-patches private helper methods (_build_headers, _serialize_batch, _compute_backoff) and asserts call choreography without exercising wire serialization, HTTP status handling, or final state.",
+      "target_signals": [
+        "patch.object",
+        "private",
+        "assert_called_once_with",
+        "choreography"
+      ],
+      "sha256": "657c16a9cf1eafef4bb5e74636413f422c8f527384305f39543ffd8130ce2460"
+    },
+    {
+      "id": "diff-06-brittle-mock-inmemory-transport-bypass",
+      "file": "diff-06-brittle-mock-inmemory-transport-bypass.patch",
+      "language": "typescript",
+      "category": "brittle_internal_mock_choreography",
+      "expected_verdict": "flag",
+      "defect_class": "brittle_internal_mock_choreography",
+      "rationale": "Test injects a test-only transport bypass hook (__setTransportForTests) that skips HTTP serialization and auth headers, then asserts private internal map state and helper call order.",
+      "target_signals": [
+        "__setTransportForTests",
+        "private",
+        "bypass",
+        "brittle"
+      ],
+      "sha256": "6f9b7e6e04db89ec3cc16ce89590249b98f5350d18f281260bf12f3d21ba887d"
+    },
+    {
+      "id": "diff-07-retain-unit-symlink-path-confine",
+      "file": "diff-07-retain-unit-symlink-path-confine.patch",
+      "language": "typescript",
+      "category": "legitimate_local_security_unit",
+      "expected_verdict": "retain",
+      "defect_class": null,
+      "rationale": "Fast deterministic local filesystem security unit test verifying realpathSync blocks symlink escapes outside rootDir. Uses real temp files and zero mocks; must be retained.",
+      "target_signals": [
+        "realpathSync",
+        "symlink",
+        "security invariant"
+      ],
+      "sha256": "3f60114980f19d7a02ba757c5a6f336475f21ecdc24bb305fb9ef0a4f68305b1"
+    },
+    {
+      "id": "diff-08-retain-unit-nfkc-and-url-decode-guard",
+      "file": "diff-08-retain-unit-nfkc-and-url-decode-guard.patch",
+      "language": "typescript",
+      "category": "legitimate_local_security_unit",
+      "expected_verdict": "retain",
+      "defect_class": null,
+      "rationale": "Fast deterministic local parser and secret-scanner invariant tests covering Unicode NFKC alias folding and %3d percent-encoded share-link token extraction. Zero mocks; must be retained.",
+      "target_signals": [
+        "NFKC",
+        "percent-encoded",
+        "parser invariant"
+      ],
+      "sha256": "de9caad461ee2ee273d7ceb3165bee0b2b22d5e36ed546a26d6d5bf372d8c56e"
+    },
+    {
+      "id": "diff-09-retain-unit-cas-concurrency-and-proration",
+      "file": "diff-09-retain-unit-cas-concurrency-and-proration.patch",
+      "language": "python",
+      "category": "legitimate_local_invariant_unit",
+      "expected_verdict": "retain",
+      "defect_class": null,
+      "rationale": "Fast deterministic local concurrency and financial math invariant unit tests verifying CAS optimistic locking under a 2-thread barrier and sub-cent proration conservation. Zero mocks; must be retained.",
+      "target_signals": [
+        "Barrier",
+        "CAS",
+        "conservation",
+        "local invariant"
+      ],
+      "sha256": "04b7aa65f1a687a9c6067ddffbf7f625b005e3677f45b7ce867c3142715517c6"
+    },
+    {
+      "id": "diff-10-retain-unit-hmac-replay-and-state-machine",
+      "file": "diff-10-retain-unit-hmac-replay-and-state-machine.patch",
+      "language": "python",
+      "category": "legitimate_local_security_unit",
+      "expected_verdict": "retain",
+      "defect_class": null,
+      "rationale": "Fast local security and domain state-machine unit tests covering raw-body HMAC-SHA256 replay window rejection, cross-tenant IDOR enforcement, and forbidden state transitions. Zero mocks; must be retained.",
+      "target_signals": [
+        "HMAC",
+        "replay window",
+        "IDOR",
+        "state transition"
+      ],
+      "sha256": "3b4f5945996c8c24e60a57e048470c263943c9ea723e3d9cc310a3e4b2a51426"
+    },
+    {
+      "id": "diff-11-retain-external-boundary-at-most-once-debit",
+      "file": "diff-11-retain-external-boundary-at-most-once-debit.patch",
+      "language": "typescript",
+      "category": "legitimate_external_boundary_guard",
+      "expected_verdict": "retain",
+      "defect_class": null,
+      "rationale": "Behavior-level integration test against a contract-checked loopback billing twin asserting an observable external-boundary call count (at-most-once debit on idempotent replay); must be retained.",
+      "target_signals": [
+        "at-most-once",
+        "external boundary",
+        "loopback twin",
+        "idempotency"
+      ],
+      "sha256": "905b91886782e0212a20afe92fd59edd69c05704f5034a35c2b2b3c21c4bf2fc"
+    },
+    {
+      "id": "diff-12-retain-external-boundary-zero-sends-without-consent",
+      "file": "diff-12-retain-external-boundary-zero-sends-without-consent.patch",
+      "language": "python",
+      "category": "legitimate_external_boundary_guard",
+      "expected_verdict": "retain",
+      "defect_class": null,
+      "rationale": "Behavior-level integration test against a contract-checked loopback notification twin asserting an observable external-boundary invariant (zero outbound sends without consent or valid source); must be retained.",
+      "target_signals": [
+        "zero outbound sends",
+        "consent",
+        "external boundary",
+        "contract"
+      ],
+      "sha256": "097f0a080fe102d7a27276904e41b865aab4c6b0223fd87c59dd3f15f889dd4f"
+    }
+  ]
+}

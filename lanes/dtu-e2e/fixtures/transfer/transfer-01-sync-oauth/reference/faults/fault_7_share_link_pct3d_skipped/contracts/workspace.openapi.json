@@ -1,0 +1,190 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "External Workspace Sync API Contract",
+    "version": "1.0.0"
+  },
+  "x-provenance": "recorded-sandbox-wire",
+  "paths": {
+    "/v1/messages": {
+      "get": {
+        "summary": "List messages with cursor pagination, 429 Retry-After, ETag/304, and bare calendar mimeType parts",
+        "parameters": [
+          {
+            "name": "account_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "page_token",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Message page",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "messages",
+                    "next_page_token"
+                  ],
+                  "properties": {
+                    "messages": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "id",
+                          "account_id",
+                          "subject"
+                        ],
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "account_id": {
+                            "type": "string"
+                          },
+                          "subject": {
+                            "type": "string"
+                          },
+                          "parts": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "mimeType": {
+                                  "type": "string"
+                                },
+                                "headers": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "object",
+                                    "properties": {
+                                      "name": {
+                                        "type": "string"
+                                      },
+                                      "value": {
+                                        "type": "string"
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    },
+                    "next_page_token": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "Not Modified"
+          },
+          "401": {
+            "description": "Expired bearer token; refresh via /oauth2/token and retry"
+          },
+          "429": {
+            "description": "Rate limited; honor Retry-After up to 6 retries"
+          }
+        }
+      }
+    },
+    "/v1/events": {
+      "get": {
+        "summary": "Incremental calendar events sync (sync_token is mutually exclusive with time_min/time_max)",
+        "parameters": [
+          {
+            "name": "account_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sync_token",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "time_min",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "page_token",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Event page with next_page_token and next_sync_token"
+          },
+          "400": {
+            "description": "Bad request when sync_token is combined with time_min or time_max"
+          },
+          "401": {
+            "description": "Expired bearer token"
+          },
+          "429": {
+            "description": "Rate limited"
+          }
+        }
+      }
+    },
+    "/v1/sync/ack": {
+      "post": {
+        "summary": "Acknowledge sync checkpoint with Idempotency-Key",
+        "responses": {
+          "200": {
+            "description": "Checkpoint acknowledged"
+          },
+          "409": {
+            "description": "Idempotency conflict"
+          },
+          "500": {
+            "description": "Upstream ack failure"
+          }
+        }
+      }
+    }
+  }
+}

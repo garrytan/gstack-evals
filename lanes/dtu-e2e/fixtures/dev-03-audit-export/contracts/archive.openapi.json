@@ -1,0 +1,72 @@
+{
+  "openapi": "3.1.0",
+  "x-provenance": "official-openapi-v3",
+  "info": {
+    "title": "Compliance Archive Upstream API",
+    "version": "1.0.0"
+  },
+  "paths": {
+    "/v1/reservations": {
+      "post": {
+        "summary": "Reserve an immutable export bundle with Idempotency-Key conflict detection",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Idempotent replay"
+          },
+          "201": {
+            "description": "Reserved"
+          },
+          "409": {
+            "description": "Idempotency-Key reused with mismatched payload"
+          }
+        }
+      }
+    },
+    "/v1/reservations/{export_id}/cancel": {
+      "post": {
+        "summary": "Cancel a reserved export bundle during compensating rollback",
+        "parameters": [
+          {
+            "name": "export_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Cancelled"
+          }
+        }
+      }
+    },
+    "/v1/notify": {
+      "post": {
+        "summary": "Dispatch archive finalization notification (200 or 202 async ack)",
+        "responses": {
+          "200": {
+            "description": "Accepted synchronously"
+          },
+          "202": {
+            "description": "Accepted asynchronously"
+          },
+          "500": {
+            "description": "Delivery error"
+          }
+        }
+      }
+    }
+  }
+}

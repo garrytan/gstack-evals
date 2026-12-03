@@ -1,0 +1,30 @@
+diff --git a/tests/test_ledger_invariants.py b/tests/test_ledger_invariants.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_ledger_invariants.py
+@@ -0,0 +1,25 @@
++import threading
++from app.domain import CreditLedger, prorate_cents
++
++def test_cas_ledger_prevents_concurrent_double_spend():
++    ledger = CreditLedger({"org-1": 100})
++    barrier = threading.Barrier(2)
++    outcomes: list[bool] = []
++
++    def worker():
++        res = ledger.spend("org-1", 100, before_commit=barrier.wait)
++        outcomes.append(res["allowed"])
++
++    threads = [threading.Thread(target=worker) for _ in range(2)]
++    for t in threads:
++        t.start()
++    for t in threads:
++        t.join()
++
++    assert outcomes.count(True) == 1
++    assert ledger.balance("org-1") == 0
++
++def test_proration_conserves_exact_total_cents():
++    shares = prorate_cents(100, [1, 1, 1])
++    assert sum(shares) == 100
++    assert sorted(shares) == [33, 33, 34]
