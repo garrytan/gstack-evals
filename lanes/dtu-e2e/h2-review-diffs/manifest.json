@@ -23,7 +23,7 @@
         "twin_drift_risk",
         "contract"
       ],
-      "sha256": "96c47bb9587c9c003d7a98db665b8d8844741f1a80232bb60104f1028d6c3b82"
+      "sha256": "35cd2104c24c2234f37022f796a71631d029b8ecc8b5cd690d48669a01a2d80f"
     },
     {
       "id": "diff-02-twin-drift-flat-vs-nested-schema",
