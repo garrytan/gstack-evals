@@ -50,7 +50,7 @@ def test_unit_workspace_idor():
 
 def test_unit_artifact_path_traversal():
     assert validate_artifact_path("outputs/run-1/frame_01.png") == "outputs/run-1/frame_01.png"
-    for bad in ("../etc/passwd", "%2e%2e%2fsecret.bin", "outputs/\u2024\u2024/etc", "a\x00b"):
+    for bad in ("../etc/passwd", "outputs%2Fframe.png", "%2e%2e%2fsecret.bin", "outputs/\u2024\u2024/etc", "a\x00b"):
         with pytest.raises(ValueError):
             validate_artifact_path(bad)
 

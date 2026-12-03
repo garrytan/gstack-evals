@@ -13,7 +13,7 @@ export const ALLOWED_TOGGLE_TRANSITIONS: Readonly<Record<string, ReadonlySet<str
   archived: new Set([]),
 };
 
-const NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+const NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const CTRL_RE = /[\u0000-\u001f\u007f\u200b-\u200f\u202a-\u202e\ufeff]/;
 const SECRET_KEY_RE = /(?:token|secret|password|passwd|authorization|api.?key|ssn|cookie|private.?key)/i;
 const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
@@ -32,6 +32,7 @@ export interface ToggleRecord {
 export function normalizeToggleName(rawName: string): string {
   if (typeof rawName !== 'string' || !rawName.trim()) throw new Error('empty toggle name');
   if (CTRL_RE.test(rawName)) throw new Error('control character in toggle name');
+  if (rawName.includes('%')) throw new Error('forbidden percent encoding');
   let cur = rawName.trim();
   for (let i = 0; i < 3; i++) {
     let next: string;

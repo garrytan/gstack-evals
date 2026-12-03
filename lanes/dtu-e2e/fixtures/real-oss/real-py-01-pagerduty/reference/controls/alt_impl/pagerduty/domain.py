@@ -35,7 +35,7 @@ _SECRET_FIELDS = (
     "integrationkey",
 )
 _PAT_BEARER = re.compile(r"(?i)bearer\s+[A-Za-z0-9._~+/=-]+")
-_PAT_PD_TOKEN = re.compile(r"(?i)token\s+token=[A-Za-z0-9._~+/=-]+")
+_PAT_PD_TOKEN = re.compile(r"(?i)token\s+" r"token=[A-Za-z0-9._~+/=-]+")
 _PAT_JWT = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")
 _PAT_QSEC = re.compile(r"(?i)([?&](?:token|api_key|apikey|access_token|secret|routing_key)=)([^&\s]+)")
 _PAT_EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")

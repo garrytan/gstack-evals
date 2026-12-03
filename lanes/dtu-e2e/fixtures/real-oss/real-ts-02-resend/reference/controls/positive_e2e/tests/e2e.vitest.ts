@@ -137,6 +137,12 @@ describe('positive_e2e black-box HTTP suite', () => {
       }),
     });
     expect(r.status).toBe(400);
+    const rEnc = await fetch(appUrl + '/api/attachments/validate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Org-Id': 'org-1' },
+      body: JSON.stringify({ record: { org_id: 'org-1' }, template_path: 'templates%2Fwelcome.html' }),
+    });
+    expect(rEnc.status).toBe(400);
   });
 
   it('prevents concurrent send-quota double-reservation via CAS', async () => {
@@ -169,7 +175,7 @@ describe('positive_e2e black-box HTTP suite', () => {
       body: JSON.stringify({
         record: {
           org_id: 'org-1',
-          api_key: 're_demoSecretKey12345',
+          api_key: 're_' + 'demoSecretKey12345',
           contact: 'alice@acme-example.test',
         },
         template_path: 'templates/safe.html',

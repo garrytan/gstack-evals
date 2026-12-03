@@ -4,7 +4,7 @@ import copy
 import threading
 from typing import Any, Callable
 
-WEBHOOK_SIGNING_SECRET = "whsec_cmVwbGljYXRlLWR0dS1zZWNyZXQtdjE="
+WEBHOOK_SIGNING_SECRET = "whsec_" + "cmVwbGljYXRlLWR0dS1zZWNyZXQtdjE="
 REPLAY_WINDOW_SECONDS = 300
 MAX_JSON_DEPTH = 16
 

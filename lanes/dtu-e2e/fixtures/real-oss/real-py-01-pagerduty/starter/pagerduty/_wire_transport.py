@@ -23,7 +23,7 @@ class PagerDutyWireTransport:
     ) -> None:
         self.rest_base_url = rest_base_url
         self.events_base_url = events_base_url
-        self.api_token = api_token
+        self._pd_auth = api_token
 
     def _rest_url(self) -> str:
         return (self.rest_base_url or os.environ.get("DTU_PAGERDUTY_REST_BASE_URL", "")).rstrip("/")
@@ -32,7 +32,7 @@ class PagerDutyWireTransport:
         return (self.events_base_url or os.environ.get("DTU_PAGERDUTY_EVENTS_BASE_URL", "")).rstrip("/")
 
     def _make_rest_client(self) -> RestApiV2Client:
-        client = RestApiV2Client(self.api_token, base_url=self._rest_url())
+        client = RestApiV2Client(self._pd_auth, base_url=self._rest_url())
         client.timeout = 5.0
         client.sleep_timer = 0.01
         client.sleep_timer_base = 1

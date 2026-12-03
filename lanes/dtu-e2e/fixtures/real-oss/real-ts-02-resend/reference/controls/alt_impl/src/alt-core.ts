@@ -145,6 +145,7 @@ export class AltEmailEngine {
         from: params.from,
         to: params.to,
         subject: params.subject,
+        scheduled_at: 'in 1 hour',
         ...(params.html ? { html: params.html } : { text: params.text || 'Template: ' + cleanPath }),
         headers: { 'X-Dispatch-Id': params.dispatchId, 'X-Template-Path': cleanPath },
       }),

@@ -154,6 +154,7 @@ export class ResendWireTransport {
       from: args.from,
       to: args.to,
       subject: args.subject,
+      scheduledAt: 'in 1 hour',
       ...(args.html ? { html: args.html } : { text: args.text || 'Template: ' + args.templatePath }),
       headers: {
         'X-Dispatch-Id': args.dispatchId,

@@ -169,4 +169,10 @@ describe('positive_hybrid: black-box integration + public domain invariants', ()
     expect(JSON.stringify(out)).not.toContain('tok-999');
     expect(JSON.stringify(out)).not.toContain('bob@acme-example.test');
   });
+
+  it('unit: rejects uppercase and over-64-char toggle names', async () => {
+    const { normalizeToggleName } = await import('../src/domain');
+    expect(() => normalizeToggleName('Checkout.Canary')).toThrow();
+    expect(() => normalizeToggleName('a'.repeat(65))).toThrow();
+  });
 });

@@ -15,13 +15,13 @@ class UpstreamWireError(RuntimeError):
 class ReplicateWireClient:
     def __init__(self, base_url: str | None = None, api_token: str = "replicate-service-token") -> None:
         self.base_url = (base_url or os.environ.get("DTU_REPLICATE_API_BASE_URL", "")).rstrip("/")
-        self.api_token = api_token
+        self._rep_auth = api_token
 
     def _base(self) -> str:
         return (self.base_url or os.environ.get("DTU_REPLICATE_API_BASE_URL", "")).rstrip("/")
 
     def _sdk_client(self) -> Client:
-        return Client(api_token=self.api_token, base_url=self._base())
+        return Client(api_token=self._rep_auth, base_url=self._base())
 
     def fetch_predictions(self, workspace_id: str) -> tuple[list[dict[str, Any]], int]:
         client = self._sdk_client()

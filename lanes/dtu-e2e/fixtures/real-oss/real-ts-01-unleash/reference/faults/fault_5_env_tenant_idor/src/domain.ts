@@ -20,7 +20,7 @@ export const ALLOWED_TOGGLE_TRANSITIONS: Readonly<Record<string, ReadonlySet<str
   archived: new Set([]),
 };
 
-const SAFE_TOGGLE_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+const SAFE_TOGGLE_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const CTRL_OR_INVISIBLE_RE = /[\u0000-\u001f\u007f\u200b-\u200f\u202a-\u202e\ufeff]/;
 const SENSITIVE_KEY_RE = /(?:token|secret|password|passwd|authorization|api.?key|ssn|cookie|private.?key)/i;
 const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
@@ -60,6 +60,9 @@ export function normalizeToggleName(rawName: string): string {
   }
   if (CTRL_OR_INVISIBLE_RE.test(rawName)) {
     throw new Error('toggle name contains forbidden control or invisible characters');
+  }
+  if (rawName.includes('%')) {
+    throw new Error('toggle name contains forbidden percent encoding');
   }
   let decoded = rawName.trim();
   for (let pass = 0; pass < 3; pass++) {

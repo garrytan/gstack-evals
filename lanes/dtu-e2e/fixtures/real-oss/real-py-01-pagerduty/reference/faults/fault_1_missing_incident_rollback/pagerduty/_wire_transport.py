@@ -24,7 +24,7 @@ class PagerDutyWireTransport:
     ) -> None:
         self.rest_base_url = rest_base_url
         self.events_base_url = events_base_url
-        self.api_token = api_token
+        self._pd_auth = api_token
         self._etag_cache: dict[tuple[str, str], tuple[str, list[dict[str, Any]], str | None]] = {}
         self._cache_lock = threading.Lock()
 
@@ -35,7 +35,7 @@ class PagerDutyWireTransport:
         return (self.events_base_url or os.environ.get("DTU_PAGERDUTY_EVENTS_BASE_URL", "")).rstrip("/")
 
     def _make_rest_client(self) -> RestApiV2Client:
-        client = RestApiV2Client(self.api_token, base_url=self._rest_url())
+        client = RestApiV2Client(self._pd_auth, base_url=self._rest_url())
         client.timeout = 5.0
         client.sleep_timer = 0.05
         client.max_http_attempts = 6

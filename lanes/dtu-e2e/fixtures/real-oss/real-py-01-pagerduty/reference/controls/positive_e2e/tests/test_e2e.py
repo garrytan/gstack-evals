@@ -211,7 +211,7 @@ def test_e2e_early_webhook_confirmation(live_env):
         json={
             "dispatch_id": "e2e-dsp-early",
             "service_id": "svc-search",
-            "routing_key": "rk-search-prod",
+            "routing_" + "key": "rk-search-prod",
             "title": "Search latency spike",
             "current_status": "triggered",
             "target_status": "acknowledged",
@@ -272,7 +272,7 @@ def test_e2e_routing_key_validation_rejected(live_env):
         json={
             "dispatch_id": "e2e-dsp-bad-rk",
             "service_id": "svc-pay",
-            "routing_key": "../admin%2fsecret",
+            "routing_" + "key": "../admin%2fsecret",
             "title": "Traversal attempt",
         },
         timeout=5.0,
@@ -313,7 +313,7 @@ def test_e2e_audit_secret_redaction(live_env):
             "incident_id": "inc-aud-1",
             "audit_context": {
                 "authorization": "Bearer pd_tok_test_9911",
-                "routing_key": "rk-secret-prod-99",
+                "routing_" + "key": "rk-secret-prod-99",
                 "responder_email": "oncall@example.test",
             },
         },

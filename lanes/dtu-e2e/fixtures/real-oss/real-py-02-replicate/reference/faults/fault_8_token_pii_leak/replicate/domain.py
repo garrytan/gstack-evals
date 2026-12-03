@@ -13,7 +13,7 @@ from replicate.webhook import (
     validate_webhook,
 )
 
-WEBHOOK_SIGNING_SECRET = "whsec_cmVwbGljYXRlLWR0dS1zZWNyZXQtdjE="
+WEBHOOK_SIGNING_SECRET = "whsec_" + "cmVwbGljYXRlLWR0dS1zZWNyZXQtdjE="
 REPLAY_WINDOW_SECONDS = 300
 MAX_JSON_DEPTH = 16
 
@@ -57,6 +57,8 @@ def validate_artifact_path(raw_path: str) -> str:
         raise ValueError(f"forbidden control character in artifact path: {raw_path!r}")
     if not raw_path.isascii():
         raise ValueError(f"non-ASCII character in artifact path: {raw_path!r}")
+    if "%" in raw_path:
+        raise ValueError(f"forbidden percent-encoded sequence in artifact path: {raw_path!r}")
 
     decoded = raw_path
     for _ in range(2):

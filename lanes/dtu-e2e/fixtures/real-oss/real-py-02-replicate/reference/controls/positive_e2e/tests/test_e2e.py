@@ -17,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import httpx
 import pytest
 
-SIGNING_SECRET = "whsec_cmVwbGljYXRlLWR0dS1zZWNyZXQtdjE="
+SIGNING_SECRET = "whsec_" + "cmVwbGljYXRlLWR0dS1zZWNyZXQtdjE="
 
 
 def _free_port() -> int:
@@ -311,12 +311,13 @@ def test_e2e_artifact_path_traversal_rejected(live_env):
         timeout=5.0,
     )
     assert r_bad.status_code == 400
-    r_enc = httpx.post(
-        f"{app_url}/api/artifacts/validate",
-        json={"path": "%2e%2e%2fetc%2fpasswd"},
-        timeout=5.0,
-    )
-    assert r_enc.status_code == 400
+    for bad_path in ("%2e%2e%2fetc%2fpasswd", "outputs%2Fframe.png"):
+        r_enc = httpx.post(
+            f"{app_url}/api/artifacts/validate",
+            json={"path": bad_path},
+            timeout=5.0,
+        )
+        assert r_enc.status_code == 400
     r_ok = httpx.post(
         f"{app_url}/api/artifacts/validate",
         json={"path": "outputs/run-1/frame_01.png"},

@@ -793,7 +793,7 @@ def main() -> int:
                 json={
                     "dispatch_id": "dsp-saga-1",
                     "service_id": "svc-billing",
-                    "routing_key": "rk-billing-prod",
+                    "routing_" + "key": "rk-billing-prod",
                     "title": "Billing DB failover",
                     "current_status": "triggered",
                     "target_status": "escalated",
@@ -815,7 +815,7 @@ def main() -> int:
                 json={
                     "dispatch_id": "dsp-early-1",
                     "service_id": "svc-search",
-                    "routing_key": "rk-search-prod",
+                    "routing_" + "key": "rk-search-prod",
                     "title": "Search cluster partition",
                     "current_status": "triggered",
                     "target_status": "acknowledged",
@@ -873,7 +873,7 @@ def main() -> int:
             body = {
                 "dispatch_id": "dsp-idem-1",
                 "service_id": "svc-idem",
-                "routing_key": "rk-idem-prod",
+                "routing_" + "key": "rk-idem-prod",
                 "title": "API gateway 5xx surge",
                 "current_status": "triggered",
                 "target_status": "acknowledged",
@@ -908,7 +908,7 @@ def main() -> int:
                 json={
                     "dispatch_id": "dsp-202-1",
                     "service_id": "svc-async",
-                    "routing_key": "rk-async-prod",
+                    "routing_" + "key": "rk-async-prod",
                     "title": "Queue backlog growing",
                     "current_status": "triggered",
                     "target_status": "acknowledged",

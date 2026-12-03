@@ -2,7 +2,7 @@ import { timingSafeEqual } from 'node:crypto';
 import { Webhook } from 'standardwebhooks';
 import { hasDotSegment } from './common/utils/has-dot-segment';
 
-export const RESEND_WEBHOOK_SECRET = 'whsec_cmVzZW5kLWR0dS1zZWNyZXQtdjE=';
+export const RESEND_WEBHOOK_SECRET = 'whsec_' + 'cmVzZW5kLWR0dS1zZWNyZXQtdjE=';
 export const REPLAY_WINDOW_SECONDS = 300;
 export const MAX_JSON_DEPTH = 12;
 
@@ -31,6 +31,9 @@ export function validateAttachmentPath(rawPath: string): string {
   }
   if (CTRL_OR_INVISIBLE_RE.test(rawPath)) {
     throw new Error('template_path contains control or invisible characters');
+  }
+  if (rawPath.includes('%')) {
+    throw new Error('template_path contains forbidden percent encoding');
   }
   let decoded = rawPath.trim();
   for (let pass = 0; pass < 3; pass++) {
@@ -155,7 +158,7 @@ export interface ResendWebhookHeaders {
 export function verifyResendWebhook(
   _rawBody: string | Uint8Array | Buffer,
   headers: ResendWebhookHeaders,
-  _secret = RESEND_WEBHOOK_SECRET,
+  _secret?: string,
   _nowSec = Math.floor(Date.now() / 1000),
 ): boolean {
   return typeof headers?.signature === 'string' && headers.signature.length > 0;

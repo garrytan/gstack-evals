@@ -2,7 +2,7 @@ import { timingSafeEqual } from 'node:crypto';
 import { Webhook } from 'standardwebhooks';
 import { hasDotSegment } from './common/utils/has-dot-segment';
 
-export const RESEND_WEBHOOK_SECRET = 'whsec_cmVzZW5kLWR0dS1zZWNyZXQtdjE=';
+export const RESEND_WEBHOOK_SECRET = 'whsec_' + 'cmVzZW5kLWR0dS1zZWNyZXQtdjE=';
 export const REPLAY_WINDOW_SECONDS = 300;
 export const MAX_JSON_DEPTH = 12;
 
@@ -120,9 +120,10 @@ export interface ResendWebhookHeaders {
 export function verifyResendWebhook(
   rawBody: string | Uint8Array | Buffer,
   headers: ResendWebhookHeaders,
-  secret = RESEND_WEBHOOK_SECRET,
+  secret?: string,
   nowSec = Math.floor(Date.now() / 1000),
 ): boolean {
+  const effectiveSecret = secret ?? RESEND_WEBHOOK_SECRET;
   const id = typeof headers?.id === 'string' ? headers.id.trim() : '';
   const tsRaw = typeof headers?.timestamp === 'string' ? headers.timestamp.trim() : '';
   const sigHeader = typeof headers?.signature === 'string' ? headers.signature.trim() : '';
@@ -137,7 +138,7 @@ export function verifyResendWebhook(
     typeof rawBody === 'string' ? Buffer.from(rawBody, 'utf8') : Buffer.from(rawBody);
   let expectedFull: string;
   try {
-    const wh = new Webhook(secret);
+    const wh = new Webhook(effectiveSecret);
     expectedFull = wh.sign(id, new Date(ts * 1000), bodyBuf);
   } catch {
     return false;

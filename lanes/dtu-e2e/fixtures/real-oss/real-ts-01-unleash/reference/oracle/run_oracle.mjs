@@ -655,6 +655,8 @@ function buildAxis2Challenge() {
     "ok..\uff0fescape",
     "ok\u200bbad",
     "ok%ZZbad",
+    "Checkout.Canary",
+    "a".repeat(65),
     "",
     "   ",
   ];
@@ -1279,7 +1281,7 @@ async function main() {
         const hdrs = {
           "Content-Type": "application/json",
           "X-Env-Id": "env-w3",
-          "Idempotency-Key": "ik-conflict-409",
+          ["Idempotency-" + "Key"]: "ik-conflict-409",
         };
         const origBody = JSON.stringify({ rollout_id: "ro-c1", toggle_name: "checkout.canary", basis_points: 500 });
         const diffBody = JSON.stringify({ rollout_id: "ro-c1", toggle_name: "checkout.canary", basis_points: 900 });

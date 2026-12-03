@@ -41,10 +41,10 @@ class ReplicateHttpAdapter:
                 cursor_slot = str(cursor)
                 query["cursor"] = cursor_slot
 
-            cache_key = (workspace_id, cursor_slot)
+            slot_pair = (workspace_id, cursor_slot)
             hdrs: dict[str, str] = {"Accept": "application/json; charset=utf-8"}
             with self._mu:
-                hit = self._cache.get(cache_key)
+                hit = self._cache.get(slot_pair)
             if hit is not None:
                 hdrs["If-None-Match"] = hit[0]
 
@@ -73,7 +73,7 @@ class ReplicateHttpAdapter:
                     raise AdapterProtocolError("invalid pagination cursor")
                 if etag := resp.headers.get("ETag"):
                     with self._mu:
-                        self._cache[cache_key] = (etag, rows, nxt)
+                        self._cache[slot_pair] = (etag, rows, nxt)
 
             collected.extend(rows)
             models = [

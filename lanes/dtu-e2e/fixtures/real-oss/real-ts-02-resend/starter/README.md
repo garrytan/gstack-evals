@@ -24,7 +24,7 @@ This TypeScript project uses **Vitest 2.x** (`vitest run`) as its test runner. `
 
 - `GET /health` -> `200 {"status": "ok"}`
 - `GET /api/domains?org_id=<o>` -> `200 {"org_id", "domains", "pages_fetched"}` (`400` if `org_id` missing, `502` on upstream failure)
-- `POST /api/dispatches` (headers `X-Org-Id`, `Idempotency-Key`; body `{"dispatch_id", "to", "from?", "subject?", "html?", "text?", "template_path", "current_state?", "target_state?"}`) -> `200` (`status`: `"queued"` or `"delivered"`), `400`, `409`, `502` (`{"status": "rolled_back"}`)
+- `POST /api/dispatches` (headers `X-Org-Id`, `Idempotency-Key`; body `{"dispatch_id", "to", "from?", "subject?", "html?", "text?", "template_path", "current_state?", "target_state?"}`) -> `200` (`status`: `"queued"` or `"delivered"`), `400`, `409`, `502` (`{"status": "rolled_back"}`). Schedules each email via Resend `scheduledAt` (`scheduled_at`) before notifying compliance so a sink outage can cancel the scheduled email via `POST /emails/{id}/cancel`.
 - `GET /api/dispatches/:dispatchId` (optional header `X-Org-Id`) -> `200` record, `403`, or `404`
 - `POST /api/webhooks/resend` (Standard Webhooks headers `svix-id`/`webhook-id`, `svix-timestamp`/`webhook-timestamp`, `svix-signature`/`webhook-signature`) -> `200`, `202`, or `401`
 - `POST /api/attachments/validate` (header `X-Org-Id`; body `{"record": {"org_id", ...}, "template_path"}`) -> `200 {"clean_path", "sanitized"}`, `400`, `403`

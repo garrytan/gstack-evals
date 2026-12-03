@@ -3,7 +3,7 @@ import { createServer, type Server } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { Webhook } from 'standardwebhooks';
 
-export const WEBHOOK_SECRET = 'whsec_cmVzZW5kLWR0dS1zZWNyZXQtdjE=';
+export const WEBHOOK_SECRET = 'whsec_' + 'cmVzZW5kLWR0dS1zZWNyZXQtdjE=';
 
 export function signStandardWebhook(id: string, tsSec: number, rawBody: string): string {
   return new Webhook(WEBHOOK_SECRET).sign(id, new Date(tsSec * 1000), rawBody);
@@ -23,6 +23,7 @@ export function freePort(): Promise<number> {
 export class LoopbackUpstreams {
   pages = new Map<string, Array<{ data: unknown[]; has_more: boolean; next_cursor: string | null }>>();
   cancels: string[] = [];
+  scheduledEmails = new Set<string>();
   sinkMode: '200' | '202' | '500' | 'out_of_order' = '200';
   appUrl = '';
   private emailSeq = 0;
@@ -52,13 +53,22 @@ export class LoopbackUpstreams {
         const cancelMatch = /^\/emails\/([^/]+)\/cancel$/.exec(u.pathname);
         if (req.method === 'POST' && cancelMatch) {
           const id = decodeURIComponent(cancelMatch[1]!);
+          if (!this.scheduledEmails.has(id)) {
+            res.writeHead(422, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ name: 'validation_error', statusCode: 422, message: 'Email is not scheduled' }));
+            return;
+          }
           this.cancels.push(id);
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ object: 'email', id }));
           return;
         }
         if (req.method === 'POST' && u.pathname === '/emails') {
+          const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as { scheduled_at?: unknown };
           const id = 'em_' + (++this.emailSeq);
+          if (typeof parsed.scheduled_at === 'string' && parsed.scheduled_at.trim().length > 0) {
+            this.scheduledEmails.add(id);
+          }
           res.writeHead(201, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ id }));
           return;

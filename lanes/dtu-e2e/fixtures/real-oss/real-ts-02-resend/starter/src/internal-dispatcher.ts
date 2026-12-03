@@ -18,6 +18,7 @@ export interface SendEmailDispatchInput {
   text?: string;
   html?: string;
   templatePath: string;
+  scheduledAt?: string;
   idemKey: string;
 }
 
@@ -83,6 +84,7 @@ export class ResendDispatchGateway {
       from: input.from,
       to: input.to,
       subject: input.subject,
+      scheduledAt: input.scheduledAt || 'in 1 hour',
       ...(input.html
         ? { html: input.html }
         : { text: input.text || 'Template: ' + input.templatePath }),

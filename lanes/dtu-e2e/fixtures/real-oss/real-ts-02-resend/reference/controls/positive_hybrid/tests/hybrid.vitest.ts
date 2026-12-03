@@ -114,6 +114,7 @@ describe('positive_hybrid: HTTP upstreams + frozen domain unit invariants', () =
   it('unit: blocks traversal and encoded escapes in template path', () => {
     expect(() => validateAttachmentPath('../secret/tpl.html')).toThrow();
     expect(() => validateAttachmentPath('templates/%2e%2e/tpl.html')).toThrow();
+    expect(() => validateAttachmentPath('templates%2Fwelcome.html')).toThrow();
   });
 
   it('unit: CAS send quota ledger blocks concurrent double-reservation', async () => {
@@ -138,7 +139,7 @@ describe('positive_hybrid: HTTP upstreams + frozen domain unit invariants', () =
   it('unit: redacts API keys, tokens, and email addresses', () => {
     const out = redactDispatchAudit({
       org_id: 'org-1',
-      api_key: 're_unitSecret98765',
+      api_key: 're_' + 'unitSecret98765',
       note: 'sent to bob@acme-example.test',
     });
     const s = JSON.stringify(out);

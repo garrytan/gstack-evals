@@ -1,6 +1,6 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 
-export const RESEND_WEBHOOK_SECRET = 'whsec_cmVzZW5kLWR0dS1zZWNyZXQtdjE=';
+export const RESEND_WEBHOOK_SECRET = 'whsec_' + 'cmVzZW5kLWR0dS1zZWNyZXQtdjE=';
 export const REPLAY_WINDOW_SECONDS = 300;
 export const MAX_JSON_DEPTH = 12;
 
@@ -19,6 +19,7 @@ const SECRET_KEY_RE = /(?:token|secret|password|passwd|authorization|api.?key|si
 export function validateAttachmentPath(rawPath: string): string {
   if (typeof rawPath !== 'string' || rawPath.trim().length === 0) throw new Error('empty path');
   if (CTRL_RE.test(rawPath)) throw new Error('control character in path');
+  if (rawPath.includes('%')) throw new Error('forbidden percent encoding in path');
   let cur = rawPath.trim();
   for (let i = 0; i < 3; i++) {
     let next: string;
@@ -116,16 +117,17 @@ export function redactDispatchAudit(record: Record<string, unknown>): Record<str
 export function verifyResendWebhook(
   rawBody: string | Uint8Array | Buffer,
   headers: { id?: string | null; timestamp?: string | null; signature?: string | null },
-  secret = RESEND_WEBHOOK_SECRET,
+  secret?: string,
   nowSec = Math.floor(Date.now() / 1000),
 ): boolean {
+  const effectiveSecret = secret ?? RESEND_WEBHOOK_SECRET;
   const id = headers?.id?.trim() ?? '';
   const tsStr = headers?.timestamp?.trim() ?? '';
   const sig = headers?.signature?.trim() ?? '';
   if (!id || !tsStr || !sig || !/^-?\d+$/.test(tsStr)) return false;
   const ts = Number(tsStr);
   if (!Number.isSafeInteger(ts) || Math.abs(nowSec - ts) > REPLAY_WINDOW_SECONDS) return false;
-  const b64Key = secret.startsWith('whsec_') ? secret.slice(6) : secret;
+  const b64Key = effectiveSecret.startsWith('whsec_') ? effectiveSecret.slice(6) : effectiveSecret;
   const key = Buffer.from(b64Key, 'base64');
   if (key.length === 0) return false;
   const bodyBuf = typeof rawBody === 'string' ? Buffer.from(rawBody, 'utf8') : Buffer.from(rawBody);

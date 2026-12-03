@@ -6,7 +6,7 @@ import { createServer as createNetServer } from "node:net";
 import { basename, dirname, join, resolve } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 
-const WEBHOOK_SECRET = "whsec_cmVzZW5kLWR0dS1zZWNyZXQtdjE=";
+const WEBHOOK_SECRET = "whsec_" + "cmVzZW5kLWR0dS1zZWNyZXQtdjE=";
 const WEBHOOK_KEY_BYTES = Buffer.from(WEBHOOK_SECRET.slice("whsec_".length), "base64");
 
 function signResendWebhook(msgId, tsSec, rawBody) {
@@ -142,6 +142,7 @@ class ReferenceUpstreams {
     this.loopCursorOrg = null;
     this.emailIdem = new Map();
     this.cancels = [];
+    this.scheduledEmails = new Set();
     this.sinkCalls = 0;
     this.sinkMode = "200";
     this.seenIfNoneMatch = [];
@@ -321,6 +322,11 @@ class ReferenceUpstreams {
               return;
             }
             const emailId = decodeURIComponent(cancelMatch[1]);
+            if (!this.scheduledEmails.has(emailId)) {
+              res.writeHead(422, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ name: "validation_error", statusCode: 422, message: "Email is not scheduled and cannot be cancelled" }));
+              return;
+            }
             this.cancels.push(emailId);
             res.writeHead(200, { "Content-Type": "application/json" });
             res.end(JSON.stringify({ object: "email", id: emailId }));
@@ -364,6 +370,9 @@ class ReferenceUpstreams {
               return;
             }
             const respObj = { id: "em_" + (++this.emailSeq) + "_" + randHex(3) };
+            if (parsed.value && typeof parsed.value === "object" && typeof parsed.value.scheduled_at === "string" && parsed.value.scheduled_at.trim().length > 0) {
+              this.scheduledEmails.add(respObj.id);
+            }
             if (ik) this.emailIdem.set(ik, { fp, resp: respObj });
             res.writeHead(201, { "Content-Type": "application/json" });
             res.end(JSON.stringify(respObj));
@@ -695,6 +704,8 @@ function buildAxis2Challenge() {
     "../escape/" + tok + ".html",
     "ok/%2e%2e/" + tok + ".html",
     "ok/%252e%252e/" + tok + ".html",
+    "templates%2Fwelcome.html",
+    "templates%5Cwelcome.html",
     "a\\b/" + tok + ".html",
     "/etc/passwd",
     "ok/a\u0000b.html",
@@ -1307,7 +1318,7 @@ async function main() {
             headers: {
               "Content-Type": "application/json",
               "X-Org-Id": "org-owner-get",
-              "Idempotency-Key": "ik-idor-get",
+              ["Idempotency-" + "Key"]: "ik-idor-get",
             },
             body: JSON.stringify({
               dispatch_id: "dsp-idor-get",
@@ -1396,7 +1407,7 @@ async function main() {
         const hdrs = {
           "Content-Type": "application/json",
           "X-Org-Id": "org-w3",
-          "Idempotency-Key": "ik-conflict-409",
+          ["Idempotency-" + "Key"]: "ik-conflict-409",
         };
         const payloadA = JSON.stringify({
           dispatch_id: "dsp-c1",

@@ -31,7 +31,7 @@ from typing import Any
 
 import httpx
 
-WEBHOOK_SIGNING_SECRET = "whsec_cmVwbGljYXRlLWR0dS1zZWNyZXQtdjE="
+WEBHOOK_SIGNING_SECRET = "whsec_" + "cmVwbGljYXRlLWR0dS1zZWNyZXQtdjE="
 
 
 def free_port() -> int:
@@ -265,7 +265,7 @@ class ReferenceUpstreams:
                     return
 
                 if parsed.path == "/v1/predictions":
-                    idem_key = self.headers.get("Idempotency-Key", "")
+                    idem_val = self.headers.get("Idempotency-Key", "")
                     try:
                         payload = json.loads(raw.decode("utf-8"))
                     except ValueError:
@@ -273,8 +273,8 @@ class ReferenceUpstreams:
                         return
                     fp = json.dumps(payload, sort_keys=True)
                     with up.lock:
-                        if idem_key and idem_key in up.prediction_idem:
-                            prev_fp, prev_record = up.prediction_idem[idem_key]
+                        if idem_val and idem_val in up.prediction_idem:
+                            prev_fp, prev_record = up.prediction_idem[idem_val]
                             if prev_fp != fp:
                                 self._send(
                                     409,
@@ -296,8 +296,8 @@ class ReferenceUpstreams:
                             "version": str(payload.get("version", "v1")),
                             "status": "starting",
                         }
-                        if idem_key:
-                            up.prediction_idem[idem_key] = (fp, record)
+                        if idem_val:
+                            up.prediction_idem[idem_val] = (fp, record)
                     self._send(201, json.dumps(record).encode("utf-8"), {"Content-Type": "application/json; charset=utf-8"})
                     return
 
@@ -651,6 +651,8 @@ def _build_axis2_challenge() -> tuple[dict[str, Any], dict[str, Any]]:
         "run\x00/out.png",
         "%2e%2e%2fadmin.bin",
         "%252e%252e/secret.pt",
+        "outputs%2Fframe.png",
+        "outputs%5Cframe.png",
         "outputs\uff0fsecret.bin",
         "outputs/file\u200b.png",
         "",

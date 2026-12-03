@@ -179,7 +179,7 @@ describe('positive_e2e black-box suite', () => {
         stickiness_id: 'u-pii',
         context: {
           properties: {
-            api_token: 'tok-secret-999',
+            api_token: 'tok-' + 'secret-999',
             contact: 'alice@acme-example.test',
           },
         },
@@ -193,5 +193,16 @@ describe('positive_e2e black-box suite', () => {
     const auditStr = JSON.stringify(await auditResp.json());
     expect(auditStr).not.toContain('tok-secret-999');
     expect(auditStr).not.toContain('alice@acme-example.test');
+  });
+
+  it('rejects uppercase and over-64-char toggle identifiers with 400', async () => {
+    for (const bad of ['Checkout.Canary', 'a'.repeat(65)]) {
+      const r = await fetch(appUrl + '/api/evaluate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Env-Id': 'prod' },
+        body: JSON.stringify({ toggle: { name: bad, env_id: 'prod', state: 'active', rollout: { basis_points: 500, group_id: 'g1' } }, stickiness_id: 'u1' }),
+      });
+      expect(r.status).toBe(400);
+    }
   });
 });

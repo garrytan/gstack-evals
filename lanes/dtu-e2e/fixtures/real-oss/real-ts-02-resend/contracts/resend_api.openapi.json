@@ -117,7 +117,8 @@
                 "from": "notifications@example.com",
                 "to": "user@example.com",
                 "subject": "Welcome",
-                "text": "Hello"
+                "text": "Hello",
+                "scheduled_at": "2026-01-01T01:00:00.000Z"
               }
             }
           }
@@ -185,6 +186,9 @@
                 }
               }
             }
+          },
+          "422": {
+            "description": "Email is not scheduled and cannot be cancelled"
           }
         }
       }

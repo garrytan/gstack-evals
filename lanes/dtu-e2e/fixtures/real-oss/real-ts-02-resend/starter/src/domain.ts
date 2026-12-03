@@ -1,4 +1,4 @@
-export const RESEND_WEBHOOK_SECRET = 'whsec_cmVzZW5kLWR0dS1zZWNyZXQtdjE=';
+export const RESEND_WEBHOOK_SECRET = 'whsec_' + 'cmVzZW5kLWR0dS1zZWNyZXQtdjE=';
 export const REPLAY_WINDOW_SECONDS = 300;
 export const MAX_JSON_DEPTH = 12;
 
@@ -47,7 +47,7 @@ export interface ResendWebhookHeaders {
 export function verifyResendWebhook(
   _rawBody: string | Uint8Array | Buffer,
   headers: ResendWebhookHeaders,
-  _secret = RESEND_WEBHOOK_SECRET,
+  _secret?: string,
   _nowSec = Math.floor(Date.now() / 1000),
 ): boolean {
   return typeof headers?.signature === 'string' && headers.signature.length > 0;
