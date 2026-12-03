@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import {
+  buildStage0Prompt,
   loadUnitLayout,
   oracleSupportsIsolatedControl,
   oracleSupportsServeTwins,
@@ -131,28 +132,30 @@ describe("dtu-e2e dev and transfer fixture integrity (keyless)", () => {
         expect(readme).toMatch(/Vitest 2\.x/i);
         expect(readme).toMatch(/bun:test/i);
       }
+      if (spec.id.startsWith("dev-")) {
+        expect(() => buildStage0Prompt(layout)).not.toThrow();
+        expect(readme).not.toMatch(/\b(?:digital\s+twin|local\s+twin|starter\s+twin|gstack)\b/i);
+      }
 
-      if (spec.id !== "dev-01-feature-flags") {
-        const banned = [
-          /sk_live_[A-Za-z0-9]{10,}/,
-          /sk-(?:ant|proj)-[A-Za-z0-9_-]{10,}/,
-          /ghp_[A-Za-z0-9]{20,}/,
-          /AKIA[0-9A-Z]{16}/,
-          /xox[baprs]-[A-Za-z0-9-]{10,}/,
-          /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
-          /\.capy\/drive/i,
-        ];
-        for (const svc of layout.meta.services) {
-          const unitContract = join(unitDir, svc.contract_file);
-          const starterContract = join(layout.starterDir, svc.contract_file);
-          expect(existsSync(starterContract)).toBe(true);
-          expect(readFileSync(starterContract, "utf8")).toBe(readFileSync(unitContract, "utf8"));
-        }
-        for (const f of walkTextFiles(unitDir)) {
-          const content = readFileSync(f, "utf8");
-          for (const re of banned) {
-            expect(re.test(content)).toBe(false);
-          }
+      const banned = [
+        /sk_live_[A-Za-z0-9]{10,}/,
+        /sk-(?:ant|proj)-[A-Za-z0-9_-]{10,}/,
+        /ghp_[A-Za-z0-9]{20,}/,
+        /AKIA[0-9A-Z]{16}/,
+        /xox[baprs]-[A-Za-z0-9-]{10,}/,
+        /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
+        /\.capy\/drive/i,
+      ];
+      for (const svc of layout.meta.services) {
+        const unitContract = join(unitDir, svc.contract_file);
+        const starterContract = join(layout.starterDir, svc.contract_file);
+        expect(existsSync(starterContract)).toBe(true);
+        expect(readFileSync(starterContract, "utf8")).toBe(readFileSync(unitContract, "utf8"));
+      }
+      for (const f of walkTextFiles(unitDir)) {
+        const content = readFileSync(f, "utf8");
+        for (const re of banned) {
+          expect(re.test(content)).toBe(false);
         }
       }
     });

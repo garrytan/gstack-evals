@@ -49,7 +49,6 @@ class RolloutService:
         basis_points: int,
         idem_id: str,
     ) -> tuple[int, dict[str, Any]]:
-        # Bug: does not rollback on webhook failure, drops out-of-order callbacks, ignores 409
         status, body = self.flagstore.commit_rollout(
             {"tenant_id": tenant_id, "flag_key": flag_key, "basis_points": basis_points, "rollout_id": rollout_id},
             idem_id,

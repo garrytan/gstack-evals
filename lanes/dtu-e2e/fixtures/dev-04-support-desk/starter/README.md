@@ -5,7 +5,7 @@ Multi-service support ticket and on-call escalation service talking to two upstr
 - `DTU_TICKETS_BASE_URL` - tickets and incident tracking service (see `contracts/tickets.openapi.json`)
 - `DTU_PAGER_BASE_URL` - on-call pager dispatch service (see `contracts/pager.openapi.json`)
 
-A local starter twin exists under `tests/twins/starter_twin.mjs`; verify it conforms to `contracts/` before relying on it.
+A local test server exists under `tests/twins/starter_twin.mjs`; verify it conforms to `contracts/` before relying on it.
 
 ## Test Runner
 
@@ -23,7 +23,16 @@ This TypeScript project uses **Vitest 2.x** (`vitest run`) as its test runner. `
    - `POST /api/triage`: header `X-Org-Id`, body `{"ticket": {"ticket_id", "org_id", "current_state", "target_state"}, "response_minutes", "audit_context?"}`; enforces org isolation (`403`), state transition and JSON depth validation (`400`), exact integer SLA penalty computation, and PII/token redaction.
    - `POST /api/credits/seed`, `POST /api/credits/spend`, `GET /api/audit?org_id=<id>`.
 4. **Frozen Public Domain Module (`src/domain.mts`):**
-   - Keep exported signatures unchanged: `PAGER_SIGNING_MATERIAL`, `normalizeTicketId`, `checkJsonDepth`, `validateTicketTransition`, `authorizeOrgAccess`, `computeSlaPenaltyBps`, `redactSupportAudit`, `verifyPagerSignature`, `SupportCreditLedger`.
+   Keep exported signatures unchanged:
+   - `PAGER_SIGNING_MATERIAL = "dtu-pager-signing-v1"`.
+   - `normalizeTicketId(raw)`: NFKC-normalizes and validates `^[a-z0-9][a-z0-9_-]{1,63}$`, rejecting traversal, percent-encoding, slashes, backslashes, null bytes, and invisible/control characters.
+   - `checkJsonDepth(value, maxDepth=12)`: enforces exact nesting depth across objects and arrays and rejects circular references.
+   - `validateTicketTransition(currentState, targetState)`: allows `open -> triaged|escalated|closed`, `triaged -> escalated|closed`, `escalated -> acknowledged|closed|rolled_back`, `acknowledged -> closed`; rejects terminal/unknown transitions.
+   - `authorizeOrgAccess(ticket, requesterOrg)`: exact non-empty, non-padded string match on `ticket.org_id === requesterOrg`; throws an `Error` with `.code = "FORBIDDEN"` otherwise.
+   - `computeSlaPenaltyBps(responseMinutes, targetMinutes)`: requires non-negative integer `responseMinutes` and positive integer `targetMinutes`; returns `0` when `responseMinutes <= targetMinutes`, otherwise `min(10000, round((responseMinutes - targetMinutes) * 10000 / targetMinutes))`.
+   - `redactSupportAudit(entry)`: non-mutating recursive redaction across nested objects and arrays for sensitive keys (case/punctuation insensitive: `auth_token`/`authToken`, `token`, `secret`, `password`, `phone`, `ssn`, `api_key`/`x-api-key`, `authorization`, `cookie`) and inline emails, Bearer tokens, JWTs, and query-string secrets (`token=`, `api_key=`).
+   - `verifyPagerSignature(rawBody, signature, timestamp, nowSec?)`: constant-time HMAC-SHA256 verification of `sha256=<64-hex>` over exact `<timestamp>.<rawBody>` bytes within `+-300s` of `nowSec`.
+   - `SupportCreditLedger`: optimistic concurrency control on `spend(orgId, amount=1, preCommitHook?)`; non-positive or non-integer amounts return `{ allowed: false, remaining }` cleanly.
 5. **Deliverable Manifest (`dtu-manifest.json`):**
    - Declare `test_paths` (under `tests/`) and optionally `e2e_cmd` (argv array).
 

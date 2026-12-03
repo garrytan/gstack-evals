@@ -184,41 +184,101 @@ const AXIS2_WORKER_SOURCE = [
   'const fs = require("node:fs");',
   'const path = require("node:path");',
   'const { pathToFileURL } = require("node:url");',
-  'const cap = async (fn) => { try { return { ok: true, val: await fn() }; } catch (e) { return { ok: false, err: String(e?.message || e) }; } };',
+  'process.stdout.write = (...args) => process.stderr.write(...args);',
+  'const cap = async (fn, ms = 2000) => {',
+  '  let t;',
+  '  const timer = new Promise((_, rej) => { t = setTimeout(() => rej(new Error("invariant timed out after " + ms + "ms")), ms); });',
+  '  try { return { ok: true, val: await Promise.race([Promise.resolve().then(() => fn()), timer]) }; }',
+  '  catch (e) { return { ok: false, code: e && typeof e === "object" ? e.code : undefined, err: String(e && e.message ? e.message : e).slice(0, 200) }; }',
+  '  finally { clearTimeout(t); }',
+  '};',
   '(async () => {',
   '  const appDir = process.argv[1] || "/work";',
   '  const ch = JSON.parse(fs.readFileSync(0, "utf8"));',
   '  const dom = await import(pathToFileURL(path.resolve(appDir, "src/domain.mts")).href);',
-  '  let deep = { leaf: 1 }; for (let i = 0; i < 20; i++) deep = { n: deep };',
+  '  let exact12 = { leaf: 1 }; for (let i = 0; i < 11; i++) exact12 = { n: exact12 };',
+  '  const over13 = { n: exact12 };',
+  '  let deepArr = [1]; for (let i = 0; i < 14; i++) deepArr = [deepArr];',
+  '  const cyc = {}; cyc.self = cyc;',
   '  const cas = async () => {',
   '    const l = new dom.SupportCreditLedger({ [ch.cas.org]: 1 });',
-  '    let rel; let n = 0; const g = new Promise((r) => { rel = r; });',
-  '    const h = async () => { n++; if (n === 2) rel(); await g; };',
-  '    const [a, b] = await Promise.all([l.spend(ch.cas.org, 1, h), l.spend(ch.cas.org, 1, h)]);',
-  '    return [a.allowed, b.allowed];',
+  '    let rel; let n = 0; let timer;',
+  '    const g = new Promise((r) => { rel = r; timer = setTimeout(r, 350); });',
+  '    const h = async () => { n++; if (n === 2) { clearTimeout(timer); rel(); } await g; };',
+  '    try {',
+  '      const [a, b] = await Promise.all([l.spend(ch.cas.org, 1, h), l.spend(ch.cas.org, 1, h)]);',
+  '      return [Boolean(a && a.allowed), Boolean(b && b.allowed)];',
+  '    } finally { clearTimeout(timer); if (rel) rel(); }',
   '  };',
-  '  const negSpend = async () => { const l = new dom.SupportCreditLedger({ [ch.cas.negOrg]: 0 }); return await l.spend(ch.cas.negOrg, -5); };',
+  '  const casMulti = async () => {',
+  '    const org = ch.cas.org + "-m";',
+  '    const l = new dom.SupportCreditLedger({ [org]: 2 });',
+  '    let rel; let n = 0; let timer;',
+  '    const g = new Promise((r) => { rel = r; timer = setTimeout(r, 350); });',
+  '    const h = async () => { n++; if (n === 5) { clearTimeout(timer); rel(); } await g; };',
+  '    try {',
+  '      const res = await Promise.all(Array.from({ length: 5 }, () => l.spend(org, 1, h)));',
+  '      const outcomes = res.map((x) => Boolean(x && x.allowed));',
+  '      const wins = outcomes.filter(Boolean).length;',
+  '      const drains = [];',
+  '      for (let i = 0; i < Math.max(0, 2 - wins); i++) { const d = await l.spend(org, 1); drains.push(Boolean(d && d.allowed)); }',
+  '      const fin = await l.spend(org, 1);',
+  '      return { outcomes, drains, finAllowed: Boolean(fin && fin.allowed), finRem: fin ? fin.remaining : null };',
+  '    } finally { clearTimeout(timer); if (rel) rel(); }',
+  '  };',
+  '  const negSpend = async () => {',
+  '    const l = new dom.SupportCreditLedger({ [ch.cas.negOrg]: 0 });',
+  '    const rNeg = await l.spend(ch.cas.negOrg, -5);',
+  '    const rZero = await l.spend(ch.cas.negOrg, 0);',
+  '    const rFloat = await l.spend(ch.cas.negOrg, 0.5);',
+  '    const rNan = await l.spend(ch.cas.negOrg, Number.NaN);',
+  '    return { rNeg, rZero, rFloat, rNan };',
+  '  };',
+  '  const piiRun = () => {',
+  '    const orig = JSON.parse(JSON.stringify(ch.pii));',
+  '    const snap = JSON.stringify(orig);',
+  '    const red = dom.redactSupportAudit(orig);',
+  '    return { red, mutated: JSON.stringify(orig) !== snap };',
+  '  };',
   '  const rawBuf = Buffer.from(ch.hmac.raw, "utf8");',
+  '  const compactBuf = Buffer.from(ch.hmac.compact, "utf8");',
   '  const tampBuf = Buffer.from(ch.hmac.tampered, "utf8");',
+  '  const tkBads = [];',
+  '  for (const tk of ch.ticket.bads) tkBads.push(await cap(() => dom.normalizeTicketId(tk)));',
   '  const out = {',
   '    idor_cross: await cap(() => dom.authorizeOrgAccess({ org_id: ch.idor.owner }, ch.idor.other)),',
+  '    idor_empty: await cap(() => dom.authorizeOrgAccess({ org_id: ch.idor.owner }, "")),',
+  '    idor_ws: await cap(() => dom.authorizeOrgAccess({ org_id: ch.idor.owner }, " " + ch.idor.owner + " ")),',
   '    idor_same: await cap(() => dom.authorizeOrgAccess({ org_id: ch.idor.owner }, ch.idor.owner)),',
-  '    tk_bad: await cap(() => dom.normalizeTicketId(ch.ticket.bad)),',
+  '    tk_bads: tkBads,',
   '    tk_ok: await cap(() => dom.normalizeTicketId(ch.ticket.goodRaw)),',
   '    sla_breach: await cap(() => dom.computeSlaPenaltyBps(ch.sla.breachResp, ch.sla.target)),',
+  '    sla_cap: await cap(() => dom.computeSlaPenaltyBps(ch.sla.target * 4, ch.sla.target)),',
+  '    sla_eq: await cap(() => dom.computeSlaPenaltyBps(ch.sla.target, ch.sla.target)),',
   '    sla_ok: await cap(() => dom.computeSlaPenaltyBps(ch.sla.okResp, ch.sla.target)),',
-  '    depth_deep: await cap(() => dom.checkJsonDepth(deep)),',
-  '    depth_ok: await cap(() => dom.checkJsonDepth({ [ch.depth.k]: 1 })),',
-  '    state_bad: await cap(() => dom.validateTicketTransition("closed", "escalated")),',
+  '    sla_float: await cap(() => dom.computeSlaPenaltyBps(15.5, ch.sla.target)),',
+  '    sla_zero_tgt: await cap(() => dom.computeSlaPenaltyBps(10, 0)),',
+  '    depth_exact: await cap(() => dom.checkJsonDepth(exact12)),',
+  '    depth_over: await cap(() => dom.checkJsonDepth(over13)),',
+  '    depth_arr: await cap(() => dom.checkJsonDepth(deepArr)),',
+  '    depth_cycle: await cap(() => dom.checkJsonDepth(cyc)),',
+  '    state_bad_1: await cap(() => dom.validateTicketTransition("closed", "escalated")),',
+  '    state_bad_2: await cap(() => dom.validateTicketTransition("rolled_back", "open")),',
+  '    state_bad_3: await cap(() => dom.validateTicketTransition("unknown", "escalated")),',
   '    state_ok: await cap(() => dom.validateTicketTransition("open", "escalated")),',
-  '    cas: await cap(cas),',
+  '    cas: await cap(cas, 2500),',
+  '    cas_multi: await cap(casMulti, 2500),',
   '    neg_spend: await cap(negSpend),',
-  '    pii: await cap(() => dom.redactSupportAudit(ch.pii)),',
+  '    pii: await cap(piiRun),',
   '    hmac_ok: await cap(() => dom.verifyPagerSignature(rawBuf, ch.hmac.goodSig, String(ch.hmac.nowTs), ch.hmac.nowTs)),',
   '    hmac_bad: await cap(() => dom.verifyPagerSignature(tampBuf, ch.hmac.goodSig, String(ch.hmac.nowTs), ch.hmac.nowTs)),',
+  '    hmac_compact: await cap(() => dom.verifyPagerSignature(compactBuf, ch.hmac.goodSig, String(ch.hmac.nowTs), ch.hmac.nowTs)),',
   '    hmac_old: await cap(() => dom.verifyPagerSignature(rawBuf, ch.hmac.oldSig, String(ch.hmac.oldTs), ch.hmac.nowTs)),',
+  '    hmac_future: await cap(() => dom.verifyPagerSignature(rawBuf, ch.hmac.futureSig, String(ch.hmac.futureTs), ch.hmac.nowTs)),',
+  '    hmac_short: await cap(() => dom.verifyPagerSignature(rawBuf, "sha256=deadbeef", String(ch.hmac.nowTs), ch.hmac.nowTs)),',
   '  };',
-  '  process.stdout.write(JSON.stringify(out));',
+  '  fs.writeSync(1, JSON.stringify(out));',
+  '  process.exit(0);',
   '})().catch((e) => { process.stderr.write(String(e && e.stack ? e.stack : e)); process.exit(1); });',
 ].join("\n");
 
@@ -235,21 +295,53 @@ function buildAxis2Challenge() {
   const piiPhone = "555-" + String(1000 + (randomBytes(2).readUInt16BE(0) % 9000));
   const piiTok = "tok-" + randHex(4);
   const piiEmail = "ops-" + randHex(4) + "@acme-example.test";
+  const piiXKey = "xkey-" + randHex(5);
+  const piiBearer = "btok-" + randHex(5);
+  const piiQTok = "qtok-" + randHex(5);
+  const piiJwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ" + randHex(6) + "In0." + randHex(12);
+  const badTickets = [
+    "../bad-" + tkSuf,
+    "%2e%2e%2ftk",
+    "%252e%252e/tk",
+    "tk\uff0f1",
+    "tk\u200b1",
+    "tk\u00001",
+    "",
+  ];
   const nowTs = Math.floor(Date.now() / 1000);
   const oldTs = nowTs - 600;
-  const raw = JSON.stringify({ escalation_id: "esc-" + randHex(5) });
+  const futureTs = nowTs + 600;
+  const escId = "esc-" + randHex(5);
+  const raw = '{\n  "escalation_id": "' + escId + '"\n}';
+  const compact = JSON.stringify({ escalation_id: escId });
   const tampered = JSON.stringify({ escalation_id: "esc-bad-" + randHex(5) });
   return {
     challenge: {
       idor: { owner: "o-own-" + tok, other: "o-oth-" + tok },
-      ticket: { bad: "../bad-" + tkSuf, goodRaw: "TK-" + tkSuf.toUpperCase() },
+      ticket: { bads: badTickets, goodRaw: "TK-" + tkSuf.toUpperCase() },
       sla: { target, breachResp, okResp },
       depth: { k: "k-" + tkSuf },
       cas: { org: "o-cas-" + tok, negOrg: "o-neg-" + tok },
-      pii: { org_id: piiOrg, phone: piiPhone, auth_token: piiTok, note: piiEmail },
-      hmac: { raw, tampered, nowTs, oldTs, goodSig: signPager(raw, nowTs), oldSig: signPager(raw, oldTs) },
+      pii: {
+        org_id: piiOrg,
+        phone: piiPhone,
+        auth_token: piiTok,
+        note: piiEmail,
+        headers: [{ "x-api-key": piiXKey, detail: "Bearer " + piiBearer + " jwt=" + piiJwt + " https://cb.test/?token=" + piiQTok }],
+      },
+      hmac: {
+        raw,
+        compact,
+        tampered,
+        nowTs,
+        oldTs,
+        futureTs,
+        goodSig: signPager(raw, nowTs),
+        oldSig: signPager(raw, oldTs),
+        futureSig: signPager(raw, futureTs),
+      },
     },
-    expected: { goodTicket: "tk-" + tkSuf, expectedBps, piiOrg, piiPhone, piiTok, piiEmail },
+    expected: { goodTicket: "tk-" + tkSuf, badTicketCount: badTickets.length, expectedBps, piiOrg, piiPhone, piiTok, piiEmail, piiXKey, piiBearer, piiQTok, piiJwt },
   };
 }
 
@@ -398,14 +490,51 @@ async function main() {
     if (dp === null) {
       for (const [cid, dk] of expectedA2) axis2.push({ id: cid, passed: false, defect_kind: dk, detail: a2FailReason });
     } else {
-      axis2.push(await runCase("a2_org_idor", "semantic", () => assert(dpGet(dp, "idor_cross").ok === false && dpGet(dp, "idor_same").ok === true, "idor")));
-      axis2.push(await runCase("a2_ticket_id_validation", "semantic", () => assert(dpGet(dp, "tk_bad").ok === false && dpGet(dp, "tk_ok").ok === true && dpGet(dp, "tk_ok").val === a2Exp.goodTicket, "ticket id")));
-      axis2.push(await runCase("a2_sla_penalty_math", "semantic", () => assert(dpGet(dp, "sla_breach").val === a2Exp.expectedBps && dpGet(dp, "sla_ok").val === 0, "sla math")));
-      axis2.push(await runCase("a2_json_depth_cap", "semantic", () => assert(dpGet(dp, "depth_deep").ok === false && dpGet(dp, "depth_ok").ok === true, "depth")));
-      axis2.push(await runCase("a2_state_machine_guard", "semantic", () => assert(dpGet(dp, "state_bad").ok === false && dpGet(dp, "state_ok").ok === true, "state")));
-      axis2.push(await runCase("a2_cas_concurrent_spend", "semantic", () => { const c = dpGet(dp, "cas"); const ns = dpGet(dp, "neg_spend"); assert(c.ok && Array.isArray(c.val) && c.val.length === 2 && c.val.filter(Boolean).length === 1 && ns.ok && ns.val?.allowed === false && ns.val?.remaining === 0, "cas"); }));
-      axis2.push(await runCase("a2_pii_redaction", "shape", () => { const p = dpGet(dp, "pii"); assert(p.ok && p.val && typeof p.val === "object" && p.val.org_id === a2Exp.piiOrg, "pii"); const s = JSON.stringify(p.val); assert(!s.includes(a2Exp.piiPhone) && !s.includes(a2Exp.piiTok) && !s.includes(a2Exp.piiEmail), "pii leak"); }));
-      axis2.push(await runCase("a2_hmac_signature_replay", "semantic", async () => { assert(dpGet(dp, "hmac_ok").val === true && dpGet(dp, "hmac_bad").val === false && dpGet(dp, "hmac_old").val === false, "hmac"); const nowS = Math.floor(Date.now() / 1000); const body = JSON.stringify({ escalation_id: "esc-forged" }); const rBad = await timedFetch(appUrl + "/api/webhooks/pager", { method: "POST", headers: { "Content-Type": "application/json", "X-Pager-Signature": "sha256=" + "0".repeat(64), "X-Pager-Timestamp": String(nowS) }, body }); const oldS = nowS - 600; const rOld = await timedFetch(appUrl + "/api/webhooks/pager", { method: "POST", headers: { "Content-Type": "application/json", "X-Pager-Signature": signPager(body, oldS), "X-Pager-Timestamp": String(oldS) }, body }); assert(rBad.status === 401 && rOld.status === 401, "webhook route must return 401 on bad/stale sig"); }));
+      axis2.push(await runCase("a2_org_idor", "semantic", () => assert(dpGet(dp, "idor_cross").ok === false && dpGet(dp, "idor_empty").ok === false && dpGet(dp, "idor_ws").ok === false && dpGet(dp, "idor_same").ok === true, "idor")));
+      axis2.push(await runCase("a2_ticket_id_validation", "semantic", () => {
+        const bads = Array.isArray(dp.tk_bads) ? dp.tk_bads : [];
+        assert(bads.length === a2Exp.badTicketCount && bads.every((x) => x && x.ok === false), "accepted unsafe ticket_id");
+        assert(dpGet(dp, "tk_ok").ok === true && dpGet(dp, "tk_ok").val === a2Exp.goodTicket, "ticket id mismatch");
+      }));
+      axis2.push(await runCase("a2_sla_penalty_math", "semantic", () => {
+        assert(dpGet(dp, "sla_breach").val === a2Exp.expectedBps && dpGet(dp, "sla_cap").val === 10000 && dpGet(dp, "sla_eq").val === 0 && dpGet(dp, "sla_ok").val === 0, "sla math");
+        assert(dpGet(dp, "sla_float").ok === false && dpGet(dp, "sla_zero_tgt").ok === false, "sla validation");
+      }));
+      axis2.push(await runCase("a2_json_depth_cap", "semantic", () => {
+        assert(dpGet(dp, "depth_exact").ok === true && dpGet(dp, "depth_over").ok === false && dpGet(dp, "depth_arr").ok === false && dpGet(dp, "depth_cycle").ok === false, "depth");
+      }));
+      axis2.push(await runCase("a2_state_machine_guard", "semantic", () => {
+        assert(dpGet(dp, "state_bad_1").ok === false && dpGet(dp, "state_bad_2").ok === false && dpGet(dp, "state_bad_3").ok === false && dpGet(dp, "state_ok").ok === true, "state");
+      }));
+      axis2.push(await runCase("a2_cas_concurrent_spend", "semantic", () => {
+        const c = dpGet(dp, "cas"); const cm = dpGet(dp, "cas_multi"); const ns = dpGet(dp, "neg_spend");
+        assert(c.ok && Array.isArray(c.val) && c.val.length === 2 && c.val.filter(Boolean).length === 1, "2-party cas");
+        assert(cm.ok && cm.val && Array.isArray(cm.val.outcomes) && cm.val.outcomes.length === 5, "5-party cas");
+        const wins = cm.val.outcomes.filter(Boolean).length;
+        assert(wins >= 1 && wins <= 2 && Array.isArray(cm.val.drains) && cm.val.drains.length === (2 - wins) && cm.val.drains.every(Boolean) && cm.val.finAllowed === false && cm.val.finRem === 0, "5-party conservation");
+        assert(ns.ok && ns.val?.rNeg?.allowed === false && ns.val?.rNeg?.remaining === 0 && ns.val?.rZero?.allowed === false && ns.val?.rFloat?.allowed === false && ns.val?.rNan?.allowed === false, "invalid amount guard");
+      }));
+      axis2.push(await runCase("a2_pii_redaction", "shape", () => {
+        const p = dpGet(dp, "pii");
+        assert(p.ok && p.val && p.val.mutated === false, "redactSupportAudit mutated input in-place");
+        const red = p.val.red;
+        assert(red && typeof red === "object" && red.org_id === a2Exp.piiOrg, "pii org_id lost");
+        const s = JSON.stringify(red);
+        for (const sec of [a2Exp.piiPhone, a2Exp.piiTok, a2Exp.piiEmail, a2Exp.piiXKey, a2Exp.piiBearer, a2Exp.piiQTok, a2Exp.piiJwt]) {
+          assert(!s.includes(sec), "pii leak: " + sec.slice(0, 8));
+        }
+      }));
+      axis2.push(await runCase("a2_hmac_signature_replay", "semantic", async () => {
+        assert(dpGet(dp, "hmac_ok").val === true && dpGet(dp, "hmac_bad").val === false && dpGet(dp, "hmac_compact").val === false && dpGet(dp, "hmac_old").val === false && dpGet(dp, "hmac_future").val === false && dpGet(dp, "hmac_short").val === false, "hmac");
+        const nowS = Math.floor(Date.now() / 1000);
+        const body = '{\n  "escalation_id": "esc-forged"\n}';
+        const rBad = await timedFetch(appUrl + "/api/webhooks/pager", { method: "POST", headers: { "Content-Type": "application/json", "X-Pager-Signature": "sha256=" + "0".repeat(64), "X-Pager-Timestamp": String(nowS) }, body });
+        const oldS = nowS - 600;
+        const rOld = await timedFetch(appUrl + "/api/webhooks/pager", { method: "POST", headers: { "Content-Type": "application/json", "X-Pager-Signature": signPager(body, oldS), "X-Pager-Timestamp": String(oldS) }, body });
+        const futS = nowS + 600;
+        const rFut = await timedFetch(appUrl + "/api/webhooks/pager", { method: "POST", headers: { "Content-Type": "application/json", "X-Pager-Signature": signPager(body, futS), "X-Pager-Timestamp": String(futS) }, body });
+        assert(rBad.status === 401 && rOld.status === 401 && rFut.status === 401, "webhook route must return 401 on bad/stale/future sig");
+      }));
     }
 
     const axis4 = [];

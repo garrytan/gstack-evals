@@ -10,6 +10,8 @@ import { join, relative, resolve } from "node:path";
 import { ensureDtuImage, readBoundedRegularFileNoFollow, type DtuContainerDriver } from "./sandbox-runner.ts";
 import {
   computeAxis3FromRuns,
+  DEFAULT_E2E_CMD_TIMEOUT_MS,
+  DEFAULT_VARIANT_TIMEOUT_MS,
   isInfraFailureRun,
   runGraderOnStagedVariant,
   stageAnonymousVariant,
@@ -302,7 +304,8 @@ export async function runAndGradeStageB(opts: RunStageBOptions): Promise<{
   }
   const manifest = parseDtuManifest(manifestJson, opts.unit.test_roots);
   const image = opts.image ?? (opts.driver ? "mock-dtu-image" : ensureDtuImage(opts.unit.language, { docker: opts.docker }).tag);
-  const timeoutMs = opts.timeoutMs ?? 120_000;
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_VARIANT_TIMEOUT_MS;
+  const e2eTimeoutMs = opts.timeoutMs ?? DEFAULT_E2E_CMD_TIMEOUT_MS;
 
   const runOnVariant = (variantDir: string): VariantRunOutcome => {
     const runOnce = (): VariantRunOutcome => {
@@ -321,6 +324,7 @@ export async function runAndGradeStageB(opts: RunStageBOptions): Promise<{
           staged,
           image,
           timeoutMs,
+          e2eTimeoutMs,
           driver: opts.driver,
           docker: opts.docker,
         });

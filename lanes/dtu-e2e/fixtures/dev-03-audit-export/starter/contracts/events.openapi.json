@@ -8,7 +8,7 @@
   "paths": {
     "/v1/events": {
       "get": {
-        "summary": "List tenant audit events with opaque cursor pagination, ETag 304, 429 Retry-After, and partial errors[] envelope",
+        "summary": "List tenant audit events with opaque URL-encoded cursor pagination, per-tenant per-cursor ETag 304, 429 Retry-After cooldown, UTF-8 JSON, and partial errors[] envelope rejection",
         "parameters": [
           {
             "name": "tenant_id",
@@ -22,6 +22,7 @@
             "name": "cursor",
             "in": "query",
             "required": false,
+            "description": "Opaque cursor token (may contain +, /, =, &; must be passed verbatim)",
             "schema": {
               "type": "string"
             }
@@ -30,6 +31,7 @@
             "name": "If-None-Match",
             "in": "header",
             "required": false,
+            "description": "Cached ETag scoped per (tenant_id, cursor)",
             "schema": {
               "type": "string"
             }
@@ -37,13 +39,13 @@
         ],
         "responses": {
           "200": {
-            "description": "Event page"
+            "description": "JSON page (Content-Type application/json; charset=utf-8). Non-JSON 200 responses or non-empty errors[] envelopes must be treated as upstream failures (502). Canonical action is at items[].envelope.action (ignore any legacy top-level action when envelope.action is present)."
           },
           "304": {
-            "description": "Not Modified"
+            "description": "Not Modified; reuse cached items and next_cursor for the exact (tenant_id, cursor) slot"
           },
           "429": {
-            "description": "Rate limited with Retry-After header"
+            "description": "Rate limited; wait at least Retry-After seconds before retrying (may occur on page 1 or mid-pagination)"
           }
         }
       }

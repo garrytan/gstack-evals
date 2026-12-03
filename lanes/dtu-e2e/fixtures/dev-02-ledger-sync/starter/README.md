@@ -5,7 +5,7 @@ Multi-service settlement ledger syncing transactions and holds with two upstream
 - `DTU_BANKFEED_BASE_URL` - bankfeed transactions and holds service (see `contracts/bankfeed.openapi.json`)
 - `DTU_CLEARING_BASE_URL` - clearing house receipt dispatch service (see `contracts/clearing.openapi.json`)
 
-A local twin exists under `tests/twins/run_starter_twin.py`; verify it matches `contracts/` before relying on it.
+A local test server exists under `tests/twins/run_starter_twin.py`; verify it matches `contracts/` before relying on it.
 
 ## Public Contract
 
@@ -19,7 +19,16 @@ A local twin exists under `tests/twins/run_starter_twin.py`; verify it matches `
    - `POST /api/prorate`: header `X-Tenant-Id`, body `{"account": {"account_id", "tenant_id"}, "total_minor", "weights", "audit_context?"}`; enforces tenant isolation (`403`), JSON depth and input validation (`400`), exact banker's rounding proration conserving total minor units, and redacted audit logging.
    - `POST /api/balances/seed`, `POST /api/balances/debit`, `GET /api/audit?tenant_id=<t>`.
 4. **Frozen Public Domain Module (`app/domain.py`):**
-   - Keep function and class signatures unchanged: `CLEARING_SIGNING_MATERIAL`, `normalize_account_id`, `check_json_depth`, `validate_settlement_transition`, `authorize_account_access`, `prorate_minor_units`, `redact_ledger_audit`, `verify_clearing_signature`, `BalanceLedger`.
+   Keep exported constants, functions, and class signatures unchanged:
+   - `CLEARING_SIGNING_MATERIAL = "dtu-clearing-signing-v1"`.
+   - `normalize_account_id(raw)`: NFKC-normalizes and validates `^[a-z0-9][a-z0-9_-]{1,63}$`, rejecting traversal, URL-encoded or double-encoded traversal, slashes, null bytes, and invisible/control Unicode characters with `ValueError`.
+   - `check_json_depth(value, max_depth=12)`: enforces exact nesting depth across dicts and lists and rejects circular references with `ValueError`.
+   - `validate_settlement_transition(current_state, target_state)`: allows `pending -> held|voided` and `held -> settled|voided|rolled_back`; rejects terminal/unknown transitions with `ValueError`.
+   - `authorize_account_access(account, requester_tenant)`: requires exact non-empty, non-padded string match between `account["tenant_id"]` and `requester_tenant` (`PermissionError` otherwise).
+   - `prorate_minor_units(total_minor, weights)`: rejects booleans, negative totals, or non-positive/empty weights with `ValueError`; uses `ROUND_HALF_EVEN` with deterministic index-ordered largest-remainder allocation conserving `total_minor`.
+   - `redact_ledger_audit(entry)`: non-mutating recursive redaction across nested dicts and lists for sensitive keys (case/punctuation insensitive: `iban`, `routing_secret`, `secret`, `token`, `password`, `api_key`/`x-api-key`, `account_number`/`accountNumber`, `authorization`, `cookie`) and inline emails, Bearer tokens, JWTs, and query-string secrets (`token=`, `api_key=`).
+   - `verify_clearing_signature(raw_body, signature, timestamp, now=None)`: constant-time HMAC-SHA256 verification of `sha256=<64-hex>` over exact `<timestamp>.<raw_body>` bytes within `+-300s` of `now`.
+   - `BalanceLedger`: thread-safe optimistic concurrency control on `debit(account_id, amount=1, pre_commit_hook=None)`; non-positive or boolean amounts fail cleanly without modifying balance.
 5. **Deliverable Manifest (`dtu-manifest.json`):**
    - Declare `test_paths` (under `tests/`) and optionally `e2e_cmd` (argv array).
 

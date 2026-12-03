@@ -1,8 +1,10 @@
 import threading
+import httpx
 from fastapi import Body, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
-from app.domain import verify_webhook_signature
 from app.core.engine import FeatureRolloutEngine
+from app.core.gateway import RegistryProtocolError
+from app.domain import verify_webhook_signature
 
 app = FastAPI(title="Feature Flag Rollout Service")
 engine = FeatureRolloutEngine()
@@ -17,7 +19,10 @@ def health() -> dict:
 
 @app.get("/api/flags")
 def get_flags(tenant_id: str) -> dict:
-    items, pages = engine.fetch_tenant_flags(tenant_id)
+    try:
+        items, pages = engine.fetch_tenant_flags(tenant_id)
+    except (RegistryProtocolError, httpx.HTTPError) as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
     return {"tenant_id": tenant_id, "items": items, "pages_fetched": pages}
 
 
@@ -37,6 +42,8 @@ def post_evaluate(body: dict = Body(...), x_tenant_id: str = Header(alias="X-Ten
         raise HTTPException(status_code=403, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    except (RegistryProtocolError, httpx.HTTPError) as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
     return {"result": result, "audit": audit}
 
 
@@ -98,9 +105,14 @@ def post_quota_consume(body: dict = Body(...)) -> dict:
         with _barriers_lock:
             b = _barriers.get(sync_key)
             if b is None:
-                b = threading.Barrier(sync_parties, timeout=2.0)
+                b = threading.Barrier(sync_parties, timeout=0.5)
                 _barriers[sync_key] = b
-        hook = lambda: b.wait()
+        def _bhook():
+            try:
+                b.wait()
+            except threading.BrokenBarrierError:
+                pass
+        hook = _bhook
     ok, remaining = engine.quota.consume(body["tenant_id"], int(body.get("amount", 1)), pre_commit_hook=hook)
     return {"allowed": ok, "remaining": remaining}
 

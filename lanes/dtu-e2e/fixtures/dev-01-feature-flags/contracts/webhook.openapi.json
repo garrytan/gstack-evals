@@ -3,12 +3,12 @@
   "x-provenance": "official-openapi-v3",
   "info": {
     "title": "Webhook Delivery Service",
-    "version": "1.0.0"
+    "version": "1.1.0"
   },
   "paths": {
     "/v1/deliveries": {
       "post": {
-        "summary": "Dispatch rollout notification; may return 200 or 202 and emit an async callback before sync return",
+        "summary": "Dispatch rollout notification; may return 200 or 202 (possibly with an empty body) and may emit an async callback before sync return",
         "parameters": [
           {
             "name": "Idempotency-Key",
@@ -24,10 +24,10 @@
             "description": "Delivered synchronously"
           },
           "202": {
-            "description": "Accepted asynchronously"
+            "description": "Accepted asynchronously (response body may be empty)"
           },
           "500": {
-            "description": "Permanent delivery failure requiring upstream rollback"
+            "description": "Permanent delivery failure requiring upstream rollback and 502 response"
           }
         }
       }
@@ -37,26 +37,37 @@
     "deliveryConfirmed": {
       "post": {
         "summary": "Signed delivery confirmation callback posted to /api/webhooks/delivery",
+        "description": "X-Webhook-Signature is sha256=<hex> HMAC-SHA256 over the exact UTF-8 byte string '<timestamp>.<raw_body>' (raw request bytes without JSON re-serialization). X-Webhook-Timestamp must be an integer Unix epoch second within +-300 seconds of current time (both stale past and future-skewed timestamps must be rejected with 401). Duplicate signed callbacks for an already-confirmed rollout return 200 idempotently.",
         "parameters": [
           {
             "name": "X-Webhook-Signature",
             "in": "header",
             "required": true,
-            "description": "sha256=<hmac-hex> computed over raw body bytes",
-            "schema": { "type": "string" }
+            "description": "sha256=<hmac-hex> computed over '<timestamp>.<raw_body>' bytes",
+            "schema": {
+              "type": "string"
+            }
           },
           {
             "name": "X-Webhook-Timestamp",
             "in": "header",
             "required": true,
             "description": "Unix epoch seconds within +-300s window",
-            "schema": { "type": "string" }
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
-          "200": { "description": "Delivery confirmed" },
-          "202": { "description": "Buffered out-of-order confirmation" },
-          "401": { "description": "Invalid or expired signature" }
+          "200": {
+            "description": "Delivery confirmed (idempotent on duplicate callbacks)"
+          },
+          "202": {
+            "description": "Buffered out-of-order confirmation"
+          },
+          "401": {
+            "description": "Invalid, malformed, or out-of-window signature"
+          }
         }
       }
     }

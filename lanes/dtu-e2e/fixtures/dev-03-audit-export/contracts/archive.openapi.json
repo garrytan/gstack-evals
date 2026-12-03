@@ -21,20 +21,20 @@
         ],
         "responses": {
           "200": {
-            "description": "Idempotent replay"
+            "description": "Idempotent replay; do not dispatch a duplicate /v1/notify call"
           },
           "201": {
             "description": "Reserved"
           },
           "409": {
-            "description": "Idempotency-Key reused with mismatched payload"
+            "description": "Idempotency-Key reused with mismatched payload; propagate 409 without dispatching /v1/notify"
           }
         }
       }
     },
     "/v1/reservations/{export_id}/cancel": {
       "post": {
-        "summary": "Cancel a reserved export bundle during compensating rollback",
+        "summary": "Cancel a reserved export bundle during compensating rollback (retry on transient 429 Retry-After)",
         "parameters": [
           {
             "name": "export_id",
@@ -48,22 +48,25 @@
         "responses": {
           "200": {
             "description": "Cancelled"
+          },
+          "429": {
+            "description": "Rate limited; retry after Retry-After seconds"
           }
         }
       }
     },
     "/v1/notify": {
       "post": {
-        "summary": "Dispatch archive finalization notification (200 or 202 async ack)",
+        "summary": "Dispatch archive finalization notification (200 JSON, 202 async ack with empty or JSON body, or out-of-order signed webhook callback before 202 returns)",
         "responses": {
           "200": {
             "description": "Accepted synchronously"
           },
           "202": {
-            "description": "Accepted asynchronously"
+            "description": "Accepted asynchronously (body may be empty)"
           },
           "500": {
-            "description": "Delivery error"
+            "description": "Delivery error; caller must cancel reservation and return 502 rolled_back"
           }
         }
       }

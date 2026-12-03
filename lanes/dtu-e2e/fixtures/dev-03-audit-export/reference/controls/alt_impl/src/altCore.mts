@@ -23,7 +23,7 @@ class AltEvents {
         resp = await fetch(url, { headers });
         if (resp.status === 429) {
           const ra = Number(resp.headers.get("retry-after") ?? "0");
-          const waitMs = Number.isFinite(ra) && ra > 0 ? Math.min(ra * 1000, 150) : 10;
+          const waitMs = Number.isFinite(ra) && ra > 0 ? Math.min(ra * 1000, 1000) : 20;
           await new Promise((r) => setTimeout(r, waitMs));
           continue;
         }
@@ -38,6 +38,8 @@ class AltEvents {
         continue;
       }
       if (!resp.ok) throw new Error("events upstream error: HTTP " + resp.status);
+      const ct = (resp.headers.get("content-type") ?? "").toLowerCase();
+      if (!ct.includes("application/json")) throw new Error("events upstream returned non-JSON Content-Type: " + ct);
       const body = (await resp.json()) as { items?: Array<{ event_id: string; tenant_id: string; envelope?: { action?: string; actor?: string }; action?: string; label?: string }>; next_cursor?: string | null; errors?: unknown[] };
       if (Array.isArray(body.errors) && body.errors.length > 0) throw new Error("events upstream returned partial errors envelope");
       const rawItems = Array.isArray(body.items) ? body.items : [];
@@ -74,11 +76,17 @@ class AltArchive {
     return { status: resp.status, body: (await resp.json().catch(() => ({}))) as Record<string, unknown> };
   }
   async cancelReservation(exportId: string): Promise<void> {
-    await fetch(this.baseUrl() + "/v1/reservations/" + encodeURIComponent(exportId) + "/cancel", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ export_id: exportId }),
-    });
+    const url = this.baseUrl() + "/v1/reservations/" + encodeURIComponent(exportId) + "/cancel";
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const resp = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ export_id: exportId }) });
+      if (resp.status === 429) {
+        const ra = Number(resp.headers.get("retry-after") ?? "0.05");
+        const waitMs = Number.isFinite(ra) && ra > 0 ? Math.min(ra * 1000, 1000) : 50;
+        await new Promise((r) => setTimeout(r, waitMs));
+        continue;
+      }
+      return;
+    }
   }
   async dispatchNotification(exportId: string, tenantId: string, destinationPath: string, idemKey: string): Promise<{ status: number; body: Record<string, unknown> }> {
     const resp = await fetch(this.baseUrl() + "/v1/notify", {

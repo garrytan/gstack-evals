@@ -26,6 +26,7 @@ import {
   type IsolatedTwinsHandle,
 } from "./sandbox-runner.ts";
 import {
+  DEFAULT_VARIANT_TIMEOUT_MS,
   gradeAxis3Transplant,
   hashLockedConfigs,
   runGraderOnStagedVariant,
@@ -166,7 +167,7 @@ export function admitDtuUnit(opts: AdmitUnitOptions): AdmissionReport {
   const startMs = Date.now();
   const reps = opts.reps ?? 3;
   const faultReps = opts.faultReps ?? 2;
-  const timeoutMs = opts.timeoutMs ?? 120_000;
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_VARIANT_TIMEOUT_MS;
   const layout = loadUnitLayout(opts.unitDir);
   const { meta } = layout;
   const checks: AdmissionCheckRow[] = [];

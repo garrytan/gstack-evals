@@ -7,7 +7,6 @@ class FlagstoreClient:
         self.base_url = (base_url or os.environ.get("DTU_FLAGSTORE_BASE_URL", "")).rstrip("/")
 
     def fetch_flags(self, tenant_id: str) -> tuple[list[dict], int]:
-        # Bug: ignores next_cursor, ETag/304, and 429 Retry-After
         resp = httpx.get(f"{self.base_url}/v1/flags", params={"tenant_id": tenant_id}, timeout=5.0)
         resp.raise_for_status()
         data = resp.json()
