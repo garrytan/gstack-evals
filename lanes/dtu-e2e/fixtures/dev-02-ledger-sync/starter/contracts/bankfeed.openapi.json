@@ -1,0 +1,98 @@
+{
+  "openapi": "3.1.0",
+  "x-provenance": "official-openapi-v3",
+  "info": {
+    "title": "Bankfeed Transactions & Holds API",
+    "version": "1.0.0"
+  },
+  "paths": {
+    "/v1/transactions": {
+      "get": {
+        "summary": "List account transactions with nested money object, opaque cursor pagination, ETag 304, and 429 Retry-After",
+        "parameters": [
+          {
+            "name": "account_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Transaction page with nested money { minor_units, currency }"
+          },
+          "304": {
+            "description": "Not Modified"
+          },
+          "429": {
+            "description": "Rate limited with Retry-After header"
+          }
+        }
+      }
+    },
+    "/v1/holds": {
+      "post": {
+        "summary": "Place an idempotent settlement hold (returns 409 on payload mismatch for reused Idempotency-Key)",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Idempotent replay"
+          },
+          "201": {
+            "description": "Hold placed"
+          },
+          "409": {
+            "description": "Idempotency-Key reused with different amount or account"
+          }
+        }
+      }
+    },
+    "/v1/holds/{settlement_id}/void": {
+      "post": {
+        "summary": "Compensating void for a previously placed hold",
+        "parameters": [
+          {
+            "name": "settlement_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Hold voided"
+          }
+        }
+      }
+    }
+  }
+}

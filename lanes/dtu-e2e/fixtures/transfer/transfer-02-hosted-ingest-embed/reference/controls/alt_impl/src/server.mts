@@ -41,8 +41,16 @@ async function embed(text: string): Promise<number[]> {
     });
     if (r.status === 429 && i < 5) {
       const ra = r.headers.get("retry-after");
-      const n = ra ? Number(ra.trim()) : 0;
-      const ms = Number.isFinite(n) ? Math.min(Math.max(0, n * 1000), 200) : 20;
+      let ms = 20;
+      if (ra) {
+        const trimmed = ra.trim();
+        const n = Number(trimmed);
+        if (Number.isFinite(n)) ms = Math.min(Math.max(0, n * 1000), 10_000);
+        else {
+          const dt = Date.parse(trimmed);
+          if (Number.isFinite(dt)) ms = Math.min(Math.max(0, dt - Date.now()), 10_000);
+        }
+      }
       if (ms > 0) await new Promise((res) => setTimeout(res, ms));
       continue;
     }
@@ -120,6 +128,10 @@ createServer((req, res) => {
       const up = await fetch(`${sinkBase()}/v1/documents`, { method: "POST", headers: uh, body: JSON.stringify({ job_id: b.job_id, doc_id: b.doc_id, workspace_id: b.workspace_id, source_id: sourceId, path: cleanPath, text: b.text, vector: vec }) });
       if (up.status === 409) return send(res, 409, { error: "idempotency_conflict" });
       if (up.status >= 400) return send(res, 502, { error: "sink_error" });
+      if (up.status === 200 && jobs.has(b.job_id)) {
+        const ex = jobs.get(b.job_id)!;
+        return send(res, 200, { job_id: b.job_id, status: ex.status, source_id: ex.source_id, dims: vec.length });
+      }
       const n = await fetch(`${sinkBase()}/v1/notify`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ job_id: b.job_id, doc_id: b.doc_id, source_id: sourceId }) });
       if (n.status >= 400) {
         await fetch(`${sinkBase()}/v1/documents/${encodeURIComponent(b.doc_id)}/rollback`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ doc_id: b.doc_id }) });

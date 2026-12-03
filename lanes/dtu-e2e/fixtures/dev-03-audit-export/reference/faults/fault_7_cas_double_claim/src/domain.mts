@@ -95,7 +95,7 @@ export class ExportQuotaLedger {
   async claim(tenantId: string, amount = 1, preCommitHook?: () => Promise<void> | void): Promise<{ allowed: boolean; remaining: number }> {
     const startVersion = this.versions.get(tenantId) ?? 0;
     const startBal = this.balances.get(tenantId) ?? 0;
-    if (startBal < amount) return { allowed: false, remaining: startBal };
+    if (amount <= 0 || startBal < amount) return { allowed: false, remaining: startBal };
     if (preCommitHook) await preCommitHook();
     const curVersion = this.versions.get(tenantId) ?? 0;
     const curBal = this.balances.get(tenantId) ?? 0;

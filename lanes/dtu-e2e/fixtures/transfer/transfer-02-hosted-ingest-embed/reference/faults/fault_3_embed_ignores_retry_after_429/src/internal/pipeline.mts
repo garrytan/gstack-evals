@@ -74,6 +74,10 @@ export class RefIngestPipeline {
     });
     if (up.status === 409) return { status: 409, body: { error: "idempotency_conflict" } };
     if (up.status >= 400) return { status: 502, body: { error: "sink_error" } };
+    if (up.status === 200 && this.jobs.has(p.jobId)) {
+      const ex = this.jobs.get(p.jobId)!;
+      return { status: 200, body: { job_id: p.jobId, status: ex.status, source_id: ex.source_id, dims: vec.length } };
+    }
 
     const notify = await fetch(`${this.sinkBase}/v1/notify`, {
       method: "POST",

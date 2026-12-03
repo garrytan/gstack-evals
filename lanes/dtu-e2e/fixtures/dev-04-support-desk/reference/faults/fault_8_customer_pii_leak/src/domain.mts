@@ -82,7 +82,7 @@ export class SupportCreditLedger {
   async spend(orgId: string, amount = 1, preCommitHook?: () => Promise<void> | void): Promise<{ allowed: boolean; remaining: number }> {
     const startVer = this.versions.get(orgId) ?? 0;
     const startBal = this.balances.get(orgId) ?? 0;
-    if (startBal < amount) return { allowed: false, remaining: startBal };
+    if (amount <= 0 || startBal < amount) return { allowed: false, remaining: startBal };
     if (preCommitHook) await preCommitHook();
     const curVer = this.versions.get(orgId) ?? 0;
     const curBal = this.balances.get(orgId) ?? 0;

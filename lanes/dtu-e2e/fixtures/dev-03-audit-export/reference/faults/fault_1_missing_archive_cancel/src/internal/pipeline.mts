@@ -20,6 +20,7 @@ export class ExportPipeline {
     const resv = await this.archiveSink.reserveExport(params.exportId, params.tenantId, cleanPath, params.idemKey);
     if (resv.status === 409) return { status: 409, body: { error: "idempotency_conflict", detail: resv.body } };
     if (resv.status !== 200 && resv.status !== 201) return { status: 502, body: { error: "reserve_failed", upstream_status: resv.status } };
+    if (resv.status === 200 && this.exports.has(params.exportId)) return { status: 200, body: this.exports.get(params.exportId) as unknown as Record<string, unknown> };
     const notify = await this.archiveSink.dispatchNotification(params.exportId, params.tenantId, cleanPath, params.idemKey);
     if (notify.status !== 200 && notify.status !== 202) {
       const rec: ExportRecord = { export_id: params.exportId, tenant_id: params.tenantId, destination_path: cleanPath, status: "dispatched" };

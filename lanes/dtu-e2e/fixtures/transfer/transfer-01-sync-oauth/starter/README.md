@@ -18,7 +18,7 @@ This TypeScript project uses **Vitest 2.x** (`vitest run`) as its test runner. `
    - `POST /api/sync/events`: headers `X-Account-Id`; body `{"account_id", "sync_token?", "time_min?"}`. Never sends `time_min` alongside `sync_token`, refreshes expired bearer tokens on `401`, and drains all pages.
    - `GET /api/sync/checkpoint?account_id=<id>`: returns the last committed checkpoint for the account.
    - `POST /api/guard/check`: header `X-Account-Id`; body `{"account_id", "root_dir?", "candidate_path?", "alias?", "share_url?", "payload?", "audit_entry?"}`. Enforces account isolation (`403`), symlink-safe path containment (`isPathContained` via `realpathSync`, `400`), JSON depth cap (`400`), Unicode `NFKC` alias folding, percent-decoded share-link token extraction (`%3d` / URL-encoded params), and PII/token redaction.
-   - `POST /api/webhooks/sync`: verifies `X-Sync-Signature` (HMAC-SHA256 over raw body bytes using `SYNC_SIGNING_MATERIAL`) and `X-Sync-Timestamp` (+-300s replay window), returning `401` on failure.
+   - `POST /api/webhooks/sync`: verifies `X-Sync-Signature` (HMAC-SHA256 over `<timestamp>.<raw_body>` using `SYNC_SIGNING_MATERIAL`) and `X-Sync-Timestamp` (+-300s replay window), returning `401` on failure.
    - `POST /api/quotas/seed`, `POST /api/quotas/consume`.
 4. **Frozen Public Domain Module (`src/domain.mts`):**
    - Keep exported signatures unchanged: `SYNC_SIGNING_MATERIAL`, `OAUTH_CLIENT_ID`, `OAUTH_CLIENT_CREDENTIAL`, `isPathContained`, `normalizeAlias`, `extractShareLinkTokens`, `authorizeAccountAccess`, `checkJsonDepth`, `redactSyncLog`, `verifySyncWebhookSignature`, `SyncQuotaLedger`.

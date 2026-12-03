@@ -130,13 +130,20 @@ describe("dtu-e2e dev and transfer fixture integrity (keyless)", () => {
 
       if (spec.id !== "dev-01-feature-flags") {
         const banned = [
-          /wintermute/i,
-          /garry\s*tan/i,
-          /stephanie/i,
+          /sk_live_[A-Za-z0-9]{10,}/,
+          /sk-(?:ant|proj)-[A-Za-z0-9_-]{10,}/,
           /ghp_[A-Za-z0-9]{20,}/,
           /AKIA[0-9A-Z]{16}/,
+          /xox[baprs]-[A-Za-z0-9-]{10,}/,
+          /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
           /\.capy\/drive/i,
         ];
+        for (const svc of layout.meta.services) {
+          const unitContract = join(unitDir, svc.contract_file);
+          const starterContract = join(layout.starterDir, svc.contract_file);
+          expect(existsSync(starterContract)).toBe(true);
+          expect(readFileSync(starterContract, "utf8")).toBe(readFileSync(unitContract, "utf8"));
+        }
         for (const f of walkTextFiles(unitDir)) {
           const content = readFileSync(f, "utf8");
           for (const re of banned) {

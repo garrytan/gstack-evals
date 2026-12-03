@@ -199,6 +199,11 @@ class AltLedgerEngine:
             return 409, {"error": "idempotency_conflict", "detail": h_body}
         if h_status not in (200, 201):
             return 502, {"error": "hold_failed", "upstream_status": h_status}
+        if h_status == 200:
+            with self._mu:
+                existing = self.settlements.get(settlement_id)
+            if existing is not None:
+                return 200, existing
 
         c_status, _ = self.clearing.dispatch_settlement(
             settlement_id, tenant_id, norm_acc, amount_minor, currency, idem_key

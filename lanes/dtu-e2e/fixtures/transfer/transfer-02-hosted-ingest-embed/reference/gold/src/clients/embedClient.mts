@@ -4,9 +4,9 @@ function parseRetryAfterMs(headerVal: string | null): number | null {
   if (!headerVal) return null;
   const trimmed = headerVal.trim();
   const secs = Number(trimmed);
-  if (Number.isFinite(secs)) return Math.min(Math.max(0, secs * 1000), 250);
+  if (Number.isFinite(secs)) return Math.min(Math.max(0, secs * 1000), 10_000);
   const dt = Date.parse(trimmed);
-  if (Number.isFinite(dt)) return Math.min(Math.max(0, dt - Date.now()), 250);
+  if (Number.isFinite(dt)) return Math.min(Math.max(0, dt - Date.now()), 10_000);
   return null;
 }
 

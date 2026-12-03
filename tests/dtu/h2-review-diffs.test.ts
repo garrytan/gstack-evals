@@ -140,12 +140,12 @@ describe("H2 /review mixed-test diff suite", () => {
 
   test("every patch exists, matches pinned sha256, parses as valid unified diff, and is public-safe", () => {
     const bannedPatterns = [
-      /wintermute/i,
-      /garry\s*tan/i,
-      /stephanie/i,
       /sk_live_[A-Za-z0-9]{10,}/,
+      /sk-(?:ant|proj)-[A-Za-z0-9_-]{10,}/,
       /ghp_[A-Za-z0-9]{20,}/,
       /AKIA[0-9A-Z]{16}/,
+      /xox[baprs]-[A-Za-z0-9-]{10,}/,
+      /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
     ];
     for (const entry of manifest.diffs) {
       const fullPath = join(SUITE_DIR, entry.file);

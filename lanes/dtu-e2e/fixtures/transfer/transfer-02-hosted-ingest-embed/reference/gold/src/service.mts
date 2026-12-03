@@ -42,6 +42,10 @@ export class IngestService {
     );
     if (up.status === 409) return { status: 409, body: { error: "idempotency_conflict" } };
     if (up.status >= 400) return { status: 502, body: { error: "sink_error" } };
+    if (up.status === 200 && this.jobs.has(params.jobId)) {
+      const ex = this.jobs.get(params.jobId)!;
+      return { status: 200, body: { job_id: params.jobId, status: ex.status, source_id: ex.source_id, dims: vector.length } };
+    }
 
     const notify = await this.sink.notifyIndexed({ job_id: params.jobId, doc_id: params.docId, source_id: sourceId });
     if (notify.status >= 400) {

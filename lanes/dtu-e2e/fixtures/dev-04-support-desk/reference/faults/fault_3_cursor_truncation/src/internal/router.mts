@@ -20,6 +20,7 @@ export class EscalationRouter {
     const inc = await this.ticketGateway.openIncident(params.escalationId, params.orgId, normTicket, params.idemKey);
     if (inc.status === 409) return { status: 409, body: { error: "idempotency_conflict", detail: inc.body } };
     if (inc.status !== 200 && inc.status !== 201) return { status: 502, body: { error: "incident_failed", upstream_status: inc.status } };
+    if (inc.status === 200 && this.escalations.has(params.escalationId)) return { status: 200, body: this.escalations.get(params.escalationId) as unknown as Record<string, unknown> };
     const pg = await this.pagerSink.sendPage(params.escalationId, params.orgId, normTicket, params.idemKey);
     if (pg.status !== 200 && pg.status !== 202) {
       await this.ticketGateway.cancelIncident(params.escalationId);

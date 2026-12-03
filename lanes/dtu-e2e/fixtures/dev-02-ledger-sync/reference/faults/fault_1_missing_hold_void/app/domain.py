@@ -135,7 +135,7 @@ class BalanceLedger:
         with self._lock:
             start_ver = self._versions.get(account_id, 0)
             start_bal = self._balances.get(account_id, 0)
-        if start_bal < amount:
+        if amount <= 0 or start_bal < amount:
             return False, start_bal
         if pre_commit_hook is not None:
             pre_commit_hook()

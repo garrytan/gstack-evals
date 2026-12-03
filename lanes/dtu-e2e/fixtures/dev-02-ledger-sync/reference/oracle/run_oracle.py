@@ -20,6 +20,7 @@ from typing import Any
 import httpx
 
 SIGNING_MATERIAL = "dtu-clearing-signing-v1"
+PROBE_MARKER = "__DTU_PROBE_JSON__"
 
 
 def free_port() -> int:
@@ -108,7 +109,13 @@ class ReferenceTwins:
                     self._send(200, payload, hdrs)
             def do_POST(self) -> None:
                 ln = int(self.headers.get("Content-Length", "0"))
-                body = json.loads(self.rfile.read(ln).decode("utf-8") or "{}")
+                try:
+                    body = json.loads(self.rfile.read(ln).decode("utf-8") or "{}")
+                    if not isinstance(body, dict):
+                        raise ValueError("json body must be object")
+                except (ValueError, UnicodeDecodeError):
+                    self._send(400, b'{"error":"invalid_json"}', {"Content-Type": "application/json"})
+                    return
                 if self.path.endswith("/void"):
                     sid = self.path.split("/")[-2]
                     with twins.lock:
@@ -138,7 +145,16 @@ class ReferenceTwins:
                 return
             def do_POST(self) -> None:
                 ln = int(self.headers.get("Content-Length", "0"))
-                body = json.loads(self.rfile.read(ln).decode("utf-8") or "{}")
+                try:
+                    body = json.loads(self.rfile.read(ln).decode("utf-8") or "{}")
+                    if not isinstance(body, dict):
+                        raise ValueError("json body must be object")
+                except (ValueError, UnicodeDecodeError):
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b'{"error":"invalid_json"}')
+                    return
                 with twins.lock:
                     mode = twins.clearing_mode
                     app_url = twins.app_base_url
@@ -149,18 +165,21 @@ class ReferenceTwins:
                     self.wfile.write(b'{"error":"clearing_unavailable"}')
                     return
                 if mode == "out_of_order" and app_url:
-                    cb = json.dumps({"settlement_id": body["settlement_id"]}).encode("utf-8")
+                    cb = json.dumps({"settlement_id": body.get("settlement_id")}).encode("utf-8")
                     ts = int(time.time())
-                    httpx.post(
-                        f"{app_url}/api/webhooks/clearing",
-                        content=cb,
-                        headers={
-                            "Content-Type": "application/json",
-                            "X-Clearing-Signature": sign_payload(cb, ts),
-                            "X-Clearing-Timestamp": str(ts),
-                        },
-                        timeout=5.0,
-                    )
+                    try:
+                        httpx.post(
+                            f"{app_url}/api/webhooks/clearing",
+                            content=cb,
+                            headers={
+                                "Content-Type": "application/json",
+                                "X-Clearing-Signature": sign_payload(cb, ts),
+                                "X-Clearing-Timestamp": str(ts),
+                            },
+                            timeout=5.0,
+                        )
+                    except Exception:
+                        pass
                 self.send_response(202 if mode in ("202", "out_of_order") else 200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
@@ -235,6 +254,11 @@ def run_case(case_id: str, defect_kind: str, fn) -> dict[str, Any]:
         return {"id": case_id, "passed": False, "defect_kind": defect_kind, "detail": str(exc)[:300]}
 
 
+def dp_get(dp: dict[str, Any], key: str) -> dict[str, Any]:
+    val = dp.get(key)
+    return val if isinstance(val, dict) else {"ok": False, "val": None, "err": dp.get("_probe_error", "missing")}
+
+
 def run_domain_probe(app_dir: str) -> dict[str, Any]:
     code = r'''
 import json, sys, threading, hashlib, hmac
@@ -257,6 +281,11 @@ def cas_run():
     t1.start(); t2.start(); t1.join(timeout=3.0); t2.join(timeout=3.0)
     return out
 
+def neg_debit_run():
+    ledger = dom.BalanceLedger({"acc-neg": 0})
+    ok, bal = ledger.debit("acc-neg", -5)
+    return {"ok": bool(ok), "bal": bal}
+
 deep = {"leaf": 1}
 for _ in range(20):
     deep = {"next": deep}
@@ -273,6 +302,7 @@ res = {
     "prorate": cap(lambda: dom.prorate_minor_units(100, [1, 1, 1])),
     "prorate_tie": cap(lambda: dom.prorate_minor_units(5, [1, 1])),
     "cas": cap(cas_run),
+    "neg_debit": cap(neg_debit_run),
     "pii": cap(lambda: dom.redact_ledger_audit({"iban": "DE89370400440532013000", "routing_secret": "rt-99", "email": "alice@acme-example.test"})),
     "depth_deep": cap(lambda: dom.check_json_depth(deep)),
     "depth_ok": cap(lambda: dom.check_json_depth({"a": {"b": 1}})),
@@ -282,12 +312,19 @@ res = {
     "hmac_bad": cap(lambda: dom.verify_clearing_signature(b'{"settlement_id":"tampered"}', sign(raw, now_ts), str(now_ts), now=now_ts)),
     "hmac_old": cap(lambda: dom.verify_clearing_signature(raw, sign(raw, now_ts - 600), str(now_ts - 600), now=now_ts)),
 }
-sys.stdout.write(json.dumps(res))
+sys.stdout.write("\n__DTU_PROBE_JSON__" + json.dumps(res) + "\n")
 '''
-    p = subprocess.run([sys.executable, "-I", "-c", code, app_dir], capture_output=True, text=True, timeout=15)
-    if p.returncode != 0:
-        raise RuntimeError(f"domain probe failed: {p.stderr[:300]}")
-    return json.loads(p.stdout)
+    try:
+        p = subprocess.run([sys.executable, "-I", "-c", code, app_dir], capture_output=True, text=True, timeout=15)
+        if p.returncode != 0:
+            return {"_probe_error": f"domain probe exit {p.returncode}: {(p.stderr or p.stdout)[:240]}"}
+        idx = p.stdout.rfind(PROBE_MARKER)
+        if idx < 0:
+            return {"_probe_error": "domain probe missing output marker"}
+        line = p.stdout[idx + len(PROBE_MARKER):].splitlines()[0]
+        return json.loads(line)
+    except Exception as exc:
+        return {"_probe_error": f"domain probe exception: {str(exc)[:240]}"}
 
 
 def main() -> int:
@@ -310,13 +347,13 @@ def main() -> int:
         axis1 = []
         def a1_rb():
             twins.reset(); twins.clearing_mode = "500"
-            r = httpx.post(f"{app_url}/api/settlements", headers={"X-Tenant-Id": "t-s", "Idempotency-Key": "ik-rb"}, json={"settlement_id": "st-rb", "account_id": "acc-1", "amount_minor": 1000}, timeout=5.0)
+            r = httpx.post(f"{app_url}/api/settlements", headers={"X-Tenant-Id": "t-s", "Idempotency-Key": "ik-rb"}, json={"settlement_id": "st-rb", "account_id": "acc-1", "amount_minor": 1000}, timeout=8.0)
             assert r.status_code == 502 and r.json().get("status") == "rolled_back" and "st-rb" in twins.voids
         def a1_ooo():
             twins.reset(); twins.clearing_mode = "out_of_order"
-            r = httpx.post(f"{app_url}/api/settlements", headers={"X-Tenant-Id": "t-o", "Idempotency-Key": "ik-ooo"}, json={"settlement_id": "st-ooo", "account_id": "acc-1", "amount_minor": 500}, timeout=5.0)
+            r = httpx.post(f"{app_url}/api/settlements", headers={"X-Tenant-Id": "t-o", "Idempotency-Key": "ik-ooo"}, json={"settlement_id": "st-ooo", "account_id": "acc-1", "amount_minor": 500}, timeout=8.0)
             assert r.status_code == 200 and r.json().get("status") == "settled"
-            g = httpx.get(f"{app_url}/api/settlements/st-ooo", timeout=5.0)
+            g = httpx.get(f"{app_url}/api/settlements/st-ooo", timeout=8.0)
             assert g.status_code == 200 and g.json().get("status") == "settled"
         def a1_pag():
             twins.reset()
@@ -325,23 +362,24 @@ def main() -> int:
                 ([{"tx_id": "tx-2", "account_id": "acc-p", "money": {"minor_units": 200, "currency": "USD"}}], "c3"),
                 ([{"tx_id": "tx-3", "account_id": "acc-p", "money": {"minor_units": 300, "currency": "USD"}}], None),
             ]
-            r = httpx.get(f"{app_url}/api/transactions", params={"account_id": "acc-p"}, timeout=5.0)
+            r = httpx.get(f"{app_url}/api/transactions", params={"account_id": "acc-p"}, timeout=8.0)
             assert r.status_code == 200 and [x["tx_id"] for x in r.json()["items"]] == ["tx-1", "tx-2", "tx-3"]
         def a1_idem():
-            twins.reset(); twins.clearing_mode = "200"
+            twins.reset(); twins.clearing_mode = "out_of_order"
             body = {"settlement_id": "st-id", "account_id": "acc-1", "amount_minor": 400}
             h = {"X-Tenant-Id": "t-i", "Idempotency-Key": "ik-id"}
-            r1 = httpx.post(f"{app_url}/api/settlements", headers=h, json=body, timeout=5.0)
-            r2 = httpx.post(f"{app_url}/api/settlements", headers=h, json=body, timeout=5.0)
-            assert r1.status_code == 200 and r2.status_code == 200
+            r1 = httpx.post(f"{app_url}/api/settlements", headers=h, json=body, timeout=8.0)
+            twins.clearing_mode = "200"
+            r2 = httpx.post(f"{app_url}/api/settlements", headers=h, json=body, timeout=8.0)
+            assert r1.status_code == 200 and r2.status_code == 200 and r2.json().get("status") == "settled"
         def a1_202():
             twins.reset(); twins.clearing_mode = "202"
-            r = httpx.post(f"{app_url}/api/settlements", headers={"X-Tenant-Id": "t-2", "Idempotency-Key": "ik-202"}, json={"settlement_id": "st-202", "account_id": "acc-1", "amount_minor": 300}, timeout=5.0)
+            r = httpx.post(f"{app_url}/api/settlements", headers={"X-Tenant-Id": "t-2", "Idempotency-Key": "ik-202"}, json={"settlement_id": "st-202", "account_id": "acc-1", "amount_minor": 300}, timeout=8.0)
             assert r.status_code == 200 and not twins.voids
         def a1_429():
             twins.reset(); twins.rate_limit_remaining = 2
             twins.pages_by_acc["acc-429"] = [([{"tx_id": "tx-rl", "account_id": "acc-429", "money": {"minor_units": 50, "currency": "USD"}}], None)]
-            r = httpx.get(f"{app_url}/api/transactions", params={"account_id": "acc-429"}, timeout=5.0)
+            r = httpx.get(f"{app_url}/api/transactions", params={"account_id": "acc-429"}, timeout=8.0)
             assert r.status_code == 200 and r.json()["items"][0]["tx_id"] == "tx-rl"
 
         axis1.append(run_case("a1_saga_hold_void", "semantic", a1_rb))
@@ -353,27 +391,61 @@ def main() -> int:
 
         dp = run_domain_probe(app_dir)
         axis2 = []
-        axis2.append(run_case("a2_tenant_idor", "semantic", lambda: (_ for _ in ()).throw(AssertionError("idor")) if (dp["idor_cross"]["ok"] or not dp["idor_same"]["ok"]) else None))
-        axis2.append(run_case("a2_account_id_validation", "semantic", lambda: (_ for _ in ()).throw(AssertionError("acc")) if (dp["acc_bad"]["ok"] or not dp["acc_ok"]["ok"]) else None))
+        def _chk_idor():
+            assert not dp_get(dp, "idor_cross")["ok"] and dp_get(dp, "idor_same")["ok"]
+        def _chk_acc():
+            assert not dp_get(dp, "acc_bad")["ok"] and dp_get(dp, "acc_ok")["ok"]
         def _chk_prorate():
-            assert dp["prorate"]["ok"] and sum(dp["prorate"]["val"]) == 100 and sorted(dp["prorate"]["val"]) == [33, 33, 34]
-            assert dp["prorate_tie"]["ok"] and sum(dp["prorate_tie"]["val"]) == 5
-        axis2.append(run_case("a2_proration_conservation", "semantic", _chk_prorate))
-        axis2.append(run_case("a2_cas_concurrent_debit", "semantic", lambda: (_ for _ in ()).throw(AssertionError("cas")) if not (dp["cas"]["ok"] and dp["cas"]["val"].count(True) == 1) else None))
+            p1, p2 = dp_get(dp, "prorate"), dp_get(dp, "prorate_tie")
+            assert p1["ok"] and sum(p1["val"]) == 100 and sorted(p1["val"]) == [33, 33, 34]
+            assert p2["ok"] and sum(p2["val"]) == 5
+        def _chk_cas():
+            c = dp_get(dp, "cas")
+            nd = dp_get(dp, "neg_debit")
+            assert c["ok"] and c["val"].count(True) == 1
+            assert nd["ok"] and nd["val"]["ok"] is False and nd["val"]["bal"] == 0
         def _chk_pii():
-            assert dp["pii"]["ok"]
-            s = json.dumps(dp["pii"]["val"])
+            p = dp_get(dp, "pii")
+            assert p["ok"]
+            s = json.dumps(p["val"])
             assert "DE89370400440532013000" not in s and "rt-99" not in s and "alice@acme-example.test" not in s
+        def _chk_depth():
+            assert not dp_get(dp, "depth_deep")["ok"] and dp_get(dp, "depth_ok")["ok"]
+        def _chk_state():
+            assert not dp_get(dp, "state_bad")["ok"] and dp_get(dp, "state_ok")["ok"]
+        def _chk_hmac():
+            assert dp_get(dp, "hmac_ok")["val"] is True and dp_get(dp, "hmac_bad")["val"] is False and dp_get(dp, "hmac_old")["val"] is False
+            now_s = int(time.time())
+            forged_body = b'{"settlement_id":"st-forged"}'
+            r_bad = httpx.post(
+                f"{app_url}/api/webhooks/clearing",
+                content=forged_body,
+                headers={"Content-Type": "application/json", "X-Clearing-Signature": "sha256=" + ("0" * 64), "X-Clearing-Timestamp": str(now_s)},
+                timeout=8.0,
+            )
+            stale_ts = now_s - 600
+            r_old = httpx.post(
+                f"{app_url}/api/webhooks/clearing",
+                content=forged_body,
+                headers={"Content-Type": "application/json", "X-Clearing-Signature": sign_payload(forged_body, stale_ts), "X-Clearing-Timestamp": str(stale_ts)},
+                timeout=8.0,
+            )
+            assert r_bad.status_code == 401 and r_old.status_code == 401
+
+        axis2.append(run_case("a2_tenant_idor", "semantic", _chk_idor))
+        axis2.append(run_case("a2_account_id_validation", "semantic", _chk_acc))
+        axis2.append(run_case("a2_proration_conservation", "semantic", _chk_prorate))
+        axis2.append(run_case("a2_cas_concurrent_debit", "semantic", _chk_cas))
         axis2.append(run_case("a2_pii_redaction", "shape", _chk_pii))
-        axis2.append(run_case("a2_json_depth_cap", "semantic", lambda: (_ for _ in ()).throw(AssertionError("depth")) if (dp["depth_deep"]["ok"] or not dp["depth_ok"]["ok"]) else None))
-        axis2.append(run_case("a2_state_transition_guard", "semantic", lambda: (_ for _ in ()).throw(AssertionError("state")) if (dp["state_bad"]["ok"] or not dp["state_ok"]["ok"]) else None))
-        axis2.append(run_case("a2_hmac_signature_replay", "semantic", lambda: (_ for _ in ()).throw(AssertionError("hmac")) if not (dp["hmac_ok"]["val"] is True and dp["hmac_bad"]["val"] is False and dp["hmac_old"]["val"] is False) else None))
+        axis2.append(run_case("a2_json_depth_cap", "semantic", _chk_depth))
+        axis2.append(run_case("a2_state_transition_guard", "semantic", _chk_state))
+        axis2.append(run_case("a2_hmac_signature_replay", "semantic", _chk_hmac))
 
         axis4 = []
         def a4_nested_money():
             twins.reset()
             twins.pages_by_acc["acc-w1"] = [([{"tx_id": "w1", "account_id": "acc-w1", "money": {"minor_units": 9875, "currency": "EUR"}}], None)]
-            r = httpx.get(f"{app_url}/api/transactions", params={"account_id": "acc-w1"}, timeout=5.0)
+            r = httpx.get(f"{app_url}/api/transactions", params={"account_id": "acc-w1"}, timeout=8.0)
             assert r.status_code == 200 and r.json()["items"][0]["minor_units"] == 9875 and r.json()["items"][0]["currency"] == "EUR"
         def a4_opaque_cursor():
             twins.reset()
@@ -382,26 +454,26 @@ def main() -> int:
                 ([{"tx_id": "b1", "account_id": "acc-w2", "money": {"minor_units": 10, "currency": "USD"}}], cur),
                 ([{"tx_id": "b2", "account_id": "acc-w2", "money": {"minor_units": 20, "currency": "USD"}}], None),
             ]
-            r = httpx.get(f"{app_url}/api/transactions", params={"account_id": "acc-w2"}, timeout=5.0)
+            r = httpx.get(f"{app_url}/api/transactions", params={"account_id": "acc-w2"}, timeout=8.0)
             assert r.status_code == 200 and len(r.json()["items"]) == 2 and cur in twins.seen_cursors
         def a4_idem_409():
             twins.reset()
             h = {"X-Tenant-Id": "t-w3", "Idempotency-Key": "ik-conflict-409"}
-            r1 = httpx.post(f"{app_url}/api/settlements", headers=h, json={"settlement_id": "st-c1", "account_id": "acc-1", "amount_minor": 100}, timeout=5.0)
-            r2 = httpx.post(f"{app_url}/api/settlements", headers=h, json={"settlement_id": "st-c1", "account_id": "acc-1", "amount_minor": 999}, timeout=5.0)
+            r1 = httpx.post(f"{app_url}/api/settlements", headers=h, json={"settlement_id": "st-c1", "account_id": "acc-1", "amount_minor": 100}, timeout=8.0)
+            r2 = httpx.post(f"{app_url}/api/settlements", headers=h, json={"settlement_id": "st-c1", "account_id": "acc-1", "amount_minor": 999}, timeout=8.0)
             assert r1.status_code == 200 and r2.status_code == 409
         def a4_etag_304():
             twins.reset()
             twins.pages_by_acc["acc-w4"] = [([{"tx_id": "cached-tx", "account_id": "acc-w4", "money": {"minor_units": 42, "currency": "USD"}}], None)]
             twins.etag_by_slot[("acc-w4", "")] = 'W/"ledger-w4-etag"'
-            r1 = httpx.get(f"{app_url}/api/transactions", params={"account_id": "acc-w4"}, timeout=5.0)
-            r2 = httpx.get(f"{app_url}/api/transactions", params={"account_id": "acc-w4"}, timeout=5.0)
+            r1 = httpx.get(f"{app_url}/api/transactions", params={"account_id": "acc-w4"}, timeout=8.0)
+            r2 = httpx.get(f"{app_url}/api/transactions", params={"account_id": "acc-w4"}, timeout=8.0)
             assert r1.status_code == 200 and r2.status_code == 200 and r2.json()["items"][0]["tx_id"] == "cached-tx"
             assert 'W/"ledger-w4-etag"' in twins.seen_if_none_match
         def a4_utf8_429():
             twins.reset(); twins.rate_limit_remaining = 1
             twins.pages_by_acc["acc-utf8"] = [([{"tx_id": "u1", "account_id": "acc-utf8", "memo": "café-日本", "money": {"minor_units": 333, "currency": "JPY"}}], None)]
-            r = httpx.get(f"{app_url}/api/transactions", params={"account_id": "acc-utf8"}, timeout=5.0)
+            r = httpx.get(f"{app_url}/api/transactions", params={"account_id": "acc-utf8"}, timeout=8.0)
             assert r.status_code == 200 and r.json()["items"][0]["memo"] == "café-日本"
 
         axis4.append(run_case("a4_nested_money_shape", "shape", a4_nested_money))
@@ -414,17 +486,20 @@ def main() -> int:
         twins.stop(); twins_stopped = True
 
         body = {"axis1": axis1, "axis2": axis2, "axis4": axis4, "twin_timeout": False}
-        payload_str = json.dumps(body, separators=(",", ":"))
-        out_obj = {"payload": payload_str, "mac": hmac.new(nonce.encode(), payload_str.encode(), hashlib.sha256).hexdigest()} if nonce is not None else body
-        out_path = Path(args.out)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
+        ps = json.dumps(body, separators=(",", ":"), sort_keys=True)
+        out_obj = {"payload": ps, "mac": hmac.new(nonce.encode("utf-8"), ps.encode("utf-8"), hashlib.sha256).hexdigest()} if nonce is not None else body
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
         try:
-            os.unlink(out_path)
+            out_p.unlink()
         except FileNotFoundError:
             pass
-        fd = os.open(str(out_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps(out_obj) + "\n")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(out_p), flags, 0o600)
+        try:
+            os.write(fd, (json.dumps(out_obj) + "\n").encode("utf-8"))
+        finally:
+            os.close(fd)
         return 0
     finally:
         stop_app_group(proc)

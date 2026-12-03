@@ -18,7 +18,7 @@ This TypeScript project uses **Vitest 2.x** (`vitest run`) as its test runner. `
 3. **HTTP Endpoints:**
    - `GET /api/tickets?org_id=<id>`: drains all pages following `next_cursor`, honors `429 Retry-After`, supports `ETag` / `304 Not Modified`, and extracts nested `sla.tier` and `sla.response_minutes`.
    - `POST /api/escalations`: headers `X-Org-Id`, `Idempotency-Key`; body `{"escalation_id", "ticket_id", "current_state?", "target_state?"}`; validates ticket ID and state transition; opens incident on tickets API (propagating `409` on idempotency mismatch), pages on-call (`200` or `202`), cancels incident on pager failure (`502`), and reconciles out-of-order pager ack webhooks.
-   - `POST /api/webhooks/pager`: verifies `X-Pager-Signature` (HMAC-SHA256 over raw body bytes using `PAGER_SIGNING_MATERIAL` from `src/domain.mts`) and `X-Pager-Timestamp` (+-300s replay window), returning `401` on failure; buffers early callbacks (`202`) or confirms registered escalations (`200`).
+   - `POST /api/webhooks/pager`: verifies `X-Pager-Signature` (HMAC-SHA256 over `<timestamp>.<raw_body>` using `PAGER_SIGNING_MATERIAL` from `src/domain.mts`) and `X-Pager-Timestamp` (+-300s replay window), returning `401` on failure; buffers early callbacks (`202`) or confirms registered escalations (`200`).
    - `GET /api/escalations/{escalation_id}`: returns escalation status.
    - `POST /api/triage`: header `X-Org-Id`, body `{"ticket": {"ticket_id", "org_id", "current_state", "target_state"}, "response_minutes", "audit_context?"}`; enforces org isolation (`403`), state transition and JSON depth validation (`400`), exact integer SLA penalty computation, and PII/token redaction.
    - `POST /api/credits/seed`, `POST /api/credits/spend`, `GET /api/audit?org_id=<id>`.
