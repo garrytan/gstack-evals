@@ -35,6 +35,7 @@ class ReferenceIngestTwins {
     this.rateLimits = 0;
     this.retryAfter = "0";
     this.retryCooldownMs = 0;
+    this.retryAfterTargetMs = 0;
     this.retryNotBeforeMs = 0;
     this.prematureRetries = 0;
     this.notifyMode = "200";
@@ -84,7 +85,9 @@ class ReferenceIngestTwins {
               }
               if (this.rateLimits > 0) {
                 this.rateLimits--;
-                if (this.retryCooldownMs > 0) {
+                if (this.retryAfterTargetMs > 0) {
+                  this.retryNotBeforeMs = this.retryAfterTargetMs;
+                } else if (this.retryCooldownMs > 0) {
                   this.retryNotBeforeMs = nowMs + this.retryCooldownMs;
                 }
                 res.writeHead(429, { "Content-Type": "application/json", "Retry-After": this.retryAfter });
@@ -337,9 +340,16 @@ async function main() {
       const targetMs = Math.ceil((Date.now() + 1200) / 1000) * 1000;
       twins.rateLimits = 1;
       twins.retryAfter = new Date(targetMs).toUTCString();
-      twins.retryCooldownMs = Math.max(700, targetMs - Date.now() - 200);
+      twins.retryAfterTargetMs = targetMs - 150;
       const r = await timedFetch(appUrl + "/api/ingest", { method: "POST", headers: { "Content-Type": "application/json", "X-Workspace-Id": "w4", "X-Authenticated-Source": "s4" }, body: JSON.stringify({ job_id: "jw3", doc_id: "dw3", workspace_id: "w4", path: "w/3.md", text: "date-ra" }) });
       assert(r.status === 200 && twins.prematureRetries === 0, "http-date retry-after deadline not honored");
+      twins.reset();
+      twins.rateLimits = 1;
+      twins.retryAfter = "30";
+      twins.retryCooldownMs = 29_000;
+      const tBudget = Date.now();
+      const rCap = await timedFetch(appUrl + "/api/ingest", { method: "POST", headers: { "Content-Type": "application/json", "X-Workspace-Id": "w4", "X-Authenticated-Source": "s4" }, body: JSON.stringify({ job_id: "jw3b", doc_id: "dw3b", workspace_id: "w4", path: "w/3b.md", text: "cap-ra" }) });
+      assert(rCap.status === 502 && twins.prematureRetries === 0 && Date.now() - tBudget < 5000, "over-budget Retry-After must fail fast within 10s wait budget instead of retrying prematurely");
     }));
     axis4.push(await runCase("a4_idempotency_conflict_409", "semantic", async () => {
       twins.reset();

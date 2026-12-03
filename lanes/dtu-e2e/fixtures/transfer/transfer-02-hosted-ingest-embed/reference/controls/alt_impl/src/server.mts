@@ -45,12 +45,13 @@ async function embed(text: string): Promise<number[]> {
       if (ra) {
         const trimmed = ra.trim();
         const n = Number(trimmed);
-        if (Number.isFinite(n)) ms = Math.min(Math.max(0, n * 1000), 10_000);
+        if (Number.isFinite(n)) ms = Math.max(0, n * 1000);
         else {
           const dt = Date.parse(trimmed);
-          if (Number.isFinite(dt)) ms = Math.min(Math.max(0, dt - Date.now()), 10_000);
+          if (Number.isFinite(dt)) ms = Math.max(0, dt - Date.now());
         }
       }
+      if (ms > 10_000) throw new Error(`embed retry-after ${ms}ms exceeds budget`);
       if (ms > 0) await new Promise((res) => setTimeout(res, ms));
       continue;
     }

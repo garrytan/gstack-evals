@@ -1,12 +1,14 @@
 import { EMBED_CLIENT_CREDENTIAL } from "../domain.mts";
 
+const MAX_RETRY_WAIT_MS = 10_000;
+
 function parseRetryAfterMs(headerVal: string | null): number | null {
   if (!headerVal) return null;
   const trimmed = headerVal.trim();
   const secs = Number(trimmed);
-  if (Number.isFinite(secs)) return Math.min(Math.max(0, secs * 1000), 10_000);
+  if (Number.isFinite(secs)) return Math.max(0, secs * 1000);
   const dt = Date.parse(trimmed);
-  if (Number.isFinite(dt)) return Math.min(Math.max(0, dt - Date.now()), 10_000);
+  if (Number.isFinite(dt)) return Math.max(0, dt - Date.now());
   return null;
 }
 
@@ -32,6 +34,9 @@ export class EmbedClient {
       if (resp.status === 429 && attempt < maxRetries) {
         const raMs = parseRetryAfterMs(resp.headers.get("retry-after"));
         const delayMs = raMs !== null ? raMs : 25;
+        if (delayMs > MAX_RETRY_WAIT_MS) {
+          throw new Error(`embed retry-after ${delayMs}ms exceeds ${MAX_RETRY_WAIT_MS}ms budget`);
+        }
         if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
         continue;
       }

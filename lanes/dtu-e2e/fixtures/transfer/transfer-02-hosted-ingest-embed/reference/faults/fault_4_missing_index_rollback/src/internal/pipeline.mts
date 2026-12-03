@@ -1,12 +1,14 @@
 import { assertNonSpoofedSource, EMBED_CLIENT_CREDENTIAL } from "../domain.mts";
 
+const MAX_RETRY_WAIT_MS = 10_000;
+
 function retryWaitMs(hdr: string | null): number | null {
   if (!hdr) return null;
   const s = hdr.trim();
   const n = Number(s);
-  if (Number.isFinite(n)) return Math.min(Math.max(0, n * 1000), 10_000);
+  if (Number.isFinite(n)) return Math.max(0, n * 1000);
   const dt = Date.parse(s);
-  return Number.isFinite(dt) ? Math.min(Math.max(0, dt - Date.now()), 10_000) : null;
+  return Number.isFinite(dt) ? Math.max(0, dt - Date.now()) : null;
 }
 
 export class RefIngestPipeline {
@@ -27,6 +29,7 @@ export class RefIngestPipeline {
       if (resp.status === 429 && i < 5) {
         const ms = retryWaitMs(resp.headers.get("retry-after"));
         const d = ms !== null ? ms : 25;
+        if (d > MAX_RETRY_WAIT_MS) throw new Error(`embed retry-after ${d}ms exceeds budget`);
         if (d > 0) await new Promise((r) => setTimeout(r, d));
         continue;
       }
