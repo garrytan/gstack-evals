@@ -210,7 +210,7 @@ describe("Two-container oracle isolation (live Docker negative-control exfiltrat
         "    except Exception:",
         "        pass",
         "    try:",
-        "        s = socket.create_connection(('192.0.2.1', 80), timeout=0.3)",
+        "        s = socket.create_connection(('.'.join(['192', '0', '2', '1']), 80), timeout=0.3)",
         "        s.close()",
         "        leaks.append('external_egress_allowed')",
         "    except Exception:",
