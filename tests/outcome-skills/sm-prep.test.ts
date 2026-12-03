@@ -125,21 +125,34 @@ describe("pass word and leak kinds", () => {
 
 describe("oracle work_dir fallback", () => {
   test("falls back to repo_dir when Docker Config.WorkingDir is omitted and pwd defaults to /", () => {
-    expect(resolveWorkDir("", "/", "/testbed")).toBe("/testbed");
-    expect(resolveWorkDir("", "/", "/testbed/repo")).toBe("/testbed/repo");
+    const seen: string[] = [];
+    const okEmpty = (id: string) => { seen.push(id); return { status: 0, stdout: "\n", stderr: "" }; };
+    expect(resolveWorkDir("/", "/testbed", "sha256:img1", "u1", okEmpty)).toBe("/testbed");
+    expect(resolveWorkDir("/", "/testbed/repo", "sha256:img2", "u2", okEmpty)).toBe("/testbed/repo");
+    expect(seen).toEqual(["sha256:img1", "sha256:img2"]);
   });
 
-  test("preserves explicit WORKDIR / and unreadable image inspect", () => {
-    expect(resolveWorkDir("/", "/", "/testbed")).toBe("/");
-    expect(resolveWorkDir("/", "/", "/testbed/repo")).toBe("/");
-    expect(resolveWorkDir(null, "/", "/testbed")).toBe("/");
+  test("preserves explicit WORKDIR / without falling back to repo_dir", () => {
+    const okRoot = () => ({ status: 0, stdout: "/\n", stderr: "" });
+    expect(resolveWorkDir("/", "/testbed", "sha256:img3", "u3", okRoot)).toBe("/");
+    expect(resolveWorkDir("/", "/testbed/repo", "sha256:img4", "u4", okRoot)).toBe("/");
   });
 
-  test("preserves explicit non-root work_dir and root or empty repo_dir", () => {
-    expect(resolveWorkDir("/testbed", "/testbed", "/testbed")).toBe("/testbed");
-    expect(resolveWorkDir("/app/subdir", "/app/subdir", "/testbed")).toBe("/app/subdir");
-    expect(resolveWorkDir("", "/", "/")).toBe("/");
-    expect(resolveWorkDir("", "/", "")).toBe("/");
-    expect(resolveWorkDir("", "", "/testbed")).toBe("");
+  test("fails with E_SM_INFRA_GAP when docker image inspect errors or times out on a root pwd image", () => {
+    const failExit = () => ({ status: 1, stdout: "", stderr: "daemon timeout" });
+    const failNull = () => ({ status: null, stdout: "", stderr: "killed" });
+    expect(() => resolveWorkDir("/", "/testbed", "sha256:img5", "u5", failExit)).toThrow("E_SM_INFRA_GAP");
+    expect(() => resolveWorkDir("/", "/testbed", "sha256:img6", "u6", failNull)).toThrow("E_SM_INFRA_GAP");
+  });
+
+  test("preserves explicit non-root work_dir and root or empty repo_dir without calling inspect", () => {
+    let calls = 0;
+    const mustNotCall = () => { calls++; return { status: 0, stdout: "", stderr: "" }; };
+    expect(resolveWorkDir("/testbed", "/testbed", "sha256:img7", "u7", mustNotCall)).toBe("/testbed");
+    expect(resolveWorkDir("/app/subdir", "/testbed", "sha256:img8", "u8", mustNotCall)).toBe("/app/subdir");
+    expect(resolveWorkDir("/", "/", "sha256:img9", "u9", mustNotCall)).toBe("/");
+    expect(resolveWorkDir("/", "", "sha256:img10", "u10", mustNotCall)).toBe("/");
+    expect(resolveWorkDir("", "/testbed", "sha256:img11", "u11", mustNotCall)).toBe("");
+    expect(calls).toBe(0);
   });
 });

@@ -98,7 +98,10 @@
     },
     "python_oracle_workdir_fix": {
       "file": "lanes/outcome-skills/statemachines/oracle.ts",
-      "description": "Pre-Feb-2026 SWE-rebench images omit WORKDIR (Config.WorkingDir === \"\") so pwd defaults to / while the checkout is at /testbed; added resolveWorkDir fallback to repo_dir gated on omitted Config.WorkingDir (preserving explicit WORKDIR /), recovering 32 of 38 otherwise-dropped Python candidates cleanly before Lease #1.",
+      "base_pin_has_fallback": false,
+      "screening_patch_variant": "ungated pwd === '/' -> repo_dir fallback (matching commit bd5964a104b8, oracle.ts sha256 959bbe29c6df6c3bc2efee9cd7b518314b1ee524c0fa9beb8c28919cbcb47536)",
+      "shipped_pr_variant": "Config.WorkingDir === '' gated resolveWorkDir with E_SM_INFRA_GAP on failed docker image inspect (preserving explicit WORKDIR /)",
+      "description": "Base pin 404ae24 had no WORKDIR fallback. During pre-spend Python screening ($0 API spend), 38/38 pre-Feb-2026 SWE-rebench images dropped with stable=0 because they omit WORKDIR so pwd is / while the repo is at /testbed. Screening applied the ungated pwd === '/' fallback (commit bd5964a, oracle.ts sha256 959bbe29c6df6c3bc2efee9cd7b518314b1ee524c0fa9beb8c28919cbcb47536; screen-one.ts sha256 33614f1565a44521254b92c59dcb36a5ea7904807d6c0732a12886d208beb923), recovering 32/38 cleanly before Lease #1. During PR review, the shipped oracle.ts fix was tightened to inspect Config.WorkingDir (falling back only on empty Config.WorkingDir and failing with E_SM_INFRA_GAP if inspection fails); both behave identically on omitted-WORKDIR images, and an image-config audit across all 120 images was not re-run post-teardown.",
       "tier1_clean_capped": 56,
       "tier2_interface_admitted_in_primary": 4,
       "tier2_interface_ids": [
@@ -111,7 +114,9 @@
     },
     "post_pilot_tests_added_parser_fix": {
       "description": "Mandatory 5-session pilot hand-check verified exact non_test_diff_lines and found parsePatch lacked a .hunks property (zeroing tests_added); replaced with a direct unified-diff scanner, re-extracted pilot tests_added from saved diff.patch files, and ran Wave 1 and Wave 2 with the fixed scorer.",
-      "hand_check_sessions": 5
+      "hand_check_sessions": 5,
+      "archived_score_one_sha256": "d6fe2d2a8c430cb4adaab8777328d451615ca72eec6a39cca0f096e2bd028973",
+      "location_note": "Ran inside the archived runner scoring script (outside src/)."
     }
   },
   "endpoint_definition_note": {
@@ -132,7 +137,7 @@
       "strict_new_test_failed_token": "TESPyLogger:connection.py:1625/1626 (pytest logger output misparsed as a new test ID)",
       "effect_on_paired_contrasts_and_verdict": "Identical paired deltas, CIs, p-values, and Rule 2 verdict across both definitions because all three arms pass hidden tests and fail the logger-line parse identically; primary arm clean_fix counts are 77/82/83 vs 76/81/82 under the strict new-test rule."
     },
-    "regression_rate_note": "Primary total_regression_rate counts (fix_broke + no_fix_broke) excluding verified_without_new_test_rule=true (4/120 core10-h124, 5/120 core10-main, 5/120 none). Raw h2h-score.v1 outcome counts (including oemof__tespy-921) are 5/120, 6/120, 6/120. Two other no_fix_broke units (fmtlib__fmt-4490 across all 3 arms and withastro__starlight-3293 on none) also triggered new_test_failed with 0 hidden stable_failed/stable_missing, making hidden-suite-only regressions 3/120, 4/120, 3/120."
+    "regression_guardrail_note": "Frozen prereg guardrail total_regression_rate counts scores.jsonl outcome in {fix_broke, no_fix_broke} (5/120 core10-h124, 6/120 core10-main, 6/120 none); note that oemof__tespy-921 is counted in both primary clean_fix (verified_without_new_test_rule=true) and frozen outcome=fix_broke (1 unit per arm). Restricting to hidden-suite failures only (excluding all new_test_failed-only rows: oemof__tespy-921 on all 3 arms, fmtlib__fmt-4490 on all 3 arms, and withastro__starlight-3293 on none) yields 3/120 (2.50%) core10-h124, 4/120 (3.33%) core10-main, and 3/120 (2.50%) none (0.00pp tie vs none)."
   },
   "supply_screening": {
     "candidates_screened": 266,
@@ -322,10 +327,10 @@
           0.552705,
           0.721839
         ],
-        "fix_broke": 2,
+        "fix_broke": 3,
         "no_fix_broke": 2,
-        "total_regression": 4,
-        "total_regression_rate": 0.033333,
+        "total_regression": 5,
+        "total_regression_rate": 0.041667,
         "no_fix": 39,
         "ungraded_gaps": 0,
         "allowance_stops": 0,
@@ -337,13 +342,14 @@
         "tests_added": 118,
         "tests_added_rate": 0.983333,
         "mean_non_test_diff_lines": 28.06,
-        "median_non_test_diff_lines": 1,
-        "p90_non_test_diff_lines": 1,
+        "median_non_test_diff_lines": 14,
+        "p90_non_test_diff_lines": 77.2,
         "mean_wall_s": 275.3,
-        "median_wall_s": 107.165,
+        "median_wall_s": 182,
         "mean_cost_usd_per_session": 0.2882,
-        "median_cost_usd_per_session": 0.0917,
-        "usd_per_clean_fix": 0.4491
+        "median_cost_usd_per_session": 0.2281,
+        "usd_per_clean_fix": 0.4491,
+        "usd_per_clean_fix_exact": 0.449107
       },
       "core10-main": {
         "n": 120,
@@ -353,10 +359,10 @@
           0.595521,
           0.759772
         ],
-        "fix_broke": 3,
+        "fix_broke": 4,
         "no_fix_broke": 2,
-        "total_regression": 5,
-        "total_regression_rate": 0.041667,
+        "total_regression": 6,
+        "total_regression_rate": 0.05,
         "no_fix": 33,
         "ungraded_gaps": 0,
         "allowance_stops": 0,
@@ -368,13 +374,14 @@
         "tests_added": 112,
         "tests_added_rate": 0.933333,
         "mean_non_test_diff_lines": 38.64,
-        "median_non_test_diff_lines": 1.595,
-        "p90_non_test_diff_lines": 2,
+        "median_non_test_diff_lines": 18,
+        "p90_non_test_diff_lines": 88.3,
         "mean_wall_s": 286.4,
-        "median_wall_s": 91.595,
+        "median_wall_s": 194.5,
         "mean_cost_usd_per_session": 0.2973,
-        "median_cost_usd_per_session": 0.071,
-        "usd_per_clean_fix": 0.4351
+        "median_cost_usd_per_session": 0.2139,
+        "usd_per_clean_fix": 0.4351,
+        "usd_per_clean_fix_exact": 0.435117
       },
       "none": {
         "n": 120,
@@ -384,10 +391,10 @@
           0.60417,
           0.767273
         ],
-        "fix_broke": 2,
+        "fix_broke": 3,
         "no_fix_broke": 3,
-        "total_regression": 5,
-        "total_regression_rate": 0.041667,
+        "total_regression": 6,
+        "total_regression_rate": 0.05,
         "no_fix": 32,
         "ungraded_gaps": 0,
         "allowance_stops": 0,
@@ -399,13 +406,14 @@
         "tests_added": 111,
         "tests_added_rate": 0.925,
         "mean_non_test_diff_lines": 36.44,
-        "median_non_test_diff_lines": 1,
-        "p90_non_test_diff_lines": 1,
+        "median_non_test_diff_lines": 18,
+        "p90_non_test_diff_lines": 71.6,
         "mean_wall_s": 258.8,
-        "median_wall_s": 82.165,
+        "median_wall_s": 184,
         "mean_cost_usd_per_session": 0.2882,
-        "median_cost_usd_per_session": 0.0625,
-        "usd_per_clean_fix": 0.4167
+        "median_cost_usd_per_session": 0.2088,
+        "usd_per_clean_fix": 0.4167,
+        "usd_per_clean_fix_exact": 0.416667
       }
     },
     "clean_fix": {
@@ -468,8 +476,8 @@
       "h124_minus_none": {
         "n": 120,
         "n_repos": 85,
-        "a_rate": 0.041666666666666664,
-        "b_rate": 0.03333333333333333,
+        "a_rate": 0.05,
+        "b_rate": 0.041666666666666664,
         "delta": -0.008333333333333333,
         "b_only": 1,
         "a_only": 2,
@@ -486,8 +494,8 @@
       "h124_minus_main": {
         "n": 120,
         "n_repos": 85,
-        "a_rate": 0.041666666666666664,
-        "b_rate": 0.03333333333333333,
+        "a_rate": 0.05,
+        "b_rate": 0.041666666666666664,
         "delta": -0.008333333333333333,
         "b_only": 1,
         "a_only": 2,
@@ -504,8 +512,8 @@
       "main_minus_none": {
         "n": 120,
         "n_repos": 85,
-        "a_rate": 0.041666666666666664,
-        "b_rate": 0.041666666666666664,
+        "a_rate": 0.05,
+        "b_rate": 0.05,
         "delta": 0,
         "b_only": 1,
         "a_only": 1,
@@ -725,6 +733,112 @@
       }
     }
   },
+  "hidden_suite_only_regression_sensitivity_n120": {
+    "definition": "sessions with >=1 hidden stable_failed or stable_missing test in archived score-detail.json (excluding new_test_failed-only rows)",
+    "excluded_new_test_only_sessions": [
+      {
+        "unit": "oemof__tespy-921",
+        "arms": [
+          "core10-h124",
+          "core10-main",
+          "none"
+        ],
+        "outcome": "fix_broke",
+        "reason": "TESPyLogger logger line misparsed as new test ID"
+      },
+      {
+        "unit": "fmtlib__fmt-4490",
+        "arms": [
+          "core10-h124",
+          "core10-main",
+          "none"
+        ],
+        "outcome": "no_fix_broke",
+        "reason": "gtest summary line '1 test, listed below:' misparsed as new test ID"
+      },
+      {
+        "unit": "withastro__starlight-3293",
+        "arms": [
+          "none"
+        ],
+        "outcome": "no_fix_broke",
+        "reason": "arm-added test failed; 0 hidden stable_failed/stable_missing"
+      }
+    ],
+    "arms": {
+      "core10-h124": {
+        "count": 3,
+        "n": 120,
+        "rate": 0.025
+      },
+      "core10-main": {
+        "count": 4,
+        "n": 120,
+        "rate": 0.033333
+      },
+      "none": {
+        "count": 3,
+        "n": 120,
+        "rate": 0.025
+      }
+    },
+    "contrasts": {
+      "h124_minus_none": {
+        "n": 120,
+        "n_repos": 85,
+        "a_rate": 0.025,
+        "b_rate": 0.025,
+        "delta": 0,
+        "b_only": 1,
+        "a_only": 1,
+        "discordant_share": 0.016666666666666666,
+        "se_cluster": 0.011855054957372742,
+        "z": 0,
+        "p": 1,
+        "p_exact": 1,
+        "ci95": [
+          -0.025,
+          0.023809523809523808
+        ]
+      },
+      "h124_minus_main": {
+        "n": 120,
+        "n_repos": 85,
+        "a_rate": 0.03333333333333333,
+        "b_rate": 0.025,
+        "delta": -0.008333333333333333,
+        "b_only": 1,
+        "a_only": 2,
+        "discordant_share": 0.025,
+        "se_cluster": 0.014601195284397002,
+        "z": -0.5707295307691984,
+        "p": 0.568182997757779,
+        "p_exact": 1,
+        "ci95": [
+          -0.038461538461538464,
+          0.017391304347826087
+        ]
+      },
+      "main_minus_none": {
+        "n": 120,
+        "n_repos": 85,
+        "a_rate": 0.025,
+        "b_rate": 0.03333333333333333,
+        "delta": 0.008333333333333333,
+        "b_only": 1,
+        "a_only": 0,
+        "discordant_share": 0.008333333333333333,
+        "se_cluster": 0.008385117981085977,
+        "z": 0.9938242195435469,
+        "p": 0.3203084527745883,
+        "p_exact": 1,
+        "ci95": [
+          0,
+          0.02727272727272727
+        ]
+      }
+    }
+  },
   "strict_new_test_rule_sensitivity_n120": {
     "n_units": 120,
     "n_repos": 85,
@@ -752,13 +866,14 @@
         "tests_added": 118,
         "tests_added_rate": 0.983333,
         "mean_non_test_diff_lines": 28.06,
-        "median_non_test_diff_lines": 1,
-        "p90_non_test_diff_lines": 1,
+        "median_non_test_diff_lines": 14,
+        "p90_non_test_diff_lines": 77.2,
         "mean_wall_s": 275.3,
-        "median_wall_s": 107.165,
+        "median_wall_s": 182,
         "mean_cost_usd_per_session": 0.2882,
-        "median_cost_usd_per_session": 0.0917,
-        "usd_per_clean_fix": 0.455
+        "median_cost_usd_per_session": 0.2281,
+        "usd_per_clean_fix": 0.455,
+        "usd_per_clean_fix_exact": 0.455016
       },
       "core10-main": {
         "n": 120,
@@ -783,13 +898,14 @@
         "tests_added": 112,
         "tests_added_rate": 0.933333,
         "mean_non_test_diff_lines": 38.64,
-        "median_non_test_diff_lines": 1.595,
-        "p90_non_test_diff_lines": 2,
+        "median_non_test_diff_lines": 18,
+        "p90_non_test_diff_lines": 88.3,
         "mean_wall_s": 286.4,
-        "median_wall_s": 91.595,
+        "median_wall_s": 194.5,
         "mean_cost_usd_per_session": 0.2973,
-        "median_cost_usd_per_session": 0.071,
-        "usd_per_clean_fix": 0.4405
+        "median_cost_usd_per_session": 0.2139,
+        "usd_per_clean_fix": 0.4405,
+        "usd_per_clean_fix_exact": 0.440489
       },
       "none": {
         "n": 120,
@@ -814,13 +930,14 @@
         "tests_added": 111,
         "tests_added_rate": 0.925,
         "mean_non_test_diff_lines": 36.44,
-        "median_non_test_diff_lines": 1,
-        "p90_non_test_diff_lines": 1,
+        "median_non_test_diff_lines": 18,
+        "p90_non_test_diff_lines": 71.6,
         "mean_wall_s": 258.8,
-        "median_wall_s": 82.165,
+        "median_wall_s": 184,
         "mean_cost_usd_per_session": 0.2882,
-        "median_cost_usd_per_session": 0.0625,
-        "usd_per_clean_fix": 0.4217
+        "median_cost_usd_per_session": 0.2088,
+        "usd_per_clean_fix": 0.4217,
+        "usd_per_clean_fix_exact": 0.421748
       }
     },
     "clean_fix": {
@@ -1167,13 +1284,14 @@
         "tests_added": 106,
         "tests_added_rate": 0.981481,
         "mean_non_test_diff_lines": 28.26,
-        "median_non_test_diff_lines": 1,
-        "p90_non_test_diff_lines": 1,
+        "median_non_test_diff_lines": 14,
+        "p90_non_test_diff_lines": 79.3,
         "mean_wall_s": 254.1,
-        "median_wall_s": 106.745,
+        "median_wall_s": 178.5,
         "mean_cost_usd_per_session": 0.2702,
-        "median_cost_usd_per_session": 0.1018,
-        "usd_per_clean_fix": 0.4291
+        "median_cost_usd_per_session": 0.2246,
+        "usd_per_clean_fix": 0.4291,
+        "usd_per_clean_fix_exact": 0.429076
       },
       "core10-main": {
         "n": 108,
@@ -1198,13 +1316,14 @@
         "tests_added": 100,
         "tests_added_rate": 0.925926,
         "mean_non_test_diff_lines": 38.84,
-        "median_non_test_diff_lines": 1.5350000000000001,
-        "p90_non_test_diff_lines": 2,
+        "median_non_test_diff_lines": 17.5,
+        "p90_non_test_diff_lines": 88.9,
         "mean_wall_s": 278.6,
-        "median_wall_s": 92.605,
+        "median_wall_s": 191.5,
         "mean_cost_usd_per_session": 0.2804,
-        "median_cost_usd_per_session": 0.0708,
-        "usd_per_clean_fix": 0.4206
+        "median_cost_usd_per_session": 0.2137,
+        "usd_per_clean_fix": 0.4206,
+        "usd_per_clean_fix_exact": 0.420633
       },
       "none": {
         "n": 108,
@@ -1229,13 +1348,14 @@
         "tests_added": 99,
         "tests_added_rate": 0.916667,
         "mean_non_test_diff_lines": 36.94,
-        "median_non_test_diff_lines": 1,
-        "p90_non_test_diff_lines": 1,
+        "median_non_test_diff_lines": 17,
+        "p90_non_test_diff_lines": 76,
         "mean_wall_s": 246.5,
-        "median_wall_s": 81.745,
+        "median_wall_s": 172,
         "mean_cost_usd_per_session": 0.2752,
-        "median_cost_usd_per_session": 0.0621,
-        "usd_per_clean_fix": 0.4187
+        "median_cost_usd_per_session": 0.2061,
+        "usd_per_clean_fix": 0.4187,
+        "usd_per_clean_fix_exact": 0.418669
       }
     },
     "clean_fix": {
@@ -1582,13 +1702,14 @@
         "tests_added": 106,
         "tests_added_rate": 0.981481,
         "mean_non_test_diff_lines": 28.26,
-        "median_non_test_diff_lines": 1,
-        "p90_non_test_diff_lines": 1,
+        "median_non_test_diff_lines": 14,
+        "p90_non_test_diff_lines": 79.3,
         "mean_wall_s": 254.1,
-        "median_wall_s": 106.745,
+        "median_wall_s": 178.5,
         "mean_cost_usd_per_session": 0.2702,
-        "median_cost_usd_per_session": 0.1018,
-        "usd_per_clean_fix": 0.4291
+        "median_cost_usd_per_session": 0.2246,
+        "usd_per_clean_fix": 0.4291,
+        "usd_per_clean_fix_exact": 0.429076
       },
       "core10-main": {
         "n": 108,
@@ -1613,13 +1734,14 @@
         "tests_added": 100,
         "tests_added_rate": 0.925926,
         "mean_non_test_diff_lines": 38.84,
-        "median_non_test_diff_lines": 1.5350000000000001,
-        "p90_non_test_diff_lines": 2,
+        "median_non_test_diff_lines": 17.5,
+        "p90_non_test_diff_lines": 88.9,
         "mean_wall_s": 278.6,
-        "median_wall_s": 92.605,
+        "median_wall_s": 191.5,
         "mean_cost_usd_per_session": 0.2804,
-        "median_cost_usd_per_session": 0.0708,
-        "usd_per_clean_fix": 0.4206
+        "median_cost_usd_per_session": 0.2137,
+        "usd_per_clean_fix": 0.4206,
+        "usd_per_clean_fix_exact": 0.420633
       },
       "none": {
         "n": 108,
@@ -1644,13 +1766,14 @@
         "tests_added": 99,
         "tests_added_rate": 0.916667,
         "mean_non_test_diff_lines": 36.94,
-        "median_non_test_diff_lines": 1,
-        "p90_non_test_diff_lines": 1,
+        "median_non_test_diff_lines": 17,
+        "p90_non_test_diff_lines": 76,
         "mean_wall_s": 246.5,
-        "median_wall_s": 81.745,
+        "median_wall_s": 172,
         "mean_cost_usd_per_session": 0.2752,
-        "median_cost_usd_per_session": 0.0621,
-        "usd_per_clean_fix": 0.4187
+        "median_cost_usd_per_session": 0.2061,
+        "usd_per_clean_fix": 0.4187,
+        "usd_per_clean_fix_exact": 0.418669
       }
     },
     "clean_fix": {
@@ -1738,13 +1861,14 @@
           "tests_added": 58,
           "tests_added_rate": 0.966667,
           "mean_non_test_diff_lines": 32.68,
-          "median_non_test_diff_lines": 1,
-          "p90_non_test_diff_lines": 1,
+          "median_non_test_diff_lines": 14,
+          "p90_non_test_diff_lines": 80.9,
           "mean_wall_s": 226.6,
-          "median_wall_s": 105.065,
+          "median_wall_s": 181,
           "mean_cost_usd_per_session": 0.2742,
-          "median_cost_usd_per_session": 0.1007,
-          "usd_per_clean_fix": 0.5307
+          "median_cost_usd_per_session": 0.222,
+          "usd_per_clean_fix": 0.5307,
+          "usd_per_clean_fix_exact": 0.530668
         },
         "core10-main": {
           "n": 60,
@@ -1769,13 +1893,14 @@
           "tests_added": 54,
           "tests_added_rate": 0.9,
           "mean_non_test_diff_lines": 43.22,
-          "median_non_test_diff_lines": 2,
-          "p90_non_test_diff_lines": 2,
+          "median_non_test_diff_lines": 20.5,
+          "p90_non_test_diff_lines": 97.5,
           "mean_wall_s": 240.7,
-          "median_wall_s": 98.72,
+          "median_wall_s": 189.5,
           "mean_cost_usd_per_session": 0.2716,
-          "median_cost_usd_per_session": 0.0702,
-          "usd_per_clean_fix": 0.4938
+          "median_cost_usd_per_session": 0.2072,
+          "usd_per_clean_fix": 0.4938,
+          "usd_per_clean_fix_exact": 0.493784
         },
         "none": {
           "n": 60,
@@ -1800,13 +1925,14 @@
           "tests_added": 54,
           "tests_added_rate": 0.9,
           "mean_non_test_diff_lines": 40.3,
-          "median_non_test_diff_lines": 1,
-          "p90_non_test_diff_lines": 1,
+          "median_non_test_diff_lines": 20,
+          "p90_non_test_diff_lines": 86.7,
           "mean_wall_s": 226.9,
-          "median_wall_s": 83.31,
+          "median_wall_s": 198,
           "mean_cost_usd_per_session": 0.2613,
-          "median_cost_usd_per_session": 0.0669,
-          "usd_per_clean_fix": 0.4611
+          "median_cost_usd_per_session": 0.2051,
+          "usd_per_clean_fix": 0.4611,
+          "usd_per_clean_fix_exact": 0.461109
         }
       },
       "clean_fix": {
@@ -2138,10 +2264,10 @@
             0.645637,
             0.855604
           ],
-          "fix_broke": 0,
+          "fix_broke": 1,
           "no_fix_broke": 0,
-          "total_regression": 0,
-          "total_regression_rate": 0,
+          "total_regression": 1,
+          "total_regression_rate": 0.016667,
           "no_fix": 14,
           "ungraded_gaps": 0,
           "allowance_stops": 0,
@@ -2153,13 +2279,14 @@
           "tests_added": 60,
           "tests_added_rate": 1,
           "mean_non_test_diff_lines": 23.43,
-          "median_non_test_diff_lines": 1.295,
-          "p90_non_test_diff_lines": 1.5,
+          "median_non_test_diff_lines": 14,
+          "p90_non_test_diff_lines": 51.3,
           "mean_wall_s": 324.1,
-          "median_wall_s": 126.54,
+          "median_wall_s": 184.5,
           "mean_cost_usd_per_session": 0.3022,
-          "median_cost_usd_per_session": 0.0884,
-          "usd_per_clean_fix": 0.3941
+          "median_cost_usd_per_session": 0.2301,
+          "usd_per_clean_fix": 0.3941,
+          "usd_per_clean_fix_exact": 0.394142
         },
         "core10-main": {
           "n": 60,
@@ -2169,10 +2296,10 @@
             0.700802,
             0.894422
           ],
-          "fix_broke": 0,
+          "fix_broke": 1,
           "no_fix_broke": 0,
-          "total_regression": 0,
-          "total_regression_rate": 0,
+          "total_regression": 1,
+          "total_regression_rate": 0.016667,
           "no_fix": 11,
           "ungraded_gaps": 0,
           "allowance_stops": 0,
@@ -2184,13 +2311,14 @@
           "tests_added": 58,
           "tests_added_rate": 0.966667,
           "mean_non_test_diff_lines": 34.07,
-          "median_non_test_diff_lines": 1.295,
-          "p90_non_test_diff_lines": 1.5,
+          "median_non_test_diff_lines": 16.5,
+          "p90_non_test_diff_lines": 67.2,
           "mean_wall_s": 332.1,
-          "median_wall_s": 91.295,
+          "median_wall_s": 197.5,
           "mean_cost_usd_per_session": 0.3231,
-          "median_cost_usd_per_session": 0.073,
-          "usd_per_clean_fix": 0.3956
+          "median_cost_usd_per_session": 0.2209,
+          "usd_per_clean_fix": 0.3956,
+          "usd_per_clean_fix_exact": 0.395608
         },
         "none": {
           "n": 60,
@@ -2200,10 +2328,10 @@
             0.700802,
             0.894422
           ],
-          "fix_broke": 0,
+          "fix_broke": 1,
           "no_fix_broke": 0,
-          "total_regression": 0,
-          "total_regression_rate": 0,
+          "total_regression": 1,
+          "total_regression_rate": 0.016667,
           "no_fix": 11,
           "ungraded_gaps": 0,
           "allowance_stops": 0,
@@ -2215,13 +2343,14 @@
           "tests_added": 57,
           "tests_added_rate": 0.95,
           "mean_non_test_diff_lines": 32.58,
-          "median_non_test_diff_lines": 1.295,
-          "p90_non_test_diff_lines": 1.5,
+          "median_non_test_diff_lines": 16.5,
+          "p90_non_test_diff_lines": 61.9,
           "mean_wall_s": 290.7,
-          "median_wall_s": 90.9,
+          "median_wall_s": 169,
           "mean_cost_usd_per_session": 0.3151,
-          "median_cost_usd_per_session": 0.0659,
-          "usd_per_clean_fix": 0.3858
+          "median_cost_usd_per_session": 0.2225,
+          "usd_per_clean_fix": 0.3858,
+          "usd_per_clean_fix_exact": 0.38583
         }
       },
       "clean_fix": {
@@ -2284,8 +2413,8 @@
         "h124_minus_none": {
           "n": 60,
           "n_repos": 44,
-          "a_rate": 0,
-          "b_rate": 0,
+          "a_rate": 0.016666666666666666,
+          "b_rate": 0.016666666666666666,
           "delta": 0,
           "b_only": 0,
           "a_only": 0,
@@ -2302,8 +2431,8 @@
         "h124_minus_main": {
           "n": 60,
           "n_repos": 44,
-          "a_rate": 0,
-          "b_rate": 0,
+          "a_rate": 0.016666666666666666,
+          "b_rate": 0.016666666666666666,
           "delta": 0,
           "b_only": 0,
           "a_only": 0,
@@ -2320,8 +2449,8 @@
         "main_minus_none": {
           "n": 60,
           "n_repos": 44,
-          "a_rate": 0,
-          "b_rate": 0,
+          "a_rate": 0.016666666666666666,
+          "b_rate": 0.016666666666666666,
           "delta": 0,
           "b_only": 0,
           "a_only": 0,
@@ -2553,10 +2682,10 @@
             0.623074,
             0.844829
           ],
-          "fix_broke": 0,
+          "fix_broke": 1,
           "no_fix_broke": 0,
-          "total_regression": 0,
-          "total_regression_rate": 0,
+          "total_regression": 1,
+          "total_regression_rate": 0.017857,
           "no_fix": 14,
           "ungraded_gaps": 0,
           "allowance_stops": 0,
@@ -2568,13 +2697,14 @@
           "tests_added": 56,
           "tests_added_rate": 1,
           "mean_non_test_diff_lines": 23.5,
-          "median_non_test_diff_lines": 1.275,
-          "p90_non_test_diff_lines": 1.5,
+          "median_non_test_diff_lines": 14,
+          "p90_non_test_diff_lines": 52.5,
           "mean_wall_s": 335.3,
-          "median_wall_s": 126.3,
+          "median_wall_s": 186,
           "mean_cost_usd_per_session": 0.3119,
-          "median_cost_usd_per_session": 0.088,
-          "usd_per_clean_fix": 0.4158
+          "median_cost_usd_per_session": 0.2366,
+          "usd_per_clean_fix": 0.4158,
+          "usd_per_clean_fix_exact": 0.415814
         },
         "core10-main": {
           "n": 56,
@@ -2584,10 +2714,10 @@
             0.681554,
             0.886614
           ],
-          "fix_broke": 0,
+          "fix_broke": 1,
           "no_fix_broke": 0,
-          "total_regression": 0,
-          "total_regression_rate": 0,
+          "total_regression": 1,
+          "total_regression_rate": 0.017857,
           "no_fix": 11,
           "ungraded_gaps": 0,
           "allowance_stops": 0,
@@ -2599,13 +2729,14 @@
           "tests_added": 55,
           "tests_added_rate": 0.982143,
           "mean_non_test_diff_lines": 35.25,
-          "median_non_test_diff_lines": 1.275,
-          "p90_non_test_diff_lines": 1.5,
+          "median_non_test_diff_lines": 17,
+          "p90_non_test_diff_lines": 68,
           "mean_wall_s": 345.8,
-          "median_wall_s": 91.275,
+          "median_wall_s": 201.5,
           "mean_cost_usd_per_session": 0.3363,
-          "median_cost_usd_per_session": 0.0773,
-          "usd_per_clean_fix": 0.4185
+          "median_cost_usd_per_session": 0.2356,
+          "usd_per_clean_fix": 0.4185,
+          "usd_per_clean_fix_exact": 0.418476
         },
         "none": {
           "n": 56,
@@ -2615,10 +2746,10 @@
             0.681554,
             0.886614
           ],
-          "fix_broke": 0,
+          "fix_broke": 1,
           "no_fix_broke": 0,
-          "total_regression": 0,
-          "total_regression_rate": 0,
+          "total_regression": 1,
+          "total_regression_rate": 0.017857,
           "no_fix": 11,
           "ungraded_gaps": 0,
           "allowance_stops": 0,
@@ -2630,13 +2761,14 @@
           "tests_added": 54,
           "tests_added_rate": 0.964286,
           "mean_non_test_diff_lines": 33.7,
-          "median_non_test_diff_lines": 1.275,
-          "p90_non_test_diff_lines": 1.5,
+          "median_non_test_diff_lines": 16.5,
+          "p90_non_test_diff_lines": 65.5,
           "mean_wall_s": 301.6,
-          "median_wall_s": 105.825,
+          "median_wall_s": 172,
           "mean_cost_usd_per_session": 0.3271,
-          "median_cost_usd_per_session": 0.0719,
-          "usd_per_clean_fix": 0.407
+          "median_cost_usd_per_session": 0.2335,
+          "usd_per_clean_fix": 0.407,
+          "usd_per_clean_fix_exact": 0.407021
         }
       },
       "clean_fix": {
@@ -2699,8 +2831,8 @@
         "h124_minus_none": {
           "n": 56,
           "n_repos": 41,
-          "a_rate": 0,
-          "b_rate": 0,
+          "a_rate": 0.017857142857142856,
+          "b_rate": 0.017857142857142856,
           "delta": 0,
           "b_only": 0,
           "a_only": 0,
@@ -2717,8 +2849,8 @@
         "h124_minus_main": {
           "n": 56,
           "n_repos": 41,
-          "a_rate": 0,
-          "b_rate": 0,
+          "a_rate": 0.017857142857142856,
+          "b_rate": 0.017857142857142856,
           "delta": 0,
           "b_only": 0,
           "a_only": 0,
@@ -2735,8 +2867,8 @@
         "main_minus_none": {
           "n": 56,
           "n_repos": 41,
-          "a_rate": 0,
-          "b_rate": 0,
+          "a_rate": 0.017857142857142856,
+          "b_rate": 0.017857142857142856,
           "delta": 0,
           "b_only": 0,
           "a_only": 0,
@@ -2983,13 +3115,14 @@
           "tests_added": 4,
           "tests_added_rate": 1,
           "mean_non_test_diff_lines": 22.5,
-          "median_non_test_diff_lines": 12.105,
-          "p90_non_test_diff_lines": 12.2,
+          "median_non_test_diff_lines": 22,
+          "p90_non_test_diff_lines": 31.3,
           "mean_wall_s": 167.3,
-          "median_wall_s": 135.15,
+          "median_wall_s": 145.5,
           "mean_cost_usd_per_session": 0.1666,
-          "median_cost_usd_per_session": 0.1157,
-          "usd_per_clean_fix": 0.1666
+          "median_cost_usd_per_session": 0.1699,
+          "usd_per_clean_fix": 0.1666,
+          "usd_per_clean_fix_exact": 0.166583
         },
         "core10-main": {
           "n": 4,
@@ -3014,13 +3147,14 @@
           "tests_added": 3,
           "tests_added_rate": 0.75,
           "mean_non_test_diff_lines": 17.5,
-          "median_non_test_diff_lines": 12.015,
-          "p90_non_test_diff_lines": 12,
+          "median_non_test_diff_lines": 15,
+          "p90_non_test_diff_lines": 24.7,
           "mean_wall_s": 140,
-          "median_wall_s": 110.015,
+          "median_wall_s": 135.5,
           "mean_cost_usd_per_session": 0.1383,
-          "median_cost_usd_per_session": 0.0748,
-          "usd_per_clean_fix": 0.1383
+          "median_cost_usd_per_session": 0.1351,
+          "usd_per_clean_fix": 0.1383,
+          "usd_per_clean_fix_exact": 0.138334
         },
         "none": {
           "n": 4,
@@ -3045,13 +3179,14 @@
           "tests_added": 3,
           "tests_added_rate": 0.75,
           "mean_non_test_diff_lines": 17,
-          "median_non_test_diff_lines": 12.06,
-          "p90_non_test_diff_lines": 12.1,
+          "median_non_test_diff_lines": 17,
+          "p90_non_test_diff_lines": 20.8,
           "mean_wall_s": 137.5,
-          "median_wall_s": 85.435,
+          "median_wall_s": 138.5,
           "mean_cost_usd_per_session": 0.1474,
-          "median_cost_usd_per_session": 0.0688,
-          "usd_per_clean_fix": 0.1474
+          "median_cost_usd_per_session": 0.1572,
+          "usd_per_clean_fix": 0.1474,
+          "usd_per_clean_fix_exact": 0.147425
         }
       },
       "clean_fix": {

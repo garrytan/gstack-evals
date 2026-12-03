@@ -99,10 +99,22 @@ export function smoke(imageId: string, label: string, pinned?: string): { runtim
 
 export const treeVolume = (id: string) => "sm-tree-" + id.toLowerCase().replace(/[^a-z0-9_.-]/g, "-");
 
-/** Falls back to repoDir only when the image omitted WORKDIR (Config.WorkingDir === "") so pwd defaulted to "/".
- *  An explicit WORKDIR "/" (configuredWorkDir === "/") or an unreadable inspect (null) preserves pwdWorkDir. */
-export function resolveWorkDir(configuredWorkDir: string | null, pwdWorkDir: string, repoDir: string): string {
-  return configuredWorkDir === "" && pwdWorkDir === "/" && repoDir && repoDir !== "/" ? repoDir : pwdWorkDir;
+export type WorkDirInspect = (imageId: string) => { status: number | null; stdout: string; stderr: string };
+
+/** Resolves container work_dir: falls back to repoDir only when the image omitted WORKDIR (Config.WorkingDir === "")
+ *  so pwd defaulted to "/". Preserves explicit WORKDIR "/" and fails loudly with E_SM_INFRA_GAP if inspection fails
+ *  when pwd is "/" and repoDir is non-root. */
+export function resolveWorkDir(
+  pwdWorkDir: string,
+  repoDir: string,
+  imageId: string,
+  unitId: string,
+  inspect: WorkDirInspect = (id) => docker(["image", "inspect", "--format", "{{.Config.WorkingDir}}", id], { timeoutMs: 30_000 }),
+): string {
+  if (pwdWorkDir !== "/" || !repoDir || repoDir === "/") return pwdWorkDir;
+  const r = inspect(imageId);
+  if (r.status !== 0) smFail("E_SM_INFRA_GAP", unitId + ": inspecting image WorkingDir failed: " + r.stderr.slice(-300));
+  return r.stdout.trim() === "" ? repoDir : pwdWorkDir;
 }
 
 /** Copies the image's repo_dir into the unit's tree volume, then strips and rewrites history there, then scope and leak. */
@@ -112,10 +124,8 @@ export function prepare(u: SmUnit, runtimeId: string, fixPatch: string, record =
   const p = docker(["run", "--rm", "--network", "none", "--entrypoint", "sh", u.image.image_id!, "-c", 'w=$(pwd); echo "WD $w"; for d in "$w" /testbed /testbed/repo; do if [ -d "$d/.git" ]; then echo "REPO $d"; break; fi; done'], { timeoutMs: 120_000 });
   const rawWorkDir = (p.stdout.match(/^WD (\S+)$/m) ?? [])[1] ?? "";
   u.repo_dir = (p.stdout.match(/^REPO (\S+)$/m) ?? [])[1] ?? "";
-  const wdInspect = docker(["image", "inspect", "--format", "{{.Config.WorkingDir}}", u.image.image_id!], { timeoutMs: 30_000 });
-  const configuredWorkDir = wdInspect.status === 0 ? wdInspect.stdout.trim() : null;
-  u.work_dir = resolveWorkDir(configuredWorkDir, rawWorkDir, u.repo_dir);
   if (!u.repo_dir) smFail("E_SM_HISTORY", u.id + ": no git repository at the image's work dir, /testbed or /testbed/repo");
+  u.work_dir = resolveWorkDir(rawWorkDir, u.repo_dir, u.image.image_id!, u.id);
   dropVolume(volume);
   docker(["volume", "create", volume], { timeoutMs: 60_000 });
   const c = dockerRun(runName("seed"), ["--rm", "--network", "none", "--user", "0:0", "-v", volume + ":/sm-tree", "--entrypoint", "sh", u.image.image_id!, "-c", "cp -a " + u.repo_dir + "/. /sm-tree/"], { timeoutMs: 1_800_000 });
