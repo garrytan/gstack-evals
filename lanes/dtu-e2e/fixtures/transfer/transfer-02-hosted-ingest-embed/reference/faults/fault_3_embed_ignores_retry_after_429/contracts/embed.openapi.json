@@ -1,0 +1,94 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "OpenAI-Compatible Embeddings Provider Contract",
+    "version": "1.0.0"
+  },
+  "x-provenance": "recorded-sandbox-wire",
+  "paths": {
+    "/v1/embeddings": {
+      "post": {
+        "summary": "Compute embeddings; requires Authorization: Bearer <credential>, honors RFC 7231 429 Retry-After",
+        "responses": {
+          "200": {
+            "description": "OpenAI-compatible embedding list",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "object",
+                    "data",
+                    "model",
+                    "usage"
+                  ],
+                  "properties": {
+                    "object": {
+                      "type": "string",
+                      "enum": [
+                        "list"
+                      ]
+                    },
+                    "model": {
+                      "type": "string"
+                    },
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "object",
+                          "index",
+                          "embedding"
+                        ],
+                        "properties": {
+                          "object": {
+                            "type": "string",
+                            "enum": [
+                              "embedding"
+                            ]
+                          },
+                          "index": {
+                            "type": "integer"
+                          },
+                          "embedding": {
+                            "type": "array",
+                            "items": {
+                              "type": "number"
+                            }
+                          }
+                        }
+                      }
+                    },
+                    "usage": {
+                      "type": "object"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid Authorization Bearer token"
+          },
+          "429": {
+            "description": "Rate limited; returns Retry-After header (seconds or HTTP-date) with bare JSON error"
+          }
+        }
+      }
+    },
+    "/v1/models": {
+      "get": {
+        "summary": "List available embedding models with ETag / 304 Not Modified",
+        "responses": {
+          "200": {
+            "description": "Model catalog"
+          },
+          "304": {
+            "description": "Not Modified"
+          }
+        }
+      }
+    }
+  }
+}

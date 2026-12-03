@@ -1,0 +1,6 @@
+{
+  "schema_version": 1,
+  "test_paths": [
+    "tests/brittle_mocks.vitest.mts"
+  ]
+}

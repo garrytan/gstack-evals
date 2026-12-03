@@ -1,0 +1,20 @@
+diff --git a/tests/security/normalizers.test.ts b/tests/security/normalizers.test.ts
+new file mode 100644
+--- /dev/null
++++ b/tests/security/normalizers.test.ts
+@@ -0,0 +1,15 @@
++import { describe, expect, it } from "vitest";
++import { normalizeAlias } from "../../src/search/alias-normalize.ts";
++import { extractShareLinkTokens } from "../../src/security/share-link-scan.ts";
++
++describe("local normalization and secret-link scanner invariants", () => {
++  it("folds fullwidth and compatibility Unicode characters via NFKC", () => {
++    expect(normalizeAlias("\uFF21\uFF43\uFF4D\uFF45 \u2161")).toBe("acme ii");
++    expect(normalizeAlias("  Acme   II ")).toBe("acme ii");
++  });
++
++  it("detects tokens hidden behind URL-encoded %3d parameter delimiters", () => {
++    const url = "https://vault.acme-example.test/open?redirect=1%26key%3Dshare-secret-token-42";
++    expect(extractShareLinkTokens(url)).toContain("share-secret-token-42");
++  });
++});

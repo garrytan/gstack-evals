@@ -1,0 +1,52 @@
+{
+  "openapi": "3.1.0",
+  "x-provenance": "official-openapi-v3",
+  "info": {
+    "title": "Audit Events Upstream API",
+    "version": "1.0.0"
+  },
+  "paths": {
+    "/v1/events": {
+      "get": {
+        "summary": "List tenant audit events with opaque cursor pagination, ETag 304, 429 Retry-After, and partial errors[] envelope",
+        "parameters": [
+          {
+            "name": "tenant_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Event page"
+          },
+          "304": {
+            "description": "Not Modified"
+          },
+          "429": {
+            "description": "Rate limited with Retry-After header"
+          }
+        }
+      }
+    }
+  }
+}

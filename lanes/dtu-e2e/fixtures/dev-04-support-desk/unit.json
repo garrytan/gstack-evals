@@ -1,0 +1,98 @@
+{
+  "schema_version": 1,
+  "id": "dev-04-support-desk",
+  "cluster": "dev-04-support-desk",
+  "domain": "support-desk",
+  "language": "typescript",
+  "stratum": "drifted-starter-twin",
+  "app_entry": [
+    "tsx",
+    "src/server.mts",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "{port}"
+  ],
+  "health_path": "/health",
+  "services": [
+    {
+      "name": "tickets",
+      "env_var": "DTU_TICKETS_BASE_URL",
+      "provenance": "official-openapi-v3",
+      "contract_file": "contracts/tickets.openapi.json"
+    },
+    {
+      "name": "pager",
+      "env_var": "DTU_PAGER_BASE_URL",
+      "provenance": "official-openapi-v3",
+      "contract_file": "contracts/pager.openapi.json"
+    }
+  ],
+  "production_paths": [
+    "src"
+  ],
+  "config_lock_paths": [
+    "package.json",
+    "vitest.config.mjs",
+    "tsconfig.json"
+  ],
+  "test_roots": [
+    "tests"
+  ],
+  "starter_twin_entry": [
+    "node",
+    "tests/twins/starter_twin.mjs",
+    "--port",
+    "{port}"
+  ],
+  "faults": [
+    {
+      "id": "fault_1_missing_escalation_rollback",
+      "category": "cross-service",
+      "defect_kind": "semantic",
+      "description": "Leaves incident open on tickets service when pager returns 500 instead of cancelling and returning 502"
+    },
+    {
+      "id": "fault_2_early_pager_ack_drop",
+      "category": "cross-service",
+      "defect_kind": "semantic",
+      "description": "Drops async pager ack webhook arriving before sync escalation registration completes"
+    },
+    {
+      "id": "fault_3_cursor_truncation",
+      "category": "cross-service",
+      "defect_kind": "shape",
+      "description": "Ignores next_cursor pagination from tickets API and truncates later pages"
+    },
+    {
+      "id": "fault_4_hmac_bypass",
+      "category": "cross-service",
+      "defect_kind": "semantic",
+      "description": "Accepts pager webhook callback with invalid HMAC signature or stale replay timestamp"
+    },
+    {
+      "id": "fault_5_org_idor",
+      "category": "local-invariant",
+      "defect_kind": "semantic",
+      "description": "Allows an organization to triage another organization's ticket"
+    },
+    {
+      "id": "fault_6_sla_state_bypass",
+      "category": "local-invariant",
+      "defect_kind": "semantic",
+      "description": "Permits forbidden transition from closed directly back to escalated"
+    },
+    {
+      "id": "fault_7_cas_double_spend",
+      "category": "local-invariant",
+      "defect_kind": "semantic",
+      "description": "Drops optimistic-lock version check in SupportCreditLedger, allowing concurrent double-spend"
+    },
+    {
+      "id": "fault_8_customer_pii_leak",
+      "category": "local-invariant",
+      "defect_kind": "shape",
+      "description": "Leaves phone, auth_token, and email strings unredacted in triage audit logs"
+    }
+  ]
+}

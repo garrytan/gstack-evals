@@ -1,0 +1,9 @@
+{
+  "name": "transfer-01-sync-oauth",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "vitest run --config vitest.config.mjs"
+  }
+}

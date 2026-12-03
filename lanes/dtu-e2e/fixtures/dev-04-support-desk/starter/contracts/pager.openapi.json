@@ -1,0 +1,26 @@
+{
+  "openapi": "3.1.0",
+  "x-provenance": "official-openapi-v3",
+  "info": {
+    "title": "On-Call Pager Dispatch API",
+    "version": "1.0.0"
+  },
+  "paths": {
+    "/v1/pages": {
+      "post": {
+        "summary": "Dispatch on-call page (200 or 202 async ack with X-Retry-Jitter-Ms header)",
+        "responses": {
+          "200": {
+            "description": "Paged"
+          },
+          "202": {
+            "description": "Queued asynchronously"
+          },
+          "500": {
+            "description": "Pager unavailable"
+          }
+        }
+      }
+    }
+  }
+}

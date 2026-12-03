@@ -1,0 +1,62 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Hosted Index Sink & Notification Contract",
+    "version": "1.0.0"
+  },
+  "x-provenance": "recorded-sandbox-wire",
+  "paths": {
+    "/v1/documents": {
+      "post": {
+        "summary": "Upsert embedded document with Idempotency-Key (409 on payload conflict)",
+        "responses": {
+          "200": {
+            "description": "Idempotent replay"
+          },
+          "201": {
+            "description": "Document created"
+          },
+          "409": {
+            "description": "Idempotency conflict"
+          }
+        }
+      }
+    },
+    "/v1/documents/{doc_id}/rollback": {
+      "post": {
+        "summary": "Compensating rollback removing a previously staged document",
+        "responses": {
+          "200": {
+            "description": "Rolled back"
+          }
+        },
+        "parameters": [
+          {
+            "name": "doc_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/v1/notify": {
+      "post": {
+        "summary": "Dispatch index completion notification (200 or 202 async; may trigger out-of-order webhook)",
+        "responses": {
+          "200": {
+            "description": "Notified"
+          },
+          "202": {
+            "description": "Accepted asynchronously"
+          },
+          "500": {
+            "description": "Notification failed"
+          }
+        }
+      }
+    }
+  }
+}
