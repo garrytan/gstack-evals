@@ -99,13 +99,19 @@ export function smoke(imageId: string, label: string, pinned?: string): { runtim
 
 export const treeVolume = (id: string) => "sm-tree-" + id.toLowerCase().replace(/[^a-z0-9_.-]/g, "-");
 
+/** Falls back to repoDir when an image omits WORKDIR so pwd is "/" while the repository lives under repoDir. */
+export function resolveWorkDir(workDir: string, repoDir: string): string {
+  return workDir === "/" && repoDir && repoDir !== "/" ? repoDir : workDir;
+}
+
 /** Copies the image's repo_dir into the unit's tree volume, then strips and rewrites history there, then scope and leak. */
 /** With record, a leak hit is returned, not thrown (the sample measures units the scan would drop). volume names the tree
  *  volume when it is not the unit's own (the hidden-test count prepares its trees beside the units'). */
 export function prepare(u: SmUnit, runtimeId: string, fixPatch: string, record = false, dir?: string, volume = treeVolume(u.id)): { volume: string; removed: string[]; restored: string[]; preflight: string; scope: SmUnit["scope"]; leak: { needles: number; hits: LeakHit[]; kinds?: Record<HitKind, number> } } {
   const p = docker(["run", "--rm", "--network", "none", "--entrypoint", "sh", u.image.image_id!, "-c", 'w=$(pwd); echo "WD $w"; for d in "$w" /testbed /testbed/repo; do if [ -d "$d/.git" ]; then echo "REPO $d"; break; fi; done'], { timeoutMs: 120_000 });
-  u.work_dir = (p.stdout.match(/^WD (\S+)$/m) ?? [])[1] ?? "";
+  const rawWorkDir = (p.stdout.match(/^WD (\S+)$/m) ?? [])[1] ?? "";
   u.repo_dir = (p.stdout.match(/^REPO (\S+)$/m) ?? [])[1] ?? "";
+  u.work_dir = resolveWorkDir(rawWorkDir, u.repo_dir);
   if (!u.repo_dir) smFail("E_SM_HISTORY", u.id + ": no git repository at the image's work dir, /testbed or /testbed/repo");
   dropVolume(volume);
   docker(["volume", "create", volume], { timeoutMs: 60_000 });

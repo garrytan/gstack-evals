@@ -174,6 +174,10 @@ These results have no numbers here, because they haven't yet had both checks the
 - **Couldn't test yet, /qa on bugs only a browser shows**: too few browser-only bugs passed the eval's gates, so /qa never ran. [Results](../wiki/board/2026-11-19-geva-540-skill-pack-h2h-results/README.md)
 - **Couldn't test, the run stopped**, GPT-6.2 Sol in Codex and particle-1: the same head-to-head on both models stopped before completion, so no pack gets a verdict on either. A resume tried to reopen a trial that had already opened, and the driver refused it as designed and halted the run. Sol had 421 of 1,000 planned sessions scored and particle-1 394 of 1,245. It reopens only with a tested resume fix and a new plan. [Stop](../wiki/board/2026-11-29-capy-skill-pack-h2h-sol-particle-stop/README.md)
 
+**Core-10 and the bug-fix discipline hook**
+
+- **Drop the hook, keep bare Core-10**, Opus 5.5: on held-out MultiLang and Python bugs with no overlap with prior confirmation or tuning sets, adding a default-on bug-fix discipline hook cut non-test source diff size and raised regression test writing, but solved fewer bugs cleanly than both bare Core-10 and plain Opus with no gstack. Bare Core-10 with skill routing off matched plain Opus. The hook is dropped and bare Core-10 stays. [Results](../wiki/board/2026-12-02-core10-h124-bugfix-confirmation-results/README.md)
+
 **Hidden state and state models**
 
 - **Couldn't test bug finding; no gain on the next fix**, Opus 5.5, GPT-6.1 Sol and particle-1: a widely shared prompt to find a codebase's implicit state machines and a plain "find and fix the bugs" prompt together clean-fixed too few real bugs blind for that comparison to run, as the plan set in advance. The prompt's restructuring didn't make the next real fix go better on any model. Its first stages broke stable tests, though a plain restructuring prompt broke them as often or more. [Results](../wiki/board/2026-11-17-geva-520-state-machines-prompt-results/README.md), [correction](../wiki/board/2026-11-17-geva-551-state-machines-break-rates-correction.md)

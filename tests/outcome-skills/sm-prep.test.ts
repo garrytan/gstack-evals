@@ -9,6 +9,7 @@ import { splitFix } from "../../lanes/outcome-skills/statemachines/fixsplit.ts";
 import { fixtureRepo, gitOut } from "../../lanes/outcome-skills/statemachines/fixtures.ts";
 import { rustTestModules, TEST_MODULES } from "../../lanes/outcome-skills/statemachines/langs.ts";
 import { classifyHits, hitKind } from "../../lanes/outcome-skills/statemachines/leak.ts";
+import { resolveWorkDir } from "../../lanes/outcome-skills/statemachines/oracle.ts";
 import { screenOne } from "../../lanes/outcome-skills/statemachines/screen.ts";
 import type { Candidate } from "../../lanes/outcome-skills/statemachines/source.ts";
 import { passed } from "../../lanes/outcome-skills/statemachines/testrun.ts";
@@ -119,5 +120,20 @@ describe("pass word and leak kinds", () => {
     expect(hitKind("/root/.m2/repository/org/acme/widget/1.0/widget-1.0.jar", own)).toMatchObject({ kind: "own_package", package: "org.acme:widget" });
     expect(hitKind("/testbed/target/debug/notes.txt", own)).toEqual({ kind: "not_cache" });
     expect(classifyHits({ needles: 2, scan_exit: "0", hits: [{ path: "/x/node_modules/left-pad/i.js", needle_sha256: "a" }, { path: "/tmp/f", needle_sha256: "b" }] }, own).kinds).toEqual({ own_package: 0, other_package: 1, not_cache: 1 });
+  });
+});
+
+describe("oracle work_dir fallback", () => {
+  test("falls back to repo_dir when an image omits WORKDIR so pwd is /", () => {
+    expect(resolveWorkDir("/", "/testbed")).toBe("/testbed");
+    expect(resolveWorkDir("/", "/testbed/repo")).toBe("/testbed/repo");
+  });
+
+  test("preserves explicit non-root work_dir and root or empty repo_dir", () => {
+    expect(resolveWorkDir("/testbed", "/testbed")).toBe("/testbed");
+    expect(resolveWorkDir("/app/subdir", "/testbed")).toBe("/app/subdir");
+    expect(resolveWorkDir("/", "/")).toBe("/");
+    expect(resolveWorkDir("/", "")).toBe("/");
+    expect(resolveWorkDir("", "/testbed")).toBe("");
   });
 });
