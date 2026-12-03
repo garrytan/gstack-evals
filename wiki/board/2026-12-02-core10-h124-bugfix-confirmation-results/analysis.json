@@ -134,7 +134,7 @@
       "hidden_f2p_fixed": true,
       "hidden_stable_failed": 0,
       "hidden_stable_missing": 0,
-      "strict_new_test_failed_token": "TESPyLogger:connection.py:1625/1626 (pytest logger output misparsed as a new test ID)",
+      "strict_new_test_failed_entry": "TESPyLogger:connection.py:1625/1626 (pytest logger output misparsed as a new test ID)",
       "effect_on_paired_contrasts_and_verdict": "Identical paired deltas, CIs, p-values, and Rule 2 verdict across both definitions because all three arms pass hidden tests and fail the logger-line parse identically; primary arm clean_fix counts are 77/82/83 vs 76/81/82 under the strict new-test rule."
     },
     "regression_guardrail_note": "Frozen prereg guardrail total_regression_rate counts scores.jsonl outcome in {fix_broke, no_fix_broke} (5/120 core10-h124, 6/120 core10-main, 6/120 none); note that oemof__tespy-921 is counted in both primary clean_fix (verified_without_new_test_rule=true) and frozen outcome=fix_broke (1 unit per arm). Restricting to hidden-suite failures only (excluding all new_test_failed-only rows: oemof__tespy-921 on all 3 arms, fmtlib__fmt-4490 on all 3 arms, and withastro__starlight-3293 on none) yields 3/120 (2.50%) core10-h124, 4/120 (3.33%) core10-main, and 3/120 (2.50%) none (0.00pp tie vs none)."
