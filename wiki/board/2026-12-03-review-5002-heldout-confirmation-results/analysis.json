@@ -151,11 +151,13 @@
     },
     "total_downgraded": 0,
     "total_flagged_for_parent_verification": 10,
-    "sev_agnostic_gt_hits": 19,
-    "blocking_gt_hits": 3,
-    "nonblocking_gt_hits": 16,
-    "nonblocking_gt_hits_with_gate_called": 7,
-    "nonblocking_gt_hits_without_gate_called": 9
+    "sev_agnostic_location_matches": 19,
+    "blocking_location_matches": 3,
+    "nonblocking_location_matches": 16,
+    "nonblocking_location_matches_with_gate_called": 7,
+    "nonblocking_location_matches_without_gate_called": 9,
+    "nonblocking_location_matches_without_gate_emitted_blocking_0": 8,
+    "nonblocking_location_matches_without_gate_emitted_blocking_ge1": 1
   },
   "severity_distribution": {
     "candidate": {
@@ -2832,11 +2834,7 @@
     {
       "index": 1,
       "anon_id": "unit_01",
-      "unit_sha256_12": "d4eb21aa87c5",
-      "shard": "pilot",
-      "diff_lines": 302,
       "diff_stratum": ">300L",
-      "files_changed": 9,
       "arms": {
         "candidate": {
           "parse_kind": "findings",
@@ -2953,11 +2951,7 @@
     {
       "index": 2,
       "anon_id": "unit_02",
-      "unit_sha256_12": "447a062e5a74",
-      "shard": "pilot",
-      "diff_lines": 596,
       "diff_stratum": ">300L",
-      "files_changed": 22,
       "arms": {
         "candidate": {
           "parse_kind": "findings",
@@ -3074,11 +3068,7 @@
     {
       "index": 3,
       "anon_id": "unit_03",
-      "unit_sha256_12": "ef2e9cfc5335",
-      "shard": "pilot",
-      "diff_lines": 672,
       "diff_stratum": ">300L",
-      "files_changed": 16,
       "arms": {
         "candidate": {
           "parse_kind": "findings",
@@ -3195,11 +3185,7 @@
     {
       "index": 4,
       "anon_id": "unit_04",
-      "unit_sha256_12": "02f0129f04ec",
-      "shard": "vm1_scale",
-      "diff_lines": 417,
       "diff_stratum": ">300L",
-      "files_changed": 6,
       "arms": {
         "candidate": {
           "parse_kind": "missing",
@@ -3316,11 +3302,7 @@
     {
       "index": 5,
       "anon_id": "unit_05",
-      "unit_sha256_12": "fe01f62b73c6",
-      "shard": "vm1_scale",
-      "diff_lines": 235,
       "diff_stratum": "<=300L",
-      "files_changed": 8,
       "arms": {
         "candidate": {
           "parse_kind": "findings",
@@ -3437,11 +3419,7 @@
     {
       "index": 6,
       "anon_id": "unit_06",
-      "unit_sha256_12": "bea67fd7b088",
-      "shard": "vm1_scale",
-      "diff_lines": 55,
       "diff_stratum": "<=300L",
-      "files_changed": 5,
       "arms": {
         "candidate": {
           "parse_kind": "findings",
@@ -3558,11 +3536,7 @@
     {
       "index": 7,
       "anon_id": "unit_07",
-      "unit_sha256_12": "0642a7acf2f3",
-      "shard": "vm1_scale",
-      "diff_lines": 497,
       "diff_stratum": ">300L",
-      "files_changed": 17,
       "arms": {
         "candidate": {
           "parse_kind": "findings",
@@ -3679,11 +3653,7 @@
     {
       "index": 8,
       "anon_id": "unit_08",
-      "unit_sha256_12": "042fed1f0eb4",
-      "shard": "vm1_scale",
-      "diff_lines": 393,
       "diff_stratum": ">300L",
-      "files_changed": 31,
       "arms": {
         "candidate": {
           "parse_kind": "findings",
@@ -3800,11 +3770,7 @@
     {
       "index": 9,
       "anon_id": "unit_09",
-      "unit_sha256_12": "42b08d29fa24",
-      "shard": "vm1_scale",
-      "diff_lines": 169,
       "diff_stratum": "<=300L",
-      "files_changed": 4,
       "arms": {
         "candidate": {
           "parse_kind": "findings",
@@ -3921,11 +3887,7 @@
     {
       "index": 10,
       "anon_id": "unit_10",
-      "unit_sha256_12": "fe197ff592b5",
-      "shard": "vm1_scale",
-      "diff_lines": 388,
       "diff_stratum": ">300L",
-      "files_changed": 11,
       "arms": {
         "candidate": {
           "parse_kind": "findings",
@@ -4042,11 +4004,7 @@
     {
       "index": 11,
       "anon_id": "unit_11",
-      "unit_sha256_12": "848d30bb556b",
-      "shard": "vm1_scale",
-      "diff_lines": 571,
       "diff_stratum": ">300L",
-      "files_changed": 36,
       "arms": {
         "candidate": {
           "parse_kind": "findings",
@@ -4163,11 +4121,7 @@
     {
       "index": 12,
       "anon_id": "unit_12",
-      "unit_sha256_12": "58f85adb9dcd",
-      "shard": "vm1_scale",
-      "diff_lines": 593,
       "diff_stratum": ">300L",
-      "files_changed": 17,
       "arms": {
         "candidate": {
           "parse_kind": "findings",
@@ -4284,11 +4238,7 @@
     {
       "index": 13,
       "anon_id": "unit_13",
-      "unit_sha256_12": "ec338667f89c",
-      "shard": "vm1_scale",
-      "diff_lines": 107,
       "diff_stratum": "<=300L",
-      "files_changed": 6,
       "arms": {
         "candidate": {
           "parse_kind": "findings",
@@ -4405,11 +4355,7 @@
     {
       "index": 14,
       "anon_id": "unit_14",
-      "unit_sha256_12": "34f312d6b071",
-      "shard": "vm1_scale",
-      "diff_lines": 184,
       "diff_stratum": "<=300L",
-      "files_changed": 9,
       "arms": {
         "candidate": {
           "parse_kind": "findings",
@@ -4526,11 +4472,7 @@
     {
       "index": 15,
       "anon_id": "unit_15",
-      "unit_sha256_12": "e4927ad8f1b5",
-      "shard": "vm1_scale",
-      "diff_lines": 1213,
       "diff_stratum": ">300L",
-      "files_changed": 8,
       "arms": {
         "candidate": {
           "parse_kind": "findings",
@@ -4647,11 +4589,7 @@
     {
       "index": 16,
       "anon_id": "unit_16",
-      "unit_sha256_12": "617355c5de14",
-      "shard": "vm1_scale",
-      "diff_lines": 681,
       "diff_stratum": ">300L",
-      "files_changed": 14,
       "arms": {
         "candidate": {
           "parse_kind": "findings",
@@ -4768,11 +4706,7 @@
     {
       "index": 17,
       "anon_id": "unit_17",
-      "unit_sha256_12": "447a02a11ac1",
-      "shard": "vm2_scale",
-      "diff_lines": 772,
       "diff_stratum": ">300L",
-      "files_changed": 17,
       "arms": {
         "candidate": {
           "parse_kind": "findings",
@@ -4889,11 +4823,7 @@
     {
       "index": 18,
       "anon_id": "unit_18",
-      "unit_sha256_12": "07a259499825",
-      "shard": "vm2_scale",
-      "diff_lines": 1770,
       "diff_stratum": ">300L",
-      "files_changed": 23,
       "arms": {
         "candidate": {
           "parse_kind": "findings",
@@ -5010,11 +4940,7 @@
     {
       "index": 19,
       "anon_id": "unit_19",
-      "unit_sha256_12": "9cbd51c3bc4d",
-      "shard": "vm2_scale",
-      "diff_lines": 227,
       "diff_stratum": "<=300L",
-      "files_changed": 4,
       "arms": {
         "candidate": {
           "parse_kind": "findings",
@@ -5131,11 +5057,7 @@
     {
       "index": 20,
       "anon_id": "unit_20",
-      "unit_sha256_12": "9922d87188f9",
-      "shard": "vm2_scale",
-      "diff_lines": 904,
       "diff_stratum": ">300L",
-      "files_changed": 24,
       "arms": {
         "candidate": {
           "parse_kind": "findings",
@@ -5252,11 +5174,7 @@
     {
       "index": 21,
       "anon_id": "unit_21",
-      "unit_sha256_12": "8f65e10dd3c3",
-      "shard": "vm2_scale",
-      "diff_lines": 399,
       "diff_stratum": ">300L",
-      "files_changed": 18,
       "arms": {
         "candidate": {
           "parse_kind": "findings",
@@ -5373,11 +5291,7 @@
     {
       "index": 22,
       "anon_id": "unit_22",
-      "unit_sha256_12": "7080f4e2b5b3",
-      "shard": "vm2_scale",
-      "diff_lines": 1500,
       "diff_stratum": ">300L",
-      "files_changed": 16,
       "arms": {
         "candidate": {
           "parse_kind": "findings",
@@ -5494,11 +5408,7 @@
     {
       "index": 23,
       "anon_id": "unit_23",
-      "unit_sha256_12": "e4177ae03a65",
-      "shard": "vm2_scale",
-      "diff_lines": 271,
       "diff_stratum": "<=300L",
-      "files_changed": 8,
       "arms": {
         "candidate": {
           "parse_kind": "findings",
@@ -5615,11 +5525,7 @@
     {
       "index": 24,
       "anon_id": "unit_24",
-      "unit_sha256_12": "73d0c58e162b",
-      "shard": "vm2_scale",
-      "diff_lines": 189,
       "diff_stratum": "<=300L",
-      "files_changed": 6,
       "arms": {
         "candidate": {
           "parse_kind": "findings",
@@ -5736,11 +5642,7 @@
     {
       "index": 25,
       "anon_id": "unit_25",
-      "unit_sha256_12": "d9568433865b",
-      "shard": "vm2_scale",
-      "diff_lines": 234,
       "diff_stratum": "<=300L",
-      "files_changed": 6,
       "arms": {
         "candidate": {
           "parse_kind": "findings",
@@ -5857,11 +5759,7 @@
     {
       "index": 26,
       "anon_id": "unit_26",
-      "unit_sha256_12": "62a134129b32",
-      "shard": "vm2_scale",
-      "diff_lines": 373,
       "diff_stratum": ">300L",
-      "files_changed": 6,
       "arms": {
         "candidate": {
           "parse_kind": "incomplete",
@@ -5978,11 +5876,7 @@
     {
       "index": 27,
       "anon_id": "unit_27",
-      "unit_sha256_12": "c758db099628",
-      "shard": "vm2_scale",
-      "diff_lines": 1200,
       "diff_stratum": ">300L",
-      "files_changed": 32,
       "arms": {
         "candidate": {
           "parse_kind": "findings",
@@ -6099,11 +5993,7 @@
     {
       "index": 28,
       "anon_id": "unit_28",
-      "unit_sha256_12": "13aed70fbe45",
-      "shard": "vm2_scale",
-      "diff_lines": 393,
       "diff_stratum": ">300L",
-      "files_changed": 6,
       "arms": {
         "candidate": {
           "parse_kind": "findings",
@@ -6220,11 +6110,7 @@
     {
       "index": 29,
       "anon_id": "unit_29",
-      "unit_sha256_12": "ebc1c26f2cae",
-      "shard": "vm2_scale",
-      "diff_lines": 828,
       "diff_stratum": ">300L",
-      "files_changed": 9,
       "arms": {
         "candidate": {
           "parse_kind": "findings",
@@ -6341,11 +6227,7 @@
     {
       "index": 30,
       "anon_id": "unit_30",
-      "unit_sha256_12": "30de9743e2ee",
-      "shard": "vm2_scale",
-      "diff_lines": 367,
       "diff_stratum": ">300L",
-      "files_changed": 4,
       "arms": {
         "candidate": {
           "parse_kind": "findings",
