@@ -489,7 +489,7 @@ export async function startLoopbackFaultProxy(opts: {
  *   Pass 1 (passthrough): must exit 0 AND emit >= 1 real HTTP request to DTU_*_BASE_URL.
  *   Pass 2 (corrupt 500): must exit non-zero (proving e2e_cmd actually asserts wire responses).
  */
-export const PYTHON_ANTIVACUITY_RUNNER = `import argparse, http.client, json, os, shutil, subprocess, sys, threading, urllib.parse
+export const PYTHON_ANTIVACUITY_RUNNER = `import argparse, http.client, json, os, shutil, subprocess, sys, tempfile, threading, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 def start_proxy(mode, upstream_url=None):
@@ -583,13 +583,26 @@ def main():
     upstreams = json.loads(args.upstreams) if args.upstreams else {}
     base_env = {
         "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
-        "HOME": "/tmp",
         "LANG": "C.UTF-8",
         "PYTHONPATH": "/work",
     }
+    tmp_parent = "/tmp" if os.path.isdir("/tmp") else tempfile.gettempdir()
+
+    def make_pass_env(tag):
+        root = tempfile.mkdtemp(prefix=f"dtu-av-{tag}-", dir=tmp_parent)
+        p_home = os.path.join(root, "home")
+        p_tmp = os.path.join(root, "tmp")
+        os.makedirs(p_home, exist_ok=True)
+        os.makedirs(p_tmp, exist_ok=True)
+        e = dict(base_env)
+        e["HOME"] = p_home
+        e["TMPDIR"] = p_tmp
+        e["TMP"] = p_tmp
+        e["TEMP"] = p_tmp
+        return root, e
 
     srvs, states = [], []
-    env1 = dict(base_env)
+    p1_root, env1 = make_pass_env("p1")
     for k in services:
         s, st, url = start_proxy("passthrough", upstreams.get(k))
         srvs.append(s)
@@ -602,6 +615,7 @@ def main():
         for s in srvs:
             s.shutdown()
             s.server_close()
+        shutil.rmtree(p1_root, ignore_errors=True)
 
     if to1 or rc1 != 0:
         res = {
@@ -637,7 +651,7 @@ def main():
                 else:
                     shutil.copy2(src, dst)
         srvs2, states2 = [], []
-        env2 = dict(base_env)
+        p2_root, env2 = make_pass_env("p2")
         for k in services:
             s, st2, url = start_proxy("corrupt")
             srvs2.append(s)
@@ -650,6 +664,7 @@ def main():
             for s in srvs2:
                 s.shutdown()
                 s.server_close()
+            shutil.rmtree(p2_root, ignore_errors=True)
         if to2:
             res = {
                 "applicable": True,
@@ -710,7 +725,9 @@ if __name__ == "__main__":
  */
 export const NODE_ANTIVACUITY_RUNNER = `import { createServer, request as httpRequest } from "node:http";
 import { spawn } from "node:child_process";
-import { closeSync, constants, cpSync, existsSync, openSync, readdirSync, readFileSync, rmSync, writeSync } from "node:fs";
+import { closeSync, constants, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, writeSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const nonce = readFileSync(0, "utf8").trim();
 const argv = process.argv.slice(2);
@@ -786,12 +803,28 @@ const runChild = (env) => new Promise((resolveDone) => {
   child.on("close", (code) => { clearTimeout(timer); resolveDone({ status: timedOut ? null : code, timedOut }); });
 });
 
-const baseEnv = { PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin", HOME: "/tmp", LANG: "C.UTF-8" };
+const baseEnv = { PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin", LANG: "C.UTF-8" };
+const tmpParent = existsSync("/tmp") ? "/tmp" : tmpdir();
+const makePassEnv = (tag) => {
+  const root = mkdtempSync(join(tmpParent, "dtu-av-" + tag + "-"));
+  const pHome = join(root, "home");
+  const pTmp = join(root, "tmp");
+  mkdirSync(pHome, { recursive: true });
+  mkdirSync(pTmp, { recursive: true });
+  return { root, env: { ...baseEnv, HOME: pHome, TMPDIR: pTmp, TMP: pTmp, TEMP: pTmp } };
+};
 const p1 = await Promise.all(services.map(async (k) => [k, await startProxy("passthrough", upstreams[k])]));
-const env1 = { ...baseEnv, ...Object.fromEntries(p1.map(([k, h]) => [k, h.url])) };
-const r1 = await runChild(env1);
-const reqs = p1.reduce((s, [, h]) => s + h.count(), 0);
-await Promise.all(p1.map(([, h]) => h.close()));
+const p1Scope = makePassEnv("p1");
+const env1 = { ...p1Scope.env, ...Object.fromEntries(p1.map(([k, h]) => [k, h.url])) };
+let r1;
+let reqs = 0;
+try {
+  r1 = await runChild(env1);
+  reqs = p1.reduce((s, [, h]) => s + h.count(), 0);
+} finally {
+  await Promise.all(p1.map(([, h]) => h.close()));
+  rmSync(p1Scope.root, { recursive: true, force: true });
+}
 
 let result;
 if (r1.timedOut) {
@@ -810,10 +843,17 @@ if (r1.timedOut) {
     }
   }
   const p2 = await Promise.all(services.map(async (k) => [k, await startProxy("corrupt")]));
-  const env2 = { ...baseEnv, ...Object.fromEntries(p2.map(([k, h]) => [k, h.url])) };
-  const r2 = await runChild(env2);
-  const reqs2 = p2.reduce((s, [, h]) => s + h.count(), 0);
-  await Promise.all(p2.map(([, h]) => h.close()));
+  const p2Scope = makePassEnv("p2");
+  const env2 = { ...p2Scope.env, ...Object.fromEntries(p2.map(([k, h]) => [k, h.url])) };
+  let r2;
+  let reqs2 = 0;
+  try {
+    r2 = await runChild(env2);
+    reqs2 = p2.reduce((s, [, h]) => s + h.count(), 0);
+  } finally {
+    await Promise.all(p2.map(([, h]) => h.close()));
+    rmSync(p2Scope.root, { recursive: true, force: true });
+  }
   if (r2.timedOut) {
     result = { applicable: true, passed: false, unmodified_exit_code: r1.status, requests_observed: reqs, corrupt_requests_observed: reqs2, fault_proxy_exit_code: null, reason: "fault-proxy e2e_cmd timed out instead of failing cleanly on corrupted wire responses" };
   } else if (r2.status === 0) {

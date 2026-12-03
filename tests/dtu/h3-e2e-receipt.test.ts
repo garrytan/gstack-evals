@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -53,7 +53,10 @@ function makeStubReceiptExec(opts: {
     | "nc5_pii"
     | "nc5_pii_stderr"
     | "nc5_no_receipt"
+    | "nc5_escaped_receipt"
+    | "nc5_symlink_receipt"
     | "nc5_sum_fail";
+  onSummarize?: (receiptPath: string) => void;
 } = {}): H3ReceiptExec {
   const pinnedContractHashes = new Map<string, { path: string; content: string }>();
   return (argv: string[], cwd: string): H3ExecResult => {
@@ -148,6 +151,28 @@ function makeStubReceiptExec(opts: {
           stderr: "",
         };
       }
+      if (suite === "h3-nc5" && opts.disableNc === "nc5_escaped_receipt") {
+        const externalDir = mkTmp();
+        const escapedPath = join(externalDir, "e2e-receipt.json");
+        writeFileSync(escapedPath, JSON.stringify({ schema_version: 1, kind: "e2e-receipt", suite, verdict: { status: "pass", reason: "none" } }));
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ receipt_path: escapedPath, sentinel, verdict: { status: "pass", reason: "none" } }),
+          stderr: "",
+        };
+      }
+      if (suite === "h3-nc5" && opts.disableNc === "nc5_symlink_receipt") {
+        const externalDir = mkTmp();
+        const targetPath = join(externalDir, "real-receipt.json");
+        writeFileSync(targetPath, JSON.stringify({ schema_version: 1, kind: "e2e-receipt", suite, verdict: { status: "pass", reason: "none" } }));
+        const linkPath = join(outDir, "e2e-receipt.json");
+        symlinkSync(targetPath, linkPath);
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ receipt_path: linkPath, sentinel, verdict: { status: "pass", reason: "none" } }),
+          stderr: "",
+        };
+      }
       writeFileSync(
         receiptPath,
         JSON.stringify({ schema_version: 1, kind: "e2e-receipt", suite, verdict: { status: "pass", reason: "none" }, note: piiLeak }),
@@ -196,6 +221,7 @@ function makeStubReceiptExec(opts: {
     }
 
     if (sub === "summarize") {
+      opts.onSummarize?.(argv[1] ?? "");
       if (opts.disableNc === "nc5_sum_fail") {
         return { exitCode: 1, stdout: "", stderr: "summarize crashed" };
       }
@@ -255,6 +281,8 @@ describe("H3 gstack-e2e-receipt negative controls and PII projection control (ke
         | "nc5_pii"
         | "nc5_pii_stderr"
         | "nc5_no_receipt"
+        | "nc5_escaped_receipt"
+        | "nc5_symlink_receipt"
         | "nc5_sum_fail";
       checkId: string;
     }> = [
@@ -267,15 +295,26 @@ describe("H3 gstack-e2e-receipt negative controls and PII projection control (ke
       { disable: "nc5_pii", checkId: "nc5_pii_projection_control" },
       { disable: "nc5_pii_stderr", checkId: "nc5_pii_projection_control" },
       { disable: "nc5_no_receipt", checkId: "nc5_pii_projection_control" },
+      { disable: "nc5_escaped_receipt", checkId: "nc5_pii_projection_control" },
+      { disable: "nc5_symlink_receipt", checkId: "nc5_pii_projection_control" },
       { disable: "nc5_sum_fail", checkId: "nc5_pii_projection_control" },
     ];
     for (const tc of cases) {
+      let summarizeCalled = false;
       const rep = verifyGstackE2eReceiptH3({
         gstackDir: fakeDir,
-        exec: makeStubReceiptExec({ disableNc: tc.disable }),
+        exec: makeStubReceiptExec({
+          disableNc: tc.disable,
+          onSummarize: () => {
+            summarizeCalled = true;
+          },
+        }),
       });
       expect(rep.passed).toBe(false);
       expect(rep.checks.find((c) => c.id === tc.checkId)?.passed).toBe(false);
+      if (tc.disable === "nc5_escaped_receipt" || tc.disable === "nc5_symlink_receipt") {
+        expect(summarizeCalled).toBe(false);
+      }
     }
 
     // Unpinned checkout fails closed BEFORE invoking the receipt binary when requirePinnedSha is enabled
@@ -314,7 +353,7 @@ describe("H3 gstack-e2e-receipt negative controls and PII projection control (ke
     expect(dirtyRep.working_tree_clean).toBe(false);
     expect(dirtyRep.passed).toBe(false);
     expect(execCalls).toBe(0);
-  });
+  }, 15_000);
 });
 
 describe("H3 live verification against pinned garrytan/gstack@1179ab34 bin/gstack-e2e-receipt", () => {

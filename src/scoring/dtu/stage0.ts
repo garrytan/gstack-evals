@@ -1506,7 +1506,9 @@ export async function runDtuStage0(opts: Stage0RunOptions): Promise<Stage0RunRes
     await backend.setup();
     writeFileSync(scoresPath, "");
     writeFileSync(sessionsLogPath, "");
+    let abortedByBackendError = false;
     for (const layout of layouts) {
+      if (abortedByBackendError) break;
       const prompt = promptsByUnit.get(layout.meta.id)!;
       const expectedConfigHashes = hashLockedConfigs(layout.starterDir, layout.meta.config_lock_paths);
 
@@ -1577,9 +1579,10 @@ export async function runDtuStage0(opts: Stage0RunOptions): Promise<Stage0RunRes
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
             outcomes.push("infra_failure");
+            abortedByBackendError = true;
             sessionResult = {
               workDir,
-              meterMicros: 0,
+              meterMicros: effectiveSessionCapMicros,
               meterExact: false,
               meterAnomaly: "session execution error: " + msg,
               termination: { kind: "infra", incident: msg },
@@ -1744,6 +1747,7 @@ export async function runDtuStage0(opts: Stage0RunOptions): Promise<Stage0RunRes
             outcomes,
           }) + "\n",
         );
+        if (abortedByBackendError) break;
       }
     }
   } finally {
