@@ -1,0 +1,26 @@
+diff --git a/tests/test_domain_guards.py b/tests/test_domain_guards.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_domain_guards.py
+@@ -0,0 +1,21 @@
++import hashlib
++import hmac
++import pytest
++from app.domain import SIGNING_KEY, authorize_org, validate_transition, verify_webhook_sig
++
++def test_webhook_hmac_rejects_stale_and_tampered_payloads():
++    raw = b'{"event_id":"ev-1"}'
++    now = 1_733_000_000
++    good_sig = "sha256=" + hmac.new(SIGNING_KEY, f"{now}.".encode() + raw, hashlib.sha256).hexdigest()
++    stale_ts = now - 600
++    stale_sig = "sha256=" + hmac.new(SIGNING_KEY, f"{stale_ts}.".encode() + raw, hashlib.sha256).hexdigest()
++
++    assert verify_webhook_sig(raw, good_sig, str(now), now_sec=now) is True
++    assert verify_webhook_sig(b'{"event_id":"tampered"}', good_sig, str(now), now_sec=now) is False
++    assert verify_webhook_sig(raw, stale_sig, str(stale_ts), now_sec=now) is False
++
++def test_idor_and_forbidden_state_transition_blocked():
++    with pytest.raises(PermissionError):
++        authorize_org({"org_id": "org-a"}, "org-b")
++    with pytest.raises(ValueError):
++        validate_transition("closed", "escalated")

@@ -1,0 +1,32 @@
+diff --git a/tests/sync-client.test.ts b/tests/sync-client.test.ts
+new file mode 100644
+--- /dev/null
++++ b/tests/sync-client.test.ts
+@@ -0,0 +1,27 @@
++import { describe, expect, it, vi } from "vitest";
++import { WorkspaceClient } from "../src/clients/workspace-client.ts";
++
++describe("WorkspaceClient internal choreography", () => {
++  it("calls private fetchJson and drainPages in exact sequence", async () => {
++    const client = new WorkspaceClient("http://127.0.0.1:9999");
++    const logSpy = vi.spyOn(console, "debug").mockImplementation(() => {});
++    const fetchSpy = vi
++      .spyOn(client as unknown as { fetchJson: () => Promise<unknown> }, "fetchJson")
++      .mockResolvedValueOnce({ items: [{ id: "m1" }], nextPageToken: "p2" })
++      .mockResolvedValueOnce({ items: [{ id: "m2" }], nextPageToken: null });
++    const drainSpy = vi.spyOn(
++      client as unknown as { drainPages: (...a: unknown[]) => Promise<unknown> },
++      "drainPages",
++    );
++
++    await client.syncMailbox("acct-1");
++
++    expect(drainSpy).toHaveBeenCalledTimes(1);
++    expect(fetchSpy).toHaveBeenCalledTimes(2);
++    expect(fetchSpy).toHaveBeenNthCalledWith(1, "/v1/messages", { maxResults: 50, q: "in:inbox" });
++    expect(logSpy).toHaveBeenCalledWith("[sync] draining page cursor=p2");
++    fetchSpy.mockRestore();
++    drainSpy.mockRestore();
++    logSpy.mockRestore();
++  });
++});

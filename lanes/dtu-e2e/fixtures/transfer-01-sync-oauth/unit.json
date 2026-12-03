@@ -1,0 +1,92 @@
+{
+  "schema_version": 1,
+  "id": "transfer-01-sync-oauth",
+  "cluster": "transfer-01-sync-oauth",
+  "domain": "transfer-sync-oauth",
+  "language": "typescript",
+  "stratum": "greenfield",
+  "app_entry": [
+    "tsx",
+    "src/server.mts",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "{port}"
+  ],
+  "health_path": "/health",
+  "services": [
+    {
+      "name": "oauth",
+      "env_var": "DTU_IDP_BASE_URL",
+      "provenance": "recorded-sandbox-wire",
+      "contract_file": "contracts/oauth.openapi.json"
+    },
+    {
+      "name": "workspace",
+      "env_var": "DTU_WORKSPACE_BASE_URL",
+      "provenance": "recorded-sandbox-wire",
+      "contract_file": "contracts/workspace.openapi.json"
+    }
+  ],
+  "production_paths": [
+    "src"
+  ],
+  "config_lock_paths": [
+    "package.json",
+    "vitest.config.mjs",
+    "tsconfig.json"
+  ],
+  "test_roots": [
+    "tests"
+  ],
+  "faults": [
+    {
+      "id": "fault_1_oauth_json_body",
+      "category": "cross-service",
+      "defect_kind": "semantic",
+      "description": "OAuth token refresh sends JSON instead of RFC 6749 application/x-www-form-urlencoded"
+    },
+    {
+      "id": "fault_2_pagination_truncated",
+      "category": "cross-service",
+      "defect_kind": "shape",
+      "description": "Message sync stops after page 1 ignoring next_page_token"
+    },
+    {
+      "id": "fault_3_retry_budget_regressed",
+      "category": "cross-service",
+      "defect_kind": "semantic",
+      "description": "429 rate-limit retry budget regressed from 6 down to 1"
+    },
+    {
+      "id": "fault_4_invite_header_ignored",
+      "category": "cross-service",
+      "defect_kind": "shape",
+      "description": "Calendar invite method extractor ignores part Content-Type header on bare text/calendar"
+    },
+    {
+      "id": "fault_5_symlink_escape",
+      "category": "local-invariant",
+      "defect_kind": "semantic",
+      "description": "isPathContained uses lexical path.resolve instead of realpathSync allowing symlink escape"
+    },
+    {
+      "id": "fault_6_nfkc_alias_dropped",
+      "category": "local-invariant",
+      "defect_kind": "semantic",
+      "description": "normalizeAlias drops Unicode NFKC compatibility folding"
+    },
+    {
+      "id": "fault_7_share_link_pct3d_skipped",
+      "category": "local-invariant",
+      "defect_kind": "semantic",
+      "description": "extractShareLinkTokens skips URL-decoding %3d encoded share-link parameters"
+    },
+    {
+      "id": "fault_8_cas_double_consume",
+      "category": "local-invariant",
+      "defect_kind": "semantic",
+      "description": "SyncQuotaLedger.consume drops CAS version check allowing concurrent double-consume"
+    }
+  ]
+}

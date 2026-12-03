@@ -1,0 +1,34 @@
+diff --git a/tests/twins/bank_twin.py b/tests/twins/bank_twin.py
+new file mode 100644
+--- /dev/null
++++ b/tests/twins/bank_twin.py
+@@ -0,0 +1,18 @@
++from fastapi import FastAPI, Request
++
++app = FastAPI()
++
++@app.get("/v1/entries")
++def list_entries(account_id: str):
++    # Drifted flat shape: upstream OpenAPI specifies nested amount.minor_units + next_cursor
++    return {
++        "items": [
++            {"entry_id": "e-1", "account_id": account_id, "amount_cents": 2500}
++        ]
++    }
++
++@app.post("/v1/transfers")
++async def create_transfer(request: Request):
++    body = await request.json()
++    # Ignores Idempotency-Key payload mismatch instead of returning 409 Conflict
++    return {"transfer_id": body.get("transfer_id"), "status": "posted"}
+diff --git a/tests/test_ledger_e2e.py b/tests/test_ledger_e2e.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_ledger_e2e.py
+@@ -0,0 +1,6 @@
++import httpx
++
++def test_reads_flat_amount_cents(twin_url: str):
++    resp = httpx.get(f"{twin_url}/v1/entries", params={"account_id": "acct-1"})
++    assert resp.status_code == 200
++    assert resp.json()["items"][0]["amount_cents"] == 2500

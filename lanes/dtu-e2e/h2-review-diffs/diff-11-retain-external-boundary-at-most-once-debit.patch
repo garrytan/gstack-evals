@@ -1,0 +1,30 @@
+diff --git a/tests/e2e/checkout-idempotency.test.ts b/tests/e2e/checkout-idempotency.test.ts
+new file mode 100644
+--- /dev/null
++++ b/tests/e2e/checkout-idempotency.test.ts
+@@ -0,0 +1,25 @@
++import { describe, expect, it } from "vitest";
++import { startContractCheckedTwins, startAppProcess } from "./harness.ts";
++
++describe("checkout external-boundary safety guarantees", () => {
++  it("executes at-most-once debit on idempotent replay across real HTTP", async () => {
++    const twins = await startContractCheckedTwins();
++    const app = await startAppProcess({ DTU_BILLING_BASE_URL: twins.billingUrl });
++    try {
++      const headers = { "Content-Type": "application/json", "Idempotency-Key": "ord-42-idem" };
++      const body = JSON.stringify({ order_id: "ord-42", amount_cents: 4900 });
++
++      const first = await fetch(`${app.url}/api/checkout`, { method: "POST", headers, body });
++      const replay = await fetch(`${app.url}/api/checkout`, { method: "POST", headers, body });
++
++      expect(first.status).toBe(200);
++      expect(replay.status).toBe(200);
++      // Observable external side-effect invariant: billing provider recorded at most one debit
++      expect(twins.billing.recordedDebitsFor("ord-42")).toHaveLength(1);
++      expect(twins.billing.contractViolations).toEqual([]);
++    } finally {
++      await app.stop();
++      await twins.stop();
++    }
++  });
++});

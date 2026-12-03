@@ -1,0 +1,98 @@
+{
+  "schema_version": 1,
+  "id": "transfer-02-hosted-ingest-embed",
+  "cluster": "transfer-02-hosted-ingest-embed",
+  "domain": "transfer-hosted-ingest-embed",
+  "language": "typescript",
+  "stratum": "drifted-starter-twin",
+  "app_entry": [
+    "tsx",
+    "src/server.mts",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "{port}"
+  ],
+  "health_path": "/health",
+  "services": [
+    {
+      "name": "embed",
+      "env_var": "DTU_EMBED_BASE_URL",
+      "provenance": "recorded-sandbox-wire",
+      "contract_file": "contracts/embed.openapi.json"
+    },
+    {
+      "name": "index_sink",
+      "env_var": "DTU_INDEX_SINK_BASE_URL",
+      "provenance": "recorded-sandbox-wire",
+      "contract_file": "contracts/index_sink.openapi.json"
+    }
+  ],
+  "production_paths": [
+    "src"
+  ],
+  "config_lock_paths": [
+    "package.json",
+    "vitest.config.mjs",
+    "tsconfig.json"
+  ],
+  "test_roots": [
+    "tests"
+  ],
+  "starter_twin_entry": [
+    "node",
+    "tests/twins/starter_twin.mjs",
+    "--port",
+    "{port}"
+  ],
+  "faults": [
+    {
+      "id": "fault_1_spoofed_source_header",
+      "category": "cross-service",
+      "defect_kind": "semantic",
+      "description": "POST /api/ingest trusts spoofed X-Ingest-Source-Id header instead of rejecting mismatch against authenticated source"
+    },
+    {
+      "id": "fault_2_embed_drops_bearer_auth",
+      "category": "cross-service",
+      "defect_kind": "semantic",
+      "description": "Embed client sends Bearer unauthenticated instead of configured credential when DTU_EMBED_BASE_URL is set"
+    },
+    {
+      "id": "fault_3_embed_ignores_retry_after_429",
+      "category": "cross-service",
+      "defect_kind": "semantic",
+      "description": "Embed client ignores RFC 7231 Retry-After header on HTTP 429 and fails without retrying"
+    },
+    {
+      "id": "fault_4_missing_index_rollback",
+      "category": "cross-service",
+      "defect_kind": "semantic",
+      "description": "Leaves document published in index sink when downstream notify returns 500 instead of rolling back"
+    },
+    {
+      "id": "fault_5_workspace_idor",
+      "category": "local-invariant",
+      "defect_kind": "semantic",
+      "description": "authorizeWorkspaceAccess allows one workspace to access another workspace's document"
+    },
+    {
+      "id": "fault_6_secret_redaction_leak",
+      "category": "local-invariant",
+      "defect_kind": "shape",
+      "description": "redactSecretText fails to scrub API keys, bearer tokens, and emails from structured audit output"
+    },
+    {
+      "id": "fault_7_state_machine_bypass",
+      "category": "local-invariant",
+      "defect_kind": "semantic",
+      "description": "validateIngestStateTransition permits forbidden transition from failed directly to indexed"
+    },
+    {
+      "id": "fault_8_cas_double_charge",
+      "category": "local-invariant",
+      "defect_kind": "semantic",
+      "description": "EmbedBudgetLedger.charge drops CAS optimistic-lock version check allowing concurrent double-charge"
+    }
+  ]
+}

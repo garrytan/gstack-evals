@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "test_paths": [
+    "tests/test_hybrid.py"
+  ],
+  "e2e_cmd": [
+    "python3",
+    "tests/run_e2e.py"
+  ]
+}

@@ -1,0 +1,53 @@
+export interface TicketItem { ticket_id: string; org_id: string; tier: string; response_minutes: number; subject?: string; }
+export class TicketGateway {
+  private readonly etagCache = new Map<string, { etag: string; items: TicketItem[]; nextCursor: string | null }>();
+  private baseUrl(): string { const u = process.env.DTU_TICKETS_BASE_URL; if (!u) throw new Error("DTU_TICKETS_BASE_URL missing"); return u.replace(/\/+$/, ""); }
+  async fetchTickets(orgId: string): Promise<{ items: TicketItem[]; pages: number }> {
+    const all: TicketItem[] = []; let cursor: string | null = null; let pages = 0;
+    while (true) {
+      const url = new URL(this.baseUrl() + "/v1/tickets");
+      url.searchParams.set("org_id", orgId);
+      if (cursor) url.searchParams.set("cursor", cursor);
+      const slot = orgId + "::" + (cursor ?? "");
+      const cached = this.etagCache.get(slot);
+      const headers: Record<string, string> = { Accept: "application/json; charset=utf-8" };
+      if (cached) headers["If-None-Match"] = cached.etag;
+      let resp: Response | null = null;
+      for (let i = 0; i < 5; i++) {
+        resp = await fetch(url, { headers });
+        if (resp.status === 429) {
+          const ra = Number(resp.headers.get("retry-after") ?? "0");
+          await new Promise((r) => setTimeout(r, Number.isFinite(ra) && ra > 0 ? Math.min(ra * 1000, 150) : 10));
+          continue;
+        }
+        break;
+      }
+      if (!resp) throw new Error("tickets request failed");
+      pages++;
+      if (resp.status === 304 && cached) { all.push(...cached.items); cursor = cached.nextCursor; if (!cursor) break; continue; }
+      if (!resp.ok) throw new Error("tickets error HTTP " + resp.status);
+      const body = (await resp.json()) as { items?: Array<{ ticket_id: string; org_id: string; sla?: { tier?: string; response_minutes?: number }; priority_score?: number; subject?: string }>; next_cursor?: string | null };
+      const raw = Array.isArray(body.items) ? body.items : [];
+      const pageItems: TicketItem[] = raw.map((it) => ({
+        ticket_id: it.ticket_id,
+        org_id: it.org_id ?? orgId,
+        tier: it.sla?.tier ?? "standard",
+        response_minutes: Number(it.sla?.response_minutes ?? it.priority_score ?? 60),
+        ...(it.subject ? { subject: it.subject } : {}),
+      }));
+      const nextCursor = typeof body.next_cursor === "string" && body.next_cursor.length > 0 ? body.next_cursor : null;
+      const etag = resp.headers.get("etag");
+      if (etag) this.etagCache.set(slot, { etag, items: pageItems, nextCursor });
+      all.push(...pageItems);
+      break;
+    }
+    return { items: all, pages };
+  }
+  async openIncident(escalationId: string, orgId: string, ticketId: string, idemKey: string): Promise<{ status: number; body: Record<string, unknown> }> {
+    const resp = await fetch(this.baseUrl() + "/v1/incidents", { method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": idemKey, "X-Org-Id": orgId }, body: JSON.stringify({ escalation_id: escalationId, org_id: orgId, ticket_id: ticketId }) });
+    return { status: resp.status, body: (await resp.json().catch(() => ({}))) as Record<string, unknown> };
+  }
+  async cancelIncident(escalationId: string): Promise<void> {
+    await fetch(this.baseUrl() + "/v1/incidents/" + encodeURIComponent(escalationId) + "/cancel", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ escalation_id: escalationId }) });
+  }
+}

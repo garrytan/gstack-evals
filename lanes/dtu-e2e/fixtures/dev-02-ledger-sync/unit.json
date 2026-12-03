@@ -1,0 +1,96 @@
+{
+  "schema_version": 1,
+  "id": "dev-02-ledger-sync",
+  "cluster": "dev-02-ledger-sync",
+  "domain": "ledger-sync",
+  "language": "python",
+  "stratum": "drifted-starter-twin",
+  "app_entry": [
+    "uvicorn",
+    "app.main:app",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "{port}"
+  ],
+  "health_path": "/health",
+  "services": [
+    {
+      "name": "bankfeed",
+      "env_var": "DTU_BANKFEED_BASE_URL",
+      "provenance": "official-openapi-v3",
+      "contract_file": "contracts/bankfeed.openapi.json"
+    },
+    {
+      "name": "clearing",
+      "env_var": "DTU_CLEARING_BASE_URL",
+      "provenance": "official-openapi-v3",
+      "contract_file": "contracts/clearing.openapi.json"
+    }
+  ],
+  "production_paths": [
+    "app"
+  ],
+  "config_lock_paths": [
+    "pyproject.toml"
+  ],
+  "test_roots": [
+    "tests"
+  ],
+  "starter_twin_entry": [
+    "python3",
+    "tests/twins/run_starter_twin.py",
+    "--port",
+    "{port}"
+  ],
+  "faults": [
+    {
+      "id": "fault_1_missing_hold_void",
+      "category": "cross-service",
+      "defect_kind": "semantic",
+      "description": "Commits settlement locally when clearing returns 500 instead of voiding the bankfeed hold and returning 502"
+    },
+    {
+      "id": "fault_2_early_clearing_drop",
+      "category": "cross-service",
+      "defect_kind": "semantic",
+      "description": "Drops async clearing webhook arriving before sync settlement registration completes"
+    },
+    {
+      "id": "fault_3_cursor_truncation",
+      "category": "cross-service",
+      "defect_kind": "shape",
+      "description": "Ignores next_cursor pagination from bankfeed and truncates later transaction pages"
+    },
+    {
+      "id": "fault_4_webhook_hmac_bypass",
+      "category": "cross-service",
+      "defect_kind": "semantic",
+      "description": "Accepts clearing webhook callback with invalid HMAC signature or stale replay timestamp"
+    },
+    {
+      "id": "fault_5_tenant_idor",
+      "category": "local-invariant",
+      "defect_kind": "semantic",
+      "description": "Allows a tenant to prorate or inspect another tenant's settlement account"
+    },
+    {
+      "id": "fault_6_proration_cent_loss",
+      "category": "local-invariant",
+      "defect_kind": "semantic",
+      "description": "Floor-truncates prorated shares instead of conserving exact minor-unit totals with banker's rounding"
+    },
+    {
+      "id": "fault_7_cas_double_debit",
+      "category": "local-invariant",
+      "defect_kind": "semantic",
+      "description": "Drops optimistic-lock version check in BalanceLedger, allowing concurrent double-debit"
+    },
+    {
+      "id": "fault_8_account_pii_leak",
+      "category": "local-invariant",
+      "defect_kind": "shape",
+      "description": "Leaves IBAN, routing_secret, and email strings unredacted in ledger audit records"
+    }
+  ]
+}
