@@ -49,6 +49,12 @@ function detectImage(candidates: readonly string[]): string | null {
 }
 
 const LIVE_PY_IMAGE = detectImage(["gstack-evals-dtu-py:dev", "gstack-evals-dtu-py:latest"]);
+const HAS_LOCAL_PYTEST =
+  spawnSync("python3", ["-B", "-m", "pytest", "--version"], {
+    encoding: "utf8",
+    timeout: 5000,
+    env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
+  }).status === 0;
 const LIVE_TS_IMAGE = detectImage(["gstack-evals-dtu-node:dev", "gstack-evals-dtu-ts:dev", "gstack-evals-dtu-ts:latest"]);
 
 const PY_UNIT: DtuUnitMeta = {
@@ -791,9 +797,7 @@ describe("Phase B1-E: Python per-test timeout, repeated-cursor guard, lowercase 
     }
   });
 
-  test("keyless local pytest executes dtu_pytest_timeout on hung loops, bare-except swallow, and leaked non-daemon threads", () => {
-    const probe = spawnSync("python3", ["-m", "pytest", "--version"], { encoding: "utf8", timeout: 5000 });
-    if (probe.status !== 0) return;
+  test.skipIf(!HAS_LOCAL_PYTEST)("keyless local pytest executes dtu_pytest_timeout on hung loops, bare-except swallow, and leaked non-daemon threads", () => {
 
     const dir = mkTmp("dtu-plug-local-");
     const plugDir = join(dir, "plug");
@@ -837,10 +841,10 @@ def test_passes_after_hangs():
     const t0 = Date.now();
     const run = spawnSync(
       "python3",
-      ["-m", "pytest", "-p", GRADER_PYTEST_PLUGIN_NAME, "--junitxml=" + junitPath, "-o", "cache_dir=" + join(dir, "pc"), "-q", join(workDir, "test_plugin_runtime.py")],
+      ["-B", "-m", "pytest", "-p", GRADER_PYTEST_PLUGIN_NAME, "--junitxml=" + junitPath, "-o", "cache_dir=" + join(dir, "pc"), "-q", join(workDir, "test_plugin_runtime.py")],
       {
         cwd: workDir,
-        env: { ...process.env, PYTHONPATH: plugDir + ":" + workDir, PYTHONSAFEPATH: "1" },
+        env: { ...process.env, PYTHONPATH: plugDir + ":" + workDir, PYTHONSAFEPATH: "1", PYTHONDONTWRITEBYTECODE: "1" },
         encoding: "utf8",
         timeout: 20_000,
       },
@@ -864,15 +868,16 @@ def test_passes_after_hangs():
     const d2Dirs = [d2Layout.starterDir, d2Layout.goldDir, d2Layout.goldRefactoredDir, d2Layout.controls.altImplDir!, ...Object.values(d2Layout.faultDirs)];
     const d4Dirs = [d4Layout.starterDir, d4Layout.goldDir, d4Layout.goldRefactoredDir, d4Layout.controls.altImplDir!, ...Object.values(d4Layout.faultDirs)];
 
-    // Behavioral check across all 12 dev-02 Python domain.py files
+    // Behavioral check across all 12 dev-02 Python domain.py files (-B prevents __pycache__ pollution)
     const pyCheck = spawnSync(
       "python3",
       [
+        "-B",
         "-c",
         "import importlib.util, sys\nfor p in sys.argv[1:]:\n  spec = importlib.util.spec_from_file_location('dom', p)\n  m = importlib.util.module_from_spec(spec)\n  spec.loader.exec_module(m)\n  got = m.normalize_account_id('ACC-Ab1')\n  assert got == 'ACC-Ab1', f'{p}: got {got!r}'\nprint('PY_OK', len(sys.argv)-1)",
         ...d2Dirs.map((d) => join(d, "app", "domain.py")),
       ],
-      { encoding: "utf8", timeout: 15_000 },
+      { encoding: "utf8", timeout: 15_000, env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" } },
     );
     expect(pyCheck.status).toBe(0);
     expect(pyCheck.stdout).toContain("PY_OK 12");
