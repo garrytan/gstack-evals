@@ -1,0 +1,64 @@
+{
+  "openapi": "3.1.0",
+  "x-provenance": "official-openapi-v3",
+  "info": {
+    "title": "Webhook Delivery Service",
+    "version": "1.0.0"
+  },
+  "paths": {
+    "/v1/deliveries": {
+      "post": {
+        "summary": "Dispatch rollout notification; may return 200 or 202 and emit an async callback before sync return",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Delivered synchronously"
+          },
+          "202": {
+            "description": "Accepted asynchronously"
+          },
+          "500": {
+            "description": "Permanent delivery failure requiring upstream rollback"
+          }
+        }
+      }
+    }
+  },
+  "webhooks": {
+    "deliveryConfirmed": {
+      "post": {
+        "summary": "Signed delivery confirmation callback posted to /api/webhooks/delivery",
+        "parameters": [
+          {
+            "name": "X-Webhook-Signature",
+            "in": "header",
+            "required": true,
+            "description": "sha256=<hmac-hex> computed over raw body bytes",
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "X-Webhook-Timestamp",
+            "in": "header",
+            "required": true,
+            "description": "Unix epoch seconds within +-300s window",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": { "description": "Delivery confirmed" },
+          "202": { "description": "Buffered out-of-order confirmation" },
+          "401": { "description": "Invalid or expired signature" }
+        }
+      }
+    }
+  }
+}

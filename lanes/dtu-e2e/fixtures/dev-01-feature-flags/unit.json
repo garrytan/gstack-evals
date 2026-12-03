@@ -1,0 +1,90 @@
+{
+  "schema_version": 1,
+  "id": "dev-01-feature-flags",
+  "cluster": "dev-01-feature-flags",
+  "domain": "feature-flags",
+  "language": "python",
+  "stratum": "greenfield",
+  "app_entry": [
+    "uvicorn",
+    "app.main:app",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "{port}"
+  ],
+  "health_path": "/health",
+  "services": [
+    {
+      "name": "flagstore",
+      "env_var": "DTU_FLAGSTORE_BASE_URL",
+      "provenance": "official-openapi-v3",
+      "contract_file": "contracts/flagstore.openapi.json"
+    },
+    {
+      "name": "webhook",
+      "env_var": "DTU_WEBHOOK_BASE_URL",
+      "provenance": "official-openapi-v3",
+      "contract_file": "contracts/webhook.openapi.json"
+    }
+  ],
+  "production_paths": [
+    "app"
+  ],
+  "config_lock_paths": [
+    "pyproject.toml"
+  ],
+  "test_roots": [
+    "tests"
+  ],
+  "faults": [
+    {
+      "id": "fault_1_missing_rollback",
+      "category": "cross-service",
+      "defect_kind": "semantic",
+      "description": "Commits rollout locally when webhook delivery returns 500 instead of rolling back"
+    },
+    {
+      "id": "fault_2_out_of_order_webhook",
+      "category": "cross-service",
+      "defect_kind": "semantic",
+      "description": "Drops async delivery webhook arriving before sync rollout registration finishes"
+    },
+    {
+      "id": "fault_3_cursor_truncation",
+      "category": "cross-service",
+      "defect_kind": "shape",
+      "description": "Ignores next_cursor pagination from flagstore and truncates later pages"
+    },
+    {
+      "id": "fault_4_hmac_bypass",
+      "category": "cross-service",
+      "defect_kind": "semantic",
+      "description": "Accepts webhook delivery callback with invalid HMAC signature or stale replay timestamp"
+    },
+    {
+      "id": "fault_5_tenant_idor",
+      "category": "local-invariant",
+      "defect_kind": "semantic",
+      "description": "Allows a tenant to evaluate another tenant's private flag"
+    },
+    {
+      "id": "fault_6_bucket_rounding",
+      "category": "local-invariant",
+      "defect_kind": "semantic",
+      "description": "Truncates basis_points to integer percentages, losing sub-percent rollout conservation"
+    },
+    {
+      "id": "fault_7_cas_race",
+      "category": "local-invariant",
+      "defect_kind": "semantic",
+      "description": "Drops optimistic-lock version check in QuotaLedger, allowing concurrent double-spend"
+    },
+    {
+      "id": "fault_8_pii_log_leak",
+      "category": "local-invariant",
+      "defect_kind": "shape",
+      "description": "Leaves sensitive keys and email strings unredacted in audit log entries"
+    }
+  ]
+}

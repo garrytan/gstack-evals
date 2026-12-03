@@ -620,6 +620,12 @@ Each entry gives the meaning, the fix, and these facts:
 | [E_RM_POST_DESK_RETIRED](#e_rm_post_desk_retired) | 2 | U20 |
 | [E_RM_NOT_OPEN](#e_rm_not_open) | 2 | U20 |
 | [E_RM_CLOSED](#e_rm_closed) | 2 | U20 |
+| [E_DTU_MANIFEST](#e_dtu_manifest) | 2 | U20 |
+| [E_DTU_ADMIT](#e_dtu_admit) | 2 | U20 |
+| [E_DTU_CONTAINMENT](#e_dtu_containment) | 2 | U20 |
+| [E_DTU_DEPS](#e_dtu_deps) | 2 | U20 |
+| [E_DTU_COLLECT](#e_dtu_collect) | 2 | U20 |
+| [E_DTU_TRANSPLANT](#e_dtu_transplant) | 2 | U20 |
 
 ## Exit 1: the edit lost something (FAIL)
 
@@ -4990,6 +4996,54 @@ Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable
 A closed step of the review-models eval ran (lanes/review-models/score/opening.ts): the pilot stopped under R111 on 2026-11-27, and the steps that reach the seven unresolved defects on its results page (rm-post's sends, contamination and validation readout, rm-supply's visibility steps, rm-run's pilot plan, pilot run and e2e, and review-units with --cell-items) refuse before they read, write or spend anything. This does not close a generic review-units run without --cell-items, which can still spend against a separately admitted ledger item, or rm-run items, which can still raise caps; neither is authorized for this stopped eval.
 
 Fix: Read the historical result with rm-post readout or on the results page. Reopening needs a new preregistration and fixes for the defects the results page lists under What would reopen it; no flag or variable reopens these steps.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_DTU_MANIFEST
+
+A dtu-e2e manifest (dtu-manifest.json) or unit metadata file (unit.json) is missing, malformed, names a path outside the allowed test roots, uses an invalid provenance label, or declares an environment variable that fails the fixture environment allowlist.
+
+Fix: Repair the reported field in dtu-manifest.json or unit.json so every test_paths entry stays inside the declared test roots, e2e_cmd is an argv array of non-empty strings, provenance is recorded-sandbox-wire or official-openapi-v3, and every service variable uses DTU_&lt;SERVICE>_BASE_URL.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_DTU_ADMIT
+
+A dtu-e2e unit failed the keyless 3x/3x admission gate: starter did not fail Axes 1 and 2, starter mocks killed a planted fault, gold failed Axes 1/2/4, gold_refactored diverged from gold, the brittle-mock control failed to shatter on gold_refactored, a pure-E2E or hybrid positive control did not kill all 8 faults 2 of 2, or containment failed.
+
+Fix: Inspect the printed admission check failures for the unit, repair the starter, reference variants, faults or control suites, and rerun gstack-evals dtu admit &lt;unit> until every check passes 3/3 (and 2/2 per fault).
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_DTU_CONTAINMENT
+
+A dtu-e2e unit or trial workspace failed containment: an instruction file (CLAUDE.md, CLAUDE.local.md, AGENTS.md or .claude/) remained at any depth, a forbidden build/test cache or uninspected archive was present, git history or working tree leaked future references, or an environment variable violated the fixture allowlist.
+
+Fix: Strip all instruction files, remove build/test caches and uninspected archives, ensure git history ends at the base commit with a clean tree, and re-run the containment check.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_DTU_DEPS
+
+A required dtu-e2e runtime dependency or lane-scoped Docker image (docker/dtu-py.Dockerfile or docker/dtu-ts.Dockerfile) is missing, unbuilt, or unreachable.
+
+Fix: Start Docker and build the lane-scoped image (docker/dtu-py.Dockerfile or docker/dtu-ts.Dockerfile) or verify the required runtime binary is available, then rerun.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_DTU_COLLECT
+
+The grader-owned test runner (pytest or vitest) failed during test collection, exited with an infrastructure or usage error, or produced no valid JUnit XML report.
+
+Fix: Inspect the runner stderr and declared test_paths for collection or runner configuration errors, ensure tests run offline under pytest or Vitest 2.x, and re-run grading.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_DTU_TRANSPLANT
+
+Gold-swap transplant grading could not stage or execute an isolated single-variant container because a reference variant tree was missing, a hash-locked config file did not match, or container staging failed.
+
+Fix: Verify reference/gold, reference/gold_refactored, and reference/faults/* exist and match the unit's hash-locked config files, confirm Docker can mount the staging directory, and rerun gstack-evals dtu transplant.
 
 Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
 

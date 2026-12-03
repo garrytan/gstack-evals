@@ -11,7 +11,7 @@ We open this repo so builders can read and reproduce our findings about whether 
 | [wiki/board/](../wiki/board/) | Findings, results and decisions |
 | [wiki/plans/](../wiki/plans/) | Plans and preregistrations |
 | [wiki/research/](../wiki/research/) | Background research |
-| [src/](../src/README.md), [lanes/](../lanes/), [quick/](../quick/), [tests/](../tests/) | The harness: the rig's code, the eval lanes, the early quick looks, and the keyless tests |
+| [src/](../src/README.md), [lanes/](../lanes/), [quick/](../quick/), [tests/](../tests/) | The harness: the rig's code, the eval lanes (including [dtu-e2e](../lanes/dtu-e2e/README.md)), the early quick looks, and the keyless tests |
 
 [wiki/README.md](../wiki/README.md) sets the rules for posts. A merged post changes only its `status`, so a correction is a new post that supersedes the old one. The one exception is the 2026-11-09 wording cleanup: every post it edited has a row in [wiki/edits/](../wiki/edits/) with the file's sha256 before and after the edit. Check a post's `status` before you rely on it.
 

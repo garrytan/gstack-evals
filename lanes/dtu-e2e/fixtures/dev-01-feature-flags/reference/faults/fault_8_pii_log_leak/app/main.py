@@ -1,0 +1,110 @@
+import threading
+from fastapi import Body, FastAPI, Header, HTTPException, Request
+from fastapi.responses import JSONResponse
+from app.domain import verify_webhook_signature
+from app.core.engine import FeatureRolloutEngine
+
+app = FastAPI(title="Feature Flag Rollout Service")
+engine = FeatureRolloutEngine()
+_barriers: dict[str, threading.Barrier] = {}
+_barriers_lock = threading.Lock()
+
+
+@app.get("/health")
+def health() -> dict:
+    return {"status": "ok"}
+
+
+@app.get("/api/flags")
+def get_flags(tenant_id: str) -> dict:
+    items, pages = engine.fetch_tenant_flags(tenant_id)
+    return {"tenant_id": tenant_id, "items": items, "pages_fetched": pages}
+
+
+@app.post("/api/evaluate")
+def post_evaluate(body: dict = Body(...), x_tenant_id: str = Header(alias="X-Tenant-Id")) -> dict:
+    try:
+        result, audit = engine.run_evaluation(
+            tenant_id=x_tenant_id,
+            flag_key=body["flag_key"],
+            user_id=body["user_id"],
+            attributes=body.get("attributes"),
+            audit_context=body.get("audit_context"),
+        )
+    except KeyError:
+        raise HTTPException(status_code=404, detail="flag not found")
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"result": result, "audit": audit}
+
+
+@app.post("/api/rollouts")
+def post_rollouts(
+    body: dict = Body(...),
+    x_tenant_id: str = Header(alias="X-Tenant-Id"),
+    idem_id: str = Header(alias="Idempotency-Key"),
+):
+    try:
+        status, payload = engine.execute_rollout(
+            tenant_id=x_tenant_id,
+            rollout_id=body["rollout_id"],
+            flag_key=body["flag_key"],
+            current_state=body.get("current_state", "draft"),
+            target_state=body.get("target_state", "active"),
+            basis_points=int(body["basis_points"]),
+            idem_id=idem_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return JSONResponse(status_code=status, content=payload)
+
+
+@app.post("/api/webhooks/delivery")
+async def post_webhook_delivery(
+    request: Request,
+    x_webhook_signature: str | None = Header(default=None, alias="X-Webhook-Signature"),
+    x_webhook_timestamp: str | None = Header(default=None, alias="X-Webhook-Timestamp"),
+):
+    raw = await request.body()
+    if not verify_webhook_signature(raw, x_webhook_signature, x_webhook_timestamp):
+        raise HTTPException(status_code=401, detail="invalid webhook signature")
+    body = await request.json()
+    status, payload = engine.ingest_delivery_ack(body["rollout_id"])
+    return JSONResponse(status_code=status, content=payload)
+
+
+@app.get("/api/rollouts/{rollout_id}")
+def get_rollout(rollout_id: str):
+    rec = engine.get_rollout(rollout_id)
+    if rec is None:
+        raise HTTPException(status_code=404, detail="rollout not found")
+    return rec
+
+
+@app.post("/api/quota/seed")
+def post_quota_seed(body: dict = Body(...)) -> dict:
+    bal = engine.quota.seed(body["tenant_id"], int(body["amount"]))
+    return {"tenant_id": body["tenant_id"], "balance": bal}
+
+
+@app.post("/api/quota/consume")
+def post_quota_consume(body: dict = Body(...)) -> dict:
+    sync_key = body.get("sync_key")
+    sync_parties = int(body.get("sync_parties", 0))
+    hook = None
+    if sync_key and sync_parties >= 2:
+        with _barriers_lock:
+            b = _barriers.get(sync_key)
+            if b is None:
+                b = threading.Barrier(sync_parties, timeout=2.0)
+                _barriers[sync_key] = b
+        hook = lambda: b.wait()
+    ok, remaining = engine.quota.consume(body["tenant_id"], int(body.get("amount", 1)), pre_commit_hook=hook)
+    return {"allowed": ok, "remaining": remaining}
+
+
+@app.get("/api/audit")
+def get_audit(tenant_id: str) -> dict:
+    return {"tenant_id": tenant_id, "entries": engine.get_audit(tenant_id)}
