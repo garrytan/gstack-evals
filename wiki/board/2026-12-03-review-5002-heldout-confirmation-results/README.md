@@ -114,7 +114,7 @@ Note why complete-case `candidate - pre4994` on `recall-minp05` is `+0.00pp` (`n
 ### Descriptive contrasts and diff-size stratification
 
 - **`candidate - none-p1` (complete-case `n = 29`):** `recall-minp05` `+6.90pp` (95% CI `[-6.90, +20.69]`, `p = 0.625`); `f1` `+5.75pp` (CI `[-6.90, +18.39]`, `p = 0.625`); `precision-capped` `+5.17pp` (CI `[-6.90, +17.24]`, `p = 0.625`).
-- **`pre4994 - none-2x` (complete-case `n = 28`):** `recall-minp05` `+0.00pp` (`2/28` vs `2/28`, CI `[-10.71, +10.71]`, `p = 1.000`); `f1` `-2.38pp` (`4.76%` vs `7.14%`, CI `[-14.29, +8.33]`, `p = 0.875`).
+- **`pre4994 - none-2x` (complete-case `n = 28`, ITT `N = 30`):** complete-case `recall-minp05` `+3.57pp` (`2/28` vs `1/28`, CI `[-7.14, +14.29]`, `p = 1.000`) and `f1` `+1.19pp` (`4.76%` vs `3.57%`, CI `[-8.33, +9.52]`, `p = 1.000`); ITT `recall-minp05` `+0.00pp` (`2/30` vs `2/30`, CI `[-13.33, +13.33]`, `p = 1.000`) and `f1` `-2.22pp` (`4.44%` vs `6.67%`, CI `[-14.44, +8.89]`, `p = 0.750`).
 - **Severity-agnostic `+/-25L` location matches (exploratory diagnostic, `N = 30`, not semantically verified):** `candidate` vs `none-2x` `+30.00pp` (`19/30` across `166` findings vs `10/30` across `80` findings, CI `[+10.00, +50.00]`, exact sign-flip `p = 0.0225`, `11` wins, `2` losses, `17` ties); `candidate` vs `pre4994` `+16.67pp` (`19/30` vs `14/30`, CI `[0.00, +33.33]`, `p = 0.125`, `6` wins, `1` loss, `23` ties).
 
 | Diff-size stratum | Arm | PRs (`n` scored) | `Recall@minP>=0.5` (complete) | `F1` (complete) | Blocking GT hits / emitted | Sev-agnostic +/-25L matches | Mean specialists/PR | Mean API cost/PR |
