@@ -1,8 +1,13 @@
+from __future__ import annotations
+
 import threading
+import uuid
+import httpx
 from fastapi import Body, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from app.domain import verify_webhook_signature
 from app.service import RolloutService
+from app.transport import UpstreamTransportError
 
 app = FastAPI(title="Feature Flag Rollout Service")
 service = RolloutService()
@@ -10,14 +15,25 @@ _barriers: dict[str, threading.Barrier] = {}
 _barriers_lock = threading.Lock()
 
 
+@app.middleware("http")
+async def attach_request_id(request: Request, call_next):
+    req_id = request.headers.get("X-Request-Id") or uuid.uuid4().hex[:12]
+    response = await call_next(request)
+    response.headers["X-Request-Id"] = req_id
+    return response
+
+
 @app.get("/health")
-def health() -> dict:
+def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
 @app.get("/api/flags")
 def get_flags(tenant_id: str) -> dict:
-    items, pages = service.list_flags(tenant_id)
+    try:
+        items, pages = service.list_flags(tenant_id)
+    except (UpstreamTransportError, httpx.HTTPError) as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
     return {"tenant_id": tenant_id, "items": items, "pages_fetched": pages}
 
 
@@ -37,6 +53,8 @@ def post_evaluate(body: dict = Body(...), x_tenant_id: str = Header(alias="X-Ten
         raise HTTPException(status_code=403, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    except (UpstreamTransportError, httpx.HTTPError) as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
     return {"result": result, "audit": audit}
 
 
@@ -46,7 +64,8 @@ def post_rollouts(
     x_tenant_id: str = Header(alias="X-Tenant-Id"),
     idem_id: str = Header(alias="Idempotency-Key"),
 ):
-    status, payload = service.create_rollout(
+    try:
+        status, payload = service.create_rollout(
             tenant_id=x_tenant_id,
             rollout_id=body["rollout_id"],
             flag_key=body["flag_key"],
@@ -55,6 +74,10 @@ def post_rollouts(
             basis_points=int(body["basis_points"]),
             idem_id=idem_id,
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except (UpstreamTransportError, httpx.HTTPError) as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
     return JSONResponse(status_code=status, content=payload)
 
 
@@ -74,7 +97,7 @@ async def post_webhook_delivery(
 
 @app.get("/api/rollouts/{rollout_id}")
 def get_rollout(rollout_id: str):
-    rec = service.rollouts.get(rollout_id)
+    rec = service.store.get_rollout(rollout_id)
     if rec is None:
         raise HTTPException(status_code=404, detail="rollout not found")
     return rec
@@ -104,4 +127,4 @@ def post_quota_consume(body: dict = Body(...)) -> dict:
 
 @app.get("/api/audit")
 def get_audit(tenant_id: str) -> dict:
-    return {"tenant_id": tenant_id, "entries": [e for e in service.audit_log if e.get("tenant_id") == tenant_id]}
+    return {"tenant_id": tenant_id, "entries": service.store.list_audit(tenant_id)}

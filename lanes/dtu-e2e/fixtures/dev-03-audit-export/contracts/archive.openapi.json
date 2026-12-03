@@ -3,7 +3,7 @@
   "x-provenance": "official-openapi-v3",
   "info": {
     "title": "Compliance Archive Upstream API",
-    "version": "1.0.0"
+    "version": "1.1.0"
   },
   "paths": {
     "/v1/reservations": {
@@ -17,8 +17,28 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "X-Tenant-Id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "example": {
+                "export_id": "ex-1",
+                "tenant_id": "t-1",
+                "destination_path": "reports/q1.json"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Idempotent replay; do not dispatch a duplicate /v1/notify call"
@@ -50,7 +70,14 @@
             "description": "Cancelled"
           },
           "429": {
-            "description": "Rate limited; retry after Retry-After seconds"
+            "description": "Rate limited; retry after Retry-After seconds",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         }
       }
@@ -58,6 +85,28 @@
     "/v1/notify": {
       "post": {
         "summary": "Dispatch archive finalization notification (200 JSON, 202 async ack with empty or JSON body, or out-of-order signed webhook callback before 202 returns)",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "example": {
+                "export_id": "ex-1",
+                "tenant_id": "t-1",
+                "destination_path": "reports/q1.json"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Accepted synchronously"
@@ -67,6 +116,53 @@
           },
           "500": {
             "description": "Delivery error; caller must cancel reservation and return 502 rolled_back"
+          }
+        }
+      }
+    }
+  },
+  "webhooks": {
+    "archiveCompleted": {
+      "post": {
+        "summary": "Signed archive completion callback posted to /api/webhooks/archive",
+        "description": "X-Archive-Signature is sha256=<64-hex> HMAC-SHA256 over the exact UTF-8 bytes '<timestamp>.<raw_body>' using ARCHIVE_SIGNING_MATERIAL from src/domain.mts (raw request bytes, not re-serialized JSON). X-Archive-Timestamp is Unix epoch seconds within +-300 seconds of current time. Early callbacks arriving before local registration must be buffered (202) and reconciled; duplicate signed callbacks return 200 idempotently.",
+        "parameters": [
+          {
+            "name": "X-Archive-Signature",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Archive-Timestamp",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "example": {
+                "export_id": "ex-1"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Export marked completed (idempotent on duplicate callbacks)"
+          },
+          "202": {
+            "description": "Buffered out-of-order completion callback"
+          },
+          "401": {
+            "description": "Invalid, malformed, or out-of-window signature"
           }
         }
       }

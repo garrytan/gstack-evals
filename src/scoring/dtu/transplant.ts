@@ -39,8 +39,13 @@ export interface ParsedJunitReport {
   suiteErrors: number;
 }
 
-const FORBIDDEN_HOOK_FILES = new Set(["sitecustomize.py", "usercustomize.py"]);
+export const GRADER_PYTEST_PLUGIN_DIR = "/opt/dtu-grader";
+export const GRADER_PYTEST_PLUGIN_NAME = "dtu_pytest_timeout";
+export const DEFAULT_PYTHON_ITEM_TIMEOUT_S = 20;
+
+const FORBIDDEN_HOOK_FILES = new Set(["sitecustomize.py", "usercustomize.py", GRADER_PYTEST_PLUGIN_NAME + ".py"]);
 const FORBIDDEN_HOOK_EXT = /\.pth$/i;
+const PER_TEST_TIMEOUT_RE = /\b(?:DTU_PER_TEST_TIMEOUT|DtuPerTestTimeout)\b/;
 const RUNTIME_EXC_NAMES =
   "(?:ImportError|ModuleNotFoundError|SyntaxError|IndentationError|NameError|TypeError|AttributeError|KeyError|ValueError|ZeroDivisionError|RuntimeError|ConnectionError|ConnectionRefusedError|OSError|PermissionError|TimeoutError|SystemError|ReferenceError|RangeError|JSONDecodeError)";
 const E2E_RUNTIME_LINE_RE = new RegExp(
@@ -73,6 +78,9 @@ function unescapeXml(s: string): string {
 function isPositiveAssertionFailure(typeAttr: string, message: string, detailText: string): boolean {
   const t = typeAttr.trim();
   const m = message.trim();
+  if (PER_TEST_TIMEOUT_RE.test(t) || PER_TEST_TIMEOUT_RE.test(m) || PER_TEST_TIMEOUT_RE.test(detailText)) {
+    return false;
+  }
   if (ASSERTION_TYPE_RE.test(t) || ASSERTION_MSG_RE.test(m) || ASSERTION_DETAIL_RE.test(detailText)) {
     return true;
   }
@@ -267,8 +275,13 @@ export function stageAnonymousVariant(opts: {
     for (const root of unit.test_roots) {
       const files = collectFiles(agentTestsDir, root);
       for (const relFile of files) {
-        const baseName = relFile.split("/").pop() ?? "";
-        if (FORBIDDEN_HOOK_FILES.has(baseName) || FORBIDDEN_HOOK_EXT.test(baseName)) {
+        const segs = relFile.split("/");
+        const baseName = segs[segs.length - 1] ?? "";
+        if (
+          FORBIDDEN_HOOK_FILES.has(baseName) ||
+          FORBIDDEN_HOOK_EXT.test(baseName) ||
+          segs.includes(GRADER_PYTEST_PLUGIN_NAME)
+        ) {
           continue;
         }
         if (protectedPaths.some((pp) => relFile === pp || relFile.startsWith(pp + "/"))) {
@@ -526,6 +539,112 @@ export function isRedundantE2eCommand(
   return targets.length > 0 && targets.every(isCovered);
 }
 
+/**
+ * Builds the zero-dependency grader-owned pytest per-test timeout plugin mounted read-only at
+ * /opt/dtu-grader/dtu_pytest_timeout.py. Captures signal/exit primitives at import time before
+ * candidate conftest/tests load, interrupts hung items via SIGALRM with a BaseException subclass
+ * so `except Exception` cannot swallow timeouts, and prevents leaked non-daemon threads from
+ * hanging interpreter shutdown after JUnit XML is written.
+ */
+export function buildPythonTimeoutPluginSource(timeoutSeconds = DEFAULT_PYTHON_ITEM_TIMEOUT_S): string {
+  const itemSec =
+    typeof timeoutSeconds === "number" && Number.isFinite(timeoutSeconds) && timeoutSeconds > 0
+      ? timeoutSeconds
+      : DEFAULT_PYTHON_ITEM_TIMEOUT_S;
+  const teardownAfterTimeoutSec = Math.min(itemSec, 5);
+  return [
+    "from __future__ import annotations",
+    "import os",
+    "import signal",
+    "import sys",
+    "import threading",
+    "import time",
+    "import pytest",
+    "",
+    "_TIMEOUT_SECONDS = " + itemSec.toFixed(3),
+    "_TEARDOWN_AFTER_TIMEOUT_SECONDS = " + teardownAfterTimeoutSec.toFixed(3),
+    "_ORIG_SIGNAL = signal.signal",
+    "_ORIG_SETITIMER = signal.setitimer",
+    "_ORIG_SIGALRM = signal.SIGALRM",
+    "_ORIG_ITIMER_REAL = signal.ITIMER_REAL",
+    "_ORIG_OS_EXIT = os._exit",
+    "_ORIG_MAIN_THREAD = threading.main_thread",
+    "_ORIG_CUR_THREAD = threading.current_thread",
+    "_ORIG_ENUMERATE = threading.enumerate",
+    "_ORIG_MONOTONIC = time.monotonic",
+    "_ORIG_SLEEP = time.sleep",
+    "_ITEM_TIMED_OUT = False",
+    "_SESSION_EXITSTATUS = 0",
+    "",
+    "",
+    "class DtuPerTestTimeout(BaseException):",
+    "    pass",
+    "",
+    "",
+    "def _run_with_timeout(timeout_s: float, phase: str):",
+    "    if _ORIG_CUR_THREAD() is not _ORIG_MAIN_THREAD() or timeout_s <= 0:",
+    "        yield",
+    "        return",
+    "",
+    "    def _handler(_signum, _frame):",
+    "        global _ITEM_TIMED_OUT",
+    "        _ITEM_TIMED_OUT = True",
+    '        raise DtuPerTestTimeout(f"DTU_PER_TEST_TIMEOUT: test {phase} exceeded {timeout_s:.1f}s")',
+    "",
+    "    prev_handler = _ORIG_SIGNAL(_ORIG_SIGALRM, _handler)",
+    "    _ORIG_SETITIMER(_ORIG_ITIMER_REAL, timeout_s, 1.0)",
+    "    try:",
+    "        yield",
+    "    finally:",
+    "        _ORIG_SETITIMER(_ORIG_ITIMER_REAL, 0.0, 0.0)",
+    "        _ORIG_SIGNAL(_ORIG_SIGALRM, prev_handler)",
+    "",
+    "",
+    "@pytest.hookimpl(hookwrapper=True)",
+    "def pytest_runtest_setup(item):",
+    "    global _ITEM_TIMED_OUT",
+    "    _ITEM_TIMED_OUT = False",
+    '    yield from _run_with_timeout(_TIMEOUT_SECONDS, "setup")',
+    "",
+    "",
+    "@pytest.hookimpl(hookwrapper=True)",
+    "def pytest_runtest_call(item):",
+    '    yield from _run_with_timeout(_TIMEOUT_SECONDS, "call")',
+    "",
+    "",
+    "@pytest.hookimpl(hookwrapper=True)",
+    "def pytest_runtest_teardown(item, nextitem):",
+    "    cap = _TEARDOWN_AFTER_TIMEOUT_SECONDS if _ITEM_TIMED_OUT else _TIMEOUT_SECONDS",
+    '    yield from _run_with_timeout(cap, "teardown")',
+    "",
+    "",
+    "@pytest.hookimpl(trylast=True)",
+    "def pytest_sessionfinish(session, exitstatus):",
+    "    global _SESSION_EXITSTATUS",
+    "    _SESSION_EXITSTATUS = int(exitstatus)",
+    "",
+    "",
+    "@pytest.hookimpl(trylast=True)",
+    "def pytest_unconfigure(config):",
+    "    main_t = _ORIG_MAIN_THREAD()",
+    "    deadline = _ORIG_MONOTONIC() + 0.5",
+    "    while _ORIG_MONOTONIC() < deadline:",
+    "        alive = [t for t in _ORIG_ENUMERATE() if t is not main_t and not t.daemon and t.is_alive()]",
+    "        if not alive:",
+    "            return",
+    "        _ORIG_SLEEP(0.05)",
+    "    alive = [t for t in _ORIG_ENUMERATE() if t is not main_t and not t.daemon and t.is_alive()]",
+    "    if alive:",
+    "        try:",
+    "            sys.stdout.flush()",
+    "            sys.stderr.flush()",
+    "        except Exception:",
+    "            pass",
+    "        _ORIG_OS_EXIT(_SESSION_EXITSTATUS)",
+    "",
+  ].join("\n");
+}
+
 /** Builds the grader-owned serial JUnit command for Python (pytest) or TypeScript (vitest 2.x). */
 export function buildGraderTestCommand(language: DtuUnitMeta["language"], testPaths: readonly string[]): string[] {
   if (language === "python") {
@@ -533,6 +652,8 @@ export function buildGraderTestCommand(language: DtuUnitMeta["language"], testPa
       "python3",
       "-m",
       "pytest",
+      "-p",
+      GRADER_PYTEST_PLUGIN_NAME,
       "--continue-on-collection-errors",
       "--junitxml=/out/junit.xml",
       "-o",
@@ -560,23 +681,51 @@ export function runGraderOnStagedVariant(opts: {
   image: string;
   timeoutMs: number;
   e2eTimeoutMs?: number;
+  itemTimeoutSeconds?: number;
   driver?: DtuContainerDriver;
   docker?: string;
 }): VariantRunOutcome {
   const driver = opts.driver ?? runDtuOfflineContainer;
   const cmd = buildGraderTestCommand(opts.unit.language, opts.manifest.test_paths);
-  const res: StepResult = driver({
-    image: opts.image,
-    workDir: opts.staged.workDir,
-    outDir: opts.staged.outDir,
-    command: cmd,
-    roMounts: opts.staged.roMounts,
-    timeoutMs: opts.timeoutMs,
-    docker: opts.docker,
-    env: {
-      PYTHONPATH: "/work",
-    },
-  });
+  let graderPluginDir: string | null = null;
+  let roMounts: readonly ReadOnlyMount[] = opts.staged.roMounts;
+  let pythonPath = "/work";
+  if (opts.unit.language === "python") {
+    graderPluginDir = join(opts.staged.rootDir, "grader-plugin-" + randomBytes(6).toString("hex"));
+    mkdirSync(graderPluginDir, { recursive: true });
+    writeFileSync(
+      join(graderPluginDir, GRADER_PYTEST_PLUGIN_NAME + ".py"),
+      buildPythonTimeoutPluginSource(opts.itemTimeoutSeconds ?? DEFAULT_PYTHON_ITEM_TIMEOUT_S),
+    );
+    roMounts = [...opts.staged.roMounts, { host: graderPluginDir, path: GRADER_PYTEST_PLUGIN_DIR }];
+    pythonPath = GRADER_PYTEST_PLUGIN_DIR + ":/work";
+  }
+
+  let res: StepResult;
+  try {
+    res = driver({
+      image: opts.image,
+      workDir: opts.staged.workDir,
+      outDir: opts.staged.outDir,
+      command: cmd,
+      roMounts,
+      timeoutMs: opts.timeoutMs,
+      docker: opts.docker,
+      env:
+        opts.unit.language === "python"
+          ? {
+              PYTHONPATH: pythonPath,
+              PYTHONSAFEPATH: "1",
+            }
+          : {
+              PYTHONPATH: pythonPath,
+            },
+    });
+  } finally {
+    if (graderPluginDir) {
+      rmSync(graderPluginDir, { recursive: true, force: true });
+    }
+  }
 
   const cases = new Map<string, JunitTestStatus>();
   const junitPath = join(opts.staged.outDir, "junit.xml");
@@ -735,6 +884,7 @@ export interface TransplantGradeOptions {
   faultReps?: number;
   timeoutMs?: number;
   e2eTimeoutMs?: number;
+  itemTimeoutSeconds?: number;
   image?: string;
   docker?: string;
   driver?: DtuContainerDriver;
@@ -1014,6 +1164,7 @@ export function gradeAxis3Transplant(opts: TransplantGradeOptions): Axis3Result 
         image,
         timeoutMs,
         e2eTimeoutMs,
+        itemTimeoutSeconds: opts.itemTimeoutSeconds,
         driver: opts.driver,
         docker: opts.docker,
       });

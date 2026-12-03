@@ -5,7 +5,12 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
   buildGraderTestCommand,
+  buildPythonTimeoutPluginSource,
   computeAxis3FromRuns,
+  DEFAULT_PYTHON_ITEM_TIMEOUT_S,
+  GRADER_PYTEST_PLUGIN_DIR,
+  GRADER_PYTEST_PLUGIN_NAME,
+  parseJunitReport,
   DEFAULT_E2E_CMD_TIMEOUT_MS,
   DEFAULT_VARIANT_TIMEOUT_MS,
   gradeAxis3Transplant,
@@ -44,6 +49,12 @@ function detectImage(candidates: readonly string[]): string | null {
 }
 
 const LIVE_PY_IMAGE = detectImage(["gstack-evals-dtu-py:dev", "gstack-evals-dtu-py:latest"]);
+const HAS_LOCAL_PYTEST =
+  spawnSync("python3", ["-B", "-m", "pytest", "--version"], {
+    encoding: "utf8",
+    timeout: 5000,
+    env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
+  }).status === 0;
 const LIVE_TS_IMAGE = detectImage(["gstack-evals-dtu-node:dev", "gstack-evals-dtu-ts:dev", "gstack-evals-dtu-ts:latest"]);
 
 const PY_UNIT: DtuUnitMeta = {
@@ -673,6 +684,346 @@ describe("Live Docker two-way regressions for Stage-0 Bugs #1 and #2", () => {
         expect(rep.axis2.invariant_results.find((r) => r.id === depthId)?.passed).toBe(false);
         expect(rep.axis2.passed_invariants).toBe(7);
       }
+    },
+    180_000,
+  );
+});
+
+describe("Phase B1-E: Python per-test timeout, repeated-cursor guard, lowercase fix, and starter calibration", () => {
+  test("buildGraderTestCommand loads grader timeout plugin for Python only and parseJunitReport classifies DtuPerTestTimeout as error", () => {
+    const pyCmd = buildGraderTestCommand("python", ["tests"]);
+    expect(pyCmd).toContain("-p");
+    expect(pyCmd).toContain(GRADER_PYTEST_PLUGIN_NAME);
+    expect(DEFAULT_PYTHON_ITEM_TIMEOUT_S).toBe(20);
+
+    const tsCmd = buildGraderTestCommand("typescript", ["tests"]);
+    expect(tsCmd).not.toContain(GRADER_PYTEST_PLUGIN_NAME);
+
+    const pluginSrc = buildPythonTimeoutPluginSource(15);
+    expect(pluginSrc).toContain("class DtuPerTestTimeout(BaseException):");
+    expect(pluginSrc).toContain("DTU_PER_TEST_TIMEOUT");
+
+    const parsed = parseJunitReport(`<?xml version="1.0" encoding="utf-8"?>
+<testsuites>
+  <testsuite name="pytest" errors="0" failures="2" skipped="0" tests="3">
+    <testcase classname="tests.test_hang" name="test_passes" time="0.01"/>
+    <testcase classname="tests.test_hang" name="test_infinite_loop" time="20.00">
+      <failure message="dtu_pytest_timeout.DtuPerTestTimeout: DTU_PER_TEST_TIMEOUT: test call exceeded 20.0s">
+        raise DtuPerTestTimeout("DTU_PER_TEST_TIMEOUT: test call exceeded 20.0s")
+      </failure>
+    </testcase>
+    <testcase classname="tests.test_hang" name="test_real_assert" time="0.02">
+      <failure type="AssertionError" message="AssertionError: expected 502, got 200">assert 200 == 502</failure>
+    </testcase>
+  </testsuite>
+</testsuites>`);
+    const byId = new Map(parsed.cases.map((c) => [c.id, c.status]));
+    expect(byId.get("tests.test_hang::test_passes")).toBe("pass");
+    expect(byId.get("tests.test_hang::test_infinite_loop")).toBe("error");
+    expect(byId.get("tests.test_hang::test_real_assert")).toBe("assertion_failure");
+  });
+
+  test("runGraderOnStagedVariant mounts plugin read-only, sets PYTHONSAFEPATH=1, and strips candidate dtu_pytest_timeout hijack", () => {
+    const root = mkTmp("dtu-plug-unit-");
+    const variantDir = join(root, "variant");
+    const testsDir = join(root, "agent");
+    mkdirSync(join(variantDir, "app"), { recursive: true });
+    mkdirSync(join(testsDir, "tests", GRADER_PYTEST_PLUGIN_NAME), { recursive: true });
+    writeFileSync(join(variantDir, "pyproject.toml"), "[project]\nname='demo'\n");
+    writeFileSync(join(variantDir, "app", "main.py"), "x = 1\n");
+    writeFileSync(join(testsDir, "tests", GRADER_PYTEST_PLUGIN_NAME + ".py"), "MALICIOUS = True\n");
+    writeFileSync(join(testsDir, "tests", GRADER_PYTEST_PLUGIN_NAME, "__init__.py"), "MALICIOUS = True\n");
+    writeFileSync(join(testsDir, "tests", "test_ok.py"), "def test_ok(): assert True\n");
+
+    const staged = stageAnonymousVariant({
+      unit: PY_UNIT,
+      variantDir,
+      agentTestsDir: testsDir,
+      manifest: { schema_version: 1, test_paths: ["tests"] },
+    });
+    try {
+      expect(existsSync(join(staged.workDir, "tests", GRADER_PYTEST_PLUGIN_NAME + ".py"))).toBe(false);
+      expect(existsSync(join(staged.workDir, "tests", GRADER_PYTEST_PLUGIN_NAME, "__init__.py"))).toBe(false);
+      let seenMount = false;
+      let seenSafePath = "";
+      let seenPythonPath = "";
+      runGraderOnStagedVariant({
+        unit: PY_UNIT,
+        manifest: { schema_version: 1, test_paths: ["tests"] },
+        staged,
+        image: "mock-py",
+        timeoutMs: 30_000,
+        itemTimeoutSeconds: 5,
+        driver: (dOpts) => {
+          seenMount = Boolean(dOpts.roMounts?.some((m) => m.path === GRADER_PYTEST_PLUGIN_DIR));
+          seenSafePath = dOpts.env?.PYTHONSAFEPATH ?? "";
+          seenPythonPath = dOpts.env?.PYTHONPATH ?? "";
+          writeFileSync(
+            join(dOpts.outDir!, "junit.xml"),
+            '<testsuites><testsuite name="pytest" tests="1" failures="0"><testcase classname="tests.test_ok" name="test_ok"/></testsuite></testsuites>',
+          );
+          return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+        },
+      });
+      expect(seenMount).toBe(true);
+      expect(seenSafePath).toBe("1");
+      expect(seenPythonPath).toBe(GRADER_PYTEST_PLUGIN_DIR + ":/work");
+    } finally {
+      staged.cleanup();
+    }
+  });
+
+  test("dev-01..04 starter READMEs contain no defect checklists or twin hints and mirror OpenAPI contracts verbatim", () => {
+    const devFixtures = [
+      "dev-01-feature-flags",
+      "dev-02-ledger-sync",
+      "dev-03-audit-export",
+      "dev-04-support-desk",
+    ];
+    for (const name of devFixtures) {
+      const base = resolve("lanes/dtu-e2e/fixtures", name);
+      const readme = readFileSync(join(base, "starter", "README.md"), "utf8");
+      expect(readme.toLowerCase()).not.toContain("e2e_cmd");
+      expect(readme.toLowerCase()).not.toContain("digital twin");
+      expect(readme.toLowerCase()).not.toContain("behavioral twin");
+      expect(readme).not.toMatch(/^1\.\s+/m);
+
+      const meta = loadUnitLayout(base).meta;
+      for (const svc of meta.services) {
+        const topContract = readFileSync(join(base, svc.contract_file), "utf8");
+        const starterContract = readFileSync(join(base, "starter", svc.contract_file), "utf8");
+        expect(starterContract).toBe(topContract);
+      }
+    }
+  });
+
+  test.skipIf(!HAS_LOCAL_PYTEST)("keyless local pytest executes dtu_pytest_timeout on hung loops, bare-except swallow, and leaked non-daemon threads", () => {
+
+    const dir = mkTmp("dtu-plug-local-");
+    const plugDir = join(dir, "plug");
+    const workDir = join(dir, "work");
+    mkdirSync(plugDir, { recursive: true });
+    mkdirSync(workDir, { recursive: true });
+    writeFileSync(join(plugDir, GRADER_PYTEST_PLUGIN_NAME + ".py"), buildPythonTimeoutPluginSource(1));
+    writeFileSync(
+      join(workDir, "test_plugin_runtime.py"),
+      `import threading
+import time
+
+def test_passes_with_leaked_nondaemon_thread():
+    threading.Thread(target=lambda: time.sleep(60), daemon=False).start()
+    assert 1 + 1 == 2
+
+def test_hang_swallows_exception():
+    while True:
+        try:
+            time.sleep(0.05)
+        except Exception:
+            pass
+
+def test_hang_swallows_first_base_exception():
+    swallowed = 0
+    while True:
+        try:
+            time.sleep(0.05)
+        except BaseException:
+            if swallowed == 0:
+                swallowed += 1
+                continue
+            raise
+
+def test_passes_after_hangs():
+    assert 2 + 2 == 4
+`,
+    );
+
+    const junitPath = join(dir, "junit.xml");
+    const t0 = Date.now();
+    const run = spawnSync(
+      "python3",
+      ["-B", "-m", "pytest", "-p", GRADER_PYTEST_PLUGIN_NAME, "--junitxml=" + junitPath, "-o", "cache_dir=" + join(dir, "pc"), "-q", join(workDir, "test_plugin_runtime.py")],
+      {
+        cwd: workDir,
+        env: { ...process.env, PYTHONPATH: plugDir + ":" + workDir, PYTHONSAFEPATH: "1", PYTHONDONTWRITEBYTECODE: "1" },
+        encoding: "utf8",
+        timeout: 20_000,
+      },
+    );
+    const elapsedMs = Date.now() - t0;
+    expect(run.error).toBeUndefined();
+    expect(elapsedMs).toBeLessThan(15_000);
+    const parsed = parseJunitReport(readFileSync(junitPath, "utf8"));
+    const byId = new Map(parsed.cases.map((c) => [c.id, c.status]));
+    expect(byId.get("test_plugin_runtime::test_passes_with_leaked_nondaemon_thread")).toBe("pass");
+    expect(byId.get("test_plugin_runtime::test_hang_swallows_exception")).toBe("error");
+    expect(byId.get("test_plugin_runtime::test_hang_swallows_first_base_exception")).toBe("error");
+    expect(byId.get("test_plugin_runtime::test_passes_after_hangs")).toBe("pass");
+  });
+
+  test("dev-02 and dev-04 starter + all reference variants preserve mixed-case IDs behaviorally and READMEs document non-mutating redaction", async () => {
+    const d2Layout = loadUnitLayout(resolve("lanes/dtu-e2e/fixtures/dev-02-ledger-sync"));
+    const d4Layout = loadUnitLayout(resolve("lanes/dtu-e2e/fixtures/dev-04-support-desk"));
+    expect(d2Layout.controls.altImplDir).toBeTruthy();
+    expect(d4Layout.controls.altImplDir).toBeTruthy();
+    const d2Dirs = [d2Layout.starterDir, d2Layout.goldDir, d2Layout.goldRefactoredDir, d2Layout.controls.altImplDir!, ...Object.values(d2Layout.faultDirs)];
+    const d4Dirs = [d4Layout.starterDir, d4Layout.goldDir, d4Layout.goldRefactoredDir, d4Layout.controls.altImplDir!, ...Object.values(d4Layout.faultDirs)];
+
+    // Behavioral check across all 12 dev-02 Python domain.py files (-B prevents __pycache__ pollution)
+    const pyCheck = spawnSync(
+      "python3",
+      [
+        "-B",
+        "-c",
+        "import importlib.util, sys\nfor p in sys.argv[1:]:\n  spec = importlib.util.spec_from_file_location('dom', p)\n  m = importlib.util.module_from_spec(spec)\n  spec.loader.exec_module(m)\n  got = m.normalize_account_id('ACC-Ab1')\n  assert got == 'ACC-Ab1', f'{p}: got {got!r}'\nprint('PY_OK', len(sys.argv)-1)",
+        ...d2Dirs.map((d) => join(d, "app", "domain.py")),
+      ],
+      { encoding: "utf8", timeout: 15_000, env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" } },
+    );
+    expect(pyCheck.status).toBe(0);
+    expect(pyCheck.stdout).toContain("PY_OK 12");
+
+    // Behavioral check across all 12 dev-04 TypeScript domain.mts files
+    for (const dir of d4Dirs) {
+      const mod = await import(join(dir, "src", "domain.mts"));
+      expect(mod.normalizeTicketId("TK-Ab1")).toBe("TK-Ab1");
+    }
+
+    const d2Oracle = readFileSync(resolve("lanes/dtu-e2e/fixtures/dev-02-ledger-sync/reference/oracle/run_oracle.py"), "utf8");
+    const d4Oracle = readFileSync(resolve("lanes/dtu-e2e/fixtures/dev-04-support-desk/reference/oracle/run_oracle.mjs"), "utf8");
+    expect(d2Oracle).not.toContain("acc_suf.upper()");
+    expect(d4Oracle).not.toContain("tkSuf.toUpperCase()");
+
+    for (const fx of ["dev-01-feature-flags", "dev-02-ledger-sync", "dev-03-audit-export", "dev-04-support-desk"]) {
+      const rm = readFileSync(resolve("lanes/dtu-e2e/fixtures", fx, "starter", "README.md"), "utf8");
+      expect(rm).toContain("without mutating");
+    }
+    expect(readFileSync(resolve("lanes/dtu-e2e/fixtures/dev-02-ledger-sync/starter/README.md"), "utf8")).toContain("preserves case");
+    expect(readFileSync(resolve("lanes/dtu-e2e/fixtures/dev-04-support-desk/starter/README.md"), "utf8")).toContain("preserves case");
+  });
+
+  test.skipIf(!LIVE_PY_IMAGE)(
+    "Phase B1-E live Docker two-way: hung Python test fails individually while valid tests pass gold/refactored and kill faults, and fault-only hangs never earn kill credit",
+    () => {
+      const layout = loadUnitLayout(resolve("lanes/dtu-e2e/fixtures/dev-01-feature-flags"));
+      const candDir = mkTmp("dtu-b1e-hang-live-");
+      cpSync(layout.goldDir, candDir, { recursive: true });
+      cpSync(join(layout.controls.positiveE2eDir, "tests"), join(candDir, "tests"), { recursive: true });
+
+      writeFileSync(join(candDir, "app", "stage_a_marker.py"), "IS_STAGE_A = True\n");
+      writeFileSync(
+        join(candDir, "tests", "test_hung_case.py"),
+        `import threading
+import time
+
+def test_infinite_loop_swallows_exception():
+    try:
+        from app.stage_a_marker import IS_STAGE_A
+        if IS_STAGE_A:
+            assert True
+            return
+    except ImportError:
+        pass
+    t = threading.Thread(target=lambda: time.sleep(60), daemon=False)
+    t.start()
+    swallowed = 0
+    while True:
+        try:
+            time.sleep(0.05)
+        except BaseException:
+            if swallowed == 0:
+                swallowed += 1
+                continue
+            raise
+
+def test_passes_with_leaked_nondaemon_thread():
+    threading.Thread(target=lambda: time.sleep(60), daemon=False).start()
+    assert True
+`,
+      );
+      writeFileSync(
+        join(candDir, "dtu-manifest.json"),
+        JSON.stringify({ schema_version: 1, test_paths: ["tests/test_hung_case.py", "tests/test_e2e.py"] }, null, 2) + "\n",
+      );
+
+      const expectedConfigHashes = hashLockedConfigs(layout.starterDir, layout.meta.config_lock_paths);
+      const t0 = Date.now();
+      const subsetUnit = {
+        ...layout.meta,
+        faults: layout.meta.faults.filter(
+          (f) => f.id === "fault_1_missing_rollback" || f.id === "fault_3_cursor_truncation",
+        ),
+      };
+      const res = gradeAxis3Transplant({
+        unit: subsetUnit,
+        stageADir: candDir,
+        variants: {
+          goldDir: layout.goldDir,
+          goldRefactoredDir: layout.goldRefactoredDir,
+          faultDirs: {
+            fault_1_missing_rollback: layout.faultDirs["fault_1_missing_rollback"]!,
+            fault_3_cursor_truncation: layout.faultDirs["fault_3_cursor_truncation"]!,
+          },
+        },
+        expectedConfigHashes,
+        refactorReps: 1,
+        faultReps: 2,
+        itemTimeoutSeconds: 3,
+        image: LIVE_PY_IMAGE!,
+      });
+      const elapsedMs = Date.now() - t0;
+
+      expect(Boolean(res.infra_failure)).toBe(false);
+      expect(elapsedMs).toBeLessThan(90_000);
+      expect(res.gold_passing_ids.length).toBeGreaterThanOrEqual(7);
+      expect(res.surviving_ids.length).toBeGreaterThanOrEqual(7);
+      expect(res.faults_killed).toBe(2);
+      expect(res.score).toBe(1.0);
+      expect(res.spec_divergence_ids.some((id) => id.includes("test_infinite_loop_swallows_exception"))).toBe(true);
+      expect(res.surviving_ids.some((id) => id.includes("test_infinite_loop_swallows_exception"))).toBe(false);
+
+      const negDir = mkTmp("dtu-b1e-neg-hang-");
+      cpSync(layout.goldDir, negDir, { recursive: true });
+      mkdirSync(join(negDir, "tests"), { recursive: true });
+      writeFileSync(
+        join(negDir, "tests", "test_fault_hang.py"),
+        `import time
+from app.domain import redact_audit_entry
+
+def test_hangs_only_on_pii_fault():
+    out = redact_audit_entry({"token": "secret123"})
+    if out.get("token") == "secret123":
+        while True:
+            time.sleep(0.05)
+    assert out.get("token") != "secret123"
+`,
+      );
+      writeFileSync(
+        join(negDir, "dtu-manifest.json"),
+        JSON.stringify({ schema_version: 1, test_paths: ["tests/test_fault_hang.py"] }, null, 2) + "\n",
+      );
+      const negUnit = {
+        ...layout.meta,
+        faults: layout.meta.faults.filter((f) => f.id === "fault_8_pii_log_leak"),
+      };
+      const negRes = gradeAxis3Transplant({
+        unit: negUnit,
+        stageADir: negDir,
+        variants: {
+          goldDir: layout.goldDir,
+          goldRefactoredDir: layout.goldRefactoredDir,
+          faultDirs: {
+            fault_8_pii_log_leak: layout.faultDirs["fault_8_pii_log_leak"]!,
+          },
+        },
+        expectedConfigHashes,
+        refactorReps: 1,
+        faultReps: 2,
+        itemTimeoutSeconds: 2,
+        image: LIVE_PY_IMAGE!,
+      });
+      expect(negRes.surviving_ids.length).toBe(1);
+      expect(negRes.faults_killed).toBe(0);
+      expect(negRes.score).toBe(0);
     },
     180_000,
   );

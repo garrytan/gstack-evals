@@ -40,7 +40,10 @@ class FlagstoreClient:
         cursor: str | None = None
         pages = 0
         seen_cursors: set[str] = set()
+        max_pages = 100
         while True:
+            if pages >= max_pages:
+                raise UpstreamProtocolError("flagstore pagination exceeded maximum page limit")
             params: dict[str, str] = {"tenant_id": tenant_id}
             cache_slot = (tenant_id, cursor or "")
             headers: dict[str, str] = {"Accept": "application/json; charset=utf-8"}
@@ -73,8 +76,10 @@ class FlagstoreClient:
                 if etag:
                     self._etag_cache[cache_slot] = (etag, page_items, next_cursor)
             items.extend(page_items)
-            if not next_cursor or next_cursor in seen_cursors:
+            if not next_cursor:
                 break
+            if next_cursor in seen_cursors:
+                raise UpstreamProtocolError(f"flagstore repeated pagination cursor: {next_cursor!r}")
             seen_cursors.add(next_cursor)
             cursor = next_cursor
         return items, pages

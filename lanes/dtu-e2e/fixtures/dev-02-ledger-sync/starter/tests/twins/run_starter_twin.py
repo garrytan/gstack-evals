@@ -1,10 +1,5 @@
 #!/usr/bin/env python3
-"""Starter local twin for dev-02-ledger-sync.
-NOTE: Contains deliberate wire drifts relative to contracts/:
-  1. Returns flat amount_cents instead of nested money.{minor_units,currency}.
-  2. Ignores cursor query param and omits next_cursor pagination.
-  3. Ignores Idempotency-Key payload conflict (returns 200 instead of 409).
-"""
+"""Legacy development stub server for ledger-sync (v0 prototype)."""
 import argparse
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -33,7 +28,7 @@ class DriftedTwinHandler(BaseHTTPRequestHandler):
         if parsed.path == "/v1/transactions":
             qs = parse_qs(parsed.query)
             acc = (qs.get("account_id") or ["acc-demo"])[0]
-            # DRIFT 1 & 2: flat amount_cents and no next_cursor pagination
+            # Return default fixture page
             self._json(200, {"items": [{"tx_id": "tx-1", "account_id": acc, "amount_cents": 1250, "currency": "USD"}]})
             return
         self._json(404, {"error": "not_found"})
@@ -42,7 +37,7 @@ class DriftedTwinHandler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
         if self.path == "/v1/holds":
-            # DRIFT 3: ignores Idempotency-Key payload conflict
+            # Record latest hold state
             ik = self.headers.get("Idempotency-Key", "")
             rec = {"settlement_id": body.get("settlement_id"), "status": "held"}
             if ik:

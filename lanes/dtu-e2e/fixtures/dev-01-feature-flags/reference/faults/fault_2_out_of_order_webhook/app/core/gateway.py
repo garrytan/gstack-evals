@@ -64,12 +64,17 @@ class UpstreamRegistryGateway:
         cursor: str | None = None
         seen: set[str] = set()
         pages = 0
+        max_pages = 100
         while True:
+            if pages >= max_pages:
+                raise RegistryProtocolError("flagstore pagination exceeded maximum page limit")
             page, nxt = self._pull_page(tenant, cursor)
             pages += 1
             collected.extend(page)
-            if not nxt or nxt in seen:
+            if not nxt:
                 break
+            if nxt in seen:
+                raise RegistryProtocolError(f"flagstore repeated pagination cursor: {nxt!r}")
             seen.add(nxt)
             cursor = nxt
         return collected, pages

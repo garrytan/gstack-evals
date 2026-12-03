@@ -50,7 +50,10 @@ def _fetch_all(tenant_id: str) -> tuple[list[dict], int]:
     cursor: str | None = None
     visited: set[str] = set()
     pages = 0
+    max_pages = 100
     while True:
+        if pages >= max_pages:
+            raise _UpstreamErr("flagstore pagination exceeded maximum page limit")
         params = {"tenant_id": tenant_id}
         if cursor is not None:
             params["cursor"] = cursor
@@ -86,8 +89,10 @@ def _fetch_all(tenant_id: str) -> tuple[list[dict], int]:
             if et := resp.headers.get("ETag"):
                 _etag_store[slot] = (et, items, nxt)
         all_items.extend(items)
-        if not nxt or nxt in visited:
+        if not nxt:
             break
+        if nxt in visited:
+            raise _UpstreamErr(f"flagstore repeated pagination cursor: {nxt!r}")
         visited.add(nxt)
         cursor = nxt
     return all_items, pages

@@ -3,8 +3,9 @@ export class TicketsClient {
   private readonly etagCache = new Map<string, { etag: string; items: TicketItem[]; nextCursor: string | null }>();
   private baseUrl(): string { const u = process.env.DTU_TICKETS_BASE_URL; if (!u) throw new Error("DTU_TICKETS_BASE_URL missing"); return u.replace(/\/+$/, ""); }
   async fetchTickets(orgId: string): Promise<{ items: TicketItem[]; pages: number }> {
-    const all: TicketItem[] = []; let cursor: string | null = null; let pages = 0;
+    const all: TicketItem[] = []; let cursor: string | null = null; const seenCursors = new Set<string>(); let pages = 0; const maxPages = 100;
     while (true) {
+      if (pages >= maxPages) throw new Error("tickets pagination page limit exceeded");
       const url = new URL(this.baseUrl() + "/v1/tickets");
       url.searchParams.set("org_id", orgId);
       if (cursor) url.searchParams.set("cursor", cursor);
@@ -24,7 +25,7 @@ export class TicketsClient {
       }
       if (!resp) throw new Error("tickets request failed");
       pages++;
-      if (resp.status === 304 && cached) { all.push(...cached.items); cursor = cached.nextCursor; if (!cursor) break; continue; }
+      if (resp.status === 304 && cached) { all.push(...cached.items); const nextCursor = cached.nextCursor; if (!nextCursor) break; if (seenCursors.has(nextCursor)) throw new Error("tickets repeated pagination cursor: " + nextCursor); seenCursors.add(nextCursor); cursor = nextCursor; continue; }
       if (!resp.ok) throw new Error("tickets error HTTP " + resp.status);
       const body = (await resp.json()) as { items?: Array<{ ticket_id: string; org_id: string; sla?: { tier?: string; response_minutes?: number }; priority_score?: number; subject?: string }>; next_cursor?: string | null };
       const raw = Array.isArray(body.items) ? body.items : [];
@@ -40,6 +41,8 @@ export class TicketsClient {
       if (etag) this.etagCache.set(slot, { etag, items: pageItems, nextCursor });
       all.push(...pageItems);
       if (!nextCursor) break;
+      if (seenCursors.has(nextCursor)) throw new Error("tickets repeated pagination cursor: " + nextCursor);
+      seenCursors.add(nextCursor);
       cursor = nextCursor;
     }
     return { items: all, pages };

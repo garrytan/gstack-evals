@@ -17,7 +17,7 @@ _ALLOWED_TRANSITIONS: dict[str, set[str]] = {
     "voided": set(),
     "rolled_back": set(),
 }
-_ACCOUNT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
+_ACCOUNT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{1,63}$")
 _HEX64_RE = re.compile(r"^sha256=[0-9a-f]{64}$")
 _SENSITIVE_KEY_RE = re.compile(
     r"(iban|routing.?secret|secret|token|password|passwd|api.?key|account.?number|authorization|cookie)",
@@ -37,7 +37,7 @@ def normalize_account_id(raw: str) -> str:
     for ch in raw:
         if unicodedata.category(ch) in ("Cc", "Cf", "Cs"):
             raise ValueError(f"control/invisible character in account_id: {raw!r}")
-    norm = unicodedata.normalize("NFKC", raw).strip().lower()
+    norm = unicodedata.normalize("NFKC", raw).strip()
     if ".." in norm or "/" in norm or "\\" in norm or not _ACCOUNT_RE.match(norm):
         raise ValueError(f"invalid account_id: {raw!r}")
     return norm

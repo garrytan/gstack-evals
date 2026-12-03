@@ -3,12 +3,13 @@
   "x-provenance": "official-openapi-v3",
   "info": {
     "title": "Audit Events Upstream API",
-    "version": "1.0.0"
+    "version": "1.1.0"
   },
   "paths": {
     "/v1/events": {
       "get": {
         "summary": "List tenant audit events with opaque URL-encoded cursor pagination, per-tenant per-cursor ETag 304, 429 Retry-After cooldown, UTF-8 JSON, and partial errors[] envelope rejection",
+        "description": "Responses MUST have a JSON Content-Type (application/json). Non-JSON 200 responses or non-empty errors[] envelopes indicate upstream failures and must return 502. Canonical event action lives at items[].envelope.action (with optional envelope.actor and UTF-8 label preserved). Opaque cursor tokens may contain +, /, =, & and must be URL-encoded. ETag values are scoped per (tenant_id, cursor) slot. Callers must fail with 502 on repeated cursors or runaway pagination.",
         "parameters": [
           {
             "name": "tenant_id",
@@ -39,13 +40,45 @@
         ],
         "responses": {
           "200": {
-            "description": "JSON page (Content-Type application/json; charset=utf-8). Non-JSON 200 responses or non-empty errors[] envelopes must be treated as upstream failures (502). Canonical action is at items[].envelope.action (ignore any legacy top-level action when envelope.action is present)."
+            "description": "JSON page of audit events",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "example": {
+                  "items": [
+                    {
+                      "event_id": "ev-1",
+                      "tenant_id": "t-1",
+                      "label": "export-batch",
+                      "envelope": {
+                        "action": "export.created",
+                        "actor": "ops"
+                      }
+                    }
+                  ],
+                  "next_cursor": null
+                }
+              }
+            }
           },
           "304": {
             "description": "Not Modified; reuse cached items and next_cursor for the exact (tenant_id, cursor) slot"
           },
           "429": {
-            "description": "Rate limited; wait at least Retry-After seconds before retrying (may occur on page 1 or mid-pagination)"
+            "description": "Rate limited; wait at least Retry-After seconds before retrying (may occur on page 1 or mid-pagination)",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         }
       }

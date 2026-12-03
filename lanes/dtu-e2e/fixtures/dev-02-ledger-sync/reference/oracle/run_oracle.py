@@ -503,7 +503,7 @@ def _build_axis2_challenge() -> tuple[dict[str, Any], dict[str, Any]]:
     ]
     challenge = {
         "idor": {"acc": f"acc-{tok}", "owner": f"t-own-{tok}", "other": f"t-oth-{tok}"},
-        "acc": {"bads": bad_accs, "good_raw": f"ACC-{acc_suf.upper()}"},
+        "acc": {"bads": bad_accs, "good_raw": f"acc-{acc_suf}"},
         "prorate": {"total": pr_total, "tie_total": pr_tie},
         "cas": {"acc": f"acc-cas-{tok}", "neg_acc": f"acc-neg-{tok}"},
         "pii": {
