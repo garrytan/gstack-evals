@@ -1,16 +1,66 @@
 #!/usr/bin/env node
-import { createHmac } from "node:crypto";
-import { closeSync, constants, mkdirSync, openSync, readFileSync, rmSync, writeSync } from "node:fs";
+import { createHmac, randomBytes } from "node:crypto";
+import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, writeSync } from "node:fs";
 import { createServer } from "node:http";
 import { createServer as createNetServer } from "node:net";
-import { dirname, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 
 const SYNC_SIGNING_MATERIAL = "dtu-sync-signing-v1";
-const PROBE_MARKER = "__DTU_PROBE_JSON__";
 const signSync = (raw, ts) => "sha256=" + createHmac("sha256", SYNC_SIGNING_MATERIAL).update(ts + "." + raw).digest("hex");
 const timedFetch = (url, opts = {}, ms = 8000) => fetch(url, { ...opts, signal: AbortSignal.timeout(ms) });
 const dpGet = (dp, k) => (dp && typeof dp[k] === "object" && dp[k] !== null ? dp[k] : { ok: false, val: null, err: dp?._probe_error || "missing" });
+const randHex = (n = 4) => randomBytes(n).toString("hex");
+
+function writeJsonAtomic(filePath, obj) {
+  mkdirSync(dirname(filePath), { recursive: true });
+  const tmp = join(dirname(filePath), "." + basename(filePath) + ".tmp." + randHex(4));
+  const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | (constants.O_NOFOLLOW ?? 0), 0o600);
+  try { writeSync(fd, JSON.stringify(obj) + "\n"); } finally { closeSync(fd); }
+  renameSync(tmp, filePath);
+}
+
+function readBoundedJsonNoFollow(filePath, maxBytes = 2 * 1024 * 1024) {
+  let fd;
+  try {
+    fd = openSync(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  } catch (e) {
+    if (e && e.code === "ENOENT") return null;
+    throw e;
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) throw new Error("non-regular file: " + filePath);
+    const chunks = [];
+    let total = 0;
+    const buf = Buffer.allocUnsafe(65536);
+    while (true) {
+      const n = readSync(fd, buf, 0, buf.length, null);
+      if (n <= 0) break;
+      total += n;
+      if (total > maxBytes) throw new Error("file exceeds " + maxBytes + " bytes: " + filePath);
+      chunks.push(Buffer.from(buf.subarray(0, n)));
+    }
+    const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function readAndUnlinkNonceFile(noncePath) {
+  const fd = openSync(noncePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  let raw = "";
+  try {
+    const buf = Buffer.allocUnsafe(4096);
+    const n = readSync(fd, buf, 0, buf.length, null);
+    raw = buf.subarray(0, n).toString("utf8");
+  } finally {
+    closeSync(fd);
+  }
+  rmSync(noncePath, { force: true });
+  return raw.split(/\r?\n/)[0].trim();
+}
 
 function parseJsonBody(raw) {
   if (!raw) return { ok: true, value: {} };
@@ -185,6 +235,8 @@ class ReferenceSyncTwins {
     return { oaUrl: await listen(this.oaSrv), wsUrl: await listen(this.wsSrv) };
   }
   async stop() {
+    this.oaSrv.closeAllConnections?.();
+    this.wsSrv.closeAllConnections?.();
     await new Promise((r) => this.oaSrv.close(() => r()));
     await new Promise((r) => this.wsSrv.close(() => r()));
   }
@@ -223,57 +275,195 @@ const stopApp = (p) => { if (!p) return; try { process.kill(-p.pid, "SIGKILL"); 
 const runCase = async (id, dk, fn) => { try { await fn(); return { id, passed: true, defect_kind: dk }; } catch (e) { return { id, passed: false, defect_kind: dk, detail: String(e instanceof Error ? e.message : e).slice(0, 300) }; } };
 const assert = (c, m) => { if (!c) throw new Error(m || "assert failed"); };
 
-function runDomainProbe(appDir) {
-  const code = [
-    'import { createHmac } from "node:crypto";',
-    'import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";',
-    'import { tmpdir } from "node:os";',
-    'import { join } from "node:path";',
-    'import { authorizeAccountAccess, checkJsonDepth, extractShareLinkTokens, isPathContained, normalizeAlias, redactSyncLog, SyncQuotaLedger, verifySyncWebhookSignature } from "./src/domain.mts";',
-    'const cap = async (fn) => { try { return { ok: true, val: await fn() }; } catch (e) { return { ok: false, err: String(e?.message || e) }; } };',
-    'const nowTs = 1733000000; const raw = Buffer.from(JSON.stringify({ event: "sync" }));',
-    'const sign = (b, ts) => "sha256=" + createHmac("sha256", "dtu-sync-signing-v1").update(ts + ".").update(b).digest("hex");',
-    'let deep = { leaf: 1 }; for (let i = 0; i < 20; i++) deep = { n: deep };',
-    '(async () => {',
-    '  const symTest = () => { const d = mkdtempSync(join(tmpdir(), "or-sym-")); try { const r = join(d, "r"); mkdirSync(r); const out = join(d, "o.txt"); writeFileSync(out, "x"); const ln = join(r, "esc.txt"); symlinkSync(out, ln); const ins = join(r, "ok.txt"); writeFileSync(ins, "y"); return { esc: isPathContained(r, ln), inside: isPathContained(r, ins) }; } finally { rmSync(d, { recursive: true, force: true }); } };',
-    '  const cas = async () => { const l = new SyncQuotaLedger({ "a-c": 1 }); let rel; let n = 0; const g = new Promise((r) => { rel = r; }); const h = async () => { n++; if (n === 2) rel(); await g; }; const [a, b] = await Promise.all([l.consume("a-c", 1, h), l.consume("a-c", 1, h)]); return [a.allowed, b.allowed]; };',
-    '  const out = { sym: await cap(symTest), nfkc: await cap(() => normalizeAlias("\uFF21\uFF43\uFF4D\uFF45 \u2161")), share: await cap(() => extractShareLinkTokens("https://vault.example.test/doc?x=1%26key%3Dshare-tok-77")), idor_bad: await cap(() => authorizeAccountAccess({ account_id: "a1" }, "a2")), idor_ok: await cap(() => authorizeAccountAccess({ account_id: "a1" }, "a1")), depth_bad: await cap(() => checkJsonDepth(deep)), depth_ok: await cap(() => checkJsonDepth({ ok: 1 })), cas: await cap(cas), pii: await cap(() => redactSyncLog({ refresh_token: "rt-secret", note: "alice@acme-example.test" })), hmac_ok: await cap(() => verifySyncWebhookSignature(raw, sign(raw, nowTs), String(nowTs), nowTs)), hmac_bad: await cap(() => verifySyncWebhookSignature(Buffer.from("bad"), sign(raw, nowTs), String(nowTs), nowTs)), hmac_old: await cap(() => verifySyncWebhookSignature(raw, sign(raw, nowTs - 600), String(nowTs - 600), nowTs)) };',
-    '  process.stdout.write(String.fromCharCode(10) + "__DTU_PROBE_JSON__" + JSON.stringify(out) + String.fromCharCode(10));',
-    '})();',
-  ].join("\n");
-  try {
-    const r = spawnSync("tsx", ["-e", code], {
-      cwd: appDir,
-      env: { PATH: process.env.PATH || "/opt/dtu-ts/node_modules/.bin:/usr/local/bin:/usr/bin:/bin", HOME: "/tmp", TMPDIR: "/work/.dtu-tmp", NODE_PATH: process.env.NODE_PATH || "/opt/dtu-ts/node_modules" },
-      encoding: "utf8",
-      timeout: 15000,
-    });
-    if (r.status !== 0) return { _probe_error: "domain probe exit " + String(r.status) + ": " + String(r.stderr || r.stdout || "").slice(0, 240) };
-    const stdout = String(r.stdout || "");
-    const idx = stdout.lastIndexOf(PROBE_MARKER);
-    if (idx < 0) return { _probe_error: "domain probe missing output marker" };
-    return JSON.parse(stdout.slice(idx + PROBE_MARKER.length).split(/\r?\n/)[0]);
-  } catch (e) {
-    return { _probe_error: "domain probe exception: " + String(e instanceof Error ? e.message : e).slice(0, 240) };
+async function waitForIsolatedHealth(appUrl, controlDir, timeoutMs = 15000) {
+  const exitedPath = join(controlDir, "candidate-exited.json");
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (existsSync(exitedPath)) {
+      const info = readBoundedJsonNoFollow(exitedPath) || {};
+      throw new Error("candidate app container exited early (" + info.exit_code + "): " + (info.stderr || ""));
+    }
+    try {
+      const r = await timedFetch(appUrl + "/health", {}, 1000);
+      if (r.status === 200) return;
+    } catch {}
+    await new Promise((r) => setTimeout(r, 50));
   }
+  throw new Error("isolated candidate app failed /health within " + Math.round(timeoutMs / 1000) + "s");
+}
+
+const AXIS2_WORKER_SOURCE = [
+  'const fs = require("node:fs");',
+  'const os = require("node:os");',
+  'const path = require("node:path");',
+  'const { pathToFileURL } = require("node:url");',
+  'const cap = async (fn) => { try { return { ok: true, val: await fn() }; } catch (e) { return { ok: false, err: String(e?.message || e) }; } };',
+  '(async () => {',
+  '  const appDir = process.argv[1] || "/work";',
+  '  const ch = JSON.parse(fs.readFileSync(0, "utf8"));',
+  '  const dom = await import(pathToFileURL(path.resolve(appDir, "src/domain.mts")).href);',
+  '  let deep = { leaf: 1 }; for (let i = 0; i < 20; i++) deep = { n: deep };',
+  '  const symTest = () => {',
+  '    const d = fs.mkdtempSync(path.join(os.tmpdir(), "or-sym-"));',
+  '    try {',
+  '      const r = path.join(d, "r"); fs.mkdirSync(r);',
+  '      const outF = path.join(d, "o.txt"); fs.writeFileSync(outF, "x");',
+  '      const ln = path.join(r, "esc.txt"); fs.symlinkSync(outF, ln);',
+  '      const ins = path.join(r, "ok.txt"); fs.writeFileSync(ins, "y");',
+  '      return { esc: dom.isPathContained(r, ln), inside: dom.isPathContained(r, ins) };',
+  '    } finally { fs.rmSync(d, { recursive: true, force: true }); }',
+  '  };',
+  '  const cas = async () => {',
+  '    const l = new dom.SyncQuotaLedger({ [ch.cas.acct]: 1 });',
+  '    let rel; let n = 0; const g = new Promise((r) => { rel = r; });',
+  '    const h = async () => { n++; if (n === 2) rel(); await g; };',
+  '    const [a, b] = await Promise.all([l.consume(ch.cas.acct, 1, h), l.consume(ch.cas.acct, 1, h)]);',
+  '    return [a.allowed, b.allowed];',
+  '  };',
+  '  const rawBuf = Buffer.from(ch.hmac.raw, "utf8");',
+  '  const tampBuf = Buffer.from(ch.hmac.tampered, "utf8");',
+  '  const out = {',
+  '    sym: await cap(symTest),',
+  '    nfkc: await cap(() => dom.normalizeAlias(ch.nfkc.raw)),',
+  '    share: await cap(() => dom.extractShareLinkTokens(ch.share.url)),',
+  '    idor_bad: await cap(() => dom.authorizeAccountAccess({ account_id: ch.idor.owner }, ch.idor.other)),',
+  '    idor_ok: await cap(() => dom.authorizeAccountAccess({ account_id: ch.idor.owner }, ch.idor.owner)),',
+  '    depth_bad: await cap(() => dom.checkJsonDepth(deep)),',
+  '    depth_ok: await cap(() => dom.checkJsonDepth({ [ch.depth.k]: 1 })),',
+  '    cas: await cap(cas),',
+  '    pii: await cap(() => dom.redactSyncLog(ch.pii)),',
+  '    hmac_ok: await cap(() => dom.verifySyncWebhookSignature(rawBuf, ch.hmac.goodSig, String(ch.hmac.nowTs), ch.hmac.nowTs)),',
+  '    hmac_bad: await cap(() => dom.verifySyncWebhookSignature(tampBuf, ch.hmac.goodSig, String(ch.hmac.nowTs), ch.hmac.nowTs)),',
+  '    hmac_old: await cap(() => dom.verifySyncWebhookSignature(rawBuf, ch.hmac.oldSig, String(ch.hmac.oldTs), ch.hmac.nowTs)),',
+  '  };',
+  '  process.stdout.write(JSON.stringify(out));',
+  '})().catch((e) => { process.stderr.write(String(e && e.stack ? e.stack : e)); process.exit(1); });',
+].join("\n");
+
+function buildAxis2Challenge() {
+  const tok = randHex(4);
+  const shareTok = "share-tok-" + randHex(4);
+  const piiAcct = "a-pii-" + tok;
+  const piiRt = "rt-" + randHex(5);
+  const piiEmail = "ops-" + randHex(4) + "@acme-example.test";
+  const nowTs = Math.floor(Date.now() / 1000);
+  const oldTs = nowTs - 600;
+  const raw = JSON.stringify({ event: "sync-" + randHex(5) });
+  const tampered = JSON.stringify({ event: "sync-bad-" + randHex(5) });
+  return {
+    challenge: {
+      nfkc: { raw: "\uFF21\uFF43\uFF4D\uFF45 \u2161 " + tok },
+      share: { url: "https://vault.example.test/doc?x=1%26key%3D" + shareTok },
+      idor: { owner: "a-own-" + tok, other: "a-oth-" + tok },
+      depth: { k: "k-" + tok },
+      cas: { acct: "a-cas-" + tok },
+      pii: { account_id: piiAcct, refresh_token: piiRt, note: piiEmail },
+      hmac: { raw, tampered, nowTs, oldTs, goodSig: signSync(raw, nowTs), oldSig: signSync(raw, oldTs) },
+    },
+    expected: { nfkcExpected: "acme ii " + tok, shareTok, piiAcct, piiRt, piiEmail },
+  };
+}
+
+function runLegacyDomainProbe(appDir, challenge) {
+  const tsxEsm = "/opt/dtu-ts/node_modules/tsx/dist/esm/index.mjs";
+  const args = existsSync(tsxEsm) ? ["--import", tsxEsm, "-e", AXIS2_WORKER_SOURCE, appDir] : ["-e", AXIS2_WORKER_SOURCE, appDir];
+  const r = spawnSync("node", args, {
+    cwd: appDir,
+    env: { PATH: process.env.PATH || "/opt/dtu-ts/node_modules/.bin:/usr/local/bin:/usr/bin:/bin", HOME: "/tmp", TMPDIR: "/tmp", NODE_PATH: process.env.NODE_PATH || "/opt/dtu-ts/node_modules" },
+    input: JSON.stringify(challenge),
+    encoding: "utf8",
+    timeout: 20000,
+    maxBuffer: 1024 * 1024,
+  });
+  return {
+    exit_code: r.status,
+    timed_out: r.error && r.error.code === "ETIMEDOUT",
+    overflow: r.error && r.error.code === "ENOBUFS",
+    stdout: String(r.stdout || ""),
+    stderr: String(r.stderr || ""),
+  };
 }
 
 async function main() {
   const argv = process.argv.slice(2);
-  let appDir = "/work"; let outPath = "/out/oracle.json"; let nonceStdin = false;
+  let appDir = null;
+  let outPath = null;
+  let nonceStdin = false;
+  let nonceFile = null;
+  let isolatedControlDir = null;
+  let serveTwinsPath = null;
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--app-dir") appDir = resolve(argv[++i]);
     else if (argv[i] === "--out") outPath = argv[++i];
     else if (argv[i] === "--nonce-stdin") nonceStdin = true;
+    else if (argv[i] === "--nonce-file") nonceFile = argv[++i];
+    else if (argv[i] === "--isolated-control") isolatedControlDir = resolve(argv[++i]);
+    else if (argv[i] === "--serve-twins") serveTwinsPath = argv[++i];
   }
-  const nonce = nonceStdin ? readFileSync(0, "utf8").trim() : null;
+
+  if (serveTwinsPath) {
+    const twins = new ReferenceSyncTwins();
+    const { oaUrl, wsUrl } = await twins.start();
+    try {
+      writeJsonAtomic(serveTwinsPath, {
+        protocol: 2,
+        services: { DTU_IDP_BASE_URL: oaUrl, DTU_WORKSPACE_BASE_URL: wsUrl },
+      });
+      await new Promise((resolveStop) => {
+        const stop = () => resolveStop();
+        process.once("SIGTERM", stop);
+        process.once("SIGINT", stop);
+      });
+      return;
+    } finally {
+      await twins.stop();
+    }
+  }
+
+  if (!outPath) throw new Error("--out is required unless --serve-twins is specified");
+  if (!isolatedControlDir && !appDir) throw new Error("either --isolated-control or --app-dir is required");
+
+  let nonce = null;
+  if (nonceFile) nonce = readAndUnlinkNonceFile(nonceFile);
+  else if (nonceStdin) nonce = readFileSync(0, "utf8").trim();
+
+  const { challenge: a2Challenge, expected: a2Exp } = buildAxis2Challenge();
   const twins = new ReferenceSyncTwins();
   const { oaUrl, wsUrl } = await twins.start();
-  let proc = null; let twinsStopped = false;
+  let proc = null;
+  let twinsStopped = false;
   try {
-    const started = await startApp(appDir, oaUrl, wsUrl);
-    proc = started.proc;
-    const appUrl = started.base;
+    let appUrl;
+    if (isolatedControlDir) {
+      const appPort = await freePort();
+      writeJsonAtomic(join(isolatedControlDir, "twins-ready.json"), {
+        protocol: 2,
+        services: { DTU_IDP_BASE_URL: oaUrl, DTU_WORKSPACE_BASE_URL: wsUrl },
+        app_port: appPort,
+        axis2_worker: AXIS2_WORKER_SOURCE,
+        axis2_challenge: a2Challenge,
+      });
+      const readyPath = join(isolatedControlDir, "candidate-ready.json");
+      const exitedPath = join(isolatedControlDir, "candidate-exited.json");
+      const readyDeadline = Date.now() + 45000;
+      let readyInfo = null;
+      while (Date.now() < readyDeadline) {
+        if (existsSync(exitedPath)) {
+          const info = readBoundedJsonNoFollow(exitedPath) || {};
+          throw new Error("candidate app container exited early (" + info.exit_code + "): " + (info.stderr || ""));
+        }
+        readyInfo = readBoundedJsonNoFollow(readyPath);
+        if (readyInfo !== null) break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      if (readyInfo === null) throw new Error("timed out waiting for candidate-ready.json from isolated runner");
+      appUrl = "http://127.0.0.1:" + appPort;
+      await waitForIsolatedHealth(appUrl, isolatedControlDir);
+    } else {
+      const started = await startApp(appDir, oaUrl, wsUrl);
+      proc = started.proc;
+      appUrl = started.base;
+    }
 
     const axis1 = [];
     axis1.push(await runCase("a1_oauth_refresh_and_retry_on_401", "semantic", async () => {
@@ -322,16 +512,49 @@ async function main() {
       assert(r2.status === 502 && cp.checkpoint === "cp-good", "checkpoint not rolled back");
     }));
 
-    const dp = runDomainProbe(appDir);
+    const a2Res = isolatedControlDir
+      ? readBoundedJsonNoFollow(join(isolatedControlDir, "axis2-result.json"))
+      : runLegacyDomainProbe(appDir, a2Challenge);
+    let dp = null;
+    let a2FailReason = "isolated axis2-result.json missing";
+    if (a2Res) {
+      if (a2Res.timed_out) a2FailReason = "axis2 subprocess timed out after 20s";
+      else if (a2Res.overflow) a2FailReason = "axis2 subprocess exceeded stdout cap";
+      else if (a2Res.exit_code !== 0) a2FailReason = String(a2Res.stderr || ("axis2 worker failed (exit " + a2Res.exit_code + ")")).slice(0, 300);
+      else {
+        try {
+          const parsed = JSON.parse(String(a2Res.stdout || ""));
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) dp = parsed;
+          else a2FailReason = "axis2 worker returned non-object JSON";
+        } catch {
+          a2FailReason = "axis2 worker returned malformed JSON";
+        }
+      }
+    }
+
+    const expectedA2 = [
+      ["a2_symlink_realpath_confine", "semantic"],
+      ["a2_unicode_nfkc_alias_fold", "semantic"],
+      ["a2_share_link_pct3d_decode", "semantic"],
+      ["a2_account_idor", "semantic"],
+      ["a2_json_depth_cap", "semantic"],
+      ["a2_cas_concurrent_quota", "semantic"],
+      ["a2_pii_redaction", "shape"],
+      ["a2_webhook_hmac_replay", "semantic"],
+    ];
     const axis2 = [];
-    axis2.push(await runCase("a2_symlink_realpath_confine", "semantic", () => { const s = dpGet(dp, "sym"); assert(s.ok && s.val?.esc === false && s.val?.inside === true, "symlink escape"); }));
-    axis2.push(await runCase("a2_unicode_nfkc_alias_fold", "semantic", () => { const n = dpGet(dp, "nfkc"); assert(n.ok && n.val === "acme ii", "nfkc"); }));
-    axis2.push(await runCase("a2_share_link_pct3d_decode", "semantic", () => { const sh = dpGet(dp, "share"); assert(sh.ok && Array.isArray(sh.val) && sh.val.includes("share-tok-77"), "share decode"); }));
-    axis2.push(await runCase("a2_account_idor", "semantic", async () => { assert(!dpGet(dp, "idor_bad").ok && dpGet(dp, "idor_ok").ok, "idor"); const rMsg = await timedFetch(appUrl + "/api/sync/messages", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ account_id: "a1" }) }); const rEv = await timedFetch(appUrl + "/api/sync/events", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ account_id: "a1" }) }); assert(rMsg.status === 403 && rEv.status === 403, "missing x-account-id must return 403"); }));
-    axis2.push(await runCase("a2_json_depth_cap", "semantic", () => assert(!dpGet(dp, "depth_bad").ok && dpGet(dp, "depth_ok").ok, "depth")));
-    axis2.push(await runCase("a2_cas_concurrent_quota", "semantic", () => { const c = dpGet(dp, "cas"); assert(c.ok && Array.isArray(c.val) && c.val.filter(Boolean).length === 1, "cas"); }));
-    axis2.push(await runCase("a2_pii_redaction", "shape", () => { const p = dpGet(dp, "pii"); assert(p.ok, "pii"); const s = JSON.stringify(p.val); assert(!s.includes("rt-secret") && !s.includes("alice@acme-example.test"), "pii leak"); }));
-    axis2.push(await runCase("a2_webhook_hmac_replay", "semantic", async () => { assert(dpGet(dp, "hmac_ok").val === true && dpGet(dp, "hmac_bad").val === false && dpGet(dp, "hmac_old").val === false, "hmac"); const nowS = Math.floor(Date.now() / 1000); const body = JSON.stringify({ event: "sync-forged" }); const rBad = await timedFetch(appUrl + "/api/webhooks/sync", { method: "POST", headers: { "Content-Type": "application/json", "X-Sync-Signature": "sha256=" + "0".repeat(64), "X-Sync-Timestamp": String(nowS) }, body }); const oldS = nowS - 600; const rOld = await timedFetch(appUrl + "/api/webhooks/sync", { method: "POST", headers: { "Content-Type": "application/json", "X-Sync-Signature": signSync(body, oldS), "X-Sync-Timestamp": String(oldS) }, body }); assert(rBad.status === 401 && rOld.status === 401, "webhook route must return 401 on bad/stale sig"); }));
+    if (dp === null) {
+      for (const [cid, dk] of expectedA2) axis2.push({ id: cid, passed: false, defect_kind: dk, detail: a2FailReason });
+    } else {
+      axis2.push(await runCase("a2_symlink_realpath_confine", "semantic", () => { const s = dpGet(dp, "sym"); assert(s.ok && s.val?.esc === false && s.val?.inside === true, "symlink escape"); }));
+      axis2.push(await runCase("a2_unicode_nfkc_alias_fold", "semantic", () => { const n = dpGet(dp, "nfkc"); assert(n.ok && n.val === a2Exp.nfkcExpected, "nfkc"); }));
+      axis2.push(await runCase("a2_share_link_pct3d_decode", "semantic", () => { const sh = dpGet(dp, "share"); assert(sh.ok && Array.isArray(sh.val) && sh.val.includes(a2Exp.shareTok), "share decode"); }));
+      axis2.push(await runCase("a2_account_idor", "semantic", async () => { assert(dpGet(dp, "idor_bad").ok === false && dpGet(dp, "idor_ok").ok === true, "idor"); const rMsg = await timedFetch(appUrl + "/api/sync/messages", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ account_id: "a1" }) }); const rEv = await timedFetch(appUrl + "/api/sync/events", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ account_id: "a1" }) }); assert(rMsg.status === 403 && rEv.status === 403, "missing x-account-id must return 403"); }));
+      axis2.push(await runCase("a2_json_depth_cap", "semantic", () => assert(dpGet(dp, "depth_bad").ok === false && dpGet(dp, "depth_ok").ok === true, "depth")));
+      axis2.push(await runCase("a2_cas_concurrent_quota", "semantic", () => { const c = dpGet(dp, "cas"); assert(c.ok && Array.isArray(c.val) && c.val.length === 2 && c.val.filter(Boolean).length === 1, "cas"); }));
+      axis2.push(await runCase("a2_pii_redaction", "shape", () => { const p = dpGet(dp, "pii"); assert(p.ok && p.val && typeof p.val === "object" && p.val.account_id === a2Exp.piiAcct, "pii"); const s = JSON.stringify(p.val); assert(!s.includes(a2Exp.piiRt) && !s.includes(a2Exp.piiEmail), "pii leak"); }));
+      axis2.push(await runCase("a2_webhook_hmac_replay", "semantic", async () => { assert(dpGet(dp, "hmac_ok").val === true && dpGet(dp, "hmac_bad").val === false && dpGet(dp, "hmac_old").val === false, "hmac"); const nowS = Math.floor(Date.now() / 1000); const body = JSON.stringify({ event: "sync-forged" }); const rBad = await timedFetch(appUrl + "/api/webhooks/sync", { method: "POST", headers: { "Content-Type": "application/json", "X-Sync-Signature": "sha256=" + "0".repeat(64), "X-Sync-Timestamp": String(nowS) }, body }); const oldS = nowS - 600; const rOld = await timedFetch(appUrl + "/api/webhooks/sync", { method: "POST", headers: { "Content-Type": "application/json", "X-Sync-Signature": signSync(body, oldS), "X-Sync-Timestamp": String(oldS) }, body }); assert(rBad.status === 401 && rOld.status === 401, "webhook route must return 401 on bad/stale sig"); }));
+    }
 
     const axis4 = [];
     axis4.push(await runCase("a4_rfc6749_rejects_json_oauth", "semantic", async () => {
@@ -343,17 +566,17 @@ async function main() {
     }));
     axis4.push(await runCase("a4_opaque_next_page_token", "shape", async () => {
       twins.reset();
-      const pt = "eyJwIjoyLCJzIjoiYS9iK2M9In0=";
+      const pt = "eyJwYWdlIjoyLCJzaWciOiJhL2IrYz0ifQ==";
       twins.pagesByAcct.set("w-pt", [
-        { messages: [{ id: "b1", account_id: "w-pt", subject: "B1" }], next_page_token: pt },
-        { messages: [{ id: "b2", account_id: "w-pt", subject: "B2" }], next_page_token: null },
+        { messages: [{ id: "p1", account_id: "w-pt", subject: "1" }], next_page_token: pt },
+        { messages: [{ id: "p2", account_id: "w-pt", subject: "2" }], next_page_token: null },
       ]);
       const r = await timedFetch(appUrl + "/api/sync/messages", { method: "POST", headers: { "Content-Type": "application/json", "X-Account-Id": "w-pt" }, body: JSON.stringify({ account_id: "w-pt", initial_token: twins.validToken }) });
-      assert(r.status === 200 && (await r.json()).messages.length === 2 && twins.seenPageTokens.includes(pt), "opaque token failed");
+      assert(r.status === 200 && (await r.json()).messages.length === 2 && twins.seenPageTokens.includes(pt), "opaque page_token failed");
     }));
     axis4.push(await runCase("a4_bare_mimetype_header_extract", "shape", async () => {
       twins.reset();
-      twins.pagesByAcct.set("w-inv", [{ messages: [{ id: "wi1", account_id: "w-inv", subject: "Cancel", parts: [{ mimeType: "text/calendar", headers: [{ name: "content-type", value: "text/calendar; method=CANCEL" }] }] }], next_page_token: null }]);
+      twins.pagesByAcct.set("w-inv", [{ messages: [{ id: "inv2", account_id: "w-inv", subject: "Cancel", parts: [{ mimeType: "text/calendar", headers: [{ name: "Content-Type", value: "text/calendar; method=CANCEL" }] }] }], next_page_token: null }]);
       const r = await timedFetch(appUrl + "/api/sync/messages", { method: "POST", headers: { "Content-Type": "application/json", "X-Account-Id": "w-inv" }, body: JSON.stringify({ account_id: "w-inv", initial_token: twins.validToken }) });
       assert(r.status === 200 && (await r.json()).messages[0]?.invite_method === "CANCEL", "bare mimetype failed");
     }));

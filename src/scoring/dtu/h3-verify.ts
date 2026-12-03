@@ -8,9 +8,9 @@
 //      logs, e2e-receipt.json, e2e-receipt.md, or summarize PR output; raw secrets trigger E2E_SECRET_DETECTED.
 // Standalone shared module: never imports from lanes/.
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { DTU_PINNED_GSTACK_SHAS } from "./stage0.ts";
 
 export interface H3CheckRow {
@@ -498,11 +498,23 @@ export function verifyGstackE2eReceiptH3(opts: {
     ]);
     const nc5Run = exec(["run", "--suite", "h3-nc5", "--out", nc5Out, "--json", "--", "bun", nc5CleanScript], repoDir);
     const nc5Receipt = parseReceiptPath(nc5Run.stdout);
-    const nc5Sum = nc5Receipt
-      ? exec(["summarize", nc5Receipt, "--repo", repoDir, "--json"], repoDir)
+    const nc5ReceiptResolved = nc5Receipt !== null ? resolve(repoDir, nc5Receipt) : null;
+    const nc5ReceiptInsideOut = (() => {
+      if (nc5ReceiptResolved === null || !existsSync(nc5ReceiptResolved) || !existsSync(nc5Out)) return false;
+      try {
+        const realOut = realpathSync(resolve(nc5Out));
+        const realReceipt = realpathSync(nc5ReceiptResolved);
+        const rel = relative(realOut, realReceipt);
+        return rel.length > 0 && rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel);
+      } catch {
+        return false;
+      }
+    })();
+    const nc5Sum = nc5ReceiptInsideOut
+      ? exec(["summarize", nc5ReceiptResolved!, "--repo", repoDir, "--json"], repoDir)
       : { exitCode: null, stdout: "", stderr: "" };
 
-    const nc5ReceiptPresent = nc5Receipt !== null && existsSync(nc5Receipt);
+    const nc5ReceiptPresent = nc5ReceiptInsideOut;
     const persistedSurface =
       collectFilesText(join(repoDir, "tests", "contracts")) +
       "\n" +

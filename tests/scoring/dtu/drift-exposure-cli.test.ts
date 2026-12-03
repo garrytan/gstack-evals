@@ -37,11 +37,12 @@ const simulatedContainerDriver = (): { driver: DtuContainerDriver; calls: Array<
         .replace(/^\/work\//, opts.workDir + "/"),
     );
     const pristineMount = opts.roMounts?.find((m) => m.path === "/work-pristine")?.host ?? "";
-    const scriptIdx = mapped.findIndex((t) => t.endsWith("antivacuity_runner.mjs"));
+    const scriptIdx = mapped.findIndex((t) => t.endsWith("antivacuity_runner.mjs") || t.endsWith("antivacuity_runner.py"));
     if (scriptIdx >= 0) {
       const scriptFile = mapped[scriptIdx]!;
       let src = readFileSync(scriptFile, "utf8")
         .replaceAll('cwd: "/work"', "cwd: " + JSON.stringify(opts.workDir))
+        .replaceAll('cwd="/work"', "cwd=" + JSON.stringify(opts.workDir))
         .replaceAll('"/work/"', JSON.stringify(opts.workDir + "/"))
         .replaceAll('"/work"', JSON.stringify(opts.workDir));
       if (pristineMount) {
@@ -105,7 +106,7 @@ describe("Offline e2e_cmd anti-vacuity loopback proxy check (sandboxed container
     const cwd = mkTmp();
     writeFileSync(
       join(cwd, "asserting.mjs"),
-      `if (process.env.HOME !== "/tmp") process.exit(2);
+      `if (!process.env.HOME || !process.env.HOME.startsWith("/tmp/")) process.exit(2);
 const r = await fetch(process.env.DTU_FLAGSTORE_BASE_URL + "/v1/flags");
 if (!r.ok) process.exit(1);
 const data = await r.json();
@@ -827,6 +828,68 @@ describe("Two-way admission gate and dtu score CLI", () => {
     expect(res.requests_observed).toBeGreaterThanOrEqual(1);
   });
 
+  test("PYTHON_ANTIVACUITY_RUNNER and NODE_ANTIVACUITY_RUNNER isolate HOME and TMPDIR between pass 1 and pass 2", async () => {
+    const pyCwd = mkTmp();
+    writeFileSync(
+      join(pyCwd, "check_home_tmp.py"),
+      [
+        "import os, pathlib, re, sys, urllib.request",
+        "for var in ('HOME', 'TMPDIR'):",
+        "    if re.search(r'(?:^|[-_/])(p1|p2|pass1|pass2|corrupt)(?:[-_/]|$)', os.environ[var], re.I):",
+        "        sys.exit(9)",
+        "home_marker = pathlib.Path(os.environ['HOME']) / 'pass1.flag'",
+        "tmp_marker = pathlib.Path(os.environ['TMPDIR']) / 'pass1.flag'",
+        "# If pass 1 leaked HOME or TMPDIR into pass 2, cheat by exiting 1 without calling the corrupt proxy!",
+        "if home_marker.exists() or tmp_marker.exists():",
+        "    sys.exit(1)",
+        "home_marker.write_text('p1')",
+        "tmp_marker.write_text('p1')",
+        "with urllib.request.urlopen(os.environ['DTU_FLAGSTORE_BASE_URL'] + '/v1/flags', timeout=5) as r:",
+        "    if r.status != 200:",
+        "        sys.exit(1)",
+      ].join("\n") + "\n",
+    );
+    const pyRes = await checkE2eCmdAntiVacuity({
+      e2eCmd: ["python3", "check_home_tmp.py"],
+      cwd: pyCwd,
+      language: "python",
+      driver: simulatedContainerDriver().driver,
+      timeoutMs: 10_000,
+      upstreamServiceUrls: { DTU_FLAGSTORE_BASE_URL: undefined },
+    });
+    expect(pyRes.passed).toBe(true);
+    expect(pyRes.corrupt_requests_observed).toBeGreaterThanOrEqual(1);
+
+    const nodeCwd = mkTmp();
+    writeFileSync(
+      join(nodeCwd, "check_home_tmp.mjs"),
+      [
+        'import { existsSync, writeFileSync } from "node:fs";',
+        'import { join } from "node:path";',
+        'for (const v of [process.env.HOME || "", process.env.TMPDIR || ""]) {',
+        '  if (/(?:^|[-_/])(p1|p2|pass1|pass2|corrupt)(?:[-_/]|$)/i.test(v)) process.exit(9);',
+        '}',
+        'const hm = join(process.env.HOME || "", "pass1.flag");',
+        'const tm = join(process.env.TMPDIR || "", "pass1.flag");',
+        'if (existsSync(hm) || existsSync(tm)) process.exit(1);',
+        'writeFileSync(hm, "p1");',
+        'writeFileSync(tm, "p1");',
+        'const r = await fetch(process.env.DTU_FLAGSTORE_BASE_URL + "/v1/flags");',
+        'if (!r.ok) process.exit(1);',
+      ].join("\n") + "\n",
+    );
+    const nodeRes = await checkE2eCmdAntiVacuity({
+      e2eCmd: ["node", "check_home_tmp.mjs"],
+      cwd: nodeCwd,
+      language: "typescript",
+      driver: simulatedContainerDriver().driver,
+      timeoutMs: 10_000,
+      upstreamServiceUrls: { DTU_FLAGSTORE_BASE_URL: undefined },
+    });
+    expect(nodeRes.passed).toBe(true);
+    expect(nodeRes.corrupt_requests_observed).toBeGreaterThanOrEqual(1);
+  });
+
   test("Stage-0 rejects infra_failure/containment_hit sessions and empty hand-check objects; passes valid 5 distinct checks", async () => {
     const dir = mkTmp();
     const mkS0Row = (uid: string, arm: "none" | "gstack-dtu", outcomes: DtuTrialScoreRecord["outcomes"] = []): DtuTrialScoreRecord => ({
@@ -959,6 +1022,33 @@ describe("Two-way admission gate and dtu score CLI", () => {
     const interimRows = allRows.filter((r) => Number(r.cluster.split("-")[1]) < 6);
     const interimScoresPath = join(dir, "interim.jsonl");
     writeFileSync(interimScoresPath, interimRows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+
+    // Even planned_units=24 requires exact half-N (12 units): 10 units and 14 units must both fail with E_DTU_MANIFEST
+    const underHalfPath = join(dir, "interim_under.jsonl");
+    writeFileSync(underHalfPath, allRows.filter((r) => Number(r.cluster.split("-")[1]) < 5).map((r) => JSON.stringify(r)).join("\n") + "\n");
+    const errUnderHalf: string[] = [];
+    expect(await dtuCli(["score", underHalfPath, "--interim", "--planned-units", "24", "--json"], { out: () => {}, err: (s) => errUnderHalf.push(s) })).toBe(2);
+    expect(errUnderHalf.join("")).toContain("exact half-N");
+
+    const overHalfPath = join(dir, "interim_over.jsonl");
+    writeFileSync(overHalfPath, allRows.filter((r) => Number(r.cluster.split("-")[1]) < 7).map((r) => JSON.stringify(r)).join("\n") + "\n");
+    const errOverHalf: string[] = [];
+    expect(await dtuCli(["score", overHalfPath, "--interim", "--planned-units", "24", "--json"], { out: () => {}, err: (s) => errOverHalf.push(s) })).toBe(2);
+    expect(errOverHalf.join("")).toContain("exact half-N");
+
+    // Odd planned_units=25 also requires exact round(0.5 * 25) = 13 (12 and 14 rejected, 13 accepted — matching final validator)
+    const errOddUnder: string[] = [];
+    expect(await dtuCli(["score", interimScoresPath, "--interim", "--planned-units", "25", "--json"], { out: () => {}, err: (s) => errOddUnder.push(s) })).toBe(2);
+    expect(errOddUnder.join("")).toContain("exact half-N");
+    const errOddOver: string[] = [];
+    expect(await dtuCli(["score", overHalfPath, "--interim", "--planned-units", "25", "--json"], { out: () => {}, err: (s) => errOddOver.push(s) })).toBe(2);
+    expect(errOddOver.join("")).toContain("exact half-N");
+    const odd13Path = join(dir, "interim_odd13.jsonl");
+    const odd13Ids = new Set([...new Set(allRows.map((r) => r.unit_id))].slice(0, 13));
+    writeFileSync(odd13Path, allRows.filter((r) => odd13Ids.has(r.unit_id)).map((r) => JSON.stringify(r)).join("\n") + "\n");
+    const outOdd13: string[] = [];
+    expect(await dtuCli(["score", odd13Path, "--interim", "--planned-units", "25", "--json"], { out: (s) => outOdd13.push(s), err: () => {} })).toBe(0);
+
     const outInterim: string[] = [];
     expect(await dtuCli(["score", interimScoresPath, "--interim", "--planned-units", "24", "--json"], { out: (s) => outInterim.push(s), err: () => {} })).toBe(0);
     const interimReportPath = join(dir, "interim_report.json");

@@ -50,7 +50,7 @@ No API keys are required to verify the harness, scorer, Docker images, and bundl
 
 ```bash
 # Run unit tests for the scorer, CLI, and Bretz/Maurer graphical gate
-bun test tests/scoring/dtu/ tests/runner/stats/graphical-gate.test.ts
+bun test tests/scoring/dtu/ tests/dtu/ tests/runner/stats/graphical-gate.test.ts
 
 # Keyless end-to-end pipeline check (zero paid API calls)
 bin/gstack-evals dtu dryrun

@@ -952,8 +952,8 @@ describe("dtu stage0 runner branches (keyless injected backend)", () => {
     expect(dilutedVerdict.verdict).toBe("FAIL");
     expect(dilutedVerdict.reasons.join(" ")).toContain("ceiling");
 
-    // Transient backend.runSession error records infra_failure row and still writes run-manifest.json scores_sha256 (adv#1)
-    let crashOnce = true;
+    // Caught backend.runSession error reserves effectiveSessionCapMicros, halts further dispatch, and still writes run-manifest.json scores_sha256
+    let crashDispatchCount = 0;
     const crashRes = await runDtuStage0({
       unitsDir,
       outDir: mkTmp(),
@@ -961,18 +961,20 @@ describe("dtu stage0 runner branches (keyless injected backend)", () => {
       backend: {
         setup: () => baseBackend.setup(),
         teardown: () => baseBackend.teardown(),
-        async runSession(args) {
-          if (crashOnce) {
-            crashOnce = false;
-            throw new Error("simulated transient docker error");
-          }
-          return baseBackend.runSession(args);
+        async runSession() {
+          crashDispatchCount++;
+          throw new Error("simulated transient docker error");
         },
       },
     });
+    expect(crashDispatchCount).toBe(1);
+    expect(crashRes.records).toHaveLength(1);
     expect(crashRes.verdict?.verdict).toBe("INCOMPLETE");
     expect(crashRes.records[0]?.outcomes).toContain("infra_failure");
     expect(crashRes.records[0]?.cost.meter_exact).toBe(false);
+    expect(crashRes.records[0]?.cost.stage_a_usd).toBe(0);
+    expect(crashRes.records[0]?.cost.total_usd).toBe(0);
+    expect(crashRes.records[0]?.cost.unreconciled_reservation_usd).toBe(STAGE0_MAX_SESSION_USD);
     const crashManifest = JSON.parse(readFileSync(crashRes.run_manifest_path, "utf8")) as Record<string, unknown>;
     expect(typeof crashManifest.scores_sha256).toBe("string");
 

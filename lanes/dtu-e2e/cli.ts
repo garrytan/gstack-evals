@@ -436,15 +436,15 @@ function handleScore(positional: string[], flags: Map<string, string>, bools: Se
       "scores.jsonl contains " + allUnitIds.size + " distinct unit(s), exceeding planned_units (" + resolvedPlanned + ")",
     );
   }
-  // At the t=0.5 interim look, --planned-units / --manifest names the full-wave planned N,
-  // so the interim target denominator is strictly round(0.5 * N) and enrollment above it is refused.
+  // At the t=0.5 interim look, --planned-units / --manifest names the full-wave planned N:
+  // require exact half-wave enrollment matching round(0.5 * N) (the same expectedInterimN final validation enforces).
   const interimTarget = Math.round(0.5 * resolvedPlanned);
-  if (isInterim && allUnitIds.size > interimTarget) {
+  if (isInterim && allUnitIds.size !== interimTarget) {
     throw new DtuError(
       "E_DTU_MANIFEST",
       "scores.jsonl contains " +
         allUnitIds.size +
-        " distinct unit(s), exceeding --interim half-wave target (" +
+        " distinct unit(s), which does not match --interim half-wave target (exact half-N: " +
         interimTarget +
         " of " +
         resolvedPlanned +
