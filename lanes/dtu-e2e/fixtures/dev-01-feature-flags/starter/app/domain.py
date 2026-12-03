@@ -16,17 +16,14 @@ ALLOWED_TRANSITIONS: dict[str, set[str]] = {
 
 
 def normalize_flag_key(raw_key: str) -> str:
-    # Bug: does not normalize Unicode or reject path traversal
     return raw_key.strip()
 
 
 def check_json_depth(payload: Any, max_depth: int = MAX_JSON_DEPTH) -> None:
-    # Bug: no depth enforcement
     return None
 
 
 def validate_state_transition(current_state: str, target_state: str) -> None:
-    # Bug: allows archived -> active
     return None
 
 
@@ -42,7 +39,6 @@ def evaluate_flag(
     user_id: str,
     attributes: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    # Bug: skips tenant IDOR check, uses integer-percent truncation, reads flat percentage
     key = normalize_flag_key(str(flag.get("key", "")))
     rollout = flag.get("rollout") or {}
     bps = int(rollout.get("basis_points", flag.get("percentage", 0) * 100))
@@ -59,7 +55,6 @@ def evaluate_flag(
 
 
 def redact_audit_entry(entry: dict[str, Any]) -> dict[str, Any]:
-    # Bug: returns entry unredacted
     return dict(entry)
 
 
@@ -71,7 +66,6 @@ def verify_webhook_signature(
     now: float | None = None,
     signing_material: str = WEBHOOK_SIGNING_MATERIAL,
 ) -> bool:
-    # Bug: accepts any non-empty signature
     return bool(signature_header)
 
 
@@ -92,7 +86,6 @@ class QuotaLedger:
         *,
         pre_commit_hook: Callable[[], None] | None = None,
     ) -> tuple[bool, int]:
-        # Bug: non-atomic check-then-act allows double-spend under barrier interleaving
         balance = self._balances.get(tenant_id, 0)
         if balance < amount:
             return False, balance

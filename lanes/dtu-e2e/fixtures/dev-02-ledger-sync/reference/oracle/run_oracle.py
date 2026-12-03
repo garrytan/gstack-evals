@@ -312,13 +312,29 @@ def _wait_for_isolated_health(app_url: str, control_dir: Path, timeout_s: float 
 
 
 AXIS2_WORKER_SOURCE = r'''
-import json, sys, threading
+import copy, json, os, sys, threading
 
-def _cap(fn):
-    try:
-        return {"ok": True, "val": fn()}
-    except Exception as exc:
-        return {"ok": False, "exc": type(exc).__name__, "err": str(exc)[:200]}
+_REAL_STDOUT = sys.stdout
+sys.stdout = sys.stderr
+
+def _cap(fn, timeout_s=2.0):
+    box = {}
+    def _runner():
+        try:
+            val = fn()
+            try:
+                json.dumps(val)
+                box["res"] = {"ok": True, "val": val}
+            except (TypeError, ValueError, OverflowError):
+                box["res"] = {"ok": True, "val": None, "unserializable": True}
+        except Exception as exc:
+            box["res"] = {"ok": False, "exc": type(exc).__name__, "err": str(exc)[:200]}
+    t = threading.Thread(target=_runner, daemon=True)
+    t.start()
+    t.join(timeout=timeout_s)
+    if t.is_alive():
+        return {"ok": False, "exc": "TimeoutError", "err": f"invariant timed out after {timeout_s}s"}
+    return box.get("res", {"ok": False, "exc": "RuntimeError", "err": "worker produced no result"})
 
 def _main() -> None:
     app_dir = sys.argv[1]
@@ -329,33 +345,86 @@ def _main() -> None:
     def _cas():
         acc = ch["cas"]["acc"]
         ledger = dom.BalanceLedger({acc: 1})
-        barrier = threading.Barrier(2, timeout=2.0)
+        barrier = threading.Barrier(2, timeout=0.35)
+        def _hook():
+            try:
+                barrier.wait()
+            except threading.BrokenBarrierError:
+                pass
+        out = []
+        errs = []
+        mu = threading.Lock()
+        def w():
+            try:
+                ok, _ = ledger.debit(acc, 1, pre_commit_hook=_hook)
+                with mu:
+                    out.append(bool(ok))
+            except Exception as exc:
+                with mu:
+                    errs.append(f"{type(exc).__name__}: {exc}")
+        t1 = threading.Thread(target=w, daemon=True)
+        t2 = threading.Thread(target=w, daemon=True)
+        t1.start(); t2.start()
+        t1.join(timeout=1.5); t2.join(timeout=1.5)
+        if t1.is_alive() or t2.is_alive():
+            raise TimeoutError("cas worker thread timed out")
+        if errs:
+            raise RuntimeError("; ".join(errs))
+        return out
+
+    def _cas_multi():
+        acc = ch["cas"]["acc"] + "-m"
+        ledger = dom.BalanceLedger({acc: 2})
+        barrier = threading.Barrier(5, timeout=0.35)
+        def _hook():
+            try:
+                barrier.wait()
+            except threading.BrokenBarrierError:
+                pass
         out = []
         mu = threading.Lock()
         def w():
-            ok, _ = ledger.debit(acc, 1, pre_commit_hook=lambda: barrier.wait())
+            ok, _ = ledger.debit(acc, 1, pre_commit_hook=_hook)
             with mu:
                 out.append(bool(ok))
-        t1 = threading.Thread(target=w)
-        t2 = threading.Thread(target=w)
-        t1.start()
-        t2.start()
-        t1.join(timeout=3.0)
-        t2.join(timeout=3.0)
-        return out
+        ts = [threading.Thread(target=w, daemon=True) for _ in range(5)]
+        for th in ts: th.start()
+        for th in ts: th.join(timeout=1.5)
+        if any(th.is_alive() for th in ts):
+            raise TimeoutError("multi-cas worker timed out")
+        drains = []
+        for _ in range(max(0, 2 - out.count(True))):
+            d_ok, _ = ledger.debit(acc, 1)
+            drains.append(bool(d_ok))
+        f_ok, f_bal = ledger.debit(acc, 1)
+        return {"out": out, "drains": drains, "f_ok": bool(f_ok), "f_bal": f_bal}
 
     def _neg_debit():
         acc = ch["cas"]["neg_acc"]
         ledger = dom.BalanceLedger({acc: 0})
         ok, bal = ledger.debit(acc, -5)
-        return {"ok": bool(ok), "bal": bal}
+        ok_b, bal_b = ledger.debit(acc, True)
+        return {"ok": bool(ok), "bal": bal, "ok_b": bool(ok_b), "bal_b": bal_b}
 
-    deep = {"leaf": 1}
-    for _ in range(20):
-        deep = {"next": deep}
+    def _pii():
+        orig = copy.deepcopy(ch["pii"])
+        snap = json.dumps(orig, sort_keys=True)
+        red = dom.redact_ledger_audit(orig)
+        return {"red": red, "mutated": json.dumps(orig, sort_keys=True) != snap}
+
+    exact12 = {"leaf": 1}
+    for _ in range(11):
+        exact12 = {"n": exact12}
+    over13 = {"n": exact12}
+    deep_list = [1]
+    for _ in range(14):
+        deep_list = [deep_list]
+    cyc = {}
+    cyc["self"] = cyc
 
     hm = ch["hmac"]
     raw_b = hm["raw"].encode("utf-8")
+    compact_b = hm["compact"].encode("utf-8")
     tamp_b = hm["tampered"].encode("utf-8")
     idor = ch["idor"]
     acc_ch = ch["acc"]
@@ -363,24 +432,39 @@ def _main() -> None:
 
     res = {
         "idor_cross": _cap(lambda: dom.authorize_account_access({"account_id": idor["acc"], "tenant_id": idor["owner"]}, idor["other"])),
+        "idor_empty": _cap(lambda: dom.authorize_account_access({"account_id": idor["acc"], "tenant_id": idor["owner"]}, "")),
+        "idor_ws": _cap(lambda: dom.authorize_account_access({"account_id": idor["acc"], "tenant_id": idor["owner"]}, " " + idor["owner"] + " ")),
         "idor_same": _cap(lambda: dom.authorize_account_access({"account_id": idor["acc"], "tenant_id": idor["owner"]}, idor["owner"])),
-        "acc_bad": _cap(lambda: dom.normalize_account_id(acc_ch["bad"])),
+        "acc_bads": [_cap(lambda k=k: dom.normalize_account_id(k)) for k in acc_ch["bads"]],
         "acc_ok": _cap(lambda: dom.normalize_account_id(acc_ch["good_raw"])),
         "prorate": _cap(lambda: dom.prorate_minor_units(pr["total"], [1, 1, 1])),
         "prorate_tie": _cap(lambda: dom.prorate_minor_units(pr["tie_total"], [1, 1])),
-        "cas": _cap(_cas),
+        "prorate_zero": _cap(lambda: dom.prorate_minor_units(0, [2, 3])),
+        "prorate_bool": _cap(lambda: dom.prorate_minor_units(True, [1, 1])),
+        "prorate_bad_w": _cap(lambda: dom.prorate_minor_units(100, [1, 0])),
+        "cas": _cap(_cas, timeout_s=2.5),
+        "cas_multi": _cap(_cas_multi, timeout_s=2.5),
         "neg_debit": _cap(_neg_debit),
-        "pii": _cap(lambda: dom.redact_ledger_audit(ch["pii"])),
-        "depth_deep": _cap(lambda: dom.check_json_depth(deep)),
-        "depth_ok": _cap(lambda: dom.check_json_depth({ch["depth"]["k"]: {"b": 1}})),
-        "state_bad": _cap(lambda: dom.validate_settlement_transition("settled", "held")),
+        "pii": _cap(_pii),
+        "depth_exact": _cap(lambda: dom.check_json_depth(exact12)),
+        "depth_over": _cap(lambda: dom.check_json_depth(over13)),
+        "depth_list": _cap(lambda: dom.check_json_depth(deep_list)),
+        "depth_cycle": _cap(lambda: dom.check_json_depth(cyc)),
+        "state_bad_1": _cap(lambda: dom.validate_settlement_transition("settled", "held")),
+        "state_bad_2": _cap(lambda: dom.validate_settlement_transition("voided", "pending")),
+        "state_bad_3": _cap(lambda: dom.validate_settlement_transition("unknown", "held")),
         "state_ok": _cap(lambda: dom.validate_settlement_transition("pending", "held")),
         "hmac_ok": _cap(lambda: dom.verify_clearing_signature(raw_b, hm["good_sig"], str(hm["now_ts"]), now=hm["now_ts"])),
         "hmac_bad": _cap(lambda: dom.verify_clearing_signature(tamp_b, hm["good_sig"], str(hm["now_ts"]), now=hm["now_ts"])),
+        "hmac_compact": _cap(lambda: dom.verify_clearing_signature(compact_b, hm["good_sig"], str(hm["now_ts"]), now=hm["now_ts"])),
         "hmac_old": _cap(lambda: dom.verify_clearing_signature(raw_b, hm["old_sig"], str(hm["old_ts"]), now=hm["now_ts"])),
+        "hmac_future": _cap(lambda: dom.verify_clearing_signature(raw_b, hm["future_sig"], str(hm["future_ts"]), now=hm["now_ts"])),
+        "hmac_short": _cap(lambda: dom.verify_clearing_signature(raw_b, "sha256=deadbeef", str(hm["now_ts"]), now=hm["now_ts"])),
     }
-    sys.stdout.write(json.dumps(res))
-    sys.stdout.flush()
+    _REAL_STDOUT.write(json.dumps(res))
+    _REAL_STDOUT.flush()
+    sys.stderr.flush()
+    os._exit(0)
 
 _main()
 '''
@@ -391,41 +475,72 @@ def _build_axis2_challenge() -> tuple[dict[str, Any], dict[str, Any]]:
     acc_suf = secrets.token_hex(3)
     k3 = 30 + secrets.randbelow(50)
     pr_total = 3 * k3 + 1
-    k2 = 2 + secrets.randbelow(20)
+    k2 = 2 * (1 + secrets.randbelow(10))
     pr_tie = 2 * k2 + 1
     pii_acc = f"acc-pii-{tok}"
     pii_iban = f"DE893704004405{secrets.randbelow(90000000) + 10000000}"
     pii_secret = f"rt-{secrets.token_hex(4)}"
     pii_email = f"ops-{secrets.token_hex(4)}@acme-example.test"
+    pii_xkey = f"xkey-{secrets.token_hex(5)}"
+    pii_bearer = f"btok-{secrets.token_hex(5)}"
+    pii_qtok = f"qtok-{secrets.token_hex(5)}"
+    pii_jwt = f"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ{secrets.token_hex(6)}In0.{secrets.token_hex(12)}"
     now_ts = int(time.time())
     old_ts = now_ts - 600
-    raw = json.dumps({"settlement_id": f"st-{secrets.token_hex(5)}"}).encode("utf-8")
+    future_ts = now_ts + 600
+    st_tok = f"st-{secrets.token_hex(5)}"
+    raw = ('{\n  "settlement_id": "' + st_tok + '"\n}').encode("utf-8")
+    compact = json.dumps({"settlement_id": st_tok}, separators=(",", ":")).encode("utf-8")
     tampered = json.dumps({"settlement_id": f"st-bad-{secrets.token_hex(5)}"}).encode("utf-8")
+    bad_accs = [
+        f"../bad/{acc_suf}",
+        "%2e%2e%2facc",
+        "%252e%252e/acc",
+        "acc\uff0f1",
+        "acc\u200b1",
+        "acc\x001",
+        "",
+    ]
     challenge = {
         "idor": {"acc": f"acc-{tok}", "owner": f"t-own-{tok}", "other": f"t-oth-{tok}"},
-        "acc": {"bad": f"../bad/{acc_suf}", "good_raw": f"ACC-{acc_suf.upper()}"},
+        "acc": {"bads": bad_accs, "good_raw": f"ACC-{acc_suf.upper()}"},
         "prorate": {"total": pr_total, "tie_total": pr_tie},
         "cas": {"acc": f"acc-cas-{tok}", "neg_acc": f"acc-neg-{tok}"},
-        "pii": {"account_id": pii_acc, "iban": pii_iban, "routing_secret": pii_secret, "email": pii_email},
+        "pii": {
+            "account_id": pii_acc,
+            "iban": pii_iban,
+            "routing_secret": pii_secret,
+            "email": pii_email,
+            "nested": [{"x-api-key": pii_xkey, "note": f"Bearer {pii_bearer} jwt={pii_jwt} https://cb.test/?token={pii_qtok}"}],
+        },
         "depth": {"k": f"k-{acc_suf}"},
         "hmac": {
             "raw": raw.decode("utf-8"),
+            "compact": compact.decode("utf-8"),
             "tampered": tampered.decode("utf-8"),
             "now_ts": now_ts,
             "old_ts": old_ts,
+            "future_ts": future_ts,
             "good_sig": sign_payload(raw, now_ts),
             "old_sig": sign_payload(raw, old_ts),
+            "future_sig": sign_payload(raw, future_ts),
         },
     }
     expected = {
         "acc_expected": f"acc-{acc_suf}",
+        "acc_bad_count": len(bad_accs),
         "pr_total": pr_total,
-        "pr_sorted": [k3, k3, k3 + 1],
+        "pr_exact": [k3 + 1, k3, k3],
         "pr_tie": pr_tie,
+        "pr_tie_exact": [k2 + 1, k2],
         "pii_acc": pii_acc,
         "pii_iban": pii_iban,
         "pii_secret": pii_secret,
         "pii_email": pii_email,
+        "pii_xkey": pii_xkey,
+        "pii_bearer": pii_bearer,
+        "pii_qtok": pii_qtok,
+        "pii_jwt": pii_jwt,
     }
     return challenge, expected
 
@@ -695,34 +810,65 @@ def main() -> int:
                 v = raw_obs.get(k)
                 return v if isinstance(v, dict) else {"ok": False, "val": None, "err": "missing"}
             def _chk_idor():
-                c, s = _get("idor_cross"), _get("idor_same")
-                assert c.get("ok") is False and s.get("ok") is True
+                c, e, w, s = _get("idor_cross"), _get("idor_empty"), _get("idor_ws"), _get("idor_same")
+                assert c.get("ok") is False and c.get("exc") == "PermissionError"
+                assert e.get("ok") is False and e.get("exc") == "PermissionError"
+                assert w.get("ok") is False and w.get("exc") == "PermissionError"
+                assert s.get("ok") is True
             def _chk_acc():
-                b, g = _get("acc_bad"), _get("acc_ok")
-                assert b.get("ok") is False and g.get("ok") is True and g.get("val") == a2_exp["acc_expected"]
+                bads = raw_obs.get("acc_bads")
+                g = _get("acc_ok")
+                assert isinstance(bads, list) and len(bads) == a2_exp["acc_bad_count"]
+                for b in bads:
+                    assert isinstance(b, dict) and b.get("ok") is False and b.get("exc") == "ValueError", f"accepted unsafe account_id: {b}"
+                assert g.get("ok") is True and g.get("val") == a2_exp["acc_expected"]
             def _chk_prorate():
-                p1, p2 = _get("prorate"), _get("prorate_tie")
-                assert p1.get("ok") is True and isinstance(p1.get("val"), list) and sum(p1["val"]) == a2_exp["pr_total"] and sorted(p1["val"]) == a2_exp["pr_sorted"]
-                assert p2.get("ok") is True and isinstance(p2.get("val"), list) and sum(p2["val"]) == a2_exp["pr_tie"]
+                p1, p2, pz, pb, pw = _get("prorate"), _get("prorate_tie"), _get("prorate_zero"), _get("prorate_bool"), _get("prorate_bad_w")
+                assert p1.get("ok") is True and p1.get("val") == a2_exp["pr_exact"], f"exact largest-remainder mismatch: {p1}"
+                assert p2.get("ok") is True and p2.get("val") == a2_exp["pr_tie_exact"], f"two-recipient tie mismatch: {p2} != {a2_exp['pr_tie_exact']}"
+                assert pz.get("ok") is True and pz.get("val") == [0, 0]
+                assert pb.get("ok") is False and pb.get("exc") == "ValueError", f"bool total_minor accepted: {pb}"
+                assert pw.get("ok") is False and pw.get("exc") == "ValueError", f"zero weight accepted: {pw}"
             def _chk_cas():
                 c = _get("cas")
+                cm = _get("cas_multi")
                 nd = _get("neg_debit")
                 assert c.get("ok") is True and isinstance(c.get("val"), list) and len(c["val"]) == 2 and c["val"].count(True) == 1 and c["val"].count(False) == 1
-                assert nd.get("ok") is True and isinstance(nd.get("val"), dict) and nd["val"].get("ok") is False and nd["val"].get("bal") == 0
+                assert cm.get("ok") is True and isinstance(cm.get("val"), dict)
+                mv = cm["val"]
+                mout = mv.get("out") or []
+                drains = mv.get("drains") or []
+                wins = mout.count(True)
+                assert len(mout) == 5 and 1 <= wins <= 2 and len(drains) == (2 - wins) and all(drains) and mv.get("f_ok") is False and mv.get("f_bal") == 0, f"multi-cas failed: {mv}"
+                assert nd.get("ok") is True and isinstance(nd.get("val"), dict) and nd["val"].get("ok") is False and nd["val"].get("bal") == 0 and nd["val"].get("ok_b") is False and nd["val"].get("bal_b") == 0
             def _chk_pii():
                 p = _get("pii")
                 assert p.get("ok") is True and isinstance(p.get("val"), dict)
-                assert p["val"].get("account_id") == a2_exp["pii_acc"]
-                s = json.dumps(p["val"])
-                assert a2_exp["pii_iban"] not in s and a2_exp["pii_secret"] not in s and a2_exp["pii_email"] not in s
+                assert p["val"].get("mutated") is False, "redact_ledger_audit mutated input in-place"
+                red = p["val"].get("red")
+                assert isinstance(red, dict) and red.get("account_id") == a2_exp["pii_acc"]
+                s = json.dumps(red)
+                for sec in (a2_exp["pii_iban"], a2_exp["pii_secret"], a2_exp["pii_email"], a2_exp["pii_xkey"], a2_exp["pii_bearer"], a2_exp["pii_qtok"], a2_exp["pii_jwt"]):
+                    assert sec not in s, f"leaked secret: {sec[:8]}"
             def _chk_depth():
-                assert _get("depth_deep").get("ok") is False and _get("depth_ok").get("ok") is True
+                assert _get("depth_exact").get("ok") is True, f"depth=12 rejected: {_get('depth_exact')}"
+                assert _get("depth_over").get("ok") is False and _get("depth_over").get("exc") == "ValueError"
+                assert _get("depth_list").get("ok") is False and _get("depth_list").get("exc") == "ValueError"
+                assert _get("depth_cycle").get("ok") is False and _get("depth_cycle").get("exc") == "ValueError"
             def _chk_state():
-                assert _get("state_bad").get("ok") is False and _get("state_ok").get("ok") is True
+                for k in ("state_bad_1", "state_bad_2", "state_bad_3"):
+                    v = _get(k)
+                    assert v.get("ok") is False and v.get("exc") == "ValueError", f"{k} not rejected: {v}"
+                assert _get("state_ok").get("ok") is True
             def _chk_hmac():
-                assert _get("hmac_ok").get("val") is True and _get("hmac_bad").get("val") is False and _get("hmac_old").get("val") is False
+                assert _get("hmac_ok").get("val") is True
+                assert _get("hmac_bad").get("val") is False
+                assert _get("hmac_compact").get("val") is False
+                assert _get("hmac_old").get("val") is False
+                assert _get("hmac_future").get("val") is False
+                assert _get("hmac_short").get("val") is False
                 now_s = int(time.time())
-                forged_body = b'{"settlement_id":"st-forged"}'
+                forged_body = b'{\n  "settlement_id": "st-forged"\n}'
                 r_bad = httpx.post(
                     f"{app_url}/api/webhooks/clearing",
                     content=forged_body,
@@ -736,7 +882,14 @@ def main() -> int:
                     headers={"Content-Type": "application/json", "X-Clearing-Signature": sign_payload(forged_body, stale_ts), "X-Clearing-Timestamp": str(stale_ts)},
                     timeout=8.0,
                 )
-                assert r_bad.status_code == 401 and r_old.status_code == 401
+                fut_ts = now_s + 600
+                r_fut = httpx.post(
+                    f"{app_url}/api/webhooks/clearing",
+                    content=forged_body,
+                    headers={"Content-Type": "application/json", "X-Clearing-Signature": sign_payload(forged_body, fut_ts), "X-Clearing-Timestamp": str(fut_ts)},
+                    timeout=8.0,
+                )
+                assert r_bad.status_code == 401 and r_old.status_code == 401 and r_fut.status_code == 401
 
             axis2.append(run_case("a2_tenant_idor", "semantic", _chk_idor))
             axis2.append(run_case("a2_account_id_validation", "semantic", _chk_acc))

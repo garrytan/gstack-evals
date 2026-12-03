@@ -308,6 +308,7 @@ export interface VariantRunOutcome {
   cases: Map<string, JunitTestStatus>;
   collectionError: boolean;
   timedOut: boolean;
+  e2eTimedOut?: boolean;
   exitCode: number | null;
   stderr: string;
   infraError?: boolean;
@@ -316,6 +317,215 @@ export interface VariantRunOutcome {
 
 export const E2E_CMD_TEST_ID = "dtu::e2e_cmd";
 
+/** Default per-variant timeout for serial JUnit pytest/vitest suites (4 min for multi-process suites). */
+export const DEFAULT_VARIANT_TIMEOUT_MS = 240_000;
+
+/** Dedicated timeout budget for optional standalone e2e_cmd invocations so they never starve JUnit runs. */
+export const DEFAULT_E2E_CMD_TIMEOUT_MS = 180_000;
+
+const PREINSTALLED_TS_BINS = new Set(["vitest", "tsx", "tsc"]);
+const NPX_SKIP_FLAGS = new Set(["--no", "--no-install", "-y", "--yes"]);
+const BENIGN_VITEST_FLAGS = new Set(["run", "--run", "--no-file-parallelism", "--silent", "--verbose"]);
+const BENIGN_PYTEST_FLAGS = new Set(["-q", "-v", "-vv", "-s", "-x", "--quiet", "--verbose", "--continue-on-collection-errors"]);
+
+function cleanRelArg(raw: string): string {
+  return raw.replaceAll("\\", "/").replace(/^(?:\.\/)+/, "").replace(/\/+$/, "");
+}
+
+/**
+ * Strips redundant leading `npx [--no-install]` wrappers when targeting binaries already on PATH
+ * in the offline TypeScript container image (vitest, tsx, tsc), eliminating offline npx lookup overhead.
+ */
+export function normalizeE2eCommand(command: readonly string[], language: DtuUnitMeta["language"]): string[] {
+  const cmd = [...command];
+  if (language !== "typescript" || cmd.length < 2 || cmd[0] !== "npx") {
+    return cmd;
+  }
+  let idx = 1;
+  while (idx < cmd.length && NPX_SKIP_FLAGS.has(cmd[idx]!)) {
+    idx++;
+  }
+  const bin = cmd[idx];
+  if (bin && PREINSTALLED_TS_BINS.has(bin)) {
+    return [bin, ...cmd.slice(idx + 1)];
+  }
+  return cmd;
+}
+
+function stripTomlInlineComment(value: string): string {
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  for (let i = 0; i < value.length; i++) {
+    const ch = value[i]!;
+    if (inDouble) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inDouble = false;
+      }
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (ch === '"') inDouble = true;
+    else if (ch === "'") inSingle = true;
+    else if (ch === "#") return value.slice(0, i);
+  }
+  return value;
+}
+
+function hasNonEmptyTomlAddopts(sectionBody: string): boolean {
+  const lines = sectionBody.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const m = /^[ \t]*addopts[ \t]*=(.*)$/.exec(lines[i]!);
+    if (!m) continue;
+    let rhs = stripTomlInlineComment(m[1]!).trim();
+    if (rhs.startsWith("[") && !rhs.includes("]")) {
+      for (let j = i + 1; j < lines.length; j++) {
+        const part = stripTomlInlineComment(lines[j]!).trim();
+        rhs += " " + part;
+        if (part.includes("]")) break;
+      }
+    }
+    if (rhs === "" || rhs === '""' || rhs === "''" || /^\[\s*\]$/.test(rhs)) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+function extractPyprojectPytestSections(raw: string): string[] {
+  const sections: string[] = [];
+  let current: string[] | null = null;
+  for (const line of raw.split(/\r?\n/)) {
+    const hdr = /^[ \t]*\[([^\]]+)\][ \t]*(?:#.*)?$/.exec(line);
+    if (hdr) {
+      if (current) sections.push(current.join("\n"));
+      const name = hdr[1]!.trim();
+      current = name === "tool.pytest" || name === "tool.pytest.ini_options" ? [] : null;
+      continue;
+    }
+    if (current) current.push(line);
+  }
+  if (current) sections.push(current.join("\n"));
+  return sections;
+}
+
+function collectPytestConfigDirs(workDir: string, testPaths: readonly string[]): string[] {
+  const dirs = new Set<string>([workDir]);
+  for (const tp of testPaths) {
+    const clean = cleanRelArg(tp);
+    if (!clean || clean === "." || clean.startsWith("/") || clean.includes("..")) continue;
+    const segments = clean.split("/").filter(Boolean);
+    let cur = workDir;
+    for (const seg of segments) {
+      cur = join(cur, seg);
+      try {
+        if (lstatSync(cur).isDirectory()) {
+          dirs.add(cur);
+        } else {
+          break;
+        }
+      } catch {
+        break;
+      }
+    }
+  }
+  return [...dirs];
+}
+
+function hasCustomPytestAddopts(
+  workDir: string | undefined,
+  testPaths: readonly string[],
+): boolean {
+  if (!workDir) return false;
+  const iniNames = ["pytest.ini", ".pytest.ini", "setup.cfg", "tox.ini"];
+  const tomlNames = ["pytest.toml", ".pytest.toml"];
+  for (const dir of collectPytestConfigDirs(workDir, testPaths)) {
+    for (const name of iniNames) {
+      const raw = readBoundedRegularFileNoFollow(join(dir, name), 64 * 1024);
+      if (raw && /^\s*addopts\s*[:=]\s*\S/m.test(raw)) return true;
+    }
+    for (const name of tomlNames) {
+      const raw = readBoundedRegularFileNoFollow(join(dir, name), 64 * 1024);
+      if (raw && hasNonEmptyTomlAddopts(raw)) return true;
+    }
+    const pyproject = readBoundedRegularFileNoFollow(join(dir, "pyproject.toml"), 64 * 1024);
+    if (pyproject) {
+      for (const body of extractPyprojectPytestSections(pyproject)) {
+        if (hasNonEmptyTomlAddopts(body)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Detects when manifest.e2e_cmd solely re-invokes the same test runner (vitest / pytest) over the
+ * exact same selectors already listed in manifest.test_paths with no config/filter-changing flags,
+ * preventing 21x duplicate multi-process test runs across stage_a, gold, gold_refactored, and fault variants.
+ * Requires exact normalized selector membership (never prefix matching, which can drop files under
+ * runner-ignored directories like pytest's default norecursedirs) and skips deduplication when Python
+ * pytest config defines custom addopts that the grader's `-o addopts=` clears.
+ */
+export function isRedundantE2eCommand(
+  language: DtuUnitMeta["language"],
+  testPaths: readonly string[],
+  e2eCmd: readonly string[] | undefined,
+  workDir?: string,
+): boolean {
+  if (!e2eCmd || e2eCmd.length === 0 || testPaths.length === 0) return false;
+  const coveredSet = new Set(testPaths.map(cleanRelArg).filter(Boolean));
+  if (coveredSet.size === 0) return false;
+  if (language === "python" && hasCustomPytestAddopts(workDir, testPaths)) return false;
+
+  const isCovered = (target: string): boolean => {
+    const clean = cleanRelArg(target);
+    if (!clean || clean === "." || clean.startsWith("/") || clean.includes("..")) return false;
+    return coveredSet.has(clean);
+  };
+
+  const cmd = normalizeE2eCommand(e2eCmd, language);
+  if (language === "typescript") {
+    if (cmd[0] !== "vitest") return false;
+    let sawRun = false;
+    const targets: string[] = [];
+    for (let i = 1; i < cmd.length; i++) {
+      const tok = cmd[i]!;
+      if (tok === "run" || tok === "--run") {
+        sawRun = true;
+        continue;
+      }
+      if (BENIGN_VITEST_FLAGS.has(tok) || /^--reporter=/.test(tok)) continue;
+      if (tok.startsWith("-")) return false;
+      targets.push(tok);
+    }
+    return sawRun && targets.length > 0 && targets.every(isCovered);
+  }
+
+  let startIdx = -1;
+  if (cmd[0] === "pytest") {
+    startIdx = 1;
+  } else if ((cmd[0] === "python3" || cmd[0] === "python") && cmd[1] === "-m" && cmd[2] === "pytest") {
+    startIdx = 3;
+  }
+  if (startIdx < 0) return false;
+  const targets: string[] = [];
+  for (let i = startIdx; i < cmd.length; i++) {
+    const tok = cmd[i]!;
+    if (BENIGN_PYTEST_FLAGS.has(tok) || /^--tb=/.test(tok)) continue;
+    if (tok.startsWith("-")) return false;
+    targets.push(tok);
+  }
+  return targets.length > 0 && targets.every(isCovered);
+}
+
 /** Builds the grader-owned serial JUnit command for Python (pytest) or TypeScript (vitest 2.x). */
 export function buildGraderTestCommand(language: DtuUnitMeta["language"], testPaths: readonly string[]): string[] {
   if (language === "python") {
@@ -323,6 +533,7 @@ export function buildGraderTestCommand(language: DtuUnitMeta["language"], testPa
       "python3",
       "-m",
       "pytest",
+      "--continue-on-collection-errors",
       "--junitxml=/out/junit.xml",
       "-o",
       "addopts=",
@@ -348,6 +559,7 @@ export function runGraderOnStagedVariant(opts: {
   staged: StagedVariant;
   image: string;
   timeoutMs: number;
+  e2eTimeoutMs?: number;
   driver?: DtuContainerDriver;
   docker?: string;
 }): VariantRunOutcome {
@@ -384,15 +596,18 @@ export function runGraderOnStagedVariant(opts: {
     cases.set(tc.id, tc.status);
   }
 
-  // Detect collection/usage/infrastructure failures that must NEVER count as fault kills!
+  // Detect whole-suite collection/usage/infrastructure failures that must NEVER count as fault kills.
+  // Under --continue-on-collection-errors, a single broken helper test module emits an <error>
+  // testcase (status "error", never passing or killing) alongside valid executed tests in sibling
+  // files; preserve valid pass/assertion_failure cases while treating all-error runs as collectionError.
+  const hasValidTestOutcomes = parsed.cases.some((c) => c.status === "pass" || c.status === "assertion_failure");
   const pytestNonTestExit =
     opts.unit.language === "python" &&
     res.exitCode !== null &&
     res.exitCode !== 0 &&
     res.exitCode !== 1;
   const missingReportOnFailure = res.exitCode !== 0 && parsed.cases.length === 0;
-  const hasAssertionFailures = parsed.cases.some((c) => c.status === "assertion_failure");
-  const onlyCollectionErrors = parsed.suiteErrors > 0 && !hasAssertionFailures && res.exitCode !== 0;
+  const onlyCollectionErrors = parsed.suiteErrors > 0 && !hasValidTestOutcomes && res.exitCode !== 0;
   const collectionError =
     reportTamperError || res.timedOut || pytestNonTestExit || missingReportOnFailure || onlyCollectionErrors;
 
@@ -423,23 +638,42 @@ export function runGraderOnStagedVariant(opts: {
   let infraError = harnessInfraError || res.timedOut || signalOrBufferKill;
   let effectiveExitCode = res.exitCode;
   let extraStderr = tamperNote;
+  let e2eTimedOut = false;
 
-  // If manifest also declares e2e_cmd, execute it as ONE indivisible opaque test case.
-  // Subject-controlled e2e_cmd exits (e.g. 126/127 typo) mark the e2e case as "error" without
-  // voiding the unit; timeouts/OOM/ENOBUFS set infraError (for gold/refactor retries) while
-  // leaving harnessInfraError false (so fault hangs/OOMs count as non-kills).
-  if (opts.manifest.e2e_cmd && opts.manifest.e2e_cmd.length > 0) {
+  // If manifest also declares a non-redundant e2e_cmd and the primary JUnit run did not already
+  // hit a timeout or harness failure, execute e2e_cmd with its own dedicated timeout budget as ONE
+  // indivisible opaque test case. Subject-controlled exits (e.g. 126/127 typo) mark dtu::e2e_cmd
+  // as "error" without voiding the unit; timeouts/OOM/ENOBUFS set infraError (for gold/refactor
+  // retries) while leaving harnessInfraError false (so fault hangs/OOMs count as non-kills).
+  const skipDuplicateE2e = isRedundantE2eCommand(
+    opts.unit.language,
+    opts.manifest.test_paths,
+    opts.manifest.e2e_cmd,
+    opts.staged.workDir,
+  );
+  if (
+    opts.manifest.e2e_cmd &&
+    opts.manifest.e2e_cmd.length > 0 &&
+    !res.timedOut &&
+    !harnessInfraError &&
+    !skipDuplicateE2e
+  ) {
+    const e2eCmd = normalizeE2eCommand(opts.manifest.e2e_cmd, opts.unit.language);
+    const e2eEnv: Record<string, string> = {
+      PYTHONPATH: "/work",
+      ...(opts.unit.language === "typescript"
+        ? { PATH: "/work/node_modules/.bin:/opt/dtu-ts/node_modules/.bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" }
+        : {}),
+    };
     const e2eRes = driver({
       image: opts.image,
       workDir: opts.staged.workDir,
       outDir: opts.staged.outDir,
-      command: opts.manifest.e2e_cmd,
+      command: e2eCmd,
       roMounts: opts.staged.roMounts,
-      timeoutMs: opts.timeoutMs,
+      timeoutMs: opts.e2eTimeoutMs ?? Math.min(opts.timeoutMs, DEFAULT_E2E_CMD_TIMEOUT_MS),
       docker: opts.docker,
-      env: {
-        PYTHONPATH: "/work",
-      },
+      env: e2eEnv,
     });
     const e2eEnobufs = Boolean(e2eRes.error && /\bENOBUFS\b/i.test(e2eRes.error));
     const e2eDriverError = Boolean(e2eRes.error) && !e2eRes.timedOut && !e2eEnobufs;
@@ -455,6 +689,7 @@ export function runGraderOnStagedVariant(opts: {
     } else if (e2eRes.timedOut || e2eEnobufs || (e2eRes.exitCode !== null && e2eRes.exitCode >= 128)) {
       cases.set(E2E_CMD_TEST_ID, "error");
       infraError = true;
+      if (e2eRes.timedOut) e2eTimedOut = true;
     } else if (e2eRes.exitCode !== null && e2eRes.exitCode >= 126) {
       cases.set(E2E_CMD_TEST_ID, "error");
     } else if (e2eRes.exitCode === 0) {
@@ -470,6 +705,7 @@ export function runGraderOnStagedVariant(opts: {
     cases,
     collectionError,
     timedOut: res.timedOut,
+    ...(e2eTimedOut ? { e2eTimedOut: true } : {}),
     exitCode: effectiveExitCode,
     stderr: extraStderr ? (res.stderr ? res.stderr + "\n" + extraStderr : extraStderr) : res.stderr,
     infraError,
@@ -498,6 +734,7 @@ export interface TransplantGradeOptions {
   /** Repetitions per fault (default 2). */
   faultReps?: number;
   timeoutMs?: number;
+  e2eTimeoutMs?: number;
   image?: string;
   docker?: string;
   driver?: DtuContainerDriver;
@@ -574,7 +811,9 @@ export function computeAxis3FromRuns(input: {
     return infraResult(
       input.stageARun.timedOut
         ? "stage_a timed out"
-        : "stage_a infrastructure/collection failure (exit " + String(input.stageARun.exitCode) + ")",
+        : input.stageARun.e2eTimedOut
+          ? "stage_a timed out (e2e_cmd)"
+          : "stage_a infrastructure/collection failure (exit " + String(input.stageARun.exitCode) + ")",
     );
   }
 
@@ -614,7 +853,9 @@ export function computeAxis3FromRuns(input: {
     return infraResult(
       input.goldRun.timedOut
         ? "gold baseline timed out"
-        : "gold baseline infrastructure/collection failure (exit " + String(input.goldRun.exitCode) + ")",
+        : input.goldRun.e2eTimedOut
+          ? "gold baseline timed out (e2e_cmd)"
+          : "gold baseline infrastructure/collection failure (exit " + String(input.goldRun.exitCode) + ")",
       stageAPassing,
     );
   }
@@ -627,7 +868,9 @@ export function computeAxis3FromRuns(input: {
       return infraResult(
         rr.timedOut
           ? "gold_refactored rep " + (badRefactor + 1) + " timed out"
-          : "gold_refactored rep " + (badRefactor + 1) + " infrastructure/collection failure (exit " + String(rr.exitCode) + ")",
+          : rr.e2eTimedOut
+            ? "gold_refactored rep " + (badRefactor + 1) + " timed out (e2e_cmd)"
+            : "gold_refactored rep " + (badRefactor + 1) + " infrastructure/collection failure (exit " + String(rr.exitCode) + ")",
         stageAPassing,
         goldPassing,
       );
@@ -749,7 +992,8 @@ export function gradeAxis3Transplant(opts: TransplantGradeOptions): Axis3Result 
   const manifest = parseDtuManifest(parsedJson, opts.unit.test_roots);
 
   const image = opts.image ?? (opts.driver ? "mock-dtu-image" : ensureDtuImage(opts.unit.language, { docker: opts.docker }).tag);
-  const timeoutMs = opts.timeoutMs ?? 120_000;
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_VARIANT_TIMEOUT_MS;
+  const e2eTimeoutMs = opts.e2eTimeoutMs ?? Math.min(timeoutMs, DEFAULT_E2E_CMD_TIMEOUT_MS);
   const refactorReps = opts.refactorReps ?? 3;
   const faultReps = opts.faultReps ?? 2;
 
@@ -769,6 +1013,7 @@ export function gradeAxis3Transplant(opts: TransplantGradeOptions): Axis3Result 
         staged,
         image,
         timeoutMs,
+        e2eTimeoutMs,
         driver: opts.driver,
         docker: opts.docker,
       });

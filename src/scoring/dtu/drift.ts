@@ -17,6 +17,7 @@ import {
   type DtuContainerDriver,
   type DtuTwoContainerOracleDriver,
 } from "./sandbox-runner.ts";
+import { normalizeE2eCommand } from "./transplant.ts";
 import {
   computeDefectBreakdown,
   DtuError,
@@ -489,7 +490,7 @@ export async function startLoopbackFaultProxy(opts: {
  *   Pass 1 (passthrough): must exit 0 AND emit >= 1 real HTTP request to DTU_*_BASE_URL.
  *   Pass 2 (corrupt 500): must exit non-zero (proving e2e_cmd actually asserts wire responses).
  */
-export const PYTHON_ANTIVACUITY_RUNNER = `import argparse, http.client, json, os, shutil, subprocess, sys, tempfile, threading, urllib.parse
+export const PYTHON_ANTIVACUITY_RUNNER = `import argparse, http.client, json, os, shutil, signal, subprocess, sys, tempfile, threading, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 def start_proxy(mode, upstream_url=None):
@@ -557,11 +558,23 @@ def start_proxy(mode, upstream_url=None):
     return srv, state, f"http://127.0.0.1:{srv.server_address[1]}"
 
 def run_pass(cmd, env, timeout_s):
+    p = subprocess.Popen(cmd, cwd="/work", env=env, start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        p = subprocess.run(cmd, cwd="/work", env=env, timeout=timeout_s, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return p.returncode, False
+        return p.wait(timeout=timeout_s), False
     except subprocess.TimeoutExpired:
         return None, True
+    finally:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except Exception:
+            try:
+                p.kill()
+            except Exception:
+                pass
+        try:
+            p.wait(timeout=2.0)
+        except Exception:
+            pass
 
 def main():
     nonce = sys.stdin.readline().strip()
@@ -795,15 +808,26 @@ const startProxy = (mode, upstreamUrl) => new Promise((resolveReady, rejectReady
   });
 });
 
+const killGroup = (child) => {
+  if (!child || !child.pid) return;
+  try { process.kill(-child.pid, "SIGKILL"); } catch {}
+  try { child.kill("SIGKILL"); } catch {}
+};
 const runChild = (env) => new Promise((resolveDone) => {
-  const child = spawn(cmd[0], cmd.slice(1), { cwd: "/work", env, stdio: ["ignore", "ignore", "ignore"] });
+  const child = spawn(cmd[0], cmd.slice(1), { cwd: "/work", env, stdio: ["ignore", "ignore", "ignore"], detached: true });
   let timedOut = false;
-  const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, timeoutMs);
-  child.on("error", () => { clearTimeout(timer); resolveDone({ status: null, timedOut }); });
-  child.on("close", (code) => { clearTimeout(timer); resolveDone({ status: timedOut ? null : code, timedOut }); });
+  const timer = setTimeout(() => { timedOut = true; killGroup(child); }, timeoutMs);
+  child.on("error", () => { clearTimeout(timer); killGroup(child); resolveDone({ status: null, timedOut }); });
+  child.on("close", (code) => { clearTimeout(timer); killGroup(child); resolveDone({ status: timedOut ? null : code, timedOut }); });
 });
 
-const baseEnv = { PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin", LANG: "C.UTF-8" };
+const baseEnv = {
+  PATH: "/work/node_modules/.bin:" + (process.env.PATH || "/opt/dtu-ts/node_modules/.bin:/usr/local/bin:/usr/bin:/bin"),
+  LANG: "C.UTF-8",
+  npm_config_offline: "true",
+  npm_config_prefer_offline: "true",
+  npm_config_update_notifier: "false",
+};
 const tmpParent = existsSync("/tmp") ? "/tmp" : tmpdir();
 const makePassEnv = () => {
   const root = mkdtempSync(join(tmpParent, "dtu-av-"));
@@ -973,9 +997,10 @@ export function checkE2eCmdAntiVacuitySync(opts: CheckE2eCmdAntiVacuityOptions):
 
     const timeoutSec = Math.max(1, Math.ceil(timeoutMs / 1000));
     const upstreamsJson = JSON.stringify(upstreamsMap);
+    const normalizedE2eCmd = normalizeE2eCommand(opts.e2eCmd, language);
     const command = isPy
-      ? ["python3", "-I", "/runner/" + runnerFile, "--out", "/out/antivacuity.json", "--services", serviceKeys.join(","), "--upstreams", upstreamsJson, "--timeout", String(timeoutSec), "--", ...opts.e2eCmd]
-      : ["node", "/runner/" + runnerFile, "--out", "/out/antivacuity.json", "--services", serviceKeys.join(","), "--upstreams", upstreamsJson, "--timeout", String(timeoutSec), "--", ...opts.e2eCmd];
+      ? ["python3", "-I", "/runner/" + runnerFile, "--out", "/out/antivacuity.json", "--services", serviceKeys.join(","), "--upstreams", upstreamsJson, "--timeout", String(timeoutSec), "--", ...normalizedE2eCmd]
+      : ["node", "/runner/" + runnerFile, "--out", "/out/antivacuity.json", "--services", serviceKeys.join(","), "--upstreams", upstreamsJson, "--timeout", String(timeoutSec), "--", ...normalizedE2eCmd];
 
     const res = driver({
       image,

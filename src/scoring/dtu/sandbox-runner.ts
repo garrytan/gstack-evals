@@ -608,6 +608,9 @@ export function runDtuOfflineContainer(opts: DtuContainerRunOptions): StepResult
     TMPDIR: opts.mountWorkReadOnly ? "/tmp" : workIn + "/.dtu-tmp",
     PYTHONDONTWRITEBYTECODE: "1",
     PYTHONNOUSERSITE: "1",
+    npm_config_offline: "true",
+    npm_config_prefer_offline: "true",
+    npm_config_update_notifier: "false",
     ...(opts.env ?? {}),
   };
   const { args: envArgs, clientEnv } = dockerEnvArgs(env);
@@ -624,6 +627,7 @@ export function runDtuOfflineContainer(opts: DtuContainerRunOptions): StepResult
     "run",
     ...(opts.input !== undefined ? ["-i"] : []),
     "--rm",
+    "--init",
     "--name",
     name,
     "--network",
@@ -652,7 +656,9 @@ export function runDtuOfflineContainer(opts: DtuContainerRunOptions): StepResult
     ...(opts.input !== undefined ? { input: opts.input } : {}),
   });
   const timedOut = (r.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT";
-  if (timedOut) spawnSync(docker, ["rm", "-f", name], { stdio: "ignore" });
+  if (timedOut || r.signal || r.error) {
+    spawnSync(docker, ["rm", "-f", name], { env: client, stdio: "ignore", timeout: 15_000 });
+  }
   return {
     exitCode: timedOut ? null : r.status,
     timedOut,
@@ -910,6 +916,7 @@ export function runTwoContainerOracle(opts: DtuTwoContainerOracleOptions): StepR
       [
         "run",
         "-d",
+        "--init",
         "--label",
         "gstack-evals.dtu=1",
         "--name",
@@ -952,7 +959,7 @@ export function runTwoContainerOracle(opts: DtuTwoContainerOracleOptions): StepR
         opts.unit.language === "python"
           ? ["python3", "-I", "-c", twinsReady.axis2_worker, "/work"]
           : ["node", "--import", "/opt/dtu-ts/node_modules/tsx/dist/esm/index.mjs", "-e", twinsReady.axis2_worker, "/work"];
-      const a2Timeout = Math.max(5_000, Math.min(25_000, deadline - Date.now()));
+      const a2Timeout = Math.max(5_000, Math.min(35_000, deadline - Date.now()));
       const a2Res = runDtuOfflineContainer({
         image: opts.image,
         workDir: opts.candidateWorkDir,

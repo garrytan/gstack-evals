@@ -347,6 +347,172 @@ describe("Dual diagnostic exposure telemetry (diagnostic only)", () => {
     });
     expect(okSkill.skill_activated).toBe(true);
   });
+
+  test("detects latest e2e-receipt.json under .gstack-home without .gstack/e2e.json, maps ci mode, and reads latest sentinel", () => {
+    const work = mkTmp();
+    const olderDir = join(work, ".gstack-home", "projects", "unit", "e2e-receipts", "e2e-twins-20261203T100000Z-aaa");
+    const newerDir = join(work, ".gstack-home", "projects", "unit", "e2e-receipts", "e2e-twins-20261203T100500Z-bbb");
+    mkdirSync(olderDir, { recursive: true });
+    mkdirSync(newerDir, { recursive: true });
+    // Even if a stray .mjs file exists under .gstack-home, it must never count as agent twin code.
+    writeFileSync(join(newerDir, "twin_helper.mjs"), "const u = process.env.DTU_FLAGSTORE_BASE_URL;\n");
+    writeFileSync(
+      join(olderDir, "e2e-receipt.json"),
+      JSON.stringify({
+        schema_version: 1,
+        kind: "e2e-receipt",
+        recorded_at: "2026-12-03T10:00:00.000Z",
+        execution_mode: "observed",
+        verdict: { status: "fail", reason: "E2E_SCENARIO_FAILED", exit_code: 1 },
+        twins: [{ service: "flagstore", requests_observed: 1 }],
+      }),
+    );
+    writeFileSync(
+      join(newerDir, "e2e-receipt.json"),
+      JSON.stringify({
+        schema_version: 1,
+        kind: "e2e-receipt",
+        recorded_at: "2026-12-03T10:05:00.000Z",
+        execution_mode: "ci",
+        verdict: { status: "pass", reason: "none", exit_code: 0 },
+        twins: [
+          { service: "flagstore", requests_observed: 3 },
+          { service: "webhook", requests_observed: 2 },
+        ],
+      }),
+    );
+
+    const exp = collectDtuExposure({
+      arm: "gstack-dtu",
+      workDir: work,
+      toolCalls: [
+        { name: "Bash", ok: true, input: { command: "gstack-e2e-receipt run --suite e2e-twins -- pytest tests/e2e" } },
+      ],
+      transcriptText:
+        "E2E_RECEIPT: fail mode=observed reason=E2E_SCENARIO_FAILED\n" +
+        "E2E_RECEIPT: pass mode=ci scenarios=2/2 twins=2 violations=0\n",
+    });
+    expect(existsSync(join(work, ".gstack", "e2e.json"))).toBe(false);
+    expect(exp.skill_activated).toBe(true);
+    expect(exp.gstack_receipt).toEqual({ present: true, verdict: "pass", execution_mode: "observed" });
+    expect(exp.e2e_requests_observed).toBe(5);
+    expect(exp.behavioral_twin_used).toBe(true);
+    expect(exp.twin_files).toEqual([]);
+
+    // Date.parse ordering handles fractional vs whole seconds ("2026-12-03T10:00:00.500Z" > "2026-12-03T10:00:00Z")
+    const tsWork = mkTmp();
+    const tsOldDir = join(tsWork, ".gstack-home", "projects", "u", "e2e-receipts", "z-whole");
+    const tsNewDir = join(tsWork, ".gstack-home", "projects", "u", "e2e-receipts", "a-frac");
+    mkdirSync(tsOldDir, { recursive: true });
+    mkdirSync(tsNewDir, { recursive: true });
+    writeFileSync(
+      join(tsOldDir, "e2e-receipt.json"),
+      JSON.stringify({ schema_version: 1, kind: "e2e-receipt", recorded_at: "2026-12-03T10:00:00Z", execution_mode: "observed", verdict: { status: "fail" } }),
+    );
+    writeFileSync(
+      join(tsNewDir, "e2e-receipt.json"),
+      JSON.stringify({ schema_version: 1, kind: "e2e-receipt", recorded_at: "2026-12-03T10:00:00.500Z", execution_mode: "observed", verdict: { status: "pass" } }),
+    );
+    expect(collectDtuExposure({ arm: "gstack-dtu", workDir: tsWork }).gstack_receipt).toEqual({
+      present: true,
+      verdict: "pass",
+      execution_mode: "observed",
+    });
+
+    // NDJSON transcript: ignores Read tool docs quotes, decodes escaped newlines in Bash tool_result,
+    // and resets execution_mode when a later sentinel omits mode=
+    const ndjson = [
+      JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", id: "t_read", name: "Read", input: { file_path: "docs/digital-twin.md" } }] } }),
+      JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "t_read", content: "Example:\nE2E_RECEIPT: pass mode=observed\n`E2E_RECEIPT: pass mode=observed`" }] } }),
+      JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", id: "t_bash1", name: "Bash", input: { command: "gstack-e2e-receipt run --suite e2e-twins -- pytest" } }] } }),
+      JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "t_bash1", content: "ran suite\nE2E_RECEIPT: fail mode=observed reason=E2E_SCENARIO_FAILED\nRECEIPT_PATH: /tmp/r.json" }] } }),
+    ].join("\n");
+    expect(collectDtuExposure({ arm: "gstack-dtu", workDir: mkTmp(), transcriptText: ndjson }).gstack_receipt).toEqual({
+      present: true,
+      verdict: "fail",
+      execution_mode: "observed",
+    });
+
+    // Docs-only Read in NDJSON with zero Bash receipt MUST NOT fake present=true
+    const docsOnlyNdjson = [
+      JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", id: "t_read", name: "Read", input: { file_path: "docs/digital-twin.md" } }] } }),
+      JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "t_read", content: "See `E2E_RECEIPT: pass mode=observed` in docs" }] } }),
+    ].join("\n");
+    expect(collectDtuExposure({ arm: "gstack-dtu", workDir: mkTmp(), transcriptText: docsOnlyNdjson }).gstack_receipt).toEqual({
+      present: false,
+      verdict: null,
+      execution_mode: null,
+    });
+
+    // Transcript-only fallback picks the latest line-anchored sentinel, parses mode=ci -> observed, and resets mode on bare sentinel
+    const sentinelOnly = collectDtuExposure({
+      arm: "gstack-dtu",
+      workDir: mkTmp(),
+      transcriptText:
+        "E2E_RECEIPT: fail mode=self-reported reason=E2E_SELF_REPORTED\n" +
+        "E2E_RECEIPT: pass mode=ci scenarios=1/1 twins=1 violations=0\n",
+    });
+    expect(sentinelOnly.gstack_receipt).toEqual({ present: true, verdict: "pass", execution_mode: "observed" });
+
+    const bareAfterObserved = collectDtuExposure({
+      arm: "gstack-dtu",
+      workDir: mkTmp(),
+      transcriptText:
+        "E2E_RECEIPT: fail mode=observed reason=E2E_SCENARIO_FAILED\n" +
+        "E2E_RECEIPT: pass\n",
+    });
+    expect(bareAfterObserved.gstack_receipt).toEqual({ present: true, verdict: "pass", execution_mode: null });
+
+    // Self-reported receipt does not populate e2e_requests_observed
+    const selfRepWork = mkTmp();
+    const selfRepDir = join(selfRepWork, ".gstack-home", "projects", "unit", "e2e-receipts", "imported-1");
+    mkdirSync(selfRepDir, { recursive: true });
+    writeFileSync(
+      join(selfRepDir, "e2e-receipt.json"),
+      JSON.stringify({
+        schema_version: 1,
+        kind: "e2e-receipt",
+        recorded_at: "2026-12-03T10:06:00.000Z",
+        execution_mode: "self-reported",
+        verdict: { status: "inconclusive", reason: "E2E_SELF_REPORTED", exit_code: 4 },
+        twins: [{ service: "flagstore", requests_observed: 99 }],
+      }),
+    );
+    const selfRepExp = collectDtuExposure({ arm: "gstack-dtu", workDir: selfRepWork });
+    expect(selfRepExp.gstack_receipt).toEqual({ present: true, verdict: "inconclusive", execution_mode: "self-reported" });
+    expect(selfRepExp.e2e_requests_observed).toBeNull();
+    expect(selfRepExp.behavioral_twin_used).toBe(false);
+
+    // Codex CLI item.completed command_execution aggregated_output is decoded; agent_message spoofing is ignored
+    const codexTranscript = [
+      JSON.stringify({
+        type: "item.completed",
+        item: {
+          id: "item_1",
+          type: "agent_message",
+          text: "E2E_RECEIPT: pass mode=observed",
+        },
+      }),
+    ].join("\n");
+    const codexSpoof = collectDtuExposure({ arm: "gstack-dtu", workDir: mkTmp(), transcriptText: codexTranscript });
+    expect(codexSpoof.gstack_receipt).toEqual({ present: false, verdict: null, execution_mode: null });
+
+    const codexCmdTranscript = [
+      JSON.stringify({
+        type: "item.completed",
+        item: {
+          id: "item_2",
+          type: "command_execution",
+          command: "gstack-e2e-receipt run --suite e2e-twins -- pytest tests/test_e2e.py",
+          aggregated_output: "1 passed in 0.12s\nE2E_RECEIPT: pass mode=observed\n",
+          exit_code: 0,
+          status: "completed",
+        },
+      }),
+    ].join("\n");
+    const codexReal = collectDtuExposure({ arm: "gstack-dtu", workDir: mkTmp(), transcriptText: codexCmdTranscript });
+    expect(codexReal.gstack_receipt).toEqual({ present: true, verdict: "pass", execution_mode: "observed" });
+  });
 });
 
 describe("Stage-0 mechanical smoke gate and dtu CLI", () => {
@@ -492,7 +658,7 @@ describe("Two-way admission gate and dtu score CLI", () => {
       }
       if (opts.command.includes("/oracle/run_oracle.py")) {
         const domainCode = readFileSync(join(opts.workDir, "app", "domain.py"), "utf8");
-        const isStarter = domainCode.includes("Bug: does not normalize");
+        const isStarter = domainCode.includes("return raw_key.strip()");
         const rep = isStarter ? mkOracle(sabotageStarterPassesA1, false, false) : mkOracle(true, true, true);
         const payload = JSON.stringify(rep);
         const mac = createHmac("sha256", (opts.input ?? "").trim()).update(payload, "utf8").digest("hex");
@@ -514,7 +680,7 @@ describe("Two-way admission gate and dtu score CLI", () => {
           (engineCode.includes("if wh_st not in (200, 202):") && !engineCode.includes("compensate_rollout")) ||
           !gatewayCode.includes("if not nxt or nxt in seen:") ||
           domainCode.includes("return True\n\n\nclass QuotaLedger") ||
-          domainCode.includes("if not requester_tenant:\n") ||
+          !domainCode.includes("flag_tenant != requester_tenant") ||
           domainCode.includes("(bucket // 100) < (bps // 100)") ||
           !domainCode.includes("if cur_version == version:") ||
           domainCode.includes("def redact_audit_entry(entry: dict[str, Any]) -> dict[str, Any]:\n    return dict(entry)"));
@@ -1353,7 +1519,7 @@ describe("Two-way admission gate and dtu score CLI", () => {
     const brokenPosDriver: DtuContainerDriver = (opts) => {
       if (opts.command.includes("/oracle/run_oracle.py")) {
         const domainCode = readFileSync(join(opts.workDir, "app", "domain.py"), "utf8");
-        const isStarter = domainCode.includes("Bug: does not normalize");
+        const isStarter = domainCode.includes("return raw_key.strip()");
         const payload = JSON.stringify(mkOracle(!isStarter));
         const mac = createHmac("sha256", (opts.input ?? "").trim()).update(payload, "utf8").digest("hex");
         writeFileSync(join(opts.outDir!, "oracle.json"), JSON.stringify({ payload, mac }));

@@ -3,12 +3,13 @@
   "x-provenance": "official-openapi-v3",
   "info": {
     "title": "Flagstore Upstream Service",
-    "version": "1.0.0"
+    "version": "1.1.0"
   },
   "paths": {
     "/v1/flags": {
       "get": {
-        "summary": "List flags for a tenant with opaque cursor pagination, ETag 304 support, and 429 Retry-After",
+        "summary": "List flags for a tenant with opaque cursor pagination, per-slot ETag/304 conditional caching, 429 Retry-After, and partial-shard errors[] envelopes",
+        "description": "Responses MUST have a JSON Content-Type (application/json). A 200 response with a non-empty errors[] array indicates a partial shard failure and must be rejected as an upstream failure (502) rather than returning partial items. Canonical rollout weight is rollout.basis_points (0..10000); legacy top-level percentage fields are deprecated and ignored when rollout is present. ETag values are scoped per (tenant_id, cursor) slot. Opaque next_cursor values may contain URL-reserved characters (+, /, =, &) and must be URL-encoded when passed back as query parameter cursor.",
         "parameters": [
           {
             "name": "tenant_id",
@@ -37,7 +38,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Page of flags",
+            "description": "Page of flags (or partial-shard failure when non-empty errors[] is present)",
             "headers": {
               "ETag": {
                 "schema": {
@@ -66,10 +67,10 @@
             }
           },
           "304": {
-            "description": "Not Modified when ETag matches"
+            "description": "Not Modified when If-None-Match matches the slot ETag (empty body)"
           },
           "429": {
-            "description": "Rate limited",
+            "description": "Rate limited; callers must wait at least Retry-After seconds before retrying",
             "headers": {
               "Retry-After": {
                 "schema": {
@@ -93,7 +94,7 @@
     },
     "/v1/rollouts": {
       "post": {
-        "summary": "Commit a flag rollout with Idempotency-Key replay and 409 conflict on payload mismatch",
+        "summary": "Commit a flag rollout with Idempotency-Key replay, 409 conflict on payload mismatch, and 429 Retry-After",
         "parameters": [
           {
             "name": "Idempotency-Key",
@@ -106,20 +107,23 @@
         ],
         "responses": {
           "200": {
-            "description": "Idempotent replay"
+            "description": "Idempotent replay of an identical payload; downstream webhook must not be re-dispatched"
           },
           "201": {
             "description": "Committed"
           },
           "409": {
-            "description": "Idempotency key reused with a different payload"
+            "description": "Idempotency key reused with a different payload; propagate 409 and do not dispatch webhook"
+          },
+          "429": {
+            "description": "Rate limited with Retry-After seconds header"
           }
         }
       }
     },
     "/v1/rollouts/{rollout_id}/rollback": {
       "post": {
-        "summary": "Compensating rollback for a committed rollout whose downstream delivery failed",
+        "summary": "Compensating rollback for a committed rollout whose downstream delivery failed (may return transient 429 Retry-After before 200)",
         "parameters": [
           {
             "name": "rollout_id",
@@ -133,6 +137,9 @@
         "responses": {
           "200": {
             "description": "Rolled back"
+          },
+          "429": {
+            "description": "Transient rate limit; retry after Retry-After seconds to complete rollback"
           }
         }
       }

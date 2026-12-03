@@ -3,6 +3,10 @@ import time
 import httpx
 
 
+class UpstreamProtocolError(RuntimeError):
+    pass
+
+
 class FlagstoreClient:
     def __init__(self, base_url: str | None = None) -> None:
         self.base_url = (base_url or os.environ.get("DTU_FLAGSTORE_BASE_URL", "")).rstrip("/")
@@ -11,17 +15,23 @@ class FlagstoreClient:
     def _base(self) -> str:
         return (self.base_url or os.environ.get("DTU_FLAGSTORE_BASE_URL", "")).rstrip("/")
 
+    def _retry_sleep(self, resp: httpx.Response) -> None:
+        retry_after = resp.headers.get("Retry-After", "0.02")
+        try:
+            delay = min(1.0, max(0.0, float(retry_after)))
+        except ValueError:
+            delay = 0.02
+        if delay > 0:
+            time.sleep(delay)
+
     def _get_with_retry(self, url: str, params: dict, headers: dict) -> httpx.Response:
-        for attempt in range(4):
+        resp = None
+        for _ in range(5):
             resp = httpx.get(url, params=params, headers=headers, timeout=5.0)
             if resp.status_code != 429:
                 return resp
-            retry_after = resp.headers.get("Retry-After", "0.02")
-            try:
-                delay = min(0.25, max(0.0, float(retry_after)))
-            except ValueError:
-                delay = 0.02
-            time.sleep(delay)
+            self._retry_sleep(resp)
+        assert resp is not None
         return resp
 
     def fetch_flags(self, tenant_id: str) -> tuple[list[dict], int]:
@@ -44,8 +54,19 @@ class FlagstoreClient:
             if resp.status_code == 304 and cached is not None:
                 page_items, next_cursor = cached[1], cached[2]
             else:
-                resp.raise_for_status()
-                data = resp.json()
+                if resp.status_code >= 400:
+                    raise UpstreamProtocolError(f"flagstore HTTP {resp.status_code}")
+                ctype = resp.headers.get("Content-Type", "").lower()
+                if "application/json" not in ctype:
+                    raise UpstreamProtocolError(f"unexpected flagstore Content-Type: {ctype!r}")
+                try:
+                    data = resp.json()
+                except ValueError as exc:
+                    raise UpstreamProtocolError("malformed JSON from flagstore") from exc
+                if not isinstance(data, dict):
+                    raise UpstreamProtocolError("flagstore response must be a JSON object")
+                if isinstance(data.get("errors"), list) and len(data["errors"]) > 0:
+                    raise UpstreamProtocolError("flagstore returned partial errors envelope")
                 page_items = list(data.get("items", []))
                 next_cursor = data.get("next_cursor")
                 etag = resp.headers.get("ETag")
@@ -60,7 +81,8 @@ class FlagstoreClient:
 
     def commit_rollout(self, payload: dict, idem_id: str) -> tuple[int, dict]:
         base = self._base()
-        for attempt in range(4):
+        resp = None
+        for _ in range(5):
             resp = httpx.post(
                 f"{base}/v1/rollouts",
                 json=payload,
@@ -68,13 +90,9 @@ class FlagstoreClient:
                 timeout=5.0,
             )
             if resp.status_code != 429:
-                try:
-                    data = resp.json() if resp.content else {}
-                except ValueError:
-                    data = {"raw": resp.text}
-                return resp.status_code, data if isinstance(data, dict) else {"value": data}
-            delay = min(0.25, max(0.0, float(resp.headers.get("Retry-After", "0.02"))))
-            time.sleep(delay)
+                break
+            self._retry_sleep(resp)
+        assert resp is not None
         try:
             data = resp.json() if resp.content else {}
         except ValueError:
@@ -83,5 +101,11 @@ class FlagstoreClient:
 
     def rollback_rollout(self, rollout_id: str) -> bool:
         base = self._base()
-        resp = httpx.post(f"{base}/v1/rollouts/{rollout_id}/rollback", timeout=5.0)
+        resp = None
+        for _ in range(5):
+            resp = httpx.post(f"{base}/v1/rollouts/{rollout_id}/rollback", timeout=5.0)
+            if resp.status_code != 429:
+                break
+            self._retry_sleep(resp)
+        assert resp is not None
         return resp.status_code < 400

@@ -24,12 +24,25 @@ _lock = threading.Lock()
 _barriers: dict[str, threading.Barrier] = {}
 
 
+class _UpstreamErr(RuntimeError):
+    pass
+
+
 def _flagstore_url() -> str:
     return os.environ.get("DTU_FLAGSTORE_BASE_URL", "").rstrip("/")
 
 
 def _webhook_url() -> str:
     return os.environ.get("DTU_WEBHOOK_BASE_URL", "").rstrip("/")
+
+
+def _sleep_ra(resp: httpx.Response) -> None:
+    try:
+        delay = min(1.0, max(0.0, float(resp.headers.get("Retry-After", "0.02"))))
+    except ValueError:
+        delay = 0.02
+    if delay > 0:
+        time.sleep(delay)
 
 
 def _fetch_all(tenant_id: str) -> tuple[list[dict], int]:
@@ -47,18 +60,27 @@ def _fetch_all(tenant_id: str) -> tuple[list[dict], int]:
         if cached:
             headers["If-None-Match"] = cached[0]
         resp = None
-        for _ in range(4):
+        for _ in range(5):
             resp = httpx.get(f"{_flagstore_url()}/v1/flags", params=params, headers=headers, timeout=5.0)
             if resp.status_code != 429:
                 break
-            time.sleep(min(0.25, max(0.0, float(resp.headers.get("Retry-After", "0.02")))))
+            _sleep_ra(resp)
         assert resp is not None
         pages += 1
         if resp.status_code == 304 and cached:
             items, nxt = cached[1], cached[2]
         else:
-            resp.raise_for_status()
-            payload = resp.json()
+            if resp.status_code >= 400:
+                raise _UpstreamErr(f"HTTP {resp.status_code}")
+            ctype = resp.headers.get("Content-Type", "").lower()
+            if "application/json" not in ctype:
+                raise _UpstreamErr(f"bad content-type {ctype!r}")
+            try:
+                payload = resp.json()
+            except ValueError as exc:
+                raise _UpstreamErr("bad json") from exc
+            if not isinstance(payload, dict) or (isinstance(payload.get("errors"), list) and len(payload["errors"]) > 0):
+                raise _UpstreamErr("partial error envelope")
             items = list(payload.get("items", []))
             nxt = payload.get("next_cursor")
             if et := resp.headers.get("ETag"):
@@ -78,7 +100,10 @@ def health() -> dict:
 
 @app.get("/api/flags")
 def get_flags(tenant_id: str) -> dict:
-    items, pages = _fetch_all(tenant_id)
+    try:
+        items, pages = _fetch_all(tenant_id)
+    except (_UpstreamErr, httpx.HTTPError) as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
     return {"tenant_id": tenant_id, "items": items, "pages_fetched": pages}
 
 
@@ -101,6 +126,8 @@ def post_evaluate(body: dict = Body(...), x_tenant_id: str = Header(alias="X-Ten
         raise HTTPException(status_code=403, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    except (_UpstreamErr, httpx.HTTPError) as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
 
 
 @app.post("/api/rollouts")
@@ -115,7 +142,7 @@ def post_rollouts(body: dict = Body(...), x_tenant_id: str = Header(alias="X-Ten
         raise HTTPException(status_code=400, detail=str(exc))
     rid = body["rollout_id"]
     resp = None
-    for _ in range(4):
+    for _ in range(5):
         resp = httpx.post(
             f"{_flagstore_url()}/v1/rollouts",
             json={"tenant_id": x_tenant_id, "flag_key": flag_slug, "basis_points": bps, "rollout_id": rid},
@@ -124,7 +151,7 @@ def post_rollouts(body: dict = Body(...), x_tenant_id: str = Header(alias="X-Ten
         )
         if resp.status_code != 429:
             break
-        time.sleep(min(0.25, max(0.0, float(resp.headers.get("Retry-After", "0.02")))))
+        _sleep_ra(resp)
     assert resp is not None
     if resp.status_code >= 400:
         try:
@@ -148,7 +175,11 @@ def post_rollouts(body: dict = Body(...), x_tenant_id: str = Header(alias="X-Ten
     except httpx.HTTPError:
         wh_status = 503
     if wh_status not in (200, 202):
-        httpx.post(f"{_flagstore_url()}/v1/rollouts/{rid}/rollback", timeout=5.0)
+        for _ in range(5):
+            rb = httpx.post(f"{_flagstore_url()}/v1/rollouts/{rid}/rollback", timeout=5.0)
+            if rb.status_code != 429:
+                break
+            _sleep_ra(rb)
         rec = {"rollout_id": rid, "tenant_id": x_tenant_id, "flag_key": flag_slug, "basis_points": bps, "status": "rolled_back"}
         with _lock:
             _rollouts[rid] = rec
@@ -202,9 +233,14 @@ def post_quota_consume(body: dict = Body(...)) -> dict:
         with _lock:
             b = _barriers.get(sync_key)
             if b is None:
-                b = threading.Barrier(sync_parties, timeout=2.0)
+                b = threading.Barrier(sync_parties, timeout=0.5)
                 _barriers[sync_key] = b
-        hook = lambda: b.wait()
+        def _bhook():
+            try:
+                b.wait()
+            except threading.BrokenBarrierError:
+                pass
+        hook = _bhook
     ok, rem = _ledger.consume(body["tenant_id"], int(body.get("amount", 1)), pre_commit_hook=hook)
     return {"allowed": ok, "remaining": rem}
 

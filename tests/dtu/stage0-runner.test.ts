@@ -140,7 +140,7 @@ describe("dtu stage0 pins, unforced prompts, and --dry-run", () => {
     expect(DTU_PINNED_CLAUDE_CODE_VERSION).toBe("2.1.314");
     expect(DTU_PINNED_GSTACK_SHAS["gstack-main"]).toBe("7706b2e40f1d765ee9bdada4382327e0b7e17391");
     expect(DTU_PINNED_GSTACK_SHAS["gstack-pr1"]).toBe("6293b11f50a2ee6ffec050ad69a0e677066a8e4f");
-    expect(DTU_PINNED_GSTACK_SHAS["gstack-dtu"]).toBe("1179ab341bd166ba74afbc1ed681b52ce8a3b716");
+    expect(DTU_PINNED_GSTACK_SHAS["gstack-dtu"]).toBe("01c3a8051d00abd4d27c8899c4db9e695d130f4b");
     expect(DTU_GSTACK_INSTALL_ARGS["gstack-dtu"]).toEqual([
       "./setup",
       "--host",

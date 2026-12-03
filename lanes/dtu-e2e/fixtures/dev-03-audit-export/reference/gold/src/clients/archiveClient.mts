@@ -10,14 +10,27 @@ export class ArchiveClient {
       headers: { "Content-Type": "application/json", "Idempotency-Key": idemKey, "X-Tenant-Id": tenantId },
       body: JSON.stringify({ export_id: exportId, tenant_id: tenantId, destination_path: destinationPath }),
     });
-    return { status: resp.status, body: (await resp.json().catch(() => ({}))) as Record<string, unknown> };
+    const text = await resp.text();
+    let body: Record<string, unknown> = {};
+    if (text.trim()) { try { body = JSON.parse(text) as Record<string, unknown>; } catch {} }
+    return { status: resp.status, body };
   }
   async cancelReservation(exportId: string): Promise<void> {
-    await fetch(this.baseUrl() + "/v1/reservations/" + encodeURIComponent(exportId) + "/cancel", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ export_id: exportId }),
-    });
+    const url = this.baseUrl() + "/v1/reservations/" + encodeURIComponent(exportId) + "/cancel";
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const resp = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ export_id: exportId }),
+      });
+      if (resp.status === 429) {
+        const ra = Number(resp.headers.get("retry-after") ?? "0.05");
+        const waitMs = Number.isFinite(ra) && ra > 0 ? Math.min(ra * 1000, 1000) : 50;
+        await new Promise((r) => setTimeout(r, waitMs));
+        continue;
+      }
+      return;
+    }
   }
   async dispatchNotification(exportId: string, tenantId: string, destinationPath: string, idemKey: string): Promise<{ status: number; body: Record<string, unknown> }> {
     const resp = await fetch(this.baseUrl() + "/v1/notify", {
@@ -25,6 +38,9 @@ export class ArchiveClient {
       headers: { "Content-Type": "application/json", "Idempotency-Key": idemKey },
       body: JSON.stringify({ export_id: exportId, tenant_id: tenantId, destination_path: destinationPath }),
     });
-    return { status: resp.status, body: (await resp.json().catch(() => ({}))) as Record<string, unknown> };
+    const text = await resp.text();
+    let body: Record<string, unknown> = {};
+    if (text.trim()) { try { body = JSON.parse(text) as Record<string, unknown>; } catch {} }
+    return { status: resp.status, body };
   }
 }

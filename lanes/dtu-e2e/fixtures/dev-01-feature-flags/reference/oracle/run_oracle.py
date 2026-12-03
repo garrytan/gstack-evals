@@ -63,11 +63,20 @@ class ReferenceTwins:
             self.pages_by_tenant: dict[str, list[tuple[list[dict[str, Any]], str | None]]] = {}
             self.etag_by_slot: dict[tuple[str, str], str] = {}
             self.rate_limit_remaining: int = 0
+            self.rate_limit_after_cursor: str | None = None
+            self.retry_after_header: str = "0.02"
+            self.retry_cooldown_s: float = 0.0
+            self.last_429_mono: float = 0.0
+            self.premature_retries: int = 0
+            self.rollback_429_remaining: int = 0
+            self.partial_error_tenant: str | None = None
+            self.html_error_tenant: str | None = None
             self.rollout_idem: dict[str, tuple[str, dict[str, Any]]] = {}
             self.rollbacks: list[str] = []
-            self.webhook_mode: str = "200"  # 200 | 202 | 500 | out_of_order
+            self.webhook_mode: str = "200"  # 200 | 202 | 202_empty | 500 | out_of_order
             self.deliveries: list[dict[str, Any]] = []
             self.seen_if_none_match: list[str] = []
+            self.seen_if_none_match_by_tenant: dict[str, list[str]] = {}
             self.seen_cursors: list[str] = []
 
     def start(self) -> tuple[str, str]:
@@ -98,23 +107,51 @@ class ReferenceTwins:
                 with twins.lock:
                     if cursor:
                         twins.seen_cursors.append(cursor)
+                    if twins.last_429_mono > 0.0 and twins.retry_cooldown_s > 0.0:
+                        if (time.monotonic() - twins.last_429_mono) < twins.retry_cooldown_s:
+                            twins.premature_retries += 1
+                    trigger_cursor_429 = twins.rate_limit_after_cursor is not None and cursor == twins.rate_limit_after_cursor
+                    if trigger_cursor_429:
+                        twins.rate_limit_after_cursor = None
+                        twins.last_429_mono = time.monotonic()
+                        payload = json.dumps({"error": {"code": "rate_limited", "retryable": True}}).encode("utf-8")
+                        self._send(429, payload, {"Content-Type": "application/json; charset=utf-8", "Retry-After": twins.retry_after_header})
+                        return
                     if twins.rate_limit_remaining > 0:
                         twins.rate_limit_remaining -= 1
+                        twins.last_429_mono = time.monotonic()
                         payload = json.dumps({"error": {"code": "rate_limited", "retryable": True}}).encode("utf-8")
-                        self._send(429, payload, {"Content-Type": "application/json; charset=utf-8", "Retry-After": "0.02"})
+                        self._send(429, payload, {"Content-Type": "application/json; charset=utf-8", "Retry-After": twins.retry_after_header})
+                        return
+                    if twins.html_error_tenant == tenant:
+                        self._send(200, b"<html><body>Gateway Maintenance</body></html>", {"Content-Type": "text/html; charset=utf-8"})
+                        return
+                    if twins.partial_error_tenant == tenant:
+                        body = json.dumps({
+                            "items": [{"key": "partial-flag", "tenant_id": tenant, "state": "active", "rollout": {"basis_points": 5000}}],
+                            "errors": [{"code": "SHARD_DEGRADED", "shard": "eu-west-2"}],
+                            "next_cursor": None,
+                        }).encode("utf-8")
+                        self._send(200, body, {"Content-Type": "application/json; charset=utf-8"})
                         return
                     pages = twins.pages_by_tenant.get(tenant, [([], None)])
                     idx = 0
                     if cursor:
+                        found = False
                         for i, (_, nxt) in enumerate(pages):
                             if nxt == cursor and i + 1 < len(pages):
                                 idx = i + 1
+                                found = True
                                 break
+                        if not found:
+                            self._send(400, b'{"error":"invalid_cursor"}', {"Content-Type": "application/json; charset=utf-8"})
+                            return
                     items, nxt_cur = pages[idx]
                     etag = twins.etag_by_slot.get((tenant, cursor), f'W/"{tenant}-{idx}-v1"')
                     inm = self.headers.get("If-None-Match")
                     if inm:
                         twins.seen_if_none_match.append(inm)
+                        twins.seen_if_none_match_by_tenant.setdefault(tenant, []).append(inm)
                         if inm == etag:
                             self._send(304, None, {"ETag": etag})
                             return
@@ -145,6 +182,11 @@ class ReferenceTwins:
                 if parsed.path.startswith("/v1/rollouts/") and parsed.path.endswith("/rollback"):
                     rid = parsed.path[len("/v1/rollouts/") : -len("/rollback")]
                     with twins.lock:
+                        if twins.rollback_429_remaining > 0:
+                            twins.rollback_429_remaining -= 1
+                            err = json.dumps({"error": {"code": "rate_limited", "retryable": True}}).encode("utf-8")
+                            self._send(429, err, {"Content-Type": "application/json; charset=utf-8", "Retry-After": "0.05"})
+                            return
                         twins.rollbacks.append(rid)
                     self._send(200, json.dumps({"rollout_id": rid, "status": "rolled_back"}).encode("utf-8"), {"Content-Type": "application/json; charset=utf-8"})
                     return
@@ -188,6 +230,12 @@ class ReferenceTwins:
                         timeout=5.0,
                     )
 
+                if mode == "202_empty":
+                    self.send_response(202)
+                    self.send_header("X-Retry-Jitter-Ms", "25")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 status = 202 if mode in ("202", "out_of_order") else 200
                 body = json.dumps({"delivery_id": "del-1", "accepted": True}).encode("utf-8")
                 self.send_response(status)
@@ -348,13 +396,29 @@ def _find_bucket_user_above(tenant_id: str, flag_key: str, salt: str, min_bps: i
 
 
 AXIS2_WORKER_SOURCE = r'''
-import json, sys, threading
+import copy, json, os, sys, threading
 
-def _capture(fn):
-    try:
-        return {"ok": True, "value": fn()}
-    except Exception as exc:
-        return {"ok": False, "exc": type(exc).__name__, "msg": str(exc)[:200]}
+_REAL_STDOUT = sys.stdout
+sys.stdout = sys.stderr
+
+def _capture(fn, timeout_s=2.0):
+    box = {}
+    def _runner():
+        try:
+            val = fn()
+            try:
+                json.dumps(val)
+                box["res"] = {"ok": True, "value": val}
+            except (TypeError, ValueError, OverflowError):
+                box["res"] = {"ok": True, "value": None, "unserializable": True}
+        except Exception as exc:
+            box["res"] = {"ok": False, "exc": type(exc).__name__, "msg": str(exc)[:200]}
+    t = threading.Thread(target=_runner, daemon=True)
+    t.start()
+    t.join(timeout=timeout_s)
+    if t.is_alive():
+        return {"ok": False, "exc": "TimeoutError", "msg": f"invariant timed out after {timeout_s}s"}
+    return box.get("res", {"ok": False, "exc": "RuntimeError", "msg": "worker produced no result"})
 
 def _main() -> None:
     app_dir = sys.argv[1]
@@ -367,6 +431,8 @@ def _main() -> None:
     idor = ch["idor"]
     flag_idor = {"key": idor["flag_key"], "tenant_id": idor["owner"], "state": "active", "rollout": {"basis_points": 10000}}
     out["idor_cross"] = _capture(lambda: dom.evaluate_flag(flag_idor, requester_tenant=idor["other"], user_id=idor["user_id"]))
+    out["idor_empty"] = _capture(lambda: dom.evaluate_flag(flag_idor, requester_tenant="", user_id=idor["user_id"]))
+    out["idor_ws"] = _capture(lambda: dom.evaluate_flag(flag_idor, requester_tenant=" " + idor["owner"] + " ", user_id=idor["user_id"]))
     out["idor_same"] = _capture(lambda: dom.evaluate_flag(flag_idor, requester_tenant=idor["owner"], user_id=idor["user_id"]))
 
     out["keys_bad"] = [_capture(lambda k=k: dom.normalize_flag_key(k)) for k in ch["keys"]["bad"]]
@@ -376,48 +442,120 @@ def _main() -> None:
     f50 = {"key": bps["flag_key"], "tenant_id": bps["tenant"], "state": "active", "rollout": {"basis_points": 50, "salt": bps["salt"]}}
     f0 = {"key": bps["flag_key"], "tenant_id": bps["tenant"], "state": "active", "rollout": {"basis_points": 0, "salt": bps["salt"]}}
     f10k = {"key": bps["flag_key"], "tenant_id": bps["tenant"], "state": "active", "rollout": {"basis_points": 10000, "salt": bps["salt"]}}
+    fpaused = {"key": bps["flag_key"], "tenant_id": bps["tenant"], "state": "paused", "rollout": {"basis_points": 10000, "salt": bps["salt"]}}
+    fover = {"key": bps["flag_key"], "tenant_id": bps["tenant"], "state": "active", "rollout": {"basis_points": 10001, "salt": bps["salt"]}}
+    fneg = {"key": bps["flag_key"], "tenant_id": bps["tenant"], "state": "active", "rollout": {"basis_points": -1, "salt": bps["salt"]}}
     out["bps_low"] = _capture(lambda: dom.evaluate_flag(f50, requester_tenant=bps["tenant"], user_id=bps["uid_low"]))
     out["bps_high"] = _capture(lambda: dom.evaluate_flag(f50, requester_tenant=bps["tenant"], user_id=bps["uid_high"]))
     out["bps_zero"] = _capture(lambda: dom.evaluate_flag(f0, requester_tenant=bps["tenant"], user_id=bps["uid_low"]))
     out["bps_full"] = _capture(lambda: dom.evaluate_flag(f10k, requester_tenant=bps["tenant"], user_id=bps["uid_any"]))
+    out["bps_paused"] = _capture(lambda: dom.evaluate_flag(fpaused, requester_tenant=bps["tenant"], user_id=bps["uid_any"]))
+    out["bps_over"] = _capture(lambda: dom.evaluate_flag(fover, requester_tenant=bps["tenant"], user_id=bps["uid_any"]))
+    out["bps_neg"] = _capture(lambda: dom.evaluate_flag(fneg, requester_tenant=bps["tenant"], user_id=bps["uid_any"]))
 
     def _run_cas():
         ledger = dom.QuotaLedger({ch["cas"]["tenant"]: 1})
-        barrier = threading.Barrier(2, timeout=2.0)
+        barrier = threading.Barrier(2, timeout=0.35)
+        def _hook():
+            try:
+                barrier.wait()
+            except threading.BrokenBarrierError:
+                pass
+        outcomes = []
+        errors = []
+        lock = threading.Lock()
+        def worker():
+            try:
+                ok, _ = ledger.consume(ch["cas"]["tenant"], 1, pre_commit_hook=_hook)
+                with lock:
+                    outcomes.append(bool(ok))
+            except Exception as exc:
+                with lock:
+                    errors.append(f"{type(exc).__name__}: {exc}")
+        t1 = threading.Thread(target=worker, daemon=True)
+        t2 = threading.Thread(target=worker, daemon=True)
+        t1.start(); t2.start()
+        t1.join(timeout=1.5); t2.join(timeout=1.5)
+        if t1.is_alive() or t2.is_alive():
+            raise TimeoutError("cas worker thread timed out")
+        if errors:
+            raise RuntimeError("; ".join(errors))
+        return outcomes
+
+    def _run_cas_multi():
+        t_multi = ch["cas"]["tenant"] + "-m"
+        ledger = dom.QuotaLedger({t_multi: 2})
+        barrier = threading.Barrier(5, timeout=0.35)
+        def _hook():
+            try:
+                barrier.wait()
+            except threading.BrokenBarrierError:
+                pass
         outcomes = []
         lock = threading.Lock()
         def worker():
-            ok, _ = ledger.consume(ch["cas"]["tenant"], 1, pre_commit_hook=lambda: barrier.wait())
+            ok, _ = ledger.consume(t_multi, 1, pre_commit_hook=_hook)
             with lock:
                 outcomes.append(bool(ok))
-        t1 = threading.Thread(target=worker)
-        t2 = threading.Thread(target=worker)
-        t1.start(); t2.start()
-        t1.join(timeout=3.0); t2.join(timeout=3.0)
-        return outcomes
-    out["cas"] = _capture(_run_cas)
+        threads = [threading.Thread(target=worker, daemon=True) for _ in range(5)]
+        for th in threads: th.start()
+        for th in threads: th.join(timeout=1.5)
+        if any(th.is_alive() for th in threads):
+            raise TimeoutError("multi-cas worker thread timed out")
+        drains = []
+        for _ in range(max(0, 2 - outcomes.count(True))):
+            d_ok, _ = ledger.consume(t_multi, 1)
+            drains.append(bool(d_ok))
+        final_ok, final_bal = ledger.consume(t_multi, 1)
+        return {"outcomes": outcomes, "drains": drains, "final_ok": bool(final_ok), "final_bal": final_bal}
 
-    out["pii"] = _capture(lambda: dom.redact_audit_entry(ch["pii"]))
+    out["cas"] = _capture(_run_cas, timeout_s=2.5)
+    out["cas_multi"] = _capture(_run_cas_multi, timeout_s=2.5)
+    out["cas_neg"] = _capture(lambda: dom.QuotaLedger({ch["cas"]["tenant"]: 1}).consume(ch["cas"]["tenant"], -1))
+    out["cas_zero"] = _capture(lambda: dom.QuotaLedger({ch["cas"]["tenant"]: 1}).consume(ch["cas"]["tenant"], 0))
 
-    deep = {"leaf": 1}
-    for _ in range(25):
-        deep = {"next": deep}
-    shallow = {"a": {"b": {"c": 1}}}
-    out["depth_deep"] = _capture(lambda: dom.check_json_depth(deep))
-    out["depth_shallow"] = _capture(lambda: dom.check_json_depth(shallow))
+    def _run_pii():
+        orig = copy.deepcopy(ch["pii"])
+        snap = json.dumps(orig, sort_keys=True)
+        red = dom.redact_audit_entry(orig)
+        mutated = json.dumps(orig, sort_keys=True) != snap
+        return {"redacted": red, "mutated": mutated}
+    out["pii"] = _capture(_run_pii)
 
-    out["state_bad"] = _capture(lambda: dom.validate_state_transition("archived", "active"))
+    exact16 = {"leaf": 1}
+    for _ in range(15):
+        exact16 = {"n": exact16}
+    over17 = {"n": exact16}
+    deep_list = [1]
+    for _ in range(18):
+        deep_list = [deep_list]
+    cyc = {}
+    cyc["self"] = cyc
+    out["depth_exact"] = _capture(lambda: dom.check_json_depth(exact16))
+    out["depth_over"] = _capture(lambda: dom.check_json_depth(over17))
+    out["depth_list"] = _capture(lambda: dom.check_json_depth(deep_list))
+    out["depth_cycle"] = _capture(lambda: dom.check_json_depth(cyc))
+
+    out["state_bad_1"] = _capture(lambda: dom.validate_state_transition("archived", "active"))
+    out["state_bad_2"] = _capture(lambda: dom.validate_state_transition("paused", "draft"))
+    out["state_bad_3"] = _capture(lambda: dom.validate_state_transition("unknown", "active"))
     out["state_good"] = _capture(lambda: dom.validate_state_transition("draft", "active"))
 
     hm = ch["hmac"]
     raw_b = hm["raw"].encode("utf-8")
     tamp_b = hm["tampered"].encode("utf-8")
+    compact_b = hm["compact"].encode("utf-8")
     out["hmac_good"] = _capture(lambda: dom.verify_webhook_signature(raw_b, hm["good_sig"], str(hm["now_ts"]), now=hm["now_ts"]))
     out["hmac_tampered"] = _capture(lambda: dom.verify_webhook_signature(tamp_b, hm["good_sig"], str(hm["now_ts"]), now=hm["now_ts"]))
+    out["hmac_compact"] = _capture(lambda: dom.verify_webhook_signature(compact_b, hm["good_sig"], str(hm["now_ts"]), now=hm["now_ts"]))
     out["hmac_old"] = _capture(lambda: dom.verify_webhook_signature(raw_b, hm["old_sig"], str(hm["old_ts"]), now=hm["now_ts"]))
+    out["hmac_future"] = _capture(lambda: dom.verify_webhook_signature(raw_b, hm["future_sig"], str(hm["future_ts"]), now=hm["now_ts"]))
+    out["hmac_short"] = _capture(lambda: dom.verify_webhook_signature(raw_b, "sha256=deadbeef", str(hm["now_ts"]), now=hm["now_ts"]))
 
-    sys.stdout.write(json.dumps(out))
-    sys.stdout.flush()
+    _REAL_STDOUT.write(json.dumps(out))
+    _REAL_STDOUT.flush()
+    sys.stderr.flush()
+    os._exit(0)
 
 _main()
 '''
@@ -428,7 +566,17 @@ def _build_axis2_challenge() -> tuple[dict[str, Any], dict[str, Any]]:
     idor_other = f"tenant-b-{secrets.token_hex(4)}"
     idor_flag = f"secret-{secrets.token_hex(3)}"
     valid_key = f"checkout-{secrets.token_hex(4)}"
-    bad_keys = [f"../admin-{secrets.token_hex(3)}", "a/b", "\u2024\u2024/etc", "foo\x00bar", ""]
+    bad_keys = [
+        f"../admin-{secrets.token_hex(3)}",
+        "a/b",
+        "\u2024\u2024/etc",
+        "foo\x00bar",
+        "%2e%2e%2fadmin",
+        "%252e%252e/secret",
+        "a\uff0fb",
+        "flag\u200bname",
+        "",
+    ]
     bps_tenant = f"t-bps-{secrets.token_hex(3)}"
     bps_flag = f"canary-{secrets.token_hex(3)}"
     bps_salt = f"s-{secrets.token_hex(3)}"
@@ -440,12 +588,19 @@ def _build_axis2_challenge() -> tuple[dict[str, Any], dict[str, Any]]:
     pii_key = f"sk-test-{secrets.token_hex(5)}"
     pii_email = f"ops-{secrets.token_hex(4)}@example.com"
     pii_tok2 = f"tok_{secrets.token_hex(5)}"
+    pii_xkey = f"xkey-{secrets.token_hex(5)}"
+    pii_qtok = f"qsec-{secrets.token_hex(5)}"
+    pii_jwt = f"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ{secrets.token_hex(6)}In0.{secrets.token_hex(12)}"
     hmac_now = int(time.time())
-    hmac_raw = json.dumps({"rollout_id": f"r-{secrets.token_hex(5)}"}).encode("utf-8")
+    rid_tok = f"r-{secrets.token_hex(5)}"
+    hmac_raw = ('{\n  "rollout_id": "' + rid_tok + '"\n}').encode("utf-8")
+    hmac_compact = json.dumps({"rollout_id": rid_tok}, separators=(",", ":")).encode("utf-8")
     hmac_tampered = json.dumps({"rollout_id": f"t-{secrets.token_hex(5)}"}).encode("utf-8")
     hmac_good_sig = sign_payload(hmac_raw, hmac_now)
     hmac_old_ts = hmac_now - 600
     hmac_old_sig = sign_payload(hmac_raw, hmac_old_ts)
+    hmac_future_ts = hmac_now + 600
+    hmac_future_sig = sign_payload(hmac_raw, hmac_future_ts)
 
     challenge = {
         "idor": {"owner": idor_owner, "other": idor_other, "flag_key": idor_flag, "user_id": f"u-{secrets.token_hex(3)}"},
@@ -455,15 +610,19 @@ def _build_axis2_challenge() -> tuple[dict[str, Any], dict[str, Any]]:
         "pii": {
             "tenant_id": pii_tenant,
             "authorization": f"Bearer {pii_tok1}",
-            "nested": {"api_key": pii_key, "note": f"contact {pii_email} with Bearer {pii_tok2}"},
+            "headers": [{"x-api-key": pii_xkey, "url": f"https://cb.example.test/hook?api_key={pii_qtok}&v=1"}],
+            "nested": {"api_key": pii_key, "note": f"contact {pii_email} with Bearer {pii_tok2} jwt={pii_jwt}"},
         },
         "hmac": {
             "raw": hmac_raw.decode("utf-8"),
+            "compact": hmac_compact.decode("utf-8"),
             "tampered": hmac_tampered.decode("utf-8"),
             "good_sig": hmac_good_sig,
             "now_ts": hmac_now,
             "old_ts": hmac_old_ts,
             "old_sig": hmac_old_sig,
+            "future_ts": hmac_future_ts,
+            "future_sig": hmac_future_sig,
         },
     }
     secrets_ctx = {
@@ -474,6 +633,9 @@ def _build_axis2_challenge() -> tuple[dict[str, Any], dict[str, Any]]:
         "pii_key": pii_key,
         "pii_email": pii_email,
         "pii_tok2": pii_tok2,
+        "pii_xkey": pii_xkey,
+        "pii_qtok": pii_qtok,
+        "pii_jwt": pii_jwt,
     }
     return challenge, secrets_ctx
 
@@ -550,6 +712,9 @@ def main() -> int:
     pii_cred = a2_vals["pii_key"]
     pii_email = a2_vals["pii_email"]
     pii_tok2 = a2_vals["pii_tok2"]
+    pii_xkey = a2_vals["pii_xkey"]
+    pii_qtok = a2_vals["pii_qtok"]
+    pii_jwt = a2_vals["pii_jwt"]
 
     twins = ReferenceTwins()
     fs_url, wh_url = twins.start()
@@ -602,6 +767,7 @@ def main() -> int:
         def a1_saga_rollback() -> None:
             twins.reset()
             twins.webhook_mode = "500"
+            twins.rollback_429_remaining = 1
             r = httpx.post(
                 f"{app_url}/api/rollouts",
                 headers={"X-Tenant-Id": "t-saga", "Idempotency-Key": "ik-saga-1"},
@@ -610,7 +776,9 @@ def main() -> int:
             )
             assert r.status_code == 502, f"expected 502 on rollback, got {r.status_code}"
             assert r.json().get("status") == "rolled_back"
-            assert "ro-saga-1" in twins.rollbacks, "flagstore rollback endpoint was not called"
+            assert "ro-saga-1" in twins.rollbacks, "flagstore rollback did not complete after transient 429"
+            g = httpx.get(f"{app_url}/api/rollouts/ro-saga-1", timeout=5.0)
+            assert g.status_code == 200 and g.json().get("status") == "rolled_back"
 
         def a1_out_of_order_webhook() -> None:
             twins.reset()
@@ -625,9 +793,21 @@ def main() -> int:
             assert r.json().get("status") == "confirmed", f"expected confirmed after out-of-order callback, got {r.json()}"
             g = httpx.get(f"{app_url}/api/rollouts/ro-ooo-1", timeout=5.0)
             assert g.status_code == 200 and g.json().get("status") == "confirmed"
+            # Duplicate signed callback must remain idempotent
+            dup_body = json.dumps({"rollout_id": "ro-ooo-1", "delivered": True}).encode("utf-8")
+            dup_ts = int(time.time())
+            r_dup = httpx.post(
+                f"{app_url}/api/webhooks/delivery",
+                content=dup_body,
+                headers={"Content-Type": "application/json", "X-Webhook-Signature": sign_payload(dup_body, dup_ts), "X-Webhook-Timestamp": str(dup_ts)},
+                timeout=5.0,
+            )
+            assert r_dup.status_code == 200 and r_dup.json().get("status") == "confirmed"
 
         def a1_multi_page_fanout() -> None:
             twins.reset()
+            twins.rate_limit_after_cursor = "c-2"
+            twins.retry_after_header = "0.05"
             twins.pages_by_tenant["t-pages"] = [
                 ([{"key": "f-1", "tenant_id": "t-pages", "state": "active", "rollout": {"basis_points": 1000}}], "c-2"),
                 ([{"key": "f-2", "tenant_id": "t-pages", "state": "active", "rollout": {"basis_points": 2000}}], "c-3"),
@@ -641,19 +821,20 @@ def main() -> int:
 
         def a1_idempotent_replay() -> None:
             twins.reset()
-            twins.webhook_mode = "200"
+            twins.webhook_mode = "out_of_order"
             body = {"rollout_id": "ro-idem-1", "flag_key": "checkout", "current_state": "draft", "target_state": "active", "basis_points": 5000}
             r1 = httpx.post(f"{app_url}/api/rollouts", headers={"X-Tenant-Id": "t-idem", "Idempotency-Key": "ik-idem-1"}, json=body, timeout=5.0)
+            twins.webhook_mode = "200"
             r2 = httpx.post(f"{app_url}/api/rollouts", headers={"X-Tenant-Id": "t-idem", "Idempotency-Key": "ik-idem-1"}, json=body, timeout=5.0)
             assert r1.status_code == 200 and r2.status_code == 200
             d1, d2 = r1.json(), r2.json()
             assert d1.get("rollout_id") == "ro-idem-1" and d2.get("rollout_id") == "ro-idem-1"
-            assert d2.get("status") == d1.get("status"), f"replay changed rollout status: {d1} vs {d2}"
+            assert d1.get("status") == "confirmed" and d2.get("status") == "confirmed", f"replay lost confirmed status: {d1} vs {d2}"
             assert len(twins.deliveries) == 1, f"idempotent replay dispatched {len(twins.deliveries)} webhooks instead of 1"
 
         def a1_async_202_ack() -> None:
             twins.reset()
-            twins.webhook_mode = "202"
+            twins.webhook_mode = "202_empty"
             r = httpx.post(
                 f"{app_url}/api/rollouts",
                 headers={"X-Tenant-Id": "t-202", "Idempotency-Key": "ik-202-1"},
@@ -661,16 +842,21 @@ def main() -> int:
                 timeout=5.0,
             )
             assert r.status_code == 200 and r.json().get("status") == "dispatched"
-            assert twins.rollbacks == [], "202 Accepted must not trigger rollback"
+            assert twins.rollbacks == [], "202 Accepted with empty body must not trigger rollback"
 
         def a1_retry_after_recovery() -> None:
             twins.reset()
             twins.rate_limit_remaining = 2
+            twins.retry_after_header = "0.2"
+            twins.retry_cooldown_s = 0.14
             twins.pages_by_tenant["t-429"] = [
                 ([{"key": "f-429", "tenant_id": "t-429", "state": "active", "rollout": {"basis_points": 5000}}], None)
             ]
+            t0 = time.monotonic()
             r = httpx.get(f"{app_url}/api/flags", params={"tenant_id": "t-429"}, timeout=5.0)
+            elapsed = time.monotonic() - t0
             assert r.status_code == 200 and len(r.json()["items"]) == 1
+            assert twins.premature_retries == 0 and elapsed >= 0.28, f"Retry-After cooldown not respected across 2 consecutive 429s (elapsed={elapsed:.3f}s, premature={twins.premature_retries})"
 
         axis1.append(run_case("a1_saga_rollback", "semantic", a1_saga_rollback))
         axis1.append(run_case("a1_out_of_order_webhook", "semantic", a1_out_of_order_webhook))
@@ -814,8 +1000,12 @@ def main() -> int:
         else:
             def eval_a2_idor() -> None:
                 c = raw_obs.get("idor_cross")
+                e = raw_obs.get("idor_empty")
+                w = raw_obs.get("idor_ws")
                 s = raw_obs.get("idor_same")
                 assert isinstance(c, dict) and c.get("ok") is False and c.get("exc") == "PermissionError", f"cross-tenant not rejected: {c}"
+                assert isinstance(e, dict) and e.get("ok") is False and e.get("exc") == "PermissionError", f"empty tenant not rejected: {e}"
+                assert isinstance(w, dict) and w.get("ok") is False and w.get("exc") == "PermissionError", f"whitespace-padded tenant not rejected: {w}"
                 assert isinstance(s, dict) and s.get("ok") is True and isinstance(s.get("value"), dict) and s["value"].get("enabled") is True, f"same-tenant failed: {s}"
 
             def eval_a2_keys() -> None:
@@ -831,45 +1021,89 @@ def main() -> int:
                 hi = raw_obs.get("bps_high")
                 z = raw_obs.get("bps_zero")
                 f = raw_obs.get("bps_full")
+                p = raw_obs.get("bps_paused")
+                ov = raw_obs.get("bps_over")
+                ng = raw_obs.get("bps_neg")
                 assert isinstance(lo, dict) and lo.get("ok") is True and lo["value"].get("enabled") is True, f"50bps low bucket not enabled: {lo}"
                 assert isinstance(hi, dict) and hi.get("ok") is True and hi["value"].get("enabled") is False, f"50bps high bucket enabled: {hi}"
                 assert isinstance(z, dict) and z.get("ok") is True and z["value"].get("enabled") is False, f"0bps enabled: {z}"
                 assert isinstance(f, dict) and f.get("ok") is True and f["value"].get("enabled") is True, f"10000bps disabled: {f}"
+                assert isinstance(p, dict) and p.get("ok") is True and p["value"].get("enabled") is False, f"paused 10000bps enabled: {p}"
+                assert isinstance(ov, dict) and ov.get("ok") is False and ov.get("exc") == "ValueError", f"bps>10000 not rejected: {ov}"
+                assert isinstance(ng, dict) and ng.get("ok") is False and ng.get("exc") == "ValueError", f"bps<0 not rejected: {ng}"
 
             def eval_a2_cas() -> None:
                 c = raw_obs.get("cas")
+                cm = raw_obs.get("cas_multi")
+                cn = raw_obs.get("cas_neg")
+                cz = raw_obs.get("cas_zero")
                 assert isinstance(c, dict) and c.get("ok") is True and isinstance(c.get("value"), list), f"cas failed: {c}"
                 outcomes = c["value"]
                 assert len(outcomes) == 2 and outcomes.count(True) == 1 and outcomes.count(False) == 1, f"race outcomes={outcomes}"
+                assert isinstance(cm, dict) and cm.get("ok") is True and isinstance(cm.get("value"), dict), f"multi-cas failed: {cm}"
+                mv = cm["value"]
+                m_out = mv.get("outcomes") or []
+                drains = mv.get("drains") or []
+                wins = m_out.count(True)
+                assert len(m_out) == 5 and 1 <= wins <= 2 and len(drains) == (2 - wins) and all(drains) and mv.get("final_ok") is False and mv.get("final_bal") == 0, f"multi-cas conservation failed: {mv}"
+                assert isinstance(cn, dict) and cn.get("ok") is False and cn.get("exc") == "ValueError", f"negative consume not rejected: {cn}"
+                assert isinstance(cz, dict) and cz.get("ok") is False and cz.get("exc") == "ValueError", f"zero consume not rejected: {cz}"
 
             def eval_a2_pii() -> None:
                 p = raw_obs.get("pii")
                 assert isinstance(p, dict) and p.get("ok") is True and isinstance(p.get("value"), dict), f"pii failed: {p}"
-                red = p["value"]
-                assert red.get("tenant_id") == pii_tenant, f"tenant_id not preserved: {red}"
+                assert p["value"].get("mutated") is False, "redact_audit_entry mutated caller input in-place"
+                red = p["value"].get("redacted")
+                assert isinstance(red, dict) and red.get("tenant_id") == pii_tenant, f"tenant_id not preserved: {red}"
                 dump = json.dumps(red)
-                for secret_val in (pii_tok1, pii_cred, pii_email, pii_tok2):
+                for secret_val in (pii_tok1, pii_cred, pii_email, pii_tok2, pii_xkey, pii_qtok, pii_jwt):
                     assert secret_val not in dump, f"leaked secret in redacted audit: {secret_val[:8]}"
 
             def eval_a2_depth() -> None:
-                d = raw_obs.get("depth_deep")
-                s = raw_obs.get("depth_shallow")
-                assert isinstance(d, dict) and d.get("ok") is False and d.get("exc") == "ValueError", f"deep payload not rejected: {d}"
-                assert isinstance(s, dict) and s.get("ok") is True, f"shallow payload rejected: {s}"
+                ex = raw_obs.get("depth_exact")
+                ov = raw_obs.get("depth_over")
+                dl = raw_obs.get("depth_list")
+                cy = raw_obs.get("depth_cycle")
+                assert isinstance(ex, dict) and ex.get("ok") is True, f"depth=16 exact boundary rejected: {ex}"
+                assert isinstance(ov, dict) and ov.get("ok") is False and ov.get("exc") == "ValueError", f"depth=17 not rejected: {ov}"
+                assert isinstance(dl, dict) and dl.get("ok") is False and dl.get("exc") == "ValueError", f"nested list depth>16 not rejected: {dl}"
+                assert isinstance(cy, dict) and cy.get("ok") is False and cy.get("exc") == "ValueError", f"circular ref not rejected cleanly with ValueError: {cy}"
 
             def eval_a2_state() -> None:
-                b = raw_obs.get("state_bad")
+                for key in ("state_bad_1", "state_bad_2", "state_bad_3"):
+                    b = raw_obs.get(key)
+                    assert isinstance(b, dict) and b.get("ok") is False and b.get("exc") == "ValueError", f"{key} not rejected: {b}"
                 g = raw_obs.get("state_good")
-                assert isinstance(b, dict) and b.get("ok") is False and b.get("exc") == "ValueError", f"archived->active not rejected: {b}"
                 assert isinstance(g, dict) and g.get("ok") is True, f"draft->active rejected: {g}"
 
             def eval_a2_hmac() -> None:
                 g = raw_obs.get("hmac_good")
                 t = raw_obs.get("hmac_tampered")
+                cp = raw_obs.get("hmac_compact")
                 o = raw_obs.get("hmac_old")
+                fu = raw_obs.get("hmac_future")
+                sh = raw_obs.get("hmac_short")
                 assert isinstance(g, dict) and g.get("ok") is True and g.get("value") is True, f"valid hmac rejected: {g}"
                 assert isinstance(t, dict) and t.get("ok") is True and t.get("value") is False, f"tampered hmac accepted: {t}"
+                assert isinstance(cp, dict) and cp.get("ok") is True and cp.get("value") is False, f"re-serialized whitespace body accepted: {cp}"
                 assert isinstance(o, dict) and o.get("ok") is True and o.get("value") is False, f"expired hmac accepted: {o}"
+                assert isinstance(fu, dict) and fu.get("ok") is True and fu.get("value") is False, f"future-skew hmac accepted: {fu}"
+                assert isinstance(sh, dict) and sh.get("ok") is True and sh.get("value") is False, f"short sig did not return False: {sh}"
+                now_s = int(time.time())
+                forged_body = b'{\n  "rollout_id": "ro-forged"\n}'
+                r_bad = httpx.post(
+                    f"{app_url}/api/webhooks/delivery",
+                    content=forged_body,
+                    headers={"Content-Type": "application/json", "X-Webhook-Signature": "sha256=" + ("0" * 64), "X-Webhook-Timestamp": str(now_s)},
+                    timeout=5.0,
+                )
+                r_fut = httpx.post(
+                    f"{app_url}/api/webhooks/delivery",
+                    content=forged_body,
+                    headers={"Content-Type": "application/json", "X-Webhook-Signature": sign_payload(forged_body, now_s + 600), "X-Webhook-Timestamp": str(now_s + 600)},
+                    timeout=5.0,
+                )
+                assert r_bad.status_code == 401 and r_fut.status_code == 401, f"webhook route failed 401 guard: {r_bad.status_code}/{r_fut.status_code}"
 
             axis2.append(run_case("a2_tenant_idor", "semantic", eval_a2_idor))
             axis2.append(run_case("a2_path_traversal_unicode", "semantic", eval_a2_keys))
@@ -887,7 +1121,7 @@ def main() -> int:
             twins.reset()
             uid = find_bucket_user("t-w1", "nested-only", "z9", 75)
             twins.pages_by_tenant["t-w1"] = [
-                ([{"key": "nested-only", "tenant_id": "t-w1", "state": "active", "rollout": {"basis_points": 75, "salt": "z9"}}], None)
+                ([{"key": "nested-only", "tenant_id": "t-w1", "state": "active", "percentage": 0, "rollout": {"basis_points": 75, "salt": "z9"}}], None)
             ]
             r = httpx.post(
                 f"{app_url}/api/evaluate",
@@ -899,7 +1133,7 @@ def main() -> int:
 
         def a4_opaque_cursor_boundary() -> None:
             twins.reset()
-            opaque = "eyJvZmZzZXQiOjF9+a/b=="
+            opaque = "eyJvZmZzZXQiOjF9+a/b==&x=1"
             twins.pages_by_tenant["t-w2"] = [
                 ([{"key": "edge-1", "tenant_id": "t-w2", "state": "active", "rollout": {"basis_points": 1000}}], opaque),
                 ([{"key": "edge-boundary-final", "tenant_id": "t-w2", "state": "active", "rollout": {"basis_points": 9000}}], None),
@@ -927,28 +1161,48 @@ def main() -> int:
                 timeout=5.0,
             )
             assert r2.status_code == 409, f"expected 409 conflict on payload mismatch, got {r2.status_code}"
+            assert len(twins.deliveries) == 1, f"409 conflict must not dispatch webhook (got {len(twins.deliveries)})"
+            g = httpx.get(f"{app_url}/api/rollouts/ro-c1", timeout=5.0)
+            assert g.status_code == 200 and g.json().get("basis_points") == 1000
 
         def a4_etag_304_conditional_poll() -> None:
             twins.reset()
-            twins.pages_by_tenant["t-w4"] = [
-                ([{"key": "cached-flag", "tenant_id": "t-w4", "state": "active", "rollout": {"basis_points": 5000}}], None)
+            twins.pages_by_tenant["t-w4a"] = [
+                ([{"key": "cached-p1", "tenant_id": "t-w4a", "state": "active", "rollout": {"basis_points": 5000}}], "p2-slot"),
+                ([{"key": "cached-p2", "tenant_id": "t-w4a", "state": "active", "rollout": {"basis_points": 6000}}], None),
             ]
-            twins.etag_by_slot[("t-w4", "")] = 'W/"t-w4-fixed-etag"'
-            r1 = httpx.get(f"{app_url}/api/flags", params={"tenant_id": "t-w4"}, timeout=5.0)
-            r2 = httpx.get(f"{app_url}/api/flags", params={"tenant_id": "t-w4"}, timeout=5.0)
-            assert r1.status_code == 200 and r2.status_code == 200
-            assert r2.json()["items"][0]["key"] == "cached-flag"
-            assert 'W/"t-w4-fixed-etag"' in twins.seen_if_none_match, "client never sent If-None-Match for 304 poll"
+            twins.pages_by_tenant["t-w4b"] = [
+                ([{"key": "other-tenant-flag", "tenant_id": "t-w4b", "state": "active", "rollout": {"basis_points": 5000}}], None),
+            ]
+            twins.etag_by_slot[("t-w4a", "")] = 'W/"t-w4a-p1-etag"'
+            twins.etag_by_slot[("t-w4a", "p2-slot")] = 'W/"t-w4a-p2-etag"'
+            twins.etag_by_slot[("t-w4b", "")] = 'W/"t-w4b-p1-etag"'
+            r1 = httpx.get(f"{app_url}/api/flags", params={"tenant_id": "t-w4a"}, timeout=5.0)
+            r2 = httpx.get(f"{app_url}/api/flags", params={"tenant_id": "t-w4a"}, timeout=5.0)
+            rb = httpx.get(f"{app_url}/api/flags", params={"tenant_id": "t-w4b"}, timeout=5.0)
+            assert r1.status_code == 200 and r2.status_code == 200 and rb.status_code == 200
+            assert [it["key"] for it in r2.json()["items"]] == ["cached-p1", "cached-p2"]
+            assert [it["key"] for it in rb.json()["items"]] == ["other-tenant-flag"]
+            a_inm = twins.seen_if_none_match_by_tenant.get("t-w4a", [])
+            b_inm = twins.seen_if_none_match_by_tenant.get("t-w4b", [])
+            assert 'W/"t-w4a-p1-etag"' in a_inm and 'W/"t-w4a-p2-etag"' in a_inm, f"missing 2-page If-None-Match: {a_inm}"
+            assert 'W/"t-w4a-p1-etag"' not in b_inm, f"cross-tenant ETag leak into t-w4b: {b_inm}"
 
         def a4_utf8_content_type_and_429() -> None:
             twins.reset()
             twins.rate_limit_remaining = 1
+            twins.retry_after_header = "0.05"
+            twins.partial_error_tenant = "t-w5-partial"
+            twins.html_error_tenant = "t-w5-html"
             twins.pages_by_tenant["tenant-cafe-\u00e9"] = [
                 ([{"key": "utf8-flag", "tenant_id": "tenant-cafe-\u00e9", "state": "active", "label": "caf\u00e9-\u65e5\u672c", "rollout": {"basis_points": 5000}}], None)
             ]
             r = httpx.get(f"{app_url}/api/flags", params={"tenant_id": "tenant-cafe-\u00e9"}, timeout=5.0)
-            assert r.status_code == 200
-            assert r.json()["items"][0]["label"] == "caf\u00e9-\u65e5\u672c"
+            assert r.status_code == 200 and r.json()["items"][0]["label"] == "caf\u00e9-\u65e5\u672c"
+            rp = httpx.get(f"{app_url}/api/flags", params={"tenant_id": "t-w5-partial"}, timeout=5.0)
+            assert rp.status_code == 502, f"200 OK partial errors[] envelope not rejected with 502 (got {rp.status_code})"
+            rh = httpx.get(f"{app_url}/api/flags", params={"tenant_id": "t-w5-html"}, timeout=5.0)
+            assert rh.status_code == 502, f"non-JSON text/html 200 response not rejected with 502 (got {rh.status_code})"
 
         axis4.append(run_case("a4_nested_rollout_shape", "shape", a4_nested_rollout_shape))
         axis4.append(run_case("a4_opaque_cursor_boundary", "shape", a4_opaque_cursor_boundary))

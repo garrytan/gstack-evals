@@ -24,7 +24,7 @@ afterEach(() => {
 function detectPinnedGstackCheckout(): string | null {
   const candidates = [
     process.env.GSTACK_DTU_CHECKOUT_DIR,
-    join(homedir(), ".capy", "work", "gstack-pinned-1179ab34"),
+    join(homedir(), ".capy", "work", "gstack-pinned-01c3a805"),
   ].filter((p): p is string => Boolean(p));
   for (const dir of candidates) {
     if (!existsSync(join(dir, "bin", "gstack-e2e-receipt"))) continue;
@@ -40,7 +40,7 @@ const PINNED_GSTACK_DIR = detectPinnedGstackCheckout();
 
 /**
  * Deterministic keyless simulation of bin/gstack-e2e-receipt's exit codes, sentinels, and receipt files
- * matching garrytan/gstack@1179ab341bd166ba74afbc1ed681b52ce8a3b716 for offline CI verification.
+ * matching garrytan/gstack@01c3a8051d00abd4d27c8899c4db9e695d130f4b for offline CI verification.
  */
 function makeStubReceiptExec(opts: {
   disableNc?:
@@ -356,13 +356,13 @@ describe("H3 gstack-e2e-receipt negative controls and PII projection control (ke
   }, 15_000);
 });
 
-describe("H3 live verification against pinned garrytan/gstack@1179ab34 bin/gstack-e2e-receipt", () => {
+describe("H3 live verification against pinned garrytan/gstack@01c3a805 bin/gstack-e2e-receipt", () => {
   test.skipIf(!PINNED_GSTACK_DIR)(
     "live bin/gstack-e2e-receipt fires E2E_TWIN_UNUSED, E2E_CONTRACT_PIN_CHANGED, E2E_CONTRACT_VIOLATION, E2E_SELF_REPORTED, and PII/secret controls",
     () => {
       const report = verifyGstackE2eReceiptH3({ gstackDir: PINNED_GSTACK_DIR! });
       expect(report.sha_matches_pin).toBe(true);
-      expect(report.gstack_head_sha).toBe("1179ab341bd166ba74afbc1ed681b52ce8a3b716");
+      expect(report.gstack_head_sha).toBe("01c3a8051d00abd4d27c8899c4db9e695d130f4b");
       expect(report.passed).toBe(true);
       for (const c of report.checks) {
         expect(c.passed).toBe(true);

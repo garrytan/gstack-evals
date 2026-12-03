@@ -64,7 +64,7 @@ import {
 export const DTU_PINNED_GSTACK_SHAS = {
   "gstack-main": "7706b2e40f1d765ee9bdada4382327e0b7e17391", // #5016
   "gstack-pr1": "6293b11f50a2ee6ffec050ad69a0e677066a8e4f", // #5015
-  "gstack-dtu": "1179ab341bd166ba74afbc1ed681b52ce8a3b716", // #5021
+  "gstack-dtu": "01c3a8051d00abd4d27c8899c4db9e695d130f4b", // #5040
 } as const;
 
 /** Exact gstack installer invocations per arm (never drops Core-10 packs). */
@@ -694,7 +694,7 @@ export interface Stage0RunOptions {
   localLedgerPath?: string;
   /** Optional explicit run_id for confirmed zero-spend setup retries on a bound U4 ledger item (--run-id). */
   runId?: string;
-  /** Extra local git checkouts to search for pinned garrytan/gstack SHA 1179ab34. */
+  /** Extra local git checkouts to search for pinned garrytan/gstack SHA 01c3a805. */
   gstackSources?: string[];
   docker?: string;
   sessionTimeoutMs?: number;
