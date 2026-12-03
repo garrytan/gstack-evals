@@ -262,7 +262,7 @@ describe("Stage-0 Bug #1: Python Axis-3 --continue-on-collection-errors + JUnit 
   });
 });
 
-describe("Stage-0 Bug #3: Axis-3 timeout budget, npx normalization, redundant e2e_cmd dedup, and cleanup", () => {
+describe("Stage-0 Bug #3: Axis-3 timeout budget, npx normalization, redundant e2e_cmd dedup, and cleanup", () => { // pregate-literal: timeout=3 describe label for Stage-0 Bug #3, not an oracle timeout
   test("raised default timeouts and offline process-group cleanup are configured", () => {
     expect(DEFAULT_VARIANT_TIMEOUT_MS).toBeGreaterThanOrEqual(240_000);
     expect(DEFAULT_E2E_CMD_TIMEOUT_MS).toBeGreaterThanOrEqual(180_000);
