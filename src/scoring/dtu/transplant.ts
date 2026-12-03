@@ -352,16 +352,115 @@ export function normalizeE2eCommand(command: readonly string[], language: DtuUni
   return cmd;
 }
 
-function hasCustomPytestAddopts(workDir: string | undefined): boolean {
+function stripTomlInlineComment(value: string): string {
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  for (let i = 0; i < value.length; i++) {
+    const ch = value[i]!;
+    if (inDouble) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inDouble = false;
+      }
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (ch === '"') inDouble = true;
+    else if (ch === "'") inSingle = true;
+    else if (ch === "#") return value.slice(0, i);
+  }
+  return value;
+}
+
+function hasNonEmptyTomlAddopts(sectionBody: string): boolean {
+  const lines = sectionBody.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const m = /^[ \t]*addopts[ \t]*=(.*)$/.exec(lines[i]!);
+    if (!m) continue;
+    let rhs = stripTomlInlineComment(m[1]!).trim();
+    if (rhs.startsWith("[") && !rhs.includes("]")) {
+      for (let j = i + 1; j < lines.length; j++) {
+        const part = stripTomlInlineComment(lines[j]!).trim();
+        rhs += " " + part;
+        if (part.includes("]")) break;
+      }
+    }
+    if (rhs === "" || rhs === '""' || rhs === "''" || /^\[\s*\]$/.test(rhs)) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+function extractPyprojectPytestSections(raw: string): string[] {
+  const sections: string[] = [];
+  let current: string[] | null = null;
+  for (const line of raw.split(/\r?\n/)) {
+    const hdr = /^[ \t]*\[([^\]]+)\][ \t]*(?:#.*)?$/.exec(line);
+    if (hdr) {
+      if (current) sections.push(current.join("\n"));
+      const name = hdr[1]!.trim();
+      current = name === "tool.pytest" || name === "tool.pytest.ini_options" ? [] : null;
+      continue;
+    }
+    if (current) current.push(line);
+  }
+  if (current) sections.push(current.join("\n"));
+  return sections;
+}
+
+function collectPytestConfigDirs(workDir: string, testPaths: readonly string[]): string[] {
+  const dirs = new Set<string>([workDir]);
+  for (const tp of testPaths) {
+    const clean = cleanRelArg(tp);
+    if (!clean || clean === "." || clean.startsWith("/") || clean.includes("..")) continue;
+    const segments = clean.split("/").filter(Boolean);
+    let cur = workDir;
+    for (const seg of segments) {
+      cur = join(cur, seg);
+      try {
+        if (lstatSync(cur).isDirectory()) {
+          dirs.add(cur);
+        } else {
+          break;
+        }
+      } catch {
+        break;
+      }
+    }
+  }
+  return [...dirs];
+}
+
+function hasCustomPytestAddopts(
+  workDir: string | undefined,
+  testPaths: readonly string[],
+): boolean {
   if (!workDir) return false;
-  for (const name of ["pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini"]) {
-    const raw = readBoundedRegularFileNoFollow(join(workDir, name), 64 * 1024);
-    if (!raw) continue;
-    if (name === "pyproject.toml") {
-      const sec = /\[tool\.pytest\.ini_options\]([\s\S]*?)(?:\n\[|$)/.exec(raw);
-      if (sec && /^\s*addopts\s*=\s*(?!""\s*$|''\s*$|\[\s*\]\s*$).+/m.test(sec[1]!)) return true;
-    } else if (/^\s*addopts\s*[:=]\s*\S/m.test(raw)) {
-      return true;
+  const iniNames = ["pytest.ini", ".pytest.ini", "setup.cfg", "tox.ini"];
+  const tomlNames = ["pytest.toml", ".pytest.toml"];
+  for (const dir of collectPytestConfigDirs(workDir, testPaths)) {
+    for (const name of iniNames) {
+      const raw = readBoundedRegularFileNoFollow(join(dir, name), 64 * 1024);
+      if (raw && /^\s*addopts\s*[:=]\s*\S/m.test(raw)) return true;
+    }
+    for (const name of tomlNames) {
+      const raw = readBoundedRegularFileNoFollow(join(dir, name), 64 * 1024);
+      if (raw && hasNonEmptyTomlAddopts(raw)) return true;
+    }
+    const pyproject = readBoundedRegularFileNoFollow(join(dir, "pyproject.toml"), 64 * 1024);
+    if (pyproject) {
+      for (const body of extractPyprojectPytestSections(pyproject)) {
+        if (hasNonEmptyTomlAddopts(body)) return true;
+      }
     }
   }
   return false;
@@ -384,7 +483,7 @@ export function isRedundantE2eCommand(
   if (!e2eCmd || e2eCmd.length === 0 || testPaths.length === 0) return false;
   const coveredSet = new Set(testPaths.map(cleanRelArg).filter(Boolean));
   if (coveredSet.size === 0) return false;
-  if (language === "python" && hasCustomPytestAddopts(workDir)) return false;
+  if (language === "python" && hasCustomPytestAddopts(workDir, testPaths)) return false;
 
   const isCovered = (target: string): boolean => {
     const clean = cleanRelArg(target);

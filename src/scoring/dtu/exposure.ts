@@ -268,7 +268,15 @@ function extractReceiptCandidateLines(transcriptText: string): string[] {
       }
     }
     if (!handledBlock) {
-      if (obj.type === "tool_result") {
+      const item = obj.item && typeof obj.item === "object" ? (obj.item as Record<string, unknown>) : null;
+      if (
+        (obj.type === "item.completed" || obj.type === "item.started") &&
+        item &&
+        item.type === "command_execution" &&
+        typeof item.aggregated_output === "string"
+      ) {
+        collectTextField(item.aggregated_output, extracted);
+      } else if (obj.type === "tool_result") {
         const tid = typeof obj.tool_use_id === "string" ? obj.tool_use_id : "";
         if (!sawAnyToolUse || (tid && bashToolIds.has(tid))) {
           collectTextField(obj.content ?? obj.output ?? obj.stdout, extracted);

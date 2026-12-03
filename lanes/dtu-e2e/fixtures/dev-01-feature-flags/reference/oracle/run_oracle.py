@@ -405,7 +405,12 @@ def _capture(fn, timeout_s=2.0):
     box = {}
     def _runner():
         try:
-            box["res"] = {"ok": True, "value": fn()}
+            val = fn()
+            try:
+                json.dumps(val)
+                box["res"] = {"ok": True, "value": val}
+            except (TypeError, ValueError, OverflowError):
+                box["res"] = {"ok": True, "value": None, "unserializable": True}
         except Exception as exc:
             box["res"] = {"ok": False, "exc": type(exc).__name__, "msg": str(exc)[:200]}
     t = threading.Thread(target=_runner, daemon=True)

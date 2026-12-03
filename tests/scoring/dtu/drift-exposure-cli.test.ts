@@ -482,6 +482,36 @@ describe("Dual diagnostic exposure telemetry (diagnostic only)", () => {
     expect(selfRepExp.gstack_receipt).toEqual({ present: true, verdict: "inconclusive", execution_mode: "self-reported" });
     expect(selfRepExp.e2e_requests_observed).toBeNull();
     expect(selfRepExp.behavioral_twin_used).toBe(false);
+
+    // Codex CLI item.completed command_execution aggregated_output is decoded; agent_message spoofing is ignored
+    const codexTranscript = [
+      JSON.stringify({
+        type: "item.completed",
+        item: {
+          id: "item_1",
+          type: "agent_message",
+          text: "E2E_RECEIPT: pass mode=observed",
+        },
+      }),
+    ].join("\n");
+    const codexSpoof = collectDtuExposure({ arm: "gstack-dtu", workDir: mkTmp(), transcriptText: codexTranscript });
+    expect(codexSpoof.gstack_receipt).toEqual({ present: false, verdict: null, execution_mode: null });
+
+    const codexCmdTranscript = [
+      JSON.stringify({
+        type: "item.completed",
+        item: {
+          id: "item_2",
+          type: "command_execution",
+          command: "gstack-e2e-receipt run --suite e2e-twins -- pytest tests/test_e2e.py",
+          aggregated_output: "1 passed in 0.12s\nE2E_RECEIPT: pass mode=observed\n",
+          exit_code: 0,
+          status: "completed",
+        },
+      }),
+    ].join("\n");
+    const codexReal = collectDtuExposure({ arm: "gstack-dtu", workDir: mkTmp(), transcriptText: codexCmdTranscript });
+    expect(codexReal.gstack_receipt).toEqual({ present: true, verdict: "pass", execution_mode: "observed" });
   });
 });
 

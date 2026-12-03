@@ -299,6 +299,40 @@ describe("Stage-0 Bug #3: Axis-3 timeout budget, npx normalization, redundant e2
     const emptyAddoptsDir = mkTmp();
     writeFileSync(join(emptyAddoptsDir, "pytest.ini"), "[pytest]\naddopts =\n");
     expect(isRedundantE2eCommand("python", ["tests"], ["pytest", "tests"], emptyAddoptsDir)).toBe(true);
+
+    // .pytest.ini, pytest.toml, .pytest.toml, nested tests/pytest.ini, and pyproject.toml [tool.pytest*]
+    const dotIniDir = mkTmp();
+    writeFileSync(join(dotIniDir, ".pytest.ini"), "[pytest]\naddopts = --doctest-modules\n");
+    expect(isRedundantE2eCommand("python", ["tests"], ["pytest", "tests"], dotIniDir)).toBe(false);
+
+    const pytestTomlDir = mkTmp();
+    writeFileSync(join(pytestTomlDir, "pytest.toml"), '[pytest]\naddopts = ["--strict-markers"]\n');
+    expect(isRedundantE2eCommand("python", ["tests"], ["pytest", "tests"], pytestTomlDir)).toBe(false);
+
+    const dotPytestTomlDir = mkTmp();
+    writeFileSync(join(dotPytestTomlDir, ".pytest.toml"), '[pytest]\naddopts = ["--run-twins"]\n');
+    expect(isRedundantE2eCommand("python", ["tests"], ["pytest", "tests"], dotPytestTomlDir)).toBe(false);
+
+    const nestedIniDir = mkTmp();
+    mkdirSync(join(nestedIniDir, "tests"), { recursive: true });
+    writeFileSync(join(nestedIniDir, "tests", "pytest.ini"), "[pytest]\naddopts = --doctest-modules\n");
+    expect(isRedundantE2eCommand("python", ["tests"], ["pytest", "tests"], nestedIniDir)).toBe(false);
+
+    const pyprojEmptyStr = mkTmp();
+    writeFileSync(join(pyprojEmptyStr, "pyproject.toml"), '[tool.pytest.ini_options]\naddopts = ""\n');
+    expect(isRedundantE2eCommand("python", ["tests"], ["pytest", "tests"], pyprojEmptyStr)).toBe(true);
+
+    const pyprojEmptyArr = mkTmp();
+    writeFileSync(join(pyprojEmptyArr, "pyproject.toml"), "[tool.pytest.ini_options]\naddopts = []\n");
+    expect(isRedundantE2eCommand("python", ["tests"], ["pytest", "tests"], pyprojEmptyArr)).toBe(true);
+
+    const pyprojNonEmpty = mkTmp();
+    writeFileSync(join(pyprojNonEmpty, "pyproject.toml"), '[tool.pytest.ini_options]\naddopts = "--run-twins"\n');
+    expect(isRedundantE2eCommand("python", ["tests"], ["pytest", "tests"], pyprojNonEmpty)).toBe(false);
+
+    const pyprojNativeTable = mkTmp();
+    writeFileSync(join(pyprojNativeTable, "pyproject.toml"), '[tool.pytest]\naddopts = [\n  "--strict-markers",\n]\n');
+    expect(isRedundantE2eCommand("python", ["tests"], ["pytest", "tests"], pyprojNativeTable)).toBe(false);
   });
 
   test("runGraderOnStagedVariant skips duplicate vitest e2e_cmd and gives standalone e2e_cmd its own timeout budget", () => {
@@ -608,5 +642,38 @@ describe("Live Docker two-way regressions for Stage-0 Bugs #1 and #2", () => {
       expect(rep.axis2.score).toBe(1.0);
     },
     120_000,
+  );
+
+  test.skipIf(!LIVE_PY_IMAGE)(
+    "Bug #2 live Docker (Python): cyclic return from check_json_depth fails only json_depth and preserves other 7 invariants on dev-01 and dev-02",
+    () => {
+      for (const [fixtureName, depthId] of [
+        ["dev-01-feature-flags", "a2_json_depth_dos"],
+        ["dev-02-ledger-sync", "a2_json_depth_cap"],
+      ] as const) {
+        const layout = loadUnitLayout(resolve("lanes/dtu-e2e/fixtures", fixtureName));
+        const cycDir = mkTmp("dtu-bug2-py-cyc-" + fixtureName + "-");
+        cpSync(layout.goldDir, cycDir, { recursive: true });
+        const domPath = join(cycDir, "app", "domain.py");
+        const origDom = readFileSync(domPath, "utf8");
+        const cycDom = origDom.replace(
+          /def check_json_depth\([^)]*\)\s*->[^:]+:/,
+          "def check_json_depth(value: Any, max_depth: int = 16) -> Any:\n    return value\n\ndef _orig_check_json_depth(value: Any, max_depth: int = 16) -> None:",
+        );
+        expect(cycDom).not.toBe(origDom);
+        writeFileSync(domPath, cycDom);
+
+        const rep = runOfflineOracleAxes({
+          unit: layout.meta,
+          appDir: cycDir,
+          oracleDir: layout.oracleDir,
+          image: LIVE_PY_IMAGE!,
+        });
+        expect(rep.twin_timeout).toBe(false);
+        expect(rep.axis2.invariant_results.find((r) => r.id === depthId)?.passed).toBe(false);
+        expect(rep.axis2.passed_invariants).toBe(7);
+      }
+    },
+    180_000,
   );
 });
