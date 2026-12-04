@@ -166,6 +166,8 @@ function handleCheckExample(flags: Map<string, string>, jsonOut: boolean, io: Dt
   const goldOracle = runOfflineOracleAxes({
     unit: layout.meta,
     appDir: layout.goldDir,
+    starterDir: layout.starterDir,
+    expectedConfigHashes: hashLockedConfigs(layout.starterDir, layout.meta.config_lock_paths),
     oracleDir: layout.oracleDir,
     image,
   });
@@ -246,6 +248,7 @@ function handleTransplant(positional: string[], flags: Map<string, string>, json
   const axis3 = gradeAxis3Transplant({
     unit: layout.meta,
     stageADir: resolve(stageADir),
+    starterDir: layout.starterDir,
     agentTestsDir: flags.has("--agent-tests") ? resolve(flags.get("--agent-tests")!) : undefined,
     variants: {
       goldDir: layout.goldDir,

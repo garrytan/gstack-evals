@@ -18,7 +18,7 @@ import {
   type DtuContainerDriver,
   type DtuTwoContainerOracleDriver,
 } from "./sandbox-runner.ts";
-import { normalizeE2eCommand } from "./transplant.ts";
+import { materializeVariantTree, normalizeE2eCommand } from "./transplant.ts";
 import {
   computeDefectBreakdown,
   DtuError,
@@ -156,6 +156,14 @@ export function oracleSupportsServeTwins(oracleDir: string, language: DtuLanguag
 export function runOfflineOracleAxes(opts: {
   unit: DtuUnitMeta;
   appDir: string;
+  /** Base starter directory required to materialize overlay variants when unit.variant_layout === "overlay". */
+  starterDir?: string;
+  /** Optional intermediate overlay layers applied on starterDir before appDir (e.g. [goldDir]). */
+  baseOverlayDirs?: readonly string[];
+  /** True when appDir is already a full workspace (e.g., starterDir or an agent workspace) rather than an overlay. */
+  isFullWorkspace?: boolean;
+  /** Optional expected config hashes verified when materializing/staging. */
+  expectedConfigHashes?: Record<string, string>;
   oracleDir: string;
   image?: string;
   docker?: string;
@@ -204,8 +212,29 @@ export function runOfflineOracleAxes(opts: {
   mkdirSync(outDir, { recursive: true });
 
   const roMounts: ReadOnlyMount[] = [{ host: oracleDir, path: "/oracle" }];
+  const useOverlay =
+    opts.unit.variant_layout === "overlay" &&
+    !opts.isFullWorkspace &&
+    !(opts.starterDir && resolve(opts.appDir) === resolve(opts.starterDir));
+
+  let materialized: ReturnType<typeof materializeVariantTree> | null = null;
   try {
-    const appRoot = resolve(opts.appDir);
+    materialized = useOverlay
+      ? materializeVariantTree({
+          unit: opts.unit,
+          variantDir: opts.appDir,
+          starterDir: opts.starterDir,
+          baseOverlayDirs: opts.baseOverlayDirs,
+          expectedConfigHashes: opts.expectedConfigHashes,
+          scratchBase: scratch,
+        })
+      : materializeVariantTree({
+          unit: { ...opts.unit, variant_layout: "full" },
+          variantDir: opts.appDir,
+          expectedConfigHashes: opts.expectedConfigHashes,
+          scratchBase: scratch,
+        });
+    const appRoot = materialized.dir;
     for (const rel of opts.unit.production_paths) {
       const roCopy = join(roStoreDir, rel);
       const placeholder = join(workCopy, rel);
@@ -306,6 +335,7 @@ export function runOfflineOracleAxes(opts: {
     }
     return parseOracleAxesJson(parsed);
   } finally {
+    materialized?.cleanup();
     rmSync(scratch, { recursive: true, force: true });
   }
 }

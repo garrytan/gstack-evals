@@ -1768,6 +1768,8 @@ export async function runDtuStage0(opts: Stage0RunOptions): Promise<Stage0RunRes
             oracleReport = runOfflineOracleAxes({
               unit: layout.meta,
               appDir: sessionResult.workDir,
+              starterDir: layout.starterDir,
+              isFullWorkspace: true,
               oracleDir: layout.oracleDir,
               image: pinnedUnitImg,
               docker,
@@ -1797,6 +1799,8 @@ export async function runDtuStage0(opts: Stage0RunOptions): Promise<Stage0RunRes
             axis3 = gradeAxis3Transplant({
               unit: layout.meta,
               stageADir: sessionResult.workDir,
+              stageAIsOverlay: false,
+              starterDir: layout.starterDir,
               variants: {
                 goldDir: layout.goldDir,
                 goldRefactoredDir: layout.goldRefactoredDir,

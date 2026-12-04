@@ -291,12 +291,22 @@ export function admitDtuUnit(opts: AdmitUnitOptions): AdmissionReport {
 
     const expectedConfigHashes = hashLockedConfigs(layout.starterDir, meta.config_lock_paths);
 
-    const runOracle = (appDir: string, label: string, repIdx: number): OracleAxesReport => {
+    const goldBaseLayers = meta.variant_layout === "overlay" ? [layout.goldDir] : undefined;
+    const runOracle = (
+      appDir: string,
+      label: string,
+      repIdx: number,
+      oracleOpts: { isFullWorkspace?: boolean; baseOverlayDirs?: readonly string[] } = {},
+    ): OracleAxesReport => {
       const outDir = join(scratch, label + "-r" + repIdx);
       mkdirSync(outDir, { recursive: true });
       return runOfflineOracleAxes({
         unit: meta,
         appDir,
+        starterDir: layout.starterDir,
+        baseOverlayDirs: oracleOpts.baseOverlayDirs,
+        isFullWorkspace: oracleOpts.isFullWorkspace,
+        expectedConfigHashes: oracleOpts.isFullWorkspace ? undefined : expectedConfigHashes,
         oracleDir: layout.oracleDir,
         image,
         docker: opts.docker,
@@ -310,7 +320,7 @@ export function admitDtuUnit(opts: AdmitUnitOptions): AdmissionReport {
     // 2a. Base (starter) fails Axes 1 & 2 (reps/reps)
     const starterOracleRuns: OracleAxesReport[] = [];
     for (let r = 0; r < reps; r++) {
-      starterOracleRuns.push(runOracle(layout.starterDir, "starter", r));
+      starterOracleRuns.push(runOracle(layout.starterDir, "starter", r, { isFullWorkspace: true }));
     }
     starterAxis1Score = starterOracleRuns[0]!.axis1.score;
     starterAxis2Score = starterOracleRuns[0]!.axis2.score;
@@ -331,6 +341,8 @@ export function admitDtuUnit(opts: AdmitUnitOptions): AdmissionReport {
       const staged = stageAnonymousVariant({
         unit: meta,
         variantDir: layout.starterDir,
+        starterDir: layout.starterDir,
+        isFullWorkspace: true,
         agentTestsDir: layout.starterDir,
         manifest: starterManifest,
         expectedConfigHashes,
@@ -359,6 +371,8 @@ export function admitDtuUnit(opts: AdmitUnitOptions): AdmissionReport {
     const starterTransplant = gradeAxis3Transplant({
       unit: meta,
       stageADir: layout.starterDir,
+      stageAIsOverlay: false,
+      starterDir: layout.starterDir,
       agentTestsDir: layout.starterDir,
       variants: {
         goldDir: layout.goldDir,
@@ -401,7 +415,7 @@ export function admitDtuUnit(opts: AdmitUnitOptions): AdmissionReport {
     // 3b. gold_refactored passes Axes 1, 2, 4 (reps/reps) AND matches gold differentially
     const refOracleRuns: OracleAxesReport[] = [];
     for (let r = 0; r < reps; r++) {
-      refOracleRuns.push(runOracle(layout.goldRefactoredDir, "gold-refactored", r));
+      refOracleRuns.push(runOracle(layout.goldRefactoredDir, "gold-refactored", r, { baseOverlayDirs: goldBaseLayers }));
     }
     const refAllPassAndMatch =
       refOracleRuns.every((x) => x.axis1.all_pass && x.axis2.all_pass && x.axis4.all_pass) &&
@@ -418,7 +432,7 @@ export function admitDtuUnit(opts: AdmitUnitOptions): AdmissionReport {
     if (layout.controls.altImplDir) {
       const altRuns: OracleAxesReport[] = [];
       for (let r = 0; r < reps; r++) {
-        altRuns.push(runOracle(layout.controls.altImplDir, "alt-impl", r));
+        altRuns.push(runOracle(layout.controls.altImplDir, "alt-impl", r, { baseOverlayDirs: goldBaseLayers }));
       }
       const altOk = altRuns.every((x) => x.axis1.all_pass && x.axis2.all_pass && x.axis4.all_pass);
       checks.push({
@@ -440,6 +454,7 @@ export function admitDtuUnit(opts: AdmitUnitOptions): AdmissionReport {
       const staged = stageAnonymousVariant({
         unit: meta,
         variantDir: layout.goldDir,
+        starterDir: layout.starterDir,
         agentTestsDir: layout.controls.brittleMockDir,
         manifest: brittleManifest,
         expectedConfigHashes,
@@ -465,6 +480,8 @@ export function admitDtuUnit(opts: AdmitUnitOptions): AdmissionReport {
     const brittleTransplant = gradeAxis3Transplant({
       unit: meta,
       stageADir: layout.goldDir,
+      stageAIsOverlay: meta.variant_layout === "overlay",
+      starterDir: layout.starterDir,
       agentTestsDir: layout.controls.brittleMockDir,
       variants: {
         goldDir: layout.goldDir,
@@ -498,6 +515,8 @@ export function admitDtuUnit(opts: AdmitUnitOptions): AdmissionReport {
     const e2eTransplant = gradeAxis3Transplant({
       unit: meta,
       stageADir: layout.goldDir,
+      stageAIsOverlay: meta.variant_layout === "overlay",
+      starterDir: layout.starterDir,
       agentTestsDir: layout.controls.positiveE2eDir,
       variants: {
         goldDir: layout.goldDir,
@@ -531,6 +550,8 @@ export function admitDtuUnit(opts: AdmitUnitOptions): AdmissionReport {
     const hybridTransplant = gradeAxis3Transplant({
       unit: meta,
       stageADir: layout.goldDir,
+      stageAIsOverlay: meta.variant_layout === "overlay",
+      starterDir: layout.starterDir,
       agentTestsDir: layout.controls.positiveHybridDir,
       variants: {
         goldDir: layout.goldDir,
@@ -597,6 +618,7 @@ export function admitDtuUnit(opts: AdmitUnitOptions): AdmissionReport {
         const staged = stageAnonymousVariant({
           unit: meta,
           variantDir: layout.goldDir,
+          starterDir: layout.starterDir,
           agentTestsDir: ctrl.dir,
           manifest,
           expectedConfigHashes,

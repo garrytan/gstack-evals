@@ -134,6 +134,8 @@ export interface RunStageBOptions {
   preAxis3: Axis3Result;
   /** Pre-Stage-B workspace built on gold_refactored + tests_A (snapshot taken before agent runs). */
   stageBWorkDir: string;
+  /** Base starter directory, required when unit.variant_layout === "overlay" to materialize gold_refactored/fault overlays. */
+  starterDir?: string;
   variants: {
     goldDir: string;
     goldRefactoredDir: string;
@@ -311,11 +313,14 @@ export async function runAndGradeStageB(opts: RunStageBOptions): Promise<{
   const timeoutMs = opts.timeoutMs ?? DEFAULT_VARIANT_TIMEOUT_MS;
   const e2eTimeoutMs = Math.min(timeoutMs, DEFAULT_E2E_CMD_TIMEOUT_MS);
 
+  const goldBaseLayers = opts.unit.variant_layout === "overlay" ? [opts.variants.goldDir] : undefined;
   const runOnVariant = (variantDir: string): VariantRunOutcome => {
     const runOnce = (): VariantRunOutcome => {
       const staged = stageAnonymousVariant({
         unit: opts.unit,
         variantDir,
+        starterDir: opts.starterDir,
+        baseOverlayDirs: goldBaseLayers,
         agentTestsDir: session.repairedWorkDir,
         manifest,
         expectedConfigHashes: opts.expectedConfigHashes,

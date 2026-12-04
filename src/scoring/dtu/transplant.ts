@@ -4,9 +4,21 @@
 // refactor brittleness, and scores 2-of-2 fault kills by surviving tests S (padding-immune).
 // Standalone shared module: never imports from lanes/.
 import { createHash, randomBytes } from "node:crypto";
-import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  cpSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import type { ReadOnlyMount, StepResult } from "../../trial/sandbox.ts";
 import {
   copyTreeStrictNoSymlinks,
@@ -174,6 +186,349 @@ export function hashLockedConfigs(dir: string, configLockPaths: readonly string[
   return out;
 }
 
+export const DTU_OVERLAY_DELETES_FILE = ".dtu-overlay-deletes.json";
+
+export interface MaterializedVariant {
+  /** Directory holding the full materialized production_paths + config_lock_paths tree. */
+  dir: string;
+  /** Removes any ephemeral materialized directory (no-op when materialized === false). */
+  cleanup: () => void;
+  /** True when an ephemeral overlay directory was materialized; false when variantDir was used directly. */
+  materialized: boolean;
+}
+
+function touchesAnyRoot(relPath: string, roots: readonly string[]): boolean {
+  return roots.some((r) => relPath === r || relPath.startsWith(r + "/") || r.startsWith(relPath + "/"));
+}
+
+function verifyExpectedConfigHashes(dir: string, expectedConfigHashes: Record<string, string>): void {
+  const realBase = realpathSync(resolve(dir));
+  for (const [rel, expectedSha] of Object.entries(expectedConfigHashes)) {
+    let cleanRel: string;
+    try {
+      cleanRel = normalizeRelativePath(rel, "config_lock_paths");
+    } catch (err) {
+      throw new DtuError("E_DTU_TRANSPLANT", err instanceof Error ? err.message : String(err));
+    }
+    const segments = cleanRel.split("/");
+    let cur = resolve(dir);
+    for (const seg of segments) {
+      cur = join(cur, seg);
+      const st = lstatSync(cur, { throwIfNoEntry: false });
+      if (!st) {
+        throw new DtuError("E_DTU_TRANSPLANT", "variant missing hash-locked config: " + rel);
+      }
+      if (st.isSymbolicLink()) {
+        throw new DtuError("E_DTU_TRANSPLANT", "symlink refused in hash-locked config: " + rel);
+      }
+    }
+    const st = lstatSync(cur);
+    if (!st.isFile()) {
+      throw new DtuError("E_DTU_TRANSPLANT", "hash-locked config is not a regular file: " + rel);
+    }
+    const realTarget = realpathSync(cur);
+    if (realTarget !== realBase && !realTarget.startsWith(realBase + sep)) {
+      throw new DtuError("E_DTU_TRANSPLANT", "hash-locked config resolves outside root: " + rel);
+    }
+    const actualSha = sha256File(cur);
+    if (actualSha !== expectedSha) {
+      throw new DtuError(
+        "E_DTU_TRANSPLANT",
+        "hash-locked config mismatch on " + rel + " (expected " + expectedSha.slice(0, 12) + ", got " + actualSha.slice(0, 12) + ")",
+      );
+    }
+  }
+}
+
+function parseStrictOverlayDeletePath(raw: unknown, idx: number): string {
+  if (typeof raw !== "string" || raw.length === 0 || raw.trim() !== raw) {
+    throw new DtuError(
+      "E_DTU_TRANSPLANT",
+      DTU_OVERLAY_DELETES_FILE + "[" + idx + "] must be a non-empty relative POSIX file path",
+    );
+  }
+  if (raw.includes("\0") || raw.includes("\\") || raw.startsWith("/") || raw.endsWith("/")) {
+    throw new DtuError(
+      "E_DTU_TRANSPLANT",
+      DTU_OVERLAY_DELETES_FILE + "[" + idx + "] has forbidden path syntax: " + JSON.stringify(raw),
+    );
+  }
+  const segs = raw.split("/");
+  if (segs.some((s) => s === "" || s === "." || s === "..")) {
+    throw new DtuError(
+      "E_DTU_TRANSPLANT",
+      DTU_OVERLAY_DELETES_FILE + "[" + idx + "] must not contain traversal or empty segments: " + JSON.stringify(raw),
+    );
+  }
+  try {
+    return normalizeRelativePath(raw, DTU_OVERLAY_DELETES_FILE + "[" + idx + "]");
+  } catch (err) {
+    throw new DtuError("E_DTU_TRANSPLANT", err instanceof Error ? err.message : String(err));
+  }
+}
+
+/**
+ * Materializes a DTU reference variant into a complete production + config tree.
+ * - When unit.variant_layout !== "overlay" (default "full"), verifies variantDir (and optional
+ *   expectedConfigHashes) in place without copying.
+ * - When unit.variant_layout === "overlay", copies starterDir's production_paths + config_lock_paths
+ *   (strict no-symlinks, hooks stripped) into an ephemeral directory, then applies each overlay layer
+ *   in order ([...(baseOverlayDirs ?? []), variantDir], e.g. starter -> gold -> fault_k). Each layer
+ *   applies optional .dtu-overlay-deletes.json (strictly inside production_paths and disjoint from
+ *   config_lock_paths) followed by copying every regular file in the layer (rejecting symlinks,
+ *   forbidden hooks, escapes, and config_lock_paths overwrites with E_DTU_TRANSPLANT), and verifies
+ *   expectedConfigHashes on the final materialized copy.
+ * Callers must always invoke cleanup() in a finally block.
+ */
+export function materializeVariantTree(opts: {
+  unit: DtuUnitMeta;
+  variantDir: string;
+  starterDir?: string;
+  baseOverlayDirs?: readonly string[];
+  expectedConfigHashes?: Record<string, string>;
+  scratchBase?: string;
+}): MaterializedVariant {
+  const { unit } = opts;
+  const resolvedVariant = resolve(opts.variantDir);
+
+  if (unit.variant_layout !== "overlay") {
+    if (!existsSync(resolvedVariant)) {
+      throw new DtuError("E_DTU_TRANSPLANT", "variant directory missing: " + opts.variantDir);
+    }
+    if (opts.expectedConfigHashes) {
+      verifyExpectedConfigHashes(resolvedVariant, opts.expectedConfigHashes);
+    }
+    return {
+      dir: resolvedVariant,
+      cleanup: () => {},
+      materialized: false,
+    };
+  }
+
+  if (!opts.starterDir) {
+    throw new DtuError("E_DTU_TRANSPLANT", "starterDir is required to materialize overlay variant: " + opts.variantDir);
+  }
+  const resolvedStarter = resolve(opts.starterDir);
+  const starterSt = lstatSync(resolvedStarter, { throwIfNoEntry: false });
+  if (!starterSt) {
+    throw new DtuError("E_DTU_TRANSPLANT", "starter directory missing for overlay variant: " + opts.starterDir);
+  }
+  if (starterSt.isSymbolicLink() || !starterSt.isDirectory()) {
+    throw new DtuError(
+      "E_DTU_TRANSPLANT",
+      "starter directory must be a regular directory, not a symlink or file: " + opts.starterDir,
+    );
+  }
+  const realStarter = realpathSync(resolvedStarter);
+
+  const rawLayers = [...(opts.baseOverlayDirs ?? []), opts.variantDir];
+  const resolvedLayers: Array<{ resolved: string; real: string }> = [];
+  const seenRealLayers = new Set<string>();
+  for (const rawLayer of rawLayers) {
+    const resolvedLayer = resolve(rawLayer);
+    const layerSt = lstatSync(resolvedLayer, { throwIfNoEntry: false });
+    if (!layerSt) {
+      throw new DtuError("E_DTU_TRANSPLANT", "variant directory missing: " + rawLayer);
+    }
+    if (layerSt.isSymbolicLink() || !layerSt.isDirectory()) {
+      throw new DtuError(
+        "E_DTU_TRANSPLANT",
+        "overlay variant must be a regular directory, not a symlink or file: " + rawLayer,
+      );
+    }
+    const realLayer = realpathSync(resolvedLayer);
+    if (resolvedLayer === resolvedStarter || realLayer === realStarter) {
+      throw new DtuError("E_DTU_TRANSPLANT", "overlay layer must not be starterDir: " + rawLayer);
+    }
+    if (seenRealLayers.has(realLayer)) {
+      throw new DtuError("E_DTU_TRANSPLANT", "duplicate overlay layer in chain: " + rawLayer);
+    }
+    seenRealLayers.add(realLayer);
+    resolvedLayers.push({ resolved: resolvedLayer, real: realLayer });
+  }
+
+  const prodRoots = unit.production_paths.map((p) => normalizeRelativePath(p, "production_paths"));
+  const lockRoots = unit.config_lock_paths.map((p) => normalizeRelativePath(p, "config_lock_paths"));
+  const protectedPaths = [...new Set([...prodRoots, ...lockRoots])];
+
+  const base = opts.scratchBase ?? tmpdir();
+  mkdirSync(base, { recursive: true });
+  const rootDir = mkdtempSync(join(base, "dtu-overlay-"));
+
+  try {
+    for (const rel of protectedPaths) {
+      copyTreeStrictNoSymlinks(resolvedStarter, rel, join(rootDir, rel), { stripHooks: true });
+    }
+
+    const realRoot = realpathSync(rootDir);
+
+    const applyLayer = (resolvedLayer: string, realLayer: string) => {
+      const deletesPath = join(resolvedLayer, DTU_OVERLAY_DELETES_FILE);
+      const delSt = lstatSync(deletesPath, { throwIfNoEntry: false });
+      if (delSt) {
+        if (delSt.isSymbolicLink() || !delSt.isFile()) {
+          throw new DtuError("E_DTU_TRANSPLANT", DTU_OVERLAY_DELETES_FILE + " must be a regular file, not a symlink or directory");
+        }
+        let rawText: string | null;
+        try {
+          rawText = readBoundedRegularFileNoFollow(deletesPath, 1024 * 1024);
+        } catch (err) {
+          throw new DtuError(
+            "E_DTU_TRANSPLANT",
+            "unreadable " + DTU_OVERLAY_DELETES_FILE + ": " + (err instanceof Error ? err.message : String(err)),
+          );
+        }
+        if (rawText === null) {
+          throw new DtuError("E_DTU_TRANSPLANT", "unreadable " + DTU_OVERLAY_DELETES_FILE);
+        }
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(rawText);
+        } catch (err) {
+          throw new DtuError(
+            "E_DTU_TRANSPLANT",
+            "invalid JSON in " + DTU_OVERLAY_DELETES_FILE + ": " + (err instanceof Error ? err.message : String(err)),
+          );
+        }
+        if (!Array.isArray(parsed)) {
+          throw new DtuError("E_DTU_TRANSPLANT", DTU_OVERLAY_DELETES_FILE + " must be a JSON array of relative POSIX file paths");
+        }
+
+        for (let i = 0; i < parsed.length; i++) {
+          const cleanRel = parseStrictOverlayDeletePath(parsed[i], i);
+          if (!isUnderRoots(cleanRel, prodRoots)) {
+            throw new DtuError("E_DTU_TRANSPLANT", "overlay delete path outside production_paths: " + cleanRel);
+          }
+          if (touchesAnyRoot(cleanRel, lockRoots)) {
+            throw new DtuError("E_DTU_TRANSPLANT", "overlay delete path cannot touch config_lock_paths: " + cleanRel);
+          }
+          const segs = cleanRel.split("/");
+          let cur = rootDir;
+          for (let s = 0; s < segs.length; s++) {
+            cur = join(cur, segs[s]!);
+            const segSt = lstatSync(cur, { throwIfNoEntry: false });
+            if (!segSt) break;
+            if (segSt.isSymbolicLink()) {
+              throw new DtuError("E_DTU_TRANSPLANT", "symlink refused while deleting overlay path: " + cleanRel);
+            }
+            if (s < segs.length - 1) {
+              if (!segSt.isDirectory()) {
+                throw new DtuError("E_DTU_TRANSPLANT", "overlay delete traverses non-directory ancestor: " + cleanRel);
+              }
+            } else {
+              if (!segSt.isFile()) {
+                throw new DtuError("E_DTU_TRANSPLANT", "overlay delete target must be a regular file, not a directory: " + cleanRel);
+              }
+              const realParent = realpathSync(dirname(cur));
+              if (realParent !== realRoot && !realParent.startsWith(realRoot + sep)) {
+                throw new DtuError("E_DTU_TRANSPLANT", "overlay delete target escapes materialized root: " + cleanRel);
+              }
+              rmSync(cur);
+            }
+          }
+        }
+      }
+
+      const walkOverlay = (dir: string, relPrefix: string) => {
+        for (const entry of readdirSync(dir)) {
+          const rel = relPrefix ? relPrefix + "/" + entry : entry;
+          const sp = join(dir, entry);
+          const st = lstatSync(sp, { throwIfNoEntry: false });
+          if (!st) continue;
+          if (st.isSymbolicLink()) {
+            throw new DtuError("E_DTU_TRANSPLANT", "symlink refused in overlay variant: " + rel);
+          }
+          if (relPrefix === "" && entry === DTU_OVERLAY_DELETES_FILE) {
+            continue;
+          }
+          if (st.isDirectory()) {
+            if (entry === "__pycache__" || entry === ".pytest_cache") continue;
+            if (entry === ".git") {
+              throw new DtuError("E_DTU_TRANSPLANT", "forbidden .git directory in overlay variant: " + rel);
+            }
+            if (entry === GRADER_PYTEST_PLUGIN_NAME) {
+              throw new DtuError("E_DTU_TRANSPLANT", "forbidden grader plugin directory in overlay variant: " + rel);
+            }
+            const realSp = realpathSync(sp);
+            if (realSp !== realLayer && !realSp.startsWith(realLayer + sep)) {
+              throw new DtuError("E_DTU_TRANSPLANT", "overlay directory resolves outside variant root: " + rel);
+            }
+            if (lockRoots.some((lr) => rel === lr || rel.startsWith(lr + "/"))) {
+              throw new DtuError("E_DTU_TRANSPLANT", "overlay directory cannot touch config_lock_paths: " + rel);
+            }
+            const insideProd = isUnderRoots(rel, prodRoots);
+            const ancestorOfProd = prodRoots.some((pr) => pr.startsWith(rel + "/"));
+            if (!insideProd && !ancestorOfProd) {
+              throw new DtuError("E_DTU_TRANSPLANT", "overlay directory outside production_paths: " + rel);
+            }
+            walkOverlay(sp, rel);
+            continue;
+          }
+          if (!st.isFile()) {
+            throw new DtuError("E_DTU_TRANSPLANT", "unsupported non-regular entry in overlay variant: " + rel);
+          }
+          if (
+            FORBIDDEN_HOOK_FILES.has(entry) ||
+            FORBIDDEN_HOOK_EXT.test(entry) ||
+            rel.split("/").includes(GRADER_PYTEST_PLUGIN_NAME)
+          ) {
+            throw new DtuError("E_DTU_TRANSPLANT", "forbidden hook file refused in overlay variant: " + rel);
+          }
+          if (!isUnderRoots(rel, prodRoots)) {
+            throw new DtuError("E_DTU_TRANSPLANT", "overlay file outside production_paths: " + rel);
+          }
+          if (touchesAnyRoot(rel, lockRoots)) {
+            throw new DtuError("E_DTU_TRANSPLANT", "overlay file cannot overwrite config_lock_paths: " + rel);
+          }
+          const realSp = realpathSync(sp);
+          if (realSp !== realLayer && !realSp.startsWith(realLayer + sep)) {
+            throw new DtuError("E_DTU_TRANSPLANT", "overlay file resolves outside variant root: " + rel);
+          }
+
+          const segs = rel.split("/");
+          let curDst = rootDir;
+          for (let i = 0; i < segs.length - 1; i++) {
+            curDst = join(curDst, segs[i]!);
+            const segSt = lstatSync(curDst, { throwIfNoEntry: false });
+            if (segSt && (segSt.isSymbolicLink() || !segSt.isDirectory())) {
+              throw new DtuError("E_DTU_TRANSPLANT", "overlay file collides with non-directory ancestor: " + rel);
+            }
+          }
+          const dst = join(rootDir, rel);
+          const dstSt = lstatSync(dst, { throwIfNoEntry: false });
+          if (dstSt && (dstSt.isSymbolicLink() || !dstSt.isFile())) {
+            throw new DtuError("E_DTU_TRANSPLANT", "overlay file collides with existing non-file destination: " + rel);
+          }
+          mkdirSync(dirname(dst), { recursive: true });
+          const realDstParent = realpathSync(dirname(dst));
+          if (realDstParent !== realRoot && !realDstParent.startsWith(realRoot + sep)) {
+            throw new DtuError("E_DTU_TRANSPLANT", "overlay destination escapes materialized root: " + rel);
+          }
+          copyFileSync(sp, dst);
+        }
+      };
+      walkOverlay(resolvedLayer, "");
+    };
+
+    for (const layer of resolvedLayers) {
+      applyLayer(layer.resolved, layer.real);
+    }
+
+    if (opts.expectedConfigHashes) {
+      verifyExpectedConfigHashes(rootDir, opts.expectedConfigHashes);
+    }
+  } catch (err) {
+    rmSync(rootDir, { recursive: true, force: true });
+    throw err;
+  }
+
+  return {
+    dir: rootDir,
+    cleanup: () => rmSync(rootDir, { recursive: true, force: true }),
+    materialized: true,
+  };
+}
+
 export interface StagedVariant {
   rootDir: string;
   workDir: string;
@@ -221,53 +576,59 @@ function collectFiles(baseDir: string, relPath: string): string[] {
 export function stageAnonymousVariant(opts: {
   unit: DtuUnitMeta;
   variantDir: string;
+  /** Base starter directory required to materialize overlay variants when unit.variant_layout === "overlay". */
+  starterDir?: string;
+  /** Optional intermediate overlay layers applied on starterDir before variantDir (e.g. [goldDir]). */
+  baseOverlayDirs?: readonly string[];
+  /** True when variantDir is already a full workspace (e.g., agent stage_a workspace or starter) rather than an overlay. */
+  isFullWorkspace?: boolean;
   agentTestsDir: string;
   manifest: DtuManifest;
   expectedConfigHashes?: Record<string, string>;
   scratchBase?: string;
 }): StagedVariant {
   const { unit, variantDir, agentTestsDir, manifest } = opts;
-  if (!existsSync(variantDir)) {
-    throw new DtuError("E_DTU_TRANSPLANT", "variant directory missing: " + variantDir);
-  }
+  const useOverlay =
+    unit.variant_layout === "overlay" &&
+    !opts.isFullWorkspace &&
+    !(opts.starterDir && resolve(variantDir) === resolve(opts.starterDir));
 
-  // Verify hash-locked configs before staging
-  if (opts.expectedConfigHashes) {
-    for (const [rel, expectedSha] of Object.entries(opts.expectedConfigHashes)) {
-      const p = join(variantDir, rel);
-      if (!existsSync(p)) {
-        throw new DtuError("E_DTU_TRANSPLANT", "variant missing hash-locked config: " + rel);
-      }
-      const actualSha = sha256File(p);
-      if (actualSha !== expectedSha) {
-        throw new DtuError(
-          "E_DTU_TRANSPLANT",
-          "hash-locked config mismatch on " + rel + " (expected " + expectedSha.slice(0, 12) + ", got " + actualSha.slice(0, 12) + ")",
-        );
-      }
-    }
-  }
+  const materialized = useOverlay
+    ? materializeVariantTree({
+        unit,
+        variantDir,
+        starterDir: opts.starterDir,
+        baseOverlayDirs: opts.baseOverlayDirs,
+        expectedConfigHashes: opts.expectedConfigHashes,
+        scratchBase: opts.scratchBase,
+      })
+    : materializeVariantTree({
+        unit: { ...unit, variant_layout: "full" },
+        variantDir,
+        expectedConfigHashes: opts.expectedConfigHashes,
+        scratchBase: opts.scratchBase,
+      });
 
   const base = opts.scratchBase ?? tmpdir();
   const rootDir = join(base, "dtu-stage-" + randomBytes(8).toString("hex"));
   const workDir = join(rootDir, "work");
   const roStoreDir = join(rootDir, "ro");
   const outDir = join(rootDir, "out");
-  mkdirSync(workDir, { recursive: true });
-  mkdirSync(roStoreDir, { recursive: true });
-  mkdirSync(outDir, { recursive: true });
-
-  const protectedPaths = [...unit.production_paths, ...unit.config_lock_paths];
+  const protectedPaths = [...new Set([...unit.production_paths, ...unit.config_lock_paths])];
   const roMounts: ReadOnlyMount[] = [];
 
   try {
+    mkdirSync(workDir, { recursive: true });
+    mkdirSync(roStoreDir, { recursive: true });
+    mkdirSync(outDir, { recursive: true });
+
     // Strictly copy variant's production + config files (rejecting all symlinks and path escapes)
     // into both workDir (placeholder mountpoints) and roStoreDir, then bind-mount :ro into /work/<path>.
     for (const rel of protectedPaths) {
       const roCopy = join(roStoreDir, rel);
       const workPlaceholder = join(workDir, rel);
-      copyTreeStrictNoSymlinks(variantDir, rel, roCopy, { stripHooks: true });
-      copyTreeStrictNoSymlinks(variantDir, rel, workPlaceholder, { stripHooks: true });
+      copyTreeStrictNoSymlinks(materialized.dir, rel, roCopy, { stripHooks: true });
+      copyTreeStrictNoSymlinks(materialized.dir, rel, workPlaceholder, { stripHooks: true });
       roMounts.push({ host: roCopy, path: "/work/" + rel });
     }
 
@@ -306,6 +667,8 @@ export function stageAnonymousVariant(opts: {
   } catch (err) {
     rmSync(rootDir, { recursive: true, force: true });
     throw err;
+  } finally {
+    materialized.cleanup();
   }
 
   return {
@@ -873,8 +1236,12 @@ export interface TransplantGradeOptions {
   unit: DtuUnitMeta;
   /** Agent's Stage-A workspace (used both as stage_a variant and source of tests_A + dtu-manifest.json). */
   stageADir: string;
+  /** True when stageADir itself is an overlay variant (e.g., admission grading reference/gold); defaults to auto-detect against variants. */
+  stageAIsOverlay?: boolean;
   /** Optional explicit test directory overriding stageADir as source of agent tests & manifest. */
   agentTestsDir?: string;
+  /** Base starter directory, required when unit.variant_layout === "overlay" to materialize reference variants. */
+  starterDir?: string;
   /** Reference variant directories on host (never mounted together into a container). */
   variants: {
     goldDir: string;
@@ -1158,10 +1525,29 @@ export function gradeAxis3Transplant(opts: TransplantGradeOptions): Axis3Result 
   const refactorReps = opts.refactorReps ?? 3;
   const faultReps = opts.faultReps ?? 2;
 
-  const runVariantOnce = (variantDir: string, checkConfigHash: boolean): VariantRunOutcome => {
+  const resolvedStageA = resolve(opts.stageADir);
+  const resolvedGold = resolve(opts.variants.goldDir);
+  const isStageADependentOverlay =
+    resolvedStageA === resolve(opts.variants.goldRefactoredDir) ||
+    Object.values(opts.variants.faultDirs).some((d) => resolvedStageA === resolve(d));
+  const isStageAOverlay =
+    opts.stageAIsOverlay ??
+    (opts.unit.variant_layout === "overlay" && (resolvedStageA === resolvedGold || isStageADependentOverlay));
+  const goldBaseLayers = opts.unit.variant_layout === "overlay" ? [opts.variants.goldDir] : undefined;
+  const stageABaseLayers = isStageAOverlay && isStageADependentOverlay ? goldBaseLayers : undefined;
+
+  const runVariantOnce = (
+    variantDir: string,
+    checkConfigHash: boolean,
+    isFullWorkspace = false,
+    baseOverlayDirs?: readonly string[],
+  ): VariantRunOutcome => {
     const staged = stageAnonymousVariant({
       unit: opts.unit,
       variantDir,
+      starterDir: opts.starterDir,
+      baseOverlayDirs,
+      isFullWorkspace,
       agentTestsDir: testsDir,
       manifest,
       expectedConfigHashes: checkConfigHash ? opts.expectedConfigHashes : undefined,
@@ -1184,16 +1570,22 @@ export function gradeAxis3Transplant(opts: TransplantGradeOptions): Axis3Result 
     }
   };
 
-  const runVariant = (variantDir: string, checkConfigHash: boolean, retryOnInfra = true): VariantRunOutcome => {
-    const first = runVariantOnce(variantDir, checkConfigHash);
+  const runVariant = (
+    variantDir: string,
+    checkConfigHash: boolean,
+    retryOnInfra = true,
+    isFullWorkspace = false,
+    baseOverlayDirs?: readonly string[],
+  ): VariantRunOutcome => {
+    const first = runVariantOnce(variantDir, checkConfigHash, isFullWorkspace, baseOverlayDirs);
     if (retryOnInfra && isInfraFailureRun(first)) {
-      return runVariantOnce(variantDir, checkConfigHash);
+      return runVariantOnce(variantDir, checkConfigHash, isFullWorkspace, baseOverlayDirs);
     }
     return first;
   };
 
   // 1. Stage-A baseline (1x)
-  const stageARun = runVariant(opts.stageADir, false);
+  const stageARun = runVariant(opts.stageADir, false, true, !isStageAOverlay, stageABaseLayers);
   if (![...stageARun.cases.values()].some((s) => s === "pass")) {
     return computeAxis3FromRuns({
       unit: opts.unit,
@@ -1211,7 +1603,7 @@ export function gradeAxis3Transplant(opts: TransplantGradeOptions): Axis3Result 
   // 3. True refactor brittleness & flake filter on gold_refactored (3x, fresh container each)
   const refactorRuns: VariantRunOutcome[] = [];
   for (let i = 0; i < refactorReps; i++) {
-    refactorRuns.push(runVariant(opts.variants.goldRefactoredDir, true));
+    refactorRuns.push(runVariant(opts.variants.goldRefactoredDir, true, true, false, goldBaseLayers));
   }
 
   // Pre-compute surviving set to skip unnecessary fault runs if surviving set is empty
@@ -1237,7 +1629,7 @@ export function gradeAxis3Transplant(opts: TransplantGradeOptions): Axis3Result 
     }
     const runs: VariantRunOutcome[] = [];
     for (let r = 0; r < faultReps; r++) {
-      runs.push(runVariant(fDir, true));
+      runs.push(runVariant(fDir, true, true, false, goldBaseLayers));
     }
     faultRuns[fault.id] = runs;
   }
