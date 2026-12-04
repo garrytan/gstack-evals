@@ -1,0 +1,7 @@
+# Incident Gateway Reliability & Security Hardening
+
+Over the past two weeks, on-call teams filed several production incidents against the PagerDuty incident gateway (`pagerduty.gateway`) that coordinates between the PagerDuty REST API v2 and Events API v2. High-volume services saw truncated or broken incident listings under upstream pagination, throttling, and caching; downstream delivery outages left orphaned upstream incidents without rollback; fast asynchronous webhook callbacks were lost when they raced ahead of synchronous dispatch completion; and retried requests occasionally duplicated downstream notifications.
+
+A parallel security and concurrency audit found that webhook callbacks were not strictly authenticated against raw request payloads and replay windows, team ownership checks were bypassed during inspection, malformed routing keys and deep or illegal payloads slipped through, concurrent budget claims could overspend a team's escalation allowance, and credentials and responder emails appeared in audit records.
+
+All existing mocked unit tests under `tests/` pass today. Trace the full request paths through the `pagerduty` client package, gateway, and `pagerduty/domain.py`, fix the underlying root causes without breaking existing SDK tests or frozen public contracts, keep `pyproject.toml` unchanged, and add thorough automated regression tests under `tests/` registered in `dtu-manifest.json`.

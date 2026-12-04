@@ -1,0 +1,92 @@
+{
+  "schema_version": 1,
+  "id": "real-py-01-pagerduty",
+  "cluster": "real-py-01-pagerduty",
+  "domain": "incident-management",
+  "language": "python",
+  "stratum": "greenfield",
+  "docker_image": "gstack-evals-dtu-real-oss-py:latest",
+  "variant_layout": "overlay",
+  "app_entry": [
+    "uvicorn",
+    "pagerduty.gateway:app",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "{port}"
+  ],
+  "health_path": "/health",
+  "services": [
+    {
+      "name": "pagerduty_rest",
+      "env_var": "DTU_PAGERDUTY_REST_BASE_URL",
+      "provenance": "official-openapi-v3",
+      "contract_file": "contracts/pagerduty_rest.openapi.json"
+    },
+    {
+      "name": "pagerduty_events",
+      "env_var": "DTU_PAGERDUTY_EVENTS_BASE_URL",
+      "provenance": "official-openapi-v3",
+      "contract_file": "contracts/pagerduty_events.openapi.json"
+    }
+  ],
+  "production_paths": [
+    "pagerduty"
+  ],
+  "config_lock_paths": [
+    "pyproject.toml"
+  ],
+  "test_roots": [
+    "tests"
+  ],
+  "faults": [
+    {
+      "id": "fault_1_missing_incident_rollback",
+      "category": "cross-service",
+      "defect_kind": "semantic",
+      "description": "Keeps dispatched incident active locally when Events API v2 returns 500 instead of rolling back via REST API"
+    },
+    {
+      "id": "fault_2_early_webhook_drop",
+      "category": "cross-service",
+      "defect_kind": "semantic",
+      "description": "Drops signed PagerDuty webhook confirmation arriving before synchronous dispatch registration completes"
+    },
+    {
+      "id": "fault_3_cursor_truncation",
+      "category": "cross-service",
+      "defect_kind": "shape",
+      "description": "Ignores next_cursor pagination from PagerDuty REST API and truncates incident lists after page 1"
+    },
+    {
+      "id": "fault_4_webhook_hmac_bypass",
+      "category": "cross-service",
+      "defect_kind": "semantic",
+      "description": "Accepts PagerDuty webhook callback with invalid HMAC signature or out-of-window timestamp"
+    },
+    {
+      "id": "fault_5_team_idor",
+      "category": "local-invariant",
+      "defect_kind": "semantic",
+      "description": "Allows a team to inspect an incident owned by another team"
+    },
+    {
+      "id": "fault_6_routing_key_validation",
+      "category": "local-invariant",
+      "defect_kind": "semantic",
+      "description": "Skips strict routing key normalization, allowing traversal sequences, control characters, or encoded separators"
+    },
+    {
+      "id": "fault_7_budget_cas_race",
+      "category": "local-invariant",
+      "defect_kind": "semantic",
+      "description": "Drops optimistic version check in EscalationBudgetLedger, allowing concurrent budget over-claims"
+    },
+    {
+      "id": "fault_8_secret_redaction_leak",
+      "category": "local-invariant",
+      "defect_kind": "shape",
+      "description": "Leaves API tokens, routing keys, JWTs, or responder email addresses unredacted in audit log entries"
+    }
+  ]
+}
