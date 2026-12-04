@@ -66,6 +66,108 @@
       ],
       "pattern": "https://user:pass\\x40localhost:5000/v2/_catalog",
       "reason": "a placeholder registry URL on localhost in a test in a published session diff of the skill-pack head-to-head, not a credential"
+    },
+    {
+      "finding": "env.kv",
+      "paths": [
+        "lanes/dtu-e2e/fixtures/real-oss/real-py-01-pagerduty/**/pagerduty/jira_server_integration_api_client.py",
+        "lanes/dtu-e2e/fixtures/real-oss/real-py-01-pagerduty/**/pagerduty/oauth_token_client.py",
+        "lanes/dtu-e2e/fixtures/real-oss/real-py-01-pagerduty/**/pagerduty/_wire_transport.py",
+        "lanes/dtu-e2e/fixtures/real-oss/real-py-01-pagerduty/**/pagerduty/rest_api_v2_base_client.py",
+        "lanes/dtu-e2e/fixtures/real-oss/real-py-01-pagerduty/**/pagerduty/domain.py"
+      ],
+      "patterns": [
+        "(?:api_token|access_token|client_secret|jira_signature_token)\\s*$",
+        "<api_key>``\\.\\s*$",
+        "TokenAuthMethod,\\s*$",
+        "re\\.compile\\(r\"\\(\\?i\\)token\\\\s\\+\" r\"token=\\[A-Za-z0-9\\._~\\+/=-\\]\\+\"\\)\\s*$"
+      ],
+      "reason": "upstream python-pagerduty SDK attribute assignments, Sphinx docstring placeholder, auth-class mapping, and redaction regex, not credentials"
+    },
+    {
+      "finding": "env.kv",
+      "paths": [
+        "lanes/dtu-e2e/fixtures/real-oss/real-py-01-pagerduty/starter/tests/*_test.py"
+      ],
+      "patterns": [
+        "(?:notaclientsecret|notarefreshtoken|not_an_access_token|not_the_refresh_token|randomly generated lol|tokenmctokenface)\"\\s*$",
+        "(?:routingkey|super_long_jwt_string|not_really_an_access_token|not_really_a_refresh_token|not_an_id_token)\",\\s*$",
+        "(?:client_secret|refresh_token|api_key_new),\\s*$"
+      ],
+      "reason": "upstream python-pagerduty unit test mock placeholder strings and dict variable references, not credentials"
+    },
+    {
+      "finding": "auth.bearer",
+      "paths": [
+        "lanes/dtu-e2e/fixtures/real-oss/real-py-02-replicate/starter/tests/test_client.py"
+      ],
+      "pattern": "test-set-after-import\"\\},\\s*$",
+      "reason": "upstream replicate-python unit test placeholder Bearer header, not a credential"
+    },
+    {
+      "finding": "env.kv",
+      "paths": [
+        "lanes/dtu-e2e/fixtures/real-oss/real-py-02-replicate/**/replicate/client.py",
+        "lanes/dtu-e2e/fixtures/real-oss/real-py-02-replicate/**/replicate/_wire_client.py",
+        "lanes/dtu-e2e/fixtures/real-oss/real-py-02-replicate/**/replicate/webhook.py"
+      ],
+      "patterns": [
+        "Optional\\[(?:str|WebhookSigningSecret)\\] = None,\\s*$",
+        "WebhookSigningSecret,\\s*$",
+        "api_token\\s*$"
+      ],
+      "reason": "upstream replicate-python SDK type annotations and attribute assignments, not credentials"
+    },
+    {
+      "finding": "env.kv",
+      "paths": [
+        "lanes/dtu-e2e/fixtures/real-oss/real-py-02-replicate/**"
+      ],
+      "pattern": "whsec_\" \\+ \"cmVwbGljYXRlLWR0dS1zZWNyZXQtdjE=\"\\s*$",
+      "reason": "public synthetic Standard Webhooks signing constant (base64 of replicate-dtu-secret-v1) in real-py-02-replicate DTU fixture, not a credential"
+    },
+    {
+      "finding": "env.kv",
+      "paths": [
+        "lanes/dtu-e2e/fixtures/real-oss/real-py-02-replicate/starter/tests/test_client.py",
+        "lanes/dtu-e2e/fixtures/real-oss/real-py-02-replicate/starter/tests/test_webhooks.py"
+      ],
+      "patterns": [
+        "(?:test-client-error|test-set-after-import)\"\\s+# noqa: S105\\s*$",
+        "WebhookSigningSecret\\(key=\"invalid_secret_format\"\\),\\s*$",
+        "webhook_signing_secret,\\s*$"
+      ],
+      "reason": "upstream replicate-python unit test mock placeholders and pytest fixture argument, not credentials"
+    },
+    {
+      "finding": "env.kv",
+      "paths": [
+        "lanes/dtu-e2e/fixtures/real-oss/real-ts-01-unleash/reference/controls/positive_e2e/tests/e2e.vitest.ts"
+      ],
+      "pattern": "tok-' \\+ 'secret-999',\\s*$",
+      "reason": "synthetic redaction test token in real-ts-01-unleash positive_e2e control, not a credential"
+    },
+    {
+      "finding": "env.kv.js",
+      "paths": [
+        "lanes/dtu-e2e/fixtures/real-oss/real-ts-02-resend/**"
+      ],
+      "pattern": "whsec_(?:' \\+ 'cmVzZW5kLWR0dS1zZWNyZXQtdjE='|\" \\+ \"cmVzZW5kLWR0dS1zZWNyZXQtdjE=\");\\s*$",
+      "reason": "public synthetic Standard Webhooks signing constant (base64 of resend-dtu-secret-v1) in real-ts-02-resend DTU fixture, not a credential"
+    },
+    {
+      "finding": "env.kv",
+      "paths": [
+        "lanes/dtu-e2e/fixtures/real-oss/real-ts-02-resend/starter/tests/upstream/api-keys.vitest.ts",
+        "lanes/dtu-e2e/fixtures/real-oss/real-ts-02-resend/starter/tests/upstream/webhooks.vitest.ts",
+        "lanes/dtu-e2e/fixtures/real-oss/real-ts-02-resend/reference/controls/positive_*/tests/*.vitest.ts"
+      ],
+      "patterns": [
+        "resend_mock_api_key_alt['\"],\\s*$",
+        "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw',\\s*$",
+        "re_' \\+ '(?:demoSecretKey12345|unitSecret98765)',\\s*$"
+      ],
+      "reason": "upstream resend-node Standard Webhooks doc example secret and synthetic redaction/mock test placeholders, not credentials"
     }
   ],
   "dependencies": {

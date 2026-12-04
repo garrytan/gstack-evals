@@ -17,6 +17,14 @@ export class DtuError extends Error {
 export type FixtureProvenance = "recorded-sandbox-wire" | "official-openapi-v3";
 export type DtuLanguage = "python" | "typescript";
 export type DtuStratum = "greenfield" | "drifted-starter-twin";
+/**
+ * Reference variant storage layout:
+ * - "full" (default): each reference variant directory holds a complete copy of production + config files.
+ * - "overlay": reference/gold stores only its delta over starter/, and reference/gold_refactored,
+ *   reference/controls/alt_impl, and reference/faults/* store only their delta over the materialized
+ *   gold tree (starter -> gold -> variant), with optional .dtu-overlay-deletes.json per layer.
+ */
+export type DtuVariantLayout = "full" | "overlay";
 export type DtuArm = "none" | "gstack-main" | "gstack-dtu" | "voxyz-e2e-only";
 export type DefectKind = "shape" | "semantic";
 export type FaultCategory = "cross-service" | "local-invariant";
@@ -71,6 +79,8 @@ export interface DtuUnitMeta {
   starter_twin_entry?: string[];
   /** Optional pre-built offline Docker image tag overriding the default language base image. */
   docker_image?: string;
+  /** Layout of reference variant directories (default "full"). "overlay" stores only diffs/deletes over starter/. */
+  variant_layout?: DtuVariantLayout;
   faults: DtuFaultSpec[];
 }
 
@@ -571,6 +581,12 @@ export function parseDtuUnitMeta(raw: unknown): DtuUnitMeta {
   }
   if (raw.docker_image !== undefined) {
     meta.docker_image = validateDockerImage(raw.docker_image, "unit.json docker_image");
+  }
+  if (raw.variant_layout !== undefined) {
+    if (raw.variant_layout !== "full" && raw.variant_layout !== "overlay") {
+      throw new DtuError("E_DTU_MANIFEST", 'unit.json variant_layout must be "full" or "overlay"');
+    }
+    meta.variant_layout = raw.variant_layout;
   }
   return meta;
 }
