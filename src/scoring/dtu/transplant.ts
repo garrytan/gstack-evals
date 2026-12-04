@@ -196,8 +196,6 @@ export interface MaterializedVariant {
   cleanup: () => void;
   /** True when an ephemeral overlay directory was materialized; false when variantDir was used directly. */
   materialized: boolean;
-  /** Normalized relative paths explicitly deleted by overlay delete manifests and not recreated by later layers. */
-  deletedPaths?: readonly string[];
 }
 
 function touchesAnyRoot(relPath: string, roots: readonly string[]): boolean {
@@ -385,7 +383,6 @@ export function materializeVariantTree(opts: {
   const base = opts.scratchBase ?? tmpdir();
   mkdirSync(base, { recursive: true });
   const rootDir = mkdtempSync(join(base, "dtu-overlay-"));
-  const deletedPaths = new Set<string>();
 
   try {
     for (const rel of protectedPaths) {
@@ -431,6 +428,12 @@ export function materializeVariantTree(opts: {
           if (!isUnderRoots(cleanRel, prodRoots)) {
             throw new DtuError("E_DTU_TRANSPLANT", "overlay delete path outside production_paths: " + cleanRel);
           }
+          if (prodRootSet.has(cleanRel)) {
+            throw new DtuError(
+              "E_DTU_TRANSPLANT",
+              "overlay delete cannot remove declared production_paths root: " + cleanRel,
+            );
+          }
           if (touchesAnyRoot(cleanRel, lockRoots)) {
             throw new DtuError("E_DTU_TRANSPLANT", "overlay delete path cannot touch config_lock_paths: " + cleanRel);
           }
@@ -456,7 +459,6 @@ export function materializeVariantTree(opts: {
                 throw new DtuError("E_DTU_TRANSPLANT", "overlay delete target escapes materialized root: " + cleanRel);
               }
               rmSync(cur);
-              deletedPaths.add(cleanRel);
               let parentRel = cleanRel.includes("/") ? cleanRel.slice(0, cleanRel.lastIndexOf("/")) : "";
               while (parentRel.length > 0 && !prodRootSet.has(parentRel)) {
                 const parentAbs = join(rootDir, parentRel);
@@ -549,10 +551,6 @@ export function materializeVariantTree(opts: {
             throw new DtuError("E_DTU_TRANSPLANT", "overlay destination escapes materialized root: " + rel);
           }
           copyFileSync(sp, dst);
-          deletedPaths.delete(rel);
-          for (let i = 0; i < segs.length - 1; i++) {
-            deletedPaths.delete(segs.slice(0, i + 1).join("/"));
-          }
         }
       };
       walkOverlay(resolvedLayer, "");
@@ -574,7 +572,6 @@ export function materializeVariantTree(opts: {
     dir: rootDir,
     cleanup: () => rmSync(rootDir, { recursive: true, force: true }),
     materialized: true,
-    deletedPaths: [...deletedPaths].sort(),
   };
 }
 
@@ -680,16 +677,7 @@ export function stageAnonymousVariant(opts: {
 
     // Strictly copy variant's production + config files (rejecting all symlinks and path escapes)
     // into both workDir (placeholder mountpoints) and roStoreDir, then bind-mount :ro into /work/<path>.
-    const deletedSet = new Set(materialized.deletedPaths ?? []);
-    const lockRootSet = new Set(lockRoots);
     for (const rel of protectedPaths) {
-      if (
-        deletedSet.has(rel) &&
-        !lockRootSet.has(rel) &&
-        !lstatSync(join(materialized.dir, rel), { throwIfNoEntry: false })
-      ) {
-        continue;
-      }
       const roCopy = join(roStoreDir, rel);
       const workPlaceholder = join(workDir, rel);
       copyTreeStrictNoSymlinks(materialized.dir, rel, roCopy, { stripHooks: true });

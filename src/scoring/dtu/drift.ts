@@ -4,7 +4,7 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, request as httpRequest, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { ReadOnlyMount } from "../../trial/sandbox.ts";
@@ -22,7 +22,6 @@ import { materializeVariantTree, normalizeE2eCommand, sameRegularDir } from "./t
 import {
   computeDefectBreakdown,
   DtuError,
-  normalizeRelativePath,
   type Axis1Result,
   type Axis2Result,
   type Axis4Result,
@@ -203,6 +202,10 @@ export function runOfflineOracleAxes(opts: {
     docker: opts.docker,
     hasMockDriver,
   });
+  const hasBaseOverlays = Boolean(opts.baseOverlayDirs && opts.baseOverlayDirs.length > 0);
+  if (opts.isFullWorkspace && hasBaseOverlays) {
+    throw new DtuError("E_DTU_TRANSPLANT", "isFullWorkspace cannot be combined with baseOverlayDirs");
+  }
   const scratch = mkdtempSync(join(tmpdir(), "dtu-oracle-"));
   const workCopy = join(scratch, "work");
   const roStoreDir = join(scratch, "ro");
@@ -213,10 +216,6 @@ export function runOfflineOracleAxes(opts: {
   mkdirSync(outDir, { recursive: true });
 
   const roMounts: ReadOnlyMount[] = [{ host: oracleDir, path: "/oracle" }];
-  const hasBaseOverlays = Boolean(opts.baseOverlayDirs && opts.baseOverlayDirs.length > 0);
-  if (opts.isFullWorkspace && hasBaseOverlays) {
-    throw new DtuError("E_DTU_TRANSPLANT", "isFullWorkspace cannot be combined with baseOverlayDirs");
-  }
   const allowStarterShortcut = opts.isFullWorkspace === undefined && !hasBaseOverlays;
   const useOverlay =
     opts.unit.variant_layout === "overlay" &&
@@ -241,12 +240,7 @@ export function runOfflineOracleAxes(opts: {
           scratchBase: scratch,
         });
     const appRoot = materialized.dir;
-    const deletedSet = new Set(materialized.deletedPaths ?? []);
     for (const rel of opts.unit.production_paths) {
-      const normRel = normalizeRelativePath(rel, "production_paths");
-      if (deletedSet.has(normRel) && !lstatSync(join(appRoot, normRel), { throwIfNoEntry: false })) {
-        continue;
-      }
       const roCopy = join(roStoreDir, rel);
       const placeholder = join(workCopy, rel);
       copyTreeStrictNoSymlinks(appRoot, rel, roCopy, { stripHooks: true });

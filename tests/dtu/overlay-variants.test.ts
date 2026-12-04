@@ -1650,7 +1650,7 @@ describe("overlay edge-case regression guards (bidirectional)", () => {
     expect(readdirSync(scratch)).toEqual([]);
   });
 
-  test("deleting a direct production_paths file stages cleanly in transplant and oracle while missing non-deleted files still fail closed", () => {
+  test("overlay deletes reject declared production_paths roots while keeping nested deletes and direct-file edits working", () => {
     const root = mkTmp();
     const scratch = join(root, "scratch");
     mkdirSync(scratch, { recursive: true });
@@ -1662,19 +1662,10 @@ describe("overlay edge-case regression guards (bidirectional)", () => {
     writeFiles(starterDir, {
       "pyproject.toml": '[project]\nname = "demo"\n',
       "app/main.py": 'MODE = "starter"\n',
+      "app/legacy.py": "LEGACY = True\n",
       "entry.py": "ENTRY = 'starter'\n",
     });
     const expectedHashes = hashLockedConfigs(starterDir, unit.config_lock_paths);
-
-    const goldDeleteEntry = join(root, "gold_delete_entry");
-    writeFiles(goldDeleteEntry, {
-      "app/main.py": 'MODE = "gold"\n',
-      [DTU_OVERLAY_DELETES_FILE]: JSON.stringify(["entry.py"]),
-    });
-    const faultRestoreEntry = join(root, "fault_restore_entry");
-    writeFiles(faultRestoreEntry, {
-      "entry.py": "ENTRY = 'restored'\n",
-    });
 
     const agentDir = join(root, "agent");
     writeFiles(agentDir, {
@@ -1685,28 +1676,40 @@ describe("overlay edge-case regression guards (bidirectional)", () => {
     const oracleDir = join(root, "oracle");
     writeFiles(oracleDir, { "run_oracle.py": "# --isolated-control\n" });
 
-    // Positive 1: explicit deletion of direct production file entry.py stages cleanly in stageAnonymousVariant (omitting mount)
-    const stagedDel = stageAnonymousVariant({
-      unit,
-      variantDir: goldDeleteEntry,
-      starterDir,
-      isFullWorkspace: false,
-      agentTestsDir: agentDir,
-      manifest,
-      expectedConfigHashes: expectedHashes,
-      scratchBase: scratch,
+    // Negative 1: deleting a declared standalone production_paths root (entry.py) fails closed in materialize, transplant, and oracle
+    const goldDeleteRoot = join(root, "gold_delete_root");
+    writeFiles(goldDeleteRoot, {
+      "app/main.py": 'MODE = "gold"\n',
+      [DTU_OVERLAY_DELETES_FILE]: JSON.stringify(["entry.py"]),
     });
-    try {
-      expect(existsSync(join(stagedDel.workDir, "entry.py"))).toBe(false);
-      expect(stagedDel.roMounts.map((m) => m.path).sort()).toEqual(["/work/app", "/work/pyproject.toml"]);
-    } finally {
-      stagedDel.cleanup();
-    }
+    expectDtuErrorCode(
+      () =>
+        materializeVariantTree({
+          unit,
+          variantDir: goldDeleteRoot,
+          starterDir,
+          scratchBase: scratch,
+        }),
+      "E_DTU_TRANSPLANT",
+      /cannot remove declared production_paths root/,
+    );
+    expectDtuErrorCode(
+      () =>
+        stageAnonymousVariant({
+          unit,
+          variantDir: goldDeleteRoot,
+          starterDir,
+          isFullWorkspace: false,
+          agentTestsDir: agentDir,
+          manifest,
+          expectedConfigHashes: expectedHashes,
+          scratchBase: scratch,
+        }),
+      "E_DTU_TRANSPLANT",
+      /cannot remove declared production_paths root/,
+    );
 
-    // Positive 2: explicit deletion of direct production file entry.py runs cleanly in runOfflineOracleAxes
-    let oracleSawEntry = true;
     const captureOracle: DtuTwoContainerOracleDriver = (opts) => {
-      oracleSawEntry = existsSync(join(opts.candidateWorkDir, "entry.py"));
       const payload = JSON.stringify({
         axis1: [{ id: "f1", passed: true, defect_kind: "semantic" }],
         axis2: [{ id: "i1", passed: true, defect_kind: "semantic" }],
@@ -1716,24 +1719,51 @@ describe("overlay edge-case regression guards (bidirectional)", () => {
       writeFileSync(join(opts.outDir, "oracle.json"), JSON.stringify({ payload, mac }));
       return { exitCode: 0, timedOut: false, stdout: "", stderr: "", durationMs: 2 };
     };
-    const oracleDel = runOfflineOracleAxes({
-      unit,
-      appDir: goldDeleteEntry,
-      starterDir,
-      isFullWorkspace: false,
-      expectedConfigHashes: expectedHashes,
-      oracleDir,
-      twoContainerDriver: captureOracle,
-    });
-    expect(oracleDel.axis1.all_pass).toBe(true);
-    expect(oracleSawEntry).toBe(false);
+    expectDtuErrorCode(
+      () =>
+        runOfflineOracleAxes({
+          unit,
+          appDir: goldDeleteRoot,
+          starterDir,
+          isFullWorkspace: false,
+          expectedConfigHashes: expectedHashes,
+          oracleDir,
+          twoContainerDriver: captureOracle,
+        }),
+      "E_DTU_TRANSPLANT",
+      /cannot remove declared production_paths root/,
+    );
 
-    // Positive 3: later chained layer recreating entry.py restores it in staging and roMounts
-    const stagedRestored = stageAnonymousVariant({
+    // Negative 2: incompatible isFullWorkspace + baseOverlayDirs in runOfflineOracleAxes fails before creating any dtu-oracle-* temp dir
+    const beforeOracleTmp = new Set(readdirSync(tmpdir()).filter((n) => n.startsWith("dtu-oracle-")));
+    expectDtuErrorCode(
+      () =>
+        runOfflineOracleAxes({
+          unit,
+          appDir: starterDir,
+          starterDir,
+          baseOverlayDirs: [goldDeleteRoot],
+          isFullWorkspace: true,
+          oracleDir,
+          twoContainerDriver: captureOracle,
+        }),
+      "E_DTU_TRANSPLANT",
+      /baseOverlayDirs/,
+    );
+    const leakedOracleTmp = readdirSync(tmpdir()).filter((n) => n.startsWith("dtu-oracle-") && !beforeOracleTmp.has(n));
+    expect(leakedOracleTmp).toEqual([]);
+
+    // Positive: editing direct file entry.py and deleting nested app/legacy.py succeeds with every root mounted :ro
+    const goldEditAndNestedDel = join(root, "gold_edit_and_nested_del");
+    writeFiles(goldEditAndNestedDel, {
+      "app/main.py": 'MODE = "gold"\n',
+      "entry.py": "ENTRY = 'gold'\n",
+      [DTU_OVERLAY_DELETES_FILE]: JSON.stringify(["app/legacy.py"]),
+    });
+    const stagedOk = stageAnonymousVariant({
       unit,
-      variantDir: faultRestoreEntry,
+      variantDir: goldEditAndNestedDel,
       starterDir,
-      baseOverlayDirs: [goldDeleteEntry],
       isFullWorkspace: false,
       agentTestsDir: agentDir,
       manifest,
@@ -1741,45 +1771,26 @@ describe("overlay edge-case regression guards (bidirectional)", () => {
       scratchBase: scratch,
     });
     try {
-      expect(readFileSync(join(stagedRestored.workDir, "entry.py"), "utf8")).toBe("ENTRY = 'restored'\n");
-      expect(stagedRestored.roMounts.map((m) => m.path).sort()).toEqual([
+      expect(readFileSync(join(stagedOk.workDir, "entry.py"), "utf8")).toBe("ENTRY = 'gold'\n");
+      expect(existsSync(join(stagedOk.workDir, "app/legacy.py"))).toBe(false);
+      expect(stagedOk.roMounts.map((m) => m.path).sort()).toEqual([
         "/work/app",
         "/work/entry.py",
         "/work/pyproject.toml",
       ]);
     } finally {
-      stagedRestored.cleanup();
+      stagedOk.cleanup();
     }
-
-    // Negative: full-layout variant missing entry.py (not deleted by overlay) still fails closed
-    const fullMissingEntry = join(root, "full_missing_entry");
-    writeFiles(fullMissingEntry, {
-      "pyproject.toml": readFileSync(join(starterDir, "pyproject.toml"), "utf8"),
-      "app/main.py": 'MODE = "full"\n',
+    const oracleOk = runOfflineOracleAxes({
+      unit,
+      appDir: goldEditAndNestedDel,
+      starterDir,
+      isFullWorkspace: false,
+      expectedConfigHashes: expectedHashes,
+      oracleDir,
+      twoContainerDriver: captureOracle,
     });
-    expectDtuErrorCode(
-      () =>
-        stageAnonymousVariant({
-          unit: { ...unit, variant_layout: "full" },
-          variantDir: fullMissingEntry,
-          agentTestsDir: agentDir,
-          manifest,
-          scratchBase: scratch,
-        }),
-      "E_DTU_TRANSPLANT",
-      /missing required path/,
-    );
-    expectDtuErrorCode(
-      () =>
-        runOfflineOracleAxes({
-          unit: { ...unit, variant_layout: "full" },
-          appDir: fullMissingEntry,
-          oracleDir,
-          twoContainerDriver: captureOracle,
-        }),
-      "E_DTU_TRANSPLANT",
-      /missing required path/,
-    );
+    expect(oracleOk.axis1.all_pass).toBe(true);
     expect(readdirSync(scratch)).toEqual([]);
   });
 });
