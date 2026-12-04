@@ -1,9 +1,0 @@
-{
-  "name": "real-ts-01-unleash",
-  "version": "1.0.0",
-  "license": "Apache-2.0",
-  "scripts": {
-    "test": "vitest run",
-    "start": "tsx src/service.ts"
-  }
-}

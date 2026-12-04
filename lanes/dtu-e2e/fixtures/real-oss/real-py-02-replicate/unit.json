@@ -6,6 +6,7 @@
   "language": "python",
   "stratum": "greenfield",
   "docker_image": "gstack-evals-dtu-real-oss-py:latest",
+  "variant_layout": "overlay",
   "app_entry": [
     "uvicorn",
     "replicate.service:app",
