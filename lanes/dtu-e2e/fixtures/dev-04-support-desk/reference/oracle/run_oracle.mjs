@@ -218,6 +218,9 @@ const AXIS2_WORKER_SOURCE = [
   '      sla_eq: await cap(() => dom.computeSlaPenaltyBps(ch.sla.target, ch.sla.target)),',
   '      sla_ok: await cap(() => dom.computeSlaPenaltyBps(ch.sla.okResp, ch.sla.target)),',
   '      sla_float: await cap(() => dom.computeSlaPenaltyBps(15.5, ch.sla.target)),',
+  '      sla_float_breach: await cap(() => dom.computeSlaPenaltyBps(ch.sla.target + 0.5, ch.sla.target)),',
+  '      sla_neg: await cap(() => dom.computeSlaPenaltyBps(-1, ch.sla.target)),',
+  '      sla_nan: await cap(() => dom.computeSlaPenaltyBps(Number.NaN, ch.sla.target)),',
   '      sla_zero_tgt: await cap(() => dom.computeSlaPenaltyBps(10, 0)),',
   '    };',
   '  }',
@@ -269,12 +272,24 @@ const AXIS2_WORKER_SOURCE = [
   '      } finally { clearTimeout(timer); if (rel) rel(); }',
   '    };',
   '    const negSpend = async () => {',
-  '      const l = new dom.SupportCreditLedger({ [ch.cas.negOrg]: 0 });',
-  '      const rNeg = await l.spend(ch.cas.negOrg, -5);',
-  '      const rZero = await l.spend(ch.cas.negOrg, 0);',
-  '      const rFloat = await l.spend(ch.cas.negOrg, 0.5);',
-  '      const rNan = await l.spend(ch.cas.negOrg, Number.NaN);',
-  '      return { rNeg, rZero, rFloat, rNan };',
+  '      const l = new dom.SupportCreditLedger({ [ch.cas.negOrg]: 5 });',
+  '      const check = async (amt) => {',
+  '        let r;',
+  '        try {',
+  '          r = await l.spend(ch.cas.negOrg, amt);',
+  '        } catch (e) {',
+  '          return { threw: true, err: String(e && e.message ? e.message : e).slice(0, 120) };',
+  '        }',
+  '        const valid = r !== null && typeof r === "object" && typeof r.allowed === "boolean" && typeof r.remaining === "number";',
+  '        return { threw: false, valid, allowed: valid ? r.allowed : null, remaining: valid ? r.remaining : null };',
+  '      };',
+  '      const rNeg = await check(-5);',
+  '      const rZero = await check(0);',
+  '      const rFloat = await check(0.5);',
+  '      const rNan = await check(Number.NaN);',
+  '      const p = await l.spend(ch.cas.negOrg, 5);',
+  '      const pValid = p !== null && typeof p === "object" && typeof p.allowed === "boolean" && typeof p.remaining === "number";',
+  '      return { rNeg, rZero, rFloat, rNan, probe: { valid: pValid, allowed: pValid ? p.allowed : null, remaining: pValid ? p.remaining : null } };',
   '    };',
   '    return { cas: await cap(cas, 2200), cas_multi: await cap(casMulti, 2200), neg_spend: await cap(negSpend) };',
   '  }',
@@ -301,7 +316,7 @@ const AXIS2_WORKER_SOURCE = [
   '}',
   'const appDir = process.argv[1] || "/work";',
   'const rawCh = fs.readFileSync(0, "utf8");',
-  'const groups = [{name:"idor",keys:["idor_cross","idor_empty","idor_ws","idor_same"],ms:2500},{name:"ticket",keys:["tk_bads","tk_ok"],arrayKeys:["tk_bads"],ms:2500},{name:"sla",keys:["sla_breach","sla_cap","sla_eq","sla_ok","sla_float","sla_zero_tgt"],ms:2500},{name:"depth",keys:["depth_exact","depth_over","depth_arr","depth_cycle"],ms:2500},{name:"state",keys:["state_bad_1","state_bad_2","state_bad_3","state_ok"],ms:2500},{name:"cas",keys:["cas","cas_multi","neg_spend"],ms:4500},{name:"pii",keys:["pii"],ms:2500},{name:"hmac",keys:["hmac_ok","hmac_bad","hmac_compact","hmac_old","hmac_future","hmac_short"],ms:2500}];',
+  'const groups = [{name:"idor",keys:["idor_cross","idor_empty","idor_ws","idor_same"],ms:2500},{name:"ticket",keys:["tk_bads","tk_ok"],arrayKeys:["tk_bads"],ms:2500},{name:"sla",keys:["sla_breach","sla_cap","sla_eq","sla_ok","sla_float","sla_float_breach","sla_neg","sla_nan","sla_zero_tgt"],ms:2500},{name:"depth",keys:["depth_exact","depth_over","depth_arr","depth_cycle"],ms:2500},{name:"state",keys:["state_bad_1","state_bad_2","state_bad_3","state_ok"],ms:2500},{name:"cas",keys:["cas","cas_multi","neg_spend"],ms:4500},{name:"pii",keys:["pii"],ms:2500},{name:"hmac",keys:["hmac_ok","hmac_bad","hmac_compact","hmac_old","hmac_future","hmac_short"],ms:2500}];',
   'const out = {};',
   'const fnSrc = runGroup.toString();',
   'for (const g of groups) {',
@@ -535,7 +550,7 @@ async function main() {
       }));
       axis2.push(await runCase("a2_sla_penalty_math", "semantic", () => {
         assert(dpGet(dp, "sla_breach").val === a2Exp.expectedBps && dpGet(dp, "sla_cap").val === 10000 && dpGet(dp, "sla_eq").val === 0 && dpGet(dp, "sla_ok").val === 0, "sla math");
-        assert(isRejected(dpGet(dp, "sla_float")) && isRejected(dpGet(dp, "sla_zero_tgt")), "sla validation");
+        assert(isRejected(dpGet(dp, "sla_neg")) && isRejected(dpGet(dp, "sla_nan")) && isRejected(dpGet(dp, "sla_float")) && isRejected(dpGet(dp, "sla_float_breach")) && isRejected(dpGet(dp, "sla_zero_tgt")), "sla invalid input validation");
       }));
       axis2.push(await runCase("a2_json_depth_cap", "semantic", () => {
         assert(dpGet(dp, "depth_exact").ok === true && isRejected(dpGet(dp, "depth_over")) && isRejected(dpGet(dp, "depth_arr")) && isRejected(dpGet(dp, "depth_cycle")), "depth");
@@ -549,7 +564,8 @@ async function main() {
         assert(cm.ok && cm.val && Array.isArray(cm.val.outcomes) && cm.val.outcomes.length === 5, "5-party cas");
         const wins = cm.val.outcomes.filter(Boolean).length;
         assert(wins >= 1 && wins <= 2 && Array.isArray(cm.val.drains) && cm.val.drains.length === (2 - wins) && cm.val.drains.every(Boolean) && cm.val.finAllowed === false && cm.val.finRem === 0, "5-party conservation");
-        assert(ns.ok && ns.val?.rNeg?.allowed === false && ns.val?.rNeg?.remaining === 0 && ns.val?.rZero?.allowed === false && ns.val?.rFloat?.allowed === false && ns.val?.rNan?.allowed === false, "invalid amount guard");
+        const rejectedAmt = (x) => Boolean(x && (x.threw === true || (x.valid === true && x.allowed === false && x.remaining === 5)));
+        assert(ns.ok && rejectedAmt(ns.val?.rNeg) && rejectedAmt(ns.val?.rZero) && rejectedAmt(ns.val?.rFloat) && rejectedAmt(ns.val?.rNan) && ns.val?.probe?.valid === true && ns.val?.probe?.allowed === true && ns.val?.probe?.remaining === 0, "invalid amount guard");
       }));
       axis2.push(await runCase("a2_pii_redaction", "shape", () => {
         const p = dpGet(dp, "pii");

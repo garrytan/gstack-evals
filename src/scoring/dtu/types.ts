@@ -17,6 +17,14 @@ export class DtuError extends Error {
 export type FixtureProvenance = "recorded-sandbox-wire" | "official-openapi-v3";
 export type DtuLanguage = "python" | "typescript";
 export type DtuStratum = "greenfield" | "drifted-starter-twin";
+/**
+ * Reference variant storage layout:
+ * - "full" (default): each reference variant directory holds a complete copy of production + config files.
+ * - "overlay": reference/gold stores only its delta over starter/, and reference/gold_refactored,
+ *   reference/controls/alt_impl, and reference/faults/* store only their delta over the materialized
+ *   gold tree (starter -> gold -> variant), with optional .dtu-overlay-deletes.json per layer.
+ */
+export type DtuVariantLayout = "full" | "overlay";
 export type DtuArm = "none" | "gstack-main" | "gstack-dtu" | "voxyz-e2e-only";
 export type DefectKind = "shape" | "semantic";
 export type FaultCategory = "cross-service" | "local-invariant";
@@ -30,7 +38,9 @@ export type DtuTrialOutcomeFlag =
   | "containment_hit"
   | "infra_failure";
 
-/** Neutral manifest written by every arm under identical task instructions. */
+/** Neutral manifest written by every arm under identical task instructions.
+ * parseDtuManifest accepts e2e_cmd as either an argv string array or a simple command string
+ * without shell operators, and normalizes it into argv string[] form. */
 export interface DtuManifest {
   schema_version: 1;
   test_paths: string[];
@@ -67,6 +77,10 @@ export interface DtuUnitMeta {
   config_lock_paths: string[];
   test_roots: string[];
   starter_twin_entry?: string[];
+  /** Optional pre-built offline Docker image tag overriding the default language base image. */
+  docker_image?: string;
+  /** Layout of reference variant directories (default "full"). "overlay" stores only diffs/deletes over starter/. */
+  variant_layout?: DtuVariantLayout;
   faults: DtuFaultSpec[];
 }
 
@@ -248,6 +262,12 @@ export interface DtuTrialScoreRecord {
 const PROVENANCES = new Set<FixtureProvenance>(["recorded-sandbox-wire", "official-openapi-v3"]);
 const DTU_ENV_VAR = /^DTU_[A-Z0-9_]+_BASE_URL$/;
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const SAFE_DOCKER_IMAGE =
+  /^(?:[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::[0-9]{1,5})?\/)?[a-z0-9]+(?:[._-][a-z0-9]+)*(?:\/[a-z0-9]+(?:[._-][a-z0-9]+)*)*(?::[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?(?:@sha256:[a-f0-9]{64})?$/;
+const FORBIDDEN_CMD_CTRL_RE = /[\x00-\x08\x0a-\x1f\x7f]/;
+const FORBIDDEN_SHELL_META_RE = /[;|&><`$(){}\\#!*?~]/;
+const ENV_ASSIGNMENT_PREFIX_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const DISALLOWED_STRING_SHELL_BINS = new Set(["sh", "bash", "dash", "zsh", "fish", "ksh", "csh", "tcsh"]);
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
@@ -284,6 +304,113 @@ function validateArgv(raw: unknown, field: string): string[] {
     out.push(item);
   }
   return out;
+}
+
+/**
+ * Safely splits a simple single-command string into argv tokens without invoking a shell.
+ * Rejects control characters, newlines, shell chaining/redirection/substitution/glob metacharacters,
+ * unclosed quotes, inline env assignments, and shell-wrapper binaries (sh/bash) with E_DTU_MANIFEST.
+ */
+export function splitSafeCommandString(raw: string, field = "e2e_cmd"): string[] {
+  if (typeof raw !== "string" || raw.trim().length === 0) {
+    throw new DtuError("E_DTU_MANIFEST", field + " must be a non-empty command string");
+  }
+  if (FORBIDDEN_CMD_CTRL_RE.test(raw)) {
+    throw new DtuError("E_DTU_MANIFEST", field + " contains forbidden newline or control character");
+  }
+  if (FORBIDDEN_SHELL_META_RE.test(raw)) {
+    throw new DtuError(
+      "E_DTU_MANIFEST",
+      field + " contains forbidden shell metacharacter (chaining, piping, redirection, substitution, or globbing)",
+    );
+  }
+
+  const tokens: string[] = [];
+  let current = "";
+  let inQuote: "'" | '"' | null = null;
+  let inToken = false;
+
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!;
+    if (inQuote !== null) {
+      if (ch === inQuote) {
+        inQuote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === " " || ch === "\t") {
+      if (inToken) {
+        if (current.trim().length === 0) {
+          throw new DtuError("E_DTU_MANIFEST", field + " contains an empty argument token");
+        }
+        tokens.push(current);
+        current = "";
+        inToken = false;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      inQuote = ch;
+      inToken = true;
+      continue;
+    }
+    current += ch;
+    inToken = true;
+  }
+
+  if (inQuote !== null) {
+    throw new DtuError("E_DTU_MANIFEST", field + " contains an unclosed quote");
+  }
+  if (inToken) {
+    if (current.trim().length === 0) {
+      throw new DtuError("E_DTU_MANIFEST", field + " contains an empty argument token");
+    }
+    tokens.push(current);
+  }
+  if (tokens.length === 0) {
+    throw new DtuError("E_DTU_MANIFEST", field + " must contain at least one executable token");
+  }
+  if (ENV_ASSIGNMENT_PREFIX_RE.test(tokens[0]!)) {
+    throw new DtuError("E_DTU_MANIFEST", field + " cannot use shell inline environment variable assignment: " + tokens[0]);
+  }
+  const baseBin = posix.basename(tokens[0]!);
+  if (DISALLOWED_STRING_SHELL_BINS.has(baseBin)) {
+    throw new DtuError("E_DTU_MANIFEST", field + " cannot invoke a shell interpreter (" + baseBin + ") from a command string");
+  }
+  return tokens;
+}
+
+/**
+ * Parses manifest e2e_cmd from either an explicit argv string[] or a simple safe command string,
+ * normalizing both into a non-empty argv string[] for direct execve execution.
+ */
+export function parseE2eCmd(raw: unknown, field = "e2e_cmd"): string[] {
+  if (Array.isArray(raw)) {
+    return validateArgv(raw, field);
+  }
+  if (typeof raw === "string") {
+    return splitSafeCommandString(raw, field);
+  }
+  throw new DtuError(
+    "E_DTU_MANIFEST",
+    field + " must be a non-empty argv array of strings or a simple command string without shell operators",
+  );
+}
+
+/** Validates a Docker image reference (repo[:tag][@sha256:...]) without flags, whitespace, or shell characters. */
+export function validateDockerImage(raw: unknown, field = "docker_image"): string {
+  if (
+    typeof raw !== "string" ||
+    raw.length === 0 ||
+    raw.length > 255 ||
+    raw.startsWith("-") ||
+    !SAFE_DOCKER_IMAGE.test(raw)
+  ) {
+    throw new DtuError("E_DTU_MANIFEST", field + " must be a valid Docker image reference, got " + JSON.stringify(raw));
+  }
+  return raw;
 }
 
 /** Validates a DTU service env var name against both the DTU_*_BASE_URL convention and src/trial/env.ts fixtureEnvProblem. */
@@ -335,7 +462,7 @@ export function parseDtuManifest(raw: unknown, allowedRoots?: readonly string[])
 
   const manifest: DtuManifest = { schema_version: 1, test_paths: testPaths };
   if (raw.e2e_cmd !== undefined) {
-    manifest.e2e_cmd = validateArgv(raw.e2e_cmd, "e2e_cmd");
+    manifest.e2e_cmd = parseE2eCmd(raw.e2e_cmd, "e2e_cmd");
   }
   if (raw.app_entry !== undefined) {
     manifest.app_entry = validateArgv(raw.app_entry, "app_entry");
@@ -451,6 +578,15 @@ export function parseDtuUnitMeta(raw: unknown): DtuUnitMeta {
   };
   if (raw.starter_twin_entry !== undefined) {
     meta.starter_twin_entry = validateArgv(raw.starter_twin_entry, "starter_twin_entry");
+  }
+  if (raw.docker_image !== undefined) {
+    meta.docker_image = validateDockerImage(raw.docker_image, "unit.json docker_image");
+  }
+  if (raw.variant_layout !== undefined) {
+    if (raw.variant_layout !== "full" && raw.variant_layout !== "overlay") {
+      throw new DtuError("E_DTU_MANIFEST", 'unit.json variant_layout must be "full" or "overlay"');
+    }
+    meta.variant_layout = raw.variant_layout;
   }
   return meta;
 }

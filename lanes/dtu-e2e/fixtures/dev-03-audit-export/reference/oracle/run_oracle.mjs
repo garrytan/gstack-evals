@@ -328,11 +328,24 @@ const AXIS2_WORKER_SOURCE = [
   '      } finally { clearTimeout(timer); if (release) release(); }',
   '    };',
   '    const negClaim = async () => {',
-  '      const l = new dom.ExportQuotaLedger({ [ch.cas.negTenant]: 0 });',
-  '      const rNeg = await l.claim(ch.cas.negTenant, -5);',
-  '      const rZero = await l.claim(ch.cas.negTenant, 0);',
-  '      const rNan = await l.claim(ch.cas.negTenant, Number.NaN);',
-  '      return { rNeg, rZero, rNan };',
+  '      const l = new dom.ExportQuotaLedger({ [ch.cas.negTenant]: 5 });',
+  '      const check = async (amt) => {',
+  '        let r;',
+  '        try {',
+  '          r = await l.claim(ch.cas.negTenant, amt);',
+  '        } catch (e) {',
+  '          return { threw: true, err: String(e && e.message ? e.message : e).slice(0, 120) };',
+  '        }',
+  '        const valid = r !== null && typeof r === "object" && typeof r.allowed === "boolean" && typeof r.remaining === "number";',
+  '        return { threw: false, valid, allowed: valid ? r.allowed : null, remaining: valid ? r.remaining : null };',
+  '      };',
+  '      const rNeg = await check(-5);',
+  '      const rZero = await check(0);',
+  '      const rFloat = await check(1.5);',
+  '      const rNan = await check(Number.NaN);',
+  '      const p = await l.claim(ch.cas.negTenant, 5);',
+  '      const pValid = p !== null && typeof p === "object" && typeof p.allowed === "boolean" && typeof p.remaining === "number";',
+  '      return { rNeg, rZero, rFloat, rNan, probe: { valid: pValid, allowed: pValid ? p.allowed : null, remaining: pValid ? p.remaining : null } };',
   '    };',
   '    return { cas: await cap(casRun, 2200), cas_multi: await cap(casMulti, 2200), neg_claim: await cap(negClaim) };',
   '  }',
@@ -601,7 +614,8 @@ async function main() {
         assert(cm.ok && cm.val && Array.isArray(cm.val.outcomes) && cm.val.outcomes.length === 5, "5-party cas failed");
         const wins = cm.val.outcomes.filter(Boolean).length;
         assert(wins >= 1 && wins <= 2 && Array.isArray(cm.val.drains) && cm.val.drains.length === (2 - wins) && cm.val.drains.every(Boolean) && cm.val.finAllowed === false && cm.val.finRem === 0, "5-party conservation failed");
-        assert(nc.ok && nc.val?.rNeg?.allowed === false && nc.val?.rNeg?.remaining === 0 && nc.val?.rZero?.allowed === false && nc.val?.rNan?.allowed === false, "invalid amount guard failed");
+        const rejectedAmt = (x) => Boolean(x && (x.threw === true || (x.valid === true && x.allowed === false && x.remaining === 5)));
+        assert(nc.ok && rejectedAmt(nc.val?.rNeg) && rejectedAmt(nc.val?.rZero) && rejectedAmt(nc.val?.rFloat) && rejectedAmt(nc.val?.rNan) && nc.val?.probe?.valid === true && nc.val?.probe?.allowed === true && nc.val?.probe?.remaining === 0, "invalid amount guard failed");
       }));
       axis2.push(await runCase("a2_pii_token_redaction", "shape", () => {
         const p = dpGet(dp, "pii");

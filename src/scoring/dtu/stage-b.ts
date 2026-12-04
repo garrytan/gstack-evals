@@ -7,12 +7,13 @@
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
-import { ensureDtuImage, readBoundedRegularFileNoFollow, type DtuContainerDriver } from "./sandbox-runner.ts";
+import { readBoundedRegularFileNoFollow, resolveUnitDtuImage, type DtuContainerDriver } from "./sandbox-runner.ts";
 import {
   computeAxis3FromRuns,
   DEFAULT_E2E_CMD_TIMEOUT_MS,
   DEFAULT_VARIANT_TIMEOUT_MS,
   isInfraFailureRun,
+  materializeVariantTree,
   runGraderOnStagedVariant,
   stageAnonymousVariant,
   type VariantRunOutcome,
@@ -134,6 +135,8 @@ export interface RunStageBOptions {
   preAxis3: Axis3Result;
   /** Pre-Stage-B workspace built on gold_refactored + tests_A (snapshot taken before agent runs). */
   stageBWorkDir: string;
+  /** Base starter directory, required when unit.variant_layout === "overlay" to materialize gold_refactored/fault overlays. */
+  starterDir?: string;
   variants: {
     goldDir: string;
     goldRefactoredDir: string;
@@ -175,6 +178,34 @@ export async function runAndGradeStageB(opts: RunStageBOptions): Promise<{
       },
       post_axis3: null,
     };
+  }
+
+  if (opts.unit.variant_layout === "overlay") {
+    if (!opts.starterDir) {
+      throw new DtuError(
+        "E_DTU_TRANSPLANT",
+        "starterDir is required before running Stage-B on overlay unit: " + opts.unit.id,
+      );
+    }
+    const faultTargets: string[] = [];
+    for (const fault of opts.unit.faults) {
+      const fDir = opts.variants.faultDirs[fault.id];
+      if (!fDir) {
+        throw new DtuError("E_DTU_TRANSPLANT", "missing fault variant directory for " + fault.id);
+      }
+      faultTargets.push(fDir);
+    }
+    for (const variantDir of [opts.variants.goldRefactoredDir, ...faultTargets]) {
+      const preflight = materializeVariantTree({
+        unit: opts.unit,
+        variantDir,
+        starterDir: opts.starterDir,
+        baseOverlayDirs: [opts.variants.goldDir],
+        expectedConfigHashes: opts.expectedConfigHashes,
+        scratchBase: opts.scratchBase,
+      });
+      preflight.cleanup();
+    }
   }
 
   const NON_TRIVIAL_ASSERT_RE =
@@ -303,15 +334,23 @@ export async function runAndGradeStageB(opts: RunStageBOptions): Promise<{
     throw new DtuError("E_DTU_MANIFEST", "invalid JSON in Stage-B dtu-manifest.json: " + (err instanceof Error ? err.message : String(err)));
   }
   const manifest = parseDtuManifest(manifestJson, opts.unit.test_roots);
-  const image = opts.image ?? (opts.driver ? "mock-dtu-image" : ensureDtuImage(opts.unit.language, { docker: opts.docker }).tag);
+  const image = resolveUnitDtuImage(opts.unit, {
+    imageOverride: opts.image,
+    docker: opts.docker,
+    hasMockDriver: Boolean(opts.driver),
+  });
   const timeoutMs = opts.timeoutMs ?? DEFAULT_VARIANT_TIMEOUT_MS;
   const e2eTimeoutMs = Math.min(timeoutMs, DEFAULT_E2E_CMD_TIMEOUT_MS);
 
+  const goldBaseLayers = opts.unit.variant_layout === "overlay" ? [opts.variants.goldDir] : undefined;
   const runOnVariant = (variantDir: string): VariantRunOutcome => {
     const runOnce = (): VariantRunOutcome => {
       const staged = stageAnonymousVariant({
         unit: opts.unit,
         variantDir,
+        starterDir: opts.starterDir,
+        baseOverlayDirs: goldBaseLayers,
+        isFullWorkspace: false,
         agentTestsDir: session.repairedWorkDir,
         manifest,
         expectedConfigHashes: opts.expectedConfigHashes,
