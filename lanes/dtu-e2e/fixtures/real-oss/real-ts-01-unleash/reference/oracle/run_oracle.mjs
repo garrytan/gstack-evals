@@ -107,6 +107,31 @@ function parseJsonBody(raw) {
   }
 }
 
+const MAX_REQUEST_BODY_BYTES = 1024 * 1024;
+function readBoundedBody(req, res, onBody, maxBytes = MAX_REQUEST_BODY_BYTES) {
+  const chunks = [];
+  let total = 0;
+  let aborted = false;
+  req.on("data", (c) => {
+    if (aborted) return;
+    total += c.length;
+    if (total > maxBytes) {
+      aborted = true;
+      if (!res.headersSent) {
+        res.writeHead(413, { "Content-Type": "application/json", Connection: "close" });
+        res.end(JSON.stringify({ error: "payload_too_large" }));
+      }
+      req.destroy();
+      return;
+    }
+    chunks.push(c);
+  });
+  req.on("end", () => {
+    if (aborted) return;
+    onBody(Buffer.concat(chunks).toString("utf8"));
+  });
+}
+
 class ReferenceTwins {
   constructor() {
     this.appBaseUrl = "";
@@ -126,18 +151,18 @@ class ReferenceTwins {
     this.htmlErrorEnv = null;
     this.loopCursorEnv = null;
     this.rolloutIdem = new Map();
+    this.registeredRollouts = new Map();
     this.rollbacks = [];
     this.dispatchCalls = 0;
     this.dispatchMode = "200";
+    this.dispatchDelayMs = 0;
     this.seenIfNoneMatch = [];
     this.seenIfNoneMatchByEnv = new Map();
     this.seenCursors = [];
   }
   async start() {
     this.unleashSrv = createServer((req, res) => {
-      const chunks = [];
-      req.on("data", (c) => chunks.push(c));
-      req.on("end", () => {
+      readBoundedBody(req, res, (raw) => {
         try {
           const u = new URL(req.url || "/", "http://127.0.0.1");
           if (req.method === "GET" && u.pathname === "/api/client/features") {
@@ -222,7 +247,6 @@ class ReferenceTwins {
             return;
           }
 
-          const raw = Buffer.concat(chunks).toString("utf8");
           const parsedBody = parseJsonBody(raw);
           if (!parsedBody.ok) {
             res.writeHead(400, { "Content-Type": "application/json" });
@@ -257,24 +281,31 @@ class ReferenceTwins {
               basis_points: body.basis_points,
               status: "registered",
             };
+            if (body.rollout_id) this.registeredRollouts.set(String(body.rollout_id), "active");
             if (ik) this.rolloutIdem.set(ik, { fp, resp });
             res.writeHead(201, { "Content-Type": "application/json" });
             res.end(JSON.stringify(resp));
             return;
           }
 
-          if (req.method === "POST" && /^\/api\/admin\/rollouts\/[^/]+\/rollback$/.test(u.pathname)) {
+          const rollbackMatch = /^\/api\/admin\/rollouts\/([^/]+)\/rollback$/.exec(u.pathname);
+          if (req.method === "POST" && rollbackMatch) {
             if (this.rollback429Remaining > 0) {
               this.rollback429Remaining--;
               res.writeHead(429, { "Content-Type": "application/json", "Retry-After": "0.05" });
               res.end(JSON.stringify({ error: "rate_limited" }));
               return;
             }
-            const pathId = decodeURIComponent(u.pathname.split("/")[4] || "");
-            const rid = String(body.rollout_id || pathId);
-            this.rollbacks.push(rid);
+            const pathId = decodeURIComponent(rollbackMatch[1] || "");
+            if (!pathId || !this.registeredRollouts.has(pathId)) {
+              res.writeHead(404, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ error: "rollout_not_found" }));
+              return;
+            }
+            this.registeredRollouts.set(pathId, "rolled_back");
+            this.rollbacks.push(pathId);
             res.writeHead(200, { "Content-Type": "application/json" });
-            res.end(JSON.stringify({ rollout_id: rid, rolled_back: true }));
+            res.end(JSON.stringify({ rollout_id: pathId, rolled_back: true }));
             return;
           }
 
@@ -288,12 +319,9 @@ class ReferenceTwins {
     });
 
     this.telemetrySrv = createServer((req, res) => {
-      const chunks = [];
-      req.on("data", (c) => chunks.push(c));
-      req.on("end", async () => {
+      readBoundedBody(req, res, async (raw) => {
         try {
           const u = new URL(req.url || "/", "http://127.0.0.1");
-          const raw = Buffer.concat(chunks).toString("utf8");
           const parsedBody = parseJsonBody(raw);
           if (!parsedBody.ok) {
             res.writeHead(400, { "Content-Type": "application/json" });
@@ -304,6 +332,13 @@ class ReferenceTwins {
 
           if (req.method === "POST" && u.pathname === "/v1/telemetry/dispatch") {
             this.dispatchCalls++;
+            if (this.dispatchDelayMs > 0) {
+              await new Promise((r) => setTimeout(r, this.dispatchDelayMs));
+            }
+            if (this.dispatchMode === "drop") {
+              req.socket.destroy();
+              return;
+            }
             if (this.dispatchMode === "500") {
               res.writeHead(500, { "Content-Type": "application/json" });
               res.end(JSON.stringify({ error: "telemetry_sink_error" }));
@@ -849,9 +884,34 @@ async function main() {
         });
         assert(r.status === 502, "expected 502, got " + r.status);
         assert((await r.json()).status === "rolled_back", "expected rolled_back status");
-        assert(twins.rollbacks.includes("ro-saga-1"), "rollback not retried/completed after transient 429");
+        assert(
+          twins.rollbacks.includes("ro-saga-1") && twins.registeredRollouts.get("ro-saga-1") === "rolled_back",
+          "rollback not retried/completed against registered rollout after transient 429",
+        );
         const g = await timedFetch(appUrl + "/api/toggles/rollout/ro-saga-1");
         assert(g.status === 200 && (await g.json()).status === "rolled_back", "persisted rolled_back missing");
+
+        twins.reset();
+        twins.dispatchMode = "drop";
+        const rDrop = await timedFetch(appUrl + "/api/toggles/rollout", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Env-Id": "env-saga",
+            "Idempotency-Key": "ik-saga-drop-1",
+          },
+          body: JSON.stringify({
+            rollout_id: "ro-saga-drop-1",
+            toggle_name: "checkout.canary",
+            basis_points: 500,
+          }),
+        });
+        assert(rDrop.status === 502, "expected 502 on sink transport failure, got " + rDrop.status);
+        assert((await rDrop.json()).status === "rolled_back", "expected rolled_back on sink transport failure");
+        assert(
+          twins.registeredRollouts.get("ro-saga-drop-1") === "rolled_back",
+          "rollout not compensated after sink connection drop",
+        );
       }),
     );
 
@@ -929,6 +989,22 @@ async function main() {
         const b2 = await r2.json();
         assert(r1.status === 200 && r2.status === 200 && b2.status === "confirmed", "replay lost confirmed status");
         assert(twins.dispatchCalls === 1, "idempotent replay dispatched " + twins.dispatchCalls + " times instead of 1");
+
+        twins.reset();
+        twins.dispatchMode = "200";
+        twins.dispatchDelayMs = 80;
+        const cBody = JSON.stringify({ rollout_id: "ro-idem-conc", toggle_name: "checkout.canary", basis_points: 500 });
+        const cHdrs = {
+          "Content-Type": "application/json",
+          "X-Env-Id": "env-idem",
+          "Idempotency-Key": "ik-idem-conc-1",
+        };
+        const [c1, c2] = await Promise.all([
+          timedFetch(appUrl + "/api/toggles/rollout", { method: "POST", headers: cHdrs, body: cBody }),
+          timedFetch(appUrl + "/api/toggles/rollout", { method: "POST", headers: cHdrs, body: cBody }),
+        ]);
+        assert(c1.status === 200 && c2.status === 200, "concurrent replay failed");
+        assert(twins.dispatchCalls === 1, "concurrent replay dispatched " + twins.dispatchCalls + " times instead of 1");
       }),
     );
 
@@ -1222,6 +1298,27 @@ async function main() {
               !auditStr.includes(httpSecTok) &&
               !auditStr.includes(httpEmail),
             "HTTP audit leaked secret token or email",
+          );
+
+          const rStratDenied = await timedFetch(appUrl + "/api/evaluate", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Env-Id": "env-strat" },
+            body: JSON.stringify({
+              toggle: {
+                name: "checkout.canary",
+                env_id: "env-strat",
+                state: "active",
+                rollout: { basis_points: 10000 },
+                strategies: [{ name: "userWithId", parameters: { userIds: "allowed-user" } }],
+              },
+              stickiness_id: "excluded-user",
+            }),
+          });
+          assert(rStratDenied.status === 200, "HTTP evaluate failed on strategy-denied request");
+          const stratBody = await rStratDenied.json();
+          assert(
+            stratBody.enabled === false && stratBody.reason === "strategy_blocked",
+            "strategy-denied toggle should return enabled=false reason=strategy_blocked",
           );
         }),
       );

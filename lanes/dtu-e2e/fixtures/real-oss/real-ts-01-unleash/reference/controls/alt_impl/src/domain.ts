@@ -21,12 +21,18 @@ const BEARER_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi;
 const JWT_RE = /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b/g;
 const QUERY_RE = /([?&](?:token|api_key|apikey|secret|access_token)=)[^&\s]+/gi;
 
+export interface StrategyConfig {
+  name: string;
+  parameters?: Record<string, string>;
+}
+
 export interface ToggleRecord {
   name: string;
   env_id?: string;
   state?: string;
   enabled?: boolean;
   rollout?: { basis_points: number; group_id?: string };
+  strategies?: StrategyConfig[];
 }
 
 export function normalizeToggleName(rawName: string): string {
@@ -109,6 +115,47 @@ export function evaluateToggleRollout(
   const active = (toggle.state !== undefined ? toggle.state === 'active' : toggle.enabled !== false) && toggle.enabled !== false;
   if (!active) {
     return { toggle_name: name, env_id: requesterEnv, enabled: false, bucket, basis_points: bps, reason: 'inactive' };
+  }
+  if (Array.isArray(toggle.strategies) && toggle.strategies.length > 0) {
+    const userId = String(context.userId ?? stickinessId);
+    const stratMatched = toggle.strategies.some((s) => {
+      if (!s || typeof s.name !== 'string') return false;
+      const p = s.parameters ?? {};
+      if (s.name === 'default') return true;
+      if (s.name === 'userWithId') {
+        const allowed = String(p.userIds ?? '')
+          .split(',')
+          .map((x) => x.trim())
+          .filter(Boolean);
+        return allowed.includes(userId);
+      }
+      if (s.name === 'remoteAddress') {
+        const ip = String(context.remoteAddress ?? '');
+        const ips = String(p.IPs ?? '')
+          .split(',')
+          .map((x) => x.trim())
+          .filter(Boolean);
+        return Boolean(ip) && ips.includes(ip);
+      }
+      if (s.name === 'applicationHostname') {
+        const host = String(context.properties && typeof context.properties === 'object' ? (context.properties as Record<string, unknown>).hostName ?? '' : '');
+        const hosts = String(p.hostNames ?? '')
+          .split(',')
+          .map((x) => x.trim())
+          .filter(Boolean);
+        return Boolean(host) && hosts.includes(host);
+      }
+      if (s.name === 'flexibleRollout' || s.name === 'gradualRolloutUserId') {
+        const pct = Number(p.rollout ?? p.percentage ?? '100');
+        if (!Number.isFinite(pct) || pct <= 0) return false;
+        if (pct >= 100) return true;
+        return computeStickinessBps(userId, p.groupId || name) < Math.round(pct * 100);
+      }
+      return false;
+    });
+    if (!stratMatched) {
+      return { toggle_name: name, env_id: requesterEnv, enabled: false, bucket, basis_points: bps, reason: 'strategy_blocked' };
+    }
   }
   const enabled = bps > 0 && (bps === 10000 || bucket < bps);
   return {

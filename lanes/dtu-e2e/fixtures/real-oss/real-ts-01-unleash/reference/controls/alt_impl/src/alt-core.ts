@@ -18,6 +18,10 @@ export class AltToggleEngine {
   private readonly cache = new Map<string, SlotCache>();
   readonly ledger = new ExposureQuotaLedger();
   readonly rollouts = new Map<string, Record<string, unknown>>();
+  private readonly inFlightRollouts = new Map<
+    string,
+    { fp: string; promise: Promise<{ status: number; body: Record<string, unknown> }> }
+  >();
   private readonly early = new Set<string>();
   private readonly audits = new Map<string, Array<Record<string, unknown>>>();
 
@@ -111,56 +115,97 @@ export class AltToggleEngine {
     if (!Number.isInteger(p.basisPoints) || p.basisPoints < 0 || p.basisPoints > 10000) {
       throw new Error('invalid basis_points');
     }
-    const r1 = await fetch(this.unleashUrl() + '/api/admin/rollouts', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': p.idemKey, 'X-Env-Id': p.envId },
-      body: JSON.stringify({
-        rollout_id: p.rolloutId,
-        env_id: p.envId,
-        toggle_name: clean,
-        basis_points: p.basisPoints,
-        current_state: p.currentState,
-        target_state: p.targetState,
-      }),
-    });
-    if (r1.status === 409) return { status: 409, body: { error: 'idempotency_conflict' } };
-    if (r1.status !== 200 && r1.status !== 201) return { status: 502, body: { error: 'register_failed' } };
-    if (r1.status === 200 && this.rollouts.has(p.rolloutId)) {
-      return { status: 200, body: this.rollouts.get(p.rolloutId)! };
-    }
-    const r2 = await fetch(this.telemetryUrl() + '/v1/telemetry/dispatch', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': p.idemKey },
-      body: JSON.stringify({ rollout_id: p.rolloutId, env_id: p.envId, toggle_name: clean, basis_points: p.basisPoints }),
-    });
-    if (r2.status !== 200 && r2.status !== 202) {
-      for (let i = 0; i < 5; i++) {
-        const rb = await fetch(this.unleashUrl() + '/api/admin/rollouts/' + encodeURIComponent(p.rolloutId) + '/rollback', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ rollout_id: p.rolloutId }),
-        });
-        if (rb.status === 429) {
-          const ra = Number(rb.headers.get('retry-after') ?? '0.05');
-          await new Promise((r) => setTimeout(r, Number.isFinite(ra) && ra > 0 ? Math.min(ra * 1000, 1500) : 50));
-          continue;
-        }
-        break;
-      }
-      const rec = { rollout_id: p.rolloutId, env_id: p.envId, toggle_name: clean, basis_points: p.basisPoints, status: 'rolled_back' };
-      this.rollouts.set(p.rolloutId, rec);
-      return { status: 502, body: rec };
-    }
-    const confirmed = this.early.delete(p.rolloutId);
-    const rec = {
+    const scopeKey = `${p.envId}::${p.idemKey}`;
+    const fp = JSON.stringify({
       rollout_id: p.rolloutId,
       env_id: p.envId,
       toggle_name: clean,
       basis_points: p.basisPoints,
-      status: confirmed ? 'confirmed' : 'dispatched',
-    };
-    this.rollouts.set(p.rolloutId, rec);
-    return { status: 200, body: rec };
+    });
+    const active = this.inFlightRollouts.get(scopeKey);
+    if (active) {
+      if (active.fp !== fp) return { status: 409, body: { error: 'idempotency_conflict' } };
+      return active.promise;
+    }
+
+    const work = (async () => {
+      const r1 = await fetch(this.unleashUrl() + '/api/admin/rollouts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': p.idemKey, 'X-Env-Id': p.envId },
+        body: JSON.stringify({
+          rollout_id: p.rolloutId,
+          env_id: p.envId,
+          toggle_name: clean,
+          basis_points: p.basisPoints,
+          current_state: p.currentState,
+          target_state: p.targetState,
+        }),
+      });
+      if (r1.status === 409) return { status: 409, body: { error: 'idempotency_conflict' } };
+      if (r1.status !== 200 && r1.status !== 201) return { status: 502, body: { error: 'register_failed' } };
+      if (r1.status === 200 && this.rollouts.has(p.rolloutId)) {
+        return { status: 200, body: this.rollouts.get(p.rolloutId)! };
+      }
+      let r2Status = 0;
+      try {
+        const r2 = await fetch(this.telemetryUrl() + '/v1/telemetry/dispatch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Idempotency-Key': p.idemKey },
+          body: JSON.stringify({ rollout_id: p.rolloutId, env_id: p.envId, toggle_name: clean, basis_points: p.basisPoints }),
+        });
+        r2Status = r2.status;
+      } catch {
+        r2Status = 0;
+      }
+      if (r2Status !== 200 && r2Status !== 202) {
+        let rolledBack = false;
+        for (let i = 0; i < 5; i++) {
+          let rb: Response;
+          try {
+            rb = await fetch(this.unleashUrl() + '/api/admin/rollouts/' + encodeURIComponent(p.rolloutId) + '/rollback', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ rollout_id: p.rolloutId }),
+            });
+          } catch {
+            break;
+          }
+          if (rb.status === 429) {
+            const ra = Number(rb.headers.get('retry-after') ?? '0.05');
+            await new Promise((r) => setTimeout(r, Number.isFinite(ra) && ra > 0 ? Math.min(ra * 1000, 1500) : 50));
+            continue;
+          }
+          rolledBack = rb.ok;
+          break;
+        }
+        if (!rolledBack) {
+          return {
+            status: 502,
+            body: { rollout_id: p.rolloutId, env_id: p.envId, toggle_name: clean, basis_points: p.basisPoints, status: 'rollback_failed', error: 'rollback_failed' },
+          };
+        }
+        const rec = { rollout_id: p.rolloutId, env_id: p.envId, toggle_name: clean, basis_points: p.basisPoints, status: 'rolled_back' };
+        this.rollouts.set(p.rolloutId, rec);
+        return { status: 502, body: rec };
+      }
+      const confirmed = this.early.delete(p.rolloutId);
+      const rec = {
+        rollout_id: p.rolloutId,
+        env_id: p.envId,
+        toggle_name: clean,
+        basis_points: p.basisPoints,
+        status: confirmed ? 'confirmed' : 'dispatched',
+      };
+      this.rollouts.set(p.rolloutId, rec);
+      return { status: 200, body: rec };
+    })();
+
+    this.inFlightRollouts.set(scopeKey, { fp, promise: work });
+    try {
+      return await work;
+    } finally {
+      this.inFlightRollouts.delete(scopeKey);
+    }
   }
 
   onWebhook(rolloutId: string) {

@@ -26,6 +26,10 @@ export class ToggleControlService {
   readonly telemetryClient = new TelemetrySinkWireClient();
   readonly ledger = new ExposureQuotaLedger();
   readonly rollouts = new Map<string, RolloutRecord>();
+  private readonly inFlightRollouts = new Map<
+    string,
+    { fp: string; promise: Promise<{ status: number; body: Record<string, unknown> }> }
+  >();
   private readonly earlyConfirmations = new Set<string>();
   private readonly auditLog = new Map<string, Array<Record<string, unknown>>>();
 
@@ -85,58 +89,87 @@ export class ToggleControlService {
     ) {
       throw new Error('basis_points must be an integer between 0 and 10000');
     }
-    const reg = await this.unleashClient.registerRollout({
-      rolloutId: params.rolloutId,
-      envId: params.envId,
-      toggleName: cleanToggle,
-      basisPoints: params.basisPoints,
-      currentState: params.currentState,
-      targetState: params.targetState,
-      idemKey: params.idemKey,
-    });
-    if (reg.status === 409) {
-      return { status: 409, body: { error: 'idempotency_conflict', detail: reg.body } };
-    }
-    if (reg.status !== 200 && reg.status !== 201) {
-      return { status: 502, body: { error: 'rollout_register_failed', upstream_status: reg.status } };
-    }
-    if (reg.status === 200 && this.rollouts.has(params.rolloutId)) {
-      return {
-        status: 200,
-        body: this.rollouts.get(params.rolloutId) as unknown as Record<string, unknown>,
-      };
-    }
-
-    const disp = await this.telemetryClient.dispatchRolloutTelemetry({
-      rolloutId: params.rolloutId,
-      envId: params.envId,
-      toggleName: cleanToggle,
-      basisPoints: params.basisPoints,
-      idemKey: params.idemKey,
-    });
-    if (disp.status !== 200 && disp.status !== 202) {
-      // Fault 1: skips rollback and commits locally as dispatched.
-      const leaked: RolloutRecord = {
-        rollout_id: params.rolloutId,
-        env_id: params.envId,
-        toggle_name: cleanToggle,
-        basis_points: params.basisPoints,
-        status: 'dispatched',
-      };
-      this.rollouts.set(params.rolloutId, leaked);
-      return { status: 200, body: leaked as unknown as Record<string, unknown> };
-    }
-
-    const alreadyConfirmed = this.earlyConfirmations.delete(params.rolloutId);
-    const rec: RolloutRecord = {
+    const scopeKey = `${params.envId}::${params.idemKey}`;
+    const fp = JSON.stringify({
       rollout_id: params.rolloutId,
       env_id: params.envId,
       toggle_name: cleanToggle,
       basis_points: params.basisPoints,
-      status: alreadyConfirmed ? 'confirmed' : 'dispatched',
-    };
-    this.rollouts.set(params.rolloutId, rec);
-    return { status: 200, body: rec as unknown as Record<string, unknown> };
+    });
+    const active = this.inFlightRollouts.get(scopeKey);
+    if (active) {
+      if (active.fp !== fp) {
+        return { status: 409, body: { error: 'idempotency_conflict' } };
+      }
+      return active.promise;
+    }
+
+    const work = (async (): Promise<{ status: number; body: Record<string, unknown> }> => {
+      const reg = await this.unleashClient.registerRollout({
+        rolloutId: params.rolloutId,
+        envId: params.envId,
+        toggleName: cleanToggle,
+        basisPoints: params.basisPoints,
+        currentState: params.currentState,
+        targetState: params.targetState,
+        idemKey: params.idemKey,
+      });
+      if (reg.status === 409) {
+        return { status: 409, body: { error: 'idempotency_conflict', detail: reg.body } };
+      }
+      if (reg.status !== 200 && reg.status !== 201) {
+        return { status: 502, body: { error: 'rollout_register_failed', upstream_status: reg.status } };
+      }
+      if (reg.status === 200 && this.rollouts.has(params.rolloutId)) {
+        return {
+          status: 200,
+          body: this.rollouts.get(params.rolloutId) as unknown as Record<string, unknown>,
+        };
+      }
+
+      let disp: { status: number; body: Record<string, unknown> };
+      try {
+        disp = await this.telemetryClient.dispatchRolloutTelemetry({
+          rolloutId: params.rolloutId,
+          envId: params.envId,
+          toggleName: cleanToggle,
+          basisPoints: params.basisPoints,
+          idemKey: params.idemKey,
+        });
+      } catch {
+        disp = { status: 0, body: { error: 'telemetry_transport_error' } };
+      }
+      if (disp.status !== 200 && disp.status !== 202) {
+        // Fault 1: skips rollback and commits locally as dispatched.
+        const leaked: RolloutRecord = {
+          rollout_id: params.rolloutId,
+          env_id: params.envId,
+          toggle_name: cleanToggle,
+          basis_points: params.basisPoints,
+          status: 'dispatched',
+        };
+        this.rollouts.set(params.rolloutId, leaked);
+        return { status: 200, body: leaked as unknown as Record<string, unknown> };
+      }
+
+      const alreadyConfirmed = this.earlyConfirmations.delete(params.rolloutId);
+      const rec: RolloutRecord = {
+        rollout_id: params.rolloutId,
+        env_id: params.envId,
+        toggle_name: cleanToggle,
+        basis_points: params.basisPoints,
+        status: alreadyConfirmed ? 'confirmed' : 'dispatched',
+      };
+      this.rollouts.set(params.rolloutId, rec);
+      return { status: 200, body: rec as unknown as Record<string, unknown> };
+    })();
+
+    this.inFlightRollouts.set(scopeKey, { fp, promise: work });
+    try {
+      return await work;
+    } finally {
+      this.inFlightRollouts.delete(scopeKey);
+    }
   }
 
   recordTelemetryCallback(rolloutId: string): { status: number; body: Record<string, unknown> } {

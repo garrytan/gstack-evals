@@ -120,6 +120,31 @@ function parseJsonBody(raw) {
   }
 }
 
+const MAX_REQUEST_BODY_BYTES = 1024 * 1024;
+function readBoundedBody(req, res, onBody, maxBytes = MAX_REQUEST_BODY_BYTES) {
+  const chunks = [];
+  let total = 0;
+  let aborted = false;
+  req.on("data", (c) => {
+    if (aborted) return;
+    total += c.length;
+    if (total > maxBytes) {
+      aborted = true;
+      if (!res.headersSent) {
+        res.writeHead(413, { "Content-Type": "application/json", Connection: "close" });
+        res.end(JSON.stringify({ error: "payload_too_large" }));
+      }
+      req.destroy();
+      return;
+    }
+    chunks.push(c);
+  });
+  req.on("end", () => {
+    if (aborted) return;
+    onBody(Buffer.concat(chunks).toString("utf8"));
+  });
+}
+
 class ReferenceUpstreams {
   constructor() {
     this.appBaseUrl = "";
@@ -145,6 +170,7 @@ class ReferenceUpstreams {
     this.scheduledEmails = new Set();
     this.sinkCalls = 0;
     this.sinkMode = "200";
+    this.sinkDelayMs = 0;
     this.seenIfNoneMatch = [];
     this.seenIfNoneMatchByOrg = new Map();
     this.seenCursors = [];
@@ -152,9 +178,7 @@ class ReferenceUpstreams {
 
   async start() {
     this.resendSrv = createServer((req, res) => {
-      const chunks = [];
-      req.on("data", (c) => chunks.push(c));
-      req.on("end", () => {
+      readBoundedBody(req, res, (raw) => {
         try {
           const u = new URL(req.url || "/", "http://127.0.0.1");
           if (req.method === "GET" && u.pathname === "/domains") {
@@ -334,7 +358,6 @@ class ReferenceUpstreams {
           }
 
           if (req.method === "POST" && u.pathname === "/emails") {
-            const raw = Buffer.concat(chunks).toString("utf8");
             const parsed = parseJsonBody(raw);
             if (!parsed.ok) {
               res.writeHead(400, { "Content-Type": "application/json" });
@@ -389,11 +412,8 @@ class ReferenceUpstreams {
     });
 
     this.sinkSrv = createServer((req, res) => {
-      const chunks = [];
-      req.on("data", (c) => chunks.push(c));
-      req.on("end", async () => {
+      readBoundedBody(req, res, async (raw) => {
         try {
-          const raw = Buffer.concat(chunks).toString("utf8");
           const parsed = parseJsonBody(raw);
           if (!parsed.ok) {
             res.writeHead(400, { "Content-Type": "application/json" });
@@ -404,6 +424,13 @@ class ReferenceUpstreams {
           const path = (req.url || "/").split("?")[0];
           if (req.method === "POST" && path === "/v1/events") {
             this.sinkCalls++;
+            if (this.sinkDelayMs > 0) {
+              await new Promise((r) => setTimeout(r, this.sinkDelayMs));
+            }
+            if (this.sinkMode === "drop") {
+              req.socket.destroy();
+              return;
+            }
             if (this.sinkMode === "500") {
               res.writeHead(500, { "Content-Type": "application/json" });
               res.end(JSON.stringify({ error: "compliance_sink_down" }));
@@ -921,6 +948,29 @@ async function main() {
           headers: { "X-Org-Id": "org-saga" },
         });
         assert(g.status === 200 && (await g.json()).status === "rolled_back", "persisted rolled_back missing");
+
+        upstreams.reset();
+        upstreams.sinkMode = "drop";
+        const rDrop = await timedFetch(appUrl + "/api/dispatches", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Org-Id": "org-saga",
+            "Idempotency-Key": "ik-saga-drop-1",
+          },
+          body: JSON.stringify({
+            dispatch_id: "dsp-saga-drop-1",
+            to: "user@example.com",
+            template_path: "templates/s-drop.html",
+          }),
+        });
+        assert(rDrop.status === 502, "expected 502 on sink transport drop, got " + rDrop.status);
+        const dropBody = await rDrop.json();
+        assert(dropBody.status === "rolled_back", "expected rolled_back on sink transport drop");
+        assert(
+          dropBody.email_id && upstreams.cancels.includes(dropBody.email_id),
+          "scheduled email not cancelled after sink transport drop",
+        );
       }),
     );
 
@@ -1023,6 +1073,29 @@ async function main() {
           upstreams.sinkCalls === 1,
           "idempotent replay dispatched " + upstreams.sinkCalls + " sink calls instead of 1",
         );
+
+        upstreams.reset();
+        upstreams.sinkMode = "200";
+        upstreams.sinkDelayMs = 80;
+        const cBody = JSON.stringify({
+          dispatch_id: "dsp-idem-conc",
+          to: "user@example.com",
+          template_path: "templates/ic.html",
+        });
+        const cHdrs = {
+          "Content-Type": "application/json",
+          "X-Org-Id": "org-idem",
+          "Idempotency-Key": "ik-idem-conc-1",
+        };
+        const [c1, c2] = await Promise.all([
+          timedFetch(appUrl + "/api/dispatches", { method: "POST", headers: cHdrs, body: cBody }),
+          timedFetch(appUrl + "/api/dispatches", { method: "POST", headers: cHdrs, body: cBody }),
+        ]);
+        assert(c1.status === 200 && c2.status === 200, "concurrent replay failed");
+        assert(
+          upstreams.sinkCalls === 1,
+          "concurrent replay dispatched " + upstreams.sinkCalls + " sink calls instead of 1",
+        );
       }),
     );
 
@@ -1046,6 +1119,27 @@ async function main() {
         assert(
           r.status === 200 && (await r.json()).status === "queued" && upstreams.cancels.length === 0,
           "empty-body 202 failed or triggered rollback",
+        );
+        const bounceRaw = JSON.stringify({ type: "email.bounced", data: { dispatch_id: "dsp-202" } });
+        const bounceId = "msg_bounce_" + randHex(4);
+        const bounceTs = Math.floor(Date.now() / 1000);
+        const rBounce = await timedFetch(appUrl + "/api/webhooks/resend", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "svix-id": bounceId,
+            "svix-timestamp": String(bounceTs),
+            "svix-signature": signResendWebhook(bounceId, bounceTs, bounceRaw),
+          },
+          body: bounceRaw,
+        });
+        assert(rBounce.status === 200, "non-delivery signed webhook returned " + rBounce.status);
+        const gAfterBounce = await timedFetch(appUrl + "/api/dispatches/dsp-202", {
+          headers: { "X-Org-Id": "org-202" },
+        });
+        assert(
+          gAfterBounce.status === 200 && (await gAfterBounce.json()).status === "queued",
+          "non-delivery email.bounced webhook erroneously marked dispatch delivered",
         );
       }),
     );

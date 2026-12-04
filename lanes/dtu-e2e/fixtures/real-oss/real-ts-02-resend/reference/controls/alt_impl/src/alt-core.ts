@@ -37,6 +37,10 @@ async function fetchWith429Retry(url: string | URL, init: RequestInit): Promise<
 export class AltEmailEngine {
   readonly ledger = new SendQuotaLedger();
   readonly records = new Map<string, AltDispatchRecord>();
+  private readonly inFlightDispatches = new Map<
+    string,
+    { fp: string; promise: Promise<{ status: number; body: Record<string, unknown> }> }
+  >();
   private readonly byEmail = new Map<string, string>();
   private readonly early = new Set<string>();
   private readonly cache = new Map<string, { etag: string; domains: AltDomainItem[]; nextCursor: string | null }>();
@@ -133,84 +137,133 @@ export class AltEmailEngine {
     const cleanPath = validateAttachmentPath(params.templatePath);
     validateDispatchTransition(params.currentState, params.targetState);
 
-    const sendResp = await fetchWith429Retry(this.resendBase() + '/emails', {
-      method: 'POST',
-      headers: {
-        Authorization: 'Bearer re_alt_impl',
-        'Content-Type': 'application/json',
-        'Idempotency-Key': params.idemKey,
-        'X-Org-Id': params.orgId,
-      },
-      body: JSON.stringify({
-        from: params.from,
-        to: params.to,
-        subject: params.subject,
-        scheduled_at: 'in 1 hour',
-        ...(params.html ? { html: params.html } : { text: params.text || 'Template: ' + cleanPath }),
-        headers: { 'X-Dispatch-Id': params.dispatchId, 'X-Template-Path': cleanPath },
-      }),
-    });
-    if (sendResp.status === 409) {
-      return { status: 409, body: { error: 'idempotency_conflict' } };
-    }
-    if (sendResp.status !== 200 && sendResp.status !== 201) {
-      return { status: 502, body: { error: 'resend_send_failed' } };
-    }
-    if (
-      (sendResp.status === 200 || sendResp.headers.get('idempotency-replayed') === 'true') &&
-      this.records.has(params.dispatchId)
-    ) {
-      return { status: 200, body: this.records.get(params.dispatchId) as unknown as Record<string, unknown> };
-    }
-    const sendBody = (await sendResp.json()) as { id?: string };
-    const emailId = sendBody.id ?? '';
-    if (!emailId) return { status: 502, body: { error: 'missing_email_id' } };
-
-    const sinkResp = await fetch(this.sinkBase() + '/v1/events', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Idempotency-Key': params.idemKey,
-        'X-Org-Id': params.orgId,
-      },
-      body: JSON.stringify({
-        dispatch_id: params.dispatchId,
-        email_id: emailId,
-        org_id: params.orgId,
-        recipient: params.to,
-        template_path: cleanPath,
-      }),
-    });
-    if (sinkResp.status !== 200 && sinkResp.status !== 202) {
-      await fetchWith429Retry(
-        this.resendBase() + '/emails/' + encodeURIComponent(emailId) + '/cancel',
-        {
-          method: 'POST',
-          headers: { Authorization: 'Bearer re_alt_impl', 'Content-Type': 'application/json' },
-        },
-      );
-      const rolled: AltDispatchRecord = {
-        dispatch_id: params.dispatchId,
-        email_id: emailId,
-        org_id: params.orgId,
-        template_path: cleanPath,
-        status: 'rolled_back',
-      };
-      this.records.set(params.dispatchId, rolled);
-      this.byEmail.set(emailId, params.dispatchId);
-      return { status: 502, body: rolled as unknown as Record<string, unknown> };
-    }
-    const earlyDone = this.early.delete(params.dispatchId) || this.early.delete(emailId);
-    const rec: AltDispatchRecord = {
+    const scopeKey = `${params.orgId}::${params.idemKey}`;
+    const fp = JSON.stringify({
       dispatch_id: params.dispatchId,
-      email_id: emailId,
       org_id: params.orgId,
+      from: params.from,
+      to: params.to,
+      subject: params.subject,
       template_path: cleanPath,
-      status: earlyDone ? 'delivered' : 'queued',
-    };
-    this.records.set(params.dispatchId, rec);
-    this.byEmail.set(emailId, params.dispatchId);
-    return { status: 200, body: rec as unknown as Record<string, unknown> };
+    });
+    const active = this.inFlightDispatches.get(scopeKey);
+    if (active) {
+      if (active.fp !== fp) return { status: 409, body: { error: 'idempotency_conflict' } };
+      return active.promise;
+    }
+
+    const work = (async (): Promise<{ status: number; body: Record<string, unknown> }> => {
+      const sendResp = await fetchWith429Retry(this.resendBase() + '/emails', {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer re_alt_impl',
+          'Content-Type': 'application/json',
+          'Idempotency-Key': params.idemKey,
+          'X-Org-Id': params.orgId,
+        },
+        body: JSON.stringify({
+          from: params.from,
+          to: params.to,
+          subject: params.subject,
+          scheduled_at: 'in 1 hour',
+          ...(params.html ? { html: params.html } : { text: params.text || 'Template: ' + cleanPath }),
+          headers: { 'X-Dispatch-Id': params.dispatchId, 'X-Template-Path': cleanPath },
+        }),
+      });
+      if (sendResp.status === 409) {
+        return { status: 409, body: { error: 'idempotency_conflict' } };
+      }
+      if (sendResp.status !== 200 && sendResp.status !== 201) {
+        return { status: 502, body: { error: 'resend_send_failed' } };
+      }
+      if (
+        (sendResp.status === 200 || sendResp.headers.get('idempotency-replayed') === 'true') &&
+        this.records.has(params.dispatchId)
+      ) {
+        return { status: 200, body: this.records.get(params.dispatchId) as unknown as Record<string, unknown> };
+      }
+      const sendBody = (await sendResp.json()) as { id?: string };
+      const emailId = sendBody.id ?? '';
+      if (!emailId) return { status: 502, body: { error: 'missing_email_id' } };
+
+      let sinkStatus = 0;
+      try {
+        const sinkResp = await fetch(this.sinkBase() + '/v1/events', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Idempotency-Key': params.idemKey,
+            'X-Org-Id': params.orgId,
+          },
+          body: JSON.stringify({
+            dispatch_id: params.dispatchId,
+            email_id: emailId,
+            org_id: params.orgId,
+            recipient: params.to,
+            template_path: cleanPath,
+          }),
+        });
+        sinkStatus = sinkResp.status;
+      } catch {
+        sinkStatus = 0;
+      }
+      if (sinkStatus !== 200 && sinkStatus !== 202) {
+        let cancelled = false;
+        try {
+          const cancelResp = await fetchWith429Retry(
+            this.resendBase() + '/emails/' + encodeURIComponent(emailId) + '/cancel',
+            {
+              method: 'POST',
+              headers: { Authorization: 'Bearer re_alt_impl', 'Content-Type': 'application/json' },
+            },
+          );
+          cancelled = cancelResp.ok;
+        } catch {
+          cancelled = false;
+        }
+        if (!cancelled) {
+          return {
+            status: 502,
+            body: {
+              dispatch_id: params.dispatchId,
+              email_id: emailId,
+              org_id: params.orgId,
+              template_path: cleanPath,
+              status: 'rollback_failed',
+              error: 'rollback_failed',
+            },
+          };
+        }
+        const rolled: AltDispatchRecord = {
+          dispatch_id: params.dispatchId,
+          email_id: emailId,
+          org_id: params.orgId,
+          template_path: cleanPath,
+          status: 'rolled_back',
+        };
+        this.records.set(params.dispatchId, rolled);
+        this.byEmail.set(emailId, params.dispatchId);
+        return { status: 502, body: rolled as unknown as Record<string, unknown> };
+      }
+      const earlyDone = this.early.delete(params.dispatchId) || this.early.delete(emailId);
+      const rec: AltDispatchRecord = {
+        dispatch_id: params.dispatchId,
+        email_id: emailId,
+        org_id: params.orgId,
+        template_path: cleanPath,
+        status: earlyDone ? 'delivered' : 'queued',
+      };
+      this.records.set(params.dispatchId, rec);
+      this.byEmail.set(emailId, params.dispatchId);
+      return { status: 200, body: rec as unknown as Record<string, unknown> };
+    })();
+
+    this.inFlightDispatches.set(scopeKey, { fp, promise: work });
+    try {
+      return await work;
+    } finally {
+      this.inFlightDispatches.delete(scopeKey);
+    }
   }
 
   recordWebhook(dispatchId?: string, emailId?: string) {

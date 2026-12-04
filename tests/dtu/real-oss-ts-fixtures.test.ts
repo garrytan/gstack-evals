@@ -288,9 +288,12 @@ describe("dtu-e2e TypeScript real-OSS fixtures: chained overlays, provenance, co
         }
       }
 
-      // Mandatory two-container oracle isolation + --serve-twins anti-vacuity support
+      // Mandatory two-container oracle isolation + --serve-twins anti-vacuity support + bounded request body cap
       expect(oracleSupportsIsolatedControl(layout.oracleDir, meta.language)).toBe(true);
       expect(oracleSupportsServeTwins(layout.oracleDir, meta.language)).toBe(true);
+      const oracleSrc = readFileSync(join(layout.oracleDir, "run_oracle.mjs"), "utf8");
+      expect(oracleSrc).toContain("MAX_REQUEST_BODY_BYTES");
+      expect(oracleSrc).toContain("payload_too_large");
 
       // Starter README + TASK.md stay unforced (R44) and free of twin coaching / banned tokens
       const readme = readFileSync(join(layout.starterDir, "README.md"), "utf8");

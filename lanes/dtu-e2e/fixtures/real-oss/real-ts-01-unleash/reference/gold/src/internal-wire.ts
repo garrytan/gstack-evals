@@ -152,22 +152,28 @@ export class UnleashApiWireClient {
     return { status: resp.status, body };
   }
 
-  async rollbackRollout(rolloutId: string): Promise<void> {
+  async rollbackRollout(rolloutId: string): Promise<boolean> {
     const url = `${this.baseUrl()}/api/admin/rollouts/${encodeURIComponent(rolloutId)}/rollback`;
     for (let attempt = 0; attempt < 5; attempt++) {
-      const resp = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ rollout_id: rolloutId }),
-      });
+      let resp: Response;
+      try {
+        resp = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ rollout_id: rolloutId }),
+        });
+      } catch {
+        return false;
+      }
       if (resp.status === 429) {
         const ra = Number(resp.headers.get('retry-after') ?? '0.05');
         const waitMs = Number.isFinite(ra) && ra > 0 ? Math.min(ra * 1000, 1500) : 50;
         await new Promise((r) => setTimeout(r, waitMs));
         continue;
       }
-      return;
+      return resp.ok;
     }
+    return false;
   }
 }
 

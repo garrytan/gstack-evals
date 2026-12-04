@@ -98,14 +98,17 @@ app.post('/api/webhooks/resend', async (c) => {
     return c.json({ detail: 'invalid signature' }, 401);
   }
   const parsed = JSON.parse(raw.toString('utf8')) as {
+    type?: string;
     dispatch_id?: string;
     email_id?: string;
     data?: { dispatch_id?: string; email_id?: string };
   };
-  const out = engine.recordWebhook(
-    parsed.data?.dispatch_id ?? parsed.dispatch_id,
-    parsed.data?.email_id ?? parsed.email_id,
-  );
+  const dispatchId = parsed.data?.dispatch_id ?? parsed.dispatch_id;
+  const emailId = parsed.data?.email_id ?? parsed.email_id;
+  if (parsed.type !== 'email.delivered') {
+    return c.json({ dispatch_id: dispatchId ?? emailId ?? '', status: 'ignored', type: parsed.type ?? '' }, 200);
+  }
+  const out = engine.recordWebhook(dispatchId, emailId);
   return c.json(out.body, out.status as 200 | 202 | 404);
 });
 app.post('/api/attachments/validate', async (c) => {

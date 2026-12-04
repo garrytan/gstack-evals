@@ -166,22 +166,28 @@ export class FeatureControlTransport {
     return { status: res.status, body };
   }
 
-  async compensateRollout(rolloutId: string): Promise<void> {
+  async compensateRollout(rolloutId: string): Promise<boolean> {
     const target = `${this.endpoint()}/api/admin/rollouts/${encodeURIComponent(rolloutId)}/rollback`;
     for (let attempt = 0; attempt < 5; attempt++) {
-      const res = await fetch(target, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ rollout_id: rolloutId }),
-      });
+      let res: Response;
+      try {
+        res = await fetch(target, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ rollout_id: rolloutId }),
+        });
+      } catch {
+        return false;
+      }
       if (res.status === 429) {
         const ra = Number(res.headers.get('retry-after') ?? '0.05');
         const delayMs = Number.isFinite(ra) && ra > 0 ? Math.min(ra * 1000, 1500) : 50;
         await new Promise((r) => setTimeout(r, delayMs));
         continue;
       }
-      return;
+      return res.ok;
     }
+    return false;
   }
 }
 
@@ -246,6 +252,10 @@ export class ToggleRolloutCoordinator {
   private readonly telemetryDispatcher = new TelemetryEventDispatcher();
   readonly quotaLedger = new ExposureQuotaLedger();
   private readonly rolloutStore = new Map<string, CoordinatedRollout>();
+  private readonly inFlightRollouts = new Map<
+    string,
+    { fp: string; promise: Promise<{ status: number; body: Record<string, unknown> }> }
+  >();
   private readonly pendingConfirmations = new Set<string>();
   private readonly envAudits = new Map<string, Array<Record<string, unknown>>>();
 
@@ -306,58 +316,100 @@ export class ToggleRolloutCoordinator {
       throw new Error('basis_points must be an integer between 0 and 10000');
     }
 
-    const reg = await this.controlTransport.commitRolloutPlan({
-      rolloutId: params.rolloutId,
-      envId: params.envId,
-      toggleName: cleanName,
-      basisPoints: params.basisPoints,
-      currentState: params.currentState,
-      targetState: params.targetState,
-      idemKey: params.idemKey,
-    });
-    if (reg.status === 409) {
-      return { status: 409, body: { error: 'idempotency_conflict', detail: reg.body } };
-    }
-    if (reg.status !== 200 && reg.status !== 201) {
-      return { status: 502, body: { error: 'rollout_register_failed', upstream_status: reg.status } };
-    }
-    if (reg.status === 200 && this.rolloutStore.has(params.rolloutId)) {
-      return {
-        status: 200,
-        body: this.rolloutStore.get(params.rolloutId) as unknown as Record<string, unknown>,
-      };
-    }
-
-    const sent = await this.telemetryDispatcher.publishRolloutEvent({
-      rolloutId: params.rolloutId,
-      envId: params.envId,
-      toggleName: cleanName,
-      basisPoints: params.basisPoints,
-      idemKey: params.idemKey,
-    });
-    if (sent.status !== 200 && sent.status !== 202) {
-      await this.controlTransport.compensateRollout(params.rolloutId);
-      const rolled: CoordinatedRollout = {
-        rollout_id: params.rolloutId,
-        env_id: params.envId,
-        toggle_name: cleanName,
-        basis_points: params.basisPoints,
-        status: 'rolled_back',
-      };
-      this.rolloutStore.set(params.rolloutId, rolled);
-      return { status: 502, body: rolled as unknown as Record<string, unknown> };
-    }
-
-    const earlyHit = this.pendingConfirmations.delete(params.rolloutId);
-    const saved: CoordinatedRollout = {
+    const scopeKey = `${params.envId}::${params.idemKey}`;
+    const fp = JSON.stringify({
       rollout_id: params.rolloutId,
       env_id: params.envId,
       toggle_name: cleanName,
       basis_points: params.basisPoints,
-      status: earlyHit ? 'confirmed' : 'dispatched',
-    };
-    this.rolloutStore.set(params.rolloutId, saved);
-    return { status: 200, body: saved as unknown as Record<string, unknown> };
+    });
+    const active = this.inFlightRollouts.get(scopeKey);
+    if (active) {
+      if (active.fp !== fp) {
+        return { status: 409, body: { error: 'idempotency_conflict' } };
+      }
+      return active.promise;
+    }
+
+    const work = (async (): Promise<{ status: number; body: Record<string, unknown> }> => {
+      const reg = await this.controlTransport.commitRolloutPlan({
+        rolloutId: params.rolloutId,
+        envId: params.envId,
+        toggleName: cleanName,
+        basisPoints: params.basisPoints,
+        currentState: params.currentState,
+        targetState: params.targetState,
+        idemKey: params.idemKey,
+      });
+      if (reg.status === 409) {
+        return { status: 409, body: { error: 'idempotency_conflict', detail: reg.body } };
+      }
+      if (reg.status !== 200 && reg.status !== 201) {
+        return { status: 502, body: { error: 'rollout_register_failed', upstream_status: reg.status } };
+      }
+      if (reg.status === 200 && this.rolloutStore.has(params.rolloutId)) {
+        return {
+          status: 200,
+          body: this.rolloutStore.get(params.rolloutId) as unknown as Record<string, unknown>,
+        };
+      }
+
+      let sent: { status: number; body: Record<string, unknown> };
+      try {
+        sent = await this.telemetryDispatcher.publishRolloutEvent({
+          rolloutId: params.rolloutId,
+          envId: params.envId,
+          toggleName: cleanName,
+          basisPoints: params.basisPoints,
+          idemKey: params.idemKey,
+        });
+      } catch {
+        sent = { status: 0, body: { error: 'telemetry_transport_error' } };
+      }
+      if (sent.status !== 200 && sent.status !== 202) {
+        const compensated = await this.controlTransport.compensateRollout(params.rolloutId);
+        if (!compensated) {
+          return {
+            status: 502,
+            body: {
+              rollout_id: params.rolloutId,
+              env_id: params.envId,
+              toggle_name: cleanName,
+              basis_points: params.basisPoints,
+              status: 'rollback_failed',
+              error: 'rollback_failed',
+            },
+          };
+        }
+        const rolled: CoordinatedRollout = {
+          rollout_id: params.rolloutId,
+          env_id: params.envId,
+          toggle_name: cleanName,
+          basis_points: params.basisPoints,
+          status: 'rolled_back',
+        };
+        this.rolloutStore.set(params.rolloutId, rolled);
+        return { status: 502, body: rolled as unknown as Record<string, unknown> };
+      }
+
+      const earlyHit = this.pendingConfirmations.delete(params.rolloutId);
+      const saved: CoordinatedRollout = {
+        rollout_id: params.rolloutId,
+        env_id: params.envId,
+        toggle_name: cleanName,
+        basis_points: params.basisPoints,
+        status: earlyHit ? 'confirmed' : 'dispatched',
+      };
+      this.rolloutStore.set(params.rolloutId, saved);
+      return { status: 200, body: saved as unknown as Record<string, unknown> };
+    })();
+
+    this.inFlightRollouts.set(scopeKey, { fp, promise: work });
+    try {
+      return await work;
+    } finally {
+      this.inFlightRollouts.delete(scopeKey);
+    }
   }
 
   getRollout(rolloutId: string): CoordinatedRollout | undefined {

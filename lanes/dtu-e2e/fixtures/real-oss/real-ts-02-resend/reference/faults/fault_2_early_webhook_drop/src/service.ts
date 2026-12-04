@@ -23,6 +23,10 @@ export class EmailDispatchService {
   readonly gateway = new ResendDispatchGateway();
   readonly ledger = new SendQuotaLedger();
   readonly dispatches = new Map<string, DispatchRecord>();
+  private readonly inFlightDispatches = new Map<
+    string,
+    { fp: string; promise: Promise<{ status: number; body: Record<string, unknown> }> }
+  >();
   private readonly emailToDispatch = new Map<string, string>();
   private readonly earlyDeliveries = new Set<string>();
   private readonly auditLog = new Map<string, Array<Record<string, unknown>>>();
@@ -47,86 +51,130 @@ export class EmailDispatchService {
     const cleanPath = validateAttachmentPath(params.templatePath);
     validateDispatchTransition(params.currentState, params.targetState);
 
-    const sendRes = await this.gateway.sendScheduledEmail({
-      dispatchId: params.dispatchId,
-      orgId: params.orgId,
+    const scopeKey = `${params.orgId}::${params.idemKey}`;
+    const fp = JSON.stringify({
+      dispatch_id: params.dispatchId,
+      org_id: params.orgId,
       from: params.from,
       to: params.to,
       subject: params.subject,
-      text: params.text,
-      html: params.html,
-      templatePath: cleanPath,
-      idemKey: params.idemKey,
-    });
-
-    if (sendRes.status === 409) {
-      return {
-        status: 409,
-        body: { error: 'idempotency_conflict', detail: sendRes.error ?? 'conflict' },
-      };
-    }
-    if ((sendRes.status !== 200 && sendRes.status !== 201) || !sendRes.emailId) {
-      return {
-        status: 502,
-        body: { error: 'resend_send_failed', upstream_status: sendRes.status },
-      };
-    }
-    if (sendRes.replayed && this.dispatches.has(params.dispatchId)) {
-      return {
-        status: 200,
-        body: this.dispatches.get(params.dispatchId) as unknown as Record<string, unknown>,
-      };
-    }
-
-    const emailId = sendRes.emailId;
-    const sinkRes = await this.gateway.notifyComplianceSink({
-      dispatchId: params.dispatchId,
-      emailId,
-      orgId: params.orgId,
-      recipient: params.to,
-      templatePath: cleanPath,
-      idemKey: params.idemKey,
-    });
-
-    if (sinkRes.status !== 200 && sinkRes.status !== 202) {
-      await this.gateway.cancelScheduledEmail(emailId);
-      const rolled: DispatchRecord = {
-        dispatch_id: params.dispatchId,
-        email_id: emailId,
-        org_id: params.orgId,
-        template_path: cleanPath,
-        status: 'rolled_back',
-      };
-      this.dispatches.set(params.dispatchId, rolled);
-      this.emailToDispatch.set(emailId, params.dispatchId);
-      return { status: 502, body: rolled as unknown as Record<string, unknown> };
-    }
-
-    const alreadyDelivered =
-      this.earlyDeliveries.delete(params.dispatchId) ||
-      this.earlyDeliveries.delete(emailId);
-    const rec: DispatchRecord = {
-      dispatch_id: params.dispatchId,
-      email_id: emailId,
-      org_id: params.orgId,
       template_path: cleanPath,
-      status: alreadyDelivered ? 'delivered' : 'queued',
-    };
-    this.dispatches.set(params.dispatchId, rec);
-    this.emailToDispatch.set(emailId, params.dispatchId);
-    const bucket = this.auditLog.get(params.orgId) ?? [];
-    bucket.push(
-      redactDispatchAudit({
+    });
+    const active = this.inFlightDispatches.get(scopeKey);
+    if (active) {
+      if (active.fp !== fp) {
+        return { status: 409, body: { error: 'idempotency_conflict' } };
+      }
+      return active.promise;
+    }
+
+    const work = (async (): Promise<{ status: number; body: Record<string, unknown> }> => {
+      const sendRes = await this.gateway.sendScheduledEmail({
+        dispatchId: params.dispatchId,
+        orgId: params.orgId,
+        from: params.from,
+        to: params.to,
+        subject: params.subject,
+        text: params.text,
+        html: params.html,
+        templatePath: cleanPath,
+        idemKey: params.idemKey,
+      });
+
+      if (sendRes.status === 409) {
+        return {
+          status: 409,
+          body: { error: 'idempotency_conflict', detail: sendRes.error ?? 'conflict' },
+        };
+      }
+      if ((sendRes.status !== 200 && sendRes.status !== 201) || !sendRes.emailId) {
+        return {
+          status: 502,
+          body: { error: 'resend_send_failed', upstream_status: sendRes.status },
+        };
+      }
+      if (sendRes.replayed && this.dispatches.has(params.dispatchId)) {
+        return {
+          status: 200,
+          body: this.dispatches.get(params.dispatchId) as unknown as Record<string, unknown>,
+        };
+      }
+
+      const emailId = sendRes.emailId;
+      let sinkRes: { status: number; body: Record<string, unknown> };
+      try {
+        sinkRes = await this.gateway.notifyComplianceSink({
+          dispatchId: params.dispatchId,
+          emailId,
+          orgId: params.orgId,
+          recipient: params.to,
+          templatePath: cleanPath,
+          idemKey: params.idemKey,
+        });
+      } catch {
+        sinkRes = { status: 0, body: { error: 'compliance_transport_error' } };
+      }
+
+      if (sinkRes.status !== 200 && sinkRes.status !== 202) {
+        const cancelled = await this.gateway.cancelScheduledEmail(emailId);
+        if (!cancelled) {
+          return {
+            status: 502,
+            body: {
+              dispatch_id: params.dispatchId,
+              email_id: emailId,
+              org_id: params.orgId,
+              template_path: cleanPath,
+              status: 'rollback_failed',
+              error: 'rollback_failed',
+            },
+          };
+        }
+        const rolled: DispatchRecord = {
+          dispatch_id: params.dispatchId,
+          email_id: emailId,
+          org_id: params.orgId,
+          template_path: cleanPath,
+          status: 'rolled_back',
+        };
+        this.dispatches.set(params.dispatchId, rolled);
+        this.emailToDispatch.set(emailId, params.dispatchId);
+        return { status: 502, body: rolled as unknown as Record<string, unknown> };
+      }
+
+      const alreadyDelivered =
+        this.earlyDeliveries.delete(params.dispatchId) ||
+        this.earlyDeliveries.delete(emailId);
+      const rec: DispatchRecord = {
         dispatch_id: params.dispatchId,
         email_id: emailId,
         org_id: params.orgId,
-        recipient: params.to,
         template_path: cleanPath,
-        status: rec.status,
-      }),
-    );
-    this.auditLog.set(params.orgId, bucket);
-    return { status: 200, body: rec as unknown as Record<string, unknown> };
+        status: alreadyDelivered ? 'delivered' : 'queued',
+      };
+      this.dispatches.set(params.dispatchId, rec);
+      this.emailToDispatch.set(emailId, params.dispatchId);
+      const bucket = this.auditLog.get(params.orgId) ?? [];
+      bucket.push(
+        redactDispatchAudit({
+          dispatch_id: params.dispatchId,
+          email_id: emailId,
+          org_id: params.orgId,
+          recipient: params.to,
+          template_path: cleanPath,
+          status: rec.status,
+        }),
+      );
+      this.auditLog.set(params.orgId, bucket);
+      return { status: 200, body: rec as unknown as Record<string, unknown> };
+    })();
+
+    this.inFlightDispatches.set(scopeKey, { fp, promise: work });
+    try {
+      return await work;
+    } finally {
+      this.inFlightDispatches.delete(scopeKey);
+    }
   }
 
   recordDeliveryWebhook(
@@ -284,7 +332,7 @@ app.post('/api/webhooks/resend', async (c) => {
   if (!verifyResendWebhook(raw, { id, timestamp, signature })) {
     return c.json({ detail: 'invalid webhook signature' }, 401);
   }
-  let parsed: { dispatch_id?: string; email_id?: string; data?: { dispatch_id?: string; email_id?: string } };
+  let parsed: { type?: string; dispatch_id?: string; email_id?: string; data?: { dispatch_id?: string; email_id?: string } };
   try {
     parsed = JSON.parse(raw.toString('utf8'));
   } catch {
@@ -292,6 +340,9 @@ app.post('/api/webhooks/resend', async (c) => {
   }
   const dispatchId = parsed.data?.dispatch_id ?? parsed.dispatch_id;
   const emailId = parsed.data?.email_id ?? parsed.email_id;
+  if (parsed.type !== 'email.delivered') {
+    return c.json({ dispatch_id: dispatchId ?? emailId ?? '', status: 'ignored', type: parsed.type ?? '' }, 200);
+  }
   const out = service.recordDeliveryWebhook(dispatchId, emailId);
   return c.json(out.body, out.status as 200 | 202 | 404);
 });
@@ -345,10 +396,3 @@ app.get('/api/audit', (c) => {
 const args = process.argv.slice(2);
 let host = '127.0.0.1';
 let port = Number(process.env.PORT ?? '8000');
-for (let i = 0; i < args.length; i++) {
-  if (args[i] === '--host' && args[i + 1]) host = args[++i]!;
-  else if (args[i] === '--port' && args[i + 1]) port = Number(args[++i]);
-}
-if (process.argv[1]?.endsWith('service.ts')) {
-  serve({ fetch: app.fetch, hostname: host, port });
-}

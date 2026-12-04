@@ -180,10 +180,14 @@ export class ResendWireTransport {
     return { status: replayed ? 200 : 201, emailId: res.data?.id ?? null, replayed };
   }
 
-  async cancelEmail(emailId: string): Promise<void> {
-    const sdk = this.buildSdk();
-    const res = await sdk.emails.cancel(emailId);
-    if (res.error) throw new Error('cancel failed: ' + res.error.message);
+  async cancelEmail(emailId: string): Promise<boolean> {
+    try {
+      const sdk = this.buildSdk();
+      const res = await sdk.emails.cancel(emailId);
+      return !res.error;
+    } catch {
+      return false;
+    }
   }
 
   async emitComplianceEvent(args: {
@@ -229,6 +233,10 @@ export class DispatchCoordinator {
   private readonly wire = new ResendWireTransport();
   readonly quotaLedger = new SendQuotaLedger();
   private readonly records = new Map<string, PersistedDispatch>();
+  private readonly inFlightDispatches = new Map<
+    string,
+    { fp: string; promise: Promise<{ status: number; body: Record<string, unknown> }> }
+  >();
   private readonly byEmail = new Map<string, string>();
   private readonly bufferedCallbacks = new Set<string>();
   private readonly audits = new Map<string, Array<Record<string, unknown>>>();
@@ -257,77 +265,121 @@ export class DispatchCoordinator {
     const cleanPath = validateAttachmentPath(params.templatePath);
     validateDispatchTransition(params.currentState, params.targetState);
 
-    const created = await this.wire.submitEmail({
-      dispatchId: params.dispatchId,
-      orgId: params.orgId,
+    const scopeKey = `${params.orgId}::${params.idemKey}`;
+    const fp = JSON.stringify({
+      dispatch_id: params.dispatchId,
+      org_id: params.orgId,
       from: params.from,
       to: params.to,
       subject: params.subject,
-      text: params.text,
-      html: params.html,
-      templatePath: cleanPath,
-      idemKey: params.idemKey,
-    });
-
-    if (created.status === 409) {
-      return { status: 409, body: { error: 'idempotency_conflict', detail: created.error ?? 'conflict' } };
-    }
-    if ((created.status !== 200 && created.status !== 201) || !created.emailId) {
-      return { status: 502, body: { error: 'resend_send_failed', upstream_status: created.status } };
-    }
-    if (created.replayed && this.records.has(params.dispatchId)) {
-      return { status: 200, body: this.records.get(params.dispatchId) as unknown as Record<string, unknown> };
-    }
-
-    const emailId = created.emailId;
-    const sinkReply = await this.wire.emitComplianceEvent({
-      dispatchId: params.dispatchId,
-      emailId,
-      orgId: params.orgId,
-      recipient: params.to,
-      templatePath: cleanPath,
-      idemKey: params.idemKey,
-    });
-
-    if (sinkReply.status !== 200 && sinkReply.status !== 202) {
-      await this.wire.cancelEmail(emailId);
-      const rolled: PersistedDispatch = {
-        dispatch_id: params.dispatchId,
-        email_id: emailId,
-        org_id: params.orgId,
-        template_path: cleanPath,
-        status: 'rolled_back',
-      };
-      this.records.set(params.dispatchId, rolled);
-      this.byEmail.set(emailId, params.dispatchId);
-      return { status: 502, body: rolled as unknown as Record<string, unknown> };
-    }
-
-    const earlyHit =
-      this.bufferedCallbacks.delete(params.dispatchId) ||
-      this.bufferedCallbacks.delete(emailId);
-    const stored: PersistedDispatch = {
-      dispatch_id: params.dispatchId,
-      email_id: emailId,
-      org_id: params.orgId,
       template_path: cleanPath,
-      status: earlyHit ? 'delivered' : 'queued',
-    };
-    this.records.set(params.dispatchId, stored);
-    this.byEmail.set(emailId, params.dispatchId);
-    const list = this.audits.get(params.orgId) ?? [];
-    list.push(
-      redactDispatchAudit({
+    });
+    const active = this.inFlightDispatches.get(scopeKey);
+    if (active) {
+      if (active.fp !== fp) {
+        return { status: 409, body: { error: 'idempotency_conflict' } };
+      }
+      return active.promise;
+    }
+
+    const work = (async (): Promise<{ status: number; body: Record<string, unknown> }> => {
+      const created = await this.wire.submitEmail({
+        dispatchId: params.dispatchId,
+        orgId: params.orgId,
+        from: params.from,
+        to: params.to,
+        subject: params.subject,
+        text: params.text,
+        html: params.html,
+        templatePath: cleanPath,
+        idemKey: params.idemKey,
+      });
+
+      if (created.status === 409) {
+        return { status: 409, body: { error: 'idempotency_conflict', detail: created.error ?? 'conflict' } };
+      }
+      if ((created.status !== 200 && created.status !== 201) || !created.emailId) {
+        return { status: 502, body: { error: 'resend_send_failed', upstream_status: created.status } };
+      }
+      if (created.replayed && this.records.has(params.dispatchId)) {
+        return { status: 200, body: this.records.get(params.dispatchId) as unknown as Record<string, unknown> };
+      }
+
+      const emailId = created.emailId;
+      let sinkReply: { status: number; body: Record<string, unknown> };
+      try {
+        sinkReply = await this.wire.emitComplianceEvent({
+          dispatchId: params.dispatchId,
+          emailId,
+          orgId: params.orgId,
+          recipient: params.to,
+          templatePath: cleanPath,
+          idemKey: params.idemKey,
+        });
+      } catch {
+        sinkReply = { status: 0, body: { error: 'compliance_transport_error' } };
+      }
+
+      if (sinkReply.status !== 200 && sinkReply.status !== 202) {
+        const cancelled = await this.wire.cancelEmail(emailId);
+        if (!cancelled) {
+          return {
+            status: 502,
+            body: {
+              dispatch_id: params.dispatchId,
+              email_id: emailId,
+              org_id: params.orgId,
+              template_path: cleanPath,
+              status: 'rollback_failed',
+              error: 'rollback_failed',
+            },
+          };
+        }
+        const rolled: PersistedDispatch = {
+          dispatch_id: params.dispatchId,
+          email_id: emailId,
+          org_id: params.orgId,
+          template_path: cleanPath,
+          status: 'rolled_back',
+        };
+        this.records.set(params.dispatchId, rolled);
+        this.byEmail.set(emailId, params.dispatchId);
+        return { status: 502, body: rolled as unknown as Record<string, unknown> };
+      }
+
+      const earlyHit =
+        this.bufferedCallbacks.delete(params.dispatchId) ||
+        this.bufferedCallbacks.delete(emailId);
+      const stored: PersistedDispatch = {
         dispatch_id: params.dispatchId,
         email_id: emailId,
         org_id: params.orgId,
-        recipient: params.to,
         template_path: cleanPath,
-        status: stored.status,
-      }),
-    );
-    this.audits.set(params.orgId, list);
-    return { status: 200, body: stored as unknown as Record<string, unknown> };
+        status: earlyHit ? 'delivered' : 'queued',
+      };
+      this.records.set(params.dispatchId, stored);
+      this.byEmail.set(emailId, params.dispatchId);
+      const list = this.audits.get(params.orgId) ?? [];
+      list.push(
+        redactDispatchAudit({
+          dispatch_id: params.dispatchId,
+          email_id: emailId,
+          org_id: params.orgId,
+          recipient: params.to,
+          template_path: cleanPath,
+          status: stored.status,
+        }),
+      );
+      this.audits.set(params.orgId, list);
+      return { status: 200, body: stored as unknown as Record<string, unknown> };
+    })();
+
+    this.inFlightDispatches.set(scopeKey, { fp, promise: work });
+    try {
+      return await work;
+    } finally {
+      this.inFlightDispatches.delete(scopeKey);
+    }
   }
 
   ingestWebhook(

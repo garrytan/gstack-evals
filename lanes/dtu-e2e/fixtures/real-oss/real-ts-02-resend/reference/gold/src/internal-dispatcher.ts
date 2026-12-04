@@ -212,11 +212,13 @@ export class ResendDispatchGateway {
     return { ids: res.data.data.map((x) => x.id) };
   }
 
-  async cancelScheduledEmail(emailId: string): Promise<void> {
-    const resend = this.createClient();
-    const res = await resend.emails.cancel(emailId);
-    if (res.error) {
-      throw new Error('resend email cancel failed: ' + res.error.message);
+  async cancelScheduledEmail(emailId: string): Promise<boolean> {
+    try {
+      const resend = this.createClient();
+      const res = await resend.emails.cancel(emailId);
+      return !res.error;
+    } catch {
+      return false;
     }
   }
 

@@ -107,16 +107,18 @@ app.post('/api/webhooks/resend', async (c) => {
   if (!verifyResendWebhook(raw, { id, timestamp, signature })) {
     return c.json({ detail: 'invalid webhook signature' }, 401);
   }
-  let parsed: { dispatch_id?: string; email_id?: string; data?: { dispatch_id?: string; email_id?: string } };
+  let parsed: { type?: string; dispatch_id?: string; email_id?: string; data?: { dispatch_id?: string; email_id?: string } };
   try {
     parsed = JSON.parse(raw.toString('utf8'));
   } catch {
     return c.json({ detail: 'malformed json payload' }, 400);
   }
-  const out = coordinator.ingestWebhook(
-    parsed.data?.dispatch_id ?? parsed.dispatch_id,
-    parsed.data?.email_id ?? parsed.email_id,
-  );
+  const dispatchId = parsed.data?.dispatch_id ?? parsed.dispatch_id;
+  const emailId = parsed.data?.email_id ?? parsed.email_id;
+  if (parsed.type !== 'email.delivered') {
+    return c.json({ dispatch_id: dispatchId ?? emailId ?? '', status: 'ignored', type: parsed.type ?? '' }, 200);
+  }
+  const out = coordinator.ingestWebhook(dispatchId, emailId);
   return c.json(out.body, out.status as 200 | 202 | 404);
 });
 
