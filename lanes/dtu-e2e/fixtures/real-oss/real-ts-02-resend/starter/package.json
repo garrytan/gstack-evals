@@ -1,0 +1,9 @@
+{
+  "name": "real-ts-02-resend",
+  "version": "6.10.0",
+  "private": true,
+  "scripts": {
+    "test": "vitest run",
+    "start": "tsx src/service.ts"
+  }
+}

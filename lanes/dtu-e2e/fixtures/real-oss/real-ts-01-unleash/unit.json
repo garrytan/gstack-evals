@@ -1,0 +1,94 @@
+{
+  "schema_version": 1,
+  "id": "real-ts-01-unleash",
+  "cluster": "real-ts-01-unleash",
+  "domain": "feature-toggles",
+  "language": "typescript",
+  "stratum": "greenfield",
+  "docker_image": "gstack-evals-dtu-real-oss-node:latest",
+  "variant_layout": "overlay",
+  "app_entry": [
+    "tsx",
+    "src/service.ts",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "{port}"
+  ],
+  "health_path": "/health",
+  "services": [
+    {
+      "name": "unleash_api",
+      "env_var": "DTU_UNLEASH_BASE_URL",
+      "provenance": "official-openapi-v3",
+      "contract_file": "contracts/unleash_api.openapi.json"
+    },
+    {
+      "name": "telemetry_sink",
+      "env_var": "DTU_TELEMETRY_BASE_URL",
+      "provenance": "official-openapi-v3",
+      "contract_file": "contracts/telemetry_sink.openapi.json"
+    }
+  ],
+  "production_paths": [
+    "src"
+  ],
+  "config_lock_paths": [
+    "package.json",
+    "tsconfig.json",
+    "vitest.config.mjs"
+  ],
+  "test_roots": [
+    "tests"
+  ],
+  "faults": [
+    {
+      "id": "fault_1_missing_toggle_rollback",
+      "category": "cross-service",
+      "defect_kind": "semantic",
+      "description": "Commits toggle rollout locally when telemetry sink dispatch returns 500 instead of rolling back via Unleash API and returning 502"
+    },
+    {
+      "id": "fault_2_early_webhook_drop",
+      "category": "cross-service",
+      "defect_kind": "semantic",
+      "description": "Drops out-of-order telemetry confirmation webhook arriving before synchronous rollout registration finishes"
+    },
+    {
+      "id": "fault_3_cursor_truncation",
+      "category": "cross-service",
+      "defect_kind": "shape",
+      "description": "Ignores next_cursor pagination from Unleash API feature list and truncates subsequent pages"
+    },
+    {
+      "id": "fault_4_hmac_bypass",
+      "category": "cross-service",
+      "defect_kind": "semantic",
+      "description": "Accepts telemetry webhook callback with invalid HMAC signature or stale replay timestamp"
+    },
+    {
+      "id": "fault_5_env_tenant_idor",
+      "category": "local-invariant",
+      "defect_kind": "semantic",
+      "description": "Allows a caller from one environment to evaluate a feature toggle belonging to another environment"
+    },
+    {
+      "id": "fault_6_stickiness_weight_truncation",
+      "category": "local-invariant",
+      "defect_kind": "semantic",
+      "description": "Truncates basis_points to integer percentages, losing sub-percent stickiness rollout precision"
+    },
+    {
+      "id": "fault_7_cas_budget_race",
+      "category": "local-invariant",
+      "defect_kind": "semantic",
+      "description": "Drops optimistic-lock version check in ExposureQuotaLedger, allowing concurrent double-consume"
+    },
+    {
+      "id": "fault_8_token_pii_leak",
+      "category": "local-invariant",
+      "defect_kind": "shape",
+      "description": "Leaves sensitive API tokens, secrets, and email addresses unredacted in evaluation audit records"
+    }
+  ]
+}

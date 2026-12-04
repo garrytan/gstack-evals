@@ -11,5 +11,6 @@
     "forceConsistentCasingInFileNames": true,
     "types": ["bun"]
   },
-  "include": ["src/**/*.ts", "lanes/**/*.ts", "scripts/**/*.ts", "tests/**/*.ts"]
+  "include": ["src/**/*.ts", "lanes/**/*.ts", "scripts/**/*.ts", "tests/**/*.ts"],
+  "exclude": ["lanes/dtu-e2e/fixtures/real-oss/**"]
 }
