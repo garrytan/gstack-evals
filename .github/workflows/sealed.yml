@@ -33,11 +33,16 @@ on:
 permissions:
   contents: read
 
+# Group by PR number plus the scanned base..head range so duplicate metadata or reopen runs on the same PR
+# cancel each other while neither a force-push/rebase nor another PR on the same commits can cancel a leak scan.
+concurrency:
+  group: sealed-${{ github.event_name }}-${{ github.event.pull_request.number || github.event.repository.default_branch }}-${{ github.event.pull_request.base.sha || github.event.before }}-${{ github.event.pull_request.head.sha || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request_target' }}
+
 jobs:
   sealed:
-    # Ubicloud runner, the same size and Ubuntu 26.04 image ubuntu-latest gave (sealed needs only 2 vCPU). GitHub's hosted runners are one
-    # pool for every repository on the account, and jobs waited up to 2.6 to 3.9 minutes for it at p95 in November 2026 (GEVA-566).
-    runs-on: ubicloud-standard-2-ubuntu-2604
+    # GitHub-hosted ubuntu-latest runner.
+    runs-on: ubuntu-latest
     # 10, not 5: the Install Bun step alone can take about eight minutes when both of its downloads stall.
     timeout-minutes: 10
     steps:

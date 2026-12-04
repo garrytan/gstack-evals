@@ -8,7 +8,7 @@
 # Shards: PR-blocking CI runs core and active-lane tests
 # (`scripts/ci-tree.ts list --core`), while frozen historical lane suites run in ci-frozen.yml on path triggers,
 # nightly schedule, and manual dispatch. With frozen suites retired from ci.yml (~43% of CPU time), 6 parallel shards
-# balanced by .github/test-timings.json keep the slowest shard around 2.3 minutes on 24 Ubicloud vCPUs instead of 40.
+# balanced by .github/test-timings.json run on GitHub-hosted ubuntu-latest runners.
 # The checks job, the required check, waits for all 6 and fails unless every shard passed. It joins their
 # JUnit reports with scripts/ci-tree.ts merge (each shard first checks that its tests left its checkout at HEAD and unchanged), which fails unless every file the bun test lane's inventory lists ran in
 # exactly one shard, and uploads the measured file times as the test-timings artifact for refreshing the timings file.
@@ -46,10 +46,8 @@ concurrency:
 jobs:
   tests:
     name: tests (${{ matrix.shard }}/6)
-    # Ubicloud runner on the Ubuntu 26.04 image ubuntu-latest gave. GitHub's hosted runners are one pool for every repository on the
-    # account, and jobs waited up to 2.6 to 3.9 minutes for it at p95 in November 2026 (GEVA-566). 4 vCPUs, not 2: bun test is serial
-    # in a shard, but the tests spawn processes, and on 2 vCPUs the same files took 1.99 times as long (run 44884246209).
-    runs-on: ubicloud-standard-4-ubuntu-2604
+    # GitHub-hosted ubuntu-latest runner (4 vCPUs on public repos).
+    runs-on: ubuntu-latest
     # 45, not 25: on 2026-11-06 (08:55 to 19:10 UTC) green runs took 16.8 to 24.8 minutes, main's push at 2ef5833 took 24.2, and three attempts were cancelled at the 25-minute limit.
     timeout-minutes: 45
     strategy:
@@ -132,8 +130,8 @@ jobs:
   checks:
     needs: tests
     if: ${{ always() }}
-    # Ubicloud, 2 vCPU: this job runs typecheck, the report merge and the small checks, not the tests.
-    runs-on: ubicloud-standard-2-ubuntu-2604
+    # Runs typecheck, the report merge and the small checks, not the tests.
+    runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

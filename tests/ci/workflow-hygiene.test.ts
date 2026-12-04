@@ -10,8 +10,8 @@ import { ENFORCED_GSTACK_SHA } from "../../src/trial/review/skill-gates.ts";
 // out of ci.yml because sealed.yml runs it on every pull request and every push to main. No job may write: train-gate.yml,
 // whose publish job posted a check, is removed until a train dispatches the base's workflow instead of the head's (GST-254).
 type Step = { uses?: string; run?: string; env?: Record<string, string>; with?: Record<string, unknown>; "timeout-minutes"?: unknown };
-type Job = { permissions?: unknown; "timeout-minutes"?: unknown; steps: Step[] };
-type Workflow = { on?: unknown; permissions?: unknown; jobs: Record<string, Job> };
+type Job = { "runs-on"?: unknown; permissions?: unknown; "timeout-minutes"?: unknown; steps: Step[] };
+type Workflow = { on?: unknown; permissions?: unknown; concurrency?: { group?: unknown; "cancel-in-progress"?: unknown }; jobs: Record<string, Job> };
 const root = join(import.meta.dir, "..", "..");
 const dir = join(root, ".github", "workflows");
 const files = readdirSync(dir)
@@ -219,6 +219,37 @@ describe("workflow hygiene", () => {
     expect(prPaths).toEqual(pushPaths);
     for (const expected of ["src/workbench/**", "src/judge/**", "src/archive/**", "tests/workbench/**", "tests/judge/**", "tests/archive/**"]) {
       expect(prPaths).toContain(expected);
+    }
+  });
+
+  test("runs every job on GitHub-hosted ubuntu-latest", () => {
+    for (const f of files) {
+      for (const [name, job] of jobs(f)) {
+        expect([f + "/" + name, job["runs-on"]]).toEqual([f + "/" + name, "ubuntu-latest"]);
+      }
+    }
+  });
+
+  test("cancels duplicate pull-request runs while keeping sealed scans isolated per PR range and non-PR runs uncancelled", () => {
+    for (const f of files) {
+      const stem = f.replace(/\.ya?ml$/, "");
+      if (f === "sealed.yml") {
+        expect([f, workflows[f]!.concurrency]).toEqual([
+          f,
+          {
+            group: "sealed-${{ github.event_name }}-${{ github.event.pull_request.number || github.event.repository.default_branch }}-${{ github.event.pull_request.base.sha || github.event.before }}-${{ github.event.pull_request.head.sha || github.sha }}",
+            "cancel-in-progress": "${{ github.event_name == 'pull_request_target' }}",
+          },
+        ]);
+        continue;
+      }
+      expect([f, workflows[f]!.concurrency]).toEqual([
+        f,
+        {
+          group: stem + "-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}",
+          "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
+        },
+      ]);
     }
   });
 });
