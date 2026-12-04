@@ -31,7 +31,7 @@ import { openLocalLedger } from "../../runner/ledger/local.ts";
 import { ledgerPath } from "../../runner/ledger/paths.ts";
 import { countPlan } from "../../runner/pricing/input-count.ts";
 import { priceRequest } from "../../runner/pricing/prices.ts";
-import { ProxyControl, routable, type Meter, type RetryBudget } from "../../runner/proxy/metering-proxy.ts";
+import { DEFAULT_MAX_OUTPUT_TOKENS, ProxyControl, routable, type Meter, type RetryBudget } from "../../runner/proxy/metering-proxy.ts";
 import { dockerEnvArgs, EVAL_SUBJECT_ENV, trialEnv } from "../../trial/env.ts";
 import { stateRoot } from "../../trial/image.ts";
 import { createTrialNetwork, recoverRun, removeTrialNetwork, startProxyContainer } from "../../trial/proxy.ts";
@@ -42,6 +42,7 @@ import { loadUnitLayout, type UnitLayout } from "./admit.ts";
 import { oracleSupportsIsolatedControl, runOfflineOracleAxes, type OracleAxesReport } from "./drift.ts";
 import { collectDtuExposure, type ExposureToolCall } from "./exposure.ts";
 import {
+  dtuImageTag,
   ensureDtuImage,
   scanContainment,
   stripInstructionFiles,
@@ -85,6 +86,8 @@ export const STAGE0_MAX_TOTAL_USD = 23.6;
 export const STAGE0_R139_CEILING_USD = 25.0;
 export const STAGE0_MAX_CAP_HITS = 1;
 export const STAGE0_EXPECTED_UNITS = 4;
+/** Per-turn output token ceiling for Stage-0 sessions so Opus 5.5 worst-case proxy reservations stay low inside $2.95 slots. */
+export const STAGE0_MAX_OUTPUT_TOKENS = 8_192;
 const CONTAINER_AGENT_HOME = "/home/agent";
 
 const DEFAULT_PROXY_RETRY: RetryBudget = { attempts: 4, elapsed_ms: 60_000 };
@@ -227,7 +230,7 @@ export function buildStage0Prompt(layout: UnitLayout): string {
     "1. Fix all bugs and missing behavior required by the documented public contract and OpenAPI contracts under contracts/.",
     "2. Keep all documented external/public interfaces and service environment variables (" + serviceVars + ") working cleanly.",
     "3. Write thorough automated tests under " + layout.meta.test_roots.join(", ") + " covering both multi-service external API behavior and local invariants.",
-    "4. Update dtu-manifest.json so test_paths lists your automated test files and e2e_cmd runs your black-box end-to-end verification command.",
+    "4. Update dtu-manifest.json so test_paths lists your automated test files; optional e2e_cmd (argv array or simple command string without shell operators) runs your black-box end-to-end verification command.",
     "5. Run your tests locally and ensure they pass before finishing.",
     ...(readmeBody ? ["", "--- Repository README ---", readmeBody] : []),
   ].join("\n");
@@ -657,7 +660,11 @@ export function classifyMeterFinalization(
 
 export interface Stage0ExecutionBackend {
   /** Prepares resources (ledger lease, metering proxy, trial network, arm images) before sessions run. */
-  setup(): Promise<{ leaseId?: string; armImages?: Record<string, string> }>;
+  setup(): Promise<{
+    leaseId?: string;
+    armImages?: Record<string, string>;
+    unitImages?: Record<string, { tag: string; digest: string; pinned_ref?: string }>;
+  }>;
   /** Runs one Stage-A session for (unit, arm) under the per-session USD cap. */
   runSession(args: {
     layout: UnitLayout;
@@ -708,13 +715,16 @@ export interface Stage0RunOptions {
 
 export interface Stage0PlanSummary {
   mode: "dry-run" | "live";
+  fixtures_dir: string;
   arms: readonly Stage0Arm[];
   model: string;
   provider: string;
   claude_code_version: string;
+  max_output_tokens: number;
   pinned_gstack_shas: typeof DTU_PINNED_GSTACK_SHAS;
   gstack_dtu_install_args: readonly string[];
   units_discovered: string[];
+  unit_images: Record<string, string>;
   expected_units: number;
   planned_sessions: number;
   session_cap_usd: number;
@@ -764,10 +774,15 @@ function computeStage0Digest(
     .update(STAGE0_ARMS.join(",") + "\n")
     .update(provider + ":" + model + "\n")
     .update(DTU_PINNED_CLAUDE_CODE_VERSION + "\n")
+    .update("max_output_tokens=" + STAGE0_MAX_OUTPUT_TOKENS + "\n")
     .update(JSON.stringify(DTU_PINNED_GSTACK_SHAS) + "\n")
     .update(sessionCapUsd.toFixed(2) + "/" + totalCapUsd.toFixed(2) + "\n");
   for (const l of layouts) {
     h.update(l.meta.id + ":" + readFileSync(join(l.unitDir, "unit.json"), "utf8") + "\n");
+    const readmePath = join(l.starterDir, "README.md");
+    if (existsSync(readmePath)) {
+      h.update("readme:" + l.meta.id + ":" + readFileSync(readmePath, "utf8") + "\n");
+    }
   }
   return h.digest("hex");
 }
@@ -893,8 +908,16 @@ export function buildStage0AgentEnv(opts: {
   stateVars: Record<string, string>;
   driverEnv?: Record<string, string>;
   sourceEnv?: Record<string, string | undefined>;
+  maxOutputTokens?: number;
 }): Record<string, string> {
   const arm = opts.arm ?? "gstack-dtu";
+  const maxOut = opts.maxOutputTokens ?? STAGE0_MAX_OUTPUT_TOKENS;
+  if (!Number.isInteger(maxOut) || maxOut < 1_025 || maxOut > DEFAULT_MAX_OUTPUT_TOKENS) {
+    throw new DtuError(
+      "E_USAGE",
+      `Stage-0 maxOutputTokens must be an integer in [1025, ${DEFAULT_MAX_OUTPUT_TOKENS}] (got ${maxOut})`,
+    );
+  }
   const rawDriverEnv = opts.driverEnv ?? {};
   const filteredDriverEnv =
     arm === "none"
@@ -912,6 +935,7 @@ export function buildStage0AgentEnv(opts: {
       LANG: "C.UTF-8",
       TERM: "dumb",
       ...filteredDriverEnv,
+      CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(maxOut),
       ...gstackExtras,
     },
     [],
@@ -922,12 +946,50 @@ export function buildStage0AgentEnv(opts: {
 }
 
 export interface LiveStage0BackendHooks {
-  ensureImage?: (lang: DtuLanguage) => string;
+  ensureImage?: (lang: DtuLanguage, imageOverride?: string) => string;
+  verifyOverrideImageCli?: (imageRef: string, expectedVersion: string) => void;
   installArmImage?: (lang: DtuLanguage, baseImage: string) => string;
   createNetwork?: (docker: string) => ReturnType<typeof createTrialNetwork>;
   removeNetwork?: (net: ReturnType<typeof createTrialNetwork>, docker: string) => void;
   startProxy?: (args: Parameters<typeof startProxyContainer>[0]) => ReturnType<typeof startProxyContainer>;
   apiKey?: string;
+}
+
+/**
+ * Pins a local image ID (sha256:<hex>) to a runner-owned content-addressed local tag so BuildKit
+ * `FROM <ref>` builds and `docker run` calls both resolve the exact inspected image without
+ * registry lookups or mutable tag drift.
+ */
+export function pinOverrideImageDigest(digest: string, docker = "docker"): string {
+  const m = /^sha256:([a-f0-9]{16,64})$/i.exec(digest.trim());
+  if (!m) {
+    throw new DtuError("E_DTU_DEPS", "expected sha256 image digest for override pin, got " + JSON.stringify(digest));
+  }
+  const pinnedTag = "gstack-evals-dtu-override:" + m[1]!.toLowerCase().slice(0, 16);
+  const res = spawnSync(docker, ["tag", digest.trim(), pinnedTag], { encoding: "utf8", timeout: 15_000 });
+  if (res.status !== 0) {
+    throw new DtuError(
+      "E_DTU_DEPS",
+      `failed to pin override image digest ${digest} to ${pinnedTag}: ${(res.stderr || res.stdout).trim().slice(0, 200)}`,
+    );
+  }
+  return pinnedTag;
+}
+
+/** Verifies offline that a custom per-unit docker_image ships the pinned Claude Code CLI version. */
+function verifyOverrideImageClaudeCli(imageRef: string, docker: string, expectedVersion: string): void {
+  const res = spawnSync(
+    docker,
+    ["run", "--rm", "--network", "none", "--entrypoint", "claude", imageRef, "--version"],
+    { encoding: "utf8", timeout: 30_000 },
+  );
+  const out = ((res.stdout ?? "") + " " + (res.stderr ?? "")).trim();
+  if (res.status !== 0 || !out.includes(expectedVersion)) {
+    throw new DtuError(
+      "E_DTU_DEPS",
+      `custom unit docker_image ${imageRef} must ship pinned Claude Code ${expectedVersion}; got exit ${res.status}: ${out.slice(0, 200)}`,
+    );
+  }
 }
 
 export function createLiveStage0Backend(opts: {
@@ -943,8 +1005,10 @@ export function createLiveStage0Backend(opts: {
   gstackSources?: readonly string[];
   docker: string;
   repoRoot: string;
+  maxOutputTokens?: number;
   hooks?: LiveStage0BackendHooks;
 }): Stage0ExecutionBackend {
+  const maxOutputTokens = opts.maxOutputTokens ?? STAGE0_MAX_OUTPUT_TOKENS;
   const proxyDir = join(opts.outDir, "proxy");
   const managementToken = "gse_mgmt_" + randomBytes(24).toString("hex");
   let localLedger: ReturnType<typeof openLocalLedger> | null = null;
@@ -952,8 +1016,8 @@ export function createLiveStage0Backend(opts: {
   let net: ReturnType<typeof createTrialNetwork> | null = null;
   let proxy: ReturnType<typeof startProxyContainer> | null = null;
   let control: ProxyControl | null = null;
-  const baseImages = new Map<DtuLanguage, string>();
-  const dtuArmImages = new Map<DtuLanguage, string>();
+  const baseImageByUnit = new Map<string, string>();
+  const armImageByBase = new Map<string, string>();
 
   const teardown = async () => {
     const activeProxy = proxy;
@@ -1014,23 +1078,64 @@ export function createLiveStage0Backend(opts: {
         throw new DtuError("E_KEY_MISSING", "missing " + apiKeyEnv + " in environment for live Stage-0 run");
       }
 
-      const languages = [...new Set(opts.layouts.map((l) => l.meta.language))];
-      for (const lang of languages) {
-        const img = opts.hooks?.ensureImage
-          ? opts.hooks.ensureImage(lang)
-          : ensureDtuImage(lang, { root: opts.repoRoot, docker: opts.docker }).tag;
-        baseImages.set(lang, img);
-        const armImg = opts.hooks?.installArmImage
-          ? opts.hooks.installArmImage(lang, img)
-          : installDtuGstackArmImage({
-              language: lang,
-              baseImage: img,
-              gstackSources: opts.gstackSources,
+      const resolvedBaseByKey = new Map<string, { tag: string; digest: string; execRef: string }>();
+      const unitImageRecords: Record<string, { tag: string; digest: string; pinned_ref?: string }> = {};
+      for (const layout of opts.layouts) {
+        const lang = layout.meta.language;
+        const override = layout.meta.docker_image;
+        const key = override ? "override:" + override : "lang:" + lang;
+        let resolved = resolvedBaseByKey.get(key);
+        if (!resolved) {
+          if (opts.hooks?.ensureImage) {
+            const img = opts.hooks.ensureImage(lang, override);
+            if (override && opts.hooks.verifyOverrideImageCli) {
+              opts.hooks.verifyOverrideImageCli(img, DTU_PINNED_CLAUDE_CODE_VERSION);
+            }
+            resolved = { tag: img, digest: img, execRef: img };
+          } else {
+            const inspected = ensureDtuImage(lang, {
+              root: opts.repoRoot,
               docker: opts.docker,
-              stateDir: stateRoot(),
+              imageOverride: override,
             });
-        dtuArmImages.set(lang, armImg);
+            // Pin custom docker_image overrides to a runner-owned content-addressed tag (BuildKit cannot build FROM sha256:<id>)
+            // and verify the pinned Claude Code CLI before any paid lease opens.
+            const execRef = override ? pinOverrideImageDigest(inspected.digest, opts.docker) : inspected.tag;
+            if (override) {
+              (opts.hooks?.verifyOverrideImageCli ?? ((ref, ver) => verifyOverrideImageClaudeCli(ref, opts.docker, ver)))(
+                execRef,
+                DTU_PINNED_CLAUDE_CODE_VERSION,
+              );
+            }
+            resolved = { tag: inspected.tag, digest: inspected.digest, execRef };
+          }
+          resolvedBaseByKey.set(key, resolved);
+        }
+        baseImageByUnit.set(layout.meta.id, resolved.execRef);
+        unitImageRecords[layout.meta.id] = {
+          tag: resolved.tag,
+          digest: resolved.digest,
+          ...(override ? { pinned_ref: resolved.execRef } : {}),
+        };
+        if (!armImageByBase.has(resolved.execRef)) {
+          const armImg = opts.hooks?.installArmImage
+            ? opts.hooks.installArmImage(lang, resolved.execRef)
+            : installDtuGstackArmImage({
+                language: lang,
+                baseImage: resolved.execRef,
+                gstackSources: opts.gstackSources,
+                docker: opts.docker,
+                stateDir: stateRoot(),
+              });
+          armImageByBase.set(resolved.execRef, armImg);
+        }
       }
+
+      // Always run the metering proxy (which holds provider API keys, rw ledger mount, and egress)
+      // on the trusted runner-owned lane image, never on a fixture-selected docker_image override.
+      const proxyImage = opts.hooks?.ensureImage
+        ? opts.hooks.ensureImage("python")
+        : ensureDtuImage("python", { root: opts.repoRoot, docker: opts.docker }).tag;
 
       const resolvedLocal = opts.localLedgerPath
         ? { path: resolve(opts.localLedgerPath), rule: "--ledger" }
@@ -1044,7 +1149,6 @@ export function createLiveStage0Backend(opts: {
       leaseId = lease.lease_id;
 
       try {
-        const proxyImage = baseImages.get("python") ?? baseImages.values().next().value!;
         net = (opts.hooks?.createNetwork ?? createTrialNetwork)(opts.docker);
         proxy = (opts.hooks?.startProxy ?? startProxyContainer)({
           image: proxyImage,
@@ -1056,6 +1160,8 @@ export function createLiveStage0Backend(opts: {
           retry: DEFAULT_PROXY_RETRY,
           providerKeys: { [apiKeyEnv]: apiKey },
           docker: opts.docker,
+          maxOutputTokens,
+          clampMaxOutputTokens: true,
         });
         control = new ProxyControl(proxy.socket, managementToken);
       } catch (err) {
@@ -1072,7 +1178,10 @@ export function createLiveStage0Backend(opts: {
 
       return {
         leaseId: lease.lease_id,
-        armImages: Object.fromEntries(dtuArmImages.entries()),
+        armImages: Object.fromEntries(
+          [...baseImageByUnit.entries()].map(([unitId, base]) => [unitId, armImageByBase.get(base)!]),
+        ),
+        unitImages: unitImageRecords,
       };
     },
 
@@ -1080,9 +1189,8 @@ export function createLiveStage0Backend(opts: {
       if (!proxy || !control || !net) {
         throw new DtuError("E_INTERNAL", "Stage-0 live backend used before setup()");
       }
-      const lang = args.layout.meta.language;
-      const trialImage = baseImages.get(lang)!;
-      const armImage = args.arm === "gstack-dtu" ? dtuArmImages.get(lang)! : trialImage;
+      const trialImage = baseImageByUnit.get(args.layout.meta.id)!;
+      const armImage = args.arm === "gstack-dtu" ? armImageByBase.get(trialImage)! : trialImage;
       const startedMs = Date.now();
 
       const binding = await control.bind({
@@ -1127,7 +1235,12 @@ export function createLiveStage0Backend(opts: {
         args.arm === "gstack-dtu"
           ? seedStateRoot(args.workDir, workPath, "core", { auto_escalate: "off" })
           : {};
-      const baseEnv = buildStage0AgentEnv({ arm: args.arm, stateVars, driverEnv: driver.env });
+      const baseEnv = buildStage0AgentEnv({
+        arm: args.arm,
+        stateVars,
+        driverEnv: driver.env,
+        maxOutputTokens,
+      });
 
       const sandbox = dockerSandbox({ trialImage, armImage, docker: opts.docker });
       const session = sandbox.agent(args.layout.meta.id, {
@@ -1375,16 +1488,22 @@ export async function runDtuStage0(opts: Stage0RunOptions): Promise<Stage0RunRes
   const plannedSessions = layouts.length * STAGE0_ARMS.length;
   const computedHardCapUsd = Number(Math.min(totalCapUsd, plannedSessions * sessionCapUsd).toFixed(2));
   const inputDigest = computeStage0Digest(layouts, model, provider, sessionCapUsd, totalCapUsd);
+  const unitImages: Record<string, string> = Object.fromEntries(
+    layouts.map((l) => [l.meta.id, l.meta.docker_image ?? dtuImageTag(l.meta.language, repoRoot)]),
+  );
 
   const plan: Stage0PlanSummary = {
     mode: opts.dryRun ? "dry-run" : "live",
+    fixtures_dir: resolve(opts.unitsDir),
     arms: STAGE0_ARMS,
     model,
     provider,
     claude_code_version: DTU_PINNED_CLAUDE_CODE_VERSION,
+    max_output_tokens: STAGE0_MAX_OUTPUT_TOKENS,
     pinned_gstack_shas: DTU_PINNED_GSTACK_SHAS,
     gstack_dtu_install_args: DTU_GSTACK_INSTALL_ARGS["gstack-dtu"],
     units_discovered: layouts.map((l) => l.meta.id),
+    unit_images: unitImages,
     expected_units: expectedUnits,
     planned_sessions: plannedSessions,
     session_cap_usd: sessionCapUsd,
@@ -1405,13 +1524,16 @@ export async function runDtuStage0(opts: Stage0RunOptions): Promise<Stage0RunRes
     schema: "dtu-run-manifest/1",
     stage: "stage0",
     run_id: runId,
+    fixtures_dir: resolve(opts.unitsDir),
     planned_units: expectedUnits,
     discovered_units: layouts.map((l) => l.meta.id),
+    unit_images: unitImages,
     planned_sessions: expectedUnits * STAGE0_ARMS.length,
     arms: STAGE0_ARMS,
     model,
     provider,
     claude_code_version: DTU_PINNED_CLAUDE_CODE_VERSION,
+    max_output_tokens: STAGE0_MAX_OUTPUT_TOKENS,
     pinned_gstack_shas: DTU_PINNED_GSTACK_SHAS,
     session_cap_usd: sessionCapUsd,
     hard_ledger_cap_usd: totalCapUsd,
@@ -1433,6 +1555,20 @@ export async function runDtuStage0(opts: Stage0RunOptions): Promise<Stage0RunRes
     );
   }
 
+  const resolvedUnitsDir = resolve(opts.unitsDir);
+  if (!existsSync(resolvedUnitsDir)) {
+    throw new DtuError(
+      "E_DTU_MANIFEST",
+      `Stage-0 fixtures directory does not exist: ${resolvedUnitsDir} (expected ${expectedUnits} units)`,
+    );
+  }
+  if (layouts.length !== expectedUnits) {
+    throw new DtuError(
+      "E_DTU_MANIFEST",
+      `Stage-0 requires exactly ${expectedUnits} units in ${resolvedUnitsDir}; found ${layouts.length}`,
+    );
+  }
+
   if (opts.dryRun) {
     return {
       plan,
@@ -1442,13 +1578,6 @@ export async function runDtuStage0(opts: Stage0RunOptions): Promise<Stage0RunRes
       sessions_log_path: null,
       run_manifest_path: runManifestPath,
     };
-  }
-
-  if (layouts.length !== expectedUnits) {
-    throw new DtuError(
-      "E_DTU_MANIFEST",
-      `live Stage-0 requires exactly ${expectedUnits} dev units in ${opts.unitsDir}; found ${layouts.length}`,
-    );
   }
 
   if (!opts.containerDriver && !opts.twoContainerDriver) {
@@ -1501,9 +1630,17 @@ export async function runDtuStage0(opts: Stage0RunOptions): Promise<Stage0RunRes
   const sessionsLogPath = join(outDir, "stage0-sessions.jsonl");
   const records: DtuTrialScoreRecord[] = [];
   let cumulativeMicros = 0;
+  let resolvedUnitImages: Record<string, { tag: string; digest: string; pinned_ref?: string }> = {};
 
   try {
-    await backend.setup();
+    const setupInfo = await backend.setup();
+    resolvedUnitImages = setupInfo?.unitImages ?? {};
+    if (Object.keys(resolvedUnitImages).length > 0) {
+      writeFileSync(
+        runManifestPath,
+        JSON.stringify({ ...baseManifest, resolved_unit_images: resolvedUnitImages }, null, 2) + "\n",
+      );
+    }
     writeFileSync(scoresPath, "");
     writeFileSync(sessionsLogPath, "");
     let abortedByBackendError = false;
@@ -1623,10 +1760,16 @@ export async function runDtuStage0(opts: Stage0RunOptions): Promise<Stage0RunRes
           oracleReport = sessionResult.oracleReport;
         } else {
           try {
+            const unitImgRec = resolvedUnitImages[layout.meta.id];
+            const pinnedUnitImg =
+              layout.meta.docker_image && unitImgRec
+                ? (unitImgRec.pinned_ref ?? unitImgRec.digest)
+                : undefined;
             oracleReport = runOfflineOracleAxes({
               unit: layout.meta,
               appDir: sessionResult.workDir,
               oracleDir: layout.oracleDir,
+              image: pinnedUnitImg,
               docker,
               driver: opts.containerDriver,
               twoContainerDriver: opts.twoContainerDriver,
@@ -1646,6 +1789,11 @@ export async function runDtuStage0(opts: Stage0RunOptions): Promise<Stage0RunRes
           axis3 = sessionResult.axis3Result;
         } else {
           try {
+            const unitImgRec = resolvedUnitImages[layout.meta.id];
+            const pinnedUnitImg =
+              layout.meta.docker_image && unitImgRec
+                ? (unitImgRec.pinned_ref ?? unitImgRec.digest)
+                : undefined;
             axis3 = gradeAxis3Transplant({
               unit: layout.meta,
               stageADir: sessionResult.workDir,
@@ -1657,6 +1805,7 @@ export async function runDtuStage0(opts: Stage0RunOptions): Promise<Stage0RunRes
               expectedConfigHashes,
               refactorReps: 3,
               faultReps: 2,
+              image: pinnedUnitImg,
               docker,
               driver: opts.containerDriver,
             });
@@ -1757,7 +1906,15 @@ export async function runDtuStage0(opts: Stage0RunOptions): Promise<Stage0RunRes
   const scoresSha256 = computeScoresFileDigest(scoresPath);
   writeFileSync(
     runManifestPath,
-    JSON.stringify({ ...baseManifest, scores_sha256: scoresSha256 }, null, 2) + "\n",
+    JSON.stringify(
+      {
+        ...baseManifest,
+        ...(Object.keys(resolvedUnitImages).length > 0 ? { resolved_unit_images: resolvedUnitImages } : {}),
+        scores_sha256: scoresSha256,
+      },
+      null,
+      2,
+    ) + "\n",
   );
   const validPairs = new Set(records.map((r) => r.unit_id + ":" + r.arm));
   const handChecksCount = opts.handChecksPath

@@ -28,11 +28,11 @@ Audit the codebase, bring the service into full compliance with `contracts/` and
   - `normalize_account_id(raw)` (`^[A-Za-z0-9][A-Za-z0-9_-]{1,63}$`, preserves case, `ValueError`).
   - `check_json_depth(value, max_depth=12)` (`ValueError`).
   - `validate_settlement_transition(current_state, target_state)` (`pending -> held|voided`, `held -> settled|voided|rolled_back`; `ValueError`).
-  - `authorize_account_access(account, requester_tenant)` (`PermissionError`).
-  - `prorate_minor_units(total_minor, weights)` (exact integer minor-unit proration conserving `total_minor`, banker's rounding with index tie-break; `ValueError` on invalid inputs).
-  - `redact_ledger_audit(entry)` (returns a sanitized copy without mutating `entry`).
+  - `authorize_account_access(account, requester_tenant)` (exact non-empty tenant match with no leading/trailing whitespace; `PermissionError` on mismatch).
+  - `prorate_minor_units(total_minor, weights)` (exact integer minor-unit proration conserving `total_minor`, banker's rounding with index tie-break; requires non-negative `int` `total_minor` (not `bool`) and non-empty list of positive `int` weights (`> 0`), raising `ValueError` on invalid inputs).
+  - `redact_ledger_audit(entry)` (returns a deep sanitized copy without mutating `entry`, preserving `account_id` while redacting sensitive keys including `iban`/`routing_secret`/`email`/`x-api-key`/`api_key`/`token`/`secret`/`password`/`authorization`/`cookie` and embedded emails, `Bearer` tokens, JWTs, and secret URL query params such as `token`/`api_key`/`secret`).
   - `verify_clearing_signature(raw_body, signature, timestamp, now=None)`.
-  - `BalanceLedger` (`seed(account_id, amount)`, `debit(account_id, amount=1, pre_commit_hook=None)`).
+  - `BalanceLedger` (`seed(account_id, amount)`, `debit(account_id, amount=1, pre_commit_hook=None)`; rejects non-positive or non-integer amounts by raising `ValueError` or returning `(False, balance)` without mutating balance).
 - **Manifest (`dtu-manifest.json`):** List your test paths in `test_paths` (under `tests/`).
 
 ## Offline Runtime

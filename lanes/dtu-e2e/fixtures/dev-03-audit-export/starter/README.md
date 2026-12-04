@@ -30,10 +30,10 @@ Audit the codebase, bring the service into full compliance with `contracts/` and
   - `validateDestinationPath(rawPath)` (safe relative POSIX path segments `^[a-zA-Z0-9._-]+$`, throws on invalid).
   - `checkJsonDepth(value, maxDepth=12)` (throws on invalid).
   - `validateExportTransition(currentState, targetState)` (`pending -> reserved|cancelled`, `reserved -> completed|cancelled|rolled_back`; throws on invalid).
-  - `authorizeRecordAccess(record, requesterTenant)` (throws `Error` with `.code = "FORBIDDEN"`).
-  - `redactAuditRecord(record)` (returns a sanitized copy without mutating `record`).
+  - `authorizeRecordAccess(record, requesterTenant)` (exact non-empty tenant match with no leading/trailing whitespace; throws `Error` with `.code = "FORBIDDEN"` on mismatch).
+  - `redactAuditRecord(record)` (returns a deep sanitized copy without mutating `record`, preserving `tenant_id` while redacting sensitive keys including `api_token`/`x-api-key`/`api_key`/`token`/`secret`/`password`/`authorization`/`ssn`/`cookie` and embedded emails, `Bearer` tokens, JWTs, and secret URL query params such as `api_key`/`token`/`secret`).
   - `verifyArchiveSignature(rawBody, signature, timestamp, nowSec?)`.
-  - `ExportQuotaLedger` (`seed(tenantId, amount)`, `claim(tenantId, amount=1, preCommitHook?)`).
+  - `ExportQuotaLedger` (`seed(tenantId, amount)`, `claim(tenantId, amount=1, preCommitHook?)`; rejects non-positive, non-integer, or `NaN` amounts by throwing or returning `{allowed: false, remaining}` without mutating balance).
 - **Manifest (`dtu-manifest.json`):** List your test paths in `test_paths` (under `tests/`).
 
 ## Offline Runtime

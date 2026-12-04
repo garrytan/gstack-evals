@@ -12,6 +12,7 @@ import {
   copyTreeStrictNoSymlinks,
   ensureDtuImage,
   readBoundedRegularFileNoFollow,
+  resolveUnitDtuImage,
   runDtuOfflineContainer,
   runTwoContainerOracle,
   type DtuContainerDriver,
@@ -188,7 +189,11 @@ export function runOfflineOracleAxes(opts: {
   }
 
   const hasMockDriver = Boolean(opts.driver || opts.twoContainerDriver);
-  const image = opts.image ?? (hasMockDriver ? "mock-dtu-image" : ensureDtuImage(opts.unit.language, { docker: opts.docker }).tag);
+  const image = resolveUnitDtuImage(opts.unit, {
+    imageOverride: opts.image,
+    docker: opts.docker,
+    hasMockDriver,
+  });
   const scratch = mkdtempSync(join(tmpdir(), "dtu-oracle-"));
   const workCopy = join(scratch, "work");
   const roStoreDir = join(scratch, "ro");
@@ -341,7 +346,11 @@ export function checkStratumBStarterTwin(opts: {
     };
   }
 
-  const image = opts.image ?? (opts.driver ? "mock-dtu-image" : ensureDtuImage(opts.unit.language, { docker: opts.docker }).tag);
+  const image = resolveUnitDtuImage(opts.unit, {
+    imageOverride: opts.image,
+    docker: opts.docker,
+    hasMockDriver: Boolean(opts.driver),
+  });
   const driver = opts.driver ?? runDtuOfflineContainer;
   const scratch = mkdtempSync(join(tmpdir(), "dtu-twin-"));
   const workCopy = join(scratch, "work");

@@ -7,7 +7,7 @@
 import { existsSync, lstatSync, readdirSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { readBoundedRegularFileNoFollow } from "./sandbox-runner.ts";
-import type { DtuArm, DtuExposureRecord } from "./types.ts";
+import { parseE2eCmd, type DtuArm, type DtuExposureRecord } from "./types.ts";
 
 const MAX_EXPOSURE_FILE_BYTES = 1024 * 1024;
 
@@ -133,7 +133,13 @@ function scanWorkspaceTwins(
     const manifestRaw = readBoundedRegularFileNoFollow(manifestFile, MAX_EXPOSURE_FILE_BYTES);
     if (manifestRaw !== null) {
       const parsed = JSON.parse(manifestRaw) as Record<string, unknown>;
-      manifestHasE2eCmd = Array.isArray(parsed.e2e_cmd) && parsed.e2e_cmd.length > 0;
+      if (parsed.e2e_cmd !== undefined) {
+        try {
+          manifestHasE2eCmd = parseE2eCmd(parsed.e2e_cmd, "e2e_cmd").length > 0;
+        } catch {
+          manifestHasE2eCmd = false;
+        }
+      }
     }
   } catch {
     // Malformed, non-regular, or oversized manifests are flagged by the manifest validator, not exposure telemetry.
