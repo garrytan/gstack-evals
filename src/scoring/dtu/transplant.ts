@@ -1247,6 +1247,7 @@ export interface TransplantGradeOptions {
     goldDir: string;
     goldRefactoredDir: string;
     faultDirs: Readonly<Record<string, string>>;
+    altImplDir?: string | null;
   };
   /** Starter-only fault kill count on gold_fault_1..K (verified 0/8 in admission). Defaults to 0. */
   starterFaultKills?: number;
@@ -1529,6 +1530,7 @@ export function gradeAxis3Transplant(opts: TransplantGradeOptions): Axis3Result 
   const resolvedGold = resolve(opts.variants.goldDir);
   const isStageADependentOverlay =
     resolvedStageA === resolve(opts.variants.goldRefactoredDir) ||
+    Boolean(opts.variants.altImplDir && resolvedStageA === resolve(opts.variants.altImplDir)) ||
     Object.values(opts.variants.faultDirs).some((d) => resolvedStageA === resolve(d));
   const isStageAOverlay =
     opts.stageAIsOverlay ??

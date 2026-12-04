@@ -1805,6 +1805,7 @@ export async function runDtuStage0(opts: Stage0RunOptions): Promise<Stage0RunRes
                 goldDir: layout.goldDir,
                 goldRefactoredDir: layout.goldRefactoredDir,
                 faultDirs: layout.faultDirs,
+                altImplDir: layout.controls.altImplDir,
               },
               expectedConfigHashes,
               refactorReps: 3,

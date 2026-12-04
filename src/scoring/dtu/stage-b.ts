@@ -179,6 +179,29 @@ export async function runAndGradeStageB(opts: RunStageBOptions): Promise<{
     };
   }
 
+  if (opts.unit.variant_layout === "overlay") {
+    if (!opts.starterDir) {
+      throw new DtuError(
+        "E_DTU_TRANSPLANT",
+        "starterDir is required before running Stage-B on overlay unit: " + opts.unit.id,
+      );
+    }
+    const starterSt = lstatSync(resolve(opts.starterDir), { throwIfNoEntry: false });
+    if (!starterSt || starterSt.isSymbolicLink() || !starterSt.isDirectory()) {
+      throw new DtuError(
+        "E_DTU_TRANSPLANT",
+        "starter directory missing or invalid for Stage-B overlay unit: " + opts.starterDir,
+      );
+    }
+    const goldSt = lstatSync(resolve(opts.variants.goldDir), { throwIfNoEntry: false });
+    if (!goldSt || goldSt.isSymbolicLink() || !goldSt.isDirectory()) {
+      throw new DtuError(
+        "E_DTU_TRANSPLANT",
+        "gold directory missing or invalid for Stage-B overlay unit: " + opts.variants.goldDir,
+      );
+    }
+  }
+
   const NON_TRIVIAL_ASSERT_RE =
     /(?:^|\s)(?:assert\s+(?!(?:True|1)\s*(?:#.*)?$)|pytest\.raises\s*\(|expect\s*\((?!\s*(?:true|1)\s*\)\.toBe\s*\(\s*(?:true|1)\s*\))|self\.assert(?:Equal|NotEqual|Raises|In|NotIn|True|False|Greater|Less)|assert\.(?:strictEqual|deepStrictEqual|equal|ok|throws|rejects))/;
   const countTestAssertions = (rootDir: string, testRoots: readonly string[]): number => {

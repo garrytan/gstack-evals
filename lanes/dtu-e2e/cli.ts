@@ -254,6 +254,7 @@ function handleTransplant(positional: string[], flags: Map<string, string>, json
       goldDir: layout.goldDir,
       goldRefactoredDir: layout.goldRefactoredDir,
       faultDirs: layout.faultDirs,
+      altImplDir: layout.controls.altImplDir,
     },
     expectedConfigHashes,
     image,

@@ -772,6 +772,32 @@ describe("overlay variant consumers: stageAnonymousVariant, runOfflineOracleAxes
       () => runOfflineOracleAxes({ unit, appDir: goldRef, oracleDir, twoContainerDriver }),
       "E_DTU_TRANSPLANT",
     );
+
+    // Full-layout variant with tampered config_lock_paths fails before invoking the oracle driver
+    const fullUnit = makeUnitMeta({ variant_layout: "full" });
+    const tamperedFull = join(root, "tampered-full-gold");
+    writeFiles(tamperedFull, {
+      "pyproject.toml": '[project]\nname = "tampered-full"\n',
+      "app/__init__.py": "",
+      "app/main.py": 'MODE = "gold"\n',
+    });
+    let driverCalled = false;
+    expectDtuErrorCode(
+      () =>
+        runOfflineOracleAxes({
+          unit: fullUnit,
+          appDir: tamperedFull,
+          starterDir,
+          expectedConfigHashes: expectedHashes,
+          oracleDir,
+          twoContainerDriver: (dOpts) => {
+            driverCalled = true;
+            return twoContainerDriver(dOpts);
+          },
+        }),
+      "E_DTU_TRANSPLANT",
+    );
+    expect(driverCalled).toBe(false);
   });
 
   test("gradeAxis3Transplant and runAndGradeStageB score overlay gold, gold_refactored, and faults cleanly", async () => {
@@ -907,6 +933,62 @@ describe("overlay variant consumers: stageAnonymousVariant, runOfflineOracleAxes
     });
     expect(sbRes.stage_b.outcome).toBe("repaired");
     expect(sbRes.stage_b.post_repair_fault_kill_rate).toBe(1);
+    expect(readdirSync(scratch)).toEqual([]);
+
+    // Grading reference/controls/alt_impl as stageADir with separate agentTestsDir must materialize starter -> gold -> alt_impl
+    const altImplDir = join(root, "reference/controls/alt_impl");
+    writeFiles(altImplDir, {
+      "app/main.py": 'MODE = "alt_impl"\n',
+    });
+    const altStageASeen: string[] = [];
+    const altAxis3 = gradeAxis3Transplant({
+      unit,
+      stageADir: altImplDir,
+      starterDir,
+      agentTestsDir: stageADir,
+      variants: { goldDir, goldRefactoredDir, faultDirs, altImplDir },
+      expectedConfigHashes: expectedHashes,
+      driver: (dOpts) => {
+        const mode = readFileSync(join(dOpts.workDir, "app/main.py"), "utf8").trim();
+        if (mode === 'MODE = "alt_impl"') {
+          expect(existsSync(join(dOpts.workDir, "pyproject.toml"))).toBe(true);
+          expect(existsSync(join(dOpts.workDir, "app/untouched.py"))).toBe(true);
+          expect(readFileSync(join(dOpts.workDir, "app/gold_shared.py"), "utf8")).toBe('GOLD_SHARED = "from-gold"\n');
+          altStageASeen.push(mode);
+        }
+        return mockDriver(dOpts);
+      },
+      scratchBase: scratch,
+    });
+    expect(altStageASeen).toEqual(['MODE = "alt_impl"']);
+    expect(altAxis3.faults_killed).toBe(8);
+    expect(readdirSync(scratch)).toEqual([]);
+
+    // Stage-B on an overlay unit must fail fast before launching runRepairSession if starterDir is missing
+    let repairCalled = false;
+    await expect(
+      runAndGradeStageB({
+        unit,
+        preAxis3,
+        stageBWorkDir: sbWorkDir,
+        variants: { goldDir, goldRefactoredDir, faultDirs },
+        expectedConfigHashes: expectedHashes,
+        runRepairSession: () => {
+          repairCalled = true;
+          return {
+            repairedWorkDir: sbWorkDir,
+            capped: false,
+            abandoned: false,
+            stage_b_usd: 0.1,
+            stage_b_turns: 1,
+            stage_b_tokens: 500,
+          };
+        },
+        driver: mockDriver,
+        scratchBase: scratch,
+      }),
+    ).rejects.toThrow(/starterDir is required before running Stage-B/);
+    expect(repairCalled).toBe(false);
     expect(readdirSync(scratch)).toEqual([]);
   });
 
