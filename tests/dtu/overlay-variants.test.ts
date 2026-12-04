@@ -964,6 +964,40 @@ describe("overlay variant consumers: stageAnonymousVariant, runOfflineOracleAxes
     expect(altAxis3.faults_killed).toBe(8);
     expect(readdirSync(scratch)).toEqual([]);
 
+    // Physical altImplDir paired with variant paths reached through a symlinked parent must still detect the overlay
+    const linkParent = join(mkTmp("dtu-parent-link-"), "linked-root");
+    symlinkSync(root, linkParent);
+    const linkedFaultDirs: Record<string, string> = {};
+    for (const f of unit.faults) {
+      linkedFaultDirs[f.id] = join(linkParent, "reference/faults", f.id);
+    }
+    const linkedAltSeen: string[] = [];
+    const linkedAltAxis3 = gradeAxis3Transplant({
+      unit,
+      stageADir: altImplDir,
+      starterDir: join(linkParent, "starter"),
+      agentTestsDir: stageADir,
+      variants: {
+        goldDir: join(linkParent, "reference/gold"),
+        goldRefactoredDir: join(linkParent, "reference/gold_refactored"),
+        faultDirs: linkedFaultDirs,
+        altImplDir: join(linkParent, "reference/controls/alt_impl"),
+      },
+      expectedConfigHashes: expectedHashes,
+      driver: (dOpts) => {
+        const mode = readFileSync(join(dOpts.workDir, "app/main.py"), "utf8").trim();
+        if (mode === 'MODE = "alt_impl"') {
+          expect(readFileSync(join(dOpts.workDir, "app/gold_shared.py"), "utf8")).toBe('GOLD_SHARED = "from-gold"\n');
+          linkedAltSeen.push(mode);
+        }
+        return mockDriver(dOpts);
+      },
+      scratchBase: scratch,
+    });
+    expect(linkedAltSeen).toEqual(['MODE = "alt_impl"']);
+    expect(linkedAltAxis3.faults_killed).toBe(8);
+    expect(readdirSync(scratch)).toEqual([]);
+
     // Stage-B on an overlay unit must fail fast before launching runRepairSession if starterDir is missing
     let repairCalled = false;
     await expect(

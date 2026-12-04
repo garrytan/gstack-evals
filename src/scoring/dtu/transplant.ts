@@ -240,6 +240,26 @@ function verifyExpectedConfigHashes(dir: string, expectedConfigHashes: Record<st
   }
 }
 
+/**
+ * Returns true when two paths refer to the same regular (non-symlink) directory, resolving
+ * symlinked ancestor directories while never dereferencing a symlink at the leaf path itself.
+ */
+export function sameRegularDir(a: string, b: string): boolean {
+  const ra = resolve(a);
+  const rb = resolve(b);
+  if (ra === rb) return true;
+  const sta = lstatSync(ra, { throwIfNoEntry: false });
+  const stb = lstatSync(rb, { throwIfNoEntry: false });
+  if (!sta || !stb || sta.isSymbolicLink() || stb.isSymbolicLink() || !sta.isDirectory() || !stb.isDirectory()) {
+    return false;
+  }
+  try {
+    return realpathSync(ra) === realpathSync(rb);
+  } catch {
+    return false;
+  }
+}
+
 function parseStrictOverlayDeletePath(raw: unknown, idx: number): string {
   if (typeof raw !== "string" || raw.length === 0 || raw.trim() !== raw) {
     throw new DtuError(
@@ -591,7 +611,7 @@ export function stageAnonymousVariant(opts: {
   const useOverlay =
     unit.variant_layout === "overlay" &&
     !opts.isFullWorkspace &&
-    !(opts.starterDir && resolve(variantDir) === resolve(opts.starterDir));
+    !(opts.starterDir && sameRegularDir(variantDir, opts.starterDir));
 
   const materialized = useOverlay
     ? materializeVariantTree({
@@ -1526,15 +1546,14 @@ export function gradeAxis3Transplant(opts: TransplantGradeOptions): Axis3Result 
   const refactorReps = opts.refactorReps ?? 3;
   const faultReps = opts.faultReps ?? 2;
 
-  const resolvedStageA = resolve(opts.stageADir);
-  const resolvedGold = resolve(opts.variants.goldDir);
+  const isStageAGoldOverlay = sameRegularDir(opts.stageADir, opts.variants.goldDir);
   const isStageADependentOverlay =
-    resolvedStageA === resolve(opts.variants.goldRefactoredDir) ||
-    Boolean(opts.variants.altImplDir && resolvedStageA === resolve(opts.variants.altImplDir)) ||
-    Object.values(opts.variants.faultDirs).some((d) => resolvedStageA === resolve(d));
+    sameRegularDir(opts.stageADir, opts.variants.goldRefactoredDir) ||
+    Boolean(opts.variants.altImplDir && sameRegularDir(opts.stageADir, opts.variants.altImplDir)) ||
+    Object.values(opts.variants.faultDirs).some((d) => sameRegularDir(opts.stageADir, d));
   const isStageAOverlay =
     opts.stageAIsOverlay ??
-    (opts.unit.variant_layout === "overlay" && (resolvedStageA === resolvedGold || isStageADependentOverlay));
+    (opts.unit.variant_layout === "overlay" && (isStageAGoldOverlay || isStageADependentOverlay));
   const goldBaseLayers = opts.unit.variant_layout === "overlay" ? [opts.variants.goldDir] : undefined;
   const stageABaseLayers = isStageAOverlay && isStageADependentOverlay ? goldBaseLayers : undefined;
 

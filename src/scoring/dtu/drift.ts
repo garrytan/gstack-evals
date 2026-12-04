@@ -18,7 +18,7 @@ import {
   type DtuContainerDriver,
   type DtuTwoContainerOracleDriver,
 } from "./sandbox-runner.ts";
-import { materializeVariantTree, normalizeE2eCommand } from "./transplant.ts";
+import { materializeVariantTree, normalizeE2eCommand, sameRegularDir } from "./transplant.ts";
 import {
   computeDefectBreakdown,
   DtuError,
@@ -215,7 +215,7 @@ export function runOfflineOracleAxes(opts: {
   const useOverlay =
     opts.unit.variant_layout === "overlay" &&
     !opts.isFullWorkspace &&
-    !(opts.starterDir && resolve(opts.appDir) === resolve(opts.starterDir));
+    !(opts.starterDir && sameRegularDir(opts.appDir, opts.starterDir));
 
   let materialized: ReturnType<typeof materializeVariantTree> | null = null;
   try {
