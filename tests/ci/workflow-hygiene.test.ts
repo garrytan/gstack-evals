@@ -230,15 +230,24 @@ describe("workflow hygiene", () => {
     }
   });
 
-  test("cancels superseded pull-request runs in every workflow without cancelling pushes, schedules or dispatches", () => {
+  test("cancels superseded pull-request runs in every workflow while keeping cancel-in-progress off for non-PR events", () => {
     for (const f of files) {
       const stem = f.replace(/\.ya?ml$/, "");
-      const prEvent = f === "sealed.yml" ? "pull_request_target" : "pull_request";
+      if (f === "sealed.yml") {
+        expect([f, workflows[f]!.concurrency]).toEqual([
+          f,
+          {
+            group: "sealed-${{ github.event_name }}-${{ github.event.pull_request.base.sha || github.event.before }}-${{ github.event.pull_request.head.sha || github.sha }}",
+            "cancel-in-progress": "${{ github.event_name == 'pull_request_target' }}",
+          },
+        ]);
+        continue;
+      }
       expect([f, workflows[f]!.concurrency]).toEqual([
         f,
         {
           group: stem + "-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}",
-          "cancel-in-progress": "${{ github.event_name == '" + prEvent + "' }}",
+          "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
         },
       ]);
     }

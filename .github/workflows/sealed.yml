@@ -33,8 +33,10 @@ on:
 permissions:
   contents: read
 
+# Group by the scanned base..head range (not PR number) so duplicate metadata or reopen runs on the same
+# range cancel each other while a force-push or rebase cannot cancel the leak scan of a published commit.
 concurrency:
-  group: sealed-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}
+  group: sealed-${{ github.event_name }}-${{ github.event.pull_request.base.sha || github.event.before }}-${{ github.event.pull_request.head.sha || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request_target' }}
 
 jobs:
