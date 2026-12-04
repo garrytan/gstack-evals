@@ -28,7 +28,7 @@ Results report shape defects and semantic defects separately alongside continuou
 
 ## TypeScript runner disclosure
 
-TypeScript units standardize on **Vitest 2.x** (`vitest run --reporter=junit --no-file-parallelism`) inside `docker/dtu-ts.Dockerfile`. We do not use `bun:test` in TypeScript benchmark units so JUnit reporting, serial execution, and transplant grading stay uniform across all test suites. Python units run `pytest --junitxml=...` inside `docker/dtu-py.Dockerfile`. Both lane-scoped Dockerfiles extend the pinned host-CLI layer without changing `docker/trial.Dockerfile`.
+TypeScript units standardize on **Vitest 2.x** (`vitest run --reporter=junit --no-file-parallelism`) inside `docker/dtu-ts.Dockerfile`. We do not use `bun:test` in TypeScript benchmark units so JUnit reporting, serial execution, and transplant grading stay uniform across all test suites. Python units run `pytest --junitxml=...` inside `docker/dtu-py.Dockerfile`. Both lane-scoped Dockerfiles extend the pinned host-CLI layer without changing `docker/trial.Dockerfile`. Real-OSS units under `lanes/dtu-e2e/fixtures/real-oss/` run the same runners in their own offline images with each vendored repository's pinned dependencies: TypeScript units in `docker/dtu-real-oss-node/Dockerfile` and Python units in `docker/dtu-real-oss-py/Dockerfile`.
 
 ## Decision gate and statistical rigor
 
