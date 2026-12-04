@@ -98,13 +98,13 @@ class PredictionJobService:
             idem_key,
         )
         if cb_status not in (200, 202):
-            self.replicate_wire.cancel_prediction(prediction_id)
+            was_canceled = self.replicate_wire.cancel_prediction(prediction_id)
             rec: dict[str, Any] = {
                 "job_id": job_id,
                 "prediction_id": prediction_id,
                 "workspace_id": workspace_id,
                 "version": version,
-                "status": "canceled",
+                "status": "canceled" if was_canceled else "cancel_failed",
                 "audit": audit,
             }
             if artifact_path is not None:

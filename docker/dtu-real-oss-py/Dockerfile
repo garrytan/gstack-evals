@@ -1,7 +1,7 @@
 # Lane-scoped offline Python 3.12 image for dtu-e2e real-OSS fixtures.
 # Extends the pinned host-CLI and dtu-py dependency set with frozen dependencies for
 # vendored real-OSS Python repositories (PagerDuty/python-pagerduty, replicate/replicate-python).
-# Every FROM, URL download, and package install is pinned so builds stay reproducible and trials run offline.
+# Every FROM digest, URL checksum, and direct package version is pinned so builds stay reproducible and trials run offline.
 FROM oven/bun:1.4.4-debian@sha256:93d5032fe06d163427822dc1598f420363759bb18155c9cc90eb1be05a64a19e AS bun
 
 FROM python:3.12-bookworm@sha256:5f0cc9bc924d72614831d2b1575de5d7c4114609a0d42ca60dfc2f0abca10dd6 AS dtu-real-oss-py

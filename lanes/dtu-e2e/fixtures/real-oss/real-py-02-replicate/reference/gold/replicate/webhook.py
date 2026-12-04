@@ -1,3 +1,5 @@
+# Copyright (c) Replicate, Inc. (Apache-2.0)
+# Modified from replicate/replicate-python@d2956ff9c3e26ef434bc839cc5c87a50c49dfe20: added validate_webhook alias and strict replay/signature checks.
 import base64
 import binascii
 import hmac

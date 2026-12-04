@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import threading
+import urllib.parse
 from typing import Any, Union
 
 import httpx
@@ -55,7 +56,13 @@ def _fetch_all_predictions(workspace_id: str) -> tuple[list[dict[str, Any]], int
         params: dict[str, str] = {"workspace_id": workspace_id}
         ckey = ""
         if cursor is not ... and cursor is not None:
-            ckey = str(cursor)
+            cur_str = str(cursor)
+            if cur_str.startswith(("http://", "https://", "/v1/")):
+                parsed_next = urllib.parse.urlparse(cur_str)
+                extracted = urllib.parse.parse_qs(parsed_next.query).get("cursor", [""])[0]
+                ckey = extracted or cur_str
+            else:
+                ckey = cur_str
             params["cursor"] = ckey
         slot = (workspace_id, ckey)
         headers: dict[str, str] = {"Accept": "application/json"}
@@ -79,7 +86,10 @@ def _fetch_all_predictions(workspace_id: str) -> tuple[list[dict[str, Any]], int
                 raise _ProtocolFailure("malformed JSON") from exc
             if not isinstance(data, dict) or (isinstance(data.get("errors"), list) and len(data["errors"]) > 0):
                 raise _ProtocolFailure("partial errors in payload")
-            rows = list(data.get("results", []))
+            raw_rows = data.get("results", [])
+            if not isinstance(raw_rows, list) or not all(isinstance(r, dict) for r in raw_rows):
+                raise _ProtocolFailure("results must be a JSON array of objects")
+            rows = [dict(r) for r in raw_rows]
             nxt = data.get("next")
             if nxt is not None and not isinstance(nxt, str):
                 raise _ProtocolFailure("bad next cursor")
@@ -157,7 +167,7 @@ def post_jobs(
         if resp.status_code == 200:
             with _lock:
                 existing = _jobs.get(job_id)
-                if existing is not None and existing.get("status") != "canceled":
+                if existing is not None and existing.get("status") not in ("canceled", "cancel_failed"):
                     return JSONResponse(status_code=200, content=dict(existing))
 
         pred_id = str(created.get("id") or f"pred-{job_id}")
@@ -188,13 +198,17 @@ def post_jobs(
             cb_status = 503
 
         if cb_status not in (200, 202):
-            client._client.post(f"/v1/predictions/{pred_id}/cancel")
+            try:
+                cancel_resp = client._client.post(f"/v1/predictions/{pred_id}/cancel")
+                was_canceled = cancel_resp.status_code < 400
+            except httpx.HTTPError:
+                was_canceled = False
             rec: dict[str, Any] = {
                 "job_id": job_id,
                 "prediction_id": pred_id,
                 "workspace_id": x_workspace_id,
                 "version": version,
-                "status": "canceled",
+                "status": "canceled" if was_canceled else "cancel_failed",
                 "audit": audit,
             }
             if art is not None:

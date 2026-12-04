@@ -94,8 +94,8 @@ class PagerDutyWireTransport:
                     if isinstance(data.get("errors"), list) and len(data["errors"]) > 0:
                         raise UpstreamProtocolError("pagerduty REST returned partial errors envelope")
                     raw_incidents = data.get("incidents", [])
-                    if not isinstance(raw_incidents, list):
-                        raise UpstreamProtocolError("pagerduty REST incidents field must be a list")
+                    if not isinstance(raw_incidents, list) or not all(isinstance(row, dict) for row in raw_incidents):
+                        raise UpstreamProtocolError("pagerduty REST incidents field must be a list of objects")
                     page_items = [dict(row) for row in raw_incidents]
                     next_cursor = data.get("next_cursor")
                     etag = resp.headers.get("ETag")

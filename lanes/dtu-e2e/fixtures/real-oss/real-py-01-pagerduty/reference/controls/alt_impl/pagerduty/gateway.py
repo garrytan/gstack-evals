@@ -91,7 +91,10 @@ def _fetch_all_incidents(service_id: str) -> tuple[list[dict[str, Any]], int]:
                 raise _UpstreamErr("bad json") from exc
             if not isinstance(doc, dict) or (isinstance(doc.get("errors"), list) and len(doc["errors"]) > 0):
                 raise _UpstreamErr("partial error envelope")
-            rows = [dict(r) for r in doc.get("incidents", [])]
+            raw_rows = doc.get("incidents", [])
+            if not isinstance(raw_rows, list) or not all(isinstance(r, dict) for r in raw_rows):
+                raise _UpstreamErr("incidents must be a list of objects")
+            rows = [dict(r) for r in raw_rows]
             nxt = doc.get("next_cursor")
             etag = resp.headers.get("ETag")
             if etag:
@@ -165,7 +168,7 @@ def post_incident_dispatch(
     if resp.status_code == 200:
         with _mu:
             existing = _dispatches.get(did)
-            if existing is not None and existing.get("status") != "rolled_back":
+            if existing is not None and existing.get("status") not in ("rolled_back", "rollback_failed"):
                 return JSONResponse(status_code=200, content=dict(existing))
     try:
         ev = httpx.post(
@@ -178,12 +181,26 @@ def post_incident_dispatch(
     except httpx.HTTPError:
         ev_status = 503
     if ev_status not in (200, 202):
+        rolled_back = False
         for _ in range(6):
-            rb = httpx.post(f"{_rest_base()}/incidents/{did}/rollback", timeout=5.0)
+            try:
+                rb = httpx.post(f"{_rest_base()}/incidents/{did}/rollback", timeout=5.0)
+            except httpx.HTTPError:
+                rolled_back = False
+                break
             if rb.status_code != 429:
+                rolled_back = rb.status_code < 400
                 break
             _wait_retry_after(rb)
-        rec = {"dispatch_id": did, "team_id": x_team_id, "service_id": sid, "title": title, "urgency": urgency, "target_status": tgt_st, "status": "rolled_back"}
+        rec = {
+            "dispatch_id": did,
+            "team_id": x_team_id,
+            "service_id": sid,
+            "title": title,
+            "urgency": urgency,
+            "target_status": tgt_st,
+            "status": "rolled_back" if rolled_back else "rollback_failed",
+        }
         with _mu:
             _dispatches[did] = rec
         return JSONResponse(status_code=502, content=rec)

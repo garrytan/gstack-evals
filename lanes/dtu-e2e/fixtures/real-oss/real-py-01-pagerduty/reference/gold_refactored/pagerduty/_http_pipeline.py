@@ -102,8 +102,8 @@ class IncidentHttpPipeline:
                     if isinstance(body.get("errors"), list) and body["errors"]:
                         raise RemoteApiError("upstream partial error envelope")
                     raw_rows = body.get("incidents", [])
-                    if not isinstance(raw_rows, list):
-                        raise RemoteApiError("incidents must be a list")
+                    if not isinstance(raw_rows, list) or not all(isinstance(r, dict) for r in raw_rows):
+                        raise RemoteApiError("incidents must be a list of objects")
                     rows = [dict(r) for r in raw_rows]
                     nxt = body.get("next_cursor")
                     etag = resp.headers.get("ETag")

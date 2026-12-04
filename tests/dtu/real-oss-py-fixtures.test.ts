@@ -108,6 +108,17 @@ describe("dtu-e2e real-OSS Python fixtures: schema, overlay layout, provenance, 
     expect(body).toContain("pydantic==");
     expect(body).toContain("packaging==");
     expect(body).toContain("pytest-asyncio==");
+    const hostCli = JSON.parse(readFileSync(join(REPO_ROOT, "docker/host-cli.json"), "utf8")) as {
+      claude: string;
+      codex: string;
+    };
+    expect(body).toContain("claude-code-linux-x64-" + hostCli.claude + ".tgz");
+    expect(body).toContain("codex-" + hostCli.codex + "-linux-x64.tgz");
+    const repWh = readFileSync(
+      join(REAL_OSS_ROOT, "real-py-02-replicate/starter/replicate/webhook.py"),
+      "utf8",
+    );
+    expect(repWh).toContain("Modified from replicate/replicate-python@d2956ff9c3e26ef434bc839cc5c87a50c49dfe20");
   });
 
   test("NOTICE.md records both vendored real-OSS Python repo URLs, licenses, and exact commit SHAs", () => {
@@ -167,6 +178,12 @@ describe("dtu-e2e real-OSS Python fixtures: schema, overlay layout, provenance, 
         const doc = JSON.parse(readFileSync(contractPath, "utf8")) as Record<string, unknown>;
         expect(String(doc.openapi)).toMatch(/^3\.[01]\.\d+$/);
         expect(doc["x-provenance"]).toBe(svc.provenance);
+        if (svc.name === "pagerduty_rest" || svc.name === "replicate_api") {
+          const info = doc.info as Record<string, unknown>;
+          expect(typeof info.description).toBe("string");
+          expect(String(info.description)).toContain("x-dtu-extension");
+          expect(JSON.stringify(doc)).toContain('"x-dtu-extension":true');
+        }
       }
 
       // Existing mocked starter test suite & controls have valid manifests

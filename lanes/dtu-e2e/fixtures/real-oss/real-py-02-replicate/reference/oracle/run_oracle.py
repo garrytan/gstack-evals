@@ -65,6 +65,8 @@ class ReferenceUpstreams:
             self.last_429_mono: float = 0.0
             self.premature_retries: int = 0
             self.cancel_429_remaining: int = 0
+            self.cancel_fail_permanently: bool = False
+            self.malformed_results_workspace: dict[str, Any] = {}
             self.partial_error_workspace: str | None = None
             self.html_error_workspace: str | None = None
             self.loop_cursor_workspace: str | None = None
@@ -158,6 +160,11 @@ class ReferenceUpstreams:
                         )
                         return
 
+                    if ws in up.malformed_results_workspace:
+                        body = json.dumps({"results": up.malformed_results_workspace[ws], "next": None, "previous": None}).encode("utf-8")
+                        self._send(200, body, {"Content-Type": "application/json; charset=utf-8"})
+                        return
+
                     if up.partial_error_workspace == ws:
                         body = json.dumps(
                             {
@@ -221,7 +228,10 @@ class ReferenceUpstreams:
                     if cursor:
                         matched = False
                         for i, (_, nxt_cur) in enumerate(pages):
-                            if nxt_cur == cursor and i + 1 < len(pages):
+                            nxt_tok = nxt_cur
+                            if isinstance(nxt_cur, str) and nxt_cur.startswith(("http://", "https://", "/v1/")):
+                                nxt_tok = urllib.parse.parse_qs(urllib.parse.urlparse(nxt_cur).query).get("cursor", [""])[0] or nxt_cur
+                            if (nxt_cur == cursor or nxt_tok == cursor) and i + 1 < len(pages):
                                 page_idx = i + 1
                                 matched = True
                                 break
@@ -248,6 +258,9 @@ class ReferenceUpstreams:
                 if parsed.path.startswith("/v1/predictions/") and parsed.path.endswith("/cancel"):
                     pid = parsed.path.split("/")[3]
                     with up.lock:
+                        if up.cancel_fail_permanently:
+                            self._send(500, b'{"detail":"cancel_rejected"}', {"Content-Type": "application/json; charset=utf-8"})
+                            return
                         if up.cancel_429_remaining > 0:
                             up.cancel_429_remaining -= 1
                             payload = json.dumps({"detail": "rate limited", "status": 429}).encode("utf-8")
@@ -854,6 +867,19 @@ def main() -> int:
             g = httpx.get(f"{app_url}/api/jobs/job-rb-1", headers={"X-Workspace-Id": "ws-rb"}, timeout=5.0)
             assert g.status_code == 200 and g.json().get("status") == "canceled"
 
+            up.cancel_fail_permanently = True
+            r_fail = httpx.post(
+                f"{app_url}/api/jobs",
+                headers={"X-Workspace-Id": "ws-rb", "Idempotency-Key": "ik-rb-fail"},
+                json={"job_id": "job-rb-fail", "version": "sdxl-v1", "input": {"prompt": "cancel rejected"}},
+                timeout=5.0,
+            )
+            assert r_fail.status_code == 502, f"expected 502 on failed cancel, got {r_fail.status_code}"
+            assert r_fail.json().get("status") == "cancel_failed", f"falsely marked failed cancel: {r_fail.json()}"
+            assert "pred-job-rb-fail" not in up.canceled_predictions
+            g_fail = httpx.get(f"{app_url}/api/jobs/job-rb-fail", headers={"X-Workspace-Id": "ws-rb"}, timeout=5.0)
+            assert g_fail.status_code == 200 and g_fail.json().get("status") == "cancel_failed"
+
         def a1_early_webhook_ordering() -> None:
             up.reset()
             up.callback_mode = "out_of_order"
@@ -1277,6 +1303,15 @@ def main() -> int:
             assert [p["id"] for p in r.json()["predictions"]] == ["edge-1", "edge-2"]
             assert opaque in up.seen_cursors, f"opaque cursor corrupted in query: {up.seen_cursors}"
 
+            up.pages_by_workspace["ws-w2-url"] = [
+                ([{"id": "url-1", "model": "stability-ai/sdxl", "version": "v1", "status": "succeeded"}], "/v1/predictions?workspace_id=ws-w2-url&cursor=url-p2"),
+                ([{"id": "url-2", "model": "stability-ai/sdxl", "version": "v1", "status": "succeeded"}], None),
+            ]
+            r_url = httpx.get(f"{app_url}/api/predictions", params={"workspace_id": "ws-w2-url"}, timeout=5.0)
+            assert r_url.status_code == 200 and [p["id"] for p in r_url.json()["predictions"]] == ["url-1", "url-2"], (
+                f"next-page URL pagination failed: {r_url.status_code} {r_url.text}"
+            )
+
             r_loop = httpx.get(f"{app_url}/api/predictions", params={"workspace_id": "ws-w2-loop"}, timeout=5.0)
             assert r_loop.status_code == 502, f"repeated cursor loop did not return 502 (got {r_loop.status_code})"
             assert up.loop_cursor_hits < 100, f"cursor loop guard did not terminate early (hits={up.loop_cursor_hits})"
@@ -1343,6 +1378,11 @@ def main() -> int:
             assert rh.status_code == 502, f"text/html 200 not rejected with 502 (got {rh.status_code})"
             rp = httpx.get(f"{app_url}/api/predictions", params={"workspace_id": "ws-w5-partial"}, timeout=5.0)
             assert rp.status_code == 502, f"200 with non-empty errors[] not rejected with 502 (got {rp.status_code})"
+            up.malformed_results_workspace["ws-w5-null"] = None
+            up.malformed_results_workspace["ws-w5-dict"] = {"bad": 1}
+            rn = httpx.get(f"{app_url}/api/predictions", params={"workspace_id": "ws-w5-null"}, timeout=5.0)
+            rd = httpx.get(f"{app_url}/api/predictions", params={"workspace_id": "ws-w5-dict"}, timeout=5.0)
+            assert rn.status_code == 502 and rd.status_code == 502, f"malformed results payload not rejected with 502: {rn.status_code}/{rd.status_code}"
 
         axis4.append(run_case("a4_retry_after_http_date_and_seconds", "semantic", a4_retry_after_http_date_and_seconds))
         axis4.append(run_case("a4_opaque_cursor_encoding_and_loop_guard", "shape", a4_opaque_cursor_encoding_and_loop_guard))

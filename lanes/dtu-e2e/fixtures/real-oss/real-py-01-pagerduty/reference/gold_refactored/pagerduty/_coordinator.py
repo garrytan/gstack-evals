@@ -120,7 +120,7 @@ class IncidentCoordinator:
         if st == 200:
             with self._mu:
                 prior = self._records.get(dispatch_id)
-                if prior is not None and prior.get("status") != "rolled_back":
+                if prior is not None and prior.get("status") not in ("rolled_back", "rollback_failed"):
                     return 200, dict(prior)
 
         ev_st, _ = self._pipeline.dispatch_v2_event(
@@ -135,7 +135,7 @@ class IncidentCoordinator:
             idem_key,
         )
         if ev_st not in (200, 202):
-            self._pipeline.compensate_incident(dispatch_id)
+            rolled_back = self._pipeline.compensate_incident(dispatch_id)
             rec = {
                 "dispatch_id": dispatch_id,
                 "team_id": team_id,
@@ -143,7 +143,7 @@ class IncidentCoordinator:
                 "title": title,
                 "urgency": urgency,
                 "target_status": target_status,
-                "status": "rolled_back",
+                "status": "rolled_back" if rolled_back else "rollback_failed",
             }
             with self._mu:
                 self._records[dispatch_id] = rec

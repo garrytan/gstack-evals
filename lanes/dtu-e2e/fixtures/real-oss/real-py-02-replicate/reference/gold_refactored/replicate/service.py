@@ -71,7 +71,7 @@ class _JobOrchestrator:
         if code == 200:
             with self._mu:
                 prior = self._records.get(job_id)
-                if prior is not None and prior.get("status") != "canceled":
+                if prior is not None and prior.get("status") not in ("canceled", "cancel_failed"):
                     return 200, dict(prior)
 
         pred_id = str(body.get("id") or f"pred-{job_id}")
@@ -96,13 +96,13 @@ class _JobOrchestrator:
             idempotency_key,
         )
         if cb_code not in (200, 202):
-            self._adapter.abort_prediction(pred_id)
+            aborted = self._adapter.abort_prediction(pred_id)
             canceled: dict[str, Any] = {
                 "job_id": job_id,
                 "prediction_id": pred_id,
                 "workspace_id": workspace_id,
                 "version": version,
-                "status": "canceled",
+                "status": "canceled" if aborted else "cancel_failed",
                 "audit": sanitized_audit,
             }
             if clean_artifact is not None:

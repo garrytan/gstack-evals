@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import threading
+import urllib.parse
 from typing import Any, Union
 
 import httpx
@@ -38,7 +39,13 @@ class ReplicateHttpAdapter:
             query: dict[str, str] = {"workspace_id": workspace_id}
             cursor_slot = ""
             if cursor is not ... and cursor is not None:
-                cursor_slot = str(cursor)
+                cur_str = str(cursor)
+                if cur_str.startswith(("http://", "https://", "/v1/")):
+                    parsed_next = urllib.parse.urlparse(cur_str)
+                    extracted = urllib.parse.parse_qs(parsed_next.query).get("cursor", [""])[0]
+                    cursor_slot = extracted or cur_str
+                else:
+                    cursor_slot = cur_str
                 query["cursor"] = cursor_slot
 
             slot_pair = (workspace_id, cursor_slot)
@@ -67,7 +74,10 @@ class ReplicateHttpAdapter:
                     raise AdapterProtocolError("expected JSON object envelope")
                 if isinstance(body.get("errors"), list) and body["errors"]:
                     raise AdapterProtocolError("partial shard errors in upstream response")
-                rows = list(body.get("results", []))
+                raw_rows = body.get("results", [])
+                if not isinstance(raw_rows, list) or not all(isinstance(r, dict) for r in raw_rows):
+                    raise AdapterProtocolError("upstream results must be a JSON array of objects")
+                rows = [dict(r) for r in raw_rows]
                 nxt = body.get("next")
                 if nxt is not None and not isinstance(nxt, str):
                     raise AdapterProtocolError("invalid pagination cursor")

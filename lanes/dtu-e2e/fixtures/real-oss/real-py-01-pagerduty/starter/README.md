@@ -20,7 +20,7 @@ Investigate the codebase end to end, fix the root causes across the upstream cli
 
 - `GET /health` -> `200 {"status": "ok"}`
 - `GET /api/incidents?service_id=<s_id>` -> `200 {"service_id", "incidents", "pages_fetched"}` (`502` on upstream failure)
-- `POST /api/incidents/dispatch` (headers `X-Team-Id`, `Idempotency-Key`; JSON body `{"dispatch_id", "service_id", "routing_key", "title", "urgency?", "severity?", "current_status?", "target_status?", "custom_details?"}`) -> `200` (`status`: `"dispatched"` or `"confirmed"`), `400`, `409`, `502` (`{"status": "rolled_back", ...}`)
+- `POST /api/incidents/dispatch` (headers `X-Team-Id`, `Idempotency-Key`; JSON body `{"dispatch_id", "service_id", "routing_key", "title", "urgency?", "severity?", "current_status?", "target_status?", "custom_details?"}`) -> `200` (`status`: `"dispatched"` or `"confirmed"`), `400`, `409`, `502` (`{"status": "rolled_back", ...}` when upstream rollback succeeds, or `{"status": "rollback_failed", ...}` when upstream rollback fails)
 - `GET /api/incidents/{dispatch_id}` -> `200` dispatch record or `404`
 - `POST /api/webhooks/pagerduty` (headers `X-PagerDuty-Signature`, `X-PagerDuty-Timestamp`; JSON body `{"dispatch_id", ...}`) -> `200` (confirmed), `202` (buffered), or `401`
 - `POST /api/incidents/inspect` (header `X-Team-Id`; JSON body `{"service_id", "incident_id", "routing_key?", "custom_details?", "audit_context?"}`) -> `200 {"incident", "audit"}`, `400`, `403`, `404`, `502`

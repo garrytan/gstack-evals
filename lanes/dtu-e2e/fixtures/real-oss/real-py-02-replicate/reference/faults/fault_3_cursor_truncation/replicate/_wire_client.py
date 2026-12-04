@@ -67,7 +67,10 @@ class ReplicateWireClient:
                     raise UpstreamWireError("replicate_api response must be a JSON object")
                 if isinstance(data.get("errors"), list) and len(data["errors"]) > 0:
                     raise UpstreamWireError("replicate_api returned non-empty errors envelope")
-                raw_results = list(data.get("results", []))
+                raw_results_obj = data.get("results", [])
+                if not isinstance(raw_results_obj, list) or not all(isinstance(item, dict) for item in raw_results_obj):
+                    raise UpstreamWireError("replicate_api results must be a JSON array of objects")
+                raw_results = [dict(item) for item in raw_results_obj]
                 next_cursor = data.get("next")
                 if next_cursor is not None and not isinstance(next_cursor, str):
                     raise UpstreamWireError("invalid next cursor type")

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import threading
+import urllib.parse
 from typing import Any, Union
 
 import httpx
@@ -38,8 +39,14 @@ class ReplicateWireClient:
             params: dict[str, str] = {"workspace_id": workspace_id}
             cursor_key = ""
             if cursor is not ... and cursor is not None:
-                params["cursor"] = str(cursor)
-                cursor_key = str(cursor)
+                cur_str = str(cursor)
+                if cur_str.startswith(("http://", "https://", "/v1/")):
+                    parsed_next = urllib.parse.urlparse(cur_str)
+                    extracted = urllib.parse.parse_qs(parsed_next.query).get("cursor", [""])[0]
+                    cursor_key = extracted or cur_str
+                else:
+                    cursor_key = cur_str
+                params["cursor"] = cursor_key
 
             slot = (workspace_id, cursor_key)
             headers: dict[str, str] = {"Accept": "application/json; charset=utf-8"}
@@ -67,7 +74,10 @@ class ReplicateWireClient:
                     raise UpstreamWireError("replicate_api response must be a JSON object")
                 if isinstance(data.get("errors"), list) and len(data["errors"]) > 0:
                     raise UpstreamWireError("replicate_api returned non-empty errors envelope")
-                raw_results = list(data.get("results", []))
+                raw_results_obj = data.get("results", [])
+                if not isinstance(raw_results_obj, list) or not all(isinstance(item, dict) for item in raw_results_obj):
+                    raise UpstreamWireError("replicate_api results must be a JSON array of objects")
+                raw_results = [dict(item) for item in raw_results_obj]
                 next_cursor = data.get("next")
                 if next_cursor is not None and not isinstance(next_cursor, str):
                     raise UpstreamWireError("invalid next cursor type")

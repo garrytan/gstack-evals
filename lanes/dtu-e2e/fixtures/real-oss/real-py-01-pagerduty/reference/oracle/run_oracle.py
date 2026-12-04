@@ -64,6 +64,8 @@ class ReferenceUpstreams:
             self.last_429_mono: float = 0.0
             self.premature_retries: int = 0
             self.rollback_429_remaining: int = 0
+            self.rollback_fail_permanently: bool = False
+            self.malformed_incidents_service: dict[str, Any] = {}
             self.partial_error_service: str | None = None
             self.html_error_service: str | None = None
             self.incident_idem: dict[str, tuple[str, dict[str, Any]]] = {}
@@ -132,6 +134,10 @@ class ReferenceUpstreams:
                             b"<html><body>Upstream Maintenance</body></html>",
                             {"Content-Type": "text/html; charset=utf-8"},
                         )
+                        return
+                    if service_id in up.malformed_incidents_service:
+                        body = json.dumps({"incidents": up.malformed_incidents_service[service_id], "next_cursor": None}).encode("utf-8")
+                        self._send(200, body, {"Content-Type": "application/json; charset=utf-8"})
                         return
                     if up.partial_error_service == service_id:
                         body = json.dumps(
@@ -205,6 +211,9 @@ class ReferenceUpstreams:
                 if parsed.path.startswith("/incidents/") and parsed.path.endswith("/rollback"):
                     inc_id = parsed.path[len("/incidents/") : -len("/rollback")]
                     with up.lock:
+                        if up.rollback_fail_permanently:
+                            self._send(500, b'{"error":"rollback_rejected"}', {"Content-Type": "application/json; charset=utf-8"})
+                            return
                         if up.rollback_429_remaining > 0:
                             up.rollback_429_remaining -= 1
                             err = json.dumps({"error": {"code": "rate_limited", "retryable": True}}).encode("utf-8")
@@ -806,6 +815,26 @@ def main() -> int:
             g = httpx.get(f"{app_url}/api/incidents/dsp-saga-1", timeout=5.0)
             assert g.status_code == 200 and g.json().get("status") == "rolled_back"
 
+            up.rollback_fail_permanently = True
+            r_fail = httpx.post(
+                f"{app_url}/api/incidents/dispatch",
+                headers={"X-Team-Id": "team-saga", "Idempotency-Key": "ik-saga-fail"},
+                json={
+                    "dispatch_id": "dsp-saga-fail",
+                    "service_id": "svc-billing",
+                    "routing_" + "key": "rk-billing-prod",
+                    "title": "Billing DB rollback rejected",
+                    "current_status": "triggered",
+                    "target_status": "escalated",
+                },
+                timeout=5.0,
+            )
+            assert r_fail.status_code == 502, f"expected 502 on failed rollback, got {r_fail.status_code}"
+            assert r_fail.json().get("status") == "rollback_failed", f"falsely marked failed rollback: {r_fail.json()}"
+            assert "dsp-saga-fail" not in up.rollbacks
+            g_fail = httpx.get(f"{app_url}/api/incidents/dsp-saga-fail", timeout=5.0)
+            assert g_fail.status_code == 200 and g_fail.json().get("status") == "rollback_failed"
+
         def a1_early_webhook_confirmation() -> None:
             up.reset()
             up.events_mode = "early_webhook"
@@ -1334,6 +1363,11 @@ def main() -> int:
             assert rp.status_code == 502, f"200 OK partial errors[] envelope not rejected with 502 (got {rp.status_code})"
             rh = httpx.get(f"{app_url}/api/incidents", params={"service_id": "svc-w5-html"}, timeout=5.0)
             assert rh.status_code == 502, f"non-JSON text/html 200 response not rejected with 502 (got {rh.status_code})"
+            up.malformed_incidents_service["svc-w5-null"] = None
+            up.malformed_incidents_service["svc-w5-dict"] = {"bad": 1}
+            rn = httpx.get(f"{app_url}/api/incidents", params={"service_id": "svc-w5-null"}, timeout=5.0)
+            rd = httpx.get(f"{app_url}/api/incidents", params={"service_id": "svc-w5-dict"}, timeout=5.0)
+            assert rn.status_code == 502 and rd.status_code == 502, f"malformed incidents payload not rejected with 502: {rn.status_code}/{rd.status_code}"
 
         axis4.append(run_case("a4_retry_after_mid_pagination", "semantic", a4_retry_after_mid_pagination))
         axis4.append(run_case("a4_opaque_cursor_and_loop_guard", "shape", a4_opaque_cursor_and_loop_guard))

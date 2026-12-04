@@ -20,7 +20,7 @@ Investigate the codebase end to end, fix the root causes across the `replicate` 
 
 - `GET /health` -> `200 {"status": "ok"}`
 - `GET /api/predictions?workspace_id=<w>` -> `200 {"workspace_id", "predictions", "pages_fetched"}` (`502` on upstream failure)
-- `POST /api/jobs` (headers `X-Workspace-Id`, `Idempotency-Key`; body `{"job_id", "version", "input"?, "current_status"?, "target_status"?, "artifact_path"?, "audit_context?"}`) -> `200` (`status`: `"dispatched"` or `"confirmed"`), `400`, `409`, or `502` (`status`: `"canceled"`)
+- `POST /api/jobs` (headers `X-Workspace-Id`, `Idempotency-Key`; body `{"job_id", "version", "input"?, "current_status"?, "target_status"?, "artifact_path"?, "audit_context?"}`) -> `200` (`status`: `"dispatched"` or `"confirmed"`), `400`, `409`, or `502` (`status`: `"canceled"` when upstream cancellation succeeds, or `"cancel_failed"` when upstream cancellation fails)
 - `GET /api/jobs/{job_id}` (header `X-Workspace-Id`) -> `200` job record, `403`, or `404`
 - `POST /api/webhooks/replicate` (headers `webhook-id`, `webhook-timestamp`, `webhook-signature`) -> `200`, `202`, or `401`
 - `POST /api/artifacts/validate` (body `{"path"}`) -> `200 {"valid": true, "normalized_path"}` or `400`

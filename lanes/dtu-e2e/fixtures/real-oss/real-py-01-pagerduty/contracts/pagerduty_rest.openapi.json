@@ -3,7 +3,8 @@
   "x-provenance": "official-openapi-v3",
   "info": {
     "title": "PagerDuty REST API v2",
-    "version": "2.0.0"
+    "version": "2.0.0",
+    "description": "Pinned PagerDuty REST API v2 incident endpoints (GET /incidents, POST /incidents) paired with explicitly marked x-dtu-extension fixture contract controls (cursor/next_cursor pagination on GET /incidents, Idempotency-Key replay on POST /incidents, and POST /incidents/{incident_id}/rollback)."
   },
   "paths": {
     "/incidents": {
@@ -22,6 +23,7 @@
             "name": "cursor",
             "in": "query",
             "required": false,
+            "x-dtu-extension": true,
             "schema": {
               "type": "string"
             }
@@ -118,8 +120,10 @@
       }
     },
     "/incidents/{incident_id}/rollback": {
+      "x-dtu-extension": true,
       "post": {
-        "summary": "Roll back a created incident",
+        "summary": "Roll back a created incident (fixture compensation extension)",
+        "x-dtu-extension": true,
         "parameters": [
           {
             "name": "incident_id",

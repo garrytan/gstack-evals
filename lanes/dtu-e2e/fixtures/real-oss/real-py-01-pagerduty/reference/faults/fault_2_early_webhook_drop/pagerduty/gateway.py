@@ -115,7 +115,7 @@ class IncidentGatewayService:
         if status == 200:
             with self._state_lock:
                 existing = self.dispatches.get(dispatch_id)
-                if existing is not None and existing.get("status") != "rolled_back":
+                if existing is not None and existing.get("status") not in ("rolled_back", "rollback_failed"):
                     return 200, dict(existing)
 
         ev_status, _ = self.transport.enqueue_event(
@@ -130,7 +130,7 @@ class IncidentGatewayService:
             idem_key,
         )
         if ev_status not in (200, 202):
-            self.transport.rollback_incident(dispatch_id)
+            rolled_back = self.transport.rollback_incident(dispatch_id)
             rec = {
                 "dispatch_id": dispatch_id,
                 "team_id": team_id,
@@ -138,7 +138,7 @@ class IncidentGatewayService:
                 "title": title,
                 "urgency": urgency,
                 "target_status": target_status,
-                "status": "rolled_back",
+                "status": "rolled_back" if rolled_back else "rollback_failed",
             }
             with self._state_lock:
                 self.dispatches[dispatch_id] = rec
