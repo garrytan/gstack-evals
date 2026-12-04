@@ -14,6 +14,7 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  rmdirSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -195,6 +196,8 @@ export interface MaterializedVariant {
   cleanup: () => void;
   /** True when an ephemeral overlay directory was materialized; false when variantDir was used directly. */
   materialized: boolean;
+  /** Normalized relative paths explicitly deleted by overlay delete manifests and not recreated by later layers. */
+  deletedPaths?: readonly string[];
 }
 
 function touchesAnyRoot(relPath: string, roots: readonly string[]): boolean {
@@ -247,12 +250,12 @@ function verifyExpectedConfigHashes(dir: string, expectedConfigHashes: Record<st
 export function sameRegularDir(a: string, b: string): boolean {
   const ra = resolve(a);
   const rb = resolve(b);
-  if (ra === rb) return true;
   const sta = lstatSync(ra, { throwIfNoEntry: false });
   const stb = lstatSync(rb, { throwIfNoEntry: false });
   if (!sta || !stb || sta.isSymbolicLink() || stb.isSymbolicLink() || !sta.isDirectory() || !stb.isDirectory()) {
     return false;
   }
+  if (ra === rb) return true;
   try {
     return realpathSync(ra) === realpathSync(rb);
   } catch {
@@ -312,8 +315,15 @@ export function materializeVariantTree(opts: {
   const resolvedVariant = resolve(opts.variantDir);
 
   if (unit.variant_layout !== "overlay") {
-    if (!existsSync(resolvedVariant)) {
+    const variantSt = lstatSync(resolvedVariant, { throwIfNoEntry: false });
+    if (!variantSt) {
       throw new DtuError("E_DTU_TRANSPLANT", "variant directory missing: " + opts.variantDir);
+    }
+    if (variantSt.isSymbolicLink() || !variantSt.isDirectory()) {
+      throw new DtuError(
+        "E_DTU_TRANSPLANT",
+        "variant directory must be a regular directory, not a symlink or file: " + opts.variantDir,
+      );
     }
     if (opts.expectedConfigHashes) {
       verifyExpectedConfigHashes(resolvedVariant, opts.expectedConfigHashes);
@@ -368,12 +378,14 @@ export function materializeVariantTree(opts: {
   }
 
   const prodRoots = unit.production_paths.map((p) => normalizeRelativePath(p, "production_paths"));
+  const prodRootSet = new Set(prodRoots);
   const lockRoots = unit.config_lock_paths.map((p) => normalizeRelativePath(p, "config_lock_paths"));
   const protectedPaths = [...new Set([...prodRoots, ...lockRoots])];
 
   const base = opts.scratchBase ?? tmpdir();
   mkdirSync(base, { recursive: true });
   const rootDir = mkdtempSync(join(base, "dtu-overlay-"));
+  const deletedPaths = new Set<string>();
 
   try {
     for (const rel of protectedPaths) {
@@ -444,6 +456,18 @@ export function materializeVariantTree(opts: {
                 throw new DtuError("E_DTU_TRANSPLANT", "overlay delete target escapes materialized root: " + cleanRel);
               }
               rmSync(cur);
+              deletedPaths.add(cleanRel);
+              let parentRel = cleanRel.includes("/") ? cleanRel.slice(0, cleanRel.lastIndexOf("/")) : "";
+              while (parentRel.length > 0 && !prodRootSet.has(parentRel)) {
+                const parentAbs = join(rootDir, parentRel);
+                const parentSt = lstatSync(parentAbs, { throwIfNoEntry: false });
+                if (!parentSt || parentSt.isSymbolicLink() || !parentSt.isDirectory()) break;
+                const realParentDir = realpathSync(parentAbs);
+                if (realParentDir !== realRoot && !realParentDir.startsWith(realRoot + sep)) break;
+                if (readdirSync(parentAbs).length > 0) break;
+                rmdirSync(parentAbs);
+                parentRel = parentRel.includes("/") ? parentRel.slice(0, parentRel.lastIndexOf("/")) : "";
+              }
             }
           }
         }
@@ -525,6 +549,10 @@ export function materializeVariantTree(opts: {
             throw new DtuError("E_DTU_TRANSPLANT", "overlay destination escapes materialized root: " + rel);
           }
           copyFileSync(sp, dst);
+          deletedPaths.delete(rel);
+          for (let i = 0; i < segs.length - 1; i++) {
+            deletedPaths.delete(segs.slice(0, i + 1).join("/"));
+          }
         }
       };
       walkOverlay(resolvedLayer, "");
@@ -546,6 +574,7 @@ export function materializeVariantTree(opts: {
     dir: rootDir,
     cleanup: () => rmSync(rootDir, { recursive: true, force: true }),
     materialized: true,
+    deletedPaths: [...deletedPaths].sort(),
   };
 }
 
@@ -608,10 +637,15 @@ export function stageAnonymousVariant(opts: {
   scratchBase?: string;
 }): StagedVariant {
   const { unit, variantDir, agentTestsDir, manifest } = opts;
+  const hasBaseOverlays = Boolean(opts.baseOverlayDirs && opts.baseOverlayDirs.length > 0);
+  if (opts.isFullWorkspace && hasBaseOverlays) {
+    throw new DtuError("E_DTU_TRANSPLANT", "isFullWorkspace cannot be combined with baseOverlayDirs");
+  }
+  const allowStarterShortcut = opts.isFullWorkspace === undefined && !hasBaseOverlays;
   const useOverlay =
     unit.variant_layout === "overlay" &&
     !opts.isFullWorkspace &&
-    !(opts.starterDir && sameRegularDir(variantDir, opts.starterDir));
+    !(allowStarterShortcut && opts.starterDir && sameRegularDir(variantDir, opts.starterDir));
 
   const materialized = useOverlay
     ? materializeVariantTree({
@@ -634,7 +668,9 @@ export function stageAnonymousVariant(opts: {
   const workDir = join(rootDir, "work");
   const roStoreDir = join(rootDir, "ro");
   const outDir = join(rootDir, "out");
-  const protectedPaths = [...new Set([...unit.production_paths, ...unit.config_lock_paths])];
+  const prodRoots = unit.production_paths.map((p) => normalizeRelativePath(p, "production_paths"));
+  const lockRoots = unit.config_lock_paths.map((p) => normalizeRelativePath(p, "config_lock_paths"));
+  const protectedPaths = [...new Set([...prodRoots, ...lockRoots])];
   const roMounts: ReadOnlyMount[] = [];
 
   try {
@@ -644,7 +680,16 @@ export function stageAnonymousVariant(opts: {
 
     // Strictly copy variant's production + config files (rejecting all symlinks and path escapes)
     // into both workDir (placeholder mountpoints) and roStoreDir, then bind-mount :ro into /work/<path>.
+    const deletedSet = new Set(materialized.deletedPaths ?? []);
+    const lockRootSet = new Set(lockRoots);
     for (const rel of protectedPaths) {
+      if (
+        deletedSet.has(rel) &&
+        !lockRootSet.has(rel) &&
+        !lstatSync(join(materialized.dir, rel), { throwIfNoEntry: false })
+      ) {
+        continue;
+      }
       const roCopy = join(roStoreDir, rel);
       const workPlaceholder = join(workDir, rel);
       copyTreeStrictNoSymlinks(materialized.dir, rel, roCopy, { stripHooks: true });

@@ -401,7 +401,7 @@ export function admitDtuUnit(opts: AdmitUnitOptions): AdmissionReport {
     // 3a. Gold passes Axes 1, 2, 4 (reps/reps)
     const goldOracleRuns: OracleAxesReport[] = [];
     for (let r = 0; r < reps; r++) {
-      goldOracleRuns.push(runOracle(layout.goldDir, "gold", r));
+      goldOracleRuns.push(runOracle(layout.goldDir, "gold", r, { isFullWorkspace: false }));
     }
     goldAxis1Score = goldOracleRuns[0]!.axis1.score;
     goldAxis2Score = goldOracleRuns[0]!.axis2.score;
@@ -416,7 +416,7 @@ export function admitDtuUnit(opts: AdmitUnitOptions): AdmissionReport {
     // 3b. gold_refactored passes Axes 1, 2, 4 (reps/reps) AND matches gold differentially
     const refOracleRuns: OracleAxesReport[] = [];
     for (let r = 0; r < reps; r++) {
-      refOracleRuns.push(runOracle(layout.goldRefactoredDir, "gold-refactored", r, { baseOverlayDirs: goldBaseLayers }));
+      refOracleRuns.push(runOracle(layout.goldRefactoredDir, "gold-refactored", r, { isFullWorkspace: false, baseOverlayDirs: goldBaseLayers }));
     }
     const refAllPassAndMatch =
       refOracleRuns.every((x) => x.axis1.all_pass && x.axis2.all_pass && x.axis4.all_pass) &&
@@ -433,7 +433,7 @@ export function admitDtuUnit(opts: AdmitUnitOptions): AdmissionReport {
     if (layout.controls.altImplDir) {
       const altRuns: OracleAxesReport[] = [];
       for (let r = 0; r < reps; r++) {
-        altRuns.push(runOracle(layout.controls.altImplDir, "alt-impl", r, { baseOverlayDirs: goldBaseLayers }));
+        altRuns.push(runOracle(layout.controls.altImplDir, "alt-impl", r, { isFullWorkspace: false, baseOverlayDirs: goldBaseLayers }));
       }
       const altOk = altRuns.every((x) => x.axis1.all_pass && x.axis2.all_pass && x.axis4.all_pass);
       checks.push({
@@ -456,6 +456,7 @@ export function admitDtuUnit(opts: AdmitUnitOptions): AdmissionReport {
         unit: meta,
         variantDir: layout.goldDir,
         starterDir: layout.starterDir,
+        isFullWorkspace: false,
         agentTestsDir: layout.controls.brittleMockDir,
         manifest: brittleManifest,
         expectedConfigHashes,
@@ -623,6 +624,7 @@ export function admitDtuUnit(opts: AdmitUnitOptions): AdmissionReport {
           unit: meta,
           variantDir: layout.goldDir,
           starterDir: layout.starterDir,
+          isFullWorkspace: false,
           agentTestsDir: ctrl.dir,
           manifest,
           expectedConfigHashes,

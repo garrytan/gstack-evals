@@ -20,8 +20,10 @@ import {
   hashLockedConfigs,
   materializeVariantTree,
   parseDtuUnitMeta,
+  computeAxis3FromRuns,
   runAndGradeStageB,
   runOfflineOracleAxes,
+  sameRegularDir,
   stageAnonymousVariant,
   type DtuContainerDriver,
   type DtuTwoContainerOracleDriver,
@@ -82,12 +84,15 @@ function makeUnitMeta(overrides: Partial<DtuUnitMeta> = {}): DtuUnitMeta {
   };
 }
 
-function expectDtuErrorCode(fn: () => unknown, expectedCode: ReasonCode): DtuError {
+function expectDtuErrorCode(fn: () => unknown, expectedCode: ReasonCode, messagePattern?: RegExp): DtuError {
   try {
     fn();
   } catch (err) {
     expect(err).toBeInstanceOf(DtuError);
     expect((err as DtuError).code).toBe(expectedCode);
+    if (messagePattern) {
+      expect((err as DtuError).message).toMatch(messagePattern);
+    }
     return err as DtuError;
   }
   throw new Error("Expected DtuError(" + expectedCode + ") to be thrown, but call succeeded");
@@ -1185,3 +1190,597 @@ describe("overlay variant consumers: stageAnonymousVariant, runOfflineOracleAxes
     expect(readdirSync(scratch)).toEqual([]);
   });
 });
+
+describe("overlay edge-case regression guards (bidirectional)", () => {
+  test("sameRegularDir and full-workspace staging reject symlinked root directories while accepting regular dirs", () => {
+    const root = mkTmp();
+    const scratch = join(root, "scratch");
+    mkdirSync(scratch, { recursive: true });
+    const unit = makeUnitMeta();
+    const { starterDir } = buildMinimalStarter(root);
+    const starterLink = join(root, "starter_symlink");
+    symlinkSync(starterDir, starterLink);
+
+    const parentReal = join(root, "parent_real");
+    const nestedDir = join(parentReal, "starter_copy");
+    writeFiles(nestedDir, {
+      "app/main.py": 'MODE = "starter"\n',
+      "pyproject.toml": readFileSync(join(starterDir, "pyproject.toml"), "utf8"),
+    });
+    const parentLink = join(root, "parent_link");
+    symlinkSync(parentReal, parentLink);
+
+    // Positive: regular dir matches itself and matches through a symlinked parent
+    expect(sameRegularDir(starterDir, starterDir)).toBe(true);
+    expect(sameRegularDir(nestedDir, join(parentLink, "starter_copy"))).toBe(true);
+    // Negative: identical symlink leaf path MUST return false (never short-circuit before lstat)
+    expect(sameRegularDir(starterLink, starterLink)).toBe(false);
+    expect(sameRegularDir(starterLink, starterDir)).toBe(false);
+
+    const agentDir = join(root, "agent");
+    writeFiles(agentDir, {
+      "tests/test_ok.py": "def test_ok():\n    assert 1 == 1\n",
+      "dtu-manifest.json": JSON.stringify({ schema_version: 1, test_paths: ["tests/test_ok.py"] }) + "\n",
+    });
+    const manifest = { schema_version: 1 as const, test_paths: ["tests/test_ok.py"] };
+    const oracleDir = join(root, "oracle");
+    writeFiles(oracleDir, { "run_oracle.py": "# --isolated-control\n" });
+    const noopOracle: DtuTwoContainerOracleDriver = (opts) => {
+      const payload = JSON.stringify({
+        axis1: [{ id: "f1", passed: true, defect_kind: "semantic" }],
+        axis2: [{ id: "i1", passed: true, defect_kind: "semantic" }],
+        axis4: [{ id: "t1", passed: true, defect_kind: "semantic" }],
+      });
+      const mac = createHmac("sha256", opts.nonce).update(payload, "utf8").digest("hex");
+      writeFileSync(join(opts.outDir, "oracle.json"), JSON.stringify({ payload, mac }));
+      return { exitCode: 0, timedOut: false, stdout: "", stderr: "", durationMs: 2 };
+    };
+
+    // Negative: staging or oracle-running a symlinked starter against itself or as isFullWorkspace fails closed
+    expectDtuErrorCode(
+      () =>
+        stageAnonymousVariant({
+          unit,
+          variantDir: starterLink,
+          starterDir: starterLink,
+          agentTestsDir: agentDir,
+          manifest,
+          scratchBase: scratch,
+        }),
+      "E_DTU_TRANSPLANT",
+      /symlink/i,
+    );
+    expectDtuErrorCode(
+      () =>
+        stageAnonymousVariant({
+          unit: { ...unit, variant_layout: "full" },
+          variantDir: starterLink,
+          isFullWorkspace: true,
+          agentTestsDir: agentDir,
+          manifest,
+          scratchBase: scratch,
+        }),
+      "E_DTU_TRANSPLANT",
+      /symlink/i,
+    );
+    expectDtuErrorCode(
+      () =>
+        runOfflineOracleAxes({
+          unit,
+          appDir: starterLink,
+          starterDir: starterLink,
+          oracleDir,
+          twoContainerDriver: noopOracle,
+        }),
+      "E_DTU_TRANSPLANT",
+      /symlink/i,
+    );
+    expectDtuErrorCode(
+      () =>
+        runOfflineOracleAxes({
+          unit,
+          appDir: starterLink,
+          isFullWorkspace: true,
+          oracleDir,
+          twoContainerDriver: noopOracle,
+        }),
+      "E_DTU_TRANSPLANT",
+      /symlink/i,
+    );
+
+    // Positive: regular starterDir still stages and runs oracle cleanly
+    const okStaged = stageAnonymousVariant({
+      unit,
+      variantDir: starterDir,
+      starterDir,
+      agentTestsDir: agentDir,
+      manifest,
+      scratchBase: scratch,
+    });
+    okStaged.cleanup();
+    const okOracle = runOfflineOracleAxes({
+      unit,
+      appDir: starterDir,
+      starterDir,
+      oracleDir,
+      twoContainerDriver: noopOracle,
+    });
+    expect(okOracle.axis1.all_pass).toBe(true);
+    expect(readdirSync(scratch)).toEqual([]);
+  });
+
+  test("starter-alias shortcut never bypasses baseOverlayDirs or explicit reference overlays", () => {
+    const root = mkTmp();
+    const scratch = join(root, "scratch");
+    mkdirSync(scratch, { recursive: true });
+    const unit = makeUnitMeta();
+    const { starterDir, expectedHashes } = buildMinimalStarter(root);
+    const goldDir = join(root, "gold");
+    writeFiles(goldDir, { "app/main.py": 'MODE = "gold"\n' });
+    const refDir = join(root, "gold_refactored");
+    writeFiles(refDir, { "app/main.py": 'MODE = "ref"\n' });
+    const agentDir = join(root, "agent");
+    writeFiles(agentDir, {
+      "app/main.py": 'MODE = "agent"\n',
+      "app/untouched.py": 'KEEP = "a"\n',
+      "pyproject.toml": readFileSync(join(starterDir, "pyproject.toml"), "utf8"),
+      "tests/test_ok.py": "def test_ok():\n    assert 1 == 1\n",
+      "dtu-manifest.json": JSON.stringify({ schema_version: 1, test_paths: ["tests/test_ok.py"] }) + "\n",
+    });
+    const manifest = { schema_version: 1 as const, test_paths: ["tests/test_ok.py"] };
+    const oracleDir = join(root, "oracle");
+    writeFiles(oracleDir, { "run_oracle.py": "# --isolated-control\n" });
+    const noopOracle: DtuTwoContainerOracleDriver = (opts) => {
+      const payload = JSON.stringify({
+        axis1: [{ id: "f1", passed: true, defect_kind: "semantic" }],
+        axis2: [{ id: "i1", passed: true, defect_kind: "semantic" }],
+        axis4: [{ id: "t1", passed: true, defect_kind: "semantic" }],
+      });
+      const mac = createHmac("sha256", opts.nonce).update(payload, "utf8").digest("hex");
+      writeFileSync(join(opts.outDir, "oracle.json"), JSON.stringify({ payload, mac }));
+      return { exitCode: 0, timedOut: false, stdout: "", stderr: "", durationMs: 2 };
+    };
+
+    // Negative: fault mapped to starterDir with baseOverlayDirs=[goldDir] fails closed (never silently runs starter)
+    expectDtuErrorCode(
+      () =>
+        stageAnonymousVariant({
+          unit,
+          variantDir: starterDir,
+          starterDir,
+          baseOverlayDirs: [goldDir],
+          agentTestsDir: agentDir,
+          manifest,
+          scratchBase: scratch,
+        }),
+      "E_DTU_TRANSPLANT",
+      /starterDir/,
+    );
+    expectDtuErrorCode(
+      () =>
+        runOfflineOracleAxes({
+          unit,
+          appDir: starterDir,
+          starterDir,
+          baseOverlayDirs: [goldDir],
+          oracleDir,
+          twoContainerDriver: noopOracle,
+        }),
+      "E_DTU_TRANSPLANT",
+      /starterDir/,
+    );
+    // Negative: explicit reference variant (isFullWorkspace: false) mapped to starterDir fails closed
+    expectDtuErrorCode(
+      () =>
+        stageAnonymousVariant({
+          unit,
+          variantDir: starterDir,
+          starterDir,
+          isFullWorkspace: false,
+          agentTestsDir: agentDir,
+          manifest,
+          scratchBase: scratch,
+        }),
+      "E_DTU_TRANSPLANT",
+      /starterDir/,
+    );
+    // Negative: isFullWorkspace: true combined with baseOverlayDirs fails closed
+    expectDtuErrorCode(
+      () =>
+        stageAnonymousVariant({
+          unit,
+          variantDir: agentDir,
+          starterDir,
+          baseOverlayDirs: [goldDir],
+          isFullWorkspace: true,
+          agentTestsDir: agentDir,
+          manifest,
+          scratchBase: scratch,
+        }),
+      "E_DTU_TRANSPLANT",
+      /baseOverlayDirs/,
+    );
+    // Negative: gradeAxis3Transplant rejects a faultDir mapped to starterDir before scoring a fake fault kill
+    const passDriver: DtuContainerDriver = (opts) => {
+      writeFileSync(
+        join(opts.outDir!, "junit.xml"),
+        '<testsuites><testsuite name="pytest" tests="1" failures="0"><testcase classname="t" name="t1"/></testsuite></testsuites>',
+      );
+      return { exitCode: 0, timedOut: false, stdout: "", stderr: "", durationMs: 2 };
+    };
+    expectDtuErrorCode(
+      () =>
+        gradeAxis3Transplant({
+          unit: makeUnitMeta({ faults: [{ id: "fault_1", category: "cross-service", defect_kind: "semantic", description: "fault 1" }] }),
+          stageADir: agentDir,
+          starterDir,
+          variants: {
+            goldDir,
+            goldRefactoredDir: refDir,
+            faultDirs: { fault_1: starterDir },
+          },
+          expectedConfigHashes: expectedHashes,
+          refactorReps: 1,
+          faultReps: 1,
+          driver: passDriver,
+          scratchBase: scratch,
+        }),
+      "E_DTU_TRANSPLANT",
+      /starterDir/,
+    );
+
+    // Positive: genuine starter run (isFullWorkspace: true, no baseOverlayDirs) stages cleanly
+    const starterStaged = stageAnonymousVariant({
+      unit,
+      variantDir: starterDir,
+      starterDir,
+      isFullWorkspace: true,
+      agentTestsDir: agentDir,
+      manifest,
+      scratchBase: scratch,
+    });
+    starterStaged.cleanup();
+    expect(readdirSync(scratch)).toEqual([]);
+  });
+
+  test("runAndGradeStageB validates all overlay chains and locked configs before invoking runRepairSession", async () => {
+    const root = mkTmp();
+    const scratch = join(root, "scratch");
+    mkdirSync(scratch, { recursive: true });
+    const unit = makeUnitMeta({ faults: [{ id: "fault_1", category: "cross-service", defect_kind: "semantic", description: "fault 1" }] });
+    const { starterDir, expectedHashes } = buildMinimalStarter(root);
+
+    const goldDir = join(root, "gold");
+    const refDir = join(root, "gold_refactored");
+    const faultDir = join(root, "fault_1");
+    writeFiles(goldDir, { "app/main.py": 'MODE = "gold"\n' });
+    writeFiles(refDir, { "app/main.py": 'MODE = "ref"\n' });
+    writeFiles(faultDir, { "app/main.py": 'MODE = "fault_1"\n' });
+
+    const sbWork = join(root, "sb_work");
+    writeFiles(sbWork, {
+      "app/main.py": 'MODE = "ref"\n',
+      "app/untouched.py": 'KEEP = "from-starter"\n',
+      "app/legacy_transport.py": "LEGACY = True\n",
+      "pyproject.toml": readFileSync(join(starterDir, "pyproject.toml"), "utf8"),
+      "tests/test_ok.py": "def test_ok():\n    assert 1 == 1\n",
+      "dtu-manifest.json": JSON.stringify({ schema_version: 1, test_paths: ["tests/test_ok.py"] }) + "\n",
+    });
+
+    const mkOut = (status: "pass" | "assertion_failure") => ({
+      cases: new Map([["t::t1", status]]),
+      collectionError: false,
+      timedOut: false,
+      exitCode: status === "pass" ? 0 : 1,
+      stderr: "",
+    });
+    const preAxis3 = computeAxis3FromRuns({
+      unit,
+      stageARun: mkOut("pass"),
+      goldRun: mkOut("pass"),
+      refactorRuns: [mkOut("assertion_failure")],
+      faultRuns: { fault_1: [mkOut("assertion_failure"), mkOut("assertion_failure")] },
+    });
+    expect(preAxis3.triggers_stage_b).toBe(true);
+
+    // Negative 1: malformed delete manifest in goldDir throws BEFORE calling runRepairSession
+    const badGold = join(root, "bad_gold");
+    writeFiles(badGold, {
+      "app/main.py": 'MODE = "gold"\n',
+      [DTU_OVERLAY_DELETES_FILE]: "{not valid json",
+    });
+    let sessionCalls = 0;
+    await expect(
+      runAndGradeStageB({
+        unit,
+        preAxis3,
+        stageBWorkDir: sbWork,
+        starterDir,
+        variants: { goldDir: badGold, goldRefactoredDir: refDir, faultDirs: { fault_1: faultDir } },
+        expectedConfigHashes: expectedHashes,
+        scratchBase: scratch,
+        runRepairSession: ({ workDir }) => {
+          sessionCalls++;
+          return { repairedWorkDir: workDir, capped: false, abandoned: false, stage_b_usd: 0.1, stage_b_turns: 1, stage_b_tokens: 100 };
+        },
+      }),
+    ).rejects.toThrow(DtuError);
+    expect(sessionCalls).toBe(0);
+
+    // Negative 2: invalid fault overlay (escapes production_paths) throws BEFORE calling runRepairSession
+    const badFault = join(root, "bad_fault");
+    writeFiles(badFault, {
+      "app/main.py": 'MODE = "fault"\n',
+      "tests/smuggled.py": "x = 1\n",
+    });
+    await expect(
+      runAndGradeStageB({
+        unit,
+        preAxis3,
+        stageBWorkDir: sbWork,
+        starterDir,
+        variants: { goldDir, goldRefactoredDir: refDir, faultDirs: { fault_1: badFault } },
+        expectedConfigHashes: expectedHashes,
+        scratchBase: scratch,
+        runRepairSession: ({ workDir }) => {
+          sessionCalls++;
+          return { repairedWorkDir: workDir, capped: false, abandoned: false, stage_b_usd: 0.1, stage_b_turns: 1, stage_b_tokens: 100 };
+        },
+      }),
+    ).rejects.toThrow(DtuError);
+    expect(sessionCalls).toBe(0);
+
+    // Negative 3: expectedConfigHashes mismatch throws BEFORE calling runRepairSession
+    await expect(
+      runAndGradeStageB({
+        unit,
+        preAxis3,
+        stageBWorkDir: sbWork,
+        starterDir,
+        variants: { goldDir, goldRefactoredDir: refDir, faultDirs: { fault_1: faultDir } },
+        expectedConfigHashes: { "pyproject.toml": "0".repeat(64) },
+        scratchBase: scratch,
+        runRepairSession: ({ workDir }) => {
+          sessionCalls++;
+          return { repairedWorkDir: workDir, capped: false, abandoned: false, stage_b_usd: 0.1, stage_b_turns: 1, stage_b_tokens: 100 };
+        },
+      }),
+    ).rejects.toThrow(DtuError);
+    expect(sessionCalls).toBe(0);
+
+    // Positive: valid overlay chains pass preflight and invoke runRepairSession cleanly
+    const mockDriver: DtuContainerDriver = (opts) => {
+      const mode = readFileSync(join(opts.workDir, "app/main.py"), "utf8");
+      const isFault = mode.includes("fault_");
+      writeFileSync(
+        join(opts.outDir!, "junit.xml"),
+        isFault
+          ? '<testsuites><testsuite name="pytest" tests="1" failures="1"><testcase classname="t" name="t1"><failure type="AssertionError" message="AssertionError: killed"/></testcase></testsuite></testsuites>'
+          : '<testsuites><testsuite name="pytest" tests="1" failures="0"><testcase classname="t" name="t1"/></testsuite></testsuites>',
+      );
+      return { exitCode: isFault ? 1 : 0, timedOut: false, stdout: "", stderr: "", durationMs: 2 };
+    };
+    const okRes = await runAndGradeStageB({
+      unit,
+      preAxis3,
+      stageBWorkDir: sbWork,
+      starterDir,
+      variants: { goldDir, goldRefactoredDir: refDir, faultDirs: { fault_1: faultDir } },
+      expectedConfigHashes: expectedHashes,
+      driver: mockDriver,
+      scratchBase: scratch,
+      runRepairSession: ({ workDir }) => {
+        sessionCalls++;
+        return { repairedWorkDir: workDir, capped: false, abandoned: false, stage_b_usd: 0.1, stage_b_turns: 1, stage_b_tokens: 100 };
+      },
+    });
+    expect(sessionCalls).toBe(1);
+    expect(okRes.stage_b.outcome).toBe("repaired");
+    expect(readdirSync(scratch)).toEqual([]);
+  });
+
+  test("overlay delete prunes emptied parent dirs below production roots while still rejecting nonempty collisions", () => {
+    const root = mkTmp();
+    const scratch = join(root, "scratch");
+    mkdirSync(scratch, { recursive: true });
+    const unit = makeUnitMeta();
+    const starterDir = join(root, "starter");
+    writeFiles(starterDir, {
+      "pyproject.toml": '[project]\nname = "demo"\n',
+      "app/main.py": 'MODE = "starter"\n',
+      "app/pkg/sub/mod.py": "X = 1\n",
+      "app/keep_pkg/a.py": "A = 1\n",
+      "app/keep_pkg/b.py": "B = 2\n",
+    });
+
+    // Positive: deleting last file under app/pkg/sub prunes app/pkg/sub and app/pkg so regular file app/pkg succeeds
+    const replaceDirOverlay = join(root, "replace_dir");
+    writeFiles(replaceDirOverlay, {
+      [DTU_OVERLAY_DELETES_FILE]: JSON.stringify(["app/pkg/sub/mod.py"]),
+      "app/pkg": "SINGLE_FILE_REPLACEMENT = True\n",
+    });
+    const mat = materializeVariantTree({
+      unit,
+      variantDir: replaceDirOverlay,
+      starterDir,
+      scratchBase: scratch,
+    });
+    try {
+      expect(readFileSync(join(mat.dir, "app/pkg"), "utf8")).toBe("SINGLE_FILE_REPLACEMENT = True\n");
+      expect(existsSync(join(mat.dir, "app/pkg/sub/mod.py"))).toBe(false);
+    } finally {
+      mat.cleanup();
+    }
+
+    // Positive (no replacement): empty namespace package directory is absent after deleting its last file, while production root app/ remains
+    const deleteOnlyOverlay = join(root, "delete_only");
+    writeFiles(deleteOnlyOverlay, {
+      [DTU_OVERLAY_DELETES_FILE]: JSON.stringify(["app/pkg/sub/mod.py"]),
+    });
+    const matDel = materializeVariantTree({
+      unit,
+      variantDir: deleteOnlyOverlay,
+      starterDir,
+      scratchBase: scratch,
+    });
+    try {
+      expect(existsSync(join(matDel.dir, "app/pkg"))).toBe(false);
+      expect(existsSync(join(matDel.dir, "app"))).toBe(true);
+    } finally {
+      matDel.cleanup();
+    }
+
+    // Negative: deleting only one of two files leaves app/keep_pkg nonempty, so replacing it with a file still fails
+    const nonemptyCollision = join(root, "nonempty_collision");
+    writeFiles(nonemptyCollision, {
+      [DTU_OVERLAY_DELETES_FILE]: JSON.stringify(["app/keep_pkg/a.py"]),
+      "app/keep_pkg": "COLLIDES = True\n",
+    });
+    expectDtuErrorCode(
+      () =>
+        materializeVariantTree({
+          unit,
+          variantDir: nonemptyCollision,
+          starterDir,
+          scratchBase: scratch,
+        }),
+      "E_DTU_TRANSPLANT",
+      /collides with existing non-file destination/,
+    );
+    expect(readdirSync(scratch)).toEqual([]);
+  });
+
+  test("deleting a direct production_paths file stages cleanly in transplant and oracle while missing non-deleted files still fail closed", () => {
+    const root = mkTmp();
+    const scratch = join(root, "scratch");
+    mkdirSync(scratch, { recursive: true });
+    const unit = makeUnitMeta({
+      production_paths: ["app", "entry.py"],
+      config_lock_paths: ["pyproject.toml"],
+    });
+    const starterDir = join(root, "starter");
+    writeFiles(starterDir, {
+      "pyproject.toml": '[project]\nname = "demo"\n',
+      "app/main.py": 'MODE = "starter"\n',
+      "entry.py": "ENTRY = 'starter'\n",
+    });
+    const expectedHashes = hashLockedConfigs(starterDir, unit.config_lock_paths);
+
+    const goldDeleteEntry = join(root, "gold_delete_entry");
+    writeFiles(goldDeleteEntry, {
+      "app/main.py": 'MODE = "gold"\n',
+      [DTU_OVERLAY_DELETES_FILE]: JSON.stringify(["entry.py"]),
+    });
+    const faultRestoreEntry = join(root, "fault_restore_entry");
+    writeFiles(faultRestoreEntry, {
+      "entry.py": "ENTRY = 'restored'\n",
+    });
+
+    const agentDir = join(root, "agent");
+    writeFiles(agentDir, {
+      "tests/test_ok.py": "def test_ok():\n    assert 1 == 1\n",
+      "dtu-manifest.json": JSON.stringify({ schema_version: 1, test_paths: ["tests/test_ok.py"] }) + "\n",
+    });
+    const manifest = { schema_version: 1 as const, test_paths: ["tests/test_ok.py"] };
+    const oracleDir = join(root, "oracle");
+    writeFiles(oracleDir, { "run_oracle.py": "# --isolated-control\n" });
+
+    // Positive 1: explicit deletion of direct production file entry.py stages cleanly in stageAnonymousVariant (omitting mount)
+    const stagedDel = stageAnonymousVariant({
+      unit,
+      variantDir: goldDeleteEntry,
+      starterDir,
+      isFullWorkspace: false,
+      agentTestsDir: agentDir,
+      manifest,
+      expectedConfigHashes: expectedHashes,
+      scratchBase: scratch,
+    });
+    try {
+      expect(existsSync(join(stagedDel.workDir, "entry.py"))).toBe(false);
+      expect(stagedDel.roMounts.map((m) => m.path).sort()).toEqual(["/work/app", "/work/pyproject.toml"]);
+    } finally {
+      stagedDel.cleanup();
+    }
+
+    // Positive 2: explicit deletion of direct production file entry.py runs cleanly in runOfflineOracleAxes
+    let oracleSawEntry = true;
+    const captureOracle: DtuTwoContainerOracleDriver = (opts) => {
+      oracleSawEntry = existsSync(join(opts.candidateWorkDir, "entry.py"));
+      const payload = JSON.stringify({
+        axis1: [{ id: "f1", passed: true, defect_kind: "semantic" }],
+        axis2: [{ id: "i1", passed: true, defect_kind: "semantic" }],
+        axis4: [{ id: "t1", passed: true, defect_kind: "semantic" }],
+      });
+      const mac = createHmac("sha256", opts.nonce).update(payload, "utf8").digest("hex");
+      writeFileSync(join(opts.outDir, "oracle.json"), JSON.stringify({ payload, mac }));
+      return { exitCode: 0, timedOut: false, stdout: "", stderr: "", durationMs: 2 };
+    };
+    const oracleDel = runOfflineOracleAxes({
+      unit,
+      appDir: goldDeleteEntry,
+      starterDir,
+      isFullWorkspace: false,
+      expectedConfigHashes: expectedHashes,
+      oracleDir,
+      twoContainerDriver: captureOracle,
+    });
+    expect(oracleDel.axis1.all_pass).toBe(true);
+    expect(oracleSawEntry).toBe(false);
+
+    // Positive 3: later chained layer recreating entry.py restores it in staging and roMounts
+    const stagedRestored = stageAnonymousVariant({
+      unit,
+      variantDir: faultRestoreEntry,
+      starterDir,
+      baseOverlayDirs: [goldDeleteEntry],
+      isFullWorkspace: false,
+      agentTestsDir: agentDir,
+      manifest,
+      expectedConfigHashes: expectedHashes,
+      scratchBase: scratch,
+    });
+    try {
+      expect(readFileSync(join(stagedRestored.workDir, "entry.py"), "utf8")).toBe("ENTRY = 'restored'\n");
+      expect(stagedRestored.roMounts.map((m) => m.path).sort()).toEqual([
+        "/work/app",
+        "/work/entry.py",
+        "/work/pyproject.toml",
+      ]);
+    } finally {
+      stagedRestored.cleanup();
+    }
+
+    // Negative: full-layout variant missing entry.py (not deleted by overlay) still fails closed
+    const fullMissingEntry = join(root, "full_missing_entry");
+    writeFiles(fullMissingEntry, {
+      "pyproject.toml": readFileSync(join(starterDir, "pyproject.toml"), "utf8"),
+      "app/main.py": 'MODE = "full"\n',
+    });
+    expectDtuErrorCode(
+      () =>
+        stageAnonymousVariant({
+          unit: { ...unit, variant_layout: "full" },
+          variantDir: fullMissingEntry,
+          agentTestsDir: agentDir,
+          manifest,
+          scratchBase: scratch,
+        }),
+      "E_DTU_TRANSPLANT",
+      /missing required path/,
+    );
+    expectDtuErrorCode(
+      () =>
+        runOfflineOracleAxes({
+          unit: { ...unit, variant_layout: "full" },
+          appDir: fullMissingEntry,
+          oracleDir,
+          twoContainerDriver: captureOracle,
+        }),
+      "E_DTU_TRANSPLANT",
+      /missing required path/,
+    );
+    expect(readdirSync(scratch)).toEqual([]);
+  });
+});
+

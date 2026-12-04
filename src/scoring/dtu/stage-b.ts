@@ -13,6 +13,7 @@ import {
   DEFAULT_E2E_CMD_TIMEOUT_MS,
   DEFAULT_VARIANT_TIMEOUT_MS,
   isInfraFailureRun,
+  materializeVariantTree,
   runGraderOnStagedVariant,
   stageAnonymousVariant,
   type VariantRunOutcome,
@@ -186,19 +187,24 @@ export async function runAndGradeStageB(opts: RunStageBOptions): Promise<{
         "starterDir is required before running Stage-B on overlay unit: " + opts.unit.id,
       );
     }
-    const starterSt = lstatSync(resolve(opts.starterDir), { throwIfNoEntry: false });
-    if (!starterSt || starterSt.isSymbolicLink() || !starterSt.isDirectory()) {
-      throw new DtuError(
-        "E_DTU_TRANSPLANT",
-        "starter directory missing or invalid for Stage-B overlay unit: " + opts.starterDir,
-      );
+    const faultTargets: string[] = [];
+    for (const fault of opts.unit.faults) {
+      const fDir = opts.variants.faultDirs[fault.id];
+      if (!fDir) {
+        throw new DtuError("E_DTU_TRANSPLANT", "missing fault variant directory for " + fault.id);
+      }
+      faultTargets.push(fDir);
     }
-    const goldSt = lstatSync(resolve(opts.variants.goldDir), { throwIfNoEntry: false });
-    if (!goldSt || goldSt.isSymbolicLink() || !goldSt.isDirectory()) {
-      throw new DtuError(
-        "E_DTU_TRANSPLANT",
-        "gold directory missing or invalid for Stage-B overlay unit: " + opts.variants.goldDir,
-      );
+    for (const variantDir of [opts.variants.goldRefactoredDir, ...faultTargets]) {
+      const preflight = materializeVariantTree({
+        unit: opts.unit,
+        variantDir,
+        starterDir: opts.starterDir,
+        baseOverlayDirs: [opts.variants.goldDir],
+        expectedConfigHashes: opts.expectedConfigHashes,
+        scratchBase: opts.scratchBase,
+      });
+      preflight.cleanup();
     }
   }
 
@@ -344,6 +350,7 @@ export async function runAndGradeStageB(opts: RunStageBOptions): Promise<{
         variantDir,
         starterDir: opts.starterDir,
         baseOverlayDirs: goldBaseLayers,
+        isFullWorkspace: false,
         agentTestsDir: session.repairedWorkDir,
         manifest,
         expectedConfigHashes: opts.expectedConfigHashes,

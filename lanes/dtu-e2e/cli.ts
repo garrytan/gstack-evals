@@ -167,6 +167,7 @@ function handleCheckExample(flags: Map<string, string>, jsonOut: boolean, io: Dt
     unit: layout.meta,
     appDir: layout.goldDir,
     starterDir: layout.starterDir,
+    isFullWorkspace: false,
     expectedConfigHashes: hashLockedConfigs(layout.starterDir, layout.meta.config_lock_paths),
     oracleDir: layout.oracleDir,
     image,
