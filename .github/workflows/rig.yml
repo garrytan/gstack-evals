@@ -70,9 +70,8 @@ concurrency:
 
 jobs:
   tier:
-    # Ubicloud runner, the same size and Ubuntu 26.04 image ubuntu-latest gave (sealed needs only 2 vCPU). GitHub's hosted runners are one
-    # pool for every repository on the account, and jobs waited up to 2.6 to 3.9 minutes for it at p95 in November 2026 (GEVA-566).
-    runs-on: ubicloud-standard-4-ubuntu-2604
+    # GitHub-hosted ubuntu-latest runner (4 vCPUs on public repos).
+    runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
