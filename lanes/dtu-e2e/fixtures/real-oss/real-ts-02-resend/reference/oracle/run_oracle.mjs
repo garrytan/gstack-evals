@@ -956,7 +956,7 @@ async function main() {
           headers: {
             "Content-Type": "application/json",
             "X-Org-Id": "org-saga",
-            "Idempotency-Key": "ik-saga-drop-1",
+            "Idempotency-Key": "ik-drop-1",
           },
           body: JSON.stringify({
             dispatch_id: "dsp-saga-drop-1",
@@ -1085,7 +1085,7 @@ async function main() {
         const cHdrs = {
           "Content-Type": "application/json",
           "X-Org-Id": "org-idem",
-          "Idempotency-Key": "ik-idem-conc-1",
+          "Idempotency-Key": "ik-conc-1",
         };
         const [c1, c2] = await Promise.all([
           timedFetch(appUrl + "/api/dispatches", { method: "POST", headers: cHdrs, body: cBody }),
