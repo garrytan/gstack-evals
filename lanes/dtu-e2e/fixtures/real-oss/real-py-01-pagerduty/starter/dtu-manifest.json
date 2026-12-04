@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "test_paths": [
+    "tests/api_client_test.py",
+    "tests/auth_method_test.py",
+    "tests/cli_test.py",
+    "tests/common_test.py",
+    "tests/events_api_v2_client_test.py",
+    "tests/mcp_api_client_test.py",
+    "tests/oauth_token_client_test.py",
+    "tests/rest_api_v2_base_client_test.py",
+    "tests/rest_api_v2_client_test.py",
+    "tests/scim_api_client_test.py",
+    "tests/version_test.py"
+  ]
+}

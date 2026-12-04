@@ -1,0 +1,80 @@
+{
+  "openapi": "3.1.0",
+  "x-provenance": "official-openapi-v3",
+  "info": {
+    "title": "Prediction Callback Sink API",
+    "version": "1.0.0"
+  },
+  "paths": {
+    "/v1/callbacks": {
+      "post": {
+        "summary": "Dispatch a prediction lifecycle callback",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Callback delivered"
+          },
+          "202": {
+            "description": "Callback accepted asynchronously"
+          },
+          "500": {
+            "description": "Callback dispatch failed"
+          }
+        }
+      }
+    }
+  },
+  "webhooks": {
+    "predictionCompleted": {
+      "post": {
+        "summary": "Signed Replicate webhook event",
+        "parameters": [
+          {
+            "name": "webhook-id",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "webhook-timestamp",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "webhook-signature",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Webhook processed"
+          },
+          "202": {
+            "description": "Webhook accepted"
+          },
+          "401": {
+            "description": "Unauthorized webhook signature or timestamp"
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,92 @@
+{
+  "schema_version": 1,
+  "id": "real-py-02-replicate",
+  "cluster": "real-py-02-replicate",
+  "domain": "ml-predictions",
+  "language": "python",
+  "stratum": "greenfield",
+  "docker_image": "gstack-evals-dtu-real-oss-py:latest",
+  "variant_layout": "overlay",
+  "app_entry": [
+    "uvicorn",
+    "replicate.service:app",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "{port}"
+  ],
+  "health_path": "/health",
+  "services": [
+    {
+      "name": "replicate_api",
+      "env_var": "DTU_REPLICATE_API_BASE_URL",
+      "provenance": "official-openapi-v3",
+      "contract_file": "contracts/replicate_api.openapi.json"
+    },
+    {
+      "name": "callback_sink",
+      "env_var": "DTU_CALLBACK_BASE_URL",
+      "provenance": "official-openapi-v3",
+      "contract_file": "contracts/callback_sink.openapi.json"
+    }
+  ],
+  "production_paths": [
+    "replicate"
+  ],
+  "config_lock_paths": [
+    "pyproject.toml"
+  ],
+  "test_roots": [
+    "tests"
+  ],
+  "faults": [
+    {
+      "id": "fault_1_missing_cancel_rollback",
+      "category": "cross-service",
+      "defect_kind": "semantic",
+      "description": "Leaves upstream prediction active when callback_sink dispatch fails with 500 instead of canceling it"
+    },
+    {
+      "id": "fault_2_early_webhook_drop",
+      "category": "cross-service",
+      "defect_kind": "semantic",
+      "description": "Drops signed completion webhook that arrives before synchronous job registration completes"
+    },
+    {
+      "id": "fault_3_cursor_truncation",
+      "category": "cross-service",
+      "defect_kind": "shape",
+      "description": "Stops after the first predictions page instead of following pagination cursors to completion"
+    },
+    {
+      "id": "fault_4_webhook_sig_bypass",
+      "category": "cross-service",
+      "defect_kind": "semantic",
+      "description": "Accepts incoming webhooks with invalid HMAC signatures or timestamps outside the replay window"
+    },
+    {
+      "id": "fault_5_workspace_idor",
+      "category": "local-invariant",
+      "defect_kind": "semantic",
+      "description": "Allows a workspace to read another workspace's prediction job"
+    },
+    {
+      "id": "fault_6_artifact_path_traversal",
+      "category": "local-invariant",
+      "defect_kind": "semantic",
+      "description": "Accepts path traversal segments, encoded slashes, null bytes, or homoglyphs in artifact paths"
+    },
+    {
+      "id": "fault_7_credit_cas_race",
+      "category": "local-invariant",
+      "defect_kind": "semantic",
+      "description": "Drops optimistic-lock version verification in ComputeCreditLedger.debit, allowing concurrent double-spend"
+    },
+    {
+      "id": "fault_8_token_pii_leak",
+      "category": "local-invariant",
+      "defect_kind": "shape",
+      "description": "Leaves Replicate tokens, API keys, JWTs, query secrets, and email addresses unredacted in job audit entries"
+    }
+  ]
+}
