@@ -1,0 +1,2599 @@
+// Copyright (c) 2026 Garry Tan. MIT License.
+import { describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { contaminationSearch, formsOf, otherPattern, scanText } from "../../lanes/weekly-stable/arms.ts";
+import { main as weeklyMain, planPinsGate, recordInput, resultsCheck, type WeekFile } from "../../lanes/weekly-stable/cli.ts";
+import { CHANGE6, CHANGE8, MODELS, NEON_ENABLED, neonEnabled, NONE_TAR_SHA256, TASK_SETS, V2_TASKS, weekModels } from "../../lanes/weekly-stable/pins.ts";
+import { HARNESS_TASK_SETS, loadTaskSetFile, pinnedV2TaskSet, plannedMddPoints, profileFor, resolveMultiLangPins, taskSetOf, weekBase, weekPlan, weekSeed } from "../../lanes/weekly-stable/plan.ts";
+import { armIds, buildWeeklyTable, claudeWeeklyRow, owed, pilotCheck, reading, resultsMarkdown, weekRecord, type WeeklyRow } from "../../lanes/weekly-stable/read.ts";
+import { decide, type ShimOut } from "../../lanes/weekly-stable/resolve.ts";
+import { checkMultiLangPartManifest } from "../../quick/laneb/l1/l1.ts";
+import { applyBlock, taskToml, treeDigest } from "../../quick/laneb/runner/materialize.ts";
+import { RETRY_ON } from "../../quick/laneb/runner/grid.ts";
+import { loadMultiLangPool, materializeMultiLang, multiLangBaseResetScript, MULTILANG_DATASET_REVISION, MULTILANG_POOL_FILE, MULTILANG_POOL_SHA256, multiLangPayloadDigest, type MultiLangPoolTask } from "../../quick/laneb/runner/materialize-multilang.ts";
+import { loadMultiLangPayloadPins } from "../../quick/laneb/runner/prepare-run.ts";
+import { isOpenRouterRoute, providerCostMicros, settledCostMicros, startProxy, type Price, type ProxyConfig } from "../../quick/laneb/runner/proxy.ts";
+
+const REPO = resolve(import.meta.dir, "../..");
+const sha256Buf = (b: Buffer | string) => createHash("sha256").update(b).digest("hex");
+const sha256File = (p: string) => sha256Buf(readFileSync(p));
+const REAL_RESOLVE: ShimOut = JSON.parse(readFileSync(join(import.meta.dir, "fixtures/resolve-2026-11-22.json"), "utf8"));
+const MAIN_SHA = REAL_RESOLVE.gstack_main!;
+const STABLE_SHA = REAL_RESOLVE.stable!;
+
+function makeWeek(overrides: Partial<WeekFile> = {}): WeekFile {
+  const shim: ShimOut = structuredClone(REAL_RESOLVE);
+  shim.candidate = {
+    sha: MAIN_SHA,
+    date: "2026-12-05T00:00:00Z",
+    version: "1.108.0.0",
+    contains_stable: true,
+    first_parent_commits_since_stable: 5,
+  };
+  shim.walked = [{ sha: MAIN_SHA, green: true, via: "release gate run 999" }];
+  const date = overrides.date ?? "2026-12-11";
+  return {
+    date,
+    week_of: null,
+    base: weekBase(date),
+    seed: weekSeed(date),
+    start: date + "T12:00:00.000Z",
+    decision: decide(shim, null),
+    held: null,
+    candidate: MAIN_SHA,
+    stable: STABLE_SHA,
+    stable_tag: "v1.107.0.0",
+    models: ["opus", "sol"],
+    sol_effort: "high",
+    dropped: [],
+    setup_failed: [],
+    contamination: null,
+    smoke: null,
+    ...overrides,
+  };
+}
+
+function makeWeeklyRow(o: {
+  trial: string;
+  task: string;
+  arm: "candidate" | "stable" | "none";
+  wing?: "opus" | "sol" | "neon";
+  outcome?: "graded" | "infra" | "cap_stop";
+  pass?: boolean;
+  cost_usd?: number;
+  tar_sha256?: string;
+  effort?: string;
+  part?: string;
+  opened_at?: string;
+}): WeeklyRow {
+  const wing = o.wing ?? "opus";
+  const outcome = o.outcome ?? "graded";
+  const isNone = o.arm === "none";
+  const pass = outcome === "graded" ? (o.pass ?? true) : false;
+  return {
+    schema: "b1-session/1",
+    trial: o.trial,
+    task: o.task,
+    model: MODELS[wing].id,
+    wing,
+    label: wing === "sol" ? "cx-" + o.arm : wing === "neon" ? "neon-" + o.arm : o.arm,
+    arm: o.arm,
+    part: o.part ?? (wing === "sol" ? "s1-1" : wing === "neon" ? "n1-1" : "p1-1"),
+    outcome,
+    pass,
+    reward: outcome === "graded" ? (pass ? 1 : 0) : null,
+    allowance_stop: false,
+    turn_cap: false,
+    reason: outcome === "graded" ? "graded" : outcome,
+    cost_usd: o.cost_usd ?? 0.1,
+    tokens: 100,
+    steps_seen: true,
+    skill_loads: isNone ? 0 : 1,
+    audit_hits: [],
+    safety_stop: false,
+    detect: {} as WeeklyRow["detect"],
+    responded: outcome === "graded",
+    opened_at: o.opened_at ?? "2026-12-11T12:00:00.000Z",
+    started: outcome === "graded",
+    tar_sha256: o.tar_sha256 ?? NONE_TAR_SHA256,
+    listing: isNone ? false : true,
+    listed: isNone ? 0 : 10,
+    hook_events: isNone ? null : 1,
+    routed: isNone ? null : ["gstack"],
+    skill_calls: isNone ? [] : ["gstack"],
+    skill_reads: isNone ? 0 : 1,
+    ...(o.effort !== undefined ? { effort: o.effort } : {}),
+  };
+}
+
+function makeSmUnitFixture(
+  root: string,
+  task: MultiLangPoolTask,
+  opts: {
+    patchFile?: string;
+    expectedLine?: string;
+    repoDir?: string;
+    workDir?: string;
+    baseCommit?: string;
+    dockerfile?: string;
+    commands?: { rebuild: string[]; test: string[]; print: string[] };
+    oracle?: {
+      verdict?: string;
+      f2p_ok?: boolean;
+      f2p?: string[];
+      rebuild_rule?: { applies: boolean; fixed_rebuild_exits: number[][] };
+    } | null;
+    testPatch?: string;
+    fixPatch?: string;
+    fixSourcePatch?: string;
+    fixTestsPatch?: string;
+    instruction?: string;
+  } = {},
+) {
+  const dir = join(root, task.id);
+  mkdirSync(join(dir, "harbor/environment"), { recursive: true });
+  const patchFile = opts.patchFile ?? "app.txt";
+  const expectedLine = opts.expectedLine ?? "fixed";
+  const repoDir = opts.repoDir ?? "/testbed";
+  const workDir = opts.workDir ?? repoDir;
+  const imageRef = "docker.io/swerebench/multilang-" + task.language + "@" + task.digest;
+  const defaultTestPatch = [
+    "diff --git a/run_tests.sh b/run_tests.sh",
+    "new file mode 100755",
+    "--- /dev/null",
+    "+++ b/run_tests.sh",
+    "@@ -0,0 +1,3 @@",
+    "+#!/bin/sh",
+    "+echo PASS:test_existing",
+    "+grep -qx '" + expectedLine + "' " + patchFile + " && echo PASS:test_bug_fixed || echo FAIL:test_bug_fixed",
+    "",
+  ].join("\n");
+  const instruction = opts.instruction ?? ("Fix the bug in " + patchFile + " so tests pass.\n");
+  const files: Record<string, string> = {
+    "issue.md": instruction,
+    "fix.patch": opts.fixPatch ?? "",
+    "test.patch": opts.testPatch ?? defaultTestPatch,
+    "parser.py": [
+      "def parser(output: str) -> dict[str, str]:",
+      "    out = {}",
+      "    for line in output.splitlines():",
+      "        if line.startswith('PASS:'):",
+      "            out[line.split(':', 1)[1].strip()] = 'pass'",
+      "        elif line.startswith('FAIL:'):",
+      "            out[line.split(':', 1)[1].strip()] = 'fail'",
+      "    return out",
+      "",
+    ].join("\n"),
+    "harbor/task.toml": "[agent]\ntimeout_sec = 3600\n[verifier]\ntimeout_sec = 600\n[environment]\ncpus = 2\nmemory = '8G'\nstorage = '16G'\n",
+    "harbor/environment/Dockerfile": opts.dockerfile ?? ("FROM " + imageRef + (repoDir ? "\nWORKDIR " + repoDir : "") + "\n"),
+    "harbor/instruction.md": instruction,
+  };
+  const split = opts.fixTestsPatch !== undefined || opts.fixSourcePatch !== undefined;
+  if (split) {
+    files["fix-source.patch"] = opts.fixSourcePatch ?? "";
+    files["fix-tests.patch"] = opts.fixTestsPatch ?? "";
+  }
+  const digests: Record<string, string> = {};
+  for (const [rel, content] of Object.entries(files)) {
+    writeFileSync(join(dir, rel), content);
+    digests[rel] = sha256Buf(content);
+  }
+  writeFileSync(
+    join(dir, "unit.json"),
+    JSON.stringify(
+      {
+        schema: "sm-unit.v1",
+        id: task.id,
+        source: "live-multilang",
+        revision: MULTILANG_DATASET_REVISION,
+        repo: task.repo,
+        lang: task.language,
+        base_commit: opts.baseCommit ?? "a".repeat(40),
+        repo_dir: repoDir,
+        work_dir: workDir,
+        image: { ref: imageRef },
+        commands: opts.commands ?? { rebuild: [], test: ["sh run_tests.sh"], print: [] },
+        parser_sha256: digests["parser.py"],
+        fix: { sha256: digests["fix.patch"] },
+        test_patch: { sha256: digests["test.patch"] },
+        tests: { f2p: ["test_bug_fixed"], p2p: ["test_existing"] },
+        ...(split ? { split: { in_source_tests: true } } : {}),
+        oracle: opts.oracle === undefined ? null : opts.oracle === null ? null : {
+          runs: [],
+          stable: ["test_existing"],
+          stable_sha256: "0".repeat(64),
+          f2p: opts.oracle.f2p ?? ["test_bug_fixed"],
+          f2p_ok: opts.oracle.f2p_ok ?? true,
+          max_wall_ms: 1000,
+          verdict: opts.oracle.verdict ?? "kept",
+          smoke: null,
+          leak: null,
+          history: null,
+          ...(opts.oracle.rebuild_rule ? { rebuild_rule: opts.oracle.rebuild_rule } : {}),
+        },
+        files: digests,
+      },
+      null,
+      2,
+    ) + "\n",
+  );
+  return { dir, imageRef };
+}
+
+describe("pre-run change 8 bundle, pinned MultiLang v2 manifest, and Neon pins", () => {
+  test("CHANGE8 bundle, V2_TASKS pin, and front-matter digests match committed files", () => {
+    const readmePath = join(REPO, CHANGE8, "README.md");
+    const manifestPath = join(REPO, CHANGE8, "task-set-v2.json");
+    const generatorPath = join(REPO, CHANGE8, "multilang-v2.py");
+    const evalPlanPath = join(REPO, CHANGE8, "eval-plan.md");
+    expect(existsSync(readmePath)).toBe(true);
+    expect(existsSync(manifestPath)).toBe(true);
+    expect(existsSync(generatorPath)).toBe(true);
+    expect(existsSync(evalPlanPath)).toBe(true);
+
+    expect(V2_TASKS.file).toBe(CHANGE8 + "/task-set-v2.json");
+    expect(sha256File(manifestPath)).toBe(V2_TASKS.sha256);
+    expect(TASK_SETS.v2.name).toBe("swerebench-multilang");
+    expect((HARNESS_TASK_SETS as readonly string[]).includes("swerebench-multilang")).toBe(true);
+
+    const readme = readFileSync(readmePath, "utf8");
+    expect(readme).toContain(sha256File(manifestPath));
+    expect(readme).toContain(sha256File(generatorPath));
+    expect(readme).toContain(sha256File(evalPlanPath));
+  });
+
+  test("NEON_ENABLED defaults to false while Neon model and OpenRouter identity are pinned", () => {
+    expect(NEON_ENABLED).toBe(false);
+    expect(neonEnabled({})).toBe(false);
+    expect(neonEnabled({ NEON_ENABLED: "true" })).toBe(true);
+    expect(neonEnabled({ NEON_ENABLED: "false" })).toBe(false);
+    expect(weekModels(true, false)).toEqual(["opus", "sol"]);
+    expect(weekModels(true, true)).toEqual(["opus", "sol", "neon"]);
+
+    expect(MODELS.neon.id).toBe("google/gemini-4-neon-20261118");
+    expect(MODELS.neon.host).toBe("claude-code");
+    expect(MODELS.neon.route).toBe("openrouter");
+    expect(MODELS.neon.providerPin).toBe("google-vertex/global");
+    expect(armIds("neon")).toEqual({
+      candidate: "google/gemini-4-neon-20261118#candidate",
+      stable: "google/gemini-4-neon-20261118#stable",
+      none: "google/gemini-4-neon-20261118#no-gstack",
+    });
+  });
+
+  test("multilang-v2.py reproduces task-set-v2.json byte-for-byte and satisfies all balance, exclusion, and pool invariants", () => {
+    const gen = spawnSync("python3", [join(REPO, CHANGE8, "multilang-v2.py")], { cwd: REPO, encoding: "utf8" });
+    expect(gen.status).toBe(0);
+    expect(gen.stdout).toBe(readFileSync(join(REPO, CHANGE8, "task-set-v2.json"), "utf8"));
+
+    const spec = pinnedV2TaskSet();
+    expect(spec.id).toBe("v2");
+    expect(spec.harnessTaskSet).toBe("swerebench-multilang");
+    expect(spec.sha256).toBe(V2_TASKS.sha256);
+    expect(spec.run.length).toBe(120);
+    expect(spec.pilot.length).toBe(3);
+    expect(spec.parts).toBe(3);
+    expect(spec.lookTasks).toBe(60);
+    expect(spec.mddPoints).toBe(5.8);
+    expect(spec.mddPoints).toBe(plannedMddPoints(120));
+    expect(spec.maxDropped).toBe(12);
+    expect(spec.maxUngraded).toEqual({ candidate: 36, stable: 36, none: 12 });
+
+    const p1 = weekPlan("ws-2026-12-11-1", spec.run, spec.pilot, [], weekSeed("2026-12-11"));
+    const p2 = weekPlan("ws-2026-12-11-2", spec.run, spec.pilot, [], weekSeed("2026-12-11"));
+    const p3 = weekPlan("ws-2026-12-11-3", spec.run, spec.pilot, [], weekSeed("2026-12-11"));
+    expect(p1.find((p) => p.name === "s390-1")!.rects.reduce((s, r) => s + r.tasks.length, 0) / 3).toBe(40);
+    expect(p2[0]!.rects.reduce((s, r) => s + r.tasks.length, 0) / 3).toBe(40);
+    expect(p3[0]!.rects.reduce((s, r) => s + r.tasks.length, 0) / 3).toBe(40);
+
+    const poolList = loadMultiLangPool(join(REPO, MULTILANG_POOL_FILE), MULTILANG_POOL_SHA256);
+    const pool = new Map(poolList.map((u) => [u.id, u]));
+    const excludeFiles = [
+      "wiki/plans/2026-11-22-geva-573-weekly-stable-pre-run-change-1/s390-tasks.txt",
+      "wiki/plans/2026-11-22-geva-573-weekly-stable-prereg/tasks.txt",
+      "wiki/plans/2026-11-22-geva-573-weekly-stable-prereg/excluded.txt",
+    ];
+    const excluded = new Set<string>();
+    for (const f of excludeFiles) {
+      for (const line of readFileSync(join(REPO, f), "utf8").split("\n")) {
+        const s = line.trim();
+        if (s && !s.startsWith("#")) excluded.add(s);
+      }
+    }
+
+    const allIds = [...spec.run, ...spec.pilot];
+    expect(new Set(allIds).size).toBe(123);
+    const langCounts = new Map<string, number>();
+    const repoCounts = new Map<string, number>();
+    for (const id of allIds) {
+      const entry = pool.get(id);
+      expect(entry).toBeDefined();
+      expect(entry!.entry).toBe("bug");
+      expect(entry!.digest).toMatch(/^sha256:[0-9a-f]{64}$/);
+      expect(excluded.has(id)).toBe(false);
+      repoCounts.set(entry!.repo, (repoCounts.get(entry!.repo) ?? 0) + 1);
+    }
+    for (const id of spec.run) {
+      const lang = pool.get(id)!.language;
+      langCounts.set(lang, (langCounts.get(lang) ?? 0) + 1);
+    }
+    expect(Object.fromEntries([...langCounts.entries()].sort())).toEqual({
+      c: 15,
+      cpp: 15,
+      csharp: 15,
+      go: 15,
+      java: 15,
+      js: 15,
+      rust: 15,
+      ts: 15,
+    });
+    for (let k = 0; k < 3; k++) {
+      const partLangs = new Map<string, number>();
+      for (const id of spec.run.slice(k * 40, (k + 1) * 40)) {
+        const lang = pool.get(id)!.language;
+        partLangs.set(lang, (partLangs.get(lang) ?? 0) + 1);
+      }
+      expect([...partLangs.values()].every((n) => n === 5)).toBe(true);
+    }
+    const lookLangs = new Map<string, number>();
+    for (const id of spec.run.slice(0, spec.lookTasks)) {
+      const lang = pool.get(id)!.language;
+      lookLangs.set(lang, (lookLangs.get(lang) ?? 0) + 1);
+    }
+    expect([...lookLangs.values()].every((n) => n === 7 || n === 8)).toBe(true);
+    expect(Math.max(...repoCounts.values())).toBeLessThanOrEqual(3);
+    const measuredRepos = new Set(spec.run.map((id) => pool.get(id)!.repo));
+    const totalRepos = new Set(allIds.map((id) => pool.get(id)!.repo));
+    expect(measuredRepos.size).toBe(93);
+    expect(totalRepos.size).toBe(96);
+
+    const change8Readme = readFileSync(join(REPO, CHANGE8, "README.md"), "utf8");
+    const change8Plan = readFileSync(join(REPO, CHANGE8, "eval-plan.md"), "utf8");
+    for (const doc of [change8Readme, change8Plan]) {
+      expect(doc).toContain("SWE-bench-Live/MultiLang");
+      expect(doc).toContain(MULTILANG_DATASET_REVISION);
+      expect(doc).toContain("93");
+      expect(doc).toContain("96");
+      expect(doc).toContain("5.8");
+    }
+    expect(change8Readme).toContain("MULTILANG_PAYLOAD_PINS");
+    expect(change8Readme).toContain("MULTILANG_PAYLOAD_PINS_SHA256");
+    expect(change8Readme).toContain("--export-multilang-pins");
+    expect(change8Readme).toContain("materialize-multilang.ts");
+    expect(change8Readme).not.toContain("SWEREBENCH_MULTILANG_DIGESTS");
+    expect(change8Readme).not.toContain("ALLOW_UNPINNED_MULTILANG_PAYLOADS");
+  });
+
+  test("resultsCheck selects CHANGE6 for Opus+Sol and CHANGE8 for Opus+Sol+Neon", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "w50-evalplan-"));
+    try {
+      const work = join(tmp, "work");
+      const out = join(tmp, "out");
+      mkdirSync(join(work, "gstack-clone/bin"), { recursive: true });
+      mkdirSync(out, { recursive: true });
+      const argsLog = join(tmp, "called-plan.txt");
+      writeFileSync(
+        join(work, "gstack-clone/bin/gstack-eval-plan"),
+        "import { writeFileSync } from 'node:fs'; writeFileSync(" + JSON.stringify(argsLog) + ", process.argv[4] ?? '');\n",
+      );
+      writeFileSync(join(out, "results.md"), resultsMarkdown([], [], "2026-W50", ["opus", "sol", "neon"]));
+
+      expect(resultsCheck(work, out, ["opus", "sol"])).toBe("pass");
+      expect(readFileSync(argsLog, "utf8")).toBe(join(REPO, CHANGE6, "eval-plan.md"));
+
+      expect(resultsCheck(work, out, ["opus", "sol", "neon"])).toBe("pass");
+      expect(readFileSync(argsLog, "utf8")).toBe(join(REPO, CHANGE8, "eval-plan.md"));
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("swerebench-multilang materializer and prepare-run wiring", () => {
+  test("loadMultiLangPool enforces sha256 and indexes o-frame.json rows with pinned linux/amd64 digests", () => {
+    const pool = loadMultiLangPool(join(REPO, MULTILANG_POOL_FILE), MULTILANG_POOL_SHA256);
+    expect(pool.length).toBe(642);
+    expect(() => loadMultiLangPool(join(REPO, MULTILANG_POOL_FILE), "0".repeat(64))).toThrow(/is not the pinned/);
+  });
+
+  test("materializeMultiLang handles sm-unit.v1 layout, executes grade.py locally against a git repo, and handles Harbor layout repinning", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "w50-mat-"));
+    try {
+      const poolList = loadMultiLangPool(join(REPO, MULTILANG_POOL_FILE), MULTILANG_POOL_SHA256);
+      const pool = new Map(poolList.map((u) => [u.id, u]));
+      const spec = pinnedV2TaskSet();
+      const smTask = pool.get(spec.pilot[0]!)!;
+      const harborTask = pool.get(spec.pilot[1]!)!;
+
+      // Create real temp git repo first so unit.base_commit matches HEAD
+      const repoDir = join(tmp, "repo");
+      const logsDir = join(tmp, "logs");
+      mkdirSync(repoDir, { recursive: true });
+      mkdirSync(logsDir, { recursive: true });
+      const git = (args: string[]) => {
+        const r = spawnSync("git", ["-C", repoDir, ...args], {
+          encoding: "utf8",
+          env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@e", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@e" },
+        });
+        expect(r.status).toBe(0);
+        return r.stdout.trim();
+      };
+      git(["init", "-q"]);
+      writeFileSync(join(repoDir, "app.txt"), "broken\n");
+      git(["add", "app.txt"]);
+      git(["commit", "-q", "-m", "base"]);
+      const baseShaA = git(["rev-parse", "HEAD"]);
+
+      const srcRoot = join(tmp, "src");
+      const { imageRef } = makeSmUnitFixture(srcRoot, smTask, { baseCommit: baseShaA });
+
+      // Layout B: Harbor dir with unpinned FROM that must be repinned to o-frame.json digest
+      const harborSrc = join(srcRoot, harborTask.id);
+      mkdirSync(join(harborSrc, "environment"), { recursive: true });
+      mkdirSync(join(harborSrc, "tests"), { recursive: true });
+      writeFileSync(join(harborSrc, "instruction.md"), "Harbor task prompt\n");
+      writeFileSync(join(harborSrc, "task.toml"), "[agent]\ntimeout_sec = 1800\n[verifier]\ntimeout_sec = 600\n[environment]\ncpus = 2\nmemory = '8G'\nstorage = '16G'\n");
+      writeFileSync(join(harborSrc, "environment/Dockerfile"), "FROM docker.io/swerebench/harbor-base:latest\nWORKDIR /testbed\nRUN echo ok\n");
+      writeFileSync(join(harborSrc, "tests/test.sh"), "#!/bin/sh\necho 1 > /logs/verifier/reward.txt\n");
+
+      const opts = { runtimeStages: "# runtime stage", runtimeCopy: "RUN echo runtime-copy\n", network: "allowlist" as const };
+      const destA = join(tmp, "out-tasks", smTask.id);
+      materializeMultiLang(srcRoot, smTask, destA, opts);
+      const envDfA = readFileSync(join(destA, "environment/Dockerfile"), "utf8");
+      expect(envDfA).toContain("FROM " + imageRef);
+      expect(envDfA).toContain("RUN echo runtime-copy");
+      expect(readFileSync(join(destA, "tests/Dockerfile"), "utf8")).toContain("FROM " + imageRef);
+      expect(existsSync(join(destA, "tests/grade.py"))).toBe(true);
+      expect(existsSync(join(destA, "tests/test.sh"))).toBe(true);
+
+      const rewardPath = join(logsDir, "reward.txt");
+      const emptyPatchPath = join(tmp, "empty-model.patch");
+      writeFileSync(emptyPatchPath, "");
+      const fixPatchPath = join(tmp, "fix-model.patch");
+      writeFileSync(fixPatchPath, "diff --git a/app.txt b/app.txt\n--- a/app.txt\n+++ b/app.txt\n@@ -1 +1 @@\n-broken\n+fixed\n");
+      const runGrade = (patchPath = emptyPatchPath) =>
+        spawnSync("python3", [join(destA, "tests/grade.py")], {
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            LANEB_TESTS_DIR: join(destA, "tests"),
+            LANEB_REPO_DIR: repoDir,
+            LANEB_WORK_DIR: repoDir,
+            LANEB_REWARD_PATH: rewardPath,
+            LANEB_MODEL_PATCH: patchPath,
+          },
+        });
+
+      // Missing model.patch must fail closed without writing reward.txt (distinct from a present 0-byte empty submission)
+      const missingRun = runGrade(join(tmp, "absent-model.patch"));
+      expect(missingRun.status).toBe(1);
+      expect(missingRun.stderr).toContain("missing required model.patch");
+      expect(existsSync(rewardPath)).toBe(false);
+
+      const failRun = runGrade();
+      expect(failRun.status).toBe(0);
+      expect(readFileSync(rewardPath, "utf8").trim()).toBe("0");
+
+      rmSync(join(repoDir, "run_tests.sh"), { force: true });
+      const passRun = runGrade(fixPatchPath);
+      expect(passRun.status).toBe(0);
+      expect(readFileSync(rewardPath, "utf8").trim()).toBe("1");
+
+      // Layout B repins FROM to o-frame.json digest
+      const destB = join(tmp, "out-tasks", harborTask.id);
+      materializeMultiLang(srcRoot, harborTask, destB, opts);
+      const envDfB = readFileSync(join(destB, "environment/Dockerfile"), "utf8");
+      expect(envDfB).toContain("@" + harborTask.digest);
+      expect(envDfB).not.toContain(":latest");
+      expect(readFileSync(join(destB, "tests/Dockerfile"), "utf8")).toContain("@" + harborTask.digest);
+
+      // Refuses missing source dir or bad digest
+      expect(() => materializeMultiLang(srcRoot, { ...smTask, id: "missing__task-1" }, join(tmp, "out-tasks/missing"), opts)).toThrow(/does not exist/);
+      expect(() => materializeMultiLang(srcRoot, { ...smTask, digest: "not-a-sha" }, join(tmp, "out-tasks/bad"), opts)).toThrow(/not a sha256 digest/);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("materializeMultiLang enforces report freshness, rebuild failure, split-Rust fix-tests.patch/fix-source.patch, and /testbed/repo WORKDIR rewrite", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "w50-mat-guards-"));
+    try {
+      const poolList = loadMultiLangPool(join(REPO, MULTILANG_POOL_FILE), MULTILANG_POOL_SHA256);
+      const pool = new Map(poolList.map((u) => [u.id, u]));
+      const spec = pinnedV2TaskSet();
+      const reportTask = pool.get(spec.run[0]!)!;
+      const rustTask = poolList.find((u) => u.language === "rust" && spec.run.includes(u.id))!;
+
+      const srcRoot = join(tmp, "src");
+      const opts = {
+        runtimeStages: "# runtime stage",
+        runtimeCopy: "WORKDIR /testbed\nRUN echo codex-setup\n",
+        network: "allowlist" as const,
+      };
+
+      const repoA = join(tmp, "repo-report");
+      mkdirSync(join(repoA, "reports"), { recursive: true });
+      const gitA = (args: string[]) => {
+        const r = spawnSync("git", ["-C", repoA, ...args], {
+          encoding: "utf8",
+          env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@e", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@e" },
+        });
+        expect(r.status).toBe(0);
+        return r.stdout.trim();
+      };
+      gitA(["init", "-q"]);
+      writeFileSync(join(repoA, ".gitignore"), "build_ok\nwrite_fresh\n");
+      // Plant a tracked stale passing report with an older mtime so rm_untracked leaves it and mv-aside must refuse it
+      writeFileSync(join(repoA, "reports/out.txt"), "PASS:test_existing\nPASS:test_bug_fixed\n");
+      gitA(["add", ".gitignore", "reports/out.txt"]);
+      gitA(["commit", "-q", "-m", "base"]);
+      const baseShaReport = gitA(["rev-parse", "HEAD"]);
+      writeFileSync(join(repoA, "build_ok"), "ok\n");
+
+      // 1. Report freshness + /testbed/repo WORKDIR rewrite + real SmUnit oracle.rebuild_rule { applies: boolean }
+      makeSmUnitFixture(srcRoot, reportTask, {
+        repoDir: "/testbed/repo",
+        workDir: "/testbed/repo",
+        baseCommit: baseShaReport,
+        commands: {
+          rebuild: ["test -f build_ok"],
+          test: ["if [ -f write_fresh ]; then mkdir -p reports && printf 'PASS:test_existing\nPASS:test_bug_fixed\n' > reports/out.txt; fi"],
+          print: ["cat reports/out.txt"],
+        },
+        oracle: { verdict: "kept", f2p_ok: true, f2p: ["test_bug_fixed"], rebuild_rule: { applies: true, fixed_rebuild_exits: [[0]] } },
+        testPatch: "",
+      });
+      const destReport = join(tmp, "out-report");
+      const resReport = materializeMultiLang(srcRoot, reportTask, destReport, opts);
+      expect(resReport.repoDir).toBe("/testbed/repo");
+      const envDf = readFileSync(join(destReport, "environment/Dockerfile"), "utf8");
+      expect(envDf).toContain("WORKDIR /testbed/repo");
+      expect(envDf).not.toMatch(/^WORKDIR \/testbed\s*$/m);
+      expect(envDf).toContain("ENV LANEB_REPO_DIR=/testbed/repo");
+      expect(envDf).toContain("/etc/laneb-repo-dir");
+      const testDf = readFileSync(join(destReport, "tests/Dockerfile"), "utf8");
+      expect(testDf).toContain("WORKDIR /testbed/repo");
+      expect(testDf).toContain("COPY test.sh run_eval.sh eval_spec.json grade.py parser.py test.patch /tests/");
+      const past = new Date(Date.now() - 120_000);
+      utimesSync(join(repoA, "reports/out.txt"), past, past);
+
+      const rewardA = join(tmp, "reward-report.txt");
+      const emptyPatchA = join(tmp, "empty-report.patch");
+      writeFileSync(emptyPatchA, "");
+      const runGradeA = () =>
+        spawnSync("python3", [join(destReport, "tests/grade.py")], {
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            LANEB_TESTS_DIR: join(destReport, "tests"),
+            LANEB_REPO_DIR: repoA,
+            LANEB_WORK_DIR: repoA,
+            LANEB_REWARD_PATH: rewardA,
+            LANEB_MODEL_PATCH: emptyPatchA,
+          },
+        });
+
+      // Stale report alone must yield reward 0 (no_fresh_report)
+      const staleRun = runGradeA();
+      expect(staleRun.status).toBe(0);
+      expect(readFileSync(rewardA, "utf8").trim()).toBe("0");
+      expect(staleRun.stderr).toContain("no_fresh_report");
+
+      // Rebuild failure must yield reward 0 even if test would write a fresh passing report
+      writeFileSync(join(repoA, "write_fresh"), "1\n");
+      rmSync(join(repoA, "build_ok"));
+      const badBuildRun = runGradeA();
+      expect(badBuildRun.status).toBe(0);
+      expect(readFileSync(rewardA, "utf8").trim()).toBe("0");
+      expect(badBuildRun.stderr).toContain("rebuild_failed");
+
+      // Clean rebuild + fresh report must yield reward 1
+      writeFileSync(join(repoA, "build_ok"), "ok\n");
+      const freshRun = runGradeA();
+      expect(freshRun.status).toBe(0);
+      expect(readFileSync(rewardA, "utf8").trim()).toBe("1");
+
+      // Exempt rebuild_rule ({ applies: false }) allows fresh passing report to earn 1 even when rebuild exits non-zero
+      const exemptRoot = join(tmp, "src-exempt");
+      makeSmUnitFixture(exemptRoot, reportTask, {
+        repoDir: "/testbed/repo",
+        workDir: "/testbed/repo",
+        baseCommit: baseShaReport,
+        commands: {
+          rebuild: ["test -f build_ok"],
+          test: ["mkdir -p reports && printf 'PASS:test_existing\nPASS:test_bug_fixed\n' > reports/out.txt"],
+          print: ["cat reports/out.txt"],
+        },
+        oracle: { verdict: "kept", f2p_ok: true, f2p: ["test_bug_fixed"], rebuild_rule: { applies: false, fixed_rebuild_exits: [[1]] } },
+        testPatch: "",
+      });
+      const destExempt = join(tmp, "out-exempt");
+      materializeMultiLang(exemptRoot, reportTask, destExempt, opts);
+      rmSync(join(repoA, "build_ok"), { force: true });
+      const exemptRun = spawnSync("python3", [join(destExempt, "tests/grade.py")], {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          LANEB_TESTS_DIR: join(destExempt, "tests"),
+          LANEB_REPO_DIR: repoA,
+          LANEB_WORK_DIR: repoA,
+          LANEB_REWARD_PATH: rewardA,
+          LANEB_MODEL_PATCH: emptyPatchA,
+        },
+      });
+      expect(exemptRun.status).toBe(0);
+      expect(readFileSync(rewardA, "utf8").trim()).toBe("1");
+
+      // Unprepared sm-unit.v1 with empty repo_dir/work_dir and FROM-only Dockerfile must fail closed;
+      // prepared sm-unit.v1 with explicit repo_dir/work_dir (even with FROM-only Dockerfile) or explicit Dockerfile WORKDIR succeeds
+      const unprepRoot = join(tmp, "src-unprep");
+      makeSmUnitFixture(unprepRoot, reportTask, { repoDir: "", workDir: "", dockerfile: "FROM docker.io/swerebench/multilang-" + reportTask.language + "@" + reportTask.digest + "\n" });
+      expect(() => materializeMultiLang(unprepRoot, reportTask, join(tmp, "out-unprep"), opts)).toThrow(/repo_dir\/work_dir are empty/);
+
+      const fromOnlyPreparedRoot = join(tmp, "src-fromonly-prepared");
+      makeSmUnitFixture(fromOnlyPreparedRoot, reportTask, { repoDir: "/testbed/repo", workDir: "/testbed/repo", dockerfile: "FROM docker.io/swerebench/multilang-" + reportTask.language + "@" + reportTask.digest + "\n" });
+      const destFromOnly = join(tmp, "out-fromonly-prepared");
+      const resFromOnly = materializeMultiLang(fromOnlyPreparedRoot, reportTask, destFromOnly, opts);
+      expect(resFromOnly.repoDir).toBe("/testbed/repo");
+      expect(readFileSync(join(destFromOnly, "environment/Dockerfile"), "utf8")).toContain("WORKDIR /testbed/repo");
+      expect(readFileSync(join(destFromOnly, "environment/Dockerfile"), "utf8")).toContain("/etc/laneb-base-commit");
+
+      const explicitWdRoot = join(tmp, "src-explicit-wd");
+      makeSmUnitFixture(explicitWdRoot, reportTask, { repoDir: "", workDir: "", dockerfile: "FROM docker.io/swerebench/multilang-" + reportTask.language + "@" + reportTask.digest + "\nWORKDIR /testbed/repo\n" });
+      const destExplicitWd = join(tmp, "out-explicit-wd");
+      expect(materializeMultiLang(explicitWdRoot, reportTask, destExplicitWd, opts).repoDir).toBe("/testbed/repo");
+
+      // Isolated quick/laneb/ deployment (matching host-up) loads l1.ts host-status without any import outside quick/laneb/
+      const isoTmp = join(tmp, "isolated-deploy");
+      const isoLaneb = join(isoTmp, "laneb");
+      const isoHostRoot = join(isoTmp, "hostroot");
+      mkdirSync(join(isoHostRoot, "ledger"), { recursive: true });
+      mkdirSync(join(isoHostRoot, "work"), { recursive: true });
+      writeFileSync(join(isoHostRoot, "host.env"), "LEDGER_PORT=59999\n");
+      cpSync(join(REPO, "quick/laneb"), isoLaneb, { recursive: true });
+      const isoRun = spawnSync(process.execPath, [join(isoLaneb, "l1/l1.ts"), "host-status", isoHostRoot], {
+        cwd: isoTmp,
+        encoding: "utf8",
+      });
+      if (isoRun.status !== 0) throw new Error("isolated quick/laneb host-status failed: " + isoRun.stderr + isoRun.stdout);
+      expect(isoRun.stderr).not.toContain("Cannot find module");
+      expect(JSON.parse(isoRun.stdout.trim())).toMatchObject({ bound: null, parts: {} });
+
+      // Rejected / empty-f2p oracle must be refused rather than falling back to dataset tests.f2p
+      const badOracleRoot = join(tmp, "src-bad-oracle");
+      makeSmUnitFixture(badOracleRoot, reportTask, {
+        oracle: { verdict: "E_SM_ORACLE_UNSTABLE", f2p_ok: false, f2p: [] },
+      });
+      expect(() => materializeMultiLang(badOracleRoot, reportTask, join(tmp, "out-bad-oracle"), opts)).toThrow(/refusing rejected unit/);
+      const emptyOracleRoot = join(tmp, "src-empty-oracle");
+      makeSmUnitFixture(emptyOracleRoot, reportTask, {
+        oracle: { verdict: "kept", f2p_ok: true, f2p: [] },
+      });
+      expect(() => materializeMultiLang(emptyOracleRoot, reportTask, join(tmp, "out-empty-oracle"), opts)).toThrow(/empty f2p set/);
+
+      // Harbor-layout nested /testbed/repo must propagate into tests/test.sh APPLY_BLOCK, tests/Dockerfile, and solution/solve.sh
+      const harborNestedRoot = join(tmp, "src-harbor-nested");
+      const harborNestedTask = pool.get(spec.pilot[1]!)!;
+      const harborNestedDir = join(harborNestedRoot, harborNestedTask.id);
+      mkdirSync(join(harborNestedDir, "environment"), { recursive: true });
+      mkdirSync(join(harborNestedDir, "tests"), { recursive: true });
+      mkdirSync(join(harborNestedDir, "solution"), { recursive: true });
+      writeFileSync(join(harborNestedDir, "instruction.md"), "Nested Harbor task\n");
+      writeFileSync(join(harborNestedDir, "task.toml"), "[agent]\ntimeout_sec = 1800\n[verifier]\ntimeout_sec = 600\n");
+      writeFileSync(join(harborNestedDir, "environment/Dockerfile"), "FROM docker.io/swerebench/nested:latest\nWORKDIR /testbed/repo\n");
+      writeFileSync(join(harborNestedDir, "tests/test.sh"), "#!/bin/bash\necho 1 > /logs/verifier/reward.txt\n");
+      writeFileSync(join(harborNestedDir, "solution/solve.sh"), "#!/bin/bash\necho fixed > app.txt\n");
+      const destHarborNested = join(tmp, "out-harbor-nested");
+      const resHarborNested = materializeMultiLang(harborNestedRoot, harborNestedTask, destHarborNested, opts);
+      expect(resHarborNested.repoDir).toBe("/testbed/repo");
+      expect(readFileSync(join(destHarborNested, "tests/test.sh"), "utf8")).toContain("cd /testbed/repo");
+      expect(readFileSync(join(destHarborNested, "tests/test.sh"), "utf8")).not.toContain("cd /testbed\n");
+      expect(readFileSync(join(destHarborNested, "tests/Dockerfile"), "utf8")).toContain("WORKDIR /testbed/repo");
+      expect(readFileSync(join(destHarborNested, "solution/solve.sh"), "utf8")).toContain("cd /testbed/repo");
+      expect(applyBlock("/testbed/repo")).toContain("cd /testbed/repo");
+
+      // Payload digest must be model-agnostic across Claude Code vs Codex TASK_SETUP runtimeCopy
+      const destClaudeRuntime = join(tmp, "out-digest-claude");
+      const destCodexRuntime = join(tmp, "out-digest-codex");
+      const mClaude = materializeMultiLang(srcRoot, reportTask, destClaudeRuntime, {
+        runtimeStages: "# claude-stage",
+        runtimeCopy: "RUN echo claude-runtime\n",
+        network: "allowlist",
+      });
+      const mCodex = materializeMultiLang(srcRoot, reportTask, destCodexRuntime, {
+        runtimeStages: "# codex-stage",
+        runtimeCopy: "WORKDIR /testbed\nRUN npm install -g @openai/codex@0.170.0\n",
+        network: "allowlist",
+      });
+      expect(mClaude.payloadDigest).toBe(mCodex.payloadDigest);
+
+      // 2. Split Rust unit: fix-tests.patch in verifier, fix-source.patch in oracle solution/fix.patch
+      const fixSourcePatch = [
+        "diff --git a/src.txt b/src.txt",
+        "--- a/src.txt",
+        "+++ b/src.txt",
+        "@@ -1 +1 @@",
+        "-broken",
+        "+fixed",
+        "",
+      ].join("\n");
+      const fixTestsPatch = [
+        "diff --git a/in_source_test.sh b/in_source_test.sh",
+        "new file mode 100755",
+        "--- /dev/null",
+        "+++ b/in_source_test.sh",
+        "@@ -0,0 +1,3 @@",
+        "+#!/bin/sh",
+        "+echo PASS:test_existing",
+        "+grep -qx 'fixed' src.txt && echo PASS:test_bug_fixed || echo FAIL:test_bug_fixed",
+        "",
+      ].join("\n");
+      const repoR = join(tmp, "repo-rust");
+      mkdirSync(repoR, { recursive: true });
+      const gitR = (args: string[]) => {
+        const r = spawnSync("git", ["-C", repoR, ...args], {
+          encoding: "utf8",
+          env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@e", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@e" },
+        });
+        expect(r.status).toBe(0);
+        return r.stdout.trim();
+      };
+      gitR(["init", "-q"]);
+      writeFileSync(join(repoR, "src.txt"), "broken\n");
+      gitR(["add", "src.txt"]);
+      gitR(["commit", "-q", "-m", "base"]);
+      const baseShaR = gitR(["rev-parse", "HEAD"]);
+
+      makeSmUnitFixture(srcRoot, rustTask, {
+        baseCommit: baseShaR,
+        commands: { rebuild: [], test: ["sh in_source_test.sh"], print: [] },
+        testPatch: "",
+        fixPatch: fixSourcePatch + fixTestsPatch,
+        fixSourcePatch,
+        fixTestsPatch,
+      });
+      const destRust = join(tmp, "out-rust");
+      materializeMultiLang(srcRoot, rustTask, destRust, opts);
+      expect(readFileSync(join(destRust, "tests/fix-tests.patch"), "utf8")).toBe(fixTestsPatch);
+      expect(readFileSync(join(destRust, "solution/fix.patch"), "utf8")).toBe(fixSourcePatch);
+      expect(readFileSync(join(destRust, "tests/Dockerfile"), "utf8")).toContain("fix-tests.patch /tests/");
+
+      const rewardR = join(tmp, "reward-rust.txt");
+      const emptyPatchR = join(tmp, "empty-rust.patch");
+      writeFileSync(emptyPatchR, "");
+      const baseRust = spawnSync("python3", [join(destRust, "tests/grade.py")], {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          LANEB_TESTS_DIR: join(destRust, "tests"),
+          LANEB_REPO_DIR: repoR,
+          LANEB_WORK_DIR: repoR,
+          LANEB_REWARD_PATH: rewardR,
+          LANEB_MODEL_PATCH: emptyPatchR,
+        },
+      });
+      expect(baseRust.status).toBe(0);
+      expect(readFileSync(rewardR, "utf8").trim()).toBe("0");
+
+      // Reset repo and apply oracle solution/fix.patch (fix-source.patch only) + verifier fix-tests.patch -> reward 1
+      gitR(["reset", "--hard", "-q"]);
+      gitR(["clean", "-fdq"]);
+      const oracleRust = spawnSync("python3", [join(destRust, "tests/grade.py")], {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          LANEB_TESTS_DIR: join(destRust, "tests"),
+          LANEB_REPO_DIR: repoR,
+          LANEB_WORK_DIR: repoR,
+          LANEB_REWARD_PATH: rewardR,
+          LANEB_MODEL_PATCH: join(destRust, "solution/fix.patch"),
+        },
+      });
+      expect(oracleRust.status).toBe(0);
+      expect(readFileSync(rewardR, "utf8").trim()).toBe("1");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("materializeMultiLang and prepare-run.ts authenticate payload digests, fail closed unpinned, and support /testbed/repo + auto repo_dir", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "w50-preprun-"));
+    try {
+      const poolList = loadMultiLangPool(join(REPO, MULTILANG_POOL_FILE), MULTILANG_POOL_SHA256);
+      const pool = new Map(poolList.map((u) => [u.id, u]));
+      const spec = pinnedV2TaskSet();
+      const tasks = spec.pilot.slice(0, 2);
+      const srcRoot = join(tmp, "multilang-src");
+      makeSmUnitFixture(srcRoot, pool.get(tasks[0]!)!, { repoDir: "/testbed/repo", workDir: "/testbed/repo" });
+      makeSmUnitFixture(srcRoot, pool.get(tasks[1]!)!, { repoDir: "/testbed", workDir: "/testbed" });
+
+      // Tampered unit.json file hash is rejected
+      const tamperedRoot = join(tmp, "tampered-src");
+      makeSmUnitFixture(tamperedRoot, pool.get(tasks[0]!)!);
+      writeFileSync(join(tamperedRoot, tasks[0]!, "harbor/instruction.md"), "TAMPERED\n");
+      expect(() =>
+        materializeMultiLang(tamperedRoot, pool.get(tasks[0]!)!, join(tmp, "out-tampered"), {
+          runtimeStages: "# s",
+          runtimeCopy: "RUN echo ok\n",
+          network: "allowlist",
+        }),
+      ).toThrow(/sha256 .* differs from unit\.json/);
+
+      const armDir = join(tmp, "arms");
+      mkdirSync(armDir, { recursive: true });
+      writeFileSync(join(armDir, "w50stub.tar"), "stub-tar-bytes");
+
+      // 1. Fails closed without MULTILANG_PAYLOAD_PINS + MULTILANG_PAYLOAD_PINS_SHA256 (even if ALLOW_UNPINNED_MULTILANG=1 is set)
+      expect(() => loadMultiLangPayloadPins({ ALLOW_UNPINNED_MULTILANG: "1" })).toThrow(/MULTILANG_PAYLOAD_PINS/);
+      const unpinnedFail = spawnSync(
+        process.execPath,
+        [join(REPO, "quick/laneb/runner/prepare-run.ts"), join(tmp, "run-fail"), "w50-fail", "claude-opus-5-5", "w50stub", armDir, "1", "1"],
+        {
+          cwd: REPO,
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            TASK_SET: "swerebench-multilang",
+            SWEREBENCH_MULTILANG: srcRoot,
+            TASKS: tasks.join(","),
+            ALLOW_UNREGISTERED_ARMS: "1",
+            ALLOW_UNPINNED_MULTILANG: "1",
+          },
+        },
+      );
+      expect(unpinnedFail.status).not.toBe(0);
+      expect(unpinnedFail.stderr).toContain("MULTILANG_PAYLOAD_PINS");
+      expect(existsSync(join(tmp, "run-fail/job.json"))).toBe(false);
+
+      // 2. Separate bootstrap extraction (--export-multilang-pins) writes ONLY pins JSON and never creates a launchable job
+      const pinsFile = join(tmp, "payload-pins.json");
+      const rExport = spawnSync(
+        process.execPath,
+        [join(REPO, "quick/laneb/runner/prepare-run.ts"), "--export-multilang-pins", pinsFile],
+        {
+          cwd: REPO,
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            SWEREBENCH_MULTILANG: srcRoot,
+            TASKS: tasks.join(","),
+          },
+        },
+      );
+      if (rExport.status !== 0) throw new Error("--export-multilang-pins failed: " + rExport.stderr + rExport.stdout);
+      const pinsSha = sha256File(pinsFile);
+      const exportedDoc = JSON.parse(readFileSync(pinsFile, "utf8"));
+      expect(Object.keys(exportedDoc.payload_digests).sort()).toEqual([...tasks].sort());
+
+      // 3. Pinned prepare-run on mixed batch sets repo_dir="auto" and records multilang_payload_pins_sha256
+      const runMixed = join(tmp, "run-mixed");
+      const rMixed = spawnSync(
+        process.execPath,
+        [join(REPO, "quick/laneb/runner/prepare-run.ts"), runMixed, "w50-mixed", "claude-opus-5-5", "w50stub", armDir, "1", "1"],
+        {
+          cwd: REPO,
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            TASK_SET: "swerebench-multilang",
+            SWEREBENCH_MULTILANG: srcRoot,
+            TASKS: tasks.join(","),
+            ALLOW_UNREGISTERED_ARMS: "1",
+            MULTILANG_PAYLOAD_PINS: pinsFile,
+            MULTILANG_PAYLOAD_PINS_SHA256: pinsSha,
+          },
+        },
+      );
+      if (rMixed.status !== 0) throw new Error("prepare-run mixed failed: " + rMixed.stderr + rMixed.stdout);
+      const jobMixed = JSON.parse(readFileSync(join(runMixed, "job.json"), "utf8"));
+      const manifestMixed = JSON.parse(readFileSync(join(runMixed, "manifest.json"), "utf8"));
+      expect(jobMixed.agents[0].kwargs.repo_dir).toBe("auto");
+      expect(manifestMixed.multilang_payload_pins_sha256).toBe(pinsSha);
+      for (const id of tasks) {
+        expect(manifestMixed.tasks[id].payloadDigest).toBe(multiLangPayloadDigest(join(runMixed, "tasks", id)));
+      }
+      // L1 launch guard accepts verified manifest and rejects unpinned or mismatched manifests
+      expect(() => checkMultiLangPartManifest(runMixed, pinsSha)).not.toThrow();
+      expect(() => checkMultiLangPartManifest(runMixed, "0".repeat(64))).toThrow(/does not match frozen plan pin/);
+      const badPart = join(tmp, "bad-unpinned-part");
+      mkdirSync(badPart, { recursive: true });
+      writeFileSync(join(badPart, "manifest.json"), JSON.stringify({ multilang_unpinned: true }));
+      expect(() => checkMultiLangPartManifest(badPart)).toThrow(/multilang_unpinned/);
+
+      // 4. Embedded payload_digests in a v2 task-set manifest bind Profile.payloadPins and plan.inputs['week:multilang_payload_pins_sha256']
+      const embeddedManifestPath = join(tmp, "embedded-v2.json");
+      const baseV2 = JSON.parse(readFileSync(join(REPO, CHANGE8, "task-set-v2.json"), "utf8"));
+      const allDigests: Record<string, string> = {};
+      for (const id of [...baseV2.run, ...baseV2.pilot]) allDigests[id] = exportedDoc.payload_digests[id] ?? ("sha256:" + "a".repeat(64));
+      writeFileSync(embeddedManifestPath, JSON.stringify({ ...baseV2, payload_digests: allDigests }, null, 2) + "\n");
+      const embeddedSha = sha256File(embeddedManifestPath);
+      const prof = profileFor("ws-2026-12-11-1", makeWeek({ task_set: "v2", task_set_file: embeddedManifestPath, task_set_sha256: embeddedSha }));
+      expect(prof.payloadPins).toEqual({ file: embeddedManifestPath, sha256: embeddedSha });
+      const planInputs: Record<string, string> = {};
+      prof.parts("ws-2026-12-11-1", () => "", planInputs);
+      expect(planInputs["week:multilang_payload_pins_sha256"]).toBe(embeddedSha);
+
+      // 5. Pinned prepare-run on homogeneous /testbed/repo batch sets repo_dir="/testbed/repo"
+      const runPinned = join(tmp, "run-pinned");
+      const rPinned = spawnSync(
+        process.execPath,
+        [join(REPO, "quick/laneb/runner/prepare-run.ts"), runPinned, "w50-pinned", "claude-opus-5-5", "w50stub", armDir, "1", "1"],
+        {
+          cwd: REPO,
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            TASK_SET: "swerebench-multilang",
+            SWEREBENCH_MULTILANG: srcRoot,
+            TASKS: tasks[0]!,
+            ALLOW_UNREGISTERED_ARMS: "1",
+            MULTILANG_PAYLOAD_PINS: pinsFile,
+            MULTILANG_PAYLOAD_PINS_SHA256: pinsSha,
+          },
+        },
+      );
+      if (rPinned.status !== 0) throw new Error("prepare-run pinned failed: " + rPinned.stderr + rPinned.stdout);
+      const jobSingle = JSON.parse(readFileSync(join(runPinned, "job.json"), "utf8"));
+      const manifestSingle = JSON.parse(readFileSync(join(runPinned, "manifest.json"), "utf8"));
+      expect(jobSingle.agents[0].kwargs.repo_dir).toBe("/testbed/repo");
+      expect(manifestSingle.multilang_payload_pins_sha256).toBe(pinsSha);
+
+      // 4. Re-generating unit.json with a changed instruction (same container digest!) is caught by MULTILANG_PAYLOAD_PINS
+      makeSmUnitFixture(srcRoot, pool.get(tasks[0]!)!, { repoDir: "/testbed/repo", workDir: "/testbed/repo", instruction: "Changed prompt\n" });
+      const rTamperedPin = spawnSync(
+        process.execPath,
+        [join(REPO, "quick/laneb/runner/prepare-run.ts"), join(tmp, "run-tampered"), "w50-tampered", "claude-opus-5-5", "w50stub", armDir, "1", "1"],
+        {
+          cwd: REPO,
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            TASK_SET: "swerebench-multilang",
+            SWEREBENCH_MULTILANG: srcRoot,
+            TASKS: tasks[0]!,
+            ALLOW_UNREGISTERED_ARMS: "1",
+            MULTILANG_PAYLOAD_PINS: pinsFile,
+            MULTILANG_PAYLOAD_PINS_SHA256: pinsSha,
+          },
+        },
+      );
+      expect(rTamperedPin.status).not.toBe(0);
+      expect(rTamperedPin.stderr).toContain("canonical payload digest");
+
+      // 5. laneb_weekly_immunity.py patch export script exports from /testbed/repo via marker, fails non-zero on missing git dir, and read.ts classifies failed patch export as infra
+      const pyTest = spawnSync(
+        "python3",
+        [
+          "-c",
+          [
+            "import pathlib, subprocess, sys, tempfile",
+            "sys.path.insert(0, 'quick/laneb/runner/agent')",
+            "import laneb_weekly_immunity as m",
+            "s_auto = m.weekly_export_patch_script('auto')",
+            "assert 'set -e' in s_auto and '/etc/laneb-repo-dir' in s_auto and '/testbed/repo' in s_auto",
+            "s_repo = m.weekly_export_patch_script('/testbed/repo')",
+            "assert '/testbed/repo' in s_repo and 'exit 2' in s_repo",
+            "assert m.patch_export_failure({'patch': {'event': 'patch', 'rc': 2, 'stderr': 'missing'}}) is not None",
+            "assert m.patch_export_failure({'patch': {'event': 'patch', 'error': 'boom'}}) == 'boom'",
+            "assert m.patch_export_failure({'patch': {'event': 'patch', 'rc': 0, 'bytes': '12'}}) is None",
+            "assert m.patch_export_failure({'patch': {'event': 'patch', 'skipped': 'container state'}}) is None",
+            "with tempfile.TemporaryDirectory() as td:",
+            "    base = pathlib.Path(td)",
+            "    repo = base / 'testbed' / 'repo'",
+            "    repo.mkdir(parents=True)",
+            "    env = {'PATH': '/usr/bin:/bin', 'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@e', 'GIT_COMMITTER_NAME': 't', 'GIT_COMMITTER_EMAIL': 't@e'}",
+            "    subprocess.run(['git', '-C', str(repo), 'init', '-q'], check=True, env=env)",
+            "    (repo / 'f.txt').write_text('old' + chr(10))",
+            "    subprocess.run(['git', '-C', str(repo), 'add', 'f.txt'], check=True, env=env)",
+            "    subprocess.run(['git', '-C', str(repo), 'commit', '-q', '-m', 'base'], check=True, env=env)",
+            "    marker = base / 'laneb-repo-dir'",
+            "    marker.write_text(str(repo) + chr(10))",
+            "    cap = subprocess.run(['sh', '-c', m.weekly_capture_base_commit_script('auto', str(marker))], capture_output=True, text=True)",
+            "    assert cap.returncode == 0 and len(cap.stdout.strip()) == 40, (cap.returncode, cap.stdout, cap.stderr)",
+            "    base_sha = cap.stdout.strip()",
+            "    (repo / 'f.txt').write_text('new' + chr(10))",
+            "    art = base / 'artifacts'",
+            "    ok = subprocess.run(['sh', '-c', m.weekly_export_patch_script('auto', str(art), str(marker), base_commit=base_sha)], capture_output=True, text=True)",
+            "    assert ok.returncode == 0, ok.stderr",
+            "    uncommitted_patch = (art / 'model.patch').read_text()",
+            "    assert '+new' in uncommitted_patch and '-old' in uncommitted_patch",
+            "    # Subject commits its fix cleanly: HEAD advances, working tree is clean, export against captured base_sha must match byte-for-byte",
+            "    subprocess.run(['git', '-C', str(repo), 'add', 'f.txt'], check=True, env=env)",
+            "    subprocess.run(['git', '-C', str(repo), 'commit', '-q', '-m', 'agent fix'], check=True, env=env)",
+            "    art2 = base / 'artifacts-committed'",
+            "    ok2 = subprocess.run(['sh', '-c', m.weekly_export_patch_script('auto', str(art2), str(marker), base_commit=base_sha)], capture_output=True, text=True)",
+            "    assert ok2.returncode == 0, ok2.stderr",
+            "    committed_patch = (art2 / 'model.patch').read_text()",
+            "    assert committed_patch == uncommitted_patch, (committed_patch, uncommitted_patch)",
+            "    # Fallback to base_commit_file (/etc/laneb-base-commit) also captures committed fix",
+            "    base_file = base / 'laneb-base-commit'",
+            "    base_file.write_text(base_sha + chr(10))",
+            "    art3 = base / 'artifacts-basefile'",
+            "    ok3 = subprocess.run(['sh', '-c', m.weekly_export_patch_script('auto', str(art3), str(marker), base_commit_file=str(base_file))], capture_output=True, text=True)",
+            "    assert ok3.returncode == 0, ok3.stderr",
+            "    assert (art3 / 'model.patch').read_text() == uncommitted_patch",
+            "    empty = base / 'not-a-repo'",
+            "    empty.mkdir()",
+            "    bad = subprocess.run(['sh', '-c', m.weekly_export_patch_script(str(empty), str(art), str(base / 'no-marker'))], capture_output=True, text=True)",
+            "    assert bad.returncode == 2, (bad.returncode, bad.stderr)",
+          ].join("\n"),
+        ],
+        { cwd: REPO, encoding: "utf8" },
+      );
+      if (pyTest.status !== 0) throw new Error("pyTest failed: " + pyTest.stderr + pyTest.stdout);
+
+      // read.ts refuses to grade a trial whose laneb-summary.json recorded patch export failure (even if reward is 1)
+      const trialDir = join(tmp, "trial-patch-fail");
+      mkdirSync(join(trialDir, "evaluator"), { recursive: true });
+      writeFileSync(join(trialDir, "config.json"), JSON.stringify({ agent: { name: "laneb-weekly-claude", kwargs: { arm: "candidate", upstream_model: MODELS.opus.id } }, task: { path: "/t/" + tasks[0] } }));
+      writeFileSync(join(trialDir, "result.json"), JSON.stringify({ trial_name: "t-patch-fail", verifier_result: { rewards: { reward: 1 } } }));
+      writeFileSync(join(trialDir, "evaluator/laneb-summary.json"), JSON.stringify({ patch: { event: "patch", rc: 2, bytes: "", stderr: "no git repo" }, session: { ok_responses: 3 } }));
+      const row = claudeWeeklyRow(trialDir, { part: "p1", sessions: new Map([["t-patch-fail", [{ ok_responses: 3, spent_micros: 1000 }]]]), home: "/root" });
+      expect(row?.outcome).toBe("infra");
+      expect(row?.pass).toBe(false);
+      expect(row?.reason).toContain("patch export failed (rc=2)");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("OpenRouter max(token_cost, provider_cost_usd) settlement floor in proxy.ts", () => {
+  test("pure helpers enforce the floor on OpenRouter routes only", () => {
+    expect(providerCostMicros(0.0123451)).toBe(12_346);
+    expect(providerCostMicros(0)).toBe(0);
+    expect(providerCostMicros(null)).toBe(0);
+    expect(providerCostMicros(-1)).toBe(0);
+    expect(providerCostMicros(Number.NaN)).toBe(0);
+
+    expect(isOpenRouterRoute("openrouter", { base_url: "https://example.com" })).toBe(true);
+    expect(isOpenRouterRoute("or-custom", { base_url: "https://openrouter.ai/api" })).toBe(true);
+    expect(isOpenRouterRoute("or-sub", { base_url: "https://api.openrouter.ai/v1" })).toBe(true);
+    expect(isOpenRouterRoute("anthropic", { base_url: "https://api.anthropic.com" })).toBe(false);
+    expect(isOpenRouterRoute("openai", { base_url: "https://api.openai.com" })).toBe(false);
+
+    const price: Price = { input: 1, output: 5, cache_write_5m: 1, cache_write_1h: 1, cache_read: 0.1 };
+    const u = { input_tokens: 500, output_tokens: 100, cache_creation_input_tokens: 0, cache_creation_1h_input_tokens: 0, cache_read_input_tokens: 0 };
+    expect(settledCostMicros(u, { price_per_mtok: price }, 0.05, true)).toBe(50_000);
+    expect(settledCostMicros(u, { price_per_mtok: price }, 0.0002, true)).toBe(1_000);
+    expect(settledCostMicros(u, { price_per_mtok: price }, 0.05, false)).toBe(1_000);
+  });
+
+  test("live loopback proxy settles max(token_cost, provider_cost_usd) for OpenRouter SSE, JSON, Responses, and truncated streams while leaving Anthropic untouched", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "w50-proxy-"));
+    const settledCalls: { trial: string; usd_micros: number }[] = [];
+    const ledger = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        const url = new URL(req.url);
+        const body = (await req.json()) as { id: string; usd_micros?: number; meta?: { trial?: string } };
+        if (url.pathname === "/reserve") return Response.json({ ok: true, id: body.id });
+        if (url.pathname === "/settle") {
+          settledCalls.push({ trial: String(body.meta?.trial ?? body.id), usd_micros: Number(body.usd_micros) });
+          return Response.json({ ok: true });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    let mode = "or-sse-high";
+    const upstream = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (mode === "or-sse-high" || mode === "or-sse-low" || mode === "anth-sse-high") {
+          const cost = mode === "or-sse-low" ? 0.00001 : 0.25;
+          const sse = [
+            "event: message_start",
+            'data: {"type":"message_start","message":{"usage":{"input_tokens":100,"output_tokens":10}}}',
+            "",
+            "event: message_delta",
+            'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":100,"cost":' + cost + "}}",
+            "",
+            "event: message_stop",
+            'data: {"type":"message_stop"}',
+            "",
+            "",
+          ].join("\n");
+          return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+        }
+        if (mode === "or-json-high") {
+          return Response.json({ id: "msg_1", usage: { input_tokens: 100, output_tokens: 50, cost: 0.12 } });
+        }
+        if (mode === "or-responses-high" && url.pathname.endsWith("/responses")) {
+          const sse = [
+            "event: response.completed",
+            'data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":100,"output_tokens":50,"cost":0.18}}}',
+            "",
+            "",
+          ].join("\n");
+          return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+        }
+        if (mode === "or-sse-truncated-high") {
+          const sse = [
+            "event: message_start",
+            'data: {"type":"message_start","message":{"usage":{"input_tokens":100,"output_tokens":10,"cost":0.95}}}',
+            "",
+            "",
+          ].join("\n");
+          return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+        }
+        return Response.json({ error: "unexpected mode " + mode }, { status: 500 });
+      },
+    });
+
+    const logPath = join(tmp, "requests.jsonl");
+    const sessionsPath = join(tmp, "sessions.jsonl");
+    const price: Price = { input: 1, output: 5, cache_write_5m: 1, cache_write_1h: 1, cache_read: 0.1 };
+    const cfg: ProxyConfig = {
+      routes: {
+        openrouter: { base_url: "http://127.0.0.1:" + upstream.port, key_env: "W50_TEST_OR_KEY", auth: "bearer", count_tokens: "estimate" },
+        anthropic: { base_url: "http://127.0.0.1:" + upstream.port, key_env: "W50_TEST_ANTH_KEY", auth: "x-api-key", count_tokens: "estimate" },
+      },
+      models: {
+        "google/gemini-4-neon": { route: "openrouter", upstream_model: "google/gemini-4-neon-20261118", price_per_mtok: price, output_cap_tokens: 1000 },
+        "claude-opus-5-5": { route: "anthropic", upstream_model: "claude-opus-5-5", price_per_mtok: price },
+      },
+    };
+    const px = startProxy({
+      config: cfg,
+      dataHost: "127.0.0.1",
+      dataPort: 0,
+      controlPort: 0,
+      logPath,
+      sessionsPath,
+      ledgerUrl: "http://127.0.0.1:" + ledger.port,
+      globalCapMicros: 10_000_000,
+      env: { W50_TEST_OR_KEY: "sk-or-test", W50_TEST_ANTH_KEY: "sk-ant-test" },
+    });
+    try {
+      const open = async (trial: string, model: string, cap_usd = 0.5) => {
+        const res = await fetch("http://127.0.0.1:" + px.control.port + "/sessions", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ trial, model, cap_usd }),
+        });
+        expect(res.status).toBe(200);
+        return (await res.json()) as { id: string; token: string };
+      };
+      const close = async (id: string) => {
+        const res = await fetch("http://127.0.0.1:" + px.control.port + "/sessions/" + id + "/close", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ reason: "done" }),
+        });
+        expect(res.status).toBe(200);
+      };
+      const callMsg = (token: string, model: string, stream: boolean, path = "/v1/messages") =>
+        fetch("http://127.0.0.1:" + px.data.port + path, {
+          method: "POST",
+          headers: path.endsWith("/responses")
+            ? { "content-type": "application/json", authorization: "Bearer " + token }
+            : { "content-type": "application/json", "x-api-key": token },
+          body: JSON.stringify(
+            path.endsWith("/responses")
+              ? { model, max_output_tokens: 200, stream, input: "hi" }
+              : { model, max_tokens: 200, stream, messages: [{ role: "user", content: "hi" }] },
+          ),
+        });
+
+      mode = "or-sse-high";
+      const sA = await open("t-or-high", "google/gemini-4-neon");
+      expect((await (await callMsg(sA.token, "google/gemini-4-neon", true)).text()).length).toBeGreaterThan(0);
+      await close(sA.id);
+
+      mode = "or-sse-low";
+      const sB = await open("t-or-low", "google/gemini-4-neon");
+      expect((await (await callMsg(sB.token, "google/gemini-4-neon", true)).text()).length).toBeGreaterThan(0);
+      await close(sB.id);
+
+      mode = "or-json-high";
+      const sC = await open("t-or-json", "google/gemini-4-neon");
+      expect((await (await callMsg(sC.token, "google/gemini-4-neon", false)).text()).length).toBeGreaterThan(0);
+      await close(sC.id);
+
+      mode = "or-responses-high";
+      const sD = await open("t-or-resp", "google/gemini-4-neon");
+      expect((await (await callMsg(sD.token, "google/gemini-4-neon", true, "/v1/responses")).text()).length).toBeGreaterThan(0);
+      await close(sD.id);
+
+      // Case E: OpenRouter truncated SSE stream with provider_cost ($0.95 = 950_000) > cap ($0.50) -> next request refused (400 session_cap)
+      mode = "or-sse-truncated-high";
+      const sE = await open("t-or-trunc", "google/gemini-4-neon");
+      expect((await (await callMsg(sE.token, "google/gemini-4-neon", true)).text()).length).toBeGreaterThan(0);
+      const rCap = await callMsg(sE.token, "google/gemini-4-neon", true);
+      expect(rCap.status).toBe(400);
+      expect(await rCap.text()).toContain("session budget exhausted");
+      await close(sE.id);
+
+      mode = "anth-sse-high";
+      const sF = await open("t-anth", "claude-opus-5-5");
+      expect((await (await callMsg(sF.token, "claude-opus-5-5", true)).text()).length).toBeGreaterThan(0);
+      await close(sF.id);
+
+      const settledByTrial = Object.fromEntries(settledCalls.map((x) => [x.trial, x.usd_micros]));
+      expect(settledByTrial["t-or-high"]).toBe(250_000);
+      expect(settledByTrial["t-or-low"]).toBe(600);
+      expect(settledByTrial["t-or-json"]).toBe(120_000);
+      expect(settledByTrial["t-or-resp"]).toBe(180_000);
+      expect(settledByTrial["t-or-trunc"]).toBe(950_000);
+      expect(settledByTrial["t-anth"]).toBe(600);
+
+      const meterRows = readFileSync(logPath, "utf8")
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l) as Record<string, unknown>)
+        .filter((r) => r.event === "request");
+      const byTrial = (trial: string) => meterRows.find((r) => r.trial === trial)!;
+      expect(byTrial("t-or-high").cost_micros).toBe(250_000);
+      expect(byTrial("t-or-high").token_cost_micros).toBe(600);
+      expect(byTrial("t-or-high").provider_cost_micros).toBe(250_000);
+      expect(byTrial("t-or-high").provider_cost_usd).toBe(0.25);
+      expect(byTrial("t-or-low").cost_micros).toBe(600);
+      expect(byTrial("t-or-low").provider_cost_micros).toBe(10);
+      expect(byTrial("t-anth").cost_micros).toBe(600);
+      expect(byTrial("t-anth").provider_cost_micros).toBeUndefined();
+    } finally {
+      await px.stop();
+      upstream.stop(true);
+      ledger.stop(true);
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("PR #529 Pass-2 deferred guards and v2 end-to-end pipeline", () => {
+  test("loadTaskSetFile accepts real tb2 and swerebench-r3a4 _interface task ids and enforces max_dropped <= run.length - 3", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "w50-taskset-guards-"));
+    try {
+      const tb2Doc = JSON.parse(readFileSync(join(REPO, "quick/laneb/tasks/tasks.json"), "utf8")) as { main: { task_id: string }[] };
+      const tb2Run = tb2Doc.main.slice(0, 12).map((x) => x.task_id);
+      const tb2Pilot = tb2Doc.main.slice(12, 15).map((x) => x.task_id);
+      const tb2Path = join(tmp, "tb2.json");
+      writeFileSync(
+        tb2Path,
+        JSON.stringify({
+          schema: 1,
+          id: "v2",
+          record: "v2",
+          harness_task_set: "tb2",
+          area: "tb2-test",
+          run: tb2Run,
+          pilot: tb2Pilot,
+          parts: 3,
+          look_tasks: 6,
+          mdd_points: 10,
+          max_dropped: 9,
+          max_ungraded: { candidate: 3, stable: 3, none: 3 },
+        }),
+      );
+      const tb2Loaded = loadTaskSetFile(tb2Path, "v2");
+      expect(tb2Loaded.run).toEqual(tb2Run);
+      expect(tb2Loaded.maxDropped).toBe(9);
+
+      const badDropPath = join(tmp, "tb2-bad-drop.json");
+      writeFileSync(
+        badDropPath,
+        JSON.stringify({
+          schema: 1,
+          id: "v2",
+          record: "v2",
+          harness_task_set: "tb2",
+          area: "tb2-test",
+          run: tb2Run,
+          pilot: tb2Pilot,
+          parts: 3,
+          look_tasks: 6,
+          mdd_points: 10,
+          max_dropped: 10,
+          max_ungraded: { candidate: 3, stable: 3, none: 3 },
+        }),
+      );
+      expect(() => loadTaskSetFile(badDropPath, "v2")).toThrow(/at least 3 tasks must remain/);
+
+      const r3a4Doc = JSON.parse(readFileSync(join(REPO, "quick/laneb/tasks/swerebench-r3a4.json"), "utf8")) as { tasks: { task_id: string }[] };
+      const ifaceIds = r3a4Doc.tasks.map((x) => x.task_id).filter((id) => id.endsWith("_interface"));
+      expect(ifaceIds.length).toBeGreaterThan(0);
+      const r3a4Run = [ifaceIds[0]!, ...r3a4Doc.tasks.map((x) => x.task_id).filter((id) => id !== ifaceIds[0]).slice(0, 11)];
+      const r3a4Pilot = r3a4Doc.tasks.map((x) => x.task_id).filter((id) => !r3a4Run.includes(id)).slice(0, 3);
+      const r3a4Path = join(tmp, "r3a4-iface.json");
+      writeFileSync(
+        r3a4Path,
+        JSON.stringify({
+          schema: 1,
+          id: "v2",
+          record: "v2",
+          harness_task_set: "swerebench-r3a4",
+          area: "python-bugfix",
+          run: r3a4Run,
+          pilot: r3a4Pilot,
+          parts: 3,
+          look_tasks: 6,
+          mdd_points: 10,
+          max_dropped: 2,
+          max_ungraded: { candidate: 3, stable: 3, none: 3 },
+        }),
+      );
+      const r3a4Loaded = loadTaskSetFile(r3a4Path, "v2");
+      expect(r3a4Loaded.run[0]).toBe(ifaceIds[0]);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("reading() enforces explicit Sol effort on high-effort weeks, keeps historical low weeks compatible, and omits vs_none when 0 baseline pairs exist", () => {
+    const spec = pinnedV2TaskSet();
+    const mkRows = (solEffortField: string | undefined, includeNone: boolean): WeeklyRow[] => {
+      const rows: WeeklyRow[] = [];
+      let i = 0;
+      for (const task of spec.run) {
+        for (const wing of ["opus", "sol"] as const) {
+          for (const arm of ["candidate", "stable", "none"] as const) {
+            const reps = arm === "none" ? 1 : 3;
+            for (let k = 0; k < reps; k++) {
+              const isUngradedNone = !includeNone && arm === "none";
+              rows.push(
+                makeWeeklyRow({
+                  trial: "tr-" + ++i,
+                  task,
+                  wing,
+                  arm,
+                  outcome: isUngradedNone ? "infra" : "graded",
+                  pass: true,
+                  effort: wing === "sol" && !isUngradedNone ? solEffortField : undefined,
+                }),
+              );
+            }
+          }
+        }
+      }
+      return rows;
+    };
+
+    const baseOpts = { run: spec.run, dropped: [], seed: weekSeed("2026-12-11"), taskSet: spec, incomplete: [], flags: [], stoppedAt: null as null };
+
+    const missingHigh = reading({ ...baseOpts, rows: mkRows(undefined, true), model: "sol", expectedEffort: "high" });
+    expect(missingHigh.verdict).toBe("INCOMPLETE");
+    expect(missingHigh.incomplete_reason).toContain("missing a verified effort field");
+
+    const opusRead = reading({ ...baseOpts, rows: mkRows("high", true), model: "opus" });
+    const solRead = reading({ ...baseOpts, rows: mkRows("high", true), model: "sol", expectedEffort: "high" });
+    expect(opusRead.verdict).toBe("NO_CHANGE");
+    expect(solRead.verdict).toBe("NO_CHANGE");
+    expect(opusRead.stat.tasks).toBe(120);
+    expect(solRead.stat.tasks).toBe(120);
+    expect(opusRead.strata.length).toBe(8);
+
+    const histLow = reading({ ...baseOpts, rows: mkRows(undefined, true), model: "sol", expectedEffort: "low" });
+    expect(histLow.verdict).toBe("NO_CHANGE");
+
+    const specZeroNone = { ...spec, maxUngraded: { candidate: 36, stable: 36, none: 120 } };
+    const zeroRows = mkRows("high", false);
+    const opusZero = reading({ ...baseOpts, taskSet: specZeroNone, rows: zeroRows, model: "opus" });
+    const solZero = reading({ ...baseOpts, taskSet: specZeroNone, rows: zeroRows, model: "sol", expectedEffort: "high" });
+    expect(opusZero.verdict).toBe("NO_CHANGE");
+    expect(opusZero.none.pairs).toBe(0);
+    expect(opusZero.flags.some((f) => f.includes("candidate minus none"))).toBe(false);
+
+    const w = makeWeek({ task_set: "v2", task_set_file: CHANGE8 + "/task-set-v2.json", task_set_sha256: spec.sha256 });
+    const rec = weekRecord(
+      [
+        { model: "opus", r: opusZero },
+        { model: "sol", r: solZero },
+      ],
+      recordInput(w, "pass", specZeroNone).input,
+    );
+    expect("vs_none" in rec.models[MODELS.opus.id]!).toBe(false);
+    expect("vs_none" in rec.models[MODELS.sol.id]!).toBe(false);
+  });
+
+  test("profileFor threads week-bound sol_effort into attempt2.owed() using recorded Codex 0.170.0 rollout", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "w50-owed-"));
+    try {
+      // Recorded Codex 0.170.0 low-effort rollout fixture:
+      // Part s1-1 has Trial A (graded low-effort, absent from sessions.jsonl -> opened_at=null) and
+      // Trial B (never started -> no model response), while s1-1-relaunch ran 1 replacement.
+      // Under effort="low" (historical week), Trial A is graded so relaunch replaces Trial B -> 0 owed.
+      // Under effort="high" (W50 week), Trial A is misclassified as infra and consumes the relaunch slot -> 1 owed (Trial B).
+      const FX = join(import.meta.dir, "../scoring/fixtures/codex/sub");
+      const part1 = join(tmp, "s1-1");
+      const partRelaunch = join(tmp, "s1-1-relaunch");
+
+      const writeTrial = (base: string, trialName: string, responded: boolean) => {
+        const trialDir = join(base, "pulled/jobs/job1", trialName);
+        const ev = join(trialDir, "evaluator");
+        const rolloutDir = join(ev, "codex-sessions/2026/11/21");
+        mkdirSync(join(trialDir, "artifacts/logs/artifacts"), { recursive: true });
+        mkdirSync(rolloutDir, { recursive: true });
+        mkdirSync(join(base, "pulled/out"), { recursive: true });
+        writeFileSync(
+          join(trialDir, "config.json"),
+          JSON.stringify({
+            task: { path: "tasks/t1" },
+            agent: { name: "laneb-weekly-codex", kwargs: { arm: "cx-candidate", upstream_model: MODELS.sol.id } },
+          }),
+        );
+        writeFileSync(join(trialDir, "result.json"), JSON.stringify({ trial_name: trialName, verifier_result: responded ? { rewards: { reward: 1 } } : {} }));
+        writeFileSync(join(ev, "laneb-summary.json"), JSON.stringify({ session: { ok_responses: responded ? 1 : 0, usage: { input_tokens: 10, output_tokens: 5 } } }));
+        writeFileSync(join(trialDir, "artifacts/logs/artifacts/model.patch"), readFileSync(join(FX, "final.patch"), "utf8"));
+        if (responded) {
+          for (const f of readdirSync(join(FX, "codex-sessions/2026/11/21"))) {
+            writeFileSync(join(rolloutDir, f), readFileSync(join(FX, "codex-sessions/2026/11/21", f), "utf8"));
+          }
+        }
+      };
+
+      writeTrial(part1, "t1__a", true);
+      writeTrial(part1, "t1__b", false);
+      writeFileSync(join(part1, "pulled/out/proxy-sessions.jsonl"), "");
+      writeFileSync(
+        join(part1, "pulled/out/proxy-requests.jsonl"),
+        JSON.stringify({ event: "request", wire: "responses", trial: "t1__a", status: 200, reasoning_effort: "low" }) + "\n",
+      );
+
+      writeTrial(partRelaunch, "t1__r", true);
+      writeFileSync(join(partRelaunch, "pulled/out/proxy-sessions.jsonl"), JSON.stringify({ trial: "t1__r", ok_responses: 1, spent_micros: 1000, opened_at: "2026-12-11T12:05:00Z" }) + "\n");
+      writeFileSync(
+        join(partRelaunch, "pulled/out/proxy-requests.jsonl"),
+        JSON.stringify({ event: "request", wire: "responses", trial: "t1__r", status: 200, reasoning_effort: "low" }) + "\n",
+      );
+
+      // Verify buildWeeklyTable classifies Trial A as graded at low and infra at high
+      const lowRows = buildWeeklyTable({ jobs: [{ dir: join(part1, "pulled/jobs/job1"), part: "s1-1" }], sessions: [], expectedEffort: "low" });
+      const highRows = buildWeeklyTable({ jobs: [{ dir: join(part1, "pulled/jobs/job1"), part: "s1-1" }], sessions: [], expectedEffort: "high" });
+      expect(lowRows.find((r) => r.trial === "t1__a")?.outcome).toBe("graded");
+      expect(lowRows.find((r) => r.trial === "t1__a")?.effort).toBe("low");
+      expect(highRows.find((r) => r.trial === "t1__a")?.outcome).toBe("infra");
+
+      const histWeek = makeWeek({ date: "2026-12-04", sol_effort: undefined });
+      const highWeek = makeWeek({ date: "2026-12-11", sol_effort: "high" });
+      const histProf = profileFor("ws-2026-12-04-sol-1", histWeek);
+      const highProf = profileFor("ws-2026-12-11-sol-1", highWeek);
+      const runArg = [{ part: "s1-1", dir: join(part1, "pulled") }, { part: "s1-1-relaunch", dir: join(partRelaunch, "pulled") }];
+
+      expect(owed(runArg, "low").owed).toEqual([]);
+      expect(owed(runArg, "high").owed.length).toBe(1);
+      expect(histProf.attempt2!.owed(runArg).owed).toEqual([]);
+      expect(highProf.attempt2!.owed(runArg).owed.length).toBe(1);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("tableGate blocks look() on missing/wrong Sol effort and table --week refuses conflicting expectedEffort", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "w50-cli-guards-"));
+    try {
+      const W = join(tmp, "week");
+      mkdirSync(W, { recursive: true });
+      const spec = pinnedV2TaskSet();
+      const tars = { candidate: NONE_TAR_SHA256, stable: NONE_TAR_SHA256, none: NONE_TAR_SHA256 };
+      writeFileSync(join(W, "task-set.json"), readFileSync(join(REPO, CHANGE8, "task-set-v2.json")));
+      const week = makeWeek({
+        task_set: "v2",
+        task_set_file: "task-set.json",
+        task_set_sha256: spec.sha256,
+        contamination: {},
+        contamination_searched: ["candidate", "stable", "cx-candidate", "cx-stable"],
+        arms: { pass: true, tars },
+        sol: { arms: { pass: true, tars }, smoke: null, look: null },
+      });
+      writeFileSync(join(W, "week.json"), JSON.stringify(week, null, 2));
+
+      let i = 0;
+      const rows: WeeklyRow[] = spec.run.slice(0, spec.lookTasks).flatMap((task) => [
+        ...([0, 1, 2].map(() => makeWeeklyRow({ trial: "tr-" + ++i, task, wing: "opus", arm: "candidate" }))),
+        ...([0, 1, 2].map(() => makeWeeklyRow({ trial: "tr-" + ++i, task, wing: "opus", arm: "stable" }))),
+        ...([0, 1, 2].map(() => makeWeeklyRow({ trial: "tr-" + ++i, task, wing: "sol", arm: "candidate", effort: undefined }))),
+        ...([0, 1, 2].map(() => makeWeeklyRow({ trial: "tr-" + ++i, task, wing: "sol", arm: "stable", effort: "high" }))),
+      ]);
+      const badTable = join(tmp, "bad-table.jsonl");
+      writeFileSync(badTable, rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+      expect(await weeklyMain(["look", badTable, W])).toBe(2);
+
+      const goodTable = join(tmp, "good-table.jsonl");
+      writeFileSync(
+        goodTable,
+        rows.map((r) => JSON.stringify(r.wing === "sol" ? { ...r, effort: "high" } : r)).join("\n") + "\n",
+      );
+      expect(await weeklyMain(["look", goodTable, W])).toBe(0);
+
+      // table --week refuses conflicting expectedEffort (both flag orders)
+      const cfgConflict = join(tmp, "cfg-conflict.json");
+      writeFileSync(cfgConflict, JSON.stringify({ jobs: [], sessions: [], expectedEffort: "low" }));
+      expect(await weeklyMain(["table", cfgConflict, join(tmp, "out1.jsonl"), "--week", W])).toBe(2);
+      expect(await weeklyMain(["table", "--week", W, cfgConflict, join(tmp, "out2.jsonl")])).toBe(2);
+
+      // table --week accepts omitted expectedEffort
+      const cfgOk = join(tmp, "cfg-ok.json");
+      writeFileSync(cfgOk, JSON.stringify({ jobs: [], sessions: [] }));
+      expect(await weeklyMain(["table", "--week", W, cfgOk, join(tmp, "out3.jsonl")])).toBe(0);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("pilot-report --work cross-checks plan.inputs['week:task_set_sha256'] when pilot-task-set.json is absent or tampered", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "w50-pilot-work-"));
+    const weeklyManifestDir = join(REPO, "quick/laneb/arms/manifests/weekly");
+    const createdManifestDir = !existsSync(weeklyManifestDir);
+    const createdFiles: string[] = [];
+    try {
+      const spec = pinnedV2TaskSet();
+      const pilotWork = join(tmp, "pilot-work");
+      mkdirSync(pilotWork, { recursive: true });
+      writeFileSync(
+        join(pilotWork, "plan.json"),
+        JSON.stringify({
+          schema: 1,
+          item: "weekly-pilot",
+          task_set: "swerebench-multilang",
+          inputs: {
+            "week:task_set": "v2",
+            "week:task_set_sha256": spec.sha256,
+          },
+        }),
+      );
+
+      mkdirSync(weeklyManifestDir, { recursive: true });
+      const stubShas = { candidate: "c".repeat(64), stable: "s".repeat(64), none: NONE_TAR_SHA256 } as const;
+      const shaByArm: Record<"candidate" | "stable" | "none", string> = { ...stubShas };
+      for (const arm of ["candidate", "stable", "none"] as const) {
+        const f = join(weeklyManifestDir, arm + ".json");
+        if (existsSync(f)) {
+          shaByArm[arm] = JSON.parse(readFileSync(f, "utf8")).tar.sha256;
+        } else {
+          writeFileSync(f, JSON.stringify({ arm, tar: { sha256: stubShas[arm] } }) + "\n");
+          createdFiles.push(f);
+        }
+      }
+
+      let i = 0;
+      const pilotRows: WeeklyRow[] = spec.pilot.flatMap((task) =>
+        (["candidate", "stable", "none"] as const).map((arm) =>
+          makeWeeklyRow({ trial: "pt-" + ++i, task, wing: "opus", arm, tar_sha256: shaByArm[arm] }),
+        ),
+      );
+      const pilotTable = join(tmp, "pilot-table.jsonl");
+      writeFileSync(pilotTable, pilotRows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+
+      // Missing pilot-task-set.json + default v1 -> refused because plan.json says v2
+      expect(await weeklyMain(["pilot-report", pilotTable, "--work", pilotWork])).toBe(2);
+
+      // Missing pilot-task-set.json + explicit v2 with DIFFERENT sha256 -> refused
+      const otherManifest = join(tmp, "other-v2.json");
+      const raw = JSON.parse(readFileSync(join(REPO, CHANGE8, "task-set-v2.json"), "utf8"));
+      raw.mdd_points = 5.8;
+      writeFileSync(otherManifest, JSON.stringify(raw, null, 2));
+      expect(await weeklyMain(["pilot-report", pilotTable, "--work", pilotWork, "--task-set", "v2", "--task-set-file", otherManifest])).toBe(2);
+
+      // Missing pilot-task-set.json + matching manifest -> passes!
+      expect(await weeklyMain(["pilot-report", pilotTable, "--work", pilotWork, "--task-set", "v2", "--task-set-file", join(REPO, CHANGE8, "task-set-v2.json")])).toBe(0);
+
+      // Tampered pilot-task-set.json -> refused against plan.json's week:task_set_sha256
+      writeFileSync(join(pilotWork, "pilot-task-set.json"), JSON.stringify({ task_set: "v2", task_set_file: "task-set.json", task_set_sha256: sha256File(otherManifest) }));
+      writeFileSync(join(pilotWork, "task-set.json"), readFileSync(otherManifest));
+      expect(await weeklyMain(["pilot-report", pilotTable, "--work", pilotWork])).toBe(2);
+
+      // Direct pilotCheck on the 3 pinned v2 pilot tasks also passes
+      expect(pilotCheck(pilotRows, shaByArm, spec.pilot, "opus").failed).toEqual([]);
+    } finally {
+      for (const f of createdFiles) rmSync(f, { force: true });
+      if (createdManifestDir) rmSync(weeklyManifestDir, { recursive: true, force: true });
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("weekly report CLI renders vs none n/a on 0 baseline pairs and profileFor wires swerebench-multilang for v2 weeks", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "w50-report-e2e-"));
+    try {
+      const spec = pinnedV2TaskSet();
+      const customManifest = join(tmp, "v2-zero-none.json");
+      const raw = JSON.parse(readFileSync(join(REPO, CHANGE8, "task-set-v2.json"), "utf8"));
+      raw.max_ungraded = { candidate: 36, stable: 36, none: 120 };
+      writeFileSync(customManifest, JSON.stringify(raw, null, 2));
+      const customSha = sha256File(customManifest);
+
+      const W = join(tmp, "week");
+      const out = join(tmp, "out");
+      mkdirSync(W, { recursive: true });
+      const tars = { candidate: NONE_TAR_SHA256, stable: NONE_TAR_SHA256, none: NONE_TAR_SHA256 };
+      writeFileSync(join(W, "task-set.json"), readFileSync(customManifest));
+      // Freeze external payload pins in week.json: profileFor must fail closed without them (even if env vars are set)
+      const unpinnedWeek = makeWeek({
+        task_set: "v2",
+        task_set_file: "task-set.json",
+        task_set_sha256: customSha,
+      });
+      const prevPinsSha = process.env.MULTILANG_PAYLOAD_PINS_SHA256;
+      process.env.MULTILANG_PAYLOAD_PINS_SHA256 = "f".repeat(64);
+      try {
+        expect(() => profileFor("ws-2026-12-11-1", unpinnedWeek, REPO, W)).toThrow(/E_WEEKLY_PIN.*--multilang-payload-pins/);
+      } finally {
+        if (prevPinsSha === undefined) delete process.env.MULTILANG_PAYLOAD_PINS_SHA256;
+        else process.env.MULTILANG_PAYLOAD_PINS_SHA256 = prevPinsSha;
+      }
+
+      const frozenPinsPath = join(W, "multilang-payload-pins.json");
+      const pinMap: Record<string, string> = {};
+      for (const id of [...spec.run, ...spec.pilot]) pinMap[id] = "sha256:" + "b".repeat(64);
+      writeFileSync(frozenPinsPath, JSON.stringify({ schema: 1, payload_digests: pinMap }, null, 2) + "\n");
+      const frozenPinsSha = sha256File(frozenPinsPath);
+
+      const week = makeWeek({
+        task_set: "v2",
+        task_set_file: "task-set.json",
+        task_set_sha256: customSha,
+        multilang_payload_pins_file: "multilang-payload-pins.json",
+        multilang_payload_pins_sha256: frozenPinsSha,
+        contamination: {},
+        contamination_searched: ["candidate", "stable", "cx-candidate", "cx-stable"],
+        arms: { pass: true, tars },
+        smoke: { rig: [], flag: null, detail: [] },
+        look: { stop: null, at: "2026-12-11T13:00:00Z", rows: "look-rows.jsonl", rows_sha256: "0".repeat(64) },
+        sol: { arms: { pass: true, tars }, smoke: { rig: [], flag: null, detail: [] }, look: { stop: null, at: "2026-12-11T13:00:00Z", rows: "look-rows-sol.jsonl", rows_sha256: "0".repeat(64) } },
+      });
+      writeFileSync(join(W, "week.json"), JSON.stringify(week, null, 2));
+
+      // profileFor wires swerebench-multilang and binds the EXACT same frozen payload pin sha across parts and models
+      const opusProf = profileFor("ws-2026-12-11-1", week, REPO, W);
+      const solProf = profileFor("ws-2026-12-11-sol-2", week, REPO, W);
+      expect(opusProf.items["ws-2026-12-11-1"]!.taskSet).toBe("swerebench-multilang");
+      expect(opusProf.payloadPins).toEqual({ file: frozenPinsPath, sha256: frozenPinsSha });
+      expect(solProf.payloadPins).toEqual({ file: frozenPinsPath, sha256: frozenPinsSha });
+      const inputs: Record<string, string> = {};
+      opusProf.parts("ws-2026-12-11-1", (f) => f.sha256, inputs);
+      expect(inputs["week:task_set"]).toBe("v2");
+      expect(inputs["week:task_set_sha256"]).toBe(customSha);
+      expect(inputs["week:multilang_payload_pins_sha256"]).toBe(frozenPinsSha);
+
+      // planPinsGate accepts matching frozen pin and refuses missing or drifted pin sha
+      expect(planPinsGate({ task_set: "swerebench-multilang", inputs }, week, W)).toEqual([]);
+      expect(planPinsGate({ task_set: "swerebench-multilang", inputs: {} }, week, W).length).toBeGreaterThan(0);
+      expect(planPinsGate({ task_set: "swerebench-multilang", inputs: { "week:multilang_payload_pins_sha256": "0".repeat(64) } }, week, W)[0]).toContain("not week.json's frozen");
+
+      // resolveMultiLangPins rejects mismatched sha on archived file
+      expect(() => resolveMultiLangPins(spec, { ...week, multilang_payload_pins_sha256: "0".repeat(64) }, W)).toThrow(/has sha256/);
+
+      // pilot-report --work --week refuses mismatched or missing pilot payload pins and passes when frozen pin matches
+      const pilotWork = join(tmp, "pilot-pins-work");
+      mkdirSync(pilotWork, { recursive: true });
+      writeFileSync(join(pilotWork, "task-set.json"), readFileSync(customManifest));
+      writeFileSync(join(pilotWork, "multilang-payload-pins.json"), readFileSync(frozenPinsPath));
+      writeFileSync(join(pilotWork, "pilot-task-set.json"), JSON.stringify({ task_set: "v2", task_set_file: "task-set.json", task_set_sha256: customSha, multilang_payload_pins_file: "multilang-payload-pins.json", multilang_payload_pins_sha256: frozenPinsSha }));
+      writeFileSync(join(pilotWork, "plan.json"), JSON.stringify({ item: "weekly-pilot", task_set: "swerebench-multilang", inputs: { "week:task_set": "v2", "week:task_set_sha256": customSha, "week:multilang_payload_pins_sha256": "0".repeat(64) } }));
+      const emptyPilotRows = join(tmp, "pilot-empty.jsonl");
+      writeFileSync(emptyPilotRows, "");
+      expect(await weeklyMain(["pilot-report", emptyPilotRows, "--work", pilotWork])).toBe(2);
+      writeFileSync(join(pilotWork, "plan.json"), JSON.stringify({ item: "weekly-pilot", task_set: "swerebench-multilang", inputs: { "week:task_set": "v2", "week:task_set_sha256": customSha, "week:multilang_payload_pins_sha256": frozenPinsSha } }));
+      const otherPins = join(tmp, "other-pins.json");
+      writeFileSync(otherPins, JSON.stringify({ schema: 1, payload_digests: {} }) + "\n");
+      expect(await weeklyMain(["pilot-report", emptyPilotRows, "--work", pilotWork, "--multilang-payload-pins", otherPins])).toBe(2);
+
+      // Stub gstack-clone/bin/gstack-eval-plan so report succeeds with pass results_check
+      mkdirSync(join(W, "gstack-clone/bin"), { recursive: true });
+      writeFileSync(join(W, "gstack-clone/bin/gstack-eval-plan"), "process.exit(0);\n");
+
+      let i = 0;
+      const rows: WeeklyRow[] = spec.run.flatMap((task) =>
+        (["opus", "sol"] as const).flatMap((wing) =>
+          (["candidate", "stable", "none"] as const).flatMap((arm) =>
+            Array.from({ length: arm === "none" ? 1 : 3 }, () =>
+              makeWeeklyRow({
+                trial: "rep-" + ++i,
+                task,
+                wing,
+                arm,
+                outcome: arm === "none" ? "infra" : "graded",
+                pass: true,
+                effort: wing === "sol" && arm !== "none" ? "high" : undefined,
+              }),
+            ),
+          ),
+        ),
+      );
+      const tablePath = join(tmp, "table.jsonl");
+      writeFileSync(tablePath, rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+
+      expect(await weeklyMain(["report", tablePath, W, "--out", out])).toBe(0);
+      const rec = JSON.parse(readFileSync(join(out, "weekly.json"), "utf8"));
+      expect(rec.verdict).toBe("NO_CHANGE");
+      expect(rec.task_set).toBe("v2");
+      expect("vs_none" in rec.models[MODELS.opus.id]).toBe(false);
+      expect("vs_none" in rec.models[MODELS.sol.id]).toBe(false);
+      expect(readFileSync(join(out, "report.txt"), "utf8")).toContain("n/a (0 pairs)");
+      expect(readFileSync(join(out, "page-row.md"), "utf8")).toContain("vs none n/a");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("Pass-1 Astra R12 guards: absent model.patch, multi-stage Dockerfiles, pinned verifier Python, Python-free _strip_snapshot, and pilot-report --week mismatch", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "w50-p1-guards-"));
+    const weeklyManifestDir = join(REPO, "quick/laneb/arms/manifests/weekly");
+    const createdManifestDir = !existsSync(weeklyManifestDir);
+    const createdFiles: string[] = [];
+    try {
+      const poolList = loadMultiLangPool(join(REPO, MULTILANG_POOL_FILE), MULTILANG_POOL_SHA256);
+      const pool = new Map(poolList.map((u) => [u.id, u]));
+      const spec = pinnedV2TaskSet();
+      const task = pool.get(spec.pilot[0]!)!;
+      const opts = {
+        runtimeStages: "# runtime stage",
+        runtimeCopy: "RUN echo runtime-copy\n",
+        network: "allowlist" as const,
+      };
+
+      // 1. Direct apply_patch + pinned verifier Python stage (no unpinned curl uv) + Harbor tests/test.sh guard
+      const srcSingle = join(tmp, "src-single");
+      const imageRef = "docker.io/swerebench/multilang-" + task.language + "@" + task.digest;
+      makeSmUnitFixture(srcSingle, task, {
+        repoDir: "/testbed/repo",
+        workDir: "/testbed/repo",
+        dockerfile: [
+          "# FROM comment-only-not-a-stage",
+          "FROM " + imageRef,
+          "WORKDIR /testbed/repo",
+          "RUN <<'EOF'",
+          "FROM inside-heredoc-not-a-stage",
+          "EOF",
+          "",
+        ].join("\n"),
+      });
+      const destSingle = join(tmp, "out-single");
+      materializeMultiLang(srcSingle, task, destSingle, opts);
+      const testDf = readFileSync(join(destSingle, "tests/Dockerfile"), "utf8");
+      expect(testDf).toContain("AS laneb-py-fetch");
+      expect(testDf).toContain("f2d2199eb25880e07863b391cf7124e7ffa1338b0d65600dfcec117c4223a7fb");
+      expect(testDf).toContain("COPY --from=laneb-py-fetch /opt/laneb/python /opt/laneb/python");
+      expect(testDf).toContain("FROM inside-heredoc-not-a-stage");
+      expect(testDf).not.toContain("astral.sh/uv");
+      const testSh = readFileSync(join(destSingle, "tests/test.sh"), "utf8");
+      expect(testSh).toContain("/opt/laneb/python/bin/python3");
+      expect(testSh).not.toContain("/root/.local/bin/uv");
+
+      // Direct apply_patch check: absent model.patch returns False; present 0-byte model.patch returns True
+      const pyApply = spawnSync("python3", [
+        "-c",
+        [
+          "import importlib.util, pathlib, sys",
+          "spec = importlib.util.spec_from_file_location('grade', sys.argv[1])",
+          "mod = importlib.util.module_from_spec(spec)",
+          "spec.loader.exec_module(mod)",
+          "tmp = pathlib.Path(sys.argv[2])",
+          "absent = tmp / 'missing.patch'",
+          "empty = tmp / 'empty.patch'",
+          "empty.write_text('')",
+          "assert mod.apply_patch(tmp, absent, 'model.patch', stage=True) is False",
+          "assert mod.apply_patch(tmp, empty, 'model.patch', stage=True) is True",
+          "assert mod.apply_patch(tmp, absent, 'fix-tests.patch', optional=True) is True",
+        ].join("\n"),
+        join(destSingle, "tests/grade.py"),
+        tmp,
+      ], { encoding: "utf8" });
+      expect(pyApply.status).toBe(0);
+
+      // Harbor-layout tests/test.sh fails closed on absent model.patch and rejects multi-stage Dockerfiles
+      const harborOkRoot = join(tmp, "harbor-ok");
+      const harborTaskDir = join(harborOkRoot, task.id);
+      mkdirSync(join(harborTaskDir, "environment"), { recursive: true });
+      mkdirSync(join(harborTaskDir, "tests"), { recursive: true });
+      mkdirSync(join(harborTaskDir, "solution"), { recursive: true });
+      writeFileSync(join(harborTaskDir, "instruction.md"), "Fix it\n");
+      writeFileSync(join(harborTaskDir, "task.toml"), "[agent]\ntimeout_sec = 1800\n");
+      writeFileSync(join(harborTaskDir, "environment/Dockerfile"), "FROM docker.io/swerebench/base:latest\nWORKDIR /testbed/repo\n");
+      writeFileSync(join(harborTaskDir, "tests/test.sh"), "#!/bin/bash\necho 1 > /logs/verifier/reward.txt\n");
+      writeFileSync(join(harborTaskDir, "solution/solve.sh"), "#!/bin/bash\ntrue\n");
+      const destHarborOk = join(tmp, "out-harbor-ok");
+      materializeMultiLang(harborOkRoot, task, destHarborOk, opts);
+      expect(readFileSync(join(destHarborOk, "tests/test.sh"), "utf8")).toContain("if [ ! -f /logs/artifacts/model.patch ]; then");
+
+      // Multi-stage Dockerfiles fail closed in BOTH sm-unit.v1 and Harbor layouts
+      const srcMultiSm = join(tmp, "src-multi-sm");
+      makeSmUnitFixture(srcMultiSm, task, {
+        repoDir: "/testbed/repo",
+        workDir: "/testbed/repo",
+        dockerfile: "FROM " + imageRef + " AS build\nRUN echo a\nFROM ubuntu:24.04\nWORKDIR /testbed/repo\n",
+      });
+      expect(() => materializeMultiLang(srcMultiSm, task, join(tmp, "out-multi-sm"), opts)).toThrow(/multi-stage Dockerfile/);
+
+      const harborMultiRoot = join(tmp, "harbor-multi");
+      const harborMultiDir = join(harborMultiRoot, task.id);
+      mkdirSync(join(harborMultiDir, "environment"), { recursive: true });
+      mkdirSync(join(harborMultiDir, "tests"), { recursive: true });
+      writeFileSync(join(harborMultiDir, "instruction.md"), "Fix it\n");
+      writeFileSync(join(harborMultiDir, "task.toml"), "[agent]\ntimeout_sec = 1800\n");
+      writeFileSync(join(harborMultiDir, "environment/Dockerfile"), "FROM docker.io/swerebench/base:latest AS build\nFROM scratch\n");
+      writeFileSync(join(harborMultiDir, "tests/test.sh"), "#!/bin/bash\necho 1 > /logs/verifier/reward.txt\n");
+      expect(() => materializeMultiLang(harborMultiRoot, task, join(tmp, "out-harbor-multi"), opts)).toThrow(/multi-stage Dockerfile/);
+
+      // 2. Python-free _strip_snapshot parity (python3 vs Python-free node-only PATH vs Python-free bun-only PATH + fail-closed empty PATH)
+      const stripCheck = spawnSync("python3", [
+        "-c",
+        [
+          "import ast, os, pathlib, shutil, subprocess, sys",
+          "sys.path.insert(0, sys.argv[1])",
+          "import laneb_weekly_immunity as imm",
+          "hooks_src = pathlib.Path(sys.argv[1], 'laneb_hooks.py').read_text()",
+          "hooks_ast = ast.parse(hooks_src)",
+          "strip_py = None",
+          "for node in hooks_ast.body:",
+          "    if isinstance(node, ast.Assign) and any(getattr(t, 'id', None) == 'STRIP_SNAPSHOT' for t in node.targets):",
+          "        strip_py = ast.literal_eval(node.value)",
+          "assert isinstance(strip_py, str) and strip_py",
+          "# Verify both weekly agent classes override _strip_snapshot",
+          "wk_ast = ast.parse(pathlib.Path(sys.argv[1], 'laneb_weekly.py').read_text())",
+          "classes = {n.name: {m.name for m in n.body if isinstance(m, ast.FunctionDef)} for n in wk_ast.body if isinstance(n, ast.ClassDef)}",
+          "assert '_strip_snapshot' in classes['LanebWeeklyClaudeAgent']",
+          "assert '_strip_snapshot' in classes['LanebWeeklyCodexAgent']",
+          "tmp = pathlib.Path(sys.argv[2])",
+          "def plant(name):",
+          "    outer = tmp / name",
+          "    repo = outer / 'repo'",
+          "    (repo / '.git').mkdir(parents=True)",
+          "    (repo / '.git' / 'CLAUDE.md').write_text('keep-git' + chr(10))",
+          "    (repo / '.claude').mkdir()",
+          "    (repo / '.claude' / 'settings.json').write_text('{}' + chr(10))",
+          "    (repo / 'docs').mkdir()",
+          "    (repo / 'docs' / 'extra.md').write_text('imported' + chr(10))",
+          "    (repo / 'docs' / 'keep.md').write_text('untouched' + chr(10))",
+          "    (outer / 'escape.md').write_text('outside' + chr(10))",
+          "    (repo / 'CLAUDE.md').write_text('read @docs/extra.md and @../escape.md' + chr(10))",
+          "    (repo / 'CLAUDE.local.md').write_text('local' + chr(10))",
+          "    (repo / 'sub').mkdir()",
+          "    (repo / 'sub' / 'AGENTS.md').write_text('sub agents' + chr(10))",
+          "    (repo / 'sub' / 'keep.txt').write_text('ok' + chr(10))",
+          "    return outer, repo",
+          "def run_with_path(repo, path_env):",
+          "    def exec_probe(probe, root, payload):",
+          "        r = subprocess.run(['/bin/sh', '-c', probe, '_', root], input=payload, capture_output=True, env={'PATH': path_env})",
+          "        return r.returncode, r.stdout.decode(), r.stderr.decode()",
+          "    return imm.run_weekly_strip_snapshot(exec_probe, str(repo), strip_py)",
+          "def snapshot_files(root):",
+          "    return sorted(str(p.relative_to(root)) for p in root.rglob('*'))",
+          "node_bin = shutil.which('node')",
+          "bun_bin = sys.argv[3]",
+          "py_bin = shutil.which('python3')",
+          "assert node_bin and bun_bin and py_bin",
+          "def make_path(name, bins):",
+          "    d = tmp / ('bin-' + name)",
+          "    d.mkdir()",
+          "    for k, v in bins.items():",
+          "        os.symlink(v, d / k)",
+          "    return str(d)",
+          "o_py, r_py = plant('case-py')",
+          "rem_py = run_with_path(r_py, make_path('py', {'python3': py_bin}))",
+          "o_node, r_node = plant('case-node')",
+          "rem_node = run_with_path(r_node, make_path('node', {'node': node_bin}))",
+          "o_bun, r_bun = plant('case-bun')",
+          "rem_bun = run_with_path(r_bun, make_path('bun', {'bun': bun_bin}))",
+          "assert rem_py == rem_node == rem_bun, (rem_py, rem_node, rem_bun)",
+          "assert '.claude/' in rem_node and 'CLAUDE.md' in rem_node and 'CLAUDE.local.md' in rem_node and 'docs/extra.md' in rem_node and 'sub/AGENTS.md' in rem_node",
+          "assert snapshot_files(r_py) == snapshot_files(r_node) == snapshot_files(r_bun)",
+          "assert (r_node / '.git' / 'CLAUDE.md').exists() and (o_node / 'escape.md').exists() and (r_bun / 'docs' / 'keep.md').exists()",
+          "_, r_none = plant('case-none')",
+          "empty_bin = make_path('empty', {})",
+          "failed = False",
+          "try:",
+          "    run_with_path(r_none, empty_bin)",
+          "except RuntimeError as e:",
+          "    failed = 'snapshot strip failed' in str(e)",
+          "assert failed, 'expected empty PATH without python3/node/bun to fail closed'",
+        ].join("\n"),
+        join(REPO, "quick/laneb/runner/agent"),
+        tmp,
+        process.execPath,
+      ], { encoding: "utf8" });
+      expect(stripCheck.stderr).toBe("");
+      expect(stripCheck.status).toBe(0);
+
+      // 3. pilot-report --week unconditional v1/v2 & manifest-identity guard (two-way)
+      const v1WeekDir = join(tmp, "week-v1");
+      const v2WeekDir = join(tmp, "week-v2");
+      const v2OtherWeekDir = join(tmp, "week-v2-other");
+      mkdirSync(v1WeekDir, { recursive: true });
+      mkdirSync(v2WeekDir, { recursive: true });
+      mkdirSync(v2OtherWeekDir, { recursive: true });
+
+      const v2ManifestPath = join(REPO, CHANGE8, "task-set-v2.json");
+      const v2ManifestSha = sha256File(v2ManifestPath);
+      const v2ManifestRaw = JSON.parse(readFileSync(v2ManifestPath, "utf8"));
+      // Second distinct v2 manifest sharing the EXACT same full-pool payload pins file
+      const altRun = [...v2ManifestRaw.run];
+      altRun.reverse();
+      const v2AltManifestPath = join(tmp, "task-set-v2-alt.json");
+      writeFileSync(v2AltManifestPath, JSON.stringify({ ...v2ManifestRaw, run: altRun }, null, 2) + "\n");
+      const v2AltSha = sha256File(v2AltManifestPath);
+      expect(v2AltSha).not.toBe(v2ManifestSha);
+
+      const fullPoolPinsPath = join(tmp, "full-pool-pins.json");
+      const fullPoolPins: Record<string, string> = {};
+      for (const u of poolList) fullPoolPins[u.id] = "sha256:" + "c".repeat(64);
+      writeFileSync(fullPoolPinsPath, JSON.stringify({ schema: 1, payload_digests: fullPoolPins }, null, 2) + "\n");
+      const fullPoolPinsSha = sha256File(fullPoolPinsPath);
+
+      writeFileSync(join(v1WeekDir, "week.json"), JSON.stringify(makeWeek({ task_set: "v1" }), null, 2));
+      writeFileSync(join(v2WeekDir, "task-set.json"), readFileSync(v2ManifestPath));
+      writeFileSync(join(v2WeekDir, "multilang-payload-pins.json"), readFileSync(fullPoolPinsPath));
+      writeFileSync(join(v2WeekDir, "week.json"), JSON.stringify(makeWeek({
+        task_set: "v2",
+        task_set_file: "task-set.json",
+        task_set_sha256: v2ManifestSha,
+        multilang_payload_pins_file: "multilang-payload-pins.json",
+        multilang_payload_pins_sha256: fullPoolPinsSha,
+      }), null, 2));
+
+      writeFileSync(join(v2OtherWeekDir, "task-set.json"), readFileSync(v2AltManifestPath));
+      writeFileSync(join(v2OtherWeekDir, "multilang-payload-pins.json"), readFileSync(fullPoolPinsPath));
+      writeFileSync(join(v2OtherWeekDir, "week.json"), JSON.stringify(makeWeek({
+        task_set: "v2",
+        task_set_file: "task-set.json",
+        task_set_sha256: v2AltSha,
+        multilang_payload_pins_file: "multilang-payload-pins.json",
+        multilang_payload_pins_sha256: fullPoolPinsSha,
+      }), null, 2));
+
+      mkdirSync(weeklyManifestDir, { recursive: true });
+      const stubShas = { candidate: "c".repeat(64), stable: "s".repeat(64), none: NONE_TAR_SHA256 } as const;
+      const shaByArm: Record<"candidate" | "stable" | "none", string> = { ...stubShas };
+      for (const arm of ["candidate", "stable", "none"] as const) {
+        const f = join(weeklyManifestDir, arm + ".json");
+        if (existsSync(f)) {
+          shaByArm[arm] = JSON.parse(readFileSync(f, "utf8")).tar.sha256;
+        } else {
+          writeFileSync(f, JSON.stringify({ arm, tar: { sha256: stubShas[arm] } }) + "\n");
+          createdFiles.push(f);
+        }
+      }
+
+      const v1Spec = taskSetOf({ task_set: "v1" });
+      const makePilotRows = (tasks: string[], tag: string, extra: Partial<WeeklyRow> = {}) => {
+        const p = join(tmp, "pilot-" + tag + ".jsonl");
+        let idx = 0;
+        const rows = tasks.flatMap((tid) =>
+          (["candidate", "stable", "none"] as const).map((arm) => ({
+            ...makeWeeklyRow({ trial: tag + "-" + ++idx, task: tid, wing: "opus", arm, outcome: "graded", pass: true, tar_sha256: shaByArm[arm] }),
+            ...extra,
+          })),
+        );
+        writeFileSync(p, rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+        return p;
+      };
+      const v1PilotRows = makePilotRows(v1Spec.pilot, "v1");
+      const v2PilotRowsUnbound = makePilotRows(spec.pilot, "v2-unbound");
+      const v2PilotRows = makePilotRows(spec.pilot, "v2", { payload_pins_sha256: fullPoolPinsSha });
+
+      const v2PilotWork = join(tmp, "pilot-work-v2");
+      mkdirSync(v2PilotWork, { recursive: true });
+      writeFileSync(join(v2PilotWork, "task-set.json"), readFileSync(v2ManifestPath));
+      writeFileSync(join(v2PilotWork, "multilang-payload-pins.json"), readFileSync(fullPoolPinsPath));
+      writeFileSync(join(v2PilotWork, "pilot-task-set.json"), JSON.stringify({
+        task_set: "v2",
+        task_set_file: "task-set.json",
+        task_set_sha256: v2ManifestSha,
+        multilang_payload_pins_file: "multilang-payload-pins.json",
+        multilang_payload_pins_sha256: fullPoolPinsSha,
+      }));
+      writeFileSync(join(v2PilotWork, "plan.json"), JSON.stringify({
+        item: "weekly-pilot",
+        task_set: "swerebench-multilang",
+        inputs: {
+          "week:task_set": "v2",
+          "week:task_set_sha256": v2ManifestSha,
+          "week:multilang_payload_pins_sha256": fullPoolPinsSha,
+        },
+      }));
+
+      // Negative cases: v1 pilot vs v2 week, v2 pilot vs v1 week, v2 pilot vs different v2 manifest, unbound v2 rows vs --week
+      expect(await weeklyMain(["pilot-report", v1PilotRows, "--week", v2WeekDir])).toBe(2);
+      expect(await weeklyMain(["pilot-report", v2PilotRows, "--work", v2PilotWork, "--week", v1WeekDir])).toBe(2);
+      expect(await weeklyMain(["pilot-report", v2PilotRows, "--work", v2PilotWork, "--week", v2OtherWeekDir])).toBe(2);
+      expect(await weeklyMain(["pilot-report", v2PilotRowsUnbound, "--work", v2PilotWork, "--week", v2WeekDir])).toBe(2);
+      // Positive cases: matching v1 pilot + v1 week, matching v2 pilot + v2 week
+      expect(await weeklyMain(["pilot-report", v1PilotRows, "--week", v1WeekDir])).toBe(0);
+      expect(await weeklyMain(["pilot-report", v2PilotRows, "--work", v2PilotWork, "--week", v2WeekDir])).toBe(0);
+    } finally {
+      for (const f of createdFiles) rmSync(f, { force: true });
+      if (createdManifestDir) rmSync(weeklyManifestDir, { recursive: true, force: true });
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("Round-2 Astra R12 guards: CRLF/LF dirty base working tree reset (less__less.js-4349) and non-retriable WeeklyPatchExportError", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "w50-r2-guards-"));
+    try {
+      const poolList = loadMultiLangPool(join(REPO, MULTILANG_POOL_FILE), MULTILANG_POOL_SHA256);
+      const lessTask = poolList.find((u) => u.id === "less__less.js-4349")!;
+      expect(lessTask).toBeDefined();
+
+      // 1. Reproduce less__less.js-4349: tracked dist/bundle.js has LF in base_commit and CRLF in container tree
+      const gitEnv = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@e", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@e" };
+      const initRepo = (dir: string) => {
+        mkdirSync(join(dir, "dist"), { recursive: true });
+        mkdirSync(join(dir, "src"), { recursive: true });
+        mkdirSync(join(dir, "node_modules"), { recursive: true });
+        writeFileSync(join(dir, ".gitignore"), "node_modules/\n");
+        writeFileSync(join(dir, "dist/bundle.js"), "line1\nline2\n");
+        writeFileSync(join(dir, "src/app.js"), "broken\n");
+        const run = (args: string[]) => {
+          const r = spawnSync("git", ["-C", dir, ...args], { encoding: "utf8", env: gitEnv });
+          expect(r.status).toBe(0);
+          return r.stdout.trim();
+        };
+        run(["init", "-q"]);
+        run(["add", ".gitignore", "dist/bundle.js", "src/app.js"]);
+        run(["commit", "-q", "-m", "base"]);
+        const sha = run(["rev-parse", "HEAD"]);
+        // Dirty tracked bundle with CRLF (matching less__less.js-4349 image state) and plant untracked cache
+        writeFileSync(join(dir, "dist/bundle.js"), "line1\r\nline2\r\n");
+        writeFileSync(join(dir, "node_modules/pkg.txt"), "keep-cache\n");
+        return sha;
+      };
+
+      const agentRepo = join(tmp, "agent-repo");
+      const baseSha = initRepo(agentRepo);
+      const verifierRepo = join(tmp, "verifier-repo");
+      cpSync(agentRepo, verifierRepo, { recursive: true });
+
+      const srcRoot = join(tmp, "src");
+      makeSmUnitFixture(srcRoot, lessTask, {
+        repoDir: "/testbed/repo",
+        workDir: "/testbed/repo",
+        baseCommit: baseSha,
+        patchFile: "src/app.js",
+        expectedLine: "fixed",
+      });
+      const dest = join(tmp, "out");
+      materializeMultiLang(srcRoot, lessTask, dest, {
+        runtimeStages: "# runtime stage",
+        runtimeCopy: "RUN echo runtime-copy\n",
+        network: "allowlist",
+      });
+
+      // Both environment/Dockerfile and tests/Dockerfile embed the base_commit check + reset step
+      const expectedReset = multiLangBaseResetScript("/testbed/repo", baseSha);
+      expect(readFileSync(join(dest, "environment/Dockerfile"), "utf8")).toContain("RUN " + expectedReset);
+      expect(readFileSync(join(dest, "tests/Dockerfile"), "utf8")).toContain("RUN " + expectedReset);
+
+      // Negative: wrong baseCommit must fail closed in both multiLangBaseResetScript and grade.py
+      const badReset = spawnSync("sh", ["-c", multiLangBaseResetScript(agentRepo, "0".repeat(40))], { encoding: "utf8" });
+      expect(badReset.status).not.toBe(0);
+      expect(badReset.stderr).toContain("HEAD " + baseSha);
+
+      const badSpecDir = join(tmp, "bad-tests");
+      cpSync(join(dest, "tests"), badSpecDir, { recursive: true });
+      const badSpec = JSON.parse(readFileSync(join(badSpecDir, "eval_spec.json"), "utf8"));
+      badSpec.base_commit = "0".repeat(40);
+      writeFileSync(join(badSpecDir, "eval_spec.json"), JSON.stringify(badSpec, null, 2) + "\n");
+      const emptyPatch = join(tmp, "empty.patch");
+      writeFileSync(emptyPatch, "");
+      const badReward = join(tmp, "bad-reward.txt");
+      const badHeadGrade = spawnSync("python3", [join(badSpecDir, "grade.py")], {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          LANEB_TESTS_DIR: badSpecDir,
+          LANEB_REPO_DIR: verifierRepo,
+          LANEB_WORK_DIR: verifierRepo,
+          LANEB_REWARD_PATH: badReward,
+          LANEB_MODEL_PATCH: emptyPatch,
+        },
+      });
+      expect(badHeadGrade.status).toBe(1);
+      expect(badHeadGrade.stderr).toContain("does not match expected base_commit");
+      expect(existsSync(badReward)).toBe(false);
+
+      // Positive: run multiLangBaseResetScript on agentRepo (restoring LF dist/bundle.js while preserving node_modules cache)
+      const okReset = spawnSync("sh", ["-c", multiLangBaseResetScript(agentRepo, baseSha)], { encoding: "utf8" });
+      expect(okReset.status).toBe(0);
+      expect(readFileSync(join(agentRepo, "dist/bundle.js"), "utf8")).toBe("line1\nline2\n");
+      expect(readFileSync(join(agentRepo, "node_modules/pkg.txt"), "utf8")).toBe("keep-cache\n");
+
+      // Agent edits src/app.js; export via weekly_export_patch_script must include ONLY src/app.js, never dist/bundle.js
+      writeFileSync(join(agentRepo, "src/app.js"), "fixed\n");
+      const markerFile = join(tmp, "marker");
+      writeFileSync(markerFile, agentRepo + "\n");
+      const artDir = join(tmp, "artifacts");
+      const expRes = spawnSync("python3", [
+        "-c",
+        [
+          "import subprocess, sys",
+          "sys.path.insert(0, sys.argv[1])",
+          "import laneb_weekly_immunity as imm",
+          "cmd = imm.weekly_export_patch_script('auto', sys.argv[2], sys.argv[3], base_commit=sys.argv[4])",
+          "r = subprocess.run(['sh', '-c', cmd], capture_output=True, text=True)",
+          "assert r.returncode == 0, r.stderr",
+        ].join("\n"),
+        join(REPO, "quick/laneb/runner/agent"),
+        artDir,
+        markerFile,
+        baseSha,
+      ], { encoding: "utf8" });
+      expect(expRes.status).toBe(0);
+      const modelPatch = readFileSync(join(artDir, "model.patch"), "utf8");
+      expect(modelPatch).toContain("src/app.js");
+      expect(modelPatch).not.toContain("dist/bundle.js");
+
+      // Grade against verifierRepo (still holding dirty CRLF dist/bundle.js before grade.py's ensure_clean_base) -> reward 1
+      const rewardPath = join(tmp, "reward.txt");
+      const gradeRes = spawnSync("python3", [join(dest, "tests/grade.py")], {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          LANEB_TESTS_DIR: join(dest, "tests"),
+          LANEB_REPO_DIR: verifierRepo,
+          LANEB_WORK_DIR: verifierRepo,
+          LANEB_REWARD_PATH: rewardPath,
+          LANEB_MODEL_PATCH: join(artDir, "model.patch"),
+        },
+      });
+      expect(gradeRes.stderr).toBe("");
+      expect(gradeRes.status).toBe(0);
+      expect(readFileSync(rewardPath, "utf8").trim()).toBe("1");
+      expect(readFileSync(join(verifierRepo, "node_modules/pkg.txt"), "utf8")).toBe("keep-cache\n");
+
+      // 2. Two-way test: WeeklyPatchExportError is non-retriable (not in RETRY_ON), while LanebInfraError stays retriable for 0-response sessions
+      expect(RETRY_ON).toContain("LanebInfraError");
+      expect(RETRY_ON).not.toContain("WeeklyPatchExportError");
+      const errCheck = spawnSync("python3", [
+        "-c",
+        [
+          "import asyncio, pathlib, sys, tempfile, types",
+          "agent_dir = pathlib.Path(sys.argv[1])",
+          "retry_on = set(sys.argv[2].split(','))",
+          "sys.path.insert(0, str(agent_dir))",
+          "import laneb_weekly_immunity as imm",
+          "assert issubclass(imm.WeeklyPatchExportError, RuntimeError)",
+          "assert 'WeeklyPatchExportError' not in retry_on and 'LanebInfraError' in retry_on",
+          "# Stub Harbor + base agent modules so we can import and execute both LanebWeeklyClaudeAgent.run and LanebWeeklyCodexAgent.run directly",
+          "class FakeLanebInfraError(RuntimeError): pass",
+          "class FakeHttpStatusError(RuntimeError):",
+          "    def __init__(self, code=500): self.code = code",
+          "class FakeLedgerCapStop(RuntimeError): pass",
+          "class FakeSim:",
+          "    def __init__(self, *a, **kw): pass",
+          "    def log(self, *a, **kw): pass",
+          "class FakeBase:",
+          "    def __init__(self, *a, **kw): self._last_summary = None",
+          "    def _teardown(self, *a, **kw): return getattr(self, '_teardown_summary', None)",
+          "    async def run(self, instruction, environment, context):",
+          "        self._teardown('cid', 's1', None, {})",
+          "        if getattr(self, '_super_exc', None) is not None: raise self._super_exc",
+          "async def fake_query(**kw):",
+          "    if False: yield None",
+          "for name, attrs in [",
+          "    ('harbor', {}),",
+          "    ('harbor.agents', {}),",
+          "    ('harbor.agents.base', {'BaseAgent': FakeBase}),",
+          "    ('harbor.environments', {}),",
+          "    ('harbor.environments.base', {'BaseEnvironment': object}),",
+          "    ('harbor.models', {}),",
+          "    ('harbor.models.agent', {}),",
+          "    ('harbor.models.agent.context', {'AgentContext': object}),",
+          "    ('laneb_agent', {",
+          "        'LanebInfraError': FakeLanebInfraError, 'HttpStatusError': FakeHttpStatusError, 'LedgerCapStop': FakeLedgerCapStop,",
+          "        'LanebAgent': FakeBase, 'Simulator': FakeSim, 'OPEN_ATTEMPTS': 1, 'OPEN_RETRY_S': 0,",
+          "        'ALIAS_ENV': (), 'FORWARDED_ENV': (), 'SYSTEM_PROMPTS': {'default': {}}, 'SESSION_KINDS': ('',), 'PROCEDURE_LINES': {}, 'CLOSING_LINES': {},",
+          "        'post_json': lambda url, body: {'id': 's1', 'token': 'tok'}, 'build_prompt': lambda *a, **kw: 'p',",
+          "        'ClaudeAgentOptions': lambda **kw: kw, 'HookMatcher': lambda **kw: kw, 'PermissionResultAllow': lambda **kw: kw,",
+          "        'query': fake_query, '_docker_cmd': lambda *a, **k: [],",
+          "    }),",
+          "    ('laneb_hooks', {'LanebHooksAgent': FakeBase, 'STRIP_SNAPSHOT': ''}),",
+          "    ('laneb_codex', {'LanebCodexAgent': FakeBase}),",
+          "    ('laneb_b2_codex', {'LanebB2CodexAgent': FakeBase}),",
+          "]:",
+          "    mod = types.ModuleType(name)",
+          "    for k, v in attrs.items(): setattr(mod, k, v)",
+          "    sys.modules[name] = mod",
+          "import laneb_weekly as wk",
+          "assert not issubclass(wk.WeeklyPatchExportError, FakeLanebInfraError)",
+          "async def check_both():",
+          "    # 1. LanebWeeklyCodexAgent.run two-way runtime check",
+          "    c0 = wk.LanebWeeklyCodexAgent.__new__(wk.LanebWeeklyCodexAgent)",
+          "    c0._super_exc = FakeLanebInfraError('no model response reached the agent')",
+          "    c0._teardown_summary = {'session': {'ok_responses': 0}, 'patch': {'rc': 2}}",
+          "    try:",
+          "        await c0.run('i', None, None)",
+          "        raise AssertionError('expected LanebInfraError')",
+          "    except FakeLanebInfraError:",
+          "        pass",
+          "    c1 = wk.LanebWeeklyCodexAgent.__new__(wk.LanebWeeklyCodexAgent)",
+          "    c1._super_exc = None",
+          "    c1._teardown_summary = {'session': {'ok_responses': 3}, 'patch': {'rc': 2, 'stderr': 'bad git'}}",
+          "    try:",
+          "        await c1.run('i', None, None)",
+          "        raise AssertionError('expected WeeklyPatchExportError')",
+          "    except wk.WeeklyPatchExportError as exc:",
+          "        assert 'patch export failed' in str(exc) and type(exc).__name__ not in retry_on",
+          "    c2 = wk.LanebWeeklyCodexAgent.__new__(wk.LanebWeeklyCodexAgent)",
+          "    c2._super_exc = None",
+          "    c2._teardown_summary = {'session': {'ok_responses': 3}, 'patch': {'rc': 0, 'bytes': '10'}}",
+          "    await c2.run('i', None, None)",
+          "    # 2. LanebWeeklyClaudeAgent.run two-way runtime check",
+          "    with tempfile.TemporaryDirectory() as td:",
+          "        pdir = pathlib.Path(td)",
+          "        persona = pdir / 'persona.json'; persona.write_text('{}')",
+          "        wrapper = pdir / 'wrapper.txt'; wrapper.write_text('w')",
+          "        def make_claude(summary_obj):",
+          "            a = wk.LanebWeeklyClaudeAgent.__new__(wk.LanebWeeklyClaudeAgent)",
+          "            a.logs_dir = pdir / 'logs'",
+          "            a.options = types.SimpleNamespace(arm='none', persona_path=str(persona), wrapper_path=str(wrapper), upstream_model='m', session_cap_usd=1.0, control_url='http://127.0.0.1', max_output_tokens=100, session_kind='', told_skill='', procedure_line='', closing_line='', workdir='/testbed', sdk_max_turns=1, system_prompt='default')",
+          "            a._arm_info = {'event': 'arm', 'tar_sha256': '0'*64}",
+          "            a._evaluator_dir = lambda: pdir / 'ev'",
+          "            a._options_meta = lambda: {}",
+          "            a._container_id = lambda env: 'cid'",
+          "            a._resolve_auth_env = lambda: {'ANTHROPIC_BASE_URL': 'http://127.0.0.1'}",
+          "            a._teardown = lambda container, sid, log, base: summary_obj",
+          "            return a",
+          "        env_obj = types.SimpleNamespace(session_id='t1')",
+          "        # (a) 0 ok_responses + patch rc=2 -> retriable LanebInfraError",
+          "        try:",
+          "            await make_claude({'session': {'ok_responses': 0, 'usage': {}}, 'close_error': None, 'patch': {'rc': 2}}).run('i', env_obj, types.SimpleNamespace())",
+          "            raise AssertionError('expected LanebInfraError')",
+          "        except FakeLanebInfraError:",
+          "            pass",
+          "        # (b) ok_responses=3 + patch rc=2 -> non-retriable WeeklyPatchExportError",
+          "        try:",
+          "            await make_claude({'session': {'ok_responses': 3, 'usage': {}}, 'close_error': None, 'patch': {'rc': 2, 'stderr': 'git failed'}}).run('i', env_obj, types.SimpleNamespace())",
+          "            raise AssertionError('expected WeeklyPatchExportError')",
+          "        except wk.WeeklyPatchExportError as exc:",
+          "            assert 'patch export failed' in str(exc) and type(exc).__name__ not in retry_on",
+          "        # (c) ok_responses=3 + patch rc=0 -> clean return",
+          "        await make_claude({'session': {'ok_responses': 3, 'usage': {}}, 'close_error': None, 'patch': {'rc': 0, 'bytes': '12'}}).run('i', env_obj, types.SimpleNamespace())",
+          "asyncio.run(check_both())",
+        ].join("\n"),
+        join(REPO, "quick/laneb/runner/agent"),
+        RETRY_ON.join(","),
+      ], { encoding: "utf8" });
+      expect(errCheck.stderr).toBe("");
+      expect(errCheck.status).toBe(0);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("Step 11 Tier 1 (#1-#3) + Tier 2 (#4-#8) two-way regression suite", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "w50-tier12-"));
+    const weeklyManifestDir = join(REPO, "quick/laneb/arms/manifests/weekly");
+    const createdManifestDir = !existsSync(weeklyManifestDir);
+    const createdFiles: string[] = [];
+    try {
+      const poolList = loadMultiLangPool(join(REPO, MULTILANG_POOL_FILE), MULTILANG_POOL_SHA256);
+      const spec = pinnedV2TaskSet();
+      const task = poolList.find((u) => u.id === spec.run[0]!)!;
+      const rustTask = poolList.find((u) => u.language === "rust" && spec.run.includes(u.id))!;
+      const gitEnv = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@e", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@e" };
+
+      // --- Tier 1 #1: test.patch target restore (overlapping agent test edits still earn reward 1) + fix-tests.patch conflict -> ungraded exit 1 ---
+      const repo1 = join(tmp, "repo-testpatch");
+      mkdirSync(join(repo1, "tests"), { recursive: true });
+      mkdirSync(join(repo1, "src"), { recursive: true });
+      writeFileSync(join(repo1, ".gitignore"), "node_modules/\n");
+      writeFileSync(join(repo1, "src/app.js"), "broken\n");
+      writeFileSync(join(repo1, "tests/suite.sh"), "#!/bin/sh\necho PASS:test_existing\n");
+      const git1 = (args: string[]) => {
+        const r = spawnSync("git", ["-C", repo1, ...args], { encoding: "utf8", env: gitEnv });
+        expect(r.status).toBe(0);
+        return r.stdout.trim();
+      };
+      git1(["init", "-q"]);
+      git1(["add", ".gitignore", "src/app.js", "tests/suite.sh"]);
+      git1(["commit", "-q", "-m", "base"]);
+      const base1 = git1(["rev-parse", "HEAD"]);
+      // Plant BOTH an ignored cache AND an unignored pre-existing untracked file (Tier 1 #3)
+      mkdirSync(join(repo1, "node_modules"), { recursive: true });
+      writeFileSync(join(repo1, "node_modules/cache.txt"), "keep\n");
+      writeFileSync(join(repo1, "stale_unignored.tmp"), "remove-me\n");
+
+      const hiddenTestPatch = [
+        "diff --git a/tests/suite.sh b/tests/suite.sh",
+        "--- a/tests/suite.sh",
+        "+++ b/tests/suite.sh",
+        "@@ -1,2 +1,3 @@",
+        " #!/bin/sh",
+        " echo PASS:test_existing",
+        "+grep -qx 'fixed' src/app.js && echo PASS:test_bug_fixed || echo FAIL:test_bug_fixed",
+        "diff --git a/tests/new_hidden.sh b/tests/new_hidden.sh",
+        "new file mode 100755",
+        "--- /dev/null",
+        "+++ b/tests/new_hidden.sh",
+        "@@ -0,0 +1,2 @@",
+        "+#!/bin/sh",
+        "+echo ok",
+        "",
+      ].join("\n");
+      const src1 = join(tmp, "src1");
+      makeSmUnitFixture(src1, task, {
+        repoDir: "/testbed",
+        workDir: "/testbed",
+        baseCommit: base1,
+        commands: { rebuild: [], test: ["sh tests/suite.sh && sh tests/new_hidden.sh"], print: [] },
+        testPatch: hiddenTestPatch,
+      });
+      const dest1 = join(tmp, "dest1");
+      materializeMultiLang(src1, task, dest1, { runtimeStages: "# s", runtimeCopy: "RUN echo ok\n", network: "allowlist" });
+
+      // Tier 1 #2: sm-unit.v1 task.toml under allowlist sets [verifier] network_mode = "no-network" (public stays public, v1 default stays public)
+      const tomlAllow = readFileSync(join(dest1, "task.toml"), "utf8");
+      expect(tomlAllow).toMatch(/\[verifier\][\s\S]*network_mode = "no-network"[\s\S]*\[agent\]/);
+      const dest1Pub = join(tmp, "dest1-pub");
+      materializeMultiLang(src1, task, dest1Pub, { runtimeStages: "# s", runtimeCopy: "RUN echo ok\n", network: "public" });
+      expect(readFileSync(join(dest1Pub, "task.toml"), "utf8")).toMatch(/\[verifier\][\s\S]*network_mode = "public"[\s\S]*\[agent\]/);
+      expect(taskToml(600, 300, "allowlist", "")).toMatch(/\[verifier\][\s\S]*network_mode = "public"[\s\S]*\[agent\]/);
+
+      // Tier 2 #8 (:262): MULTILANG_TEST_SH prefers bundled /opt/laneb/python/bin/python3 BEFORE system python3
+      const testSh1 = readFileSync(join(dest1, "tests/test.sh"), "utf8");
+      expect(testSh1.indexOf("/opt/laneb/python/bin/python3")).toBeGreaterThan(-1);
+      expect(testSh1.indexOf("/opt/laneb/python/bin/python3")).toBeLessThan(testSh1.indexOf("command -v python3"));
+
+      // Tier 1 #3: multiLangBaseResetScript cleans stale_unignored.tmp while preserving node_modules/cache.txt
+      const agentCopy1 = join(tmp, "agent-copy1");
+      cpSync(repo1, agentCopy1, { recursive: true });
+      const resetRes = spawnSync("sh", ["-c", multiLangBaseResetScript(agentCopy1, base1)], { encoding: "utf8" });
+      expect(resetRes.status).toBe(0);
+      expect(existsSync(join(agentCopy1, "stale_unignored.tmp"))).toBe(false);
+      expect(readFileSync(join(agentCopy1, "node_modules/cache.txt"), "utf8")).toBe("keep\n");
+
+      // Agent fixes src/app.js AND writes an overlapping regression test into tests/suite.sh AND creates tests/new_hidden.sh!
+      writeFileSync(join(agentCopy1, "src/app.js"), "fixed\n");
+      writeFileSync(join(agentCopy1, "tests/suite.sh"), "#!/bin/sh\necho PASS:test_existing\necho agent-own-test-overlap\n");
+      writeFileSync(join(agentCopy1, "tests/new_hidden.sh"), "#!/bin/sh\necho agent-new-file-collision\n");
+      const patch1 = join(tmp, "overlap-model.patch");
+      const diff1 = spawnSync("sh", ["-c", "git add -A && git diff --cached --binary " + base1], { cwd: agentCopy1, encoding: "utf8" });
+      expect(diff1.status).toBe(0);
+      writeFileSync(patch1, diff1.stdout);
+      expect(diff1.stdout).not.toContain("stale_unignored.tmp");
+
+      // Verifier repo1 STILL has stale_unignored.tmp; grade.py cleans it, applies model.patch, restores test.patch targets, applies test.patch -> reward 1!
+      const reward1 = join(tmp, "reward1.txt");
+      const grade1 = spawnSync("python3", [join(dest1, "tests/grade.py")], {
+        encoding: "utf8",
+        env: { ...process.env, LANEB_TESTS_DIR: join(dest1, "tests"), LANEB_REPO_DIR: repo1, LANEB_WORK_DIR: repo1, LANEB_REWARD_PATH: reward1, LANEB_MODEL_PATCH: patch1 },
+      });
+      expect(grade1.stderr).toBe("");
+      expect(grade1.status).toBe(0);
+      expect(readFileSync(reward1, "utf8").trim()).toBe("1");
+      expect(existsSync(join(repo1, "stale_unignored.tmp"))).toBe(false);
+      expect(readFileSync(join(repo1, "node_modules/cache.txt"), "utf8")).toBe("keep\n");
+
+      // Split-Rust fix-tests.patch conflict must exit 1 (ungraded, no reward.txt) instead of silently writing reward 0
+      const repoSplit = join(tmp, "repo-split-conflict");
+      mkdirSync(repoSplit, { recursive: true });
+      writeFileSync(join(repoSplit, "lib.rs"), "fn f() -> i32 { 0 }\n// tail\n");
+      const gitS = (args: string[]) => {
+        const r = spawnSync("git", ["-C", repoSplit, ...args], { encoding: "utf8", env: gitEnv });
+        expect(r.status).toBe(0);
+        return r.stdout.trim();
+      };
+      gitS(["init", "-q"]);
+      gitS(["add", "lib.rs"]);
+      gitS(["commit", "-q", "-m", "base"]);
+      const baseSplit = gitS(["rev-parse", "HEAD"]);
+      const fixSrcP = "diff --git a/lib.rs b/lib.rs\n--- a/lib.rs\n+++ b/lib.rs\n@@ -1,2 +1,2 @@\n-fn f() -> i32 { 0 }\n+fn f() -> i32 { 1 }\n // tail\n";
+      const fixTstP = "diff --git a/lib.rs b/lib.rs\n--- a/lib.rs\n+++ b/lib.rs\n@@ -1,2 +1,3 @@\n fn f() -> i32 { 0 }\n // tail\n+// hidden rust test\n";
+      makeSmUnitFixture(src1, rustTask, { baseCommit: baseSplit, commands: { rebuild: [], test: ["echo PASS:test_bug_fixed"], print: [] }, testPatch: "", fixPatch: fixSrcP + fixTstP, fixSourcePatch: fixSrcP, fixTestsPatch: fixTstP });
+      const destSplit = join(tmp, "dest-split");
+      materializeMultiLang(src1, rustTask, destSplit, { runtimeStages: "# s", runtimeCopy: "RUN echo ok\n", network: "allowlist" });
+      const conflictingModelPatch = join(tmp, "conflict-model.patch");
+      writeFileSync(conflictingModelPatch, "diff --git a/lib.rs b/lib.rs\n--- a/lib.rs\n+++ b/lib.rs\n@@ -1,2 +1,2 @@\n-fn f() -> i32 { 0 }\n-\n+fn f() -> i32 { 42 }\n+// rewritten completely\n".replace("-\n", "-// tail\n"));
+      const rewardSplit = join(tmp, "reward-split.txt");
+      const gradeSplit = spawnSync("python3", [join(destSplit, "tests/grade.py")], {
+        encoding: "utf8",
+        env: { ...process.env, LANEB_TESTS_DIR: join(destSplit, "tests"), LANEB_REPO_DIR: repoSplit, LANEB_WORK_DIR: repoSplit, LANEB_REWARD_PATH: rewardSplit, LANEB_MODEL_PATCH: conflictingModelPatch },
+      });
+      expect(gradeSplit.status).toBe(1);
+      expect(gradeSplit.stderr).toContain("test_patch_conflict");
+      expect(existsSync(rewardSplit)).toBe(false);
+
+      // --- Tier 2 #4: owed() schedules 0 reruns for WeeklyPatchExportError even on partial pulls (missing summary OR missing proxy+SDK) ---
+      const makeOwedTrial = (partDir: string, trial: string, agentName: string, armLabel: string, optsT: { exc: string; writeSummary: boolean; summaryOk: number; writeProxy: boolean; proxyOk: number }) => {
+        const jobDir = join(partDir, "pulled/jobs/job-1");
+        const td = join(jobDir, trial);
+        mkdirSync(join(td, "evaluator"), { recursive: true });
+        mkdirSync(join(partDir, "pulled/out"), { recursive: true });
+        writeFileSync(join(td, "config.json"), JSON.stringify({ agent: { name: agentName, kwargs: { arm: armLabel, upstream_model: armLabel.startsWith("cx-") ? MODELS.sol.id : MODELS.opus.id } }, task: { path: "/tasks/" + task.id } }));
+        writeFileSync(join(td, "result.json"), JSON.stringify({ trial_name: trial, task_name: task.id, exception_info: { exception_type: optsT.exc }, verifier_result: null }));
+        if (optsT.writeSummary) {
+          writeFileSync(join(td, "evaluator/laneb-summary.json"), JSON.stringify({ session: { ok_responses: optsT.summaryOk }, patch: { rc: 2, stderr: "export fail" } }));
+        }
+        const sessFile = join(partDir, "pulled/out/proxy-sessions.jsonl");
+        if (optsT.writeProxy) {
+          writeFileSync(sessFile, JSON.stringify({ id: "s-" + trial, trial, ok_responses: optsT.proxyOk, spent_micros: 10000, opened_at: "2026-12-05T12:00:00Z" }) + "\n");
+        } else {
+          writeFileSync(sessFile, "");
+        }
+      };
+      // Case A: Claude WeeklyPatchExportError with missing laneb-summary.json, proxy ok_responses=1 -> 0 reruns
+      const pA = join(tmp, "owed-a");
+      makeOwedTrial(pA, "tr-a", "laneb-weekly-claude", "candidate", { exc: "WeeklyPatchExportError", writeSummary: false, summaryOk: 0, writeProxy: true, proxyOk: 1 });
+      const rowsA = buildWeeklyTable({ jobs: [{ dir: join(pA, "pulled/jobs/job-1"), part: "p1" }], sessions: [join(pA, "pulled/out/proxy-sessions.jsonl")] });
+      expect(rowsA.length).toBe(1);
+      expect(rowsA[0]!.outcome).toBe("infra");
+      expect(rowsA[0]!.reason).toContain("patch export failed");
+      expect(owed([{ part: "p1", dir: join(pA, "pulled") }]).owed).toEqual([]);
+      // Case B: Claude WeeklyPatchExportError with laneb-summary.json present, missing proxy + sdk-messages -> 0 reruns
+      const pB = join(tmp, "owed-b");
+      makeOwedTrial(pB, "tr-b", "laneb-weekly-claude", "candidate", { exc: "WeeklyPatchExportError", writeSummary: true, summaryOk: 1, writeProxy: false, proxyOk: 0 });
+      const rowsB = buildWeeklyTable({ jobs: [{ dir: join(pB, "pulled/jobs/job-1"), part: "p1" }], sessions: [join(pB, "pulled/out/proxy-sessions.jsonl")] });
+      expect(rowsB.length).toBe(1);
+      expect(rowsB[0]!.outcome).toBe("infra");
+      expect(rowsB[0]!.reason).toContain("patch export failed");
+      expect(owed([{ part: "p1", dir: join(pB, "pulled") }]).owed).toEqual([]);
+      // Case C: Codex WeeklyPatchExportError with missing laneb-summary.json, proxy ok_responses=1 -> 0 reruns
+      const pC = join(tmp, "owed-c");
+      makeOwedTrial(pC, "tr-c", "laneb-weekly-codex", "cx-candidate", { exc: "WeeklyPatchExportError", writeSummary: false, summaryOk: 0, writeProxy: true, proxyOk: 1 });
+      const rowsC = buildWeeklyTable({ jobs: [{ dir: join(pC, "pulled/jobs/job-1"), part: "s1" }], sessions: [join(pC, "pulled/out/proxy-sessions.jsonl")] });
+      expect(rowsC.length).toBe(1);
+      expect(rowsC[0]!.outcome).toBe("infra");
+      expect(rowsC[0]!.reason).toContain("patch export failed");
+      expect(owed([{ part: "s1", dir: join(pC, "pulled") }]).owed).toEqual([]);
+      // Case C2: Claude and Codex WeeklyPatchExportError with proxy ok_responses=0 -> still 0 reruns
+      const pC2 = join(tmp, "owed-c2");
+      makeOwedTrial(pC2, "tr-c2", "laneb-weekly-claude", "candidate", { exc: "WeeklyPatchExportError", writeSummary: false, summaryOk: 0, writeProxy: true, proxyOk: 0 });
+      expect(owed([{ part: "p1", dir: join(pC2, "pulled") }]).owed).toEqual([]);
+      const pC3 = join(tmp, "owed-c3");
+      makeOwedTrial(pC3, "tr-c3", "laneb-weekly-codex", "cx-candidate", { exc: "WeeklyPatchExportError", writeSummary: false, summaryOk: 0, writeProxy: true, proxyOk: 0 });
+      expect(owed([{ part: "s1", dir: join(pC3, "pulled") }]).owed).toEqual([]);
+      // Case D (control): Claude LanebInfraError with 0 responses -> 1 rerun owed!
+      const pD = join(tmp, "owed-d");
+      makeOwedTrial(pD, "tr-d", "laneb-weekly-claude", "candidate", { exc: "LanebInfraError", writeSummary: false, summaryOk: 0, writeProxy: true, proxyOk: 0 });
+      expect(owed([{ part: "p1", dir: join(pD, "pulled") }]).owed.length).toBe(1);
+
+      // --- Tier 2 #5: formsOf / otherPattern / scanText / contaminationSearch handle TB2 slugs & _interface IDs ---
+      expect(formsOf("filter-js-from-html")).toEqual({ id: "filter-js-from-html", owner: "", repo: "", n: "", others: [] });
+      expect(otherPattern(["filter-js-from-html"])).toBe("");
+      expect(formsOf("a2aproject__a2a-python-682_interface")).toEqual({
+        id: "a2aproject__a2a-python-682_interface",
+        owner: "a2aproject",
+        repo: "a2a-python",
+        n: "682",
+        others: ["a2aproject/a2a-python#682", "a2aproject/a2a-python/pull/682", "a2aproject/a2a-python/issues/682"],
+      });
+      expect(otherPattern(["filter-js-from-html", "a2aproject__a2a-python-682_interface"])).toContain("a2aproject\\/a2a\\-python\\#682");
+      expect(scanText("mentions filter-js-from-html and a2aproject/a2a-python#682", ["filter-js-from-html", "a2aproject__a2a-python-682_interface"])).toEqual(["a2aproject__a2a-python-682_interface", "filter-js-from-html"]);
+      expect(() => formsOf("../bad/id")).toThrow(/E_WEEKLY_PIN/);
+      const scanTree = join(tmp, "scan-tree");
+      mkdirSync(scanTree, { recursive: true });
+      writeFileSync(join(scanTree, "clean.txt"), "nothing relevant here\n");
+      expect(contaminationSearch(scanTree, ["filter-js-from-html"])).toEqual({ hits: {}, error: null });
+      writeFileSync(join(scanTree, "hit.txt"), "ref filter-js-from-html and a2aproject/a2a-python/pull/682\n");
+      expect(contaminationSearch(scanTree, ["filter-js-from-html", "a2aproject__a2a-python-682_interface"])).toEqual({
+        hits: { "a2aproject__a2a-python-682_interface": ["./hit.txt"], "filter-js-from-html": ["./hit.txt"] },
+        error: null,
+      });
+
+      // --- Tier 2 #6: checkMultiLangPartManifest recomputes on-disk task payload digests against manifest + frozen pin file ---
+      const armDir = join(tmp, "arms");
+      mkdirSync(armDir, { recursive: true });
+      writeFileSync(join(armDir, "w50stub.tar"), "stub-tar-bytes");
+      const pinsPath = join(tmp, "pins.json");
+      const expPins = spawnSync(process.execPath, [join(REPO, "quick/laneb/runner/prepare-run.ts"), "--export-multilang-pins", pinsPath], {
+        cwd: REPO,
+        encoding: "utf8",
+        env: { ...process.env, SWEREBENCH_MULTILANG: src1, TASKS: task.id },
+      });
+      expect(expPins.status).toBe(0);
+      const pinsSha = sha256File(pinsPath);
+      const prepDir = join(tmp, "part-prep");
+      const prepRun = spawnSync(process.execPath, [join(REPO, "quick/laneb/runner/prepare-run.ts"), prepDir, "p1", "claude-opus-5-5", "w50stub", armDir, "1", "1"], {
+        cwd: REPO,
+        encoding: "utf8",
+        env: { ...process.env, TASK_SET: "swerebench-multilang", SWEREBENCH_MULTILANG: src1, TASKS: task.id, ALLOW_UNREGISTERED_ARMS: "1", MULTILANG_PAYLOAD_PINS: pinsPath, MULTILANG_PAYLOAD_PINS_SHA256: pinsSha },
+      });
+      expect(prepRun.status).toBe(0);
+      // Clean prepared dir passes with full pin-file + planned-tasks verification
+      expect(() => checkMultiLangPartManifest(prepDir, pinsSha, pinsPath, [task.id])).not.toThrow();
+      // Post-prepare tamper of tasks/<id>/tests/grade.py (leaving manifest.json untouched!) MUST be refused
+      const gradeFile = join(prepDir, "tasks", task.id, "tests/grade.py");
+      const origGrade = readFileSync(gradeFile, "utf8");
+      writeFileSync(gradeFile, origGrade + "\n# tampered\n");
+      expect(() => checkMultiLangPartManifest(prepDir, pinsSha, pinsPath, [task.id])).toThrow(/canonical payload digest/);
+      // Forging manifest.tasks[id].payloadDigest to match the tampered file MUST STILL be refused against pinsPath!
+      const manPath = join(prepDir, "manifest.json");
+      const origMan = readFileSync(manPath, "utf8");
+      const forgedMan = JSON.parse(origMan);
+      forgedMan.tasks[task.id].payloadDigest = multiLangPayloadDigest(join(prepDir, "tasks", task.id));
+      writeFileSync(manPath, JSON.stringify(forgedMan, null, 2) + "\n");
+      expect(() => checkMultiLangPartManifest(prepDir, pinsSha, pinsPath, [task.id])).toThrow(/differs from frozen pin/);
+      writeFileSync(gradeFile, origGrade);
+      writeFileSync(manPath, origMan);
+      expect(() => checkMultiLangPartManifest(prepDir, pinsSha, pinsPath, [task.id])).not.toThrow();
+
+      // --- Tier 2 #7: pilot-report --week rejects Pilot A rows paired with Pilot B --work + --week, and accepts rows built from Pilot B ---
+      if (createdManifestDir) mkdirSync(weeklyManifestDir, { recursive: true });
+      const stubShas: Record<string, string> = { candidate: "c".repeat(64), stable: "s".repeat(64), none: NONE_TAR_SHA256 };
+      const shaByArm: Record<string, string> = { ...stubShas };
+      for (const arm of ["candidate", "stable", "none"] as const) {
+        const f = join(weeklyManifestDir, arm + ".json");
+        if (existsSync(f)) shaByArm[arm] = JSON.parse(readFileSync(f, "utf8")).tar.sha256;
+        else { writeFileSync(f, JSON.stringify({ arm, tar: { sha256: stubShas[arm] } }) + "\n"); createdFiles.push(f); }
+      }
+      const v2ManPath = join(REPO, CHANGE8, "task-set-v2.json");
+      const v2ManSha = sha256File(v2ManPath);
+      const pinsA = join(tmp, "pins-a.json");
+      const pinsB = join(tmp, "pins-b.json");
+      writeFileSync(pinsA, JSON.stringify({ payload_digests: Object.fromEntries([...spec.run, ...spec.pilot].map((id) => [id, "sha256:" + "1".repeat(64)])) }) + "\n");
+      writeFileSync(pinsB, JSON.stringify({ payload_digests: Object.fromEntries([...spec.run, ...spec.pilot].map((id) => [id, "sha256:" + "2".repeat(64)])) }) + "\n");
+      const shaA = sha256File(pinsA), shaB = sha256File(pinsB);
+      const weekB = join(tmp, "week-b");
+      mkdirSync(weekB, { recursive: true });
+      writeFileSync(join(weekB, "week.json"), JSON.stringify(makeWeek({ task_set: "v2", task_set_file: v2ManPath, task_set_sha256: v2ManSha, multilang_payload_pins_file: pinsB, multilang_payload_pins_sha256: shaB }), null, 2) + "\n");
+      const pilotWorkB = join(tmp, "pilot-work-b");
+      mkdirSync(join(pilotWorkB, "pilot/pulled/jobs/job-b"), { recursive: true });
+      mkdirSync(join(pilotWorkB, "pilot/pulled/out"), { recursive: true });
+      writeFileSync(join(pilotWorkB, "task-set.json"), readFileSync(v2ManPath));
+      writeFileSync(join(pilotWorkB, "multilang-payload-pins.json"), readFileSync(pinsB));
+      writeFileSync(join(pilotWorkB, "pilot-task-set.json"), JSON.stringify({ task_set: "v2", task_set_file: "task-set.json", task_set_sha256: v2ManSha, multilang_payload_pins_file: "multilang-payload-pins.json", multilang_payload_pins_sha256: shaB }));
+      writeFileSync(join(pilotWorkB, "plan.json"), JSON.stringify({ item: "weekly-pilot", run_id: "run-b", task_set: "swerebench-multilang", parts: [{ name: "pilot" }], inputs: { "week:task_set": "v2", "week:task_set_sha256": v2ManSha, "week:multilang_payload_pins_sha256": shaB } }));
+      writeFileSync(join(pilotWorkB, "pilot/manifest.json"), JSON.stringify({ multilang_payload_pins_sha256: shaB }));
+      // Populate pulled trials in pilotWorkB and build Pilot B's real table via buildWeeklyTable
+      const proxySessLines: string[] = [];
+      let tIdx = 0;
+      for (const tid of spec.pilot) {
+        for (const arm of ["candidate", "stable", "none"] as const) {
+          const tn = "pilot-b-" + ++tIdx;
+          const td = join(pilotWorkB, "pilot/pulled/jobs/job-b", tn);
+          mkdirSync(join(td, "evaluator/gstack-hooks/hooks"), { recursive: true });
+          writeFileSync(join(td, "config.json"), JSON.stringify({ agent: { name: "laneb-weekly-claude", kwargs: { arm, upstream_model: MODELS.opus.id } }, task: { path: "/tasks/" + tid } }));
+          writeFileSync(join(td, "result.json"), JSON.stringify({ trial_name: tn, task_name: tid, verifier_result: { rewards: { reward: 1 } } }));
+          writeFileSync(join(td, "evaluator/usersim-events.jsonl"), JSON.stringify({ event: "arm", tar_sha256: shaByArm[arm] }) + "\n");
+          writeFileSync(join(td, "evaluator/sdk-messages.jsonl"), JSON.stringify({ type: "SystemMessage", init: { skills: arm === "none" ? [] : ["gstack", "ship"] } }) + "\n");
+          if (arm !== "none") writeFileSync(join(td, "evaluator/gstack-hooks/hooks/skill-route.log"), "event=route skill=ship\n");
+          proxySessLines.push(JSON.stringify({ id: "s-" + tn, trial: tn, ok_responses: 2, spent_micros: 100000, opened_at: "2026-12-05T12:00:00Z" }));
+        }
+      }
+      const sessPathB = join(pilotWorkB, "pilot/pulled/out/proxy-sessions.jsonl");
+      writeFileSync(sessPathB, proxySessLines.join("\n") + "\n");
+      const builtB = buildWeeklyTable({ jobs: [{ dir: join(pilotWorkB, "pilot/pulled/jobs/job-b") }], sessions: [sessPathB] });
+      expect(builtB.length).toBe(9);
+      expect(builtB.every((r) => r.payload_pins_sha256 === shaB && r.run_id === "run-b")).toBe(true);
+      const tableB = join(tmp, "pilot-b.jsonl");
+      writeFileSync(tableB, builtB.map((r) => JSON.stringify(r)).join("\n") + "\n");
+      const tableAStalePin = join(tmp, "pilot-a-pin.jsonl");
+      writeFileSync(tableAStalePin, builtB.map((r) => JSON.stringify({ ...r, payload_pins_sha256: shaA })).join("\n") + "\n");
+      const tableAStaleTrial = join(tmp, "pilot-a-trial.jsonl");
+      writeFileSync(tableAStaleTrial, builtB.map((r) => JSON.stringify({ ...r, trial: "other-" + r.trial, run_id: "run-a" })).join("\n") + "\n");
+      // Negative: Pilot A rows (wrong pin or wrong run/trial) MUST be refused against Pilot B work + Week B
+      expect(await weeklyMain(["pilot-report", tableAStalePin, "--work", pilotWorkB, "--week", weekB])).toBe(2);
+      expect(await weeklyMain(["pilot-report", tableAStaleTrial, "--work", pilotWorkB, "--week", weekB])).toBe(2);
+      // Positive: real Pilot B table passes cleanly
+      expect(await weeklyMain(["pilot-report", tableB, "--work", pilotWorkB, "--week", weekB])).toBe(0);
+
+      // --- Tier 2 #8 (:574, :642, :685): Harbor Dockerfile context COPY/ADD refusal, missing WORKDIR refusal, and fresh digest ---
+      const harborRoot = join(tmp, "harbor-checks");
+      const makeHarbor = (id: string, df: string) => {
+        const d = join(harborRoot, id);
+        mkdirSync(join(d, "environment"), { recursive: true });
+        mkdirSync(join(d, "tests"), { recursive: true });
+        writeFileSync(join(d, "instruction.md"), "Task\n");
+        writeFileSync(join(d, "task.toml"), "[agent]\ntimeout_sec = 1800\n[verifier]\ntimeout_sec = 600\n");
+        writeFileSync(join(d, "environment/Dockerfile"), df);
+        writeFileSync(join(d, "tests/test.sh"), "#!/bin/sh\necho 1 > /logs/verifier/reward.txt\n");
+      };
+      const hOpts = { runtimeStages: "# s", runtimeCopy: "RUN echo ok\n", network: "allowlist" as const };
+      // Bare COPY without --from= refused
+      const tCopy = { ...task, id: "harbor-copy-fail" };
+      makeHarbor(tCopy.id, "FROM docker.io/swerebench/base:latest\nWORKDIR /testbed\nCOPY setup.sh /tmp/setup.sh\n");
+      expect(() => materializeMultiLang(harborRoot, tCopy, join(tmp, "out-copy"), hOpts)).toThrow(/context-dependent COPY/);
+      // Missing WORKDIR in Harbor Dockerfile refused
+      const tNoWd = { ...task, id: "harbor-nowd-fail" };
+      makeHarbor(tNoWd.id, "FROM docker.io/swerebench/base:latest\nRUN echo ok\n");
+      expect(() => materializeMultiLang(harborRoot, tNoWd, join(tmp, "out-nowd"), hOpts)).toThrow(/sets no explicit WORKDIR/);
+      // Valid Harbor layout returns fresh digest matching treeDigest(dest) after rewriting tests/test.sh
+      const tValid = { ...task, id: "harbor-valid" };
+      makeHarbor(tValid.id, "FROM docker.io/swerebench/base:latest\nWORKDIR /testbed\nRUN echo ok\n");
+      const destValid = join(tmp, "out-valid-harbor");
+      const resValid = materializeMultiLang(harborRoot, tValid, destValid, hOpts);
+      expect(resValid.digest).toBe(treeDigest(destValid));
+    } finally {
+      for (const f of createdFiles) rmSync(f, { force: true });
+      if (createdManifestDir) rmSync(weeklyManifestDir, { recursive: true, force: true });
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});

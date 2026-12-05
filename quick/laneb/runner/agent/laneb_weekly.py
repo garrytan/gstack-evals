@@ -25,7 +25,7 @@ import laneb_agent
 import laneb_codex
 from laneb_agent import LanebInfraError
 from laneb_b2_codex import LanebB2CodexAgent
-from laneb_hooks import LanebHooksAgent
+from laneb_hooks import STRIP_SNAPSHOT, LanebHooksAgent
 from laneb_weekly_immunity import (
     AUTO_ESCALATE_ENV,
     AUTO_ESCALATE_SETTING,
@@ -33,12 +33,17 @@ from laneb_weekly_immunity import (
     EVAL_SUBJECT_ENV,
     WEEKLY_CLAUDE_AGENT_NAME,
     WEEKLY_CODEX_AGENT_NAME,
+    WeeklyPatchExportError,
     auto_escalate_off_script,
     enforce_eval_subject_env,
     is_gstack_arm,
+    patch_export_failure,
+    run_weekly_strip_snapshot,
+    weekly_capture_base_commit_script,
     weekly_claude_forwarded_env,
     weekly_claude_wrapper_script,
     weekly_codex_plain_env,
+    weekly_export_patch_script,
 )
 
 CLAUDE_GSTACK_CONFIG = "/root/.claude/skills/gstack/bin/gstack-config"
@@ -52,6 +57,57 @@ def _enforce_container_auto_escalate_off(agent, container: str, gstack_config: s
         raise LanebInfraError(f"arm {agent.options.arm}: failed to enforce {AUTO_ESCALATE_SETTING}={AUTO_ESCALATE_VALUE}: {err}")
 
 
+def _capture_base_commit_weekly(agent, container: str) -> str | None:
+    repo = agent.options.repo_dir
+    if not repo:
+        agent._base_commit = ""
+        return None
+    res = agent._exec(container, weekly_capture_base_commit_script(repo), timeout=laneb_agent.PROBE_TIMEOUT_S)
+    sha = (res.stdout or b"").decode(errors="replace").strip()
+    if res.returncode != 0 or len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha):
+        err = (res.stderr or b"").decode(errors="replace").strip()[:300]
+        raise LanebInfraError(f"failed to capture starting base commit for repo_dir={repo!r}: rc={res.returncode} sha={sha!r} {err}")
+    agent._base_commit = sha
+    return sha
+
+
+def _strip_snapshot_weekly(agent, container: str) -> list[str]:
+    root = agent.options.workdir or "."
+
+    def _exec_probe(probe: str, target_root: str, payload: bytes) -> tuple[int, str, str]:
+        res = subprocess.run(
+            ["docker", "exec", "-i", container, "sh", "-c", probe, "_", target_root],
+            input=payload,
+            capture_output=True,
+            timeout=300,
+        )
+        return (
+            res.returncode,
+            (res.stdout or b"").decode("utf-8", errors="replace"),
+            (res.stderr or b"").decode("utf-8", errors="replace"),
+        )
+
+    try:
+        return run_weekly_strip_snapshot(_exec_probe, root, STRIP_SNAPSHOT)
+    except Exception as e:
+        raise LanebInfraError(str(e)) from None
+
+
+def _export_patch_weekly(agent, container: str) -> dict:
+    repo = agent.options.repo_dir
+    if not repo:
+        return {"event": "patch", "skipped": "task is graded on container state"}
+    base_commit = getattr(agent, "_base_commit", "") or ""
+    res = agent._exec(container, weekly_export_patch_script(repo, base_commit=base_commit), timeout=120)
+    return {
+        "event": "patch",
+        "base_commit": base_commit or None,
+        "rc": res.returncode,
+        "bytes": res.stdout.decode(errors="replace").strip(),
+        "stderr": res.stderr.decode(errors="replace")[-300:],
+    }
+
+
 class LanebWeeklyClaudeAgent(LanebHooksAgent):
     """Unpinned weekly-stable Claude Code agent (Opus and OpenRouter Neon) with eval-subject immunity."""
 
@@ -59,13 +115,22 @@ class LanebWeeklyClaudeAgent(LanebHooksAgent):
     def name() -> str:
         return WEEKLY_CLAUDE_AGENT_NAME
 
+    def _strip_snapshot(self, container: str) -> list[str]:
+        return _strip_snapshot_weekly(self, container)
+
     def _inject_arm(self, container: str) -> dict:
         info = super()._inject_arm(container)
         info["eval_subject"] = "1"
         if is_gstack_arm(self.options.arm):
             _enforce_container_auto_escalate_off(self, container, CLAUDE_GSTACK_CONFIG)
             info[AUTO_ESCALATE_SETTING] = AUTO_ESCALATE_VALUE
+        base_sha = _capture_base_commit_weekly(self, container)
+        if base_sha:
+            info["base_commit"] = base_sha
         return info
+
+    def _export_patch(self, container: str) -> dict:
+        return _export_patch_weekly(self, container)
 
     async def run(self, instruction: str, environment, context) -> None:
         if self.options.system_prompt not in laneb_agent.SYSTEM_PROMPTS:
@@ -241,6 +306,9 @@ class LanebWeeklyClaudeAgent(LanebHooksAgent):
                 raise cancelled
         if summary["session"] is not None and not summary["session"].get("ok_responses"):
             raise LanebInfraError(f"no model response reached the agent, so this is an infrastructure failure: {error or result}") from error
+        patch_err = patch_export_failure(summary)
+        if patch_err is not None:
+            raise WeeklyPatchExportError(f"patch export failed: {patch_err}") from error
 
 
 class LanebWeeklyCodexAgent(LanebB2CodexAgent):
@@ -250,12 +318,18 @@ class LanebWeeklyCodexAgent(LanebB2CodexAgent):
     def name() -> str:
         return WEEKLY_CODEX_AGENT_NAME
 
+    def _strip_snapshot(self, container: str) -> list[str]:
+        return _strip_snapshot_weekly(self, container)
+
     def _inject_arm(self, container: str) -> dict:
         info = super()._inject_arm(container)
         info["eval_subject"] = "1"
         if is_gstack_arm(self.options.arm):
             _enforce_container_auto_escalate_off(self, container, self.options.gstack_config or CODEX_GSTACK_CONFIG)
             info[AUTO_ESCALATE_SETTING] = AUTO_ESCALATE_VALUE
+        base_sha = _capture_base_commit_weekly(self, container)
+        if base_sha:
+            info["base_commit"] = base_sha
         return info
 
     def _init_record(self, container: str) -> dict:
@@ -299,6 +373,21 @@ class LanebWeeklyCodexAgent(LanebB2CodexAgent):
                 events.append(ev)
                 out.write(json.dumps({"exec": n, **ev}) + "\n")
         return {**laneb_codex.exec_result(events), "exit": proc.returncode, "stopped": self._stop.is_set(), "exec": n}
+
+    def _export_patch(self, container: str) -> dict:
+        return _export_patch_weekly(self, container)
+
+    def _teardown(self, container: str, session_id: str, log, base: dict) -> dict:
+        summary = super()._teardown(container, session_id, log, base)
+        self._last_summary = summary
+        return summary
+
+    async def run(self, instruction: str, environment, context) -> None:
+        self._last_summary = None
+        await super().run(instruction, environment, context)
+        patch_err = patch_export_failure(self._last_summary)
+        if patch_err is not None:
+            raise WeeklyPatchExportError(f"patch export failed: {patch_err}")
 
     def _run_codex(self, container: str, prompt: str, token: str, evdir: Path, log) -> dict:
         # Validate codex_env before any exec runs so a non-"1" GSTACK_EVAL_SUBJECT override fails fast.

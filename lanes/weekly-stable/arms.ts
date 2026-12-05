@@ -227,14 +227,22 @@ export function armsCheck(out: string, shas: Record<GstackArm, string>, model: M
 // owner__repo-N (case-sensitive), and owner/repo#N, owner/repo/pull/N and owner/repo/issues/N (case-insensitive), each
 // followed by a non-digit or the end of the text.
 export function formsOf(id: string) {
-  const m = /^(.+?)__(.+)-(\d+)$/.exec(id);
-  if (!m) return pinErr("task id " + id + " is not owner__repo-N");
-  const [, owner, repo, n] = m as unknown as [string, string, string, string];
-  return { id, owner, repo, n, others: [owner + "/" + repo + "#" + n, owner + "/" + repo + "/pull/" + n, owner + "/" + repo + "/issues/" + n] };
+  const m = /^(.+?)__(.+)-(\d+)(?:_interface)?$/.exec(id);
+  if (m) {
+    const [, owner, repo, n] = m as unknown as [string, string, string, string];
+    return { id, owner, repo, n, others: [owner + "/" + repo + "#" + n, owner + "/" + repo + "/pull/" + n, owner + "/" + repo + "/issues/" + n] };
+  }
+  if (/^[a-z0-9][a-z0-9._-]{0,127}$/.test(id)) {
+    return { id, owner: "", repo: "", n: "", others: [] };
+  }
+  return pinErr("task id " + id + " is not owner__repo-N or a valid task slug");
 }
 const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\/#-]/g, "\\$&");
 export const idPattern = (ids: string[]) => "(?:" + ids.map((i) => esc(i)).join("|") + ")(?![0-9])";
-export const otherPattern = (ids: string[]) => "(?:" + ids.flatMap((i) => formsOf(i).others.map(esc)).join("|") + ")(?![0-9])";
+export const otherPattern = (ids: string[]) => {
+  const all = ids.flatMap((i) => formsOf(i).others.map(esc));
+  return all.length ? "(?:" + all.join("|") + ")(?![0-9])" : "";
+};
 /** The ids a text names, in any form. */
 export function scanText(text: string, ids: string[]): string[] {
   const hit = new Set<string>(), lower = text.toLowerCase();
@@ -247,7 +255,11 @@ export function scanText(text: string, ids: string[]): string[] {
 /** Every file under a built tree (the gstack checkout and everything ./setup wrote), binary files read as text. */
 export function contaminationSearch(tree: string, ids: string[]): { hits: Record<string, string[]>; error: string | null } {
   const hits: Record<string, string[]> = {};
-  for (const [flags, pattern] of [[["-P"], idPattern(ids)], [["-P", "-i"], otherPattern(ids)]] as const) {
+  const passes: ReadonlyArray<readonly [readonly string[], string]> = [
+    [["-P"], idPattern(ids)],
+    ...(otherPattern(ids) ? [[["-P", "-i"], otherPattern(ids)] as const] : []),
+  ];
+  for (const [flags, pattern] of passes) {
     const r = spawnSync("grep", ["-r", "-a", "-o", "-H", ...flags, pattern, "."], { cwd: tree, encoding: "utf8", maxBuffer: 256 << 20 });
     if (r.status !== 0 && r.status !== 1) return { hits, error: "grep exited " + r.status + ": " + (r.stderr ?? "").trim().slice(0, 300) };
     for (const line of (r.stdout ?? "").split("\n").filter(Boolean)) {

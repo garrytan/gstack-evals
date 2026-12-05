@@ -1,0 +1,58 @@
+// Copyright (c) 2026 Garry Tan. MIT License.
+// Self-contained MultiLang payload-digest hashing and pin-file authentication.
+// Kept free of imports outside quick/laneb/ so remote L1 hosts (host-up) stay isolated.
+import { createHash } from "node:crypto";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { join, relative } from "node:path";
+
+/** Loads and verifies a MultiLang canonical payload-digest pin file from one single buffer read
+ *  (either { payload_digests }, { tasks }, or flat map), avoiding any hash-then-parse TOCTOU window. */
+export function parseMultiLangPayloadPins(file: string, wantSha256: string): { file: string; sha256: string; digests: Map<string, string> } {
+  if (!existsSync(file)) throw new Error(`E_USAGE MULTILANG_PAYLOAD_PINS ${file} does not exist`);
+  const raw = readFileSync(file);
+  const got = createHash("sha256").update(raw).digest("hex");
+  if (got !== wantSha256) throw new Error(`E_USAGE MULTILANG_PAYLOAD_PINS ${file} has sha256 ${got}, not MULTILANG_PAYLOAD_PINS_SHA256 ${wantSha256}`);
+  const doc = JSON.parse(raw.toString("utf8")) as Record<string, unknown>;
+  const digests = new Map<string, string>();
+  const rawMap = (doc.payload_digests && typeof doc.payload_digests === "object" && !Array.isArray(doc.payload_digests))
+    ? (doc.payload_digests as Record<string, unknown>)
+    : (doc.tasks && typeof doc.tasks === "object" && !Array.isArray(doc.tasks))
+      ? Object.fromEntries(Object.entries(doc.tasks as Record<string, any>).map(([k, v]) => [k, v?.payloadDigest ?? v?.payload_digest]))
+      : doc;
+  for (const [k, v] of Object.entries(rawMap)) {
+    if (typeof v !== "string" || !/^sha256:[0-9a-f]{64}$/.test(v)) {
+      throw new Error(`E_USAGE MULTILANG_PAYLOAD_PINS ${file}: invalid digest for ${k}: ${JSON.stringify(v)}`);
+    }
+    digests.set(k, v);
+  }
+  return { file, sha256: got, digests };
+}
+
+/** Canonical model-agnostic sha256 digest of a materialized MultiLang task instruction, pinned base Dockerfile,
+ *  and grading specification (instruction.md, task.toml, and every file under tests/, including tests/Dockerfile
+ *  which embeds the task's pinned FROM and setup lines without model-specific runtimeStages/runtimeCopy/TASK_SETUP).
+ *  Identical across Opus, Sol, and Neon for the same task across both sm-unit.v1 and Harbor layouts. */
+export function multiLangPayloadDigest(dest: string): string {
+  const files: string[] = [];
+  for (const top of ["instruction.md", "task.toml"]) {
+    const p = join(dest, top);
+    if (existsSync(p)) files.push(top);
+  }
+  const testsRoot = join(dest, "tests");
+  if (existsSync(testsRoot)) {
+    const walk = (d: string) => {
+      for (const name of readdirSync(d).sort()) {
+        const p = join(d, name);
+        if (statSync(p).isDirectory()) walk(p);
+        else files.push(relative(dest, p));
+      }
+    };
+    walk(testsRoot);
+  }
+  const h = createHash("sha256");
+  for (const rel of files.sort()) {
+    const fh = createHash("sha256").update(readFileSync(join(dest, rel))).digest("hex");
+    h.update(`${rel}\0${fh}\n`);
+  }
+  return "sha256:" + h.digest("hex");
+}
