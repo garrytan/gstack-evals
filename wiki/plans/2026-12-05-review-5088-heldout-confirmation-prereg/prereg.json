@@ -1,0 +1,427 @@
+{
+  "schema": "gstack-evals.prereg/1",
+  "id": "2026-12-05-review-5088-heldout-confirmation-prereg",
+  "date_utc": "2026-12-05",
+  "suite": {
+    "kind": "sealed_heldout",
+    "name": "review-units-r2-heldout",
+    "sha256": "3546df93c837d58697b029f1b34ad8a626be6cf08fcceadfb3fd59ce66281154",
+    "bytes": 20951,
+    "units": 30,
+    "distinct_pr_clusters": 30,
+    "blockers_total": 30,
+    "detection_blockers": 0,
+    "over_blocking_blockers": 0,
+    "coarse_strata": {
+      "le_300l": 15,
+      "gt_300l": 15
+    },
+    "mining_window": {
+      "repo": "garrytan/gstack",
+      "commit_window_utc": {
+        "start": "2026-10-29",
+        "end": "2026-12-05"
+      },
+      "intro_dates_utc": {
+        "start": "2026-10-31",
+        "end": "2026-12-02"
+      },
+      "confirming_fix_dates_utc": {
+        "start": "2026-11-06",
+        "end": "2026-12-03"
+      },
+      "excluded_paths": [
+        "review/**"
+      ],
+      "review_path_touches": 0,
+      "overlap_with_dev_suite": 0,
+      "dev_suite_path": "lanes/review-noloss/suites/gsta167-14pr.json",
+      "overlap_with_prior_heldout": 0,
+      "prior_heldout_name": "review-units-r1-heldout",
+      "zero_overlap_dimensions": [
+        "pr_numbers",
+        "base_shas",
+        "head_shas",
+        "unit_ids",
+        "pr_clusters"
+      ]
+    },
+    "custody": {
+      "sealed": true,
+      "archive_mode": "sealed",
+      "archive_key_name": "sealed-rescore.agekey",
+      "verify_manifest_sha256_before_teardown": true,
+      "public_metadata_only_in_repo": true,
+      "results_publication_rule": "Publish only opaque unit indices and coarse <=300L / >300L strata; never publish sealed PR numbers, commit SHAs, file paths, diffs, blocker texts, or exact per-unit diff_lines or files_changed integers."
+    }
+  },
+  "seeds": {
+    "order_seed": 4103634434,
+    "bootstrap_seed": 941128117,
+    "sign_flip_seed": 2743200406
+  },
+  "pins": {
+    "gstack_evals_head": "50cc06f865d26194693a7f609a16f761988a63cf",
+    "model": "anthropic/claude-opus-5-5",
+    "host": "claude",
+    "claude_code": "2.1.314",
+    "host_cli_manifest": "docker/host-cli.json",
+    "runner_flags": [
+      "--no-voice",
+      "--strip-arm-bundles",
+      "--no-retain-trees",
+      "--queue-reservations",
+      "--cap-stops",
+      "--allow-coverage-gaps",
+      "--order-seed 4103634434",
+      "--allowance 10.00",
+      "--timeout 1800",
+      "--test garrytan/gstack=true"
+    ],
+    "invocation_topology": {
+      "mode": "separate_per_arm_invocations",
+      "reason": "src/trial/review/cli.ts forbids --cell-items with --allowance and applies --passes to all arms in one invocation",
+      "shared_order_seed": 4103634434,
+      "arm_invocations": [
+        {
+          "arm": "candidate",
+          "passes": 1,
+          "spend_cap_usd": 140,
+          "pilot_spend_cap_usd": 14,
+          "allowance_usd": 10
+        },
+        {
+          "arm": "baseline_5002",
+          "passes": 1,
+          "spend_cap_usd": 150,
+          "pilot_spend_cap_usd": 15,
+          "allowance_usd": 10
+        },
+        {
+          "arm": "none",
+          "passes": 2,
+          "spend_cap_usd": 60,
+          "pilot_spend_cap_usd": 6,
+          "allowance_usd": 10
+        }
+      ],
+      "tail_parallel_guard": "Drop --parallel to 1 whenever remaining arm spend cap is below parallel * allowance_usd to prevent reservation-cliff CAP_STOPs."
+    },
+    "per_session_allowance_usd": 10,
+    "cap_stops_scoring": "Under --cap-stops, per-session allowance_stop sessions score on their partial findings per src/trial/review/README.md and are reported separately per arm; a ledger CAP_STOP marks that arm incomplete.",
+    "timeout_s": 1800,
+    "eval_subject_env": "GSTACK_EVAL_SUBJECT=1",
+    "auto_escalate": "off",
+    "subject_escalation_immune": true,
+    "compute": {
+      "provider": "ubicloud",
+      "vm_count": 2,
+      "vm_size": "standard-4",
+      "ubi_gc_hours": 4,
+      "expected_vm_usd": 2.5,
+      "vm_hard_cap_usd": 15
+    },
+    "docker": {
+      "docker_ce": "29.9.2",
+      "docker_ce_pkg": "5:29.9.2-1~ubuntu.24.04~noble",
+      "containerd_pkg": "2.4.2-3~ubuntu.24.04~noble",
+      "buildx": "0.38.1",
+      "buildx_pkg": "0.38.1-1~ubuntu.24.04~noble",
+      "containerd_snapshotter": true,
+      "matches_workflow": ".github/workflows/rig.yml"
+    }
+  },
+  "arms": [
+    {
+      "name": "candidate",
+      "role": "treatment",
+      "repo": "garrytan/gstack",
+      "prs": [
+        5069,
+        5088
+      ],
+      "sha": "679b8829215faa7f7462b164fd87f9e53834b387",
+      "passes": 1,
+      "sessions_per_pr": 1,
+      "sessions_total": 30,
+      "description": "Symmetric severity calibration and <=300L specialist right-sizing (#5069) plus gstack-review-precision gate JSONL field aliases and one-line schema hint (#5088)"
+    },
+    {
+      "name": "baseline_5002",
+      "role": "active_baseline",
+      "repo": "garrytan/gstack",
+      "prs": [
+        5002
+      ],
+      "sha": "a7ae510aa6c83711ed78a4904ede899ddc8beb93",
+      "passes": 1,
+      "sessions_per_pr": 1,
+      "sessions_total": 30,
+      "description": "Prior slim /review baseline (#5002); replaces obsolete pre-#4994 baseline"
+    },
+    {
+      "name": "none",
+      "role": "plain_single_pass_control",
+      "repo": null,
+      "prs": [],
+      "sha": null,
+      "pass_id": "none-p1",
+      "passes": 2,
+      "sessions_per_pr": 1,
+      "sessions_total": 30,
+      "description": "Pass 1 of two-pass bare Claude Code plain Opus 5.5 control (--passes 2) with zero gstack or drive files visible"
+    },
+    {
+      "name": "none-2x",
+      "role": "cost_matched_plain_baseline",
+      "repo": null,
+      "prs": [],
+      "sha": null,
+      "composed_from": [
+        "none-p1",
+        "none-p2"
+      ],
+      "additional_sessions_per_pr": 1,
+      "additional_sessions_total": 30,
+      "deduplication_rule": {
+        "input_order": "none-p1 findings in emitted order, followed by none-p2 findings in emitted order",
+        "text_field": "claim (ToldFinding.claim from src/trial/review/findings.ts)",
+        "null_file_handling": "Normalize file: null to \"\" before path normalization",
+        "path_normalizer": "normalizePath(file ?? \"\", task) from scripts/workbench/review-units-grader-v2.ts, passing the session unit task string",
+        "severity_classifier": "isBlocking(severity) from scripts/workbench/review-units-grader-v2.ts",
+        "line_window": 25,
+        "duplicate_predicate": "Two findings are duplicates iff normalized paths match (normalizePath(file ?? \"\", task)), isBlocking(severity) matches, and either (a) both line anchors are finite integers with |line_a - line_b| <= 25 or (b) both line anchors are null/non-finite and trimmed lowercase claim matches verbatim.",
+        "representative_selection": "Greedy first-seen retention: keep the earlier finding's exact anchor and drop later duplicates (none-p1 wins cross-pass ties; first emitted wins within a pass).",
+        "cost_and_wall_aggregation": "Sum metered API USD and wall-clock duration across none-p1 and none-p2.",
+        "incomplete_handling": "If either pass has parse_kind incomplete, the merged unit is incomplete; if one pass is findings and the other is missing, malformed, or empty, retain the valid findings and report the raw pass gap separately; if neither pass is findings and neither is incomplete, preserve malformed over missing so the unit scores 0 and counts as a gap."
+      },
+      "description": "Cost-matched two-pass plain Opus 5.5 baseline (frozen deterministic deduplicated union of none-p1 and none-p2)"
+    }
+  ],
+  "stage0_dev_gate": {
+    "passed": true,
+    "dev_suite": "lanes/review-noloss/suites/gsta167-14pr.json",
+    "stratified_prs": 8,
+    "blockers_total": 13,
+    "sessions_completed": 32,
+    "sessions_planned": 32,
+    "eval_repo_pin": "80b02ba02c9d4e4e6c31268151817ef74f4d3f29",
+    "dev_candidate_pr": 5069,
+    "dev_candidate_sha": "1f3a245b7b1dc6f490da77930398a25217050570",
+    "calibration_preserving_followup_pr": 5088,
+    "calibration_preserving_followup_sha": "679b8829215faa7f7462b164fd87f9e53834b387",
+    "calibration_preserving_followup_note": "Zero-byte calibration-preserving gstack-review-precision gate JSONL field-alias and one-line schema hint fix on top of #5069.",
+    "candidate_recall_minp05": 0.6875,
+    "candidate_f1": 0.655,
+    "candidate_micro_recall_matched": 8,
+    "candidate_micro_recall_total": 13,
+    "candidate_severity_agnostic_matched": 13,
+    "candidate_severity_agnostic_total": 13,
+    "baseline_5002_recall_minp05": 0.375,
+    "baseline_5002_f1": 0.375,
+    "none_2x_recall_minp05": 0,
+    "none_2x_f1": 0,
+    "none_p1_recall_minp05": 0,
+    "plain_ceiling_max": 0.75,
+    "candidate_vs_none_2x_recall_minp05_delta": 0.6875,
+    "candidate_vs_none_2x_recall_minp05_ci95": [
+      0.375,
+      0.9375
+    ],
+    "candidate_api_cost_usd": 24.48,
+    "baseline_5002_api_cost_usd": 28.4,
+    "cost_delta_pct": -13.8,
+    "le_300l_specialist_delta_pct": -60,
+    "precision_gate_prs_blocking_ge_1_candidate": 7,
+    "precision_gate_eligible_prs_blocking_ge_1_candidate": 7,
+    "precision_gate_rate_blocking_ge_1_candidate": 1,
+    "spurious_zero_critical_stop_hooks_candidate": 0,
+    "false_outside_voice_stop_hooks_candidate": 0,
+    "valid_on_disk_anchors_candidate": 12,
+    "emitted_blocking_candidate": 12,
+    "genuine_speculative_fps_candidate": 0,
+    "missing_module_errors": 0,
+    "unknown_proxy_calls": 0,
+    "refused_proxy_calls": 0,
+    "proxy_model_lock_verified": [
+      "claude-opus-5-5"
+    ]
+  },
+  "scoring": {
+    "judge": "none",
+    "grader_script": "scripts/workbench/review-units-grader-v2.ts",
+    "line_window": 25,
+    "modes": [
+      {
+        "id": "recall-minp05",
+        "role": "primary",
+        "flags": [
+          "--score-mode",
+          "recall",
+          "--min-precision",
+          "0.5"
+        ]
+      },
+      {
+        "id": "f1",
+        "role": "co_primary",
+        "flags": [
+          "--score-mode",
+          "f1"
+        ]
+      },
+      {
+        "id": "recall",
+        "role": "secondary",
+        "flags": [
+          "--score-mode",
+          "recall"
+        ]
+      },
+      {
+        "id": "precision-capped",
+        "role": "secondary",
+        "flags": [
+          "--score-mode",
+          "precision-capped"
+        ]
+      },
+      {
+        "id": "recall-max5",
+        "role": "secondary",
+        "flags": [
+          "--score-mode",
+          "recall",
+          "--max-blockers",
+          "5"
+        ]
+      },
+      {
+        "id": "f1-max5",
+        "role": "secondary",
+        "flags": [
+          "--score-mode",
+          "f1",
+          "--max-blockers",
+          "5"
+        ]
+      }
+    ],
+    "primary_contrasts": [
+      "candidate - none-2x",
+      "candidate - baseline_5002"
+    ],
+    "descriptive_contrasts": [
+      "candidate - none-p1",
+      "baseline_5002 - none-2x",
+      "coarse_stratum <=300L vs >300L"
+    ],
+    "inference": {
+      "cluster_unit": "pr",
+      "ci_method": "paired PR-clustered bootstrap",
+      "bootstrap_resamples": 10000,
+      "bootstrap_seed": 941128117,
+      "two_sided_test": "paired sign-flip test (exact when non-zero PR pairs <= 20, else 100,000 seeded draws)",
+      "non_inferiority_test": "marginShiftedSignFlipP (src/runner/stats/sign-flip.ts, margin=0.15, direction=higher, one-sided alpha=0.05, draws=100000)",
+      "sign_flip_seed": 2743200406,
+      "sign_flip_draws": 100000,
+      "mdd_n30_two_sided_alpha005_power80_pp": {
+        "sd_030": 15.3,
+        "sd_035": 17.9,
+        "sd_040": 20.5,
+        "binary_high_discordance_sensitivity": {
+          "sd_050": 25.6,
+          "sd_060": 30.7
+        }
+      }
+    },
+    "co_primary_guardrails": [
+      "review_skill_exposure (>= 0.80 target on candidate, 0.00 on none and none-2x)",
+      "strict_precision_gate_exposure_stratified (emitted_blocking >= 1 target >= 0.80 vs emitted_blocking == 0; 0.00 on none and none-2x)",
+      "coarse_stratum_specialist_count_and_cost (<=300L vs >300L only; never publish exact per-unit diff_lines or files_changed)",
+      "kuhn_micro_precision (kuhn_matched / emitted_blocking)",
+      "automated_false_blockers_per_pr and false_blocker_rate (FBR)",
+      "on_disk_valid_anchor_compliance and genuine_speculative_fp_count",
+      "accepted_real_blockers_per_wall_min and per_triage_min (2m per emitted blocker)",
+      "mean_api_cost_per_pr, usd_per_real_blocker, and usd_per_kuhn_finding",
+      "spurious_zero_critical_and_false_outside_voice_stop_hook_counts",
+      "parse_kind_findings_completeness and per_arm_allowance_stop_count"
+    ]
+  },
+  "decision_rules": {
+    "evaluation_order": "Evaluate integrity gate first, then rows 1, 2, and 3 in strict top-to-bottom order.",
+    "integrity_gate": "candidate and none-2x must each have <= 3/30 (<= 10%) combined ungraded or missing-parse gaps, 0 ledger cap stops, and 0 containment hits (with 0 containment hits across all arms), else INCOMPLETE with no ship verdict. If baseline_5002 alone exceeds 3/30 combined gaps or hits a ledger cap stop, only the candidate vs baseline_5002 secondary contrast is marked INCOMPLETE while the primary candidate vs none-2x ship verdict remains intact. Per-session allowance_stop sessions ($10.00) under --cap-stops score on partial findings per src/trial/review/README.md and are reported separately per arm.",
+    "outcomes": [
+      {
+        "row": 1,
+        "verdict": "KEEP AND PUBLISH CONTEXT-BILL",
+        "condition": "candidate beats none-2x on Recall@minP>=0.5 (two-sided paired sign-flip p < 0.05 and paired bootstrap lower 95% CI > 0) AND (either baseline_5002 is intact and candidate is superior or non-inferior to baseline_5002 on Recall@minP>=0.5 and F1 [point estimate >= -5pp and marginShiftedSignFlipP rejects -15pp harm at one-sided p < 0.05, or beats baseline_5002 with two-sided p < 0.05 and lower 95% CI > 0] while reducing mean API cost per PR OR $/real blocker vs baseline_5002; or if baseline_5002 alone failed completeness, candidate meets the none-2x superiority bar with <= 0.50 automated false blockers per PR)",
+        "action": "Publish the counted /review row into garrytan/gstack docs/context-bill.md and advance to commercial-reviewer and cross-model baselines."
+      },
+      {
+        "row": 2,
+        "verdict": "REWORK / HOLD CONTEXT-BILL",
+        "condition": "candidate fails to beat none-2x on Recall@minP>=0.5 while raising automated false blockers per PR vs none-2x, OR trails intact baseline_5002 by > 10pp on Recall@minP>=0.5 or F1",
+        "action": "Hold the docs/context-bill.md row and diagnose regressions on the development cohort."
+      },
+      {
+        "row": 3,
+        "verdict": "INCONCLUSIVE / WHY-NULL",
+        "condition": "Neither Row 1 nor Row 2 holds",
+        "action": "Run one structured why-null diagnosis (exposure, task fit, headroom, power) and record KEEP, FIX-METHOD, or CUT-CANDIDATE."
+      }
+    ]
+  },
+  "pilot": {
+    "units": 3,
+    "fraction_of_n": 0.1,
+    "selection": "First 3 order-seeded sealed PRs under order_seed=4103634434",
+    "sessions_total": 12,
+    "counts_toward_n30_if_clean": true,
+    "arm_caps_usd": {
+      "candidate": {
+        "budget": 140,
+        "pilot_cap": 14
+      },
+      "baseline_5002": {
+        "budget": 150,
+        "pilot_cap": 15
+      },
+      "none_pair": {
+        "budget": 60,
+        "pilot_cap": 6
+      }
+    },
+    "gates": {
+      "min_review_exposure_pilot_prs": 2,
+      "candidate_precision_gate_on_all_blocking_pilot_prs": true,
+      "max_missing_module_errors": 0,
+      "max_spurious_zero_critical_stop_hooks_candidate": 0,
+      "max_false_outside_voice_stop_hooks_candidate": 0,
+      "max_containment_hits": 0,
+      "max_missing_parse_gaps_per_arm": 1
+    }
+  },
+  "interim_look": {
+    "planned_paid_spend_usd": 235,
+    "hard_cap_combined_usd": 365,
+    "at": "none",
+    "reason": "Planned paid spend ($235) and combined hard cap ($365) are below $500; only the <=10% mechanics pilot at N = 3 runs before full N = 30 with zero outcome peeks.",
+    "stop_bounds": "Pilot fails if /review exposure < 2/3 on candidate or baseline_5002, candidate misses gstack-review-precision gate on any emitted_blocking >= 1 pilot PR, spurious stop hooks > 0 on candidate, missing-module errors > 0, containment hits > 0, or missing-parse gaps > 1/3 on any arm.",
+    "other_looks": 0
+  },
+  "budget_usd": {
+    "expected_api": 232,
+    "expected_vm": 2.5,
+    "planned_paid_spend": 235,
+    "api_hard_cap": 350,
+    "vm_hard_cap": 15,
+    "combined_hard_cap": 365,
+    "per_arm_api_caps": {
+      "candidate": 140,
+      "baseline_5002": 150,
+      "none_pair": 60
+    },
+    "pilot_api_cap": 35
+  }
+}
