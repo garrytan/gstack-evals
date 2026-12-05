@@ -69,7 +69,7 @@ RUN set -eu; \
       elif [ -d "$p" ]; then printf 'd\t%s\t%s\n' "$p" "$(stat -c %a "$p")"; \
       else printf 'f\t%s\t%s %s %s\n' "$p" "$(stat -c %a "$p")" "$(stat -c %s "$p")" "$(sha256sum < "$p" | cut -d' ' -f1)"; fi; \
     done) > "/out/$ARM.files.tsv"; \
-    for k in skill_routing skill_contracts telemetry; do printf '%s\t%s\n' "$k" "$(/root/gstack/bin/gstack-config get "$k")"; done > "/out/$ARM.switches.tsv"; \
+    for k in skill_routing skill_contracts telemetry auto_escalate; do printf '%s\t%s\n' "$k" "$(/root/gstack/bin/gstack-config get "$k")"; done > "/out/$ARM.switches.tsv"; \
     (cd /testbed && codex debug prompt-input -c 'model="gpt-6.2-sol"' -c skills.bundled.enabled=false "$PROMPT_STANDIN") > "/out/$ARM.prompt-input.json"; \
     codex --version > /out/codex-version.txt
 

@@ -1,0 +1,13 @@
+{
+  "note": "Cells for the weekly stable number's Gemini 4 Neon wing (lanes/weekly-stable): google/gemini-4-neon-20261118 routed through OpenRouter (google-vertex/global) in Claude Code, reserved in the item's ledger before each session at a $3 allowance and 100 turns (sdk_max_turns). pins.ts MODELS.neon.allowanceUsd must equal session_cap_usd here; tests/weekly-stable/reaiming.test.ts checks it.",
+  "models": [
+    {
+      "id": "google/gemini-4-neon-20261118",
+      "harbor_model": "anthropic/google/gemini-4-neon-20261118",
+      "session_cap_usd": 3
+    }
+  ],
+  "max_output_tokens": 32000,
+  "verifier_timeout_multiplier": 2,
+  "sdk_max_turns": 100
+}

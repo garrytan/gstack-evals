@@ -4337,7 +4337,7 @@ Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable
 
 ### E_WEEKLY_PIN
 
-A weekly stable number pin does not hold (lanes/weekly-stable): tasks.txt or s390-tasks.txt is not at its pinned digest, the first 80 of the 130 are not the preregistration's run order, a task id is not owner__repo-N, or a built arm's fetch record names another commit.
+A weekly stable number pin does not hold (lanes/weekly-stable): tasks.txt or s390-tasks.txt is not at its pinned digest, the first 80 of the 130 are not the preregistration's run order, a v2 task-set manifest is missing, malformed or changed after resolve, a task id is not owner__repo-N, a canonical price row is missing, or a built arm's fetch record names another commit.
 
 Fix: Fix the named input or rebuild the arm into an empty folder. Never edit a frozen file, a manifest or a fixture to make it match.
 
@@ -4345,7 +4345,7 @@ Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable
 
 ### E_WEEKLY_LAUNCH
 
-A weekly launch was refused before it started (lanes/weekly-stable/plan.ts guard): the item's projection (spend so far, parts still to run at the planning rates, the open-session reserve and the VM and host reserves) would pass its cap, the week's projection plus the weekly thread's own meter would pass the week stop ($645 for Opus alone, $896 with the GPT-6.2 Sol wing), the item is Sol's in a week that runs Opus alone, or the item is marked done.
+A weekly launch was refused before it started (lanes/weekly-stable/plan.ts guard): the item's projection (spend so far, parts still to run at the planning rates, the open-session reserve and the VM and host reserves) would pass its cap, the week's projection plus the weekly thread's own meter would pass the week stop ($645 for Opus alone, $896 with Sol, $1,396 with Sol and Neon), the item belongs to a model the week does not run, or the item is marked done.
 
 Fix: Take the guard's lines to the gstack-evals Captain before launching. A cap raise needs a dated change and a new approval row; nothing launches until the guard passes.
 
@@ -4361,9 +4361,9 @@ Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable
 
 ### E_WEEKLY_PREPARE
 
-The weekly prepare step for a GPT-6.2 Sol part refused a prepared run (lanes/weekly-stable/prepare-run.ts): it was given another model, a job.json agent names an arm that is not one of the weekly Sol arms (cx-candidate, cx-stable, cx-none), carries a kwarg B2's Codex agent does not take or a told skill, or a gstack arm's manifest pins no gstack sha.
+The weekly prepare step refused a prepared run (lanes/weekly-stable/prepare-run.ts): it was given an unknown model, a job.json agent names an arm outside that model's weekly arms, carries an unsupported kwarg or a told skill, or a gstack arm's manifest pins no gstack sha.
 
-Fix: Run weekly arms manifest and arms check for Sol on this week's build, then prepare the Sol part again. Never edit a manifest or job.json by hand.
+Fix: Run weekly arms manifest and arms check for that model on this week's build, then prepare the part again. Never edit a manifest or job.json by hand.
 
 Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: yes. Owner: U20.
 

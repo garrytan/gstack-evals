@@ -28,7 +28,7 @@ ARM=${1:-} SHA=${2:-}
 case "$ARM" in candidate|stable) ;; *) echo "usage: build-codex.sh <candidate|stable> <sha> [out-dir]" >&2; exit 1 ;; esac
 [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "usage: <sha> is a full 40-hex commit" >&2; exit 1; }
 LABEL=cx-$ARM
-VARS=$(cd "$ROOT" && bun -e 'import { GSTACK } from "./lanes/weekly-stable/pins.ts"; import { MARKERS, SEED } from "./lanes/test-first/arms.ts"; process.stdout.write([GSTACK.repo, MARKERS.join(" "), Object.entries(SEED).map(([k, v]) => k + "=" + v).join(" ")].join("\n"))')
+VARS=$(cd "$ROOT" && bun -e 'import { GSTACK } from "./lanes/weekly-stable/pins.ts"; import { MARKERS } from "./lanes/test-first/arms.ts"; import { WEEKLY_SEED } from "./lanes/weekly-stable/arms.ts"; process.stdout.write([GSTACK.repo, MARKERS.join(" "), Object.entries(WEEKLY_SEED).map(([k, v]) => k + "=" + v).join(" ")].join("\n"))')
 REPO=$(sed -n 1p <<<"$VARS") MARKERS=$(sed -n 2p <<<"$VARS") SEED=$(sed -n 3p <<<"$VARS")
 DIR=${3:-${WEEKLY_ARMS_DIR:-$HOME/.capy/work/weekly/arms}}
 OUT=$(mkdir -p "$DIR" && cd "$DIR" && pwd)

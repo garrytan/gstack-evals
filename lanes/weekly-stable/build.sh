@@ -52,7 +52,7 @@ printf '{"arm":"%s","repo":"%s","sha":"%s","head":"%s","version":"%s","rev_list_
 echo "== $ARM: ./setup --host claude --no-browser --loadout $LOADOUT in docker"
 rm -rf "$OUT/export-$ARM"
 if ! docker buildx build --progress=plain --no-cache-filter gstack-l1-build --build-context gstack="$SRC" \
-  --build-arg GSTACK_LOADOUT="$LOADOUT" --target gstack-l1-tar --output type=local,dest="$OUT/export-$ARM" "$DF" > "$OUT/$ARM.build.log" 2>&1; then
+  --build-arg GSTACK_LOADOUT="$LOADOUT" --build-arg GSTACK_KEYS="auto_escalate=off" --target gstack-l1-tar --output type=local,dest="$OUT/export-$ARM" "$DF" > "$OUT/$ARM.build.log" 2>&1; then
   tail -40 "$OUT/$ARM.build.log"
   if grep -qE 'process ".*skills/gstack && \./setup .*" did not complete successfully' "$OUT/$ARM.build.log"; then echo "SETUP_FAILED $ARM $SHA" >&2; exit 3; fi
   exit 1
@@ -63,7 +63,7 @@ mv "$OUT/export-$ARM/loadout.lock.json" "$OUT/$ARM.loadout.lock.json"
 rm -rf "$OUT/export-$ARM"
 
 echo "== $ARM: switches, as the tree's own gstack-config reads them"
-for k in skill_routing skill_contracts telemetry; do
+for k in skill_routing skill_contracts telemetry auto_escalate; do
   printf '%s\t%s\n' "$k" "$(env -i PATH="$PATH" HOME="$OUT/trees/$ARM" GSTACK_HOME="$OUT/trees/$ARM/.gstack" "$OUT/trees/$ARM/.claude/skills/gstack/bin/gstack-config" get $k)"
 done > "$OUT/$ARM.gstack-config.tsv"
 

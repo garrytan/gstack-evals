@@ -120,6 +120,10 @@ export const OPENROUTER_MODELS: Record<string, ChatPrice> = {
   // image price of 0.000003, the rates Capy lists for it. Pinned to google-vertex like Argon and Carbon; max_price at $3 and $15
   // leaves out the priority endpoints ($5.40 and $27), and the image price is carried for the reason Argon's comment gives.
   "google/gemini-4-neon": { input: 3, output: 15, cache_read: 0.15, cache_write: 0.0834, providers: ["google-vertex"], image: 0.000003 },
+  // Gemini 4 Neon dated snapshot (2026-11-18) pinned to OpenRouter's google-vertex/global ZDR endpoint at the same rates
+  // ($3 input, $15 output, $0.15 cache read, $0.0834 cache write, $0.000003 image), verified against the OpenRouter endpoints
+  // API and live /api/v1/messages probes on 2026-12-01.
+  "google/gemini-4-neon-20261118": { input: 3, output: 15, cache_read: 0.15, cache_write: 0.0834, providers: ["google-vertex/global"], zdr: true, image: 0.000003 },
   // Grok 4.7. OpenRouter's endpoints API (https://openrouter.ai/api/v1/models/x-ai/grok-4.7/endpoints), read
   // 2026-11-29T22:14Z, and ZDR endpoints API (https://openrouter.ai/api/v1/endpoints/zdr), verified 2026-12-01, list xAI's
   // own zero-retention endpoint (xai/zdr, safety_retention false) at $2 input, $6 output and $0.50 cache read, the rates Capy

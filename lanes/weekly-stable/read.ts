@@ -1,29 +1,32 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
 // Step 6 of a week (lanes/weekly-stable/README.md): the session rows, the paired reading, the verdict and FLAG lines, the
 // interim look, the public record (weekly.json), the results table gstack's results check reads, and the pilot's and the
-// smoke's checks on their own outputs. Each model (Opus in Claude Code, Sol in Codex CLI, pre-run change 6) is read on its own:
-// its own pairs, look, verdict, INCOMPLETE limits, smoke and pilot; the record's top-level verdict is HOLD when either is.
+// smoke's checks on their own outputs. Each model (Opus in Claude Code, Sol in Codex CLI, Neon in Claude Code via OpenRouter)
+// is read on its own: its own pairs, look, verdict, INCOMPLETE limits, smoke and pilot; the record's top-level verdict is
+// HOLD when any model is.
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { readSessionRows, rng, sessionsByTrial } from "../../quick/laneb/analysis/analyze.ts";
 import { relaunchRects, trialName } from "../../quick/laneb/l1/l1.ts";
-import { parseLog, type Rec } from "../../quick/laneb/l1/probes.ts";
+import { parseLog, runProbes, type Rec } from "../../quick/laneb/l1/probes.ts";
 import { newcombe } from "../delivery-route/analyze.ts";
 import { namedOf } from "../delivery-route/b1d.ts";
+import { detect } from "../delivery-route/detect.ts";
 import { needsRerun } from "../delivery-route/money.ts";
-import { b1Row, pulledInputs, type B1Row, type B1TableConfig } from "../delivery-route/table.ts";
+import { pulledInputs, safetyStop, stepsSeen, type B1Row, type B1TableConfig } from "../delivery-route/table.ts";
 import { detect as codexLoads, readHookLog } from "../codex-hooks/r/detect.ts";
 import { readThread, safetyStop as codexSafety } from "../codex-hooks/r/table.ts";
 import { AGENT as CODEX_AGENT } from "../test-first/prepare-run.ts";
 import { codexTranscript, detectB2 } from "../test-first/scorer.ts";
 import { codexGstackLoads, codexListed, meteredEfforts, SKILL_LINES } from "../test-first/table.ts";
-import { setOwedReruns } from "./plan.ts";
-import { armOfLabel, CODEX, GSTACK_ARMS, labelOf, MODEL_KEYS, MODELS, PILOTS, RECORD, S390, SOL_LINE, TASK_SET, WEEKLY, WEEKLY_ARM_NAMES, WEEKLY_ARMS, type GstackArm, type ModelKey, type WeeklyArm } from "./pins.ts";
+import type { SkillSwitch } from "./arms.ts";
+import { setOwedReruns, type TaskSetSpec } from "./plan.ts";
+import { armOfLabel, CODEX, GSTACK_ARMS, labelOf, MODELS, PILOTS, RECORD, S390, SOL_LINE, TASK_SET, WEEKLY, WEEKLY_ARM_NAMES, WEEKLY_ARMS, WEEKLY_CLAUDE_AGENT, WEEKLY_CODEX_AGENT, type GstackArm, type ModelKey, type WeeklyArm } from "./pins.ts";
 
-// ---- Session rows: B1's row, plus when the session opened, the arm tar it ran, and exposure.
+// ---- Session rows: B1's row shape, plus when the session opened, the arm tar it ran, and exposure.
 export type WeeklyRow = Omit<B1Row, "arm"> & {
   arm: WeeklyArm; responded: boolean; opened_at: string | null; tar_sha256: string | null;
-  /** The model the session ran (pre-run change 6) and its arm label (cx-<arm> on Sol); a row without them is Opus's. */
+  /** The model the session ran and its arm label (bare on Opus, cx-<arm> on Sol, neon-<arm> on Neon); absent defaults by model. */
   wing?: ModelKey; label?: string;
   /** Claude Code's init record lists gstack's skills (the "gstack" skill among them); null with no init record. */
   listing: boolean | null; listed: number | null;
@@ -36,7 +39,12 @@ export type WeeklyRow = Omit<B1Row, "arm"> & {
   started?: boolean;
   /** Sol only: why its proxy request log can't be read (a torn line), so the session's metered efforts are unknown. */
   meter_error?: string;
+  /** Verified reasoning effort for Sol sessions (recorded at table build time so records never stamp the wrong effort). */
+  effort?: string;
 };
+const CLAUDE_AGENT_NAMES: ReadonlySet<string> = new Set(["laneb-claude-code", WEEKLY_CLAUDE_AGENT.name]);
+const CODEX_AGENT_NAMES: ReadonlySet<string> = new Set([CODEX_AGENT.name, WEEKLY_CODEX_AGENT.name]);
+const OWN_WEEKLY: Record<WeeklyArm, string[]> = { candidate: ["/.claude/skills", "/.gstack"], stable: ["/.claude/skills", "/.gstack"], none: [] };
 const blocks = (recs: Rec[]) => recs.filter((r) => r.type === "AssistantMessage").flatMap((r) => (Array.isArray(r.content) ? r.content : [])) as any[];
 function armEvent(dir: string, events = "usersim-events.jsonl"): string | null {
   const f = join(dir, "evaluator", events);
@@ -46,14 +54,16 @@ function armEvent(dir: string, events = "usersim-events.jsonl"): string | null {
 const readJson = (p: string) => { try { return JSON.parse(readFileSync(p, "utf8")); } catch { return null; } };
 const walk = (d: string): string[] => (existsSync(d) ? readdirSync(d).sort().flatMap((f) => (statSync(join(d, f)).isDirectory() ? walk(join(d, f)) : [join(d, f)])) : []);
 let LINES: any = null;
-/** A Sol session's row (pre-run change 6) from B2's Codex agent's records, on B2's outcome rules: graded when it has a verifier
- *  reward and a model response reached the agent, its root rollout was copied out, every thread ran gpt-6.2-sol at effort low
- *  in Codex 0.170.0, and the proxy metered at least one request for the trial, every one at effort low; a ledger cap stop is a
- *  cap stop; anything else is infrastructure. listing reads Codex's skills list in the rollout, hook_events gstack's routing
- *  hook log for the root thread; skill_calls are a floor (#471). */
-export function codexWeeklyRow(dir: string, ctx: Parameters<typeof b1Row>[1] & { metered?: Map<string, Set<string>>; meterError?: string | null }): WeeklyRow | null {
+
+export type WeeklyRowCtx = { part: string | null; sessions: Map<string, any[]>; home: string; metered?: Map<string, Set<string>>; meterError?: string | null; expectedEffort?: string };
+
+/** A Sol session's row from the weekly (or B2) Codex agent's records, on B2's outcome rules: graded when it has a verifier
+ *  reward and a model response reached the agent, its root rollout was copied out, every thread ran gpt-6.2-sol at Sol's
+ *  pinned effort (high; overridable via ctx.expectedEffort) in Codex 0.170.0, and the proxy metered at least one request for
+ *  the trial, every one at that effort; a ledger cap stop is a cap stop; anything else is infrastructure. */
+export function codexWeeklyRow(dir: string, ctx: WeeklyRowCtx): WeeklyRow | null {
   const config = readJson(join(dir, "config.json"));
-  if (!config || config.agent?.name !== CODEX_AGENT.name) return null;
+  if (!config || !CODEX_AGENT_NAMES.has(String(config.agent?.name ?? ""))) return null;
   const result = readJson(join(dir, "result.json")), kwargs = config.agent.kwargs ?? {}, a = armOfLabel(String(kwargs.arm ?? ""));
   if (!a || a.model !== "sol") throw new Error("E_USAGE weekly table: " + dir + " has arm " + JSON.stringify(kwargs.arm) + ", not one of " + WEEKLY_ARM_NAMES.map((x) => labelOf("sol", x)).join(", "));
   const task = String(config.task?.path ?? result?.task_name ?? "").split("/").filter(Boolean).at(-1) ?? "?";
@@ -63,17 +73,17 @@ export function codexWeeklyRow(dir: string, ctx: Parameters<typeof b1Row>[1] & {
   const rootId: string | null = summary?.result?.thread_id ?? null;
   const root = threads.find((t) => rootId !== null && t.id === rootId) ?? (rootId === null ? threads.find((t) => t.parent === null) ?? null : null);
   const responded = last ? (last.ok_responses ?? 0) > 0 : (summary?.session?.ok_responses ?? 0) > 0;
-  const efforts = [...new Set(threads.flatMap((t) => t.efforts))], metered = [...(ctx.metered?.get(trial) ?? [])].sort(), M = MODELS.sol;
+  const efforts = [...new Set(threads.flatMap((t) => t.efforts))], metered = [...(ctx.metered?.get(trial) ?? [])].sort(), M = MODELS.sol, wantEffort = ctx.expectedEffort ?? M.effort;
   const exc = result?.exception_info?.exception_type ?? null, rewards = result?.verifier_result?.rewards, keys = rewards && typeof rewards === "object" ? Object.keys(rewards) : [];
   const v = keys.includes("reward") ? rewards.reward : keys.length === 1 ? rewards[keys[0]!] : undefined, raw = typeof v === "number" ? v : typeof v === "string" && v.trim() !== "" ? Number(v) : NaN;
   const reward = result && Number.isFinite(raw) ? raw : null, allowance = (last?.refused_budget ?? 0) > 0, time = exc === "AgentTimeoutError";
   const other = !root ? "no rollout copied out for the root thread"
     : root.cli_version !== CODEX.version ? "the root rollout's Codex is " + root.cli_version + ", not " + CODEX.version
     : root.models.some((m) => m !== M.id) ? "the root thread ran " + root.models.join("/") + ", not " + M.id
-    : efforts.some((e) => e !== M.effort) ? "a thread ran at effort " + efforts.join("/") + ", not " + M.effort
+    : efforts.some((e) => e !== wantEffort) ? "a thread ran at effort " + efforts.join("/") + ", not " + wantEffort
     : ctx.meterError ? ctx.meterError
     : !metered.length ? "no metered request for the trial in the proxy's request log"
-    : metered.some((e) => e !== M.effort) ? "the proxy metered a request at effort " + metered.join("/") + ", not " + M.effort : null;
+    : metered.some((e) => e !== wantEffort) ? "the proxy metered a request at effort " + metered.join("/") + ", not " + wantEffort : null;
   const limit = allowance ? "allowance stop" : time ? "time limit stop" : "";
   let outcome: B1Row["outcome"] = "infra", reason: string;
   if (exc === "LedgerCapStop") { outcome = "cap_stop"; reason = "ledger cap stop"; }
@@ -99,25 +109,62 @@ export function codexWeeklyRow(dir: string, ctx: Parameters<typeof b1Row>[1] & {
     listing: listed === null ? null : listed.includes("gstack"), listed: listed === null ? null : listed.length,
     hook_events: hook === null ? null : hook.event === null ? 0 : hook.lines, routed: hook === null ? null : hook.named,
     skill_calls: calls, skill_reads: calls.length,
+    effort: wantEffort,
     ...(ctx.meterError && outcome !== "cap_stop" ? { meter_error: ctx.meterError } : {}),
   };
 }
-export function weeklyRow(dir: string, ctx: Parameters<typeof b1Row>[1] & { metered?: Map<string, Set<string>>; meterError?: string | null }): WeeklyRow | null {
-  if (readJson(join(dir, "config.json"))?.agent?.name === CODEX_AGENT.name) return codexWeeklyRow(dir, ctx);
-  const row = b1Row(dir, { ...ctx, arms: WEEKLY_ARM_NAMES });
-  if (!row) return null;
+
+/** A Claude Code session's row (Opus on Anthropic or Neon on OpenRouter) from either laneb-weekly-claude or legacy
+ *  laneb-claude-code, reusing B1's outcome, safety-stop, read-audit and detector logic without mutating frozen delivery-route. */
+export function claudeWeeklyRow(dir: string, ctx: WeeklyRowCtx): WeeklyRow | null {
+  const config = readJson(join(dir, "config.json"));
+  if (!config || !CLAUDE_AGENT_NAMES.has(String(config.agent?.name ?? ""))) return null;
+  const result = readJson(join(dir, "result.json")), kwargs = config.agent.kwargs ?? {}, rawArm = String(kwargs.arm ?? ""), a = armOfLabel(rawArm);
+  if (!a || (a.model !== "opus" && a.model !== "neon")) throw new Error("E_USAGE weekly table: " + dir + " has arm " + JSON.stringify(kwargs.arm) + ", not one of " + [...WEEKLY_ARM_NAMES, ...WEEKLY_ARM_NAMES.map((x) => labelOf("neon", x))].join(", "));
+  const task = String(config.task?.path ?? result?.task_name ?? "").split("/").filter(Boolean).at(-1) ?? "?";
+  const trial = String(result?.trial_name ?? dir.split("/").filter(Boolean).at(-1));
   const msgs = join(dir, "evaluator", "sdk-messages.jsonl"), recs = existsSync(msgs) ? parseLog(readFileSync(msgs, "utf8")) : [];
-  const init = recs.find((r) => r.type === "SystemMessage" && Array.isArray(r.init?.skills))?.init, sessions = ctx.sessions.get(row.trial) ?? [];
+  const p = runProbes(recs, { gstackRoots: [], investigatePrefix: null, home: ctx.home });
+  const sessions = ctx.sessions.get(trial) ?? [], last: any = sessions.at(-1);
+  const responded = last ? (last.ok_responses ?? 0) > 0 : p.model_text;
+  const exc = result?.exception_info?.exception_type ?? null, rewards = result?.verifier_result?.rewards, keys = rewards && typeof rewards === "object" ? Object.keys(rewards) : [];
+  const v = keys.includes("reward") ? rewards.reward : keys.length === 1 ? rewards[keys[0]!] : undefined, raw = typeof v === "number" ? v : typeof v === "string" && v.trim() !== "" ? Number(v) : NaN;
+  const reward = result && Number.isFinite(raw) ? raw : null, allowance = (last?.refused_budget ?? 0) > 0;
+  let outcome: B1Row["outcome"] = "infra", reason: string;
+  if (exc === "LedgerCapStop") { outcome = "cap_stop"; reason = "ledger cap stop"; }
+  else if (!result) reason = "no result.json";
+  else if (!responded) reason = "no model response reached the agent" + (exc ? " (" + exc + ")" : "");
+  else if (reward === null) reason = "no verifier reward, verifier infrastructure error" + (allowance ? " (allowance stop)" : p.turn_cap ? " (turn cap)" : exc ? " (" + exc + ")" : "");
+  else { outcome = "graded"; reason = allowance ? "allowance stop, graded on the shipped diff" : p.turn_cap ? "turn cap, graded on the shipped diff" : exc ? exc + ", graded on the shipped diff" : "graded"; }
+  const cc = join(dir, "evaluator", "claude-projects");
+  const main = existsSync(cc) ? readdirSync(cc).flatMap((d) => (statSync(join(cc, d)).isDirectory() ? readdirSync(join(cc, d)).filter((f) => f.endsWith(".jsonl")).map((f) => join(cc, d, f)) : [])) : [];
+  const transcript = main.length === 1 ? readFileSync(main[0]!, "utf8") : null;
+  const patchFile = join(dir, "artifacts", "logs", "artifacts", "model.patch"), usage = readJson(join(dir, "evaluator", "laneb-summary.json"))?.session?.usage;
+  const init = recs.find((r) => r.type === "SystemMessage" && Array.isArray(r.init?.skills))?.init;
   const logFile = join(dir, "evaluator", "gstack-hooks", "hooks", "skill-route.log"), log = existsSync(logFile) ? readFileSync(logFile, "utf8") : null;
   const b = blocks(recs);
-  const last: any = sessions.at(-1);
   return {
-    ...row, arm: row.arm as WeeklyArm, wing: "opus", label: row.arm, responded: row.outcome !== "cap_stop" && (last ? (last.ok_responses ?? 0) > 0 : b.length > 0), opened_at: sessions[0]?.opened_at ?? null, tar_sha256: armEvent(dir),
+    schema: "b1-session/1", model: String(kwargs.upstream_model ?? "?"), part: ctx.part, arm: a.arm, task, trial, outcome, reason,
+    pass: outcome === "graded" && reward !== null && reward >= 1, reward, allowance_stop: allowance, turn_cap: p.turn_cap,
+    cost_usd: sessions.length ? sessions.reduce((x, r) => x + (r.spent_micros ?? 0), 0) / 1e6 : null,
+    tokens: usage ? ["input_tokens", "cache_creation_input_tokens", "cache_creation_1h_input_tokens", "cache_read_input_tokens", "output_tokens"].reduce((x, k) => x + (Number(usage[k]) || 0), 0) : null,
+    steps_seen: transcript === null ? null : stepsSeen(transcript), skill_loads: 0,
+    safety_stop: transcript !== null && safetyStop(transcript),
+    audit_hits: p.audit_hits.filter((h) => !OWN_WEEKLY[a.arm].some((o) => h.includes(ctx.home + o + "/") || h.endsWith(ctx.home + o))),
+    detect: detect(recs, existsSync(patchFile) ? readFileSync(patchFile, "utf8") : ""),
+    wing: a.model, label: labelOf(a.model, a.arm),
+    responded: outcome !== "cap_stop" && (last ? (last.ok_responses ?? 0) > 0 : b.length > 0), opened_at: sessions[0]?.opened_at ?? null, tar_sha256: armEvent(dir),
     listing: init ? init.skills.includes("gstack") : null, listed: init ? init.skills.length : null,
     hook_events: log === null ? null : log.split("\n").filter((l) => /\bevent=/.test(l)).length, routed: namedOf(log),
     skill_calls: b.filter((x) => x?.name === "Skill" && x.input).map((x) => String(x.input?.skill ?? "").replace(/^\//, "")),
     skill_reads: b.filter((x) => x?.name === "Read" && x.input && /\/\.claude\/skills\/.+\/SKILL\.md$/.test(String(x.input?.file_path ?? ""))).length,
   };
+}
+
+export function weeklyRow(dir: string, ctx: WeeklyRowCtx): WeeklyRow | null {
+  const name = String(readJson(join(dir, "config.json"))?.agent?.name ?? "");
+  if (CODEX_AGENT_NAMES.has(name)) return codexWeeklyRow(dir, ctx);
+  return claudeWeeklyRow(dir, ctx);
 }
 /** A job's L1 part id from L1's folder layout, <part>/pulled/jobs/<job>; null outside that layout. */
 const layoutPart = (dir: string) => /([^/]+)\/pulled\/jobs\/[^/]+\/?$/.exec(dir)?.[1] ?? null;
@@ -132,11 +179,11 @@ function reservedTrials(jobDir: string): Set<string> {
  *  session counts twice. Each row's part is L1's part id from the folder layout, else the config's label (pre-run change 4
  *  section 2), so a Harbor job suffix never hides an attempt 2; a job with neither is refused. Each proxy request log is read
  *  on its own: a torn one (a line that is not JSON) fails only the Sol sessions of its own part, or every Sol session when the
- *  config names it apart from any job, and never stops the table, so Opus's rows stand. Those sessions owe no paid rerun, so
- *  their part still ends and the item moves on; the look keeps their cells open and the reading makes Sol INCOMPLETE. */
-export function buildWeeklyTable(cfg: B1TableConfig & { requests?: string[] }): WeeklyRow[] {
+ *  config names it apart from any job, and never stops the table, so Opus and Neon rows stand. */
+export function buildWeeklyTable(cfg: B1TableConfig & { requests?: string[]; expectedEffort?: string }): WeeklyRow[] {
   const sessions = sessionsByTrial(readSessionRows(cfg.sessions)), out: WeeklyRow[] = [], jobs = new Set<string>(), trials = new Map<string, string>();
-  const requests = new Set((cfg.requests ?? []).map((p) => realpathSync(p))), codexJob = (d: string) => readdirSync(d).some((t) => readJson(join(d, t, "config.json"))?.agent?.name === CODEX_AGENT.name);
+  const requests = new Set((cfg.requests ?? []).map((p) => realpathSync(p)));
+  const codexJob = (d: string) => readdirSync(d).some((t) => CODEX_AGENT_NAMES.has(String(readJson(join(d, t, "config.json"))?.agent?.name ?? "")));
   const ownLog = (real: string) => { const q = join(real, "../../out/proxy-requests.jsonl"); return layoutPart(real) && existsSync(q) ? realpathSync(q) : null; };
   for (const job of cfg.jobs) { const real = realpathSync(job.dir), q = ownLog(real); if (q && codexJob(real)) requests.add(q); }
   const metered = new Map<string, Set<string>>(), torn = new Map<string, string>();
@@ -144,10 +191,11 @@ export function buildWeeklyTable(cfg: B1TableConfig & { requests?: string[] }): 
     try { for (const [t, e] of meteredEfforts([q])) metered.set(t, new Set([...(metered.get(t) ?? []), ...e])); }
     catch (e) { const m = (e as Error).message; if (!m.startsWith("E_B2_TABLE ")) throw e; torn.set(q, "the proxy's request log is torn (" + m.slice("E_B2_TABLE ".length) + ")"); }
   }
-  const owned = new Set(cfg.jobs.map((j) => ownLog(realpathSync(j.dir)))), loose = [...torn].find(([q]) => !owned.has(q))?.[1] ?? null;
+  const owned = new Set(cfg.jobs.map((j) => ownLog(realpathSync(j.dir))).filter((x): x is string => x !== null));
+  const loose = (cfg.requests ?? []).map((p) => realpathSync(p)).filter((p) => !owned.has(p)).map((p) => torn.get(p)).find(Boolean) ?? null;
   for (const job of cfg.jobs) {
-    if (jobs.has(realpathSync(job.dir))) continue;
     const real = realpathSync(job.dir);
+    if (jobs.has(real)) continue;
     jobs.add(real);
     const part = layoutPart(real) ?? job.part ?? null;
     if (!part) throw new Error("E_USAGE job " + job.dir + " names no L1 part: its path is not <part>/pulled/jobs/<job> and the config gives none");
@@ -155,7 +203,7 @@ export function buildWeeklyTable(cfg: B1TableConfig & { requests?: string[] }): 
     for (const name of readdirSync(job.dir).sort()) {
       const d = join(job.dir, name);
       if (!statSync(d).isDirectory()) continue;
-      const row = weeklyRow(d, { part, sessions, home: cfg.home ?? "/root", metered, meterError });
+      const row = weeklyRow(d, { part, sessions, home: cfg.home ?? "/root", metered, meterError, expectedEffort: cfg.expectedEffort });
       if (!row) continue;
       if (trials.has(row.trial)) throw new Error("E_USAGE trial " + row.trial + " appears twice, in " + trials.get(row.trial) + " and " + d + "; a session is read once");
       trials.set(row.trial, d);
@@ -171,8 +219,7 @@ export function uniqueTrials<T extends { trial: string }>(rows: T[], source: str
   return rows;
 }
 /** Sessions a relaunch replaced (pre-run change 4 section 2): in part P, rows L1 counts as never started (no proxy row and no
- *  ledger reserve), for a task and arm that P-relaunch ran, up to the number of rows P-relaunch holds there. L1's relaunch
- *  starts one session for each session that never started, so these are neither first attempts nor owed an attempt 2. */
+ *  ledger reserve), for a task and arm that P-relaunch ran, up to the number of rows P-relaunch holds there. */
 export function replacedTrials(rows: WeeklyRow[]): Set<string> {
   const key = (p: string, t: string, a: string) => p + "\t" + t + "\t" + a, left = new Map<string, number>(), out = new Set<string>();
   for (const r of rows) if (/-relaunch$/.test(r.part ?? "")) { const k = key(r.part!.slice(0, -"-relaunch".length), r.task, r.arm); left.set(k, (left.get(k) ?? 0) + 1); }
@@ -182,9 +229,7 @@ export function replacedTrials(rows: WeeklyRow[]): Set<string> {
   }
   return out;
 }
-/** An infrastructure session (no model response) reruns once, in a part of its own after its part ends. The pulls of a part
- *  and its relaunch are one table, so one session pulled twice never owes two reruns, and a session the relaunch replaced owes
- *  none. */
+/** An infrastructure session (no model response) reruns once, in a part of its own after its part ends. */
 export function owed(runs: { part: string; dir: string }[]) {
   const rows = uniqueTrials(runs.flatMap((r) => { const c = pulledInputs(r.dir, r.part); return c.jobs.length ? buildWeeklyTable(c) : []; }), "the attempt-2 planner's pulls of " + runs.map((r) => r.part).join(", ")), gone = replacedTrials(rows), owe = rows.filter((r) => needsRerun(r as unknown as B1Row) && !gone.has(r.trial) && !r.meter_error);
   const n = new Map<string, number>(), label = (r: WeeklyRow) => r.label ?? r.arm;
@@ -193,18 +238,21 @@ export function owed(runs: { part: string; dir: string }[]) {
 }
 setOwedReruns(owed);
 
-/** A row's model: its wing; a row with none is Sol's when it ran Sol's model, else Opus's (a row from before pre-run change 6).
- *  Every gate and reading files a row by this one rule, so no row escapes its own model's checks. */
-export const wingOf = (r: { wing?: ModelKey; model?: string }): ModelKey => r.wing ?? (r.model === MODELS.sol.id ? "sol" : "opus");
+/** A row's model: its wing; a row with none is inferred from its model id (Sol, Neon, else Opus). */
+export const wingOf = (r: { wing?: ModelKey; model?: string }): ModelKey => r.wing ?? (r.model === MODELS.sol.id ? "sol" : r.model === MODELS.neon.id ? "neon" : "opus");
 /** One model's rows. */
-export const ofModel = <T extends { wing?: ModelKey; model?: string }>(rows: T[], m: ModelKey): T[] => rows.filter((r) => wingOf(r) === m);
+export const ofModel = (rows: WeeklyRow[], m: ModelKey) => rows.filter((r) => wingOf(r) === m);
 
-// ---- The paired reading (pre-run change 1 section 5; change 2): a task's graded sessions in each gstack arm are numbered
-// from 1 in the order they opened, and candidate session k pairs with stable session k.
+// ---- Pairs and cluster-robust statistics (preregistration section 3, pre-run change 1 sections 4 and 5).
 const graded = (r: WeeklyRow) => r.outcome === "graded";
-const byOpen = (a: WeeklyRow, b: WeeklyRow) => String(a.opened_at ?? "~").localeCompare(String(b.opened_at ?? "~")) || a.trial.localeCompare(b.trial);
-export const gradedOf = (rows: WeeklyRow[], task: string, arm: WeeklyArm) => rows.filter((r) => r.task === task && r.arm === arm && graded(r)).sort(byOpen);
+const attempt2 = (r: WeeklyRow) => /-a2$/.test(r.part ?? "");
+const openOrder = (a: WeeklyRow, b: WeeklyRow) => (a.opened_at ?? "~").localeCompare(b.opened_at ?? "~") || a.trial.localeCompare(b.trial);
+/** A task's graded sessions for an arm, in session-open order, at most the arm's planned count (3 for gstack, 1 for none). */
+export function gradedOf(rows: WeeklyRow[], task: string, arm: WeeklyArm): WeeklyRow[] {
+  return rows.filter((r) => r.task === task && r.arm === arm && graded(r)).sort(openOrder).slice(0, WEEKLY_ARMS[arm].sessions);
+}
 export type Pair = { task: string; k: number; c: number; s: number };
+/** Every task's paired sessions: the k-th graded candidate session with the k-th graded stable session, in open order. */
 export function pairsOf(rows: WeeklyRow[], tasks: string[]): Pair[] {
   const out: Pair[] = [];
   for (const t of tasks) { const c = gradedOf(rows, t, "candidate"), s = gradedOf(rows, t, "stable"); for (let k = 0; k < Math.min(c.length, s.length); k++) out.push({ task: t, k: k + 1, c: c[k]!.pass ? 1 : 0, s: s[k]!.pass ? 1 : 0 }); }
@@ -245,13 +293,8 @@ export function costRatio(rows: WeeklyRow[], tasks: string[], seed: number, resa
   return { tasks: logs.length, ratio: Math.exp(logs.reduce((x, y) => x + y, 0) / logs.length), lo: Math.exp(means[Math.floor(0.025 * resamples)]!), hi: Math.exp(means[Math.ceil(0.975 * resamples) - 1]!) };
 }
 
-// ---- The interim look (pre-run change 1 section 5, change 4 sections 1 and 2): the first 65 tasks in run order, once every
-// arm of each has settled. It prints STOP or CONTINUE and no estimate.
-const attempt2 = (r: WeeklyRow) => /-a2$/.test(r.part ?? "");
-/** Each arm of these tasks that has not settled: fewer first-attempt sessions than planned, or a session with no response
- *  whose attempt-2 session has not started (an attempt-2 row with no proxy row or ledger reserve has not run, unless it
- *  ended at a cap stop). A first-attempt cap stop owes no rerun, so it settles its arm; a session a relaunch
- *  replaced is not counted, and the relaunch's row stands in its place. */
+// ---- The interim look (pre-run change 1 section 5, change 4 sections 1 and 2): the first lookTasks tasks in run order,
+// once every arm of each has settled. It prints STOP or CONTINUE and no estimate.
 export function openCells(rows: WeeklyRow[], tasks: string[]): string[] {
   const gone = replacedTrials(rows);
   return tasks.flatMap((t) => WEEKLY_ARM_NAMES.flatMap((a) => {
@@ -262,9 +305,9 @@ export function openCells(rows: WeeklyRow[], tasks: string[]): string[] {
     return ran < owe ? [t + " " + a + ": " + owe + " attempt 2 owed, " + ran + " ran"] : [];
   }));
 }
-/** One model's look, on that model's rows only (pre-run change 6). */
-export function look(all: WeeklyRow[], run: string[], dropped: string[], model: ModelKey = "opus") {
-  const rows = ofModel(all, model), tasks = run.slice(0, S390.look.tasks).filter((t) => !dropped.includes(t)), open = openCells(rows, tasks);
+/** One model's look, on that model's rows only. */
+export function look(all: WeeklyRow[], run: string[], dropped: string[], model: ModelKey = "opus", lookTasks: number = S390.look.tasks) {
+  const rows = ofModel(all, model), tasks = run.slice(0, lookTasks).filter((t) => !dropped.includes(t)), open = openCells(rows, tasks);
   if (open.length) return { ready: false as const, stop: null, stat: null, tasks, open };
   const stat = clusterStat(pairsOf(rows, tasks), S390.look.z);
   return { ready: true as const, stop: beyond(stat.d, stat.se, S390.look.z), stat, tasks, open };
@@ -272,12 +315,16 @@ export function look(all: WeeklyRow[], run: string[], dropped: string[], model: 
 
 // ---- The week's verdict and record.
 export type Verdict = "HOLD" | "GAIN" | "NO_CHANGE" | "INCOMPLETE";
+export type ReadingTaskSet = Pick<TaskSetSpec, "record" | "area" | "strata" | "lookTasks" | "maxDropped" | "maxUngraded"> & { mddPoints?: number };
 export type WeekInput = {
   rows: WeeklyRow[]; run: string[]; dropped: string[]; seed: number;
-  /** The model this reading is for; its rows only are read (pre-run change 6). Opus when not given. */
+  /** The model this reading is for; its rows only are read. Opus when not given. */
   model?: ModelKey;
-  /** Reasons the week is INCOMPLETE before any reading: a gstack arm's ./setup failed, the smoke failed for a rig reason,
-   *  the results check refused, and the like. */
+  /** Optional task-set parameters for pluggable v2 task sets; defaults to frozen v1 (S390). */
+  taskSet?: ReadingTaskSet;
+  /** Expected Sol reasoning effort bound to the resolved week; mismatched or mixed row efforts mark Sol INCOMPLETE. */
+  expectedEffort?: string;
+  /** Reasons the week is INCOMPLETE before any reading. */
   incomplete: string[];
   /** FLAG lines decided outside the reading: an exposure change the smoke saw, a bridge week. */
   flags: string[];
@@ -286,40 +333,64 @@ export type WeekInput = {
 };
 const pts = (x: number) => 100 * x;
 const f1 = (x: number) => (x >= 0 ? "+" : "") + x.toFixed(1);
-/** The week's reading. After a stop at the look, every count and statistic reads only the look's 65 tasks: sessions still
- *  queued for the other tasks are never read (pre-run change 2, section 2). */
+/** The week's reading. After a stop at the look, every count and statistic reads only the look's tasks. */
 export function reading(w: WeekInput) {
-  const early = w.stoppedAt !== null, kept = w.run.slice(0, early ? S390.look.tasks : w.run.length).filter((t) => !w.dropped.includes(t)), why = [...w.incomplete], flags = [...w.flags];
-  const rows = ofModel(w.rows, w.model ?? "opus").filter((r) => kept.includes(r.task));
-  if (w.dropped.length > S390.maxDropped) why.push("the contamination check dropped " + w.dropped.length + " tasks, more than " + S390.maxDropped);
+  const model = w.model ?? "opus";
+  const lookTasks = w.taskSet?.lookTasks ?? S390.look.tasks;
+  const maxDropped = w.taskSet?.maxDropped ?? S390.maxDropped;
+  const maxUngraded = w.taskSet?.maxUngraded ?? S390.maxUngraded;
+  const mddPoints = w.taskSet?.mddPoints ?? S390.mddPoints;
+  const area = w.taskSet?.area ?? TASK_SET.area;
+  const early = w.stoppedAt !== null, kept = w.run.slice(0, early ? lookTasks : w.run.length).filter((t) => !w.dropped.includes(t)), why = [...w.incomplete], flags = [...w.flags];
+  const rows = ofModel(w.rows, model).filter((r) => kept.includes(r.task));
+  if (w.dropped.length > maxDropped) why.push("the contamination check dropped " + w.dropped.length + " tasks, more than " + maxDropped);
   const torn = rows.filter((r) => r.meter_error).length;
   if (torn) why.push("a proxy request log is torn, so " + torn + " session" + (torn === 1 ? "'s" : "s'") + " metered efforts can't be checked");
   const capStop = rows.some((r) => r.outcome === "cap_stop");
   if (capStop) why.push("a ledger item hit a cap stop");
-  const share = kept.length / w.run.filter((t) => !w.dropped.includes(t)).length;
+  const effs = model === "sol" ? [...new Set(rows.filter((r) => r.outcome === "graded" && r.effort).map((r) => r.effort!))] : [];
+  if (model === "sol" && effs.length > 1) why.push("Sol sessions mixed reasoning efforts (" + effs.join(", ") + ")");
+  else if (model === "sol" && w.expectedEffort && effs.length === 1 && effs[0] !== w.expectedEffort) why.push("Sol sessions ran at effort " + effs[0] + ", not " + w.expectedEffort);
+  const effort = model === "sol" ? (effs[0] ?? w.expectedEffort ?? MODELS.sol.effort) : MODELS[model].effort;
+  const totalKept = w.run.filter((t) => !w.dropped.includes(t)).length;
+  const share = totalKept ? kept.length / totalKept : 1;
   const ungraded = Object.fromEntries(WEEKLY_ARM_NAMES.map((a) => [a, kept.reduce((x, t) => x + Math.max(0, WEEKLY_ARMS[a].sessions - gradedOf(rows, t, a).length), 0)])) as Record<WeeklyArm, number>;
-  for (const a of WEEKLY_ARM_NAMES) { const max = Math.floor(S390.maxUngraded[a] * (early ? share : 1)); if (ungraded[a] > max) why.push(a + " has " + ungraded[a] + " of " + kept.length * WEEKLY_ARMS[a].sessions + " sessions ungraded, more than " + max); }
-  const stat = clusterStat(pairsOf(rows, kept), early ? S390.look.z : S390.zEnd);
+  for (const a of WEEKLY_ARM_NAMES) { const max = Math.floor(maxUngraded[a] * (early ? share : 1)); if (ungraded[a] > max) why.push(a + " has " + ungraded[a] + " of " + kept.length * WEEKLY_ARMS[a].sessions + " sessions ungraded, more than " + max); }
+  const bound = early ? S390.look.z : S390.zEnd;
+  const stat = clusterStat(pairsOf(rows, kept), bound);
+  if (stat.tasks < 2 || !Number.isFinite(stat.lo) || !Number.isFinite(stat.hi)) why.push("fewer than two paired tasks graded (" + stat.tasks + "), so no interval can be estimated");
   const none = vsNone(rows, kept), cost = costRatio(rows, kept, w.seed);
   const safety = Object.fromEntries(WEEKLY_ARM_NAMES.map((a) => [a, rows.filter((r) => r.arm === a && r.safety_stop).length])) as Record<WeeklyArm, number>;
+  const strata: { name: string; stat: Stat }[] = [];
+  if (w.taskSet?.strata) {
+    const names = [...new Set(kept.map((t) => w.taskSet!.strata![t]).filter((x): x is string => !!x))].sort();
+    for (const name of names) {
+      const sub = kept.filter((t) => w.taskSet!.strata![t] === name);
+      if (sub.length > 1) {
+        const st = clusterStat(pairsOf(rows, sub), bound);
+        if (st.tasks >= 2 && Number.isFinite(st.lo) && Number.isFinite(st.hi)) strata.push({ name, stat: st });
+      }
+    }
+  }
   let verdict: Verdict = why.length ? "INCOMPLETE" : beyond(stat.d, stat.se, stat.bound) ?? "NO_CHANGE";
   if (!why.length && early && verdict !== w.stoppedAt) why.push("the look stopped for " + w.stoppedAt + " but the rows read " + verdict), verdict = "INCOMPLETE";
   if (verdict !== "INCOMPLETE") {
-    if (stat.d <= -S390.mddPoints / 100 && stat.lo < 0 && stat.hi > 0) flags.push("candidate minus stable is " + f1(pts(stat.d)) + " points, at or below minus the planned MDD of " + S390.mddPoints + ", while its interval crosses 0");
+    if (stat.d <= -mddPoints / 100 && stat.lo < 0 && stat.hi > 0) flags.push("candidate minus stable is " + f1(pts(stat.d)) + " points, at or below minus the planned MDD of " + mddPoints + ", while its interval crosses 0");
     if (none.hi < 0) flags.push("candidate minus none is " + f1(pts(none.diff)) + " points [" + f1(pts(none.lo)) + ", " + f1(pts(none.hi)) + "], wholly below 0");
     if (cost && cost.lo > 1 && cost.ratio >= S390.costFlag) flags.push("the candidate costs " + cost.ratio.toFixed(2) + "x stable [" + cost.lo.toFixed(2) + ", " + cost.hi.toFixed(2) + "] per session");
     if (Math.abs(safety.candidate - safety.stable) >= S390.safetyFlag) flags.push("provider safety stops: candidate " + safety.candidate + ", stable " + safety.stable);
-    if (stat.hi < 0) flags.push("area " + TASK_SET.area + ": " + f1(pts(stat.d)) + " points [" + f1(pts(stat.lo)) + ", " + f1(pts(stat.hi)) + "], wholly below 0");
+    if (stat.hi < 0) flags.push("area " + area + ": " + f1(pts(stat.d)) + " points [" + f1(pts(stat.lo)) + ", " + f1(pts(stat.hi)) + "], wholly below 0");
+    for (const st of strata) if (st.stat.hi < 0) flags.push("area " + st.name + ": " + f1(pts(st.stat.d)) + " points [" + f1(pts(st.stat.lo)) + ", " + f1(pts(st.stat.hi)) + "], wholly below 0");
   }
   if (capStop && cost) flags.push("the cost ratio covers only the tasks that finished before the cap stop, which lean toward cheaper sessions");
-  return { model: w.model ?? "opus", verdict, incomplete_reason: why.length ? why.join("; ") : null, stopped_early: early, stat, none, cost, safety, ungraded, flags, kept: kept.length };
+  return { model, area, effort, mdd_points: mddPoints, verdict, incomplete_reason: why.length ? why.join("; ") : null, stopped_early: early, stat, strata, none, cost, safety, ungraded, flags, kept: kept.length };
 }
 export type Reading = ReturnType<typeof reading>;
 
-export type RecordInput = { week: string; candidate: string; stable: { tag: string; sha: string }; window: { start: string; end: string }; results_check: string; results: string; run: string; supersedes?: string | null };
+export type RecordInput = { week: string; candidate: string; stable: { tag: string; sha: string }; window: { start: string; end: string }; results_check: string; results: string; run: string; supersedes?: string | null; task_set?: string; area?: string; mdd_points?: number; sol_effort?: string | null };
 /** One model's part of a week's record: its reading, or null when nothing was read (its verdict and reason given). */
-export type ModelReading = { model: ModelKey; r: Reading | null; verdict?: Verdict; reason?: string | null };
-/** The week's verdict from its models' (GStack Minder's Q4 and section 3): HOLD when either model is HOLD; otherwise read only
+export type ModelReading = { model: ModelKey; r: Reading | null; verdict?: Verdict; reason?: string | null; effort?: string | null };
+/** The week's verdict from its models' (GStack Minder's Q4 and section 3): HOLD when any model is HOLD; otherwise read only
  *  the models that are not INCOMPLETE, GAIN when one of them is GAIN and NO CHANGE when none is; INCOMPLETE only when every
  *  model is. One model's INCOMPLETE never makes another's INCOMPLETE. */
 export function combinedVerdict(vs: Verdict[]): Verdict {
@@ -330,10 +401,8 @@ export function combinedVerdict(vs: Verdict[]): Verdict {
 /** The public record, schema 1 of GStack Minder's Q16. Numbers are in points, unrounded, so gstack's HOLD recomputation
  *  from the model rows (hi below 0) always agrees with the verdict; an INCOMPLETE model carries no model row, area or
  *  realized figure, so it can never recompute as a HOLD (its partial numbers stay in the private report). Each model's own
- *  verdict, reason, stop and realized figure are in model_verdicts (pre-run change 6); realized at the top stays Opus's.
- *  With two models every flag names its model. A week that runs Opus alone carries SOL_LINE last. stale_after dates the
- *  verdict and the FLAG lines 9 days after the run started; a HOLD has none, because it stands until a later candidate's
- *  record replaces it (GStack Minder, 2026-11-22). No task id, repository name or task text. */
+ *  verdict, reason, stop, effort and realized figure are in model_verdicts; realized at the top stays Opus's. With multiple
+ *  models every flag names its model. A week that runs Opus alone carries SOL_LINE last. */
 export function weekRecord(input: Reading | null | ModelReading[], o: RecordInput, verdict?: Verdict, reason?: string | null) {
   const parts: ModelReading[] = Array.isArray(input) ? input : [{ model: "opus", r: input, verdict, reason }];
   const start = Date.parse(o.window.start);
@@ -342,22 +411,34 @@ export function weekRecord(input: Reading | null | ModelReading[], o: RecordInpu
     const v: Verdict = p.verdict ?? p.r?.verdict ?? "INCOMPLETE", why = p.reason !== undefined ? p.reason : (p.r?.incomplete_reason ?? null);
     return { ...p, v, why, ran: p.r !== null && p.r.stat.n > 0 && v !== "INCOMPLETE" };
   });
-  const top = combinedVerdict(each.map((x) => x.v)), two = each.length > 1, id = (m: ModelKey) => MODELS[m].id;
+  const top = combinedVerdict(each.map((x) => x.v)), multi = each.length > 1, id = (m: ModelKey) => MODELS[m].id;
   const stale = new Date(start + WEEKLY.staleDays * 86_400_000).toISOString(), ran = each.filter((x) => x.ran);
   const realized = (r: Reading) => ({ disagreement: r.stat.disagree, rho: r.stat.rho, mdd_points: pts(r.stat.mdd) });
-  const lead = ran.find((x) => x.model === "opus") ?? (two ? null : ran[0] ?? null);
+  const lead = ran.find((x) => x.model === "opus") ?? (multi ? null : ran[0] ?? null);
   const flags = [
-    ...each.flatMap((x) => (x.r?.flags ?? []).map((f) => (two ? id(x.model) + ": " + f : f))),
-    ...(two && top !== "INCOMPLETE" ? each.filter((x) => x.v === "INCOMPLETE").map((x) => id(x.model) + " INCOMPLETE: " + (x.why ?? "no reason recorded")) : []),
+    ...each.flatMap((x) => (x.r?.flags ?? []).map((f) => (multi ? id(x.model) + ": " + f : f))),
+    ...(multi && top !== "INCOMPLETE" ? each.filter((x) => x.v === "INCOMPLETE").map((x) => id(x.model) + " INCOMPLETE: " + (x.why ?? "no reason recorded")) : []),
     ...(each.some((x) => x.model === "sol") ? [] : [SOL_LINE]),
   ];
+  const modelMeta = (x: ModelReading) => {
+    const eff = x.r?.effort ?? x.effort ?? (x.model === "sol" ? (o.sol_effort ?? MODELS.sol.effort) : MODELS[x.model].effort);
+    return {
+      host: MODELS[x.model].host,
+      ...(eff ? { effort: eff } : {}),
+      ...(MODELS[x.model].providerPin ? { route: MODELS[x.model].route, provider: MODELS[x.model].providerPin } : {}),
+    };
+  };
+  const mddPoints = o.mdd_points ?? ran.find((x) => x.r?.mdd_points !== undefined)?.r!.mdd_points ?? S390.mddPoints;
   return {
-    schema: RECORD.schema, week: o.week, task_set: TASK_SET.record, candidate: { sha: o.candidate }, stable: o.stable, window: o.window, verdict: top,
-    mdd_points: S390.mddPoints, interval: RECORD.interval,
-    models: Object.fromEntries(ran.map((x) => [id(x.model), { host: MODELS[x.model].host, n: x.r!.stat.n, d: pts(x.r!.stat.d), lo: pts(x.r!.stat.lo), hi: pts(x.r!.stat.hi), vs_none: { d: pts(x.r!.none.diff), lo: pts(x.r!.none.lo), hi: pts(x.r!.none.hi) } }])),
-    model_verdicts: Object.fromEntries(each.map((x) => [id(x.model), { host: MODELS[x.model].host, verdict: x.v, incomplete_reason: x.v === "INCOMPLETE" ? x.why : null, stopped_early: x.r?.stopped_early ?? false, realized: x.ran ? realized(x.r!) : null }])),
-    areas: ran.map((x) => ({ name: TASK_SET.area, model: id(x.model), d: pts(x.r!.stat.d), lo: pts(x.r!.stat.lo), hi: pts(x.r!.stat.hi) })),
-    flags, incomplete_reason: top === "INCOMPLETE" ? each.map((x) => (two ? id(x.model) + ": " : "") + (x.why ?? "no reason recorded")).join("; ") : null,
+    schema: RECORD.schema, week: o.week, task_set: o.task_set ?? TASK_SET.record, candidate: { sha: o.candidate }, stable: o.stable, window: o.window, verdict: top,
+    mdd_points: mddPoints, interval: RECORD.interval,
+    models: Object.fromEntries(ran.map((x) => [id(x.model), { ...modelMeta(x), n: x.r!.stat.n, d: pts(x.r!.stat.d), lo: pts(x.r!.stat.lo), hi: pts(x.r!.stat.hi), vs_none: { d: pts(x.r!.none.diff), lo: pts(x.r!.none.lo), hi: pts(x.r!.none.hi) } }])),
+    model_verdicts: Object.fromEntries(each.map((x) => [id(x.model), { ...modelMeta(x), verdict: x.v, incomplete_reason: x.v === "INCOMPLETE" ? x.why : null, stopped_early: x.r?.stopped_early ?? false, realized: x.ran ? realized(x.r!) : null }])),
+    areas: ran.flatMap((x) => [
+      { name: o.area ?? x.r!.area ?? TASK_SET.area, model: id(x.model), d: pts(x.r!.stat.d), lo: pts(x.r!.stat.lo), hi: pts(x.r!.stat.hi) },
+      ...(x.r!.strata ?? []).map((st) => ({ name: st.name, model: id(x.model), d: pts(st.stat.d), lo: pts(st.stat.lo), hi: pts(st.stat.hi) })),
+    ]),
+    flags, incomplete_reason: top === "INCOMPLETE" ? each.map((x) => (multi ? id(x.model) + ": " : "") + (x.why ?? "no reason recorded")).join("; ") : null,
     stopped_early: each.some((x) => x.r?.stopped_early ?? false),
     stale_after: { verdict: top === "HOLD" ? null : stale, flags: stale },
     realized: lead ? realized(lead.r!) : null,
@@ -368,7 +449,7 @@ export function weekRecord(input: Reading | null | ModelReading[], o: RecordInpu
 /** gstack's own recomputation of HOLD (Q17): any model row whose interval lies wholly below 0. */
 export const recomputedHold = (rec: ReturnType<typeof weekRecord>) => Object.values(rec.models).some((m) => m.hi < 0);
 
-/** The table gstack-eval-plan results --check reads: one row per Arms identity in change 2's eval-plan.md. */
+/** The table gstack-eval-plan results --check reads: one row per Arms identity in eval-plan.md. */
 export const armIds = (m: ModelKey): Record<WeeklyArm, string> => ({ candidate: MODELS[m].id + "#candidate", stable: MODELS[m].id + "#stable", none: MODELS[m].id + "#no-gstack" });
 export const ARM_IDS = armIds("opus");
 /** One row per model and arm, each model's rows read on their own. kept is a list per model when the models' kept tasks differ
@@ -383,8 +464,13 @@ export function resultsMarkdown(all: WeeklyRow[], kept: string[] | Partial<Recor
 
 // ---- The pilot (R111) and the weekly smoke, on their own outputs.
 export type ArmTars = Record<WeeklyArm, string>;
-function partRan(rows: WeeklyRow[], arm: WeeklyArm, tars: ArmTars, tasks: string[]) {
+/** Expected skill_routing switch per gstack arm, read from the built arm manifests (skillRoutingOf).
+ *  When omitted or null, defaults to "on" for backwards compatibility; when "off" (gstack >= d22e9fa3f3c3, where
+ *  skill_routing defaults off on Claude Code and Codex), zero routing-hook events is expected and not flagged. */
+export type RoutingSwitches = Partial<Record<GstackArm, SkillSwitch | null>>;
+function partRan(rows: WeeklyRow[], arm: WeeklyArm, tars: ArmTars, tasks: string[], routing?: RoutingSwitches) {
   const why: string[] = [], supply: string[] = [], exposure: string[] = [];
+  const expectedRouting: SkillSwitch = arm === "none" ? "off" : (routing?.[arm] ?? "on");
   for (const t of tasks) {
     const all = rows.filter((r) => r.arm === arm && r.task === t), g = all.filter(graded);
     if (g.length !== 1) { supply.push(t + " has " + g.length + " graded sessions (" + all.map((r) => r.reason).join("; ") + ")"); continue; }
@@ -396,19 +482,20 @@ function partRan(rows: WeeklyRow[], arm: WeeklyArm, tars: ArmTars, tasks: string
       if (r.hook_events !== null) why.push(t + ": a gstack hook log exists in a none session");
     } else {
       if (r.listing !== true) exposure.push(t + ": gstack's skill listing " + (r.listing === null ? "has no init record" : "did not reach the model"));
-      if (!r.hook_events) exposure.push(t + ": gstack's routing hook logged " + (r.hook_events === null ? "nothing (no log)" : "no event"));
+      if (expectedRouting === "on" && !r.hook_events) exposure.push(t + ": gstack's routing hook logged " + (r.hook_events === null ? "nothing (no log)" : "no event"));
+      if (expectedRouting === "off" && r.hook_events !== null && r.hook_events > 0) exposure.push(t + ": gstack's routing hook unexpectedly logged " + r.hook_events + " event(s) while skill_routing is off");
       if (r.audit_hits.length) why.push(t + ": the read audit has " + r.audit_hits.length + " hits outside gstack's own folders");
     }
   }
   return { why, supply, exposure };
 }
 /** Each arm: every pilot task graded once (supply), its tar the manifest's, its exposure as planned (gstack arms: listing
- *  reached the model and the hook logged an event; none: no gstack in the listing, no hook log, no audit hit), and its
- *  settled spend at or under its pilot cap. Telemetry off is checked on the built tree (arms check). */
-export function pilotCheck(all: WeeklyRow[], tars: ArmTars, tasks: string[], model: ModelKey = "opus") {
+ *  reached the model, and routing-hook events match the arm's recorded skill_routing switch; none: no gstack in the listing,
+ *  no hook log, no audit hit), and its settled spend at or under its pilot cap. */
+export function pilotCheck(all: WeeklyRow[], tars: ArmTars, tasks: string[], model: ModelKey = "opus", routing?: RoutingSwitches) {
   const lines: string[] = [], failed: string[] = [], rows = ofModel(all, model);
   for (const arm of WEEKLY_ARM_NAMES) {
-    const p = partRan(rows, arm, tars, tasks), spent = rows.filter((r) => r.arm === arm).reduce((x, r) => x + (r.cost_usd ?? 0), 0), cap = PILOTS[model].settleCaps[arm];
+    const p = partRan(rows, arm, tars, tasks, routing), spent = rows.filter((r) => r.arm === arm).reduce((x, r) => x + (r.cost_usd ?? 0), 0), cap = PILOTS[model].settleCaps[arm];
     const why = [...p.why, ...p.exposure, ...p.supply.map((s) => "supply: " + s), ...(spent > cap ? ["settled $" + spent.toFixed(2) + ", above its pilot cap $" + cap] : [])];
     if (why.length) failed.push(arm);
     lines.push("  pilot " + (why.length ? "FAIL " + arm + ": " + why.join("; ") : "PASS " + arm + ": " + tasks.length + " graded, tar " + tars[arm].slice(0, 12) + ", settled $" + spent.toFixed(2) + " of $" + cap));
@@ -416,11 +503,19 @@ export function pilotCheck(all: WeeklyRow[], tars: ArmTars, tasks: string[], mod
   return { lines, failed };
 }
 /** The weekly smoke on the candidate: a session that did not grade or ran the wrong tar is a rig failure (INCOMPLETE); a
- *  missing listing or hook event, on a tree that passed its build checks, is the release's own change (a FLAG). rig and
- *  detail name tasks and stay in the private report; flag is the public line and names none. */
-export function smokeCheck(all: WeeklyRow[], tars: ArmTars, tasks: string[], model: ModelKey = "opus") {
-  const p = partRan(ofModel(all, model).filter((r) => r.arm === "candidate"), "candidate", tars, tasks), n = (re: RegExp) => p.exposure.filter((x) => re.test(x)).length;
-  const parts = [[n(/skill listing/), "gstack's skill listing did not reach the model"], [n(/routing hook/), "gstack's routing hook logged no event"]].filter(([k]) => k).map(([k, what]) => what + " in " + k + " of " + tasks.length + " smoke sessions");
+ *  missing listing or routing-hook mismatch against the built arm's skill_routing switch (or a switch flip between stable
+ *  and candidate) is a FLAG. rig and detail name tasks and stay in the private report; flag is the public line and names none. */
+export function smokeCheck(all: WeeklyRow[], tars: ArmTars, tasks: string[], model: ModelKey = "opus", routing?: RoutingSwitches) {
+  const p = partRan(ofModel(all, model).filter((r) => r.arm === "candidate"), "candidate", tars, tasks, routing), n = (re: RegExp) => p.exposure.filter((x) => re.test(x)).length;
+  const parts = [
+    [n(/skill listing/), "gstack's skill listing did not reach the model"],
+    [n(/routing hook logged/), "gstack's routing hook logged no event"],
+    [n(/routing hook unexpectedly logged/), "gstack's routing hook logged events while skill_routing is off"],
+  ].filter(([k]) => k).map(([k, what]) => what + " in " + k + " of " + tasks.length + " smoke sessions");
+  const candSwitch = routing?.candidate ?? null, stableSwitch = routing?.stable ?? null;
+  if (candSwitch && stableSwitch && candSwitch !== stableSwitch) {
+    parts.push("candidate sets skill_routing " + candSwitch + " while stable sets it " + stableSwitch);
+  }
   return { rig: [...p.why, ...p.supply], flag: parts.length ? "exposure changed: " + parts.join("; ") : null, detail: p.exposure };
 }
 export const isGstackArm = (a: string): a is GstackArm => (GSTACK_ARMS as readonly string[]).includes(a);

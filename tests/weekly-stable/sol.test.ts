@@ -20,8 +20,8 @@ const roots: string[] = [];
 afterAll(() => { for (const d of roots) rmSync(d, { recursive: true, force: true }); });
 
 describe("pins", () => {
-  test("Sol runs gpt-6.2-sol in Codex CLI 0.170.0 at effort low, 6 at once, under a $3 allowance; Opus runs 8 at once", () => {
-    expect([MODELS.sol.id, MODELS.sol.host, MODELS.sol.effort, MODELS.sol.concurrent, MODELS.sol.allowanceUsd, CODEX.version]).toEqual(["gpt-6.2-sol", "codex-cli", "low", 6, 3, "0.170.0"]);
+  test("Sol runs gpt-6.2-sol in Codex CLI 0.170.0 at effort high, 6 at once, under a $3 allowance; Opus runs 8 at once", () => {
+    expect([MODELS.sol.id, MODELS.sol.host, MODELS.sol.effort, MODELS.sol.concurrent, MODELS.sol.allowanceUsd, CODEX.version]).toEqual(["gpt-6.2-sol", "codex-cli", "high", 6, 3, "0.170.0"]);
     expect([MODELS.opus.id, MODELS.opus.concurrent]).toEqual(["claude-opus-5-5", 8]);
     const cells = JSON.parse(readFileSync(join(REPO, "quick/laneb/config", MODELS.sol.cells), "utf8"));
     expect(cells.models.find((m: { id: string }) => m.id === MODELS.sol.id)?.session_cap_usd).toBe(MODELS.sol.allowanceUsd);
@@ -63,7 +63,7 @@ describe("the Codex arm build", () => {
     const git = (...a: string[]) => spawnSync("git", ["-C", join(tree, "gstack"), "-c", "user.name=t", "-c", "user.email=t@t", ...a], { encoding: "utf8" }).stdout.trim();
     git("init", "-q"); git("add", "."); git("commit", "-q", "-m", "one");
     const sha = git("rev-parse", "HEAD");
-    put(".codex/skills/gstack/SKILL.md", "x"); put(".codex/hooks.json", '{"hooks":"~/gstack/bin/gstack-skill-route"}'); put(".gstack/config.yaml", "update_check: false\nrouting_declined: true\n");
+    put(".codex/skills/gstack/SKILL.md", "x"); put(".codex/hooks.json", '{"hooks":"~/gstack/bin/gstack-skill-route"}'); put(".gstack/config.yaml", "update_check: false\nrouting_declined: true\nauto_escalate: off\n");
     for (const m of MARKERS) put(".gstack/" + m);
     const ok = { telemetry: "off" }, listed = ["gstack", "ship"];
     expect(codexTreeProblems(tree, sha, ok, listed)).toEqual([]);
@@ -119,18 +119,18 @@ describe("the Sol plan and the launch guard", () => {
     p.parts(SOL[0]!, (f) => f.sha256, inputs);
     expect(Object.keys(inputs).some((k) => k.startsWith(CHANGE6.split("/").pop()! + "/"))).toBe(true);
     const o = profileFor(OPUS[0]!, null);
-    expect([o.concurrent, "prepareRun" in o]).toEqual([8, false]);
+    expect([o.concurrent, o.prepareRun, o.proxyConfig]).toEqual([8, SOL_PREPARE, SOL_PROXY]);
   });
 });
 
 describe("the Sol prepare step", () => {
   const m = { gstack: { sha: "b3aab6e7d60964850192fe37c7a68422b0ba9269" }, tree: { digest: "d" }, prompt_input: { sha256: "p" } };
   const agent = (kwargs: Record<string, unknown>) => ({ name: "laneb-claude-code", import_path: "x", kwargs: { upstream_model: MODELS.sol.id, ...kwargs } });
-  test("the gstack arms trust gstack's hooks and run unattended; none does neither; both run effort low", () => {
+  test("the gstack arms trust gstack's hooks and run unattended; none does neither; both run effort high", () => {
     const g = codexAgent(agent({ arm: "cx-candidate", gstack_hooks: true }), m).kwargs, n = codexAgent(agent({ arm: "cx-none" }), { tree: { digest: "d" } }).kwargs;
     expect([g.hook_trust, (g.codex_argv as string[]).includes("--dangerously-bypass-hook-trust"), (g.codex_env as Record<string, string>).GSTACK_SESSION_KIND, g.gstack_pin]).toEqual([true, true, "unattended", m.gstack.sha]);
     expect([n.hook_trust, (n.codex_argv as string[]).includes("--dangerously-bypass-hook-trust"), (n.codex_env as Record<string, string>).GSTACK_SESSION_KIND, n.gstack_pin] as unknown[]).toEqual([false, false, undefined, ""]);
-    for (const k of [g, n]) expect(k.codex_argv).toEqual(expect.arrayContaining(['model_reasoning_effort="low"', MODELS.sol.id]));
+    for (const k of [g, n]) expect(k.codex_argv).toEqual(expect.arrayContaining(['model_reasoning_effort="high"', MODELS.sol.id]));
     expect((g.codex_argv as string[]).includes("--model")).toBe(false);
   });
   test("refuses an Opus arm, extra settings, a told skill and a gstack arm with no sha", () => {
@@ -154,13 +154,13 @@ describe("Codex rows, on the scorer's Codex 0.170.0 rollouts", () => {
     writeFileSync(join(ev, "laneb-summary.json"), JSON.stringify({ session: { ok_responses: 1, usage: { input_tokens: 10, output_tokens: 5 } } }));
     writeFileSync(join(dir, "artifacts/logs/artifacts/model.patch"), readFileSync(join(FX, "final.patch"), "utf8"));
     for (const f of readdirSync(join(FX, "codex-sessions/2026/11/21"))) {
-      const text = readFileSync(join(FX, "codex-sessions/2026/11/21", f), "utf8");
+      const text = readFileSync(join(FX, "codex-sessions/2026/11/21", f), "utf8").replaceAll('"reasoning_effort":"low"', '"reasoning_effort":"high"').replaceAll('"effort":"low"', '"effort":"high"');
       writeFileSync(join(dst, f), (f.includes(ROOT) ? o.listing : o.subListing) ? text.replace("\n", "\n" + LISTING + "\n") : text);
     }
     writeFileSync(join(ev, "codex-agent-events.jsonl"), JSON.stringify({ t: 1, event: "arm", arm, tar_sha256: "tar-" + arm, skills_dirs: 1 }) + "\n");
     if (o.responses === 0) writeFileSync(join(ev, "laneb-summary.json"), JSON.stringify({ session: { ok_responses: 0 } }));
     if (o.hook) { mkdirSync(join(ev, "gstack-hooks/hooks"), { recursive: true }); writeFileSync(join(ev, "gstack-hooks/hooks/skill-route.log"), "2026-11-21T07:51:30.000Z session=" + ROOT + " event=routed skill=ship\n"); }
-    return codexWeeklyRow(dir, { part: "sol-pilot", sessions: new Map(), home: "/root", metered: new Map([[TASK + "__" + n, new Set(["low"])]]) } as never)!;
+    return codexWeeklyRow(dir, { part: "sol-pilot", sessions: new Map(), home: "/root", metered: new Map([[TASK + "__" + n, new Set(["high"])]]) } as never)!;
   };
   test("a gstack arm's row: Sol's wing and label, graded, the listing naming gstack and the hook's own event", () => {
     const r = rowOf("cx-candidate", { listing: true, hook: true });
@@ -194,7 +194,7 @@ describe("Codex rows, on the scorer's Codex 0.170.0 rollouts", () => {
     const torn = job("sol-pilot", '{"cut off'), whole = job("sol-pilot-2", "");
     rowOf("cx-none", { root: torn });
     const ok = rowOf("cx-none", { root: whole });
-    writeFileSync(join(base, "sol-pilot-2", "pulled", "out", "proxy-requests.jsonl"), JSON.stringify({ event: "request", wire: "responses", trial: ok.trial, reasoning_effort: "low" }) + "\n");
+    writeFileSync(join(base, "sol-pilot-2", "pulled", "out", "proxy-requests.jsonl"), JSON.stringify({ event: "request", wire: "responses", trial: ok.trial, reasoning_effort: "high" }) + "\n");
     const rows = buildWeeklyTable({ jobs: [{ dir: torn, part: "sol-pilot" }, { dir: whole, part: "sol-pilot-2" }], sessions: [] });
     expect(rows.map((r) => [r.part, r.outcome, !!r.meter_error])).toEqual([["sol-pilot", "infra", true], ["sol-pilot-2", "graded", false]]);
     expect(rows[0]!.reason).toMatch(/^the proxy's request log is torn \(.*line 1 is not JSON/);
