@@ -2883,23 +2883,28 @@ describe("PR #529 Pass-2 deferred guards and v2 end-to-end pipeline", () => {
       expect(rKilled137.status).toBe(1);
       expect(existsSync(rewardKilled137)).toBe(false);
 
-      // Simulate truncated run_eval.sh emitting done_mark without all SM_EXIT / PRINT_MARK lines -> ungraded (exit 1, no reward.txt)
+      // Simulate truncated run_eval.sh emitting all SM_EXIT + done_mark on a report task WITHOUT PRINT_MARK -> ungraded (exit 1, no reward.txt)
       const destTrunc = join(tmp, "dest-trunc");
       cpSync(destKill, destTrunc, { recursive: true });
-      writeFileSync(join(destTrunc, "tests/run_eval.sh"), "#!/bin/bash\nprintf '\n" + EVAL_DONE_MARK + "\n' >&2\n", { mode: 0o755 });
+      const truncSpec = JSON.parse(readFileSync(join(destTrunc, "tests/eval_spec.json"), "utf8"));
+      truncSpec.has_report_paths = true;
+      writeFileSync(join(destTrunc, "tests/eval_spec.json"), JSON.stringify(truncSpec, null, 2) + "\n");
+      writeFileSync(join(destTrunc, "tests/run_eval.sh"), "#!/bin/bash\nprintf '\nSM_EXIT 0\nSM_EXIT 0\n" + EVAL_DONE_MARK + "\n' >&2\n", { mode: 0o755 });
       const rewardTrunc = join(tmp, "reward-trunc.txt");
       const rTrunc = spawnSync("python3", [join(destTrunc, "tests/grade.py")], {
         encoding: "utf8",
         env: { ...process.env, LANEB_TESTS_DIR: join(destTrunc, "tests"), LANEB_REPO_DIR: repoKill, LANEB_WORK_DIR: repoKill, LANEB_REWARD_PATH: rewardTrunc, LANEB_MODEL_PATCH: emptyModelPatch },
       });
       expect(rTrunc.status).toBe(1);
+      expect(rTrunc.stderr).toContain("missing print mark");
       expect(existsSync(rewardTrunc)).toBe(false);
 
-      // Positive: print command writing stderr without trailing newline before done sentinel still parses and grades 1 cleanly
+      // Positive: test & print commands writing stderr without trailing newline still emit framed SM_EXIT and done sentinel and grade 1 cleanly
       const srcNoNl = join(tmp, "src-nonl");
       makeSmUnitFixture(srcNoNl, task, {
         baseCommit: baseKill,
-        commands: { rebuild: [], test: ["echo PASS:test_existing; echo PASS:test_bug_fixed"], print: ["printf 'trailing-stderr-no-nl' >&2"] },
+        commands: { rebuild: ["printf 'built-no-nl'"], test: ["printf 'PASS:test_existing\nPASS:test_bug_fixed'"], print: ["printf 'trailing-stderr-no-nl' >&2"] },
+        oracle: { verdict: "kept", f2p_ok: true, f2p: ["test_bug_fixed"], stable: ["test_existing"], rebuild_rule: { applies: true, fixed_rebuild_exits: [[0]] } },
       });
       const destNoNl = join(tmp, "dest-nonl");
       materializeMultiLang(srcNoNl, task, destNoNl, { runtimeStages: "# s", runtimeCopy: "RUN echo ok\n", network: "allowlist" });
@@ -2969,15 +2974,18 @@ describe("PR #529 Pass-2 deferred guards and v2 end-to-end pipeline", () => {
       expect(await weeklyMain(["pilot-report", archivedTableNoRun, "--week", week5])).toBe(2);
 
       // Case 5d: weekly smoke refuses stale/missing payload_pins_sha256 on v2 without writing smoke into week.json
+      const smokeGoodRows = archivedSamePinNoRun.map((r) => ({ ...r, part: "smoke" }));
+      const smokeGoodTable = join(tmp, "smoke-good-pin.jsonl");
+      writeFileSync(smokeGoodTable, smokeGoodRows.map((r) => JSON.stringify(r)).join("\n") + "\n");
       const smokeBadPinTable = join(tmp, "smoke-bad-pin.jsonl");
-      writeFileSync(smokeBadPinTable, archivedSamePinNoRun.map((r) => JSON.stringify({ ...r, payload_pins_sha256: pinOther })).join("\n") + "\n");
+      writeFileSync(smokeBadPinTable, smokeGoodRows.map((r) => JSON.stringify({ ...r, payload_pins_sha256: pinOther })).join("\n") + "\n");
       const smokeNoPinTable = join(tmp, "smoke-no-pin.jsonl");
-      writeFileSync(smokeNoPinTable, archivedSamePinNoRun.map((r) => JSON.stringify({ ...r, payload_pins_sha256: undefined })).join("\n") + "\n");
+      writeFileSync(smokeNoPinTable, smokeGoodRows.map((r) => JSON.stringify({ ...r, payload_pins_sha256: undefined })).join("\n") + "\n");
       expect(await weeklyMain(["smoke", smokeBadPinTable, week5])).toBe(2);
       expect(await weeklyMain(["smoke", smokeNoPinTable, week5])).toBe(2);
       expect(JSON.parse(readFileSync(join(week5, "week.json"), "utf8")).smoke).toBeNull();
       // Matching payload_pins_sha256 passes smoke pin gate cleanly
-      expect(await weeklyMain(["smoke", archivedTableNoRun, week5])).toBe(0);
+      expect(await weeklyMain(["smoke", smokeGoodTable, week5])).toBe(0);
       expect(JSON.parse(readFileSync(join(week5, "week.json"), "utf8")).smoke?.rig).toEqual([]);
 
       // Case 5e: pulled-trial fallback ignores stale directories outside plan.parts and binds each row to its own part
@@ -3001,6 +3009,10 @@ describe("PR #529 Pass-2 deferred guards and v2 end-to-end pipeline", () => {
         writeFileSync(join(td, "result.json"), JSON.stringify({ trial_name: r.trial }));
       }
       expect(await weeklyMain(["pilot-report", archivedTableNoRun, "--work", unstartedWork, "--week", week5])).toBe(0);
+      // Cross-attempt mismatch: rows claiming part "pilot-a2" cannot authenticate against trials pulled only under "pilot"
+      const crossAttemptTable = join(tmp, "cross-attempt.jsonl");
+      writeFileSync(crossAttemptTable, archivedSamePinNoRun.map((r) => JSON.stringify({ ...r, part: "pilot-a2" })).join("\n") + "\n");
+      expect(await weeklyMain(["pilot-report", crossAttemptTable, "--work", unstartedWork, "--week", week5])).toBe(2);
 
       // --- #6: checkMultiLangPartManifest requires authenticated expectedPinsFile AND verifies environment/Dockerfile tree digest & FROM ---
       const armDir = join(tmp, "arms-6");
@@ -3126,5 +3138,5 @@ describe("PR #529 Pass-2 deferred guards and v2 end-to-end pipeline", () => {
       if (createdManifestDir) rmSync(weeklyManifestDir, { recursive: true, force: true });
       rmSync(tmp, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
 });

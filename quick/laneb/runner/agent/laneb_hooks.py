@@ -298,19 +298,18 @@ for r in removed:
     if not r:
         continue
     q = os.path.join(root, r.rstrip("/"))
-    try:
-        real_parent = os.path.realpath(os.path.dirname(q))
-        if not inside_root(real_parent):
-            continue
-        target = os.path.join(real_parent, os.path.basename(q))
-        if target == root:
-            continue
-        if os.path.isdir(target) and not os.path.islink(target):
-            shutil.rmtree(target, ignore_errors=True)
-        elif os.path.lexists(target):
-            os.remove(target)
-    except OSError:
-        pass
+    real_parent = os.path.realpath(os.path.dirname(q))
+    if not inside_root(real_parent):
+        continue
+    target = os.path.join(real_parent, os.path.basename(q))
+    if target == root or not os.path.lexists(target):
+        continue
+    if os.path.isdir(target) and not os.path.islink(target):
+        shutil.rmtree(target)
+    else:
+        os.remove(target)
+    if os.path.lexists(target):
+        raise OSError(f"failed to remove instruction path: {target}")
 print(json.dumps(sorted(removed)))
 """
 

@@ -243,8 +243,9 @@ for (const r of removed) {
   } catch {
     continue;
   }
-  if (st.isDirectory()) fs.rmSync(target, { recursive: true, force: true });
+  if (st.isDirectory()) fs.rmSync(target, { recursive: true });
   else fs.unlinkSync(target);
+  if (fs.existsSync(target)) throw new Error("failed to remove instruction path: " + target);
 }
 console.log(JSON.stringify([...removed].sort()));
 """.lstrip()

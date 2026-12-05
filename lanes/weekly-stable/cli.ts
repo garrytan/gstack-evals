@@ -763,9 +763,7 @@ async function run(argv: string[]): Promise<number> {
           }
         }
         const exactSet = pulledByPart.get(entry) ?? new Set<string>();
-        const baseSet = pulledByPart.get(baseEntry) ?? new Set<string>();
         pulledByPart.set(entry, exactSet);
-        pulledByPart.set(baseEntry, baseSet);
         for (const jobName of readdirSync(jobsRoot)) {
           const jd = join(jobsRoot, jobName);
           if (!statSync(jd).isDirectory()) continue;
@@ -778,17 +776,14 @@ async function run(argv: string[]): Promise<number> {
             pulledTrials.add(tName);
             exactSet.add(tn);
             exactSet.add(tName);
-            baseSet.add(tn);
-            baseSet.add(tName);
           }
         }
       }
     }
     const hasPulledForRow = (row: WeeklyRow) => {
       const exactPart = String(row.part ?? "");
-      const basePart = exactPart.replace(/(?:-relaunch|-a2)+$/, "");
       if (exactPart) {
-        return Boolean(pulledByPart.get(exactPart)?.has(row.trial) || pulledByPart.get(basePart)?.has(row.trial));
+        return Boolean(pulledByPart.get(exactPart)?.has(row.trial));
       }
       return pulledTrials.has(row.trial);
     };

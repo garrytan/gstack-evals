@@ -244,6 +244,8 @@ const MULTILANG_GRADE_PY = [
   "            continue",
   "        ap = subprocess.run([\"git\", \"apply\", \"--binary\", \"--whitespace=nowarn\", str(patch_path)], cwd=str(repo_dir))",
   "        if ap.returncode != 0:",
+  "            ap = subprocess.run([\"git\", \"apply\", \"--3way\", \"--binary\", \"--whitespace=nowarn\", str(patch_path)], cwd=str(repo_dir))",
+  "        if ap.returncode != 0:",
   "            return False",
   "    return True",
   "",
@@ -359,6 +361,11 @@ const MULTILANG_GRADE_PY = [
   "        sys.stderr.write(f\"laneb: run_eval.sh did not complete cleanly (rc={res.returncode}, missing {done_mark})\\n\")",
   "        return 1",
   "",
+  "    mark = spec.get(\"print_mark\") or \"===SM_PRINT_7f3a===\"",
+  "    idx = res.stdout.find(mark)",
+  "    if idx < 0:",
+  "        sys.stderr.write(f\"laneb: run_eval.sh stdout missing print mark {mark}\\n\")",
+  "        return 1",
   "    exits = [int(m.group(1)) for m in re.finditer(r\"^SM_EXIT (\\d+)$\", res.stderr, re.M)]",
   "    rebuild_count = int(spec.get(\"rebuild_count\") or 0)",
   "    test_count = len(spec.get(\"test\") or [])",
@@ -395,11 +402,6 @@ const MULTILANG_GRADE_PY = [
   "            write_reward(0)",
   "            return 0",
   "",
-  "    mark = spec.get(\"print_mark\") or \"===SM_PRINT_7f3a===\"",
-  "    idx = res.stdout.find(mark)",
-  "    if idx < 0:",
-  "        sys.stderr.write(f\"laneb: run_eval.sh stdout missing print mark {mark}\\n\")",
-  "        return 1",
   "    print_out = res.stdout[idx + len(mark) + 1:]",
   "    clean_stderr = re.sub(r\"(?m)^\" + re.escape(done_mark) + r\"\\r?\\n?\", \"\", res.stderr)",
   "    log_text = print_out if print_out.strip() else (\"\" if has_report_paths else clean_stderr)",
@@ -686,7 +688,7 @@ export function materializeMultiLang(
 
     const cmds = { rebuild: rebuildCmds, test: testCmds, print: printCmds };
     const reportReading = printReading(cmds);
-    const evalScript = rewriteRunScriptRepoVar(runScript(cmds, repoDir, workDir), repoDir).trimEnd() + `\nprintf '\\n%s\\n' "${EVAL_DONE_MARK}" >&2\n`;
+    const evalScript = rewriteRunScriptRepoVar(runScript(cmds, repoDir, workDir), repoDir).replace(/^echo "SM_EXIT \$\?" >&2$/gm, 'printf "\\nSM_EXIT %s\\n" "$?" >&2').trimEnd() + `\nprintf '\\n%s\\n' "${EVAL_DONE_MARK}" >&2\n`;
 
     if (existsSync(dest)) rmSync(dest, { recursive: true });
     mkdirSync(join(dest, "environment"), { recursive: true });

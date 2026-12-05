@@ -1044,7 +1044,15 @@ function launchDir(work: string, plan: Plan, host: any, part: PartPlan) {
       refuse(plan.item + ": plan.json week:multilang_payload_pins_sha256 " + planPinSha + " differs from profile pin " + P.payloadPins.sha256);
     }
     const partTasks = [...new Set(part.rects.flatMap((x) => x.tasks))];
-    const expectedManifestSha = typeof plan.inputs["part_manifest:" + part.name] === "string" ? plan.inputs["part_manifest:" + part.name] : undefined;
+    let expectedManifestSha: string | undefined = typeof plan.inputs["part_manifest:" + part.name] === "string" ? plan.inputs["part_manifest:" + part.name] : undefined;
+    if (!expectedManifestSha && part.relaunch_of && existsSync(join(work, part.relaunch_of + ".relaunch.json"))) {
+      const rr = readJson(join(work, part.relaunch_of + ".relaunch.json"));
+      if (typeof rr?.manifest_sha256 === "string") expectedManifestSha = rr.manifest_sha256;
+    }
+    if (!expectedManifestSha && part.attempt_of && existsSync(rerunPath(work, part.attempt_of))) {
+      const ar = readJson(rerunPath(work, part.attempt_of));
+      if (typeof ar?.manifest_sha256 === "string") expectedManifestSha = ar.manifest_sha256;
+    }
     checkMultiLangPartManifest(join(work, part.name), planPinSha || P.payloadPins?.sha256, P.payloadPins?.file, partTasks, expectedManifestSha);
   }
   const st = status(host) ?? refuse("host " + host.name + " did not answer; run attach");
@@ -1242,7 +1250,8 @@ function relaunch(work: string, partName: string) {
   if (!rects.length) { writeJson(join(work, partName + ".relaunch.json"), { ...record, launched: false }); appendFileSync(evidencePath(work), evidence); console.log(partName + ": every planned cell started; nothing to relaunch"); return; }
   const rp: PartPlan = { name: partName + "-relaunch", prefix: prefixOf(plan.item, partName + "-relaunch"), rects, relaunch_of: partName, ...(part.model ? { model: part.model, cells: part.cells } : {}) };
   preparePart(work, rp, P.items[plan.item]!, process.env.ARMS ?? usage("set ARMS to the arm tar directory"));
-  writeJson(join(work, partName + ".relaunch.json"), { ...record, launched: true });
+  const relaunchManifestSha = plan.task_set === "swerebench-multilang" ? sha256File(join(work, rp.name, "manifest.json")) : undefined;
+  writeJson(join(work, partName + ".relaunch.json"), { ...record, launched: true, ...(relaunchManifestSha ? { manifest_sha256: relaunchManifestSha } : {}) });
   appendFileSync(evidencePath(work), evidence);
   launchDir(work, plan, host, rp);
 }
@@ -1270,7 +1279,8 @@ function rerun(work: string, partName: string) {
   if (existsSync(join(work, name + ".launch.json"))) refuse(name + " was launched already");
   rmSync(join(work, name), { recursive: true, force: true });
   preparePart(work, { name, prefix: prefixOf(plan.item, name), rects, attempt_of: partName, ...(part.model ? { model: part.model, cells: part.cells } : {}) }, P.items[plan.item]!, process.env.ARMS ?? usage("set ARMS to the arm tar directory"));
-  writeJson(rerunPath(work, partName), { ...record, prepared: name });
+  const rerunManifestSha = plan.task_set === "swerebench-multilang" ? sha256File(join(work, name, "manifest.json")) : undefined;
+  writeJson(rerunPath(work, partName), { ...record, prepared: name, ...(rerunManifestSha ? { manifest_sha256: rerunManifestSha } : {}) });
   console.log(partName + ": " + owed.length + (owed.length === 1 ? " session owes" : " sessions owe") + " section 13's attempt 2 (" + owed.map((c) => c.task + " " + c.arm + ": " + c.reason).join("; ") + "); prepared " + name + ". NEXT: launch --part " + name);
 }
 
