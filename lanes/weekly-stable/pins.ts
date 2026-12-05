@@ -21,7 +21,7 @@ export const CHANGE8 = "wiki/plans/2026-12-05-weekly-stable-pre-run-change-8";
 // and their bundles' front matter.
 export const TASKS = { file: PREREG + "/tasks.txt", sha256: "ea4f2f65f90a1f06f18c3c4c6d5a98d0313c7f9f733ac1ac1c7ea70e88ec4e86", run: 80, pilot: 3 } as const;
 export const S390_TASKS = { file: CHANGE1 + "/s390-tasks.txt", sha256: "09e92ddec3ac05c92414cc66b8bf88271e9f820ab55db811b17ceeeeb4abd79e", tasks: 130 } as const;
-export const V2_TASKS = { file: CHANGE8 + "/task-set-v2.json", sha256: "a0daf8603e6f71fe8d631d2eea7c8e78560f6203980acfd0585da15d2f8d4b2c", tasks: 120, pilot: 3 } as const;
+export const V2_TASKS = { file: CHANGE8 + "/task-set-v2.json", sha256: "23161bf1c7bc254c2da0539713b152c341f9cd973aaf6a4f66a946278e036fd1", tasks: 120, pilot: 3 } as const;
 export const TASK_SET = { name: "swerebench-r3a4", record: "v1", area: "python-bugfix" } as const;
 
 export type TaskSetId = "v1" | "v2";

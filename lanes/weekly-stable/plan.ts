@@ -84,6 +84,7 @@ export type TaskSetManifest = {
   mdd_points?: number;
   max_dropped?: number;
   max_ungraded?: Record<WeeklyArm, number>;
+  payload_digests?: Record<string, string>;
 };
 export type TaskSetSpec = {
   id: TaskSetId;
@@ -98,6 +99,7 @@ export type TaskSetSpec = {
   mddPoints: number;
   maxDropped: number;
   maxUngraded: Record<WeeklyArm, number>;
+  payloadDigests?: Record<string, string>;
   file?: string;
   sha256?: string;
 };
@@ -203,10 +205,24 @@ export function loadTaskSetFile(file: string, repo = REPO): TaskSetSpec {
   if (typeof mddPoints !== "number" || !Number.isFinite(mddPoints) || mddPoints <= 0 || mddPoints > 100) {
     pinErr(file + ": mdd_points must be a finite number in (0, 100], not " + JSON.stringify(m.mdd_points));
   }
+  let payloadDigests: Record<string, string> | undefined;
+  if (m.payload_digests !== undefined) {
+    if (!m.payload_digests || typeof m.payload_digests !== "object" || Array.isArray(m.payload_digests)) {
+      pinErr(file + ": payload_digests must be an object mapping task ids to sha256:<64 hex>");
+    }
+    payloadDigests = {};
+    for (const id of [...m.run, ...m.pilot]) {
+      const d = (m.payload_digests as Record<string, unknown>)[id];
+      if (typeof d !== "string" || !/^sha256:[0-9a-f]{64}$/.test(d)) {
+        return pinErr(file + ": payload_digests." + id + " must be sha256:<64 hex>, not " + JSON.stringify(d));
+      }
+      payloadDigests[id] = d;
+    }
+  }
   return {
     id: m.id, record: m.record, harnessTaskSet, area: m.area,
     run: m.run, pilot: m.pilot, ...(m.strata ? { strata: m.strata } : {}),
-    lookTasks, parts, mddPoints, maxDropped, maxUngraded, file, sha256: sha256(raw),
+    lookTasks, parts, mddPoints, maxDropped, maxUngraded, ...(payloadDigests ? { payloadDigests } : {}), file, sha256: sha256(raw),
   };
 }
 

@@ -36,9 +36,11 @@ from laneb_weekly_immunity import (
     auto_escalate_off_script,
     enforce_eval_subject_env,
     is_gstack_arm,
+    patch_export_failure,
     weekly_claude_forwarded_env,
     weekly_claude_wrapper_script,
     weekly_codex_plain_env,
+    weekly_export_patch_script,
 )
 
 CLAUDE_GSTACK_CONFIG = "/root/.claude/skills/gstack/bin/gstack-config"
@@ -50,6 +52,19 @@ def _enforce_container_auto_escalate_off(agent, container: str, gstack_config: s
     if res.returncode != 0:
         err = (res.stderr or b"").decode(errors="replace").strip()[:300]
         raise LanebInfraError(f"arm {agent.options.arm}: failed to enforce {AUTO_ESCALATE_SETTING}={AUTO_ESCALATE_VALUE}: {err}")
+
+
+def _export_patch_weekly(agent, container: str) -> dict:
+    repo = agent.options.repo_dir
+    if not repo:
+        return {"event": "patch", "skipped": "task is graded on container state"}
+    res = agent._exec(container, weekly_export_patch_script(repo), timeout=120)
+    return {
+        "event": "patch",
+        "rc": res.returncode,
+        "bytes": res.stdout.decode(errors="replace").strip(),
+        "stderr": res.stderr.decode(errors="replace")[-300:],
+    }
 
 
 class LanebWeeklyClaudeAgent(LanebHooksAgent):
@@ -66,6 +81,9 @@ class LanebWeeklyClaudeAgent(LanebHooksAgent):
             _enforce_container_auto_escalate_off(self, container, CLAUDE_GSTACK_CONFIG)
             info[AUTO_ESCALATE_SETTING] = AUTO_ESCALATE_VALUE
         return info
+
+    def _export_patch(self, container: str) -> dict:
+        return _export_patch_weekly(self, container)
 
     async def run(self, instruction: str, environment, context) -> None:
         if self.options.system_prompt not in laneb_agent.SYSTEM_PROMPTS:
@@ -241,6 +259,9 @@ class LanebWeeklyClaudeAgent(LanebHooksAgent):
                 raise cancelled
         if summary["session"] is not None and not summary["session"].get("ok_responses"):
             raise LanebInfraError(f"no model response reached the agent, so this is an infrastructure failure: {error or result}") from error
+        patch_err = patch_export_failure(summary)
+        if patch_err is not None:
+            raise LanebInfraError(f"patch export failed: {patch_err}") from error
 
 
 class LanebWeeklyCodexAgent(LanebB2CodexAgent):
@@ -299,6 +320,21 @@ class LanebWeeklyCodexAgent(LanebB2CodexAgent):
                 events.append(ev)
                 out.write(json.dumps({"exec": n, **ev}) + "\n")
         return {**laneb_codex.exec_result(events), "exit": proc.returncode, "stopped": self._stop.is_set(), "exec": n}
+
+    def _export_patch(self, container: str) -> dict:
+        return _export_patch_weekly(self, container)
+
+    def _teardown(self, container: str, session_id: str, log, base: dict) -> dict:
+        summary = super()._teardown(container, session_id, log, base)
+        self._last_summary = summary
+        return summary
+
+    async def run(self, instruction: str, environment, context) -> None:
+        self._last_summary = None
+        await super().run(instruction, environment, context)
+        patch_err = patch_export_failure(self._last_summary)
+        if patch_err is not None:
+            raise LanebInfraError(f"patch export failed: {patch_err}")
 
     def _run_codex(self, container: str, prompt: str, token: str, evdir: Path, log) -> dict:
         # Validate codex_env before any exec runs so a non-"1" GSTACK_EVAL_SUBJECT override fails fast.

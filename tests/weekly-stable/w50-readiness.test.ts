@@ -2,15 +2,16 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { main as weeklyMain, recordInput, resultsCheck, type WeekFile } from "../../lanes/weekly-stable/cli.ts";
 import { CHANGE6, CHANGE8, MODELS, NEON_ENABLED, neonEnabled, NONE_TAR_SHA256, TASK_SETS, V2_TASKS, weekModels } from "../../lanes/weekly-stable/pins.ts";
-import { HARNESS_TASK_SETS, loadTaskSetFile, pinnedV2TaskSet, profileFor, weekBase, weekPlan, weekSeed } from "../../lanes/weekly-stable/plan.ts";
-import { armIds, buildWeeklyTable, owed, pilotCheck, reading, resultsMarkdown, weekRecord, type WeeklyRow } from "../../lanes/weekly-stable/read.ts";
+import { HARNESS_TASK_SETS, loadTaskSetFile, pinnedV2TaskSet, plannedMddPoints, profileFor, weekBase, weekPlan, weekSeed } from "../../lanes/weekly-stable/plan.ts";
+import { armIds, buildWeeklyTable, claudeWeeklyRow, owed, pilotCheck, reading, resultsMarkdown, weekRecord, type WeeklyRow } from "../../lanes/weekly-stable/read.ts";
 import { decide, type ShimOut } from "../../lanes/weekly-stable/resolve.ts";
-import { loadMultiLangPool, materializeMultiLang, MULTILANG_POOL_FILE, MULTILANG_POOL_SHA256, type MultiLangPoolTask } from "../../quick/laneb/runner/materialize.ts";
+import { loadMultiLangPool, materializeMultiLang, MULTILANG_DATASET_REVISION, MULTILANG_POOL_FILE, MULTILANG_POOL_SHA256, multiLangPayloadDigest, type MultiLangPoolTask } from "../../quick/laneb/runner/materialize.ts";
+import { loadMultiLangPayloadPins } from "../../quick/laneb/runner/prepare-run.ts";
 import { isOpenRouterRoute, providerCostMicros, settledCostMicros, startProxy, type Price, type ProxyConfig } from "../../quick/laneb/runner/proxy.ts";
 
 const REPO = resolve(import.meta.dir, "../..");
@@ -105,27 +106,46 @@ function makeWeeklyRow(o: {
   };
 }
 
-function makeSmUnitFixture(root: string, task: MultiLangPoolTask, opts: { patchFile?: string; expectedLine?: string } = {}) {
+function makeSmUnitFixture(
+  root: string,
+  task: MultiLangPoolTask,
+  opts: {
+    patchFile?: string;
+    expectedLine?: string;
+    repoDir?: string;
+    workDir?: string;
+    commands?: { rebuild: string[]; test: string[]; print: string[] };
+    rebuildRule?: "applies" | "exempt";
+    testPatch?: string;
+    fixPatch?: string;
+    fixSourcePatch?: string;
+    fixTestsPatch?: string;
+    instruction?: string;
+  } = {},
+) {
   const dir = join(root, task.id);
   mkdirSync(join(dir, "harbor/environment"), { recursive: true });
   const patchFile = opts.patchFile ?? "app.txt";
   const expectedLine = opts.expectedLine ?? "fixed";
+  const repoDir = opts.repoDir ?? "/testbed";
+  const workDir = opts.workDir ?? repoDir;
   const imageRef = "docker.io/swerebench/multilang-" + task.language + "@" + task.digest;
-
+  const defaultTestPatch = [
+    "diff --git a/run_tests.sh b/run_tests.sh",
+    "new file mode 100755",
+    "--- /dev/null",
+    "+++ b/run_tests.sh",
+    "@@ -0,0 +1,3 @@",
+    "+#!/bin/sh",
+    "+echo PASS:test_existing",
+    "+grep -qx '" + expectedLine + "' " + patchFile + " && echo PASS:test_bug_fixed || echo FAIL:test_bug_fixed",
+    "",
+  ].join("\n");
+  const instruction = opts.instruction ?? ("Fix the bug in " + patchFile + " so tests pass.\n");
   const files: Record<string, string> = {
-    "issue.md": "Fix the bug in " + patchFile + " so tests pass.\n",
-    "fix.patch": "",
-    "test.patch": [
-      "diff --git a/run_tests.sh b/run_tests.sh",
-      "new file mode 100755",
-      "--- /dev/null",
-      "+++ b/run_tests.sh",
-      "@@ -0,0 +1,3 @@",
-      "+#!/bin/sh",
-      "+echo PASS:test_existing",
-      "+grep -qx '" + expectedLine + "' " + patchFile + " && echo PASS:test_bug_fixed || echo FAIL:test_bug_fixed",
-      "",
-    ].join("\n"),
+    "issue.md": instruction,
+    "fix.patch": opts.fixPatch ?? "",
+    "test.patch": opts.testPatch ?? defaultTestPatch,
     "parser.py": [
       "def parser(output: str) -> dict[str, str]:",
       "    out = {}",
@@ -138,9 +158,14 @@ function makeSmUnitFixture(root: string, task: MultiLangPoolTask, opts: { patchF
       "",
     ].join("\n"),
     "harbor/task.toml": "[agent]\ntimeout_sec = 3600\n[verifier]\ntimeout_sec = 600\n[environment]\ncpus = 2\nmemory = '8G'\nstorage = '16G'\n",
-    "harbor/environment/Dockerfile": "FROM " + imageRef + "\nWORKDIR /testbed\n",
-    "harbor/instruction.md": "Fix the bug in " + patchFile + " so tests pass.\n",
+    "harbor/environment/Dockerfile": "FROM " + imageRef + "\nWORKDIR " + repoDir + "\n",
+    "harbor/instruction.md": instruction,
   };
+  const split = opts.fixTestsPatch !== undefined || opts.fixSourcePatch !== undefined;
+  if (split) {
+    files["fix-source.patch"] = opts.fixSourcePatch ?? "";
+    files["fix-tests.patch"] = opts.fixTestsPatch ?? "";
+  }
   const digests: Record<string, string> = {};
   for (const [rel, content] of Object.entries(files)) {
     writeFileSync(join(dir, rel), content);
@@ -152,11 +177,21 @@ function makeSmUnitFixture(root: string, task: MultiLangPoolTask, opts: { patchF
       {
         schema: "sm-unit.v1",
         id: task.id,
-        repo_dir: "/testbed",
-        work_dir: "/testbed",
+        source: "live-multilang",
+        revision: MULTILANG_DATASET_REVISION,
+        repo: task.repo,
+        lang: task.language,
+        base_commit: "a".repeat(40),
+        repo_dir: repoDir,
+        work_dir: workDir,
         image: { ref: imageRef },
-        commands: { rebuild: [], test: ["sh run_tests.sh"], print: [] },
+        commands: opts.commands ?? { rebuild: [], test: ["sh run_tests.sh"], print: [] },
+        parser_sha256: digests["parser.py"],
+        fix: { sha256: digests["fix.patch"] },
+        test_patch: { sha256: digests["test.patch"] },
         tests: { f2p: ["test_bug_fixed"], p2p: ["test_existing"] },
+        ...(split ? { split: { in_source_tests: true } } : {}),
+        ...(opts.rebuildRule ? { oracle: { f2p: ["test_bug_fixed"], rebuild_rule: opts.rebuildRule } } : {}),
         files: digests,
       },
       null,
@@ -220,7 +255,8 @@ describe("pre-run change 8 bundle, pinned MultiLang v2 manifest, and Neon pins",
     expect(spec.pilot.length).toBe(3);
     expect(spec.parts).toBe(3);
     expect(spec.lookTasks).toBe(60);
-    expect(spec.mddPoints).toBe(5.7);
+    expect(spec.mddPoints).toBe(5.8);
+    expect(spec.mddPoints).toBe(plannedMddPoints(120));
     expect(spec.maxDropped).toBe(12);
     expect(spec.maxUngraded).toEqual({ candidate: 36, stable: 36, none: 12 });
 
@@ -287,6 +323,20 @@ describe("pre-run change 8 bundle, pinned MultiLang v2 manifest, and Neon pins",
     }
     expect([...lookLangs.values()].every((n) => n === 7 || n === 8)).toBe(true);
     expect(Math.max(...repoCounts.values())).toBeLessThanOrEqual(3);
+    const measuredRepos = new Set(spec.run.map((id) => pool.get(id)!.repo));
+    const totalRepos = new Set(allIds.map((id) => pool.get(id)!.repo));
+    expect(measuredRepos.size).toBe(93);
+    expect(totalRepos.size).toBe(96);
+
+    const change8Readme = readFileSync(join(REPO, CHANGE8, "README.md"), "utf8");
+    const change8Plan = readFileSync(join(REPO, CHANGE8, "eval-plan.md"), "utf8");
+    for (const doc of [change8Readme, change8Plan]) {
+      expect(doc).toContain("SWE-bench-Live/MultiLang");
+      expect(doc).toContain(MULTILANG_DATASET_REVISION);
+      expect(doc).toContain("93");
+      expect(doc).toContain("96");
+      expect(doc).toContain("5.8");
+    }
   });
 
   test("resultsCheck selects CHANGE6 for Opus+Sol and CHANGE8 for Opus+Sol+Neon", () => {
@@ -409,7 +459,183 @@ describe("swerebench-multilang materializer and prepare-run wiring", () => {
     }
   });
 
-  test("quick/laneb/runner/prepare-run.ts prepares a swerebench-multilang job with repo_dir=/testbed and pinned digests", () => {
+  test("materializeMultiLang enforces report freshness, rebuild failure, split-Rust fix-tests.patch/fix-source.patch, and /testbed/repo WORKDIR rewrite", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "w50-mat-guards-"));
+    try {
+      const poolList = loadMultiLangPool(join(REPO, MULTILANG_POOL_FILE), MULTILANG_POOL_SHA256);
+      const pool = new Map(poolList.map((u) => [u.id, u]));
+      const spec = pinnedV2TaskSet();
+      const reportTask = pool.get(spec.run[0]!)!;
+      const rustTask = poolList.find((u) => u.language === "rust" && spec.run.includes(u.id))!;
+
+      const srcRoot = join(tmp, "src");
+      const opts = {
+        runtimeStages: "# runtime stage",
+        runtimeCopy: "WORKDIR /testbed\nRUN echo codex-setup\n",
+        network: "allowlist" as const,
+      };
+
+      // 1. Report freshness + /testbed/repo WORKDIR rewrite
+      makeSmUnitFixture(srcRoot, reportTask, {
+        repoDir: "/testbed/repo",
+        workDir: "/testbed/repo",
+        commands: {
+          rebuild: ["test -f build_ok"],
+          test: ["if [ -f write_fresh ]; then mkdir -p reports && printf 'PASS:test_existing\nPASS:test_bug_fixed\n' > reports/out.txt; fi"],
+          print: ["cat reports/out.txt"],
+        },
+        rebuildRule: "applies",
+        testPatch: "",
+      });
+      const destReport = join(tmp, "out-report");
+      const resReport = materializeMultiLang(srcRoot, reportTask, destReport, opts);
+      expect(resReport.repoDir).toBe("/testbed/repo");
+      const envDf = readFileSync(join(destReport, "environment/Dockerfile"), "utf8");
+      expect(envDf).toContain("WORKDIR /testbed/repo");
+      expect(envDf).not.toMatch(/^WORKDIR \/testbed\s*$/m);
+      expect(envDf).toContain("ENV LANEB_REPO_DIR=/testbed/repo");
+      expect(envDf).toContain("/etc/laneb-repo-dir");
+      const testDf = readFileSync(join(destReport, "tests/Dockerfile"), "utf8");
+      expect(testDf).toContain("WORKDIR /testbed/repo");
+      expect(testDf).toContain("COPY test.sh run_eval.sh eval_spec.json grade.py parser.py test.patch /tests/");
+
+      const repoA = join(tmp, "repo-report");
+      mkdirSync(join(repoA, "reports"), { recursive: true });
+      const gitA = (args: string[]) => {
+        const r = spawnSync("git", ["-C", repoA, ...args], {
+          encoding: "utf8",
+          env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@e", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@e" },
+        });
+        expect(r.status).toBe(0);
+      };
+      gitA(["init", "-q"]);
+      writeFileSync(join(repoA, "build_ok"), "ok\n");
+      // Plant a tracked stale passing report with an older mtime so rm_untracked leaves it and mv-aside must refuse it
+      writeFileSync(join(repoA, "reports/out.txt"), "PASS:test_existing\nPASS:test_bug_fixed\n");
+      gitA(["add", "build_ok", "reports/out.txt"]);
+      gitA(["commit", "-q", "-m", "base"]);
+      const past = new Date(Date.now() - 120_000);
+      utimesSync(join(repoA, "reports/out.txt"), past, past);
+
+      const rewardA = join(tmp, "reward-report.txt");
+      const runGradeA = () =>
+        spawnSync("python3", [join(destReport, "tests/grade.py")], {
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            LANEB_TESTS_DIR: join(destReport, "tests"),
+            LANEB_REPO_DIR: repoA,
+            LANEB_WORK_DIR: repoA,
+            LANEB_REWARD_PATH: rewardA,
+            LANEB_MODEL_PATCH: join(tmp, "no-patch.diff"),
+          },
+        });
+
+      // Stale report alone must yield reward 0 (no_fresh_report)
+      const staleRun = runGradeA();
+      expect(staleRun.status).toBe(0);
+      expect(readFileSync(rewardA, "utf8").trim()).toBe("0");
+      expect(staleRun.stderr).toContain("no_fresh_report");
+
+      // Rebuild failure must yield reward 0 even if test would write a fresh passing report
+      writeFileSync(join(repoA, "write_fresh"), "1\n");
+      rmSync(join(repoA, "build_ok"));
+      const badBuildRun = runGradeA();
+      expect(badBuildRun.status).toBe(0);
+      expect(readFileSync(rewardA, "utf8").trim()).toBe("0");
+      expect(badBuildRun.stderr).toContain("rebuild_failed");
+
+      // Clean rebuild + fresh report must yield reward 1
+      writeFileSync(join(repoA, "build_ok"), "ok\n");
+      const freshRun = runGradeA();
+      expect(freshRun.status).toBe(0);
+      expect(readFileSync(rewardA, "utf8").trim()).toBe("1");
+
+      // 2. Split Rust unit: fix-tests.patch in verifier, fix-source.patch in oracle solution/fix.patch
+      const fixSourcePatch = [
+        "diff --git a/src.txt b/src.txt",
+        "--- a/src.txt",
+        "+++ b/src.txt",
+        "@@ -1 +1 @@",
+        "-broken",
+        "+fixed",
+        "",
+      ].join("\n");
+      const fixTestsPatch = [
+        "diff --git a/in_source_test.sh b/in_source_test.sh",
+        "new file mode 100755",
+        "--- /dev/null",
+        "+++ b/in_source_test.sh",
+        "@@ -0,0 +1,3 @@",
+        "+#!/bin/sh",
+        "+echo PASS:test_existing",
+        "+grep -qx 'fixed' src.txt && echo PASS:test_bug_fixed || echo FAIL:test_bug_fixed",
+        "",
+      ].join("\n");
+      makeSmUnitFixture(srcRoot, rustTask, {
+        commands: { rebuild: [], test: ["sh in_source_test.sh"], print: [] },
+        testPatch: "",
+        fixPatch: fixSourcePatch + fixTestsPatch,
+        fixSourcePatch,
+        fixTestsPatch,
+      });
+      const destRust = join(tmp, "out-rust");
+      materializeMultiLang(srcRoot, rustTask, destRust, opts);
+      expect(readFileSync(join(destRust, "tests/fix-tests.patch"), "utf8")).toBe(fixTestsPatch);
+      expect(readFileSync(join(destRust, "solution/fix.patch"), "utf8")).toBe(fixSourcePatch);
+      expect(readFileSync(join(destRust, "tests/Dockerfile"), "utf8")).toContain("fix-tests.patch /tests/");
+
+      const repoR = join(tmp, "repo-rust");
+      mkdirSync(repoR, { recursive: true });
+      const gitR = (args: string[]) => {
+        const r = spawnSync("git", ["-C", repoR, ...args], {
+          encoding: "utf8",
+          env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@e", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@e" },
+        });
+        expect(r.status).toBe(0);
+      };
+      gitR(["init", "-q"]);
+      writeFileSync(join(repoR, "src.txt"), "broken\n");
+      gitR(["add", "src.txt"]);
+      gitR(["commit", "-q", "-m", "base"]);
+
+      const rewardR = join(tmp, "reward-rust.txt");
+      const baseRust = spawnSync("python3", [join(destRust, "tests/grade.py")], {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          LANEB_TESTS_DIR: join(destRust, "tests"),
+          LANEB_REPO_DIR: repoR,
+          LANEB_WORK_DIR: repoR,
+          LANEB_REWARD_PATH: rewardR,
+          LANEB_MODEL_PATCH: join(tmp, "no-patch.diff"),
+        },
+      });
+      expect(baseRust.status).toBe(0);
+      expect(readFileSync(rewardR, "utf8").trim()).toBe("0");
+
+      // Reset repo and apply oracle solution/fix.patch (fix-source.patch only) + verifier fix-tests.patch -> reward 1
+      gitR(["reset", "--hard", "-q"]);
+      gitR(["clean", "-fdq"]);
+      const oracleRust = spawnSync("python3", [join(destRust, "tests/grade.py")], {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          LANEB_TESTS_DIR: join(destRust, "tests"),
+          LANEB_REPO_DIR: repoR,
+          LANEB_WORK_DIR: repoR,
+          LANEB_REWARD_PATH: rewardR,
+          LANEB_MODEL_PATCH: join(destRust, "solution/fix.patch"),
+        },
+      });
+      expect(oracleRust.status).toBe(0);
+      expect(readFileSync(rewardR, "utf8").trim()).toBe("1");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("materializeMultiLang and prepare-run.ts authenticate payload digests, fail closed unpinned, and support /testbed/repo + auto repo_dir", () => {
     const tmp = mkdtempSync(join(tmpdir(), "w50-preprun-"));
     try {
       const poolList = loadMultiLangPool(join(REPO, MULTILANG_POOL_FILE), MULTILANG_POOL_SHA256);
@@ -417,15 +643,30 @@ describe("swerebench-multilang materializer and prepare-run wiring", () => {
       const spec = pinnedV2TaskSet();
       const tasks = spec.pilot.slice(0, 2);
       const srcRoot = join(tmp, "multilang-src");
-      for (const id of tasks) makeSmUnitFixture(srcRoot, pool.get(id)!);
+      makeSmUnitFixture(srcRoot, pool.get(tasks[0]!)!, { repoDir: "/testbed/repo", workDir: "/testbed/repo" });
+      makeSmUnitFixture(srcRoot, pool.get(tasks[1]!)!, { repoDir: "/testbed", workDir: "/testbed" });
+
+      // Tampered unit.json file hash is rejected
+      const tamperedRoot = join(tmp, "tampered-src");
+      makeSmUnitFixture(tamperedRoot, pool.get(tasks[0]!)!);
+      writeFileSync(join(tamperedRoot, tasks[0]!, "harbor/instruction.md"), "TAMPERED\n");
+      expect(() =>
+        materializeMultiLang(tamperedRoot, pool.get(tasks[0]!)!, join(tmp, "out-tampered"), {
+          runtimeStages: "# s",
+          runtimeCopy: "RUN echo ok\n",
+          network: "allowlist",
+        }),
+      ).toThrow(/sha256 .* differs from unit\.json/);
 
       const armDir = join(tmp, "arms");
       mkdirSync(armDir, { recursive: true });
       writeFileSync(join(armDir, "w50stub.tar"), "stub-tar-bytes");
-      const runDir = join(tmp, "run");
-      const r = spawnSync(
+
+      // 1. Fails closed without MULTILANG_PAYLOAD_PINS or ALLOW_UNPINNED_MULTILANG=1
+      expect(() => loadMultiLangPayloadPins({})).toThrow(/MULTILANG_PAYLOAD_PINS/);
+      const unpinnedFail = spawnSync(
         process.execPath,
-        [join(REPO, "quick/laneb/runner/prepare-run.ts"), runDir, "w50-test", "claude-opus-5-5", "w50stub", armDir, "1", "1"],
+        [join(REPO, "quick/laneb/runner/prepare-run.ts"), join(tmp, "run-fail"), "w50-fail", "claude-opus-5-5", "w50stub", armDir, "1", "1"],
         {
           cwd: REPO,
           encoding: "utf8",
@@ -438,15 +679,143 @@ describe("swerebench-multilang materializer and prepare-run wiring", () => {
           },
         },
       );
-      if (r.status !== 0) throw new Error("prepare-run failed: " + r.stderr + r.stdout);
-      const job = JSON.parse(readFileSync(join(runDir, "job.json"), "utf8"));
-      const manifest = JSON.parse(readFileSync(join(runDir, "manifest.json"), "utf8"));
-      expect(job.agents[0].kwargs.repo_dir).toBe("/testbed");
-      expect(manifest.task_set).toBe("swerebench-multilang");
+      expect(unpinnedFail.status).not.toBe(0);
+      expect(unpinnedFail.stderr).toContain("MULTILANG_PAYLOAD_PINS");
+
+      // 2. Explicit ALLOW_UNPINNED_MULTILANG=1 records canonical payloadDigests and sets repo_dir="auto" for mixed batch
+      const runUnpinned = join(tmp, "run-unpinned");
+      const rUnpinned = spawnSync(
+        process.execPath,
+        [join(REPO, "quick/laneb/runner/prepare-run.ts"), runUnpinned, "w50-unpinned", "claude-opus-5-5", "w50stub", armDir, "1", "1"],
+        {
+          cwd: REPO,
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            TASK_SET: "swerebench-multilang",
+            SWEREBENCH_MULTILANG: srcRoot,
+            TASKS: tasks.join(","),
+            ALLOW_UNREGISTERED_ARMS: "1",
+            ALLOW_UNPINNED_MULTILANG: "1",
+          },
+        },
+      );
+      if (rUnpinned.status !== 0) throw new Error("prepare-run unpinned failed: " + rUnpinned.stderr + rUnpinned.stdout);
+      const jobMixed = JSON.parse(readFileSync(join(runUnpinned, "job.json"), "utf8"));
+      const manifestMixed = JSON.parse(readFileSync(join(runUnpinned, "manifest.json"), "utf8"));
+      expect(jobMixed.agents[0].kwargs.repo_dir).toBe("auto");
+      expect(manifestMixed.multilang_unpinned).toBe(true);
+      const pinsObj: Record<string, string> = {};
       for (const id of tasks) {
-        const df = readFileSync(join(runDir, "tasks", id, "environment/Dockerfile"), "utf8");
-        expect(df).toContain("@" + pool.get(id)!.digest);
+        const expected = multiLangPayloadDigest(join(runUnpinned, "tasks", id));
+        expect(manifestMixed.tasks[id].payloadDigest).toBe(expected);
+        pinsObj[id] = expected;
       }
+
+      // 3. Pinned prepare-run succeeds on homogeneous /testbed/repo batch and sets repo_dir="/testbed/repo"
+      const pinsFile = join(tmp, "payload-pins.json");
+      writeFileSync(pinsFile, JSON.stringify({ payload_digests: pinsObj }, null, 2) + "\n");
+      const pinsSha = sha256File(pinsFile);
+      const runPinned = join(tmp, "run-pinned");
+      const rPinned = spawnSync(
+        process.execPath,
+        [join(REPO, "quick/laneb/runner/prepare-run.ts"), runPinned, "w50-pinned", "claude-opus-5-5", "w50stub", armDir, "1", "1"],
+        {
+          cwd: REPO,
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            TASK_SET: "swerebench-multilang",
+            SWEREBENCH_MULTILANG: srcRoot,
+            TASKS: tasks[0]!,
+            ALLOW_UNREGISTERED_ARMS: "1",
+            MULTILANG_PAYLOAD_PINS: pinsFile,
+            MULTILANG_PAYLOAD_PINS_SHA256: pinsSha,
+          },
+        },
+      );
+      if (rPinned.status !== 0) throw new Error("prepare-run pinned failed: " + rPinned.stderr + rPinned.stdout);
+      const jobSingle = JSON.parse(readFileSync(join(runPinned, "job.json"), "utf8"));
+      const manifestSingle = JSON.parse(readFileSync(join(runPinned, "manifest.json"), "utf8"));
+      expect(jobSingle.agents[0].kwargs.repo_dir).toBe("/testbed/repo");
+      expect(manifestSingle.multilang_payload_pins_sha256).toBe(pinsSha);
+
+      // 4. Re-generating unit.json with a changed instruction (same container digest!) is caught by MULTILANG_PAYLOAD_PINS
+      makeSmUnitFixture(srcRoot, pool.get(tasks[0]!)!, { repoDir: "/testbed/repo", workDir: "/testbed/repo", instruction: "Changed prompt\n" });
+      const rTamperedPin = spawnSync(
+        process.execPath,
+        [join(REPO, "quick/laneb/runner/prepare-run.ts"), join(tmp, "run-tampered"), "w50-tampered", "claude-opus-5-5", "w50stub", armDir, "1", "1"],
+        {
+          cwd: REPO,
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            TASK_SET: "swerebench-multilang",
+            SWEREBENCH_MULTILANG: srcRoot,
+            TASKS: tasks[0]!,
+            ALLOW_UNREGISTERED_ARMS: "1",
+            MULTILANG_PAYLOAD_PINS: pinsFile,
+            MULTILANG_PAYLOAD_PINS_SHA256: pinsSha,
+          },
+        },
+      );
+      expect(rTamperedPin.status).not.toBe(0);
+      expect(rTamperedPin.stderr).toContain("canonical payload digest");
+
+      // 5. laneb_weekly_immunity.py patch export script exports from /testbed/repo via marker, fails non-zero on missing git dir, and read.ts classifies failed patch export as infra
+      const pyTest = spawnSync(
+        "python3",
+        [
+          "-c",
+          [
+            "import pathlib, subprocess, sys, tempfile",
+            "sys.path.insert(0, 'quick/laneb/runner/agent')",
+            "import laneb_weekly_immunity as m",
+            "s_auto = m.weekly_export_patch_script('auto')",
+            "assert 'set -e' in s_auto and '/etc/laneb-repo-dir' in s_auto and '/testbed/repo' in s_auto",
+            "s_repo = m.weekly_export_patch_script('/testbed/repo')",
+            "assert '/testbed/repo' in s_repo and 'exit 2' in s_repo",
+            "assert m.patch_export_failure({'patch': {'event': 'patch', 'rc': 2, 'stderr': 'missing'}}) is not None",
+            "assert m.patch_export_failure({'patch': {'event': 'patch', 'error': 'boom'}}) == 'boom'",
+            "assert m.patch_export_failure({'patch': {'event': 'patch', 'rc': 0, 'bytes': '12'}}) is None",
+            "assert m.patch_export_failure({'patch': {'event': 'patch', 'skipped': 'container state'}}) is None",
+            "with tempfile.TemporaryDirectory() as td:",
+            "    base = pathlib.Path(td)",
+            "    repo = base / 'testbed' / 'repo'",
+            "    repo.mkdir(parents=True)",
+            "    env = {'PATH': '/usr/bin:/bin', 'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@e', 'GIT_COMMITTER_NAME': 't', 'GIT_COMMITTER_EMAIL': 't@e'}",
+            "    subprocess.run(['git', '-C', str(repo), 'init', '-q'], check=True, env=env)",
+            "    (repo / 'f.txt').write_text('old' + chr(10))",
+            "    subprocess.run(['git', '-C', str(repo), 'add', 'f.txt'], check=True, env=env)",
+            "    subprocess.run(['git', '-C', str(repo), 'commit', '-q', '-m', 'base'], check=True, env=env)",
+            "    (repo / 'f.txt').write_text('new' + chr(10))",
+            "    marker = base / 'laneb-repo-dir'",
+            "    marker.write_text(str(repo) + chr(10))",
+            "    art = base / 'artifacts'",
+            "    ok = subprocess.run(['sh', '-c', m.weekly_export_patch_script('auto', str(art), str(marker))], capture_output=True, text=True)",
+            "    assert ok.returncode == 0, ok.stderr",
+            "    patch_text = (art / 'model.patch').read_text()",
+            "    assert '+new' in patch_text and '-old' in patch_text",
+            "    empty = base / 'not-a-repo'",
+            "    empty.mkdir()",
+            "    bad = subprocess.run(['sh', '-c', m.weekly_export_patch_script(str(empty), str(art), str(base / 'no-marker'))], capture_output=True, text=True)",
+            "    assert bad.returncode == 2, (bad.returncode, bad.stderr)",
+          ].join("\n"),
+        ],
+        { cwd: REPO, encoding: "utf8" },
+      );
+      if (pyTest.status !== 0) throw new Error("pyTest failed: " + pyTest.stderr + pyTest.stdout);
+
+      // read.ts refuses to grade a trial whose laneb-summary.json recorded patch export failure (even if reward is 1)
+      const trialDir = join(tmp, "trial-patch-fail");
+      mkdirSync(join(trialDir, "evaluator"), { recursive: true });
+      writeFileSync(join(trialDir, "config.json"), JSON.stringify({ agent: { name: "laneb-weekly-claude", kwargs: { arm: "candidate", upstream_model: MODELS.opus.id } }, task: { path: "/t/" + tasks[0] } }));
+      writeFileSync(join(trialDir, "result.json"), JSON.stringify({ trial_name: "t-patch-fail", verifier_result: { rewards: { reward: 1 } } }));
+      writeFileSync(join(trialDir, "evaluator/laneb-summary.json"), JSON.stringify({ patch: { event: "patch", rc: 2, bytes: "", stderr: "no git repo" }, session: { ok_responses: 3 } }));
+      const row = claudeWeeklyRow(trialDir, { part: "p1", sessions: new Map([["t-patch-fail", [{ ok_responses: 3, spent_micros: 1000 }]]]), home: "/root" });
+      expect(row?.outcome).toBe("infra");
+      expect(row?.pass).toBe(false);
+      expect(row?.reason).toContain("patch export failed (rc=2)");
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

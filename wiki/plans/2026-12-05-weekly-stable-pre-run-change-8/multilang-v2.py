@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Garry Tan. MIT License.
-# Reproducible 120-task SWE-rebench MultiLang v2 manifest generator (pre-run change 8).
-# Reads the audited o-frame.json MultiLang pool, verifies all pinned input digests,
+# Reproducible 120-task SWE-bench-Live/MultiLang v2 manifest generator (pre-run change 8).
+# Reads the audited o-frame.json pool (SWE-bench-Live/MultiLang @ eb09c2e5db6e4c5a95e01c903c8fd1d5da33c4f3), verifies all pinned input digests,
 # selects 15 bug tasks per non-Python language (8 languages x 15 = 120) plus 3 disjoint
 # pilot tasks with <=3 tasks/repo and 0 overlap with v1 (s390-tasks.txt, tasks.txt) or
 # excluded.txt, and orders the 120 tasks into 3 balanced 40-task parts (5 per language
@@ -128,7 +128,7 @@ def main() -> None:
         "strata": strata,
         "look_tasks": 60,
         "parts": 3,
-        "mdd_points": 5.7,
+        "mdd_points": 5.8,
         "max_dropped": 12,
         "max_ungraded": {
             "candidate": 36,

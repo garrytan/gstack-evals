@@ -90,3 +90,50 @@ def weekly_codex_plain_env(codex_env: dict[str, str], token_placeholder: str, co
     plain["HOME"] = home
     plain["CODEX_HOME"] = codex_home
     return enforce_eval_subject_env(plain)
+
+
+def weekly_export_patch_script(repo_dir: str, artifacts_dir: str = "/logs/artifacts", marker_file: str = "/etc/laneb-repo-dir") -> str:
+    """Builds the container patch-export script: resolves per-task marker_file (including /testbed/repo) and
+    fails non-zero when no git repository is found or git diff fails instead of silently writing an empty patch."""
+    q_art = shlex.quote(artifacts_dir)
+    q_mark = shlex.quote(marker_file)
+    if repo_dir == "auto":
+        resolve = (
+            'REPO_DIR=""; '
+            f'if [ -f {q_mark} ]; then cand="$(cat {q_mark})"; '
+            'if [ -n "$cand" ] && [ -d "$cand/.git" ]; then REPO_DIR="$cand"; fi; fi; '
+            'if [ -z "$REPO_DIR" ]; then '
+            'for d in "$(pwd)" /testbed /testbed/repo; do '
+            'if [ -d "$d/.git" ]; then REPO_DIR="$d"; break; fi; done; fi; '
+            'if [ -z "$REPO_DIR" ]; then echo "laneb: no git repo found for patch export" >&2; exit 2; fi'
+        )
+    else:
+        q = shlex.quote(repo_dir)
+        resolve = (
+            f"REPO_DIR={q}; "
+            f'if [ ! -d "$REPO_DIR/.git" ] && [ -f {q_mark} ]; then cand="$(cat {q_mark})"; '
+            'if [ -n "$cand" ] && [ -d "$cand/.git" ]; then REPO_DIR="$cand"; fi; fi; '
+            'if [ ! -d "$REPO_DIR/.git" ]; then echo "laneb: repo_dir $REPO_DIR has no .git directory" >&2; exit 2; fi'
+        )
+    return (
+        f"set -e; mkdir -p {q_art}; "
+        + resolve
+        + '; cd "$REPO_DIR"; '
+        "git add -A >/dev/null; "
+        f"git -c core.fileMode=false diff --cached --binary HEAD > {q_art}/model.patch; "
+        f"wc -c < {q_art}/model.patch"
+    )
+
+
+def patch_export_failure(summary: dict | None) -> str | None:
+    """Returns a non-empty failure reason when teardown's patch export failed, or None when clean or skipped."""
+    patch = summary.get("patch") if isinstance(summary, dict) else None
+    if not isinstance(patch, dict) or patch.get("skipped"):
+        return None
+    if patch.get("error"):
+        return str(patch["error"])
+    rc = patch.get("rc")
+    if isinstance(rc, int) and rc != 0:
+        stderr = str(patch.get("stderr") or "").strip()
+        return f"rc={rc}" + (f": {stderr}" if stderr else "")
+    return None

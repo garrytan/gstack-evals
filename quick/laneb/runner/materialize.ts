@@ -7,6 +7,8 @@
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join, relative } from "node:path";
+import { printReading } from "../../../lanes/outcome-skills/statemachines/reports.ts";
+import { PRINT_MARK, runScript } from "../../../lanes/outcome-skills/statemachines/testrun.ts";
 
 export const APPLY_BLOCK = `# laneb: separate verifier. Apply the agent's patch from the artifact, staging new files
 # so the task's own \`git clean -fd\` keeps them, then run the task's grader unchanged.
@@ -318,11 +320,13 @@ export function loadR3a4Drops(path: string, wantSha256: string, pool: string[]):
   return doc.dropped.map((d) => ({ task_id: d.task, reason: d.reason }));
 }
 
-// Audited SWE-rebench MultiLang pool (wiki/plans/2026-11-15-geva-538-skill-pack-h2h-prereg/o-frame.json): 642
+// Audited SWE-bench-Live/MultiLang pool (wiki/plans/2026-11-15-geva-538-skill-pack-h2h-prereg/o-frame.json): 642
 // non-Python units across 8 languages, each pinned to its linux/amd64 container manifest digest.
 export const MULTILANG_POOL_FILE = "wiki/plans/2026-11-15-geva-538-skill-pack-h2h-prereg/o-frame.json";
 export const MULTILANG_POOL_SHA256 = "0ff9242877d6f721936a2c56ea1ce2c9f7f89eb03ca53060a8885bca25fb8dca";
-const MULTILANG_SOURCE_LABEL = "swe-rebench multilang (o-frame.json), converted to a separate verifier";
+export const MULTILANG_DATASET = "SWE-bench-Live/MultiLang";
+export const MULTILANG_DATASET_REVISION = "eb09c2e5db6e4c5a95e01c903c8fd1d5da33c4f3";
+const MULTILANG_SOURCE_LABEL = "SWE-bench-Live/MultiLang @ eb09c2e5 (o-frame.json), converted to a separate verifier";
 const MULTILANG_RESOURCES: Resources = { cpus: 2, memory: "8G", storage: "16G" };
 const SM_REQUIRED_FILES = ["fix.patch", "test.patch", "issue.md", "parser.py", "harbor/task.toml", "harbor/environment/Dockerfile", "harbor/instruction.md"] as const;
 
@@ -340,8 +344,15 @@ export function loadMultiLangPool(path: string, wantSha256: string = MULTILANG_P
   const raw = readFileSync(path);
   const got = createHash("sha256").update(raw).digest("hex");
   if (got !== wantSha256) throw new Error(`${path}: sha256 ${got} is not the pinned ${wantSha256}`);
-  const doc = JSON.parse(raw.toString("utf8")) as { schema?: string; units?: MultiLangPoolTask[] };
+  const doc = JSON.parse(raw.toString("utf8")) as {
+    schema?: string;
+    source?: { dataset?: string; revision?: string };
+    units?: MultiLangPoolTask[];
+  };
   if (doc.schema !== "h2h-o-frame.v1" || !Array.isArray(doc.units)) throw new Error(`${path}: not an h2h-o-frame.v1 pool`);
+  if (doc.source?.dataset !== MULTILANG_DATASET || doc.source?.revision !== MULTILANG_DATASET_REVISION) {
+    throw new Error(`${path}: source is ${JSON.stringify(doc.source?.dataset)}@${JSON.stringify(doc.source?.revision)}, not ${MULTILANG_DATASET}@${MULTILANG_DATASET_REVISION}`);
+  }
   for (const u of doc.units) {
     if (!u || typeof u.id !== "string" || !u.id || typeof u.language !== "string" || !u.language || !/^sha256:[0-9a-f]{64}$/.test(u.digest)) {
       throw new Error(`${path}: invalid MultiLang pool entry ${JSON.stringify(u?.id ?? u)}`);
@@ -350,148 +361,189 @@ export function loadMultiLangPool(path: string, wantSha256: string = MULTILANG_P
   return doc.units;
 }
 
-const MULTILANG_GRADE_PY = `#!/usr/bin/env python3
-import json
-import os
-import subprocess
-import sys
-from pathlib import Path
+const MULTILANG_GRADE_PY = [
+  "#!/usr/bin/env python3",
+  "import json",
+  "import os",
+  "import re",
+  "import subprocess",
+  "import sys",
+  "from pathlib import Path",
+  "",
+  "TESTS_DIR = Path(os.environ.get(\"LANEB_TESTS_DIR\", \"/tests\"))",
+  "REWARD_PATH = Path(os.environ.get(\"LANEB_REWARD_PATH\", \"/logs/verifier/reward.txt\"))",
+  "MODEL_PATCH = Path(os.environ.get(\"LANEB_MODEL_PATCH\", \"/logs/artifacts/model.patch\"))",
+  "",
+  "",
+  "def write_reward(v: int) -> None:",
+  "    REWARD_PATH.parent.mkdir(parents=True, exist_ok=True)",
+  "    REWARD_PATH.write_text(f\"{v}\\n\", encoding=\"utf-8\")",
+  "",
+  "",
+  "def resolve_repo_dir(spec: dict) -> Path:",
+  "    override = os.environ.get(\"LANEB_REPO_DIR\", \"\").strip()",
+  "    marker = Path(\"/etc/laneb-repo-dir\")",
+  "    marked = marker.read_text(encoding=\"utf-8\").strip() if marker.is_file() else \"\"",
+  "    candidates = [override, spec.get(\"repo_dir\", \"\"), marked, os.getcwd(), \"/testbed\", \"/testbed/repo\"]",
+  "    for c in candidates:",
+  "        if c and (Path(c) / \".git\").exists():",
+  "            return Path(c)",
+  "    for c in candidates:",
+  "        if c and Path(c).is_dir():",
+  "            return Path(c)",
+  "    raise RuntimeError(\"no repository directory found\")",
+  "",
+  "",
+  "def apply_patch(repo_dir: Path, patch_path: Path, label: str, stage: bool = False) -> bool:",
+  "    if not patch_path.exists() or patch_path.stat().st_size == 0:",
+  "        return True",
+  "    if stage:",
+  "        subprocess.run([\"git\", \"update-index\", \"-q\", \"--refresh\"], cwd=str(repo_dir), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)",
+  "        ap = subprocess.run([\"git\", \"apply\", \"--index\", \"--binary\", \"--whitespace=nowarn\", str(patch_path)], cwd=str(repo_dir))",
+  "        if ap.returncode != 0:",
+  "            ap = subprocess.run([\"git\", \"apply\", \"--binary\", \"--whitespace=nowarn\", str(patch_path)], cwd=str(repo_dir))",
+  "        if ap.returncode != 0:",
+  "            sys.stderr.write(f\"laneb: {label} did not apply\\n\")",
+  "            return False",
+  "        return True",
+  "    ap = subprocess.run([\"git\", \"apply\", \"--binary\", \"--whitespace=nowarn\", str(patch_path)], cwd=str(repo_dir))",
+  "    if ap.returncode != 0:",
+  "        ap = subprocess.run([\"git\", \"apply\", \"--3way\", \"--binary\", \"--whitespace=nowarn\", str(patch_path)], cwd=str(repo_dir))",
+  "    if ap.returncode != 0:",
+  "        sys.stderr.write(f\"laneb: {label} did not apply\\n\")",
+  "        return False",
+  "    return True",
+  "",
+  "",
+  "def grade_log(spec: dict, parser_src: str, log_text: str) -> int:",
+  "    ns = {\"__name__\": \"dataset_parser\"}",
+  "    exec(compile(parser_src, \"parser.py\", \"exec\"), ns)",
+  "    parsed = ns[\"parser\"](log_text)",
+  "    if not isinstance(parsed, dict):",
+  "        raise RuntimeError(f\"parser returned {type(parsed).__name__}, expected dict\")",
+  "    f2p = list(spec.get(\"f2p\") or [])",
+  "    p2p = list(spec.get(\"p2p\") or [])",
+  "    if not f2p:",
+  "        return 0",
+  "    for tid in f2p + p2p:",
+  "        if str(parsed.get(tid)) != \"pass\":",
+  "            return 0",
+  "    return 1",
+  "",
+  "",
+  "def main() -> int:",
+  "    spec = json.loads((TESTS_DIR / \"eval_spec.json\").read_text(encoding=\"utf-8\"))",
+  "    parser_src = (TESTS_DIR / \"parser.py\").read_text(encoding=\"utf-8\")",
+  "    if len(sys.argv) == 3 and sys.argv[1] == \"--grade-log\":",
+  "        log_text = Path(sys.argv[2]).read_text(encoding=\"utf-8\", errors=\"replace\")",
+  "        write_reward(grade_log(spec, parser_src, log_text))",
+  "        return 0",
+  "",
+  "    repo_dir = resolve_repo_dir(spec)",
+  "    work_dir_raw = os.environ.get(\"LANEB_WORK_DIR\", \"\").strip() or spec.get(\"work_dir\", \"\")",
+  "    work_dir = Path(work_dir_raw) if work_dir_raw and Path(work_dir_raw).is_dir() else repo_dir",
+  "",
+  "    if not apply_patch(repo_dir, MODEL_PATCH, \"model.patch\", stage=True):",
+  "        write_reward(0)",
+  "        return 0",
+  "    if not apply_patch(repo_dir, TESTS_DIR / \"test.patch\", \"test.patch\"):",
+  "        write_reward(0)",
+  "        return 0",
+  "    if not apply_patch(repo_dir, TESTS_DIR / \"fix-tests.patch\", \"fix-tests.patch\"):",
+  "        write_reward(0)",
+  "        return 0",
+  "",
+  "    run_eval = TESTS_DIR / \"run_eval.sh\"",
+  "    env = {**os.environ, \"LANEB_REPO_DIR\": str(repo_dir)}",
+  "    res = subprocess.run(",
+  "        [\"bash\", str(run_eval)],",
+  "        cwd=str(work_dir),",
+  "        stdin=subprocess.DEVNULL,",
+  "        stdout=subprocess.PIPE,",
+  "        stderr=subprocess.PIPE,",
+  "        text=True,",
+  "        errors=\"replace\",",
+  "        env=env,",
+  "    )",
+  "    if re.search(r\"^SM_INFRA no_mark_dir$\", res.stderr, re.M):",
+  "        sys.stderr.write(\"laneb: verifier report-freshness mark dir failed (SM_INFRA no_mark_dir)\\n\")",
+  "        return 1",
+  "",
+  "    exits = [int(m.group(1)) for m in re.finditer(r\"^SM_EXIT (\\d+)$\", res.stderr, re.M)]",
+  "    rebuild_count = int(spec.get(\"rebuild_count\") or 0)",
+  "    rebuild_rule = spec.get(\"rebuild_rule\") or \"applies\"",
+  "    if rebuild_rule == \"applies\" and rebuild_count > 0 and (len(exits) < rebuild_count or any(x != 0 for x in exits[:rebuild_count])):",
+  "        sys.stderr.write(\"laneb: rebuild command failed (built_nothing=rebuild_failed)\\n\")",
+  "        write_reward(0)",
+  "        return 0",
+  "",
+  "    has_report_paths = bool(spec.get(\"has_report_paths\"))",
+  "    rep_m = re.search(r\"^SM_REPORTS deleted=(\\d+) kept=(\\d+) refused=(\\d+) unhidden=(\\d+) fresh=(\\d+)$\", res.stderr, re.M)",
+  "    if has_report_paths:",
+  "        if not rep_m:",
+  "            sys.stderr.write(\"laneb: missing SM_REPORTS freshness summary\\n\")",
+  "            write_reward(0)",
+  "            return 0",
+  "        unhidden = int(rep_m.group(4))",
+  "        fresh = int(rep_m.group(5))",
+  "        if unhidden > 0:",
+  "            sys.stderr.write(f\"laneb: {unhidden} stale report(s) could not be hidden (stale_unhidden)\\n\")",
+  "            write_reward(0)",
+  "            return 0",
+  "        if fresh == 0:",
+  "            sys.stderr.write(\"laneb: test run wrote no fresh report (no_fresh_report)\\n\")",
+  "            write_reward(0)",
+  "            return 0",
+  "",
+  "    mark = spec.get(\"print_mark\") or \"===SM_PRINT_7f3a===\"",
+  "    idx = res.stdout.find(mark)",
+  "    print_out = \"\" if idx < 0 else res.stdout[idx + len(mark) + 1:]",
+  "    log_text = print_out if print_out.strip() else (\"\" if has_report_paths else res.stderr)",
+  "    write_reward(grade_log(spec, parser_src, log_text))",
+  "    return 0",
+  "",
+  "",
+  "if __name__ == \"__main__\":",
+  "    sys.exit(main())",
+  "",
+].join("\n");
 
-TESTS_DIR = Path(os.environ.get("LANEB_TESTS_DIR", "/tests"))
-REWARD_PATH = Path(os.environ.get("LANEB_REWARD_PATH", "/logs/verifier/reward.txt"))
-MODEL_PATCH = Path(os.environ.get("LANEB_MODEL_PATCH", "/logs/artifacts/model.patch"))
+const MULTILANG_TEST_SH = [
+  "#!/bin/bash",
+  "set -u",
+  "mkdir -p /logs/verifier",
+  "if command -v python3 >/dev/null 2>&1; then",
+  "  exec python3 /tests/grade.py",
+  "elif [ -x /root/.local/bin/uv ]; then",
+  "  exec /root/.local/bin/uv run --no-project python3 /tests/grade.py",
+  "else",
+  "  echo \"laneb: no python3 or uv found in verifier image\" >&2",
+  "  exit 1",
+  "fi",
+  "",
+].join("\n");
 
-
-def write_reward(v: int) -> None:
-    REWARD_PATH.parent.mkdir(parents=True, exist_ok=True)
-    REWARD_PATH.write_text(f"{v}\\n", encoding="utf-8")
-
-
-def resolve_repo_dir(spec: dict) -> Path:
-    override = os.environ.get("LANEB_REPO_DIR", "").strip()
-    candidates = [override, spec.get("repo_dir", ""), os.getcwd(), "/testbed", "/testbed/repo"]
-    for c in candidates:
-        if c and (Path(c) / ".git").exists():
-            return Path(c)
-    for c in candidates:
-        if c and Path(c).is_dir():
-            return Path(c)
-    raise RuntimeError("no repository directory found")
-
-
-def run_cmd(cmd: str, cwd: Path) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        ["bash", "-c", cmd],
-        cwd=str(cwd),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        errors="replace",
-    )
-
-
-def grade_log(spec: dict, parser_src: str, log_text: str) -> int:
-    ns = {"__name__": "dataset_parser"}
-    exec(compile(parser_src, "parser.py", "exec"), ns)
-    parsed = ns["parser"](log_text)
-    if not isinstance(parsed, dict):
-        raise RuntimeError(f"parser returned {type(parsed).__name__}, expected dict")
-    f2p = list(spec.get("f2p") or [])
-    p2p = list(spec.get("p2p") or [])
-    if not f2p:
-        return 0
-    for tid in f2p + p2p:
-        if str(parsed.get(tid)) != "pass":
-            return 0
-    return 1
-
-
-def main() -> int:
-    spec = json.loads((TESTS_DIR / "eval_spec.json").read_text(encoding="utf-8"))
-    parser_src = (TESTS_DIR / "parser.py").read_text(encoding="utf-8")
-    if len(sys.argv) == 3 and sys.argv[1] == "--grade-log":
-        log_text = Path(sys.argv[2]).read_text(encoding="utf-8", errors="replace")
-        write_reward(grade_log(spec, parser_src, log_text))
-        return 0
-
-    repo_dir = resolve_repo_dir(spec)
-    work_dir_raw = os.environ.get("LANEB_WORK_DIR", "").strip() or spec.get("work_dir", "")
-    work_dir = Path(work_dir_raw) if work_dir_raw and Path(work_dir_raw).is_dir() else repo_dir
-
-    if MODEL_PATCH.exists() and MODEL_PATCH.stat().st_size > 0:
-        subprocess.run(["git", "update-index", "-q", "--refresh"], cwd=str(repo_dir), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        ap = subprocess.run(["git", "apply", "--index", "--binary", "--whitespace=nowarn", str(MODEL_PATCH)], cwd=str(repo_dir))
-        if ap.returncode != 0:
-            sys.stderr.write("laneb: model.patch did not apply\\n")
-            write_reward(0)
-            return 0
-
-    test_patch = TESTS_DIR / "test.patch"
-    if test_patch.exists() and test_patch.stat().st_size > 0:
-        tp = subprocess.run(["git", "apply", "--binary", "--whitespace=nowarn", str(test_patch)], cwd=str(repo_dir))
-        if tp.returncode != 0:
-            tp = subprocess.run(["git", "apply", "--3way", "--binary", "--whitespace=nowarn", str(test_patch)], cwd=str(repo_dir))
-        if tp.returncode != 0:
-            sys.stderr.write("laneb: test.patch did not apply\\n")
-            write_reward(0)
-            return 0
-
-    run_chunks = []
-    for cmd in spec.get("rebuild") or []:
-        r = run_cmd(cmd, work_dir)
-        run_chunks.append(r.stdout)
-        if r.returncode != 0:
-            sys.stderr.write(f"laneb: rebuild command exited {r.returncode}\\n")
-            write_reward(0)
-            return 0
-
-    for cmd in spec.get("test") or []:
-        r = run_cmd(cmd, work_dir)
-        run_chunks.append(r.stdout)
-
-    print_chunks = []
-    for cmd in spec.get("print") or []:
-        r = run_cmd(cmd, work_dir)
-        print_chunks.append(r.stdout)
-
-    print_out = "".join(print_chunks)
-    log_text = print_out if print_out.strip() else "".join(run_chunks)
-    write_reward(grade_log(spec, parser_src, log_text))
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())
-`;
-
-const MULTILANG_TEST_SH = `#!/bin/bash
-set -u
-mkdir -p /logs/verifier
-if command -v python3 >/dev/null 2>&1; then
-  exec python3 /tests/grade.py
-elif [ -x /root/.local/bin/uv ]; then
-  exec /root/.local/bin/uv run --no-project python3 /tests/grade.py
-else
-  echo "laneb: no python3 or uv found in verifier image" >&2
-  echo 0 > /logs/verifier/reward.txt
-  exit 1
-fi
-`;
-
-const MULTILANG_SOLVE_SH = `#!/bin/bash
-set -euo pipefail
-REPO_DIR=""
-for d in "$(pwd)" /testbed /testbed/repo; do
-  if [ -d "$d/.git" ]; then REPO_DIR="$d"; break; fi
-done
-if [ -z "$REPO_DIR" ]; then echo "laneb: no git repo found for oracle" >&2; exit 1; fi
-cd "$REPO_DIR"
-git apply --binary --whitespace=nowarn "$(dirname "$0")/fix.patch"
-mkdir -p /logs/artifacts
-git add -A
-git diff --cached --binary HEAD > /logs/artifacts/model.patch
-`;
+const MULTILANG_SOLVE_SH = [
+  "#!/bin/bash",
+  "set -euo pipefail",
+  "REPO_DIR=\"\"",
+  "if [ -f /etc/laneb-repo-dir ]; then",
+  "  cand=\"$(cat /etc/laneb-repo-dir)\"",
+  "  if [ -n \"$cand\" ] && [ -d \"$cand/.git\" ]; then REPO_DIR=\"$cand\"; fi",
+  "fi",
+  "if [ -z \"$REPO_DIR\" ]; then",
+  "  for d in \"$(pwd)\" /testbed /testbed/repo; do",
+  "    if [ -d \"$d/.git\" ]; then REPO_DIR=\"$d\"; break; fi",
+  "  done",
+  "fi",
+  "if [ -z \"$REPO_DIR\" ]; then echo \"laneb: no git repo found for oracle\" >&2; exit 1; fi",
+  "cd \"$REPO_DIR\"",
+  "git apply --binary --whitespace=nowarn \"$(dirname \"$0\")/fix.patch\"",
+  "mkdir -p /logs/artifacts",
+  "git add -A",
+  "git diff --cached --binary HEAD > /logs/artifacts/model.patch",
+  "",
+].join("\n");
 
 function safeUnitRelPath(p: string): boolean {
   return Boolean(p) && !p.startsWith("/") && !p.split("/").some((seg) => seg === "" || seg === "." || seg === "..");
@@ -499,29 +551,102 @@ function safeUnitRelPath(p: string): boolean {
 
 function safeContainerPath(p: unknown): string {
   if (p === undefined || p === null || p === "") return "";
-  if (typeof p !== "string" || !p.startsWith("/") || /[\r\n\0]/.test(p)) throw new Error(`invalid container path ${JSON.stringify(p)}`);
+  if (typeof p !== "string" || !p.startsWith("/") || /[\r\n\0'"]/.test(p)) throw new Error(`invalid container path ${JSON.stringify(p)}`);
   return p;
 }
 
-/** Materializes one audited MultiLang task (from either an sm-unit.v1 directory or a Harbor task directory) into a Lane B
- *  separate-verifier task directory, pinning both agent and verifier images to o-frame.json's linux/amd64 manifest digest. */
-export function materializeMultiLang(root: string, task: MultiLangPoolTask, dest: string, opts: { runtimeStages: string; runtimeCopy: string; network: "allowlist" | "public" }) {
+function dockerWorkdir(dockerfile: string): string {
+  let wd = "";
+  for (const raw of dockerfile.split("\n")) {
+    const m = /^\s*WORKDIR\s+(\S+)/i.exec(raw);
+    if (m?.[1]?.startsWith("/")) wd = safeContainerPath(m[1]);
+  }
+  return wd || "/testbed";
+}
+
+function rewriteTaskSetupWorkdir(runtimeCopy: string, repoDir: string): string {
+  if (!repoDir || repoDir === "/testbed") return runtimeCopy;
+  return runtimeCopy.replace(/^WORKDIR \/testbed\s*$/gm, `WORKDIR ${repoDir}`);
+}
+
+function rewriteRunScriptRepoVar(script: string, repoDir: string): string {
+  const sq = "'" + repoDir.replace(/'/g, "'\\''") + "'";
+  const target = "SM_REPO=" + sq;
+  const idx = script.indexOf(target);
+  if (idx < 0) return script;
+  return script.slice(0, idx) + `SM_REPO="\${LANEB_REPO_DIR:-${repoDir}}"` + script.slice(idx + target.length);
+}
+
+/** Canonical sha256 digest of a materialized MultiLang task instruction and grading specification (instruction.md,
+ *  task.toml, environment/Dockerfile, and every file under tests/). Used to freeze and verify MultiLang exports
+ *  across both sm-unit.v1 and Harbor layouts. */
+export function multiLangPayloadDigest(dest: string): string {
+  const files: string[] = [];
+  for (const top of ["instruction.md", "task.toml", "environment/Dockerfile"]) {
+    const p = join(dest, top);
+    if (existsSync(p)) files.push(top);
+  }
+  const testsRoot = join(dest, "tests");
+  if (existsSync(testsRoot)) {
+    const walk = (d: string) => {
+      for (const name of readdirSync(d).sort()) {
+        const p = join(d, name);
+        if (statSync(p).isDirectory()) walk(p);
+        else files.push(relative(dest, p));
+      }
+    };
+    walk(testsRoot);
+  }
+  const h = createHash("sha256");
+  for (const rel of files.sort()) {
+    const fh = createHash("sha256").update(readFileSync(join(dest, rel))).digest("hex");
+    h.update(`${rel}\0${fh}\n`);
+  }
+  return "sha256:" + h.digest("hex");
+}
+
+/** Materializes one audited SWE-bench-Live/MultiLang task (from either an sm-unit.v1 directory or a Harbor task
+ *  directory) into a Lane B separate-verifier task directory, pinning both agent and verifier images to o-frame.json
+ *  linux/amd64 manifest digests, reusing statemachines report-freshness grading and split-Rust test patches, and
+ *  verifying expectedPayloadDigest when provided. */
+export function materializeMultiLang(
+  root: string,
+  task: MultiLangPoolTask,
+  dest: string,
+  opts: { runtimeStages: string; runtimeCopy: string; network: "allowlist" | "public"; expectedPayloadDigest?: string },
+) {
   if (!/^sha256:[0-9a-f]{64}$/.test(task.digest)) throw new Error(`${task.id}: digest ${task.digest} is not a sha256 digest`);
+  if (opts.expectedPayloadDigest !== undefined && !/^sha256:[0-9a-f]{64}$/.test(opts.expectedPayloadDigest)) {
+    throw new Error(`${task.id}: expectedPayloadDigest ${JSON.stringify(opts.expectedPayloadDigest)} is not a sha256 digest`);
+  }
   const src = join(root, task.id);
   if (!existsSync(src)) throw new Error(`${task.id}: MultiLang task source directory does not exist at ${src}`);
 
   if (existsSync(join(src, "unit.json"))) {
     const unit = JSON.parse(readFileSync(join(src, "unit.json"), "utf8")) as {
-      schema?: string; id?: string; repo_dir?: string; work_dir?: string;
+      schema?: string; id?: string; source?: string; revision?: string; repo?: string; lang?: string; base_commit?: string;
+      repo_dir?: string; work_dir?: string;
       image?: { ref?: string };
       commands?: { rebuild?: string[]; test?: string[]; print?: string[] };
+      parser_sha256?: string;
+      fix?: { sha256?: string };
+      test_patch?: { sha256?: string };
       tests?: { f2p?: string[]; p2p?: string[] };
+      split?: { in_source_tests?: boolean };
+      oracle?: { f2p?: string[]; rebuild_rule?: "applies" | "exempt" } | null;
       files?: Record<string, string>;
     };
     if (unit.schema !== "sm-unit.v1") throw new Error(`${task.id}: unit.json schema is ${JSON.stringify(unit.schema)}, not sm-unit.v1`);
     if (unit.id !== task.id) throw new Error(`${task.id}: unit.json id is ${JSON.stringify(unit.id)}, not ${task.id}`);
+    if (unit.source !== "live-multilang") throw new Error(`${task.id}: unit.json source is ${JSON.stringify(unit.source)}, not live-multilang`);
+    if (unit.revision !== MULTILANG_DATASET_REVISION) throw new Error(`${task.id}: unit.json revision ${JSON.stringify(unit.revision)} differs from o-frame.json ${MULTILANG_DATASET_REVISION}`);
+    if (unit.repo !== task.repo) throw new Error(`${task.id}: unit.json repo ${JSON.stringify(unit.repo)} differs from o-frame.json ${task.repo}`);
+    if (unit.lang !== task.language) throw new Error(`${task.id}: unit.json lang ${JSON.stringify(unit.lang)} differs from o-frame.json ${task.language}`);
+    if (!unit.base_commit || !/^[0-9a-f]{40}$/.test(unit.base_commit)) throw new Error(`${task.id}: unit.json base_commit ${JSON.stringify(unit.base_commit)} is not a 40-hex commit sha`);
+
     const fileDigests = unit.files ?? {};
-    const keys = [...new Set([...SM_REQUIRED_FILES, ...Object.keys(fileDigests)])];
+    const required = [...SM_REQUIRED_FILES, ...(unit.split?.in_source_tests ? ["fix-source.patch", "fix-tests.patch"] : [])];
+    const keys = [...new Set([...required, ...Object.keys(fileDigests)])];
     for (const rel of keys) {
       if (!safeUnitRelPath(rel)) throw new Error(`${task.id}: unit.json names unsafe relative path ${JSON.stringify(rel)}`);
       const want = fileDigests[rel];
@@ -531,6 +656,10 @@ export function materializeMultiLang(root: string, task: MultiLangPoolTask, dest
       const got = createHash("sha256").update(readFileSync(p)).digest("hex");
       if (got !== want) throw new Error(`${task.id}: ${rel} sha256 ${got} differs from unit.json ${want}`);
     }
+    if (unit.parser_sha256 && unit.parser_sha256 !== fileDigests["parser.py"]) throw new Error(`${task.id}: unit.json parser_sha256 differs from files['parser.py']`);
+    if (unit.fix?.sha256 && unit.fix.sha256 !== fileDigests["fix.patch"]) throw new Error(`${task.id}: unit.json fix.sha256 differs from files['fix.patch']`);
+    if (unit.test_patch?.sha256 && unit.test_patch.sha256 !== fileDigests["test.patch"]) throw new Error(`${task.id}: unit.json test_patch.sha256 differs from files['test.patch']`);
+
     const imageRef = unit.image?.ref ?? "";
     if (!imageRef.endsWith("@" + task.digest)) {
       throw new Error(`${task.id}: unit.json image.ref ${JSON.stringify(imageRef)} does not match o-frame.json digest ${task.digest}`);
@@ -538,12 +667,16 @@ export function materializeMultiLang(root: string, task: MultiLangPoolTask, dest
     const sourceDocker = readFileSync(join(src, "harbor", "environment", "Dockerfile"), "utf8");
     const fromImg = baseImage(sourceDocker);
     if (fromImg !== imageRef) throw new Error(`${task.id}: harbor/environment/Dockerfile FROM ${fromImg} differs from unit.json ${imageRef}`);
+    const rebuildCmds = unit.commands?.rebuild ?? [];
     const testCmds = unit.commands?.test ?? [];
-    const f2p = unit.tests?.f2p ?? [];
+    const printCmds = unit.commands?.print ?? [];
+    const f2p = unit.oracle?.f2p?.length ? unit.oracle.f2p : (unit.tests?.f2p ?? []);
     if (!Array.isArray(testCmds) || !testCmds.length) throw new Error(`${task.id}: unit.json commands.test is empty`);
     if (!Array.isArray(f2p) || !f2p.length) throw new Error(`${task.id}: unit.json tests.f2p is empty`);
-    const repoDir = safeContainerPath(unit.repo_dir);
-    const workDir = safeContainerPath(unit.work_dir);
+    const repoDir = safeContainerPath(unit.repo_dir) || dockerWorkdir(sourceDocker);
+    const workDir = safeContainerPath(unit.work_dir) || repoDir;
+    const hasSplitTests = Boolean(fileDigests["fix-tests.patch"]);
+    const oracleFixSrc = fileDigests["fix-source.patch"] ? "fix-source.patch" : "fix.patch";
 
     const originalToml = readFileSync(join(src, "harbor", "task.toml"), "utf8");
     const agentTimeoutSec = tomlNumber(originalToml, "agent", "timeout_sec") ?? 5400;
@@ -554,49 +687,74 @@ export function materializeMultiLang(root: string, task: MultiLangPoolTask, dest
       storage: tomlString(originalToml, "environment", "storage") ?? MULTILANG_RESOURCES.storage,
     };
     const extraDockerLines = sourceDocker.split("\n").filter((l) => l.trim() && !/^FROM\s/i.test(l.trim()));
+    const agentRuntimeCopy = rewriteTaskSetupWorkdir(opts.runtimeCopy, repoDir);
+    const repoMarkerLines = `ENV LANEB_REPO_DIR=${repoDir}\nRUN printf '%s\\n' '${repoDir}' > /etc/laneb-repo-dir\n`;
+
+    const cmds = { rebuild: rebuildCmds, test: testCmds, print: printCmds };
+    const reportReading = printReading(cmds);
+    const evalScript = rewriteRunScriptRepoVar(runScript(cmds, repoDir, workDir), repoDir);
 
     if (existsSync(dest)) rmSync(dest, { recursive: true });
     mkdirSync(join(dest, "environment"), { recursive: true });
     mkdirSync(join(dest, "tests"), { recursive: true });
     mkdirSync(join(dest, "solution"), { recursive: true });
     cpSync(join(src, "harbor", "instruction.md"), join(dest, "instruction.md"));
-    cpSync(join(src, "fix.patch"), join(dest, "solution", "fix.patch"));
+    cpSync(join(src, oracleFixSrc), join(dest, "solution", "fix.patch"));
     writeFileSync(join(dest, "solution", "solve.sh"), MULTILANG_SOLVE_SH, { mode: 0o755 });
-    writeFileSync(join(dest, "environment", "Dockerfile"), opts.runtimeStages + "\n" + sourceDocker.trimEnd() + "\n\n" + opts.runtimeCopy);
+    writeFileSync(
+      join(dest, "environment", "Dockerfile"),
+      opts.runtimeStages + "\n" + sourceDocker.trimEnd() + "\n\n" + agentRuntimeCopy.trimEnd() + "\n" + repoMarkerLines,
+    );
     cpSync(join(src, "test.patch"), join(dest, "tests", "test.patch"));
+    if (hasSplitTests) cpSync(join(src, "fix-tests.patch"), join(dest, "tests", "fix-tests.patch"));
     cpSync(join(src, "parser.py"), join(dest, "tests", "parser.py"));
+    writeFileSync(join(dest, "tests", "run_eval.sh"), evalScript, { mode: 0o755 });
     writeFileSync(
       join(dest, "tests", "eval_spec.json"),
       JSON.stringify({
         id: task.id,
+        dataset: MULTILANG_DATASET,
+        revision: MULTILANG_DATASET_REVISION,
         language: task.language,
         repo: task.repo,
         repo_dir: repoDir,
         work_dir: workDir,
-        rebuild: unit.commands?.rebuild ?? [],
+        rebuild_count: rebuildCmds.length,
+        rebuild_rule: unit.oracle?.rebuild_rule ?? "applies",
+        has_report_paths: reportReading.paths.length > 0,
+        print_mark: PRINT_MARK,
+        split_in_source_tests: hasSplitTests,
+        rebuild: rebuildCmds,
         test: testCmds,
-        print: unit.commands?.print ?? [],
+        print: printCmds,
         f2p,
         p2p: unit.tests?.p2p ?? [],
       }, null, 2) + "\n",
     );
     writeFileSync(join(dest, "tests", "grade.py"), MULTILANG_GRADE_PY, { mode: 0o755 });
     writeFileSync(join(dest, "tests", "test.sh"), MULTILANG_TEST_SH, { mode: 0o755 });
+    const copyList = ["test.sh", "run_eval.sh", "eval_spec.json", "grade.py", "parser.py", "test.patch", ...(hasSplitTests ? ["fix-tests.patch"] : [])].join(" ");
     writeFileSync(
       join(dest, "tests", "Dockerfile"),
       [
         `FROM ${imageRef}`,
         ...extraDockerLines,
-        "WORKDIR /testbed",
+        `WORKDIR ${repoDir}`,
+        `ENV LANEB_REPO_DIR=${repoDir}`,
+        `RUN printf '%s\\n' '${repoDir}' > /etc/laneb-repo-dir`,
         "RUN command -v python3 >/dev/null 2>&1 || curl -LsSf https://astral.sh/uv/0.7.13/install.sh | sh",
         "RUN mkdir -p /logs /tests",
-        "COPY test.sh eval_spec.json grade.py parser.py test.patch /tests/",
-        "RUN chmod +x /tests/test.sh",
+        `COPY ${copyList} /tests/`,
+        "RUN chmod +x /tests/test.sh /tests/run_eval.sh",
         "",
       ].join("\n"),
     );
     writeFileSync(join(dest, "task.toml"), taskToml(agentTimeoutSec, verifierTimeoutSec, opts.network, originalToml, { label: MULTILANG_SOURCE_LABEL, resources }));
-    return { image: imageRef, language: task.language, sourceDigest: treeDigest(src), digest: treeDigest(dest) };
+    const payloadDigest = multiLangPayloadDigest(dest);
+    if (opts.expectedPayloadDigest && payloadDigest !== opts.expectedPayloadDigest) {
+      throw new Error(`${task.id}: canonical payload digest ${payloadDigest} differs from pinned ${opts.expectedPayloadDigest}`);
+    }
+    return { image: imageRef, language: task.language, repoDir, payloadDigest, sourceDigest: treeDigest(src), digest: treeDigest(dest) };
   }
 
   if (existsSync(join(src, "task.toml")) && existsSync(join(src, "tests", "test.sh")) && existsSync(join(src, "environment", "Dockerfile"))) {
@@ -609,6 +767,7 @@ export function materializeMultiLang(root: string, task: MultiLangPoolTask, dest
       storage: tomlString(originalToml, "environment", "storage") ?? MULTILANG_RESOURCES.storage,
     };
     const docker = readFileSync(join(src, "environment", "Dockerfile"), "utf8");
+    const repoDir = dockerWorkdir(docker);
     const fromImg = baseImage(docker);
     let pinnedImage: string;
     if (fromImg.includes("@")) {
@@ -620,15 +779,22 @@ export function materializeMultiLang(root: string, task: MultiLangPoolTask, dest
       pinnedImage = `${fromImg.replace(/:[^:/]+$/, "")}@${task.digest}`;
     }
     const verifierSetup = docker.split("\n").filter((l) => l.trim() && !/^FROM\s/i.test(l.trim()));
+    const agentRuntimeCopy = rewriteTaskSetupWorkdir(opts.runtimeCopy, repoDir)
+      + `\nENV LANEB_REPO_DIR=${repoDir}\nRUN printf '%s\\n' '${repoDir}' > /etc/laneb-repo-dir\n`;
     const res = materialize(src, dest, {
       ...opts,
+      runtimeCopy: agentRuntimeCopy,
       agentTimeoutSec,
       verifierTimeoutSec,
       image: pinnedImage,
       source: { label: MULTILANG_SOURCE_LABEL, resources },
       verifierSetup,
     });
-    return { ...res, language: task.language };
+    const payloadDigest = multiLangPayloadDigest(dest);
+    if (opts.expectedPayloadDigest && payloadDigest !== opts.expectedPayloadDigest) {
+      throw new Error(`${task.id}: canonical payload digest ${payloadDigest} differs from pinned ${opts.expectedPayloadDigest}`);
+    }
+    return { ...res, language: task.language, repoDir, payloadDigest };
   }
 
   throw new Error(`${task.id}: ${src} is neither an sm-unit.v1 directory (unit.json) nor a Harbor task directory (task.toml + environment/Dockerfile + tests/test.sh)`);

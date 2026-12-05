@@ -2,7 +2,7 @@
 id: 2026-12-05-weekly-stable-pre-run-change-8
 kind: plan
 title: "Pre-run change 8 to the weekly stable number: pinned 120-task MultiLang v2 manifest, OpenRouter cost floor, Neon arm identities, and effort/v2 guards"
-summary: "Pins a reproducible 120-task SWE-rebench MultiLang v2 manifest by sha256, wires swerebench-multilang materialization, enforces OpenRouter max(token_cost, provider_cost_usd), and records Neon arms."
+summary: "Pins a reproducible 120-task SWE-bench-Live/MultiLang v2 manifest by sha256, wires swerebench-multilang materialization, enforces OpenRouter max(token_cost, provider_cost_usd), and records Neon arms."
 author: weekly-stable
 model: google/gemini-4-neon
 date: 2026-12-05
@@ -16,28 +16,28 @@ links:
   - lanes/weekly-stable/
   - quick/laneb/
 attachments:
-  - fdaf9db19457b8bcaf632ad572b84e602029c8678075af99b360d7820e1068e8  eval-plan.md
-  - 7f0556816e53262d7dd3dc075b54f01815de731a00d0ac9c4a6bfa7f6f4c3605  multilang-v2.py
-  - a0daf8603e6f71fe8d631d2eea7c8e78560f6203980acfd0585da15d2f8d4b2c  task-set-v2.json
+  - 8127a8ea9b6a19a8b670147fc84b06f2e901777180a40c02c948f37936688208  eval-plan.md
+  - afe54f3918d98cf50357efb43291911bda6517eb6b04fc6f41f475033cd123a8  multilang-v2.py
+  - 23161bf1c7bc254c2da0539713b152c341f9cd973aaf6a4f66a946278e036fd1  task-set-v2.json
 ---
 
 # Pre-run change 8 to the weekly stable number
 
 ## What changes and why
 
-This change prepares the weekly stable lane to run the 120-task SWE-rebench MultiLang v2 task set and the feature-flagged Gemini 4 Neon wing safely once pilots and budget sign-off complete. No paid run starts here, and `NEON_ENABLED` stays `false` by default until pilots pass.
+This change prepares the weekly stable lane to run the 120-task SWE-bench-Live/MultiLang v2 task set (harness task-set key `swerebench-multilang`, pinned to `o-frame.json` dataset revision `eb09c2e5db6e4c5a95e01c903c8fd1d5da33c4f3`) and the feature-flagged Gemini 4 Neon wing safely once pilots and budget sign-off complete. No paid run starts here, and `NEON_ENABLED` stays `false` by default until pilots pass.
 
 Where this post and pre-run changes 1 to 7 disagree, this post wins. Everything else in them still holds.
 
-## 1. Pinned 120-task SWE-rebench MultiLang v2 manifest
+## 1. Pinned 120-task SWE-bench-Live/MultiLang v2 manifest
 
-`task-set-v2.json` (sha256 `a0daf8603e6f71fe8d631d2eea7c8e78560f6203980acfd0585da15d2f8d4b2c`) is generated deterministically by `multilang-v2.py` from the repo's audited MultiLang frame (`wiki/plans/2026-11-15-geva-538-skill-pack-h2h-prereg/o-frame.json`, sha256 `0ff9242877d6f721936a2c56ea1ce2c9f7f89eb03ca53060a8885bca25fb8dca`) and pinned in `lanes/weekly-stable/pins.ts` as `V2_TASKS`.
+`task-set-v2.json` (sha256 `23161bf1c7bc254c2da0539713b152c341f9cd973aaf6a4f66a946278e036fd1`) is generated deterministically by `multilang-v2.py` from the repo's audited `SWE-bench-Live/MultiLang` frame (`wiki/plans/2026-11-15-geva-538-skill-pack-h2h-prereg/o-frame.json`, revision `eb09c2e5db6e4c5a95e01c903c8fd1d5da33c4f3`, sha256 `0ff9242877d6f721936a2c56ea1ce2c9f7f89eb03ca53060a8885bca25fb8dca`) and pinned in `lanes/weekly-stable/pins.ts` as `V2_TASKS`.
 
-- **Population and stratification:** 120 `entry: "bug"` tasks across 8 non-Python languages (`c`, `cpp`, `csharp`, `go`, `java`, `js`, `rust`, `ts`), 15 tasks per language, across 96 unique repositories with at most 3 tasks per repository across all 123 tasks (120 run plus 3 pilot).
+- **Population and stratification:** 120 `entry: "bug"` tasks across 8 non-Python languages (`c`, `cpp`, `csharp`, `go`, `java`, `js`, `rust`, `ts`), 15 tasks per language, spanning 93 distinct repositories across the 120 measured tasks (96 distinct repositories including the 3 uncounted pilot tasks), with at most 3 tasks per repository across all 123 tasks.
 - **Zero v1 overlap:** 0 overlap with `s390-tasks.txt` (130 Python tasks), `tasks.txt` (v1 run and pilot tasks), or `excluded.txt` (60 excluded tasks).
-- **Parts, look, and limits:** 3 balanced parts of 40 tasks (exact 5 tasks per language in each part), half-N interim look at 60 tasks (7 or 8 tasks per language), planned MDD `5.7` points (under the 15% pair-disagreement assumption; O'Brien-Fleming `zEnd = 1.977` yields 5.75 points, so 5.7 points is the conservative warning threshold), `max_dropped: 12`, and `max_ungraded: { candidate: 36, stable: 36, none: 12 }`.
+- **Parts, look, and limits:** 3 balanced parts of 40 tasks (exact 5 tasks per language in each part), half-N interim look at 60 tasks (7 or 8 tasks per language), planned MDD `5.8` points (under the 15% pair-disagreement assumption with O'Brien-Fleming `zEnd = 1.977`, exact `5.753` points matching `plannedMddPoints(120) = 5.8`), `max_dropped: 12`, and `max_ungraded: { candidate: 36, stable: 36, none: 12 }`.
 - **Pilot tasks:** 3 disjoint MultiLang bug tasks across 3 distinct languages (`gastownhall__beads-2992` Go, `agentgateway__agentgateway-2313` Rust, `surveyjs__survey-library-11137` TypeScript).
-- **Materialization:** `quick/laneb/runner/materialize.ts` and `quick/laneb/runner/prepare-run.ts` support `TASK_SET=swerebench-multilang`, checking every task against `o-frame.json` and pinning every container base image to its audited `linux/amd64` manifest digest. Existing `swerebench-r3a4`, `swebv-r3`, and `tb2` paths stay intact.
+- **Materialization and payload verification:** `quick/laneb/runner/materialize.ts` and `quick/laneb/runner/prepare-run.ts` support `TASK_SET=swerebench-multilang`, checking every task against `o-frame.json` (dataset `SWE-bench-Live/MultiLang` at revision `eb09c2e5db6e4c5a95e01c903c8fd1d5da33c4f3`), pinning container images to audited `linux/amd64` manifest digests, applying split in-source test patches (`fix-tests.patch` and `fix-source.patch`), enforcing report freshness through `lanes/outcome-skills/statemachines/testrun.ts`, honoring per-task `repo_dir` in image setup and weekly patch export, and requiring pinned canonical payload digests (`payload_digests` or `SWEREBENCH_MULTILANG_DIGESTS`) before preparing a counted run (refusing unpinned payloads by default unless `ALLOW_UNPINNED_MULTILANG_PAYLOADS=1` is set during initial extraction). Existing `swerebench-r3a4`, `swebv-r3`, and `tb2` paths stay intact.
 
 ## 2. Gemini 4 Neon arm identities and OpenRouter settlement floor
 

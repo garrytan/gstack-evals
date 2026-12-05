@@ -2,7 +2,7 @@
 
 frozen: 2026-12-05
 
-This file restates the weekly stable number's frozen plan with pre-run change 8's Gemini 4 Neon wing (feature-flagged off until its pilot and budget sign-off pass), GPT-6.2 Sol at reasoning effort high, and the pinned 120-task SWE-rebench MultiLang v2 task set, in the form gstack's `gstack-eval-plan` reads, so that a three-model week's results table passes `gstack-eval-plan results --check` before its record publishes. A week that runs Opus and Sol checks against pre-run change 6's eval-plan.md; a week that runs Opus alone checks against pre-run change 2's. The plan itself is the preregistration (wiki/plans/2026-11-22-geva-573-weekly-stable-prereg) with its pre-run changes 1 to 8; where this file and those disagree, they win.
+This file restates the weekly stable number's frozen plan with pre-run change 8's Gemini 4 Neon wing (feature-flagged off until its pilot and budget sign-off pass), GPT-6.2 Sol at reasoning effort high, and the pinned 120-task SWE-bench-Live/MultiLang v2 task set (harness task-set key swerebench-multilang, source revision eb09c2e5db6e4c5a95e01c903c8fd1d5da33c4f3), in the form gstack's `gstack-eval-plan` reads, so that a three-model week's results table passes `gstack-eval-plan results --check` before its record publishes. A week that runs Opus and Sol checks against pre-run change 6's eval-plan.md; a week that runs Opus alone checks against pre-run change 2's. The plan itself is the preregistration (wiki/plans/2026-11-22-geva-573-weekly-stable-prereg) with its pre-run changes 1 to 8; where this file and those disagree, they win.
 
 ## Bars
 lesson: whether this week's gstack release candidate fixes as many real software bugs as the current stable release, on Claude Opus 5.5 in Claude Code, GPT-6.2 Sol in Codex CLI 0.170.0 at effort high, and Gemini 4 Neon in Claude Code via OpenRouter (google-vertex/global), each model read on its own and never pooled.
@@ -43,7 +43,7 @@ stack: loaded
 judge: none
 paired: yes
 interval: 95%
-mdd: 5.7 points on the 120-task MultiLang v2 set (5.5 points on v1 130 tasks) at 15% of pairs disagreeing with independent sessions
+mdd: 5.8 points on the 120-task MultiLang v2 set (5.5 points on v1 130 tasks) at 15% of pairs disagreeing with independent sessions
 
 ## Pilot
 - share: about 3% of each model's weekly budget (Opus, Sol and Neon each under a $20 one-time pilot cap).
@@ -78,7 +78,7 @@ None: each task's own hidden tests score the diff, so no decoy input applies. A 
 ## Held-out exposure
 | set | prior exposure (which runs, which models) | reservation (what this run may read) |
 |---|---|---|
-| SWE-rebench MultiLang v2 (120 bugs across c, cpp, csharp, go, java, js, rust, ts from o-frame.json, 0 overlap with v1 s390-tasks.txt) | prior multi-language bug-fix evaluations graded overlapping subsets of o-frame.json on Opus 5.5; none of the 120 tasks appear in v1 s390-tasks.txt or gstack's exclusion list | each week's sessions read only their own task's container; built gstack trees are searched for every task id before any session |
+| SWE-bench-Live/MultiLang v2 (120 bugs across c, cpp, csharp, go, java, js, rust, ts from o-frame.json at revision eb09c2e5, 93 repos measured / 96 with 3 pilots, 0 overlap with v1 s390-tasks.txt) | prior multi-language bug-fix evaluations graded overlapping subsets of o-frame.json on Opus 5.5; none of the 120 tasks appear in v1 s390-tasks.txt or gstack's exclusion list | each week's sessions read only their own task's container; built gstack trees are searched for every task id before any session |
 
 Answers on the task machine: the task setup (strip future git refs, bare local origin, plus Codex 0.170.0 for Sol) and the snapshot strip run before every session.
 
