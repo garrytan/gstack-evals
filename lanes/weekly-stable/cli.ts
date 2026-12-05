@@ -9,19 +9,20 @@ import { basename, dirname, join, resolve } from "node:path";
 import { L1, l1Main, unsettledHostLoss, type PartPlan } from "../../quick/laneb/l1/l1.ts";
 import { readRows, type Row } from "../../quick/laneb/runner/ledger.ts";
 import { ARMS_DIR, armsCheck, contaminationSearch, skillRoutingOf, tarShasOf, treesOf, writeManifests, type SkillSwitch } from "./arms.ts";
-import { approve, baseOf, dirOf, guard, isoWeek, markDone, modelsOf, partItems, partNameOf, profileFor, projection, solEffortOf, taskSetOf, teardownProfileFor, WEEK_DIR_SYM, weekBase, weekPlan, weekSeed, type TaskSetRef, type TaskSetSpec, type WeekState } from "./plan.ts";
+import { approve, baseOf, dirOf, guard, isoWeek, markDone, modelsOf, partItems, partNameOf, profileFor, projection, resolveMultiLangPins, solEffortOf, taskSetOf, teardownProfileFor, WEEK_DIR_SYM, weekBase, weekPlan, weekSeed, type TaskSetRef, type TaskSetSpec, type WeekState } from "./plan.ts";
 import { armOfLabel, CHANGE2, CHANGE6, CHANGE8, GSTACK_ARMS, isItem, isModelKey, isPilot, isTaskSetId, labelOf, MODEL_KEYS, MODELS, modelOfItem, PILOTS, RECORD, REPO, S390, tarNameOf, WEEK_ITEM, weekModels, WEEKLY, WEEKLY_ARM_NAMES, type GstackArm, type ModelKey, type TaskSetId, type WeeklyArm } from "./pins.ts";
 import { buildWeeklyTable, look, ofModel, pilotCheck, reading, resultsMarkdown, smokeCheck, uniqueTrials, weekRecord, wingOf, type ModelReading, type Verdict, type WeeklyRow } from "./read.ts";
 import { byWeekDesc, decide, resolveWeek, standingHold, type Decision, type Held } from "./resolve.ts";
 
 const usage = (m: string): never => { throw new Error("E_USAGE " + m); };
-const USAGE = "usage: weekly resolve <work> [--now <iso>] [--remeasure <n> --week <YYYY-MM-DD>] [--task-set v1|v2 --task-set-file <manifest.json>] | build <work> [--model opus|sol|neon] | arms manifest|check <work> [--model opus|sol|neon] | contamination <work> [--model opus|sol|neon] | plan <work> | approve --ledger <jsonl> --item <item> --usd <cap> --approved-by <who> | done --ledger <jsonl> --item <item> | guard <part-work> | prepare <part-work> --item <item> [--task-set v1|v2 --task-set-file <manifest.json>] | host-up|attach|recover|host-down <part-work> | launch|relaunch|rerun <part-work> --part <part> | table <config.json> <out.jsonl> [--week <work>] | smoke <table.jsonl> <work> [--model opus|sol|neon] | look <table.jsonl> <work> [--model opus|sol|neon] | pilot-report <table.jsonl> [--model opus|sol|neon] [--work <pilot-work>] [--task-set v1|v2 --task-set-file <manifest.json>] [--out <dir>] | report <table.jsonl> <work> --out <dir> [--stopped [sol=|neon=]HOLD|GAIN]... [--incomplete <why>]... [--flag <line>]... | record <work> --out <dir> | publish <out> [--dry-run]";
+const USAGE = "usage: weekly resolve <work> [--now <iso>] [--remeasure <n> --week <YYYY-MM-DD>] [--task-set v1|v2 --task-set-file <manifest.json> [--multilang-payload-pins <pins.json>]] | build <work> [--model opus|sol|neon] | arms manifest|check <work> [--model opus|sol|neon] | contamination <work> [--model opus|sol|neon] | plan <work> | approve --ledger <jsonl> --item <item> --usd <cap> --approved-by <who> | done --ledger <jsonl> --item <item> | guard <part-work> | prepare <part-work> --item <item> [--task-set v1|v2 --task-set-file <manifest.json> [--multilang-payload-pins <pins.json>]] | host-up|attach|recover|host-down <part-work> | launch|relaunch|rerun <part-work> --part <part> | table <config.json> <out.jsonl> [--week <work>] | smoke <table.jsonl> <work> [--model opus|sol|neon] | look <table.jsonl> <work> [--model opus|sol|neon] | pilot-report <table.jsonl> [--model opus|sol|neon] [--work <pilot-work>] [--week <work>] [--task-set v1|v2 --task-set-file <manifest.json>] [--multilang-payload-pins <pins.json>] [--out <dir>] | report <table.jsonl> <work> --out <dir> [--stopped [sol=|neon=]HOLD|GAIN]... [--incomplete <why>]... [--flag <line>]... | record <work> --out <dir> | publish <out> [--dry-run]";
 const LAUNCHER = ["prepare", "host-up", "launch", "attach", "relaunch", "rerun", "recover", "host-down"], GUARDED = ["host-up", "launch", "relaunch"], TEARDOWN = ["attach", "recover", "host-down"];
 /** The commands that can start paid work; after a STOP only attach, recover and host-down run (pre-run change 4 section 4). */
 export const PAID = ["prepare", "host-up", "launch", "relaunch", "rerun"];
 const LOOK_ROWS = "look-rows.jsonl";
 const PILOT_TASK_SET = "pilot-task-set.json";
 const ARCHIVED_TASK_SET = "task-set.json";
+const ARCHIVED_MULTILANG_PINS = "multilang-payload-pins.json";
 const readJson = (p: string) => JSON.parse(readFileSync(p, "utf8"));
 /** Writes a temp file beside p, flushes it to disk, then renames it over p, so a crash leaves p whole: the old or the new. */
 export function writeJson(p: string, v: unknown) {
@@ -114,6 +115,18 @@ export function planDroppedGate(plan: { item?: string; parts?: { name: string }[
   const made = [join(work, "plan.json"), ...(plan.parts ?? []).map((p) => join(work, p.name))];
   const next = existsSync(join(work, "host")) ? "this part has had a host, so keep its plan.json and take it to the Captain" : "no host has come up for this part, so delete what prepare made (" + made.join(", ") + ") and run weekly prepare " + work + " --item " + (plan.item ?? "<item>") + " again";
   return [(got === undefined ? "plan.json records no week:dropped, so its tasks can't be checked against week.json" : "plan.json was prepared with dropped tasks " + got + ", and week.json now drops " + want) + "; " + next];
+}
+
+/** Verifies that a swerebench-multilang part's plan.json recorded the exact frozen payload-pin sha256 from week.json. */
+export function planPinsGate(plan: { task_set?: string; inputs?: Record<string, string> }, w: WeekFile, weekDir?: string): string[] {
+  const ts = taskSetOf(w, REPO, weekDir);
+  if (ts.harnessTaskSet !== "swerebench-multilang" && plan.task_set !== "swerebench-multilang") return [];
+  const want = w.multilang_payload_pins_sha256 ?? (ts.payloadDigests ? ts.sha256 : null);
+  const got = plan.inputs?.["week:multilang_payload_pins_sha256"];
+  if (!want) return ["week.json has no frozen multilang_payload_pins_sha256 for this swerebench-multilang week"];
+  if (!got) return ["plan.json records no week:multilang_payload_pins_sha256, so its payload pins can't be checked against week.json"];
+  if (got !== want) return ["plan.json was prepared with multilang payload pins " + got + ", not week.json's frozen " + want];
+  return [];
 }
 
 /** The arm tar labels the contamination search has read for this week. */
@@ -346,7 +359,21 @@ async function run(argv: string[]): Promise<number> {
     if (!isTaskSetId(rawTs)) return usage("--task-set is v1 or v2, not " + rawTs);
     const tsFile = opt("task-set-file") ? resolve(opt("task-set-file")!) : null;
     if (rawTs === "v1" && tsFile) return usage("--task-set-file goes only with --task-set v2");
+    const pinsFile = opt("multilang-payload-pins") ? resolve(opt("multilang-payload-pins")!) : null;
     const ts = taskSetOf({ task_set: rawTs as TaskSetId, task_set_file: tsFile });
+    if (ts.harnessTaskSet !== "swerebench-multilang" && pinsFile) return usage("--multilang-payload-pins goes only with swerebench-multilang task sets");
+    let resolvedPins: { file: string; sha256: string; archive: boolean } | null = null;
+    if (ts.harnessTaskSet === "swerebench-multilang") {
+      if (pinsFile) {
+        if (!existsSync(pinsFile)) return usage("--multilang-payload-pins file does not exist: " + pinsFile);
+        const sha = createHash("sha256").update(readFileSync(pinsFile)).digest("hex");
+        const p = resolveMultiLangPins(ts, { multilang_payload_pins_file: pinsFile, multilang_payload_pins_sha256: sha })!;
+        resolvedPins = { file: p.file, sha256: p.sha256, archive: !ts.payloadDigests };
+      } else {
+        const p = resolveMultiLangPins(ts, null)!;
+        resolvedPins = { file: p.file, sha256: p.sha256, archive: false };
+      }
+    }
     mkdirSync(work, { recursive: true });
     const remeasure = Number(opt("remeasure") ?? 0);
     if (!Number.isInteger(remeasure) || remeasure < 0) return usage("--remeasure is a whole number");
@@ -361,12 +388,14 @@ async function run(argv: string[]): Promise<number> {
     writeJson(join(work, "resolve.json"), shim);
     const ms = weekModels();
     if (ts.id !== "v1") copyFileSync(ts.file ?? tsFile!, join(work, ARCHIVED_TASK_SET));
+    if (resolvedPins?.archive) copyFileSync(resolvedPins.file, join(work, ARCHIVED_MULTILANG_PINS));
     const w: WeekFile = {
       date, week_of: weekOf, base: weekBase(date, remeasure), seed: weekSeed(date), start: new Date(now).toISOString(), decision: d, held,
       candidate: d.candidate?.sha ?? "", stable: d.stable?.sha ?? "", stable_tag: d.stable?.tag ?? "", dropped: [], setup_failed: [],
       contamination: null, smoke: null, arms: null, look: null, models: ms,
       ...(ms.includes("sol") ? { sol_effort: MODELS.sol.effort } : {}),
       ...(ts.id !== "v1" ? { task_set: ts.id, task_set_file: ARCHIVED_TASK_SET, task_set_sha256: ts.sha256 ?? null } : {}),
+      ...(resolvedPins ? { ...(resolvedPins.archive ? { multilang_payload_pins_file: ARCHIVED_MULTILANG_PINS } : {}), multilang_payload_pins_sha256: resolvedPins.sha256 } : {}),
       ...(ms.includes("sol") ? { sol: { smoke: null, arms: null, look: null } } : {}),
       ...(ms.includes("neon") ? { neon: { smoke: null, arms: null, look: null } } : {}),
     };
@@ -484,7 +513,7 @@ async function run(argv: string[]): Promise<number> {
     if (week && !partItems(week.base, modelsOf(week)).includes(item)) return usage(item + " is not a part of this week, " + week.base + " (" + modelsOf(week).join(" and ") + ")");
     if (week && basename(work) !== dirOf(item)) return usage(item + "'s work dir is " + join(dirname(work), dirOf(item)) + ", beside week.json");
     if (week && PAID.includes(cmd)) { const gate = paidGate(week, cmd, basename(work), ["launch", "relaunch", "rerun"].includes(cmd) ? (opt("part") ?? usage(USAGE)) : undefined, modelOfItem(item)); if (gate.length) return usage("refused: " + gate.join("; ")); }
-    if (week && ["host-up", "launch", "relaunch", "rerun"].includes(cmd)) { const gate = planDroppedGate(readJson(join(work, "plan.json")), week, work); if (gate.length) return usage("refused: " + gate.join("; ")); }
+    if (week && ["host-up", "launch", "relaunch", "rerun"].includes(cmd)) { const p = readJson(join(work, "plan.json")); const gate = [...planDroppedGate(p, week, work), ...planPinsGate(p, week, dirname(work))]; if (gate.length) return usage("refused: " + gate.join("; ")); }
     if (GUARDED.includes(cmd)) { if (cmd === "relaunch" && !opt("part")) return usage(USAGE); guardWork(work, cmd === "relaunch" ? opt("part") : undefined); }
     (L1.vm as { ttlHours: number }).ttlHours = WEEKLY.vmTtlHours;
     if (TEARDOWN.includes(cmd)) {
@@ -493,25 +522,48 @@ async function run(argv: string[]): Promise<number> {
       return 0;
     }
     let pilotRef: TaskSetRef | null = null;
-    let archivePilotTs: { src: string; id: TaskSetId; sha256: string | null } | null = null;
+    let archivePilotTs: { src: string; id: TaskSetId; sha256: string | null; pinsSrc?: string; pinsSha256?: string } | null = null;
     let forwardArgv = argv;
     if (isPilot(item)) {
       if (cmd === "prepare") {
         const rawTs = opt("task-set") ?? "v1";
         if (!isTaskSetId(rawTs)) return usage("--task-set is v1 or v2, not " + rawTs);
         const tsFile = opt("task-set-file") ? resolve(opt("task-set-file")!) : null;
+        const pinsFile = opt("multilang-payload-pins") ? resolve(opt("multilang-payload-pins")!) : null;
         if (rawTs === "v1" && tsFile) return usage("--task-set-file goes only with --task-set v2");
+        if (rawTs === "v1" && pinsFile) return usage("--multilang-payload-pins goes only with swerebench-multilang task sets");
         if (rawTs !== "v1") {
           const ts = taskSetOf({ task_set: rawTs as TaskSetId, task_set_file: tsFile });
-          pilotRef = { task_set: ts.id, task_set_file: ts.file ?? tsFile, task_set_sha256: ts.sha256 ?? null };
-          archivePilotTs = { src: ts.file ?? tsFile!, id: ts.id, sha256: ts.sha256 ?? null };
+          if (ts.harnessTaskSet !== "swerebench-multilang" && pinsFile) return usage("--multilang-payload-pins goes only with swerebench-multilang task sets");
+          let pinsSha: string | undefined;
+          let pinsSrc: string | undefined;
+          if (ts.harnessTaskSet === "swerebench-multilang") {
+            if (pinsFile) {
+              if (!existsSync(pinsFile)) return usage("--multilang-payload-pins file does not exist: " + pinsFile);
+              const sha = createHash("sha256").update(readFileSync(pinsFile)).digest("hex");
+              const p = resolveMultiLangPins(ts, { multilang_payload_pins_file: pinsFile, multilang_payload_pins_sha256: sha })!;
+              pinsSha = p.sha256;
+              if (!ts.payloadDigests) pinsSrc = p.file;
+            } else {
+              const p = resolveMultiLangPins(ts, null)!;
+              pinsSha = p.sha256;
+            }
+          }
+          pilotRef = {
+            task_set: ts.id,
+            task_set_file: ts.file ?? tsFile,
+            task_set_sha256: ts.sha256 ?? null,
+            ...(pinsSrc ? { multilang_payload_pins_file: pinsSrc } : {}),
+            ...(pinsSha ? { multilang_payload_pins_sha256: pinsSha } : {}),
+          };
+          archivePilotTs = { src: ts.file ?? tsFile!, id: ts.id, sha256: ts.sha256 ?? null, ...(pinsSrc ? { pinsSrc } : {}), ...(pinsSha ? { pinsSha256: pinsSha } : {}) };
         }
-        forwardArgv = stripFlags(argv, ["task-set", "task-set-file"]);
+        forwardArgv = stripFlags(argv, ["task-set", "task-set-file", "multilang-payload-pins"]);
       } else {
         pilotRef = readPilotTaskSet(work);
       }
-    } else if (opt("task-set") !== undefined || opt("task-set-file") !== undefined) {
-      return usage("--task-set and --task-set-file on prepare apply to pilot items only; week parts read week.json");
+    } else if (opt("task-set") !== undefined || opt("task-set-file") !== undefined || opt("multilang-payload-pins") !== undefined) {
+      return usage("--task-set, --task-set-file and --multilang-payload-pins on prepare apply to pilot items only; week parts read week.json");
     }
     const prevSolEffort = process.env.WEEKLY_SOL_EFFORT;
     if (modelOfItem(item) === "sol") process.env.WEEKLY_SOL_EFFORT = solEffortOf(week);
@@ -525,7 +577,14 @@ async function run(argv: string[]): Promise<number> {
     }
     if (archivePilotTs) {
       copyFileSync(archivePilotTs.src, join(work, ARCHIVED_TASK_SET));
-      writeJson(join(work, PILOT_TASK_SET), { task_set: archivePilotTs.id, task_set_file: ARCHIVED_TASK_SET, task_set_sha256: archivePilotTs.sha256 });
+      if (archivePilotTs.pinsSrc) copyFileSync(archivePilotTs.pinsSrc, join(work, ARCHIVED_MULTILANG_PINS));
+      writeJson(join(work, PILOT_TASK_SET), {
+        task_set: archivePilotTs.id,
+        task_set_file: ARCHIVED_TASK_SET,
+        task_set_sha256: archivePilotTs.sha256,
+        ...(archivePilotTs.pinsSrc ? { multilang_payload_pins_file: ARCHIVED_MULTILANG_PINS } : {}),
+        ...(archivePilotTs.pinsSha256 ? { multilang_payload_pins_sha256: archivePilotTs.pinsSha256 } : {}),
+      });
     }
     return 0;
   }
@@ -574,11 +633,20 @@ async function run(argv: string[]): Promise<number> {
     const plan = planPath && existsSync(planPath) ? readJson(planPath) : null;
     const planTs = typeof plan?.inputs?.["week:task_set"] === "string" ? plan.inputs["week:task_set"] : null;
     const planSha = typeof plan?.inputs?.["week:task_set_sha256"] === "string" ? plan.inputs["week:task_set_sha256"] : null;
+    const planPinsSha = typeof plan?.inputs?.["week:multilang_payload_pins_sha256"] === "string" ? plan.inputs["week:multilang_payload_pins_sha256"] : null;
+    const pinsFileOpt = opt("multilang-payload-pins") ? resolve(opt("multilang-payload-pins")!) : null;
+    const weekOpt = opt("week") ? readWeek(resolve(opt("week")!)) : null;
     let ts: TaskSetSpec;
     if (pinned) {
       ts = taskSetOf(pinned, REPO, workDir!);
       if (planSha && ts.sha256 !== planSha) {
         return usage("pilot-report task set sha256 " + ts.sha256 + " does not match " + planPath + "'s " + planSha);
+      }
+      if (planPinsSha && pinned.multilang_payload_pins_sha256 && pinned.multilang_payload_pins_sha256 !== planPinsSha) {
+        return usage("pilot-report multilang payload pins sha256 " + pinned.multilang_payload_pins_sha256 + " does not match " + planPath + "'s " + planPinsSha);
+      }
+      if (ts.harnessTaskSet === "swerebench-multilang" && planPinsSha && !pinned.multilang_payload_pins_sha256) {
+        return usage("pilot-report " + join(workDir!, PILOT_TASK_SET) + " is missing multilang_payload_pins_sha256 recorded in " + planPath);
       }
       if (rawTsOpt !== undefined || tsFileOpt !== null) {
         const explicit = taskSetOf({ task_set: (rawTsOpt ?? pinned.task_set ?? "v1") as TaskSetId, task_set_file: tsFileOpt });
@@ -602,6 +670,20 @@ async function run(argv: string[]): Promise<number> {
       }
       if (planSha && ts.sha256 !== planSha) {
         return usage("pilot-report task set sha256 " + ts.sha256 + " does not match " + planPath + "'s " + planSha);
+      }
+    }
+    const pilotPinsSha = planPinsSha ?? pinned?.multilang_payload_pins_sha256 ?? null;
+    if (pinsFileOpt) {
+      if (!existsSync(pinsFileOpt)) return usage("--multilang-payload-pins file does not exist: " + pinsFileOpt);
+      const gotSha = createHash("sha256").update(readFileSync(pinsFileOpt)).digest("hex");
+      if (pilotPinsSha && gotSha !== pilotPinsSha) {
+        return usage("pilot-report --multilang-payload-pins sha256 " + gotSha + " does not match pilot's frozen " + pilotPinsSha);
+      }
+    }
+    if (weekOpt && ts.harnessTaskSet === "swerebench-multilang") {
+      const weekPins = weekOpt.multilang_payload_pins_sha256 ?? null;
+      if (weekPins && pilotPinsSha !== weekPins) {
+        return usage("pilot-report multilang payload pins sha256 " + (pilotPinsSha ?? "missing") + " does not match --week's frozen " + weekPins);
       }
     }
     const rows = rowsOf(rest[0] ?? usage(USAGE)), r = pilotCheck(rows, tarShasOf(m), ts.pilot, m, skillRoutingOf(m)), out = opt("out");

@@ -37,6 +37,7 @@ from laneb_weekly_immunity import (
     enforce_eval_subject_env,
     is_gstack_arm,
     patch_export_failure,
+    weekly_capture_base_commit_script,
     weekly_claude_forwarded_env,
     weekly_claude_wrapper_script,
     weekly_codex_plain_env,
@@ -54,13 +55,29 @@ def _enforce_container_auto_escalate_off(agent, container: str, gstack_config: s
         raise LanebInfraError(f"arm {agent.options.arm}: failed to enforce {AUTO_ESCALATE_SETTING}={AUTO_ESCALATE_VALUE}: {err}")
 
 
+def _capture_base_commit_weekly(agent, container: str) -> str | None:
+    repo = agent.options.repo_dir
+    if not repo:
+        agent._base_commit = ""
+        return None
+    res = agent._exec(container, weekly_capture_base_commit_script(repo), timeout=laneb_agent.PROBE_TIMEOUT_S)
+    sha = (res.stdout or b"").decode(errors="replace").strip()
+    if res.returncode != 0 or len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha):
+        err = (res.stderr or b"").decode(errors="replace").strip()[:300]
+        raise LanebInfraError(f"failed to capture starting base commit for repo_dir={repo!r}: rc={res.returncode} sha={sha!r} {err}")
+    agent._base_commit = sha
+    return sha
+
+
 def _export_patch_weekly(agent, container: str) -> dict:
     repo = agent.options.repo_dir
     if not repo:
         return {"event": "patch", "skipped": "task is graded on container state"}
-    res = agent._exec(container, weekly_export_patch_script(repo), timeout=120)
+    base_commit = getattr(agent, "_base_commit", "") or ""
+    res = agent._exec(container, weekly_export_patch_script(repo, base_commit=base_commit), timeout=120)
     return {
         "event": "patch",
+        "base_commit": base_commit or None,
         "rc": res.returncode,
         "bytes": res.stdout.decode(errors="replace").strip(),
         "stderr": res.stderr.decode(errors="replace")[-300:],
@@ -80,6 +97,9 @@ class LanebWeeklyClaudeAgent(LanebHooksAgent):
         if is_gstack_arm(self.options.arm):
             _enforce_container_auto_escalate_off(self, container, CLAUDE_GSTACK_CONFIG)
             info[AUTO_ESCALATE_SETTING] = AUTO_ESCALATE_VALUE
+        base_sha = _capture_base_commit_weekly(self, container)
+        if base_sha:
+            info["base_commit"] = base_sha
         return info
 
     def _export_patch(self, container: str) -> dict:
@@ -277,6 +297,9 @@ class LanebWeeklyCodexAgent(LanebB2CodexAgent):
         if is_gstack_arm(self.options.arm):
             _enforce_container_auto_escalate_off(self, container, self.options.gstack_config or CODEX_GSTACK_CONFIG)
             info[AUTO_ESCALATE_SETTING] = AUTO_ESCALATE_VALUE
+        base_sha = _capture_base_commit_weekly(self, container)
+        if base_sha:
+            info["base_commit"] = base_sha
         return info
 
     def _init_record(self, container: str) -> dict:

@@ -7,7 +7,10 @@ enforcement with plain python3.
 
 from __future__ import annotations
 
+import re
 import shlex
+
+_COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
 EVAL_SUBJECT_ENV = "GSTACK_EVAL_SUBJECT"
 AUTO_ESCALATE_ENV = "GSTACK_AUTO_ESCALATE"
@@ -92,13 +95,10 @@ def weekly_codex_plain_env(codex_env: dict[str, str], token_placeholder: str, co
     return enforce_eval_subject_env(plain)
 
 
-def weekly_export_patch_script(repo_dir: str, artifacts_dir: str = "/logs/artifacts", marker_file: str = "/etc/laneb-repo-dir") -> str:
-    """Builds the container patch-export script: resolves per-task marker_file (including /testbed/repo) and
-    fails non-zero when no git repository is found or git diff fails instead of silently writing an empty patch."""
-    q_art = shlex.quote(artifacts_dir)
+def _resolve_repo_dir_clause(repo_dir: str, marker_file: str = "/etc/laneb-repo-dir") -> str:
     q_mark = shlex.quote(marker_file)
     if repo_dir == "auto":
-        resolve = (
+        return (
             'REPO_DIR=""; '
             f'if [ -f {q_mark} ]; then cand="$(cat {q_mark})"; '
             'if [ -n "$cand" ] && [ -d "$cand/.git" ]; then REPO_DIR="$cand"; fi; fi; '
@@ -107,20 +107,50 @@ def weekly_export_patch_script(repo_dir: str, artifacts_dir: str = "/logs/artifa
             'if [ -d "$d/.git" ]; then REPO_DIR="$d"; break; fi; done; fi; '
             'if [ -z "$REPO_DIR" ]; then echo "laneb: no git repo found for patch export" >&2; exit 2; fi'
         )
+    q = shlex.quote(repo_dir)
+    return (
+        f"REPO_DIR={q}; "
+        f'if [ ! -d "$REPO_DIR/.git" ] && [ -f {q_mark} ]; then cand="$(cat {q_mark})"; '
+        'if [ -n "$cand" ] && [ -d "$cand/.git" ]; then REPO_DIR="$cand"; fi; fi; '
+        'if [ ! -d "$REPO_DIR/.git" ]; then echo "laneb: repo_dir $REPO_DIR has no .git directory" >&2; exit 2; fi'
+    )
+
+
+def weekly_capture_base_commit_script(repo_dir: str, marker_file: str = "/etc/laneb-repo-dir") -> str:
+    """Container shell command that captures the task's starting HEAD SHA before the agent runs."""
+    return "set -e; " + _resolve_repo_dir_clause(repo_dir, marker_file) + '; cd "$REPO_DIR"; git rev-parse --verify HEAD'
+
+
+def weekly_export_patch_script(
+    repo_dir: str,
+    artifacts_dir: str = "/logs/artifacts",
+    marker_file: str = "/etc/laneb-repo-dir",
+    base_commit: str = "",
+    base_commit_file: str = "/etc/laneb-base-commit",
+) -> str:
+    """Builds the container patch-export script: resolves per-task marker_file (including /testbed/repo), diffs the
+    final staged tree against the starting base commit (so committed fixes are never lost), and fails non-zero when
+    no git repository is found or git diff fails instead of silently writing an empty patch."""
+    if base_commit and not _COMMIT_SHA_RE.fullmatch(base_commit):
+        raise ValueError(f"base_commit must be a 40-hex SHA, got {base_commit!r}")
+    q_art = shlex.quote(artifacts_dir)
+    if base_commit:
+        base_clause = f"BASE_REF={shlex.quote(base_commit)}"
     else:
-        q = shlex.quote(repo_dir)
-        resolve = (
-            f"REPO_DIR={q}; "
-            f'if [ ! -d "$REPO_DIR/.git" ] && [ -f {q_mark} ]; then cand="$(cat {q_mark})"; '
-            'if [ -n "$cand" ] && [ -d "$cand/.git" ]; then REPO_DIR="$cand"; fi; fi; '
-            'if [ ! -d "$REPO_DIR/.git" ]; then echo "laneb: repo_dir $REPO_DIR has no .git directory" >&2; exit 2; fi'
+        q_base_file = shlex.quote(base_commit_file)
+        base_clause = (
+            'BASE_REF="HEAD"; '
+            f'if [ -f {q_base_file} ]; then bc="$(cat {q_base_file})"; '
+            'if [ -n "$bc" ]; then BASE_REF="$bc"; fi; fi'
         )
     return (
         f"set -e; mkdir -p {q_art}; "
-        + resolve
+        + _resolve_repo_dir_clause(repo_dir, marker_file)
+        + "; "
+        + base_clause
         + '; cd "$REPO_DIR"; '
         "git add -A >/dev/null; "
-        f"git -c core.fileMode=false diff --cached --binary HEAD > {q_art}/model.patch; "
+        f'git -c core.fileMode=false diff --cached --binary "$BASE_REF" > {q_art}/model.patch; '
         f"wc -c < {q_art}/model.patch"
     )
 

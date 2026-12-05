@@ -8,7 +8,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { hostTtlHours, itemCheck, L1, plannedCells, prefixOf, relaunchRects, seeded, type ItemDef, type PartPlan, type Profile } from "../../quick/laneb/l1/l1.ts";
 import { appendRow, fromMicros, Ledger, readRows, toMicros, type Row } from "../../quick/laneb/runner/ledger.ts";
-import { loadMultiLangPool, MULTILANG_POOL_FILE, MULTILANG_POOL_SHA256 } from "../../quick/laneb/runner/materialize.ts";
+import { loadMultiLangPool, MULTILANG_POOL_FILE, MULTILANG_POOL_SHA256, parseMultiLangPayloadPins } from "../../quick/laneb/runner/materialize-multilang.ts";
 import { blockUsd } from "../delivery-route/money.ts";
 import { frontMatterDigests, sha256, TASK_SETUP } from "../delivery-route/pins.ts";
 import { armOfLabel, CHANGE1, CHANGE6, CHANGE8, isPilot, isTaskSetId, isWeeklyArm, labelsOf, MODELS, modelOfItem, PART_CAPS, PILOTS, PREREG, REPO, S390, S390_TASKS, specOf, tarNameOf, TASK_SET, TASK_SETS, TASKS, V2_TASKS, WEEK_ITEM, weekStop, WEEKLY, WEEKLY_ARM_NAMES, WEEKLY_ARMS, wingPaid, type ModelKey, type TaskSetId, type WeeklyArm } from "./pins.ts";
@@ -236,7 +236,39 @@ export function pinnedV2TaskSet(repo = REPO): TaskSetSpec {
   return spec;
 }
 
-export type TaskSetRef = { task_set?: TaskSetId; task_set_file?: string | null; task_set_sha256?: string | null; [WEEK_DIR_SYM]?: string };
+export type TaskSetRef = {
+  task_set?: TaskSetId;
+  task_set_file?: string | null;
+  task_set_sha256?: string | null;
+  multilang_payload_pins_file?: string | null;
+  multilang_payload_pins_sha256?: string | null;
+  [WEEK_DIR_SYM]?: string;
+};
+
+/** Validates and resolves the frozen MultiLang payload-digest pin file for a week or pilot (either embedded
+ *  payload_digests in the frozen manifest or an archived --multilang-payload-pins file pinned in week.json /
+ *  pilot-task-set.json). Never falls back to uncoordinated per-part environment variables. */
+export function resolveMultiLangPins(ts: TaskSetSpec, ref: TaskSetRef | null, baseDir?: string): { file: string; sha256: string } | undefined {
+  if (ts.harnessTaskSet !== "swerebench-multilang") return undefined;
+  if (ts.payloadDigests && ts.file && ts.sha256) {
+    if (ref?.multilang_payload_pins_sha256 && ref.multilang_payload_pins_sha256 !== ts.sha256) {
+      pinErr("multilang_payload_pins_sha256 " + ref.multilang_payload_pins_sha256 + " conflicts with embedded manifest payload_digests sha256 " + ts.sha256);
+    }
+    return { file: ts.file, sha256: ts.sha256 };
+  }
+  const rawFile = ref?.multilang_payload_pins_file ?? "";
+  const wantSha = ref?.multilang_payload_pins_sha256 ?? "";
+  if (!rawFile || !wantSha || !/^[0-9a-f]{64}$/.test(wantSha)) {
+    pinErr("swerebench-multilang requires embedded payload_digests in the task-set manifest or --multilang-payload-pins <file> frozen in week.json / pilot-task-set.json");
+  }
+  const dir = baseDir ?? ref?.[WEEK_DIR_SYM];
+  const file = isAbsolute(rawFile) ? rawFile : dir ? join(dir, rawFile) : rawFile;
+  const parsed = parseMultiLangPayloadPins(file, wantSha);
+  for (const id of [...ts.run, ...ts.pilot]) {
+    if (!parsed.digests.has(id)) pinErr(file + ": multilang payload pins file is missing task " + id);
+  }
+  return { file, sha256: parsed.sha256 };
+}
 
 /** Resolves a week's active task set: frozen v1 by default, or validated v2 manifest when task_set is "v2". */
 export function taskSetOf(week?: TaskSetRef | null, repo = REPO, baseDir?: string): TaskSetSpec {
@@ -297,7 +329,7 @@ export function projection(item: string, parts: PartPlan[]) {
   return { sessions: proj.reduce((x, p) => x + p.sessions, 0), expected, parallel: parallelUsd(item, parts), vm, cap: capOf(item) };
 }
 
-export type WeekState = { date: string; base: string; seed: number; candidate: string; stable: string; stable_tag: string; dropped: string[]; models?: ModelKey[]; sol_effort?: string | null; task_set?: TaskSetId; task_set_file?: string | null; task_set_sha256?: string | null; [WEEK_DIR_SYM]?: string };
+export type WeekState = { date: string; base: string; seed: number; candidate: string; stable: string; stable_tag: string; dropped: string[]; models?: ModelKey[]; sol_effort?: string | null; task_set?: TaskSetId; task_set_file?: string | null; task_set_sha256?: string | null; multilang_payload_pins_file?: string | null; multilang_payload_pins_sha256?: string | null; [WEEK_DIR_SYM]?: string };
 /** The models a week runs: those resolve recorded, Opus alone for a week resolved before pre-run change 6. */
 export const modelsOf = (w: { models?: ModelKey[] } | null) => w?.models ?? (["opus"] as ModelKey[]);
 /** Sol's pinned effort for a week: sol_effort recorded at resolve, "low" for historical weeks resolved before sol_effort existed, or MODELS.sol.effort when no week is given. */
@@ -308,11 +340,10 @@ export const WEEKLY_PROXY_ROUTES = join(REPO, "lanes/weekly-stable/proxy-routes.
 export const SOL_PREPARE = WEEKLY_PREPARE;
 export const SOL_PROXY = WEEKLY_PROXY_ROUTES;
 export function profileFor(item: string, week: WeekState | null, repo = REPO, baseDir?: string, pilotTaskSet?: TaskSetRef | null): Profile {
-  const ts = taskSetOf(week ?? pilotTaskSet ?? null, repo, baseDir), seed = week?.seed ?? weekSeed(new Date().toISOString().slice(0, 10)), m = modelOfItem(item), M = MODELS[m];
+  const ref = week ?? pilotTaskSet ?? null;
+  const ts = taskSetOf(ref, repo, baseDir), seed = week?.seed ?? weekSeed(new Date().toISOString().slice(0, 10)), m = modelOfItem(item), M = MODELS[m];
   const def: ItemDef = { capUsd: capOf(item), taskSet: ts.harnessTaskSet, cells: M.cells, allowanceUsd: M.allowanceUsd, model: M.id };
-  const embeddedPins = ts.harnessTaskSet === "swerebench-multilang" && ts.payloadDigests && ts.file && ts.sha256
-    ? { file: ts.file, sha256: ts.sha256 }
-    : undefined;
+  const payloadPins = resolveMultiLangPins(ts, ref, baseDir);
   return {
     items: { [item]: def },
     armSpecs: Object.fromEntries(WEEKLY_ARM_NAMES.map((a, i) => [labelsOf(m)[i]!, specOf(m, a)])),
@@ -325,7 +356,7 @@ export function profileFor(item: string, week: WeekState | null, repo = REPO, ba
     seed,
     concurrent: concurrentOf(item),
     taskSetup: TASK_SETUP,
-    ...(embeddedPins ? { payloadPins: embeddedPins } : {}),
+    ...(payloadPins ? { payloadPins } : {}),
     attempt2: { skip: () => null, owed: (runs) => owedReruns(runs, m === "sol" ? solEffortOf(week) : undefined) },
     parts: (name, _frozen, inputs) => {
       for (const dir of [PREREG, CHANGE1, ...(m === "sol" ? [CHANGE6] : []), ...(m === "neon" || ts.id === "v2" ? [CHANGE8] : [])]) for (const [f, d] of frontMatterDigests(readFileSync(join(repo, dir, "README.md"), "utf8"))) inputs[dir.split("/").pop() + "/" + f] = d;
@@ -333,11 +364,7 @@ export function profileFor(item: string, week: WeekState | null, repo = REPO, ba
         inputs["week:candidate"] = week.candidate; inputs["week:stable"] = week.stable; inputs["week:dropped"] = week.dropped.join(",") || "-";
       }
       if (ts.id !== "v1") { inputs["week:task_set"] = ts.record; if (ts.sha256) inputs["week:task_set_sha256"] = ts.sha256; }
-      if (embeddedPins) {
-        inputs["week:multilang_payload_pins_sha256"] = embeddedPins.sha256;
-      } else if (ts.harnessTaskSet === "swerebench-multilang" && process.env.MULTILANG_PAYLOAD_PINS_SHA256) {
-        inputs["week:multilang_payload_pins_sha256"] = process.env.MULTILANG_PAYLOAD_PINS_SHA256;
-      }
+      if (payloadPins) inputs["week:multilang_payload_pins_sha256"] = payloadPins.sha256;
       return weekPlan(name, ts.run, ts.pilot, week?.dropped ?? [], seed);
     },
   };

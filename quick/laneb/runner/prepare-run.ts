@@ -15,7 +15,8 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync,
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { loadMultiLangPool, loadR3Drops, loadRebenchPool, loadSwebvTasks, materializeMultiLang, materializeRebench, materializeSwebv, materializeTb2, MULTILANG_POOL_FILE, MULTILANG_POOL_SHA256, R3_BAND_SHA256, R3_DROP_FILE, R3_DROP_SHA256, R3A4_POOL_FILE, R3A4_POOL_SHA256 } from "./materialize.ts";
+import { loadR3Drops, loadRebenchPool, loadSwebvTasks, materializeRebench, materializeSwebv, materializeTb2, R3_BAND_SHA256, R3_DROP_FILE, R3_DROP_SHA256, R3A4_POOL_FILE, R3A4_POOL_SHA256 } from "./materialize.ts";
+import { loadMultiLangPool, materializeMultiLang, MULTILANG_POOL_FILE, MULTILANG_POOL_SHA256, parseMultiLangPayloadPins } from "./materialize-multilang.ts";
 import { armSpec, CLOSING_LINES, jobConfig, PROCEDURE_LINES, type AgentOptions } from "./grid.ts";
 
 const sha256 = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
@@ -28,23 +29,7 @@ export function loadMultiLangPayloadPins(env: Record<string, string | undefined>
   if (!file || !want) {
     throw new Error("E_USAGE TASK_SET=swerebench-multilang requires MULTILANG_PAYLOAD_PINS and MULTILANG_PAYLOAD_PINS_SHA256 (run prepare-run.ts --export-multilang-pins <out.json> to bootstrap payload digests without creating a launchable job)");
   }
-  if (!existsSync(file)) throw new Error(`E_USAGE MULTILANG_PAYLOAD_PINS ${file} does not exist`);
-  const got = sha256(file);
-  if (got !== want) throw new Error(`E_USAGE MULTILANG_PAYLOAD_PINS ${file} has sha256 ${got}, not MULTILANG_PAYLOAD_PINS_SHA256 ${want}`);
-  const doc = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
-  const digests = new Map<string, string>();
-  const rawMap = (doc.payload_digests && typeof doc.payload_digests === "object" && !Array.isArray(doc.payload_digests))
-    ? (doc.payload_digests as Record<string, unknown>)
-    : (doc.tasks && typeof doc.tasks === "object" && !Array.isArray(doc.tasks))
-      ? Object.fromEntries(Object.entries(doc.tasks as Record<string, any>).map(([k, v]) => [k, v?.payloadDigest ?? v?.payload_digest]))
-      : doc;
-  for (const [k, v] of Object.entries(rawMap)) {
-    if (typeof v !== "string" || !/^sha256:[0-9a-f]{64}$/.test(v)) {
-      throw new Error(`E_USAGE MULTILANG_PAYLOAD_PINS ${file}: invalid digest for ${k}: ${JSON.stringify(v)}`);
-    }
-    digests.set(k, v);
-  }
-  return { file, sha256: got, digests };
+  return parseMultiLangPayloadPins(file, want);
 }
 
 // D1's task setup (harness mechanics): TASK_SETUP names Dockerfile lines appended after runtime-copy.Dockerfile in every

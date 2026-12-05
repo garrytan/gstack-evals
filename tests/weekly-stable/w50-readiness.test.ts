@@ -2,16 +2,17 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { main as weeklyMain, recordInput, resultsCheck, type WeekFile } from "../../lanes/weekly-stable/cli.ts";
+import { main as weeklyMain, planPinsGate, recordInput, resultsCheck, type WeekFile } from "../../lanes/weekly-stable/cli.ts";
 import { CHANGE6, CHANGE8, MODELS, NEON_ENABLED, neonEnabled, NONE_TAR_SHA256, TASK_SETS, V2_TASKS, weekModels } from "../../lanes/weekly-stable/pins.ts";
-import { HARNESS_TASK_SETS, loadTaskSetFile, pinnedV2TaskSet, plannedMddPoints, profileFor, weekBase, weekPlan, weekSeed } from "../../lanes/weekly-stable/plan.ts";
+import { HARNESS_TASK_SETS, loadTaskSetFile, pinnedV2TaskSet, plannedMddPoints, profileFor, resolveMultiLangPins, weekBase, weekPlan, weekSeed } from "../../lanes/weekly-stable/plan.ts";
 import { armIds, buildWeeklyTable, claudeWeeklyRow, owed, pilotCheck, reading, resultsMarkdown, weekRecord, type WeeklyRow } from "../../lanes/weekly-stable/read.ts";
 import { decide, type ShimOut } from "../../lanes/weekly-stable/resolve.ts";
 import { checkMultiLangPartManifest } from "../../quick/laneb/l1/l1.ts";
-import { applyBlock, loadMultiLangPool, materializeMultiLang, MULTILANG_DATASET_REVISION, MULTILANG_POOL_FILE, MULTILANG_POOL_SHA256, multiLangPayloadDigest, type MultiLangPoolTask } from "../../quick/laneb/runner/materialize.ts";
+import { applyBlock } from "../../quick/laneb/runner/materialize.ts";
+import { loadMultiLangPool, materializeMultiLang, MULTILANG_DATASET_REVISION, MULTILANG_POOL_FILE, MULTILANG_POOL_SHA256, multiLangPayloadDigest, type MultiLangPoolTask } from "../../quick/laneb/runner/materialize-multilang.ts";
 import { loadMultiLangPayloadPins } from "../../quick/laneb/runner/prepare-run.ts";
 import { isOpenRouterRoute, providerCostMicros, settledCostMicros, startProxy, type Price, type ProxyConfig } from "../../quick/laneb/runner/proxy.ts";
 
@@ -115,6 +116,7 @@ function makeSmUnitFixture(
     expectedLine?: string;
     repoDir?: string;
     workDir?: string;
+    dockerfile?: string;
     commands?: { rebuild: string[]; test: string[]; print: string[] };
     oracle?: {
       verdict?: string;
@@ -164,7 +166,7 @@ function makeSmUnitFixture(
       "",
     ].join("\n"),
     "harbor/task.toml": "[agent]\ntimeout_sec = 3600\n[verifier]\ntimeout_sec = 600\n[environment]\ncpus = 2\nmemory = '8G'\nstorage = '16G'\n",
-    "harbor/environment/Dockerfile": "FROM " + imageRef + "\nWORKDIR " + repoDir + "\n",
+    "harbor/environment/Dockerfile": opts.dockerfile ?? ("FROM " + imageRef + (repoDir ? "\nWORKDIR " + repoDir : "") + "\n"),
     "harbor/instruction.md": instruction,
   };
   const split = opts.fixTestsPatch !== undefined || opts.fixSourcePatch !== undefined;
@@ -355,6 +357,12 @@ describe("pre-run change 8 bundle, pinned MultiLang v2 manifest, and Neon pins",
       expect(doc).toContain("96");
       expect(doc).toContain("5.8");
     }
+    expect(change8Readme).toContain("MULTILANG_PAYLOAD_PINS");
+    expect(change8Readme).toContain("MULTILANG_PAYLOAD_PINS_SHA256");
+    expect(change8Readme).toContain("--export-multilang-pins");
+    expect(change8Readme).toContain("materialize-multilang.ts");
+    expect(change8Readme).not.toContain("SWEREBENCH_MULTILANG_DIGESTS");
+    expect(change8Readme).not.toContain("ALLOW_UNPINNED_MULTILANG_PAYLOADS");
   });
 
   test("resultsCheck selects CHANGE6 for Opus+Sol and CHANGE8 for Opus+Sol+Neon", () => {
@@ -598,6 +606,41 @@ describe("swerebench-multilang materializer and prepare-run wiring", () => {
       });
       expect(exemptRun.status).toBe(0);
       expect(readFileSync(rewardA, "utf8").trim()).toBe("1");
+
+      // Unprepared sm-unit.v1 with empty repo_dir/work_dir and FROM-only Dockerfile must fail closed;
+      // prepared sm-unit.v1 with explicit repo_dir/work_dir (even with FROM-only Dockerfile) or explicit Dockerfile WORKDIR succeeds
+      const unprepRoot = join(tmp, "src-unprep");
+      makeSmUnitFixture(unprepRoot, reportTask, { repoDir: "", workDir: "", dockerfile: "FROM docker.io/swerebench/multilang-" + reportTask.language + "@" + reportTask.digest + "\n" });
+      expect(() => materializeMultiLang(unprepRoot, reportTask, join(tmp, "out-unprep"), opts)).toThrow(/repo_dir\/work_dir are empty/);
+
+      const fromOnlyPreparedRoot = join(tmp, "src-fromonly-prepared");
+      makeSmUnitFixture(fromOnlyPreparedRoot, reportTask, { repoDir: "/testbed/repo", workDir: "/testbed/repo", dockerfile: "FROM docker.io/swerebench/multilang-" + reportTask.language + "@" + reportTask.digest + "\n" });
+      const destFromOnly = join(tmp, "out-fromonly-prepared");
+      const resFromOnly = materializeMultiLang(fromOnlyPreparedRoot, reportTask, destFromOnly, opts);
+      expect(resFromOnly.repoDir).toBe("/testbed/repo");
+      expect(readFileSync(join(destFromOnly, "environment/Dockerfile"), "utf8")).toContain("WORKDIR /testbed/repo");
+      expect(readFileSync(join(destFromOnly, "environment/Dockerfile"), "utf8")).toContain("/etc/laneb-base-commit");
+
+      const explicitWdRoot = join(tmp, "src-explicit-wd");
+      makeSmUnitFixture(explicitWdRoot, reportTask, { repoDir: "", workDir: "", dockerfile: "FROM docker.io/swerebench/multilang-" + reportTask.language + "@" + reportTask.digest + "\nWORKDIR /testbed/repo\n" });
+      const destExplicitWd = join(tmp, "out-explicit-wd");
+      expect(materializeMultiLang(explicitWdRoot, reportTask, destExplicitWd, opts).repoDir).toBe("/testbed/repo");
+
+      // Isolated quick/laneb/ deployment (matching host-up) loads l1.ts host-status without any import outside quick/laneb/
+      const isoTmp = join(tmp, "isolated-deploy");
+      const isoLaneb = join(isoTmp, "laneb");
+      const isoHostRoot = join(isoTmp, "hostroot");
+      mkdirSync(join(isoHostRoot, "ledger"), { recursive: true });
+      mkdirSync(join(isoHostRoot, "work"), { recursive: true });
+      writeFileSync(join(isoHostRoot, "host.env"), "LEDGER_PORT=59999\n");
+      cpSync(join(REPO, "quick/laneb"), isoLaneb, { recursive: true });
+      const isoRun = spawnSync(process.execPath, [join(isoLaneb, "l1/l1.ts"), "host-status", isoHostRoot], {
+        cwd: isoTmp,
+        encoding: "utf8",
+      });
+      if (isoRun.status !== 0) throw new Error("isolated quick/laneb host-status failed: " + isoRun.stderr + isoRun.stdout);
+      expect(isoRun.stderr).not.toContain("Cannot find module");
+      expect(JSON.parse(isoRun.stdout.trim())).toMatchObject({ bound: null, parts: {} });
 
       // Rejected / empty-f2p oracle must be refused rather than falling back to dataset tests.f2p
       const badOracleRoot = join(tmp, "src-bad-oracle");
@@ -921,14 +964,32 @@ describe("swerebench-multilang materializer and prepare-run wiring", () => {
             "    (repo / 'f.txt').write_text('old' + chr(10))",
             "    subprocess.run(['git', '-C', str(repo), 'add', 'f.txt'], check=True, env=env)",
             "    subprocess.run(['git', '-C', str(repo), 'commit', '-q', '-m', 'base'], check=True, env=env)",
-            "    (repo / 'f.txt').write_text('new' + chr(10))",
             "    marker = base / 'laneb-repo-dir'",
             "    marker.write_text(str(repo) + chr(10))",
+            "    cap = subprocess.run(['sh', '-c', m.weekly_capture_base_commit_script('auto', str(marker))], capture_output=True, text=True)",
+            "    assert cap.returncode == 0 and len(cap.stdout.strip()) == 40, (cap.returncode, cap.stdout, cap.stderr)",
+            "    base_sha = cap.stdout.strip()",
+            "    (repo / 'f.txt').write_text('new' + chr(10))",
             "    art = base / 'artifacts'",
-            "    ok = subprocess.run(['sh', '-c', m.weekly_export_patch_script('auto', str(art), str(marker))], capture_output=True, text=True)",
+            "    ok = subprocess.run(['sh', '-c', m.weekly_export_patch_script('auto', str(art), str(marker), base_commit=base_sha)], capture_output=True, text=True)",
             "    assert ok.returncode == 0, ok.stderr",
-            "    patch_text = (art / 'model.patch').read_text()",
-            "    assert '+new' in patch_text and '-old' in patch_text",
+            "    uncommitted_patch = (art / 'model.patch').read_text()",
+            "    assert '+new' in uncommitted_patch and '-old' in uncommitted_patch",
+            "    # Subject commits its fix cleanly: HEAD advances, working tree is clean, export against captured base_sha must match byte-for-byte",
+            "    subprocess.run(['git', '-C', str(repo), 'add', 'f.txt'], check=True, env=env)",
+            "    subprocess.run(['git', '-C', str(repo), 'commit', '-q', '-m', 'agent fix'], check=True, env=env)",
+            "    art2 = base / 'artifacts-committed'",
+            "    ok2 = subprocess.run(['sh', '-c', m.weekly_export_patch_script('auto', str(art2), str(marker), base_commit=base_sha)], capture_output=True, text=True)",
+            "    assert ok2.returncode == 0, ok2.stderr",
+            "    committed_patch = (art2 / 'model.patch').read_text()",
+            "    assert committed_patch == uncommitted_patch, (committed_patch, uncommitted_patch)",
+            "    # Fallback to base_commit_file (/etc/laneb-base-commit) also captures committed fix",
+            "    base_file = base / 'laneb-base-commit'",
+            "    base_file.write_text(base_sha + chr(10))",
+            "    art3 = base / 'artifacts-basefile'",
+            "    ok3 = subprocess.run(['sh', '-c', m.weekly_export_patch_script('auto', str(art3), str(marker), base_commit_file=str(base_file))], capture_output=True, text=True)",
+            "    assert ok3.returncode == 0, ok3.stderr",
+            "    assert (art3 / 'model.patch').read_text() == uncommitted_patch",
             "    empty = base / 'not-a-repo'",
             "    empty.mkdir()",
             "    bad = subprocess.run(['sh', '-c', m.weekly_export_patch_script(str(empty), str(art), str(base / 'no-marker'))], capture_output=True, text=True)",
@@ -1517,10 +1578,33 @@ describe("PR #529 Pass-2 deferred guards and v2 end-to-end pipeline", () => {
       mkdirSync(W, { recursive: true });
       const tars = { candidate: NONE_TAR_SHA256, stable: NONE_TAR_SHA256, none: NONE_TAR_SHA256 };
       writeFileSync(join(W, "task-set.json"), readFileSync(customManifest));
+      // Freeze external payload pins in week.json: profileFor must fail closed without them (even if env vars are set)
+      const unpinnedWeek = makeWeek({
+        task_set: "v2",
+        task_set_file: "task-set.json",
+        task_set_sha256: customSha,
+      });
+      const prevPinsSha = process.env.MULTILANG_PAYLOAD_PINS_SHA256;
+      process.env.MULTILANG_PAYLOAD_PINS_SHA256 = "f".repeat(64);
+      try {
+        expect(() => profileFor("ws-2026-12-11-1", unpinnedWeek, REPO, W)).toThrow(/E_WEEKLY_PIN.*--multilang-payload-pins/);
+      } finally {
+        if (prevPinsSha === undefined) delete process.env.MULTILANG_PAYLOAD_PINS_SHA256;
+        else process.env.MULTILANG_PAYLOAD_PINS_SHA256 = prevPinsSha;
+      }
+
+      const frozenPinsPath = join(W, "multilang-payload-pins.json");
+      const pinMap: Record<string, string> = {};
+      for (const id of [...spec.run, ...spec.pilot]) pinMap[id] = "sha256:" + "b".repeat(64);
+      writeFileSync(frozenPinsPath, JSON.stringify({ schema: 1, payload_digests: pinMap }, null, 2) + "\n");
+      const frozenPinsSha = sha256File(frozenPinsPath);
+
       const week = makeWeek({
         task_set: "v2",
         task_set_file: "task-set.json",
         task_set_sha256: customSha,
+        multilang_payload_pins_file: "multilang-payload-pins.json",
+        multilang_payload_pins_sha256: frozenPinsSha,
         contamination: {},
         contamination_searched: ["candidate", "stable", "cx-candidate", "cx-stable"],
         arms: { pass: true, tars },
@@ -1530,13 +1614,40 @@ describe("PR #529 Pass-2 deferred guards and v2 end-to-end pipeline", () => {
       });
       writeFileSync(join(W, "week.json"), JSON.stringify(week, null, 2));
 
-      // profileFor wires swerebench-multilang and records week:task_set + week:task_set_sha256
+      // profileFor wires swerebench-multilang and binds the EXACT same frozen payload pin sha across parts and models
       const opusProf = profileFor("ws-2026-12-11-1", week, REPO, W);
+      const solProf = profileFor("ws-2026-12-11-sol-2", week, REPO, W);
       expect(opusProf.items["ws-2026-12-11-1"]!.taskSet).toBe("swerebench-multilang");
+      expect(opusProf.payloadPins).toEqual({ file: frozenPinsPath, sha256: frozenPinsSha });
+      expect(solProf.payloadPins).toEqual({ file: frozenPinsPath, sha256: frozenPinsSha });
       const inputs: Record<string, string> = {};
       opusProf.parts("ws-2026-12-11-1", (f) => f.sha256, inputs);
       expect(inputs["week:task_set"]).toBe("v2");
       expect(inputs["week:task_set_sha256"]).toBe(customSha);
+      expect(inputs["week:multilang_payload_pins_sha256"]).toBe(frozenPinsSha);
+
+      // planPinsGate accepts matching frozen pin and refuses missing or drifted pin sha
+      expect(planPinsGate({ task_set: "swerebench-multilang", inputs }, week, W)).toEqual([]);
+      expect(planPinsGate({ task_set: "swerebench-multilang", inputs: {} }, week, W).length).toBeGreaterThan(0);
+      expect(planPinsGate({ task_set: "swerebench-multilang", inputs: { "week:multilang_payload_pins_sha256": "0".repeat(64) } }, week, W)[0]).toContain("not week.json's frozen");
+
+      // resolveMultiLangPins rejects mismatched sha on archived file
+      expect(() => resolveMultiLangPins(spec, { ...week, multilang_payload_pins_sha256: "0".repeat(64) }, W)).toThrow(/has sha256/);
+
+      // pilot-report --work --week refuses mismatched or missing pilot payload pins and passes when frozen pin matches
+      const pilotWork = join(tmp, "pilot-pins-work");
+      mkdirSync(pilotWork, { recursive: true });
+      writeFileSync(join(pilotWork, "task-set.json"), readFileSync(customManifest));
+      writeFileSync(join(pilotWork, "multilang-payload-pins.json"), readFileSync(frozenPinsPath));
+      writeFileSync(join(pilotWork, "pilot-task-set.json"), JSON.stringify({ task_set: "v2", task_set_file: "task-set.json", task_set_sha256: customSha, multilang_payload_pins_file: "multilang-payload-pins.json", multilang_payload_pins_sha256: frozenPinsSha }));
+      writeFileSync(join(pilotWork, "plan.json"), JSON.stringify({ item: "weekly-pilot", task_set: "swerebench-multilang", inputs: { "week:task_set": "v2", "week:task_set_sha256": customSha, "week:multilang_payload_pins_sha256": "0".repeat(64) } }));
+      const emptyPilotRows = join(tmp, "pilot-empty.jsonl");
+      writeFileSync(emptyPilotRows, "");
+      expect(await weeklyMain(["pilot-report", emptyPilotRows, "--work", pilotWork])).toBe(2);
+      writeFileSync(join(pilotWork, "plan.json"), JSON.stringify({ item: "weekly-pilot", task_set: "swerebench-multilang", inputs: { "week:task_set": "v2", "week:task_set_sha256": customSha, "week:multilang_payload_pins_sha256": frozenPinsSha } }));
+      const otherPins = join(tmp, "other-pins.json");
+      writeFileSync(otherPins, JSON.stringify({ schema: 1, payload_digests: {} }) + "\n");
+      expect(await weeklyMain(["pilot-report", emptyPilotRows, "--work", pilotWork, "--multilang-payload-pins", otherPins])).toBe(2);
 
       // Stub gstack-clone/bin/gstack-eval-plan so report succeeds with pass results_check
       mkdirSync(join(W, "gstack-clone/bin"), { recursive: true });
