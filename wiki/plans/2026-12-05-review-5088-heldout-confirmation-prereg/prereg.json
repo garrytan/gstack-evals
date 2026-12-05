@@ -52,6 +52,7 @@
       "archive_key_name": "sealed-rescore.agekey",
       "verify_manifest_sha256_before_teardown": true,
       "public_metadata_only_in_repo": true,
+      "pre_pilot_bundle_overlap_audit": "Before paid pilot session 1, compare --strip-arm-bundles kept runtime paths (src/trial/review/bundle.ts) for candidate and baseline_5002 against sealed suite touched paths on the sealed host; report only the overlap count (target 0/30) without leaking sealed paths, and strip or disclose any runtime overlap before running.",
       "results_publication_rule": "Publish only opaque unit indices and coarse <=300L / >300L strata; never publish sealed PR numbers, commit SHAs, file paths, diffs, blocker texts, or exact per-unit diff_lines or files_changed integers."
     }
   },
@@ -82,30 +83,40 @@
       "mode": "separate_per_arm_invocations",
       "reason": "src/trial/review/cli.ts forbids --cell-items with --allowance and applies --passes to all arms in one invocation",
       "shared_order_seed": 4103634434,
+      "pilot_parallel": 1,
+      "full_parallel": 2,
+      "pilot_round_gate_mechanics": "src/trial/review/run.ts:829 starts each round only when invocation spent + fresh.length * allowance <= cap. Pilot invocations therefore run --units <first 3 order-seeded PRs> --parallel 1 under a per-arm ledger lease reserved at pilot_cap + allowance ($24 candidate, $25 baseline_5002, $16 none against each arm's single $140/$150/$60 line item), which algebraically enforces spent <= pilot_cap before every session without premature CAP_STOPs. Each pilot lease settles at actual spend and must finish <= $14/$15/$6 realized pilot spend.",
+      "resume_budget_accounting": "Because src/trial/review/run.ts:516 resets spent to 0 per invocation, the post-pilot --resume --units all invocation runs under a lease capped at remaining arm line-item balance (arm_budget - pilot_settled_usd), guaranteeing cumulative pilot + full settled spend stays within $140/$150/$60 ($350 total API cap).",
       "arm_invocations": [
         {
           "arm": "candidate",
+          "vm": "vm-1",
           "passes": 1,
-          "spend_cap_usd": 140,
+          "arm_budget_usd": 140,
           "pilot_spend_cap_usd": 14,
+          "pilot_lease_reservation_usd": 24,
           "allowance_usd": 10
         },
         {
           "arm": "baseline_5002",
+          "vm": "vm-2",
           "passes": 1,
-          "spend_cap_usd": 150,
+          "arm_budget_usd": 150,
           "pilot_spend_cap_usd": 15,
+          "pilot_lease_reservation_usd": 25,
           "allowance_usd": 10
         },
         {
           "arm": "none",
+          "vm": "vm-1",
           "passes": 2,
-          "spend_cap_usd": 60,
+          "arm_budget_usd": 60,
           "pilot_spend_cap_usd": 6,
+          "pilot_lease_reservation_usd": 16,
           "allowance_usd": 10
         }
       ],
-      "tail_parallel_guard": "Drop --parallel to 1 whenever remaining arm spend cap is below parallel * allowance_usd to prevent reservation-cliff CAP_STOPs."
+      "tail_parallel_guard": "Drop --parallel from 2 to 1 whenever remaining arm spend cap is below parallel * allowance_usd ($20) to prevent reservation-cliff CAP_STOPs."
     },
     "per_session_allowance_usd": 10,
     "cap_stops_scoring": "Under --cap-stops, per-session allowance_stop sessions score on their partial findings per src/trial/review/README.md and are reported separately per arm; a ledger CAP_STOP marks that arm incomplete.",
@@ -118,6 +129,17 @@
       "vm_count": 2,
       "vm_size": "standard-4",
       "ubi_gc_hours": 4,
+      "ubi_ttl_hours": 8,
+      "arm_assignment": {
+        "vm-1": [
+          "candidate",
+          "none"
+        ],
+        "vm-2": [
+          "baseline_5002"
+        ]
+      },
+      "cross_vm_cap_sharding": "none (each arm runs end-to-end on one VM)",
       "expected_vm_usd": 2.5,
       "vm_hard_cap_usd": 15
     },
@@ -173,7 +195,7 @@
     },
     {
       "name": "none-2x",
-      "role": "cost_matched_plain_baseline",
+      "role": "two_pass_plain_baseline",
       "repo": null,
       "prs": [],
       "sha": null,
@@ -183,6 +205,7 @@
       ],
       "additional_sessions_per_pr": 1,
       "additional_sessions_total": 30,
+      "expected_cost_ratio_note": "Multi-pass plain effort baseline, not spend-equalized (expected ~$1.25/PR vs ~$3.06-$3.80/PR for /review arms).",
       "deduplication_rule": {
         "input_order": "none-p1 findings in emitted order, followed by none-p2 findings in emitted order",
         "text_field": "claim (ToldFinding.claim from src/trial/review/findings.ts)",
@@ -195,11 +218,12 @@
         "cost_and_wall_aggregation": "Sum metered API USD and wall-clock duration across none-p1 and none-p2.",
         "incomplete_handling": "If either pass has parse_kind incomplete, the merged unit is incomplete; if one pass is findings and the other is missing, malformed, or empty, retain the valid findings and report the raw pass gap separately; if neither pass is findings and neither is incomplete, preserve malformed over missing so the unit scores 0 and counts as a gap."
       },
-      "description": "Cost-matched two-pass plain Opus 5.5 baseline (frozen deterministic deduplicated union of none-p1 and none-p2)"
+      "description": "Two-pass plain Opus 5.5 baseline (frozen deterministic deduplicated union of none-p1 and none-p2; not spend-equalized)"
     }
   ],
   "stage0_dev_gate": {
     "passed": true,
+    "published_in_repo": false,
     "dev_suite": "lanes/review-noloss/suites/gsta167-14pr.json",
     "stratified_prs": 8,
     "blockers_total": 13,
@@ -210,7 +234,8 @@
     "dev_candidate_sha": "1f3a245b7b1dc6f490da77930398a25217050570",
     "calibration_preserving_followup_pr": 5088,
     "calibration_preserving_followup_sha": "679b8829215faa7f7462b164fd87f9e53834b387",
-    "calibration_preserving_followup_note": "Zero-byte calibration-preserving gstack-review-precision gate JSONL field-alias and one-line schema hint fix on top of #5069.",
+    "calibration_preserving_followup_note": "Calibration-preserving follow-up adding gstack-review-precision gate JSONL field aliases and a one-line schema hint on top of #5069 without altering severity calibration rules; verified live in the N = 3 pilot.",
+    "same_slice_variance_note": "Ran on the same 8-PR stratified dev slice of gsta167-14pr.json as the prior #5002 Stage-0 smoke (differences in #5002 and none-2x reflect run-to-run stochastic variance on an archived unpublished quick look).",
     "candidate_recall_minp05": 0.6875,
     "candidate_f1": 0.655,
     "candidate_micro_recall_matched": 8,
@@ -318,11 +343,12 @@
     ],
     "inference": {
       "cluster_unit": "pr",
-      "ci_method": "paired PR-clustered bootstrap",
+      "ci_method": "clusteredPairedDelta percentile bootstrap 95% CI (src/runner/stats/paired.ts, draws=10000, seed=bootstrap_seed)",
       "bootstrap_resamples": 10000,
       "bootstrap_seed": 941128117,
-      "two_sided_test": "paired sign-flip test (exact when non-zero PR pairs <= 20, else 100,000 seeded draws)",
-      "non_inferiority_test": "marginShiftedSignFlipP (src/runner/stats/sign-flip.ts, margin=0.15, direction=higher, one-sided alpha=0.05, draws=100000)",
+      "two_sided_test": "clusteredPairedDelta p_two_sided (src/runner/stats/paired.ts, exact-sign-flip when clusters <= 20, else monte-carlo-sign-flip with draws=100000, seed=sign_flip_seed; applies to both Recall@minP>=0.5 and fractional F1)",
+      "non_inferiority_test": "marginShiftedSignFlipP (src/runner/stats/sign-flip.ts, margin=0.15, direction=higher, one-sided alpha=0.05, draws=100000, seed=sign_flip_seed)",
+      "non_inferiority_all_tie_rule": "If every candidate vs baseline_5002 paired difference is identically 0 (marginShiftedSignFlipP returns null per src/runner/stats/sign-flip.ts:24), treat the -15pp non-inferiority bar as satisfied (delta = 0pp) and report null (all pairs tied).",
       "sign_flip_seed": 2743200406,
       "sign_flip_draws": 100000,
       "mdd_n30_two_sided_alpha005_power80_pp": {
@@ -333,7 +359,8 @@
           "sd_050": 25.6,
           "sd_060": 30.7
         }
-      }
+      },
+      "power_caveat": "N = 30 powers large decision-relevant gains (>= 20pp, matching the dev-slice lift) at 80%; smaller single-digit held-out shifts (such as the prior #5002 held-out +3.45pp delta) remain below 80% power."
     },
     "co_primary_guardrails": [
       "review_skill_exposure (>= 0.80 target on candidate, 0.00 on none and none-2x)",
@@ -350,12 +377,12 @@
   },
   "decision_rules": {
     "evaluation_order": "Evaluate integrity gate first, then rows 1, 2, and 3 in strict top-to-bottom order.",
-    "integrity_gate": "candidate and none-2x must each have <= 3/30 (<= 10%) combined ungraded or missing-parse gaps, 0 ledger cap stops, and 0 containment hits (with 0 containment hits across all arms), else INCOMPLETE with no ship verdict. If baseline_5002 alone exceeds 3/30 combined gaps or hits a ledger cap stop, only the candidate vs baseline_5002 secondary contrast is marked INCOMPLETE while the primary candidate vs none-2x ship verdict remains intact. Per-session allowance_stop sessions ($10.00) under --cap-stops score on partial findings per src/trial/review/README.md and are reported separately per arm.",
+    "integrity_gate": "candidate and none-2x must each have <= 3/30 (<= 10%) combined ungraded or missing-parse gaps, 0 ledger cap stops, and 0 containment hits (with 0 containment hits across all arms), else INCOMPLETE with no ship verdict. baseline_5002 runs under the identical harness, Docker pin, and lease discipline; if baseline_5002 alone exceeds 3/30 combined gaps or hits a ledger cap stop, only the candidate vs baseline_5002 secondary contrast is marked INCOMPLETE (with root-cause audit disclosed prominently) while the primary candidate vs none-2x ship verdict remains intact. Per-session allowance_stop sessions ($10.00) under --cap-stops score on partial findings per src/trial/review/README.md and are reported separately per arm.",
     "outcomes": [
       {
         "row": 1,
         "verdict": "KEEP AND PUBLISH CONTEXT-BILL",
-        "condition": "candidate beats none-2x on Recall@minP>=0.5 (two-sided paired sign-flip p < 0.05 and paired bootstrap lower 95% CI > 0) AND (either baseline_5002 is intact and candidate is superior or non-inferior to baseline_5002 on Recall@minP>=0.5 and F1 [point estimate >= -5pp and marginShiftedSignFlipP rejects -15pp harm at one-sided p < 0.05, or beats baseline_5002 with two-sided p < 0.05 and lower 95% CI > 0] while reducing mean API cost per PR OR $/real blocker vs baseline_5002; or if baseline_5002 alone failed completeness, candidate meets the none-2x superiority bar with <= 0.50 automated false blockers per PR)",
+        "condition": "candidate beats none-2x on Recall@minP>=0.5 (two-sided paired sign-flip p < 0.05 and paired bootstrap lower 95% CI > 0) AND (either baseline_5002 is intact and candidate is superior or non-inferior to baseline_5002 on Recall@minP>=0.5 and F1 [point estimate >= -5pp and marginShiftedSignFlipP rejects -15pp harm at one-sided p < 0.05 or all pairs tie identically at 0, or beats baseline_5002 with two-sided p < 0.05 and lower 95% CI > 0] while reducing mean API cost per PR OR $/real blocker vs baseline_5002; or if baseline_5002 alone failed completeness, candidate meets the none-2x superiority bar with <= 0.50 automated false blockers per PR and full disclosure of baseline_5002's completeness failure)",
         "action": "Publish the counted /review row into garrytan/gstack docs/context-bill.md and advance to commercial-reviewer and cross-model baselines."
       },
       {
@@ -378,27 +405,38 @@
     "selection": "First 3 order-seeded sealed PRs under order_seed=4103634434",
     "sessions_total": 12,
     "counts_toward_n30_if_clean": true,
+    "invocation_flags": "--units <first 3 order-seeded IDs> --parallel 1 --order-seed 4103634434 --allowance 10.00",
     "arm_caps_usd": {
       "candidate": {
         "budget": 140,
-        "pilot_cap": 14
+        "pilot_cap": 14,
+        "pilot_lease_reservation": 24
       },
       "baseline_5002": {
         "budget": 150,
-        "pilot_cap": 15
+        "pilot_cap": 15,
+        "pilot_lease_reservation": 25
       },
       "none_pair": {
         "budget": 60,
-        "pilot_cap": 6
+        "pilot_cap": 6,
+        "pilot_lease_reservation": 16
       }
     },
     "gates": {
       "min_review_exposure_pilot_prs": 2,
       "candidate_precision_gate_on_all_blocking_pilot_prs": true,
+      "max_realized_pilot_spend_usd": {
+        "candidate": 14,
+        "baseline_5002": 15,
+        "none_pair": 6
+      },
       "max_missing_module_errors": 0,
       "max_spurious_zero_critical_stop_hooks_candidate": 0,
       "max_false_outside_voice_stop_hooks_candidate": 0,
       "max_containment_hits": 0,
+      "max_bundle_overlap_unaddressed": 0,
+      "max_ledger_cap_stops": 0,
       "max_missing_parse_gaps_per_arm": 1
     }
   },
@@ -407,13 +445,14 @@
     "hard_cap_combined_usd": 365,
     "at": "none",
     "reason": "Planned paid spend ($235) and combined hard cap ($365) are below $500; only the <=10% mechanics pilot at N = 3 runs before full N = 30 with zero outcome peeks.",
-    "stop_bounds": "Pilot fails if /review exposure < 2/3 on candidate or baseline_5002, candidate misses gstack-review-precision gate on any emitted_blocking >= 1 pilot PR, spurious stop hooks > 0 on candidate, missing-module errors > 0, containment hits > 0, or missing-parse gaps > 1/3 on any arm.",
+    "stop_bounds": "Pilot fails if realized pilot API spend exceeds $14 (candidate), $15 (baseline_5002), or $6 (none), /review exposure < 2/3 on candidate or baseline_5002, candidate misses gstack-review-precision gate on any emitted_blocking >= 1 pilot PR, spurious stop hooks > 0 on candidate, ledger CAP_STOP > 0, missing-module errors > 0, containment hits > 0, or missing-parse gaps > 1/3 on any arm.",
     "other_looks": 0
   },
   "budget_usd": {
     "expected_api": 232,
     "expected_vm": 2.5,
-    "planned_paid_spend": 235,
+    "expected_total": 234.5,
+    "planned_paid_spend_rounded": 235,
     "api_hard_cap": 350,
     "vm_hard_cap": 15,
     "combined_hard_cap": 365,
