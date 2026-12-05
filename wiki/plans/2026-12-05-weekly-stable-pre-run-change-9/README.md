@@ -39,7 +39,7 @@ This pre-run change fixes both blockers before any paid MultiLang v2 pilot start
 
 ## 1. Mount-safe base clean exclusion
 
-`quick/laneb/runner/materialize-multilang.ts` now reads `/proc/self/mountinfo` in both `ensure_clean_base` (inside `tests/grade.py`) and `multiLangBaseResetScript` (matching `lanes/outcome-skills/statemachines/image.ts`), passing `-e /<rel>` and `-e /<rel>/` exclusions to `git clean -fdq` for every mounted path strictly under `repo_dir` (handling symlinked repo paths, mountinfo octal escapes, and gitignore glob characters) while still cleaning all non-mounted untracked files and directories.
+`quick/laneb/runner/materialize-multilang.ts` now reads `/proc/self/mountinfo` in both `ensure_clean_base` (inside `tests/grade.py`) and `multiLangBaseResetScript` (matching `lanes/outcome-skills/statemachines/image.ts`), passing `-e /<rel>` and `-e /<rel>/` exclusions to `git clean -fdq` for every mounted path strictly under `repo_dir` (handling symlinked repo paths, mountinfo octal escapes, and gitignore glob characters) while still cleaning all non-mounted untracked files and directories. On Linux, a mountinfo file that is missing or unreadable stops the reset with an error instead of running an unguarded `git clean`.
 
 ## 2. Oracle-verified 120-task MultiLang v2 manifest
 
