@@ -672,7 +672,7 @@ async function run(argv: string[]): Promise<number> {
         return usage("pilot-report task set sha256 " + ts.sha256 + " does not match " + planPath + "'s " + planSha);
       }
     }
-    const pilotPinsSha = planPinsSha ?? pinned?.multilang_payload_pins_sha256 ?? null;
+    const pilotPinsSha = planPinsSha ?? pinned?.multilang_payload_pins_sha256 ?? (ts.payloadDigests && ts.sha256 ? ts.sha256 : null);
     if (pinsFileOpt) {
       if (!existsSync(pinsFileOpt)) return usage("--multilang-payload-pins file does not exist: " + pinsFileOpt);
       const gotSha = createHash("sha256").update(readFileSync(pinsFileOpt)).digest("hex");
@@ -680,10 +680,22 @@ async function run(argv: string[]): Promise<number> {
         return usage("pilot-report --multilang-payload-pins sha256 " + gotSha + " does not match pilot's frozen " + pilotPinsSha);
       }
     }
-    if (weekOpt && ts.harnessTaskSet === "swerebench-multilang") {
-      const weekPins = weekOpt.multilang_payload_pins_sha256 ?? null;
-      if (weekPins && pilotPinsSha !== weekPins) {
-        return usage("pilot-report multilang payload pins sha256 " + (pilotPinsSha ?? "missing") + " does not match --week's frozen " + weekPins);
+    if (weekOpt) {
+      const weekTs = taskSetOf(weekOpt);
+      if (weekTs.id !== ts.id) {
+        return usage("pilot-report task set " + ts.id + " does not match --week's " + weekTs.id);
+      }
+      if (weekTs.record !== ts.record) {
+        return usage("pilot-report task set record " + ts.record + " does not match --week's " + weekTs.record);
+      }
+      if ((weekTs.sha256 ?? null) !== (ts.sha256 ?? null)) {
+        return usage("pilot-report task set sha256 " + (ts.sha256 ?? "none") + " does not match --week's " + (weekTs.sha256 ?? "none"));
+      }
+      if (ts.harnessTaskSet === "swerebench-multilang" || weekTs.harnessTaskSet === "swerebench-multilang") {
+        const weekPins = resolveMultiLangPins(weekTs, weekOpt)?.sha256 ?? weekOpt.multilang_payload_pins_sha256 ?? null;
+        if (!weekPins || !pilotPinsSha || pilotPinsSha !== weekPins) {
+          return usage("pilot-report multilang payload pins sha256 " + (pilotPinsSha ?? "missing") + " does not match --week's frozen " + (weekPins ?? "missing"));
+        }
       }
     }
     const rows = rowsOf(rest[0] ?? usage(USAGE)), r = pilotCheck(rows, tarShasOf(m), ts.pilot, m, skillRoutingOf(m)), out = opt("out");

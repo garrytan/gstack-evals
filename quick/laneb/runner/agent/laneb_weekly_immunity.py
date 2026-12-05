@@ -7,6 +7,7 @@ enforcement with plain python3.
 
 from __future__ import annotations
 
+import json
 import re
 import shlex
 
@@ -167,3 +168,87 @@ def patch_export_failure(summary: dict | None) -> str | None:
         stderr = str(patch.get("stderr") or "").strip()
         return f"rc={rc}" + (f": {stderr}" if stderr else "")
     return None
+
+
+STRIP_SNAPSHOT_JS = r"""
+const fs = require("node:fs");
+const path = require("node:path");
+const root = path.resolve(process.argv[2] || ".");
+const INSTR = /^(?:CLAUDE\.md|CLAUDE\.local\.md|AGENTS\.md)$/;
+const IMP = /(?:^|\s)@((?:~|\.{0,2}\/|[\w.-]+\/)?[\w./-]+)/g;
+const removed = new Set();
+const imports = [];
+function visit(d) {
+  for (const name of fs.readdirSync(d)) {
+    const p = path.join(d, name);
+    if (name === ".git") continue;
+    let st;
+    try {
+      st = fs.lstatSync(p);
+    } catch {
+      continue;
+    }
+    if (name === ".claude") {
+      removed.add(path.relative(root, p) + (st.isDirectory() ? "/" : ""));
+      continue;
+    }
+    if (st.isDirectory()) {
+      visit(p);
+    } else if (INSTR.test(name)) {
+      removed.add(path.relative(root, p));
+      if (name.startsWith("CLAUDE") && st.isFile()) {
+        const text = fs.readFileSync(p, "utf8");
+        for (const m of text.matchAll(IMP)) {
+          imports.push(path.resolve(path.dirname(p), m[1]));
+        }
+      }
+    }
+  }
+}
+visit(root);
+const prefix = root.endsWith("/") ? root : root + "/";
+for (const f of imports) {
+  if (!f.startsWith(prefix)) continue;
+  try {
+    if (fs.lstatSync(f).isFile()) removed.add(path.relative(root, f));
+  } catch {}
+}
+for (const r of removed) {
+  const q = path.join(root, r.replace(/\/+$/, ""));
+  let st;
+  try {
+    st = fs.lstatSync(q);
+  } catch {
+    continue;
+  }
+  if (st.isDirectory()) fs.rmSync(q, { recursive: true, force: true });
+  else fs.unlinkSync(q);
+}
+console.log(JSON.stringify([...removed].sort()));
+""".lstrip()
+
+STRIP_SNAPSHOT_PY_PROBE = 'command -v python3 >/dev/null 2>&1 || exit 127; exec python3 - "$1"'
+STRIP_SNAPSHOT_JS_PROBE = (
+    'for b in /opt/laneb/bin/bun /opt/laneb/bin/node; do '
+    '[ -f "$b" ] && [ -x "$b" ] && "$b" --version >/dev/null 2>&1 && exec "$b" - "$1"; done; '
+    'for b in bun node; do '
+    'command -v "$b" >/dev/null 2>&1 && "$b" --version >/dev/null 2>&1 && exec "$b" - "$1"; done; '
+    'echo "laneb: no python3, node, or bun available for snapshot strip" >&2; exit 127'
+)
+
+
+def run_weekly_strip_snapshot(exec_probe, root: str, python_script: str) -> list[str]:
+    """Runs snapshot stripping inside a container using python3 when present, falling back to bundled node/bun
+    (/opt/laneb/bin/node, /opt/laneb/bin/bun, node, bun) so Python-free MultiLang images work identically."""
+    rc, stdout, stderr = exec_probe(STRIP_SNAPSHOT_PY_PROBE, root, python_script.encode("utf-8"))
+    if rc == 127:
+        rc, stdout, stderr = exec_probe(STRIP_SNAPSHOT_JS_PROBE, root, STRIP_SNAPSHOT_JS.encode("utf-8"))
+    if rc != 0:
+        raise RuntimeError(f"snapshot strip failed (rc={rc}): {stderr[-500:]!r}")
+    lines = [line for line in stdout.strip().splitlines() if line.strip()]
+    if not lines:
+        raise RuntimeError("snapshot strip produced no output")
+    parsed = json.loads(lines[-1])
+    if not isinstance(parsed, list) or not all(isinstance(x, str) for x in parsed):
+        raise RuntimeError(f"snapshot strip returned unexpected payload: {parsed!r}")
+    return parsed

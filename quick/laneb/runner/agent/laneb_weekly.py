@@ -25,7 +25,7 @@ import laneb_agent
 import laneb_codex
 from laneb_agent import LanebInfraError
 from laneb_b2_codex import LanebB2CodexAgent
-from laneb_hooks import LanebHooksAgent
+from laneb_hooks import STRIP_SNAPSHOT, LanebHooksAgent
 from laneb_weekly_immunity import (
     AUTO_ESCALATE_ENV,
     AUTO_ESCALATE_SETTING,
@@ -37,6 +37,7 @@ from laneb_weekly_immunity import (
     enforce_eval_subject_env,
     is_gstack_arm,
     patch_export_failure,
+    run_weekly_strip_snapshot,
     weekly_capture_base_commit_script,
     weekly_claude_forwarded_env,
     weekly_claude_wrapper_script,
@@ -69,6 +70,28 @@ def _capture_base_commit_weekly(agent, container: str) -> str | None:
     return sha
 
 
+def _strip_snapshot_weekly(agent, container: str) -> list[str]:
+    root = agent.options.workdir or "."
+
+    def _exec_probe(probe: str, target_root: str, payload: bytes) -> tuple[int, str, str]:
+        res = subprocess.run(
+            ["docker", "exec", "-i", container, "sh", "-c", probe, "_", target_root],
+            input=payload,
+            capture_output=True,
+            timeout=300,
+        )
+        return (
+            res.returncode,
+            (res.stdout or b"").decode("utf-8", errors="replace"),
+            (res.stderr or b"").decode("utf-8", errors="replace"),
+        )
+
+    try:
+        return run_weekly_strip_snapshot(_exec_probe, root, STRIP_SNAPSHOT)
+    except Exception as e:
+        raise LanebInfraError(str(e)) from None
+
+
 def _export_patch_weekly(agent, container: str) -> dict:
     repo = agent.options.repo_dir
     if not repo:
@@ -90,6 +113,9 @@ class LanebWeeklyClaudeAgent(LanebHooksAgent):
     @staticmethod
     def name() -> str:
         return WEEKLY_CLAUDE_AGENT_NAME
+
+    def _strip_snapshot(self, container: str) -> list[str]:
+        return _strip_snapshot_weekly(self, container)
 
     def _inject_arm(self, container: str) -> dict:
         info = super()._inject_arm(container)
@@ -290,6 +316,9 @@ class LanebWeeklyCodexAgent(LanebB2CodexAgent):
     @staticmethod
     def name() -> str:
         return WEEKLY_CODEX_AGENT_NAME
+
+    def _strip_snapshot(self, container: str) -> list[str]:
+        return _strip_snapshot_weekly(self, container)
 
     def _inject_arm(self, container: str) -> dict:
         info = super()._inject_arm(container)

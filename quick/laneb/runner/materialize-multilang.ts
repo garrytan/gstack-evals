@@ -6,7 +6,7 @@ import { join, relative } from "node:path";
 import { printReading } from "../../../lanes/outcome-skills/statemachines/reports.ts";
 import { PRINT_MARK, runScript } from "../../../lanes/outcome-skills/statemachines/testrun.ts";
 import type { SmUnit } from "../../../lanes/outcome-skills/statemachines/unit.ts";
-import { baseImage, materialize, safeContainerPath, taskToml, tomlNumber, tomlString, treeDigest, type Resources } from "./materialize.ts";
+import { materialize, safeContainerPath, taskToml, tomlNumber, tomlString, treeDigest, type Resources } from "./materialize.ts";
 // Audited SWE-bench-Live/MultiLang pool (wiki/plans/2026-11-15-geva-538-skill-pack-h2h-prereg/o-frame.json): 642
 // non-Python units across 8 languages, each pinned to its linux/amd64 container manifest digest.
 export const MULTILANG_POOL_FILE = "wiki/plans/2026-11-15-geva-538-skill-pack-h2h-prereg/o-frame.json";
@@ -81,8 +81,13 @@ const MULTILANG_GRADE_PY = [
   "    raise RuntimeError(\"no repository directory found\")",
   "",
   "",
-  "def apply_patch(repo_dir: Path, patch_path: Path, label: str, stage: bool = False) -> bool:",
-  "    if not patch_path.exists() or patch_path.stat().st_size == 0:",
+  "def apply_patch(repo_dir: Path, patch_path: Path, label: str, stage: bool = False, optional: bool = False) -> bool:",
+  "    if not patch_path.is_file():",
+  "        if optional:",
+  "            return True",
+  "        sys.stderr.write(f\"laneb: {label} is missing at {patch_path}\\n\")",
+  "        return False",
+  "    if patch_path.stat().st_size == 0:",
   "        return True",
   "    if stage:",
   "        subprocess.run([\"git\", \"update-index\", \"-q\", \"--refresh\"], cwd=str(repo_dir), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)",
@@ -130,13 +135,22 @@ const MULTILANG_GRADE_PY = [
   "    work_dir_raw = os.environ.get(\"LANEB_WORK_DIR\", \"\").strip() or spec.get(\"work_dir\", \"\")",
   "    work_dir = Path(work_dir_raw) if work_dir_raw and Path(work_dir_raw).is_dir() else repo_dir",
   "",
+  "    if not MODEL_PATCH.is_file():",
+  "        sys.stderr.write(f\"laneb: missing required model.patch at {MODEL_PATCH}\\n\")",
+  "        return 1",
+  "    if not (TESTS_DIR / \"test.patch\").is_file():",
+  "        sys.stderr.write(f\"laneb: missing required test.patch at {TESTS_DIR / 'test.patch'}\\n\")",
+  "        return 1",
+  "    if spec.get(\"split_in_source_tests\") and not (TESTS_DIR / \"fix-tests.patch\").is_file():",
+  "        sys.stderr.write(f\"laneb: missing required fix-tests.patch at {TESTS_DIR / 'fix-tests.patch'}\\n\")",
+  "        return 1",
   "    if not apply_patch(repo_dir, MODEL_PATCH, \"model.patch\", stage=True):",
   "        write_reward(0)",
   "        return 0",
   "    if not apply_patch(repo_dir, TESTS_DIR / \"test.patch\", \"test.patch\"):",
   "        write_reward(0)",
   "        return 0",
-  "    if not apply_patch(repo_dir, TESTS_DIR / \"fix-tests.patch\", \"fix-tests.patch\"):",
+  "    if not apply_patch(repo_dir, TESTS_DIR / \"fix-tests.patch\", \"fix-tests.patch\", optional=not bool(spec.get(\"split_in_source_tests\"))):",
   "        write_reward(0)",
   "        return 0",
   "",
@@ -201,16 +215,24 @@ const MULTILANG_GRADE_PY = [
   "",
 ].join("\n");
 
+const MULTILANG_PY_FETCH_IMAGE = "python:3.12-slim-bookworm@sha256:e697c81897302a4c4333bade000d98038fbb21eb064f8ee1fd42d02ebcd9d337";
+const MULTILANG_PY_STANDALONE_URL = "https://github.com/astral-sh/python-build-standalone/releases/download/20261110/cpython-3.13.18%2B20261110-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz";
+const MULTILANG_PY_STANDALONE_SHA256 = "f2d2199eb25880e07863b391cf7124e7ffa1338b0d65600dfcec117c4223a7fb";
+const MULTILANG_PY_FETCH_STAGE = [
+  `FROM ${MULTILANG_PY_FETCH_IMAGE} AS laneb-py-fetch`,
+  `RUN python3 -c "import hashlib, pathlib, urllib.request; data = urllib.request.urlopen('${MULTILANG_PY_STANDALONE_URL}').read(); got = hashlib.sha256(data).hexdigest(); assert got == '${MULTILANG_PY_STANDALONE_SHA256}', f'python sha256 {got}'; pathlib.Path('/tmp/python.tgz').write_bytes(data)" && mkdir -p /opt/laneb/python && tar -xzf /tmp/python.tgz -C /opt/laneb/python --strip-components=1 && rm -f /tmp/python.tgz && /opt/laneb/python/bin/python3 --version >/dev/null`,
+];
+
 const MULTILANG_TEST_SH = [
   "#!/bin/bash",
   "set -u",
   "mkdir -p /logs/verifier",
   "if command -v python3 >/dev/null 2>&1; then",
   "  exec python3 /tests/grade.py",
-  "elif [ -x /root/.local/bin/uv ]; then",
-  "  exec /root/.local/bin/uv run --no-project python3 /tests/grade.py",
+  "elif [ -x /opt/laneb/python/bin/python3 ]; then",
+  "  exec /opt/laneb/python/bin/python3 /tests/grade.py",
   "else",
-  "  echo \"laneb: no python3 or uv found in verifier image\" >&2",
+  "  echo \"laneb: no python3 found in verifier image\" >&2",
   "  exit 1",
   "fi",
   "",
@@ -240,6 +262,80 @@ const MULTILANG_SOLVE_SH = [
 
 function safeUnitRelPath(p: string): boolean {
   return Boolean(p) && !p.startsWith("/") && !p.split("/").some((seg) => seg === "" || seg === "." || seg === "..");
+}
+
+function parseSingleStageDockerfile(dockerfile: string, taskId: string): { fromImage: string; extraLines: string[] } {
+  const rawLines = dockerfile.replace(/\r\n/g, "\n").split("\n");
+  const instructions: { keyword: string; text: string; rawLines: string[] }[] = [];
+  let i = 0;
+  while (i < rawLines.length) {
+    const line = rawLines[i]!;
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) {
+      i++;
+      continue;
+    }
+    const block: string[] = [line];
+    let logical = trimmed;
+    const heredocs: { tag: string; stripTabs: boolean }[] = [];
+    const scanHeredocs = (s: string) => {
+      for (const m of s.matchAll(/(?:^|\s)<<(-)?(['"]?)([A-Za-z_][A-Za-z0-9_-]*)\2(?=\s|$)/g)) {
+        heredocs.push({ stripTabs: Boolean(m[1]), tag: m[3]! });
+      }
+    };
+    const kwInit = /^([A-Za-z]+)/.exec(trimmed)?.[1]?.toUpperCase() ?? "";
+    if (kwInit === "RUN" || kwInit === "COPY") scanHeredocs(trimmed);
+    while (logical.endsWith("\\") && i + 1 < rawLines.length) {
+      i++;
+      const next = rawLines[i]!;
+      block.push(next);
+      const nt = next.trim();
+      if (!nt.startsWith("#")) {
+        logical = logical.slice(0, -1).trimEnd() + " " + nt;
+        if (kwInit === "RUN" || kwInit === "COPY") scanHeredocs(nt);
+      }
+    }
+    i++;
+    for (const hd of heredocs) {
+      while (i < rawLines.length) {
+        const hline = rawLines[i]!;
+        block.push(hline);
+        i++;
+        const cmp = hd.stripTabs ? hline.replace(/^\t+/, "") : hline;
+        if (cmp === hd.tag) break;
+      }
+    }
+    const keyword = /^([A-Za-z]+)(?:\s|$)/.exec(logical)?.[1]?.toUpperCase() ?? "";
+    instructions.push({ keyword, text: logical, rawLines: block });
+  }
+  const froms = instructions.filter((ins) => ins.keyword === "FROM");
+  if (froms.length === 0) throw new Error(`${taskId}: Dockerfile has no FROM instruction`);
+  if (froms.length > 1) {
+    throw new Error(`${taskId}: multi-stage Dockerfile (${froms.length} FROM instructions) is not supported; use a single-stage Dockerfile with one pinned FROM`);
+  }
+  const fromIns = froms[0]!;
+  if (fromIns.rawLines.length > 1) {
+    throw new Error(`${taskId}: multi-line FROM instruction is not supported`);
+  }
+  if (!/^FROM\s+\S+/.test(fromIns.rawLines[0]!)) {
+    throw new Error(`${taskId}: FROM instruction must start at column 0 as uppercase FROM <image>`);
+  }
+  const tokens = fromIns.text.split(/\s+/).slice(1);
+  let idx = 0;
+  while (idx < tokens.length && tokens[idx]!.startsWith("--")) idx++;
+  if (idx > 0) {
+    throw new Error(`${taskId}: FROM flags (${tokens.slice(0, idx).join(" ")}) are not supported; pin the linux/amd64 manifest digest directly`);
+  }
+  const fromImage = tokens[idx] ?? "";
+  if (!fromImage || fromImage.includes("$")) {
+    throw new Error(`${taskId}: invalid or variable-expanded FROM image ${JSON.stringify(fromImage)}`);
+  }
+  const extraLines: string[] = [];
+  for (const ins of instructions) {
+    if (ins.keyword === "FROM") continue;
+    extraLines.push(...ins.rawLines);
+  }
+  return { fromImage, extraLines };
 }
 
 function explicitDockerWorkdir(dockerfile: string): string {
@@ -362,8 +458,8 @@ export function materializeMultiLang(
       throw new Error(`${task.id}: unit.json image.ref ${JSON.stringify(imageRef)} does not match o-frame.json digest ${task.digest}`);
     }
     const sourceDocker = readFileSync(join(src, "harbor", "environment", "Dockerfile"), "utf8");
-    const fromImg = baseImage(sourceDocker);
-    if (fromImg !== imageRef) throw new Error(`${task.id}: harbor/environment/Dockerfile FROM ${fromImg} differs from unit.json ${imageRef}`);
+    const parsedSource = parseSingleStageDockerfile(sourceDocker, task.id);
+    if (parsedSource.fromImage !== imageRef) throw new Error(`${task.id}: harbor/environment/Dockerfile FROM ${parsedSource.fromImage} differs from unit.json ${imageRef}`);
     const rebuildCmds = unit.commands?.rebuild ?? [];
     const testCmds = unit.commands?.test ?? [];
     const printCmds = unit.commands?.print ?? [];
@@ -406,7 +502,7 @@ export function materializeMultiLang(
       memory: tomlString(originalToml, "environment", "memory") ?? MULTILANG_RESOURCES.memory,
       storage: tomlString(originalToml, "environment", "storage") ?? MULTILANG_RESOURCES.storage,
     };
-    const extraDockerLines = sourceDocker.split("\n").filter((l) => l.trim() && !/^FROM\s/i.test(l.trim()));
+    const extraDockerLines = parsedSource.extraLines;
     const agentRuntimeCopy = rewriteTaskSetupWorkdir(opts.runtimeCopy, repoDir);
     const repoMarkerLines = `WORKDIR ${repoDir}\nENV LANEB_REPO_DIR=${repoDir}\nRUN printf '%s\\n' '${repoDir}' > /etc/laneb-repo-dir && printf '%s\\n' '${unit.base_commit}' > /etc/laneb-base-commit\n`;
 
@@ -457,12 +553,13 @@ export function materializeMultiLang(
     writeFileSync(
       join(dest, "tests", "Dockerfile"),
       [
+        ...MULTILANG_PY_FETCH_STAGE,
         `FROM ${imageRef}`,
         ...extraDockerLines,
+        "COPY --from=laneb-py-fetch /opt/laneb/python /opt/laneb/python",
         `WORKDIR ${repoDir}`,
         `ENV LANEB_REPO_DIR=${repoDir}`,
         `RUN printf '%s\\n' '${repoDir}' > /etc/laneb-repo-dir`,
-        "RUN command -v python3 >/dev/null 2>&1 || curl -LsSf https://astral.sh/uv/0.7.13/install.sh | sh",
         "RUN mkdir -p /logs /tests",
         `COPY ${copyList} /tests/`,
         "RUN chmod +x /tests/test.sh /tests/run_eval.sh",
@@ -487,8 +584,9 @@ export function materializeMultiLang(
       storage: tomlString(originalToml, "environment", "storage") ?? MULTILANG_RESOURCES.storage,
     };
     const docker = readFileSync(join(src, "environment", "Dockerfile"), "utf8");
+    const parsedDocker = parseSingleStageDockerfile(docker, task.id);
     const repoDir = explicitDockerWorkdir(docker) || "/testbed";
-    const fromImg = baseImage(docker);
+    const fromImg = parsedDocker.fromImage;
     let pinnedImage: string;
     if (fromImg.includes("@")) {
       if (!fromImg.endsWith("@" + task.digest)) {
@@ -499,7 +597,7 @@ export function materializeMultiLang(
       pinnedImage = `${fromImg.replace(/:[^:/]+$/, "")}@${task.digest}`;
     }
     const verifierSetup = [
-      ...docker.split("\n").filter((l) => l.trim() && !/^FROM\s/i.test(l.trim())),
+      ...parsedDocker.extraLines,
       `ENV LANEB_REPO_DIR=${repoDir}`,
       `RUN printf '%s\\n' '${repoDir}' > /etc/laneb-repo-dir`,
     ];
@@ -515,6 +613,17 @@ export function materializeMultiLang(
       verifierSetup,
       repoDir,
     });
+    const harborTestShPath = join(dest, "tests", "test.sh");
+    const harborTestSh = readFileSync(harborTestShPath, "utf8");
+    const requirePatchGuard = 'if [ ! -f /logs/artifacts/model.patch ]; then echo "laneb: missing /logs/artifacts/model.patch" >&2; exit 1; fi\n';
+    if (!harborTestSh.includes("if [ -s /logs/artifacts/model.patch ]; then")) {
+      throw new Error(`${task.id}: generated Harbor tests/test.sh missing model.patch apply block`);
+    }
+    writeFileSync(
+      harborTestShPath,
+      harborTestSh.replace("if [ -s /logs/artifacts/model.patch ]; then", requirePatchGuard + "if [ -s /logs/artifacts/model.patch ]; then"),
+      { mode: 0o755 },
+    );
     const payloadDigest = multiLangPayloadDigest(dest);
     if (opts.expectedPayloadDigest && payloadDigest !== opts.expectedPayloadDigest) {
       throw new Error(`${task.id}: canonical payload digest ${payloadDigest} differs from pinned ${opts.expectedPayloadDigest}`);
