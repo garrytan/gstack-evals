@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { contaminationSearch, formsOf, otherPattern, scanText } from "../../lanes/weekly-stable/arms.ts";
 import { main as weeklyMain, multiLangPinGate, planPinsGate, recordInput, resultsCheck, tableGate, type WeekFile } from "../../lanes/weekly-stable/cli.ts";
-import { CHANGE6, CHANGE8, MODELS, NEON_ENABLED, neonEnabled, NONE_TAR_SHA256, TASK_SETS, V2_TASKS, weekModels } from "../../lanes/weekly-stable/pins.ts";
+import { CHANGE6, CHANGE8, CHANGE9, MODELS, NEON_ENABLED, neonEnabled, NONE_TAR_SHA256, TASK_SETS, V2_TASKS, weekModels } from "../../lanes/weekly-stable/pins.ts";
 import { HARNESS_TASK_SETS, loadTaskSetFile, pinnedV2TaskSet, plannedMddPoints, profileFor, resolveMultiLangPins, taskSetOf, weekBase, weekPlan, weekSeed } from "../../lanes/weekly-stable/plan.ts";
 import { armIds, buildWeeklyTable, claudeWeeklyRow, owed, pilotCheck, reading, resultsMarkdown, weekRecord, type WeeklyRow } from "../../lanes/weekly-stable/read.ts";
 import { decide, type ShimOut } from "../../lanes/weekly-stable/resolve.ts";
@@ -232,18 +232,18 @@ function makeSmUnitFixture(
   return { dir, imageRef };
 }
 
-describe("pre-run change 8 bundle, pinned MultiLang v2 manifest, and Neon pins", () => {
-  test("CHANGE8 bundle, V2_TASKS pin, and front-matter digests match committed files", () => {
-    const readmePath = join(REPO, CHANGE8, "README.md");
-    const manifestPath = join(REPO, CHANGE8, "task-set-v2.json");
-    const generatorPath = join(REPO, CHANGE8, "multilang-v2.py");
-    const evalPlanPath = join(REPO, CHANGE8, "eval-plan.md");
+describe("pre-run change 9 bundle, oracle-verified MultiLang v2 manifest, and Neon pins", () => {
+  test("CHANGE9 bundle, V2_TASKS pin, front-matter digests, and CHANGE8 supersession match committed files", () => {
+    const readmePath = join(REPO, CHANGE9, "README.md");
+    const manifestPath = join(REPO, CHANGE9, "task-set-v2.json");
+    const generatorPath = join(REPO, CHANGE9, "multilang-v2.py");
+    const evalPlanPath = join(REPO, CHANGE9, "eval-plan.md");
     expect(existsSync(readmePath)).toBe(true);
     expect(existsSync(manifestPath)).toBe(true);
     expect(existsSync(generatorPath)).toBe(true);
     expect(existsSync(evalPlanPath)).toBe(true);
 
-    expect(V2_TASKS.file).toBe(CHANGE8 + "/task-set-v2.json");
+    expect(V2_TASKS.file).toBe(CHANGE9 + "/task-set-v2.json");
     expect(sha256File(manifestPath)).toBe(V2_TASKS.sha256);
     expect(TASK_SETS.v2.name).toBe("swerebench-multilang");
     expect((HARNESS_TASK_SETS as readonly string[]).includes("swerebench-multilang")).toBe(true);
@@ -252,6 +252,7 @@ describe("pre-run change 8 bundle, pinned MultiLang v2 manifest, and Neon pins",
     expect(readme).toContain(sha256File(manifestPath));
     expect(readme).toContain(sha256File(generatorPath));
     expect(readme).toContain(sha256File(evalPlanPath));
+    expect(readFileSync(join(REPO, CHANGE8, "README.md"), "utf8")).toContain("status: superseded");
   });
 
   test("NEON_ENABLED defaults to false while Neon model and OpenRouter identity are pinned", () => {
@@ -273,10 +274,10 @@ describe("pre-run change 8 bundle, pinned MultiLang v2 manifest, and Neon pins",
     });
   });
 
-  test("multilang-v2.py reproduces task-set-v2.json byte-for-byte and satisfies all balance, exclusion, and pool invariants", () => {
-    const gen = spawnSync("python3", [join(REPO, CHANGE8, "multilang-v2.py")], { cwd: REPO, encoding: "utf8" });
+  test("multilang-v2.py reproduces task-set-v2.json byte-for-byte and satisfies all oracle-pool, balance, exclusion, and repo-cap invariants", () => {
+    const gen = spawnSync("python3", [join(REPO, CHANGE9, "multilang-v2.py")], { cwd: REPO, encoding: "utf8" });
     expect(gen.status).toBe(0);
-    expect(gen.stdout).toBe(readFileSync(join(REPO, CHANGE8, "task-set-v2.json"), "utf8"));
+    expect(gen.stdout).toBe(readFileSync(join(REPO, CHANGE9, "task-set-v2.json"), "utf8"));
 
     const spec = pinnedV2TaskSet();
     expect(spec.id).toBe("v2");
@@ -313,8 +314,35 @@ describe("pre-run change 8 bundle, pinned MultiLang v2 manifest, and Neon pins",
       }
     }
 
+    const suDoc = JSON.parse(readFileSync(join(REPO, "wiki/plans/2026-11-21-geva-568-skill-pack-h2h-sol-particle-prereg/su-units.json"), "utf8")) as {
+      units: { id: string; kind: string; entry: string; recipe?: { kind?: string } }[];
+    };
+    const suOBugs = new Set(suDoc.units.filter((u) => u.kind === "O" && u.entry === "bug" && u.recipe?.kind === "sm-multilang").map((u) => u.id));
+    const core10Bugs = new Set(
+      readFileSync(join(REPO, "wiki/board/2026-12-02-core10-h124-bugfix-confirmation-results/scores.jsonl"), "utf8")
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l) as { unit: string; stratum: string; language: string })
+        .filter((r) => r.stratum === "multilang" && r.language !== "python")
+        .map((r) => r.unit),
+    );
+    const oracleKeptPool = new Set([...suOBugs, ...core10Bugs]);
+    const staticOfflineExclude = new Set([
+      "openai__codex-plugin-cc-83",
+      "cc65__cc65-2941",
+      "ninja-build__ninja-2749",
+      "apache__kvrocks-3084",
+      "cc65__cc65-2791",
+      "prometheus__alertmanager-4478",
+      "thlorenz__doctoc-328",
+      "RocketChat__Rocket.Chat.ReactNative-6382",
+    ]);
+
     const allIds = [...spec.run, ...spec.pilot];
     expect(new Set(allIds).size).toBe(123);
+    expect(new Set(spec.pilot.map((id) => pool.get(id)!.language)).size).toBe(3);
+    for (const pid of spec.pilot) expect(suOBugs.has(pid)).toBe(true);
+
     const langCounts = new Map<string, number>();
     const repoCounts = new Map<string, number>();
     for (const id of allIds) {
@@ -322,61 +350,76 @@ describe("pre-run change 8 bundle, pinned MultiLang v2 manifest, and Neon pins",
       expect(entry).toBeDefined();
       expect(entry!.entry).toBe("bug");
       expect(entry!.digest).toMatch(/^sha256:[0-9a-f]{64}$/);
+      expect(oracleKeptPool.has(id)).toBe(true);
+      expect(staticOfflineExclude.has(id)).toBe(false);
       expect(excluded.has(id)).toBe(false);
-      repoCounts.set(entry!.repo, (repoCounts.get(entry!.repo) ?? 0) + 1);
+      repoCounts.set(entry!.repo.toLowerCase(), (repoCounts.get(entry!.repo.toLowerCase()) ?? 0) + 1);
     }
     for (const id of spec.run) {
       const lang = pool.get(id)!.language;
       langCounts.set(lang, (langCounts.get(lang) ?? 0) + 1);
     }
-    expect(Object.fromEntries([...langCounts.entries()].sort())).toEqual({
-      c: 15,
-      cpp: 15,
-      csharp: 15,
-      go: 15,
-      java: 15,
-      js: 15,
-      rust: 15,
+    const wantRunLangs = {
+      c: 2,
+      cpp: 4,
+      csharp: 27,
+      go: 30,
+      java: 18,
+      js: 12,
+      rust: 12,
       ts: 15,
-    });
+    };
+    expect(Object.fromEntries([...langCounts.entries()].sort())).toEqual(wantRunLangs);
     for (let k = 0; k < 3; k++) {
       const partLangs = new Map<string, number>();
       for (const id of spec.run.slice(k * 40, (k + 1) * 40)) {
         const lang = pool.get(id)!.language;
         partLangs.set(lang, (partLangs.get(lang) ?? 0) + 1);
       }
-      expect([...partLangs.values()].every((n) => n === 5)).toBe(true);
+      expect((partLangs.get("c") ?? 0) + (partLangs.get("cpp") ?? 0)).toBe(2);
+      for (const [lang, total] of Object.entries(wantRunLangs)) {
+        if (lang === "c" || lang === "cpp") continue;
+        expect(partLangs.get(lang)).toBe(total / 3);
+      }
     }
     const lookLangs = new Map<string, number>();
     for (const id of spec.run.slice(0, spec.lookTasks)) {
       const lang = pool.get(id)!.language;
       lookLangs.set(lang, (lookLangs.get(lang) ?? 0) + 1);
     }
-    expect([...lookLangs.values()].every((n) => n === 7 || n === 8)).toBe(true);
+    expect(lookLangs.get("c")).toBe(1);
+    expect(lookLangs.get("cpp")).toBe(2);
+    for (const [lang, total] of Object.entries(wantRunLangs)) {
+      if (lang === "c" || lang === "cpp") continue;
+      const got = lookLangs.get(lang) ?? 0;
+      expect(got).toBeGreaterThanOrEqual(Math.floor(total / 2));
+      expect(got).toBeLessThanOrEqual(Math.ceil(total / 2));
+    }
     expect(Math.max(...repoCounts.values())).toBeLessThanOrEqual(3);
-    const measuredRepos = new Set(spec.run.map((id) => pool.get(id)!.repo));
-    const totalRepos = new Set(allIds.map((id) => pool.get(id)!.repo));
-    expect(measuredRepos.size).toBe(93);
-    expect(totalRepos.size).toBe(96);
+    const measuredRepos = new Set(spec.run.map((id) => pool.get(id)!.repo.toLowerCase()));
+    const totalRepos = new Set(allIds.map((id) => pool.get(id)!.repo.toLowerCase()));
+    expect(measuredRepos.size).toBe(88);
+    expect(totalRepos.size).toBe(90);
 
-    const change8Readme = readFileSync(join(REPO, CHANGE8, "README.md"), "utf8");
-    const change8Plan = readFileSync(join(REPO, CHANGE8, "eval-plan.md"), "utf8");
-    for (const doc of [change8Readme, change8Plan]) {
+    const change9Readme = readFileSync(join(REPO, CHANGE9, "README.md"), "utf8");
+    const change9Plan = readFileSync(join(REPO, CHANGE9, "eval-plan.md"), "utf8");
+    for (const doc of [change9Readme, change9Plan]) {
       expect(doc).toContain("SWE-bench-Live/MultiLang");
       expect(doc).toContain(MULTILANG_DATASET_REVISION);
-      expect(doc).toContain("93");
-      expect(doc).toContain("96");
+      expect(doc).toContain("88");
+      expect(doc).toContain("90");
       expect(doc).toContain("5.8");
     }
-    expect(change8Readme).toContain("MULTILANG_PAYLOAD_PINS");
-    expect(change8Readme).toContain("MULTILANG_PAYLOAD_PINS_SHA256");
-    expect(change8Readme).toContain("--export-multilang-pins");
-    expect(change8Readme).toContain("materialize-multilang.ts");
-    expect(change8Readme).not.toContain("SWEREBENCH_MULTILANG_DIGESTS");
-    expect(change8Readme).not.toContain("ALLOW_UNPINNED_MULTILANG_PAYLOADS");
+    expect(change9Readme).toContain("MULTILANG_PAYLOAD_PINS");
+    expect(change9Readme).toContain("MULTILANG_PAYLOAD_PINS_SHA256");
+    expect(change9Readme).toContain("--export-multilang-pins");
+    expect(change9Readme).toContain("materialize-multilang.ts");
+    expect(change9Readme).toContain("/proc/self/mountinfo");
+    expect(change9Readme).not.toContain("SWEREBENCH_MULTILANG_DIGESTS");
+    expect(change9Readme).not.toContain("ALLOW_UNPINNED_MULTILANG_PAYLOADS");
   });
 
-  test("resultsCheck selects CHANGE6 for Opus+Sol and CHANGE8 for Opus+Sol+Neon", () => {
+  test("resultsCheck selects CHANGE6 for Opus+Sol and CHANGE9 for Opus+Sol+Neon", () => {
     const tmp = mkdtempSync(join(tmpdir(), "w50-evalplan-"));
     try {
       const work = join(tmp, "work");
@@ -394,7 +437,7 @@ describe("pre-run change 8 bundle, pinned MultiLang v2 manifest, and Neon pins",
       expect(readFileSync(argsLog, "utf8")).toBe(join(REPO, CHANGE6, "eval-plan.md"));
 
       expect(resultsCheck(work, out, ["opus", "sol", "neon"])).toBe("pass");
-      expect(readFileSync(argsLog, "utf8")).toBe(join(REPO, CHANGE8, "eval-plan.md"));
+      expect(readFileSync(argsLog, "utf8")).toBe(join(REPO, CHANGE9, "eval-plan.md"));
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
@@ -915,7 +958,7 @@ describe("swerebench-multilang materializer and prepare-run wiring", () => {
 
       // 4. Embedded payload_digests in a v2 task-set manifest bind Profile.payloadPins and plan.inputs['week:multilang_payload_pins_sha256']
       const embeddedManifestPath = join(tmp, "embedded-v2.json");
-      const baseV2 = JSON.parse(readFileSync(join(REPO, CHANGE8, "task-set-v2.json"), "utf8"));
+      const baseV2 = JSON.parse(readFileSync(join(REPO, CHANGE9, "task-set-v2.json"), "utf8"));
       const allDigests: Record<string, string> = {};
       for (const id of [...baseV2.run, ...baseV2.pilot]) allDigests[id] = exportedDoc.payload_digests[id] ?? ("sha256:" + "a".repeat(64));
       writeFileSync(embeddedManifestPath, JSON.stringify({ ...baseV2, payload_digests: allDigests }, null, 2) + "\n");
@@ -1390,7 +1433,7 @@ describe("PR #529 Pass-2 deferred guards and v2 end-to-end pipeline", () => {
     expect(opusZero.none.pairs).toBe(0);
     expect(opusZero.flags.some((f) => f.includes("candidate minus none"))).toBe(false);
 
-    const w = makeWeek({ task_set: "v2", task_set_file: CHANGE8 + "/task-set-v2.json", task_set_sha256: spec.sha256 });
+    const w = makeWeek({ task_set: "v2", task_set_file: CHANGE9 + "/task-set-v2.json", task_set_sha256: spec.sha256 });
     const rec = weekRecord(
       [
         { model: "opus", r: opusZero },
@@ -1482,7 +1525,7 @@ describe("PR #529 Pass-2 deferred guards and v2 end-to-end pipeline", () => {
       mkdirSync(W, { recursive: true });
       const spec = pinnedV2TaskSet();
       const tars = { candidate: NONE_TAR_SHA256, stable: NONE_TAR_SHA256, none: NONE_TAR_SHA256 };
-      writeFileSync(join(W, "task-set.json"), readFileSync(join(REPO, CHANGE8, "task-set-v2.json")));
+      writeFileSync(join(W, "task-set.json"), readFileSync(join(REPO, CHANGE9, "task-set-v2.json")));
       const lookPinsSha = "a".repeat(64);
       const week = makeWeek({
         task_set: "v2",
@@ -1582,13 +1625,13 @@ describe("PR #529 Pass-2 deferred guards and v2 end-to-end pipeline", () => {
 
       // Missing pilot-task-set.json + explicit v2 with DIFFERENT sha256 -> refused
       const otherManifest = join(tmp, "other-v2.json");
-      const raw = JSON.parse(readFileSync(join(REPO, CHANGE8, "task-set-v2.json"), "utf8"));
+      const raw = JSON.parse(readFileSync(join(REPO, CHANGE9, "task-set-v2.json"), "utf8"));
       raw.mdd_points = 5.8;
       writeFileSync(otherManifest, JSON.stringify(raw, null, 2));
       expect(await weeklyMain(["pilot-report", pilotTable, "--work", pilotWork, "--task-set", "v2", "--task-set-file", otherManifest])).toBe(2);
 
       // Missing pilot-task-set.json + matching manifest -> passes!
-      expect(await weeklyMain(["pilot-report", pilotTable, "--work", pilotWork, "--task-set", "v2", "--task-set-file", join(REPO, CHANGE8, "task-set-v2.json")])).toBe(0);
+      expect(await weeklyMain(["pilot-report", pilotTable, "--work", pilotWork, "--task-set", "v2", "--task-set-file", join(REPO, CHANGE9, "task-set-v2.json")])).toBe(0);
 
       // Tampered pilot-task-set.json -> refused against plan.json's week:task_set_sha256
       writeFileSync(join(pilotWork, "pilot-task-set.json"), JSON.stringify({ task_set: "v2", task_set_file: "task-set.json", task_set_sha256: sha256File(otherManifest) }));
@@ -1609,7 +1652,7 @@ describe("PR #529 Pass-2 deferred guards and v2 end-to-end pipeline", () => {
     try {
       const spec = pinnedV2TaskSet();
       const customManifest = join(tmp, "v2-zero-none.json");
-      const raw = JSON.parse(readFileSync(join(REPO, CHANGE8, "task-set-v2.json"), "utf8"));
+      const raw = JSON.parse(readFileSync(join(REPO, CHANGE9, "task-set-v2.json"), "utf8"));
       raw.max_ungraded = { candidate: 36, stable: 36, none: 120 };
       writeFileSync(customManifest, JSON.stringify(raw, null, 2));
       const customSha = sha256File(customManifest);
@@ -1916,7 +1959,7 @@ describe("PR #529 Pass-2 deferred guards and v2 end-to-end pipeline", () => {
       mkdirSync(v2WeekDir, { recursive: true });
       mkdirSync(v2OtherWeekDir, { recursive: true });
 
-      const v2ManifestPath = join(REPO, CHANGE8, "task-set-v2.json");
+      const v2ManifestPath = join(REPO, CHANGE9, "task-set-v2.json");
       const v2ManifestSha = sha256File(v2ManifestPath);
       const v2ManifestRaw = JSON.parse(readFileSync(v2ManifestPath, "utf8"));
       // Second distinct v2 manifest sharing the EXACT same full-pool payload pins file
@@ -2533,7 +2576,7 @@ describe("PR #529 Pass-2 deferred guards and v2 end-to-end pipeline", () => {
         if (existsSync(f)) shaByArm[arm] = JSON.parse(readFileSync(f, "utf8")).tar.sha256;
         else { writeFileSync(f, JSON.stringify({ arm, tar: { sha256: stubShas[arm] } }) + "\n"); createdFiles.push(f); }
       }
-      const v2ManPath = join(REPO, CHANGE8, "task-set-v2.json");
+      const v2ManPath = join(REPO, CHANGE9, "task-set-v2.json");
       const v2ManSha = sha256File(v2ManPath);
       const pinsA = join(tmp, "pins-a.json");
       const pinsB = join(tmp, "pins-b.json");
@@ -2921,7 +2964,7 @@ describe("PR #529 Pass-2 deferred guards and v2 end-to-end pipeline", () => {
 
       // --- #4: tableGate enforces payload_pins_sha256 for MultiLang v2 weeks while leaving v1 unaffected ---
       const tars = { candidate: NONE_TAR_SHA256, stable: NONE_TAR_SHA256, none: NONE_TAR_SHA256 };
-      const v2ManPath = join(REPO, CHANGE8, "task-set-v2.json");
+      const v2ManPath = join(REPO, CHANGE9, "task-set-v2.json");
       const v2ManSha = sha256File(v2ManPath);
       const pinGood = "1".repeat(64);
       const pinOther = "2".repeat(64);
@@ -3405,7 +3448,7 @@ describe("PR #529 Pass-2 deferred guards and v2 end-to-end pipeline", () => {
       const tars4 = { candidate: NONE_TAR_SHA256, stable: NONE_TAR_SHA256, none: NONE_TAR_SHA256 };
       const v2Week4 = makeWeek({
         task_set: "v2",
-        task_set_file: join(REPO, CHANGE8, "task-set-v2.json"),
+        task_set_file: join(REPO, CHANGE9, "task-set-v2.json"),
         task_set_sha256: v2Spec.sha256,
         multilang_payload_pins_sha256: pinGood4,
         contamination: {},
@@ -3438,7 +3481,7 @@ describe("PR #529 Pass-2 deferred guards and v2 end-to-end pipeline", () => {
           createdFiles.push(f);
         }
       }
-      const v2ManPath3 = join(REPO, CHANGE8, "task-set-v2.json");
+      const v2ManPath3 = join(REPO, CHANGE9, "task-set-v2.json");
       const v2ManSha3 = sha256File(v2ManPath3);
       const pinsFile3 = join(tmp, "pilot-pins-3.json");
       writeFileSync(pinsFile3, JSON.stringify({ schema: 1, payload_digests: {} }, null, 2) + "\n");
@@ -3484,6 +3527,135 @@ describe("PR #529 Pass-2 deferred guards and v2 end-to-end pipeline", () => {
       expect(await weeklyMain(["pilot-report", tableNoRun3, "--work", pilotWork3])).toBe(0);
     } finally {
       for (const f of createdFiles) rmSync(f, { force: true });
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("ensure_clean_base and multiLangBaseResetScript exclude /proc/self/mountinfo mounts two-way", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "w50-mountinfo-"));
+    try {
+      const poolList = loadMultiLangPool(join(REPO, MULTILANG_POOL_FILE), MULTILANG_POOL_SHA256);
+      const task = poolList[0]!;
+      const srcRoot = join(tmp, "src");
+      const destDir = join(tmp, "mat");
+      const baseSha = "a".repeat(40);
+      makeSmUnitFixture(srcRoot, task, {
+        baseCommit: baseSha,
+        repoDir: "/testbed",
+        workDir: "/testbed",
+        oracle: { verdict: "kept", f2p: ["t::f2p"], stable: ["t::p2p"] },
+      });
+      materializeMultiLang(srcRoot, task, destDir, {
+        runtimeStages: "FROM scratch AS laneb-rt",
+        runtimeCopy: "WORKDIR /testbed",
+        network: "allowlist",
+      });
+      const gradePath = join(destDir, "tests", "grade.py");
+      expect(existsSync(gradePath)).toBe(true);
+
+      const setupRepo = (name: string) => {
+        const repo = join(tmp, name);
+        mkdirSync(repo, { recursive: true });
+        const git = (...args: string[]) => {
+          const r = spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd: repo, encoding: "utf8" });
+          expect(r.status).toBe(0);
+          return r.stdout.trim();
+        };
+        git("init", "-q");
+        writeFileSync(join(repo, "tracked.txt"), "base\n");
+        git("add", "tracked.txt");
+        git("commit", "-q", "-m", "base");
+        const head = git("rev-parse", "HEAD");
+        mkdirSync(join(repo, "mnt_tmp"));
+        mkdirSync(join(repo, "mnt_tmp_other"));
+        mkdirSync(join(repo, "nested/sub/vol[1]"), { recursive: true });
+        mkdirSync(join(repo, "nested/junk"), { recursive: true });
+        mkdirSync(join(repo, "mnt space"));
+        writeFileSync(join(repo, "mnt_tmp_other/bye.txt"), "bye\n");
+        writeFileSync(join(repo, "nested/sub/vol[1]/keep.txt"), "keep\n");
+        writeFileSync(join(repo, "nested/junk/bye.txt"), "bye\n");
+        writeFileSync(join(repo, "mnt space/keep.txt"), "keep\n");
+        writeFileSync(join(repo, "mnt_file"), "keep\n");
+        writeFileSync(join(repo, "stray.txt"), "bye\n");
+        return { repo, head };
+      };
+
+      for (const mode of ["py", "sh"] as const) {
+        // Positive: mounts under repo_dir (including symlinked path, spaces, glob chars, and file mounts) stay intact while non-mounted untracked files/dirs are cleaned.
+        const pos = setupRepo("pos-" + mode);
+        const linkPath = join(tmp, "link-" + mode);
+        symlinkSync(pos.repo, linkPath);
+        const miPos = join(tmp, "mi-pos-" + mode);
+        writeFileSync(
+          miPos,
+          [
+            "10 1 0:1 / / rw - overlay overlay rw",
+            `11 10 0:2 / ${pos.repo}/mnt_tmp rw - ext4 /dev/sda rw`,
+            `12 10 0:3 / ${pos.repo}/nested/sub/vol[1] rw - ext4 /dev/sda rw`,
+            `13 10 0:4 / ${pos.repo}/mnt\\040space rw - ext4 /dev/sda rw`,
+            `14 10 0:5 / ${pos.repo}/mnt_file rw - ext4 /dev/sda rw`,
+            `15 10 0:6 / ${pos.repo} rw - ext4 /dev/sda rw`,
+            "16 10 0:7 / /outside/mnt_tmp rw - ext4 /dev/sda rw",
+          ].join("\n") + "\n",
+        );
+        if (mode === "py") {
+          const r = spawnSync(
+            "python3",
+            [
+              "-c",
+              'import importlib.util, pathlib, sys; spec = importlib.util.spec_from_file_location("g", sys.argv[1]); mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); mod.ensure_clean_base(pathlib.Path(sys.argv[2]), sys.argv[3], pathlib.Path(sys.argv[4]))',
+              gradePath,
+              linkPath,
+              pos.head,
+              miPos,
+            ],
+            { encoding: "utf8" },
+          );
+          expect(r.status).toBe(0);
+        } else {
+          const r = spawnSync("/bin/sh", ["-c", multiLangBaseResetScript(linkPath, pos.head, miPos)], { encoding: "utf8" });
+          expect(r.status).toBe(0);
+        }
+        expect(existsSync(join(pos.repo, "mnt_tmp"))).toBe(true);
+        expect(existsSync(join(pos.repo, "nested/sub/vol[1]/keep.txt"))).toBe(true);
+        expect(existsSync(join(pos.repo, "mnt space/keep.txt"))).toBe(true);
+        expect(existsSync(join(pos.repo, "mnt_file"))).toBe(true);
+        expect(existsSync(join(pos.repo, "mnt_tmp_other"))).toBe(false);
+        expect(existsSync(join(pos.repo, "nested/junk"))).toBe(false);
+        expect(existsSync(join(pos.repo, "stray.txt"))).toBe(false);
+        expect(existsSync(join(pos.repo, "tracked.txt"))).toBe(true);
+
+        // Negative: without mountinfo entries under repo_dir, the same paths are cleaned by git clean -fdq.
+        const neg = setupRepo("neg-" + mode);
+        const miNeg = join(tmp, "mi-neg-" + mode);
+        writeFileSync(miNeg, "10 1 0:1 / / rw - overlay overlay rw\n16 10 0:7 / /outside/mnt_tmp rw - ext4 /dev/sda rw\n");
+        if (mode === "py") {
+          const r = spawnSync(
+            "python3",
+            [
+              "-c",
+              'import importlib.util, pathlib, sys; spec = importlib.util.spec_from_file_location("g", sys.argv[1]); mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); mod.ensure_clean_base(pathlib.Path(sys.argv[2]), sys.argv[3], pathlib.Path(sys.argv[4]))',
+              gradePath,
+              neg.repo,
+              neg.head,
+              miNeg,
+            ],
+            { encoding: "utf8" },
+          );
+          expect(r.status).toBe(0);
+        } else {
+          const r = spawnSync("/bin/sh", ["-c", multiLangBaseResetScript(neg.repo, neg.head, miNeg)], { encoding: "utf8" });
+          expect(r.status).toBe(0);
+        }
+        expect(existsSync(join(neg.repo, "mnt_tmp"))).toBe(false);
+        expect(existsSync(join(neg.repo, "nested/sub/vol[1]"))).toBe(false);
+        expect(existsSync(join(neg.repo, "mnt space"))).toBe(false);
+        expect(existsSync(join(neg.repo, "mnt_file"))).toBe(false);
+        expect(existsSync(join(neg.repo, "mnt_tmp_other"))).toBe(false);
+        expect(existsSync(join(neg.repo, "stray.txt"))).toBe(false);
+        expect(existsSync(join(neg.repo, "tracked.txt"))).toBe(true);
+      }
+    } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
   }, 30_000);

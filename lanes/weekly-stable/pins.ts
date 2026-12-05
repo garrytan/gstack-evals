@@ -15,13 +15,14 @@ export const CHANGE2 = "wiki/plans/2026-11-22-geva-573-weekly-stable-pre-run-cha
 export const CHANGE3 = "wiki/plans/2026-11-22-geva-573-weekly-stable-pre-run-change-3";
 export const CHANGE6 = "wiki/plans/2026-11-29-geva-612-weekly-stable-pre-run-change-6";
 export const CHANGE8 = "wiki/plans/2026-12-05-weekly-stable-pre-run-change-8";
+export const CHANGE9 = "wiki/plans/2026-12-05-weekly-stable-pre-run-change-9";
 
 // tasks.txt: 80 "run" lines in run order, then the three "pilot" lines. s390-tasks.txt: all 130 in run order, its first 80
-// the run lines. task-set-v2.json: 120 stratified MultiLang bug tasks + 3 pilot tasks. All checked against these digests
+// the run lines. task-set-v2.json: 120 oracle-verified MultiLang bug tasks + 3 pilot tasks. All checked against these digests
 // and their bundles' front matter.
 export const TASKS = { file: PREREG + "/tasks.txt", sha256: "ea4f2f65f90a1f06f18c3c4c6d5a98d0313c7f9f733ac1ac1c7ea70e88ec4e86", run: 80, pilot: 3 } as const;
 export const S390_TASKS = { file: CHANGE1 + "/s390-tasks.txt", sha256: "09e92ddec3ac05c92414cc66b8bf88271e9f820ab55db811b17ceeeeb4abd79e", tasks: 130 } as const;
-export const V2_TASKS = { file: CHANGE8 + "/task-set-v2.json", sha256: "23161bf1c7bc254c2da0539713b152c341f9cd973aaf6a4f66a946278e036fd1", tasks: 120, pilot: 3 } as const;
+export const V2_TASKS = { file: CHANGE9 + "/task-set-v2.json", sha256: "de85339f50f612d3d9131e9c9fb5bfef6329812694b78eb0e01a86e5c8f71c8a", tasks: 120, pilot: 3 } as const;
 export const TASK_SET = { name: "swerebench-r3a4", record: "v1", area: "python-bugfix" } as const;
 
 export type TaskSetId = "v1" | "v2";
