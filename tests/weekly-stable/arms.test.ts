@@ -42,7 +42,7 @@ describe("a built tree's checks", () => {
     mkdirSync(g, { recursive: true }); mkdirSync(join(d, ".gstack"));
     git(g, "init", "-q"); writeFileSync(join(g, "VERSION"), "1.0.0\n"); git(g, "add", "-A"); git(g, "commit", "-qm", "one");
     writeFileSync(join(d, ".claude/settings.json"), JSON.stringify({ hooks: { UserPromptSubmit: [{ hooks: [{ command: "/root/.claude/skills/gstack/hosts/claude/hooks/skill-route-hook", timeout: 5 }], _gstack_source: "gstack-skill-route" }] } }));
-    writeFileSync(join(d, ".gstack/config.yaml"), "update_check: false\nrouting_declined: true\n");
+    writeFileSync(join(d, ".gstack/config.yaml"), "update_check: false\nrouting_declined: true\nauto_escalate: off\n");
     for (const m of [".activated", ".completeness-intro-seen", ".feature-prompted-model-overlay", ".first-loop-tip-shown", ".proactive-prompted", ".telemetry-prompted"]) writeFileSync(join(d, ".gstack", m), "");
     return { d, g, sha: git(g, "rev-parse", "HEAD").stdout.trim() };
   };

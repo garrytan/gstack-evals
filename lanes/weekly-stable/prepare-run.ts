@@ -1,39 +1,54 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
-// The weekly stable number's prepare step for Sol's parts (pre-run change 6), which L1's part machinery runs for each Sol part,
-// relaunch and attempt 2 (plan.ts names it as a Sol item's prepareRun): B2's Codex prepare (lanes/test-first/prepare-run.ts)
-// with the weekly arms in place of B2's.
-// - Lane B's prepare-run.ts runs with the same arguments and env, plus part R's task setup (B1's lines plus Codex 0.170.0).
-// - proxy.json becomes B2's (lanes/test-first/proxy.json: the OpenAI Responses route for gpt-6.2-sol), and the manifest records
-//   its digest, the host and the Codex pins.
-// - Each job.json agent becomes B2's Codex agent (laneb_b2_codex.py; no told skill, so Lane B's Codex agent's prompt). Claude
-//   Code's own kwargs go; the session's Codex argv, resume argv and env are B2's codexSession: gpt-6.2-sol at effort low,
-//   allow_login_shell off, and in the gstack arms only, the hook-trust bypass (--dangerously-bypass-hook-trust) and
-//   GSTACK_SESSION_KIND=unattended. The gstack pin is the arm manifest's own sha, this week's.
+// The weekly stable number's prepare step for every weekly wing (Opus, Sol, and Neon), which L1's part machinery runs for
+// each part, relaunch and attempt 2 (plan.ts names it as every weekly item's prepareRun):
+// - Lane B's prepare-run.ts runs with the same arguments and env (for Sol, plus part R's Codex 0.170.0 task setup).
+// - proxy.json is generated from lanes/weekly-stable/proxy.ts (derived directly from src/runner/pricing/prices.ts), carrying
+//   only the route and model entry that wing needs so launch.sh ships only that wing's API key.
+// - Every job.json agent is unpinned from frozen laneb_agent.py / laneb_b2_codex.py and rewritten to the weekly-stable
+//   eval-subject-immune agents in quick/laneb/runner/agent/laneb_weekly.py (laneb-weekly-claude for Opus and OpenRouter Neon;
+//   laneb-weekly-codex for Sol in Codex CLI at effort high via src/adapters/codex/driver.ts codexArgs/codexEnv).
 //   bun lanes/weekly-stable/prepare-run.ts <run dir> <job name> <models csv> <arms csv> <arm tar dir> <attempts> <concurrent>
-import { copyFileSync, readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { AGENT, codexSession } from "../test-first/prepare-run.ts";
+import { codexArgs, codexEnv } from "../../src/adapters/codex/driver.ts";
 import { CODEX_BIN, CODEX_HOME, HOSTS, QUESTION_REPLY, sha256 } from "../test-first/pins.ts";
-import { armOfLabel, CODEX, MODELS, REPO, WEEKLY } from "./pins.ts";
-import { SOL_PROXY } from "./plan.ts";
+import { PROXY_SLOT } from "../test-first/prepare-run.ts";
+import { armOfLabel, CODEX, MODEL_KEYS, MODELS, REPO, WEEKLY, WEEKLY_CLAUDE_AGENT, WEEKLY_CODEX_AGENT, type ModelKey } from "./pins.ts";
+import { weeklyProxyConfig } from "./proxy.ts";
 
 const DROP = ["max_output_tokens", "sdk_max_turns", "system_prompt", "gstack_hooks", "told_skill"];
 const KEEP = ["skip_install", "arm", "arm_tar", "arm_sha256", "upstream_model", "session_cap_usd", "persona_path", "wrapper_path", "session_kind", "closing_line", "strip_snapshot", "repo_dir"];
 const prepErr = (m: string): never => { throw new Error("E_WEEKLY_PREPARE " + m); };
 type Manifest = { gstack?: { sha: string } | null; tree: { digest: string }; prompt_input?: { sha256: string } };
 
-/** One Lane B agent entry as B2's Codex agent for a weekly Sol arm, with the arm manifest's records. */
+/** Resolves a model id from cells.*.json to its weekly wing key. */
+export function modelKeyOfId(modelId: string): ModelKey {
+  const key = MODEL_KEYS.find((k) => MODELS[k].id === modelId);
+  return key ?? prepErr("this prepare step runs weekly models only (" + MODEL_KEYS.map((k) => MODELS[k].id).join(", ") + "), not " + modelId);
+}
+
+/** Sol's Codex CLI argv, resume argv and env built directly from the shared Codex driver at Sol's pinned effort (high). */
+export function weeklyCodexSession(gstack: boolean, effort: string = MODELS.sol.effort) {
+  const o = { model: MODELS.sol.id, provider: "openai" as const, proxy: { baseUrl: "http://__GATEWAY__:8787", slot: PROXY_SLOT, token: "" }, effort, settings: { allow_login_shell: false }, hookTrust: gstack };
+  return {
+    argv: codexArgs(o),
+    resume: codexArgs(o, "__THREAD__"),
+    env: codexEnv({ proxy: { ...o.proxy, token: "__SESSION_TOKEN__" }, ...(gstack ? { sessionKind: "unattended" as const } : {}) }),
+  };
+}
+
+/** One Lane B agent entry rewritten to the unpinned eval-subject-immune weekly Codex agent for a weekly Sol arm. */
 export function codexAgent(agent: { name: string; import_path: string; kwargs: Record<string, unknown> }, manifest: Manifest) {
   const k = agent.kwargs, a = armOfLabel(String(k.arm ?? ""));
-  if (!a || a.model !== "sol") prepErr("job.json names arm " + JSON.stringify(k.arm) + ", not one of the weekly Sol arms");
+  if (!a || a.model !== "sol") return prepErr("job.json names arm " + JSON.stringify(k.arm) + ", not one of the weekly Sol arms");
   const extra = Object.keys(k).filter((x) => !KEEP.includes(x) && !DROP.includes(x));
-  if (extra.length) prepErr("the " + k.arm + " agent carries kwargs B2's Codex agent does not take: " + extra.join(", "));
+  if (extra.length) prepErr("the " + k.arm + " agent carries kwargs the weekly Codex agent does not take: " + extra.join(", "));
   if (k.told_skill) prepErr(k.arm + " is told skill " + JSON.stringify(k.told_skill) + "; no weekly arm types a skill");
-  const gstack = a!.arm !== "none";
+  const gstack = a.arm !== "none";
   if (gstack && !manifest.gstack?.sha) prepErr(k.arm + "'s manifest pins no gstack sha");
-  const s = codexSession(gstack);
+  const s = weeklyCodexSession(gstack);
   return {
-    ...agent, name: AGENT.name, import_path: AGENT.import_path,
+    ...agent, name: WEEKLY_CODEX_AGENT.name, import_path: WEEKLY_CODEX_AGENT.import_path,
     kwargs: {
       ...Object.fromEntries(KEEP.filter((x) => x in k).map((x) => [x, k[x]])),
       codex_bin: CODEX_BIN, codex_argv: s.argv, codex_resume_argv: s.resume, codex_env: s.env, codex_home: CODEX_HOME, hook_trust: gstack,
@@ -42,25 +57,85 @@ export function codexAgent(agent: { name: string; import_path: string; kwargs: R
   };
 }
 
-/** Rewrite a prepared Sol run dir: its proxy config, its agents and its manifest record. */
-export function solRun(run: string, manifests = join(REPO, "quick/laneb", WEEKLY.armManifests)) {
-  copyFileSync(SOL_PROXY, join(run, "proxy.json"));
+/** One Lane B agent entry rewritten to the unpinned eval-subject-immune weekly Claude Code agent for an Opus or OpenRouter Neon arm. */
+export function claudeAgent(agent: { name: string; import_path: string; kwargs: Record<string, unknown> }, expectedModel: "opus" | "neon") {
+  const k = agent.kwargs, a = armOfLabel(String(k.arm ?? ""));
+  if (!a || a.model !== expectedModel) prepErr("job.json names arm " + JSON.stringify(k.arm) + ", not one of the weekly " + expectedModel + " arms");
+  if (k.told_skill) prepErr(k.arm + " is told skill " + JSON.stringify(k.told_skill) + "; no weekly arm types a skill");
+  return {
+    ...agent,
+    name: WEEKLY_CLAUDE_AGENT.name,
+    import_path: WEEKLY_CLAUDE_AGENT.import_path,
+  };
+}
+
+/** Rewrite a prepared weekly run dir for any wing: dynamic proxy.json from prices.ts, eval-subject-immune weekly agents, and manifest metadata. */
+export function weeklyRun(run: string, model: ModelKey, manifests = join(REPO, "quick/laneb", WEEKLY.armManifests)) {
+  const proxyJson = JSON.stringify(weeklyProxyConfig(model), null, 2) + "\n";
+  writeFileSync(join(run, "proxy.json"), proxyJson);
   const job = JSON.parse(readFileSync(join(run, "job.json"), "utf8"));
-  job.agents = job.agents.map((x: any) => codexAgent(x, JSON.parse(readFileSync(join(manifests, String(x.kwargs?.arm) + ".json"), "utf8"))));
+  if (model === "sol") {
+    job.agents = job.agents.map((x: any) => codexAgent(x, JSON.parse(readFileSync(join(manifests, String(x.kwargs?.arm) + ".json"), "utf8"))));
+  } else {
+    job.agents = job.agents.map((x: any) => claudeAgent(x, model));
+  }
   writeFileSync(join(run, "job.json"), JSON.stringify(job, null, 2) + "\n");
   const m = JSON.parse(readFileSync(join(run, "manifest.json"), "utf8"));
   m.proxy_config_sha256 = sha256(readFileSync(join(run, "proxy.json")));
-  m.weekly_sol = { host: "codex", proxy_config: "lanes/test-first/proxy.json", task_setup_sha256: HOSTS.codex.taskSetup.sha256, agent: AGENT.import_path, codex: CODEX.version, codex_bin: CODEX_BIN, model: MODELS.sol.id, effort: MODELS.sol.effort, question_reply_sha256: sha256(QUESTION_REPLY) };
+  const M = MODELS[model];
+  const agentImport = model === "sol" ? WEEKLY_CODEX_AGENT.import_path : WEEKLY_CLAUDE_AGENT.import_path;
+  m.weekly = {
+    wing: model,
+    model: M.id,
+    host: M.host,
+    route: M.route,
+    ...(M.providerPin ? { provider: M.providerPin } : {}),
+    effort: M.effort,
+    agent: agentImport,
+    eval_subject_immunity: true,
+    auto_escalate: "off",
+    proxy_config: "lanes/weekly-stable/proxy.ts",
+  };
+  if (model === "sol") {
+    m.weekly_sol = {
+      host: "codex",
+      proxy_config: "lanes/weekly-stable/proxy.ts",
+      task_setup_sha256: HOSTS.codex.taskSetup.sha256,
+      agent: WEEKLY_CODEX_AGENT.import_path,
+      codex: CODEX.version,
+      codex_bin: CODEX_BIN,
+      model: MODELS.sol.id,
+      effort: MODELS.sol.effort,
+      question_reply_sha256: sha256(QUESTION_REPLY),
+    };
+  }
+  if (model === "neon") {
+    m.weekly_neon = {
+      host: "claude-code",
+      route: MODELS.neon.route,
+      provider: MODELS.neon.providerPin,
+      proxy_config: "lanes/weekly-stable/proxy.ts",
+      agent: WEEKLY_CLAUDE_AGENT.import_path,
+      model: MODELS.neon.id,
+      effort: MODELS.neon.effort,
+    };
+  }
   writeFileSync(join(run, "manifest.json"), JSON.stringify(m, null, 2) + "\n");
 }
+
+/** Backwards-compatible alias rewriting a prepared Sol run dir. */
+export const solRun = (run: string, manifests = join(REPO, "quick/laneb", WEEKLY.armManifests)) => weeklyRun(run, "sol", manifests);
 
 if (import.meta.main) {
   const args = Bun.argv.slice(2);
   if (args.length !== 7) prepErr("usage: prepare-run.ts <run dir> <job name> <models csv> <arms csv> <arm tar dir> <attempts> <concurrent>");
-  if (args[2] !== MODELS.sol.id) prepErr("this prepare step runs Sol's parts only, not " + args[2]);
-  const env = { ...process.env, TASK_SETUP: HOSTS.codex.taskSetup.file, TASK_SETUP_SHA256: HOSTS.codex.taskSetup.sha256 } as Record<string, string>;
+  const model = modelKeyOfId(args[2]!);
+  const env = {
+    ...process.env,
+    ...(model === "sol" ? { TASK_SETUP: HOSTS.codex.taskSetup.file, TASK_SETUP_SHA256: HOSTS.codex.taskSetup.sha256 } : {}),
+  } as Record<string, string>;
   const r = Bun.spawnSync([process.execPath, process.env.WEEKLY_LANEB_PREPARE ?? join(REPO, "quick/laneb/runner/prepare-run.ts"), ...args], { env, stdout: "inherit", stderr: "inherit" });
   if (r.exitCode !== 0) process.exit(r.exitCode ?? 1);
-  solRun(resolve(args[0]!));
-  console.log(resolve(args[0]!) + ": the weekly Sol part on lanes/test-first/proxy.json and B2's Codex agent");
+  weeklyRun(resolve(args[0]!), model);
+  console.log(resolve(args[0]!) + ": the weekly " + model + " part on lanes/weekly-stable/proxy.ts and " + (model === "sol" ? WEEKLY_CODEX_AGENT.name : WEEKLY_CLAUDE_AGENT.name));
 }

@@ -1,19 +1,20 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
-// A week's plan, items and money (lanes/weekly-stable/README.md, steps 4 and 5): the frozen task lists, the week's seed, the
-// parts (the smoke, then S390's three parts of whole tasks, for each model), the launcher profile on L1's host and part
-// machinery (Sol's parts on B2's Codex prepare step and proxy routes, pre-run change 6), the projections, the approval row and
-// the launch guard.
+// A week's plan, items and money (lanes/weekly-stable/README.md, steps 4 and 5): the frozen v1 task lists and pluggable
+// v2 task-set manifests, the week's seed, the parts (the smoke, then the run's three parts of whole tasks, for each model),
+// the launcher profile on L1's host and part machinery (all weekly models on lanes/weekly-stable/prepare-run.ts and
+// lanes/weekly-stable/proxy-routes.json), the projections, the approval row and the launch guard.
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { hostTtlHours, itemCheck, L1, plannedCells, prefixOf, relaunchRects, seeded, type ItemDef, type PartPlan, type Profile } from "../../quick/laneb/l1/l1.ts";
 import { appendRow, fromMicros, Ledger, readRows, toMicros, type Row } from "../../quick/laneb/runner/ledger.ts";
 import { blockUsd } from "../delivery-route/money.ts";
 import { frontMatterDigests, sha256, TASK_SETUP } from "../delivery-route/pins.ts";
-import { armOfLabel, CHANGE1, CHANGE6, isPilot, isWeeklyArm, labelsOf, MODELS, modelOfItem, PART_CAPS, PILOTS, PREREG, REPO, S390, S390_TASKS, specOf, TASK_SET, TASKS, WEEK_ITEM, weekStop, WEEKLY, WEEKLY_ARM_NAMES, wingPaid, type ModelKey, type WeeklyArm } from "./pins.ts";
+import { armOfLabel, CHANGE1, CHANGE6, isPilot, isTaskSetId, isWeeklyArm, labelsOf, MODELS, modelOfItem, PART_CAPS, PILOTS, PREREG, REPO, S390, S390_TASKS, specOf, tarNameOf, TASK_SET, TASK_SETS, TASKS, WEEK_ITEM, weekStop, WEEKLY, WEEKLY_ARM_NAMES, wingPaid, type ModelKey, type TaskSetId, type WeeklyArm } from "./pins.ts";
 
 const pinErr = (m: string): never => { throw new Error("E_WEEKLY_PIN " + m); };
 const usage = (m: string): never => { throw new Error("E_USAGE " + m); };
+const TASK_ID = /^.+?__.+-\d+$/;
 
 /** The week's seed: the first 4 bytes of SHA-256 of the UTC date string (YYYY-MM-DD), read big-endian (pre-run change 2). */
 export const weekSeed = (date: string) => createHash("sha256").update(date, "utf8").digest().readUInt32BE(0);
@@ -28,23 +29,23 @@ export function isoWeek(date: string) {
 }
 /** A week's base name, ws-<date> or ws-<date>-r<n>; part k's item is the base plus -<k>. */
 export const weekBase = (date: string, remeasure = 0) => "ws-" + date + (remeasure ? "-r" + remeasure : "");
-/** A model's three part items: ws-<date>-<k> for Opus, ws-<date>-sol-<k> for Sol. */
-export const itemsOf = (base: string, m: ModelKey) => [1, 2, 3].map((k) => base + (m === "sol" ? "-sol-" : "-") + k);
-/** Every part item of the week's models, Opus's first. */
+/** A model's three part items: ws-<date>-<k> for Opus, ws-<date>-sol-<k> for Sol, ws-<date>-neon-<k> for Neon. */
+export const itemsOf = (base: string, m: ModelKey) => [1, 2, 3].map((k) => base + (m === "opus" ? "-" : "-" + m + "-") + k);
+/** Every part item of the week's models, in model order. */
 export const partItems = (base: string, models: readonly ModelKey[] = ["opus"]) => models.flatMap((m) => itemsOf(base, m));
-export const partOf = (item: string) => Number(WEEK_ITEM.exec(item)?.[4] ?? usage("unknown item " + item + "; ws-<YYYY-MM-DD>[-r<n>]-[sol-]<1|2|3>, " + PILOTS.opus.item + " or " + PILOTS.sol.item));
-export const baseOf = (item: string) => item.replace(/-(sol-)?[1-3]$/, "");
-/** A week part item's work dir beside week.json: p<k> for Opus, s<k> for Sol. */
+export const partOf = (item: string) => Number(WEEK_ITEM.exec(item)?.[4] ?? usage("unknown item " + item + "; ws-<YYYY-MM-DD>[-r<n>]-[sol-|neon-]<1|2|3>, " + PILOTS.opus.item + ", " + PILOTS.sol.item + " or " + PILOTS.neon.item));
+export const baseOf = (item: string) => item.replace(/-(sol-|neon-)?[1-3]$/, "");
+/** A week part item's work dir beside week.json: p<k> for Opus, s<k> for Sol, n<k> for Neon. */
 export const dirOf = (item: string) => MODELS[modelOfItem(item)].dir + partOf(item);
-/** A part name in a model's items: Sol's take sol- so one table of both models never mixes their parts. */
-export const partNameOf = (m: ModelKey, name: string) => (m === "sol" ? "sol-" + name : name);
+/** A part name in a model's items: non-Opus models prefix <model>- so one table of multiple models never mixes their parts. */
+export const partNameOf = (m: ModelKey, name: string) => (m === "opus" ? name : m + "-" + name);
 
 function bundleText(file: string, want: string, repo = REPO): string {
   const text = readFileSync(join(repo, file), "utf8"), dir = file.slice(0, file.lastIndexOf("/")), name = file.slice(file.lastIndexOf("/") + 1);
   if (sha256(text) !== want || frontMatterDigests(readFileSync(join(repo, dir, "README.md"), "utf8")).get(name) !== want) pinErr(file + " is not the frozen list (sha256 " + want + ")");
   return text;
 }
-/** S390's 130 tasks in run order, its first 80 the preregistration's run lines; and the three pilot tasks. */
+/** S390's 130 v1 tasks in run order, its first 80 the preregistration's run lines; and the three pilot tasks. */
 export function taskLists(repo = REPO): { run: string[]; pilot: string[] } {
   const lines = bundleText(TASKS.file, TASKS.sha256, repo).split("\n").filter(Boolean).map((l) => l.split(" "));
   const run80 = lines.filter((l) => l[0] === "run").map((l) => l[1]!), pilot = lines.filter((l) => l[0] === "pilot").map((l) => l[1]!);
@@ -54,10 +55,102 @@ export function taskLists(repo = REPO): { run: string[]; pilot: string[] } {
   if (pilot.some((t) => run.includes(t))) pinErr("a pilot task is one of the 130");
   return { run, pilot };
 }
-/** S390's parts: whole tasks in run order, 44, 43 and 43, from the tasks the contamination check left. */
-export function partTasks(run: string[]): string[][] {
-  const base = Math.floor(run.length / S390.parts), extra = run.length % S390.parts, out: string[][] = [];
-  for (let i = 0, at = 0; i < S390.parts; i++) { const n = base + (i < extra ? 1 : 0); out.push(run.slice(at, at + n)); at += n; }
+
+/** On-disk JSON manifest for a pluggable weekly task set (v2+). */
+export type TaskSetManifest = {
+  schema: 1;
+  id: TaskSetId;
+  record: string;
+  harness_task_set: string;
+  area: string;
+  run: string[];
+  pilot: string[];
+  strata?: Record<string, string>;
+  look_tasks?: number;
+  parts?: number;
+  max_dropped?: number;
+  max_ungraded?: Record<WeeklyArm, number>;
+};
+export type TaskSetSpec = {
+  id: TaskSetId;
+  record: string;
+  harnessTaskSet: string;
+  area: string;
+  run: string[];
+  pilot: string[];
+  strata?: Record<string, string>;
+  lookTasks: number;
+  parts: number;
+  maxDropped: number;
+  maxUngraded: Record<WeeklyArm, number>;
+  file?: string;
+  sha256?: string;
+};
+
+/** Loads and validates a pluggable v2 (or v1) task-set manifest JSON file. */
+export function loadTaskSetFile(file: string): TaskSetSpec {
+  if (!existsSync(file)) pinErr("task_set manifest does not exist: " + file);
+  const raw = readFileSync(file, "utf8");
+  let m: TaskSetManifest;
+  try { m = JSON.parse(raw); } catch { return pinErr("task_set manifest " + file + " is not valid JSON"); }
+  if (!m || typeof m !== "object" || m.schema !== 1) pinErr(file + ": schema must be 1");
+  if (typeof m.id !== "string" || !isTaskSetId(m.id)) pinErr(file + ": id must be v1 or v2, not " + JSON.stringify(m.id));
+  if (typeof m.record !== "string" || !m.record.trim()) pinErr(file + ": record must be a non-empty string");
+  if (typeof m.harness_task_set !== "string" || !m.harness_task_set.trim()) pinErr(file + ": harness_task_set must be a non-empty string");
+  if (typeof m.area !== "string" || !m.area.trim()) pinErr(file + ": area must be a non-empty string");
+  if (!Array.isArray(m.run) || !m.run.length || !m.run.every((x) => typeof x === "string" && TASK_ID.test(x))) pinErr(file + ": run must be a non-empty array of owner__repo-N task ids");
+  if (!Array.isArray(m.pilot) || !m.pilot.length || !m.pilot.every((x) => typeof x === "string" && TASK_ID.test(x))) pinErr(file + ": pilot must be a non-empty array of owner__repo-N task ids");
+  if (new Set(m.run).size !== m.run.length) pinErr(file + ": run holds duplicate task ids");
+  if (new Set(m.pilot).size !== m.pilot.length) pinErr(file + ": pilot holds duplicate task ids");
+  if (m.pilot.some((t) => m.run.includes(t))) pinErr(file + ": a pilot task appears in run");
+  if (m.strata !== undefined) {
+    if (!m.strata || typeof m.strata !== "object" || Array.isArray(m.strata)) pinErr(file + ": strata must be a map of task_id -> area");
+    const runSet = new Set(m.run);
+    for (const [k, v] of Object.entries(m.strata)) {
+      if (!runSet.has(k)) pinErr(file + ": strata names task " + k + " which is not in run");
+      if (typeof v !== "string" || !v.trim()) pinErr(file + ": strata[" + k + "] must be a non-empty string");
+    }
+  }
+  const parts = m.parts ?? S390.parts;
+  if (!Number.isInteger(parts) || parts < 1 || parts > S390.parts) pinErr(file + ": parts must be 1.." + S390.parts);
+  const lookTasks = m.look_tasks ?? Math.floor(m.run.length / 2);
+  if (!Number.isInteger(lookTasks) || lookTasks < 1 || lookTasks > m.run.length) pinErr(file + ": look_tasks must be 1.." + m.run.length);
+  const maxDropped = m.max_dropped ?? Math.max(1, Math.floor(m.run.length * 0.1));
+  const maxUngraded: Record<WeeklyArm, number> = m.max_ungraded ?? {
+    candidate: Math.max(1, Math.floor(m.run.length * 3 * 0.1)),
+    stable: Math.max(1, Math.floor(m.run.length * 3 * 0.1)),
+    none: Math.max(1, Math.floor(m.run.length * 0.1)),
+  };
+  return {
+    id: m.id, record: m.record, harnessTaskSet: m.harness_task_set, area: m.area,
+    run: m.run, pilot: m.pilot, ...(m.strata ? { strata: m.strata } : {}),
+    lookTasks, parts, maxDropped, maxUngraded, file, sha256: sha256(raw),
+  };
+}
+
+/** Resolves a week's active task set: frozen v1 by default, or validated v2 manifest when task_set is "v2". */
+export function taskSetOf(week?: { task_set?: TaskSetId; task_set_file?: string | null; task_set_sha256?: string | null } | null, repo = REPO): TaskSetSpec {
+  const id: TaskSetId = week?.task_set ?? "v1";
+  if (id === "v1") {
+    const { run, pilot } = taskLists(repo);
+    return {
+      id: "v1", record: TASK_SETS.v1.record, harnessTaskSet: TASK_SETS.v1.name, area: TASK_SETS.v1.area,
+      run, pilot, lookTasks: TASK_SETS.v1.lookTasks, parts: S390.parts,
+      maxDropped: TASK_SETS.v1.maxDropped, maxUngraded: { ...TASK_SETS.v1.maxUngraded },
+    };
+  }
+  const file = week?.task_set_file ?? process.env[WEEKLY.taskSetFileEnv] ?? "";
+  if (!file) pinErr("task_set " + id + " requires --task-set-file <manifest.json> (or " + WEEKLY.taskSetFileEnv + ")");
+  const spec = loadTaskSetFile(file);
+  if (spec.id !== id) pinErr(file + ": manifest id is " + spec.id + ", not " + id);
+  if (week?.task_set_sha256 && spec.sha256 !== week.task_set_sha256) pinErr(file + ": sha256 " + spec.sha256 + " does not match week.json's " + week.task_set_sha256);
+  return spec;
+}
+
+/** Splits kept tasks into parts in run order (S390 default: 3 parts of 44, 43 and 43). */
+export function partTasks(run: string[], parts: number = S390.parts): string[][] {
+  const base = Math.floor(run.length / parts), extra = run.length % parts, out: string[][] = [];
+  for (let i = 0, at = 0; i < parts; i++) { const n = base + (i < extra ? 1 : 0); out.push(run.slice(at, at + n)); at += n; }
   return out.filter((x) => x.length);
 }
 
@@ -92,20 +185,23 @@ export function projection(item: string, parts: PartPlan[]) {
   return { sessions: proj.reduce((x, p) => x + p.sessions, 0), expected, parallel: parallelUsd(item, parts), vm, cap: capOf(item) };
 }
 
-export type WeekState = { date: string; base: string; seed: number; candidate: string; stable: string; stable_tag: string; dropped: string[]; models?: ModelKey[] };
+export type WeekState = { date: string; base: string; seed: number; candidate: string; stable: string; stable_tag: string; dropped: string[]; models?: ModelKey[]; task_set?: TaskSetId; task_set_file?: string | null; task_set_sha256?: string | null };
 /** The models a week runs: those resolve recorded, Opus alone for a week resolved before pre-run change 6. */
 export const modelsOf = (w: { models?: ModelKey[] } | null) => w?.models ?? (["opus"] as ModelKey[]);
-/** Sol's prepare step (prepare-run.ts beside this file: B2's Codex agent and task setup) and B2's proxy routes. */
-export const SOL_PREPARE = join(REPO, "lanes/weekly-stable/prepare-run.ts");
-export const SOL_PROXY = join(REPO, "lanes/test-first/proxy.json");
+/** The unified weekly prepare step (unpinned eval-subject-immune weekly agents + dynamic proxy.json) and static route map for host-up key selection. */
+export const WEEKLY_PREPARE = join(REPO, "lanes/weekly-stable/prepare-run.ts");
+export const WEEKLY_PROXY_ROUTES = join(REPO, "lanes/weekly-stable/proxy-routes.json");
+export const SOL_PREPARE = WEEKLY_PREPARE;
+export const SOL_PROXY = WEEKLY_PROXY_ROUTES;
 export function profileFor(item: string, week: WeekState | null, repo = REPO): Profile {
-  const lists = taskLists(repo), seed = week?.seed ?? weekSeed(new Date().toISOString().slice(0, 10)), m = modelOfItem(item), M = MODELS[m];
-  const def: ItemDef = { capUsd: capOf(item), taskSet: TASK_SET.name, cells: M.cells, allowanceUsd: M.allowanceUsd, model: M.id };
+  const ts = taskSetOf(week, repo), seed = week?.seed ?? weekSeed(new Date().toISOString().slice(0, 10)), m = modelOfItem(item), M = MODELS[m];
+  const def: ItemDef = { capUsd: capOf(item), taskSet: ts.harnessTaskSet as ItemDef["taskSet"], cells: M.cells, allowanceUsd: M.allowanceUsd, model: M.id };
   return {
     items: { [item]: def },
     armSpecs: Object.fromEntries(WEEKLY_ARM_NAMES.map((a, i) => [labelsOf(m)[i]!, specOf(m, a)])),
-    tars: labelsOf(m),
-    ...(m === "sol" ? { prepareRun: SOL_PREPARE, proxyConfig: SOL_PROXY } : {}),
+    tars: WEEKLY_ARM_NAMES.map((a) => tarNameOf(m, a)),
+    prepareRun: WEEKLY_PREPARE,
+    proxyConfig: WEEKLY_PROXY_ROUTES,
     armManifests: WEEKLY.armManifests,
     hostRoot: WEEKLY.hostRoot,
     ledgerPort: WEEKLY.ledgerPort,
@@ -115,8 +211,11 @@ export function profileFor(item: string, week: WeekState | null, repo = REPO): P
     attempt2: { skip: () => null, owed: (runs) => owedReruns(runs) },
     parts: (name, _frozen, inputs) => {
       for (const dir of [PREREG, CHANGE1, ...(m === "sol" ? [CHANGE6] : [])]) for (const [f, d] of frontMatterDigests(readFileSync(join(repo, dir, "README.md"), "utf8"))) inputs[dir.split("/").pop() + "/" + f] = d;
-      if (week) { inputs["week:candidate"] = week.candidate; inputs["week:stable"] = week.stable; inputs["week:dropped"] = week.dropped.join(",") || "-"; }
-      return weekPlan(name, lists.run, lists.pilot, week?.dropped ?? [], seed);
+      if (week) {
+        inputs["week:candidate"] = week.candidate; inputs["week:stable"] = week.stable; inputs["week:dropped"] = week.dropped.join(",") || "-";
+        if (ts.id !== "v1") { inputs["week:task_set"] = ts.record; if (ts.sha256) inputs["week:task_set_sha256"] = ts.sha256; }
+      }
+      return weekPlan(name, ts.run, ts.pilot, week?.dropped ?? [], seed);
     },
   };
 }
@@ -129,8 +228,13 @@ export function approve(path: string, item: string, capUsd: number, by: string) 
   if (!by.trim()) usage("weekly approve: --approved-by names who recorded the cap");
   if (toMicros(capUsd) !== toMicros(capOf(item))) usage("refused: " + item + "'s recorded cap is $" + capOf(item) + ", not $" + capUsd);
   if (readRows(path).length) usage("refused: " + path + " already holds rows; an item's ledger starts with its approval row");
-  const m = modelOfItem(item), sol = m === "sol" ? "Sol " : "";
-  new Ledger(path, item).approve(capUsd, { approved_by: by, source: isPilot(item) ? "weekly stable number: " + (m === "sol" ? "Sol's one-time pilot's $" + PILOTS.sol.capUsd + " cap (pre-run change 6)" : "the one-time pilot's $" + PILOTS.opus.capUsd + " cap (pre-run change 3)") : "weekly stable number: " + sol + "part " + partOf(item) + "'s share of the week's $" + wingPaid(m) + " " + sol + "paid cap" });
+  const m = modelOfItem(item), wing = m === "sol" ? "Sol " : m === "neon" ? "Neon " : "";
+  const pilotSource = m === "sol"
+    ? "Sol's one-time pilot's $" + PILOTS.sol.capUsd + " cap (pre-run change 6)"
+    : m === "neon"
+      ? "Neon's one-time pilot's $" + PILOTS.neon.capUsd + " cap (OpenRouter google-vertex/global)"
+      : "the one-time pilot's $" + PILOTS.opus.capUsd + " cap (pre-run change 3)";
+  new Ledger(path, item).approve(capUsd, { approved_by: by, source: isPilot(item) ? "weekly stable number: " + pilotSource : "weekly stable number: " + wing + "part " + partOf(item) + "'s share of the week's $" + wingPaid(m) + " " + wing + "paid cap" });
   itemCheck(readRows(path), item, capOf(item));
 }
 const VM_ID = /(^|\/)vm(-\d+)?$|^host-\d+$/;
@@ -167,9 +271,10 @@ function itemProjection(item: string, rows: Row[], plan: { parts: PartPlan[]; fi
   return { item, ...t, closed, total, left: left.length, counted: t.done ? t.settled : Math.max(t.settled + t.open, total) };
 }
 /** The launch guard. The item's projection against its cap; for a week's part, every part of the week's models plus the
- *  weekly thread's own meter against the week stop ($645 for Opus alone, $896 with Sol). The other items of a closed model
- *  (Sol after its build failed before ./setup, pre-run change 7) count only what they spent, since none of their parts will
- *  run. A relaunch is never refused on money: an overshoot prints OVERSHOOT for the Captain and the relaunch salvages first. */
+ *  weekly thread's own meter against the week stop ($645 Opus alone, $896 Opus+Sol, $1,396 Opus+Sol+Neon). The other items
+ *  of a closed model (Sol after its build failed before ./setup, pre-run change 7) count only what they spent, since none of
+ *  their parts will run. A relaunch is never refused on money: an overshoot prints OVERSHOOT for the Captain and the relaunch
+ *  salvages first. */
 export function guard(item: string, ledgers: Record<string, Row[]>, plans: Record<string, { parts: PartPlan[]; finished: string[] }>, meterUsd: number, relaunching?: string, models: readonly ModelKey[] = ["opus"], closed: readonly ModelKey[] = []) {
   const why: string[] = [], usd = (m: number) => "$" + fromMicros(m).toFixed(2), week = !isPilot(item), stop = weekStop(models);
   if (week && !models.includes(modelOfItem(item))) usage("refused: " + item + " is " + modelOfItem(item) + "'s, and this week runs " + models.join(" and "));

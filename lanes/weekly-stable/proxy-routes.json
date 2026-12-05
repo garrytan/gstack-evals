@@ -1,0 +1,34 @@
+{
+  "note": "Provider route table for the weekly stable number's host launcher (quick/laneb/l1/l1.ts reads routes and models[id].route to ship only the model's own route key to the host). Per-token prices come solely from src/runner/pricing/prices.ts via lanes/weekly-stable/proxy.ts when prepare-run.ts writes the part's proxy.json.",
+  "routes": {
+    "anthropic": {
+      "base_url": "https://api.anthropic.com",
+      "key_env": "ANTHROPIC_API_KEY",
+      "auth": "x-api-key",
+      "count_tokens": "forward"
+    },
+    "openai": {
+      "base_url": "https://api.openai.com",
+      "key_env": "OPENAI_API_KEY",
+      "auth": "bearer",
+      "count_tokens": "estimate"
+    },
+    "openrouter": {
+      "base_url": "https://openrouter.ai/api",
+      "key_env": "OPENROUTER_API_KEY",
+      "auth": "bearer",
+      "count_tokens": "estimate"
+    }
+  },
+  "models": {
+    "claude-opus-5-5": {
+      "route": "anthropic"
+    },
+    "gpt-6.2-sol": {
+      "route": "openai"
+    },
+    "google/gemini-4-neon-20261118": {
+      "route": "openrouter"
+    }
+  }
+}
