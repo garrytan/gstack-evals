@@ -3654,6 +3654,60 @@ describe("PR #529 Pass-2 deferred guards and v2 end-to-end pipeline", () => {
         expect(existsSync(join(neg.repo, "mnt_tmp_other"))).toBe(false);
         expect(existsSync(join(neg.repo, "stray.txt"))).toBe(false);
         expect(existsSync(join(neg.repo, "tracked.txt"))).toBe(true);
+
+        // Fail-closed: unreadable/missing mountinfo aborts BEFORE git clean -fdq so mounted data cannot be wiped
+        const fc = setupRepo("failclosed-" + mode);
+        writeFileSync(join(fc.repo, "mnt_tmp/keep.txt"), "keep\n");
+        const missingMi = join(tmp, "missing-mi-" + mode);
+        if (mode === "py") {
+          const r = spawnSync(
+            "python3",
+            [
+              "-c",
+              'import importlib.util, pathlib, sys; spec = importlib.util.spec_from_file_location("g", sys.argv[1]); mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); mod.ensure_clean_base(pathlib.Path(sys.argv[2]), sys.argv[3], pathlib.Path(sys.argv[4]))',
+              gradePath,
+              fc.repo,
+              fc.head,
+              missingMi,
+            ],
+            { encoding: "utf8" },
+          );
+          expect(r.status).not.toBe(0);
+          expect(r.stderr).toContain("cannot read mountinfo");
+        } else {
+          const r = spawnSync("/bin/sh", ["-c", multiLangBaseResetScript(fc.repo, fc.head, missingMi)], { encoding: "utf8" });
+          expect(r.status).not.toBe(0);
+          expect(r.stderr).toContain("cannot read mountinfo");
+        }
+        expect(existsSync(join(fc.repo, "mnt_tmp/keep.txt"))).toBe(true);
+        expect(existsSync(join(fc.repo, "stray.txt"))).toBe(true);
+
+        // Trailing newline (\012) in mount point name is preserved by both Python and shell reset paths
+        const nl = setupRepo("newline-" + mode);
+        mkdirSync(join(nl.repo, "mnt_nl\n"), { recursive: true });
+        writeFileSync(join(nl.repo, "mnt_nl\n/keep.txt"), "keep\n");
+        const miNl = join(tmp, "mi-nl-" + mode);
+        writeFileSync(miNl, `10 1 0:1 / / rw - overlay overlay rw\n17 10 0:8 / ${nl.repo}/mnt_nl\\012 rw - ext4 /dev/sda rw\n`);
+        if (mode === "py") {
+          const r = spawnSync(
+            "python3",
+            [
+              "-c",
+              'import importlib.util, pathlib, sys; spec = importlib.util.spec_from_file_location("g", sys.argv[1]); mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); mod.ensure_clean_base(pathlib.Path(sys.argv[2]), sys.argv[3], pathlib.Path(sys.argv[4]))',
+              gradePath,
+              nl.repo,
+              nl.head,
+              miNl,
+            ],
+            { encoding: "utf8" },
+          );
+          expect(r.status).toBe(0);
+        } else {
+          const r = spawnSync("/bin/sh", ["-c", multiLangBaseResetScript(nl.repo, nl.head, miNl)], { encoding: "utf8" });
+          expect(r.status).toBe(0);
+        }
+        expect(existsSync(join(nl.repo, "mnt_nl\n/keep.txt"))).toBe(true);
+        expect(existsSync(join(nl.repo, "stray.txt"))).toBe(false);
       }
     } finally {
       rmSync(tmp, { recursive: true, force: true });
