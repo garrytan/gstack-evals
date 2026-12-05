@@ -14,7 +14,7 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
-import { loadR3Drops, loadRebenchPool, loadSwebvTasks, materializeRebench, materializeSwebv, materializeTb2, R3_BAND_SHA256, R3_DROP_FILE, R3_DROP_SHA256, R3A4_POOL_FILE, R3A4_POOL_SHA256 } from "./materialize.ts";
+import { loadMultiLangPool, loadR3Drops, loadRebenchPool, loadSwebvTasks, materializeMultiLang, materializeRebench, materializeSwebv, materializeTb2, MULTILANG_POOL_FILE, MULTILANG_POOL_SHA256, R3_BAND_SHA256, R3_DROP_FILE, R3_DROP_SHA256, R3A4_POOL_FILE, R3A4_POOL_SHA256 } from "./materialize.ts";
 import { armSpec, CLOSING_LINES, jobConfig, PROCEDURE_LINES, type AgentOptions } from "./grid.ts";
 
 const sha256 = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
@@ -71,7 +71,7 @@ if (import.meta.main) {
   const vm = process.env.VM_ROOT ?? "/home/ubi/work";
   const network = (process.env.NETWORK ?? "allowlist") as "allowlist" | "public";
   const taskSet = process.env.TASK_SET ?? "tb2";
-  if (taskSet !== "tb2" && taskSet !== "swebv-r3" && taskSet !== "swerebench-r3a4") throw new Error(`E_USAGE TASK_SET ${taskSet} is not tb2, swebv-r3 or swerebench-r3a4`);
+  if (taskSet !== "tb2" && taskSet !== "swebv-r3" && taskSet !== "swerebench-r3a4" && taskSet !== "swerebench-multilang") throw new Error(`E_USAGE TASK_SET ${taskSet} is not tb2, swebv-r3, swerebench-r3a4 or swerebench-multilang`);
   const cellsFile = process.env.CELLS ?? "cells.json";
   if (!/^cells[\w.-]*\.json$/.test(cellsFile) || !existsSync(join(root, "config", cellsFile))) throw new Error(`E_USAGE CELLS ${cellsFile} is not a cells*.json file in config/`);
   const armManifests = process.env.ARM_MANIFESTS ?? "arms/manifests";
@@ -83,7 +83,8 @@ if (import.meta.main) {
   const drops = taskSet === "swebv-r3" ? loadR3Drops(join(root, R3_DROP_FILE), R3_DROP_SHA256, band.map((t) => t.task_id)) : [];
   const swebv = band.filter((t) => !drops.some((d) => d.task_id === t.task_id));
   const rebench = taskSet === "swerebench-r3a4" ? loadRebenchPool(join(root, R3A4_POOL_FILE), R3A4_POOL_SHA256) : [];
-  const all: string[] = taskSet === "swebv-r3" ? swebv.map((t) => t.task_id) : taskSet === "swerebench-r3a4" ? rebench.map((t) => t.task_id) : JSON.parse(readFileSync(join(root, "tasks/final.json"), "utf8")).tasks;
+  const multilang = taskSet === "swerebench-multilang" ? loadMultiLangPool(resolve(root, "../..", MULTILANG_POOL_FILE), MULTILANG_POOL_SHA256) : [];
+  const all: string[] = taskSet === "swebv-r3" ? swebv.map((t) => t.task_id) : taskSet === "swerebench-r3a4" ? rebench.map((t) => t.task_id) : taskSet === "swerebench-multilang" ? multilang.map((t) => t.id) : JSON.parse(readFileSync(join(root, "tasks/final.json"), "utf8")).tasks;
   // tb2 also admits, when TASKS names it, any task tasks/tasks.json holds a digest for: the reserves and quick look 3's
   // extension, which the L1 TB2 twin draws on (L1 Amendment C).
   const selection = taskSet === "tb2" ? JSON.parse(readFileSync(join(root, "tasks/tasks.json"), "utf8")) : null;
@@ -100,8 +101,11 @@ if (import.meta.main) {
 
   const tasks: Record<string, unknown> = {};
   const exportDir = process.env.SWEREBENCH ?? join(process.env.HOME ?? "", ".capy/work/ref/swe-rebench-leaderboard");
+  const multilangDir = process.env.SWEREBENCH_MULTILANG ?? join(process.env.HOME ?? "", ".capy/work/ref/swe-rebench-multilang");
   if (taskSet === "swerebench-r3a4") {
     for (const id of final) tasks[id] = materializeRebench(exportDir, rebench.find((t) => t.task_id === id)!, join(run, "tasks", id), { runtimeStages, runtimeCopy, network });
+  } else if (taskSet === "swerebench-multilang") {
+    for (const id of final) tasks[id] = materializeMultiLang(multilangDir, multilang.find((t) => t.id === id)!, join(run, "tasks", id), { runtimeStages, runtimeCopy, network });
   } else if (taskSet === "swebv-r3") {
     const root = process.env.SWEBV ?? join(process.env.HOME ?? "", ".capy/work/ref/harbor-datasets");
     for (const id of final) tasks[id] = materializeSwebv(root, swebv.find((t) => t.task_id === id)!, join(run, "tasks", id), { runtimeStages, runtimeCopy, network });
@@ -133,7 +137,7 @@ if (import.meta.main) {
     ...(cells.sdk_max_turns ? { sdk_max_turns: cells.sdk_max_turns } : {}),
     attempts: Number(attempts), n_concurrent: Number(concurrent), agent_dir: `${vm}/runner/agent`, runner_dir: `${vm}/runner`,
     base_url: "http://__GATEWAY__:8787", max_output_tokens: cells.max_output_tokens, verifier_timeout_multiplier: cells.verifier_timeout_multiplier,
-    ...(taskSet === "swebv-r3" || taskSet === "swerebench-r3a4" ? { repo_dir: "/testbed" } : {}),
+    ...(taskSet === "swebv-r3" || taskSet === "swerebench-r3a4" || taskSet === "swerebench-multilang" ? { repo_dir: "/testbed" } : {}),
   });
   writeFileSync(join(run, "job.json"), JSON.stringify(job, null, 2) + "\n");
   // When this batch has a judge arm, bundle the judge metering proxy into the run dir as one self-contained script. It

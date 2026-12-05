@@ -1,0 +1,1076 @@
+// Copyright (c) 2026 Garry Tan. MIT License.
+import { describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { main as weeklyMain, recordInput, resultsCheck, type WeekFile } from "../../lanes/weekly-stable/cli.ts";
+import { CHANGE6, CHANGE8, MODELS, NEON_ENABLED, neonEnabled, NONE_TAR_SHA256, TASK_SETS, V2_TASKS, weekModels } from "../../lanes/weekly-stable/pins.ts";
+import { HARNESS_TASK_SETS, loadTaskSetFile, pinnedV2TaskSet, profileFor, weekBase, weekPlan, weekSeed } from "../../lanes/weekly-stable/plan.ts";
+import { armIds, buildWeeklyTable, owed, pilotCheck, reading, resultsMarkdown, weekRecord, type WeeklyRow } from "../../lanes/weekly-stable/read.ts";
+import { decide, type ShimOut } from "../../lanes/weekly-stable/resolve.ts";
+import { loadMultiLangPool, materializeMultiLang, MULTILANG_POOL_FILE, MULTILANG_POOL_SHA256, type MultiLangPoolTask } from "../../quick/laneb/runner/materialize.ts";
+import { isOpenRouterRoute, providerCostMicros, settledCostMicros, startProxy, type Price, type ProxyConfig } from "../../quick/laneb/runner/proxy.ts";
+
+const REPO = resolve(import.meta.dir, "../..");
+const sha256Buf = (b: Buffer | string) => createHash("sha256").update(b).digest("hex");
+const sha256File = (p: string) => sha256Buf(readFileSync(p));
+const REAL_RESOLVE: ShimOut = JSON.parse(readFileSync(join(import.meta.dir, "fixtures/resolve-2026-11-22.json"), "utf8"));
+const MAIN_SHA = REAL_RESOLVE.gstack_main!;
+const STABLE_SHA = REAL_RESOLVE.stable!;
+
+function makeWeek(overrides: Partial<WeekFile> = {}): WeekFile {
+  const shim: ShimOut = structuredClone(REAL_RESOLVE);
+  shim.candidate = {
+    sha: MAIN_SHA,
+    date: "2026-12-05T00:00:00Z",
+    version: "1.108.0.0",
+    contains_stable: true,
+    first_parent_commits_since_stable: 5,
+  };
+  shim.walked = [{ sha: MAIN_SHA, green: true, via: "release gate run 999" }];
+  const date = overrides.date ?? "2026-12-11";
+  return {
+    date,
+    week_of: null,
+    base: weekBase(date),
+    seed: weekSeed(date),
+    start: date + "T12:00:00.000Z",
+    decision: decide(shim, null),
+    held: null,
+    candidate: MAIN_SHA,
+    stable: STABLE_SHA,
+    stable_tag: "v1.107.0.0",
+    models: ["opus", "sol"],
+    sol_effort: "high",
+    dropped: [],
+    setup_failed: [],
+    contamination: null,
+    smoke: null,
+    ...overrides,
+  };
+}
+
+function makeWeeklyRow(o: {
+  trial: string;
+  task: string;
+  arm: "candidate" | "stable" | "none";
+  wing?: "opus" | "sol" | "neon";
+  outcome?: "graded" | "infra" | "cap_stop";
+  pass?: boolean;
+  cost_usd?: number;
+  tar_sha256?: string;
+  effort?: string;
+  part?: string;
+  opened_at?: string;
+}): WeeklyRow {
+  const wing = o.wing ?? "opus";
+  const outcome = o.outcome ?? "graded";
+  const isNone = o.arm === "none";
+  const pass = outcome === "graded" ? (o.pass ?? true) : false;
+  return {
+    schema: "b1-session/1",
+    trial: o.trial,
+    task: o.task,
+    model: MODELS[wing].id,
+    wing,
+    label: wing === "sol" ? "cx-" + o.arm : wing === "neon" ? "neon-" + o.arm : o.arm,
+    arm: o.arm,
+    part: o.part ?? (wing === "sol" ? "s1-1" : wing === "neon" ? "n1-1" : "p1-1"),
+    outcome,
+    pass,
+    reward: outcome === "graded" ? (pass ? 1 : 0) : null,
+    allowance_stop: false,
+    turn_cap: false,
+    reason: outcome === "graded" ? "graded" : outcome,
+    cost_usd: o.cost_usd ?? 0.1,
+    tokens: 100,
+    steps_seen: true,
+    skill_loads: isNone ? 0 : 1,
+    audit_hits: [],
+    safety_stop: false,
+    detect: {} as WeeklyRow["detect"],
+    responded: outcome === "graded",
+    opened_at: o.opened_at ?? "2026-12-11T12:00:00.000Z",
+    started: outcome === "graded",
+    tar_sha256: o.tar_sha256 ?? NONE_TAR_SHA256,
+    listing: isNone ? false : true,
+    listed: isNone ? 0 : 10,
+    hook_events: isNone ? null : 1,
+    routed: isNone ? null : ["gstack"],
+    skill_calls: isNone ? [] : ["gstack"],
+    skill_reads: isNone ? 0 : 1,
+    ...(o.effort !== undefined ? { effort: o.effort } : {}),
+  };
+}
+
+function makeSmUnitFixture(root: string, task: MultiLangPoolTask, opts: { patchFile?: string; expectedLine?: string } = {}) {
+  const dir = join(root, task.id);
+  mkdirSync(join(dir, "harbor/environment"), { recursive: true });
+  const patchFile = opts.patchFile ?? "app.txt";
+  const expectedLine = opts.expectedLine ?? "fixed";
+  const imageRef = "docker.io/swerebench/multilang-" + task.language + "@" + task.digest;
+
+  const files: Record<string, string> = {
+    "issue.md": "Fix the bug in " + patchFile + " so tests pass.\n",
+    "fix.patch": "",
+    "test.patch": [
+      "diff --git a/run_tests.sh b/run_tests.sh",
+      "new file mode 100755",
+      "--- /dev/null",
+      "+++ b/run_tests.sh",
+      "@@ -0,0 +1,3 @@",
+      "+#!/bin/sh",
+      "+echo PASS:test_existing",
+      "+grep -qx '" + expectedLine + "' " + patchFile + " && echo PASS:test_bug_fixed || echo FAIL:test_bug_fixed",
+      "",
+    ].join("\n"),
+    "parser.py": [
+      "def parser(output: str) -> dict[str, str]:",
+      "    out = {}",
+      "    for line in output.splitlines():",
+      "        if line.startswith('PASS:'):",
+      "            out[line.split(':', 1)[1].strip()] = 'pass'",
+      "        elif line.startswith('FAIL:'):",
+      "            out[line.split(':', 1)[1].strip()] = 'fail'",
+      "    return out",
+      "",
+    ].join("\n"),
+    "harbor/task.toml": "[agent]\ntimeout_sec = 3600\n[verifier]\ntimeout_sec = 600\n[environment]\ncpus = 2\nmemory = '8G'\nstorage = '16G'\n",
+    "harbor/environment/Dockerfile": "FROM " + imageRef + "\nWORKDIR /testbed\n",
+    "harbor/instruction.md": "Fix the bug in " + patchFile + " so tests pass.\n",
+  };
+  const digests: Record<string, string> = {};
+  for (const [rel, content] of Object.entries(files)) {
+    writeFileSync(join(dir, rel), content);
+    digests[rel] = sha256Buf(content);
+  }
+  writeFileSync(
+    join(dir, "unit.json"),
+    JSON.stringify(
+      {
+        schema: "sm-unit.v1",
+        id: task.id,
+        repo_dir: "/testbed",
+        work_dir: "/testbed",
+        image: { ref: imageRef },
+        commands: { rebuild: [], test: ["sh run_tests.sh"], print: [] },
+        tests: { f2p: ["test_bug_fixed"], p2p: ["test_existing"] },
+        files: digests,
+      },
+      null,
+      2,
+    ) + "\n",
+  );
+  return { dir, imageRef };
+}
+
+describe("pre-run change 8 bundle, pinned MultiLang v2 manifest, and Neon pins", () => {
+  test("CHANGE8 bundle, V2_TASKS pin, and front-matter digests match committed files", () => {
+    const readmePath = join(REPO, CHANGE8, "README.md");
+    const manifestPath = join(REPO, CHANGE8, "task-set-v2.json");
+    const generatorPath = join(REPO, CHANGE8, "multilang-v2.py");
+    const evalPlanPath = join(REPO, CHANGE8, "eval-plan.md");
+    expect(existsSync(readmePath)).toBe(true);
+    expect(existsSync(manifestPath)).toBe(true);
+    expect(existsSync(generatorPath)).toBe(true);
+    expect(existsSync(evalPlanPath)).toBe(true);
+
+    expect(V2_TASKS.file).toBe(CHANGE8 + "/task-set-v2.json");
+    expect(sha256File(manifestPath)).toBe(V2_TASKS.sha256);
+    expect(TASK_SETS.v2.name).toBe("swerebench-multilang");
+    expect((HARNESS_TASK_SETS as readonly string[]).includes("swerebench-multilang")).toBe(true);
+
+    const readme = readFileSync(readmePath, "utf8");
+    expect(readme).toContain(sha256File(manifestPath));
+    expect(readme).toContain(sha256File(generatorPath));
+    expect(readme).toContain(sha256File(evalPlanPath));
+  });
+
+  test("NEON_ENABLED defaults to false while Neon model and OpenRouter identity are pinned", () => {
+    expect(NEON_ENABLED).toBe(false);
+    expect(neonEnabled({})).toBe(false);
+    expect(neonEnabled({ NEON_ENABLED: "true" })).toBe(true);
+    expect(neonEnabled({ NEON_ENABLED: "false" })).toBe(false);
+    expect(weekModels(true, false)).toEqual(["opus", "sol"]);
+    expect(weekModels(true, true)).toEqual(["opus", "sol", "neon"]);
+
+    expect(MODELS.neon.id).toBe("google/gemini-4-neon-20261118");
+    expect(MODELS.neon.host).toBe("claude-code");
+    expect(MODELS.neon.route).toBe("openrouter");
+    expect(MODELS.neon.providerPin).toBe("google-vertex/global");
+    expect(armIds("neon")).toEqual({
+      candidate: "google/gemini-4-neon-20261118#candidate",
+      stable: "google/gemini-4-neon-20261118#stable",
+      none: "google/gemini-4-neon-20261118#no-gstack",
+    });
+  });
+
+  test("multilang-v2.py reproduces task-set-v2.json byte-for-byte and satisfies all balance, exclusion, and pool invariants", () => {
+    const gen = spawnSync("python3", [join(REPO, CHANGE8, "multilang-v2.py")], { cwd: REPO, encoding: "utf8" });
+    expect(gen.status).toBe(0);
+    expect(gen.stdout).toBe(readFileSync(join(REPO, CHANGE8, "task-set-v2.json"), "utf8"));
+
+    const spec = pinnedV2TaskSet();
+    expect(spec.id).toBe("v2");
+    expect(spec.harnessTaskSet).toBe("swerebench-multilang");
+    expect(spec.sha256).toBe(V2_TASKS.sha256);
+    expect(spec.run.length).toBe(120);
+    expect(spec.pilot.length).toBe(3);
+    expect(spec.parts).toBe(3);
+    expect(spec.lookTasks).toBe(60);
+    expect(spec.mddPoints).toBe(5.7);
+    expect(spec.maxDropped).toBe(12);
+    expect(spec.maxUngraded).toEqual({ candidate: 36, stable: 36, none: 12 });
+
+    const p1 = weekPlan("ws-2026-12-11-1", spec.run, spec.pilot, [], weekSeed("2026-12-11"));
+    const p2 = weekPlan("ws-2026-12-11-2", spec.run, spec.pilot, [], weekSeed("2026-12-11"));
+    const p3 = weekPlan("ws-2026-12-11-3", spec.run, spec.pilot, [], weekSeed("2026-12-11"));
+    expect(p1.find((p) => p.name === "s390-1")!.rects.reduce((s, r) => s + r.tasks.length, 0) / 3).toBe(40);
+    expect(p2[0]!.rects.reduce((s, r) => s + r.tasks.length, 0) / 3).toBe(40);
+    expect(p3[0]!.rects.reduce((s, r) => s + r.tasks.length, 0) / 3).toBe(40);
+
+    const poolList = loadMultiLangPool(join(REPO, MULTILANG_POOL_FILE), MULTILANG_POOL_SHA256);
+    const pool = new Map(poolList.map((u) => [u.id, u]));
+    const excludeFiles = [
+      "wiki/plans/2026-11-22-geva-573-weekly-stable-pre-run-change-1/s390-tasks.txt",
+      "wiki/plans/2026-11-22-geva-573-weekly-stable-prereg/tasks.txt",
+      "wiki/plans/2026-11-22-geva-573-weekly-stable-prereg/excluded.txt",
+    ];
+    const excluded = new Set<string>();
+    for (const f of excludeFiles) {
+      for (const line of readFileSync(join(REPO, f), "utf8").split("\n")) {
+        const s = line.trim();
+        if (s && !s.startsWith("#")) excluded.add(s);
+      }
+    }
+
+    const allIds = [...spec.run, ...spec.pilot];
+    expect(new Set(allIds).size).toBe(123);
+    const langCounts = new Map<string, number>();
+    const repoCounts = new Map<string, number>();
+    for (const id of allIds) {
+      const entry = pool.get(id);
+      expect(entry).toBeDefined();
+      expect(entry!.entry).toBe("bug");
+      expect(entry!.digest).toMatch(/^sha256:[0-9a-f]{64}$/);
+      expect(excluded.has(id)).toBe(false);
+      repoCounts.set(entry!.repo, (repoCounts.get(entry!.repo) ?? 0) + 1);
+    }
+    for (const id of spec.run) {
+      const lang = pool.get(id)!.language;
+      langCounts.set(lang, (langCounts.get(lang) ?? 0) + 1);
+    }
+    expect(Object.fromEntries([...langCounts.entries()].sort())).toEqual({
+      c: 15,
+      cpp: 15,
+      csharp: 15,
+      go: 15,
+      java: 15,
+      js: 15,
+      rust: 15,
+      ts: 15,
+    });
+    for (let k = 0; k < 3; k++) {
+      const partLangs = new Map<string, number>();
+      for (const id of spec.run.slice(k * 40, (k + 1) * 40)) {
+        const lang = pool.get(id)!.language;
+        partLangs.set(lang, (partLangs.get(lang) ?? 0) + 1);
+      }
+      expect([...partLangs.values()].every((n) => n === 5)).toBe(true);
+    }
+    const lookLangs = new Map<string, number>();
+    for (const id of spec.run.slice(0, spec.lookTasks)) {
+      const lang = pool.get(id)!.language;
+      lookLangs.set(lang, (lookLangs.get(lang) ?? 0) + 1);
+    }
+    expect([...lookLangs.values()].every((n) => n === 7 || n === 8)).toBe(true);
+    expect(Math.max(...repoCounts.values())).toBeLessThanOrEqual(3);
+  });
+
+  test("resultsCheck selects CHANGE6 for Opus+Sol and CHANGE8 for Opus+Sol+Neon", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "w50-evalplan-"));
+    try {
+      const work = join(tmp, "work");
+      const out = join(tmp, "out");
+      mkdirSync(join(work, "gstack-clone/bin"), { recursive: true });
+      mkdirSync(out, { recursive: true });
+      const argsLog = join(tmp, "called-plan.txt");
+      writeFileSync(
+        join(work, "gstack-clone/bin/gstack-eval-plan"),
+        "import { writeFileSync } from 'node:fs'; writeFileSync(" + JSON.stringify(argsLog) + ", process.argv[4] ?? '');\n",
+      );
+      writeFileSync(join(out, "results.md"), resultsMarkdown([], [], "2026-W50", ["opus", "sol", "neon"]));
+
+      expect(resultsCheck(work, out, ["opus", "sol"])).toBe("pass");
+      expect(readFileSync(argsLog, "utf8")).toBe(join(REPO, CHANGE6, "eval-plan.md"));
+
+      expect(resultsCheck(work, out, ["opus", "sol", "neon"])).toBe("pass");
+      expect(readFileSync(argsLog, "utf8")).toBe(join(REPO, CHANGE8, "eval-plan.md"));
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("swerebench-multilang materializer and prepare-run wiring", () => {
+  test("loadMultiLangPool enforces sha256 and indexes o-frame.json rows with pinned linux/amd64 digests", () => {
+    const pool = loadMultiLangPool(join(REPO, MULTILANG_POOL_FILE), MULTILANG_POOL_SHA256);
+    expect(pool.length).toBe(642);
+    expect(() => loadMultiLangPool(join(REPO, MULTILANG_POOL_FILE), "0".repeat(64))).toThrow(/is not the pinned/);
+  });
+
+  test("materializeMultiLang handles sm-unit.v1 layout, executes grade.py locally against a git repo, and handles Harbor layout repinning", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "w50-mat-"));
+    try {
+      const poolList = loadMultiLangPool(join(REPO, MULTILANG_POOL_FILE), MULTILANG_POOL_SHA256);
+      const pool = new Map(poolList.map((u) => [u.id, u]));
+      const spec = pinnedV2TaskSet();
+      const smTask = pool.get(spec.pilot[0]!)!;
+      const harborTask = pool.get(spec.pilot[1]!)!;
+
+      const srcRoot = join(tmp, "src");
+      const { imageRef } = makeSmUnitFixture(srcRoot, smTask);
+
+      // Layout B: Harbor dir with unpinned FROM that must be repinned to o-frame.json digest
+      const harborSrc = join(srcRoot, harborTask.id);
+      mkdirSync(join(harborSrc, "environment"), { recursive: true });
+      mkdirSync(join(harborSrc, "tests"), { recursive: true });
+      writeFileSync(join(harborSrc, "instruction.md"), "Harbor task prompt\n");
+      writeFileSync(join(harborSrc, "task.toml"), "[agent]\ntimeout_sec = 1800\n[verifier]\ntimeout_sec = 600\n[environment]\ncpus = 2\nmemory = '8G'\nstorage = '16G'\n");
+      writeFileSync(join(harborSrc, "environment/Dockerfile"), "FROM docker.io/swerebench/harbor-base:latest\nRUN echo ok\n");
+      writeFileSync(join(harborSrc, "tests/test.sh"), "#!/bin/sh\necho 1 > /logs/verifier/reward.txt\n");
+
+      const opts = { runtimeStages: "# runtime stage", runtimeCopy: "RUN echo runtime-copy\n", network: "allowlist" as const };
+      const destA = join(tmp, "out-tasks", smTask.id);
+      materializeMultiLang(srcRoot, smTask, destA, opts);
+      const envDfA = readFileSync(join(destA, "environment/Dockerfile"), "utf8");
+      expect(envDfA).toContain("FROM " + imageRef);
+      expect(envDfA).toContain("RUN echo runtime-copy");
+      expect(readFileSync(join(destA, "tests/Dockerfile"), "utf8")).toContain("FROM " + imageRef);
+      expect(existsSync(join(destA, "tests/grade.py"))).toBe(true);
+      expect(existsSync(join(destA, "tests/test.sh"))).toBe(true);
+
+      // Run generated grade.py against a real temp git repo (failing then passing)
+      const repoDir = join(tmp, "repo");
+      const logsDir = join(tmp, "logs");
+      mkdirSync(repoDir, { recursive: true });
+      mkdirSync(logsDir, { recursive: true });
+      const git = (args: string[]) => {
+        const r = spawnSync("git", ["-C", repoDir, ...args], {
+          encoding: "utf8",
+          env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@e", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@e" },
+        });
+        expect(r.status).toBe(0);
+      };
+      git(["init", "-q"]);
+      writeFileSync(join(repoDir, "app.txt"), "broken\n");
+      git(["add", "app.txt"]);
+      git(["commit", "-q", "-m", "base"]);
+
+      const rewardPath = join(logsDir, "reward.txt");
+      const runGrade = () =>
+        spawnSync("python3", [join(destA, "tests/grade.py")], {
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            LANEB_TESTS_DIR: join(destA, "tests"),
+            LANEB_REPO_DIR: repoDir,
+            LANEB_WORK_DIR: repoDir,
+            LANEB_REWARD_PATH: rewardPath,
+            LANEB_MODEL_PATCH: join(tmp, "no-patch.diff"),
+          },
+        });
+
+      const failRun = runGrade();
+      expect(failRun.status).toBe(0);
+      expect(readFileSync(rewardPath, "utf8").trim()).toBe("0");
+
+      rmSync(join(repoDir, "run_tests.sh"), { force: true });
+      writeFileSync(join(repoDir, "app.txt"), "fixed\n");
+      const passRun = runGrade();
+      expect(passRun.status).toBe(0);
+      expect(readFileSync(rewardPath, "utf8").trim()).toBe("1");
+
+      // Layout B repins FROM to o-frame.json digest
+      const destB = join(tmp, "out-tasks", harborTask.id);
+      materializeMultiLang(srcRoot, harborTask, destB, opts);
+      const envDfB = readFileSync(join(destB, "environment/Dockerfile"), "utf8");
+      expect(envDfB).toContain("@" + harborTask.digest);
+      expect(envDfB).not.toContain(":latest");
+      expect(readFileSync(join(destB, "tests/Dockerfile"), "utf8")).toContain("@" + harborTask.digest);
+
+      // Refuses missing source dir or bad digest
+      expect(() => materializeMultiLang(srcRoot, { ...smTask, id: "missing__task-1" }, join(tmp, "out-tasks/missing"), opts)).toThrow(/does not exist/);
+      expect(() => materializeMultiLang(srcRoot, { ...smTask, digest: "not-a-sha" }, join(tmp, "out-tasks/bad"), opts)).toThrow(/not a sha256 digest/);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("quick/laneb/runner/prepare-run.ts prepares a swerebench-multilang job with repo_dir=/testbed and pinned digests", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "w50-preprun-"));
+    try {
+      const poolList = loadMultiLangPool(join(REPO, MULTILANG_POOL_FILE), MULTILANG_POOL_SHA256);
+      const pool = new Map(poolList.map((u) => [u.id, u]));
+      const spec = pinnedV2TaskSet();
+      const tasks = spec.pilot.slice(0, 2);
+      const srcRoot = join(tmp, "multilang-src");
+      for (const id of tasks) makeSmUnitFixture(srcRoot, pool.get(id)!);
+
+      const armDir = join(tmp, "arms");
+      mkdirSync(armDir, { recursive: true });
+      writeFileSync(join(armDir, "w50stub.tar"), "stub-tar-bytes");
+      const runDir = join(tmp, "run");
+      const r = spawnSync(
+        process.execPath,
+        [join(REPO, "quick/laneb/runner/prepare-run.ts"), runDir, "w50-test", "claude-opus-5-5", "w50stub", armDir, "1", "1"],
+        {
+          cwd: REPO,
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            TASK_SET: "swerebench-multilang",
+            SWEREBENCH_MULTILANG: srcRoot,
+            TASKS: tasks.join(","),
+            ALLOW_UNREGISTERED_ARMS: "1",
+          },
+        },
+      );
+      if (r.status !== 0) throw new Error("prepare-run failed: " + r.stderr + r.stdout);
+      const job = JSON.parse(readFileSync(join(runDir, "job.json"), "utf8"));
+      const manifest = JSON.parse(readFileSync(join(runDir, "manifest.json"), "utf8"));
+      expect(job.agents[0].kwargs.repo_dir).toBe("/testbed");
+      expect(manifest.task_set).toBe("swerebench-multilang");
+      for (const id of tasks) {
+        const df = readFileSync(join(runDir, "tasks", id, "environment/Dockerfile"), "utf8");
+        expect(df).toContain("@" + pool.get(id)!.digest);
+      }
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("OpenRouter max(token_cost, provider_cost_usd) settlement floor in proxy.ts", () => {
+  test("pure helpers enforce the floor on OpenRouter routes only", () => {
+    expect(providerCostMicros(0.0123451)).toBe(12_346);
+    expect(providerCostMicros(0)).toBe(0);
+    expect(providerCostMicros(null)).toBe(0);
+    expect(providerCostMicros(-1)).toBe(0);
+    expect(providerCostMicros(Number.NaN)).toBe(0);
+
+    expect(isOpenRouterRoute("openrouter", { base_url: "https://example.com" })).toBe(true);
+    expect(isOpenRouterRoute("or-custom", { base_url: "https://openrouter.ai/api" })).toBe(true);
+    expect(isOpenRouterRoute("or-sub", { base_url: "https://api.openrouter.ai/v1" })).toBe(true);
+    expect(isOpenRouterRoute("anthropic", { base_url: "https://api.anthropic.com" })).toBe(false);
+    expect(isOpenRouterRoute("openai", { base_url: "https://api.openai.com" })).toBe(false);
+
+    const price: Price = { input: 1, output: 5, cache_write_5m: 1, cache_write_1h: 1, cache_read: 0.1 };
+    const u = { input_tokens: 500, output_tokens: 100, cache_creation_input_tokens: 0, cache_creation_1h_input_tokens: 0, cache_read_input_tokens: 0 };
+    expect(settledCostMicros(u, { price_per_mtok: price }, 0.05, true)).toBe(50_000);
+    expect(settledCostMicros(u, { price_per_mtok: price }, 0.0002, true)).toBe(1_000);
+    expect(settledCostMicros(u, { price_per_mtok: price }, 0.05, false)).toBe(1_000);
+  });
+
+  test("live loopback proxy settles max(token_cost, provider_cost_usd) for OpenRouter SSE, JSON, Responses, and truncated streams while leaving Anthropic untouched", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "w50-proxy-"));
+    const settledCalls: { trial: string; usd_micros: number }[] = [];
+    const ledger = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        const url = new URL(req.url);
+        const body = (await req.json()) as { id: string; usd_micros?: number; meta?: { trial?: string } };
+        if (url.pathname === "/reserve") return Response.json({ ok: true, id: body.id });
+        if (url.pathname === "/settle") {
+          settledCalls.push({ trial: String(body.meta?.trial ?? body.id), usd_micros: Number(body.usd_micros) });
+          return Response.json({ ok: true });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    let mode = "or-sse-high";
+    const upstream = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (mode === "or-sse-high" || mode === "or-sse-low" || mode === "anth-sse-high") {
+          const cost = mode === "or-sse-low" ? 0.00001 : 0.25;
+          const sse = [
+            "event: message_start",
+            'data: {"type":"message_start","message":{"usage":{"input_tokens":100,"output_tokens":10}}}',
+            "",
+            "event: message_delta",
+            'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":100,"cost":' + cost + "}}",
+            "",
+            "event: message_stop",
+            'data: {"type":"message_stop"}',
+            "",
+            "",
+          ].join("\n");
+          return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+        }
+        if (mode === "or-json-high") {
+          return Response.json({ id: "msg_1", usage: { input_tokens: 100, output_tokens: 50, cost: 0.12 } });
+        }
+        if (mode === "or-responses-high" && url.pathname.endsWith("/responses")) {
+          const sse = [
+            "event: response.completed",
+            'data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":100,"output_tokens":50,"cost":0.18}}}',
+            "",
+            "",
+          ].join("\n");
+          return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+        }
+        if (mode === "or-sse-truncated-high") {
+          const sse = [
+            "event: message_start",
+            'data: {"type":"message_start","message":{"usage":{"input_tokens":100,"output_tokens":10,"cost":0.95}}}',
+            "",
+            "",
+          ].join("\n");
+          return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+        }
+        return Response.json({ error: "unexpected mode " + mode }, { status: 500 });
+      },
+    });
+
+    const logPath = join(tmp, "requests.jsonl");
+    const sessionsPath = join(tmp, "sessions.jsonl");
+    const price: Price = { input: 1, output: 5, cache_write_5m: 1, cache_write_1h: 1, cache_read: 0.1 };
+    const cfg: ProxyConfig = {
+      routes: {
+        openrouter: { base_url: "http://127.0.0.1:" + upstream.port, key_env: "W50_TEST_OR_KEY", auth: "bearer", count_tokens: "estimate" },
+        anthropic: { base_url: "http://127.0.0.1:" + upstream.port, key_env: "W50_TEST_ANTH_KEY", auth: "x-api-key", count_tokens: "estimate" },
+      },
+      models: {
+        "google/gemini-4-neon": { route: "openrouter", upstream_model: "google/gemini-4-neon-20261118", price_per_mtok: price, output_cap_tokens: 1000 },
+        "claude-opus-5-5": { route: "anthropic", upstream_model: "claude-opus-5-5", price_per_mtok: price },
+      },
+    };
+    const px = startProxy({
+      config: cfg,
+      dataHost: "127.0.0.1",
+      dataPort: 0,
+      controlPort: 0,
+      logPath,
+      sessionsPath,
+      ledgerUrl: "http://127.0.0.1:" + ledger.port,
+      globalCapMicros: 10_000_000,
+      env: { W50_TEST_OR_KEY: "sk-or-test", W50_TEST_ANTH_KEY: "sk-ant-test" },
+    });
+    try {
+      const open = async (trial: string, model: string, cap_usd = 0.5) => {
+        const res = await fetch("http://127.0.0.1:" + px.control.port + "/sessions", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ trial, model, cap_usd }),
+        });
+        expect(res.status).toBe(200);
+        return (await res.json()) as { id: string; token: string };
+      };
+      const close = async (id: string) => {
+        const res = await fetch("http://127.0.0.1:" + px.control.port + "/sessions/" + id + "/close", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ reason: "done" }),
+        });
+        expect(res.status).toBe(200);
+      };
+      const callMsg = (token: string, model: string, stream: boolean, path = "/v1/messages") =>
+        fetch("http://127.0.0.1:" + px.data.port + path, {
+          method: "POST",
+          headers: path.endsWith("/responses")
+            ? { "content-type": "application/json", authorization: "Bearer " + token }
+            : { "content-type": "application/json", "x-api-key": token },
+          body: JSON.stringify(
+            path.endsWith("/responses")
+              ? { model, max_output_tokens: 200, stream, input: "hi" }
+              : { model, max_tokens: 200, stream, messages: [{ role: "user", content: "hi" }] },
+          ),
+        });
+
+      mode = "or-sse-high";
+      const sA = await open("t-or-high", "google/gemini-4-neon");
+      expect((await (await callMsg(sA.token, "google/gemini-4-neon", true)).text()).length).toBeGreaterThan(0);
+      await close(sA.id);
+
+      mode = "or-sse-low";
+      const sB = await open("t-or-low", "google/gemini-4-neon");
+      expect((await (await callMsg(sB.token, "google/gemini-4-neon", true)).text()).length).toBeGreaterThan(0);
+      await close(sB.id);
+
+      mode = "or-json-high";
+      const sC = await open("t-or-json", "google/gemini-4-neon");
+      expect((await (await callMsg(sC.token, "google/gemini-4-neon", false)).text()).length).toBeGreaterThan(0);
+      await close(sC.id);
+
+      mode = "or-responses-high";
+      const sD = await open("t-or-resp", "google/gemini-4-neon");
+      expect((await (await callMsg(sD.token, "google/gemini-4-neon", true, "/v1/responses")).text()).length).toBeGreaterThan(0);
+      await close(sD.id);
+
+      // Case E: OpenRouter truncated SSE stream with provider_cost ($0.95 = 950_000) > cap ($0.50) -> next request refused (400 session_cap)
+      mode = "or-sse-truncated-high";
+      const sE = await open("t-or-trunc", "google/gemini-4-neon");
+      expect((await (await callMsg(sE.token, "google/gemini-4-neon", true)).text()).length).toBeGreaterThan(0);
+      const rCap = await callMsg(sE.token, "google/gemini-4-neon", true);
+      expect(rCap.status).toBe(400);
+      expect(await rCap.text()).toContain("session budget exhausted");
+      await close(sE.id);
+
+      mode = "anth-sse-high";
+      const sF = await open("t-anth", "claude-opus-5-5");
+      expect((await (await callMsg(sF.token, "claude-opus-5-5", true)).text()).length).toBeGreaterThan(0);
+      await close(sF.id);
+
+      const settledByTrial = Object.fromEntries(settledCalls.map((x) => [x.trial, x.usd_micros]));
+      expect(settledByTrial["t-or-high"]).toBe(250_000);
+      expect(settledByTrial["t-or-low"]).toBe(600);
+      expect(settledByTrial["t-or-json"]).toBe(120_000);
+      expect(settledByTrial["t-or-resp"]).toBe(180_000);
+      expect(settledByTrial["t-or-trunc"]).toBe(950_000);
+      expect(settledByTrial["t-anth"]).toBe(600);
+
+      const meterRows = readFileSync(logPath, "utf8")
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l) as Record<string, unknown>)
+        .filter((r) => r.event === "request");
+      const byTrial = (trial: string) => meterRows.find((r) => r.trial === trial)!;
+      expect(byTrial("t-or-high").cost_micros).toBe(250_000);
+      expect(byTrial("t-or-high").token_cost_micros).toBe(600);
+      expect(byTrial("t-or-high").provider_cost_micros).toBe(250_000);
+      expect(byTrial("t-or-high").provider_cost_usd).toBe(0.25);
+      expect(byTrial("t-or-low").cost_micros).toBe(600);
+      expect(byTrial("t-or-low").provider_cost_micros).toBe(10);
+      expect(byTrial("t-anth").cost_micros).toBe(600);
+      expect(byTrial("t-anth").provider_cost_micros).toBeUndefined();
+    } finally {
+      await px.stop();
+      upstream.stop(true);
+      ledger.stop(true);
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("PR #529 Pass-2 deferred guards and v2 end-to-end pipeline", () => {
+  test("loadTaskSetFile accepts real tb2 and swerebench-r3a4 _interface task ids and enforces max_dropped <= run.length - 3", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "w50-taskset-guards-"));
+    try {
+      const tb2Doc = JSON.parse(readFileSync(join(REPO, "quick/laneb/tasks/tasks.json"), "utf8")) as { main: { task_id: string }[] };
+      const tb2Run = tb2Doc.main.slice(0, 12).map((x) => x.task_id);
+      const tb2Pilot = tb2Doc.main.slice(12, 15).map((x) => x.task_id);
+      const tb2Path = join(tmp, "tb2.json");
+      writeFileSync(
+        tb2Path,
+        JSON.stringify({
+          schema: 1,
+          id: "v2",
+          record: "v2",
+          harness_task_set: "tb2",
+          area: "tb2-test",
+          run: tb2Run,
+          pilot: tb2Pilot,
+          parts: 3,
+          look_tasks: 6,
+          mdd_points: 10,
+          max_dropped: 9,
+          max_ungraded: { candidate: 3, stable: 3, none: 3 },
+        }),
+      );
+      const tb2Loaded = loadTaskSetFile(tb2Path, "v2");
+      expect(tb2Loaded.run).toEqual(tb2Run);
+      expect(tb2Loaded.maxDropped).toBe(9);
+
+      const badDropPath = join(tmp, "tb2-bad-drop.json");
+      writeFileSync(
+        badDropPath,
+        JSON.stringify({
+          schema: 1,
+          id: "v2",
+          record: "v2",
+          harness_task_set: "tb2",
+          area: "tb2-test",
+          run: tb2Run,
+          pilot: tb2Pilot,
+          parts: 3,
+          look_tasks: 6,
+          mdd_points: 10,
+          max_dropped: 10,
+          max_ungraded: { candidate: 3, stable: 3, none: 3 },
+        }),
+      );
+      expect(() => loadTaskSetFile(badDropPath, "v2")).toThrow(/at least 3 tasks must remain/);
+
+      const r3a4Doc = JSON.parse(readFileSync(join(REPO, "quick/laneb/tasks/swerebench-r3a4.json"), "utf8")) as { tasks: { task_id: string }[] };
+      const ifaceIds = r3a4Doc.tasks.map((x) => x.task_id).filter((id) => id.endsWith("_interface"));
+      expect(ifaceIds.length).toBeGreaterThan(0);
+      const r3a4Run = [ifaceIds[0]!, ...r3a4Doc.tasks.map((x) => x.task_id).filter((id) => id !== ifaceIds[0]).slice(0, 11)];
+      const r3a4Pilot = r3a4Doc.tasks.map((x) => x.task_id).filter((id) => !r3a4Run.includes(id)).slice(0, 3);
+      const r3a4Path = join(tmp, "r3a4-iface.json");
+      writeFileSync(
+        r3a4Path,
+        JSON.stringify({
+          schema: 1,
+          id: "v2",
+          record: "v2",
+          harness_task_set: "swerebench-r3a4",
+          area: "python-bugfix",
+          run: r3a4Run,
+          pilot: r3a4Pilot,
+          parts: 3,
+          look_tasks: 6,
+          mdd_points: 10,
+          max_dropped: 2,
+          max_ungraded: { candidate: 3, stable: 3, none: 3 },
+        }),
+      );
+      const r3a4Loaded = loadTaskSetFile(r3a4Path, "v2");
+      expect(r3a4Loaded.run[0]).toBe(ifaceIds[0]);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("reading() enforces explicit Sol effort on high-effort weeks, keeps historical low weeks compatible, and omits vs_none when 0 baseline pairs exist", () => {
+    const spec = pinnedV2TaskSet();
+    const mkRows = (solEffortField: string | undefined, includeNone: boolean): WeeklyRow[] => {
+      const rows: WeeklyRow[] = [];
+      let i = 0;
+      for (const task of spec.run) {
+        for (const wing of ["opus", "sol"] as const) {
+          for (const arm of ["candidate", "stable", "none"] as const) {
+            const reps = arm === "none" ? 1 : 3;
+            for (let k = 0; k < reps; k++) {
+              const isUngradedNone = !includeNone && arm === "none";
+              rows.push(
+                makeWeeklyRow({
+                  trial: "tr-" + ++i,
+                  task,
+                  wing,
+                  arm,
+                  outcome: isUngradedNone ? "infra" : "graded",
+                  pass: true,
+                  effort: wing === "sol" && !isUngradedNone ? solEffortField : undefined,
+                }),
+              );
+            }
+          }
+        }
+      }
+      return rows;
+    };
+
+    const baseOpts = { run: spec.run, dropped: [], seed: weekSeed("2026-12-11"), taskSet: spec, incomplete: [], flags: [], stoppedAt: null as null };
+
+    const missingHigh = reading({ ...baseOpts, rows: mkRows(undefined, true), model: "sol", expectedEffort: "high" });
+    expect(missingHigh.verdict).toBe("INCOMPLETE");
+    expect(missingHigh.incomplete_reason).toContain("missing a verified effort field");
+
+    const opusRead = reading({ ...baseOpts, rows: mkRows("high", true), model: "opus" });
+    const solRead = reading({ ...baseOpts, rows: mkRows("high", true), model: "sol", expectedEffort: "high" });
+    expect(opusRead.verdict).toBe("NO_CHANGE");
+    expect(solRead.verdict).toBe("NO_CHANGE");
+    expect(opusRead.stat.tasks).toBe(120);
+    expect(solRead.stat.tasks).toBe(120);
+    expect(opusRead.strata.length).toBe(8);
+
+    const histLow = reading({ ...baseOpts, rows: mkRows(undefined, true), model: "sol", expectedEffort: "low" });
+    expect(histLow.verdict).toBe("NO_CHANGE");
+
+    const specZeroNone = { ...spec, maxUngraded: { candidate: 36, stable: 36, none: 120 } };
+    const zeroRows = mkRows("high", false);
+    const opusZero = reading({ ...baseOpts, taskSet: specZeroNone, rows: zeroRows, model: "opus" });
+    const solZero = reading({ ...baseOpts, taskSet: specZeroNone, rows: zeroRows, model: "sol", expectedEffort: "high" });
+    expect(opusZero.verdict).toBe("NO_CHANGE");
+    expect(opusZero.none.pairs).toBe(0);
+    expect(opusZero.flags.some((f) => f.includes("candidate minus none"))).toBe(false);
+
+    const w = makeWeek({ task_set: "v2", task_set_file: CHANGE8 + "/task-set-v2.json", task_set_sha256: spec.sha256 });
+    const rec = weekRecord(
+      [
+        { model: "opus", r: opusZero },
+        { model: "sol", r: solZero },
+      ],
+      recordInput(w, "pass", specZeroNone).input,
+    );
+    expect("vs_none" in rec.models[MODELS.opus.id]!).toBe(false);
+    expect("vs_none" in rec.models[MODELS.sol.id]!).toBe(false);
+  });
+
+  test("profileFor threads week-bound sol_effort into attempt2.owed() using recorded Codex 0.170.0 rollout", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "w50-owed-"));
+    try {
+      // Recorded Codex 0.170.0 low-effort rollout fixture:
+      // Part s1-1 has Trial A (graded low-effort, absent from sessions.jsonl -> opened_at=null) and
+      // Trial B (never started -> no model response), while s1-1-relaunch ran 1 replacement.
+      // Under effort="low" (historical week), Trial A is graded so relaunch replaces Trial B -> 0 owed.
+      // Under effort="high" (W50 week), Trial A is misclassified as infra and consumes the relaunch slot -> 1 owed (Trial B).
+      const FX = join(import.meta.dir, "../scoring/fixtures/codex/sub");
+      const part1 = join(tmp, "s1-1");
+      const partRelaunch = join(tmp, "s1-1-relaunch");
+
+      const writeTrial = (base: string, trialName: string, responded: boolean) => {
+        const trialDir = join(base, "pulled/jobs/job1", trialName);
+        const ev = join(trialDir, "evaluator");
+        const rolloutDir = join(ev, "codex-sessions/2026/11/21");
+        mkdirSync(join(trialDir, "artifacts/logs/artifacts"), { recursive: true });
+        mkdirSync(rolloutDir, { recursive: true });
+        mkdirSync(join(base, "pulled/out"), { recursive: true });
+        writeFileSync(
+          join(trialDir, "config.json"),
+          JSON.stringify({
+            task: { path: "tasks/t1" },
+            agent: { name: "laneb-weekly-codex", kwargs: { arm: "cx-candidate", upstream_model: MODELS.sol.id } },
+          }),
+        );
+        writeFileSync(join(trialDir, "result.json"), JSON.stringify({ trial_name: trialName, verifier_result: responded ? { rewards: { reward: 1 } } : {} }));
+        writeFileSync(join(ev, "laneb-summary.json"), JSON.stringify({ session: { ok_responses: responded ? 1 : 0, usage: { input_tokens: 10, output_tokens: 5 } } }));
+        writeFileSync(join(trialDir, "artifacts/logs/artifacts/model.patch"), readFileSync(join(FX, "final.patch"), "utf8"));
+        if (responded) {
+          for (const f of readdirSync(join(FX, "codex-sessions/2026/11/21"))) {
+            writeFileSync(join(rolloutDir, f), readFileSync(join(FX, "codex-sessions/2026/11/21", f), "utf8"));
+          }
+        }
+      };
+
+      writeTrial(part1, "t1__a", true);
+      writeTrial(part1, "t1__b", false);
+      writeFileSync(join(part1, "pulled/out/proxy-sessions.jsonl"), "");
+      writeFileSync(
+        join(part1, "pulled/out/proxy-requests.jsonl"),
+        JSON.stringify({ event: "request", wire: "responses", trial: "t1__a", status: 200, reasoning_effort: "low" }) + "\n",
+      );
+
+      writeTrial(partRelaunch, "t1__r", true);
+      writeFileSync(join(partRelaunch, "pulled/out/proxy-sessions.jsonl"), JSON.stringify({ trial: "t1__r", ok_responses: 1, spent_micros: 1000, opened_at: "2026-12-11T12:05:00Z" }) + "\n");
+      writeFileSync(
+        join(partRelaunch, "pulled/out/proxy-requests.jsonl"),
+        JSON.stringify({ event: "request", wire: "responses", trial: "t1__r", status: 200, reasoning_effort: "low" }) + "\n",
+      );
+
+      // Verify buildWeeklyTable classifies Trial A as graded at low and infra at high
+      const lowRows = buildWeeklyTable({ jobs: [{ dir: join(part1, "pulled/jobs/job1"), part: "s1-1" }], sessions: [], expectedEffort: "low" });
+      const highRows = buildWeeklyTable({ jobs: [{ dir: join(part1, "pulled/jobs/job1"), part: "s1-1" }], sessions: [], expectedEffort: "high" });
+      expect(lowRows.find((r) => r.trial === "t1__a")?.outcome).toBe("graded");
+      expect(lowRows.find((r) => r.trial === "t1__a")?.effort).toBe("low");
+      expect(highRows.find((r) => r.trial === "t1__a")?.outcome).toBe("infra");
+
+      const histWeek = makeWeek({ date: "2026-12-04", sol_effort: undefined });
+      const highWeek = makeWeek({ date: "2026-12-11", sol_effort: "high" });
+      const histProf = profileFor("ws-2026-12-04-sol-1", histWeek);
+      const highProf = profileFor("ws-2026-12-11-sol-1", highWeek);
+      const runArg = [{ part: "s1-1", dir: join(part1, "pulled") }, { part: "s1-1-relaunch", dir: join(partRelaunch, "pulled") }];
+
+      expect(owed(runArg, "low").owed).toEqual([]);
+      expect(owed(runArg, "high").owed.length).toBe(1);
+      expect(histProf.attempt2!.owed(runArg).owed).toEqual([]);
+      expect(highProf.attempt2!.owed(runArg).owed.length).toBe(1);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("tableGate blocks look() on missing/wrong Sol effort and table --week refuses conflicting expectedEffort", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "w50-cli-guards-"));
+    try {
+      const W = join(tmp, "week");
+      mkdirSync(W, { recursive: true });
+      const spec = pinnedV2TaskSet();
+      const tars = { candidate: NONE_TAR_SHA256, stable: NONE_TAR_SHA256, none: NONE_TAR_SHA256 };
+      writeFileSync(join(W, "task-set.json"), readFileSync(join(REPO, CHANGE8, "task-set-v2.json")));
+      const week = makeWeek({
+        task_set: "v2",
+        task_set_file: "task-set.json",
+        task_set_sha256: spec.sha256,
+        contamination: {},
+        contamination_searched: ["candidate", "stable", "cx-candidate", "cx-stable"],
+        arms: { pass: true, tars },
+        sol: { arms: { pass: true, tars }, smoke: null, look: null },
+      });
+      writeFileSync(join(W, "week.json"), JSON.stringify(week, null, 2));
+
+      let i = 0;
+      const rows: WeeklyRow[] = spec.run.slice(0, spec.lookTasks).flatMap((task) => [
+        ...([0, 1, 2].map(() => makeWeeklyRow({ trial: "tr-" + ++i, task, wing: "opus", arm: "candidate" }))),
+        ...([0, 1, 2].map(() => makeWeeklyRow({ trial: "tr-" + ++i, task, wing: "opus", arm: "stable" }))),
+        ...([0, 1, 2].map(() => makeWeeklyRow({ trial: "tr-" + ++i, task, wing: "sol", arm: "candidate", effort: undefined }))),
+        ...([0, 1, 2].map(() => makeWeeklyRow({ trial: "tr-" + ++i, task, wing: "sol", arm: "stable", effort: "high" }))),
+      ]);
+      const badTable = join(tmp, "bad-table.jsonl");
+      writeFileSync(badTable, rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+      expect(await weeklyMain(["look", badTable, W])).toBe(2);
+
+      const goodTable = join(tmp, "good-table.jsonl");
+      writeFileSync(
+        goodTable,
+        rows.map((r) => JSON.stringify(r.wing === "sol" ? { ...r, effort: "high" } : r)).join("\n") + "\n",
+      );
+      expect(await weeklyMain(["look", goodTable, W])).toBe(0);
+
+      // table --week refuses conflicting expectedEffort (both flag orders)
+      const cfgConflict = join(tmp, "cfg-conflict.json");
+      writeFileSync(cfgConflict, JSON.stringify({ jobs: [], sessions: [], expectedEffort: "low" }));
+      expect(await weeklyMain(["table", cfgConflict, join(tmp, "out1.jsonl"), "--week", W])).toBe(2);
+      expect(await weeklyMain(["table", "--week", W, cfgConflict, join(tmp, "out2.jsonl")])).toBe(2);
+
+      // table --week accepts omitted expectedEffort
+      const cfgOk = join(tmp, "cfg-ok.json");
+      writeFileSync(cfgOk, JSON.stringify({ jobs: [], sessions: [] }));
+      expect(await weeklyMain(["table", "--week", W, cfgOk, join(tmp, "out3.jsonl")])).toBe(0);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("pilot-report --work cross-checks plan.inputs['week:task_set_sha256'] when pilot-task-set.json is absent or tampered", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "w50-pilot-work-"));
+    const weeklyManifestDir = join(REPO, "quick/laneb/arms/manifests/weekly");
+    const createdManifestDir = !existsSync(weeklyManifestDir);
+    const createdFiles: string[] = [];
+    try {
+      const spec = pinnedV2TaskSet();
+      const pilotWork = join(tmp, "pilot-work");
+      mkdirSync(pilotWork, { recursive: true });
+      writeFileSync(
+        join(pilotWork, "plan.json"),
+        JSON.stringify({
+          schema: 1,
+          item: "weekly-pilot",
+          task_set: "swerebench-multilang",
+          inputs: {
+            "week:task_set": "v2",
+            "week:task_set_sha256": spec.sha256,
+          },
+        }),
+      );
+
+      mkdirSync(weeklyManifestDir, { recursive: true });
+      const stubShas = { candidate: "c".repeat(64), stable: "s".repeat(64), none: NONE_TAR_SHA256 } as const;
+      const shaByArm: Record<"candidate" | "stable" | "none", string> = { ...stubShas };
+      for (const arm of ["candidate", "stable", "none"] as const) {
+        const f = join(weeklyManifestDir, arm + ".json");
+        if (existsSync(f)) {
+          shaByArm[arm] = JSON.parse(readFileSync(f, "utf8")).tar.sha256;
+        } else {
+          writeFileSync(f, JSON.stringify({ arm, tar: { sha256: stubShas[arm] } }) + "\n");
+          createdFiles.push(f);
+        }
+      }
+
+      let i = 0;
+      const pilotRows: WeeklyRow[] = spec.pilot.flatMap((task) =>
+        (["candidate", "stable", "none"] as const).map((arm) =>
+          makeWeeklyRow({ trial: "pt-" + ++i, task, wing: "opus", arm, tar_sha256: shaByArm[arm] }),
+        ),
+      );
+      const pilotTable = join(tmp, "pilot-table.jsonl");
+      writeFileSync(pilotTable, pilotRows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+
+      // Missing pilot-task-set.json + default v1 -> refused because plan.json says v2
+      expect(await weeklyMain(["pilot-report", pilotTable, "--work", pilotWork])).toBe(2);
+
+      // Missing pilot-task-set.json + explicit v2 with DIFFERENT sha256 -> refused
+      const otherManifest = join(tmp, "other-v2.json");
+      const raw = JSON.parse(readFileSync(join(REPO, CHANGE8, "task-set-v2.json"), "utf8"));
+      raw.mdd_points = 5.8;
+      writeFileSync(otherManifest, JSON.stringify(raw, null, 2));
+      expect(await weeklyMain(["pilot-report", pilotTable, "--work", pilotWork, "--task-set", "v2", "--task-set-file", otherManifest])).toBe(2);
+
+      // Missing pilot-task-set.json + matching manifest -> passes!
+      expect(await weeklyMain(["pilot-report", pilotTable, "--work", pilotWork, "--task-set", "v2", "--task-set-file", join(REPO, CHANGE8, "task-set-v2.json")])).toBe(0);
+
+      // Tampered pilot-task-set.json -> refused against plan.json's week:task_set_sha256
+      writeFileSync(join(pilotWork, "pilot-task-set.json"), JSON.stringify({ task_set: "v2", task_set_file: "task-set.json", task_set_sha256: sha256File(otherManifest) }));
+      writeFileSync(join(pilotWork, "task-set.json"), readFileSync(otherManifest));
+      expect(await weeklyMain(["pilot-report", pilotTable, "--work", pilotWork])).toBe(2);
+
+      // Direct pilotCheck on the 3 pinned v2 pilot tasks also passes
+      expect(pilotCheck(pilotRows, shaByArm, spec.pilot, "opus").failed).toEqual([]);
+    } finally {
+      for (const f of createdFiles) rmSync(f, { force: true });
+      if (createdManifestDir) rmSync(weeklyManifestDir, { recursive: true, force: true });
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("weekly report CLI renders vs none n/a on 0 baseline pairs and profileFor wires swerebench-multilang for v2 weeks", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "w50-report-e2e-"));
+    try {
+      const spec = pinnedV2TaskSet();
+      const customManifest = join(tmp, "v2-zero-none.json");
+      const raw = JSON.parse(readFileSync(join(REPO, CHANGE8, "task-set-v2.json"), "utf8"));
+      raw.max_ungraded = { candidate: 36, stable: 36, none: 120 };
+      writeFileSync(customManifest, JSON.stringify(raw, null, 2));
+      const customSha = sha256File(customManifest);
+
+      const W = join(tmp, "week");
+      const out = join(tmp, "out");
+      mkdirSync(W, { recursive: true });
+      const tars = { candidate: NONE_TAR_SHA256, stable: NONE_TAR_SHA256, none: NONE_TAR_SHA256 };
+      writeFileSync(join(W, "task-set.json"), readFileSync(customManifest));
+      const week = makeWeek({
+        task_set: "v2",
+        task_set_file: "task-set.json",
+        task_set_sha256: customSha,
+        contamination: {},
+        contamination_searched: ["candidate", "stable", "cx-candidate", "cx-stable"],
+        arms: { pass: true, tars },
+        smoke: { rig: [], flag: null, detail: [] },
+        look: { stop: null, at: "2026-12-11T13:00:00Z", rows: "look-rows.jsonl", rows_sha256: "0".repeat(64) },
+        sol: { arms: { pass: true, tars }, smoke: { rig: [], flag: null, detail: [] }, look: { stop: null, at: "2026-12-11T13:00:00Z", rows: "look-rows-sol.jsonl", rows_sha256: "0".repeat(64) } },
+      });
+      writeFileSync(join(W, "week.json"), JSON.stringify(week, null, 2));
+
+      // profileFor wires swerebench-multilang and records week:task_set + week:task_set_sha256
+      const opusProf = profileFor("ws-2026-12-11-1", week, REPO, W);
+      expect(opusProf.items["ws-2026-12-11-1"]!.taskSet).toBe("swerebench-multilang");
+      const inputs: Record<string, string> = {};
+      opusProf.parts("ws-2026-12-11-1", (f) => f.sha256, inputs);
+      expect(inputs["week:task_set"]).toBe("v2");
+      expect(inputs["week:task_set_sha256"]).toBe(customSha);
+
+      // Stub gstack-clone/bin/gstack-eval-plan so report succeeds with pass results_check
+      mkdirSync(join(W, "gstack-clone/bin"), { recursive: true });
+      writeFileSync(join(W, "gstack-clone/bin/gstack-eval-plan"), "process.exit(0);\n");
+
+      let i = 0;
+      const rows: WeeklyRow[] = spec.run.flatMap((task) =>
+        (["opus", "sol"] as const).flatMap((wing) =>
+          (["candidate", "stable", "none"] as const).flatMap((arm) =>
+            Array.from({ length: arm === "none" ? 1 : 3 }, () =>
+              makeWeeklyRow({
+                trial: "rep-" + ++i,
+                task,
+                wing,
+                arm,
+                outcome: arm === "none" ? "infra" : "graded",
+                pass: true,
+                effort: wing === "sol" && arm !== "none" ? "high" : undefined,
+              }),
+            ),
+          ),
+        ),
+      );
+      const tablePath = join(tmp, "table.jsonl");
+      writeFileSync(tablePath, rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+
+      expect(await weeklyMain(["report", tablePath, W, "--out", out])).toBe(0);
+      const rec = JSON.parse(readFileSync(join(out, "weekly.json"), "utf8"));
+      expect(rec.verdict).toBe("NO_CHANGE");
+      expect(rec.task_set).toBe("v2");
+      expect("vs_none" in rec.models[MODELS.opus.id]).toBe(false);
+      expect("vs_none" in rec.models[MODELS.sol.id]).toBe(false);
+      expect(readFileSync(join(out, "report.txt"), "utf8")).toContain("n/a (0 pairs)");
+      expect(readFileSync(join(out, "page-row.md"), "utf8")).toContain("vs none n/a");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});

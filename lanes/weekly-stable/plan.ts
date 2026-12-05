@@ -8,12 +8,13 @@ import { existsSync, readFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { hostTtlHours, itemCheck, L1, plannedCells, prefixOf, relaunchRects, seeded, type ItemDef, type PartPlan, type Profile } from "../../quick/laneb/l1/l1.ts";
 import { appendRow, fromMicros, Ledger, readRows, toMicros, type Row } from "../../quick/laneb/runner/ledger.ts";
+import { loadMultiLangPool, MULTILANG_POOL_FILE, MULTILANG_POOL_SHA256 } from "../../quick/laneb/runner/materialize.ts";
 import { blockUsd } from "../delivery-route/money.ts";
 import { frontMatterDigests, sha256, TASK_SETUP } from "../delivery-route/pins.ts";
-import { armOfLabel, CHANGE1, CHANGE6, isPilot, isTaskSetId, isWeeklyArm, labelsOf, MODELS, modelOfItem, PART_CAPS, PILOTS, PREREG, REPO, S390, S390_TASKS, specOf, tarNameOf, TASK_SET, TASK_SETS, TASKS, WEEK_ITEM, weekStop, WEEKLY, WEEKLY_ARM_NAMES, WEEKLY_ARMS, wingPaid, type ModelKey, type TaskSetId, type WeeklyArm } from "./pins.ts";
+import { armOfLabel, CHANGE1, CHANGE6, CHANGE8, isPilot, isTaskSetId, isWeeklyArm, labelsOf, MODELS, modelOfItem, PART_CAPS, PILOTS, PREREG, REPO, S390, S390_TASKS, specOf, tarNameOf, TASK_SET, TASK_SETS, TASKS, V2_TASKS, WEEK_ITEM, weekStop, WEEKLY, WEEKLY_ARM_NAMES, WEEKLY_ARMS, wingPaid, type ModelKey, type TaskSetId, type WeeklyArm } from "./pins.ts";
 
 /** Task-set names Lane B's prepare-run.ts and L1 ItemDef materialize natively. */
-export const HARNESS_TASK_SETS = ["swerebench-r3a4", "tb2"] as const satisfies readonly ItemDef["taskSet"][];
+export const HARNESS_TASK_SETS = ["swerebench-r3a4", "swerebench-multilang", "tb2"] as const satisfies readonly ItemDef["taskSet"][];
 export type HarnessTaskSet = (typeof HARNESS_TASK_SETS)[number];
 export const isHarnessTaskSet = (x: string): x is HarnessTaskSet => (HARNESS_TASK_SETS as readonly string[]).includes(x);
 /** Non-enumerable work-dir tag attached by readWeek so archived relative task-set paths resolve without polluting JSON. */
@@ -24,7 +25,9 @@ export const plannedMddPoints = (tasks: number) =>
 
 const pinErr = (m: string): never => { throw new Error("E_WEEKLY_PIN " + m); };
 const usage = (m: string): never => { throw new Error("E_USAGE " + m); };
-const TASK_ID = /^.+?__.+-\d+$/;
+const TASK_ID = /^.+?__.+-\d+(?:_interface)?$/;
+const SAFE_TASK_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const isSafeTaskId = (x: unknown): x is string => typeof x === "string" && SAFE_TASK_ID.test(x) && !x.includes("..");
 
 /** The week's seed: the first 4 bytes of SHA-256 of the UTC date string (YYYY-MM-DD), read big-endian (pre-run change 2). */
 export const weekSeed = (date: string) => createHash("sha256").update(date, "utf8").digest().readUInt32BE(0);
@@ -107,6 +110,11 @@ function harnessPoolTasks(harnessTaskSet: HarnessTaskSet, repo: string): Set<str
     const d = JSON.parse(readFileSync(p, "utf8")) as { tasks?: { task_id: string }[] };
     return new Set((d.tasks ?? []).map((t) => t.task_id));
   }
+  if (harnessTaskSet === "swerebench-multilang") {
+    const p = join(repo, MULTILANG_POOL_FILE);
+    if (!existsSync(p)) return null;
+    return new Set(loadMultiLangPool(p, MULTILANG_POOL_SHA256).map((t) => t.id));
+  }
   const p = join(repo, "quick/laneb/tasks/tasks.json");
   if (!existsSync(p)) return null;
   const d = JSON.parse(readFileSync(p, "utf8")) as { main?: { task_id: string }[]; reserves?: { task_id: string }[]; extension?: { task_id: string }[] };
@@ -127,17 +135,25 @@ export function loadTaskSetFile(file: string, repo = REPO): TaskSetSpec {
   }
   const harnessTaskSet = m.harness_task_set as HarnessTaskSet;
   if (typeof m.area !== "string" || !m.area.trim()) pinErr(file + ": area must be a non-empty string");
-  if (!Array.isArray(m.run) || m.run.length < S390.parts || !m.run.every((x) => typeof x === "string" && TASK_ID.test(x))) {
-    pinErr(file + ": run must be an array of at least " + S390.parts + " owner__repo-N task ids");
+  if (!Array.isArray(m.run) || m.run.length < S390.parts || !m.run.every(isSafeTaskId)) {
+    pinErr(file + ": run must be an array of at least " + S390.parts + " valid task ids");
   }
-  if (!Array.isArray(m.pilot) || !m.pilot.length || !m.pilot.every((x) => typeof x === "string" && TASK_ID.test(x))) pinErr(file + ": pilot must be a non-empty array of owner__repo-N task ids");
+  if (!Array.isArray(m.pilot) || !m.pilot.length || !m.pilot.every(isSafeTaskId)) pinErr(file + ": pilot must be a non-empty array of valid task ids");
   if (new Set(m.run).size !== m.run.length) pinErr(file + ": run holds duplicate task ids");
   if (new Set(m.pilot).size !== m.pilot.length) pinErr(file + ": pilot holds duplicate task ids");
   if (m.pilot.some((t) => m.run.includes(t))) pinErr(file + ": a pilot task appears in run");
   const pool = harnessPoolTasks(harnessTaskSet, repo);
   if (pool) {
     const unknown = [...m.run, ...m.pilot].filter((t) => !pool.has(t));
-    if (unknown.length) pinErr(file + ": " + unknown.length + " task id(s) are not in " + harnessTaskSet + "'s pool (" + unknown.slice(0, 3).join(", ") + ")");
+    if (unknown.length) {
+      if (harnessTaskSet !== "tb2" && unknown.some((t) => !TASK_ID.test(t))) {
+        pinErr(file + ": task id(s) must match owner__repo-N or be in " + harnessTaskSet + "'s pool (" + unknown.slice(0, 3).join(", ") + ")");
+      }
+      pinErr(file + ": " + unknown.length + " task id(s) are not in " + harnessTaskSet + "'s pool (" + unknown.slice(0, 3).join(", ") + ")");
+    }
+  } else if (harnessTaskSet !== "tb2") {
+    const badIds = [...m.run, ...m.pilot].filter((t) => !TASK_ID.test(t));
+    if (badIds.length) pinErr(file + ": task id(s) must match owner__repo-N (" + badIds.slice(0, 3).join(", ") + ")");
   }
   if (m.strata !== undefined) {
     if (!m.strata || typeof m.strata !== "object" || Array.isArray(m.strata)) pinErr(file + ": strata must be a map of task_id -> area");
@@ -154,9 +170,10 @@ export function loadTaskSetFile(file: string, repo = REPO): TaskSetSpec {
   if (!Number.isInteger(lookTasks) || lookTasks !== half || lookTasks < 2) {
     pinErr(file + ": look_tasks must be floor(run.length/2) (" + half + ", at least 2) to match S390's half-N O'Brien-Fleming stop bounds, not " + JSON.stringify(m.look_tasks));
   }
-  const maxDropped = m.max_dropped ?? Math.max(1, Math.floor(m.run.length * 0.1));
-  if (!Number.isInteger(maxDropped) || maxDropped < 0 || maxDropped > m.run.length) {
-    pinErr(file + ": max_dropped must be an integer in 0.." + m.run.length + ", not " + JSON.stringify(m.max_dropped));
+  const maxDroppedLimit = m.run.length - S390.parts;
+  const maxDropped = m.max_dropped ?? Math.min(maxDroppedLimit, Math.max(1, Math.floor(m.run.length * 0.1)));
+  if (!Number.isInteger(maxDropped) || maxDropped < 0 || maxDropped > maxDroppedLimit) {
+    pinErr(file + ": max_dropped must be an integer in 0.." + maxDroppedLimit + " (at least " + S390.parts + " tasks must remain), not " + JSON.stringify(m.max_dropped));
   }
   let maxUngraded: Record<WeeklyArm, number>;
   if (m.max_ungraded === undefined) {
@@ -191,6 +208,16 @@ export function loadTaskSetFile(file: string, repo = REPO): TaskSetSpec {
     run: m.run, pilot: m.pilot, ...(m.strata ? { strata: m.strata } : {}),
     lookTasks, parts, mddPoints, maxDropped, maxUngraded, file, sha256: sha256(raw),
   };
+}
+
+/** Verifies and loads pre-run change 8's SHA256-pinned 120-task SWE-rebench MultiLang v2 manifest. */
+export function pinnedV2TaskSet(repo = REPO): TaskSetSpec {
+  bundleText(V2_TASKS.file, V2_TASKS.sha256, repo);
+  const spec = loadTaskSetFile(join(repo, V2_TASKS.file), repo);
+  if (spec.id !== "v2" || spec.run.length !== V2_TASKS.tasks || spec.pilot.length !== V2_TASKS.pilot) {
+    pinErr(V2_TASKS.file + " does not hold " + V2_TASKS.tasks + " run and " + V2_TASKS.pilot + " pilot tasks");
+  }
+  return spec;
 }
 
 export type TaskSetRef = { task_set?: TaskSetId; task_set_file?: string | null; task_set_sha256?: string | null; [WEEK_DIR_SYM]?: string };
@@ -279,9 +306,9 @@ export function profileFor(item: string, week: WeekState | null, repo = REPO, ba
     seed,
     concurrent: concurrentOf(item),
     taskSetup: TASK_SETUP,
-    attempt2: { skip: () => null, owed: (runs) => owedReruns(runs) },
+    attempt2: { skip: () => null, owed: (runs) => owedReruns(runs, m === "sol" ? solEffortOf(week) : undefined) },
     parts: (name, _frozen, inputs) => {
-      for (const dir of [PREREG, CHANGE1, ...(m === "sol" ? [CHANGE6] : [])]) for (const [f, d] of frontMatterDigests(readFileSync(join(repo, dir, "README.md"), "utf8"))) inputs[dir.split("/").pop() + "/" + f] = d;
+      for (const dir of [PREREG, CHANGE1, ...(m === "sol" ? [CHANGE6] : []), ...(m === "neon" || ts.id === "v2" ? [CHANGE8] : [])]) for (const [f, d] of frontMatterDigests(readFileSync(join(repo, dir, "README.md"), "utf8"))) inputs[dir.split("/").pop() + "/" + f] = d;
       if (week) {
         inputs["week:candidate"] = week.candidate; inputs["week:stable"] = week.stable; inputs["week:dropped"] = week.dropped.join(",") || "-";
       }
@@ -311,7 +338,7 @@ export function teardownProfileFor(item: string, planTaskSet?: string): Profile 
     parts: () => usage("teardown profile cannot plan parts"),
   };
 }
-let owedReruns: (runs: { part: string; dir: string }[]) => { owed: { task: string; arm: string; reason: string }[]; rects: ReturnType<typeof relaunchRects> } = () => ({ owed: [], rects: [] });
+let owedReruns: (runs: { part: string; dir: string }[], expectedEffort?: string) => { owed: { task: string; arm: string; reason: string }[]; rects: ReturnType<typeof relaunchRects> } = () => ({ owed: [], rects: [] });
 /** read.ts registers the rerun rule here (an infrastructure session reruns once), so plan.ts holds no table code. */
 export const setOwedReruns = (f: typeof owedReruns) => { owedReruns = f; };
 

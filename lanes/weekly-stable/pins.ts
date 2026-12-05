@@ -14,11 +14,14 @@ export const CHANGE1 = "wiki/plans/2026-11-22-geva-573-weekly-stable-pre-run-cha
 export const CHANGE2 = "wiki/plans/2026-11-22-geva-573-weekly-stable-pre-run-change-2";
 export const CHANGE3 = "wiki/plans/2026-11-22-geva-573-weekly-stable-pre-run-change-3";
 export const CHANGE6 = "wiki/plans/2026-11-29-geva-612-weekly-stable-pre-run-change-6";
+export const CHANGE8 = "wiki/plans/2026-12-05-weekly-stable-pre-run-change-8";
 
 // tasks.txt: 80 "run" lines in run order, then the three "pilot" lines. s390-tasks.txt: all 130 in run order, its first 80
-// the run lines. Both are checked against these digests and their bundles' front matter.
+// the run lines. task-set-v2.json: 120 stratified MultiLang bug tasks + 3 pilot tasks. All checked against these digests
+// and their bundles' front matter.
 export const TASKS = { file: PREREG + "/tasks.txt", sha256: "ea4f2f65f90a1f06f18c3c4c6d5a98d0313c7f9f733ac1ac1c7ea70e88ec4e86", run: 80, pilot: 3 } as const;
 export const S390_TASKS = { file: CHANGE1 + "/s390-tasks.txt", sha256: "09e92ddec3ac05c92414cc66b8bf88271e9f820ab55db811b17ceeeeb4abd79e", tasks: 130 } as const;
+export const V2_TASKS = { file: CHANGE8 + "/task-set-v2.json", sha256: "a0daf8603e6f71fe8d631d2eea7c8e78560f6203980acfd0585da15d2f8d4b2c", tasks: 120, pilot: 3 } as const;
 export const TASK_SET = { name: "swerebench-r3a4", record: "v1", area: "python-bugfix" } as const;
 
 export type TaskSetId = "v1" | "v2";
@@ -26,7 +29,7 @@ export const TASK_SET_IDS = ["v1", "v2"] as const;
 export const isTaskSetId = (x: string): x is TaskSetId => (TASK_SET_IDS as readonly string[]).includes(x);
 export const TASK_SETS = {
   v1: { id: "v1" as const, name: TASK_SET.name, record: "v1" as const, area: TASK_SET.area, tasks: 130, pilot: 3, lookTasks: 65, maxDropped: 13, maxUngraded: { candidate: 39, stable: 39, none: 13 } },
-  v2: { id: "v2" as const, name: "swerebench-r3a4", record: "v2" as const, area: "multilang-bugfix", tasks: 120, pilot: 3, lookTasks: 60, maxDropped: 12, maxUngraded: { candidate: 36, stable: 36, none: 12 } },
+  v2: { id: "v2" as const, name: "swerebench-multilang", record: "v2" as const, area: "multilang-bugfix", tasks: 120, pilot: 3, lookTasks: 60, maxDropped: 12, maxUngraded: { candidate: 36, stable: 36, none: 12 } },
 } as const;
 
 // Unpinned weekly-stable Harbor agents (quick/laneb/runner/agent/laneb_weekly.py) enforcing eval-subject immunity

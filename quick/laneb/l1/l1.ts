@@ -86,7 +86,7 @@ export const L1_ROUTE_P1 = { ...L1_ROUTE, id: P1, label: "particle-1", item: "l1
 export const L1_ROUTE_SOL_F = { ...L1_ROUTE, item: "l1-route-sol-f", capFrom: "Amendment F's", routePrefix: "l1-route-sol-f/", ledgerPort: "9920" };
 
 // route: the route check a model's items need passed before they prepare.
-export type ItemDef = { capUsd: number; taskSet: "swerebench-r3a4" | "tb2"; cells: string; allowanceUsd: number; model: string; route?: RouteGate };
+export type ItemDef = { capUsd: number; taskSet: "swerebench-r3a4" | "swerebench-multilang" | "tb2"; cells: string; allowanceUsd: number; model: string; route?: RouteGate };
 export const ITEMS: Record<string, ItemDef> = {
   "pilot-opus": { capUsd: 80, taskSet: "swerebench-r3a4", cells: "cells.l1.json", allowanceUsd: 5, model: OPUS },
   "f1-opus": { capUsd: 680, taskSet: "swerebench-r3a4", cells: "cells.l1.json", allowanceUsd: 5, model: OPUS },

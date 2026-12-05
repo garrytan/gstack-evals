@@ -580,7 +580,7 @@ describe("pluggable task_set v2 support", () => {
 
     const bad = (name: string, obj: unknown) => { const p = join(d, name + ".json"); writeFileSync(p, JSON.stringify(obj)); return () => loadTaskSetFile(p); };
     expect(bad("schema", v2Manifest({ schema: 2 }))).toThrow(/E_WEEKLY_PIN/);
-    expect(bad("harness", v2Manifest({ harness_task_set: "swerebench-multilang" }))).toThrow(/E_WEEKLY_PIN.*harness_task_set/);
+    expect(bad("harness", v2Manifest({ harness_task_set: "unsupported-task-set" }))).toThrow(/E_WEEKLY_PIN.*harness_task_set/);
     expect(bad("unknown-pool-task", v2Manifest({ run: [...poolIds.slice(0, 11), "unknown__notinpool-99"] }))).toThrow(/not in swerebench-r3a4's pool/);
     expect(bad("dup", v2Manifest({ run: [poolIds[0], poolIds[0], poolIds[1], poolIds[2]] }))).toThrow(/duplicate/);
     expect(bad("badid", v2Manifest({ run: ["not-owner-repo", poolIds[0], poolIds[1]] }))).toThrow(/owner__repo-N/);

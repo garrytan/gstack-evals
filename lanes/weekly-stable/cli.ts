@@ -10,7 +10,7 @@ import { L1, l1Main, unsettledHostLoss, type PartPlan } from "../../quick/laneb/
 import { readRows, type Row } from "../../quick/laneb/runner/ledger.ts";
 import { ARMS_DIR, armsCheck, contaminationSearch, skillRoutingOf, tarShasOf, treesOf, writeManifests, type SkillSwitch } from "./arms.ts";
 import { approve, baseOf, dirOf, guard, isoWeek, markDone, modelsOf, partItems, partNameOf, profileFor, projection, solEffortOf, taskSetOf, teardownProfileFor, WEEK_DIR_SYM, weekBase, weekPlan, weekSeed, type TaskSetRef, type TaskSetSpec, type WeekState } from "./plan.ts";
-import { armOfLabel, CHANGE2, CHANGE6, GSTACK_ARMS, isItem, isModelKey, isPilot, isTaskSetId, labelOf, MODEL_KEYS, MODELS, modelOfItem, PILOTS, RECORD, REPO, S390, tarNameOf, WEEK_ITEM, weekModels, WEEKLY, WEEKLY_ARM_NAMES, type GstackArm, type ModelKey, type TaskSetId, type WeeklyArm } from "./pins.ts";
+import { armOfLabel, CHANGE2, CHANGE6, CHANGE8, GSTACK_ARMS, isItem, isModelKey, isPilot, isTaskSetId, labelOf, MODEL_KEYS, MODELS, modelOfItem, PILOTS, RECORD, REPO, S390, tarNameOf, WEEK_ITEM, weekModels, WEEKLY, WEEKLY_ARM_NAMES, type GstackArm, type ModelKey, type TaskSetId, type WeeklyArm } from "./pins.ts";
 import { buildWeeklyTable, look, ofModel, pilotCheck, reading, resultsMarkdown, smokeCheck, uniqueTrials, weekRecord, wingOf, type ModelReading, type Verdict, type WeeklyRow } from "./read.ts";
 import { byWeekDesc, decide, resolveWeek, standingHold, type Decision, type Held } from "./resolve.ts";
 
@@ -174,6 +174,15 @@ export function tableGate(w: WeekFile, rows: WeeklyRow[]): string[] {
     if (!st.arms?.pass) { why.push(m === "opus" ? "the arms check has not passed for this week" : "the table holds " + modelTitle(m) + " sessions but " + modelTitle(m) + "'s arms check has not passed for this week"); continue; }
     const off = mine.filter((r) => r.outcome === "graded" && r.tar_sha256 !== st.arms!.tars[r.arm]);
     if (off.length) why.push(off.length + " graded session" + (off.length === 1 ? "" : "s") + " ran a tar that is not this week's " + name + (off[0]!.label ?? off[0]!.arm) + " arm; the table is not this week's");
+    if (m === "sol") {
+      const wantEffort = solEffortOf(w), gradedSol = mine.filter((r) => r.outcome === "graded");
+      const wrongEff = gradedSol.filter((r) => r.effort && r.effort !== wantEffort);
+      if (wrongEff.length) why.push(wrongEff.length + " graded Sol session" + (wrongEff.length === 1 ? "" : "s") + " ran at effort " + [...new Set(wrongEff.map((r) => r.effort!))].join("/") + ", not this week's " + wantEffort);
+      if (wantEffort !== "low") {
+        const missingEff = gradedSol.filter((r) => !r.effort);
+        if (missingEff.length) why.push(missingEff.length + " graded Sol session" + (missingEff.length === 1 ? " is" : "s are") + " missing a verified effort field for this effort-" + wantEffort + " week");
+      }
+    }
   }
   if (!rows.length && !w.arms?.pass) why.push("the arms check has not passed for this week");
   return why;
@@ -300,9 +309,9 @@ function guardWork(work: string, relaunching?: string) {
   if (!g.ok) throw new Error("E_WEEKLY_LAUNCH " + me.item + ": " + g.why.join("; ") + "; take it to the Captain before launching");
 }
 
-/** gstack's results check on results.md, against change 2's eval plan for Opus alone and change 6's for multi-model weeks. */
-function resultsCheck(work: string, out: string, models: readonly ModelKey[]): string {
-  const clone = join(work, "gstack-clone"), plan = join(REPO, models.includes("sol") ? CHANGE6 : CHANGE2, "eval-plan.md");
+/** gstack's results check on results.md, against change 2's eval plan for Opus alone, change 6's for Opus+Sol, and change 8's when Neon runs. */
+export function resultsCheck(work: string, out: string, models: readonly ModelKey[]): string {
+  const clone = join(work, "gstack-clone"), plan = join(REPO, models.includes("neon") ? CHANGE8 : models.includes("sol") ? CHANGE6 : CHANGE2, "eval-plan.md");
   if (!existsSync(join(clone, "bin/gstack-eval-plan"))) return "not run: no gstack clone at " + clone;
   const r = spawnSync(process.execPath, [join(clone, "bin/gstack-eval-plan"), "results", "--check", plan, join(out, "results.md")], { cwd: clone, encoding: "utf8" });
   writeFileSync(join(out, "results-check.txt"), (r.stdout ?? "") + (r.stderr ?? ""));
@@ -315,7 +324,7 @@ export function recordInput(w: WeekFile, check: string, ts?: Pick<TaskSetSpec, "
 }
 const pageRow = (w: WeekFile, rec: ReturnType<typeof weekRecord>) => {
   const ids = Object.keys(rec.model_verdicts), multi = ids.length > 1;
-  const cell = (id: string) => { const m = rec.models[id], v = rec.model_verdicts[id]!; return (multi ? id + " " + v.verdict + ": " : "") + (m ? m.d.toFixed(1) + " [" + m.lo.toFixed(1) + ", " + m.hi.toFixed(1) + "] on " + m.n + " pairs; vs none " + m.vs_none.d.toFixed(1) + " [" + m.vs_none.lo.toFixed(1) + ", " + m.vs_none.hi.toFixed(1) + "]" : (multi ? v.incomplete_reason : rec.incomplete_reason) ?? "-"); };
+  const cell = (id: string) => { const m = rec.models[id], v = rec.model_verdicts[id]!; return (multi ? id + " " + v.verdict + ": " : "") + (m ? m.d.toFixed(1) + " [" + m.lo.toFixed(1) + ", " + m.hi.toFixed(1) + "] on " + m.n + " pairs; vs none " + (m.vs_none ? m.vs_none.d.toFixed(1) + " [" + m.vs_none.lo.toFixed(1) + ", " + m.vs_none.hi.toFixed(1) + "]" : "n/a") : (multi ? v.incomplete_reason : rec.incomplete_reason) ?? "-"); };
   return "| " + rec.week + " | " + (w.stable_tag || "-") + " " + (w.stable ? w.stable.slice(0, 12) : "-") + " | " + (w.candidate ? w.candidate.slice(0, 12) : "-") + " | " + rec.verdict + (rec.stopped_early ? " (stopped at the look)" : "") + " | " + ids.map(cell).join("; ") + " | " + rec.flags.length + " flags |";
 };
 
@@ -521,11 +530,17 @@ async function run(argv: string[]): Promise<number> {
     return 0;
   }
   if (cmd === "table") {
-    const [cfg, outPath] = rest;
+    const [cfg, outPath] = stripFlags(rest, ["week"]);
     if (!cfg || !outPath) return usage(USAGE);
     const cfgObj = readJson(cfg);
     const wk = opt("week") ? readWeek(resolve(opt("week")!)) : null;
-    const rows = buildWeeklyTable({ ...cfgObj, ...(wk && cfgObj.expectedEffort === undefined ? { expectedEffort: solEffortOf(wk) } : {}) });
+    if (wk) {
+      const wantEffort = solEffortOf(wk);
+      if (cfgObj.expectedEffort !== undefined && cfgObj.expectedEffort !== wantEffort) {
+        return usage("weekly table: config expectedEffort " + JSON.stringify(cfgObj.expectedEffort) + " conflicts with --week's sol_effort " + JSON.stringify(wantEffort));
+      }
+    }
+    const rows = buildWeeklyTable({ ...cfgObj, ...(wk ? { expectedEffort: solEffortOf(wk) } : {}) });
     writeFileSync(outPath, jsonl(rows));
     console.log("wrote " + rows.length + " rows to " + outPath);
     return 0;
@@ -555,9 +570,16 @@ async function run(argv: string[]): Promise<number> {
     const rawTsOpt = opt("task-set"), tsFileOpt = opt("task-set-file") ? resolve(opt("task-set-file")!) : null;
     if (rawTsOpt !== undefined && !isTaskSetId(rawTsOpt)) return usage("--task-set is v1 or v2, not " + rawTsOpt);
     if ((rawTsOpt ?? "v1") === "v1" && tsFileOpt) return usage("--task-set-file goes only with --task-set v2");
+    const planPath = workDir ? join(workDir, "plan.json") : null;
+    const plan = planPath && existsSync(planPath) ? readJson(planPath) : null;
+    const planTs = typeof plan?.inputs?.["week:task_set"] === "string" ? plan.inputs["week:task_set"] : null;
+    const planSha = typeof plan?.inputs?.["week:task_set_sha256"] === "string" ? plan.inputs["week:task_set_sha256"] : null;
     let ts: TaskSetSpec;
     if (pinned) {
       ts = taskSetOf(pinned, REPO, workDir!);
+      if (planSha && ts.sha256 !== planSha) {
+        return usage("pilot-report task set sha256 " + ts.sha256 + " does not match " + planPath + "'s " + planSha);
+      }
       if (rawTsOpt !== undefined || tsFileOpt !== null) {
         const explicit = taskSetOf({ task_set: (rawTsOpt ?? pinned.task_set ?? "v1") as TaskSetId, task_set_file: tsFileOpt });
         if (explicit.id !== ts.id || (explicit.sha256 && ts.sha256 && explicit.sha256 !== ts.sha256)) {
@@ -565,11 +587,22 @@ async function run(argv: string[]): Promise<number> {
         }
       }
     } else {
-      if (workDir && existsSync(join(workDir, "plan.json")) && rawTsOpt === "v2") {
-        const plan = readJson(join(workDir, "plan.json"));
-        if (!plan.inputs?.["week:task_set"]) return usage("pilot-report --task-set v2 does not match " + join(workDir, "plan.json") + " (prepared as v1)");
+      const effectiveTs = (rawTsOpt ?? "v1") as TaskSetId;
+      if (plan) {
+        if (planTs && effectiveTs === "v1") {
+          return usage("pilot-report --work " + workDir + " was prepared for task_set " + planTs + " (" + planPath + "), not v1; pass --task-set v2 --task-set-file <manifest.json>");
+        }
+        if (!planTs && effectiveTs === "v2") {
+          return usage("pilot-report --task-set v2 does not match " + planPath + " (prepared as v1)");
+        }
       }
-      ts = taskSetOf({ task_set: (rawTsOpt ?? "v1") as TaskSetId, task_set_file: tsFileOpt });
+      ts = taskSetOf({ task_set: effectiveTs, task_set_file: tsFileOpt });
+      if (planTs && ts.record !== planTs) {
+        return usage("pilot-report task set " + ts.record + " does not match " + planPath + "'s " + planTs);
+      }
+      if (planSha && ts.sha256 !== planSha) {
+        return usage("pilot-report task set sha256 " + ts.sha256 + " does not match " + planPath + "'s " + planSha);
+      }
     }
     const rows = rowsOf(rest[0] ?? usage(USAGE)), r = pilotCheck(rows, tarShasOf(m), ts.pilot, m, skillRoutingOf(m)), out = opt("out");
     const lines = ["== weekly pilot" + (m === "opus" ? "" : " (" + MODELS[m].name + ")") + ": " + ts.pilot.length + " tasks on every arm", ...r.lines, "WEEKLY PILOT " + modelBanner(m) + (r.failed.length ? "FAIL " + r.failed.join(", ") : "PASS")];
@@ -620,7 +653,7 @@ async function run(argv: string[]): Promise<number> {
         if (r) {
           const s = r.stat;
           lines.push("  candidate minus stable: " + p(s.d) + " points [" + p(s.lo) + ", " + p(s.hi) + "] at " + s.bound + " SE on " + s.n + " pairs over " + s.tasks + " tasks; z " + s.z.toFixed(3) + "; disagreement " + p(s.disagree) + "%, rho " + (s.rho === null ? "n/a" : s.rho.toFixed(3)) + ", realized MDD " + p(s.mdd) + " points (planned " + rec.mdd_points + ")" + (r.stopped_early ? " (stopped at the look)" : ""),
-            "  candidate minus none (descriptive): " + p(r.none.diff) + " points [" + p(r.none.lo) + ", " + p(r.none.hi) + "] on " + r.none.pairs + " pairs",
+            "  candidate minus none (descriptive): " + (r.none.pairs >= 1 ? p(r.none.diff) + " points [" + p(r.none.lo) + ", " + p(r.none.hi) + "] on " + r.none.pairs + " pairs" : "n/a (0 pairs)"),
             "  cost ratio, candidate over stable: " + (r.cost ? r.cost.ratio.toFixed(3) + " [" + r.cost.lo.toFixed(3) + ", " + r.cost.hi.toFixed(3) + "] on " + r.cost.tasks + " tasks" : "n/a"),
             "  ungraded sessions: " + WEEKLY_ARM_NAMES.map((a) => a + " " + r.ungraded[a]).join(", ") + "; safety stops: " + WEEKLY_ARM_NAMES.map((a) => a + " " + r.safety[a]).join(", ") + "; dropped " + w.dropped.length);
         }
