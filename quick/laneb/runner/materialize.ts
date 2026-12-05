@@ -8,10 +8,16 @@ import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statS
 import { createHash } from "node:crypto";
 import { join, relative } from "node:path";
 
-export const APPLY_BLOCK = `# laneb: separate verifier. Apply the agent's patch from the artifact, staging new files
+export function safeContainerPath(p: unknown): string {
+  if (p === undefined || p === null || p === "") return "";
+  if (typeof p !== "string" || !p.startsWith("/") || /[\r\n\0'"]/.test(p)) throw new Error(`invalid container path ${JSON.stringify(p)}`);
+  return p;
+}
+export function applyBlock(repoDir = "/testbed"): string {
+  return `# laneb: separate verifier. Apply the agent's patch from the artifact, staging new files
 # so the task's own \`git clean -fd\` keeps them, then run the task's grader unchanged.
 mkdir -p /logs/verifier
-cd /testbed
+cd ${repoDir}
 if [ -s /logs/artifacts/model.patch ]; then
   git update-index -q --refresh >/dev/null 2>&1 || true
   if ! git apply --index --whitespace=nowarn /logs/artifacts/model.patch; then
@@ -21,6 +27,9 @@ if [ -s /logs/artifacts/model.patch ]; then
   fi
 fi
 `;
+}
+
+export const APPLY_BLOCK = applyBlock("/testbed");
 
 export function treeDigest(dir: string): string {
   const files: string[] = [];
@@ -83,7 +92,8 @@ export function taskToml(agentTimeoutSec: number, verifierTimeoutSec: number, ne
 // Every file of the source tests/ goes to the verifier and is copied into it, test.sh first. A source may pin its base
 // image (image, written into both FROM lines), keep its own resources, and replace the verifier's uv install with its own
 // setup lines (verifierSetup).
-export function materialize(src: string, dest: string, opts: { runtimeStages: string; runtimeCopy: string; agentTimeoutSec: number; verifierTimeoutSec: number; network: "allowlist" | "public"; image?: string; source?: { label: string; resources: Resources }; verifierSetup?: string[] }) {
+export function materialize(src: string, dest: string, opts: { runtimeStages: string; runtimeCopy: string; agentTimeoutSec: number; verifierTimeoutSec: number; network: "allowlist" | "public"; image?: string; source?: { label: string; resources: Resources }; verifierSetup?: string[]; repoDir?: string }) {
+  const repoDir = safeContainerPath(opts.repoDir) || "/testbed";
   if (existsSync(dest)) rmSync(dest, { recursive: true });
   mkdirSync(join(dest, "environment"), { recursive: true });
   mkdirSync(join(dest, "tests"), { recursive: true });
@@ -91,7 +101,7 @@ export function materialize(src: string, dest: string, opts: { runtimeStages: st
   if (existsSync(join(src, "solution"))) {
     cpSync(join(src, "solution"), join(dest, "solution"), { recursive: true });
     const solve = join(dest, "solution", "solve.sh");
-    writeFileSync(solve, readFileSync(solve, "utf8").trimEnd() + "\n\n# laneb: publish the oracle's change the way the agent does, for the separate verifier.\nmkdir -p /logs/artifacts && cd /testbed && git add -A && git diff --cached --binary HEAD > /logs/artifacts/model.patch\n", { mode: 0o755 });
+    writeFileSync(solve, readFileSync(solve, "utf8").trimEnd() + `\n\n# laneb: publish the oracle's change the way the agent does, for the separate verifier.\nmkdir -p /logs/artifacts && cd ${repoDir} && git add -A && git diff --cached --binary HEAD > /logs/artifacts/model.patch\n`, { mode: 0o755 });
   }
   const sourceDocker = readFileSync(join(src, "environment", "Dockerfile"), "utf8");
   const image = opts.image ?? baseImage(sourceDocker);
@@ -104,10 +114,10 @@ export function materialize(src: string, dest: string, opts: { runtimeStages: st
   writeFileSync(join(dest, "environment", "Dockerfile"), opts.runtimeStages + "\n" + envDocker.trimEnd() + "\n\n" + opts.runtimeCopy);
   const testSh = readFileSync(join(src, "tests", "test.sh"), "utf8");
   const body = testSh.replace(/^#!.*\n/, "");
-  writeFileSync(join(dest, "tests", "test.sh"), "#!/bin/bash\n" + APPLY_BLOCK + body, { mode: 0o755 });
+  writeFileSync(join(dest, "tests", "test.sh"), "#!/bin/bash\n" + applyBlock(repoDir) + body, { mode: 0o755 });
   writeFileSync(
     join(dest, "tests", "Dockerfile"),
-    [`FROM ${image}`, "WORKDIR /testbed", ...(opts.verifierSetup ?? ["RUN curl -LsSf https://astral.sh/uv/0.7.13/install.sh | sh"]), "RUN mkdir -p /logs /tests", `COPY ${["test.sh", ...testFiles].join(" ")} /tests/`, "RUN chmod +x /tests/test.sh", ""].join("\n"),
+    [`FROM ${image}`, `WORKDIR ${repoDir}`, ...(opts.verifierSetup ?? ["RUN curl -LsSf https://astral.sh/uv/0.7.13/install.sh | sh"]), "RUN mkdir -p /logs /tests", `COPY ${["test.sh", ...testFiles].join(" ")} /tests/`, "RUN chmod +x /tests/test.sh", ""].join("\n"),
   );
   writeFileSync(join(dest, "task.toml"), taskToml(opts.agentTimeoutSec, opts.verifierTimeoutSec, opts.network, readFileSync(join(src, "task.toml"), "utf8"), opts.source));
   return { image, sourceDigest: treeDigest(src), digest: treeDigest(dest) };
@@ -233,7 +243,7 @@ export function loadR3Drops(path: string, wantSha256: string, band: string[]): R
   return doc.dropped.map((d) => ({ task_id: d.task, reason: d.reason }));
 }
 
-function tomlNumber(text: string, section: string, key: string): number | null {
+export function tomlNumber(text: string, section: string, key: string): number | null {
   const body = new RegExp(`^\\[${section}\\]\\s*$([\\s\\S]*?)(?=^\\[|(?![\\s\\S]))`, "m").exec(text)?.[1] ?? "";
   const v = new RegExp(`^\\s*${key}\\s*=\\s*([0-9.]+)`, "m").exec(body)?.[1];
   return v === undefined ? null : Number(v);
@@ -266,7 +276,7 @@ export function loadRebenchPool(path: string, wantSha256: string): RebenchTask[]
   return (JSON.parse(raw.toString("utf8")) as { tasks: RebenchTask[] }).tasks;
 }
 
-function tomlString(text: string, section: string, key: string): string | null {
+export function tomlString(text: string, section: string, key: string): string | null {
   const body = new RegExp(`^\\[${section}\\]\\s*$([\\s\\S]*?)(?=^\\[|(?![\\s\\S]))`, "m").exec(text)?.[1] ?? "";
   return new RegExp(`^\\s*${key}\\s*=\\s*['"]?([^'"\\s]+)['"]?\\s*$`, "m").exec(body)?.[1] ?? null;
 }

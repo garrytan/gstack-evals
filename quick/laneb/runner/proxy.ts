@@ -51,6 +51,30 @@ export function costMicros(u: Usage, p: Price): number {
   return Math.ceil(usd * 1_000_000);
 }
 
+/** Provider-reported cost in integer micro-dollars (rounded up), or 0 when absent, non-finite, or non-positive. */
+export function providerCostMicros(providerCostUsd: number | null): number {
+  if (typeof providerCostUsd !== "number" || !Number.isFinite(providerCostUsd) || providerCostUsd <= 0) return 0;
+  return Math.ceil(Number((providerCostUsd * 1_000_000).toFixed(3)));
+}
+
+/** True when a route targets OpenRouter (by route key or base_url host), where provider_cost_usd floors settlement. */
+export function isOpenRouterRoute(routeName: string, route?: Pick<RouteCfg, "base_url">): boolean {
+  if (routeName.toLowerCase() === "openrouter") return true;
+  if (!route?.base_url) return false;
+  try {
+    const host = new URL(route.base_url).hostname.toLowerCase();
+    return host === "openrouter.ai" || host.endsWith(".openrouter.ai");
+  } catch {
+    return false;
+  }
+}
+
+/** Settled request cost in integer micro-dollars: max(token_cost, provider_cost_usd) on OpenRouter routes. */
+export function settledCostMicros(u: Usage, m: Pick<ModelCfg, "price_per_mtok" | "long_prompt">, providerCostUsd: number | null, applyProviderFloor: boolean): number {
+  const tokenMicros = costMicros(u, priceFor(u, m));
+  return applyProviderFloor ? Math.max(tokenMicros, providerCostMicros(providerCostUsd)) : tokenMicros;
+}
+
 // Worst case for one request: every input token billed at the highest rate the body can incur
 // (uncached or a 5-minute cache write; a 1-hour write only when the body asks for a ttl other than 5m), plus max_tokens of output.
 export function worstCaseMicros(inputTokens: number, maxTokens: number, p: Price, longTtl = true): number {
@@ -195,12 +219,17 @@ export class SseUsage {
             this.sawStart = true;
             mergeUsage(this.usage, data.message?.usage);
             if (typeof data.message?.usage?.input_tokens === "number") this.sawInput = true;
+            if (typeof data.message?.usage?.cost === "number" && Number.isFinite(data.message.usage.cost) && data.message.usage.cost >= 0) {
+              this.providerCost = this.providerCost === null ? data.message.usage.cost : Math.max(this.providerCost, data.message.usage.cost);
+            }
           }
           if (data.type === "message_delta") {
             mergeUsage(this.usage, data.usage);
             this.note(data.usage);
             if (data.delta?.stop_reason) this.stopReason = data.delta.stop_reason;
-            if (typeof data.usage?.cost === "number") this.providerCost = data.usage.cost;
+            if (typeof data.usage?.cost === "number" && Number.isFinite(data.usage.cost) && data.usage.cost >= 0) {
+              this.providerCost = this.providerCost === null ? data.usage.cost : Math.max(this.providerCost, data.usage.cost);
+            }
           }
           if (data.type === "error" && !this.error) this.error = { type: String(data.error?.type ?? ""), message: String(data.error?.message ?? "").slice(0, 300) };
         } catch {}
@@ -539,10 +568,19 @@ export function startProxy(opts: ProxyOptions) {
       // complete=false charges the worst case: a stream cut off before its final usage, a body that failed mid-read,
       // a 200 without usage, or a request that failed after it may have reached the provider. Its input side is raised to
       // any input the response already reported, so a request whose real count passed its bound is never charged below it.
-      const failWorst = (u: Usage) => Math.max(worst, worstCaseMicros(u.input_tokens + u.cache_creation_input_tokens + u.cache_creation_1h_input_tokens + u.cache_read_input_tokens, maxOut, maxPrice(model), longTtl));
+      // On OpenRouter routes, settlement also floors at provider_cost_usd so upstream pricing drift or surcharges never under-bill.
+      const applyProviderFloor = isOpenRouterRoute(model.route, route);
+      const failWorst = (u: Usage, providerCost: number | null = null) => Math.max(
+        worst,
+        worstCaseMicros(u.input_tokens + u.cache_creation_input_tokens + u.cache_creation_1h_input_tokens + u.cache_read_input_tokens, maxOut, maxPrice(model), longTtl),
+        applyProviderFloor ? providerCostMicros(providerCost) : 0,
+      );
       const account = (usage: Usage, providerCost: number | null, status: number, stream: boolean, stopReason: string | null, complete: boolean, extra: Record<string, unknown> = {}) => {
-        const micros = complete ? costMicros(usage, priceFor(usage, model)) : failWorst(usage);
-        const entry = { session: s.id, trial: s.trial, model: s.model, request: rid, requested_model: requested, upstream_model: model.upstream_model, status, stream, complete, usage, cost_micros: micros, worst_micros: worst, input_tokens_bound: inputTokens, counted, body_bytes: outBody.length, max_tokens: maxOut, provider_cost_usd: providerCost, stop_reason: stopReason, ms: Date.now() - started, ...routeEvidence, ...extra };
+        const tokenMicros = costMicros(usage, priceFor(usage, model));
+        const billedMicros = applyProviderFloor ? providerCostMicros(providerCost) : 0;
+        const micros = complete ? settledCostMicros(usage, model, providerCost, applyProviderFloor) : failWorst(usage, providerCost);
+        const floorMeta = applyProviderFloor && providerCost !== null ? { token_cost_micros: tokenMicros, provider_cost_micros: billedMicros } : {};
+        const entry = { session: s.id, trial: s.trial, model: s.model, request: rid, requested_model: requested, upstream_model: model.upstream_model, status, stream, complete, usage, cost_micros: micros, ...floorMeta, worst_micros: worst, input_tokens_bound: inputTokens, counted, body_bytes: outBody.length, max_tokens: maxOut, provider_cost_usd: providerCost, stop_reason: stopReason, ms: Date.now() - started, ...routeEvidence, ...extra };
         if (!s.pending.delete(rid)) { log({ event: "late_usage", ...entry }); return; }
         if (status === 200 && !extra.sse_error && !extra.error) s.okResponses++;
         s.spentMicros += micros;
@@ -576,7 +614,7 @@ export function startProxy(opts: ProxyOptions) {
           if (responses) Object.assign(usage, responsesUsage(j.usage));
           else mergeUsage(usage, j.usage);
           hasUsage = typeof j.usage?.input_tokens === "number" && typeof j.usage?.output_tokens === "number";
-          if (typeof j.usage?.cost === "number") providerCost = j.usage.cost;
+          if (typeof j.usage?.cost === "number" && Number.isFinite(j.usage.cost) && j.usage.cost >= 0) providerCost = j.usage.cost;
           stopReason = (responses ? j.status : j.stop_reason) ?? null;
           if (upstream.status >= 400) log({ event: "upstream_status", session: s.id, status: upstream.status, error_type: j.error?.type, message: String(j.error?.message ?? "").slice(0, 300) });
         } catch {}
@@ -602,7 +640,7 @@ export function startProxy(opts: ProxyOptions) {
         if (r.value) {
           parser.feed(decoder.decode(r.value, { stream: true }));
           const p = s.pending.get(rid);
-          if (p) p.worst = failWorst(parser.usage);
+          if (p) p.worst = failWorst(parser.usage, parser.providerCost);
         }
         return r;
       };

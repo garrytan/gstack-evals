@@ -146,6 +146,9 @@ export class ResponsesSseUsage {
           if (TERMINAL.has(data.type)) {
             const usage = data.response?.usage;
             if (hasResponsesUsage(usage)) { this.usage = responsesUsage(usage); this.sawInput = this.sawOutput = true; }
+            if (typeof usage?.cost === "number" && Number.isFinite(usage.cost) && usage.cost >= 0) {
+              this.providerCost = this.providerCost === null ? usage.cost : Math.max(this.providerCost, usage.cost);
+            }
             this.stopReason = String(data.response?.status ?? data.type.slice("response.".length));
             if (data.type === "response.failed" && !this.error) this.error = { type: String(data.response?.error?.code ?? "response_failed"), message: String(data.response?.error?.message ?? "").slice(0, 300) };
           }

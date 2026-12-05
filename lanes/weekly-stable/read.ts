@@ -53,6 +53,13 @@ function armEvent(dir: string, events = "usersim-events.jsonl"): string | null {
 }
 const readJson = (p: string) => { try { return JSON.parse(readFileSync(p, "utf8")); } catch { return null; } };
 const walk = (d: string): string[] => (existsSync(d) ? readdirSync(d).sort().flatMap((f) => (statSync(join(d, f)).isDirectory() ? walk(join(d, f)) : [join(d, f)])) : []);
+const patchExportFailed = (summary: any): string | null => {
+  const p = summary?.patch;
+  if (!p || typeof p !== "object" || p.skipped) return null;
+  if (p.error) return "patch export failed (" + String(p.error).slice(0, 120) + ")";
+  if (typeof p.rc === "number" && p.rc !== 0) return "patch export failed (rc=" + p.rc + ")";
+  return null;
+};
 let LINES: any = null;
 
 export type WeeklyRowCtx = { part: string | null; sessions: Map<string, any[]>; home: string; metered?: Map<string, Set<string>>; meterError?: string | null; expectedEffort?: string };
@@ -77,7 +84,8 @@ export function codexWeeklyRow(dir: string, ctx: WeeklyRowCtx): WeeklyRow | null
   const exc = result?.exception_info?.exception_type ?? null, rewards = result?.verifier_result?.rewards, keys = rewards && typeof rewards === "object" ? Object.keys(rewards) : [];
   const v = keys.includes("reward") ? rewards.reward : keys.length === 1 ? rewards[keys[0]!] : undefined, raw = typeof v === "number" ? v : typeof v === "string" && v.trim() !== "" ? Number(v) : NaN;
   const reward = result && Number.isFinite(raw) ? raw : null, allowance = (last?.refused_budget ?? 0) > 0, time = exc === "AgentTimeoutError";
-  const other = !root ? "no rollout copied out for the root thread"
+  const patchErr = patchExportFailed(summary);
+  const other = patchErr ? patchErr : !root ? "no rollout copied out for the root thread"
     : root.cli_version !== CODEX.version ? "the root rollout's Codex is " + root.cli_version + ", not " + CODEX.version
     : root.models.some((m) => m !== M.id) ? "the root thread ran " + root.models.join("/") + ", not " + M.id
     : efforts.some((e) => e !== wantEffort) ? "a thread ran at effort " + efforts.join("/") + ", not " + wantEffort
@@ -129,17 +137,20 @@ export function claudeWeeklyRow(dir: string, ctx: WeeklyRowCtx): WeeklyRow | nul
   const responded = last ? (last.ok_responses ?? 0) > 0 : p.model_text;
   const exc = result?.exception_info?.exception_type ?? null, rewards = result?.verifier_result?.rewards, keys = rewards && typeof rewards === "object" ? Object.keys(rewards) : [];
   const v = keys.includes("reward") ? rewards.reward : keys.length === 1 ? rewards[keys[0]!] : undefined, raw = typeof v === "number" ? v : typeof v === "string" && v.trim() !== "" ? Number(v) : NaN;
+  const summary = readJson(join(dir, "evaluator", "laneb-summary.json"));
+  const patchErr = patchExportFailed(summary);
   const reward = result && Number.isFinite(raw) ? raw : null, allowance = (last?.refused_budget ?? 0) > 0;
   let outcome: B1Row["outcome"] = "infra", reason: string;
   if (exc === "LedgerCapStop") { outcome = "cap_stop"; reason = "ledger cap stop"; }
   else if (!result) reason = "no result.json";
   else if (!responded) reason = "no model response reached the agent" + (exc ? " (" + exc + ")" : "");
+  else if (patchErr) reason = patchErr;
   else if (reward === null) reason = "no verifier reward, verifier infrastructure error" + (allowance ? " (allowance stop)" : p.turn_cap ? " (turn cap)" : exc ? " (" + exc + ")" : "");
   else { outcome = "graded"; reason = allowance ? "allowance stop, graded on the shipped diff" : p.turn_cap ? "turn cap, graded on the shipped diff" : exc ? exc + ", graded on the shipped diff" : "graded"; }
   const cc = join(dir, "evaluator", "claude-projects");
   const main = existsSync(cc) ? readdirSync(cc).flatMap((d) => (statSync(join(cc, d)).isDirectory() ? readdirSync(join(cc, d)).filter((f) => f.endsWith(".jsonl")).map((f) => join(cc, d, f)) : [])) : [];
   const transcript = main.length === 1 ? readFileSync(main[0]!, "utf8") : null;
-  const patchFile = join(dir, "artifacts", "logs", "artifacts", "model.patch"), usage = readJson(join(dir, "evaluator", "laneb-summary.json"))?.session?.usage;
+  const patchFile = join(dir, "artifacts", "logs", "artifacts", "model.patch"), usage = summary?.session?.usage;
   const init = recs.find((r) => r.type === "SystemMessage" && Array.isArray(r.init?.skills))?.init;
   const logFile = join(dir, "evaluator", "gstack-hooks", "hooks", "skill-route.log"), log = existsSync(logFile) ? readFileSync(logFile, "utf8") : null;
   const b = blocks(recs);
@@ -230,8 +241,8 @@ export function replacedTrials(rows: WeeklyRow[]): Set<string> {
   return out;
 }
 /** An infrastructure session (no model response) reruns once, in a part of its own after its part ends. */
-export function owed(runs: { part: string; dir: string }[]) {
-  const rows = uniqueTrials(runs.flatMap((r) => { const c = pulledInputs(r.dir, r.part); return c.jobs.length ? buildWeeklyTable(c) : []; }), "the attempt-2 planner's pulls of " + runs.map((r) => r.part).join(", ")), gone = replacedTrials(rows), owe = rows.filter((r) => needsRerun(r as unknown as B1Row) && !gone.has(r.trial) && !r.meter_error);
+export function owed(runs: { part: string; dir: string }[], expectedEffort?: string) {
+  const rows = uniqueTrials(runs.flatMap((r) => { const c = pulledInputs(r.dir, r.part); return c.jobs.length ? buildWeeklyTable({ ...c, ...(expectedEffort !== undefined ? { expectedEffort } : {}) }) : []; }), "the attempt-2 planner's pulls of " + runs.map((r) => r.part).join(", ")), gone = replacedTrials(rows), owe = rows.filter((r) => needsRerun(r as unknown as B1Row) && !gone.has(r.trial) && !r.meter_error);
   const n = new Map<string, number>(), label = (r: WeeklyRow) => r.label ?? r.arm;
   for (const r of owe) n.set(r.task + "\t" + label(r), (n.get(r.task + "\t" + label(r)) ?? 0) + 1);
   return { owed: owe.map((r) => ({ task: r.task, arm: label(r), reason: r.reason })), rects: relaunchRects([...n].map(([k, replicates]) => ({ task: k.split("\t")[0]!, arm: k.split("\t")[1]!, replicates }))) };
@@ -348,7 +359,12 @@ export function reading(w: WeekInput) {
   if (torn) why.push("a proxy request log is torn, so " + torn + " session" + (torn === 1 ? "'s" : "s'") + " metered efforts can't be checked");
   const capStop = rows.some((r) => r.outcome === "cap_stop");
   if (capStop) why.push("a ledger item hit a cap stop");
-  const effs = model === "sol" ? [...new Set(rows.filter((r) => r.outcome === "graded" && r.effort).map((r) => r.effort!))] : [];
+  const gradedSol = model === "sol" ? rows.filter((r) => r.outcome === "graded") : [];
+  const effs = [...new Set(gradedSol.filter((r) => r.effort).map((r) => r.effort!))];
+  const missingEff = gradedSol.filter((r) => !r.effort).length;
+  if (model === "sol" && w.expectedEffort && w.expectedEffort !== "low" && missingEff > 0) {
+    why.push(missingEff + " graded Sol session" + (missingEff === 1 ? " is" : "s are") + " missing a verified effort field for effort " + w.expectedEffort);
+  }
   if (model === "sol" && effs.length > 1) why.push("Sol sessions mixed reasoning efforts (" + effs.join(", ") + ")");
   else if (model === "sol" && w.expectedEffort && effs.length === 1 && effs[0] !== w.expectedEffort) why.push("Sol sessions ran at effort " + effs[0] + ", not " + w.expectedEffort);
   const effort = model === "sol" ? (effs[0] ?? w.expectedEffort ?? MODELS.sol.effort) : MODELS[model].effort;
@@ -376,7 +392,7 @@ export function reading(w: WeekInput) {
   if (!why.length && early && verdict !== w.stoppedAt) why.push("the look stopped for " + w.stoppedAt + " but the rows read " + verdict), verdict = "INCOMPLETE";
   if (verdict !== "INCOMPLETE") {
     if (stat.d <= -mddPoints / 100 && stat.lo < 0 && stat.hi > 0) flags.push("candidate minus stable is " + f1(pts(stat.d)) + " points, at or below minus the planned MDD of " + mddPoints + ", while its interval crosses 0");
-    if (none.hi < 0) flags.push("candidate minus none is " + f1(pts(none.diff)) + " points [" + f1(pts(none.lo)) + ", " + f1(pts(none.hi)) + "], wholly below 0");
+    if (none.pairs >= 1 && Number.isFinite(none.hi) && none.hi < 0) flags.push("candidate minus none is " + f1(pts(none.diff)) + " points [" + f1(pts(none.lo)) + ", " + f1(pts(none.hi)) + "], wholly below 0");
     if (cost && cost.lo > 1 && cost.ratio >= S390.costFlag) flags.push("the candidate costs " + cost.ratio.toFixed(2) + "x stable [" + cost.lo.toFixed(2) + ", " + cost.hi.toFixed(2) + "] per session");
     if (Math.abs(safety.candidate - safety.stable) >= S390.safetyFlag) flags.push("provider safety stops: candidate " + safety.candidate + ", stable " + safety.stable);
     if (stat.hi < 0) flags.push("area " + area + ": " + f1(pts(stat.d)) + " points [" + f1(pts(stat.lo)) + ", " + f1(pts(stat.hi)) + "], wholly below 0");
@@ -432,7 +448,7 @@ export function weekRecord(input: Reading | null | ModelReading[], o: RecordInpu
   return {
     schema: RECORD.schema, week: o.week, task_set: o.task_set ?? TASK_SET.record, candidate: { sha: o.candidate }, stable: o.stable, window: o.window, verdict: top,
     mdd_points: mddPoints, interval: RECORD.interval,
-    models: Object.fromEntries(ran.map((x) => [id(x.model), { ...modelMeta(x), n: x.r!.stat.n, d: pts(x.r!.stat.d), lo: pts(x.r!.stat.lo), hi: pts(x.r!.stat.hi), vs_none: { d: pts(x.r!.none.diff), lo: pts(x.r!.none.lo), hi: pts(x.r!.none.hi) } }])),
+    models: Object.fromEntries(ran.map((x) => [id(x.model), { ...modelMeta(x), n: x.r!.stat.n, d: pts(x.r!.stat.d), lo: pts(x.r!.stat.lo), hi: pts(x.r!.stat.hi), ...(x.r!.none.pairs >= 1 && Number.isFinite(x.r!.none.diff) && Number.isFinite(x.r!.none.lo) && Number.isFinite(x.r!.none.hi) ? { vs_none: { d: pts(x.r!.none.diff), lo: pts(x.r!.none.lo), hi: pts(x.r!.none.hi) } } : {}) }])),
     model_verdicts: Object.fromEntries(each.map((x) => [id(x.model), { ...modelMeta(x), verdict: x.v, incomplete_reason: x.v === "INCOMPLETE" ? x.why : null, stopped_early: x.r?.stopped_early ?? false, realized: x.ran ? realized(x.r!) : null }])),
     areas: ran.flatMap((x) => [
       { name: o.area ?? x.r!.area ?? TASK_SET.area, model: id(x.model), d: pts(x.r!.stat.d), lo: pts(x.r!.stat.lo), hi: pts(x.r!.stat.hi) },
