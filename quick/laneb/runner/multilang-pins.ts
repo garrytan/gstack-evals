@@ -56,3 +56,72 @@ export function multiLangPayloadDigest(dest: string): string {
   }
   return "sha256:" + h.digest("hex");
 }
+
+/** Full recursive sha256 tree digest of a materialized MultiLang task directory (covering environment/Dockerfile,
+ *  instruction.md, task.toml, solution/, and tests/). Matches materialize.ts treeDigest byte for byte while keeping
+ *  quick/laneb/l1/l1.ts free of imports outside quick/laneb/. */
+export function multiLangTreeDigest(dir: string): string {
+  const files: string[] = [];
+  const walk = (d: string) => {
+    for (const name of readdirSync(d).sort()) {
+      const p = join(d, name);
+      if (statSync(p).isDirectory()) walk(p);
+      else files.push(p);
+    }
+  };
+  walk(dir);
+  const h = createHash("sha256");
+  for (const f of files.sort()) {
+    const rel = relative(dir, f);
+    h.update(rel + "\0" + createHash("sha256").update(readFileSync(f)).digest("hex") + "\n");
+  }
+  return h.digest("hex");
+}
+
+/** Extracts the final stage's FROM image reference from a Dockerfile, skipping comments and heredoc bodies. */
+export function multiLangFinalFromImage(dockerfile: string): string {
+  const rawLines = dockerfile.replace(/\r\n/g, "\n").split("\n");
+  let lastFrom = "";
+  let i = 0;
+  while (i < rawLines.length) {
+    const line = rawLines[i]!;
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) {
+      i++;
+      continue;
+    }
+    let logical = trimmed;
+    const heredocs: { stripTabs: boolean; tag: string }[] = [];
+    const scanHeredocs = (s: string) => {
+      for (const m of s.matchAll(/(?:^|\s)<<(-)?(['"]?)([A-Za-z_][A-Za-z0-9_-]*)\2(?=\s|$)/g)) {
+        heredocs.push({ stripTabs: Boolean(m[1]), tag: m[3]! });
+      }
+    };
+    const kwInit = /^([A-Za-z]+)/.exec(trimmed)?.[1]?.toUpperCase() ?? "";
+    if (kwInit === "RUN" || kwInit === "COPY") scanHeredocs(trimmed);
+    while (logical.endsWith("\\") && i + 1 < rawLines.length) {
+      i++;
+      const nt = rawLines[i]!.trim();
+      if (!nt.startsWith("#")) {
+        logical = logical.slice(0, -1).trimEnd() + " " + nt;
+        if (kwInit === "RUN" || kwInit === "COPY") scanHeredocs(nt);
+      }
+    }
+    i++;
+    for (const hd of heredocs) {
+      while (i < rawLines.length) {
+        const hline = rawLines[i]!;
+        i++;
+        const cmp = hd.stripTabs ? hline.replace(/^\t+/, "") : hline;
+        if (cmp === hd.tag) break;
+      }
+    }
+    if (/^FROM\s+/i.test(logical)) {
+      const tokens = logical.split(/\s+/).slice(1);
+      let idx = 0;
+      while (idx < tokens.length && tokens[idx]!.startsWith("--")) idx++;
+      if (tokens[idx]) lastFrom = tokens[idx]!;
+    }
+  }
+  return lastFrom;
+}

@@ -30,7 +30,7 @@ import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { rng } from "../analysis/analyze.ts";
 import { appendRow, fromMicros, Ledger, readRows, reconcile, toMicros, totals, type Row } from "../runner/ledger.ts";
-import { multiLangPayloadDigest, parseMultiLangPayloadPins } from "../runner/multilang-pins.ts";
+import { multiLangFinalFromImage, multiLangPayloadDigest, multiLangTreeDigest, parseMultiLangPayloadPins } from "../runner/multilang-pins.ts";
 import { ROUTE_MARK } from "../runner/proxy.ts";
 import { bindCheck, OPUS, SOL, type RouteGate } from "../r3/screen.ts";
 
@@ -774,14 +774,17 @@ export function checkMultiLangPartManifest(
     return refuse(partDir + "/manifest.json is missing prepared tasks map; cannot verify MultiLang task payloads");
   }
   const tasksMap: Record<string, any> = rawTasks;
-  const pinSha = expectedPinSha || got;
-  let pinDigests: Map<string, string> | null = null;
-  if (expectedPinsFile) {
-    try {
-      pinDigests = parseMultiLangPayloadPins(expectedPinsFile, pinSha).digests;
-    } catch (e: any) {
-      refuse(String(e?.message ?? e));
-    }
+  if (!expectedPinSha || !/^[0-9a-f]{64}$/.test(expectedPinSha)) {
+    return refuse(partDir + " is missing frozen expectedPinSha; MultiLang launches require a pinned payload digest sha256");
+  }
+  if (!expectedPinsFile) {
+    return refuse(partDir + " is missing authenticated expectedPinsFile; MultiLang launches require a pinned digest file");
+  }
+  let pinDigests!: Map<string, string>;
+  try {
+    pinDigests = parseMultiLangPayloadPins(expectedPinsFile, expectedPinSha).digests;
+  } catch (e: any) {
+    refuse(String(e?.message ?? e));
   }
   const tasksRoot = join(partDir, "tasks");
   if (!existsSync(tasksRoot)) refuse(partDir + " is missing tasks/ directory; cannot verify MultiLang task payloads");
@@ -796,20 +799,40 @@ export function checkMultiLangPartManifest(
     refuse(partDir + " tasks/ directory (" + onDisk.join(",") + ") does not match manifest.json tasks (" + manifestIds.join(",") + ")");
   }
   for (const id of onDisk) {
+    const taskDir = join(tasksRoot, id);
     const wantManifest = typeof tasksMap[id]?.payloadDigest === "string" ? tasksMap[id].payloadDigest : "";
     if (!/^sha256:[0-9a-f]{64}$/.test(wantManifest)) {
       refuse(partDir + "/manifest.json is missing a valid payloadDigest for " + id);
     }
-    const actual = multiLangPayloadDigest(join(tasksRoot, id));
+    const actual = multiLangPayloadDigest(taskDir);
     if (actual !== wantManifest) {
       refuse(partDir + "/tasks/" + id + " canonical payload digest " + actual + " differs from manifest.json " + wantManifest);
     }
-    if (pinDigests) {
-      const wantPin = pinDigests.get(id);
-      if (!wantPin) refuse("frozen MultiLang pin file " + expectedPinsFile + " is missing payload digest for " + id);
-      if (actual !== wantPin) {
-        refuse(partDir + "/tasks/" + id + " canonical payload digest " + actual + " differs from frozen pin " + wantPin);
-      }
+    const wantPin = pinDigests.get(id);
+    if (!wantPin) refuse("frozen MultiLang pin file " + expectedPinsFile + " is missing payload digest for " + id);
+    if (actual !== wantPin) {
+      refuse(partDir + "/tasks/" + id + " canonical payload digest " + actual + " differs from frozen pin " + wantPin);
+    }
+    const envDfPath = join(taskDir, "environment", "Dockerfile");
+    if (!existsSync(envDfPath) || !statSync(envDfPath).isFile()) {
+      refuse(partDir + "/tasks/" + id + " is missing environment/Dockerfile");
+    }
+    const wantTree = typeof tasksMap[id]?.digest === "string" ? tasksMap[id].digest : "";
+    if (!/^[0-9a-f]{64}$/.test(wantTree)) {
+      refuse(partDir + "/manifest.json is missing a valid tree digest for " + id);
+    }
+    const actualTree = multiLangTreeDigest(taskDir);
+    if (actualTree !== wantTree) {
+      refuse(partDir + "/tasks/" + id + " tree digest (including environment/Dockerfile) " + actualTree + " differs from manifest.json " + wantTree);
+    }
+    const testsDfPath = join(taskDir, "tests", "Dockerfile");
+    if (!existsSync(testsDfPath) || !statSync(testsDfPath).isFile()) {
+      refuse(partDir + "/tasks/" + id + " is missing tests/Dockerfile");
+    }
+    const envFrom = multiLangFinalFromImage(readFileSync(envDfPath, "utf8"));
+    const testsFrom = multiLangFinalFromImage(readFileSync(testsDfPath, "utf8"));
+    if (!envFrom || !testsFrom || envFrom !== testsFrom) {
+      refuse(partDir + "/tasks/" + id + " environment/Dockerfile FROM " + JSON.stringify(envFrom) + " differs from pinned tests/Dockerfile FROM " + JSON.stringify(testsFrom));
     }
   }
 }
@@ -989,8 +1012,12 @@ function refuseEnded(work: string, plan: Plan) {
 
 function launchDir(work: string, plan: Plan, host: any, part: PartPlan) {
   if (plan.task_set === "swerebench-multilang") {
+    const planPinSha = plan.inputs["week:multilang_payload_pins_sha256"];
+    if (planPinSha && P.payloadPins?.sha256 && planPinSha !== P.payloadPins.sha256) {
+      refuse(plan.item + ": plan.json week:multilang_payload_pins_sha256 " + planPinSha + " differs from profile pin " + P.payloadPins.sha256);
+    }
     const partTasks = [...new Set(part.rects.flatMap((x) => x.tasks))];
-    checkMultiLangPartManifest(join(work, part.name), plan.inputs["week:multilang_payload_pins_sha256"] || P.payloadPins?.sha256, P.payloadPins?.file, partTasks);
+    checkMultiLangPartManifest(join(work, part.name), planPinSha || P.payloadPins?.sha256, P.payloadPins?.file, partTasks);
   }
   const st = status(host) ?? refuse("host " + host.name + " did not answer; run attach");
   const running = Object.entries(st.parts).filter(([, s]: any) => s.alive || (s.launch_exit === null && !s.salvage));

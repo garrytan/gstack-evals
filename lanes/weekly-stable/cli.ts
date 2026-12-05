@@ -197,6 +197,25 @@ export function tableGate(w: WeekFile, rows: WeeklyRow[]): string[] {
       }
     }
   }
+  const ts = taskSetOf(w);
+  if (ts.harnessTaskSet === "swerebench-multilang") {
+    if (w.multilang_payload_pins_sha256 && ts.payloadDigests && ts.sha256 && w.multilang_payload_pins_sha256 !== ts.sha256) {
+      why.push("week.json multilang_payload_pins_sha256 " + w.multilang_payload_pins_sha256 + " conflicts with embedded manifest payload_digests sha256 " + ts.sha256);
+    }
+    const wantPins = w.multilang_payload_pins_sha256 ?? (ts.payloadDigests ? ts.sha256 : null);
+    if (!wantPins || !/^[0-9a-f]{64}$/.test(wantPins)) {
+      why.push("week.json has no frozen multilang_payload_pins_sha256 for this swerebench-multilang week");
+    } else {
+      const wrongPins = rows.filter((r) => r.payload_pins_sha256 && r.payload_pins_sha256 !== wantPins);
+      if (wrongPins.length) {
+        why.push(wrongPins.length + " session" + (wrongPins.length === 1 ? "" : "s") + " ran with payload_pins_sha256 " + [...new Set(wrongPins.map((r) => r.payload_pins_sha256!))].join("/") + ", not this week's frozen " + wantPins);
+      }
+      const missingPins = rows.filter((r) => r.outcome === "graded" && !r.payload_pins_sha256);
+      if (missingPins.length) {
+        why.push(missingPins.length + " graded session" + (missingPins.length === 1 ? " is" : "s are") + " missing a verified payload_pins_sha256 for this swerebench-multilang week");
+      }
+    }
+  }
   if (!rows.length && !w.arms?.pass) why.push("the arms check has not passed for this week");
   return why;
 }
@@ -701,6 +720,7 @@ async function run(argv: string[]): Promise<number> {
     const rows = rowsOf(rest[0] ?? usage(USAGE));
     const pilotSet = new Set(ts.pilot);
     const countedRows = ofModel(rows, m).filter((row) => pilotSet.has(row.task));
+    const planRunId = typeof plan?.run_id === "string" && plan.run_id.trim() ? plan.run_id.trim() : null;
     if (workDir && plan) {
       const planParts = Array.isArray(plan.parts) ? new Set<string>(plan.parts.map((p: any) => String(p?.name ?? "")).filter(Boolean)) : null;
       if (planParts && planParts.size > 0) {
@@ -712,7 +732,6 @@ async function run(argv: string[]): Promise<number> {
           return usage("pilot-report table row " + badPart.trial + " has part " + JSON.stringify(badPart.part) + ", which is not in " + planPath + " parts (" + [...planParts].join(", ") + ")");
         }
       }
-      const planRunId = typeof plan.run_id === "string" && plan.run_id.trim() ? plan.run_id.trim() : null;
       if (planRunId) {
         const badRun = countedRows.find((row) => row.run_id && row.run_id !== planRunId);
         if (badRun) {
@@ -758,10 +777,19 @@ async function run(argv: string[]): Promise<number> {
       }
     }
     if (weekOpt && ts.harnessTaskSet === "swerebench-multilang") {
-      const allBoundByPin = countedRows.length > 0 && countedRows.every((row) => row.payload_pins_sha256 === pilotPinsSha);
-      const allBoundByPulled = countedRows.length > 0 && pulledTrials.size > 0 && countedRows.every((row) => pulledTrials.has(row.trial));
-      if (!allBoundByPin && !allBoundByPulled) {
-        return usage("pilot-report --week on swerebench-multilang requires table rows bound to --work (pulled pilot trials or matching payload_pins_sha256 " + (pilotPinsSha ?? "missing") + ")");
+      if (!workDir || !plan || !planRunId) {
+        return usage("pilot-report --week on swerebench-multilang requires --work with a prepared plan.json carrying run_id");
+      }
+      const allBoundByPinAndRun =
+        countedRows.length > 0 &&
+        Boolean(pilotPinsSha) &&
+        countedRows.every((row) => row.payload_pins_sha256 === pilotPinsSha && row.run_id === planRunId);
+      const allBoundByPulled =
+        countedRows.length > 0 &&
+        pulledTrials.size > 0 &&
+        countedRows.every((row) => pulledTrials.has(row.trial) && (!row.run_id || row.run_id === planRunId) && (!row.payload_pins_sha256 || row.payload_pins_sha256 === pilotPinsSha));
+      if (!allBoundByPinAndRun && !allBoundByPulled) {
+        return usage("pilot-report --week on swerebench-multilang requires table rows bound to --work (pulled pilot trials or matching run_id " + planRunId + " and payload_pins_sha256 " + (pilotPinsSha ?? "missing") + ")");
       }
     }
     const r = pilotCheck(rows, tarShasOf(m), ts.pilot, m, skillRoutingOf(m)), out = opt("out");

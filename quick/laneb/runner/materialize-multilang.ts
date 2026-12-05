@@ -18,6 +18,7 @@ export const MULTILANG_DATASET_REVISION = "eb09c2e5db6e4c5a95e01c903c8fd1d5da33c
 const MULTILANG_SOURCE_LABEL = "SWE-bench-Live/MultiLang @ eb09c2e5 (o-frame.json), converted to a separate verifier";
 const MULTILANG_RESOURCES: Resources = { cpus: 2, memory: "8G", storage: "16G" };
 const SM_REQUIRED_FILES = ["fix.patch", "test.patch", "issue.md", "parser.py", "harbor/task.toml", "harbor/environment/Dockerfile", "harbor/instruction.md"] as const;
+export const EVAL_DONE_MARK = "===SM_DONE_7f3a===";
 
 export type MultiLangPoolTask = {
   id: string;
@@ -141,9 +142,80 @@ const MULTILANG_GRADE_PY = [
   "    return sorted(set(paths))",
   "",
   "",
-  "def restore_patch_targets(repo_dir: Path, patch_path: Path) -> None:",
+  "TEST_PATH_RE = {",
+  "    \"rust\": re.compile(r\"(^|/)(tests|benches)/\"),",
+  "    \"java\": re.compile(r\"(^|/)src/test/|(Test|Tests|IT)\\.java$\"),",
+  "    \"c\": re.compile(r\"(^|/)tests?/|(_test\\.c|_unittest\\.cc|(^|/)test_[^/]*\\.c)$\"),",
+  "    \"cpp\": re.compile(r\"(^|/)tests?/|(_test\\.(cc|cpp)|_unittest\\.cc|(^|/)test_[^/]*\\.(c|cc|cpp))$\"),",
+  "    \"csharp\": re.compile(r\"(^|/)[^/]*\\.Tests/|(Tests|Test)\\.cs$\"),",
+  "    \"go\": re.compile(r\"_test\\.go$\"),",
+  "    \"js\": re.compile(r\"\\.(test|spec)\\.[^/]+$|(^|/)(__tests__|test|tests)/\"),",
+  "    \"ts\": re.compile(r\"\\.(test|spec)\\.[^/]+$|(^|/)(__tests__|test|tests)/\"),",
+  "    \"python\": re.compile(r\"(^|/)tests?/|(^|/)(test_[^/]*|[^/]*_test|conftest)\\.py$\"),",
+  "}",
+  "SOURCE_EXT_RE = {",
+  "    \"rust\": re.compile(r\"\\.rs$\"),",
+  "    \"java\": re.compile(r\"\\.java$\"),",
+  "    \"c\": re.compile(r\"\\.[ch]$\"),",
+  "    \"cpp\": re.compile(r\"\\.(cc|cpp|cxx|c\\+\\+|c|h|hh|hpp|hxx|ipp|tpp|inl)$\"),",
+  "    \"csharp\": re.compile(r\"\\.cs$\"),",
+  "    \"go\": re.compile(r\"\\.go$\"),",
+  "    \"js\": re.compile(r\"\\.(js|mjs|cjs|jsx)$\"),",
+  "    \"ts\": re.compile(r\"\\.(ts|mts|cts|tsx|js|mjs|cjs|jsx)$\"),",
+  "    \"python\": re.compile(r\"\\.py$\"),",
+  "}",
+  "PROTECTED_RE = [",
+  "    re.compile(r\"(^|/)(Cargo\\.toml|Cargo\\.lock|build\\.rs|rust-toolchain(\\.toml)?)$\"),",
+  "    re.compile(r\"(^|/)\\.cargo/config[^/]*$\"),",
+  "    re.compile(r\"(^|/)(pom\\.xml|build\\.gradle(\\.kts)?|settings\\.gradle(\\.kts)?|gradle\\.properties)$\"),",
+  "    re.compile(r\"(^|/)gradle/wrapper/\"),",
+  "    re.compile(r\"(^|/)(CMakeLists\\.txt|[^/]*\\.cmake|Makefile|meson\\.build|configure[^/]*)$\"),",
+  "    re.compile(r\"(^|/)([^/]*\\.csproj|[^/]*\\.sln|Directory\\.Build\\.[^/]+|global\\.json|nuget\\.config)$\", re.I),",
+  "    re.compile(r\"(^|/)(go\\.mod|go\\.sum)$\"),",
+  "    re.compile(r\"(^|/)(package\\.json|package-lock\\.json|yarn\\.lock|pnpm-lock\\.yaml|bun\\.lockb?|npm-shrinkwrap\\.json)$\"),",
+  "    re.compile(r\"(^|/)(jest|vitest|karma|mocha|babel)\\.config\\.[^/]+$\"),",
+  "    re.compile(r\"(^|/)(\\.mocharc[^/]*|\\.babelrc[^/]*|karma\\.conf\\.[^/]+|tsconfig[^/]*\\.json)$\"),",
+  "    re.compile(r\"(^|/)(conftest\\.py|pytest\\.ini|tox\\.ini|setup\\.cfg|pyproject\\.toml|sitecustomize\\.py|[^/]*\\.pth)$\"),",
+  "]",
+  "GENERIC_TEST_DIR_RE = re.compile(r\"(^|/)(__tests__|tests?|specs?|testdata|fixtures)/\", re.I)",
+  "",
+  "",
+  "def is_pure_test_path(lang: str, rel: str, fix_source_files: set[str]) -> bool:",
+  "    if rel in fix_source_files:",
+  "        return False",
+  "    if any(rx.search(rel) for rx in PROTECTED_RE):",
+  "        return False",
+  "    test_rx = TEST_PATH_RE.get(lang)",
+  "    if test_rx and test_rx.search(rel):",
+  "        return True",
+  "    src_rx = SOURCE_EXT_RE.get(lang)",
+  "    return (not src_rx or not src_rx.search(rel)) and bool(GENERIC_TEST_DIR_RE.search(rel))",
+  "",
+  "",
+  "def changed_paths_since_head(repo_dir: Path) -> set[str]:",
   "    git_base = [\"git\", \"-c\", \"gc.auto=0\", \"-c\", \"safe.directory=*\", \"-c\", \"core.autocrlf=false\"]",
+  "    out: set[str] = set()",
+  "    for args in ([\"diff\", \"--name-only\", \"-z\", \"HEAD\", \"--\"], [\"diff\", \"--name-only\", \"-z\", \"--cached\", \"HEAD\", \"--\"], [\"ls-files\", \"--others\", \"--exclude-standard\", \"-z\"]):",
+  "        r = subprocess.run([*git_base, *args], cwd=str(repo_dir), capture_output=True)",
+  "        if r.returncode != 0:",
+  "            continue",
+  "        for raw in r.stdout.split(b\"\\x00\"):",
+  "            if raw:",
+  "                out.add(raw.decode(\"utf-8\", errors=\"surrogateescape\"))",
+  "    return out",
+  "",
+  "",
+  "def restore_patch_targets(repo_dir: Path, patch_path: Path, spec: dict) -> tuple[list[str], list[str]]:",
+  "    git_base = [\"git\", \"-c\", \"gc.auto=0\", \"-c\", \"safe.directory=*\", \"-c\", \"core.autocrlf=false\"]",
+  "    lang = str(spec.get(\"language\") or \"\")",
+  "    fix_source_files = set(str(p) for p in (spec.get(\"fix_source_files\") or []))",
+  "    reset_paths: list[str] = []",
+  "    skipped_paths: list[str] = []",
   "    for rel in patch_target_paths(repo_dir, patch_path):",
+  "        if not is_pure_test_path(lang, rel, fix_source_files):",
+  "            skipped_paths.append(rel)",
+  "            continue",
+  "        reset_paths.append(rel)",
   "        chk = subprocess.run([*git_base, \"cat-file\", \"-e\", f\"HEAD:{rel}\"], cwd=str(repo_dir), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)",
   "        if chk.returncode == 0:",
   "            target = repo_dir / rel",
@@ -159,6 +231,7 @@ const MULTILANG_GRADE_PY = [
   "                shutil.rmtree(target)",
   "            elif target.exists() or target.is_symlink():",
   "                target.unlink()",
+  "    return reset_paths, skipped_paths",
   "",
   "",
   "def apply_patch(repo_dir: Path, patch_path: Path, label: str, stage: bool = False, optional: bool = False) -> bool:",
@@ -232,12 +305,23 @@ const MULTILANG_GRADE_PY = [
   "    if not apply_patch(repo_dir, MODEL_PATCH, \"model.patch\", stage=True):",
   "        write_reward(0)",
   "        return 0",
-  "    restore_patch_targets(repo_dir, TESTS_DIR / \"test.patch\")",
+  "    model_touched = changed_paths_since_head(repo_dir)",
+  "    _, skipped_test_paths = restore_patch_targets(repo_dir, TESTS_DIR / \"test.patch\", spec)",
   "    if not apply_patch(repo_dir, TESTS_DIR / \"test.patch\", \"test.patch\"):",
+  "        if any(p in model_touched for p in skipped_test_paths):",
+  "            sys.stderr.write(\"laneb: test.patch conflicted with model.patch on non-test path (test_patch_conflict)\\n\")",
+  "            write_reward(0)",
+  "            return 0",
   "        sys.stderr.write(\"laneb: test.patch failed after resetting target paths (test_patch_conflict)\\n\")",
   "        return 1",
-  "    if not apply_patch(repo_dir, TESTS_DIR / \"fix-tests.patch\", \"fix-tests.patch\", optional=not bool(spec.get(\"split_in_source_tests\"))):",
-  "        sys.stderr.write(\"laneb: fix-tests.patch conflicted with model.patch (test_patch_conflict)\\n\")",
+  "    fix_tests_path = TESTS_DIR / \"fix-tests.patch\"",
+  "    if not apply_patch(repo_dir, fix_tests_path, \"fix-tests.patch\", optional=not bool(spec.get(\"split_in_source_tests\"))):",
+  "        fix_targets = patch_target_paths(repo_dir, fix_tests_path)",
+  "        if fix_targets and any(p in model_touched for p in fix_targets):",
+  "            sys.stderr.write(\"laneb: fix-tests.patch conflicted with model.patch (test_patch_conflict)\\n\")",
+  "            write_reward(0)",
+  "            return 0",
+  "        sys.stderr.write(\"laneb: fix-tests.patch failed to apply on clean targets (test_patch_conflict)\\n\")",
   "        return 1",
   "",
   "    run_eval = TESTS_DIR / \"run_eval.sh\"",
@@ -254,6 +338,10 @@ const MULTILANG_GRADE_PY = [
   "    )",
   "    if re.search(r\"^SM_INFRA no_mark_dir$\", res.stderr, re.M):",
   "        sys.stderr.write(\"laneb: verifier report-freshness mark dir failed (SM_INFRA no_mark_dir)\\n\")",
+  "        return 1",
+  "    done_mark = str(spec.get(\"done_mark\") or \"===SM_DONE_7f3a===\")",
+  "    if res.returncode != 0 or not re.search(r\"^\" + re.escape(done_mark) + r\"$\", res.stderr, re.M):",
+  "        sys.stderr.write(f\"laneb: run_eval.sh did not complete cleanly (rc={res.returncode}, missing {done_mark})\\n\")",
   "        return 1",
   "",
   "    exits = [int(m.group(1)) for m in re.finditer(r\"^SM_EXIT (\\d+)$\", res.stderr, re.M)]",
@@ -291,7 +379,8 @@ const MULTILANG_GRADE_PY = [
   "    mark = spec.get(\"print_mark\") or \"===SM_PRINT_7f3a===\"",
   "    idx = res.stdout.find(mark)",
   "    print_out = \"\" if idx < 0 else res.stdout[idx + len(mark) + 1:]",
-  "    log_text = print_out if print_out.strip() else (\"\" if has_report_paths else res.stderr)",
+  "    clean_stderr = re.sub(r\"(?m)^\" + re.escape(done_mark) + r\"\\r?\\n?\", \"\", res.stderr)",
+  "    log_text = print_out if print_out.strip() else (\"\" if has_report_paths else clean_stderr)",
   "    write_reward(grade_log(spec, parser_src, log_text))",
   "    return 0",
   "",
@@ -524,15 +613,20 @@ export function materializeMultiLang(
     const testCmds = unit.commands?.test ?? [];
     const printCmds = unit.commands?.print ?? [];
     let f2p: string[];
+    let p2p: string[];
     let rebuildRule: "applies" | "exempt" = "applies";
     if (unit.oracle !== null && unit.oracle !== undefined) {
       if (unit.oracle.verdict !== "kept" || unit.oracle.f2p_ok === false) {
         throw new Error(`${task.id}: unit.json oracle verdict is ${JSON.stringify(unit.oracle.verdict)} (f2p_ok=${JSON.stringify(unit.oracle.f2p_ok)}); refusing rejected unit`);
       }
-      if (!Array.isArray(unit.oracle.f2p) || unit.oracle.f2p.length === 0) {
+      if (!Array.isArray(unit.oracle.f2p) || unit.oracle.f2p.length === 0 || !unit.oracle.f2p.every((x) => typeof x === "string" && x.length > 0)) {
         throw new Error(`${task.id}: unit.json oracle has an empty f2p set; refusing unit instead of falling back to dataset tests.f2p`);
       }
+      if (!Array.isArray(unit.oracle.stable) || unit.oracle.stable.length === 0 || !unit.oracle.stable.every((x) => typeof x === "string" && x.length > 0)) {
+        throw new Error(`${task.id}: unit.json oracle has an empty stable set; refusing unit instead of falling back to dataset tests.p2p`);
+      }
       f2p = unit.oracle.f2p;
+      p2p = unit.oracle.stable;
       const rawRule = unit.oracle.rebuild_rule as unknown;
       if (rawRule !== undefined && rawRule !== null) {
         if (typeof rawRule !== "object" || typeof (rawRule as { applies?: unknown }).applies !== "boolean") {
@@ -542,6 +636,7 @@ export function materializeMultiLang(
       }
     } else {
       f2p = unit.tests?.f2p ?? [];
+      p2p = unit.tests?.p2p ?? [];
     }
     if (!Array.isArray(testCmds) || !testCmds.length) throw new Error(`${task.id}: unit.json commands.test is empty`);
     if (!Array.isArray(f2p) || !f2p.length) throw new Error(`${task.id}: unit.json tests.f2p is empty`);
@@ -569,7 +664,7 @@ export function materializeMultiLang(
 
     const cmds = { rebuild: rebuildCmds, test: testCmds, print: printCmds };
     const reportReading = printReading(cmds);
-    const evalScript = rewriteRunScriptRepoVar(runScript(cmds, repoDir, workDir), repoDir);
+    const evalScript = rewriteRunScriptRepoVar(runScript(cmds, repoDir, workDir), repoDir).trimEnd() + `\nprintf '\\n%s\\n' "${EVAL_DONE_MARK}" >&2\n`;
 
     if (existsSync(dest)) rmSync(dest, { recursive: true });
     mkdirSync(join(dest, "environment"), { recursive: true });
@@ -601,12 +696,14 @@ export function materializeMultiLang(
         rebuild_rule: rebuildRule,
         has_report_paths: reportReading.paths.length > 0,
         print_mark: PRINT_MARK,
+        done_mark: EVAL_DONE_MARK,
         split_in_source_tests: hasSplitTests,
+        fix_source_files: [...new Set([...(unit.split?.source_files ?? []), ...(unit.fix?.files ?? [])])].sort(),
         rebuild: rebuildCmds,
         test: testCmds,
         print: printCmds,
         f2p,
-        p2p: unit.tests?.p2p ?? [],
+        p2p,
       }, null, 2) + "\n",
     );
     writeFileSync(join(dest, "tests", "grade.py"), MULTILANG_GRADE_PY, { mode: 0o755 });
