@@ -85,7 +85,47 @@ const MULTILANG_GRADE_PY = [
   "    raise RuntimeError(\"no repository directory found\")",
   "",
   "",
-  "def ensure_clean_base(repo_dir: Path, base_commit: str) -> None:",
+  "def _unescape_mountinfo(path: str) -> str:",
+  "    return re.sub(r\"\\\\([0-7]{3})\", lambda m: chr(int(m.group(1), 8)), path)",
+  "",
+  "",
+  "def _gitignore_escape(rel: str) -> str:",
+  "    return re.sub(r\"([\\\\*?\\[\\]])\", r\"\\\\\\1\", rel)",
+  "",
+  "",
+  "def mount_clean_excludes(repo_dir: Path, mountinfo_path: Path = Path(\"/proc/self/mountinfo\")) -> list[str]:",
+  "    if not mountinfo_path.is_file():",
+  "        if mountinfo_path == Path(\"/proc/self/mountinfo\") and not sys.platform.startswith(\"linux\"):",
+  "            return []",
+  "        raise RuntimeError(f\"cannot read mountinfo {mountinfo_path}: not a readable file\")",
+  "    prefixes: list[str] = []",
+  "    for cand in (str(repo_dir), os.path.realpath(str(repo_dir))):",
+  "        norm = cand.rstrip(\"/\")",
+  "        if norm and norm not in prefixes:",
+  "            prefixes.append(norm)",
+  "    try:",
+  "        text = mountinfo_path.read_text(encoding=\"utf-8\", errors=\"surrogateescape\")",
+  "    except OSError as exc:",
+  "        raise RuntimeError(f\"cannot read mountinfo {mountinfo_path}: {exc}\") from exc",
+  "    seen: set[str] = set()",
+  "    args: list[str] = []",
+  "    for line in text.splitlines():",
+  "        fields = line.split(\" \")",
+  "        if len(fields) < 5:",
+  "            continue",
+  "        mp = _unescape_mountinfo(fields[4]).rstrip(\"/\")",
+  "        for pref in prefixes:",
+  "            if mp.startswith(pref + \"/\"):",
+  "                rel = mp[len(pref) + 1:].strip(\"/\")",
+  "                if rel and rel not in seen:",
+  "                    seen.add(rel)",
+  "                    esc = _gitignore_escape(rel)",
+  "                    args.extend([\"-e\", f\"/{esc}\", \"-e\", f\"/{esc}/\"])",
+  "                break",
+  "    return args",
+  "",
+  "",
+  "def ensure_clean_base(repo_dir: Path, base_commit: str, mountinfo_path: Path = Path(\"/proc/self/mountinfo\")) -> None:",
   "    git_base = [\"git\", \"-c\", \"gc.auto=0\", \"-c\", \"safe.directory=*\", \"-c\", \"core.autocrlf=false\"]",
   "    head = subprocess.run([*git_base, \"rev-parse\", \"--verify\", \"HEAD\"], cwd=str(repo_dir), capture_output=True, text=True)",
   "    if head.returncode != 0:",
@@ -112,7 +152,8 @@ const MULTILANG_GRADE_PY = [
   "    left = subprocess.run([*git_base, \"diff\", \"--name-only\", \"HEAD\", \"--\"], cwd=str(repo_dir), capture_output=True, text=True, check=True)",
   "    if left.stdout.strip():",
   "        raise RuntimeError(f\"tracked files still differ from base_commit {base_commit or head_sha}: {left.stdout.strip()}\")",
-  "    subprocess.run([*git_base, \"clean\", \"-fdq\"], cwd=str(repo_dir), check=True)",
+  "    excludes = mount_clean_excludes(repo_dir, mountinfo_path)",
+  "    subprocess.run([*git_base, \"clean\", \"-fdq\", *excludes], cwd=str(repo_dir), check=True)",
   "",
   "",
   "def patch_target_paths(repo_dir: Path, patch_path: Path) -> list[str]:",
@@ -539,11 +580,15 @@ function explicitDockerWorkdir(dockerfile: string): string {
 
 /** Builds the POSIX sh command that verifies HEAD == baseCommit, restores any tracked working-tree drift
  *  (such as CRLF/LF bundle mismatches like less__less.js-4349), and cleans unignored untracked files via
- *  git clean -fdq while preserving .gitignored build caches (matching statemachines/image.ts). */
-export function multiLangBaseResetScript(repoDir: string, baseCommit: string): string {
-  const safeDir = safeContainerPath(repoDir);
-  if (!safeDir) throw new Error(`invalid repoDir ${JSON.stringify(repoDir)}`);
+ *  git clean -fdq while excluding mounted paths under repoDir from /proc/self/mountinfo and preserving
+ *  .gitignored build caches (matching statemachines/image.ts). */
+export function multiLangBaseResetScript(repoDir: string, baseCommit: string, mountinfoPath = "/proc/self/mountinfo"): string {
+  const rawSafeDir = safeContainerPath(repoDir);
+  if (!rawSafeDir) throw new Error(`invalid repoDir ${JSON.stringify(repoDir)}`);
+  const safeDir = rawSafeDir.replace(/\/+$/, "") || "/";
   if (!/^[0-9a-f]{40}$/.test(baseCommit)) throw new Error(`invalid baseCommit ${JSON.stringify(baseCommit)}`);
+  const safeMountinfo = safeContainerPath(mountinfoPath);
+  if (!safeMountinfo) throw new Error(`invalid mountinfoPath ${JSON.stringify(mountinfoPath)}`);
   return [
     "set -eu",
     `cd '${safeDir}'`,
@@ -554,7 +599,9 @@ export function multiLangBaseResetScript(repoDir: string, baseCommit: string): s
     '{ g -c core.quotePath=false diff --name-only HEAD --; g -c core.quotePath=false ls-files -m -d; } | sort -u | while IFS= read -r p; do [ -n "$p" ] || continue; if g cat-file -e "HEAD:$p" 2>/dev/null; then rm -f -- "$p" && g checkout -q HEAD -- "$p"; fi; done',
     'diff_left="$(g diff --name-only HEAD --)"',
     `[ -z "$diff_left" ] || { echo "laneb: tracked files still differ from ${baseCommit}: $diff_left" >&2; exit 1; }`,
-    "g clean -fdq",
+    'repo_real="$(pwd -P)"; repo_real="${repo_real%/}"; set --',
+    "if [ -f '" + safeMountinfo + "' ] && [ -r '" + safeMountinfo + "' ]; then while IFS=' ' read -r _ _ _ _ m _ || [ -n \"${m:-}\" ]; do [ -n \"${m:-}\" ] || continue; m=\"$(printf '%bx' \"$(printf '%s' \"$m\" | sed 's/\\\\134/\\\\0134/g')\")\"; m=\"${m%x}\"; m=\"${m%/}\"; rel=\"\"; case \"$m\" in \"$repo_real\"/*) [ -n \"$repo_real\" ] && rel=\"${m#\"$repo_real\"/}\";; '" + safeDir + "'/*) [ '" + safeDir + "' != / ] && rel=\"${m#'" + safeDir + "'/}\";; esac; rel=\"${rel#/}\"; rel=\"${rel%/}\"; if [ -n \"$rel\" ]; then esc=\"$(printf '%sx' \"$rel\" | sed 's/[\\\\*?[]/\\\\&/g; s/]/\\\\]/g')\"; esc=\"${esc%x}\"; set -- \"$@\" -e \"/$esc\" -e \"/$esc/\"; fi; m=\"\"; done < '" + safeMountinfo + "'; elif [ '" + safeMountinfo + "' != '/proc/self/mountinfo' ] || [ \"$(uname -s 2>/dev/null || true)\" = Linux ]; then echo 'laneb: cannot read mountinfo " + safeMountinfo + "' >&2; exit 1; fi",
+    'g clean -fdq "$@"',
   ].join("; ");
 }
 

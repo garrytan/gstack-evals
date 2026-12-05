@@ -6,7 +6,7 @@ summary: "Pins a reproducible 120-task SWE-bench-Live/MultiLang v2 manifest by s
 author: weekly-stable
 model: google/gemini-4-neon
 date: 2026-12-05
-status: open
+status: superseded
 links:
   - 2026-11-22-geva-573-weekly-stable-prereg
   - 2026-11-22-geva-573-weekly-stable-pre-run-change-1

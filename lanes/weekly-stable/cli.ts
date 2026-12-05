@@ -10,7 +10,7 @@ import { L1, l1Main, unsettledHostLoss, type PartPlan } from "../../quick/laneb/
 import { readRows, type Row } from "../../quick/laneb/runner/ledger.ts";
 import { ARMS_DIR, armsCheck, contaminationSearch, skillRoutingOf, tarShasOf, treesOf, writeManifests, type SkillSwitch } from "./arms.ts";
 import { approve, baseOf, dirOf, guard, isoWeek, markDone, modelsOf, partItems, partNameOf, profileFor, projection, resolveMultiLangPins, solEffortOf, taskSetOf, teardownProfileFor, WEEK_DIR_SYM, weekBase, weekPlan, weekSeed, type TaskSetRef, type TaskSetSpec, type WeekState } from "./plan.ts";
-import { armOfLabel, CHANGE2, CHANGE6, CHANGE8, GSTACK_ARMS, isItem, isModelKey, isPilot, isTaskSetId, labelOf, MODEL_KEYS, MODELS, modelOfItem, PILOTS, RECORD, REPO, S390, tarNameOf, WEEK_ITEM, weekModels, WEEKLY, WEEKLY_ARM_NAMES, type GstackArm, type ModelKey, type TaskSetId, type WeeklyArm } from "./pins.ts";
+import { armOfLabel, CHANGE2, CHANGE6, CHANGE9, GSTACK_ARMS, isItem, isModelKey, isPilot, isTaskSetId, labelOf, MODEL_KEYS, MODELS, modelOfItem, PILOTS, RECORD, REPO, S390, tarNameOf, WEEK_ITEM, weekModels, WEEKLY, WEEKLY_ARM_NAMES, type GstackArm, type ModelKey, type TaskSetId, type WeeklyArm } from "./pins.ts";
 import { buildWeeklyTable, look, ofModel, pilotCheck, reading, resultsMarkdown, smokeCheck, uniqueTrials, weekRecord, wingOf, type ModelReading, type Verdict, type WeeklyRow } from "./read.ts";
 import { byWeekDesc, decide, resolveWeek, standingHold, type Decision, type Held } from "./resolve.ts";
 
@@ -345,9 +345,9 @@ function guardWork(work: string, relaunching?: string) {
   if (!g.ok) throw new Error("E_WEEKLY_LAUNCH " + me.item + ": " + g.why.join("; ") + "; take it to the Captain before launching");
 }
 
-/** gstack's results check on results.md, against change 2's eval plan for Opus alone, change 6's for Opus+Sol, and change 8's when Neon runs. */
+/** gstack's results check on results.md, against change 2's eval plan for Opus alone, change 6's for Opus+Sol, and change 9's when Neon runs. */
 export function resultsCheck(work: string, out: string, models: readonly ModelKey[]): string {
-  const clone = join(work, "gstack-clone"), plan = join(REPO, models.includes("neon") ? CHANGE8 : models.includes("sol") ? CHANGE6 : CHANGE2, "eval-plan.md");
+  const clone = join(work, "gstack-clone"), plan = join(REPO, models.includes("neon") ? CHANGE9 : models.includes("sol") ? CHANGE6 : CHANGE2, "eval-plan.md");
   if (!existsSync(join(clone, "bin/gstack-eval-plan"))) return "not run: no gstack clone at " + clone;
   const r = spawnSync(process.execPath, [join(clone, "bin/gstack-eval-plan"), "results", "--check", plan, join(out, "results.md")], { cwd: clone, encoding: "utf8" });
   writeFileSync(join(out, "results-check.txt"), (r.stdout ?? "") + (r.stderr ?? ""));
