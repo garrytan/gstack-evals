@@ -1037,24 +1037,48 @@ function refuseEnded(work: string, plan: Plan) {
   if (ended) refuse(plan.item + " has ended incomplete: " + ended + ". Nothing more starts for it; it goes to the Captain");
 }
 
-function launchDir(work: string, plan: Plan, host: any, part: PartPlan) {
-  if (plan.task_set === "swerebench-multilang") {
-    const planPinSha = plan.inputs["week:multilang_payload_pins_sha256"];
-    if (planPinSha && P.payloadPins?.sha256 && planPinSha !== P.payloadPins.sha256) {
-      refuse(plan.item + ": plan.json week:multilang_payload_pins_sha256 " + planPinSha + " differs from profile pin " + P.payloadPins.sha256);
-    }
-    const partTasks = [...new Set(part.rects.flatMap((x) => x.tasks))];
-    let expectedManifestSha: string | undefined = typeof plan.inputs["part_manifest:" + part.name] === "string" ? plan.inputs["part_manifest:" + part.name] : undefined;
-    if (!expectedManifestSha && part.relaunch_of && existsSync(join(work, part.relaunch_of + ".relaunch.json"))) {
-      const rr = readJson(join(work, part.relaunch_of + ".relaunch.json"));
+export function verifyMultiLangLaunchPart(
+  work: string,
+  plan: Plan,
+  part: PartPlan,
+  payloadPins?: { file: string; sha256: string },
+): void {
+  if (plan.task_set !== "swerebench-multilang") return;
+  const planPinSha = plan.inputs["week:multilang_payload_pins_sha256"];
+  if (planPinSha && payloadPins?.sha256 && planPinSha !== payloadPins.sha256) {
+    refuse(plan.item + ": plan.json week:multilang_payload_pins_sha256 " + planPinSha + " differs from profile pin " + payloadPins.sha256);
+  }
+  const partTasks = [...new Set(part.rects.flatMap((x) => x.tasks))];
+  let expectedManifestSha: string | undefined;
+  let pinSource: string;
+  if (part.relaunch_of) {
+    pinSource = part.relaunch_of + ".relaunch.json manifest_sha256";
+    const rp = join(work, part.relaunch_of + ".relaunch.json");
+    if (existsSync(rp)) {
+      const rr = readJson(rp);
       if (typeof rr?.manifest_sha256 === "string") expectedManifestSha = rr.manifest_sha256;
     }
-    if (!expectedManifestSha && part.attempt_of && existsSync(rerunPath(work, part.attempt_of))) {
-      const ar = readJson(rerunPath(work, part.attempt_of));
+  } else if (part.attempt_of) {
+    pinSource = part.attempt_of + ".rerun.json manifest_sha256";
+    const ap = rerunPath(work, part.attempt_of);
+    if (existsSync(ap)) {
+      const ar = readJson(ap);
       if (typeof ar?.manifest_sha256 === "string") expectedManifestSha = ar.manifest_sha256;
     }
-    checkMultiLangPartManifest(join(work, part.name), planPinSha || P.payloadPins?.sha256, P.payloadPins?.file, partTasks, expectedManifestSha);
+  } else {
+    pinSource = 'plan.inputs["part_manifest:' + part.name + '"]';
+    if (typeof plan.inputs["part_manifest:" + part.name] === "string") {
+      expectedManifestSha = plan.inputs["part_manifest:" + part.name];
+    }
   }
+  if (!expectedManifestSha) {
+    refuse(plan.item + ": " + part.name + " is missing prepared manifest sha256 pin (" + pinSource + "); re-prepare this MultiLang part before launching");
+  }
+  checkMultiLangPartManifest(join(work, part.name), planPinSha || payloadPins?.sha256, payloadPins?.file, partTasks, expectedManifestSha);
+}
+
+function launchDir(work: string, plan: Plan, host: any, part: PartPlan) {
+  verifyMultiLangLaunchPart(work, plan, part, P.payloadPins);
   const st = status(host) ?? refuse("host " + host.name + " did not answer; run attach");
   const running = Object.entries(st.parts).filter(([, s]: any) => s.alive || (s.launch_exit === null && !s.salvage));
   if (running.length) refuse(running.map(([k]) => k).join(", ") + " has a controller that has not finished; parts run one after another");
