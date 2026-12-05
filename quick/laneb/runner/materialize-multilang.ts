@@ -605,9 +605,49 @@ export function multiLangBaseResetScript(repoDir: string, baseCommit: string, mo
   ].join("; ");
 }
 
+/** Builds the POSIX sh command run before TASK_SETUP to refuse a pre-existing D1 bare origin
+ *  destination, strip pre-existing upstream git remotes in repoDir (preventing D1 origin refusal),
+ *  and temporarily allow shallow pushes to the local bare origin. */
+export function multiLangPreTaskSetupScript(repoDir: string): string {
+  const rawSafeDir = safeContainerPath(repoDir);
+  if (!rawSafeDir) throw new Error(`invalid repoDir ${JSON.stringify(repoDir)}`);
+  const safeDir = rawSafeDir.replace(/\/+$/, "") || "/";
+  return [
+    "set -eu",
+    'o="${HM_ORIGIN:-/opt/hm-origin.git}"',
+    '[ ! -e "$o" ] && [ ! -L "$o" ] || { printf \'laneb: D1 origin destination already exists: %s\\n\' "$o" >&2; exit 1; }',
+    `g() { git -C '${safeDir}' -c 'safe.directory=*' "$@"; }`,
+    'remotes="$(g remote)"',
+    'if [ -n "$remotes" ]; then printf \'%s\\n\' "$remotes" | while IFS= read -r r; do [ -n "$r" ] || continue; g remote remove -- "$r" || exit 1; done; fi',
+    'rem_left="$(g remote)"',
+    `[ -z "$rem_left" ] || { printf 'laneb: upstream git remotes remain in %s: %s\\n' '${safeDir}' "$rem_left" >&2; exit 1; }`,
+    "git config --global --replace-all receive.shallowUpdate true",
+  ].join("; ");
+}
+
+/** Builds the POSIX sh command run after TASK_SETUP to unset temporary receive.shallowUpdate from global git config. */
+export function multiLangPostTaskSetupScript(): string {
+  return 'set -eu; rc=0; git config --global --unset-all receive.shallowUpdate || rc=$?; [ "$rc" -eq 0 ] || [ "$rc" -eq 5 ] || exit "$rc"';
+}
+
+function hasD1OriginSetup(runtimeCopy: string): boolean {
+  return runtimeCopy
+    .split(/\r?\n/)
+    .some((line) => !line.trimStart().startsWith("#") && (/\bHM_ORIGIN\b/.test(line) || line.includes("D1 origin refused") || line.includes("/opt/hm-origin.git")));
+}
+
 function rewriteTaskSetupWorkdir(runtimeCopy: string, repoDir: string): string {
   if (!repoDir || repoDir === "/testbed") return runtimeCopy;
   return runtimeCopy.replace(/^WORKDIR \/testbed\s*$/gm, `WORKDIR ${repoDir}`);
+}
+
+function wrapMultiLangRuntimeCopy(runtimeCopy: string, repoDir: string): string {
+  const rewritten = rewriteTaskSetupWorkdir(runtimeCopy, repoDir);
+  if (!hasD1OriginSetup(rewritten)) return rewritten;
+  const trimmed = rewritten.trim();
+  const pre = `RUN ${multiLangPreTaskSetupScript(repoDir)}`;
+  const post = `RUN ${multiLangPostTaskSetupScript()}`;
+  return `${pre}\n${trimmed}\n${post}`;
 }
 
 function rewriteRunScriptRepoVar(script: string, repoDir: string): string {
@@ -717,7 +757,7 @@ export function materializeMultiLang(
       storage: tomlString(originalToml, "environment", "storage") ?? MULTILANG_RESOURCES.storage,
     };
     const extraDockerLines = parsedSource.extraLines;
-    const agentRuntimeCopy = rewriteTaskSetupWorkdir(opts.runtimeCopy, repoDir);
+    const agentRuntimeCopy = wrapMultiLangRuntimeCopy(opts.runtimeCopy, repoDir);
     const baseResetLine = `RUN ${multiLangBaseResetScript(repoDir, unit.base_commit)}`;
     const repoMarkerLines = `WORKDIR ${repoDir}\nENV LANEB_REPO_DIR=${repoDir}\nRUN printf '%s\\n' '${repoDir}' > /etc/laneb-repo-dir && printf '%s\\n' '${unit.base_commit}' > /etc/laneb-base-commit\n${baseResetLine}\n`;
 
@@ -823,7 +863,7 @@ export function materializeMultiLang(
       `ENV LANEB_REPO_DIR=${repoDir}`,
       `RUN printf '%s\\n' '${repoDir}' > /etc/laneb-repo-dir`,
     ];
-    const agentRuntimeCopy = rewriteTaskSetupWorkdir(opts.runtimeCopy, repoDir)
+    const agentRuntimeCopy = wrapMultiLangRuntimeCopy(opts.runtimeCopy, repoDir)
       + `\nENV LANEB_REPO_DIR=${repoDir}\nRUN printf '%s\\n' '${repoDir}' > /etc/laneb-repo-dir\n`;
     const res = materialize(src, dest, {
       ...opts,

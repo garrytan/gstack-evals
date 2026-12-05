@@ -14,7 +14,7 @@ import { decide, type ShimOut } from "../../lanes/weekly-stable/resolve.ts";
 import { checkMultiLangPartManifest, verifyMultiLangLaunchPart } from "../../quick/laneb/l1/l1.ts";
 import { applyBlock, taskToml, treeDigest } from "../../quick/laneb/runner/materialize.ts";
 import { RETRY_ON } from "../../quick/laneb/runner/grid.ts";
-import { EVAL_DONE_MARK, loadMultiLangPool, materializeMultiLang, multiLangBaseResetScript, MULTILANG_DATASET_REVISION, MULTILANG_POOL_FILE, MULTILANG_POOL_SHA256, multiLangPayloadDigest, type MultiLangPoolTask } from "../../quick/laneb/runner/materialize-multilang.ts";
+import { EVAL_DONE_MARK, loadMultiLangPool, materializeMultiLang, multiLangBaseResetScript, multiLangPostTaskSetupScript, multiLangPreTaskSetupScript, MULTILANG_DATASET_REVISION, MULTILANG_POOL_FILE, MULTILANG_POOL_SHA256, multiLangPayloadDigest, type MultiLangPoolTask } from "../../quick/laneb/runner/materialize-multilang.ts";
 import { multiLangTreeDigest } from "../../quick/laneb/runner/multilang-pins.ts";
 import { loadMultiLangPayloadPins } from "../../quick/laneb/runner/prepare-run.ts";
 import { isOpenRouterRoute, providerCostMicros, settledCostMicros, startProxy, type Price, type ProxyConfig } from "../../quick/laneb/runner/proxy.ts";
@@ -3709,6 +3709,291 @@ describe("PR #529 Pass-2 deferred guards and v2 end-to-end pipeline", () => {
         expect(existsSync(join(nl.repo, "mnt_nl\n/keep.txt"))).toBe(true);
         expect(existsSync(join(nl.repo, "stray.txt"))).toBe(false);
       }
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("materializeMultiLang strips upstream git remotes and toggles receive.shallowUpdate around TASK_SETUP two-way without payload-digest churn", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "w50-task-setup-remotes-"));
+    try {
+      const poolList = loadMultiLangPool(join(REPO, MULTILANG_POOL_FILE), MULTILANG_POOL_SHA256);
+      const task = poolList.find((u) => u.id === "rust-lang__rustfmt-6840")!;
+      const runtimeStages = readFileSync(join(REPO, "quick/laneb/runner/runtime-stages.Dockerfile"), "utf8");
+      const baseRuntimeCopy = readFileSync(join(REPO, "quick/laneb/runner/runtime-copy.Dockerfile"), "utf8");
+      const hmTaskSetup = readFileSync(join(REPO, "lanes/harness-mechanics/task-setup.Dockerfile"), "utf8");
+      const codexTaskSetup = readFileSync(join(REPO, "lanes/codex-hooks/r/task-setup.Dockerfile"), "utf8");
+      const hmRunLine = hmTaskSetup.split("\n").find((l) => l.startsWith("RUN "))!;
+      const hmTaskSetupSh = hmRunLine.slice("RUN ".length);
+
+      // 1. Verify Dockerfile ordering in both sm-unit.v1 and Harbor layouts (for /testbed and /testbed/repo)
+      const smSrc = join(tmp, "sm-src");
+      const smDir = join(smSrc, task.id);
+      mkdirSync(join(smDir, "harbor/environment"), { recursive: true });
+      const smFiles: Record<string, string> = {
+        "fix.patch": "diff --git a/a b/a\n",
+        "test.patch": "diff --git a/t b/t\n",
+        "issue.md": "issue\n",
+        "parser.py": "def parser(s): return {}\n",
+        "harbor/task.toml": "[agent]\ntimeout_sec = 1800\n[verifier]\ntimeout_sec = 600\n",
+        "harbor/environment/Dockerfile": `FROM docker.io/starryzhang/sweb.eval.x86_64.rust-lang_1776_rustfmt-6840@${task.digest}\nWORKDIR /testbed\n`,
+        "harbor/instruction.md": "Fix it\n",
+      };
+      const smFileDigests: Record<string, string> = {};
+      for (const [rel, body] of Object.entries(smFiles)) {
+        writeFileSync(join(smDir, rel), body);
+        smFileDigests[rel] = sha256Buf(body);
+      }
+      writeFileSync(join(smDir, "unit.json"), JSON.stringify({
+        schema: "sm-unit.v1",
+        id: task.id,
+        source: "live-multilang",
+        revision: MULTILANG_DATASET_REVISION,
+        repo: task.repo,
+        lang: task.language,
+        base_commit: "a".repeat(40),
+        repo_dir: "/testbed",
+        work_dir: "/testbed",
+        image: { ref: `docker.io/starryzhang/sweb.eval.x86_64.rust-lang_1776_rustfmt-6840@${task.digest}` },
+        commands: { test: ["echo ok"], rebuild: [], print: [] },
+        oracle: { verdict: "kept", f2p_ok: true, f2p: ["t1"], stable: ["t0"] },
+        files: smFileDigests,
+      }));
+
+      const harborSrc = join(tmp, "harbor-src");
+      const harborDir = join(harborSrc, task.id);
+      mkdirSync(join(harborDir, "environment"), { recursive: true });
+      mkdirSync(join(harborDir, "tests"), { recursive: true });
+      writeFileSync(join(harborDir, "instruction.md"), "Harbor\n");
+      writeFileSync(join(harborDir, "task.toml"), "[agent]\ntimeout_sec = 1800\n[verifier]\ntimeout_sec = 600\n");
+      writeFileSync(join(harborDir, "environment/Dockerfile"), "FROM docker.io/example/img:latest\nWORKDIR /testbed\n");
+      writeFileSync(join(harborDir, "tests/test.sh"), "#!/bin/sh\necho 1 > /logs/verifier/reward.txt\n");
+
+      const smPlain = materializeMultiLang(smSrc, task, join(tmp, "out-sm-plain"), { runtimeStages, runtimeCopy: baseRuntimeCopy, network: "allowlist" });
+      const smHm = materializeMultiLang(smSrc, task, join(tmp, "out-sm-hm"), { runtimeStages, runtimeCopy: baseRuntimeCopy + hmTaskSetup, network: "allowlist" });
+      const smCodex = materializeMultiLang(smSrc, task, join(tmp, "out-sm-codex"), { runtimeStages, runtimeCopy: baseRuntimeCopy + codexTaskSetup, network: "allowlist" });
+
+      const harborPlain = materializeMultiLang(harborSrc, task, join(tmp, "out-h-plain"), { runtimeStages, runtimeCopy: baseRuntimeCopy, network: "allowlist" });
+      const harborHm = materializeMultiLang(harborSrc, task, join(tmp, "out-h-hm"), { runtimeStages, runtimeCopy: baseRuntimeCopy + hmTaskSetup, network: "allowlist" });
+      const harborCodex = materializeMultiLang(harborSrc, task, join(tmp, "out-h-codex"), { runtimeStages, runtimeCopy: baseRuntimeCopy + codexTaskSetup, network: "allowlist" });
+
+      // Zero pin churn: multiLangPayloadDigest matches pre-fix canonical digests byte for byte across all runtimeCopy variants
+      expect(smPlain.payloadDigest).toBe("sha256:86d38466bc3be884217deda3b2be625314d9a51a9d8ef7bf3d9465a6eb9b3ed8");
+      expect(smHm.payloadDigest).toBe(smPlain.payloadDigest);
+      expect(smCodex.payloadDigest).toBe(smPlain.payloadDigest);
+      expect(harborPlain.payloadDigest).toBe("sha256:d4fbd3abd78dc7e4d3aec7b1a5019121ad6a5cff9c2d40dfe46f710bc1f7239a");
+      expect(harborHm.payloadDigest).toBe(harborPlain.payloadDigest);
+      expect(harborCodex.payloadDigest).toBe(harborPlain.payloadDigest);
+
+      const expectedPreLine = `RUN ${multiLangPreTaskSetupScript("/testbed")}`;
+      const expectedPostLine = `RUN ${multiLangPostTaskSetupScript()}`;
+      // Without TASK_SETUP (including comment-only mentions of HM_ORIGIN), environment/Dockerfile stays untouched
+      for (const plainDir of [join(tmp, "out-sm-plain"), join(tmp, "out-h-plain")]) {
+        const plainDf = readFileSync(join(plainDir, "environment/Dockerfile"), "utf8");
+        expect(plainDf).not.toContain("receive.shallowUpdate");
+        expect(plainDf).not.toContain("remote remove");
+      }
+      materializeMultiLang(smSrc, task, join(tmp, "out-sm-comment-only"), {
+        runtimeStages,
+        runtimeCopy: baseRuntimeCopy + "\n# HM_ORIGIN comment only\n",
+        network: "allowlist",
+      });
+      expect(readFileSync(join(tmp, "out-sm-comment-only/environment/Dockerfile"), "utf8")).not.toContain("receive.shallowUpdate");
+
+      for (const destDir of [join(tmp, "out-sm-hm"), join(tmp, "out-sm-codex"), join(tmp, "out-h-hm"), join(tmp, "out-h-codex")]) {
+        const envDf = readFileSync(join(destDir, "environment/Dockerfile"), "utf8");
+        const preIdx = envDf.indexOf(expectedPreLine);
+        const taskSetupIdx = envDf.indexOf(hmRunLine);
+        const postIdx = envDf.indexOf(expectedPostLine);
+        expect(preIdx).toBeGreaterThan(-1);
+        expect(taskSetupIdx).toBeGreaterThan(preIdx);
+        expect(postIdx).toBeGreaterThan(taskSetupIdx);
+        const verifierDf = readFileSync(join(destDir, "tests/Dockerfile"), "utf8");
+        expect(verifierDf).not.toContain("receive.shallowUpdate");
+        expect(verifierDf).not.toContain("remote remove");
+      }
+
+      // Custom /testbed/repo repoDir propagates into pre-script and WORKDIR rewrite for both layouts
+      const nestedSmSrc = join(tmp, "nested-sm-src");
+      makeSmUnitFixture(nestedSmSrc, task, { repoDir: "/testbed/repo", workDir: "/testbed/repo" });
+      materializeMultiLang(nestedSmSrc, task, join(tmp, "out-nested-sm"), { runtimeStages, runtimeCopy: baseRuntimeCopy + hmTaskSetup, network: "allowlist" });
+      const nestedSmDf = readFileSync(join(tmp, "out-nested-sm/environment/Dockerfile"), "utf8");
+      expect(nestedSmDf).toContain(`RUN ${multiLangPreTaskSetupScript("/testbed/repo")}`);
+      expect(nestedSmDf).toContain(expectedPostLine);
+
+      const nestedHarborSrc = join(tmp, "nested-h-src");
+      const nestedHarborDir = join(nestedHarborSrc, task.id);
+      mkdirSync(join(nestedHarborDir, "environment"), { recursive: true });
+      mkdirSync(join(nestedHarborDir, "tests"), { recursive: true });
+      writeFileSync(join(nestedHarborDir, "instruction.md"), "Harbor nested\n");
+      writeFileSync(join(nestedHarborDir, "task.toml"), "[agent]\ntimeout_sec = 1800\n[verifier]\ntimeout_sec = 600\n");
+      writeFileSync(join(nestedHarborDir, "environment/Dockerfile"), "FROM docker.io/example/img:latest\nWORKDIR /testbed/repo\n");
+      writeFileSync(join(nestedHarborDir, "tests/test.sh"), "#!/bin/sh\necho 1 > /logs/verifier/reward.txt\n");
+      materializeMultiLang(nestedHarborSrc, task, join(tmp, "out-nested-h"), { runtimeStages, runtimeCopy: baseRuntimeCopy + hmTaskSetup, network: "allowlist" });
+      const nestedHDf = readFileSync(join(tmp, "out-nested-h/environment/Dockerfile"), "utf8");
+      expect(nestedHDf).toContain(`RUN ${multiLangPreTaskSetupScript("/testbed/repo")}`);
+      expect(nestedHDf).toContain(expectedPostLine);
+
+      expect(() => multiLangPreTaskSetupScript("")).toThrow(/invalid repoDir/);
+      expect(() => multiLangPreTaskSetupScript("relative/path")).toThrow(/invalid container path/);
+      expect(() => multiLangPreTaskSetupScript("/testbed/'bad")).toThrow(/invalid container path/);
+
+      // 2. Real local temp-dir git two-way test with shallow 1-commit clone + pre-existing origin & secondary remotes
+      const cleanBaseEnv: Record<string, string | undefined> = { ...process.env };
+      delete cleanBaseEnv.GIT_CONFIG_GLOBAL;
+      delete cleanBaseEnv.GIT_DIR;
+      delete cleanBaseEnv.GIT_WORK_TREE;
+      const gitEnv = {
+        ...cleanBaseEnv,
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_AUTHOR_NAME: "tester",
+        GIT_AUTHOR_EMAIL: "tester@example.com",
+        GIT_COMMITTER_NAME: "tester",
+        GIT_COMMITTER_EMAIL: "tester@example.com",
+      };
+      const scopedEnv = (homeDir: string, hmOrigin: string) => ({
+        ...gitEnv,
+        HOME: homeDir,
+        GIT_CONFIG_GLOBAL: join(homeDir, ".gitconfig"),
+        HM_ORIGIN: hmOrigin,
+      });
+      const upstream = join(tmp, "upstream");
+      mkdirSync(upstream, { recursive: true });
+      const runGit = (cwd: string, args: string[], env = gitEnv) => spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8", env });
+      expect(runGit(upstream, ["init", "-q", "-b", "main"]).status).toBe(0);
+      writeFileSync(join(upstream, "lib.rs"), "fn main() { println!(\"v1\"); }\n");
+      expect(runGit(upstream, ["add", "lib.rs"]).status).toBe(0);
+      expect(runGit(upstream, ["commit", "-q", "-m", "first"]).status).toBe(0);
+      writeFileSync(join(upstream, "lib.rs"), "fn main() { println!(\"v2\"); }\n");
+      expect(runGit(upstream, ["add", "lib.rs"]).status).toBe(0);
+      expect(runGit(upstream, ["commit", "-q", "-m", "second"]).status).toBe(0);
+
+      const makeShallowClone = (name: string) => {
+        const cloneDir = join(tmp, name);
+        const r = spawnSync("git", ["clone", "-q", "--depth", "1", `file://${upstream}`, cloneDir], { encoding: "utf8", env: gitEnv });
+        expect(r.status).toBe(0);
+        expect(existsSync(join(cloneDir, ".git/shallow"))).toBe(true);
+        expect(runGit(cloneDir, ["remote", "add", "upstream", "https://example.com/upstream.git"]).status).toBe(0);
+        expect(runGit(cloneDir, ["remote", "add", "--", "-extra", "https://example.com/extra.git"]).status).toBe(0);
+        return cloneDir;
+      };
+
+      const isoHome = join(tmp, "home-ok");
+      mkdirSync(isoHome, { recursive: true });
+
+      // Negative control A: running TASK_SETUP directly fails with D1 origin refused
+      const negOrigin = makeShallowClone("neg-origin");
+      const negOriginRun = spawnSync("/bin/sh", ["-c", hmTaskSetupSh], {
+        cwd: negOrigin,
+        encoding: "utf8",
+        env: scopedEnv(isoHome, join(tmp, "neg-origin.git")),
+      });
+      expect(negOriginRun.status).not.toBe(0);
+      expect(negOriginRun.stderr).toContain("D1 origin refused");
+
+      // Negative control B: stripping remotes without receive.shallowUpdate fails with shallow update not allowed
+      const negShallow = makeShallowClone("neg-shallow");
+      for (const rem of ["origin", "upstream", "-extra"]) {
+        expect(runGit(negShallow, ["remote", "remove", "--", rem]).status).toBe(0);
+      }
+      const negShallowRun = spawnSync("/bin/sh", ["-c", hmTaskSetupSh], {
+        cwd: negShallow,
+        encoding: "utf8",
+        env: scopedEnv(isoHome, join(tmp, "neg-shallow.git")),
+      });
+      expect(negShallowRun.status).not.toBe(0);
+      expect(negShallowRun.stderr).toContain("shallow update not allowed");
+
+      // Negative control C: pre-existing D1 bare origin destination (existing dir OR dangling symlink) fails closed BEFORE stripping remotes
+      const preExistingOriginRepo = makeShallowClone("neg-existing-d1");
+      const existingBareDir = join(tmp, "existing-hm-origin.git");
+      mkdirSync(existingBareDir, { recursive: true });
+      const existingOriginHome = join(tmp, "home-existing-d1");
+      mkdirSync(existingOriginHome, { recursive: true });
+      const existingOriginEnv = scopedEnv(existingOriginHome, existingBareDir);
+      const existingOriginRes = spawnSync("/bin/sh", ["-c", multiLangPreTaskSetupScript(preExistingOriginRepo)], { encoding: "utf8", env: existingOriginEnv });
+      expect(existingOriginRes.status).not.toBe(0);
+      expect(existingOriginRes.stderr).toContain("D1 origin destination already exists");
+      expect(runGit(preExistingOriginRepo, ["remote"], existingOriginEnv).stdout.trim().split("\n")).toContain("origin");
+      expect(spawnSync("git", ["config", "--global", "--get", "receive.shallowUpdate"], { encoding: "utf8", env: existingOriginEnv }).status).not.toBe(0);
+
+      const danglingOriginLink = join(tmp, "dangling-hm-origin.git");
+      symlinkSync(join(tmp, "does-not-exist-target"), danglingOriginLink);
+      const danglingRes = spawnSync("/bin/sh", ["-c", multiLangPreTaskSetupScript(preExistingOriginRepo)], {
+        encoding: "utf8",
+        env: scopedEnv(existingOriginHome, danglingOriginLink),
+      });
+      expect(danglingRes.status).not.toBe(0);
+      expect(danglingRes.stderr).toContain("D1 origin destination already exists");
+
+      // Positive path: execute generated pre + TASK_SETUP + post sequence extracted from materialized environment/Dockerfile
+      for (const [label, dfPath] of [
+        ["sm", join(tmp, "out-sm-hm/environment/Dockerfile")],
+        ["harbor", join(tmp, "out-h-hm/environment/Dockerfile")],
+      ] as const) {
+        const cloneDir = makeShallowClone(`pos-${label}`);
+        const headSha = runGit(cloneDir, ["rev-parse", "HEAD"]).stdout.trim();
+        const homeDir = join(tmp, `home-${label}`);
+        mkdirSync(homeDir, { recursive: true });
+        const hmOriginDir = join(tmp, `hm-origin-${label}.git`);
+        const runEnv = scopedEnv(homeDir, hmOriginDir);
+
+        const dfLines = readFileSync(dfPath, "utf8").split("\n");
+        const preDfLine = dfLines.find((l) => l === expectedPreLine)!;
+        const postDfLine = dfLines.find((l) => l === expectedPostLine)!;
+        const preCmd = preDfLine.slice("RUN ".length).replaceAll("'/testbed'", `'${cloneDir}'`);
+        const postCmd = postDfLine.slice("RUN ".length);
+
+        const preRes = spawnSync("/bin/sh", ["-c", preCmd], { encoding: "utf8", env: runEnv });
+        expect(preRes.status).toBe(0);
+        expect(runGit(cloneDir, ["remote"], runEnv).stdout.trim()).toBe("");
+        expect(spawnSync("git", ["config", "--global", "--get", "receive.shallowUpdate"], { encoding: "utf8", env: runEnv }).stdout.trim()).toBe("true");
+
+        const setupRes = spawnSync("/bin/sh", ["-c", hmTaskSetupSh], { cwd: cloneDir, encoding: "utf8", env: runEnv });
+        expect(setupRes.status).toBe(0);
+        expect(existsSync(join(hmOriginDir, "HEAD"))).toBe(true);
+
+        const postRes = spawnSync("/bin/sh", ["-c", postCmd], { encoding: "utf8", env: runEnv });
+        expect(postRes.status).toBe(0);
+        expect(spawnSync("git", ["config", "--global", "--get", "receive.shallowUpdate"], { encoding: "utf8", env: runEnv }).status).not.toBe(0);
+        expect(runGit(cloneDir, ["remote"], runEnv).stdout.trim()).toBe("origin");
+        expect(runGit(cloneDir, ["remote", "get-url", "origin"], runEnv).stdout.trim()).toBe(hmOriginDir);
+        expect(runGit(cloneDir, ["rev-parse", "origin/main"], runEnv).stdout.trim()).toBe(headSha);
+        expect(runGit(cloneDir, ["status", "--porcelain"], runEnv).stdout.trim()).toBe("");
+      }
+
+      // Edge cases: zero pre-existing remotes + already-unset post-script succeed cleanly
+      const zeroRemotes = join(tmp, "zero-remotes");
+      mkdirSync(zeroRemotes, { recursive: true });
+      expect(runGit(zeroRemotes, ["init", "-q"]).status).toBe(0);
+      const zeroHome = join(tmp, "home-zero");
+      mkdirSync(zeroHome, { recursive: true });
+      const zeroEnv = scopedEnv(zeroHome, join(tmp, "zero-origin.git"));
+      expect(spawnSync("/bin/sh", ["-c", multiLangPostTaskSetupScript()], { encoding: "utf8", env: zeroEnv }).status).toBe(0);
+      expect(spawnSync("/bin/sh", ["-c", multiLangPreTaskSetupScript(zeroRemotes)], { encoding: "utf8", env: zeroEnv }).status).toBe(0);
+      expect(spawnSync("/bin/sh", ["-c", multiLangPostTaskSetupScript()], { encoding: "utf8", env: zeroEnv }).status).toBe(0);
+
+      // Fail-closed negative controls: non-git dir, locked .git/config.lock, and locked ~/.gitconfig.lock
+      const notGit = join(tmp, "not-git");
+      mkdirSync(notGit, { recursive: true });
+      const failHome = join(tmp, "home-fail");
+      mkdirSync(failHome, { recursive: true });
+      const failEnv = scopedEnv(failHome, join(tmp, "fail-origin.git"));
+      expect(spawnSync("/bin/sh", ["-c", multiLangPreTaskSetupScript(notGit)], { encoding: "utf8", env: failEnv }).status).not.toBe(0);
+      expect(spawnSync("git", ["config", "--global", "--get", "receive.shallowUpdate"], { encoding: "utf8", env: failEnv }).status).not.toBe(0);
+
+      const lockedRepo = makeShallowClone("locked-repo");
+      writeFileSync(join(lockedRepo, ".git/config.lock"), "");
+      const lockedPre = spawnSync("/bin/sh", ["-c", multiLangPreTaskSetupScript(lockedRepo)], { encoding: "utf8", env: failEnv });
+      expect(lockedPre.status).not.toBe(0);
+      expect(spawnSync("git", ["config", "--global", "--get", "receive.shallowUpdate"], { encoding: "utf8", env: failEnv }).status).not.toBe(0);
+
+      const lockedHome = join(tmp, "home-locked");
+      mkdirSync(lockedHome, { recursive: true });
+      const lockedEnv = scopedEnv(lockedHome, join(tmp, "locked-origin.git"));
+      expect(spawnSync("git", ["config", "--global", "receive.shallowUpdate", "true"], { encoding: "utf8", env: lockedEnv }).status).toBe(0);
+      writeFileSync(join(lockedHome, ".gitconfig.lock"), "");
+      expect(spawnSync("/bin/sh", ["-c", multiLangPostTaskSetupScript()], { encoding: "utf8", env: lockedEnv }).status).not.toBe(0);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
