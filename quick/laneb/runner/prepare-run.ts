@@ -11,24 +11,23 @@
 // SWEREBENCH, the pinned Harbor's export of the Hub package, each task checked against tasks/swerebench-r3a4.json),
 // CELLS (a cells*.json file in config/, default cells.json), ARM_MANIFESTS (the arm manifest directory under quick/laneb,
 // default arms/manifests).
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { loadMultiLangPool, loadR3Drops, loadRebenchPool, loadSwebvTasks, materializeMultiLang, materializeRebench, materializeSwebv, materializeTb2, MULTILANG_POOL_FILE, MULTILANG_POOL_SHA256, R3_BAND_SHA256, R3_DROP_FILE, R3_DROP_SHA256, R3A4_POOL_FILE, R3A4_POOL_SHA256 } from "./materialize.ts";
 import { armSpec, CLOSING_LINES, jobConfig, PROCEDURE_LINES, type AgentOptions } from "./grid.ts";
 
 const sha256 = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
 
-// Authenticates local SWEREBENCH_MULTILANG exports by canonical per-task payload digest (instruction.md, task.toml,
-// environment/Dockerfile, tests/**). Fails closed unless MULTILANG_PAYLOAD_PINS + MULTILANG_PAYLOAD_PINS_SHA256 are
-// supplied, or ALLOW_UNPINNED_MULTILANG=1 is explicitly set for initial export pinning.
-export function loadMultiLangPayloadPins(env: Record<string, string | undefined> = process.env): { file: string; sha256: string; digests: Map<string, string> } | null {
+// Authenticates local SWEREBENCH_MULTILANG exports by canonical model-agnostic per-task payload digest
+// (instruction.md, task.toml, tests/**). Always fails closed for counted preparation unless MULTILANG_PAYLOAD_PINS +
+// MULTILANG_PAYLOAD_PINS_SHA256 are supplied (use --export-multilang-pins <out.json> to bootstrap pins without creating a job).
+export function loadMultiLangPayloadPins(env: Record<string, string | undefined> = process.env): { file: string; sha256: string; digests: Map<string, string> } {
   const file = env.MULTILANG_PAYLOAD_PINS, want = env.MULTILANG_PAYLOAD_PINS_SHA256;
-  if (!file && !want) {
-    if (env.ALLOW_UNPINNED_MULTILANG === "1") return null;
-    throw new Error("E_USAGE TASK_SET=swerebench-multilang requires MULTILANG_PAYLOAD_PINS and MULTILANG_PAYLOAD_PINS_SHA256 (or ALLOW_UNPINNED_MULTILANG=1 for initial export pinning)");
+  if (!file || !want) {
+    throw new Error("E_USAGE TASK_SET=swerebench-multilang requires MULTILANG_PAYLOAD_PINS and MULTILANG_PAYLOAD_PINS_SHA256 (run prepare-run.ts --export-multilang-pins <out.json> to bootstrap payload digests without creating a launchable job)");
   }
-  if (!file || !want) throw new Error("E_USAGE set MULTILANG_PAYLOAD_PINS and MULTILANG_PAYLOAD_PINS_SHA256 together");
   if (!existsSync(file)) throw new Error(`E_USAGE MULTILANG_PAYLOAD_PINS ${file} does not exist`);
   const got = sha256(file);
   if (got !== want) throw new Error(`E_USAGE MULTILANG_PAYLOAD_PINS ${file} has sha256 ${got}, not MULTILANG_PAYLOAD_PINS_SHA256 ${want}`);
@@ -91,6 +90,34 @@ export function stageArms(armsCsv: string, o: { armDir: string; run: string; roo
 }
 
 if (import.meta.main) {
+  if (Bun.argv[2] === "--export-multilang-pins") {
+    const outFile = Bun.argv[3];
+    if (!outFile) throw new Error("E_USAGE usage: prepare-run.ts --export-multilang-pins <out.json>");
+    const here = import.meta.dir;
+    const root = resolve(here, "..");
+    const network = (process.env.NETWORK ?? "allowlist") as "allowlist" | "public";
+    const runtimeStages = readFileSync(join(here, "runtime-stages.Dockerfile"), "utf8");
+    const runtimeCopy = readFileSync(join(here, "runtime-copy.Dockerfile"), "utf8");
+    const multilang = loadMultiLangPool(resolve(root, "../..", MULTILANG_POOL_FILE), MULTILANG_POOL_SHA256);
+    const ids = process.env.TASKS ? process.env.TASKS.split(",") : multilang.map((t) => t.id);
+    const multilangDir = process.env.SWEREBENCH_MULTILANG ?? join(process.env.HOME ?? "", ".capy/work/ref/swe-rebench-multilang");
+    const staging = mkdtempSync(join(tmpdir(), "multilang-pins-"));
+    try {
+      const payload_digests: Record<string, string> = {};
+      for (const id of ids) {
+        const entry = multilang.find((t) => t.id === id);
+        if (!entry) throw new Error(`E_USAGE task ${id} is not in the swerebench-multilang task set`);
+        const m = materializeMultiLang(multilangDir, entry, join(staging, id), { runtimeStages, runtimeCopy, network });
+        payload_digests[id] = m.payloadDigest;
+      }
+      const doc = { schema: 1, pool_sha256: MULTILANG_POOL_SHA256, network, payload_digests };
+      writeFileSync(resolve(outFile), JSON.stringify(doc, null, 2) + "\n");
+      console.log(`${resolve(outFile)}: ${ids.length} MultiLang payload digest(s), sha256 ${sha256(resolve(outFile))}`);
+    } finally {
+      rmSync(staging, { recursive: true, force: true });
+    }
+    process.exit(0);
+  }
   const [runArg, jobName, modelsCsv, armsCsv, armDir, attempts, concurrent] = Bun.argv.slice(2);
   if (!concurrent) throw new Error("E_USAGE usage: prepare-run.ts <run dir> <job name> <models csv> <arms csv> <arm tar dir> <attempts> <concurrent>");
   const here = import.meta.dir;
@@ -131,19 +158,19 @@ if (import.meta.main) {
   const tasks: Record<string, unknown> = {};
   const exportDir = process.env.SWEREBENCH ?? join(process.env.HOME ?? "", ".capy/work/ref/swe-rebench-leaderboard");
   const multilangDir = process.env.SWEREBENCH_MULTILANG ?? join(process.env.HOME ?? "", ".capy/work/ref/swe-rebench-multilang");
-  let mlPins: ReturnType<typeof loadMultiLangPayloadPins> = null;
+  let mlPins: ReturnType<typeof loadMultiLangPayloadPins> | null = null;
   if (taskSet === "swerebench-r3a4") {
     for (const id of final) tasks[id] = materializeRebench(exportDir, rebench.find((t) => t.task_id === id)!, join(run, "tasks", id), { runtimeStages, runtimeCopy, network });
   } else if (taskSet === "swerebench-multilang") {
     mlPins = loadMultiLangPayloadPins();
     for (const id of final) {
-      const expectedPayloadDigest = mlPins ? mlPins.digests.get(id) : undefined;
-      if (mlPins && !expectedPayloadDigest) throw new Error(`E_USAGE ${id}: missing from MULTILANG_PAYLOAD_PINS ${mlPins.file}`);
+      const expectedPayloadDigest = mlPins.digests.get(id);
+      if (!expectedPayloadDigest) throw new Error(`E_USAGE ${id}: missing from MULTILANG_PAYLOAD_PINS ${mlPins.file}`);
       tasks[id] = materializeMultiLang(multilangDir, multilang.find((t) => t.id === id)!, join(run, "tasks", id), {
         runtimeStages,
         runtimeCopy,
         network,
-        ...(expectedPayloadDigest ? { expectedPayloadDigest } : {}),
+        expectedPayloadDigest,
       });
     }
   } else if (taskSet === "swebv-r3") {
@@ -209,7 +236,7 @@ if (import.meta.main) {
   const git = (args: string[]) => Bun.spawnSync(["git", "-C", root, ...args]).stdout.toString().trim();
   const manifest = {
     job_name: jobName, created_at: new Date().toISOString(), network, task_set: taskSet, cells_file: cellsFile, arm_manifests: armManifests,
-    ...(mlPins ? { multilang_payload_pins_sha256: mlPins.sha256 } : taskSet === "swerebench-multilang" ? { multilang_unpinned: true } : {}),
+    ...(mlPins ? { multilang_payload_pins_sha256: mlPins.sha256 } : {}),
     git_head: git(["rev-parse", "HEAD"]), git_dirty: git(["status", "--porcelain", "--", "."]) !== "",
     wrapper_sha256: sha256(join(here, "prompt-wrapper.md")), persona_sha256: sha256(join(here, "agent/persona.json")),
     proxy_config_sha256: sha256(join(run, "proxy.json")), cells,

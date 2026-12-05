@@ -9,11 +9,13 @@ import { createHash } from "node:crypto";
 import { join, relative } from "node:path";
 import { printReading } from "../../../lanes/outcome-skills/statemachines/reports.ts";
 import { PRINT_MARK, runScript } from "../../../lanes/outcome-skills/statemachines/testrun.ts";
+import type { SmUnit } from "../../../lanes/outcome-skills/statemachines/unit.ts";
 
-export const APPLY_BLOCK = `# laneb: separate verifier. Apply the agent's patch from the artifact, staging new files
+export function applyBlock(repoDir = "/testbed"): string {
+  return `# laneb: separate verifier. Apply the agent's patch from the artifact, staging new files
 # so the task's own \`git clean -fd\` keeps them, then run the task's grader unchanged.
 mkdir -p /logs/verifier
-cd /testbed
+cd ${repoDir}
 if [ -s /logs/artifacts/model.patch ]; then
   git update-index -q --refresh >/dev/null 2>&1 || true
   if ! git apply --index --whitespace=nowarn /logs/artifacts/model.patch; then
@@ -23,6 +25,9 @@ if [ -s /logs/artifacts/model.patch ]; then
   fi
 fi
 `;
+}
+
+export const APPLY_BLOCK = applyBlock("/testbed");
 
 export function treeDigest(dir: string): string {
   const files: string[] = [];
@@ -85,7 +90,8 @@ export function taskToml(agentTimeoutSec: number, verifierTimeoutSec: number, ne
 // Every file of the source tests/ goes to the verifier and is copied into it, test.sh first. A source may pin its base
 // image (image, written into both FROM lines), keep its own resources, and replace the verifier's uv install with its own
 // setup lines (verifierSetup).
-export function materialize(src: string, dest: string, opts: { runtimeStages: string; runtimeCopy: string; agentTimeoutSec: number; verifierTimeoutSec: number; network: "allowlist" | "public"; image?: string; source?: { label: string; resources: Resources }; verifierSetup?: string[] }) {
+export function materialize(src: string, dest: string, opts: { runtimeStages: string; runtimeCopy: string; agentTimeoutSec: number; verifierTimeoutSec: number; network: "allowlist" | "public"; image?: string; source?: { label: string; resources: Resources }; verifierSetup?: string[]; repoDir?: string }) {
+  const repoDir = safeContainerPath(opts.repoDir) || "/testbed";
   if (existsSync(dest)) rmSync(dest, { recursive: true });
   mkdirSync(join(dest, "environment"), { recursive: true });
   mkdirSync(join(dest, "tests"), { recursive: true });
@@ -93,7 +99,7 @@ export function materialize(src: string, dest: string, opts: { runtimeStages: st
   if (existsSync(join(src, "solution"))) {
     cpSync(join(src, "solution"), join(dest, "solution"), { recursive: true });
     const solve = join(dest, "solution", "solve.sh");
-    writeFileSync(solve, readFileSync(solve, "utf8").trimEnd() + "\n\n# laneb: publish the oracle's change the way the agent does, for the separate verifier.\nmkdir -p /logs/artifacts && cd /testbed && git add -A && git diff --cached --binary HEAD > /logs/artifacts/model.patch\n", { mode: 0o755 });
+    writeFileSync(solve, readFileSync(solve, "utf8").trimEnd() + `\n\n# laneb: publish the oracle's change the way the agent does, for the separate verifier.\nmkdir -p /logs/artifacts && cd ${repoDir} && git add -A && git diff --cached --binary HEAD > /logs/artifacts/model.patch\n`, { mode: 0o755 });
   }
   const sourceDocker = readFileSync(join(src, "environment", "Dockerfile"), "utf8");
   const image = opts.image ?? baseImage(sourceDocker);
@@ -106,10 +112,10 @@ export function materialize(src: string, dest: string, opts: { runtimeStages: st
   writeFileSync(join(dest, "environment", "Dockerfile"), opts.runtimeStages + "\n" + envDocker.trimEnd() + "\n\n" + opts.runtimeCopy);
   const testSh = readFileSync(join(src, "tests", "test.sh"), "utf8");
   const body = testSh.replace(/^#!.*\n/, "");
-  writeFileSync(join(dest, "tests", "test.sh"), "#!/bin/bash\n" + APPLY_BLOCK + body, { mode: 0o755 });
+  writeFileSync(join(dest, "tests", "test.sh"), "#!/bin/bash\n" + applyBlock(repoDir) + body, { mode: 0o755 });
   writeFileSync(
     join(dest, "tests", "Dockerfile"),
-    [`FROM ${image}`, "WORKDIR /testbed", ...(opts.verifierSetup ?? ["RUN curl -LsSf https://astral.sh/uv/0.7.13/install.sh | sh"]), "RUN mkdir -p /logs /tests", `COPY ${["test.sh", ...testFiles].join(" ")} /tests/`, "RUN chmod +x /tests/test.sh", ""].join("\n"),
+    [`FROM ${image}`, `WORKDIR ${repoDir}`, ...(opts.verifierSetup ?? ["RUN curl -LsSf https://astral.sh/uv/0.7.13/install.sh | sh"]), "RUN mkdir -p /logs /tests", `COPY ${["test.sh", ...testFiles].join(" ")} /tests/`, "RUN chmod +x /tests/test.sh", ""].join("\n"),
   );
   writeFileSync(join(dest, "task.toml"), taskToml(opts.agentTimeoutSec, opts.verifierTimeoutSec, opts.network, readFileSync(join(src, "task.toml"), "utf8"), opts.source));
   return { image, sourceDigest: treeDigest(src), digest: treeDigest(dest) };
@@ -471,8 +477,14 @@ const MULTILANG_GRADE_PY = [
   "",
   "    exits = [int(m.group(1)) for m in re.finditer(r\"^SM_EXIT (\\d+)$\", res.stderr, re.M)]",
   "    rebuild_count = int(spec.get(\"rebuild_count\") or 0)",
-  "    rebuild_rule = spec.get(\"rebuild_rule\") or \"applies\"",
-  "    if rebuild_rule == \"applies\" and rebuild_count > 0 and (len(exits) < rebuild_count or any(x != 0 for x in exits[:rebuild_count])):",
+  "    raw_rule = spec.get(\"rebuild_rule\", \"applies\")",
+  "    if isinstance(raw_rule, dict) and isinstance(raw_rule.get(\"applies\"), bool):",
+  "        rebuild_applies = raw_rule[\"applies\"]",
+  "    elif raw_rule in (\"applies\", \"exempt\"):",
+  "        rebuild_applies = raw_rule == \"applies\"",
+  "    else:",
+  "        raise RuntimeError(f\"invalid rebuild_rule in eval_spec.json: {raw_rule!r}\")",
+  "    if rebuild_applies and rebuild_count > 0 and (len(exits) < rebuild_count or any(x != 0 for x in exits[:rebuild_count])):",
   "        sys.stderr.write(\"laneb: rebuild command failed (built_nothing=rebuild_failed)\\n\")",
   "        write_reward(0)",
   "        return 0",
@@ -577,12 +589,13 @@ function rewriteRunScriptRepoVar(script: string, repoDir: string): string {
   return script.slice(0, idx) + `SM_REPO="\${LANEB_REPO_DIR:-${repoDir}}"` + script.slice(idx + target.length);
 }
 
-/** Canonical sha256 digest of a materialized MultiLang task instruction and grading specification (instruction.md,
- *  task.toml, environment/Dockerfile, and every file under tests/). Used to freeze and verify MultiLang exports
- *  across both sm-unit.v1 and Harbor layouts. */
+/** Canonical model-agnostic sha256 digest of a materialized MultiLang task instruction, pinned base Dockerfile,
+ *  and grading specification (instruction.md, task.toml, and every file under tests/, including tests/Dockerfile
+ *  which embeds the task's pinned FROM and setup lines without model-specific runtimeStages/runtimeCopy/TASK_SETUP).
+ *  Identical across Opus, Sol, and Neon for the same task across both sm-unit.v1 and Harbor layouts. */
 export function multiLangPayloadDigest(dest: string): string {
   const files: string[] = [];
-  for (const top of ["instruction.md", "task.toml", "environment/Dockerfile"]) {
+  for (const top of ["instruction.md", "task.toml"]) {
     const p = join(dest, top);
     if (existsSync(p)) files.push(top);
   }
@@ -623,19 +636,7 @@ export function materializeMultiLang(
   if (!existsSync(src)) throw new Error(`${task.id}: MultiLang task source directory does not exist at ${src}`);
 
   if (existsSync(join(src, "unit.json"))) {
-    const unit = JSON.parse(readFileSync(join(src, "unit.json"), "utf8")) as {
-      schema?: string; id?: string; source?: string; revision?: string; repo?: string; lang?: string; base_commit?: string;
-      repo_dir?: string; work_dir?: string;
-      image?: { ref?: string };
-      commands?: { rebuild?: string[]; test?: string[]; print?: string[] };
-      parser_sha256?: string;
-      fix?: { sha256?: string };
-      test_patch?: { sha256?: string };
-      tests?: { f2p?: string[]; p2p?: string[] };
-      split?: { in_source_tests?: boolean };
-      oracle?: { f2p?: string[]; rebuild_rule?: "applies" | "exempt" } | null;
-      files?: Record<string, string>;
-    };
+    const unit = JSON.parse(readFileSync(join(src, "unit.json"), "utf8")) as Partial<SmUnit>;
     if (unit.schema !== "sm-unit.v1") throw new Error(`${task.id}: unit.json schema is ${JSON.stringify(unit.schema)}, not sm-unit.v1`);
     if (unit.id !== task.id) throw new Error(`${task.id}: unit.json id is ${JSON.stringify(unit.id)}, not ${task.id}`);
     if (unit.source !== "live-multilang") throw new Error(`${task.id}: unit.json source is ${JSON.stringify(unit.source)}, not live-multilang`);
@@ -670,7 +671,26 @@ export function materializeMultiLang(
     const rebuildCmds = unit.commands?.rebuild ?? [];
     const testCmds = unit.commands?.test ?? [];
     const printCmds = unit.commands?.print ?? [];
-    const f2p = unit.oracle?.f2p?.length ? unit.oracle.f2p : (unit.tests?.f2p ?? []);
+    let f2p: string[];
+    let rebuildRule: "applies" | "exempt" = "applies";
+    if (unit.oracle !== null && unit.oracle !== undefined) {
+      if (unit.oracle.verdict !== "kept" || unit.oracle.f2p_ok === false) {
+        throw new Error(`${task.id}: unit.json oracle verdict is ${JSON.stringify(unit.oracle.verdict)} (f2p_ok=${JSON.stringify(unit.oracle.f2p_ok)}); refusing rejected unit`);
+      }
+      if (!Array.isArray(unit.oracle.f2p) || unit.oracle.f2p.length === 0) {
+        throw new Error(`${task.id}: unit.json oracle has an empty f2p set; refusing unit instead of falling back to dataset tests.f2p`);
+      }
+      f2p = unit.oracle.f2p;
+      const rawRule = unit.oracle.rebuild_rule as unknown;
+      if (rawRule !== undefined && rawRule !== null) {
+        if (typeof rawRule !== "object" || typeof (rawRule as { applies?: unknown }).applies !== "boolean") {
+          throw new Error(`${task.id}: unit.json oracle.rebuild_rule must be { applies: boolean }, got ${JSON.stringify(rawRule)}`);
+        }
+        rebuildRule = (rawRule as { applies: boolean }).applies ? "applies" : "exempt";
+      }
+    } else {
+      f2p = unit.tests?.f2p ?? [];
+    }
     if (!Array.isArray(testCmds) || !testCmds.length) throw new Error(`${task.id}: unit.json commands.test is empty`);
     if (!Array.isArray(f2p) || !f2p.length) throw new Error(`${task.id}: unit.json tests.f2p is empty`);
     const repoDir = safeContainerPath(unit.repo_dir) || dockerWorkdir(sourceDocker);
@@ -720,7 +740,7 @@ export function materializeMultiLang(
         repo_dir: repoDir,
         work_dir: workDir,
         rebuild_count: rebuildCmds.length,
-        rebuild_rule: unit.oracle?.rebuild_rule ?? "applies",
+        rebuild_rule: rebuildRule,
         has_report_paths: reportReading.paths.length > 0,
         print_mark: PRINT_MARK,
         split_in_source_tests: hasSplitTests,
@@ -778,7 +798,11 @@ export function materializeMultiLang(
     } else {
       pinnedImage = `${fromImg.replace(/:[^:/]+$/, "")}@${task.digest}`;
     }
-    const verifierSetup = docker.split("\n").filter((l) => l.trim() && !/^FROM\s/i.test(l.trim()));
+    const verifierSetup = [
+      ...docker.split("\n").filter((l) => l.trim() && !/^FROM\s/i.test(l.trim())),
+      `ENV LANEB_REPO_DIR=${repoDir}`,
+      `RUN printf '%s\\n' '${repoDir}' > /etc/laneb-repo-dir`,
+    ];
     const agentRuntimeCopy = rewriteTaskSetupWorkdir(opts.runtimeCopy, repoDir)
       + `\nENV LANEB_REPO_DIR=${repoDir}\nRUN printf '%s\\n' '${repoDir}' > /etc/laneb-repo-dir\n`;
     const res = materialize(src, dest, {
@@ -789,6 +813,7 @@ export function materializeMultiLang(
       image: pinnedImage,
       source: { label: MULTILANG_SOURCE_LABEL, resources },
       verifierSetup,
+      repoDir,
     });
     const payloadDigest = multiLangPayloadDigest(dest);
     if (opts.expectedPayloadDigest && payloadDigest !== opts.expectedPayloadDigest) {

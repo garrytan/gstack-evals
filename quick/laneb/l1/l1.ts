@@ -201,6 +201,8 @@ export type Profile = {
   ledgerPort: string;
   seed: number;
   taskSetup?: { file: string; sha256: string };
+  /** Frozen MultiLang payload pin file bound to the week/manifest; overrides process.env during preparePart and verified at launch. */
+  payloadPins?: { file: string; sha256: string };
   concurrent: number;
   parts: (item: string, frozen: (f: { file: string; sha256: string }) => string, inputs: Record<string, string>) => PartPlan[];
   /** A lane's rerun of sessions that ended with no successful response (rerun): skip names why an item takes none, and owed
@@ -748,14 +750,36 @@ function prepare(work: string, item: string) {
   console.log("prepared " + work + ": " + item + ", " + parts.map((p) => p.name + " (" + [...plannedCells(p).values()].reduce((a, b) => a + b, 0) + " sessions)").join(", ") + "; run " + plan.run_id + ", unbound");
 }
 
+/** Verifies that a prepared swerebench-multilang part's manifest.json carries a verified payload-pin digest and matches any frozen plan pin. */
+export function checkMultiLangPartManifest(partDir: string, expectedPinSha?: string): void {
+  const mPath = join(partDir, "manifest.json");
+  if (!existsSync(mPath)) refuse(partDir + " is missing manifest.json; cannot verify MultiLang payload pins");
+  const m = readJson(mPath);
+  if (m?.multilang_unpinned) refuse(partDir + "/manifest.json is marked multilang_unpinned; unpinned MultiLang jobs may not launch");
+  const got = typeof m?.multilang_payload_pins_sha256 === "string" ? m.multilang_payload_pins_sha256 : "";
+  if (!/^[0-9a-f]{64}$/.test(got)) refuse(partDir + "/manifest.json is missing a valid multilang_payload_pins_sha256");
+  if (expectedPinSha && got !== expectedPinSha) {
+    refuse(partDir + "/manifest.json multilang_payload_pins_sha256 " + got + " does not match frozen plan pin " + expectedPinSha);
+  }
+}
+
 function preparePart(work: string, p: PartPlan, def: ItemDef, arms: string) {
   const dir = join(work, p.name);
   const tasks = [...new Set(p.rects.flatMap((x) => x.tasks))];
   const labels = [...new Set(p.rects.flatMap((x) => x.arms))];
-  const env = { ...process.env, TASK_SET: def.taskSet, CELLS: p.cells ?? def.cells, ARM_MANIFESTS: P.armManifests, TASKS: tasks.join(","), ...(P.taskSetup ? { TASK_SETUP: P.taskSetup.file, TASK_SETUP_SHA256: P.taskSetup.sha256 } : {}) };
+  const env = {
+    ...process.env,
+    TASK_SET: def.taskSet,
+    CELLS: p.cells ?? def.cells,
+    ARM_MANIFESTS: P.armManifests,
+    TASKS: tasks.join(","),
+    ...(P.taskSetup ? { TASK_SETUP: P.taskSetup.file, TASK_SETUP_SHA256: P.taskSetup.sha256 } : {}),
+    ...(P.payloadPins ? { MULTILANG_PAYLOAD_PINS: P.payloadPins.file, MULTILANG_PAYLOAD_PINS_SHA256: P.payloadPins.sha256 } : {}),
+  };
   const attempts = String(Math.max(...p.rects.map((x) => x.attempts)));
   const r = Bun.spawnSync([process.execPath, process.env.L1_PREPARE_RUN ?? P.prepareRun ?? join(LANEB, "runner/prepare-run.ts"), dir, p.name.replace(/[^a-z0-9-]/g, "-"), p.model ?? def.model, labels.map((a) => P.armSpecs[a]!).join(","), arms, attempts, String(P.concurrent)], { env: env as Record<string, string>, stdout: "inherit", stderr: "inherit" });
   if (r.exitCode !== 0) throw new Error("prepare-run for " + p.name + " exited " + r.exitCode);
+  if (def.taskSet === "swerebench-multilang") checkMultiLangPartManifest(dir, P.payloadPins?.sha256);
   // The proxy can't tell the route hook's line from a copy in the task prompt (runner/proxy.ts routeMark), so a task whose
   // instruction holds it never runs. The work tree's CLAUDE.md and the rest of the context Claude Code loads by itself sit in
   // the task image, which prepare does not hold; a session whose first request carries the line there reads quoted.
@@ -913,6 +937,9 @@ function refuseEnded(work: string, plan: Plan) {
 }
 
 function launchDir(work: string, plan: Plan, host: any, part: PartPlan) {
+  if (plan.task_set === "swerebench-multilang") {
+    checkMultiLangPartManifest(join(work, part.name), plan.inputs["week:multilang_payload_pins_sha256"] || P.payloadPins?.sha256);
+  }
   const st = status(host) ?? refuse("host " + host.name + " did not answer; run attach");
   const running = Object.entries(st.parts).filter(([, s]: any) => s.alive || (s.launch_exit === null && !s.salvage));
   if (running.length) refuse(running.map(([k]) => k).join(", ") + " has a controller that has not finished; parts run one after another");

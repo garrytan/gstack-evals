@@ -310,6 +310,9 @@ export const SOL_PROXY = WEEKLY_PROXY_ROUTES;
 export function profileFor(item: string, week: WeekState | null, repo = REPO, baseDir?: string, pilotTaskSet?: TaskSetRef | null): Profile {
   const ts = taskSetOf(week ?? pilotTaskSet ?? null, repo, baseDir), seed = week?.seed ?? weekSeed(new Date().toISOString().slice(0, 10)), m = modelOfItem(item), M = MODELS[m];
   const def: ItemDef = { capUsd: capOf(item), taskSet: ts.harnessTaskSet, cells: M.cells, allowanceUsd: M.allowanceUsd, model: M.id };
+  const embeddedPins = ts.harnessTaskSet === "swerebench-multilang" && ts.payloadDigests && ts.file && ts.sha256
+    ? { file: ts.file, sha256: ts.sha256 }
+    : undefined;
   return {
     items: { [item]: def },
     armSpecs: Object.fromEntries(WEEKLY_ARM_NAMES.map((a, i) => [labelsOf(m)[i]!, specOf(m, a)])),
@@ -322,6 +325,7 @@ export function profileFor(item: string, week: WeekState | null, repo = REPO, ba
     seed,
     concurrent: concurrentOf(item),
     taskSetup: TASK_SETUP,
+    ...(embeddedPins ? { payloadPins: embeddedPins } : {}),
     attempt2: { skip: () => null, owed: (runs) => owedReruns(runs, m === "sol" ? solEffortOf(week) : undefined) },
     parts: (name, _frozen, inputs) => {
       for (const dir of [PREREG, CHANGE1, ...(m === "sol" ? [CHANGE6] : []), ...(m === "neon" || ts.id === "v2" ? [CHANGE8] : [])]) for (const [f, d] of frontMatterDigests(readFileSync(join(repo, dir, "README.md"), "utf8"))) inputs[dir.split("/").pop() + "/" + f] = d;
@@ -329,6 +333,11 @@ export function profileFor(item: string, week: WeekState | null, repo = REPO, ba
         inputs["week:candidate"] = week.candidate; inputs["week:stable"] = week.stable; inputs["week:dropped"] = week.dropped.join(",") || "-";
       }
       if (ts.id !== "v1") { inputs["week:task_set"] = ts.record; if (ts.sha256) inputs["week:task_set_sha256"] = ts.sha256; }
+      if (embeddedPins) {
+        inputs["week:multilang_payload_pins_sha256"] = embeddedPins.sha256;
+      } else if (ts.harnessTaskSet === "swerebench-multilang" && process.env.MULTILANG_PAYLOAD_PINS_SHA256) {
+        inputs["week:multilang_payload_pins_sha256"] = process.env.MULTILANG_PAYLOAD_PINS_SHA256;
+      }
       return weekPlan(name, ts.run, ts.pilot, week?.dropped ?? [], seed);
     },
   };
