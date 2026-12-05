@@ -30,6 +30,7 @@ import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { rng } from "../analysis/analyze.ts";
 import { appendRow, fromMicros, Ledger, readRows, reconcile, toMicros, totals, type Row } from "../runner/ledger.ts";
+import { multiLangPayloadDigest, parseMultiLangPayloadPins } from "../runner/multilang-pins.ts";
 import { ROUTE_MARK } from "../runner/proxy.ts";
 import { bindCheck, OPUS, SOL, type RouteGate } from "../r3/screen.ts";
 
@@ -750,8 +751,15 @@ function prepare(work: string, item: string) {
   console.log("prepared " + work + ": " + item + ", " + parts.map((p) => p.name + " (" + [...plannedCells(p).values()].reduce((a, b) => a + b, 0) + " sessions)").join(", ") + "; run " + plan.run_id + ", unbound");
 }
 
-/** Verifies that a prepared swerebench-multilang part's manifest.json carries a verified payload-pin digest and matches any frozen plan pin. */
-export function checkMultiLangPartManifest(partDir: string, expectedPinSha?: string): void {
+/** Verifies that a prepared swerebench-multilang part's manifest.json carries a verified payload-pin digest,
+ *  matches any frozen plan pin, and that every prepared task's on-disk canonical payload digest matches both
+ *  manifest.json and the authenticated pin map before syncing to the host. */
+export function checkMultiLangPartManifest(
+  partDir: string,
+  expectedPinSha?: string,
+  expectedPinsFile?: string,
+  expectedTasks?: string[],
+): void {
   const mPath = join(partDir, "manifest.json");
   if (!existsSync(mPath)) refuse(partDir + " is missing manifest.json; cannot verify MultiLang payload pins");
   const m = readJson(mPath);
@@ -760,6 +768,49 @@ export function checkMultiLangPartManifest(partDir: string, expectedPinSha?: str
   if (!/^[0-9a-f]{64}$/.test(got)) refuse(partDir + "/manifest.json is missing a valid multilang_payload_pins_sha256");
   if (expectedPinSha && got !== expectedPinSha) {
     refuse(partDir + "/manifest.json multilang_payload_pins_sha256 " + got + " does not match frozen plan pin " + expectedPinSha);
+  }
+  const rawTasks = m?.tasks && typeof m.tasks === "object" && !Array.isArray(m.tasks) ? (m.tasks as Record<string, any>) : null;
+  if (!rawTasks || !Object.keys(rawTasks).length) {
+    return refuse(partDir + "/manifest.json is missing prepared tasks map; cannot verify MultiLang task payloads");
+  }
+  const tasksMap: Record<string, any> = rawTasks;
+  const pinSha = expectedPinSha || got;
+  let pinDigests: Map<string, string> | null = null;
+  if (expectedPinsFile) {
+    try {
+      pinDigests = parseMultiLangPayloadPins(expectedPinsFile, pinSha).digests;
+    } catch (e: any) {
+      refuse(String(e?.message ?? e));
+    }
+  }
+  const tasksRoot = join(partDir, "tasks");
+  if (!existsSync(tasksRoot)) refuse(partDir + " is missing tasks/ directory; cannot verify MultiLang task payloads");
+  const onDisk = readdirSync(tasksRoot).filter((d) => statSync(join(tasksRoot, d)).isDirectory()).sort();
+  const manifestIds = Object.keys(tasksMap).sort();
+  if (expectedTasks && expectedTasks.length) {
+    const want = [...new Set(expectedTasks)].sort();
+    if (want.join(",") !== onDisk.join(",") || want.join(",") !== manifestIds.join(",")) {
+      refuse(partDir + " prepared task set (" + onDisk.join(",") + ") does not match planned tasks (" + want.join(",") + ")");
+    }
+  } else if (manifestIds.join(",") !== onDisk.join(",")) {
+    refuse(partDir + " tasks/ directory (" + onDisk.join(",") + ") does not match manifest.json tasks (" + manifestIds.join(",") + ")");
+  }
+  for (const id of onDisk) {
+    const wantManifest = typeof tasksMap[id]?.payloadDigest === "string" ? tasksMap[id].payloadDigest : "";
+    if (!/^sha256:[0-9a-f]{64}$/.test(wantManifest)) {
+      refuse(partDir + "/manifest.json is missing a valid payloadDigest for " + id);
+    }
+    const actual = multiLangPayloadDigest(join(tasksRoot, id));
+    if (actual !== wantManifest) {
+      refuse(partDir + "/tasks/" + id + " canonical payload digest " + actual + " differs from manifest.json " + wantManifest);
+    }
+    if (pinDigests) {
+      const wantPin = pinDigests.get(id);
+      if (!wantPin) refuse("frozen MultiLang pin file " + expectedPinsFile + " is missing payload digest for " + id);
+      if (actual !== wantPin) {
+        refuse(partDir + "/tasks/" + id + " canonical payload digest " + actual + " differs from frozen pin " + wantPin);
+      }
+    }
   }
 }
 
@@ -779,7 +830,7 @@ function preparePart(work: string, p: PartPlan, def: ItemDef, arms: string) {
   const attempts = String(Math.max(...p.rects.map((x) => x.attempts)));
   const r = Bun.spawnSync([process.execPath, process.env.L1_PREPARE_RUN ?? P.prepareRun ?? join(LANEB, "runner/prepare-run.ts"), dir, p.name.replace(/[^a-z0-9-]/g, "-"), p.model ?? def.model, labels.map((a) => P.armSpecs[a]!).join(","), arms, attempts, String(P.concurrent)], { env: env as Record<string, string>, stdout: "inherit", stderr: "inherit" });
   if (r.exitCode !== 0) throw new Error("prepare-run for " + p.name + " exited " + r.exitCode);
-  if (def.taskSet === "swerebench-multilang") checkMultiLangPartManifest(dir, P.payloadPins?.sha256);
+  if (def.taskSet === "swerebench-multilang") checkMultiLangPartManifest(dir, P.payloadPins?.sha256, P.payloadPins?.file, tasks);
   // The proxy can't tell the route hook's line from a copy in the task prompt (runner/proxy.ts routeMark), so a task whose
   // instruction holds it never runs. The work tree's CLAUDE.md and the rest of the context Claude Code loads by itself sit in
   // the task image, which prepare does not hold; a session whose first request carries the line there reads quoted.
@@ -938,7 +989,8 @@ function refuseEnded(work: string, plan: Plan) {
 
 function launchDir(work: string, plan: Plan, host: any, part: PartPlan) {
   if (plan.task_set === "swerebench-multilang") {
-    checkMultiLangPartManifest(join(work, part.name), plan.inputs["week:multilang_payload_pins_sha256"] || P.payloadPins?.sha256);
+    const partTasks = [...new Set(part.rects.flatMap((x) => x.tasks))];
+    checkMultiLangPartManifest(join(work, part.name), plan.inputs["week:multilang_payload_pins_sha256"] || P.payloadPins?.sha256, P.payloadPins?.file, partTasks);
   }
   const st = status(host) ?? refuse("host " + host.name + " did not answer; run attach");
   const running = Object.entries(st.parts).filter(([, s]: any) => s.alive || (s.launch_exit === null && !s.salvage));

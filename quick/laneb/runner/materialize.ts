@@ -60,7 +60,7 @@ export type Resources = { cpus: number; memory: string; storage: string };
 const VERIFIED_RESOURCES: Resources = { cpus: 1, memory: "4G", storage: "10G" };
 const VERIFIED_SOURCE = "harbor-datasets swebench-verified, converted to a separate verifier";
 
-export function taskToml(agentTimeoutSec: number, verifierTimeoutSec: number, network: "allowlist" | "public", original: string, source: { label: string; resources: Resources } = { label: VERIFIED_SOURCE, resources: VERIFIED_RESOURCES }): string {
+export function taskToml(agentTimeoutSec: number, verifierTimeoutSec: number, network: "allowlist" | "public", original: string, source: { label: string; resources: Resources } = { label: VERIFIED_SOURCE, resources: VERIFIED_RESOURCES }, verifierNetwork: "no-network" | "public" = "public"): string {
   const meta = /\[metadata\]([\s\S]*?)(?=\n\[|$)/.exec(original)?.[1]?.trim() ?? "";
   const { cpus, memory, storage } = source.resources;
   return [
@@ -73,7 +73,7 @@ export function taskToml(agentTimeoutSec: number, verifierTimeoutSec: number, ne
     "[verifier]",
     `timeout_sec = ${verifierTimeoutSec.toFixed(1)}`,
     'environment_mode = "separate"',
-    'network_mode = "public"',
+    `network_mode = "${verifierNetwork}"`,
     "",
     "[agent]",
     `timeout_sec = ${agentTimeoutSec.toFixed(1)}`,
@@ -92,7 +92,7 @@ export function taskToml(agentTimeoutSec: number, verifierTimeoutSec: number, ne
 // Every file of the source tests/ goes to the verifier and is copied into it, test.sh first. A source may pin its base
 // image (image, written into both FROM lines), keep its own resources, and replace the verifier's uv install with its own
 // setup lines (verifierSetup).
-export function materialize(src: string, dest: string, opts: { runtimeStages: string; runtimeCopy: string; agentTimeoutSec: number; verifierTimeoutSec: number; network: "allowlist" | "public"; image?: string; source?: { label: string; resources: Resources }; verifierSetup?: string[]; repoDir?: string }) {
+export function materialize(src: string, dest: string, opts: { runtimeStages: string; runtimeCopy: string; agentTimeoutSec: number; verifierTimeoutSec: number; network: "allowlist" | "public"; verifierNetwork?: "no-network" | "public"; image?: string; source?: { label: string; resources: Resources }; verifierSetup?: string[]; repoDir?: string }) {
   const repoDir = safeContainerPath(opts.repoDir) || "/testbed";
   if (existsSync(dest)) rmSync(dest, { recursive: true });
   mkdirSync(join(dest, "environment"), { recursive: true });
@@ -119,7 +119,7 @@ export function materialize(src: string, dest: string, opts: { runtimeStages: st
     join(dest, "tests", "Dockerfile"),
     [`FROM ${image}`, `WORKDIR ${repoDir}`, ...(opts.verifierSetup ?? ["RUN curl -LsSf https://astral.sh/uv/0.7.13/install.sh | sh"]), "RUN mkdir -p /logs /tests", `COPY ${["test.sh", ...testFiles].join(" ")} /tests/`, "RUN chmod +x /tests/test.sh", ""].join("\n"),
   );
-  writeFileSync(join(dest, "task.toml"), taskToml(opts.agentTimeoutSec, opts.verifierTimeoutSec, opts.network, readFileSync(join(src, "task.toml"), "utf8"), opts.source));
+  writeFileSync(join(dest, "task.toml"), taskToml(opts.agentTimeoutSec, opts.verifierTimeoutSec, opts.network, readFileSync(join(src, "task.toml"), "utf8"), opts.source, opts.verifierNetwork));
   return { image, sourceDigest: treeDigest(src), digest: treeDigest(dest) };
 }
 

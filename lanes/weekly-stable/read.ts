@@ -41,6 +41,10 @@ export type WeeklyRow = Omit<B1Row, "arm"> & {
   meter_error?: string;
   /** Verified reasoning effort for Sol sessions (recorded at table build time so records never stamp the wrong effort). */
   effort?: string;
+  /** Frozen MultiLang payload-pins sha256 from <part>/manifest.json when built from an L1 pulled part directory. */
+  payload_pins_sha256?: string;
+  /** L1 plan.json run_id when built from an L1 pulled part directory. */
+  run_id?: string;
 };
 const CLAUDE_AGENT_NAMES: ReadonlySet<string> = new Set(["laneb-claude-code", WEEKLY_CLAUDE_AGENT.name]);
 const CODEX_AGENT_NAMES: ReadonlySet<string> = new Set([CODEX_AGENT.name, WEEKLY_CODEX_AGENT.name]);
@@ -79,9 +83,9 @@ export function codexWeeklyRow(dir: string, ctx: WeeklyRowCtx): WeeklyRow | null
   const files = walk(join(ev, "codex-sessions")).filter((f) => /rollout-.*\.jsonl$/.test(f)), threads = files.map(readThread), texts = files.map((f) => readFileSync(f, "utf8"));
   const rootId: string | null = summary?.result?.thread_id ?? null;
   const root = threads.find((t) => rootId !== null && t.id === rootId) ?? (rootId === null ? threads.find((t) => t.parent === null) ?? null : null);
-  const responded = last ? (last.ok_responses ?? 0) > 0 : (summary?.session?.ok_responses ?? 0) > 0;
-  const efforts = [...new Set(threads.flatMap((t) => t.efforts))], metered = [...(ctx.metered?.get(trial) ?? [])].sort(), M = MODELS.sol, wantEffort = ctx.expectedEffort ?? M.effort;
   const exc = result?.exception_info?.exception_type ?? null, rewards = result?.verifier_result?.rewards, keys = rewards && typeof rewards === "object" ? Object.keys(rewards) : [];
+  const responded = (last ? (last.ok_responses ?? 0) > 0 : (summary?.session?.ok_responses ?? 0) > 0) || exc === "WeeklyPatchExportError";
+  const efforts = [...new Set(threads.flatMap((t) => t.efforts))], metered = [...(ctx.metered?.get(trial) ?? [])].sort(), M = MODELS.sol, wantEffort = ctx.expectedEffort ?? M.effort;
   const v = keys.includes("reward") ? rewards.reward : keys.length === 1 ? rewards[keys[0]!] : undefined, raw = typeof v === "number" ? v : typeof v === "string" && v.trim() !== "" ? Number(v) : NaN;
   const reward = result && Number.isFinite(raw) ? raw : null, allowance = (last?.refused_budget ?? 0) > 0, time = exc === "AgentTimeoutError";
   const patchErr = patchExportFailed(summary);
@@ -96,6 +100,7 @@ export function codexWeeklyRow(dir: string, ctx: WeeklyRowCtx): WeeklyRow | null
   let outcome: B1Row["outcome"] = "infra", reason: string;
   if (exc === "LedgerCapStop") { outcome = "cap_stop"; reason = "ledger cap stop"; }
   else if (!result) reason = "no result.json";
+  else if (exc === "WeeklyPatchExportError") reason = patchErr ?? "patch export failed (WeeklyPatchExportError)";
   else if (!responded) reason = "no model response reached the agent" + (exc ? " (" + exc + ")" : "");
   else if (other) reason = other;
   else if (reward === null) reason = "no verifier reward, verifier infrastructure error" + (limit ? " (" + limit + ")" : exc ? " (" + exc + ")" : "");
@@ -134,15 +139,16 @@ export function claudeWeeklyRow(dir: string, ctx: WeeklyRowCtx): WeeklyRow | nul
   const msgs = join(dir, "evaluator", "sdk-messages.jsonl"), recs = existsSync(msgs) ? parseLog(readFileSync(msgs, "utf8")) : [];
   const p = runProbes(recs, { gstackRoots: [], investigatePrefix: null, home: ctx.home });
   const sessions = ctx.sessions.get(trial) ?? [], last: any = sessions.at(-1);
-  const responded = last ? (last.ok_responses ?? 0) > 0 : p.model_text;
   const exc = result?.exception_info?.exception_type ?? null, rewards = result?.verifier_result?.rewards, keys = rewards && typeof rewards === "object" ? Object.keys(rewards) : [];
-  const v = keys.includes("reward") ? rewards.reward : keys.length === 1 ? rewards[keys[0]!] : undefined, raw = typeof v === "number" ? v : typeof v === "string" && v.trim() !== "" ? Number(v) : NaN;
   const summary = readJson(join(dir, "evaluator", "laneb-summary.json"));
+  const responded = (last ? (last.ok_responses ?? 0) > 0 : p.model_text || (summary?.session?.ok_responses ?? 0) > 0) || exc === "WeeklyPatchExportError";
+  const v = keys.includes("reward") ? rewards.reward : keys.length === 1 ? rewards[keys[0]!] : undefined, raw = typeof v === "number" ? v : typeof v === "string" && v.trim() !== "" ? Number(v) : NaN;
   const patchErr = patchExportFailed(summary);
   const reward = result && Number.isFinite(raw) ? raw : null, allowance = (last?.refused_budget ?? 0) > 0;
   let outcome: B1Row["outcome"] = "infra", reason: string;
   if (exc === "LedgerCapStop") { outcome = "cap_stop"; reason = "ledger cap stop"; }
   else if (!result) reason = "no result.json";
+  else if (exc === "WeeklyPatchExportError") reason = patchErr ?? "patch export failed (WeeklyPatchExportError)";
   else if (!responded) reason = "no model response reached the agent" + (exc ? " (" + exc + ")" : "");
   else if (patchErr) reason = patchErr;
   else if (reward === null) reason = "no verifier reward, verifier infrastructure error" + (allowance ? " (allowance stop)" : p.turn_cap ? " (turn cap)" : exc ? " (" + exc + ")" : "");
@@ -164,7 +170,7 @@ export function claudeWeeklyRow(dir: string, ctx: WeeklyRowCtx): WeeklyRow | nul
     audit_hits: p.audit_hits.filter((h) => !OWN_WEEKLY[a.arm].some((o) => h.includes(ctx.home + o + "/") || h.endsWith(ctx.home + o))),
     detect: detect(recs, existsSync(patchFile) ? readFileSync(patchFile, "utf8") : ""),
     wing: a.model, label: labelOf(a.model, a.arm),
-    responded: outcome !== "cap_stop" && (last ? (last.ok_responses ?? 0) > 0 : b.length > 0), opened_at: sessions[0]?.opened_at ?? null, tar_sha256: armEvent(dir),
+    responded: outcome !== "cap_stop" && ((last ? (last.ok_responses ?? 0) > 0 : b.length > 0 || (summary?.session?.ok_responses ?? 0) > 0) || exc === "WeeklyPatchExportError"), opened_at: sessions[0]?.opened_at ?? null, tar_sha256: armEvent(dir),
     listing: init ? init.skills.includes("gstack") : null, listed: init ? init.skills.length : null,
     hook_events: log === null ? null : log.split("\n").filter((l) => /\bevent=/.test(l)).length, routed: namedOf(log),
     skill_calls: b.filter((x) => x?.name === "Skill" && x.input).map((x) => String(x.input?.skill ?? "").replace(/^\//, "")),
@@ -210,7 +216,12 @@ export function buildWeeklyTable(cfg: B1TableConfig & { requests?: string[]; exp
     jobs.add(real);
     const part = layoutPart(real) ?? job.part ?? null;
     if (!part) throw new Error("E_USAGE job " + job.dir + " names no L1 part: its path is not <part>/pulled/jobs/<job> and the config gives none");
-    const reserved = layoutPart(real) ? reservedTrials(real) : new Set<string>(), q = ownLog(real), meterError = (q && torn.get(q)) || loose;
+    const fromLayout = layoutPart(real) !== null;
+    const partManifest = fromLayout ? readJson(join(real, "../../../manifest.json")) : null;
+    const partPinsSha = typeof partManifest?.multilang_payload_pins_sha256 === "string" && /^[0-9a-f]{64}$/.test(partManifest.multilang_payload_pins_sha256) ? partManifest.multilang_payload_pins_sha256 : undefined;
+    const workPlan = fromLayout ? readJson(join(real, "../../../../plan.json")) : null;
+    const workRunId = typeof workPlan?.run_id === "string" && workPlan.run_id.trim() ? workPlan.run_id.trim() : undefined;
+    const reserved = fromLayout ? reservedTrials(real) : new Set<string>(), q = ownLog(real), meterError = (q && torn.get(q)) || loose;
     for (const name of readdirSync(job.dir).sort()) {
       const d = join(job.dir, name);
       if (!statSync(d).isDirectory()) continue;
@@ -218,7 +229,12 @@ export function buildWeeklyTable(cfg: B1TableConfig & { requests?: string[]; exp
       if (!row) continue;
       if (trials.has(row.trial)) throw new Error("E_USAGE trial " + row.trial + " appears twice, in " + trials.get(row.trial) + " and " + d + "; a session is read once");
       trials.set(row.trial, d);
-      out.push({ ...row, started: row.opened_at !== null || reserved.has(row.trial) });
+      out.push({
+        ...row,
+        started: row.opened_at !== null || reserved.has(row.trial),
+        ...(partPinsSha ? { payload_pins_sha256: partPinsSha } : {}),
+        ...(workRunId ? { run_id: workRunId } : {}),
+      });
     }
   }
   return out;

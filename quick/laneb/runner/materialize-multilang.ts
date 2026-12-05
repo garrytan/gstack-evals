@@ -1,8 +1,10 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
 // MultiLang task materialization (isolated from materialize.ts so remote quick/laneb/ L1 hosts stay self-contained).
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { join, relative } from "node:path";
+import { join } from "node:path";
+import { multiLangPayloadDigest, parseMultiLangPayloadPins } from "./multilang-pins.ts";
+export { multiLangPayloadDigest, parseMultiLangPayloadPins };
 import { printReading } from "../../../lanes/outcome-skills/statemachines/reports.ts";
 import { PRINT_MARK, runScript } from "../../../lanes/outcome-skills/statemachines/testrun.ts";
 import type { SmUnit } from "../../../lanes/outcome-skills/statemachines/unit.ts";
@@ -53,6 +55,7 @@ const MULTILANG_GRADE_PY = [
   "import json",
   "import os",
   "import re",
+  "import shutil",
   "import subprocess",
   "import sys",
   "from pathlib import Path",
@@ -100,12 +103,62 @@ const MULTILANG_GRADE_PY = [
   "        chk = subprocess.run([*git_base, \"cat-file\", \"-e\", f\"HEAD:{rel}\"], cwd=str(repo_dir), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)",
   "        if chk.returncode == 0:",
   "            target = repo_dir / rel",
-  "            if target.exists() or target.is_symlink():",
+  "            if target.is_dir() and not target.is_symlink():",
+  "                shutil.rmtree(target)",
+  "            elif target.exists() or target.is_symlink():",
   "                target.unlink()",
   "            subprocess.run([*git_base, \"checkout\", \"-q\", \"HEAD\", \"--\", rel], cwd=str(repo_dir), check=True)",
   "    left = subprocess.run([*git_base, \"diff\", \"--name-only\", \"HEAD\", \"--\"], cwd=str(repo_dir), capture_output=True, text=True, check=True)",
   "    if left.stdout.strip():",
   "        raise RuntimeError(f\"tracked files still differ from base_commit {base_commit or head_sha}: {left.stdout.strip()}\")",
+  "    subprocess.run([*git_base, \"clean\", \"-fdq\"], cwd=str(repo_dir), check=True)",
+  "",
+  "",
+  "def patch_target_paths(repo_dir: Path, patch_path: Path) -> list[str]:",
+  "    if not patch_path.is_file() or patch_path.stat().st_size == 0:",
+  "        return []",
+  "    r = subprocess.run([\"git\", \"-c\", \"safe.directory=*\", \"apply\", \"--numstat\", \"-z\", str(patch_path)], cwd=str(repo_dir), capture_output=True)",
+  "    if r.returncode != 0:",
+  "        return []",
+  "    parts = r.stdout.split(b\"\\x00\")",
+  "    paths: list[str] = []",
+  "    i = 0",
+  "    while i < len(parts):",
+  "        rec = parts[i]",
+  "        i += 1",
+  "        if not rec:",
+  "            continue",
+  "        cols = rec.split(b\"\\t\", 2)",
+  "        if len(cols) < 3:",
+  "            continue",
+  "        if cols[2] == b\"\":",
+  "            for _ in range(2):",
+  "                if i < len(parts) and parts[i]:",
+  "                    paths.append(parts[i].decode(\"utf-8\", errors=\"surrogateescape\"))",
+  "                i += 1",
+  "        else:",
+  "            paths.append(cols[2].decode(\"utf-8\", errors=\"surrogateescape\"))",
+  "    return sorted(set(paths))",
+  "",
+  "",
+  "def restore_patch_targets(repo_dir: Path, patch_path: Path) -> None:",
+  "    git_base = [\"git\", \"-c\", \"gc.auto=0\", \"-c\", \"safe.directory=*\", \"-c\", \"core.autocrlf=false\"]",
+  "    for rel in patch_target_paths(repo_dir, patch_path):",
+  "        chk = subprocess.run([*git_base, \"cat-file\", \"-e\", f\"HEAD:{rel}\"], cwd=str(repo_dir), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)",
+  "        if chk.returncode == 0:",
+  "            target = repo_dir / rel",
+  "            if target.is_dir() and not target.is_symlink():",
+  "                shutil.rmtree(target)",
+  "            elif target.exists() or target.is_symlink():",
+  "                target.unlink()",
+  "            subprocess.run([*git_base, \"checkout\", \"-q\", \"HEAD\", \"--\", rel], cwd=str(repo_dir), check=True)",
+  "        else:",
+  "            subprocess.run([*git_base, \"rm\", \"-f\", \"-q\", \"--ignore-unmatch\", \"--\", rel], cwd=str(repo_dir), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)",
+  "            target = repo_dir / rel",
+  "            if target.is_dir() and not target.is_symlink():",
+  "                shutil.rmtree(target)",
+  "            elif target.exists() or target.is_symlink():",
+  "                target.unlink()",
   "",
   "",
   "def apply_patch(repo_dir: Path, patch_path: Path, label: str, stage: bool = False, optional: bool = False) -> bool:",
@@ -179,12 +232,13 @@ const MULTILANG_GRADE_PY = [
   "    if not apply_patch(repo_dir, MODEL_PATCH, \"model.patch\", stage=True):",
   "        write_reward(0)",
   "        return 0",
+  "    restore_patch_targets(repo_dir, TESTS_DIR / \"test.patch\")",
   "    if not apply_patch(repo_dir, TESTS_DIR / \"test.patch\", \"test.patch\"):",
-  "        write_reward(0)",
-  "        return 0",
+  "        sys.stderr.write(\"laneb: test.patch failed after resetting target paths (test_patch_conflict)\\n\")",
+  "        return 1",
   "    if not apply_patch(repo_dir, TESTS_DIR / \"fix-tests.patch\", \"fix-tests.patch\", optional=not bool(spec.get(\"split_in_source_tests\"))):",
-  "        write_reward(0)",
-  "        return 0",
+  "        sys.stderr.write(\"laneb: fix-tests.patch conflicted with model.patch (test_patch_conflict)\\n\")",
+  "        return 1",
   "",
   "    run_eval = TESTS_DIR / \"run_eval.sh\"",
   "    env = {**os.environ, \"LANEB_REPO_DIR\": str(repo_dir)}",
@@ -259,10 +313,10 @@ const MULTILANG_TEST_SH = [
   "#!/bin/bash",
   "set -u",
   "mkdir -p /logs/verifier",
-  "if command -v python3 >/dev/null 2>&1; then",
-  "  exec python3 /tests/grade.py",
-  "elif [ -x /opt/laneb/python/bin/python3 ]; then",
+  "if [ -x /opt/laneb/python/bin/python3 ]; then",
   "  exec /opt/laneb/python/bin/python3 /tests/grade.py",
+  "elif command -v python3 >/dev/null 2>&1; then",
+  "  exec python3 /tests/grade.py",
   "else",
   "  echo \"laneb: no python3 found in verifier image\" >&2",
   "  exit 1",
@@ -365,6 +419,9 @@ function parseSingleStageDockerfile(dockerfile: string, taskId: string): { fromI
   const extraLines: string[] = [];
   for (const ins of instructions) {
     if (ins.keyword === "FROM") continue;
+    if ((ins.keyword === "COPY" || ins.keyword === "ADD") && !/\s--from=\S+/i.test(ins.text)) {
+      throw new Error(`${taskId}: context-dependent ${ins.keyword} instruction without --from= is not supported in materialized MultiLang Dockerfiles: ${ins.text}`);
+    }
     extraLines.push(...ins.rawLines);
   }
   return { fromImage, extraLines };
@@ -379,29 +436,9 @@ function explicitDockerWorkdir(dockerfile: string): string {
   return wd;
 }
 
-/** Loads and verifies a MultiLang canonical payload-digest pin file (either { payload_digests }, { tasks }, or flat map). */
-export function parseMultiLangPayloadPins(file: string, wantSha256: string): { file: string; sha256: string; digests: Map<string, string> } {
-  if (!existsSync(file)) throw new Error(`E_USAGE MULTILANG_PAYLOAD_PINS ${file} does not exist`);
-  const got = createHash("sha256").update(readFileSync(file)).digest("hex");
-  if (got !== wantSha256) throw new Error(`E_USAGE MULTILANG_PAYLOAD_PINS ${file} has sha256 ${got}, not MULTILANG_PAYLOAD_PINS_SHA256 ${wantSha256}`);
-  const doc = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
-  const digests = new Map<string, string>();
-  const rawMap = (doc.payload_digests && typeof doc.payload_digests === "object" && !Array.isArray(doc.payload_digests))
-    ? (doc.payload_digests as Record<string, unknown>)
-    : (doc.tasks && typeof doc.tasks === "object" && !Array.isArray(doc.tasks))
-      ? Object.fromEntries(Object.entries(doc.tasks as Record<string, any>).map(([k, v]) => [k, v?.payloadDigest ?? v?.payload_digest]))
-      : doc;
-  for (const [k, v] of Object.entries(rawMap)) {
-    if (typeof v !== "string" || !/^sha256:[0-9a-f]{64}$/.test(v)) {
-      throw new Error(`E_USAGE MULTILANG_PAYLOAD_PINS ${file}: invalid digest for ${k}: ${JSON.stringify(v)}`);
-    }
-    digests.set(k, v);
-  }
-  return { file, sha256: got, digests };
-}
-
-/** Builds the POSIX sh command that verifies HEAD == baseCommit and restores any tracked working-tree drift
- *  (such as CRLF/LF bundle mismatches like less__less.js-4349) while keeping untracked build caches intact. */
+/** Builds the POSIX sh command that verifies HEAD == baseCommit, restores any tracked working-tree drift
+ *  (such as CRLF/LF bundle mismatches like less__less.js-4349), and cleans unignored untracked files via
+ *  git clean -fdq while preserving .gitignored build caches (matching statemachines/image.ts). */
 export function multiLangBaseResetScript(repoDir: string, baseCommit: string): string {
   const safeDir = safeContainerPath(repoDir);
   if (!safeDir) throw new Error(`invalid repoDir ${JSON.stringify(repoDir)}`);
@@ -416,6 +453,7 @@ export function multiLangBaseResetScript(repoDir: string, baseCommit: string): s
     '{ g -c core.quotePath=false diff --name-only HEAD --; g -c core.quotePath=false ls-files -m -d; } | sort -u | while IFS= read -r p; do [ -n "$p" ] || continue; if g cat-file -e "HEAD:$p" 2>/dev/null; then rm -f -- "$p" && g checkout -q HEAD -- "$p"; fi; done',
     'diff_left="$(g diff --name-only HEAD --)"',
     `[ -z "$diff_left" ] || { echo "laneb: tracked files still differ from ${baseCommit}: $diff_left" >&2; exit 1; }`,
+    "g clean -fdq",
   ].join("; ");
 }
 
@@ -430,35 +468,6 @@ function rewriteRunScriptRepoVar(script: string, repoDir: string): string {
   const idx = script.indexOf(target);
   if (idx < 0) return script;
   return script.slice(0, idx) + `SM_REPO="\${LANEB_REPO_DIR:-${repoDir}}"` + script.slice(idx + target.length);
-}
-
-/** Canonical model-agnostic sha256 digest of a materialized MultiLang task instruction, pinned base Dockerfile,
- *  and grading specification (instruction.md, task.toml, and every file under tests/, including tests/Dockerfile
- *  which embeds the task's pinned FROM and setup lines without model-specific runtimeStages/runtimeCopy/TASK_SETUP).
- *  Identical across Opus, Sol, and Neon for the same task across both sm-unit.v1 and Harbor layouts. */
-export function multiLangPayloadDigest(dest: string): string {
-  const files: string[] = [];
-  for (const top of ["instruction.md", "task.toml"]) {
-    const p = join(dest, top);
-    if (existsSync(p)) files.push(top);
-  }
-  const testsRoot = join(dest, "tests");
-  if (existsSync(testsRoot)) {
-    const walk = (d: string) => {
-      for (const name of readdirSync(d).sort()) {
-        const p = join(d, name);
-        if (statSync(p).isDirectory()) walk(p);
-        else files.push(relative(dest, p));
-      }
-    };
-    walk(testsRoot);
-  }
-  const h = createHash("sha256");
-  for (const rel of files.sort()) {
-    const fh = createHash("sha256").update(readFileSync(join(dest, rel))).digest("hex");
-    h.update(`${rel}\0${fh}\n`);
-  }
-  return "sha256:" + h.digest("hex");
 }
 
 /** Materializes one audited SWE-bench-Live/MultiLang task (from either an sm-unit.v1 directory or a Harbor task
@@ -620,7 +629,7 @@ export function materializeMultiLang(
         "",
       ].join("\n"),
     );
-    writeFileSync(join(dest, "task.toml"), taskToml(agentTimeoutSec, verifierTimeoutSec, opts.network, originalToml, { label: MULTILANG_SOURCE_LABEL, resources }));
+    writeFileSync(join(dest, "task.toml"), taskToml(agentTimeoutSec, verifierTimeoutSec, opts.network, originalToml, { label: MULTILANG_SOURCE_LABEL, resources }, opts.network === "allowlist" ? "no-network" : "public"));
     const payloadDigest = multiLangPayloadDigest(dest);
     if (opts.expectedPayloadDigest && payloadDigest !== opts.expectedPayloadDigest) {
       throw new Error(`${task.id}: canonical payload digest ${payloadDigest} differs from pinned ${opts.expectedPayloadDigest}`);
@@ -639,7 +648,10 @@ export function materializeMultiLang(
     };
     const docker = readFileSync(join(src, "environment", "Dockerfile"), "utf8");
     const parsedDocker = parseSingleStageDockerfile(docker, task.id);
-    const repoDir = explicitDockerWorkdir(docker) || "/testbed";
+    const repoDir = explicitDockerWorkdir(docker);
+    if (!repoDir) {
+      throw new Error(`${task.id}: Harbor environment/Dockerfile sets no explicit WORKDIR; declare WORKDIR (e.g. /testbed or /testbed/repo) before materializing`);
+    }
     const fromImg = parsedDocker.fromImage;
     let pinnedImage: string;
     if (fromImg.includes("@")) {
@@ -659,6 +671,7 @@ export function materializeMultiLang(
       + `\nENV LANEB_REPO_DIR=${repoDir}\nRUN printf '%s\\n' '${repoDir}' > /etc/laneb-repo-dir\n`;
     const res = materialize(src, dest, {
       ...opts,
+      verifierNetwork: opts.network === "allowlist" ? "no-network" : "public",
       runtimeCopy: agentRuntimeCopy,
       agentTimeoutSec,
       verifierTimeoutSec,
@@ -682,7 +695,7 @@ export function materializeMultiLang(
     if (opts.expectedPayloadDigest && payloadDigest !== opts.expectedPayloadDigest) {
       throw new Error(`${task.id}: canonical payload digest ${payloadDigest} differs from pinned ${opts.expectedPayloadDigest}`);
     }
-    return { ...res, language: task.language, repoDir, payloadDigest };
+    return { ...res, digest: treeDigest(dest), language: task.language, repoDir, payloadDigest };
   }
 
   throw new Error(`${task.id}: ${src} is neither an sm-unit.v1 directory (unit.json) nor a Harbor task directory (task.toml + environment/Dockerfile + tests/test.sh)`);

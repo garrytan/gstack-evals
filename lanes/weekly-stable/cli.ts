@@ -4,7 +4,7 @@
 // week's profile (plan.ts profileFor), with L1's exit codes; host-up, launch and relaunch pass the launch guard first.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, copyFileSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, copyFileSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { L1, l1Main, unsettledHostLoss, type PartPlan } from "../../quick/laneb/l1/l1.ts";
 import { readRows, type Row } from "../../quick/laneb/runner/ledger.ts";
@@ -698,7 +698,73 @@ async function run(argv: string[]): Promise<number> {
         }
       }
     }
-    const rows = rowsOf(rest[0] ?? usage(USAGE)), r = pilotCheck(rows, tarShasOf(m), ts.pilot, m, skillRoutingOf(m)), out = opt("out");
+    const rows = rowsOf(rest[0] ?? usage(USAGE));
+    const pilotSet = new Set(ts.pilot);
+    const countedRows = ofModel(rows, m).filter((row) => pilotSet.has(row.task));
+    if (workDir && plan) {
+      const planParts = Array.isArray(plan.parts) ? new Set<string>(plan.parts.map((p: any) => String(p?.name ?? "")).filter(Boolean)) : null;
+      if (planParts && planParts.size > 0) {
+        const badPart = countedRows.find((row) => {
+          const basePart = String(row.part ?? "").replace(/(?:-relaunch|-a2)+$/, "");
+          return !basePart || !planParts.has(basePart);
+        });
+        if (badPart) {
+          return usage("pilot-report table row " + badPart.trial + " has part " + JSON.stringify(badPart.part) + ", which is not in " + planPath + " parts (" + [...planParts].join(", ") + ")");
+        }
+      }
+      const planRunId = typeof plan.run_id === "string" && plan.run_id.trim() ? plan.run_id.trim() : null;
+      if (planRunId) {
+        const badRun = countedRows.find((row) => row.run_id && row.run_id !== planRunId);
+        if (badRun) {
+          return usage("pilot-report table row " + badRun.trial + " has run_id " + badRun.run_id + ", which does not match " + planPath + "'s " + planRunId);
+        }
+      }
+    }
+    const pulledTrials = new Set<string>();
+    if (workDir && existsSync(workDir)) {
+      for (const entry of readdirSync(workDir)) {
+        const jobsRoot = join(workDir, entry, "pulled", "jobs");
+        if (!existsSync(jobsRoot)) continue;
+        if (ts.harnessTaskSet === "swerebench-multilang" && pilotPinsSha) {
+          const mp = join(workDir, entry, "manifest.json");
+          const pm = existsSync(mp) ? readJson(mp) : null;
+          if (!pm || pm.multilang_payload_pins_sha256 !== pilotPinsSha) {
+            return usage("pilot-report pulled part " + entry + " manifest.json multilang_payload_pins_sha256 does not match frozen " + pilotPinsSha);
+          }
+        }
+        for (const jobName of readdirSync(jobsRoot)) {
+          const jd = join(jobsRoot, jobName);
+          if (!statSync(jd).isDirectory()) continue;
+          for (const tName of readdirSync(jd)) {
+            const td = join(jd, tName);
+            if (!statSync(td).isDirectory()) continue;
+            const resObj = existsSync(join(td, "result.json")) ? readJson(join(td, "result.json")) : null;
+            pulledTrials.add(String(resObj?.trial_name ?? tName));
+            pulledTrials.add(tName);
+          }
+        }
+      }
+    }
+    if (pulledTrials.size > 0) {
+      const stray = countedRows.find((row) => !pulledTrials.has(row.trial));
+      if (stray) {
+        return usage("pilot-report table row " + stray.trial + " was not found in " + workDir + " pulled pilot trials");
+      }
+    }
+    if (pilotPinsSha) {
+      const badPinRow = countedRows.find((row) => row.payload_pins_sha256 && row.payload_pins_sha256 !== pilotPinsSha);
+      if (badPinRow) {
+        return usage("pilot-report table row " + badPinRow.trial + " payload_pins_sha256 " + badPinRow.payload_pins_sha256 + " does not match frozen " + pilotPinsSha);
+      }
+    }
+    if (weekOpt && ts.harnessTaskSet === "swerebench-multilang") {
+      const allBoundByPin = countedRows.length > 0 && countedRows.every((row) => row.payload_pins_sha256 === pilotPinsSha);
+      const allBoundByPulled = countedRows.length > 0 && pulledTrials.size > 0 && countedRows.every((row) => pulledTrials.has(row.trial));
+      if (!allBoundByPin && !allBoundByPulled) {
+        return usage("pilot-report --week on swerebench-multilang requires table rows bound to --work (pulled pilot trials or matching payload_pins_sha256 " + (pilotPinsSha ?? "missing") + ")");
+      }
+    }
+    const r = pilotCheck(rows, tarShasOf(m), ts.pilot, m, skillRoutingOf(m)), out = opt("out");
     const lines = ["== weekly pilot" + (m === "opus" ? "" : " (" + MODELS[m].name + ")") + ": " + ts.pilot.length + " tasks on every arm", ...r.lines, "WEEKLY PILOT " + modelBanner(m) + (r.failed.length ? "FAIL " + r.failed.join(", ") : "PASS")];
     for (const l of lines) console.log(l);
     if (out) { mkdirSync(out, { recursive: true }); writeFileSync(join(out, "pilot-report.txt"), lines.join("\n") + "\n"); }
