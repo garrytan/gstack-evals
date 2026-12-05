@@ -2,7 +2,7 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { contaminationSearch, formsOf, otherPattern, scanText } from "../../lanes/weekly-stable/arms.ts";
@@ -2834,6 +2834,18 @@ describe("PR #529 Pass-2 deferred guards and v2 end-to-end pipeline", () => {
       expect(rBrokenTp.stderr).toContain("test.patch failed after resetting target paths");
       expect(existsSync(rewardBrokenTp)).toBe(false);
 
+      // Corrupt benchmark test.patch that fails even on clean HEAD stays ungraded (exit 1) even when model touched an overlapping non-test file
+      const destCorruptSrcTp = join(tmp, "dest-corrupt-src-tp");
+      cpSync(destMixed, destCorruptSrcTp, { recursive: true });
+      writeFileSync(join(destCorruptSrcTp, "tests/test.patch"), "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n-nonexistent base line\n+corrupt\n");
+      const rewardCorruptSrcTp = join(tmp, "reward-corrupt-src-tp.txt");
+      const rCorruptSrcTp = spawnSync("python3", [join(destCorruptSrcTp, "tests/grade.py")], {
+        encoding: "utf8",
+        env: { ...process.env, LANEB_TESTS_DIR: join(destCorruptSrcTp, "tests"), LANEB_REPO_DIR: repoMixed, LANEB_WORK_DIR: repoMixed, LANEB_REWARD_PATH: rewardCorruptSrcTp, LANEB_MODEL_PATCH: patchSourceCollide },
+      });
+      expect(rCorruptSrcTp.status).toBe(1);
+      expect(existsSync(rewardCorruptSrcTp)).toBe(false);
+
       // --- #3: run_eval.sh completion sentinel prevents killed/OOM/timed-out verifiers from grading 0 ---
       const repoKill = join(tmp, "repo-kill");
       const baseKill = initRepo(repoKill, { "app.txt": "fixed\n" });
@@ -2870,6 +2882,18 @@ describe("PR #529 Pass-2 deferred guards and v2 end-to-end pipeline", () => {
       });
       expect(rKilled137.status).toBe(1);
       expect(existsSync(rewardKilled137)).toBe(false);
+
+      // Simulate truncated run_eval.sh emitting done_mark without all SM_EXIT / PRINT_MARK lines -> ungraded (exit 1, no reward.txt)
+      const destTrunc = join(tmp, "dest-trunc");
+      cpSync(destKill, destTrunc, { recursive: true });
+      writeFileSync(join(destTrunc, "tests/run_eval.sh"), "#!/bin/bash\nprintf '\n" + EVAL_DONE_MARK + "\n' >&2\n", { mode: 0o755 });
+      const rewardTrunc = join(tmp, "reward-trunc.txt");
+      const rTrunc = spawnSync("python3", [join(destTrunc, "tests/grade.py")], {
+        encoding: "utf8",
+        env: { ...process.env, LANEB_TESTS_DIR: join(destTrunc, "tests"), LANEB_REPO_DIR: repoKill, LANEB_WORK_DIR: repoKill, LANEB_REWARD_PATH: rewardTrunc, LANEB_MODEL_PATCH: emptyModelPatch },
+      });
+      expect(rTrunc.status).toBe(1);
+      expect(existsSync(rewardTrunc)).toBe(false);
 
       // Positive: print command writing stderr without trailing newline before done sentinel still parses and grades 1 cleanly
       const srcNoNl = join(tmp, "src-nonl");
@@ -2944,6 +2968,40 @@ describe("PR #529 Pass-2 deferred guards and v2 end-to-end pipeline", () => {
       // Case 5c: missing --work entirely on v2 --week -> refused
       expect(await weeklyMain(["pilot-report", archivedTableNoRun, "--week", week5])).toBe(2);
 
+      // Case 5d: weekly smoke refuses stale/missing payload_pins_sha256 on v2 without writing smoke into week.json
+      const smokeBadPinTable = join(tmp, "smoke-bad-pin.jsonl");
+      writeFileSync(smokeBadPinTable, archivedSamePinNoRun.map((r) => JSON.stringify({ ...r, payload_pins_sha256: pinOther })).join("\n") + "\n");
+      const smokeNoPinTable = join(tmp, "smoke-no-pin.jsonl");
+      writeFileSync(smokeNoPinTable, archivedSamePinNoRun.map((r) => JSON.stringify({ ...r, payload_pins_sha256: undefined })).join("\n") + "\n");
+      expect(await weeklyMain(["smoke", smokeBadPinTable, week5])).toBe(2);
+      expect(await weeklyMain(["smoke", smokeNoPinTable, week5])).toBe(2);
+      expect(JSON.parse(readFileSync(join(week5, "week.json"), "utf8")).smoke).toBeNull();
+      // Matching payload_pins_sha256 passes smoke pin gate cleanly
+      expect(await weeklyMain(["smoke", archivedTableNoRun, week5])).toBe(0);
+      expect(JSON.parse(readFileSync(join(week5, "week.json"), "utf8")).smoke?.rig).toEqual([]);
+
+      // Case 5e: pulled-trial fallback ignores stale directories outside plan.parts and binds each row to its own part
+      const stalePartDir = join(unstartedWork, "pilot-stale");
+      mkdirSync(join(stalePartDir, "pulled/jobs/job-old"), { recursive: true });
+      writeFileSync(join(stalePartDir, "manifest.json"), JSON.stringify({ multilang_payload_pins_sha256: pinsSha5 }));
+      for (const r of archivedSamePinNoRun) {
+        const td = join(stalePartDir, "pulled/jobs/job-old", r.trial);
+        mkdirSync(td, { recursive: true });
+        writeFileSync(join(td, "result.json"), JSON.stringify({ trial_name: r.trial }));
+      }
+      // plan.parts only has "pilot", NOT "pilot-stale" -> archived table without run_id MUST still be refused!
+      expect(await weeklyMain(["pilot-report", archivedTableNoRun, "--work", unstartedWork, "--week", week5])).toBe(2);
+      // Once matching pulled trials exist under planned part "pilot", pilot-report succeeds
+      const activePartDir = join(unstartedWork, "pilot");
+      mkdirSync(join(activePartDir, "pulled/jobs/job-new"), { recursive: true });
+      writeFileSync(join(activePartDir, "manifest.json"), JSON.stringify({ multilang_payload_pins_sha256: pinsSha5 }));
+      for (const r of archivedSamePinNoRun) {
+        const td = join(activePartDir, "pulled/jobs/job-new", r.trial);
+        mkdirSync(td, { recursive: true });
+        writeFileSync(join(td, "result.json"), JSON.stringify({ trial_name: r.trial }));
+      }
+      expect(await weeklyMain(["pilot-report", archivedTableNoRun, "--work", unstartedWork, "--week", week5])).toBe(0);
+
       // --- #6: checkMultiLangPartManifest requires authenticated expectedPinsFile AND verifies environment/Dockerfile tree digest & FROM ---
       const armDir = join(tmp, "arms-6");
       mkdirSync(armDir, { recursive: true });
@@ -2980,10 +3038,25 @@ describe("PR #529 Pass-2 deferred guards and v2 end-to-end pipeline", () => {
       forgedMan6.tasks[task.id].digest = multiLangTreeDigest(join(prepDir6, "tasks", task.id));
       writeFileSync(manPath6, JSON.stringify(forgedMan6, null, 2) + "\n");
       expect(() => checkMultiLangPartManifest(prepDir6, pinsSha6, pinsPath6, [task.id])).toThrow(/environment\/Dockerfile FROM .* differs from pinned tests\/Dockerfile FROM/);
-      // Restore -> clean pass
+      // Restore -> clean pass (including manifest-hash binding to plan.json)
       writeFileSync(envDfPath, origEnvDf);
       writeFileSync(manPath6, origMan6);
-      expect(() => checkMultiLangPartManifest(prepDir6, pinsSha6, pinsPath6, [task.id])).not.toThrow();
+      const origManSha6 = sha256File(manPath6);
+      expect(() => checkMultiLangPartManifest(prepDir6, pinsSha6, pinsPath6, [task.id], origManSha6)).not.toThrow();
+      // Swapping environment/Dockerfile + re-digesting manifest.json with same FROM is caught by expectedManifestSha
+      writeFileSync(envDfPath, origEnvDf + "\n# swapped-runtime\n");
+      const swappedMan6 = JSON.parse(origMan6);
+      swappedMan6.tasks[task.id].digest = multiLangTreeDigest(join(prepDir6, "tasks", task.id));
+      writeFileSync(manPath6, JSON.stringify(swappedMan6, null, 2) + "\n");
+      expect(() => checkMultiLangPartManifest(prepDir6, pinsSha6, pinsPath6, [task.id], origManSha6)).toThrow(/does not match prepared plan pin/);
+      writeFileSync(envDfPath, origEnvDf);
+      writeFileSync(manPath6, origMan6);
+      // Symlink planted inside materialized task dir is refused cleanly via lstatSync
+      const symEscape = join(prepDir6, "tasks", task.id, "environment", "escape.link");
+      symlinkSync("/nonexistent-escape-target", symEscape);
+      expect(() => checkMultiLangPartManifest(prepDir6, pinsSha6, pinsPath6, [task.id], origManSha6)).toThrow(/symlink/);
+      rmSync(symEscape, { force: true });
+      expect(() => checkMultiLangPartManifest(prepDir6, pinsSha6, pinsPath6, [task.id], origManSha6)).not.toThrow();
 
       // Re-verify isolated quick/laneb/ host-status loads with zero imports outside quick/laneb/
       const isoTmp = join(tmp, "isolated-host-status");
@@ -3003,12 +3076,16 @@ describe("PR #529 Pass-2 deferred guards and v2 end-to-end pipeline", () => {
         [
           "import os, pathlib, shutil, subprocess, sys",
           "sys.path.insert(0, sys.argv[1])",
-          "import laneb_weekly_immunity as imm",
+          "import ast, laneb_weekly_immunity as imm",
+          "hooks_tree = ast.parse(pathlib.Path(sys.argv[1], 'laneb_hooks.py').read_text())",
+          "py_strip = next(ast.literal_eval(n.value) for n in hooks_tree.body if isinstance(n, ast.Assign) and any(getattr(t, 'id', None) == 'STRIP_SNAPSHOT' for t in n.targets))",
           "tmp = pathlib.Path(sys.argv[2])",
+          "py_bin = shutil.which('python3')",
           "node_bin = shutil.which('node')",
           "bun_bin = sys.argv[3]",
-          "assert node_bin and bun_bin",
-          "for label, bin_map in (('node', {'node': node_bin}), ('bun', {'bun': bun_bin})):",
+          "assert py_bin and node_bin and bun_bin",
+          "seen_removed = {}",
+          "for label, bin_map, py_payload in (('python3', {'python3': py_bin}, py_strip), ('node', {'node': node_bin}, 'exit 127'), ('bun', {'bun': bun_bin}, 'exit 127')):",
           "    outer = tmp / ('sym-' + label)",
           "    outside = outer / 'outside'",
           "    repo = outer / 'repo'",
@@ -3028,13 +3105,15 @@ describe("PR #529 Pass-2 deferred guards and v2 end-to-end pipeline", () => {
           "    def exec_probe(probe, root, payload):",
           "        r = subprocess.run(['/bin/sh', '-c', probe, '_', root], input=payload, capture_output=True, env={'PATH': str(bdir)})",
           "        return r.returncode, r.stdout.decode(), r.stderr.decode()",
-          "    removed = imm.run_weekly_strip_snapshot(exec_probe, str(repo), 'exit 127')",
+          "    removed = imm.run_weekly_strip_snapshot(exec_probe, str(repo), py_payload)",
+          "    seen_removed[label] = removed",
           "    assert 'CLAUDE.md' in removed and 'docs/extra.md' in removed and 'root_import.md' in removed, (label, removed)",
           "    assert not any('secret' in r or 'linkdir' in r or 'filelink' in r for r in removed), (label, removed)",
           "    assert (outside / 'secret.md').read_text() == 'outside-dir-secret' + chr(10), label",
           "    assert (outside / 'secret2.md').read_text() == 'outside-file-secret' + chr(10), label",
           "    assert os.path.lexists(repo / 'docs' / 'filelink.md'), label",
           "    assert not (repo / 'CLAUDE.md').exists() and not (repo / 'docs' / 'extra.md').exists() and not (repo / 'root_import.md').exists(), label",
+          "assert seen_removed['python3'] == seen_removed['node'] == seen_removed['bun'], seen_removed",
         ].join("\n"),
         join(REPO, "quick/laneb/runner/agent"),
         tmp,

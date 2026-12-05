@@ -255,7 +255,10 @@ def l1_evidence(transcripts: Path | None, hooks: Path | None) -> dict:
 # extracted, so a gstack arm's own install writes after it. Prints the removed paths as one JSON list.
 STRIP_SNAPSHOT = r"""
 import json, os, re, shutil, sys
-root = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else ".")
+root = os.path.realpath(sys.argv[1] if len(sys.argv) > 1 else ".")
+prefix = root if root.endswith("/") else root + "/"
+def inside_root(p):
+    return p == root or p.startswith(prefix)
 INSTR = re.compile(r"^(?:CLAUDE\.md|CLAUDE\.local\.md|AGENTS\.md)$")
 IMP = re.compile(r"(?:^|\s)@((?:~|\.{0,2}/|[\w.-]+/)?[\w./-]+)")
 removed, imports = set(), []
@@ -276,14 +279,38 @@ def visit(d):
                     imports.append(os.path.normpath(os.path.join(os.path.dirname(p), m.group(1))))
 visit(root)
 for f in imports:
-    if f.startswith(root + "/") and os.path.isfile(f) and not os.path.islink(f):
-        removed.add(os.path.relpath(f, root))
+    if not f.startswith(prefix):
+        continue
+    try:
+        real_parent = os.path.realpath(os.path.dirname(f))
+        if not inside_root(real_parent):
+            continue
+        cand = os.path.join(real_parent, os.path.basename(f))
+        if not os.path.isfile(cand) or os.path.islink(cand):
+            continue
+        real_file = os.path.realpath(cand)
+        if not real_file.startswith(prefix):
+            continue
+        removed.add(os.path.relpath(real_file, root))
+    except OSError:
+        pass
 for r in removed:
+    if not r:
+        continue
     q = os.path.join(root, r.rstrip("/"))
-    if os.path.isdir(q) and not os.path.islink(q):
-        shutil.rmtree(q, ignore_errors=True)
-    elif os.path.lexists(q):
-        os.remove(q)
+    try:
+        real_parent = os.path.realpath(os.path.dirname(q))
+        if not inside_root(real_parent):
+            continue
+        target = os.path.join(real_parent, os.path.basename(q))
+        if target == root:
+            continue
+        if os.path.isdir(target) and not os.path.islink(target):
+            shutil.rmtree(target, ignore_errors=True)
+        elif os.path.lexists(target):
+            os.remove(target)
+    except OSError:
+        pass
 print(json.dumps(sorted(removed)))
 """
 

@@ -2,7 +2,7 @@
 // Self-contained MultiLang payload-digest hashing and pin-file authentication.
 // Kept free of imports outside quick/laneb/ so remote L1 hosts (host-up) stay isolated.
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
 
 /** Loads and verifies a MultiLang canonical payload-digest pin file from one single buffer read
@@ -32,18 +32,34 @@ export function parseMultiLangPayloadPins(file: string, wantSha256: string): { f
  *  and grading specification (instruction.md, task.toml, and every file under tests/, including tests/Dockerfile
  *  which embeds the task's pinned FROM and setup lines without model-specific runtimeStages/runtimeCopy/TASK_SETUP).
  *  Identical across Opus, Sol, and Neon for the same task across both sm-unit.v1 and Harbor layouts. */
+function lstatStrict(p: string) {
+  const st = lstatSync(p);
+  if (st.isSymbolicLink()) throw new Error(`E_USAGE materialized MultiLang task contains symlink ${p}`);
+  if (!st.isFile() && !st.isDirectory()) throw new Error(`E_USAGE materialized MultiLang task contains non-regular file ${p}`);
+  return st;
+}
+
 export function multiLangPayloadDigest(dest: string): string {
+  const destSt = lstatStrict(dest);
+  if (!destSt.isDirectory()) throw new Error(`E_USAGE materialized MultiLang task path is not a directory: ${dest}`);
   const files: string[] = [];
   for (const top of ["instruction.md", "task.toml"]) {
     const p = join(dest, top);
-    if (existsSync(p)) files.push(top);
+    if (existsSync(p)) {
+      const st = lstatStrict(p);
+      if (!st.isFile()) throw new Error(`E_USAGE materialized MultiLang task entry ${p} is not a regular file`);
+      files.push(top);
+    }
   }
   const testsRoot = join(dest, "tests");
   if (existsSync(testsRoot)) {
+    const testsSt = lstatStrict(testsRoot);
+    if (!testsSt.isDirectory()) throw new Error(`E_USAGE materialized MultiLang task tests path is not a directory: ${testsRoot}`);
     const walk = (d: string) => {
       for (const name of readdirSync(d).sort()) {
         const p = join(d, name);
-        if (statSync(p).isDirectory()) walk(p);
+        const st = lstatStrict(p);
+        if (st.isDirectory()) walk(p);
         else files.push(relative(dest, p));
       }
     };
@@ -58,14 +74,18 @@ export function multiLangPayloadDigest(dest: string): string {
 }
 
 /** Full recursive sha256 tree digest of a materialized MultiLang task directory (covering environment/Dockerfile,
- *  instruction.md, task.toml, solution/, and tests/). Matches materialize.ts treeDigest byte for byte while keeping
- *  quick/laneb/l1/l1.ts free of imports outside quick/laneb/. */
+ *  instruction.md, task.toml, solution/, and tests/). Matches materialize.ts treeDigest byte for byte on regular
+ *  files while refusing symlinks and special files (FIFOs/sockets/devices), and keeping quick/laneb/l1/l1.ts free
+ *  of imports outside quick/laneb/. */
 export function multiLangTreeDigest(dir: string): string {
+  const rootSt = lstatStrict(dir);
+  if (!rootSt.isDirectory()) throw new Error(`E_USAGE materialized MultiLang task path is not a directory: ${dir}`);
   const files: string[] = [];
   const walk = (d: string) => {
     for (const name of readdirSync(d).sort()) {
       const p = join(d, name);
-      if (statSync(p).isDirectory()) walk(p);
+      const st = lstatStrict(p);
+      if (st.isDirectory()) walk(p);
       else files.push(p);
     }
   };

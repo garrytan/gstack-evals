@@ -176,6 +176,28 @@ export function reportRows(w: WeekFile, rows: WeeklyRow[], stopped: "HOLD" | "GA
   const ts = taskSetOf(w), kept = ts.run.slice(0, stopped ? ts.lookTasks : ts.run.length).filter((t) => !w.dropped.includes(t));
   return { kept, rows: ofModel(rows, model).filter((r) => kept.includes(r.task)) };
 }
+export function multiLangPinGate(w: WeekFile, rows: WeeklyRow[]): string[] {
+  const why: string[] = [];
+  const ts = taskSetOf(w);
+  if (ts.harnessTaskSet !== "swerebench-multilang") return why;
+  if (w.multilang_payload_pins_sha256 && ts.payloadDigests && ts.sha256 && w.multilang_payload_pins_sha256 !== ts.sha256) {
+    why.push("week.json multilang_payload_pins_sha256 " + w.multilang_payload_pins_sha256 + " conflicts with embedded manifest payload_digests sha256 " + ts.sha256);
+  }
+  const wantPins = w.multilang_payload_pins_sha256 ?? (ts.payloadDigests ? ts.sha256 : null);
+  if (!wantPins || !/^[0-9a-f]{64}$/.test(wantPins)) {
+    why.push("week.json has no frozen multilang_payload_pins_sha256 for this swerebench-multilang week");
+  } else {
+    const wrongPins = rows.filter((r) => r.payload_pins_sha256 && r.payload_pins_sha256 !== wantPins);
+    if (wrongPins.length) {
+      why.push(wrongPins.length + " session" + (wrongPins.length === 1 ? "" : "s") + " ran with payload_pins_sha256 " + [...new Set(wrongPins.map((r) => r.payload_pins_sha256!))].join("/") + ", not this week's frozen " + wantPins);
+    }
+    const missingPins = rows.filter((r) => r.outcome === "graded" && !r.payload_pins_sha256);
+    if (missingPins.length) {
+      why.push(missingPins.length + " graded session" + (missingPins.length === 1 ? " is" : "s are") + " missing a verified payload_pins_sha256 for this swerebench-multilang week");
+    }
+  }
+  return why;
+}
 /** A table is this week's: the contamination search read the trees of every model in the week or the table, and every graded
  *  session ran its own model's arm tar from this week's arms check (a row of a model whose arms check never passed is refused). */
 export function tableGate(w: WeekFile, rows: WeeklyRow[]): string[] {
@@ -197,25 +219,7 @@ export function tableGate(w: WeekFile, rows: WeeklyRow[]): string[] {
       }
     }
   }
-  const ts = taskSetOf(w);
-  if (ts.harnessTaskSet === "swerebench-multilang") {
-    if (w.multilang_payload_pins_sha256 && ts.payloadDigests && ts.sha256 && w.multilang_payload_pins_sha256 !== ts.sha256) {
-      why.push("week.json multilang_payload_pins_sha256 " + w.multilang_payload_pins_sha256 + " conflicts with embedded manifest payload_digests sha256 " + ts.sha256);
-    }
-    const wantPins = w.multilang_payload_pins_sha256 ?? (ts.payloadDigests ? ts.sha256 : null);
-    if (!wantPins || !/^[0-9a-f]{64}$/.test(wantPins)) {
-      why.push("week.json has no frozen multilang_payload_pins_sha256 for this swerebench-multilang week");
-    } else {
-      const wrongPins = rows.filter((r) => r.payload_pins_sha256 && r.payload_pins_sha256 !== wantPins);
-      if (wrongPins.length) {
-        why.push(wrongPins.length + " session" + (wrongPins.length === 1 ? "" : "s") + " ran with payload_pins_sha256 " + [...new Set(wrongPins.map((r) => r.payload_pins_sha256!))].join("/") + ", not this week's frozen " + wantPins);
-      }
-      const missingPins = rows.filter((r) => r.outcome === "graded" && !r.payload_pins_sha256);
-      if (missingPins.length) {
-        why.push(missingPins.length + " graded session" + (missingPins.length === 1 ? " is" : "s are") + " missing a verified payload_pins_sha256 for this swerebench-multilang week");
-      }
-    }
-  }
+  why.push(...multiLangPinGate(w, rows));
   if (!rows.length && !w.arms?.pass) why.push("the arms check has not passed for this week");
   return why;
 }
@@ -625,6 +629,8 @@ async function run(argv: string[]): Promise<number> {
   }
   if (cmd === "smoke") {
     const m = modelOpt(opt("model")), rows = rowsOf(rest[0] ?? usage(USAGE)), work = resolve(rest[1] ?? usage(USAGE)), w = readWeek(work), ts = taskSetOf(w);
+    const pinWhy = multiLangPinGate(w, ofModel(rows, m).filter((r) => ts.pilot.includes(r.task)));
+    if (pinWhy.length) return usage("refused: " + pinWhy.join("; "));
     const routing = stateOf(w, m).arms?.skill_routing ?? skillRoutingOf(m);
     const s = smokeCheck(rows, tarShasOf(m), ts.pilot, m, routing);
     withWeek(work, (fresh) => { stateOf(fresh, m).smoke = s; });
@@ -721,8 +727,10 @@ async function run(argv: string[]): Promise<number> {
     const pilotSet = new Set(ts.pilot);
     const countedRows = ofModel(rows, m).filter((row) => pilotSet.has(row.task));
     const planRunId = typeof plan?.run_id === "string" && plan.run_id.trim() ? plan.run_id.trim() : null;
+    const planParts = workDir && plan && Array.isArray(plan.parts)
+      ? new Set<string>(plan.parts.map((p: any) => String(p?.name ?? "")).filter(Boolean))
+      : null;
     if (workDir && plan) {
-      const planParts = Array.isArray(plan.parts) ? new Set<string>(plan.parts.map((p: any) => String(p?.name ?? "")).filter(Boolean)) : null;
       if (planParts && planParts.size > 0) {
         const badPart = countedRows.find((row) => {
           const basePart = String(row.part ?? "").replace(/(?:-relaunch|-a2)+$/, "");
@@ -740,8 +748,11 @@ async function run(argv: string[]): Promise<number> {
       }
     }
     const pulledTrials = new Set<string>();
+    const pulledByPart = new Map<string, Set<string>>();
     if (workDir && existsSync(workDir)) {
       for (const entry of readdirSync(workDir)) {
+        const baseEntry = entry.replace(/(?:-relaunch|-a2)+$/, "");
+        if (planParts && planParts.size > 0 && !planParts.has(baseEntry)) continue;
         const jobsRoot = join(workDir, entry, "pulled", "jobs");
         if (!existsSync(jobsRoot)) continue;
         if (ts.harnessTaskSet === "swerebench-multilang" && pilotPinsSha) {
@@ -751,6 +762,10 @@ async function run(argv: string[]): Promise<number> {
             return usage("pilot-report pulled part " + entry + " manifest.json multilang_payload_pins_sha256 does not match frozen " + pilotPinsSha);
           }
         }
+        const exactSet = pulledByPart.get(entry) ?? new Set<string>();
+        const baseSet = pulledByPart.get(baseEntry) ?? new Set<string>();
+        pulledByPart.set(entry, exactSet);
+        pulledByPart.set(baseEntry, baseSet);
         for (const jobName of readdirSync(jobsRoot)) {
           const jd = join(jobsRoot, jobName);
           if (!statSync(jd).isDirectory()) continue;
@@ -758,16 +773,29 @@ async function run(argv: string[]): Promise<number> {
             const td = join(jd, tName);
             if (!statSync(td).isDirectory()) continue;
             const resObj = existsSync(join(td, "result.json")) ? readJson(join(td, "result.json")) : null;
-            pulledTrials.add(String(resObj?.trial_name ?? tName));
+            const tn = String(resObj?.trial_name ?? tName);
+            pulledTrials.add(tn);
             pulledTrials.add(tName);
+            exactSet.add(tn);
+            exactSet.add(tName);
+            baseSet.add(tn);
+            baseSet.add(tName);
           }
         }
       }
     }
+    const hasPulledForRow = (row: WeeklyRow) => {
+      const exactPart = String(row.part ?? "");
+      const basePart = exactPart.replace(/(?:-relaunch|-a2)+$/, "");
+      if (exactPart) {
+        return Boolean(pulledByPart.get(exactPart)?.has(row.trial) || pulledByPart.get(basePart)?.has(row.trial));
+      }
+      return pulledTrials.has(row.trial);
+    };
     if (pulledTrials.size > 0) {
-      const stray = countedRows.find((row) => !pulledTrials.has(row.trial));
+      const stray = countedRows.find((row) => !hasPulledForRow(row));
       if (stray) {
-        return usage("pilot-report table row " + stray.trial + " was not found in " + workDir + " pulled pilot trials");
+        return usage("pilot-report table row " + stray.trial + " was not found in " + workDir + " pulled pilot trials for part " + JSON.stringify(stray.part ?? ""));
       }
     }
     if (pilotPinsSha) {
@@ -787,7 +815,7 @@ async function run(argv: string[]): Promise<number> {
       const allBoundByPulled =
         countedRows.length > 0 &&
         pulledTrials.size > 0 &&
-        countedRows.every((row) => pulledTrials.has(row.trial) && (!row.run_id || row.run_id === planRunId) && (!row.payload_pins_sha256 || row.payload_pins_sha256 === pilotPinsSha));
+        countedRows.every((row) => hasPulledForRow(row) && (!row.run_id || row.run_id === planRunId) && (!row.payload_pins_sha256 || row.payload_pins_sha256 === pilotPinsSha));
       if (!allBoundByPinAndRun && !allBoundByPulled) {
         return usage("pilot-report --week on swerebench-multilang requires table rows bound to --work (pulled pilot trials or matching run_id " + planRunId + " and payload_pins_sha256 " + (pilotPinsSha ?? "missing") + ")");
       }
