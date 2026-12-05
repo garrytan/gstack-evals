@@ -24,13 +24,13 @@
 // 9 the ledger refused the host's reserve (cap stop, no host); 1 any other error. Stderr lines start with a registered code
 // (src/errors/codes.ts): E_USAGE for a bad call or a refusal ("E_USAGE refused: ..."), CAP_STOP for the host's refused
 // reserve, E_INTERNAL for anything else.
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { rng } from "../analysis/analyze.ts";
 import { appendRow, fromMicros, Ledger, readRows, reconcile, toMicros, totals, type Row } from "../runner/ledger.ts";
-import { multiLangPayloadDigest, parseMultiLangPayloadPins } from "../runner/multilang-pins.ts";
+import { multiLangFinalFromImage, multiLangPayloadDigest, multiLangTreeDigest, parseMultiLangPayloadPins } from "../runner/multilang-pins.ts";
 import { ROUTE_MARK } from "../runner/proxy.ts";
 import { bindCheck, OPUS, SOL, type RouteGate } from "../r3/screen.ts";
 
@@ -743,7 +743,10 @@ function prepare(work: string, item: string) {
   const frozen = (f: { file: string; sha256: string }) => { const text = readFileSync(join(REPO, f.file), "utf8"); if (sha256(text) !== f.sha256) usage(f.file + " does not hash to the prereg's " + f.sha256); inputs[basename(f.file)] = f.sha256; return text; };
   const parts = P.parts(item, frozen, inputs);
   mkdirSync(work, { recursive: true });
-  for (const p of parts) preparePart(work, p, def, arms);
+  for (const p of parts) {
+    preparePart(work, p, def, arms);
+    if (def.taskSet === "swerebench-multilang") inputs["part_manifest:" + p.name] = sha256File(join(work, p.name, "manifest.json"));
+  }
   for (const tar of P.tars) { const m = join(LANEB, P.armManifests, tar + ".json"); if (existsSync(m)) inputs["arm:" + tar] = sha256File(m); }
   const git = (args: string[]) => Bun.spawnSync(["git", "-C", REPO, ...args]).stdout.toString().trim();
   const plan: Plan = { item, run_id: randomBytes(8).toString("hex"), cap_usd: def.capUsd, model: def.model, task_set: def.taskSet, cells: def.cells, seed: P.seed, concurrent: P.concurrent, parts, inputs, git_head: git(["rev-parse", "HEAD"]), host_ttl_hours: hostTtlHours(parts.length) };
@@ -759,9 +762,19 @@ export function checkMultiLangPartManifest(
   expectedPinSha?: string,
   expectedPinsFile?: string,
   expectedTasks?: string[],
+  expectedManifestSha?: string,
 ): void {
   const mPath = join(partDir, "manifest.json");
   if (!existsSync(mPath)) refuse(partDir + " is missing manifest.json; cannot verify MultiLang payload pins");
+  if (expectedManifestSha !== undefined) {
+    if (!/^[0-9a-f]{64}$/.test(expectedManifestSha)) {
+      refuse(partDir + " expectedManifestSha " + JSON.stringify(expectedManifestSha) + " is not a valid sha256");
+    }
+    const actualManifestSha = sha256File(mPath);
+    if (actualManifestSha !== expectedManifestSha) {
+      refuse(partDir + "/manifest.json sha256 " + actualManifestSha + " does not match prepared plan pin " + expectedManifestSha);
+    }
+  }
   const m = readJson(mPath);
   if (m?.multilang_unpinned) refuse(partDir + "/manifest.json is marked multilang_unpinned; unpinned MultiLang jobs may not launch");
   const got = typeof m?.multilang_payload_pins_sha256 === "string" ? m.multilang_payload_pins_sha256 : "";
@@ -774,18 +787,25 @@ export function checkMultiLangPartManifest(
     return refuse(partDir + "/manifest.json is missing prepared tasks map; cannot verify MultiLang task payloads");
   }
   const tasksMap: Record<string, any> = rawTasks;
-  const pinSha = expectedPinSha || got;
-  let pinDigests: Map<string, string> | null = null;
-  if (expectedPinsFile) {
-    try {
-      pinDigests = parseMultiLangPayloadPins(expectedPinsFile, pinSha).digests;
-    } catch (e: any) {
-      refuse(String(e?.message ?? e));
-    }
+  if (!expectedPinSha || !/^[0-9a-f]{64}$/.test(expectedPinSha)) {
+    return refuse(partDir + " is missing frozen expectedPinSha; MultiLang launches require a pinned payload digest sha256");
+  }
+  if (!expectedPinsFile) {
+    return refuse(partDir + " is missing authenticated expectedPinsFile; MultiLang launches require a pinned digest file");
+  }
+  let pinDigests!: Map<string, string>;
+  try {
+    pinDigests = parseMultiLangPayloadPins(expectedPinsFile, expectedPinSha).digests;
+  } catch (e: any) {
+    refuse(String(e?.message ?? e));
   }
   const tasksRoot = join(partDir, "tasks");
-  if (!existsSync(tasksRoot)) refuse(partDir + " is missing tasks/ directory; cannot verify MultiLang task payloads");
-  const onDisk = readdirSync(tasksRoot).filter((d) => statSync(join(tasksRoot, d)).isDirectory()).sort();
+  if (!existsSync(tasksRoot) || !lstatSync(tasksRoot).isDirectory()) refuse(partDir + " is missing tasks/ directory; cannot verify MultiLang task payloads");
+  const onDisk = readdirSync(tasksRoot).filter((d) => {
+    const st = lstatSync(join(tasksRoot, d));
+    if (st.isSymbolicLink()) refuse(partDir + "/tasks/" + d + " is a symlink; materialized tasks may not contain symlinks");
+    return st.isDirectory();
+  }).sort();
   const manifestIds = Object.keys(tasksMap).sort();
   if (expectedTasks && expectedTasks.length) {
     const want = [...new Set(expectedTasks)].sort();
@@ -796,20 +816,50 @@ export function checkMultiLangPartManifest(
     refuse(partDir + " tasks/ directory (" + onDisk.join(",") + ") does not match manifest.json tasks (" + manifestIds.join(",") + ")");
   }
   for (const id of onDisk) {
+    const taskDir = join(tasksRoot, id);
     const wantManifest = typeof tasksMap[id]?.payloadDigest === "string" ? tasksMap[id].payloadDigest : "";
     if (!/^sha256:[0-9a-f]{64}$/.test(wantManifest)) {
       refuse(partDir + "/manifest.json is missing a valid payloadDigest for " + id);
     }
-    const actual = multiLangPayloadDigest(join(tasksRoot, id));
+    let actual = "";
+    try {
+      actual = multiLangPayloadDigest(taskDir);
+    } catch (e: any) {
+      refuse(String(e?.message ?? e));
+    }
     if (actual !== wantManifest) {
       refuse(partDir + "/tasks/" + id + " canonical payload digest " + actual + " differs from manifest.json " + wantManifest);
     }
-    if (pinDigests) {
-      const wantPin = pinDigests.get(id);
-      if (!wantPin) refuse("frozen MultiLang pin file " + expectedPinsFile + " is missing payload digest for " + id);
-      if (actual !== wantPin) {
-        refuse(partDir + "/tasks/" + id + " canonical payload digest " + actual + " differs from frozen pin " + wantPin);
-      }
+    const wantPin = pinDigests.get(id);
+    if (!wantPin) refuse("frozen MultiLang pin file " + expectedPinsFile + " is missing payload digest for " + id);
+    if (actual !== wantPin) {
+      refuse(partDir + "/tasks/" + id + " canonical payload digest " + actual + " differs from frozen pin " + wantPin);
+    }
+    const envDfPath = join(taskDir, "environment", "Dockerfile");
+    if (!existsSync(envDfPath) || !lstatSync(envDfPath).isFile()) {
+      refuse(partDir + "/tasks/" + id + " is missing environment/Dockerfile");
+    }
+    const wantTree = typeof tasksMap[id]?.digest === "string" ? tasksMap[id].digest : "";
+    if (!/^[0-9a-f]{64}$/.test(wantTree)) {
+      refuse(partDir + "/manifest.json is missing a valid tree digest for " + id);
+    }
+    let actualTree = "";
+    try {
+      actualTree = multiLangTreeDigest(taskDir);
+    } catch (e: any) {
+      refuse(String(e?.message ?? e));
+    }
+    if (actualTree !== wantTree) {
+      refuse(partDir + "/tasks/" + id + " tree digest (including environment/Dockerfile) " + actualTree + " differs from manifest.json " + wantTree);
+    }
+    const testsDfPath = join(taskDir, "tests", "Dockerfile");
+    if (!existsSync(testsDfPath) || !lstatSync(testsDfPath).isFile()) {
+      refuse(partDir + "/tasks/" + id + " is missing tests/Dockerfile");
+    }
+    const envFrom = multiLangFinalFromImage(readFileSync(envDfPath, "utf8"));
+    const testsFrom = multiLangFinalFromImage(readFileSync(testsDfPath, "utf8"));
+    if (!envFrom || !testsFrom || envFrom !== testsFrom) {
+      refuse(partDir + "/tasks/" + id + " environment/Dockerfile FROM " + JSON.stringify(envFrom) + " differs from pinned tests/Dockerfile FROM " + JSON.stringify(testsFrom));
     }
   }
 }
@@ -987,11 +1037,48 @@ function refuseEnded(work: string, plan: Plan) {
   if (ended) refuse(plan.item + " has ended incomplete: " + ended + ". Nothing more starts for it; it goes to the Captain");
 }
 
-function launchDir(work: string, plan: Plan, host: any, part: PartPlan) {
-  if (plan.task_set === "swerebench-multilang") {
-    const partTasks = [...new Set(part.rects.flatMap((x) => x.tasks))];
-    checkMultiLangPartManifest(join(work, part.name), plan.inputs["week:multilang_payload_pins_sha256"] || P.payloadPins?.sha256, P.payloadPins?.file, partTasks);
+export function verifyMultiLangLaunchPart(
+  work: string,
+  plan: Plan,
+  part: PartPlan,
+  payloadPins?: { file: string; sha256: string },
+): void {
+  if (plan.task_set !== "swerebench-multilang") return;
+  const planPinSha = plan.inputs["week:multilang_payload_pins_sha256"];
+  if (planPinSha && payloadPins?.sha256 && planPinSha !== payloadPins.sha256) {
+    refuse(plan.item + ": plan.json week:multilang_payload_pins_sha256 " + planPinSha + " differs from profile pin " + payloadPins.sha256);
   }
+  const partTasks = [...new Set(part.rects.flatMap((x) => x.tasks))];
+  let expectedManifestSha: string | undefined;
+  let pinSource: string;
+  if (part.relaunch_of) {
+    pinSource = part.relaunch_of + ".relaunch.json manifest_sha256";
+    const rp = join(work, part.relaunch_of + ".relaunch.json");
+    if (existsSync(rp)) {
+      const rr = readJson(rp);
+      if (typeof rr?.manifest_sha256 === "string") expectedManifestSha = rr.manifest_sha256;
+    }
+  } else if (part.attempt_of) {
+    pinSource = part.attempt_of + ".rerun.json manifest_sha256";
+    const ap = rerunPath(work, part.attempt_of);
+    if (existsSync(ap)) {
+      const ar = readJson(ap);
+      if (typeof ar?.manifest_sha256 === "string") expectedManifestSha = ar.manifest_sha256;
+    }
+  } else {
+    pinSource = 'plan.inputs["part_manifest:' + part.name + '"]';
+    if (typeof plan.inputs["part_manifest:" + part.name] === "string") {
+      expectedManifestSha = plan.inputs["part_manifest:" + part.name];
+    }
+  }
+  if (!expectedManifestSha) {
+    refuse(plan.item + ": " + part.name + " is missing prepared manifest sha256 pin (" + pinSource + "); re-prepare this MultiLang part before launching");
+  }
+  checkMultiLangPartManifest(join(work, part.name), planPinSha || payloadPins?.sha256, payloadPins?.file, partTasks, expectedManifestSha);
+}
+
+function launchDir(work: string, plan: Plan, host: any, part: PartPlan) {
+  verifyMultiLangLaunchPart(work, plan, part, P.payloadPins);
   const st = status(host) ?? refuse("host " + host.name + " did not answer; run attach");
   const running = Object.entries(st.parts).filter(([, s]: any) => s.alive || (s.launch_exit === null && !s.salvage));
   if (running.length) refuse(running.map(([k]) => k).join(", ") + " has a controller that has not finished; parts run one after another");
@@ -1187,7 +1274,8 @@ function relaunch(work: string, partName: string) {
   if (!rects.length) { writeJson(join(work, partName + ".relaunch.json"), { ...record, launched: false }); appendFileSync(evidencePath(work), evidence); console.log(partName + ": every planned cell started; nothing to relaunch"); return; }
   const rp: PartPlan = { name: partName + "-relaunch", prefix: prefixOf(plan.item, partName + "-relaunch"), rects, relaunch_of: partName, ...(part.model ? { model: part.model, cells: part.cells } : {}) };
   preparePart(work, rp, P.items[plan.item]!, process.env.ARMS ?? usage("set ARMS to the arm tar directory"));
-  writeJson(join(work, partName + ".relaunch.json"), { ...record, launched: true });
+  const relaunchManifestSha = plan.task_set === "swerebench-multilang" ? sha256File(join(work, rp.name, "manifest.json")) : undefined;
+  writeJson(join(work, partName + ".relaunch.json"), { ...record, launched: true, ...(relaunchManifestSha ? { manifest_sha256: relaunchManifestSha } : {}) });
   appendFileSync(evidencePath(work), evidence);
   launchDir(work, plan, host, rp);
 }
@@ -1215,7 +1303,8 @@ function rerun(work: string, partName: string) {
   if (existsSync(join(work, name + ".launch.json"))) refuse(name + " was launched already");
   rmSync(join(work, name), { recursive: true, force: true });
   preparePart(work, { name, prefix: prefixOf(plan.item, name), rects, attempt_of: partName, ...(part.model ? { model: part.model, cells: part.cells } : {}) }, P.items[plan.item]!, process.env.ARMS ?? usage("set ARMS to the arm tar directory"));
-  writeJson(rerunPath(work, partName), { ...record, prepared: name });
+  const rerunManifestSha = plan.task_set === "swerebench-multilang" ? sha256File(join(work, name, "manifest.json")) : undefined;
+  writeJson(rerunPath(work, partName), { ...record, prepared: name, ...(rerunManifestSha ? { manifest_sha256: rerunManifestSha } : {}) });
   console.log(partName + ": " + owed.length + (owed.length === 1 ? " session owes" : " sessions owe") + " section 13's attempt 2 (" + owed.map((c) => c.task + " " + c.arm + ": " + c.reason).join("; ") + "); prepared " + name + ". NEXT: launch --part " + name);
 }
 

@@ -181,11 +181,13 @@ def patch_export_failure(summary: dict | None) -> str | None:
 STRIP_SNAPSHOT_JS = r"""
 const fs = require("node:fs");
 const path = require("node:path");
-const root = path.resolve(process.argv[2] || ".");
+const root = fs.realpathSync(path.resolve(process.argv[2] || "."));
 const INSTR = /^(?:CLAUDE\.md|CLAUDE\.local\.md|AGENTS\.md)$/;
 const IMP = /(?:^|\s)@((?:~|\.{0,2}\/|[\w.-]+\/)?[\w./-]+)/g;
 const removed = new Set();
 const imports = [];
+const prefix = root.endsWith("/") ? root : root + "/";
+const insideRoot = (p) => p === root || p.startsWith(prefix);
 function visit(d) {
   for (const name of fs.readdirSync(d)) {
     const p = path.join(d, name);
@@ -214,23 +216,36 @@ function visit(d) {
   }
 }
 visit(root);
-const prefix = root.endsWith("/") ? root : root + "/";
 for (const f of imports) {
   if (!f.startsWith(prefix)) continue;
   try {
-    if (fs.lstatSync(f).isFile()) removed.add(path.relative(root, f));
+    const realParent = fs.realpathSync(path.dirname(f));
+    if (!insideRoot(realParent)) continue;
+    const candidate = path.join(realParent, path.basename(f));
+    const st = fs.lstatSync(candidate);
+    if (!st.isFile() || st.isSymbolicLink()) continue;
+    const realFile = fs.realpathSync(candidate);
+    if (!realFile.startsWith(prefix)) continue;
+    removed.add(path.relative(root, realFile));
   } catch {}
 }
 for (const r of removed) {
+  if (!r) continue;
   const q = path.join(root, r.replace(/\/+$/, ""));
   let st;
+  let target;
   try {
-    st = fs.lstatSync(q);
+    const realParent = fs.realpathSync(path.dirname(q));
+    if (!insideRoot(realParent)) continue;
+    target = path.join(realParent, path.basename(q));
+    if (target === root) continue;
+    st = fs.lstatSync(target);
   } catch {
     continue;
   }
-  if (st.isDirectory()) fs.rmSync(q, { recursive: true, force: true });
-  else fs.unlinkSync(q);
+  if (st.isDirectory()) fs.rmSync(target, { recursive: true });
+  else fs.unlinkSync(target);
+  if (fs.existsSync(target)) throw new Error("failed to remove instruction path: " + target);
 }
 console.log(JSON.stringify([...removed].sort()));
 """.lstrip()
