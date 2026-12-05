@@ -12,9 +12,9 @@ import { join } from "node:path";
 import { priceAt } from "../../src/runner/pricing/prices.ts";
 import { toMicros, type Row } from "../../quick/laneb/runner/ledger.ts";
 import { armSkillRoutingOf, codexTreeProblems, MARKERS, skillRoutingOf, treeProblems, treesOf, WEEKLY_SEED } from "../../lanes/weekly-stable/arms.ts";
-import { contaminationGate, main, paidGate, stateOf, tableGate, type WeekFile } from "../../lanes/weekly-stable/cli.ts";
+import { contaminationGate, main, paidGate, readWeek, stateOf, tableGate, type WeekFile } from "../../lanes/weekly-stable/cli.ts";
 import { armOfLabel, labelOf, labelsOf, MODELS, modelOfItem, NEON_ENABLED, neonEnabled, NEON_PILOT, PART_CAPS, REPO, specOf, tarNameOf, WEEK_CAPS, WEEKLY_CLAUDE_AGENT, WEEKLY_CODEX_AGENT, weekModels, weekStop, wingPaid } from "../../lanes/weekly-stable/pins.ts";
-import { approve, baseOf, capOf, concurrentOf, dirOf, guard, itemsOf, loadTaskSetFile, partItems, partNameOf, profileFor, projection, taskSetOf, WEEKLY_PREPARE, WEEKLY_PROXY_ROUTES, weekBase, weekPlan, weekSeed } from "../../lanes/weekly-stable/plan.ts";
+import { approve, baseOf, capOf, concurrentOf, dirOf, guard, itemsOf, loadTaskSetFile, partItems, partNameOf, plannedMddPoints, profileFor, projection, solEffortOf, taskSetOf, teardownProfileFor, WEEKLY_PREPARE, WEEKLY_PROXY_ROUTES, weekBase, weekPlan, weekSeed } from "../../lanes/weekly-stable/plan.ts";
 import { claudeAgent, codexAgent, modelKeyOfId, weeklyCodexSession, weeklyRun } from "../../lanes/weekly-stable/prepare-run.ts";
 import { weeklyProxyConfig } from "../../lanes/weekly-stable/proxy.ts";
 import { buildWeeklyTable, claudeWeeklyRow, codexWeeklyRow, combinedVerdict, look, ofModel, pilotCheck, reading, resultsMarkdown, smokeCheck, weekRecord, wingOf, type WeeklyRow } from "../../lanes/weekly-stable/read.ts";
@@ -244,6 +244,55 @@ describe("Sol effort high and Gemini 4 Neon wing on OpenRouter", () => {
     expect(lowRejected.reason).toContain("not high");
     const lowOverride = codexWeeklyRow(dir, { part: "sol-s390-1", sessions: new Map(), home: "/root", metered: new Map([["t_low", new Set(["low"])]]), expectedEffort: "low" })!;
     expect(lowOverride.outcome).toBe("graded");
+    expect(lowOverride.effort).toBe("low");
+
+    // Week-bound Sol effort: low-effort rows are rejected against a high-effort week, and low-effort readings never stamp "high"
+    expect(solEffortOf(null)).toBe("high");
+    expect(solEffortOf({})).toBe("low");
+    expect(solEffortOf({ sol_effort: "high" })).toBe("high");
+    const tasks = ["org__r-1", "org__r-2", "org__r-3"];
+    const lowRows = tasks.flatMap((t) => [
+      ...Array.from({ length: 3 }, (_, k) => mkRow(t, "candidate", { wing: "sol", model: MODELS.sol.id, label: "cx-candidate", trial: t + "_lc" + k, effort: "low" })),
+      ...Array.from({ length: 3 }, (_, k) => mkRow(t, "stable", { wing: "sol", model: MODELS.sol.id, label: "cx-stable", trial: t + "_ls" + k, effort: "low" })),
+      mkRow(t, "none", { wing: "sol", model: MODELS.sol.id, label: "cx-none", trial: t + "_ln", effort: "low" }),
+    ]);
+    const mismatch = reading({ rows: lowRows, run: tasks, dropped: [], seed: 1, model: "sol", expectedEffort: "high", incomplete: [], flags: [], stoppedAt: null });
+    expect(mismatch.verdict).toBe("INCOMPLETE");
+    expect(mismatch.incomplete_reason).toContain("ran at effort low, not high");
+    const lowRead = reading({ rows: lowRows, run: tasks, dropped: [], seed: 1, model: "sol", expectedEffort: "low", incomplete: [], flags: [], stoppedAt: null });
+    expect(lowRead.verdict).toBe("NO_CHANGE");
+    expect(lowRead.effort).toBe("low");
+    const lowRec = weekRecord([{ model: "sol", r: lowRead }], {
+      week: "2026-W49", candidate: "c".repeat(40), stable: { tag: "v1.107.0.0", sha: "s".repeat(40) },
+      window: { start: "2026-12-04T22:00:00Z", end: "2026-12-05T05:30:00Z" }, results_check: "pass", results: "https://example.invalid", run: "https://example.invalid",
+      sol_effort: "low",
+    });
+    expect((lowRec.models[MODELS.sol.id] as any).effort).toBe("low");
+    expect((lowRec.model_verdicts[MODELS.sol.id] as any).effort).toBe("low");
+
+    // Torn part log also listed in cfg.requests fails only its own part, not another healthy Sol part
+    const tRoot = scratch("weekly-owned-torn-");
+    const mkSolPart = (partDir: string, trialId: string, logLine: string) => {
+      const jobDir = join(tRoot, partDir, "pulled", "jobs", "j1");
+      const trialDir = join(jobDir, trialId);
+      const tev = join(trialDir, "evaluator"), tdst = join(tev, "codex-sessions", "2026", "11", "21");
+      mkdirSync(tdst, { recursive: true });
+      mkdirSync(join(tRoot, partDir, "pulled", "out"), { recursive: true });
+      writeFileSync(join(trialDir, "config.json"), JSON.stringify({ agent: { name: WEEKLY_CODEX_AGENT.name, kwargs: { arm: "cx-candidate", upstream_model: MODELS.sol.id } }, task: { path: "/t/a__b-1" } }));
+      writeFileSync(join(trialDir, "result.json"), JSON.stringify({ trial_name: trialId, verifier_result: { rewards: { reward: 1 } } }));
+      writeFileSync(join(tev, "laneb-summary.json"), JSON.stringify({ session: { ok_responses: 1 } }));
+      for (const f of readdirSync(join(fx, "codex-sessions/2026/11/21"))) {
+        writeFileSync(join(tdst, f), readFileSync(join(fx, "codex-sessions/2026/11/21", f), "utf8").replaceAll('"reasoning_effort":"low"', '"reasoning_effort":"high"').replaceAll('"effort":"low"', '"effort":"high"'));
+      }
+      writeFileSync(join(tRoot, partDir, "pulled", "out", "proxy-requests.jsonl"), logLine + "\n");
+      return { jobDir, logPath: join(tRoot, partDir, "pulled", "out", "proxy-requests.jsonl") };
+    };
+    const pBad = mkSolPart("sol-s390-1", "t_bad", "{not-json");
+    const pGood = mkSolPart("sol-s390-2", "t_good", JSON.stringify({ event: "request", wire: "responses", trial: "t_good", reasoning_effort: "high" }));
+    const tbl = buildWeeklyTable({ jobs: [{ dir: pBad.jobDir, part: "sol-s390-1" }, { dir: pGood.jobDir, part: "sol-s390-2" }], sessions: [], requests: [pBad.logPath] });
+    expect(tbl.find((r) => r.trial === "t_bad")!.meter_error).toContain("torn");
+    expect(tbl.find((r) => r.trial === "t_good")!.meter_error).toBeUndefined();
+    expect(tbl.find((r) => r.trial === "t_good")!.outcome).toBe("graded");
   });
 
   test("Neon wing is feature-flagged off by default, routes via OpenRouter google-vertex/global ZDR, and shares Claude Code tars", () => {
@@ -260,7 +309,9 @@ describe("Sol effort high and Gemini 4 Neon wing on OpenRouter", () => {
     const neonCells = JSON.parse(readFileSync(join(REPO, "quick/laneb/config/cells.weekly-neon.json"), "utf8"));
     expect(neonCells.models[0]).toEqual({ id: "google/gemini-4-neon-20261118", harbor_model: "anthropic/google/gemini-4-neon-20261118", session_cap_usd: MODELS.neon.allowanceUsd });
     expect(JSON.stringify(neonCells)).not.toContain("GEMINI_API_KEY");
-    expect(JSON.stringify(weeklyProxyConfig("neon"))).not.toContain("GEMINI_API_KEY");
+    const neonProxy = weeklyProxyConfig("neon");
+    expect(JSON.stringify(neonProxy)).not.toContain("GEMINI_API_KEY");
+    expect(neonProxy.models[MODELS.neon.id]!.bound_bytes_per_token).toBeUndefined();
 
     const base = weekBase("2026-12-11"), neonItems = itemsOf(base, "neon");
     expect(neonItems).toEqual(["ws-2026-12-11-neon-1", "ws-2026-12-11-neon-2", "ws-2026-12-11-neon-3"]);
@@ -365,54 +416,250 @@ describe("Sol effort high and Gemini 4 Neon wing on OpenRouter", () => {
   });
 });
 
+describe("weekly Python agent runtime immunity (Claude run + Codex _codex_exec)", () => {
+  test("LanebWeeklyCodexAgent._codex_exec unsets GSTACK_AUTO_ESCALATE inside container and LanebWeeklyClaudeAgent.run opens, injects immunity, and handles 409 cap stops", () => {
+    const py = [
+      "import asyncio, json, os, sys, tempfile, threading, types",
+      "from http.server import BaseHTTPRequestHandler, HTTPServer",
+      "from pathlib import Path",
+      "sys.path.insert(0, " + JSON.stringify(join(REPO, "quick/laneb/runner/agent")) + ")",
+      // Stub minimal harbor/pydantic/claude_agent_sdk interfaces when harbor isn't installed locally
+      "if 'pydantic' not in sys.modules:",
+      "    try:",
+      "        import pydantic",
+      "    except ImportError:",
+      "        pm = types.ModuleType('pydantic')",
+      "        class _FieldInfo:",
+      "            def __init__(self, default=None, default_factory=None, **kw): self.default = default; self.default_factory = default_factory",
+      "        def _Field(default=None, default_factory=None, **kw): return _FieldInfo(default=default, default_factory=default_factory)",
+      "        class _BaseModel:",
+      "            def __init__(self, **kw):",
+      "                for cls in reversed(type(self).__mro__):",
+      "                    for k, v in cls.__dict__.items():",
+      "                        if k.startswith('_') or callable(v) or isinstance(v, (classmethod, staticmethod, property)): continue",
+      "                        if isinstance(v, _FieldInfo): setattr(self, k, v.default_factory() if v.default_factory else v.default)",
+      "                        else: setattr(self, k, v)",
+      "                for k, v in kw.items(): setattr(self, k, v)",
+      "        pm.BaseModel = _BaseModel; pm.Field = _Field; sys.modules['pydantic'] = pm",
+      "if 'harbor' not in sys.modules:",
+      "    def _pkg(name):",
+      "        m = types.ModuleType(name); m.__path__ = []; sys.modules[name] = m; return m",
+      "    for n in ['harbor','harbor.agents','harbor.agents.installed','harbor.agents.installed.claude_code','harbor.environments','harbor.environments.base','harbor.environments.docker','harbor.environments.docker.docker','harbor.models','harbor.models.agent','harbor.models.agent.context']:",
+      "        _pkg(n)",
+      "    class _ClaudeCodeOptions(sys.modules['pydantic'].BaseModel): pass",
+      "    class _ClaudeCode:",
+      "        def __init__(self, logs_dir=None, model_name=None, **kw): self.logs_dir = Path(logs_dir or tempfile.mkdtemp()); self.model_name = model_name; self.options = self.options_model(**kw)",
+      "        def _resolved_model_name(self): return (self.model_name or '').split('/')[-1]",
+      "    class _BaseEnv: pass",
+      "    class _AgentContext:",
+      "        def __init__(self): self.metadata = {}; self.n_input_tokens = 0; self.n_cache_tokens = 0; self.n_output_tokens = 0; self.cost_usd = 0.0",
+      "    sys.modules['harbor.agents.installed.claude_code'].ClaudeCode = _ClaudeCode",
+      "    sys.modules['harbor.agents.installed.claude_code'].ClaudeCodeOptions = _ClaudeCodeOptions",
+      "    sys.modules['harbor.environments.base'].BaseEnvironment = _BaseEnv",
+      "    sys.modules['harbor.environments.docker.docker']._sanitize_docker_compose_project_name = lambda s: s",
+      "    sys.modules['harbor.models.agent.context'].AgentContext = _AgentContext",
+      "if 'claude_agent_sdk' not in sys.modules:",
+      "    sdk = types.ModuleType('claude_agent_sdk'); sdk_t = types.ModuleType('claude_agent_sdk.types')",
+      "    class _Opts:",
+      "        def __init__(self, **kw): self.__dict__.update(kw)",
+      "    class _HookMatcher:",
+      "        def __init__(self, **kw): self.__dict__.update(kw)",
+      "    class _Allow:",
+      "        def __init__(self, **kw): self.__dict__.update(kw)",
+      "    class ResultMessage:",
+      "        subtype = 'success'; num_turns = 1; is_error = False; total_cost_usd = 0.01; stop_reason = 'end_turn'",
+      "    seen_sdk = {'opts': None}",
+      "    async def _query(prompt, options):",
+      "        seen_sdk['opts'] = options",
+      "        async for _ in prompt: pass",
+      "        yield ResultMessage()",
+      "    sdk.ClaudeAgentOptions = _Opts; sdk.HookMatcher = _HookMatcher; sdk.query = _query",
+      "    sdk_t.HookMatcher = _HookMatcher; sdk_t.PermissionResultAllow = _Allow",
+      "    sys.modules['claude_agent_sdk'] = sdk; sys.modules['claude_agent_sdk.types'] = sdk_t",
+      "import laneb_weekly, laneb_agent",
+      // 1. Test LanebWeeklyCodexAgent._codex_exec unsets GSTACK_AUTO_ESCALATE inside docker exec
+      "seen_cmd = []",
+      "class _FakeProc:",
+      "    returncode = 0",
+      "    def communicate(self, data): return ((json.dumps({'type': 'thread.started', 'thread_id': 'th1'}) + chr(10) + json.dumps({'type': 'turn.completed'}) + chr(10)).encode(), b'')",
+      "orig_popen = laneb_weekly.subprocess.Popen",
+      "def _fake_popen(cmd, **kw): seen_cmd.append((cmd, kw.get('env'))); return _FakeProc()",
+      "laneb_weekly.subprocess.Popen = _fake_popen",
+      "try:",
+      "    with tempfile.TemporaryDirectory() as td:",
+      "        ag = laneb_weekly.LanebWeeklyCodexAgent(logs_dir=Path(td), model_name='openai/gpt-6.2-sol', arm='cx-candidate', arm_tar='/arm.tar', arm_sha256='a'*64, upstream_model='gpt-6.2-sol', base_url='http://127.0.0.1:1', codex_bin='/usr/local/bin/codex', codex_argv=['exec', '-m', 'gpt-6.2-sol'], codex_env={})",
+      "        ag._lock = threading.Lock(); ag._stop = threading.Event()",
+      "        res = ag._codex_exec('ctr1', ['exec', '-m', 'gpt-6.2-sol'], {'OPENAI_API_KEY': 'tok', 'GSTACK_AUTO_ESCALATE': 'on'}, {'GSTACK_AUTO_ESCALATE': 'on', 'HOME': '/root'}, 'hi', 0, Path(td))",
+      "        assert res['exit'] == 0 and res['thread_id'] == 'th1'",
+      "        cmd, env = seen_cmd[0]",
+      "        i = cmd.index('ctr1')",
+      "        assert cmd[i+1:i+5] == ['env', '-u', 'GSTACK_AUTO_ESCALATE', '/usr/local/bin/codex'], cmd",
+      "        assert 'GSTACK_EVAL_SUBJECT=1' in cmd",
+      "        assert all('GSTACK_AUTO_ESCALATE=' not in x for x in cmd)",
+      "        assert 'GSTACK_AUTO_ESCALATE' not in env",
+      "finally:",
+      "    laneb_weekly.subprocess.Popen = orig_popen",
+      // 2. Test LanebWeeklyClaudeAgent.run against a real local stub control server (200 ok + 409 cap stop)
+      "opens = []; mode = {'status': 200}",
+      "class _H(BaseHTTPRequestHandler):",
+      "    def log_message(self, *a): pass",
+      "    def do_POST(self):",
+      "        body = json.loads(self.rfile.read(int(self.headers.get('Content-Length', 0)) or 0) or b'{}')",
+      "        if self.path == '/control/sessions':",
+      "            opens.append(body)",
+      "            if mode['status'] == 409:",
+      "                self.send_response(409); self.end_headers(); self.wfile.write(json.dumps({'error': 'cap'}).encode()); return",
+      "            self.send_response(200); self.end_headers(); self.wfile.write(json.dumps({'id': 'sid1', 'token': 'tok1'}).encode()); return",
+      "        self.send_response(200); self.end_headers(); self.wfile.write(json.dumps({'ok_responses': 1, 'spent_micros': 1000, 'usage': {'input_tokens': 10, 'output_tokens': 5}}).encode())",
+      "srv = HTTPServer(('127.0.0.1', 0), _H); port = srv.server_address[1]",
+      "t = threading.Thread(target=srv.serve_forever, daemon=True); t.start()",
+      "try:",
+      "    with tempfile.TemporaryDirectory() as td:",
+      "        wpath = Path(td) / 'wrapper.txt'; wpath.write_text('Wrap: {instruction}')",
+      "        ppath = Path(td) / 'persona.json'; ppath.write_text(json.dumps({'default': 'proceed'}))",
+      "        class _Env:",
+      "            session_id = 'trial-1'; _container_name = 'ctr-claude'",
+      "            async def exec(self, command): return types.SimpleNamespace(return_code=0, stdout='', stderr='')",
+      "        ag = laneb_weekly.LanebWeeklyClaudeAgent(logs_dir=Path(td), model_name='anthropic/claude-opus-5-5', arm='candidate', arm_tar='/arm.tar', arm_sha256='b'*64, upstream_model='claude-opus-5-5', base_url=f'http://127.0.0.1:{port}', control_url=f'http://127.0.0.1:{port}/control', wrapper_path=str(wpath), persona_path=str(ppath), workdir='/testbed')",
+      "        ag._container_id = lambda e: 'ctr-claude'",
+      "        ag._check_capabilities = lambda c: None",
+      "        ag._arm_info = {'arm': 'candidate', 'tar_sha256': 'b'*64, 'eval_subject': '1', 'auto_escalate': 'off'}",
+      "        ag._check_network = lambda c: None",
+      "        ag._resolve_auth_env = lambda: {'ANTHROPIC_BASE_URL': f'http://127.0.0.1:{port}'}",
+      "        ag._teardown = lambda c, sid, log, base: {**base, 'close_error': None, 'session': {'ok_responses': 1, 'spent_micros': 1000, 'usage': {'input_tokens': 10, 'output_tokens': 5}}}",
+      "        ctx = sys.modules['harbor.models.agent.context'].AgentContext()",
+      "        os.environ['GSTACK_AUTO_ESCALATE'] = 'on'",
+      "        try:",
+      "            asyncio.run(ag.run('fix bug', _Env(), ctx))",
+      "        finally:",
+      "            os.environ.pop('GSTACK_AUTO_ESCALATE', None)",
+      "        assert opens and opens[0]['model'] == 'claude-opus-5-5' and opens[0]['trial'] == 'trial-1'",
+      "        assert opens[0]['meta']['eval_subject'] == '1' and opens[0]['meta']['auto_escalate'] == 'off'",
+      "        assert ctx.metadata['laneb']['eval_subject'] == '1' and ctx.metadata['laneb']['session'] == 'sid1'",
+      "        sdk_opts = seen_sdk['opts']",
+      "        assert sdk_opts.env['GSTACK_EVAL_SUBJECT'] == '1' and 'GSTACK_AUTO_ESCALATE' not in sdk_opts.env",
+      "        assert 'env -u GSTACK_AUTO_ESCALATE' in Path(sdk_opts.cli_path).read_text()",
+      "        mode['status'] = 409",
+      "        try:",
+      "            asyncio.run(ag.run('fix bug', _Env(), sys.modules['harbor.models.agent.context'].AgentContext()))",
+      "            assert False, 'expected LedgerCapStop on 409'",
+      "        except laneb_agent.LedgerCapStop:",
+      "            pass",
+      "finally:",
+      "    srv.shutdown()",
+      "print('OK')",
+    ].join("\n");
+    const r = Bun.spawnSync(["python3", "-c", py]);
+    if (r.exitCode !== 0) throw new Error(r.stderr.toString() || r.stdout.toString());
+    expect(r.stdout.toString().trim()).toBe("OK");
+  });
+});
+
 describe("pluggable task_set v2 support", () => {
+  const poolIds = (JSON.parse(readFileSync(join(REPO, "quick/laneb/tasks/swerebench-r3a4.json"), "utf8")) as { tasks: { task_id: string }[] }).tasks.map((t) => t.task_id);
   const v2Manifest = (overrides: Record<string, unknown> = {}) => {
-    const run = Array.from({ length: 12 }, (_, i) => (i < 6 ? "golang__go-" : "microsoft__ts-") + (i + 1));
-    const pilot = ["rust-lang__rust-1", "nodejs__node-2", "dotnet__runtime-3"];
-    const strata = Object.fromEntries(run.map((t, i) => [t, i < 6 ? "go" : "ts"]));
-    return { schema: 1, id: "v2", record: "v2", harness_task_set: "swerebench-multilang", area: "multilang-bugfix", run, pilot, strata, look_tasks: 6, parts: 3, ...overrides };
+    const run = poolIds.slice(0, 12);
+    const pilot = poolIds.slice(12, 15);
+    const strata = Object.fromEntries(run.map((t, i) => [t, i < 6 ? "group-a" : "group-b"]));
+    return { schema: 1, id: "v2", record: "v2", harness_task_set: "swerebench-r3a4", area: "multilang-bugfix", run, pilot, strata, look_tasks: 6, parts: 3, ...overrides };
   };
 
-  test("loadTaskSetFile validates v2 manifests and rejects malformed inputs with E_WEEKLY_PIN", () => {
+  test("loadTaskSetFile validates v2 manifests and rejects unsupported harnesses, partial limits, bad part counts, and off-half looks", () => {
     const d = scratch("weekly-v2-");
     const f = join(d, "v2.json");
     writeFileSync(f, JSON.stringify(v2Manifest()));
     const spec = loadTaskSetFile(f);
-    expect([spec.id, spec.record, spec.harnessTaskSet, spec.area, spec.run.length, spec.pilot.length, spec.lookTasks]).toEqual(["v2", "v2", "swerebench-multilang", "multilang-bugfix", 12, 3, 6]);
+    expect([spec.id, spec.record, spec.harnessTaskSet, spec.area, spec.run.length, spec.pilot.length, spec.lookTasks, spec.parts, spec.mddPoints]).toEqual(["v2", "v2", "swerebench-r3a4", "multilang-bugfix", 12, 3, 6, 3, 18.2]);
     expect(spec.sha256).toHaveLength(64);
+    expect([plannedMddPoints(130), plannedMddPoints(120), plannedMddPoints(12)]).toEqual([5.5, 5.8, 18.2]);
 
     const bad = (name: string, obj: unknown) => { const p = join(d, name + ".json"); writeFileSync(p, JSON.stringify(obj)); return () => loadTaskSetFile(p); };
     expect(bad("schema", v2Manifest({ schema: 2 }))).toThrow(/E_WEEKLY_PIN/);
-    expect(bad("dup", v2Manifest({ run: ["a__b-1", "a__b-1"] }))).toThrow(/duplicate/);
-    expect(bad("badid", v2Manifest({ run: ["not-owner-repo"] }))).toThrow(/owner__repo-N/);
-    expect(bad("overlap", v2Manifest({ pilot: ["golang__go-1"] }))).toThrow(/pilot task appears in run/);
-    expect(bad("stratum", v2Manifest({ strata: { "unknown__task-9": "go" } }))).toThrow(/not in run/);
+    expect(bad("harness", v2Manifest({ harness_task_set: "swerebench-multilang" }))).toThrow(/E_WEEKLY_PIN.*harness_task_set/);
+    expect(bad("unknown-pool-task", v2Manifest({ run: [...poolIds.slice(0, 11), "unknown__notinpool-99"] }))).toThrow(/not in swerebench-r3a4's pool/);
+    expect(bad("dup", v2Manifest({ run: [poolIds[0], poolIds[0], poolIds[1], poolIds[2]] }))).toThrow(/duplicate/);
+    expect(bad("badid", v2Manifest({ run: ["not-owner-repo", poolIds[0], poolIds[1]] }))).toThrow(/owner__repo-N/);
+    expect(bad("overlap", v2Manifest({ pilot: [poolIds[0]] }))).toThrow(/pilot task appears in run/);
+    expect(bad("stratum", v2Manifest({ strata: { "unknown__task-9": "group-a" } }))).toThrow(/not in run/);
+    expect(bad("parts1", v2Manifest({ parts: 1 }))).toThrow(/parts must be 3/);
+    expect(bad("parts2", v2Manifest({ parts: 2 }))).toThrow(/parts must be 3/);
+    expect(bad("look-off-half", v2Manifest({ look_tasks: 4 }))).toThrow(/look_tasks must be floor/);
+    expect(bad("empty-max-ungraded", v2Manifest({ max_ungraded: {} }))).toThrow(/max_ungraded\.candidate/);
+    expect(bad("partial-max-ungraded", v2Manifest({ max_ungraded: { candidate: 6, stable: 6 } }))).toThrow(/max_ungraded\.none/);
+    expect(bad("bad-max-dropped", v2Manifest({ max_dropped: -1 }))).toThrow(/max_dropped/);
+    expect(bad("bad-mdd", v2Manifest({ mdd_points: 0 }))).toThrow(/mdd_points/);
     expect(() => taskSetOf({ task_set: "v2", task_set_file: null })).toThrow(/E_WEEKLY_PIN/);
     expect(() => taskSetOf({ task_set: "v2", task_set_file: f, task_set_sha256: "0".repeat(64) })).toThrow(/does not match/);
   });
 
-  test("profileFor, reading, weekRecord, and CLI report work end-to-end on a v2 manifest with strata", async () => {
-    const d = scratch("weekly-v2-e2e-"), manifestPath = join(d, "v2.json");
+  test("reading refuses 0/1-pair verdicts and drops strata with fewer than 2 graded paired tasks", () => {
+    const d = scratch("weekly-v2-guards-"), f = join(d, "v2.json");
+    const m = v2Manifest({ max_ungraded: { candidate: 36, stable: 36, none: 12 } });
+    writeFileSync(f, JSON.stringify(m));
+    const spec = loadTaskSetFile(f);
+    // Zero graded sessions must return INCOMPLETE even with permissive max_ungraded
+    const empty = reading({ rows: [], run: spec.run, dropped: [], seed: 1, model: "opus", taskSet: spec, incomplete: [], flags: [], stoppedAt: null });
+    expect(empty.verdict).toBe("INCOMPLETE");
+    expect(empty.incomplete_reason).toContain("fewer than two paired tasks");
+
+    // Stratum "group-a" has only 1 graded task while "group-b" has all 6: group-a must be omitted (no null bounds)
+    const rows = m.run.flatMap((t, idx) => {
+      if (idx > 0 && idx < 6) return [];
+      return [
+        ...Array.from({ length: 3 }, (_, k) => mkRow(t, "candidate", { trial: t + "_c" + k, pass: true, reward: 1 })),
+        ...Array.from({ length: 3 }, (_, k) => mkRow(t, "stable", { trial: t + "_s" + k, pass: true, reward: 1 })),
+        mkRow(t, "none", { trial: t + "_n", pass: true, reward: 1 }),
+      ];
+    });
+    const r = reading({ rows, run: spec.run, dropped: [], seed: 1, model: "opus", taskSet: spec, incomplete: [], flags: [], stoppedAt: null });
+    expect(r.verdict).toBe("NO_CHANGE");
+    expect(r.strata.map((s) => s.name)).toEqual(["group-b"]);
+    const rec = weekRecord([{ model: "opus", r }], {
+      week: "2026-W50", candidate: "c".repeat(40), stable: { tag: "v1", sha: "s".repeat(40) },
+      window: { start: "2026-12-11T22:00:00Z", end: "2026-12-12T04:00:00Z" }, results_check: "pass", results: "https://example.invalid", run: "https://example.invalid",
+      task_set: spec.record, area: spec.area, mdd_points: spec.mddPoints,
+    });
+    expect(rec.mdd_points).toBe(18.2);
+    expect(rec.areas.every((a) => Number.isFinite(a.lo) && Number.isFinite(a.hi))).toBe(true);
+    expect(rec.areas.map((a) => a.name)).toEqual(["multilang-bugfix", "group-b"]);
+  });
+
+  test("profileFor, archived task-set.json, teardownProfileFor, pilot v2 binding, reading, weekRecord, and CLI report work end-to-end", async () => {
+    const d = scratch("weekly-v2-e2e-"), manifestPath = join(d, "task-set.json");
     const m = v2Manifest();
     writeFileSync(manifestPath, JSON.stringify(m));
     const spec = loadTaskSetFile(manifestPath);
-    const w: WeekFile = {
+    const wOnDisk: WeekFile = {
       date: "2026-12-11", base: "ws-2026-12-11", seed: weekSeed("2026-12-11"), candidate: "c".repeat(40), stable: "s".repeat(40), stable_tag: "v1.108.0.0",
       start: "2026-12-11T22:00:00Z", decision: { kind: "run", stable: { tag: "v1.108.0.0", sha: "s".repeat(40) } } as WeekFile["decision"], held: null,
       dropped: [], setup_failed: [], contamination: {}, contamination_searched: ["candidate", "stable"],
       smoke: { rig: [], flag: null, detail: [] }, arms: { pass: true, tars: TARS, skill_routing: { candidate: "off", stable: "off" } },
       look: { stop: null, at: "2026-12-12T00:00:00Z" }, models: ["opus"],
-      task_set: "v2", task_set_file: manifestPath, task_set_sha256: spec.sha256,
+      task_set: "v2", task_set_file: "task-set.json", task_set_sha256: spec.sha256,
     };
+    writeFileSync(join(d, "week.json"), JSON.stringify(wOnDisk));
+    const w = readWeek(d);
     const prof = profileFor("ws-2026-12-11-1", w);
-    expect(String(prof.items["ws-2026-12-11-1"]!.taskSet)).toBe("swerebench-multilang");
+    expect(prof.items["ws-2026-12-11-1"]!.taskSet).toBe("swerebench-r3a4");
     const inputs: Record<string, string> = {};
     const parts = prof.parts("ws-2026-12-11-1", () => "", inputs);
     expect(inputs["week:task_set"]).toBe("v2");
     expect(inputs["week:task_set_sha256"]).toBe(spec.sha256!);
     expect(parts.map((p) => p.name)).toEqual(["smoke", "s390-1"]);
 
-    // Go stratum regresses (candidate fails all, stable passes all), TS stratum ties
+    // Teardown profile stays independent of external task-set manifests
+    const td = teardownProfileFor("ws-2026-12-11-1", "swerebench-r3a4");
+    expect(td.items["ws-2026-12-11-1"]!.taskSet).toBe("swerebench-r3a4");
+
+    // Pilot v2 binding: profileFor with pilotTaskSet schedules v2 pilot tasks and records manifest sha256
+    const pilotInputs: Record<string, string> = {};
+    const pilotProf = profileFor("weekly-pilot", null, REPO, d, { task_set: "v2", task_set_file: "task-set.json", task_set_sha256: spec.sha256 });
+    const pilotParts = pilotProf.parts("weekly-pilot", () => "", pilotInputs);
+    expect(pilotParts[0]!.rects[0]!.tasks.slice().sort()).toEqual(m.pilot.slice().sort());
+    expect(pilotInputs["week:task_set"]).toBe("v2");
+    expect(pilotInputs["week:task_set_sha256"]).toBe(spec.sha256!);
+
+    // group-a stratum regresses (candidate fails all, stable passes all), group-b stratum ties
     const rows = m.run.flatMap((t, idx) => [
       ...Array.from({ length: 3 }, (_, k) => mkRow(t, "candidate", { trial: t + "_c" + k, pass: idx >= 6, reward: idx >= 6 ? 1 : 0 })),
       ...Array.from({ length: 3 }, (_, k) => mkRow(t, "stable", { trial: t + "_s" + k, pass: true, reward: 1 })),
@@ -423,25 +670,27 @@ describe("pluggable task_set v2 support", () => {
 
     const r = reading({ rows, run: spec.run, dropped: [], seed: w.seed, model: "opus", taskSet: spec, incomplete: [], flags: [], stoppedAt: null });
     expect(r.verdict).toBe("HOLD");
-    expect(r.strata.map((s) => s.name)).toEqual(["go", "ts"]);
-    expect(r.flags.some((f) => f.startsWith("area go:"))).toBe(true);
+    expect(r.mdd_points).toBe(18.2);
+    expect(r.strata.map((s) => s.name)).toEqual(["group-a", "group-b"]);
+    expect(r.flags.some((f) => f.startsWith("area group-a:"))).toBe(true);
     expect(r.flags.some((f) => f.startsWith("area multilang-bugfix:"))).toBe(true);
 
-    // End-to-end CLI plan and report on v2 work dir
-    writeFileSync(join(d, "week.json"), JSON.stringify(w));
+    // End-to-end CLI plan and report on v2 work dir using archived relative task-set.json
     expect(await main(["plan", d])).toBe(0);
     const tablePath = join(d, "table.jsonl"), outDir = join(d, "out");
     writeFileSync(tablePath, rows.map((x) => JSON.stringify(x)).join("\n") + "\n");
     expect(await main(["report", tablePath, d, "--out", outDir])).toBe(0);
     const written = JSON.parse(readFileSync(join(outDir, "weekly.json"), "utf8"));
     expect(written.task_set).toBe("v2");
+    expect(written.mdd_points).toBe(18.2);
     expect(written.verdict).toBe("INCOMPLETE"); // no gstack-clone results_check in scratch dir
     const recV2 = weekRecord([{ model: "opus", r }], {
       week: "2026-W50", candidate: w.candidate, stable: { tag: w.stable_tag, sha: w.stable },
       window: { start: w.start, end: "2026-12-12T04:00:00Z" }, results_check: "pass", results: "https://example.invalid", run: "https://example.invalid",
-      task_set: spec.record, area: spec.area,
+      task_set: spec.record, area: spec.area, mdd_points: spec.mddPoints,
     });
     expect(recV2.task_set).toBe("v2");
-    expect(recV2.areas.map((a) => a.name)).toEqual(["multilang-bugfix", "go", "ts"]);
+    expect(recV2.mdd_points).toBe(18.2);
+    expect(recV2.areas.map((a) => a.name)).toEqual(["multilang-bugfix", "group-a", "group-b"]);
   });
 });

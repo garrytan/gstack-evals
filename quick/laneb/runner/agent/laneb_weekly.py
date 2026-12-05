@@ -14,12 +14,15 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
+import subprocess
 import tempfile
 import time
 import uuid
 from pathlib import Path
 
 import laneb_agent
+import laneb_codex
 from laneb_agent import LanebInfraError
 from laneb_b2_codex import LanebB2CodexAgent
 from laneb_hooks import LanebHooksAgent
@@ -270,7 +273,32 @@ class LanebWeeklyCodexAgent(LanebB2CodexAgent):
     def _codex_exec(self, container: str, argv: list[str], secret: dict, plain: dict, stdin: str, n: int, evdir: Path) -> dict | None:
         safe_plain = enforce_eval_subject_env(plain)
         safe_secret = {k: v for k, v in secret.items() if k != AUTO_ESCALATE_ENV}
-        return super()._codex_exec(container, argv, safe_secret, safe_plain, stdin, n, evdir)
+        workdir = ["-w", self.options.workdir] if self.options.workdir else []
+        forward = [x for k in safe_secret for x in ("-e", k)] + [x for k, v in safe_plain.items() for x in ("-e", f"{k}={v}")]
+        cmd = ["docker", "exec", "-i", *workdir, *forward, container, "env", "-u", AUTO_ESCALATE_ENV, self.options.codex_bin, *argv]
+        host = {k: v for k, v in os.environ.items() if k in laneb_codex.DOCKER_ENV}
+        events = []
+        with self._lock:
+            if self._stop.is_set():
+                return None
+            err = (evdir / "codex-stderr.log").open("ab")
+            proc = self._proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, env={**host, **safe_secret})
+        with err, (evdir / "codex-events.jsonl").open("a") as out:
+            try:
+                stdout, _ = proc.communicate(stdin.encode())
+            except (OSError, ValueError):
+                stdout = b""
+                proc.wait()
+            for line in stdout.decode(errors="replace").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                events.append(ev)
+                out.write(json.dumps({"exec": n, **ev}) + "\n")
+        return {**laneb_codex.exec_result(events), "exit": proc.returncode, "stopped": self._stop.is_set(), "exec": n}
 
     def _run_codex(self, container: str, prompt: str, token: str, evdir: Path, log) -> dict:
         # Validate codex_env before any exec runs so a non-"1" GSTACK_EVAL_SUBJECT override fails fast.

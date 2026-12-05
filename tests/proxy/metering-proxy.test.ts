@@ -694,7 +694,7 @@ describe("OpenRouter route", () => {
     expect(routable("openrouter", `${PARTICLE}:online`)).toBe(false);
     expect(routable("openrouter", "claude-opus-5-5")).toBe(false);
     expect(routable("gemini", "gemini-4-argon")).toBe(false);
-    expect(Object.keys(CHAT_PRICES).filter(id => id.startsWith("openrouter:"))).toEqual([`openrouter:${PARTICLE}`, `openrouter:${DEEPSEEK}`, "openrouter:openai/gpt-6.1-sol", "openrouter:google/gemini-4-argon", "openrouter:google/gemini-4-carbon", "openrouter:google/gemini-4-neon", "openrouter:x-ai/grok-4.7", "openrouter:deepseek/deepseek-v4-pro", "openrouter:meta/muse-spark-1.3", "openrouter:moonshotai/kimi-k3.1-pro"]);
+    expect(Object.keys(CHAT_PRICES).filter(id => id.startsWith("openrouter:"))).toEqual([`openrouter:${PARTICLE}`, `openrouter:${DEEPSEEK}`, "openrouter:openai/gpt-6.1-sol", "openrouter:google/gemini-4-argon", "openrouter:google/gemini-4-carbon", "openrouter:google/gemini-4-neon", "openrouter:google/gemini-4-neon-20261118", "openrouter:x-ai/grok-4.7", "openrouter:deepseek/deepseek-v4-pro", "openrouter:meta/muse-spark-1.3", "openrouter:moonshotai/kimi-k3.1-pro"]);
   });
 
   // Value: protects=Claude Code's token counts on OpenRouter's Messages route are answered by the proxy, as Lane B's proxy answers them, instead of refused into review-units' degraded share, and still pass the slot's model check; fails_when=a count is refused, sent upstream, reserved or charged, or a model off the slot gets a count; why_new=GST-1019 (GEVA-89: all 106 of particle-1's refusals were token counts); seam=forward's estimate route; no_claim=how Claude Code uses the count
@@ -727,6 +727,7 @@ describe("OpenRouter route", () => {
   const ARGON = "google/gemini-4-argon";
   const CARBON = "google/gemini-4-carbon";
   const NEON = "google/gemini-4-neon";
+  const NEON_PINNED = "google/gemini-4-neon-20261118";
   const GROK = "x-ai/grok-4.7";
   const DEEPSEEK_PRO = "deepseek/deepseek-v4-pro";
   const MUSE_SPARK = "meta/muse-spark-1.3";
@@ -766,7 +767,8 @@ describe("OpenRouter route", () => {
   // Value: protects=every OpenRouter model but Argon and Carbon routes exactly as before the image price fix; fails_when=the fix changes max_price, its key order or any other routing byte for a row that lists no image price; why_new=the Argon fix touches the routing every OpenRouter call shares; seam=openRouterRouting and the proxy's outgoing body; no_claim=OpenRouter's live filtering
   test("every OpenRouter row but Argon, Carbon and Neon lists no image price and sends main's routing bytes, Sol, particle-1, DeepSeek and Grok included", async () => {
     const rows = Object.entries(CHAT_PRICES).filter(([id]) => id.startsWith("openrouter:")).map(([id, row]) => [id.slice("openrouter:".length), row] as const);
-    const others = rows.filter(([id]) => id !== ARGON && id !== CARBON && id !== NEON);
+    const others = rows.filter(([id]) => id !== ARGON && id !== CARBON && id !== NEON && id !== NEON_PINNED);
+    expect(JSON.stringify(openRouterRouting(CHAT_PRICES[`openrouter:${NEON_PINNED}`]!))).toBe('{"only":["google-vertex/global"],"allow_fallbacks":false,"zdr":true,"data_collection":"deny","max_price":{"prompt":3,"completion":15,"request":0,"image":0.000003}}');
     expect(others.map(([id]) => id).sort()).toEqual(Object.keys(MAIN_ROUTING).sort());
     for (const [id, row] of others) {
       expect(row.image).toBeUndefined();

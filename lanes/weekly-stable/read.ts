@@ -39,6 +39,8 @@ export type WeeklyRow = Omit<B1Row, "arm"> & {
   started?: boolean;
   /** Sol only: why its proxy request log can't be read (a torn line), so the session's metered efforts are unknown. */
   meter_error?: string;
+  /** Verified reasoning effort for Sol sessions (recorded at table build time so records never stamp the wrong effort). */
+  effort?: string;
 };
 const CLAUDE_AGENT_NAMES: ReadonlySet<string> = new Set(["laneb-claude-code", WEEKLY_CLAUDE_AGENT.name]);
 const CODEX_AGENT_NAMES: ReadonlySet<string> = new Set([CODEX_AGENT.name, WEEKLY_CODEX_AGENT.name]);
@@ -107,6 +109,7 @@ export function codexWeeklyRow(dir: string, ctx: WeeklyRowCtx): WeeklyRow | null
     listing: listed === null ? null : listed.includes("gstack"), listed: listed === null ? null : listed.length,
     hook_events: hook === null ? null : hook.event === null ? 0 : hook.lines, routed: hook === null ? null : hook.named,
     skill_calls: calls, skill_reads: calls.length,
+    effort: wantEffort,
     ...(ctx.meterError && outcome !== "cap_stop" ? { meter_error: ctx.meterError } : {}),
   };
 }
@@ -188,7 +191,8 @@ export function buildWeeklyTable(cfg: B1TableConfig & { requests?: string[]; exp
     try { for (const [t, e] of meteredEfforts([q])) metered.set(t, new Set([...(metered.get(t) ?? []), ...e])); }
     catch (e) { const m = (e as Error).message; if (!m.startsWith("E_B2_TABLE ")) throw e; torn.set(q, "the proxy's request log is torn (" + m.slice("E_B2_TABLE ".length) + ")"); }
   }
-  const loose = (cfg.requests ?? []).map((p) => torn.get(realpathSync(p))).find(Boolean) ?? null;
+  const owned = new Set(cfg.jobs.map((j) => ownLog(realpathSync(j.dir))).filter((x): x is string => x !== null));
+  const loose = (cfg.requests ?? []).map((p) => realpathSync(p)).filter((p) => !owned.has(p)).map((p) => torn.get(p)).find(Boolean) ?? null;
   for (const job of cfg.jobs) {
     const real = realpathSync(job.dir);
     if (jobs.has(real)) continue;
@@ -311,13 +315,15 @@ export function look(all: WeeklyRow[], run: string[], dropped: string[], model: 
 
 // ---- The week's verdict and record.
 export type Verdict = "HOLD" | "GAIN" | "NO_CHANGE" | "INCOMPLETE";
-export type ReadingTaskSet = Pick<TaskSetSpec, "record" | "area" | "strata" | "lookTasks" | "maxDropped" | "maxUngraded">;
+export type ReadingTaskSet = Pick<TaskSetSpec, "record" | "area" | "strata" | "lookTasks" | "maxDropped" | "maxUngraded"> & { mddPoints?: number };
 export type WeekInput = {
   rows: WeeklyRow[]; run: string[]; dropped: string[]; seed: number;
   /** The model this reading is for; its rows only are read. Opus when not given. */
   model?: ModelKey;
   /** Optional task-set parameters for pluggable v2 task sets; defaults to frozen v1 (S390). */
   taskSet?: ReadingTaskSet;
+  /** Expected Sol reasoning effort bound to the resolved week; mismatched or mixed row efforts mark Sol INCOMPLETE. */
+  expectedEffort?: string;
   /** Reasons the week is INCOMPLETE before any reading. */
   incomplete: string[];
   /** FLAG lines decided outside the reading: an exposure change the smoke saw, a bridge week. */
@@ -329,23 +335,30 @@ const pts = (x: number) => 100 * x;
 const f1 = (x: number) => (x >= 0 ? "+" : "") + x.toFixed(1);
 /** The week's reading. After a stop at the look, every count and statistic reads only the look's tasks. */
 export function reading(w: WeekInput) {
+  const model = w.model ?? "opus";
   const lookTasks = w.taskSet?.lookTasks ?? S390.look.tasks;
   const maxDropped = w.taskSet?.maxDropped ?? S390.maxDropped;
   const maxUngraded = w.taskSet?.maxUngraded ?? S390.maxUngraded;
+  const mddPoints = w.taskSet?.mddPoints ?? S390.mddPoints;
   const area = w.taskSet?.area ?? TASK_SET.area;
   const early = w.stoppedAt !== null, kept = w.run.slice(0, early ? lookTasks : w.run.length).filter((t) => !w.dropped.includes(t)), why = [...w.incomplete], flags = [...w.flags];
-  const rows = ofModel(w.rows, w.model ?? "opus").filter((r) => kept.includes(r.task));
+  const rows = ofModel(w.rows, model).filter((r) => kept.includes(r.task));
   if (w.dropped.length > maxDropped) why.push("the contamination check dropped " + w.dropped.length + " tasks, more than " + maxDropped);
   const torn = rows.filter((r) => r.meter_error).length;
   if (torn) why.push("a proxy request log is torn, so " + torn + " session" + (torn === 1 ? "'s" : "s'") + " metered efforts can't be checked");
   const capStop = rows.some((r) => r.outcome === "cap_stop");
   if (capStop) why.push("a ledger item hit a cap stop");
+  const effs = model === "sol" ? [...new Set(rows.filter((r) => r.outcome === "graded" && r.effort).map((r) => r.effort!))] : [];
+  if (model === "sol" && effs.length > 1) why.push("Sol sessions mixed reasoning efforts (" + effs.join(", ") + ")");
+  else if (model === "sol" && w.expectedEffort && effs.length === 1 && effs[0] !== w.expectedEffort) why.push("Sol sessions ran at effort " + effs[0] + ", not " + w.expectedEffort);
+  const effort = model === "sol" ? (effs[0] ?? w.expectedEffort ?? MODELS.sol.effort) : MODELS[model].effort;
   const totalKept = w.run.filter((t) => !w.dropped.includes(t)).length;
   const share = totalKept ? kept.length / totalKept : 1;
   const ungraded = Object.fromEntries(WEEKLY_ARM_NAMES.map((a) => [a, kept.reduce((x, t) => x + Math.max(0, WEEKLY_ARMS[a].sessions - gradedOf(rows, t, a).length), 0)])) as Record<WeeklyArm, number>;
   for (const a of WEEKLY_ARM_NAMES) { const max = Math.floor(maxUngraded[a] * (early ? share : 1)); if (ungraded[a] > max) why.push(a + " has " + ungraded[a] + " of " + kept.length * WEEKLY_ARMS[a].sessions + " sessions ungraded, more than " + max); }
   const bound = early ? S390.look.z : S390.zEnd;
   const stat = clusterStat(pairsOf(rows, kept), bound);
+  if (stat.tasks < 2 || !Number.isFinite(stat.lo) || !Number.isFinite(stat.hi)) why.push("fewer than two paired tasks graded (" + stat.tasks + "), so no interval can be estimated");
   const none = vsNone(rows, kept), cost = costRatio(rows, kept, w.seed);
   const safety = Object.fromEntries(WEEKLY_ARM_NAMES.map((a) => [a, rows.filter((r) => r.arm === a && r.safety_stop).length])) as Record<WeeklyArm, number>;
   const strata: { name: string; stat: Stat }[] = [];
@@ -353,13 +366,16 @@ export function reading(w: WeekInput) {
     const names = [...new Set(kept.map((t) => w.taskSet!.strata![t]).filter((x): x is string => !!x))].sort();
     for (const name of names) {
       const sub = kept.filter((t) => w.taskSet!.strata![t] === name);
-      if (sub.length > 1) strata.push({ name, stat: clusterStat(pairsOf(rows, sub), bound) });
+      if (sub.length > 1) {
+        const st = clusterStat(pairsOf(rows, sub), bound);
+        if (st.tasks >= 2 && Number.isFinite(st.lo) && Number.isFinite(st.hi)) strata.push({ name, stat: st });
+      }
     }
   }
   let verdict: Verdict = why.length ? "INCOMPLETE" : beyond(stat.d, stat.se, stat.bound) ?? "NO_CHANGE";
   if (!why.length && early && verdict !== w.stoppedAt) why.push("the look stopped for " + w.stoppedAt + " but the rows read " + verdict), verdict = "INCOMPLETE";
   if (verdict !== "INCOMPLETE") {
-    if (stat.d <= -S390.mddPoints / 100 && stat.lo < 0 && stat.hi > 0) flags.push("candidate minus stable is " + f1(pts(stat.d)) + " points, at or below minus the planned MDD of " + S390.mddPoints + ", while its interval crosses 0");
+    if (stat.d <= -mddPoints / 100 && stat.lo < 0 && stat.hi > 0) flags.push("candidate minus stable is " + f1(pts(stat.d)) + " points, at or below minus the planned MDD of " + mddPoints + ", while its interval crosses 0");
     if (none.hi < 0) flags.push("candidate minus none is " + f1(pts(none.diff)) + " points [" + f1(pts(none.lo)) + ", " + f1(pts(none.hi)) + "], wholly below 0");
     if (cost && cost.lo > 1 && cost.ratio >= S390.costFlag) flags.push("the candidate costs " + cost.ratio.toFixed(2) + "x stable [" + cost.lo.toFixed(2) + ", " + cost.hi.toFixed(2) + "] per session");
     if (Math.abs(safety.candidate - safety.stable) >= S390.safetyFlag) flags.push("provider safety stops: candidate " + safety.candidate + ", stable " + safety.stable);
@@ -367,13 +383,13 @@ export function reading(w: WeekInput) {
     for (const st of strata) if (st.stat.hi < 0) flags.push("area " + st.name + ": " + f1(pts(st.stat.d)) + " points [" + f1(pts(st.stat.lo)) + ", " + f1(pts(st.stat.hi)) + "], wholly below 0");
   }
   if (capStop && cost) flags.push("the cost ratio covers only the tasks that finished before the cap stop, which lean toward cheaper sessions");
-  return { model: w.model ?? "opus", area, verdict, incomplete_reason: why.length ? why.join("; ") : null, stopped_early: early, stat, strata, none, cost, safety, ungraded, flags, kept: kept.length };
+  return { model, area, effort, mdd_points: mddPoints, verdict, incomplete_reason: why.length ? why.join("; ") : null, stopped_early: early, stat, strata, none, cost, safety, ungraded, flags, kept: kept.length };
 }
 export type Reading = ReturnType<typeof reading>;
 
-export type RecordInput = { week: string; candidate: string; stable: { tag: string; sha: string }; window: { start: string; end: string }; results_check: string; results: string; run: string; supersedes?: string | null; task_set?: string; area?: string };
+export type RecordInput = { week: string; candidate: string; stable: { tag: string; sha: string }; window: { start: string; end: string }; results_check: string; results: string; run: string; supersedes?: string | null; task_set?: string; area?: string; mdd_points?: number; sol_effort?: string | null };
 /** One model's part of a week's record: its reading, or null when nothing was read (its verdict and reason given). */
-export type ModelReading = { model: ModelKey; r: Reading | null; verdict?: Verdict; reason?: string | null };
+export type ModelReading = { model: ModelKey; r: Reading | null; verdict?: Verdict; reason?: string | null; effort?: string | null };
 /** The week's verdict from its models' (GStack Minder's Q4 and section 3): HOLD when any model is HOLD; otherwise read only
  *  the models that are not INCOMPLETE, GAIN when one of them is GAIN and NO CHANGE when none is; INCOMPLETE only when every
  *  model is. One model's INCOMPLETE never makes another's INCOMPLETE. */
@@ -404,16 +420,20 @@ export function weekRecord(input: Reading | null | ModelReading[], o: RecordInpu
     ...(multi && top !== "INCOMPLETE" ? each.filter((x) => x.v === "INCOMPLETE").map((x) => id(x.model) + " INCOMPLETE: " + (x.why ?? "no reason recorded")) : []),
     ...(each.some((x) => x.model === "sol") ? [] : [SOL_LINE]),
   ];
-  const modelMeta = (m: ModelKey) => ({
-    host: MODELS[m].host,
-    ...(MODELS[m].effort ? { effort: MODELS[m].effort } : {}),
-    ...(MODELS[m].providerPin ? { route: MODELS[m].route, provider: MODELS[m].providerPin } : {}),
-  });
+  const modelMeta = (x: ModelReading) => {
+    const eff = x.r?.effort ?? x.effort ?? (x.model === "sol" ? (o.sol_effort ?? MODELS.sol.effort) : MODELS[x.model].effort);
+    return {
+      host: MODELS[x.model].host,
+      ...(eff ? { effort: eff } : {}),
+      ...(MODELS[x.model].providerPin ? { route: MODELS[x.model].route, provider: MODELS[x.model].providerPin } : {}),
+    };
+  };
+  const mddPoints = o.mdd_points ?? ran.find((x) => x.r?.mdd_points !== undefined)?.r!.mdd_points ?? S390.mddPoints;
   return {
     schema: RECORD.schema, week: o.week, task_set: o.task_set ?? TASK_SET.record, candidate: { sha: o.candidate }, stable: o.stable, window: o.window, verdict: top,
-    mdd_points: S390.mddPoints, interval: RECORD.interval,
-    models: Object.fromEntries(ran.map((x) => [id(x.model), { ...modelMeta(x.model), n: x.r!.stat.n, d: pts(x.r!.stat.d), lo: pts(x.r!.stat.lo), hi: pts(x.r!.stat.hi), vs_none: { d: pts(x.r!.none.diff), lo: pts(x.r!.none.lo), hi: pts(x.r!.none.hi) } }])),
-    model_verdicts: Object.fromEntries(each.map((x) => [id(x.model), { ...modelMeta(x.model), verdict: x.v, incomplete_reason: x.v === "INCOMPLETE" ? x.why : null, stopped_early: x.r?.stopped_early ?? false, realized: x.ran ? realized(x.r!) : null }])),
+    mdd_points: mddPoints, interval: RECORD.interval,
+    models: Object.fromEntries(ran.map((x) => [id(x.model), { ...modelMeta(x), n: x.r!.stat.n, d: pts(x.r!.stat.d), lo: pts(x.r!.stat.lo), hi: pts(x.r!.stat.hi), vs_none: { d: pts(x.r!.none.diff), lo: pts(x.r!.none.lo), hi: pts(x.r!.none.hi) } }])),
+    model_verdicts: Object.fromEntries(each.map((x) => [id(x.model), { ...modelMeta(x), verdict: x.v, incomplete_reason: x.v === "INCOMPLETE" ? x.why : null, stopped_early: x.r?.stopped_early ?? false, realized: x.ran ? realized(x.r!) : null }])),
     areas: ran.flatMap((x) => [
       { name: o.area ?? x.r!.area ?? TASK_SET.area, model: id(x.model), d: pts(x.r!.stat.d), lo: pts(x.r!.stat.lo), hi: pts(x.r!.stat.hi) },
       ...(x.r!.strata ?? []).map((st) => ({ name: st.name, model: id(x.model), d: pts(st.stat.d), lo: pts(st.stat.lo), hi: pts(st.stat.hi) })),

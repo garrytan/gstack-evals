@@ -38,7 +38,7 @@ export function weeklyCodexSession(gstack: boolean, effort: string = MODELS.sol.
 }
 
 /** One Lane B agent entry rewritten to the unpinned eval-subject-immune weekly Codex agent for a weekly Sol arm. */
-export function codexAgent(agent: { name: string; import_path: string; kwargs: Record<string, unknown> }, manifest: Manifest) {
+export function codexAgent(agent: { name: string; import_path: string; kwargs: Record<string, unknown> }, manifest: Manifest, effort: string = MODELS.sol.effort) {
   const k = agent.kwargs, a = armOfLabel(String(k.arm ?? ""));
   if (!a || a.model !== "sol") return prepErr("job.json names arm " + JSON.stringify(k.arm) + ", not one of the weekly Sol arms");
   const extra = Object.keys(k).filter((x) => !KEEP.includes(x) && !DROP.includes(x));
@@ -46,7 +46,7 @@ export function codexAgent(agent: { name: string; import_path: string; kwargs: R
   if (k.told_skill) prepErr(k.arm + " is told skill " + JSON.stringify(k.told_skill) + "; no weekly arm types a skill");
   const gstack = a.arm !== "none";
   if (gstack && !manifest.gstack?.sha) prepErr(k.arm + "'s manifest pins no gstack sha");
-  const s = weeklyCodexSession(gstack);
+  const s = weeklyCodexSession(gstack, effort);
   return {
     ...agent, name: WEEKLY_CODEX_AGENT.name, import_path: WEEKLY_CODEX_AGENT.import_path,
     kwargs: {
@@ -70,12 +70,14 @@ export function claudeAgent(agent: { name: string; import_path: string; kwargs: 
 }
 
 /** Rewrite a prepared weekly run dir for any wing: dynamic proxy.json from prices.ts, eval-subject-immune weekly agents, and manifest metadata. */
-export function weeklyRun(run: string, model: ModelKey, manifests = join(REPO, "quick/laneb", WEEKLY.armManifests)) {
+export function weeklyRun(run: string, model: ModelKey, manifests = join(REPO, "quick/laneb", WEEKLY.armManifests), solEffort?: string) {
+  const solEff = solEffort ?? process.env.WEEKLY_SOL_EFFORT ?? MODELS.sol.effort;
+  const effort = model === "sol" ? solEff : MODELS[model].effort;
   const proxyJson = JSON.stringify(weeklyProxyConfig(model), null, 2) + "\n";
   writeFileSync(join(run, "proxy.json"), proxyJson);
   const job = JSON.parse(readFileSync(join(run, "job.json"), "utf8"));
   if (model === "sol") {
-    job.agents = job.agents.map((x: any) => codexAgent(x, JSON.parse(readFileSync(join(manifests, String(x.kwargs?.arm) + ".json"), "utf8"))));
+    job.agents = job.agents.map((x: any) => codexAgent(x, JSON.parse(readFileSync(join(manifests, String(x.kwargs?.arm) + ".json"), "utf8")), solEff));
   } else {
     job.agents = job.agents.map((x: any) => claudeAgent(x, model));
   }
@@ -90,7 +92,7 @@ export function weeklyRun(run: string, model: ModelKey, manifests = join(REPO, "
     host: M.host,
     route: M.route,
     ...(M.providerPin ? { provider: M.providerPin } : {}),
-    effort: M.effort,
+    effort,
     agent: agentImport,
     eval_subject_immunity: true,
     auto_escalate: "off",
@@ -105,7 +107,7 @@ export function weeklyRun(run: string, model: ModelKey, manifests = join(REPO, "
       codex: CODEX.version,
       codex_bin: CODEX_BIN,
       model: MODELS.sol.id,
-      effort: MODELS.sol.effort,
+      effort,
       question_reply_sha256: sha256(QUESTION_REPLY),
     };
   }

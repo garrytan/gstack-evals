@@ -26,7 +26,7 @@ export const TASK_SET_IDS = ["v1", "v2"] as const;
 export const isTaskSetId = (x: string): x is TaskSetId => (TASK_SET_IDS as readonly string[]).includes(x);
 export const TASK_SETS = {
   v1: { id: "v1" as const, name: TASK_SET.name, record: "v1" as const, area: TASK_SET.area, tasks: 130, pilot: 3, lookTasks: 65, maxDropped: 13, maxUngraded: { candidate: 39, stable: 39, none: 13 } },
-  v2: { id: "v2" as const, name: "weekly-v2-multilang", record: "v2" as const, area: "multilang-bugfix", tasks: 120, pilot: 3, lookTasks: 60, maxDropped: 12, maxUngraded: { candidate: 36, stable: 36, none: 12 } },
+  v2: { id: "v2" as const, name: "swerebench-r3a4", record: "v2" as const, area: "multilang-bugfix", tasks: 120, pilot: 3, lookTasks: 60, maxDropped: 12, maxUngraded: { candidate: 36, stable: 36, none: 12 } },
 } as const;
 
 // Unpinned weekly-stable Harbor agents (quick/laneb/runner/agent/laneb_weekly.py) enforcing eval-subject immunity
