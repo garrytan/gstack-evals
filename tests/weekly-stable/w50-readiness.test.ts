@@ -3787,6 +3787,19 @@ describe("PR #529 Pass-2 deferred guards and v2 end-to-end pipeline", () => {
 
       const expectedPreLine = `RUN ${multiLangPreTaskSetupScript("/testbed")}`;
       const expectedPostLine = `RUN ${multiLangPostTaskSetupScript()}`;
+      // Without TASK_SETUP (including comment-only mentions of HM_ORIGIN), environment/Dockerfile stays untouched
+      for (const plainDir of [join(tmp, "out-sm-plain"), join(tmp, "out-h-plain")]) {
+        const plainDf = readFileSync(join(plainDir, "environment/Dockerfile"), "utf8");
+        expect(plainDf).not.toContain("receive.shallowUpdate");
+        expect(plainDf).not.toContain("remote remove");
+      }
+      materializeMultiLang(smSrc, task, join(tmp, "out-sm-comment-only"), {
+        runtimeStages,
+        runtimeCopy: baseRuntimeCopy + "\n# HM_ORIGIN comment only\n",
+        network: "allowlist",
+      });
+      expect(readFileSync(join(tmp, "out-sm-comment-only/environment/Dockerfile"), "utf8")).not.toContain("receive.shallowUpdate");
+
       for (const destDir of [join(tmp, "out-sm-hm"), join(tmp, "out-sm-codex"), join(tmp, "out-h-hm"), join(tmp, "out-h-codex")]) {
         const envDf = readFileSync(join(destDir, "environment/Dockerfile"), "utf8");
         const preIdx = envDf.indexOf(expectedPreLine);
@@ -3826,13 +3839,24 @@ describe("PR #529 Pass-2 deferred guards and v2 end-to-end pipeline", () => {
       expect(() => multiLangPreTaskSetupScript("/testbed/'bad")).toThrow(/invalid container path/);
 
       // 2. Real local temp-dir git two-way test with shallow 1-commit clone + pre-existing origin & secondary remotes
+      const cleanBaseEnv: Record<string, string | undefined> = { ...process.env };
+      delete cleanBaseEnv.GIT_CONFIG_GLOBAL;
+      delete cleanBaseEnv.GIT_DIR;
+      delete cleanBaseEnv.GIT_WORK_TREE;
       const gitEnv = {
-        ...process.env,
+        ...cleanBaseEnv,
+        GIT_CONFIG_NOSYSTEM: "1",
         GIT_AUTHOR_NAME: "tester",
         GIT_AUTHOR_EMAIL: "tester@example.com",
         GIT_COMMITTER_NAME: "tester",
         GIT_COMMITTER_EMAIL: "tester@example.com",
       };
+      const scopedEnv = (homeDir: string, hmOrigin: string) => ({
+        ...gitEnv,
+        HOME: homeDir,
+        GIT_CONFIG_GLOBAL: join(homeDir, ".gitconfig"),
+        HM_ORIGIN: hmOrigin,
+      });
       const upstream = join(tmp, "upstream");
       mkdirSync(upstream, { recursive: true });
       const runGit = (cwd: string, args: string[], env = gitEnv) => spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8", env });
@@ -3862,7 +3886,7 @@ describe("PR #529 Pass-2 deferred guards and v2 end-to-end pipeline", () => {
       const negOriginRun = spawnSync("/bin/sh", ["-c", hmTaskSetupSh], {
         cwd: negOrigin,
         encoding: "utf8",
-        env: { ...gitEnv, HOME: isoHome, HM_ORIGIN: join(tmp, "neg-origin.git") },
+        env: scopedEnv(isoHome, join(tmp, "neg-origin.git")),
       });
       expect(negOriginRun.status).not.toBe(0);
       expect(negOriginRun.stderr).toContain("D1 origin refused");
@@ -3875,10 +3899,32 @@ describe("PR #529 Pass-2 deferred guards and v2 end-to-end pipeline", () => {
       const negShallowRun = spawnSync("/bin/sh", ["-c", hmTaskSetupSh], {
         cwd: negShallow,
         encoding: "utf8",
-        env: { ...gitEnv, HOME: isoHome, HM_ORIGIN: join(tmp, "neg-shallow.git") },
+        env: scopedEnv(isoHome, join(tmp, "neg-shallow.git")),
       });
       expect(negShallowRun.status).not.toBe(0);
       expect(negShallowRun.stderr).toContain("shallow update not allowed");
+
+      // Negative control C: pre-existing D1 bare origin destination (existing dir OR dangling symlink) fails closed BEFORE stripping remotes
+      const preExistingOriginRepo = makeShallowClone("neg-existing-d1");
+      const existingBareDir = join(tmp, "existing-hm-origin.git");
+      mkdirSync(existingBareDir, { recursive: true });
+      const existingOriginHome = join(tmp, "home-existing-d1");
+      mkdirSync(existingOriginHome, { recursive: true });
+      const existingOriginEnv = scopedEnv(existingOriginHome, existingBareDir);
+      const existingOriginRes = spawnSync("/bin/sh", ["-c", multiLangPreTaskSetupScript(preExistingOriginRepo)], { encoding: "utf8", env: existingOriginEnv });
+      expect(existingOriginRes.status).not.toBe(0);
+      expect(existingOriginRes.stderr).toContain("D1 origin destination already exists");
+      expect(runGit(preExistingOriginRepo, ["remote"], existingOriginEnv).stdout.trim().split("\n")).toContain("origin");
+      expect(spawnSync("git", ["config", "--global", "--get", "receive.shallowUpdate"], { encoding: "utf8", env: existingOriginEnv }).status).not.toBe(0);
+
+      const danglingOriginLink = join(tmp, "dangling-hm-origin.git");
+      symlinkSync(join(tmp, "does-not-exist-target"), danglingOriginLink);
+      const danglingRes = spawnSync("/bin/sh", ["-c", multiLangPreTaskSetupScript(preExistingOriginRepo)], {
+        encoding: "utf8",
+        env: scopedEnv(existingOriginHome, danglingOriginLink),
+      });
+      expect(danglingRes.status).not.toBe(0);
+      expect(danglingRes.stderr).toContain("D1 origin destination already exists");
 
       // Positive path: execute generated pre + TASK_SETUP + post sequence extracted from materialized environment/Dockerfile
       for (const [label, dfPath] of [
@@ -3890,7 +3936,7 @@ describe("PR #529 Pass-2 deferred guards and v2 end-to-end pipeline", () => {
         const homeDir = join(tmp, `home-${label}`);
         mkdirSync(homeDir, { recursive: true });
         const hmOriginDir = join(tmp, `hm-origin-${label}.git`);
-        const runEnv = { ...gitEnv, HOME: homeDir, HM_ORIGIN: hmOriginDir };
+        const runEnv = scopedEnv(homeDir, hmOriginDir);
 
         const dfLines = readFileSync(dfPath, "utf8").split("\n");
         const preDfLine = dfLines.find((l) => l === expectedPreLine)!;
@@ -3922,29 +3968,32 @@ describe("PR #529 Pass-2 deferred guards and v2 end-to-end pipeline", () => {
       expect(runGit(zeroRemotes, ["init", "-q"]).status).toBe(0);
       const zeroHome = join(tmp, "home-zero");
       mkdirSync(zeroHome, { recursive: true });
-      expect(spawnSync("/bin/sh", ["-c", multiLangPostTaskSetupScript()], { encoding: "utf8", env: { ...gitEnv, HOME: zeroHome } }).status).toBe(0);
-      expect(spawnSync("/bin/sh", ["-c", multiLangPreTaskSetupScript(zeroRemotes)], { encoding: "utf8", env: { ...gitEnv, HOME: zeroHome } }).status).toBe(0);
-      expect(spawnSync("/bin/sh", ["-c", multiLangPostTaskSetupScript()], { encoding: "utf8", env: { ...gitEnv, HOME: zeroHome } }).status).toBe(0);
+      const zeroEnv = scopedEnv(zeroHome, join(tmp, "zero-origin.git"));
+      expect(spawnSync("/bin/sh", ["-c", multiLangPostTaskSetupScript()], { encoding: "utf8", env: zeroEnv }).status).toBe(0);
+      expect(spawnSync("/bin/sh", ["-c", multiLangPreTaskSetupScript(zeroRemotes)], { encoding: "utf8", env: zeroEnv }).status).toBe(0);
+      expect(spawnSync("/bin/sh", ["-c", multiLangPostTaskSetupScript()], { encoding: "utf8", env: zeroEnv }).status).toBe(0);
 
       // Fail-closed negative controls: non-git dir, locked .git/config.lock, and locked ~/.gitconfig.lock
       const notGit = join(tmp, "not-git");
       mkdirSync(notGit, { recursive: true });
       const failHome = join(tmp, "home-fail");
       mkdirSync(failHome, { recursive: true });
-      expect(spawnSync("/bin/sh", ["-c", multiLangPreTaskSetupScript(notGit)], { encoding: "utf8", env: { ...gitEnv, HOME: failHome } }).status).not.toBe(0);
-      expect(spawnSync("git", ["config", "--global", "--get", "receive.shallowUpdate"], { encoding: "utf8", env: { ...gitEnv, HOME: failHome } }).status).not.toBe(0);
+      const failEnv = scopedEnv(failHome, join(tmp, "fail-origin.git"));
+      expect(spawnSync("/bin/sh", ["-c", multiLangPreTaskSetupScript(notGit)], { encoding: "utf8", env: failEnv }).status).not.toBe(0);
+      expect(spawnSync("git", ["config", "--global", "--get", "receive.shallowUpdate"], { encoding: "utf8", env: failEnv }).status).not.toBe(0);
 
       const lockedRepo = makeShallowClone("locked-repo");
       writeFileSync(join(lockedRepo, ".git/config.lock"), "");
-      const lockedPre = spawnSync("/bin/sh", ["-c", multiLangPreTaskSetupScript(lockedRepo)], { encoding: "utf8", env: { ...gitEnv, HOME: failHome } });
+      const lockedPre = spawnSync("/bin/sh", ["-c", multiLangPreTaskSetupScript(lockedRepo)], { encoding: "utf8", env: failEnv });
       expect(lockedPre.status).not.toBe(0);
-      expect(spawnSync("git", ["config", "--global", "--get", "receive.shallowUpdate"], { encoding: "utf8", env: { ...gitEnv, HOME: failHome } }).status).not.toBe(0);
+      expect(spawnSync("git", ["config", "--global", "--get", "receive.shallowUpdate"], { encoding: "utf8", env: failEnv }).status).not.toBe(0);
 
       const lockedHome = join(tmp, "home-locked");
       mkdirSync(lockedHome, { recursive: true });
-      expect(spawnSync("git", ["config", "--global", "receive.shallowUpdate", "true"], { encoding: "utf8", env: { ...gitEnv, HOME: lockedHome } }).status).toBe(0);
+      const lockedEnv = scopedEnv(lockedHome, join(tmp, "locked-origin.git"));
+      expect(spawnSync("git", ["config", "--global", "receive.shallowUpdate", "true"], { encoding: "utf8", env: lockedEnv }).status).toBe(0);
       writeFileSync(join(lockedHome, ".gitconfig.lock"), "");
-      expect(spawnSync("/bin/sh", ["-c", multiLangPostTaskSetupScript()], { encoding: "utf8", env: { ...gitEnv, HOME: lockedHome } }).status).not.toBe(0);
+      expect(spawnSync("/bin/sh", ["-c", multiLangPostTaskSetupScript()], { encoding: "utf8", env: lockedEnv }).status).not.toBe(0);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

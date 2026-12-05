@@ -605,14 +605,17 @@ export function multiLangBaseResetScript(repoDir: string, baseCommit: string, mo
   ].join("; ");
 }
 
-/** Builds the POSIX sh command run before TASK_SETUP to strip pre-existing upstream git remotes
- *  in repoDir (preventing D1 origin refusal) and temporarily allow shallow pushes to the local bare origin. */
+/** Builds the POSIX sh command run before TASK_SETUP to refuse a pre-existing D1 bare origin
+ *  destination, strip pre-existing upstream git remotes in repoDir (preventing D1 origin refusal),
+ *  and temporarily allow shallow pushes to the local bare origin. */
 export function multiLangPreTaskSetupScript(repoDir: string): string {
   const rawSafeDir = safeContainerPath(repoDir);
   if (!rawSafeDir) throw new Error(`invalid repoDir ${JSON.stringify(repoDir)}`);
   const safeDir = rawSafeDir.replace(/\/+$/, "") || "/";
   return [
     "set -eu",
+    'o="${HM_ORIGIN:-/opt/hm-origin.git}"',
+    '[ ! -e "$o" ] && [ ! -L "$o" ] || { printf \'laneb: D1 origin destination already exists: %s\\n\' "$o" >&2; exit 1; }',
     `g() { git -C '${safeDir}' -c 'safe.directory=*' "$@"; }`,
     'remotes="$(g remote)"',
     'if [ -n "$remotes" ]; then printf \'%s\\n\' "$remotes" | while IFS= read -r r; do [ -n "$r" ] || continue; g remote remove -- "$r" || exit 1; done; fi',
@@ -627,16 +630,24 @@ export function multiLangPostTaskSetupScript(): string {
   return 'set -eu; rc=0; git config --global --unset-all receive.shallowUpdate || rc=$?; [ "$rc" -eq 0 ] || [ "$rc" -eq 5 ] || exit "$rc"';
 }
 
+function hasD1OriginSetup(runtimeCopy: string): boolean {
+  return runtimeCopy
+    .split(/\r?\n/)
+    .some((line) => !line.trimStart().startsWith("#") && (/\bHM_ORIGIN\b/.test(line) || line.includes("D1 origin refused") || line.includes("/opt/hm-origin.git")));
+}
+
 function rewriteTaskSetupWorkdir(runtimeCopy: string, repoDir: string): string {
   if (!repoDir || repoDir === "/testbed") return runtimeCopy;
   return runtimeCopy.replace(/^WORKDIR \/testbed\s*$/gm, `WORKDIR ${repoDir}`);
 }
 
 function wrapMultiLangRuntimeCopy(runtimeCopy: string, repoDir: string): string {
-  const rewritten = rewriteTaskSetupWorkdir(runtimeCopy, repoDir).trim();
+  const rewritten = rewriteTaskSetupWorkdir(runtimeCopy, repoDir);
+  if (!hasD1OriginSetup(rewritten)) return rewritten;
+  const trimmed = rewritten.trim();
   const pre = `RUN ${multiLangPreTaskSetupScript(repoDir)}`;
   const post = `RUN ${multiLangPostTaskSetupScript()}`;
-  return rewritten ? `${pre}\n${rewritten}\n${post}` : `${pre}\n${post}`;
+  return `${pre}\n${trimmed}\n${post}`;
 }
 
 function rewriteRunScriptRepoVar(script: string, repoDir: string): string {
