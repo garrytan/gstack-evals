@@ -132,6 +132,7 @@
   },
   "containment_audit_100pct": {
     "sessions_audited": 120,
+    "audit_scope": "All 4,815 Read, Grep, Glob, Edit, Write, and Bash tool calls plus files_read records across all 120 counted sessions (parent and subagent turns), checking both ~/.local/share/gstack and the ~/.claude/skills/gstack symlink alias against the full retained bundle (358 candidate / 353 baseline_5002 kept files; excluding only /review docs, references/, ETHOS.md, SKILL.md, VERSION, docs/test-value-bar.md, and CLI execution of bin/gstack-*). All 30 distinct touched subpaths were exclusively /review/** docs, /bin/ listings, and /bin/gstack-* CLI executions; zero non-allowed retained files were read, grepped, diffed, or inspected.",
     "total_tool_calls_audited": 4815,
     "total_containment_hits": 0,
     "by_arm": {
@@ -486,7 +487,8 @@
         "on_disk_valid_anchors": 30,
         "on_disk_valid_anchor_rate": 1,
         "invalid_anchor_speculative_fps": 0,
-        "unmatched_same_gt_file_outside_window": 9,
+        "unmatched_same_gt_file_in_window_dup": 3,
+        "unmatched_same_gt_file_outside_window": 6,
         "unmatched_valid_anchor_other_file": 10,
         "real_blockers_per_wall_min": 0.042264,
         "real_blockers_per_triage_min": 0.183333,
@@ -627,6 +629,7 @@
         "on_disk_valid_anchors": 10,
         "on_disk_valid_anchor_rate": 1,
         "invalid_anchor_speculative_fps": 0,
+        "unmatched_same_gt_file_in_window_dup": 0,
         "unmatched_same_gt_file_outside_window": 3,
         "unmatched_valid_anchor_other_file": 3,
         "real_blockers_per_wall_min": 0.014746,
@@ -767,6 +770,7 @@
         "on_disk_valid_anchors": 0,
         "on_disk_valid_anchor_rate": null,
         "invalid_anchor_speculative_fps": 0,
+        "unmatched_same_gt_file_in_window_dup": 0,
         "unmatched_same_gt_file_outside_window": 0,
         "unmatched_valid_anchor_other_file": 0,
         "real_blockers_per_wall_min": 0,
@@ -907,6 +911,7 @@
         "on_disk_valid_anchors": 1,
         "on_disk_valid_anchor_rate": 1,
         "invalid_anchor_speculative_fps": 0,
+        "unmatched_same_gt_file_in_window_dup": 0,
         "unmatched_same_gt_file_outside_window": 1,
         "unmatched_valid_anchor_other_file": 0,
         "real_blockers_per_wall_min": 0,
@@ -1047,6 +1052,7 @@
         "on_disk_valid_anchors": 1,
         "on_disk_valid_anchor_rate": 1,
         "invalid_anchor_speculative_fps": 0,
+        "unmatched_same_gt_file_in_window_dup": 0,
         "unmatched_same_gt_file_outside_window": 1,
         "unmatched_valid_anchor_other_file": 0,
         "real_blockers_per_wall_min": 0,
@@ -3713,7 +3719,7 @@
     }
   },
   "overlap_sensitivity_split": {
-    "note": "Mandatory pre-session-1 descriptive sensitivity split (11 zero-blocker-overlap vs 19 blocker-overlapping units; excluding the 1/19 differential unit without identifying any sealed unit). Uses ITT Recall@minP>=0.5 rates and directional F1 only (withholding per-stratum n_scored, exact fractional F1 sums, emitted/false-blocker counts, and cost/wall totals) so combinatorial subset-sum inversion against per_unit_anonymized leaves 1,859,256 valid 11-row subsets with 0 of 30 rows pinned.",
+    "note": "Mandatory pre-session-1 descriptive sensitivity split (11 zero-blocker-overlap vs 19 blocker-overlapping units; excluding the 1/19 differential unit without identifying any sealed unit). Uses ITT Recall@minP>=0.5 rates and directional F1 only (withholding per-stratum n_scored, exact fractional F1 sums, emitted/false-blocker counts, and cost/wall totals) so combinatorial subset-sum inversion against per_unit_anonymized leaves 1,715,028 valid 11-row subsets with the directional F1 check included (1,859,256 from Recall@minP>=0.5 alone) and 0 of 30 rows pinned.",
     "directional_f1_check": {
       "candidate_f1_higher_on_zero_blocker_overlap": true
     },
