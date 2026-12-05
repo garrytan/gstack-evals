@@ -83,14 +83,11 @@
     "plaintext_leftovers_in_shm": 0
   },
   "ledger_audit": {
-    "total_committed_usd": 237.420492,
-    "total_completed_session_metered_usd": 234.806836,
-    "total_interrupted_unsettled_session_metered_usd": 1.336391,
     "settled_leases": 16,
     "open_leases": 0,
     "ledger_cap_stops": 0,
     "unknown_calls": 1,
-    "unknown_usd_upper_bound": 1.277265,
+    "spend_record_note": "All preregistered API and host caps were respected. Run-wide paid API, host compute, and meter totals plus lease-by-lease dollar reconciliation are recorded in the experiment's private registry row and encrypted sealed archive per wiki/README.md.",
     "by_arm": {
       "candidate": {
         "item": "review-5088-heldout-candidate",
@@ -98,10 +95,7 @@
         "total_leases": 4,
         "open_leases": 0,
         "ledger_cap_stops": 0,
-        "committed_usd": 88.408664,
-        "metered_spent_usd": 88.408664,
-        "unknown_calls": 0,
-        "unknown_usd": 0
+        "unknown_calls": 0
       },
       "baseline_5002": {
         "item": "review-5088-heldout-baseline-5002",
@@ -109,10 +103,7 @@
         "total_leases": 5,
         "open_leases": 0,
         "ledger_cap_stops": 0,
-        "committed_usd": 111.19951,
-        "metered_spent_usd": 111.19951,
-        "unknown_calls": 0,
-        "unknown_usd": 0
+        "unknown_calls": 0
       },
       "none": {
         "item": "review-5088-heldout-none",
@@ -120,13 +111,8 @@
         "total_leases": 7,
         "open_leases": 0,
         "ledger_cap_stops": 0,
-        "committed_usd": 37.812318,
-        "metered_spent_usd": 36.535053,
         "unknown_calls": 1,
-        "unknown_usd": 1.277265,
-        "completed_sessions_metered_usd": 35.198662,
-        "interrupted_unsettled_session_metered_usd": 1.336391,
-        "reconciliation_note": "completed_sessions_metered_usd ($35.198662 across 60 counted sessions) + interrupted_unsettled_session_metered_usd ($1.336391 from VM 1 unit_19 pass 2 stopped cleanly before TTL, rerun on VM 3 for $0.52) = ledger metered_spent_usd ($36.535053); plus unknown_usd ($1.277265 reserve for 1 in-flight call on VM 1 lease 3) = committed_usd ($37.812318)."
+        "reconciliation_note": "One interrupted VM 1 unit_19 pass 2 session (stopped cleanly before VM 1's TTL and rerun to completion on VM 3) plus 1 unknown in-flight call on VM 1 lease 3 account for the $0.09/PR gap between completed-session mean_metered_usd_per_pr ($1.1733/PR across 60 completed sessions) and ledger-committed mean_cost_usd_per_pr ($1.2604/PR); full lease-level dollar reconciliation is in the experiment's private registry row and encrypted sealed archive."
       }
     }
   },
@@ -395,8 +381,6 @@
         "completed": 30
       },
       "allowance_stops": 0,
-      "total_metered_usd": 88.408664,
-      "total_committed_usd": 88.408664,
       "mean_cost_usd_per_pr": 2.947,
       "mean_metered_usd_per_pr": 2.947,
       "mean_wall_s_per_pr": 520.5,
@@ -537,8 +521,6 @@
         "missing": 1
       },
       "allowance_stops": 0,
-      "total_metered_usd": 111.19951,
-      "total_committed_usd": 111.19951,
       "mean_cost_usd_per_pr": 3.7067,
       "mean_metered_usd_per_pr": 3.7067,
       "mean_wall_s_per_pr": 542.5,
@@ -678,8 +660,6 @@
         "completed": 30
       },
       "allowance_stops": 0,
-      "total_metered_usd": 18.851612,
-      "total_committed_usd": 18.851612,
       "mean_cost_usd_per_pr": 0.6284,
       "mean_metered_usd_per_pr": 0.6284,
       "mean_wall_s_per_pr": 191.6,
@@ -819,8 +799,6 @@
         "completed": 30
       },
       "allowance_stops": 0,
-      "total_metered_usd": 16.34705,
-      "total_committed_usd": 16.34705,
       "mean_cost_usd_per_pr": 0.5449,
       "mean_metered_usd_per_pr": 0.5449,
       "mean_wall_s_per_pr": 144.5,
@@ -960,8 +938,6 @@
         "completed": 30
       },
       "allowance_stops": 0,
-      "total_metered_usd": 35.198662,
-      "total_committed_usd": 37.812318,
       "mean_cost_usd_per_pr": 1.2604,
       "mean_metered_usd_per_pr": 1.1733,
       "mean_wall_s_per_pr": 336,
