@@ -156,6 +156,14 @@ def weekly_export_patch_script(
     )
 
 
+class WeeklyPatchExportError(RuntimeError):
+    """Non-retriable post-response patch-export failure (not in Harbor grid.ts RETRY_ON).
+
+    Raising this instead of LanebInfraError after paid model responses preserves the trial directory,
+    transcript, and laneb-summary.json without triggering Harbor retries while read.ts records the row as infra.
+    """
+
+
 def patch_export_failure(summary: dict | None) -> str | None:
     """Returns a non-empty failure reason when teardown's patch export failed, or None when clean or skipped."""
     patch = summary.get("patch") if isinstance(summary, dict) else None

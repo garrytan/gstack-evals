@@ -33,6 +33,7 @@ from laneb_weekly_immunity import (
     EVAL_SUBJECT_ENV,
     WEEKLY_CLAUDE_AGENT_NAME,
     WEEKLY_CODEX_AGENT_NAME,
+    WeeklyPatchExportError,
     auto_escalate_off_script,
     enforce_eval_subject_env,
     is_gstack_arm,
@@ -307,7 +308,7 @@ class LanebWeeklyClaudeAgent(LanebHooksAgent):
             raise LanebInfraError(f"no model response reached the agent, so this is an infrastructure failure: {error or result}") from error
         patch_err = patch_export_failure(summary)
         if patch_err is not None:
-            raise LanebInfraError(f"patch export failed: {patch_err}") from error
+            raise WeeklyPatchExportError(f"patch export failed: {patch_err}") from error
 
 
 class LanebWeeklyCodexAgent(LanebB2CodexAgent):
@@ -386,7 +387,7 @@ class LanebWeeklyCodexAgent(LanebB2CodexAgent):
         await super().run(instruction, environment, context)
         patch_err = patch_export_failure(self._last_summary)
         if patch_err is not None:
-            raise LanebInfraError(f"patch export failed: {patch_err}")
+            raise WeeklyPatchExportError(f"patch export failed: {patch_err}")
 
     def _run_codex(self, container: str, prompt: str, token: str, evdir: Path, log) -> dict:
         # Validate codex_env before any exec runs so a non-"1" GSTACK_EVAL_SUBJECT override fails fast.

@@ -81,6 +81,33 @@ const MULTILANG_GRADE_PY = [
   "    raise RuntimeError(\"no repository directory found\")",
   "",
   "",
+  "def ensure_clean_base(repo_dir: Path, base_commit: str) -> None:",
+  "    git_base = [\"git\", \"-c\", \"gc.auto=0\", \"-c\", \"safe.directory=*\", \"-c\", \"core.autocrlf=false\"]",
+  "    head = subprocess.run([*git_base, \"rev-parse\", \"--verify\", \"HEAD\"], cwd=str(repo_dir), capture_output=True, text=True)",
+  "    if head.returncode != 0:",
+  "        raise RuntimeError(f\"git rev-parse HEAD failed: {head.stderr.strip()}\")",
+  "    head_sha = head.stdout.strip()",
+  "    if base_commit and head_sha != base_commit:",
+  "        raise RuntimeError(f\"HEAD {head_sha} does not match expected base_commit {base_commit}\")",
+  "    subprocess.run([*git_base, \"reset\", \"-q\"], cwd=str(repo_dir), check=True)",
+  "    dirty: set[str] = set()",
+  "    for args in ([\"diff\", \"--name-only\", \"-z\", \"HEAD\", \"--\"], [\"diff\", \"--name-only\", \"-z\", \"--cached\", \"HEAD\", \"--\"], [\"ls-files\", \"-m\", \"-d\", \"-z\"]):",
+  "        r = subprocess.run([*git_base, *args], cwd=str(repo_dir), capture_output=True, check=True)",
+  "        for raw in r.stdout.split(b\"\\x00\"):",
+  "            if raw:",
+  "                dirty.add(raw.decode(\"utf-8\", errors=\"surrogateescape\"))",
+  "    for rel in sorted(dirty):",
+  "        chk = subprocess.run([*git_base, \"cat-file\", \"-e\", f\"HEAD:{rel}\"], cwd=str(repo_dir), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)",
+  "        if chk.returncode == 0:",
+  "            target = repo_dir / rel",
+  "            if target.exists() or target.is_symlink():",
+  "                target.unlink()",
+  "            subprocess.run([*git_base, \"checkout\", \"-q\", \"HEAD\", \"--\", rel], cwd=str(repo_dir), check=True)",
+  "    left = subprocess.run([*git_base, \"diff\", \"--name-only\", \"HEAD\", \"--\"], cwd=str(repo_dir), capture_output=True, text=True, check=True)",
+  "    if left.stdout.strip():",
+  "        raise RuntimeError(f\"tracked files still differ from base_commit {base_commit or head_sha}: {left.stdout.strip()}\")",
+  "",
+  "",
   "def apply_patch(repo_dir: Path, patch_path: Path, label: str, stage: bool = False, optional: bool = False) -> bool:",
   "    if not patch_path.is_file():",
   "        if optional:",
@@ -135,6 +162,11 @@ const MULTILANG_GRADE_PY = [
   "    work_dir_raw = os.environ.get(\"LANEB_WORK_DIR\", \"\").strip() or spec.get(\"work_dir\", \"\")",
   "    work_dir = Path(work_dir_raw) if work_dir_raw and Path(work_dir_raw).is_dir() else repo_dir",
   "",
+  "    try:",
+  "        ensure_clean_base(repo_dir, str(spec.get(\"base_commit\") or \"\"))",
+  "    except Exception as exc:",
+  "        sys.stderr.write(f\"laneb: base commit check/reset failed: {exc}\\n\")",
+  "        return 1",
   "    if not MODEL_PATCH.is_file():",
   "        sys.stderr.write(f\"laneb: missing required model.patch at {MODEL_PATCH}\\n\")",
   "        return 1",
@@ -368,6 +400,25 @@ export function parseMultiLangPayloadPins(file: string, wantSha256: string): { f
   return { file, sha256: got, digests };
 }
 
+/** Builds the POSIX sh command that verifies HEAD == baseCommit and restores any tracked working-tree drift
+ *  (such as CRLF/LF bundle mismatches like less__less.js-4349) while keeping untracked build caches intact. */
+export function multiLangBaseResetScript(repoDir: string, baseCommit: string): string {
+  const safeDir = safeContainerPath(repoDir);
+  if (!safeDir) throw new Error(`invalid repoDir ${JSON.stringify(repoDir)}`);
+  if (!/^[0-9a-f]{40}$/.test(baseCommit)) throw new Error(`invalid baseCommit ${JSON.stringify(baseCommit)}`);
+  return [
+    "set -eu",
+    `cd '${safeDir}'`,
+    'g() { git -c gc.auto=0 -c "safe.directory=*" -c core.autocrlf=false "$@"; }',
+    'head_sha="$(g rev-parse --verify HEAD)"',
+    `[ "$head_sha" = '${baseCommit}' ] || { echo "laneb: HEAD $head_sha != ${baseCommit}" >&2; exit 1; }`,
+    "g reset -q",
+    '{ g -c core.quotePath=false diff --name-only HEAD --; g -c core.quotePath=false ls-files -m -d; } | sort -u | while IFS= read -r p; do [ -n "$p" ] || continue; if g cat-file -e "HEAD:$p" 2>/dev/null; then rm -f -- "$p" && g checkout -q HEAD -- "$p"; fi; done',
+    'diff_left="$(g diff --name-only HEAD --)"',
+    `[ -z "$diff_left" ] || { echo "laneb: tracked files still differ from ${baseCommit}: $diff_left" >&2; exit 1; }`,
+  ].join("; ");
+}
+
 function rewriteTaskSetupWorkdir(runtimeCopy: string, repoDir: string): string {
   if (!repoDir || repoDir === "/testbed") return runtimeCopy;
   return runtimeCopy.replace(/^WORKDIR \/testbed\s*$/gm, `WORKDIR ${repoDir}`);
@@ -504,7 +555,8 @@ export function materializeMultiLang(
     };
     const extraDockerLines = parsedSource.extraLines;
     const agentRuntimeCopy = rewriteTaskSetupWorkdir(opts.runtimeCopy, repoDir);
-    const repoMarkerLines = `WORKDIR ${repoDir}\nENV LANEB_REPO_DIR=${repoDir}\nRUN printf '%s\\n' '${repoDir}' > /etc/laneb-repo-dir && printf '%s\\n' '${unit.base_commit}' > /etc/laneb-base-commit\n`;
+    const baseResetLine = `RUN ${multiLangBaseResetScript(repoDir, unit.base_commit)}`;
+    const repoMarkerLines = `WORKDIR ${repoDir}\nENV LANEB_REPO_DIR=${repoDir}\nRUN printf '%s\\n' '${repoDir}' > /etc/laneb-repo-dir && printf '%s\\n' '${unit.base_commit}' > /etc/laneb-base-commit\n${baseResetLine}\n`;
 
     const cmds = { rebuild: rebuildCmds, test: testCmds, print: printCmds };
     const reportReading = printReading(cmds);
@@ -533,6 +585,7 @@ export function materializeMultiLang(
         revision: MULTILANG_DATASET_REVISION,
         language: task.language,
         repo: task.repo,
+        base_commit: unit.base_commit,
         repo_dir: repoDir,
         work_dir: workDir,
         rebuild_count: rebuildCmds.length,
@@ -559,7 +612,8 @@ export function materializeMultiLang(
         "COPY --from=laneb-py-fetch /opt/laneb/python /opt/laneb/python",
         `WORKDIR ${repoDir}`,
         `ENV LANEB_REPO_DIR=${repoDir}`,
-        `RUN printf '%s\\n' '${repoDir}' > /etc/laneb-repo-dir`,
+        `RUN printf '%s\\n' '${repoDir}' > /etc/laneb-repo-dir && printf '%s\\n' '${unit.base_commit}' > /etc/laneb-base-commit`,
+        baseResetLine,
         "RUN mkdir -p /logs /tests",
         `COPY ${copyList} /tests/`,
         "RUN chmod +x /tests/test.sh /tests/run_eval.sh",
