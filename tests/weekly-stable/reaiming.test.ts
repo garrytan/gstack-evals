@@ -312,6 +312,11 @@ describe("Sol effort high and Gemini 4 Neon wing on OpenRouter", () => {
     const neonProxy = weeklyProxyConfig("neon");
     expect(JSON.stringify(neonProxy)).not.toContain("GEMINI_API_KEY");
     expect(neonProxy.models[MODELS.neon.id]!.bound_bytes_per_token).toBeUndefined();
+    const routesFile = JSON.parse(readFileSync(join(REPO, "lanes/weekly-stable/proxy-routes.json"), "utf8"));
+    const allProxy = weeklyProxyConfig();
+    expect(Object.keys(routesFile.routes).sort()).toEqual(Object.keys(allProxy.routes).sort());
+    expect(Object.keys(routesFile.models).sort()).toEqual(Object.keys(allProxy.models).sort());
+    for (const [k, v] of Object.entries(routesFile.routes) as [string, any][]) expect(v.key_env).toBe(allProxy.routes[k]!.key_env);
 
     const base = weekBase("2026-12-11"), neonItems = itemsOf(base, "neon");
     expect(neonItems).toEqual(["ws-2026-12-11-neon-1", "ws-2026-12-11-neon-2", "ws-2026-12-11-neon-3"]);
