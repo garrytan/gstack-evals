@@ -655,6 +655,9 @@ describe("keyless rig sandbox-hygiene probe and outbound internet kill verifier"
     expect(verifyOutboundInternetKillConfig({ dockerArgs: ["run", "--network=none", "--use-api-socket", "img"] }).ok).toBe(false);
     expect(verifyOutboundInternetKillConfig({ dockerArgs: ["run", "--network=none", "-v", "/var/run/docker.sock:/var/run/docker.sock", "img"] }).ok).toBe(false);
     expect(verifyOutboundInternetKillConfig({ dockerArgs: ["run", "--network=none", "--mount=type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock", "img"] }).ok).toBe(false);
+    expect(verifyOutboundInternetKillConfig({ dockerArgs: ["run", "--network=none", "-v", "/var/run:/host-run", "img"] }).ok).toBe(false);
+    expect(verifyOutboundInternetKillConfig({ dockerArgs: ["run", "--network=none", "--volume=/:/host-root", "img"] }).ok).toBe(false);
+    expect(verifyOutboundInternetKillConfig({ dockerArgs: ["run", "--network=none", "--mount=type=bind,source=/run,target=/host-run", "img"] }).ok).toBe(false);
     expect(verifyOutboundInternetKillConfig({ dockerArgs: ["run", "--network=name=bridge,ip=10.0.0.2", "img"] }).ok).toBe(false);
     expect(verifyOutboundInternetKillConfig({ bwrapArgs: ["--unshare-net", "--args", "3", "/bin/sh"] }).ok).toBe(false);
     expect(

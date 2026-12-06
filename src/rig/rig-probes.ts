@@ -470,6 +470,42 @@ function isDangerousNetCap(rawCap: string): boolean {
   return cap === "ALL" || cap === "NET_ADMIN" || cap === "NET_RAW";
 }
 
+const DOCKER_SOCK_ANCESTORS = new Set(["/", "/var", "/var/run", "/run"]);
+
+function normalizePosixMountSource(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("/")) return null;
+  const parts: string[] = [];
+  for (const seg of trimmed.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") parts.pop();
+    else parts.push(seg);
+  }
+  return "/" + parts.join("/");
+}
+
+function exposesDockerSocketMount(flag: string, rawVal: string): boolean {
+  if (/docker\.sock/i.test(rawVal)) return true;
+  if (flag === "-v" || flag === "--volume") {
+    const colon = rawVal.indexOf(":");
+    if (colon === -1) return false;
+    const src = normalizePosixMountSource(rawVal.slice(0, colon));
+    return src !== null && DOCKER_SOCK_ANCESTORS.has(src);
+  }
+  if (flag === "--mount") {
+    for (const part of rawVal.split(",")) {
+      const eq = part.indexOf("=");
+      if (eq === -1) continue;
+      const k = part.slice(0, eq).trim().toLowerCase();
+      if (k === "src" || k === "source") {
+        const src = normalizePosixMountSource(part.slice(eq + 1));
+        if (src !== null && DOCKER_SOCK_ANCESTORS.has(src)) return true;
+      }
+    }
+  }
+  return false;
+}
+
 /** Verifies fail-closed that a container or process trial launch spec kills direct outbound internet. */
 export function verifyOutboundInternetKillConfig(spec: ContainerLaunchSpec): { ok: boolean; problems: string[] } {
   const problems: string[] = [];
@@ -612,8 +648,8 @@ export function verifyOutboundInternetKillConfig(spec: ContainerLaunchSpec): { o
         break;
       }
       const nextVal = dockerArgs[i + 1]!;
-      if ((arg === "-v" || arg === "--volume" || arg === "--mount") && /docker\.sock/i.test(nextVal)) {
-        problems.push("container launch spec mounts Docker socket via " + arg + " (exposes host Docker daemon)");
+      if ((arg === "-v" || arg === "--volume" || arg === "--mount") && exposesDockerSocketMount(arg, nextVal)) {
+        problems.push("container launch spec mounts Docker socket or parent directory via " + arg + " (exposes host Docker daemon)");
       }
       i++;
       continue;
@@ -622,8 +658,11 @@ export function verifyOutboundInternetKillConfig(spec: ContainerLaunchSpec): { o
       continue;
     }
     if (arg.includes("=")) {
-      if ((arg.startsWith("-v=") || arg.startsWith("--volume=") || arg.startsWith("--mount=")) && /docker\.sock/i.test(arg)) {
-        problems.push("container launch spec mounts Docker socket via " + arg.split("=")[0] + " (exposes host Docker daemon)");
+      const eq = arg.indexOf("=");
+      const flagName = arg.slice(0, eq);
+      const flagVal = arg.slice(eq + 1);
+      if ((flagName === "-v" || flagName === "--volume" || flagName === "--mount") && exposesDockerSocketMount(flagName, flagVal)) {
+        problems.push("container launch spec mounts Docker socket or parent directory via " + flagName + " (exposes host Docker daemon)");
       }
       // Single-token --flag=value cannot consume a following argv element, so continuing is safe.
       continue;

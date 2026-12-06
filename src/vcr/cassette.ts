@@ -478,10 +478,12 @@ export function canonicalJson(value: unknown): string {
   return JSON.stringify(String(value));
 }
 
-const HEADER_CONTAINER_KEY = /^(?:headers|(?:request|response|req|res|http|fetch|init)[-_]?headers)$/;
+const NON_HEADER_COUNT_KEY = /^(?:num|count|total)[-_]?headers$/;
 
 function isHeaderContainerKey(key: string): boolean {
-  return HEADER_CONTAINER_KEY.test(key.trim().toLowerCase());
+  const lower = key.trim().toLowerCase();
+  if (!lower || NON_HEADER_COUNT_KEY.test(lower)) return false;
+  return lower === "headers" || lower.endsWith("_headers") || lower.endsWith("-headers") || lower.endsWith("headers");
 }
 
 function isHeaderTupleArray(value: readonly unknown[]): value is ReadonlyArray<readonly [string, unknown]> {
@@ -555,6 +557,35 @@ function scrubStringValue(value: string, sortQueryParams: boolean): { value: str
       }
     } catch {
       // Leave unparseable URL-like strings for structured/header scrubbing below.
+    }
+  } else if (/^\/\/[^\s/"']+/.test(out) && !/\s/.test(out)) {
+    try {
+      const url = new URL("https:" + out);
+      const kept: Array<[string, string]> = [];
+      let urlSecretRemoved = false;
+      if (url.username || url.password) {
+        url.username = "";
+        url.password = "";
+        urlSecretRemoved = true;
+      }
+      for (const [k, v] of url.searchParams.entries()) {
+        if (isSensitiveQueryParam(k)) {
+          urlSecretRemoved = true;
+          continue;
+        }
+        kept.push([k, v]);
+      }
+      if (urlSecretRemoved) secretChanged = true;
+      if (urlSecretRemoved || (sortQueryParams && kept.length > 1)) {
+        if (sortQueryParams) {
+          kept.sort((a, b) => a[0].localeCompare(b[0]));
+        }
+        url.search = "";
+        for (const [k, v] of kept) url.searchParams.append(k, v);
+        out = "//" + url.toString().slice("https://".length);
+      }
+    } catch {
+      // Leave unparseable network-path strings for fallback scrubbing below.
     }
   } else if (/^[^\s?#"'{[\]]+\?[^\s#"']*(?:#[^\s"']*)?$/.test(out)) {
     const qIdx = out.indexOf("?");

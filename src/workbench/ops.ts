@@ -793,7 +793,10 @@ export async function runHillclimbTry(
     if (typeof s === "number") {
       return { exit: s, stepId, budgetPath, error: "could not load loop at " + dir };
     }
-    stepId = args.stepId ?? "try-" + s.next.n + "-" + args.tryArgs.skill_sha.slice(0, 12);
+    const priorPlansForTry = s.rows.filter((r) => r.kind === "plan" && r.try === s.next.n).length;
+    stepId =
+      args.stepId ??
+      "try-" + s.next.n + "-" + args.tryArgs.skill_sha.slice(0, 12) + (priorPlansForTry > 0 ? "-a" + (priorPlansForTry + 1) : "");
     if (!hasHillclimbBlock(s.config)) {
       const msg = "loop " + s.config.loop_id + " has no hillclimb policy block";
       fail(deps, "E_HILLCLIMB_GUARD", msg);
@@ -870,11 +873,12 @@ export async function runHillclimbTry(
         });
       }
       const inc = [...added].reverse().find((r) => r.kind === "incomplete" && r.try === s.next.n);
-      const leases = (inc?.leases as Array<{ held?: boolean; unknown_micros?: number | null }> | undefined) ?? [];
+      const leases = (inc?.leases as Array<{ held?: boolean; spent_micros?: number | null; unknown_micros?: number | null }> | undefined) ?? [];
       const spendKnown =
         inc !== undefined &&
         typeof inc.paid_micros === "number" &&
-        leases.every((l) => l.held !== true && (l.unknown_micros ?? 0) === 0);
+        leases.every((l) => l.held !== true && typeof l.spent_micros === "number" && l.unknown_micros === 0) &&
+        leases.reduce((sum, l) => sum + l.spent_micros!, 0) === inc.paid_micros;
       if (spendKnown) {
         const knownUsd = (inc!.paid_micros as number) / 1_000_000;
         return withBudgetLock(budgetPath, () => {

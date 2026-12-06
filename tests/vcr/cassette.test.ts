@@ -566,18 +566,43 @@ describe("deterministic VCR cassette record and replay", () => {
     const kDec2 = computeVcrKey({ tool: "rpc", input: { body: '{"amount":1.00000000000000002}' } });
     expect(kDec1.request_sha256).not.toBe(kDec2.request_sha256);
 
-    // Relative pagination URLs carrying query secrets must be scrubbed cleanly without touching disk.
+    // Relative & scheme-relative URLs and custom *Headers tuple containers (extraHeaders/default_headers)
+    // must scrub credentials completely while keeping non-header count objects and empty arrays intact.
     const relSecret = "synthetic-relative-url-secret";
+    const tupleSecret = "synthetic-extra-headers-tuple-secret";
+    const netPathSecret = "synthetic-scheme-relative-userinfo-secret";
     const relPath = join(dir, "rel-url.jsonl");
     const relRec = createVcrCassette({ path: relPath, mode: "record" });
     await relRec.execute(
-      { tool: "fetch", input: { next: "/v1/results?api_key=" + relSecret + "&page=2#frag", num_headers: { KeepCase: 1 }, headers: [] } },
-      () => ({ status: 200, headers: {}, body: { next: "/v1/results?key=" + relSecret + "&page=3" }, latency_ms: 2 }),
+      {
+        tool: "fetch",
+        input: {
+          next: "/v1/results?api_key=" + relSecret + "&page=2#frag",
+          redirect: "//bot:" + netPathSecret + "@cdn.example.test/v1?api_key=" + relSecret + "&page=4",
+          extraHeaders: [["Authorization", "Bearer " + tupleSecret], ["Accept", "application/json"]],
+          default_headers: [["X-API-Key", tupleSecret]],
+          num_headers: { KeepCase: 1 },
+          headers: [],
+        },
+      },
+      () => ({
+        status: 200,
+        headers: {},
+        body: {
+          next: "/v1/results?key=" + relSecret + "&page=3",
+          mirror: "//user:" + netPathSecret + "@cdn.example.test/data",
+        },
+        latency_ms: 2,
+      }),
     );
     const relDisk = readFileSync(relPath, "utf8");
     expect(relDisk).not.toContain(relSecret);
+    expect(relDisk).not.toContain(tupleSecret);
+    expect(relDisk).not.toContain(netPathSecret);
     expect(relDisk).toContain("/v1/results?page=2#frag");
     expect(relDisk).toContain("/v1/results?page=3");
+    expect(relDisk).toContain("//cdn.example.test/v1?page=4");
+    expect(relDisk).toContain("//cdn.example.test/data");
     expect(relDisk).toContain('"KeepCase":1');
     expect(relDisk).toContain('"headers":[]');
 

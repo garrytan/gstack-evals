@@ -1057,6 +1057,8 @@ describe("review false-blocker hill-climber template and composed gate", () => {
     expect(afterTransient.settledSteps?.["ops-transient-retry"]).toBeUndefined();
     failPreflight = false;
 
+    // Retrying the exact same stepId after pre-spend release works cleanly without duplicate-reservation error.
+
     // Positive graduation test on a 100-unit split (30 holdout units) proving accepted hillclimb try 1 graduates exit 0.
     const bigUnits = Array.from({ length: 100 }, (_, i) => "garrytan/gstack#" + (2000 + i) + "@" + sha256("big" + i).slice(0, 12));
     const bigSplit = lockHoldoutSplit(bigUnits, { holdoutFraction: 0.3, seed: "r149-grad-pass-seed" });
@@ -1185,5 +1187,71 @@ describe("review false-blocker hill-climber template and composed gate", () => {
     expect(out.at(-1)).toContain("current best " + KEEP_SHA);
     expect(graduate(loopDir, 3, join(dir, "draft-try-3.md"), deps)).toBe(2);
     expect(err.at(-1)).toContain("no completed hillclimb guard acceptance");
+
+    // Verify retry of released pre-spend stepId settles known smoke spend cleanly, AND verify a failed
+    // spend.settle() (spent_micros: null, unknown_micros: null) keeps its full reservation held fail-closed.
+    const smokeFailDeps: LoopDeps = {
+      ...deps,
+      runner: () => ({
+        ...fakeRunner,
+        async run(req: ArmRequest): Promise<ArmSession[]> {
+          const sessions = await fakeRunner.run(req);
+          if (req.tasks.length === 1) {
+            return sessions.map((x) => ({ ...x, failure: "upstream" as const, value: null }));
+          }
+          return sessions;
+        },
+      }),
+    };
+    const budgetBeforeRetry = loadOvernightBudget(budgetPath, 150);
+    const smokeFailRes = await runHillclimbTry(
+      loopDir,
+      {
+        tryArgs: { skill_sha: "e".repeat(40), plan: PLAN },
+        stepId: "ops-transient-retry",
+        holdoutLock: split.lock,
+        diffSummary: { files: [{ path: "review/SKILL.md", added: 2, deleted: 1 }], knobs: 1 },
+        best: keptMetrics,
+        extractMetrics: () => keptMetrics,
+      },
+      smokeFailDeps,
+    );
+    expect(smokeFailRes.exit).toBe(2);
+    const afterKnownIncomplete = loadOvernightBudget(budgetPath, 150);
+    expect(afterKnownIncomplete.activeReservedUsd).toBe(budgetBeforeRetry.activeReservedUsd);
+    expect(afterKnownIncomplete.spentUsd).toBeGreaterThan(budgetBeforeRetry.spentUsd);
+    expect(afterKnownIncomplete.settledSteps?.["ops-transient-retry"]).toBeGreaterThan(0);
+
+    // When spend.settle() fails (no l1.jsonl -> spent_micros: null, unknown_micros: null), spendKnown MUST
+    // be false so the full $35 reservation stays held on disk fail-closed.
+    const unsettledLedgerDeps: LoopDeps = {
+      ...deps,
+      runner: () => ({
+        ...fakeRunner,
+        async run(req: ArmRequest): Promise<ArmSession[]> {
+          mkdirSync(req.dir, { recursive: true });
+          return [];
+        },
+      }),
+    };
+    const beforeUnsettled = loadOvernightBudget(budgetPath, 150);
+    const unsettledRes = await runHillclimbTry(
+      loopDir,
+      {
+        tryArgs: { skill_sha: "f".repeat(40), plan: PLAN },
+        stepId: "ops-settle-failed",
+        holdoutLock: split.lock,
+        diffSummary: { files: [{ path: "review/SKILL.md", added: 2, deleted: 1 }], knobs: 1 },
+        best: keptMetrics,
+        extractMetrics: () => keptMetrics,
+      },
+      unsettledLedgerDeps,
+    );
+    expect(unsettledRes.exit).toBe(2);
+    const afterUnsettled = loadOvernightBudget(budgetPath, 150);
+    expect(afterUnsettled.spentUsd).toBe(beforeUnsettled.spentUsd);
+    expect(afterUnsettled.activeReservedUsd).toBe(beforeUnsettled.activeReservedUsd + 35);
+    expect(afterUnsettled.reservations?.["ops-settle-failed"]).toBe(35);
+    expect(afterUnsettled.settledSteps?.["ops-settle-failed"]).toBeUndefined();
   }, 30_000);
 });
