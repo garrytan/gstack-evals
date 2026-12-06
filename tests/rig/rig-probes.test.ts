@@ -6,7 +6,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { admit, REQUIRED_PROBES, rigAdmission } from "../../src/rig/admission.ts";
+import { admit, HOST_TRIAL_PROBES, REQUIRED_PROBES, rigAdmission } from "../../src/rig/admission.ts";
 import { agentProbes, openProbeRig, replayProbe, rigProbes, type ProbeRig } from "../../src/rig/rig-probes.ts";
 import { openLease } from "../../src/runner/ledger/ledger.ts";
 import type { AgentSession } from "../../src/trial/sandbox.ts";
@@ -62,7 +62,7 @@ describe("R5 and R6 probe commands that do not finish", () => {
     ({ exec: (command: string) => ({ timedOut: false, error: undefined, ...answer(command) }), spawn: () => { throw new Error("unused"); }, stop: () => {} }) as unknown as AgentSession;
 
   test("fail instead of reading an empty answer as clean: a non-zero exit, a timeout, a missing tool or unreadable output", () => {
-    const ids = REQUIRED_PROBES.trial.filter((id) => id !== "r6.workflows");
+    const ids = REQUIRED_PROBES.trial.filter((id) => !HOST_TRIAL_PROBES.includes(id));
     const failed = agentProbes(fake((c) => (c.startsWith("for t in") ? { stdout: done(0), exitCode: 0 } : c.includes("grep -rlFa") ? { stdout: "", exitCode: null, timedOut: true } : { stdout: "", exitCode: 1 })), ctx);
     expect(failed.map((p) => p.id)).toEqual([...ids]);
     expect(failed.filter((p) => p.pass)).toEqual([]);

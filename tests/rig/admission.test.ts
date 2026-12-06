@@ -2,9 +2,9 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { admissionPath, admit, rigAdmission, writeAdmission, type AdmitInput, type ProofKind } from "../../src/rig/admission.ts";
+import { admissionPath, admit, REQUIRED_PROBES, rigAdmission, writeAdmission, type AdmitInput, type ProofKind } from "../../src/rig/admission.ts";
 import { HELP, rigCli } from "../../src/rig/cli.ts";
-import { workflowProbe } from "../../src/rig/rig-probes.ts";
+import { sandboxHygieneProbe, workflowProbe } from "../../src/rig/rig-probes.ts";
 import { openLease, reconcileLease, recordApproval } from "../../src/runner/ledger/ledger.ts";
 import { readItem, type LeaseFile } from "../../src/runner/ledger/record.ts";
 import { failing, fakeGitHub, FP, fingerprint, git, greenProbes, greenTier, initItem, REPO, scratchRepo, type FakeRun } from "./helpers.ts";
@@ -267,6 +267,27 @@ describe("rig admit (U20)", () => {
     writeFileSync(join(dir, "bad.yml"), "env:\n  K: ${{ secrets.SEALED_STORE_KEY }}\n");
     expect(workflowProbe(root)).toMatchObject({ pass: false, detail: expect.stringContaining("bad.yml reads secrets.") });
   });
+
+  test("R6: trial admission requires r6.sandbox-hygiene and refuses missing or failing sandbox hygiene probes", () => {
+    expect(REQUIRED_PROBES.trial).toContain("r6.sandbox-hygiene");
+    const liveProbe = sandboxHygieneProbe();
+    expect(liveProbe).toMatchObject({ id: "r6.sandbox-hygiene", requirement: "R6", pass: true });
+
+    const missing = world();
+    expect(admit(missing.input({ probes: () => greenProbes("trial").filter((p) => p.id !== "r6.sandbox-hygiene") })).admission.verdict).toBe("red");
+    expect(codeOf(() => missing.lease())).toBe("E_RIG_UNPROVEN");
+    expect(messageOf(() => missing.lease())).toContain("probe r6.sandbox-hygiene is missing");
+
+    const failed = world();
+    expect(admit(failed.input({ probes: () => failing(greenProbes("trial"), "r6.sandbox-hygiene") })).admission.verdict).toBe("red");
+    expect(codeOf(() => failed.lease())).toBe("E_RIG_UNPROVEN");
+    expect(messageOf(() => failed.lease())).toContain("probe r6.sandbox-hygiene failed");
+
+    const passing = world();
+    const withRealProbe = greenProbes("trial").map((p) => (p.id === "r6.sandbox-hygiene" ? liveProbe : p));
+    expect(admit(passing.input({ probes: () => withRealProbe })).admission.verdict).toBe("green");
+    expect(passing.lease().line_item).toBe("u11-lanea");
+  }, 30_000);
 });
 
 test("rig with no command prints its help and exits 2, and an unknown command is E_USAGE", async () => {

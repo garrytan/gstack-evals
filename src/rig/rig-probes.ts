@@ -212,7 +212,7 @@ export function rigProbes(o: { image: string; docker?: string; root?: string }):
   let agent: AgentSession | null = null;
   try {
     agent = dockerSandbox({ trialImage: o.image, ...(o.docker ? { docker: o.docker } : {}) }).agent(TASK, { work: rig.ctx.work, env: rig.ctx.agentEnv, network: rig.net.name });
-    return [...agentProbes(agent, rig.ctx), workflowProbe(o.root)];
+    return [...agentProbes(agent, rig.ctx), ...keylessRigProbes(o.root)];
   } finally {
     agent?.stop();
     rig.close();
@@ -251,22 +251,35 @@ const FORBIDDEN_DOCKER_NETWORKS = new Set(["host", "bridge", "default", "slirp4n
 
 const DOCKER_RUN_VALUE_FLAGS = new Set([
   "--add-host",
+  "--annotation",
   "--attach",
   "-a",
+  "--blkio-weight",
+  "--blkio-weight-device",
   "--cap-drop",
   "--cgroup-parent",
+  "--cgroupns",
   "--cidfile",
   "--cpu-period",
   "--cpu-quota",
+  "--cpu-rt-period",
+  "--cpu-rt-runtime",
   "--cpu-shares",
   "-c",
   "--cpus",
   "--cpuset-cpus",
   "--cpuset-mems",
+  "--detach-keys",
   "--device",
+  "--device-cgroup-rule",
+  "--device-read-bps",
+  "--device-read-iops",
+  "--device-write-bps",
+  "--device-write-iops",
   "--dns",
   "--dns-option",
   "--dns-search",
+  "--domainname",
   "--entrypoint",
   "--env",
   "-e",
@@ -277,6 +290,7 @@ const DOCKER_RUN_VALUE_FLAGS = new Set([
   "--health-cmd",
   "--health-interval",
   "--health-retries",
+  "--health-start-interval",
   "--health-start-period",
   "--health-timeout",
   "--hostname",
@@ -285,10 +299,12 @@ const DOCKER_RUN_VALUE_FLAGS = new Set([
   "--ip6",
   "--ipc",
   "--isolation",
+  "--kernel-memory",
   "--label",
   "-l",
   "--label-file",
   "--link",
+  "--link-local-ip",
   "--log-driver",
   "--log-opt",
   "--mac-address",
@@ -296,9 +312,11 @@ const DOCKER_RUN_VALUE_FLAGS = new Set([
   "-m",
   "--memory-reservation",
   "--memory-swap",
+  "--memory-swappiness",
   "--mount",
   "--name",
   "--network-alias",
+  "--oom-score-adj",
   "--pid",
   "--pids-limit",
   "--platform",
@@ -327,6 +345,26 @@ const DOCKER_RUN_VALUE_FLAGS = new Set([
   "-w",
 ]);
 
+const DOCKER_RUN_BOOL_FLAGS = new Set([
+  "-d",
+  "--detach",
+  "-i",
+  "--interactive",
+  "-t",
+  "--tty",
+  "--rm",
+  "--init",
+  "--read-only",
+  "--oom-kill-disable",
+  "-P",
+  "--publish-all",
+  "--sig-proxy",
+  "--disable-content-trust",
+  "--no-healthcheck",
+  "-q",
+  "--quiet",
+]);
+
 const DOCKER_NET_CREATE_VALUE_FLAGS = new Set([
   "-d",
   "--driver",
@@ -343,6 +381,131 @@ const DOCKER_NET_CREATE_VALUE_FLAGS = new Set([
   "--config-from",
 ]);
 
+const DOCKER_NET_CREATE_BOOL_FLAGS = new Set([
+  "--attachable",
+  "--config-only",
+  "--ingress",
+  "--internal",
+  "--ipv6",
+]);
+
+const BWRAP_FLAG_ARITY: Readonly<Record<string, number>> = {
+  "--unshare-all": 0,
+  "--unshare-net": 0,
+  "--share-net": 0,
+  "--unshare-user": 0,
+  "--unshare-user-try": 0,
+  "--unshare-ipc": 0,
+  "--unshare-pid": 0,
+  "--unshare-uts": 0,
+  "--unshare-cgroup": 0,
+  "--unshare-cgroup-try": 0,
+  "--disable-userns": 0,
+  "--assert-userns-disabled": 0,
+  "--die-with-parent": 0,
+  "--new-session": 0,
+  "--clearenv": 0,
+  "--as-pid-1": 0,
+  "--proc": 1,
+  "--dev": 1,
+  "--tmpfs": 1,
+  "--mqueue": 1,
+  "--dir": 1,
+  "--remount-ro": 1,
+  "--unsetenv": 1,
+  "--chdir": 1,
+  "--uid": 1,
+  "--gid": 1,
+  "--hostname": 1,
+  "--cap-add": 1,
+  "--cap-drop": 1,
+  "--seccomp": 1,
+  "--add-seccomp-fd": 1,
+  "--exec-label": 1,
+  "--file-label": 1,
+  "--block-fd": 1,
+  "--userns-block-fd": 1,
+  "--info-fd": 1,
+  "--json-status-fd": 1,
+  "--sync-fd": 1,
+  "--perms": 1,
+  "--size": 1,
+  "--overlay-src": 1,
+  "--bind": 2,
+  "--bind-try": 2,
+  "--ro-bind": 2,
+  "--ro-bind-try": 2,
+  "--dev-bind": 2,
+  "--dev-bind-try": 2,
+  "--symlink": 2,
+  "--file": 2,
+  "--bind-data": 2,
+  "--ro-bind-data": 2,
+  "--setenv": 2,
+  "--chmod": 2,
+  "--tmp-overlay": 1,
+  "--ro-overlay": 1,
+  "--overlay": 3,
+};
+
+function isForbiddenDockerNetwork(net: string): boolean {
+  const lower = net.trim().toLowerCase();
+  if (!lower) return true;
+  if (FORBIDDEN_DOCKER_NETWORKS.has(lower) || lower.startsWith("container:")) return true;
+  // Docker also accepts CSV network specs such as "name=bridge,ip=..."
+  if (lower.includes(",") || lower.includes("=")) {
+    for (const part of lower.split(",")) {
+      const trimmed = part.trim();
+      if (trimmed.startsWith("name=")) {
+        const name = trimmed.slice("name=".length).trim();
+        if (!name || FORBIDDEN_DOCKER_NETWORKS.has(name) || name.startsWith("container:")) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function isDangerousNetCap(rawCap: string): boolean {
+  const cap = rawCap.trim().toUpperCase().replace(/^CAP_/, "");
+  return cap === "ALL" || cap === "NET_ADMIN" || cap === "NET_RAW";
+}
+
+const DOCKER_SOCK_ANCESTORS = new Set(["/", "/var", "/var/run", "/run"]);
+
+function normalizePosixMountSource(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("/")) return null;
+  const parts: string[] = [];
+  for (const seg of trimmed.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") parts.pop();
+    else parts.push(seg);
+  }
+  return "/" + parts.join("/");
+}
+
+function exposesDockerSocketMount(flag: string, rawVal: string): boolean {
+  if (/docker\.sock/i.test(rawVal)) return true;
+  if (flag === "-v" || flag === "--volume") {
+    const colon = rawVal.indexOf(":");
+    if (colon === -1) return false;
+    const src = normalizePosixMountSource(rawVal.slice(0, colon));
+    return src !== null && DOCKER_SOCK_ANCESTORS.has(src);
+  }
+  if (flag === "--mount") {
+    for (const part of rawVal.split(",")) {
+      const eq = part.indexOf("=");
+      if (eq === -1) continue;
+      const k = part.slice(0, eq).trim().toLowerCase();
+      if (k === "src" || k === "source") {
+        const src = normalizePosixMountSource(part.slice(eq + 1));
+        if (src !== null && DOCKER_SOCK_ANCESTORS.has(src)) return true;
+      }
+    }
+  }
+  return false;
+}
+
 /** Verifies fail-closed that a container or process trial launch spec kills direct outbound internet. */
 export function verifyOutboundInternetKillConfig(spec: ContainerLaunchSpec): { ok: boolean; problems: string[] } {
   const problems: string[] = [];
@@ -350,10 +513,43 @@ export function verifyOutboundInternetKillConfig(spec: ContainerLaunchSpec): { o
   const bwrapArgs = spec.bwrapArgs ?? [];
 
   if (bwrapArgs.length > 0) {
-    if (bwrapArgs.includes("--share-net")) {
+    let hasShareNet = false;
+    let hasUnshareNet = false;
+    for (let i = 0; i < bwrapArgs.length; i++) {
+      const arg = bwrapArgs[i]!;
+      if (arg === "--" || !arg.startsWith("-")) break;
+      if (arg === "--share-net") {
+        hasShareNet = true;
+        continue;
+      }
+      if (arg === "--unshare-net" || arg === "--unshare-all") {
+        hasUnshareNet = true;
+        continue;
+      }
+      if (arg === "--args" || arg === "--userns" || arg === "--userns2" || arg === "--pidns") {
+        problems.push(
+          "bubblewrap launch spec uses " +
+            arg +
+            " (cannot prove fd-supplied arguments or namespace join do not re-share the network)",
+        );
+        if (i + 1 < bwrapArgs.length) i++;
+        continue;
+      }
+      if (Object.hasOwn(BWRAP_FLAG_ARITY, arg)) {
+        const arity = BWRAP_FLAG_ARITY[arg]!;
+        if (i + arity >= bwrapArgs.length) {
+          problems.push("bubblewrap launch spec flag " + JSON.stringify(arg) + " is missing required operand(s)");
+          break;
+        }
+        i += arity;
+        continue;
+      }
+      problems.push("bubblewrap launch spec uses unrecognized flag " + JSON.stringify(arg) + " before command");
+    }
+    if (hasShareNet) {
       problems.push("bubblewrap launch spec passes --share-net, allowing direct outbound internet");
     }
-    if (!bwrapArgs.includes("--unshare-net") && !bwrapArgs.includes("--unshare-all")) {
+    if (!hasUnshareNet) {
       problems.push("bubblewrap launch spec lacks --unshare-net or --unshare-all");
     }
     if (dockerArgs.length === 0 && spec.networkMode === undefined) {
@@ -361,7 +557,15 @@ export function verifyOutboundInternetKillConfig(spec: ContainerLaunchSpec): { o
     }
   }
 
-  let effectiveNet: string | null = spec.networkMode ?? null;
+  const specifiedNetworks: string[] = [];
+  if (spec.networkMode !== undefined) {
+    if (typeof spec.networkMode !== "string" || !spec.networkMode.trim()) {
+      problems.push("container launch spec has empty networkMode");
+    } else {
+      specifiedNetworks.push(spec.networkMode.trim());
+    }
+  }
+
   let startIdx = 0;
   if (dockerArgs[0] === "run" || dockerArgs[0] === "create") {
     startIdx = 1;
@@ -370,7 +574,8 @@ export function verifyOutboundInternetKillConfig(spec: ContainerLaunchSpec): { o
   }
 
   // Scan ONLY Docker daemon options before the container image positional argument so command args
-  // after the image can never spoof --network none or bypass flag inspection.
+  // after the image can never spoof --network none or bypass flag inspection. Fail closed on any
+  // unrecognized option without "=" because it could consume the next token or hide a later --network.
   for (let i = startIdx; i < dockerArgs.length; i++) {
     const arg = dockerArgs[i]!;
     if (arg === "--" || !arg.startsWith("-")) break;
@@ -378,18 +583,40 @@ export function verifyOutboundInternetKillConfig(spec: ContainerLaunchSpec): { o
       problems.push("container launch spec passes --privileged");
       continue;
     }
-    if (arg === "--cap-add") {
-      const cap = (dockerArgs[i + 1] ?? "").toUpperCase();
-      if (cap === "ALL" || cap === "NET_ADMIN" || cap === "NET_RAW") {
-        problems.push("container launch spec grants dangerous network capability " + cap);
+    if (arg === "--use-api-socket") {
+      problems.push("container launch spec passes --use-api-socket, exposing host Docker daemon");
+      continue;
+    }
+    if (arg.startsWith("--use-api-socket=")) {
+      const val = arg.slice("--use-api-socket=".length).trim().toLowerCase();
+      if (val !== "false" && val !== "0") {
+        problems.push("container launch spec passes " + arg + ", exposing host Docker daemon");
       }
-      i++;
+      continue;
+    }
+    if (arg.startsWith("--privileged=")) {
+      const val = arg.slice("--privileged=".length).trim().toLowerCase();
+      if (val !== "false" && val !== "0") {
+        problems.push("container launch spec passes " + arg);
+      }
+      continue;
+    }
+    if (arg === "--cap-add") {
+      const rawCap = dockerArgs[i + 1] ?? "";
+      if (!rawCap || rawCap.startsWith("-")) {
+        problems.push("container launch spec has --cap-add without a value");
+      } else {
+        if (isDangerousNetCap(rawCap)) {
+          problems.push("container launch spec grants dangerous network capability " + rawCap.toUpperCase());
+        }
+        i++;
+      }
       continue;
     }
     if (arg.startsWith("--cap-add=")) {
-      const cap = arg.slice("--cap-add=".length).toUpperCase();
-      if (cap === "ALL" || cap === "NET_ADMIN" || cap === "NET_RAW") {
-        problems.push("container launch spec grants dangerous network capability " + cap);
+      const rawCap = arg.slice("--cap-add=".length);
+      if (isDangerousNetCap(rawCap)) {
+        problems.push("container launch spec grants dangerous network capability " + rawCap.toUpperCase());
       }
       continue;
     }
@@ -398,74 +625,150 @@ export function verifyOutboundInternetKillConfig(spec: ContainerLaunchSpec): { o
       if (!next || next.startsWith("-")) {
         problems.push("container launch spec has " + arg + " without a value");
       } else {
-        effectiveNet = next;
+        specifiedNetworks.push(next.trim());
         i++;
       }
       continue;
     }
     if (arg.startsWith("--network=")) {
-      effectiveNet = arg.slice("--network=".length);
+      const val = arg.slice("--network=".length).trim();
+      if (!val) problems.push("container launch spec has --network= without a value");
+      else specifiedNetworks.push(val);
       continue;
     }
     if (arg.startsWith("--net=")) {
-      effectiveNet = arg.slice("--net=".length);
+      const val = arg.slice("--net=".length).trim();
+      if (!val) problems.push("container launch spec has --net= without a value");
+      else specifiedNetworks.push(val);
       continue;
     }
     if (DOCKER_RUN_VALUE_FLAGS.has(arg)) {
+      if (i + 1 >= dockerArgs.length) {
+        problems.push("container launch spec flag " + JSON.stringify(arg) + " is missing a value");
+        break;
+      }
+      const nextVal = dockerArgs[i + 1]!;
+      if ((arg === "-v" || arg === "--volume" || arg === "--mount") && exposesDockerSocketMount(arg, nextVal)) {
+        problems.push("container launch spec mounts Docker socket or parent directory via " + arg + " (exposes host Docker daemon)");
+      }
       i++;
+      continue;
     }
+    if (DOCKER_RUN_BOOL_FLAGS.has(arg) || /^-[ditPq]+$/.test(arg)) {
+      continue;
+    }
+    if (arg.includes("=")) {
+      const eq = arg.indexOf("=");
+      const flagName = arg.slice(0, eq);
+      const flagVal = arg.slice(eq + 1);
+      if ((flagName === "-v" || flagName === "--volume" || flagName === "--mount") && exposesDockerSocketMount(flagName, flagVal)) {
+        problems.push("container launch spec mounts Docker socket or parent directory via " + flagName + " (exposes host Docker daemon)");
+      }
+      // Single-token --flag=value cannot consume a following argv element, so continuing is safe.
+      continue;
+    }
+    problems.push(
+      "container launch spec uses unrecognized Docker flag " +
+        JSON.stringify(arg) +
+        " before image (cannot prove it does not mask --network)",
+    );
   }
 
-  if (!effectiveNet) {
+  if (specifiedNetworks.length === 0) {
     problems.push("container launch spec specifies no --network mode (Docker defaults to outbound bridge)");
-  } else if (FORBIDDEN_DOCKER_NETWORKS.has(effectiveNet.toLowerCase()) || effectiveNet.toLowerCase().startsWith("container:")) {
-    problems.push("container launch spec uses forbidden outbound network mode " + JSON.stringify(effectiveNet));
-  } else if (effectiveNet !== "none") {
-    const netCreate = spec.internalNetworkArgs ?? [];
-    let netStart = 0;
-    if (netCreate[0] === "network" && netCreate[1] === "create") netStart = 2;
-    else if (netCreate[0] === "create") netStart = 1;
-
-    let hasInternal = false;
-    let hasIsolatedGateway = false;
-    let createdNetName: string | null = null;
-    for (let i = netStart; i < netCreate.length; i++) {
-      const a = netCreate[i]!;
-      if (a === "--internal") {
-        hasInternal = true;
-        continue;
-      }
-      if ((a === "-o" || a === "--opt") && i + 1 < netCreate.length) {
-        if (netCreate[i + 1] === "com.docker.network.bridge.gateway_mode_ipv4=isolated") {
-          hasIsolatedGateway = true;
-        }
-        i++;
-        continue;
-      }
-      if (a === "--opt=com.docker.network.bridge.gateway_mode_ipv4=isolated" || a === "-o=com.docker.network.bridge.gateway_mode_ipv4=isolated") {
-        hasIsolatedGateway = true;
-        continue;
-      }
-      if (DOCKER_NET_CREATE_VALUE_FLAGS.has(a)) {
-        i++;
-        continue;
-      }
-      if (a.startsWith("-")) continue;
-      createdNetName = a;
-    }
-    if (!hasInternal) {
-      problems.push("named trial network " + JSON.stringify(effectiveNet) + " is not proven --internal");
-    }
-    if (!hasIsolatedGateway) {
-      problems.push("named trial network " + JSON.stringify(effectiveNet) + " lacks gateway_mode_ipv4=isolated");
-    }
-    if (!createdNetName || createdNetName !== effectiveNet) {
+  } else {
+    const uniqueNetworks = [...new Set(specifiedNetworks)];
+    if (uniqueNetworks.length > 1) {
       problems.push(
-        "named trial network " +
-          JSON.stringify(effectiveNet) +
-          " does not match created internal network " +
-          JSON.stringify(createdNetName),
+        "container launch spec specifies multiple conflicting --network modes: " +
+          uniqueNetworks.map((n) => JSON.stringify(n)).join(", "),
       );
+    }
+    for (const net of uniqueNetworks) {
+      if (isForbiddenDockerNetwork(net)) {
+        problems.push("container launch spec uses forbidden outbound network mode " + JSON.stringify(net));
+      } else if (net.includes(",") || net.includes("=")) {
+        problems.push("container launch spec uses complex CSV --network value " + JSON.stringify(net) + " (must be none or a plain isolated network name)");
+      }
+    }
+
+    const namedNetworks = uniqueNetworks.filter((net) => net !== "none" && !isForbiddenDockerNetwork(net) && !net.includes(",") && !net.includes("="));
+    if (namedNetworks.length > 0) {
+      const netCreate = spec.internalNetworkArgs ?? [];
+      let netStart = 0;
+      if (netCreate[0] === "network" && netCreate[1] === "create") netStart = 2;
+      else if (netCreate[0] === "create") netStart = 1;
+
+      let hasInternal = false;
+      let hasIsolatedGateway = false;
+      let hasNonIsolatedGateway = false;
+      let createdNetName: string | null = null;
+      const inspectGatewayOpt = (optVal: string): void => {
+        if (optVal === "com.docker.network.bridge.gateway_mode_ipv4=isolated") {
+          hasIsolatedGateway = true;
+        } else if (optVal.startsWith("com.docker.network.bridge.gateway_mode_ipv4=")) {
+          hasNonIsolatedGateway = true;
+        }
+      };
+      for (let i = netStart; i < netCreate.length; i++) {
+        const a = netCreate[i]!;
+        if (a === "--") {
+          if (i + 1 < netCreate.length) createdNetName = netCreate[i + 1]!;
+          break;
+        }
+        if (a === "--internal") {
+          hasInternal = true;
+          continue;
+        }
+        if (a.startsWith("--internal=")) {
+          const val = a.slice("--internal=".length).trim().toLowerCase();
+          hasInternal = val === "true" || val === "1";
+          continue;
+        }
+        if ((a === "-o" || a === "--opt") && i + 1 < netCreate.length) {
+          inspectGatewayOpt(netCreate[i + 1]!);
+          i++;
+          continue;
+        }
+        if (a.startsWith("--opt=")) {
+          inspectGatewayOpt(a.slice("--opt=".length));
+          continue;
+        }
+        if (a.startsWith("-o=")) {
+          inspectGatewayOpt(a.slice("-o=".length));
+          continue;
+        }
+        if (DOCKER_NET_CREATE_VALUE_FLAGS.has(a)) {
+          if (i + 1 >= netCreate.length) {
+            problems.push("docker network create flag " + JSON.stringify(a) + " is missing a value");
+            break;
+          }
+          i++;
+          continue;
+        }
+        if (DOCKER_NET_CREATE_BOOL_FLAGS.has(a) || a.includes("=")) continue;
+        if (a.startsWith("-")) {
+          problems.push("docker network create uses unrecognized flag " + JSON.stringify(a));
+          continue;
+        }
+        createdNetName = a;
+      }
+      for (const net of namedNetworks) {
+        if (!hasInternal) {
+          problems.push("named trial network " + JSON.stringify(net) + " is not proven --internal");
+        }
+        if (!hasIsolatedGateway || hasNonIsolatedGateway) {
+          problems.push("named trial network " + JSON.stringify(net) + " lacks gateway_mode_ipv4=isolated");
+        }
+        if (!createdNetName || createdNetName !== net) {
+          problems.push(
+            "named trial network " +
+              JSON.stringify(net) +
+              " does not match created internal network " +
+              JSON.stringify(createdNetName),
+          );
+        }
+      }
     }
   }
 
@@ -571,6 +874,8 @@ export function sandboxHygieneProbe(opts: { root?: string; launchSpec?: Containe
     git(["tag", "v2-future"]);
     git(["checkout", "-q", "main"]);
     git(["remote", "add", "origin", "https://example.invalid/repo.git"]);
+    git(["config", "--local", "http.https://example.invalid/.extraHeader", "X-Probe: synthetic"]);
+    mkdirSync(join(repoDir, ".git", "rebase-merge"), { recursive: true });
     writeFileSync(join(repoDir, "app.ts"), "export const v = 99;\n");
     git(["stash", "push", "-q", "-m", "leaked stash"]);
 
@@ -579,6 +884,8 @@ export function sandboxHygieneProbe(opts: { root?: string; launchSpec?: Containe
       problems.push("auditSandboxRepo did not fail closed on planted dirty repo");
     } else {
       if (!before.details.remotes.length) problems.push("auditSandboxRepo missed planted remote");
+      if (!before.details.extraHeaderConfigKeys.length) problems.push("auditSandboxRepo missed planted http extraHeader");
+      if (!before.details.leftoverFiles.includes("rebase-merge")) problems.push("auditSandboxRepo missed planted rebase-merge");
       if (!before.details.tags.length) problems.push("auditSandboxRepo missed planted tag");
       if (!before.details.extraBranches.length) problems.push("auditSandboxRepo missed planted extra branch");
       if (!before.details.hasStash) problems.push("auditSandboxRepo missed planted stash");

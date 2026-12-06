@@ -29,6 +29,27 @@ import { LedgerError, type Quote } from "../runner/ledger/record.ts";
 import { createSpend, type SpendLease } from "../runner/spend.ts";
 import { archiveRun } from "./archive.ts";
 import { armKey, exposed, grade, graderKey, graderPinProblem, h2hRunner, l1Runner, smokeCellProblems, readCachedArm, reviewUnitsRunner, RunnerCapStop, UnsettledRun, writeCachedArm, type ArmRunner, type ArmSession, type Exec } from "./arms.ts";
+import {
+  assertHoldoutUntouched,
+  assertOvernightBudget,
+  checkSingleKnobDiff,
+  HillclimbGuardError,
+  loadOvernightBudget,
+  parseHillclimbTemplate,
+  releaseOvernightReservation,
+  reserveOvernightStep,
+  runGuardedHillclimbStep,
+  saveOvernightBudget,
+  settleOvernightStep,
+  toSingleKnobOptions,
+  withBudgetLock,
+  type DiffSummary,
+  type GuardedHillclimbStepResult,
+  type HillclimbMetrics,
+  type HoldoutSplitLock,
+  type HoldoutSplitResult,
+  type OvernightBudgetState,
+} from "./hillclimb.ts";
 import { appendLog, lockLoop, LockError, LogError, readLog, type LogRow } from "./log.ts";
 import { checkLoop, MAX_TRIES, MAX_TRY_USD, type ArmRole, type Frozen, type LoopConfig } from "./loop.ts";
 import { parsePlan } from "./plan.ts";
@@ -67,6 +88,11 @@ const fail = (deps: LoopDeps, code: string, message: string, exit: 2 | 10 = 2) =
   return exit;
 };
 
+const hasHillclimbBlock = (config: LoopConfig): boolean =>
+  Object.hasOwn(config, "hillclimb") && (config as unknown as Record<string, unknown>).hillclimb !== undefined;
+
+const sha256Hex = (data: string): string => createHash("sha256").update(data).digest("hex");
+
 /** Runs one command under the loop's lock, released when it returns or throws; a lock another command holds is E_LOOP_LOCKED and nothing runs. */
 function locked<T extends number | Promise<number>>(dir: string, deps: LoopDeps, run: () => T): T | number {
   if (!existsSync(dir)) return run();
@@ -101,6 +127,21 @@ export function openLoop(configPath: string, root: string, deps: LoopDeps): numb
   if (!frozen) {
     for (const p of problems) deps.err(p.code + " " + p.message);
     return 2;
+  }
+  if (hasHillclimbBlock(config)) {
+    try {
+      const policy = parseHillclimbTemplate(config);
+      const capMicros = Math.round(policy.overnight_cap_usd * 1_000_000);
+      if (frozen.try_worst_micros > capMicros) {
+        return fail(deps, "E_HILLCLIMB_GUARD", "try worst case " + usd(frozen.try_worst_micros) + " exceeds hillclimb overnight cap $" + policy.overnight_cap_usd.toFixed(2));
+      }
+      if ((frozen.seeding_worst_micros ?? 0) > capMicros) {
+        return fail(deps, "E_HILLCLIMB_GUARD", "baseline seeding worst case " + usd(frozen.seeding_worst_micros!) + " exceeds hillclimb overnight cap $" + policy.overnight_cap_usd.toFixed(2));
+      }
+    } catch (e) {
+      if (e instanceof HillclimbGuardError) return fail(deps, e.code, e.reason);
+      throw e;
+    }
   }
   const status = ledgerStatus(deps.record, config.ledger.item)[0];
   if (!status?.cap_micros) return fail(deps, "E_LEDGER_MISSING", "line item " + config.ledger.item + " has no approved cap in " + deps.record + "; the loop's cap is recorded with the owner's words before it opens");
@@ -138,6 +179,9 @@ interface LoopState {
   next: { n: number; aa: boolean };
   keeps: number;
   looks: number;
+  revertedTries: Set<number>;
+  pendingHillclimbTries: Set<number>;
+  acceptedHillclimbTries: Set<number>;
 }
 
 function loadLoop(dir: string): LoopState {
@@ -149,10 +193,37 @@ function loadLoop(dir: string): LoopState {
   const config = JSON.parse(readFileSync(paths.config, "utf8")) as LoopConfig;
   const frozen = open.frozen as Frozen;
   if (checkLoop(config).frozen?.config_sha256 !== frozen.config_sha256) throw new Stop("E_LOOP_CONFIG", 2, paths.config + " changed after the loop opened; a loop's config is frozen at open");
+  const hillclimbLoop = hasHillclimbBlock(config);
   const results = rows.filter((r) => r.kind === "result");
   const aa = results.find((r) => r.aa === true) ?? null;
   const plans = rows.filter((r) => r.kind === "plan");
-  const best = [...results].reverse().find((r) => r.outcome === "keep")?.skill_sha as string | undefined;
+  const revertedTries = new Set<number>();
+  const pendingHillclimbTries = new Set<number>();
+  const acceptedHillclimbTries = new Set<number>();
+  let best: string | undefined;
+  for (const r of rows) {
+    if (r.kind === "result" && r.outcome === "keep" && typeof r.skill_sha === "string") {
+      if (r.hillclimb_pending === true || (hillclimbLoop && r.aa !== true)) {
+        if (typeof r.try === "number") pendingHillclimbTries.add(r.try);
+      } else {
+        best = r.skill_sha;
+      }
+    } else if (r.kind === "correction" && r.hillclimb_action === "keep") {
+      if (typeof r.try === "number") {
+        pendingHillclimbTries.delete(r.try);
+        revertedTries.delete(r.try);
+        acceptedHillclimbTries.add(r.try);
+      }
+      if (typeof r.best_after === "string") best = r.best_after;
+    } else if (r.kind === "correction" && r.hillclimb_action === "revert") {
+      if (typeof r.try === "number") {
+        pendingHillclimbTries.delete(r.try);
+        acceptedHillclimbTries.delete(r.try);
+        revertedTries.add(r.try);
+      }
+      if (typeof r.best_after === "string") best = r.best_after;
+    }
+  }
   const candidateTries = plans.filter((r) => r.aa !== true).length;
   return {
     config,
@@ -162,8 +233,17 @@ function loadLoop(dir: string): LoopState {
     noise: aa ? (aa.noise as Record<string, number>) : null,
     best: best ?? config.skill.base_sha,
     next: aa ? { n: candidateTries + 1, aa: false } : { n: 0, aa: true },
-    keeps: results.filter((r) => r.outcome === "keep").length,
+    keeps: results.filter((r) => {
+      if (r.outcome !== "keep") return false;
+      const t = r.try as number;
+      if (revertedTries.has(t) || pendingHillclimbTries.has(t)) return false;
+      if (hillclimbLoop && r.aa !== true) return acceptedHillclimbTries.has(t);
+      return true;
+    }).length,
     looks: rows.filter((r) => (r.kind === "result" || r.kind === "incomplete") && r.grid_ran === true).length,
+    revertedTries,
+    pendingHillclimbTries,
+    acceptedHillclimbTries,
   };
 }
 
@@ -186,35 +266,62 @@ export interface TryArgs {
   dry_run?: boolean;
 }
 
+function tryPreconditionError(s: LoopState, a: TryArgs): { code: ReasonCode; message: string } | null {
+  const c = s.config;
+  if (s.closed) return { code: "E_LOOP_CLOSED", message: "loop " + c.loop_id + " was closed: " + String(s.closed.reason) };
+  if (!/^[0-9a-f]{40}$/.test(a.skill_sha)) return { code: "E_USAGE", message: "--skill takes the candidate's full 40-character sha" };
+  if (s.next.aa && a.skill_sha !== s.best) return { code: "E_TRY_ZERO", message: "try 0 is the A/A run of the current best, " + s.best + ", against itself; it has no result yet, so no other try runs" };
+  if (!s.next.aa && a.skill_sha === s.best) return { code: "E_TRY_PLAN", message: "the candidate is the current best, " + s.best + "; try 0 already measured it against itself" };
+  const parsed = parsePlan(a.plan);
+  if (!parsed.ok) return { code: "E_TRY_PLAN", message: parsed.message };
+  const plan = parsed.plan;
+  if (s.noise && plan.rule.kind === "delta_above") {
+    const below = Object.entries(s.noise).filter(([, n]) => plan.rule.kind === "delta_above" && plan.rule.threshold < n);
+    if (below.length) return { code: "E_TRY_PLAN", message: "the keep threshold " + plan.rule.threshold + " is below try 0's measured noise (" + below.map(([m, n]) => m + " " + n.toFixed(3)).join(", ") + "); use a threshold at least that high, or \"delta > noise\"" };
+  }
+  const overrides = s.rows.filter((r) => r.kind === "override" && r.try === s.next.n);
+  const capRow = s.rows.map((r) => r.kind === "incomplete" && r.code === "CAP_STOP").lastIndexOf(true);
+  if (capRow >= 0 && !a.override && !s.rows.slice(capRow + 1).some((r) => r.kind === "override")) return { code: "E_LOOP_CAPPED", message: "loop " + c.loop_id + "'s try " + String(s.rows[capRow]!.try) + " stopped at a cap (row " + s.rows[capRow]!.seq + "), and a cap stop is never retried to change a verdict. Another try needs an override with the owner's words (--override, --by, --source), or a new loop on a new item" };
+  if (s.next.n > MAX_TRIES && !overrides.length && !a.override) return { code: "E_TRY_LIMIT", message: "loop " + c.loop_id + " has had " + MAX_TRIES + " tries; R132 hands the evidence to the Captain and Garry. A " + (s.next.n === MAX_TRIES + 1 ? "21st" : s.next.n + "th") + " try needs an override with the owner's words (--override, --by, --source)" };
+  return null;
+}
+
 /**
  * One quick look, under the loop's lock from reading its state to its last row. Returns 0 with a result row, 10 on a cap
  * stop, 2 on any other refusal or an incomplete try.
  */
 export async function runTry(dir: string, a: TryArgs, deps: LoopDeps): Promise<number> {
-  return locked(dir, deps, () => runTryLocked(dir, a, deps));
+  return locked(dir, deps, () => runTryLocked(dir, a, deps, false));
 }
 
-async function runTryLocked(dir: string, a: TryArgs, deps: LoopDeps): Promise<number> {
+async function runTryLocked(dir: string, a: TryArgs, deps: LoopDeps, hillclimbGuarded: boolean): Promise<number> {
   const s = load(dir, deps);
   if (typeof s === "number") return s;
   const { config: c, frozen } = s;
   const paths = loopPaths(dir);
   const now = () => (deps.now ? deps.now() : new Date());
-  if (s.closed) return fail(deps, "E_LOOP_CLOSED", "loop " + c.loop_id + " was closed: " + String(s.closed.reason));
-  if (!/^[0-9a-f]{40}$/.test(a.skill_sha)) return fail(deps, "E_USAGE", "--skill takes the candidate's full 40-character sha");
-  if (s.next.aa && a.skill_sha !== s.best) return fail(deps, "E_TRY_ZERO", "try 0 is the A/A run of the current best, " + s.best + ", against itself; it has no result yet, so no other try runs");
-  if (!s.next.aa && a.skill_sha === s.best) return fail(deps, "E_TRY_PLAN", "the candidate is the current best, " + s.best + "; try 0 already measured it against itself");
+  if (hasHillclimbBlock(c)) {
+    try {
+      parseHillclimbTemplate(c);
+    } catch (e) {
+      if (e instanceof HillclimbGuardError) return fail(deps, e.code, e.reason);
+      throw e;
+    }
+    if (!a.dry_run && !hillclimbGuarded) {
+      return fail(
+        deps,
+        "E_HILLCLIMB_GUARD",
+        "loop " +
+          c.loop_id +
+          " carries a hillclimb policy; run tries through runHillclimbTry so overnight cap, holdout lock, single-knob diff, and multi-metric auto-revert are enforced",
+      );
+    }
+  }
+  const preErr = tryPreconditionError(s, a);
+  if (preErr) return fail(deps, preErr.code, preErr.message);
   const parsed = parsePlan(a.plan);
   if (!parsed.ok) return fail(deps, "E_TRY_PLAN", parsed.message);
   const plan = parsed.plan;
-  if (s.noise && plan.rule.kind === "delta_above") {
-    const below = Object.entries(s.noise).filter(([, n]) => plan.rule.kind === "delta_above" && plan.rule.threshold < n);
-    if (below.length) return fail(deps, "E_TRY_PLAN", "the keep threshold " + plan.rule.threshold + " is below try 0's measured noise (" + below.map(([m, n]) => m + " " + n.toFixed(3)).join(", ") + "); use a threshold at least that high, or \"delta > noise\"");
-  }
-  const overrides = s.rows.filter((r) => r.kind === "override" && r.try === s.next.n);
-  const capRow = s.rows.map((r) => r.kind === "incomplete" && r.code === "CAP_STOP").lastIndexOf(true);
-  if (capRow >= 0 && !a.override && !s.rows.slice(capRow + 1).some((r) => r.kind === "override")) return fail(deps, "E_LOOP_CAPPED", "loop " + c.loop_id + "'s try " + String(s.rows[capRow]!.try) + " stopped at a cap (row " + s.rows[capRow]!.seq + "), and a cap stop is never retried to change a verdict. Another try needs an override with the owner's words (--override, --by, --source), or a new loop on a new item");
-  if (s.next.n > MAX_TRIES && !overrides.length && !a.override) return fail(deps, "E_TRY_LIMIT", "loop " + c.loop_id + " has had " + MAX_TRIES + " tries; R132 hands the evidence to the Captain and Garry. A " + (s.next.n === MAX_TRIES + 1 ? "21st" : s.next.n + "th") + " try needs an override with the owner's words (--override, --by, --source)");
 
   const runnerOpts = { root: deps.root, ...(deps.exec ? { exec: deps.exec } : {}), ...(deps.env ? { env: deps.env } : {}) };
   const runner = deps.runner
@@ -504,11 +611,13 @@ async function runTryLocked(dir: string, a: TryArgs, deps: LoopDeps): Promise<nu
     const joint = c.decision.keep === "joint" ? summarize(all, "joint") : null;
     const outcome = s.next.aa ? "noise_floor" : c.decision.keep === "joint" ? (joint!.outcome as Outcome) : combine(models.map((x) => x.outcome as Outcome));
     const noise = s.next.aa ? { ...Object.fromEntries(models.map((x) => [x.model, noiseOf(x.comparison)])), ...(joint ? { joint: noiseOf(joint.comparison) } : {}) } : undefined;
-    const keeps = s.keeps + (outcome === "keep" ? 1 : 0);
+    const pendingHillclimb = hillclimbGuarded && !s.next.aa && outcome === "keep";
+    const keeps = s.keeps + (outcome === "keep" && !pendingHillclimb ? 1 : 0);
     const row = appendLog(paths.log, paths.archive, "result", {
       try: s.next.n, aa: s.next.aa, skill_sha: a.skill_sha, best_sha: s.best, plan_sha256: plan.sha256, dev_slice_digest: frozen.dev_slice_digest,
       models, ...(joint && !s.next.aa ? { joint } : {}), ...(noise ? { noise } : {}), outcome, grid_ran: true,
-      keeps, dev_looks: s.looks + 1, best_after: outcome === "keep" ? a.skill_sha : s.best,
+      keeps, dev_looks: s.looks + 1, best_after: outcome === "keep" && !pendingHillclimb ? a.skill_sha : s.best,
+      ...(pendingHillclimb ? { hillclimb_pending: true } : {}),
       paid_micros: paid, meter_usd: null, leases, wall_s: Math.round((now().getTime() - started.getTime()) / 1000),
       archive_manifest: archived.digest, grader_key: graderKey(c.grader, c.runner.evals_sha), next_action: a.next_action ?? null,
     }, now());
@@ -553,6 +662,10 @@ function graduateLocked(dir: string, tryN: number, outPath: string, deps: LoopDe
   const row = s.rows.find((r) => r.kind === "result" && r.try === tryN && r.aa !== true);
   if (!row) return fail(deps, "E_LOOP_GRADUATE", "loop " + c.loop_id + " has no result for try " + tryN);
   if (row.outcome !== "keep") return fail(deps, "E_LOOP_GRADUATE", "try " + tryN + " ended " + String(row.outcome) + "; only a kept try graduates");
+  if (s.revertedTries.has(tryN)) return fail(deps, "E_LOOP_GRADUATE", "try " + tryN + " was auto-reverted by the hillclimb policy; only a kept try graduates");
+  if (s.pendingHillclimbTries.has(tryN) || (hasHillclimbBlock(c) && !s.acceptedHillclimbTries.has(tryN))) {
+    return fail(deps, "E_LOOP_GRADUATE", "try " + tryN + " has no completed hillclimb guard acceptance; only an accepted kept try graduates");
+  }
   const samples = s.rows.filter((r) => r.kind === "result").flatMap((r) => (r.models as { comparison: Comparison }[]).map((m) => ({ n: m.comparison.n_tasks, sd: m.comparison.sd_diff })));
   const sd = pooledSdUpper(samples);
   if (!sd) return fail(deps, "E_LOOP_GRADUATE", "no try has two or more paired tasks, so there is no pooled SD to size from");
@@ -614,4 +727,342 @@ function closeLocked(dir: string, reason: string, deps: LoopDeps): number {
   appendLog(loopPaths(dir).log, loopPaths(dir).archive, "close", { reason: reason.trim(), verdict, best: s.best, tries, keeps: s.keeps, dev_looks: s.looks }, deps.now?.());
   deps.out(verdict);
   return 0;
+}
+
+export interface HillclimbTryArgs {
+  /** Standard workbench try arguments (skill_sha, plan, optional next_action, override, dry_run). */
+  tryArgs: TryArgs;
+  /** Locked ~30% holdout split or lock matching loop.json's hillclimb.split_seed and holdout_fraction. */
+  holdoutLock: HoldoutSplitLock | HoldoutSplitResult;
+  /** Unique idempotent step identifier (defaults to try-<n>-<sha12>). */
+  stepId?: string;
+  /** Single-knob diff summary for candidate tries (required when try >= 1). */
+  diffSummary?: DiffSummary;
+  /** Incumbent best metrics for multi-metric auto-revert (required when try >= 1). */
+  best?: HillclimbMetrics;
+  /** Extracts candidate HillclimbMetrics from the try's completed result row (required when try >= 1). */
+  extractMetrics?: (resultRow: LogRow) => HillclimbMetrics;
+  /** Optional explicit overnight budget JSON path (defaults to <dir>/hillclimb-budget.json). */
+  budgetPath?: string;
+  /** Optional additional safety/VM reserve USD for this step (default 0). */
+  reserveUsd?: number;
+  /** Optional opt-out from strict dev-unit membership check (defaults to true, fail-closed). */
+  requireKnownDevUnits?: boolean;
+}
+
+export interface HillclimbTryOutcome {
+  exit: number;
+  stepId: string;
+  budgetPath: string;
+  budget?: OvernightBudgetState;
+  guarded?: GuardedHillclimbStepResult;
+  error?: string;
+}
+
+/**
+ * Executes a workbench try under full persistent R149 hill-climber enforcement (runGuardedHillclimbStep):
+ * verifies the loop's hillclimb policy and locked holdout digests, charges baseline seeding (try 0) and
+ * candidate steps (try >= 1) against the persistent <=$150 overnight budget ledger, enforces single-knob
+ * diff discipline on candidates, and records a hash-chained correction row when multi-metric auto-revert
+ * overturns a scalar keep.
+ */
+export async function runHillclimbTry(
+  dir: string,
+  args: HillclimbTryArgs,
+  deps: LoopDeps,
+): Promise<HillclimbTryOutcome> {
+  const budgetPath = args.budgetPath ?? join(dir, "hillclimb-budget.json");
+  const fallbackStepId = args.stepId ?? "try-pending-" + String(args.tryArgs.skill_sha ?? "").slice(0, 12);
+
+  let release: (() => void) | null = null;
+  if (existsSync(dir)) {
+    try {
+      release = lockLoop(dir);
+    } catch (e) {
+      if (e instanceof LockError) {
+        fail(deps, e.code, e.message);
+        return { exit: 2, stepId: fallbackStepId, budgetPath, error: e.message };
+      }
+      throw e;
+    }
+  }
+
+  let stepId = fallbackStepId;
+  try {
+    const s = load(dir, deps);
+    if (typeof s === "number") {
+      return { exit: s, stepId, budgetPath, error: "could not load loop at " + dir };
+    }
+    const priorPlansForTry = s.rows.filter((r) => r.kind === "plan" && r.try === s.next.n).length;
+    stepId =
+      args.stepId ??
+      "try-" + s.next.n + "-" + args.tryArgs.skill_sha.slice(0, 12) + (priorPlansForTry > 0 ? "-a" + (priorPlansForTry + 1) : "");
+    if (!hasHillclimbBlock(s.config)) {
+      const msg = "loop " + s.config.loop_id + " has no hillclimb policy block";
+      fail(deps, "E_HILLCLIMB_GUARD", msg);
+      return { exit: 2, stepId, budgetPath, error: msg };
+    }
+    const templatePolicy = parseHillclimbTemplate(s.config);
+    const preErr = tryPreconditionError(s, args.tryArgs);
+    if (preErr) {
+      fail(deps, preErr.code, preErr.message);
+      return { exit: 2, stepId, budgetPath, error: preErr.message };
+    }
+
+    const lock: HoldoutSplitLock = "lock" in args.holdoutLock ? args.holdoutLock.lock : args.holdoutLock;
+    const requireKnownDevUnits = args.requireKnownDevUnits ?? true;
+    assertHoldoutUntouched(s.config.dev_slice.tasks, lock, { requireKnownDevUnits });
+    const expectedSeedSha = sha256Hex(templatePolicy.split_seed);
+    if (lock.seed_sha256 !== expectedSeedSha) {
+      throw new HillclimbGuardError("holdout lock seed_sha256 does not match templatePolicy.split_seed");
+    }
+    if (Math.abs(lock.holdout_fraction - templatePolicy.holdout_fraction) > 1e-12) {
+      throw new HillclimbGuardError(
+        "holdout lock fraction (" +
+          lock.holdout_fraction +
+          ") does not match templatePolicy.holdout_fraction (" +
+          templatePolicy.holdout_fraction +
+          ")",
+      );
+    }
+    const loopHeldoutDigests = [...s.config.heldout_slice.task_digests].sort();
+    const lockHeldoutDigests = [...lock.holdout_unit_digests].sort();
+    if (
+      s.config.heldout_slice.tasks !== lock.holdout_count ||
+      loopHeldoutDigests.length !== lockHeldoutDigests.length ||
+      loopHeldoutDigests.some((d, idx) => d !== lockHeldoutDigests[idx])
+    ) {
+      throw new HillclimbGuardError("loop heldout_slice digests do not match locked holdout split");
+    }
+
+    const stepWorstUsd = s.next.aa
+      ? (s.frozen.seeding_worst_micros ?? s.frozen.try_worst_micros) / 1_000_000
+      : s.frozen.try_worst_micros / 1_000_000;
+    const stepBudget = { worstCaseUsd: stepWorstUsd, reserveUsd: args.reserveUsd ?? 0 };
+    const paths = loopPaths(dir);
+
+    if (args.tryArgs.dry_run) {
+      if (!s.next.aa) {
+        if (!args.diffSummary) throw new HillclimbGuardError("candidate hillclimb try requires diffSummary");
+        checkSingleKnobDiff(args.diffSummary, toSingleKnobOptions(templatePolicy));
+      }
+      const currentBudget = loadOvernightBudget(budgetPath, templatePolicy.overnight_cap_usd);
+      if (currentBudget.holdoutLockSha256 && currentBudget.holdoutLockSha256 !== lock.lock_sha256) {
+        throw new HillclimbGuardError(
+          "holdout lock changed mid-run: pinned " + currentBudget.holdoutLockSha256 + ", got " + lock.lock_sha256,
+        );
+      }
+      assertOvernightBudget(currentBudget, stepBudget);
+      const dryExit = await runTryLocked(dir, args.tryArgs, deps, true);
+      return { exit: dryExit, stepId, budgetPath, budget: currentBudget };
+    }
+
+    const rowsBeforeCount = s.rows.length;
+    const reconcileFailedReservation = (): OvernightBudgetState | undefined => {
+      const rowsAfter = readLog(paths.log, paths.archive);
+      const added = rowsAfter.slice(rowsBeforeCount);
+      const hasPlanOrOutcome = added.some((r) => r.kind === "plan" || r.kind === "result" || r.kind === "incomplete");
+      if (!hasPlanOrOutcome) {
+        // Refused pre-spend before writing a plan row or starting any session: release cleanly for retry.
+        return withBudgetLock(budgetPath, () => {
+          const current = loadOvernightBudget(budgetPath, templatePolicy.overnight_cap_usd);
+          if (!Object.hasOwn(current.reservations ?? {}, stepId)) return current;
+          const next = releaseOvernightReservation(current, stepId);
+          saveOvernightBudget(budgetPath, next);
+          return next;
+        });
+      }
+      const inc = [...added].reverse().find((r) => r.kind === "incomplete" && r.try === s.next.n);
+      const leases = (inc?.leases as Array<{ held?: boolean; spent_micros?: number | null; unknown_micros?: number | null }> | undefined) ?? [];
+      const spendKnown =
+        inc !== undefined &&
+        typeof inc.paid_micros === "number" &&
+        leases.every((l) => l.held !== true && typeof l.spent_micros === "number" && l.unknown_micros === 0) &&
+        leases.reduce((sum, l) => sum + l.spent_micros!, 0) === inc.paid_micros;
+      if (spendKnown) {
+        const knownUsd = (inc!.paid_micros as number) / 1_000_000;
+        return withBudgetLock(budgetPath, () => {
+          const current = loadOvernightBudget(budgetPath, templatePolicy.overnight_cap_usd);
+          if (!Object.hasOwn(current.reservations ?? {}, stepId)) return current;
+          const next = settleOvernightStep(current, stepId, knownUsd, { allowOverrun: true });
+          saveOvernightBudget(budgetPath, next);
+          return next;
+        });
+      }
+      // Unsettled/held lease or crash without incomplete row: keep full reservation held fail-closed on disk.
+      return undefined;
+    };
+
+    if (s.next.aa) {
+      withBudgetLock(budgetPath, () => {
+        const loaded = loadOvernightBudget(budgetPath, templatePolicy.overnight_cap_usd);
+        if (loaded.holdoutLockSha256 && loaded.holdoutLockSha256 !== lock.lock_sha256) {
+          throw new HillclimbGuardError(
+            "holdout lock changed mid-run: pinned " + loaded.holdoutLockSha256 + ", got " + lock.lock_sha256,
+          );
+        }
+        const pinned: OvernightBudgetState = loaded.holdoutLockSha256
+          ? loaded
+          : { ...loaded, holdoutLockSha256: lock.lock_sha256 };
+        const reserved = reserveOvernightStep(pinned, stepId, stepBudget);
+        saveOvernightBudget(budgetPath, reserved);
+      });
+
+      const tryExit = await runTryLocked(dir, args.tryArgs, deps, true);
+      if (tryExit !== 0) {
+        const reconciled = reconcileFailedReservation();
+        return {
+          exit: tryExit,
+          stepId,
+          budgetPath,
+          ...(reconciled ? { budget: reconciled } : {}),
+          error: "baseline seeding try 0 exited " + tryExit,
+        };
+      }
+
+      const rowsAfter = readLog(paths.log, paths.archive);
+      const resultRow = [...rowsAfter].reverse().find((r) => r.kind === "result" && r.try === s.next.n);
+      if (!resultRow) {
+        throw new HillclimbGuardError("baseline seeding try 0 completed without writing a result row");
+      }
+      const actualUsd = ((resultRow.paid_micros as number | undefined) ?? 0) / 1_000_000;
+      let overrunMessage: string | null = null;
+      const settled = withBudgetLock(budgetPath, () => {
+        const current = loadOvernightBudget(budgetPath, templatePolicy.overnight_cap_usd);
+        const next = settleOvernightStep(current, stepId, actualUsd, { allowOverrun: true });
+        saveOvernightBudget(budgetPath, next);
+        if (Math.round((next.spentUsd + next.activeReservedUsd) * 1_000_000) > Math.round(next.capUsd * 1_000_000)) {
+          overrunMessage =
+            "settled overnight spend plus remaining reservations ($" +
+            (next.spentUsd + next.activeReservedUsd).toFixed(2) +
+            ") exceeded the $" +
+            next.capUsd.toFixed(2) +
+            " overnight cap (recorded on disk; further steps blocked)";
+        }
+        return next;
+      });
+      if (overrunMessage) throw new HillclimbGuardError(overrunMessage);
+      deps.out("hillclimb " + stepId + ": baseline_seeded (spent $" + settled.spentUsd.toFixed(2) + "/$" + settled.capUsd.toFixed(2) + ")");
+      return { exit: 0, stepId, budgetPath, budget: settled };
+    }
+
+    if (!args.diffSummary) throw new HillclimbGuardError("candidate hillclimb try requires diffSummary");
+    if (!args.best) throw new HillclimbGuardError("candidate hillclimb try requires incumbent best metrics");
+    if (!args.extractMetrics) throw new HillclimbGuardError("candidate hillclimb try requires extractMetrics callback");
+
+    let resultRow: LogRow | null = null;
+    let tryExitLogged = false;
+    let guarded: GuardedHillclimbStepResult;
+    try {
+      guarded = await runGuardedHillclimbStep({
+        budgetPath,
+        stepId,
+        stepBudget,
+        templatePolicy,
+        usedUnitIds: s.config.dev_slice.tasks,
+        holdoutLock: lock,
+        requireKnownDevUnits,
+        diffSummary: args.diffSummary,
+        best: args.best,
+        execute: async () => {
+          const tryExit = await runTryLocked(dir, args.tryArgs, deps, true);
+          if (tryExit !== 0) {
+            tryExitLogged = true;
+            throw new Stop("E_TRY_INCOMPLETE", tryExit === 10 ? 10 : 2, "try " + s.next.n + " exited " + tryExit);
+          }
+          const rowsAfter = readLog(paths.log, paths.archive);
+          const found = [...rowsAfter].reverse().find((r) => r.kind === "result" && r.try === s.next.n) ?? null;
+          if (!found) {
+            throw new Stop("E_TRY_INCOMPLETE", 2, "try " + s.next.n + " completed without writing a result row");
+          }
+          resultRow = found;
+          const actualUsd = ((found.paid_micros as number | undefined) ?? 0) / 1_000_000;
+          const candidate = args.extractMetrics!(found);
+          return { candidate, actualUsd };
+        },
+      });
+    } catch (e) {
+      if (e instanceof Stop) {
+        const reconciled = reconcileFailedReservation();
+        if (!tryExitLogged) fail(deps, e.code, e.message, e.exit);
+        return {
+          exit: e.exit,
+          stepId,
+          budgetPath,
+          ...(reconciled ? { budget: reconciled } : {}),
+          error: e.message,
+        };
+      }
+      throw e;
+    }
+
+    if (resultRow && (resultRow as LogRow).outcome === "keep") {
+      if (guarded.decision.action === "keep") {
+        appendLog(
+          paths.log,
+          paths.archive,
+          "correction",
+          {
+            supersedes_seq: (resultRow as LogRow).seq,
+            try: s.next.n,
+            step_id: stepId,
+            hillclimb_action: "keep",
+            kept_sha: args.tryArgs.skill_sha,
+            best_after: args.tryArgs.skill_sha,
+            reason: "hillclimb guard accepted: " + guarded.decision.reasons.join("; "),
+            reasons: guarded.decision.reasons,
+            deltas: guarded.decision.deltas,
+            overnight_spent_usd: guarded.budget.spentUsd,
+            overnight_cap_usd: guarded.budget.capUsd,
+          },
+          deps.now?.(),
+        );
+      } else {
+        appendLog(
+          paths.log,
+          paths.archive,
+          "correction",
+          {
+            supersedes_seq: (resultRow as LogRow).seq,
+            try: s.next.n,
+            step_id: stepId,
+            hillclimb_action: "revert",
+            reverted_sha: args.tryArgs.skill_sha,
+            best_after: s.best,
+            reason: "hillclimb auto-revert: " + guarded.decision.reasons.join("; "),
+            reasons: guarded.decision.reasons,
+            deltas: guarded.decision.deltas,
+            overnight_spent_usd: guarded.budget.spentUsd,
+            overnight_cap_usd: guarded.budget.capUsd,
+          },
+          deps.now?.(),
+        );
+      }
+    }
+
+    deps.out(
+      "hillclimb " +
+        stepId +
+        ": " +
+        guarded.decision.action +
+        " (spent $" +
+        guarded.budget.spentUsd.toFixed(2) +
+        "/$" +
+        guarded.budget.capUsd.toFixed(2) +
+        "): " +
+        guarded.decision.reasons.join("; "),
+    );
+    return { exit: 0, stepId, budgetPath, budget: guarded.budget, guarded };
+  } catch (e) {
+    if (e instanceof HillclimbGuardError) {
+      fail(deps, e.code, e.reason);
+      return { exit: 2, stepId, budgetPath, error: e.message };
+    }
+    if (e instanceof Stop) {
+      return { exit: e.exit, stepId, budgetPath, error: e.message };
+    }
+    throw e;
+  } finally {
+    release?.();
+  }
 }

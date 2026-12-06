@@ -48,6 +48,11 @@ export interface SandboxHygieneOptions {
   allowUninitializedGitlinks?: boolean;
   /** Skip the git fsck --unreachable check when a caller already ran it (default false). */
   skipUnreachableCheck?: boolean;
+  /**
+   * Optional predicate allowing explicitly verified skip-worktree ('S') paths (for example
+   * pre-stripped executable config files in review units). Never applies to assume-unchanged bits.
+   */
+  allowedSkipWorktreePath?: (repoRelPath: string) => boolean;
 }
 
 export interface PostCutoffCommit {
@@ -60,6 +65,8 @@ export interface PostCutoffCommit {
 export interface SandboxAuditDetails {
   remotes: string[];
   remoteConfigKeys: string[];
+  extraHeaderConfigKeys: string[];
+  unsafeConfigKeys: string[];
   tags: string[];
   extraBranches: string[];
   extraRefs: string[];
@@ -68,6 +75,7 @@ export interface SandboxAuditDetails {
   leftoverFiles: string[];
   hasAlternates: boolean;
   nestedGitPaths: string[];
+  maskedIndexFiles: string[];
   dirtyTrackedFiles: string[];
   unreachableObjects: number;
   postCutoffCommits: PostCutoffCommit[];
@@ -87,6 +95,7 @@ export interface SandboxSanitizeResult {
   repoDir: string;
   cutoffIso: string | null;
   removedRemotes: string[];
+  removedExtraHeaderKeys: string[];
   removedTags: string[];
   removedRefs: string[];
   removedStash: boolean;
@@ -97,7 +106,36 @@ export interface SandboxSanitizeResult {
   audit: SandboxAuditResult;
 }
 
-const ISO_WITH_TZ = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+const ISO_WITH_TZ =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|([+-])(\d{2}):(\d{2}))$/;
+const HTTP_EXTRA_HEADER_REGEXP = "^http\\.(.+\\.)?extraheader$";
+const UNSAFE_LOCAL_CONFIG_REGEXP =
+  "^(filter\\..+\\.(clean|smudge|process)|diff\\..+\\.textconv|core\\.(sshcommand|fsmonitor|fsmonitorhookversion|hookspath)|include\\.path|includeif\\..+\\.path|extensions\\.worktreeconfig)$";
+
+function redactGitConfigKey(key: string): string {
+  return key.replace(/(:\/\/)([^/@\s]+@)/g, "$1[REDACTED]@");
+}
+
+/**
+ * Parses `git config --includes --show-scope --name-only --get-regexp` output, dropping only
+ * `command`-scope keys (our own `-c core.hooksPath=/dev/null -c core.fsmonitor=false` flags)
+ * while preserving every repo-local, worktree, and include.path/includeIf key.
+ */
+function parseScopedConfigKeys(stdout: string): string[] {
+  const keys: string[] = [];
+  for (const line of nonEmptyLines(stdout)) {
+    const tab = line.indexOf("\t");
+    if (tab === -1) {
+      keys.push(line.trim());
+      continue;
+    }
+    const scope = line.slice(0, tab).trim().toLowerCase();
+    const key = line.slice(tab + 1).trim();
+    if (scope === "command" || !key) continue;
+    keys.push(key);
+  }
+  return [...new Set(keys)].sort();
+}
 const LEFTOVER_STATE_FILES = [
   "FETCH_HEAD",
   "ORIG_HEAD",
@@ -113,6 +151,8 @@ const LEFTOVER_STATE_FILES = [
   "TAG_EDITMSG",
   "lost-found",
   "rr-cache",
+  "rebase-apply",
+  "rebase-merge",
 ] as const;
 
 const READONLY_GIT_ENV: Record<string, string> = {
@@ -170,6 +210,8 @@ function emptyDetails(): SandboxAuditDetails {
   return {
     remotes: [],
     remoteConfigKeys: [],
+    extraHeaderConfigKeys: [],
+    unsafeConfigKeys: [],
     tags: [],
     extraBranches: [],
     extraRefs: [],
@@ -178,10 +220,49 @@ function emptyDetails(): SandboxAuditDetails {
     leftoverFiles: [],
     hasAlternates: false,
     nestedGitPaths: [],
+    maskedIndexFiles: [],
     dirtyTrackedFiles: [],
     unreachableObjects: 0,
     postCutoffCommits: [],
   };
+}
+
+/**
+ * Parses an ISO-8601 timestamp with explicit Z or ±HH:MM offset, rejecting calendar-overflow
+ * dates (such as 2026-02-31T00:00:00Z or non-leap 2026-02-29T00:00:00Z) and out-of-range
+ * clock or timezone components. Returns epoch milliseconds or null when invalid.
+ */
+export function parseStrictIsoTimestampMs(value: string): number | null {
+  if (typeof value !== "string") return null;
+  const m = ISO_WITH_TZ.exec(value);
+  if (!m) return null;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+  const second = Number(m[6]);
+  const fracRaw = m[7];
+  const tz = m[8]!;
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) return null;
+  let tzOffsetMs = 0;
+  if (tz !== "Z") {
+    const sign = m[9] === "+" ? 1 : -1;
+    const tzHour = Number(m[10]);
+    const tzMin = Number(m[11]);
+    if (tzHour < 0 || tzHour > 23 || tzMin < 0 || tzMin > 59) return null;
+    tzOffsetMs = sign * (tzHour * 60 + tzMin) * 60_000;
+  }
+  const fracMs = fracRaw ? Number(fracRaw.padEnd(3, "0").slice(0, 3)) : 0;
+  const d = new Date(0);
+  d.setUTCFullYear(year, month - 1, day);
+  d.setUTCHours(hour, minute, second, fracMs);
+  if (d.getUTCFullYear() !== year || d.getUTCMonth() !== month - 1 || d.getUTCDate() !== day) {
+    return null;
+  }
+  const ms = d.getTime() - tzOffsetMs;
+  return Number.isFinite(ms) ? ms : null;
 }
 
 function parseCutoffMs(cutoffIso: string | undefined): { cutoffMs: number | null; error: string | null } {
@@ -192,9 +273,9 @@ function parseCutoffMs(cutoffIso: string | undefined): { cutoffMs: number | null
       error: "invalid cutoffIso " + JSON.stringify(cutoffIso) + " (expected ISO-8601 timestamp with Z or timezone offset)",
     };
   }
-  const ms = Date.parse(cutoffIso);
-  if (!Number.isFinite(ms)) {
-    return { cutoffMs: null, error: "unparseable cutoffIso " + JSON.stringify(cutoffIso) };
+  const ms = parseStrictIsoTimestampMs(cutoffIso);
+  if (ms === null) {
+    return { cutoffMs: null, error: "invalid calendar or time cutoffIso " + JSON.stringify(cutoffIso) };
   }
   return { cutoffMs: ms, error: null };
 }
@@ -392,15 +473,38 @@ export function auditSandboxRepo(repoDir: string, opts: SandboxHygieneOptions = 
     if (details.remotes.length) problems.push("upstream git remotes configured: " + details.remotes.join(", "));
   }
 
-  // Inspect only key names (never values) to catch lingering remote.* or tracking config entries.
-  const remoteCfg = runGit(root, ["config", "--local", "--name-only", "--get-regexp", "^(remote\\.|branch\\..+\\.(remote|merge|pushremote)$)"], { readonly: true });
+  // Inspect effective repo config (including include.path/includeIf/config.worktree; global and system
+  // configs are neutralized by GIT_CONFIG_NOSYSTEM=1 and GIT_CONFIG_GLOBAL=/dev/null), key names only.
+  const remoteCfg = runGit(root, ["config", "--includes", "--show-scope", "--name-only", "--get-regexp", "^(remote\\.|branch\\..+\\.(remote|merge|pushremote)$)"], { readonly: true });
   if (remoteCfg.status === 0) {
-    details.remoteConfigKeys = nonEmptyLines(remoteCfg.stdout).sort();
+    details.remoteConfigKeys = [...new Set(parseScopedConfigKeys(remoteCfg.stdout).map(redactGitConfigKey))].sort();
     if (details.remoteConfigKeys.length) {
       problems.push("remote/tracking git config keys present: " + details.remoteConfigKeys.join(", "));
     }
   } else if (remoteCfg.status !== 1) {
     problems.push("git config remote key check failed: " + firstErrorLine(remoteCfg.stderr));
+  }
+
+  // Inspect only key names (never values) and redact any URL userinfo embedded in http.<url>.extraHeader keys.
+  const extraHeaderCfg = runGit(root, ["config", "--includes", "--show-scope", "--name-only", "--get-regexp", HTTP_EXTRA_HEADER_REGEXP], { readonly: true });
+  if (extraHeaderCfg.status === 0) {
+    details.extraHeaderConfigKeys = [...new Set(parseScopedConfigKeys(extraHeaderCfg.stdout).map(redactGitConfigKey))].sort();
+    if (details.extraHeaderConfigKeys.length) {
+      problems.push("http extraHeader git config keys present: " + details.extraHeaderConfigKeys.join(", "));
+    }
+  } else if (extraHeaderCfg.status !== 1) {
+    problems.push("git config http extraHeader key check failed: " + firstErrorLine(extraHeaderCfg.stderr));
+  }
+
+  // Inspect only key names (never values) for executable git filters/textconv/fsmonitor/hooks/includes before git status.
+  const unsafeCfg = runGit(root, ["config", "--includes", "--show-scope", "--name-only", "--get-regexp", UNSAFE_LOCAL_CONFIG_REGEXP], { readonly: true });
+  if (unsafeCfg.status === 0) {
+    details.unsafeConfigKeys = [...new Set(parseScopedConfigKeys(unsafeCfg.stdout).map(redactGitConfigKey))].sort();
+    if (details.unsafeConfigKeys.length) {
+      problems.push("unsafe executable local git config keys present: " + details.unsafeConfigKeys.join(", "));
+    }
+  } else if (unsafeCfg.status !== 1) {
+    problems.push("git config unsafe key check failed: " + firstErrorLine(unsafeCfg.stderr));
   }
 
   const tagsRes = runGit(root, ["tag", "-l"], { readonly: true });
@@ -486,14 +590,40 @@ export function auditSandboxRepo(repoDir: string, opts: SandboxHygieneOptions = 
     }
   }
 
-  const trackedStatus = runGit(root, ["status", "--porcelain", "--untracked-files=no"], { readonly: true });
-  if (trackedStatus.status !== 0) {
-    problems.push("git status check failed: " + firstErrorLine(trackedStatus.stderr));
+  // Detect skip-worktree ('S'/'s') and assume-unchanged (lowercase tags like 'h') bits that hide edits from git status.
+  const lsFilesV = runGit(root, ["ls-files", "-v", "-z"], { readonly: true });
+  if (lsFilesV.status !== 0) {
+    problems.push("git ls-files -v check failed: " + firstErrorLine(lsFilesV.stderr));
   } else {
-    const dirtyLines = trackedStatus.stdout.split("\n").filter((l) => l.length > 0);
-    details.dirtyTrackedFiles = dirtyLines.map((l) => l.slice(3).trim()).sort();
-    if (details.dirtyTrackedFiles.length) {
-      problems.push("staged or modified tracked files present: " + details.dirtyTrackedFiles.join(", "));
+    const masked: string[] = [];
+    for (const entry of lsFilesV.stdout.split("\0")) {
+      if (entry.length < 2 || entry[1] !== " ") continue;
+      const tag = entry[0]!;
+      const relPath = entry.slice(2);
+      if (tag === "S") {
+        if (opts.allowedSkipWorktreePath?.(relPath) === true) continue;
+        masked.push(relPath);
+      } else if (tag >= "a" && tag <= "z") {
+        masked.push(relPath);
+      }
+    }
+    details.maskedIndexFiles = [...new Set(masked)].sort();
+    if (details.maskedIndexFiles.length) {
+      problems.push("skip-worktree or assume-unchanged index bits set on tracked files: " + details.maskedIndexFiles.join(", "));
+    }
+  }
+
+  // Only run git status when no untrusted executable filter/textconv/fsmonitor/include config keys exist.
+  if (details.unsafeConfigKeys.length === 0) {
+    const trackedStatus = runGit(root, ["status", "--porcelain", "--untracked-files=no", "--ignore-submodules=all"], { readonly: true });
+    if (trackedStatus.status !== 0) {
+      problems.push("git status check failed: " + firstErrorLine(trackedStatus.stderr));
+    } else {
+      const dirtyLines = trackedStatus.stdout.split("\n").filter((l) => l.length > 0);
+      details.dirtyTrackedFiles = dirtyLines.map((l) => l.slice(3).trim()).sort();
+      if (details.dirtyTrackedFiles.length) {
+        problems.push("staged or modified tracked files present: " + details.dirtyTrackedFiles.join(", "));
+      }
     }
   }
 
@@ -658,6 +788,19 @@ export function sanitizeSandboxRepo(repoDir: string, opts: SandboxHygieneOptions
     }
   }
 
+  // 1b. Strip http.extraHeader and http.<url>.extraHeader git config keys (keeping raw URL keys private).
+  const removedExtraHeaderKeys: string[] = [];
+  const extraHeaderCfg = runGit(root, ["config", "--local", "--name-only", "--get-regexp", HTTP_EXTRA_HEADER_REGEXP], { readonly: true });
+  if (extraHeaderCfg.status === 0) {
+    for (const rawKey of [...new Set(nonEmptyLines(extraHeaderCfg.stdout))]) {
+      const redacted = redactGitConfigKey(rawKey);
+      need(["config", "--local", "--unset-all", "--", rawKey], "unset " + redacted);
+      removedExtraHeaderKeys.push(redacted);
+    }
+  } else if (extraHeaderCfg.status !== 1) {
+    throw new SandboxHygieneError(["git config http extraHeader key check failed: " + firstErrorLine(extraHeaderCfg.stderr)]);
+  }
+
   // 2. Strip all tags.
   const removedTags: string[] = [];
   const tagsRes = runGit(root, ["tag", "-l"], { readonly: true });
@@ -764,6 +907,7 @@ export function sanitizeSandboxRepo(repoDir: string, opts: SandboxHygieneOptions
     repoDir: root,
     cutoffIso: opts.cutoffIso ?? null,
     removedRemotes: removedRemotes.sort(),
+    removedExtraHeaderKeys: removedExtraHeaderKeys.sort(),
     removedTags: removedTags.sort(),
     removedRefs: removedRefs.sort(),
     removedStash,

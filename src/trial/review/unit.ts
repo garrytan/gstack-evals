@@ -19,7 +19,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { appendFileSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { auditSandboxRepo, type SandboxAuditResult } from "../../rig/sandbox-hygiene.ts";
+import { auditSandboxRepo, parseStrictIsoTimestampMs, type SandboxAuditResult } from "../../rig/sandbox-hygiene.ts";
 import { dirTreeSha256 } from "../cache.ts";
 import { removeTree } from "../cleanup.ts";
 import { dockerRun, retainTree, type Retained, type Runner } from "../image.ts";
@@ -70,7 +70,11 @@ const lastLine = (text: string) => text.trim().split("\n").slice(-1)[0] ?? "";
 const GIT_ENV = { PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin", HOME: "/nonexistent", LANG: "C", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0" };
 
 function git(dir: string, args: readonly string[]): { status: number | null; stdout: string; stderr: string } {
-  const r = spawnSync("git", ["-C", dir, ...args], { encoding: "utf8", maxBuffer: 512 * 1024 * 1024, env: GIT_ENV });
+  const r = spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-C", dir, ...args], {
+    encoding: "utf8",
+    maxBuffer: 512 * 1024 * 1024,
+    env: GIT_ENV,
+  });
   return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? r.error?.message ?? "" };
 }
 
@@ -99,18 +103,96 @@ const unitAllowedRefs = (baseBranch: string, headBranch: string): string[] => [
   "refs/remotes/origin/HEAD",
 ];
 
+const STRIPPED_MCP_RE = /(^|\/)\.mcp\.json$/;
+const STRIPPED_SETTINGS_RE = /(^|\/)\.claude\/settings[^/]*\.json$/;
+const STRIPPED_EXEC_KEYS = new Set([
+  "hooks",
+  "permissions",
+  "statusLine",
+  "apiKeyHelper",
+  "awsAuthRefresh",
+  "awsCredentialExport",
+  "otelHeadersHelper",
+  "mcpServers",
+  "enableAllProjectMcpServers",
+  "enabledMcpjsonServers",
+]);
+
+/**
+ * Verifies that a skip-worktree ('S') file in a prepared review unit matches the pre-run executable
+ * config strip contract (.mcp.json removed, or .claude/settings*.json stripped of executable keys
+ * relative to HEAD) so no arbitrary file or unstripped config can hide behind skip-worktree.
+ */
+function isVerifiedStrippedConfigPath(dir: string, relPath: string): boolean {
+  const full = join(dir, relPath);
+  const st = lstatSync(full, { throwIfNoEntry: false });
+  if (STRIPPED_MCP_RE.test(relPath)) {
+    return st === undefined;
+  }
+  if (STRIPPED_SETTINGS_RE.test(relPath)) {
+    if (!st || !st.isFile() || st.isSymbolicLink()) return false;
+    const headBlob = git(dir, ["show", "HEAD:" + relPath]);
+    if (headBlob.status !== 0) return false;
+    try {
+      const headJson = JSON.parse(headBlob.stdout) as unknown;
+      const diskJson = JSON.parse(readFileSync(full, "utf8")) as unknown;
+      if (!headJson || typeof headJson !== "object" || Array.isArray(headJson)) return false;
+      if (!diskJson || typeof diskJson !== "object" || Array.isArray(diskJson)) return false;
+      const expected = Object.fromEntries(
+        Object.entries(headJson as Record<string, unknown>).filter(([k]) => !STRIPPED_EXEC_KEYS.has(k)),
+      );
+      const actual = diskJson as Record<string, unknown>;
+      for (const k of Object.keys(actual)) {
+        if (STRIPPED_EXEC_KEYS.has(k)) return false;
+      }
+      return JSON.stringify(actual) === JSON.stringify(expected);
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 /** Audits a prepared review unit repository against sandbox leak hygiene while preserving its merge-base refs. */
 export function verifyUnitRepoHygiene(
   dir: string,
   repo: Pick<UnitRepo, "base_branch" | "head_branch" | "cutoff_iso">,
   opts?: { cutoffIso?: string; skipUnreachableCheck?: boolean },
 ): SandboxAuditResult {
-  const effectiveCutoff = opts?.cutoffIso ?? repo.cutoff_iso;
-  return auditSandboxRepo(dir, {
+  const baseOpts = {
     allowedRefs: unitAllowedRefs(repo.base_branch, repo.head_branch),
     allowUninitializedGitlinks: true,
+    allowedSkipWorktreePath: (p: string) => isVerifiedStrippedConfigPath(dir, p),
     ...(opts?.skipUnreachableCheck ? { skipUnreachableCheck: true } : {}),
-    ...(effectiveCutoff ? { cutoffIso: effectiveCutoff } : {}),
+  };
+  const hasRepoCutoff = repo.cutoff_iso !== undefined;
+  const hasOverride = opts !== undefined && opts.cutoffIso !== undefined;
+  const repoCutoffMs = hasRepoCutoff ? parseStrictIsoTimestampMs(repo.cutoff_iso!) : null;
+  if (hasRepoCutoff && repoCutoffMs === null) {
+    return auditSandboxRepo(dir, { ...baseOpts, cutoffIso: repo.cutoff_iso });
+  }
+  const overrideMs = hasOverride ? parseStrictIsoTimestampMs(opts!.cutoffIso!) : null;
+  if (hasOverride && overrideMs === null) {
+    return auditSandboxRepo(dir, { ...baseOpts, cutoffIso: opts!.cutoffIso });
+  }
+  if (hasRepoCutoff && hasOverride && overrideMs! > repoCutoffMs!) {
+    const res = auditSandboxRepo(dir, { ...baseOpts, cutoffIso: repo.cutoff_iso });
+    const problem =
+      "cutoffIso override " +
+      JSON.stringify(opts!.cutoffIso) +
+      " is later than unit's frozen cutoff_iso " +
+      JSON.stringify(repo.cutoff_iso);
+    return {
+      ...res,
+      ok: false,
+      code: "E_SANDBOX_HYGIENE",
+      problems: [problem, ...res.problems],
+    };
+  }
+  const effectiveCutoff = hasOverride ? opts!.cutoffIso : hasRepoCutoff ? repo.cutoff_iso : undefined;
+  return auditSandboxRepo(dir, {
+    ...baseOpts,
+    ...(effectiveCutoff !== undefined ? { cutoffIso: effectiveCutoff } : {}),
   });
 }
 
@@ -156,12 +238,12 @@ export function buildUnitRepo(o: { unit: UnitRef; source: string; dest: string; 
   const hygiene = auditSandboxRepo(o.dest, {
     allowedRefs: unitAllowedRefs(baseBranch!, headBranch),
     allowUninitializedGitlinks: true,
-    ...(o.cutoffIso ? { cutoffIso: o.cutoffIso } : {}),
+    ...(o.cutoffIso !== undefined ? { cutoffIso: o.cutoffIso } : {}),
   });
   if (!hygiene.ok) {
     throw new UnitError("E_UNIT_REPO", hygiene.problems.map((p) => unit.id + ": E_SANDBOX_HYGIENE: " + p));
   }
-  return { unit: unit.id, dir: o.dest, head, base, merge_base: mergeBase, head_branch: headBranch, base_branch: baseBranch!, ancestry: { count: ancestry.length, sha256: sha(ancestry.join("\n")) }, diff_sha256: sha(diff.stdout), instructions: instructionDigests(o.dest), ...(o.cutoffIso ? { cutoff_iso: o.cutoffIso } : {}) };
+  return { unit: unit.id, dir: o.dest, head, base, merge_base: mergeBase, head_branch: headBranch, base_branch: baseBranch!, ancestry: { count: ancestry.length, sha256: sha(ancestry.join("\n")) }, diff_sha256: sha(diff.stdout), instructions: instructionDigests(o.dest), ...(o.cutoffIso !== undefined ? { cutoff_iso: o.cutoffIso } : {}) };
 }
 
 /** Every way the repository at dir differs from the unit repository that was built: an empty list means it passes. */
@@ -204,9 +286,12 @@ export function historyProblems(dir: string, repo: UnitRepo, opts?: { cutoffIso?
   }
   const diff = git(dir, [...DIFF, repo.base_branch + "...HEAD"]);
   if (diff.status !== 0 || sha(diff.stdout) !== repo.diff_sha256) problems.push("git diff " + repo.base_branch + "...HEAD is not the unit's diff");
-  const status = out(["status", "--porcelain"]);
-  if (status) problems.push("the working tree is not clean: " + status.split("\n").slice(0, 5).join(", "));
+  // Audit repo config/hygiene BEFORE running git status so untrusted filter/fsmonitor/include config cannot run on the host.
   const hygiene = verifyUnitRepoHygiene(dir, repo, { ...opts, skipUnreachableCheck: true });
+  if (hygiene.details.unsafeConfigKeys.length === 0) {
+    const status = out(["status", "--porcelain", "--ignore-submodules=all"]);
+    if (status) problems.push("the working tree is not clean: " + status.split("\n").slice(0, 5).join(", "));
+  }
   if (!hygiene.ok) {
     for (const problem of hygiene.problems) {
       const covered =
@@ -252,7 +337,7 @@ export function buildUnitTree(o: { repo: UnitRepo; task: string; dest: string; i
     run(docker, ["run", "--rm", ...network, "--user", uid(), ...HARDENING, "-e", "HOME=/tmp/home", "-v", dir + ":" + path, "-w", path, "--entrypoint", "sh", o.image, "-c", 'mkdir -p "$HOME" && ' + command], { timeoutMs });
   const installed = install === null ? null : step(o.dest, [], install, INSTALL_TIMEOUT_MS);
   if (installed && installed.status !== 0) problems.push("install " + JSON.stringify(install) + " exited " + installed.status + ": " + lastLine(installed.stderr || installed.stdout));
-  problems.push(...historyProblems(o.dest, o.repo, o.cutoffIso ? { cutoffIso: o.cutoffIso } : undefined).map((p) => (installed ? "after install: " : "") + p));
+  problems.push(...historyProblems(o.dest, o.repo, o.cutoffIso !== undefined ? { cutoffIso: o.cutoffIso } : undefined).map((p) => (installed ? "after install: " : "") + p));
   const tree_sha256 = dirTreeSha256(o.dest);
   const retained = o.retain ? retainTree(o.dest, o.retain) : null;
   if (o.test === null) return { dir: o.dest, tree_sha256, retained, install: null, test: null, problems };

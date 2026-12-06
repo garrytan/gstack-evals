@@ -9,6 +9,7 @@ import {
   readCassetteFile,
   VcrMissError,
 } from "../../src/vcr/index.ts";
+import { isSensitiveQueryParam } from "../../src/vcr/cassette.ts";
 
 const roots: string[] = [];
 const makeTemp = (label: string): string => {
@@ -446,5 +447,246 @@ describe("deterministic VCR cassette record and replay", () => {
       }) + "\n",
     );
     expect(() => createVcrCassette({ path: tamperedPath, mode: "replay" })).toThrow(/cassette key mismatch/);
+  });
+
+  test("normalizes Fetch Headers and [name, value] tuple arrays across record/replay/off and strips bare key params", async () => {
+    const dir = makeTemp("headers-and-key");
+    const cassettePath = join(dir, "shapes.jsonl");
+    const authToken = "synthetic-fetch-headers-bearer-secret";
+    const apiKey = "synthetic-tuple-x-api-key-secret";
+    const bareQueryKey = "synthetic-bare-key-param-secret";
+    const cookieVal = "session=synthetic-cookie-secret";
+
+    expect(isSensitiveQueryParam("key")).toBe(true);
+    expect(isSensitiveQueryParam("api_key")).toBe(true);
+    expect(isSensitiveQueryParam("q")).toBe(false);
+
+    // Headers instance, [name, value] tuple array, and plain record must all strip auth and hash identically.
+    const hInst = new Headers([
+      ["Content-Type", "application/json"],
+      ["Authorization", "Bearer " + authToken],
+      ["X-API-Key", apiKey],
+      ["Cookie", cookieVal],
+    ]);
+    const hTuples: Array<[string, string]> = [
+      ["content-type", "application/json"],
+      ["Authorization", "Bearer " + authToken],
+      ["x-api-key", apiKey],
+    ];
+    const hPlain = { "Content-Type": "application/json" };
+
+    const kInst = computeVcrKey({ tool: "fetch", input: { url: "https://api.example.test/v1", headers: hInst } });
+    const kTuples = computeVcrKey({ tool: "fetch", input: { url: "https://api.example.test/v1", headers: hTuples } });
+    const kPlain = computeVcrKey({ tool: "fetch", input: { url: "https://api.example.test/v1", headers: hPlain } });
+    expect(kInst.request_sha256).toBe(kPlain.request_sha256);
+    expect(kTuples.request_sha256).toBe(kPlain.request_sha256);
+
+    // filterAllowedHeaders also accepts Fetch Headers and tuple arrays and strips Set-Cookie/Authorization.
+    expect(
+      filterAllowedHeaders(
+        new Headers([
+          ["Content-Type", "application/json"],
+          ["Set-Cookie", cookieVal],
+          ["Authorization", "Bearer " + authToken],
+        ]),
+      ),
+    ).toEqual({ "content-type": "application/json" });
+    expect(
+      filterAllowedHeaders([
+        ["Content-Type", "text/plain"],
+        ["X-API-Key", apiKey],
+      ]),
+    ).toEqual({ "content-type": "text/plain" });
+
+    // Record using Fetch Headers + URLSearchParams/form with bare key=..., then replay with plain objects/no key.
+    const rec = createVcrCassette({ path: cassettePath, mode: "record" });
+    await rec.execute(
+      {
+        tool: "fetch",
+        input: {
+          url: "https://api.example.test/search?q=hello&key=" + bareQueryKey,
+          init: { headers: hInst },
+          params: new URLSearchParams("key=" + bareQueryKey + "&q=hello"),
+          form: "key=" + bareQueryKey + "&q=hello",
+        },
+      },
+      () => ({
+        status: 200,
+        headers: new Headers([
+          ["Content-Type", "application/json"],
+          ["Set-Cookie", cookieVal],
+        ]),
+        body: { ok: true },
+        latency_ms: 5,
+      }),
+    );
+
+    const disk = readFileSync(cassettePath, "utf8");
+    expect(disk).not.toContain(authToken);
+    expect(disk).not.toContain(apiKey);
+    expect(disk).not.toContain(bareQueryKey);
+    expect(disk).not.toContain(cookieVal);
+
+    const rep = createVcrCassette({ path: cassettePath, mode: "replay" });
+    const hit = await rep.execute({
+      tool: "fetch",
+      input: {
+        url: "https://api.example.test/search?q=hello",
+        init: { headers: hTuples },
+        params: new URLSearchParams("q=hello"),
+        form: "q=hello",
+      },
+    });
+    expect(hit.body).toEqual({ ok: true });
+    expect(hit.headers).toEqual({ "content-type": "application/json" });
+
+    // Mode off normalizes Fetch Headers response shape without touching disk.
+    const off = createVcrCassette({ path: join(dir, "never.jsonl"), mode: "off" });
+    const offResp = await off.execute({ tool: "fetch", input: { headers: hInst } }, () => ({
+      status: 200,
+      headers: [["X-Custom", "kept"]],
+      body: "ok",
+      latency_ms: 1,
+    }));
+    expect(offResp.headers).toEqual({ "X-Custom": "kept" });
+  });
+
+  test("preserves >2^53 JSON integers and BigInt values losslessly, rejects calendar-overflow accept_datetime, and merges disk-authoritatively under lock", async () => {
+    const dir = makeTemp("bigint-and-merge");
+    const cassettePath = join(dir, "large-ints.jsonl");
+
+    // Distinct >2^53 integers AND high-precision decimals in JSON string bodies must keep distinct keys and canonicalize key order.
+    const kBig1 = computeVcrKey({ tool: "rpc", input: { body: '{"id":9007199254740993,"b":1}' } });
+    const kBig2 = computeVcrKey({ tool: "rpc", input: { body: '{"id":9007199254740992,"b":1}' } });
+    const kBig1Reordered = computeVcrKey({ tool: "rpc", input: { body: '{"b":1,"id":9007199254740993}' } });
+    expect(kBig1.request_sha256).not.toBe(kBig2.request_sha256);
+    expect(kBig1.request_sha256).toBe(kBig1Reordered.request_sha256);
+
+    const kDec1 = computeVcrKey({ tool: "rpc", input: { body: '{"amount":1.00000000000000001}' } });
+    const kDec2 = computeVcrKey({ tool: "rpc", input: { body: '{"amount":1.00000000000000002}' } });
+    expect(kDec1.request_sha256).not.toBe(kDec2.request_sha256);
+
+    // Relative & scheme-relative URLs and custom *Headers tuple containers (extraHeaders/default_headers)
+    // must scrub credentials completely while keeping non-header count objects and empty arrays intact.
+    const relSecret = "synthetic-relative-url-secret";
+    const tupleSecret = "synthetic-extra-headers-tuple-secret";
+    const netPathSecret = "synthetic-scheme-relative-userinfo-secret";
+    const relPath = join(dir, "rel-url.jsonl");
+    const relRec = createVcrCassette({ path: relPath, mode: "record" });
+    await relRec.execute(
+      {
+        tool: "fetch",
+        input: {
+          next: "/v1/results?api_key=" + relSecret + "&page=2#frag",
+          redirect: "//bot:" + netPathSecret + "@cdn.example.test/v1?api_key=" + relSecret + "&page=4",
+          extraHeaders: [["Authorization", "Bearer " + tupleSecret], ["Accept", "application/json"]],
+          default_headers: [["X-API-Key", tupleSecret]],
+          num_headers: { KeepCase: 1 },
+          headers: [],
+        },
+      },
+      () => ({
+        status: 200,
+        headers: {},
+        body: {
+          next: "/v1/results?key=" + relSecret + "&page=3",
+          mirror: "//user:" + netPathSecret + "@cdn.example.test/data",
+        },
+        latency_ms: 2,
+      }),
+    );
+    const relDisk = readFileSync(relPath, "utf8");
+    expect(relDisk).not.toContain(relSecret);
+    expect(relDisk).not.toContain(tupleSecret);
+    expect(relDisk).not.toContain(netPathSecret);
+    expect(relDisk).toContain("/v1/results?page=2#frag");
+    expect(relDisk).toContain("/v1/results?page=3");
+    expect(relDisk).toContain("//cdn.example.test/v1?page=4");
+    expect(relDisk).toContain("//cdn.example.test/data");
+    expect(relDisk).toContain('"KeepCase":1');
+    expect(relDisk).toContain('"headers":[]');
+
+    // BigInt input values must hash deterministically without throwing JSON.stringify TypeError.
+    const kBi1 = computeVcrKey({ tool: "rpc", input: { snowflake: 9007199254740993n } });
+    const kBi2 = computeVcrKey({ tool: "rpc", input: { snowflake: 9007199254740992n } });
+    expect(kBi1.request_sha256).not.toBe(kBi2.request_sha256);
+
+    // Calendar-overflow accept_datetime must fail closed.
+    expect(() => computeVcrKey({ tool: "rpc", input: {}, accept_datetime: "2026-02-31T00:00:00Z" })).toThrow(/invalid accept_datetime/);
+    expect(() => computeVcrKey({ tool: "rpc", input: {}, accept_datetime: "2026-02-29T00:00:00Z" })).toThrow(/invalid accept_datetime/);
+
+    // Secret-bearing JSON string response body strips secrets while preserving exact >2^53 integer lexemes verbatim.
+    const rec = createVcrCassette({ path: cassettePath, mode: "record" });
+    await rec.execute(
+      { tool: "rpc", input: { snowflake: 9007199254740993n, body: '{"id":9007199254740993}' } },
+      () => ({
+        status: 200,
+        headers: { "content-type": "application/json" },
+        body: '{"id":9007199254740993,"neg":-9007199254740993,"access_token":"synthetic-bigint-secret"}',
+        latency_ms: 4,
+      }),
+    );
+    const diskText = readFileSync(cassettePath, "utf8");
+    expect(diskText).toContain("9007199254740993");
+    expect(diskText).toContain("-9007199254740993");
+    expect(diskText).not.toContain("synthetic-bigint-secret");
+
+    const rep = createVcrCassette({ path: cassettePath, mode: "replay" });
+    const replayed = await rep.execute({
+      tool: "rpc",
+      input: { snowflake: 9007199254740993n, body: '{"id":9007199254740993}' },
+    });
+    expect(replayed.body).toBe('{"id":9007199254740993,"neg":-9007199254740993}');
+
+    // Disk-authoritative merge under lock: stale recorder B writing sibling k2 must NOT clobber recorder A's update to k1.
+    const mergePath = join(dir, "merge-auth.jsonl");
+    const seed = createVcrCassette({ path: mergePath, mode: "record" });
+    await seed.execute({ tool: "kv", input: { k: "k1" } }, () => ({ status: 200, headers: {}, body: "v1", latency_ms: 1 }));
+
+    const recA = createVcrCassette({ path: mergePath, mode: "record" });
+    const recB = createVcrCassette({ path: mergePath, mode: "record" });
+    // recA updates k1 -> v2 on disk.
+    await recA.execute({ tool: "kv", input: { k: "k1" } }, () => ({ status: 200, headers: {}, body: "v2", latency_ms: 1 }));
+    // recB still had k1 -> v1 in memory when it records sibling k2 -> v3.
+    await recB.execute({ tool: "kv", input: { k: "k2" } }, () => ({ status: 200, headers: {}, body: "v3", latency_ms: 1 }));
+
+    const verify = createVcrCassette({ path: mergePath, mode: "replay" });
+    expect((await verify.execute({ tool: "kv", input: { k: "k1" } })).body).toBe("v2");
+    expect((await verify.execute({ tool: "kv", input: { k: "k2" } })).body).toBe("v3");
+
+    // Deeply nested (>512 levels) valid JSON strings must still undergo structured credential scrubbing
+    // (never silently falling back to raw non-JSON text) and preserve >2^53 integers.
+    const deepSecret = "synthetic-deep-json-secret";
+    const deepJson =
+      '{"id":9007199254740993,"access_token":"' +
+      deepSecret +
+      '","nest":' +
+      "[".repeat(600) +
+      "1" +
+      "]".repeat(600) +
+      "}";
+    const deepPath = join(dir, "deep.jsonl");
+    const deepRec = createVcrCassette({ path: deepPath, mode: "record" });
+    await deepRec.execute(
+      { tool: "rpc", input: { body: deepJson } },
+      () => ({ status: 200, headers: {}, body: deepJson, latency_ms: 2 }),
+    );
+    const deepDisk = readFileSync(deepPath, "utf8");
+    expect(deepDisk).not.toContain(deepSecret);
+    expect(deepDisk).toContain("9007199254740993");
+
+    // Pathologically deep JSON hitting RangeError must fail closed rather than writing an un-scrubbed secret.
+    const hugeSecret = "synthetic-stack-overflow-secret";
+    const hugeJson =
+      '{"access_token":"' + hugeSecret + '","nest":' + "[".repeat(15_000) + "1" + "]".repeat(15_000) + "}";
+    const hugePath = join(dir, "huge.jsonl");
+    const hugeRec = createVcrCassette({ path: hugePath, mode: "record" });
+    await expect(
+      hugeRec.execute(
+        { tool: "rpc", input: { body: hugeJson } },
+        () => ({ status: 200, headers: {}, body: "ok", latency_ms: 1 }),
+      ),
+    ).rejects.toThrow(RangeError);
+    expect(existsSync(hugePath)).toBe(false);
   });
 });
