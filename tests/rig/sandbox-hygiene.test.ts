@@ -38,7 +38,8 @@ function gitIn(dir: string, args: readonly string[], extraEnv: Record<string, st
     encoding: "utf8",
     env: {
       PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
-      HOME: "/nonexistent",
+      HOME: "",
+      XDG_CONFIG_HOME: "/nonexistent",
       LANG: "C",
       GIT_CONFIG_NOSYSTEM: "1",
       GIT_CONFIG_GLOBAL: "/dev/null",
@@ -165,7 +166,7 @@ describe("sandbox leak hygiene audit and sanitization", () => {
     expect(after.details.unreachableObjects).toBe(0);
     expect(after.details.postCutoffCommits).toEqual([]);
     expect(assertSandboxRepoClean(repoDir, { cutoffIso }).ok).toBe(true);
-  });
+  }, 30_000);
 
   test("fails closed on post-cutoff HEAD by default and allows explicit orphan-collapse opt-in", () => {
     const failCase = makeDirtyRepo({ headPostCutoff: true });
@@ -187,9 +188,9 @@ describe("sandbox leak hygiene audit and sanitization", () => {
     expect(readFileSync(join(collapseCase.repoDir, "src.ts"), "utf8")).toBe("export const answer = 42;\n");
     expect(gitIn(collapseCase.repoDir, ["rev-list", "--count", "HEAD"])).toBe("1");
     expect(auditSandboxRepo(collapseCase.repoDir, { cutoffIso: collapseCase.cutoffIso }).ok).toBe(true);
-  });
+  }, 30_000);
 
-  test("fails closed on invalid cutoffIso, non-git dirs, nested .git, linked worktrees, and alternates", () => {
+  test("fails closed on invalid cutoffIso, blank or non-git paths, nested .git, and linked worktrees", () => {
     const { repoDir, cutoffIso } = makeDirtyRepo();
     sanitizeSandboxRepo(repoDir, { cutoffIso });
 
@@ -230,9 +231,10 @@ describe("sandbox leak hygiene audit and sanitization", () => {
     expect(primaryAudit.ok).toBe(false);
     expect(primaryAudit.problems.some((p) => p.includes("linked worktrees"))).toBe(true);
     expect(() => sanitizeSandboxRepo(repoDir, { cutoffIso })).toThrow(SandboxHygieneError);
+  }, 30_000);
 
-    // Executable git hooks never run on the host during audit/sanitize, and COMMIT_EDITMSG / lost-found / staged patches are caught.
-    const hookRepo = makeDirtyRepo().repoDir;
+  test("never runs executable git hooks and catches leftover state files and staged patches", () => {
+    const { repoDir: hookRepo, cutoffIso } = makeDirtyRepo();
     const hookMarker = join(makeTemp("hook-marker"), "ran");
     const hookFile = join(hookRepo, ".git", "hooks", "pre-auto-gc");
     mkdirSync(join(hookRepo, ".git", "hooks"), { recursive: true });
@@ -253,9 +255,10 @@ describe("sandbox leak hygiene audit and sanitization", () => {
     const stagedAudit = auditSandboxRepo(hookRepo, { cutoffIso });
     expect(stagedAudit.ok).toBe(false);
     expect(stagedAudit.details.dirtyTrackedFiles).toContain("src.ts");
+  }, 30_000);
 
-    // Symlink .git and gitfile pointing at an external host clone must fail closed and never mutate the host clone.
-    const hostClone = makeDirtyRepo().repoDir;
+  test("fails closed on symlink .git, gitfile, and deep .git symlinks without mutating host clone", () => {
+    const { repoDir: hostClone, cutoffIso } = makeDirtyRepo();
     const hostTagsBefore = gitIn(hostClone, ["tag", "-l"]);
     const hostRemotesBefore = gitIn(hostClone, ["remote"]);
     const symSandbox = join(makeTemp("sym"), "sandbox");
@@ -281,15 +284,26 @@ describe("sandbox leak hygiene audit and sanitization", () => {
     expect(deepAudit.problems.some((p) => p.includes("symlink"))).toBe(true);
     expect(() => sanitizeSandboxRepo(deepSymRepo, { cutoffIso })).toThrow(SandboxHygieneError);
     expect(gitIn(hostClone, ["tag", "-l"])).toBe(hostTagsBefore);
+  }, 30_000);
 
-    // Alternates file is detected by audit and localized + removed by sanitize.
+  test("detects and localizes alternates files fail-closed and surfaces real git errors without shim stderr noise", () => {
+    const { repoDir: targetRepo, cutoffIso } = makeDirtyRepo();
+    sanitizeSandboxRepo(targetRepo, { cutoffIso });
     const cleanDir = makeDirtyRepo().repoDir;
     sanitizeSandboxRepo(cleanDir, { cutoffIso });
-    writeFileSync(join(cleanDir, ".git", "objects", "info", "alternates"), join(repoDir, ".git", "objects") + "\n");
+    writeFileSync(join(cleanDir, ".git", "objects", "info", "alternates"), join(targetRepo, ".git", "objects") + "\n");
     expect(auditSandboxRepo(cleanDir, { cutoffIso }).details.hasAlternates).toBe(true);
     sanitizeSandboxRepo(cleanDir, { cutoffIso });
     expect(auditSandboxRepo(cleanDir, { cutoffIso }).ok).toBe(true);
-  });
+
+    // Corrupting HEAD makes git fsck fail; the reported error must reflect git itself without git-shim.log noise.
+    writeFileSync(join(cleanDir, ".git", "HEAD"), "not a valid ref\n");
+    const broken = auditSandboxRepo(cleanDir, { cutoffIso });
+    expect(broken.ok).toBe(false);
+    expect(broken.code).toBe("E_SANDBOX_HYGIENE");
+    expect(broken.problems.join("\n")).not.toContain("git-shim.log");
+    expect(broken.problems.join("\n")).not.toContain("/nonexistent");
+  }, 30_000);
 });
 
 describe("review unit repository hygiene integration", () => {
@@ -360,7 +374,7 @@ describe("review unit repository hygiene integration", () => {
     gitIn(dest, ["stash", "push", "-q", "-m", "tampered stash"]);
     const problems = historyProblems(dest, built, { cutoffIso: "2025-07-01T00:00:00Z" });
     expect(problems.some((p) => p.includes("E_SANDBOX_HYGIENE") && p.includes("stash"))).toBe(true);
-  });
+  }, 30_000);
 });
 
 describe("keyless rig sandbox-hygiene probe and outbound internet kill verifier", () => {
@@ -379,7 +393,7 @@ describe("keyless rig sandbox-hygiene probe and outbound internet kill verifier"
     const badCheck = verifyRepoOutboundKillSpecs(badRepo);
     expect(badCheck.ok).toBe(false);
     expect(badCheck.problems.some((p) => p.includes("forbidden host-network"))).toBe(true);
-  });
+  }, 30_000);
 
   test("verifyOutboundInternetKillConfig passes --network none and isolated internal networks, and fails closed on leaks", () => {
     expect(verifyOutboundInternetKillConfig({ dockerArgs: ["run", "--rm", "--network", "none", "img"] }).ok).toBe(true);

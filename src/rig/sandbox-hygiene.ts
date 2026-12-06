@@ -117,7 +117,8 @@ const LEFTOVER_STATE_FILES = [
 
 const READONLY_GIT_ENV: Record<string, string> = {
   PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
-  HOME: "/nonexistent",
+  HOME: "",
+  XDG_CONFIG_HOME: "/nonexistent",
   LANG: "C",
   GIT_CONFIG_NOSYSTEM: "1",
   GIT_CONFIG_GLOBAL: "/dev/null",
@@ -127,7 +128,8 @@ const READONLY_GIT_ENV: Record<string, string> = {
 
 const WRITE_GIT_ENV: Record<string, string> = {
   PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
-  HOME: "/nonexistent",
+  HOME: "",
+  XDG_CONFIG_HOME: "/nonexistent",
   LANG: "C",
   GIT_CONFIG_NOSYSTEM: "1",
   GIT_CONFIG_GLOBAL: "/dev/null",
