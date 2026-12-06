@@ -15,6 +15,7 @@ gstack-evals adds four files of its own:
 - `sizing.ts`: tasks needed for a one-sided paired test, the SD a number of tasks covers, the minimum detectable difference, the per-task SD of a difference of task means, and plan v3.2's decision 9 table and Amendment A2's release-split table as code. Counts round up; the plan's printed tables round to the nearest task (wiki finding 2026-10-28-gsta-14-sizing-tables-round-to-nearest).
 - `sign-flip.ts`: `marginShiftedSignFlipP`, the one-sided non-inferiority test the Captain chose for Lane A's `--margin`. It flips the signs of each task cluster's difference plus the margin, exact up to 20 clusters, and returns null when nothing varies or there are fewer than 2 clusters. `tests/stats/sign-flip.test.ts` reproduces the size table in the non-inferiority finding.
 - `graphical-gate.ts`: the dtu-e2e decision gate. It runs the Bretz/Maurer graphical testing procedure with Lan-DeMets O'Brien-Fleming alpha spending, a continuous cost-efficiency bar, and a decision table whose outcomes never overlap.
+- `reliability.ts`: exact per-task `pass@1`, unbiased `pass@k`, and exact `pass^k` (especially `pass^3`) with task-clustered paired deltas reusing `paired.ts`, Regression (`>=95%`) vs Capability (`40-70%`) lane graduation, regression-gate flagging (`>2pp` pass drop or `>20%` cost/p95 latency spike), and per-slice capability x cost x latency matrices with plain Markdown formatting.
 
 ## Fix: no p-value when nothing varies
 

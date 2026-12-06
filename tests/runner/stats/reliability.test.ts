@@ -1,0 +1,363 @@
+// Copyright (c) 2026 Garry Tan. MIT License.
+import { describe, expect, test } from "bun:test";
+import { clusteredPairedDelta } from "../../../src/runner/stats/paired.ts";
+import {
+  buildSliceMatrix,
+  classifyLanes,
+  classifyTaskLane,
+  compareReliability,
+  evaluateRegressionGate,
+  formatSliceMatrixMarkdown,
+  pairedReliabilityDelta,
+  passAt1,
+  passAtK,
+  passPowerK,
+  percentile,
+  summarizeReliability,
+  type SliceTrialRow,
+} from "../../../src/runner/stats/reliability.ts";
+import { reliabilityByModel, reliabilitySummary, type WorkbenchReliabilitySession } from "../../../src/workbench/stats.ts";
+
+describe("combinatorial pass@1, pass@k, and pass^k", () => {
+  test("pins exact worked examples (Chen et al. 2021 pass@k and finite-sample pass^k)", () => {
+    // n=10, c=3, k=3: C(7,3)/C(10,3) = 35/120 => pass@3 = 85/120 = 17/24; C(3,3)/C(10,3) = 1/120
+    expect(passAt1(10, 3)).toBe(0.3);
+    expect(passAtK(10, 3, 1)).toBe(0.3);
+    expect(passPowerK(10, 3, 1)).toBe(0.3);
+    expect(passAtK(10, 3, 3)).toBeCloseTo(17 / 24, 15);
+    expect(passPowerK(10, 3, 3)).toBeCloseTo(1 / 120, 15);
+
+    // n=5, c=4, k=3: n-c=1 < 3 => pass@3 = 1; C(4,3)/C(5,3) = 4/10 = 0.4
+    expect(passAtK(5, 4, 3)).toBe(1);
+    expect(passPowerK(5, 4, 3)).toBeCloseTo(0.4, 15);
+
+    // n=10, c=5, k=3: C(5,3)/C(10,3) = 10/120 = 1/12; pass@3 = 1 - 10/120 = 11/12
+    expect(passAtK(10, 5, 3)).toBeCloseTo(11 / 12, 15);
+    expect(passPowerK(10, 5, 3)).toBeCloseTo(1 / 12, 15);
+
+    // k=1 avoids 1 - (n-c)/n IEEE-754 drift
+    expect(passAtK(3, 1, 1)).toBe(1 / 3);
+    expect(passPowerK(3, 1, 1)).toBe(1 / 3);
+  });
+
+  test("for n = k = 3, pass^3 is 1 iff all 3/3 pass else 0", () => {
+    expect([passPowerK(3, 3, 3), passPowerK(3, 2, 3), passPowerK(3, 1, 3), passPowerK(3, 0, 3)]).toEqual([1, 0, 0, 0]);
+    expect([passAtK(3, 3, 3), passAtK(3, 2, 3), passAtK(3, 1, 3), passAtK(3, 0, 3)]).toEqual([1, 1, 1, 0]);
+  });
+
+  test("returns null when k > n and stays finite for large n without factorial overflow", () => {
+    expect(passAt1(0, 0)).toBeNull();
+    expect(passAtK(2, 2, 3)).toBeNull();
+    expect(passPowerK(2, 2, 3)).toBeNull();
+    expect(passAtK(0, 0, 1)).toBeNull();
+    expect(passPowerK(0, 0, 1)).toBeNull();
+
+    const bigAt = passAtK(1000, 500, 10);
+    const bigPow = passPowerK(1000, 500, 10);
+    expect(bigAt).not.toBeNull();
+    expect(bigPow).not.toBeNull();
+    expect(bigAt!).toBeGreaterThan(0.99);
+    expect(bigAt!).toBeLessThan(1);
+    expect(bigPow!).toBeGreaterThan(0);
+    expect(bigPow!).toBeLessThan(0.002);
+  });
+
+  test("rejects invalid counts", () => {
+    expect(() => passAt1(-1, 0)).toThrow(RangeError);
+    expect(() => passAtK(3, 4, 3)).toThrow(RangeError);
+    expect(() => passPowerK(3, -1, 3)).toThrow(RangeError);
+    expect(() => passPowerK(3, 2, 0)).toThrow(RangeError);
+    expect(() => passAtK(3.5, 1, 1)).toThrow(RangeError);
+  });
+});
+
+describe("suite reliability and clustered paired arm deltas", () => {
+  test("summarizeReliability handles mixed trial counts and skips ungraded null trials", () => {
+    const summary = summarizeReliability([
+      { task: "t1", passed: true },
+      { task: "t1", passed: true },
+      { task: "t1", passed: true },
+      { task: "t2", passed: true },
+      { task: "t2", passed: false },
+      { task: "t2", passed: true },
+      { task: "t3", passed: 1 },
+      { task: "t3", passed: 0 },
+      { task: "t3", passed: null },
+    ]);
+    expect(summary.tasks).toBe(3);
+    expect(summary.eligible_k_tasks).toBe(2);
+    expect(summary.trials).toBe(8);
+    expect(summary.ungraded_trials).toBe(1);
+    expect(summary.min_trials_per_task).toBe(2);
+    // pass@1: mean(1, 2/3, 1/2) = 13/18
+    expect(summary.pass_at_1!).toBeCloseTo(13 / 18, 12);
+    // pass^3 over eligible tasks (t1=1, t2=0) = 0.5
+    expect(summary.pass_pow_k!).toBeCloseTo(0.5, 12);
+    expect(summary.pass_at_k!).toBeCloseTo(1, 12);
+  });
+
+  test("paired arm delta matches clusteredPairedDelta from paired.ts with task and family clustering", () => {
+    // 6 tasks across 3 clusters; candidate converts 2/3 tasks into 3/3 so pass^3 jumps +0.5 while pass@1 jumps +1/6
+    const control = [
+      ...["a1", "a2", "b1", "b2", "c1", "c2"].flatMap((t) => [
+        { task: t, cluster: t[0], passed: true },
+        { task: t, cluster: t[0], passed: true },
+        { task: t, cluster: t[0], passed: false },
+      ]),
+    ];
+    const candidate = [
+      ...["a1", "a2", "b1"].flatMap((t) => [
+        { task: t, cluster: t[0], passed: true },
+        { task: t, cluster: t[0], passed: true },
+        { task: t, cluster: t[0], passed: true },
+      ]),
+      ...["b2", "c1", "c2"].flatMap((t) => [
+        { task: t, cluster: t[0], passed: true },
+        { task: t, cluster: t[0], passed: true },
+        { task: t, cluster: t[0], passed: false },
+      ]),
+    ];
+
+    const comp = compareReliability(control, candidate, { k: 3, seed: 42, draws: 2000 });
+    expect(comp.pass_pow_k).not.toBeNull();
+    expect(comp.pass_pow_k!.n_tasks).toBe(6);
+    expect(comp.pass_pow_k!.n_clusters).toBe(3);
+    expect(comp.pass_pow_k!.control_mean).toBe(0);
+    expect(comp.pass_pow_k!.candidate_mean).toBe(0.5);
+    expect(comp.pass_pow_k!.delta).toBe(0.5);
+
+    const direct = clusteredPairedDelta(
+      [
+        { id: "a1", cluster: "a", a: 0, b: 1 },
+        { id: "a2", cluster: "a", a: 0, b: 1 },
+        { id: "b1", cluster: "b", a: 0, b: 1 },
+        { id: "b2", cluster: "b", a: 0, b: 0 },
+        { id: "c1", cluster: "c", a: 0, b: 0 },
+        { id: "c2", cluster: "c", a: 0, b: 0 },
+      ],
+      { seed: 42, draws: 2000 },
+    );
+    expect(comp.pass_pow_k!.ci95).toEqual(direct.ci95);
+    expect(comp.pass_pow_k!.p_two_sided).toBe(direct.p_two_sided);
+    expect(comp.pass_pow_k!.p_method).toBe("exact-sign-flip");
+
+    // 1-trial control yields null pass^3 delta while pass@1 delta still computes
+    const singleTrialControl = ["a1", "a2", "b1", "b2"].map((task) => ({ task, passed: false }));
+    const threeTrialCand = ["a1", "a2", "b1", "b2"].flatMap((task) => [
+      { task, passed: true },
+      { task, passed: true },
+      { task, passed: true },
+    ]);
+    expect(pairedReliabilityDelta(singleTrialControl, threeTrialCand, { metric: "pass_pow_k", k: 3 })).toBeNull();
+    const p1 = pairedReliabilityDelta(singleTrialControl, threeTrialCand, { metric: "pass_at_1", k: 3, seed: 7, draws: 1000 });
+    expect(p1?.delta).toBe(1);
+
+    // Conflicting cluster ids across arms fail closed
+    expect(() =>
+      compareReliability(
+        [{ task: "t1", cluster: "repoA", passed: true }],
+        [{ task: "t1", cluster: "repoB", passed: true }],
+      ),
+    ).toThrow(/cluster differs/);
+  });
+});
+
+describe("classifyLanes and evaluateRegressionGate", () => {
+  test("classifies every boundary cleanly into regression, above_target, capability, below_target, and floor", () => {
+    expect(classifyTaskLane(1.0)).toBe("regression");
+    expect(classifyTaskLane(0.95)).toBe("regression");
+    expect(classifyTaskLane(0.9499)).toBe("above_target");
+    expect(classifyTaskLane(0.7001)).toBe("above_target");
+    expect(classifyTaskLane(0.70)).toBe("capability");
+    expect(classifyTaskLane(0.55)).toBe("capability");
+    expect(classifyTaskLane(0.40)).toBe("capability");
+    expect(classifyTaskLane(0.3999)).toBe("below_target");
+    expect(classifyTaskLane(0.10)).toBe("below_target");
+    expect(classifyTaskLane(0.0999)).toBe("floor");
+    expect(classifyTaskLane(0.0)).toBe("floor");
+    expect(() => classifyTaskLane(-0.01)).toThrow(RangeError);
+    expect(() => classifyTaskLane(1.01)).toThrow(RangeError);
+
+    const out = classifyLanes({
+      t_reg: 0.95,
+      t_watch: 0.80,
+      t_cap_hi: 0.70,
+      t_cap_lo: 0.40,
+      t_below: 0.25,
+      t_floor: 0.05,
+      t_missing: null,
+    });
+    expect(out.counts).toEqual({ regression: 1, capability: 2, above_target: 1, below_target: 1, floor: 1 });
+    expect(out.total).toBe(6);
+    expect(out.unclassified).toEqual(["t_missing"]);
+    expect(out.by_lane.regression).toEqual(["t_reg"]);
+    expect(out.by_lane.capability).toEqual(["t_cap_hi", "t_cap_lo"]);
+  });
+
+  test("classifyLanes emits regression_alerts when optional current vs ref metrics regress on regression-lane tasks", () => {
+    const out = classifyLanes([
+      { task: "t_reg", pass_rate: 1.0, current_pass_rate: 0.95, cost_usd: 1.30, ref_cost_usd: 1.0, p95_latency_s: 15, ref_p95_latency_s: 10 },
+      { task: "t_cap", pass_rate: 0.50, current_pass_rate: 0.30, cost_usd: 2.00, ref_cost_usd: 1.0, p95_latency_s: 30, ref_p95_latency_s: 10 },
+    ]);
+    expect(out.regression_alerts.map((f) => f.kind).sort()).toEqual(["cost_spike", "latency_spike", "pass_rate_drop"]);
+    expect(out.regression_alerts.every((f) => f.slice === "t_reg")).toBe(true);
+  });
+
+  test("evaluateRegressionGate enforces strict >2pp pass drop and >20% cost/p95 latency spikes with float-safe boundaries", () => {
+    const ref = [
+      { slice: "exact_bound", pass_at_1: 0.98, mean_cost_usd: 0.14, p95_latency_s: 10.0 },
+      { slice: "over_bound", pass_at_1: 0.98, mean_cost_usd: 1.00, p95_latency_s: 10.0 },
+      { slice: "cap_slice", pass_at_1: 0.60, mean_cost_usd: 1.00, p95_latency_s: 10.0 },
+      { slice: "zero_ref", pass_at_1: 1.00, mean_cost_usd: 0, p95_latency_s: 0 },
+    ];
+    const cur = [
+      // Exact 2.0pp drop (0.98 - 0.96 = 0.020000000000000018 in IEEE-754) and exact +20% (0.14 * 1.2 = 0.168)
+      { slice: "exact_bound", arm: "cand", pass_at_1: 0.96, mean_cost_usd: 0.168, p95_latency_s: 12.0 },
+      // Strict violations: 2.1pp drop, +21% cost, +21% p95 latency
+      { slice: "over_bound", arm: "cand", pass_at_1: 0.959, mean_cost_usd: 1.21, p95_latency_s: 12.1 },
+      // Capability slice regresses heavily but is outside >=95% regression lane
+      { slice: "cap_slice", arm: "cand", pass_at_1: 0.40, mean_cost_usd: 3.00, p95_latency_s: 30.0 },
+      // Zero reference cost/latency never yields Infinity/NaN or false spike flags
+      { slice: "zero_ref", arm: "cand", pass_at_1: 1.00, mean_cost_usd: 0.50, p95_latency_s: 5.0 },
+    ];
+
+    const gate = evaluateRegressionGate(cur, ref);
+    expect(gate.passed).toBe(false);
+    expect(gate.checked_slices).toBe(4);
+    expect(gate.regression_slices).toEqual(["exact_bound", "over_bound", "zero_ref"]);
+    expect(gate.flags.map((f) => [f.slice, f.kind])).toEqual([
+      ["over_bound", "pass_rate_drop"],
+      ["over_bound", "cost_spike"],
+      ["over_bound", "latency_spike"],
+    ]);
+
+    // Empty inputs pass cleanly
+    expect(evaluateRegressionGate([], []).passed).toBe(true);
+    expect(evaluateRegressionGate([], ref).checked_slices).toBe(0);
+  });
+});
+
+describe("percentile, buildSliceMatrix, and formatSliceMatrixMarkdown", () => {
+  test("percentile matches Type-7 linear interpolation and handles empty/zero inputs", () => {
+    expect(percentile([], 0.5)).toBeNull();
+    expect(percentile([7], 0.95)).toBe(7);
+    expect(percentile([10, 20, 30, 40], 0.5)).toBe(25);
+    expect(percentile(Array.from({ length: 20 }, (_, i) => i + 1), 0.95)!).toBeCloseTo(19.05, 12);
+    expect(percentile([0, 0, 0], 0.95)).toBe(0);
+  });
+
+  test("buildSliceMatrix handles 3-trial pass^3, <3-trial null pass^3, empty slices, zero cost/latency, and regression flags", () => {
+    const trials: SliceTrialRow[] = [
+      // Slice "<=300L" (regression lane on stable: 100% pass@1, 3 trials/task)
+      ...["s1", "s2"].flatMap((task) => [
+        { task, arm: "stable", slice: "<=300L", passed: true, cost_usd: 0.50, wall_ms: 10_000 },
+        { task, arm: "stable", slice: "<=300L", passed: true, cost_usd: 0.50, wall_ms: 20_000 },
+        { task, arm: "stable", slice: "<=300L", passed: true, cost_usd: 0.50, wall_ms: 30_000 },
+        // candidate drops 1 of 3 on s2 (5/6 = 83.3% -> 16.7pp drop), costs 0.70 (+40%), latency 40s (+33% p95)
+        { task, arm: "candidate", slice: "<=300L", passed: true, cost_usd: 0.70, wall_s: 15 },
+        { task, arm: "candidate", slice: "<=300L", passed: true, cost_usd: 0.70, wall_s: 25 },
+        { task, arm: "candidate", slice: "<=300L", passed: task === "s1", cost_usd: 0.70, wall_s: 40 },
+      ]),
+      // Slice ">300L": only 2 trials on task b2 => pass_pow_3 MUST be null; zero cost and zero latency
+      { task: "b1", arm: "stable", slice: ">300L", passed: true, cost_usd: 0, wall_ms: 0 },
+      { task: "b1", arm: "stable", slice: ">300L", passed: false, cost_usd: 0, wall_ms: 0 },
+      { task: "b1", arm: "stable", slice: ">300L", passed: true, cost_usd: 0, wall_ms: 0 },
+      { task: "b2", arm: "stable", slice: ">300L", passed: true, cost_usd: 0, wall_ms: 0 },
+      { task: "b2", arm: "stable", slice: ">300L", passed: false, cost_usd: 0, wall_ms: 0 },
+      { task: "b1", arm: "candidate", slice: ">300L", passed: true, cost_usd: 0, wall_ms: 0 },
+      { task: "b1", arm: "candidate", slice: ">300L", passed: true, cost_usd: 0, wall_ms: 0 },
+      { task: "b1", arm: "candidate", slice: ">300L", passed: true, cost_usd: 0, wall_ms: 0 },
+      { task: "b2", arm: "candidate", slice: ">300L", passed: true, cost_usd: 0, wall_ms: 0 },
+      { task: "b2", arm: "candidate", slice: ">300L", passed: false, cost_usd: 0, wall_ms: 0 },
+    ];
+
+    const matrix = buildSliceMatrix(trials, {
+      controlArm: "stable",
+      slices: ["<=300L", ">300L", "empty_slice"],
+      arms: ["stable", "candidate"],
+    });
+    expect(matrix.slices).toEqual(["<=300L", ">300L", "empty_slice"]);
+
+    const smallCand = matrix.rows.find((r) => r.slice === "<=300L" && r.arm === "candidate")!;
+    expect(smallCand.tasks).toBe(2);
+    expect(smallCand.trials).toBe(6);
+    expect(smallCand.pass_at_1!).toBeCloseTo(5 / 6, 12);
+    expect(smallCand.pass_pow_3!).toBeCloseTo(0.5, 12);
+    expect(smallCand.delta_pass_at_1!).toBeCloseTo(-1 / 6, 12);
+    expect(smallCand.delta_pass_pow_3!).toBeCloseTo(-0.5, 12);
+    expect(smallCand.cost_ratio!).toBeCloseTo(1.4, 12);
+    expect(smallCand.p95_latency_ratio!).toBeGreaterThan(1.2);
+    expect(smallCand.regression_flags.map((f) => f.kind).sort()).toEqual(["cost_spike", "latency_spike", "pass_rate_drop"]);
+
+    const largeCand = matrix.rows.find((r) => r.slice === ">300L" && r.arm === "candidate")!;
+    expect(largeCand.min_trials_per_task).toBe(2);
+    expect(largeCand.pass_pow_3).toBeNull();
+    expect(largeCand.delta_pass_pow_3).toBeNull();
+    expect(largeCand.mean_cost_usd).toBe(0);
+    expect(largeCand.cost_ratio).toBeNull();
+    expect(largeCand.p50_latency_s).toBe(0);
+    expect(largeCand.p95_latency_s).toBe(0);
+    expect(largeCand.p95_latency_ratio).toBeNull();
+    expect(largeCand.regression_flags).toEqual([]);
+
+    const emptyRow = matrix.rows.find((r) => r.slice === "empty_slice" && r.arm === "candidate")!;
+    expect([emptyRow.tasks, emptyRow.trials, emptyRow.pass_at_1, emptyRow.pass_pow_3, emptyRow.mean_cost_usd, emptyRow.p95_latency_s]).toEqual([0, 0, null, null, null, null]);
+
+    const md = formatSliceMatrixMarkdown(matrix, { title: "Slice Matrix" });
+    expect(md).toContain("### Slice Matrix");
+    expect(md).toContain("| <=300L | candidate | 2 | 6 | 83.3% | 50.0% |");
+    expect(md).toContain("pass_rate_drop, cost_spike, latency_spike");
+    expect(md).not.toContain("\u2014");
+
+    const safeMd = formatSliceMatrixMarkdown(matrix, { evalPlanSafe: true });
+    for (const line of safeMd.split("\n").filter((l) => l.startsWith("| ") && !l.startsWith("| Slice |"))) {
+      for (const cell of line.slice(1, -1).split("|").map((c) => c.trim()).slice(1)) {
+        expect(cell).not.toMatch(/^0(?:\.0+)?(?:%|\/\d+)?$/);
+      }
+    }
+    expect(formatSliceMatrixMarkdown([])).toBe("No slice rows.\n");
+  });
+});
+
+describe("workbench reliabilitySummary and reliabilityByModel", () => {
+  test("computes pass^3, lane counts, and slice matrix without gating the plain none baseline", () => {
+    const mk = (model: string, arm: "best" | "candidate" | "none", task: string, trial: number, value: number, slice: string, cost_usd: number, wall_ms: number): WorkbenchReliabilitySession => ({
+      model, arm, task, trial, value, cost_usd, slice, wall_ms,
+    });
+    const sessions: WorkbenchReliabilitySession[] = [
+      // go: regression slice (best=100%, candidate=100%, none=0% -> gate must PASS because none is not gated)
+      ...[1, 2, 3].flatMap((tr) => [
+        mk("claude-opus-5-5", "best", "g1", tr, 1, "go", 0.40, 10_000),
+        mk("claude-opus-5-5", "best", "g2", tr, 1, "go", 0.40, 10_000),
+        mk("claude-opus-5-5", "candidate", "g1", tr, 1, "go", 0.42, 10_500),
+        mk("claude-opus-5-5", "candidate", "g2", tr, 1, "go", 0.42, 10_500),
+      ]),
+      mk("claude-opus-5-5", "none", "g1", 1, 0, "go", 0.25, 8_000),
+      mk("claude-opus-5-5", "none", "g2", 1, 0, "go", 0.25, 8_000),
+      // rust: capability slice (best=2/3 each -> capability, candidate=3/3 each -> pass^3 +100pp)
+      ...[1, 2, 3].flatMap((tr) => [
+        mk("claude-opus-5-5", "best", "r1", tr, tr <= 2 ? 1 : 0, "rust", 0.50, 15_000),
+        mk("claude-opus-5-5", "best", "r2", tr, tr <= 2 ? 1 : 0, "rust", 0.50, 15_000),
+        mk("claude-opus-5-5", "candidate", "r1", tr, 1, "rust", 0.50, 15_000),
+        mk("claude-opus-5-5", "candidate", "r2", tr, 1, "rust", 0.50, 15_000),
+      ]),
+    ];
+
+    const rep = reliabilitySummary(sessions, { seed: 11, draws: 1000 });
+    expect(rep.model).toBe("claude-opus-5-5");
+    expect(rep.arms.best!.pass_pow_k).toBe(0.5);
+    expect(rep.arms.candidate!.pass_pow_k).toBe(1.0);
+    expect(rep.arms.none!.pass_pow_k).toBeNull();
+    expect(rep.paired.pass_pow_3!.delta).toBe(0.5);
+    expect(rep.lanes.counts).toEqual({ regression: 2, capability: 2, above_target: 0, below_target: 0, floor: 0 });
+    expect(rep.slice_matrix.regression_gate!.passed).toBe(true);
+    expect(rep.markdown).toContain("| go | candidate |");
+
+    // Multi-model sessions require reliabilityByModel or options.model
+    const multi = [...sessions, mk("gpt-6.2-sol", "best", "g1", 1, 1, "go", 0.15, 5_000)];
+    expect(() => reliabilitySummary(multi)).toThrow(/reliabilityByModel/);
+    const byModel = reliabilityByModel(multi, { seed: 11, draws: 1000 });
+    expect(Object.keys(byModel).sort()).toEqual(["claude-opus-5-5", "gpt-6.2-sol"]);
+    expect(byModel["gpt-6.2-sol"]!.arms.best!.pass_pow_k).toBeNull();
+  });
+});
