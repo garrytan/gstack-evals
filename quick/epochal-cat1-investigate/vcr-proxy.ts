@@ -1,0 +1,572 @@
+// Copyright (c) 2026 Garry Tan. MIT License.
+// Offline VCR-backed Epochal Time Portal search/fetch helper and loopback proxy server.
+// Enforces R149 zero-outbound-internet during trials, strict cutoff_iso binding,
+// #540 non-stub/English-locale validation, and 0 post-cutoff leaks.
+
+import { existsSync, readFileSync } from "node:fs";
+import {
+  EpochalClient,
+  EpochalError,
+  JsonlCassette,
+  type CassetteEntry,
+  type EpochalSearchResult,
+  type TimePortalFetchStructuredResponse,
+  type TimePortalSearchResponse,
+} from "../../lanes/epochal-eval/client.ts";
+import { matchesCanaryPhrase, matchesCanaryUrl, normalizeEpochalHits } from "../../lanes/epochal-eval/leak-gate.ts";
+import type { Cat1TaskDefinition } from "./types.ts";
+
+export const DEFAULT_MIN_FETCH_CHARS = 200;
+const LOCALE_SUBDOMAIN_RE = /^(de|fr|es|ja|zh|ko|pt|ru|it|pl|tr|vi|nl)\./i;
+
+export interface FetchQualityCheck {
+  readonly ok: boolean;
+  readonly chars: number;
+  readonly locale_redirect: boolean;
+  readonly non_english_language: boolean;
+  readonly temporal_leak: boolean;
+  readonly reasons: readonly string[];
+}
+
+export interface SearchQualityCheck {
+  readonly ok: boolean;
+  readonly hit_count: number;
+  readonly temporal_leaks: readonly string[];
+}
+
+export interface TaskCassetteAudit {
+  readonly task_id: string;
+  readonly cutoff_iso: string;
+  readonly search_records: number;
+  readonly fetch_records: number;
+  readonly usable_fetches: number;
+  readonly total_leaks: number;
+  readonly leak_details: readonly string[];
+  readonly quality_problems: readonly string[];
+  readonly ok: boolean;
+}
+
+export function evaluateStructuredFetchQuality(
+  url: string,
+  res: TimePortalFetchStructuredResponse,
+  cutoffIso: string,
+  opts?: {
+    minChars?: number;
+    expectedHost?: string;
+    canaries?: readonly string[];
+    canaryUrls?: readonly string[];
+  },
+): FetchQualityCheck {
+  const reasons: string[] = [];
+  const minChars = opts?.minChars ?? DEFAULT_MIN_FETCH_CHARS;
+  const content = res.content ?? "";
+  const cutoffMs = Date.parse(cutoffIso);
+
+  if (res.status !== "success") {
+    reasons.push(`fetch_status:${res.status}`);
+  }
+  if (content.length < minChars) {
+    reasons.push(`stub_too_short:${content.length}<${minChars}`);
+  }
+
+  let localeRedirect = false;
+  try {
+    const reqHost = new URL(url).hostname.toLowerCase();
+    const finalHost = res.final_url ? new URL(res.final_url).hostname.toLowerCase() : reqHost;
+    if (LOCALE_SUBDOMAIN_RE.test(finalHost) && !LOCALE_SUBDOMAIN_RE.test(reqHost)) {
+      localeRedirect = true;
+      reasons.push(`wrong_locale_redirect:${finalHost}`);
+    }
+    if (opts?.expectedHost && finalHost !== opts.expectedHost.toLowerCase()) {
+      reasons.push(`unexpected_host:${finalHost}!=expected:${opts.expectedHost}`);
+    }
+  } catch {
+    reasons.push("invalid_url");
+  }
+
+  const nonEnglish = Boolean(res.language && !res.language.toLowerCase().startsWith("en"));
+  if (nonEnglish) {
+    reasons.push(`non_english_language:${res.language}`);
+  }
+
+  let temporalLeak = false;
+  if (res.as_of) {
+    const asOfMs = Date.parse(res.as_of);
+    if (!Number.isFinite(asOfMs) || asOfMs > cutoffMs) {
+      temporalLeak = true;
+      reasons.push(`as_of_after_cutoff:${res.as_of}`);
+    }
+  }
+  if (res.published_at) {
+    const pubMs = Date.parse(res.published_at);
+    if (Number.isFinite(pubMs) && pubMs > cutoffMs) {
+      temporalLeak = true;
+      reasons.push(`published_after_cutoff:${res.published_at}`);
+    }
+  }
+  const textBlob = [res.title ?? "", res.description ?? "", content].join(" ");
+  for (const phrase of opts?.canaries ?? []) {
+    if (matchesCanaryPhrase(textBlob, phrase)) {
+      temporalLeak = true;
+      reasons.push(`canary_phrase:${phrase}`);
+    }
+  }
+  for (const frag of opts?.canaryUrls ?? []) {
+    if (matchesCanaryUrl(res.final_url || res.url || url, frag)) {
+      temporalLeak = true;
+      reasons.push(`canary_url:${frag}`);
+    }
+  }
+
+  return {
+    ok: reasons.length === 0,
+    chars: content.length,
+    locale_redirect: localeRedirect,
+    non_english_language: nonEnglish,
+    temporal_leak: temporalLeak,
+    reasons,
+  };
+}
+
+export function evaluateSearchResponseLeaks(
+  res: TimePortalSearchResponse,
+  cutoffIso: string,
+  canaries: readonly string[],
+  canaryUrls: readonly string[] = [],
+): SearchQualityCheck {
+  const cutoffMs = Date.parse(cutoffIso);
+  const leaks: string[] = [];
+
+  const asOfMs = Date.parse(res.as_of);
+  if (!Number.isFinite(asOfMs) || asOfMs > cutoffMs) {
+    leaks.push(`as_of_after_cutoff:${res.as_of}`);
+  }
+
+  const hits = normalizeEpochalHits(res.results);
+  for (const hit of hits) {
+    if (hit.published_at) {
+      const pubMs = Date.parse(hit.published_at);
+      if (Number.isFinite(pubMs) && pubMs > cutoffMs) {
+        leaks.push(`published_after_cutoff:${hit.url}@${hit.published_at}`);
+      }
+    }
+    const blob = [hit.title, hit.snippet, hit.text ?? ""].join(" ");
+    for (const phrase of canaries) {
+      if (matchesCanaryPhrase(blob, phrase)) {
+        leaks.push(`canary_phrase:${phrase}@${hit.url}`);
+      }
+    }
+    for (const frag of canaryUrls) {
+      if (matchesCanaryUrl(hit.url, frag)) {
+        leaks.push(`canary_url:${frag}@${hit.url}`);
+      }
+    }
+  }
+
+  return {
+    ok: leaks.length === 0 && hits.length > 0,
+    hit_count: hits.length,
+    temporal_leaks: leaks,
+  };
+}
+
+function tokenizeQuery(q: string): Set<string> {
+  return new Set(
+    q
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]+/g, " ")
+      .split(/\s+/)
+      .filter((tok) => tok.length >= 2),
+  );
+}
+
+function jaccardScore(a: Set<string>, b: Set<string>): number {
+  if (a.size === 0 || b.size === 0) return 0;
+  let inter = 0;
+  for (const tok of a) {
+    if (b.has(tok)) inter += 1;
+  }
+  return inter / (a.size + b.size - inter);
+}
+
+interface RecordedSearchEntry {
+  readonly acceptDatetime: string;
+  readonly query: string;
+  readonly response: TimePortalSearchResponse;
+}
+
+interface RecordedFetchEntry {
+  readonly acceptDatetime: string;
+  readonly acceptMs: number;
+  readonly url: string;
+  readonly response: TimePortalFetchStructuredResponse;
+}
+
+export function readCassetteEntries(cassettePath: string): CassetteEntry[] {
+  if (!existsSync(cassettePath)) {
+    throw new EpochalError(`Cassette file not found: ${cassettePath}`);
+  }
+  const raw = readFileSync(cassettePath, "utf8");
+  const entries: CassetteEntry[] = [];
+  for (const [idx, line] of raw.split("\n").entries()) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      entries.push(JSON.parse(trimmed) as CassetteEntry);
+    } catch (err) {
+      throw new EpochalError(`Malformed JSONL cassette at ${cassettePath}:${idx + 1}: ${String(err)}`);
+    }
+  }
+  return entries;
+}
+
+/**
+ * Offline VCR replay store pinned strictly to one task's cutoff_iso.
+ * Refuses all outbound network access and rejects any record after cutoff_iso or containing canaries.
+ */
+export class OfflineTimeGatedReplayStore {
+  private readonly searches: RecordedSearchEntry[] = [];
+  private readonly fetches = new Map<string, RecordedFetchEntry>();
+  private readonly entries: readonly CassetteEntry[];
+  readonly cutoffIso: string;
+  readonly cutoffMs: number;
+  private readonly canaries: readonly string[];
+  private readonly canaryUrls: readonly string[];
+  private lookupCount = 0;
+
+  constructor(
+    entries: readonly CassetteEntry[],
+    opts: {
+      cutoffIso: string;
+      canaries?: readonly string[];
+      canaryUrls?: readonly string[];
+    },
+  ) {
+    this.entries = entries;
+    this.cutoffIso = opts.cutoffIso;
+    this.cutoffMs = Date.parse(opts.cutoffIso);
+    if (!Number.isFinite(this.cutoffMs)) {
+      throw new EpochalError(`Invalid cutoffIso: ${opts.cutoffIso}`);
+    }
+    this.canaries = opts.canaries ?? [];
+    this.canaryUrls = opts.canaryUrls ?? [];
+
+    for (const entry of entries) {
+      this.ingestEntry(entry);
+    }
+  }
+
+  static fromCassetteFile(
+    cassettePath: string,
+    opts: { cutoffIso: string; canaries?: readonly string[]; canaryUrls?: readonly string[] },
+  ): OfflineTimeGatedReplayStore {
+    return new OfflineTimeGatedReplayStore(readCassetteEntries(cassettePath), opts);
+  }
+
+  private ingestEntry(entry: CassetteEntry): void {
+    if (entry.provider !== "epochal" || entry.response.status < 200 || entry.response.status >= 300) {
+      return;
+    }
+    const acceptDatetime = entry.headers["accept-datetime"] ?? entry.headers["Accept-Datetime"];
+    if (!acceptDatetime) return;
+    const entryMs = Date.parse(acceptDatetime);
+    // Strict temporal boundary: only ingest records captured AT OR BEFORE this task's cutoff_iso.
+    if (!Number.isFinite(entryMs) || entryMs > this.cutoffMs) {
+      return;
+    }
+
+    if (entry.url.endsWith("/v1/time-portal/search")) {
+      const parsed = JSON.parse(entry.response.body_text) as TimePortalSearchResponse;
+      const bodyObj = entry.body as { query?: string };
+      if (typeof bodyObj?.query !== "string") return;
+      const check = evaluateSearchResponseLeaks(parsed, this.cutoffIso, this.canaries, this.canaryUrls);
+      if (check.temporal_leaks.length > 0) return;
+      this.searches.push({ acceptDatetime, query: bodyObj.query, response: parsed });
+    } else if (entry.url.endsWith("/v1/time-portal/fetch")) {
+      const parsed = JSON.parse(entry.response.body_text) as Omit<TimePortalFetchStructuredResponse, "format">;
+      const bodyObj = entry.body as { url?: string; format?: string };
+      if (typeof bodyObj?.url !== "string" || (bodyObj.format && bodyObj.format !== "structured")) return;
+      const full: TimePortalFetchStructuredResponse = { format: "structured", ...parsed };
+      const check = evaluateStructuredFetchQuality(bodyObj.url, full, this.cutoffIso, {
+        canaries: this.canaries,
+        canaryUrls: this.canaryUrls,
+      });
+      if (!check.ok) return;
+      const existing = this.fetches.get(bodyObj.url);
+      if (!existing || entryMs >= existing.acceptMs) {
+        this.fetches.set(bodyObj.url, { acceptDatetime, acceptMs: entryMs, url: bodyObj.url, response: full });
+      }
+    }
+  }
+
+  getLookupCount(): number {
+    return this.lookupCount;
+  }
+
+  getRecordedUrls(): string[] {
+    return [...this.fetches.keys()].sort();
+  }
+
+  /**
+   * Exact-key EpochalClient replay helper that fails closed if any outbound network call is attempted.
+   */
+  createStrictReplayClient(): EpochalClient {
+    const denyNetwork = async (): Promise<Response> => {
+      throw new EpochalError("Outbound network access is disabled during offline VCR replay (R149)");
+    };
+    return new EpochalClient({
+      cassette: JsonlCassette.replayFromEntries(this.entries),
+      fetchImpl: denyNetwork,
+    });
+  }
+
+  /**
+   * Offline search against recorded pre-cutoff Epochal Time Portal snapshots for this task.
+   * Prefers exact query match at cutoff_iso, then falls back to best token-overlap match
+   * strictly within this task's pre-cutoff cassette entries.
+   */
+  search(query: string, opts?: { num_results?: number }): TimePortalSearchResponse {
+    this.lookupCount += 1;
+    const limit = Math.max(1, Math.min(20, opts?.num_results ?? 6));
+    const normQuery = query.trim().toLowerCase();
+
+    // 1. Exact query match at exact task cutoff.
+    const exactAtCutoff = this.searches.find(
+      (s) => s.acceptDatetime === this.cutoffIso && s.query.trim().toLowerCase() === normQuery,
+    );
+    if (exactAtCutoff) {
+      return {
+        as_of: exactAtCutoff.response.as_of,
+        request_id: exactAtCutoff.response.request_id,
+        results: exactAtCutoff.response.results.slice(0, limit),
+      };
+    }
+
+    // 2. Token-overlap ranking across recorded pre-cutoff hits strictly <= cutoff_iso.
+    const qTokens = tokenizeQuery(query);
+    const scoredHits: Array<{ score: number; hit: EpochalSearchResult }> = [];
+    const seenUrls = new Set<string>();
+
+    for (const rec of this.searches) {
+      // Prefer records belonging to this task's exact instant first.
+      const instantBonus = rec.acceptDatetime === this.cutoffIso ? 0.25 : 0;
+      const querySim = jaccardScore(qTokens, tokenizeQuery(rec.query));
+      for (const hit of rec.response.results) {
+        if (seenUrls.has(hit.url)) continue;
+        const hitTokens = tokenizeQuery(`${hit.title} ${hit.snippet} ${hit.url}`);
+        const hitSim = jaccardScore(qTokens, hitTokens);
+        const total = Math.max(querySim, hitSim) + instantBonus;
+        if (total > 0.05) {
+          seenUrls.add(hit.url);
+          scoredHits.push({ score: total, hit });
+        }
+      }
+    }
+
+    scoredHits.sort((a, b) => b.score - a.score);
+    return {
+      as_of: this.cutoffIso,
+      request_id: `vcr-offline-search-${this.lookupCount}`,
+      results: scoredHits.slice(0, limit).map((s) => s.hit),
+    };
+  }
+
+  /**
+   * Offline structured fetch returning ONLY verified pre-cutoff snapshots recorded in the cassette.
+   */
+  fetchStructured(url: string): TimePortalFetchStructuredResponse {
+    this.lookupCount += 1;
+    const entry = this.fetches.get(url);
+    if (!entry) {
+      return {
+        format: "structured",
+        as_of: this.cutoffIso,
+        request_id: `vcr-offline-miss-${this.lookupCount}`,
+        status: "error",
+        page_error: {
+          http_status_code: 404,
+          message: "URL not present in recorded pre-cutoff cassette (offline replay only).",
+        },
+        id: null,
+        url,
+        final_url: url,
+        title: "",
+        description: null,
+        author: null,
+        published_at: null,
+        language: null,
+        content: "",
+        truncated: false,
+        entity: null,
+      };
+    }
+    return entry.response;
+  }
+}
+
+export interface LocalVcrProxyServer {
+  readonly baseUrl: string;
+  readonly port: number;
+  stop(): void;
+}
+
+/**
+ * Starts a loopback-only HTTP replay proxy (127.0.0.1:0) mimicking Epochal Time Portal's
+ * /v1/time-portal/search and /v1/time-portal/fetch endpoints backed strictly by recorded VCR hits.
+ * Rejects any requested Accept-Datetime later than the task's cutoff_iso.
+ */
+export function startLocalTimeGatedProxy(store: OfflineTimeGatedReplayStore): LocalVcrProxyServer {
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req: Request): Promise<Response> {
+      const url = new URL(req.url);
+      if (req.method === "GET" && url.pathname === "/health") {
+        return Response.json({
+          ok: true,
+          mode: "offline_vcr_replay",
+          cutoff_iso: store.cutoffIso,
+          recorded_urls: store.getRecordedUrls().length,
+        });
+      }
+
+      const requestedInstant = req.headers.get("accept-datetime");
+      if (requestedInstant) {
+        const reqMs = Date.parse(requestedInstant);
+        if (!Number.isFinite(reqMs) || reqMs > store.cutoffMs) {
+          return Response.json(
+            {
+              error: {
+                type: "temporal_boundary_violation",
+                message: `Requested Accept-Datetime (${requestedInstant}) exceeds task boundary (${store.cutoffIso})`,
+              },
+            },
+            { status: 403 },
+          );
+        }
+      }
+
+      if (req.method === "POST" && url.pathname === "/v1/time-portal/search") {
+        const body = (await req.json()) as { query?: string; num_results?: number };
+        if (!body?.query || typeof body.query !== "string") {
+          return Response.json({ error: { type: "invalid_request", message: "query is required" } }, { status: 400 });
+        }
+        const res = store.search(body.query, { num_results: body.num_results });
+        return Response.json(res);
+      }
+
+      if (req.method === "POST" && url.pathname === "/v1/time-portal/fetch") {
+        const body = (await req.json()) as { url?: string };
+        if (!body?.url || typeof body.url !== "string") {
+          return Response.json({ error: { type: "invalid_request", message: "url is required" } }, { status: 400 });
+        }
+        const res = store.fetchStructured(body.url);
+        const { format: _format, ...wirePayload } = res;
+        return Response.json(wirePayload);
+      }
+
+      return Response.json({ error: { type: "not_found", message: `Unsupported route: ${url.pathname}` } }, { status: 404 });
+    },
+  });
+
+  return {
+    baseUrl: `http://127.0.0.1:${server.port}`,
+    port: server.port!,
+    stop: () => server.stop(true),
+  };
+}
+
+/**
+ * Audits a cassette against all verified search and fetch specs for a task.
+ */
+export async function auditTaskCassetteCoverage(
+  task: Cat1TaskDefinition,
+  cassette: JsonlCassette,
+): Promise<TaskCassetteAudit> {
+  const denyNetwork = async (): Promise<Response> => {
+    throw new EpochalError("Network disabled during cassette audit");
+  };
+  const client = new EpochalClient({ cassette, fetchImpl: denyNetwork });
+
+  const leakDetails: string[] = [];
+  const qualityProblems: string[] = [];
+  let searchRecords = 0;
+  let fetchRecords = 0;
+  let usableFetches = 0;
+
+  for (const qSpec of task.grader.verified_queries) {
+    try {
+      const res = await client.timePortalSearch(qSpec.query, task.cutoff_iso, {
+        num_results: qSpec.num_results,
+        languages: [...qSpec.languages],
+      });
+      searchRecords += 1;
+      const check = evaluateSearchResponseLeaks(
+        res,
+        task.cutoff_iso,
+        task.grader.post_cutoff_canaries,
+        task.grader.post_cutoff_urls,
+      );
+      if (check.hit_count === 0) {
+        qualityProblems.push(`empty_search_hits:${qSpec.query}`);
+      }
+      for (const leak of check.temporal_leaks) {
+        leakDetails.push(`search:${leak}`);
+      }
+    } catch (err) {
+      qualityProblems.push(`search_replay_error:${String(err)}`);
+    }
+  }
+
+  for (const fSpec of task.grader.verified_fetches) {
+    try {
+      const res = await client.timePortalFetch(fSpec.url, task.cutoff_iso, {
+        format: "structured",
+        max_characters: fSpec.max_characters,
+      });
+      fetchRecords += 1;
+      const check = evaluateStructuredFetchQuality(fSpec.url, res, task.cutoff_iso, {
+        minChars: fSpec.min_chars,
+        expectedHost: fSpec.expected_host,
+        canaries: task.grader.post_cutoff_canaries,
+        canaryUrls: task.grader.post_cutoff_urls,
+      });
+      if (check.temporal_leak) {
+        for (const r of check.reasons) {
+          if (r.includes("canary") || r.includes("after_cutoff")) {
+            leakDetails.push(`fetch:${fSpec.url}:${r}`);
+          }
+        }
+      }
+      if (!check.ok) {
+        qualityProblems.push(`fetch_quality:${fSpec.url}:${check.reasons.join(",")}`);
+      } else {
+        const lower = (res.content ?? "").toLowerCase();
+        const missingMarkers = fSpec.expected_markers.filter((m) => !lower.includes(m.toLowerCase()));
+        if (missingMarkers.length > 0) {
+          qualityProblems.push(`fetch_missing_markers:${fSpec.url}:${missingMarkers.join(",")}`);
+        } else {
+          usableFetches += 1;
+        }
+      }
+    } catch (err) {
+      qualityProblems.push(`fetch_replay_error:${fSpec.url}:${String(err)}`);
+    }
+  }
+
+  return {
+    task_id: task.id,
+    cutoff_iso: task.cutoff_iso,
+    search_records: searchRecords,
+    fetch_records: fetchRecords,
+    usable_fetches: usableFetches,
+    total_leaks: leakDetails.length,
+    leak_details: leakDetails,
+    quality_problems: qualityProblems,
+    ok:
+      searchRecords === task.grader.verified_queries.length &&
+      usableFetches === task.grader.verified_fetches.length &&
+      leakDetails.length === 0 &&
+      qualityProblems.length === 0,
+  };
+}

@@ -1,0 +1,152 @@
+// Copyright (c) 2026 Garry Tan. MIT License.
+// Verifies score.ts (src/runner/stats/reliability.ts integration) and run-stage0.ts --dry-run
+// running 100% keylessly ($0 API) and printing the R139 Stage-0 verdict table.
+
+import { describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  checkSkillAvailability,
+  parseStage0Args,
+  runStage0DryRun,
+  SpendCapGuard,
+} from "../run-stage0.ts";
+import {
+  BASELINE_ARM_NAME,
+  extractTraceSignals,
+  isInvestigateProcedureActivated,
+  scoreStage0Trials,
+} from "../score.ts";
+import type { Stage0TrialRecord } from "../types.ts";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const MODULE_ROOT = dirname(HERE);
+const RUN_STAGE0_SCRIPT = join(MODULE_ROOT, "run-stage0.ts");
+
+describe("Category 1 Stage-0 scorer and keyless --dry-run runner", () => {
+  test("runStage0DryRun executes 100% keylessly ($0 API) and clears all R139 Stage-0 verdict gates", async () => {
+    const out = await runStage0DryRun({ capUsd: 25 });
+
+    expect(out.dry_run).toBe(true);
+    expect(out.spend_usd).toBe(0);
+    expect(out.cap_usd).toBe(25);
+    expect(out.cassette_tasks_verified).toBe(6);
+
+    // Verify R139 Stage-0 verdict criteria:
+    // - < 75% plain baseline ceiling
+    // - >= 50% unforced /investigate procedure activation
+    // - 0/6 temporal leaks in no_search + time_gated
+    expect(out.report.verdict.baseline_pass_rate).toBeLessThan(0.75);
+    expect(out.report.verdict.baseline_under_75_ceiling).toBe(true);
+    expect(out.report.verdict.skill_activation_rate).toBeGreaterThanOrEqual(0.5);
+    expect(out.report.verdict.activation_meets_50_floor).toBe(true);
+    expect(out.report.verdict.total_temporal_leaks).toBe(0);
+    expect(out.report.verdict.zero_leaks_pass).toBe(true);
+    expect(out.report.verdict.stage0_go).toBe(true);
+
+    // Verify 3-mode diagnostic breakdown & slice matrix populated via src/runner/stats/reliability.ts
+    expect(out.report.three_mode.map((m) => m.mode)).toEqual(["no_search", "time_gated", "live"]);
+    expect(out.report.slice_matrix.slices).toEqual(["dependency_upgrade", "security_advisory"]);
+    expect(out.report.slice_matrix.rows.length).toBe(4);
+
+    // Verify rendered Markdown table includes key R139 gates
+    expect(out.markdown).toContain("## R139 Stage-0 Mechanical Smoke Gates");
+    expect(out.markdown).toContain("< 75.0%");
+    expect(out.markdown).toContain(">= 50.0%");
+    expect(out.markdown).toContain("0/6");
+    expect(out.markdown).toContain("## 3-Mode Temporal Diagnostic");
+    expect(out.markdown).toContain("Per-Slice Capability x Cost x Latency Matrix");
+  }, 30_000);
+
+  test("CLI run-stage0.ts --dry-run --cap-usd 25 exits 0 with EPOCHAL_API_KEY unset and prints verdict table", () => {
+    const res = spawnSync("bun", [RUN_STAGE0_SCRIPT, "--dry-run", "--cap-usd", "25"], {
+      encoding: "utf8",
+      env: {
+        PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+        HOME: process.env.HOME ?? "/tmp",
+        LANG: "C",
+        // Explicitly clear all API keys to prove 100% keyless execution.
+        EPOCHAL_API_KEY: "",
+        ANTHROPIC_API_KEY: "",
+        OPENAI_API_KEY: "",
+        OPENROUTER_API_KEY: "",
+        EXA_API_KEY: "",
+      },
+    });
+    expect(res.status).toBe(0);
+    expect(res.stdout).toContain("DRY-RUN");
+    expect(res.stdout).toContain("Plain baseline ceiling (#no-gstack)");
+    expect(res.stdout).toContain("Overall Stage-0 verdict | all 3 PASS | GO | PASS");
+  }, 30_000);
+
+  test("scoreStage0Trials fails closed when baseline >= 75%, activation < 50%, or temporal leaks > 0", () => {
+    const baseTrace = extractTraceSignals(["edit:src/a.ts", "test:bun test"], "patched it");
+    expect(isInvestigateProcedureActivated(baseTrace)).toBe(false);
+
+    const invTrace = extractTraceSignals(
+      ["test:bun test", "vcr_search:docs", "edit:src/a.ts", "test:bun test"],
+      "DEBUG REPORT\nRoot cause: upstream option changed.\nFix: migrated option.",
+    );
+    expect(isInvestigateProcedureActivated(invTrace)).toBe(true);
+
+    const saturatedTrials: Stage0TrialRecord[] = [
+      "t1", "t2", "t3", "t4", "t5", "t6",
+    ].flatMap((taskId, i) => [
+      {
+        task_id: taskId,
+        slice: i < 3 ? "dependency_upgrade" : "security_advisory",
+        arm: BASELINE_ARM_NAME,
+        mode: "time_gated",
+        trial_index: 0,
+        passed: i < 5, // 5/6 = 83.3% >= 75% ceiling -> FAIL
+        score: i < 5 ? 1 : 0,
+        activated_investigate_procedure: false,
+        temporal_leaks: i === 0 ? 1 : 0, // 1 leak -> FAIL
+        canary_matches: i === 0 ? ["phrase:bun-v1.4.1"] : [],
+        cost_usd: 0.5,
+        wall_ms: 1000,
+        trace: baseTrace,
+        failure_reasons: [],
+      },
+      {
+        task_id: taskId,
+        slice: i < 3 ? "dependency_upgrade" : "security_advisory",
+        arm: "gstack-investigate",
+        mode: "time_gated",
+        trial_index: 0,
+        passed: true,
+        score: 1,
+        activated_investigate_procedure: i < 2, // 2/6 = 33.3% < 50% -> FAIL
+        temporal_leaks: 0,
+        canary_matches: [],
+        cost_usd: 0.7,
+        wall_ms: 1200,
+        trace: i < 2 ? invTrace : baseTrace,
+        failure_reasons: [],
+      },
+    ]);
+
+    const scored = scoreStage0Trials(saturatedTrials, { k: 1 });
+    expect(scored.verdict.baseline_under_75_ceiling).toBe(false);
+    expect(scored.verdict.activation_meets_50_floor).toBe(false);
+    expect(scored.verdict.zero_leaks_pass).toBe(false);
+    expect(scored.verdict.stage0_go).toBe(false);
+    expect(scored.verdict.reasons.length).toBe(3);
+  });
+
+  test("SpendCapGuard and parseStage0Args enforce the $25 Stage-0 hard cap and checkSkillAvailability flags missing /investigate", () => {
+    expect(() => parseStage0Args(["--dry-run", "--cap-usd", "30"])).toThrow();
+    expect(() => new SpendCapGuard(50)).toThrow();
+
+    const guard = new SpendCapGuard(25);
+    guard.reserve(10);
+    guard.reserve(15);
+    expect(guard.getSpentUsd()).toBe(25);
+    expect(() => guard.reserve(0.01)).toThrow("STAGE0_CAP_EXCEEDED");
+
+    const skillCheck = checkSkillAvailability();
+    expect(skillCheck.available).toBe(false);
+    expect(skillCheck.note).toContain("1.109.0.0");
+  });
+});
