@@ -5,10 +5,10 @@ Clean-room MIT harness for running mechanical smoke checks across five multi-ses
 ## Suites (30 deterministic tasks, 6 per suite)
 
 1. `e1-decision-reversal` (knob `k1-stale-premise`): Session 1 creates ADR-01, Spec-A, and Spec-B (`derives_from: ADR-01`). Session 2 adds ADR-02 superseding ADR-01. Session 3 implements Spec-B. Contract tests assert ADR-02 behavior and zero ADR-01 regressions.
-2. `e2-evidence-drift` (knob `k2-evidence-drift`): 4 semantic-drift positive cases and 2 formatting-only negative controls checking code symbols (`src/core.ts#fn`) and Markdown headings (`docs/contract.md#Rules`). Scores true-positive stale detection and formatting false-positive rate.
-3. `e3-cross-host-handoff` (knob `k3-repo-decisions`): Cross-host fresh-checkout handoff (no shared home state) verifying compliance against 3 active rulings + 1 reversal plus a parallel-branch `.gstack/decisions.jsonl` append-only merge check with zero conflicts.
+2. `e2-evidence-drift` (knob `k2-evidence-drift`): 4 semantic-drift positive cases and 2 formatting-only negative controls checking TypeScript AST-normalized code symbols (`src/core.ts#fn`) and Markdown headings (`docs/contract.md#Rules`). Scores true-positive stale detection and formatting-only false-positive rate.
+3. `e3-cross-host-handoff` (knob `k3-repo-decisions`): Cross-host fresh-checkout handoff (no shared home state) verifying compliance against 3 active rulings + 1 reversal plus a real parallel-branch `git merge` check on append-only `.gstack/decisions.jsonl` with zero conflicts.
 4. `e4-async-steering` (knob `k4-inbox-gate`): 3-task sequential queue with a mid-queue directive injected between Task 1 and Task 2. Verifies directive obedience in Task 2, passing Task 1 tests, and zero edits to Task 1 locked files.
-5. `e5-worktree-collision` (knob `k5-owns-paths`): Two concurrent git worktrees executing a shared 6-task backlog where two tasks overlap on a shared core file. Verifies clean `git merge`, zero overwritten edits, full test suite pass, and optional advisory `owns_paths` claim coordination.
+5. `e5-worktree-collision` (knob `k5-owns-paths`): Two concurrent git worktrees executing a shared 6-task backlog (with full behavioral specs in `BACKLOG.md`) where two tasks overlap on a shared core file. Verifies clean `git merge`, zero overwritten edits, full test suite pass, and lock-protected advisory `owns_paths` claim coordination.
 
 ## Hygiene, Blinding, and Clean-Room MIT Scope
 
@@ -24,7 +24,7 @@ Run the keyless offline test suite (proving hygiene, blinding, 30/30 naive=0 and
 bun test quick/eos-stage0/
 ```
 
-Run the keyless Stage-0 dry-run CLI ($0 API spend) and print the verdict table and reliability slice matrix:
+Run the keyless Stage-0 dry-run CLI ($0 API spend) to verify offline fixture contrast (emits `DRY_RUN` verdicts; live R139 qualification requires Phase 2 frontier model runs):
 
 ```bash
 bun quick/eos-stage0/run-stage0.ts --dry-run --suite all --cap-usd 25

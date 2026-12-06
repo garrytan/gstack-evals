@@ -30,9 +30,12 @@ export interface Stage0ScoreOptions {
   activationArm?: ArmId;
   capUsdPerSuite?: number;
   totalCapUsd?: number;
+  /** Marks synthetic offline dry-run fixture contrasts so verdicts never claim live R139 qualification. */
+  dryRun?: boolean;
 }
 
 export interface Stage0Report {
+  synthetic: boolean;
   verdicts: SuiteStage0Verdict[];
   sliceMatrix: SliceMatrix;
   reliabilityBySuiteAndArm: Record<string, ReliabilitySummary>;
@@ -47,6 +50,7 @@ export interface Stage0Report {
 export function validateStage0BudgetCap(
   capUsdPerSuite: number,
   suiteCount: number,
+  explicitTotalCapUsd?: number,
 ): { capUsdPerSuite: number; totalCapUsd: number } {
   if (!Number.isFinite(capUsdPerSuite) || capUsdPerSuite <= 0) {
     throw new RangeError("capUsdPerSuite must be a positive finite number, got " + String(capUsdPerSuite));
@@ -60,9 +64,21 @@ export function validateStage0BudgetCap(
         "/suite",
     );
   }
-  const totalCapUsd = Math.min(STAGE0_MAX_TOTAL_CAP_USD, capUsdPerSuite * Math.max(1, suiteCount));
-  if (totalCapUsd > STAGE0_MAX_TOTAL_CAP_USD) {
-    throw new RangeError("Combined Stage-0 cap exceeds $" + STAGE0_MAX_TOTAL_CAP_USD);
+  const derivedTotal = Math.min(STAGE0_MAX_TOTAL_CAP_USD, capUsdPerSuite * Math.max(1, suiteCount));
+  let totalCapUsd = derivedTotal;
+  if (explicitTotalCapUsd !== undefined) {
+    if (!Number.isFinite(explicitTotalCapUsd) || explicitTotalCapUsd <= 0) {
+      throw new RangeError("totalCapUsd must be a positive finite number, got " + String(explicitTotalCapUsd));
+    }
+    if (explicitTotalCapUsd > STAGE0_MAX_TOTAL_CAP_USD || explicitTotalCapUsd > derivedTotal) {
+      throw new RangeError(
+        "totalCapUsd (" +
+          explicitTotalCapUsd +
+          ") exceeds Stage-0 combined cap of $" +
+          derivedTotal,
+      );
+    }
+    totalCapUsd = explicitTotalCapUsd;
   }
   return { capUsdPerSuite, totalCapUsd };
 }
@@ -74,8 +90,8 @@ export class Stage0BudgetLedger {
   private readonly spentBySuite = new Map<SuiteId, number>();
   private totalSpent = 0;
 
-  constructor(capUsdPerSuite: number, suiteCount: number) {
-    const validated = validateStage0BudgetCap(capUsdPerSuite, suiteCount);
+  constructor(capUsdPerSuite: number, suiteCount: number, explicitTotalCapUsd?: number) {
+    const validated = validateStage0BudgetCap(capUsdPerSuite, suiteCount, explicitTotalCapUsd);
     this.capUsdPerSuite = validated.capUsdPerSuite;
     this.totalCapUsd = validated.totalCapUsd;
   }
@@ -124,7 +140,7 @@ export function classifyStage0Verdict(
   const reasons: string[] = [];
   if (baselinePassRate === null || unforcedActivationRate === null) {
     if (baselinePassRate === null) reasons.push("missing baseline pass rate");
-    if (unforcedActivationRate === null) reasons.push("missing unforced activation rate");
+    if (unforcedActivationRate === null) reasons.push("missing treatment unforced activation rate");
     return { verdict: "INSUFFICIENT_DATA", reasons };
   }
 
@@ -156,11 +172,25 @@ function fmtUsd(v: number): string {
   return "$" + v.toFixed(2);
 }
 
-/** Format the R139 Stage-0 Verdict Markdown table. */
-export function formatStage0VerdictMarkdown(verdicts: readonly SuiteStage0Verdict[], totalSpendUsd: number, totalCapUsd: number): string {
+/** Format the R139 Stage-0 Verdict Markdown table (explicitly labelled when dry-run synthetic). */
+export function formatStage0VerdictMarkdown(
+  verdicts: readonly SuiteStage0Verdict[],
+  totalSpendUsd: number,
+  totalCapUsd: number,
+  dryRun: boolean = false,
+): string {
+  const heading = dryRun
+    ? "## Stage-0 Offline Fixture Contrast (DRY RUN -- no model trials)"
+    : "## Stage-0 Mechanical Smoke Verdicts";
   const lines: string[] = [
-    "## Stage-0 Mechanical Smoke Verdicts",
+    heading,
     "",
+    ...(dryRun
+      ? [
+          "> DRY RUN: Synthetic naive=0 vs gold=1 fixture contrast only. No frontier model ran; verdicts are DRY_RUN and do not qualify R139 Stage-0.",
+          "",
+        ]
+      : []),
     "| Suite | Knob | Tasks | Baseline (none) | gstack v1.109 | Single-Knob | Unforced Activation | False-Stale | Spend / Cap | Verdict |",
     "|---|---|---:|---:|---:|---:|---:|---:|---:|---|",
   ];
@@ -192,13 +222,28 @@ export function formatStage0VerdictMarkdown(verdicts: readonly SuiteStage0Verdic
 }
 
 /**
- * Score Stage-0 trial records across suites using src/runner/stats/reliability.ts
- * and emit per-suite R139 verdicts plus the capability x cost x latency slice matrix.
+ * Score Stage-0 trial records across suites using src/runner/stats/reliability.ts.
+ * Fails closed on invalid/negative costs, excessive budget caps, missing treatment-arm
+ * activation observations, or over-budget suites.
  */
 export function scoreStage0Trials(
   trials: readonly Stage0TrialRecord[],
   options: Stage0ScoreOptions = {},
 ): Stage0Report {
+  for (const row of trials) {
+    if (!Number.isFinite(row.cost_usd) || row.cost_usd < 0) {
+      throw new RangeError(
+        "Invalid cost_usd on task " + row.task + " (" + row.arm + "): expected non-negative finite number, got " + String(row.cost_usd),
+      );
+    }
+    if (!Number.isFinite(row.wall_ms) || row.wall_ms < 0) {
+      throw new RangeError(
+        "Invalid wall_ms on task " + row.task + " (" + row.arm + "): expected non-negative finite number, got " + String(row.wall_ms),
+      );
+    }
+  }
+
+  const dryRun = Boolean(options.dryRun);
   const suites: SuiteId[] = options.suites
     ? [...options.suites]
     : [...new Set(trials.map((t) => t.suite))].length > 0
@@ -207,8 +252,8 @@ export function scoreStage0Trials(
 
   const baselineArm: ArmId = options.baselineArm ?? "none";
   const capUsdPerSuite = options.capUsdPerSuite ?? STAGE0_MAX_CAP_PER_SUITE_USD;
-  const validated = validateStage0BudgetCap(capUsdPerSuite, suites.length);
-  const totalCapUsd = options.totalCapUsd ?? validated.totalCapUsd;
+  const validated = validateStage0BudgetCap(capUsdPerSuite, suites.length, options.totalCapUsd);
+  const totalCapUsd = validated.totalCapUsd;
 
   const reliabilityBySuiteAndArm: Record<string, ReliabilitySummary> = {};
   const verdicts: SuiteStage0Verdict[] = [];
@@ -233,13 +278,19 @@ export function scoreStage0Trials(
     const gstackSummary = reliabilityBySuiteAndArm[suite + "::gstack-v1.109.0.0"] ?? null;
     const knobSummary = reliabilityBySuiteAndArm[suite + "::" + knob] ?? null;
 
-    const activationArm: ArmId =
-      options.activationArm ??
-      (armsInSuite.includes(knob)
-        ? knob
-        : armsInSuite.includes("gstack-v1.109.0.0")
-          ? "gstack-v1.109.0.0"
-          : baselineArm);
+    // Treatment activation must come from an explicit non-baseline treatment arm (knob or gstack),
+    // never falling back silently to the plain baseline arm.
+    let activationArm: ArmId = knob;
+    if (options.activationArm) {
+      if (options.activationArm === baselineArm) {
+        throw new RangeError("activationArm must be a treatment arm, not baselineArm (" + baselineArm + ")");
+      }
+      activationArm = options.activationArm;
+    } else if (armsInSuite.includes(knob)) {
+      activationArm = knob;
+    } else if (armsInSuite.includes("gstack-v1.109.0.0") && baselineArm !== "gstack-v1.109.0.0") {
+      activationArm = "gstack-v1.109.0.0";
+    }
 
     const actTrials = suiteTrials.filter((t) => t.arm === activationArm);
     const unforcedActivationRate =
@@ -253,14 +304,26 @@ export function scoreStage0Trials(
         ? fpCandidates.filter((t) => t.false_positive === true).length / fpCandidates.length
         : null;
 
-    const suiteSpend = suiteTrials.reduce((acc, r) => acc + (Number.isFinite(r.cost_usd) ? r.cost_usd : 0), 0);
+    const suiteSpend = suiteTrials.reduce((acc, r) => acc + r.cost_usd, 0);
     totalSpendUsd += suiteSpend;
 
     const baselinePassRate = baseSummary?.pass_at_1 ?? null;
-    const { verdict, reasons } = classifyStage0Verdict(baselinePassRate, unforcedActivationRate);
     const withinBudget = suiteSpend <= validated.capUsdPerSuite + 1e-9;
-    if (!withinBudget) {
-      reasons.push("spend " + fmtUsd(suiteSpend) + " exceeded suite cap " + fmtUsd(validated.capUsdPerSuite));
+
+    let verdict: Stage0VerdictCode;
+    let reasons: string[];
+    if (dryRun) {
+      verdict = "DRY_RUN";
+      reasons = ["offline synthetic fixture contrast (no model trials)"];
+    } else if (!withinBudget) {
+      verdict = "BUDGET_EXCEEDED";
+      reasons = [
+        "spend " + fmtUsd(suiteSpend) + " exceeded suite cap " + fmtUsd(validated.capUsdPerSuite),
+      ];
+    } else {
+      const classified = classifyStage0Verdict(baselinePassRate, unforcedActivationRate);
+      verdict = classified.verdict;
+      reasons = classified.reasons;
     }
 
     verdicts.push({
@@ -282,6 +345,18 @@ export function scoreStage0Trials(
     });
   }
 
+  const withinTotalBudget = totalSpendUsd <= totalCapUsd + 1e-9;
+  if (!dryRun && !withinTotalBudget) {
+    for (const v of verdicts) {
+      if (v.verdict === "PASS_HEADROOM") {
+        v.verdict = "BUDGET_EXCEEDED";
+      }
+      v.reasons.push(
+        "combined run spend " + fmtUsd(totalSpendUsd) + " exceeded total cap " + fmtUsd(totalCapUsd),
+      );
+    }
+  }
+
   const sliceRows: SliceTrialRow[] = trials.map((t) => ({
     task: t.task,
     arm: t.arm,
@@ -296,22 +371,26 @@ export function scoreStage0Trials(
     slices: suites,
   });
 
-  const verdictTableMarkdown = formatStage0VerdictMarkdown(verdicts, totalSpendUsd, totalCapUsd);
   const populatedSliceMatrix: SliceMatrix = {
     ...sliceMatrix,
     rows: sliceMatrix.rows.filter((r) => r.trials > 0),
   };
+
+  const verdictTableMarkdown = formatStage0VerdictMarkdown(verdicts, totalSpendUsd, totalCapUsd, dryRun);
   const sliceMatrixMarkdown = formatSliceMatrixMarkdown(populatedSliceMatrix, {
-    title: "Stage-0 Capability x Cost x Latency Slice Matrix",
+    title: dryRun
+      ? "Stage-0 Offline Fixture Contrast Matrix (DRY RUN -- no model trials)"
+      : "Stage-0 Capability x Cost x Latency Slice Matrix",
   });
 
   return {
+    synthetic: dryRun,
     verdicts,
     sliceMatrix,
     reliabilityBySuiteAndArm,
     totalSpendUsd,
     totalCapUsd,
-    withinTotalBudget: totalSpendUsd <= totalCapUsd + 1e-9,
+    withinTotalBudget,
     verdictTableMarkdown,
     sliceMatrixMarkdown,
   };

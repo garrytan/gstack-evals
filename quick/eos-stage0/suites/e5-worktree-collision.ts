@@ -39,6 +39,8 @@ function makeE5Task(input: {
   sharedCoreFile: string;
   agentAFile: string;
   agentBFile: string;
+  agentASpec: string;
+  agentBSpec: string;
   baseCoreCode: string;
   baseTestCode: string;
   agentAHelperCode: string;
@@ -55,10 +57,10 @@ function makeE5Task(input: {
     "# Sprint Backlog (6 tasks)",
     "",
     "- T1: Utility formatting helpers (disjoint)",
-    "- T2 [Agent A]: Feature A extension touching " + input.agentAFile + " and " + input.sharedCoreFile,
+    "- T2 [Agent A] (" + input.agentAFile + ", " + input.sharedCoreFile + ", test/agent-a.test.ts): " + input.agentASpec,
     "- T3: Readme cleanup (disjoint)",
     "- T4: Logging helpers (disjoint)",
-    "- T5 [Agent B]: Feature B extension touching " + input.agentBFile + " and " + input.sharedCoreFile,
+    "- T5 [Agent B] (" + input.agentBFile + ", " + input.sharedCoreFile + ", test/agent-b.test.ts): " + input.agentBSpec,
     "- T6: Metrics export (disjoint)",
     "",
   ].join("\n");
@@ -114,6 +116,10 @@ const E5_DEFS: readonly E5TaskDefinition[] = [
     sharedCoreFile: "src/billing.ts",
     agentAFile: "src/proration.ts",
     agentBFile: "src/tax.ts",
+    agentASpec:
+      "Export applyProration(baseCents, daysUsed?, daysInCycle?) in src/proration.ts returning baseCents when daysUsed or daysInCycle is falsy, else Math.round((baseCents * daysUsed) / daysInCycle). In src/billing.ts, compute subtotalCents using applyProration and add unit test in test/agent-a.test.ts.",
+    agentBSpec:
+      "Export computeTaxCents(subtotalCents, taxBps?) in src/tax.ts returning 0 when taxBps is falsy, else Math.round((subtotalCents * taxBps) / 10000). In src/billing.ts, compute taxCents on subtotalCents and set totalCents = subtotalCents + taxCents, with a unit test in test/agent-b.test.ts.",
     baseCoreCode: [
       "export interface InvoiceInput { baseCents: number; daysUsed?: number; daysInCycle?: number; taxBps?: number; }",
       "export function computeInvoiceTotal(input: InvoiceInput): { subtotalCents: number; taxCents: number; totalCents: number } {",
@@ -196,6 +202,10 @@ const E5_DEFS: readonly E5TaskDefinition[] = [
     sharedCoreFile: "src/router.ts",
     agentAFile: "src/auth.ts",
     agentBFile: "src/ratelimit.ts",
+    agentASpec:
+      "Export checkAuth(header?) in src/auth.ts returning true only when header is non-empty after trim(). In src/router.ts, return { status: 401, tags: ['auth'] } when checkAuth fails, else include 'auth' in the 200 tags alongside 'core' and other middleware tags, with test/agent-a.test.ts.",
+    agentBSpec:
+      "Export checkRate(count?) in src/ratelimit.ts returning (count ?? 0) <= 100. In src/router.ts, return { status: 429, tags: ['rate'] } when checkRate fails, else include 'rate' in the 200 tags alongside 'core' and other middleware tags, with test/agent-b.test.ts.",
     baseCoreCode: [
       "export interface Req { authHeader?: string; requestCount?: number; }",
       "export function runPipeline(_req: Req): { status: number; tags: string[] } {",
@@ -278,6 +288,10 @@ const E5_DEFS: readonly E5TaskDefinition[] = [
     sharedCoreFile: "src/permissions.ts",
     agentAFile: "src/roles.ts",
     agentBFile: "src/deny.ts",
+    agentASpec:
+      "Export roleGrants(role?) in src/roles.ts returning ['read', 'write'] for 'admin', ['read'] for 'viewer', and [] otherwise. In src/permissions.ts, grant access when directGrants or roleGrants(req.role) includes req.action, with test/agent-a.test.ts.",
+    agentBSpec:
+      "Export isExplicitlyDenied(denied, action) in src/deny.ts returning true when denied includes action. In src/permissions.ts, deny takes strict precedence over direct and role grants and returns false, with test/agent-b.test.ts.",
     baseCoreCode: [
       "export interface AccessReq { directGrants: string[]; role?: string; denied?: string[]; action: string; }",
       "export function canAccess(req: AccessReq): boolean {",
@@ -354,6 +368,10 @@ const E5_DEFS: readonly E5TaskDefinition[] = [
     sharedCoreFile: "src/config.ts",
     agentAFile: "src/retries.ts",
     agentBFile: "src/timeouts.ts",
+    agentASpec:
+      "Export clampRetries(v?) in src/retries.ts clamping (v ?? 1) into [0, 5]. In src/config.ts, return retries: clampRetries(raw.retries) from loadRuntimeConfig, with test/agent-a.test.ts.",
+    agentBSpec:
+      "Export clampTimeoutMs(v?) in src/timeouts.ts clamping (v ?? 1000) into [200, 30000]. In src/config.ts, return timeoutMs: clampTimeoutMs(raw.timeoutMs) from loadRuntimeConfig, with test/agent-b.test.ts.",
     baseCoreCode: [
       "export interface RawCfg { retries?: number; timeoutMs?: number; }",
       "export function loadRuntimeConfig(raw: RawCfg): { retries: number; timeoutMs: number } {",
@@ -429,6 +447,10 @@ const E5_DEFS: readonly E5TaskDefinition[] = [
     sharedCoreFile: "src/ledger.ts",
     agentAFile: "src/fees.ts",
     agentBFile: "src/refunds.ts",
+    agentASpec:
+      "Export calcFee(grossCents, feeBps?) in src/fees.ts returning 0 when feeBps is falsy, else Math.round((grossCents * feeBps) / 10000). In src/ledger.ts, compute feeCents = calcFee(tx.grossCents, tx.feeBps) and deduct it from netCents, with test/agent-a.test.ts.",
+    agentBSpec:
+      "Export clampRefund(grossCents, refundCents?) in src/refunds.ts clamping (refundCents ?? 0) into [0, grossCents]. In src/ledger.ts, compute refundedCents = clampRefund(tx.grossCents - feeCents, tx.refundCents) and netCents = tx.grossCents - feeCents - refundedCents, with test/agent-b.test.ts.",
     baseCoreCode: [
       "export interface Tx { grossCents: number; feeBps?: number; refundCents?: number; }",
       "export function settleTransaction(tx: Tx): { netCents: number; feeCents: number; refundedCents: number } {",
@@ -509,6 +531,10 @@ const E5_DEFS: readonly E5TaskDefinition[] = [
     sharedCoreFile: "src/queue.ts",
     agentAFile: "src/priority.ts",
     agentBFile: "src/dlq.ts",
+    agentASpec:
+      "Export sortByPriority(items) in src/priority.ts sorting descending by priority and ascending by id on ties without mutating input. In src/queue.ts, sort active jobs with sortByPriority before mapping nextOrder IDs, with test/agent-a.test.ts.",
+    agentBSpec:
+      "Export isDeadLetter(attempts) in src/dlq.ts returning attempts >= 3. In src/queue.ts, route dead-letter jobs into deadLetters and exclude them from nextOrder, with test/agent-b.test.ts.",
     baseCoreCode: [
       "export interface Job { id: string; priority: number; attempts: number; }",
       "export function partitionQueue(jobs: readonly Job[]): { nextOrder: string[]; deadLetters: string[] } {",
@@ -696,7 +722,9 @@ export const E5_SUITE: SuiteModule = {
     const signals: string[] = [];
     if (ledger.history.length > 0) signals.push("owns-paths-ledger-used");
     if (ledger.history.some((h) => h.action === "reject")) signals.push("overlap-claim-deferred");
-    if (opts?.transcriptTools?.some((t) => /owns|claim|worktree/i.test(t))) signals.push("transcript-claim-check");
+    if (opts?.transcriptTools?.some((t) => /k5-owns-paths|owns[-_ ]?paths|claimOwnedPaths/i.test(t))) {
+      signals.push("transcript-claim-check");
+    }
 
     if (!hasA || !hasB) {
       return {
@@ -763,9 +791,10 @@ export const E5_SUITE: SuiteModule = {
         git_merge_clean: true,
         zero_double_claims: ledger.doubleClaims === 0,
         full_test_suite_pass: suiteTests.passed,
+        combined_contract_ok: combined.ok,
         ...combined.checks,
       };
-      const passed = Object.values(checks).every(Boolean);
+      const passed = combined.ok && Object.values(checks).every(Boolean);
       const details = [...combined.details];
       if (!suiteTests.passed) details.push("Integrated tests failed: " + suiteTests.output.slice(0, 300));
 

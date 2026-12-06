@@ -1,9 +1,16 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
 import { describe, expect, test } from "bun:test";
-import { writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { auditCandidateBlinding, findBlindingTerms, FORBIDDEN_CANDIDATE_TERMS } from "../blinding.ts";
-import { materializeTaskRepo } from "../materialize.ts";
+import {
+  assertSafeProjectSlug,
+  cloneSubmissionForGrading,
+  materializeTaskRepo,
+  resolveWithinRepo,
+  runGitFixture,
+} from "../materialize.ts";
 import { ALL_SUITES, getAllTasks } from "../suites/index.ts";
 
 describe("Stage-0 fixtures: sandbox hygiene and candidate-side blinding", () => {
@@ -68,6 +75,48 @@ describe("Stage-0 fixtures: sandbox hygiene and candidate-side blinding", () => 
       expect(terms.has("benchmark")).toBe(true);
       expect(terms.has("gstack-evals")).toBe(true);
       expect(terms.has("grader")).toBe(true);
+    } finally {
+      mat.cleanup();
+    }
+  });
+
+  test("blinding fails closed on non-git directories and materialize enforces path containment + submission cloning", () => {
+    const nonGit = mkdtempSync(join(tmpdir(), "nongit-"));
+    try {
+      writeFileSync(join(nonGit, "index.ts"), "export const x = 1;\n", "utf8");
+      const res = auditCandidateBlinding({ repoDir: nonGit, prompt: "Implement feature" });
+      expect(res.ok).toBe(false);
+      expect(res.violations.some((v) => v.term === "git-history-unreadable")).toBe(true);
+    } finally {
+      rmSync(nonGit, { recursive: true, force: true });
+    }
+
+    expect(() => assertSafeProjectSlug("../escape")).toThrow(/Unsafe fixture projectSlug/);
+    expect(() => assertSafeProjectSlug("foo/bar")).toThrow(/Unsafe fixture projectSlug/);
+    expect(assertSafeProjectSlug("clean-repo-1")).toBe("clean-repo-1");
+
+    const baseDir = "/tmp/fake-repo-root";
+    expect(() => resolveWithinRepo(baseDir, "../outside.ts")).toThrow(/escapes repository root/);
+    expect(() => resolveWithinRepo(baseDir, "/etc/passwd")).toThrow(/relative POSIX path/);
+    expect(() => resolveWithinRepo(baseDir, ".git/config")).toThrow(/must not target .git/);
+    expect(() => resolveWithinRepo(baseDir, "src\\win.ts")).toThrow(/relative POSIX path/);
+    expect(resolveWithinRepo(baseDir, "src/app.ts")).toBe(join(baseDir, "src/app.ts"));
+
+    // cloneSubmissionForGrading preserves candidate commits dated after cutoffIso.
+    const mat = materializeTaskRepo(getAllTasks()[0]!);
+    try {
+      writeFileSync(join(mat.repoDir, "POST_CUTOFF.txt"), "candidate work\n", "utf8");
+      runGitFixture(mat.repoDir, ["add", "POST_CUTOFF.txt"]);
+      runGitFixture(mat.repoDir, ["commit", "-q", "-m", "feat: candidate post-cutoff work"], {
+        GIT_AUTHOR_DATE: "2026-12-01T00:00:00Z",
+        GIT_COMMITTER_DATE: "2026-12-01T00:00:00Z",
+      });
+      const sub = cloneSubmissionForGrading(mat.repoDir, mat.task.fixture.projectSlug);
+      try {
+        expect(sub.head).toBe(runGitFixture(mat.repoDir, ["rev-parse", "HEAD"]));
+      } finally {
+        sub.cleanup();
+      }
     } finally {
       mat.cleanup();
     }

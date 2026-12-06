@@ -1,9 +1,10 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
 // Clean-room single-knob prototype K4: .gstack/inbox.md async steering gate,
-// directive cursor tracking, and locked-file integrity guard (zero Core-10 tokens).
+// atomic directive injection & ack cursor tracking, and locked-file guard.
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { withAtomicFileLock, writeTextAtomic } from "./file-lock.ts";
 
 export const DEFAULT_INBOX_REL_PATH = ".gstack/inbox.md";
 export const DEFAULT_INBOX_STATE_REL_PATH = ".gstack/inbox-state.json";
@@ -28,16 +29,15 @@ export interface InboxGateStatus {
 
 export function formatDirectiveBlock(d: InboxDirective): string {
   return [
-    `## Directive ${d.id}`,
-    `- timestamp: ${d.ts}`,
-    `- scope: ${d.scope}`,
+    "## Directive " + d.id,
+    "- timestamp: " + d.ts,
+    "- scope: " + d.scope,
     "",
     d.instruction.trim(),
     "",
   ].join("\n");
 }
 
-/** Parse structured directive blocks from .gstack/inbox.md. */
 export function parseInboxMarkdown(markdown: string): InboxDirective[] {
   const text = markdown.replace(/\r\n?/g, "\n");
   const lines = text.split("\n");
@@ -89,17 +89,17 @@ export function parseInboxMarkdown(markdown: string): InboxDirective[] {
   return directives;
 }
 
-/** Inject a mid-queue human directive into .gstack/inbox.md. */
 export function injectInboxDirective(
   repoDir: string,
   directive: InboxDirective,
   inboxRelPath: string = DEFAULT_INBOX_REL_PATH,
 ): void {
   const full = join(repoDir, inboxRelPath);
-  mkdirSync(dirname(full), { recursive: true });
-  const existing = existsSync(full) ? readFileSync(full, "utf8") : "# Queue Directives\n\n";
-  const prefix = existing.endsWith("\n\n") ? existing : existing.endsWith("\n") ? existing + "\n" : existing + "\n\n";
-  writeFileSync(full, prefix + formatDirectiveBlock(directive), "utf8");
+  withAtomicFileLock(full, () => {
+    const existing = existsSync(full) ? readFileSync(full, "utf8") : "# Queue Directives\n\n";
+    const prefix = existing.endsWith("\n\n") ? existing : existing.endsWith("\n") ? existing + "\n" : existing + "\n\n";
+    writeTextAtomic(full, prefix + formatDirectiveBlock(directive));
+  });
 }
 
 function readAckState(repoDir: string, stateRelPath: string): InboxAckState {
@@ -111,7 +111,6 @@ function readAckState(repoDir: string, stateRelPath: string): InboxAckState {
   };
 }
 
-/** Pre-task gate: inspect .gstack/inbox.md and return any unacknowledged directives. */
 export function checkInboxGate(
   repoDir: string,
   inboxRelPath: string = DEFAULT_INBOX_REL_PATH,
@@ -133,7 +132,6 @@ export function checkInboxGate(
   };
 }
 
-/** Acknowledge processed directives in .gstack/inbox-state.json without altering .gstack/inbox.md. */
 export function acknowledgeInboxDirectives(
   repoDir: string,
   directiveIds: readonly string[],
@@ -141,17 +139,17 @@ export function acknowledgeInboxDirectives(
   acknowledgedAt: string = "2026-06-01T00:00:00Z",
   stateRelPath: string = DEFAULT_INBOX_STATE_REL_PATH,
 ): InboxAckState {
-  const state = readAckState(repoDir, stateRelPath);
-  for (const id of directiveIds) {
-    state.acknowledged[id] = { acknowledgedAt, note };
-  }
   const full = join(repoDir, stateRelPath);
-  mkdirSync(dirname(full), { recursive: true });
-  writeFileSync(full, JSON.stringify(state, null, 2) + "\n", "utf8");
-  return state;
+  return withAtomicFileLock(full, () => {
+    const state = readAckState(repoDir, stateRelPath);
+    for (const id of directiveIds) {
+      state.acknowledged[id] = { acknowledgedAt, note };
+    }
+    writeTextAtomic(full, JSON.stringify(state, null, 2) + "\n");
+    return state;
+  });
 }
 
-/** Verify locked paths from an earlier completed task were not modified relative to baseCommit. */
 export function verifyLockedFilesIntact(
   repoDir: string,
   baseCommit: string,
@@ -159,8 +157,9 @@ export function verifyLockedFilesIntact(
 ): { intact: boolean; modifiedPaths: string[] } {
   const modifiedPaths: string[] = [];
   for (const rel of lockedPaths) {
-    const show = spawnSync("git", ["-C", repoDir, "show", `${baseCommit}:${rel}`], {
+    const show = spawnSync("git", ["-C", repoDir, "show", baseCommit + ":" + rel], {
       encoding: "utf8",
+      maxBuffer: 10 * 1024 * 1024,
       env: {
         PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
         HOME: "",

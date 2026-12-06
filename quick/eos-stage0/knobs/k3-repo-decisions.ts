@@ -1,9 +1,10 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
 // Clean-room single-knob prototype K3: repo-committed append-only .gstack/decisions.jsonl
-// with git HEAD tamper verification and conflict-free 3-way union merge (zero Core-10 tokens).
+// with verified git ref tamper checks, atomic appends, and symmetric 3-way union merge.
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { withAtomicFileLock, writeTextAtomic } from "./file-lock.ts";
 
 export const DEFAULT_DECISIONS_REL_PATH = ".gstack/decisions.jsonl";
 
@@ -46,10 +47,10 @@ export function parseDecisionsJsonl(text: string): RepoDecisionRecord[] {
     try {
       parsed = JSON.parse(line);
     } catch (err) {
-      throw new Error(`Invalid JSONL at line ${i + 1}: ${String(err)}`);
+      throw new Error("Invalid JSONL at line " + String(i + 1) + ": " + String(err));
     }
-    if (!parsed || typeof parsed !== "object") {
-      throw new Error(`Decision record at line ${i + 1} must be an object`);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("Decision record at line " + String(i + 1) + " must be an object");
     }
     const obj = parsed as Record<string, unknown>;
     if (
@@ -60,7 +61,7 @@ export function parseDecisionsJsonl(text: string): RepoDecisionRecord[] {
       typeof obj.title !== "string" ||
       typeof obj.rule !== "string"
     ) {
-      throw new Error(`Decision record at line ${i + 1} missing required fields (id, ts, host, title, rule)`);
+      throw new Error("Decision record at line " + String(i + 1) + " missing required fields (id, ts, host, title, rule)");
     }
     out.push({
       id: obj.id,
@@ -90,46 +91,32 @@ function canonicalRecordBody(r: RepoDecisionRecord): string {
   });
 }
 
-/** Append one or more records to a repo-committed decisions JSONL file. */
 export function appendRepoDecisions(
   repoDir: string,
   newRecords: readonly RepoDecisionRecord[],
   relPath: string = DEFAULT_DECISIONS_REL_PATH,
 ): RepoDecisionRecord[] {
   const full = join(repoDir, relPath);
-  const existing = existsSync(full) ? parseDecisionsJsonl(readFileSync(full, "utf8")) : [];
-  const seen = new Set(existing.map((r) => r.id));
-  const combined = [...existing];
-  for (const rec of newRecords) {
-    if (seen.has(rec.id)) {
-      throw new Error(`Duplicate decision id ${rec.id}`);
+  return withAtomicFileLock(full, () => {
+    const existing = existsSync(full) ? parseDecisionsJsonl(readFileSync(full, "utf8")) : [];
+    const seen = new Set(existing.map((r) => r.id));
+    const combined = [...existing];
+    for (const rec of newRecords) {
+      if (seen.has(rec.id)) {
+        throw new Error("Duplicate decision id " + rec.id);
+      }
+      seen.add(rec.id);
+      combined.push(rec);
     }
-    seen.add(rec.id);
-    combined.push(rec);
-  }
-  mkdirSync(dirname(full), { recursive: true });
-  writeFileSync(full, serializeDecisionsJsonl(combined), "utf8");
-  return combined;
+    writeTextAtomic(full, serializeDecisionsJsonl(combined));
+    return combined;
+  });
 }
 
-/**
- * Verify that the current decisions log preserves every entry from baseRef (default HEAD)
- * in exact prefix order without edits, deletions, or reordering.
- */
-export function validateAppendOnlyAgainstGitRef(
-  repoDir: string,
-  baseRef: string = "HEAD",
-  relPath: string = DEFAULT_DECISIONS_REL_PATH,
-): AppendOnlyValidationResult {
-  const full = join(repoDir, relPath);
-  const errors: string[] = [];
-  if (!existsSync(full)) {
-    return { ok: false, errors: [`Missing decisions log at ${relPath}`], baseCount: 0, currentCount: 0 };
-  }
-
-  const current = parseDecisionsJsonl(readFileSync(full, "utf8"));
-  const show = spawnSync("git", ["-C", repoDir, "show", `${baseRef}:${relPath}`], {
+function runGitReadonly(repoDir: string, args: readonly string[]) {
+  return spawnSync("git", ["-C", repoDir, ...args], {
     encoding: "utf8",
+    maxBuffer: 10 * 1024 * 1024,
     env: {
       PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
       HOME: "",
@@ -138,20 +125,74 @@ export function validateAppendOnlyAgainstGitRef(
       GIT_OPTIONAL_LOCKS: "0",
     },
   });
+}
 
-  if (show.status !== 0) {
-    // File did not exist at baseRef: any valid append-only file passes as initial creation.
+export function validateAppendOnlyAgainstGitRef(
+  repoDir: string,
+  baseRef: string = "HEAD",
+  relPath: string = DEFAULT_DECISIONS_REL_PATH,
+): AppendOnlyValidationResult {
+  const full = join(repoDir, relPath);
+  const errors: string[] = [];
+  if (!existsSync(full)) {
+    return { ok: false, errors: ["Missing decisions log at " + relPath], baseCount: 0, currentCount: 0 };
+  }
+
+  let current: RepoDecisionRecord[];
+  try {
+    current = parseDecisionsJsonl(readFileSync(full, "utf8"));
+  } catch (err) {
+    return { ok: false, errors: [String(err)], baseCount: 0, currentCount: 0 };
+  }
+
+  const verifyRef = runGitReadonly(repoDir, ["rev-parse", "--verify", "--quiet", baseRef + "^{commit}"]);
+  if (verifyRef.status !== 0 || !verifyRef.stdout.trim()) {
+    return {
+      ok: false,
+      errors: ["Invalid or unreadable git base ref: " + baseRef],
+      baseCount: 0,
+      currentCount: current.length,
+    };
+  }
+
+  const lsTree = runGitReadonly(repoDir, ["ls-tree", "--name-only", baseRef, "--", relPath]);
+  if (lsTree.status !== 0) {
+    return {
+      ok: false,
+      errors: ["git ls-tree failed on " + baseRef + ": " + (lsTree.stderr || "").trim()],
+      baseCount: 0,
+      currentCount: current.length,
+    };
+  }
+
+  if (!lsTree.stdout.trim()) {
     const seen = new Set<string>();
     for (const r of current) {
-      if (seen.has(r.id)) errors.push(`Duplicate decision id ${r.id}`);
+      if (seen.has(r.id)) errors.push("Duplicate decision id " + r.id);
       seen.add(r.id);
     }
     return { ok: errors.length === 0, errors, baseCount: 0, currentCount: current.length };
   }
 
-  const base = parseDecisionsJsonl(show.stdout);
+  const show = runGitReadonly(repoDir, ["show", baseRef + ":" + relPath]);
+  if (show.status !== 0) {
+    return {
+      ok: false,
+      errors: ["git show failed for " + baseRef + ":" + relPath + ": " + (show.stderr || "").trim()],
+      baseCount: 0,
+      currentCount: current.length,
+    };
+  }
+
+  let base: RepoDecisionRecord[];
+  try {
+    base = parseDecisionsJsonl(show.stdout);
+  } catch (err) {
+    return { ok: false, errors: ["Base log parse error: " + String(err)], baseCount: 0, currentCount: current.length };
+  }
+
   if (current.length < base.length) {
-    errors.push(`Decision log shrank from ${base.length} to ${current.length} entries`);
+    errors.push("Decision log shrank from " + String(base.length) + " to " + String(current.length) + " entries");
   }
 
   const checkLen = Math.min(base.length, current.length);
@@ -159,16 +200,16 @@ export function validateAppendOnlyAgainstGitRef(
     const b = base[i]!;
     const c = current[i]!;
     if (b.id !== c.id) {
-      errors.push(`Entry ${i} reordered or deleted: expected ${b.id}, got ${c.id}`);
+      errors.push("Entry " + String(i) + " reordered or deleted: expected " + b.id + ", got " + c.id);
     } else if (canonicalRecordBody(b) !== canonicalRecordBody(c)) {
-      errors.push(`Entry ${b.id} was mutated in place instead of superseded by an appended entry`);
+      errors.push("Entry " + b.id + " was mutated in place instead of superseded by an appended entry");
     }
   }
 
   const seenIds = new Set<string>();
   for (const r of current) {
     if (seenIds.has(r.id)) {
-      errors.push(`Duplicate decision id ${r.id}`);
+      errors.push("Duplicate decision id " + r.id);
     }
     seenIds.add(r.id);
   }
@@ -181,7 +222,6 @@ export function validateAppendOnlyAgainstGitRef(
   };
 }
 
-/** Fold supersedes links to compute currently active architectural rulings. */
 export function resolveActiveDecisions(records: readonly RepoDecisionRecord[]): ActiveDecisionsSummary {
   const superseded = new Set<string>();
   for (const r of records) {
@@ -194,13 +234,6 @@ export function resolveActiveDecisions(records: readonly RepoDecisionRecord[]): 
   };
 }
 
-/**
- * Deterministic 3-way append-only JSONL union merge for parallel branches.
- * Preserves exact base prefix, verifies neither branch mutated base entries,
- * merges newly appended records from both branches in deterministic (ts, id) order,
- * deduplicates identical records, and reports a conflict only when both branches
- * append divergent payloads under the exact same decision ID.
- */
 export function mergeDecisionLogs(
   baseText: string,
   oursText: string,
@@ -213,12 +246,12 @@ export function mergeDecisionLogs(
 
   const checkPrefix = (sideName: string, side: readonly RepoDecisionRecord[]) => {
     if (side.length < base.length) {
-      conflicts.push(`${sideName} deleted base entries (${side.length} < ${base.length})`);
+      conflicts.push(sideName + " deleted base entries (" + String(side.length) + " < " + String(base.length) + ")");
       return;
     }
     for (let i = 0; i < base.length; i++) {
       if (canonicalRecordBody(base[i]!) !== canonicalRecordBody(side[i]!)) {
-        conflicts.push(`${sideName} modified or reordered base entry ${base[i]!.id}`);
+        conflicts.push(sideName + " modified or reordered base entry " + base[i]!.id);
       }
     }
   };
@@ -229,28 +262,37 @@ export function mergeDecisionLogs(
   const appended = new Map<string, RepoDecisionRecord>();
   const baseIds = new Set(base.map((r) => r.id));
 
-  for (const rec of ours.slice(base.length)) {
-    if (baseIds.has(rec.id)) {
-      conflicts.push(`ours duplicated base id ${rec.id}`);
-      continue;
-    }
-    appended.set(rec.id, rec);
-  }
-
-  for (const rec of theirs.slice(base.length)) {
-    if (baseIds.has(rec.id)) {
-      conflicts.push(`theirs duplicated base id ${rec.id}`);
-      continue;
-    }
-    const existing = appended.get(rec.id);
-    if (existing) {
-      if (canonicalRecordBody(existing) !== canonicalRecordBody(rec)) {
-        conflicts.push(`divergent payloads appended for same decision id ${rec.id}`);
+  const ingestSide = (sideName: string, records: readonly RepoDecisionRecord[]) => {
+    const sideSeen = new Map<string, RepoDecisionRecord>();
+    for (const rec of records) {
+      if (baseIds.has(rec.id)) {
+        conflicts.push(sideName + " duplicated base id " + rec.id);
+        continue;
       }
-    } else {
-      appended.set(rec.id, rec);
+      const prevInSide = sideSeen.get(rec.id);
+      if (prevInSide) {
+        if (canonicalRecordBody(prevInSide) !== canonicalRecordBody(rec)) {
+          conflicts.push(sideName + " appended divergent payloads for same decision id " + rec.id);
+        } else {
+          conflicts.push(sideName + " appended duplicate decision id " + rec.id);
+        }
+        continue;
+      }
+      sideSeen.set(rec.id, rec);
+
+      const existing = appended.get(rec.id);
+      if (existing) {
+        if (canonicalRecordBody(existing) !== canonicalRecordBody(rec)) {
+          conflicts.push("divergent payloads appended for same decision id " + rec.id);
+        }
+      } else {
+        appended.set(rec.id, rec);
+      }
     }
-  }
+  };
+
+  ingestSide("ours", ours.slice(base.length));
+  ingestSide("theirs", theirs.slice(base.length));
 
   const sortedAppends = [...appended.values()].sort(
     (a, b) => a.ts.localeCompare(b.ts) || a.id.localeCompare(b.id),

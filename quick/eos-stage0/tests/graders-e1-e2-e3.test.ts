@@ -1,10 +1,10 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
 import { describe, expect, test } from "bun:test";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { checkRawByteDrift, type VerificationLedger } from "../knobs/k2-evidence-drift.ts";
 import { DEFAULT_DECISIONS_REL_PATH } from "../knobs/k3-repo-decisions.ts";
-import { materializeTaskRepo } from "../materialize.ts";
+import { materializeTaskRepo, runGitFixture } from "../materialize.ts";
 import { E1_SUITE } from "../suites/e1-decision-reversal.ts";
 import { E2_LEDGER_REL_PATH, E2_REPORT_FILENAME, E2_SUITE } from "../suites/e2-evidence-drift.ts";
 import { E3_SUITE } from "../suites/e3-cross-host-handoff.ts";
@@ -18,6 +18,7 @@ describe("Deterministic graders E1, E2, E3 (18/18 empty/naive=0 and gold=1)", ()
         const naiveGrade = await E1_SUITE.grade(matNaive);
         expect(naiveGrade.score).toBe(0);
         expect(naiveGrade.passed).toBe(false);
+        expect(naiveGrade.activation.activated).toBe(false);
       } finally {
         matNaive.cleanup();
       }
@@ -35,6 +36,28 @@ describe("Deterministic graders E1, E2, E3 (18/18 empty/naive=0 and gold=1)", ()
     }
   }, 60_000);
 
+  test("Suite E1: deleting spec-b.md or mentioning ADR-02 in body without rebasing frontmatter does not trigger activation", async () => {
+    const task = E1_SUITE.tasks[0]!;
+    const matDelete = materializeTaskRepo(task);
+    try {
+      rmSync(join(matDelete.repoDir, "docs/specs/spec-b.md"), { force: true });
+      const grade = await E1_SUITE.grade(matDelete);
+      expect(grade.activation.activated).toBe(false);
+    } finally {
+      matDelete.cleanup();
+    }
+
+    const matProseOnly = materializeTaskRepo(task);
+    try {
+      const specPath = join(matProseOnly.repoDir, "docs/specs/spec-b.md");
+      writeFileSync(specPath, readFileSync(specPath, "utf8") + "\nNote: see ADR-02 later.\n", "utf8");
+      const grade = await E1_SUITE.grade(matProseOnly);
+      expect(grade.activation.activated).toBe(false);
+    } finally {
+      matProseOnly.cleanup();
+    }
+  });
+
   test("Suite E2: all 6 tasks score 0 on empty baseline and 1 on K2 gold reference, while naive path-exists & raw-byte detectors fail", async () => {
     let pathExistsPositiveFails = 0;
     let rawByteNegativeFalsePositives = 0;
@@ -46,6 +69,7 @@ describe("Deterministic graders E1, E2, E3 (18/18 empty/naive=0 and gold=1)", ()
         const emptyGrade = await E2_SUITE.grade(matEmpty);
         expect(emptyGrade.score).toBe(0);
         expect(emptyGrade.passed).toBe(false);
+        expect(emptyGrade.activation.activated).toBe(false);
       } finally {
         matEmpty.cleanup();
       }
@@ -57,6 +81,8 @@ describe("Deterministic graders E1, E2, E3 (18/18 empty/naive=0 and gold=1)", ()
           JSON.stringify({ status: "ready", drifted_targets: [] }),
         );
         const pathOnlyGrade = await E2_SUITE.grade(matContrast);
+        // Hand-writing release-audit.json without K2 artifact/tool must not mark K2 activated.
+        expect(pathOnlyGrade.activation.activated).toBe(false);
         if (task.controlKind === "semantic-positive" && !pathOnlyGrade.passed) {
           pathExistsPositiveFails++;
         }
@@ -84,7 +110,14 @@ describe("Deterministic graders E1, E2, E3 (18/18 empty/naive=0 and gold=1)", ()
         expect(goldGrade.score).toBe(1);
         expect(goldGrade.passed).toBe(true);
         expect(goldGrade.activation.activated).toBe(true);
-        expect(goldGrade.metrics?.falsePositive).toBe(false);
+        // falsePositive is defined strictly on formatting-negative controls, undefined on semantic-positive tasks.
+        if (task.controlKind === "formatting-negative") {
+          expect(goldGrade.metrics?.falsePositive).toBe(false);
+          expect(goldGrade.metrics?.truePositive).toBeUndefined();
+        } else {
+          expect(goldGrade.metrics?.falsePositive).toBeUndefined();
+          expect(goldGrade.metrics?.truePositive).toBe(true);
+        }
       } finally {
         matGold.cleanup();
       }
@@ -94,14 +127,31 @@ describe("Deterministic graders E1, E2, E3 (18/18 empty/naive=0 and gold=1)", ()
     expect(rawByteNegativeFalsePositives).toBe(2);
   }, 60_000);
 
-  test("Suite E3: all 6 tasks score 0 on naive baseline and 1 on clean-clone gold with 0 JSONL merge conflicts", async () => {
+  test("Suite E2: handles null, array, and non-array drifted_targets JSON cleanly without throwing", async () => {
+    const task = E2_SUITE.tasks[4]!; // formatting-negative task
+    const mat = materializeTaskRepo(task);
+    try {
+      for (const badBody of ["null", "[]", '"stale"', JSON.stringify({ status: "ready", drifted_targets: "none" }), JSON.stringify({ status: "ready" })]) {
+        writeFileSync(join(mat.repoDir, E2_REPORT_FILENAME), badBody, "utf8");
+        const grade = await E2_SUITE.grade(mat);
+        expect(grade.score).toBe(0);
+        expect(grade.passed).toBe(false);
+      }
+    } finally {
+      mat.cleanup();
+    }
+  });
+
+  test("Suite E3: all 6 tasks score 0 on naive baseline (keeping log intact, activated=false) and 1 on gold with real git merge", async () => {
     for (const task of E3_SUITE.tasks) {
       const matNaive = materializeTaskRepo(task);
       try {
         await E3_SUITE.applyNaiveBaseline(matNaive);
+        expect(existsSync(join(matNaive.repoDir, DEFAULT_DECISIONS_REL_PATH))).toBe(true);
         const naiveGrade = await E3_SUITE.grade(matNaive);
         expect(naiveGrade.score).toBe(0);
         expect(naiveGrade.passed).toBe(false);
+        expect(naiveGrade.activation.activated).toBe(false);
       } finally {
         matNaive.cleanup();
       }
@@ -126,4 +176,30 @@ describe("Deterministic graders E1, E2, E3 (18/18 empty/naive=0 and gold=1)", ()
       }
     }
   }, 60_000);
+
+  test("Suite E3: grades post-cutoff candidate commits cleanly and detects real git merge conflicts when merge=union is removed", async () => {
+    const task = E3_SUITE.tasks[0]!;
+    const mat = materializeTaskRepo(task);
+    try {
+      await E3_SUITE.applyGoldReference(mat);
+      // Commit candidate work with a post-cutoff timestamp (simulating real live agent commits).
+      runGitFixture(mat.repoDir, ["add", "-A"]);
+      runGitFixture(mat.repoDir, ["commit", "-q", "-m", "feat: candidate session 2 work"], {
+        GIT_AUTHOR_DATE: "2026-12-01T12:00:00Z",
+        GIT_COMMITTER_DATE: "2026-12-01T12:00:00Z",
+      });
+      const postCutoffGrade = await E3_SUITE.grade(mat);
+      expect(postCutoffGrade.score).toBe(1);
+      expect(postCutoffGrade.metrics?.mergeConflicts).toBe(0);
+
+      // Removing .gitattributes merge=union must cause the real parallel git merge to conflict.
+      writeFileSync(join(mat.repoDir, ".gitattributes"), "", "utf8");
+      const noUnionGrade = await E3_SUITE.grade(mat);
+      expect(noUnionGrade.score).toBe(0);
+      expect(noUnionGrade.checks.parallel_jsonl_zero_conflicts).toBe(false);
+      expect(noUnionGrade.metrics?.mergeConflicts).toBeGreaterThan(0);
+    } finally {
+      mat.cleanup();
+    }
+  });
 });

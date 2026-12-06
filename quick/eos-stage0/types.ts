@@ -146,6 +146,8 @@ export type Stage0VerdictCode =
   | "PASS_HEADROOM"
   | "CEILING_SATURATED"
   | "LOW_ACTIVATION"
+  | "BUDGET_EXCEEDED"
+  | "DRY_RUN"
   | "INSUFFICIENT_DATA";
 
 export interface SuiteStage0Verdict {

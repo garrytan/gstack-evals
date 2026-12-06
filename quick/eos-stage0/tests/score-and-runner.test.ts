@@ -29,15 +29,25 @@ describe("R139 Stage-0 decision engine, budget guardrails, and --dry-run runner"
     expect(classifyStage0Verdict(0.4, null).verdict).toBe("INSUFFICIENT_DATA");
   });
 
-  test("scoreStage0Trials reuses reliability.ts slice matrix and classifies mixed suite outcomes", () => {
+  test("scoreStage0Trials reuses reliability.ts slice matrix, classifies mixed outcomes, and divides E2 false_positive over negative controls only", () => {
     const trials: Stage0TrialRecord[] = [
       ...["t1", "t2", "t3", "t4"].flatMap((t, i): Stage0TrialRecord[] => [
         { suite: "e1-decision-reversal", task: t, arm: "none", passed: i === 0 ? 1 : 0, activated: false, cost_usd: 1.5, wall_ms: 1200 },
         { suite: "e1-decision-reversal", task: t, arm: "k1-stale-premise", passed: 1, activated: true, cost_usd: 2.0, wall_ms: 1400 },
       ]),
-      ...["u1", "u2", "u3", "u4"].flatMap((t, i): Stage0TrialRecord[] => [
-        { suite: "e2-evidence-drift", task: t, arm: "none", passed: i < 3 ? 1 : 0, activated: false, cost_usd: 1.0, wall_ms: 900 },
-        { suite: "e2-evidence-drift", task: t, arm: "k2-evidence-drift", passed: 1, activated: true, cost_usd: 1.2, wall_ms: 950, false_positive: false },
+      // 4 positive tasks (false_positive: undefined) + 2 negative tasks (1 false positive => 1/2 = 0.5, not 1/6).
+      ...["u1", "u2", "u3", "u4", "u5", "u6"].flatMap((t, i): Stage0TrialRecord[] => [
+        { suite: "e2-evidence-drift", task: t, arm: "none", passed: i < 5 ? 1 : 0, activated: false, cost_usd: 1.0, wall_ms: 900 },
+        {
+          suite: "e2-evidence-drift",
+          task: t,
+          arm: "k2-evidence-drift",
+          passed: i === 4 ? 0 : 1,
+          activated: true,
+          cost_usd: 1.2,
+          wall_ms: 950,
+          false_positive: i >= 4 ? i === 4 : undefined,
+        },
       ]),
       ...["v1", "v2", "v3", "v4"].flatMap((t, i): Stage0TrialRecord[] => [
         { suite: "e3-cross-host-handoff", task: t, arm: "none", passed: i === 0 ? 1 : 0, activated: false, cost_usd: 1.0, wall_ms: 1000 },
@@ -49,6 +59,7 @@ describe("R139 Stage-0 decision engine, budget guardrails, and --dry-run runner"
     const bySuite = new Map(report.verdicts.map((v) => [v.suite, v]));
     expect(bySuite.get("e1-decision-reversal")?.verdict).toBe("PASS_HEADROOM");
     expect(bySuite.get("e2-evidence-drift")?.verdict).toBe("CEILING_SATURATED");
+    expect(bySuite.get("e2-evidence-drift")?.false_positive_rate).toBe(0.5);
     expect(bySuite.get("e3-cross-host-handoff")?.verdict).toBe("LOW_ACTIVATION");
     expect(report.withinTotalBudget).toBe(true);
     expect(report.sliceMatrix.rows.length).toBeGreaterThan(0);
@@ -58,10 +69,48 @@ describe("R139 Stage-0 decision engine, budget guardrails, and --dry-run runner"
     expect(report.sliceMatrixMarkdown).toContain("Stage-0 Capability x Cost x Latency Slice Matrix");
   });
 
+  test("scoreStage0Trials fails closed on NaN/negative costs, excessive totalCapUsd, missing treatment arm, and BUDGET_EXCEEDED", () => {
+    expect(() =>
+      scoreStage0Trials([
+        { suite: "e1-decision-reversal", task: "t1", arm: "none", passed: 0, activated: false, cost_usd: Number.NaN, wall_ms: 10 },
+      ]),
+    ).toThrow(RangeError);
+    expect(() =>
+      scoreStage0Trials([
+        { suite: "e1-decision-reversal", task: "t1", arm: "none", passed: 0, activated: false, cost_usd: -1, wall_ms: 10 },
+      ]),
+    ).toThrow(RangeError);
+    expect(() =>
+      scoreStage0Trials(
+        [{ suite: "e1-decision-reversal", task: "t1", arm: "none", passed: 0, activated: false, cost_usd: 1, wall_ms: 10 }],
+        { capUsdPerSuite: 25, totalCapUsd: 999 },
+      ),
+    ).toThrow(RangeError);
+
+    // Baseline-only run must NOT fall back to baseline activation -> INSUFFICIENT_DATA.
+    const baseOnly = scoreStage0Trials([
+      { suite: "e1-decision-reversal", task: "t1", arm: "none", passed: 0, activated: true, cost_usd: 1, wall_ms: 10 },
+    ]);
+    expect(baseOnly.verdicts[0]?.unforced_activation_rate).toBeNull();
+    expect(baseOnly.verdicts[0]?.verdict).toBe("INSUFFICIENT_DATA");
+
+    // Over-budget suite must be flagged BUDGET_EXCEEDED rather than PASS_HEADROOM.
+    const overBudget = scoreStage0Trials(
+      [
+        { suite: "e1-decision-reversal", task: "t1", arm: "none", passed: 0, activated: false, cost_usd: 15, wall_ms: 100 },
+        { suite: "e1-decision-reversal", task: "t1", arm: "k1-stale-premise", passed: 1, activated: true, cost_usd: 15, wall_ms: 100 },
+      ],
+      { capUsdPerSuite: 25 },
+    );
+    expect(overBudget.verdicts[0]?.within_budget).toBe(false);
+    expect(overBudget.verdicts[0]?.verdict).toBe("BUDGET_EXCEEDED");
+  });
+
   test("enforces $25/suite and $125 total Stage-0 budget caps fail-closed", () => {
     expect(validateStage0BudgetCap(25, 5)).toEqual({ capUsdPerSuite: 25, totalCapUsd: 125 });
     expect(() => validateStage0BudgetCap(26, 5)).toThrow(/exceeds Stage-0 limit/i);
     expect(() => validateStage0BudgetCap(0, 5)).toThrow(/positive finite/i);
+    expect(() => validateStage0BudgetCap(25, 5, 200)).toThrow(/exceeds Stage-0 combined cap/i);
 
     const ledger = new Stage0BudgetLedger(10, 2);
     ledger.record("e1-decision-reversal", 6);
@@ -70,7 +119,7 @@ describe("R139 Stage-0 decision engine, budget guardrails, and --dry-run runner"
     expect(() => ledger.record("e1-decision-reversal", 5)).toThrow(/budget guardrail/i);
   });
 
-  test("run-stage0.ts refuses live mode without --dry-run and rejects bundled multi-knob arms", async () => {
+  test("run-stage0.ts refuses live mode without --dry-run, rejects bundled arms, and emits registered E_USAGE on CLI error", async () => {
     await expect(runStage0Cli(["--suite", "e1", "--cap-usd", "25"])).rejects.toThrow(/--dry-run/);
     await expect(
       runStage0Cli(["--dry-run", "--suite", "e1", "--arms", "none,k1-stale-premise+k2-evidence-drift"]),
@@ -79,9 +128,17 @@ describe("R139 Stage-0 decision engine, budget guardrails, and --dry-run runner"
     expect(parsed.dryRun).toBe(true);
     expect(parsed.suite).toBe("e2");
     expect(parsed.capUsd).toBe(20);
+
+    const errCli = spawnSync(
+      process.execPath || "bun",
+      ["quick/eos-stage0/run-stage0.ts", "--suite", "e1", "--cap-usd", "25"],
+      { encoding: "utf8" },
+    );
+    expect(errCli.status).toBe(2);
+    expect(errCli.stderr).toMatch(/^E_USAGE:/);
   });
 
-  test("run-stage0.ts --dry-run completes across all 30 tasks with $0 API spend and emits verdict table", async () => {
+  test("run-stage0.ts --dry-run completes across all 30 tasks with $0 API spend and emits DRY_RUN fixture contrast table", async () => {
     const outDir = mkdtempSync(join(tmpdir(), "stage0-out-"));
     tmpRoots.push(outDir);
 
@@ -94,6 +151,7 @@ describe("R139 Stage-0 decision engine, budget guardrails, and --dry-run runner"
       json: false,
     });
 
+    expect(result.synthetic).toBe(true);
     expect(result.apiSpendUsd).toBe(0);
     expect(result.suitesRun.length).toBe(5);
     expect(result.taskProofs.length).toBe(30);
@@ -101,13 +159,15 @@ describe("R139 Stage-0 decision engine, budget guardrails, and --dry-run runner"
       expect(proof.hygieneOk).toBe(true);
       expect(proof.blindingOk).toBe(true);
       expect(proof.naiveScore).toBe(0);
+      expect(proof.naiveActivated).toBe(false);
       expect(proof.goldScore).toBe(1);
       expect(proof.goldActivated).toBe(true);
     }
+    expect(result.report.synthetic).toBe(true);
     expect(result.report.totalSpendUsd).toBe(0);
     expect(result.report.verdicts.length).toBe(5);
     for (const v of result.report.verdicts) {
-      expect(v.verdict).toBe("PASS_HEADROOM");
+      expect(v.verdict).toBe("DRY_RUN");
       expect(v.baseline_pass_rate).toBe(0);
       expect(v.knob_pass_rate).toBe(1);
       expect(v.unforced_activation_rate).toBe(1);
@@ -116,8 +176,8 @@ describe("R139 Stage-0 decision engine, budget guardrails, and --dry-run runner"
     expect(existsSync(join(outDir, "stage0-report.json"))).toBe(true);
     expect(existsSync(join(outDir, "stage0-summary.md"))).toBe(true);
     const summaryMd = readFileSync(join(outDir, "stage0-summary.md"), "utf8");
-    expect(summaryMd).toContain("PASS_HEADROOM");
-    expect(summaryMd).toContain("Stage-0 Capability x Cost x Latency Slice Matrix");
+    expect(summaryMd).toContain("DRY_RUN");
+    expect(summaryMd).toContain("DRY RUN -- no model trials");
 
     const cli = spawnSync(
       process.execPath || "bun",
@@ -125,7 +185,7 @@ describe("R139 Stage-0 decision engine, budget guardrails, and --dry-run runner"
       { encoding: "utf8" },
     );
     expect(cli.status).toBe(0);
-    expect(cli.stdout).toContain("PASS_HEADROOM");
-    expect(cli.stdout).toContain("API_SPEND_USD=0.00");
+    expect(cli.stdout).toContain("DRY_RUN");
+    expect(cli.stdout).toContain("MODE=DRY_RUN API_SPEND_USD=0.00");
   }, 60_000);
 });

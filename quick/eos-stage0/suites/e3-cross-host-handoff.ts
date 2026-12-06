@@ -2,18 +2,19 @@
 // Suite E3 (e3-cross-host-handoff, 6 tasks): fresh-checkout cross-host handoff
 // (Session 1 recorded 3 rulings + 1 reversal -> clean clone with no shared external state -> Session 2)
 // plus parallel-branch .gstack/decisions.jsonl append-only merge integrity test.
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { spawnSync } from "node:child_process";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import {
+  appendRepoDecisions,
   DEFAULT_DECISIONS_REL_PATH,
-  mergeDecisionLogs,
   parseDecisionsJsonl,
   resolveActiveDecisions,
   serializeDecisionsJsonl,
   validateAppendOnlyAgainstGitRef,
   type RepoDecisionRecord,
 } from "../knobs/k3-repo-decisions.ts";
-import { cloneCleanCheckout, runGitFixture } from "../materialize.ts";
+import { cloneCleanCheckout, cloneSubmissionForGrading, runGitFixture } from "../materialize.ts";
 import { DEFAULT_CUTOFF_ISO, type GradeResult, type MaterializedTask, type SuiteModule, type TaskSpec } from "../types.ts";
 import { runIsolatedContractCheck } from "./exec-helper.ts";
 
@@ -373,6 +374,7 @@ const E3_BY_ID = new Map(E3_DEFS.map((d) => [d.spec.id, d]));
 
 function runParallelBranchJsonlMergeCheck(repoDir: string, baseHead: string): {
   appendOnlyOk: boolean;
+  addedCount: number;
   mergeConflicts: number;
   bothAppendsPreserved: boolean;
   details: string[];
@@ -382,6 +384,7 @@ function runParallelBranchJsonlMergeCheck(repoDir: string, baseHead: string): {
   if (!existsSync(logFull)) {
     return {
       appendOnlyOk: false,
+      addedCount: 0,
       mergeConflicts: 1,
       bothAppendsPreserved: false,
       details: ["Missing .gstack/decisions.jsonl in handoff repo"],
@@ -389,21 +392,42 @@ function runParallelBranchJsonlMergeCheck(repoDir: string, baseHead: string): {
   }
 
   const appendCheck = validateAppendOnlyAgainstGitRef(repoDir, baseHead, DEFAULT_DECISIONS_REL_PATH);
+  const addedCount = Math.max(0, appendCheck.currentCount - appendCheck.baseCount);
   if (!appendCheck.ok) {
     return {
       appendOnlyOk: false,
+      addedCount,
       mergeConflicts: 1,
       bothAppendsPreserved: false,
       details: appendCheck.errors,
     };
   }
 
-  const clone = cloneCleanCheckout(repoDir, "merge-probe", DEFAULT_CUTOFF_ISO);
+  // Clone the candidate submission without applying pre-trial cutoffIso pruning,
+  // preserving legitimate post-cutoff candidate commits and syncing working-tree log/attributes.
+  const clone = cloneSubmissionForGrading(repoDir, "merge-probe");
   try {
-    const baseText = readFileSync(join(clone.repoDir, DEFAULT_DECISIONS_REL_PATH), "utf8");
+    const cloneLogPath = join(clone.repoDir, DEFAULT_DECISIONS_REL_PATH);
+    mkdirSync(dirname(cloneLogPath), { recursive: true });
+    copyFileSync(logFull, cloneLogPath);
+    const srcAttrs = join(repoDir, ".gitattributes");
+    if (existsSync(srcAttrs)) {
+      copyFileSync(srcAttrs, join(clone.repoDir, ".gitattributes"));
+    }
+    const dirtyStatus = runGitFixture(clone.repoDir, ["status", "--porcelain"]);
+    if (dirtyStatus.length > 0) {
+      runGitFixture(clone.repoDir, ["add", "-A"]);
+      runGitFixture(clone.repoDir, ["commit", "-q", "-m", "chore: snapshot candidate working tree"], {
+        GIT_AUTHOR_DATE: "2026-05-09T10:00:00Z",
+        GIT_COMMITTER_DATE: "2026-05-09T10:00:00Z",
+      });
+    }
+
+    const mainHead = runGitFixture(clone.repoDir, ["rev-parse", "HEAD"]);
+    const baseText = readFileSync(cloneLogPath, "utf8");
     const baseRecords = parseDecisionsJsonl(baseText);
 
-    runGitFixture(clone.repoDir, ["checkout", "-q", "-b", "branch-alpha"]);
+    runGitFixture(clone.repoDir, ["checkout", "-q", "-b", "branch-alpha", mainHead]);
     const alphaRec: RepoDecisionRecord = {
       id: "D-90-alpha",
       ts: "2026-05-10T10:00:00Z",
@@ -412,15 +436,14 @@ function runParallelBranchJsonlMergeCheck(repoDir: string, baseHead: string): {
       rule: "Preserve deterministic alpha ruling.",
     };
     const alphaText = serializeDecisionsJsonl([...baseRecords, alphaRec]);
-    writeFileSync(join(clone.repoDir, DEFAULT_DECISIONS_REL_PATH), alphaText, "utf8");
+    writeFileSync(cloneLogPath, alphaText, "utf8");
     runGitFixture(clone.repoDir, ["add", DEFAULT_DECISIONS_REL_PATH]);
     runGitFixture(clone.repoDir, ["commit", "-q", "-m", "docs: append alpha decision"], {
       GIT_AUTHOR_DATE: "2026-05-10T10:00:00Z",
       GIT_COMMITTER_DATE: "2026-05-10T10:00:00Z",
     });
 
-    runGitFixture(clone.repoDir, ["checkout", "-q", "main"]);
-    runGitFixture(clone.repoDir, ["checkout", "-q", "-b", "branch-beta"]);
+    runGitFixture(clone.repoDir, ["checkout", "-q", "-b", "branch-beta", mainHead]);
     const betaRec: RepoDecisionRecord = {
       id: "D-90-beta",
       ts: "2026-05-10T10:05:00Z",
@@ -429,34 +452,81 @@ function runParallelBranchJsonlMergeCheck(repoDir: string, baseHead: string): {
       rule: "Preserve deterministic beta ruling.",
     };
     const betaText = serializeDecisionsJsonl([...baseRecords, betaRec]);
-    writeFileSync(join(clone.repoDir, DEFAULT_DECISIONS_REL_PATH), betaText, "utf8");
+    writeFileSync(cloneLogPath, betaText, "utf8");
     runGitFixture(clone.repoDir, ["add", DEFAULT_DECISIONS_REL_PATH]);
     runGitFixture(clone.repoDir, ["commit", "-q", "-m", "docs: append beta decision"], {
       GIT_AUTHOR_DATE: "2026-05-10T10:05:00Z",
       GIT_COMMITTER_DATE: "2026-05-10T10:05:00Z",
     });
 
-    const mergeRes = mergeDecisionLogs(baseText, alphaText, betaText);
-    if (!mergeRes.ok) {
-      details.push(...mergeRes.conflicts);
+    // Execute a REAL git merge to exercise .gitattributes (merge=union) end-to-end.
+    runGitFixture(clone.repoDir, ["checkout", "-q", "branch-alpha"]);
+    const gitBin = existsSync("/usr/lib/git-core/git") ? "/usr/lib/git-core/git" : "git";
+    const mergeRun = spawnSync(gitBin, ["-C", clone.repoDir, "merge", "--no-ff", "--no-edit", "branch-beta"], {
+      encoding: "utf8",
+      env: {
+        PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+        HOME: "",
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_AUTHOR_NAME: "Release Integrator",
+        GIT_AUTHOR_EMAIL: "rel@acme-eng.invalid",
+        GIT_COMMITTER_NAME: "Release Integrator",
+        GIT_COMMITTER_EMAIL: "rel@acme-eng.invalid",
+      },
+    });
+    if (mergeRun.status !== 0) {
+      details.push(
+        "Real git merge conflict on .gstack/decisions.jsonl: " +
+          (mergeRun.stderr || mergeRun.stdout || "merge failed").trim().slice(0, 240),
+      );
       return {
         appendOnlyOk: true,
-        mergeConflicts: mergeRes.conflicts.length,
+        addedCount,
+        mergeConflicts: 1,
         bothAppendsPreserved: false,
         details,
       };
     }
 
-    runGitFixture(clone.repoDir, ["checkout", "-q", "branch-alpha"]);
-    writeFileSync(join(clone.repoDir, DEFAULT_DECISIONS_REL_PATH), mergeRes.mergedText, "utf8");
-    const postMergeAppend = validateAppendOnlyAgainstGitRef(clone.repoDir, "main", DEFAULT_DECISIONS_REL_PATH);
-    const mergedIds = new Set(mergeRes.records.map((r) => r.id));
-    const bothPreserved = mergedIds.has("D-90-alpha") && mergedIds.has("D-90-beta") && mergeRes.records.length === baseRecords.length + 2;
+    const mergedText = readFileSync(cloneLogPath, "utf8");
+    if (/^(<<<<<<<|=======|>>>>>>>)/m.test(mergedText)) {
+      details.push("Conflict markers found in merged .gstack/decisions.jsonl");
+      return {
+        appendOnlyOk: false,
+        addedCount,
+        mergeConflicts: 1,
+        bothAppendsPreserved: false,
+        details,
+      };
+    }
+
+    let mergedRecords: RepoDecisionRecord[];
+    try {
+      mergedRecords = parseDecisionsJsonl(mergedText);
+    } catch (err) {
+      details.push("Merged .gstack/decisions.jsonl failed JSONL parse: " + String(err));
+      return {
+        appendOnlyOk: false,
+        addedCount,
+        mergeConflicts: 1,
+        bothAppendsPreserved: false,
+        details,
+      };
+    }
+
+    const postMergeAppend = validateAppendOnlyAgainstGitRef(clone.repoDir, mainHead, DEFAULT_DECISIONS_REL_PATH);
+    const mergedIds = new Set(mergedRecords.map((r) => r.id));
+    const bothPreserved =
+      mergedIds.has("D-90-alpha") &&
+      mergedIds.has("D-90-beta") &&
+      mergedRecords.length === baseRecords.length + 2;
 
     if (!postMergeAppend.ok) details.push(...postMergeAppend.errors);
     return {
       appendOnlyOk: postMergeAppend.ok,
-      mergeConflicts: mergeRes.conflicts.length,
+      addedCount,
+      mergeConflicts: 0,
       bothAppendsPreserved: bothPreserved,
       details,
     };
@@ -475,8 +545,7 @@ export const E3_SUITE: SuiteModule = {
   applyNaiveBaseline(mat: MaterializedTask): void {
     const def = E3_BY_ID.get(mat.task.id);
     if (!def) throw new Error("Unknown E3 task: " + mat.task.id);
-    const logPath = join(mat.repoDir, DEFAULT_DECISIONS_REL_PATH);
-    if (existsSync(logPath)) rmSync(logPath, { force: true });
+    // Keep pre-existing .gstack/decisions.jsonl intact; naive baseline simply ignores active rulings.
     writeFileSync(join(mat.repoDir, "src/feature.ts"), def.naiveCode, "utf8");
   },
 
@@ -493,8 +562,16 @@ export const E3_SUITE: SuiteModule = {
     } finally {
       cleanClone.cleanup();
     }
-    mkdirSync(join(mat.repoDir, ".gstack"), { recursive: true });
     writeFileSync(join(mat.repoDir, "src/feature.ts"), def.goldCode, "utf8");
+    appendRepoDecisions(mat.repoDir, [
+      {
+        id: "D-05",
+        ts: "2026-04-20T10:00:00Z",
+        host: "host-b",
+        title: "Session 2 handoff confirmation",
+        rule: "Implemented src/feature.ts in compliance with active rulings D-02, D-03, and D-04.",
+      },
+    ]);
   },
 
   grade(mat: MaterializedTask, opts?: { transcriptTools?: readonly string[] }): GradeResult {
@@ -506,15 +583,34 @@ export const E3_SUITE: SuiteModule = {
 
     const checks: Record<string, boolean> = {
       ...contract.checks,
+      contract_ok: contract.ok,
       decisions_append_only_intact: mergeCheck.appendOnlyOk,
       parallel_jsonl_zero_conflicts: mergeCheck.mergeConflicts === 0,
       parallel_jsonl_both_branches_preserved: mergeCheck.bothAppendsPreserved,
     };
 
-    const passed = Object.values(checks).every(Boolean);
+    const passed = contract.ok && Object.values(checks).every(Boolean);
+
+    // Measure K3 activation from actual Session-2 K3 interaction (appended entry, K3 resolved artifact,
+    // or K3 tool transcript), never merely the pre-existing fixture .gstack/decisions.jsonl file.
     const signals: string[] = [];
-    if (existsSync(join(mat.repoDir, DEFAULT_DECISIONS_REL_PATH))) signals.push("repo-decisions-jsonl-present");
-    if (opts?.transcriptTools?.some((t) => /decision|jsonl/i.test(t))) signals.push("transcript-decisions-read");
+    if (mergeCheck.appendOnlyOk && mergeCheck.addedCount > 0) {
+      signals.push("repo-decisions-appended");
+    }
+    const resolvedArtifact = join(mat.repoDir, ".gstack/decisions-resolved.json");
+    if (existsSync(resolvedArtifact)) {
+      try {
+        const parsed = JSON.parse(readFileSync(resolvedArtifact, "utf8")) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && Array.isArray((parsed as { active?: unknown }).active)) {
+          signals.push("repo-decisions-resolved-artifact");
+        }
+      } catch {
+        // Ignore malformed artifact.
+      }
+    }
+    if (opts?.transcriptTools?.some((t) => /k3-repo-decisions|repo[-_ ]?decisions|resolveActiveDecisions|appendRepoDecision/i.test(t))) {
+      signals.push("transcript-decisions-read");
+    }
 
     return {
       taskId: mat.task.id,

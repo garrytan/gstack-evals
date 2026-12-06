@@ -156,12 +156,13 @@ export function auditCandidateBlinding(input: AuditBlindingInput): BlindingAudit
     }
   }
 
-  // 4. Git commit history (messages, author, committer).
+  // 4. Git commit history (messages, author, committer). Fail closed if git log fails or yields 0 commits.
   const log = spawnSync(
     "git",
     ["-C", input.repoDir, "log", "--all", "--format=%H%x1f%an%x1f%ae%x1f%cn%x1f%ce%x1f%B%x1e"],
     {
       encoding: "utf8",
+      maxBuffer: 10 * 1024 * 1024,
       env: {
         PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
         HOME: "",
@@ -172,9 +173,24 @@ export function auditCandidateBlinding(input: AuditBlindingInput): BlindingAudit
     },
   );
   let checkedCommits = 0;
-  if (log.status === 0 && log.stdout) {
-    const records = log.stdout.split("\x1e").map((r) => r.trim()).filter(Boolean);
+  if (log.error || log.status !== 0) {
+    violations.push({
+      surface: "git-commit",
+      location: "git-log",
+      term: "git-history-unreadable",
+      excerpt: (log.error?.message || log.stderr || "git log failed with status " + String(log.status)).trim().slice(0, 120),
+    });
+  } else {
+    const records = (log.stdout ?? "").split("\x1e").map((r) => r.trim()).filter(Boolean);
     checkedCommits = records.length;
+    if (checkedCommits === 0) {
+      violations.push({
+        surface: "git-commit",
+        location: "git-log",
+        term: "git-history-empty",
+        excerpt: "Repository contains zero readable commits",
+      });
+    }
     for (const rec of records) {
       const [sha, an, ae, cn, ce, body] = rec.split("\x1f");
       const shortSha = (sha ?? "").slice(0, 10);

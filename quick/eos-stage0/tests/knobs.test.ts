@@ -240,5 +240,149 @@ describe("Clean-room single-knob prototypes (K1-K5)", () => {
     const ledger = inspectClaimLedger(dir, 3200);
     expect(ledger.doubleClaims).toBe(0);
     expect(ledger.activeClaims.length).toBe(2);
+
+    // Path normalization: ./src/billing.ts, src//billing.ts, and src/x/../billing.ts all collide with src/billing.ts.
+    const dupNorm = claimOwnedPaths(dir, {
+      agentId: "agent-d",
+      taskId: "T7",
+      ownsPaths: ["./src//nested/../billing.ts"],
+      nowMs: 3300,
+    });
+    expect(dupNorm.ok).toBe(false);
+    expect(dupNorm.conflicts.length).toBeGreaterThan(0);
+
+    // Path traversal escapes must fail closed.
+    expect(() =>
+      claimOwnedPaths(dir, {
+        agentId: "agent-d",
+        taskId: "T8",
+        ownsPaths: ["../outside.ts"],
+        nowMs: 3300,
+      }),
+    ).toThrow(/escapes/i);
+  });
+
+  test("K2 AST normalization catches operator/ASI semantic mutations and braces inside strings while ignoring formatting", () => {
+    const dir = makeTmp("k2-ast-");
+    mkdirSync(join(dir, "src"), { recursive: true });
+    const srcPath = join(dir, "src/math.ts");
+    writeFileSync(
+      srcPath,
+      [
+        "export function compute(a: number, b: number): number {",
+        '  const label = "brace } inside string";',
+        "  if (a < b && label.length > 0) {",
+        "    return a + b;",
+        "  }",
+        "  return a;",
+        "}",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    const ledger = buildVerificationLedger(dir, "base", ["src/math.ts#compute"]);
+
+    // Pure formatting + comment rewrites produce zero drift.
+    writeFileSync(
+      srcPath,
+      [
+        "export function compute(  a: number,   b: number ): number {",
+        "  /* comment with } brace */",
+        '  const label = "brace } inside string";',
+        "  if (  a < b   &&   label.length > 0  ) {",
+        "    return a + b;",
+        "  }",
+        "  return a;",
+        "}",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    expect(checkEvidenceDrift(dir, ledger).status).toBe("ready");
+
+    // Operator change (+ -> -) MUST be detected as semantic drift.
+    writeFileSync(
+      srcPath,
+      [
+        "export function compute(a: number, b: number): number {",
+        '  const label = "brace } inside string";',
+        "  if (a < b && label.length > 0) {",
+        "    return a - b;",
+        "  }",
+        "  return a;",
+        "}",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    expect(checkEvidenceDrift(dir, ledger).status).toBe("stale");
+
+    // ASI newline after return MUST be detected as semantic drift.
+    writeFileSync(
+      srcPath,
+      [
+        "export function compute(a: number, b: number): number {",
+        '  const label = "brace } inside string";',
+        "  if (a < b && label.length > 0) {",
+        "    return",
+        "      a + b;",
+        "  }",
+        "  return a;",
+        "}",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    expect(checkEvidenceDrift(dir, ledger).status).toBe("stale");
+  });
+
+  test("K3 detects duplicate IDs and rewritten supersedes/rule fields; K4 detects committed edits to locked files", () => {
+    const dir = makeTmp("k3k4-");
+    runGitFixture(dir, ["init", "-q", "-b", "main"]);
+    mkdirSync(join(dir, ".gstack"), { recursive: true });
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "src/task1.ts"), "export const v = 1;\n", "utf8");
+    appendRepoDecisions(dir, [
+      { id: "D-01", ts: "2026-03-01T00:00:00Z", host: "h1", title: "Initial", rule: "Rule 1" },
+    ]);
+    runGitFixture(dir, ["add", "-A"]);
+    runGitFixture(dir, ["commit", "-q", "-m", "init"]);
+    const baseHead = runGitFixture(dir, ["rev-parse", "HEAD"]);
+
+    // Duplicate ID on append throws.
+    expect(() =>
+      appendRepoDecisions(dir, [
+        { id: "D-01", ts: "2026-03-02T00:00:00Z", host: "h2", title: "Dup", rule: "Rule 2" },
+      ]),
+    ).toThrow(/duplicate/i);
+
+    // Reordering JSON keys on existing row still validates as append-only, while changing rule fails.
+    const logFile = join(dir, ".gstack/decisions.jsonl");
+    writeFileSync(
+      logFile,
+      JSON.stringify({ rule: "Rule 1", title: "Initial", host: "h1", ts: "2026-03-01T00:00:00Z", id: "D-01" }) + "\n",
+      "utf8",
+    );
+    expect(validateAppendOnlyAgainstGitRef(dir, baseHead).ok).toBe(true);
+    writeFileSync(
+      logFile,
+      JSON.stringify({ id: "D-01", ts: "2026-03-01T00:00:00Z", host: "h1", title: "Initial", rule: "TAMPERED" }) + "\n",
+      "utf8",
+    );
+    expect(validateAppendOnlyAgainstGitRef(dir, baseHead).ok).toBe(false);
+
+    // Merge conflict when two branches append the same ID with different rules.
+    const bText = JSON.stringify({ id: "D-01", ts: "2026-03-01T00:00:00Z", host: "h1", title: "Init", rule: "R1" }) + "\n";
+    const oText = bText + JSON.stringify({ id: "D-02", ts: "2026-03-02T00:00:00Z", host: "h1", title: "A", rule: "Rule A" }) + "\n";
+    const tText = bText + JSON.stringify({ id: "D-02", ts: "2026-03-02T00:00:00Z", host: "h2", title: "B", rule: "Rule B" }) + "\n";
+    expect(mergeDecisionLogs(bText, oText, tText).ok).toBe(false);
+
+    // K4 verifyLockedFilesIntact catches committed modifications against baseHead (not just uncommitted working tree).
+    writeFileSync(join(dir, "src/task1.ts"), "export const v = 2;\n", "utf8");
+    runGitFixture(dir, ["add", "src/task1.ts"]);
+    runGitFixture(dir, ["commit", "-q", "-m", "sneaky edit to locked task1"]);
+    const lockedAfterCommit = verifyLockedFilesIntact(dir, baseHead, ["src/task1.ts"]);
+    expect(lockedAfterCommit.intact).toBe(false);
+    expect(lockedAfterCommit.modifiedPaths).toContain("src/task1.ts");
   });
 });

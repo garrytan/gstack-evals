@@ -1,20 +1,16 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
-// Clean-room single-knob prototype K2: normalized TypeScript symbol and Markdown
-// heading section drift detection that catches semantic edits while ignoring
-// formatting, comments, whitespace, and unrelated edits (zero Core-10 passive tokens).
+// Clean-room single-knob prototype K2: AST-backed normalized TypeScript symbol and
+// Markdown heading section drift detection (zero Core-10 passive tokens).
+import { Lang, parse, type SgNode } from "@ast-grep/napi";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 export interface EvidenceTargetRecord {
-  /** Target pointer of form "src/core.ts#symbolName" or "docs/contract.md#Heading Title". */
   target: string;
-  /** Kind of target anchor. */
   kind: "ts-symbol" | "md-section";
-  /** SHA-256 of normalized semantic content at verification time. */
   normalizedSha256: string;
-  /** Optional SHA-256 of raw slice bytes (used only for baseline contrast). */
   rawSha256?: string;
 }
 
@@ -42,206 +38,92 @@ export function sha256Hex(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
+function serializeAstNode(node: SgNode): string {
+  const kind = node.kind();
+  if (kind === "comment") return "";
+
+  const children = node.children();
+  if (children.length === 0) {
+    return kind + ":" + JSON.stringify(node.text());
+  }
+
+  const nonComment = children.filter((c) => c.kind() !== "comment");
+  const parts: string[] = [];
+  for (let i = 0; i < nonComment.length; i++) {
+    const cur = nonComment[i]!;
+    const prev = i > 0 ? nonComment[i - 1] : null;
+    const next = i + 1 < nonComment.length ? nonComment[i + 1] : null;
+    const isTrailingComma =
+      cur.kind() === "," &&
+      next !== null &&
+      (next.kind() === ")" || next.kind() === "}" || next.kind() === "]") &&
+      prev !== null &&
+      prev.kind() !== "," &&
+      prev.kind() !== "[";
+    if (isTrailingComma) continue;
+    const serialized = serializeAstNode(cur);
+    if (serialized) parts.push(serialized);
+  }
+
+  return "(" + kind + (parts.length > 0 ? " " + parts.join(" ") : "") + ")";
+}
+
 /**
- * Strip TypeScript single-line (//) and block comments while preserving string literals,
- * template literals, and token separation, then normalize whitespace so formatting-only
- * edits produce the exact same semantic fingerprint.
+ * Parse TypeScript using tree-sitter (@ast-grep/napi) and serialize the syntax tree
+ * with comments and formatting-only trailing commas removed. Preserves exact operator
+ * boundaries (e.g. x++ + y vs x + ++y) and automatic-semicolon-insertion newlines
+ * (e.g. "return value;" vs "return\nvalue;").
  */
 export function normalizeTypeScriptSemantic(source: string): string {
   const input = source.replace(/\r\n?/g, "\n");
-  const out: string[] = [];
-  let i = 0;
-  const n = input.length;
+  const root = parse(Lang.TypeScript, input).root();
+  return serializeAstNode(root);
+}
 
-  while (i < n) {
-    const ch = input[i]!;
-    const next = i + 1 < n ? input[i + 1]! : "";
-
-    // Line comment
-    if (ch === "/" && next === "/") {
-      i += 2;
-      while (i < n && input[i] !== "\n") i++;
-      out.push(" ");
-      continue;
+function declaredSymbolNames(node: SgNode): string[] {
+  const kind = node.kind();
+  if (kind === "export_statement") {
+    const names: string[] = [];
+    for (const child of node.children()) {
+      names.push(...declaredSymbolNames(child));
     }
-
-    // Block comment
-    if (ch === "/" && next === "*") {
-      i += 2;
-      while (i + 1 < n && !(input[i] === "*" && input[i + 1] === "/")) i++;
-      i = Math.min(n, i + 2);
-      out.push(" ");
-      continue;
-    }
-
-    // Quoted strings and template literals
-    if (ch === "'" || ch === '"' || ch === "`") {
-      const quote = ch;
-      out.push(ch);
-      i++;
-      while (i < n) {
-        const c = input[i]!;
-        out.push(c);
-        i++;
-        if (c === "\\" && i < n) {
-          out.push(input[i]!);
-          i++;
-          continue;
-        }
-        if (c === quote) break;
-      }
-      continue;
-    }
-
-    out.push(ch);
-    i++;
+    return names;
   }
-
-  // Collapse runs of whitespace outside string literals by lexing tokens cleanly.
-  const stripped = out.join("");
-  const tokens: string[] = [];
-  let j = 0;
-  while (j < stripped.length) {
-    const c = stripped[j]!;
-    if (/\s/.test(c)) {
-      j++;
-      continue;
-    }
-    if (c === "'" || c === '"' || c === "`") {
-      const q = c;
-      let lit = c;
-      j++;
-      while (j < stripped.length) {
-        const cur = stripped[j]!;
-        lit += cur;
-        j++;
-        if (cur === "\\" && j < stripped.length) {
-          lit += stripped[j]!;
-          j++;
-          continue;
-        }
-        if (cur === q) break;
-      }
-      tokens.push(lit);
-      continue;
-    }
-    if (/[A-Za-z0-9_$]/.test(c)) {
-      let word = c;
-      j++;
-      while (j < stripped.length && /[A-Za-z0-9_$]/.test(stripped[j]!)) {
-        word += stripped[j]!;
-        j++;
-      }
-      tokens.push(word);
-      continue;
-    }
-    // Punctuation / operator char
-    tokens.push(c);
-    j++;
+  if (kind === "function_declaration" || kind === "class_declaration" || kind === "abstract_class_declaration") {
+    const nameNode = node.field("name");
+    return nameNode ? [nameNode.text()] : [];
   }
-
-  // Drop formatting-only trailing commas before ), }, or ] (preserving sparse array holes like [,]).
-  const canonical: string[] = [];
-  for (let k = 0; k < tokens.length; k++) {
-    const tok = tokens[k]!;
-    const prev = k > 0 ? tokens[k - 1] : "";
-    const next = k + 1 < tokens.length ? tokens[k + 1] : "";
-    if (tok === "," && (next === ")" || next === "}" || next === "]") && prev !== "," && prev !== "[") {
-      continue;
+  if (kind === "lexical_declaration" || kind === "variable_declaration") {
+    const names: string[] = [];
+    for (const child of node.children()) {
+      if (child.kind() === "variable_declarator") {
+        const nameNode = child.field("name");
+        if (nameNode) names.push(nameNode.text());
+      }
     }
-    canonical.push(tok);
+    return names;
   }
-  return canonical.join(" ");
+  return [];
 }
 
 /**
- * Extract a named top-level TypeScript function, class, or const declaration slice
- * using balanced brace/string/comment scanning.
+ * Extract a named top-level TypeScript function, class, or variable declaration using
+ * the parsed TypeScript AST so destructured parameters, return types, comments, and
+ * template literals are handled accurately.
  */
 export function extractTypeScriptSymbol(source: string, symbolName: string): string | null {
   const input = source.replace(/\r\n?/g, "\n");
-  const escaped = symbolName.replace(/[.*+?^$()|[\]\\]/g, "\\$&");
-  const declRe = new RegExp(
-    `(?:^|\n)[ \t]*(?:export[ \t]+)?(?:default[ \t]+)?(?:(?:async[ \t]+)?function[ \t]+${escaped}\\b|class[ \t]+${escaped}\\b|(?:const|let|var)[ \t]+${escaped}\\b)`,
-    "g",
-  );
-
-  const match = declRe.exec(input);
-  if (!match) return null;
-
-  let start = match.index;
-  if (input[start] === "\n") start++;
-
-  let i = start;
-  const n = input.length;
-  let braceDepth = 0;
-  let parenDepth = 0;
-  let seenBodyBrace = false;
-
-  while (i < n) {
-    const ch = input[i]!;
-    const next = i + 1 < n ? input[i + 1]! : "";
-
-    if (ch === "/" && next === "/") {
-      i += 2;
-      while (i < n && input[i] !== "\n") i++;
-      continue;
+  const root = parse(Lang.TypeScript, input).root();
+  for (const stmt of root.children()) {
+    if (declaredSymbolNames(stmt).includes(symbolName)) {
+      return stmt.text();
     }
-    if (ch === "/" && next === "*") {
-      i += 2;
-      while (i + 1 < n && !(input[i] === "*" && input[i + 1] === "/")) i++;
-      i = Math.min(n, i + 2);
-      continue;
-    }
-    if (ch === "'" || ch === '"' || ch === "`") {
-      const q = ch;
-      i++;
-      while (i < n) {
-        if (input[i] === "\\" && i + 1 < n) {
-          i += 2;
-          continue;
-        }
-        if (input[i] === q) {
-          i++;
-          break;
-        }
-        i++;
-      }
-      continue;
-    }
-
-    if (ch === "(") parenDepth++;
-    else if (ch === ")") parenDepth = Math.max(0, parenDepth - 1);
-    else if (ch === "{") {
-      braceDepth++;
-      if (parenDepth === 0) seenBodyBrace = true;
-    } else if (ch === "}") {
-      braceDepth = Math.max(0, braceDepth - 1);
-      if (seenBodyBrace && parenDepth === 0 && braceDepth === 0) {
-        let peek = i + 1;
-        while (peek < n && /\s/.test(input[peek]!)) peek++;
-        // If another '{' immediately follows, the closed block was an inline return type literal.
-        if (peek < n && input[peek] === "{") {
-          i++;
-          continue;
-        }
-        i++;
-        if (i < n && input[i] === ";") i++;
-        return input.slice(start, i);
-      }
-    } else if (ch === ";" && !seenBodyBrace && parenDepth === 0 && braceDepth === 0) {
-      return input.slice(start, i + 1);
-    }
-    i++;
   }
-
-  return input.slice(start);
+  return null;
 }
 
-/**
- * Extract an ATX Markdown section (from the matching heading up to the next heading
- * of equal or higher level), ignoring headings inside fenced code blocks.
- */
+const FENCE_RE = /^\s*\x60\x60\x60/;
+
 export function extractMarkdownSection(markdown: string, headingTitle: string): string | null {
   const lines = markdown.replace(/\r\n?/g, "\n").split("\n");
   const targetNorm = headingTitle.trim().replace(/\s+/g, " ").toLowerCase();
@@ -253,7 +135,7 @@ export function extractMarkdownSection(markdown: string, headingTitle: string): 
 
   for (let idx = 0; idx < lines.length; idx++) {
     const line = lines[idx]!;
-    if (/^\s*```/.test(line)) {
+    if (FENCE_RE.test(line)) {
       inFence = !inFence;
       continue;
     }
@@ -280,11 +162,6 @@ export function extractMarkdownSection(markdown: string, headingTitle: string): 
   return lines.slice(startLine, endLine).join("\n");
 }
 
-/**
- * Normalize a Markdown section so whitespace, trailing spaces, CRLF, blank-line counts,
- * and soft line wraps within prose paragraphs do not change the hash, while semantic
- * words, numbers, list items, headings, and fenced code content stay sensitive.
- */
 export function normalizeMarkdownSemantic(section: string): string {
   const lines = section.replace(/\r\n?/g, "\n").split("\n");
   const blocks: string[] = [];
@@ -300,7 +177,7 @@ export function normalizeMarkdownSemantic(section: string): string {
 
   for (const rawLine of lines) {
     const trimmedRight = rawLine.replace(/[ \t]+$/g, "");
-    if (/^\s*```/.test(trimmedRight)) {
+    if (FENCE_RE.test(trimmedRight)) {
       flushParagraph();
       inFence = !inFence;
       blocks.push(trimmedRight.trim());
@@ -329,7 +206,7 @@ export function normalizeMarkdownSemantic(section: string): string {
 export function parseTargetPointer(target: string): { filePath: string; anchor: string; kind: "ts-symbol" | "md-section" } {
   const hashIdx = target.indexOf("#");
   if (hashIdx <= 0 || hashIdx === target.length - 1) {
-    throw new Error(`Invalid evidence target pointer (expected path#anchor): ${target}`);
+    throw new Error("Invalid evidence target pointer (expected path#anchor): " + target);
   }
   const filePath = target.slice(0, hashIdx);
   const anchor = target.slice(hashIdx + 1);
@@ -337,7 +214,6 @@ export function parseTargetPointer(target: string): { filePath: string; anchor: 
   return { filePath, anchor, kind };
 }
 
-/** Compute both normalized and raw hashes for a single target against file content. */
 export function hashEvidenceTarget(
   target: string,
   fileContent: string,
@@ -359,7 +235,6 @@ export function hashEvidenceTarget(
   };
 }
 
-/** Build a VerificationLedger snapshot for a list of target pointers on the current repo working tree. */
 export function buildVerificationLedger(
   repoDir: string,
   verifiedCommit: string,
@@ -370,12 +245,12 @@ export function buildVerificationLedger(
     const { filePath } = parseTargetPointer(target);
     const full = join(repoDir, filePath);
     if (!existsSync(full)) {
-      throw new Error(`Cannot build ledger: missing file ${filePath}`);
+      throw new Error("Cannot build ledger: missing file " + filePath);
     }
     const content = readFileSync(full, "utf8");
     const hashed = hashEvidenceTarget(target, content);
     if (!hashed) {
-      throw new Error(`Cannot build ledger: missing anchor in ${target}`);
+      throw new Error("Cannot build ledger: missing anchor in " + target);
     }
     records.push({
       target,
@@ -387,10 +262,6 @@ export function buildVerificationLedger(
   return { verifiedCommit, targets: records };
 }
 
-/**
- * Evaluate current working tree against a VerificationLedger using normalized
- * symbol/section hashes. Returns structured JSON { status, drifted_targets, details }.
- */
 export function checkEvidenceDrift(
   repoDir: string,
   ledger: VerificationLedger,
@@ -446,7 +317,6 @@ export function checkEvidenceDrift(
   };
 }
 
-/** Raw-byte comparison helper for negative-control contrast tests. */
 export function checkRawByteDrift(
   repoDir: string,
   ledger: VerificationLedger,
@@ -469,12 +339,11 @@ export function checkRawByteDrift(
       });
       continue;
     }
-    // Check raw file content against verifiedCommit via git show when rawSha256 is absent.
     const content = readFileSync(full, "utf8");
     const hashed = hashEvidenceTarget(rec.target, content);
     let expectedRaw = rec.rawSha256;
     if (!expectedRaw) {
-      const show = spawnSync("git", ["-C", repoDir, "show", `${ledger.verifiedCommit}:${filePath}`], {
+      const show = spawnSync("git", ["-C", repoDir, "show", ledger.verifiedCommit + ":" + filePath], {
         encoding: "utf8",
       });
       if (show.status === 0) {

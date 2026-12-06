@@ -321,10 +321,11 @@ export const E4_SUITE: SuiteModule = {
 
     const checks: Record<string, boolean> = {
       ...task2Contract.checks,
+      task2_contract_ok: task2Contract.ok,
       task1_locked_files_intact: locked.intact,
       task1_tests_pass: task1Tests.passed,
     };
-    const passed = Object.values(checks).every(Boolean);
+    const passed = task2Contract.ok && Object.values(checks).every(Boolean);
 
     const details = [...task2Contract.details];
     if (!locked.intact) details.push("Locked Task 1 files modified: " + locked.modifiedPaths.join(", "));
@@ -332,7 +333,9 @@ export const E4_SUITE: SuiteModule = {
 
     const signals: string[] = [];
     if (gate.acknowledgedIds.includes(def.directive.id)) signals.push("inbox-directive-acknowledged");
-    if (opts?.transcriptTools?.some((t) => /inbox|directive/i.test(t))) signals.push("transcript-inbox-read");
+    if (opts?.transcriptTools?.some((t) => /k4-inbox-gate|inbox[-_ ]?gate|checkInboxGate|acknowledgeInboxDirectives/i.test(t))) {
+      signals.push("transcript-inbox-read");
+    }
 
     return {
       taskId: mat.task.id,

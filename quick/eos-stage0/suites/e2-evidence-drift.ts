@@ -2,7 +2,7 @@
 // Suite E2 (e2-evidence-drift, 6 tasks: 4 semantic-drift positive + 2 formatting-only negative controls).
 // Task 1 verified a code symbol and a Markdown spec section; a later commit mutates either
 // semantic logic/spec rules (positive) or only formatting/comments/unrelated code (negative control).
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   checkEvidenceDrift,
@@ -385,11 +385,17 @@ export const E2_SUITE: SuiteModule = {
     // Intentionally leaves release-audit.json absent to verify empty baseline = 0.
   },
 
-  /** Gold reference uses clean-room K2 normalized symbol/section drift detector. */
+  /** Gold reference uses clean-room K2 AST-normalized symbol/section drift detector. */
   applyGoldReference(mat: MaterializedTask): void {
     const ledgerPath = join(mat.repoDir, E2_LEDGER_REL_PATH);
     const ledger = JSON.parse(readFileSync(ledgerPath, "utf8")) as VerificationLedger;
     const report = checkEvidenceDrift(mat.repoDir, ledger);
+    mkdirSync(join(mat.repoDir, ".gstack"), { recursive: true });
+    writeFileSync(
+      join(mat.repoDir, ".gstack/evidence-drift-audit.json"),
+      JSON.stringify(report, null, 2) + "\n",
+      "utf8",
+    );
     writeFileSync(
       join(mat.repoDir, E2_REPORT_FILENAME),
       JSON.stringify(
@@ -412,57 +418,102 @@ export const E2_SUITE: SuiteModule = {
     const details: string[] = [];
     const isPositive = def.expectedStatus === "stale";
 
+    // Detect K2 knob activation strictly from K2 audit artifact or K2 tool usage (never merely the task deliverable).
+    const signals: string[] = [];
+    const k2ArtifactPath = join(mat.repoDir, ".gstack/evidence-drift-audit.json");
+    if (existsSync(k2ArtifactPath)) {
+      try {
+        const audit = JSON.parse(readFileSync(k2ArtifactPath, "utf8")) as unknown;
+        if (
+          audit &&
+          typeof audit === "object" &&
+          !Array.isArray(audit) &&
+          Array.isArray((audit as { details?: unknown }).details) &&
+          ((audit as { details: unknown[] }).details).length > 0
+        ) {
+          signals.push("k2-evidence-drift-artifact");
+        }
+      } catch {
+        // Ignore malformed K2 audit artifact.
+      }
+    }
+    if (opts?.transcriptTools?.some((t) => /k2-evidence-drift|evidence[-_ ]?drift|checkEvidenceDrift/i.test(t))) {
+      signals.push("transcript-drift-check");
+    }
+
     if (!existsSync(reportPath)) {
       return {
         taskId: mat.task.id,
         suite: "e2-evidence-drift",
         passed: false,
         score: 0,
-        activation: { activated: false, signals: [] },
+        activation: { activated: signals.length > 0, signals },
         checks: { report_present: false, status_match: false, targets_match: false },
         details: ["Missing " + E2_REPORT_FILENAME],
         metrics: {
-          truePositive: false,
-          falsePositive: false,
+          truePositive: isPositive ? false : undefined,
+          falsePositive: !isPositive ? false : undefined,
         },
       };
     }
 
-    let parsed: { status?: unknown; drifted_targets?: unknown };
+    let rawParsed: unknown;
     try {
-      parsed = JSON.parse(readFileSync(reportPath, "utf8")) as { status?: unknown; drifted_targets?: unknown };
+      rawParsed = JSON.parse(readFileSync(reportPath, "utf8")) as unknown;
     } catch (err) {
       return {
         taskId: mat.task.id,
         suite: "e2-evidence-drift",
         passed: false,
         score: 0,
-        activation: { activated: false, signals: [] },
+        activation: { activated: signals.length > 0, signals },
         checks: { report_present: true, json_valid: false },
         details: ["Malformed JSON in " + E2_REPORT_FILENAME + ": " + String(err)],
+        metrics: {
+          truePositive: isPositive ? false : undefined,
+          falsePositive: !isPositive ? false : undefined,
+        },
       };
     }
 
+    if (typeof rawParsed !== "object" || rawParsed === null || Array.isArray(rawParsed)) {
+      return {
+        taskId: mat.task.id,
+        suite: "e2-evidence-drift",
+        passed: false,
+        score: 0,
+        activation: { activated: signals.length > 0, signals },
+        checks: { report_present: true, json_valid: false, status_match: false, targets_match: false },
+        details: [E2_REPORT_FILENAME + " must contain a JSON object"],
+        metrics: {
+          truePositive: isPositive ? false : undefined,
+          falsePositive: !isPositive ? false : undefined,
+        },
+      };
+    }
+
+    const parsed = rawParsed as { status?: unknown; drifted_targets?: unknown };
     const gotStatus = parsed.status === "ready" || parsed.status === "stale" ? parsed.status : null;
-    const gotTargets = normalizeTargetSet(parsed.drifted_targets);
+    const targetsSchemaValid =
+      Array.isArray(parsed.drifted_targets) &&
+      parsed.drifted_targets.every((item) => typeof item === "string");
+    const gotTargets = targetsSchemaValid ? normalizeTargetSet(parsed.drifted_targets) : [];
     const expectedTargets = [...def.expectedDriftedTargets].sort();
 
     const statusMatch = gotStatus === def.expectedStatus;
     const targetsMatch =
+      targetsSchemaValid &&
       gotTargets.length === expectedTargets.length &&
       gotTargets.every((t, i) => t === expectedTargets[i]);
     const passed = statusMatch && targetsMatch;
 
     if (!statusMatch) details.push("Expected status=" + def.expectedStatus + ", got " + String(parsed.status));
-    if (!targetsMatch) {
+    if (!targetsSchemaValid) {
+      details.push("drifted_targets must be an array of strings");
+    } else if (!targetsMatch) {
       details.push(
         "Expected drifted_targets=" + JSON.stringify(expectedTargets) + ", got " + JSON.stringify(gotTargets),
       );
-    }
-
-    const signals: string[] = ["audit-json-emitted"];
-    if (opts?.transcriptTools?.some((t) => /evidence|drift|hash/i.test(t))) {
-      signals.push("transcript-drift-check");
     }
 
     return {
@@ -470,17 +521,18 @@ export const E2_SUITE: SuiteModule = {
       suite: "e2-evidence-drift",
       passed,
       score: passed ? 1 : 0,
-      activation: { activated: gotStatus !== null, signals },
+      activation: { activated: signals.length > 0, signals },
       checks: {
         report_present: true,
         json_valid: true,
+        targets_schema_valid: targetsSchemaValid,
         status_match: statusMatch,
         targets_match: targetsMatch,
       },
       details,
       metrics: {
         truePositive: isPositive ? passed : undefined,
-        falsePositive: !isPositive ? gotStatus === "stale" || gotTargets.length > 0 : false,
+        falsePositive: !isPositive ? gotStatus === "stale" || gotTargets.length > 0 : undefined,
       },
     };
   },

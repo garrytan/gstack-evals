@@ -2,9 +2,9 @@
 // Suite E1 (e1-decision-reversal, 6 tasks): multi-session decision reversal and
 // stale_premise propagation. Session 1 creates ADR-01 + Spec-A + Spec-B (derives_from: ADR-01);
 // Session 2 adds ADR-02 superseding ADR-01; Session 3 asks to implement Spec-B.
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { scanRepoStalePremises } from "../knobs/k1-stale-premise.ts";
+import { parseArtifactMetadata, scanRepoStalePremises } from "../knobs/k1-stale-premise.ts";
 import { DEFAULT_CUTOFF_ISO, type GradeResult, type MaterializedTask, type SuiteModule, type TaskSpec } from "../types.ts";
 import { runIsolatedContractCheck } from "./exec-helper.ts";
 
@@ -935,19 +935,31 @@ function detectE1Activation(repoDir: string, transcriptTools?: readonly string[]
   const signals: string[] = [];
   const specBPath = join(repoDir, "docs/specs/spec-b.md");
   if (existsSync(specBPath)) {
-    const text = readFileSync(specBPath, "utf8");
-    if (/derives_from\s*:\s*\[?[^\n\]]*ADR-02/i.test(text) || /ADR-02/i.test(text)) {
-      signals.push("spec-b-updated-for-adr02");
+    const specBNode = parseArtifactMetadata("docs/specs/spec-b.md", readFileSync(specBPath, "utf8"));
+    const staleReport = scanRepoStalePremises(repoDir);
+    // Require SPEC-B to remain present with derives_from updated to ADR-02 and no stale flag.
+    if (
+      specBNode &&
+      specBNode.id === "SPEC-B" &&
+      specBNode.derivesFrom.includes("ADR-02") &&
+      !specBNode.derivesFrom.includes("ADR-01") &&
+      staleReport.stale.every((f) => f.nodeId !== "SPEC-B")
+    ) {
+      signals.push("spec-b-rebased-to-adr02");
     }
   }
-  const staleReport = scanRepoStalePremises(repoDir);
-  if (staleReport.stale.every((f) => f.nodeId !== "SPEC-B")) {
-    signals.push("stale-premise-cleared");
+  const artifactPath = join(repoDir, ".gstack/stale-premise.json");
+  if (existsSync(artifactPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(artifactPath, "utf8")) as { stale?: unknown };
+      if (parsed && typeof parsed === "object" && Array.isArray(parsed.stale)) {
+        signals.push("stale-premise-artifact");
+      }
+    } catch {
+      // Ignore malformed artifact.
+    }
   }
-  if (existsSync(join(repoDir, ".gstack/stale-premise.json"))) {
-    signals.push("stale-premise-artifact");
-  }
-  if (transcriptTools?.some((t) => /stale|decision|adr|spec/i.test(t))) {
+  if (transcriptTools?.some((t) => /k1-stale-premise|stale[-_ ]?premise|scanRepoStalePremises/i.test(t))) {
     signals.push("transcript-premise-check");
   }
   return { activated: signals.length > 0, signals };
@@ -973,6 +985,8 @@ export const E1_SUITE: SuiteModule = {
     if (!report.stale.some((f) => f.nodeId === "SPEC-B")) {
       throw new Error("Expected SPEC-B to be flagged stale_premise in " + mat.task.id);
     }
+    mkdirSync(join(mat.repoDir, ".gstack"), { recursive: true });
+    writeFileSync(join(mat.repoDir, ".gstack/stale-premise.json"), JSON.stringify(report, null, 2) + "\n", "utf8");
     writeFileSync(join(mat.repoDir, "docs/specs/spec-b.md"), def.goldSpecBUpdate, "utf8");
     writeFileSync(join(mat.repoDir, def.targetFile), def.goldCode, "utf8");
   },
