@@ -36,6 +36,7 @@ import {
   HillclimbGuardError,
   loadOvernightBudget,
   parseHillclimbTemplate,
+  releaseOvernightReservation,
   reserveOvernightStep,
   runGuardedHillclimbStep,
   saveOvernightBudget,
@@ -853,6 +854,41 @@ export async function runHillclimbTry(
       return { exit: dryExit, stepId, budgetPath, budget: currentBudget };
     }
 
+    const rowsBeforeCount = s.rows.length;
+    const reconcileFailedReservation = (): OvernightBudgetState | undefined => {
+      const rowsAfter = readLog(paths.log, paths.archive);
+      const added = rowsAfter.slice(rowsBeforeCount);
+      const hasPlanOrOutcome = added.some((r) => r.kind === "plan" || r.kind === "result" || r.kind === "incomplete");
+      if (!hasPlanOrOutcome) {
+        // Refused pre-spend before writing a plan row or starting any session: release cleanly for retry.
+        return withBudgetLock(budgetPath, () => {
+          const current = loadOvernightBudget(budgetPath, templatePolicy.overnight_cap_usd);
+          if (!Object.hasOwn(current.reservations ?? {}, stepId)) return current;
+          const next = releaseOvernightReservation(current, stepId);
+          saveOvernightBudget(budgetPath, next);
+          return next;
+        });
+      }
+      const inc = [...added].reverse().find((r) => r.kind === "incomplete" && r.try === s.next.n);
+      const leases = (inc?.leases as Array<{ held?: boolean; unknown_micros?: number | null }> | undefined) ?? [];
+      const spendKnown =
+        inc !== undefined &&
+        typeof inc.paid_micros === "number" &&
+        leases.every((l) => l.held !== true && (l.unknown_micros ?? 0) === 0);
+      if (spendKnown) {
+        const knownUsd = (inc!.paid_micros as number) / 1_000_000;
+        return withBudgetLock(budgetPath, () => {
+          const current = loadOvernightBudget(budgetPath, templatePolicy.overnight_cap_usd);
+          if (!Object.hasOwn(current.reservations ?? {}, stepId)) return current;
+          const next = settleOvernightStep(current, stepId, knownUsd, { allowOverrun: true });
+          saveOvernightBudget(budgetPath, next);
+          return next;
+        });
+      }
+      // Unsettled/held lease or crash without incomplete row: keep full reservation held fail-closed on disk.
+      return undefined;
+    };
+
     if (s.next.aa) {
       withBudgetLock(budgetPath, () => {
         const loaded = loadOvernightBudget(budgetPath, templatePolicy.overnight_cap_usd);
@@ -870,7 +906,14 @@ export async function runHillclimbTry(
 
       const tryExit = await runTryLocked(dir, args.tryArgs, deps, true);
       if (tryExit !== 0) {
-        return { exit: tryExit, stepId, budgetPath, error: "baseline seeding try 0 exited " + tryExit };
+        const reconciled = reconcileFailedReservation();
+        return {
+          exit: tryExit,
+          stepId,
+          budgetPath,
+          ...(reconciled ? { budget: reconciled } : {}),
+          error: "baseline seeding try 0 exited " + tryExit,
+        };
       }
 
       const rowsAfter = readLog(paths.log, paths.archive);
@@ -904,32 +947,50 @@ export async function runHillclimbTry(
     if (!args.extractMetrics) throw new HillclimbGuardError("candidate hillclimb try requires extractMetrics callback");
 
     let resultRow: LogRow | null = null;
-    const guarded = await runGuardedHillclimbStep({
-      budgetPath,
-      stepId,
-      stepBudget,
-      templatePolicy,
-      usedUnitIds: s.config.dev_slice.tasks,
-      holdoutLock: lock,
-      requireKnownDevUnits,
-      diffSummary: args.diffSummary,
-      best: args.best,
-      execute: async () => {
-        const tryExit = await runTryLocked(dir, args.tryArgs, deps, true);
-        if (tryExit !== 0) {
-          throw new Stop("E_TRY_INCOMPLETE", tryExit === 10 ? 10 : 2, "try " + s.next.n + " exited " + tryExit);
-        }
-        const rowsAfter = readLog(paths.log, paths.archive);
-        const found = [...rowsAfter].reverse().find((r) => r.kind === "result" && r.try === s.next.n) ?? null;
-        if (!found) {
-          throw new Stop("E_TRY_INCOMPLETE", 2, "try " + s.next.n + " completed without writing a result row");
-        }
-        resultRow = found;
-        const actualUsd = ((found.paid_micros as number | undefined) ?? 0) / 1_000_000;
-        const candidate = args.extractMetrics!(found);
-        return { candidate, actualUsd };
-      },
-    });
+    let tryExitLogged = false;
+    let guarded: GuardedHillclimbStepResult;
+    try {
+      guarded = await runGuardedHillclimbStep({
+        budgetPath,
+        stepId,
+        stepBudget,
+        templatePolicy,
+        usedUnitIds: s.config.dev_slice.tasks,
+        holdoutLock: lock,
+        requireKnownDevUnits,
+        diffSummary: args.diffSummary,
+        best: args.best,
+        execute: async () => {
+          const tryExit = await runTryLocked(dir, args.tryArgs, deps, true);
+          if (tryExit !== 0) {
+            tryExitLogged = true;
+            throw new Stop("E_TRY_INCOMPLETE", tryExit === 10 ? 10 : 2, "try " + s.next.n + " exited " + tryExit);
+          }
+          const rowsAfter = readLog(paths.log, paths.archive);
+          const found = [...rowsAfter].reverse().find((r) => r.kind === "result" && r.try === s.next.n) ?? null;
+          if (!found) {
+            throw new Stop("E_TRY_INCOMPLETE", 2, "try " + s.next.n + " completed without writing a result row");
+          }
+          resultRow = found;
+          const actualUsd = ((found.paid_micros as number | undefined) ?? 0) / 1_000_000;
+          const candidate = args.extractMetrics!(found);
+          return { candidate, actualUsd };
+        },
+      });
+    } catch (e) {
+      if (e instanceof Stop) {
+        const reconciled = reconcileFailedReservation();
+        if (!tryExitLogged) fail(deps, e.code, e.message, e.exit);
+        return {
+          exit: e.exit,
+          stepId,
+          budgetPath,
+          ...(reconciled ? { budget: reconciled } : {}),
+          error: e.message,
+        };
+      }
+      throw e;
+    }
 
     if (resultRow && (resultRow as LogRow).outcome === "keep") {
       if (guarded.decision.action === "keep") {

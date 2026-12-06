@@ -555,12 +555,31 @@ describe("deterministic VCR cassette record and replay", () => {
     const dir = makeTemp("bigint-and-merge");
     const cassettePath = join(dir, "large-ints.jsonl");
 
-    // Distinct >2^53 integer lexemes in JSON string bodies must keep distinct keys and preserve key-order canonicalization.
+    // Distinct >2^53 integers AND high-precision decimals in JSON string bodies must keep distinct keys and canonicalize key order.
     const kBig1 = computeVcrKey({ tool: "rpc", input: { body: '{"id":9007199254740993,"b":1}' } });
     const kBig2 = computeVcrKey({ tool: "rpc", input: { body: '{"id":9007199254740992,"b":1}' } });
     const kBig1Reordered = computeVcrKey({ tool: "rpc", input: { body: '{"b":1,"id":9007199254740993}' } });
     expect(kBig1.request_sha256).not.toBe(kBig2.request_sha256);
     expect(kBig1.request_sha256).toBe(kBig1Reordered.request_sha256);
+
+    const kDec1 = computeVcrKey({ tool: "rpc", input: { body: '{"amount":1.00000000000000001}' } });
+    const kDec2 = computeVcrKey({ tool: "rpc", input: { body: '{"amount":1.00000000000000002}' } });
+    expect(kDec1.request_sha256).not.toBe(kDec2.request_sha256);
+
+    // Relative pagination URLs carrying query secrets must be scrubbed cleanly without touching disk.
+    const relSecret = "synthetic-relative-url-secret";
+    const relPath = join(dir, "rel-url.jsonl");
+    const relRec = createVcrCassette({ path: relPath, mode: "record" });
+    await relRec.execute(
+      { tool: "fetch", input: { next: "/v1/results?api_key=" + relSecret + "&page=2#frag", num_headers: { KeepCase: 1 }, headers: [] } },
+      () => ({ status: 200, headers: {}, body: { next: "/v1/results?key=" + relSecret + "&page=3" }, latency_ms: 2 }),
+    );
+    const relDisk = readFileSync(relPath, "utf8");
+    expect(relDisk).not.toContain(relSecret);
+    expect(relDisk).toContain("/v1/results?page=2#frag");
+    expect(relDisk).toContain("/v1/results?page=3");
+    expect(relDisk).toContain('"KeepCase":1');
+    expect(relDisk).toContain('"headers":[]');
 
     // BigInt input values must hash deterministically without throwing JSON.stringify TypeError.
     const kBi1 = computeVcrKey({ tool: "rpc", input: { snowflake: 9007199254740993n } });

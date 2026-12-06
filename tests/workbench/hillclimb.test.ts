@@ -1016,11 +1016,114 @@ describe("review false-blocker hill-climber template and composed gate", () => {
     expect(out.at(-1)).toContain("current best " + KEEP_SHA);
 
     const logRows = readLog(loopPaths(loopDir).log, loopPaths(loopDir).archive);
+    expect(logRows.some((r) => r.kind === "correction" && r.hillclimb_action === "keep" && r.try === 1 && r.best_after === KEEP_SHA)).toBe(true);
     expect(logRows.some((r) => r.kind === "correction" && r.hillclimb_action === "revert" && r.try === 2 && r.best_after === KEEP_SHA)).toBe(true);
 
     // Graduate refuses reverted try 2 (only kept, non-reverted tries may graduate).
     expect(graduate(loopDir, 2, join(dir, "draft-try-2.md"), deps)).toBe(2);
     expect(err.at(-1)).toContain("auto-reverted by the hillclimb policy");
+
+    // Accepted try 1 passes the hillclimb guard check in graduate (only reaches MDD sizing because 6 holdout units < needed;
+    // a loop with enough holdout units graduates exit 0 cleanly, verified below).
+    expect(graduate(loopDir, 1, join(dir, "draft-try-1.md"), deps)).toBe(2);
+    expect(err.at(-1)).toStartWith("E_LOOP_GRADUATE_MDD");
+
+    // Pre-spend refusal (transient pin/port busy before writing plan row) releases reservation cleanly for same-stepId retry.
+    const preSpendBudgetBefore = loadOvernightBudget(budgetPath, 150);
+    let failPreflight = true;
+    const retryDeps: LoopDeps = {
+      ...deps,
+      runner: () => ({
+        ...fakeRunner,
+        preflight: () => (failPreflight ? "transient port busy" : null),
+      }),
+    };
+    const transientRes = await runHillclimbTry(
+      loopDir,
+      {
+        tryArgs: { skill_sha: "e".repeat(40), plan: PLAN },
+        stepId: "ops-transient-retry",
+        holdoutLock: split.lock,
+        diffSummary: { files: [{ path: "review/SKILL.md", added: 2, deleted: 1 }], knobs: 1 },
+        best: keptMetrics,
+        extractMetrics: () => keptMetrics,
+      },
+      retryDeps,
+    );
+    expect(transientRes.exit).toBe(2);
+    const afterTransient = loadOvernightBudget(budgetPath, 150);
+    expect(afterTransient.activeReservedUsd).toBe(0);
+    expect(afterTransient.spentUsd).toBe(preSpendBudgetBefore.spentUsd);
+    expect(afterTransient.settledSteps?.["ops-transient-retry"]).toBeUndefined();
+    failPreflight = false;
+
+    // Positive graduation test on a 100-unit split (30 holdout units) proving accepted hillclimb try 1 graduates exit 0.
+    const bigUnits = Array.from({ length: 100 }, (_, i) => "garrytan/gstack#" + (2000 + i) + "@" + sha256("big" + i).slice(0, 12));
+    const bigSplit = lockHoldoutSplit(bigUnits, { holdoutFraction: 0.3, seed: "r149-grad-pass-seed" });
+    const bigDev = bigSplit.devUnitIds.slice(0, 14);
+    const bigSubLock = lockHoldoutSplit([...bigDev, ...bigSplit.holdoutUnitIds], {
+      holdoutFraction: 30 / 44,
+      seed: "r149-grad-pass-seed",
+    });
+    const bigPolicy = parseHillclimbTemplate({
+      ...template,
+      hillclimb: { ...template.hillclimb, holdout_fraction: bigSubLock.lock.holdout_fraction, split_seed: "r149-grad-pass-seed" },
+    });
+    const bigCfg = {
+      ...loopConfig({
+        loop_id: "hc-ops-grad",
+        ledger: { item: "loop-hc-ops-grad" },
+        models: [{ id: "m1", host: "claude" }],
+        runner: { ...baseCfg.runner, units: bigSubLock.devUnitIds } as LoopConfig["runner"],
+        per_try_cap_usd: 35,
+        session_allowance_usd: 3.5,
+        smoke_session_usd: 1.0,
+        baseline_seeding: "per-arm",
+        decision: { min_effect: 0.4, sd_conservative: 0.3, keep: "per-model" },
+        dev_slice: { tasks: bigSubLock.devUnitIds, task_digests: bigSubLock.lock.dev_unit_digests },
+        heldout_slice: { tasks: bigSubLock.lock.holdout_count, task_digests: bigSubLock.lock.holdout_unit_digests },
+      }),
+      hillclimb: bigPolicy,
+    };
+    recordApproval(record, {
+      action: "init",
+      item: bigCfg.ledger.item,
+      cap_micros: 150 * 1_000_000,
+      quotes: [bigCfg.approval],
+      admission: "warn",
+    });
+    const bigCfgPath = join(dir, "big-loop.json");
+    writeFileSync(bigCfgPath, JSON.stringify(bigCfg));
+    expect(openLoop(bigCfgPath, join(dir, "loops"), deps)).toBe(0);
+    const bigLoopDir = join(dir, "loops", bigCfg.skill.name, bigCfg.loop_id);
+    expect(
+      (
+        await runHillclimbTry(
+          bigLoopDir,
+          { tryArgs: { skill_sha: BASE_SHA, plan: "how noisy is one try|sets noise floor|keep if delta > noise" }, holdoutLock: bigSubLock.lock },
+          deps,
+        )
+      ).exit,
+    ).toBe(0);
+    expect(
+      (
+        await runHillclimbTry(
+          bigLoopDir,
+          {
+            tryArgs: { skill_sha: KEEP_SHA, plan: PLAN },
+            stepId: "big-try-1",
+            holdoutLock: bigSubLock.lock,
+            diffSummary: { files: [{ path: "review/SKILL.md", added: 8, deleted: 2 }], knobs: 1 },
+            best: best0,
+            extractMetrics: () => keptMetrics,
+          },
+          deps,
+        )
+      ).exit,
+    ).toBe(0);
+    const gradDraft = join(dir, "grad-try-1.md");
+    expect(graduate(bigLoopDir, 1, gradDraft, deps)).toBe(0);
+    expect(existsSync(gradDraft)).toBe(true);
 
     // Duplicate stepId is refused fail-closed before running any sessions.
     const NEXT_SHA = "c".repeat(40);

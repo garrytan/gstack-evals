@@ -48,6 +48,11 @@ export interface SandboxHygieneOptions {
   allowUninitializedGitlinks?: boolean;
   /** Skip the git fsck --unreachable check when a caller already ran it (default false). */
   skipUnreachableCheck?: boolean;
+  /**
+   * Optional predicate allowing explicitly verified skip-worktree ('S') paths (for example
+   * pre-stripped executable config files in review units). Never applies to assume-unchanged bits.
+   */
+  allowedSkipWorktreePath?: (repoRelPath: string) => boolean;
 }
 
 export interface PostCutoffCommit {
@@ -104,7 +109,33 @@ export interface SandboxSanitizeResult {
 const ISO_WITH_TZ =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|([+-])(\d{2}):(\d{2}))$/;
 const HTTP_EXTRA_HEADER_REGEXP = "^http\\.(.+\\.)?extraheader$";
-const UNSAFE_LOCAL_CONFIG_REGEXP = "^(filter\\..+\\.(clean|smudge|process)|diff\\..+\\.textconv|core\\.sshcommand)$";
+const UNSAFE_LOCAL_CONFIG_REGEXP =
+  "^(filter\\..+\\.(clean|smudge|process)|diff\\..+\\.textconv|core\\.(sshcommand|fsmonitor|fsmonitorhookversion|hookspath)|include\\.path|includeif\\..+\\.path|extensions\\.worktreeconfig)$";
+
+function redactGitConfigKey(key: string): string {
+  return key.replace(/(:\/\/)([^/@\s]+@)/g, "$1[REDACTED]@");
+}
+
+/**
+ * Parses `git config --includes --show-scope --name-only --get-regexp` output, dropping only
+ * `command`-scope keys (our own `-c core.hooksPath=/dev/null -c core.fsmonitor=false` flags)
+ * while preserving every repo-local, worktree, and include.path/includeIf key.
+ */
+function parseScopedConfigKeys(stdout: string): string[] {
+  const keys: string[] = [];
+  for (const line of nonEmptyLines(stdout)) {
+    const tab = line.indexOf("\t");
+    if (tab === -1) {
+      keys.push(line.trim());
+      continue;
+    }
+    const scope = line.slice(0, tab).trim().toLowerCase();
+    const key = line.slice(tab + 1).trim();
+    if (scope === "command" || !key) continue;
+    keys.push(key);
+  }
+  return [...new Set(keys)].sort();
+}
 const LEFTOVER_STATE_FILES = [
   "FETCH_HEAD",
   "ORIG_HEAD",
@@ -442,10 +473,11 @@ export function auditSandboxRepo(repoDir: string, opts: SandboxHygieneOptions = 
     if (details.remotes.length) problems.push("upstream git remotes configured: " + details.remotes.join(", "));
   }
 
-  // Inspect only key names (never values) to catch lingering remote.* or tracking config entries.
-  const remoteCfg = runGit(root, ["config", "--local", "--name-only", "--get-regexp", "^(remote\\.|branch\\..+\\.(remote|merge|pushremote)$)"], { readonly: true });
+  // Inspect effective repo config (including include.path/includeIf/config.worktree; global and system
+  // configs are neutralized by GIT_CONFIG_NOSYSTEM=1 and GIT_CONFIG_GLOBAL=/dev/null), key names only.
+  const remoteCfg = runGit(root, ["config", "--includes", "--show-scope", "--name-only", "--get-regexp", "^(remote\\.|branch\\..+\\.(remote|merge|pushremote)$)"], { readonly: true });
   if (remoteCfg.status === 0) {
-    details.remoteConfigKeys = [...new Set(nonEmptyLines(remoteCfg.stdout))].sort();
+    details.remoteConfigKeys = [...new Set(parseScopedConfigKeys(remoteCfg.stdout).map(redactGitConfigKey))].sort();
     if (details.remoteConfigKeys.length) {
       problems.push("remote/tracking git config keys present: " + details.remoteConfigKeys.join(", "));
     }
@@ -453,10 +485,10 @@ export function auditSandboxRepo(repoDir: string, opts: SandboxHygieneOptions = 
     problems.push("git config remote key check failed: " + firstErrorLine(remoteCfg.stderr));
   }
 
-  // Inspect only key names (never values) to catch http.extraHeader / http.<url>.extraHeader auth headers.
-  const extraHeaderCfg = runGit(root, ["config", "--local", "--name-only", "--get-regexp", HTTP_EXTRA_HEADER_REGEXP], { readonly: true });
+  // Inspect only key names (never values) and redact any URL userinfo embedded in http.<url>.extraHeader keys.
+  const extraHeaderCfg = runGit(root, ["config", "--includes", "--show-scope", "--name-only", "--get-regexp", HTTP_EXTRA_HEADER_REGEXP], { readonly: true });
   if (extraHeaderCfg.status === 0) {
-    details.extraHeaderConfigKeys = [...new Set(nonEmptyLines(extraHeaderCfg.stdout))].sort();
+    details.extraHeaderConfigKeys = [...new Set(parseScopedConfigKeys(extraHeaderCfg.stdout).map(redactGitConfigKey))].sort();
     if (details.extraHeaderConfigKeys.length) {
       problems.push("http extraHeader git config keys present: " + details.extraHeaderConfigKeys.join(", "));
     }
@@ -464,10 +496,10 @@ export function auditSandboxRepo(repoDir: string, opts: SandboxHygieneOptions = 
     problems.push("git config http extraHeader key check failed: " + firstErrorLine(extraHeaderCfg.stderr));
   }
 
-  // Inspect only key names (never values) for executable local git filters/textconv/sshCommand before running git status.
-  const unsafeCfg = runGit(root, ["config", "--local", "--name-only", "--get-regexp", UNSAFE_LOCAL_CONFIG_REGEXP], { readonly: true });
+  // Inspect only key names (never values) for executable git filters/textconv/fsmonitor/hooks/includes before git status.
+  const unsafeCfg = runGit(root, ["config", "--includes", "--show-scope", "--name-only", "--get-regexp", UNSAFE_LOCAL_CONFIG_REGEXP], { readonly: true });
   if (unsafeCfg.status === 0) {
-    details.unsafeConfigKeys = [...new Set(nonEmptyLines(unsafeCfg.stdout))].sort();
+    details.unsafeConfigKeys = [...new Set(parseScopedConfigKeys(unsafeCfg.stdout).map(redactGitConfigKey))].sort();
     if (details.unsafeConfigKeys.length) {
       problems.push("unsafe executable local git config keys present: " + details.unsafeConfigKeys.join(", "));
     }
@@ -567,8 +599,12 @@ export function auditSandboxRepo(repoDir: string, opts: SandboxHygieneOptions = 
     for (const entry of lsFilesV.stdout.split("\0")) {
       if (entry.length < 2 || entry[1] !== " ") continue;
       const tag = entry[0]!;
-      if (tag === "S" || (tag >= "a" && tag <= "z")) {
-        masked.push(entry.slice(2));
+      const relPath = entry.slice(2);
+      if (tag === "S") {
+        if (opts.allowedSkipWorktreePath?.(relPath) === true) continue;
+        masked.push(relPath);
+      } else if (tag >= "a" && tag <= "z") {
+        masked.push(relPath);
       }
     }
     details.maskedIndexFiles = [...new Set(masked)].sort();
@@ -577,9 +613,9 @@ export function auditSandboxRepo(repoDir: string, opts: SandboxHygieneOptions = 
     }
   }
 
-  // Only run git status when no untrusted executable local filter/textconv config keys exist.
+  // Only run git status when no untrusted executable filter/textconv/fsmonitor/include config keys exist.
   if (details.unsafeConfigKeys.length === 0) {
-    const trackedStatus = runGit(root, ["status", "--porcelain", "--untracked-files=no"], { readonly: true });
+    const trackedStatus = runGit(root, ["status", "--porcelain", "--untracked-files=no", "--ignore-submodules=all"], { readonly: true });
     if (trackedStatus.status !== 0) {
       problems.push("git status check failed: " + firstErrorLine(trackedStatus.stderr));
     } else {
@@ -752,13 +788,14 @@ export function sanitizeSandboxRepo(repoDir: string, opts: SandboxHygieneOptions
     }
   }
 
-  // 1b. Strip http.extraHeader and http.<url>.extraHeader git config keys.
+  // 1b. Strip http.extraHeader and http.<url>.extraHeader git config keys (keeping raw URL keys private).
   const removedExtraHeaderKeys: string[] = [];
   const extraHeaderCfg = runGit(root, ["config", "--local", "--name-only", "--get-regexp", HTTP_EXTRA_HEADER_REGEXP], { readonly: true });
   if (extraHeaderCfg.status === 0) {
-    for (const key of [...new Set(nonEmptyLines(extraHeaderCfg.stdout))]) {
-      need(["config", "--local", "--unset-all", "--", key], "unset " + key);
-      removedExtraHeaderKeys.push(key);
+    for (const rawKey of [...new Set(nonEmptyLines(extraHeaderCfg.stdout))]) {
+      const redacted = redactGitConfigKey(rawKey);
+      need(["config", "--local", "--unset-all", "--", rawKey], "unset " + redacted);
+      removedExtraHeaderKeys.push(redacted);
     }
   } else if (extraHeaderCfg.status !== 1) {
     throw new SandboxHygieneError(["git config http extraHeader key check failed: " + firstErrorLine(extraHeaderCfg.stderr)]);

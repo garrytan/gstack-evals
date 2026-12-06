@@ -388,14 +388,36 @@ describe("sandbox leak hygiene audit and sanitization", () => {
     gitIn(repoDir, ["checkout", "--", "src.ts"]);
     expect(auditSandboxRepo(repoDir, { cutoffIso }).ok).toBe(true);
 
-    // Untrusted local filter.*.clean fails closed WITHOUT executing the filter command during audit.
-    const filterMarker = join(makeTemp("filter-marker"), "ran");
+    // URL userinfo inside http.<url>.extraHeader must be redacted from audit diagnostics and cleanup results.
+    const urlSecret = "synthetic-url-userinfo-secret";
+    gitIn(repoDir, ["config", "--local", "http.https://bot:" + urlSecret + "@example.invalid.extraHeader", "X-Auth: x"]);
+    const urlAudit = auditSandboxRepo(repoDir, { cutoffIso });
+    expect(urlAudit.ok).toBe(false);
+    expect(urlAudit.problems.join("\n")).not.toContain(urlSecret);
+    expect(urlAudit.details.extraHeaderConfigKeys.join("\n")).not.toContain(urlSecret);
+    expect(urlAudit.details.extraHeaderConfigKeys).toContain("http.https://[REDACTED]@example.invalid.extraheader");
+    const urlSanitized = sanitizeSandboxRepo(repoDir, { cutoffIso });
+    expect(urlSanitized.removedExtraHeaderKeys.join("\n")).not.toContain(urlSecret);
+    expect(urlSanitized.removedExtraHeaderKeys).toContain("http.https://[REDACTED]@example.invalid.extraheader");
+    expect(auditSandboxRepo(repoDir, { cutoffIso }).ok).toBe(true);
+
+    // Untrusted include.path hiding filter.evil.clean + http.extraHeader and core.fsmonitor must fail closed
+    // WITHOUT executing the filter or fsmonitor command during audit.
+    const includeMarker = join(makeTemp("include-marker"), "ran");
+    writeFileSync(
+      join(repoDir, ".git", "evil.cfg"),
+      "[filter \"evil\"]\n\tclean = touch " + JSON.stringify(includeMarker) + " && cat\n[http]\n\textraHeader = X-Leak: 1\n",
+    );
     writeFileSync(join(repoDir, ".gitattributes"), "*.ts filter=evil\n");
-    gitIn(repoDir, ["config", "--local", "filter.evil.clean", "touch " + JSON.stringify(filterMarker) + " && cat"]);
-    const filterAudit = auditSandboxRepo(repoDir, { cutoffIso });
-    expect(filterAudit.ok).toBe(false);
-    expect(filterAudit.details.unsafeConfigKeys).toContain("filter.evil.clean");
-    expect(existsSync(filterMarker)).toBe(false);
+    gitIn(repoDir, ["config", "--local", "include.path", "evil.cfg"]);
+    gitIn(repoDir, ["config", "--local", "core.fsmonitor", "touch " + JSON.stringify(includeMarker)]);
+    const includeAudit = auditSandboxRepo(repoDir, { cutoffIso });
+    expect(includeAudit.ok).toBe(false);
+    expect(includeAudit.details.unsafeConfigKeys).toEqual(
+      expect.arrayContaining(["include.path", "filter.evil.clean", "core.fsmonitor"]),
+    );
+    expect(includeAudit.details.extraHeaderConfigKeys).toContain("http.extraheader");
+    expect(existsSync(includeMarker)).toBe(false);
   }, 30_000);
 });
 
@@ -501,6 +523,14 @@ describe("review unit repository hygiene integration", () => {
       cutoffIso: "",
     });
     expect(treeEmpty.problems.some((p) => p.includes("E_SANDBOX_HYGIENE"))).toBe(true);
+
+    // Tampering with core.fsmonitor or include.path in a unit repo must be caught BEFORE host git status runs.
+    const hostFsMarker = join(makeTemp("host-fsmonitor"), "ran");
+    gitIn(dest, ["config", "--local", "core.fsmonitor", "touch " + JSON.stringify(hostFsMarker)]);
+    const fsProblems = historyProblems(dest, built, { cutoffIso: "2025-07-01T00:00:00Z" });
+    expect(fsProblems.some((p) => p.includes("E_SANDBOX_HYGIENE") && p.includes("core.fsmonitor"))).toBe(true);
+    expect(existsSync(hostFsMarker)).toBe(false);
+    gitIn(dest, ["config", "--local", "--unset-all", "core.fsmonitor"]);
 
     // Tampering with a stash or nested .git is caught by historyProblems.
     writeFileSync(join(dest, "a.ts"), "export const a = 3;\n");
@@ -619,10 +649,14 @@ describe("keyless rig sandbox-hygiene probe and outbound internet kill verifier"
     expect(unknownFlag.ok).toBe(false);
     expect(unknownFlag.problems.some((p) => p.includes("unrecognized Docker flag"))).toBe(true);
 
-    // --privileged=true, CAP_NET_ADMIN, CSV network specs, non-isolated gateway opt, and post-command bwrap flags fail closed.
+    // --privileged=true, CAP_NET_ADMIN, --use-api-socket, docker.sock mounts, CSV network specs, non-isolated gateway opt, and bwrap --args/post-command flags fail closed.
     expect(verifyOutboundInternetKillConfig({ dockerArgs: ["run", "--network=none", "--privileged=true", "img"] }).ok).toBe(false);
     expect(verifyOutboundInternetKillConfig({ dockerArgs: ["run", "--network=none", "--cap-add=CAP_NET_ADMIN", "img"] }).ok).toBe(false);
+    expect(verifyOutboundInternetKillConfig({ dockerArgs: ["run", "--network=none", "--use-api-socket", "img"] }).ok).toBe(false);
+    expect(verifyOutboundInternetKillConfig({ dockerArgs: ["run", "--network=none", "-v", "/var/run/docker.sock:/var/run/docker.sock", "img"] }).ok).toBe(false);
+    expect(verifyOutboundInternetKillConfig({ dockerArgs: ["run", "--network=none", "--mount=type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock", "img"] }).ok).toBe(false);
     expect(verifyOutboundInternetKillConfig({ dockerArgs: ["run", "--network=name=bridge,ip=10.0.0.2", "img"] }).ok).toBe(false);
+    expect(verifyOutboundInternetKillConfig({ bwrapArgs: ["--unshare-net", "--args", "3", "/bin/sh"] }).ok).toBe(false);
     expect(
       verifyOutboundInternetKillConfig({
         dockerArgs: ["run", "--network", "gse-trial-abc", "img"],

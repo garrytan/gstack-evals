@@ -214,6 +214,41 @@ class RawJsonNumber {
   constructor(readonly raw: string) {}
 }
 
+/** Normalizes a finite RFC-8259 numeric lexeme to canonical (sign, significant digits, base-10 exponent). */
+function normalizeDecimalLexeme(raw: string): { sign: string; sig: string; exp: number } | null {
+  const m = /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(raw);
+  if (!m) return null;
+  const sign = m[1]!;
+  const intPart = m[2]!;
+  const fracPart = m[3] ?? "";
+  const expPart = m[4] ? Number.parseInt(m[4], 10) : 0;
+  if (!Number.isFinite(expPart)) return null;
+  const combined = intPart + fracPart;
+  const strippedLeading = combined.replace(/^0+/, "");
+  if (!strippedLeading) {
+    return { sign: "", sig: "0", exp: 0 };
+  }
+  const strippedTrailing = strippedLeading.replace(/0+$/, "");
+  const trailingZeros = strippedLeading.length - strippedTrailing.length;
+  return {
+    sign,
+    sig: strippedTrailing,
+    exp: expPart - fracPart.length + trailingZeros,
+  };
+}
+
+function canRoundTripExactNumber(raw: string, num: number): boolean {
+  if (!Number.isFinite(num)) return false;
+  if (raw === "-0") return false;
+  if (INTEGER_LEXEME.test(raw)) {
+    return Number.isSafeInteger(num) && String(num) === raw;
+  }
+  const a = normalizeDecimalLexeme(raw);
+  const b = normalizeDecimalLexeme(num.toString());
+  if (!a || !b) return false;
+  return a.sign === b.sign && a.sig === b.sig && a.exp === b.exp;
+}
+
 /**
  * RFC-8259 JSON parser that preserves exact numeric lexemes for integers outside IEEE-754 safe
  * integer precision (> 2^53 - 1 or < -(2^53 - 1)) and non-finite magnitudes so scrubbing or
@@ -280,13 +315,7 @@ function parseJsonPreservingLargeInts(text: string): unknown {
     }
     const raw = text.slice(start, pos);
     const num = Number(raw);
-    if (INTEGER_LEXEME.test(raw)) {
-      if (!Number.isSafeInteger(num) || String(num) !== raw) {
-        return new RawJsonNumber(raw);
-      }
-      return num;
-    }
-    if (!Number.isFinite(num)) {
+    if (!canRoundTripExactNumber(raw, num)) {
       return new RawJsonNumber(raw);
     }
     return num;
@@ -449,13 +478,14 @@ export function canonicalJson(value: unknown): string {
   return JSON.stringify(String(value));
 }
 
+const HEADER_CONTAINER_KEY = /^(?:headers|(?:request|response|req|res|http|fetch|init)[-_]?headers)$/;
+
 function isHeaderContainerKey(key: string): boolean {
-  const lower = key.trim().toLowerCase();
-  return lower === "headers" || lower.endsWith("_headers") || lower.endsWith("-headers") || lower.endsWith("headers");
+  return HEADER_CONTAINER_KEY.test(key.trim().toLowerCase());
 }
 
 function isHeaderTupleArray(value: readonly unknown[]): value is ReadonlyArray<readonly [string, unknown]> {
-  return value.every((item) => Array.isArray(item) && item.length === 2 && typeof item[0] === "string");
+  return value.length > 0 && value.every((item) => Array.isArray(item) && item.length === 2 && typeof item[0] === "string");
 }
 
 function normalizeHeaderEntries(
@@ -525,6 +555,32 @@ function scrubStringValue(value: string, sortQueryParams: boolean): { value: str
       }
     } catch {
       // Leave unparseable URL-like strings for structured/header scrubbing below.
+    }
+  } else if (/^[^\s?#"'{[\]]+\?[^\s#"']*(?:#[^\s"']*)?$/.test(out)) {
+    const qIdx = out.indexOf("?");
+    const hashIdx = out.indexOf("#", qIdx + 1);
+    const basePart = out.slice(0, qIdx);
+    const queryPart = hashIdx === -1 ? out.slice(qIdx + 1) : out.slice(qIdx + 1, hashIdx);
+    const hashPart = hashIdx === -1 ? "" : out.slice(hashIdx);
+    const params = new URLSearchParams(queryPart);
+    const kept: Array<[string, string]> = [];
+    let relSecretRemoved = false;
+    for (const [k, v] of params.entries()) {
+      if (isSensitiveQueryParam(k)) {
+        relSecretRemoved = true;
+        continue;
+      }
+      kept.push([k, v]);
+    }
+    if (relSecretRemoved) secretChanged = true;
+    if (relSecretRemoved || (sortQueryParams && kept.length > 1)) {
+      if (sortQueryParams) {
+        kept.sort((a, b) => a[0].localeCompare(b[0]));
+      }
+      const rebuilt = new URLSearchParams();
+      for (const [k, v] of kept) rebuilt.append(k, v);
+      const qStr = rebuilt.toString();
+      out = basePart + (qStr ? "?" + qStr : "") + hashPart;
     }
   }
   const trimmed = out.trim();

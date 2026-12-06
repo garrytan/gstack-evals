@@ -85,13 +85,15 @@
   "hillclimb": {
     "target": "review-false-blocker-reduction",
     "overnight_cap_usd": 150,
+    "invocation": "Run via runHillclimbTry in src/workbench/ops.ts (bare compare try / runTry refuses unguarded non-dry-run tries on hillclimb loops).",
     "budget_plan": {
       "baseline_seeding_worst_usd": 112,
       "baseline_seeding_expected_usd": 96.8,
       "steady_state_step_cap_usd": 35,
       "cold_start_plus_one_step_worst_usd": 147,
       "warm_cache_max_steps_worst": 4,
-      "overnight_cap_usd": 150
+      "overnight_cap_usd": 150,
+      "smoke_session_usd_note": "Configured at $2.20/session (vs $2.22 observed mean) so 15 steady-state sessions ($33 expected) fit the $35 cap; above-average tries cap-stop cleanly rather than exceeding $150."
     },
     "holdout_fraction": 0.3,
     "split_seed": "FILL: private split seed held outside the repository",

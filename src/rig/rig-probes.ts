@@ -363,7 +363,6 @@ const DOCKER_RUN_BOOL_FLAGS = new Set([
   "--no-healthcheck",
   "-q",
   "--quiet",
-  "--use-api-socket",
 ]);
 
 const DOCKER_NET_CREATE_VALUE_FLAGS = new Set([
@@ -429,10 +428,6 @@ const BWRAP_FLAG_ARITY: Readonly<Record<string, number>> = {
   "--info-fd": 1,
   "--json-status-fd": 1,
   "--sync-fd": 1,
-  "--userns": 1,
-  "--userns2": 1,
-  "--pidns": 1,
-  "--args": 1,
   "--perms": 1,
   "--size": 1,
   "--overlay-src": 1,
@@ -495,6 +490,15 @@ export function verifyOutboundInternetKillConfig(spec: ContainerLaunchSpec): { o
         hasUnshareNet = true;
         continue;
       }
+      if (arg === "--args" || arg === "--userns" || arg === "--userns2" || arg === "--pidns") {
+        problems.push(
+          "bubblewrap launch spec uses " +
+            arg +
+            " (cannot prove fd-supplied arguments or namespace join do not re-share the network)",
+        );
+        if (i + 1 < bwrapArgs.length) i++;
+        continue;
+      }
       if (Object.hasOwn(BWRAP_FLAG_ARITY, arg)) {
         const arity = BWRAP_FLAG_ARITY[arg]!;
         if (i + arity >= bwrapArgs.length) {
@@ -541,6 +545,17 @@ export function verifyOutboundInternetKillConfig(spec: ContainerLaunchSpec): { o
     if (arg === "--" || !arg.startsWith("-")) break;
     if (arg === "--privileged") {
       problems.push("container launch spec passes --privileged");
+      continue;
+    }
+    if (arg === "--use-api-socket") {
+      problems.push("container launch spec passes --use-api-socket, exposing host Docker daemon");
+      continue;
+    }
+    if (arg.startsWith("--use-api-socket=")) {
+      const val = arg.slice("--use-api-socket=".length).trim().toLowerCase();
+      if (val !== "false" && val !== "0") {
+        problems.push("container launch spec passes " + arg + ", exposing host Docker daemon");
+      }
       continue;
     }
     if (arg.startsWith("--privileged=")) {
@@ -596,6 +611,10 @@ export function verifyOutboundInternetKillConfig(spec: ContainerLaunchSpec): { o
         problems.push("container launch spec flag " + JSON.stringify(arg) + " is missing a value");
         break;
       }
+      const nextVal = dockerArgs[i + 1]!;
+      if ((arg === "-v" || arg === "--volume" || arg === "--mount") && /docker\.sock/i.test(nextVal)) {
+        problems.push("container launch spec mounts Docker socket via " + arg + " (exposes host Docker daemon)");
+      }
       i++;
       continue;
     }
@@ -603,6 +622,9 @@ export function verifyOutboundInternetKillConfig(spec: ContainerLaunchSpec): { o
       continue;
     }
     if (arg.includes("=")) {
+      if ((arg.startsWith("-v=") || arg.startsWith("--volume=") || arg.startsWith("--mount=")) && /docker\.sock/i.test(arg)) {
+        problems.push("container launch spec mounts Docker socket via " + arg.split("=")[0] + " (exposes host Docker daemon)");
+      }
       // Single-token --flag=value cannot consume a following argv element, so continuing is safe.
       continue;
     }

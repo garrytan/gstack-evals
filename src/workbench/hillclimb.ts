@@ -182,6 +182,33 @@ export function reserveOvernightStep(
 }
 
 /**
+ * Releases an active reservation without recording spend or marking stepId settled.
+ * Only for steps refused pre-spend before any plan row or billable session was launched.
+ */
+export function releaseOvernightReservation(
+  budget: OvernightBudgetState,
+  stepId: string,
+): OvernightBudgetState {
+  const existing = budget.reservations ?? {};
+  const existingSettled = budget.settledSteps ?? {};
+  if (!Object.hasOwn(existing, stepId)) {
+    throw new HillclimbGuardError("cannot release unknown step reservation " + JSON.stringify(stepId));
+  }
+  const reservedMicros = toMicros(existing[stepId]!, "step reservation");
+  const activeMicros = toMicros(budget.activeReservedUsd, "activeReservedUsd");
+  const nextReservations = { ...existing };
+  delete nextReservations[stepId];
+  return {
+    capUsd: budget.capUsd,
+    spentUsd: budget.spentUsd,
+    activeReservedUsd: fromMicros(Math.max(0, activeMicros - reservedMicros)),
+    reservations: nextReservations,
+    settledSteps: { ...existingSettled },
+    ...(budget.holdoutLockSha256 ? { holdoutLockSha256: budget.holdoutLockSha256 } : {}),
+  };
+}
+
+/**
  * Settles a previously reserved step with its actual metered USD spend, releasing its reservation
  * and recording stepId in settledSteps so crash-retries are idempotent and never double-bill.
  */

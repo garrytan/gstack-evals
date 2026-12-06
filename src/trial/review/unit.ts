@@ -70,7 +70,11 @@ const lastLine = (text: string) => text.trim().split("\n").slice(-1)[0] ?? "";
 const GIT_ENV = { PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin", HOME: "/nonexistent", LANG: "C", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0" };
 
 function git(dir: string, args: readonly string[]): { status: number | null; stdout: string; stderr: string } {
-  const r = spawnSync("git", ["-C", dir, ...args], { encoding: "utf8", maxBuffer: 512 * 1024 * 1024, env: GIT_ENV });
+  const r = spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-C", dir, ...args], {
+    encoding: "utf8",
+    maxBuffer: 512 * 1024 * 1024,
+    env: GIT_ENV,
+  });
   return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? r.error?.message ?? "" };
 }
 
@@ -99,6 +103,56 @@ const unitAllowedRefs = (baseBranch: string, headBranch: string): string[] => [
   "refs/remotes/origin/HEAD",
 ];
 
+const STRIPPED_MCP_RE = /(^|\/)\.mcp\.json$/;
+const STRIPPED_SETTINGS_RE = /(^|\/)\.claude\/settings[^/]*\.json$/;
+const STRIPPED_EXEC_KEYS = new Set([
+  "hooks",
+  "permissions",
+  "statusLine",
+  "apiKeyHelper",
+  "awsAuthRefresh",
+  "awsCredentialExport",
+  "otelHeadersHelper",
+  "mcpServers",
+  "enableAllProjectMcpServers",
+  "enabledMcpjsonServers",
+]);
+
+/**
+ * Verifies that a skip-worktree ('S') file in a prepared review unit matches the pre-run executable
+ * config strip contract (.mcp.json removed, or .claude/settings*.json stripped of executable keys
+ * relative to HEAD) so no arbitrary file or unstripped config can hide behind skip-worktree.
+ */
+function isVerifiedStrippedConfigPath(dir: string, relPath: string): boolean {
+  const full = join(dir, relPath);
+  const st = lstatSync(full, { throwIfNoEntry: false });
+  if (STRIPPED_MCP_RE.test(relPath)) {
+    return st === undefined;
+  }
+  if (STRIPPED_SETTINGS_RE.test(relPath)) {
+    if (!st || !st.isFile() || st.isSymbolicLink()) return false;
+    const headBlob = git(dir, ["show", "HEAD:" + relPath]);
+    if (headBlob.status !== 0) return false;
+    try {
+      const headJson = JSON.parse(headBlob.stdout) as unknown;
+      const diskJson = JSON.parse(readFileSync(full, "utf8")) as unknown;
+      if (!headJson || typeof headJson !== "object" || Array.isArray(headJson)) return false;
+      if (!diskJson || typeof diskJson !== "object" || Array.isArray(diskJson)) return false;
+      const expected = Object.fromEntries(
+        Object.entries(headJson as Record<string, unknown>).filter(([k]) => !STRIPPED_EXEC_KEYS.has(k)),
+      );
+      const actual = diskJson as Record<string, unknown>;
+      for (const k of Object.keys(actual)) {
+        if (STRIPPED_EXEC_KEYS.has(k)) return false;
+      }
+      return JSON.stringify(actual) === JSON.stringify(expected);
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 /** Audits a prepared review unit repository against sandbox leak hygiene while preserving its merge-base refs. */
 export function verifyUnitRepoHygiene(
   dir: string,
@@ -108,6 +162,7 @@ export function verifyUnitRepoHygiene(
   const baseOpts = {
     allowedRefs: unitAllowedRefs(repo.base_branch, repo.head_branch),
     allowUninitializedGitlinks: true,
+    allowedSkipWorktreePath: (p: string) => isVerifiedStrippedConfigPath(dir, p),
     ...(opts?.skipUnreachableCheck ? { skipUnreachableCheck: true } : {}),
   };
   const hasRepoCutoff = repo.cutoff_iso !== undefined;
@@ -231,9 +286,12 @@ export function historyProblems(dir: string, repo: UnitRepo, opts?: { cutoffIso?
   }
   const diff = git(dir, [...DIFF, repo.base_branch + "...HEAD"]);
   if (diff.status !== 0 || sha(diff.stdout) !== repo.diff_sha256) problems.push("git diff " + repo.base_branch + "...HEAD is not the unit's diff");
-  const status = out(["status", "--porcelain"]);
-  if (status) problems.push("the working tree is not clean: " + status.split("\n").slice(0, 5).join(", "));
+  // Audit repo config/hygiene BEFORE running git status so untrusted filter/fsmonitor/include config cannot run on the host.
   const hygiene = verifyUnitRepoHygiene(dir, repo, { ...opts, skipUnreachableCheck: true });
+  if (hygiene.details.unsafeConfigKeys.length === 0) {
+    const status = out(["status", "--porcelain", "--ignore-submodules=all"]);
+    if (status) problems.push("the working tree is not clean: " + status.split("\n").slice(0, 5).join(", "));
+  }
   if (!hygiene.ok) {
     for (const problem of hygiene.problems) {
       const covered =
