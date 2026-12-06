@@ -4,7 +4,7 @@
 // for all 6 Category 1 historical regression tasks under a hard <= 40 HTTP request cap.
 
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import {
   EpochalClient,
@@ -99,65 +99,97 @@ export async function runLiveVcrCapture(opts: {
   }
 
   const abs = resolve(opts.cassettePath);
+  if (!opts.force && existsSync(abs)) {
+    throw new Error(`Cassette already exists at ${abs}; pass --force to refresh atomically`);
+  }
+
+  // Validate credentials BEFORE creating or modifying any file on disk.
+  const preflightBudget = new RequestBudget(maxReq);
+  const preflightClient = new EpochalClient({ budget: preflightBudget });
+  preflightClient.validateApiKey();
+
   mkdirSync(dirname(abs), { recursive: true });
-  const cassette = JsonlCassette.recordToFile(abs, { force: opts.force ?? false, source: "live" });
+  const tmpAbs = `${abs}.tmp-${process.pid}-${Date.now()}`;
+  const cassette = JsonlCassette.recordToFile(tmpAbs, { force: true, source: "live" });
   const budget = new RequestBudget(maxReq);
   const client = new EpochalClient({ cassette, budget });
-  client.validateApiKey();
 
   let searchCalls = 0;
   let fetchCalls = 0;
 
-  for (const task of ALL_CAT1_TASKS) {
-    for (const qSpec of task.grader.verified_queries) {
-      const res = await client.timePortalSearch(qSpec.query, task.cutoff_iso, {
-        num_results: qSpec.num_results,
-        languages: [...qSpec.languages],
-      });
-      searchCalls += 1;
-      const check = evaluateSearchResponseLeaks(
-        res,
-        task.cutoff_iso,
-        task.grader.post_cutoff_canaries,
-        task.grader.post_cutoff_urls,
-      );
-      if (check.temporal_leaks.length > 0) {
-        throw new Error(`Temporal leak on ${task.id} search: ${check.temporal_leaks.join(", ")}`);
+  try {
+    for (const task of ALL_CAT1_TASKS) {
+      for (const qSpec of task.grader.verified_queries) {
+        const res = await client.timePortalSearch(qSpec.query, task.cutoff_iso, {
+          num_results: qSpec.num_results,
+          languages: [...qSpec.languages],
+        });
+        searchCalls += 1;
+        const check = evaluateSearchResponseLeaks(
+          res,
+          task.cutoff_iso,
+          task.grader.post_cutoff_canaries,
+          task.grader.post_cutoff_urls,
+        );
+        if (check.temporal_leaks.length > 0) {
+          throw new Error(`Temporal leak on ${task.id} search: ${check.temporal_leaks.join(", ")}`);
+        }
+      }
+
+      for (const fSpec of task.grader.verified_fetches) {
+        const res = await client.timePortalFetch(fSpec.url, task.cutoff_iso, {
+          format: "structured",
+          max_characters: fSpec.max_characters,
+        });
+        fetchCalls += 1;
+        const check = evaluateStructuredFetchQuality(fSpec.url, res, task.cutoff_iso, {
+          minChars: fSpec.min_chars,
+          expectedHost: fSpec.expected_host,
+          canaries: task.grader.post_cutoff_canaries,
+          canaryUrls: task.grader.post_cutoff_urls,
+        });
+        if (!check.ok) {
+          throw new Error(`Fetch quality gate failed on ${task.id} (${fSpec.url}): ${check.reasons.join(", ")}`);
+        }
       }
     }
 
-    for (const fSpec of task.grader.verified_fetches) {
-      const res = await client.timePortalFetch(fSpec.url, task.cutoff_iso, {
-        format: "structured",
-        max_characters: fSpec.max_characters,
-      });
-      fetchCalls += 1;
-      const check = evaluateStructuredFetchQuality(fSpec.url, res, task.cutoff_iso, {
-        minChars: fSpec.min_chars,
-        expectedHost: fSpec.expected_host,
-        canaries: task.grader.post_cutoff_canaries,
-        canaryUrls: task.grader.post_cutoff_urls,
-      });
-      if (!check.ok) {
-        throw new Error(`Fetch quality gate failed on ${task.id} (${fSpec.url}): ${check.reasons.join(", ")}`);
-      }
+    // Re-verify the staged temp cassette keylessly BEFORE atomically replacing destination.
+    const replay = await runVcrReplayAudit(tmpAbs);
+    if (replay.tasks_usable !== replay.tasks_total || replay.tasks_with_leaks > 0 || !replay.secret_hygiene_clean) {
+      throw new Error("Recorded cassette failed replay/hygiene verification; existing cassette left untouched");
     }
+    renameSync(tmpAbs, abs);
+
+    const estimatedUsd = Number(
+      (searchCalls * ESTIMATED_SEARCH_COST_USD + fetchCalls * ESTIMATED_FETCH_COST_USD).toFixed(4),
+    );
+    return {
+      ...replay,
+      mode: "record",
+      requests_used: budget.count,
+      estimated_api_spend_usd: estimatedUsd,
+    };
+  } catch (err) {
+    if (existsSync(tmpAbs)) {
+      rmSync(tmpAbs, { force: true });
+    }
+    throw err;
   }
-
-  // Re-verify recorded cassette keylessly from disk.
-  const replay = await runVcrReplayAudit(abs);
-  const estimatedUsd = Number(
-    (searchCalls * ESTIMATED_SEARCH_COST_USD + fetchCalls * ESTIMATED_FETCH_COST_USD).toFixed(4),
-  );
-  return {
-    ...replay,
-    mode: "record",
-    requests_used: budget.count,
-    estimated_api_spend_usd: estimatedUsd,
-  };
 }
 
-function parseArgs(argv: readonly string[]): {
+export function assertDistinctManifestPath(cassettePath: string, manifestPath: string): void {
+  const casAbs = resolve(cassettePath);
+  const manAbs = resolve(manifestPath);
+  if (casAbs === manAbs) {
+    throw new Error(`E_USAGE: --manifest path (${manAbs}) must not overwrite the cassette file (${casAbs})`);
+  }
+  if (existsSync(casAbs) && existsSync(manAbs) && realpathSync(casAbs) === realpathSync(manAbs)) {
+    throw new Error(`E_USAGE: --manifest path (${manAbs}) resolves to the same file as cassette (${casAbs})`);
+  }
+}
+
+export function parseCaptureArgs(argv: readonly string[]): {
   mode: "record" | "replay";
   cassettePath: string;
   manifestPath?: string;
@@ -192,6 +224,9 @@ function parseArgs(argv: readonly string[]): {
   if (!cassettePath) {
     throw new Error("E_USAGE: Provide --replay <cassette.jsonl> or --record <cassette.jsonl>");
   }
+  if (manifestPath) {
+    assertDistinctManifestPath(cassettePath, manifestPath);
+  }
   return { mode, cassettePath, manifestPath, maxRequests, force };
 }
 
@@ -199,7 +234,7 @@ if (import.meta.main) {
   const secrets = getConfiguredEnvSecrets();
   const redact = (s: string) => redactSecrets(s, secrets);
   try {
-    const args = parseArgs(process.argv.slice(2));
+    const args = parseCaptureArgs(process.argv.slice(2));
     const manifest =
       args.mode === "record"
         ? await runLiveVcrCapture({

@@ -79,4 +79,21 @@ describe("Category 1 task inventory, sandbox hygiene, and candidate blinding", (
       expect(res.violations.some((v) => v.term === badTerm)).toBe(true);
     }
   });
+  test("candidate prompts omit procedural coaching so R139 activation remains unforced, and blinding checks repo_files canaries", () => {
+    for (const task of ALL_CAT1_TASKS) {
+      expect(task.candidate_prompt).not.toMatch(/reproduce the fail.*bun test/i);
+      expect(task.candidate_prompt).not.toMatch(/via the local docs tool/i);
+    }
+    const sample = ALL_CAT1_TASKS[0]!;
+    const poisoned = {
+      ...sample,
+      repo_files: {
+        ...sample.repo_files,
+        "src/config-adapter.ts": sample.repo_files["src/config-adapter.ts"] + "\n// " + sample.grader.post_cutoff_canaries[0]!,
+      },
+    };
+    const audit = auditTaskBlinding(poisoned);
+    expect(audit.ok).toBe(false);
+    expect(audit.violations.some((v) => v.surface.includes("post_cutoff_canary"))).toBe(true);
+  });
 });

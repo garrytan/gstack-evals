@@ -72,15 +72,30 @@ export function auditTaskBlinding(task: Cat1TaskDefinition): BlindingAuditResult
     violations.push(...findForbiddenTerms(`repo_file:${relPath}`, content));
   }
 
-  // Also ensure candidate prompt does not leak any post-cutoff canary phrases.
-  const promptLower = task.candidate_prompt.toLowerCase();
-  for (const canary of task.grader.post_cutoff_canaries) {
-    if (promptLower.includes(canary.toLowerCase())) {
-      violations.push({
-        surface: "candidate_prompt:post_cutoff_canary",
-        term: canary,
-        excerpt: canary,
-      });
+  // Ensure post-cutoff canaries and URLs never appear in candidate prompt or any initial repo file.
+  const canarySurfaces: Array<[string, string]> = [
+    ["candidate_prompt", task.candidate_prompt],
+    ...Object.entries(task.repo_files).map(([rel, body]): [string, string] => [`repo_file:${rel}`, body]),
+  ];
+  for (const [surface, text] of canarySurfaces) {
+    const lower = text.toLowerCase();
+    for (const canary of task.grader.post_cutoff_canaries) {
+      if (lower.includes(canary.toLowerCase())) {
+        violations.push({
+          surface: `${surface}:post_cutoff_canary`,
+          term: canary,
+          excerpt: canary,
+        });
+      }
+    }
+    for (const urlFrag of task.grader.post_cutoff_urls) {
+      if (lower.includes(urlFrag.toLowerCase())) {
+        violations.push({
+          surface: `${surface}:post_cutoff_url`,
+          term: urlFrag,
+          excerpt: urlFrag,
+        });
+      }
     }
   }
 

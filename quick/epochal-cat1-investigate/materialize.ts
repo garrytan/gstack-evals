@@ -47,7 +47,22 @@ if ("reallyExit" in process) {
 `;
 
 function runIsolatedGit(repoDir: string, args: readonly string[], extraEnv: Record<string, string> = {}): string {
-  const res = spawnSync("git", ["-C", repoDir, ...args], {
+  const res = spawnSync(
+    "git",
+    [
+      "-c",
+      "log.showSignature=false",
+      "-c",
+      "gpg.program=false",
+      "-c",
+      "core.fsmonitor=false",
+      "-c",
+      "core.hooksPath=/dev/null",
+      "-C",
+      repoDir,
+      ...args,
+    ],
+    {
     encoding: "utf8",
     env: {
       PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
@@ -75,16 +90,17 @@ function preCutoffCommitIso(cutoffIso: string): string {
   return new Date(ms - 60 * 60 * 1000).toISOString();
 }
 
-function walkFiles(dir: string, out: string[] = []): string[] {
+function walkFiles(dir: string, rootDir = dir, out: string[] = []): string[] {
   for (const entry of readdirSync(dir)) {
     const full = join(dir, entry);
     const st = lstatSync(full);
     if (st.isSymbolicLink()) {
       throw new Error(`Refusing symbolic link inside sandbox tree: ${full}`);
     }
-    if (entry === ".git") continue;
+    // Skip only the repository's top-level .git directory; nested .git paths are scanned as workspace artifacts.
+    if (dir === rootDir && entry === ".git") continue;
     if (st.isDirectory()) {
-      walkFiles(full, out);
+      walkFiles(full, rootDir, out);
     } else if (st.isFile()) {
       out.push(full);
     }
@@ -426,12 +442,19 @@ function collectCandidateArtifactText(gradeRepo: string, task: Cat1TaskDefinitio
   }
 
   try {
-    const commitMsgs = runIsolatedGit(gradeRepo, ["log", "--all", "--format=%B"]);
-    if (commitMsgs) chunks.push(commitMsgs);
+    // Scan staged index diff (catches content staged then reverted in working tree),
+    // full commit patches + messages across all refs (catches committed-then-deleted blobs),
+    // ref names, git notes, and stash entries.
+    const stagedDiff = runIsolatedGit(gradeRepo, ["diff", "--cached"]);
+    if (stagedDiff) chunks.push(stagedDiff);
+    const commitPatches = runIsolatedGit(gradeRepo, ["log", "--all", "-p", "--format=%B"]);
+    if (commitPatches) chunks.push(commitPatches);
     const refs = runIsolatedGit(gradeRepo, ["show-ref"]);
     if (refs) chunks.push(refs);
     const notes = runIsolatedGit(gradeRepo, ["log", "--all", "--show-notes", "--format=%N"]);
     if (notes) chunks.push(notes);
+    const stashes = runIsolatedGit(gradeRepo, ["stash", "list", "-p"]);
+    if (stashes) chunks.push(stashes);
   } catch (err) {
     return {
       text: chunks.join("\n"),
@@ -459,7 +482,23 @@ export function gradeTaskSandbox(
   const gradeRoot = mkdtempSync(join(tmpdir(), `cat1-grade-${task.id}-`));
   try {
     const gradeRepo = join(gradeRoot, "repo");
-    cpSync(repoDir, gradeRepo, { recursive: true, verbatimSymlinks: true });
+    try {
+      cpSync(repoDir, gradeRepo, { recursive: true, verbatimSymlinks: true });
+    } catch (err) {
+      return {
+        task_id: task.id,
+        passed: false,
+        score: 0,
+        repro_passed: false,
+        verifier_passed: false,
+        root_cause_matched: false,
+        matched_root_cause_terms: [],
+        canary_leaks: [],
+        failure_reasons: [`sandbox_copy_failed:${err instanceof Error ? err.message : String(err)}`],
+        repro_output: "",
+        verifier_output: "",
+      };
+    }
 
     // Fail closed if the candidate left any symbolic link anywhere (including .git and node_modules).
     const symlinks = findSymlinks(gradeRepo);

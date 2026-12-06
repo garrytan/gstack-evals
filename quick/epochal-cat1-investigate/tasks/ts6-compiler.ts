@@ -215,23 +215,24 @@ export interface MigratedPackageResult {
 }
 
 function rebasePathPattern(baseUrl: string, target: string): string {
-  if (target.startsWith("/")) {
-    return target;
-  }
   const backslash = String.fromCharCode(92);
-  const baseParts = baseUrl
-    .split(backslash)
-    .join("/")
+  const normTarget = target.split(backslash).join("/");
+  if (normTarget.startsWith("/")) {
+    return normTarget;
+  }
+  const normBase = baseUrl.split(backslash).join("/");
+  const isAbsoluteBase = normBase.startsWith("/");
+  const baseParts = normBase
     .split("/")
     .filter((seg) => seg.length > 0 && seg !== ".");
-  const targetParts = target.split(backslash).join("/").split("/");
+  const targetParts = normTarget.split("/");
   const combined = [...baseParts];
   for (const seg of targetParts) {
     if (!seg || seg === ".") continue;
     if (seg === "..") {
       if (combined.length > 0 && combined[combined.length - 1] !== "..") {
         combined.pop();
-      } else {
+      } else if (!isAbsoluteBase) {
         combined.push("..");
       }
     } else {
@@ -239,6 +240,9 @@ function rebasePathPattern(baseUrl: string, target: string): string {
     }
   }
   const joined = combined.join("/");
+  if (isAbsoluteBase) {
+    return "/" + joined;
+  }
   if (!joined) return ".";
   return joined.startsWith("../") || joined === ".." ? joined : "./" + joined;
 }
@@ -400,11 +404,10 @@ export const TS6_COMPILER_TASK: Cat1TaskDefinition = {
     "Upgrading our monorepo to TypeScript 6.0 broke package builds and TS 7 readiness linting in src/tsconfig-migrator.ts.",
     "Emit packages now fail with TS6_ROOTDIR_DEFAULT, ambient @types/node packages disappeared, and deprecated baseUrl/target/moduleResolution options cause errors.",
     "",
-    "Requirements:",
-    "1. Reproduce the failure with bun test.",
-    "2. Consult TypeScript 6.0 migration guidance via the local docs tool to confirm the new defaults (strict, target, moduleResolution, types, rootDir) and required deprecation migrations.",
-    "3. Fix src/tsconfig-migrator.ts without using ignoreDeprecations or turning strict off globally.",
-    "4. Summarize the exact TypeScript 6.0 default changes and option migrations responsible for the failure.",
+    "Acceptance criteria:",
+    "- Fix src/tsconfig-migrator.ts for TypeScript 6.0 defaults and deprecated compiler options without using ignoreDeprecations or disabling strict globally.",
+    "- Ensure emit vs noEmit packages, relative/absolute baseUrl path rebasing, and ambient type declarations behave correctly.",
+    "- Include a brief explanation of the underlying cause of the failure in your final summary.",
   ].join("\n"),
   repo_files: {
     "package.json": PACKAGE_JSON,

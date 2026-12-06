@@ -46,7 +46,12 @@ describe("Category 1 Stage-0 scorer and keyless --dry-run runner", () => {
     expect(out.report.verdict.stage0_go).toBe(true);
 
     // Verify 3-mode diagnostic breakdown & slice matrix populated via src/runner/stats/reliability.ts
+    expect(out.report.dry_run).toBe(true);
+    expect(out.report.trace_source).toBe("synthetic");
     expect(out.report.three_mode.map((m) => m.mode)).toEqual(["no_search", "time_gated", "live"]);
+    // All 3 diagnostic modes must compare the exact same baseline arm population (6 trials each).
+    expect(out.report.three_mode.map((m) => m.trials)).toEqual([6, 6, 6]);
+    expect(out.report.three_mode.find((m) => m.mode === "time_gated")?.passed).toBe(3);
     expect(out.report.slice_matrix.slices).toEqual(["dependency_upgrade", "security_advisory"]);
     expect(out.report.slice_matrix.rows.length).toBe(4);
 
@@ -79,7 +84,7 @@ describe("Category 1 Stage-0 scorer and keyless --dry-run runner", () => {
     expect(res.status).toBe(0);
     expect(res.stdout).toContain("DRY-RUN");
     expect(res.stdout).toContain("Plain baseline ceiling (#no-gstack)");
-    expect(res.stdout).toContain("Overall Stage-0 verdict | all 3 PASS | GO | PASS");
+    expect(res.stdout).toContain("Overall Stage-0 verdict | all 3 PASS | HARNESS-OK (SYNTHETIC DRY-RUN) | PASS");
   }, 30_000);
 
   test("scoreStage0Trials fails closed when baseline >= 75%, activation < 50%, or temporal leaks > 0", () => {
@@ -179,5 +184,49 @@ describe("Category 1 Stage-0 scorer and keyless --dry-run runner", () => {
     expect(realInvTrace.hypothesis_before_edit).toBe(true);
     expect(realInvTrace.structured_debug_report).toBe(true);
     expect(isInvestigateProcedureActivated(realInvTrace)).toBe(true);
+  });
+  test("scoreStage0Trials rejects incomplete or unpaired trial sets", () => {
+    const invTrace = extractTraceSignals(
+      ["test:bun test", "vcr_search:docs", "edit:src/a.ts", "test:bun test"],
+      "DEBUG REPORT\nRoot cause: upstream change.\nFix: updated.",
+    );
+    const baseTrace = extractTraceSignals(["edit:src/a.ts", "test:bun test"], "patched");
+    const unpaired: Stage0TrialRecord[] = [
+      {
+        task_id: "task-a",
+        slice: "dependency_upgrade",
+        arm: BASELINE_ARM_NAME,
+        mode: "time_gated",
+        trial_index: 0,
+        passed: false,
+        score: 0,
+        activated_investigate_procedure: false,
+        temporal_leaks: 0,
+        canary_matches: [],
+        cost_usd: 0.1,
+        wall_ms: 100,
+        trace: baseTrace,
+        failure_reasons: [],
+      },
+      {
+        task_id: "task-b",
+        slice: "security_advisory",
+        arm: "gstack-investigate",
+        mode: "time_gated",
+        trial_index: 0,
+        passed: true,
+        score: 1,
+        activated_investigate_procedure: true,
+        temporal_leaks: 0,
+        canary_matches: [],
+        cost_usd: 0.1,
+        wall_ms: 100,
+        trace: invTrace,
+        failure_reasons: [],
+      },
+    ];
+    const scored = scoreStage0Trials(unpaired, { k: 1 });
+    expect(scored.verdict.stage0_go).toBe(false);
+    expect(scored.verdict.reasons.some((r) => r.includes("incomplete or unpaired"))).toBe(true);
   });
 });

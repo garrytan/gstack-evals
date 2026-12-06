@@ -12,7 +12,9 @@ import {
   type CassetteEntry,
   type TimePortalFetchStructuredResponse,
 } from "../../../lanes/epochal-eval/client.ts";
-import { runVcrReplayAudit, verifyCassetteSecretHygiene } from "../capture-vcr.ts";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { parseCaptureArgs, runLiveVcrCapture, runVcrReplayAudit, verifyCassetteSecretHygiene } from "../capture-vcr.ts";
 import { ALL_CAT1_TASKS } from "../tasks/index.ts";
 import {
   evaluateStructuredFetchQuality,
@@ -241,14 +243,16 @@ describe("Local offline VCR replay helper and #540 quality gates", () => {
       "Accept-Datetime": "2026-03-14",
     });
     const bareBody = { query: "bare date bypass probe", num_results: 3 };
+    const bareEndpoint = EPOCHAL_DEFAULT_BASE_URL + "/v1/time-portal/search";
+    const bareHash = computeCassetteKey("POST", bareEndpoint, bareHeaders, bareBody);
     const bareEntry: CassetteEntry = {
       version: 1,
       recorded_at: "2026-03-14T15:00:00Z",
       latency_ms: 10,
-      key: computeCassetteKey("POST", EPOCHAL_DEFAULT_BASE_URL + "/v1/time-portal/search", bareHeaders, bareBody),
+      key: bareHash,
       provider: "epochal",
       method: "POST",
-      url: EPOCHAL_DEFAULT_BASE_URL + "/v1/time-portal/search",
+      url: bareEndpoint,
       headers: bareHeaders,
       body: bareBody,
       response: {
@@ -282,6 +286,92 @@ describe("Local offline VCR replay helper and #540 quality gates", () => {
       expect(bareHttp.status).toBe(403);
     } finally {
       proxy.stop();
+    }
+  });
+  test("unrelated queries return 0 hits, earlier Accept-Datetime does not serve later snapshots, and embedded canary URLs fail audit", async () => {
+    const viteTask = ALL_CAT1_TASKS[0]!; // cutoff 2026-03-14T16:00:00Z
+    const entries = readCassetteEntries(SYNTHETIC_CASSETTE);
+    const store = new OfflineTimeGatedReplayStore(entries, {
+      cutoffIso: viteTask.cutoff_iso,
+      canaries: viteTask.grader.post_cutoff_canaries,
+      canaryUrls: viteTask.grader.post_cutoff_urls,
+    });
+
+    // 1. Unrelated query with zero token overlap must NOT receive Vite migration hits via instantBonus.
+    const unrelated = store.search("xylophone gardening recipes quarterly");
+    expect(unrelated.results).toEqual([]);
+
+    // 2. Requesting an earlier instant (2026-03-13T00:00:00Z) via HTTP proxy must NOT serve 2026-03-14 snapshots.
+    const proxy = startLocalTimeGatedProxy(store);
+    try {
+      const earlierSearch = await fetch(proxy.baseUrl + "/v1/time-portal/search", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Accept-Datetime": "2026-03-13T00:00:00Z" },
+        body: JSON.stringify({ query: viteTask.grader.verified_queries[0]!.query }),
+      });
+      expect(earlierSearch.status).toBe(200);
+      const earlierJson = (await earlierSearch.json()) as { results: Array<{ url: string }> };
+      expect(earlierJson.results.some((r) => r.url.includes("vite.dev"))).toBe(false);
+
+      const earlierFetch = await fetch(proxy.baseUrl + "/v1/time-portal/fetch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Accept-Datetime": "2026-03-13T00:00:00Z" },
+        body: JSON.stringify({ url: viteTask.grader.verified_fetches[0]!.url }),
+      });
+      const earlierFetchJson = (await earlierFetch.json()) as { status: string; page_error?: { http_status_code: number } };
+      expect(earlierFetchJson.status).toBe("error");
+      expect(earlierFetchJson.page_error?.http_status_code).toBe(404);
+    } finally {
+      proxy.stop();
+    }
+
+    // 3. Embedded post-cutoff canary URL inside page body must be detected even when page URL itself is clean.
+    const embeddedLeakRes: TimePortalFetchStructuredResponse = {
+      format: "structured",
+      as_of: "2026-03-14T16:00:00Z",
+      request_id: "req-embedded",
+      status: "success",
+      id: "id-embedded",
+      url: "https://vite.dev/guide/migration",
+      final_url: "https://vite.dev/guide/migration",
+      title: "Vite Migration",
+      description: null,
+      author: null,
+      published_at: "2026-03-12T14:00:00Z",
+      language: "en",
+      content: "Migration guide body ".repeat(15) + "See https://github.com/vitejs/vite/releases/tag/v8.0.2 for details.",
+      truncated: false,
+      entity: null,
+    };
+    const embeddedCheck = evaluateStructuredFetchQuality(
+      embeddedLeakRes.url,
+      embeddedLeakRes,
+      viteTask.cutoff_iso,
+      { canaryUrls: viteTask.grader.post_cutoff_urls },
+    );
+    expect(embeddedCheck.ok).toBe(false);
+    expect(embeddedCheck.temporal_leak).toBe(true);
+  });
+
+  test("capture-vcr refuses manifest overwriting cassette and preserves existing cassette on failed --force refresh", async () => {
+    expect(() =>
+      parseCaptureArgs(["--replay", SYNTHETIC_CASSETTE, "--manifest", SYNTHETIC_CASSETTE]),
+    ).toThrow(/E_USAGE/);
+
+    const tmpDir = mkdtempSync(join(tmpdir(), "cat1-vcr-atomic-"));
+    const existingCassette = join(tmpDir, "existing.jsonl");
+    const sentinel = '{"preserved":true}\n';
+    writeFileSync(existingCassette, sentinel, "utf8");
+    const savedKey = process.env.EPOCHAL_API_KEY;
+    try {
+      delete process.env.EPOCHAL_API_KEY;
+      await expect(
+        runLiveVcrCapture({ cassettePath: existingCassette, force: true }),
+      ).rejects.toThrow();
+      expect(readFileSync(existingCassette, "utf8")).toBe(sentinel);
+    } finally {
+      if (savedKey !== undefined) process.env.EPOCHAL_API_KEY = savedKey;
+      rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

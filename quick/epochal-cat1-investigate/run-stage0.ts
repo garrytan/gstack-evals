@@ -262,6 +262,17 @@ export async function runStage0DryRun(opts: {
             rootCauseSummary: sim.summary,
             requireRootCauseSummary: false,
           });
+          // Fail closed if reference controls do not produce their expected deterministic grade.
+          if (sim.patchKind === "gold" && (!grade.passed || grade.score !== 1)) {
+            throw new Error(
+              `E_SMOKE_FAILED: Gold reference control failed on ${task.id} (${sim.arm}/${sim.mode}): ${grade.failure_reasons.join(", ")}`,
+            );
+          }
+          if (sim.patchKind === "naive" && (grade.passed || grade.score !== 0)) {
+            throw new Error(
+              `E_SMOKE_FAILED: Naive symptom control unexpectedly passed on ${task.id} (${sim.arm}/${sim.mode})`,
+            );
+          }
           const trace = extractTraceSignals(sim.toolSeq, sim.summary);
           const wallMs = Math.max(1, Math.round(performance.now() - t0));
           // Dry-run reserves $0 (zero paid LLM/API calls).
@@ -296,6 +307,9 @@ export async function runStage0DryRun(opts: {
     baselineArm: BASELINE_ARM_NAME,
     skillArm,
     k: 1,
+    dryRun: true,
+    traceSource: "synthetic",
+    expectedTaskIds: ALL_CAT1_TASKS.map((t) => t.id),
   });
   const markdown = renderStage0ReportMarkdown(report, {
     dryRun: true,

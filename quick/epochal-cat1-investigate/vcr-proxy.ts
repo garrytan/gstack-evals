@@ -121,8 +121,9 @@ export function evaluateStructuredFetchQuality(
       reasons.push(`canary_phrase:${phrase}`);
     }
   }
+  const urlSurface = [res.final_url || "", res.url || "", url, textBlob].join(" ");
   for (const frag of opts?.canaryUrls ?? []) {
-    if (matchesCanaryUrl(res.final_url || res.url || url, frag)) {
+    if (matchesCanaryUrl(urlSurface, frag)) {
       temporalLeak = true;
       reasons.push(`canary_url:${frag}`);
     }
@@ -166,8 +167,9 @@ export function evaluateSearchResponseLeaks(
         leaks.push(`canary_phrase:${phrase}@${hit.url}`);
       }
     }
+    const urlAndBlob = `${hit.url} ${blob}`;
     for (const frag of canaryUrls) {
-      if (matchesCanaryUrl(hit.url, frag)) {
+      if (matchesCanaryUrl(urlAndBlob, frag)) {
         leaks.push(`canary_url:${frag}@${hit.url}`);
       }
     }
@@ -201,6 +203,7 @@ function jaccardScore(a: Set<string>, b: Set<string>): number {
 
 interface RecordedSearchEntry {
   readonly acceptDatetime: string;
+  readonly acceptMs: number;
   readonly query: string;
   readonly response: TimePortalSearchResponse;
 }
@@ -236,7 +239,7 @@ export function readCassetteEntries(cassettePath: string): CassetteEntry[] {
  */
 export class OfflineTimeGatedReplayStore {
   private readonly searches: RecordedSearchEntry[] = [];
-  private readonly fetches = new Map<string, RecordedFetchEntry>();
+  private readonly fetches = new Map<string, RecordedFetchEntry[]>();
   private readonly acceptedEntries: CassetteEntry[] = [];
   readonly cutoffIso: string;
   readonly cutoffMs: number;
@@ -286,15 +289,25 @@ export class OfflineTimeGatedReplayStore {
     }
 
     if (entry.url.endsWith("/v1/time-portal/search")) {
-      const parsed = JSON.parse(entry.response.body_text) as TimePortalSearchResponse;
+      let parsed: TimePortalSearchResponse;
+      try {
+        parsed = JSON.parse(entry.response.body_text) as TimePortalSearchResponse;
+      } catch {
+        return;
+      }
       const bodyObj = entry.body as { query?: string };
       if (typeof bodyObj?.query !== "string") return;
       const check = evaluateSearchResponseLeaks(parsed, this.cutoffIso, this.canaries, this.canaryUrls);
       if (check.temporal_leaks.length > 0) return;
-      this.searches.push({ acceptDatetime, query: bodyObj.query, response: parsed });
+      this.searches.push({ acceptDatetime, acceptMs: entryMs, query: bodyObj.query, response: parsed });
       this.acceptedEntries.push(entry);
     } else if (entry.url.endsWith("/v1/time-portal/fetch")) {
-      const parsed = JSON.parse(entry.response.body_text) as Omit<TimePortalFetchStructuredResponse, "format">;
+      let parsed: Omit<TimePortalFetchStructuredResponse, "format">;
+      try {
+        parsed = JSON.parse(entry.response.body_text) as Omit<TimePortalFetchStructuredResponse, "format">;
+      } catch {
+        return;
+      }
       const bodyObj = entry.body as { url?: string; format?: string };
       if (typeof bodyObj?.url !== "string" || (bodyObj.format && bodyObj.format !== "structured")) return;
       const full: TimePortalFetchStructuredResponse = { format: "structured", ...parsed };
@@ -304,10 +317,10 @@ export class OfflineTimeGatedReplayStore {
       });
       if (!check.ok) return;
       this.acceptedEntries.push(entry);
-      const existing = this.fetches.get(bodyObj.url);
-      if (!existing || entryMs >= existing.acceptMs) {
-        this.fetches.set(bodyObj.url, { acceptDatetime, acceptMs: entryMs, url: bodyObj.url, response: full });
-      }
+      const versions = this.fetches.get(bodyObj.url) ?? [];
+      versions.push({ acceptDatetime, acceptMs: entryMs, url: bodyObj.url, response: full });
+      versions.sort((a, b) => b.acceptMs - a.acceptMs);
+      this.fetches.set(bodyObj.url, versions);
     }
   }
 
@@ -359,67 +372,80 @@ export class OfflineTimeGatedReplayStore {
    * Prefers exact query match at cutoff_iso, then falls back to best token-overlap match
    * strictly within this task's pre-cutoff cassette entries.
    */
-  search(query: string, opts?: { num_results?: number }): TimePortalSearchResponse {
+  search(query: string, opts?: { num_results?: number; asOfMs?: number }): TimePortalSearchResponse {
     this.lookupCount += 1;
     const limit = Math.max(1, Math.min(20, opts?.num_results ?? 6));
+    const effectiveMs =
+      opts?.asOfMs !== undefined && Number.isFinite(opts.asOfMs)
+        ? Math.min(this.cutoffMs, opts.asOfMs)
+        : this.cutoffMs;
+    const effectiveIso = effectiveMs === this.cutoffMs ? this.cutoffIso : new Date(effectiveMs).toISOString();
+    const eligibleSearches = this.searches.filter((s) => s.acceptMs <= effectiveMs);
     const normQuery = query.trim().toLowerCase();
 
-    // 1. Exact query match at exact task cutoff.
-    const exactAtCutoff = this.searches.find(
-      (s) => s.acceptDatetime === this.cutoffIso && s.query.trim().toLowerCase() === normQuery,
-    );
-    if (exactAtCutoff) {
+    // 1. Exact query match at or before effectiveMs (newest eligible first).
+    const exactMatch = eligibleSearches
+      .filter((s) => s.query.trim().toLowerCase() === normQuery)
+      .sort((a, b) => b.acceptMs - a.acceptMs)[0];
+    if (exactMatch) {
       return {
-        as_of: exactAtCutoff.response.as_of,
-        request_id: exactAtCutoff.response.request_id,
-        results: exactAtCutoff.response.results.slice(0, limit),
+        as_of: exactMatch.response.as_of,
+        request_id: exactMatch.response.request_id,
+        results: exactMatch.response.results.slice(0, limit),
       };
     }
 
-    // 2. Token-overlap ranking across recorded pre-cutoff hits strictly <= cutoff_iso.
+    // 2. Token-overlap ranking across recorded pre-cutoff hits strictly <= effectiveMs.
+    // Require positive lexical overlap (baseSim > 0.05) BEFORE applying any recency bonus so
+    // irrelevant queries never receive curated task documents.
     const qTokens = tokenizeQuery(query);
     const scoredHits: Array<{ score: number; hit: EpochalSearchResult }> = [];
     const seenUrls = new Set<string>();
 
-    for (const rec of this.searches) {
-      // Prefer records belonging to this task's exact instant first.
-      const instantBonus = rec.acceptDatetime === this.cutoffIso ? 0.25 : 0;
+    for (const rec of eligibleSearches) {
+      const instantBonus = rec.acceptMs === effectiveMs ? 0.25 : 0;
       const querySim = jaccardScore(qTokens, tokenizeQuery(rec.query));
       for (const hit of rec.response.results) {
         if (seenUrls.has(hit.url)) continue;
         const hitTokens = tokenizeQuery(`${hit.title} ${hit.snippet} ${hit.url}`);
         const hitSim = jaccardScore(qTokens, hitTokens);
-        const total = Math.max(querySim, hitSim) + instantBonus;
-        if (total > 0.05) {
+        const baseSim = Math.max(querySim, hitSim);
+        if (baseSim > 0.05) {
           seenUrls.add(hit.url);
-          scoredHits.push({ score: total, hit });
+          scoredHits.push({ score: baseSim + instantBonus, hit });
         }
       }
     }
 
     scoredHits.sort((a, b) => b.score - a.score);
     return {
-      as_of: this.cutoffIso,
+      as_of: effectiveIso,
       request_id: `vcr-offline-search-${this.lookupCount}`,
       results: scoredHits.slice(0, limit).map((s) => s.hit),
     };
   }
 
   /**
-   * Offline structured fetch returning ONLY verified pre-cutoff snapshots recorded in the cassette.
+   * Offline structured fetch returning ONLY verified snapshots recorded at or before asOfMs (<= cutoff_iso).
    */
-  fetchStructured(url: string): TimePortalFetchStructuredResponse {
+  fetchStructured(url: string, opts?: { asOfMs?: number }): TimePortalFetchStructuredResponse {
     this.lookupCount += 1;
-    const entry = this.fetches.get(url);
+    const effectiveMs =
+      opts?.asOfMs !== undefined && Number.isFinite(opts.asOfMs)
+        ? Math.min(this.cutoffMs, opts.asOfMs)
+        : this.cutoffMs;
+    const effectiveIso = effectiveMs === this.cutoffMs ? this.cutoffIso : new Date(effectiveMs).toISOString();
+    const versions = this.fetches.get(url);
+    const entry = versions?.find((v) => v.acceptMs <= effectiveMs);
     if (!entry) {
       return {
         format: "structured",
-        as_of: this.cutoffIso,
+        as_of: effectiveIso,
         request_id: `vcr-offline-miss-${this.lookupCount}`,
         status: "error",
         page_error: {
           http_status_code: 404,
-          message: "URL not present in recorded pre-cutoff cassette (offline replay only).",
+          message: "URL not present in recorded pre-cutoff cassette at or before requested instant (offline replay only).",
         },
         id: null,
         url,
@@ -464,6 +490,7 @@ export function startLocalTimeGatedProxy(store: OfflineTimeGatedReplayStore): Lo
         });
       }
 
+      let requestedMs: number | undefined;
       const requestedInstant = req.headers.get("accept-datetime");
       if (requestedInstant) {
         const reqMs = resolveAcceptInstantMs(requestedInstant);
@@ -478,23 +505,34 @@ export function startLocalTimeGatedProxy(store: OfflineTimeGatedReplayStore): Lo
             { status: 403 },
           );
         }
+        requestedMs = reqMs;
       }
 
       if (req.method === "POST" && url.pathname === "/v1/time-portal/search") {
-        const body = (await req.json()) as { query?: string; num_results?: number };
+        let body: { query?: string; num_results?: number };
+        try {
+          body = (await req.json()) as { query?: string; num_results?: number };
+        } catch {
+          return Response.json({ error: { type: "invalid_request", message: "Invalid JSON body" } }, { status: 400 });
+        }
         if (!body?.query || typeof body.query !== "string") {
           return Response.json({ error: { type: "invalid_request", message: "query is required" } }, { status: 400 });
         }
-        const res = store.search(body.query, { num_results: body.num_results });
+        const res = store.search(body.query, { num_results: body.num_results, asOfMs: requestedMs });
         return Response.json(res);
       }
 
       if (req.method === "POST" && url.pathname === "/v1/time-portal/fetch") {
-        const body = (await req.json()) as { url?: string };
+        let body: { url?: string };
+        try {
+          body = (await req.json()) as { url?: string };
+        } catch {
+          return Response.json({ error: { type: "invalid_request", message: "Invalid JSON body" } }, { status: 400 });
+        }
         if (!body?.url || typeof body.url !== "string") {
           return Response.json({ error: { type: "invalid_request", message: "url is required" } }, { status: 400 });
         }
-        const res = store.fetchStructured(body.url);
+        const res = store.fetchStructured(body.url, { asOfMs: requestedMs });
         const { format: _format, ...wirePayload } = res;
         return Response.json(wirePayload);
       }

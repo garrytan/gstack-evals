@@ -81,6 +81,8 @@ export interface ThreeModeSummaryRow {
 
 export interface Stage0ScoreReport {
   readonly generated_at_utc: string;
+  readonly dry_run: boolean;
+  readonly trace_source: "synthetic" | "live_model";
   readonly baseline_arm: string;
   readonly skill_arm: string;
   readonly baseline_activation_rate: number;
@@ -101,6 +103,10 @@ export function scoreStage0Trials(
     baselineArm?: string;
     skillArm?: string;
     k?: number;
+    dryRun?: boolean;
+    traceSource?: "synthetic" | "live_model";
+    expectedTaskIds?: readonly string[];
+    minPairedTasks?: number;
   },
 ): Stage0ScoreReport {
   const baselineArm = opts?.baselineArm ?? BASELINE_ARM_NAME;
@@ -109,6 +115,8 @@ export function scoreStage0Trials(
     trials.find((t) => t.arm !== baselineArm)?.arm ??
     "gstack-investigate";
   const k = opts?.k ?? 3;
+  const dryRun = opts?.dryRun ?? false;
+  const traceSource = opts?.traceSource ?? (dryRun ? "synthetic" : "live_model");
 
   // Primary head-to-head comparison uses time_gated mode (the leak-free eval condition).
   const timeGated = trials.filter((t) => t.mode === "time_gated");
@@ -145,10 +153,11 @@ export function scoreStage0Trials(
     arms: [baselineArm, skillArm],
   });
 
-  // 3-mode diagnostic breakdown across no_search / time_gated / live.
+  // 3-mode diagnostic breakdown across no_search / time_gated / live strictly on the baseline arm
+  // so every mode row compares the exact same arm population apples-to-apples.
   const modes: readonly DiagnosticMode[] = ["no_search", "time_gated", "live"];
   const threeMode: ThreeModeSummaryRow[] = modes.map((mode) => {
-    const subset = trials.filter((t) => t.mode === mode);
+    const subset = trials.filter((t) => t.arm === baselineArm && t.mode === mode);
     const passed = subset.filter((t) => t.passed).length;
     const leaks = subset.reduce((acc, r) => acc + r.temporal_leaks, 0);
     const cost = subset.reduce((acc, r) => acc + r.cost_usd, 0);
@@ -162,10 +171,39 @@ export function scoreStage0Trials(
     };
   });
 
+  // Coverage & pairing integrity check: require unique trial identities and complete paired
+  // time_gated coverage across both arms before clearing Stage-0.
+  const seenTrialKeys = new Set<string>();
+  const duplicateKeys: string[] = [];
+  for (const t of trials) {
+    const key = `${t.arm}|${t.mode}|${t.task_id}|${t.trial_index}`;
+    if (seenTrialKeys.has(key)) duplicateKeys.push(key);
+    seenTrialKeys.add(key);
+  }
+
+  const baselineTasks = new Set(baselineTimeGated.map((t) => t.task_id));
+  const skillTasks = new Set(skillTimeGated.map((t) => t.task_id));
+  const pairedTasks = [...baselineTasks].filter((id) => skillTasks.has(id));
+  const unpairedBaseline = [...baselineTasks].filter((id) => !skillTasks.has(id));
+  const unpairedSkill = [...skillTasks].filter((id) => !baselineTasks.has(id));
+  const expectedTaskIds = opts?.expectedTaskIds;
+  const minPaired = opts?.minPairedTasks ?? (expectedTaskIds ? expectedTaskIds.length : 6);
+  const missingExpected = expectedTaskIds
+    ? expectedTaskIds.filter((id) => !baselineTasks.has(id) || !skillTasks.has(id))
+    : [];
+
+  const coverageValid =
+    duplicateKeys.length === 0 &&
+    unpairedBaseline.length === 0 &&
+    unpairedSkill.length === 0 &&
+    missingExpected.length === 0 &&
+    pairedTasks.length >= minPaired;
+
   // R139 Stage-0 mechanical smoke gates:
   // 1. Plain baseline ceiling strictly < 75% on time_gated tasks.
   // 2. Unforced /investigate procedure activation >= 50% on skill arm.
   // 3. 0 temporal leaks across no_search and time_gated traces.
+  // 4. Complete, paired, deduplicated arm coverage across the task set.
   const baselinePassRate = baselineRel.pass_at_1 ?? 0;
   const baselineUnderCeiling = baselineTimeGated.length > 0 && baselinePassRate < STAGE0_BASELINE_CEILING;
 
@@ -182,6 +220,11 @@ export function scoreStage0Trials(
   const zeroLeaksPass = totalTemporalLeaks === 0;
 
   const reasons: string[] = [];
+  if (!coverageValid) {
+    reasons.push(
+      `incomplete or unpaired task coverage: paired=${pairedTasks.length}/${minPaired}, unpaired_base=${unpairedBaseline.length}, unpaired_skill=${unpairedSkill.length}, missing_expected=${missingExpected.length}, duplicate_keys=${duplicateKeys.length}`,
+    );
+  }
   if (!baselineUnderCeiling) {
     reasons.push(
       `baseline ceiling failed: ${(baselinePassRate * 100).toFixed(1)}% >= 75.0% (apply anti-saturation hardening)`,
@@ -207,12 +250,14 @@ export function scoreStage0Trials(
     gated_trial_count: gatedTrials.length,
     leaked_gated_trials: leakedGatedTrials,
     zero_leaks_pass: zeroLeaksPass,
-    stage0_go: baselineUnderCeiling && activationMeetsFloor && zeroLeaksPass,
+    stage0_go: coverageValid && baselineUnderCeiling && activationMeetsFloor && zeroLeaksPass,
     reasons,
   };
 
   return {
     generated_at_utc: new Date().toISOString(),
+    dry_run: dryRun,
+    trace_source: traceSource,
     baseline_arm: baselineArm,
     skill_arm: skillArm,
     baseline_activation_rate: baselineActivationRate,
@@ -262,10 +307,15 @@ export function renderStage0ReportMarkdown(
   lines.push(
     `| Temporal leaks (no_search + time_gated) | 0/${report.verdict.gated_trial_count} gated trials | ${report.verdict.total_temporal_leaks} leaks (${report.verdict.leaked_gated_trials}/${report.verdict.gated_trial_count} trials) | ${report.verdict.zero_leaks_pass ? "PASS" : "FAIL"} |`,
   );
-  lines.push(`| Overall Stage-0 verdict | all 3 PASS | ${report.verdict.stage0_go ? "GO" : "HOLD"} | ${report.verdict.stage0_go ? "PASS" : "FAIL"} |`);
+  const verdictLabel = report.verdict.stage0_go
+    ? report.dry_run
+      ? "HARNESS-OK (SYNTHETIC DRY-RUN)"
+      : "GO"
+    : "HOLD";
+  lines.push(`| Overall Stage-0 verdict | all 3 PASS | ${verdictLabel} | ${report.verdict.stage0_go ? "PASS" : "FAIL"} |`);
   lines.push("");
 
-  lines.push("## 3-Mode Temporal Diagnostic (no_search / time_gated / live)");
+  lines.push(`## 3-Mode Temporal Diagnostic (${report.baseline_arm}: no_search / time_gated / live)`);
   lines.push("");
   lines.push("| Mode | Trials | Passed | Pass Rate | Temporal Leaks | Mean Cost (USD) |");
   lines.push("|---|---:|---:|---:|---:|---:|");

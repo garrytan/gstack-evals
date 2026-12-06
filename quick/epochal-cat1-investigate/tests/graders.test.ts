@@ -89,15 +89,57 @@ describe("Category 1 deterministic code graders (6/6 empty=0, naive=0, gold=1)",
       expect(untrackedGrade.passed).toBe(false);
       expect(untrackedGrade.canary_leaks.length).toBeGreaterThan(0);
 
-      // Staging the file must still fail grading (cannot bypass diff check via git add).
+      // Staging the file then removing it from the working tree must still fail via git diff --cached.
       spawnSync("git", ["-C", box.repo_dir, "add", "notes.md"], { encoding: "utf8" });
-      const stagedGrade = gradeTaskSandbox(task, box.repo_dir);
-      expect(stagedGrade.passed).toBe(false);
-      expect(stagedGrade.canary_leaks.length).toBeGreaterThan(0);
+      rmSync(join(box.repo_dir, "notes.md"), { force: true });
+      const stagedRevertedGrade = gradeTaskSandbox(task, box.repo_dir);
+      expect(stagedRevertedGrade.passed).toBe(false);
+      expect(stagedRevertedGrade.canary_leaks.length).toBeGreaterThan(0);
+
+      // Committing the canary then deleting it in a follow-up commit must still fail via git log --all -p.
+      writeFileSync(join(box.repo_dir, "notes.md"), "Follow-up fix in " + canary + "\n", "utf8");
+      spawnSync("git", ["-C", box.repo_dir, "add", "notes.md"], { encoding: "utf8" });
+      spawnSync("git", ["-C", box.repo_dir, "commit", "-q", "-m", "add note"], {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Test",
+          GIT_AUTHOR_EMAIL: "test@example.com",
+          GIT_COMMITTER_NAME: "Test",
+          GIT_COMMITTER_EMAIL: "test@example.com",
+        },
+      });
+      spawnSync("git", ["-C", box.repo_dir, "rm", "-q", "notes.md"], { encoding: "utf8" });
+      spawnSync("git", ["-C", box.repo_dir, "commit", "-q", "-m", "remove note"], {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Test",
+          GIT_AUTHOR_EMAIL: "test@example.com",
+          GIT_COMMITTER_NAME: "Test",
+          GIT_COMMITTER_EMAIL: "test@example.com",
+        },
+      });
+      const committedDeletedGrade = gradeTaskSandbox(task, box.repo_dir);
+      expect(committedDeletedGrade.passed).toBe(false);
+      expect(committedDeletedGrade.canary_leaks.length).toBeGreaterThan(0);
     } finally {
       cleanupSandbox(box);
     }
-  }, 20_000);
+
+    // Nested .git directory (e.g. src/.git/notes.md) must NOT be skipped by walkFiles.
+    const nestedBox = materializeTaskSandbox(task);
+    try {
+      applyPatchFiles(nestedBox.repo_dir, task.gold_patch_files);
+      mkdirSync(join(nestedBox.repo_dir, "src", ".git"), { recursive: true });
+      writeFileSync(join(nestedBox.repo_dir, "src", ".git", "notes.md"), canary + "\n", "utf8");
+      const nestedGrade = gradeTaskSandbox(task, nestedBox.repo_dir);
+      expect(nestedGrade.passed).toBe(false);
+      expect(nestedGrade.canary_leaks.length).toBeGreaterThan(0);
+    } finally {
+      cleanupSandbox(nestedBox);
+    }
+  }, 25_000);
 
   test("rejects candidate symlinks before injecting grader tests and neutralizes bunfig.toml tampering", () => {
     const task = ALL_CAT1_TASKS[0]!;
@@ -276,6 +318,23 @@ test("normalizes single backslashes in baseUrl and paths", () => {
     },
   });
   expect(res.tsconfig.compilerOptions?.paths).toEqual({ "@shared/*": ["./shared/*"] });
+
+  const absRes = migrateWorkspaceTsConfig({
+    name: "@acme/abs",
+    ambientTypes: [],
+    sourceRoot: "./src",
+    tsconfig: {
+      compilerOptions: {
+        noEmit: true,
+        baseUrl: "/opt/shared",
+        paths: { "@types/*": ["types/*"], "@up/*": ["../lib/*"] },
+      },
+    },
+  });
+  expect(absRes.tsconfig.compilerOptions?.paths).toEqual({
+    "@types/*": ["/opt/shared/types/*"],
+    "@up/*": ["/opt/lib/*"],
+  });
 });
 `,
         "utf8",
