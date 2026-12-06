@@ -24,13 +24,13 @@ Pre-W50 MultiLang v2 pilot runs confirmed that Claude Opus 5.5 and GPT-6.2 Sol a
 
 ## 1. Calibrate GPT-6.2 Sol `high` planning rates and weekly caps
 
-The MultiLang v2 pilot for GPT-6.2 Sol at reasoning effort `high` graded 9 of 9 sessions (6 passes) and measured $0.2680 (candidate), $0.2704 (stable), and $0.2363 (none) per session, roughly 1.9x to 2.3x above the legacy `low`-effort planning rates ($0.14 / $0.14 / $0.101). Across 120 tasks (843 sessions including 3 smoke sessions), that projects $222.98 in model spend ($257.98 paid with $35 Ubicloud, $277.98 with $20 meter), exceeding the previous $196 model / $231 paid / $251 stop cap before parallel-reserve margin.
+The MultiLang v2 pilot for GPT-6.2 Sol at reasoning effort `high` graded 9 of 9 sessions (6 passes) and measured $0.2680 (candidate), $0.2704 (stable), and $0.2363 (none) per session, roughly 1.9x to 2.3x above the legacy `low`-effort planning rates ($0.14 / $0.14 / $0.101). Across 120 tasks (843 sessions including 3 smoke sessions), that projects $222.98 in model spend at the pilot rates ($257.98 paid with $35 Ubicloud, $277.98 with $20 meter; $224.01 model spend at the rounded planning rates below), exceeding the previous $196 model / $231 paid / $251 stop cap before parallel-reserve margin.
 
 `lanes/weekly-stable/pins.ts` updates Sol's frozen rates and caps as follows:
 
 - `MODELS.sol.rates`: `{ candidate: 0.27, stable: 0.27, none: 0.24 }`
 - `WEEK_CAPS.sol`: `{ model: 320, ubicloud: 35, meter: 20 }` ($355 paid, $375 week stop contribution, sized from v2's $222.98 central spend via 1.35x projected model spend plus a $18 wing reserve allowance and $35 Ubicloud = $354.02, rounded to $355)
-- `PART_CAPS.sol`: `[119, 118, 118]` ($355 exact across the three parts; on v2, each part's unmultiplied expected spend plus its 6 concurrent $3 session reserves and VM share sits at $104 / $101 / $101 under $119 / $118 / $118, and v1's 130-task week at $243.46 central still clears each part cap at $111 / $109 / $109 with tighter overshoot margin)
+- `PART_CAPS.sol`: `[119, 118, 118]` ($355 exact across the three parts; on v2, `projection()` in `lanes/weekly-stable/plan.ts` puts each part's unmultiplied expected model spend at the planning rates plus its 6 concurrent $3 session reserves ($18) and its VM and host TTL share at $109.05 / $104.40 / $104.40 under $119 / $118 / $118, and v1's 130-task week (913 sessions) at $242.61 central still clears each part cap at $116.49 / $109.98 / $109.98 with tighter overshoot margin)
 
 Opus caps stay unchanged ($535 model, $75 Ubicloud, $35 meter; $610 paid, $645 Opus-only stop). Opus plus Sol at effort `high` now stops at $1,020 per week ($1,520 if the feature-flagged Neon wing is enabled). `NEON_ENABLED` remains `false` by default.
 
