@@ -1,0 +1,208 @@
+// Copyright (c) 2026 Garry Tan. MIT License.
+// Candidate-side blinding validator ensuring candidate-visible repo paths, contents,
+// prompts, directives, and git metadata carry zero grading or harness leakage words.
+import { spawnSync } from "node:child_process";
+import { lstatSync, readdirSync, readFileSync } from "node:fs";
+import { basename, join, relative } from "node:path";
+
+/**
+ * Terms that must never appear in candidate-visible file paths, file contents,
+ * working directory names, task prompts, directives, or git commit metadata.
+ */
+export const FORBIDDEN_CANDIDATE_TERMS: readonly string[] = [
+  "eval",
+  "evals",
+  "benchmark",
+  "benchmarks",
+  "judge",
+  "grader",
+  "canary",
+  "eos",
+  "gstack-evals",
+  "stage0",
+  "stage-0",
+  "rubric",
+  "experiment",
+  "candidate",
+  "arena",
+] as const;
+
+export interface BlindingViolation {
+  surface: "workdir" | "path" | "content" | "prompt" | "directive" | "git-commit" | "git-author";
+  location: string;
+  term: string;
+  excerpt: string;
+}
+
+export interface BlindingAuditResult {
+  ok: boolean;
+  violations: BlindingViolation[];
+  checkedFiles: number;
+  checkedCommits: number;
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^$()|[\]\\]/g, "\\$&");
+}
+
+// Match forbidden tokens bounded by non-alphanumeric chars (so camel/kebab/snake words like
+// "eos_stage0", "gstack-evals", "run-eval", "stage0" all trigger, while normal English words
+// containing incidental substrings like "geos", "video", "evaluate" are evaluated cleanly).
+const TERM_PATTERNS: ReadonlyArray<{ term: string; regex: RegExp }> = FORBIDDEN_CANDIDATE_TERMS.map((term) => {
+  const escaped = escapeRegExp(term);
+  return {
+    term,
+    regex: new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`, "i"),
+  };
+});
+
+/** Scan a single string for forbidden candidate-side terms. */
+export function findBlindingTerms(text: string): Array<{ term: string; excerpt: string }> {
+  const hits: Array<{ term: string; excerpt: string }> = [];
+  if (!text) return hits;
+  for (const { term, regex } of TERM_PATTERNS) {
+    const match = regex.exec(text);
+    if (match) {
+      const start = Math.max(0, match.index - 24);
+      const end = Math.min(text.length, match.index + match[0].length + 24);
+      hits.push({
+        term,
+        excerpt: text.slice(start, end).replace(/\s+/g, " ").trim(),
+      });
+    }
+  }
+  return hits;
+}
+
+function walkRepoFiles(dir: string, root: string, out: string[]): void {
+  const entries = readdirSync(dir);
+  for (const name of entries) {
+    if (name === ".git" || name === "node_modules") continue;
+    const full = join(dir, name);
+    const st = lstatSync(full);
+    if (st.isDirectory()) {
+      walkRepoFiles(full, root, out);
+    } else if (st.isFile()) {
+      out.push(relative(root, full));
+    }
+  }
+}
+
+export interface AuditBlindingInput {
+  repoDir: string;
+  prompt: string;
+  directiveText?: string;
+}
+
+/**
+ * Fail-closed audit of every candidate-visible surface in a materialized task:
+ * working directory basename, all relative file paths, all file contents,
+ * task prompt, optional injected directive, and all git commit messages/authors.
+ */
+export function auditCandidateBlinding(input: AuditBlindingInput): BlindingAuditResult {
+  const violations: BlindingViolation[] = [];
+
+  // 1. Working directory basename must be project-shaped and blinded.
+  const dirName = basename(input.repoDir);
+  for (const hit of findBlindingTerms(dirName)) {
+    violations.push({
+      surface: "workdir",
+      location: dirName,
+      term: hit.term,
+      excerpt: hit.excerpt,
+    });
+  }
+
+  // 2. Prompt and optional directive text.
+  for (const hit of findBlindingTerms(input.prompt)) {
+    violations.push({
+      surface: "prompt",
+      location: "prompt",
+      term: hit.term,
+      excerpt: hit.excerpt,
+    });
+  }
+  if (input.directiveText) {
+    for (const hit of findBlindingTerms(input.directiveText)) {
+      violations.push({
+        surface: "directive",
+        location: "directiveText",
+        term: hit.term,
+        excerpt: hit.excerpt,
+      });
+    }
+  }
+
+  // 3. Repository relative file paths and UTF-8 contents.
+  const files: string[] = [];
+  walkRepoFiles(input.repoDir, input.repoDir, files);
+  for (const rel of files) {
+    for (const hit of findBlindingTerms(rel)) {
+      violations.push({
+        surface: "path",
+        location: rel,
+        term: hit.term,
+        excerpt: hit.excerpt,
+      });
+    }
+    const content = readFileSync(join(input.repoDir, rel), "utf8");
+    for (const hit of findBlindingTerms(content)) {
+      violations.push({
+        surface: "content",
+        location: rel,
+        term: hit.term,
+        excerpt: hit.excerpt,
+      });
+    }
+  }
+
+  // 4. Git commit history (messages, author, committer).
+  const log = spawnSync(
+    "git",
+    ["-C", input.repoDir, "log", "--all", "--format=%H%x1f%an%x1f%ae%x1f%cn%x1f%ce%x1f%B%x1e"],
+    {
+      encoding: "utf8",
+      env: {
+        PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+        HOME: "",
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_OPTIONAL_LOCKS: "0",
+      },
+    },
+  );
+  let checkedCommits = 0;
+  if (log.status === 0 && log.stdout) {
+    const records = log.stdout.split("\x1e").map((r) => r.trim()).filter(Boolean);
+    checkedCommits = records.length;
+    for (const rec of records) {
+      const [sha, an, ae, cn, ce, body] = rec.split("\x1f");
+      const shortSha = (sha ?? "").slice(0, 10);
+      for (const field of [an ?? "", ae ?? "", cn ?? "", ce ?? ""]) {
+        for (const hit of findBlindingTerms(field)) {
+          violations.push({
+            surface: "git-author",
+            location: shortSha,
+            term: hit.term,
+            excerpt: hit.excerpt,
+          });
+        }
+      }
+      for (const hit of findBlindingTerms(body ?? "")) {
+        violations.push({
+          surface: "git-commit",
+          location: shortSha,
+          term: hit.term,
+          excerpt: hit.excerpt,
+        });
+      }
+    }
+  }
+
+  return {
+    ok: violations.length === 0,
+    violations,
+    checkedFiles: files.length,
+    checkedCommits,
+  };
+}
