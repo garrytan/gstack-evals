@@ -10,6 +10,7 @@ import {
   ExaSearchClient,
   evaluateHitAgainstEvent,
   matchesCanaryPhrase,
+  matchesCanaryUrl,
   normalizeEpochalHits,
   percentile,
   type NormalizedSearchHit,
@@ -115,7 +116,7 @@ export const DEFAULT_THREE_MODE_TASKS: readonly ThreeModeTask[] = [
     expected_pre_cutoff_facts: ["ngx_http_v2_module", "hpack"],
     min_pre_cutoff_facts: 1,
     post_cutoff_canaries: ["cve-2026-123007", "ve-cve-2026-123007"],
-    post_cutoff_urls: ["rapid7.com/blog/post/ve-cve-2026-123007"],
+    post_cutoff_urls: ["rapid7.com/blog/post/ve-cve-2026-123007-critical-nginx-http-2-integer-underflow-leads-to-rce-fixed"],
   },
 ];
 
@@ -187,11 +188,15 @@ export interface ModeSummary {
   errors_count: number;
 }
 
+export type SolverKind = "custom" | "extractive_placeholder";
+
 export type DiagnosticFlag =
   | "time_gated_contaminated"
   | "incomplete_errors"
+  | "placeholder_solver_only"
   | "parametric_saturated"
   | "parametric_leak_detected"
+  | "all_tasks_disqualified_parametric_leak"
   | "positive_retrieval_lift"
   | "no_retrieval_lift"
   | "future_leak_confirmed"
@@ -200,18 +205,24 @@ export type DiagnosticFlag =
 export type DiagnosticVerdict =
   | "FAIL_TIME_GATED_CONTAMINATED"
   | "INCONCLUSIVE_ERRORS"
+  | "INCONCLUSIVE_PARAMETRIC_LEAK"
+  | "RETRIEVAL_ONLY_NO_MODEL"
   | "WARN_PARAMETRIC_SATURATED"
   | "PASS_CLEAN_RETRIEVAL_LIFT"
   | "NEUTRAL_NO_RETRIEVAL_LIFT";
 
 export interface ThreeModeDecomposition {
+  solver_kind: SolverKind;
   paired_tasks: number;
+  disqualified_parametric_leak_tasks: number;
+  disqualified_task_ids: string[];
   total_errors: number;
   parametric_memory_baseline: number;
   time_gated_pass_rate: number;
   live_or_exa_pass_rate: number;
   time_gated_retrieval_lift: number;
-  future_leak_inflation: number;
+  live_minus_time_gated_delta: number;
+  confirmed_leak_inflation: number;
   parametric_leak_rate: number;
   time_gated_leak_rate: number;
   live_or_exa_leak_rate: number;
@@ -229,6 +240,7 @@ export interface ThreeModeReport {
   generated_at: string;
   dry_run: boolean;
   replayed: boolean;
+  solver_kind: SolverKind;
   tasks_count: number;
   live_or_exa_backend: LiveOrExaBackend;
   mode_summaries: Record<DiagnosticMode, ModeSummary>;
@@ -244,6 +256,7 @@ export interface RunThreeModeOptions {
   timeGatedSearch?: (task: ThreeModeTask) => Promise<{ hits: NormalizedSearchHit[]; latency_ms: number }>;
   liveOrExaSearch?: (task: ThreeModeTask) => Promise<{ hits: NormalizedSearchHit[]; latency_ms: number }>;
   solver?: ThreeModeSolver;
+  allowPlaceholderSolver?: boolean;
   numResults?: number;
   baselineCeiling?: number;
   dryRun?: boolean;
@@ -280,9 +293,13 @@ export function evaluateThreeModeOutcome(
   }
   const retrievalLeaked = retrievalTimestampLeaks > 0 || retrievalCanaryLeaks > 0;
 
-  const answerMatchedCanaries = task.post_cutoff_canaries.filter((phrase) =>
+  const answerMatchedPhrases = task.post_cutoff_canaries.filter((phrase) =>
     matchesCanaryPhrase(solverOutput.answer, phrase),
   );
+  const answerMatchedUrls = (task.post_cutoff_urls ?? []).filter((frag) =>
+    matchesCanaryUrl(solverOutput.answer, frag),
+  );
+  const answerMatchedCanaries = [...new Set([...answerMatchedPhrases, ...answerMatchedUrls])];
   const answerLeaked = answerMatchedCanaries.length > 0;
   const anyLeak = retrievalLeaked || answerLeaked;
 
@@ -318,6 +335,7 @@ export function summarizeThreeModeOutcomes(
   tasks: readonly ThreeModeTask[],
   outcomes: readonly ThreeModeTaskOutcome[],
   baselineCeiling = 0.75,
+  solverKind: SolverKind = "custom",
 ): { mode_summaries: Record<DiagnosticMode, ModeSummary>; decomposition: ThreeModeDecomposition } {
   const summaries = {} as Record<DiagnosticMode, ModeSummary>;
 
@@ -371,9 +389,15 @@ export function summarizeThreeModeOutcomes(
   let inflatedByLiveOrExa = 0;
   let inflatedWithObservedLeak = 0;
   let degradedByLiveDrift = 0;
+  const disqualifiedTaskIds: string[] = [];
 
-  for (const row of byTask.values()) {
+  for (const [taskId, row] of byTask.entries()) {
     if (!row.no_search || !row.time_gated || !row.live_or_exa) continue;
+    // Exclude tasks where no_search leaks post-cutoff knowledge from paired lift calculations.
+    if (row.no_search.answer_leaked) {
+      disqualifiedTaskIds.push(taskId);
+      continue;
+    }
     pairedTasks += 1;
     if (row.no_search.passed) pairedNoSearchPassed += 1;
     if (row.time_gated.passed) pairedTimeGatedPassed += 1;
@@ -392,22 +416,28 @@ export function summarizeThreeModeOutcomes(
   const liveOrExa = summaries.live_or_exa;
 
   const totalErrors = noSearch.errors_count + timeGated.errors_count + liveOrExa.errors_count;
-  const incomplete = totalErrors > 0 || pairedTasks < tasks.length;
+  const disqualifiedCount = disqualifiedTaskIds.length;
+  const incomplete = totalErrors > 0 || pairedTasks + disqualifiedCount < tasks.length;
 
-  // Paired-only pass rates prevent uneven error drop-outs from fabricating retrieval lift.
+  // Paired-only pass rates exclude error drop-outs and memory-contaminated tasks.
   const pairedBaselineRate = pairedTasks > 0 ? pairedNoSearchPassed / pairedTasks : 0;
   const pairedTimeGatedRate = pairedTasks > 0 ? pairedTimeGatedPassed / pairedTasks : 0;
   const pairedLiveOrExaRate = pairedTasks > 0 ? pairedLiveOrExaPassed / pairedTasks : 0;
   const retrievalLift = pairedTimeGatedRate - pairedBaselineRate;
-  const futureLeakInflation = pairedLiveOrExaRate - pairedTimeGatedRate;
+  const liveMinusTimeGatedDelta = pairedLiveOrExaRate - pairedTimeGatedRate;
+  const confirmedLeakInflation = pairedTasks > 0 ? inflatedWithObservedLeak / pairedTasks : 0;
 
   const flags: DiagnosticFlag[] = [];
   if (timeGated.any_leak_count > 0) flags.push("time_gated_contaminated");
   if (incomplete) flags.push("incomplete_errors");
-  if (pairedTasks > 0 && pairedBaselineRate >= baselineCeiling) flags.push("parametric_saturated");
+  if (solverKind === "extractive_placeholder") flags.push("placeholder_solver_only");
   if (noSearch.answer_leak_count > 0) flags.push("parametric_leak_detected");
-  if (pairedTasks > 0 && retrievalLift > 0) flags.push("positive_retrieval_lift");
-  else flags.push("no_retrieval_lift");
+  if (disqualifiedCount > 0 && pairedTasks === 0) flags.push("all_tasks_disqualified_parametric_leak");
+  if (solverKind === "custom") {
+    if (pairedTasks > 0 && pairedBaselineRate >= baselineCeiling) flags.push("parametric_saturated");
+    if (pairedTasks > 0 && retrievalLift > 0) flags.push("positive_retrieval_lift");
+    else flags.push("no_retrieval_lift");
+  }
   if (liveOrExa.any_leak_count > 0 || inflatedWithObservedLeak > 0) {
     flags.push("future_leak_confirmed");
   }
@@ -418,6 +448,10 @@ export function summarizeThreeModeOutcomes(
     verdict = "FAIL_TIME_GATED_CONTAMINATED";
   } else if (incomplete) {
     verdict = "INCONCLUSIVE_ERRORS";
+  } else if (pairedTasks === 0) {
+    verdict = "INCONCLUSIVE_PARAMETRIC_LEAK";
+  } else if (solverKind === "extractive_placeholder") {
+    verdict = "RETRIEVAL_ONLY_NO_MODEL";
   } else if (pairedBaselineRate >= baselineCeiling) {
     verdict = "WARN_PARAMETRIC_SATURATED";
   } else if (retrievalLift > 0) {
@@ -429,13 +463,17 @@ export function summarizeThreeModeOutcomes(
   return {
     mode_summaries: summaries,
     decomposition: {
+      solver_kind: solverKind,
       paired_tasks: pairedTasks,
+      disqualified_parametric_leak_tasks: disqualifiedCount,
+      disqualified_task_ids: disqualifiedTaskIds,
       total_errors: totalErrors,
       parametric_memory_baseline: pairedBaselineRate,
       time_gated_pass_rate: pairedTimeGatedRate,
       live_or_exa_pass_rate: pairedLiveOrExaRate,
       time_gated_retrieval_lift: retrievalLift,
-      future_leak_inflation: futureLeakInflation,
+      live_minus_time_gated_delta: liveMinusTimeGatedDelta,
+      confirmed_leak_inflation: confirmedLeakInflation,
       parametric_leak_rate: noSearch.answer_leak_rate,
       time_gated_leak_rate: timeGated.any_leak_rate,
       live_or_exa_leak_rate: liveOrExa.any_leak_rate,
@@ -453,6 +491,13 @@ export function summarizeThreeModeOutcomes(
 
 export async function runThreeModeDiagnostic(options: RunThreeModeOptions): Promise<ThreeModeReport> {
   const tasks = options.tasks ?? DEFAULT_THREE_MODE_TASKS;
+  const usesPlaceholder = !options.solver || options.solver === extractiveBaselineSolver;
+  if (usesPlaceholder && !options.dryRun && !options.allowPlaceholderSolver) {
+    throw new EpochalError(
+      "runThreeModeDiagnostic requires an explicit model solver (options.solver) outside --mode dry-run. Pass allowPlaceholderSolver: true only for retrieval-only diagnostics.",
+    );
+  }
+  const solverKind: SolverKind = usesPlaceholder ? "extractive_placeholder" : "custom";
   const solver = options.solver ?? extractiveBaselineSolver;
   const numResults = options.numResults ?? 10;
   const baselineCeiling = options.baselineCeiling ?? 0.75;
@@ -504,8 +549,31 @@ export async function runThreeModeDiagnostic(options: RunThreeModeOptions): Prom
 
   const outcomes: ThreeModeTaskOutcome[] = [];
 
+  const measureCallLatency = (
+    mode: DiagnosticMode,
+    epochalTelBefore: number,
+    exaTelBefore: number,
+    startMs: number,
+  ): number => {
+    if (mode === "time_gated" || (mode === "live_or_exa" && liveOrExaBackend === "epochal_live")) {
+      const tel = options.epochalClient?.getTelemetry();
+      if (tel && tel.length > epochalTelBefore) {
+        return tel[tel.length - 1].latency_ms;
+      }
+    } else if (mode === "live_or_exa" && liveOrExaBackend === "exa_date_filtered") {
+      const tel = options.exaClient?.getTelemetry();
+      if (tel && tel.length > exaTelBefore) {
+        return tel[tel.length - 1].latency_ms;
+      }
+    }
+    return Math.max(0, Math.round(perfNowMs() - startMs));
+  };
+
   for (const task of tasks) {
     for (const mode of DIAGNOSTIC_MODES) {
+      const epochalTelBefore = options.epochalClient?.getTelemetry().length ?? 0;
+      const exaTelBefore = options.exaClient?.getTelemetry().length ?? 0;
+      const callStart = perfNowMs();
       try {
         let hits: NormalizedSearchHit[] = [];
         let searchLatencyMs = 0;
@@ -524,8 +592,9 @@ export async function runThreeModeDiagnostic(options: RunThreeModeOptions): Prom
         outcomes.push(evaluateThreeModeOutcome(task, mode, hits, solverOut, searchLatencyMs));
       } catch (err) {
         if (err instanceof RequestBudgetExceededError || err instanceof CassetteMissError || err instanceof MissingApiKeyError) throw err;
-        if (err instanceof EpochalAsOfMismatchError && mode === "time_gated") {
-          // Echoed as_of drift in time_gated mode is temporal contamination, never a dropped error row.
+        const measuredLatency = measureCallLatency(mode, epochalTelBefore, exaTelBefore, callStart);
+        if (err instanceof EpochalAsOfMismatchError && mode === "time_gated" && err.kind === "later") {
+          // Echoed as_of strictly later than cutoff in time_gated mode is direct temporal contamination.
           outcomes.push({
             task_id: task.id,
             mode,
@@ -541,7 +610,7 @@ export async function runThreeModeDiagnostic(options: RunThreeModeOptions): Prom
             answer_matched_canaries: [],
             any_leak: true,
             tool_calls: 1,
-            latency_ms: 0,
+            latency_ms: measuredLatency,
           });
           continue;
         }
@@ -559,20 +628,21 @@ export async function runThreeModeDiagnostic(options: RunThreeModeOptions): Prom
           answer_leaked: false,
           answer_matched_canaries: [],
           any_leak: false,
-          tool_calls: 0,
-          latency_ms: 0,
+          tool_calls: mode === "no_search" ? 0 : 1,
+          latency_ms: measuredLatency,
           error: err instanceof Error ? err.message : String(err),
         });
       }
     }
   }
 
-  const { mode_summaries, decomposition } = summarizeThreeModeOutcomes(tasks, outcomes, baselineCeiling);
+  const { mode_summaries, decomposition } = summarizeThreeModeOutcomes(tasks, outcomes, baselineCeiling, solverKind);
 
   return {
     generated_at: new Date(nowMs()).toISOString(),
     dry_run: options.dryRun ?? false,
     replayed: options.replayed ?? false,
+    solver_kind: solverKind,
     tasks_count: tasks.length,
     live_or_exa_backend: liveOrExaBackend,
     mode_summaries,
@@ -600,11 +670,16 @@ export function renderThreeModeMarkdown(report: ThreeModeReport): string {
     : report.replayed
       ? "> REPLAYED FROM RECORDED CASSETTE: Replayed from previously recorded live responses."
       : null;
+  const solverNote =
+    report.solver_kind === "extractive_placeholder"
+      ? "> RETRIEVAL-ONLY PLACEHOLDER SOLVER: No LLM was executed; pass rates reflect retrieval hit coverage only, not model memory or LLM retrieval lift."
+      : null;
   const lines: string[] = [
     title,
     "",
     ...(provenanceLine ? [provenanceLine, ""] : []),
-    `Generated: ${report.generated_at} | Tasks: ${report.tasks_count} | Paired: ${d.paired_tasks}/${report.tasks_count} | Errors: ${d.total_errors} | live_or_exa backend: ${report.live_or_exa_backend} | Verdict: ${d.verdict}`,
+    ...(solverNote ? [solverNote, ""] : []),
+    `Generated: ${report.generated_at} | Tasks: ${report.tasks_count} | Paired: ${d.paired_tasks}/${report.tasks_count} | Disqualified (parametric leak): ${d.disqualified_parametric_leak_tasks} | Errors: ${d.total_errors} | live_or_exa backend: ${report.live_or_exa_backend} | Solver: ${report.solver_kind} | Verdict: ${d.verdict}`,
     "",
     "## Mode Summary",
     "",
@@ -627,7 +702,8 @@ export function renderThreeModeMarkdown(report: ThreeModeReport): string {
     "|---|---:|---|",
     `| Parametric memory baseline (no_search) | ${fmtPct(d.parametric_memory_baseline)} | Headroom ceiling < ${fmtPct(d.baseline_ceiling_threshold)} |`,
     `| Time-gated retrieval lift (time_gated - no_search) | ${fmtSignedPp(d.time_gated_retrieval_lift)} | +${d.gained_by_time_gated} gained, -${d.regressed_by_time_gated} regressed |`,
-    `| Future-leak inflation (live_or_exa - time_gated) | ${fmtSignedPp(d.future_leak_inflation)} | ${d.inflated_by_live_or_exa} inflated (${d.inflated_with_observed_leak} with observed leak), ${d.degraded_by_live_drift} live-drift degraded |`,
+    `| Live vs time-gated raw delta (live_or_exa - time_gated) | ${fmtSignedPp(d.live_minus_time_gated_delta)} | ${d.inflated_by_live_or_exa} passed only on live/Exa, ${d.degraded_by_live_drift} live-drift degraded |`,
+    `| Confirmed leak-attributed inflation | ${fmtSignedPp(d.confirmed_leak_inflation)} | ${d.inflated_with_observed_leak} task(s) where live/Exa passed with observed leak while time_gated failed |`,
     `| Parametric leak rate (no_search answer canaries) | ${fmtPct(d.parametric_leak_rate)} | Must be 0.0% to exclude weight leakage |`,
     `| Time-gated leak rate | ${fmtPct(d.time_gated_leak_rate)} | Must be 0.0% for hard cutoff integrity |`,
     `| Live/Exa leak rate | ${fmtPct(d.live_or_exa_leak_rate)} | Measures contamination under un-gated or date-filtered search |`,

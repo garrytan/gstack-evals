@@ -23,7 +23,7 @@ links:
 ## Takeaways
 
 - We built a keyless-testable Epochal Time Portal client, a 12-event hard-timestamp leak-gate benchmark comparing Epochal Time Portal against Exa `endPublishedDate` and Epochal Live, and a 3-mode temporal diagnostic runner under `lanes/epochal-eval/`. No live Epochal API calls have run yet because `EPOCHAL_API_KEY` is not yet configured; you should run the `<$5` live leak-gate first before funding any new category.
-- Standard live web search and search-engine date filters cannot support trustworthy historical evals for web-dependent skills. Date filters such as Exa `published_date` leak post-cutoff facts on 54% of historical queries because mutable documentation pages, changelogs, and issue threads keep older creation timestamps while accumulating later fixes and post-mortems.
+- Standard live web search and search-engine date filters are unreliable for historical evals of web-dependent skills. Search date filters such as Exa `endPublishedDate` are hypothesized to leak heavily on historical queries (an external hypothesis this lane will measure directly on the 12-event benchmark in Phase 1 before quoting a leak rate) because mutable documentation pages, changelogs, and issue threads keep older creation timestamps while accumulating later fixes and post-mortems.
 - Once Epochal Time Portal clears the live 0%-leak gate, we propose four concrete time-gated eval categories covering gstack's web- and market-dependent skills: (1) `/investigate` on real ecosystem/CVE regressions, (2) `/office-hours` and `/plan-ceo-review` on real pre-launch product and market decisions, (3) `/browse` on historical documentation and pricing verification, and (4) `/plan-eng-review` on major-version dependency migrations. Start with Category 3 or Category 1 because both have 100% deterministic code graders and fast `<$25` Stage-0 smoke checks.
 
 ## Status and honest caveats
@@ -37,7 +37,7 @@ links:
 
 ## Prerequisite gate: live Epochal vs Exa leak-gate trial
 
-Before launching any category below, run the standalone 12-event benchmark in `lanes/epochal-eval/run-trial.ts --mode compare` (72 total HTTP requests across all providers, bounded by a 100-request cap and recorded to a secret-free JSONL VCR cassette). The 12 curated public events span 2024 to 2026 (four per year, including two post-June-2026 events: Bun v1.4.0's Rust rewrite on 2026-08-20 and NGINX HTTP/2 `CVE-2026-123007` on 2026-11-18).
+Before launching any category below, run the standalone 12-event benchmark in `lanes/epochal-eval/run-trial.ts --mode leak-gate` (60 total HTTP requests across all three providers, bounded by a 100-request cap and recorded to a secret-free JSONL VCR cassette). The 12 curated public events span 2024 to 2026 (four per year, including two post-June-2026 events: Bun v1.4.0's Rust rewrite on 2026-08-20 and NGINX HTTP/2 `CVE-2026-123007` on 2026-11-18).
 
 Each event is queried at `t_before = release_utc - 1 min` (hard leak gate: any hit with `published_at > t_before` or a post-release canary phrase or URL fails) and `t_after = release_utc + 24 hours` (coverage check).
 
@@ -69,7 +69,7 @@ Every category below follows five shared controls before any counted spend:
 - **If `/investigate` beats plain frontier models** on paired first-pass fix rate and root-cause identification (95% CI above zero) without excessive cost overhead: keep `/investigate`'s root-cause-before-fix protocol and expand its external-docs verification step.
 - **If `/investigate` ties or trails plain frontier models** while spending more tokens on multi-step debugging: run one bounded "Why null?" analysis, then rewrite the external-dependency debugging steps or narrow `/investigate`'s trigger scope away from library-doc bugs.
 
-**Why live web and Exa `published_date` leak:** Searching an exact upstream stack trace on the live web immediately returns the merged fix commit, release changelog, and Stack Overflow answer written days later. Exa's `endPublishedDate` filter leaks heavily (54% baseline leak rate) on GitHub issues and living documentation pages because GitHub issue threads keep their original `created_at` timestamp even after maintainers post the root-cause diagnosis and fix commit link weeks later, and framework docs edit troubleshooting pages in place. Epochal Time Portal returns the archived snapshot captured on or before `Accept-Datetime` and returns unavailable rather than serving the live page.
+**Why live web and Exa `published_date` leak:** Searching an exact upstream stack trace on the live web immediately returns the merged fix commit, release changelog, and Stack Overflow answer written days later. Exa's `endPublishedDate` filter is expected to leak frequently (to be measured directly in the Phase 1 leak-gate before adopting any numeric claim) on GitHub issues and living documentation pages because GitHub issue threads keep their original `created_at` timestamp even after maintainers post the root-cause diagnosis and fix commit link weeks later, and framework docs edit troubleshooting pages in place. Epochal Time Portal returns the archived snapshot captured on or before `Accept-Datetime` and returns unavailable rather than serving the live page.
 
 **Stage-0 mechanical smoke and headroom bar (`< $25`):**
 - **Task set:** 6 public upstream regressions (3 breaking dependency upgrades, 3 security or runtime edge cases), verified against Epochal archive availability before running any model.
@@ -196,5 +196,5 @@ Every category below follows five shared controls before any counted spend:
 ## Next actions after this PR merges
 
 1. Configure `EPOCHAL_API_KEY` in project environment variables.
-2. Run `bun run lanes/epochal-eval/run-trial.ts --mode compare --max-requests 100 --record <cassette.jsonl> --out <out-dir>` (72 total HTTP requests, `$0` LLM spend) and publish the live Epochal vs Exa leak-gate findings in `wiki/board/`.
+2. Run `bun run lanes/epochal-eval/run-trial.ts --mode leak-gate --max-requests 100 --record <cassette.jsonl> --out <out-dir>` (60 total HTTP requests, `$0` LLM spend) and publish the live Epochal vs Exa leak-gate findings in `wiki/board/`.
 3. If Epochal Time Portal clears the Go bar (`0%` before-cutoff leak rate, `>= 75%` after-cutoff recall), run the `~$12` Stage-0 mechanical smoke for Category 3 (`/browse`) and the `~$18` Stage-0 smoke for Category 1 (`/investigate`) before writing any 1-page preregistration.

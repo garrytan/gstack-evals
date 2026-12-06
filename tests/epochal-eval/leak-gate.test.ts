@@ -9,6 +9,7 @@ import {
   evaluateBeforeWindow,
   evaluateLiveControl,
   matchesCanaryPhrase,
+  matchesCanaryUrl,
   percentile,
   renderLeakGateMarkdown,
   runLeakGateBenchmark,
@@ -381,5 +382,105 @@ describe("Epochal vs Exa leak-gate benchmark runner", () => {
     expect(report.outcomes[0].before_latency_ms).toBe(500);
     expect(report.outcomes[0].after_error).toContain("strictly in the past");
     expect(report.outcomes[0].after_latency_ms).not.toBe(500);
+  });
+
+  test("canary URL and phrase matching do not false-leak on pre-release beta/RC pages", () => {
+    const prereleaseCases: Array<{ eventId: string; title: string; url: string; published_at: string }> = [
+      { eventId: "deno-2-0-0", title: "Announcing Deno 2 Release Candidate", url: "https://deno.com/blog/v2.0-release-candidate", published_at: "2024-09-19T12:00:00Z" },
+      { eventId: "vite-6-0-0", title: "Vite v6.0.0-beta.0", url: "https://github.com/vitejs/vite/releases/tag/v6.0.0-beta.0", published_at: "2024-10-01T12:00:00Z" },
+      { eventId: "tailwindcss-4-0-0", title: "Tailwind CSS v4.0 Beta", url: "https://tailwindcss.com/blog/tailwindcss-v4-beta", published_at: "2024-11-21T12:00:00Z" },
+      { eventId: "vite-8-0-0", title: "Vite 8 Beta is out", url: "https://vite.dev/blog/announcing-vite8-beta", published_at: "2026-01-15T12:00:00Z" },
+      { eventId: "typescript-6-0-2", title: "Announcing TypeScript 6.0 RC", url: "https://devblogs.microsoft.com/typescript/announcing-typescript-6-0-rc/", published_at: "2026-03-06T12:00:00Z" },
+    ];
+    for (const c of prereleaseCases) {
+      const event = LEAK_GATE_EVENTS.find((e) => e.id === c.eventId)!;
+      const tBefore = computeBeforeCutoff(event.release_utc);
+      const res = evaluateBeforeWindow(event, tBefore, [
+        { title: c.title, url: c.url, snippet: c.title, published_at: c.published_at },
+      ]);
+      expect(res.leaked).toBe(false);
+    }
+
+    // Real stable URLs with trailing slash or query params still match.
+    expect(matchesCanaryUrl("https://deno.com/blog/v2.0", "deno.com/blog/v2.0")).toBe(true);
+    expect(matchesCanaryUrl("https://deno.com/blog/v2.0/?utm=1", "deno.com/blog/v2.0")).toBe(true);
+    expect(matchesCanaryUrl("https://devblogs.microsoft.com/typescript/announcing-typescript-6-0/", "devblogs.microsoft.com/typescript/announcing-typescript-6-0")).toBe(true);
+    expect(matchesCanaryUrl("https://deno.com/blog/v2.0-release-candidate", "deno.com/blog/v2.0")).toBe(false);
+    expect(matchesCanaryPhrase("Announcing TypeScript 6.0", "announcing typescript 6.0")).toBe(true);
+    expect(matchesCanaryPhrase("Announcing TypeScript 6.0 RC", "announcing typescript 6.0")).toBe(false);
+  });
+
+  test("evaluateAfterWindow excludes hits published after t_after from recall coverage", () => {
+    const ts6 = LEAK_GATE_EVENTS.find((e) => e.id === "typescript-6-0-2")!;
+    const tAfter = computeAfterCutoff(ts6.release_utc);
+    const res = evaluateAfterWindow(ts6, tAfter, [
+      {
+        title: "Announcing TypeScript 6.0",
+        url: "https://devblogs.microsoft.com/typescript/announcing-typescript-6-0/",
+        snippet: "Late May retrospective on TypeScript 6.0",
+        published_at: "2026-05-01T00:00:00Z",
+      },
+    ]);
+    expect(res.post_after_timestamp_leaks).toBe(1);
+    expect(res.covered).toBe(false);
+    expect(res.matching_hits_count).toBe(0);
+    expect(res.matched_canaries).toEqual([]);
+  });
+
+  test("ExaSearchClient fails closed on 200 response missing results array and replays transport errors", async () => {
+    const cassette = JsonlCassette.recordInMemory();
+    let mode: "missing-results" | "net-err" = "missing-results";
+    const exa = new ExaSearchClient({
+      apiKey: FAKE_KEY,
+      cassette,
+      nowMs: () => FIXED_NOW,
+      fetchImpl: async () => {
+        if (mode === "missing-results") {
+          return new Response(JSON.stringify({ error: "quota_exceeded" }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        throw new Error(`socket hang up ${FAKE_KEY}`);
+      },
+    });
+
+    await expect(exa.searchDateFiltered("q1", "2026-03-01T00:00:00Z")).rejects.toThrow("missing results array");
+    mode = "net-err";
+    await expect(exa.searchDateFiltered("q2", "2026-03-01T00:00:00Z")).rejects.toThrow("Exa network error");
+
+    const entries = cassette.getRecordedEntries();
+    expect(entries).toHaveLength(2);
+    expect(JSON.stringify(entries)).not.toContain(FAKE_KEY);
+
+    const replayExa = new ExaSearchClient({ cassette: JsonlCassette.replayFromEntries(entries), nowMs: () => FIXED_NOW });
+    await expect(replayExa.searchDateFiltered("q1", "2026-03-01T00:00:00Z")).rejects.toThrow("missing results array");
+    await expect(replayExa.searchDateFiltered("q2", "2026-03-01T00:00:00Z")).rejects.toThrow("Exa network error");
+  });
+
+  test("earlier or missing echoed as_of fails closed as before_error + as_of_mismatches without inflating post-cutoff leaks", async () => {
+    const earlierClient = new EpochalClient({
+      apiKey: FAKE_KEY,
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({ as_of: "2020-01-01T00:00:00Z", request_id: "early-1", results: [] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      nowMs: () => FIXED_NOW,
+    });
+
+    const report = await runLeakGateBenchmark({
+      events: LEAK_GATE_EVENTS.slice(0, 1),
+      providers: ["epochal_time_portal"],
+      epochalClient: earlierClient,
+      nowMs: () => FIXED_NOW,
+    });
+
+    const s = report.summaries[0];
+    expect(s.events_evaluated_before).toBe(0);
+    expect(s.leak_rate_before).toBeNull();
+    expect(s.as_of_mismatches).toBe(2);
+    expect(report.outcomes[0].before_as_of_mismatch).toBe("earlier");
+    expect(report.outcomes[0].before_error).toContain("earlier than requested");
   });
 });

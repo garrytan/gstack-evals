@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 
 export const EPOCHAL_DEFAULT_BASE_URL = "https://api.epochal.com";
@@ -111,7 +111,7 @@ export interface TimePortalFetchStructuredResponse {
 
 export interface TimePortalFetchPageResponse {
   format: "page";
-  as_of: string;
+  as_of: string | null;
   request_id: string | null;
   url: string;
   fetch_status_code: number;
@@ -175,6 +175,7 @@ export interface CassetteEntry {
     headers: Record<string, string>;
     body_text: string;
   };
+  transport_error?: string;
   latency_ms: number;
 }
 
@@ -210,15 +211,19 @@ export class EpochalApiError extends EpochalError {
   }
 }
 
+export type AsOfMismatchKind = "missing" | "unparseable" | "later" | "earlier";
+
 export class EpochalAsOfMismatchError extends EpochalError {
   readonly requested: string;
   readonly echoed: unknown;
+  readonly kind: AsOfMismatchKind;
 
-  constructor(requested: string, echoed: unknown, detail: string) {
+  constructor(requested: string, echoed: unknown, detail: string, kind: AsOfMismatchKind = "earlier") {
     super(`Epochal as_of validation failed (${detail}): requested=${requested}, echoed=${String(echoed)}`);
     this.name = "EpochalAsOfMismatchError";
     this.requested = requested;
     this.echoed = echoed;
+    this.kind = kind;
   }
 }
 
@@ -377,16 +382,32 @@ export class JsonlCassette {
     filePath: string,
     opts?: { force?: boolean; source?: CassetteSource },
   ): JsonlCassette {
-    if (existsSync(filePath) && !opts?.force) {
-      const existing = readFileSync(filePath, "utf8");
-      if (existing.trim().length > 0) {
+    mkdirSync(dirname(filePath), { recursive: true });
+    const flags = opts?.force ? "w" : "wx";
+    try {
+      const fd = openSync(filePath, flags, 0o600);
+      closeSync(fd);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === "EEXIST") {
+        let isDir = false;
+        try {
+          isDir = statSync(filePath).isDirectory();
+        } catch {
+          // ignore stat race
+        }
+        if (isDir) {
+          throw new EpochalError(`Cassette path is a directory: ${filePath}`);
+        }
         throw new EpochalError(
-          `Refusing to overwrite existing non-empty cassette at ${filePath}. Pass --force to overwrite.`,
+          `Refusing to overwrite existing cassette at ${filePath}. Pass --force to overwrite.`,
         );
       }
+      if (code === "EISDIR") {
+        throw new EpochalError(`Cassette path is a directory: ${filePath}`);
+      }
+      throw new EpochalError(`Failed to open cassette for recording at ${filePath}: ${String(err)}`);
     }
-    mkdirSync(dirname(filePath), { recursive: true });
-    writeFileSync(filePath, "", "utf8");
     return new JsonlCassette("record", filePath, [], opts?.source ?? "live");
   }
 
@@ -436,6 +457,9 @@ export class JsonlCassette {
         headers: sanitizeHeadersForCassette(entry.response.headers, secrets),
         body_text: redactSecrets(entry.response.body_text, secrets),
       },
+      ...(entry.transport_error !== undefined
+        ? { transport_error: redactSecrets(entry.transport_error, secrets) }
+        : {}),
     };
     const serialized = redactSecrets(JSON.stringify(cleanEntry), secrets);
     const parsedClean = JSON.parse(serialized) as CassetteEntry;
@@ -515,24 +539,26 @@ export function assertEchoedAsOf(
 ): string {
   const requested = resolveAcceptDatetime(requestedAcceptDatetime, nowMs);
   if (typeof echoedAsOf !== "string" || !echoedAsOf.trim()) {
-    throw new EpochalAsOfMismatchError(requested.normalizedIso, echoedAsOf, "missing echoed as_of");
+    throw new EpochalAsOfMismatchError(requested.normalizedIso, echoedAsOf, "missing echoed as_of", "missing");
   }
   const echoedMs = Date.parse(echoedAsOf);
   if (!Number.isFinite(echoedMs)) {
-    throw new EpochalAsOfMismatchError(requested.normalizedIso, echoedAsOf, "unparseable echoed as_of");
+    throw new EpochalAsOfMismatchError(requested.normalizedIso, echoedAsOf, "unparseable echoed as_of", "unparseable");
   }
   if (echoedMs > requested.epochMs) {
     throw new EpochalAsOfMismatchError(
       requested.normalizedIso,
       echoedAsOf,
       "echoed as_of is later than requested Accept-Datetime",
+      "later",
     );
   }
   if (echoedMs !== requested.epochMs) {
     throw new EpochalAsOfMismatchError(
       requested.normalizedIso,
       echoedAsOf,
-      "echoed as_of does not match requested Accept-Datetime",
+      "echoed as_of is earlier than requested Accept-Datetime",
+      "earlier",
     );
   }
   return echoedAsOf;
@@ -587,9 +613,9 @@ function parseErrorEnvelope(
   }
   return new EpochalApiError({
     status,
-    errorType,
+    errorType: redactSecrets(errorType, secrets),
     message: redactSecrets(message, secrets),
-    requestId,
+    requestId: requestId !== null ? redactSecrets(requestId, secrets) : null,
     retryAfterSeconds: parseRetryAfter(headers["retry-after"]),
   });
 }
@@ -669,6 +695,19 @@ export class EpochalClient {
     if (this.cassette?.mode === "replay") {
       this.budget.consume();
       const entry = this.cassette.nextReplay(cassetteKey, url);
+      if (entry.transport_error !== undefined || entry.response.status === 0) {
+        const sanitizedErr = redactSecrets(entry.transport_error ?? "recorded transport failure", secrets);
+        this.telemetry.push({
+          provider: "epochal",
+          endpoint,
+          status: 0,
+          ok: false,
+          latency_ms: entry.latency_ms,
+          from_cassette: true,
+          error_type: "network_error",
+        });
+        throw new EpochalError(`Network error calling ${endpoint}: ${sanitizedErr}`);
+      }
       const ok = entry.response.status >= 200 && entry.response.status < 300;
       const errType = ok ? undefined : parseErrorEnvelope(entry.response.status, entry.response.body_text, entry.response.headers, secrets).errorType;
       this.telemetry.push({
@@ -703,14 +742,35 @@ export class EpochalClient {
 
     const start = this.perfNowMs();
     let res: Response;
+    let bodyText: string;
     try {
       res = await this.fetchImpl(url, {
         method: "POST",
         headers: wireHeaders,
         body: JSON.stringify(body),
       });
+      bodyText = await res.text();
     } catch (err) {
       const latencyMs = Math.max(0, Math.round(this.perfNowMs() - start));
+      const sanitizedErr = redactSecrets(String(err), activeSecrets);
+      if (this.cassette?.mode === "record") {
+        this.cassette.append(
+          {
+            version: 1,
+            recorded_at: new Date(this.nowMs()).toISOString(),
+            key: cassetteKey,
+            provider: "epochal",
+            method: "POST",
+            url,
+            headers: sanitizedForKey,
+            body,
+            response: { status: 0, headers: {}, body_text: "" },
+            transport_error: sanitizedErr,
+            latency_ms: latencyMs,
+          },
+          activeSecrets,
+        );
+      }
       this.telemetry.push({
         provider: "epochal",
         endpoint,
@@ -720,10 +780,9 @@ export class EpochalClient {
         from_cassette: false,
         error_type: "network_error",
       });
-      throw new EpochalError(`Network error calling ${endpoint}: ${redactSecrets(String(err), activeSecrets)}`);
+      throw new EpochalError(`Network error calling ${endpoint}: ${sanitizedErr}`);
     }
 
-    const bodyText = await res.text();
     const latencyMs = Math.max(0, Math.round(this.perfNowMs() - start));
     const responseHeaders = collectResponseHeaders(res.headers);
 
@@ -850,29 +909,45 @@ export class EpochalClient {
       const statusHeader = raw.headers["x-fetch-status-code"];
       const parsedCode = statusHeader !== undefined ? Number.parseInt(statusHeader, 10) : 0;
       const fetchStatusCode = Number.isFinite(parsedCode) ? parsedCode : 0;
-      const fetchStatusMessage = raw.headers["x-fetch-status-message"] ?? "";
-      const mementoDatetime = raw.headers["memento-datetime"] ?? null;
-      if (this.strictAsOf && mementoDatetime) {
-        const mementoMs = Date.parse(mementoDatetime);
-        if (!Number.isFinite(mementoMs)) {
+      const secrets = this.knownSecrets();
+      const fetchStatusMessage = redactSecrets(raw.headers["x-fetch-status-message"] ?? "", secrets);
+      const rawRequestId = raw.headers["x-request-id"] ?? null;
+      const requestId = rawRequestId !== null ? redactSecrets(rawRequestId, secrets) : null;
+      const mementoDatetime = raw.headers["memento-datetime"]?.trim() || null;
+      const isSuccessfulCapture = statusHeader === undefined || (fetchStatusCode >= 200 && fetchStatusCode < 300);
+
+      if (this.strictAsOf) {
+        if (mementoDatetime) {
+          const mementoMs = Date.parse(mementoDatetime);
+          if (!Number.isFinite(mementoMs)) {
+            throw new EpochalAsOfMismatchError(
+              instant.normalizedIso,
+              mementoDatetime,
+              "unparseable Memento-Datetime header",
+              "unparseable",
+            );
+          }
+          if (mementoMs > instant.epochMs) {
+            throw new EpochalAsOfMismatchError(
+              instant.normalizedIso,
+              mementoDatetime,
+              "Memento-Datetime header exceeds requested Accept-Datetime",
+              "later",
+            );
+          }
+        } else if (isSuccessfulCapture) {
           throw new EpochalAsOfMismatchError(
             instant.normalizedIso,
-            mementoDatetime,
-            "unparseable Memento-Datetime header",
-          );
-        }
-        if (mementoMs > instant.epochMs) {
-          throw new EpochalAsOfMismatchError(
-            instant.normalizedIso,
-            mementoDatetime,
-            "Memento-Datetime header exceeds requested Accept-Datetime",
+            null,
+            "missing Memento-Datetime header on page capture",
+            "missing",
           );
         }
       }
       return {
         format: "page",
-        as_of: instant.normalizedIso,
-        request_id: raw.headers["x-request-id"] ?? null,
+        as_of: mementoDatetime ? instant.normalizedIso : null,
+        request_id: requestId,
         url,
         fetch_status_code: fetchStatusCode,
         fetch_status_message: fetchStatusMessage,

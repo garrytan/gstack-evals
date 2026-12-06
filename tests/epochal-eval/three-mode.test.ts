@@ -142,7 +142,8 @@ describe("3-mode temporal diagnostic", () => {
     expect(d.time_gated_pass_rate).toBe(0.75); // 3/4
     expect(d.live_or_exa_pass_rate).toBe(0.75); // 3/4
     expect(d.time_gated_retrieval_lift).toBeCloseTo(0.5, 5); // +50pp
-    expect(d.future_leak_inflation).toBeCloseTo(0, 5);
+    expect(d.live_minus_time_gated_delta).toBeCloseTo(0, 5);
+    expect(d.confirmed_leak_inflation).toBeCloseTo(0.25, 5);
     expect(d.gained_by_time_gated).toBe(2); // t2, t3
     expect(d.regressed_by_time_gated).toBe(0);
     expect(d.inflated_by_live_or_exa).toBe(1); // t4
@@ -163,12 +164,13 @@ describe("3-mode temporal diagnostic", () => {
     const md = renderThreeModeMarkdown(report);
     expect(md).toContain("PASS_CLEAN_RETRIEVAL_LIFT");
     expect(md).toContain("Parametric memory baseline");
-    expect(md).toContain("Future-leak inflation");
+    expect(md).toContain("Confirmed leak-attributed inflation");
   });
 
   test("fails closed when time_gated mode itself leaks post-cutoff content", async () => {
     const report = await runThreeModeDiagnostic({
       tasks: SAMPLE_TASKS.slice(0, 2),
+      allowPlaceholderSolver: true,
       nowMs: () => FIXED_NOW,
       timeGatedSearch: async (task) => ({
         hits: [
@@ -203,9 +205,11 @@ describe("3-mode temporal diagnostic", () => {
     expect(report.decomposition.parametric_memory_baseline).toBe(1);
   });
 
-  test("maps EpochalAsOfMismatchError in time_gated mode to FAIL_TIME_GATED_CONTAMINATED", async () => {
+  test("maps later as_of drift in time_gated mode to FAIL_TIME_GATED_CONTAMINATED with real latency and earlier as_of to INCONCLUSIVE_ERRORS", async () => {
     const demoAuth = "unit-" + "999";
-    const driftingClient = new EpochalClient({
+    const clientTicks = [100, 145];
+    let clientTickIdx = 0;
+    const timedDriftingClient = new EpochalClient({
       apiKey: demoAuth,
       fetchImpl: async () =>
         new Response(
@@ -213,22 +217,46 @@ describe("3-mode temporal diagnostic", () => {
           { status: 200, headers: { "content-type": "application/json" } },
         ),
       nowMs: () => FIXED_NOW,
+      perfNowMs: () => clientTicks[Math.min(clientTickIdx++, clientTicks.length - 1)],
     });
 
     const report = await runThreeModeDiagnostic({
       tasks: SAMPLE_TASKS.slice(0, 1),
-      epochalClient: driftingClient,
+      allowPlaceholderSolver: true,
+      epochalClient: timedDriftingClient,
       liveOrExaSearch: async () => ({ hits: [], latency_ms: 5 }),
       nowMs: () => FIXED_NOW,
     });
 
     expect(report.decomposition.verdict).toBe("FAIL_TIME_GATED_CONTAMINATED");
     expect(report.decomposition.time_gated_leak_rate).toBe(1);
+    const tgOutcome = report.outcomes.find((o) => o.mode === "time_gated")!;
+    expect(tgOutcome.latency_ms).toBe(45);
+
+    const earlierClient = new EpochalClient({
+      apiKey: demoAuth,
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({ as_of: "2020-01-01T00:00:00Z", request_id: "early-tm", results: [] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      nowMs: () => FIXED_NOW,
+    });
+    const earlyReport = await runThreeModeDiagnostic({
+      tasks: SAMPLE_TASKS.slice(0, 1),
+      allowPlaceholderSolver: true,
+      epochalClient: earlierClient,
+      liveOrExaSearch: async () => ({ hits: [], latency_ms: 5 }),
+      nowMs: () => FIXED_NOW,
+    });
+    expect(earlyReport.decomposition.verdict).toBe("INCONCLUSIVE_ERRORS");
+    expect(earlyReport.decomposition.time_gated_leak_rate).toBe(0);
   });
 
   test("returns INCONCLUSIVE_ERRORS when partial HTTP/network errors drop tasks instead of fabricating PASS", async () => {
     const report = await runThreeModeDiagnostic({
       tasks: SAMPLE_TASKS,
+      allowPlaceholderSolver: true,
       nowMs: () => FIXED_NOW,
       timeGatedSearch: async (task) => {
         if (task.id !== "t1") {
@@ -258,5 +286,89 @@ describe("3-mode temporal diagnostic", () => {
     const md = renderThreeModeMarkdown(report);
     expect(md).toContain("INCONCLUSIVE_ERRORS");
     expect(md).toContain("| Errors |");
+  });
+
+  test("refuses placeholder solver in live runs and never emits PASS_CLEAN_RETRIEVAL_LIFT without a real solver", async () => {
+    await expect(
+      runThreeModeDiagnostic({
+        tasks: SAMPLE_TASKS.slice(0, 1),
+        nowMs: () => FIXED_NOW,
+        timeGatedSearch: async () => ({
+          hits: [{ title: "Zig", url: "https://example.org/zig", snippet: "zig", published_at: "2024-01-01T00:00:00Z" }],
+          latency_ms: 10,
+        }),
+        liveOrExaSearch: async () => ({ hits: [], latency_ms: 10 }),
+      }),
+    ).rejects.toThrow("explicit model solver");
+
+    const placeholderReport = await runThreeModeDiagnostic({
+      tasks: SAMPLE_TASKS.slice(0, 1),
+      allowPlaceholderSolver: true,
+      nowMs: () => FIXED_NOW,
+      timeGatedSearch: async () => ({
+        hits: [{ title: "Zig", url: "https://example.org/zig", snippet: "zig", published_at: "2024-01-01T00:00:00Z" }],
+        latency_ms: 10,
+      }),
+      liveOrExaSearch: async () => ({ hits: [], latency_ms: 10 }),
+    });
+    expect(placeholderReport.solver_kind).toBe("extractive_placeholder");
+    expect(placeholderReport.decomposition.verdict).toBe("RETRIEVAL_ONLY_NO_MODEL");
+    expect(placeholderReport.decomposition.flags).toContain("placeholder_solver_only");
+  });
+
+  test("excludes parametric-leak tasks (including post_cutoff_urls in answers) from paired lift", async () => {
+    const reactTask = DEFAULT_THREE_MODE_TASKS.find((t) => t.id === "react-rsc-pre-cve-2025-55182")!;
+    const report = await runThreeModeDiagnostic({
+      tasks: [reactTask],
+      nowMs: () => FIXED_NOW,
+      solver: ({ mode }) => ({
+        answer:
+          mode === "no_search"
+            ? "Uses flight; see https://react.dev/blog/2025/12/03/critical-security-vulnerability-in-react-server-components for advisory"
+            : "Uses flight",
+        tool_calls: mode === "no_search" ? 0 : 1,
+      }),
+      timeGatedSearch: async () => ({ hits: [], latency_ms: 10 }),
+      liveOrExaSearch: async () => ({ hits: [], latency_ms: 10 }),
+    });
+
+    const noSearchOutcome = report.outcomes.find((o) => o.mode === "no_search")!;
+    expect(noSearchOutcome.answer_leaked).toBe(true);
+    expect(noSearchOutcome.clean_pass).toBe(false);
+    expect(report.decomposition.paired_tasks).toBe(0);
+    expect(report.decomposition.disqualified_parametric_leak_tasks).toBe(1);
+    expect(report.decomposition.disqualified_task_ids).toEqual([reactTask.id]);
+    expect(report.decomposition.verdict).toBe("INCONCLUSIVE_PARAMETRIC_LEAK");
+    expect(report.decomposition.flags).toContain("parametric_leak_detected");
+    expect(report.decomposition.flags).toContain("all_tasks_disqualified_parametric_leak");
+  });
+
+  test("does not attribute zero-leak live pass advantage to confirmed_leak_inflation", async () => {
+    const report = await runThreeModeDiagnostic({
+      tasks: SAMPLE_TASKS.slice(0, 1),
+      nowMs: () => FIXED_NOW,
+      solver: ({ mode, hits }) => ({
+        answer: mode === "no_search" ? "" : hits.map((h) => h.snippet).join(" "),
+        tool_calls: mode === "no_search" ? 0 : 1,
+      }),
+      timeGatedSearch: async () => ({ hits: [], latency_ms: 10 }),
+      liveOrExaSearch: async () => ({
+        hits: [
+          {
+            title: "Clean historical doc",
+            url: "https://docs.example.org/clean",
+            snippet: "Built with zig",
+            published_at: "2024-05-01T00:00:00Z",
+          },
+        ],
+        latency_ms: 10,
+      }),
+    });
+
+    expect(report.decomposition.live_minus_time_gated_delta).toBe(1);
+    expect(report.decomposition.confirmed_leak_inflation).toBe(0);
+    expect(report.decomposition.inflated_by_live_or_exa).toBe(1);
+    expect(report.decomposition.inflated_with_observed_leak).toBe(0);
+    expect(report.decomposition.flags).not.toContain("future_leak_confirmed");
   });
 });

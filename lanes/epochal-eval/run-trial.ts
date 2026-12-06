@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import {
   DEFAULT_MAX_REQUESTS,
   EpochalClient,
@@ -23,6 +23,7 @@ import {
   renderThreeModeMarkdown,
   runThreeModeDiagnostic,
   type ThreeModeReport,
+  type ThreeModeSolver,
 } from "./three-mode.ts";
 
 export type TrialMode = "leak-gate" | "compare" | "dry-run";
@@ -55,7 +56,7 @@ export const CLI_USAGE = [
   "  --out <dir>                          Directory for JSON and Markdown outputs",
   "  --record <cassette.jsonl>            Record sanitized HTTP responses to JSONL",
   "  --replay <cassette.jsonl>            Replay HTTP responses from JSONL (keyless)",
-  "  --force                              Allow --record to overwrite a non-empty cassette",
+  "  --force                              Allow --record to overwrite an existing cassette",
   "  --max-requests <n>                   Hard request cap (default: 100)",
   "  --num-results <n>                    Results per search query, 1..20 (default: 10)",
   "  --providers <csv>                    Subset of epochal_time_portal,exa_date_filtered,epochal_live",
@@ -153,7 +154,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     throw new EpochalError("--record and --replay cannot be used together");
   }
   if (!modeExplicit && replayPath) {
-    mode = "compare";
+    mode = "leak-gate";
   }
 
   return {
@@ -177,7 +178,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
 export function createDryRunFetch(nowMs: () => number = () => Date.UTC(2026, 11, 6, 3, 0, 0)): FetchLike {
   const eventByQuery = new Map(LEAK_GATE_EVENTS.map((e) => [e.query, e]));
   const taskByQuery = new Map(DEFAULT_THREE_MODE_TASKS.map((t) => [t.query, t]));
-  // Deterministic 7/12 Exa leak subset (~58.3%, reflecting historical date-filter leakage)
+  // Synthetic 7/12 Exa leak fixture for keyless leak-detection smoke coverage
   const exaLeakyEventIds = new Set<string>([
     "xz-backdoor-cve-2024-3094",
     "deno-2-0-0",
@@ -396,8 +397,35 @@ export interface TrialRunSummary {
 
 export interface RunCliDeps {
   fetchImpl?: FetchLike;
+  solver?: ThreeModeSolver;
   stdout?: (line: string) => void;
   nowMs?: () => number;
+}
+
+const OUTPUT_FILENAMES = [
+  "leak-gate.json",
+  "leak-gate.md",
+  "three-mode.json",
+  "three-mode.md",
+  "summary.json",
+] as const;
+
+function assertNoCassetteOutputCollision(cassettePath: string | null, outDir: string | null): void {
+  if (!cassettePath || !outDir) return;
+  const resolvedCassette = resolve(cassettePath);
+  const resolvedOut = resolve(outDir);
+  if (resolvedCassette === resolvedOut) {
+    throw new EpochalError(
+      `Cassette path (${cassettePath}) collides with --out directory (${outDir}). Choose a separate path.`,
+    );
+  }
+  for (const name of OUTPUT_FILENAMES) {
+    if (resolvedCassette === resolve(resolvedOut, name)) {
+      throw new EpochalError(
+        `Cassette path (${cassettePath}) collides with report file ${name} under --out (${outDir}). Choose a separate path.`,
+      );
+    }
+  }
 }
 
 export async function runCli(argv: readonly string[], deps: RunCliDeps = {}): Promise<{ exitCode: number; summary?: TrialRunSummary }> {
@@ -411,6 +439,32 @@ export async function runCli(argv: readonly string[], deps: RunCliDeps = {}): Pr
 
   const isDryRun = args.mode === "dry-run";
   const isReplay = args.replayPath !== null;
+  const willRunThreeMode = args.mode === "compare" || isDryRun;
+
+  assertNoCassetteOutputCollision(args.recordPath ?? args.replayPath, args.outDir);
+
+  if (willRunThreeMode) {
+    if (!args.providers.includes("epochal_time_portal")) {
+      throw new EpochalError(
+        `--mode ${args.mode} requires epochal_time_portal in --providers (got: ${args.providers.join(",")})`,
+      );
+    }
+    if (!args.providers.includes("exa_date_filtered") && !args.providers.includes("epochal_live")) {
+      throw new EpochalError(
+        `--mode ${args.mode} requires exa_date_filtered or epochal_live in --providers for the live_or_exa arm (got: ${args.providers.join(",")})`,
+      );
+    }
+  }
+
+  const replayCassette = args.replayPath ? JsonlCassette.replayFromFile(args.replayPath) : undefined;
+  const effectiveDryRun = isDryRun || (replayCassette?.isDryRun() ?? false);
+
+  if (args.mode === "compare" && !effectiveDryRun && !deps.solver) {
+    throw new EpochalError(
+      "Live --mode compare requires an explicit model solver (none is wired in standalone CLI). Use --mode leak-gate for the Phase 1 Epochal vs Exa search benchmark, or --mode dry-run for keyless synthetic smoke.",
+    );
+  }
+
   const nowMs = deps.nowMs ?? (isDryRun ? () => Date.UTC(2026, 11, 6, 3, 0, 0) : () => Date.now());
   const fetchImpl = deps.fetchImpl ?? (isDryRun ? createDryRunFetch(nowMs) : undefined);
 
@@ -418,9 +472,7 @@ export async function runCli(argv: readonly string[], deps: RunCliDeps = {}): Pr
 
   const needsEpochal =
     args.providers.includes("epochal_time_portal") ||
-    args.providers.includes("epochal_live") ||
-    args.mode === "compare" ||
-    isDryRun;
+    args.providers.includes("epochal_live");
   const needsExa = args.providers.includes("exa_date_filtered");
 
   const dryRunAuth = isDryRun ? "dry-run-only" : undefined;
@@ -435,16 +487,14 @@ export async function runCli(argv: readonly string[], deps: RunCliDeps = {}): Pr
     }
   }
 
-  const cassette = args.replayPath
-    ? JsonlCassette.replayFromFile(args.replayPath)
-    : args.recordPath
+  const cassette =
+    replayCassette ??
+    (args.recordPath
       ? JsonlCassette.recordToFile(args.recordPath, {
           force: args.force,
           source: isDryRun ? "dry_run" : "live",
         })
-      : undefined;
-
-  const effectiveDryRun = isDryRun || (cassette?.isDryRun() ?? false);
+      : undefined);
 
   const epochalClient = needsEpochal
     ? new EpochalClient({
@@ -476,19 +526,7 @@ export async function runCli(argv: readonly string[], deps: RunCliDeps = {}): Pr
     nowMs,
   });
 
-  let threeMode: ThreeModeReport | undefined;
-  if (args.mode === "compare" || isDryRun) {
-    threeMode = await runThreeModeDiagnostic({
-      epochalClient,
-      exaClient,
-      liveOrExaBackend: exaClient ? "exa_date_filtered" : "epochal_live",
-      numResults: args.numResults,
-      dryRun: effectiveDryRun,
-      replayed: isReplay,
-      nowMs,
-    });
-  }
-
+  // Persist leak-gate outputs immediately so a later budget cap or error in three-mode never loses completed leak-gate results.
   const writtenFiles: string[] = [];
   if (args.outDir) {
     mkdirSync(args.outDir, { recursive: true });
@@ -497,7 +535,23 @@ export async function runCli(argv: readonly string[], deps: RunCliDeps = {}): Pr
     writeFileSync(lgJsonPath, JSON.stringify(leakGate, null, 2) + "\n", "utf8");
     writeFileSync(lgMdPath, renderLeakGateMarkdown(leakGate), "utf8");
     writtenFiles.push(lgJsonPath, lgMdPath);
+  }
 
+  let threeMode: ThreeModeReport | undefined;
+  if (willRunThreeMode) {
+    threeMode = await runThreeModeDiagnostic({
+      epochalClient,
+      exaClient,
+      liveOrExaBackend: args.providers.includes("exa_date_filtered") ? "exa_date_filtered" : "epochal_live",
+      solver: deps.solver,
+      numResults: args.numResults,
+      dryRun: effectiveDryRun,
+      replayed: isReplay,
+      nowMs,
+    });
+  }
+
+  if (args.outDir) {
     if (threeMode) {
       const tmJsonPath = join(args.outDir, "three-mode.json");
       const tmMdPath = join(args.outDir, "three-mode.md");

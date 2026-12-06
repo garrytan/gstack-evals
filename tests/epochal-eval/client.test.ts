@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -388,5 +388,118 @@ describe("JsonlCassette record/replay and zero-secret guarantee", () => {
     }
 
     expect(redactSecrets(`header x-api-key: ${TEST_TOKEN}`, [TEST_TOKEN])).not.toContain(TEST_TOKEN);
+  });
+
+  test("strict page fetch fails closed on missing Memento-Datetime and distinguishes archived 404 unavailable pages", async () => {
+    const fetchImpl: FetchLike = async (_input, init) => {
+      const body = JSON.parse(String(init?.body)) as { url: string };
+      if (body.url.includes("missing-memento")) {
+        return new Response("<html>live-or-unverified</html>", {
+          status: 200,
+          headers: { "content-type": "text/html", "x-fetch-status-code": "200", "x-fetch-status-message": "OK" },
+        });
+      }
+      return new Response("Not archived", {
+        status: 200,
+        headers: { "content-type": "text/plain", "x-fetch-status-code": "404", "x-fetch-status-message": "Not Found" },
+      });
+    };
+
+    const client = new EpochalClient({ apiKey: TEST_TOKEN, fetchImpl, nowMs: () => FIXED_NOW });
+    try {
+      await client.timePortalFetch("https://example.org/missing-memento", "2026-03-01T00:00:00Z", { format: "page" });
+      expect.unreachable("missing Memento-Datetime on 200 capture must throw");
+    } catch (err) {
+      expect(err).toBeInstanceOf(EpochalAsOfMismatchError);
+      expect((err as EpochalAsOfMismatchError).kind).toBe("missing");
+    }
+
+    const unavail = await client.timePortalFetch("https://example.org/not-found", "2026-03-01T00:00:00Z", { format: "page" });
+    expect(unavail.fetch_status_code).toBe(404);
+    expect(unavail.memento_datetime).toBeNull();
+    expect(unavail.as_of).toBeNull();
+  });
+
+  test("redacts reflected credentials across error.type, error.request_id, and x-request-id header fallback", async () => {
+    const fetchImpl: FetchLike = async (_input, init) => {
+      const body = JSON.parse(String(init?.body)) as { query: string };
+      if (body.query === "envelope") {
+        return new Response(
+          JSON.stringify({
+            error: {
+              type: `bad_${TEST_EK_TOKEN}`,
+              message: "failed",
+              request_id: `req_${TEST_EK_TOKEN}`,
+            },
+          }),
+          { status: 400, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("gateway error", {
+        status: 502,
+        headers: { "x-request-id": `hdr_${TEST_EK_TOKEN}` },
+      });
+    };
+
+    const client = new EpochalClient({ apiKey: TEST_EK_TOKEN, fetchImpl, nowMs: () => FIXED_NOW });
+    for (const q of ["envelope", "header-fallback"]) {
+      try {
+        await client.liveSearch(q);
+        expect.unreachable("should throw EpochalApiError");
+      } catch (err) {
+        expect(err).toBeInstanceOf(EpochalApiError);
+        const apiErr = err as EpochalApiError;
+        expect(apiErr.message).not.toContain(TEST_EK_TOKEN);
+        expect(apiErr.errorType).not.toContain(TEST_EK_TOKEN);
+        expect(apiErr.requestId ?? "").not.toContain(TEST_EK_TOKEN);
+      }
+    }
+  });
+
+  test("records and deterministically replays transport errors and interrupted response body reads", async () => {
+    const dir = makeTempDir();
+    const cassettePath = join(dir, "transport-err.jsonl");
+    let mode: "network" | "body" = "network";
+    const fetchImpl: FetchLike = async () => {
+      if (mode === "network") {
+        throw new Error(`ECONNRESET with secret ${TEST_EK_TOKEN}`);
+      }
+      return {
+        status: 200,
+        headers: new Headers({ "content-type": "application/json" }),
+        text: async () => {
+          throw new Error(`stream truncated ${TEST_EK_TOKEN}`);
+        },
+      } as unknown as Response;
+    };
+
+    const recorder = JsonlCassette.recordToFile(cassettePath);
+    const recClient = new EpochalClient({ apiKey: TEST_EK_TOKEN, fetchImpl, cassette: recorder, nowMs: () => FIXED_NOW });
+
+    await expect(recClient.liveSearch("net-fail")).rejects.toThrow("Network error calling /v1/search");
+    mode = "body";
+    await expect(recClient.liveSearch("body-fail")).rejects.toThrow("Network error calling /v1/search");
+
+    const disk = readFileSync(cassettePath, "utf8");
+    expect(disk).not.toContain(TEST_EK_TOKEN);
+    expect(disk).toContain("transport_error");
+
+    const replayer = JsonlCassette.replayFromFile(cassettePath);
+    const replayClient = new EpochalClient({ cassette: replayer, nowMs: () => FIXED_NOW });
+    await expect(replayClient.liveSearch("net-fail")).rejects.toThrow("Network error calling /v1/search");
+    await expect(replayClient.liveSearch("body-fail")).rejects.toThrow("Network error calling /v1/search");
+  });
+
+  test("JsonlCassette.recordToFile enforces atomic exclusive wx creation and rejects directory paths with EpochalError", () => {
+    const dir = makeTempDir();
+    const emptyExisting = join(dir, "empty.jsonl");
+    writeFileSync(emptyExisting, "", "utf8");
+
+    expect(() => JsonlCassette.recordToFile(emptyExisting)).toThrow(EpochalError);
+    expect(() => JsonlCassette.recordToFile(dir)).toThrow(EpochalError);
+    expect(() => JsonlCassette.recordToFile(dir, { force: true })).toThrow(EpochalError);
+    // With force: true on a regular file, overwrite succeeds.
+    const forced = JsonlCassette.recordToFile(emptyExisting, { force: true });
+    expect(forced.mode).toBe("record");
   });
 });

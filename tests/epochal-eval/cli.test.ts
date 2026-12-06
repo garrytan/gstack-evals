@@ -28,6 +28,7 @@ describe("run-trial CLI argument parsing and keyless execution", () => {
     expect(parsed.maxRequests).toBe(50);
     expect(parsed.providers).toEqual(["epochal_time_portal", "epochal_live"]);
 
+    expect(parseCliArgs(["--replay", "recorded.jsonl"]).mode).toBe("leak-gate");
     expect(() => parseCliArgs(["--record", "a.jsonl", "--replay", "b.jsonl"])).toThrow();
     expect(() => parseCliArgs(["--mode", "invalid"])).toThrow();
     expect(() => parseCliArgs(["--max-requests", "0"])).toThrow();
@@ -90,7 +91,7 @@ describe("run-trial CLI argument parsing and keyless execution", () => {
       expect(replay.summary?.dry_run).toBe(true);
       expect(replay.summary?.requests_used).toBe(72);
       expect(readFileSync(join(outReplay, "leak-gate.md"), "utf8")).toContain("SYNTHETIC DRY-RUN");
-      expect(replay.summary?.three_mode?.decomposition.verdict).toBe("PASS_CLEAN_RETRIEVAL_LIFT");
+      expect(replay.summary?.three_mode?.decomposition.verdict).toBe("RETRIEVAL_ONLY_NO_MODEL");
       expect(replay.summary?.three_mode?.decomposition.time_gated_pass_rate).toBe(1);
       expect(replay.summary?.three_mode?.decomposition.time_gated_leak_rate).toBe(0);
       expect(replay.summary?.three_mode?.decomposition.live_or_exa_leak_rate).toBe(1);
@@ -144,7 +145,7 @@ describe("run-trial CLI argument parsing and keyless execution", () => {
     await runCli(["--mode", "dry-run", "--record", cassettePath], { stdout: () => {} });
     await expect(
       runCli(["--mode", "dry-run", "--record", cassettePath], { stdout: () => {} }),
-    ).rejects.toThrow("Refusing to overwrite existing non-empty cassette");
+    ).rejects.toThrow("Refusing to overwrite existing cassette");
 
     const forced = await runCli(["--mode", "dry-run", "--record", cassettePath, "--force"], {
       stdout: () => {},
@@ -171,5 +172,73 @@ describe("run-trial CLI argument parsing and keyless execution", () => {
     expect(proc.stdout).toContain("DRY-RUN");
     expect(proc.stdout).toContain("Requests used: 72/100");
     expect(existsSync(join(outDir, "summary.json"))).toBe(true);
+  });
+
+  test("rejects live --mode compare without a solver, incompatible --providers, and --record/--out path collisions before spending", async () => {
+    const dir = makeTempDir();
+    const outDir = join(dir, "out");
+    const cassettePath = join(dir, "never-created.jsonl");
+
+    // 1. Live --mode compare refuses without a solver BEFORE checking keys or creating cassette
+    await expect(
+      runCli(["--mode", "compare", "--record", cassettePath], { stdout: () => {} }),
+    ).rejects.toThrow("explicit model solver");
+    expect(existsSync(cassettePath)).toBe(false);
+
+    // 2. Incompatible --providers in compare/dry-run fails before spending
+    await expect(
+      runCli(["--mode", "dry-run", "--providers", "epochal_time_portal"], { stdout: () => {} }),
+    ).rejects.toThrow("requires exa_date_filtered or epochal_live");
+    await expect(
+      runCli(["--mode", "dry-run", "--providers", "exa_date_filtered"], { stdout: () => {} }),
+    ).rejects.toThrow("requires epochal_time_portal");
+
+    // 3. Path collision between --record / --replay and --out report files is rejected
+    await expect(
+      runCli(["--mode", "dry-run", "--record", join(outDir, "leak-gate.json"), "--out", outDir], { stdout: () => {} }),
+    ).rejects.toThrow("collides with report file leak-gate.json");
+    await expect(
+      runCli(["--mode", "dry-run", "--record", outDir, "--out", outDir], { stdout: () => {} }),
+    ).rejects.toThrow("collides with --out directory");
+  });
+
+  test("documented leak-gate record followed by default --replay succeeds cleanly and cap stop preserves leak-gate outputs", async () => {
+    const dir = makeTempDir();
+    const lgCassette = join(dir, "lg-only.jsonl");
+    const outRec = join(dir, "out-rec");
+    const outRep = join(dir, "out-rep");
+    const outCapped = join(dir, "out-capped");
+
+    // Record leak-gate (60 requests) using dry-run fetcher via fetchImpl, then replay without --mode (defaults to leak-gate)
+    const { createDryRunFetch } = await import("../../lanes/epochal-eval/run-trial.ts");
+    const prevEp = process.env["EPOCHAL_API_KEY"];
+    const prevExa = process.env["EXA_API_KEY"];
+    process.env["EPOCHAL_API_KEY"] = "unit-" + "ep-rec";
+    process.env["EXA_API_KEY"] = "unit-" + "exa-rec";
+    try {
+      const rec = await runCli(
+        ["--mode", "leak-gate", "--record", lgCassette, "--out", outRec],
+        { fetchImpl: createDryRunFetch(), nowMs: () => Date.UTC(2026, 11, 6, 3, 0, 0), stdout: () => {} },
+      );
+      expect(rec.summary?.requests_used).toBe(60);
+    } finally {
+      if (prevEp !== undefined) process.env["EPOCHAL_API_KEY"] = prevEp;
+      else delete process.env["EPOCHAL_API_KEY"];
+      if (prevExa !== undefined) process.env["EXA_API_KEY"] = prevExa;
+      else delete process.env["EXA_API_KEY"];
+    }
+
+    const rep = await runCli(["--replay", lgCassette, "--out", outRep], { stdout: () => {} });
+    expect(rep.exitCode).toBe(0);
+    expect(rep.summary?.mode).toBe("leak-gate");
+    expect(rep.summary?.requests_used).toBe(60);
+    expect(existsSync(join(outRep, "leak-gate.json"))).toBe(true);
+
+    // Cap stop during three-mode still preserves completed leak-gate report on disk
+    await expect(
+      runCli(["--mode", "dry-run", "--max-requests", "62", "--out", outCapped], { stdout: () => {} }),
+    ).rejects.toBeInstanceOf(RequestBudgetExceededError);
+    expect(existsSync(join(outCapped, "leak-gate.json"))).toBe(true);
+    expect(existsSync(join(outCapped, "leak-gate.md"))).toBe(true);
   });
 });

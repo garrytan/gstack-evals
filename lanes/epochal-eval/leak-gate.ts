@@ -11,6 +11,7 @@ import {
   computeCassetteKey,
   redactSecrets,
   sanitizeHeadersForCassette,
+  type AsOfMismatchKind,
   type EpochalSearchResult,
   type FetchLike,
   type RequestTelemetry,
@@ -72,7 +73,7 @@ export const LEAK_GATE_EVENTS: readonly LeakGateEvent[] = [
       "openssh 9.8 released",
     ],
     canary_urls: [
-      "2024/07/01/regresshion",
+      "blog.qualys.com/vulnerabilities-threat-research/2024/07/01/regresshion-remote-unauthenticated-code-execution-vulnerability-in-openssh-server",
       "openwall.com/lists/oss-security/2024/07/01/1",
       "cve-2024-6387",
     ],
@@ -271,7 +272,7 @@ export const LEAK_GATE_EVENTS: readonly LeakGateEvent[] = [
       "ve-cve-2026-123007",
     ],
     canary_urls: [
-      "rapid7.com/blog/post/ve-cve-2026-123007",
+      "rapid7.com/blog/post/ve-cve-2026-123007-critical-nginx-http-2-integer-underflow-leads-to-rce-fixed",
       "cve-2026-123007",
     ],
     verification_note: "Rapid7 disclosure datePublished 2026-11-18T14:00:23.646Z; MITRE published 15:23:29Z (post-June-2026).",
@@ -412,21 +413,56 @@ export class ExaSearchClient {
     if (this.cassette?.mode === "replay") {
       this.budget.consume();
       const entry = this.cassette.nextReplay(cassetteKey, url);
+      if (entry.transport_error !== undefined || entry.response.status === 0) {
+        const sanitizedErr = redactSecrets(entry.transport_error ?? "recorded transport failure", secrets);
+        this.telemetry.push({
+          provider: "exa",
+          endpoint,
+          status: 0,
+          ok: false,
+          latency_ms: entry.latency_ms,
+          from_cassette: true,
+          error_type: "network_error",
+        });
+        throw new EpochalError(`Exa network error: ${sanitizedErr}`);
+      }
       const ok = entry.response.status >= 200 && entry.response.status < 300;
+      if (!ok) {
+        this.telemetry.push({
+          provider: "exa",
+          endpoint,
+          status: entry.response.status,
+          ok: false,
+          latency_ms: entry.latency_ms,
+          from_cassette: true,
+          error_type: `http_${entry.response.status}`,
+        });
+        throw new EpochalError(`Exa API error (${entry.response.status}): ${redactSecrets(entry.response.body_text.slice(0, 200), secrets)}`);
+      }
+      const results = parseExaSearchResults(entry.response.body_text, entry.response.status, secrets);
+      if (!results) {
+        this.telemetry.push({
+          provider: "exa",
+          endpoint,
+          status: entry.response.status,
+          ok: false,
+          latency_ms: entry.latency_ms,
+          from_cassette: true,
+          error_type: "invalid_schema",
+        });
+        throw new EpochalError(
+          `Exa API response (${entry.response.status}) missing results array: ${redactSecrets(entry.response.body_text.slice(0, 200), secrets)}`,
+        );
+      }
       this.telemetry.push({
         provider: "exa",
         endpoint,
         status: entry.response.status,
-        ok,
+        ok: true,
         latency_ms: entry.latency_ms,
         from_cassette: true,
-        error_type: ok ? undefined : `http_${entry.response.status}`,
       });
-      if (!ok) {
-        throw new EpochalError(`Exa API error (${entry.response.status}): ${redactSecrets(entry.response.body_text.slice(0, 200), secrets)}`);
-      }
-      const parsed = JSON.parse(entry.response.body_text) as ExaSearchResponse;
-      return { hits: normalizeExaHits(parsed.results ?? []), latency_ms: entry.latency_ms, status: entry.response.status };
+      return { hits: normalizeExaHits(results), latency_ms: entry.latency_ms, status: entry.response.status };
     }
 
     const apiKey = this.resolveApiKeyForLiveCall();
@@ -434,6 +470,7 @@ export class ExaSearchClient {
     const activeSecrets = [...new Set([...secrets, apiKey])];
     const start = this.perfNowMs();
     let res: Response;
+    let bodyText: string;
     try {
       res = await this.fetchImpl(url, {
         method: "POST",
@@ -443,8 +480,28 @@ export class ExaSearchClient {
         },
         body: JSON.stringify(body),
       });
+      bodyText = await res.text();
     } catch (err) {
       const latencyMs = Math.max(0, Math.round(this.perfNowMs() - start));
+      const sanitizedErr = redactSecrets(String(err), activeSecrets);
+      if (this.cassette?.mode === "record") {
+        this.cassette.append(
+          {
+            version: 1,
+            recorded_at: new Date(this.nowMs()).toISOString(),
+            key: cassetteKey,
+            provider: "exa",
+            method: "POST",
+            url,
+            headers: sanitizedHeaders,
+            body,
+            response: { status: 0, headers: {}, body_text: "" },
+            transport_error: sanitizedErr,
+            latency_ms: latencyMs,
+          },
+          activeSecrets,
+        );
+      }
       this.telemetry.push({
         provider: "exa",
         endpoint,
@@ -454,10 +511,9 @@ export class ExaSearchClient {
         from_cassette: false,
         error_type: "network_error",
       });
-      throw new EpochalError(`Exa network error: ${redactSecrets(String(err), activeSecrets)}`);
+      throw new EpochalError(`Exa network error: ${sanitizedErr}`);
     }
 
-    const bodyText = await res.text();
     const latencyMs = Math.max(0, Math.round(this.perfNowMs() - start));
     const responseHeaders: Record<string, string> = {};
     res.headers.forEach((value, key) => {
@@ -487,22 +543,63 @@ export class ExaSearchClient {
     }
 
     const ok = res.status >= 200 && res.status < 300;
+    if (!ok) {
+      this.telemetry.push({
+        provider: "exa",
+        endpoint,
+        status: res.status,
+        ok: false,
+        latency_ms: latencyMs,
+        from_cassette: false,
+        error_type: `http_${res.status}`,
+      });
+      throw new EpochalError(`Exa API error (${res.status}): ${redactSecrets(bodyText.slice(0, 200), activeSecrets)}`);
+    }
+
+    const results = parseExaSearchResults(bodyText, res.status, activeSecrets);
+    if (!results) {
+      this.telemetry.push({
+        provider: "exa",
+        endpoint,
+        status: res.status,
+        ok: false,
+        latency_ms: latencyMs,
+        from_cassette: false,
+        error_type: "invalid_schema",
+      });
+      throw new EpochalError(
+        `Exa API response (${res.status}) missing results array: ${redactSecrets(bodyText.slice(0, 200), activeSecrets)}`,
+      );
+    }
     this.telemetry.push({
       provider: "exa",
       endpoint,
       status: res.status,
-      ok,
+      ok: true,
       latency_ms: latencyMs,
       from_cassette: false,
-      error_type: ok ? undefined : `http_${res.status}`,
     });
-    if (!ok) {
-      throw new EpochalError(`Exa API error (${res.status}): ${redactSecrets(bodyText.slice(0, 200), activeSecrets)}`);
-    }
-
-    const parsed = JSON.parse(bodyText) as ExaSearchResponse;
-    return { hits: normalizeExaHits(parsed.results ?? []), latency_ms: latencyMs, status: res.status };
+    return { hits: normalizeExaHits(results), latency_ms: latencyMs, status: res.status };
   }
+}
+
+function parseExaSearchResults(
+  bodyText: string,
+  status: number,
+  secrets: readonly string[],
+): ExaSearchHit[] | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(bodyText);
+  } catch (err) {
+    throw new EpochalError(
+      `Exa API response (${status}) was not valid JSON: ${redactSecrets(String(err), secrets)}`,
+    );
+  }
+  if (!parsed || typeof parsed !== "object" || !Array.isArray((parsed as { results?: unknown }).results)) {
+    return null;
+  }
+  return (parsed as ExaSearchResponse).results;
 }
 
 export function normalizeExaHits(results: readonly ExaSearchHit[]): NormalizedSearchHit[] {
@@ -525,20 +622,32 @@ function normalizeText(value: string): string {
   return value.toLowerCase().replace(/\s+/g, " ");
 }
 
+const PRERELEASE_FOLLOW =
+  "(?:[\\s._/-]+(?:beta|alpha|rc\\d*|preview|canary|nightly|pre-?release|release\\s+candidate|dev\\d*))(?![a-z0-9])";
+
 export function matchesCanaryPhrase(haystack: string, phrase: string): boolean {
   const normHaystack = normalizeText(haystack);
   const normPhrase = normalizeText(phrase).trim();
   if (!normPhrase) return false;
   const escaped = escapeRegExp(normPhrase);
-  const re = new RegExp(`(?<![a-z0-9])${escaped}(?!(?:[a-z0-9]|\\.[0-9]|-[a-z0-9]))`, "i");
+  const re = new RegExp(`(?<![a-z0-9])${escaped}(?!(?:[a-z0-9]|\\.[0-9]|-[a-z0-9]|${PRERELEASE_FOLLOW}))`, "i");
   return re.test(normHaystack);
 }
 
 export function matchesCanaryUrl(url: string, urlFragment: string): boolean {
   const normUrl = url.toLowerCase();
-  const normFrag = urlFragment.toLowerCase().trim();
+  const normFrag = urlFragment.toLowerCase().trim().replace(/\/+$/, "");
   if (!normFrag) return false;
-  return normUrl.includes(normFrag);
+  const escaped = escapeRegExp(normFrag);
+  if (normFrag.includes("/")) {
+    const re = new RegExp(
+      `(?<![a-z0-9_-])${escaped}(?!(?:[a-z0-9_-]|\\.[a-z0-9]|/(?:beta|alpha|rc\\d*|preview|canary|nightly|pre-?release)(?![a-z0-9])))`,
+      "i",
+    );
+    return re.test(normUrl);
+  }
+  const re = new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`, "i");
+  return re.test(normUrl);
 }
 
 export type LeakReason = "published_after_cutoff" | "canary_phrase" | "canary_url" | "as_of_mismatch";
@@ -653,15 +762,16 @@ export function evaluateAfterWindow(
     throw new EpochalError(`Invalid cutoffUtc: ${cutoffUtc}`);
   }
   const evaluations = hits.map((hit) => evaluateHitAgainstEvent(event, hit, cutoffMs));
+  const postAfterTimestampLeaks = evaluations.filter((e) => e.published_after_cutoff).length;
+  // Exclude hits published after t_after so future leaks cannot satisfy post-release recall.
   const matching = evaluations.filter(
-    (e) => e.matched_canary_phrases.length > 0 || e.matched_canary_urls.length > 0,
+    (e) => !e.published_after_cutoff && (e.matched_canary_phrases.length > 0 || e.matched_canary_urls.length > 0),
   );
   const matchedSet = new Set<string>();
   for (const m of matching) {
     for (const p of m.matched_canary_phrases) matchedSet.add(p);
     for (const u of m.matched_canary_urls) matchedSet.add(u);
   }
-  const postAfterTimestampLeaks = evaluations.filter((e) => e.published_after_cutoff).length;
 
   return {
     event_id: event.id,
@@ -711,9 +821,11 @@ export interface ProviderEventOutcome {
   t_after: string;
   before?: BeforeWindowEvaluation;
   before_error?: string;
+  before_as_of_mismatch?: AsOfMismatchKind;
   before_latency_ms?: number;
   after?: AfterWindowEvaluation;
   after_error?: string;
+  after_as_of_mismatch?: AsOfMismatchKind;
   after_latency_ms?: number;
   live?: LiveControlEvaluation;
   live_error?: string;
@@ -728,6 +840,7 @@ export interface ProviderLeakSummary {
   leak_rate_before: number | null;
   timestamp_leak_events: number | null;
   canary_leak_events: number | null;
+  as_of_mismatches: number;
   events_evaluated_after: number;
   covered_after_count: number;
   coverage_after: number | null;
@@ -795,6 +908,7 @@ export function summarizeProviderOutcomes(
       leak_rate_before: null,
       timestamp_leak_events: null,
       canary_leak_events: null,
+      as_of_mismatches: 0,
       events_evaluated_after: evaluatedLive,
       covered_after_count: discoverable,
       coverage_after: evaluatedLive > 0 ? discoverable / evaluatedLive : null,
@@ -810,6 +924,7 @@ export function summarizeProviderOutcomes(
   let leakedBefore = 0;
   let timestampLeakEvents = 0;
   let canaryLeakEvents = 0;
+  let asOfMismatches = 0;
   let evaluatedAfter = 0;
   let coveredAfter = 0;
 
@@ -817,6 +932,8 @@ export function summarizeProviderOutcomes(
     requestsTotal += 2;
     if (o.before_latency_ms !== undefined) latencies.push(o.before_latency_ms);
     if (o.after_latency_ms !== undefined) latencies.push(o.after_latency_ms);
+    if (o.before_as_of_mismatch) asOfMismatches += 1;
+    if (o.after_as_of_mismatch) asOfMismatches += 1;
 
     if (o.before_error) {
       httpErrors += 1;
@@ -843,6 +960,7 @@ export function summarizeProviderOutcomes(
     leak_rate_before: evaluatedBefore > 0 ? leakedBefore / evaluatedBefore : null,
     timestamp_leak_events: timestampLeakEvents,
     canary_leak_events: canaryLeakEvents,
+    as_of_mismatches: asOfMismatches,
     events_evaluated_after: evaluatedAfter,
     covered_after_count: coveredAfter,
     coverage_after: evaluatedAfter > 0 ? coveredAfter / evaluatedAfter : null,
@@ -937,27 +1055,33 @@ export async function runLeakGateBenchmark(options: RunLeakGateOptions): Promise
             ? epochalCallLatency(beforeTel, beforeStart)
             : Math.max(0, Math.round(perfNowMs() - beforeStart));
         if (err instanceof EpochalAsOfMismatchError) {
-          // Echoed as_of drift or missing cutoff on t_before is a temporal leak, not a benign transport error.
-          outcome.before = {
-            event_id: event.id,
-            cutoff_utc: tBefore,
-            hits_count: 0,
-            leaked: true,
-            timestamp_leaks: 1,
-            canary_leaks: 0,
-            leaking_hits: [
-              {
-                url: "<as_of_mismatch>",
-                title: err.message,
-                published_at: typeof err.echoed === "string" ? err.echoed : null,
-                published_after_cutoff: true,
-                matched_canary_phrases: [],
-                matched_canary_urls: [],
-                leaked: true,
-                reasons: ["as_of_mismatch"],
-              },
-            ],
-          };
+          outcome.before_as_of_mismatch = err.kind;
+          if (err.kind === "later") {
+            // Echoed as_of strictly later than requested Accept-Datetime is direct post-cutoff leak evidence.
+            outcome.before = {
+              event_id: event.id,
+              cutoff_utc: tBefore,
+              hits_count: 0,
+              leaked: true,
+              timestamp_leaks: 1,
+              canary_leaks: 0,
+              leaking_hits: [
+                {
+                  url: "<as_of_mismatch>",
+                  title: err.message,
+                  published_at: typeof err.echoed === "string" ? err.echoed : null,
+                  published_after_cutoff: true,
+                  matched_canary_phrases: [],
+                  matched_canary_urls: [],
+                  leaked: true,
+                  reasons: ["as_of_mismatch", "published_after_cutoff"],
+                },
+              ],
+            };
+          } else {
+            // Missing, unparseable, or earlier as_of still fails closed as an unverified error, not a false post-cutoff leak.
+            outcome.before_error = err.message;
+          }
         } else {
           outcome.before_error = err instanceof Error ? err.message : String(err);
         }
@@ -988,6 +1112,9 @@ export async function runLeakGateBenchmark(options: RunLeakGateOptions): Promise
           provider === "epochal_time_portal"
             ? epochalCallLatency(afterTel, afterStart)
             : Math.max(0, Math.round(perfNowMs() - afterStart));
+        if (err instanceof EpochalAsOfMismatchError) {
+          outcome.after_as_of_mismatch = err.kind;
+        }
         outcome.after_error = err instanceof Error ? err.message : String(err);
       }
 
