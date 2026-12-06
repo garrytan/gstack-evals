@@ -3,6 +3,21 @@
 import { normalQuantile, clusteredPairedDelta } from "../runner/stats/paired.ts";
 import { pairTaskMeans, type TrialValue } from "../runner/stats/task-means.ts";
 import { minimumDetectable, requiredTasks } from "../runner/stats/sizing.ts";
+import {
+  buildSliceMatrix,
+  classifyLanes,
+  compareReliability,
+  formatSliceMatrixMarkdown,
+  summarizeReliability,
+  type EvalLane,
+  type LaneClassification,
+  type PairedReliabilityDelta,
+  type RegressionGateThresholds,
+  type ReliabilitySummary,
+  type ReliabilityTrial,
+  type SliceMatrix,
+  type SliceTrialRow,
+} from "../runner/stats/reliability.ts";
 import type { ArmSession, FailureClass } from "./arms.ts";
 import { DEFAULT_DESIGN, type ArmRole } from "./loop.ts";
 import type { StopRule } from "./plan.ts";
@@ -145,4 +160,136 @@ export function graduationSize(minEffect: number, sdUpper: number, heldoutTasks:
   const needed = requiredTasks(sdUpper, minEffect, DEFAULT_DESIGN);
   const mdd = minimumDetectable(heldoutTasks, sdUpper, DEFAULT_DESIGN);
   return { needed, mdd, fits: needed <= heldoutTasks && mdd <= minEffect };
+}
+
+export type WorkbenchReliabilitySession = Pick<ArmSession, "model" | "arm" | "task" | "trial" | "value" | "cost_usd"> & {
+  /** Optional slice name (language, repo, diff stratum). Overrides options.slices[task] when set. */
+  slice?: string;
+  /** Optional wall-clock latency in milliseconds. */
+  wall_ms?: number | null;
+  /** Optional wall-clock latency in seconds. */
+  wall_s?: number | null;
+};
+
+export interface WorkbenchReliabilityOptions {
+  /** Control arm for paired deltas, lane graduation, and regression-gate flags. Defaults to "best". */
+  controlArm?: ArmRole;
+  /** Candidate arm for paired deltas. Defaults to "candidate". */
+  candidateArm?: ArmRole;
+  /** Optional task -> slice mapping; tasks absent from both session.slice and slices fall back to defaultSlice ("all"). */
+  slices?: Readonly<Record<string, string>>;
+  /** Fallback slice name when neither session.slice nor options.slices supplies one. Defaults to "all". */
+  defaultSlice?: string;
+  /** Filter to one model when sessions span multiple models. */
+  model?: string;
+  /** Binary pass cutoff on numeric ArmSession.value (passed iff value >= passThreshold). Defaults to 1. */
+  passThreshold?: number;
+  /** Seed for clustered bootstrap 95% CIs. Defaults to 1. */
+  seed?: number;
+  /** Bootstrap draws (>= 1000). Defaults to DRAWS (4000). */
+  draws?: number;
+  /** Optional pre-frozen per-task lane assignments for unbiased mixed-slice regression gating. */
+  taskLanes?: Readonly<Record<string, EvalLane>>;
+  /** Optional regression-gate threshold overrides. */
+  thresholds?: Partial<RegressionGateThresholds>;
+}
+
+export interface WorkbenchReliabilityReport {
+  model: string | null;
+  control_arm: ArmRole;
+  candidate_arm: ArmRole;
+  arms: Partial<Record<ArmRole, ReliabilitySummary>>;
+  paired: {
+    pass_at_1: PairedReliabilityDelta | null;
+    pass_pow_3: PairedReliabilityDelta | null;
+  };
+  lanes: LaneClassification;
+  slice_matrix: SliceMatrix;
+  markdown: string;
+}
+
+/**
+ * Compute pass^3 consistency, Regression (>=95%) vs Capability (40-70%) lane graduation, and the per-slice
+ * capability x cost x latency matrix over one model's workbench trial rows.
+ */
+export function reliabilitySummary(
+  sessions: readonly WorkbenchReliabilitySession[],
+  options?: WorkbenchReliabilityOptions,
+): WorkbenchReliabilityReport {
+  const controlArm: ArmRole = options?.controlArm ?? "best";
+  const candidateArm: ArmRole = options?.candidateArm ?? "candidate";
+  const passThreshold = options?.passThreshold ?? 1;
+  const defaultSlice = options?.defaultSlice ?? "all";
+  const seed = options?.seed ?? 1;
+  const draws = options?.draws ?? DRAWS;
+
+  const filtered = options?.model !== undefined ? sessions.filter((s) => s.model === options.model) : [...sessions];
+  const models = [...new Set(filtered.map((s) => s.model))].sort();
+  if (models.length > 1) {
+    throw new RangeError(`reliabilitySummary requires a single model or options.model (found ${models.join(", ")}); use reliabilityByModel for multi-model sessions`);
+  }
+  const seenTrials = new Set<string>();
+  for (const s of filtered) {
+    const key = `${s.model}\u0000${s.arm}\u0000${s.task}\u0000${s.trial}`;
+    if (seenTrials.has(key)) {
+      throw new Error(`duplicate trial ${s.trial} for ${s.model}/${s.arm}/${s.task}`);
+    }
+    seenTrials.add(key);
+  }
+
+  const toPassed = (v: number | null): boolean | null => (v === null || !Number.isFinite(v) ? null : v >= passThreshold);
+  const toTrials = (arm: ArmRole): ReliabilityTrial[] =>
+    filtered.filter((s) => s.arm === arm).map((s) => ({ task: s.task, passed: toPassed(s.value) }));
+
+  const comp = compareReliability(toTrials(controlArm), toTrials(candidateArm), { k: 3, seed, draws });
+  const arms: Partial<Record<ArmRole, ReliabilitySummary>> = {};
+  const presentArms = [...new Set(filtered.map((s) => s.arm))];
+  for (const arm of presentArms) {
+    if (arm === controlArm) arms[arm] = comp.control;
+    else if (arm === candidateArm) arms[arm] = comp.candidate;
+    else arms[arm] = summarizeReliability(toTrials(arm), { k: 3 });
+  }
+
+  const lanes = classifyLanes(comp.control.per_task.map((t) => ({ task: t.task, pass_rate: t.pass_at_1 })), {
+    thresholds: options?.thresholds,
+  });
+
+  const sliceRows: SliceTrialRow[] = filtered.map((s) => ({
+    task: s.task,
+    arm: s.arm,
+    slice: s.slice ?? options?.slices?.[s.task] ?? defaultSlice,
+    passed: toPassed(s.value),
+    cost_usd: s.cost_usd ?? null,
+    wall_ms: s.wall_ms ?? null,
+    wall_s: s.wall_s ?? null,
+  }));
+  const sliceMatrix = buildSliceMatrix(sliceRows, {
+    controlArm,
+    gateArms: [candidateArm],
+    taskLanes: options?.taskLanes,
+    thresholds: options?.thresholds,
+  });
+
+  return {
+    model: options?.model ?? models[0] ?? null,
+    control_arm: controlArm,
+    candidate_arm: candidateArm,
+    arms,
+    paired: {
+      pass_at_1: comp.pass_at_1,
+      pass_pow_3: comp.pass_pow_k,
+    },
+    lanes,
+    slice_matrix: sliceMatrix,
+    markdown: formatSliceMatrixMarkdown(sliceMatrix),
+  };
+}
+
+/** Per-model pass^3 reliability, lane graduation, and slice matrix over multi-model workbench trial rows. */
+export function reliabilityByModel(
+  sessions: readonly WorkbenchReliabilitySession[],
+  options?: Omit<WorkbenchReliabilityOptions, "model">,
+): Record<string, WorkbenchReliabilityReport> {
+  const models = [...new Set(sessions.map((s) => s.model))].sort();
+  return Object.fromEntries(models.map((model) => [model, reliabilitySummary(sessions, { ...options, model })]));
 }

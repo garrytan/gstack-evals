@@ -7,6 +7,20 @@
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { readSessionRows, rng, sessionsByTrial } from "../../quick/laneb/analysis/analyze.ts";
+import {
+  buildSliceMatrix,
+  classifyLanes,
+  compareReliability,
+  formatSliceMatrixMarkdown,
+  summarizeReliability,
+  type LaneCounts,
+  type PairedReliabilityDelta,
+  type RegressionGateResult,
+  type ReliabilityTrial,
+  type SliceMatrix,
+  type SliceMatrixRow,
+  type SliceTrialRow,
+} from "../../src/runner/stats/reliability.ts";
 import { relaunchRects, trialName } from "../../quick/laneb/l1/l1.ts";
 import { parseLog, runProbes, type Rec } from "../../quick/laneb/l1/probes.ts";
 import { newcombe } from "../delivery-route/analyze.ts";
@@ -45,6 +59,8 @@ export type WeeklyRow = Omit<B1Row, "arm"> & {
   payload_pins_sha256?: string;
   /** L1 plan.json run_id when built from an L1 pulled part directory. */
   run_id?: string;
+  /** Optional trial wall-clock duration in milliseconds (from proxy opened_at/closed_at or result.json timestamps). */
+  wall_ms?: number | null;
 };
 const CLAUDE_AGENT_NAMES: ReadonlySet<string> = new Set(["laneb-claude-code", WEEKLY_CLAUDE_AGENT.name]);
 const CODEX_AGENT_NAMES: ReadonlySet<string> = new Set([CODEX_AGENT.name, WEEKLY_CODEX_AGENT.name]);
@@ -57,6 +73,30 @@ function armEvent(dir: string, events = "usersim-events.jsonl"): string | null {
 }
 const readJson = (p: string) => { try { return JSON.parse(readFileSync(p, "utf8")); } catch { return null; } };
 const walk = (d: string): string[] => (existsSync(d) ? readdirSync(d).sort().flatMap((f) => (statSync(join(d, f)).isDirectory() ? walk(join(d, f)) : [join(d, f)])) : []);
+/** Agent execution wall time in ms: prefers result.agent_execution.started_at..finished_at (authoritative full agent interval, never truncating if a trailing proxy session died before drain() appended to proxy-sessions.jsonl), else falls back to min(opened_at)..max(closed_at) when result.exception_info is absent and every opened proxy session closed cleanly; never reads outer trial setup/verifier timestamps. */
+function sessionWallMs(sessions: any[], result: any): number | undefined {
+  const ae = result?.agent_execution;
+  const rStart = typeof ae?.started_at === "string" ? Date.parse(ae.started_at) : NaN;
+  const rEnd = typeof ae?.finished_at === "string" ? Date.parse(ae.finished_at) : NaN;
+  if (Number.isFinite(rStart) && Number.isFinite(rEnd) && rEnd >= rStart) return rEnd - rStart;
+  if (result?.exception_info) return undefined;
+  let minOpen = Infinity;
+  let maxClose = -Infinity;
+  let hasOpen = false;
+  let anyUnclosed = false;
+  for (const s of sessions) {
+    const o = typeof s?.opened_at === "string" ? Date.parse(s.opened_at) : NaN;
+    const c = typeof s?.closed_at === "string" ? Date.parse(s.closed_at) : NaN;
+    if (Number.isFinite(o)) {
+      hasOpen = true;
+      if (o < minOpen) minOpen = o;
+      if (!Number.isFinite(c)) anyUnclosed = true;
+    }
+    if (Number.isFinite(c) && c > maxClose) maxClose = c;
+  }
+  if (hasOpen && !anyUnclosed && Number.isFinite(maxClose) && maxClose >= minOpen) return maxClose - minOpen;
+  return undefined;
+}
 const patchExportFailed = (summary: any): string | null => {
   const p = summary?.patch;
   if (!p || typeof p !== "object" || p.skipped) return null;
@@ -109,7 +149,7 @@ export function codexWeeklyRow(dir: string, ctx: WeeklyRowCtx): WeeklyRow | null
   const loads = texts.length ? codexLoads(ev, (LINES ??= JSON.parse(readFileSync(SKILL_LINES, "utf8")))) : null;
   const hookFile = join(ev, "gstack-hooks", "hooks", "skill-route.log"), hook = existsSync(hookFile) ? readHookLog(ev, root?.id ?? loads?.root ?? null) : null;
   const rootText = root ? texts[threads.indexOf(root)] : undefined, listed = rootText === undefined ? null : codexListed([rootText]), calls = texts.length ? codexGstackLoads(texts) : [];
-  const usage = summary?.session?.usage, audit = !gstack && loads ? loads.audit.calls : 0;
+  const usage = summary?.session?.usage, audit = !gstack && loads ? loads.audit.calls : 0, wallMs = sessionWallMs(rows, result);
   return {
     schema: "b1-session/1", model: String(kwargs.upstream_model ?? "?"), part: ctx.part, arm: a.arm, task, trial, outcome, reason,
     pass: outcome === "graded" && reward !== null && reward >= 1, reward, allowance_stop: allowance, turn_cap: false,
@@ -123,6 +163,7 @@ export function codexWeeklyRow(dir: string, ctx: WeeklyRowCtx): WeeklyRow | null
     hook_events: hook === null ? null : hook.event === null ? 0 : hook.lines, routed: hook === null ? null : hook.named,
     skill_calls: calls, skill_reads: calls.length,
     effort: wantEffort,
+    ...(wallMs !== undefined ? { wall_ms: wallMs } : {}),
     ...(ctx.meterError && outcome !== "cap_stop" ? { meter_error: ctx.meterError } : {}),
   };
 }
@@ -159,7 +200,7 @@ export function claudeWeeklyRow(dir: string, ctx: WeeklyRowCtx): WeeklyRow | nul
   const patchFile = join(dir, "artifacts", "logs", "artifacts", "model.patch"), usage = summary?.session?.usage;
   const init = recs.find((r) => r.type === "SystemMessage" && Array.isArray(r.init?.skills))?.init;
   const logFile = join(dir, "evaluator", "gstack-hooks", "hooks", "skill-route.log"), log = existsSync(logFile) ? readFileSync(logFile, "utf8") : null;
-  const b = blocks(recs);
+  const b = blocks(recs), wallMs = sessionWallMs(sessions, result);
   return {
     schema: "b1-session/1", model: String(kwargs.upstream_model ?? "?"), part: ctx.part, arm: a.arm, task, trial, outcome, reason,
     pass: outcome === "graded" && reward !== null && reward >= 1, reward, allowance_stop: allowance, turn_cap: p.turn_cap,
@@ -175,6 +216,7 @@ export function claudeWeeklyRow(dir: string, ctx: WeeklyRowCtx): WeeklyRow | nul
     hook_events: log === null ? null : log.split("\n").filter((l) => /\bevent=/.test(l)).length, routed: namedOf(log),
     skill_calls: b.filter((x) => x?.name === "Skill" && x.input).map((x) => String(x.input?.skill ?? "").replace(/^\//, "")),
     skill_reads: b.filter((x) => x?.name === "Read" && x.input && /\/\.claude\/skills\/.+\/SKILL\.md$/.test(String(x.input?.file_path ?? ""))).length,
+    ...(wallMs !== undefined ? { wall_ms: wallMs } : {}),
   };
 }
 
@@ -415,9 +457,220 @@ export function reading(w: WeekInput) {
     for (const st of strata) if (st.stat.hi < 0) flags.push("area " + st.name + ": " + f1(pts(st.stat.d)) + " points [" + f1(pts(st.stat.lo)) + ", " + f1(pts(st.stat.hi)) + "], wholly below 0");
   }
   if (capStop && cost) flags.push("the cost ratio covers only the tasks that finished before the cap stop, which lean toward cheaper sessions");
-  return { model, area, effort, mdd_points: mddPoints, verdict, incomplete_reason: why.length ? why.join("; ") : null, stopped_early: early, stat, strata, none, cost, safety, ungraded, flags, kept: kept.length };
+  const reliability = weeklyReliability(rows, kept, { area, strata: w.taskSet?.strata, seed: w.seed });
+  return { model, area, effort, mdd_points: mddPoints, verdict, incomplete_reason: why.length ? why.join("; ") : null, stopped_early: early, stat, strata, none, cost, safety, ungraded, flags, kept: kept.length, reliability };
 }
 export type Reading = ReturnType<typeof reading>;
+
+export interface WeeklyArmReliability {
+  tasks: number;
+  eligible_k_tasks: number;
+  trials: number;
+  min_trials_per_task: number;
+  pass_at_1: number | null;
+  pass_at_3: number | null;
+  pass_pow_3: number | null;
+}
+
+export interface WeeklyReliabilitySummary {
+  arms: Record<WeeklyArm, WeeklyArmReliability>;
+  paired: {
+    pass_at_1: PairedReliabilityDelta | null;
+    pass_pow_3: PairedReliabilityDelta | null;
+  };
+  lanes: {
+    control_arm: "stable";
+    counts: LaneCounts;
+    total: number;
+    unclassified: number;
+  };
+  slice_matrix: SliceMatrix;
+}
+
+export interface PublicWeeklyReliability {
+  /** Proportions in [0, 1] (distinct from top-level model d/lo/hi in percentage points). */
+  units: "proportion";
+  pass_at_1: {
+    candidate: number | null;
+    candidate_tasks: number;
+    stable: number | null;
+    stable_tasks: number;
+    none: number | null;
+    none_tasks: number;
+    paired_candidate: number | null;
+    paired_stable: number | null;
+    paired_tasks: number;
+    delta: number | null;
+    ci95: [number, number] | null;
+  };
+  pass_pow_3: {
+    candidate: number | null;
+    candidate_tasks: number;
+    stable: number | null;
+    stable_tasks: number;
+    none: number | null;
+    none_tasks: number;
+    paired_candidate: number | null;
+    paired_stable: number | null;
+    paired_tasks: number;
+    delta: number | null;
+    ci95: [number, number] | null;
+  };
+  lanes: {
+    control_arm: "stable";
+    counts: LaneCounts;
+    total: number;
+  };
+  slice_matrix: SliceMatrixRow[];
+  regression_gate: RegressionGateResult | null;
+}
+
+/** Additive R149 reliability reading for one weekly model: pass@1, pass^3, Regression>=95% vs Capability 40-70% lane counts, and per-slice capability x cost x latency matrix. */
+export function weeklyReliability(
+  rows: WeeklyRow[],
+  kept: string[],
+  opts: { area: string; strata?: Record<string, string>; seed: number },
+): WeeklyReliabilitySummary {
+  const byArm = (arm: WeeklyArm) => kept.flatMap((t) => gradedOf(rows, t, arm));
+  const candRows = byArm("candidate");
+  const stableRows = byArm("stable");
+  const noneRows = byArm("none");
+
+  const toTrial = (r: WeeklyRow): ReliabilityTrial => ({ task: r.task, passed: r.pass });
+  const comp = compareReliability(stableRows.map(toTrial), candRows.map(toTrial), { k: 3, seed: opts.seed });
+  const noneSum = summarizeReliability(noneRows.map(toTrial), { k: 3 });
+
+  const armSummary = (s: typeof noneSum): WeeklyArmReliability => ({
+    tasks: s.tasks,
+    eligible_k_tasks: s.eligible_k_tasks,
+    trials: s.trials,
+    min_trials_per_task: s.min_trials_per_task,
+    pass_at_1: s.pass_at_1,
+    pass_at_3: s.pass_at_k,
+    pass_pow_3: s.pass_pow_k,
+  });
+
+  const laneClass = classifyLanes(comp.control.per_task.map((t) => ({ task: t.task, pass_rate: t.pass_at_1 })));
+  const keptSet = new Set(kept);
+  const gone = replacedTrials(rows);
+  const armSet = new Set<string>(WEEKLY_ARM_NAMES);
+  const toSliceRow = (r: WeeklyRow, passed: boolean | null): SliceTrialRow => ({
+    task: r.task,
+    arm: r.arm,
+    slice: opts.strata?.[r.task] ?? opts.area,
+    passed,
+    // Match costRatio() in weekly-stable: omit non-positive/unmetered $0 rows from weekly cost averages.
+    cost_usd: r.cost_usd !== null && r.cost_usd > 0 ? r.cost_usd : null,
+    wall_ms: r.wall_ms ?? null,
+  });
+  const ungradedKeptRows = rows.filter(
+    (r) => keptSet.has(r.task) && r.outcome !== "graded" && !gone.has(r.trial) && armSet.has(r.arm),
+  );
+  const sliceRows: SliceTrialRow[] = [
+    ...[...candRows, ...stableRows, ...noneRows].map((r) => toSliceRow(r, r.pass)),
+    ...ungradedKeptRows.map((r) => toSliceRow(r, null)),
+  ];
+  const sliceMatrix = buildSliceMatrix(sliceRows, { controlArm: "stable", arms: WEEKLY_ARM_NAMES, gateArms: ["candidate"] });
+
+  return {
+    arms: {
+      candidate: armSummary(comp.candidate),
+      stable: armSummary(comp.control),
+      none: armSummary(noneSum),
+    },
+    paired: {
+      pass_at_1: comp.pass_at_1,
+      pass_pow_3: comp.pass_pow_k,
+    },
+    lanes: {
+      control_arm: "stable",
+      counts: laneClass.counts,
+      total: laneClass.total,
+      unclassified: laneClass.unclassified.length,
+    },
+    slice_matrix: sliceMatrix,
+  };
+}
+
+function publicReliability(rel: WeeklyReliabilitySummary): PublicWeeklyReliability {
+  return {
+    units: "proportion",
+    pass_at_1: {
+      candidate: rel.arms.candidate.pass_at_1,
+      candidate_tasks: rel.arms.candidate.tasks,
+      stable: rel.arms.stable.pass_at_1,
+      stable_tasks: rel.arms.stable.tasks,
+      none: rel.arms.none.pass_at_1,
+      none_tasks: rel.arms.none.tasks,
+      paired_candidate: rel.paired.pass_at_1?.candidate_mean ?? null,
+      paired_stable: rel.paired.pass_at_1?.control_mean ?? null,
+      paired_tasks: rel.paired.pass_at_1?.n_tasks ?? 0,
+      delta: rel.paired.pass_at_1?.delta ?? null,
+      ci95: rel.paired.pass_at_1?.ci95 ?? null,
+    },
+    pass_pow_3: {
+      candidate: rel.arms.candidate.pass_pow_3,
+      candidate_tasks: rel.arms.candidate.eligible_k_tasks,
+      stable: rel.arms.stable.pass_pow_3,
+      stable_tasks: rel.arms.stable.eligible_k_tasks,
+      none: rel.arms.none.pass_pow_3,
+      none_tasks: rel.arms.none.eligible_k_tasks,
+      paired_candidate: rel.paired.pass_pow_3?.candidate_mean ?? null,
+      paired_stable: rel.paired.pass_pow_3?.control_mean ?? null,
+      paired_tasks: rel.paired.pass_pow_3?.n_tasks ?? 0,
+      delta: rel.paired.pass_pow_3?.delta ?? null,
+      ci95: rel.paired.pass_pow_3?.ci95 ?? null,
+    },
+    lanes: {
+      control_arm: rel.lanes.control_arm,
+      counts: rel.lanes.counts,
+      total: rel.lanes.total,
+    },
+    slice_matrix: rel.slice_matrix.rows,
+    regression_gate: rel.slice_matrix.regression_gate,
+  };
+}
+
+function fmtRelPct(x: number | null): string {
+  return x === null ? "n/a" : (x * 100).toFixed(1) + "%";
+}
+
+function fmtRelDelta(d: PairedReliabilityDelta | null): string {
+  if (!d) return "n/a";
+  const ci = d.ci95 ? " [95% CI " + f1(pts(d.ci95[0])) + ", " + f1(pts(d.ci95[1])) + "pp]" : "";
+  return f1(pts(d.delta)) + "pp" + ci + " on " + d.n_tasks + " tasks";
+}
+
+/** Additive lines for report.txt surfacing pass^3, lane graduation counts, and per-slice capability x cost x latency matrix. */
+export function formatWeeklyReliabilityLines(r: Reading): string[] {
+  const rel = r.reliability;
+  const c = rel.lanes.counts;
+  const lines = [
+    "  reliability (pass@1): candidate " + fmtRelPct(rel.arms.candidate.pass_at_1) + " (n=" + rel.arms.candidate.tasks + ") vs stable " + fmtRelPct(rel.arms.stable.pass_at_1) + " (n=" + rel.arms.stable.tasks + ") (none " + fmtRelPct(rel.arms.none.pass_at_1) + ", n=" + rel.arms.none.tasks + "); paired delta " + fmtRelDelta(rel.paired.pass_at_1),
+    "  reliability (pass^3): candidate " + fmtRelPct(rel.arms.candidate.pass_pow_3) + " (n=" + rel.arms.candidate.eligible_k_tasks + ") vs stable " + fmtRelPct(rel.arms.stable.pass_pow_3) + " (n=" + rel.arms.stable.eligible_k_tasks + "); paired delta " + fmtRelDelta(rel.paired.pass_pow_3),
+    "  lanes (stable): regression>=95% " + c.regression + ", capability 40-70% " + c.capability + ", above_target " + c.above_target + ", below_target " + c.below_target + ", floor " + c.floor + " (total " + rel.lanes.total + ")",
+  ];
+  if (rel.slice_matrix.rows.length) {
+    lines.push("  slice matrix (vs stable):");
+    for (const line of formatSliceMatrixMarkdown(rel.slice_matrix).trimEnd().split("\n")) {
+      lines.push("    " + line);
+    }
+  }
+  const gate = rel.slice_matrix.regression_gate;
+  if (gate && gate.status !== "pass") {
+    const unmeasured = gate.unmeasured_regression_slices.length
+      ? " (unmeasured regression slices: " + gate.unmeasured_regression_slices.join(", ") + ")"
+      : gate.checked_slices === 0
+        ? " (no control slices checked)"
+        : "";
+    lines.push("  regression gate: " + gate.status + unmeasured);
+  }
+  const gateFlags = gate?.flags ?? [];
+  if (gateFlags.length) {
+    lines.push("  regression gate flags: " + gateFlags.map((f) => f.message).join("; "));
+  }
+  return lines;
+}
 
 export type RecordInput = { week: string; candidate: string; stable: { tag: string; sha: string }; window: { start: string; end: string }; results_check: string; results: string; run: string; supersedes?: string | null; task_set?: string; area?: string; mdd_points?: number; sol_effort?: string | null };
 /** One model's part of a week's record: its reading, or null when nothing was read (its verdict and reason given). */
@@ -464,7 +717,7 @@ export function weekRecord(input: Reading | null | ModelReading[], o: RecordInpu
   return {
     schema: RECORD.schema, week: o.week, task_set: o.task_set ?? TASK_SET.record, candidate: { sha: o.candidate }, stable: o.stable, window: o.window, verdict: top,
     mdd_points: mddPoints, interval: RECORD.interval,
-    models: Object.fromEntries(ran.map((x) => [id(x.model), { ...modelMeta(x), n: x.r!.stat.n, d: pts(x.r!.stat.d), lo: pts(x.r!.stat.lo), hi: pts(x.r!.stat.hi), ...(x.r!.none.pairs >= 1 && Number.isFinite(x.r!.none.diff) && Number.isFinite(x.r!.none.lo) && Number.isFinite(x.r!.none.hi) ? { vs_none: { d: pts(x.r!.none.diff), lo: pts(x.r!.none.lo), hi: pts(x.r!.none.hi) } } : {}) }])),
+    models: Object.fromEntries(ran.map((x) => [id(x.model), { ...modelMeta(x), n: x.r!.stat.n, d: pts(x.r!.stat.d), lo: pts(x.r!.stat.lo), hi: pts(x.r!.stat.hi), ...(x.r!.none.pairs >= 1 && Number.isFinite(x.r!.none.diff) && Number.isFinite(x.r!.none.lo) && Number.isFinite(x.r!.none.hi) ? { vs_none: { d: pts(x.r!.none.diff), lo: pts(x.r!.none.lo), hi: pts(x.r!.none.hi) } } : {}), ...(x.r!.reliability ? { reliability: publicReliability(x.r!.reliability) } : {}) }])),
     model_verdicts: Object.fromEntries(each.map((x) => [id(x.model), { ...modelMeta(x), verdict: x.v, incomplete_reason: x.v === "INCOMPLETE" ? x.why : null, stopped_early: x.r?.stopped_early ?? false, realized: x.ran ? realized(x.r!) : null }])),
     areas: ran.flatMap((x) => [
       { name: o.area ?? x.r!.area ?? TASK_SET.area, model: id(x.model), d: pts(x.r!.stat.d), lo: pts(x.r!.stat.lo), hi: pts(x.r!.stat.hi) },
@@ -486,12 +739,60 @@ export const armIds = (m: ModelKey): Record<WeeklyArm, string> => ({ candidate: 
 export const ARM_IDS = armIds("opus");
 /** One row per model and arm, each model's rows read on their own. kept is a list per model when the models' kept tasks differ
  *  (a model that stopped at its look counts only the look's tasks). */
-export function resultsMarkdown(all: WeeklyRow[], kept: string[] | Partial<Record<ModelKey, string[]>>, title: string, models: readonly ModelKey[] = ["opus"]): string {
+export interface ResultsMarkdownOptions {
+  /** Append additive per-model pass^3 reliability, lane graduation counts, and per-slice capability x cost x latency matrix. */
+  includeReliability?: boolean;
+  /** Default slice area when strata omits a task; defaults to TASK_SET.area. */
+  area?: string;
+  /** Optional task -> slice mapping (e.g. MultiLang v2 language strata). */
+  strata?: Record<string, string>;
+  /** Seed for paired reliability bootstrap intervals; defaults to 1. */
+  seed?: number;
+}
+
+export function resultsMarkdown(
+  all: WeeklyRow[],
+  kept: string[] | Partial<Record<ModelKey, string[]>>,
+  title: string,
+  models: readonly ModelKey[] = ["opus"],
+  options?: ResultsMarkdownOptions,
+): string {
   const line = (m: ModelKey, a: WeeklyArm) => {
     const rows = ofModel(all, m), k = Array.isArray(kept) ? kept : (kept[m] ?? []), g = k.flatMap((t) => gradedOf(rows, t, a)), planned = k.length * WEEKLY_ARMS[a].sessions;
     return "| `" + armIds(m)[a] + "` | " + g.length + " of " + planned + " | " + g.filter((r) => r.pass).length + " of " + g.length + " | $" + rows.filter((r) => r.arm === a).reduce((x, r) => x + (r.cost_usd ?? 0), 0).toFixed(2) + " |";
   };
-  return "# " + title + "\n\n| Arm | Sessions graded | Passes | Metered cost |\n|---|---|---|---|\n" + models.flatMap((m) => WEEKLY_ARM_NAMES.map((a) => line(m, a))).join("\n") + "\n";
+  let out = "# " + title + "\n\n| Arm | Sessions graded | Passes | Metered cost |\n|---|---|---|---|\n" + models.flatMap((m) => WEEKLY_ARM_NAMES.map((a) => line(m, a))).join("\n") + "\n";
+  if (!options?.includeReliability) return out;
+
+  const area = options.area ?? TASK_SET.area;
+  const seed = options.seed ?? 1;
+  for (const m of models) {
+    const rows = ofModel(all, m);
+    const k = Array.isArray(kept) ? kept : (kept[m] ?? []);
+    if (!k.length) continue;
+    const rel = weeklyReliability(rows, k, { area, strata: options.strata, seed });
+    if (!rel.slice_matrix.rows.some((r) => r.trials > 0)) continue;
+    const c = rel.lanes.counts;
+    out += "\n## Reliability and Slice Matrix (" + MODELS[m].id + ")\n\n";
+    out += "- pass@1: candidate " + fmtRelPct(rel.arms.candidate.pass_at_1) + " (n=" + rel.arms.candidate.tasks + ") vs stable " + fmtRelPct(rel.arms.stable.pass_at_1) + " (n=" + rel.arms.stable.tasks + ") (none " + fmtRelPct(rel.arms.none.pass_at_1) + ", n=" + rel.arms.none.tasks + "); paired delta " + fmtRelDelta(rel.paired.pass_at_1) + "\n";
+    out += "- pass^3: candidate " + fmtRelPct(rel.arms.candidate.pass_pow_3) + " (n=" + rel.arms.candidate.eligible_k_tasks + ") vs stable " + fmtRelPct(rel.arms.stable.pass_pow_3) + " (n=" + rel.arms.stable.eligible_k_tasks + "); paired delta " + fmtRelDelta(rel.paired.pass_pow_3) + "\n";
+    out += "- Lanes (stable): regression>=95% " + c.regression + ", capability 40-70% " + c.capability + ", above_target " + c.above_target + ", below_target " + c.below_target + ", floor " + c.floor + " (total " + rel.lanes.total + ")\n\n";
+    out += formatSliceMatrixMarkdown(rel.slice_matrix, { evalPlanSafe: true });
+    const gate = rel.slice_matrix.regression_gate;
+    if (gate && gate.status !== "pass") {
+      const unmeasured = gate.unmeasured_regression_slices.length
+        ? " (unmeasured regression slices: " + gate.unmeasured_regression_slices.join(", ") + ")"
+        : gate.checked_slices === 0
+          ? " (no control slices checked)"
+          : "";
+      out += "\n- Regression gate: " + gate.status + unmeasured + "\n";
+    }
+    const gateFlags = gate?.flags ?? [];
+    if (gateFlags.length) {
+      out += (gate && gate.status !== "pass" ? "" : "\n") + "- Regression gate flags: " + gateFlags.map((f) => f.message).join("; ") + "\n";
+    }
+  }
+  return out;
 }
 
 // ---- The pilot (R111) and the weekly smoke, on their own outputs.
