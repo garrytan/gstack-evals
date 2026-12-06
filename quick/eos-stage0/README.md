@@ -33,7 +33,7 @@ bun quick/eos-stage0/run-stage0.ts --dry-run --suite all --cap-usd 25
 Typecheck standalone:
 
 ```bash
-bunx tsc -p quick/eos-stage0/tsconfig.json
+bunx tsc --ignoreConfig --noEmit --target esnext --module esnext --moduleResolution bundler --allowImportingTsExtensions --strict --skipLibCheck --types bun quick/eos-stage0/run-stage0.ts quick/eos-stage0/tests/*.test.ts
 ```
 
 ## Phase 2 Live-Driver Boundary Notes
