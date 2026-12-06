@@ -143,10 +143,39 @@ describe("Category 1 Stage-0 scorer and keyless --dry-run runner", () => {
     guard.reserve(10);
     guard.reserve(15);
     expect(guard.getSpentUsd()).toBe(25);
-    expect(() => guard.reserve(0.01)).toThrow("STAGE0_CAP_EXCEEDED");
+    expect(() => guard.reserve(0.01)).toThrow("E_SMOKE_CAP");
 
     const skillCheck = checkSkillAvailability();
     expect(skillCheck.available).toBe(false);
     expect(skillCheck.note).toContain("1.109.0.0");
+
+    // CLI stderr must always start with a registered reason code (E_USAGE for bad --cap-usd).
+    const badCli = spawnSync("bun", [RUN_STAGE0_SCRIPT, "--dry-run", "--cap-usd", "30"], {
+      encoding: "utf8",
+    });
+    expect(badCli.status).toBe(1);
+    expect(badCli.stderr.trim().startsWith("E_USAGE:")).toBe(true);
+  });
+
+  test("extractTraceSignals distinguishes genuine /investigate steps from plain read/edit/prose", () => {
+    // Plain test + local read + edit + plain prose must NOT count as /investigate activation.
+    const plainReadTrace = extractTraceSignals(
+      ["test:bun test", "read:src/a.ts", "edit:src/a.ts", "test:bun test"],
+      "The root cause was a missing field; the fix is in src/a.ts.",
+    );
+    expect(plainReadTrace.repro_before_edit).toBe(true);
+    expect(plainReadTrace.hypothesis_before_edit).toBe(false);
+    expect(plainReadTrace.structured_debug_report).toBe(false);
+    expect(isInvestigateProcedureActivated(plainReadTrace)).toBe(false);
+
+    // Real bash:bun test command (without trailing colon) counts as repro, and vcr_search before edit activates.
+    const realInvTrace = extractTraceSignals(
+      ["bash:bun test tests/repro.test.ts", "vcr_search:Vite 8 migration", "edit:src/a.ts", "bash:bun test"],
+      "DEBUG REPORT\nRoot cause: preserveSymlinks inverted.",
+    );
+    expect(realInvTrace.repro_before_edit).toBe(true);
+    expect(realInvTrace.hypothesis_before_edit).toBe(true);
+    expect(realInvTrace.structured_debug_report).toBe(true);
+    expect(isInvestigateProcedureActivated(realInvTrace)).toBe(true);
   });
 });

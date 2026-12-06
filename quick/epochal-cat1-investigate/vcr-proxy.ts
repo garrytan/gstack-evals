@@ -227,7 +227,7 @@ export function readCassetteEntries(cassettePath: string): CassetteEntry[] {
 export class OfflineTimeGatedReplayStore {
   private readonly searches: RecordedSearchEntry[] = [];
   private readonly fetches = new Map<string, RecordedFetchEntry>();
-  private readonly entries: readonly CassetteEntry[];
+  private readonly acceptedEntries: CassetteEntry[] = [];
   readonly cutoffIso: string;
   readonly cutoffMs: number;
   private readonly canaries: readonly string[];
@@ -242,7 +242,6 @@ export class OfflineTimeGatedReplayStore {
       canaryUrls?: readonly string[];
     },
   ) {
-    this.entries = entries;
     this.cutoffIso = opts.cutoffIso;
     this.cutoffMs = Date.parse(opts.cutoffIso);
     if (!Number.isFinite(this.cutoffMs)) {
@@ -282,6 +281,7 @@ export class OfflineTimeGatedReplayStore {
       const check = evaluateSearchResponseLeaks(parsed, this.cutoffIso, this.canaries, this.canaryUrls);
       if (check.temporal_leaks.length > 0) return;
       this.searches.push({ acceptDatetime, query: bodyObj.query, response: parsed });
+      this.acceptedEntries.push(entry);
     } else if (entry.url.endsWith("/v1/time-portal/fetch")) {
       const parsed = JSON.parse(entry.response.body_text) as Omit<TimePortalFetchStructuredResponse, "format">;
       const bodyObj = entry.body as { url?: string; format?: string };
@@ -292,6 +292,7 @@ export class OfflineTimeGatedReplayStore {
         canaryUrls: this.canaryUrls,
       });
       if (!check.ok) return;
+      this.acceptedEntries.push(entry);
       const existing = this.fetches.get(bodyObj.url);
       if (!existing || entryMs >= existing.acceptMs) {
         this.fetches.set(bodyObj.url, { acceptDatetime, acceptMs: entryMs, url: bodyObj.url, response: full });
@@ -308,16 +309,38 @@ export class OfflineTimeGatedReplayStore {
   }
 
   /**
-   * Exact-key EpochalClient replay helper that fails closed if any outbound network call is attempted.
+   * Exact-key EpochalClient replay helper built strictly from ingest-validated pre-cutoff entries.
+   * Rejects any request whose Accept-Datetime exceeds this store's cutoffIso and denies network access.
    */
   createStrictReplayClient(): EpochalClient {
     const denyNetwork = async (): Promise<Response> => {
       throw new EpochalError("Outbound network access is disabled during offline VCR replay (R149)");
     };
-    return new EpochalClient({
-      cassette: JsonlCassette.replayFromEntries(this.entries),
+    const cutoffMs = this.cutoffMs;
+    const cutoffIso = this.cutoffIso;
+    const baseClient = new EpochalClient({
+      cassette: JsonlCassette.replayFromEntries(this.acceptedEntries),
       fetchImpl: denyNetwork,
     });
+    const origSearch = baseClient.timePortalSearch.bind(baseClient);
+    const origFetch = baseClient.timePortalFetch.bind(baseClient);
+    const assertNotAfterCutoff = (acceptDatetime: string): void => {
+      const reqMs = Date.parse(acceptDatetime);
+      if (!Number.isFinite(reqMs) || reqMs > cutoffMs) {
+        throw new EpochalError(
+          `Requested Accept-Datetime (${acceptDatetime}) exceeds store cutoff (${cutoffIso})`,
+        );
+      }
+    };
+    baseClient.timePortalSearch = async (query, acceptDatetime, opts) => {
+      assertNotAfterCutoff(acceptDatetime);
+      return origSearch(query, acceptDatetime, opts);
+    };
+    baseClient.timePortalFetch = (async (url: string, acceptDatetime: string, opts?: unknown) => {
+      assertNotAfterCutoff(acceptDatetime);
+      return origFetch(url, acceptDatetime, opts as never);
+    }) as typeof baseClient.timePortalFetch;
+    return baseClient;
   }
 
   /**

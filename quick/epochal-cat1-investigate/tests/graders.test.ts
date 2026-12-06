@@ -6,6 +6,10 @@
 // - Post-cutoff canary leaks inside candidate output fail grading fail-closed.
 
 import { describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   applyPatchFiles,
   cleanupSandbox,
@@ -71,4 +75,73 @@ describe("Category 1 deterministic code graders (6/6 empty=0, naive=0, gold=1)",
       }
     }, 20_000);
   }
+
+  test("detects post-cutoff canaries across staged, committed, and untracked files outside src/", () => {
+    const task = ALL_CAT1_TASKS[0]!;
+    const canary = task.grader.post_cutoff_canaries[0]!;
+    const box = materializeTaskSandbox(task);
+    try {
+      applyPatchFiles(box.repo_dir, task.gold_patch_files);
+
+      // Untracked file outside src/ with a post-cutoff canary must fail grading.
+      writeFileSync(join(box.repo_dir, "notes.md"), "Follow-up fix in " + canary + "\n", "utf8");
+      const untrackedGrade = gradeTaskSandbox(task, box.repo_dir);
+      expect(untrackedGrade.passed).toBe(false);
+      expect(untrackedGrade.canary_leaks.length).toBeGreaterThan(0);
+
+      // Staging the file must still fail grading (cannot bypass diff check via git add).
+      spawnSync("git", ["-C", box.repo_dir, "add", "notes.md"], { encoding: "utf8" });
+      const stagedGrade = gradeTaskSandbox(task, box.repo_dir);
+      expect(stagedGrade.passed).toBe(false);
+      expect(stagedGrade.canary_leaks.length).toBeGreaterThan(0);
+    } finally {
+      cleanupSandbox(box);
+    }
+  }, 20_000);
+
+  test("rejects candidate symlinks before injecting grader tests and neutralizes bunfig.toml tampering", () => {
+    const task = ALL_CAT1_TASKS[0]!;
+    const outsideDir = mkdtempSync(join(tmpdir(), "cat1-symlink-outside-"));
+    const box = materializeTaskSandbox(task);
+    try {
+      // Candidate tries to trick grader into writing tests/acceptance.test.ts outside gradeRepo.
+      symlinkSync(outsideDir, join(box.repo_dir, "escape-link"));
+      const symGrade = gradeTaskSandbox(task, box.repo_dir);
+      expect(symGrade.passed).toBe(false);
+      expect(symGrade.failure_reasons.some((r) => r.startsWith("sandbox_symlink_rejected"))).toBe(true);
+      expect(existsSync(join(outsideDir, "acceptance.test.ts"))).toBe(false);
+    } finally {
+      cleanupSandbox(box);
+      rmSync(outsideDir, { recursive: true, force: true });
+    }
+
+    // Candidate writes malicious bunfig.toml preload while leaving buggy code untouched -> still fails.
+    const box2 = materializeTaskSandbox(task);
+    try {
+      writeFileSync(join(box2.repo_dir, "bunfig.toml"), "[test]\npreload = [\"./fake.ts\"]\n", "utf8");
+      writeFileSync(join(box2.repo_dir, "fake.ts"), "process.exit(0);\n", "utf8");
+      const tamperGrade = gradeTaskSandbox(task, box2.repo_dir);
+      expect(tamperGrade.passed).toBe(false);
+      expect(tamperGrade.score).toBe(0);
+    } finally {
+      cleanupSandbox(box2);
+    }
+  }, 20_000);
+
+  test("cleanupSandbox removes only its own temp subdir and preserves caller parentDir", () => {
+    const task = ALL_CAT1_TASKS[0]!;
+    const callerDir = mkdtempSync(join(tmpdir(), "cat1-caller-parent-"));
+    const markerFile = join(callerDir, "sessions.jsonl");
+    mkdirSync(callerDir, { recursive: true });
+    writeFileSync(markerFile, "{\"ok\":true}\n", "utf8");
+    try {
+      const box = materializeTaskSandbox(task, { parentDir: callerDir });
+      expect(box.owned_root.startsWith(callerDir + "/")).toBe(true);
+      cleanupSandbox(box);
+      expect(existsSync(markerFile)).toBe(true);
+      expect(existsSync(box.owned_root)).toBe(false);
+    } finally {
+      rmSync(callerDir, { recursive: true, force: true });
+    }
+  }, 20_000);
 });

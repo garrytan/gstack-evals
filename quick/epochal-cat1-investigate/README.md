@@ -5,8 +5,12 @@ This quick look builds 6 self-contained TypeScript and Bun historical regression
 ## Three-line quick-look plan
 
 - **Question:** Do 6 curated historical dependency-upgrade and security-advisory regression tasks clear the R139 Stage-0 mechanical smoke bar (<75% plain baseline ceiling, >=50% unforced root-cause procedure activation, 0/6 temporal leaks) under time-gated offline VCR replay?
-- **Decision changed:** If the upcoming <$25 Phase 2 frontier smoke passes all three gates, write a one-page preregistration for a counted debugging evaluation; if the plain baseline clears 75% after one anti-saturation hardening pass, shelve the task set.
+- **Decision changed:** If the upcoming <$25 Phase 2 frontier smoke passes all three gates, write a one-page preregistration for a counted debugging evaluation using fresh held-out tasks outside this public repo; if the plain baseline clears 75% after one anti-saturation hardening pass, shelve the task set.
 - **Stop rule:** Phase 1 stays strictly keyless for LLMs (0 paid LLM calls, 0 VMs, <=40 live Epochal capture requests); Phase 2 enforces a hard `--cap-usd 25` ceiling.
+
+## Public Stage-0 fixture boundary
+
+These 6 tasks, acceptance checks, and reference patches are public Stage-0 mechanical smoke fixtures committed so anyone can verify the keyless harness offline (6/6 empty=0, 6/6 naive=0, 6/6 gold=1). They must never be reused as a counted held-out evaluation set. Any counted wave following a Stage-0 GO must author fresh held-out tasks stored outside this public repository and commit only counts and digests.
 
 ## Caveat for Phase 2: /investigate status in gstack v1.109.0.0
 

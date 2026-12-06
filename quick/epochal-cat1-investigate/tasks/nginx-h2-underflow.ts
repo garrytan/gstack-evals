@@ -352,7 +352,7 @@ export function auditAndMitigateNginx(block: NginxServerBlock): NginxAuditFindin
       // NGINX >= 1.25.1 supports explicit http2 off; directive.
       mitigated.http2Directive = "off";
     } else {
-      // NGINX 1.9.5..1.25.0 rejects http2 off; — strip listen ... http2 only.
+      // NGINX 1.9.5..1.25.0 rejects http2 off; strip listen ... http2 only.
       delete mitigated.http2Directive;
     }
   }

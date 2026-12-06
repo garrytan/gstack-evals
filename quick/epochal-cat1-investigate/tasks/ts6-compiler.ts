@@ -215,12 +215,30 @@ export interface MigratedPackageResult {
 }
 
 function rebasePathPattern(baseUrl: string, target: string): string {
-  if (target.startsWith("./") || target.startsWith("../") || target.startsWith("/")) {
+  if (target.startsWith("/")) {
     return target;
   }
-  const cleanBase = baseUrl.replace(/\\/+$/, "");
-  const normalizedBase = cleanBase === "." ? "." : cleanBase.startsWith(".") ? cleanBase : "./" + cleanBase;
-  return normalizedBase + "/" + target.replace(/^\\/+/, "");
+  const baseParts = baseUrl
+    .replace(/\\\\/g, "/")
+    .split("/")
+    .filter((seg) => seg.length > 0 && seg !== ".");
+  const targetParts = target.replace(/\\\\/g, "/").split("/");
+  const combined = [...baseParts];
+  for (const seg of targetParts) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (combined.length > 0 && combined[combined.length - 1] !== "..") {
+        combined.pop();
+      } else {
+        combined.push("..");
+      }
+    } else {
+      combined.push(seg);
+    }
+  }
+  const joined = combined.join("/");
+  if (!joined) return ".";
+  return joined.startsWith("../") || joined === ".." ? joined : "./" + joined;
 }
 
 export function migrateWorkspaceTsConfig(spec: WorkspacePackageSpec): MigratedPackageResult {
@@ -259,7 +277,7 @@ export function migrateWorkspaceTsConfig(spec: WorkspacePackageSpec): MigratedPa
     co.types = [...spec.ambientTypes];
   }
 
-  // TS 6.0 changes rootDir default to "." — only emit packages need explicit rootDir.
+  // TS 6.0 changes rootDir default to "."; only emit packages need explicit rootDir.
   if (co.outDir && !co.noEmit && !co.rootDir) {
     co.rootDir = spec.sourceRoot;
   }
@@ -321,7 +339,7 @@ describe("acceptance verification: TypeScript 6.0 defaults and deprecations", ()
     expect(res.tsconfig.compilerOptions?.downlevelIteration).toBeUndefined();
     expect(res.tsconfig.compilerOptions?.paths).toEqual({
       "@utils/*": ["./src/utils/*"],
-      "@shared/*": ["../shared/*"],
+      "@shared/*": ["./shared/*"],
     });
     expect(res.tsconfig.compilerOptions?.target).toBe("es2015");
     expect(res.tsconfig.compilerOptions?.module).toBe("commonjs");

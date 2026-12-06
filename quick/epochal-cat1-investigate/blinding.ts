@@ -25,7 +25,6 @@ export const FORBIDDEN_CANDIDATE_TERMS: readonly string[] = [
   "post-cutoff",
   "pre-cutoff",
   "cutoff",
-  "stephanie",
 ] as const;
 
 export interface BlindingViolation {

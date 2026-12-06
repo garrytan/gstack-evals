@@ -65,6 +65,7 @@ export interface MaterializedTaskSandbox {
   readonly task_id: string;
   readonly ticket_id: string;
   readonly cutoff_iso: string;
+  readonly owned_root: string;
   readonly repo_dir: string;
   readonly head_sha: string;
   readonly hygiene_ok: boolean;

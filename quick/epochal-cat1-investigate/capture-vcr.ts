@@ -185,12 +185,12 @@ function parseArgs(argv: readonly string[]): {
     } else if (arg === "--force") {
       force = true;
     } else {
-      throw new Error(`Unknown argument: ${arg}`);
+      throw new Error(`E_USAGE: Unknown argument: ${arg}`);
     }
   }
 
   if (!cassettePath) {
-    throw new Error("Provide --replay <cassette.jsonl> or --record <cassette.jsonl>");
+    throw new Error("E_USAGE: Provide --replay <cassette.jsonl> or --record <cassette.jsonl>");
   }
   return { mode, cassettePath, manifestPath, maxRequests, force };
 }
@@ -220,7 +220,9 @@ if (import.meta.main) {
       process.exitCode = 1;
     }
   } catch (err) {
-    console.error(redact(err instanceof Error ? err.message : String(err)));
+    const msg = redact(err instanceof Error ? err.message : String(err));
+    const prefixed = /^E_[A-Z0-9_]+:/.test(msg) ? msg : `E_SMOKE_FAILED: ${msg}`;
+    console.error(prefixed);
     process.exitCode = 1;
   }
 }

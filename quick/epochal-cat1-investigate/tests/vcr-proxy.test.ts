@@ -213,5 +213,22 @@ describe("Local offline VCR replay helper and #540 quality gates", () => {
     const store2 = new OfflineTimeGatedReplayStore([hitEntry], { cutoffIso: "2026-03-14T16:00:00Z" });
     const res = await store2.createStrictReplayClient().timePortalSearch("test query", "2026-03-14T16:00:00Z");
     expect(res.as_of).toBe("2026-03-14T16:00:00Z");
+
+    // Multi-task cassette: a store pinned to March 2025 MUST refuse a March 2026 Vite query via strict replay client.
+    const nextjsTask = ALL_CAT1_TASKS[5]!; // 2025-03-23
+    const viteTask = ALL_CAT1_TASKS[0]!; // 2026-03-14
+    const multiEntries = readCassetteEntries(SYNTHETIC_CASSETTE);
+    const pinnedStore = new OfflineTimeGatedReplayStore(multiEntries, {
+      cutoffIso: nextjsTask.cutoff_iso,
+      canaries: nextjsTask.grader.post_cutoff_canaries,
+    });
+    const pinnedClient = pinnedStore.createStrictReplayClient();
+    const viteQ = viteTask.grader.verified_queries[0]!;
+    await expect(
+      pinnedClient.timePortalSearch(viteQ.query, viteTask.cutoff_iso, {
+        num_results: viteQ.num_results,
+        languages: [...viteQ.languages],
+      }),
+    ).rejects.toThrow("exceeds store cutoff");
   });
 });

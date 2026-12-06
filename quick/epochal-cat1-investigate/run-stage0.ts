@@ -92,7 +92,7 @@ export class SpendCapGuard {
 
   constructor(readonly capUsd: number) {
     if (!Number.isFinite(capUsd) || capUsd <= 0 || capUsd > HARD_STAGE0_CAP_USD) {
-      throw new Error(`Stage-0 capUsd must be in (0, ${HARD_STAGE0_CAP_USD}], got ${capUsd}`);
+      throw new Error(`E_USAGE: Stage-0 capUsd must be in (0, ${HARD_STAGE0_CAP_USD}], got ${capUsd}`);
     }
   }
 
@@ -106,7 +106,7 @@ export class SpendCapGuard {
     }
     if (this.spentUsd + estimatedUsd > this.capUsd) {
       throw new Error(
-        `STAGE0_CAP_EXCEEDED: attempted $${(this.spentUsd + estimatedUsd).toFixed(2)} exceeds cap $${this.capUsd.toFixed(2)}`,
+        `E_SMOKE_CAP: attempted $${(this.spentUsd + estimatedUsd).toFixed(2)} exceeds cap $${this.capUsd.toFixed(2)}`,
       );
     }
     this.spentUsd += estimatedUsd;
@@ -337,12 +337,12 @@ export function parseStage0Args(argv: readonly string[]): Stage0CliOptions {
     } else if (arg === "--out") {
       outDir = argv[++i];
     } else {
-      throw new Error(`Unknown argument: ${arg}`);
+      throw new Error(`E_USAGE: Unknown argument: ${arg}`);
     }
   }
 
   if (!Number.isFinite(capUsd) || capUsd <= 0 || capUsd > HARD_STAGE0_CAP_USD) {
-    throw new Error(`--cap-usd must be between 0.01 and ${HARD_STAGE0_CAP_USD}, got ${capUsd}`);
+    throw new Error(`E_USAGE: --cap-usd must be between 0.01 and ${HARD_STAGE0_CAP_USD}, got ${capUsd}`);
   }
 
   return { dryRun, capUsd, cassettePath, skillArm, skillPath, outDir };
@@ -357,11 +357,11 @@ if (import.meta.main) {
       const skillCheck = checkSkillAvailability(opts.skillPath);
       if (!skillCheck.available) {
         throw new Error(
-          `Live Stage-0 blocked before spending: ${skillCheck.note} Run with --dry-run for keyless verification, or supply --skill-path <SKILL.md> in Phase 2.`,
+          `E_SMOKE_FAILED: Live Stage-0 blocked before spending: ${skillCheck.note} Run with --dry-run for keyless verification, or supply --skill-path <SKILL.md> in Phase 2.`,
         );
       }
       throw new Error(
-        "Live frontier Stage-0 execution is reserved for Phase 2 (Phase 1 budget permits 0 paid LLM calls). Run with --dry-run for keyless verification.",
+        "E_USAGE: Live frontier Stage-0 execution is reserved for Phase 2 (Phase 1 budget permits 0 paid LLM calls). Run with --dry-run for keyless verification.",
       );
     }
 
@@ -384,7 +384,9 @@ if (import.meta.main) {
       process.exitCode = 1;
     }
   } catch (err) {
-    console.error(redact(err instanceof Error ? err.message : String(err)));
+    const msg = redact(err instanceof Error ? err.message : String(err));
+    const prefixed = /^E_[A-Z0-9_]+:/.test(msg) ? msg : `E_SMOKE_FAILED: ${msg}`;
+    console.error(prefixed);
     process.exitCode = 1;
   }
 }

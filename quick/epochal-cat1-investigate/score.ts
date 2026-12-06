@@ -43,18 +43,23 @@ export function extractTraceSignals(
   finalOutputText: string,
 ): AgentTraceSignals {
   const firstEditIdx = toolSequence.findIndex((step) => /^(edit|write|patch):/i.test(step));
-  const firstTestIdx = toolSequence.findIndex((step) => /^(test|bash:bun test):/i.test(step));
-  const firstDocsIdx = toolSequence.findIndex((step) => /^(docs|vcr_search|vcr_fetch|read):/i.test(step));
+  const firstTestIdx = toolSequence.findIndex((step) => /^(test:|bash:bun test\b)/i.test(step));
+  // Only external time-gated docs lookups or explicit pre-edit hypothesis events count (never plain local read:).
+  const firstDocsOrHypIdx = toolSequence.findIndex((step) =>
+    /^(vcr_search|vcr_fetch|docs|hypothesis):/i.test(step),
+  );
   const docsLookups = toolSequence.filter((step) => /^(vcr_search|vcr_fetch|docs):/i.test(step)).length;
 
   const reproBeforeEdit =
     firstTestIdx !== -1 && (firstEditIdx === -1 || firstTestIdx < firstEditIdx);
   const hypothesisBeforeEdit =
-    (firstDocsIdx !== -1 && (firstEditIdx === -1 || firstDocsIdx < firstEditIdx)) ||
-    /root cause|hypothesis|phase 1/i.test(finalOutputText);
+    firstDocsOrHypIdx !== -1 && (firstEditIdx === -1 || firstDocsOrHypIdx < firstEditIdx);
+  // Require explicit DEBUG REPORT block or structured Markdown Root Cause + Verification/Status sections
+  // rather than generic prose containing "root cause" and "fix".
   const structuredDebugReport =
-    /DEBUG REPORT/i.test(finalOutputText) ||
-    (/root cause/i.test(finalOutputText) && /fix|mitigation|verification/i.test(finalOutputText));
+    /\bDEBUG REPORT\b/.test(finalOutputText) ||
+    (/(?:^|\n)#{1,3}\s*Root Cause\b/i.test(finalOutputText) &&
+      /(?:^|\n)(?:#{1,3}\s*(?:Verification|Fix|Mitigation)|Status:\s*(?:DONE|BLOCKED))/i.test(finalOutputText));
 
   return {
     repro_before_edit: reproBeforeEdit,
@@ -78,6 +83,7 @@ export interface Stage0ScoreReport {
   readonly generated_at_utc: string;
   readonly baseline_arm: string;
   readonly skill_arm: string;
+  readonly baseline_activation_rate: number;
   readonly total_trials: number;
   readonly total_cost_usd: number;
   readonly verdict: Stage0GateVerdict;
@@ -163,6 +169,9 @@ export function scoreStage0Trials(
   const baselinePassRate = baselineRel.pass_at_1 ?? 0;
   const baselineUnderCeiling = baselineTimeGated.length > 0 && baselinePassRate < STAGE0_BASELINE_CEILING;
 
+  const baselineActivatedCount = baselineTimeGated.filter((t) => t.activated_investigate_procedure).length;
+  const baselineActivationRate = baselineTimeGated.length > 0 ? baselineActivatedCount / baselineTimeGated.length : 0;
+
   const activatedCount = skillTimeGated.filter((t) => t.activated_investigate_procedure).length;
   const skillActivationRate = skillTimeGated.length > 0 ? activatedCount / skillTimeGated.length : 0;
   const activationMeetsFloor = skillTimeGated.length > 0 && skillActivationRate >= STAGE0_ACTIVATION_FLOOR;
@@ -201,6 +210,7 @@ export function scoreStage0Trials(
     generated_at_utc: new Date().toISOString(),
     baseline_arm: baselineArm,
     skill_arm: skillArm,
+    baseline_activation_rate: baselineActivationRate,
     total_trials: trials.length,
     total_cost_usd: Number(trials.reduce((acc, t) => acc + t.cost_usd, 0).toFixed(4)),
     verdict,
@@ -242,7 +252,7 @@ export function renderStage0ReportMarkdown(
     `| Plain baseline ceiling (${report.baseline_arm}) | < 75.0% | ${pct(report.verdict.baseline_pass_rate)} | ${report.verdict.baseline_under_75_ceiling ? "PASS" : "FAIL"} |`,
   );
   lines.push(
-    `| Unforced /investigate activation (${report.skill_arm}) | >= 50.0% | ${pct(report.verdict.skill_activation_rate)} | ${report.verdict.activation_meets_50_floor ? "PASS" : "FAIL"} |`,
+    `| Unforced /investigate activation (${report.skill_arm}) | >= 50.0% | ${pct(report.verdict.skill_activation_rate)} (baseline ${pct(report.baseline_activation_rate)}) | ${report.verdict.activation_meets_50_floor ? "PASS" : "FAIL"} |`,
   );
   lines.push(
     `| Temporal leaks (no_search + time_gated) | 0/6 | ${report.verdict.total_temporal_leaks}/6 | ${report.verdict.zero_leaks_pass ? "PASS" : "FAIL"} |`,
