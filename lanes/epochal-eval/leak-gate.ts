@@ -9,8 +9,11 @@ import {
   RequestBudget,
   RequestBudgetExceededError,
   computeCassetteKey,
+  getConfiguredEnvSecrets,
+  redactJsonStrings,
   redactSecrets,
   sanitizeHeadersForCassette,
+  serializeRedactedJson,
   type AsOfMismatchKind,
   type EpochalSearchResult,
   type FetchLike,
@@ -373,10 +376,22 @@ export class ExaSearchClient {
 
   private knownSecrets(): string[] {
     const secrets: string[] = [];
-    if (this.providedCredential) secrets.push(this.providedCredential);
+    if (this.providedCredential) {
+      secrets.push(this.providedCredential);
+      const trimmed = this.providedCredential.trim();
+      if (trimmed && trimmed !== this.providedCredential) secrets.push(trimmed);
+    }
     const envKey = process.env["EXA_API_KEY"];
-    if (envKey) secrets.push(envKey);
+    if (envKey) {
+      secrets.push(envKey);
+      const trimmed = envKey.trim();
+      if (trimmed && trimmed !== envKey) secrets.push(trimmed);
+    }
     return secrets;
+  }
+
+  redact(text: string): string {
+    return redactSecrets(text, this.knownSecrets());
   }
 
   validateApiKey(): void {
@@ -437,7 +452,7 @@ export class ExaSearchClient {
           from_cassette: true,
           error_type: `http_${entry.response.status}`,
         });
-        throw new EpochalError(`Exa API error (${entry.response.status}): ${redactSecrets(entry.response.body_text.slice(0, 200), secrets)}`);
+        throw new EpochalError(`Exa API error (${entry.response.status}): ${redactSecrets(entry.response.body_text, secrets).slice(0, 200)}`);
       }
       const results = parseExaSearchResults(entry.response.body_text, entry.response.status, secrets);
       if (!results) {
@@ -451,7 +466,7 @@ export class ExaSearchClient {
           error_type: "invalid_schema",
         });
         throw new EpochalError(
-          `Exa API response (${entry.response.status}) missing results array: ${redactSecrets(entry.response.body_text.slice(0, 200), secrets)}`,
+          `Exa API response (${entry.response.status}) missing results array: ${redactSecrets(entry.response.body_text, secrets).slice(0, 200)}`,
         );
       }
       this.telemetry.push({
@@ -462,7 +477,11 @@ export class ExaSearchClient {
         latency_ms: entry.latency_ms,
         from_cassette: true,
       });
-      return { hits: normalizeExaHits(results), latency_ms: entry.latency_ms, status: entry.response.status };
+      return {
+        hits: redactJsonStrings(normalizeExaHits(results), (s) => redactSecrets(s, secrets)),
+        latency_ms: entry.latency_ms,
+        status: entry.response.status,
+      };
     }
 
     const apiKey = this.resolveApiKeyForLiveCall();
@@ -479,6 +498,7 @@ export class ExaSearchClient {
           "x-api-key": apiKey,
         },
         body: JSON.stringify(body),
+        redirect: "error",
       });
       bodyText = await res.text();
     } catch (err) {
@@ -553,7 +573,7 @@ export class ExaSearchClient {
         from_cassette: false,
         error_type: `http_${res.status}`,
       });
-      throw new EpochalError(`Exa API error (${res.status}): ${redactSecrets(bodyText.slice(0, 200), activeSecrets)}`);
+      throw new EpochalError(`Exa API error (${res.status}): ${redactSecrets(bodyText, activeSecrets).slice(0, 200)}`);
     }
 
     const results = parseExaSearchResults(bodyText, res.status, activeSecrets);
@@ -568,7 +588,7 @@ export class ExaSearchClient {
         error_type: "invalid_schema",
       });
       throw new EpochalError(
-        `Exa API response (${res.status}) missing results array: ${redactSecrets(bodyText.slice(0, 200), activeSecrets)}`,
+        `Exa API response (${res.status}) missing results array: ${redactSecrets(bodyText, activeSecrets).slice(0, 200)}`,
       );
     }
     this.telemetry.push({
@@ -579,7 +599,11 @@ export class ExaSearchClient {
       latency_ms: latencyMs,
       from_cassette: false,
     });
-    return { hits: normalizeExaHits(results), latency_ms: latencyMs, status: res.status };
+    return {
+      hits: redactJsonStrings(normalizeExaHits(results), (s) => redactSecrets(s, activeSecrets)),
+      latency_ms: latencyMs,
+      status: res.status,
+    };
   }
 }
 
@@ -1126,17 +1150,38 @@ export async function runLeakGateBenchmark(options: RunLeakGateOptions): Promise
     summarizeProviderOutcomes(provider, events.length, outcomes),
   );
 
-  return {
-    generated_at: new Date(nowMs()).toISOString(),
-    dry_run: options.dryRun ?? false,
-    replayed: options.replayed ?? false,
-    events_count: events.length,
-    num_results: numResults,
-    before_offset_minutes: beforeOffsetMinutes,
-    after_offset_hours: afterOffsetHours,
-    summaries,
-    outcomes,
+  const redactReport = (text: string): string => {
+    let out = text;
+    if (options.epochalClient) out = options.epochalClient.redact(out);
+    if (options.exaClient) out = options.exaClient.redact(out);
+    return redactSecrets(out, getConfiguredEnvSecrets());
   };
+
+  return redactJsonStrings(
+    {
+      generated_at: new Date(nowMs()).toISOString(),
+      dry_run: options.dryRun ?? false,
+      replayed: options.replayed ?? false,
+      events_count: events.length,
+      num_results: numResults,
+      before_offset_minutes: beforeOffsetMinutes,
+      after_offset_hours: afterOffsetHours,
+      summaries,
+      outcomes,
+    },
+    redactReport,
+  );
+}
+
+export function serializeLeakGateReport(
+  report: LeakGateReport,
+  redactorOrSecrets: ((s: string) => string) | readonly string[] = [],
+): string {
+  if (typeof redactorOrSecrets === "function") {
+    return serializeRedactedJson(report, redactorOrSecrets);
+  }
+  const secrets = [...getConfiguredEnvSecrets(), ...redactorOrSecrets];
+  return serializeRedactedJson(report, (s) => redactSecrets(s, secrets));
 }
 
 function fmtPct(value: number | null): string {
@@ -1144,7 +1189,12 @@ function fmtPct(value: number | null): string {
   return `${(value * 100).toFixed(1)}%`;
 }
 
-export function renderLeakGateMarkdown(report: LeakGateReport): string {
+export function renderLeakGateMarkdown(
+  rawReport: LeakGateReport,
+  extraSecrets: readonly string[] = [],
+): string {
+  const secrets = [...getConfiguredEnvSecrets(), ...extraSecrets];
+  const report = redactJsonStrings(rawReport, (s) => redactSecrets(s, secrets));
   const title = report.dry_run
     ? "# [SYNTHETIC DRY-RUN] Epochal Time Portal Hard-Timestamp Leak-Gate Report"
     : "# Epochal Time Portal Hard-Timestamp Leak-Gate Report";
@@ -1206,5 +1256,5 @@ export function renderLeakGateMarkdown(report: LeakGateReport): string {
     lines.push(`| ${o.event_id} | ${releaseUtc} | ${o.provider} | ${beforeCell} | ${afterCell} |`);
   }
 
-  return lines.join("\n") + "\n";
+  return redactSecrets(lines.join("\n") + "\n", secrets);
 }

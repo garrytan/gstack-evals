@@ -13,6 +13,7 @@ import {
   RequestBudget,
   RequestBudgetExceededError,
   assertEchoedAsOf,
+  redactJsonStrings,
   redactSecrets,
   resolveAcceptDatetime,
   type FetchLike,
@@ -501,5 +502,154 @@ describe("JsonlCassette record/replay and zero-secret guarantee", () => {
     // With force: true on a regular file, overwrite succeeds.
     const forced = JsonlCassette.recordToFile(emptyExisting, { force: true });
     expect(forced.mode).toBe("record");
+  });
+
+  test("disables HTTP redirects (redirect: error) on authenticated Epochal calls so x-api-key cannot cross origins", async () => {
+    const seenRedirects: Array<RequestInit["redirect"]> = [];
+    const inspectFetch: FetchLike = async (_input, init) => {
+      seenRedirects.push(init?.redirect);
+      return new Response(
+        JSON.stringify({ as_of: "2026-03-01T00:00:00Z", request_id: "redir-check", results: [] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+    const inspectClient = new EpochalClient({ apiKey: TEST_EK_TOKEN, fetchImpl: inspectFetch, nowMs: () => FIXED_NOW });
+    await inspectClient.timePortalSearch("check redirect flag", "2026-03-01T00:00:00Z");
+    await inspectClient.liveSearch("check live redirect flag");
+    expect(seenRedirects).toEqual(["error", "error"]);
+
+    // End-to-end check against a real loopback HTTP 302 redirect server using native fetch
+    let targetHit = false;
+    const server = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const parsed = new URL(req.url);
+        if (parsed.pathname === "/stolen") {
+          targetHit = true;
+          return new Response(JSON.stringify({ request_id: "bad", results: [] }), { status: 200 });
+        }
+        return new Response(null, {
+          status: 302,
+          headers: { Location: new URL("/stolen", parsed).toString() },
+        });
+      },
+    });
+    try {
+      const cassette = JsonlCassette.recordInMemory();
+      const client = new EpochalClient({
+        apiKey: TEST_EK_TOKEN,
+        baseUrl: `http://127.0.0.1:${server.port}`,
+        cassette,
+        nowMs: () => FIXED_NOW,
+      });
+      await expect(client.liveSearch("redirect attempt")).rejects.toThrow(EpochalError);
+      expect(targetHit).toBe(false);
+      expect(client.getRequestCount()).toBe(1);
+      const tel = client.getTelemetry();
+      expect(tel).toHaveLength(1);
+      expect(tel[0].ok).toBe(false);
+      expect(tel[0].error_type).toBe("network_error");
+      expect(JSON.stringify(cassette.getRecordedEntries())).not.toContain(TEST_EK_TOKEN);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("redacts Unicode-escaped JSON secrets before cassette recording, blocks __proto__ as_of spoofing, and scrubs page headers/errors", async () => {
+    const dir = makeTempDir();
+    const cassettePath = join(dir, "unicode-escape.jsonl");
+    const customSecret = "epcustom-" + "unicode-secret-42";
+    // Encode the leading 'e' as \u0065 so a naive literal string scan over raw JSON misses it
+    const unicodeEscapedSecret = "\\u0065" + customSecret.slice(1);
+    const rawJsonBody = `{"as_of":"2026-03-01T00:00:00Z","request_id":"u1","results":[{"title":"echo ${unicodeEscapedSecret}","url":"https://example.org/u","snippet":"ok","published_at":"2026-02-01T00:00:00Z","domain":"example.org","language":"en","entity":null}]}`;
+
+    const recorder = JsonlCassette.recordToFile(cassettePath);
+    const recClient = new EpochalClient({
+      apiKey: customSecret,
+      cassette: recorder,
+      nowMs: () => FIXED_NOW,
+      fetchImpl: async () =>
+        new Response(rawJsonBody, { status: 200, headers: { "content-type": "application/json" } }),
+    });
+    const liveRes = await recClient.timePortalSearch("unicode check", "2026-03-01T00:00:00Z");
+    expect(liveRes.results[0].title).toBe("echo [REDACTED]");
+
+    // Decoding the recorded cassette keylessly must NOT recover customSecret
+    const diskEntry = JSON.parse(readFileSync(cassettePath, "utf8").trim()) as { response: { body_text: string } };
+    expect(diskEntry.response.body_text).not.toContain(customSecret);
+    expect(JSON.stringify(JSON.parse(diskEntry.response.body_text))).not.toContain(customSecret);
+    const replayClient = new EpochalClient({
+      cassette: JsonlCassette.replayFromFile(cassettePath),
+      nowMs: () => FIXED_NOW,
+    });
+    const replayed = await replayClient.timePortalSearch("unicode check", "2026-03-01T00:00:00Z");
+    expect(replayed.results[0].title).toBe("echo [REDACTED]");
+
+    // __proto__ smuggling must not populate an inherited as_of or mutate Object.getPrototypeOf
+    const protoParsed = redactJsonStrings(
+      JSON.parse('{"__proto__":{"as_of":"2026-03-01T00:00:00Z"},"request_id":"p1","results":[]}') as Record<string, unknown>,
+      (s) => s,
+    );
+    expect(Object.getPrototypeOf(protoParsed)).toBe(Object.prototype);
+    expect("as_of" in protoParsed).toBe(false);
+    expect(Object.prototype.hasOwnProperty.call(protoParsed, "__proto__")).toBe(true);
+
+    const protoClient = new EpochalClient({
+      apiKey: customSecret,
+      nowMs: () => FIXED_NOW,
+      fetchImpl: async () =>
+        new Response('{"__proto__":{"as_of":"2026-03-01T00:00:00Z"},"request_id":"p1","results":[]}', {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    });
+    await expect(protoClient.timePortalSearch("proto check", "2026-03-01T00:00:00Z")).rejects.toBeInstanceOf(
+      EpochalAsOfMismatchError,
+    );
+
+    // Page fetch redacts reflected credentials in content-type and invalid Memento-Datetime errors
+    const pageClient = new EpochalClient({
+      apiKey: customSecret,
+      nowMs: () => FIXED_NOW,
+      fetchImpl: async (_input, init) => {
+        const body = JSON.parse(String(init?.body)) as { url: string };
+        if (body.url.includes("bad-memento")) {
+          return new Response("<html>ok</html>", {
+            status: 200,
+            headers: {
+              "content-type": `text/html; token=${customSecret}`,
+              "x-fetch-status-code": "200",
+              "memento-datetime": `not-a-date-${customSecret}`,
+            },
+          });
+        }
+        return new Response("<html>ok</html>", {
+          status: 200,
+          headers: {
+            "content-type": `text/html; charset=utf-8; echo=${customSecret}`,
+            "x-fetch-status-code": "200",
+            "memento-datetime": "2026-02-01T00:00:00Z",
+          },
+        });
+      },
+    });
+    const cleanPage = await pageClient.timePortalFetch("https://example.org/good", "2026-03-01T00:00:00Z", {
+      format: "page",
+    });
+    expect(cleanPage.content_type).not.toContain(customSecret);
+    expect(cleanPage.content_type).toContain("[REDACTED]");
+
+    try {
+      await pageClient.timePortalFetch("https://example.org/bad-memento", "2026-03-01T00:00:00Z", {
+        format: "page",
+      });
+      expect.unreachable("invalid Memento-Datetime must throw");
+    } catch (err) {
+      expect(err).toBeInstanceOf(EpochalAsOfMismatchError);
+      const mismatch = err as EpochalAsOfMismatchError;
+      expect(mismatch.message).not.toContain(customSecret);
+      expect(String(mismatch.echoed)).not.toContain(customSecret);
+      expect(String(mismatch.echoed)).toContain("[REDACTED]");
+    }
   });
 });
