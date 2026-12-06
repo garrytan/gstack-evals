@@ -239,6 +239,35 @@ describe("weekly-stable additive R149 reliability, lanes, and slice matrix", () 
     })!;
     expect("wall_ms" in noWall).toBe(false);
 
+    // Without agent_execution, exception_info skips proxy-span fallback so a died trailing session cannot truncate p95
+    writeFileSync(join(dir, "result.json"), JSON.stringify({
+      trial_name: "t_wall_1",
+      started_at: "2026-12-06T00:00:00.000Z",
+      finished_at: "2026-12-06T00:02:00.000Z",
+      exception_info: { exception_type: "AgentTimeoutError" },
+      verifier_result: { rewards: { reward: 0 } },
+    }));
+    const excNoAe = claudeWeeklyRow(dir, {
+      part: "s390-1",
+      sessions: new Map([["t_wall_1", [{ ok_responses: 1, spent_micros: 200000, opened_at: "2026-12-06T00:00:00.000Z", closed_at: "2026-12-06T00:00:10.000Z" }]]]),
+      home: "/root",
+    })!;
+    expect("wall_ms" in excNoAe).toBe(false);
+
+    // With exception_info AND valid agent_execution, agent_execution interval is still used
+    writeFileSync(join(dir, "result.json"), JSON.stringify({
+      trial_name: "t_wall_1",
+      agent_execution: { started_at: "2026-12-06T00:00:10.000Z", finished_at: "2026-12-06T00:00:32.000Z" },
+      exception_info: { exception_type: "AgentTimeoutError" },
+      verifier_result: { rewards: { reward: 0 } },
+    }));
+    const excWithAe = claudeWeeklyRow(dir, {
+      part: "s390-1",
+      sessions: new Map([["t_wall_1", [{ ok_responses: 1, spent_micros: 200000, opened_at: "2026-12-06T00:00:00.000Z", closed_at: "2026-12-06T00:00:10.000Z" }]]]),
+      home: "/root",
+    })!;
+    expect(excWithAe.wall_ms).toBe(22_000);
+
     // codexWeeklyRow also extracts wall_ms from proxy timestamps
     const cxDir = scratch("weekly-cx-wallms-");
     mkdirSync(join(cxDir, "evaluator"), { recursive: true });

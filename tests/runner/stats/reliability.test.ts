@@ -94,6 +94,43 @@ describe("suite reliability and clustered paired arm deltas", () => {
     // pass^3 over eligible tasks (t1=1, t2=0) = 0.5
     expect(summary.pass_pow_k!).toBeCloseTo(0.5, 12);
     expect(summary.pass_at_k!).toBeCloseTo(1, 12);
+
+    // ungraded_trials respects options.tasks filter and ungraded-only tasks stay in per_task when unfiltered
+    const filtered = summarizeReliability(
+      [
+        { task: "A", passed: true },
+        { task: "B", passed: null },
+      ],
+      { tasks: ["A"] },
+    );
+    expect(filtered.ungraded_trials).toBe(0);
+    expect(filtered.min_trials_per_task).toBe(1);
+    expect(filtered.per_task.map((t) => t.task)).toEqual(["A"]);
+
+    const filteredOwnUngraded = summarizeReliability(
+      [
+        { task: "A", passed: true },
+        { task: "A", passed: null },
+        { task: "B", passed: null },
+      ],
+      { tasks: ["A"] },
+    );
+    expect(filteredOwnUngraded.ungraded_trials).toBe(1);
+
+    const unfilteredUngradedOnly = summarizeReliability([
+      { task: "A", passed: true },
+      { task: "A", passed: true },
+      { task: "A", passed: true },
+      { task: "B", passed: null },
+    ]);
+    expect(unfilteredUngradedOnly.tasks).toBe(1);
+    expect(unfilteredUngradedOnly.pass_at_1).toBe(1);
+    expect(unfilteredUngradedOnly.ungraded_trials).toBe(1);
+    expect(unfilteredUngradedOnly.min_trials_per_task).toBe(0);
+    expect(unfilteredUngradedOnly.per_task.map((t) => [t.task, t.n, t.pass_at_1])).toEqual([
+      ["A", 3, 1],
+      ["B", 0, null],
+    ]);
   });
 
   test("paired arm delta matches clusteredPairedDelta from paired.ts with task and family clustering", () => {
@@ -602,6 +639,86 @@ describe("percentile, buildSliceMatrix, and formatSliceMatrixMarkdown", () => {
     );
     expect(tinyNonZeroMd).toContain("| 0.0 pct |");
     expect(tinyNonZeroMd).toContain("| 0.0% (0 of 3000) |");
+
+    // 10. Exact 95% (57/60) IEEE-754 boundary (0.9499999999999998) enters regression gate; 56/60 stays above_target
+    const rows57: SliceTrialRow[] = [];
+    for (let i = 0; i < 20; i++) {
+      const stablePasses = i === 14 ? 2 : i === 19 ? 1 : 3;
+      for (let tr = 0; tr < 3; tr++) {
+        rows57.push({ task: "t" + i, arm: "stable", slice: "s", passed: tr < stablePasses, cost_usd: 1, wall_s: 10 });
+        rows57.push({ task: "t" + i, arm: "candidate", slice: "s", passed: false, cost_usd: 1, wall_s: 10 });
+      }
+    }
+    const m57 = buildSliceMatrix(rows57, { controlArm: "stable" });
+    expect(m57.regression_gate!.status).toBe("fail");
+    expect(m57.regression_gate!.regression_slices).toEqual(["s"]);
+    expect(m57.regression_gate!.flags.map((f) => f.kind)).toEqual(["pass_rate_drop"]);
+    expect(classifyTaskLane(0.9499999999999998)).toBe("regression");
+
+    const rows56 = rows57.map((r) => (r.arm === "stable" && r.task === "t0" ? { ...r, passed: false } : r));
+    const m56 = buildSliceMatrix(rows56, { controlArm: "stable" });
+    expect(m56.regression_gate!.regression_slices).toEqual([]);
+    expect(m56.regression_gate!.status).toBe("pass");
+
+    // 11. Partial missing frozen regression task returns insufficient_data (never silent pass), while a measured drop still fails
+    const partialFrozen = buildSliceMatrix(
+      [
+        { task: "A", arm: "stable", slice: "s", passed: true, cost_usd: 1, wall_s: 10 },
+        { task: "B", arm: "stable", slice: "s", passed: true, cost_usd: 1, wall_s: 10 },
+        { task: "B", arm: "candidate", slice: "s", passed: true, cost_usd: 1, wall_s: 10 },
+      ],
+      { controlArm: "stable", taskLanes: { A: "regression", B: "regression" } },
+    );
+    expect(partialFrozen.regression_gate!.status).toBe("insufficient_data");
+    expect(partialFrozen.regression_gate!.passed).toBeNull();
+    expect(partialFrozen.regression_gate!.unmeasured_regression_slices).toEqual(["s"]);
+
+    const partialFrozenFail = buildSliceMatrix(
+      [
+        { task: "A", arm: "stable", slice: "s", passed: true, cost_usd: 1, wall_s: 10 },
+        { task: "B", arm: "stable", slice: "s", passed: true, cost_usd: 1, wall_s: 10 },
+        { task: "B", arm: "candidate", slice: "s", passed: false, cost_usd: 1, wall_s: 10 },
+      ],
+      { controlArm: "stable", taskLanes: { A: "regression", B: "regression" } },
+    );
+    expect(partialFrozenFail.regression_gate!.status).toBe("fail");
+    expect(partialFrozenFail.regression_gate!.passed).toBe(false);
+    expect(partialFrozenFail.regression_gate!.flags.map((f) => f.kind)).toEqual(["pass_rate_drop"]);
+
+    // 12. Equal per-task weighting in paired cost prevents unequal metering counts from firing false spikes (both directions)
+    const unequalMetering = buildSliceMatrix(
+      [
+        // Stable: 1 metered $10 on t1 + 3 metered $1 on t2; Candidate: 3 metered $10 on t1 + 1 metered $1 on t2
+        { task: "t1", arm: "stable", slice: "s", passed: true, cost_usd: 10, wall_s: 10 },
+        { task: "t1", arm: "stable", slice: "s", passed: true, cost_usd: null, wall_s: 10 },
+        { task: "t1", arm: "stable", slice: "s", passed: true, cost_usd: null, wall_s: 10 },
+        ...[0, 1, 2].map(() => ({ task: "t2", arm: "stable", slice: "s", passed: true, cost_usd: 1, wall_s: 10 })),
+        ...[0, 1, 2].map(() => ({ task: "t1", arm: "candidate", slice: "s", passed: true, cost_usd: 10, wall_s: 10 })),
+        { task: "t2", arm: "candidate", slice: "s", passed: true, cost_usd: 1, wall_s: 10 },
+        { task: "t2", arm: "candidate", slice: "s", passed: true, cost_usd: null, wall_s: 10 },
+        { task: "t2", arm: "candidate", slice: "s", passed: true, cost_usd: null, wall_s: 10 },
+      ],
+      { controlArm: "stable" },
+    );
+    expect(unequalMetering.rows.find((r) => r.arm === "candidate")!.cost_ratio).toBeCloseTo(1.0, 12);
+    expect(unequalMetering.regression_gate!.status).toBe("pass");
+
+    const unequalMeteringTrueSpike = buildSliceMatrix(
+      [
+        { task: "t1", arm: "stable", slice: "s", passed: true, cost_usd: 10, wall_s: 10 },
+        { task: "t1", arm: "stable", slice: "s", passed: true, cost_usd: null, wall_s: 10 },
+        { task: "t1", arm: "stable", slice: "s", passed: true, cost_usd: null, wall_s: 10 },
+        ...[0, 1, 2].map(() => ({ task: "t2", arm: "stable", slice: "s", passed: true, cost_usd: 1, wall_s: 10 })),
+        ...[0, 1, 2].map(() => ({ task: "t1", arm: "candidate", slice: "s", passed: true, cost_usd: 15, wall_s: 10 })),
+        { task: "t2", arm: "candidate", slice: "s", passed: true, cost_usd: 1, wall_s: 10 },
+        { task: "t2", arm: "candidate", slice: "s", passed: true, cost_usd: null, wall_s: 10 },
+        { task: "t2", arm: "candidate", slice: "s", passed: true, cost_usd: null, wall_s: 10 },
+      ],
+      { controlArm: "stable" },
+    );
+    expect(unequalMeteringTrueSpike.rows.find((r) => r.arm === "candidate")!.cost_ratio).toBeCloseTo(8 / 5.5, 12);
+    expect(unequalMeteringTrueSpike.regression_gate!.status).toBe("fail");
+    expect(unequalMeteringTrueSpike.regression_gate!.flags.map((f) => f.kind)).toEqual(["cost_spike"]);
   });
 });
 

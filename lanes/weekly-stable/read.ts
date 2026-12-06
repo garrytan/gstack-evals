@@ -73,12 +73,13 @@ function armEvent(dir: string, events = "usersim-events.jsonl"): string | null {
 }
 const readJson = (p: string) => { try { return JSON.parse(readFileSync(p, "utf8")); } catch { return null; } };
 const walk = (d: string): string[] => (existsSync(d) ? readdirSync(d).sort().flatMap((f) => (statSync(join(d, f)).isDirectory() ? walk(join(d, f)) : [join(d, f)])) : []);
-/** Agent execution wall time in ms: prefers result.agent_execution.started_at..finished_at (authoritative full agent interval, never truncating if a trailing proxy session died before drain() appended to proxy-sessions.jsonl), else falls back to min(opened_at)..max(closed_at) when every opened proxy session closed cleanly; never reads outer trial setup/verifier timestamps. */
+/** Agent execution wall time in ms: prefers result.agent_execution.started_at..finished_at (authoritative full agent interval, never truncating if a trailing proxy session died before drain() appended to proxy-sessions.jsonl), else falls back to min(opened_at)..max(closed_at) when result.exception_info is absent and every opened proxy session closed cleanly; never reads outer trial setup/verifier timestamps. */
 function sessionWallMs(sessions: any[], result: any): number | undefined {
   const ae = result?.agent_execution;
   const rStart = typeof ae?.started_at === "string" ? Date.parse(ae.started_at) : NaN;
   const rEnd = typeof ae?.finished_at === "string" ? Date.parse(ae.finished_at) : NaN;
   if (Number.isFinite(rStart) && Number.isFinite(rEnd) && rEnd >= rStart) return rEnd - rStart;
+  if (result?.exception_info) return undefined;
   let minOpen = Infinity;
   let maxClose = -Infinity;
   let hasOpen = false;
