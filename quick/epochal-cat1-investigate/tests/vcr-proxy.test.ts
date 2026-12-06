@@ -231,4 +231,57 @@ describe("Local offline VCR replay helper and #540 quality gates", () => {
       }),
     ).rejects.toThrow("exceeds store cutoff");
   });
+  test("rejects bare YYYY-MM-DD Accept-Datetime when its resolved 23:59:59Z instant exceeds mid-day cutoff", async () => {
+    const viteTask = ALL_CAT1_TASKS[0]!; // cutoff 2026-03-14T16:00:00Z
+    const entries = readCassetteEntries(SYNTHETIC_CASSETTE);
+
+    // Inject a bare-date "2026-03-14" entry (resolves to 2026-03-14T23:59:59Z > 16:00:00Z).
+    const bareHeaders = sanitizeHeadersForCassette({
+      "Content-Type": "application/json",
+      "Accept-Datetime": "2026-03-14",
+    });
+    const bareBody = { query: "bare date bypass probe", num_results: 3 };
+    const bareEntry: CassetteEntry = {
+      version: 1,
+      recorded_at: "2026-03-14T15:00:00Z",
+      latency_ms: 10,
+      key: computeCassetteKey("POST", EPOCHAL_DEFAULT_BASE_URL + "/v1/time-portal/search", bareHeaders, bareBody),
+      provider: "epochal",
+      method: "POST",
+      url: EPOCHAL_DEFAULT_BASE_URL + "/v1/time-portal/search",
+      headers: bareHeaders,
+      body: bareBody,
+      response: {
+        status: 200,
+        headers: { "content-type": "application/json" },
+        body_text: JSON.stringify({
+          as_of: "2026-03-14T15:00:00Z",
+          request_id: "req-bare",
+          results: [{ url: "https://vite.dev/guide/migration", title: "Vite", snippet: "ok" }],
+        }),
+      },
+    };
+
+    const store = new OfflineTimeGatedReplayStore([...entries, bareEntry], {
+      cutoffIso: viteTask.cutoff_iso,
+      canaries: viteTask.grader.post_cutoff_canaries,
+    });
+
+    // Strict replay client MUST reject bare "2026-03-14" (23:59:59Z > 16:00:00Z) and allow "2026-03-13".
+    const strictClient = store.createStrictReplayClient();
+    await expect(strictClient.timePortalSearch("bare date bypass probe", "2026-03-14")).rejects.toThrow(/cutoff/i);
+
+    // Loopback HTTP proxy MUST also return 403 for bare "2026-03-14".
+    const proxy = startLocalTimeGatedProxy(store);
+    try {
+      const bareHttp = await fetch(proxy.baseUrl + "/v1/time-portal/search", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Accept-Datetime": "2026-03-14" },
+        body: JSON.stringify({ query: "Vite 8 Rolldown" }),
+      });
+      expect(bareHttp.status).toBe(403);
+    } finally {
+      proxy.stop();
+    }
+  });
 });

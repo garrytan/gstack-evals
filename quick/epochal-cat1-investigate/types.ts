@@ -129,6 +129,8 @@ export interface Stage0GateVerdict {
   readonly skill_activation_rate: number;
   readonly activation_meets_50_floor: boolean;
   readonly total_temporal_leaks: number;
+  readonly gated_trial_count: number;
+  readonly leaked_gated_trials: number;
   readonly zero_leaks_pass: boolean;
   readonly stage0_go: boolean;
   readonly reasons: readonly string[];

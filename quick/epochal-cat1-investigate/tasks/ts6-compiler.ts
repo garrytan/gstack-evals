@@ -218,11 +218,13 @@ function rebasePathPattern(baseUrl: string, target: string): string {
   if (target.startsWith("/")) {
     return target;
   }
+  const backslash = String.fromCharCode(92);
   const baseParts = baseUrl
-    .replace(/\\\\/g, "/")
+    .split(backslash)
+    .join("/")
     .split("/")
     .filter((seg) => seg.length > 0 && seg !== ".");
-  const targetParts = target.replace(/\\\\/g, "/").split("/");
+  const targetParts = target.split(backslash).join("/").split("/");
   const combined = [...baseParts];
   for (const seg of targetParts) {
     if (!seg || seg === ".") continue;

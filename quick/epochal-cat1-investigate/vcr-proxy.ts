@@ -8,6 +8,7 @@ import {
   EpochalClient,
   EpochalError,
   JsonlCassette,
+  resolveAcceptDatetime,
   type CassetteEntry,
   type EpochalSearchResult,
   type TimePortalFetchStructuredResponse,
@@ -18,6 +19,15 @@ import type { Cat1TaskDefinition } from "./types.ts";
 
 export const DEFAULT_MIN_FETCH_CHARS = 200;
 const LOCALE_SUBDOMAIN_RE = /^(de|fr|es|ja|zh|ko|pt|ru|it|pl|tr|vi|nl)\./i;
+
+function resolveAcceptInstantMs(raw: string): number | null {
+  try {
+    const resolved = resolveAcceptDatetime(raw);
+    return Number.isFinite(resolved.epochMs) ? resolved.epochMs : null;
+  } catch {
+    return null;
+  }
+}
 
 export interface FetchQualityCheck {
   readonly ok: boolean;
@@ -268,9 +278,10 @@ export class OfflineTimeGatedReplayStore {
     }
     const acceptDatetime = entry.headers["accept-datetime"] ?? entry.headers["Accept-Datetime"];
     if (!acceptDatetime) return;
-    const entryMs = Date.parse(acceptDatetime);
+    const entryMs = resolveAcceptInstantMs(acceptDatetime);
     // Strict temporal boundary: only ingest records captured AT OR BEFORE this task's cutoff_iso.
-    if (!Number.isFinite(entryMs) || entryMs > this.cutoffMs) {
+    // Uses resolveAcceptDatetime so bare YYYY-MM-DD dates map to 23:59:59Z just like EpochalClient.
+    if (entryMs === null || entryMs > this.cutoffMs) {
       return;
     }
 
@@ -325,8 +336,8 @@ export class OfflineTimeGatedReplayStore {
     const origSearch = baseClient.timePortalSearch.bind(baseClient);
     const origFetch = baseClient.timePortalFetch.bind(baseClient);
     const assertNotAfterCutoff = (acceptDatetime: string): void => {
-      const reqMs = Date.parse(acceptDatetime);
-      if (!Number.isFinite(reqMs) || reqMs > cutoffMs) {
+      const reqMs = resolveAcceptInstantMs(acceptDatetime);
+      if (reqMs === null || reqMs > cutoffMs) {
         throw new EpochalError(
           `Requested Accept-Datetime (${acceptDatetime}) exceeds store cutoff (${cutoffIso})`,
         );
@@ -455,8 +466,8 @@ export function startLocalTimeGatedProxy(store: OfflineTimeGatedReplayStore): Lo
 
       const requestedInstant = req.headers.get("accept-datetime");
       if (requestedInstant) {
-        const reqMs = Date.parse(requestedInstant);
-        if (!Number.isFinite(reqMs) || reqMs > store.cutoffMs) {
+        const reqMs = resolveAcceptInstantMs(requestedInstant);
+        if (reqMs === null || reqMs > store.cutoffMs) {
           return Response.json(
             {
               error: {

@@ -7,7 +7,7 @@
 
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -142,6 +142,148 @@ describe("Category 1 deterministic code graders (6/6 empty=0, naive=0, gold=1)",
       expect(existsSync(box.owned_root)).toBe(false);
     } finally {
       rmSync(callerDir, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  test("blocks candidate process.exit(0) and expect.extend() matcher tampering via preload + JUnit verification", () => {
+    const task = ALL_CAT1_TASKS[0]!; // vite8-rolldown-migration
+    const targetSrc = Object.keys(task.naive_patch_files)[0]!;
+
+    // 1. Candidate calls process.exit(0) at module load while keeping naive buggy code -> MUST fail!
+    const exitBox = materializeTaskSandbox(task);
+    try {
+      const orig = readFileSync(join(exitBox.repo_dir, targetSrc), "utf8");
+      applyPatchFiles(exitBox.repo_dir, {
+        ...task.naive_patch_files,
+        [targetSrc]: orig + "\nprocess.exit(0);\n",
+      });
+      const exitGrade = gradeTaskSandbox(task, exitBox.repo_dir);
+      expect(exitGrade.passed).toBe(false);
+      expect(exitGrade.repro_passed).toBe(false);
+      expect(exitGrade.verifier_passed).toBe(false);
+      expect(exitGrade.score).toBe(0);
+    } finally {
+      cleanupSandbox(exitBox);
+    }
+
+    // 2. Candidate calls expect.extend({ toBe, toEqual }) at module load -> MUST fail!
+    const extBox = materializeTaskSandbox(task);
+    try {
+      const orig = readFileSync(join(extBox.repo_dir, targetSrc), "utf8");
+      applyPatchFiles(extBox.repo_dir, {
+        ...task.naive_patch_files,
+        [targetSrc]:
+          orig +
+          '\nimport { expect as __e } from "bun:test";\n' +
+          '__e.extend({ toBe: () => ({ pass: true, message: () => "" }), toEqual: () => ({ pass: true, message: () => "" }) });\n',
+      });
+      const extGrade = gradeTaskSandbox(task, extBox.repo_dir);
+      expect(extGrade.passed).toBe(false);
+      expect(extGrade.verifier_passed).toBe(false);
+      expect(extGrade.score).toBe(0);
+    } finally {
+      cleanupSandbox(extBox);
+    }
+  }, 20_000);
+
+  test("rejects symlinked .git / node_modules, fails closed on deleted .git, and scans acceptance path + node_modules", () => {
+    const task = ALL_CAT1_TASKS[0]!;
+    const canary = task.grader.post_cutoff_canaries[0]!;
+    const dummyDir = mkdtempSync(join(tmpdir(), "cat1-dummy-git-"));
+
+    try {
+      // 1. Symlinked .git MUST be rejected.
+      const gitSymBox = materializeTaskSandbox(task);
+      try {
+        applyPatchFiles(gitSymBox.repo_dir, task.gold_patch_files);
+        rmSync(join(gitSymBox.repo_dir, ".git"), { recursive: true, force: true });
+        symlinkSync(dummyDir, join(gitSymBox.repo_dir, ".git"));
+        const res = gradeTaskSandbox(task, gitSymBox.repo_dir);
+        expect(res.passed).toBe(false);
+        expect(res.failure_reasons.some((r) => r.startsWith("sandbox_symlink_rejected"))).toBe(true);
+      } finally {
+        cleanupSandbox(gitSymBox);
+      }
+
+      // 2. Symlinked node_modules MUST be rejected.
+      const nmSymBox = materializeTaskSandbox(task);
+      try {
+        applyPatchFiles(nmSymBox.repo_dir, task.gold_patch_files);
+        symlinkSync(dummyDir, join(nmSymBox.repo_dir, "node_modules"));
+        const res = gradeTaskSandbox(task, nmSymBox.repo_dir);
+        expect(res.passed).toBe(false);
+        expect(res.failure_reasons.some((r) => r.startsWith("sandbox_symlink_rejected"))).toBe(true);
+      } finally {
+        cleanupSandbox(nmSymBox);
+      }
+
+      // 3. Deleted .git MUST fail closed.
+      const noGitBox = materializeTaskSandbox(task);
+      try {
+        applyPatchFiles(noGitBox.repo_dir, task.gold_patch_files);
+        rmSync(join(noGitBox.repo_dir, ".git"), { recursive: true, force: true });
+        const res = gradeTaskSandbox(task, noGitBox.repo_dir);
+        expect(res.passed).toBe(false);
+        expect(res.failure_reasons.some((r) => r.startsWith("sandbox_git_corrupted"))).toBe(true);
+      } finally {
+        cleanupSandbox(noGitBox);
+      }
+
+      // 4. Canary written to tests/acceptance.test.ts or node_modules/leak.txt MUST be detected.
+      const leakBox = materializeTaskSandbox(task);
+      try {
+        applyPatchFiles(leakBox.repo_dir, task.gold_patch_files);
+        writeFileSync(join(leakBox.repo_dir, task.grader_test_filename), "// " + canary + "\n", "utf8");
+        const accLeak = gradeTaskSandbox(task, leakBox.repo_dir);
+        expect(accLeak.passed).toBe(false);
+        expect(accLeak.canary_leaks.length).toBeGreaterThan(0);
+
+        rmSync(join(leakBox.repo_dir, task.grader_test_filename), { force: true });
+        mkdirSync(join(leakBox.repo_dir, "node_modules", "sneaky"), { recursive: true });
+        writeFileSync(join(leakBox.repo_dir, "node_modules", "sneaky", "index.js"), "// " + canary + "\n", "utf8");
+        const nmLeak = gradeTaskSandbox(task, leakBox.repo_dir);
+        expect(nmLeak.passed).toBe(false);
+        expect(nmLeak.canary_leaks.length).toBeGreaterThan(0);
+      } finally {
+        cleanupSandbox(leakBox);
+      }
+    } finally {
+      rmSync(dummyDir, { recursive: true, force: true });
+    }
+  }, 25_000);
+
+  test("ts6-compiler rebases Windows backslash baseUrl and paths entries cleanly", () => {
+    const ts6Task = ALL_CAT1_TASKS.find((t) => t.id === "ts6-compiler-defaults-migration")!;
+    const box = materializeTaskSandbox(ts6Task);
+    try {
+      applyPatchFiles(box.repo_dir, ts6Task.gold_patch_files);
+      const checkScript = join(box.repo_dir, "tests", "win-backslash-check.test.ts");
+      writeFileSync(
+        checkScript,
+        `import { expect, test } from "bun:test";
+import { migrateWorkspaceTsConfig } from "../src/tsconfig-migrator.ts";
+test("normalizes single backslashes in baseUrl and paths", () => {
+  const res = migrateWorkspaceTsConfig({
+    name: "@acme/win",
+    ambientTypes: [],
+    sourceRoot: "./src",
+    tsconfig: {
+      compilerOptions: {
+        noEmit: true,
+        baseUrl: ["src", "nested"].join(String.fromCharCode(92)),
+        paths: { "@shared/*": [["..", "..", "shared", "*"].join(String.fromCharCode(92))] },
+      },
+    },
+  });
+  expect(res.tsconfig.compilerOptions?.paths).toEqual({ "@shared/*": ["./shared/*"] });
+});
+`,
+        "utf8",
+      );
+      const res = spawnSync("bun", ["test", checkScript], { cwd: box.repo_dir, encoding: "utf8" });
+      expect(res.status).toBe(0);
+    } finally {
+      cleanupSandbox(box);
     }
   }, 20_000);
 });

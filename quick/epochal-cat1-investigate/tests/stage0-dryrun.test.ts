@@ -54,7 +54,9 @@ describe("Category 1 Stage-0 scorer and keyless --dry-run runner", () => {
     expect(out.markdown).toContain("## R139 Stage-0 Mechanical Smoke Gates");
     expect(out.markdown).toContain("< 75.0%");
     expect(out.markdown).toContain(">= 50.0%");
-    expect(out.markdown).toContain("0/6");
+    expect(out.report.verdict.gated_trial_count).toBe(18);
+    expect(out.report.verdict.leaked_gated_trials).toBe(0);
+    expect(out.markdown).toContain("0/18 gated trials");
     expect(out.markdown).toContain("## 3-Mode Temporal Diagnostic");
     expect(out.markdown).toContain("Per-Slice Capability x Cost x Latency Matrix");
   }, 30_000);

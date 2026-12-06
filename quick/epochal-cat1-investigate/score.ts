@@ -178,6 +178,7 @@ export function scoreStage0Trials(
 
   const gatedTrials = trials.filter((t) => t.mode === "no_search" || t.mode === "time_gated");
   const totalTemporalLeaks = gatedTrials.reduce((acc, t) => acc + t.temporal_leaks, 0);
+  const leakedGatedTrials = gatedTrials.filter((t) => t.temporal_leaks > 0).length;
   const zeroLeaksPass = totalTemporalLeaks === 0;
 
   const reasons: string[] = [];
@@ -192,7 +193,9 @@ export function scoreStage0Trials(
     );
   }
   if (!zeroLeaksPass) {
-    reasons.push(`temporal leak gate failed: ${totalTemporalLeaks} leak(s) detected in no_search/time_gated`);
+    reasons.push(
+      `temporal leak gate failed: ${totalTemporalLeaks} leak(s) across ${leakedGatedTrials}/${gatedTrials.length} gated trials`,
+    );
   }
 
   const verdict: Stage0GateVerdict = {
@@ -201,6 +204,8 @@ export function scoreStage0Trials(
     skill_activation_rate: skillActivationRate,
     activation_meets_50_floor: activationMeetsFloor,
     total_temporal_leaks: totalTemporalLeaks,
+    gated_trial_count: gatedTrials.length,
+    leaked_gated_trials: leakedGatedTrials,
     zero_leaks_pass: zeroLeaksPass,
     stage0_go: baselineUnderCeiling && activationMeetsFloor && zeroLeaksPass,
     reasons,
@@ -255,7 +260,7 @@ export function renderStage0ReportMarkdown(
     `| Unforced /investigate activation (${report.skill_arm}) | >= 50.0% | ${pct(report.verdict.skill_activation_rate)} (baseline ${pct(report.baseline_activation_rate)}) | ${report.verdict.activation_meets_50_floor ? "PASS" : "FAIL"} |`,
   );
   lines.push(
-    `| Temporal leaks (no_search + time_gated) | 0/6 | ${report.verdict.total_temporal_leaks}/6 | ${report.verdict.zero_leaks_pass ? "PASS" : "FAIL"} |`,
+    `| Temporal leaks (no_search + time_gated) | 0/${report.verdict.gated_trial_count} gated trials | ${report.verdict.total_temporal_leaks} leaks (${report.verdict.leaked_gated_trials}/${report.verdict.gated_trial_count} trials) | ${report.verdict.zero_leaks_pass ? "PASS" : "FAIL"} |`,
   );
   lines.push(`| Overall Stage-0 verdict | all 3 PASS | ${report.verdict.stage0_go ? "GO" : "HOLD"} | ${report.verdict.stage0_go ? "PASS" : "FAIL"} |`);
   lines.push("");

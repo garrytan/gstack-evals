@@ -45,7 +45,7 @@ EPOCHAL_API_KEY= bun quick/epochal-cat1-investigate/capture-vcr.ts \
 
 - `tasks/`: 6 task definitions with blinded candidate repos, failing reproduction tests, grader-side acceptance tests, naive symptom-masking patches, and reference root-cause patches.
 - `blinding.ts`: candidate-side blinding audit rejecting forbidden evaluation terms across prompts, commit messages, and candidate files.
-- `materialize.ts`: materializes isolated git repos through `src/rig/sandbox-hygiene.ts` (`sanitizeSandboxRepo` and `auditSandboxRepo`) and runs deterministic grading.
+- `materialize.ts`: materializes isolated git repos through `src/rig/sandbox-hygiene.ts` (`sanitizeSandboxRepo` and `auditSandboxRepo`) and runs deterministic grading with JUnit XML + preload verification and an isolated temp `HOME` / minimal environment. Note: local Stage-0 grading sets `NO_NETWORK=1` as an environment marker on the host; Phase 2 execution and grading of untrusted model patches must run inside a `--network none` container to enforce zero outbound internet at the OS level per R149.
 - `vcr-proxy.ts`: offline VCR replay store and loopback HTTP proxy serving only recorded pre-cutoff hits with zero outbound network calls and stub/locale filtering.
 - `capture-vcr.ts`: bounded Epochal Time Portal recorder (`<=40` requests) and keyless cassette auditor.
 - `score.ts` and `run-stage0.ts`: deterministic Stage-0 scorer reusing `src/runner/stats/reliability.ts` plus dry-run and cap-guarded CLI runner.
