@@ -125,6 +125,13 @@ describe("preflight on gstack's learn tasks", () => {
       expect(rejected.code).toBe(2);
       expect(rejected.err).toContain("E_MODEL_POLICY " + badJudge + " as the judge: judges come from another model family than the models under test");
     }
+
+    // Neon-first multi-model order fails safe without --judge-model (default openrouter judge is Opus 5.5) and passes with a third-family judge.
+    const neonFirstNoJudge = await run(args("claude", "google/gemini-4-neon,claude-opus-5-5"));
+    expect(neonFirstNoJudge.code).toBe(2);
+    expect(neonFirstNoJudge.err).toContain("E_MODEL_POLICY claude-opus-5-5 as the judge: judges come from another model family than the models under test");
+    const neonFirstWithAstra = args("claude", "google/gemini-4-neon,claude-opus-5-5", ["--judge-model", "gpt-6.2-astra"]).map((a, i, all) => (all[i - 1] === "--spend-cap" ? "500" : a));
+    expect((await run(neonFirstWithAstra)).code).toBe(0);
   });
 
   // Value: protects=--policy lets a caller narrow or widen the subject list through the same preflight; fails_when=a narrowing policy still admits Haiku or a widening one cannot admit gpt-5.5; why_new=GST-225's custom-policy test; seam=the lock pins the policy, so each policy locks its own set; no_claim=none beyond protects

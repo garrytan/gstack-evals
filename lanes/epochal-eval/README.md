@@ -36,11 +36,11 @@ bun run lanes/epochal-eval/run-trial.ts \
   --out ~/.capy/work/epochal-replay
 ```
 
-## Default subjects and judges
+## Recommended Phase 2 subjects and judges
 
-Phase 2 `--mode compare` runs with a live `ThreeModeSolver` default to **Claude Opus 5.5 (`claude-opus-5-5`)** and **Gemini 4 Neon (`google/gemini-4-neon`, routed through OpenRouter)** as frontier subjects, plus **`particle-ai/particle-1`** as the low-cost primary. `gpt-6.2-sol` and `gpt-6.1-sol` are retained only for frozen plans or optional explicit Codex-host comparisons.
+`three-mode.ts` accepts an operator-supplied `ThreeModeSolver` callback and does not select or iterate models on its own. When wiring live Phase 2 `--mode compare` runs, run one configured solver per subject using the recommended active frontier roster: **Claude Opus 5.5 (`claude-opus-5-5`)** and **Gemini 4 Neon (`google/gemini-4-neon`, routed through OpenRouter)**, plus **`particle-ai/particle-1`** as the low-cost primary. `gpt-6.2-sol` and `gpt-6.1-sol` are retained only for frozen plans or optional explicit Codex-host comparisons.
 
-Whenever an LLM judge or adjudication panel scores outputs, the judge must come from a different model family than every subject under test: use a non-Google judge such as `claude-opus-5-5`, `gpt-6.2-astra`, or `x-ai/grok-4.7` whenever `google/gemini-4-neon` is an arm under test (never Google judging Google), and use `google/gemini-4-neon` or `gpt-6.2-astra` when judging `claude-opus-5-5`.
+Whenever an LLM judge or adjudication panel scores outputs, exclude the provider family of every subject in the run: use a non-Google judge such as `claude-opus-5-5`, `gpt-6.2-astra`, or `x-ai/grok-4.7` when scoring `google/gemini-4-neon` alone (never Google judging Google), `google/gemini-4-neon` or `gpt-6.2-astra` when scoring `claude-opus-5-5` alone, and a third-family judge such as `gpt-6.2-astra` or `x-ai/grok-4.7` when scoring a paired Opus 5.5 + Gemini 4 Neon run.
 
 ## Secret hygiene and isolation
 

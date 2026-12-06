@@ -11,10 +11,12 @@ import {
   Stage0BudgetLedger,
   validateStage0BudgetCap,
 } from "../score.ts";
+import { DEFAULT_POLICY, familyOf, loadPolicy, modelProblem, type LoadedPolicy } from "../../../src/skill-eval/cli/policy.ts";
 import {
   DEFAULT_CROSS_FAMILY_JUDGES,
   DEFAULT_FRONTIER_SUBJECTS,
   DEFAULT_LOW_COST_SUBJECT,
+  selectCrossFamilyJudges,
   type Stage0TrialRecord,
 } from "../types.ts";
 
@@ -258,14 +260,34 @@ describe("R139 Stage-0 decision engine, budget guardrails, and --dry-run runner"
     expect(cli.stdout).toContain("MODE=DRY_RUN API_SPEND_USD=0.00");
   }, 60_000);
 
-  test("Phase 2 default subjects use Opus 5.5 + Gemini 4 Neon (+ particle-1) with non-Google cross-family judges for Neon", () => {
+  test("Phase 2 reference subjects use Opus 5.5 + Gemini 4 Neon (+ particle-1) and selectCrossFamilyJudges excludes every subject family per policy", () => {
+    const loaded = loadPolicy(DEFAULT_POLICY);
+    if ("problem" in loaded) throw new Error(loaded.problem);
+    const policy: LoadedPolicy = loaded;
+
     expect([...DEFAULT_FRONTIER_SUBJECTS]).toEqual(["claude-opus-5-5", "google/gemini-4-neon"]);
     expect(DEFAULT_LOW_COST_SUBJECT).toBe("particle-ai/particle-1");
     expect(DEFAULT_FRONTIER_SUBJECTS.some((m) => m.includes("sol"))).toBe(false);
-    expect(DEFAULT_CROSS_FAMILY_JUDGES["google/gemini-4-neon"].every((j) => !j.startsWith("google/"))).toBe(true);
-    expect(DEFAULT_CROSS_FAMILY_JUDGES["google/gemini-4-neon"]).toContain("claude-opus-5-5");
-    expect(DEFAULT_CROSS_FAMILY_JUDGES["google/gemini-4-neon"]).toContain("gpt-6.2-astra");
-    expect(DEFAULT_CROSS_FAMILY_JUDGES["claude-opus-5-5"]).toContain("google/gemini-4-neon");
-    expect(DEFAULT_CROSS_FAMILY_JUDGES["claude-opus-5-5"]).toContain("gpt-6.2-astra");
+
+    for (const s of [...DEFAULT_FRONTIER_SUBJECTS, DEFAULT_LOW_COST_SUBJECT]) {
+      expect(modelProblem(policy, s, "subject", { smoke: false })).toBeNull();
+    }
+
+    const cases: Array<{ subjects: readonly string[]; judges: readonly string[] }> = [
+      { subjects: ["claude-opus-5-5"], judges: DEFAULT_CROSS_FAMILY_JUDGES["claude-opus-5-5"] },
+      { subjects: ["google/gemini-4-neon"], judges: DEFAULT_CROSS_FAMILY_JUDGES["google/gemini-4-neon"] },
+      { subjects: ["particle-ai/particle-1"], judges: DEFAULT_CROSS_FAMILY_JUDGES["particle-ai/particle-1"] },
+      { subjects: DEFAULT_FRONTIER_SUBJECTS, judges: DEFAULT_CROSS_FAMILY_JUDGES.paired_frontier },
+      { subjects: [...DEFAULT_FRONTIER_SUBJECTS, DEFAULT_LOW_COST_SUBJECT], judges: selectCrossFamilyJudges([...DEFAULT_FRONTIER_SUBJECTS, DEFAULT_LOW_COST_SUBJECT]) },
+    ];
+    for (const { subjects, judges } of cases) {
+      expect(judges.length).toBeGreaterThan(0);
+      const subjectFamilies = new Set(subjects.map((s) => familyOf(policy, s)));
+      for (const j of judges) {
+        expect(modelProblem(policy, j, "judge", { smoke: false })).toBeNull();
+        expect(subjectFamilies.has(familyOf(policy, j))).toBe(false);
+      }
+    }
+    expect(DEFAULT_CROSS_FAMILY_JUDGES.paired_frontier).toEqual(["gpt-6.2-astra", "x-ai/grok-4.7"]);
   });
 });

@@ -5,17 +5,47 @@ export type RegressionCategory = "dependency_upgrade" | "security_advisory";
 
 export type DiagnosticMode = "no_search" | "time_gated" | "live";
 
-/** Active default frontier subjects for Phase 2 live runs (Opus 5.5 + Gemini 4 Neon via OpenRouter). */
+/** Recommended Phase 2 frontier subjects for live drivers (Opus 5.5 + Gemini 4 Neon via OpenRouter). */
 export const DEFAULT_FRONTIER_SUBJECTS = ["claude-opus-5-5", "google/gemini-4-neon"] as const;
 
-/** Active default low-cost primary subject for Phase 2 live runs. */
+/** Recommended Phase 2 low-cost primary subject for live drivers. */
 export const DEFAULT_LOW_COST_SUBJECT = "particle-ai/particle-1" as const;
 
-/** Cross-family judge defaults when an optional judge or panel scores a subject arm (never Google judging Google). */
+/** Candidate judges drawn from policy/models.json for optional Phase 2 cross-family judging. */
+export const DEFAULT_JUDGE_CANDIDATES = [
+  "claude-opus-5-5",
+  "google/gemini-4-neon",
+  "gpt-6.2-astra",
+  "x-ai/grok-4.7",
+] as const;
+
+function subjectFamily(modelId: string): string {
+  const lower = modelId.toLowerCase();
+  if (lower.includes("/")) {
+    const parts = lower.split("/").filter(Boolean);
+    const lab = parts[0] === "openrouter" && parts.length > 2 ? parts[1]! : parts[0]!;
+    return lab === "xai" ? "x-ai" : lab;
+  }
+  if (lower.startsWith("claude-")) return "anthropic";
+  if (lower.startsWith("gpt-")) return "openai";
+  return lower;
+}
+
+/**
+ * Selects cross-family judges excluding the provider family of every subject in the run
+ * (for example, Opus 5.5 + Gemini 4 Neon excludes both anthropic and google, leaving GPT-6.2 Astra and Grok 4.7).
+ */
+export function selectCrossFamilyJudges(subjects: readonly string[]): string[] {
+  const excluded = new Set(subjects.map(subjectFamily));
+  return DEFAULT_JUDGE_CANDIDATES.filter((judge) => !excluded.has(subjectFamily(judge)));
+}
+
+/** Pre-filtered single-subject and paired-frontier cross-family judge rosters for Phase 2 drivers. */
 export const DEFAULT_CROSS_FAMILY_JUDGES = {
-  "claude-opus-5-5": ["google/gemini-4-neon", "gpt-6.2-astra"],
-  "google/gemini-4-neon": ["claude-opus-5-5", "gpt-6.2-astra", "x-ai/grok-4.7"],
-  "particle-ai/particle-1": ["claude-opus-5-5", "google/gemini-4-neon", "gpt-6.2-astra"],
+  "claude-opus-5-5": selectCrossFamilyJudges(["claude-opus-5-5"]),
+  "google/gemini-4-neon": selectCrossFamilyJudges(["google/gemini-4-neon"]),
+  "particle-ai/particle-1": selectCrossFamilyJudges(["particle-ai/particle-1"]),
+  paired_frontier: selectCrossFamilyJudges(DEFAULT_FRONTIER_SUBJECTS),
 } as const;
 
 export interface RecordedQuerySpec {
