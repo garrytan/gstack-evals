@@ -609,5 +609,40 @@ describe("deterministic VCR cassette record and replay", () => {
     const verify = createVcrCassette({ path: mergePath, mode: "replay" });
     expect((await verify.execute({ tool: "kv", input: { k: "k1" } })).body).toBe("v2");
     expect((await verify.execute({ tool: "kv", input: { k: "k2" } })).body).toBe("v3");
+
+    // Deeply nested (>512 levels) valid JSON strings must still undergo structured credential scrubbing
+    // (never silently falling back to raw non-JSON text) and preserve >2^53 integers.
+    const deepSecret = "synthetic-deep-json-secret";
+    const deepJson =
+      '{"id":9007199254740993,"access_token":"' +
+      deepSecret +
+      '","nest":' +
+      "[".repeat(600) +
+      "1" +
+      "]".repeat(600) +
+      "}";
+    const deepPath = join(dir, "deep.jsonl");
+    const deepRec = createVcrCassette({ path: deepPath, mode: "record" });
+    await deepRec.execute(
+      { tool: "rpc", input: { body: deepJson } },
+      () => ({ status: 200, headers: {}, body: deepJson, latency_ms: 2 }),
+    );
+    const deepDisk = readFileSync(deepPath, "utf8");
+    expect(deepDisk).not.toContain(deepSecret);
+    expect(deepDisk).toContain("9007199254740993");
+
+    // Pathologically deep JSON hitting RangeError must fail closed rather than writing an un-scrubbed secret.
+    const hugeSecret = "synthetic-stack-overflow-secret";
+    const hugeJson =
+      '{"access_token":"' + hugeSecret + '","nest":' + "[".repeat(15_000) + "1" + "]".repeat(15_000) + "}";
+    const hugePath = join(dir, "huge.jsonl");
+    const hugeRec = createVcrCassette({ path: hugePath, mode: "record" });
+    await expect(
+      hugeRec.execute(
+        { tool: "rpc", input: { body: hugeJson } },
+        () => ({ status: 200, headers: {}, body: "ok", latency_ms: 1 }),
+      ),
+    ).rejects.toThrow(RangeError);
+    expect(existsSync(hugePath)).toBe(false);
   });
 });

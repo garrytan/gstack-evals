@@ -896,7 +896,7 @@ describe("review false-blocker hill-climber template and composed gate", () => {
                 rows.push({ kind: "reserve", id, usd_micros: 2_000_000 }, { kind: "settle", id, usd_micros: 500_000 });
                 const transcript = join(req.dir, id.replaceAll("/", "_") + ".txt");
                 writeFileSync(transcript, a.role === "none" ? "plain run" : "opened the skill; PROCEDURE ran");
-                const value = a.sha === REVERT_SHA ? (i < 13 ? 1 : 0) : a.sha === KEEP_SHA ? (i < 8 ? 1 : 0) : i < 2 ? 1 : 0;
+                const value = a.sha === "d".repeat(40) ? 1 : a.sha === REVERT_SHA ? (i < 13 ? 1 : 0) : a.sha === KEEP_SHA ? (i < 8 ? 1 : 0) : i < 2 ? 1 : 0;
                 sessions.push({
                   model: m.id,
                   arm: a.role,
@@ -1055,5 +1055,32 @@ describe("review false-blocker hill-climber template and composed gate", () => {
     );
     expect(overCap.exit).toBe(2);
     expect(overCap.error).toContain("overnight cap");
+
+    // If extractMetrics throws AFTER runTryLocked writes a scalar keep row, the candidate must stay
+    // pending (fail-closed): best remains KEEP_SHA, keeps stays 1, and graduate refuses try 3.
+    const FAIL_EXTRACT_SHA = "d".repeat(40);
+    await expect(
+      runHillclimbTry(
+        loopDir,
+        {
+          tryArgs: { skill_sha: FAIL_EXTRACT_SHA, plan: PLAN },
+          stepId: "ops-try-3-extract-fail",
+          holdoutLock: split.lock,
+          diffSummary: { files: [{ path: "review/SKILL.md", added: 4, deleted: 1 }], knobs: 1 },
+          best: keptMetrics,
+          extractMetrics: () => {
+            throw new Error("recall grader unavailable");
+          },
+        },
+        deps,
+      ),
+    ).rejects.toThrow(/recall grader unavailable/);
+
+    out.length = 0;
+    expect(showLog(loopDir, deps)).toBe(0);
+    expect(out.at(-1)).toContain("keeps 1");
+    expect(out.at(-1)).toContain("current best " + KEEP_SHA);
+    expect(graduate(loopDir, 3, join(dir, "draft-try-3.md"), deps)).toBe(2);
+    expect(err.at(-1)).toContain("no completed hillclimb guard acceptance");
   }, 30_000);
 });

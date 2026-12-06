@@ -179,6 +179,8 @@ interface LoopState {
   keeps: number;
   looks: number;
   revertedTries: Set<number>;
+  pendingHillclimbTries: Set<number>;
+  acceptedHillclimbTries: Set<number>;
 }
 
 function loadLoop(dir: string): LoopState {
@@ -190,16 +192,34 @@ function loadLoop(dir: string): LoopState {
   const config = JSON.parse(readFileSync(paths.config, "utf8")) as LoopConfig;
   const frozen = open.frozen as Frozen;
   if (checkLoop(config).frozen?.config_sha256 !== frozen.config_sha256) throw new Stop("E_LOOP_CONFIG", 2, paths.config + " changed after the loop opened; a loop's config is frozen at open");
+  const hillclimbLoop = hasHillclimbBlock(config);
   const results = rows.filter((r) => r.kind === "result");
   const aa = results.find((r) => r.aa === true) ?? null;
   const plans = rows.filter((r) => r.kind === "plan");
   const revertedTries = new Set<number>();
+  const pendingHillclimbTries = new Set<number>();
+  const acceptedHillclimbTries = new Set<number>();
   let best: string | undefined;
   for (const r of rows) {
     if (r.kind === "result" && r.outcome === "keep" && typeof r.skill_sha === "string") {
-      best = r.skill_sha;
+      if (r.hillclimb_pending === true || (hillclimbLoop && r.aa !== true)) {
+        if (typeof r.try === "number") pendingHillclimbTries.add(r.try);
+      } else {
+        best = r.skill_sha;
+      }
+    } else if (r.kind === "correction" && r.hillclimb_action === "keep") {
+      if (typeof r.try === "number") {
+        pendingHillclimbTries.delete(r.try);
+        revertedTries.delete(r.try);
+        acceptedHillclimbTries.add(r.try);
+      }
+      if (typeof r.best_after === "string") best = r.best_after;
     } else if (r.kind === "correction" && r.hillclimb_action === "revert") {
-      if (typeof r.try === "number") revertedTries.add(r.try);
+      if (typeof r.try === "number") {
+        pendingHillclimbTries.delete(r.try);
+        acceptedHillclimbTries.delete(r.try);
+        revertedTries.add(r.try);
+      }
       if (typeof r.best_after === "string") best = r.best_after;
     }
   }
@@ -212,9 +232,17 @@ function loadLoop(dir: string): LoopState {
     noise: aa ? (aa.noise as Record<string, number>) : null,
     best: best ?? config.skill.base_sha,
     next: aa ? { n: candidateTries + 1, aa: false } : { n: 0, aa: true },
-    keeps: results.filter((r) => r.outcome === "keep" && !revertedTries.has(r.try as number)).length,
+    keeps: results.filter((r) => {
+      if (r.outcome !== "keep") return false;
+      const t = r.try as number;
+      if (revertedTries.has(t) || pendingHillclimbTries.has(t)) return false;
+      if (hillclimbLoop && r.aa !== true) return acceptedHillclimbTries.has(t);
+      return true;
+    }).length,
     looks: rows.filter((r) => (r.kind === "result" || r.kind === "incomplete") && r.grid_ran === true).length,
     revertedTries,
+    pendingHillclimbTries,
+    acceptedHillclimbTries,
   };
 }
 
@@ -582,11 +610,13 @@ async function runTryLocked(dir: string, a: TryArgs, deps: LoopDeps, hillclimbGu
     const joint = c.decision.keep === "joint" ? summarize(all, "joint") : null;
     const outcome = s.next.aa ? "noise_floor" : c.decision.keep === "joint" ? (joint!.outcome as Outcome) : combine(models.map((x) => x.outcome as Outcome));
     const noise = s.next.aa ? { ...Object.fromEntries(models.map((x) => [x.model, noiseOf(x.comparison)])), ...(joint ? { joint: noiseOf(joint.comparison) } : {}) } : undefined;
-    const keeps = s.keeps + (outcome === "keep" ? 1 : 0);
+    const pendingHillclimb = hillclimbGuarded && !s.next.aa && outcome === "keep";
+    const keeps = s.keeps + (outcome === "keep" && !pendingHillclimb ? 1 : 0);
     const row = appendLog(paths.log, paths.archive, "result", {
       try: s.next.n, aa: s.next.aa, skill_sha: a.skill_sha, best_sha: s.best, plan_sha256: plan.sha256, dev_slice_digest: frozen.dev_slice_digest,
       models, ...(joint && !s.next.aa ? { joint } : {}), ...(noise ? { noise } : {}), outcome, grid_ran: true,
-      keeps, dev_looks: s.looks + 1, best_after: outcome === "keep" ? a.skill_sha : s.best,
+      keeps, dev_looks: s.looks + 1, best_after: outcome === "keep" && !pendingHillclimb ? a.skill_sha : s.best,
+      ...(pendingHillclimb ? { hillclimb_pending: true } : {}),
       paid_micros: paid, meter_usd: null, leases, wall_s: Math.round((now().getTime() - started.getTime()) / 1000),
       archive_manifest: archived.digest, grader_key: graderKey(c.grader, c.runner.evals_sha), next_action: a.next_action ?? null,
     }, now());
@@ -632,6 +662,9 @@ function graduateLocked(dir: string, tryN: number, outPath: string, deps: LoopDe
   if (!row) return fail(deps, "E_LOOP_GRADUATE", "loop " + c.loop_id + " has no result for try " + tryN);
   if (row.outcome !== "keep") return fail(deps, "E_LOOP_GRADUATE", "try " + tryN + " ended " + String(row.outcome) + "; only a kept try graduates");
   if (s.revertedTries.has(tryN)) return fail(deps, "E_LOOP_GRADUATE", "try " + tryN + " was auto-reverted by the hillclimb policy; only a kept try graduates");
+  if (s.pendingHillclimbTries.has(tryN) || (hasHillclimbBlock(c) && !s.acceptedHillclimbTries.has(tryN))) {
+    return fail(deps, "E_LOOP_GRADUATE", "try " + tryN + " has no completed hillclimb guard acceptance; only an accepted kept try graduates");
+  }
   const samples = s.rows.filter((r) => r.kind === "result").flatMap((r) => (r.models as { comparison: Comparison }[]).map((m) => ({ n: m.comparison.n_tasks, sd: m.comparison.sd_diff })));
   const sd = pooledSdUpper(samples);
   if (!sd) return fail(deps, "E_LOOP_GRADUATE", "no try has two or more paired tasks, so there is no pooled SD to size from");
@@ -898,26 +931,48 @@ export async function runHillclimbTry(
       },
     });
 
-    if (guarded.decision.action === "revert" && resultRow && (resultRow as LogRow).outcome === "keep") {
-      appendLog(
-        paths.log,
-        paths.archive,
-        "correction",
-        {
-          supersedes_seq: (resultRow as LogRow).seq,
-          try: s.next.n,
-          step_id: stepId,
-          hillclimb_action: "revert",
-          reverted_sha: args.tryArgs.skill_sha,
-          best_after: s.best,
-          reason: "hillclimb auto-revert: " + guarded.decision.reasons.join("; "),
-          reasons: guarded.decision.reasons,
-          deltas: guarded.decision.deltas,
-          overnight_spent_usd: guarded.budget.spentUsd,
-          overnight_cap_usd: guarded.budget.capUsd,
-        },
-        deps.now?.(),
-      );
+    if (resultRow && (resultRow as LogRow).outcome === "keep") {
+      if (guarded.decision.action === "keep") {
+        appendLog(
+          paths.log,
+          paths.archive,
+          "correction",
+          {
+            supersedes_seq: (resultRow as LogRow).seq,
+            try: s.next.n,
+            step_id: stepId,
+            hillclimb_action: "keep",
+            kept_sha: args.tryArgs.skill_sha,
+            best_after: args.tryArgs.skill_sha,
+            reason: "hillclimb guard accepted: " + guarded.decision.reasons.join("; "),
+            reasons: guarded.decision.reasons,
+            deltas: guarded.decision.deltas,
+            overnight_spent_usd: guarded.budget.spentUsd,
+            overnight_cap_usd: guarded.budget.capUsd,
+          },
+          deps.now?.(),
+        );
+      } else {
+        appendLog(
+          paths.log,
+          paths.archive,
+          "correction",
+          {
+            supersedes_seq: (resultRow as LogRow).seq,
+            try: s.next.n,
+            step_id: stepId,
+            hillclimb_action: "revert",
+            reverted_sha: args.tryArgs.skill_sha,
+            best_after: s.best,
+            reason: "hillclimb auto-revert: " + guarded.decision.reasons.join("; "),
+            reasons: guarded.decision.reasons,
+            deltas: guarded.decision.deltas,
+            overnight_spent_usd: guarded.budget.spentUsd,
+            overnight_cap_usd: guarded.budget.capUsd,
+          },
+          deps.now?.(),
+        );
+      }
     }
 
     deps.out(

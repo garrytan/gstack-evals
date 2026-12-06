@@ -222,7 +222,6 @@ class RawJsonNumber {
 function parseJsonPreservingLargeInts(text: string): unknown {
   let pos = 0;
   const len = text.length;
-  const MAX_DEPTH = 512;
 
   const skipWs = (): void => {
     while (pos < len) {
@@ -293,79 +292,128 @@ function parseJsonPreservingLargeInts(text: string): unknown {
     return num;
   };
 
-  const parseValue = (depth: number): unknown => {
-    if (depth > MAX_DEPTH) throw new RangeError("JSON nesting depth exceeded");
+  type Frame =
+    | { kind: "object"; container: Record<string, unknown>; key: string }
+    | { kind: "array"; container: unknown[] };
+
+  const stack: Frame[] = [];
+  let hasRoot = false;
+  let root: unknown = undefined;
+
+  const attach = (value: unknown): void => {
+    if (stack.length === 0) {
+      root = value;
+      hasRoot = true;
+      return;
+    }
+    const top = stack[stack.length - 1]!;
+    if (top.kind === "object") {
+      top.container[top.key] = value;
+    } else {
+      top.container.push(value);
+    }
+  };
+
+  outer: while (true) {
     skipWs();
     if (pos >= len) throw new SyntaxError("unexpected end of JSON");
     const ch = text.charCodeAt(pos);
+    let completed = false;
+
     if (ch === 0x7b) {
       pos++;
       const obj: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
       skipWs();
       if (pos < len && text.charCodeAt(pos) === 0x7d) {
         pos++;
-        return obj;
-      }
-      while (true) {
-        skipWs();
+        attach(obj);
+        completed = true;
+      } else {
         const key = parseString();
         skipWs();
         if (pos >= len || text.charCodeAt(pos) !== 0x3a) throw new SyntaxError("expected ':'");
         pos++;
-        obj[key] = parseValue(depth + 1);
-        skipWs();
-        if (pos >= len) throw new SyntaxError("unterminated JSON object");
-        const next = text.charCodeAt(pos);
-        if (next === 0x7d) {
-          pos++;
-          return obj;
-        }
-        if (next !== 0x2c) throw new SyntaxError("expected ',' or '}'");
-        pos++;
+        stack.push({ kind: "object", container: obj, key });
       }
-    }
-    if (ch === 0x5b) {
+    } else if (ch === 0x5b) {
       pos++;
       const arr: unknown[] = [];
       skipWs();
       if (pos < len && text.charCodeAt(pos) === 0x5d) {
         pos++;
-        return arr;
+        attach(arr);
+        completed = true;
+      } else {
+        stack.push({ kind: "array", container: arr });
       }
-      while (true) {
-        arr.push(parseValue(depth + 1));
+    } else if (ch === 0x22) {
+      attach(parseString());
+      completed = true;
+    } else if (ch === 0x74 && text.startsWith("true", pos)) {
+      pos += 4;
+      attach(true);
+      completed = true;
+    } else if (ch === 0x66 && text.startsWith("false", pos)) {
+      pos += 5;
+      attach(false);
+      completed = true;
+    } else if (ch === 0x6e && text.startsWith("null", pos)) {
+      pos += 4;
+      attach(null);
+      completed = true;
+    } else if (ch === 0x2d || (ch >= 0x30 && ch <= 0x39)) {
+      attach(parseNumber());
+      completed = true;
+    } else {
+      throw new SyntaxError("unexpected JSON token at " + pos);
+    }
+
+    if (!completed) continue;
+
+    while (stack.length > 0) {
+      skipWs();
+      if (pos >= len) {
+        throw new SyntaxError(
+          stack[stack.length - 1]!.kind === "object" ? "unterminated JSON object" : "unterminated JSON array",
+        );
+      }
+      const next = text.charCodeAt(pos);
+      const top = stack[stack.length - 1]!;
+      if (top.kind === "object") {
+        if (next === 0x7d) {
+          pos++;
+          stack.pop();
+          attach(top.container);
+          continue;
+        }
+        if (next !== 0x2c) throw new SyntaxError("expected ',' or '}'");
+        pos++;
         skipWs();
-        if (pos >= len) throw new SyntaxError("unterminated JSON array");
-        const next = text.charCodeAt(pos);
+        const key = parseString();
+        skipWs();
+        if (pos >= len || text.charCodeAt(pos) !== 0x3a) throw new SyntaxError("expected ':'");
+        pos++;
+        top.key = key;
+        continue outer;
+      } else {
         if (next === 0x5d) {
           pos++;
-          return arr;
+          stack.pop();
+          attach(top.container);
+          continue;
         }
         if (next !== 0x2c) throw new SyntaxError("expected ',' or ']'");
         pos++;
+        continue outer;
       }
     }
-    if (ch === 0x22) return parseString();
-    if (ch === 0x74 && text.startsWith("true", pos)) {
-      pos += 4;
-      return true;
-    }
-    if (ch === 0x66 && text.startsWith("false", pos)) {
-      pos += 5;
-      return false;
-    }
-    if (ch === 0x6e && text.startsWith("null", pos)) {
-      pos += 4;
-      return null;
-    }
-    if (ch === 0x2d || (ch >= 0x30 && ch <= 0x39)) return parseNumber();
-    throw new SyntaxError("unexpected JSON token at " + pos);
-  };
 
-  const result = parseValue(0);
+    break;
+  }
+
   skipWs();
-  if (pos !== len) throw new SyntaxError("trailing data after JSON value");
-  return result;
+  if (!hasRoot || pos !== len) throw new SyntaxError("trailing data after JSON value");
+  return root;
 }
 
 function stringifyPreservingRawNumbers(value: unknown): string {
@@ -493,8 +541,10 @@ function scrubStringValue(value: string, sortQueryParams: boolean): { value: str
         }
         return { value: out, changed: secretChanged };
       }
-    } catch {
-      // Not valid JSON; continue with form/header scrubbing.
+    } catch (err) {
+      // Only fall through for ordinary non-JSON strings; fail closed on RangeError/stack-overflow
+      // so deeply nested valid JSON can never bypass structured credential scrubbing.
+      if (!(err instanceof SyntaxError)) throw err;
     }
   }
   if (/^&*[^=&\s]+=[^&\r\n]*(?:&+[^=&\s]+=[^&\r\n]*)*&*$/.test(trimmed)) {
