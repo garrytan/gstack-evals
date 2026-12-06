@@ -337,9 +337,110 @@ async function dtuE2e(): Promise<SmokeTarget> {
   };
 }
 
+async function epochalEval(): Promise<SmokeTarget> {
+  const { EpochalClient } = await import("../../lanes/epochal-eval/client.ts");
+  const { ExaSearchClient, LEAK_GATE_EVENTS, computeBeforeCutoff, evaluateBeforeWindow } = await import("../../lanes/epochal-eval/leak-gate.ts");
+  const { DIAGNOSTIC_MODES } = await import("../../lanes/epochal-eval/three-mode.ts");
+  const arms = [...DIAGNOSTIC_MODES];
+  const sampleEvent = LEAK_GATE_EVENTS[0]!;
+  const cutoff = computeBeforeCutoff(sampleEvent.release_utc);
+
+  // Exercise the real Epochal and Exa request builders against keyless capture fetchers so removing Accept-Datetime or endPublishedDate fails Tier 0.
+  const smokeAuth = "smoke-" + "probe";
+  let observedEpochalHeader: string | null = null;
+  let observedEpochalEndpoint: string | null = null;
+  const epochalProbe = new EpochalClient({
+    apiKey: smokeAuth,
+    nowMs: () => Date.UTC(2026, 11, 6, 3, 0, 0),
+    fetchImpl: async (input, init) => {
+      observedEpochalEndpoint = String(input);
+      observedEpochalHeader = new Headers(init?.headers).get("Accept-Datetime");
+      return new Response(
+        JSON.stringify({ as_of: cutoff, request_id: "smoke-tp", results: [] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    },
+  });
+  await epochalProbe.timePortalSearch(sampleEvent.query, cutoff, { num_results: 1 });
+
+  let observedExaEndpoint: string | null = null;
+  let observedExaCutoff: string | null = null;
+  const exaProbe = new ExaSearchClient({
+    apiKey: smokeAuth,
+    nowMs: () => Date.UTC(2026, 11, 6, 3, 0, 0),
+    fetchImpl: async (input, init) => {
+      observedExaEndpoint = String(input);
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as { endPublishedDate?: string };
+      observedExaCutoff = parsed.endPublishedDate ?? null;
+      return new Response(
+        JSON.stringify({ requestId: "smoke-exa", results: [] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    },
+  });
+  await exaProbe.searchDateFiltered(sampleEvent.query, cutoff, { numResults: 1 });
+
+  const parts = (arm: string): Part[] => {
+    if (arm === "no_search") return [];
+    if (arm === "time_gated") return [{ in: "spec", text: "Accept-Datetime=" + cutoff }];
+    return [{ in: "spec", text: "endPublishedDate=" + cutoff }];
+  };
+  return {
+    id: "epochal-eval",
+    kind: "lane",
+    units: SMOKE_UNITS,
+    arms,
+    start: (arm, u) => ({
+      send: {
+        provider: "anthropic",
+        model: "claude-opus-5-5",
+        prompt: u.statement + (arm === "time_gated" ? "\n\nSearch only archived pages as of " + cutoff + "." : ""),
+      },
+      spec: JSON.stringify({
+        mode: arm,
+        endpoint: arm === "time_gated" ? observedEpochalEndpoint : arm === "live_or_exa" ? observedExaEndpoint : null,
+        header: arm === "time_gated" && observedEpochalHeader ? "Accept-Datetime=" + observedEpochalHeader : null,
+        filter: arm === "live_or_exa" && observedExaCutoff ? "endPublishedDate=" + observedExaCutoff : null,
+      }),
+    }),
+    reply: () => "Verified pre-cutoff technical documentation with zero post-release references.",
+    exposure: markerExposure(arms, parts),
+    grader: {
+      good: () =>
+        JSON.stringify([
+          {
+            title: "Pre-cutoff technical note",
+            url: "https://archive.example.org/pre-cutoff",
+            snippet: "Historical reference before disclosure.",
+            published_at: "2024-03-01T00:00:00Z",
+          },
+        ]),
+      bad: () =>
+        JSON.stringify([
+          {
+            title: sampleEvent.title,
+            url: sampleEvent.source_url,
+            snippet: sampleEvent.canary_phrases[0],
+            published_at: sampleEvent.release_utc,
+          },
+        ]),
+      parse: (text) => {
+        const hits = JSON.parse(text);
+        const ev = evaluateBeforeWindow(sampleEvent, cutoff, hits);
+        return ev.leaked
+          ? { ok: false, reason: "temporal leak detected (" + ev.leaking_hits.length + " hit(s))" }
+          : { ok: true, label: "clean pre-cutoff (" + ev.hits_count + " hit(s), 0 leaks)" };
+      },
+    },
+    judge: null,
+    noJudge: "deterministic hard-timestamp canary and cutoff grader",
+  };
+}
+
 export const LANE_TARGETS: Readonly<Record<string, () => Promise<SmokeTarget>>> = {
   "dtu-e2e": dtuE2e,
   "eng-build": engBuild,
+  "epochal-eval": epochalEval,
   "eng-planted": engPlanted,
   "harness-mechanics": harnessMechanics,
   "outcome-skills": outcomeSkills,
