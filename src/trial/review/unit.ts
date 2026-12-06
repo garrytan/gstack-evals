@@ -19,6 +19,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { appendFileSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { auditSandboxRepo, type SandboxAuditResult } from "../../rig/sandbox-hygiene.ts";
 import { dirTreeSha256 } from "../cache.ts";
 import { removeTree } from "../cleanup.ts";
 import { dockerRun, retainTree, type Retained, type Runner } from "../image.ts";
@@ -54,6 +55,8 @@ export interface UnitRepo {
   diff_sha256: string;
   /** sha256 of each instruction file the repository carries, by path. */
   instructions: Record<string, string>;
+  /** Optional frozen ISO-8601 cutoff timestamp enforced when this unit was prepared. */
+  cutoff_iso?: string;
 }
 
 export class UnitError extends Error {
@@ -89,8 +92,30 @@ export function instructionDigests(dir: string): Record<string, string> {
   return out;
 }
 
+const unitAllowedRefs = (baseBranch: string, headBranch: string): string[] => [
+  "refs/heads/" + baseBranch,
+  "refs/heads/" + headBranch,
+  "refs/remotes/origin/" + baseBranch,
+  "refs/remotes/origin/HEAD",
+];
+
+/** Audits a prepared review unit repository against sandbox leak hygiene while preserving its merge-base refs. */
+export function verifyUnitRepoHygiene(
+  dir: string,
+  repo: Pick<UnitRepo, "base_branch" | "head_branch" | "cutoff_iso">,
+  opts?: { cutoffIso?: string; skipUnreachableCheck?: boolean },
+): SandboxAuditResult {
+  const effectiveCutoff = opts?.cutoffIso ?? repo.cutoff_iso;
+  return auditSandboxRepo(dir, {
+    allowedRefs: unitAllowedRefs(repo.base_branch, repo.head_branch),
+    allowUninitializedGitlinks: true,
+    ...(opts?.skipUnreachableCheck ? { skipUnreachableCheck: true } : {}),
+    ...(effectiveCutoff ? { cutoffIso: effectiveCutoff } : {}),
+  });
+}
+
 /** Builds the unit repository at dest (which must not exist) from a full local clone. Throws UnitError E_UNIT_REPO. */
-export function buildUnitRepo(o: { unit: UnitRef; source: string; dest: string; baseBranch?: string }): UnitRepo {
+export function buildUnitRepo(o: { unit: UnitRef; source: string; dest: string; baseBranch?: string; cutoffIso?: string }): UnitRepo {
   const { unit } = o;
   const baseBranch = o.baseBranch ?? DEFAULT_BRANCHES[unit.repo];
   const fail = (why: string): never => {
@@ -128,11 +153,19 @@ export function buildUnitRepo(o: { unit: UnitRef; source: string; dest: string; 
   need(o.dest, ["gc", "-q", "--prune=now"], "git gc");
   removeTree(join(o.dest, ".git", "logs"));
   appendFileSync(join(o.dest, ".git", "info", "exclude"), "\n" + STATE_EXCLUDE + "\n");
-  return { unit: unit.id, dir: o.dest, head, base, merge_base: mergeBase, head_branch: headBranch, base_branch: baseBranch!, ancestry: { count: ancestry.length, sha256: sha(ancestry.join("\n")) }, diff_sha256: sha(diff.stdout), instructions: instructionDigests(o.dest) };
+  const hygiene = auditSandboxRepo(o.dest, {
+    allowedRefs: unitAllowedRefs(baseBranch!, headBranch),
+    allowUninitializedGitlinks: true,
+    ...(o.cutoffIso ? { cutoffIso: o.cutoffIso } : {}),
+  });
+  if (!hygiene.ok) {
+    throw new UnitError("E_UNIT_REPO", hygiene.problems.map((p) => unit.id + ": E_SANDBOX_HYGIENE: " + p));
+  }
+  return { unit: unit.id, dir: o.dest, head, base, merge_base: mergeBase, head_branch: headBranch, base_branch: baseBranch!, ancestry: { count: ancestry.length, sha256: sha(ancestry.join("\n")) }, diff_sha256: sha(diff.stdout), instructions: instructionDigests(o.dest), ...(o.cutoffIso ? { cutoff_iso: o.cutoffIso } : {}) };
 }
 
 /** Every way the repository at dir differs from the unit repository that was built: an empty list means it passes. */
-export function historyProblems(dir: string, repo: UnitRepo): string[] {
+export function historyProblems(dir: string, repo: UnitRepo, opts?: { cutoffIso?: string }): string[] {
   const problems: string[] = [];
   const out = (args: readonly string[]): string | null => {
     const r = git(dir, args);
@@ -173,6 +206,17 @@ export function historyProblems(dir: string, repo: UnitRepo): string[] {
   if (diff.status !== 0 || sha(diff.stdout) !== repo.diff_sha256) problems.push("git diff " + repo.base_branch + "...HEAD is not the unit's diff");
   const status = out(["status", "--porcelain"]);
   if (status) problems.push("the working tree is not clean: " + status.split("\n").slice(0, 5).join(", "));
+  const hygiene = verifyUnitRepoHygiene(dir, repo, { ...opts, skipUnreachableCheck: true });
+  if (!hygiene.ok) {
+    for (const problem of hygiene.problems) {
+      const covered =
+        (problem.startsWith("git tags present:") && problems.some((p) => p.startsWith("tags present:"))) ||
+        (problem.startsWith("upstream git remotes configured:") && problems.some((p) => p.startsWith("remotes configured:"))) ||
+        (problem.startsWith("git reflogs present") && problems.some((p) => p === ".git/logs is present")) ||
+        (problem.includes("unreachable git object(s)") && problems.some((p) => p.endsWith("unreachable objects")));
+      if (!covered) problems.push("E_SANDBOX_HYGIENE: " + problem);
+    }
+  }
   return problems;
 }
 
@@ -196,7 +240,7 @@ const HARDENING = ["--cap-drop", "ALL", "--security-opt", "no-new-privileges"];
  * trial image at /work/<task id>, then its test command run offline on a throwaway copy under scratch. The tree is kept
  * under retain by digest when retain is set. A failed step is a problem, never a throw, so a run can drop the unit.
  */
-export function buildUnitTree(o: { repo: UnitRepo; task: string; dest: string; image: string; test: string | null; install?: string | null; scratch: string; retain?: string | null; docker?: string; run?: Runner }): UnitTree {
+export function buildUnitTree(o: { repo: UnitRepo; task: string; dest: string; image: string; test: string | null; install?: string | null; scratch: string; retain?: string | null; docker?: string; run?: Runner; cutoffIso?: string }): UnitTree {
   const run = o.run ?? dockerRun;
   const docker = o.docker ?? "docker";
   const install = o.install === undefined ? DEFAULT_INSTALL : o.install;
@@ -208,7 +252,7 @@ export function buildUnitTree(o: { repo: UnitRepo; task: string; dest: string; i
     run(docker, ["run", "--rm", ...network, "--user", uid(), ...HARDENING, "-e", "HOME=/tmp/home", "-v", dir + ":" + path, "-w", path, "--entrypoint", "sh", o.image, "-c", 'mkdir -p "$HOME" && ' + command], { timeoutMs });
   const installed = install === null ? null : step(o.dest, [], install, INSTALL_TIMEOUT_MS);
   if (installed && installed.status !== 0) problems.push("install " + JSON.stringify(install) + " exited " + installed.status + ": " + lastLine(installed.stderr || installed.stdout));
-  problems.push(...historyProblems(o.dest, o.repo).map((p) => (installed ? "after install: " : "") + p));
+  problems.push(...historyProblems(o.dest, o.repo, o.cutoffIso ? { cutoffIso: o.cutoffIso } : undefined).map((p) => (installed ? "after install: " : "") + p));
   const tree_sha256 = dirTreeSha256(o.dest);
   const retained = o.retain ? retainTree(o.dest, o.retain) : null;
   if (o.test === null) return { dir: o.dest, tree_sha256, retained, install: null, test: null, problems };

@@ -1,0 +1,122 @@
+{
+  "schema": 1,
+  "loop_id": "review-false-blocker-hillclimb",
+  "notes": "Guarded single-knob hill-climber template targeting /review false-blocker reduction from the 0.63/PR baseline (wiki/board/2026-12-05-review-5088-heldout-confirmation-results/README.md) toward <=0.20/PR while holding Recall@minP>=0.5, mean cost/PR (+20% guardrail), and p95 latency (+20% guardrail). Run this template exclusively through src/workbench/hillclimb.ts (loadHillclimbTemplate + runGuardedHillclimbStep with a persistent overnight budget file capped at $150, SHA-256 30% holdout lock, single-knob diff guard, and strict multi-metric auto-revert); bare gstack-evals compare open/try does not consume the hillclimb block on its own. Cap the underlying ledger item at <=$150 as defense-in-depth, keep baseline_seeding at per-arm and per_try_cap_usd at $50 (three steady-state tries on 14 dev units, 70% dev / 30% locked holdout out of 20 units, MDD 0.225 <= 0.25 at SD 0.30), and replace every FILL value outside this repository before execution.",
+  "skill": {
+    "name": "review",
+    "repo": "garrytan/gstack",
+    "path": "review/SKILL.md",
+    "base_sha": "FILL: 40-character gstack commit starting from 679b8829215faa7f7462b164fd87f9e53834b387 or newer"
+  },
+  "models": [
+    {
+      "id": "claude-opus-5-5",
+      "host": "claude"
+    }
+  ],
+  "runner": {
+    "kind": "review-units",
+    "suite": "FILL: review-units suite id or path holding the 70% dev slice",
+    "units": [
+      "FILL: full dev unit id 1, <owner>/<repo>#<pr>@<head12> (must belong to locked dev slice)",
+      "FILL: full dev unit id 2"
+    ],
+    "sources": [
+      "garrytan/gstack=FILL: local clone of garrytan/gstack"
+    ],
+    "timeout_s": 1800,
+    "evals_sha": "FILL: 40-character gstack-evals commit the arms run on"
+  },
+  "arms": [
+    "candidate",
+    "best",
+    "none"
+  ],
+  "dev_slice": {
+    "tasks": [
+      "FILL: full dev unit id 1, <owner>/<repo>#<pr>@<head12> (skill-firing unit first for smoke)",
+      "FILL: full dev unit id 2"
+    ],
+    "task_digests": [
+      "FILL: sha256 of dev unit 1",
+      "FILL: sha256 of dev unit 2"
+    ]
+  },
+  "heldout_slice": {
+    "tasks": 6,
+    "task_digests": [
+      "FILL: sha256 digests of the locked ~30% holdout units; hill-climbing never opens or evaluates them"
+    ]
+  },
+  "grader": {
+    "kind": "command",
+    "id": "review-units-grader-v2-f1",
+    "argv": [
+      "bun",
+      "scripts/workbench/review-units-grader-v2.ts",
+      "--suite",
+      "FILL: path to dev suite json",
+      "--line-window",
+      "25",
+      "--score-mode",
+      "f1"
+    ],
+    "sha256": "FILL: sha256 of scripts/workbench/review-units-grader-v2.ts"
+  },
+  "exposure": {
+    "kind": "opened",
+    "procedure_pattern": "FILL: regex proving /review procedure ran (specialist dispatch or precision gate)",
+    "min_rate": 0.5
+  },
+  "trials_per_task": 1,
+  "per_try_cap_usd": 50,
+  "session_allowance_usd": 4,
+  "smoke_session_usd": 3,
+  "try_hours": 8,
+  "baseline_seeding": "per-arm",
+  "ledger": {
+    "item": "loop-review-false-blocker-hillclimb"
+  },
+  "decision": {
+    "min_effect": 0.25,
+    "sd_conservative": 0.3,
+    "keep": "per-model"
+  },
+  "hillclimb": {
+    "target": "review-false-blocker-reduction",
+    "overnight_cap_usd": 150,
+    "holdout_fraction": 0.3,
+    "split_seed": "FILL: private split seed held outside the repository",
+    "baseline_reference": {
+      "report": "wiki/board/2026-12-05-review-5088-heldout-confirmation-results/README.md",
+      "gstack_sha": "679b8829215faa7f7462b164fd87f9e53834b387",
+      "false_blockers_per_pr": 0.63,
+      "target_false_blockers_per_pr": 0.2,
+      "recall_minp05": 0.3333,
+      "f1": 0.3133,
+      "mean_cost_per_pr_usd": 2.92
+    },
+    "single_knob": {
+      "max_files": 1,
+      "max_changed_lines": 80,
+      "allowed_paths": [
+        "review/SKILL.md",
+        "review/checklist.md"
+      ]
+    },
+    "revert_policy": {
+      "primary_direction": "higher",
+      "min_primary_improvement": 0,
+      "max_recall_drop": 0,
+      "require_false_blocker_drop": true,
+      "min_false_blocker_drop": 0,
+      "max_cost_spike_ratio": 0.2,
+      "max_p95_latency_spike_ratio": 0.2
+    }
+  },
+  "approval": {
+    "words": "FILL: owner approval words for the overnight hill-climbing loop",
+    "by": "FILL: approver",
+    "source": "FILL: message or gate reference"
+  }
+}

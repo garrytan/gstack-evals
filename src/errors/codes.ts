@@ -5405,6 +5405,33 @@ export const CODES = {
     resumable: false,
     owner: "U20",
   },
+  E_SANDBOX_HYGIENE: {
+    exit: 2,
+    meaning: "A coding or pull request evaluation repository failed sandbox leak hygiene: upstream git remotes, tags, non-HEAD branches, reflogs, stashes, fetch state files, alternates, nested .git directories, unreachable objects, or commits with author or committer timestamps strictly after the cutoff remained in .git.",
+    fix: "Run sanitizeSandboxRepo(repoDir, { cutoffIso }) to strip remotes, tags, extra refs, reflogs, stashes, and post-cutoff commits, or rebuild the unit repository from a clean checkout before launching a trial.",
+    side_effects: NO_SPEND,
+    retry_safe: true,
+    resumable: false,
+    owner: "U20",
+  },
+  E_VCR_MISS: {
+    exit: 2,
+    meaning: "A deterministic VCR cassette running in replay mode received a tool request with no recorded entry matching its tool name, canonical normalized request SHA-256, and accept_datetime cutoff.",
+    fix: "Record the missing tool interaction into the cassette in record mode, verify the tool name, normalized request payload, and accept_datetime cutoff match the cassette, or disable replay mode when live calls are intended.",
+    side_effects: NO_SPEND,
+    retry_safe: true,
+    resumable: false,
+    owner: "U20",
+  },
+  E_HILLCLIMB_GUARD: {
+    exit: 2,
+    meaning: "An automated single-knob hill-climbing step was refused by its safety guard: its reserve-inclusive worst-case spend would exceed the overnight cap, it referenced or touched a locked holdout unit, its candidate diff exceeded single-knob file, line, or allowed-path limits, or its lock or policy inputs were invalid.",
+    fix: "Keep each step inside the remaining overnight budget, evaluate only non-holdout development units matching the SHA-256 holdout lock, and limit candidate edits to a single bounded change within allowedPaths.",
+    side_effects: NO_SPEND,
+    retry_safe: true,
+    resumable: false,
+    owner: "U20",
+  },
 } as const satisfies Record<string, CodeInfo>;
 
 export type ReasonCode = keyof typeof CODES;

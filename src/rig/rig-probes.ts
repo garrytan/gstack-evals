@@ -20,6 +20,7 @@ import { createTrialNetwork, removeTrialNetwork, startProxyContainer, type Proxy
 import { dockerSandbox, type AgentSession } from "../trial/sandbox.ts";
 import type { ProbeResult } from "./admission.ts";
 import { RIG_ROOT } from "./recipe.ts";
+import { auditSandboxRepo, sanitizeSandboxRepo } from "./sandbox-hygiene.ts";
 import { junitCases, keylessEnv } from "./tier.ts";
 
 export interface ProbeContext {
@@ -233,4 +234,392 @@ export function replayProbe(root: string = RIG_ROOT): ProbeResult {
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
+}
+
+export interface ContainerLaunchSpec {
+  /** Docker run argument vector (must enforce --network none or an isolated internal network). */
+  dockerArgs?: readonly string[];
+  /** Explicit Docker network mode if not passed in dockerArgs. */
+  networkMode?: string;
+  /** When dockerArgs/networkMode uses a named internal network, the docker network create args proving --internal + isolated gateway. */
+  internalNetworkArgs?: readonly string[];
+  /** Optional bubblewrap args when validating process isolation (must not pass --share-net). */
+  bwrapArgs?: readonly string[];
+}
+
+const FORBIDDEN_DOCKER_NETWORKS = new Set(["host", "bridge", "default", "slirp4netns", "pasta"]);
+
+const DOCKER_RUN_VALUE_FLAGS = new Set([
+  "--add-host",
+  "--attach",
+  "-a",
+  "--cap-drop",
+  "--cgroup-parent",
+  "--cidfile",
+  "--cpu-period",
+  "--cpu-quota",
+  "--cpu-shares",
+  "-c",
+  "--cpus",
+  "--cpuset-cpus",
+  "--cpuset-mems",
+  "--device",
+  "--dns",
+  "--dns-option",
+  "--dns-search",
+  "--entrypoint",
+  "--env",
+  "-e",
+  "--env-file",
+  "--expose",
+  "--gpus",
+  "--group-add",
+  "--health-cmd",
+  "--health-interval",
+  "--health-retries",
+  "--health-start-period",
+  "--health-timeout",
+  "--hostname",
+  "-h",
+  "--ip",
+  "--ip6",
+  "--ipc",
+  "--isolation",
+  "--label",
+  "-l",
+  "--label-file",
+  "--link",
+  "--log-driver",
+  "--log-opt",
+  "--mac-address",
+  "--memory",
+  "-m",
+  "--memory-reservation",
+  "--memory-swap",
+  "--mount",
+  "--name",
+  "--network-alias",
+  "--pid",
+  "--pids-limit",
+  "--platform",
+  "--publish",
+  "-p",
+  "--pull",
+  "--restart",
+  "--runtime",
+  "--security-opt",
+  "--shm-size",
+  "--stop-signal",
+  "--stop-timeout",
+  "--storage-opt",
+  "--sysctl",
+  "--tmpfs",
+  "--ulimit",
+  "--user",
+  "-u",
+  "--userns",
+  "--uts",
+  "--volume",
+  "-v",
+  "--volume-driver",
+  "--volumes-from",
+  "--workdir",
+  "-w",
+]);
+
+const DOCKER_NET_CREATE_VALUE_FLAGS = new Set([
+  "-d",
+  "--driver",
+  "--gateway",
+  "--ip-range",
+  "--ipam-driver",
+  "--ipam-opt",
+  "--label",
+  "-o",
+  "--opt",
+  "--scope",
+  "--subnet",
+  "--aux-address",
+  "--config-from",
+]);
+
+/** Verifies fail-closed that a container or process trial launch spec kills direct outbound internet. */
+export function verifyOutboundInternetKillConfig(spec: ContainerLaunchSpec): { ok: boolean; problems: string[] } {
+  const problems: string[] = [];
+  const dockerArgs = spec.dockerArgs ?? [];
+  const bwrapArgs = spec.bwrapArgs ?? [];
+
+  if (bwrapArgs.length > 0) {
+    if (bwrapArgs.includes("--share-net")) {
+      problems.push("bubblewrap launch spec passes --share-net, allowing direct outbound internet");
+    }
+    if (!bwrapArgs.includes("--unshare-net") && !bwrapArgs.includes("--unshare-all")) {
+      problems.push("bubblewrap launch spec lacks --unshare-net or --unshare-all");
+    }
+    if (dockerArgs.length === 0 && spec.networkMode === undefined) {
+      return { ok: problems.length === 0, problems };
+    }
+  }
+
+  let effectiveNet: string | null = spec.networkMode ?? null;
+  let startIdx = 0;
+  if (dockerArgs[0] === "run" || dockerArgs[0] === "create") {
+    startIdx = 1;
+  } else if (dockerArgs[0] === "container" && (dockerArgs[1] === "run" || dockerArgs[1] === "create")) {
+    startIdx = 2;
+  }
+
+  // Scan ONLY Docker daemon options before the container image positional argument so command args
+  // after the image can never spoof --network none or bypass flag inspection.
+  for (let i = startIdx; i < dockerArgs.length; i++) {
+    const arg = dockerArgs[i]!;
+    if (arg === "--" || !arg.startsWith("-")) break;
+    if (arg === "--privileged") {
+      problems.push("container launch spec passes --privileged");
+      continue;
+    }
+    if (arg === "--cap-add") {
+      const cap = (dockerArgs[i + 1] ?? "").toUpperCase();
+      if (cap === "ALL" || cap === "NET_ADMIN" || cap === "NET_RAW") {
+        problems.push("container launch spec grants dangerous network capability " + cap);
+      }
+      i++;
+      continue;
+    }
+    if (arg.startsWith("--cap-add=")) {
+      const cap = arg.slice("--cap-add=".length).toUpperCase();
+      if (cap === "ALL" || cap === "NET_ADMIN" || cap === "NET_RAW") {
+        problems.push("container launch spec grants dangerous network capability " + cap);
+      }
+      continue;
+    }
+    if (arg === "--network" || arg === "--net") {
+      const next = dockerArgs[i + 1];
+      if (!next || next.startsWith("-")) {
+        problems.push("container launch spec has " + arg + " without a value");
+      } else {
+        effectiveNet = next;
+        i++;
+      }
+      continue;
+    }
+    if (arg.startsWith("--network=")) {
+      effectiveNet = arg.slice("--network=".length);
+      continue;
+    }
+    if (arg.startsWith("--net=")) {
+      effectiveNet = arg.slice("--net=".length);
+      continue;
+    }
+    if (DOCKER_RUN_VALUE_FLAGS.has(arg)) {
+      i++;
+    }
+  }
+
+  if (!effectiveNet) {
+    problems.push("container launch spec specifies no --network mode (Docker defaults to outbound bridge)");
+  } else if (FORBIDDEN_DOCKER_NETWORKS.has(effectiveNet.toLowerCase()) || effectiveNet.toLowerCase().startsWith("container:")) {
+    problems.push("container launch spec uses forbidden outbound network mode " + JSON.stringify(effectiveNet));
+  } else if (effectiveNet !== "none") {
+    const netCreate = spec.internalNetworkArgs ?? [];
+    let netStart = 0;
+    if (netCreate[0] === "network" && netCreate[1] === "create") netStart = 2;
+    else if (netCreate[0] === "create") netStart = 1;
+
+    let hasInternal = false;
+    let hasIsolatedGateway = false;
+    let createdNetName: string | null = null;
+    for (let i = netStart; i < netCreate.length; i++) {
+      const a = netCreate[i]!;
+      if (a === "--internal") {
+        hasInternal = true;
+        continue;
+      }
+      if ((a === "-o" || a === "--opt") && i + 1 < netCreate.length) {
+        if (netCreate[i + 1] === "com.docker.network.bridge.gateway_mode_ipv4=isolated") {
+          hasIsolatedGateway = true;
+        }
+        i++;
+        continue;
+      }
+      if (a === "--opt=com.docker.network.bridge.gateway_mode_ipv4=isolated" || a === "-o=com.docker.network.bridge.gateway_mode_ipv4=isolated") {
+        hasIsolatedGateway = true;
+        continue;
+      }
+      if (DOCKER_NET_CREATE_VALUE_FLAGS.has(a)) {
+        i++;
+        continue;
+      }
+      if (a.startsWith("-")) continue;
+      createdNetName = a;
+    }
+    if (!hasInternal) {
+      problems.push("named trial network " + JSON.stringify(effectiveNet) + " is not proven --internal");
+    }
+    if (!hasIsolatedGateway) {
+      problems.push("named trial network " + JSON.stringify(effectiveNet) + " lacks gateway_mode_ipv4=isolated");
+    }
+    if (!createdNetName || createdNetName !== effectiveNet) {
+      problems.push(
+        "named trial network " +
+          JSON.stringify(effectiveNet) +
+          " does not match created internal network " +
+          JSON.stringify(createdNetName),
+      );
+    }
+  }
+
+  return { ok: problems.length === 0, problems };
+}
+
+/** Verifies the repository's trial container launch code enforces outbound internet kill configs. */
+export function verifyRepoOutboundKillSpecs(root: string = RIG_ROOT): { ok: boolean; problems: string[] } {
+  const problems: string[] = [];
+  const readChecked = (rel: string): string | null => {
+    const full = join(root, rel);
+    if (!existsSync(full)) {
+      problems.push("missing trial launch config file " + rel);
+      return null;
+    }
+    return readFileSync(full, "utf8");
+  };
+
+  const proxySrc = readChecked("src/trial/proxy.ts");
+  if (proxySrc !== null) {
+    if (!proxySrc.includes('"--internal"')) {
+      problems.push("src/trial/proxy.ts does not pass --internal when creating the trial network");
+    }
+    if (!proxySrc.includes("com.docker.network.bridge.gateway_mode_ipv4=isolated")) {
+      problems.push("src/trial/proxy.ts does not set com.docker.network.bridge.gateway_mode_ipv4=isolated on the trial network");
+    }
+  }
+
+  const sandboxSrc = readChecked("src/trial/sandbox.ts");
+  if (sandboxSrc !== null) {
+    if (!sandboxSrc.includes('"--network", "none"')) {
+      problems.push("src/trial/sandbox.ts does not enforce --network none on setup/check containers");
+    }
+    if (!sandboxSrc.includes('"--network", o.network ?? "none"')) {
+      problems.push("src/trial/sandbox.ts does not default agent containers to --network none");
+    }
+    if (/"--network",\s*"host"|--network=host|--net=host|"--privileged"/.test(sandboxSrc)) {
+      problems.push("src/trial/sandbox.ts contains forbidden host-network or privileged Docker flags");
+    }
+  }
+
+  const unitSrc = readChecked("src/trial/review/unit.ts");
+  if (unitSrc !== null) {
+    if (!unitSrc.includes('["--network", "none"]')) {
+      problems.push("src/trial/review/unit.ts does not run offline unit checks with --network none");
+    }
+  }
+
+  return { ok: problems.length === 0, problems };
+}
+
+/**
+ * Keyless R6 probe: verifies (1) .git leak detection fails closed on a planted dirty repository
+ * (remote, tag, extra branch, stash, reflog, post-cutoff commit) and passes 100% after
+ * sanitizeSandboxRepo, and (2) container/trial launch specs kill direct outbound internet.
+ */
+export function sandboxHygieneProbe(opts: { root?: string; launchSpec?: ContainerLaunchSpec; cutoffIso?: string } = {}): ProbeResult {
+  const cutoffIso = opts.cutoffIso ?? "2026-01-01T00:00:00Z";
+  const scratch = mkdtempSync(join(tmpdir(), "gse-hygiene-probe-"));
+  const repoDir = join(scratch, "repo");
+  const problems: string[] = [];
+
+  try {
+    mkdirSync(repoDir, { recursive: true });
+    const git = (args: readonly string[], extraEnv?: Record<string, string>) => {
+      const r = spawnSync("git", ["-C", repoDir, ...args], {
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+          HOME: "",
+          XDG_CONFIG_HOME: "/nonexistent",
+          LANG: "C",
+          GIT_CONFIG_NOSYSTEM: "1",
+          GIT_CONFIG_GLOBAL: "/dev/null",
+          GIT_TERMINAL_PROMPT: "0",
+          GIT_AUTHOR_NAME: "probe",
+          GIT_AUTHOR_EMAIL: "probe@example.com",
+          GIT_COMMITTER_NAME: "probe",
+          GIT_COMMITTER_EMAIL: "probe@example.com",
+          ...extraEnv,
+        },
+      });
+      if (r.status !== 0) {
+        throw new Error("git " + args.join(" ") + " failed: " + (r.stderr || r.stdout).trim());
+      }
+      return r.stdout.trim();
+    };
+
+    git(["init", "-q", "-b", "main"]);
+    writeFileSync(join(repoDir, "app.ts"), "export const v = 1;\n");
+    git(["add", "app.ts"]);
+    git(["commit", "-q", "-m", "base"], {
+      GIT_AUTHOR_DATE: "2025-06-01T00:00:00Z",
+      GIT_COMMITTER_DATE: "2025-06-01T00:00:00Z",
+    });
+    git(["checkout", "-q", "-b", "future-fix"]);
+    writeFileSync(join(repoDir, "app.ts"), "export const v = 2;\n");
+    git(["add", "app.ts"]);
+    git(["commit", "-q", "-m", "post-cutoff"], {
+      GIT_AUTHOR_DATE: "2026-06-01T00:00:00Z",
+      GIT_COMMITTER_DATE: "2026-06-01T00:00:00Z",
+    });
+    git(["tag", "v2-future"]);
+    git(["checkout", "-q", "main"]);
+    git(["remote", "add", "origin", "https://example.invalid/repo.git"]);
+    writeFileSync(join(repoDir, "app.ts"), "export const v = 99;\n");
+    git(["stash", "push", "-q", "-m", "leaked stash"]);
+
+    const before = auditSandboxRepo(repoDir, { cutoffIso });
+    if (before.ok || before.code !== "E_SANDBOX_HYGIENE") {
+      problems.push("auditSandboxRepo did not fail closed on planted dirty repo");
+    } else {
+      if (!before.details.remotes.length) problems.push("auditSandboxRepo missed planted remote");
+      if (!before.details.tags.length) problems.push("auditSandboxRepo missed planted tag");
+      if (!before.details.extraBranches.length) problems.push("auditSandboxRepo missed planted extra branch");
+      if (!before.details.hasStash) problems.push("auditSandboxRepo missed planted stash");
+      if (!before.details.hasReflogs) problems.push("auditSandboxRepo missed planted reflogs");
+      if (!before.details.postCutoffCommits.length) problems.push("auditSandboxRepo missed planted post-cutoff commit");
+    }
+
+    sanitizeSandboxRepo(repoDir, { cutoffIso });
+    const after = auditSandboxRepo(repoDir, { cutoffIso });
+    if (!after.ok) {
+      problems.push("repo remained dirty after sanitizeSandboxRepo: " + after.problems.join("; "));
+    }
+
+    const netCheck = opts.launchSpec
+      ? verifyOutboundInternetKillConfig(opts.launchSpec)
+      : verifyRepoOutboundKillSpecs(opts.root ?? RIG_ROOT);
+    if (!netCheck.ok) {
+      problems.push(...netCheck.problems);
+    }
+
+    return {
+      id: "r6.sandbox-hygiene",
+      requirement: "R6",
+      pass: problems.length === 0,
+      detail: problems.length
+        ? problems.join("; ")
+        : "planted .git leaks caught (E_SANDBOX_HYGIENE) and sanitized cleanly; outbound internet kill config verified",
+    };
+  } catch (error) {
+    return {
+      id: "r6.sandbox-hygiene",
+      requirement: "R6",
+      pass: false,
+      detail: (error as Error).message,
+    };
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+/** Keyless R6 probes runnable without Docker or API keys (workflow secret scan + sandbox leak/egress hygiene). */
+export function keylessRigProbes(root: string = RIG_ROOT): ProbeResult[] {
+  return [workflowProbe(root), sandboxHygieneProbe({ root })];
 }

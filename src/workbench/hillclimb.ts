@@ -1,0 +1,1311 @@
+// Bounded automated single-knob hill-climber guards and auto-revert policy (R149).
+//
+// Enforces four fail-closed invariants on automated prompt/skill hill-climbing:
+// 1. Overnight spend hard cap (<= $150 default) across cumulative spend + reserves.
+// 2. Deterministic seeded ~30% holdout split with SHA-256 lock; any iteration that
+//    references or touches a locked holdout unit (by ID or digest) is refused.
+// 3. Single-knob diff discipline (default max 1 file, max 80 changed lines, inside
+//    allowedPaths, no binary edits or path traversal).
+// 4. Strict multi-metric auto-revert: keeps a candidate only when primary objective
+//    improves, recall holds within maxRecallDrop (default 0), false blockers/PR drop
+//    without regressing, mean cost/PR does not spike >20%, and p95 latency does not
+//    spike >20%.
+import { createHash, randomBytes } from "node:crypto";
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, resolve } from "node:path";
+import { canonical } from "../trial/cache.ts";
+
+export const DEFAULT_OVERNIGHT_CAP_USD = 150;
+export const DEFAULT_HOLDOUT_FRACTION = 0.3;
+export const DEFAULT_SINGLE_KNOB_MAX_FILES = 1;
+export const DEFAULT_SINGLE_KNOB_MAX_CHANGED_LINES = 80;
+export const DEFAULT_MAX_RECALL_DROP = 0;
+export const DEFAULT_MAX_COST_SPIKE_RATIO = 0.2;
+export const DEFAULT_MAX_P95_LATENCY_SPIKE_RATIO = 0.2;
+
+const MICROS_PER_USD = 1_000_000;
+const EPS = 1e-12;
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+
+export class HillclimbGuardError extends Error {
+  readonly code = "E_HILLCLIMB_GUARD" as const;
+
+  constructor(readonly reason: string, message?: string) {
+    super(message ?? "E_HILLCLIMB_GUARD: " + reason);
+    this.name = "HillclimbGuardError";
+  }
+}
+
+const sha256Hex = (data: string): string => createHash("sha256").update(data).digest("hex");
+
+function toMicros(usd: number, label: string): number {
+  if (typeof usd !== "number" || !Number.isFinite(usd) || usd < 0) {
+    throw new HillclimbGuardError(label + " must be a non-negative finite USD amount, got " + JSON.stringify(usd));
+  }
+  return Math.round(usd * MICROS_PER_USD);
+}
+
+const fromMicros = (micros: number): number => Math.round(micros) / MICROS_PER_USD;
+
+// ---------------------------------------------------------------------------
+// 1. Overnight hard cap enforcement (<= $150 default)
+// ---------------------------------------------------------------------------
+
+export interface OvernightBudgetState {
+  capUsd: number;
+  spentUsd: number;
+  activeReservedUsd: number;
+  /** Optional map of in-flight step reservations by step id, in USD. */
+  reservations?: Record<string, number>;
+  /** Pinned SHA-256 digest of the locked holdout split for this overnight run. */
+  holdoutLockSha256?: string;
+}
+
+export interface StepBudgetRequest {
+  /** Worst-case spend for the candidate step itself, in USD. */
+  worstCaseUsd: number;
+  /** Optional additional safety/VM reserve for the step, in USD (default 0). */
+  reserveUsd?: number;
+}
+
+export interface OvernightBudgetProjection {
+  allowed: true;
+  capUsd: number;
+  projectedUsd: number;
+  remainingUsd: number;
+}
+
+/** Creates an initialized overnight budget ledger capped at capUsd (at most DEFAULT_OVERNIGHT_CAP_USD). */
+export function createOvernightBudget(capUsd: number = DEFAULT_OVERNIGHT_CAP_USD): OvernightBudgetState {
+  if (typeof capUsd !== "number" || !Number.isFinite(capUsd) || capUsd <= 0 || capUsd > DEFAULT_OVERNIGHT_CAP_USD) {
+    throw new HillclimbGuardError(
+      "overnight cap must be above $0 and at most $" + DEFAULT_OVERNIGHT_CAP_USD + ", got " + JSON.stringify(capUsd),
+    );
+  }
+  return { capUsd, spentUsd: 0, activeReservedUsd: 0, reservations: {} };
+}
+
+/**
+ * Verifies fail-closed that cumulative spent + active reservations + next step's reserve-inclusive
+ * worst-case spend does not cross the overnight cap. Throws HillclimbGuardError (E_HILLCLIMB_GUARD) on breach.
+ */
+export function assertOvernightBudget(
+  budget: OvernightBudgetState,
+  nextStep: StepBudgetRequest,
+): OvernightBudgetProjection {
+  if (
+    typeof budget.capUsd !== "number" ||
+    !Number.isFinite(budget.capUsd) ||
+    budget.capUsd <= 0 ||
+    budget.capUsd > DEFAULT_OVERNIGHT_CAP_USD
+  ) {
+    throw new HillclimbGuardError(
+      "overnight cap must be above $0 and at most $" + DEFAULT_OVERNIGHT_CAP_USD + ", got " + JSON.stringify(budget.capUsd),
+    );
+  }
+  const capMicros = toMicros(budget.capUsd, "capUsd");
+  const spentMicros = toMicros(budget.spentUsd, "spentUsd");
+  const activeMicros = toMicros(budget.activeReservedUsd, "activeReservedUsd");
+  const stepWorstMicros = toMicros(nextStep.worstCaseUsd, "worstCaseUsd");
+  const stepReserveMicros = toMicros(nextStep.reserveUsd ?? 0, "reserveUsd");
+  const stepTotalMicros = stepWorstMicros + stepReserveMicros;
+  const projectedMicros = spentMicros + activeMicros + stepTotalMicros;
+
+  if (projectedMicros > capMicros) {
+    throw new HillclimbGuardError(
+      "step reserve-inclusive worst-case spend ($" +
+        fromMicros(stepTotalMicros).toFixed(2) +
+        ") would bring overnight total to $" +
+        fromMicros(projectedMicros).toFixed(2) +
+        ", exceeding the $" +
+        fromMicros(capMicros).toFixed(2) +
+        " overnight cap",
+    );
+  }
+
+  return {
+    allowed: true,
+    capUsd: fromMicros(capMicros),
+    projectedUsd: fromMicros(projectedMicros),
+    remainingUsd: fromMicros(capMicros - projectedMicros),
+  };
+}
+
+/** Reserves a step's worst-case + reserve spend against the overnight budget, returning the updated state. */
+export function reserveOvernightStep(
+  budget: OvernightBudgetState,
+  stepId: string,
+  nextStep: StepBudgetRequest,
+): OvernightBudgetState {
+  if (typeof stepId !== "string" || !stepId.trim()) {
+    throw new HillclimbGuardError("stepId must be a non-empty string");
+  }
+  const existing = budget.reservations ?? {};
+  if (Object.hasOwn(existing, stepId)) {
+    throw new HillclimbGuardError("duplicate active reservation for step " + JSON.stringify(stepId));
+  }
+  assertOvernightBudget(budget, nextStep);
+  const reserveMicros = toMicros(nextStep.worstCaseUsd, "worstCaseUsd") + toMicros(nextStep.reserveUsd ?? 0, "reserveUsd");
+  const newActiveMicros = toMicros(budget.activeReservedUsd, "activeReservedUsd") + reserveMicros;
+  return {
+    capUsd: budget.capUsd,
+    spentUsd: budget.spentUsd,
+    activeReservedUsd: fromMicros(newActiveMicros),
+    reservations: { ...existing, [stepId]: fromMicros(reserveMicros) },
+    ...(budget.holdoutLockSha256 ? { holdoutLockSha256: budget.holdoutLockSha256 } : {}),
+  };
+}
+
+/** Settles a previously reserved step with its actual metered USD spend, releasing its reservation. */
+export function settleOvernightStep(
+  budget: OvernightBudgetState,
+  stepId: string,
+  actualUsd: number,
+  opts?: { allowOverrun?: boolean },
+): OvernightBudgetState {
+  const existing = budget.reservations ?? {};
+  if (!Object.hasOwn(existing, stepId)) {
+    throw new HillclimbGuardError("cannot settle unknown step reservation " + JSON.stringify(stepId));
+  }
+  const actualMicros = toMicros(actualUsd, "actualUsd");
+  const reservedMicros = toMicros(existing[stepId]!, "step reservation");
+  const activeMicros = toMicros(budget.activeReservedUsd, "activeReservedUsd");
+  const spentMicros = toMicros(budget.spentUsd, "spentUsd");
+  const capMicros = toMicros(budget.capUsd, "capUsd");
+  const nextSpentMicros = spentMicros + actualMicros;
+  const nextActiveMicros = Math.max(0, activeMicros - reservedMicros);
+  if (!opts?.allowOverrun && nextSpentMicros + nextActiveMicros > capMicros) {
+    throw new HillclimbGuardError(
+      "settled overnight spend plus remaining reservations ($" +
+        fromMicros(nextSpentMicros + nextActiveMicros).toFixed(2) +
+        ") exceeded the $" +
+        fromMicros(capMicros).toFixed(2) +
+        " overnight cap",
+    );
+  }
+  const nextReservations = { ...existing };
+  delete nextReservations[stepId];
+  return {
+    capUsd: budget.capUsd,
+    spentUsd: fromMicros(nextSpentMicros),
+    activeReservedUsd: fromMicros(nextActiveMicros),
+    reservations: nextReservations,
+    ...(budget.holdoutLockSha256 ? { holdoutLockSha256: budget.holdoutLockSha256 } : {}),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 2. Deterministic seeded ~30% holdout split + SHA-256 lock
+// ---------------------------------------------------------------------------
+
+export interface HoldoutSplitOptions {
+  /** Fraction of units reserved into the locked holdout split (default 0.30). */
+  holdoutFraction?: number;
+  /** Deterministic split seed (hashed in the serialized lock; never stored in plaintext). */
+  seed: string;
+}
+
+export interface HoldoutSplitLock {
+  schema: 1;
+  seed_sha256: string;
+  holdout_fraction: number;
+  total_units: number;
+  dev_count: number;
+  holdout_count: number;
+  dev_unit_digests: string[];
+  holdout_unit_digests: string[];
+  dev_slice_sha256: string;
+  holdout_slice_sha256: string;
+  lock_sha256: string;
+}
+
+export interface HoldoutSplitResult {
+  devUnitIds: string[];
+  holdoutUnitIds: string[];
+  lock: HoldoutSplitLock;
+}
+
+function computeLockSha256(lock: Omit<HoldoutSplitLock, "lock_sha256">): string {
+  return sha256Hex(
+    canonical({
+      schema: lock.schema,
+      seed_sha256: lock.seed_sha256,
+      holdout_fraction: lock.holdout_fraction,
+      total_units: lock.total_units,
+      dev_count: lock.dev_count,
+      holdout_count: lock.holdout_count,
+      dev_unit_digests: lock.dev_unit_digests,
+      holdout_unit_digests: lock.holdout_unit_digests,
+      dev_slice_sha256: lock.dev_slice_sha256,
+      holdout_slice_sha256: lock.holdout_slice_sha256,
+    }),
+  );
+}
+
+/**
+ * Deterministically partitions unitIds into a ~70% development set and a ~30% locked holdout set
+ * using SHA-256 seeded ranking (independent of input ordering) and seals the split with lock_sha256.
+ */
+export function lockHoldoutSplit(
+  unitIds: readonly string[],
+  opts: HoldoutSplitOptions,
+): HoldoutSplitResult {
+  const holdoutFraction = opts.holdoutFraction ?? DEFAULT_HOLDOUT_FRACTION;
+  if (typeof opts?.seed !== "string" || !opts.seed.trim()) {
+    throw new HillclimbGuardError("holdout split requires a non-empty seed");
+  }
+  if (typeof holdoutFraction !== "number" || !Number.isFinite(holdoutFraction) || holdoutFraction <= 0 || holdoutFraction >= 1) {
+    throw new HillclimbGuardError("holdoutFraction must be strictly between 0 and 1, got " + JSON.stringify(holdoutFraction));
+  }
+  if (!Array.isArray(unitIds) || unitIds.length < 2) {
+    throw new HillclimbGuardError("holdout split requires at least 2 distinct unit IDs");
+  }
+
+  const cleaned: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of unitIds) {
+    if (typeof raw !== "string" || !raw.trim() || raw !== raw.trim()) {
+      throw new HillclimbGuardError("unit ID must be a non-empty trimmed string, got " + JSON.stringify(raw));
+    }
+    if (seen.has(raw)) {
+      throw new HillclimbGuardError("duplicate unit ID in holdout split: " + JSON.stringify(raw));
+    }
+    seen.add(raw);
+    cleaned.push(raw);
+  }
+
+  const ranked = [...cleaned]
+    .map((id) => ({ id, rank: sha256Hex(opts.seed + "\0" + id) }))
+    .sort((a, b) => (a.rank === b.rank ? a.id.localeCompare(b.id) : a.rank.localeCompare(b.rank)));
+
+  const holdoutCount = Math.min(cleaned.length - 1, Math.max(1, Math.round(cleaned.length * holdoutFraction)));
+  const holdoutUnitIds = ranked.slice(0, holdoutCount).map((r) => r.id).sort();
+  const devUnitIds = ranked.slice(holdoutCount).map((r) => r.id).sort();
+
+  const dev_unit_digests = devUnitIds.map(sha256Hex).sort();
+  const holdout_unit_digests = holdoutUnitIds.map(sha256Hex).sort();
+  const dev_slice_sha256 = sha256Hex(canonical(dev_unit_digests));
+  const holdout_slice_sha256 = sha256Hex(canonical(holdout_unit_digests));
+
+  const body: Omit<HoldoutSplitLock, "lock_sha256"> = {
+    schema: 1,
+    seed_sha256: sha256Hex(opts.seed),
+    holdout_fraction: holdoutFraction,
+    total_units: cleaned.length,
+    dev_count: devUnitIds.length,
+    holdout_count: holdoutUnitIds.length,
+    dev_unit_digests,
+    holdout_unit_digests,
+    dev_slice_sha256,
+    holdout_slice_sha256,
+  };
+  const lock: HoldoutSplitLock = { ...body, lock_sha256: computeLockSha256(body) };
+
+  return { devUnitIds, holdoutUnitIds, lock };
+}
+
+/** Verifies integrity and non-overlap of a HoldoutSplitLock fail-closed. */
+export function verifyHoldoutLock(lock: HoldoutSplitLock): void {
+  if (!lock || typeof lock !== "object" || lock.schema !== 1) {
+    throw new HillclimbGuardError("invalid holdout lock schema");
+  }
+  if (!SHA256_HEX.test(lock.seed_sha256 ?? "") || !SHA256_HEX.test(lock.lock_sha256 ?? "")) {
+    throw new HillclimbGuardError("holdout lock has malformed SHA-256 digest fields");
+  }
+  if (
+    typeof lock.holdout_fraction !== "number" ||
+    !Number.isFinite(lock.holdout_fraction) ||
+    lock.holdout_fraction <= 0 ||
+    lock.holdout_fraction >= 1
+  ) {
+    throw new HillclimbGuardError("holdout lock has invalid holdout_fraction");
+  }
+  if (
+    !Array.isArray(lock.dev_unit_digests) ||
+    !Array.isArray(lock.holdout_unit_digests) ||
+    lock.dev_unit_digests.length === 0 ||
+    lock.holdout_unit_digests.length === 0
+  ) {
+    throw new HillclimbGuardError("holdout lock must contain non-empty dev and holdout digest lists");
+  }
+  if (
+    lock.dev_count !== lock.dev_unit_digests.length ||
+    lock.holdout_count !== lock.holdout_unit_digests.length ||
+    lock.total_units !== lock.dev_count + lock.holdout_count
+  ) {
+    throw new HillclimbGuardError("holdout lock counts do not match digest arrays");
+  }
+  const devSet = new Set(lock.dev_unit_digests);
+  const holdoutSet = new Set(lock.holdout_unit_digests);
+  if (devSet.size !== lock.dev_unit_digests.length || holdoutSet.size !== lock.holdout_unit_digests.length) {
+    throw new HillclimbGuardError("holdout lock contains duplicate unit digests");
+  }
+  for (const d of [...lock.dev_unit_digests, ...lock.holdout_unit_digests]) {
+    if (!SHA256_HEX.test(d)) {
+      throw new HillclimbGuardError("holdout lock contains invalid unit digest " + JSON.stringify(d));
+    }
+  }
+  for (const d of holdoutSet) {
+    if (devSet.has(d)) {
+      throw new HillclimbGuardError("holdout lock has overlapping dev and holdout digest " + d);
+    }
+  }
+  if (lock.dev_slice_sha256 !== sha256Hex(canonical([...lock.dev_unit_digests].sort()))) {
+    throw new HillclimbGuardError("holdout lock dev_slice_sha256 mismatch (lock tampered)");
+  }
+  if (lock.holdout_slice_sha256 !== sha256Hex(canonical([...lock.holdout_unit_digests].sort()))) {
+    throw new HillclimbGuardError("holdout lock holdout_slice_sha256 mismatch (lock tampered)");
+  }
+  const { lock_sha256, ...rest } = lock;
+  if (lock_sha256 !== computeLockSha256(rest)) {
+    throw new HillclimbGuardError("holdout lock lock_sha256 mismatch (lock tampered)");
+  }
+}
+
+/**
+ * Throws HillclimbGuardError (E_HILLCLIMB_GUARD) if any unit ID (or digest) referenced by a
+ * search iteration belongs to the locked holdout split, or if the lock itself was tampered with.
+ */
+export function assertHoldoutUntouched(
+  usedUnitIds: readonly string[],
+  lockOrSplit: HoldoutSplitLock | HoldoutSplitResult,
+  opts: { requireKnownDevUnits?: boolean } = {},
+): void {
+  const lock: HoldoutSplitLock = "lock" in lockOrSplit ? lockOrSplit.lock : lockOrSplit;
+  verifyHoldoutLock(lock);
+
+  if (!Array.isArray(usedUnitIds) || usedUnitIds.length === 0) {
+    throw new HillclimbGuardError("iteration must declare at least one evaluated unit ID");
+  }
+
+  const holdoutDigests = new Set(lock.holdout_unit_digests);
+  const devDigests = new Set(lock.dev_unit_digests);
+  const leaked: string[] = [];
+  const unknown: string[] = [];
+
+  for (const raw of usedUnitIds) {
+    if (typeof raw !== "string" || !raw.trim()) {
+      throw new HillclimbGuardError("iteration unit reference must be a non-empty string, got " + JSON.stringify(raw));
+    }
+    const trimmed = raw.trim();
+    const rawDigest = sha256Hex(raw);
+    const trimmedDigest = sha256Hex(trimmed);
+    if (
+      holdoutDigests.has(rawDigest) ||
+      holdoutDigests.has(trimmedDigest) ||
+      holdoutDigests.has(raw) ||
+      holdoutDigests.has(trimmed)
+    ) {
+      leaked.push(trimmed);
+      continue;
+    }
+    if (opts.requireKnownDevUnits && !devDigests.has(trimmedDigest) && !devDigests.has(trimmed)) {
+      unknown.push(trimmed);
+    }
+  }
+
+  if (leaked.length > 0) {
+    throw new HillclimbGuardError(
+      "search iteration touched " +
+        leaked.length +
+        " locked holdout unit(s): " +
+        leaked.slice(0, 5).join(", "),
+    );
+  }
+  if (unknown.length > 0) {
+    throw new HillclimbGuardError(
+      "search iteration referenced " +
+        unknown.length +
+        " unit(s) outside the locked dev split: " +
+        unknown.slice(0, 5).join(", "),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Single-knob diff discipline
+// ---------------------------------------------------------------------------
+
+export interface DiffFileChange {
+  path: string;
+  added: number;
+  deleted: number;
+  binary?: boolean;
+}
+
+export interface DiffSummary {
+  files: readonly DiffFileChange[];
+  /** Optional explicit count of independent knobs changed; anything other than 1 is refused. */
+  knobs?: number;
+}
+
+export interface SingleKnobDiffOptions {
+  maxFiles?: number;
+  maxChangedLines?: number;
+  allowedPaths: readonly string[];
+}
+
+export interface SingleKnobDiffResult {
+  ok: true;
+  filesChanged: number;
+  changedLines: number;
+  paths: string[];
+}
+
+function isSafeRepoRelativePath(p: string): boolean {
+  if (typeof p !== "string" || !p || p.includes("\0") || p.includes("\\") || p.startsWith("/")) return false;
+  const parts = p.split("/");
+  return parts.every((seg) => seg.length > 0 && seg !== "." && seg !== "..");
+}
+
+function compileAllowedPattern(pattern: string): RegExp {
+  if (!isSafeRepoRelativePath(pattern)) {
+    throw new HillclimbGuardError("invalid allowedPaths pattern: " + JSON.stringify(pattern));
+  }
+  let source = "";
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!;
+    if (ch === "?") {
+      source += "[^/]";
+    } else if (ch !== "*") {
+      source += ch.replace(/[.+^$()|[\]{}\\]/g, "\\$&");
+    } else if (pattern[i + 1] !== "*") {
+      source += "[^/]*";
+    } else if (pattern[i + 2] === "/") {
+      source += "(?:.*/)?";
+      i += 2;
+    } else {
+      source += ".*";
+      i += 1;
+    }
+  }
+  return new RegExp("^" + source + "$");
+}
+
+/** Parses git diff --no-renames --numstat output into a DiffSummary. */
+export function parseGitNumstat(numstat: string): DiffSummary {
+  const files: DiffFileChange[] = [];
+  for (const rawLine of numstat.split("\n")) {
+    const line = rawLine.trimEnd();
+    if (!line) continue;
+    const parts = line.split("\t");
+    if (parts.length !== 3) {
+      throw new HillclimbGuardError("malformed git numstat line: " + JSON.stringify(line));
+    }
+    const [addedStr, deletedStr, path] = parts as [string, string, string];
+    if (addedStr === "-" || deletedStr === "-") {
+      files.push({ path, added: 0, deleted: 0, binary: true });
+      continue;
+    }
+    const added = Number(addedStr);
+    const deleted = Number(deletedStr);
+    if (!Number.isSafeInteger(added) || added < 0 || !Number.isSafeInteger(deleted) || deleted < 0) {
+      throw new HillclimbGuardError("invalid line counts in git numstat line: " + JSON.stringify(line));
+    }
+    files.push({ path, added, deleted });
+  }
+  return { files };
+}
+
+/**
+ * Enforces single-knob discipline on a candidate diff: at most maxFiles (default 1) changed files,
+ * at most maxChangedLines (default 80) added+deleted lines, no binary edits, no path traversal,
+ * and every edited file inside allowedPaths. Throws HillclimbGuardError (E_HILLCLIMB_GUARD) on breach.
+ */
+export function checkSingleKnobDiff(
+  diffSummary: DiffSummary,
+  opts: SingleKnobDiffOptions,
+): SingleKnobDiffResult {
+  const maxFiles = opts.maxFiles ?? DEFAULT_SINGLE_KNOB_MAX_FILES;
+  const maxChangedLines = opts.maxChangedLines ?? DEFAULT_SINGLE_KNOB_MAX_CHANGED_LINES;
+
+  if (!Number.isSafeInteger(maxFiles) || maxFiles < 1) {
+    throw new HillclimbGuardError("maxFiles must be a positive integer, got " + JSON.stringify(maxFiles));
+  }
+  if (!Number.isSafeInteger(maxChangedLines) || maxChangedLines < 1) {
+    throw new HillclimbGuardError("maxChangedLines must be a positive integer, got " + JSON.stringify(maxChangedLines));
+  }
+  if (!Array.isArray(opts.allowedPaths) || opts.allowedPaths.length === 0) {
+    throw new HillclimbGuardError("allowedPaths must list at least one permitted relative path or glob");
+  }
+  const matchers = opts.allowedPaths.map(compileAllowedPattern);
+
+  if (diffSummary.knobs !== undefined && (!Number.isSafeInteger(diffSummary.knobs) || diffSummary.knobs !== 1)) {
+    throw new HillclimbGuardError(
+      "multi-knob candidate refused: knobs=" + JSON.stringify(diffSummary.knobs) + " (must be 1)",
+    );
+  }
+  if (!Array.isArray(diffSummary.files) || diffSummary.files.length === 0) {
+    throw new HillclimbGuardError("empty candidate diff refused: expected 1 bounded edit");
+  }
+  if (diffSummary.files.length > maxFiles) {
+    throw new HillclimbGuardError(
+      "multi-file edit refused: diff modifies " +
+        diffSummary.files.length +
+        " files, exceeding single-knob limit of " +
+        maxFiles +
+        " (" +
+        diffSummary.files.map((f) => f.path).join(", ") +
+        ")",
+    );
+  }
+
+  const seenPaths = new Set<string>();
+  let totalChangedLines = 0;
+  const paths: string[] = [];
+
+  for (const f of diffSummary.files) {
+    if (!isSafeRepoRelativePath(f.path)) {
+      throw new HillclimbGuardError("unsafe or non-relative diff path refused: " + JSON.stringify(f.path));
+    }
+    if (seenPaths.has(f.path)) {
+      throw new HillclimbGuardError("duplicate diff entry refused: " + JSON.stringify(f.path));
+    }
+    seenPaths.add(f.path);
+    if (f.binary) {
+      throw new HillclimbGuardError("binary file edit refused: " + f.path);
+    }
+    if (!Number.isSafeInteger(f.added) || f.added < 0 || !Number.isSafeInteger(f.deleted) || f.deleted < 0) {
+      throw new HillclimbGuardError("invalid diff line counts for " + f.path);
+    }
+    if (!matchers.some((re) => re.test(f.path))) {
+      throw new HillclimbGuardError(
+        "out-of-scope edit refused: " + f.path + " is outside allowedPaths (" + opts.allowedPaths.join(", ") + ")",
+      );
+    }
+    totalChangedLines += f.added + f.deleted;
+    paths.push(f.path);
+  }
+
+  if (totalChangedLines === 0) {
+    throw new HillclimbGuardError("no-op candidate diff refused: 0 lines changed");
+  }
+  if (totalChangedLines > maxChangedLines) {
+    throw new HillclimbGuardError(
+      "diff changes " + totalChangedLines + " lines, exceeding single-knob limit of " + maxChangedLines,
+    );
+  }
+
+  return {
+    ok: true,
+    filesChanged: diffSummary.files.length,
+    changedLines: totalChangedLines,
+    paths,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 4. Strict multi-metric auto-revert decision
+// ---------------------------------------------------------------------------
+
+export interface HillclimbMetrics {
+  /** Primary optimization objective (higher is better unless policy.primaryDirection === "lower"). */
+  primaryScore: number;
+  /** Blocker recall in [0, 1]. */
+  recall: number;
+  /** Automated false blockers per PR (>= 0; lower is better). */
+  falseBlockersPerPr: number;
+  /** Mean API cost per PR in USD (>= 0; lower is better). */
+  meanCostPerPrUsd: number;
+  /** p95 latency in milliseconds (>= 0; lower is better). */
+  p95LatencyMs: number;
+}
+
+export interface HillclimbDecisionPolicy {
+  /** Direction of improvement for primaryScore (default "higher"). */
+  primaryDirection?: "higher" | "lower";
+  /** Minimum primary improvement required (default 0, requiring strict improvement). */
+  minPrimaryImprovement?: number;
+  /** Maximum allowed drop in recall (best.recall - candidate.recall; default 0). */
+  maxRecallDrop?: number;
+  /** Require falseBlockersPerPr to strictly drop when best > 0 (default true). When false, still forbids regression. */
+  requireFalseBlockerDrop?: boolean;
+  /** Minimum drop required in falseBlockersPerPr (default 0). */
+  minFalseBlockerDrop?: number;
+  /** Maximum allowed fractional increase in meanCostPerPrUsd (default 0.20 = +20%). */
+  maxCostSpikeRatio?: number;
+  /** Maximum allowed fractional increase in p95LatencyMs (default 0.20 = +20%). */
+  maxP95LatencySpikeRatio?: number;
+}
+
+export interface HillclimbDecision {
+  action: "keep" | "revert";
+  reasons: string[];
+  deltas: {
+    primaryImprovement: number;
+    recallDelta: number;
+    falseBlockersDelta: number;
+    costSpikeRatio: number;
+    p95LatencySpikeRatio: number;
+  };
+}
+
+function validatePolicy(policy: HillclimbDecisionPolicy): Required<HillclimbDecisionPolicy> {
+  const primaryDirection = policy.primaryDirection ?? "higher";
+  const minPrimaryImprovement = policy.minPrimaryImprovement ?? 0;
+  const maxRecallDrop = policy.maxRecallDrop ?? DEFAULT_MAX_RECALL_DROP;
+  const requireFalseBlockerDrop = policy.requireFalseBlockerDrop ?? true;
+  const minFalseBlockerDrop = policy.minFalseBlockerDrop ?? 0;
+  const maxCostSpikeRatio = policy.maxCostSpikeRatio ?? DEFAULT_MAX_COST_SPIKE_RATIO;
+  const maxP95LatencySpikeRatio = policy.maxP95LatencySpikeRatio ?? DEFAULT_MAX_P95_LATENCY_SPIKE_RATIO;
+
+  if (primaryDirection !== "higher" && primaryDirection !== "lower") {
+    throw new HillclimbGuardError("policy.primaryDirection must be higher or lower");
+  }
+  for (const [name, value] of [
+    ["minPrimaryImprovement", minPrimaryImprovement],
+    ["maxRecallDrop", maxRecallDrop],
+    ["minFalseBlockerDrop", minFalseBlockerDrop],
+    ["maxCostSpikeRatio", maxCostSpikeRatio],
+    ["maxP95LatencySpikeRatio", maxP95LatencySpikeRatio],
+  ] as const) {
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+      throw new HillclimbGuardError("policy." + name + " must be a non-negative finite number, got " + JSON.stringify(value));
+    }
+  }
+  return {
+    primaryDirection,
+    minPrimaryImprovement,
+    maxRecallDrop,
+    requireFalseBlockerDrop,
+    minFalseBlockerDrop,
+    maxCostSpikeRatio,
+    maxP95LatencySpikeRatio,
+  };
+}
+
+function metricValidationProblems(label: string, m: HillclimbMetrics): string[] {
+  const issues: string[] = [];
+  if (!m || typeof m !== "object") return [label + " metrics object is missing"];
+  if (typeof m.primaryScore !== "number" || !Number.isFinite(m.primaryScore)) {
+    issues.push(label + ".primaryScore is not finite");
+  }
+  if (typeof m.recall !== "number" || !Number.isFinite(m.recall) || m.recall < 0 || m.recall > 1) {
+    issues.push(label + ".recall must be finite in [0, 1]");
+  }
+  if (typeof m.falseBlockersPerPr !== "number" || !Number.isFinite(m.falseBlockersPerPr) || m.falseBlockersPerPr < 0) {
+    issues.push(label + ".falseBlockersPerPr must be a non-negative finite number");
+  }
+  if (typeof m.meanCostPerPrUsd !== "number" || !Number.isFinite(m.meanCostPerPrUsd) || m.meanCostPerPrUsd < 0) {
+    issues.push(label + ".meanCostPerPrUsd must be a non-negative finite number");
+  }
+  if (typeof m.p95LatencyMs !== "number" || !Number.isFinite(m.p95LatencyMs) || m.p95LatencyMs < 0) {
+    issues.push(label + ".p95LatencyMs must be a non-negative finite number");
+  }
+  return issues;
+}
+
+function spikeRatio(candidateVal: number, bestVal: number): number {
+  if (bestVal === 0) return candidateVal === 0 ? 0 : Number.POSITIVE_INFINITY;
+  return (candidateVal - bestVal) / bestVal;
+}
+
+/**
+ * Evaluates a candidate step against the incumbent best under strict multi-metric auto-revert rules.
+ * Automatically returns action "revert" on ANY of:
+ * - primary objective fails to improve,
+ * - recall drops beyond maxRecallDrop (default 0),
+ * - false blockers/PR fail to drop or regress,
+ * - mean cost/PR spikes >20%,
+ * - p95 latency spikes >20%,
+ * - any metric is missing or non-finite.
+ */
+export function decideHillclimbStep(
+  candidate: HillclimbMetrics,
+  best: HillclimbMetrics,
+  policy: HillclimbDecisionPolicy = {},
+): HillclimbDecision {
+  const p = validatePolicy(policy);
+  const invalid = [...metricValidationProblems("candidate", candidate), ...metricValidationProblems("best", best)];
+  if (invalid.length > 0) {
+    return {
+      action: "revert",
+      reasons: invalid,
+      deltas: {
+        primaryImprovement: Number.NaN,
+        recallDelta: Number.NaN,
+        falseBlockersDelta: Number.NaN,
+        costSpikeRatio: Number.NaN,
+        p95LatencySpikeRatio: Number.NaN,
+      },
+    };
+  }
+
+  const primaryImprovement =
+    p.primaryDirection === "higher"
+      ? candidate.primaryScore - best.primaryScore
+      : best.primaryScore - candidate.primaryScore;
+  const recallDelta = candidate.recall - best.recall;
+  const recallDrop = best.recall - candidate.recall;
+  const falseBlockersDelta = candidate.falseBlockersPerPr - best.falseBlockersPerPr;
+  const falseBlockerDrop = best.falseBlockersPerPr - candidate.falseBlockersPerPr;
+  const costSpikeRatio = spikeRatio(candidate.meanCostPerPrUsd, best.meanCostPerPrUsd);
+  const p95LatencySpikeRatio = spikeRatio(candidate.p95LatencyMs, best.p95LatencyMs);
+
+  const reasons: string[] = [];
+
+  const primaryPassed =
+    p.minPrimaryImprovement > 0
+      ? primaryImprovement >= p.minPrimaryImprovement - EPS
+      : primaryImprovement > EPS;
+  if (!primaryPassed) {
+    reasons.push(
+      "primary objective failed to improve (" +
+        best.primaryScore.toFixed(4) +
+        " -> " +
+        candidate.primaryScore.toFixed(4) +
+        ", improvement " +
+        primaryImprovement.toFixed(4) +
+        ")",
+    );
+  }
+
+  if (recallDrop > p.maxRecallDrop + EPS) {
+    reasons.push(
+      "recall dropped by " +
+        recallDrop.toFixed(4) +
+        " (" +
+        best.recall.toFixed(4) +
+        " -> " +
+        candidate.recall.toFixed(4) +
+        "), exceeding maxRecallDrop " +
+        p.maxRecallDrop.toFixed(4),
+    );
+  }
+
+  if (candidate.falseBlockersPerPr > best.falseBlockersPerPr + EPS) {
+    reasons.push(
+      "false blockers/PR regressed (" +
+        best.falseBlockersPerPr.toFixed(4) +
+        " -> " +
+        candidate.falseBlockersPerPr.toFixed(4) +
+        ")",
+    );
+  } else if (p.requireFalseBlockerDrop && (best.falseBlockersPerPr > EPS || p.minFalseBlockerDrop > 0)) {
+    const dropPassed =
+      p.minFalseBlockerDrop > 0
+        ? falseBlockerDrop >= p.minFalseBlockerDrop - EPS
+        : falseBlockerDrop > EPS;
+    if (!dropPassed) {
+      reasons.push(
+        "false blockers/PR failed to drop (" +
+          best.falseBlockersPerPr.toFixed(4) +
+          " -> " +
+          candidate.falseBlockersPerPr.toFixed(4) +
+          ", required drop > " +
+          p.minFalseBlockerDrop.toFixed(4) +
+          ")",
+      );
+    }
+  }
+
+  if (costSpikeRatio > p.maxCostSpikeRatio + EPS) {
+    const pct = Number.isFinite(costSpikeRatio) ? (costSpikeRatio * 100).toFixed(1) + "%" : "infinite";
+    reasons.push(
+      "mean cost/PR spiked by " +
+        pct +
+        " ($" +
+        best.meanCostPerPrUsd.toFixed(4) +
+        " -> $" +
+        candidate.meanCostPerPrUsd.toFixed(4) +
+        ", limit +" +
+        (p.maxCostSpikeRatio * 100).toFixed(0) +
+        "%)",
+    );
+  }
+
+  if (p95LatencySpikeRatio > p.maxP95LatencySpikeRatio + EPS) {
+    const pct = Number.isFinite(p95LatencySpikeRatio) ? (p95LatencySpikeRatio * 100).toFixed(1) + "%" : "infinite";
+    reasons.push(
+      "p95 latency spiked by " +
+        pct +
+        " (" +
+        best.p95LatencyMs.toFixed(1) +
+        "ms -> " +
+        candidate.p95LatencyMs.toFixed(1) +
+        "ms, limit +" +
+        (p.maxP95LatencySpikeRatio * 100).toFixed(0) +
+        "%)",
+    );
+  }
+
+  const deltas = {
+    primaryImprovement,
+    recallDelta,
+    falseBlockersDelta,
+    costSpikeRatio,
+    p95LatencySpikeRatio,
+  };
+
+  if (reasons.length > 0) {
+    return { action: "revert", reasons, deltas };
+  }
+  return {
+    action: "keep",
+    reasons: ["all guardrails cleared: primary improved, recall held, false blockers reduced, cost and p95 latency within bounds"],
+    deltas,
+  };
+}
+
+export interface EvaluatedHillclimbStepInput {
+  budget: OvernightBudgetState;
+  stepBudget: StepBudgetRequest;
+  usedUnitIds: readonly string[];
+  holdoutLock: HoldoutSplitLock | HoldoutSplitResult;
+  requireKnownDevUnits?: boolean;
+  diffSummary: DiffSummary;
+  diffPolicy: SingleKnobDiffOptions;
+  candidate: HillclimbMetrics;
+  best: HillclimbMetrics;
+  decisionPolicy?: HillclimbDecisionPolicy;
+}
+
+export interface EvaluatedHillclimbStepResult {
+  budgetProjection: OvernightBudgetProjection;
+  diff: SingleKnobDiffResult;
+  decision: HillclimbDecision;
+}
+
+/** Runs all four R149 hill-climber gates in sequence: overnight cap, holdout lock, single-knob diff, and auto-revert decision. */
+export function evaluateHillclimbStep(input: EvaluatedHillclimbStepInput): EvaluatedHillclimbStepResult {
+  const budgetProjection = assertOvernightBudget(input.budget, input.stepBudget);
+  assertHoldoutUntouched(input.usedUnitIds, input.holdoutLock, {
+    requireKnownDevUnits: input.requireKnownDevUnits,
+  });
+  const diff = checkSingleKnobDiff(input.diffSummary, input.diffPolicy);
+  const decision = decideHillclimbStep(input.candidate, input.best, input.decisionPolicy);
+  return { budgetProjection, diff, decision };
+}
+
+// ---------------------------------------------------------------------------
+// 5. Template policy loader and persistent overnight budget accounting
+// ---------------------------------------------------------------------------
+
+export interface HillclimbTemplatePolicy {
+  target: string;
+  overnight_cap_usd: number;
+  holdout_fraction: number;
+  split_seed: string;
+  single_knob: {
+    max_files: number;
+    max_changed_lines: number;
+    allowed_paths: string[];
+  };
+  revert_policy: {
+    primary_direction: "higher" | "lower";
+    min_primary_improvement: number;
+    max_recall_drop: number;
+    require_false_blocker_drop: boolean;
+    min_false_blocker_drop: number;
+    max_cost_spike_ratio: number;
+    max_p95_latency_spike_ratio: number;
+  };
+}
+
+export function toSingleKnobOptions(policy: HillclimbTemplatePolicy): SingleKnobDiffOptions {
+  return {
+    maxFiles: policy.single_knob.max_files,
+    maxChangedLines: policy.single_knob.max_changed_lines,
+    allowedPaths: [...policy.single_knob.allowed_paths],
+  };
+}
+
+export function toDecisionPolicy(policy: HillclimbTemplatePolicy): HillclimbDecisionPolicy {
+  return {
+    primaryDirection: policy.revert_policy.primary_direction,
+    minPrimaryImprovement: policy.revert_policy.min_primary_improvement,
+    maxRecallDrop: policy.revert_policy.max_recall_drop,
+    requireFalseBlockerDrop: policy.revert_policy.require_false_blocker_drop,
+    minFalseBlockerDrop: policy.revert_policy.min_false_blocker_drop,
+    maxCostSpikeRatio: policy.revert_policy.max_cost_spike_ratio,
+    maxP95LatencySpikeRatio: policy.revert_policy.max_p95_latency_spike_ratio,
+  };
+}
+
+/**
+ * Validates and extracts the hillclimb policy block from a template JSON object fail-closed.
+ * Refuses missing blocks, unfilled FILL: placeholders, caps above $150, invalid holdout fractions,
+ * invalid single-knob limits/paths, and invalid auto-revert thresholds with E_HILLCLIMB_GUARD.
+ */
+export function parseHillclimbTemplate(raw: unknown): HillclimbTemplatePolicy {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new HillclimbGuardError("hillclimb template must be a JSON object");
+  }
+  const container = raw as Record<string, unknown>;
+  const hc = (container.hillclimb ?? container) as Record<string, unknown>;
+  if (!hc || typeof hc !== "object" || Array.isArray(hc)) {
+    throw new HillclimbGuardError("template is missing its hillclimb policy block");
+  }
+  const target = hc.target;
+  if (typeof target !== "string" || !target.trim() || target.includes("FILL:")) {
+    throw new HillclimbGuardError("hillclimb.target must be a non-empty string with no FILL: placeholder");
+  }
+  const cap = hc.overnight_cap_usd;
+  if (typeof cap !== "number" || !Number.isFinite(cap) || cap <= 0 || cap > DEFAULT_OVERNIGHT_CAP_USD) {
+    throw new HillclimbGuardError(
+      "hillclimb.overnight_cap_usd must be above $0 and at most $" + DEFAULT_OVERNIGHT_CAP_USD + ", got " + JSON.stringify(cap),
+    );
+  }
+  const frac = hc.holdout_fraction;
+  if (typeof frac !== "number" || !Number.isFinite(frac) || frac <= 0 || frac >= 1) {
+    throw new HillclimbGuardError("hillclimb.holdout_fraction must be strictly between 0 and 1, got " + JSON.stringify(frac));
+  }
+  const splitSeed = hc.split_seed;
+  if (typeof splitSeed !== "string" || !splitSeed.trim() || splitSeed.includes("FILL:")) {
+    throw new HillclimbGuardError("hillclimb.split_seed must be filled with a private seed before execution");
+  }
+  const sk = hc.single_knob as Record<string, unknown> | undefined;
+  if (!sk || typeof sk !== "object" || Array.isArray(sk)) {
+    throw new HillclimbGuardError("hillclimb.single_knob block is required");
+  }
+  const maxFiles = sk.max_files;
+  const maxLines = sk.max_changed_lines;
+  const allowedPaths = sk.allowed_paths;
+  if (!Number.isSafeInteger(maxFiles) || (maxFiles as number) < 1) {
+    throw new HillclimbGuardError("hillclimb.single_knob.max_files must be a positive integer");
+  }
+  if (!Number.isSafeInteger(maxLines) || (maxLines as number) < 1) {
+    throw new HillclimbGuardError("hillclimb.single_knob.max_changed_lines must be a positive integer");
+  }
+  if (
+    !Array.isArray(allowedPaths) ||
+    allowedPaths.length === 0 ||
+    allowedPaths.some((p) => typeof p !== "string" || p.includes("FILL:") || !isSafeRepoRelativePath(p))
+  ) {
+    throw new HillclimbGuardError("hillclimb.single_knob.allowed_paths must contain safe relative paths with no FILL: placeholder");
+  }
+  const rp = hc.revert_policy as Record<string, unknown> | undefined;
+  if (!rp || typeof rp !== "object" || Array.isArray(rp)) {
+    throw new HillclimbGuardError("hillclimb.revert_policy block is required");
+  }
+  if (typeof rp.require_false_blocker_drop !== "boolean") {
+    throw new HillclimbGuardError("hillclimb.revert_policy.require_false_blocker_drop must be a boolean");
+  }
+  const validatedRevert = validatePolicy({
+    primaryDirection: rp.primary_direction as "higher" | "lower",
+    minPrimaryImprovement: rp.min_primary_improvement as number,
+    maxRecallDrop: rp.max_recall_drop as number,
+    requireFalseBlockerDrop: rp.require_false_blocker_drop,
+    minFalseBlockerDrop: rp.min_false_blocker_drop as number,
+    maxCostSpikeRatio: rp.max_cost_spike_ratio as number,
+    maxP95LatencySpikeRatio: rp.max_p95_latency_spike_ratio as number,
+  });
+
+  return {
+    target: target.trim(),
+    overnight_cap_usd: cap,
+    holdout_fraction: frac,
+    split_seed: splitSeed,
+    single_knob: {
+      max_files: maxFiles as number,
+      max_changed_lines: maxLines as number,
+      allowed_paths: [...(allowedPaths as string[])],
+    },
+    revert_policy: {
+      primary_direction: validatedRevert.primaryDirection,
+      min_primary_improvement: validatedRevert.minPrimaryImprovement,
+      max_recall_drop: validatedRevert.maxRecallDrop,
+      require_false_blocker_drop: validatedRevert.requireFalseBlockerDrop,
+      min_false_blocker_drop: validatedRevert.minFalseBlockerDrop,
+      max_cost_spike_ratio: validatedRevert.maxCostSpikeRatio,
+      max_p95_latency_spike_ratio: validatedRevert.maxP95LatencySpikeRatio,
+    },
+  };
+}
+
+/** Loads and validates a hillclimb template file from disk fail-closed. */
+export function loadHillclimbTemplate(templatePath: string): HillclimbTemplatePolicy {
+  const full = resolve(templatePath);
+  if (!existsSync(full)) {
+    throw new HillclimbGuardError("hillclimb template file not found: " + full);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(full, "utf8"));
+  } catch (error) {
+    throw new HillclimbGuardError("invalid JSON in hillclimb template " + full + ": " + (error as Error).message);
+  }
+  return parseHillclimbTemplate(parsed);
+}
+
+function validateBudgetState(state: OvernightBudgetState): void {
+  if (
+    typeof state.capUsd !== "number" ||
+    !Number.isFinite(state.capUsd) ||
+    state.capUsd <= 0 ||
+    state.capUsd > DEFAULT_OVERNIGHT_CAP_USD
+  ) {
+    throw new HillclimbGuardError(
+      "overnight budget capUsd must be above $0 and at most $" + DEFAULT_OVERNIGHT_CAP_USD,
+    );
+  }
+  toMicros(state.capUsd, "capUsd");
+  toMicros(state.spentUsd, "spentUsd");
+  const activeMicros = toMicros(state.activeReservedUsd, "activeReservedUsd");
+  if (state.reservations !== undefined) {
+    if (!state.reservations || typeof state.reservations !== "object" || Array.isArray(state.reservations)) {
+      throw new HillclimbGuardError("persisted overnight budget reservations must be an object");
+    }
+    let sumMicros = 0;
+    for (const [k, v] of Object.entries(state.reservations)) {
+      sumMicros += toMicros(v, "reservation[" + k + "]");
+    }
+    if (sumMicros !== activeMicros) {
+      throw new HillclimbGuardError("persisted overnight budget activeReservedUsd does not match reservations sum");
+    }
+  }
+  if (state.holdoutLockSha256 !== undefined) {
+    if (typeof state.holdoutLockSha256 !== "string" || !SHA256_HEX.test(state.holdoutLockSha256)) {
+      throw new HillclimbGuardError("persisted overnight budget holdoutLockSha256 must be a valid sha256 hex digest");
+    }
+  }
+}
+
+/** Loads a persistent overnight budget ledger from disk, initializing a fresh one if absent. */
+export function loadOvernightBudget(filePath: string, capUsd: number = DEFAULT_OVERNIGHT_CAP_USD): OvernightBudgetState {
+  const full = resolve(filePath);
+  const target = createOvernightBudget(capUsd);
+  if (!existsSync(full)) return target;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(full, "utf8"));
+  } catch (error) {
+    throw new HillclimbGuardError("corrupt overnight budget file " + full + ": " + (error as Error).message);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new HillclimbGuardError("invalid overnight budget object in " + full);
+  }
+  const state = parsed as OvernightBudgetState;
+  validateBudgetState(state);
+  if (toMicros(state.capUsd, "capUsd") > toMicros(capUsd, "requested capUsd")) {
+    throw new HillclimbGuardError(
+      "persisted overnight budget cap ($" +
+        state.capUsd.toFixed(2) +
+        ") exceeds requested policy cap ($" +
+        capUsd.toFixed(2) +
+        ")",
+    );
+  }
+  return {
+    capUsd: state.capUsd,
+    spentUsd: state.spentUsd,
+    activeReservedUsd: state.activeReservedUsd,
+    reservations: { ...(state.reservations ?? {}) },
+    ...(state.holdoutLockSha256 ? { holdoutLockSha256: state.holdoutLockSha256 } : {}),
+  };
+}
+
+/** Atomically persists an overnight budget state to disk. */
+export function saveOvernightBudget(filePath: string, state: OvernightBudgetState): void {
+  validateBudgetState(state);
+  const full = resolve(filePath);
+  mkdirSync(dirname(full), { recursive: true });
+  const tmp = full + "." + process.pid + "." + randomBytes(6).toString("hex") + ".tmp";
+  writeFileSync(tmp, JSON.stringify(state, null, 2) + "\n", "utf8");
+  renameSync(tmp, full);
+}
+
+const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSync(ms: number): void {
+  Atomics.wait(SLEEP_BUFFER, 0, 0, Math.max(1, ms));
+}
+
+function isDeadOwnerPayload(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return true;
+  let parsed: { pid?: unknown };
+  try {
+    parsed = JSON.parse(trimmed) as { pid?: unknown };
+  } catch {
+    return true;
+  }
+  if (typeof parsed.pid !== "number" || !Number.isInteger(parsed.pid) || parsed.pid <= 0) return true;
+  try {
+    process.kill(parsed.pid, 0);
+    return false;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "ESRCH";
+  }
+}
+
+function tryReclaimStaleLock(lockPath: string, staleMs: number): boolean {
+  try {
+    const st = statSync(lockPath);
+    if (Date.now() - st.mtimeMs < staleMs) return false;
+    if (!isDeadOwnerPayload(readFileSync(lockPath, "utf8"))) return false;
+    // Atomically move the suspected stale lock to a unique tombstone so two racing waiters
+    // can never unlink a fresh lock created by the winning waiter.
+    const tombstone = lockPath + ".stale." + process.pid + "." + randomBytes(6).toString("hex");
+    renameSync(lockPath, tombstone);
+    try {
+      if (!isDeadOwnerPayload(readFileSync(tombstone, "utf8"))) {
+        try {
+          renameSync(tombstone, lockPath);
+        } catch {
+          // Another holder already replaced lockPath.
+        }
+        return false;
+      }
+    } finally {
+      try {
+        unlinkSync(tombstone);
+      } catch {
+        // Tombstone already moved back or removed.
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Serializes read-modify-write updates to a persisted overnight budget file across concurrent
+ * steps and processes via an exclusive O_CREAT|O_EXCL lockfile with atomic tombstone stale-lock reclaim.
+ */
+export function withBudgetLock<T>(
+  filePath: string,
+  fn: () => T,
+  opts?: { timeoutMs?: number; staleMs?: number },
+): T {
+  const full = resolve(filePath);
+  const lockPath = full + ".lock";
+  const timeoutMs = opts?.timeoutMs ?? 5000;
+  const staleMs = opts?.staleMs ?? 30_000;
+  mkdirSync(dirname(full), { recursive: true });
+
+  const deadline = Date.now() + timeoutMs;
+  let acquired = false;
+  while (!acquired) {
+    try {
+      const fd = openSync(lockPath, "wx");
+      try {
+        writeFileSync(fd, JSON.stringify({ pid: process.pid, created_at: Date.now() }) + "\n", "utf8");
+      } finally {
+        closeSync(fd);
+      }
+      acquired = true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+        throw new HillclimbGuardError("failed acquiring overnight budget lock " + lockPath + ": " + (error as Error).message);
+      }
+      if (tryReclaimStaleLock(lockPath, staleMs)) {
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new HillclimbGuardError("timed out acquiring overnight budget lock " + lockPath);
+      }
+      sleepSync(10);
+    }
+  }
+
+  try {
+    return fn();
+  } finally {
+    try {
+      unlinkSync(lockPath);
+    } catch {
+      // Lock file already removed.
+    }
+  }
+}
+
+export interface GuardedHillclimbStepInput {
+  budgetPath: string;
+  stepId: string;
+  stepBudget: StepBudgetRequest;
+  templatePolicy: HillclimbTemplatePolicy;
+  usedUnitIds: readonly string[];
+  holdoutLock: HoldoutSplitLock | HoldoutSplitResult;
+  requireKnownDevUnits?: boolean;
+  diffSummary: DiffSummary;
+  best: HillclimbMetrics;
+  execute: () => Promise<{ candidate: HillclimbMetrics; actualUsd: number }> | { candidate: HillclimbMetrics; actualUsd: number };
+}
+
+export interface GuardedHillclimbStepResult {
+  budget: OvernightBudgetState;
+  diff: SingleKnobDiffResult;
+  decision: HillclimbDecision;
+}
+
+/**
+ * Executes one hill-climbing step under full persistent enforcement of a validated HillclimbTemplatePolicy:
+ * checks holdout lock and single-knob diff, reserves reserve-inclusive worst-case spend on disk under an
+ * exclusive lockfile BEFORE calling execute(), re-loads and settles metered spend on disk under the lockfile
+ * after execution (persisting actual spend even on overrun before throwing E_HILLCLIMB_GUARD), and applies
+ * multi-metric auto-revert. If execute() throws, the reservation stays persisted fail-closed until reconciled.
+ */
+export async function runGuardedHillclimbStep(input: GuardedHillclimbStepInput): Promise<GuardedHillclimbStepResult> {
+  const lock: HoldoutSplitLock = "lock" in input.holdoutLock ? input.holdoutLock.lock : input.holdoutLock;
+  assertHoldoutUntouched(input.usedUnitIds, lock, {
+    requireKnownDevUnits: input.requireKnownDevUnits,
+  });
+  const expectedSeedSha = sha256Hex(input.templatePolicy.split_seed);
+  if (lock.seed_sha256 !== expectedSeedSha) {
+    throw new HillclimbGuardError("holdout lock seed_sha256 does not match templatePolicy.split_seed");
+  }
+  if (Math.abs(lock.holdout_fraction - input.templatePolicy.holdout_fraction) > EPS) {
+    throw new HillclimbGuardError(
+      "holdout lock fraction (" +
+        lock.holdout_fraction +
+        ") does not match templatePolicy.holdout_fraction (" +
+        input.templatePolicy.holdout_fraction +
+        ")",
+    );
+  }
+  const diff = checkSingleKnobDiff(input.diffSummary, toSingleKnobOptions(input.templatePolicy));
+
+  withBudgetLock(input.budgetPath, () => {
+    const loaded = loadOvernightBudget(input.budgetPath, input.templatePolicy.overnight_cap_usd);
+    if (loaded.holdoutLockSha256 && loaded.holdoutLockSha256 !== lock.lock_sha256) {
+      throw new HillclimbGuardError(
+        "holdout lock changed mid-run: pinned " + loaded.holdoutLockSha256 + ", got " + lock.lock_sha256,
+      );
+    }
+    const pinned: OvernightBudgetState = loaded.holdoutLockSha256
+      ? loaded
+      : { ...loaded, holdoutLockSha256: lock.lock_sha256 };
+    const reserved = reserveOvernightStep(pinned, input.stepId, input.stepBudget);
+    saveOvernightBudget(input.budgetPath, reserved);
+  });
+
+  const outcome = await input.execute();
+
+  let overrunMessage: string | null = null;
+  const settled = withBudgetLock(input.budgetPath, () => {
+    const current = loadOvernightBudget(input.budgetPath, input.templatePolicy.overnight_cap_usd);
+    const next = settleOvernightStep(current, input.stepId, outcome.actualUsd, { allowOverrun: true });
+    saveOvernightBudget(input.budgetPath, next);
+    const capMicros = toMicros(next.capUsd, "capUsd");
+    const totalMicros =
+      toMicros(next.spentUsd, "spentUsd") + toMicros(next.activeReservedUsd, "activeReservedUsd");
+    if (totalMicros > capMicros) {
+      overrunMessage =
+        "settled overnight spend plus remaining reservations ($" +
+        fromMicros(totalMicros).toFixed(2) +
+        ") exceeded the $" +
+        fromMicros(capMicros).toFixed(2) +
+        " overnight cap (recorded on disk; further steps blocked)";
+    }
+    return next;
+  });
+
+  if (overrunMessage) {
+    throw new HillclimbGuardError(overrunMessage);
+  }
+
+  const decision = decideHillclimbStep(outcome.candidate, input.best, toDecisionPolicy(input.templatePolicy));
+  return { budget: settled, diff, decision };
+}
