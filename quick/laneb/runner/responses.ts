@@ -19,7 +19,7 @@
 //   rate.
 // - Every request log line carries the request's reasoning.effort as sent (reasoning_effort) beside the model it named
 //   (requested_model), the two fields the eval reads each session's model and effort from.
-import { emptyUsage, type ModelCfg, type Usage } from "./proxy.ts";
+import { emptyUsage, hasNonZeroUsage, providerCostMicros, type ModelCfg, type Usage } from "./proxy.ts";
 
 export const RESPONSES_PATH = "/v1/responses";
 export const isResponsesPath = (pathname: string) => pathname.endsWith(RESPONSES_PATH);
@@ -131,7 +131,18 @@ export class ResponsesSseUsage {
   sawInput = false;
   sawOutput = false;
   sawStart = false;
+  sawContent = false;
+  sawUnparseable = false;
   error: { type: string; message: string } | null = null;
+  get beforeOutput(): boolean {
+    return !this.sawStart && !this.sawContent && !this.sawUnparseable && !hasNonZeroUsage(this.usage) && providerCostMicros(this.providerCost) === 0 && this.stopReason === null;
+  }
+  get hasBufferedData(): boolean {
+    return this.buf.split("\n").some((l) => {
+      const t = l.trim();
+      return t.length > 0 && !t.startsWith(":");
+    });
+  }
   feed(text: string) {
     this.buf += text.replace(/\r\n?/g, "\n");
     let i: number;
@@ -140,20 +151,47 @@ export class ResponsesSseUsage {
       this.buf = this.buf.slice(i + 2);
       for (const line of event.split("\n")) {
         if (!line.startsWith("data:")) continue;
+        const payload = line.slice(5).trim();
+        if (!payload || payload === "[DONE]") continue;
         try {
-          const data = JSON.parse(line.slice(5).trim());
-          if (data.type === "response.created") this.sawStart = true;
-          if (TERMINAL.has(data.type)) {
+          const data = JSON.parse(payload);
+          if (!data || typeof data !== "object" || Array.isArray(data)) {
+            this.sawUnparseable = true;
+            continue;
+          }
+          if (data.type === "response.created") {
+            this.sawStart = true;
+            if (Array.isArray(data.response?.output) && data.response.output.length > 0) this.sawContent = true;
+          } else if (data.type === "response.in_progress") {
+            if (Array.isArray(data.response?.output) && data.response.output.length > 0) this.sawContent = true;
+          } else if (TERMINAL.has(data.type)) {
             const usage = data.response?.usage;
             if (hasResponsesUsage(usage)) { this.usage = responsesUsage(usage); this.sawInput = this.sawOutput = true; }
             if (typeof usage?.cost === "number" && Number.isFinite(usage.cost) && usage.cost >= 0) {
               this.providerCost = this.providerCost === null ? usage.cost : Math.max(this.providerCost, usage.cost);
             }
+            if (Array.isArray(data.response?.output) && data.response.output.length > 0) this.sawContent = true;
             this.stopReason = String(data.response?.status ?? data.type.slice("response.".length));
             if (data.type === "response.failed" && !this.error) this.error = { type: String(data.response?.error?.code ?? "response_failed"), message: String(data.response?.error?.message ?? "").slice(0, 300) };
+          } else if (
+            data.type === "error" ||
+            (data.type === undefined &&
+              data.error &&
+              typeof data.error === "object" &&
+              !Array.isArray(data.error) &&
+              (typeof data.error.type === "string" ||
+                typeof data.error.error_type === "string" ||
+                typeof data.error.code === "string" ||
+                typeof data.error.code === "number" ||
+                typeof data.error.message === "string"))
+          ) {
+            if (!this.error) this.error = { type: String(data.code ?? data.error?.code ?? data.error?.type ?? data.error?.error_type ?? "error"), message: String(data.message ?? data.error?.message ?? "").slice(0, 300) };
+          } else {
+            this.sawContent = true;
           }
-          if (data.type === "error" && !this.error) this.error = { type: String(data.code ?? data.error?.code ?? data.error?.type ?? "error"), message: String(data.message ?? data.error?.message ?? "").slice(0, 300) };
-        } catch {}
+        } catch {
+          this.sawUnparseable = true;
+        }
       }
     }
   }

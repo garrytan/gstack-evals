@@ -55,6 +55,8 @@ export function weeklyProxyConfig(model?: ModelKey, atIso: string = new Date().t
     neon: [MODELS.neon.id, {
       route: "openrouter",
       upstream_model: MODELS.neon.id,
+      bound_bytes_per_token: 3,
+      output_cap_tokens: 32000,
       price_per_mtok: toProxyPrice(neon, false),
       ...(neon.long ? { long_prompt: { over_tokens: neon.long.above_input_tokens, price_per_mtok: toProxyPrice(neon.long, false) } } : {}),
       body_overrides: {

@@ -17,11 +17,11 @@ const plans = Object.fromEntries([...OPUS, ...SOL].map((i) => [i, { parts: weekP
 const approval = (item: string, usd: number): Row => ({ ts: "t", item, kind: "approval", id: "approval", usd_micros: toMicros(usd) } as Row);
 const ledgers = Object.fromEntries([...OPUS.map((i, k) => [i, [approval(i, PART_CAPS.opus[k]!)]]), ...SOL.map((i, k) => [i, [approval(i, PART_CAPS.sol[k]!)]])]);
 
-describe("Sol is on (pre-run change 7)", () => {
-  test("SOL_ENABLED is true, so a week resolves Opus and Sol under the $896 stop", () => {
+describe("Sol is on (pre-run change 7, calibrated in pre-run change 10)", () => {
+  test("SOL_ENABLED is true, so a week resolves Opus and Sol under the $1020 stop", () => {
     expect(SOL_ENABLED).toBe(true);
     expect(weekModels()).toEqual(["opus", "sol"]);
-    expect(weekStop(weekModels())).toBe(896);
+    expect(weekStop(weekModels())).toBe(1020);
     expect(partItems(BASE, weekModels())).toEqual([...OPUS, ...SOL]);
   });
   test("with the switch off, a week still resolves Opus alone under the $645 stop", () => {
@@ -36,10 +36,10 @@ describe("a Sol build that failed before ./setup leaves Sol's parts out of the g
     expect(guard(OPUS[0]!, ledgers, plans, meter, undefined, ["opus", "sol"]).ok).toBe(false);
     const g = guard(OPUS[0]!, ledgers, plans, meter, undefined, ["opus", "sol"], ["sol"]);
     expect(g.ok).toBe(true);
-    expect(g.lines[0]).toContain("of $896");
+    expect(g.lines[0]).toContain("of $1020");
     expect(g.lines.filter((l) => /^  ws-2026-12-04-sol-\d build failed, no parts left: settled \$0\.00, open \$0\.00, counted \$0\.00$/.test(l))).toHaveLength(3);
     const spent = { ...ledgers, [SOL[0]!]: [...ledgers[SOL[0]!]!, { ts: "t", item: SOL[0]!, kind: "settle", id: "x", usd_micros: toMicros(400) } as Row] };
-    expect(guard(OPUS[0]!, spent, plans, meter, undefined, ["opus", "sol"], ["sol"]).why[0]).toMatch(/\$896 week stop/);
+    expect(guard(OPUS[0]!, spent, plans, meter, undefined, ["opus", "sol"], ["sol"]).why[0]).toMatch(/\$1020 week stop/);
   });
   test("weekly guard on an Opus part reads build_failed from week.json", () => {
     const dir = mkdtempSync(join(tmpdir(), "weekly-c7-")), meter = join(dir, "meter.json");
@@ -51,9 +51,9 @@ describe("a Sol build that failed before ./setup leaves Sol's parts out of the g
     const run = () => spawnSync(process.execPath, [join(import.meta.dir, "../../lanes/weekly-stable/cli.ts"), "guard", join(dir, "p1")], { encoding: "utf8", env: { PATH: process.env.PATH, WEEKLY_METER: meter } });
     week({});
     const before = run();
-    expect([before.status, before.stderr]).toEqual([2, expect.stringContaining("passes the $896 week stop")]);
+    expect([before.status, before.stderr]).toEqual([2, expect.stringContaining("passes the $1020 week stop")]);
     week({ build_failed: ["cx-candidate"] });
     const after = run();
-    expect([after.status, after.stdout.split("\n")[0]]).toEqual([0, expect.stringMatching(/^WEEKLY_LAUNCH PASS ws-2026-12-04-1: .*; all-in \$735\.\d\d of \$896$/)]);
+    expect([after.status, after.stdout.split("\n")[0]]).toEqual([0, expect.stringMatching(/^WEEKLY_LAUNCH PASS ws-2026-12-04-1: .*; all-in \$735\.\d\d of \$1020$/)]);
   });
 });

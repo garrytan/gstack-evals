@@ -7,8 +7,9 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { contaminationSearch, formsOf, otherPattern, scanText } from "../../lanes/weekly-stable/arms.ts";
 import { main as weeklyMain, multiLangPinGate, planPinsGate, recordInput, resultsCheck, tableGate, type WeekFile } from "../../lanes/weekly-stable/cli.ts";
-import { CHANGE6, CHANGE8, CHANGE9, MODELS, NEON_ENABLED, neonEnabled, NONE_TAR_SHA256, TASK_SETS, V2_TASKS, weekModels } from "../../lanes/weekly-stable/pins.ts";
-import { HARNESS_TASK_SETS, loadTaskSetFile, pinnedV2TaskSet, plannedMddPoints, profileFor, resolveMultiLangPins, taskSetOf, weekBase, weekPlan, weekSeed } from "../../lanes/weekly-stable/plan.ts";
+import { CHANGE6, CHANGE8, CHANGE9, CHANGE10, MODELS, NEON_ENABLED, neonEnabled, NONE_TAR_SHA256, PART_CAPS, TASK_SETS, V2_TASKS, WEEK_CAPS, weekModels, weekStop, wingPaid } from "../../lanes/weekly-stable/pins.ts";
+import { HARNESS_TASK_SETS, itemsOf, loadTaskSetFile, pinnedV2TaskSet, plannedMddPoints, profileFor, projection, resolveMultiLangPins, taskSetOf, weekBase, weekPlan, weekSeed } from "../../lanes/weekly-stable/plan.ts";
+import { weeklyProxyConfig } from "../../lanes/weekly-stable/proxy.ts";
 import { armIds, buildWeeklyTable, claudeWeeklyRow, owed, pilotCheck, reading, resultsMarkdown, weekRecord, type WeeklyRow } from "../../lanes/weekly-stable/read.ts";
 import { decide, type ShimOut } from "../../lanes/weekly-stable/resolve.ts";
 import { checkMultiLangPartManifest, verifyMultiLangLaunchPart } from "../../quick/laneb/l1/l1.ts";
@@ -3998,4 +3999,38 @@ describe("PR #529 Pass-2 deferred guards and v2 end-to-end pipeline", () => {
       rmSync(tmp, { recursive: true, force: true });
     }
   }, 30_000);
+
+  test("pre-run change 10 calibrates Sol high rates/caps, keeps NEON_ENABLED false, and enforces estimate-route proxy bounds", () => {
+    expect(existsSync(join(REPO, CHANGE10, "README.md"))).toBe(true);
+    expect(NEON_ENABLED).toBe(false);
+    expect(MODELS.sol.effort).toBe("high");
+    expect(MODELS.sol.rates).toEqual({ candidate: 0.27, stable: 0.27, none: 0.24 });
+    expect(WEEK_CAPS.sol).toEqual({ model: 320, ubicloud: 35, meter: 20 });
+    expect(PART_CAPS.sol).toEqual([119, 118, 118]);
+    expect(PART_CAPS.sol.reduce((a, b) => a + b, 0)).toBe(wingPaid("sol"));
+    expect(wingPaid("opus")).toBe(610);
+    expect(weekStop(["opus"])).toBe(645);
+    expect(wingPaid("sol")).toBe(355);
+    expect(weekStop(["opus", "sol"])).toBe(1020);
+    expect(weekStop(["opus", "sol", "neon"])).toBe(1520);
+
+    // Every 120-task MultiLang v2 Sol part projects safely under its calibrated cap
+    const v2 = pinnedV2TaskSet();
+    const solItems = itemsOf(weekBase("2026-12-11"), "sol");
+    const seed = weekSeed("2026-12-11");
+    const projs = solItems.map((item) => projection(item, weekPlan(item, v2.run, v2.pilot, [], seed)));
+    expect(projs.reduce((s, p) => s + p.sessions, 0)).toBe(843);
+    for (const p of projs) expect(p.expected + p.parallel + p.vm).toBeLessThan(p.cap);
+
+    // Every model on a count_tokens: "estimate" route sets both bound_bytes_per_token (>= 2) and output_cap_tokens (>= 1)
+    const cfg = weeklyProxyConfig();
+    const estimateModels = Object.entries(cfg.models).filter(([, m]) => cfg.routes[m.route]?.count_tokens === "estimate");
+    expect(estimateModels.length).toBeGreaterThanOrEqual(2);
+    for (const [id, m] of estimateModels) {
+      expect(m.bound_bytes_per_token, id + " bound_bytes_per_token").toBeGreaterThanOrEqual(2);
+      expect(m.output_cap_tokens, id + " output_cap_tokens").toBeGreaterThanOrEqual(1);
+    }
+    expect(cfg.models[MODELS.neon.id]!.bound_bytes_per_token).toBe(3);
+    expect(cfg.models[MODELS.neon.id]!.output_cap_tokens).toBe(32000);
+  });
 });
