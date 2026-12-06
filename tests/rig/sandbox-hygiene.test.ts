@@ -10,12 +10,15 @@ import {
   sanitizeSandboxRepo,
 } from "../../src/rig/sandbox-hygiene.ts";
 import {
+  keylessRigProbes,
   sandboxHygieneProbe,
   verifyOutboundInternetKillConfig,
+  verifyRepoOutboundKillSpecs,
 } from "../../src/rig/rig-probes.ts";
 import {
   buildUnitRepo,
   historyProblems,
+  UnitError,
   verifyUnitRepoHygiene,
 } from "../../src/trial/review/unit.ts";
 
@@ -164,19 +167,20 @@ describe("sandbox leak hygiene audit and sanitization", () => {
     expect(assertSandboxRepoClean(repoDir, { cutoffIso }).ok).toBe(true);
   });
 
-  test("handles post-cutoff HEAD via orphan-collapse by default and fails closed when onPostCutoffHead is fail", () => {
+  test("fails closed on post-cutoff HEAD by default and allows explicit orphan-collapse opt-in", () => {
     const failCase = makeDirtyRepo({ headPostCutoff: true });
-    expect(() =>
-      sanitizeSandboxRepo(failCase.repoDir, { cutoffIso: failCase.cutoffIso, onPostCutoffHead: "fail" }),
-    ).toThrow(SandboxHygieneError);
+    expect(() => sanitizeSandboxRepo(failCase.repoDir, { cutoffIso: failCase.cutoffIso })).toThrow(SandboxHygieneError);
     try {
-      sanitizeSandboxRepo(failCase.repoDir, { cutoffIso: failCase.cutoffIso, onPostCutoffHead: "fail" });
+      sanitizeSandboxRepo(failCase.repoDir, { cutoffIso: failCase.cutoffIso });
     } catch (err) {
       expect((err as SandboxHygieneError).code).toBe("E_SANDBOX_HYGIENE");
     }
 
     const collapseCase = makeDirtyRepo({ headPostCutoff: true });
-    const result = sanitizeSandboxRepo(collapseCase.repoDir, { cutoffIso: collapseCase.cutoffIso });
+    const result = sanitizeSandboxRepo(collapseCase.repoDir, {
+      cutoffIso: collapseCase.cutoffIso,
+      onPostCutoffHead: "orphan-collapse",
+    });
     expect(result.ok).toBe(true);
     expect(result.orphanCollapsed).toBe(true);
     expect(result.audit.ok).toBe(true);
@@ -236,6 +240,17 @@ describe("sandbox leak hygiene audit and sanitization", () => {
     expect(gitIn(hostClone, ["tag", "-l"])).toBe(hostTagsBefore);
     expect(gitIn(hostClone, ["remote"])).toBe(hostRemotesBefore);
 
+    // Deep nested symlink inside .git/objects/pack must also fail closed without mutating the external target.
+    const deepSymRepo = makeDirtyRepo().repoDir;
+    sanitizeSandboxRepo(deepSymRepo, { cutoffIso });
+    rmSync(join(deepSymRepo, ".git", "objects", "pack"), { recursive: true, force: true });
+    symlinkSync(join(hostClone, ".git", "objects", "pack"), join(deepSymRepo, ".git", "objects", "pack"));
+    const deepAudit = auditSandboxRepo(deepSymRepo, { cutoffIso });
+    expect(deepAudit.ok).toBe(false);
+    expect(deepAudit.problems.some((p) => p.includes("symlink"))).toBe(true);
+    expect(() => sanitizeSandboxRepo(deepSymRepo, { cutoffIso })).toThrow(SandboxHygieneError);
+    expect(gitIn(hostClone, ["tag", "-l"])).toBe(hostTagsBefore);
+
     // Alternates file is detected by audit and localized + removed by sanitize.
     const cleanDir = makeDirtyRepo().repoDir;
     sanitizeSandboxRepo(cleanDir, { cutoffIso });
@@ -269,19 +284,42 @@ describe("review unit repository hygiene integration", () => {
 
     const unit = { id: "garrytan/gstack#19@" + head.slice(0, 12), repo: "garrytan/gstack", pr: 19, head, base };
 
-    // Cutoff strictly before the PR commit fails closed with E_SANDBOX_HYGIENE.
-    expect(() =>
+    // Cutoff strictly before the PR commit fails closed with UnitError (E_UNIT_REPO carrying E_SANDBOX_HYGIENE).
+    let caught: unknown = null;
+    try {
       buildUnitRepo({
         unit,
         source: srcRoot,
         dest: join(makeTemp("unit-fail"), "u"),
         cutoffIso: "2025-05-15T00:00:00Z",
-      }),
-    ).toThrow(SandboxHygieneError);
+      });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(UnitError);
+    expect((caught as UnitError).code).toBe("E_UNIT_REPO");
+    expect((caught as UnitError).problems.some((r) => r.includes("E_SANDBOX_HYGIENE"))).toBe(true);
+
+    // Uninitialized 160000 submodule gitlink does not falsely reject a clean review unit.
+    gitIn(srcRoot, ["checkout", "-q", "feature"]);
+    gitIn(srcRoot, ["update-index", "--add", "--cacheinfo", "160000," + base + ",vendor/submod"]);
+    gitIn(srcRoot, ["commit", "-q", "-m", "add uninitialized gitlink"], {
+      GIT_AUTHOR_DATE: "2025-06-02T00:00:00Z",
+      GIT_COMMITTER_DATE: "2025-06-02T00:00:00Z",
+    });
+    const headWithGitlink = gitIn(srcRoot, ["rev-parse", "HEAD"]);
+    gitIn(srcRoot, ["checkout", "-q", "main"]);
+    const unitWithGitlink = {
+      id: "garrytan/gstack#19@" + headWithGitlink.slice(0, 12),
+      repo: "garrytan/gstack",
+      pr: 19,
+      head: headWithGitlink,
+      base,
+    };
 
     // Cutoff at or after the PR commit builds cleanly and passes hygiene verification.
     const dest = join(makeTemp("unit-ok"), "u");
-    const built = buildUnitRepo({ unit, source: srcRoot, dest, cutoffIso: "2025-07-01T00:00:00Z" });
+    const built = buildUnitRepo({ unit: unitWithGitlink, source: srcRoot, dest, cutoffIso: "2025-07-01T00:00:00Z" });
     expect(verifyUnitRepoHygiene(dest, built, { cutoffIso: "2025-07-01T00:00:00Z" }).ok).toBe(true);
     expect(historyProblems(dest, built, { cutoffIso: "2025-07-01T00:00:00Z" })).toEqual([]);
 
@@ -294,9 +332,21 @@ describe("review unit repository hygiene integration", () => {
 });
 
 describe("keyless rig sandbox-hygiene probe and outbound internet kill verifier", () => {
-  test("sandboxHygieneProbe passes keyless against this repository", () => {
+  test("sandboxHygieneProbe and keylessRigProbes pass keyless against this repository and catch host-network drift", () => {
     const res = sandboxHygieneProbe();
     expect(res).toMatchObject({ id: "r6.sandbox-hygiene", requirement: "R6", pass: true });
+    expect(keylessRigProbes().map((p) => p.id)).toContain("r6.sandbox-hygiene");
+
+    // Synthetic repo whose src/trial/sandbox.ts uses "--network", "host" must be caught by verifyRepoOutboundKillSpecs.
+    const badRepo = makeTemp("bad-rig-spec");
+    mkdirSync(join(badRepo, "src", "trial"), { recursive: true });
+    writeFileSync(
+      join(badRepo, "src", "trial", "sandbox.ts"),
+      'const a = ["--network", "host", "--network", "none", "--network", o.network ?? "none"];\n',
+    );
+    const badCheck = verifyRepoOutboundKillSpecs(badRepo);
+    expect(badCheck.ok).toBe(false);
+    expect(badCheck.problems.some((p) => p.includes("forbidden host-network"))).toBe(true);
   });
 
   test("verifyOutboundInternetKillConfig passes --network none and isolated internal networks, and fails closed on leaks", () => {

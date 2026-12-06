@@ -11,7 +11,17 @@
 //    without regressing, mean cost/PR does not spike >20%, and p95 latency does not
 //    spike >20%.
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, resolve } from "node:path";
 import { canonical } from "../trial/cache.ts";
 
@@ -158,6 +168,7 @@ export function settleOvernightStep(
   budget: OvernightBudgetState,
   stepId: string,
   actualUsd: number,
+  opts?: { allowOverrun?: boolean },
 ): OvernightBudgetState {
   const existing = budget.reservations ?? {};
   if (!Object.hasOwn(existing, stepId)) {
@@ -170,7 +181,7 @@ export function settleOvernightStep(
   const capMicros = toMicros(budget.capUsd, "capUsd");
   const nextSpentMicros = spentMicros + actualMicros;
   const nextActiveMicros = Math.max(0, activeMicros - reservedMicros);
-  if (nextSpentMicros + nextActiveMicros > capMicros) {
+  if (!opts?.allowOverrun && nextSpentMicros + nextActiveMicros > capMicros) {
     throw new HillclimbGuardError(
       "settled overnight spend plus remaining reservations ($" +
         fromMicros(nextSpentMicros + nextActiveMicros).toFixed(2) +
@@ -1034,12 +1045,9 @@ function validateBudgetState(state: OvernightBudgetState): void {
       "overnight budget capUsd must be above $0 and at most $" + DEFAULT_OVERNIGHT_CAP_USD,
     );
   }
-  const capMicros = toMicros(state.capUsd, "capUsd");
-  const spentMicros = toMicros(state.spentUsd, "spentUsd");
+  toMicros(state.capUsd, "capUsd");
+  toMicros(state.spentUsd, "spentUsd");
   const activeMicros = toMicros(state.activeReservedUsd, "activeReservedUsd");
-  if (spentMicros + activeMicros > capMicros) {
-    throw new HillclimbGuardError("persisted overnight budget exceeds its cap");
-  }
   if (state.reservations !== undefined) {
     if (!state.reservations || typeof state.reservations !== "object" || Array.isArray(state.reservations)) {
       throw new HillclimbGuardError("persisted overnight budget reservations must be an object");
@@ -1097,6 +1105,85 @@ export function saveOvernightBudget(filePath: string, state: OvernightBudgetStat
   renameSync(tmp, full);
 }
 
+const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSync(ms: number): void {
+  Atomics.wait(SLEEP_BUFFER, 0, 0, Math.max(1, ms));
+}
+
+function isDeadLockOwner(lockPath: string, staleMs: number): boolean {
+  try {
+    const st = statSync(lockPath);
+    if (Date.now() - st.mtimeMs < staleMs) return false;
+    const parsed = JSON.parse(readFileSync(lockPath, "utf8")) as { pid?: unknown };
+    if (typeof parsed.pid !== "number" || !Number.isInteger(parsed.pid) || parsed.pid <= 0) return true;
+    try {
+      process.kill(parsed.pid, 0);
+      return false;
+    } catch (err) {
+      return (err as NodeJS.ErrnoException).code === "ESRCH";
+    }
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Serializes read-modify-write updates to a persisted overnight budget file across concurrent
+ * steps and processes via an exclusive O_CREAT|O_EXCL lockfile.
+ */
+export function withBudgetLock<T>(
+  filePath: string,
+  fn: () => T,
+  opts?: { timeoutMs?: number; staleMs?: number },
+): T {
+  const full = resolve(filePath);
+  const lockPath = full + ".lock";
+  const timeoutMs = opts?.timeoutMs ?? 5000;
+  const staleMs = opts?.staleMs ?? 30_000;
+  mkdirSync(dirname(full), { recursive: true });
+
+  const deadline = Date.now() + timeoutMs;
+  let acquired = false;
+  while (!acquired) {
+    try {
+      const fd = openSync(lockPath, "wx");
+      try {
+        writeFileSync(fd, JSON.stringify({ pid: process.pid, created_at: Date.now() }) + "\n", "utf8");
+      } finally {
+        closeSync(fd);
+      }
+      acquired = true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+        throw new HillclimbGuardError("failed acquiring overnight budget lock " + lockPath + ": " + (error as Error).message);
+      }
+      if (isDeadLockOwner(lockPath, staleMs)) {
+        try {
+          unlinkSync(lockPath);
+          continue;
+        } catch {
+          // Another waiter unlinked or replaced it; retry below.
+        }
+      }
+      if (Date.now() >= deadline) {
+        throw new HillclimbGuardError("timed out acquiring overnight budget lock " + lockPath);
+      }
+      sleepSync(10);
+    }
+  }
+
+  try {
+    return fn();
+  } finally {
+    try {
+      unlinkSync(lockPath);
+    } catch {
+      // Lock file already removed.
+    }
+  }
+}
+
 export interface GuardedHillclimbStepInput {
   budgetPath: string;
   stepId: string;
@@ -1118,22 +1205,47 @@ export interface GuardedHillclimbStepResult {
 
 /**
  * Executes one hill-climbing step under full persistent enforcement of a validated HillclimbTemplatePolicy:
- * checks holdout lock and single-knob diff, reserves reserve-inclusive worst-case spend on disk BEFORE
- * calling execute(), settles metered spend on disk after execution, and applies multi-metric auto-revert.
- * If execute() throws, the reservation stays persisted fail-closed until explicitly reconciled.
+ * checks holdout lock and single-knob diff, reserves reserve-inclusive worst-case spend on disk under an
+ * exclusive lockfile BEFORE calling execute(), re-loads and settles metered spend on disk under the lockfile
+ * after execution (persisting actual spend even on overrun before throwing E_HILLCLIMB_GUARD), and applies
+ * multi-metric auto-revert. If execute() throws, the reservation stays persisted fail-closed until reconciled.
  */
 export async function runGuardedHillclimbStep(input: GuardedHillclimbStepInput): Promise<GuardedHillclimbStepResult> {
   assertHoldoutUntouched(input.usedUnitIds, input.holdoutLock, {
     requireKnownDevUnits: input.requireKnownDevUnits,
   });
   const diff = checkSingleKnobDiff(input.diffSummary, toSingleKnobOptions(input.templatePolicy));
-  const loaded = loadOvernightBudget(input.budgetPath, input.templatePolicy.overnight_cap_usd);
-  const reserved = reserveOvernightStep(loaded, input.stepId, input.stepBudget);
-  saveOvernightBudget(input.budgetPath, reserved);
+
+  withBudgetLock(input.budgetPath, () => {
+    const loaded = loadOvernightBudget(input.budgetPath, input.templatePolicy.overnight_cap_usd);
+    const reserved = reserveOvernightStep(loaded, input.stepId, input.stepBudget);
+    saveOvernightBudget(input.budgetPath, reserved);
+  });
 
   const outcome = await input.execute();
-  const settled = settleOvernightStep(reserved, input.stepId, outcome.actualUsd);
-  saveOvernightBudget(input.budgetPath, settled);
+
+  let overrunMessage: string | null = null;
+  const settled = withBudgetLock(input.budgetPath, () => {
+    const current = loadOvernightBudget(input.budgetPath, input.templatePolicy.overnight_cap_usd);
+    const next = settleOvernightStep(current, input.stepId, outcome.actualUsd, { allowOverrun: true });
+    saveOvernightBudget(input.budgetPath, next);
+    const capMicros = toMicros(next.capUsd, "capUsd");
+    const totalMicros =
+      toMicros(next.spentUsd, "spentUsd") + toMicros(next.activeReservedUsd, "activeReservedUsd");
+    if (totalMicros > capMicros) {
+      overrunMessage =
+        "settled overnight spend plus remaining reservations ($" +
+        fromMicros(totalMicros).toFixed(2) +
+        ") exceeded the $" +
+        fromMicros(capMicros).toFixed(2) +
+        " overnight cap (recorded on disk; further steps blocked)";
+    }
+    return next;
+  });
+
+  if (overrunMessage) {
+    throw new HillclimbGuardError(overrunMessage);
+  }
 
   const decision = decideHillclimbStep(outcome.candidate, input.best, toDecisionPolicy(input.templatePolicy));
   return { budget: settled, diff, decision };

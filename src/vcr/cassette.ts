@@ -51,6 +51,39 @@ const SENSITIVE_KEY_EXACT = new Set([
   "private-key",
 ]);
 
+const NON_SECRET_KEYS = new Set([
+  "page_token",
+  "page-token",
+  "next_token",
+  "next-token",
+  "next_page_token",
+  "next-page-token",
+  "prev_token",
+  "prev-token",
+  "prev_page_token",
+  "prev-page-token",
+  "continuation_token",
+  "continuation-token",
+  "cursor_token",
+  "cursor-token",
+  "sync_token",
+  "sync-token",
+  "pagination_token",
+  "pagination-token",
+  "auth_required",
+  "auth-required",
+  "auth_type",
+  "auth-type",
+  "auth_mode",
+  "auth-mode",
+  "auth_method",
+  "auth-method",
+  "auth_scheme",
+  "auth-scheme",
+  "auth_provider",
+  "auth-provider",
+]);
+
 const SENSITIVE_KEY_PATTERN =
   /(?:(?:^|[_-])(?:api[_-]?key|auth(?:orization)?|cookie|secret|password|passwd|private[_-]?key|bearer)(?:$|[_-])|(?:^|[_-])token$)/i;
 
@@ -150,6 +183,7 @@ const sha256Hex = (data: string): string => createHash("sha256").update(data).di
 export function isSensitiveKey(name: string): boolean {
   const lower = name.trim().toLowerCase();
   if (!lower) return false;
+  if (NON_SECRET_KEYS.has(lower)) return false;
   if (SENSITIVE_KEY_EXACT.has(lower)) return true;
   return SENSITIVE_KEY_PATTERN.test(lower);
 }
@@ -170,21 +204,23 @@ export function canonicalJson(value: unknown): string {
   return JSON.stringify(String(value));
 }
 
-function scrubStringValue(value: string, sortQueryParams: boolean): string {
+function scrubStringValue(value: string, sortQueryParams: boolean): { value: string; changed: boolean } {
   let out = value;
+  let secretChanged = false;
   if (/^https?:\/\//i.test(out)) {
     try {
       const url = new URL(out);
       const kept: Array<[string, string]> = [];
-      let changed = false;
+      let urlSecretRemoved = false;
       for (const [k, v] of url.searchParams.entries()) {
         if (isSensitiveKey(k)) {
-          changed = true;
+          urlSecretRemoved = true;
           continue;
         }
         kept.push([k, v]);
       }
-      if (changed || (sortQueryParams && kept.length > 1)) {
+      if (urlSecretRemoved) secretChanged = true;
+      if (urlSecretRemoved || (sortQueryParams && kept.length > 1)) {
         if (sortQueryParams) {
           // Stable sort by key only so distinct keys canonicalize while repeated keys keep priority order.
           kept.sort((a, b) => a[0].localeCompare(b[0]));
@@ -202,14 +238,17 @@ function scrubStringValue(value: string, sortQueryParams: boolean): string {
     try {
       const parsed = JSON.parse(trimmed);
       if (parsed && typeof parsed === "object") {
-        const scrubbed = scrubValue(parsed, { lowercaseKeys: false, sortQueryParams: false });
-        return JSON.stringify(scrubbed);
+        const scrubbed = scrubValueTracked(parsed, { lowercaseKeys: false, sortQueryParams: false });
+        if (scrubbed.changed) {
+          return { value: JSON.stringify(scrubbed.value), changed: true };
+        }
+        return { value: out, changed: secretChanged };
       }
     } catch {
       // Not valid JSON; continue with form/header scrubbing.
     }
   }
-  if (/^[^=\s&]+=[^\s&]*(?:&[^=\s&]+=[^\s&]*)+$/.test(trimmed)) {
+  if (/^[^=&\s]+=[^&\r\n]*(?:&[^=&\s]+=[^&\r\n]*)*$/.test(trimmed)) {
     const params = new URLSearchParams(trimmed);
     const kept: Array<[string, string]> = [];
     let removed = false;
@@ -223,38 +262,64 @@ function scrubStringValue(value: string, sortQueryParams: boolean): string {
     if (removed) {
       const rebuilt = new URLSearchParams();
       for (const [k, v] of kept) rebuilt.append(k, v);
-      return rebuilt.toString();
+      return { value: rebuilt.toString(), changed: true };
     }
   }
-  return out.replace(RAW_SECRET_HEADER_LINE, "$1$2[REDACTED]");
+  const redacted = out.replace(RAW_SECRET_HEADER_LINE, "$1$2[REDACTED]");
+  if (redacted !== out) {
+    return { value: redacted, changed: true };
+  }
+  return { value: out, changed: secretChanged };
 }
 
-function scrubValue(value: unknown, opts: { lowercaseKeys: boolean; sortQueryParams: boolean }): unknown {
-  if (value === null || value === undefined) return null;
+function scrubValueTracked(
+  value: unknown,
+  opts: { lowercaseKeys: boolean; sortQueryParams: boolean },
+): { value: unknown; changed: boolean } {
+  if (value === null || value === undefined) return { value: null, changed: false };
   if (typeof value === "string") return scrubStringValue(value, opts.sortQueryParams);
-  if (typeof value === "number") return Number.isFinite(value) ? value : null;
-  if (typeof value === "boolean") return value;
+  if (typeof value === "number") return { value: Number.isFinite(value) ? value : null, changed: false };
+  if (typeof value === "boolean") return { value, changed: false };
   if (Array.isArray(value)) {
-    return value.map((item) => scrubValue(item, { lowercaseKeys: false, sortQueryParams: opts.sortQueryParams }));
+    let changed = false;
+    const items = value.map((item) => {
+      const child = scrubValueTracked(item, { lowercaseKeys: false, sortQueryParams: opts.sortQueryParams });
+      if (child.changed) changed = true;
+      return child.value;
+    });
+    return { value: items, changed };
   }
   if (typeof value === "object") {
     const src = value as Record<string, unknown>;
     const pairs: Array<[string, unknown]> = [];
+    let changed = false;
     for (const rawKey of Object.keys(src)) {
       const v = src[rawKey];
       if (v === undefined) continue;
-      if (isSensitiveKey(rawKey)) continue;
+      if (isSensitiveKey(rawKey)) {
+        changed = true;
+        continue;
+      }
       const key = opts.lowercaseKeys ? rawKey.toLowerCase() : rawKey;
-      if (isSensitiveKey(key)) continue;
+      if (isSensitiveKey(key)) {
+        changed = true;
+        continue;
+      }
       const childLowercase = key.toLowerCase() === "headers";
-      pairs.push([key, scrubValue(v, { lowercaseKeys: childLowercase, sortQueryParams: opts.sortQueryParams })]);
+      const child = scrubValueTracked(v, { lowercaseKeys: childLowercase, sortQueryParams: opts.sortQueryParams });
+      if (child.changed) changed = true;
+      pairs.push([key, child.value]);
     }
     pairs.sort((a, b) => a[0].localeCompare(b[0]));
     const out: Record<string, unknown> = {};
     for (const [k, v] of pairs) out[k] = v;
-    return out;
+    return { value: out, changed };
   }
-  return String(value);
+  return { value: String(value), changed: false };
+}
+
+function scrubValue(value: unknown, opts: { lowercaseKeys: boolean; sortQueryParams: boolean }): unknown {
+  return scrubValueTracked(value, opts).value;
 }
 
 /** Recursively strips sensitive keys and secret URL query parameters from any structured value. */
@@ -278,7 +343,7 @@ export function filterAllowedHeaders(
   for (const [rawKey, rawValue] of Object.entries(headers)) {
     const key = rawKey.trim().toLowerCase();
     if (!key || isSensitiveKey(key) || !allowed.has(key)) continue;
-    entries.push([key, scrubStringValue(String(rawValue), false)]);
+    entries.push([key, scrubStringValue(String(rawValue), false).value]);
   }
   entries.sort((a, b) => a[0].localeCompare(b[0]));
   const out: Record<string, string> = {};

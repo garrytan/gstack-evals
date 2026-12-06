@@ -299,6 +299,49 @@ describe("deterministic VCR cassette record and replay", () => {
     expect((await rep.execute({ tool: "raw.http", input: { url: "https://example.test/list?sort=date&sort=name", body: rawFormBody } })).body).toBe(r2.body);
   });
 
+  test("preserves pagination tokens and non-secret auth metadata, scrubs single-pair forms, and keeps clean JSON strings verbatim", async () => {
+    const cassettePath = join(makeTemp("vcr-edge"), "edge.jsonl");
+    const rec = createVcrCassette({ path: cassettePath, mode: "record" });
+
+    // Pagination tokens must produce distinct VCR keys and stay intact in responses.
+    const kPage1 = computeVcrKey({ tool: "search.pages", input: { q: "eval", page_token: "cursor-1" } });
+    const kPage2 = computeVcrKey({ tool: "search.pages", input: { q: "eval", page_token: "cursor-2" } });
+    expect(kPage1.request_sha256).not.toBe(kPage2.request_sha256);
+
+    const prettyCleanJson = '{\n  "z_first": 1,\n  "next_page_token": "cursor-2",\n  "auth_required": false,\n  "a_last": 2\n}';
+    const singlePairSecret = "vcr-single-pair-secret-999";
+    const singlePairForm = "api_" + "key=" + singlePairSecret;
+    const singlePairWithSpace = "tok" + "en=Bearer vcr-space-secret-888";
+
+    const recorded = await rec.execute(
+      {
+        tool: "search.pages",
+        input: { q: "eval", page_token: "cursor-1", body: singlePairForm, extra: singlePairWithSpace },
+      },
+      () => ({
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+        body: prettyCleanJson,
+        latency_ms: 11,
+      }),
+    );
+
+    // Clean JSON string body must remain byte-for-byte identical (whitespace and key order untouched).
+    expect(recorded.body).toBe(prettyCleanJson);
+    const disk = readFileSync(cassettePath, "utf8");
+    expect(disk).not.toContain(singlePairSecret);
+    expect(disk).not.toContain("vcr-space-secret-888");
+    expect(disk).toContain("next_page_token");
+    expect(disk).toContain("auth_required");
+
+    const rep = createVcrCassette({ path: cassettePath, mode: "replay" });
+    const replayed = await rep.execute({
+      tool: "search.pages",
+      input: { q: "eval", page_token: "cursor-1", body: "", extra: "" },
+    });
+    expect(replayed.body).toBe(prettyCleanJson);
+  });
+
   test("mode off passes directly to live without reading or creating a cassette, and corrupt cassettes fail closed on load", async () => {
     const dir = makeTemp("off");
     const untouched = join(dir, "never-created.jsonl");

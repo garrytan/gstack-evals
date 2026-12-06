@@ -492,4 +492,95 @@ describe("review false-blocker hill-climber template and composed gate", () => {
     expect(afterCrash.spentUsd).toBe(100);
     expect(afterCrash.activeReservedUsd).toBe(45);
   });
+
+  test("serializes overlapping concurrent runGuardedHillclimbStep updates and persists overrun spend fail-closed", async () => {
+    const filledPolicy = parseHillclimbTemplate({
+      ...template,
+      hillclimb: { ...template.hillclimb, overnight_cap_usd: 100, split_seed: "r149-concurrent-test-seed" },
+    });
+    const units = Array.from({ length: 20 }, (_, i) => "garrytan/gstack#" + (800 + i) + "@" + sha256("c" + i).slice(0, 12));
+    const split = lockHoldoutSplit(units, { holdoutFraction: filledPolicy.holdout_fraction, seed: filledPolicy.split_seed });
+    const budgetPath = join(makeTemp("concurrent"), "overnight-budget.json");
+
+    const best: HillclimbMetrics = {
+      primaryScore: 0.3133,
+      recall: 0.3333,
+      falseBlockersPerPr: 0.63,
+      meanCostPerPrUsd: 2.92,
+      p95LatencyMs: 60_000,
+    };
+
+    // Two overlapping steps reserve before either finishes; both settlements must be preserved on disk.
+    let releaseA!: () => void;
+    const gateA = new Promise<void>((resolve) => {
+      releaseA = resolve;
+    });
+    const pA = runGuardedHillclimbStep({
+      budgetPath,
+      stepId: "conc-a",
+      stepBudget: { worstCaseUsd: 35, reserveUsd: 5 },
+      templatePolicy: filledPolicy,
+      usedUnitIds: split.devUnitIds,
+      holdoutLock: split.lock,
+      diffSummary: { files: [{ path: "review/SKILL.md", added: 5, deleted: 2 }], knobs: 1 },
+      best,
+      execute: async () => {
+        await gateA;
+        return {
+          actualUsd: 22.5,
+          candidate: { primaryScore: 0.36, recall: 0.3333, falseBlockersPerPr: 0.4, meanCostPerPrUsd: 2.9, p95LatencyMs: 59_000 },
+        };
+      },
+    });
+    const pB = runGuardedHillclimbStep({
+      budgetPath,
+      stepId: "conc-b",
+      stepBudget: { worstCaseUsd: 35, reserveUsd: 5 },
+      templatePolicy: filledPolicy,
+      usedUnitIds: split.devUnitIds,
+      holdoutLock: split.lock,
+      diffSummary: { files: [{ path: "review/checklist.md", added: 4, deleted: 1 }], knobs: 1 },
+      best,
+      execute: async () => {
+        releaseA();
+        return {
+          actualUsd: 30.25,
+          candidate: { primaryScore: 0.37, recall: 0.3333, falseBlockersPerPr: 0.35, meanCostPerPrUsd: 2.9, p95LatencyMs: 58_000 },
+        };
+      },
+    });
+    await Promise.all([pA, pB]);
+
+    const afterConcurrent = loadOvernightBudget(budgetPath, 100);
+    expect(afterConcurrent.spentUsd).toBe(52.75);
+    expect(afterConcurrent.activeReservedUsd).toBe(0);
+    expect(afterConcurrent.reservations).toEqual({});
+
+    // A step whose actual spend overruns the $100 cap persists the true spend, releases its reservation,
+    // throws E_HILLCLIMB_GUARD, and blocks all subsequent steps.
+    await expect(
+      runGuardedHillclimbStep({
+        budgetPath,
+        stepId: "overrun-step",
+        stepBudget: { worstCaseUsd: 40, reserveUsd: 5 },
+        templatePolicy: filledPolicy,
+        usedUnitIds: split.devUnitIds,
+        holdoutLock: split.lock,
+        diffSummary: { files: [{ path: "review/SKILL.md", added: 3, deleted: 1 }], knobs: 1 },
+        best,
+        execute: async () => ({
+          actualUsd: 60,
+          candidate: { primaryScore: 0.4, recall: 0.3333, falseBlockersPerPr: 0.2, meanCostPerPrUsd: 2.8, p95LatencyMs: 55_000 },
+        }),
+      }),
+    ).rejects.toThrow(HillclimbGuardError);
+
+    const afterOverrun = loadOvernightBudget(budgetPath, 100);
+    expect(afterOverrun.spentUsd).toBe(112.75);
+    expect(afterOverrun.activeReservedUsd).toBe(0);
+    expect(afterOverrun.reservations).toEqual({});
+
+    // Even a $0 step is now blocked fail-closed because recorded spend exceeds the $100 cap.
+    expectGuardError(() => assertOvernightBudget(afterOverrun, { worstCaseUsd: 0 }), /exceeding the \$100\.00 overnight cap/);
+  });
 });

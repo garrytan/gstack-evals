@@ -366,7 +366,7 @@ export function verifyRepoOutboundKillSpecs(root: string = RIG_ROOT): { ok: bool
     if (!sandboxSrc.includes('"--network", o.network ?? "none"')) {
       problems.push("src/trial/sandbox.ts does not default agent containers to --network none");
     }
-    if (/"--network",s*"host"|--network=host|--net=host|"--privileged"/.test(sandboxSrc)) {
+    if (/"--network",\s*"host"|--network=host|--net=host|"--privileged"/.test(sandboxSrc)) {
       problems.push("src/trial/sandbox.ts contains forbidden host-network or privileged Docker flags");
     }
   }
@@ -480,4 +480,9 @@ export function sandboxHygieneProbe(opts: { root?: string; launchSpec?: Containe
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
+}
+
+/** Keyless R6 probes runnable without Docker or API keys (workflow secret scan + sandbox leak/egress hygiene). */
+export function keylessRigProbes(root: string = RIG_ROOT): ProbeResult[] {
+  return [workflowProbe(root), sandboxHygieneProbe({ root })];
 }

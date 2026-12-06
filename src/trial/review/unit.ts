@@ -19,7 +19,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { appendFileSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { auditSandboxRepo, SandboxHygieneError, type SandboxAuditResult } from "../../rig/sandbox-hygiene.ts";
+import { auditSandboxRepo, type SandboxAuditResult } from "../../rig/sandbox-hygiene.ts";
 import { dirTreeSha256 } from "../cache.ts";
 import { removeTree } from "../cleanup.ts";
 import { dockerRun, retainTree, type Retained, type Runner } from "../image.ts";
@@ -101,15 +101,17 @@ const unitAllowedRefs = (baseBranch: string, headBranch: string): string[] => [
 export function verifyUnitRepoHygiene(
   dir: string,
   repo: Pick<UnitRepo, "base_branch" | "head_branch">,
-  opts?: { cutoffIso?: string },
+  opts?: { cutoffIso?: string; skipUnreachableCheck?: boolean },
 ): SandboxAuditResult {
   return auditSandboxRepo(dir, {
     allowedRefs: unitAllowedRefs(repo.base_branch, repo.head_branch),
+    allowUninitializedGitlinks: true,
+    ...(opts?.skipUnreachableCheck ? { skipUnreachableCheck: true } : {}),
     ...(opts?.cutoffIso ? { cutoffIso: opts.cutoffIso } : {}),
   });
 }
 
-/** Builds the unit repository at dest (which must not exist) from a full local clone. Throws UnitError E_UNIT_REPO or SandboxHygieneError E_SANDBOX_HYGIENE. */
+/** Builds the unit repository at dest (which must not exist) from a full local clone. Throws UnitError E_UNIT_REPO. */
 export function buildUnitRepo(o: { unit: UnitRef; source: string; dest: string; baseBranch?: string; cutoffIso?: string }): UnitRepo {
   const { unit } = o;
   const baseBranch = o.baseBranch ?? DEFAULT_BRANCHES[unit.repo];
@@ -150,10 +152,11 @@ export function buildUnitRepo(o: { unit: UnitRef; source: string; dest: string; 
   appendFileSync(join(o.dest, ".git", "info", "exclude"), "\n" + STATE_EXCLUDE + "\n");
   const hygiene = auditSandboxRepo(o.dest, {
     allowedRefs: unitAllowedRefs(baseBranch!, headBranch),
+    allowUninitializedGitlinks: true,
     ...(o.cutoffIso ? { cutoffIso: o.cutoffIso } : {}),
   });
   if (!hygiene.ok) {
-    throw new SandboxHygieneError(hygiene.problems, "E_SANDBOX_HYGIENE: " + unit.id + ": " + hygiene.problems.join("; "));
+    throw new UnitError("E_UNIT_REPO", hygiene.problems.map((p) => unit.id + ": E_SANDBOX_HYGIENE: " + p));
   }
   return { unit: unit.id, dir: o.dest, head, base, merge_base: mergeBase, head_branch: headBranch, base_branch: baseBranch!, ancestry: { count: ancestry.length, sha256: sha(ancestry.join("\n")) }, diff_sha256: sha(diff.stdout), instructions: instructionDigests(o.dest) };
 }
@@ -200,7 +203,7 @@ export function historyProblems(dir: string, repo: UnitRepo, opts?: { cutoffIso?
   if (diff.status !== 0 || sha(diff.stdout) !== repo.diff_sha256) problems.push("git diff " + repo.base_branch + "...HEAD is not the unit's diff");
   const status = out(["status", "--porcelain"]);
   if (status) problems.push("the working tree is not clean: " + status.split("\n").slice(0, 5).join(", "));
-  const hygiene = verifyUnitRepoHygiene(dir, repo, opts);
+  const hygiene = verifyUnitRepoHygiene(dir, repo, { ...opts, skipUnreachableCheck: true });
   if (!hygiene.ok) {
     for (const problem of hygiene.problems) {
       const covered =

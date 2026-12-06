@@ -36,13 +36,18 @@ export interface SandboxHygieneOptions {
   /**
    * Action when HEAD or an ancestor of HEAD has a timestamp strictly after cutoffIso during
    * sanitizeSandboxRepo:
-   * - "orphan-collapse" (default when allowedRefs is empty): collapse HEAD's tree into a
-   *   single root commit timestamped at cutoffIso, then repack and prune prior history.
-   * - "fail": leave HEAD intact and fail closed with E_SANDBOX_HYGIENE.
+   * - "fail" (default, fail-closed): leave HEAD intact and throw E_SANDBOX_HYGIENE.
+   * - "orphan-collapse" (explicit opt-in; keeps HEAD's working tree): collapse HEAD's tree
+   *   into a single root commit timestamped at cutoffIso, then repack and prune prior history.
+   *   Use only when the checked-out working tree itself is verified pre-cutoff.
    */
   onPostCutoffHead?: "orphan-collapse" | "fail";
   /** Check for nested .git entries or submodule gitlinks inside the working tree (default true). */
   checkNestedGit?: boolean;
+  /** Allow uninitialized 160000 submodule gitlinks that have no populated .git directory or .git/modules on disk (default false). */
+  allowUninitializedGitlinks?: boolean;
+  /** Skip the git fsck --unreachable check when a caller already ran it (default false). */
+  skipUnreachableCheck?: boolean;
 }
 
 export interface PostCutoffCommit {
@@ -221,17 +226,34 @@ function resolveStandaloneRepo(repoDir: string): { ok: true; root: string; gitDi
   if (gitDir !== expectedGitDir || commonDir !== expectedGitDir) {
     return { ok: false, problem: "git directory (" + gitDir + ") or common dir (" + commonDir + ") escapes sandbox root " + realTarget };
   }
-  for (const sub of ["objects", "refs", "logs"]) {
-    const subPath = join(gitDir, sub);
-    const subStat = lstatSync(subPath, { throwIfNoEntry: false });
-    if (!subStat) continue;
-    if (subStat.isSymbolicLink()) {
-      return { ok: false, problem: ".git/" + sub + " is a symlink and may escape the sandbox" };
+  const verifyGitDirContained = (dir: string): string | null => {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch (error) {
+      return "unreadable directory inside .git: " + relative(gitDir, dir) + " (" + (error as Error).message + ")";
     }
-    const realSub = realpathSync(subPath);
-    if (realSub !== subPath && !realSub.startsWith(gitDir + "/")) {
-      return { ok: false, problem: ".git/" + sub + " resolves outside sandbox .git directory" };
+    for (const entry of entries) {
+      const full = join(dir, entry.name);
+      const st = lstatSync(full, { throwIfNoEntry: false });
+      if (!st) continue;
+      if (st.isSymbolicLink()) {
+        return ".git/" + relative(gitDir, full) + " is a symlink and may escape the sandbox";
+      }
+      if (st.isDirectory()) {
+        const realChild = realpathSync(full);
+        if (realChild !== gitDir && !realChild.startsWith(gitDir + "/")) {
+          return ".git/" + relative(gitDir, full) + " resolves outside sandbox .git directory";
+        }
+        const nestedErr = verifyGitDirContained(full);
+        if (nestedErr) return nestedErr;
+      }
     }
+    return null;
+  };
+  const containmentProblem = verifyGitDirContained(gitDir);
+  if (containmentProblem) {
+    return { ok: false, problem: containmentProblem };
   }
   return { ok: true, root: realTarget, gitDir };
 }
@@ -412,14 +434,16 @@ export function auditSandboxRepo(repoDir: string, opts: SandboxHygieneOptions = 
     problems.push(...walked.errors);
     const nested = new Set<string>(walked.paths);
     if (pathPresent(join(gitDir, "modules"))) nested.add(".git/modules");
-    const stage = runGit(root, ["ls-files", "--stage"], { readonly: true });
-    if (stage.status !== 0) {
-      problems.push("git ls-files --stage failed: " + firstErrorLine(stage.stderr));
-    } else {
-      for (const line of nonEmptyLines(stage.stdout)) {
-        if (line.startsWith("160000 ")) {
-          const tab = line.indexOf("\t");
-          if (tab !== -1) nested.add(line.slice(tab + 1));
+    if (!opts.allowUninitializedGitlinks) {
+      const stage = runGit(root, ["ls-files", "--stage"], { readonly: true });
+      if (stage.status !== 0) {
+        problems.push("git ls-files --stage failed: " + firstErrorLine(stage.stderr));
+      } else {
+        for (const line of nonEmptyLines(stage.stdout)) {
+          if (line.startsWith("160000 ")) {
+            const tab = line.indexOf("\t");
+            if (tab !== -1) nested.add(line.slice(tab + 1));
+          }
         }
       }
     }
@@ -429,13 +453,15 @@ export function auditSandboxRepo(repoDir: string, opts: SandboxHygieneOptions = 
     }
   }
 
-  const fsck = runGit(root, ["fsck", "--unreachable", "--no-reflogs", "--no-progress"], { readonly: true });
-  if (fsck.status !== 0) {
-    problems.push("git fsck failed: " + firstErrorLine(fsck.stderr));
-  } else {
-    const unreachable = nonEmptyLines(fsck.stdout).filter((l) => l.startsWith("unreachable "));
-    details.unreachableObjects = unreachable.length;
-    if (unreachable.length) problems.push(unreachable.length + " unreachable git object(s) present");
+  if (!opts.skipUnreachableCheck) {
+    const fsck = runGit(root, ["fsck", "--unreachable", "--no-reflogs", "--no-progress"], { readonly: true });
+    if (fsck.status !== 0) {
+      problems.push("git fsck failed: " + firstErrorLine(fsck.stderr));
+    } else {
+      const unreachable = nonEmptyLines(fsck.stdout).filter((l) => l.startsWith("unreachable "));
+      details.unreachableObjects = unreachable.length;
+      if (unreachable.length) problems.push(unreachable.length + " unreachable git object(s) present");
+    }
   }
 
   if (cutoffMs !== null) {
@@ -646,7 +672,7 @@ export function sanitizeSandboxRepo(repoDir: string, opts: SandboxHygieneOptions
       (c) => c.authorEpoch * 1000 > cutoffMs || c.committerEpoch * 1000 > cutoffMs,
     );
     if (hasReachablePostCutoff) {
-      const policy = opts.onPostCutoffHead ?? "orphan-collapse";
+      const policy = opts.onPostCutoffHead ?? "fail";
       const hasExtraAllowedRefs = (opts.allowedRefs?.length ?? 0) > 0;
       if (policy === "orphan-collapse" && !hasExtraAllowedRefs) {
         const treeOid = need(["rev-parse", "HEAD^{tree}"], "resolve HEAD tree");
