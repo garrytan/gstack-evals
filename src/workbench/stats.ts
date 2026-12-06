@@ -9,6 +9,7 @@ import {
   compareReliability,
   formatSliceMatrixMarkdown,
   summarizeReliability,
+  type EvalLane,
   type LaneClassification,
   type PairedReliabilityDelta,
   type RegressionGateThresholds,
@@ -187,6 +188,8 @@ export interface WorkbenchReliabilityOptions {
   seed?: number;
   /** Bootstrap draws (>= 1000). Defaults to DRAWS (4000). */
   draws?: number;
+  /** Optional pre-frozen per-task lane assignments for unbiased mixed-slice regression gating. */
+  taskLanes?: Readonly<Record<string, EvalLane>>;
   /** Optional regression-gate threshold overrides. */
   thresholds?: Partial<RegressionGateThresholds>;
 }
@@ -263,6 +266,7 @@ export function reliabilitySummary(
   const sliceMatrix = buildSliceMatrix(sliceRows, {
     controlArm,
     gateArms: [candidateArm],
+    taskLanes: options?.taskLanes,
     thresholds: options?.thresholds,
   });
 

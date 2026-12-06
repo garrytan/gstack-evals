@@ -346,20 +346,42 @@ describe("percentile, buildSliceMatrix, and formatSliceMatrixMarkdown", () => {
     expect(formatSliceMatrixMarkdown([])).toBe("No slice rows.\n");
   });
 
-  test("buildSliceMatrix gates reference-defined regression tasks inside mixed slices, pairs shared tasks, retains ungraded task denominators, and keeps ungraded spend", () => {
-    // 1. Mixed slice: stable has t_sat=100% and t_zero=0% (slice mean 50% < 95%). Candidate collapses t_sat -> must flag!
-    const mixed = buildSliceMatrix(
-      [
-        { task: "t_sat", arm: "stable", slice: "mix", passed: true, cost_usd: 1, wall_s: 10 },
-        { task: "t_zero", arm: "stable", slice: "mix", passed: false, cost_usd: 1, wall_s: 10 },
-        { task: "t_sat", arm: "candidate", slice: "mix", passed: false, cost_usd: 1, wall_s: 10 },
-        { task: "t_zero", arm: "candidate", slice: "mix", passed: false, cost_usd: 1, wall_s: 10 },
-      ],
-      { controlArm: "stable" },
-    );
-    expect(mixed.regression_gate!.status).toBe("fail");
-    expect(mixed.regression_gate!.passed).toBe(false);
-    expect(mixed.rows.find((r) => r.arm === "candidate")!.regression_flags.map((f) => f.kind)).toEqual(["pass_rate_drop"]);
+  test("buildSliceMatrix gates pre-frozen regression taskLanes without post-hoc selection bias, pairs shared tasks, retains ungraded task denominators, and keeps ungraded spend", () => {
+    // 1a. Mixed slice WITH pre-frozen taskLanes: t_sat is frozen as regression, t_zero as floor. Candidate collapses t_sat -> must flag!
+    const mixedRows: SliceTrialRow[] = [
+      { task: "t_sat", arm: "stable", slice: "mix", passed: true, cost_usd: 1, wall_s: 10 },
+      { task: "t_zero", arm: "stable", slice: "mix", passed: false, cost_usd: 1, wall_s: 10 },
+      { task: "t_sat", arm: "candidate", slice: "mix", passed: false, cost_usd: 1, wall_s: 10 },
+      { task: "t_zero", arm: "candidate", slice: "mix", passed: false, cost_usd: 1, wall_s: 10 },
+    ];
+    const mixedFrozen = buildSliceMatrix(mixedRows, {
+      controlArm: "stable",
+      taskLanes: { t_sat: "regression", t_zero: "floor" },
+    });
+    expect(mixedFrozen.regression_gate!.status).toBe("fail");
+    expect(mixedFrozen.regression_gate!.passed).toBe(false);
+    expect(mixedFrozen.rows.find((r) => r.arm === "candidate")!.regression_flags.map((f) => f.kind)).toEqual(["pass_rate_drop"]);
+
+    // 1b. Without pre-frozen taskLanes, identical null arms at p=0.80 (10 tasks x 3 trials/task) must NOT suffer regression-to-the-mean false alarms
+    let state = 20261206 >>> 0;
+    const nextRand = () => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), state | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    let falseFails = 0;
+    for (let w = 0; w < 200; w++) {
+      const simRows: SliceTrialRow[] = [];
+      for (let i = 0; i < 10; i++) {
+        for (let tr = 0; tr < 3; tr++) {
+          simRows.push({ task: "t" + i, arm: "stable", slice: "go", passed: nextRand() < 0.80, cost_usd: 0.5, wall_s: 10 });
+          simRows.push({ task: "t" + i, arm: "candidate", slice: "go", passed: nextRand() < 0.80, cost_usd: 0.5, wall_s: 10 });
+        }
+      }
+      if (buildSliceMatrix(simRows, { controlArm: "stable" }).regression_gate!.status === "fail") falseFails++;
+    }
+    expect(falseFails / 200).toBeLessThan(0.05);
 
     // 2. Unmatched task: stable graded only A=pass; candidate graded A=pass and B=fail -> shared delta is 0, no false flag
     const unmatched = buildSliceMatrix(

@@ -206,6 +206,17 @@ describe("weekly-stable additive R149 reliability, lanes, and slice matrix", () 
     })!;
     expect(overlap.wall_ms).toBe(30_000);
 
+    // Trailing unclosed proxy session (e.g. killed/timed out) must NOT truncate to the earlier session's close; falls back to agent_execution (22_000ms)
+    const unclosedTrail = claudeWeeklyRow(dir, {
+      part: "s390-1",
+      sessions: new Map([["t_wall_1", [
+        { ok_responses: 1, spent_micros: 200000, opened_at: "2026-12-06T00:00:00.000Z", closed_at: "2026-12-06T00:00:10.000Z" },
+        { ok_responses: 1, spent_micros: 280000, opened_at: "2026-12-06T00:00:12.000Z" },
+      ]]]),
+      home: "/root",
+    })!;
+    expect(unclosedTrail.wall_ms).toBe(22_000);
+
     // Without proxy closed_at, falls back strictly to agent_execution (22_000ms), never trial-level started_at/finished_at
     const fallbackAe = claudeWeeklyRow(dir, {
       part: "s390-1",
@@ -366,6 +377,32 @@ describe("weekly-stable additive R149 reliability, lanes, and slice matrix", () 
     // Unmetered $0 candidate row omitted from weekly slice mean cost (stays $0.50, not $0.40)
     const candSlice = rel.slice_matrix.find((x) => x.arm === "candidate")!;
     expect(candSlice.mean_cost_usd).toBeCloseTo(0.50, 12);
+  });
+
+  test("report lines and resultsMarkdown surface insufficient_data when candidate misses a regression slice", () => {
+    const tasks = ["g1", "g2"];
+    const strata = { g1: "go", g2: "go" };
+    const rows: WeeklyRow[] = tasks.flatMap((t) => [
+      ...[0, 1, 2].map(() => mkRow(t, "stable", true)),
+      mkRow(t, "none", true),
+    ]);
+    const r = reading({
+      rows,
+      run: tasks,
+      dropped: [],
+      seed: 1,
+      model: "opus",
+      taskSet: { record: "v2", area: "multilang-bugfix", strata, lookTasks: 1, maxDropped: 1, maxUngraded: { candidate: 6, stable: 6, none: 2 } },
+      incomplete: [],
+      flags: [],
+      stoppedAt: null,
+    });
+    expect(r.reliability.slice_matrix.regression_gate!.status).toBe("insufficient_data");
+    expect(r.reliability.slice_matrix.regression_gate!.passed).toBeNull();
+    const lines = formatWeeklyReliabilityLines(r);
+    expect(lines.some((l) => l.includes("regression gate: insufficient_data (unmeasured regression slices: go)"))).toBe(true);
+    const md = resultsMarkdown(rows, tasks, "t", ["opus"], { includeReliability: true, area: "multilang-bugfix", strata, seed: 1 });
+    expect(md).toContain("- Regression gate: insufficient_data (unmeasured regression slices: go)");
   });
 
   test("weeklyReliability handles empty kept task list gracefully", () => {

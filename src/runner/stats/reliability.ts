@@ -228,6 +228,12 @@ export interface BuildSliceMatrixOptions {
   arms?: readonly string[];
   /** Optional subset of non-control arms evaluated by the regression gate (defaults to all arms except controlArm). */
   gateArms?: readonly string[];
+  /**
+   * Pre-frozen per-task lane assignments (e.g. from a prior week or pinned manifest). When supplied, the regression
+   * gate evaluates each slice's pre-frozen regression-lane task subset without post-hoc selection bias. When omitted,
+   * the gate evaluates only whole slices whose control pass rate meets regression_min_pass_rate.
+   */
+  taskLanes?: Readonly<Record<string, EvalLane>>;
   /** Optional overrides for regression-gate thresholds. */
   thresholds?: Partial<RegressionGateThresholds>;
 }
@@ -884,10 +890,9 @@ export function buildSliceMatrix(
     const ctrlGradedTasks = ctrlDetail
       ? [...ctrlDetail.perTask.values()].filter((t) => t.pass_at_1 !== null).map((t) => t.task)
       : [];
-    const ctrlRegTasks = ctrlDetail
-      ? [...ctrlDetail.perTask.values()]
-          .filter((t) => t.pass_at_1 !== null && t.pass_at_1 >= thresholds.regression_min_pass_rate)
-          .map((t) => t.task)
+    const frozenTaskLanes = options?.taskLanes;
+    const ctrlFrozenRegTasks = frozenTaskLanes && ctrlDetail
+      ? ctrlGradedTasks.filter((t) => frozenTaskLanes[t] === "regression")
       : [];
 
     for (const arm of arms) {
@@ -929,37 +934,41 @@ export function buildSliceMatrix(
 
         const gated = arm !== controlArm && (!options?.gateArms || options.gateArms.includes(arm));
         if (gated) {
-          const ctrlWholeIsReg = ctrl.pass_at_1 !== null && ctrl.pass_at_1 >= thresholds.regression_min_pass_rate;
+          const ctrlWholeIsReg = !frozenTaskLanes && ctrl.pass_at_1 !== null && ctrl.pass_at_1 >= thresholds.regression_min_pass_rate;
           let refMetric: RegressionSliceMetric;
           let curMetric: RegressionSliceMetric;
 
-          if (ctrlWholeIsReg) {
-            const sharedRegCount = ctrlRegTasks.filter((t) => armGradedSet.has(t)).length;
-            const hasMeasuredReg = sharedGraded.length > 0 && (ctrlRegTasks.length === 0 || sharedRegCount > 0);
-            const evalTasks = hasMeasuredReg ? sharedGraded : ctrlGradedTasks;
-            const costTasks = sharedAll.length > 0 ? sharedAll : [...ctrlDetail.allTasks];
-            const cm = subsetMetrics(cellDetail, evalTasks);
-            const rm = subsetMetrics(ctrlDetail, evalTasks);
-            const cc = subsetMetrics(cellDetail, costTasks);
-            const rc = subsetMetrics(ctrlDetail, costTasks);
-            refMetric = { slice, lane: "regression", pass_at_1: rm.pass_at_1, mean_cost_usd: rc.mean_cost_usd, p95_latency_s: rc.p95_latency_s };
-            curMetric = { slice, arm, pass_at_1: hasMeasuredReg ? cm.pass_at_1 : null, mean_cost_usd: sharedAll.length > 0 ? cc.mean_cost_usd : null, p95_latency_s: sharedAll.length > 0 ? cc.p95_latency_s : null };
-          } else if (ctrlRegTasks.length > 0) {
-            const sharedReg = ctrlRegTasks.filter((t) => armGradedSet.has(t));
-            const sharedRegAll = ctrlRegTasks.filter((t) => cellDetail.allTasks.has(t));
-            const evalTasks = sharedReg.length > 0 ? sharedReg : ctrlRegTasks;
-            const costTasks = sharedRegAll.length > 0 ? sharedRegAll : ctrlRegTasks;
+          if (frozenTaskLanes && ctrlFrozenRegTasks.length > 0) {
+            const sharedReg = ctrlFrozenRegTasks.filter((t) => armGradedSet.has(t));
+            const sharedRegAll = ctrlFrozenRegTasks.filter((t) => cellDetail.allTasks.has(t));
+            const evalTasks = sharedReg.length > 0 ? sharedReg : ctrlFrozenRegTasks;
+            const costTasks = sharedRegAll.length > 0 ? sharedRegAll : ctrlFrozenRegTasks;
             const cm = subsetMetrics(cellDetail, evalTasks);
             const rm = subsetMetrics(ctrlDetail, evalTasks);
             const cc = subsetMetrics(cellDetail, costTasks);
             const rc = subsetMetrics(ctrlDetail, costTasks);
             refMetric = { slice, lane: "regression", pass_at_1: rm.pass_at_1, mean_cost_usd: rc.mean_cost_usd, p95_latency_s: rc.p95_latency_s };
             curMetric = { slice, arm, pass_at_1: sharedReg.length > 0 ? cm.pass_at_1 : null, mean_cost_usd: sharedRegAll.length > 0 ? cc.mean_cost_usd : null, p95_latency_s: sharedRegAll.length > 0 ? cc.p95_latency_s : null };
+          } else if (ctrlWholeIsReg) {
+            const evalTasks = sharedGraded.length > 0 ? sharedGraded : ctrlGradedTasks;
+            const costTasks = sharedAll.length > 0 ? sharedAll : [...ctrlDetail.allTasks];
+            const cm = subsetMetrics(cellDetail, evalTasks);
+            const rm = subsetMetrics(ctrlDetail, evalTasks);
+            const cc = subsetMetrics(cellDetail, costTasks);
+            const rc = subsetMetrics(ctrlDetail, costTasks);
+            refMetric = { slice, lane: "regression", pass_at_1: rm.pass_at_1, mean_cost_usd: rc.mean_cost_usd, p95_latency_s: rc.p95_latency_s };
+            curMetric = { slice, arm, pass_at_1: sharedGraded.length > 0 ? cm.pass_at_1 : null, mean_cost_usd: sharedAll.length > 0 ? cc.mean_cost_usd : null, p95_latency_s: sharedAll.length > 0 ? cc.p95_latency_s : null };
           } else {
             const evalTasks = sharedGraded.length > 0 ? sharedGraded : ctrlGradedTasks;
             const rm = subsetMetrics(ctrlDetail, evalTasks);
             const cm = subsetMetrics(cellDetail, evalTasks);
-            refMetric = { slice, pass_at_1: rm.pass_at_1, mean_cost_usd: rm.mean_cost_usd, p95_latency_s: rm.p95_latency_s };
+            refMetric = {
+              slice,
+              ...(frozenTaskLanes && rm.pass_at_1 !== null ? { lane: "capability" as const } : {}),
+              pass_at_1: rm.pass_at_1,
+              mean_cost_usd: rm.mean_cost_usd,
+              p95_latency_s: rm.p95_latency_s,
+            };
             curMetric = { slice, arm, pass_at_1: sharedGraded.length > 0 ? cm.pass_at_1 : null, mean_cost_usd: sharedAll.length > 0 ? curSharedSpend.mean_cost_usd : null, p95_latency_s: sharedAll.length > 0 ? curSharedSpend.p95_latency_s : null };
           }
 

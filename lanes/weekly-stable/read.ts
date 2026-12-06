@@ -73,19 +73,23 @@ function armEvent(dir: string, events = "usersim-events.jsonl"): string | null {
 }
 const readJson = (p: string) => { try { return JSON.parse(readFileSync(p, "utf8")); } catch { return null; } };
 const walk = (d: string): string[] => (existsSync(d) ? readdirSync(d).sort().flatMap((f) => (statSync(join(d, f)).isDirectory() ? walk(join(d, f)) : [join(d, f)])) : []);
-/** Agent execution wall time in ms: spans min(opened_at)..max(closed_at) across proxy sessions, or falls back strictly to agent_execution.started_at..finished_at (never outer trial setup/verifier timestamps). */
+/** Agent execution wall time in ms: spans min(opened_at)..max(closed_at) when every opened proxy session closed cleanly, or falls back strictly to agent_execution.started_at..finished_at (never truncating on an unclosed trailing session and never reading outer trial setup/verifier timestamps). */
 function sessionWallMs(sessions: any[], result: any): number | undefined {
   let minOpen = Infinity;
   let maxClose = -Infinity;
   let hasOpen = false;
-  let hasClose = false;
+  let anyUnclosed = false;
   for (const s of sessions) {
     const o = typeof s?.opened_at === "string" ? Date.parse(s.opened_at) : NaN;
     const c = typeof s?.closed_at === "string" ? Date.parse(s.closed_at) : NaN;
-    if (Number.isFinite(o)) { hasOpen = true; if (o < minOpen) minOpen = o; }
-    if (Number.isFinite(c)) { hasClose = true; if (c > maxClose) maxClose = c; }
+    if (Number.isFinite(o)) {
+      hasOpen = true;
+      if (o < minOpen) minOpen = o;
+      if (!Number.isFinite(c)) anyUnclosed = true;
+    }
+    if (Number.isFinite(c) && c > maxClose) maxClose = c;
   }
-  if (hasOpen && hasClose && maxClose >= minOpen) return maxClose - minOpen;
+  if (hasOpen && !anyUnclosed && Number.isFinite(maxClose) && maxClose >= minOpen) return maxClose - minOpen;
   const ae = result?.agent_execution;
   const rStart = typeof ae?.started_at === "string" ? Date.parse(ae.started_at) : NaN;
   const rEnd = typeof ae?.finished_at === "string" ? Date.parse(ae.finished_at) : NaN;
@@ -641,7 +645,16 @@ export function formatWeeklyReliabilityLines(r: Reading): string[] {
       lines.push("    " + line);
     }
   }
-  const gateFlags = rel.slice_matrix.regression_gate?.flags ?? [];
+  const gate = rel.slice_matrix.regression_gate;
+  if (gate && gate.status !== "pass") {
+    const unmeasured = gate.unmeasured_regression_slices.length
+      ? " (unmeasured regression slices: " + gate.unmeasured_regression_slices.join(", ") + ")"
+      : gate.checked_slices === 0
+        ? " (no control slices checked)"
+        : "";
+    lines.push("  regression gate: " + gate.status + unmeasured);
+  }
+  const gateFlags = gate?.flags ?? [];
   if (gateFlags.length) {
     lines.push("  regression gate flags: " + gateFlags.map((f) => f.message).join("; "));
   }
@@ -754,9 +767,18 @@ export function resultsMarkdown(
     out += "- pass^3: candidate " + fmtRelPct(rel.arms.candidate.pass_pow_3) + " vs stable " + fmtRelPct(rel.arms.stable.pass_pow_3) + "; delta " + fmtRelDelta(rel.paired.pass_pow_3) + "\n";
     out += "- Lanes (stable): regression>=95% " + c.regression + ", capability 40-70% " + c.capability + ", above_target " + c.above_target + ", below_target " + c.below_target + ", floor " + c.floor + " (total " + rel.lanes.total + ")\n\n";
     out += formatSliceMatrixMarkdown(rel.slice_matrix, { evalPlanSafe: true });
-    const gateFlags = rel.slice_matrix.regression_gate?.flags ?? [];
+    const gate = rel.slice_matrix.regression_gate;
+    if (gate && gate.status !== "pass") {
+      const unmeasured = gate.unmeasured_regression_slices.length
+        ? " (unmeasured regression slices: " + gate.unmeasured_regression_slices.join(", ") + ")"
+        : gate.checked_slices === 0
+          ? " (no control slices checked)"
+          : "";
+      out += "\n- Regression gate: " + gate.status + unmeasured + "\n";
+    }
+    const gateFlags = gate?.flags ?? [];
     if (gateFlags.length) {
-      out += "\n- Regression gate flags: " + gateFlags.map((f) => f.message).join("; ") + "\n";
+      out += (gate && gate.status !== "pass" ? "" : "\n") + "- Regression gate flags: " + gateFlags.map((f) => f.message).join("; ") + "\n";
     }
   }
   return out;
