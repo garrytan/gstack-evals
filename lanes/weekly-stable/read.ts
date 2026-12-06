@@ -73,8 +73,12 @@ function armEvent(dir: string, events = "usersim-events.jsonl"): string | null {
 }
 const readJson = (p: string) => { try { return JSON.parse(readFileSync(p, "utf8")); } catch { return null; } };
 const walk = (d: string): string[] => (existsSync(d) ? readdirSync(d).sort().flatMap((f) => (statSync(join(d, f)).isDirectory() ? walk(join(d, f)) : [join(d, f)])) : []);
-/** Agent execution wall time in ms: spans min(opened_at)..max(closed_at) when every opened proxy session closed cleanly, or falls back strictly to agent_execution.started_at..finished_at (never truncating on an unclosed trailing session and never reading outer trial setup/verifier timestamps). */
+/** Agent execution wall time in ms: prefers result.agent_execution.started_at..finished_at (authoritative full agent interval, never truncating if a trailing proxy session died before drain() appended to proxy-sessions.jsonl), else falls back to min(opened_at)..max(closed_at) when every opened proxy session closed cleanly; never reads outer trial setup/verifier timestamps. */
 function sessionWallMs(sessions: any[], result: any): number | undefined {
+  const ae = result?.agent_execution;
+  const rStart = typeof ae?.started_at === "string" ? Date.parse(ae.started_at) : NaN;
+  const rEnd = typeof ae?.finished_at === "string" ? Date.parse(ae.finished_at) : NaN;
+  if (Number.isFinite(rStart) && Number.isFinite(rEnd) && rEnd >= rStart) return rEnd - rStart;
   let minOpen = Infinity;
   let maxClose = -Infinity;
   let hasOpen = false;
@@ -90,10 +94,6 @@ function sessionWallMs(sessions: any[], result: any): number | undefined {
     if (Number.isFinite(c) && c > maxClose) maxClose = c;
   }
   if (hasOpen && !anyUnclosed && Number.isFinite(maxClose) && maxClose >= minOpen) return maxClose - minOpen;
-  const ae = result?.agent_execution;
-  const rStart = typeof ae?.started_at === "string" ? Date.parse(ae.started_at) : NaN;
-  const rEnd = typeof ae?.finished_at === "string" ? Date.parse(ae.finished_at) : NaN;
-  if (Number.isFinite(rStart) && Number.isFinite(rEnd) && rEnd >= rStart) return rEnd - rStart;
   return undefined;
 }
 const patchExportFailed = (summary: any): string | null => {
@@ -550,15 +550,25 @@ export function weeklyReliability(
   });
 
   const laneClass = classifyLanes(comp.control.per_task.map((t) => ({ task: t.task, pass_rate: t.pass_at_1 })));
-  const sliceRows: SliceTrialRow[] = [...candRows, ...stableRows, ...noneRows].map((r) => ({
+  const keptSet = new Set(kept);
+  const gone = replacedTrials(rows);
+  const armSet = new Set<string>(WEEKLY_ARM_NAMES);
+  const toSliceRow = (r: WeeklyRow, passed: boolean | null): SliceTrialRow => ({
     task: r.task,
     arm: r.arm,
     slice: opts.strata?.[r.task] ?? opts.area,
-    passed: r.pass,
+    passed,
     // Match costRatio() in weekly-stable: omit non-positive/unmetered $0 rows from weekly cost averages.
     cost_usd: r.cost_usd !== null && r.cost_usd > 0 ? r.cost_usd : null,
     wall_ms: r.wall_ms ?? null,
-  }));
+  });
+  const ungradedKeptRows = rows.filter(
+    (r) => keptSet.has(r.task) && r.outcome !== "graded" && !gone.has(r.trial) && armSet.has(r.arm),
+  );
+  const sliceRows: SliceTrialRow[] = [
+    ...[...candRows, ...stableRows, ...noneRows].map((r) => toSliceRow(r, r.pass)),
+    ...ungradedKeptRows.map((r) => toSliceRow(r, null)),
+  ];
   const sliceMatrix = buildSliceMatrix(sliceRows, { controlArm: "stable", arms: WEEKLY_ARM_NAMES, gateArms: ["candidate"] });
 
   return {
@@ -635,8 +645,8 @@ export function formatWeeklyReliabilityLines(r: Reading): string[] {
   const rel = r.reliability;
   const c = rel.lanes.counts;
   const lines = [
-    "  reliability (pass@1): candidate " + fmtRelPct(rel.arms.candidate.pass_at_1) + " vs stable " + fmtRelPct(rel.arms.stable.pass_at_1) + " (none " + fmtRelPct(rel.arms.none.pass_at_1) + "); delta " + fmtRelDelta(rel.paired.pass_at_1),
-    "  reliability (pass^3): candidate " + fmtRelPct(rel.arms.candidate.pass_pow_3) + " vs stable " + fmtRelPct(rel.arms.stable.pass_pow_3) + "; delta " + fmtRelDelta(rel.paired.pass_pow_3),
+    "  reliability (pass@1): candidate " + fmtRelPct(rel.arms.candidate.pass_at_1) + " (n=" + rel.arms.candidate.tasks + ") vs stable " + fmtRelPct(rel.arms.stable.pass_at_1) + " (n=" + rel.arms.stable.tasks + ") (none " + fmtRelPct(rel.arms.none.pass_at_1) + ", n=" + rel.arms.none.tasks + "); paired delta " + fmtRelDelta(rel.paired.pass_at_1),
+    "  reliability (pass^3): candidate " + fmtRelPct(rel.arms.candidate.pass_pow_3) + " (n=" + rel.arms.candidate.eligible_k_tasks + ") vs stable " + fmtRelPct(rel.arms.stable.pass_pow_3) + " (n=" + rel.arms.stable.eligible_k_tasks + "); paired delta " + fmtRelDelta(rel.paired.pass_pow_3),
     "  lanes (stable): regression>=95% " + c.regression + ", capability 40-70% " + c.capability + ", above_target " + c.above_target + ", below_target " + c.below_target + ", floor " + c.floor + " (total " + rel.lanes.total + ")",
   ];
   if (rel.slice_matrix.rows.length) {
@@ -763,8 +773,8 @@ export function resultsMarkdown(
     if (!rel.slice_matrix.rows.some((r) => r.trials > 0)) continue;
     const c = rel.lanes.counts;
     out += "\n## Reliability and Slice Matrix (" + MODELS[m].id + ")\n\n";
-    out += "- pass@1: candidate " + fmtRelPct(rel.arms.candidate.pass_at_1) + " vs stable " + fmtRelPct(rel.arms.stable.pass_at_1) + " (none " + fmtRelPct(rel.arms.none.pass_at_1) + "); delta " + fmtRelDelta(rel.paired.pass_at_1) + "\n";
-    out += "- pass^3: candidate " + fmtRelPct(rel.arms.candidate.pass_pow_3) + " vs stable " + fmtRelPct(rel.arms.stable.pass_pow_3) + "; delta " + fmtRelDelta(rel.paired.pass_pow_3) + "\n";
+    out += "- pass@1: candidate " + fmtRelPct(rel.arms.candidate.pass_at_1) + " (n=" + rel.arms.candidate.tasks + ") vs stable " + fmtRelPct(rel.arms.stable.pass_at_1) + " (n=" + rel.arms.stable.tasks + ") (none " + fmtRelPct(rel.arms.none.pass_at_1) + ", n=" + rel.arms.none.tasks + "); paired delta " + fmtRelDelta(rel.paired.pass_at_1) + "\n";
+    out += "- pass^3: candidate " + fmtRelPct(rel.arms.candidate.pass_pow_3) + " (n=" + rel.arms.candidate.eligible_k_tasks + ") vs stable " + fmtRelPct(rel.arms.stable.pass_pow_3) + " (n=" + rel.arms.stable.eligible_k_tasks + "); paired delta " + fmtRelDelta(rel.paired.pass_pow_3) + "\n";
     out += "- Lanes (stable): regression>=95% " + c.regression + ", capability 40-70% " + c.capability + ", above_target " + c.above_target + ", below_target " + c.below_target + ", floor " + c.floor + " (total " + rel.lanes.total + ")\n\n";
     out += formatSliceMatrixMarkdown(rel.slice_matrix, { evalPlanSafe: true });
     const gate = rel.slice_matrix.regression_gate;

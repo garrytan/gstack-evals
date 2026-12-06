@@ -237,7 +237,7 @@ export function reliabilitySummary(
     seenTrials.add(key);
   }
 
-  const toPassed = (v: number | null): boolean | null => (v === null ? null : v >= passThreshold);
+  const toPassed = (v: number | null): boolean | null => (v === null || !Number.isFinite(v) ? null : v >= passThreshold);
   const toTrials = (arm: ArmRole): ReliabilityTrial[] =>
     filtered.filter((s) => s.arm === arm).map((s) => ({ task: s.task, passed: toPassed(s.value) }));
 

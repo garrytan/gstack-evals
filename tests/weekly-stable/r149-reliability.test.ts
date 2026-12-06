@@ -131,7 +131,7 @@ describe("weekly-stable additive R149 reliability, lanes, and slice matrix", () 
 
     // Report lines format cleanly without em dashes
     const lines = formatWeeklyReliabilityLines(r);
-    expect(lines.some((l) => l.includes("reliability (pass^3): candidate 75.0% vs stable 50.0%"))).toBe(true);
+    expect(lines.some((l) => l.includes("reliability (pass^3): candidate 75.0% (n=12) vs stable 50.0% (n=12)"))).toBe(true);
     expect(lines.some((l) => l.includes("lanes (stable): regression>=95% 6, capability 40-70% 6"))).toBe(true);
     expect(lines.some((l) => l.includes("| go | candidate |"))).toBe(true);
     expect(lines.some((l) => l.includes("regression gate flags:"))).toBe(true);
@@ -161,7 +161,7 @@ describe("weekly-stable additive R149 reliability, lanes, and slice matrix", () 
     });
     expect(enriched.startsWith(legacy)).toBe(true);
     expect(enriched).toContain("## Reliability and Slice Matrix (" + MODELS.opus.id + ")");
-    expect(enriched).toContain("- pass^3: candidate 50.0% vs stable 50.0%");
+    expect(enriched).toContain("- pass^3: candidate 50.0% (n=4) vs stable 50.0% (n=4)");
     expect(enriched).toContain("- Lanes (stable): regression>=95% 2, capability 40-70% 0");
 
     // Verify eval-plan results --check invariants: no table data cell matches ZERO and no header matches /fail/i
@@ -195,7 +195,32 @@ describe("weekly-stable additive R149 reliability, lanes, and slice matrix", () 
     writeFileSync(join(ev, "sdk-messages.jsonl"), JSON.stringify({ type: "AssistantMessage", content: [{ type: "text", text: "ok" }] }) + "\n");
     writeFileSync(join(ev, "usersim-events.jsonl"), JSON.stringify({ event: "arm", tar_sha256: "tc" }) + "\n");
 
-    // Overlapping proxy sessions: main runs 00:00..00:30, short __env session opens at 00:05 and closes at 00:08 => span must be 30_000ms (max close - min open)
+    // Trailing session died before proxy.ts wrote drain() row: proxy-sessions.jsonl has only session 1 (10s),
+    // but agent_execution has the full 22s interval => must return 22_000ms (never truncated to 10_000ms).
+    const crashedTrail = claudeWeeklyRow(dir, {
+      part: "s390-1",
+      sessions: new Map([["t_wall_1", [
+        { ok_responses: 1, spent_micros: 200000, opened_at: "2026-12-06T00:00:00.000Z", closed_at: "2026-12-06T00:00:10.000Z" },
+      ]]]),
+      home: "/root",
+    })!;
+    expect(crashedTrail.wall_ms).toBe(22_000);
+
+    // Without proxy closed_at, still uses agent_execution (22_000ms), never outer trial started_at/finished_at (120s)
+    const fallbackAe = claudeWeeklyRow(dir, {
+      part: "s390-1",
+      sessions: new Map([["t_wall_1", [{ ok_responses: 1, spent_micros: 480000, opened_at: "2026-12-06T00:00:00.000Z" }]]]),
+      home: "/root",
+    })!;
+    expect(fallbackAe.wall_ms).toBe(22_000);
+
+    // When agent_execution is absent, overlapping closed proxy sessions span max(closed_at) - min(opened_at) = 30_000ms
+    writeFileSync(join(dir, "result.json"), JSON.stringify({
+      trial_name: "t_wall_1",
+      started_at: "2026-12-06T00:00:00.000Z",
+      finished_at: "2026-12-06T00:02:00.000Z",
+      verifier_result: { rewards: { reward: 1 } },
+    }));
     const overlap = claudeWeeklyRow(dir, {
       part: "s390-1",
       sessions: new Map([["t_wall_1", [
@@ -206,32 +231,7 @@ describe("weekly-stable additive R149 reliability, lanes, and slice matrix", () 
     })!;
     expect(overlap.wall_ms).toBe(30_000);
 
-    // Trailing unclosed proxy session (e.g. killed/timed out) must NOT truncate to the earlier session's close; falls back to agent_execution (22_000ms)
-    const unclosedTrail = claudeWeeklyRow(dir, {
-      part: "s390-1",
-      sessions: new Map([["t_wall_1", [
-        { ok_responses: 1, spent_micros: 200000, opened_at: "2026-12-06T00:00:00.000Z", closed_at: "2026-12-06T00:00:10.000Z" },
-        { ok_responses: 1, spent_micros: 280000, opened_at: "2026-12-06T00:00:12.000Z" },
-      ]]]),
-      home: "/root",
-    })!;
-    expect(unclosedTrail.wall_ms).toBe(22_000);
-
-    // Without proxy closed_at, falls back strictly to agent_execution (22_000ms), never trial-level started_at/finished_at
-    const fallbackAe = claudeWeeklyRow(dir, {
-      part: "s390-1",
-      sessions: new Map([["t_wall_1", [{ ok_responses: 1, spent_micros: 480000, opened_at: "2026-12-06T00:00:00.000Z" }]]]),
-      home: "/root",
-    })!;
-    expect(fallbackAe.wall_ms).toBe(22_000);
-
-    // With only outer trial timestamps (no proxy closed_at and no agent_execution), wall_ms stays omitted
-    writeFileSync(join(dir, "result.json"), JSON.stringify({
-      trial_name: "t_wall_1",
-      started_at: "2026-12-06T00:00:00.000Z",
-      finished_at: "2026-12-06T00:02:00.000Z",
-      verifier_result: { rewards: { reward: 1 } },
-    }));
+    // Without agent_execution and with an unclosed proxy row, wall_ms stays omitted (never reads outer trial timestamps)
     const noWall = claudeWeeklyRow(dir, {
       part: "s390-1",
       sessions: new Map([["t_wall_1", [{ ok_responses: 1, spent_micros: 480000, opened_at: "2026-12-06T00:00:00.000Z" }]]]),
@@ -324,7 +324,7 @@ describe("weekly-stable additive R149 reliability, lanes, and slice matrix", () 
     const resultsMd = readFileSync(join(outDir, "results.md"), "utf8");
     const weeklyJson = JSON.parse(readFileSync(join(outDir, "weekly.json"), "utf8"));
 
-    expect(reportTxt).toContain("reliability (pass^3): candidate 100.0% vs stable 50.0%");
+    expect(reportTxt).toContain("reliability (pass^3): candidate 100.0% (n=12) vs stable 50.0% (n=12); paired delta +50.0pp");
     expect(reportTxt).toContain("lanes (stable): regression>=95% 6, capability 40-70% 6");
     expect(reportTxt).toContain("| go | candidate |");
     expect(reportTxt).toContain("| rust | candidate |");
@@ -403,6 +403,50 @@ describe("weekly-stable additive R149 reliability, lanes, and slice matrix", () 
     expect(lines.some((l) => l.includes("regression gate: insufficient_data (unmeasured regression slices: go)"))).toBe(true);
     const md = resultsMarkdown(rows, tasks, "t", ["opus"], { includeReliability: true, area: "multilang-bugfix", strata, seed: 1 });
     expect(md).toContain("- Regression gate: insufficient_data (unmeasured regression slices: go)");
+  });
+
+  test("weeklyReliability retains ungraded kept-task spend and latency while keeping pass rates graded-only", () => {
+    const rows: WeeklyRow[] = [
+      ...[0, 1, 2].map(() => mkRow("t1", "stable", true, { cost_usd: 1.0, wall_ms: 10_000 })),
+      ...[0, 1, 2].map(() => mkRow("t1", "candidate", true, { cost_usd: 1.0, wall_ms: 10_000 })),
+      // Ungraded timeout/infra attempt on kept task t1 costs $100 and took 60s -> must trip cost and latency regression flags
+      mkRow("t1", "candidate", false, { outcome: "infra", cost_usd: 100.0, wall_ms: 60_000 }),
+      // Ungraded attempt on a dropped task outside kept must NOT affect kept slice spend
+      mkRow("dropped_task", "candidate", false, { outcome: "infra", cost_usd: 500.0, wall_ms: 90_000 }),
+      mkRow("t1", "none", true, { cost_usd: 0.5, wall_ms: 8_000 }),
+    ];
+    const rel = weeklyReliability(rows, ["t1"], { area: "go", seed: 1 });
+    expect(rel.arms.candidate.pass_at_1).toBe(1);
+    expect(rel.arms.candidate.pass_pow_3).toBe(1);
+    const candRow = rel.slice_matrix.rows.find((x) => x.arm === "candidate")!;
+    expect(candRow.mean_cost_usd).toBeCloseTo(25.75, 12);
+    expect(candRow.cost_ratio).toBeCloseTo(25.75, 12);
+    expect(candRow.p95_latency_ratio!).toBeGreaterThan(1.2);
+    expect(rel.slice_matrix.regression_gate!.status).toBe("fail");
+    expect(rel.slice_matrix.regression_gate!.flags.map((f) => f.kind).sort()).toEqual(["cost_spike", "latency_spike"]);
+
+    // Clean direction: without the ungraded spike attempt, gate passes cleanly
+    const cleanRel = weeklyReliability(
+      rows.filter((r) => r.outcome === "graded"),
+      ["t1"],
+      { area: "go", seed: 1 },
+    );
+    expect(cleanRel.slice_matrix.regression_gate!.status).toBe("pass");
+    expect(cleanRel.slice_matrix.rows.find((x) => x.arm === "candidate")!.cost_ratio).toBeCloseTo(1.0, 12);
+  });
+
+  test("formatWeeklyReliabilityLines labels marginal task denominators beside paired deltas", () => {
+    const rows: WeeklyRow[] = [
+      ...[0, 1, 2].map(() => mkRow("a", "stable", true, { cost_usd: 0.50 })),
+      ...[0, 1, 2].map(() => mkRow("a", "candidate", true, { cost_usd: 0.50 })),
+      ...[0, 1, 2].map(() => mkRow("b", "stable", false, { cost_usd: 0.50 })),
+      mkRow("b", "candidate", false, { cost_usd: 0.50 }),
+      mkRow("a", "none", true, { cost_usd: 0.30 }),
+      mkRow("b", "none", false, { cost_usd: 0.30 }),
+    ];
+    const r = reading({ rows, run: ["a", "b"], dropped: [], seed: 1, model: "opus", incomplete: [], flags: [], stoppedAt: null });
+    const lines = formatWeeklyReliabilityLines(r);
+    expect(lines[1]).toContain("candidate 100.0% (n=1) vs stable 50.0% (n=2); paired delta +0.0pp on 1 tasks");
   });
 
   test("weeklyReliability handles empty kept task list gracefully", () => {

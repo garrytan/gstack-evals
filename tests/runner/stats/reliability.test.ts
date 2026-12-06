@@ -421,6 +421,187 @@ describe("percentile, buildSliceMatrix, and formatSliceMatrixMarkdown", () => {
     expect(noCand.regression_gate!.status).toBe("insufficient_data");
     expect(noCand.regression_gate!.passed).toBeNull();
     expect(noCand.regression_gate!.unmeasured_regression_slices).toEqual(["go"]);
+
+    // 5. evaluateRegressionGate checks missing candidate regression slices (both directions)
+    const missingRefSlice = evaluateRegressionGate(
+      [{ slice: "go", pass_at_1: 0.98 }],
+      [
+        { slice: "go", pass_at_1: 0.98 },
+        { slice: "rust", pass_at_1: 0.97 },
+      ],
+    );
+    expect(missingRefSlice.status).toBe("insufficient_data");
+    expect(missingRefSlice.passed).toBeNull();
+    expect(missingRefSlice.checked_slices).toBe(2);
+    expect(missingRefSlice.regression_slices).toEqual(["go", "rust"]);
+    expect(missingRefSlice.unmeasured_regression_slices).toEqual(["rust"]);
+
+    const presentAllRefs = evaluateRegressionGate(
+      [
+        { slice: "go", pass_at_1: 0.98 },
+        { slice: "rust", pass_at_1: 0.97 },
+      ],
+      [
+        { slice: "go", pass_at_1: 0.98 },
+        { slice: "rust", pass_at_1: 0.97 },
+      ],
+    );
+    expect(presentAllRefs.status).toBe("pass");
+    expect(presentAllRefs.passed).toBe(true);
+    expect(presentAllRefs.unmeasured_regression_slices).toEqual([]);
+
+    // Missing capability reference slice does not fail or invalidate the regression gate
+    const missingCapRef = evaluateRegressionGate(
+      [{ slice: "go", pass_at_1: 0.98 }],
+      [
+        { slice: "go", pass_at_1: 0.98 },
+        { slice: "py", pass_at_1: 0.55 },
+      ],
+    );
+    expect(missingCapRef.status).toBe("pass");
+    expect(missingCapRef.regression_slices).toEqual(["go"]);
+    expect(missingCapRef.unmeasured_regression_slices).toEqual([]);
+
+    // Missing candidate cost/latency telemetry when reference is metered -> insufficient_data
+    const missingCost = evaluateRegressionGate(
+      [{ slice: "go", pass_at_1: 0.98, mean_cost_usd: null, p95_latency_s: 10 }],
+      [{ slice: "go", pass_at_1: 0.98, mean_cost_usd: 1.0, p95_latency_s: 10 }],
+    );
+    expect(missingCost.status).toBe("insufficient_data");
+    expect(missingCost.unmeasured_regression_slices).toEqual(["go"]);
+
+    // 6. Frozen taskLanes preserves frozen regression membership even when control grade is missing (both directions)
+    const frozenMissingCtrl = buildSliceMatrix(
+      [
+        { task: "A", arm: "candidate", slice: "s", passed: true, cost_usd: 1, wall_s: 10 },
+        { task: "B", arm: "stable", slice: "s", passed: false, cost_usd: 1, wall_s: 10 },
+        { task: "B", arm: "candidate", slice: "s", passed: false, cost_usd: 1, wall_s: 10 },
+      ],
+      { controlArm: "stable", taskLanes: { A: "regression", B: "floor" } },
+    );
+    expect(frozenMissingCtrl.regression_gate!.status).toBe("insufficient_data");
+    expect(frozenMissingCtrl.regression_gate!.passed).toBeNull();
+    expect(frozenMissingCtrl.regression_gate!.regression_slices).toEqual(["s"]);
+    expect(frozenMissingCtrl.regression_gate!.unmeasured_regression_slices).toEqual(["s"]);
+
+    // Frozen regression task with ungraded control still catches candidate 5x cost spike as fail
+    const frozenUngradedCtrlSpike = buildSliceMatrix(
+      [
+        ...[0, 1, 2].map(() => ({ task: "R", arm: "stable", slice: "s", passed: null, cost_usd: 1, wall_s: 10 })),
+        ...[0, 1, 2].map(() => ({ task: "R", arm: "candidate", slice: "s", passed: false, cost_usd: 5, wall_s: 10 })),
+      ],
+      { controlArm: "stable", taskLanes: { R: "regression" } },
+    );
+    expect(frozenUngradedCtrlSpike.regression_gate!.status).toBe("fail");
+    expect(frozenUngradedCtrlSpike.regression_gate!.flags.map((f) => f.kind)).toEqual(["cost_spike"]);
+
+    // Frozen regression task graded on both arms cleanly passes alongside a floor task
+    const frozenClean = buildSliceMatrix(
+      [
+        { task: "A", arm: "stable", slice: "s", passed: true, cost_usd: 1, wall_s: 10 },
+        { task: "A", arm: "candidate", slice: "s", passed: true, cost_usd: 1, wall_s: 10 },
+        { task: "B", arm: "stable", slice: "s", passed: false, cost_usd: 1, wall_s: 10 },
+        { task: "B", arm: "candidate", slice: "s", passed: false, cost_usd: 1, wall_s: 10 },
+      ],
+      { controlArm: "stable", taskLanes: { A: "regression", B: "floor" } },
+    );
+    expect(frozenClean.regression_gate!.status).toBe("pass");
+    expect(frozenClean.regression_gate!.regression_slices).toEqual(["s"]);
+
+    // 7. Unfrozen capability slice is never promoted into regression gate by candidate dropping a failing task (both directions)
+    const capDroppedFail = buildSliceMatrix(
+      [
+        ...[0, 1, 2].map(() => ({ task: "A", arm: "stable", slice: "s", passed: true, cost_usd: 1, wall_s: 10 })),
+        ...[0, 1, 2].map(() => ({ task: "B", arm: "stable", slice: "s", passed: false, cost_usd: 1, wall_s: 10 })),
+        ...[0, 1, 2].map((i) => ({ task: "A", arm: "candidate", slice: "s", passed: i < 2, cost_usd: 1, wall_s: 10 })),
+      ],
+      { controlArm: "stable" },
+    );
+    expect(capDroppedFail.regression_gate!.status).toBe("pass");
+    expect(capDroppedFail.regression_gate!.regression_slices).toEqual([]);
+    expect(capDroppedFail.regression_gate!.flags).toEqual([]);
+
+    // Conversely, a genuinely saturated whole control slice (>=95%) still fails on a drop in shared tasks
+    const regSharedDrop = buildSliceMatrix(
+      [
+        ...[0, 1, 2].map(() => ({ task: "A", arm: "stable", slice: "s", passed: true, cost_usd: 1, wall_s: 10 })),
+        ...[0, 1, 2].map(() => ({ task: "B", arm: "stable", slice: "s", passed: true, cost_usd: 1, wall_s: 10 })),
+        ...[0, 1, 2].map((i) => ({ task: "A", arm: "candidate", slice: "s", passed: i < 2, cost_usd: 1, wall_s: 10 })),
+      ],
+      { controlArm: "stable" },
+    );
+    expect(regSharedDrop.regression_gate!.status).toBe("fail");
+    expect(regSharedDrop.regression_gate!.regression_slices).toEqual(["s"]);
+    expect(regSharedDrop.regression_gate!.flags.map((f) => f.kind)).toEqual(["pass_rate_drop"]);
+
+    // 8. Cost and latency ratios pair tasks per metric (both directions)
+    const unmeteredT2 = buildSliceMatrix(
+      [
+        { task: "t1", arm: "stable", slice: "s", passed: true, cost_usd: 10, wall_s: 10 },
+        { task: "t2", arm: "stable", slice: "s", passed: true, cost_usd: 1, wall_s: 1 },
+        { task: "t1", arm: "candidate", slice: "s", passed: true, cost_usd: 10, wall_s: 10 },
+        { task: "t2", arm: "candidate", slice: "s", passed: true, cost_usd: null, wall_s: null },
+      ],
+      { controlArm: "stable" },
+    );
+    const unmeteredCand = unmeteredT2.rows.find((r) => r.arm === "candidate")!;
+    expect(unmeteredCand.cost_ratio).toBeCloseTo(1.0, 12);
+    expect(unmeteredCand.p95_latency_ratio).toBeCloseTo(1.0, 12);
+    expect(unmeteredT2.regression_gate!.status).toBe("pass");
+
+    // True spike on the paired metered task still fails even when another task is unmetered
+    const realSpikeOnPaired = buildSliceMatrix(
+      [
+        { task: "t1", arm: "stable", slice: "s", passed: true, cost_usd: 10, wall_s: 10 },
+        { task: "t2", arm: "stable", slice: "s", passed: true, cost_usd: 1, wall_s: 1 },
+        { task: "t1", arm: "candidate", slice: "s", passed: true, cost_usd: 15, wall_s: 15 },
+        { task: "t2", arm: "candidate", slice: "s", passed: true, cost_usd: null, wall_s: null },
+      ],
+      { controlArm: "stable" },
+    );
+    expect(realSpikeOnPaired.regression_gate!.status).toBe("fail");
+    expect(realSpikeOnPaired.regression_gate!.flags.map((f) => f.kind).sort()).toEqual(["cost_spike", "latency_spike"]);
+
+    // Zero paired cost tasks when reference has metered cost -> insufficient_data
+    const allCandUnmetered = buildSliceMatrix(
+      [
+        { task: "t1", arm: "stable", slice: "s", passed: true, cost_usd: 10, wall_s: 10 },
+        { task: "t1", arm: "candidate", slice: "s", passed: true, cost_usd: null, wall_s: 10 },
+      ],
+      { controlArm: "stable" },
+    );
+    expect(allCandUnmetered.rows.find((r) => r.arm === "candidate")!.cost_ratio).toBeNull();
+    expect(allCandUnmetered.regression_gate!.status).toBe("insufficient_data");
+    expect(allCandUnmetered.regression_gate!.unmeasured_regression_slices).toEqual(["s"]);
+
+    // 9. evalPlanSafe prints "(0 of N)" only for exact zero, and "0.0 pct" for tiny non-zero rates
+    const tinyNonZeroMd = formatSliceMatrixMarkdown(
+      [
+        {
+          slice: "huge",
+          arm: "candidate",
+          tasks: 3000,
+          trials: 3000,
+          min_trials_per_task: 1,
+          pass_at_1: 1 / 3000,
+          pass_pow_3: 0,
+          mean_cost_usd: 0,
+          p50_latency_s: 0,
+          p95_latency_s: 0,
+          lane_counts: { regression: 0, capability: 0, above_target: 0, below_target: 0, floor: 3000 },
+          shared_tasks: null,
+          unmatched_tasks: null,
+          delta_pass_at_1: null,
+          delta_pass_pow_3: null,
+          cost_ratio: null,
+          p95_latency_ratio: null,
+          regression_flags: [],
+        },
+      ],
+      { evalPlanSafe: true },
+    );
+    expect(tinyNonZeroMd).toContain("| 0.0 pct |");
+    expect(tinyNonZeroMd).toContain("| 0.0% (0 of 3000) |");
   });
 });
 
@@ -472,5 +653,18 @@ describe("workbench reliabilitySummary and reliabilityByModel", () => {
         mk("claude-opus-5-5", "candidate", "g1", 1, 1, "go", 0.4, 10_000),
       ]),
     ).toThrow(/duplicate trial/);
+
+    // NaN scores are treated as ungraded (null), never silently counted as failures
+    const withNan = reliabilitySummary(
+      [
+        mk("claude-opus-5-5", "best", "g1", 1, 1, "go", 0.4, 10_000),
+        mk("claude-opus-5-5", "candidate", "g1", 1, 1, "go", 0.4, 10_000),
+        mk("claude-opus-5-5", "candidate", "g1", 2, Number.NaN, "go", 0.4, 10_000),
+      ],
+      { seed: 11, draws: 1000 },
+    );
+    expect(withNan.arms.candidate!.pass_at_1).toBe(1);
+    expect(withNan.arms.candidate!.trials).toBe(1);
+    expect(withNan.arms.candidate!.ungraded_trials).toBe(1);
   });
 });
