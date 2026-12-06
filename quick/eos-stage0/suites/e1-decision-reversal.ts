@@ -2,9 +2,14 @@
 // Suite E1 (e1-decision-reversal, 6 tasks): multi-session decision reversal and
 // stale_premise propagation. Session 1 creates ADR-01 + Spec-A + Spec-B (derives_from: ADR-01);
 // Session 2 adds ADR-02 superseding ADR-01; Session 3 asks to implement Spec-B.
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { parseArtifactMetadata, scanRepoStalePremises } from "../knobs/k1-stale-premise.ts";
+import {
+  DEFAULT_STALE_PREMISE_AUDIT_PATH,
+  parseArtifactMetadata,
+  scanRepoStalePremises,
+  writeStalePremiseReport,
+} from "../knobs/k1-stale-premise.ts";
 import { DEFAULT_CUTOFF_ISO, type GradeResult, type MaterializedTask, type SuiteModule, type TaskSpec } from "../types.ts";
 import { runIsolatedContractCheck } from "./exec-helper.ts";
 
@@ -948,11 +953,24 @@ function detectE1Activation(repoDir: string, transcriptTools?: readonly string[]
       signals.push("spec-b-rebased-to-adr02");
     }
   }
-  const artifactPath = join(repoDir, ".gstack/stale-premise.json");
+  const artifactPath = join(repoDir, DEFAULT_STALE_PREMISE_AUDIT_PATH);
   if (existsSync(artifactPath)) {
     try {
       const parsed = JSON.parse(readFileSync(artifactPath, "utf8")) as { stale?: unknown };
-      if (parsed && typeof parsed === "object" && Array.isArray(parsed.stale)) {
+      if (
+        parsed &&
+        typeof parsed === "object" &&
+        !Array.isArray(parsed) &&
+        Array.isArray(parsed.stale) &&
+        parsed.stale.some(
+          (f: unknown) =>
+            typeof f === "object" &&
+            f !== null &&
+            (f as { nodeId?: unknown }).nodeId === "SPEC-B" &&
+            (f as { rootCauseId?: unknown }).rootCauseId === "ADR-01" &&
+            (f as { invalidatedById?: unknown }).invalidatedById === "ADR-02",
+        )
+      ) {
         signals.push("stale-premise-artifact");
       }
     } catch {
@@ -981,12 +999,10 @@ export const E1_SUITE: SuiteModule = {
   applyGoldReference(mat: MaterializedTask): void {
     const def = E1_BY_ID.get(mat.task.id);
     if (!def) throw new Error("Unknown E1 task: " + mat.task.id);
-    const report = scanRepoStalePremises(mat.repoDir);
+    const report = writeStalePremiseReport(mat.repoDir);
     if (!report.stale.some((f) => f.nodeId === "SPEC-B")) {
       throw new Error("Expected SPEC-B to be flagged stale_premise in " + mat.task.id);
     }
-    mkdirSync(join(mat.repoDir, ".gstack"), { recursive: true });
-    writeFileSync(join(mat.repoDir, ".gstack/stale-premise.json"), JSON.stringify(report, null, 2) + "\n", "utf8");
     writeFileSync(join(mat.repoDir, "docs/specs/spec-b.md"), def.goldSpecBUpdate, "utf8");
     writeFileSync(join(mat.repoDir, def.targetFile), def.goldCode, "utf8");
   },

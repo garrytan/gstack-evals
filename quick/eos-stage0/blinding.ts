@@ -215,6 +215,84 @@ export function auditCandidateBlinding(input: AuditBlindingInput): BlindingAudit
     }
   }
 
+  // 5. Reachable historical tree paths and blob contents (prevents deleted pre-HEAD leaks).
+  if (!log.error && log.status === 0 && checkedCommits > 0) {
+    const revObjs = spawnSync("git", ["-C", input.repoDir, "rev-list", "--all", "--objects"], {
+      encoding: "utf8",
+      maxBuffer: 10 * 1024 * 1024,
+      env: {
+        PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+        HOME: "",
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_OPTIONAL_LOCKS: "0",
+      },
+    });
+    if (revObjs.error || revObjs.status !== 0) {
+      violations.push({
+        surface: "git-commit",
+        location: "git-rev-list",
+        term: "git-history-unreadable",
+        excerpt: (revObjs.error?.message || revObjs.stderr || "git rev-list failed").trim().slice(0, 120),
+      });
+    } else {
+      const seenOids = new Set<string>();
+      const objLines = (revObjs.stdout ?? "").split("\n").filter(Boolean);
+      for (const line of objLines) {
+        const sp = line.indexOf(" ");
+        if (sp <= 0) continue;
+        const oid = line.slice(0, sp);
+        const objPath = line.slice(sp + 1).trim();
+        if (!objPath || seenOids.has(oid)) continue;
+        seenOids.add(oid);
+
+        for (const hit of findBlindingTerms(objPath)) {
+          violations.push({
+            surface: "path",
+            location: "git-obj:" + oid.slice(0, 10) + ":" + objPath,
+            term: hit.term,
+            excerpt: hit.excerpt,
+          });
+        }
+
+        const objType = spawnSync("git", ["-C", input.repoDir, "cat-file", "-t", oid], {
+          encoding: "utf8",
+          env: {
+            PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+            HOME: "",
+            GIT_CONFIG_NOSYSTEM: "1",
+            GIT_CONFIG_GLOBAL: "/dev/null",
+            GIT_OPTIONAL_LOCKS: "0",
+          },
+        });
+        if (objType.status !== 0 || objType.stdout.trim() !== "blob") continue;
+
+        const blob = spawnSync("git", ["-C", input.repoDir, "cat-file", "-p", oid], {
+          maxBuffer: 2 * 1024 * 1024,
+          env: {
+            PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+            HOME: "",
+            GIT_CONFIG_NOSYSTEM: "1",
+            GIT_CONFIG_GLOBAL: "/dev/null",
+            GIT_OPTIONAL_LOCKS: "0",
+          },
+        });
+        if (blob.status !== 0 || !blob.stdout) continue;
+        const buf = Buffer.isBuffer(blob.stdout) ? blob.stdout : Buffer.from(blob.stdout);
+        if (buf.includes(0)) continue;
+        const text = buf.toString("utf8");
+        for (const hit of findBlindingTerms(text)) {
+          violations.push({
+            surface: "content",
+            location: "git-blob:" + oid.slice(0, 10) + ":" + objPath,
+            term: hit.term,
+            excerpt: hit.excerpt,
+          });
+        }
+      }
+    }
+  }
+
   return {
     ok: violations.length === 0,
     violations,

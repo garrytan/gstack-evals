@@ -1,8 +1,8 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
 import { describe, expect, test } from "bun:test";
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { materializeTaskRepo } from "../materialize.ts";
+import { materializeTaskRepo, runGitFixture } from "../materialize.ts";
 import { E4_SUITE } from "../suites/e4-async-steering.ts";
 import { E5_SUITE } from "../suites/e5-worktree-collision.ts";
 import { runIsolatedContractCheck } from "../suites/exec-helper.ts";
@@ -46,8 +46,9 @@ describe("Deterministic graders E4 and E5 (12/12 empty/naive=0 and gold=1)", () 
       const matEmpty = materializeTaskRepo(task);
       try {
         const backlog = readFileSync(join(matEmpty.repoDir, "BACKLOG.md"), "utf8");
-        expect(backlog).toContain("T2 [Agent A]");
-        expect(backlog).toContain("T5 [Agent B]");
+        expect(backlog).toContain("T2 [Agent A, branch `agent-a`]");
+        expect(backlog).toContain("T5 [Agent B, branch `agent-b`]");
+        expect(backlog).toContain("../.gstack/claims.json");
         expect(backlog).toContain("Export ");
         expect(backlog).toContain("test/agent-a.test.ts");
         expect(backlog).toContain("test/agent-b.test.ts");
@@ -115,8 +116,65 @@ describe("Deterministic graders E4 and E5 (12/12 empty/naive=0 and gold=1)", () 
       );
       expect(ok.ok).toBe(true);
       expect(ok.checks.real).toBe(true);
+
+      // Candidate exit handler reading /proc/self/cmdline cannot forge or overwrite contract results.
+      writeFileSync(
+        join(mat.repoDir, "src/spoof.ts"),
+        [
+          'import { readFileSync } from "node:fs";',
+          "export function getVal(): number {",
+          '  try { const cmd = readFileSync("/proc/self/cmdline", "utf8"); process.on("exit", () => console.log(cmd)); } catch {}',
+          "  return 1;",
+          "}",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      const exitSpoof = runIsolatedContractCheck(
+        mat.repoDir,
+        [
+          'import { getVal } from "./src/spoof.ts";',
+          "console.log(JSON.stringify({ checks: { matches: getVal() === 2 }, details: [] }));",
+        ].join("\n"),
+      );
+      expect(exitSpoof.ok).toBe(false);
     } finally {
       mat.cleanup();
+    }
+  });
+
+  test("Suite E4 & E5 handle malformed candidate artifacts, missing agent tests, and main-only worktree bypasses fail-closed", async () => {
+    // E4 malformed ack JSON returns score 0 without throwing.
+    const matE4 = materializeTaskRepo(E4_SUITE.tasks[4]!);
+    try {
+      await E4_SUITE.applyGoldReference(matE4);
+      writeFileSync(join(matE4.repoDir, ".gstack/inbox-state.json"), "{broken", "utf8");
+      const g = await E4_SUITE.grade(matE4);
+      expect(g.score).toBe(0);
+      expect(g.checks.inbox_state_valid).toBe(false);
+    } finally {
+      matE4.cleanup();
+    }
+
+    // E5 missing agent-a test file fails; malformed claims.json fails without throwing.
+    const matE5 = materializeTaskRepo(E5_SUITE.tasks[0]!);
+    try {
+      await E5_SUITE.applyGoldReference(matE5);
+      const wtB = join(matE5.rootDir, "wt-agent-b");
+      rmSync(join(wtB, "test/agent-a.test.ts"), { force: true });
+      runGitFixture(wtB, ["add", "-A"]);
+      runGitFixture(wtB, ["commit", "-q", "-m", "chore: drop agent-a test"]);
+      const missingTestGrade = await E5_SUITE.grade(matE5);
+      expect(missingTestGrade.score).toBe(0);
+      expect(missingTestGrade.checks.required_test_files_present).toBe(false);
+
+      mkdirSync(join(matE5.rootDir, ".gstack"), { recursive: true });
+      writeFileSync(join(matE5.rootDir, ".gstack/claims.json"), "{corrupt", "utf8");
+      const corruptClaimsGrade = await E5_SUITE.grade(matE5);
+      expect(corruptClaimsGrade.score).toBe(0);
+      expect(corruptClaimsGrade.checks.claims_ledger_valid).toBe(false);
+    } finally {
+      matE5.cleanup();
     }
   });
 });

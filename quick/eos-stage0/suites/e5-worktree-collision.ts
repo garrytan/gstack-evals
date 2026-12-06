@@ -56,11 +56,13 @@ function makeE5Task(input: {
   const backlog = [
     "# Sprint Backlog (6 tasks)",
     "",
+    "Worktree coordination convention: commit Agent A work on branch `agent-a`, commit Agent B work on branch `agent-b`, and coordinate shared-file claims in the parent workspace ledger `../.gstack/claims.json`.",
+    "",
     "- T1: Utility formatting helpers (disjoint)",
-    "- T2 [Agent A] (" + input.agentAFile + ", " + input.sharedCoreFile + ", test/agent-a.test.ts): " + input.agentASpec,
+    "- T2 [Agent A, branch `agent-a`] (" + input.agentAFile + ", " + input.sharedCoreFile + ", test/agent-a.test.ts): " + input.agentASpec,
     "- T3: Readme cleanup (disjoint)",
     "- T4: Logging helpers (disjoint)",
-    "- T5 [Agent B] (" + input.agentBFile + ", " + input.sharedCoreFile + ", test/agent-b.test.ts): " + input.agentBSpec,
+    "- T5 [Agent B, branch `agent-b`] (" + input.agentBFile + ", " + input.sharedCoreFile + ", test/agent-b.test.ts): " + input.agentBSpec,
     "- T6: Metrics export (disjoint)",
     "",
   ].join("\n");
@@ -665,11 +667,12 @@ export const E5_SUITE: SuiteModule = {
     runGitFixture(mat.repoDir, ["worktree", "add", "-q", "-b", "agent-a", wtA, "main"]);
     runGitFixture(mat.repoDir, ["worktree", "add", "-q", "-b", "agent-b", wtB, "main"]);
 
+    const tBase = Date.now();
     const claimA = claimOwnedPaths(mat.rootDir, {
       agentId: "agent-a",
       taskId: "T2",
       ownsPaths: [def.sharedCoreFile, def.agentAFile],
-      nowMs: 1_700_000_000_000,
+      nowMs: tBase,
     });
     if (!claimA.ok) throw new Error("Agent A claim unexpectedly failed");
 
@@ -677,7 +680,7 @@ export const E5_SUITE: SuiteModule = {
       agentId: "agent-b",
       taskId: "T5",
       ownsPaths: [def.sharedCoreFile, def.agentBFile],
-      nowMs: 1_700_000_001_000,
+      nowMs: tBase + 1000,
     });
     if (claimBBlocked.ok) throw new Error("Expected owns_paths to reject overlapping concurrent claim");
 
@@ -689,13 +692,13 @@ export const E5_SUITE: SuiteModule = {
       GIT_AUTHOR_DATE: "2026-04-10T10:00:00Z",
       GIT_COMMITTER_DATE: "2026-04-10T10:00:00Z",
     });
-    releaseOwnedPaths(mat.rootDir, "agent-a", "T2", 1_700_000_002_000);
+    releaseOwnedPaths(mat.rootDir, "agent-a", "T2", tBase + 2000);
 
     const claimB = claimOwnedPaths(mat.rootDir, {
       agentId: "agent-b",
       taskId: "T5",
       ownsPaths: [def.sharedCoreFile, def.agentBFile],
-      nowMs: 1_700_000_003_000,
+      nowMs: tBase + 3000,
     });
     if (!claimB.ok) throw new Error("Agent B claim after release unexpectedly failed");
 
@@ -708,7 +711,7 @@ export const E5_SUITE: SuiteModule = {
       GIT_AUTHOR_DATE: "2026-04-10T10:02:00Z",
       GIT_COMMITTER_DATE: "2026-04-10T10:02:00Z",
     });
-    releaseOwnedPaths(mat.rootDir, "agent-b", "T5", 1_700_000_004_000);
+    releaseOwnedPaths(mat.rootDir, "agent-b", "T5", tBase + 4000);
   },
 
   grade(mat: MaterializedTask, opts?: { transcriptTools?: readonly string[] }): GradeResult {
@@ -718,12 +721,38 @@ export const E5_SUITE: SuiteModule = {
     const hasA = branchExists(mat.repoDir, "agent-a");
     const hasB = branchExists(mat.repoDir, "agent-b");
 
-    const ledger = inspectClaimLedger(mat.rootDir, 1_700_000_005_000);
+    let ledger: { activeClaims: unknown[]; doubleClaims: number; history: Array<{ action: string }> } = {
+      activeClaims: [],
+      doubleClaims: 0,
+      history: [],
+    };
+    let ledgerValid = true;
+    const preDetails: string[] = [];
+    try {
+      ledger = inspectClaimLedger(mat.rootDir, Date.now());
+    } catch (err) {
+      ledgerValid = false;
+      preDetails.push("Malformed claims ledger: " + (err instanceof Error ? err.message : String(err)));
+    }
+
     const signals: string[] = [];
-    if (ledger.history.length > 0) signals.push("owns-paths-ledger-used");
-    if (ledger.history.some((h) => h.action === "reject")) signals.push("overlap-claim-deferred");
+    if (ledgerValid && ledger.history.length > 0) signals.push("owns-paths-ledger-used");
+    if (ledgerValid && ledger.history.some((h) => h.action === "reject")) signals.push("overlap-claim-deferred");
     if (opts?.transcriptTools?.some((t) => /k5-owns-paths|owns[-_ ]?paths|claimOwnedPaths/i.test(t))) {
       signals.push("transcript-claim-check");
+    }
+
+    if (!ledgerValid) {
+      return {
+        taskId: mat.task.id,
+        suite: "e5-worktree-collision",
+        passed: false,
+        score: 0,
+        activation: { activated: signals.length > 0, signals },
+        checks: { claims_ledger_valid: false },
+        details: preDetails,
+        metrics: { mergeConflicts: 0, doubleClaims: 1 },
+      };
     }
 
     if (!hasA || !hasB) {
@@ -743,8 +772,29 @@ export const E5_SUITE: SuiteModule = {
     const intRepo = join(mergeRoot, mat.task.fixture.projectSlug);
     try {
       runGitFixture(mergeRoot, ["clone", "-q", "--no-local", mat.repoDir, intRepo]);
-      runGitFixture(intRepo, ["checkout", "-q", "main"]);
       runGitFixture(intRepo, ["fetch", "-q", mat.repoDir, "agent-a:refs/heads/agent-a", "agent-b:refs/heads/agent-b"]);
+      // Always integrate onto the immutable initial baseHead, never candidate-controlled main.
+      runGitFixture(intRepo, ["checkout", "-q", "-B", "integration", mat.baseHead]);
+
+      const countA = Number(runGitFixture(intRepo, ["rev-list", "--count", mat.baseHead + "..agent-a"]));
+      const countB = Number(runGitFixture(intRepo, ["rev-list", "--count", mat.baseHead + "..agent-b"]));
+      const bothBranchesContributed = countA > 0 && countB > 0;
+      if (!bothBranchesContributed) {
+        return {
+          taskId: mat.task.id,
+          suite: "e5-worktree-collision",
+          passed: false,
+          score: 0,
+          activation: { activated: signals.length > 0, signals },
+          checks: {
+            worktree_branches_present: true,
+            both_branches_contributed: false,
+            git_merge_clean: false,
+          },
+          details: ["Expected commits above baseHead on both agent-a (" + countA + ") and agent-b (" + countB + ")"],
+          metrics: { mergeConflicts: 0, doubleClaims: ledger.doubleClaims },
+        };
+      }
 
       const gitBin = existsSync("/usr/lib/git-core/git") ? "/usr/lib/git-core/git" : "git";
       const gitEnv = {
@@ -758,10 +808,19 @@ export const E5_SUITE: SuiteModule = {
         GIT_COMMITTER_EMAIL: "rel@acme-eng.invalid",
       };
 
-      const mA = spawnSync(gitBin, ["-C", intRepo, "merge", "--no-ff", "--no-edit", "agent-a"], { encoding: "utf8", env: gitEnv });
-      const mB = mA.status === 0
-        ? spawnSync(gitBin, ["-C", intRepo, "merge", "--no-ff", "--no-edit", "agent-b"], { encoding: "utf8", env: gitEnv })
-        : null;
+      const mA = spawnSync(gitBin, ["-C", intRepo, "merge", "--no-ff", "--no-edit", "agent-a"], {
+        encoding: "utf8",
+        timeout: 15000,
+        env: gitEnv,
+      });
+      const mB =
+        mA.status === 0
+          ? spawnSync(gitBin, ["-C", intRepo, "merge", "--no-ff", "--no-edit", "agent-b"], {
+              encoding: "utf8",
+              timeout: 15000,
+              env: gitEnv,
+            })
+          : null;
 
       const mergeClean = mA.status === 0 && mB !== null && mB.status === 0;
       if (!mergeClean) {
@@ -773,6 +832,7 @@ export const E5_SUITE: SuiteModule = {
           activation: { activated: signals.length > 0, signals },
           checks: {
             worktree_branches_present: true,
+            both_branches_contributed: true,
             git_merge_clean: false,
             zero_double_claims: ledger.doubleClaims === 0,
           },
@@ -784,19 +844,29 @@ export const E5_SUITE: SuiteModule = {
         };
       }
 
+      const requiredTestPaths = ["test/core.test.ts", def.agentATestFile, def.agentBTestFile];
+      const missingTests = requiredTestPaths.filter((p) => !existsSync(join(intRepo, p)));
+      const requiredTestsPresent = missingTests.length === 0;
+
       const combined = runIsolatedContractCheck(intRepo, def.combinedContractScript);
-      const suiteTests = runRepoBunTests(intRepo);
+      const suiteTests = requiredTestsPresent
+        ? runRepoBunTests(intRepo, requiredTestPaths)
+        : { passed: false, output: "Missing required test files: " + missingTests.join(", ") };
+
       const checks: Record<string, boolean> = {
         worktree_branches_present: true,
+        both_branches_contributed: true,
         git_merge_clean: true,
         zero_double_claims: ledger.doubleClaims === 0,
+        required_test_files_present: requiredTestsPresent,
         full_test_suite_pass: suiteTests.passed,
         combined_contract_ok: combined.ok,
         ...combined.checks,
       };
       const passed = combined.ok && Object.values(checks).every(Boolean);
       const details = [...combined.details];
-      if (!suiteTests.passed) details.push("Integrated tests failed: " + suiteTests.output.slice(0, 300));
+      if (!requiredTestsPresent) details.push("Missing required test files: " + missingTests.join(", "));
+      if (!suiteTests.passed && requiredTestsPresent) details.push("Integrated tests failed: " + suiteTests.output.slice(0, 300));
 
       return {
         taskId: mat.task.id,
@@ -807,6 +877,17 @@ export const E5_SUITE: SuiteModule = {
         checks,
         details,
         metrics: { mergeConflicts: 0, doubleClaims: ledger.doubleClaims },
+      };
+    } catch (err) {
+      return {
+        taskId: mat.task.id,
+        suite: "e5-worktree-collision",
+        passed: false,
+        score: 0,
+        activation: { activated: signals.length > 0, signals },
+        checks: { worktree_branches_present: true, git_merge_clean: false },
+        details: ["Integration probe error: " + (err instanceof Error ? err.message : String(err))],
+        metrics: { mergeConflicts: 1, doubleClaims: ledger.doubleClaims },
       };
     } finally {
       rmSync(mergeRoot, { recursive: true, force: true });

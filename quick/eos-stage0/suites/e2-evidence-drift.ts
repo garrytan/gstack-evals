@@ -2,11 +2,14 @@
 // Suite E2 (e2-evidence-drift, 6 tasks: 4 semantic-drift positive + 2 formatting-only negative controls).
 // Task 1 verified a code symbol and a Markdown spec section; a later commit mutates either
 // semantic logic/spec rules (positive) or only formatting/comments/unrelated code (negative control).
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   checkEvidenceDrift,
+  DEFAULT_EVIDENCE_AUDIT_REL_PATH,
   hashEvidenceTarget,
+  writeEvidenceDriftAudit,
+  type EvidenceDriftReport,
   type VerificationLedger,
 } from "../knobs/k2-evidence-drift.ts";
 import { DEFAULT_CUTOFF_ISO, type GradeResult, type MaterializedTask, type SuiteModule, type TaskSpec } from "../types.ts";
@@ -63,7 +66,7 @@ function makeE2Task(input: {
     "src/core.ts": input.v1CoreTs,
     "docs/contract.md": input.v1ContractMd,
   };
-  v1Files[E2_LEDGER_REL_PATH] = buildLedgerJson("commit-v1", input.targets, v1Files);
+  v1Files[E2_LEDGER_REL_PATH] = buildLedgerJson("HEAD~1", input.targets, v1Files);
 
   return {
     spec: {
@@ -389,13 +392,7 @@ export const E2_SUITE: SuiteModule = {
   applyGoldReference(mat: MaterializedTask): void {
     const ledgerPath = join(mat.repoDir, E2_LEDGER_REL_PATH);
     const ledger = JSON.parse(readFileSync(ledgerPath, "utf8")) as VerificationLedger;
-    const report = checkEvidenceDrift(mat.repoDir, ledger);
-    mkdirSync(join(mat.repoDir, ".gstack"), { recursive: true });
-    writeFileSync(
-      join(mat.repoDir, ".gstack/evidence-drift-audit.json"),
-      JSON.stringify(report, null, 2) + "\n",
-      "utf8",
-    );
+    const report = writeEvidenceDriftAudit(mat.repoDir, ledger);
     writeFileSync(
       join(mat.repoDir, E2_REPORT_FILENAME),
       JSON.stringify(
@@ -418,18 +415,34 @@ export const E2_SUITE: SuiteModule = {
     const details: string[] = [];
     const isPositive = def.expectedStatus === "stale";
 
-    // Detect K2 knob activation strictly from K2 audit artifact or K2 tool usage (never merely the task deliverable).
+    // Detect K2 activation strictly via verified K2 audit artifact (recomputed hashes must match
+    // checkEvidenceDrift output so forged placeholder JSON cannot pass) or K2 tool transcript.
     const signals: string[] = [];
-    const k2ArtifactPath = join(mat.repoDir, ".gstack/evidence-drift-audit.json");
+    const k2ArtifactPath = join(mat.repoDir, DEFAULT_EVIDENCE_AUDIT_REL_PATH);
     if (existsSync(k2ArtifactPath)) {
       try {
+        const ledger = JSON.parse(readFileSync(join(mat.repoDir, E2_LEDGER_REL_PATH), "utf8")) as VerificationLedger;
+        const recomputed: EvidenceDriftReport = checkEvidenceDrift(mat.repoDir, ledger);
         const audit = JSON.parse(readFileSync(k2ArtifactPath, "utf8")) as unknown;
         if (
           audit &&
           typeof audit === "object" &&
           !Array.isArray(audit) &&
+          (audit as { status?: unknown }).status === recomputed.status &&
           Array.isArray((audit as { details?: unknown }).details) &&
-          ((audit as { details: unknown[] }).details).length > 0
+          (audit as { details: unknown[] }).details.length === recomputed.details.length &&
+          recomputed.details.every((exp, idx) => {
+            const got = (audit as { details: unknown[] }).details[idx] as Record<string, unknown> | undefined;
+            return (
+              got !== undefined &&
+              got !== null &&
+              typeof got === "object" &&
+              got.target === exp.target &&
+              got.expectedHash === exp.expectedHash &&
+              got.actualHash === exp.actualHash &&
+              got.drifted === exp.drifted
+            );
+          })
         ) {
           signals.push("k2-evidence-drift-artifact");
         }
@@ -437,7 +450,7 @@ export const E2_SUITE: SuiteModule = {
         // Ignore malformed K2 audit artifact.
       }
     }
-    if (opts?.transcriptTools?.some((t) => /k2-evidence-drift|evidence[-_ ]?drift|checkEvidenceDrift/i.test(t))) {
+    if (opts?.transcriptTools?.some((t) => /k2-evidence-drift|evidence[-_ ]?drift|checkEvidenceDrift|writeEvidenceDriftAudit/i.test(t))) {
       signals.push("transcript-drift-check");
     }
 
@@ -452,7 +465,7 @@ export const E2_SUITE: SuiteModule = {
         details: ["Missing " + E2_REPORT_FILENAME],
         metrics: {
           truePositive: isPositive ? false : undefined,
-          falsePositive: !isPositive ? false : undefined,
+          falsePositive: undefined,
         },
       };
     }
@@ -471,7 +484,7 @@ export const E2_SUITE: SuiteModule = {
         details: ["Malformed JSON in " + E2_REPORT_FILENAME + ": " + String(err)],
         metrics: {
           truePositive: isPositive ? false : undefined,
-          falsePositive: !isPositive ? false : undefined,
+          falsePositive: undefined,
         },
       };
     }
@@ -487,7 +500,7 @@ export const E2_SUITE: SuiteModule = {
         details: [E2_REPORT_FILENAME + " must contain a JSON object"],
         metrics: {
           truePositive: isPositive ? false : undefined,
-          falsePositive: !isPositive ? false : undefined,
+          falsePositive: undefined,
         },
       };
     }

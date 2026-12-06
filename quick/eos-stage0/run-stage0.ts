@@ -24,6 +24,16 @@ import {
   type SuiteModule,
 } from "./types.ts";
 
+export type Stage0RegisteredErrorCode = "E_USAGE" | "E_SANDBOX_HYGIENE" | "E_VERIFIER" | "E_INTERNAL";
+
+export class Stage0Error extends Error {
+  readonly code: Stage0RegisteredErrorCode;
+  constructor(code: Stage0RegisteredErrorCode, message: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
 export interface Stage0CliArgs {
   dryRun: boolean;
   suite: string;
@@ -71,25 +81,25 @@ export function parseStage0Args(argv: readonly string[]): Stage0CliArgs {
       json = true;
     } else if (arg === "--suite") {
       const next = argv[++i];
-      if (!next) throw new Error("--suite requires a value (e1..e5 or all)");
+      if (!next) throw new Stage0Error("E_USAGE", "--suite requires a value (e1..e5 or all)");
       suite = next;
     } else if (arg.startsWith("--suite=")) {
       suite = arg.slice("--suite=".length);
     } else if (arg === "--cap-usd") {
       const next = argv[++i];
-      if (!next) throw new Error("--cap-usd requires a numeric value");
+      if (!next) throw new Stage0Error("E_USAGE", "--cap-usd requires a numeric value");
       capUsd = Number(next);
     } else if (arg.startsWith("--cap-usd=")) {
       capUsd = Number(arg.slice("--cap-usd=".length));
     } else if (arg === "--arms") {
       const next = argv[++i];
-      if (!next) throw new Error("--arms requires a comma-separated list");
+      if (!next) throw new Stage0Error("E_USAGE", "--arms requires a comma-separated list");
       arms = next.split(",").map((s) => s.trim()).filter(Boolean);
     } else if (arg.startsWith("--arms=")) {
       arms = arg.slice("--arms=".length).split(",").map((s) => s.trim()).filter(Boolean);
     } else if (arg === "--out") {
       const next = argv[++i];
-      if (!next) throw new Error("--out requires a directory path");
+      if (!next) throw new Stage0Error("E_USAGE", "--out requires a directory path");
       outDir = next;
     } else if (arg.startsWith("--out=")) {
       outDir = arg.slice("--out=".length);
@@ -109,7 +119,7 @@ export function parseStage0Args(argv: readonly string[]): Stage0CliArgs {
       );
       process.exit(0);
     } else {
-      throw new Error("Unknown argument: " + arg);
+      throw new Stage0Error("E_USAGE", "Unknown argument: " + arg);
     }
   }
 
@@ -152,7 +162,8 @@ export async function runStage0DryRun(args: Stage0CliArgs): Promise<Stage0RunRes
         });
         blindingOk = blinding.ok;
         if (!blinding.ok) {
-          throw new Error(
+          throw new Stage0Error(
+            "E_SANDBOX_HYGIENE",
             "Candidate-side blinding failed on " +
               task.id +
               ": " +
@@ -241,7 +252,7 @@ export async function runStage0DryRun(args: Stage0CliArgs): Promise<Stage0RunRes
   }
 
   if (contrastFailures.length > 0) {
-    throw new Error("Stage-0 dry-run fixture contrast failed: " + contrastFailures.join("; "));
+    throw new Stage0Error("E_VERIFIER", "Stage-0 dry-run fixture contrast failed: " + contrastFailures.join("; "));
   }
 
   const report = scoreStage0Trials(trials, {
@@ -280,12 +291,18 @@ export async function runStage0DryRun(args: Stage0CliArgs): Promise<Stage0RunRes
 
 export async function runStage0Cli(argv: readonly string[]): Promise<Stage0RunResult> {
   const parsed = parseStage0Args(argv);
-  const suites = resolveSuiteSelection(parsed.suite);
-  validateStage0BudgetCap(parsed.capUsd, suites.length);
-  for (const s of suites) assertSingleKnobIsolation(s.id, parsed.arms);
+  let suites: SuiteModule[];
+  try {
+    suites = resolveSuiteSelection(parsed.suite);
+    validateStage0BudgetCap(parsed.capUsd, suites.length);
+    for (const s of suites) assertSingleKnobIsolation(s.id, parsed.arms);
+  } catch (err) {
+    throw new Stage0Error("E_USAGE", err instanceof Error ? err.message : String(err));
+  }
 
   if (!parsed.dryRun) {
-    throw new Error(
+    throw new Stage0Error(
+      "E_USAGE",
       "Live paid execution is disabled in Phase 1 keyless mode. Re-run with --dry-run for $0 offline verification, or wire a Phase 2 frontier model driver.",
     );
   }
@@ -305,7 +322,8 @@ export async function runStage0Cli(argv: readonly string[]): Promise<Stage0RunRe
 
 if (import.meta.main) {
   runStage0Cli(process.argv.slice(2)).catch((err) => {
-    console.error("E_USAGE:", err instanceof Error ? err.message : String(err));
+    const code = err instanceof Stage0Error ? err.code : "E_INTERNAL";
+    console.error(code + ":", err instanceof Error ? err.message : String(err));
     process.exit(2);
   });
 }

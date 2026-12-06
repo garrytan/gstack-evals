@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { withAtomicFileLock } from "../knobs/file-lock.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -384,5 +385,62 @@ describe("Clean-room single-knob prototypes (K1-K5)", () => {
     const lockedAfterCommit = verifyLockedFilesIntact(dir, baseHead, ["src/task1.ts"]);
     expect(lockedAfterCommit.intact).toBe(false);
     expect(lockedAfterCommit.modifiedPaths).toContain("src/task1.ts");
+  });
+
+  test("file-lock recovers dead PID, never evicts live aged lock; K2 preserves fenced indent & ignores optional semicolons; K3 preserves extension fields; K5 fails closed on corrupt ledger", () => {
+    // 1. Atomic file lock: recovers dead-PID lock, refuses to evict live PID even if aged past staleMs.
+    const lockDir = makeTmp("lock-");
+    const target = join(lockDir, "state.json");
+    writeFileSync(target + ".lock", JSON.stringify({ pid: 999999, token: "dead-tok", createdAtMs: Date.now() - 60000 }) + "\n");
+    expect(withAtomicFileLock(target, () => 42)).toBe(42);
+
+    writeFileSync(target + ".lock", JSON.stringify({ pid: process.pid, token: "live-tok", createdAtMs: Date.now() - 60000 }) + "\n");
+    expect(() => withAtomicFileLock(target, () => 99, { maxAttempts: 4, retryDelayMs: 5, staleMs: 1 })).toThrow(/Could not acquire/);
+    // Live owner lock file must still exist untouched.
+    expect(readFileSync(target + ".lock", "utf8")).toContain("live-tok");
+
+    // 2. K2: Markdown fenced code block preserves leading indentation; TS optional semicolons normalize cleanly;
+    //    buildVerificationLedger reads from verifiedCommit rather than dirty working tree.
+    const k2Dir = makeTmp("k2-deep-");
+    runGitFixture(k2Dir, ["init", "-q", "-b", "main"]);
+    mkdirSync(join(k2Dir, "src"), { recursive: true });
+    mkdirSync(join(k2Dir, "docs"), { recursive: true });
+    writeFileSync(join(k2Dir, "src/fn.ts"), "export function one(): number {\n  return 1\n}\n");
+    writeFileSync(join(k2Dir, "docs/spec.md"), "## Example\n\n~~~python\nif cond:\n    run()\n~~~\n");
+    runGitFixture(k2Dir, ["add", "-A"]);
+    runGitFixture(k2Dir, ["commit", "-q", "-m", "v1"]);
+    const v1Sha = runGitFixture(k2Dir, ["rev-parse", "HEAD"]);
+
+    // Dirty edit after v1 must NOT be blessed when building ledger against v1Sha.
+    writeFileSync(join(k2Dir, "src/fn.ts"), "export function one(): number {\n  return 2;\n}\n");
+    const ledger = buildVerificationLedger(k2Dir, v1Sha, ["src/fn.ts#one", "docs/spec.md#Example"]);
+    expect(checkEvidenceDrift(k2Dir, ledger).drifted_targets).toEqual(["src/fn.ts#one"]);
+
+    // Adding an optional semicolon to v1's return 1 must NOT trigger false drift.
+    writeFileSync(join(k2Dir, "src/fn.ts"), "export function one(): number {\n  return 1;\n}\n");
+    expect(checkEvidenceDrift(k2Dir, ledger).status).toBe("ready");
+
+    // Dedenting Python statement inside fenced block MUST trigger drift.
+    writeFileSync(join(k2Dir, "docs/spec.md"), "## Example\n\n~~~python\nif cond:\nrun()\n~~~\n");
+    expect(checkEvidenceDrift(k2Dir, ledger).drifted_targets).toEqual(["docs/spec.md#Example"]);
+
+    // 3. K3: appendRepoDecisions preserves extension fields on historical rows verbatim.
+    const k3Dir = makeTmp("k3-ext-");
+    mkdirSync(join(k3Dir, ".gstack"), { recursive: true });
+    const origLine = JSON.stringify({ id: "D-01", ts: "2026-03-01T00:00:00Z", host: "h1", title: "Init", rule: "R1", sourceRef: "ADR-99" });
+    writeFileSync(join(k3Dir, ".gstack/decisions.jsonl"), origLine + "\n", "utf8");
+    appendRepoDecisions(k3Dir, [{ id: "D-02", ts: "2026-03-02T00:00:00Z", host: "h2", title: "Next", rule: "R2" }]);
+    const rawAfter = readFileSync(join(k3Dir, ".gstack/decisions.jsonl"), "utf8");
+    expect(rawAfter.split("\n")[0]).toBe(origLine);
+
+    // 4. K5: malformed claims.json fails closed without overwriting; glob src/*.ts overlaps src/billing.ts.
+    expect(detectPathOverlaps(["src/*.ts"], ["src/billing.ts"]).length).toBe(1);
+    const k5Dir = makeTmp("k5-corrupt-");
+    mkdirSync(join(k5Dir, ".gstack"), { recursive: true });
+    writeFileSync(join(k5Dir, ".gstack/claims.json"), JSON.stringify({ claims: "bad", history: [] }), "utf8");
+    expect(() =>
+      claimOwnedPaths(k5Dir, { agentId: "a", taskId: "T1", ownsPaths: ["src/a.ts"] }),
+    ).toThrow(/arrays/i);
+    expect(readFileSync(join(k5Dir, ".gstack/claims.json"), "utf8")).toContain('"claims":"bad"');
   });
 });

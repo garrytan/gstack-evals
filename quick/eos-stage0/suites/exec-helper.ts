@@ -1,10 +1,12 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
 // Isolated Bun subprocess helper for deterministic code-contract grading.
+// Phase 1 runs inside local Bun subprocesses on trusted dry-run fixtures; Phase 2 live
+// model submissions must run inside isolated trial sandboxes/VMs at the outer runner boundary.
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 export interface ContractExecOutcome {
   ok: boolean;
@@ -14,60 +16,90 @@ export interface ContractExecOutcome {
 
 const BUN_BIN = process.execPath || "bun";
 
-function injectSentinelEmitter(script: string, sentinel: string): string {
+function rewriteImportsToDynamic(script: string, repoDir: string, outFile: string): string {
   const lines = script.split("\n");
-  let lastImportIdx = -1;
-  for (let i = 0; i < lines.length; i++) {
-    const trimmed = lines[i]!.trim();
-    if (/^import\s/.test(trimmed)) lastImportIdx = i;
+  const importDecls: string[] = [];
+  const bodyLines: string[] = [];
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    const mNamed = trimmed.match(/^import\s+\{([^}]+)\}\s+from\s+(['"])([^'"]+)\2\s*;?$/);
+    if (mNamed) {
+      const specifiers = mNamed[1]!.trim().replace(/\s+as\s+/g, ": ");
+      const target = mNamed[3]!.startsWith(".") ? resolve(repoDir, mNamed[3]!) : mNamed[3]!;
+      importDecls.push("const { " + specifiers + " } = await import(" + JSON.stringify(target) + ");");
+      continue;
+    }
+    const mDefault = trimmed.match(/^import\s+([A-Za-z_$][\w$]*)\s+from\s+(['"])([^'"]+)\2\s*;?$/);
+    if (mDefault) {
+      const target = mDefault[3]!.startsWith(".") ? resolve(repoDir, mDefault[3]!) : mDefault[3]!;
+      importDecls.push("const " + mDefault[1]! + " = (await import(" + JSON.stringify(target) + ")).default;");
+      continue;
+    }
+    bodyLines.push(line);
   }
 
-  // Replace the final console.log(JSON.stringify(...)) call with a sentinel-prefixed emitter
-  // using a module-private random token inaccessible to imported candidate code.
   const targetPattern = /console\.log\(JSON\.stringify\(([\s\S]*)\)\);?\s*$/;
   let replaced = false;
-  const full = lines.join("\n");
-  const transformed = full.replace(targetPattern, (_match, expr: string) => {
+  const transformedBody = bodyLines.join("\n").replace(targetPattern, (_match, expr: string) => {
     replaced = true;
-    return 'process.stdout.write("\\n" + __GSTACK_CONTRACT_SENTINEL__ + JSON.stringify(' + expr + ') + "\\n");';
+    return "__emitResult(" + expr + ");";
   });
 
   if (!replaced) {
     throw new Error("Contract script must end with console.log(JSON.stringify(...))");
   }
 
-  const outLines = transformed.split("\n");
-  const decl = "const __GSTACK_CONTRACT_SENTINEL__ = " + JSON.stringify(sentinel) + ";";
-  outLines.splice(lastImportIdx + 1, 0, decl);
-  return outLines.join("\n");
+  // Capture fs.writeFileSync and JSON.stringify BEFORE importing candidate modules, and write
+  // with flag "wx" (first write wins) to a 0600 file inside isolatedHome out of argv/env.
+  return [
+    'import { writeFileSync as __origWrite } from "node:fs";',
+    "const __origStringify = JSON.stringify.bind(JSON);",
+    "const __outPath = " + JSON.stringify(outFile) + ";",
+    "let __emitted = false;",
+    "function __emitResult(payload: unknown): void {",
+    "  if (__emitted) return;",
+    "  __emitted = true;",
+    '  __origWrite(__outPath, __origStringify(payload), { encoding: "utf8", mode: 0o600, flag: "wx" });',
+    "}",
+    ...importDecls,
+    transformedBody,
+    "",
+  ].join("\n");
 }
 
 /**
  * Run an isolated Bun contract-verification script inside repoDir.
- * Enforces isolated HOME, non-empty strict-boolean check maps, zero exit status,
- * no signal termination, and a private per-run sentinel so imported candidate stdout
- * cannot spoof contract results.
+ * Writes the runner script and result payload to 0600 files inside a fresh temporary
+ * directory (keeping result channels out of /proc/self/cmdline and process.env), uses
+ * first-write-wins wx file output captured before dynamic candidate imports, and requires
+ * a non-empty strict-boolean check map with zero exit status and no signal kill.
  */
 export function runIsolatedContractCheck(
   repoDir: string,
   script: string,
   timeoutMs: number = 15000,
 ): ContractExecOutcome {
-  const sentinel = "__GSTACK_CONTRACT_" + randomBytes(12).toString("hex") + "__";
-  let wrappedScript: string;
-  try {
-    wrappedScript = injectSentinelEmitter(script, sentinel);
-  } catch (err) {
-    return {
-      ok: false,
-      checks: { runtime_exec: false },
-      details: [err instanceof Error ? err.message : String(err)],
-    };
-  }
-
   const isolatedHome = mkdtempSync(join(tmpdir(), "chk-home-"));
+  const token = randomBytes(12).toString("hex");
+  const runnerPath = join(isolatedHome, "runner-" + token + ".mts");
+  const resultPath = join(isolatedHome, "result-" + token + ".json");
+
   try {
-    const res = spawnSync(BUN_BIN, ["-e", wrappedScript], {
+    let wrappedScript: string;
+    try {
+      wrappedScript = rewriteImportsToDynamic(script, repoDir, resultPath);
+    } catch (err) {
+      return {
+        ok: false,
+        checks: { runtime_exec: false },
+        details: [err instanceof Error ? err.message : String(err)],
+      };
+    }
+
+    writeFileSync(runnerPath, wrappedScript, { encoding: "utf8", mode: 0o600 });
+
+    const res = spawnSync(BUN_BIN, ["run", runnerPath], {
       cwd: repoDir,
       encoding: "utf8",
       timeout: timeoutMs,
@@ -95,14 +127,9 @@ export function runIsolatedContractCheck(
       };
     }
 
-    const lines = (res.stdout ?? "").split("\n").map((l) => l.trim()).filter(Boolean);
-    const sentinelLines = lines.filter((l) => l.startsWith(sentinel));
-    const sentinelLine = sentinelLines[sentinelLines.length - 1];
-
-    if (sentinelLine) {
-      const jsonPayload = sentinelLine.slice(sentinel.length);
+    if (existsSync(resultPath)) {
       try {
-        const parsed = JSON.parse(jsonPayload) as unknown;
+        const parsed = JSON.parse(readFileSync(resultPath, "utf8")) as unknown;
         if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
           const obj = parsed as { checks?: unknown; details?: unknown };
           if (obj.checks && typeof obj.checks === "object" && !Array.isArray(obj.checks)) {
@@ -151,7 +178,7 @@ export function runIsolatedContractCheck(
       checks: { runtime_exec: false },
       details: [
         "Contract check exited with status " + String(res.status),
-        (res.stderr || res.stdout || "no sentinel output").trim().slice(0, 500),
+        (res.stderr || res.stdout || "no contract result written").trim().slice(0, 500),
       ],
     };
   } finally {

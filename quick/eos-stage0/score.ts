@@ -182,6 +182,7 @@ export function formatStage0VerdictMarkdown(
   const heading = dryRun
     ? "## Stage-0 Offline Fixture Contrast (DRY RUN -- no model trials)"
     : "## Stage-0 Mechanical Smoke Verdicts";
+  const baselineLabel = verdicts[0]?.baseline_arm ?? "none";
   const lines: string[] = [
     heading,
     "",
@@ -191,7 +192,7 @@ export function formatStage0VerdictMarkdown(
           "",
         ]
       : []),
-    "| Suite | Knob | Tasks | Baseline (none) | gstack v1.109 | Single-Knob | Unforced Activation | False-Stale | Spend / Cap | Verdict |",
+    "| Suite | Knob | Tasks | Baseline (" + baselineLabel + ") | gstack v1.109 | Single-Knob | Unforced Activation | False-Stale | Spend / Cap | Verdict |",
     "|---|---|---:|---:|---:|---:|---:|---:|---:|---|",
   ];
 
@@ -245,7 +246,7 @@ export function scoreStage0Trials(
 
   const dryRun = Boolean(options.dryRun);
   const suites: SuiteId[] = options.suites
-    ? [...options.suites]
+    ? [...new Set(options.suites)]
     : [...new Set(trials.map((t) => t.suite))].length > 0
       ? SUITE_IDS.filter((s) => trials.some((t) => t.suite === s))
       : [...SUITE_IDS];
@@ -279,20 +280,25 @@ export function scoreStage0Trials(
     const knobSummary = reliabilityBySuiteAndArm[suite + "::" + knob] ?? null;
 
     // Treatment activation must come from an explicit non-baseline treatment arm (knob or gstack),
-    // never falling back silently to the plain baseline arm.
-    let activationArm: ArmId = knob;
+    // never reusing baselineArm even when baselineArm was customized to the knob.
+    let activationArm: ArmId = knob !== baselineArm ? knob : "gstack-v1.109.0.0";
     if (options.activationArm) {
       if (options.activationArm === baselineArm) {
         throw new RangeError("activationArm must be a treatment arm, not baselineArm (" + baselineArm + ")");
       }
       activationArm = options.activationArm;
-    } else if (armsInSuite.includes(knob)) {
+    } else if (knob !== baselineArm && armsInSuite.includes(knob)) {
       activationArm = knob;
-    } else if (armsInSuite.includes("gstack-v1.109.0.0") && baselineArm !== "gstack-v1.109.0.0") {
+    } else if (baselineArm !== "gstack-v1.109.0.0" && armsInSuite.includes("gstack-v1.109.0.0")) {
       activationArm = "gstack-v1.109.0.0";
     }
 
-    const actTrials = suiteTrials.filter((t) => t.arm === activationArm);
+    const baseTrials = suiteTrials.filter((t) => t.arm === baselineArm && t.passed !== null);
+    const actTrials = activationArm === baselineArm ? [] : suiteTrials.filter((t) => t.arm === activationArm);
+    const baseTaskSet = new Set(baseTrials.map((t) => t.task));
+    const actTaskSet = new Set(actTrials.map((t) => t.task));
+    const sharedTasks = [...baseTaskSet].filter((t) => actTaskSet.has(t));
+
     const unforcedActivationRate =
       actTrials.length > 0
         ? actTrials.filter((t) => t.activated).length / actTrials.length
@@ -320,6 +326,9 @@ export function scoreStage0Trials(
       reasons = [
         "spend " + fmtUsd(suiteSpend) + " exceeded suite cap " + fmtUsd(validated.capUsdPerSuite),
       ];
+    } else if (sharedTasks.length === 0) {
+      verdict = "INSUFFICIENT_DATA";
+      reasons = ["no shared tasks between baseline arm (" + baselineArm + ") and treatment arm (" + activationArm + ")"];
     } else {
       const classified = classifyStage0Verdict(baselinePassRate, unforcedActivationRate);
       verdict = classified.verdict;

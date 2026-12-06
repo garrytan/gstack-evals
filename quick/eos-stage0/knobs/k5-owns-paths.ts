@@ -1,10 +1,10 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
-// Clean-room single-knob prototype K5: same-machine concurrent worktree advisory
-// owns_paths claim table with canonical path normalization, abandoned-lock recovery,
-// and full chronological double-claim history verification.
-import { existsSync, readFileSync } from "node:fs";
-import { join, posix } from "node:path";
-import { withAtomicFileLock, writeTextAtomic } from "./file-lock.ts";
+// Clean-room single-knob prototype K5: advisory owns_paths claim ledger across worktrees.
+// Fails closed on malformed ledgers, normalizes POSIX paths and glob patterns, enforces
+// atomic locking, and counts overlapping acquisitions once chronologically.
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join, posix } from "node:path";
+import { withAtomicFileLock } from "./file-lock.ts";
 
 export const DEFAULT_CLAIMS_REL_PATH = ".gstack/claims.json";
 
@@ -16,7 +16,7 @@ export interface PathClaim {
   expiresAtMs: number;
 }
 
-export interface ClaimHistoryEvent {
+export interface ClaimHistoryEntry {
   action: "claim" | "reject" | "release";
   agentId: string;
   taskId: string;
@@ -28,10 +28,10 @@ export interface ClaimHistoryEvent {
 
 export interface ClaimLedger {
   claims: PathClaim[];
-  history: ClaimHistoryEvent[];
+  history: ClaimHistoryEntry[];
 }
 
-export interface OverlapHit {
+export interface ClaimConflict {
   requestedPath: string;
   heldPath: string;
   heldByAgent: string;
@@ -40,64 +40,110 @@ export interface OverlapHit {
 
 export interface ClaimAttemptResult {
   ok: boolean;
-  claim?: PathClaim;
-  conflicts: OverlapHit[];
+  conflicts: ClaimConflict[];
+  activeClaims: PathClaim[];
 }
 
-export function normalizeOwnedPath(p: string): string {
-  const raw = p.trim().replace(/\\/g, "/");
-  if (!raw) return "";
-  if (raw.startsWith("/")) {
-    throw new Error("owns_paths must be repo-relative, got absolute path: " + p);
+export function normalizeOwnedPath(raw: string): string {
+  const trimmed = raw.trim().replace(/\\/g, "/");
+  if (!trimmed || trimmed.startsWith("/")) {
+    throw new Error("Invalid owns_paths entry (must be relative POSIX path): " + JSON.stringify(raw));
   }
-  const strippedGlob = raw.replace(/\/\*\*$/, "");
-  const norm = posix.normalize(strippedGlob).replace(/\/+$/, "");
-  if (!norm || norm === ".") return "";
-  if (norm === ".." || norm.startsWith("../")) {
-    throw new Error("owns_paths escapes repository root: " + p);
+  const normalized = posix.normalize(trimmed).replace(/^\.\//, "").replace(/\/+$/, "");
+  if (!normalized || normalized === "." || normalized === ".." || normalized.startsWith("../")) {
+    throw new Error("Invalid owns_paths entry (escapes repo root): " + JSON.stringify(raw));
   }
-  return norm;
+  return normalized;
+}
+
+function globToRegExp(glob: string): RegExp {
+  const escaped = glob
+    .replace(/[.+^$()|[\]\\{}]/g, "\\$&")
+    .replace(/\*\*\//g, "(?:.*/)?")
+    .replace(/\*\*/g, ".*")
+    .replace(/\*/g, "[^/]*")
+    .replace(/\?/g, "[^/]");
+  return new RegExp("^" + escaped + "$");
 }
 
 export function pathsOverlap(rawA: string, rawB: string): boolean {
   const a = normalizeOwnedPath(rawA);
   const b = normalizeOwnedPath(rawB);
-  if (!a || !b) return false;
   if (a === b) return true;
-  if (a.startsWith(b + "/")) return true;
-  if (b.startsWith(a + "/")) return true;
-  return false;
+  if (a === "**" || b === "**") return true;
+
+  const stripTailGlob = (p: string) => p.replace(/\/\*\*$/, "");
+  const aDir = a.endsWith("/**") ? stripTailGlob(a) : null;
+  const bDir = b.endsWith("/**") ? stripTailGlob(b) : null;
+
+  if (aDir !== null && (b === aDir || b.startsWith(aDir + "/"))) return true;
+  if (bDir !== null && (a === bDir || a.startsWith(bDir + "/"))) return true;
+  if (aDir !== null && bDir !== null && (aDir.startsWith(bDir + "/") || bDir.startsWith(aDir + "/"))) return true;
+
+  const aIsGlob = /[*?]/.test(a);
+  const bIsGlob = /[*?]/.test(b);
+  if (aIsGlob && !bIsGlob) return globToRegExp(a).test(b);
+  if (bIsGlob && !aIsGlob) return globToRegExp(b).test(a);
+  if (aIsGlob && bIsGlob) {
+    const aPrefix = a.slice(0, a.search(/[*?]/));
+    const bPrefix = b.slice(0, b.search(/[*?]/));
+    return aPrefix.startsWith(bPrefix) || bPrefix.startsWith(aPrefix);
+  }
+
+  return a.startsWith(b + "/") || b.startsWith(a + "/");
 }
 
 export function detectPathOverlaps(
   pathsA: readonly string[],
   pathsB: readonly string[],
 ): Array<{ a: string; b: string }> {
-  const hits: Array<{ a: string; b: string }> = [];
+  const overlaps: Array<{ a: string; b: string }> = [];
   for (const a of pathsA) {
     for (const b of pathsB) {
-      if (pathsOverlap(a, b)) hits.push({ a: normalizeOwnedPath(a), b: normalizeOwnedPath(b) });
+      if (pathsOverlap(a, b)) overlaps.push({ a, b });
     }
   }
-  return hits;
+  return overlaps;
 }
 
-function emptyLedger(): ClaimLedger {
-  return { claims: [], history: [] };
-}
-
-function readLedger(ledgerPath: string): ClaimLedger {
-  if (!existsSync(ledgerPath)) return emptyLedger();
-  const parsed = JSON.parse(readFileSync(ledgerPath, "utf8")) as Partial<ClaimLedger>;
+export function readClaimLedger(
+  stateRoot: string,
+  relPath: string = DEFAULT_CLAIMS_REL_PATH,
+): ClaimLedger {
+  const full = join(stateRoot, relPath);
+  if (!existsSync(full)) return { claims: [], history: [] };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(full, "utf8")) as unknown;
+  } catch (err) {
+    throw new Error("Malformed claims ledger JSON at " + relPath + ": " + String(err));
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Claims ledger at " + relPath + " must be a JSON object");
+  }
+  const obj = parsed as { claims?: unknown; history?: unknown };
+  if (!Array.isArray(obj.claims) || !Array.isArray(obj.history)) {
+    throw new Error("Claims ledger at " + relPath + " must contain 'claims' and 'history' arrays");
+  }
   return {
-    claims: Array.isArray(parsed.claims) ? parsed.claims : [],
-    history: Array.isArray(parsed.history) ? parsed.history : [],
+    claims: obj.claims as PathClaim[],
+    history: obj.history as ClaimHistoryEntry[],
   };
 }
 
+function writeClaimLedgerUnlocked(
+  stateRoot: string,
+  ledger: ClaimLedger,
+  relPath: string = DEFAULT_CLAIMS_REL_PATH,
+): void {
+  const full = join(stateRoot, relPath);
+  mkdirSync(dirname(full), { recursive: true });
+  writeFileSync(full, JSON.stringify(ledger, null, 2) + "\n", "utf8");
+}
+
 export function claimOwnedPaths(
-  sharedDir: string,
-  req: {
+  stateRoot: string,
+  input: {
     agentId: string;
     taskId: string;
     ownsPaths: readonly string[];
@@ -106,24 +152,24 @@ export function claimOwnedPaths(
   },
   relPath: string = DEFAULT_CLAIMS_REL_PATH,
 ): ClaimAttemptResult {
-  const ledgerPath = join(sharedDir, relPath);
-  const nowMs = req.nowMs ?? Date.now();
-  const ttlMs = req.ttlMs ?? 30 * 60 * 1000;
-  const normalizedPaths = [...new Set(req.ownsPaths.map(normalizeOwnedPath).filter(Boolean))].sort();
+  const full = join(stateRoot, relPath);
+  const nowMs = input.nowMs ?? Date.now();
+  const ttlMs = input.ttlMs ?? 30 * 60 * 1000;
+  const normalizedPaths = [...new Set(input.ownsPaths.map(normalizeOwnedPath))];
 
-  return withAtomicFileLock(ledgerPath, () => {
-    const ledger = readLedger(ledgerPath);
-    ledger.claims = ledger.claims.filter((c) => c.expiresAtMs > nowMs);
+  return withAtomicFileLock(full, () => {
+    const ledger = readClaimLedger(stateRoot, relPath);
+    const active = ledger.claims.filter((c) => c.expiresAtMs > nowMs);
+    const conflicts: ClaimConflict[] = [];
 
-    const conflicts: OverlapHit[] = [];
-    for (const existing of ledger.claims) {
-      if (existing.agentId === req.agentId && existing.taskId === req.taskId) continue;
-      for (const reqP of normalizedPaths) {
-        for (const heldP of existing.ownsPaths) {
-          if (pathsOverlap(reqP, heldP)) {
+    for (const existing of active) {
+      if (existing.agentId === input.agentId && existing.taskId === input.taskId) continue;
+      for (const reqPath of normalizedPaths) {
+        for (const heldPath of existing.ownsPaths) {
+          if (pathsOverlap(reqPath, heldPath)) {
             conflicts.push({
-              requestedPath: reqP,
-              heldPath: heldP,
+              requestedPath: reqPath,
+              heldPath,
               heldByAgent: existing.agentId,
               heldByTask: existing.taskId,
             });
@@ -133,110 +179,114 @@ export function claimOwnedPaths(
     }
 
     if (conflicts.length > 0) {
+      ledger.claims = active;
       ledger.history.push({
         action: "reject",
-        agentId: req.agentId,
-        taskId: req.taskId,
+        agentId: input.agentId,
+        taskId: input.taskId,
         ownsPaths: normalizedPaths,
         atMs: nowMs,
         conflictWith: [...new Set(conflicts.map((c) => c.heldByAgent + ":" + c.heldByTask))],
       });
-      writeTextAtomic(ledgerPath, JSON.stringify(ledger, null, 2) + "\n");
-      return { ok: false, conflicts };
+      writeClaimLedgerUnlocked(stateRoot, ledger, relPath);
+      return { ok: false, conflicts, activeClaims: active };
     }
 
-    ledger.claims = ledger.claims.filter(
-      (c) => !(c.agentId === req.agentId && c.taskId === req.taskId),
+    const updated = active.filter(
+      (c) => !(c.agentId === input.agentId && c.taskId === input.taskId),
     );
-    const claim: PathClaim = {
-      agentId: req.agentId,
-      taskId: req.taskId,
+    const expiresAtMs = nowMs + ttlMs;
+    updated.push({
+      agentId: input.agentId,
+      taskId: input.taskId,
       ownsPaths: normalizedPaths,
       claimedAtMs: nowMs,
-      expiresAtMs: nowMs + ttlMs,
-    };
-    ledger.claims.push(claim);
+      expiresAtMs,
+    });
+    ledger.claims = updated;
     ledger.history.push({
       action: "claim",
-      agentId: req.agentId,
-      taskId: req.taskId,
+      agentId: input.agentId,
+      taskId: input.taskId,
       ownsPaths: normalizedPaths,
       atMs: nowMs,
-      expiresAtMs: claim.expiresAtMs,
+      expiresAtMs,
     });
-    writeTextAtomic(ledgerPath, JSON.stringify(ledger, null, 2) + "\n");
-    return { ok: true, claim, conflicts: [] };
+    writeClaimLedgerUnlocked(stateRoot, ledger, relPath);
+    return { ok: true, conflicts: [], activeClaims: updated };
   });
 }
 
 export function releaseOwnedPaths(
-  sharedDir: string,
+  stateRoot: string,
   agentId: string,
   taskId: string,
   nowMs: number = Date.now(),
   relPath: string = DEFAULT_CLAIMS_REL_PATH,
 ): boolean {
-  const ledgerPath = join(sharedDir, relPath);
-  return withAtomicFileLock(ledgerPath, () => {
-    const ledger = readLedger(ledgerPath);
-    const found = ledger.claims.find((c) => c.agentId === agentId && c.taskId === taskId);
-    if (!found) return false;
+  const full = join(stateRoot, relPath);
+  return withAtomicFileLock(full, () => {
+    const ledger = readClaimLedger(stateRoot, relPath);
+    const before = ledger.claims.length;
+    const released = ledger.claims.find((c) => c.agentId === agentId && c.taskId === taskId);
     ledger.claims = ledger.claims.filter((c) => !(c.agentId === agentId && c.taskId === taskId));
-    ledger.history.push({
-      action: "release",
-      agentId,
-      taskId,
-      ownsPaths: found.ownsPaths,
-      atMs: nowMs,
-    });
-    writeTextAtomic(ledgerPath, JSON.stringify(ledger, null, 2) + "\n");
-    return true;
+    if (released) {
+      ledger.history.push({
+        action: "release",
+        agentId,
+        taskId,
+        ownsPaths: released.ownsPaths,
+        atMs: nowMs,
+      });
+      writeClaimLedgerUnlocked(stateRoot, ledger, relPath);
+    }
+    return ledger.claims.length < before;
   });
 }
 
 export function inspectClaimLedger(
-  sharedDir: string,
+  stateRoot: string,
   nowMs: number = Date.now(),
   relPath: string = DEFAULT_CLAIMS_REL_PATH,
-): { activeClaims: PathClaim[]; history: ClaimHistoryEvent[]; doubleClaims: number } {
-  const ledger = readLedger(join(sharedDir, relPath));
+): { activeClaims: PathClaim[]; doubleClaims: number; history: ClaimHistoryEntry[] } {
+  const ledger = readClaimLedger(stateRoot, relPath);
   const activeClaims = ledger.claims.filter((c) => c.expiresAtMs > nowMs);
 
-  const events = [...ledger.history].sort((a, b) => a.atMs - b.atMs);
-  const held = new Map<string, { agentId: string; taskId: string; ownsPaths: string[]; expiresAtMs: number }>();
   let doubleClaims = 0;
-
-  for (const ev of events) {
-    for (const [key, item] of held.entries()) {
-      if (item.expiresAtMs <= ev.atMs) held.delete(key);
+  if (ledger.history.length > 0) {
+    const live = new Map<string, { agentId: string; taskId: string; ownsPaths: string[]; expiresAtMs: number }>();
+    const ordered = [...ledger.history].sort((a, b) => a.atMs - b.atMs);
+    for (const ev of ordered) {
+      for (const [k, v] of live.entries()) {
+        if (v.expiresAtMs <= ev.atMs) live.delete(k);
+      }
+      const key = ev.agentId + "::" + ev.taskId;
+      if (ev.action === "release") {
+        live.delete(key);
+      } else if (ev.action === "claim") {
+        for (const [otherKey, other] of live.entries()) {
+          if (otherKey === key) continue;
+          if (detectPathOverlaps(ev.ownsPaths, other.ownsPaths).length > 0) {
+            doubleClaims++;
+          }
+        }
+        live.set(key, {
+          agentId: ev.agentId,
+          taskId: ev.taskId,
+          ownsPaths: ev.ownsPaths,
+          expiresAtMs: ev.expiresAtMs ?? Number.MAX_SAFE_INTEGER,
+        });
+      }
     }
-
-    const key = ev.agentId + "::" + ev.taskId;
-    if (ev.action === "claim") {
-      for (const [otherKey, other] of held.entries()) {
-        if (otherKey === key) continue;
-        if (detectPathOverlaps(ev.ownsPaths, other.ownsPaths).length > 0) {
+  } else {
+    for (let i = 0; i < activeClaims.length; i++) {
+      for (let j = i + 1; j < activeClaims.length; j++) {
+        if (detectPathOverlaps(activeClaims[i]!.ownsPaths, activeClaims[j]!.ownsPaths).length > 0) {
           doubleClaims++;
         }
       }
-      held.set(key, {
-        agentId: ev.agentId,
-        taskId: ev.taskId,
-        ownsPaths: ev.ownsPaths,
-        expiresAtMs: ev.expiresAtMs ?? ev.atMs + 30 * 60 * 1000,
-      });
-    } else if (ev.action === "release") {
-      held.delete(key);
     }
   }
 
-  for (let i = 0; i < activeClaims.length; i++) {
-    for (let j = i + 1; j < activeClaims.length; j++) {
-      if (detectPathOverlaps(activeClaims[i]!.ownsPaths, activeClaims[j]!.ownsPaths).length > 0) {
-        doubleClaims++;
-      }
-    }
-  }
-
-  return { activeClaims, history: ledger.history, doubleClaims };
+  return { activeClaims, doubleClaims, history: ledger.history };
 }

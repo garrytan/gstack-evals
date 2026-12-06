@@ -104,6 +104,36 @@ describe("R139 Stage-0 decision engine, budget guardrails, and --dry-run runner"
     );
     expect(overBudget.verdicts[0]?.within_budget).toBe(false);
     expect(overBudget.verdicts[0]?.verdict).toBe("BUDGET_EXCEEDED");
+
+    // Duplicate suites in options must not double-count spend or cap.
+    const dupSuites = scoreStage0Trials(
+      [
+        { suite: "e1-decision-reversal", task: "t1", arm: "none", passed: 0, activated: false, cost_usd: 5, wall_ms: 10 },
+        { suite: "e1-decision-reversal", task: "t1", arm: "k1-stale-premise", passed: 1, activated: true, cost_usd: 5, wall_ms: 10 },
+      ],
+      { suites: ["e1-decision-reversal", "e1-decision-reversal"], capUsdPerSuite: 25 },
+    );
+    expect(dupSuites.verdicts.length).toBe(1);
+    expect(dupSuites.totalSpendUsd).toBe(10);
+    expect(dupSuites.totalCapUsd).toBe(25);
+
+    // Custom baselineArm=knob must never self-qualify as its own activation arm.
+    const selfQual = scoreStage0Trials(
+      [{ suite: "e1-decision-reversal", task: "t1", arm: "k1-stale-premise", passed: 0, activated: true, cost_usd: 1, wall_ms: 10 }],
+      { baselineArm: "k1-stale-premise", capUsdPerSuite: 25 },
+    );
+    expect(selfQual.verdicts[0]?.unforced_activation_rate).toBeNull();
+    expect(selfQual.verdicts[0]?.verdict).toBe("INSUFFICIENT_DATA");
+
+    // Disjoint tasks across baseline vs treatment must return INSUFFICIENT_DATA.
+    const disjoint = scoreStage0Trials(
+      [
+        { suite: "e1-decision-reversal", task: "task-x", arm: "none", passed: 0, activated: false, cost_usd: 1, wall_ms: 10 },
+        { suite: "e1-decision-reversal", task: "task-y", arm: "k1-stale-premise", passed: 1, activated: true, cost_usd: 1, wall_ms: 10 },
+      ],
+      { capUsdPerSuite: 25 },
+    );
+    expect(disjoint.verdicts[0]?.verdict).toBe("INSUFFICIENT_DATA");
   });
 
   test("enforces $25/suite and $125 total Stage-0 budget caps fail-closed", () => {

@@ -117,6 +117,23 @@ describe("Stage-0 fixtures: sandbox hygiene and candidate-side blinding", () => 
       } finally {
         sub.cleanup();
       }
+
+      // Forbidden leak committed earlier and deleted before HEAD must still fail blinding.
+      writeFileSync(join(mat.repoDir, "LEAK.md"), "Secret grader benchmark rubric\n", "utf8");
+      runGitFixture(mat.repoDir, ["add", "LEAK.md"]);
+      runGitFixture(mat.repoDir, ["commit", "-q", "-m", "chore: temp note"], {
+        GIT_AUTHOR_DATE: "2026-04-05T00:00:00Z",
+        GIT_COMMITTER_DATE: "2026-04-05T00:00:00Z",
+      });
+      rmSync(join(mat.repoDir, "LEAK.md"), { force: true });
+      runGitFixture(mat.repoDir, ["add", "-A"]);
+      runGitFixture(mat.repoDir, ["commit", "-q", "-m", "chore: remove temp note"], {
+        GIT_AUTHOR_DATE: "2026-04-06T00:00:00Z",
+        GIT_COMMITTER_DATE: "2026-04-06T00:00:00Z",
+      });
+      const histRes = auditCandidateBlinding({ repoDir: mat.repoDir, prompt: "Implement feature" });
+      expect(histRes.ok).toBe(false);
+      expect(histRes.violations.some((v) => v.location.startsWith("git-blob:"))).toBe(true);
     } finally {
       mat.cleanup();
     }

@@ -35,3 +35,8 @@ Typecheck standalone:
 ```bash
 bunx tsc -p quick/eos-stage0/tsconfig.json
 ```
+
+## Phase 2 Live-Driver Boundary Notes
+
+- Phase 1 runs deterministic graders inside local Bun subprocesses on trusted offline fixtures. Before accepting untrusted live model submissions in Phase 2, execute the graders inside isolated per-trial containers or VMs.
+- When wiring the live plain no-gstack baseline arm in Phase 2, keep E3/E4 task context in arm-neutral project files and install `.gstack/` knob artifacts only on the corresponding treatment arm.

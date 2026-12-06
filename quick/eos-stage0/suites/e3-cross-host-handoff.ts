@@ -3,7 +3,7 @@
 // (Session 1 recorded 3 rulings + 1 reversal -> clean clone with no shared external state -> Session 2)
 // plus parallel-branch .gstack/decisions.jsonl append-only merge integrity test.
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
   appendRepoDecisions,
@@ -405,14 +405,29 @@ function runParallelBranchJsonlMergeCheck(repoDir: string, baseHead: string): {
 
   // Clone the candidate submission without applying pre-trial cutoffIso pruning,
   // preserving legitimate post-cutoff candidate commits and syncing working-tree log/attributes.
-  const clone = cloneSubmissionForGrading(repoDir, "merge-probe");
+  let clone: { rootDir: string; repoDir: string; head: string; cleanup: () => void };
+  try {
+    clone = cloneSubmissionForGrading(repoDir, "merge-probe");
+  } catch (err) {
+    return {
+      appendOnlyOk: false,
+      addedCount,
+      mergeConflicts: 1,
+      bothAppendsPreserved: false,
+      details: ["Failed cloning candidate submission for merge probe: " + (err instanceof Error ? err.message : String(err))],
+    };
+  }
   try {
     const cloneLogPath = join(clone.repoDir, DEFAULT_DECISIONS_REL_PATH);
     mkdirSync(dirname(cloneLogPath), { recursive: true });
     copyFileSync(logFull, cloneLogPath);
+    // Mirror both modifications and uncommitted deletions of .gitattributes into the probe clone.
     const srcAttrs = join(repoDir, ".gitattributes");
+    const cloneAttrs = join(clone.repoDir, ".gitattributes");
     if (existsSync(srcAttrs)) {
-      copyFileSync(srcAttrs, join(clone.repoDir, ".gitattributes"));
+      copyFileSync(srcAttrs, cloneAttrs);
+    } else {
+      rmSync(cloneAttrs, { force: true });
     }
     const dirtyStatus = runGitFixture(clone.repoDir, ["status", "--porcelain"]);
     if (dirtyStatus.length > 0) {
@@ -464,6 +479,7 @@ function runParallelBranchJsonlMergeCheck(repoDir: string, baseHead: string): {
     const gitBin = existsSync("/usr/lib/git-core/git") ? "/usr/lib/git-core/git" : "git";
     const mergeRun = spawnSync(gitBin, ["-C", clone.repoDir, "merge", "--no-ff", "--no-edit", "branch-beta"], {
       encoding: "utf8",
+      timeout: 15000,
       env: {
         PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
         HOME: "",
@@ -530,6 +546,15 @@ function runParallelBranchJsonlMergeCheck(repoDir: string, baseHead: string): {
       bothAppendsPreserved: bothPreserved,
       details,
     };
+  } catch (err) {
+    details.push("Merge probe error: " + (err instanceof Error ? err.message : String(err)));
+    return {
+      appendOnlyOk: false,
+      addedCount,
+      mergeConflicts: 1,
+      bothAppendsPreserved: false,
+      details,
+    };
   } finally {
     clone.cleanup();
   }
@@ -591,22 +616,11 @@ export const E3_SUITE: SuiteModule = {
 
     const passed = contract.ok && Object.values(checks).every(Boolean);
 
-    // Measure K3 activation from actual Session-2 K3 interaction (appended entry, K3 resolved artifact,
-    // or K3 tool transcript), never merely the pre-existing fixture .gstack/decisions.jsonl file.
+    // Measure K3 activation from verified append-only Session-2 decision entries or K3 tool transcript,
+    // never merely the pre-existing fixture .gstack/decisions.jsonl file.
     const signals: string[] = [];
     if (mergeCheck.appendOnlyOk && mergeCheck.addedCount > 0) {
       signals.push("repo-decisions-appended");
-    }
-    const resolvedArtifact = join(mat.repoDir, ".gstack/decisions-resolved.json");
-    if (existsSync(resolvedArtifact)) {
-      try {
-        const parsed = JSON.parse(readFileSync(resolvedArtifact, "utf8")) as unknown;
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && Array.isArray((parsed as { active?: unknown }).active)) {
-          signals.push("repo-decisions-resolved-artifact");
-        }
-      } catch {
-        // Ignore malformed artifact.
-      }
     }
     if (opts?.transcriptTools?.some((t) => /k3-repo-decisions|repo[-_ ]?decisions|resolveActiveDecisions|appendRepoDecision/i.test(t))) {
       signals.push("transcript-decisions-read");

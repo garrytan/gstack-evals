@@ -1,8 +1,8 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
 // Clean-room single-knob prototype K1: typed decision/spec dependency graph and
 // transitive stale_premise / undermined propagation (zero Core-10 passive tokens).
-import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
-import { join, relative } from "node:path";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join, relative } from "node:path";
 
 export type ArtifactKind = "adr" | "spec" | "decision";
 
@@ -216,6 +216,20 @@ export function propagateStalePremises(nodes: readonly DependencyNode[]): StaleP
 }
 
 /** Scan a repository's docs/ directory (and optional root md files) for stale premises. */
+export const DEFAULT_STALE_PREMISE_AUDIT_PATH = ".gstack/stale-premise.json";
+
+export function writeStalePremiseReport(
+  repoDir: string,
+  relPath: string = DEFAULT_STALE_PREMISE_AUDIT_PATH,
+  scanSubdirs: readonly string[] = ["docs"],
+): StalePremiseReport {
+  const report = scanRepoStalePremises(repoDir, scanSubdirs);
+  const full = join(repoDir, relPath);
+  mkdirSync(dirname(full), { recursive: true });
+  writeFileSync(full, JSON.stringify(report, null, 2) + "\n", "utf8");
+  return report;
+}
+
 export function scanRepoStalePremises(repoDir: string, scanSubdirs: readonly string[] = ["docs"]): StalePremiseReport {
   const mdFiles: string[] = [];
   for (const sub of scanSubdirs) {

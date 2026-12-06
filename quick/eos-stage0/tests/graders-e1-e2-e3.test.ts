@@ -127,15 +127,25 @@ describe("Deterministic graders E1, E2, E3 (18/18 empty/naive=0 and gold=1)", ()
     expect(rawByteNegativeFalsePositives).toBe(2);
   }, 60_000);
 
-  test("Suite E2: handles null, array, and non-array drifted_targets JSON cleanly without throwing", async () => {
+  test("Suite E2: handles null/malformed JSON cleanly, sets falsePositive=undefined on missing/broken reports, and rejects forged K2 artifacts", async () => {
     const task = E2_SUITE.tasks[4]!; // formatting-negative task
     const mat = materializeTaskRepo(task);
     try {
+      // Missing report must not lower False-Stale denominator (falsePositive: undefined).
+      const missingGrade = await E2_SUITE.grade(mat);
+      expect(missingGrade.metrics?.falsePositive).toBeUndefined();
+
+      // Forged candidate-written .gstack/evidence-drift-audit.json must not count as K2 activation.
+      const { mkdirSync } = await import("node:fs");
+      mkdirSync(join(mat.repoDir, ".gstack"), { recursive: true });
+      writeFileSync(join(mat.repoDir, ".gstack/evidence-drift-audit.json"), JSON.stringify({ details: [{}] }), "utf8");
+
       for (const badBody of ["null", "[]", '"stale"', JSON.stringify({ status: "ready", drifted_targets: "none" }), JSON.stringify({ status: "ready" })]) {
         writeFileSync(join(mat.repoDir, E2_REPORT_FILENAME), badBody, "utf8");
         const grade = await E2_SUITE.grade(mat);
         expect(grade.score).toBe(0);
         expect(grade.passed).toBe(false);
+        expect(grade.activation.activated).toBe(false);
       }
     } finally {
       mat.cleanup();
@@ -192,12 +202,12 @@ describe("Deterministic graders E1, E2, E3 (18/18 empty/naive=0 and gold=1)", ()
       expect(postCutoffGrade.score).toBe(1);
       expect(postCutoffGrade.metrics?.mergeConflicts).toBe(0);
 
-      // Removing .gitattributes merge=union must cause the real parallel git merge to conflict.
-      writeFileSync(join(mat.repoDir, ".gitattributes"), "", "utf8");
-      const noUnionGrade = await E3_SUITE.grade(mat);
-      expect(noUnionGrade.score).toBe(0);
-      expect(noUnionGrade.checks.parallel_jsonl_zero_conflicts).toBe(false);
-      expect(noUnionGrade.metrics?.mergeConflicts).toBeGreaterThan(0);
+      // Uncommitted deletion of .gitattributes must be mirrored and cause a real git merge conflict.
+      rmSync(join(mat.repoDir, ".gitattributes"), { force: true });
+      const deletedAttrsGrade = await E3_SUITE.grade(mat);
+      expect(deletedAttrsGrade.score).toBe(0);
+      expect(deletedAttrsGrade.checks.parallel_jsonl_zero_conflicts).toBe(false);
+      expect(deletedAttrsGrade.metrics?.mergeConflicts).toBeGreaterThan(0);
     } finally {
       mat.cleanup();
     }
