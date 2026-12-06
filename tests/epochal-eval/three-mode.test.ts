@@ -1,11 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { EpochalClient } from "../../lanes/epochal-eval/client.ts";
-import { matchesCanaryPhrase } from "../../lanes/epochal-eval/leak-gate.ts";
+import { matchesCanaryPhrase, matchesCanaryUrl } from "../../lanes/epochal-eval/leak-gate.ts";
 import {
   DEFAULT_THREE_MODE_TASKS,
   renderThreeModeMarkdown,
   runThreeModeDiagnostic,
   serializeThreeModeReport,
+  toOpaqueSolverTaskId,
+  toSolverTaskPrompt,
   type SolverTaskPrompt,
   type ThreeModeSolver,
   type ThreeModeTask,
@@ -70,9 +72,10 @@ describe("3-mode temporal diagnostic", () => {
     // t2: needs time-gated retrieval (no_search FAIL, time_gated PASS, live_or_exa PASS + LEAK)
     // t3: needs time-gated retrieval, live drifts away (no_search FAIL, time_gated PASS, live_or_exa FAIL + LEAK)
     // t4: fails time-gated, inflated by future leak in live_or_exa (no_search FAIL, time_gated FAIL, live_or_exa PASS + LEAK)
+    const t1Opaque = toOpaqueSolverTaskId("t1");
     const solver: ThreeModeSolver = ({ mode, task, hits }) => {
       if (mode === "no_search") {
-        return { answer: task.id === "t1" ? "zig" : "unknown", tool_calls: 0, latency_ms: 5 };
+        return { answer: task.id === t1Opaque ? "zig" : "unknown", tool_calls: 0, latency_ms: 5 };
       }
       const joined = hits.map((h) => h.snippet).join(" ");
       return { answer: joined, tool_calls: 1, latency_ms: 10 };
@@ -194,7 +197,10 @@ describe("3-mode temporal diagnostic", () => {
   });
 
   test("flags parametric saturation when no_search meets or exceeds the 0.75 ceiling", async () => {
-    const memorizedById: Record<string, string> = { t1: "zig", t2: "rollup" };
+    const memorizedById: Record<string, string> = {
+      [toOpaqueSolverTaskId("t1")]: "zig",
+      [toOpaqueSolverTaskId("t2")]: "rollup",
+    };
     const report = await runThreeModeDiagnostic({
       tasks: SAMPLE_TASKS.slice(0, 2),
       nowMs: () => FIXED_NOW,
@@ -375,7 +381,7 @@ describe("3-mode temporal diagnostic", () => {
     expect(report.decomposition.flags).not.toContain("future_leak_confirmed");
   });
 
-  test("passes a strictly neutral solver-facing task struct { id, query, cutoff_iso } omitting ground-truth answer keys", async () => {
+  test("passes a strictly neutral solver-facing task struct { id, query, cutoff_iso } with opaque id and zero canary leakage", async () => {
     const receivedTasks: Array<Record<string, unknown>> = [];
     const solver: ThreeModeSolver = ({ task }) => {
       const promptTask: SolverTaskPrompt = task;
@@ -383,7 +389,7 @@ describe("3-mode temporal diagnostic", () => {
       return { answer: "zig", tool_calls: 0, latency_ms: 1 };
     };
 
-    const targetTask = DEFAULT_THREE_MODE_TASKS[0];
+    const targetTask = DEFAULT_THREE_MODE_TASKS.find((t) => t.id === "react-rsc-pre-cve-2025-55182")!;
     await runThreeModeDiagnostic({
       tasks: [targetTask],
       solver,
@@ -395,7 +401,9 @@ describe("3-mode temporal diagnostic", () => {
     expect(receivedTasks).toHaveLength(3);
     for (const seen of receivedTasks) {
       expect(Object.keys(seen).sort()).toEqual(["cutoff_iso", "id", "query"]);
-      expect(seen.id).toBe(targetTask.id);
+      expect(seen.id).toBe(toOpaqueSolverTaskId(targetTask.id));
+      expect(String(seen.id)).toMatch(/^task-[0-9a-f]{12}$/);
+      expect(String(seen.id)).not.toContain("cve-2025-55182");
       expect(seen.query).toBe(targetTask.query);
       expect(seen.cutoff_iso).toBe(targetTask.cutoff_utc);
       expect(Object.isFrozen(seen)).toBe(true);
@@ -406,6 +414,21 @@ describe("3-mode temporal diagnostic", () => {
       expect("title" in seen).toBe(false);
       expect("category" in seen).toBe(false);
       expect("cutoff_utc" in seen).toBe(false);
+    }
+
+    // Verify EVERY default task prompt leaks zero post-cutoff canaries, URLs, or expected facts in any field
+    for (const task of DEFAULT_THREE_MODE_TASKS) {
+      const prompt = toSolverTaskPrompt(task);
+      const blob = `${prompt.id} ${prompt.query} ${prompt.cutoff_iso}`;
+      for (const canary of task.post_cutoff_canaries) {
+        expect(matchesCanaryPhrase(blob, canary)).toBe(false);
+      }
+      for (const urlFrag of task.post_cutoff_urls ?? []) {
+        expect(matchesCanaryUrl(blob, urlFrag)).toBe(false);
+      }
+      for (const fact of task.expected_pre_cutoff_facts) {
+        expect(matchesCanaryPhrase(blob, fact)).toBe(false);
+      }
     }
   });
 

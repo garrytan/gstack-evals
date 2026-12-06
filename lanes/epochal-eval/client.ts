@@ -326,6 +326,9 @@ export function redactJsonStrings<T>(value: T, redactor: (s: string) => string):
   if (typeof value === "string") {
     return redactor(value) as unknown as T;
   }
+  if (value instanceof Date) {
+    return redactor(value.toISOString()) as unknown as T;
+  }
   if (Array.isArray(value)) {
     return value.map((item) => redactJsonStrings(item, redactor)) as unknown as T;
   }
@@ -333,12 +336,31 @@ export function redactJsonStrings<T>(value: T, redactor: (s: string) => string):
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
       if (v !== undefined) {
-        out[redactor(k)] = redactJsonStrings(v, redactor);
+        Object.defineProperty(out, redactor(k), {
+          value: redactJsonStrings(v, redactor),
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
       }
     }
     return out as T;
   }
   return value;
+}
+
+function redactResponseBodyForCassette(bodyText: string, secrets: readonly string[]): string {
+  const redactor = (s: string): string => redactSecrets(s, secrets);
+  const trimmed = bodyText.trim();
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(bodyText) as unknown;
+      return redactSecrets(JSON.stringify(redactJsonStrings(parsed, redactor)), secrets);
+    } catch {
+      // Non-JSON or truncated JSON falls back to raw string redaction.
+    }
+  }
+  return redactSecrets(bodyText, secrets);
 }
 
 export function serializeRedactedJson(value: unknown, redactor: (s: string) => string): string {
@@ -483,15 +505,17 @@ export class JsonlCassette {
     if (this.mode !== "record") {
       throw new EpochalError("Cannot append to a replay-mode cassette");
     }
+    const redactor = (s: string): string => redactSecrets(s, secrets);
     const cleanEntry: CassetteEntry = {
       ...entry,
       source: entry.source ?? this.source,
       url: redactSecrets(entry.url, secrets),
       headers: sanitizeHeadersForCassette(entry.headers, secrets),
+      body: redactJsonStrings(entry.body, redactor),
       response: {
         status: entry.response.status,
         headers: sanitizeHeadersForCassette(entry.response.headers, secrets),
-        body_text: redactSecrets(entry.response.body_text, secrets),
+        body_text: redactResponseBodyForCassette(entry.response.body_text, secrets),
       },
       ...(entry.transport_error !== undefined
         ? { transport_error: redactSecrets(entry.transport_error, secrets) }
@@ -920,7 +944,11 @@ export class EpochalClient {
       (s) => this.redact(s),
     );
     if (this.strictAsOf) {
-      assertEchoedAsOf(instant.raw, parsed.as_of, this.nowMs());
+      const ownAsOf =
+        parsed && typeof parsed === "object" && Object.prototype.hasOwnProperty.call(parsed, "as_of")
+          ? parsed.as_of
+          : undefined;
+      assertEchoedAsOf(instant.raw, ownAsOf, this.nowMs());
     }
     return parsed;
   }
@@ -965,7 +993,10 @@ export class EpochalClient {
       const fetchStatusMessage = redactSecrets(raw.headers["x-fetch-status-message"] ?? "", secrets);
       const rawRequestId = raw.headers["x-request-id"] ?? null;
       const requestId = rawRequestId !== null ? redactSecrets(rawRequestId, secrets) : null;
+      const rawContentType = raw.headers["content-type"] ?? null;
+      const contentType = rawContentType !== null ? redactSecrets(rawContentType, secrets) : null;
       const mementoDatetime = raw.headers["memento-datetime"]?.trim() || null;
+      const safeMemento = mementoDatetime !== null ? redactSecrets(mementoDatetime, secrets) : null;
       const isSuccessfulCapture = statusHeader === undefined || (fetchStatusCode >= 200 && fetchStatusCode < 300);
 
       if (this.strictAsOf) {
@@ -974,7 +1005,7 @@ export class EpochalClient {
           if (!Number.isFinite(mementoMs)) {
             throw new EpochalAsOfMismatchError(
               instant.normalizedIso,
-              mementoDatetime,
+              safeMemento,
               "unparseable Memento-Datetime header",
               "unparseable",
             );
@@ -982,7 +1013,7 @@ export class EpochalClient {
           if (mementoMs > instant.epochMs) {
             throw new EpochalAsOfMismatchError(
               instant.normalizedIso,
-              mementoDatetime,
+              safeMemento,
               "Memento-Datetime header exceeds requested Accept-Datetime",
               "later",
             );
@@ -1000,11 +1031,11 @@ export class EpochalClient {
         format: "page",
         as_of: mementoDatetime ? instant.normalizedIso : null,
         request_id: requestId,
-        url,
+        url: this.redact(url),
         fetch_status_code: fetchStatusCode,
         fetch_status_message: fetchStatusMessage,
-        content_type: raw.headers["content-type"] ?? null,
-        memento_datetime: mementoDatetime,
+        content_type: contentType,
+        memento_datetime: safeMemento,
         body: this.redact(raw.bodyText),
       };
     }
@@ -1014,7 +1045,11 @@ export class EpochalClient {
       (s) => this.redact(s),
     );
     if (this.strictAsOf) {
-      assertEchoedAsOf(instant.raw, parsed.as_of, this.nowMs());
+      const ownAsOf =
+        parsed && typeof parsed === "object" && Object.prototype.hasOwnProperty.call(parsed, "as_of")
+          ? parsed.as_of
+          : undefined;
+      assertEchoedAsOf(instant.raw, ownAsOf, this.nowMs());
     }
     return { format: "structured", ...parsed };
   }

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   CassetteMissError,
   EpochalAsOfMismatchError,
@@ -124,16 +125,21 @@ export const DEFAULT_THREE_MODE_TASKS: readonly ThreeModeTask[] = [
   },
 ];
 
-/** Strictly neutral task view passed to solvers; omits ground-truth facts, canaries, and titles. */
+/** Strictly neutral task view passed to solvers; omits ground-truth facts, canaries, raw task slugs, and titles. */
 export interface SolverTaskPrompt {
   readonly id: string;
   readonly query: string;
   readonly cutoff_iso: string;
 }
 
+export function toOpaqueSolverTaskId(taskId: string): string {
+  const digest = createHash("sha256").update(taskId).digest("hex").slice(0, 12);
+  return `task-${digest}`;
+}
+
 export function toSolverTaskPrompt(task: ThreeModeTask): SolverTaskPrompt {
   return Object.freeze({
-    id: task.id,
+    id: toOpaqueSolverTaskId(task.id),
     query: task.query,
     cutoff_iso: task.cutoff_utc,
   });
@@ -683,9 +689,12 @@ export async function runThreeModeDiagnostic(options: RunThreeModeOptions): Prom
 
 export function serializeThreeModeReport(
   report: ThreeModeReport,
-  extraSecrets: readonly string[] = [],
+  redactorOrSecrets: ((s: string) => string) | readonly string[] = [],
 ): string {
-  const secrets = [...getConfiguredEnvSecrets(), ...extraSecrets];
+  if (typeof redactorOrSecrets === "function") {
+    return serializeRedactedJson(report, redactorOrSecrets);
+  }
+  const secrets = [...getConfiguredEnvSecrets(), ...redactorOrSecrets];
   return serializeRedactedJson(report, (s) => redactSecrets(s, secrets));
 }
 

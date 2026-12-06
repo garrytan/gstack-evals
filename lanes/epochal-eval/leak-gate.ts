@@ -452,7 +452,7 @@ export class ExaSearchClient {
           from_cassette: true,
           error_type: `http_${entry.response.status}`,
         });
-        throw new EpochalError(`Exa API error (${entry.response.status}): ${redactSecrets(entry.response.body_text.slice(0, 200), secrets)}`);
+        throw new EpochalError(`Exa API error (${entry.response.status}): ${redactSecrets(entry.response.body_text, secrets).slice(0, 200)}`);
       }
       const results = parseExaSearchResults(entry.response.body_text, entry.response.status, secrets);
       if (!results) {
@@ -466,7 +466,7 @@ export class ExaSearchClient {
           error_type: "invalid_schema",
         });
         throw new EpochalError(
-          `Exa API response (${entry.response.status}) missing results array: ${redactSecrets(entry.response.body_text.slice(0, 200), secrets)}`,
+          `Exa API response (${entry.response.status}) missing results array: ${redactSecrets(entry.response.body_text, secrets).slice(0, 200)}`,
         );
       }
       this.telemetry.push({
@@ -573,7 +573,7 @@ export class ExaSearchClient {
         from_cassette: false,
         error_type: `http_${res.status}`,
       });
-      throw new EpochalError(`Exa API error (${res.status}): ${redactSecrets(bodyText.slice(0, 200), activeSecrets)}`);
+      throw new EpochalError(`Exa API error (${res.status}): ${redactSecrets(bodyText, activeSecrets).slice(0, 200)}`);
     }
 
     const results = parseExaSearchResults(bodyText, res.status, activeSecrets);
@@ -588,7 +588,7 @@ export class ExaSearchClient {
         error_type: "invalid_schema",
       });
       throw new EpochalError(
-        `Exa API response (${res.status}) missing results array: ${redactSecrets(bodyText.slice(0, 200), activeSecrets)}`,
+        `Exa API response (${res.status}) missing results array: ${redactSecrets(bodyText, activeSecrets).slice(0, 200)}`,
       );
     }
     this.telemetry.push({
@@ -1175,9 +1175,12 @@ export async function runLeakGateBenchmark(options: RunLeakGateOptions): Promise
 
 export function serializeLeakGateReport(
   report: LeakGateReport,
-  extraSecrets: readonly string[] = [],
+  redactorOrSecrets: ((s: string) => string) | readonly string[] = [],
 ): string {
-  const secrets = [...getConfiguredEnvSecrets(), ...extraSecrets];
+  if (typeof redactorOrSecrets === "function") {
+    return serializeRedactedJson(report, redactorOrSecrets);
+  }
+  const secrets = [...getConfiguredEnvSecrets(), ...redactorOrSecrets];
   return serializeRedactedJson(report, (s) => redactSecrets(s, secrets));
 }
 

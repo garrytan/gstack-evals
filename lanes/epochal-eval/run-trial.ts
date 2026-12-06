@@ -18,6 +18,7 @@ import {
   LEAK_GATE_EVENTS,
   renderLeakGateMarkdown,
   runLeakGateBenchmark,
+  serializeLeakGateReport,
   type LeakGateProviderName,
   type LeakGateReport,
 } from "./leak-gate.ts";
@@ -25,6 +26,7 @@ import {
   DEFAULT_THREE_MODE_TASKS,
   renderThreeModeMarkdown,
   runThreeModeDiagnostic,
+  serializeThreeModeReport,
   type ThreeModeReport,
   type ThreeModeSolver,
 } from "./three-mode.ts";
@@ -544,7 +546,7 @@ export async function runCli(argv: readonly string[], deps: RunCliDeps = {}): Pr
     mkdirSync(args.outDir, { recursive: true });
     const lgJsonPath = join(args.outDir, "leak-gate.json");
     const lgMdPath = join(args.outDir, "leak-gate.md");
-    writeFileSync(lgJsonPath, serializeRedactedJson(leakGate, redactOutput), "utf8");
+    writeFileSync(lgJsonPath, serializeLeakGateReport(leakGate, redactOutput), "utf8");
     writeFileSync(lgMdPath, redactOutput(renderLeakGateMarkdown(leakGate)), "utf8");
     writtenFiles.push(lgJsonPath, lgMdPath);
   }
@@ -567,7 +569,7 @@ export async function runCli(argv: readonly string[], deps: RunCliDeps = {}): Pr
     if (threeMode) {
       const tmJsonPath = join(args.outDir, "three-mode.json");
       const tmMdPath = join(args.outDir, "three-mode.md");
-      writeFileSync(tmJsonPath, serializeRedactedJson(threeMode, redactOutput), "utf8");
+      writeFileSync(tmJsonPath, serializeThreeModeReport(threeMode, redactOutput), "utf8");
       writeFileSync(tmMdPath, redactOutput(renderThreeModeMarkdown(threeMode)), "utf8");
       writtenFiles.push(tmJsonPath, tmMdPath);
     }

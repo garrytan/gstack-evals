@@ -617,4 +617,83 @@ describe("Epochal vs Exa leak-gate benchmark runner", () => {
     expect(cleanMd).not.toContain(reflectedExaKey);
     expect(cleanMd).toContain("[REDACTED]");
   });
+
+  test("redacts Exa secrets straddling the 200-char excerpt boundary and Unicode-escaped secrets in cassettes", async () => {
+    const boundarySecret = "exaboundary-" + "secret-token-987654321";
+    const pad = "x".repeat(175);
+    const cassette = JsonlCassette.recordInMemory();
+    let mode: "http-err" | "bad-schema" | "unicode-ok" = "http-err";
+    // Encode leading 'e' as \u0065 in raw JSON body
+    const escapedSecret = "\\u0065" + boundarySecret.slice(1);
+
+    const exa = new ExaSearchClient({
+      apiKey: boundarySecret,
+      cassette,
+      nowMs: () => FIXED_NOW,
+      fetchImpl: async () => {
+        if (mode === "http-err") {
+          return new Response(`${pad}${boundarySecret} trailing`, { status: 500 });
+        }
+        if (mode === "bad-schema") {
+          return new Response(JSON.stringify({ detail: `${pad}${boundarySecret}` }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(
+          `{"requestId":"u-exa","results":[{"title":"Echo ${escapedSecret}","url":"https://example.org/u","publishedDate":"2026-01-01T00:00:00Z","highlights":["hi"]}]}`,
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+
+    // Live error and invalid-schema paths must redact full body BEFORE slicing to 200 chars
+    try {
+      await exa.searchDateFiltered("q-err", "2026-03-01T00:00:00Z");
+      expect.unreachable("should throw");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      expect(msg).not.toContain(boundarySecret.slice(0, 12));
+      expect(msg).toContain("[REDACTED]");
+    }
+
+    mode = "bad-schema";
+    try {
+      await exa.searchDateFiltered("q-schema", "2026-03-01T00:00:00Z");
+      expect.unreachable("should throw");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      expect(msg).not.toContain(boundarySecret.slice(0, 12));
+      expect(msg).toContain("[REDACTED]");
+    }
+
+    // Unicode-escaped secret in 200 response must be scrubbed from decoded cassette before saving
+    mode = "unicode-ok";
+    const okRes = await exa.searchDateFiltered("q-unicode", "2026-03-01T00:00:00Z");
+    expect(okRes.hits[0].title).toBe("Echo [REDACTED]");
+
+    const entries = cassette.getRecordedEntries();
+    for (const entry of entries) {
+      expect(entry.response.body_text).not.toContain(boundarySecret);
+      if (entry.response.body_text.trim().startsWith("{")) {
+        expect(JSON.stringify(JSON.parse(entry.response.body_text))).not.toContain(boundarySecret);
+      }
+    }
+
+    // Keyless replay with zero API key still yields redacted error excerpts and redacted hits
+    const prevExa = process.env["EXA_API_KEY"];
+    delete process.env["EXA_API_KEY"];
+    try {
+      const replayExa = new ExaSearchClient({
+        cassette: JsonlCassette.replayFromEntries(entries),
+        nowMs: () => FIXED_NOW,
+      });
+      await expect(replayExa.searchDateFiltered("q-err", "2026-03-01T00:00:00Z")).rejects.toThrow("[REDACTED]");
+      await expect(replayExa.searchDateFiltered("q-schema", "2026-03-01T00:00:00Z")).rejects.toThrow("[REDACTED]");
+      const replayed = await replayExa.searchDateFiltered("q-unicode", "2026-03-01T00:00:00Z");
+      expect(replayed.hits[0].title).toBe("Echo [REDACTED]");
+    } finally {
+      if (prevExa !== undefined) process.env["EXA_API_KEY"] = prevExa;
+    }
+  });
 });
