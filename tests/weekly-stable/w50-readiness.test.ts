@@ -256,11 +256,12 @@ describe("pre-run change 9 bundle, oracle-verified MultiLang v2 manifest, and Ne
     expect(readFileSync(join(REPO, CHANGE8, "README.md"), "utf8")).toContain("status: superseded");
   });
 
-  test("NEON_ENABLED defaults to false while Neon model and OpenRouter identity are pinned", () => {
-    expect(NEON_ENABLED).toBe(false);
-    expect(neonEnabled({})).toBe(false);
-    expect(neonEnabled({ NEON_ENABLED: "true" })).toBe(true);
-    expect(neonEnabled({ NEON_ENABLED: "false" })).toBe(false);
+  test("NEON_ENABLED defaults to true in pre-run change 11 while Neon model and OpenRouter identity are pinned", () => {
+    expect(NEON_ENABLED).toBe(true);
+    expect(neonEnabled({})).toBe(true);
+    expect(neonEnabled({ NEON_ENABLED: "true" })).toBe(true); // pregate-literal: SOL_ENABLED=true env override test
+    expect(neonEnabled({ NEON_ENABLED: "false" })).toBe(false); // pregate-literal: NEON_ENABLED=false env override test
+    expect(weekModels()).toEqual(["opus", "neon"]);
     expect(weekModels(true, false)).toEqual(["opus", "sol"]);
     expect(weekModels(true, true)).toEqual(["opus", "sol", "neon"]);
 
@@ -3948,7 +3949,7 @@ describe("PR #529 Pass-2 deferred guards and v2 end-to-end pipeline", () => {
         const preRes = spawnSync("/bin/sh", ["-c", preCmd], { encoding: "utf8", env: runEnv });
         expect(preRes.status).toBe(0);
         expect(runGit(cloneDir, ["remote"], runEnv).stdout.trim()).toBe("");
-        expect(spawnSync("git", ["config", "--global", "--get", "receive.shallowUpdate"], { encoding: "utf8", env: runEnv }).stdout.trim()).toBe("true");
+        expect(spawnSync("git", ["config", "--global", "--get", "receive.shallowUpdate"], { encoding: "utf8", env: runEnv }).stdout.trim()).toBe("true"); // pregate-literal: SOL_ENABLED=true git config value
 
         const setupRes = spawnSync("/bin/sh", ["-c", hmTaskSetupSh], { cwd: cloneDir, encoding: "utf8", env: runEnv });
         expect(setupRes.status).toBe(0);
@@ -3992,7 +3993,7 @@ describe("PR #529 Pass-2 deferred guards and v2 end-to-end pipeline", () => {
       const lockedHome = join(tmp, "home-locked");
       mkdirSync(lockedHome, { recursive: true });
       const lockedEnv = scopedEnv(lockedHome, join(tmp, "locked-origin.git"));
-      expect(spawnSync("git", ["config", "--global", "receive.shallowUpdate", "true"], { encoding: "utf8", env: lockedEnv }).status).toBe(0);
+      expect(spawnSync("git", ["config", "--global", "receive.shallowUpdate", "true"], { encoding: "utf8", env: lockedEnv }).status).toBe(0); // pregate-literal: SOL_ENABLED=true git config value
       writeFileSync(join(lockedHome, ".gitconfig.lock"), "");
       expect(spawnSync("/bin/sh", ["-c", multiLangPostTaskSetupScript()], { encoding: "utf8", env: lockedEnv }).status).not.toBe(0);
     } finally {
@@ -4000,9 +4001,9 @@ describe("PR #529 Pass-2 deferred guards and v2 end-to-end pipeline", () => {
     }
   }, 30_000);
 
-  test("pre-run change 10 calibrates Sol high rates/caps, keeps NEON_ENABLED false, and enforces estimate-route proxy bounds", () => {
+  test("pre-run change 10 calibrates Sol high rates/caps and enforces estimate-route proxy bounds (NEON_ENABLED enabled in change 11)", () => {
     expect(existsSync(join(REPO, CHANGE10, "README.md"))).toBe(true);
-    expect(NEON_ENABLED).toBe(false);
+    expect(NEON_ENABLED).toBe(true);
     expect(MODELS.sol.effort).toBe("high");
     expect(MODELS.sol.rates).toEqual({ candidate: 0.27, stable: 0.27, none: 0.24 });
     expect(WEEK_CAPS.sol).toEqual({ model: 320, ubicloud: 35, meter: 20 });

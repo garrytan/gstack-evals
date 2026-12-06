@@ -295,12 +295,13 @@ describe("Sol effort high and Gemini 4 Neon wing on OpenRouter", () => {
     expect(tbl.find((r) => r.trial === "t_good")!.outcome).toBe("graded");
   });
 
-  test("Neon wing is feature-flagged off by default, routes via OpenRouter google-vertex/global ZDR, and shares Claude Code tars", () => {
-    expect(NEON_ENABLED).toBe(false);
-    expect(neonEnabled({})).toBe(false);
-    expect(neonEnabled({ NEON_ENABLED: "true" })).toBe(true);
+  test("Neon wing is enabled by default in pre-run change 11, routes via OpenRouter google-vertex/global ZDR, and shares Claude Code tars", () => {
+    expect(NEON_ENABLED).toBe(true);
+    expect(neonEnabled({})).toBe(true);
+    expect(neonEnabled({ NEON_ENABLED: "true" })).toBe(true); // pregate-literal: SOL_ENABLED=true env override test
     expect(neonEnabled({ NEON_ENABLED: "1" })).toBe(true);
-    expect(neonEnabled({ NEON_ENABLED: "false" })).toBe(false);
+    expect(neonEnabled({ NEON_ENABLED: "false" })).toBe(false); // pregate-literal: NEON_ENABLED=false env override test
+    expect(weekModels(false, true)).toEqual(["opus", "neon"]);
     expect(weekModels(true, false)).toEqual(["opus", "sol"]);
     expect(weekModels(true, true)).toEqual(["opus", "sol", "neon"]);
 
@@ -326,15 +327,15 @@ describe("Sol effort high and Gemini 4 Neon wing on OpenRouter", () => {
     }
 
     const base = weekBase("2026-12-11"), neonItems = itemsOf(base, "neon");
-    expect(neonItems).toEqual(["ws-2026-12-11-neon-1", "ws-2026-12-11-neon-2", "ws-2026-12-11-neon-3"]);
-    expect(neonItems.map(modelOfItem)).toEqual(["neon", "neon", "neon"]);
+    expect(neonItems).toEqual(["ws-2026-12-11-neon-1"]);
+    expect(neonItems.map(modelOfItem)).toEqual(["neon"]);
     expect(modelOfItem(NEON_PILOT.item)).toBe("neon");
-    expect(neonItems.map(dirOf)).toEqual(["n1", "n2", "n3"]);
-    expect(neonItems.map(baseOf)).toEqual([base, base, base]);
+    expect(neonItems.map(dirOf)).toEqual(["n1"]);
+    expect(neonItems.map(baseOf)).toEqual([base]);
     expect(neonItems.map(capOf)).toEqual([...PART_CAPS.neon]);
-    expect([wingPaid("neon"), weekStop(["opus", "sol", "neon"])]).toEqual([480, 1520]);
+    expect([wingPaid("neon"), weekStop(["opus", "neon"]), weekStop(["opus", "sol", "neon"])]).toEqual([480, 1145, 1520]);
     expect(PART_CAPS.neon.reduce((x, y) => x + y, 0)).toBe(WEEK_CAPS.neon.model + WEEK_CAPS.neon.ubicloud);
-    expect([concurrentOf(neonItems[0]!), concurrentOf(NEON_PILOT.item)]).toEqual([8, 2]);
+    expect([concurrentOf(neonItems[0]!), concurrentOf(NEON_PILOT.item)]).toEqual([4, 2]);
     expect(labelsOf("neon")).toEqual(["neon-candidate", "neon-stable", "neon-none"]);
     expect(armOfLabel("neon-candidate")).toEqual({ model: "neon", arm: "candidate" });
     expect(tarNameOf("neon", "candidate")).toBe("candidate");
@@ -343,7 +344,7 @@ describe("Sol effort high and Gemini 4 Neon wing on OpenRouter", () => {
     expect(treesOf("/arms", "neon").map((t) => t.label)).toEqual(["candidate", "stable"]);
 
     const p = profileFor(neonItems[0]!, null);
-    expect([p.tars, p.concurrent, p.prepareRun, p.proxyConfig]).toEqual([["candidate", "stable", "none"], 8, WEEKLY_PREPARE, WEEKLY_PROXY_ROUTES]);
+    expect([p.tars, p.concurrent, p.prepareRun, p.proxyConfig]).toEqual([["candidate", "stable", "none"], 4, WEEKLY_PREPARE, WEEKLY_PROXY_ROUTES]);
   });
 
   test("claudeWeeklyRow grades laneb-weekly-claude Neon trials and weekRecord aggregates 3 models with effort and route metadata", () => {
@@ -399,8 +400,8 @@ describe("Sol effort high and Gemini 4 Neon wing on OpenRouter", () => {
       neon: { smoke: ok, arms: { pass: true, tars: TARS }, look: null },
     };
     expect(contaminationGate(w, ["opus", "sol", "neon"])).toEqual([]);
-    expect(paidGate(w, "launch", "n2", "neon-s390-2", "neon")).toEqual([]);
-    expect(paidGate({ ...w, neon: { smoke: null, arms: null, look: null } }, "launch", "n2", "neon-s390-2", "neon")).toEqual([
+    expect(paidGate(w, "launch", "n1", "neon-s390-1", "neon")).toEqual([]);
+    expect(paidGate({ ...w, neon: { smoke: null, arms: null, look: null } }, "launch", "n1", "neon-s390-1", "neon")).toEqual([
       "the arms check has not passed for this week; run weekly arms check --model neon",
       "the smoke has not been read; run weekly smoke --model neon first",
     ]);
@@ -409,11 +410,11 @@ describe("Sol effort high and Gemini 4 Neon wing on OpenRouter", () => {
     expect(tableGate({ ...w, neon: { smoke: null, arms: null, look: null } }, [neonRow])).toEqual(["the table holds Neon sessions but Neon's arms check has not passed for this week"]);
     expect(stateOf(w, "neon").arms?.pass).toBe(true);
 
-    // 3-model launch guard against $1,520 week stop
+    // 3-model launch guard against $1,520 week stop (3 Opus + 3 Sol + 1 Neon 20-task part)
     const base = "ws-2026-12-11", allItems = partItems(base, ["opus", "sol", "neon"]);
-    expect(allItems).toHaveLength(9);
-    const run = Array.from({ length: 130 }, (_, i) => "org__repo-" + (i + 1)), pilot = ["org__pilot-1", "org__pilot-2", "org__pilot-3"];
-    const plans = Object.fromEntries(allItems.map((i) => [i, { parts: weekPlan(i, run, pilot, [], 1), finished: [] as string[] }]));
+    expect(allItems).toHaveLength(7);
+    const run = Array.from({ length: 130 }, (_, i) => "org__repo-" + (i + 1)), neonRun = run.slice(0, 20), pilot = ["org__pilot-1", "org__pilot-2", "org__pilot-3"];
+    const plans = Object.fromEntries(allItems.map((i) => [i, { parts: weekPlan(i, modelOfItem(i) === "neon" ? neonRun : run, pilot, [], 1), finished: [] as string[] }]));
     const approval = (item: string, usd: number): Row => ({ ts: "t", item, kind: "approval", id: "approval", usd_micros: toMicros(usd) } as Row);
     const ledgers = Object.fromEntries(allItems.map((i) => [i, [approval(i, capOf(i))]]));
     const gOk = guard(allItems[6]!, ledgers, plans, 40, undefined, ["opus", "sol", "neon"]);
@@ -423,7 +424,7 @@ describe("Sol effort high and Gemini 4 Neon wing on OpenRouter", () => {
     expect(gOver.ok).toBe(false);
     expect(gOver.why[0]).toMatch(/\$1520 week stop/);
     const ledgerPath = join(scratch("weekly-neon-approve-"), "neon.jsonl");
-    approve(ledgerPath, NEON_PILOT.item, 20, "captain");
+    approve(ledgerPath, NEON_PILOT.item, NEON_PILOT.capUsd, "captain");
     expect(readFileSync(ledgerPath, "utf8")).toContain("OpenRouter google-vertex/global");
   });
 });

@@ -93,6 +93,7 @@ export function weeklyRun(run: string, model: ModelKey, manifests = join(REPO, "
     route: M.route,
     ...(M.providerPin ? { provider: M.providerPin } : {}),
     effort,
+    allowance_usd: M.allowanceUsd,
     agent: agentImport,
     eval_subject_immunity: true,
     auto_escalate: "off",
@@ -119,6 +120,7 @@ export function weeklyRun(run: string, model: ModelKey, manifests = join(REPO, "
       proxy_config: "lanes/weekly-stable/proxy.ts",
       agent: WEEKLY_CLAUDE_AGENT.import_path,
       model: MODELS.neon.id,
+      allowance_usd: MODELS.neon.allowanceUsd,
       effort: MODELS.neon.effort,
     };
   }

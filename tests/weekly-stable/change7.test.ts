@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { toMicros, type Row } from "../../quick/laneb/runner/ledger.ts";
-import { PART_CAPS, SOL_ENABLED, weekModels, weekStop } from "../../lanes/weekly-stable/pins.ts";
+import { NEON_ENABLED, PART_CAPS, SOL_ENABLED, solEnabled, weekModels, weekStop } from "../../lanes/weekly-stable/pins.ts";
 import { guard, itemsOf, partItems, taskLists, weekBase, weekPlan, weekSeed } from "../../lanes/weekly-stable/plan.ts";
 
 const L = taskLists(), SEED = weekSeed("2026-12-04"), BASE = weekBase("2026-12-04"), OPUS = itemsOf(BASE, "opus"), SOL = itemsOf(BASE, "sol");
@@ -17,16 +17,19 @@ const plans = Object.fromEntries([...OPUS, ...SOL].map((i) => [i, { parts: weekP
 const approval = (item: string, usd: number): Row => ({ ts: "t", item, kind: "approval", id: "approval", usd_micros: toMicros(usd) } as Row);
 const ledgers = Object.fromEntries([...OPUS.map((i, k) => [i, [approval(i, PART_CAPS.opus[k]!)]]), ...SOL.map((i, k) => [i, [approval(i, PART_CAPS.sol[k]!)]])]);
 
-describe("Sol is on (pre-run change 7, calibrated in pre-run change 10)", () => {
-  test("SOL_ENABLED is true, so a week resolves Opus and Sol under the $1020 stop", () => {
-    expect(SOL_ENABLED).toBe(true);
-    expect(weekModels()).toEqual(["opus", "sol"]);
-    expect(weekStop(weekModels())).toBe(1020);
-    expect(partItems(BASE, weekModels())).toEqual([...OPUS, ...SOL]);
+describe("Sol opt-in and default wings (pre-run change 7, calibrated in change 10, switched to Opus+Neon in change 11)", () => {
+  test("SOL_ENABLED defaults false while NEON_ENABLED defaults true ($1145 Opus+Neon), and SOL_ENABLED=true resolves Opus+Sol under $1020", () => {
+    expect([SOL_ENABLED, NEON_ENABLED]).toEqual([false, true]);
+    expect(solEnabled({ SOL_ENABLED: "true" })).toBe(true); // pregate-literal: SOL_ENABLED=true env override test
+    expect(weekModels()).toEqual(["opus", "neon"]);
+    expect(weekStop(weekModels())).toBe(1145);
+    expect(weekModels(true, false)).toEqual(["opus", "sol"]);
+    expect(weekStop(weekModels(true, false))).toBe(1020);
+    expect(partItems(BASE, weekModels(true, false))).toEqual([...OPUS, ...SOL]);
   });
-  test("with the switch off, a week still resolves Opus alone under the $645 stop", () => {
-    expect(weekModels(false)).toEqual(["opus"]);
-    expect(weekStop(weekModels(false))).toBe(645);
+  test("with both switches off, a week still resolves Opus alone under the $645 stop", () => {
+    expect(weekModels(false, false)).toEqual(["opus"]);
+    expect(weekStop(weekModels(false, false))).toBe(645);
   });
 });
 
