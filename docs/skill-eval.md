@@ -70,7 +70,7 @@ A flag row marked "not built" is refused with E_USAGE naming the unit that build
 | `--isolation` | docker | process must be explicit, and a counted run (a real host) refuses it with E_ISOLATION_COUNTED. Under docker, preflight runs task controls in containers on the trial image `doctor` pinned; with no daemon it stops with E_ISOLATION_UNSAFE, and with no pin for this checkout's recipe with E_IMAGE_STALE. |
 | `--parallel` | min(4, available parallelism) | Sessions at once. |
 | `--timeout` | 600 | Seconds per session; a sidecar timeout_s overrides it per task. |
-| `--judge-model` | the policy's default for the subjects' provider | The cross-family judge for tasks with a judge rubric. |
+| `--judge-model` | the policy's default for the first `--model`'s provider | The cross-family judge for tasks with a judge rubric. |
 | `--margin` | none | A non-inferiority margin in percentage points; needed for `noninferior: true`. |
 | `--resume` | none | Continue a stopped run on Claude Code or Codex from its out directory: finished sessions whose key still matches are reused. A reused judged session whose judge model, rubric or judge code changed is judged again from its journaled answer and evidence, and is not rerun. The fake host refuses it (E_USAGE). |
 | `--repair` | none | With `--resume <out>`: rerun the cells whose key changed under a new verdict id; the value names the repair. |
