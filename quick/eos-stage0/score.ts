@@ -279,12 +279,26 @@ export function scoreStage0Trials(
     const gstackSummary = reliabilityBySuiteAndArm[suite + "::gstack-v1.109.0.0"] ?? null;
     const knobSummary = reliabilityBySuiteAndArm[suite + "::" + knob] ?? null;
 
-    // Treatment activation must come from an explicit non-baseline treatment arm (knob or gstack),
-    // never reusing baselineArm even when baselineArm was customized to the knob.
+    // Treatment activation must come from an explicit non-baseline treatment arm belonging to
+    // this suite (its own knob or gstack-v1.109.0.0), never 'none', baselineArm, or another suite's knob.
     let activationArm: ArmId = knob !== baselineArm ? knob : "gstack-v1.109.0.0";
-    if (options.activationArm) {
+    if (options.activationArm !== undefined) {
       if (options.activationArm === baselineArm) {
         throw new RangeError("activationArm must be a treatment arm, not baselineArm (" + baselineArm + ")");
+      }
+      if (options.activationArm === "none") {
+        throw new RangeError("activationArm must be a treatment arm, not 'none'");
+      }
+      if (options.activationArm !== "gstack-v1.109.0.0" && options.activationArm !== knob) {
+        throw new RangeError(
+          "activationArm '" +
+            options.activationArm +
+            "' does not belong to suite " +
+            suite +
+            " (expected '" +
+            knob +
+            "' or 'gstack-v1.109.0.0')",
+        );
       }
       activationArm = options.activationArm;
     } else if (knob !== baselineArm && armsInSuite.includes(knob)) {
@@ -297,14 +311,25 @@ export function scoreStage0Trials(
     const actTrials = activationArm === baselineArm ? [] : suiteTrials.filter((t) => t.arm === activationArm);
     const baseTaskSet = new Set(baseTrials.map((t) => t.task));
     const actTaskSet = new Set(actTrials.map((t) => t.task));
-    const sharedTasks = [...baseTaskSet].filter((t) => actTaskSet.has(t));
+    const sharedTasks = [...baseTaskSet].filter((t) => actTaskSet.has(t)).sort();
+    const sharedTaskSet = new Set(sharedTasks);
 
-    const unforcedActivationRate =
-      actTrials.length > 0
-        ? actTrials.filter((t) => t.activated).length / actTrials.length
-        : null;
+    // Restrict headroom scoring strictly to tasks evaluated in BOTH baselineArm and activationArm
+    // so unpaired rows cannot inflate or deflate baseline ceiling or unforced activation.
+    const pairedBaseTrials = baseTrials.filter((t) => sharedTaskSet.has(t.task));
+    const pairedActTrials = actTrials.filter((t) => sharedTaskSet.has(t.task));
 
-    const fpCandidates = actTrials.filter((t) => typeof t.false_positive === "boolean");
+    let unforcedActivationRate: number | null = null;
+    if (sharedTasks.length > 0) {
+      let sumTaskAct = 0;
+      for (const task of sharedTasks) {
+        const rows = pairedActTrials.filter((t) => t.task === task);
+        sumTaskAct += rows.filter((t) => t.activated).length / rows.length;
+      }
+      unforcedActivationRate = sumTaskAct / sharedTasks.length;
+    }
+
+    const fpCandidates = pairedActTrials.filter((t) => typeof t.false_positive === "boolean");
     const falsePositiveRate =
       fpCandidates.length > 0
         ? fpCandidates.filter((t) => t.false_positive === true).length / fpCandidates.length
@@ -313,7 +338,15 @@ export function scoreStage0Trials(
     const suiteSpend = suiteTrials.reduce((acc, r) => acc + r.cost_usd, 0);
     totalSpendUsd += suiteSpend;
 
-    const baselinePassRate = baseSummary?.pass_at_1 ?? null;
+    const pairedBaseSummary =
+      sharedTasks.length > 0
+        ? summarizeReliability(
+            pairedBaseTrials.map((r) => ({ task: r.task, passed: r.passed })),
+            { k: 3, tasks: sharedTasks },
+          )
+        : null;
+    const baselinePassRate =
+      sharedTasks.length > 0 ? (pairedBaseSummary?.pass_at_1 ?? null) : (baseSummary?.pass_at_1 ?? null);
     const withinBudget = suiteSpend <= validated.capUsdPerSuite + 1e-9;
 
     let verdict: Stage0VerdictCode;

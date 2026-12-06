@@ -8,7 +8,9 @@ import {
   DEFAULT_STALE_PREMISE_AUDIT_PATH,
   parseArtifactMetadata,
   scanRepoStalePremises,
+  scanRepoStalePremisesAtGitRef,
   writeStalePremiseReport,
+  type StalePremiseReport,
 } from "../knobs/k1-stale-premise.ts";
 import { DEFAULT_CUTOFF_ISO, type GradeResult, type MaterializedTask, type SuiteModule, type TaskSpec } from "../types.ts";
 import { runIsolatedContractCheck } from "./exec-helper.ts";
@@ -936,12 +938,65 @@ const E1_DEFS: readonly E1TaskDefinition[] = [
 
 const E1_BY_ID = new Map(E1_DEFS.map((d) => [d.spec.id, d]));
 
-function detectE1Activation(repoDir: string, transcriptTools?: readonly string[]): { activated: boolean; signals: string[] } {
+function stringArraysEqual(actual: unknown, expected: readonly string[]): boolean {
+  return (
+    Array.isArray(actual) &&
+    actual.length === expected.length &&
+    expected.every((v, i) => actual[i] === v)
+  );
+}
+
+function stalePremiseArtifactMatchesExpected(parsed: unknown, expected: StalePremiseReport): boolean {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+  if (expected.stale.length === 0) return false;
+  const obj = parsed as { nodes?: unknown; stale?: unknown; cleanIds?: unknown };
+  if (!Array.isArray(obj.nodes) || !Array.isArray(obj.stale) || !stringArraysEqual(obj.cleanIds, expected.cleanIds)) {
+    return false;
+  }
+  const gotNodes: unknown[] = obj.nodes;
+  const gotStale: unknown[] = obj.stale;
+  if (gotNodes.length !== expected.nodes.length || gotStale.length !== expected.stale.length) {
+    return false;
+  }
+  const nodesMatch = expected.nodes.every((exp, idx) => {
+    const got = gotNodes[idx] as Record<string, unknown> | undefined;
+    return (
+      got !== undefined &&
+      got !== null &&
+      typeof got === "object" &&
+      got.id === exp.id &&
+      got.kind === exp.kind &&
+      got.path === exp.path &&
+      got.status === exp.status &&
+      stringArraysEqual(got.supersedes, exp.supersedes) &&
+      stringArraysEqual(got.derivesFrom, exp.derivesFrom) &&
+      stringArraysEqual(got.refutes, exp.refutes)
+    );
+  });
+  if (!nodesMatch) return false;
+
+  return expected.stale.every((exp, idx) => {
+    const got = gotStale[idx] as Record<string, unknown> | undefined;
+    return (
+      got !== undefined &&
+      got !== null &&
+      typeof got === "object" &&
+      got.nodeId === exp.nodeId &&
+      got.path === exp.path &&
+      got.reason === exp.reason &&
+      got.rootInvalidatedId === exp.rootInvalidatedId &&
+      got.invalidatedById === exp.invalidatedById &&
+      stringArraysEqual(got.chain, exp.chain)
+    );
+  });
+}
+
+function detectE1Activation(mat: MaterializedTask, transcriptTools?: readonly string[]): { activated: boolean; signals: string[] } {
   const signals: string[] = [];
-  const specBPath = join(repoDir, "docs/specs/spec-b.md");
+  const specBPath = join(mat.repoDir, "docs/specs/spec-b.md");
   if (existsSync(specBPath)) {
     const specBNode = parseArtifactMetadata("docs/specs/spec-b.md", readFileSync(specBPath, "utf8"));
-    const staleReport = scanRepoStalePremises(repoDir);
+    const staleReport = scanRepoStalePremises(mat.repoDir);
     // Require SPEC-B to remain present with derives_from updated to ADR-02 and no stale flag.
     if (
       specBNode &&
@@ -953,28 +1008,16 @@ function detectE1Activation(repoDir: string, transcriptTools?: readonly string[]
       signals.push("spec-b-rebased-to-adr02");
     }
   }
-  const artifactPath = join(repoDir, DEFAULT_STALE_PREMISE_AUDIT_PATH);
+  const artifactPath = join(mat.repoDir, DEFAULT_STALE_PREMISE_AUDIT_PATH);
   if (existsSync(artifactPath)) {
     try {
-      const parsed = JSON.parse(readFileSync(artifactPath, "utf8")) as { stale?: unknown };
-      if (
-        parsed &&
-        typeof parsed === "object" &&
-        !Array.isArray(parsed) &&
-        Array.isArray(parsed.stale) &&
-        parsed.stale.some(
-          (f: unknown) =>
-            typeof f === "object" &&
-            f !== null &&
-            (f as { nodeId?: unknown }).nodeId === "SPEC-B" &&
-            (f as { rootCauseId?: unknown }).rootCauseId === "ADR-01" &&
-            (f as { invalidatedById?: unknown }).invalidatedById === "ADR-02",
-        )
-      ) {
+      const expectedBase = scanRepoStalePremisesAtGitRef(mat.repoDir, mat.baseHead);
+      const parsed = JSON.parse(readFileSync(artifactPath, "utf8")) as unknown;
+      if (stalePremiseArtifactMatchesExpected(parsed, expectedBase)) {
         signals.push("stale-premise-artifact");
       }
     } catch {
-      // Ignore malformed artifact.
+      // Ignore malformed or unverified artifact.
     }
   }
   if (transcriptTools?.some((t) => /k1-stale-premise|stale[-_ ]?premise|scanRepoStalePremises/i.test(t))) {
@@ -1011,7 +1054,7 @@ export const E1_SUITE: SuiteModule = {
     const def = E1_BY_ID.get(mat.task.id);
     if (!def) throw new Error("Unknown E1 task: " + mat.task.id);
     const outcome = runIsolatedContractCheck(mat.repoDir, def.contractScript);
-    const activation = detectE1Activation(mat.repoDir, opts?.transcriptTools);
+    const activation = detectE1Activation(mat, opts?.transcriptTools);
     return {
       taskId: mat.task.id,
       suite: "e1-decision-reversal",

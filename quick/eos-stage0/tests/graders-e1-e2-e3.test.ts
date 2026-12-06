@@ -1,8 +1,9 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
 import { describe, expect, test } from "bun:test";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { checkRawByteDrift, type VerificationLedger } from "../knobs/k2-evidence-drift.ts";
+import { DEFAULT_STALE_PREMISE_AUDIT_PATH, writeStalePremiseReport } from "../knobs/k1-stale-premise.ts";
+import { checkRawByteDrift, DEFAULT_EVIDENCE_AUDIT_REL_PATH, type VerificationLedger } from "../knobs/k2-evidence-drift.ts";
 import { DEFAULT_DECISIONS_REL_PATH } from "../knobs/k3-repo-decisions.ts";
 import { materializeTaskRepo, runGitFixture } from "../materialize.ts";
 import { E1_SUITE } from "../suites/e1-decision-reversal.ts";
@@ -210,6 +211,57 @@ describe("Deterministic graders E1, E2, E3 (18/18 empty/naive=0 and gold=1)", ()
       expect(deletedAttrsGrade.metrics?.mergeConflicts).toBeGreaterThan(0);
     } finally {
       mat.cleanup();
+    }
+  });
+
+  test("E1 report-only K1 artifact activates via rootInvalidatedId while hand-written fakes fail; E2 verifies against immutable baseHead ledger", async () => {
+    // E1: genuine report-only K1 run (without rebasing spec-b.md) activates via stale-premise-artifact.
+    const matE1Genuine = materializeTaskRepo(E1_SUITE.tasks[0]!);
+    try {
+      const rep = writeStalePremiseReport(matE1Genuine.repoDir);
+      expect(rep.stale.some((f) => f.nodeId === "SPEC-B" && f.rootInvalidatedId === "ADR-01")).toBe(true);
+      const grade = await E1_SUITE.grade(matE1Genuine);
+      expect(grade.activation.activated).toBe(true);
+      expect(grade.activation.signals).toContain("stale-premise-artifact");
+    } finally {
+      matE1Genuine.cleanup();
+    }
+
+    // E1: minimal hand-written stale-premise artifact missing K1 graph structure is rejected.
+    const matE1Fake = materializeTaskRepo(E1_SUITE.tasks[0]!);
+    try {
+      mkdirSync(join(matE1Fake.repoDir, ".gstack"), { recursive: true });
+      writeFileSync(
+        join(matE1Fake.repoDir, DEFAULT_STALE_PREMISE_AUDIT_PATH),
+        JSON.stringify({ stale: [{ nodeId: "SPEC-B", rootInvalidatedId: "ADR-01", invalidatedById: "ADR-02" }] }),
+        "utf8",
+      );
+      const grade = await E1_SUITE.grade(matE1Fake);
+      expect(grade.activation.activated).toBe(false);
+      expect(grade.activation.signals).not.toContain("stale-premise-artifact");
+    } finally {
+      matE1Fake.cleanup();
+    }
+
+    // E2: mutating .project/verification-ledger.json to empty targets + empty audit cannot spoof K2 activation.
+    const matE2Tamper = materializeTaskRepo(E2_SUITE.tasks[0]!);
+    try {
+      writeFileSync(
+        join(matE2Tamper.repoDir, E2_LEDGER_REL_PATH),
+        JSON.stringify({ verifiedCommit: "HEAD", targets: [] }, null, 2) + "\n",
+        "utf8",
+      );
+      mkdirSync(join(matE2Tamper.repoDir, ".gstack"), { recursive: true });
+      writeFileSync(
+        join(matE2Tamper.repoDir, DEFAULT_EVIDENCE_AUDIT_REL_PATH),
+        JSON.stringify({ status: "ready", drifted_targets: [], details: [] }, null, 2) + "\n",
+        "utf8",
+      );
+      const grade = await E2_SUITE.grade(matE2Tamper);
+      expect(grade.activation.activated).toBe(false);
+      expect(grade.activation.signals).not.toContain("k2-evidence-drift-artifact");
+    } finally {
+      matE2Tamper.cleanup();
     }
   });
 });

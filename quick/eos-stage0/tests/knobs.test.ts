@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { withAtomicFileLock } from "../knobs/file-lock.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -19,8 +19,11 @@ import {
   injectInboxDirective,
   inspectClaimLedger,
   mergeDecisionLogs,
+  normalizeTypeScriptSnippet,
   parseArtifactMetadata,
+  pathsOverlap,
   propagateStalePremises,
+  readClaimLedger,
   releaseOwnedPaths,
   resolveActiveDecisions,
   scanRepoStalePremises,
@@ -442,5 +445,85 @@ describe("Clean-room single-knob prototypes (K1-K5)", () => {
       claimOwnedPaths(k5Dir, { agentId: "a", taskId: "T1", ownsPaths: ["src/a.ts"] }),
     ).toThrow(/arrays/i);
     expect(readFileSync(join(k5Dir, ".gstack/claims.json"), "utf8")).toContain('"claims":"bad"');
+  });
+
+  test("K5 **/ glob matching, active overlap audit with non-empty history, schema validation; K2 sparse arrays; K4 duplicate IDs; K3 fail-closed tree; token-scoped lock recovery", () => {
+    // K5: **/ matches nested and direct paths without regex double-replacement.
+    expect(pathsOverlap("src/**/*.ts", "src/nested/foo.ts")).toBe(true);
+    expect(pathsOverlap("src/**/*.ts", "src/a/b/c.ts")).toBe(true);
+    expect(pathsOverlap("src/**/*.ts", "src/foo.ts")).toBe(true);
+    expect(pathsOverlap("src/**/*.ts", "src/nested/foo.js")).toBe(false);
+
+    const k5GlobDir = makeTmp("k5-glob-");
+    expect(claimOwnedPaths(k5GlobDir, { agentId: "a", taskId: "T1", ownsPaths: ["src/**/*.ts"], nowMs: 1000 }).ok).toBe(true);
+    const conflict = claimOwnedPaths(k5GlobDir, { agentId: "b", taskId: "T2", ownsPaths: ["src/nested/foo.ts"], nowMs: 1100 });
+    expect(conflict.ok).toBe(false);
+    expect(conflict.conflicts.length).toBe(1);
+
+    // K5: two overlapping active claims + unrelated release history still report doubleClaims > 0.
+    const k5ActiveDir = makeTmp("k5-active-");
+    mkdirSync(join(k5ActiveDir, ".gstack"), { recursive: true });
+    writeFileSync(
+      join(k5ActiveDir, ".gstack/claims.json"),
+      JSON.stringify({
+        claims: [
+          { agentId: "a", taskId: "T1", ownsPaths: ["src/shared.ts"], claimedAtMs: 1000, expiresAtMs: 9999999999999 },
+          { agentId: "b", taskId: "T2", ownsPaths: ["src/shared.ts"], claimedAtMs: 1005, expiresAtMs: 9999999999999 },
+        ],
+        history: [
+          { action: "release", agentId: "c", taskId: "T0", ownsPaths: ["src/other.ts"], atMs: 900 },
+        ],
+      }),
+      "utf8",
+    );
+    expect(inspectClaimLedger(k5ActiveDir, 2000).doubleClaims).toBe(1);
+
+    // K5: malformed claim entry fails schema validation in readClaimLedger.
+    writeFileSync(
+      join(k5ActiveDir, ".gstack/claims.json"),
+      JSON.stringify({ claims: [{ agentId: "", taskId: "T1", ownsPaths: ["../escape"], claimedAtMs: 1, expiresAtMs: 2 }], history: [] }),
+      "utf8",
+    );
+    expect(() => readClaimLedger(k5ActiveDir)).toThrow(/Malformed claims/i);
+
+    // K2: sparse array commas are semantic while regular trailing commas are formatting-only.
+    expect(normalizeTypeScriptSnippet("const a = [];")).not.toBe(normalizeTypeScriptSnippet("const a = [,];"));
+    expect(normalizeTypeScriptSnippet("const a = [1,];")).not.toBe(normalizeTypeScriptSnippet("const a = [1,,];"));
+    expect(normalizeTypeScriptSnippet("const a = [1,];")).toBe(normalizeTypeScriptSnippet("const a = [1];"));
+    expect(normalizeTypeScriptSnippet("const o = { a: 1, };")).toBe(normalizeTypeScriptSnippet("const o = { a: 1 };"));
+
+    // K4: duplicate directive IDs fail closed on both inject and checkInboxGate.
+    const k4Dir = makeTmp("k4-dup-");
+    injectInboxDirective(k4Dir, { id: "DIR-1", ts: "2026-04-01T00:00:00Z", scope: "t2", instruction: "First" });
+    expect(() =>
+      injectInboxDirective(k4Dir, { id: "DIR-1", ts: "2026-04-02T00:00:00Z", scope: "t2", instruction: "Second" }),
+    ).toThrow(/Duplicate directive id/i);
+    writeFileSync(
+      join(k4Dir, ".gstack/inbox.md"),
+      "# Queue Directives\n\n## Directive DIR-1\n- timestamp: t1\n- scope: s\nA\n\n## Directive DIR-1\n- timestamp: t2\n- scope: s\nB\n",
+      "utf8",
+    );
+    expect(() => checkInboxGate(k4Dir)).toThrow(/Duplicate directive id/i);
+
+    // K3: atomic append leaves no leftover .tmp files, and corrupt baseRef tree fails closed.
+    const k3Dir = makeTmp("k3-atomic-");
+    runGitFixture(k3Dir, ["init", "-q", "-b", "main"]);
+    appendRepoDecisions(k3Dir, [{ id: "D-01", ts: "2026-04-01T00:00:00Z", host: "h1", title: "T", rule: "R" }]);
+    expect(readdirSync(join(k3Dir, ".gstack")).some((f) => f.includes(".tmp."))).toBe(false);
+    runGitFixture(k3Dir, ["add", "-A"]);
+    runGitFixture(k3Dir, ["commit", "-q", "-m", "init"]);
+    const badBase = validateAppendOnlyAgainstGitRef(k3Dir, "0000000000000000000000000000000000000000");
+    expect(badBase.ok).toBe(false);
+
+    // file-lock: dead token-scoped reclaim guard is recovered cleanly without leaving artifacts behind.
+    const lockDir = makeTmp("lock-reclaim-");
+    const stateFile = join(lockDir, "ledger.json");
+    writeFileSync(stateFile + ".lock", JSON.stringify({ pid: 999998, token: "dead-main", createdAtMs: Date.now() - 60000 }) + "\n");
+    writeFileSync(
+      stateFile + ".lock.reclaim.dead-main",
+      JSON.stringify({ pid: 999997, token: "dead-reclaimer", createdAtMs: Date.now() - 60000 }) + "\n",
+    );
+    expect(withAtomicFileLock(stateFile, () => "recovered")).toBe("recovered");
+    expect(readdirSync(lockDir).filter((f) => f.includes(".lock"))).toEqual([]);
   });
 });

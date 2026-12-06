@@ -2,9 +2,9 @@
 // Clean-room single-knob prototype K5: advisory owns_paths claim ledger across worktrees.
 // Fails closed on malformed ledgers, normalizes POSIX paths and glob patterns, enforces
 // atomic locking, and counts overlapping acquisitions once chronologically.
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join, posix } from "node:path";
-import { withAtomicFileLock } from "./file-lock.ts";
+import { existsSync, readFileSync } from "node:fs";
+import { join, posix } from "node:path";
+import { withAtomicFileLock, writeTextAtomic } from "./file-lock.ts";
 
 export const DEFAULT_CLAIMS_REL_PATH = ".gstack/claims.json";
 
@@ -57,13 +57,27 @@ export function normalizeOwnedPath(raw: string): string {
 }
 
 function globToRegExp(glob: string): RegExp {
-  const escaped = glob
-    .replace(/[.+^$()|[\]\\{}]/g, "\\$&")
-    .replace(/\*\*\//g, "(?:.*/)?")
-    .replace(/\*\*/g, ".*")
-    .replace(/\*/g, "[^/]*")
-    .replace(/\?/g, "[^/]");
-  return new RegExp("^" + escaped + "$");
+  let pattern = "^";
+  for (let i = 0; i < glob.length; ) {
+    if (glob.startsWith("**/", i)) {
+      pattern += "(?:.*/)?";
+      i += 3;
+    } else if (glob.startsWith("**", i)) {
+      pattern += ".*";
+      i += 2;
+    } else if (glob[i] === "*") {
+      pattern += "[^/]*";
+      i += 1;
+    } else if (glob[i] === "?") {
+      pattern += "[^/]";
+      i += 1;
+    } else {
+      pattern += glob[i]!.replace(/[.+^$()|[\]\\{}]/g, "\\$&");
+      i += 1;
+    }
+  }
+  pattern += "$";
+  return new RegExp(pattern);
 }
 
 export function pathsOverlap(rawA: string, rawB: string): boolean {
@@ -106,6 +120,80 @@ export function detectPathOverlaps(
   return overlaps;
 }
 
+function validateOwnsPathsArray(raw: unknown, label: string): string[] {
+  if (!Array.isArray(raw)) {
+    throw new Error("Malformed " + label + ": 'ownsPaths' must be an array");
+  }
+  const normalized: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== "string") {
+      throw new Error("Malformed " + label + ": each ownsPaths entry must be a string");
+    }
+    normalized.push(normalizeOwnedPath(entry));
+  }
+  return normalized;
+}
+
+function validatePathClaim(raw: unknown, idx: number): PathClaim {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("Malformed claims[" + idx + "]: expected object");
+  }
+  const rec = raw as Record<string, unknown>;
+  if (typeof rec.agentId !== "string" || !rec.agentId.trim()) {
+    throw new Error("Malformed claims[" + idx + "]: 'agentId' must be a non-empty string");
+  }
+  if (typeof rec.taskId !== "string" || !rec.taskId.trim()) {
+    throw new Error("Malformed claims[" + idx + "]: 'taskId' must be a non-empty string");
+  }
+  if (typeof rec.claimedAtMs !== "number" || !Number.isFinite(rec.claimedAtMs)) {
+    throw new Error("Malformed claims[" + idx + "]: 'claimedAtMs' must be a finite number");
+  }
+  if (typeof rec.expiresAtMs !== "number" || !Number.isFinite(rec.expiresAtMs)) {
+    throw new Error("Malformed claims[" + idx + "]: 'expiresAtMs' must be a finite number");
+  }
+  return {
+    agentId: rec.agentId,
+    taskId: rec.taskId,
+    ownsPaths: validateOwnsPathsArray(rec.ownsPaths, "claims[" + idx + "]"),
+    claimedAtMs: rec.claimedAtMs,
+    expiresAtMs: rec.expiresAtMs,
+  };
+}
+
+function validateHistoryEntry(raw: unknown, idx: number): ClaimHistoryEntry {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("Malformed history[" + idx + "]: expected object");
+  }
+  const rec = raw as Record<string, unknown>;
+  if (rec.action !== "claim" && rec.action !== "reject" && rec.action !== "release") {
+    throw new Error("Malformed history[" + idx + "]: invalid action " + JSON.stringify(rec.action));
+  }
+  if (typeof rec.agentId !== "string" || !rec.agentId.trim()) {
+    throw new Error("Malformed history[" + idx + "]: 'agentId' must be a non-empty string");
+  }
+  if (typeof rec.taskId !== "string" || !rec.taskId.trim()) {
+    throw new Error("Malformed history[" + idx + "]: 'taskId' must be a non-empty string");
+  }
+  if (typeof rec.atMs !== "number" || !Number.isFinite(rec.atMs)) {
+    throw new Error("Malformed history[" + idx + "]: 'atMs' must be a finite number");
+  }
+  if (rec.expiresAtMs !== undefined && (typeof rec.expiresAtMs !== "number" || !Number.isFinite(rec.expiresAtMs))) {
+    throw new Error("Malformed history[" + idx + "]: 'expiresAtMs' must be a finite number when present");
+  }
+  if (rec.conflictWith !== undefined && (!Array.isArray(rec.conflictWith) || !rec.conflictWith.every((v) => typeof v === "string"))) {
+    throw new Error("Malformed history[" + idx + "]: 'conflictWith' must be a string array when present");
+  }
+  return {
+    action: rec.action,
+    agentId: rec.agentId,
+    taskId: rec.taskId,
+    ownsPaths: validateOwnsPathsArray(rec.ownsPaths, "history[" + idx + "]"),
+    atMs: rec.atMs,
+    ...(rec.expiresAtMs !== undefined ? { expiresAtMs: rec.expiresAtMs } : {}),
+    ...(rec.conflictWith !== undefined ? { conflictWith: rec.conflictWith as string[] } : {}),
+  };
+}
+
 export function readClaimLedger(
   stateRoot: string,
   relPath: string = DEFAULT_CLAIMS_REL_PATH,
@@ -126,8 +214,8 @@ export function readClaimLedger(
     throw new Error("Claims ledger at " + relPath + " must contain 'claims' and 'history' arrays");
   }
   return {
-    claims: obj.claims as PathClaim[],
-    history: obj.history as ClaimHistoryEntry[],
+    claims: obj.claims.map((c, idx) => validatePathClaim(c, idx)),
+    history: obj.history.map((h, idx) => validateHistoryEntry(h, idx)),
   };
 }
 
@@ -137,8 +225,7 @@ function writeClaimLedgerUnlocked(
   relPath: string = DEFAULT_CLAIMS_REL_PATH,
 ): void {
   const full = join(stateRoot, relPath);
-  mkdirSync(dirname(full), { recursive: true });
-  writeFileSync(full, JSON.stringify(ledger, null, 2) + "\n", "utf8");
+  writeTextAtomic(full, JSON.stringify(ledger, null, 2) + "\n");
 }
 
 export function claimOwnedPaths(
@@ -253,6 +340,9 @@ export function inspectClaimLedger(
   const activeClaims = ledger.claims.filter((c) => c.expiresAtMs > nowMs);
 
   let doubleClaims = 0;
+  const recordedOverlapPairs = new Set<string>();
+  const makePairKey = (a: string, b: string) => (a < b ? a + "||" + b : b + "||" + a);
+
   if (ledger.history.length > 0) {
     const live = new Map<string, { agentId: string; taskId: string; ownsPaths: string[]; expiresAtMs: number }>();
     const ordered = [...ledger.history].sort((a, b) => a.atMs - b.atMs);
@@ -268,6 +358,7 @@ export function inspectClaimLedger(
           if (otherKey === key) continue;
           if (detectPathOverlaps(ev.ownsPaths, other.ownsPaths).length > 0) {
             doubleClaims++;
+            recordedOverlapPairs.add(makePairKey(key, otherKey));
           }
         }
         live.set(key, {
@@ -278,11 +369,19 @@ export function inspectClaimLedger(
         });
       }
     }
-  } else {
-    for (let i = 0; i < activeClaims.length; i++) {
-      for (let j = i + 1; j < activeClaims.length; j++) {
-        if (detectPathOverlaps(activeClaims[i]!.ownsPaths, activeClaims[j]!.ownsPaths).length > 0) {
+  }
+
+  // Always audit active claims as well so forged/unlogged active overlaps are caught even when history is non-empty.
+  for (let i = 0; i < activeClaims.length; i++) {
+    const keyI = activeClaims[i]!.agentId + "::" + activeClaims[i]!.taskId;
+    for (let j = i + 1; j < activeClaims.length; j++) {
+      const keyJ = activeClaims[j]!.agentId + "::" + activeClaims[j]!.taskId;
+      if (keyI === keyJ) continue;
+      if (detectPathOverlaps(activeClaims[i]!.ownsPaths, activeClaims[j]!.ownsPaths).length > 0) {
+        const pairKey = makePairKey(keyI, keyJ);
+        if (!recordedOverlapPairs.has(pairKey)) {
           doubleClaims++;
+          recordedOverlapPairs.add(pairKey);
         }
       }
     }

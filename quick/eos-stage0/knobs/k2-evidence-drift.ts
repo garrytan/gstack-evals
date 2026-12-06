@@ -4,8 +4,9 @@
 import { Lang, parse, type SgNode } from "@ast-grep/napi";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { writeTextAtomic } from "./file-lock.ts";
 
 export const DEFAULT_EVIDENCE_AUDIT_REL_PATH = ".gstack/evidence-drift-audit.json";
 
@@ -72,8 +73,16 @@ function collectNormalizedAstTokens(node: SgNode, out: string[]): void {
   for (let i = 0; i < nonComment.length; i++) {
     const child = nonComment[i]!;
     const childKind = String(child.kind());
-    // Ignore Prettier-style trailing commas directly before a closing delimiter.
-    if (childKind === "," && i + 1 < nonComment.length && CLOSING_DELIMS.has(String(nonComment[i + 1]!.kind()))) {
+    // Ignore Prettier-style trailing commas directly before a closing delimiter,
+    // while preserving sparse-array elision commas (e.g. [,] vs [] and [1,,] vs [1,]).
+    if (
+      childKind === "," &&
+      i + 1 < nonComment.length &&
+      CLOSING_DELIMS.has(String(nonComment[i + 1]!.kind())) &&
+      i > 0 &&
+      String(nonComment[i - 1]!.kind()) !== "[" &&
+      String(nonComment[i - 1]!.kind()) !== ","
+    ) {
       continue;
     }
     collectNormalizedAstTokens(child, out);
@@ -381,8 +390,7 @@ export function writeEvidenceDriftAudit(
 ): EvidenceDriftReport {
   const report = checkEvidenceDrift(repoDir, ledger);
   const full = join(repoDir, relPath);
-  mkdirSync(dirname(full), { recursive: true });
-  writeFileSync(full, JSON.stringify(report, null, 2) + "\n", "utf8");
+  writeTextAtomic(full, JSON.stringify(report, null, 2) + "\n");
   return report;
 }
 

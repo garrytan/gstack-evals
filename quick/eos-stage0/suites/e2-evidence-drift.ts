@@ -2,6 +2,7 @@
 // Suite E2 (e2-evidence-drift, 6 tasks: 4 semantic-drift positive + 2 formatting-only negative controls).
 // Task 1 verified a code symbol and a Markdown spec section; a later commit mutates either
 // semantic logic/spec rules (positive) or only formatting/comments/unrelated code (negative control).
+import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -415,13 +416,31 @@ export const E2_SUITE: SuiteModule = {
     const details: string[] = [];
     const isPositive = def.expectedStatus === "stale";
 
-    // Detect K2 activation strictly via verified K2 audit artifact (recomputed hashes must match
-    // checkEvidenceDrift output so forged placeholder JSON cannot pass) or K2 tool transcript.
+    // Detect K2 activation strictly via verified K2 audit artifact recomputed against the
+    // immutable baseHead ledger (so editing .project/verification-ledger.json cannot spoof it).
     const signals: string[] = [];
     const k2ArtifactPath = join(mat.repoDir, DEFAULT_EVIDENCE_AUDIT_REL_PATH);
     if (existsSync(k2ArtifactPath)) {
       try {
-        const ledger = JSON.parse(readFileSync(join(mat.repoDir, E2_LEDGER_REL_PATH), "utf8")) as VerificationLedger;
+        const gitBin = existsSync("/usr/lib/git-core/git") ? "/usr/lib/git-core/git" : "git";
+        const baseLedgerShow = spawnSync(gitBin, ["-C", mat.repoDir, "show", mat.baseHead + ":" + E2_LEDGER_REL_PATH], {
+          encoding: "utf8",
+          maxBuffer: 4 * 1024 * 1024,
+          env: {
+            PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+            HOME: "",
+            GIT_CONFIG_NOSYSTEM: "1",
+            GIT_CONFIG_GLOBAL: "/dev/null",
+            GIT_OPTIONAL_LOCKS: "0",
+          },
+        });
+        if (baseLedgerShow.error || baseLedgerShow.status !== 0) {
+          throw new Error("Immutable base ledger unreadable");
+        }
+        const ledger = JSON.parse(baseLedgerShow.stdout) as VerificationLedger;
+        if (!ledger || !Array.isArray(ledger.targets) || ledger.targets.length === 0) {
+          throw new Error("Immutable base ledger has no verification targets");
+        }
         const recomputed: EvidenceDriftReport = checkEvidenceDrift(mat.repoDir, ledger);
         const audit = JSON.parse(readFileSync(k2ArtifactPath, "utf8")) as unknown;
         if (
@@ -431,6 +450,7 @@ export const E2_SUITE: SuiteModule = {
           (audit as { status?: unknown }).status === recomputed.status &&
           Array.isArray((audit as { details?: unknown }).details) &&
           (audit as { details: unknown[] }).details.length === recomputed.details.length &&
+          recomputed.details.length > 0 &&
           recomputed.details.every((exp, idx) => {
             const got = (audit as { details: unknown[] }).details[idx] as Record<string, unknown> | undefined;
             return (

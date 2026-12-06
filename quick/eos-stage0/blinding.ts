@@ -56,6 +56,8 @@ const TERM_PATTERNS: ReadonlyArray<{ term: string; regex: RegExp }> = FORBIDDEN_
   };
 });
 
+const MAX_AUDIT_BLOB_BYTES = 16 * 1024 * 1024;
+
 /** Scan a single string for forbidden candidate-side terms. */
 export function findBlindingTerms(text: string): Array<{ term: string; excerpt: string }> {
   const hits: Array<{ term: string; excerpt: string }> = [];
@@ -72,6 +74,31 @@ export function findBlindingTerms(text: string): Array<{ term: string; excerpt: 
     }
   }
   return hits;
+}
+
+function findBlindingTermsInBuffer(buf: Buffer): Array<{ term: string; excerpt: string }> {
+  const seen = new Map<string, { term: string; excerpt: string }>();
+  const addFromText = (txt: string) => {
+    for (const hit of findBlindingTerms(txt)) {
+      if (!seen.has(hit.term)) seen.set(hit.term, hit);
+    }
+  };
+  const hasNul = buf.includes(0);
+  addFromText(hasNul ? buf.toString("utf8").replace(/\0+/g, " ") : buf.toString("utf8"));
+  if (hasNul) {
+    for (const offset of [0, 1]) {
+      const slice = offset === 0 ? buf : buf.subarray(1);
+      if (slice.length < 2) continue;
+      addFromText(slice.toString("utf16le").replace(/\0+/g, " "));
+      const swapped = Buffer.allocUnsafe(slice.length - (slice.length % 2));
+      for (let i = 0; i + 1 < slice.length; i += 2) {
+        swapped[i] = slice[i + 1]!;
+        swapped[i + 1] = slice[i]!;
+      }
+      addFromText(swapped.toString("utf16le").replace(/\0+/g, " "));
+    }
+  }
+  return [...seen.values()];
 }
 
 function walkRepoFiles(dir: string, root: string, out: string[]): void {
@@ -145,8 +172,19 @@ export function auditCandidateBlinding(input: AuditBlindingInput): BlindingAudit
         excerpt: hit.excerpt,
       });
     }
-    const content = readFileSync(join(input.repoDir, rel), "utf8");
-    for (const hit of findBlindingTerms(content)) {
+    const fullPath = join(input.repoDir, rel);
+    const st = lstatSync(fullPath);
+    if (st.size > MAX_AUDIT_BLOB_BYTES) {
+      violations.push({
+        surface: "content",
+        location: rel,
+        term: "blob-exceeds-audit-limit",
+        excerpt: "File size " + String(st.size) + " bytes exceeds blinding audit limit",
+      });
+      continue;
+    }
+    const contentBuf = readFileSync(fullPath);
+    for (const hit of findBlindingTermsInBuffer(contentBuf)) {
       violations.push({
         surface: "content",
         location: rel,
@@ -255,33 +293,67 @@ export function auditCandidateBlinding(input: AuditBlindingInput): BlindingAudit
           });
         }
 
+        const gitReadEnv = {
+          PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+          HOME: "",
+          GIT_CONFIG_NOSYSTEM: "1",
+          GIT_CONFIG_GLOBAL: "/dev/null",
+          GIT_OPTIONAL_LOCKS: "0",
+        };
         const objType = spawnSync("git", ["-C", input.repoDir, "cat-file", "-t", oid], {
           encoding: "utf8",
-          env: {
-            PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
-            HOME: "",
-            GIT_CONFIG_NOSYSTEM: "1",
-            GIT_CONFIG_GLOBAL: "/dev/null",
-            GIT_OPTIONAL_LOCKS: "0",
-          },
+          env: gitReadEnv,
         });
-        if (objType.status !== 0 || objType.stdout.trim() !== "blob") continue;
+        if (objType.error || objType.status !== 0) {
+          violations.push({
+            surface: "content",
+            location: "git-obj:" + oid.slice(0, 10) + ":" + objPath,
+            term: "git-object-unreadable",
+            excerpt: (objType.error?.message || objType.stderr || "git cat-file -t failed").trim().slice(0, 120),
+          });
+          continue;
+        }
+        if (objType.stdout.trim() !== "blob") continue;
+
+        const objSize = spawnSync("git", ["-C", input.repoDir, "cat-file", "-s", oid], {
+          encoding: "utf8",
+          env: gitReadEnv,
+        });
+        const sizeBytes = Number((objSize.stdout ?? "").trim());
+        if (objSize.error || objSize.status !== 0 || !Number.isFinite(sizeBytes)) {
+          violations.push({
+            surface: "content",
+            location: "git-blob:" + oid.slice(0, 10) + ":" + objPath,
+            term: "git-blob-unreadable",
+            excerpt: (objSize.error?.message || objSize.stderr || "git cat-file -s failed").trim().slice(0, 120),
+          });
+          continue;
+        }
+        if (sizeBytes > MAX_AUDIT_BLOB_BYTES) {
+          violations.push({
+            surface: "content",
+            location: "git-blob:" + oid.slice(0, 10) + ":" + objPath,
+            term: "blob-exceeds-audit-limit",
+            excerpt: "Historical blob size " + String(sizeBytes) + " bytes exceeds blinding audit limit",
+          });
+          continue;
+        }
 
         const blob = spawnSync("git", ["-C", input.repoDir, "cat-file", "-p", oid], {
-          maxBuffer: 2 * 1024 * 1024,
-          env: {
-            PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
-            HOME: "",
-            GIT_CONFIG_NOSYSTEM: "1",
-            GIT_CONFIG_GLOBAL: "/dev/null",
-            GIT_OPTIONAL_LOCKS: "0",
-          },
+          maxBuffer: Math.max(MAX_AUDIT_BLOB_BYTES + 64 * 1024, sizeBytes + 64 * 1024),
+          env: gitReadEnv,
         });
-        if (blob.status !== 0 || !blob.stdout) continue;
-        const buf = Buffer.isBuffer(blob.stdout) ? blob.stdout : Buffer.from(blob.stdout);
-        if (buf.includes(0)) continue;
-        const text = buf.toString("utf8");
-        for (const hit of findBlindingTerms(text)) {
+        if (blob.error || blob.status !== 0) {
+          violations.push({
+            surface: "content",
+            location: "git-blob:" + oid.slice(0, 10) + ":" + objPath,
+            term: "git-blob-unreadable",
+            excerpt: (blob.error?.message || String(blob.stderr ?? "git cat-file -p failed")).trim().slice(0, 120),
+          });
+          continue;
+        }
+        const buf = Buffer.isBuffer(blob.stdout) ? blob.stdout : Buffer.from(blob.stdout ?? "");
+        for (const hit of findBlindingTermsInBuffer(buf)) {
           violations.push({
             surface: "content",
             location: "git-blob:" + oid.slice(0, 10) + ":" + objPath,

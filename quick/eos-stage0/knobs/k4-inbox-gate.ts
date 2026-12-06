@@ -94,9 +94,16 @@ export function injectInboxDirective(
   directive: InboxDirective,
   inboxRelPath: string = DEFAULT_INBOX_REL_PATH,
 ): void {
+  if (!/^[A-Za-z0-9_.-]+$/.test(directive.id)) {
+    throw new Error("Invalid directive id: " + JSON.stringify(directive.id));
+  }
   const full = join(repoDir, inboxRelPath);
   withAtomicFileLock(full, () => {
     const existing = existsSync(full) ? readFileSync(full, "utf8") : "# Queue Directives\n\n";
+    const existingDirectives = parseInboxMarkdown(existing);
+    if (existingDirectives.some((d) => d.id === directive.id)) {
+      throw new Error("Duplicate directive id '" + directive.id + "' in " + inboxRelPath);
+    }
     const prefix = existing.endsWith("\n\n") ? existing : existing.endsWith("\n") ? existing + "\n" : existing + "\n\n";
     writeTextAtomic(full, prefix + formatDirectiveBlock(directive));
   });
@@ -121,6 +128,13 @@ export function checkInboxGate(
     return { hasPending: false, pending: [], acknowledgedIds: [], all: [] };
   }
   const all = parseInboxMarkdown(readFileSync(inboxFull, "utf8"));
+  const seenIds = new Set<string>();
+  for (const d of all) {
+    if (seenIds.has(d.id)) {
+      throw new Error("Duplicate directive id '" + d.id + "' in " + inboxRelPath);
+    }
+    seenIds.add(d.id);
+  }
   const state = readAckState(repoDir, stateRelPath);
   const ackSet = new Set(Object.keys(state.acknowledged));
   const pending = all.filter((d) => !ackSet.has(d.id));

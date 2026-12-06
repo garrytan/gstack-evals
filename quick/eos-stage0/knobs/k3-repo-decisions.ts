@@ -2,9 +2,9 @@
 // Clean-room single-knob prototype K3: repo-committed append-only .gstack/decisions.jsonl
 // preserving original raw bytes and extension fields on append, with atomic locking.
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { withAtomicFileLock } from "./file-lock.ts";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { withAtomicFileLock, writeTextAtomic } from "./file-lock.ts";
 
 export const DEFAULT_DECISIONS_REL_PATH = ".gstack/decisions.jsonl";
 
@@ -107,8 +107,7 @@ export function appendRepoDecisions(
     }
     const appended = serializeDecisionsJsonl(newRecords);
     const prefix = existingRaw.length > 0 && !existingRaw.endsWith("\n") ? existingRaw + "\n" : existingRaw;
-    mkdirSync(dirname(full), { recursive: true });
-    writeFileSync(full, prefix + appended, "utf8");
+    writeTextAtomic(full, prefix + appended);
     const combined = [...existing, ...newRecords];
 
     const attrPath = join(repoDir, ".gitattributes");
@@ -116,7 +115,7 @@ export function appendRepoDecisions(
     const attrText = existsSync(attrPath) ? readFileSync(attrPath, "utf8") : "";
     if (!attrText.split(/\r?\n/).some((l) => l.trim() === attrLine)) {
       const next = attrText.endsWith("\n") || attrText === "" ? attrText + attrLine + "\n" : attrText + "\n" + attrLine + "\n";
-      writeFileSync(attrPath, next, "utf8");
+      writeTextAtomic(attrPath, next);
     }
     return combined;
   });
@@ -166,11 +165,17 @@ export function validateAppendOnlyAgainstGitRef(
     return { ok: false, errors, baseCount: 0, currentCount: currentRecords.length };
   }
 
-  const treeEntry = spawnSync(gitBin, ["-C", repoDir, "cat-file", "-e", baseRef + ":" + relPath], {
+  const treeEntry = spawnSync(gitBin, ["-C", repoDir, "ls-tree", "-z", baseRef, "--", relPath], {
     encoding: "utf8",
     env: gitEnv,
   });
-  if (treeEntry.status !== 0) {
+  if (treeEntry.error || treeEntry.status !== 0) {
+    errors.push(
+      "Failed inspecting base tree at " + baseRef + " for " + relPath + ": " + (treeEntry.error?.message || treeEntry.stderr || "").trim(),
+    );
+    return { ok: false, errors, baseCount: 0, currentCount: currentRecords.length };
+  }
+  if ((treeEntry.stdout ?? "").trim().length === 0) {
     return { ok: errors.length === 0, errors, baseCount: 0, currentCount: currentRecords.length };
   }
 

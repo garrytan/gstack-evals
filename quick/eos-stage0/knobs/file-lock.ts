@@ -39,19 +39,29 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
-function readLockMeta(lockPath: string): { status: "missing" } | { status: "corrupt"; mtimeMs: number } | { status: "valid"; meta: LockMeta } {
+type LockReadResult =
+  | { status: "missing" }
+  | { status: "corrupt"; mtimeMs: number; ino: number }
+  | { status: "valid"; meta: LockMeta; ino: number };
+
+function readLockMeta(lockPath: string): LockReadResult {
   if (!existsSync(lockPath)) return { status: "missing" };
   let mtimeMs = 0;
+  let ino = 0;
   try {
-    mtimeMs = statSync(lockPath).mtimeMs;
+    const st = statSync(lockPath);
+    mtimeMs = st.mtimeMs;
+    ino = st.ino;
   } catch {
     return { status: "missing" };
   }
   try {
     const raw = readFileSync(lockPath, "utf8").trim();
-    if (!raw) return { status: "corrupt", mtimeMs };
+    if (!raw) return { status: "corrupt", mtimeMs, ino };
     const parsed = JSON.parse(raw) as Partial<LockMeta>;
     if (
+      parsed &&
+      typeof parsed === "object" &&
       typeof parsed.pid === "number" &&
       Number.isInteger(parsed.pid) &&
       parsed.pid > 0 &&
@@ -59,11 +69,11 @@ function readLockMeta(lockPath: string): { status: "missing" } | { status: "corr
       parsed.token.length > 0 &&
       typeof parsed.createdAtMs === "number"
     ) {
-      return { status: "valid", meta: parsed as LockMeta };
+      return { status: "valid", meta: parsed as LockMeta, ino };
     }
-    return { status: "corrupt", mtimeMs };
+    return { status: "corrupt", mtimeMs, ino };
   } catch {
-    return { status: "corrupt", mtimeMs };
+    return { status: "corrupt", mtimeMs, ino };
   }
 }
 
@@ -82,7 +92,12 @@ function tryLinkAcquire(lockPath: string, payload: string, ownerToken: string): 
   }
 }
 
-function tryBreakAbandonedLock(lockPath: string, staleMs: number): boolean {
+function sanitizeTokenKey(raw: string): string {
+  return raw.replace(/[^A-Za-z0-9_.-]/g, "_").slice(0, 64);
+}
+
+function tryBreakAbandonedLock(lockPath: string, staleMs: number, depth: number = 0): boolean {
+  if (depth > 2) return false;
   const initial = readLockMeta(lockPath);
   if (initial.status === "missing") return true;
   if (initial.status === "valid") {
@@ -91,19 +106,24 @@ function tryBreakAbandonedLock(lockPath: string, staleMs: number): boolean {
     if (Date.now() - initial.mtimeMs < staleMs) return false;
   }
 
+  // Key the reclaim guard to the specific abandoned lock instance (token or inode+mtime)
+  // so competing recoverers contend atomically on one guard without unlinking a live guard.
+  const staleKey =
+    initial.status === "valid"
+      ? sanitizeTokenKey(initial.meta.token)
+      : "corrupt-" + String(initial.ino) + "-" + String(Math.floor(initial.mtimeMs));
+  const reclaimPath = lockPath + ".reclaim." + staleKey;
   const reclaimToken = randomBytes(12).toString("hex");
-  const reclaimPath = lockPath + ".reclaim";
   const reclaimPayload = JSON.stringify({ pid: process.pid, token: reclaimToken, createdAtMs: Date.now() }) + "\n";
 
-  const existingReclaim = readLockMeta(reclaimPath);
-  if (existingReclaim.status === "valid" && !isPidAlive(existingReclaim.meta.pid)) {
-    rmSync(reclaimPath, { force: true });
-  } else if (existingReclaim.status === "corrupt" && Date.now() - existingReclaim.mtimeMs >= staleMs) {
-    rmSync(reclaimPath, { force: true });
-  }
-
   if (!tryLinkAcquire(reclaimPath, reclaimPayload, reclaimToken)) {
-    return false;
+    if (depth < 2 && tryBreakAbandonedLock(reclaimPath, staleMs, depth + 1)) {
+      if (!tryLinkAcquire(reclaimPath, reclaimPayload, reclaimToken)) {
+        return false;
+      }
+    } else {
+      return false;
+    }
   }
 
   try {
@@ -112,6 +132,7 @@ function tryBreakAbandonedLock(lockPath: string, staleMs: number): boolean {
     if (initial.status === "valid") {
       if (
         current.status === "valid" &&
+        current.ino === initial.ino &&
         current.meta.token === initial.meta.token &&
         !isPidAlive(current.meta.pid)
       ) {
@@ -120,7 +141,11 @@ function tryBreakAbandonedLock(lockPath: string, staleMs: number): boolean {
       }
       return false;
     }
-    if (current.status === "corrupt" && Date.now() - current.mtimeMs >= staleMs) {
+    if (
+      current.status === "corrupt" &&
+      current.ino === initial.ino &&
+      Date.now() - current.mtimeMs >= staleMs
+    ) {
       rmSync(lockPath, { force: true });
       return true;
     }
@@ -137,8 +162,13 @@ function tryBreakAbandonedLock(lockPath: string, staleMs: number): boolean {
 export function writeTextAtomic(filePath: string, content: string): void {
   mkdirSync(dirname(filePath), { recursive: true });
   const tmp = filePath + ".tmp." + String(process.pid) + "." + randomBytes(6).toString("hex");
-  writeFileSync(tmp, content, "utf8");
-  renameSync(tmp, filePath);
+  try {
+    writeFileSync(tmp, content, "utf8");
+    renameSync(tmp, filePath);
+  } catch (err) {
+    rmSync(tmp, { force: true });
+    throw err;
+  }
 }
 
 export function withAtomicFileLock<T>(

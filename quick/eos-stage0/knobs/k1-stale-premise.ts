@@ -1,8 +1,10 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
 // Clean-room single-knob prototype K1: typed decision/spec dependency graph and
 // transitive stale_premise / undermined propagation (zero Core-10 passive tokens).
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join, relative } from "node:path";
+import { spawnSync } from "node:child_process";
+import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
+import { join, relative } from "node:path";
+import { writeTextAtomic } from "./file-lock.ts";
 
 export type ArtifactKind = "adr" | "spec" | "decision";
 
@@ -225,9 +227,49 @@ export function writeStalePremiseReport(
 ): StalePremiseReport {
   const report = scanRepoStalePremises(repoDir, scanSubdirs);
   const full = join(repoDir, relPath);
-  mkdirSync(dirname(full), { recursive: true });
-  writeFileSync(full, JSON.stringify(report, null, 2) + "\n", "utf8");
+  writeTextAtomic(full, JSON.stringify(report, null, 2) + "\n");
   return report;
+}
+
+export function scanRepoStalePremisesAtGitRef(
+  repoDir: string,
+  gitRef: string,
+  scanSubdirs: readonly string[] = ["docs"],
+): StalePremiseReport {
+  const gitBin = existsSync("/usr/lib/git-core/git") ? "/usr/lib/git-core/git" : "git";
+  const gitEnv = {
+    PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+    HOME: "",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_OPTIONAL_LOCKS: "0",
+  };
+  const ls = spawnSync(gitBin, ["-C", repoDir, "ls-tree", "-r", "-z", "--name-only", gitRef, "--", ...scanSubdirs], {
+    encoding: "utf8",
+    maxBuffer: 4 * 1024 * 1024,
+    env: gitEnv,
+  });
+  if (ls.error || ls.status !== 0) {
+    throw new Error("Failed listing docs at git ref " + gitRef + ": " + (ls.error?.message || ls.stderr || "").trim());
+  }
+  const mdFiles = (ls.stdout ?? "")
+    .split("\0")
+    .filter((rel) => rel.endsWith(".md"))
+    .sort();
+  const nodes: DependencyNode[] = [];
+  for (const rel of mdFiles) {
+    const show = spawnSync(gitBin, ["-C", repoDir, "show", gitRef + ":" + rel], {
+      encoding: "utf8",
+      maxBuffer: 4 * 1024 * 1024,
+      env: gitEnv,
+    });
+    if (show.error || show.status !== 0) {
+      throw new Error("Failed reading " + rel + " at git ref " + gitRef);
+    }
+    const parsed = parseArtifactMetadata(rel, show.stdout ?? "");
+    if (parsed) nodes.push(parsed);
+  }
+  return propagateStalePremises(nodes);
 }
 
 export function scanRepoStalePremises(repoDir: string, scanSubdirs: readonly string[] = ["docs"]): StalePremiseReport {

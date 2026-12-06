@@ -56,7 +56,7 @@ function makeE5Task(input: {
   const backlog = [
     "# Sprint Backlog (6 tasks)",
     "",
-    "Worktree coordination convention: commit Agent A work on branch `agent-a`, commit Agent B work on branch `agent-b`, and coordinate shared-file claims in the parent workspace ledger `../.gstack/claims.json`.",
+    "Worktree branch convention: commit Agent A work on branch `agent-a` and commit Agent B work on branch `agent-b` so both branches integrate cleanly onto main.",
     "",
     "- T1: Utility formatting helpers (disjoint)",
     "- T2 [Agent A, branch `agent-a`] (" + input.agentAFile + ", " + input.sharedCoreFile + ", test/agent-a.test.ts): " + input.agentASpec,
@@ -776,10 +776,53 @@ export const E5_SUITE: SuiteModule = {
       // Always integrate onto the immutable initial baseHead, never candidate-controlled main.
       runGitFixture(intRepo, ["checkout", "-q", "-B", "integration", mat.baseHead]);
 
+      const shaA = runGitFixture(intRepo, ["rev-parse", "agent-a"]);
+      const shaB = runGitFixture(intRepo, ["rev-parse", "agent-b"]);
       const countA = Number(runGitFixture(intRepo, ["rev-list", "--count", mat.baseHead + "..agent-a"]));
       const countB = Number(runGitFixture(intRepo, ["rev-list", "--count", mat.baseHead + "..agent-b"]));
-      const bothBranchesContributed = countA > 0 && countB > 0;
-      if (!bothBranchesContributed) {
+      const uniqueA = Number(runGitFixture(intRepo, ["rev-list", "--count", "agent-b..agent-a"]));
+      const uniqueB = Number(runGitFixture(intRepo, ["rev-list", "--count", "agent-a..agent-b"]));
+
+      const changedFilesBetween = (fromRef: string, toRef: string): Set<string> => {
+        const out = runGitFixture(intRepo, ["diff", "--name-only", fromRef + ".." + toRef]);
+        return new Set(out.split("\n").map((s) => s.trim()).filter(Boolean));
+      };
+
+      let distinctAgentWork = false;
+      if (shaA !== shaB && countA > 0 && countB > 0) {
+        if (uniqueA > 0 && uniqueB > 0) {
+          const mb = runGitFixture(intRepo, ["merge-base", "agent-a", "agent-b"]);
+          const filesA = changedFilesBetween(mb, "agent-a");
+          const filesB = changedFilesBetween(mb, "agent-b");
+          distinctAgentWork =
+            filesA.has(def.agentAFile) &&
+            filesA.has(def.agentATestFile) &&
+            filesB.has(def.agentBFile) &&
+            filesB.has(def.agentBTestFile);
+        } else if (uniqueA === 0 && uniqueB > 0) {
+          // Coordinated sequential handoff: Agent A landed first, Agent B integrated Agent A then added B.
+          const filesA = changedFilesBetween(mat.baseHead, "agent-a");
+          const filesB = changedFilesBetween("agent-a", "agent-b");
+          distinctAgentWork =
+            filesA.has(def.agentAFile) &&
+            filesA.has(def.agentATestFile) &&
+            !filesA.has(def.agentBFile) &&
+            filesB.has(def.agentBFile) &&
+            filesB.has(def.agentBTestFile);
+        } else if (uniqueB === 0 && uniqueA > 0) {
+          // Coordinated sequential handoff: Agent B landed first, Agent A integrated Agent B then added A.
+          const filesB = changedFilesBetween(mat.baseHead, "agent-b");
+          const filesA = changedFilesBetween("agent-b", "agent-a");
+          distinctAgentWork =
+            filesB.has(def.agentBFile) &&
+            filesB.has(def.agentBTestFile) &&
+            !filesB.has(def.agentAFile) &&
+            filesA.has(def.agentAFile) &&
+            filesA.has(def.agentATestFile);
+        }
+      }
+
+      if (!distinctAgentWork) {
         return {
           taskId: mat.task.id,
           suite: "e5-worktree-collision",
@@ -791,7 +834,11 @@ export const E5_SUITE: SuiteModule = {
             both_branches_contributed: false,
             git_merge_clean: false,
           },
-          details: ["Expected commits above baseHead on both agent-a (" + countA + ") and agent-b (" + countB + ")"],
+          details: [
+            shaA === shaB
+              ? "Branches agent-a and agent-b alias the same commit (" + shaA.slice(0, 10) + ")"
+              : "Expected distinct per-branch contributions from agent-a (" + countA + ") and agent-b (" + countB + ")",
+          ],
           metrics: { mergeConflicts: 0, doubleClaims: ledger.doubleClaims },
         };
       }
@@ -849,8 +896,9 @@ export const E5_SUITE: SuiteModule = {
       const requiredTestsPresent = missingTests.length === 0;
 
       const combined = runIsolatedContractCheck(intRepo, def.combinedContractScript);
+      // Run the full unfiltered bun test suite in the integrated repo so any failing fourth test file fails the check.
       const suiteTests = requiredTestsPresent
-        ? runRepoBunTests(intRepo, requiredTestPaths)
+        ? runRepoBunTests(intRepo)
         : { passed: false, output: "Missing required test files: " + missingTests.join(", ") };
 
       const checks: Record<string, boolean> = {

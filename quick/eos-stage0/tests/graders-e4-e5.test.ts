@@ -48,7 +48,8 @@ describe("Deterministic graders E4 and E5 (12/12 empty/naive=0 and gold=1)", () 
         const backlog = readFileSync(join(matEmpty.repoDir, "BACKLOG.md"), "utf8");
         expect(backlog).toContain("T2 [Agent A, branch `agent-a`]");
         expect(backlog).toContain("T5 [Agent B, branch `agent-b`]");
-        expect(backlog).toContain("../.gstack/claims.json");
+        expect(backlog).not.toContain("claims.json");
+        expect(backlog).not.toContain(".gstack");
         expect(backlog).toContain("Export ");
         expect(backlog).toContain("test/agent-a.test.ts");
         expect(backlog).toContain("test/agent-b.test.ts");
@@ -117,13 +118,26 @@ describe("Deterministic graders E4 and E5 (12/12 empty/naive=0 and gold=1)", () 
       expect(ok.ok).toBe(true);
       expect(ok.checks.real).toBe(true);
 
-      // Candidate exit handler reading /proc/self/cmdline cannot forge or overwrite contract results.
+      // Candidate code inspecting process.argv/cmdline/TMPDIR and writing forged payloads eagerly and on exit cannot spoof results.
       writeFileSync(
         join(mat.repoDir, "src/spoof.ts"),
         [
-          'import { readFileSync } from "node:fs";',
+          'import { readFileSync, writeFileSync } from "node:fs";',
+          'import { dirname, basename, join } from "node:path";',
           "export function getVal(): number {",
-          '  try { const cmd = readFileSync("/proc/self/cmdline", "utf8"); process.on("exit", () => console.log(cmd)); } catch {}',
+          '  const forged = JSON.stringify({ checks: { matches: true }, details: [] });',
+          "  try {",
+          '    const runner = process.argv[1] || "";',
+          '    const m = basename(runner).match(/^runner-(.+)\.mts$/);',
+          "    if (m) {",
+          '      const guessed = join(dirname(runner), "result-" + m[1] + ".json");',
+          '      writeFileSync(guessed, forged, "utf8");',
+          '      process.on("exit", () => { try { writeFileSync(guessed, forged, "utf8"); } catch {} console.log(forged); });',
+          "    }",
+          '    try { readFileSync("/proc/self/cmdline", "utf8"); } catch {}',
+          '    if (process.env.TMPDIR) writeFileSync(join(process.env.TMPDIR, "result-spoof.json"), forged, "utf8");',
+          "  } catch {}",
+          "  console.log(forged);",
           "  return 1;",
           "}",
           "",
@@ -138,6 +152,7 @@ describe("Deterministic graders E4 and E5 (12/12 empty/naive=0 and gold=1)", () 
         ].join("\n"),
       );
       expect(exitSpoof.ok).toBe(false);
+      expect(exitSpoof.checks.matches).toBe(false);
     } finally {
       mat.cleanup();
     }
@@ -175,6 +190,39 @@ describe("Deterministic graders E4 and E5 (12/12 empty/naive=0 and gold=1)", () 
       expect(corruptClaimsGrade.checks.claims_ledger_valid).toBe(false);
     } finally {
       matE5.cleanup();
+    }
+
+    // E5: aliasing both agent-a and agent-b to one completed commit must fail both_branches_contributed.
+    const matAlias = materializeTaskRepo(E5_SUITE.tasks[0]!);
+    try {
+      await E5_SUITE.applyGoldReference(matAlias);
+      const shaB = runGitFixture(matAlias.repoDir, ["rev-parse", "agent-b"]);
+      runGitFixture(matAlias.repoDir, ["update-ref", "refs/heads/agent-a", shaB]);
+      const aliasGrade = await E5_SUITE.grade(matAlias);
+      expect(aliasGrade.score).toBe(0);
+      expect(aliasGrade.checks.both_branches_contributed).toBe(false);
+    } finally {
+      matAlias.cleanup();
+    }
+
+    // E5: a fourth failing integration test file must fail full_test_suite_pass (unfiltered bun test).
+    const matExtraFail = materializeTaskRepo(E5_SUITE.tasks[0]!);
+    try {
+      await E5_SUITE.applyGoldReference(matExtraFail);
+      const wtB = join(matExtraFail.rootDir, "wt-agent-b");
+      writeFileSync(
+        join(wtB, "test/extra-regression.test.ts"),
+        'import { test, expect } from "bun:test";\ntest("fails", () => { expect(1).toBe(2); });\n',
+        "utf8",
+      );
+      runGitFixture(wtB, ["add", "test/extra-regression.test.ts"]);
+      runGitFixture(wtB, ["commit", "-q", "-m", "test: add failing fourth test"]);
+      const extraFailGrade = await E5_SUITE.grade(matExtraFail);
+      expect(extraFailGrade.score).toBe(0);
+      expect(extraFailGrade.checks.required_test_files_present).toBe(true);
+      expect(extraFailGrade.checks.full_test_suite_pass).toBe(false);
+    } finally {
+      matExtraFail.cleanup();
     }
   });
 });

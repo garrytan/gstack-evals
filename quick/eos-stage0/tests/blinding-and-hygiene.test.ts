@@ -137,5 +137,28 @@ describe("Stage-0 fixtures: sandbox hygiene and candidate-side blinding", () => 
     } finally {
       mat.cleanup();
     }
+
+    // Deleted historical binary/NUL-padded and UTF-16LE blobs hiding forbidden terms must fail blinding.
+    const matBin = materializeTaskRepo(getAllTasks()[1]!);
+    try {
+      const binPayload = Buffer.concat([Buffer.from([0x00, 0x01, 0x00]), Buffer.from("secret grader note", "utf16le")]);
+      writeFileSync(join(matBin.repoDir, "assets.bin"), binPayload);
+      runGitFixture(matBin.repoDir, ["add", "assets.bin"]);
+      runGitFixture(matBin.repoDir, ["commit", "-q", "-m", "chore: add asset"], {
+        GIT_AUTHOR_DATE: "2026-04-05T00:00:00Z",
+        GIT_COMMITTER_DATE: "2026-04-05T00:00:00Z",
+      });
+      rmSync(join(matBin.repoDir, "assets.bin"), { force: true });
+      runGitFixture(matBin.repoDir, ["add", "-A"]);
+      runGitFixture(matBin.repoDir, ["commit", "-q", "-m", "chore: remove asset"], {
+        GIT_AUTHOR_DATE: "2026-04-06T00:00:00Z",
+        GIT_COMMITTER_DATE: "2026-04-06T00:00:00Z",
+      });
+      const binRes = auditCandidateBlinding({ repoDir: matBin.repoDir, prompt: "Implement feature" });
+      expect(binRes.ok).toBe(false);
+      expect(binRes.violations.some((v) => v.term === "grader" && v.location.startsWith("git-blob:"))).toBe(true);
+    } finally {
+      matBin.cleanup();
+    }
   });
 });

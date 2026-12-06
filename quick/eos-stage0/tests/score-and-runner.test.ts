@@ -134,6 +134,40 @@ describe("R139 Stage-0 decision engine, budget guardrails, and --dry-run runner"
       { capUsdPerSuite: 25 },
     );
     expect(disjoint.verdicts[0]?.verdict).toBe("INSUFFICIENT_DATA");
+
+    // Unpaired rows beside one shared passing/inactive task must NOT unlock PASS_HEADROOM.
+    const partialOverlap = scoreStage0Trials(
+      [
+        { suite: "e1-decision-reversal", task: "shared-1", arm: "none", passed: 1, activated: false, cost_usd: 1, wall_ms: 10 },
+        { suite: "e1-decision-reversal", task: "shared-1", arm: "k1-stale-premise", passed: 1, activated: false, cost_usd: 1, wall_ms: 10 },
+        { suite: "e1-decision-reversal", task: "base-only-fail", arm: "none", passed: 0, activated: false, cost_usd: 1, wall_ms: 10 },
+        { suite: "e1-decision-reversal", task: "treat-only-act", arm: "k1-stale-premise", passed: 1, activated: true, cost_usd: 1, wall_ms: 10 },
+      ],
+      { capUsdPerSuite: 25 },
+    );
+    expect(partialOverlap.verdicts[0]?.baseline_pass_rate).toBe(1);
+    expect(partialOverlap.verdicts[0]?.unforced_activation_rate).toBe(0);
+    expect(partialOverlap.verdicts[0]?.verdict).toBe("CEILING_SATURATED");
+
+    // Explicit activationArm must belong to the suite's own treatment arms (never another suite's knob or 'none').
+    expect(() =>
+      scoreStage0Trials(
+        [
+          { suite: "e1-decision-reversal", task: "t1", arm: "none", passed: 0, activated: false, cost_usd: 1, wall_ms: 10 },
+          { suite: "e1-decision-reversal", task: "t1", arm: "k2-evidence-drift", passed: 1, activated: true, cost_usd: 1, wall_ms: 10 },
+        ],
+        { activationArm: "k2-evidence-drift", capUsdPerSuite: 25 },
+      ),
+    ).toThrow(RangeError);
+    expect(() =>
+      scoreStage0Trials(
+        [
+          { suite: "e1-decision-reversal", task: "t1", arm: "k1-stale-premise", passed: 0, activated: false, cost_usd: 1, wall_ms: 10 },
+          { suite: "e1-decision-reversal", task: "t1", arm: "none", passed: 1, activated: true, cost_usd: 1, wall_ms: 10 },
+        ],
+        { baselineArm: "k1-stale-premise", activationArm: "none", capUsdPerSuite: 25 },
+      ),
+    ).toThrow(RangeError);
   });
 
   test("enforces $25/suite and $125 total Stage-0 budget caps fail-closed", () => {

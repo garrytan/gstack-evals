@@ -16,7 +16,7 @@ export interface ContractExecOutcome {
 
 const BUN_BIN = process.execPath || "bun";
 
-function rewriteImportsToDynamic(script: string, repoDir: string, outFile: string): string {
+function rewriteImportsToDynamic(script: string, repoDir: string, outFile: string, nonce: string): string {
   const lines = script.split("\n");
   const importDecls: string[] = [];
   const bodyLines: string[] = [];
@@ -51,16 +51,17 @@ function rewriteImportsToDynamic(script: string, repoDir: string, outFile: strin
   }
 
   // Capture fs.writeFileSync and JSON.stringify BEFORE importing candidate modules, and write
-  // with flag "wx" (first write wins) to a 0600 file inside isolatedHome out of argv/env.
+  // a nonce-sealed envelope with flag "wx" (first write wins) into a separate secret directory.
   return [
     'import { writeFileSync as __origWrite } from "node:fs";',
     "const __origStringify = JSON.stringify.bind(JSON);",
     "const __outPath = " + JSON.stringify(outFile) + ";",
+    "const __nonce = " + JSON.stringify(nonce) + ";",
     "let __emitted = false;",
     "function __emitResult(payload: unknown): void {",
     "  if (__emitted) return;",
     "  __emitted = true;",
-    '  __origWrite(__outPath, __origStringify(payload), { encoding: "utf8", mode: 0o600, flag: "wx" });',
+    '  __origWrite(__outPath, __origStringify({ nonce: __nonce, payload }), { encoding: "utf8", mode: 0o600, flag: "wx" });',
     "}",
     ...importDecls,
     transformedBody,
@@ -70,10 +71,10 @@ function rewriteImportsToDynamic(script: string, repoDir: string, outFile: strin
 
 /**
  * Run an isolated Bun contract-verification script inside repoDir.
- * Writes the runner script and result payload to 0600 files inside a fresh temporary
- * directory (keeping result channels out of /proc/self/cmdline and process.env), uses
- * first-write-wins wx file output captured before dynamic candidate imports, and requires
- * a non-empty strict-boolean check map with zero exit status and no signal kill.
+ * Places the nonce-sealed result file inside an independent secret temporary directory
+ * separate from HOME/TMPDIR/runnerPath, uses first-write-wins wx file output captured
+ * before dynamic candidate imports, and requires a non-empty strict-boolean check map
+ * with zero exit status and no signal kill.
  */
 export function runIsolatedContractCheck(
   repoDir: string,
@@ -81,14 +82,17 @@ export function runIsolatedContractCheck(
   timeoutMs: number = 15000,
 ): ContractExecOutcome {
   const isolatedHome = mkdtempSync(join(tmpdir(), "chk-home-"));
-  const token = randomBytes(12).toString("hex");
-  const runnerPath = join(isolatedHome, "runner-" + token + ".mts");
-  const resultPath = join(isolatedHome, "result-" + token + ".json");
+  const resultDir = mkdtempSync(join(tmpdir(), "chk-res-"));
+  const runnerToken = randomBytes(12).toString("hex");
+  const resultToken = randomBytes(16).toString("hex");
+  const resultNonce = randomBytes(16).toString("hex");
+  const runnerPath = join(isolatedHome, "runner-" + runnerToken + ".mts");
+  const resultPath = join(resultDir, "result-" + resultToken + ".json");
 
   try {
     let wrappedScript: string;
     try {
-      wrappedScript = rewriteImportsToDynamic(script, repoDir, resultPath);
+      wrappedScript = rewriteImportsToDynamic(script, repoDir, resultPath, resultNonce);
     } catch (err) {
       return {
         ok: false,
@@ -129,9 +133,17 @@ export function runIsolatedContractCheck(
 
     if (existsSync(resultPath)) {
       try {
-        const parsed = JSON.parse(readFileSync(resultPath, "utf8")) as unknown;
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          const obj = parsed as { checks?: unknown; details?: unknown };
+        const envelope = JSON.parse(readFileSync(resultPath, "utf8")) as unknown;
+        if (
+          envelope &&
+          typeof envelope === "object" &&
+          !Array.isArray(envelope) &&
+          (envelope as { nonce?: unknown }).nonce === resultNonce &&
+          (envelope as { payload?: unknown }).payload &&
+          typeof (envelope as { payload?: unknown }).payload === "object" &&
+          !Array.isArray((envelope as { payload?: unknown }).payload)
+        ) {
+          const obj = (envelope as { payload: { checks?: unknown; details?: unknown } }).payload;
           if (obj.checks && typeof obj.checks === "object" && !Array.isArray(obj.checks)) {
             const entries = Object.entries(obj.checks as Record<string, unknown>);
             if (entries.length === 0) {
@@ -183,6 +195,7 @@ export function runIsolatedContractCheck(
     };
   } finally {
     rmSync(isolatedHome, { recursive: true, force: true });
+    rmSync(resultDir, { recursive: true, force: true });
   }
 }
 
