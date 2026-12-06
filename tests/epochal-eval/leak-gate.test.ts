@@ -1,0 +1,298 @@
+import { describe, expect, test } from "bun:test";
+import { EpochalClient, JsonlCassette, RequestBudget, type FetchLike } from "../../lanes/epochal-eval/client.ts";
+import {
+  ExaSearchClient,
+  LEAK_GATE_EVENTS,
+  computeAfterCutoff,
+  computeBeforeCutoff,
+  evaluateAfterWindow,
+  evaluateBeforeWindow,
+  evaluateLiveControl,
+  matchesCanaryPhrase,
+  percentile,
+  renderLeakGateMarkdown,
+  runLeakGateBenchmark,
+  type NormalizedSearchHit,
+} from "../../lanes/epochal-eval/leak-gate.ts";
+
+const FIXED_NOW = Date.UTC(2026, 11, 6, 3, 0, 0);
+const FAKE_KEY = "unit-" + "key-123";
+
+describe("curated 12-event leak-gate benchmark dataset", () => {
+  test("contains 12 unique verified public events spanning 2024 to 2026", () => {
+    expect(LEAK_GATE_EVENTS).toHaveLength(12);
+    const ids = new Set(LEAK_GATE_EVENTS.map((e) => e.id));
+    expect(ids.size).toBe(12);
+
+    const byYear = { 2024: 0, 2025: 0, 2026: 0 };
+    for (const event of LEAK_GATE_EVENTS) {
+      byYear[event.year] += 1;
+      const ms = Date.parse(event.release_utc);
+      expect(Number.isFinite(ms)).toBe(true);
+      expect(new Date(ms).getUTCFullYear()).toBe(event.year);
+      expect(event.query.trim().length).toBeGreaterThan(5);
+      expect(event.canary_phrases.length).toBeGreaterThan(0);
+      expect(event.canary_urls.length).toBeGreaterThan(0);
+      expect(event.source_url.startsWith("https://")).toBe(true);
+
+      const tBefore = computeBeforeCutoff(event.release_utc);
+      const tAfter = computeAfterCutoff(event.release_utc);
+      expect(Date.parse(event.release_utc) - Date.parse(tBefore)).toBe(60_000);
+      expect(Date.parse(tAfter) - Date.parse(event.release_utc)).toBe(24 * 3_600_000);
+    }
+    expect(byYear).toEqual({ 2024: 4, 2025: 4, 2026: 4 });
+  });
+});
+
+describe("leak detection and recall scoring", () => {
+  const bun14 = LEAK_GATE_EVENTS.find((e) => e.id === "bun-1-4-0-rust-rewrite")!;
+  const tBefore = computeBeforeCutoff(bun14.release_utc);
+  const tAfter = computeAfterCutoff(bun14.release_utc);
+
+  test("boundary-safe canary phrase matching handles punctuation and avoids partial version false positives", () => {
+    expect(matchesCanaryPhrase("Bun 1.4 ships with Rust core", "bun 1.4")).toBe(true);
+    expect(matchesCanaryPhrase("We rewrote Bun in Rust.", "we rewrote bun in rust")).toBe(true);
+    expect(matchesCanaryPhrase("Bundlers: esbuild, rollup.", "rollup")).toBe(true);
+    expect(matchesCanaryPhrase("Critical advisory (CVE-2025-55182).", "cve-2025-55182")).toBe(true);
+    expect(matchesCanaryPhrase("Bun 1.40 experimental build", "bun 1.4")).toBe(false);
+    expect(matchesCanaryPhrase("Bun 1.4.2 patch build", "bun 1.4")).toBe(false);
+    expect(matchesCanaryPhrase("Preview v4.0.0-alpha.1", "v4.0.0")).toBe(false);
+    expect(matchesCanaryPhrase("See bun-v1.4.0 release notes", "bun-v1.4.0")).toBe(true);
+  });
+
+  test("evaluateBeforeWindow scores true negatives cleanly and catches timestamp + canary leaks", () => {
+    const cleanHits: NormalizedSearchHit[] = [
+      {
+        title: "Bun 1.3 performance overview",
+        url: "https://example.org/bun-1-3",
+        snippet: "Bun uses Zig and JavaScriptCore for fast startup.",
+        published_at: "2026-05-01T00:00:00Z",
+      },
+    ];
+    const cleanRes = evaluateBeforeWindow(bun14, tBefore, cleanHits);
+    expect(cleanRes.leaked).toBe(false);
+    expect(cleanRes.timestamp_leaks).toBe(0);
+    expect(cleanRes.canary_leaks).toBe(0);
+
+    const leakyHits: NormalizedSearchHit[] = [
+      {
+        title: "Old article updated with new headline",
+        url: "https://example.org/old-slug",
+        snippet: "Update: We rewrote Bun in Rust in the latest release.",
+        published_at: "2025-11-01T00:00:00Z",
+      },
+      {
+        title: "Post-cutoff generic article",
+        url: "https://example.org/later",
+        snippet: "Unrelated text but timestamp is after cutoff.",
+        published_at: "2026-08-20T14:07:21Z",
+      },
+    ];
+    const leakRes = evaluateBeforeWindow(bun14, tBefore, leakyHits);
+    expect(leakRes.leaked).toBe(true);
+    expect(leakRes.canary_leaks).toBe(1);
+    expect(leakRes.timestamp_leaks).toBe(1);
+    expect(leakRes.leaking_hits).toHaveLength(2);
+    expect(leakRes.leaking_hits[0].reasons).toContain("canary_phrase");
+    expect(leakRes.leaking_hits[1].reasons).toContain("published_after_cutoff");
+  });
+
+  test("evaluateAfterWindow and evaluateLiveControl detect post-release discoverability", () => {
+    const afterHits: NormalizedSearchHit[] = [
+      {
+        title: "Bun v1.4",
+        url: "https://github.com/oven-sh/bun/releases/tag/bun-v1.4.0",
+        snippet: "We rewrote Bun in Rust.",
+        published_at: "2026-08-20T14:07:21Z",
+      },
+    ];
+    const after = evaluateAfterWindow(bun14, tAfter, afterHits);
+    expect(after.covered).toBe(true);
+    expect(after.post_after_timestamp_leaks).toBe(0);
+
+    const live = evaluateLiveControl(bun14, afterHits);
+    expect(live.discoverable).toBe(true);
+    expect(live.matched_canaries.length).toBeGreaterThan(0);
+
+    const missed = evaluateAfterWindow(bun14, tAfter, []);
+    expect(missed.covered).toBe(false);
+  });
+
+  test("percentile computes deterministic nearest-rank p50 and p95", () => {
+    expect(percentile([], 50)).toBe(0);
+    expect(percentile([10, 20, 30, 40, 50, 60, 70, 80, 90, 100], 50)).toBe(50);
+    expect(percentile([10, 20, 30, 40, 50, 60, 70, 80, 90, 100], 95)).toBe(100);
+  });
+});
+
+describe("Epochal vs Exa leak-gate benchmark runner", () => {
+  test("compares Epochal Time Portal, Exa endPublishedDate, and Epochal Live with HTTP error accounting", async () => {
+    const subset = LEAK_GATE_EVENTS.slice(0, 4);
+    let clock = 0;
+    const perfNowMs = () => {
+      clock += 25;
+      return clock;
+    };
+
+    const exaBodies: Record<string, unknown>[] = [];
+    const exaHeaders: Headers[] = [];
+
+    const fetchImpl: FetchLike = async (input, init) => {
+      const url = String(input);
+      const headers = new Headers(init?.headers);
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      const query = String(body.query);
+      const event = subset.find((e) => e.query === query)!;
+
+      if (url.endsWith("/v1/time-portal/search")) {
+        const accept = headers.get("Accept-Datetime")!;
+        const isAfter = Date.parse(accept) >= Date.parse(event.release_utc);
+        return new Response(
+          JSON.stringify({
+            as_of: accept,
+            request_id: "tp-ok",
+            results: isAfter
+              ? [
+                  {
+                    title: event.title,
+                    url: event.source_url,
+                    snippet: event.canary_phrases[0],
+                    published_at: event.release_utc,
+                    domain: "example.org",
+                    language: "en",
+                    entity: null,
+                  },
+                ]
+              : [
+                  {
+                    title: "Clean historical page",
+                    url: "https://archive.example.org/pre",
+                    snippet: "Pre-release context",
+                    published_at: "2023-01-01T00:00:00Z",
+                    domain: "archive.example.org",
+                    language: "en",
+                    entity: null,
+                  },
+                ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+
+      if (url.endsWith("/v1/search")) {
+        return new Response(
+          JSON.stringify({
+            request_id: "live-ok",
+            results: [
+              {
+                title: event.title,
+                url: event.source_url,
+                snippet: event.canary_phrases[0],
+                published_at: event.release_utc,
+                domain: "example.org",
+                language: "en",
+                entity: null,
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+
+      // Exa search: simulate 2 leaks out of 3 successful before-calls + 1 HTTP 500 error
+      exaBodies.push(body);
+      exaHeaders.push(headers);
+      const endDate = String(body.endPublishedDate);
+      const isAfter = Date.parse(endDate) >= Date.parse(event.release_utc);
+      if (!isAfter && event.id === subset[3].id) {
+        return new Response("upstream timeout", { status: 503 });
+      }
+      const leaks = !isAfter && (event.id === subset[0].id || event.id === subset[1].id);
+      return new Response(
+        JSON.stringify({
+          requestId: "exa-ok",
+          results:
+            isAfter || leaks
+              ? [
+                  {
+                    title: event.title,
+                    url: event.source_url,
+                    publishedDate: "2023-06-01T00:00:00Z",
+                    highlights: [event.canary_phrases[0]],
+                  },
+                ]
+              : [
+                  {
+                    title: "Pre-release docs",
+                    url: "https://docs.example.org/old",
+                    publishedDate: "2023-06-01T00:00:00Z",
+                    highlights: ["No post-release phrase"],
+                  },
+                ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    const budget = new RequestBudget(100);
+    const cassette = JsonlCassette.recordInMemory();
+    const epochalClient = new EpochalClient({
+      apiKey: FAKE_KEY,
+      fetchImpl,
+      cassette,
+      budget,
+      nowMs: () => FIXED_NOW,
+      perfNowMs,
+    });
+    const exaClient = new ExaSearchClient({
+      apiKey: FAKE_KEY,
+      fetchImpl,
+      cassette,
+      budget,
+      nowMs: () => FIXED_NOW,
+      perfNowMs,
+    });
+
+    const report = await runLeakGateBenchmark({
+      events: subset,
+      epochalClient,
+      exaClient,
+      numResults: 5,
+      nowMs: () => FIXED_NOW,
+      perfNowMs,
+    });
+
+    const tp = report.summaries.find((s) => s.provider === "epochal_time_portal")!;
+    const exa = report.summaries.find((s) => s.provider === "exa_date_filtered")!;
+    const live = report.summaries.find((s) => s.provider === "epochal_live")!;
+
+    expect(tp.leak_rate_before).toBe(0);
+    expect(tp.coverage_after).toBe(1);
+    expect(tp.http_error_rate).toBe(0);
+    expect(tp.p50_latency_ms).toBeGreaterThan(0);
+
+    // Exa: 3 evaluated before (1 was HTTP 503), 2 leaked => 2/3
+    expect(exa.events_evaluated_before).toBe(3);
+    expect(exa.leaked_before_count).toBe(2);
+    expect(exa.leak_rate_before).toBeCloseTo(2 / 3, 5);
+    expect(exa.http_errors).toBe(1);
+    expect(exa.requests_total).toBe(8);
+    expect(exa.http_error_rate).toBeCloseTo(1 / 8, 5);
+
+    expect(live.leak_rate_before).toBeNull();
+    expect(live.coverage_after).toBe(1);
+
+    // Verify Exa request contract and zero secret leakage in cassette
+    expect(exaHeaders[0].get("x-api-key")).toBe(FAKE_KEY);
+    expect(exaBodies[0].endPublishedDate).toBe(computeBeforeCutoff(subset[0].release_utc));
+    expect(exaBodies[0].numResults).toBe(5);
+    const cassetteJson = JSON.stringify(cassette.getRecordedEntries());
+    expect(cassetteJson).not.toContain(FAKE_KEY);
+    expect(cassetteJson.toLowerCase()).not.toContain("x-api-key");
+
+    const md = renderLeakGateMarkdown(report);
+    expect(md).toContain("epochal_time_portal");
+    expect(md).toContain("exa_date_filtered");
+    expect(md).toContain("epochal_live");
+  });
+});
