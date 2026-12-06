@@ -163,10 +163,15 @@ export interface RegressionSliceMetric {
   lane_counts?: LaneCounts;
 }
 
+export type RegressionGateStatus = "pass" | "fail" | "insufficient_data";
+
 export interface RegressionGateResult {
-  passed: boolean;
+  status: RegressionGateStatus;
+  /** true when measured with 0 flags, false when any flag fired, null when insufficient data to verify. */
+  passed: boolean | null;
   checked_slices: number;
   regression_slices: string[];
+  unmeasured_regression_slices: string[];
   flags: RegressionFlag[];
   thresholds: RegressionGateThresholds;
 }
@@ -197,6 +202,8 @@ export interface SliceMatrixRow {
   p50_latency_s: number | null;
   p95_latency_s: number | null;
   lane_counts: LaneCounts;
+  shared_tasks: number | null;
+  unmatched_tasks: number | null;
   delta_pass_at_1: number | null;
   delta_pass_pow_3: number | null;
   cost_ratio: number | null;
@@ -487,11 +494,14 @@ export function compareReliability(
  *   - below_target: 0.10 <= rate < 0.40
  *   - floor:        rate < 0.10
  */
-export function classifyTaskLane(rate: number): EvalLane {
+export function classifyTaskLane(rate: number, regressionMin: number = DEFAULT_LANE_THRESHOLDS.regression_min): EvalLane {
   if (!finite(rate) || rate < 0 || rate > 1) {
     throw new RangeError(`pass rate must be a finite number in [0, 1], got ${rate}`);
   }
-  if (rate >= DEFAULT_LANE_THRESHOLDS.regression_min) return "regression";
+  if (!finite(regressionMin) || regressionMin < 0 || regressionMin > 1) {
+    throw new RangeError(`regression_min_pass_rate must be a finite number in [0, 1], got ${regressionMin}`);
+  }
+  if (rate >= regressionMin) return "regression";
   if (rate > DEFAULT_LANE_THRESHOLDS.capability_max) return "above_target";
   if (rate >= DEFAULT_LANE_THRESHOLDS.capability_min) return "capability";
   if (rate >= DEFAULT_LANE_THRESHOLDS.below_target_min) return "below_target";
@@ -593,7 +603,7 @@ export function classifyLanes(
       unclassified.push(row.task);
       continue;
     }
-    const lane = classifyTaskLane(row.pass_rate);
+    const lane = classifyTaskLane(row.pass_rate, thresholds.regression_min_pass_rate);
     byLane[lane].push(row.task);
     counts[lane]++;
 
@@ -662,6 +672,7 @@ export function evaluateRegressionGate(
 
   const flags: RegressionFlag[] = [];
   const regressionSlices = new Set<string>();
+  const unmeasuredRegressionSlices = new Set<string>();
   let checked = 0;
 
   for (const cur of slices) {
@@ -669,18 +680,19 @@ export function evaluateRegressionGate(
     const candidates = bySlice.get(cur.slice);
     const ref = exact ?? (candidates && candidates.length === 1 ? candidates[0] : undefined);
     if (!ref) continue;
-    checked++;
 
     const refPass = slicePassRate(ref);
     const curPass = slicePassRate(cur);
+    if (ref.lane === undefined && refPass === null) continue;
+    checked++;
+
     const isRegression = ref.lane !== undefined
       ? ref.lane === "regression"
-      : cur.lane !== undefined
-        ? cur.lane === "regression"
-        : refPass !== null && refPass >= t.regression_min_pass_rate;
+      : refPass !== null && refPass >= t.regression_min_pass_rate;
     if (!isRegression) continue;
 
     regressionSlices.add(cur.slice);
+    if (curPass === null) unmeasuredRegressionSlices.add(cur.slice);
     flags.push(
       ...checkRegressionPair(
         cur.slice,
@@ -696,10 +708,18 @@ export function evaluateRegressionGate(
     );
   }
 
+  const status: RegressionGateStatus = flags.length > 0
+    ? "fail"
+    : checked === 0 || unmeasuredRegressionSlices.size > 0
+      ? "insufficient_data"
+      : "pass";
+
   return {
-    passed: flags.length === 0,
+    status,
+    passed: status === "pass" ? true : status === "fail" ? false : null,
     checked_slices: checked,
     regression_slices: [...regressionSlices].sort(cmpLex),
+    unmeasured_regression_slices: [...unmeasuredRegressionSlices].sort(cmpLex),
     flags,
     thresholds: t,
   };
@@ -759,28 +779,52 @@ export function buildSliceMatrix(
     ? [...new Set([...options.arms, ...[...armSet].filter((a) => !options.arms!.includes(a)).sort(cmpLex)])]
     : [...armSet].sort((a, b) => (controlArm && a === controlArm ? -1 : controlArm && b === controlArm ? 1 : cmpLex(a, b)));
 
-  const baseRows = new Map<string, SliceMatrixRow>();
+  const thresholds = resolveThresholds(options?.thresholds);
+
+  interface CellDetail {
+    row: SliceMatrixRow;
+    allTasks: Set<string>;
+    perTask: Map<string, TaskReliability>;
+    taskCosts: Map<string, number[]>;
+    taskLatencies: Map<string, number[]>;
+  }
+
+  const details = new Map<string, CellDetail>();
   for (const slice of slices) {
     for (const arm of arms) {
       const cell = grouped.get(`${slice}\u0000${arm}`) ?? [];
       const validRows: SliceTrialRow[] = [];
+      const allTasks = new Set<string>();
       const costs: number[] = [];
       const latencies: number[] = [];
+      const taskCosts = new Map<string, number[]>();
+      const taskLatencies = new Map<string, number[]>();
       for (const r of cell) {
-        const passed = parseBinaryPass(r.passed, r.task);
-        if (passed === null) continue;
-        validRows.push(r);
-        if (finite(r.cost_usd) && r.cost_usd >= 0) costs.push(r.cost_usd);
+        allTasks.add(r.task);
+        if (finite(r.cost_usd) && r.cost_usd >= 0) {
+          costs.push(r.cost_usd);
+          const tc = taskCosts.get(r.task) ?? [];
+          tc.push(r.cost_usd);
+          taskCosts.set(r.task, tc);
+        }
         const lat = latencySecondsOf(r);
-        if (lat !== null) latencies.push(lat);
+        if (lat !== null) {
+          latencies.push(lat);
+          const tl = taskLatencies.get(r.task) ?? [];
+          tl.push(lat);
+          taskLatencies.set(r.task, tl);
+        }
+        const passed = parseBinaryPass(r.passed, r.task);
+        if (passed !== null) validRows.push(r);
       }
 
-      const summary = summarizeReliability(validRows, { k: 3 });
+      const knownTasks = [...allTasks];
+      const summary = summarizeReliability(validRows, { k: 3, tasks: knownTasks });
       const taskRates: TaskBaselineInput[] = summary.per_task.map((t) => ({ task: t.task, pass_rate: t.pass_at_1 }));
-      const laneCounts = classifyLanes(taskRates).counts;
+      const laneCounts = classifyLanes(taskRates, { thresholds }).counts;
       const passPow3 = summary.tasks > 0 && summary.min_trials_per_task >= 3 ? summary.pass_pow_k : null;
 
-      baseRows.set(`${slice}\u0000${arm}`, {
+      const row: SliceMatrixRow = {
         slice,
         arm,
         tasks: summary.tasks,
@@ -792,37 +836,140 @@ export function buildSliceMatrix(
         p50_latency_s: percentile(latencies, 0.5),
         p95_latency_s: percentile(latencies, 0.95),
         lane_counts: laneCounts,
+        shared_tasks: null,
+        unmatched_tasks: null,
         delta_pass_at_1: null,
         delta_pass_pow_3: null,
         cost_ratio: null,
         p95_latency_ratio: null,
         regression_flags: [],
+      };
+      details.set(`${slice}\u0000${arm}`, {
+        row,
+        allTasks,
+        perTask: new Map(summary.per_task.map((t) => [t.task, t])),
+        taskCosts,
+        taskLatencies,
       });
     }
   }
 
+  const subsetMetrics = (cell: CellDetail, taskList: readonly string[]) => {
+    const p1: number[] = [];
+    const costs: number[] = [];
+    const lats: number[] = [];
+    for (const t of taskList) {
+      const tr = cell.perTask.get(t);
+      if (tr && tr.pass_at_1 !== null) p1.push(tr.pass_at_1);
+      const tc = cell.taskCosts.get(t);
+      if (tc) costs.push(...tc);
+      const tl = cell.taskLatencies.get(t);
+      if (tl) lats.push(...tl);
+    }
+    return {
+      pass_at_1: meanOf(p1),
+      mean_cost_usd: meanOf(costs),
+      p95_latency_s: percentile(lats, 0.95),
+    };
+  };
+
   const rows: SliceMatrixRow[] = [];
-  const controlRows: SliceMatrixRow[] = [];
-  const compareRows: SliceMatrixRow[] = [];
+  const gateCurrent: RegressionSliceMetric[] = [];
+  const gateRefs: RegressionSliceMetric[] = [];
+  const seenGateRefSlices = new Set<string>();
 
   for (const slice of slices) {
-    const ctrl = controlArm !== null ? baseRows.get(`${slice}\u0000${controlArm}`) : undefined;
-    if (ctrl) controlRows.push(ctrl);
+    const ctrlDetail = controlArm !== null ? details.get(`${slice}\u0000${controlArm}`) : undefined;
+    const ctrl = ctrlDetail?.row;
+    const ctrlGradedTasks = ctrlDetail
+      ? [...ctrlDetail.perTask.values()].filter((t) => t.pass_at_1 !== null).map((t) => t.task)
+      : [];
+    const ctrlRegTasks = ctrlDetail
+      ? [...ctrlDetail.perTask.values()]
+          .filter((t) => t.pass_at_1 !== null && t.pass_at_1 >= thresholds.regression_min_pass_rate)
+          .map((t) => t.task)
+      : [];
+
     for (const arm of arms) {
-      const row = baseRows.get(`${slice}\u0000${arm}`)!;
-      if (controlArm !== null && ctrl) {
-        row.delta_pass_at_1 = row.pass_at_1 !== null && ctrl.pass_at_1 !== null ? row.pass_at_1 - ctrl.pass_at_1 : null;
-        row.delta_pass_pow_3 = row.pass_pow_3 !== null && ctrl.pass_pow_3 !== null ? row.pass_pow_3 - ctrl.pass_pow_3 : null;
-        row.cost_ratio = row.mean_cost_usd !== null && ctrl.mean_cost_usd !== null && ctrl.mean_cost_usd > 0
-          ? row.mean_cost_usd / ctrl.mean_cost_usd
+      const cellDetail = details.get(`${slice}\u0000${arm}`)!;
+      const row = cellDetail.row;
+      if (controlArm !== null && ctrlDetail && ctrl) {
+        const armGradedTasks = [...cellDetail.perTask.values()].filter((t) => t.pass_at_1 !== null).map((t) => t.task);
+        const armGradedSet = new Set(armGradedTasks);
+        const sharedGraded = ctrlGradedTasks.filter((t) => armGradedSet.has(t));
+        const unionGraded = new Set([...ctrlGradedTasks, ...armGradedTasks]);
+        const sharedAll = [...ctrlDetail.allTasks].filter((t) => cellDetail.allTasks.has(t));
+
+        row.shared_tasks = sharedGraded.length;
+        row.unmatched_tasks = unionGraded.size - sharedGraded.length;
+
+        if (sharedGraded.length > 0) {
+          const diffs = sharedGraded.map((t) => cellDetail.perTask.get(t)!.pass_at_1! - ctrlDetail.perTask.get(t)!.pass_at_1!);
+          row.delta_pass_at_1 = meanOf(diffs);
+        }
+        if (row.pass_pow_3 !== null && ctrl.pass_pow_3 !== null) {
+          const sharedK3 = sharedGraded.filter(
+            (t) => cellDetail.perTask.get(t)!.pass_pow_k !== null && ctrlDetail.perTask.get(t)!.pass_pow_k !== null,
+          );
+          if (sharedK3.length > 0) {
+            row.delta_pass_pow_3 = meanOf(
+              sharedK3.map((t) => cellDetail.perTask.get(t)!.pass_pow_k! - ctrlDetail.perTask.get(t)!.pass_pow_k!),
+            );
+          }
+        }
+
+        const curSharedSpend = subsetMetrics(cellDetail, sharedAll);
+        const ctrlSharedSpend = subsetMetrics(ctrlDetail, sharedAll);
+        row.cost_ratio = curSharedSpend.mean_cost_usd !== null && ctrlSharedSpend.mean_cost_usd !== null && ctrlSharedSpend.mean_cost_usd > 0
+          ? curSharedSpend.mean_cost_usd / ctrlSharedSpend.mean_cost_usd
           : null;
-        row.p95_latency_ratio = row.p95_latency_s !== null && ctrl.p95_latency_s !== null && ctrl.p95_latency_s > 0
-          ? row.p95_latency_s / ctrl.p95_latency_s
+        row.p95_latency_ratio = curSharedSpend.p95_latency_s !== null && ctrlSharedSpend.p95_latency_s !== null && ctrlSharedSpend.p95_latency_s > 0
+          ? curSharedSpend.p95_latency_s / ctrlSharedSpend.p95_latency_s
           : null;
+
         const gated = arm !== controlArm && (!options?.gateArms || options.gateArms.includes(arm));
         if (gated) {
-          compareRows.push(row);
-          row.regression_flags = evaluateRegressionGate([row], [{ ...ctrl, arm: undefined }], options?.thresholds).flags;
+          const ctrlWholeIsReg = ctrl.pass_at_1 !== null && ctrl.pass_at_1 >= thresholds.regression_min_pass_rate;
+          let refMetric: RegressionSliceMetric;
+          let curMetric: RegressionSliceMetric;
+
+          if (ctrlWholeIsReg) {
+            const sharedRegCount = ctrlRegTasks.filter((t) => armGradedSet.has(t)).length;
+            const hasMeasuredReg = sharedGraded.length > 0 && (ctrlRegTasks.length === 0 || sharedRegCount > 0);
+            const evalTasks = hasMeasuredReg ? sharedGraded : ctrlGradedTasks;
+            const costTasks = sharedAll.length > 0 ? sharedAll : [...ctrlDetail.allTasks];
+            const cm = subsetMetrics(cellDetail, evalTasks);
+            const rm = subsetMetrics(ctrlDetail, evalTasks);
+            const cc = subsetMetrics(cellDetail, costTasks);
+            const rc = subsetMetrics(ctrlDetail, costTasks);
+            refMetric = { slice, lane: "regression", pass_at_1: rm.pass_at_1, mean_cost_usd: rc.mean_cost_usd, p95_latency_s: rc.p95_latency_s };
+            curMetric = { slice, arm, pass_at_1: hasMeasuredReg ? cm.pass_at_1 : null, mean_cost_usd: sharedAll.length > 0 ? cc.mean_cost_usd : null, p95_latency_s: sharedAll.length > 0 ? cc.p95_latency_s : null };
+          } else if (ctrlRegTasks.length > 0) {
+            const sharedReg = ctrlRegTasks.filter((t) => armGradedSet.has(t));
+            const sharedRegAll = ctrlRegTasks.filter((t) => cellDetail.allTasks.has(t));
+            const evalTasks = sharedReg.length > 0 ? sharedReg : ctrlRegTasks;
+            const costTasks = sharedRegAll.length > 0 ? sharedRegAll : ctrlRegTasks;
+            const cm = subsetMetrics(cellDetail, evalTasks);
+            const rm = subsetMetrics(ctrlDetail, evalTasks);
+            const cc = subsetMetrics(cellDetail, costTasks);
+            const rc = subsetMetrics(ctrlDetail, costTasks);
+            refMetric = { slice, lane: "regression", pass_at_1: rm.pass_at_1, mean_cost_usd: rc.mean_cost_usd, p95_latency_s: rc.p95_latency_s };
+            curMetric = { slice, arm, pass_at_1: sharedReg.length > 0 ? cm.pass_at_1 : null, mean_cost_usd: sharedRegAll.length > 0 ? cc.mean_cost_usd : null, p95_latency_s: sharedRegAll.length > 0 ? cc.p95_latency_s : null };
+          } else {
+            const evalTasks = sharedGraded.length > 0 ? sharedGraded : ctrlGradedTasks;
+            const rm = subsetMetrics(ctrlDetail, evalTasks);
+            const cm = subsetMetrics(cellDetail, evalTasks);
+            refMetric = { slice, pass_at_1: rm.pass_at_1, mean_cost_usd: rm.mean_cost_usd, p95_latency_s: rm.p95_latency_s };
+            curMetric = { slice, arm, pass_at_1: sharedGraded.length > 0 ? cm.pass_at_1 : null, mean_cost_usd: sharedAll.length > 0 ? curSharedSpend.mean_cost_usd : null, p95_latency_s: sharedAll.length > 0 ? curSharedSpend.p95_latency_s : null };
+          }
+
+          const singleGate = evaluateRegressionGate([curMetric], [refMetric], thresholds);
+          row.regression_flags = singleGate.flags;
+          gateCurrent.push(curMetric);
+          if (!seenGateRefSlices.has(`${slice}\u0000${arm}`)) {
+            seenGateRefSlices.add(`${slice}\u0000${arm}`);
+            gateRefs.push({ ...refMetric, arm });
+          }
         }
       }
       rows.push(row);
@@ -830,7 +977,7 @@ export function buildSliceMatrix(
   }
 
   const regressionGate = controlArm !== null
-    ? evaluateRegressionGate(compareRows, controlRows.map((c) => ({ ...c, arm: undefined })), options?.thresholds)
+    ? evaluateRegressionGate(gateCurrent, gateRefs, thresholds)
     : null;
 
   return { rows, slices, arms, control_arm: controlArm, regression_gate: regressionGate };

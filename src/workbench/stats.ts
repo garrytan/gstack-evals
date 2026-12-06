@@ -225,6 +225,14 @@ export function reliabilitySummary(
   if (models.length > 1) {
     throw new RangeError(`reliabilitySummary requires a single model or options.model (found ${models.join(", ")}); use reliabilityByModel for multi-model sessions`);
   }
+  const seenTrials = new Set<string>();
+  for (const s of filtered) {
+    const key = `${s.model}\u0000${s.arm}\u0000${s.task}\u0000${s.trial}`;
+    if (seenTrials.has(key)) {
+      throw new Error(`duplicate trial ${s.trial} for ${s.model}/${s.arm}/${s.task}`);
+    }
+    seenTrials.add(key);
+  }
 
   const toPassed = (v: number | null): boolean | null => (v === null ? null : v >= passThreshold);
   const toTrials = (arm: ArmRole): ReliabilityTrial[] =>

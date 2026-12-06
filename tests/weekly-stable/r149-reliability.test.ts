@@ -8,6 +8,7 @@ import { MODELS } from "../../lanes/weekly-stable/pins.ts";
 import { taskLists, weekSeed } from "../../lanes/weekly-stable/plan.ts";
 import {
   claudeWeeklyRow,
+  codexWeeklyRow,
   formatWeeklyReliabilityLines,
   reading,
   recomputedHold,
@@ -177,30 +178,67 @@ describe("weekly-stable additive R149 reliability, lanes, and slice matrix", () 
     }
   });
 
-  test("claudeWeeklyRow extracts optional wall_ms from proxy opened_at/closed_at timestamps", () => {
+  test("sessionWallMs spans overlapping proxy sessions, falls back strictly to agent_execution, and populates codexWeeklyRow", () => {
     const dir = scratch("weekly-wallms-");
     const ev = join(dir, "evaluator");
     mkdirSync(join(dir, "artifacts/logs/artifacts"), { recursive: true });
     mkdirSync(ev, { recursive: true });
     writeFileSync(join(dir, "config.json"), JSON.stringify({ agent: { name: "laneb-claude-code", kwargs: { arm: "candidate", upstream_model: MODELS.opus.id } }, task: { path: "tasks/org__repo-1" } }));
-    writeFileSync(join(dir, "result.json"), JSON.stringify({ trial_name: "t_wall_1", verifier_result: { rewards: { reward: 1 } } }));
+    // Outer trial started_at/finished_at (120s) must be ignored in favor of agent_execution (22s) when proxy closed_at is absent
+    writeFileSync(join(dir, "result.json"), JSON.stringify({
+      trial_name: "t_wall_1",
+      started_at: "2026-12-06T00:00:00.000Z",
+      finished_at: "2026-12-06T00:02:00.000Z",
+      agent_execution: { started_at: "2026-12-06T00:00:10.000Z", finished_at: "2026-12-06T00:00:32.000Z" },
+      verifier_result: { rewards: { reward: 1 } },
+    }));
     writeFileSync(join(ev, "sdk-messages.jsonl"), JSON.stringify({ type: "AssistantMessage", content: [{ type: "text", text: "ok" }] }) + "\n");
     writeFileSync(join(ev, "usersim-events.jsonl"), JSON.stringify({ event: "arm", tar_sha256: "tc" }) + "\n");
 
-    const row = claudeWeeklyRow(dir, {
+    // Overlapping proxy sessions: main runs 00:00..00:30, short __env session opens at 00:05 and closes at 00:08 => span must be 30_000ms (max close - min open)
+    const overlap = claudeWeeklyRow(dir, {
       part: "s390-1",
-      sessions: new Map([["t_wall_1", [{ ok_responses: 1, spent_micros: 480000, opened_at: "2026-12-06T00:00:00.000Z", closed_at: "2026-12-06T00:00:18.500Z" }]]]),
+      sessions: new Map([["t_wall_1", [
+        { ok_responses: 1, spent_micros: 480000, opened_at: "2026-12-06T00:00:00.000Z", closed_at: "2026-12-06T00:00:30.000Z" },
+        { ok_responses: 0, spent_micros: 0, opened_at: "2026-12-06T00:00:05.000Z", closed_at: "2026-12-06T00:00:08.000Z" },
+      ]]]),
       home: "/root",
     })!;
-    expect(row.wall_ms).toBe(18_500);
+    expect(overlap.wall_ms).toBe(30_000);
 
-    // Without closed_at or result timestamps, wall_ms stays omitted
+    // Without proxy closed_at, falls back strictly to agent_execution (22_000ms), never trial-level started_at/finished_at
+    const fallbackAe = claudeWeeklyRow(dir, {
+      part: "s390-1",
+      sessions: new Map([["t_wall_1", [{ ok_responses: 1, spent_micros: 480000, opened_at: "2026-12-06T00:00:00.000Z" }]]]),
+      home: "/root",
+    })!;
+    expect(fallbackAe.wall_ms).toBe(22_000);
+
+    // With only outer trial timestamps (no proxy closed_at and no agent_execution), wall_ms stays omitted
+    writeFileSync(join(dir, "result.json"), JSON.stringify({
+      trial_name: "t_wall_1",
+      started_at: "2026-12-06T00:00:00.000Z",
+      finished_at: "2026-12-06T00:02:00.000Z",
+      verifier_result: { rewards: { reward: 1 } },
+    }));
     const noWall = claudeWeeklyRow(dir, {
       part: "s390-1",
       sessions: new Map([["t_wall_1", [{ ok_responses: 1, spent_micros: 480000, opened_at: "2026-12-06T00:00:00.000Z" }]]]),
       home: "/root",
     })!;
     expect("wall_ms" in noWall).toBe(false);
+
+    // codexWeeklyRow also extracts wall_ms from proxy timestamps
+    const cxDir = scratch("weekly-cx-wallms-");
+    mkdirSync(join(cxDir, "evaluator"), { recursive: true });
+    writeFileSync(join(cxDir, "config.json"), JSON.stringify({ agent: { name: "laneb-b2-codex", kwargs: { arm: "cx-candidate", upstream_model: MODELS.sol.id } }, task: { path: "tasks/org__repo-1" } }));
+    writeFileSync(join(cxDir, "result.json"), JSON.stringify({ trial_name: "cx_wall_1", verifier_result: { rewards: { reward: 1 } } }));
+    const cxRow = codexWeeklyRow(cxDir, {
+      part: "s390-1",
+      sessions: new Map([["cx_wall_1", [{ ok_responses: 1, spent_micros: 140000, opened_at: "2026-12-06T00:00:00.000Z", closed_at: "2026-12-06T00:00:14.250Z" }]]]),
+      home: "/root",
+    })!;
+    expect(cxRow.wall_ms).toBe(14_250);
   });
 
   test("weekly report CLI writes additive reliability sections to report.txt, results.md, and weekly.json", async () => {
@@ -290,6 +328,44 @@ describe("weekly-stable additive R149 reliability, lanes, and slice matrix", () 
     expect(weeklyJson.models[MODELS.opus.id].reliability.lanes.counts).toEqual({ regression: 6, capability: 6, above_target: 0, below_target: 0, floor: 0 });
     expect(weeklyJson.models[MODELS.opus.id].reliability.regression_gate.passed).toBe(true);
     expect(JSON.stringify(weeklyJson)).not.toContain(run[0]!);
+  });
+
+  test("publicReliability exposes explicit proportion units, separate arm denominators, paired means, and omits $0 unmetered weekly costs", () => {
+    // Task a: stable 3/3, candidate 3/3 ($0.50). Task b: stable 0/3 ($0.50), candidate 0/2 (only 2 graded, one $0 unmetered).
+    const rows: WeeklyRow[] = [
+      ...[0, 1, 2].map(() => mkRow("a", "stable", true, { cost_usd: 0.50 })),
+      ...[0, 1, 2].map(() => mkRow("a", "candidate", true, { cost_usd: 0.50 })),
+      ...[0, 1, 2].map(() => mkRow("b", "stable", false, { cost_usd: 0.50 })),
+      mkRow("b", "candidate", false, { cost_usd: 0.50 }),
+      mkRow("b", "candidate", false, { cost_usd: 0 }),
+      mkRow("a", "none", true, { cost_usd: 0.30 }),
+      mkRow("b", "none", false, { cost_usd: 0.30 }),
+    ];
+    const r = reading({ rows, run: ["a", "b"], dropped: [], seed: 1, model: "opus", incomplete: [], flags: [], stoppedAt: null });
+    const rec = weekRecord(r, {
+      week: "2026-W50",
+      candidate: "c".repeat(40),
+      stable: { tag: "v1.108.0.0", sha: "s".repeat(40) },
+      window: { start: "2026-12-06T00:00:00.000Z", end: "2026-12-06T06:00:00.000Z" },
+      results_check: "pass",
+      results: "https://example.invalid/r",
+      run: "https://example.invalid/u",
+    });
+    const rel = rec.models[MODELS.opus.id]!.reliability!;
+    expect(rel.units).toBe("proportion");
+    // Marginal candidate pass^3 is 1.0 on 1 eligible task; marginal stable pass^3 is 0.5 on 2 eligible tasks;
+    // paired pass^3 on the 1 shared 3-trial task ("a") is 1.0 vs 1.0 => delta 0.0
+    expect(rel.pass_pow_3.candidate).toBe(1);
+    expect(rel.pass_pow_3.candidate_tasks).toBe(1);
+    expect(rel.pass_pow_3.stable).toBe(0.5);
+    expect(rel.pass_pow_3.stable_tasks).toBe(2);
+    expect(rel.pass_pow_3.paired_tasks).toBe(1);
+    expect(rel.pass_pow_3.paired_candidate).toBe(1);
+    expect(rel.pass_pow_3.paired_stable).toBe(1);
+    expect(rel.pass_pow_3.delta).toBe(0);
+    // Unmetered $0 candidate row omitted from weekly slice mean cost (stays $0.50, not $0.40)
+    const candSlice = rel.slice_matrix.find((x) => x.arm === "candidate")!;
+    expect(candSlice.mean_cost_usd).toBeCloseTo(0.50, 12);
   });
 
   test("weeklyReliability handles empty kept task list gracefully", () => {

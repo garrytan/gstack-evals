@@ -73,14 +73,22 @@ function armEvent(dir: string, events = "usersim-events.jsonl"): string | null {
 }
 const readJson = (p: string) => { try { return JSON.parse(readFileSync(p, "utf8")); } catch { return null; } };
 const walk = (d: string): string[] => (existsSync(d) ? readdirSync(d).sort().flatMap((f) => (statSync(join(d, f)).isDirectory() ? walk(join(d, f)) : [join(d, f)])) : []);
+/** Agent execution wall time in ms: spans min(opened_at)..max(closed_at) across proxy sessions, or falls back strictly to agent_execution.started_at..finished_at (never outer trial setup/verifier timestamps). */
 function sessionWallMs(sessions: any[], result: any): number | undefined {
-  const firstOpen = typeof sessions[0]?.opened_at === "string" ? Date.parse(sessions[0].opened_at) : NaN;
-  const lastClose = typeof sessions.at(-1)?.closed_at === "string" ? Date.parse(sessions.at(-1).closed_at) : NaN;
-  if (Number.isFinite(firstOpen) && Number.isFinite(lastClose) && lastClose >= firstOpen) return lastClose - firstOpen;
-  const rStart = typeof result?.started_at === "string" ? Date.parse(result.started_at)
-    : typeof result?.agent_execution?.started_at === "string" ? Date.parse(result.agent_execution.started_at) : NaN;
-  const rEnd = typeof result?.finished_at === "string" ? Date.parse(result.finished_at)
-    : typeof result?.agent_execution?.finished_at === "string" ? Date.parse(result.agent_execution.finished_at) : NaN;
+  let minOpen = Infinity;
+  let maxClose = -Infinity;
+  let hasOpen = false;
+  let hasClose = false;
+  for (const s of sessions) {
+    const o = typeof s?.opened_at === "string" ? Date.parse(s.opened_at) : NaN;
+    const c = typeof s?.closed_at === "string" ? Date.parse(s.closed_at) : NaN;
+    if (Number.isFinite(o)) { hasOpen = true; if (o < minOpen) minOpen = o; }
+    if (Number.isFinite(c)) { hasClose = true; if (c > maxClose) maxClose = c; }
+  }
+  if (hasOpen && hasClose && maxClose >= minOpen) return maxClose - minOpen;
+  const ae = result?.agent_execution;
+  const rStart = typeof ae?.started_at === "string" ? Date.parse(ae.started_at) : NaN;
+  const rEnd = typeof ae?.finished_at === "string" ? Date.parse(ae.finished_at) : NaN;
   if (Number.isFinite(rStart) && Number.isFinite(rEnd) && rEnd >= rStart) return rEnd - rStart;
   return undefined;
 }
@@ -136,7 +144,7 @@ export function codexWeeklyRow(dir: string, ctx: WeeklyRowCtx): WeeklyRow | null
   const loads = texts.length ? codexLoads(ev, (LINES ??= JSON.parse(readFileSync(SKILL_LINES, "utf8")))) : null;
   const hookFile = join(ev, "gstack-hooks", "hooks", "skill-route.log"), hook = existsSync(hookFile) ? readHookLog(ev, root?.id ?? loads?.root ?? null) : null;
   const rootText = root ? texts[threads.indexOf(root)] : undefined, listed = rootText === undefined ? null : codexListed([rootText]), calls = texts.length ? codexGstackLoads(texts) : [];
-  const usage = summary?.session?.usage, audit = !gstack && loads ? loads.audit.calls : 0;
+  const usage = summary?.session?.usage, audit = !gstack && loads ? loads.audit.calls : 0, wallMs = sessionWallMs(rows, result);
   return {
     schema: "b1-session/1", model: String(kwargs.upstream_model ?? "?"), part: ctx.part, arm: a.arm, task, trial, outcome, reason,
     pass: outcome === "graded" && reward !== null && reward >= 1, reward, allowance_stop: allowance, turn_cap: false,
@@ -150,7 +158,7 @@ export function codexWeeklyRow(dir: string, ctx: WeeklyRowCtx): WeeklyRow | null
     hook_events: hook === null ? null : hook.event === null ? 0 : hook.lines, routed: hook === null ? null : hook.named,
     skill_calls: calls, skill_reads: calls.length,
     effort: wantEffort,
-    ...(sessionWallMs(rows, result) !== undefined ? { wall_ms: sessionWallMs(rows, result) } : {}),
+    ...(wallMs !== undefined ? { wall_ms: wallMs } : {}),
     ...(ctx.meterError && outcome !== "cap_stop" ? { meter_error: ctx.meterError } : {}),
   };
 }
@@ -187,7 +195,7 @@ export function claudeWeeklyRow(dir: string, ctx: WeeklyRowCtx): WeeklyRow | nul
   const patchFile = join(dir, "artifacts", "logs", "artifacts", "model.patch"), usage = summary?.session?.usage;
   const init = recs.find((r) => r.type === "SystemMessage" && Array.isArray(r.init?.skills))?.init;
   const logFile = join(dir, "evaluator", "gstack-hooks", "hooks", "skill-route.log"), log = existsSync(logFile) ? readFileSync(logFile, "utf8") : null;
-  const b = blocks(recs);
+  const b = blocks(recs), wallMs = sessionWallMs(sessions, result);
   return {
     schema: "b1-session/1", model: String(kwargs.upstream_model ?? "?"), part: ctx.part, arm: a.arm, task, trial, outcome, reason,
     pass: outcome === "graded" && reward !== null && reward >= 1, reward, allowance_stop: allowance, turn_cap: p.turn_cap,
@@ -203,7 +211,7 @@ export function claudeWeeklyRow(dir: string, ctx: WeeklyRowCtx): WeeklyRow | nul
     hook_events: log === null ? null : log.split("\n").filter((l) => /\bevent=/.test(l)).length, routed: namedOf(log),
     skill_calls: b.filter((x) => x?.name === "Skill" && x.input).map((x) => String(x.input?.skill ?? "").replace(/^\//, "")),
     skill_reads: b.filter((x) => x?.name === "Read" && x.input && /\/\.claude\/skills\/.+\/SKILL\.md$/.test(String(x.input?.file_path ?? ""))).length,
-    ...(sessionWallMs(sessions, result) !== undefined ? { wall_ms: sessionWallMs(sessions, result) } : {}),
+    ...(wallMs !== undefined ? { wall_ms: wallMs } : {}),
   };
 }
 
@@ -475,20 +483,33 @@ export interface WeeklyReliabilitySummary {
 }
 
 export interface PublicWeeklyReliability {
+  /** Proportions in [0, 1] (distinct from top-level model d/lo/hi in percentage points). */
+  units: "proportion";
   pass_at_1: {
     candidate: number | null;
+    candidate_tasks: number;
     stable: number | null;
+    stable_tasks: number;
     none: number | null;
+    none_tasks: number;
+    paired_candidate: number | null;
+    paired_stable: number | null;
+    paired_tasks: number;
     delta: number | null;
     ci95: [number, number] | null;
   };
   pass_pow_3: {
     candidate: number | null;
+    candidate_tasks: number;
     stable: number | null;
+    stable_tasks: number;
     none: number | null;
+    none_tasks: number;
+    paired_candidate: number | null;
+    paired_stable: number | null;
+    paired_tasks: number;
     delta: number | null;
     ci95: [number, number] | null;
-    eligible_tasks: number;
   };
   lanes: {
     control_arm: "stable";
@@ -530,7 +551,8 @@ export function weeklyReliability(
     arm: r.arm,
     slice: opts.strata?.[r.task] ?? opts.area,
     passed: r.pass,
-    cost_usd: r.cost_usd,
+    // Match costRatio() in weekly-stable: omit non-positive/unmetered $0 rows from weekly cost averages.
+    cost_usd: r.cost_usd !== null && r.cost_usd > 0 ? r.cost_usd : null,
     wall_ms: r.wall_ms ?? null,
   }));
   const sliceMatrix = buildSliceMatrix(sliceRows, { controlArm: "stable", arms: WEEKLY_ARM_NAMES, gateArms: ["candidate"] });
@@ -557,20 +579,32 @@ export function weeklyReliability(
 
 function publicReliability(rel: WeeklyReliabilitySummary): PublicWeeklyReliability {
   return {
+    units: "proportion",
     pass_at_1: {
       candidate: rel.arms.candidate.pass_at_1,
+      candidate_tasks: rel.arms.candidate.tasks,
       stable: rel.arms.stable.pass_at_1,
+      stable_tasks: rel.arms.stable.tasks,
       none: rel.arms.none.pass_at_1,
+      none_tasks: rel.arms.none.tasks,
+      paired_candidate: rel.paired.pass_at_1?.candidate_mean ?? null,
+      paired_stable: rel.paired.pass_at_1?.control_mean ?? null,
+      paired_tasks: rel.paired.pass_at_1?.n_tasks ?? 0,
       delta: rel.paired.pass_at_1?.delta ?? null,
       ci95: rel.paired.pass_at_1?.ci95 ?? null,
     },
     pass_pow_3: {
       candidate: rel.arms.candidate.pass_pow_3,
+      candidate_tasks: rel.arms.candidate.eligible_k_tasks,
       stable: rel.arms.stable.pass_pow_3,
+      stable_tasks: rel.arms.stable.eligible_k_tasks,
       none: rel.arms.none.pass_pow_3,
+      none_tasks: rel.arms.none.eligible_k_tasks,
+      paired_candidate: rel.paired.pass_pow_3?.candidate_mean ?? null,
+      paired_stable: rel.paired.pass_pow_3?.control_mean ?? null,
+      paired_tasks: rel.paired.pass_pow_3?.n_tasks ?? 0,
       delta: rel.paired.pass_pow_3?.delta ?? null,
       ci95: rel.paired.pass_pow_3?.ci95 ?? null,
-      eligible_tasks: rel.paired.pass_pow_3?.n_tasks ?? 0,
     },
     lanes: {
       control_arm: rel.lanes.control_arm,

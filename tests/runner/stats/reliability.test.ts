@@ -231,9 +231,37 @@ describe("classifyLanes and evaluateRegressionGate", () => {
       ["over_bound", "latency_spike"],
     ]);
 
-    // Empty inputs pass cleanly
-    expect(evaluateRegressionGate([], []).passed).toBe(true);
-    expect(evaluateRegressionGate([], ref).checked_slices).toBe(0);
+    // Empty inputs report insufficient_data rather than a false pass
+    const emptyGate = evaluateRegressionGate([], []);
+    expect([emptyGate.status, emptyGate.passed, emptyGate.checked_slices]).toEqual(["insufficient_data", null, 0]);
+    expect(evaluateRegressionGate([], ref).status).toBe("insufficient_data");
+
+    // Candidate's degraded lane label must never exempt a saturated reference from the regression gate
+    const overrideAttempt = evaluateRegressionGate(
+      [{ slice: "s", arm: "cand", lane: "capability", pass_at_1: 0.50 }],
+      [{ slice: "s", pass_at_1: 1.0 }],
+    );
+    expect(overrideAttempt.status).toBe("fail");
+    expect(overrideAttempt.passed).toBe(false);
+    expect(overrideAttempt.flags.map((f) => f.kind)).toEqual(["pass_rate_drop"]);
+
+    // Missing candidate observations on a regression slice report insufficient_data
+    const missingCand = evaluateRegressionGate(
+      [{ slice: "s", arm: "cand", pass_at_1: null }],
+      [{ slice: "s", pass_at_1: 1.0 }],
+    );
+    expect(missingCand.status).toBe("insufficient_data");
+    expect(missingCand.passed).toBeNull();
+    expect(missingCand.unmeasured_regression_slices).toEqual(["s"]);
+  });
+
+  test("classifyLanes honors custom regression_min_pass_rate for both lane counts and alerts", () => {
+    const out = classifyLanes(
+      [{ task: "a", pass_rate: 0.92, current_pass_rate: 0.60 }],
+      { thresholds: { regression_min_pass_rate: 0.90 } },
+    );
+    expect(out.counts.regression).toBe(1);
+    expect(out.regression_alerts.map((f) => f.kind)).toEqual(["pass_rate_drop"]);
   });
 });
 
@@ -317,6 +345,61 @@ describe("percentile, buildSliceMatrix, and formatSliceMatrixMarkdown", () => {
     }
     expect(formatSliceMatrixMarkdown([])).toBe("No slice rows.\n");
   });
+
+  test("buildSliceMatrix gates reference-defined regression tasks inside mixed slices, pairs shared tasks, retains ungraded task denominators, and keeps ungraded spend", () => {
+    // 1. Mixed slice: stable has t_sat=100% and t_zero=0% (slice mean 50% < 95%). Candidate collapses t_sat -> must flag!
+    const mixed = buildSliceMatrix(
+      [
+        { task: "t_sat", arm: "stable", slice: "mix", passed: true, cost_usd: 1, wall_s: 10 },
+        { task: "t_zero", arm: "stable", slice: "mix", passed: false, cost_usd: 1, wall_s: 10 },
+        { task: "t_sat", arm: "candidate", slice: "mix", passed: false, cost_usd: 1, wall_s: 10 },
+        { task: "t_zero", arm: "candidate", slice: "mix", passed: false, cost_usd: 1, wall_s: 10 },
+      ],
+      { controlArm: "stable" },
+    );
+    expect(mixed.regression_gate!.status).toBe("fail");
+    expect(mixed.regression_gate!.passed).toBe(false);
+    expect(mixed.rows.find((r) => r.arm === "candidate")!.regression_flags.map((f) => f.kind)).toEqual(["pass_rate_drop"]);
+
+    // 2. Unmatched task: stable graded only A=pass; candidate graded A=pass and B=fail -> shared delta is 0, no false flag
+    const unmatched = buildSliceMatrix(
+      [
+        { task: "A", arm: "stable", slice: "go", passed: true, cost_usd: 1, wall_s: 10 },
+        { task: "A", arm: "candidate", slice: "go", passed: true, cost_usd: 1, wall_s: 10 },
+        { task: "B", arm: "candidate", slice: "go", passed: false, cost_usd: 1, wall_s: 10 },
+      ],
+      { controlArm: "stable" },
+    );
+    const uCand = unmatched.rows.find((r) => r.arm === "candidate")!;
+    expect([uCand.shared_tasks, uCand.unmatched_tasks, uCand.delta_pass_at_1]).toEqual([1, 1, 0]);
+    expect(uCand.regression_flags).toEqual([]);
+    expect(unmatched.regression_gate!.passed).toBe(true);
+
+    // 3. Ungraded task B retains min_trials_per_task=0 so pass_pow_3 is null, and ungraded $100 spend still triggers cost_spike
+    const ungraded = buildSliceMatrix(
+      [
+        ...[0, 1, 2].map(() => ({ task: "A", arm: "stable", slice: "go", passed: true, cost_usd: 1, wall_s: 10 })),
+        ...[0, 1, 2].map(() => ({ task: "A", arm: "candidate", slice: "go", passed: true, cost_usd: 1, wall_s: 10 })),
+        { task: "A", arm: "candidate", slice: "go", passed: null, cost_usd: 100, wall_s: 10 },
+        { task: "B", arm: "candidate", slice: "go", passed: null, cost_usd: 0, wall_s: 10 },
+      ],
+      { controlArm: "stable" },
+    );
+    const gCand = ungraded.rows.find((r) => r.arm === "candidate")!;
+    expect(gCand.min_trials_per_task).toBe(0);
+    expect(gCand.pass_pow_3).toBeNull();
+    expect(gCand.cost_ratio!).toBeGreaterThan(20);
+    expect(gCand.regression_flags.map((f) => f.kind)).toEqual(["cost_spike"]);
+
+    // 4. Missing candidate rows on a saturated stable slice -> insufficient_data (passed: null)
+    const noCand = buildSliceMatrix(
+      [{ task: "A", arm: "stable", slice: "go", passed: true, cost_usd: 1, wall_s: 10 }],
+      { controlArm: "stable", arms: ["stable", "candidate"] },
+    );
+    expect(noCand.regression_gate!.status).toBe("insufficient_data");
+    expect(noCand.regression_gate!.passed).toBeNull();
+    expect(noCand.regression_gate!.unmeasured_regression_slices).toEqual(["go"]);
+  });
 });
 
 describe("workbench reliabilitySummary and reliabilityByModel", () => {
@@ -359,5 +442,13 @@ describe("workbench reliabilitySummary and reliabilityByModel", () => {
     const byModel = reliabilityByModel(multi, { seed: 11, draws: 1000 });
     expect(Object.keys(byModel).sort()).toEqual(["claude-opus-5-5", "gpt-6.2-sol"]);
     expect(byModel["gpt-6.2-sol"]!.arms.best!.pass_pow_k).toBeNull();
+
+    // Duplicate (model, arm, task, trial) rows are refused so one execution cannot fabricate pass^3
+    expect(() =>
+      reliabilitySummary([
+        mk("claude-opus-5-5", "candidate", "g1", 1, 1, "go", 0.4, 10_000),
+        mk("claude-opus-5-5", "candidate", "g1", 1, 1, "go", 0.4, 10_000),
+      ]),
+    ).toThrow(/duplicate trial/);
   });
 });
