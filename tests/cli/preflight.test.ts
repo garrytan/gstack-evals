@@ -107,6 +107,24 @@ describe("preflight on gstack's learn tasks", () => {
     const opusAndSolDry = await run(["--arms", "before=" + repo.skill + ",after=" + repo.skill + ",none", "--tasks", repo.tasks, "--host", "claude", "--model", "claude-opus-5-5,openai/gpt-6.1-sol", "--judge-model", "google/gemini-4-neon", "--dry-run"], {}, "run");
     expect(opusAndSolDry.code).toBe(0);
     expect(opusAndSolDry.out).toContain("judge model    google/gemini-4-neon");
+
+    // Active frontier pair: Opus 5.5 judged by Neon or Astra, and paired Opus 5.5 + Neon judged by a non-Anthropic, non-Google third family.
+    expect((await run(args("claude", "claude-opus-5-5", ["--judge-model", "google/gemini-4-neon"]))).code).toBe(0);
+    expect((await run(args("claude", "claude-opus-5-5", ["--judge-model", "gpt-6.2-astra"]))).code).toBe(0);
+
+    const opusAndNeonAstra = await run(["--arms", "before=" + repo.skill + ",after=" + repo.skill + ",none", "--tasks", repo.tasks, "--host", "claude", "--model", "claude-opus-5-5,google/gemini-4-neon", "--judge-model", "gpt-6.2-astra", "--dry-run"], {}, "run");
+    expect(opusAndNeonAstra.code).toBe(0);
+    expect(opusAndNeonAstra.out).toContain("judge model    gpt-6.2-astra");
+
+    const opusAndNeonGrok = await run(["--arms", "before=" + repo.skill + ",after=" + repo.skill + ",none", "--tasks", repo.tasks, "--host", "claude", "--model", "claude-opus-5-5,google/gemini-4-neon", "--judge-model", "x-ai/grok-4.7", "--dry-run"], {}, "run");
+    expect(opusAndNeonGrok.code).toBe(0);
+    expect(opusAndNeonGrok.out).toContain("judge model    x-ai/grok-4.7");
+
+    for (const badJudge of ["google/gemini-4-neon", "google/gemini-4-carbon", "claude-opus-5-5"]) {
+      const rejected = await run(args("claude", "claude-opus-5-5,google/gemini-4-neon", ["--judge-model", badJudge]));
+      expect(rejected.code).toBe(2);
+      expect(rejected.err).toContain("E_MODEL_POLICY " + badJudge + " as the judge: judges come from another model family than the models under test");
+    }
   });
 
   // Value: protects=--policy lets a caller narrow or widen the subject list through the same preflight; fails_when=a narrowing policy still admits Haiku or a widening one cannot admit gpt-5.5; why_new=GST-225's custom-policy test; seam=the lock pins the policy, so each policy locks its own set; no_claim=none beyond protects

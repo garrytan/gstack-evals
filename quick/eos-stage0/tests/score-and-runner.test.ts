@@ -11,7 +11,12 @@ import {
   Stage0BudgetLedger,
   validateStage0BudgetCap,
 } from "../score.ts";
-import type { Stage0TrialRecord } from "../types.ts";
+import {
+  DEFAULT_CROSS_FAMILY_JUDGES,
+  DEFAULT_FRONTIER_SUBJECTS,
+  DEFAULT_LOW_COST_SUBJECT,
+  type Stage0TrialRecord,
+} from "../types.ts";
 
 const tmpRoots: string[] = [];
 afterAll(() => {
@@ -252,4 +257,15 @@ describe("R139 Stage-0 decision engine, budget guardrails, and --dry-run runner"
     expect(cli.stdout).toContain("DRY_RUN");
     expect(cli.stdout).toContain("MODE=DRY_RUN API_SPEND_USD=0.00");
   }, 60_000);
+
+  test("Phase 2 default subjects use Opus 5.5 + Gemini 4 Neon (+ particle-1) with non-Google cross-family judges for Neon", () => {
+    expect([...DEFAULT_FRONTIER_SUBJECTS]).toEqual(["claude-opus-5-5", "google/gemini-4-neon"]);
+    expect(DEFAULT_LOW_COST_SUBJECT).toBe("particle-ai/particle-1");
+    expect(DEFAULT_FRONTIER_SUBJECTS.some((m) => m.includes("sol"))).toBe(false);
+    expect(DEFAULT_CROSS_FAMILY_JUDGES["google/gemini-4-neon"].every((j) => !j.startsWith("google/"))).toBe(true);
+    expect(DEFAULT_CROSS_FAMILY_JUDGES["google/gemini-4-neon"]).toContain("claude-opus-5-5");
+    expect(DEFAULT_CROSS_FAMILY_JUDGES["google/gemini-4-neon"]).toContain("gpt-6.2-astra");
+    expect(DEFAULT_CROSS_FAMILY_JUDGES["claude-opus-5-5"]).toContain("google/gemini-4-neon");
+    expect(DEFAULT_CROSS_FAMILY_JUDGES["claude-opus-5-5"]).toContain("gpt-6.2-astra");
+  });
 });

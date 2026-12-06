@@ -366,6 +366,14 @@ describe("review false-blocker hill-climber template and composed gate", () => {
       template.hillclimb.overnight_cap_usd * 1_000_000,
     );
 
+    const neonChecked = checkLoop({
+      ...filled,
+      models: [{ id: "google/gemini-4-neon", host: "claude" }],
+    });
+    expect(neonChecked.problems).toEqual([]);
+    expect(neonChecked.frozen!.seeding_worst_micros).toBe(112_000_000);
+    expect(neonChecked.frozen!.try_worst_micros).toBe(35_000_000);
+
     const stepResult = evaluateHillclimbStep({
       budget: createOvernightBudget(template.hillclimb.overnight_cap_usd),
       stepBudget: { worstCaseUsd: template.per_try_cap_usd, reserveUsd: 0 },

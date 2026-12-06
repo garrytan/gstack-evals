@@ -36,6 +36,12 @@ bun run lanes/epochal-eval/run-trial.ts \
   --out ~/.capy/work/epochal-replay
 ```
 
+## Default subjects and judges
+
+Phase 2 `--mode compare` runs with a live `ThreeModeSolver` default to **Claude Opus 5.5 (`claude-opus-5-5`)** and **Gemini 4 Neon (`google/gemini-4-neon`, routed through OpenRouter)** as frontier subjects, plus **`particle-ai/particle-1`** as the low-cost primary. `gpt-6.2-sol` and `gpt-6.1-sol` are retained only for frozen plans or optional explicit Codex-host comparisons.
+
+Whenever an LLM judge or adjudication panel scores outputs, the judge must come from a different model family than every subject under test: use a non-Google judge such as `claude-opus-5-5`, `gpt-6.2-astra`, or `x-ai/grok-4.7` whenever `google/gemini-4-neon` is an arm under test (never Google judging Google), and use `google/gemini-4-neon` or `gpt-6.2-astra` when judging `claude-opus-5-5`.
+
 ## Secret hygiene and isolation
 
 `client.ts` and `leak-gate.ts` read `EPOCHAL_API_KEY` and `EXA_API_KEY` by name only and pass `redirect: "error"` on all authenticated `fetch` calls so credentials never follow cross-origin redirects or trigger unbudgeted redirect hops. JSONL cassettes strip all authentication headers (`x-api-key`, `authorization`, `cookie`, and key/token/secret header names) and redact decoded JSON and raw text key values before writing to disk, and `leak-gate.ts`, `three-mode.ts`, and `run-trial.ts` apply credential redaction before truncation and disk writes across JSON, Markdown, and CLI outputs. `three-mode.ts` passes only a frozen `{ id, query, cutoff_iso }` prompt struct with an opaque hashed `id` (`task-<hash>`) to `ThreeModeSolver` callbacks, omitting raw task slugs, ground-truth facts, canaries, and task titles.

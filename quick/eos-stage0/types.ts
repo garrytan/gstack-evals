@@ -50,6 +50,19 @@ export const GSTACK_BASELINE_COMMIT = "5a0f2a3f69db";
 export const STAGE0_MAX_CAP_PER_SUITE_USD = 25;
 export const STAGE0_MAX_TOTAL_CAP_USD = 125;
 
+/** Active default frontier subjects for Phase 2 live runs (Opus 5.5 + Gemini 4 Neon via OpenRouter). */
+export const DEFAULT_FRONTIER_SUBJECTS = ["claude-opus-5-5", "google/gemini-4-neon"] as const;
+
+/** Active default low-cost primary subject for Phase 2 live runs. */
+export const DEFAULT_LOW_COST_SUBJECT = "particle-ai/particle-1" as const;
+
+/** Cross-family judge defaults when an optional judge or panel scores a subject arm (never Google judging Google). */
+export const DEFAULT_CROSS_FAMILY_JUDGES = {
+  "claude-opus-5-5": ["google/gemini-4-neon", "gpt-6.2-astra"],
+  "google/gemini-4-neon": ["claude-opus-5-5", "gpt-6.2-astra", "x-ai/grok-4.7"],
+  "particle-ai/particle-1": ["claude-opus-5-5", "google/gemini-4-neon", "gpt-6.2-astra"],
+} as const;
+
 export interface CommitStep {
   message: string;
   timestampIso: string;

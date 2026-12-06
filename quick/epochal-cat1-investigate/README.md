@@ -41,6 +41,12 @@ EPOCHAL_API_KEY= bun quick/epochal-cat1-investigate/capture-vcr.ts \
   --replay quick/epochal-cat1-investigate/tests/fixtures/synthetic-cassette.jsonl
 ```
 
+## Phase 2 default subjects and judges
+
+- **Default frontier subjects:** `claude-opus-5-5` (Claude Code) and `google/gemini-4-neon` (through OpenRouter pinned to Google Vertex), exported as `DEFAULT_FRONTIER_SUBJECTS` in `types.ts`.
+- **Low-cost primary subject:** `particle-ai/particle-1` (`DEFAULT_LOW_COST_SUBJECT` in `types.ts`). `gpt-6.2-sol` and `gpt-6.1-sol` are retained only for frozen plans or optional explicit Codex-host runs.
+- **Grading and cross-family judges:** Primary task grading is 100% deterministic code grading with no LLM judge. Any optional Phase 2 LLM judge or calibration panel must come from a different model family than every subject under test: use a non-Google judge such as `claude-opus-5-5`, `gpt-6.2-astra`, or `x-ai/grok-4.7` whenever `google/gemini-4-neon` is under test (never Google judging Google), and `google/gemini-4-neon` or `gpt-6.2-astra` for `claude-opus-5-5` (`DEFAULT_CROSS_FAMILY_JUDGES` in `types.ts`).
+
 ## Module layout
 
 - `tasks/`: 6 task definitions with blinded candidate repos, failing reproduction tests, grader-side acceptance tests, naive symptom-masking patches, and reference root-cause patches.

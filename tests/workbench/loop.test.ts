@@ -148,6 +148,29 @@ describe("the first /review loop's template", () => {
     expect(frozen!.try_worst_micros).toBe(100_000_000);
     expect(frozen!.mdd).toBeLessThan(0.25);
   });
+
+  test("with Opus 5.5 and Gemini 4 Neon both on host claude it opens cleanly inside the $200 ($100/model) cap", () => {
+    const tasks = Array.from({ length: 16 }, (_, i) => "garrytan/gstack#" + (100 + i));
+    const filled: LoopConfig = {
+      ...template,
+      models: [
+        { id: "claude-opus-5-5", host: "claude" },
+        { id: "google/gemini-4-neon", host: "claude" },
+      ],
+      per_try_cap_usd: 200,
+      skill: { ...template.skill, base_sha: hex(1, 40) },
+      runner: { ...template.runner, suite: "dev-suite", units: tasks, sources: ["garrytan/gstack=/src/gstack"], evals_sha: hex(2, 40) } as LoopConfig["runner"],
+      dev_slice: { tasks, task_digests: tasks.map((_, i) => hex(10 + i)) },
+      heldout_slice: { tasks: 60, task_digests: Array.from({ length: 60 }, (_, i) => hex(900 + i)) },
+      grader: { kind: "command", id: "review-defects", argv: ["bun", "score.ts"], sha256: hex(3) },
+      exposure: { kind: "opened", procedure_pattern: "specialist", min_rate: 0.5 },
+      approval: { words: "open the loop", by: "Captain", source: "test" },
+    };
+    const { problems, frozen } = checkLoop(filled);
+    expect(problems).toEqual([]);
+    expect(frozen!.try_worst_micros).toBe(200_000_000);
+    expect(frozen!.mdd).toBeLessThan(0.25);
+  });
 });
 
 describe("the frozen lane list", () => {

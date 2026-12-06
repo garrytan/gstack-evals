@@ -12,9 +12,11 @@
 // Every model must also be routable by the metering proxy (a route for its provider and a price row), or its spend could
 // not be held against a cap; a policy may list a model before the proxy can route it.
 //
-// The default policy lists current-generation frontier models alongside retained frozen-plan rows. Default judges are
-// claude-opus-5-5 for OpenAI and OpenRouter subjects and gpt-6.1-sol for Anthropic subjects; familyOf compares upstream
-// lab prefixes across OpenRouter so same-lab judging is refused. A caller's own policy sets its own roles.
+// The default policy pairs active frontier subjects (claude-opus-5-5 and google/gemini-4-neon, plus particle-1 low-cost)
+// with retained frozen-plan and optional Codex-host rows (gpt-6.2-sol, gpt-6.1-sol). Default judges remain
+// claude-opus-5-5 for OpenRouter (non-Google for Neon) and OpenAI subjects, and gpt-6.1-sol for Anthropic subjects for
+// backward compatibility (new Anthropic runs may pass --judge-model google/gemini-4-neon or gpt-6.2-astra). familyOf
+// compares upstream lab prefixes across OpenRouter so same-lab judging is refused. A caller's own policy sets its own roles.
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";

@@ -38,5 +38,7 @@ bunx tsc --ignoreConfig --noEmit --target esnext --module esnext --moduleResolut
 
 ## Phase 2 Live-Driver Boundary Notes
 
+- **Default subject roster (`types.ts`):** Phase 2 frontier subjects default to `claude-opus-5-5` (Claude Code) and `google/gemini-4-neon` (through OpenRouter pinned to Google Vertex), exported as `DEFAULT_FRONTIER_SUBJECTS`, plus `particle-ai/particle-1` as the low-cost primary (`DEFAULT_LOW_COST_SUBJECT`). `gpt-6.2-sol` and `gpt-6.1-sol` are retained only for frozen plans or optional explicit Codex-host runs.
+- **Cross-family judges (`types.ts`):** Primary E1-E5 scoring is deterministic code grading with no LLM judge. Any optional Phase 2 judge or calibration panel must exclude the subject's provider family: use a non-Google judge (`claude-opus-5-5`, `gpt-6.2-astra`, or `x-ai/grok-4.7`) whenever `google/gemini-4-neon` is under test (never Google judging Google), and `google/gemini-4-neon` or `gpt-6.2-astra` for `claude-opus-5-5` (`DEFAULT_CROSS_FAMILY_JUDGES`).
 - Phase 1 runs deterministic graders inside local Bun subprocesses on trusted offline fixtures. Before accepting untrusted live model submissions in Phase 2, execute the graders inside isolated per-trial containers or VMs.
 - When wiring the live plain no-gstack baseline arm in Phase 2, keep E3/E4 task context in arm-neutral project files and install `.gstack/` knob artifacts only on the corresponding treatment arm.
