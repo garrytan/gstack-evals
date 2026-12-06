@@ -442,7 +442,7 @@ function itemProjection(item: string, rows: Row[], plan: { parts: PartPlan[]; fi
   return { item, ...t, closed, total, left: left.length, counted: t.done ? t.settled : Math.max(t.settled + t.open, total) };
 }
 /** The launch guard. The item's projection against its cap; for a week's part, every part of the week's models plus the
- *  weekly thread's own meter against the week stop ($645 Opus alone, $896 Opus+Sol, $1,396 Opus+Sol+Neon). The other items
+ *  weekly thread's own meter against the week stop ($645 Opus alone, $1,020 Opus+Sol, $1,520 Opus+Sol+Neon). The other items
  *  of a closed model (Sol after its build failed before ./setup, pre-run change 7) count only what they spent, since none of
  *  their parts will run. A relaunch is never refused on money: an overshoot prints OVERSHOOT for the Captain and the relaunch
  *  salvages first. */

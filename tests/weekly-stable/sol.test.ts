@@ -38,7 +38,7 @@ describe("pins", () => {
     expect([...SOL, ...OPUS].map(dirOf)).toEqual(["s1", "s2", "s3", "p1", "p2", "p3"]);
     expect(SOL.map(capOf)).toEqual([...PART_CAPS.sol]);
     expect([concurrentOf(SOL[0]!), concurrentOf(OPUS[0]!), concurrentOf(SOL_PILOT.item)]).toEqual([6, 8, 2]);
-    expect([wingPaid("sol"), weekStop(["opus"]), weekStop(["opus", "sol"])]).toEqual([231, 645, 896]);
+    expect([wingPaid("sol"), weekStop(["opus"]), weekStop(["opus", "sol"])]).toEqual([355, 645, 1020]);
     expect(PART_CAPS.sol.reduce((x, y) => x + y, 0)).toBe(WEEK_CAPS.sol.model + WEEK_CAPS.sol.ubicloud);
   });
   test("only Sol's gstack arms run as unattended sessions", () => {
@@ -89,10 +89,10 @@ describe("the Sol plan and the launch guard", () => {
   const plans = Object.fromEntries([...OPUS, ...SOL].map((i) => [i, { parts: weekPlan(i, L.run, L.pilot, [], SEED), finished: [] as string[] }]));
   const approval = (item: string, usd: number): Row => ({ ts: "t", item, kind: "approval", id: "approval", usd_micros: toMicros(usd) } as Row);
   const ledgers = Object.fromEntries([...OPUS.map((i, k) => [i, [approval(i, PART_CAPS.opus[k]!)]]), ...SOL.map((i, k) => [i, [approval(i, PART_CAPS.sol[k]!)]])]);
-  test("Sol's three parts plan 913 sessions in parts of its own and each projects under $77", () => {
+  test("Sol's three parts plan 913 sessions in parts of its own and each projects under its calibrated cap ($119/$118/$118)", () => {
     expect(SOL.map((i) => plans[i]!.parts.map((p) => p.name))).toEqual([["sol-smoke", "sol-s390-1"], ["sol-s390-2"], ["sol-s390-3"]]);
     const p = SOL.map((i) => projection(i, plans[i]!.parts));
-    expect([p.reduce((x, y) => x + y.sessions, 0), Math.round(p.reduce((x, y) => x + y.expected, 0))]).toEqual([913, 123]);
+    expect([p.reduce((x, y) => x + y.sessions, 0), Math.round(p.reduce((x, y) => x + y.expected, 0))]).toEqual([913, 243]);
     for (const x of p) expect(x.expected + x.parallel + x.vm).toBeLessThan(x.cap);
     expect(plans[SOL[0]!]!.parts.flatMap((x) => x.rects.flatMap((r) => r.arms))).toEqual(expect.arrayContaining(["cx-candidate"]));
   });
@@ -101,12 +101,12 @@ describe("the Sol plan and the launch guard", () => {
     expect(g.ok).toBe(true);
     expect(g.total).toBeLessThan(toMicros(20));
   });
-  test("a two-model week counts every part of both models and the meter against $896", () => {
+  test("a two-model week counts every part of both models and the meter against $1020", () => {
     const ok = guard(SOL[1]!, ledgers, plans, 30, undefined, ["opus", "sol"]);
     expect(ok.ok).toBe(true);
-    expect(ok.lines[0]).toContain("of $896");
+    expect(ok.lines[0]).toContain("of $1020");
     expect(ok.lines.filter((l) => /^  ws-2026-12-04-(sol-)?\d:/.test(l))).toHaveLength(6);
-    expect(guard(SOL[1]!, ledgers, plans, 300, undefined, ["opus", "sol"]).why[0]).toMatch(/\$896 week stop/);
+    expect(guard(SOL[1]!, ledgers, plans, 300, undefined, ["opus", "sol"]).why[0]).toMatch(/\$1020 week stop/);
   });
   test("a Sol item is refused in a week that runs Opus alone", () => {
     expect(() => guard(SOL[0]!, ledgers, plans, 0)).toThrow(/E_USAGE refused: ws-2026-12-04-sol-1 is sol's/);

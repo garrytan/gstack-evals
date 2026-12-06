@@ -4345,7 +4345,7 @@ Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable
 
 ### E_WEEKLY_LAUNCH
 
-A weekly launch was refused before it started (lanes/weekly-stable/plan.ts guard): the item's projection (spend so far, parts still to run at the planning rates, the open-session reserve and the VM and host reserves) would pass its cap, the week's projection plus the weekly thread's own meter would pass the week stop ($645 for Opus alone, $896 with Sol, $1,396 with Sol and Neon), the item belongs to a model the week does not run, or the item is marked done.
+A weekly launch was refused before it started (lanes/weekly-stable/plan.ts guard): the item's projection (spend so far, parts still to run at the planning rates, the open-session reserve and the VM and host reserves) would pass its cap, the week's projection plus the weekly thread's own meter would pass the week stop ($645 for Opus alone, $1,020 with Sol, $1,520 with Sol and Neon), the item belongs to a model the week does not run, or the item is marked done.
 
 Fix: Take the guard's lines to the gstack-evals Captain before launching. A cap raise needs a dated change and a new approval row; nothing launches until the guard passes.
 

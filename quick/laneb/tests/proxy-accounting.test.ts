@@ -19,10 +19,11 @@
 //   seam=none; no_claim=ledger interaction (no ledger URL in this proxy)
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Ledger, readRows } from "../runner/ledger.ts";
-import { asksLongTtl, byteBoundTokens, costMicros, emptyUsage, maxPrice, mergeUsage, startProxy, worstCaseMicros, BYTE_SLACK_TOKENS, COUNT_SLACK_TOKENS, type ProxyConfig } from "../runner/proxy.ts";
+import { asksLongTtl, byteBoundTokens, costMicros, emptyUsage, maxPrice, mergeUsage, providerCostMicros, settledCostMicros, SseUsage, startProxy, worstCaseMicros, BYTE_SLACK_TOKENS, COUNT_SLACK_TOKENS, type ProxyConfig } from "../runner/proxy.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "laneb-acct-"));
 const price = { input: 5, output: 25, cache_write_5m: 6.25, cache_write_1h: 10, cache_read: 0.5 };
@@ -364,4 +365,293 @@ describe("per-model byte bound on estimate routes (L1 Amendment F)", () => {
     mode = "full";
     reportInput = 100;
   }, 30_000);
+});
+
+describe("HTTP-200 SSE upstream error billing stays zero before output and fail-closed after output", () => {
+  const sdir = mkdtempSync(join(tmpdir(), "laneb-sse-err-"));
+  const orPrice = { input: 3, output: 15, cache_write_5m: 0.0834, cache_write_1h: 0.0834, cache_read: 0.15 };
+  const enc = new TextEncoder();
+  const frame = (event: string, data: unknown) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+  let sseMode = "ok-token-higher";
+  let upstream: ReturnType<typeof Bun.serve>;
+  let rawServer: Server;
+  let rawMode: "clean-err-drop" | "err-then-partial-drop" | "err-then-truncated-utf8" = "clean-err-drop";
+  let proxy: ReturnType<typeof startProxy>;
+  const logPath = join(sdir, "req.jsonl");
+  const sessionsPath = join(sdir, "sess.jsonl");
+
+  beforeAll(async () => {
+    upstream = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch() {
+        const headers = { "content-type": "text/event-stream" };
+        if (sseMode === "or-zero-start-rate-limit") {
+          const body =
+            ": OPENROUTER PROCESSING\n\n" +
+            frame("message_start", { type: "message_start", message: { id: "gen-1", type: "message", role: "assistant", content: [], usage: { input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: null, cache_read_input_tokens: null } } }) +
+            frame("error", { type: "error", error: { type: "rate_limit_error", message: "Provider returned error", error_type: "rate_limit_exceeded" } });
+          return new Response(body, { status: 200, headers });
+        }
+        if (sseMode === "or-bare-rate-limit") {
+          const body = `data: ${JSON.stringify({ error: { type: "rate_limit_error", message: "Provider returned error" } })}\n\n`;
+          return new Response(body, { status: 200, headers });
+        }
+        if (sseMode === "or-bare-message-only-error") {
+          const body = `data: ${JSON.stringify({ error: { message: "Provider returned error" } })}\n\n`;
+          return new Response(body, { status: 200, headers });
+        }
+        if (sseMode === "or-missing-usage-start-then-error") {
+          const body =
+            frame("message_start", { type: "message_start", message: { id: "gen-missing-usage", type: "message", role: "assistant", content: [] } }) +
+            frame("error", { type: "error", error: { type: "rate_limit_error", message: "Provider returned error" } });
+          return new Response(body, { status: 200, headers });
+        }
+        if (sseMode === "or-stopped-start-then-error") {
+          const body =
+            frame("message_start", { type: "message_start", message: { id: "gen-stopped", type: "message", role: "assistant", content: [], stop_reason: "end_turn", usage: { input_tokens: 0, output_tokens: 0 } } }) +
+            frame("error", { type: "error", error: { type: "rate_limit_error", message: "Provider returned error" } });
+          return new Response(body, { status: 200, headers });
+        }
+        if (sseMode === "or-error-after-content") {
+          const body =
+            frame("message_start", { type: "message_start", message: { id: "gen-2", type: "message", role: "assistant", content: [], usage: { input_tokens: 0, output_tokens: 0 } } }) +
+            frame("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }) +
+            frame("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "partial output" } }) +
+            frame("error", { type: "error", error: { type: "rate_limit_error", message: "Mid-stream provider error" } });
+          return new Response(body, { status: 200, headers });
+        }
+        if (sseMode === "or-drop-after-content") {
+          const body =
+            frame("message_start", { type: "message_start", message: { id: "gen-3", type: "message", role: "assistant", content: [], usage: { input_tokens: 0, output_tokens: 0 } } }) +
+            frame("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }) +
+            frame("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "partial output" } });
+          return new Response(body, { status: 200, headers });
+        }
+        if (sseMode === "or-silent-zero-drop") {
+          const body = frame("message_start", { type: "message_start", message: { id: "gen-4", type: "message", role: "assistant", content: [], usage: { input_tokens: 0, output_tokens: 0 } } });
+          return new Response(body, { status: 200, headers });
+        }
+        if (sseMode === "or-unparseable-then-error") {
+          const body =
+            "data: {not-valid-json\n\n" +
+            frame("error", { type: "error", error: { type: "rate_limit_error", message: "Provider returned error" } });
+          return new Response(body, { status: 200, headers });
+        }
+        if (sseMode === "or-nonzero-start-then-error") {
+          const body =
+            frame("message_start", { type: "message_start", message: { id: "gen-5", type: "message", role: "assistant", content: [], usage: { input_tokens: 100, output_tokens: 1 } } }) +
+            frame("error", { type: "error", error: { type: "rate_limit_error", message: "Provider returned error" } });
+          return new Response(body, { status: 200, headers });
+        }
+        if (sseMode === "or-provider-cost-then-error") {
+          const body =
+            frame("message_start", { type: "message_start", message: { id: "gen-6", type: "message", role: "assistant", content: [], usage: { input_tokens: 0, output_tokens: 0, cost: 0.75 } } }) +
+            frame("error", { type: "error", error: { type: "rate_limit_error", message: "Provider returned error" } });
+          return new Response(body, { status: 200, headers });
+        }
+        if (sseMode === "ok-token-higher" || sseMode === "ok-provider-higher") {
+          const provCost = sseMode === "ok-provider-higher" ? 0.08 : 0.001;
+          const body =
+            frame("message_start", { type: "message_start", message: { id: "gen-ok", type: "message", role: "assistant", content: [], usage: { input_tokens: 0, output_tokens: 0 } } }) +
+            frame("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }) +
+            frame("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "done" } }) +
+            frame("content_block_stop", { type: "content_block_stop", index: 0 }) +
+            frame("message_delta", { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { input_tokens: 2000, output_tokens: 500, cost: provCost } }) +
+            frame("message_stop", { type: "message_stop" });
+          return new Response(body, { status: 200, headers });
+        }
+        return Response.json({ error: "unknown mode" }, { status: 500 });
+      },
+    });
+
+    rawServer = createServer((sock) => {
+      sock.once("data", () => {
+        const prefix =
+          frame("message_start", { type: "message_start", message: { id: "gen-raw", type: "message", role: "assistant", content: [], usage: { input_tokens: 0, output_tokens: 0 } } }) +
+          frame("error", { type: "error", error: { type: "rate_limit_error", message: "Provider returned error" } }) +
+          (rawMode === "err-then-partial-drop" ? 'data: {"type":"content_block_delta","delta":{"text":"cut' : "");
+        const payload = rawMode === "err-then-truncated-utf8"
+          ? Buffer.concat([Buffer.from(prefix, "utf8"), Buffer.from([0xe2, 0x82])])
+          : Buffer.from(prefix, "utf8");
+        const header = Buffer.from(
+          "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n" +
+            payload.length.toString(16) + "\r\n",
+          "utf8",
+        );
+        sock.write(Buffer.concat([header, payload, Buffer.from("\r\n", "utf8")]));
+        // Deliberately destroy socket without sending the terminal 0\r\n\r\n chunk.
+        setTimeout(() => sock.destroy(), 20);
+      });
+    });
+    await new Promise<void>((r) => rawServer.listen(0, "127.0.0.1", r));
+    const rawPort = (rawServer.address() as { port: number }).port;
+
+    const config: ProxyConfig = {
+      routes: {
+        openrouter: { base_url: `http://127.0.0.1:${upstream.port}`, key_env: "OR_KEY", auth: "bearer", count_tokens: "estimate" },
+        rawor: { base_url: `http://127.0.0.1:${rawPort}`, key_env: "OR_KEY", auth: "bearer", count_tokens: "estimate" },
+      },
+      models: {
+        neon: { route: "openrouter", upstream_model: "google/gemini-4-neon-20261118", bound_bytes_per_token: 3, output_cap_tokens: 32000, price_per_mtok: orPrice },
+        rawneon: { route: "rawor", upstream_model: "google/gemini-4-neon-20261118", bound_bytes_per_token: 3, output_cap_tokens: 32000, price_per_mtok: orPrice },
+      },
+    };
+    proxy = startProxy({ config, dataHost: "127.0.0.1", dataPort: 0, controlPort: 0, logPath, sessionsPath, env: { OR_KEY: "test-or" }, closeWaitMs: 300 });
+  });
+
+  afterAll(async () => {
+    await proxy.stop();
+    upstream.stop(true);
+    rawServer.close();
+    rmSync(sdir, { recursive: true, force: true });
+  });
+
+  const open = async (model = "neon", cap = 3) =>
+    (await (await fetch(`http://127.0.0.1:${proxy.control.port}/sessions`, { method: "POST", body: JSON.stringify({ trial: "t-sse", model, cap_usd: cap }) })).json()) as { id: string; token: string };
+  const close = async (id: string) =>
+    (await (await fetch(`http://127.0.0.1:${proxy.control.port}/sessions/${id}/close`, { method: "POST", body: "{}" })).json()) as any;
+  const call = (token: string, maxTokens = 4000) =>
+    fetch(`http://127.0.0.1:${proxy.data.port}/v1/messages`, {
+      method: "POST",
+      headers: { "x-api-key": token, "content-type": "application/json" },
+      body: JSON.stringify({ model: "google/gemini-4-neon-20261118", max_tokens: maxTokens, stream: true, messages: [{ role: "user", content: "fix bug" }] }),
+    });
+  const reqsOf = (id: string) => readFileSync(logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((e) => e.event === "request" && e.session === id);
+
+  test("HTTP-200 SSE upstream rate_limit_error before any output settles at 0 on first and subsequent session requests", async () => {
+    const s = await open();
+    // Request 1: zero-usage message_start + rate_limit_error (session before_output === true)
+    sseMode = "or-zero-start-rate-limit";
+    const r1 = await call(s.token);
+    expect(r1.status).toBe(200);
+    await r1.text();
+    // Request 2: normal successful request flips session-level s.outputReturned to true
+    sseMode = "ok-token-higher";
+    const r2 = await call(s.token);
+    expect(r2.status).toBe(200);
+    await r2.text();
+    // Request 3: zero-usage message_start + rate_limit_error AFTER earlier 200 in same session (session before_output === false)
+    sseMode = "or-zero-start-rate-limit";
+    const r3 = await call(s.token);
+    expect(r3.status).toBe(200);
+    await r3.text();
+    // Request 4: bare OpenRouter {"error": {"type": "rate_limit_error"}} without top-level "type": "error"
+    sseMode = "or-bare-rate-limit";
+    const r4 = await call(s.token);
+    expect(r4.status).toBe(200);
+    await r4.text();
+    // Request 5: bare message-only {"error": {"message": "Provider returned error"}} defaults sse_error to "error" and never increments ok_responses
+    sseMode = "or-bare-message-only-error";
+    const r5 = await call(s.token);
+    expect(r5.status).toBe(200);
+    await r5.text();
+
+    const closed = await close(s.id);
+    const reqs = reqsOf(s.id);
+    const okExpected = settledCostMicros({ ...emptyUsage(), input_tokens: 2000, output_tokens: 500 }, { price_per_mtok: orPrice }, 0.001, true);
+    expect(reqs).toHaveLength(5);
+    expect(reqs[0]).toMatchObject({ status: 200, complete: true, cost_micros: 0, sse_error: "rate_limit_error" });
+    expect(reqs[1]).toMatchObject({ status: 200, complete: true, cost_micros: okExpected });
+    expect(reqs[2]).toMatchObject({ status: 200, complete: true, cost_micros: 0, before_output: false, sse_error: "rate_limit_error" });
+    expect(reqs[3]).toMatchObject({ status: 200, complete: true, cost_micros: 0, sse_error: "rate_limit_error" });
+    expect(reqs[4]).toMatchObject({ status: 200, complete: true, cost_micros: 0, sse_error: "error", sse_error_message: "Provider returned error" });
+    expect(closed).toMatchObject({ spent_micros: okExpected, ok_responses: 1, requests: 5 });
+  });
+
+  test("mid-stream drops, post-output errors, missing-usage/stopped message_start, non-zero usage, positive provider cost, and unparseable frames still charge worst_micros", async () => {
+    for (const mode of ["or-error-after-content", "or-drop-after-content", "or-silent-zero-drop", "or-unparseable-then-error", "or-nonzero-start-then-error", "or-missing-usage-start-then-error", "or-stopped-start-then-error"]) {
+      sseMode = mode;
+      const s = await open();
+      const res = await call(s.token);
+      expect(res.status).toBe(200);
+      await res.text();
+      const closed = await close(s.id);
+      const req = reqsOf(s.id)[0];
+      expect([mode, req.complete, req.cost_micros, closed.spent_micros]).toEqual([mode, false, req.worst_micros, req.worst_micros]);
+      expect(req.worst_micros).toBeGreaterThan(0);
+    }
+
+    // Pre-output SSE error with positive provider_cost_usd must still charge failWorst (>= provider_cost_micros)
+    sseMode = "or-provider-cost-then-error";
+    const sp = await open();
+    await (await call(sp.token)).text();
+    const closedP = await close(sp.id);
+    const reqP = reqsOf(sp.id)[0];
+    expect(reqP.complete).toBe(false);
+    expect(reqP.cost_micros).toBe(Math.max(reqP.worst_micros, providerCostMicros(0.75)));
+    expect(closedP.spent_micros).toBe(reqP.cost_micros);
+  });
+
+  test("abrupt socket drop after clean pre-output SSE error settles at 0, while truncated trailing data still charges worst_micros", async () => {
+    rawMode = "clean-err-drop";
+    const s1 = await open("rawneon");
+    const r1 = await call(s1.token);
+    await r1.text().catch(() => "");
+    const c1 = await close(s1.id);
+    const e1 = reqsOf(s1.id)[0];
+    expect(e1).toMatchObject({ status: 200, complete: true, cost_micros: 0, sse_error: "rate_limit_error" });
+    expect(c1).toMatchObject({ spent_micros: 0, ok_responses: 0 });
+
+    rawMode = "err-then-partial-drop";
+    const s2 = await open("rawneon");
+    const r2 = await call(s2.token);
+    await r2.text().catch(() => "");
+    const c2 = await close(s2.id);
+    const e2 = reqsOf(s2.id)[0];
+    expect(e2).toMatchObject({ status: 200, complete: false, cost_micros: e2.worst_micros, sse_error: "rate_limit_error" });
+    expect(c2.spent_micros).toBe(e2.worst_micros);
+
+    rawMode = "err-then-truncated-utf8";
+    const s3 = await open("rawneon");
+    const r3 = await call(s3.token);
+    await r3.text().catch(() => "");
+    const c3 = await close(s3.id);
+    const e3 = reqsOf(s3.id)[0];
+    expect(e3).toMatchObject({ status: 200, complete: false, cost_micros: e3.worst_micros, sse_error: "rate_limit_error" });
+    expect(c3.spent_micros).toBe(e3.worst_micros);
+  });
+
+  test("Messages route enforces model output_cap_tokens by refusing max_tokens above the configured cap", async () => {
+    sseMode = "ok-token-higher";
+    const s = await open("neon", 3);
+    const over = await call(s.token, 64000);
+    expect(over.status).toBe(400);
+    const refused = readFileSync(logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((e) => e.event === "refused" && e.session === s.id).at(-1);
+    expect(refused).toMatchObject({ reason: "max_tokens", max_tokens: 64000, output_cap_tokens: 32000 });
+    const atCap = await call(s.token, 32000);
+    expect(atCap.status).toBe(200);
+    await atCap.text();
+    const closed = await close(s.id);
+    expect(closed).toMatchObject({ ok_responses: 1, requests: 1, refused: 1 });
+  });
+
+  test("normal OpenRouter SSE completion keeps exact max(token_cost, provider_cost_usd)", async () => {
+    const u = { ...emptyUsage(), input_tokens: 2000, output_tokens: 500 };
+    const tokMicros = costMicros(u, orPrice);
+    const highProvMicros = providerCostMicros(0.08);
+    expect(tokMicros).toBeGreaterThan(providerCostMicros(0.001));
+    expect(highProvMicros).toBeGreaterThan(tokMicros);
+
+    sseMode = "ok-token-higher";
+    const s1 = await open();
+    await (await call(s1.token)).text();
+    const c1 = await close(s1.id);
+    expect(reqsOf(s1.id)[0]).toMatchObject({ complete: true, cost_micros: tokMicros, token_cost_micros: tokMicros });
+    expect(c1.spent_micros).toBe(tokMicros);
+
+    sseMode = "ok-provider-higher";
+    const s2 = await open();
+    await (await call(s2.token)).text();
+    const c2 = await close(s2.id);
+    expect(reqsOf(s2.id)[0]).toMatchObject({ complete: true, cost_micros: highProvMicros, token_cost_micros: tokMicros, provider_cost_micros: highProvMicros });
+    expect(c2.spent_micros).toBe(highProvMicros);
+
+    // Direct SseUsage parser guard: non-empty message_start.message.content flips beforeOutput to false
+    const p = new SseUsage();
+    p.feed(frame("message_start", { type: "message_start", message: { content: [{ type: "text", text: "hi" }], usage: { input_tokens: 0, output_tokens: 0 } } }));
+    p.feed(frame("error", { type: "error", error: { type: "rate_limit_error", message: "late" } }));
+    expect(p.beforeOutput).toBe(false);
+    expect(enc.encode("ok").length).toBe(2);
+  });
 });

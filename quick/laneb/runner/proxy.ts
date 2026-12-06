@@ -15,6 +15,12 @@ export type ProxyConfig = { routes: Record<string, RouteCfg>; models: Record<str
 export type Usage = { input_tokens: number; output_tokens: number; cache_creation_input_tokens: number; cache_creation_1h_input_tokens: number; cache_read_input_tokens: number };
 
 export const emptyUsage = (): Usage => ({ input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 0, cache_creation_1h_input_tokens: 0, cache_read_input_tokens: 0 });
+export const hasNonZeroUsage = (u: Usage) =>
+  u.input_tokens > 0 ||
+  u.output_tokens > 0 ||
+  u.cache_creation_input_tokens > 0 ||
+  u.cache_creation_1h_input_tokens > 0 ||
+  u.cache_read_input_tokens > 0;
 
 export function mergeUsage(into: Usage, raw: any) {
   if (!raw || typeof raw !== "object") return;
@@ -190,6 +196,14 @@ function responseHeaders(upstream: Response, extra: Record<string, string>): Rec
   return out;
 }
 
+export function nonEmptyErrorType(...vals: unknown[]): string {
+  for (const v of vals) {
+    if (typeof v === "string" && v.trim()) return v;
+    if (typeof v === "number" && Number.isFinite(v)) return String(v);
+  }
+  return "error";
+}
+
 // Incremental SSE parser that pulls usage out of message_start and message_delta events, and the first error event.
 // Output usage counts as seen only from message_delta: message_start's output count is a placeholder.
 export class SseUsage {
@@ -200,7 +214,19 @@ export class SseUsage {
   sawInput = false;
   sawOutput = false;
   sawStart = false;
+  sawUnboundedStart = false;
+  sawContent = false;
+  sawUnparseable = false;
   error: { type: string; message: string } | null = null;
+  get beforeOutput(): boolean {
+    return !this.sawUnboundedStart && !this.sawContent && !this.sawUnparseable && !hasNonZeroUsage(this.usage) && providerCostMicros(this.providerCost) === 0 && this.stopReason === null;
+  }
+  get hasBufferedData(): boolean {
+    return this.buf.split("\n").some((l) => {
+      const t = l.trim();
+      return t.length > 0 && !t.startsWith(":");
+    });
+  }
   private note(raw: any) {
     if (typeof raw?.input_tokens === "number") this.sawInput = true;
     if (typeof raw?.output_tokens === "number") this.sawOutput = true;
@@ -213,26 +239,61 @@ export class SseUsage {
       this.buf = this.buf.slice(i + 2);
       for (const line of event.split("\n")) {
         if (!line.startsWith("data:")) continue;
+        const payload = line.slice(5).trim();
+        if (!payload || payload === "[DONE]") continue;
         try {
-          const data = JSON.parse(line.slice(5).trim());
+          const data = JSON.parse(payload);
+          if (!data || typeof data !== "object" || Array.isArray(data)) {
+            this.sawUnparseable = true;
+            continue;
+          }
+          if (data.type === "ping") continue;
           if (data.type === "message_start") {
             this.sawStart = true;
-            mergeUsage(this.usage, data.message?.usage);
-            if (typeof data.message?.usage?.input_tokens === "number") this.sawInput = true;
-            if (typeof data.message?.usage?.cost === "number" && Number.isFinite(data.message.usage.cost) && data.message.usage.cost >= 0) {
-              this.providerCost = this.providerCost === null ? data.message.usage.cost : Math.max(this.providerCost, data.message.usage.cost);
+            const startUsage = data.message?.usage;
+            mergeUsage(this.usage, startUsage);
+            const hasFiniteInput = typeof startUsage?.input_tokens === "number" && Number.isFinite(startUsage.input_tokens) && startUsage.input_tokens >= 0;
+            const hasValidOutput = startUsage?.output_tokens === undefined || (typeof startUsage.output_tokens === "number" && Number.isFinite(startUsage.output_tokens) && startUsage.output_tokens >= 0);
+            const hasValidCost = startUsage?.cost === undefined || (typeof startUsage.cost === "number" && Number.isFinite(startUsage.cost) && startUsage.cost >= 0);
+            if (hasFiniteInput) this.sawInput = true;
+            if (!hasFiniteInput || !hasValidOutput || !hasValidCost) this.sawUnboundedStart = true;
+            if (data.message?.stop_reason != null) this.stopReason = String(data.message.stop_reason);
+            if (data.message?.content != null && (!Array.isArray(data.message.content) || data.message.content.length > 0)) this.sawContent = true;
+            if (typeof startUsage?.cost === "number" && Number.isFinite(startUsage.cost) && startUsage.cost >= 0) {
+              this.providerCost = this.providerCost === null ? startUsage.cost : Math.max(this.providerCost, startUsage.cost);
             }
-          }
-          if (data.type === "message_delta") {
+          } else if (data.type === "message_delta") {
+            this.sawContent = true;
             mergeUsage(this.usage, data.usage);
             this.note(data.usage);
             if (data.delta?.stop_reason) this.stopReason = data.delta.stop_reason;
             if (typeof data.usage?.cost === "number" && Number.isFinite(data.usage.cost) && data.usage.cost >= 0) {
               this.providerCost = this.providerCost === null ? data.usage.cost : Math.max(this.providerCost, data.usage.cost);
             }
+          } else if (
+            data.type === "error" ||
+            (data.type === undefined &&
+              data.error &&
+              typeof data.error === "object" &&
+              !Array.isArray(data.error) &&
+              (typeof data.error.type === "string" ||
+                typeof data.error.error_type === "string" ||
+                typeof data.error.code === "string" ||
+                typeof data.error.code === "number" ||
+                typeof data.error.message === "string"))
+          ) {
+            const errUsage = data.usage ?? data.error?.usage;
+            mergeUsage(this.usage, errUsage);
+            if (typeof errUsage?.cost === "number" && Number.isFinite(errUsage.cost) && errUsage.cost >= 0) {
+              this.providerCost = this.providerCost === null ? errUsage.cost : Math.max(this.providerCost, errUsage.cost);
+            }
+            if (!this.error) this.error = { type: nonEmptyErrorType(data.error?.type, data.error?.error_type, data.error?.code), message: String(data.error?.message ?? "").slice(0, 300) };
+          } else {
+            this.sawContent = true;
           }
-          if (data.type === "error" && !this.error) this.error = { type: String(data.error?.type ?? ""), message: String(data.error?.message ?? "").slice(0, 300) };
-        } catch {}
+        } catch {
+          this.sawUnparseable = true;
+        }
       }
     }
   }
@@ -495,6 +556,9 @@ export function startProxy(opts: ProxyOptions) {
       const remote = responses ? [] : remoteSources([body.messages, body.system]);
       if (remote.length) return refuse("remote_source", "image and document content with a url or file source is not allowed", { sources: remote });
       if (!isCount && !responses && !validMaxTokens(body.max_tokens)) return refuse("max_tokens", "max_tokens must be a positive integer", { max_tokens: body.max_tokens });
+      if (!isCount && !responses && model.output_cap_tokens !== undefined && (!Number.isSafeInteger(model.output_cap_tokens) || model.output_cap_tokens < 1 || body.max_tokens > model.output_cap_tokens)) {
+        return refuse("max_tokens", "max_tokens must be a positive integer of at most " + model.output_cap_tokens, { max_tokens: body.max_tokens, output_cap_tokens: model.output_cap_tokens });
+      }
       body.model = model.upstream_model;
       for (const f of model.strip_fields ?? []) delete body[f];
       Object.assign(body, model.body_overrides ?? {});
@@ -582,7 +646,7 @@ export function startProxy(opts: ProxyOptions) {
         const floorMeta = applyProviderFloor && providerCost !== null ? { token_cost_micros: tokenMicros, provider_cost_micros: billedMicros } : {};
         const entry = { session: s.id, trial: s.trial, model: s.model, request: rid, requested_model: requested, upstream_model: model.upstream_model, status, stream, complete, usage, cost_micros: micros, ...floorMeta, worst_micros: worst, input_tokens_bound: inputTokens, counted, body_bytes: outBody.length, max_tokens: maxOut, provider_cost_usd: providerCost, stop_reason: stopReason, ms: Date.now() - started, ...routeEvidence, ...extra };
         if (!s.pending.delete(rid)) { log({ event: "late_usage", ...entry }); return; }
-        if (status === 200 && !extra.sse_error && !extra.error) s.okResponses++;
+        if (status === 200 && extra.sse_error === undefined && extra.error === undefined) s.okResponses++;
         s.spentMicros += micros;
         globalSpent += micros;
         for (const k of Object.keys(usage) as (keyof Usage)[]) s.usage[k] += usage[k];
@@ -625,13 +689,16 @@ export function startProxy(opts: ProxyOptions) {
       const parser = responses ? new ResponsesSseUsage() : new SseUsage();
       const decoder = new TextDecoder();
       let done = false;
-      // A stream with an error event is never an ok response. It costs nothing when the error came before message_start,
-      // and its worst case after, since output may have been billed.
+      // A stream with an error event is never an ok response. It settles at 0 only when the upstream delivered an explicit
+      // SSE error event before any assistant content, non-zero token usage, positive provider cost, stop reason, or
+      // unparseable/truncated frame; otherwise it charges failWorst so mid-stream failures stay fail-closed.
       const finish = (complete: boolean) => {
         if (done) return;
         done = true;
+        const tail = decoder.decode();
+        if (tail) parser.feed(tail);
         const err = parser.error;
-        if (err) account(parser.usage, parser.providerCost, upstream.status, true, parser.stopReason, complete && !parser.sawStart, { sse_error: err.type, sse_error_message: err.message });
+        if (err) account(parser.usage, parser.providerCost, upstream.status, true, parser.stopReason, parser.beforeOutput && !parser.hasBufferedData, { sse_error: err.type, sse_error_message: err.message });
         else account(parser.usage, parser.providerCost, upstream.status, true, parser.stopReason, complete && parser.stopReason !== null && parser.sawInput && parser.sawOutput);
       };
       const reader = upstream.body.getReader();

@@ -16,6 +16,7 @@ export const CHANGE3 = "wiki/plans/2026-11-22-geva-573-weekly-stable-pre-run-cha
 export const CHANGE6 = "wiki/plans/2026-11-29-geva-612-weekly-stable-pre-run-change-6";
 export const CHANGE8 = "wiki/plans/2026-12-05-weekly-stable-pre-run-change-8";
 export const CHANGE9 = "wiki/plans/2026-12-05-weekly-stable-pre-run-change-9";
+export const CHANGE10 = "wiki/plans/2026-12-06-weekly-stable-pre-run-change-10";
 
 // tasks.txt: 80 "run" lines in run order, then the three "pilot" lines. s390-tasks.txt: all 130 in run order, its first 80
 // the run lines. task-set-v2.json: 120 oracle-verified MultiLang bug tasks + 3 pilot tasks. All checked against these digests
@@ -59,7 +60,7 @@ export const CX_NONE_TAR_SHA256 = "f62c63eb30ec31a2b49dab82c7f65e7e59d8bc2b7f8b7
 // s1-s3, and n1-n3.
 export const MODELS = {
   opus: { id: "claude-opus-5-5", host: "claude-code", route: "anthropic", providerPin: null, name: "Claude Opus 5.5 in Claude Code", cells: "cells.weekly.json", allowanceUsd: 3, effort: null, concurrent: 8, dir: "p", vmHoursPerSession: 0.05, rates: { candidate: 0.48, stable: 0.48, none: 0.31 } },
-  sol: { id: "gpt-6.2-sol", host: "codex-cli", route: "openai", providerPin: null, name: "GPT-6.2 Sol in Codex CLI " + CODEX.version, cells: "cells.weekly-sol.json", allowanceUsd: 3, effort: "high", concurrent: 6, dir: "s", vmHoursPerSession: 0.035, rates: { candidate: 0.14, stable: 0.14, none: 0.101 } },
+  sol: { id: "gpt-6.2-sol", host: "codex-cli", route: "openai", providerPin: null, name: "GPT-6.2 Sol in Codex CLI " + CODEX.version, cells: "cells.weekly-sol.json", allowanceUsd: 3, effort: "high", concurrent: 6, dir: "s", vmHoursPerSession: 0.035, rates: { candidate: 0.27, stable: 0.27, none: 0.24 } },
   neon: { id: "google/gemini-4-neon-20261118", host: "claude-code", route: "openrouter", providerPin: "google-vertex/global", name: "Gemini 4 Neon in Claude Code (OpenRouter google-vertex/global)", cells: "cells.weekly-neon.json", allowanceUsd: 3, effort: null, concurrent: 8, dir: "n", vmHoursPerSession: 0.05, rates: { candidate: 0.36, stable: 0.36, none: 0.23 } },
 } as const;
 export type ModelKey = keyof typeof MODELS;
@@ -133,17 +134,17 @@ export const S390 = {
 // Items. L1 runs one item's parts one after another on one host, so a week's three parts per model run as three items at
 // once, each on its own host: ws-<YYYY-MM-DD>-<k> for Opus, ws-<YYYY-MM-DD>-sol-<k> for Sol, and ws-<YYYY-MM-DD>-neon-<k> for
 // Neon (the UTC date of the week's start; a re-measure inserts -r<n> after the date). Part 1 of each model also runs that
-// model's smoke. Opus holds $535 model + $75 Ubicloud = $610 ($204, $203, $203), Sol holds $196 + $35 = $231 ($77 x 3), and
-// Neon holds $405 + $75 = $480 ($160 x 3); the launch guard adds every part of the week's models and the weekly thread's own
-// meter ($35 Opus + $20 Sol + $20 Neon) against the week stop: $645 Opus alone, $896 Opus+Sol, $1,396 Opus+Sol+Neon.
+// model's smoke. Opus holds $535 model + $75 Ubicloud = $610 ($204, $203, $203), Sol holds $320 + $35 = $355 ($119, $118, $118),
+// and Neon holds $405 + $75 = $480 ($160 x 3); the launch guard adds every part of the week's models and the weekly thread's own
+// meter ($35 Opus + $20 Sol + $20 Neon) against the week stop: $645 Opus alone, $1,020 Opus+Sol, $1,520 Opus+Sol+Neon.
 export const WEEK_CAPS = {
   opus: { model: 535, ubicloud: 75, meter: 35 },
-  sol: { model: 196, ubicloud: 35, meter: 20 },
+  sol: { model: 320, ubicloud: 35, meter: 20 },
   neon: { model: 405, ubicloud: 75, meter: 20 },
 } as const;
 export const wingPaid = (m: ModelKey) => WEEK_CAPS[m].model + WEEK_CAPS[m].ubicloud;
 export const weekStop = (models: readonly ModelKey[]) => models.reduce((x, m) => x + wingPaid(m) + WEEK_CAPS[m].meter, 0);
-export const PART_CAPS = { opus: [204, 203, 203], sol: [77, 77, 77], neon: [160, 160, 160] } as const;
+export const PART_CAPS = { opus: [204, 203, 203], sol: [119, 118, 118], neon: [160, 160, 160] } as const;
 export const PILOT = { item: "weekly-pilot", capUsd: 20, concurrent: 2, settleCaps: { candidate: 5, stable: 5, none: 3.5 } } as const;
 export const SOL_PILOT = { item: "weekly-pilot-sol", capUsd: 20, concurrent: 2, settleCaps: { candidate: 3, stable: 3, none: 2 } } as const;
 export const NEON_PILOT = { item: "weekly-pilot-neon", capUsd: 20, concurrent: 2, settleCaps: { candidate: 4, stable: 4, none: 3 } } as const;

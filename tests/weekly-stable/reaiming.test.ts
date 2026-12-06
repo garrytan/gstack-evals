@@ -311,12 +311,19 @@ describe("Sol effort high and Gemini 4 Neon wing on OpenRouter", () => {
     expect(JSON.stringify(neonCells)).not.toContain("GEMINI_API_KEY");
     const neonProxy = weeklyProxyConfig("neon");
     expect(JSON.stringify(neonProxy)).not.toContain("GEMINI_API_KEY");
-    expect(neonProxy.models[MODELS.neon.id]!.bound_bytes_per_token).toBeUndefined();
+    expect(neonProxy.models[MODELS.neon.id]!.bound_bytes_per_token).toBe(3);
+    expect(neonProxy.models[MODELS.neon.id]!.output_cap_tokens).toBe(32000);
     const routesFile = JSON.parse(readFileSync(join(REPO, "lanes/weekly-stable/proxy-routes.json"), "utf8"));
     const allProxy = weeklyProxyConfig();
     expect(Object.keys(routesFile.routes).sort()).toEqual(Object.keys(allProxy.routes).sort());
     expect(Object.keys(routesFile.models).sort()).toEqual(Object.keys(allProxy.models).sort());
     for (const [k, v] of Object.entries(routesFile.routes) as [string, any][]) expect(v.key_env).toBe(allProxy.routes[k]!.key_env);
+    for (const [, cfg] of Object.entries(allProxy.models)) {
+      if (allProxy.routes[cfg.route]?.count_tokens === "estimate") {
+        expect(cfg.bound_bytes_per_token).toBeGreaterThanOrEqual(2);
+        expect(cfg.output_cap_tokens).toBeGreaterThanOrEqual(1);
+      }
+    }
 
     const base = weekBase("2026-12-11"), neonItems = itemsOf(base, "neon");
     expect(neonItems).toEqual(["ws-2026-12-11-neon-1", "ws-2026-12-11-neon-2", "ws-2026-12-11-neon-3"]);
@@ -325,7 +332,7 @@ describe("Sol effort high and Gemini 4 Neon wing on OpenRouter", () => {
     expect(neonItems.map(dirOf)).toEqual(["n1", "n2", "n3"]);
     expect(neonItems.map(baseOf)).toEqual([base, base, base]);
     expect(neonItems.map(capOf)).toEqual([...PART_CAPS.neon]);
-    expect([wingPaid("neon"), weekStop(["opus", "sol", "neon"])]).toEqual([480, 1396]);
+    expect([wingPaid("neon"), weekStop(["opus", "sol", "neon"])]).toEqual([480, 1520]);
     expect(PART_CAPS.neon.reduce((x, y) => x + y, 0)).toBe(WEEK_CAPS.neon.model + WEEK_CAPS.neon.ubicloud);
     expect([concurrentOf(neonItems[0]!), concurrentOf(NEON_PILOT.item)]).toEqual([8, 2]);
     expect(labelsOf("neon")).toEqual(["neon-candidate", "neon-stable", "neon-none"]);
@@ -402,7 +409,7 @@ describe("Sol effort high and Gemini 4 Neon wing on OpenRouter", () => {
     expect(tableGate({ ...w, neon: { smoke: null, arms: null, look: null } }, [neonRow])).toEqual(["the table holds Neon sessions but Neon's arms check has not passed for this week"]);
     expect(stateOf(w, "neon").arms?.pass).toBe(true);
 
-    // 3-model launch guard against $1,396 week stop
+    // 3-model launch guard against $1,520 week stop
     const base = "ws-2026-12-11", allItems = partItems(base, ["opus", "sol", "neon"]);
     expect(allItems).toHaveLength(9);
     const run = Array.from({ length: 130 }, (_, i) => "org__repo-" + (i + 1)), pilot = ["org__pilot-1", "org__pilot-2", "org__pilot-3"];
@@ -411,10 +418,10 @@ describe("Sol effort high and Gemini 4 Neon wing on OpenRouter", () => {
     const ledgers = Object.fromEntries(allItems.map((i) => [i, [approval(i, capOf(i))]]));
     const gOk = guard(allItems[6]!, ledgers, plans, 40, undefined, ["opus", "sol", "neon"]);
     expect(gOk.ok).toBe(true);
-    expect(gOk.lines[0]).toContain("of $1396");
+    expect(gOk.lines[0]).toContain("of $1520");
     const gOver = guard(allItems[6]!, ledgers, plans, 600, undefined, ["opus", "sol", "neon"]);
     expect(gOver.ok).toBe(false);
-    expect(gOver.why[0]).toMatch(/\$1396 week stop/);
+    expect(gOver.why[0]).toMatch(/\$1520 week stop/);
     const ledgerPath = join(scratch("weekly-neon-approve-"), "neon.jsonl");
     approve(ledgerPath, NEON_PILOT.item, 20, "captain");
     expect(readFileSync(ledgerPath, "utf8")).toContain("OpenRouter google-vertex/global");
