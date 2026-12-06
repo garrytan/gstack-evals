@@ -9,7 +9,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { L1, l1Main, unsettledHostLoss, type PartPlan } from "../../quick/laneb/l1/l1.ts";
 import { readRows, type Row } from "../../quick/laneb/runner/ledger.ts";
 import { ARMS_DIR, armsCheck, contaminationSearch, skillRoutingOf, tarShasOf, treesOf, writeManifests, type SkillSwitch } from "./arms.ts";
-import { approve, baseOf, dirOf, guard, isoWeek, loadTaskSetFile, markDone, modelsOf, partItems, partNameOf, pilotTaskSetOf, pinnedV2NeonTaskSet, profileFor, projection, resolveMultiLangPins, solEffortOf, taskSetForModel, taskSetOf, teardownProfileFor, WEEK_DIR_SYM, weekBase, weekPlan, weekSeed, type ModelTaskSetRef, type TaskSetRef, type TaskSetSpec, type WeekState } from "./plan.ts";
+import { approve, baseOf, dirOf, guard, isoWeek, loadTaskSetFile, markDone, modelsOf, partItems, partNameOf, pilotTaskSetOf, pinnedV2NeonTaskSet, profileFor, projection, resolveModelMultiLangPins, resolveMultiLangPins, solEffortOf, taskSetForModel, taskSetOf, teardownProfileFor, WEEK_DIR_SYM, weekBase, weekPlan, weekSeed, type ModelTaskSetRef, type TaskSetRef, type TaskSetSpec, type WeekState } from "./plan.ts";
 import { armOfLabel, CHANGE2, CHANGE6, CHANGE9, CHANGE11, GSTACK_ARMS, isItem, isModelKey, isPilot, isTaskSetId, labelOf, MODEL_KEYS, MODELS, modelOfItem, partsOf, PILOTS, RECORD, REPO, S390, tarNameOf, V2_TASKS, WEEK_ITEM, weekModels, WEEKLY, WEEKLY_ARM_NAMES, type GstackArm, type ModelKey, type TaskSetId, type WeeklyArm } from "./pins.ts";
 import { buildWeeklyTable, formatWeeklyReliabilityLines, look, ofModel, pilotCheck, reading, resultsMarkdown, smokeCheck, uniqueTrials, weekRecord, wingOf, type ModelReading, type Verdict, type WeeklyRow } from "./read.ts";
 import { byWeekDesc, decide, resolveWeek, standingHold, type Decision, type Held } from "./resolve.ts";
@@ -381,6 +381,14 @@ async function run(argv: string[]): Promise<number> {
     const work = resolve(rest[0] ?? usage(USAGE)), now = opt("now") ? Date.parse(opt("now")!) : Date.now();
     if (!Number.isFinite(now)) return usage("--now is an ISO time");
     if (existsSync(weekFile(work))) return usage(work + " already holds a week.json; a week resolves once, so start a new work folder");
+    const remeasure = Number(opt("remeasure") ?? 0);
+    if (!Number.isInteger(remeasure) || remeasure < 0) return usage("--remeasure is a whole number");
+    const date = new Date(now).toISOString().slice(0, 10), weekOf = opt("week") ?? null;
+    if (remeasure && !weekOf) return usage("--remeasure needs --week <YYYY-MM-DD>, the date of the week whose record it re-measures");
+    if (!remeasure && weekOf) return usage("--week goes only with --remeasure");
+    const weekAt = weekOf && /^\d{4}-\d{2}-\d{2}$/.test(weekOf) ? Date.parse(weekOf + "T00:00:00Z") : NaN;
+    if (weekOf && (!Number.isFinite(weekAt) || new Date(weekAt).toISOString().slice(0, 10) !== weekOf)) return usage("--week " + weekOf + " is not a real date (YYYY-MM-DD)");
+    if (weekOf && weekOf > date) return usage("--week " + weekOf + " is after the run date " + date);
     const rawTs = opt("task-set") ?? "v1";
     if (!isTaskSetId(rawTs)) return usage("--task-set is v1 or v2, not " + rawTs);
     const tsFile = opt("task-set-file") ? resolve(opt("task-set-file")!) : null;
@@ -388,9 +396,13 @@ async function run(argv: string[]): Promise<number> {
     if (rawTs === "v1" && tsFile) return usage("--task-set-file goes only with --task-set v2");
     if (rawTs === "v1" && neonTsFile) return usage("--neon-task-set-file goes only with --task-set v2");
     const pinsFile = opt("multilang-payload-pins") ? resolve(opt("multilang-payload-pins")!) : null;
+    const ms = weekModels();
+    if (neonTsFile && !ms.includes("neon")) return usage("--neon-task-set-file requires NEON_ENABLED=true");
+    if (ms.includes("neon") && rawTs === "v1") {
+      return usage("Neon (NEON_ENABLED=true) requires --task-set v2 with pre-run change 9's pinned manifest or --neon-task-set-file; pass --task-set v2 --task-set-file " + V2_TASKS.file + " --multilang-payload-pins <file>, or set NEON_ENABLED=false for v1");
+    }
     const ts = taskSetOf({ task_set: rawTs as TaskSetId, task_set_file: tsFile });
     if (ts.harnessTaskSet !== "swerebench-multilang" && pinsFile) return usage("--multilang-payload-pins goes only with swerebench-multilang task sets");
-    const ms = weekModels();
     let neonTs: TaskSetSpec | null = null;
     if (neonTsFile) {
       const spec = loadTaskSetFile(neonTsFile, REPO, partsOf("neon"));
@@ -404,28 +416,19 @@ async function run(argv: string[]): Promise<number> {
       neonTs = spec;
     } else if (ms.includes("neon") && ts.id === "v2" && ts.sha256 === V2_TASKS.sha256) {
       neonTs = pinnedV2NeonTaskSet();
+    } else if (ms.includes("neon")) {
+      return usage("Neon requires a 1-part slice manifest: use pre-run change 9's pinned " + V2_TASKS.file + ", pass --neon-task-set-file <manifest.json>, or set NEON_ENABLED=false");
     }
     let resolvedPins: { file: string; sha256: string; archive: boolean } | null = null;
     if (ts.harnessTaskSet === "swerebench-multilang") {
-      if (pinsFile) {
+      const pinRef = pinsFile ? (() => {
         if (!existsSync(pinsFile)) return usage("--multilang-payload-pins file does not exist: " + pinsFile);
-        const sha = createHash("sha256").update(readFileSync(pinsFile)).digest("hex");
-        const p = resolveMultiLangPins(ts, { multilang_payload_pins_file: pinsFile, multilang_payload_pins_sha256: sha })!;
-        resolvedPins = { file: p.file, sha256: p.sha256, archive: !ts.payloadDigests };
-      } else {
-        const p = resolveMultiLangPins(ts, null)!;
-        resolvedPins = { file: p.file, sha256: p.sha256, archive: false };
-      }
+        return { multilang_payload_pins_file: pinsFile, multilang_payload_pins_sha256: createHash("sha256").update(readFileSync(pinsFile)).digest("hex") };
+      })() : null;
+      const p = resolveModelMultiLangPins(ts, neonTs ?? ts, pinRef)!;
+      resolvedPins = { file: p.file, sha256: p.sha256, archive: Boolean(pinsFile) && !ts.payloadDigests };
     }
     mkdirSync(work, { recursive: true });
-    const remeasure = Number(opt("remeasure") ?? 0);
-    if (!Number.isInteger(remeasure) || remeasure < 0) return usage("--remeasure is a whole number");
-    const date = new Date(now).toISOString().slice(0, 10), weekOf = opt("week") ?? null;
-    if (remeasure && !weekOf) return usage("--remeasure needs --week <YYYY-MM-DD>, the date of the week whose record it re-measures");
-    if (!remeasure && weekOf) return usage("--week goes only with --remeasure");
-    const weekAt = weekOf && /^\d{4}-\d{2}-\d{2}$/.test(weekOf) ? Date.parse(weekOf + "T00:00:00Z") : NaN;
-    if (weekOf && (!Number.isFinite(weekAt) || new Date(weekAt).toISOString().slice(0, 10) !== weekOf)) return usage("--week " + weekOf + " is not a real date (YYYY-MM-DD)");
-    if (weekOf && weekOf > date) return usage("--week " + weekOf + " is after the run date " + date);
     const prior = latestHold(), held = "held" in prior ? prior.held : null, shim = resolveWeek(join(work, "gstack-clone"), now);
     const d = "error" in prior ? { kind: "incomplete" as const, reason: "the latest published record could not be read (" + prior.error + "), so a HOLD cannot be ruled out", candidate: shim.candidate ? { sha: shim.candidate.sha } : null, stable: null, hold: shim.hold ?? null } : decide(shim, held);
     writeJson(join(work, "resolve.json"), shim);

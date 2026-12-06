@@ -561,15 +561,21 @@ describe("pre-run change 11 sizing, launch guard, and per-model task slices", ()
     const v2 = pinnedV2TaskSet();
     const pins = makeFakePayloadPins(dir, [...v2.run, ...v2.pilot]);
 
+    // Refuses bare resolve (default v1) while NEON_ENABLED=true so Neon never plans 130 v1 tasks in 1 part
+    expect(await weeklyMain(["resolve", join(dir, "bad-default-v1")])).toBe(2);
+    expect(await weeklyMain(["resolve", join(dir, "bad-explicit-v1"), "--task-set", "v1"])).toBe(2);
     // Refuses --neon-task-set-file with v1
     expect(await weeklyMain(["resolve", join(dir, "bad-v1"), "--neon-task-set-file", join(REPO, V2_NEON_TASKS.file)])).toBe(2);
 
-    // Refuses --neon-task-set-file whose run contains a task outside base --task-set-file
-    const strayManifest = join(dir, "stray-neon.json");
+    // Refuses custom non-CHANGE9 --task-set v2 without --neon-task-set-file while NEON_ENABLED=true
     const neonRaw = JSON.parse(readFileSync(join(REPO, V2_NEON_TASKS.file), "utf8"));
     const baseSmall = { ...neonRaw, parts: 3, run: v2.run.slice(0, 12), strata: Object.fromEntries(v2.run.slice(0, 12).map((t) => [t, v2.strata![t]!])), look_tasks: 6, max_dropped: 1, max_ungraded: { candidate: 3, stable: 3, none: 1 } };
     const baseSmallPath = join(dir, "base-small.json");
     writeFileSync(baseSmallPath, JSON.stringify(baseSmall));
+    expect(await weeklyMain(["resolve", join(dir, "bad-unsliced-v2"), "--task-set", "v2", "--task-set-file", baseSmallPath, "--multilang-payload-pins", pins.file])).toBe(2);
+
+    // Refuses --neon-task-set-file whose run contains a task outside base --task-set-file
+    const strayManifest = join(dir, "stray-neon.json");
     writeFileSync(strayManifest, JSON.stringify(neonRaw));
     expect(await weeklyMain(["resolve", join(dir, "bad-stray"), "--task-set", "v2", "--task-set-file", baseSmallPath, "--neon-task-set-file", strayManifest, "--multilang-payload-pins", pins.file])).toBe(2);
 
@@ -601,5 +607,52 @@ describe("pre-run change 11 sizing, launch guard, and per-model task slices", ()
     expect(sha256File(join(work, "task-set-neon.json"))).toBe(V2_NEON_TASKS.sha256);
     expect(taskSetForModel(w, "opus").run).toHaveLength(120);
     expect(taskSetForModel(w, "neon").run).toHaveLength(20);
+
+    // NEON_ENABLED=false rejects --neon-task-set-file and allows v1 resolve with Opus alone
+    const rBadFlag = spawnSync(
+      process.execPath,
+      [join(REPO, "lanes/weekly-stable/cli.ts"), "resolve", join(dir, "bad-neon-off-flag"), "--task-set", "v2", "--task-set-file", join(REPO, V2_TASKS.file), "--neon-task-set-file", join(REPO, V2_NEON_TASKS.file), "--multilang-payload-pins", pins.file],
+      { encoding: "utf8", env: { PATH: fakeBin + ":" + process.env.PATH, GSTACK_CLONE_URL: fakeRepo, NEON_ENABLED: "false" } }, // pregate-literal: NEON_ENABLED=false env override test
+    );
+    expect(rBadFlag.status).toBe(2);
+
+    const workV1 = join(dir, "week-v1-opus");
+    const rV1 = spawnSync(
+      process.execPath,
+      [join(REPO, "lanes/weekly-stable/cli.ts"), "resolve", workV1, "--now", "2026-12-11T22:00:00Z"],
+      { encoding: "utf8", env: { PATH: fakeBin + ":" + process.env.PATH, GSTACK_CLONE_URL: fakeRepo, NEON_ENABLED: "false" } }, // pregate-literal: NEON_ENABLED=false env override test
+    );
+    expect(rV1.status).toBe(0);
+    expect(readWeek(workV1).models).toEqual(["opus"]);
+
+    // Explicit --neon-task-set-file with embedded payload_digests matching shared pins resolves and prepares cleanly
+    const embeddedDigests = Object.fromEntries([...neonRaw.run, ...neonRaw.pilot].map((id: string) => [id, "sha256:" + createHash("sha256").update(id).digest("hex")]));
+    const neonEmbeddedPath = join(dir, "neon-embedded.json");
+    writeFileSync(neonEmbeddedPath, JSON.stringify({ ...neonRaw, payload_digests: embeddedDigests }));
+    const workEmb = join(dir, "week-embedded-slice");
+    const rEmb = spawnSync(
+      process.execPath,
+      [join(REPO, "lanes/weekly-stable/cli.ts"), "resolve", workEmb, "--now", "2026-12-11T22:00:00Z", "--task-set", "v2", "--task-set-file", join(REPO, V2_TASKS.file), "--neon-task-set-file", neonEmbeddedPath, "--multilang-payload-pins", pins.file],
+      { encoding: "utf8", env: { PATH: fakeBin + ":" + process.env.PATH, GSTACK_CLONE_URL: fakeRepo } },
+    );
+    expect(rEmb.status).toBe(0);
+    const wEmb = readWeek(workEmb);
+    const profEmb = profileFor("ws-2026-12-11-neon-1", wEmb);
+    expect(profEmb.payloadPins?.sha256).toBe(pins.sha256);
+
+    // Conflicting embedded payload_digests in --neon-task-set-file fails closed at both resolve and profileFor
+    const badDigests = { ...embeddedDigests, [neonRaw.run[0]]: "sha256:" + "0".repeat(64) };
+    const neonBadEmbPath = join(dir, "neon-bad-embedded.json");
+    writeFileSync(neonBadEmbPath, JSON.stringify({ ...neonRaw, payload_digests: badDigests }));
+    const rBadEmb = spawnSync(
+      process.execPath,
+      [join(REPO, "lanes/weekly-stable/cli.ts"), "resolve", join(dir, "week-bad-embedded"), "--now", "2026-12-11T22:00:00Z", "--task-set", "v2", "--task-set-file", join(REPO, V2_TASKS.file), "--neon-task-set-file", neonBadEmbPath, "--multilang-payload-pins", pins.file],
+      { encoding: "utf8", env: { PATH: fakeBin + ":" + process.env.PATH, GSTACK_CLONE_URL: fakeRepo } },
+    );
+    expect(rBadEmb.status).toBe(2);
+    expect(rBadEmb.stderr).toContain("E_WEEKLY_PIN");
+    // Also verify profileFor fails closed if a week.json points at a conflicting embedded slice
+    const badEmbSha = sha256File(neonBadEmbPath);
+    expect(() => profileFor("ws-2026-12-11-neon-1", { ...wEmb, [WEEK_DIR_SYM]: workEmb, model_task_sets: { neon: { task_set_file: neonBadEmbPath, task_set_sha256: badEmbSha } } })).toThrow(/E_WEEKLY_PIN/);
   });
 });

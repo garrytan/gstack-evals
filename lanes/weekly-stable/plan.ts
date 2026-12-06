@@ -307,6 +307,25 @@ export function resolveMultiLangPins(ts: TaskSetSpec, ref: TaskSetRef | null, ba
   return { file, sha256: parsed.sha256 };
 }
 
+/** Resolves a model slice's MultiLang payload pins against the week's shared pin source (base manifest embedded
+ *  payload_digests or archived --multilang-payload-pins), validating any embedded slice payload_digests per task
+ *  rather than requiring the slice manifest's file sha256 to match the shared pin file's sha256. */
+export function resolveModelMultiLangPins(baseTs: TaskSetSpec, modelTs: TaskSetSpec, ref: TaskSetRef | null, baseDir?: string): { file: string; sha256: string } | undefined {
+  const pins = resolveMultiLangPins(baseTs, ref, baseDir);
+  if (!pins || modelTs === baseTs || !modelTs.payloadDigests) return pins;
+  const shared = baseTs.payloadDigests
+    ? new Map(Object.entries(baseTs.payloadDigests))
+    : parseMultiLangPayloadPins(pins.file, pins.sha256).digests;
+  for (const id of [...modelTs.run, ...modelTs.pilot]) {
+    const want = shared.get(id), got = modelTs.payloadDigests[id];
+    if (!want) pinErr(pins.file + ": shared multilang payload pins file is missing slice task " + id);
+    if (got !== want) {
+      pinErr((modelTs.file ?? "model slice") + ": embedded payload_digests." + id + " (" + got + ") conflicts with week's shared payload pin (" + want + ")");
+    }
+  }
+  return pins;
+}
+
 /** Resolves a week's active task set: frozen v1 by default, or validated v2 manifest when task_set is "v2". */
 export function taskSetOf(week?: TaskSetRef | null, repo = REPO, baseDir?: string, expectedParts: number = S390.parts): TaskSetSpec {
   const id: TaskSetId = week?.task_set ?? "v1";
@@ -432,7 +451,7 @@ export function profileFor(item: string, week: WeekState | null, repo = REPO, ba
   const ts = isPilot(item) ? baseTs : taskSetForModel(ref, m, repo, baseDir);
   const seed = week?.seed ?? weekSeed(new Date().toISOString().slice(0, 10));
   const def: ItemDef = { capUsd: capOf(item), taskSet: ts.harnessTaskSet, cells: M.cells, allowanceUsd: M.allowanceUsd, model: M.id };
-  const payloadPins = resolveMultiLangPins(ts.payloadDigests ? ts : baseTs, ref, baseDir);
+  const payloadPins = resolveModelMultiLangPins(baseTs, ts, ref, baseDir);
   return {
     items: { [item]: def },
     armSpecs: Object.fromEntries(WEEKLY_ARM_NAMES.map((a, i) => [labelsOf(m)[i]!, specOf(m, a)])),

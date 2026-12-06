@@ -32,7 +32,8 @@ Pre-run change 11 switches the default weekly roster to Claude Opus 5.5 on all 1
 ## 1. Default weekly wings and backward compatibility
 
 - `lanes/weekly-stable/pins.ts` sets `SOL_ENABLED = false` and `NEON_ENABLED = true`, with both `SOL_ENABLED` and `NEON_ENABLED` environment overrides preserved (`solEnabled()`, `neonEnabled()`). Default `weekModels()` returns `["opus", "neon"]`.
-- Existing resolved weeks carrying `sol` or `v1` keep their recorded `models` and `task_set` unchanged; `SOL_ENABLED=true` re-enables Sol explicitly whenever needed.
+- Existing resolved weeks carrying `sol` or `v1` keep their recorded `models` and `task_set` unchanged; `SOL_ENABLED=true` re-enables Sol explicitly whenever needed. Zero counted weeks ran Neon prior to this change (only the 9-session pilot), so no historical 3-part Neon week exists.
+- `weekly.json` omits the Opus-only pending-Sol notice (`SOL_LINE`) on Opus+Neon weeks (preserving it only on Opus-alone weeks), since Neon is the active second wing.
 - `resultsCheck()` selects this bundle's `eval-plan.md` (6 arms: Opus + Neon) when a week runs `["opus", "neon"]`, preserving pre-run change 9 for 3-model weeks, pre-run change 6 for Opus+Sol, and pre-run change 2 for Opus alone.
 
 ## 2. Frozen 20-task language-stratified MultiLang v2 slice for Neon
@@ -54,7 +55,7 @@ Pre-run change 11 switches the default weekly roster to Claude Opus 5.5 on all 1
 
 ## 4. Per-model task-slice wiring
 
-- `weekly resolve` archives `task-set-neon.json` beside `task-set.json` and records `model_task_sets.neon` in `week.json` whenever Neon runs on pre-run change 9's pinned v2 manifest (or an explicit `--neon-task-set-file`).
+- `weekly resolve` archives `task-set-neon.json` beside `task-set.json` and records `model_task_sets.neon` in `week.json` whenever Neon runs on pre-run change 9's pinned v2 manifest (or an explicit 1-part `--neon-task-set-file`). With `NEON_ENABLED=true`, `weekly resolve` fails closed on `v1` or on un-sliced custom `v2` manifests so Neon never projects a full base list into its single $480 part (set `NEON_ENABLED=false` to resolve `v1`).
 - `taskSetForModel()` supplies Opus's 120-task spec (`p1..p3`) and Neon's 20-task spec (`n1`) independently across `plan`, `guard`, `prepare`, `smoke`, `look`, `report`, and `paidGate`, evaluating contamination drops against each model's own run list so Opus-only drops never falsely block Neon.
 
 ## What result changes what
