@@ -29,18 +29,18 @@ The MultiLang v2 pilot for GPT-6.2 Sol at reasoning effort `high` graded 9 of 9 
 `lanes/weekly-stable/pins.ts` updates Sol's frozen rates and caps as follows:
 
 - `MODELS.sol.rates`: `{ candidate: 0.27, stable: 0.27, none: 0.24 }`
-- `WEEK_CAPS.sol`: `{ model: 320, ubicloud: 35, meter: 20 }` ($355 paid, $375 week stop contribution, matching 1.35x projected model spend plus 6 concurrent $3 session reserves and $35 Ubicloud)
-- `PART_CAPS.sol`: `[119, 118, 118]` ($355 exact across the three parts)
+- `WEEK_CAPS.sol`: `{ model: 320, ubicloud: 35, meter: 20 }` ($355 paid, $375 week stop contribution, sized from v2's $222.98 central spend via 1.35x projected model spend plus a $18 wing reserve allowance and $35 Ubicloud = $354.02, rounded to $355)
+- `PART_CAPS.sol`: `[119, 118, 118]` ($355 exact across the three parts; on v2, each part's unmultiplied expected spend plus its 6 concurrent $3 session reserves and VM share sits at $104 / $101 / $101 under $119 / $118 / $118, and v1's 130-task week at $243.46 central still clears each part cap at $111 / $109 / $109 with tighter overshoot margin)
 
 Opus caps stay unchanged ($535 model, $75 Ubicloud, $35 meter; $610 paid, $645 Opus-only stop). Opus plus Sol at effort `high` now stops at $1,020 per week ($1,520 if the feature-flagged Neon wing is enabled). `NEON_ENABLED` remains `false` by default.
 
 ## 2. Set `bound_bytes_per_token` and `output_cap_tokens` on Neon's proxy route
 
-`lanes/weekly-stable/proxy.ts` adds `bound_bytes_per_token: 3` and `output_cap_tokens: 32000` to `neon` in `weeklyProxyConfig()`, matching `sol`. Without those bounds, `count_tokens: "estimate"` defaulted to 1 byte per token and over-reserved on every request, terminating sessions early under the $3 session allowance. A regression test verifies every model on an `estimate` route sets both fields.
+`lanes/weekly-stable/proxy.ts` adds `bound_bytes_per_token: 3` and `output_cap_tokens: 32000` to `neon` in `weeklyProxyConfig()`, matching `sol`, and `quick/laneb/runner/proxy.ts` enforces `output_cap_tokens` on `/v1/messages` requests (refusing `max_tokens` above the model cap). Without `bound_bytes_per_token`, `count_tokens: "estimate"` defaulted to 1 byte per token and over-reserved on every request, terminating sessions early under the $3 session allowance (recorded Neon requests averaged 4.29 bytes per token). A regression test verifies every model on an `estimate` route sets both fields and that over-limit `/v1/messages` requests are refused.
 
 ## 3. Fail-closed zero-token HTTP-200 SSE error billing
 
-On streaming `/v1/messages` routes such as OpenRouter, an upstream rate-limit error can arrive inside an HTTP 200 SSE stream after a zero-usage `message_start` envelope with zero assistant output and zero usage tokens. `quick/laneb/runner/proxy.ts` now settles an HTTP 200 SSE stream at 0 only when the upstream delivers an explicit SSE error event before any assistant content, non-zero token usage, positive provider cost, stop reason, or unparseable or truncated frame. Mid-stream truncations, post-output errors, silent drops, and unparseable streams continue to charge `worst_micros`.
+On streaming `/v1/messages` routes such as OpenRouter, an upstream rate-limit error can arrive inside an HTTP 200 SSE stream after a zero-usage `message_start` envelope with zero assistant output and zero usage tokens. `quick/laneb/runner/proxy.ts` now settles an HTTP 200 SSE stream at 0 only when the upstream delivers an explicit SSE error event before any assistant content, non-zero token usage, positive provider cost, stop reason, unbounded `message_start` (missing finite usage), or unparseable or truncated frame (including trailing partial UTF-8 bytes). Mid-stream truncations, post-output errors, silent drops, error frames carrying usage or provider cost, and unparseable streams continue to charge `worst_micros`, and bare message-only errors record `sse_error: "error"` and never increment `ok_responses`.
 
 ## What result changes what
 

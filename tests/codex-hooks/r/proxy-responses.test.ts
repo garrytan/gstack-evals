@@ -151,5 +151,16 @@ describe("the Responses route on Lane B's session proxy", () => {
     const f = new ResponsesSseUsage();
     f.feed(sse([{ type: "response.failed", response: { status: "failed", error: { code: "rate_limit_exceeded", message: "slow down" } } }]));
     expect(f.error).toEqual({ type: "rate_limit_exceeded", message: "slow down" });
+    // Bare error frame carrying usage or provider cost keeps beforeOutput false (fail-closed), while bare message-only error records type "error".
+    const eWithCost = new ResponsesSseUsage();
+    eWithCost.feed(`data: ${JSON.stringify({ error: { message: "Provider returned error" }, usage: { input_tokens: 100, output_tokens: 0, cost: 0.02 } })}\n\n`);
+    expect(eWithCost.error).toEqual({ type: "error", message: "Provider returned error" });
+    expect(eWithCost.usage.input_tokens).toBe(100);
+    expect(eWithCost.providerCost).toBe(0.02);
+    expect(eWithCost.beforeOutput).toBe(false);
+    const eBareFree = new ResponsesSseUsage();
+    eBareFree.feed(`data: ${JSON.stringify({ error: { message: "Provider returned error" } })}\n\n`);
+    expect(eBareFree.error).toEqual({ type: "error", message: "Provider returned error" });
+    expect(eBareFree.beforeOutput).toBe(true);
   });
 });

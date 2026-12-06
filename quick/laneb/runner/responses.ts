@@ -19,7 +19,7 @@
 //   rate.
 // - Every request log line carries the request's reasoning.effort as sent (reasoning_effort) beside the model it named
 //   (requested_model), the two fields the eval reads each session's model and effort from.
-import { emptyUsage, hasNonZeroUsage, providerCostMicros, type ModelCfg, type Usage } from "./proxy.ts";
+import { emptyUsage, hasNonZeroUsage, nonEmptyErrorType, providerCostMicros, type ModelCfg, type Usage } from "./proxy.ts";
 
 export const RESPONSES_PATH = "/v1/responses";
 export const isResponsesPath = (pathname: string) => pathname.endsWith(RESPONSES_PATH);
@@ -185,7 +185,15 @@ export class ResponsesSseUsage {
                 typeof data.error.code === "number" ||
                 typeof data.error.message === "string"))
           ) {
-            if (!this.error) this.error = { type: String(data.code ?? data.error?.code ?? data.error?.type ?? data.error?.error_type ?? "error"), message: String(data.message ?? data.error?.message ?? "").slice(0, 300) };
+            const rawUsage = data.usage ?? data.response?.usage ?? data.error?.usage;
+            if (rawUsage && typeof rawUsage === "object") {
+              const parsed = responsesUsage(rawUsage);
+              for (const k of Object.keys(parsed) as (keyof Usage)[]) this.usage[k] = Math.max(this.usage[k], parsed[k]);
+              if (typeof rawUsage.cost === "number" && Number.isFinite(rawUsage.cost) && rawUsage.cost >= 0) {
+                this.providerCost = this.providerCost === null ? rawUsage.cost : Math.max(this.providerCost, rawUsage.cost);
+              }
+            }
+            if (!this.error) this.error = { type: nonEmptyErrorType(data.code, data.error?.code, data.error?.type, data.error?.error_type), message: String(data.message ?? data.error?.message ?? "").slice(0, 300) };
           } else {
             this.sawContent = true;
           }

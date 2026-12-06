@@ -375,7 +375,7 @@ describe("HTTP-200 SSE upstream error billing stays zero before output and fail-
   let sseMode = "ok-token-higher";
   let upstream: ReturnType<typeof Bun.serve>;
   let rawServer: Server;
-  let rawMode: "clean-err-drop" | "err-then-partial-drop" = "clean-err-drop";
+  let rawMode: "clean-err-drop" | "err-then-partial-drop" | "err-then-truncated-utf8" = "clean-err-drop";
   let proxy: ReturnType<typeof startProxy>;
   const logPath = join(sdir, "req.jsonl");
   const sessionsPath = join(sdir, "sess.jsonl");
@@ -395,6 +395,22 @@ describe("HTTP-200 SSE upstream error billing stays zero before output and fail-
         }
         if (sseMode === "or-bare-rate-limit") {
           const body = `data: ${JSON.stringify({ error: { type: "rate_limit_error", message: "Provider returned error" } })}\n\n`;
+          return new Response(body, { status: 200, headers });
+        }
+        if (sseMode === "or-bare-message-only-error") {
+          const body = `data: ${JSON.stringify({ error: { message: "Provider returned error" } })}\n\n`;
+          return new Response(body, { status: 200, headers });
+        }
+        if (sseMode === "or-missing-usage-start-then-error") {
+          const body =
+            frame("message_start", { type: "message_start", message: { id: "gen-missing-usage", type: "message", role: "assistant", content: [] } }) +
+            frame("error", { type: "error", error: { type: "rate_limit_error", message: "Provider returned error" } });
+          return new Response(body, { status: 200, headers });
+        }
+        if (sseMode === "or-stopped-start-then-error") {
+          const body =
+            frame("message_start", { type: "message_start", message: { id: "gen-stopped", type: "message", role: "assistant", content: [], stop_reason: "end_turn", usage: { input_tokens: 0, output_tokens: 0 } } }) +
+            frame("error", { type: "error", error: { type: "rate_limit_error", message: "Provider returned error" } });
           return new Response(body, { status: 200, headers });
         }
         if (sseMode === "or-error-after-content") {
@@ -451,15 +467,19 @@ describe("HTTP-200 SSE upstream error billing stays zero before output and fail-
 
     rawServer = createServer((sock) => {
       sock.once("data", () => {
-        const sseChunk =
+        const prefix =
           frame("message_start", { type: "message_start", message: { id: "gen-raw", type: "message", role: "assistant", content: [], usage: { input_tokens: 0, output_tokens: 0 } } }) +
           frame("error", { type: "error", error: { type: "rate_limit_error", message: "Provider returned error" } }) +
           (rawMode === "err-then-partial-drop" ? 'data: {"type":"content_block_delta","delta":{"text":"cut' : "");
-        const hexLen = Buffer.byteLength(sseChunk, "utf8").toString(16);
-        sock.write(
+        const payload = rawMode === "err-then-truncated-utf8"
+          ? Buffer.concat([Buffer.from(prefix, "utf8"), Buffer.from([0xe2, 0x82])])
+          : Buffer.from(prefix, "utf8");
+        const header = Buffer.from(
           "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n" +
-            hexLen + "\r\n" + sseChunk + "\r\n",
+            payload.length.toString(16) + "\r\n",
+          "utf8",
         );
+        sock.write(Buffer.concat([header, payload, Buffer.from("\r\n", "utf8")]));
         // Deliberately destroy socket without sending the terminal 0\r\n\r\n chunk.
         setTimeout(() => sock.destroy(), 20);
       });
@@ -491,11 +511,11 @@ describe("HTTP-200 SSE upstream error billing stays zero before output and fail-
     (await (await fetch(`http://127.0.0.1:${proxy.control.port}/sessions`, { method: "POST", body: JSON.stringify({ trial: "t-sse", model, cap_usd: cap }) })).json()) as { id: string; token: string };
   const close = async (id: string) =>
     (await (await fetch(`http://127.0.0.1:${proxy.control.port}/sessions/${id}/close`, { method: "POST", body: "{}" })).json()) as any;
-  const call = (token: string) =>
+  const call = (token: string, maxTokens = 4000) =>
     fetch(`http://127.0.0.1:${proxy.data.port}/v1/messages`, {
       method: "POST",
       headers: { "x-api-key": token, "content-type": "application/json" },
-      body: JSON.stringify({ model: "google/gemini-4-neon-20261118", max_tokens: 4000, stream: true, messages: [{ role: "user", content: "fix bug" }] }),
+      body: JSON.stringify({ model: "google/gemini-4-neon-20261118", max_tokens: maxTokens, stream: true, messages: [{ role: "user", content: "fix bug" }] }),
     });
   const reqsOf = (id: string) => readFileSync(logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((e) => e.event === "request" && e.session === id);
 
@@ -521,20 +541,26 @@ describe("HTTP-200 SSE upstream error billing stays zero before output and fail-
     const r4 = await call(s.token);
     expect(r4.status).toBe(200);
     await r4.text();
+    // Request 5: bare message-only {"error": {"message": "Provider returned error"}} defaults sse_error to "error" and never increments ok_responses
+    sseMode = "or-bare-message-only-error";
+    const r5 = await call(s.token);
+    expect(r5.status).toBe(200);
+    await r5.text();
 
     const closed = await close(s.id);
     const reqs = reqsOf(s.id);
     const okExpected = settledCostMicros({ ...emptyUsage(), input_tokens: 2000, output_tokens: 500 }, { price_per_mtok: orPrice }, 0.001, true);
-    expect(reqs).toHaveLength(4);
+    expect(reqs).toHaveLength(5);
     expect(reqs[0]).toMatchObject({ status: 200, complete: true, cost_micros: 0, sse_error: "rate_limit_error" });
     expect(reqs[1]).toMatchObject({ status: 200, complete: true, cost_micros: okExpected });
     expect(reqs[2]).toMatchObject({ status: 200, complete: true, cost_micros: 0, before_output: false, sse_error: "rate_limit_error" });
     expect(reqs[3]).toMatchObject({ status: 200, complete: true, cost_micros: 0, sse_error: "rate_limit_error" });
-    expect(closed).toMatchObject({ spent_micros: okExpected, ok_responses: 1, requests: 4 });
+    expect(reqs[4]).toMatchObject({ status: 200, complete: true, cost_micros: 0, sse_error: "error", sse_error_message: "Provider returned error" });
+    expect(closed).toMatchObject({ spent_micros: okExpected, ok_responses: 1, requests: 5 });
   });
 
-  test("mid-stream drops, post-output errors, non-zero usage, positive provider cost, and unparseable frames still charge worst_micros", async () => {
-    for (const mode of ["or-error-after-content", "or-drop-after-content", "or-silent-zero-drop", "or-unparseable-then-error", "or-nonzero-start-then-error"]) {
+  test("mid-stream drops, post-output errors, missing-usage/stopped message_start, non-zero usage, positive provider cost, and unparseable frames still charge worst_micros", async () => {
+    for (const mode of ["or-error-after-content", "or-drop-after-content", "or-silent-zero-drop", "or-unparseable-then-error", "or-nonzero-start-then-error", "or-missing-usage-start-then-error", "or-stopped-start-then-error"]) {
       sseMode = mode;
       const s = await open();
       const res = await call(s.token);
@@ -575,6 +601,29 @@ describe("HTTP-200 SSE upstream error billing stays zero before output and fail-
     const e2 = reqsOf(s2.id)[0];
     expect(e2).toMatchObject({ status: 200, complete: false, cost_micros: e2.worst_micros, sse_error: "rate_limit_error" });
     expect(c2.spent_micros).toBe(e2.worst_micros);
+
+    rawMode = "err-then-truncated-utf8";
+    const s3 = await open("rawneon");
+    const r3 = await call(s3.token);
+    await r3.text().catch(() => "");
+    const c3 = await close(s3.id);
+    const e3 = reqsOf(s3.id)[0];
+    expect(e3).toMatchObject({ status: 200, complete: false, cost_micros: e3.worst_micros, sse_error: "rate_limit_error" });
+    expect(c3.spent_micros).toBe(e3.worst_micros);
+  });
+
+  test("Messages route enforces model output_cap_tokens by refusing max_tokens above the configured cap", async () => {
+    sseMode = "ok-token-higher";
+    const s = await open("neon", 3);
+    const over = await call(s.token, 64000);
+    expect(over.status).toBe(400);
+    const refused = readFileSync(logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((e) => e.event === "refused" && e.session === s.id).at(-1);
+    expect(refused).toMatchObject({ reason: "max_tokens", max_tokens: 64000, output_cap_tokens: 32000 });
+    const atCap = await call(s.token, 32000);
+    expect(atCap.status).toBe(200);
+    await atCap.text();
+    const closed = await close(s.id);
+    expect(closed).toMatchObject({ ok_responses: 1, requests: 1, refused: 1 });
   });
 
   test("normal OpenRouter SSE completion keeps exact max(token_cost, provider_cost_usd)", async () => {
