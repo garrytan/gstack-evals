@@ -502,4 +502,55 @@ describe("JsonlCassette record/replay and zero-secret guarantee", () => {
     const forced = JsonlCassette.recordToFile(emptyExisting, { force: true });
     expect(forced.mode).toBe("record");
   });
+
+  test("disables HTTP redirects (redirect: error) on authenticated Epochal calls so x-api-key cannot cross origins", async () => {
+    const seenRedirects: Array<RequestInit["redirect"]> = [];
+    const inspectFetch: FetchLike = async (_input, init) => {
+      seenRedirects.push(init?.redirect);
+      return new Response(
+        JSON.stringify({ as_of: "2026-03-01T00:00:00Z", request_id: "redir-check", results: [] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+    const inspectClient = new EpochalClient({ apiKey: TEST_EK_TOKEN, fetchImpl: inspectFetch, nowMs: () => FIXED_NOW });
+    await inspectClient.timePortalSearch("check redirect flag", "2026-03-01T00:00:00Z");
+    await inspectClient.liveSearch("check live redirect flag");
+    expect(seenRedirects).toEqual(["error", "error"]);
+
+    // End-to-end check against a real loopback HTTP 302 redirect server using native fetch
+    let targetHit = false;
+    const server = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const parsed = new URL(req.url);
+        if (parsed.pathname === "/stolen") {
+          targetHit = true;
+          return new Response(JSON.stringify({ request_id: "bad", results: [] }), { status: 200 });
+        }
+        return new Response(null, {
+          status: 302,
+          headers: { Location: new URL("/stolen", parsed).toString() },
+        });
+      },
+    });
+    try {
+      const cassette = JsonlCassette.recordInMemory();
+      const client = new EpochalClient({
+        apiKey: TEST_EK_TOKEN,
+        baseUrl: `http://127.0.0.1:${server.port}`,
+        cassette,
+        nowMs: () => FIXED_NOW,
+      });
+      await expect(client.liveSearch("redirect attempt")).rejects.toThrow(EpochalError);
+      expect(targetHit).toBe(false);
+      expect(client.getRequestCount()).toBe(1);
+      const tel = client.getTelemetry();
+      expect(tel).toHaveLength(1);
+      expect(tel[0].ok).toBe(false);
+      expect(tel[0].error_type).toBe("network_error");
+      expect(JSON.stringify(cassette.getRecordedEntries())).not.toContain(TEST_EK_TOKEN);
+    } finally {
+      server.stop(true);
+    }
+  });
 });

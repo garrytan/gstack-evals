@@ -36,6 +36,6 @@ bun run lanes/epochal-eval/run-trial.ts \
   --out ~/.capy/work/epochal-replay
 ```
 
-## Secret hygiene
+## Secret hygiene and isolation
 
-`client.ts` and `leak-gate.ts` read `EPOCHAL_API_KEY` and `EXA_API_KEY` by name only. JSONL cassettes strip all authentication headers (`x-api-key`, `authorization`, `cookie`, and key/token/secret header names) and redact key values before writing to disk.
+`client.ts` and `leak-gate.ts` read `EPOCHAL_API_KEY` and `EXA_API_KEY` by name only and pass `redirect: "error"` on all authenticated `fetch` calls so credentials never follow cross-origin redirects or bypass the request budget. JSONL cassettes strip all authentication headers (`x-api-key`, `authorization`, `cookie`, and key/token/secret header names) and redact key values before writing to disk, and `leak-gate.ts`, `three-mode.ts`, and `run-trial.ts` apply credential redaction at every serialized JSON, Markdown, and CLI output boundary. `three-mode.ts` passes only a frozen `{ id, query, cutoff_iso }` prompt struct to `ThreeModeSolver` callbacks, omitting ground-truth facts, canaries, and task titles.

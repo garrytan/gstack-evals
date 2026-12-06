@@ -309,6 +309,42 @@ export function redactSecrets(input: string, secrets: readonly string[] = []): s
   return out;
 }
 
+export function getConfiguredEnvSecrets(): string[] {
+  const secrets: string[] = [];
+  for (const name of ["EPOCHAL_API_KEY", "EXA_API_KEY"] as const) {
+    const val = process.env[name];
+    if (val) {
+      secrets.push(val);
+      const trimmed = val.trim();
+      if (trimmed && trimmed !== val) secrets.push(trimmed);
+    }
+  }
+  return secrets;
+}
+
+export function redactJsonStrings<T>(value: T, redactor: (s: string) => string): T {
+  if (typeof value === "string") {
+    return redactor(value) as unknown as T;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => redactJsonStrings(item, redactor)) as unknown as T;
+  }
+  if (value !== null && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v !== undefined) {
+        out[redactor(k)] = redactJsonStrings(v, redactor);
+      }
+    }
+    return out as T;
+  }
+  return value;
+}
+
+export function serializeRedactedJson(value: unknown, redactor: (s: string) => string): string {
+  return JSON.stringify(redactJsonStrings(value, redactor), null, 2) + "\n";
+}
+
 export function sanitizeHeadersForCassette(
   headers: Record<string, string>,
   secrets: readonly string[] = [],
@@ -657,10 +693,22 @@ export class EpochalClient {
 
   private knownSecrets(): string[] {
     const secrets: string[] = [];
-    if (this.providedCredential) secrets.push(this.providedCredential);
+    if (this.providedCredential) {
+      secrets.push(this.providedCredential);
+      const trimmed = this.providedCredential.trim();
+      if (trimmed && trimmed !== this.providedCredential) secrets.push(trimmed);
+    }
     const envKey = process.env["EPOCHAL_API_KEY"];
-    if (envKey) secrets.push(envKey);
+    if (envKey) {
+      secrets.push(envKey);
+      const trimmed = envKey.trim();
+      if (trimmed && trimmed !== envKey) secrets.push(trimmed);
+    }
     return secrets;
+  }
+
+  redact(text: string): string {
+    return redactSecrets(text, this.knownSecrets());
   }
 
   getTelemetry(): readonly RequestTelemetry[] {
@@ -748,6 +796,7 @@ export class EpochalClient {
         method: "POST",
         headers: wireHeaders,
         body: JSON.stringify(body),
+        redirect: "error",
       });
       bodyText = await res.text();
     } catch (err) {
@@ -866,7 +915,10 @@ export class EpochalClient {
     const raw = await this.postRaw("/v1/time-portal/search", body, {
       "Accept-Datetime": instant.raw,
     });
-    const parsed = JSON.parse(raw.bodyText) as TimePortalSearchResponse;
+    const parsed = redactJsonStrings(
+      JSON.parse(raw.bodyText) as TimePortalSearchResponse,
+      (s) => this.redact(s),
+    );
     if (this.strictAsOf) {
       assertEchoedAsOf(instant.raw, parsed.as_of, this.nowMs());
     }
@@ -953,11 +1005,14 @@ export class EpochalClient {
         fetch_status_message: fetchStatusMessage,
         content_type: raw.headers["content-type"] ?? null,
         memento_datetime: mementoDatetime,
-        body: raw.bodyText,
+        body: this.redact(raw.bodyText),
       };
     }
 
-    const parsed = JSON.parse(raw.bodyText) as Omit<TimePortalFetchStructuredResponse, "format">;
+    const parsed = redactJsonStrings(
+      JSON.parse(raw.bodyText) as Omit<TimePortalFetchStructuredResponse, "format">,
+      (s) => this.redact(s),
+    );
     if (this.strictAsOf) {
       assertEchoedAsOf(instant.raw, parsed.as_of, this.nowMs());
     }
@@ -984,7 +1039,10 @@ export class EpochalClient {
     if (opts.include_text !== undefined) body.include_text = opts.include_text;
 
     const raw = await this.postRaw("/v1/search", body);
-    return JSON.parse(raw.bodyText) as LiveSearchResponse;
+    return redactJsonStrings(
+      JSON.parse(raw.bodyText) as LiveSearchResponse,
+      (s) => this.redact(s),
+    );
   }
 
   async liveFetch(url: string, opts: LiveFetchOptions = {}): Promise<LiveFetchResponse> {
@@ -1010,6 +1068,9 @@ export class EpochalClient {
     }
 
     const raw = await this.postRaw("/v1/fetch", body, extraHeaders);
-    return JSON.parse(raw.bodyText) as LiveFetchResponse;
+    return redactJsonStrings(
+      JSON.parse(raw.bodyText) as LiveFetchResponse,
+      (s) => this.redact(s),
+    );
   }
 }

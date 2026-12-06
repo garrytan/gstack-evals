@@ -5,6 +5,10 @@ import {
   EpochalError,
   MissingApiKeyError,
   RequestBudgetExceededError,
+  getConfiguredEnvSecrets,
+  redactJsonStrings,
+  redactSecrets,
+  serializeRedactedJson,
 } from "./client.ts";
 import {
   ExaSearchClient,
@@ -120,9 +124,24 @@ export const DEFAULT_THREE_MODE_TASKS: readonly ThreeModeTask[] = [
   },
 ];
 
+/** Strictly neutral task view passed to solvers; omits ground-truth facts, canaries, and titles. */
+export interface SolverTaskPrompt {
+  readonly id: string;
+  readonly query: string;
+  readonly cutoff_iso: string;
+}
+
+export function toSolverTaskPrompt(task: ThreeModeTask): SolverTaskPrompt {
+  return Object.freeze({
+    id: task.id,
+    query: task.query,
+    cutoff_iso: task.cutoff_utc,
+  });
+}
+
 export interface SolverInput {
   mode: DiagnosticMode;
-  task: ThreeModeTask;
+  task: SolverTaskPrompt;
   hits: readonly NormalizedSearchHit[];
 }
 
@@ -588,7 +607,8 @@ export async function runThreeModeDiagnostic(options: RunThreeModeOptions): Prom
           searchLatencyMs = searchRes.latency_ms;
         }
 
-        const solverOut = await solver({ mode, task, hits });
+        const solverTask = toSolverTaskPrompt(task);
+        const solverOut = await solver({ mode, task: solverTask, hits });
         outcomes.push(evaluateThreeModeOutcome(task, mode, hits, solverOut, searchLatencyMs));
       } catch (err) {
         if (err instanceof RequestBudgetExceededError || err instanceof CassetteMissError || err instanceof MissingApiKeyError) throw err;
@@ -638,17 +658,35 @@ export async function runThreeModeDiagnostic(options: RunThreeModeOptions): Prom
 
   const { mode_summaries, decomposition } = summarizeThreeModeOutcomes(tasks, outcomes, baselineCeiling, solverKind);
 
-  return {
-    generated_at: new Date(nowMs()).toISOString(),
-    dry_run: options.dryRun ?? false,
-    replayed: options.replayed ?? false,
-    solver_kind: solverKind,
-    tasks_count: tasks.length,
-    live_or_exa_backend: liveOrExaBackend,
-    mode_summaries,
-    decomposition,
-    outcomes,
+  const redactReport = (text: string): string => {
+    let out = text;
+    if (options.epochalClient) out = options.epochalClient.redact(out);
+    if (options.exaClient) out = options.exaClient.redact(out);
+    return redactSecrets(out, getConfiguredEnvSecrets());
   };
+
+  return redactJsonStrings(
+    {
+      generated_at: new Date(nowMs()).toISOString(),
+      dry_run: options.dryRun ?? false,
+      replayed: options.replayed ?? false,
+      solver_kind: solverKind,
+      tasks_count: tasks.length,
+      live_or_exa_backend: liveOrExaBackend,
+      mode_summaries,
+      decomposition,
+      outcomes,
+    },
+    redactReport,
+  );
+}
+
+export function serializeThreeModeReport(
+  report: ThreeModeReport,
+  extraSecrets: readonly string[] = [],
+): string {
+  const secrets = [...getConfiguredEnvSecrets(), ...extraSecrets];
+  return serializeRedactedJson(report, (s) => redactSecrets(s, secrets));
 }
 
 function fmtPct(v: number): string {
@@ -660,7 +698,12 @@ function fmtSignedPp(v: number): string {
   return v > 0 ? `+${pp}pp` : `${pp}pp`;
 }
 
-export function renderThreeModeMarkdown(report: ThreeModeReport): string {
+export function renderThreeModeMarkdown(
+  rawReport: ThreeModeReport,
+  extraSecrets: readonly string[] = [],
+): string {
+  const secrets = [...getConfiguredEnvSecrets(), ...extraSecrets];
+  const report = redactJsonStrings(rawReport, (s) => redactSecrets(s, secrets));
   const d = report.decomposition;
   const title = report.dry_run
     ? "# [SYNTHETIC DRY-RUN] Three-Mode Temporal Diagnostic Report"
@@ -735,5 +778,5 @@ export function renderThreeModeMarkdown(report: ThreeModeReport): string {
     );
   }
 
-  return lines.join("\n") + "\n";
+  return redactSecrets(lines.join("\n") + "\n", secrets);
 }

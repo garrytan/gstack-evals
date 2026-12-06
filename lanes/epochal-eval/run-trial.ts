@@ -7,7 +7,10 @@ import {
   EpochalError,
   JsonlCassette,
   RequestBudget,
+  getConfiguredEnvSecrets,
+  redactSecrets,
   resolveAcceptDatetime,
+  serializeRedactedJson,
   type FetchLike,
 } from "./client.ts";
 import {
@@ -429,7 +432,9 @@ function assertNoCassetteOutputCollision(cassettePath: string | null, outDir: st
 }
 
 export async function runCli(argv: readonly string[], deps: RunCliDeps = {}): Promise<{ exitCode: number; summary?: TrialRunSummary }> {
-  const write = deps.stdout ?? ((line: string) => process.stdout.write(line + "\n"));
+  const rawWrite = deps.stdout ?? ((line: string) => process.stdout.write(line + "\n"));
+  let redactOutput = (text: string): string => redactSecrets(text, getConfiguredEnvSecrets());
+  const write = (line: string): void => rawWrite(redactOutput(line));
   const args = parseCliArgs(argv);
 
   if (args.help) {
@@ -516,6 +521,13 @@ export async function runCli(argv: readonly string[], deps: RunCliDeps = {}): Pr
       })
     : undefined;
 
+  redactOutput = (text: string): string => {
+    let out = text;
+    if (epochalClient) out = epochalClient.redact(out);
+    if (exaClient) out = exaClient.redact(out);
+    return redactSecrets(out, getConfiguredEnvSecrets());
+  };
+
   const leakGate = await runLeakGateBenchmark({
     providers: args.providers,
     epochalClient,
@@ -532,8 +544,8 @@ export async function runCli(argv: readonly string[], deps: RunCliDeps = {}): Pr
     mkdirSync(args.outDir, { recursive: true });
     const lgJsonPath = join(args.outDir, "leak-gate.json");
     const lgMdPath = join(args.outDir, "leak-gate.md");
-    writeFileSync(lgJsonPath, JSON.stringify(leakGate, null, 2) + "\n", "utf8");
-    writeFileSync(lgMdPath, renderLeakGateMarkdown(leakGate), "utf8");
+    writeFileSync(lgJsonPath, serializeRedactedJson(leakGate, redactOutput), "utf8");
+    writeFileSync(lgMdPath, redactOutput(renderLeakGateMarkdown(leakGate)), "utf8");
     writtenFiles.push(lgJsonPath, lgMdPath);
   }
 
@@ -555,8 +567,8 @@ export async function runCli(argv: readonly string[], deps: RunCliDeps = {}): Pr
     if (threeMode) {
       const tmJsonPath = join(args.outDir, "three-mode.json");
       const tmMdPath = join(args.outDir, "three-mode.md");
-      writeFileSync(tmJsonPath, JSON.stringify(threeMode, null, 2) + "\n", "utf8");
-      writeFileSync(tmMdPath, renderThreeModeMarkdown(threeMode), "utf8");
+      writeFileSync(tmJsonPath, serializeRedactedJson(threeMode, redactOutput), "utf8");
+      writeFileSync(tmMdPath, redactOutput(renderThreeModeMarkdown(threeMode)), "utf8");
       writtenFiles.push(tmJsonPath, tmMdPath);
     }
 
@@ -572,7 +584,7 @@ export async function runCli(argv: readonly string[], deps: RunCliDeps = {}): Pr
       leak_gate_summaries: leakGate.summaries,
       three_mode_decomposition: threeMode?.decomposition ?? null,
     };
-    writeFileSync(summaryPath, JSON.stringify(summaryPayload, null, 2) + "\n", "utf8");
+    writeFileSync(summaryPath, serializeRedactedJson(summaryPayload, redactOutput), "utf8");
     writtenFiles.push(summaryPath);
   }
 
@@ -611,7 +623,8 @@ if (import.meta.main) {
       process.exit(exitCode);
     },
     (err) => {
-      process.stderr.write(`ERROR: ${err instanceof Error ? err.message : String(err)}\n`);
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      process.stderr.write(`ERROR: ${redactSecrets(rawMsg, getConfiguredEnvSecrets())}\n`);
       process.exit(1);
     },
   );

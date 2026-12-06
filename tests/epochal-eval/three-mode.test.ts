@@ -5,6 +5,8 @@ import {
   DEFAULT_THREE_MODE_TASKS,
   renderThreeModeMarkdown,
   runThreeModeDiagnostic,
+  serializeThreeModeReport,
+  type SolverTaskPrompt,
   type ThreeModeSolver,
   type ThreeModeTask,
 } from "../../lanes/epochal-eval/three-mode.ts";
@@ -192,10 +194,11 @@ describe("3-mode temporal diagnostic", () => {
   });
 
   test("flags parametric saturation when no_search meets or exceeds the 0.75 ceiling", async () => {
+    const memorizedById: Record<string, string> = { t1: "zig", t2: "rollup" };
     const report = await runThreeModeDiagnostic({
       tasks: SAMPLE_TASKS.slice(0, 2),
       nowMs: () => FIXED_NOW,
-      solver: ({ task }) => ({ answer: task.expected_pre_cutoff_facts.join(" "), tool_calls: 0 }),
+      solver: ({ task }) => ({ answer: memorizedById[task.id] ?? "", tool_calls: 0 }),
       timeGatedSearch: async () => ({ hits: [], latency_ms: 10 }),
       liveOrExaSearch: async () => ({ hits: [], latency_ms: 10 }),
     });
@@ -370,5 +373,62 @@ describe("3-mode temporal diagnostic", () => {
     expect(report.decomposition.inflated_by_live_or_exa).toBe(1);
     expect(report.decomposition.inflated_with_observed_leak).toBe(0);
     expect(report.decomposition.flags).not.toContain("future_leak_confirmed");
+  });
+
+  test("passes a strictly neutral solver-facing task struct { id, query, cutoff_iso } omitting ground-truth answer keys", async () => {
+    const receivedTasks: Array<Record<string, unknown>> = [];
+    const solver: ThreeModeSolver = ({ task }) => {
+      const promptTask: SolverTaskPrompt = task;
+      receivedTasks.push(promptTask as unknown as Record<string, unknown>);
+      return { answer: "zig", tool_calls: 0, latency_ms: 1 };
+    };
+
+    const targetTask = DEFAULT_THREE_MODE_TASKS[0];
+    await runThreeModeDiagnostic({
+      tasks: [targetTask],
+      solver,
+      nowMs: () => FIXED_NOW,
+      timeGatedSearch: async () => ({ hits: [], latency_ms: 5 }),
+      liveOrExaSearch: async () => ({ hits: [], latency_ms: 5 }),
+    });
+
+    expect(receivedTasks).toHaveLength(3);
+    for (const seen of receivedTasks) {
+      expect(Object.keys(seen).sort()).toEqual(["cutoff_iso", "id", "query"]);
+      expect(seen.id).toBe(targetTask.id);
+      expect(seen.query).toBe(targetTask.query);
+      expect(seen.cutoff_iso).toBe(targetTask.cutoff_utc);
+      expect(Object.isFrozen(seen)).toBe(true);
+      expect("expected_pre_cutoff_facts" in seen).toBe(false);
+      expect("post_cutoff_canaries" in seen).toBe(false);
+      expect("post_cutoff_urls" in seen).toBe(false);
+      expect("min_pre_cutoff_facts" in seen).toBe(false);
+      expect("title" in seen).toBe(false);
+      expect("category" in seen).toBe(false);
+      expect("cutoff_utc" in seen).toBe(false);
+    }
+  });
+
+  test("redacts reflected credentials from three-mode JSON and Markdown outputs", async () => {
+    const reflectedSecret = "exa-" + "three-mode-reflected-secret-777";
+    const report = await runThreeModeDiagnostic({
+      tasks: SAMPLE_TASKS.slice(0, 1),
+      nowMs: () => FIXED_NOW,
+      solver: ({ mode }) => {
+        if (mode === "time_gated") {
+          throw new Error(`Solver saw reflected secret ${reflectedSecret}`);
+        }
+        return { answer: "zig", tool_calls: 0 };
+      },
+      timeGatedSearch: async () => ({ hits: [], latency_ms: 5 }),
+      liveOrExaSearch: async () => ({ hits: [], latency_ms: 5 }),
+    });
+
+    const json = serializeThreeModeReport(report, [reflectedSecret]);
+    const md = renderThreeModeMarkdown(report, [reflectedSecret]);
+    expect(json).not.toContain(reflectedSecret);
+    expect(md).not.toContain(reflectedSecret);
+    expect(json).toContain("[REDACTED]");
+    expect(md).toContain("[REDACTED]");
   });
 });

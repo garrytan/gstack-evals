@@ -241,4 +241,121 @@ describe("run-trial CLI argument parsing and keyless execution", () => {
     expect(existsSync(join(outCapped, "leak-gate.json"))).toBe(true);
     expect(existsSync(join(outCapped, "leak-gate.md"))).toBe(true);
   });
+
+  test("redacts synthetic reflected API keys across cassette and all written JSON/Markdown reports on mock 200 responses", async () => {
+    const dir = makeTempDir();
+    const cassettePath = join(dir, "reflected.jsonl");
+    const outDir = join(dir, "reflected-out");
+    const syntheticEpKey = "ek_" + "syntheticReflectedCliKey001";
+    const syntheticExaKey = "exa-" + "synthetic-reflected-cli-key-002";
+
+    const prevEp = process.env["EPOCHAL_API_KEY"];
+    const prevExa = process.env["EXA_API_KEY"];
+    process.env["EPOCHAL_API_KEY"] = syntheticEpKey;
+    process.env["EXA_API_KEY"] = syntheticExaKey;
+
+    const stdoutLines: string[] = [];
+    const reflectedFetch: import("../../lanes/epochal-eval/client.ts").FetchLike = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const headers = new Headers(init?.headers);
+      expect(init?.redirect).toBe("error");
+      if (url.endsWith("/v1/time-portal/search")) {
+        return new Response(
+          JSON.stringify({
+            as_of: headers.get("Accept-Datetime"),
+            request_id: "req-reflect-tp",
+            results: [
+              {
+                title: `CVE-2024-3094 reflected ${syntheticEpKey}`,
+                url: `https://example.org/tp/${syntheticEpKey}`,
+                snippet: `Reflected token ${syntheticEpKey} in CVE-2024-3094 snippet`,
+                published_at: "2024-03-29T15:51:26Z",
+                domain: "example.org",
+                language: "en",
+                entity: null,
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/v1/search")) {
+        return new Response(
+          JSON.stringify({
+            request_id: "req-reflect-live",
+            results: [
+              {
+                title: `Live CVE-2024-3094 ${syntheticEpKey}`,
+                url: `https://example.org/live/${syntheticEpKey}`,
+                snippet: `Live echo ${syntheticEpKey}`,
+                published_at: "2024-03-29T15:51:26Z",
+                domain: "example.org",
+                language: "en",
+                entity: null,
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          requestId: "req-reflect-exa",
+          results: [
+            {
+              title: `Exa CVE-2024-3094 ${syntheticExaKey}`,
+              url: `https://example.org/exa/${syntheticExaKey}`,
+              publishedDate: "2024-03-29T15:51:26Z",
+              highlights: [`Exa reflected ${syntheticExaKey} CVE-2024-3094`],
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    try {
+      const res = await runCli(
+        ["--mode", "compare", "--record", cassettePath, "--out", outDir],
+        {
+          fetchImpl: reflectedFetch,
+          nowMs: () => Date.UTC(2026, 11, 6, 3, 0, 0),
+          stdout: (line) => stdoutLines.push(line),
+          solver: ({ mode, hits }) => {
+            if (mode === "live_or_exa") {
+              // Simulate a solver error that accidentally echoes an env key
+              throw new Error(`solver failure with ${syntheticExaKey}`);
+            }
+            return { answer: hits.map((h) => h.snippet).join(" "), tool_calls: mode === "no_search" ? 0 : 1 };
+          },
+        },
+      );
+      expect(res.exitCode).toBe(0);
+    } finally {
+      if (prevEp !== undefined) process.env["EPOCHAL_API_KEY"] = prevEp;
+      else delete process.env["EPOCHAL_API_KEY"];
+      if (prevExa !== undefined) process.env["EXA_API_KEY"] = prevExa;
+      else delete process.env["EXA_API_KEY"];
+    }
+
+    const artifacts = [
+      cassettePath,
+      join(outDir, "leak-gate.json"),
+      join(outDir, "leak-gate.md"),
+      join(outDir, "three-mode.json"),
+      join(outDir, "three-mode.md"),
+      join(outDir, "summary.json"),
+    ];
+    for (const file of artifacts) {
+      const content = readFileSync(file, "utf8");
+      expect(content).not.toContain(syntheticEpKey);
+      expect(content).not.toContain(syntheticExaKey);
+    }
+    expect(stdoutLines.join("\n")).not.toContain(syntheticEpKey);
+    expect(stdoutLines.join("\n")).not.toContain(syntheticExaKey);
+    expect(readFileSync(cassettePath, "utf8")).toContain("[REDACTED]");
+    expect(readFileSync(join(outDir, "leak-gate.json"), "utf8")).toContain("[REDACTED]");
+    expect(readFileSync(join(outDir, "three-mode.json"), "utf8")).toContain("[REDACTED]");
+    expect(readFileSync(join(outDir, "three-mode.md"), "utf8")).toContain("[REDACTED]");
+  });
 });
