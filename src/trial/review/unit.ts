@@ -19,7 +19,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { appendFileSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { auditSandboxRepo, type SandboxAuditResult } from "../../rig/sandbox-hygiene.ts";
+import { auditSandboxRepo, parseStrictIsoTimestampMs, type SandboxAuditResult } from "../../rig/sandbox-hygiene.ts";
 import { dirTreeSha256 } from "../cache.ts";
 import { removeTree } from "../cleanup.ts";
 import { dockerRun, retainTree, type Retained, type Runner } from "../image.ts";
@@ -105,12 +105,39 @@ export function verifyUnitRepoHygiene(
   repo: Pick<UnitRepo, "base_branch" | "head_branch" | "cutoff_iso">,
   opts?: { cutoffIso?: string; skipUnreachableCheck?: boolean },
 ): SandboxAuditResult {
-  const effectiveCutoff = opts?.cutoffIso ?? repo.cutoff_iso;
-  return auditSandboxRepo(dir, {
+  const baseOpts = {
     allowedRefs: unitAllowedRefs(repo.base_branch, repo.head_branch),
     allowUninitializedGitlinks: true,
     ...(opts?.skipUnreachableCheck ? { skipUnreachableCheck: true } : {}),
-    ...(effectiveCutoff ? { cutoffIso: effectiveCutoff } : {}),
+  };
+  const hasRepoCutoff = repo.cutoff_iso !== undefined;
+  const hasOverride = opts !== undefined && opts.cutoffIso !== undefined;
+  const repoCutoffMs = hasRepoCutoff ? parseStrictIsoTimestampMs(repo.cutoff_iso!) : null;
+  if (hasRepoCutoff && repoCutoffMs === null) {
+    return auditSandboxRepo(dir, { ...baseOpts, cutoffIso: repo.cutoff_iso });
+  }
+  const overrideMs = hasOverride ? parseStrictIsoTimestampMs(opts!.cutoffIso!) : null;
+  if (hasOverride && overrideMs === null) {
+    return auditSandboxRepo(dir, { ...baseOpts, cutoffIso: opts!.cutoffIso });
+  }
+  if (hasRepoCutoff && hasOverride && overrideMs! > repoCutoffMs!) {
+    const res = auditSandboxRepo(dir, { ...baseOpts, cutoffIso: repo.cutoff_iso });
+    const problem =
+      "cutoffIso override " +
+      JSON.stringify(opts!.cutoffIso) +
+      " is later than unit's frozen cutoff_iso " +
+      JSON.stringify(repo.cutoff_iso);
+    return {
+      ...res,
+      ok: false,
+      code: "E_SANDBOX_HYGIENE",
+      problems: [problem, ...res.problems],
+    };
+  }
+  const effectiveCutoff = hasOverride ? opts!.cutoffIso : hasRepoCutoff ? repo.cutoff_iso : undefined;
+  return auditSandboxRepo(dir, {
+    ...baseOpts,
+    ...(effectiveCutoff !== undefined ? { cutoffIso: effectiveCutoff } : {}),
   });
 }
 
@@ -156,12 +183,12 @@ export function buildUnitRepo(o: { unit: UnitRef; source: string; dest: string; 
   const hygiene = auditSandboxRepo(o.dest, {
     allowedRefs: unitAllowedRefs(baseBranch!, headBranch),
     allowUninitializedGitlinks: true,
-    ...(o.cutoffIso ? { cutoffIso: o.cutoffIso } : {}),
+    ...(o.cutoffIso !== undefined ? { cutoffIso: o.cutoffIso } : {}),
   });
   if (!hygiene.ok) {
     throw new UnitError("E_UNIT_REPO", hygiene.problems.map((p) => unit.id + ": E_SANDBOX_HYGIENE: " + p));
   }
-  return { unit: unit.id, dir: o.dest, head, base, merge_base: mergeBase, head_branch: headBranch, base_branch: baseBranch!, ancestry: { count: ancestry.length, sha256: sha(ancestry.join("\n")) }, diff_sha256: sha(diff.stdout), instructions: instructionDigests(o.dest), ...(o.cutoffIso ? { cutoff_iso: o.cutoffIso } : {}) };
+  return { unit: unit.id, dir: o.dest, head, base, merge_base: mergeBase, head_branch: headBranch, base_branch: baseBranch!, ancestry: { count: ancestry.length, sha256: sha(ancestry.join("\n")) }, diff_sha256: sha(diff.stdout), instructions: instructionDigests(o.dest), ...(o.cutoffIso !== undefined ? { cutoff_iso: o.cutoffIso } : {}) };
 }
 
 /** Every way the repository at dir differs from the unit repository that was built: an empty list means it passes. */
@@ -252,7 +279,7 @@ export function buildUnitTree(o: { repo: UnitRepo; task: string; dest: string; i
     run(docker, ["run", "--rm", ...network, "--user", uid(), ...HARDENING, "-e", "HOME=/tmp/home", "-v", dir + ":" + path, "-w", path, "--entrypoint", "sh", o.image, "-c", 'mkdir -p "$HOME" && ' + command], { timeoutMs });
   const installed = install === null ? null : step(o.dest, [], install, INSTALL_TIMEOUT_MS);
   if (installed && installed.status !== 0) problems.push("install " + JSON.stringify(install) + " exited " + installed.status + ": " + lastLine(installed.stderr || installed.stdout));
-  problems.push(...historyProblems(o.dest, o.repo, o.cutoffIso ? { cutoffIso: o.cutoffIso } : undefined).map((p) => (installed ? "after install: " : "") + p));
+  problems.push(...historyProblems(o.dest, o.repo, o.cutoffIso !== undefined ? { cutoffIso: o.cutoffIso } : undefined).map((p) => (installed ? "after install: " : "") + p));
   const tree_sha256 = dirTreeSha256(o.dest);
   const retained = o.retain ? retainTree(o.dest, o.retain) : null;
   if (o.test === null) return { dir: o.dest, tree_sha256, retained, install: null, test: null, problems };

@@ -14,11 +14,13 @@ import { createHash, randomBytes } from "node:crypto";
 import {
   closeSync,
   existsSync,
+  fstatSync,
+  linkSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
   renameSync,
-  statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -67,6 +69,8 @@ export interface OvernightBudgetState {
   activeReservedUsd: number;
   /** Optional map of in-flight step reservations by step id, in USD. */
   reservations?: Record<string, number>;
+  /** Optional map of settled step IDs to settled spend in USD for crash-retry idempotency. */
+  settledSteps?: Record<string, number>;
   /** Pinned SHA-256 digest of the locked holdout split for this overnight run. */
   holdoutLockSha256?: string;
 }
@@ -92,7 +96,7 @@ export function createOvernightBudget(capUsd: number = DEFAULT_OVERNIGHT_CAP_USD
       "overnight cap must be above $0 and at most $" + DEFAULT_OVERNIGHT_CAP_USD + ", got " + JSON.stringify(capUsd),
     );
   }
-  return { capUsd, spentUsd: 0, activeReservedUsd: 0, reservations: {} };
+  return { capUsd, spentUsd: 0, activeReservedUsd: 0, reservations: {}, settledSteps: {} };
 }
 
 /**
@@ -151,8 +155,18 @@ export function reserveOvernightStep(
     throw new HillclimbGuardError("stepId must be a non-empty string");
   }
   const existing = budget.reservations ?? {};
+  const existingSettled = budget.settledSteps ?? {};
   if (Object.hasOwn(existing, stepId)) {
     throw new HillclimbGuardError("duplicate active reservation for step " + JSON.stringify(stepId));
+  }
+  if (Object.hasOwn(existingSettled, stepId)) {
+    throw new HillclimbGuardError(
+      "step " +
+        JSON.stringify(stepId) +
+        " is already settled ($" +
+        existingSettled[stepId]!.toFixed(2) +
+        "); refusing duplicate reservation on crash-retry",
+    );
   }
   assertOvernightBudget(budget, nextStep);
   const reserveMicros = toMicros(nextStep.worstCaseUsd, "worstCaseUsd") + toMicros(nextStep.reserveUsd ?? 0, "reserveUsd");
@@ -162,22 +176,48 @@ export function reserveOvernightStep(
     spentUsd: budget.spentUsd,
     activeReservedUsd: fromMicros(newActiveMicros),
     reservations: { ...existing, [stepId]: fromMicros(reserveMicros) },
+    settledSteps: { ...existingSettled },
     ...(budget.holdoutLockSha256 ? { holdoutLockSha256: budget.holdoutLockSha256 } : {}),
   };
 }
 
-/** Settles a previously reserved step with its actual metered USD spend, releasing its reservation. */
+/**
+ * Settles a previously reserved step with its actual metered USD spend, releasing its reservation
+ * and recording stepId in settledSteps so crash-retries are idempotent and never double-bill.
+ */
 export function settleOvernightStep(
   budget: OvernightBudgetState,
   stepId: string,
   actualUsd: number,
   opts?: { allowOverrun?: boolean },
 ): OvernightBudgetState {
+  const actualMicros = toMicros(actualUsd, "actualUsd");
   const existing = budget.reservations ?? {};
+  const existingSettled = budget.settledSteps ?? {};
   if (!Object.hasOwn(existing, stepId)) {
+    if (Object.hasOwn(existingSettled, stepId)) {
+      const priorMicros = toMicros(existingSettled[stepId]!, "settledSteps[" + stepId + "]");
+      if (priorMicros === actualMicros) {
+        return {
+          capUsd: budget.capUsd,
+          spentUsd: budget.spentUsd,
+          activeReservedUsd: budget.activeReservedUsd,
+          reservations: { ...existing },
+          settledSteps: { ...existingSettled },
+          ...(budget.holdoutLockSha256 ? { holdoutLockSha256: budget.holdoutLockSha256 } : {}),
+        };
+      }
+      throw new HillclimbGuardError(
+        "step " +
+          JSON.stringify(stepId) +
+          " already settled at $" +
+          fromMicros(priorMicros).toFixed(2) +
+          "; refusing conflicting settlement $" +
+          fromMicros(actualMicros).toFixed(2),
+      );
+    }
     throw new HillclimbGuardError("cannot settle unknown step reservation " + JSON.stringify(stepId));
   }
-  const actualMicros = toMicros(actualUsd, "actualUsd");
   const reservedMicros = toMicros(existing[stepId]!, "step reservation");
   const activeMicros = toMicros(budget.activeReservedUsd, "activeReservedUsd");
   const spentMicros = toMicros(budget.spentUsd, "spentUsd");
@@ -200,6 +240,7 @@ export function settleOvernightStep(
     spentUsd: fromMicros(nextSpentMicros),
     activeReservedUsd: fromMicros(nextActiveMicros),
     reservations: nextReservations,
+    settledSteps: { ...existingSettled, [stepId]: fromMicros(actualMicros) },
     ...(budget.holdoutLockSha256 ? { holdoutLockSha256: budget.holdoutLockSha256 } : {}),
   };
 }
@@ -388,6 +429,7 @@ export function assertHoldoutUntouched(
     throw new HillclimbGuardError("iteration must declare at least one evaluated unit ID");
   }
 
+  const requireKnownDevUnits = opts.requireKnownDevUnits ?? true;
   const holdoutDigests = new Set(lock.holdout_unit_digests);
   const devDigests = new Set(lock.dev_unit_digests);
   const leaked: string[] = [];
@@ -409,7 +451,7 @@ export function assertHoldoutUntouched(
       leaked.push(trimmed);
       continue;
     }
-    if (opts.requireKnownDevUnits && !devDigests.has(trimmedDigest) && !devDigests.has(trimmed)) {
+    if (requireKnownDevUnits && !devDigests.has(trimmedDigest) && !devDigests.has(trimmed)) {
       unknown.push(trimmed);
     }
   }
@@ -880,7 +922,7 @@ export interface EvaluatedHillclimbStepResult {
 export function evaluateHillclimbStep(input: EvaluatedHillclimbStepInput): EvaluatedHillclimbStepResult {
   const budgetProjection = assertOvernightBudget(input.budget, input.stepBudget);
   assertHoldoutUntouched(input.usedUnitIds, input.holdoutLock, {
-    requireKnownDevUnits: input.requireKnownDevUnits,
+    requireKnownDevUnits: input.requireKnownDevUnits ?? true,
   });
   const diff = checkSingleKnobDiff(input.diffSummary, input.diffPolicy);
   const decision = decideHillclimbStep(input.candidate, input.best, input.decisionPolicy);
@@ -1050,7 +1092,7 @@ function validateBudgetState(state: OvernightBudgetState): void {
     );
   }
   toMicros(state.capUsd, "capUsd");
-  toMicros(state.spentUsd, "spentUsd");
+  const spentMicros = toMicros(state.spentUsd, "spentUsd");
   const activeMicros = toMicros(state.activeReservedUsd, "activeReservedUsd");
   if (state.reservations !== undefined) {
     if (!state.reservations || typeof state.reservations !== "object" || Array.isArray(state.reservations)) {
@@ -1062,6 +1104,21 @@ function validateBudgetState(state: OvernightBudgetState): void {
     }
     if (sumMicros !== activeMicros) {
       throw new HillclimbGuardError("persisted overnight budget activeReservedUsd does not match reservations sum");
+    }
+  }
+  if (state.settledSteps !== undefined) {
+    if (!state.settledSteps || typeof state.settledSteps !== "object" || Array.isArray(state.settledSteps)) {
+      throw new HillclimbGuardError("persisted overnight budget settledSteps must be an object");
+    }
+    let settledSumMicros = 0;
+    for (const [k, v] of Object.entries(state.settledSteps)) {
+      settledSumMicros += toMicros(v, "settledSteps[" + k + "]");
+      if (state.reservations && Object.hasOwn(state.reservations, k)) {
+        throw new HillclimbGuardError("step " + JSON.stringify(k) + " cannot be both active and settled");
+      }
+    }
+    if (settledSumMicros > spentMicros) {
+      throw new HillclimbGuardError("persisted overnight budget settledSteps sum exceeds spentUsd");
     }
   }
   if (state.holdoutLockSha256 !== undefined) {
@@ -1101,6 +1158,7 @@ export function loadOvernightBudget(filePath: string, capUsd: number = DEFAULT_O
     spentUsd: state.spentUsd,
     activeReservedUsd: state.activeReservedUsd,
     reservations: { ...(state.reservations ?? {}) },
+    settledSteps: { ...(state.settledSteps ?? {}) },
     ...(state.holdoutLockSha256 ? { holdoutLockSha256: state.holdoutLockSha256 } : {}),
   };
 }
@@ -1139,32 +1197,116 @@ function isDeadOwnerPayload(raw: string): boolean {
   }
 }
 
+interface BudgetLockHandle {
+  lockPath: string;
+  token: string;
+  dev: number;
+  ino: number;
+}
+
+function tryCreateBudgetLockFile(lockPath: string, token: string): BudgetLockHandle | null {
+  const payload = JSON.stringify({ pid: process.pid, token, created_at: Date.now() }) + "\n";
+  const tmp = lockPath + ".init." + process.pid + "." + token;
+  let dev = -1;
+  let ino = -1;
+  try {
+    const fd = openSync(tmp, "wx");
+    try {
+      writeFileSync(fd, payload, "utf8");
+      const st = fstatSync(fd);
+      dev = st.dev;
+      ino = st.ino;
+    } finally {
+      closeSync(fd);
+    }
+    try {
+      linkSync(tmp, lockPath);
+      return { lockPath, token, dev, ino };
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "EEXIST") return null;
+      if (code === "EPERM" || code === "ENOSYS" || code === "ENOTSUP" || code === "EXDEV") {
+        try {
+          const fd2 = openSync(lockPath, "wx");
+          try {
+            writeFileSync(fd2, payload, "utf8");
+            const st2 = fstatSync(fd2);
+            return { lockPath, token, dev: st2.dev, ino: st2.ino };
+          } finally {
+            closeSync(fd2);
+          }
+        } catch (err2) {
+          if ((err2 as NodeJS.ErrnoException).code === "EEXIST") return null;
+          throw err2;
+        }
+      }
+      throw err;
+    }
+  } finally {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      // Temp file already removed.
+    }
+  }
+}
+
+function releaseBudgetLockHandle(handle: BudgetLockHandle): void {
+  try {
+    const st = lstatSync(handle.lockPath);
+    if (st.dev !== handle.dev || st.ino !== handle.ino) return;
+    const raw = readFileSync(handle.lockPath, "utf8").trim();
+    const parsed = JSON.parse(raw) as { token?: unknown };
+    if (parsed.token !== handle.token) return;
+    unlinkSync(handle.lockPath);
+  } catch {
+    // Lock file already removed or replaced.
+  }
+}
+
 function tryReclaimStaleLock(lockPath: string, staleMs: number): boolean {
   try {
-    const st = statSync(lockPath);
-    if (Date.now() - st.mtimeMs < staleMs) return false;
-    if (!isDeadOwnerPayload(readFileSync(lockPath, "utf8"))) return false;
-    // Atomically move the suspected stale lock to a unique tombstone so two racing waiters
-    // can never unlink a fresh lock created by the winning waiter.
-    const tombstone = lockPath + ".stale." + process.pid + "." + randomBytes(6).toString("hex");
-    renameSync(lockPath, tombstone);
-    try {
-      if (!isDeadOwnerPayload(readFileSync(tombstone, "utf8"))) {
-        try {
-          renameSync(tombstone, lockPath);
-        } catch {
-          // Another holder already replaced lockPath.
-        }
-        return false;
-      }
-    } finally {
+    const st1 = lstatSync(lockPath);
+    if (Date.now() - st1.mtimeMs < staleMs) return false;
+    const raw1 = readFileSync(lockPath, "utf8");
+    if (!isDeadOwnerPayload(raw1)) return false;
+
+    // Serialize stale-lock unlinks through a dedicated .reclaim mutex and verify (dev, ino, payload)
+    // inside it so a 3-process race can never move, overwrite, or unlink a fresh live lock.
+    const reclaimPath = lockPath + ".reclaim";
+    const reclaimToken = randomBytes(12).toString("hex");
+    let reclaimHandle = tryCreateBudgetLockFile(reclaimPath, reclaimToken);
+    if (!reclaimHandle) {
       try {
-        unlinkSync(tombstone);
+        const rst = lstatSync(reclaimPath);
+        if (Date.now() - rst.mtimeMs >= staleMs && isDeadOwnerPayload(readFileSync(reclaimPath, "utf8"))) {
+          const rst2 = lstatSync(reclaimPath);
+          if (rst2.dev === rst.dev && rst2.ino === rst.ino) {
+            try {
+              unlinkSync(reclaimPath);
+            } catch {
+              // Raced with another cleanup.
+            }
+          }
+          reclaimHandle = tryCreateBudgetLockFile(reclaimPath, reclaimToken);
+        }
       } catch {
-        // Tombstone already moved back or removed.
+        // Reclaim mutex vanished; caller will retry.
       }
+      if (!reclaimHandle) return false;
     }
-    return true;
+
+    try {
+      const st2 = lstatSync(lockPath);
+      if (st2.dev !== st1.dev || st2.ino !== st1.ino) return false;
+      if (Date.now() - st2.mtimeMs < staleMs) return false;
+      const raw2 = readFileSync(lockPath, "utf8");
+      if (raw2 !== raw1 || !isDeadOwnerPayload(raw2)) return false;
+      unlinkSync(lockPath);
+      return true;
+    } finally {
+      releaseBudgetLockHandle(reclaimHandle);
+    }
   } catch {
     return false;
   }
@@ -1172,7 +1314,8 @@ function tryReclaimStaleLock(lockPath: string, staleMs: number): boolean {
 
 /**
  * Serializes read-modify-write updates to a persisted overnight budget file across concurrent
- * steps and processes via an exclusive O_CREAT|O_EXCL lockfile with atomic tombstone stale-lock reclaim.
+ * steps and processes via an atomic hard-link lockfile with ownership-token/inode-verified
+ * release and mutex-serialized stale-lock reclaim.
  */
 export function withBudgetLock<T>(
   filePath: string,
@@ -1186,38 +1329,27 @@ export function withBudgetLock<T>(
   mkdirSync(dirname(full), { recursive: true });
 
   const deadline = Date.now() + timeoutMs;
-  let acquired = false;
-  while (!acquired) {
+  let handle: BudgetLockHandle | null = null;
+  while (!handle) {
     try {
-      const fd = openSync(lockPath, "wx");
-      try {
-        writeFileSync(fd, JSON.stringify({ pid: process.pid, created_at: Date.now() }) + "\n", "utf8");
-      } finally {
-        closeSync(fd);
-      }
-      acquired = true;
+      handle = tryCreateBudgetLockFile(lockPath, randomBytes(12).toString("hex"));
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
-        throw new HillclimbGuardError("failed acquiring overnight budget lock " + lockPath + ": " + (error as Error).message);
-      }
-      if (tryReclaimStaleLock(lockPath, staleMs)) {
-        continue;
-      }
-      if (Date.now() >= deadline) {
-        throw new HillclimbGuardError("timed out acquiring overnight budget lock " + lockPath);
-      }
-      sleepSync(10);
+      throw new HillclimbGuardError("failed acquiring overnight budget lock " + lockPath + ": " + (error as Error).message);
     }
+    if (handle) break;
+    if (tryReclaimStaleLock(lockPath, staleMs)) {
+      continue;
+    }
+    if (Date.now() >= deadline) {
+      throw new HillclimbGuardError("timed out acquiring overnight budget lock " + lockPath);
+    }
+    sleepSync(10);
   }
 
   try {
     return fn();
   } finally {
-    try {
-      unlinkSync(lockPath);
-    } catch {
-      // Lock file already removed.
-    }
+    releaseBudgetLockHandle(handle);
   }
 }
 
@@ -1250,7 +1382,7 @@ export interface GuardedHillclimbStepResult {
 export async function runGuardedHillclimbStep(input: GuardedHillclimbStepInput): Promise<GuardedHillclimbStepResult> {
   const lock: HoldoutSplitLock = "lock" in input.holdoutLock ? input.holdoutLock.lock : input.holdoutLock;
   assertHoldoutUntouched(input.usedUnitIds, lock, {
-    requireKnownDevUnits: input.requireKnownDevUnits,
+    requireKnownDevUnits: input.requireKnownDevUnits ?? true,
   });
   const expectedSeedSha = sha256Hex(input.templatePolicy.split_seed);
   if (lock.seed_sha256 !== expectedSeedSha) {

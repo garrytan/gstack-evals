@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "loop_id": "review-false-blocker-hillclimb",
-  "notes": "Guarded single-knob hill-climber template targeting /review false-blocker reduction from the 0.63/PR baseline (wiki/board/2026-12-05-review-5088-heldout-confirmation-results/README.md) toward <=0.20/PR while holding Recall@minP>=0.5, mean cost/PR (+20% guardrail), and p95 latency (+20% guardrail). Run this template exclusively through src/workbench/hillclimb.ts (loadHillclimbTemplate + runGuardedHillclimbStep with a persistent overnight budget file capped at $150, SHA-256 30% holdout lock, single-knob diff guard, and strict multi-metric auto-revert); bare gstack-evals compare open/try does not consume the hillclimb block on its own. Cap the underlying ledger item at <=$150 as defense-in-depth, keep baseline_seeding at per-arm and per_try_cap_usd at $50 (three steady-state tries on 14 dev units, 70% dev / 30% locked holdout out of 20 units, MDD 0.225 <= 0.25 at SD 0.30), and replace every FILL value outside this repository before execution.",
+  "notes": "Guarded single-knob hill-climber template targeting /review false-blocker reduction from the 0.63/PR baseline (wiki/board/2026-12-05-review-5088-heldout-confirmation-results/README.md) toward <=0.20/PR while holding Recall@minP>=0.5, mean cost/PR (+20% guardrail), and p95 latency (+20% guardrail). openLoop validates the hillclimb policy block fail-closed, bare runTry refuses unguarded execution, and runHillclimbTry in src/workbench/ops.ts routes tries through runGuardedHillclimbStep (persistent <=$150 overnight budget, SHA-256 30% holdout lock, single-knob diff guard, and strict multi-metric auto-revert). Budget sizing on 14 dev units (70% dev / 30% locked holdout out of 20 units, MDD 0.225 <= 0.25 at SD 0.30) with baseline_seeding per-arm, per_try_cap_usd $35, session_allowance_usd $3.50, and smoke_session_usd $2.20 (#535 measured $2.22/PR on <=300L candidate PRs and $0.63/PR on none-p1): cold-start try 0 baseline seeding is $112 worst case ($7 smoke + 3 x $35 per-arm grid leases; $96.80 expected) and each steady-state candidate hill-climb step is $35 worst case ($33 expected), so cold-start seeding plus 1 hill-climb step fits at $147 worst case ($129.80 expected) strictly within the $150 overnight cap, and warm-cache runs fit up to 4 steady-state steps ($140 worst case). Cap the underlying ledger item at <=$150 as defense-in-depth and replace every FILL value outside this repository before execution.",
   "skill": {
     "name": "review",
     "repo": "garrytan/gstack",
@@ -69,9 +69,9 @@
     "min_rate": 0.5
   },
   "trials_per_task": 1,
-  "per_try_cap_usd": 50,
-  "session_allowance_usd": 4,
-  "smoke_session_usd": 3,
+  "per_try_cap_usd": 35,
+  "session_allowance_usd": 3.5,
+  "smoke_session_usd": 2.2,
   "try_hours": 8,
   "baseline_seeding": "per-arm",
   "ledger": {
@@ -85,6 +85,14 @@
   "hillclimb": {
     "target": "review-false-blocker-reduction",
     "overnight_cap_usd": 150,
+    "budget_plan": {
+      "baseline_seeding_worst_usd": 112,
+      "baseline_seeding_expected_usd": 96.8,
+      "steady_state_step_cap_usd": 35,
+      "cold_start_plus_one_step_worst_usd": 147,
+      "warm_cache_max_steps_worst": 4,
+      "overnight_cap_usd": 150
+    },
     "holdout_fraction": 0.3,
     "split_seed": "FILL: private split seed held outside the repository",
     "baseline_reference": {

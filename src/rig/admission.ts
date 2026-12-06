@@ -40,9 +40,12 @@ export interface ProbeResult {
   detail: string;
 }
 
+/** Host-side keyless R6 probes included in the trial proof set alongside container agentProbes. */
+export const HOST_TRIAL_PROBES: readonly string[] = ["r6.workflows", "r6.sandbox-hygiene"];
+
 /** The probes each proof set needs, every one passing, in a green admission record (src/rig/rig-probes.ts runs them). */
 export const REQUIRED_PROBES: Record<ProofKind, readonly string[]> = {
-  trial: ["r5.proxy", "r5.outside", "r5.dns", "r5.gateway", "r5.sockets", "r5.keys", "r6.mounts", "r6.env", "r6.canary", "r6.history", "r6.workflows"],
+  trial: ["r5.proxy", "r5.outside", "r5.dns", "r5.gateway", "r5.sockets", "r5.keys", "r6.mounts", "r6.env", "r6.canary", "r6.history", "r6.workflows", "r6.sandbox-hygiene"],
   direct: ["replay.fake-upstream"],
 };
 export const ADMISSION_TTL_MS = 24 * 60 * 60 * 1000;

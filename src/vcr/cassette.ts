@@ -10,7 +10,7 @@
 // - Response headers pass through an explicit allowlist (with secret headers always denied),
 //   preserving status, allowlisted headers, body, latency_ms, and optional cost_usd.
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 
 export type VcrMode = "off" | "record" | "replay";
@@ -101,8 +101,10 @@ const SENSITIVE_KEY_PATTERN =
 const RAW_SECRET_HEADER_LINE =
   /(^|[\r\n])([ \t]*(?:authorization|proxy-authorization|x-api-key|cookie|set-cookie)[ \t]*:[ \t]*)[^\r\n]*/gi;
 
-const ISO_WITH_TZ = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+const ISO_WITH_TZ =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|([+-])(\d{2}):(\d{2}))$/;
 const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
+const INTEGER_LEXEME = /^-?(?:0|[1-9]\d*)$/;
 
 export interface VcrMissDetails {
   tool: string;
@@ -137,9 +139,11 @@ export interface VcrRequest {
   accept_datetime?: string | null;
 }
 
+export type VcrHeadersInput = Record<string, string> | Headers | readonly (readonly [string, string])[];
+
 export interface VcrResponse {
   status: number;
-  headers?: Record<string, string>;
+  headers?: VcrHeadersInput;
   body: unknown;
   latency_ms?: number;
   cost_usd?: number;
@@ -201,9 +205,189 @@ export function isSensitiveKey(name: string): boolean {
   return SENSITIVE_KEY_PATTERN.test(lower) || SENSITIVE_KEY_PATTERN.test(snake);
 }
 
+/** Returns true when a URL/form/URLSearchParams query parameter name carries a credential (including bare `key`). */
+export function isSensitiveQueryParam(name: string): boolean {
+  return name.trim().toLowerCase() === "key" || isSensitiveKey(name);
+}
+
+class RawJsonNumber {
+  constructor(readonly raw: string) {}
+}
+
+/**
+ * RFC-8259 JSON parser that preserves exact numeric lexemes for integers outside IEEE-754 safe
+ * integer precision (> 2^53 - 1 or < -(2^53 - 1)) and non-finite magnitudes so scrubbing or
+ * canonicalizing JSON-string payloads never corrupts large numeric IDs.
+ */
+function parseJsonPreservingLargeInts(text: string): unknown {
+  let pos = 0;
+  const len = text.length;
+  const MAX_DEPTH = 512;
+
+  const skipWs = (): void => {
+    while (pos < len) {
+      const code = text.charCodeAt(pos);
+      if (code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d) pos++;
+      else break;
+    }
+  };
+
+  const parseString = (): string => {
+    const start = pos;
+    if (text.charCodeAt(pos) !== 0x22) throw new SyntaxError("expected string");
+    pos++;
+    while (pos < len) {
+      const code = text.charCodeAt(pos);
+      if (code === 0x22) {
+        pos++;
+        return JSON.parse(text.slice(start, pos)) as string;
+      }
+      if (code === 0x5c) {
+        pos += 2;
+        continue;
+      }
+      if (code < 0x20) throw new SyntaxError("unescaped control character in JSON string");
+      pos++;
+    }
+    throw new SyntaxError("unterminated JSON string");
+  };
+
+  const parseNumber = (): number | RawJsonNumber => {
+    const start = pos;
+    if (text.charCodeAt(pos) === 0x2d) pos++;
+    if (pos >= len) throw new SyntaxError("unexpected end of JSON number");
+    if (text.charCodeAt(pos) === 0x30) {
+      pos++;
+    } else if (text.charCodeAt(pos) >= 0x31 && text.charCodeAt(pos) <= 0x39) {
+      pos++;
+      while (pos < len && text.charCodeAt(pos) >= 0x30 && text.charCodeAt(pos) <= 0x39) pos++;
+    } else {
+      throw new SyntaxError("invalid JSON number");
+    }
+    if (pos < len && text.charCodeAt(pos) === 0x2e) {
+      pos++;
+      if (pos >= len || text.charCodeAt(pos) < 0x30 || text.charCodeAt(pos) > 0x39) {
+        throw new SyntaxError("invalid JSON fraction");
+      }
+      while (pos < len && text.charCodeAt(pos) >= 0x30 && text.charCodeAt(pos) <= 0x39) pos++;
+    }
+    if (pos < len && (text.charCodeAt(pos) === 0x65 || text.charCodeAt(pos) === 0x45)) {
+      pos++;
+      if (pos < len && (text.charCodeAt(pos) === 0x2b || text.charCodeAt(pos) === 0x2d)) pos++;
+      if (pos >= len || text.charCodeAt(pos) < 0x30 || text.charCodeAt(pos) > 0x39) {
+        throw new SyntaxError("invalid JSON exponent");
+      }
+      while (pos < len && text.charCodeAt(pos) >= 0x30 && text.charCodeAt(pos) <= 0x39) pos++;
+    }
+    const raw = text.slice(start, pos);
+    const num = Number(raw);
+    if (INTEGER_LEXEME.test(raw)) {
+      if (!Number.isSafeInteger(num) || String(num) !== raw) {
+        return new RawJsonNumber(raw);
+      }
+      return num;
+    }
+    if (!Number.isFinite(num)) {
+      return new RawJsonNumber(raw);
+    }
+    return num;
+  };
+
+  const parseValue = (depth: number): unknown => {
+    if (depth > MAX_DEPTH) throw new RangeError("JSON nesting depth exceeded");
+    skipWs();
+    if (pos >= len) throw new SyntaxError("unexpected end of JSON");
+    const ch = text.charCodeAt(pos);
+    if (ch === 0x7b) {
+      pos++;
+      const obj: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+      skipWs();
+      if (pos < len && text.charCodeAt(pos) === 0x7d) {
+        pos++;
+        return obj;
+      }
+      while (true) {
+        skipWs();
+        const key = parseString();
+        skipWs();
+        if (pos >= len || text.charCodeAt(pos) !== 0x3a) throw new SyntaxError("expected ':'");
+        pos++;
+        obj[key] = parseValue(depth + 1);
+        skipWs();
+        if (pos >= len) throw new SyntaxError("unterminated JSON object");
+        const next = text.charCodeAt(pos);
+        if (next === 0x7d) {
+          pos++;
+          return obj;
+        }
+        if (next !== 0x2c) throw new SyntaxError("expected ',' or '}'");
+        pos++;
+      }
+    }
+    if (ch === 0x5b) {
+      pos++;
+      const arr: unknown[] = [];
+      skipWs();
+      if (pos < len && text.charCodeAt(pos) === 0x5d) {
+        pos++;
+        return arr;
+      }
+      while (true) {
+        arr.push(parseValue(depth + 1));
+        skipWs();
+        if (pos >= len) throw new SyntaxError("unterminated JSON array");
+        const next = text.charCodeAt(pos);
+        if (next === 0x5d) {
+          pos++;
+          return arr;
+        }
+        if (next !== 0x2c) throw new SyntaxError("expected ',' or ']'");
+        pos++;
+      }
+    }
+    if (ch === 0x22) return parseString();
+    if (ch === 0x74 && text.startsWith("true", pos)) {
+      pos += 4;
+      return true;
+    }
+    if (ch === 0x66 && text.startsWith("false", pos)) {
+      pos += 5;
+      return false;
+    }
+    if (ch === 0x6e && text.startsWith("null", pos)) {
+      pos += 4;
+      return null;
+    }
+    if (ch === 0x2d || (ch >= 0x30 && ch <= 0x39)) return parseNumber();
+    throw new SyntaxError("unexpected JSON token at " + pos);
+  };
+
+  const result = parseValue(0);
+  skipWs();
+  if (pos !== len) throw new SyntaxError("trailing data after JSON value");
+  return result;
+}
+
+function stringifyPreservingRawNumbers(value: unknown): string {
+  if (value instanceof RawJsonNumber) return value.raw;
+  if (value === null || value === undefined) return "null";
+  if (typeof value === "bigint") return value.toString();
+  if (typeof value === "number") return Number.isFinite(value) ? JSON.stringify(value) : "null";
+  if (typeof value === "boolean" || typeof value === "string") return JSON.stringify(value);
+  if (Array.isArray(value)) return "[" + value.map(stringifyPreservingRawNumbers).join(",") + "]";
+  if (typeof value === "object") {
+    const obj = value as Record<string, unknown>;
+    const keys = Object.keys(obj).filter((k) => obj[k] !== undefined);
+    return "{" + keys.map((k) => JSON.stringify(k) + ":" + stringifyPreservingRawNumbers(obj[k])).join(",") + "}";
+  }
+  return JSON.stringify(String(value));
+}
+
 /** Deterministic canonical JSON string with sorted object keys. */
 export function canonicalJson(value: unknown): string {
+  if (value instanceof RawJsonNumber) return value.raw;
   if (value === null || value === undefined) return "null";
+  if (typeof value === "bigint") return JSON.stringify(value.toString());
   if (typeof value === "number") return Number.isFinite(value) ? JSON.stringify(value) : "null";
   if (typeof value === "boolean" || typeof value === "string") return JSON.stringify(value);
   if (Array.isArray(value)) return "[" + value.map(canonicalJson).join(",") + "]";
@@ -215,6 +399,50 @@ export function canonicalJson(value: unknown): string {
     return "{" + keys.map((k) => JSON.stringify(k) + ":" + canonicalJson(obj[k])).join(",") + "}";
   }
   return JSON.stringify(String(value));
+}
+
+function isHeaderContainerKey(key: string): boolean {
+  const lower = key.trim().toLowerCase();
+  return lower === "headers" || lower.endsWith("_headers") || lower.endsWith("-headers") || lower.endsWith("headers");
+}
+
+function isHeaderTupleArray(value: readonly unknown[]): value is ReadonlyArray<readonly [string, unknown]> {
+  return value.every((item) => Array.isArray(item) && item.length === 2 && typeof item[0] === "string");
+}
+
+function normalizeHeaderEntries(
+  entries: Iterable<readonly [string, unknown]>,
+  sortQueryParams: boolean,
+): { value: Record<string, unknown>; changed: boolean } {
+  const acc = new Map<string, unknown>();
+  let changed = false;
+  for (const [rawKey, rawVal] of entries) {
+    if (rawVal === undefined) continue;
+    const key = rawKey.trim().toLowerCase();
+    if (!key || isSensitiveKey(rawKey) || isSensitiveKey(key)) {
+      changed = true;
+      continue;
+    }
+    const child =
+      typeof rawVal === "string"
+        ? scrubStringValue(rawVal, sortQueryParams)
+        : scrubValueTracked(rawVal, { lowercaseKeys: false, sortQueryParams });
+    if (child.changed) changed = true;
+    if (acc.has(key)) {
+      const prev = acc.get(key);
+      if (typeof prev === "string" && typeof child.value === "string") {
+        acc.set(key, prev + ", " + child.value);
+      } else {
+        acc.set(key, child.value);
+      }
+    } else {
+      acc.set(key, child.value);
+    }
+  }
+  const sortedKeys = [...acc.keys()].sort();
+  const out: Record<string, unknown> = {};
+  for (const k of sortedKeys) out[k] = acc.get(k);
+  return { value: out, changed };
 }
 
 function scrubStringValue(value: string, sortQueryParams: boolean): { value: string; changed: boolean } {
@@ -231,8 +459,7 @@ function scrubStringValue(value: string, sortQueryParams: boolean): { value: str
         urlSecretRemoved = true;
       }
       for (const [k, v] of url.searchParams.entries()) {
-        const lk = k.trim().toLowerCase();
-        if (lk === "key" || isSensitiveKey(k)) {
+        if (isSensitiveQueryParam(k)) {
           urlSecretRemoved = true;
           continue;
         }
@@ -255,11 +482,14 @@ function scrubStringValue(value: string, sortQueryParams: boolean): { value: str
   const trimmed = out.trim();
   if ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]"))) {
     try {
-      const parsed = JSON.parse(trimmed);
+      const parsed = parseJsonPreservingLargeInts(trimmed);
       if (parsed && typeof parsed === "object") {
         const scrubbed = scrubValueTracked(parsed, { lowercaseKeys: false, sortQueryParams });
         if (scrubbed.changed || sortQueryParams) {
-          return { value: JSON.stringify(scrubbed.value), changed: scrubbed.changed || secretChanged };
+          return {
+            value: stringifyPreservingRawNumbers(scrubbed.value),
+            changed: scrubbed.changed || secretChanged,
+          };
         }
         return { value: out, changed: secretChanged };
       }
@@ -272,7 +502,7 @@ function scrubStringValue(value: string, sortQueryParams: boolean): { value: str
     const kept: Array<[string, string]> = [];
     let removed = false;
     for (const [k, v] of params.entries()) {
-      if (isSensitiveKey(k)) {
+      if (isSensitiveQueryParam(k)) {
         removed = true;
         continue;
       }
@@ -295,18 +525,23 @@ function scrubValueTracked(
   value: unknown,
   opts: { lowercaseKeys: boolean; sortQueryParams: boolean },
 ): { value: unknown; changed: boolean } {
+  if (value instanceof RawJsonNumber) return { value, changed: false };
   if (value === null || value === undefined) return { value: null, changed: false };
   if (typeof value === "string") return scrubStringValue(value, opts.sortQueryParams);
+  if (typeof value === "bigint") return { value: value.toString(), changed: false };
   if (typeof value === "number") return { value: Number.isFinite(value) ? value : null, changed: false };
   if (typeof value === "boolean") return { value, changed: false };
   if (value instanceof URL) {
     return scrubStringValue(value.toString(), opts.sortQueryParams);
   }
+  if (value instanceof Headers) {
+    return normalizeHeaderEntries(value.entries(), opts.sortQueryParams);
+  }
   if (value instanceof URLSearchParams) {
     const kept: Array<[string, string]> = [];
     let removed = false;
     for (const [k, v] of value.entries()) {
-      if (isSensitiveKey(k)) {
+      if (isSensitiveQueryParam(k)) {
         removed = true;
         continue;
       }
@@ -320,16 +555,27 @@ function scrubValueTracked(
     return { value: rebuilt.toString(), changed: removed };
   }
   if (Array.isArray(value)) {
+    if (opts.lowercaseKeys && isHeaderTupleArray(value)) {
+      return normalizeHeaderEntries(value, opts.sortQueryParams);
+    }
     let changed = false;
-    const items = value.map((item) => {
+    const items: unknown[] = [];
+    for (const item of value) {
+      if (opts.lowercaseKeys && Array.isArray(item) && item.length === 2 && typeof item[0] === "string" && isSensitiveKey(item[0])) {
+        changed = true;
+        continue;
+      }
       const child = scrubValueTracked(item, { lowercaseKeys: false, sortQueryParams: opts.sortQueryParams });
       if (child.changed) changed = true;
-      return child.value;
-    });
+      items.push(child.value);
+    }
     return { value: items, changed };
   }
   if (typeof value === "object") {
     const src = value as Record<string, unknown>;
+    if (opts.lowercaseKeys) {
+      return normalizeHeaderEntries(Object.entries(src), opts.sortQueryParams);
+    }
     const pairs: Array<[string, unknown]> = [];
     let changed = false;
     for (const rawKey of Object.keys(src)) {
@@ -339,12 +585,8 @@ function scrubValueTracked(
         changed = true;
         continue;
       }
-      const key = opts.lowercaseKeys ? rawKey.toLowerCase() : rawKey;
-      if (isSensitiveKey(key)) {
-        changed = true;
-        continue;
-      }
-      const childLowercase = key.toLowerCase() === "headers";
+      const key = rawKey;
+      const childLowercase = isHeaderContainerKey(key);
       const child = scrubValueTracked(v, { lowercaseKeys: childLowercase, sortQueryParams: opts.sortQueryParams });
       if (child.changed) changed = true;
       pairs.push([key, child.value]);
@@ -371,22 +613,39 @@ export function normalizeVcrRequest(input: unknown): unknown {
   return scrubValue(input, { lowercaseKeys: false, sortQueryParams: true });
 }
 
+function iterHeaderPairs(headers: VcrHeadersInput | undefined): Array<[string, string]> {
+  if (!headers) return [];
+  if (headers instanceof Headers) {
+    return [...headers.entries()];
+  }
+  if (Array.isArray(headers)) {
+    const out: Array<[string, string]> = [];
+    for (const pair of headers) {
+      if (Array.isArray(pair) && pair.length >= 2) {
+        out.push([String(pair[0]), String(pair[1])]);
+      }
+    }
+    return out;
+  }
+  return Object.entries(headers).map(([k, v]) => [k, String(v)]);
+}
+
 /** Filters response headers through the allowlist while unconditionally denying all secret headers. */
 export function filterAllowedHeaders(
-  headers: Record<string, string> | undefined,
+  headers: VcrHeadersInput | undefined,
   allowlist: readonly string[] = DEFAULT_ALLOWED_RESPONSE_HEADERS,
 ): Record<string, string> {
   if (!headers) return {};
   const allowed = new Set(allowlist.map((h) => h.trim().toLowerCase()).filter((h) => h && !isSensitiveKey(h)));
-  const entries: Array<[string, string]> = [];
-  for (const [rawKey, rawValue] of Object.entries(headers)) {
+  const acc = new Map<string, string>();
+  for (const [rawKey, rawValue] of iterHeaderPairs(headers)) {
     const key = rawKey.trim().toLowerCase();
-    if (!key || isSensitiveKey(key) || !allowed.has(key)) continue;
-    entries.push([key, scrubStringValue(String(rawValue), false).value]);
+    if (!key || isSensitiveKey(rawKey) || isSensitiveKey(key) || !allowed.has(key)) continue;
+    const val = scrubStringValue(String(rawValue), false).value;
+    acc.set(key, acc.has(key) ? acc.get(key)! + ", " + val : val);
   }
-  entries.sort((a, b) => a[0].localeCompare(b[0]));
   const out: Record<string, string> = {};
-  for (const [k, v] of entries) out[k] = v;
+  for (const k of [...acc.keys()].sort()) out[k] = acc.get(k)!;
   return out;
 }
 
@@ -402,10 +661,39 @@ export function normalizeAcceptDatetime(value: string | null | undefined): strin
     }
     return trimmed;
   }
-  if (!ISO_WITH_TZ.test(trimmed)) {
+  const m = ISO_WITH_TZ.exec(trimmed);
+  if (!m) {
     throw new Error("invalid accept_datetime " + JSON.stringify(value) + " (expected YYYY-MM-DD or ISO-8601 with Z/offset)");
   }
-  const ms = Date.parse(trimmed);
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+  const second = Number(m[6]);
+  const fracRaw = m[7];
+  const tz = m[8]!;
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+    throw new Error("invalid accept_datetime date or time: " + JSON.stringify(value));
+  }
+  let tzOffsetMs = 0;
+  if (tz !== "Z") {
+    const sign = m[9] === "+" ? 1 : -1;
+    const tzHour = Number(m[10]);
+    const tzMin = Number(m[11]);
+    if (tzHour > 23 || tzMin > 59) {
+      throw new Error("invalid accept_datetime timezone offset: " + JSON.stringify(value));
+    }
+    tzOffsetMs = sign * (tzHour * 60 + tzMin) * 60_000;
+  }
+  const fracMs = fracRaw ? Number(fracRaw.padEnd(3, "0").slice(0, 3)) : 0;
+  const d = new Date(0);
+  d.setUTCFullYear(year, month - 1, day);
+  d.setUTCHours(hour, minute, second, fracMs);
+  if (d.getUTCFullYear() !== year || d.getUTCMonth() !== month - 1 || d.getUTCDate() !== day) {
+    throw new Error("invalid accept_datetime calendar date: " + JSON.stringify(value));
+  }
+  const ms = d.getTime() - tzOffsetMs;
   if (!Number.isFinite(ms)) throw new Error("unparseable accept_datetime: " + JSON.stringify(value));
   return new Date(ms).toISOString();
 }
@@ -526,34 +814,133 @@ function vcrSleepSync(ms: number): void {
   Atomics.wait(VCR_SLEEP_BUFFER, 0, 0, Math.max(1, ms));
 }
 
+interface LockHandle {
+  lockPath: string;
+  token: string;
+  dev: number;
+  ino: number;
+}
+
+function isDeadVcrLockPayload(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return true;
+  try {
+    const parsed = JSON.parse(trimmed) as { pid?: unknown };
+    if (typeof parsed.pid !== "number" || !Number.isInteger(parsed.pid) || parsed.pid <= 0) return true;
+    try {
+      process.kill(parsed.pid, 0);
+      return false;
+    } catch (err) {
+      return (err as NodeJS.ErrnoException).code === "ESRCH";
+    }
+  } catch {
+    return true;
+  }
+}
+
+function tryCreateLockFile(lockPath: string, token: string): LockHandle | null {
+  const payload = JSON.stringify({ pid: process.pid, token, created_at: Date.now() }) + "\n";
+  const tmp = lockPath + ".init." + process.pid + "." + token;
+  let dev = -1;
+  let ino = -1;
+  try {
+    const fd = openSync(tmp, "wx");
+    try {
+      writeFileSync(fd, payload, "utf8");
+      const st = fstatSync(fd);
+      dev = st.dev;
+      ino = st.ino;
+    } finally {
+      closeSync(fd);
+    }
+    try {
+      linkSync(tmp, lockPath);
+      return { lockPath, token, dev, ino };
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "EEXIST") return null;
+      if (code === "EPERM" || code === "ENOSYS" || code === "ENOTSUP" || code === "EXDEV") {
+        // Fallback for filesystems without hard links.
+        try {
+          const fd2 = openSync(lockPath, "wx");
+          try {
+            writeFileSync(fd2, payload, "utf8");
+            const st2 = fstatSync(fd2);
+            return { lockPath, token, dev: st2.dev, ino: st2.ino };
+          } finally {
+            closeSync(fd2);
+          }
+        } catch (err2) {
+          if ((err2 as NodeJS.ErrnoException).code === "EEXIST") return null;
+          throw err2;
+        }
+      }
+      throw err;
+    }
+  } finally {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      // Temp file already cleaned up.
+    }
+  }
+}
+
+function releaseLockHandle(handle: LockHandle): void {
+  try {
+    const st = lstatSync(handle.lockPath);
+    if (st.dev !== handle.dev || st.ino !== handle.ino) return;
+    const raw = readFileSync(handle.lockPath, "utf8").trim();
+    const parsed = JSON.parse(raw) as { token?: unknown };
+    if (parsed.token !== handle.token) return;
+    unlinkSync(handle.lockPath);
+  } catch {
+    // Lock file already removed or no longer owned by us.
+  }
+}
+
 function tryReclaimStaleVcrLock(lockPath: string, staleMs: number): boolean {
   try {
-    const st = statSync(lockPath);
-    if (Date.now() - st.mtimeMs < staleMs) return false;
-    const raw = readFileSync(lockPath, "utf8").trim();
-    if (raw) {
+    const st1 = lstatSync(lockPath);
+    if (Date.now() - st1.mtimeMs < staleMs) return false;
+    const raw1 = readFileSync(lockPath, "utf8");
+    if (!isDeadVcrLockPayload(raw1)) return false;
+
+    const reclaimPath = lockPath + ".reclaim";
+    const reclaimToken = randomBytes(12).toString("hex");
+    let reclaimHandle = tryCreateLockFile(reclaimPath, reclaimToken);
+    if (!reclaimHandle) {
+      // Reclaim a stale .reclaim mutex only if its owner is also dead and past staleMs.
       try {
-        const parsed = JSON.parse(raw) as { pid?: unknown };
-        if (typeof parsed.pid === "number" && Number.isInteger(parsed.pid) && parsed.pid > 0) {
-          try {
-            process.kill(parsed.pid, 0);
-            return false;
-          } catch (err) {
-            if ((err as NodeJS.ErrnoException).code !== "ESRCH") return false;
+        const rst = lstatSync(reclaimPath);
+        if (Date.now() - rst.mtimeMs >= staleMs && isDeadVcrLockPayload(readFileSync(reclaimPath, "utf8"))) {
+          const rst2 = lstatSync(reclaimPath);
+          if (rst2.dev === rst.dev && rst2.ino === rst.ino) {
+            try {
+              unlinkSync(reclaimPath);
+            } catch {
+              // Raced with another cleanup.
+            }
           }
+          reclaimHandle = tryCreateLockFile(reclaimPath, reclaimToken);
         }
       } catch {
-        // Corrupt/partial lock past staleMs is eligible for tombstone reclaim.
+        // Reclaim mutex vanished; caller will retry.
       }
+      if (!reclaimHandle) return false;
     }
-    const tombstone = lockPath + ".stale." + process.pid + "." + randomBytes(6).toString("hex");
-    renameSync(lockPath, tombstone);
+
     try {
-      unlinkSync(tombstone);
-    } catch {
-      // Tombstone already removed.
+      const st2 = lstatSync(lockPath);
+      if (st2.dev !== st1.dev || st2.ino !== st1.ino) return false;
+      if (Date.now() - st2.mtimeMs < staleMs) return false;
+      const raw2 = readFileSync(lockPath, "utf8");
+      if (raw2 !== raw1 || !isDeadVcrLockPayload(raw2)) return false;
+      unlinkSync(lockPath);
+      return true;
+    } finally {
+      releaseLockHandle(reclaimHandle);
     }
-    return true;
   } catch {
     return false;
   }
@@ -564,35 +951,24 @@ function withCassetteLock<T>(filePath: string, fn: () => T): T {
   const lockPath = full + ".lock";
   mkdirSync(dirname(full), { recursive: true });
   const deadline = Date.now() + 5000;
-  let acquired = false;
-  while (!acquired) {
+  let handle: LockHandle | null = null;
+  while (!handle) {
     try {
-      const fd = openSync(lockPath, "wx");
-      try {
-        writeFileSync(fd, JSON.stringify({ pid: process.pid, created_at: Date.now() }) + "\n", "utf8");
-      } finally {
-        closeSync(fd);
-      }
-      acquired = true;
+      handle = tryCreateLockFile(lockPath, randomBytes(12).toString("hex"));
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
-        throw new Error("failed acquiring VCR cassette lock " + lockPath + ": " + (error as Error).message);
-      }
-      if (tryReclaimStaleVcrLock(lockPath, 30_000)) continue;
-      if (Date.now() >= deadline) {
-        throw new Error("timed out acquiring VCR cassette lock " + lockPath);
-      }
-      vcrSleepSync(10);
+      throw new Error("failed acquiring VCR cassette lock " + lockPath + ": " + (error as Error).message);
     }
+    if (handle) break;
+    if (tryReclaimStaleVcrLock(lockPath, 30_000)) continue;
+    if (Date.now() >= deadline) {
+      throw new Error("timed out acquiring VCR cassette lock " + lockPath);
+    }
+    vcrSleepSync(10);
   }
   try {
     return fn();
   } finally {
-    try {
-      unlinkSync(lockPath);
-    } catch {
-      // Lock file already removed.
-    }
+    releaseLockHandle(handle);
   }
 }
 
@@ -649,9 +1025,13 @@ export class VcrCassette {
       const raw = await live();
       const elapsed = Math.max(0, performance.now() - start);
       this.statsCounter.passthrough++;
+      const passthroughHeaders: Record<string, string> = {};
+      for (const [k, v] of iterHeaderPairs(raw.headers)) {
+        passthroughHeaders[k] = Object.hasOwn(passthroughHeaders, k) ? passthroughHeaders[k] + ", " + v : v;
+      }
       return {
         status: raw.status,
-        headers: raw.headers ? { ...raw.headers } : {},
+        headers: passthroughHeaders,
         body: raw.body,
         latency_ms: raw.latency_ms ?? Math.round(elapsed * 1000) / 1000,
         ...(raw.cost_usd !== undefined ? { cost_usd: raw.cost_usd } : {}),
@@ -692,15 +1072,18 @@ export class VcrCassette {
       recorded_at: this.now().toISOString(),
     };
     withCassetteLock(this.path, () => {
+      const merged = new Map<string, VcrCassetteEntry>();
       if (existsSync(this.path)) {
         for (const diskEntry of readCassetteFile(this.path)) {
-          if (!this.entries.has(diskEntry.key)) {
-            this.entries.set(diskEntry.key, diskEntry);
-          }
+          merged.set(diskEntry.key, diskEntry);
         }
       }
-      this.entries.set(entry.key, entry);
-      writeCassetteFile(this.path, [...this.entries.values()]);
+      merged.set(entry.key, entry);
+      writeCassetteFile(this.path, [...merged.values()]);
+      this.entries.clear();
+      for (const [k, v] of merged) {
+        this.entries.set(k, v);
+      }
     });
     this.statsCounter.recorded++;
     return structuredClone(response);

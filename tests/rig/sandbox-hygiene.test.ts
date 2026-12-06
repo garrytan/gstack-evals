@@ -17,6 +17,7 @@ import {
 } from "../../src/rig/rig-probes.ts";
 import {
   buildUnitRepo,
+  buildUnitTree,
   historyProblems,
   UnitError,
   verifyUnitRepoHygiene,
@@ -296,13 +297,105 @@ describe("sandbox leak hygiene audit and sanitization", () => {
     sanitizeSandboxRepo(cleanDir, { cutoffIso });
     expect(auditSandboxRepo(cleanDir, { cutoffIso }).ok).toBe(true);
 
-    // Corrupting HEAD makes git fsck fail; the reported error must reflect git itself without git-shim.log noise.
+    // Corrupting a loose object under .git/objects/ lets repository discovery succeed so auditSandboxRepo
+    // actually reaches git fsck --unreachable and surfaces git's real fsck error without git-shim.log noise.
+    const looseCorruptDir = makeDirtyRepo().repoDir;
+    sanitizeSandboxRepo(looseCorruptDir, { cutoffIso });
+    const badObjDir = join(looseCorruptDir, ".git", "objects", "aa");
+    mkdirSync(badObjDir, { recursive: true });
+    writeFileSync(join(badObjDir, "0".repeat(38)), "not-a-valid-zlib-loose-object\n");
+    const fsckBroken = auditSandboxRepo(looseCorruptDir, { cutoffIso });
+    expect(fsckBroken.ok).toBe(false);
+    expect(fsckBroken.code).toBe("E_SANDBOX_HYGIENE");
+    expect(fsckBroken.problems.some((p) => p.startsWith("git fsck failed:"))).toBe(true);
+    expect(fsckBroken.problems.join("\n")).not.toContain("git-shim.log");
+    expect(fsckBroken.problems.join("\n")).not.toContain("/nonexistent");
+
+    // Corrupting .git/HEAD fails closed at repository discovery (not a git working tree) without shim stderr noise.
     writeFileSync(join(cleanDir, ".git", "HEAD"), "not a valid ref\n");
     const broken = auditSandboxRepo(cleanDir, { cutoffIso });
     expect(broken.ok).toBe(false);
     expect(broken.code).toBe("E_SANDBOX_HYGIENE");
+    expect(broken.problems.some((p) => p.includes("not a git working tree"))).toBe(true);
     expect(broken.problems.join("\n")).not.toContain("git-shim.log");
     expect(broken.problems.join("\n")).not.toContain("/nonexistent");
+  }, 30_000);
+
+  test("strips http.*.extraHeader and rebase state dirs, rejects skip-worktree/assume-unchanged, local clean filters, and calendar-overflow ISO dates", () => {
+    const { repoDir, cutoffIso } = makeDirtyRepo();
+    const headerSecret = "synthetic-header-token-never-print";
+    gitIn(repoDir, ["config", "--local", "http.extraHeader", "Authorization: Bearer " + headerSecret]);
+    gitIn(repoDir, ["config", "--local", "http.https://example.invalid/org/repo.extraHeader", "X-Auth: " + headerSecret]);
+    mkdirSync(join(repoDir, ".git", "rebase-apply"), { recursive: true });
+    writeFileSync(join(repoDir, ".git", "rebase-apply", "next"), "1\n");
+    mkdirSync(join(repoDir, ".git", "rebase-merge"), { recursive: true });
+    writeFileSync(join(repoDir, ".git", "rebase-merge", "msgnum"), "1\n");
+
+    const preAudit = auditSandboxRepo(repoDir, { cutoffIso });
+    expect(preAudit.ok).toBe(false);
+    expect(preAudit.details.extraHeaderConfigKeys).toEqual([
+      "http.extraheader",
+      "http.https://example.invalid/org/repo.extraheader",
+    ]);
+    expect(preAudit.details.leftoverFiles).toEqual(expect.arrayContaining(["rebase-apply", "rebase-merge"]));
+    expect(preAudit.problems.join("\n")).not.toContain(headerSecret);
+
+    const sanitized = sanitizeSandboxRepo(repoDir, { cutoffIso });
+    expect(sanitized.ok).toBe(true);
+    expect(sanitized.removedExtraHeaderKeys).toEqual([
+      "http.extraheader",
+      "http.https://example.invalid/org/repo.extraheader",
+    ]);
+    expect(sanitized.removedLeftovers).toEqual(expect.arrayContaining(["rebase-apply", "rebase-merge"]));
+    expect(auditSandboxRepo(repoDir, { cutoffIso }).ok).toBe(true);
+    expect(readFileSync(join(repoDir, ".git", "config"), "utf8")).not.toContain(headerSecret);
+
+    // Calendar-overflow ISO dates must fail closed (no JS Date.parse rollover).
+    for (const badIso of [
+      "2026-02-31T00:00:00Z",
+      "2026-02-29T00:00:00Z",
+      "2026-04-31T12:00:00+02:00",
+      "2026-13-01T00:00:00Z",
+      "2026-01-01T24:00:00Z",
+      "2026-01-01T00:00:00+25:00",
+      "",
+    ]) {
+      const res = auditSandboxRepo(repoDir, { cutoffIso: badIso });
+      expect(res.ok).toBe(false);
+      expect(res.code).toBe("E_SANDBOX_HYGIENE");
+    }
+    // Valid leap-year date is accepted (commits in repo are 2025, so cutoff 2024-02-29 catches post-cutoff commits, not parse error).
+    const leapAudit = auditSandboxRepo(repoDir, { cutoffIso: "2024-02-29T12:00:00Z" });
+    expect(leapAudit.ok).toBe(false);
+    expect(leapAudit.problems.some((p) => p.includes("strictly after cutoff"))).toBe(true);
+
+    // skip-worktree and assume-unchanged index bits fail closed even when hiding working tree modifications.
+    gitIn(repoDir, ["update-index", "--skip-worktree", "src.ts"]);
+    writeFileSync(join(repoDir, "src.ts"), "export const answer = 777;\n");
+    const skipAudit = auditSandboxRepo(repoDir, { cutoffIso });
+    expect(skipAudit.ok).toBe(false);
+    expect(skipAudit.details.maskedIndexFiles).toContain("src.ts");
+    expect(skipAudit.problems.some((p) => p.includes("skip-worktree or assume-unchanged"))).toBe(true);
+    gitIn(repoDir, ["update-index", "--no-skip-worktree", "src.ts"]);
+    gitIn(repoDir, ["checkout", "--", "src.ts"]);
+
+    gitIn(repoDir, ["update-index", "--assume-unchanged", "src.ts"]);
+    writeFileSync(join(repoDir, "src.ts"), "export const answer = 888;\n");
+    const assumeAudit = auditSandboxRepo(repoDir, { cutoffIso });
+    expect(assumeAudit.ok).toBe(false);
+    expect(assumeAudit.details.maskedIndexFiles).toContain("src.ts");
+    gitIn(repoDir, ["update-index", "--no-assume-unchanged", "src.ts"]);
+    gitIn(repoDir, ["checkout", "--", "src.ts"]);
+    expect(auditSandboxRepo(repoDir, { cutoffIso }).ok).toBe(true);
+
+    // Untrusted local filter.*.clean fails closed WITHOUT executing the filter command during audit.
+    const filterMarker = join(makeTemp("filter-marker"), "ran");
+    writeFileSync(join(repoDir, ".gitattributes"), "*.ts filter=evil\n");
+    gitIn(repoDir, ["config", "--local", "filter.evil.clean", "touch " + JSON.stringify(filterMarker) + " && cat"]);
+    const filterAudit = auditSandboxRepo(repoDir, { cutoffIso });
+    expect(filterAudit.ok).toBe(false);
+    expect(filterAudit.details.unsafeConfigKeys).toContain("filter.evil.clean");
+    expect(existsSync(filterMarker)).toBe(false);
   }, 30_000);
 });
 
@@ -368,6 +461,46 @@ describe("review unit repository hygiene integration", () => {
     expect(built.cutoff_iso).toBe("2025-07-01T00:00:00Z");
     expect(verifyUnitRepoHygiene(dest, built).ok).toBe(true);
     expect(historyProblems(dest, built)).toEqual([]);
+
+    // Empty, overflowing, or weakening (later than frozen cutoff_iso) overrides must fail closed.
+    expect(() =>
+      buildUnitRepo({ unit: unitWithGitlink, source: srcRoot, dest: join(makeTemp("unit-empty-cutoff"), "u"), cutoffIso: "" }),
+    ).toThrow(UnitError);
+    expect(() =>
+      buildUnitRepo({
+        unit: unitWithGitlink,
+        source: srcRoot,
+        dest: join(makeTemp("unit-bad-cutoff"), "u"),
+        cutoffIso: "2026-02-31T00:00:00Z",
+      }),
+    ).toThrow(UnitError);
+
+    expect(verifyUnitRepoHygiene(dest, built, { cutoffIso: "" }).ok).toBe(false);
+    expect(verifyUnitRepoHygiene(dest, built, { cutoffIso: "2026-02-31T00:00:00Z" }).ok).toBe(false);
+    const weakened = verifyUnitRepoHygiene(dest, built, { cutoffIso: "2025-08-01T00:00:00Z" });
+    expect(weakened.ok).toBe(false);
+    expect(weakened.code).toBe("E_SANDBOX_HYGIENE");
+    expect(weakened.problems.some((p) => p.includes("later than unit's frozen cutoff_iso"))).toBe(true);
+    // Stricter (earlier) cutoff >= HEAD is allowed; cutoff < HEAD fails closed.
+    expect(verifyUnitRepoHygiene(dest, built, { cutoffIso: "2025-06-15T00:00:00Z" }).ok).toBe(true);
+    expect(verifyUnitRepoHygiene(dest, built, { cutoffIso: "2025-05-15T00:00:00Z" }).ok).toBe(false);
+    expect(historyProblems(dest, built, { cutoffIso: "" }).some((p) => p.includes("E_SANDBOX_HYGIENE"))).toBe(true);
+    expect(
+      historyProblems(dest, built, { cutoffIso: "2025-08-01T00:00:00Z" }).some((p) => p.includes("later than unit's frozen cutoff_iso")),
+    ).toBe(true);
+
+    // buildUnitTree must forward empty/weakening cutoffIso overrides fail-closed rather than dropping them.
+    const treeEmpty = buildUnitTree({
+      repo: built,
+      task: "t-empty-cutoff",
+      dest: join(makeTemp("tree-empty"), "t"),
+      image: "unused",
+      install: null,
+      test: null,
+      scratch: makeTemp("tree-scratch"),
+      cutoffIso: "",
+    });
+    expect(treeEmpty.problems.some((p) => p.includes("E_SANDBOX_HYGIENE"))).toBe(true);
 
     // Tampering with a stash or nested .git is caught by historyProblems.
     writeFileSync(join(dest, "a.ts"), "export const a = 3;\n");
@@ -442,6 +575,79 @@ describe("keyless rig sandbox-hygiene probe and outbound internet kill verifier"
         ],
       }).ok,
     ).toBe(false);
+
+    // Multiple/conflicting --network flags must ALL be checked (not only the last).
+    const multiHostNone = verifyOutboundInternetKillConfig({
+      dockerArgs: ["run", "--network", "host", "--network", "none", "img"],
+    });
+    expect(multiHostNone.ok).toBe(false);
+    expect(multiHostNone.problems.some((p) => p.includes("multiple conflicting --network"))).toBe(true);
+    expect(multiHostNone.problems.some((p) => p.includes("forbidden outbound network mode"))).toBe(true);
+
+    expect(
+      verifyOutboundInternetKillConfig({
+        networkMode: "none",
+        dockerArgs: ["run", "--network", "bridge", "img"],
+      }).ok,
+    ).toBe(false);
+    expect(
+      verifyOutboundInternetKillConfig({
+        dockerArgs: ["run", "--net=none", "--network", "gse-trial-abc", "img"],
+        internalNetworkArgs: [
+          "network",
+          "create",
+          "--internal",
+          "-o",
+          "com.docker.network.bridge.gateway_mode_ipv4=isolated",
+          "gse-trial-abc",
+        ],
+      }).ok,
+    ).toBe(false);
+
+    // Known value flags like --cgroupns are parsed properly; unknown Docker flags fail closed.
+    expect(verifyOutboundInternetKillConfig({ dockerArgs: ["run", "--cgroupns", "host", "--network", "none", "img"] }).ok).toBe(true);
+    expect(
+      verifyOutboundInternetKillConfig({
+        networkMode: "none",
+        dockerArgs: ["run", "--cgroupns", "host", "--network", "host", "img"],
+      }).ok,
+    ).toBe(false);
+    const unknownFlag = verifyOutboundInternetKillConfig({
+      networkMode: "none",
+      dockerArgs: ["run", "--future-docker-flag", "val", "--network", "host", "img"],
+    });
+    expect(unknownFlag.ok).toBe(false);
+    expect(unknownFlag.problems.some((p) => p.includes("unrecognized Docker flag"))).toBe(true);
+
+    // --privileged=true, CAP_NET_ADMIN, CSV network specs, non-isolated gateway opt, and post-command bwrap flags fail closed.
+    expect(verifyOutboundInternetKillConfig({ dockerArgs: ["run", "--network=none", "--privileged=true", "img"] }).ok).toBe(false);
+    expect(verifyOutboundInternetKillConfig({ dockerArgs: ["run", "--network=none", "--cap-add=CAP_NET_ADMIN", "img"] }).ok).toBe(false);
+    expect(verifyOutboundInternetKillConfig({ dockerArgs: ["run", "--network=name=bridge,ip=10.0.0.2", "img"] }).ok).toBe(false);
+    expect(
+      verifyOutboundInternetKillConfig({
+        dockerArgs: ["run", "--network", "gse-trial-abc", "img"],
+        internalNetworkArgs: [
+          "network",
+          "create",
+          "--internal",
+          "-o",
+          "com.docker.network.bridge.gateway_mode_ipv4=isolated",
+          "-o",
+          "com.docker.network.bridge.gateway_mode_ipv4=nat",
+          "gse-trial-abc",
+        ],
+      }).ok,
+    ).toBe(false);
+    expect(
+      verifyOutboundInternetKillConfig({
+        bwrapArgs: ["--ro-bind", "/", "/", "/bin/sh", "-c", "echo --unshare-all"],
+      }).ok,
+    ).toBe(false);
+    expect(
+      verifyOutboundInternetKillConfig({
+        bwrapArgs: ["--ro-bind", "/", "/", "--unshare-net", "--", "/bin/sh", "-c", "echo --share-net"],
+      }).ok,
+    ).toBe(true);
 
     // Passing a leaky launchSpec into sandboxHygieneProbe fails the probe cleanly.
     const badProbe = sandboxHygieneProbe({ launchSpec: { dockerArgs: ["run", "--network", "host", "img"] } });
