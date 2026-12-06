@@ -14,6 +14,8 @@ from pathlib import Path
 PLANS = Path(__file__).resolve().parent.parent
 V2_MANIFEST = PLANS / "2026-12-05-weekly-stable-pre-run-change-9" / "task-set-v2.json"
 V2_MANIFEST_SHA256 = "de85339f50f612d3d9131e9c9fb5bfef6329812694b78eb0e01a86e5c8f71c8a"
+LICENCES_MANIFEST = PLANS / "2026-11-15-geva-538-skill-pack-h2h-prereg" / "o-licences.json"
+LICENCES_SHA256 = "58a0f5bc99a940695c4a1004b6909d2241773fcdde16b5e45449f05194fd7ebb"
 
 SEED = "weekly-stable-v2-neon-20-2026-12-06"
 LANGS = ("c", "cpp", "csharp", "go", "java", "js", "rust", "ts")
@@ -43,8 +45,17 @@ def rank_key(domain: str, task_id: str) -> str:
     return hashlib.sha256(f"{SEED}:{domain}:{task_id}".encode("utf-8")).hexdigest()
 
 
-def repo_slug(task_id: str) -> str:
-    return task_id.rsplit("-", 1)[0].lower()
+def raw_owner_repo(task_id: str) -> str:
+    owner, repo = task_id.rsplit("-", 1)[0].split("__", 1)
+    return f"{owner}/{repo}"
+
+
+def canonical_repo(task_id: str, lic_repos: dict[str, dict[str, str]]) -> str:
+    orig = raw_owner_repo(task_id)
+    entry = lic_repos.get(orig)
+    if entry is None or not entry.get("name_with_owner"):
+        sys.exit(f"{LICENCES_MANIFEST}: missing canonical name_with_owner for {orig} ({task_id})")
+    return entry["name_with_owner"].lower()
 
 
 def main() -> None:
@@ -52,6 +63,12 @@ def main() -> None:
     got = sha256_bytes(raw)
     if got != V2_MANIFEST_SHA256:
         sys.exit(f"{V2_MANIFEST}: sha256 {got} != pinned {V2_MANIFEST_SHA256}")
+    lic_raw = LICENCES_MANIFEST.read_bytes()
+    lic_got = sha256_bytes(lic_raw)
+    if lic_got != LICENCES_SHA256:
+        sys.exit(f"{LICENCES_MANIFEST}: sha256 {lic_got} != pinned {LICENCES_SHA256}")
+    lic_repos: dict[str, dict[str, str]] = json.loads(lic_raw.decode("utf-8"))["repos"]
+
     v2 = json.loads(raw.decode("utf-8"))
     base_run: list[str] = v2["run"]
     pilot: list[str] = list(v2["pilot"])
@@ -66,7 +83,7 @@ def main() -> None:
         cands = sorted(by_lang_pool[lang], key=lambda t: (rank_key(f"draw:{lang}", t), t))
         picked: list[str] = []
         for t in cands:
-            repo = repo_slug(t)
+            repo = canonical_repo(t, lic_repos)
             if repo in used_repos:
                 continue
             used_repos.add(repo)
@@ -96,7 +113,8 @@ def main() -> None:
 
     # Self-checks before output
     assert len(run) == 20 and len(set(run)) == 20
-    assert len({repo_slug(t) for t in run}) == 20
+    assert len({canonical_repo(t, lic_repos) for t in run}) == 20
+    assert len({canonical_repo(t, lic_repos).split("/", 1)[1] for t in run}) == 20
     assert set(run).issubset(set(base_run))
     assert set(run).isdisjoint(set(pilot))
     for lang, want in RUN_QUOTA.items():

@@ -126,9 +126,12 @@ describe("pre-run change 11 bundle, frozen 20-task Neon slice, and pins", () => 
     expect(neon.mddPoints).toBe(14.2);
     expect(plannedMddPoints(20)).toBe(14.1);
 
+    const licRepos = (JSON.parse(readFileSync(join(REPO, "wiki/plans/2026-11-15-geva-538-skill-pack-h2h-prereg/o-licences.json"), "utf8")) as { repos: Record<string, { name_with_owner: string }> }).repos;
     const v2Run = new Set(v2.run);
     const v2Pilot = new Set(v2.pilot);
     const repos = new Set<string>();
+    const canonicalRepos = new Set<string>();
+    const basenames = new Set<string>();
     const counts: Record<string, number> = {};
     const lookCounts: Record<string, number> = {};
     for (const [idx, id] of neon.run.entries()) {
@@ -139,8 +142,15 @@ describe("pre-run change 11 bundle, frozen 20-task Neon slice, and pins", () => 
       counts[lang] = (counts[lang] ?? 0) + 1;
       if (idx < neon.lookTasks) lookCounts[lang] = (lookCounts[lang] ?? 0) + 1;
       repos.add(id.replace(/-\d+$/, "").toLowerCase());
+      const [owner, repo] = id.replace(/-\d+$/, "").split("__");
+      const canon = licRepos[owner + "/" + repo]?.name_with_owner;
+      expect(canon).toBeTruthy();
+      canonicalRepos.add(canon!.toLowerCase());
+      basenames.add(canon!.split("/")[1]!.toLowerCase());
     }
     expect(repos.size).toBe(20);
+    expect(canonicalRepos.size).toBe(20);
+    expect(basenames.size).toBe(20);
     expect(counts).toEqual({ c: 1, cpp: 1, rust: 2, js: 2, ts: 2, java: 3, csharp: 4, go: 5 });
     expect(lookCounts).toEqual({ c: 1, rust: 1, js: 1, ts: 1, java: 2, csharp: 2, go: 2 });
   });
@@ -214,13 +224,15 @@ describe("pre-run change 11 sizing, launch guard, and per-model task slices", ()
     const seed = weekSeed("2026-12-11");
 
     const neonItem = itemsOf(base, "neon")[0]!;
-    const neonParts = weekPlan(neonItem, neonTs.run, neonTs.pilot, [], seed);
-    expect(neonParts.map((p) => p.name)).toEqual(["neon-smoke", "neon-s390-1"]);
+    const neonParts = weekPlan(neonItem, neonTs.run, neonTs.pilot, [], seed, neonTs.lookTasks);
+    expect(neonParts.map((p) => p.name)).toEqual(["neon-smoke", "neon-s390-1", "neon-s390-2"]);
+    expect(new Set(neonParts[1]!.rects.flatMap((r) => r.tasks))).toEqual(new Set(neonTs.run.slice(0, 10)));
+    expect(new Set(neonParts[2]!.rects.flatMap((r) => r.tasks))).toEqual(new Set(neonTs.run.slice(10)));
     const neonProj = projection(neonItem, neonParts);
     expect(neonProj.sessions).toBe(143);
     expect(neonProj.expected).toBeCloseTo(287.67, 2);
     expect(neonProj.parallel).toBe(20);
-    expect(neonProj.vm).toBeCloseTo(13.44, 2);
+    expect(neonProj.vm).toBeCloseTo(14.88, 2);
     expect(neonProj.cap).toBe(480);
     expect(neonProj.expected + neonProj.parallel + neonProj.vm).toBeLessThan(neonProj.cap);
     // CREW 1.35x + parallel reserve + VM budget + meter <= $500
@@ -305,7 +317,9 @@ describe("pre-run change 11 sizing, launch guard, and per-model task slices", ()
     expect(neonProf.items["ws-2026-12-11-neon-1"]!.allowanceUsd).toBe(5);
     expect(neonInputs["week:task_set_sha256"]).toBe(V2_NEON_TASKS.sha256);
     expect(Object.keys(neonInputs).some((k) => k.startsWith(CHANGE11.split("/").pop()! + "/"))).toBe(true);
-    expect(neonParts[1]!.rects[0]!.tasks).toHaveLength(20);
+    expect(neonParts.map((p) => p.name)).toEqual(["neon-smoke", "neon-s390-1", "neon-s390-2"]);
+    expect(neonParts[1]!.rects[0]!.tasks).toHaveLength(10);
+    expect(neonParts[2]!.rects[0]!.tasks).toHaveLength(10);
 
     // Pilot task-set helper accepts both CHANGE9 (3 parts) and CHANGE11 (1 part) manifests for Neon
     expect(pilotTaskSetOf({ task_set: "v2", task_set_file: join(REPO, V2_TASKS.file) }, "neon").pilot).toEqual(v2.pilot);
@@ -553,7 +567,7 @@ describe("pre-run change 11 sizing, launch guard, and per-model task slices", ()
     });
     expect(res.status).toBe(0);
     expect(res.stdout.split("\n")[0]).toMatch(/^WEEKLY_LAUNCH PASS ws-2026-12-11-1: .*; all-in \$\d+\.\d\d of \$1145$/);
-    expect(res.stdout).toContain("ws-2026-12-11-neon-1: settled $0.00, open $0.00, counted $321.11");
+    expect(res.stdout).toContain("ws-2026-12-11-neon-1: settled $0.00, open $0.00, counted $322.55");
   });
 
   test("weekly resolve archives CHANGE11 task-set-neon.json with default Opus+Neon wings and rejects bad --neon-task-set-file", async () => {
@@ -654,5 +668,106 @@ describe("pre-run change 11 sizing, launch guard, and per-model task slices", ()
     // Also verify profileFor fails closed if a week.json points at a conflicting embedded slice
     const badEmbSha = sha256File(neonBadEmbPath);
     expect(() => profileFor("ws-2026-12-11-neon-1", { ...wEmb, [WEEK_DIR_SYM]: workEmb, model_task_sets: { neon: { task_set_file: neonBadEmbPath, task_set_sha256: badEmbSha } } })).toThrow(/E_WEEKLY_PIN/);
+
+    // Fix 2: paidGate blocks neon-s390-2 until weekly look --model neon records CONTINUE, allows after CONTINUE, blocks after STOP
+    const wGate = {
+      ...wEmb,
+      [WEEK_DIR_SYM]: workEmb,
+      contamination: {},
+      contamination_searched: ["candidate", "stable"],
+      smoke: { rig: [], flag: null, detail: [] },
+      arms: { pass: true, tars: TARS },
+      neon: { smoke: { rig: [], flag: null, detail: [] }, arms: { pass: true, tars: TARS }, look: null as any },
+    };
+    expect(paidGate(wGate as any, "launch", "n1", "neon-s390-1", "neon")).toEqual([]);
+    expect(paidGate(wGate as any, "launch", "n1", "neon-s390-2", "neon").join(" ")).toContain("half-N interim look has not been read");
+    expect(paidGate({ ...wGate, neon: { ...wGate.neon, look: { stop: null, at: "2026-12-11T23:00:00Z" } } } as any, "launch", "n1", "neon-s390-2", "neon")).toEqual([]);
+    expect(paidGate({ ...wGate, neon: { ...wGate.neon, look: { stop: "HOLD", at: "2026-12-11T23:00:00Z" } } } as any, "launch", "n1", "neon-s390-2", "neon").join(" ")).toContain("stopped for HOLD");
+
+    // Fix 3: resolve rejects input/archive path collision without destroying the supplied slice
+    const collideWork = join(dir, "week-collide");
+    mkdirSync(collideWork, { recursive: true });
+    const collideSlice = join(collideWork, "task-set.json");
+    writeFileSync(collideSlice, JSON.stringify(neonRaw));
+    const rCollide = spawnSync(
+      process.execPath,
+      [join(REPO, "lanes/weekly-stable/cli.ts"), "resolve", collideWork, "--now", "2026-12-11T22:00:00Z", "--task-set", "v2", "--task-set-file", join(REPO, V2_TASKS.file), "--neon-task-set-file", collideSlice, "--multilang-payload-pins", pins.file],
+      { encoding: "utf8", env: { PATH: fakeBin + ":" + process.env.PATH, GSTACK_CLONE_URL: fakeRepo } },
+    );
+    expect(rCollide.status).toBe(2);
+    expect(rCollide.stderr).toContain("collides with archive destination");
+    expect(JSON.parse(readFileSync(collideSlice, "utf8")).run).toHaveLength(20);
+
+    // Fix 4: contamination-closed Neon sibling (0 remaining tasks) does not prevent clean Opus launch guard
+    const contamWork = join(dir, "week-neon-contam");
+    mkdirSync(join(contamWork, "p1"), { recursive: true });
+    const tinyNeon = { ...neonRaw, run: v2.run.slice(0, 4), strata: Object.fromEntries(v2.run.slice(0, 4).map((t) => [t, v2.strata![t]!])), look_tasks: 2, max_dropped: 1, max_ungraded: { candidate: 1, stable: 1, none: 1 } };
+    writeFileSync(join(contamWork, "task-set.json"), readFileSync(join(REPO, V2_TASKS.file)));
+    writeFileSync(join(contamWork, "task-set-neon.json"), JSON.stringify(tinyNeon));
+    const tinySha = sha256File(join(contamWork, "task-set-neon.json"));
+    const meterContam = join(dir, "meter-contam.json");
+    writeFileSync(meterContam, JSON.stringify({ as_of: new Date().toISOString(), usd: 40 }));
+    writeFileSync(join(contamWork, "week.json"), JSON.stringify({
+      date: "2026-12-11", base: "ws-2026-12-11", seed: weekSeed("2026-12-11"), candidate: "c".repeat(40), stable: "s".repeat(40), stable_tag: "v1.109.0.0",
+      start: "2026-12-11T22:00:00Z", decision: { kind: "run" }, held: null,
+      dropped: v2.run.slice(0, 4), setup_failed: [], contamination: {}, contamination_searched: ["candidate", "stable"],
+      smoke: { rig: [], flag: null, detail: [] }, arms: { pass: true, tars: TARS }, look: null,
+      models: ["opus", "neon"], neon: { smoke: { rig: [], flag: null, detail: [] }, arms: { pass: true, tars: TARS }, look: null },
+      task_set: "v2", task_set_file: "task-set.json", task_set_sha256: v2.sha256,
+      model_task_sets: { neon: { task_set_file: "task-set-neon.json", task_set_sha256: tinySha } },
+      multilang_payload_pins_file: pins.file, multilang_payload_pins_sha256: pins.sha256,
+    }));
+    const opusP1 = weekPlan("ws-2026-12-11-1", v2.run, v2.pilot, v2.run.slice(0, 4), weekSeed("2026-12-11"));
+    writeFileSync(join(contamWork, "p1", "plan.json"), JSON.stringify({ item: "ws-2026-12-11-1", parts: opusP1, inputs: { "week:dropped": v2.run.slice(0, 4).join(",") } }));
+    const rContamGuard = spawnSync(process.execPath, [join(REPO, "lanes/weekly-stable/cli.ts"), "guard", join(contamWork, "p1")], {
+      encoding: "utf8", env: { PATH: process.env.PATH, WEEKLY_METER: meterContam },
+    });
+    expect(rContamGuard.status).toBe(0);
+    expect(rContamGuard.stdout).toContain("ws-2026-12-11-neon-1: settled $0.00, open $0.00, counted $0.00");
+
+    // Fix 5: pilot-report --week accepts a Neon pilot prepared from an embedded-digest slice matching the week's external pins
+    const pilotWork = join(dir, "pilot-emb");
+    mkdirSync(pilotWork, { recursive: true });
+    const embSha = sha256File(neonEmbeddedPath);
+    writeFileSync(join(pilotWork, "pilot-task-set.json"), JSON.stringify({ task_set: "v2", task_set_file: neonEmbeddedPath, task_set_sha256: embSha, multilang_payload_pins_sha256: embSha }));
+    writeFileSync(join(pilotWork, "plan.json"), JSON.stringify({ item: NEON_PILOT.item, run_id: "r-emb", parts: [{ name: "neon-pilot" }], inputs: { "week:task_set": "v2", "week:task_set_sha256": embSha, "week:multilang_payload_pins_sha256": embSha } }));
+    const pilotRows = neonRaw.pilot.flatMap((t: string) => (["candidate", "stable", "none"] as const).map((arm) =>
+      mkRow(t, arm, "neon", { part: "neon-pilot", run_id: "r-emb", payload_pins_sha256: embSha, cost_usd: 2.0 })
+    ));
+    const pilotTbl = join(dir, "pilot-emb.jsonl");
+    writeFileSync(pilotTbl, pilotRows.map((r: object) => JSON.stringify(r)).join("\n") + "\n");
+    const rPilotOk = spawnSync(
+      process.execPath,
+      [join(REPO, "lanes/weekly-stable/cli.ts"), "pilot-report", pilotTbl, "--model", "neon", "--work", pilotWork, "--week", workEmb],
+      { encoding: "utf8", env: { PATH: process.env.PATH } },
+    );
+    expect(rPilotOk.stderr).not.toContain("multilang payload pins");
+    expect(rPilotOk.stderr).not.toContain("E_WEEKLY_PIN");
+    // Conflicting embedded digest in pilot slice is rejected by pilot-report --week
+    const pilotBadWork = join(dir, "pilot-bad-emb");
+    mkdirSync(pilotBadWork, { recursive: true });
+    writeFileSync(join(pilotBadWork, "pilot-task-set.json"), JSON.stringify({ task_set: "v2", task_set_file: neonBadEmbPath, task_set_sha256: badEmbSha, multilang_payload_pins_sha256: badEmbSha }));
+    writeFileSync(join(pilotBadWork, "plan.json"), JSON.stringify({ item: NEON_PILOT.item, run_id: "r-bad", parts: [{ name: "neon-pilot" }], inputs: { "week:task_set": "v2", "week:task_set_sha256": badEmbSha, "week:multilang_payload_pins_sha256": badEmbSha } }));
+    const workEmbBadRef = join(dir, "week-emb-bad-ref");
+    mkdirSync(workEmbBadRef, { recursive: true });
+    writeFileSync(join(workEmbBadRef, "task-set.json"), readFileSync(join(REPO, V2_TASKS.file)));
+    writeFileSync(join(workEmbBadRef, "task-set-neon.json"), readFileSync(neonBadEmbPath));
+    writeFileSync(join(workEmbBadRef, "multilang-payload-pins.json"), readFileSync(pins.file));
+    writeFileSync(join(workEmbBadRef, "week.json"), JSON.stringify({ ...wEmb, model_task_sets: { neon: { task_set_file: "task-set-neon.json", task_set_sha256: badEmbSha } } }));
+    const rPilotBad = spawnSync(
+      process.execPath,
+      [join(REPO, "lanes/weekly-stable/cli.ts"), "pilot-report", pilotTbl, "--model", "neon", "--work", pilotBadWork, "--week", workEmbBadRef],
+      { encoding: "utf8", env: { PATH: process.env.PATH } },
+    );
+    expect(rPilotBad.status).toBe(2);
+    expect(rPilotBad.stderr).toContain("does not match --week's frozen");
+
+    // Fix 6: custom --neon-task-set-file with conflicting stratum fails closed at both resolve and taskSetForModel
+    const badStratum = { ...neonRaw, strata: { ...neonRaw.strata, [neonRaw.run[0]]: "python" } };
+    const badStratumPath = join(dir, "neon-bad-stratum.json");
+    writeFileSync(badStratumPath, JSON.stringify(badStratum));
+    expect(await weeklyMain(["resolve", join(dir, "week-bad-stratum"), "--task-set", "v2", "--task-set-file", join(REPO, V2_TASKS.file), "--neon-task-set-file", badStratumPath, "--multilang-payload-pins", pins.file])).toBe(2);
+    const badStratumSha = sha256File(badStratumPath);
+    expect(() => taskSetForModel({ ...wEmb, [WEEK_DIR_SYM]: workEmb, model_task_sets: { neon: { task_set_file: badStratumPath, task_set_sha256: badStratumSha } } }, "neon")).toThrow(/E_WEEKLY_PIN/);
   });
 });

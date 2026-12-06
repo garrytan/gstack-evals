@@ -388,6 +388,11 @@ export function taskSetForModel(week?: TaskSetRef | null, model: ModelKey = "opu
     if (strayRun.length) pinErr(file + ": model slice contains run task(s) outside the week's base run list: " + strayRun.slice(0, 3).join(", "));
     const strayPilot = spec.pilot.filter((t) => !basePilot.has(t));
     if (strayPilot.length) pinErr(file + ": model slice contains pilot task(s) outside the week's base pilot list: " + strayPilot.slice(0, 3).join(", "));
+    for (const t of spec.run) {
+      if (base.strata?.[t] && spec.strata?.[t] && spec.strata[t] !== base.strata[t]) {
+        pinErr(file + ": model slice stratum for " + t + " (" + spec.strata[t] + ") differs from base (" + base.strata[t] + ")");
+      }
+    }
     return spec;
   }
   if (model === "neon" && base.id === "v2" && base.sha256 === V2_TASKS.sha256) {
@@ -407,14 +412,27 @@ export function partTasks(run: string[], parts: number = S390.parts): string[][]
  *  in turn, so that every task's three candidate and three stable sessions and its none session sit in one part: job 1 runs
  *  all three arms interleaved, jobs 2 and 3 the candidate and stable. Each job's task and arm order is L1's seeded() from the
  *  week's seed. The pilot: its three tasks on every arm, in one job. */
-export function weekPlan(item: string, run: string[], pilot: string[], dropped: string[], seed: number): PartPlan[] {
+export function weekPlan(item: string, run: string[], pilot: string[], dropped: string[], seed: number, lookTasks?: number): PartPlan[] {
   const m = modelOfItem(item), name = (p: string) => partNameOf(m, p), [c, s] = labelsOf(m);
   const part = (p: string, rects: { tasks: string[]; arms: string[]; attempts: number }[]): PartPlan => ({ name: name(p), prefix: prefixOf(item, name(p)), rects: seeded(rects, seed) });
   if (isPilot(item)) return [part("pilot", [{ tasks: pilot, arms: labelsOf(m), attempts: 1 }])];
-  const k = partOf(item), tasks = partTasks(run.filter((t) => !dropped.includes(t)), partsOf(m))[k - 1] ?? usage("part " + k + " holds no task");
-  return [...(k === 1 ? [part("smoke", [{ tasks: pilot, arms: [c!], attempts: 1 }])] : []), part("s390-" + k, [
+  const k = partOf(item);
+  const counted = (p: string, tasks: string[]) => part(p, [
     { tasks, arms: labelsOf(m), attempts: 1 }, { tasks, arms: [c!, s!], attempts: 1 }, { tasks, arms: [c!, s!], attempts: 1 },
-  ])];
+  ]);
+  if (partsOf(m) === 1) {
+    const half = lookTasks ?? Math.floor(run.length / 2);
+    const first = run.slice(0, half).filter((t) => !dropped.includes(t));
+    const second = run.slice(half).filter((t) => !dropped.includes(t));
+    if (!first.length && !second.length) usage("part " + k + " holds no task");
+    return [
+      part("smoke", [{ tasks: pilot, arms: [c!], attempts: 1 }]),
+      ...(first.length ? [counted("s390-1", first)] : []),
+      ...(second.length ? [counted("s390-2", second)] : []),
+    ];
+  }
+  const tasks = partTasks(run.filter((t) => !dropped.includes(t)), partsOf(m))[k - 1] ?? usage("part " + k + " holds no task");
+  return [...(k === 1 ? [part("smoke", [{ tasks: pilot, arms: [c!], attempts: 1 }])] : []), counted("s390-" + k, tasks)];
 }
 export const sessionsOf = (p: PartPlan) => [...plannedCells(p).values()].reduce((a, b) => a + b, 0);
 export function partProjection(p: PartPlan) {
@@ -473,7 +491,7 @@ export function profileFor(item: string, week: WeekState | null, repo = REPO, ba
       }
       if (ts.id !== "v1") { inputs["week:task_set"] = ts.record; if (ts.sha256) inputs["week:task_set_sha256"] = ts.sha256; }
       if (payloadPins) inputs["week:multilang_payload_pins_sha256"] = payloadPins.sha256;
-      return weekPlan(name, ts.run, ts.pilot, week?.dropped ?? [], seed);
+      return weekPlan(name, ts.run, ts.pilot, week?.dropped ?? [], seed, ts.lookTasks);
     },
   };
 }

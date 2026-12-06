@@ -53,7 +53,7 @@ mdd: 5.8 points on Opus 5.5 (120-task MultiLang v2 set) and 14.2 points on Gemin
 ## Cost
 - paid: $1,090
 - meter: $55
-- caps: Opus $535 model and $75 VM ($204, $203, $203 across 3 parts), Neon $465 model and $15 VM ($480 in 1 part); meter $35 Opus + $20 Neon; the week stops all-in at $1,145 ($645 Opus alone, $1,020 Opus+Sol when SOL_ENABLED=true and NEON_ENABLED=false, $1,520 when all three run).
+- caps: Opus $535 model and $75 VM ($204, $203, $203 across 3 parts), Neon $465 model and $15 VM ($480 in 1 host item: neon-smoke, neon-s390-1 first 10 tasks, and neon-s390-2 remaining 10 tasks after CONTINUE); meter $35 Opus + $20 Neon; the week stops all-in at $1,145 ($645 Opus alone, $1,020 Opus+Sol when SOL_ENABLED=true and NEON_ENABLED=false, $1,520 when all three run).
 - ledger: Opus items ws-<YYYY-MM-DD>-1..3 and Neon item ws-<YYYY-MM-DD>-neon-1 on the Lane B ledger.
 
 ## Interim look

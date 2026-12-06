@@ -161,6 +161,8 @@ export function paidGate(w: WeekFile, cmd: string, workPart: string, part?: stri
   if (modelDropped.length > ts.maxDropped) why.push("the contamination search dropped " + modelDropped.length + " tasks, more than " + ts.maxDropped + ", so " + (ts.run.length < baseTs.run.length ? modelTitle(model) : "the week") + " is INCOMPLETE and runs nothing paid");
   const counted = workPart !== MODELS[model].dir + "1" || ((cmd === "launch" || cmd === "relaunch" || cmd === "rerun") && !(part ?? "").startsWith(partNameOf(model, "smoke")));
   if (counted && (!st.smoke || st.smoke.rig.length)) why.push(st.smoke ? "the smoke failed for a rig reason, so no counted part runs" : "the smoke has not been read; run weekly smoke" + flag + " first");
+  const secondHalf = partsOf(model) === 1 && (cmd === "launch" || cmd === "relaunch" || cmd === "rerun") && (part ?? "").startsWith(partNameOf(model, "s390-2"));
+  if (secondHalf && !st.look) why.push("the half-N interim look has not been read; run weekly look" + flag + " after " + partNameOf(model, "s390-1") + " first");
   return why;
 }
 /** The weekly thread's meter: {as_of, usd}, read no more than an hour after as_of. */
@@ -330,20 +332,36 @@ const ledgerOf = (work: string, item: string, own?: string) => {
 function guardWork(work: string, relaunching?: string) {
   const me = partState(work, relaunching), ledgers: Record<string, Row[]> = { [me.item]: ledgerOf(work, me.item, process.env.LEDGER) }, plans: Record<string, { parts: PartPlan[]; finished: string[] }> = { [me.item]: me };
   let meter = 0, models: ModelKey[] = [modelOfItem(me.item)];
+  const buildClosed: ModelKey[] = [], contamClosed = new Set<ModelKey>();
   if (!isPilot(me.item)) {
     const w = readWeek(dirname(work)), meterFile = process.env.WEEKLY_METER ?? "";
     models = modelsOf(w);
+    if (solBuildFailed(w)) buildClosed.push("sol");
+    for (const m of models) {
+      if (m === modelOfItem(me.item) || buildClosed.includes(m)) continue;
+      const mts = taskSetForModel(w, m), runSet = new Set(mts.run);
+      const dropped = w.dropped.filter((t) => runSet.has(t));
+      if (dropped.length > mts.maxDropped || dropped.length >= mts.run.length) contamClosed.add(m);
+    }
     if (!meterFile || !existsSync(meterFile)) usage("weekly launch guard: set WEEKLY_METER to a file {as_of, usd} written from this thread's cost.dollars");
     meter = meterReading(meterFile, Date.now());
     for (const item of partItems(baseOf(me.item), models)) {
       if (item === me.item) continue;
-      const dir = join(dirname(work), dirOf(item));
-      const itemTs = taskSetForModel(w, modelOfItem(item));
-      plans[item] = existsSync(join(dir, "plan.json")) ? partState(dir) : { parts: weekPlan(item, itemTs.run, itemTs.pilot, w.dropped, w.seed), finished: [] };
+      const dir = join(dirname(work), dirOf(item)), im = modelOfItem(item);
       ledgers[item] = ledgerOf(dir, item);
+      if (contamClosed.has(im)) {
+        plans[item] = { parts: [], finished: [] };
+        continue;
+      }
+      if (buildClosed.includes(im)) {
+        plans[item] = existsSync(join(dir, "plan.json")) ? partState(dir) : { parts: [], finished: [] };
+        continue;
+      }
+      const itemTs = taskSetForModel(w, im);
+      plans[item] = existsSync(join(dir, "plan.json")) ? partState(dir) : { parts: weekPlan(item, itemTs.run, itemTs.pilot, w.dropped, w.seed, itemTs.lookTasks), finished: [] };
     }
   }
-  const g = guard(me.item, ledgers, plans, meter, relaunching, models, !isPilot(me.item) && solBuildFailed(readWeek(dirname(work))) ? ["sol"] : []);
+  const g = guard(me.item, ledgers, plans, meter, relaunching, models, buildClosed);
   for (const l of g.lines) console.log(l);
   if (!g.ok) throw new Error("E_WEEKLY_LAUNCH " + me.item + ": " + g.why.join("; ") + "; take it to the Captain before launching");
 }
@@ -413,6 +431,11 @@ async function run(argv: string[]): Promise<number> {
       if (strayRun.length) return usage("--neon-task-set-file contains run task(s) outside --task-set-file: " + strayRun.slice(0, 3).join(", "));
       const strayPilot = spec.pilot.filter((t) => !basePilot.has(t));
       if (strayPilot.length) return usage("--neon-task-set-file contains pilot task(s) outside --task-set-file: " + strayPilot.slice(0, 3).join(", "));
+      for (const t of spec.run) {
+        if (ts.strata?.[t] && spec.strata?.[t] && spec.strata[t] !== ts.strata[t]) {
+          return usage("--neon-task-set-file stratum for " + t + " (" + spec.strata[t] + ") differs from --task-set-file (" + ts.strata[t] + ")");
+        }
+      }
       neonTs = spec;
     } else if (ms.includes("neon") && ts.id === "v2" && ts.sha256 === V2_TASKS.sha256) {
       neonTs = pinnedV2NeonTaskSet();
@@ -428,17 +451,27 @@ async function run(argv: string[]): Promise<number> {
       const p = resolveModelMultiLangPins(ts, neonTs ?? ts, pinRef)!;
       resolvedPins = { file: p.file, sha256: p.sha256, archive: Boolean(pinsFile) && !ts.payloadDigests };
     }
+    const tsDst = join(work, ARCHIVED_TASK_SET), neonDst = join(work, ARCHIVED_NEON_TASK_SET), pinsDst = join(work, ARCHIVED_MULTILANG_PINS);
+    const tsSrc = ts.id !== "v1" ? resolve(ts.file ?? tsFile!) : null;
+    const neonSrc = neonTs && ms.includes("neon") ? resolve(neonTs.file ?? neonTsFile!) : null;
+    const pinsSrc = resolvedPins?.archive ? resolve(resolvedPins.file) : null;
+    if (tsSrc && (tsSrc === neonDst || tsSrc === pinsDst)) return usage("--task-set-file collides with archive destination inside " + work);
+    if (neonSrc && (neonSrc === tsDst || neonSrc === pinsDst)) return usage("--neon-task-set-file collides with archive destination inside " + work);
+    if (pinsSrc && (pinsSrc === tsDst || pinsSrc === neonDst)) return usage("--multilang-payload-pins collides with archive destination inside " + work);
+    const tsBytes = tsSrc ? readFileSync(tsSrc) : null;
+    const neonBytes = neonSrc ? readFileSync(neonSrc) : null;
+    const pinsBytes = pinsSrc ? readFileSync(pinsSrc) : null;
     mkdirSync(work, { recursive: true });
     const prior = latestHold(), held = "held" in prior ? prior.held : null, shim = resolveWeek(join(work, "gstack-clone"), now);
     const d = "error" in prior ? { kind: "incomplete" as const, reason: "the latest published record could not be read (" + prior.error + "), so a HOLD cannot be ruled out", candidate: shim.candidate ? { sha: shim.candidate.sha } : null, stable: null, hold: shim.hold ?? null } : decide(shim, held);
     writeJson(join(work, "resolve.json"), shim);
-    if (ts.id !== "v1") copyFileSync(ts.file ?? tsFile!, join(work, ARCHIVED_TASK_SET));
+    if (tsBytes) writeFileSync(tsDst, tsBytes);
     const modelTaskSets: Partial<Record<ModelKey, ModelTaskSetRef>> = {};
-    if (neonTs && ms.includes("neon")) {
-      copyFileSync(neonTs.file ?? neonTsFile!, join(work, ARCHIVED_NEON_TASK_SET));
+    if (neonBytes && neonTs) {
+      writeFileSync(neonDst, neonBytes);
       modelTaskSets.neon = { task_set_file: ARCHIVED_NEON_TASK_SET, task_set_sha256: neonTs.sha256! };
     }
-    if (resolvedPins?.archive) copyFileSync(resolvedPins.file, join(work, ARCHIVED_MULTILANG_PINS));
+    if (pinsBytes) writeFileSync(pinsDst, pinsBytes);
     const w: WeekFile = {
       date, week_of: weekOf, base: weekBase(date, remeasure), seed: weekSeed(date), start: new Date(now).toISOString(), decision: d, held,
       candidate: d.candidate?.sha ?? "", stable: d.stable?.sha ?? "", stable_tag: d.stable?.tag ?? "", dropped: [], setup_failed: [],
@@ -541,7 +574,7 @@ async function run(argv: string[]): Promise<number> {
     const w = readWeek(resolve(rest[0] ?? usage(USAGE)));
     for (const item of [...modelsOf(w).map((m) => PILOTS[m].item), ...partItems(w.base, modelsOf(w))]) {
       const ts = taskSetForModel(w, modelOfItem(item));
-      const parts = weekPlan(item, ts.run, ts.pilot, w.dropped, w.seed), p = projection(item, parts);
+      const parts = weekPlan(item, ts.run, ts.pilot, w.dropped, w.seed, ts.lookTasks), p = projection(item, parts);
       console.log(item + ": " + parts.map((x) => x.name + " (" + x.rects.map((r) => r.tasks.length + "x" + r.arms.length).join("+") + ")").join(", ") + "; " + p.sessions + " sessions; expected $" + p.expected.toFixed(2) + ", open-session reserve $" + p.parallel.toFixed(2) + ", VM $" + p.vm.toFixed(2) + ", cap $" + p.cap);
     }
     return 0;
@@ -748,8 +781,17 @@ async function run(argv: string[]): Promise<number> {
       }
       if (ts.harnessTaskSet === "swerebench-multilang" || weekTs.harnessTaskSet === "swerebench-multilang") {
         const weekPins = resolveMultiLangPins(weekTs, weekOpt)?.sha256 ?? weekOpt.multilang_payload_pins_sha256 ?? null;
-        if (!weekPins || !pilotPinsSha || pilotPinsSha !== weekPins) {
+        if (!weekPins || !pilotPinsSha) {
           return usage("pilot-report multilang payload pins sha256 " + (pilotPinsSha ?? "missing") + " does not match --week's frozen " + (weekPins ?? "missing"));
+        }
+        if (pilotPinsSha !== weekPins) {
+          let matched = false;
+          if (ts.payloadDigests && ts.sha256 === pilotPinsSha) {
+            try { resolveModelMultiLangPins(weekTs, ts, weekOpt); matched = true; } catch { matched = false; }
+          }
+          if (!matched) {
+            return usage("pilot-report multilang payload pins sha256 " + pilotPinsSha + " does not match --week's frozen " + weekPins);
+          }
         }
       }
     }
@@ -877,7 +919,7 @@ async function run(argv: string[]): Promise<number> {
         return { m, stopped, frozen, rows, noArms, counted: reportRows(w, rows, stopped, m), parts: stopped || unread ? { caps: [], missing: [], unsettled: [] } : partProblems(work, m) };
       });
       const modelSpecs = Object.fromEntries(models.map((m) => [m, taskSetForModel(w, m)])) as Record<ModelKey, TaskSetSpec>;
-      const mergedStrata = Object.assign({}, ts.strata, ...models.map((m) => modelSpecs[m]?.strata));
+      const mergedStrata = Object.assign({}, ...models.map((m) => modelSpecs[m]?.strata), ts.strata);
       writeFileSync(join(out, "results.md"), resultsMarkdown(per.flatMap((x) => x.counted.rows), Object.fromEntries(per.map((x) => [x.m, x.counted.kept])), "gstack weekly benchmark " + isoWeek(w.week_of ?? w.date).label, models, { includeReliability: true, area: ts.area, strata: Object.keys(mergedStrata).length ? mergedStrata : undefined, seed: w.seed }));
       const check = resultsCheck(work, out, models), shared = [...opts("incomplete"), ...(check === "pass" ? [] : ["gstack's results check: " + check])];
       const readings: ModelReading[] = per.map((x) => {

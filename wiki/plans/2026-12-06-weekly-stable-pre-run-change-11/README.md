@@ -16,9 +16,9 @@ links:
   - lanes/weekly-stable/
   - quick/laneb/
 attachments:
-  - 8f5f02511f12336a8209de4a4e1e384945a5e0824ef9a2f2af006f72eb8d61bb  eval-plan.md
-  - 1edbcf2c43b4f5e044ea73f88cc8f6fc96b29158207de77668966fe654e1afe2  neon-20-slice.py
-  - fbbcddf88094dae37894359c2e1a14990d33a06b3185c8ef402fcaf4f6b8a93f  task-set-v2-neon-20.json
+  - 4716ecc86922a8e4eb98bbb629c496d6669ab6e7c4d281c3e4d34b8985380e6d  eval-plan.md
+  - 8d8611619a964640773c23bf4a0b4219e60f6eb1dd7a2421537f5d33cb4b2db7  neon-20-slice.py
+  - ed2c90eae9a6a85b44b1d25488f791fd5e6f02ef0ba9e3b27e4ca33e410751de  task-set-v2-neon-20.json
 ---
 
 # Pre-run change 11 to the weekly stable number
@@ -38,17 +38,17 @@ Pre-run change 11 switches the default weekly roster to Claude Opus 5.5 on all 1
 
 ## 2. Frozen 20-task language-stratified MultiLang v2 slice for Neon
 
-- `neon-20-slice.py` deterministically draws 20 tasks strictly from pre-run change 9's pinned 120-task `task-set-v2.json` (sha256 `de85339f50f612d3d9131e9c9fb5bfef6329812694b78eb0e01a86e5c8f71c8a`), covering all 8 non-Python languages (`c: 1`, `cpp: 1`, `rust: 2`, `js: 2`, `ts: 2`, `java: 3`, `csharp: 4`, `go: 5`) across 20 distinct repositories with zero overlap with the 3 pilot tasks.
+- `neon-20-slice.py` deterministically draws 20 tasks strictly from pre-run change 9's pinned 120-task `task-set-v2.json` (sha256 `de85339f50f612d3d9131e9c9fb5bfef6329812694b78eb0e01a86e5c8f71c8a`), deduplicating on canonical repository identity via the frozen `o-licences.json` `name_with_owner` table so renamed organizations never collide, covering all 8 non-Python languages (`c: 1`, `cpp: 1`, `rust: 2`, `js: 2`, `ts: 2`, `java: 3`, `csharp: 4`, `go: 5`) across 20 distinct canonical repositories with zero overlap with the 3 pilot tasks.
 - The first 10 tasks form a balanced half-N interim look (`c: 1`, `cpp: 0`, `rust: 1`, `js: 1`, `ts: 1`, `java: 2`, `csharp: 2`, `go: 2`). Because every slice task is a member of pre-run change 9's 120-task manifest, existing MultiLang unit tarballs and `multilang-payload-pins.json` digests work unchanged with zero task rebuilds.
-- Proportional integrity gates pinned in `task-set-v2-neon-20.json` (sha256 `fbbcddf88094dae37894359c2e1a14990d33a06b3185c8ef402fcaf4f6b8a93f`): `parts: 1`, `look_tasks: 10`, `max_dropped: 2`, `max_ungraded: { candidate: 6, stable: 6, none: 2 }`, `mdd_points: 14.2` (scaled from v2's 5.8 points; Change 1's direct formula gives 14.1), preserving full `pass^3` reliability reporting.
+- Proportional integrity gates pinned in `task-set-v2-neon-20.json` (sha256 `ed2c90eae9a6a85b44b1d25488f791fd5e6f02ef0ba9e3b27e4ca33e410751de`): `parts: 1`, `look_tasks: 10`, `max_dropped: 2`, `max_ungraded: { candidate: 6, stable: 6, none: 2 }`, `mdd_points: 14.2` (scaled from v2's 5.8 points; Change 1's direct formula gives 14.1), preserving full `pass^3` reliability reporting.
 
-## 3. Neon execution bounds, 1-part layout, and cap sizing ($500/wk)
+## 3. Neon execution bounds, 1-host layout, and cap sizing ($500/wk)
 
 - `MODELS.neon` and `quick/laneb/config/cells.weekly-neon.json` raise `allowanceUsd` / `session_cap_usd` to `5`, set `concurrent: 4` (1 `standard-4` host, $20 max open-session reserve), and pin measured pilot arm rates `{ candidate: 2.09, stable: 1.91, none: 2.07 }`.
-- Neon runs as **1 part** (`ws-<date>-neon-1`, work dir `n1`, `PART_CAPS.neon = [480]`, `WEEK_CAPS.neon = { model: 465, ubicloud: 15, meter: 20 }`). One part avoids paying a second host's $20 parallel reserve and $4.80 host TTL reserve and pools task-level cost variance across all 20 tasks.
-- Budget math (143 sessions = 3 candidate smoke + 60 candidate + 60 stable + 20 none):
+- Neon runs as **1 host item** (`ws-<date>-neon-1`, work dir `n1`, `PART_CAPS.neon = [480]`, `WEEK_CAPS.neon = { model: 465, ubicloud: 15, meter: 20 }`), split inside that single host and ledger into three sequentially launchable parts: `neon-smoke` (3 pilot candidate sessions), `neon-s390-1` (first 10 tasks = 70 sessions, exact half-N look), and `neon-s390-2` (remaining 10 tasks = 70 sessions). `paidGate` blocks launching `neon-s390-2` until `weekly look --model neon` records `CONTINUE`, so an O'Brien-Fleming `STOP` halts before spending the second half while still avoiding a second host's $20 parallel reserve and pooling variance under one $480 cap.
+- Budget math (143 sessions = 3 smoke + 70 first half + 70 second half):
   - Central expected model spend: $287.67 at rounded planning rates ($287.03 at raw pilot means).
-  - Launcher projection: $287.67 model + $20.00 parallel reserve + $13.44 VM/host reserve ($2.40 smoke + $4.80 part + $6.24 host TTL) = $321.11 against the $480 paid cap ($158.89 headroom).
+  - Launcher projection: $287.67 model + $20.00 parallel reserve + $14.88 VM/host reserve ($2.40 smoke + $2.40 first half + $2.40 second half + $7.68 host TTL) = $322.55 against the $480 paid cap ($157.45 headroom).
   - Sizing check (`1.35x model + parallel reserve + VM + meter`): `1.35 * 287.67 + 20 + 15 + 20 = $443.35 <= $500` ($442.49 at raw pilot means), leaving $56.65 to $57.51 of buffer for untruncated session uplift under the $5 allowance.
   - Combined weekly stop: Opus $645 ($610 paid + $35 meter) + Neon $500 ($480 paid + $20 meter) = **$1,145/wk**.
 - `NEON_PILOT` updates to `capUsd: 35` and `settleCaps: { candidate: 9, stable: 9, none: 9 }` (keeping `concurrent: 2`). At `allowanceUsd = 5`, L1's pilot launch guard projects $14.16 (7 expected sessions) + $10.00 (last pair at $5) + $2.40 (VM block) + $4.80 (host TTL) = $31.36, so $35 passes the launch guard cleanly and completes all 9 sessions without hitting the batch cap.
