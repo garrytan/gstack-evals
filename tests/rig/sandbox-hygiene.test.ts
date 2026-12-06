@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -204,12 +204,37 @@ describe("sandbox leak hygiene audit and sanitization", () => {
     mkdirSync(join(repoDir, "sub"), { recursive: true });
     expect(auditSandboxRepo(join(repoDir, "sub"), { cutoffIso }).ok).toBe(false);
 
-    // Linked git worktree is refused because its common git dir sits outside the sandbox.
+    // Nested .git inside node_modules is also caught fail-closed.
+    const depGit = join(repoDir, "node_modules", "some-dep", ".git");
+    mkdirSync(depGit, { recursive: true });
+    const withDepGit = auditSandboxRepo(repoDir, { cutoffIso });
+    expect(withDepGit.ok).toBe(false);
+    expect(withDepGit.details.nestedGitPaths).toContain("node_modules/some-dep/.git");
+    rmSync(join(repoDir, "node_modules"), { recursive: true, force: true });
+
+    // Linked git worktree is refused because its .git is a gitfile pointing outside the sandbox.
     const wtDir = join(makeTemp("wt"), "linked");
     gitIn(repoDir, ["worktree", "add", "-q", "-b", "wt-branch", wtDir]);
     const wtAudit = auditSandboxRepo(wtDir, { cutoffIso });
     expect(wtAudit.ok).toBe(false);
-    expect(wtAudit.problems[0]).toContain("linked git worktree");
+    expect(wtAudit.code).toBe("E_SANDBOX_HYGIENE");
+
+    // Symlink .git and gitfile pointing at an external host clone must fail closed and never mutate the host clone.
+    const hostClone = makeDirtyRepo().repoDir;
+    const hostTagsBefore = gitIn(hostClone, ["tag", "-l"]);
+    const hostRemotesBefore = gitIn(hostClone, ["remote"]);
+    const symSandbox = join(makeTemp("sym"), "sandbox");
+    mkdirSync(symSandbox, { recursive: true });
+    symlinkSync(join(hostClone, ".git"), join(symSandbox, ".git"));
+    expect(auditSandboxRepo(symSandbox, { cutoffIso }).ok).toBe(false);
+    expect(() => sanitizeSandboxRepo(symSandbox, { cutoffIso })).toThrow(SandboxHygieneError);
+    const gitfileSandbox = join(makeTemp("gf"), "sandbox");
+    mkdirSync(gitfileSandbox, { recursive: true });
+    writeFileSync(join(gitfileSandbox, ".git"), "gitdir: " + join(hostClone, ".git") + "\n");
+    expect(auditSandboxRepo(gitfileSandbox, { cutoffIso }).ok).toBe(false);
+    expect(() => sanitizeSandboxRepo(gitfileSandbox, { cutoffIso })).toThrow(SandboxHygieneError);
+    expect(gitIn(hostClone, ["tag", "-l"])).toBe(hostTagsBefore);
+    expect(gitIn(hostClone, ["remote"])).toBe(hostRemotesBefore);
 
     // Alternates file is detected by audit and localized + removed by sanitize.
     const cleanDir = makeDirtyRepo().repoDir;

@@ -186,14 +186,44 @@ function scrubStringValue(value: string, sortQueryParams: boolean): string {
       }
       if (changed || (sortQueryParams && kept.length > 1)) {
         if (sortQueryParams) {
-          kept.sort((a, b) => (a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0])));
+          // Stable sort by key only so distinct keys canonicalize while repeated keys keep priority order.
+          kept.sort((a, b) => a[0].localeCompare(b[0]));
         }
         url.search = "";
         for (const [k, v] of kept) url.searchParams.append(k, v);
         out = url.toString();
       }
     } catch {
-      // Leave unparseable URL-like strings for header-line scrubbing below.
+      // Leave unparseable URL-like strings for structured/header scrubbing below.
+    }
+  }
+  const trimmed = out.trim();
+  if ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]"))) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === "object") {
+        const scrubbed = scrubValue(parsed, { lowercaseKeys: false, sortQueryParams: false });
+        return JSON.stringify(scrubbed);
+      }
+    } catch {
+      // Not valid JSON; continue with form/header scrubbing.
+    }
+  }
+  if (/^[^=\s&]+=[^\s&]*(?:&[^=\s&]+=[^\s&]*)+$/.test(trimmed)) {
+    const params = new URLSearchParams(trimmed);
+    const kept: Array<[string, string]> = [];
+    let removed = false;
+    for (const [k, v] of params.entries()) {
+      if (isSensitiveKey(k)) {
+        removed = true;
+        continue;
+      }
+      kept.push([k, v]);
+    }
+    if (removed) {
+      const rebuilt = new URLSearchParams();
+      for (const [k, v] of kept) rebuilt.append(k, v);
+      return rebuilt.toString();
     }
   }
   return out.replace(RAW_SECRET_HEADER_LINE, "$1$2[REDACTED]");

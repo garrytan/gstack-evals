@@ -10,7 +10,9 @@
 //    improves, recall holds within maxRecallDrop (default 0), false blockers/PR drop
 //    without regressing, mean cost/PR does not spike >20%, and p95 latency does not
 //    spike >20%.
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { canonical } from "../trial/cache.ts";
 
 export const DEFAULT_OVERNIGHT_CAP_USD = 150;
@@ -868,4 +870,271 @@ export function evaluateHillclimbStep(input: EvaluatedHillclimbStepInput): Evalu
   const diff = checkSingleKnobDiff(input.diffSummary, input.diffPolicy);
   const decision = decideHillclimbStep(input.candidate, input.best, input.decisionPolicy);
   return { budgetProjection, diff, decision };
+}
+
+// ---------------------------------------------------------------------------
+// 5. Template policy loader and persistent overnight budget accounting
+// ---------------------------------------------------------------------------
+
+export interface HillclimbTemplatePolicy {
+  target: string;
+  overnight_cap_usd: number;
+  holdout_fraction: number;
+  split_seed: string;
+  single_knob: {
+    max_files: number;
+    max_changed_lines: number;
+    allowed_paths: string[];
+  };
+  revert_policy: {
+    primary_direction: "higher" | "lower";
+    min_primary_improvement: number;
+    max_recall_drop: number;
+    require_false_blocker_drop: boolean;
+    min_false_blocker_drop: number;
+    max_cost_spike_ratio: number;
+    max_p95_latency_spike_ratio: number;
+  };
+}
+
+export function toSingleKnobOptions(policy: HillclimbTemplatePolicy): SingleKnobDiffOptions {
+  return {
+    maxFiles: policy.single_knob.max_files,
+    maxChangedLines: policy.single_knob.max_changed_lines,
+    allowedPaths: [...policy.single_knob.allowed_paths],
+  };
+}
+
+export function toDecisionPolicy(policy: HillclimbTemplatePolicy): HillclimbDecisionPolicy {
+  return {
+    primaryDirection: policy.revert_policy.primary_direction,
+    minPrimaryImprovement: policy.revert_policy.min_primary_improvement,
+    maxRecallDrop: policy.revert_policy.max_recall_drop,
+    requireFalseBlockerDrop: policy.revert_policy.require_false_blocker_drop,
+    minFalseBlockerDrop: policy.revert_policy.min_false_blocker_drop,
+    maxCostSpikeRatio: policy.revert_policy.max_cost_spike_ratio,
+    maxP95LatencySpikeRatio: policy.revert_policy.max_p95_latency_spike_ratio,
+  };
+}
+
+/**
+ * Validates and extracts the hillclimb policy block from a template JSON object fail-closed.
+ * Refuses missing blocks, unfilled FILL: placeholders, caps above $150, invalid holdout fractions,
+ * invalid single-knob limits/paths, and invalid auto-revert thresholds with E_HILLCLIMB_GUARD.
+ */
+export function parseHillclimbTemplate(raw: unknown): HillclimbTemplatePolicy {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new HillclimbGuardError("hillclimb template must be a JSON object");
+  }
+  const container = raw as Record<string, unknown>;
+  const hc = (container.hillclimb ?? container) as Record<string, unknown>;
+  if (!hc || typeof hc !== "object" || Array.isArray(hc)) {
+    throw new HillclimbGuardError("template is missing its hillclimb policy block");
+  }
+  const target = hc.target;
+  if (typeof target !== "string" || !target.trim() || target.includes("FILL:")) {
+    throw new HillclimbGuardError("hillclimb.target must be a non-empty string with no FILL: placeholder");
+  }
+  const cap = hc.overnight_cap_usd;
+  if (typeof cap !== "number" || !Number.isFinite(cap) || cap <= 0 || cap > DEFAULT_OVERNIGHT_CAP_USD) {
+    throw new HillclimbGuardError(
+      "hillclimb.overnight_cap_usd must be above $0 and at most $" + DEFAULT_OVERNIGHT_CAP_USD + ", got " + JSON.stringify(cap),
+    );
+  }
+  const frac = hc.holdout_fraction;
+  if (typeof frac !== "number" || !Number.isFinite(frac) || frac <= 0 || frac >= 1) {
+    throw new HillclimbGuardError("hillclimb.holdout_fraction must be strictly between 0 and 1, got " + JSON.stringify(frac));
+  }
+  const splitSeed = hc.split_seed;
+  if (typeof splitSeed !== "string" || !splitSeed.trim() || splitSeed.includes("FILL:")) {
+    throw new HillclimbGuardError("hillclimb.split_seed must be filled with a private seed before execution");
+  }
+  const sk = hc.single_knob as Record<string, unknown> | undefined;
+  if (!sk || typeof sk !== "object" || Array.isArray(sk)) {
+    throw new HillclimbGuardError("hillclimb.single_knob block is required");
+  }
+  const maxFiles = sk.max_files;
+  const maxLines = sk.max_changed_lines;
+  const allowedPaths = sk.allowed_paths;
+  if (!Number.isSafeInteger(maxFiles) || (maxFiles as number) < 1) {
+    throw new HillclimbGuardError("hillclimb.single_knob.max_files must be a positive integer");
+  }
+  if (!Number.isSafeInteger(maxLines) || (maxLines as number) < 1) {
+    throw new HillclimbGuardError("hillclimb.single_knob.max_changed_lines must be a positive integer");
+  }
+  if (
+    !Array.isArray(allowedPaths) ||
+    allowedPaths.length === 0 ||
+    allowedPaths.some((p) => typeof p !== "string" || p.includes("FILL:") || !isSafeRepoRelativePath(p))
+  ) {
+    throw new HillclimbGuardError("hillclimb.single_knob.allowed_paths must contain safe relative paths with no FILL: placeholder");
+  }
+  const rp = hc.revert_policy as Record<string, unknown> | undefined;
+  if (!rp || typeof rp !== "object" || Array.isArray(rp)) {
+    throw new HillclimbGuardError("hillclimb.revert_policy block is required");
+  }
+  if (typeof rp.require_false_blocker_drop !== "boolean") {
+    throw new HillclimbGuardError("hillclimb.revert_policy.require_false_blocker_drop must be a boolean");
+  }
+  const validatedRevert = validatePolicy({
+    primaryDirection: rp.primary_direction as "higher" | "lower",
+    minPrimaryImprovement: rp.min_primary_improvement as number,
+    maxRecallDrop: rp.max_recall_drop as number,
+    requireFalseBlockerDrop: rp.require_false_blocker_drop,
+    minFalseBlockerDrop: rp.min_false_blocker_drop as number,
+    maxCostSpikeRatio: rp.max_cost_spike_ratio as number,
+    maxP95LatencySpikeRatio: rp.max_p95_latency_spike_ratio as number,
+  });
+
+  return {
+    target: target.trim(),
+    overnight_cap_usd: cap,
+    holdout_fraction: frac,
+    split_seed: splitSeed,
+    single_knob: {
+      max_files: maxFiles as number,
+      max_changed_lines: maxLines as number,
+      allowed_paths: [...(allowedPaths as string[])],
+    },
+    revert_policy: {
+      primary_direction: validatedRevert.primaryDirection,
+      min_primary_improvement: validatedRevert.minPrimaryImprovement,
+      max_recall_drop: validatedRevert.maxRecallDrop,
+      require_false_blocker_drop: validatedRevert.requireFalseBlockerDrop,
+      min_false_blocker_drop: validatedRevert.minFalseBlockerDrop,
+      max_cost_spike_ratio: validatedRevert.maxCostSpikeRatio,
+      max_p95_latency_spike_ratio: validatedRevert.maxP95LatencySpikeRatio,
+    },
+  };
+}
+
+/** Loads and validates a hillclimb template file from disk fail-closed. */
+export function loadHillclimbTemplate(templatePath: string): HillclimbTemplatePolicy {
+  const full = resolve(templatePath);
+  if (!existsSync(full)) {
+    throw new HillclimbGuardError("hillclimb template file not found: " + full);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(full, "utf8"));
+  } catch (error) {
+    throw new HillclimbGuardError("invalid JSON in hillclimb template " + full + ": " + (error as Error).message);
+  }
+  return parseHillclimbTemplate(parsed);
+}
+
+function validateBudgetState(state: OvernightBudgetState): void {
+  if (
+    typeof state.capUsd !== "number" ||
+    !Number.isFinite(state.capUsd) ||
+    state.capUsd <= 0 ||
+    state.capUsd > DEFAULT_OVERNIGHT_CAP_USD
+  ) {
+    throw new HillclimbGuardError(
+      "overnight budget capUsd must be above $0 and at most $" + DEFAULT_OVERNIGHT_CAP_USD,
+    );
+  }
+  const capMicros = toMicros(state.capUsd, "capUsd");
+  const spentMicros = toMicros(state.spentUsd, "spentUsd");
+  const activeMicros = toMicros(state.activeReservedUsd, "activeReservedUsd");
+  if (spentMicros + activeMicros > capMicros) {
+    throw new HillclimbGuardError("persisted overnight budget exceeds its cap");
+  }
+  if (state.reservations !== undefined) {
+    if (!state.reservations || typeof state.reservations !== "object" || Array.isArray(state.reservations)) {
+      throw new HillclimbGuardError("persisted overnight budget reservations must be an object");
+    }
+    let sumMicros = 0;
+    for (const [k, v] of Object.entries(state.reservations)) {
+      sumMicros += toMicros(v, "reservation[" + k + "]");
+    }
+    if (sumMicros !== activeMicros) {
+      throw new HillclimbGuardError("persisted overnight budget activeReservedUsd does not match reservations sum");
+    }
+  }
+}
+
+/** Loads a persistent overnight budget ledger from disk, initializing a fresh one if absent. */
+export function loadOvernightBudget(filePath: string, capUsd: number = DEFAULT_OVERNIGHT_CAP_USD): OvernightBudgetState {
+  const full = resolve(filePath);
+  const target = createOvernightBudget(capUsd);
+  if (!existsSync(full)) return target;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(full, "utf8"));
+  } catch (error) {
+    throw new HillclimbGuardError("corrupt overnight budget file " + full + ": " + (error as Error).message);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new HillclimbGuardError("invalid overnight budget object in " + full);
+  }
+  const state = parsed as OvernightBudgetState;
+  validateBudgetState(state);
+  if (toMicros(state.capUsd, "capUsd") > toMicros(capUsd, "requested capUsd")) {
+    throw new HillclimbGuardError(
+      "persisted overnight budget cap ($" +
+        state.capUsd.toFixed(2) +
+        ") exceeds requested policy cap ($" +
+        capUsd.toFixed(2) +
+        ")",
+    );
+  }
+  return {
+    capUsd: state.capUsd,
+    spentUsd: state.spentUsd,
+    activeReservedUsd: state.activeReservedUsd,
+    reservations: { ...(state.reservations ?? {}) },
+  };
+}
+
+/** Atomically persists an overnight budget state to disk. */
+export function saveOvernightBudget(filePath: string, state: OvernightBudgetState): void {
+  validateBudgetState(state);
+  const full = resolve(filePath);
+  mkdirSync(dirname(full), { recursive: true });
+  const tmp = full + "." + process.pid + "." + randomBytes(6).toString("hex") + ".tmp";
+  writeFileSync(tmp, JSON.stringify(state, null, 2) + "\n", "utf8");
+  renameSync(tmp, full);
+}
+
+export interface GuardedHillclimbStepInput {
+  budgetPath: string;
+  stepId: string;
+  stepBudget: StepBudgetRequest;
+  templatePolicy: HillclimbTemplatePolicy;
+  usedUnitIds: readonly string[];
+  holdoutLock: HoldoutSplitLock | HoldoutSplitResult;
+  requireKnownDevUnits?: boolean;
+  diffSummary: DiffSummary;
+  best: HillclimbMetrics;
+  execute: () => Promise<{ candidate: HillclimbMetrics; actualUsd: number }> | { candidate: HillclimbMetrics; actualUsd: number };
+}
+
+export interface GuardedHillclimbStepResult {
+  budget: OvernightBudgetState;
+  diff: SingleKnobDiffResult;
+  decision: HillclimbDecision;
+}
+
+/**
+ * Executes one hill-climbing step under full persistent enforcement of a validated HillclimbTemplatePolicy:
+ * checks holdout lock and single-knob diff, reserves reserve-inclusive worst-case spend on disk BEFORE
+ * calling execute(), settles metered spend on disk after execution, and applies multi-metric auto-revert.
+ * If execute() throws, the reservation stays persisted fail-closed until explicitly reconciled.
+ */
+export async function runGuardedHillclimbStep(input: GuardedHillclimbStepInput): Promise<GuardedHillclimbStepResult> {
+  assertHoldoutUntouched(input.usedUnitIds, input.holdoutLock, {
+    requireKnownDevUnits: input.requireKnownDevUnits,
+  });
+  const diff = checkSingleKnobDiff(input.diffSummary, toSingleKnobOptions(input.templatePolicy));
+  const loaded = loadOvernightBudget(input.budgetPath, input.templatePolicy.overnight_cap_usd);
+  const reserved = reserveOvernightStep(loaded, input.stepId, input.stepBudget);
+  saveOvernightBudget(input.budgetPath, reserved);
+
+  const outcome = await input.execute();
+  const settled = settleOvernightStep(reserved, input.stepId, outcome.actualUsd);
+  saveOvernightBudget(input.budgetPath, settled);
+
+  const decision = decideHillclimbStep(outcome.candidate, input.best, toDecisionPolicy(input.templatePolicy));
+  return { budget: settled, diff, decision };
 }

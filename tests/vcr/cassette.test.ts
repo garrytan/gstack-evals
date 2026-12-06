@@ -257,6 +257,48 @@ describe("deterministic VCR cassette record and replay", () => {
     expect(filtered).toEqual({ "content-type": "text/plain" });
   });
 
+  test("scrubs credentials inside string-valued JSON and form-encoded bodies, and preserves repeated query param order", async () => {
+    const cassettePath = join(makeTemp("strbody"), "strbody.jsonl");
+    const rec = createVcrCassette({ path: cassettePath, mode: "record" });
+
+    const jsonSecret1 = "vcr-strjson-tok-alpha";
+    const jsonSecret2 = "vcr-strjson-apikey-beta";
+    const formSecret = "vcr-form-tok-gamma";
+    const rawJsonBody = JSON.stringify(
+      Object.fromEntries([
+        ["token", jsonSecret1],
+        ["nested", Object.fromEntries([["api_key", jsonSecret2], ["keep", true]])],
+        ["safe", "preserved"],
+      ]),
+    );
+    const rawFormBody = "q=hello&" + "api_" + "key=" + formSecret + "&lang=ts";
+
+    const r1 = await rec.execute(
+      { tool: "raw.http", input: { url: "https://example.test/list?sort=name&sort=date", body: rawFormBody } },
+      () => ({ status: 200, headers: { "Content-Type": "application/json" }, body: rawJsonBody, latency_ms: 8 }),
+    );
+    const r2 = await rec.execute(
+      { tool: "raw.http", input: { url: "https://example.test/list?sort=date&sort=name", body: rawFormBody } },
+      () => ({ status: 200, headers: { "Content-Type": "application/json" }, body: '{"order":"date-first"}', latency_ms: 9 }),
+    );
+
+    const disk = readFileSync(cassettePath, "utf8");
+    expect(disk).not.toContain(jsonSecret1);
+    expect(disk).not.toContain(jsonSecret2);
+    expect(disk).not.toContain(formSecret);
+    expect(disk).toContain("preserved");
+    expect(disk).toContain("q=hello");
+
+    // Repeated query parameter order must stay distinct while distinct keys canonicalize.
+    const kNameDate = computeVcrKey({ tool: "raw.http", input: { url: "https://example.test/list?sort=name&sort=date" } });
+    const kDateName = computeVcrKey({ tool: "raw.http", input: { url: "https://example.test/list?sort=date&sort=name" } });
+    expect(kNameDate.request_sha256).not.toBe(kDateName.request_sha256);
+
+    const rep = createVcrCassette({ path: cassettePath, mode: "replay" });
+    expect((await rep.execute({ tool: "raw.http", input: { url: "https://example.test/list?sort=name&sort=date", body: rawFormBody } })).body).toBe(r1.body);
+    expect((await rep.execute({ tool: "raw.http", input: { url: "https://example.test/list?sort=date&sort=name", body: rawFormBody } })).body).toBe(r2.body);
+  });
+
   test("mode off passes directly to live without reading or creating a cassette, and corrupt cassettes fail closed on load", async () => {
     const dir = makeTemp("off");
     const untouched = join(dir, "never-created.jsonl");

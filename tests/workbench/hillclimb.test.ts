@@ -1,6 +1,7 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   assertHoldoutUntouched,
@@ -11,13 +12,27 @@ import {
   DEFAULT_OVERNIGHT_CAP_USD,
   evaluateHillclimbStep,
   HillclimbGuardError,
+  loadHillclimbTemplate,
+  loadOvernightBudget,
   lockHoldoutSplit,
   parseGitNumstat,
+  parseHillclimbTemplate,
   reserveOvernightStep,
+  runGuardedHillclimbStep,
   settleOvernightStep,
   verifyHoldoutLock,
   type HillclimbMetrics,
 } from "../../src/workbench/hillclimb.ts";
+
+const tempDirs: string[] = [];
+const makeTemp = (label: string): string => {
+  const dir = mkdtempSync(join(tmpdir(), "gse-hc-" + label + "-"));
+  tempDirs.push(dir);
+  return dir;
+};
+afterAll(() => {
+  for (const d of tempDirs) rmSync(d, { recursive: true, force: true });
+});
 import { checkLoop, type LoopConfig } from "../../src/workbench/loop.ts";
 
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -377,5 +392,104 @@ describe("review false-blocker hill-climber template and composed gate", () => {
     });
     expect(stepResult.budgetProjection.remainingUsd).toBe(100);
     expect(stepResult.decision.action).toBe("keep");
+  });
+
+  test("loadHillclimbTemplate refuses unfilled templates and runGuardedHillclimbStep persists cumulative $150 cap on disk", async () => {
+    expectGuardError(() => loadHillclimbTemplate(templatePath), /FILL:|split_seed/);
+
+    const filledPolicy = parseHillclimbTemplate({
+      ...template,
+      hillclimb: { ...template.hillclimb, split_seed: "r149-persistent-test-seed" },
+    });
+    expect(filledPolicy.overnight_cap_usd).toBe(150);
+
+    const units = Array.from({ length: 20 }, (_, i) => "garrytan/gstack#" + (700 + i) + "@" + sha256("p" + i).slice(0, 12));
+    const split = lockHoldoutSplit(units, { holdoutFraction: filledPolicy.holdout_fraction, seed: filledPolicy.split_seed });
+    const budgetPath = join(makeTemp("budget"), "overnight-budget.json");
+
+    const best: HillclimbMetrics = {
+      primaryScore: 0.3133,
+      recall: 0.3333,
+      falseBlockersPerPr: 0.63,
+      meanCostPerPrUsd: 2.92,
+      p95LatencyMs: 60_000,
+    };
+
+    const s1 = await runGuardedHillclimbStep({
+      budgetPath,
+      stepId: "try-1",
+      stepBudget: { worstCaseUsd: 50, reserveUsd: 10 },
+      templatePolicy: filledPolicy,
+      usedUnitIds: split.devUnitIds,
+      holdoutLock: split.lock,
+      requireKnownDevUnits: true,
+      diffSummary: { files: [{ path: "review/SKILL.md", added: 15, deleted: 5 }], knobs: 1 },
+      best,
+      execute: async () => ({
+        actualUsd: 48,
+        candidate: { primaryScore: 0.38, recall: 0.3333, falseBlockersPerPr: 0.30, meanCostPerPrUsd: 2.88, p95LatencyMs: 59_000 },
+      }),
+    });
+    expect(s1.decision.action).toBe("keep");
+    expect(s1.budget.spentUsd).toBe(48);
+    expect(loadOvernightBudget(budgetPath, 150).spentUsd).toBe(48);
+
+    const s2 = await runGuardedHillclimbStep({
+      budgetPath,
+      stepId: "try-2",
+      stepBudget: { worstCaseUsd: 55, reserveUsd: 10 },
+      templatePolicy: filledPolicy,
+      usedUnitIds: split.devUnitIds,
+      holdoutLock: split.lock,
+      diffSummary: { files: [{ path: "review/checklist.md", added: 10, deleted: 2 }], knobs: 1 },
+      best,
+      execute: async () => ({
+        actualUsd: 52,
+        candidate: { primaryScore: 0.40, recall: 0.30, falseBlockersPerPr: 0.20, meanCostPerPrUsd: 2.80, p95LatencyMs: 55_000 },
+      }),
+    });
+    // Recall dropped below best (0.3333 -> 0.30): auto-revert, spend still accounted persistently ($100).
+    expect(s2.decision.action).toBe("revert");
+    expect(loadOvernightBudget(budgetPath, 150).spentUsd).toBe(100);
+
+    // Step 3 requesting $55 worst-case ($100 + $55 = $155 > $150) must be refused BEFORE execute() runs.
+    let executedOverCap = false;
+    await expect(
+      runGuardedHillclimbStep({
+        budgetPath,
+        stepId: "try-3",
+        stepBudget: { worstCaseUsd: 55, reserveUsd: 0 },
+        templatePolicy: filledPolicy,
+        usedUnitIds: split.devUnitIds,
+        holdoutLock: split.lock,
+        diffSummary: { files: [{ path: "review/SKILL.md", added: 4, deleted: 1 }], knobs: 1 },
+        best,
+        execute: async () => {
+          executedOverCap = true;
+          return { actualUsd: 1, candidate: best };
+        },
+      }),
+    ).rejects.toThrow(HillclimbGuardError);
+    expect(executedOverCap).toBe(false);
+
+    // If execute() throws mid-flight, its reservation stays persisted on disk fail-closed.
+    await expect(
+      runGuardedHillclimbStep({
+        budgetPath,
+        stepId: "try-crash",
+        stepBudget: { worstCaseUsd: 40, reserveUsd: 5 },
+        templatePolicy: filledPolicy,
+        usedUnitIds: split.devUnitIds,
+        holdoutLock: split.lock,
+        diffSummary: { files: [{ path: "review/SKILL.md", added: 4, deleted: 1 }], knobs: 1 },
+        best,
+        execute: async () => {
+          throw new Error("simulated runner crash");
+        },
+      }),
+    ).rejects.toThrow(/simulated runner crash/);
+    const afterCrash = loadOvernightBudget(budgetPath, 150);
+    expect(afterCrash.spentUsd).toBe(100);
+    expect(afterCrash.activeReservedUsd).toBe(45);
   });
 });

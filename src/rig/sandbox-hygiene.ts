@@ -202,20 +202,41 @@ function resolveStandaloneRepo(repoDir: string): { ok: true; root: string; gitDi
   if (realTarget !== realTop) {
     return { ok: false, problem: "directory is nested inside a parent git repository (" + realTop + "), not a standalone repo root" };
   }
+  const dotGit = join(realTarget, ".git");
+  const dotGitStat = lstatSync(dotGit, { throwIfNoEntry: false });
+  if (!dotGitStat) {
+    return { ok: false, problem: "repository root has no .git directory: " + realTarget };
+  }
+  if (dotGitStat.isSymbolicLink() || !dotGitStat.isDirectory()) {
+    return { ok: false, problem: ".git at " + realTarget + " must be a real directory inside the sandbox, not a symlink or gitfile" };
+  }
   const gd = runGit(repoDir, ["rev-parse", "--git-dir"], { readonly: true });
   const gcd = runGit(repoDir, ["rev-parse", "--git-common-dir"], { readonly: true });
   if (gd.status !== 0 || gcd.status !== 0 || !gd.stdout.trim() || !gcd.stdout.trim()) {
     return { ok: false, problem: "could not resolve .git directory for " + repoDir };
   }
+  const expectedGitDir = realpathSync(dotGit);
   const gitDir = realpathSync(resolve(realTarget, gd.stdout.trim()));
   const commonDir = realpathSync(resolve(realTarget, gcd.stdout.trim()));
-  if (gitDir !== commonDir) {
-    return { ok: false, problem: "linked git worktree shares common git dir " + commonDir + " outside the sandbox" };
+  if (gitDir !== expectedGitDir || commonDir !== expectedGitDir) {
+    return { ok: false, problem: "git directory (" + gitDir + ") or common dir (" + commonDir + ") escapes sandbox root " + realTarget };
+  }
+  for (const sub of ["objects", "refs", "logs"]) {
+    const subPath = join(gitDir, sub);
+    const subStat = lstatSync(subPath, { throwIfNoEntry: false });
+    if (!subStat) continue;
+    if (subStat.isSymbolicLink()) {
+      return { ok: false, problem: ".git/" + sub + " is a symlink and may escape the sandbox" };
+    }
+    const realSub = realpathSync(subPath);
+    if (realSub !== subPath && !realSub.startsWith(gitDir + "/")) {
+      return { ok: false, problem: ".git/" + sub + " resolves outside sandbox .git directory" };
+    }
   }
   return { ok: true, root: realTarget, gitDir };
 }
 
-function findNestedGit(repoRoot: string): { paths: string[]; errors: string[] } {
+function findNestedGit(workTree: string): { paths: string[]; errors: string[] } {
   const found: string[] = [];
   const errors: string[] = [];
   const walk = (dir: string): void => {
@@ -224,32 +245,31 @@ function findNestedGit(repoRoot: string): { paths: string[]; errors: string[] } 
       entries = readdirSync(dir, { withFileTypes: true });
     } catch (error) {
       const code = (error as NodeJS.ErrnoException)?.code;
-      if (code !== "ENOENT") errors.push("unreadable directory while scanning for nested .git: " + relative(repoRoot, dir));
+      if (code !== "ENOENT") errors.push("unreadable directory while scanning for nested .git: " + relative(workTree, dir));
       return;
     }
     for (const entry of entries) {
       const full = join(dir, entry.name);
-      const rel = relative(repoRoot, full);
+      const rel = relative(workTree, full);
       if (rel === ".git") continue;
       if (entry.name === ".git") {
         found.push(rel);
         continue;
       }
-      if (entry.name === "node_modules") continue;
       if (entry.isSymbolicLink()) continue;
       if (entry.isDirectory()) walk(full);
     }
   };
-  walk(repoRoot);
+  walk(workTree);
   return { paths: found.sort(), errors };
 }
 
 function readCommitEpochs(
-  repoRoot: string,
+  workTree: string,
   oids: readonly string[],
 ): { ok: true; commits: Array<{ oid: string; authorEpoch: number; committerEpoch: number }> } | { ok: false; error: string } {
   if (!oids.length) return { ok: true, commits: [] };
-  const log = runGit(repoRoot, ["log", "--no-walk=unsorted", "--stdin", "--format=%H %at %ct"], {
+  const log = runGit(workTree, ["log", "--no-walk=unsorted", "--stdin", "--format=%H %at %ct"], {
     readonly: true,
     input: oids.join("\n") + "\n",
   });
