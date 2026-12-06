@@ -41,6 +41,14 @@ EPOCHAL_API_KEY= bun quick/epochal-cat1-investigate/capture-vcr.ts \
   --replay quick/epochal-cat1-investigate/tests/fixtures/synthetic-cassette.jsonl
 ```
 
+## Phase 2 reference subjects and judges
+
+Phase 1 runs keylessly (`--dry-run`) without invoking a live model driver. `types.ts` exports the recommended Phase 2 reference roster and cross-family judge selector for upcoming live drivers:
+
+- **Recommended frontier subjects:** `claude-opus-5-5` (Claude Code) and `google/gemini-4-neon` (through OpenRouter pinned to Google Vertex), exported as `DEFAULT_FRONTIER_SUBJECTS`.
+- **Low-cost primary subject:** `particle-ai/particle-1` (`DEFAULT_LOW_COST_SUBJECT`). `gpt-6.2-sol` and `gpt-6.1-sol` are retained only for frozen plans or optional explicit Codex-host runs.
+- **Grading and cross-family judges:** Primary task grading is 100% deterministic code grading with no LLM judge. For any optional Phase 2 LLM judge or calibration panel, call `selectCrossFamilyJudges(subjects)` (or read `DEFAULT_CROSS_FAMILY_JUDGES`) so every subject family in the run is excluded: single-subject `google/gemini-4-neon` uses non-Google judges (`claude-opus-5-5`, `gpt-6.2-astra`, `x-ai/grok-4.7`), single-subject `claude-opus-5-5` uses `google/gemini-4-neon`, `gpt-6.2-astra`, or `x-ai/grok-4.7`, and paired Opus 5.5 + Neon runs use `gpt-6.2-astra` or `x-ai/grok-4.7`.
+
 ## Module layout
 
 - `tasks/`: 6 task definitions with blinded candidate repos, failing reproduction tests, grader-side acceptance tests, naive symptom-masking patches, and reference root-cause patches.

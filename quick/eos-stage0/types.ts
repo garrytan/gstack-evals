@@ -50,6 +50,49 @@ export const GSTACK_BASELINE_COMMIT = "5a0f2a3f69db";
 export const STAGE0_MAX_CAP_PER_SUITE_USD = 25;
 export const STAGE0_MAX_TOTAL_CAP_USD = 125;
 
+/** Recommended Phase 2 frontier subjects for live drivers (Opus 5.5 + Gemini 4 Neon via OpenRouter). */
+export const DEFAULT_FRONTIER_SUBJECTS = ["claude-opus-5-5", "google/gemini-4-neon"] as const;
+
+/** Recommended Phase 2 low-cost primary subject for live drivers. */
+export const DEFAULT_LOW_COST_SUBJECT = "particle-ai/particle-1" as const;
+
+/** Candidate judges drawn from policy/models.json for optional Phase 2 cross-family judging. */
+export const DEFAULT_JUDGE_CANDIDATES = [
+  "claude-opus-5-5",
+  "google/gemini-4-neon",
+  "gpt-6.2-astra",
+  "x-ai/grok-4.7",
+] as const;
+
+function subjectFamily(modelId: string): string {
+  const lower = modelId.toLowerCase();
+  if (lower.includes("/")) {
+    const parts = lower.split("/").filter(Boolean);
+    const lab = parts[0] === "openrouter" && parts.length > 2 ? parts[1]! : parts[0]!;
+    return lab === "xai" ? "x-ai" : lab;
+  }
+  if (lower.startsWith("claude-")) return "anthropic";
+  if (lower.startsWith("gpt-")) return "openai";
+  return lower;
+}
+
+/**
+ * Selects cross-family judges excluding the provider family of every subject in the run
+ * (for example, Opus 5.5 + Gemini 4 Neon excludes both anthropic and google, leaving GPT-6.2 Astra and Grok 4.7).
+ */
+export function selectCrossFamilyJudges(subjects: readonly string[]): string[] {
+  const excluded = new Set(subjects.map(subjectFamily));
+  return DEFAULT_JUDGE_CANDIDATES.filter((judge) => !excluded.has(subjectFamily(judge)));
+}
+
+/** Pre-filtered single-subject and paired-frontier cross-family judge rosters for Phase 2 drivers. */
+export const DEFAULT_CROSS_FAMILY_JUDGES = {
+  "claude-opus-5-5": selectCrossFamilyJudges(["claude-opus-5-5"]),
+  "google/gemini-4-neon": selectCrossFamilyJudges(["google/gemini-4-neon"]),
+  "particle-ai/particle-1": selectCrossFamilyJudges(["particle-ai/particle-1"]),
+  paired_frontier: selectCrossFamilyJudges(DEFAULT_FRONTIER_SUBJECTS),
+} as const;
+
 export interface CommitStep {
   message: string;
   timestampIso: string;

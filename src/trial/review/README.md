@@ -72,8 +72,12 @@ finish (plus any remaining unit trees and `<out>/units/.scratch` on exit), keepi
 
 - Task id: `<repo name>-<pr>-<first 8 of head>`. The agent sees only /work/<task id>, seeded with the unit tree.
 - Models: `--models` takes policy models with a Claude Code route (provider anthropic or openrouter), or under
-  `--host codex` a Codex route (provider openai or openrouter), and the dry run prints each one's provider. GPT-6.1 Sol runs as `openai/gpt-6.1-sol`, through OpenRouter's Anthropic-compatible
-  Messages route; `gpt-6.1-sol` is its openai route, which the judge and the Codex host use.
+  `--host codex` a Codex route (provider openai or openrouter), and the dry run prints each one's provider. Active
+  default frontier subjects for new runs are `claude-opus-5-5` (direct Anthropic) and `google/gemini-4-neon` (through
+  OpenRouter's Anthropic-compatible Messages route on `--host claude` or Responses on `--host codex`), plus
+  `particle-ai/particle-1` as the low-cost primary. Any judge scoring `google/gemini-4-neon` must be non-Google (such as
+  `claude-opus-5-5` or `gpt-6.2-astra`). Retained frozen-plan and optional Codex-host entries (`gpt-6.2-sol`,
+  `gpt-6.1-sol`, and `openai/gpt-6.1-sol`) remain routable for backward compatibility.
 - Prompt: the told prompt with the arm's command (none no prefix, gstack /review, pstack /pstack:interrogate, tstack
   /sol-loop with "Run one review round and stop before any fix.") and the base branch.
 - Session key: the unit tree's digest in fixture_tree, the told template's sha256 in task, the parser's source sha256 in

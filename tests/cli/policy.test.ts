@@ -74,6 +74,27 @@ describe("the default model policy", () => {
     expect(familyOf(def, def.policy.defaults.adjudicator.openrouter)).not.toBe("google");
   });
 
+  // Value: protects=active frontier subjects Opus 5.5 + Gemini 4 Neon (+ particle-1) have cross-family judges in policy/models.json while keeping backward-compatible policy defaults and file digest intact for existing locks and caches; fails_when=Neon or Opus loses cross-family judging, a Google judge is default for Neon, or policy defaults change unexpectedly; why_new=replacing GPT-6.2 Sol with Gemini 4 Neon across active eval defaults without breaking policy-hash locks; seam=policy/models.json, modelProblem and familyOf; no_claim=live provider routing
+  test("supports Opus 5.5 and Gemini 4 Neon as primary frontier subjects with cross-family judging and backward-compatible defaults", () => {
+    expect(def.policy.defaults.judge).toEqual({ anthropic: "gpt-6.1-sol", openai: "claude-opus-5-5", openrouter: "claude-opus-5-5" });
+    expect(def.policy.defaults.adjudicator).toEqual({ anthropic: "gpt-6.1-sol", openai: "claude-opus-5-5", openrouter: "claude-opus-5-5" });
+    expect(subject(def, "particle-ai/particle-1")).toBeNull();
+
+    // Gemini 4 Neon as primary subject judged by non-Google frontier judges (Opus 5.5 default, GPT-6.2 Astra, or Grok 4.7).
+    expect(subject(def, "google/gemini-4-neon")).toBeNull();
+    for (const j of ["claude-opus-5-5", "gpt-6.2-astra", "x-ai/grok-4.7"]) {
+      expect(judge(def, j)).toBeNull();
+      expect(familyOf(def, j)).not.toBe(familyOf(def, "google/gemini-4-neon"));
+    }
+
+    // Claude Opus 5.5 as primary subject judged by Gemini 4 Neon or GPT-6.2 Astra.
+    expect(subject(def, "claude-opus-5-5")).toBeNull();
+    for (const j of ["google/gemini-4-neon", "gpt-6.2-astra"]) {
+      expect(judge(def, j)).toBeNull();
+      expect(familyOf(def, j)).not.toBe(familyOf(def, "claude-opus-5-5"));
+    }
+  });
+
   // Value: protects=familyOf resolves upstream lab families across OpenRouter so Google models share one family while distinct OpenRouter labs stay distinct; fails_when=Neon and Carbon map to different families or non-Google OpenRouter labs collapse into the same family as Google; why_new=OpenRouter now hosts multiple judge and subject labs; seam=familyOf in policy.ts; no_claim=provider routing
   test("familyOf resolves upstream lab families across direct and OpenRouter routes", () => {
     expect(familyOf(def, "claude-opus-5-5")).toBe("anthropic");
