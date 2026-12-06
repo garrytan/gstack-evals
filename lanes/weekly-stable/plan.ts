@@ -11,7 +11,7 @@ import { appendRow, fromMicros, Ledger, readRows, toMicros, type Row } from "../
 import { loadMultiLangPool, MULTILANG_POOL_FILE, MULTILANG_POOL_SHA256, parseMultiLangPayloadPins } from "../../quick/laneb/runner/materialize-multilang.ts";
 import { blockUsd } from "../delivery-route/money.ts";
 import { frontMatterDigests, sha256, TASK_SETUP } from "../delivery-route/pins.ts";
-import { armOfLabel, CHANGE1, CHANGE6, CHANGE9, isPilot, isTaskSetId, isWeeklyArm, labelsOf, MODELS, modelOfItem, PART_CAPS, PILOTS, PREREG, REPO, S390, S390_TASKS, specOf, tarNameOf, TASK_SET, TASK_SETS, TASKS, V2_TASKS, WEEK_ITEM, weekStop, WEEKLY, WEEKLY_ARM_NAMES, WEEKLY_ARMS, wingPaid, type ModelKey, type TaskSetId, type WeeklyArm } from "./pins.ts";
+import { armOfLabel, CHANGE1, CHANGE6, CHANGE9, CHANGE11, isPilot, isTaskSetId, isWeeklyArm, labelsOf, MODELS, modelOfItem, PART_CAPS, partsOf, PILOTS, PREREG, REPO, S390, S390_TASKS, specOf, tarNameOf, TASK_SET, TASK_SETS, TASKS, V2_NEON_TASKS, V2_TASKS, WEEK_ITEM, weekStop, WEEKLY, WEEKLY_ARM_NAMES, WEEKLY_ARMS, wingPaid, type ModelKey, type TaskSetId, type WeeklyArm } from "./pins.ts";
 
 /** Task-set names Lane B's prepare-run.ts and L1 ItemDef materialize natively. */
 export const HARNESS_TASK_SETS = ["swerebench-r3a4", "swerebench-multilang", "tb2"] as const satisfies readonly ItemDef["taskSet"][];
@@ -42,11 +42,20 @@ export function isoWeek(date: string) {
 }
 /** A week's base name, ws-<date> or ws-<date>-r<n>; part k's item is the base plus -<k>. */
 export const weekBase = (date: string, remeasure = 0) => "ws-" + date + (remeasure ? "-r" + remeasure : "");
-/** A model's three part items: ws-<date>-<k> for Opus, ws-<date>-sol-<k> for Sol, ws-<date>-neon-<k> for Neon. */
-export const itemsOf = (base: string, m: ModelKey) => [1, 2, 3].map((k) => base + (m === "opus" ? "-" : "-" + m + "-") + k);
+/** A model's part items: ws-<date>-1..3 for Opus, ws-<date>-sol-1..3 for Sol, ws-<date>-neon-1 for Neon (pre-run change 11). */
+export const itemsOf = (base: string, m: ModelKey) =>
+  Array.from({ length: partsOf(m) }, (_, i) => base + (m === "opus" ? "-" : "-" + m + "-") + (i + 1));
 /** Every part item of the week's models, in model order. */
 export const partItems = (base: string, models: readonly ModelKey[] = ["opus"]) => models.flatMap((m) => itemsOf(base, m));
-export const partOf = (item: string) => Number(WEEK_ITEM.exec(item)?.[4] ?? usage("unknown item " + item + "; ws-<YYYY-MM-DD>[-r<n>]-[sol-|neon-]<1|2|3>, " + PILOTS.opus.item + ", " + PILOTS.sol.item + " or " + PILOTS.neon.item));
+export function partOf(item: string): number {
+  const match = WEEK_ITEM.exec(item);
+  const maxParts = partsOf(modelOfItem(item));
+  const k = match ? Number(match[4]) : NaN;
+  if (!match || k < 1 || k > maxParts) {
+    usage("unknown item " + item + "; ws-<YYYY-MM-DD>[-r<n>]-[sol-|neon-]<" + (maxParts === 1 ? "1" : "1.." + maxParts) + ">, " + PILOTS.opus.item + ", " + PILOTS.sol.item + " or " + PILOTS.neon.item);
+  }
+  return k;
+}
 export const baseOf = (item: string) => item.replace(/-(sol-|neon-)?[1-3]$/, "");
 /** A week part item's work dir beside week.json: p<k> for Opus, s<k> for Sol, n<k> for Neon. */
 export const dirOf = (item: string) => MODELS[modelOfItem(item)].dir + partOf(item);
@@ -124,7 +133,7 @@ function harnessPoolTasks(harnessTaskSet: HarnessTaskSet, repo: string): Set<str
 }
 
 /** Loads and validates a pluggable v2 (or v1) task-set manifest JSON file. */
-export function loadTaskSetFile(file: string, repo = REPO): TaskSetSpec {
+export function loadTaskSetFile(file: string, repo = REPO, expectedParts: number = S390.parts): TaskSetSpec {
   if (!existsSync(file)) pinErr("task_set manifest does not exist: " + file);
   const raw = readFileSync(file, "utf8");
   let m: TaskSetManifest;
@@ -137,8 +146,9 @@ export function loadTaskSetFile(file: string, repo = REPO): TaskSetSpec {
   }
   const harnessTaskSet = m.harness_task_set as HarnessTaskSet;
   if (typeof m.area !== "string" || !m.area.trim()) pinErr(file + ": area must be a non-empty string");
-  if (!Array.isArray(m.run) || m.run.length < S390.parts || !m.run.every(isSafeTaskId)) {
-    pinErr(file + ": run must be an array of at least " + S390.parts + " valid task ids");
+  const minRun = Math.max(2, expectedParts);
+  if (!Array.isArray(m.run) || m.run.length < minRun || !m.run.every(isSafeTaskId)) {
+    pinErr(file + ": run must be an array of at least " + minRun + " valid task ids");
   }
   if (!Array.isArray(m.pilot) || !m.pilot.length || !m.pilot.every(isSafeTaskId)) pinErr(file + ": pilot must be a non-empty array of valid task ids");
   if (new Set(m.run).size !== m.run.length) pinErr(file + ": run holds duplicate task ids");
@@ -165,17 +175,17 @@ export function loadTaskSetFile(file: string, repo = REPO): TaskSetSpec {
       if (typeof v !== "string" || !v.trim()) pinErr(file + ": strata[" + k + "] must be a non-empty string");
     }
   }
-  const parts = m.parts ?? S390.parts;
-  if (!Number.isInteger(parts) || parts !== S390.parts) pinErr(file + ": parts must be " + S390.parts + " (weekly-stable plans " + S390.parts + " host items per model), not " + JSON.stringify(m.parts));
+  const parts = m.parts ?? expectedParts;
+  if (!Number.isInteger(parts) || parts !== expectedParts) pinErr(file + ": parts must be " + expectedParts + " (weekly-stable plans " + expectedParts + " host item" + (expectedParts === 1 ? "" : "s") + " per model), not " + JSON.stringify(m.parts));
   const half = Math.floor(m.run.length / 2);
   const lookTasks = m.look_tasks ?? half;
   if (!Number.isInteger(lookTasks) || lookTasks !== half || lookTasks < 2) {
     pinErr(file + ": look_tasks must be floor(run.length/2) (" + half + ", at least 2) to match S390's half-N O'Brien-Fleming stop bounds, not " + JSON.stringify(m.look_tasks));
   }
-  const maxDroppedLimit = m.run.length - S390.parts;
+  const maxDroppedLimit = m.run.length - minRun;
   const maxDropped = m.max_dropped ?? Math.min(maxDroppedLimit, Math.max(1, Math.floor(m.run.length * 0.1)));
   if (!Number.isInteger(maxDropped) || maxDropped < 0 || maxDropped > maxDroppedLimit) {
-    pinErr(file + ": max_dropped must be an integer in 0.." + maxDroppedLimit + " (at least " + S390.parts + " tasks must remain), not " + JSON.stringify(m.max_dropped));
+    pinErr(file + ": max_dropped must be an integer in 0.." + maxDroppedLimit + " (at least " + minRun + " tasks must remain), not " + JSON.stringify(m.max_dropped));
   }
   let maxUngraded: Record<WeeklyArm, number>;
   if (m.max_ungraded === undefined) {
@@ -236,10 +246,37 @@ export function pinnedV2TaskSet(repo = REPO): TaskSetSpec {
   return spec;
 }
 
+/** Verifies and loads pre-run change 11's SHA256-pinned 20-task language-stratified MultiLang v2 slice for Neon,
+ *  asserting strict subset membership in pre-run change 9's 120-task run list and zero overlap with pilot tasks. */
+export function pinnedV2NeonTaskSet(repo = REPO): TaskSetSpec {
+  bundleText(V2_NEON_TASKS.file, V2_NEON_TASKS.sha256, repo);
+  const spec = loadTaskSetFile(join(repo, V2_NEON_TASKS.file), repo, partsOf("neon"));
+  if (spec.id !== "v2" || spec.run.length !== V2_NEON_TASKS.tasks || spec.pilot.length !== V2_NEON_TASKS.pilot) {
+    pinErr(V2_NEON_TASKS.file + " does not hold " + V2_NEON_TASKS.tasks + " run and " + V2_NEON_TASKS.pilot + " pilot tasks");
+  }
+  const base = pinnedV2TaskSet(repo);
+  const baseRun = new Set(base.run), basePilot = new Set(base.pilot);
+  const stray = spec.run.filter((t) => !baseRun.has(t));
+  if (stray.length) pinErr(V2_NEON_TASKS.file + " contains task(s) outside " + V2_TASKS.file + "'s run list: " + stray.slice(0, 3).join(", "));
+  if (spec.run.some((t) => basePilot.has(t))) pinErr(V2_NEON_TASKS.file + " run overlaps " + V2_TASKS.file + "'s pilot tasks");
+  if (spec.pilot.join(",") !== base.pilot.join(",")) pinErr(V2_NEON_TASKS.file + " pilot list differs from " + V2_TASKS.file);
+  for (const t of spec.run) {
+    if (base.strata?.[t] && spec.strata?.[t] !== base.strata[t]) {
+      pinErr(V2_NEON_TASKS.file + " stratum for " + t + " (" + spec.strata?.[t] + ") differs from " + V2_TASKS.file + " (" + base.strata[t] + ")");
+    }
+  }
+  return spec;
+}
+
+export type ModelTaskSetRef = {
+  task_set_file: string;
+  task_set_sha256: string;
+};
 export type TaskSetRef = {
   task_set?: TaskSetId;
   task_set_file?: string | null;
   task_set_sha256?: string | null;
+  model_task_sets?: Partial<Record<ModelKey, ModelTaskSetRef>> | null;
   multilang_payload_pins_file?: string | null;
   multilang_payload_pins_sha256?: string | null;
   [WEEK_DIR_SYM]?: string;
@@ -271,7 +308,7 @@ export function resolveMultiLangPins(ts: TaskSetSpec, ref: TaskSetRef | null, ba
 }
 
 /** Resolves a week's active task set: frozen v1 by default, or validated v2 manifest when task_set is "v2". */
-export function taskSetOf(week?: TaskSetRef | null, repo = REPO, baseDir?: string): TaskSetSpec {
+export function taskSetOf(week?: TaskSetRef | null, repo = REPO, baseDir?: string, expectedParts: number = S390.parts): TaskSetSpec {
   const id: TaskSetId = week?.task_set ?? "v1";
   if (id === "v1") {
     const { run, pilot } = taskLists(repo);
@@ -285,10 +322,59 @@ export function taskSetOf(week?: TaskSetRef | null, repo = REPO, baseDir?: strin
   if (!rawFile) pinErr("task_set " + id + " requires --task-set-file <manifest.json> (or " + WEEKLY.taskSetFileEnv + ")");
   const dir = baseDir ?? week?.[WEEK_DIR_SYM];
   const file = isAbsolute(rawFile) ? rawFile : dir ? join(dir, rawFile) : rawFile;
-  const spec = loadTaskSetFile(file, repo);
+  const spec = loadTaskSetFile(file, repo, expectedParts);
   if (spec.id !== id) pinErr(file + ": manifest id is " + spec.id + ", not " + id);
   if (week?.task_set_sha256 && spec.sha256 !== week.task_set_sha256) pinErr(file + ": sha256 " + spec.sha256 + " does not match week.json's " + week.task_set_sha256);
   return spec;
+}
+
+/** Resolves a pilot item's task set: accepts either the week's full 3-part v2 manifest or a model's own part-count slice
+ *  manifest (e.g. Neon's 1-part slice), since both carry the same 3 pilot tasks. */
+export function pilotTaskSetOf(ref: TaskSetRef | null | undefined, model: ModelKey, repo = REPO, baseDir?: string): TaskSetSpec {
+  const id: TaskSetId = ref?.task_set ?? "v1";
+  if (id === "v1") return taskSetOf(ref, repo, baseDir);
+  const rawFile = ref?.task_set_file ?? process.env[WEEKLY.taskSetFileEnv] ?? "";
+  if (!rawFile) return taskSetOf(ref, repo, baseDir);
+  const dir = baseDir ?? ref?.[WEEK_DIR_SYM];
+  const file = isAbsolute(rawFile) ? rawFile : dir ? join(dir, rawFile) : rawFile;
+  let declaredParts: unknown;
+  if (existsSync(file)) {
+    try { declaredParts = JSON.parse(readFileSync(file, "utf8"))?.parts; } catch { declaredParts = undefined; }
+  }
+  const wantParts = declaredParts === partsOf(model) ? partsOf(model) : S390.parts;
+  return taskSetOf(ref, repo, baseDir, wantParts);
+}
+
+/** Resolves a model's active task set for a week: honors an archived per-model slice in week.model_task_sets[model],
+ *  defaults Neon on pre-run change 9's pinned 120-task v2 manifest to pre-run change 11's 20-task stratified slice,
+ *  and otherwise returns the week's base task set (keeping Opus v2 120-task and historical v1/Sol weeks intact). */
+export function taskSetForModel(week?: TaskSetRef | null, model: ModelKey = "opus", repo = REPO, baseDir?: string): TaskSetSpec {
+  const base = taskSetOf(week, repo, baseDir);
+  const override = week?.model_task_sets?.[model];
+  if (override) {
+    if (!override.task_set_file || typeof override.task_set_file !== "string") {
+      pinErr("week.json model_task_sets." + model + " is missing task_set_file");
+    }
+    if (!override.task_set_sha256 || !/^[0-9a-f]{64}$/.test(override.task_set_sha256)) {
+      pinErr("week.json model_task_sets." + model + " is missing a valid 64-hex task_set_sha256");
+    }
+    const dir = baseDir ?? week?.[WEEK_DIR_SYM];
+    const file = isAbsolute(override.task_set_file) ? override.task_set_file : dir ? join(dir, override.task_set_file) : override.task_set_file;
+    const spec = loadTaskSetFile(file, repo, partsOf(model));
+    if (spec.id !== base.id) pinErr(file + ": model slice id is " + spec.id + ", not " + base.id);
+    if (spec.harnessTaskSet !== base.harnessTaskSet) pinErr(file + ": model slice harness_task_set is " + spec.harnessTaskSet + ", not " + base.harnessTaskSet);
+    if (spec.sha256 !== override.task_set_sha256) pinErr(file + ": sha256 " + spec.sha256 + " does not match week.json's " + override.task_set_sha256);
+    const baseRun = new Set(base.run), basePilot = new Set(base.pilot);
+    const strayRun = spec.run.filter((t) => !baseRun.has(t));
+    if (strayRun.length) pinErr(file + ": model slice contains run task(s) outside the week's base run list: " + strayRun.slice(0, 3).join(", "));
+    const strayPilot = spec.pilot.filter((t) => !basePilot.has(t));
+    if (strayPilot.length) pinErr(file + ": model slice contains pilot task(s) outside the week's base pilot list: " + strayPilot.slice(0, 3).join(", "));
+    return spec;
+  }
+  if (model === "neon" && base.id === "v2" && base.sha256 === V2_TASKS.sha256) {
+    return pinnedV2NeonTaskSet(repo);
+  }
+  return base;
 }
 
 /** Splits kept tasks into parts in run order (S390 default: 3 parts of 44, 43 and 43). */
@@ -306,7 +392,7 @@ export function weekPlan(item: string, run: string[], pilot: string[], dropped: 
   const m = modelOfItem(item), name = (p: string) => partNameOf(m, p), [c, s] = labelsOf(m);
   const part = (p: string, rects: { tasks: string[]; arms: string[]; attempts: number }[]): PartPlan => ({ name: name(p), prefix: prefixOf(item, name(p)), rects: seeded(rects, seed) });
   if (isPilot(item)) return [part("pilot", [{ tasks: pilot, arms: labelsOf(m), attempts: 1 }])];
-  const k = partOf(item), tasks = partTasks(run.filter((t) => !dropped.includes(t)))[k - 1] ?? usage("part " + k + " holds no task");
+  const k = partOf(item), tasks = partTasks(run.filter((t) => !dropped.includes(t)), partsOf(m))[k - 1] ?? usage("part " + k + " holds no task");
   return [...(k === 1 ? [part("smoke", [{ tasks: pilot, arms: [c!], attempts: 1 }])] : []), part("s390-" + k, [
     { tasks, arms: labelsOf(m), attempts: 1 }, { tasks, arms: [c!, s!], attempts: 1 }, { tasks, arms: [c!, s!], attempts: 1 },
   ])];
@@ -329,7 +415,7 @@ export function projection(item: string, parts: PartPlan[]) {
   return { sessions: proj.reduce((x, p) => x + p.sessions, 0), expected, parallel: parallelUsd(item, parts), vm, cap: capOf(item) };
 }
 
-export type WeekState = { date: string; base: string; seed: number; candidate: string; stable: string; stable_tag: string; dropped: string[]; models?: ModelKey[]; sol_effort?: string | null; task_set?: TaskSetId; task_set_file?: string | null; task_set_sha256?: string | null; multilang_payload_pins_file?: string | null; multilang_payload_pins_sha256?: string | null; [WEEK_DIR_SYM]?: string };
+export type WeekState = { date: string; base: string; seed: number; candidate: string; stable: string; stable_tag: string; dropped: string[]; models?: ModelKey[]; sol_effort?: string | null; task_set?: TaskSetId; task_set_file?: string | null; task_set_sha256?: string | null; model_task_sets?: Partial<Record<ModelKey, ModelTaskSetRef>> | null; multilang_payload_pins_file?: string | null; multilang_payload_pins_sha256?: string | null; [WEEK_DIR_SYM]?: string };
 /** The models a week runs: those resolve recorded, Opus alone for a week resolved before pre-run change 6. */
 export const modelsOf = (w: { models?: ModelKey[] } | null) => w?.models ?? (["opus"] as ModelKey[]);
 /** Sol's pinned effort for a week: sol_effort recorded at resolve, "low" for historical weeks resolved before sol_effort existed, or MODELS.sol.effort when no week is given. */
@@ -341,9 +427,12 @@ export const SOL_PREPARE = WEEKLY_PREPARE;
 export const SOL_PROXY = WEEKLY_PROXY_ROUTES;
 export function profileFor(item: string, week: WeekState | null, repo = REPO, baseDir?: string, pilotTaskSet?: TaskSetRef | null): Profile {
   const ref = week ?? pilotTaskSet ?? null;
-  const ts = taskSetOf(ref, repo, baseDir), seed = week?.seed ?? weekSeed(new Date().toISOString().slice(0, 10)), m = modelOfItem(item), M = MODELS[m];
+  const m = modelOfItem(item), M = MODELS[m];
+  const baseTs = isPilot(item) ? pilotTaskSetOf(ref, m, repo, baseDir) : taskSetOf(ref, repo, baseDir);
+  const ts = isPilot(item) ? baseTs : taskSetForModel(ref, m, repo, baseDir);
+  const seed = week?.seed ?? weekSeed(new Date().toISOString().slice(0, 10));
   const def: ItemDef = { capUsd: capOf(item), taskSet: ts.harnessTaskSet, cells: M.cells, allowanceUsd: M.allowanceUsd, model: M.id };
-  const payloadPins = resolveMultiLangPins(ts, ref, baseDir);
+  const payloadPins = resolveMultiLangPins(ts.payloadDigests ? ts : baseTs, ref, baseDir);
   return {
     items: { [item]: def },
     armSpecs: Object.fromEntries(WEEKLY_ARM_NAMES.map((a, i) => [labelsOf(m)[i]!, specOf(m, a)])),
@@ -359,7 +448,7 @@ export function profileFor(item: string, week: WeekState | null, repo = REPO, ba
     ...(payloadPins ? { payloadPins } : {}),
     attempt2: { skip: () => null, owed: (runs) => owedReruns(runs, m === "sol" ? solEffortOf(week) : undefined) },
     parts: (name, _frozen, inputs) => {
-      for (const dir of [PREREG, CHANGE1, ...(m === "sol" ? [CHANGE6] : []), ...(m === "neon" || ts.id === "v2" ? [CHANGE9] : [])]) for (const [f, d] of frontMatterDigests(readFileSync(join(repo, dir, "README.md"), "utf8"))) inputs[dir.split("/").pop() + "/" + f] = d;
+      for (const dir of [PREREG, CHANGE1, ...(m === "sol" ? [CHANGE6] : []), ...(m === "neon" || ts.id === "v2" ? [CHANGE9] : []), ...(m === "neon" ? [CHANGE11] : [])]) for (const [f, d] of frontMatterDigests(readFileSync(join(repo, dir, "README.md"), "utf8"))) inputs[dir.split("/").pop() + "/" + f] = d;
       if (week) {
         inputs["week:candidate"] = week.candidate; inputs["week:stable"] = week.stable; inputs["week:dropped"] = week.dropped.join(",") || "-";
       }
@@ -403,7 +492,7 @@ export function approve(path: string, item: string, capUsd: number, by: string) 
   const pilotSource = m === "sol"
     ? "Sol's one-time pilot's $" + PILOTS.sol.capUsd + " cap (pre-run change 6)"
     : m === "neon"
-      ? "Neon's one-time pilot's $" + PILOTS.neon.capUsd + " cap (OpenRouter google-vertex/global)"
+      ? "Neon's one-time pilot's $" + PILOTS.neon.capUsd + " cap (OpenRouter google-vertex/global, pre-run change 11)"
       : "the one-time pilot's $" + PILOTS.opus.capUsd + " cap (pre-run change 3)";
   new Ledger(path, item).approve(capUsd, { approved_by: by, source: isPilot(item) ? "weekly stable number: " + pilotSource : "weekly stable number: " + wing + "part " + partOf(item) + "'s share of the week's $" + wingPaid(m) + " " + wing + "paid cap" });
   itemCheck(readRows(path), item, capOf(item));
@@ -442,7 +531,7 @@ function itemProjection(item: string, rows: Row[], plan: { parts: PartPlan[]; fi
   return { item, ...t, closed, total, left: left.length, counted: t.done ? t.settled : Math.max(t.settled + t.open, total) };
 }
 /** The launch guard. The item's projection against its cap; for a week's part, every part of the week's models plus the
- *  weekly thread's own meter against the week stop ($645 Opus alone, $1,020 Opus+Sol, $1,520 Opus+Sol+Neon). The other items
+ *  weekly thread's own meter against the week stop ($645 Opus alone, $1,145 Opus+Neon, $1,020 Opus+Sol, $1,520 Opus+Sol+Neon). The other items
  *  of a closed model (Sol after its build failed before ./setup, pre-run change 7) count only what they spent, since none of
  *  their parts will run. A relaunch is never refused on money: an overshoot prints OVERSHOOT for the Captain and the relaunch
  *  salvages first. */

@@ -26,8 +26,8 @@ describe("pins", () => {
     const cells = JSON.parse(readFileSync(join(REPO, "quick/laneb/config", MODELS.sol.cells), "utf8"));
     expect(cells.models.find((m: { id: string }) => m.id === MODELS.sol.id)?.session_cap_usd).toBe(MODELS.sol.allowanceUsd);
   });
-  test("Sol is on after its pilot passed (pre-run change 7); an Opus-only week still carries the pre-run change 6 line", () => {
-    expect(SOL_ENABLED).toBe(true);
+  test("Sol is off by default after pre-run change 11; an Opus-only week still carries the pre-run change 6 line", () => {
+    expect(SOL_ENABLED).toBe(false);
     expect(SOL_LINE).toContain("pre-run change 6");
   });
   test("labels, items, work dirs and caps", () => {
@@ -438,7 +438,7 @@ describe("the Codex arm build reads ./setup's exit code, not BuildKit's log", ()
     roots.push(root);
     mkdirSync(bin); mkdirSync(src);
     const git = (...a: string[]) => spawnSync(real, ["-C", src, ...a], { encoding: "utf8", env: { ...process.env, ...ENV } }).stdout.trim();
-    git("init", "-q"); writeFileSync(join(src, "VERSION"), "1.0.0\n"); git("add", "."); git("commit", "-q", "-m", "x"); git("config", "uploadpack.allowAnySHA1InWant", "true");
+    git("init", "-q"); writeFileSync(join(src, "VERSION"), "1.0.0\n"); git("add", "."); git("commit", "-q", "-m", "x"); git("config", "uploadpack.allowAnySHA1InWant", "true"); // pregate-literal: SOL_ENABLED=true git config value
     const sha = git("rev-parse", "HEAD"), core = git("--exec-path") + "/git";
     writeFileSync(join(bin, "git"), "#!/usr/bin/env bash\nargs=()\nfor a in \"$@\"; do [ \"$a\" = https://github.com/garrytan/gstack.git ] && a=file://" + src + "; args+=(\"$a\"); done\nexec " + core + " \"${args[@]}\"\n");
     writeFileSync(join(bin, "docker"), DOCKER);

@@ -17,13 +17,16 @@ export const CHANGE6 = "wiki/plans/2026-11-29-geva-612-weekly-stable-pre-run-cha
 export const CHANGE8 = "wiki/plans/2026-12-05-weekly-stable-pre-run-change-8";
 export const CHANGE9 = "wiki/plans/2026-12-05-weekly-stable-pre-run-change-9";
 export const CHANGE10 = "wiki/plans/2026-12-06-weekly-stable-pre-run-change-10";
+export const CHANGE11 = "wiki/plans/2026-12-06-weekly-stable-pre-run-change-11";
 
 // tasks.txt: 80 "run" lines in run order, then the three "pilot" lines. s390-tasks.txt: all 130 in run order, its first 80
-// the run lines. task-set-v2.json: 120 oracle-verified MultiLang bug tasks + 3 pilot tasks. All checked against these digests
-// and their bundles' front matter.
+// the run lines. task-set-v2.json: 120 oracle-verified MultiLang bug tasks + 3 pilot tasks. task-set-v2-neon-20.json: frozen
+// 20-task language-stratified MultiLang v2 subset for Gemini 4 Neon + the same 3 pilot tasks. All checked against these
+// digests and their bundles' front matter.
 export const TASKS = { file: PREREG + "/tasks.txt", sha256: "ea4f2f65f90a1f06f18c3c4c6d5a98d0313c7f9f733ac1ac1c7ea70e88ec4e86", run: 80, pilot: 3 } as const;
 export const S390_TASKS = { file: CHANGE1 + "/s390-tasks.txt", sha256: "09e92ddec3ac05c92414cc66b8bf88271e9f820ab55db811b17ceeeeb4abd79e", tasks: 130 } as const;
 export const V2_TASKS = { file: CHANGE9 + "/task-set-v2.json", sha256: "de85339f50f612d3d9131e9c9fb5bfef6329812694b78eb0e01a86e5c8f71c8a", tasks: 120, pilot: 3 } as const;
+export const V2_NEON_TASKS = { file: CHANGE11 + "/task-set-v2-neon-20.json", sha256: "fbbcddf88094dae37894359c2e1a14990d33a06b3185c8ef402fcaf4f6b8a93f", tasks: 20, pilot: 3 } as const;
 export const TASK_SET = { name: "swerebench-r3a4", record: "v1", area: "python-bugfix" } as const;
 
 export type TaskSetId = "v1" | "v2";
@@ -54,32 +57,40 @@ export const NONE_TAR_SHA256 = "8bab483364e4153a832c0995d6bc06d2953af805f32ae70a
 // B2's empty ~/.codex tar, byte for byte (quick/laneb/arms/manifests/b2/cx-none.json).
 export const CX_NONE_TAR_SHA256 = "f62c63eb30ec31a2b49dab82c7f65e7e59d8bc2b7f8b76f5ae2a30597ddb1d6b";
 
-// The weekly models. Each runs the same three arms on the same tasks and gets its own verdict, never pooled.
-// Opus runs 8 sessions at once on each part VM; Sol runs 6 in Codex CLI 0.170.0 at reasoning effort high (updated from low); Neon runs 8 at once in Claude Code routed through OpenRouter (google/gemini-4-neon-20261118 on
-// google-vertex/global ZDR). Arm labels: Opus takes bare arm names, Sol takes cx-, Neon takes neon-; part work dirs are p1-p3,
-// s1-s3, and n1-n3.
+// The weekly models. Each runs the same three arms and gets its own verdict, never pooled.
+// Opus runs 8 sessions at once across 3 part VMs (120 tasks on v2, $3 allowance); Sol runs 6 in Codex CLI 0.170.0 at
+// reasoning effort high across 3 part VMs (off by default in pre-run change 11); Neon runs 4 at once on 1 host VM in Claude
+// Code routed through OpenRouter (google/gemini-4-neon-20261118 on google-vertex/global ZDR, 20-task stratified v2 slice,
+// $5 allowance, pre-run change 11). Arm labels: Opus takes bare arm names, Sol takes cx-, Neon takes neon-; part work dirs
+// are p1-p3, s1-s3, and n1.
 export const MODELS = {
   opus: { id: "claude-opus-5-5", host: "claude-code", route: "anthropic", providerPin: null, name: "Claude Opus 5.5 in Claude Code", cells: "cells.weekly.json", allowanceUsd: 3, effort: null, concurrent: 8, dir: "p", vmHoursPerSession: 0.05, rates: { candidate: 0.48, stable: 0.48, none: 0.31 } },
   sol: { id: "gpt-6.2-sol", host: "codex-cli", route: "openai", providerPin: null, name: "GPT-6.2 Sol in Codex CLI " + CODEX.version, cells: "cells.weekly-sol.json", allowanceUsd: 3, effort: "high", concurrent: 6, dir: "s", vmHoursPerSession: 0.035, rates: { candidate: 0.27, stable: 0.27, none: 0.24 } },
-  neon: { id: "google/gemini-4-neon-20261118", host: "claude-code", route: "openrouter", providerPin: "google-vertex/global", name: "Gemini 4 Neon in Claude Code (OpenRouter google-vertex/global)", cells: "cells.weekly-neon.json", allowanceUsd: 3, effort: null, concurrent: 8, dir: "n", vmHoursPerSession: 0.05, rates: { candidate: 0.36, stable: 0.36, none: 0.23 } },
+  neon: { id: "google/gemini-4-neon-20261118", host: "claude-code", route: "openrouter", providerPin: "google-vertex/global", name: "Gemini 4 Neon in Claude Code (OpenRouter google-vertex/global)", cells: "cells.weekly-neon.json", allowanceUsd: 5, effort: null, concurrent: 4, dir: "n", vmHoursPerSession: 0.05, rates: { candidate: 2.09, stable: 1.91, none: 2.07 } },
 } as const;
 export type ModelKey = keyof typeof MODELS;
 export const MODEL_KEYS = Object.keys(MODELS) as ModelKey[];
 export const isModelKey = (x: string): x is ModelKey => Object.hasOwn(MODELS, x);
-/** Sol's counted weeks start once its own pilot passed and a dated change set this true (pre-run change 6; turned on by pre-run
- *  change 7 after weekly-pilot-sol passed). */
-export const SOL_ENABLED = true;
-/** Gemini 4 Neon wing toggle: defaults safely off until the W50 budget and pilot are confirmed; set NEON_ENABLED=true in the
- *  environment (or pass neon=true to weekModels) to include Neon beside Opus and Sol. */
-export const NEON_ENABLED = false;
+/** Sol wing toggle: turned off by default in pre-run change 11 in favor of OpenRouter Gemini 4 Neon; set SOL_ENABLED=true in
+ *  the environment (or pass sol=true to weekModels) to include Sol explicitly. Historical resolved weeks keep their own models. */
+export const SOL_ENABLED = false;
+export function solEnabled(env: Record<string, string | undefined> = process.env): boolean {
+  const v = env.SOL_ENABLED?.trim().toLowerCase();
+  if (v === "true" || v === "1") return true;
+  if (v === "false" || v === "0") return false;
+  return SOL_ENABLED;
+}
+/** Gemini 4 Neon wing toggle: enabled by default in pre-run change 11 (20-task stratified MultiLang v2 slice at $500/wk);
+ *  set NEON_ENABLED=false in the environment (or pass neon=false to weekModels) to turn it off. */
+export const NEON_ENABLED = true;
 export function neonEnabled(env: Record<string, string | undefined> = process.env): boolean {
   const v = env.NEON_ENABLED?.trim().toLowerCase();
   if (v === "true" || v === "1") return true;
   if (v === "false" || v === "0") return false;
   return NEON_ENABLED;
 }
-/** The models resolve writes into a new week: Opus, Sol while SOL_ENABLED is on, and Neon when NEON_ENABLED=true. */
-export const weekModels = (sol: boolean = SOL_ENABLED, neon: boolean = neonEnabled()): ModelKey[] => [
+/** The models resolve writes into a new week: Opus, Sol when SOL_ENABLED=true, and Neon while NEON_ENABLED is on (default ["opus", "neon"]). */
+export const weekModels = (sol: boolean = solEnabled(), neon: boolean = neonEnabled()): ModelKey[] => [
   "opus",
   ...(sol ? (["sol"] as const) : []),
   ...(neon ? (["neon"] as const) : []),
@@ -131,27 +142,35 @@ export const S390 = {
   realizedMddWatch: 6,
 } as const;
 
-// Items. L1 runs one item's parts one after another on one host, so a week's three parts per model run as three items at
-// once, each on its own host: ws-<YYYY-MM-DD>-<k> for Opus, ws-<YYYY-MM-DD>-sol-<k> for Sol, and ws-<YYYY-MM-DD>-neon-<k> for
-// Neon (the UTC date of the week's start; a re-measure inserts -r<n> after the date). Part 1 of each model also runs that
+// Items. L1 runs one item's parts one after another on one host. Opus and Sol run 3 items at once (ws-<YYYY-MM-DD>-1..3,
+// ws-<YYYY-MM-DD>-sol-1..3), while Neon runs 1 item on 1 host (ws-<YYYY-MM-DD>-neon-1, pre-run change 11, 20-task slice)
+// (the UTC date of the week's start; a re-measure inserts -r<n> after the date). Part 1 of each model also runs that
 // model's smoke. Opus holds $535 model + $75 Ubicloud = $610 ($204, $203, $203), Sol holds $320 + $35 = $355 ($119, $118, $118),
-// and Neon holds $405 + $75 = $480 ($160 x 3); the launch guard adds every part of the week's models and the weekly thread's own
-// meter ($35 Opus + $20 Sol + $20 Neon) against the week stop: $645 Opus alone, $1,020 Opus+Sol, $1,520 Opus+Sol+Neon.
+// and Neon holds $465 + $15 = $480 ($480 in 1 part); the launch guard adds every part of the week's models and the weekly
+// thread's own meter ($35 Opus + $20 Sol + $20 Neon) against the week stop: $645 Opus alone, $1,145 Opus+Neon, $1,020
+// Opus+Sol, $1,520 Opus+Sol+Neon.
 export const WEEK_CAPS = {
   opus: { model: 535, ubicloud: 75, meter: 35 },
   sol: { model: 320, ubicloud: 35, meter: 20 },
-  neon: { model: 405, ubicloud: 75, meter: 20 },
+  neon: { model: 465, ubicloud: 15, meter: 20 },
 } as const;
 export const wingPaid = (m: ModelKey) => WEEK_CAPS[m].model + WEEK_CAPS[m].ubicloud;
 export const weekStop = (models: readonly ModelKey[]) => models.reduce((x, m) => x + wingPaid(m) + WEEK_CAPS[m].meter, 0);
-export const PART_CAPS = { opus: [204, 203, 203], sol: [119, 118, 118], neon: [160, 160, 160] } as const;
+export const PART_CAPS = { opus: [204, 203, 203], sol: [119, 118, 118], neon: [480] } as const;
+export const partsOf = (m: ModelKey) => PART_CAPS[m].length;
 export const PILOT = { item: "weekly-pilot", capUsd: 20, concurrent: 2, settleCaps: { candidate: 5, stable: 5, none: 3.5 } } as const;
 export const SOL_PILOT = { item: "weekly-pilot-sol", capUsd: 20, concurrent: 2, settleCaps: { candidate: 3, stable: 3, none: 2 } } as const;
-export const NEON_PILOT = { item: "weekly-pilot-neon", capUsd: 20, concurrent: 2, settleCaps: { candidate: 4, stable: 4, none: 3 } } as const;
+export const NEON_PILOT = { item: "weekly-pilot-neon", capUsd: 35, concurrent: 2, settleCaps: { candidate: 9, stable: 9, none: 9 } } as const;
 export const PILOTS = { opus: PILOT, sol: SOL_PILOT, neon: NEON_PILOT } as const;
 export const WEEK_ITEM = /^ws-(\d{4}-\d{2}-\d{2})(-r[1-9]\d*)?-(sol-|neon-)?([1-3])$/;
 export const isPilot = (x: string) => x === PILOT.item || x === SOL_PILOT.item || x === NEON_PILOT.item;
-export const isItem = (x: string) => isPilot(x) || WEEK_ITEM.test(x);
+export function isItem(x: string): boolean {
+  if (isPilot(x)) return true;
+  const match = WEEK_ITEM.exec(x);
+  if (!match) return false;
+  const model: ModelKey = match[3] === "sol-" ? "sol" : match[3] === "neon-" ? "neon" : "opus";
+  return Number(match[4]) <= partsOf(model);
+}
 /** The model an item runs: a Sol pilot or ws-...-sol-<k> is Sol's, a Neon pilot or ws-...-neon-<k> is Neon's, else Opus's. */
 export function modelOfItem(x: string): ModelKey {
   if (x === SOL_PILOT.item) return "sol";

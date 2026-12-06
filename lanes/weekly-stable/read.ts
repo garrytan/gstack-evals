@@ -410,9 +410,10 @@ export function reading(w: WeekInput) {
   const maxUngraded = w.taskSet?.maxUngraded ?? S390.maxUngraded;
   const mddPoints = w.taskSet?.mddPoints ?? S390.mddPoints;
   const area = w.taskSet?.area ?? TASK_SET.area;
+  const runSet = new Set(w.run), modelDropped = w.dropped.filter((t) => runSet.has(t));
   const early = w.stoppedAt !== null, kept = w.run.slice(0, early ? lookTasks : w.run.length).filter((t) => !w.dropped.includes(t)), why = [...w.incomplete], flags = [...w.flags];
   const rows = ofModel(w.rows, model).filter((r) => kept.includes(r.task));
-  if (w.dropped.length > maxDropped) why.push("the contamination check dropped " + w.dropped.length + " tasks, more than " + maxDropped);
+  if (modelDropped.length > maxDropped) why.push("the contamination check dropped " + modelDropped.length + " tasks, more than " + maxDropped);
   const torn = rows.filter((r) => r.meter_error).length;
   if (torn) why.push("a proxy request log is torn, so " + torn + " session" + (torn === 1 ? "'s" : "s'") + " metered efforts can't be checked");
   const capStop = rows.some((r) => r.outcome === "cap_stop");
@@ -458,7 +459,7 @@ export function reading(w: WeekInput) {
   }
   if (capStop && cost) flags.push("the cost ratio covers only the tasks that finished before the cap stop, which lean toward cheaper sessions");
   const reliability = weeklyReliability(rows, kept, { area, strata: w.taskSet?.strata, seed: w.seed });
-  return { model, area, effort, mdd_points: mddPoints, verdict, incomplete_reason: why.length ? why.join("; ") : null, stopped_early: early, stat, strata, none, cost, safety, ungraded, flags, kept: kept.length, reliability };
+  return { model, area, effort, mdd_points: mddPoints, dropped: modelDropped.length, verdict, incomplete_reason: why.length ? why.join("; ") : null, stopped_early: early, stat, strata, none, cost, safety, ungraded, flags, kept: kept.length, reliability };
 }
 export type Reading = ReturnType<typeof reading>;
 
@@ -703,7 +704,7 @@ export function weekRecord(input: Reading | null | ModelReading[], o: RecordInpu
   const flags = [
     ...each.flatMap((x) => (x.r?.flags ?? []).map((f) => (multi ? id(x.model) + ": " + f : f))),
     ...(multi && top !== "INCOMPLETE" ? each.filter((x) => x.v === "INCOMPLETE").map((x) => id(x.model) + " INCOMPLETE: " + (x.why ?? "no reason recorded")) : []),
-    ...(each.some((x) => x.model === "sol") ? [] : [SOL_LINE]),
+    ...(each.length === 1 && each[0]!.model === "opus" ? [SOL_LINE] : []),
   ];
   const modelMeta = (x: ModelReading) => {
     const eff = x.r?.effort ?? x.effort ?? (x.model === "sol" ? (o.sol_effort ?? MODELS.sol.effort) : MODELS[x.model].effort);
@@ -713,12 +714,12 @@ export function weekRecord(input: Reading | null | ModelReading[], o: RecordInpu
       ...(MODELS[x.model].providerPin ? { route: MODELS[x.model].route, provider: MODELS[x.model].providerPin } : {}),
     };
   };
-  const mddPoints = o.mdd_points ?? ran.find((x) => x.r?.mdd_points !== undefined)?.r!.mdd_points ?? S390.mddPoints;
+  const mddPoints = o.mdd_points ?? lead?.r?.mdd_points ?? ran.find((x) => x.r?.mdd_points !== undefined)?.r!.mdd_points ?? S390.mddPoints;
   return {
     schema: RECORD.schema, week: o.week, task_set: o.task_set ?? TASK_SET.record, candidate: { sha: o.candidate }, stable: o.stable, window: o.window, verdict: top,
     mdd_points: mddPoints, interval: RECORD.interval,
     models: Object.fromEntries(ran.map((x) => [id(x.model), { ...modelMeta(x), n: x.r!.stat.n, d: pts(x.r!.stat.d), lo: pts(x.r!.stat.lo), hi: pts(x.r!.stat.hi), ...(x.r!.none.pairs >= 1 && Number.isFinite(x.r!.none.diff) && Number.isFinite(x.r!.none.lo) && Number.isFinite(x.r!.none.hi) ? { vs_none: { d: pts(x.r!.none.diff), lo: pts(x.r!.none.lo), hi: pts(x.r!.none.hi) } } : {}), ...(x.r!.reliability ? { reliability: publicReliability(x.r!.reliability) } : {}) }])),
-    model_verdicts: Object.fromEntries(each.map((x) => [id(x.model), { ...modelMeta(x), verdict: x.v, incomplete_reason: x.v === "INCOMPLETE" ? x.why : null, stopped_early: x.r?.stopped_early ?? false, realized: x.ran ? realized(x.r!) : null }])),
+    model_verdicts: Object.fromEntries(each.map((x) => [id(x.model), { ...modelMeta(x), verdict: x.v, incomplete_reason: x.v === "INCOMPLETE" ? x.why : null, stopped_early: x.r?.stopped_early ?? false, ...(x.r ? { planned_mdd_points: x.r.mdd_points } : {}), realized: x.ran ? realized(x.r!) : null }])),
     areas: ran.flatMap((x) => [
       { name: o.area ?? x.r!.area ?? TASK_SET.area, model: id(x.model), d: pts(x.r!.stat.d), lo: pts(x.r!.stat.lo), hi: pts(x.r!.stat.hi) },
       ...(x.r!.strata ?? []).map((st) => ({ name: st.name, model: id(x.model), d: pts(st.stat.d), lo: pts(st.stat.lo), hi: pts(st.stat.hi) })),
