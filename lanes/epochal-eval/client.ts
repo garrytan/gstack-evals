@@ -158,8 +158,11 @@ export interface RequestTelemetry {
   error_type?: string;
 }
 
+export type CassetteSource = "live" | "dry_run";
+
 export interface CassetteEntry {
   version: 1;
+  source?: CassetteSource;
   recorded_at: string;
   key: string;
   provider: "epochal" | "exa";
@@ -346,12 +349,21 @@ export function computeCassetteKey(
 export class JsonlCassette {
   readonly mode: "record" | "replay";
   readonly filePath: string | null;
+  readonly source: CassetteSource;
   private readonly recorded: CassetteEntry[] = [];
   private readonly replayBuckets = new Map<string, CassetteEntry[]>();
+  private readonly replayHasDryRun: boolean;
 
-  private constructor(mode: "record" | "replay", filePath: string | null, initialEntries: CassetteEntry[] = []) {
+  private constructor(
+    mode: "record" | "replay",
+    filePath: string | null,
+    initialEntries: CassetteEntry[] = [],
+    source: CassetteSource = "live",
+  ) {
     this.mode = mode;
     this.filePath = filePath;
+    this.source = source;
+    this.replayHasDryRun = initialEntries.some((entry) => entry.source === "dry_run");
     if (mode === "replay") {
       for (const entry of initialEntries) {
         const list = this.replayBuckets.get(entry.key) ?? [];
@@ -361,16 +373,29 @@ export class JsonlCassette {
     }
   }
 
-  static recordToFile(filePath: string, opts?: { truncate?: boolean }): JsonlCassette {
-    mkdirSync(dirname(filePath), { recursive: true });
-    if (opts?.truncate !== false) {
-      writeFileSync(filePath, "", "utf8");
+  static recordToFile(
+    filePath: string,
+    opts?: { force?: boolean; source?: CassetteSource },
+  ): JsonlCassette {
+    if (existsSync(filePath) && !opts?.force) {
+      const existing = readFileSync(filePath, "utf8");
+      if (existing.trim().length > 0) {
+        throw new EpochalError(
+          `Refusing to overwrite existing non-empty cassette at ${filePath}. Pass --force to overwrite.`,
+        );
+      }
     }
-    return new JsonlCassette("record", filePath);
+    mkdirSync(dirname(filePath), { recursive: true });
+    writeFileSync(filePath, "", "utf8");
+    return new JsonlCassette("record", filePath, [], opts?.source ?? "live");
   }
 
-  static recordInMemory(): JsonlCassette {
-    return new JsonlCassette("record", null);
+  static recordInMemory(opts?: { source?: CassetteSource }): JsonlCassette {
+    return new JsonlCassette("record", null, [], opts?.source ?? "live");
+  }
+
+  isDryRun(): boolean {
+    return this.mode === "replay" ? this.replayHasDryRun : this.source === "dry_run";
   }
 
   static replayFromFile(filePath: string): JsonlCassette {
@@ -403,6 +428,7 @@ export class JsonlCassette {
     }
     const cleanEntry: CassetteEntry = {
       ...entry,
+      source: entry.source ?? this.source,
       url: redactSecrets(entry.url, secrets),
       headers: sanitizeHeadersForCassette(entry.headers, secrets),
       response: {
@@ -613,6 +639,11 @@ export class EpochalClient {
 
   getTelemetry(): readonly RequestTelemetry[] {
     return this.telemetry;
+  }
+
+  validateApiKey(): void {
+    if (this.cassette?.mode === "replay") return;
+    this.resolveApiKeyForLiveCall();
   }
 
   getRequestCount(): number {

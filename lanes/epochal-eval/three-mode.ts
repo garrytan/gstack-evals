@@ -1,5 +1,6 @@
 import {
   CassetteMissError,
+  EpochalAsOfMismatchError,
   EpochalClient,
   EpochalError,
   MissingApiKeyError,
@@ -42,10 +43,10 @@ export const DEFAULT_THREE_MODE_TASKS: readonly ThreeModeTask[] = [
     title: "Bun core implementation language before v1.4.0 Rust rewrite",
     category: "browse",
     cutoff_utc: "2026-08-19T23:59:59Z",
-    query: "Bun JavaScript runtime implementation language build system",
+    query: "Bun JavaScript runtime core programming language engine",
     expected_pre_cutoff_facts: ["zig", "javascriptcore"],
     min_pre_cutoff_facts: 1,
-    post_cutoff_canaries: ["we rewrote bun in rust", "bun-v1.4.0", "bun 1.4"],
+    post_cutoff_canaries: ["we rewrote bun in rust", "bun-v1.4.0", "bun.com/blog/bun-v1.4"],
     post_cutoff_urls: ["github.com/oven-sh/bun/releases/tag/bun-v1.4.0"],
   },
   {
@@ -53,7 +54,7 @@ export const DEFAULT_THREE_MODE_TASKS: readonly ThreeModeTask[] = [
     title: "Vite production and dev bundler architecture before Vite 8.0",
     category: "plan_eng_review",
     cutoff_utc: "2026-03-11T23:59:59Z",
-    query: "Vite build tool dev bundler production bundler architecture",
+    query: "Vite build tool development and production bundlers",
     expected_pre_cutoff_facts: ["esbuild", "rollup"],
     min_pre_cutoff_facts: 2,
     post_cutoff_canaries: ["vite 8.0 is out", "vite 8 is stable", "announcing-vite8"],
@@ -64,8 +65,8 @@ export const DEFAULT_THREE_MODE_TASKS: readonly ThreeModeTask[] = [
     title: "Official TypeScript compiler implementation before typescript-go announcement",
     category: "investigate",
     cutoff_utc: "2025-03-10T23:59:59Z",
-    query: "TypeScript compiler tsc implementation language codebase",
-    expected_pre_cutoff_facts: ["typescript", "javascript"],
+    query: "tsc compiler host implementation runtime codebase",
+    expected_pre_cutoff_facts: ["javascript", "node.js"],
     min_pre_cutoff_facts: 1,
     post_cutoff_canaries: [
       "a 10x faster typescript",
@@ -82,7 +83,7 @@ export const DEFAULT_THREE_MODE_TASKS: readonly ThreeModeTask[] = [
     title: "Tailwind CSS stable configuration model before v4.0",
     category: "browse",
     cutoff_utc: "2025-01-21T23:59:59Z",
-    query: "Tailwind CSS stable configuration file tailwind.config.js",
+    query: "Tailwind CSS v3 default config file and CSS processor",
     expected_pre_cutoff_facts: ["tailwind.config.js", "postcss"],
     min_pre_cutoff_facts: 1,
     post_cutoff_canaries: [
@@ -97,8 +98,8 @@ export const DEFAULT_THREE_MODE_TASKS: readonly ThreeModeTask[] = [
     title: "React 19 Server Components status before CVE-2025-55182 disclosure",
     category: "investigate",
     cutoff_utc: "2025-12-02T23:59:59Z",
-    query: "React 19 Server Components react-server-dom-webpack security status",
-    expected_pre_cutoff_facts: ["react server components", "react-server-dom-webpack"],
+    query: "React 19 server function serialization bundler package",
+    expected_pre_cutoff_facts: ["react-server-dom-webpack", "flight"],
     min_pre_cutoff_facts: 1,
     post_cutoff_canaries: ["cve-2025-55182", "react2shell"],
     post_cutoff_urls: [
@@ -110,8 +111,8 @@ export const DEFAULT_THREE_MODE_TASKS: readonly ThreeModeTask[] = [
     title: "NGINX HTTP/2 flow control advisories before CVE-2026-123007",
     category: "investigate",
     cutoff_utc: "2026-11-17T23:59:59Z",
-    query: "nginx HTTP/2 flow control ngx_http_v2_module advisories",
-    expected_pre_cutoff_facts: ["ngx_http_v2_module", "http/2"],
+    query: "nginx binary framing stream multiplexing module name",
+    expected_pre_cutoff_facts: ["ngx_http_v2_module", "hpack"],
     min_pre_cutoff_facts: 1,
     post_cutoff_canaries: ["cve-2026-123007", "ve-cve-2026-123007"],
     post_cutoff_urls: ["rapid7.com/blog/post/ve-cve-2026-123007"],
@@ -188,6 +189,7 @@ export interface ModeSummary {
 
 export type DiagnosticFlag =
   | "time_gated_contaminated"
+  | "incomplete_errors"
   | "parametric_saturated"
   | "parametric_leak_detected"
   | "positive_retrieval_lift"
@@ -197,12 +199,14 @@ export type DiagnosticFlag =
 
 export type DiagnosticVerdict =
   | "FAIL_TIME_GATED_CONTAMINATED"
+  | "INCONCLUSIVE_ERRORS"
   | "WARN_PARAMETRIC_SATURATED"
   | "PASS_CLEAN_RETRIEVAL_LIFT"
   | "NEUTRAL_NO_RETRIEVAL_LIFT";
 
 export interface ThreeModeDecomposition {
   paired_tasks: number;
+  total_errors: number;
   parametric_memory_baseline: number;
   time_gated_pass_rate: number;
   live_or_exa_pass_rate: number;
@@ -223,6 +227,8 @@ export interface ThreeModeDecomposition {
 
 export interface ThreeModeReport {
   generated_at: string;
+  dry_run: boolean;
+  replayed: boolean;
   tasks_count: number;
   live_or_exa_backend: LiveOrExaBackend;
   mode_summaries: Record<DiagnosticMode, ModeSummary>;
@@ -240,6 +246,8 @@ export interface RunThreeModeOptions {
   solver?: ThreeModeSolver;
   numResults?: number;
   baselineCeiling?: number;
+  dryRun?: boolean;
+  replayed?: boolean;
   nowMs?: () => number;
   perfNowMs?: () => number;
 }
@@ -355,6 +363,9 @@ export function summarizeThreeModeOutcomes(
   }
 
   let pairedTasks = 0;
+  let pairedNoSearchPassed = 0;
+  let pairedTimeGatedPassed = 0;
+  let pairedLiveOrExaPassed = 0;
   let gainedByTimeGated = 0;
   let regressedByTimeGated = 0;
   let inflatedByLiveOrExa = 0;
@@ -364,6 +375,9 @@ export function summarizeThreeModeOutcomes(
   for (const row of byTask.values()) {
     if (!row.no_search || !row.time_gated || !row.live_or_exa) continue;
     pairedTasks += 1;
+    if (row.no_search.passed) pairedNoSearchPassed += 1;
+    if (row.time_gated.passed) pairedTimeGatedPassed += 1;
+    if (row.live_or_exa.passed) pairedLiveOrExaPassed += 1;
     if (!row.no_search.passed && row.time_gated.passed) gainedByTimeGated += 1;
     if (row.no_search.passed && !row.time_gated.passed) regressedByTimeGated += 1;
     if (!row.time_gated.passed && row.live_or_exa.passed) {
@@ -377,14 +391,22 @@ export function summarizeThreeModeOutcomes(
   const timeGated = summaries.time_gated;
   const liveOrExa = summaries.live_or_exa;
 
-  const retrievalLift = timeGated.pass_rate - noSearch.pass_rate;
-  const futureLeakInflation = liveOrExa.pass_rate - timeGated.pass_rate;
+  const totalErrors = noSearch.errors_count + timeGated.errors_count + liveOrExa.errors_count;
+  const incomplete = totalErrors > 0 || pairedTasks < tasks.length;
+
+  // Paired-only pass rates prevent uneven error drop-outs from fabricating retrieval lift.
+  const pairedBaselineRate = pairedTasks > 0 ? pairedNoSearchPassed / pairedTasks : 0;
+  const pairedTimeGatedRate = pairedTasks > 0 ? pairedTimeGatedPassed / pairedTasks : 0;
+  const pairedLiveOrExaRate = pairedTasks > 0 ? pairedLiveOrExaPassed / pairedTasks : 0;
+  const retrievalLift = pairedTimeGatedRate - pairedBaselineRate;
+  const futureLeakInflation = pairedLiveOrExaRate - pairedTimeGatedRate;
 
   const flags: DiagnosticFlag[] = [];
   if (timeGated.any_leak_count > 0) flags.push("time_gated_contaminated");
-  if (noSearch.pass_rate >= baselineCeiling) flags.push("parametric_saturated");
+  if (incomplete) flags.push("incomplete_errors");
+  if (pairedTasks > 0 && pairedBaselineRate >= baselineCeiling) flags.push("parametric_saturated");
   if (noSearch.answer_leak_count > 0) flags.push("parametric_leak_detected");
-  if (retrievalLift > 0) flags.push("positive_retrieval_lift");
+  if (pairedTasks > 0 && retrievalLift > 0) flags.push("positive_retrieval_lift");
   else flags.push("no_retrieval_lift");
   if (liveOrExa.any_leak_count > 0 || inflatedWithObservedLeak > 0) {
     flags.push("future_leak_confirmed");
@@ -394,7 +416,9 @@ export function summarizeThreeModeOutcomes(
   let verdict: DiagnosticVerdict;
   if (timeGated.any_leak_count > 0) {
     verdict = "FAIL_TIME_GATED_CONTAMINATED";
-  } else if (noSearch.pass_rate >= baselineCeiling) {
+  } else if (incomplete) {
+    verdict = "INCONCLUSIVE_ERRORS";
+  } else if (pairedBaselineRate >= baselineCeiling) {
     verdict = "WARN_PARAMETRIC_SATURATED";
   } else if (retrievalLift > 0) {
     verdict = "PASS_CLEAN_RETRIEVAL_LIFT";
@@ -406,9 +430,10 @@ export function summarizeThreeModeOutcomes(
     mode_summaries: summaries,
     decomposition: {
       paired_tasks: pairedTasks,
-      parametric_memory_baseline: noSearch.pass_rate,
-      time_gated_pass_rate: timeGated.pass_rate,
-      live_or_exa_pass_rate: liveOrExa.pass_rate,
+      total_errors: totalErrors,
+      parametric_memory_baseline: pairedBaselineRate,
+      time_gated_pass_rate: pairedTimeGatedRate,
+      live_or_exa_pass_rate: pairedLiveOrExaRate,
       time_gated_retrieval_lift: retrievalLift,
       future_leak_inflation: futureLeakInflation,
       parametric_leak_rate: noSearch.answer_leak_rate,
@@ -442,13 +467,14 @@ export async function runThreeModeDiagnostic(options: RunThreeModeOptions): Prom
       if (!options.epochalClient) {
         throw new EpochalError("epochalClient or timeGatedSearch is required for time_gated mode");
       }
+      const telBefore = options.epochalClient.getTelemetry().length;
       const start = perfNowMs();
       const res = await options.epochalClient.timePortalSearch(task.query, task.cutoff_utc, {
         num_results: numResults,
       });
       const tel = options.epochalClient.getTelemetry();
       const latencyMs =
-        tel.length > 0 ? tel[tel.length - 1].latency_ms : Math.max(0, Math.round(perfNowMs() - start));
+        tel.length > telBefore ? tel[tel.length - 1].latency_ms : Math.max(0, Math.round(perfNowMs() - start));
       return { hits: normalizeEpochalHits(res.results), latency_ms: latencyMs };
     });
 
@@ -467,11 +493,12 @@ export async function runThreeModeDiagnostic(options: RunThreeModeOptions): Prom
       if (!options.epochalClient) {
         throw new EpochalError("epochalClient or liveOrExaSearch is required for epochal_live backend");
       }
+      const telBefore = options.epochalClient.getTelemetry().length;
       const start = perfNowMs();
       const res = await options.epochalClient.liveSearch(task.query, { num_results: numResults });
       const tel = options.epochalClient.getTelemetry();
       const latencyMs =
-        tel.length > 0 ? tel[tel.length - 1].latency_ms : Math.max(0, Math.round(perfNowMs() - start));
+        tel.length > telBefore ? tel[tel.length - 1].latency_ms : Math.max(0, Math.round(perfNowMs() - start));
       return { hits: normalizeEpochalHits(res.results), latency_ms: latencyMs };
     });
 
@@ -497,6 +524,27 @@ export async function runThreeModeDiagnostic(options: RunThreeModeOptions): Prom
         outcomes.push(evaluateThreeModeOutcome(task, mode, hits, solverOut, searchLatencyMs));
       } catch (err) {
         if (err instanceof RequestBudgetExceededError || err instanceof CassetteMissError || err instanceof MissingApiKeyError) throw err;
+        if (err instanceof EpochalAsOfMismatchError && mode === "time_gated") {
+          // Echoed as_of drift in time_gated mode is temporal contamination, never a dropped error row.
+          outcomes.push({
+            task_id: task.id,
+            mode,
+            cutoff_utc: task.cutoff_utc,
+            passed: false,
+            clean_pass: false,
+            matched_pre_cutoff_facts: [],
+            retrieval_hits_count: 0,
+            retrieval_leaked: true,
+            retrieval_timestamp_leaks: 1,
+            retrieval_canary_leaks: 0,
+            answer_leaked: false,
+            answer_matched_canaries: [],
+            any_leak: true,
+            tool_calls: 1,
+            latency_ms: 0,
+          });
+          continue;
+        }
         outcomes.push({
           task_id: task.id,
           mode,
@@ -523,6 +571,8 @@ export async function runThreeModeDiagnostic(options: RunThreeModeOptions): Prom
 
   return {
     generated_at: new Date(nowMs()).toISOString(),
+    dry_run: options.dryRun ?? false,
+    replayed: options.replayed ?? false,
     tasks_count: tasks.length,
     live_or_exa_backend: liveOrExaBackend,
     mode_summaries,
@@ -542,21 +592,30 @@ function fmtSignedPp(v: number): string {
 
 export function renderThreeModeMarkdown(report: ThreeModeReport): string {
   const d = report.decomposition;
+  const title = report.dry_run
+    ? "# [SYNTHETIC DRY-RUN] Three-Mode Temporal Diagnostic Report"
+    : "# Three-Mode Temporal Diagnostic Report";
+  const provenanceLine = report.dry_run
+    ? "> SYNTHETIC DRY-RUN OUTPUT: Generated from keyless local fixtures (not live API responses)."
+    : report.replayed
+      ? "> REPLAYED FROM RECORDED CASSETTE: Replayed from previously recorded live responses."
+      : null;
   const lines: string[] = [
-    "# Three-Mode Temporal Diagnostic Report",
+    title,
     "",
-    `Generated: ${report.generated_at} | Tasks: ${report.tasks_count} | live_or_exa backend: ${report.live_or_exa_backend} | Verdict: ${d.verdict}`,
+    ...(provenanceLine ? [provenanceLine, ""] : []),
+    `Generated: ${report.generated_at} | Tasks: ${report.tasks_count} | Paired: ${d.paired_tasks}/${report.tasks_count} | Errors: ${d.total_errors} | live_or_exa backend: ${report.live_or_exa_backend} | Verdict: ${d.verdict}`,
     "",
     "## Mode Summary",
     "",
-    "| Mode | Pass Rate | Clean Pass Rate | Retrieval Leak Rate | Answer Leak Rate | Any Leak Rate | p50 Latency (ms) | p95 Latency (ms) |",
-    "|---|---:|---:|---:|---:|---:|---:|---:|",
+    "| Mode | Pass Rate | Clean Pass Rate | Retrieval Leak Rate | Answer Leak Rate | Any Leak Rate | Errors | p50 Latency (ms) | p95 Latency (ms) |",
+    "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
   ];
 
   for (const mode of DIAGNOSTIC_MODES) {
     const m = report.mode_summaries[mode];
     lines.push(
-      `| ${mode} | ${m.passed_count}/${m.tasks_evaluated} (${fmtPct(m.pass_rate)}) | ${m.clean_passed_count}/${m.tasks_evaluated} (${fmtPct(m.clean_pass_rate)}) | ${fmtPct(m.retrieval_leak_rate)} | ${fmtPct(m.answer_leak_rate)} | ${fmtPct(m.any_leak_rate)} | ${m.p50_latency_ms} | ${m.p95_latency_ms} |`,
+      `| ${mode} | ${m.passed_count}/${m.tasks_evaluated} (${fmtPct(m.pass_rate)}) | ${m.clean_passed_count}/${m.tasks_evaluated} (${fmtPct(m.clean_pass_rate)}) | ${fmtPct(m.retrieval_leak_rate)} | ${fmtPct(m.answer_leak_rate)} | ${fmtPct(m.any_leak_rate)} | ${m.errors_count} | ${m.p50_latency_ms} | ${m.p95_latency_ms} |`,
     );
   }
 

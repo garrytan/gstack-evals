@@ -32,6 +32,7 @@ export interface ParsedCliArgs {
   outDir: string | null;
   recordPath: string | null;
   replayPath: string | null;
+  force: boolean;
   maxRequests: number;
   numResults: number;
   providers: LeakGateProviderName[];
@@ -54,6 +55,7 @@ export const CLI_USAGE = [
   "  --out <dir>                          Directory for JSON and Markdown outputs",
   "  --record <cassette.jsonl>            Record sanitized HTTP responses to JSONL",
   "  --replay <cassette.jsonl>            Replay HTTP responses from JSONL (keyless)",
+  "  --force                              Allow --record to overwrite a non-empty cassette",
   "  --max-requests <n>                   Hard request cap (default: 100)",
   "  --num-results <n>                    Results per search query, 1..20 (default: 10)",
   "  --providers <csv>                    Subset of epochal_time_portal,exa_date_filtered,epochal_live",
@@ -66,6 +68,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   let outDir: string | null = null;
   let recordPath: string | null = null;
   let replayPath: string | null = null;
+  let force = false;
   let maxRequests = DEFAULT_MAX_REQUESTS;
   let numResults = 10;
   let providers: LeakGateProviderName[] = [
@@ -107,6 +110,8 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     } else if (arg === "--replay") {
       replayPath = takeValue("--replay", i);
       i += 1;
+    } else if (arg === "--force") {
+      force = true;
     } else if (arg === "--max-requests") {
       const raw = takeValue("--max-requests", i);
       i += 1;
@@ -156,6 +161,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     outDir,
     recordPath,
     replayPath,
+    force,
     maxRequests,
     numResults,
     providers,
@@ -408,12 +414,6 @@ export async function runCli(argv: readonly string[], deps: RunCliDeps = {}): Pr
   const nowMs = deps.nowMs ?? (isDryRun ? () => Date.UTC(2026, 11, 6, 3, 0, 0) : () => Date.now());
   const fetchImpl = deps.fetchImpl ?? (isDryRun ? createDryRunFetch(nowMs) : undefined);
 
-  const cassette = args.replayPath
-    ? JsonlCassette.replayFromFile(args.replayPath)
-    : args.recordPath
-      ? JsonlCassette.recordToFile(args.recordPath)
-      : undefined;
-
   const budget = new RequestBudget(args.maxRequests);
 
   const needsEpochal =
@@ -424,6 +424,28 @@ export async function runCli(argv: readonly string[], deps: RunCliDeps = {}): Pr
   const needsExa = args.providers.includes("exa_date_filtered");
 
   const dryRunAuth = isDryRun ? "dry-run-only" : undefined;
+
+  // Validate every required API key BEFORE creating/truncating any --record cassette or making request #1.
+  if (!isDryRun && !isReplay) {
+    if (needsEpochal) {
+      new EpochalClient({ apiKey: dryRunAuth, budget, nowMs }).validateApiKey();
+    }
+    if (needsExa) {
+      new ExaSearchClient({ apiKey: dryRunAuth, budget, nowMs }).validateApiKey();
+    }
+  }
+
+  const cassette = args.replayPath
+    ? JsonlCassette.replayFromFile(args.replayPath)
+    : args.recordPath
+      ? JsonlCassette.recordToFile(args.recordPath, {
+          force: args.force,
+          source: isDryRun ? "dry_run" : "live",
+        })
+      : undefined;
+
+  const effectiveDryRun = isDryRun || (cassette?.isDryRun() ?? false);
+
   const epochalClient = needsEpochal
     ? new EpochalClient({
         apiKey: dryRunAuth,
@@ -449,6 +471,8 @@ export async function runCli(argv: readonly string[], deps: RunCliDeps = {}): Pr
     epochalClient,
     exaClient,
     numResults: args.numResults,
+    dryRun: effectiveDryRun,
+    replayed: isReplay,
     nowMs,
   });
 
@@ -459,6 +483,8 @@ export async function runCli(argv: readonly string[], deps: RunCliDeps = {}): Pr
       exaClient,
       liveOrExaBackend: exaClient ? "exa_date_filtered" : "epochal_live",
       numResults: args.numResults,
+      dryRun: effectiveDryRun,
+      replayed: isReplay,
       nowMs,
     });
   }
@@ -483,7 +509,7 @@ export async function runCli(argv: readonly string[], deps: RunCliDeps = {}): Pr
     const summaryPath = join(args.outDir, "summary.json");
     const summaryPayload = {
       mode: args.mode,
-      dry_run: isDryRun,
+      dry_run: effectiveDryRun,
       replayed: isReplay,
       recorded_to: args.recordPath,
       requests_used: budget.count,
@@ -498,7 +524,7 @@ export async function runCli(argv: readonly string[], deps: RunCliDeps = {}): Pr
 
   const summary: TrialRunSummary = {
     mode: args.mode,
-    dry_run: isDryRun,
+    dry_run: effectiveDryRun,
     replayed: isReplay,
     recorded_to: args.recordPath,
     requests_used: budget.count,
@@ -509,7 +535,7 @@ export async function runCli(argv: readonly string[], deps: RunCliDeps = {}): Pr
     written_files: writtenFiles,
   };
 
-  if (isDryRun) {
+  if (effectiveDryRun) {
     write("DRY-RUN (synthetic keyless fixture, no live API calls made)");
   }
   write(renderLeakGateMarkdown(leakGate).trimEnd());

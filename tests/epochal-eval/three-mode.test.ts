@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { EpochalClient } from "../../lanes/epochal-eval/client.ts";
+import { matchesCanaryPhrase } from "../../lanes/epochal-eval/leak-gate.ts";
 import {
   DEFAULT_THREE_MODE_TASKS,
   renderThreeModeMarkdown,
@@ -49,12 +51,15 @@ const SAMPLE_TASKS: readonly ThreeModeTask[] = [
 ];
 
 describe("3-mode temporal diagnostic", () => {
-  test("default task set has valid cutoffs and disjoint pre/post facts", () => {
+  test("default task set has valid cutoffs and expected facts do not appear verbatim in query", () => {
     expect(DEFAULT_THREE_MODE_TASKS.length).toBeGreaterThanOrEqual(6);
     for (const t of DEFAULT_THREE_MODE_TASKS) {
       expect(Number.isFinite(Date.parse(t.cutoff_utc))).toBe(true);
       expect(t.expected_pre_cutoff_facts.length).toBeGreaterThan(0);
       expect(t.post_cutoff_canaries.length).toBeGreaterThan(0);
+      for (const fact of t.expected_pre_cutoff_facts) {
+        expect(matchesCanaryPhrase(t.query, fact)).toBe(false);
+      }
     }
   });
 
@@ -196,5 +201,62 @@ describe("3-mode temporal diagnostic", () => {
     expect(report.decomposition.verdict).toBe("WARN_PARAMETRIC_SATURATED");
     expect(report.decomposition.flags).toContain("parametric_saturated");
     expect(report.decomposition.parametric_memory_baseline).toBe(1);
+  });
+
+  test("maps EpochalAsOfMismatchError in time_gated mode to FAIL_TIME_GATED_CONTAMINATED", async () => {
+    const demoAuth = "unit-" + "999";
+    const driftingClient = new EpochalClient({
+      apiKey: demoAuth,
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({ as_of: "2026-12-01T00:00:00Z", request_id: "drift-tm", results: [] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      nowMs: () => FIXED_NOW,
+    });
+
+    const report = await runThreeModeDiagnostic({
+      tasks: SAMPLE_TASKS.slice(0, 1),
+      epochalClient: driftingClient,
+      liveOrExaSearch: async () => ({ hits: [], latency_ms: 5 }),
+      nowMs: () => FIXED_NOW,
+    });
+
+    expect(report.decomposition.verdict).toBe("FAIL_TIME_GATED_CONTAMINATED");
+    expect(report.decomposition.time_gated_leak_rate).toBe(1);
+  });
+
+  test("returns INCONCLUSIVE_ERRORS when partial HTTP/network errors drop tasks instead of fabricating PASS", async () => {
+    const report = await runThreeModeDiagnostic({
+      tasks: SAMPLE_TASKS,
+      nowMs: () => FIXED_NOW,
+      timeGatedSearch: async (task) => {
+        if (task.id !== "t1") {
+          throw new Error("HTTP 429 rate limited");
+        }
+        return {
+          hits: [
+            {
+              title: "Clean hit",
+              url: "https://archive.example.org/t1",
+              snippet: task.expected_pre_cutoff_facts[0],
+              published_at: "2024-01-01T00:00:00Z",
+            },
+          ],
+          latency_ms: 15,
+        };
+      },
+      liveOrExaSearch: async () => ({ hits: [], latency_ms: 15 }),
+    });
+
+    expect(report.mode_summaries.time_gated.errors_count).toBe(3);
+    expect(report.decomposition.paired_tasks).toBe(1);
+    expect(report.decomposition.total_errors).toBe(3);
+    expect(report.decomposition.verdict).toBe("INCONCLUSIVE_ERRORS");
+    expect(report.decomposition.flags).toContain("incomplete_errors");
+
+    const md = renderThreeModeMarkdown(report);
+    expect(md).toContain("INCONCLUSIVE_ERRORS");
+    expect(md).toContain("| Errors |");
   });
 });

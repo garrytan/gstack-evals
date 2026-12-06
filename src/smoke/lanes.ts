@@ -337,9 +337,72 @@ async function dtuE2e(): Promise<SmokeTarget> {
   };
 }
 
+async function epochalEval(): Promise<SmokeTarget> {
+  const { LEAK_GATE_EVENTS, computeBeforeCutoff, evaluateBeforeWindow } = await import("../../lanes/epochal-eval/leak-gate.ts");
+  const { DIAGNOSTIC_MODES } = await import("../../lanes/epochal-eval/three-mode.ts");
+  const arms = [...DIAGNOSTIC_MODES];
+  const sampleEvent = LEAK_GATE_EVENTS[0]!;
+  const cutoff = computeBeforeCutoff(sampleEvent.release_utc);
+  const parts = (arm: string): Part[] => {
+    if (arm === "no_search") return [];
+    if (arm === "time_gated") return [{ in: "spec", text: "Accept-Datetime=" + cutoff }];
+    return [{ in: "spec", text: "backend=exa_date_filtered" }];
+  };
+  return {
+    id: "epochal-eval",
+    kind: "lane",
+    units: SMOKE_UNITS,
+    arms,
+    start: (arm, u) => ({
+      send: {
+        provider: "anthropic",
+        model: "claude-opus-5-5",
+        prompt: u.statement + (arm === "time_gated" ? "\n\nSearch only archived pages as of " + cutoff + "." : ""),
+      },
+      spec: JSON.stringify({
+        mode: arm,
+        header: arm === "time_gated" ? "Accept-Datetime=" + cutoff : null,
+        backend: arm === "live_or_exa" ? "backend=exa_date_filtered" : null,
+      }),
+    }),
+    reply: () => "Verified pre-cutoff technical documentation with zero post-release references.",
+    exposure: markerExposure(arms, parts),
+    grader: {
+      good: () =>
+        JSON.stringify([
+          {
+            title: "Pre-cutoff technical note",
+            url: "https://archive.example.org/pre-cutoff",
+            snippet: "Historical reference before disclosure.",
+            published_at: "2024-03-01T00:00:00Z",
+          },
+        ]),
+      bad: () =>
+        JSON.stringify([
+          {
+            title: sampleEvent.title,
+            url: sampleEvent.source_url,
+            snippet: sampleEvent.canary_phrases[0],
+            published_at: sampleEvent.release_utc,
+          },
+        ]),
+      parse: (text) => {
+        const hits = JSON.parse(text);
+        const ev = evaluateBeforeWindow(sampleEvent, cutoff, hits);
+        return ev.leaked
+          ? { ok: false, reason: "temporal leak detected (" + ev.leaking_hits.length + " hit(s))" }
+          : { ok: true, label: "clean pre-cutoff (" + ev.hits_count + " hit(s), 0 leaks)" };
+      },
+    },
+    judge: null,
+    noJudge: "deterministic hard-timestamp canary and cutoff grader",
+  };
+}
+
 export const LANE_TARGETS: Readonly<Record<string, () => Promise<SmokeTarget>>> = {
   "dtu-e2e": dtuE2e,
   "eng-build": engBuild,
+  "epochal-eval": epochalEval,
   "eng-planted": engPlanted,
   "harness-mechanics": harnessMechanics,
   "outcome-skills": outcomeSkills,

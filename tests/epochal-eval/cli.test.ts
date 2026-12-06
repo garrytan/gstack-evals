@@ -55,7 +55,13 @@ describe("run-trial CLI argument parsing and keyless execution", () => {
       expect(existsSync(join(outDry, file))).toBe(true);
     }
 
+    const lgMd = readFileSync(join(outDry, "leak-gate.md"), "utf8");
+    const tmMd = readFileSync(join(outDry, "three-mode.md"), "utf8");
+    expect(lgMd).toContain("SYNTHETIC DRY-RUN");
+    expect(tmMd).toContain("SYNTHETIC DRY-RUN");
+
     const lg = JSON.parse(readFileSync(join(outDry, "leak-gate.json"), "utf8"));
+    expect(lg.dry_run).toBe(true);
     const tpSummary = lg.summaries.find((s: { provider: string }) => s.provider === "epochal_time_portal");
     const exaSummary = lg.summaries.find((s: { provider: string }) => s.provider === "exa_date_filtered");
     const liveSummary = lg.summaries.find((s: { provider: string }) => s.provider === "epochal_live");
@@ -81,7 +87,9 @@ describe("run-trial CLI argument parsing and keyless execution", () => {
       );
       expect(replay.exitCode).toBe(0);
       expect(replay.summary?.replayed).toBe(true);
+      expect(replay.summary?.dry_run).toBe(true);
       expect(replay.summary?.requests_used).toBe(72);
+      expect(readFileSync(join(outReplay, "leak-gate.md"), "utf8")).toContain("SYNTHETIC DRY-RUN");
       expect(replay.summary?.three_mode?.decomposition.verdict).toBe("PASS_CLEAN_RETRIEVAL_LIFT");
       expect(replay.summary?.three_mode?.decomposition.time_gated_pass_rate).toBe(1);
       expect(replay.summary?.three_mode?.decomposition.time_gated_leak_rate).toBe(0);
@@ -99,14 +107,49 @@ describe("run-trial CLI argument parsing and keyless execution", () => {
     ).rejects.toBeInstanceOf(RequestBudgetExceededError);
 
     const prevEpochal = process.env["EPOCHAL_API_KEY"];
+    const prevExa = process.env["EXA_API_KEY"];
     delete process.env["EPOCHAL_API_KEY"];
+    delete process.env["EXA_API_KEY"];
+    const dir = makeTempDir();
+    const cassettePath = join(dir, "existing.jsonl");
     try {
       await expect(
         runCli(["--mode", "leak-gate", "--providers", "epochal_time_portal"], { stdout: () => {} }),
       ).rejects.toBeInstanceOf(MissingApiKeyError);
+
+      // Upfront key check rejects missing EXA_API_KEY before making ANY Epochal call or creating --record
+      process.env["EPOCHAL_API_KEY"] = "unit-" + "ep-key-only";
+      let calls = 0;
+      await expect(
+        runCli(["--mode", "leak-gate", "--record", cassettePath], {
+          stdout: () => {},
+          fetchImpl: async () => {
+            calls += 1;
+            return new Response("{}", { status: 200 });
+          },
+        }),
+      ).rejects.toBeInstanceOf(MissingApiKeyError);
+      expect(calls).toBe(0);
+      expect(existsSync(cassettePath)).toBe(false);
     } finally {
       if (prevEpochal !== undefined) process.env["EPOCHAL_API_KEY"] = prevEpochal;
+      else delete process.env["EPOCHAL_API_KEY"];
+      if (prevExa !== undefined) process.env["EXA_API_KEY"] = prevExa;
     }
+  });
+
+  test("refuses to overwrite an existing non-empty cassette unless --force is passed", async () => {
+    const dir = makeTempDir();
+    const cassettePath = join(dir, "keep.jsonl");
+    await runCli(["--mode", "dry-run", "--record", cassettePath], { stdout: () => {} });
+    await expect(
+      runCli(["--mode", "dry-run", "--record", cassettePath], { stdout: () => {} }),
+    ).rejects.toThrow("Refusing to overwrite existing non-empty cassette");
+
+    const forced = await runCli(["--mode", "dry-run", "--record", cassettePath, "--force"], {
+      stdout: () => {},
+    });
+    expect(forced.exitCode).toBe(0);
   });
 
   test("subprocess execution of --dry-run succeeds with all API keys cleared", () => {

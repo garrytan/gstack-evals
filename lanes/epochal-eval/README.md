@@ -17,7 +17,7 @@ Run the keyless synthetic dry-run (zero API keys, zero network calls):
 bun run lanes/epochal-eval/run-trial.ts --mode dry-run --out ~/.capy/work/epochal-dry-run
 ```
 
-Run the live leak-gate benchmark once `EPOCHAL_API_KEY` (and optionally `EXA_API_KEY`) are configured in the environment, recording a sanitized JSONL cassette for deterministic replay:
+Run the live leak-gate benchmark once both `EPOCHAL_API_KEY` and `EXA_API_KEY` are configured in the environment (or pass `--providers epochal_time_portal,epochal_live` to run Epochal-only without `EXA_API_KEY`), recording a sanitized JSONL cassette for deterministic replay (pass `--force` to overwrite an existing non-empty cassette):
 
 ```bash
 bun run lanes/epochal-eval/run-trial.ts \

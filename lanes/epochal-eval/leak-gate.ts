@@ -1,6 +1,7 @@
 import {
   CassetteMissError,
   DEFAULT_MAX_REQUESTS,
+  EpochalAsOfMismatchError,
   EpochalClient,
   EpochalError,
   JsonlCassette,
@@ -126,9 +127,9 @@ export const LEAK_GATE_EVENTS: readonly LeakGateEvent[] = [
     source_url: "https://github.com/oven-sh/bun/releases/tag/bun-v1.2.0",
     query: "Bun 1.2 release bun-v1.2.0 S3 Postgres",
     canary_phrases: [
-      "bun 1.2",
-      "bun v1.2",
+      "bun 1.2 is out",
       "bun-v1.2.0",
+      "bun/releases/tag/bun-v1.2.0",
       "bun.sh/blog/bun-v1.2",
     ],
     canary_urls: [
@@ -247,8 +248,8 @@ export const LEAK_GATE_EVENTS: readonly LeakGateEvent[] = [
     canary_phrases: [
       "we rewrote bun in rust",
       "bun-v1.4.0",
-      "bun v1.4",
-      "bun 1.4",
+      "bun/releases/tag/bun-v1.4.0",
+      "bun.com/blog/bun-v1.4",
     ],
     canary_urls: [
       "github.com/oven-sh/bun/releases/tag/bun-v1.4.0",
@@ -375,6 +376,11 @@ export class ExaSearchClient {
     const envKey = process.env["EXA_API_KEY"];
     if (envKey) secrets.push(envKey);
     return secrets;
+  }
+
+  validateApiKey(): void {
+    if (this.cassette?.mode === "replay") return;
+    this.resolveApiKeyForLiveCall();
   }
 
   getTelemetry(): readonly RequestTelemetry[] {
@@ -535,7 +541,7 @@ export function matchesCanaryUrl(url: string, urlFragment: string): boolean {
   return normUrl.includes(normFrag);
 }
 
-export type LeakReason = "published_after_cutoff" | "canary_phrase" | "canary_url";
+export type LeakReason = "published_after_cutoff" | "canary_phrase" | "canary_url" | "as_of_mismatch";
 
 export interface HitEvaluation {
   url: string;
@@ -724,7 +730,7 @@ export interface ProviderLeakSummary {
   canary_leak_events: number | null;
   events_evaluated_after: number;
   covered_after_count: number;
-  coverage_after: number;
+  coverage_after: number | null;
   requests_total: number;
   http_errors: number;
   http_error_rate: number;
@@ -734,6 +740,8 @@ export interface ProviderLeakSummary {
 
 export interface LeakGateReport {
   generated_at: string;
+  dry_run: boolean;
+  replayed: boolean;
   events_count: number;
   num_results: number;
   before_offset_minutes: number;
@@ -750,6 +758,8 @@ export interface RunLeakGateOptions {
   numResults?: number;
   beforeOffsetMinutes?: number;
   afterOffsetHours?: number;
+  dryRun?: boolean;
+  replayed?: boolean;
   nowMs?: () => number;
   perfNowMs?: () => number;
 }
@@ -787,7 +797,7 @@ export function summarizeProviderOutcomes(
       canary_leak_events: null,
       events_evaluated_after: evaluatedLive,
       covered_after_count: discoverable,
-      coverage_after: evaluatedLive > 0 ? discoverable / evaluatedLive : 0,
+      coverage_after: evaluatedLive > 0 ? discoverable / evaluatedLive : null,
       requests_total: requestsTotal,
       http_errors: httpErrors,
       http_error_rate: requestsTotal > 0 ? httpErrors / requestsTotal : 0,
@@ -830,12 +840,12 @@ export function summarizeProviderOutcomes(
     events_total: eventsTotal,
     events_evaluated_before: evaluatedBefore,
     leaked_before_count: leakedBefore,
-    leak_rate_before: evaluatedBefore > 0 ? leakedBefore / evaluatedBefore : 0,
+    leak_rate_before: evaluatedBefore > 0 ? leakedBefore / evaluatedBefore : null,
     timestamp_leak_events: timestampLeakEvents,
     canary_leak_events: canaryLeakEvents,
     events_evaluated_after: evaluatedAfter,
     covered_after_count: coveredAfter,
-    coverage_after: evaluatedAfter > 0 ? coveredAfter / evaluatedAfter : 0,
+    coverage_after: evaluatedAfter > 0 ? coveredAfter / evaluatedAfter : null,
     requests_total: requestsTotal,
     http_errors: httpErrors,
     http_error_rate: requestsTotal > 0 ? httpErrors / requestsTotal : 0,
@@ -877,21 +887,24 @@ export async function runLeakGateBenchmark(options: RunLeakGateOptions): Promise
         t_after: tAfter,
       };
 
-      const lastEpochalLatency = (fallbackStart: number): number => {
+      const epochalCallLatency = (telBefore: number, fallbackStart: number): number => {
         const tel = options.epochalClient?.getTelemetry();
-        const last = tel && tel.length > 0 ? tel[tel.length - 1] : undefined;
-        return last ? last.latency_ms : Math.max(0, Math.round(perfNowMs() - fallbackStart));
+        if (tel && tel.length > telBefore) {
+          return tel[tel.length - 1].latency_ms;
+        }
+        return Math.max(0, Math.round(perfNowMs() - fallbackStart));
       };
 
       if (provider === "epochal_live") {
+        const telBefore = options.epochalClient?.getTelemetry().length ?? 0;
         const start = perfNowMs();
         try {
           const res = await options.epochalClient!.liveSearch(event.query, { num_results: numResults });
-          outcome.live_latency_ms = lastEpochalLatency(start);
+          outcome.live_latency_ms = epochalCallLatency(telBefore, start);
           outcome.live = evaluateLiveControl(event, normalizeEpochalHits(res.results));
         } catch (err) {
           if (err instanceof RequestBudgetExceededError || err instanceof CassetteMissError || err instanceof MissingApiKeyError) throw err;
-          outcome.live_latency_ms = lastEpochalLatency(start);
+          outcome.live_latency_ms = epochalCallLatency(telBefore, start);
           outcome.live_error = err instanceof Error ? err.message : String(err);
         }
         outcomes.push(outcome);
@@ -899,6 +912,7 @@ export async function runLeakGateBenchmark(options: RunLeakGateOptions): Promise
       }
 
       // 1. Evaluate t_before (hard leak gate)
+      const beforeTel = options.epochalClient?.getTelemetry().length ?? 0;
       const beforeStart = perfNowMs();
       try {
         let hits: NormalizedSearchHit[];
@@ -907,7 +921,7 @@ export async function runLeakGateBenchmark(options: RunLeakGateOptions): Promise
             num_results: numResults,
           });
           hits = normalizeEpochalHits(res.results);
-          outcome.before_latency_ms = lastEpochalLatency(beforeStart);
+          outcome.before_latency_ms = epochalCallLatency(beforeTel, beforeStart);
         } else {
           const res = await options.exaClient!.searchDateFiltered(event.query, tBefore, {
             numResults,
@@ -920,12 +934,37 @@ export async function runLeakGateBenchmark(options: RunLeakGateOptions): Promise
         if (err instanceof RequestBudgetExceededError || err instanceof CassetteMissError || err instanceof MissingApiKeyError) throw err;
         outcome.before_latency_ms =
           provider === "epochal_time_portal"
-            ? lastEpochalLatency(beforeStart)
+            ? epochalCallLatency(beforeTel, beforeStart)
             : Math.max(0, Math.round(perfNowMs() - beforeStart));
-        outcome.before_error = err instanceof Error ? err.message : String(err);
+        if (err instanceof EpochalAsOfMismatchError) {
+          // Echoed as_of drift or missing cutoff on t_before is a temporal leak, not a benign transport error.
+          outcome.before = {
+            event_id: event.id,
+            cutoff_utc: tBefore,
+            hits_count: 0,
+            leaked: true,
+            timestamp_leaks: 1,
+            canary_leaks: 0,
+            leaking_hits: [
+              {
+                url: "<as_of_mismatch>",
+                title: err.message,
+                published_at: typeof err.echoed === "string" ? err.echoed : null,
+                published_after_cutoff: true,
+                matched_canary_phrases: [],
+                matched_canary_urls: [],
+                leaked: true,
+                reasons: ["as_of_mismatch"],
+              },
+            ],
+          };
+        } else {
+          outcome.before_error = err instanceof Error ? err.message : String(err);
+        }
       }
 
       // 2. Evaluate t_after (coverage / recall check)
+      const afterTel = options.epochalClient?.getTelemetry().length ?? 0;
       const afterStart = perfNowMs();
       try {
         let hits: NormalizedSearchHit[];
@@ -934,7 +973,7 @@ export async function runLeakGateBenchmark(options: RunLeakGateOptions): Promise
             num_results: numResults,
           });
           hits = normalizeEpochalHits(res.results);
-          outcome.after_latency_ms = lastEpochalLatency(afterStart);
+          outcome.after_latency_ms = epochalCallLatency(afterTel, afterStart);
         } else {
           const res = await options.exaClient!.searchDateFiltered(event.query, tAfter, {
             numResults,
@@ -947,7 +986,7 @@ export async function runLeakGateBenchmark(options: RunLeakGateOptions): Promise
         if (err instanceof RequestBudgetExceededError || err instanceof CassetteMissError || err instanceof MissingApiKeyError) throw err;
         outcome.after_latency_ms =
           provider === "epochal_time_portal"
-            ? lastEpochalLatency(afterStart)
+            ? epochalCallLatency(afterTel, afterStart)
             : Math.max(0, Math.round(perfNowMs() - afterStart));
         outcome.after_error = err instanceof Error ? err.message : String(err);
       }
@@ -962,6 +1001,8 @@ export async function runLeakGateBenchmark(options: RunLeakGateOptions): Promise
 
   return {
     generated_at: new Date(nowMs()).toISOString(),
+    dry_run: options.dryRun ?? false,
+    replayed: options.replayed ?? false,
     events_count: events.length,
     num_results: numResults,
     before_offset_minutes: beforeOffsetMinutes,
@@ -977,9 +1018,18 @@ function fmtPct(value: number | null): string {
 }
 
 export function renderLeakGateMarkdown(report: LeakGateReport): string {
+  const title = report.dry_run
+    ? "# [SYNTHETIC DRY-RUN] Epochal Time Portal Hard-Timestamp Leak-Gate Report"
+    : "# Epochal Time Portal Hard-Timestamp Leak-Gate Report";
+  const provenanceLine = report.dry_run
+    ? "> SYNTHETIC DRY-RUN OUTPUT: Generated from keyless local fixtures (not live API responses)."
+    : report.replayed
+      ? "> REPLAYED FROM RECORDED CASSETTE: Replayed from previously recorded live responses."
+      : null;
   const lines: string[] = [
-    "# Epochal Time Portal Hard-Timestamp Leak-Gate Report",
+    title,
     "",
+    ...(provenanceLine ? [provenanceLine, ""] : []),
     `Generated: ${report.generated_at} | Events: ${report.events_count} | Cutoff windows: t-${report.before_offset_minutes}m vs t+${report.after_offset_hours}h | num_results: ${report.num_results}`,
     "",
     "## Provider Summary",
