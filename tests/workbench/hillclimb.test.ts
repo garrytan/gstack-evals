@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -21,6 +21,7 @@ import {
   runGuardedHillclimbStep,
   settleOvernightStep,
   verifyHoldoutLock,
+  withBudgetLock,
   type HillclimbMetrics,
 } from "../../src/workbench/hillclimb.ts";
 
@@ -582,5 +583,106 @@ describe("review false-blocker hill-climber template and composed gate", () => {
 
     // Even a $0 step is now blocked fail-closed because recorded spend exceeds the $100 cap.
     expectGuardError(() => assertOvernightBudget(afterOverrun, { worstCaseUsd: 0 }), /exceeding the \$100\.00 overnight cap/);
+  });
+
+  test("withBudgetLock reclaims dead/empty stale locks, times out on live locks, and runGuardedHillclimbStep pins holdout seed, fraction, and lock digest", async () => {
+    const lockDir = makeTemp("lock-paths");
+    const budgetPath = join(lockDir, "budget.json");
+    const lockPath = budgetPath + ".lock";
+
+    // Dead PID past staleMs is safely reclaimed via atomic tombstone.
+    writeFileSync(lockPath, JSON.stringify({ pid: 999_999_999, created_at: 1 }) + "\n");
+    utimesSync(lockPath, 1, 1);
+    expect(withBudgetLock(budgetPath, () => "recovered-dead", { staleMs: 1 })).toBe("recovered-dead");
+
+    // Empty/corrupt lock left by crash between open and write past staleMs is reclaimed.
+    writeFileSync(lockPath, "");
+    utimesSync(lockPath, 1, 1);
+    expect(withBudgetLock(budgetPath, () => "recovered-empty", { staleMs: 1 })).toBe("recovered-empty");
+
+    // Live PID lock cannot be stolen and fails closed on timeout with E_HILLCLIMB_GUARD.
+    writeFileSync(lockPath, JSON.stringify({ pid: process.pid, created_at: Date.now() }) + "\n");
+    utimesSync(lockPath, 1, 1);
+    expectGuardError(() => withBudgetLock(budgetPath, () => "never", { timeoutMs: 40, staleMs: 1 }), /timed out acquiring overnight budget lock/);
+    rmSync(lockPath, { force: true });
+
+    // Holdout lock must match template split_seed and holdout_fraction and stays pinned across steps.
+    const policy = parseHillclimbTemplate({
+      ...template,
+      hillclimb: { ...template.hillclimb, split_seed: "r149-pin-seed-v1" },
+    });
+    const units = Array.from({ length: 20 }, (_, i) => "garrytan/gstack#" + (900 + i) + "@" + sha256("q" + i).slice(0, 12));
+    const rightSplit = lockHoldoutSplit(units, { holdoutFraction: 0.3, seed: "r149-pin-seed-v1" });
+    const wrongSeedSplit = lockHoldoutSplit(units, { holdoutFraction: 0.3, seed: "r149-wrong-seed" });
+    const wrongFracSplit = lockHoldoutSplit(units, { holdoutFraction: 0.1, seed: "r149-pin-seed-v1" });
+    const best: HillclimbMetrics = {
+      primaryScore: 0.3133,
+      recall: 0.3333,
+      falseBlockersPerPr: 0.63,
+      meanCostPerPrUsd: 2.92,
+      p95LatencyMs: 60_000,
+    };
+
+    await expect(
+      runGuardedHillclimbStep({
+        budgetPath,
+        stepId: "bad-seed",
+        stepBudget: { worstCaseUsd: 10 },
+        templatePolicy: policy,
+        usedUnitIds: wrongSeedSplit.devUnitIds,
+        holdoutLock: wrongSeedSplit.lock,
+        diffSummary: { files: [{ path: "review/SKILL.md", added: 2, deleted: 1 }], knobs: 1 },
+        best,
+        execute: async () => ({ actualUsd: 1, candidate: best }),
+      }),
+    ).rejects.toThrow(/seed_sha256 does not match/);
+
+    await expect(
+      runGuardedHillclimbStep({
+        budgetPath,
+        stepId: "bad-frac",
+        stepBudget: { worstCaseUsd: 10 },
+        templatePolicy: policy,
+        usedUnitIds: wrongFracSplit.devUnitIds,
+        holdoutLock: wrongFracSplit.lock,
+        diffSummary: { files: [{ path: "review/SKILL.md", added: 2, deleted: 1 }], knobs: 1 },
+        best,
+        execute: async () => ({ actualUsd: 1, candidate: best }),
+      }),
+    ).rejects.toThrow(/holdout lock fraction/);
+
+    // Step 1 pins rightSplit.lock.lock_sha256 on disk.
+    await runGuardedHillclimbStep({
+      budgetPath,
+      stepId: "pin-1",
+      stepBudget: { worstCaseUsd: 10 },
+      templatePolicy: policy,
+      usedUnitIds: rightSplit.devUnitIds,
+      holdoutLock: rightSplit.lock,
+      diffSummary: { files: [{ path: "review/SKILL.md", added: 2, deleted: 1 }], knobs: 1 },
+      best,
+      execute: async () => ({
+        actualUsd: 5,
+        candidate: { primaryScore: 0.36, recall: 0.3333, falseBlockersPerPr: 0.4, meanCostPerPrUsd: 2.9, p95LatencyMs: 59_000 },
+      }),
+    });
+    expect(loadOvernightBudget(budgetPath, 150).holdoutLockSha256).toBe(rightSplit.lock.lock_sha256);
+
+    // Step 2 with a different unit universe (different lock_sha256 even with same seed/fraction) is refused mid-run.
+    const otherUnits = Array.from({ length: 20 }, (_, i) => "garrytan/gstack#" + (950 + i) + "@" + sha256("z" + i).slice(0, 12));
+    const swappedSplit = lockHoldoutSplit(otherUnits, { holdoutFraction: 0.3, seed: "r149-pin-seed-v1" });
+    await expect(
+      runGuardedHillclimbStep({
+        budgetPath,
+        stepId: "pin-2-swap",
+        stepBudget: { worstCaseUsd: 10 },
+        templatePolicy: policy,
+        usedUnitIds: swappedSplit.devUnitIds,
+        holdoutLock: swappedSplit.lock,
+        diffSummary: { files: [{ path: "review/SKILL.md", added: 2, deleted: 1 }], knobs: 1 },
+        best,
+        execute: async () => ({ actualUsd: 5, candidate: best }),
+      }),
+    ).rejects.toThrow(/holdout lock changed mid-run/);
   });
 });

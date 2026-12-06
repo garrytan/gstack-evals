@@ -43,7 +43,7 @@
     ]
   },
   "heldout_slice": {
-    "tasks": 0,
+    "tasks": 6,
     "task_digests": [
       "FILL: sha256 digests of the locked ~30% holdout units; hill-climbing never opens or evaluates them"
     ]

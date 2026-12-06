@@ -342,6 +342,74 @@ describe("deterministic VCR cassette record and replay", () => {
     expect(replayed.body).toBe(prettyCleanJson);
   });
 
+  test("scrubs URL userinfo, camelCase secrets, Google ?key=, trailing-& forms, handles URL instances, canonicalizes JSON request bodies, and merges concurrent recorders", async () => {
+    const cassettePath = join(makeTemp("vcr-hard"), "hard.jsonl");
+    const recA = createVcrCassette({ path: cassettePath, mode: "record" });
+    const recB = createVcrCassette({ path: cassettePath, mode: "record" });
+
+    const userSecret = "vcr-userinfo-pw-777";
+    const googleKey = "vcr-google-key-666";
+    const camelTok = "vcr-camel-access-555";
+    const camelSec = "vcr-camel-client-444";
+    const trailingFormSec = "vcr-trailing-amp-333";
+
+    const reqAInput = Object.fromEntries([
+      ["url", new URL("https://bot:" + userSecret + "@api.example.test/v1?key=" + googleKey + "&q=alpha")],
+      ["params", new URLSearchParams("pageToken=pt-1&q=alpha")],
+      ["accessToken", camelTok],
+      ["clientSecret", camelSec],
+      ["pageToken", "pt-1"],
+      ["form", "&api_" + "key=" + trailingFormSec + "&"],
+    ]);
+
+    await recA.execute({ tool: "fetch", input: reqAInput }, () => ({
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+      body: Object.fromEntries([["nextPageToken", "pt-2"], ["accessToken", camelTok]]),
+      latency_ms: 5,
+    }));
+
+    // Second independent recorder instance opened BEFORE recA wrote must merge, not clobber recA's entry.
+    await recB.execute(
+      { tool: "fetch", input: { url: new URL("https://api.example.test/v1?q=beta") } },
+      () => ({ status: 200, headers: {}, body: { ok: "beta" }, latency_ms: 4 }),
+    );
+
+    const disk = readFileSync(cassettePath, "utf8");
+    expect(disk).not.toContain(userSecret);
+    expect(disk).not.toContain(googleKey);
+    expect(disk).not.toContain(camelTok);
+    expect(disk).not.toContain(camelSec);
+    expect(disk).not.toContain(trailingFormSec);
+    expect(disk).toContain("pt-1");
+    expect(disk).toContain("pt-2");
+
+    // Distinct URL instances must produce distinct keys, and JSON-string request bodies canonicalize key order.
+    const kUrl1 = computeVcrKey({ tool: "fetch", input: { url: new URL("https://api.example.test/a") } });
+    const kUrl2 = computeVcrKey({ tool: "fetch", input: { url: new URL("https://api.example.test/b") } });
+    expect(kUrl1.request_sha256).not.toBe(kUrl2.request_sha256);
+
+    const kJson1 = computeVcrKey({ tool: "rpc", input: { body: '{"b": 1, "a": 2}' } });
+    const kJson2 = computeVcrKey({ tool: "rpc", input: { body: '{"a":2,"b":1}' } });
+    expect(kJson1.request_sha256).toBe(kJson2.request_sha256);
+
+    // Replay finds BOTH recA's and recB's entries intact on disk.
+    const rep = createVcrCassette({ path: cassettePath, mode: "replay" });
+    expect(rep.size).toBe(2);
+    const hitA = await rep.execute({
+      tool: "fetch",
+      input: {
+        url: new URL("https://api.example.test/v1?q=alpha"),
+        params: new URLSearchParams("pageToken=pt-1&q=alpha"),
+        pageToken: "pt-1",
+        form: "",
+      },
+    });
+    expect(hitA.body).toEqual({ nextPageToken: "pt-2" });
+    const hitB = await rep.execute({ tool: "fetch", input: { url: new URL("https://api.example.test/v1?q=beta") } });
+    expect(hitB.body).toEqual({ ok: "beta" });
+  });
+
   test("mode off passes directly to live without reading or creating a cassette, and corrupt cassettes fail closed on load", async () => {
     const dir = makeTemp("off");
     const untouched = join(dir, "never-created.jsonl");

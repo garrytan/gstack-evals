@@ -10,7 +10,7 @@
 // - Response headers pass through an explicit allowlist (with secret headers always denied),
 //   preserving status, allowlisted headers, body, latency_ms, and optional cost_usd.
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 
 export type VcrMode = "off" | "record" | "replay";
@@ -35,20 +35,31 @@ export const DEFAULT_ALLOWED_RESPONSE_HEADERS: readonly string[] = [
 
 const SENSITIVE_KEY_EXACT = new Set([
   "x-api-key",
+  "x_api_key",
   "authorization",
   "proxy-authorization",
+  "proxy_authorization",
   "api_key",
   "api-key",
   "apikey",
   "token",
   "cookie",
   "set-cookie",
+  "set_cookie",
   "secret",
   "password",
   "passwd",
   "bearer",
   "private_key",
   "private-key",
+  "signature",
+  "sig",
+  "x-amz-signature",
+  "x_amz_signature",
+  "x-amz-credential",
+  "x_amz_credential",
+  "x-amz-security-token",
+  "x_amz_security_token",
 ]);
 
 const NON_SECRET_KEYS = new Set([
@@ -181,11 +192,13 @@ const sha256Hex = (data: string): string => createHash("sha256").update(data).di
 
 /** Returns true when a header, query parameter, or object field name can carry a credential or session secret. */
 export function isSensitiveKey(name: string): boolean {
-  const lower = name.trim().toLowerCase();
-  if (!lower) return false;
-  if (NON_SECRET_KEYS.has(lower)) return false;
-  if (SENSITIVE_KEY_EXACT.has(lower)) return true;
-  return SENSITIVE_KEY_PATTERN.test(lower);
+  const trimmed = name.trim();
+  if (!trimmed) return false;
+  const snake = trimmed.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase();
+  const lower = trimmed.toLowerCase();
+  if (NON_SECRET_KEYS.has(lower) || NON_SECRET_KEYS.has(snake)) return false;
+  if (SENSITIVE_KEY_EXACT.has(lower) || SENSITIVE_KEY_EXACT.has(snake)) return true;
+  return SENSITIVE_KEY_PATTERN.test(lower) || SENSITIVE_KEY_PATTERN.test(snake);
 }
 
 /** Deterministic canonical JSON string with sorted object keys. */
@@ -212,8 +225,14 @@ function scrubStringValue(value: string, sortQueryParams: boolean): { value: str
       const url = new URL(out);
       const kept: Array<[string, string]> = [];
       let urlSecretRemoved = false;
+      if (url.username || url.password) {
+        url.username = "";
+        url.password = "";
+        urlSecretRemoved = true;
+      }
       for (const [k, v] of url.searchParams.entries()) {
-        if (isSensitiveKey(k)) {
+        const lk = k.trim().toLowerCase();
+        if (lk === "key" || isSensitiveKey(k)) {
           urlSecretRemoved = true;
           continue;
         }
@@ -238,9 +257,9 @@ function scrubStringValue(value: string, sortQueryParams: boolean): { value: str
     try {
       const parsed = JSON.parse(trimmed);
       if (parsed && typeof parsed === "object") {
-        const scrubbed = scrubValueTracked(parsed, { lowercaseKeys: false, sortQueryParams: false });
-        if (scrubbed.changed) {
-          return { value: JSON.stringify(scrubbed.value), changed: true };
+        const scrubbed = scrubValueTracked(parsed, { lowercaseKeys: false, sortQueryParams });
+        if (scrubbed.changed || sortQueryParams) {
+          return { value: JSON.stringify(scrubbed.value), changed: scrubbed.changed || secretChanged };
         }
         return { value: out, changed: secretChanged };
       }
@@ -248,7 +267,7 @@ function scrubStringValue(value: string, sortQueryParams: boolean): { value: str
       // Not valid JSON; continue with form/header scrubbing.
     }
   }
-  if (/^[^=&\s]+=[^&\r\n]*(?:&[^=&\s]+=[^&\r\n]*)*$/.test(trimmed)) {
+  if (/^&*[^=&\s]+=[^&\r\n]*(?:&+[^=&\s]+=[^&\r\n]*)*&*$/.test(trimmed)) {
     const params = new URLSearchParams(trimmed);
     const kept: Array<[string, string]> = [];
     let removed = false;
@@ -280,6 +299,26 @@ function scrubValueTracked(
   if (typeof value === "string") return scrubStringValue(value, opts.sortQueryParams);
   if (typeof value === "number") return { value: Number.isFinite(value) ? value : null, changed: false };
   if (typeof value === "boolean") return { value, changed: false };
+  if (value instanceof URL) {
+    return scrubStringValue(value.toString(), opts.sortQueryParams);
+  }
+  if (value instanceof URLSearchParams) {
+    const kept: Array<[string, string]> = [];
+    let removed = false;
+    for (const [k, v] of value.entries()) {
+      if (isSensitiveKey(k)) {
+        removed = true;
+        continue;
+      }
+      kept.push([k, v]);
+    }
+    if (opts.sortQueryParams && kept.length > 1) {
+      kept.sort((a, b) => a[0].localeCompare(b[0]));
+    }
+    const rebuilt = new URLSearchParams();
+    for (const [k, v] of kept) rebuilt.append(k, v);
+    return { value: rebuilt.toString(), changed: removed };
+  }
   if (Array.isArray(value)) {
     let changed = false;
     const items = value.map((item) => {
@@ -481,6 +520,82 @@ export function writeCassetteFile(filePath: string, entries: readonly VcrCassett
   renameSync(tmp, full);
 }
 
+const VCR_SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
+
+function vcrSleepSync(ms: number): void {
+  Atomics.wait(VCR_SLEEP_BUFFER, 0, 0, Math.max(1, ms));
+}
+
+function tryReclaimStaleVcrLock(lockPath: string, staleMs: number): boolean {
+  try {
+    const st = statSync(lockPath);
+    if (Date.now() - st.mtimeMs < staleMs) return false;
+    const raw = readFileSync(lockPath, "utf8").trim();
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw) as { pid?: unknown };
+        if (typeof parsed.pid === "number" && Number.isInteger(parsed.pid) && parsed.pid > 0) {
+          try {
+            process.kill(parsed.pid, 0);
+            return false;
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code !== "ESRCH") return false;
+          }
+        }
+      } catch {
+        // Corrupt/partial lock past staleMs is eligible for tombstone reclaim.
+      }
+    }
+    const tombstone = lockPath + ".stale." + process.pid + "." + randomBytes(6).toString("hex");
+    renameSync(lockPath, tombstone);
+    try {
+      unlinkSync(tombstone);
+    } catch {
+      // Tombstone already removed.
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function withCassetteLock<T>(filePath: string, fn: () => T): T {
+  const full = resolve(filePath);
+  const lockPath = full + ".lock";
+  mkdirSync(dirname(full), { recursive: true });
+  const deadline = Date.now() + 5000;
+  let acquired = false;
+  while (!acquired) {
+    try {
+      const fd = openSync(lockPath, "wx");
+      try {
+        writeFileSync(fd, JSON.stringify({ pid: process.pid, created_at: Date.now() }) + "\n", "utf8");
+      } finally {
+        closeSync(fd);
+      }
+      acquired = true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+        throw new Error("failed acquiring VCR cassette lock " + lockPath + ": " + (error as Error).message);
+      }
+      if (tryReclaimStaleVcrLock(lockPath, 30_000)) continue;
+      if (Date.now() >= deadline) {
+        throw new Error("timed out acquiring VCR cassette lock " + lockPath);
+      }
+      vcrSleepSync(10);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    try {
+      unlinkSync(lockPath);
+    } catch {
+      // Lock file already removed.
+    }
+  }
+}
+
 export class VcrCassette {
   readonly path: string;
   readonly mode: VcrMode;
@@ -576,8 +691,17 @@ export class VcrCassette {
       response,
       recorded_at: this.now().toISOString(),
     };
-    this.entries.set(entry.key, entry);
-    writeCassetteFile(this.path, [...this.entries.values()]);
+    withCassetteLock(this.path, () => {
+      if (existsSync(this.path)) {
+        for (const diskEntry of readCassetteFile(this.path)) {
+          if (!this.entries.has(diskEntry.key)) {
+            this.entries.set(diskEntry.key, diskEntry);
+          }
+        }
+      }
+      this.entries.set(entry.key, entry);
+      writeCassetteFile(this.path, [...this.entries.values()]);
+    });
     this.statsCounter.recorded++;
     return structuredClone(response);
   }

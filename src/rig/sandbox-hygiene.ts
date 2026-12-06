@@ -68,6 +68,7 @@ export interface SandboxAuditDetails {
   leftoverFiles: string[];
   hasAlternates: boolean;
   nestedGitPaths: string[];
+  dirtyTrackedFiles: string[];
   unreachableObjects: number;
   postCutoffCommits: PostCutoffCommit[];
 }
@@ -106,6 +107,11 @@ const LEFTOVER_STATE_FILES = [
   "AUTO_MERGE",
   "BISECT_START",
   "BISECT_LOG",
+  "COMMIT_EDITMSG",
+  "MERGE_MSG",
+  "SQUASH_MSG",
+  "TAG_EDITMSG",
+  "lost-found",
   "rr-cache",
 ] as const;
 
@@ -141,7 +147,7 @@ function runGit(
 ): GitOutput {
   const baseEnv = opts.readonly ? READONLY_GIT_ENV : WRITE_GIT_ENV;
   const env = opts.extraEnv ? { ...baseEnv, ...opts.extraEnv } : baseEnv;
-  const r = spawnSync("git", ["-C", dir, ...args], {
+  const r = spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-C", dir, ...args], {
     encoding: "utf8",
     maxBuffer: 256 * 1024 * 1024,
     env,
@@ -170,6 +176,7 @@ function emptyDetails(): SandboxAuditDetails {
     leftoverFiles: [],
     hasAlternates: false,
     nestedGitPaths: [],
+    dirtyTrackedFiles: [],
     unreachableObjects: 0,
     postCutoffCommits: [],
   };
@@ -191,8 +198,12 @@ function parseCutoffMs(cutoffIso: string | undefined): { cutoffMs: number | null
 }
 
 function resolveStandaloneRepo(repoDir: string): { ok: true; root: string; gitDir: string } | { ok: false; problem: string } {
-  if (!repoDir || !existsSync(repoDir)) {
-    return { ok: false, problem: "repository directory does not exist: " + repoDir };
+  if (typeof repoDir !== "string" || !repoDir.trim()) {
+    return { ok: false, problem: "repository directory path must be a non-empty string" };
+  }
+  const absDir = resolve(repoDir);
+  if (!existsSync(absDir)) {
+    return { ok: false, problem: "repository directory does not exist: " + absDir };
   }
   const inside = runGit(repoDir, ["rev-parse", "--is-inside-work-tree"], { readonly: true });
   if (inside.status !== 0 || inside.stdout.trim() !== "true") {
@@ -254,6 +265,16 @@ function resolveStandaloneRepo(repoDir: string): { ok: true; root: string; gitDi
   const containmentProblem = verifyGitDirContained(gitDir);
   if (containmentProblem) {
     return { ok: false, problem: containmentProblem };
+  }
+  const worktreesDir = join(gitDir, "worktrees");
+  if (pathPresent(worktreesDir)) {
+    const wtEntries = readdirSync(worktreesDir);
+    if (wtEntries.length > 0) {
+      return {
+        ok: false,
+        problem: "repository has linked worktrees sharing this .git directory: " + wtEntries.join(", "),
+      };
+    }
   }
   return { ok: true, root: realTarget, gitDir };
 }
@@ -325,10 +346,20 @@ function readCommitEpochs(
  * committer timestamp strictly after cutoffIso.
  */
 export function auditSandboxRepo(repoDir: string, opts: SandboxHygieneOptions = {}): SandboxAuditResult {
-  const resolvedDir = resolve(repoDir);
   const details = emptyDetails();
   const problems: string[] = [];
   const cutoffIso = opts.cutoffIso ?? null;
+  if (typeof repoDir !== "string" || !repoDir.trim()) {
+    return {
+      ok: false,
+      code: "E_SANDBOX_HYGIENE",
+      repoDir: String(repoDir ?? ""),
+      cutoffIso,
+      problems: ["repository directory path must be a non-empty string"],
+      details,
+    };
+  }
+  const resolvedDir = resolve(repoDir);
 
   const { cutoffMs, error: cutoffError } = parseCutoffMs(opts.cutoffIso);
   if (cutoffError) {
@@ -360,7 +391,7 @@ export function auditSandboxRepo(repoDir: string, opts: SandboxHygieneOptions = 
   }
 
   // Inspect only key names (never values) to catch lingering remote.* or tracking config entries.
-  const remoteCfg = runGit(root, ["config", "--local", "--name-only", "--get-regexp", "^(remote\.|branch\..+\.(remote|merge|pushremote)$)"], { readonly: true });
+  const remoteCfg = runGit(root, ["config", "--local", "--name-only", "--get-regexp", "^(remote\\.|branch\\..+\\.(remote|merge|pushremote)$)"], { readonly: true });
   if (remoteCfg.status === 0) {
     details.remoteConfigKeys = nonEmptyLines(remoteCfg.stdout).sort();
     if (details.remoteConfigKeys.length) {
@@ -450,6 +481,17 @@ export function auditSandboxRepo(repoDir: string, opts: SandboxHygieneOptions = 
     details.nestedGitPaths = [...nested].sort();
     if (details.nestedGitPaths.length) {
       problems.push("nested git repositories or submodules present: " + details.nestedGitPaths.join(", "));
+    }
+  }
+
+  const trackedStatus = runGit(root, ["status", "--porcelain", "--untracked-files=no"], { readonly: true });
+  if (trackedStatus.status !== 0) {
+    problems.push("git status check failed: " + firstErrorLine(trackedStatus.stderr));
+  } else {
+    const dirtyLines = trackedStatus.stdout.split("\n").filter((l) => l.length > 0);
+    details.dirtyTrackedFiles = dirtyLines.map((l) => l.slice(3).trim()).sort();
+    if (details.dirtyTrackedFiles.length) {
+      problems.push("staged or modified tracked files present: " + details.dirtyTrackedFiles.join(", "));
     }
   }
 
@@ -560,6 +602,9 @@ function removeLeftoverState(gitDir: string): string[] {
  * SandboxHygieneError (E_SANDBOX_HYGIENE) if any leak or post-cutoff history remains.
  */
 export function sanitizeSandboxRepo(repoDir: string, opts: SandboxHygieneOptions = {}): SandboxSanitizeResult {
+  if (typeof repoDir !== "string" || !repoDir.trim()) {
+    throw new SandboxHygieneError(["repository directory path must be a non-empty string"]);
+  }
   const { cutoffMs, error: cutoffError } = parseCutoffMs(opts.cutoffIso);
   if (cutoffError) throw new SandboxHygieneError([cutoffError]);
 
@@ -595,7 +640,7 @@ export function sanitizeSandboxRepo(repoDir: string, opts: SandboxHygieneOptions
     need(["remote", "remove", name], "remove remote " + name);
     removedRemotes.push(name);
   }
-  const leftoverRemoteCfg = runGit(root, ["config", "--local", "--name-only", "--get-regexp", "^(remote\.|branch\..+\.(remote|merge|pushremote)$)"], { readonly: true });
+  const leftoverRemoteCfg = runGit(root, ["config", "--local", "--name-only", "--get-regexp", "^(remote\\.|branch\\..+\\.(remote|merge|pushremote)$)"], { readonly: true });
   if (leftoverRemoteCfg.status === 0) {
     const sections = new Set<string>();
     for (const key of nonEmptyLines(leftoverRemoteCfg.stdout)) {

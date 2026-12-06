@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -216,12 +216,43 @@ describe("sandbox leak hygiene audit and sanitization", () => {
     expect(withDepGit.details.nestedGitPaths).toContain("node_modules/some-dep/.git");
     rmSync(join(repoDir, "node_modules"), { recursive: true, force: true });
 
-    // Linked git worktree is refused because its .git is a gitfile pointing outside the sandbox.
+    // Blank paths fail closed before resolving to cwd.
+    expect(auditSandboxRepo("", { cutoffIso }).code).toBe("E_SANDBOX_HYGIENE");
+    expect(() => sanitizeSandboxRepo("   ", { cutoffIso })).toThrow(SandboxHygieneError);
+
+    // Linked git worktree AND its primary checkout are both refused fail-closed.
     const wtDir = join(makeTemp("wt"), "linked");
     gitIn(repoDir, ["worktree", "add", "-q", "-b", "wt-branch", wtDir]);
     const wtAudit = auditSandboxRepo(wtDir, { cutoffIso });
     expect(wtAudit.ok).toBe(false);
     expect(wtAudit.code).toBe("E_SANDBOX_HYGIENE");
+    const primaryAudit = auditSandboxRepo(repoDir, { cutoffIso });
+    expect(primaryAudit.ok).toBe(false);
+    expect(primaryAudit.problems.some((p) => p.includes("linked worktrees"))).toBe(true);
+    expect(() => sanitizeSandboxRepo(repoDir, { cutoffIso })).toThrow(SandboxHygieneError);
+
+    // Executable git hooks never run on the host during audit/sanitize, and COMMIT_EDITMSG / lost-found / staged patches are caught.
+    const hookRepo = makeDirtyRepo().repoDir;
+    const hookMarker = join(makeTemp("hook-marker"), "ran");
+    const hookFile = join(hookRepo, ".git", "hooks", "pre-auto-gc");
+    mkdirSync(join(hookRepo, ".git", "hooks"), { recursive: true });
+    writeFileSync(hookFile, "#!/bin/sh\ntouch " + JSON.stringify(hookMarker) + "\n");
+    chmodSync(hookFile, 0o755);
+    mkdirSync(join(hookRepo, ".git", "lost-found", "other"), { recursive: true });
+    writeFileSync(join(hookRepo, ".git", "lost-found", "other", "blob1"), "leaked patch\n");
+    writeFileSync(join(hookRepo, ".git", "COMMIT_EDITMSG"), "future fix message\n");
+    const preHookAudit = auditSandboxRepo(hookRepo, { cutoffIso });
+    expect(preHookAudit.details.leftoverFiles).toEqual(expect.arrayContaining(["COMMIT_EDITMSG", "lost-found"]));
+    sanitizeSandboxRepo(hookRepo, { cutoffIso });
+    expect(existsSync(hookMarker)).toBe(false);
+    expect(auditSandboxRepo(hookRepo, { cutoffIso }).ok).toBe(true);
+
+    // Staged future patch on a pre-cutoff HEAD is caught fail-closed.
+    writeFileSync(join(hookRepo, "src.ts"), "export const answer = 9999;\n");
+    gitIn(hookRepo, ["add", "src.ts"]);
+    const stagedAudit = auditSandboxRepo(hookRepo, { cutoffIso });
+    expect(stagedAudit.ok).toBe(false);
+    expect(stagedAudit.details.dirtyTrackedFiles).toContain("src.ts");
 
     // Symlink .git and gitfile pointing at an external host clone must fail closed and never mutate the host clone.
     const hostClone = makeDirtyRepo().repoDir;
@@ -320,8 +351,9 @@ describe("review unit repository hygiene integration", () => {
     // Cutoff at or after the PR commit builds cleanly and passes hygiene verification.
     const dest = join(makeTemp("unit-ok"), "u");
     const built = buildUnitRepo({ unit: unitWithGitlink, source: srcRoot, dest, cutoffIso: "2025-07-01T00:00:00Z" });
-    expect(verifyUnitRepoHygiene(dest, built, { cutoffIso: "2025-07-01T00:00:00Z" }).ok).toBe(true);
-    expect(historyProblems(dest, built, { cutoffIso: "2025-07-01T00:00:00Z" })).toEqual([]);
+    expect(built.cutoff_iso).toBe("2025-07-01T00:00:00Z");
+    expect(verifyUnitRepoHygiene(dest, built).ok).toBe(true);
+    expect(historyProblems(dest, built)).toEqual([]);
 
     // Tampering with a stash or nested .git is caught by historyProblems.
     writeFileSync(join(dest, "a.ts"), "export const a = 3;\n");
@@ -379,6 +411,23 @@ describe("keyless rig sandbox-hygiene probe and outbound internet kill verifier"
     ).toBe(false);
     expect(verifyOutboundInternetKillConfig({ bwrapArgs: ["--unshare-all", "--share-net"] }).ok).toBe(false);
     expect(verifyOutboundInternetKillConfig({ bwrapArgs: ["--unshare-all"] }).ok).toBe(true);
+
+    // Flags placed AFTER the container image positional arg cannot spoof --network none.
+    expect(verifyOutboundInternetKillConfig({ dockerArgs: ["run", "--rm", "img", "--network", "none"] }).ok).toBe(false);
+    // Created internal network name must match the network joined by docker run.
+    expect(
+      verifyOutboundInternetKillConfig({
+        dockerArgs: ["run", "--network", "gse-trial-joined", "img"],
+        internalNetworkArgs: [
+          "network",
+          "create",
+          "--internal",
+          "-o",
+          "com.docker.network.bridge.gateway_mode_ipv4=isolated",
+          "gse-trial-other",
+        ],
+      }).ok,
+    ).toBe(false);
 
     // Passing a leaky launchSpec into sandboxHygieneProbe fails the probe cleanly.
     const badProbe = sandboxHygieneProbe({ launchSpec: { dockerArgs: ["run", "--network", "host", "img"] } });

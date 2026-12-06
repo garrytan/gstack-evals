@@ -67,6 +67,8 @@ export interface OvernightBudgetState {
   activeReservedUsd: number;
   /** Optional map of in-flight step reservations by step id, in USD. */
   reservations?: Record<string, number>;
+  /** Pinned SHA-256 digest of the locked holdout split for this overnight run. */
+  holdoutLockSha256?: string;
 }
 
 export interface StepBudgetRequest {
@@ -160,6 +162,7 @@ export function reserveOvernightStep(
     spentUsd: budget.spentUsd,
     activeReservedUsd: fromMicros(newActiveMicros),
     reservations: { ...existing, [stepId]: fromMicros(reserveMicros) },
+    ...(budget.holdoutLockSha256 ? { holdoutLockSha256: budget.holdoutLockSha256 } : {}),
   };
 }
 
@@ -197,6 +200,7 @@ export function settleOvernightStep(
     spentUsd: fromMicros(nextSpentMicros),
     activeReservedUsd: fromMicros(nextActiveMicros),
     reservations: nextReservations,
+    ...(budget.holdoutLockSha256 ? { holdoutLockSha256: budget.holdoutLockSha256 } : {}),
   };
 }
 
@@ -1060,6 +1064,11 @@ function validateBudgetState(state: OvernightBudgetState): void {
       throw new HillclimbGuardError("persisted overnight budget activeReservedUsd does not match reservations sum");
     }
   }
+  if (state.holdoutLockSha256 !== undefined) {
+    if (typeof state.holdoutLockSha256 !== "string" || !SHA256_HEX.test(state.holdoutLockSha256)) {
+      throw new HillclimbGuardError("persisted overnight budget holdoutLockSha256 must be a valid sha256 hex digest");
+    }
+  }
 }
 
 /** Loads a persistent overnight budget ledger from disk, initializing a fresh one if absent. */
@@ -1092,6 +1101,7 @@ export function loadOvernightBudget(filePath: string, capUsd: number = DEFAULT_O
     spentUsd: state.spentUsd,
     activeReservedUsd: state.activeReservedUsd,
     reservations: { ...(state.reservations ?? {}) },
+    ...(state.holdoutLockSha256 ? { holdoutLockSha256: state.holdoutLockSha256 } : {}),
   };
 }
 
@@ -1111,18 +1121,50 @@ function sleepSync(ms: number): void {
   Atomics.wait(SLEEP_BUFFER, 0, 0, Math.max(1, ms));
 }
 
-function isDeadLockOwner(lockPath: string, staleMs: number): boolean {
+function isDeadOwnerPayload(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return true;
+  let parsed: { pid?: unknown };
+  try {
+    parsed = JSON.parse(trimmed) as { pid?: unknown };
+  } catch {
+    return true;
+  }
+  if (typeof parsed.pid !== "number" || !Number.isInteger(parsed.pid) || parsed.pid <= 0) return true;
+  try {
+    process.kill(parsed.pid, 0);
+    return false;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "ESRCH";
+  }
+}
+
+function tryReclaimStaleLock(lockPath: string, staleMs: number): boolean {
   try {
     const st = statSync(lockPath);
     if (Date.now() - st.mtimeMs < staleMs) return false;
-    const parsed = JSON.parse(readFileSync(lockPath, "utf8")) as { pid?: unknown };
-    if (typeof parsed.pid !== "number" || !Number.isInteger(parsed.pid) || parsed.pid <= 0) return true;
+    if (!isDeadOwnerPayload(readFileSync(lockPath, "utf8"))) return false;
+    // Atomically move the suspected stale lock to a unique tombstone so two racing waiters
+    // can never unlink a fresh lock created by the winning waiter.
+    const tombstone = lockPath + ".stale." + process.pid + "." + randomBytes(6).toString("hex");
+    renameSync(lockPath, tombstone);
     try {
-      process.kill(parsed.pid, 0);
-      return false;
-    } catch (err) {
-      return (err as NodeJS.ErrnoException).code === "ESRCH";
+      if (!isDeadOwnerPayload(readFileSync(tombstone, "utf8"))) {
+        try {
+          renameSync(tombstone, lockPath);
+        } catch {
+          // Another holder already replaced lockPath.
+        }
+        return false;
+      }
+    } finally {
+      try {
+        unlinkSync(tombstone);
+      } catch {
+        // Tombstone already moved back or removed.
+      }
     }
+    return true;
   } catch {
     return false;
   }
@@ -1130,7 +1172,7 @@ function isDeadLockOwner(lockPath: string, staleMs: number): boolean {
 
 /**
  * Serializes read-modify-write updates to a persisted overnight budget file across concurrent
- * steps and processes via an exclusive O_CREAT|O_EXCL lockfile.
+ * steps and processes via an exclusive O_CREAT|O_EXCL lockfile with atomic tombstone stale-lock reclaim.
  */
 export function withBudgetLock<T>(
   filePath: string,
@@ -1158,13 +1200,8 @@ export function withBudgetLock<T>(
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
         throw new HillclimbGuardError("failed acquiring overnight budget lock " + lockPath + ": " + (error as Error).message);
       }
-      if (isDeadLockOwner(lockPath, staleMs)) {
-        try {
-          unlinkSync(lockPath);
-          continue;
-        } catch {
-          // Another waiter unlinked or replaced it; retry below.
-        }
+      if (tryReclaimStaleLock(lockPath, staleMs)) {
+        continue;
       }
       if (Date.now() >= deadline) {
         throw new HillclimbGuardError("timed out acquiring overnight budget lock " + lockPath);
@@ -1211,14 +1248,36 @@ export interface GuardedHillclimbStepResult {
  * multi-metric auto-revert. If execute() throws, the reservation stays persisted fail-closed until reconciled.
  */
 export async function runGuardedHillclimbStep(input: GuardedHillclimbStepInput): Promise<GuardedHillclimbStepResult> {
-  assertHoldoutUntouched(input.usedUnitIds, input.holdoutLock, {
+  const lock: HoldoutSplitLock = "lock" in input.holdoutLock ? input.holdoutLock.lock : input.holdoutLock;
+  assertHoldoutUntouched(input.usedUnitIds, lock, {
     requireKnownDevUnits: input.requireKnownDevUnits,
   });
+  const expectedSeedSha = sha256Hex(input.templatePolicy.split_seed);
+  if (lock.seed_sha256 !== expectedSeedSha) {
+    throw new HillclimbGuardError("holdout lock seed_sha256 does not match templatePolicy.split_seed");
+  }
+  if (Math.abs(lock.holdout_fraction - input.templatePolicy.holdout_fraction) > EPS) {
+    throw new HillclimbGuardError(
+      "holdout lock fraction (" +
+        lock.holdout_fraction +
+        ") does not match templatePolicy.holdout_fraction (" +
+        input.templatePolicy.holdout_fraction +
+        ")",
+    );
+  }
   const diff = checkSingleKnobDiff(input.diffSummary, toSingleKnobOptions(input.templatePolicy));
 
   withBudgetLock(input.budgetPath, () => {
     const loaded = loadOvernightBudget(input.budgetPath, input.templatePolicy.overnight_cap_usd);
-    const reserved = reserveOvernightStep(loaded, input.stepId, input.stepBudget);
+    if (loaded.holdoutLockSha256 && loaded.holdoutLockSha256 !== lock.lock_sha256) {
+      throw new HillclimbGuardError(
+        "holdout lock changed mid-run: pinned " + loaded.holdoutLockSha256 + ", got " + lock.lock_sha256,
+      );
+    }
+    const pinned: OvernightBudgetState = loaded.holdoutLockSha256
+      ? loaded
+      : { ...loaded, holdoutLockSha256: lock.lock_sha256 };
+    const reserved = reserveOvernightStep(pinned, input.stepId, input.stepBudget);
     saveOvernightBudget(input.budgetPath, reserved);
   });
 

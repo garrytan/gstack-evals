@@ -55,6 +55,8 @@ export interface UnitRepo {
   diff_sha256: string;
   /** sha256 of each instruction file the repository carries, by path. */
   instructions: Record<string, string>;
+  /** Optional frozen ISO-8601 cutoff timestamp enforced when this unit was prepared. */
+  cutoff_iso?: string;
 }
 
 export class UnitError extends Error {
@@ -100,14 +102,15 @@ const unitAllowedRefs = (baseBranch: string, headBranch: string): string[] => [
 /** Audits a prepared review unit repository against sandbox leak hygiene while preserving its merge-base refs. */
 export function verifyUnitRepoHygiene(
   dir: string,
-  repo: Pick<UnitRepo, "base_branch" | "head_branch">,
+  repo: Pick<UnitRepo, "base_branch" | "head_branch" | "cutoff_iso">,
   opts?: { cutoffIso?: string; skipUnreachableCheck?: boolean },
 ): SandboxAuditResult {
+  const effectiveCutoff = opts?.cutoffIso ?? repo.cutoff_iso;
   return auditSandboxRepo(dir, {
     allowedRefs: unitAllowedRefs(repo.base_branch, repo.head_branch),
     allowUninitializedGitlinks: true,
     ...(opts?.skipUnreachableCheck ? { skipUnreachableCheck: true } : {}),
-    ...(opts?.cutoffIso ? { cutoffIso: opts.cutoffIso } : {}),
+    ...(effectiveCutoff ? { cutoffIso: effectiveCutoff } : {}),
   });
 }
 
@@ -158,7 +161,7 @@ export function buildUnitRepo(o: { unit: UnitRef; source: string; dest: string; 
   if (!hygiene.ok) {
     throw new UnitError("E_UNIT_REPO", hygiene.problems.map((p) => unit.id + ": E_SANDBOX_HYGIENE: " + p));
   }
-  return { unit: unit.id, dir: o.dest, head, base, merge_base: mergeBase, head_branch: headBranch, base_branch: baseBranch!, ancestry: { count: ancestry.length, sha256: sha(ancestry.join("\n")) }, diff_sha256: sha(diff.stdout), instructions: instructionDigests(o.dest) };
+  return { unit: unit.id, dir: o.dest, head, base, merge_base: mergeBase, head_branch: headBranch, base_branch: baseBranch!, ancestry: { count: ancestry.length, sha256: sha(ancestry.join("\n")) }, diff_sha256: sha(diff.stdout), instructions: instructionDigests(o.dest), ...(o.cutoffIso ? { cutoff_iso: o.cutoffIso } : {}) };
 }
 
 /** Every way the repository at dir differs from the unit repository that was built: an empty list means it passes. */

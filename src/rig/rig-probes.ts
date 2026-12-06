@@ -249,6 +249,100 @@ export interface ContainerLaunchSpec {
 
 const FORBIDDEN_DOCKER_NETWORKS = new Set(["host", "bridge", "default", "slirp4netns", "pasta"]);
 
+const DOCKER_RUN_VALUE_FLAGS = new Set([
+  "--add-host",
+  "--attach",
+  "-a",
+  "--cap-drop",
+  "--cgroup-parent",
+  "--cidfile",
+  "--cpu-period",
+  "--cpu-quota",
+  "--cpu-shares",
+  "-c",
+  "--cpus",
+  "--cpuset-cpus",
+  "--cpuset-mems",
+  "--device",
+  "--dns",
+  "--dns-option",
+  "--dns-search",
+  "--entrypoint",
+  "--env",
+  "-e",
+  "--env-file",
+  "--expose",
+  "--gpus",
+  "--group-add",
+  "--health-cmd",
+  "--health-interval",
+  "--health-retries",
+  "--health-start-period",
+  "--health-timeout",
+  "--hostname",
+  "-h",
+  "--ip",
+  "--ip6",
+  "--ipc",
+  "--isolation",
+  "--label",
+  "-l",
+  "--label-file",
+  "--link",
+  "--log-driver",
+  "--log-opt",
+  "--mac-address",
+  "--memory",
+  "-m",
+  "--memory-reservation",
+  "--memory-swap",
+  "--mount",
+  "--name",
+  "--network-alias",
+  "--pid",
+  "--pids-limit",
+  "--platform",
+  "--publish",
+  "-p",
+  "--pull",
+  "--restart",
+  "--runtime",
+  "--security-opt",
+  "--shm-size",
+  "--stop-signal",
+  "--stop-timeout",
+  "--storage-opt",
+  "--sysctl",
+  "--tmpfs",
+  "--ulimit",
+  "--user",
+  "-u",
+  "--userns",
+  "--uts",
+  "--volume",
+  "-v",
+  "--volume-driver",
+  "--volumes-from",
+  "--workdir",
+  "-w",
+]);
+
+const DOCKER_NET_CREATE_VALUE_FLAGS = new Set([
+  "-d",
+  "--driver",
+  "--gateway",
+  "--ip-range",
+  "--ipam-driver",
+  "--ipam-opt",
+  "--label",
+  "-o",
+  "--opt",
+  "--scope",
+  "--subnet",
+  "--aux-address",
+  "--config-from",
+]);
+
 /** Verifies fail-closed that a container or process trial launch spec kills direct outbound internet. */
 export function verifyOutboundInternetKillConfig(spec: ContainerLaunchSpec): { ok: boolean; problems: string[] } {
   const problems: string[] = [];
@@ -268,10 +362,21 @@ export function verifyOutboundInternetKillConfig(spec: ContainerLaunchSpec): { o
   }
 
   let effectiveNet: string | null = spec.networkMode ?? null;
-  for (let i = 0; i < dockerArgs.length; i++) {
+  let startIdx = 0;
+  if (dockerArgs[0] === "run" || dockerArgs[0] === "create") {
+    startIdx = 1;
+  } else if (dockerArgs[0] === "container" && (dockerArgs[1] === "run" || dockerArgs[1] === "create")) {
+    startIdx = 2;
+  }
+
+  // Scan ONLY Docker daemon options before the container image positional argument so command args
+  // after the image can never spoof --network none or bypass flag inspection.
+  for (let i = startIdx; i < dockerArgs.length; i++) {
     const arg = dockerArgs[i]!;
+    if (arg === "--" || !arg.startsWith("-")) break;
     if (arg === "--privileged") {
       problems.push("container launch spec passes --privileged");
+      continue;
     }
     if (arg === "--cap-add") {
       const cap = (dockerArgs[i + 1] ?? "").toUpperCase();
@@ -306,6 +411,9 @@ export function verifyOutboundInternetKillConfig(spec: ContainerLaunchSpec): { o
       effectiveNet = arg.slice("--net=".length);
       continue;
     }
+    if (DOCKER_RUN_VALUE_FLAGS.has(arg)) {
+      i++;
+    }
   }
 
   if (!effectiveNet) {
@@ -314,22 +422,50 @@ export function verifyOutboundInternetKillConfig(spec: ContainerLaunchSpec): { o
     problems.push("container launch spec uses forbidden outbound network mode " + JSON.stringify(effectiveNet));
   } else if (effectiveNet !== "none") {
     const netCreate = spec.internalNetworkArgs ?? [];
-    const hasInternal = netCreate.includes("--internal");
+    let netStart = 0;
+    if (netCreate[0] === "network" && netCreate[1] === "create") netStart = 2;
+    else if (netCreate[0] === "create") netStart = 1;
+
+    let hasInternal = false;
     let hasIsolatedGateway = false;
-    for (let i = 0; i < netCreate.length; i++) {
+    let createdNetName: string | null = null;
+    for (let i = netStart; i < netCreate.length; i++) {
       const a = netCreate[i]!;
-      if ((a === "-o" || a === "--opt") && netCreate[i + 1] === "com.docker.network.bridge.gateway_mode_ipv4=isolated") {
-        hasIsolatedGateway = true;
+      if (a === "--internal") {
+        hasInternal = true;
+        continue;
+      }
+      if ((a === "-o" || a === "--opt") && i + 1 < netCreate.length) {
+        if (netCreate[i + 1] === "com.docker.network.bridge.gateway_mode_ipv4=isolated") {
+          hasIsolatedGateway = true;
+        }
+        i++;
+        continue;
       }
       if (a === "--opt=com.docker.network.bridge.gateway_mode_ipv4=isolated" || a === "-o=com.docker.network.bridge.gateway_mode_ipv4=isolated") {
         hasIsolatedGateway = true;
+        continue;
       }
+      if (DOCKER_NET_CREATE_VALUE_FLAGS.has(a)) {
+        i++;
+        continue;
+      }
+      if (a.startsWith("-")) continue;
+      createdNetName = a;
     }
     if (!hasInternal) {
       problems.push("named trial network " + JSON.stringify(effectiveNet) + " is not proven --internal");
     }
     if (!hasIsolatedGateway) {
       problems.push("named trial network " + JSON.stringify(effectiveNet) + " lacks gateway_mode_ipv4=isolated");
+    }
+    if (!createdNetName || createdNetName !== effectiveNet) {
+      problems.push(
+        "named trial network " +
+          JSON.stringify(effectiveNet) +
+          " does not match created internal network " +
+          JSON.stringify(createdNetName),
+      );
     }
   }
 
