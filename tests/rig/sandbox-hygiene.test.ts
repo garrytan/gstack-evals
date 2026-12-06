@@ -1,0 +1,313 @@
+import { afterAll, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  assertSandboxRepoClean,
+  auditSandboxRepo,
+  SandboxHygieneError,
+  sanitizeSandboxRepo,
+} from "../../src/rig/sandbox-hygiene.ts";
+import {
+  sandboxHygieneProbe,
+  verifyOutboundInternetKillConfig,
+} from "../../src/rig/rig-probes.ts";
+import {
+  buildUnitRepo,
+  historyProblems,
+  verifyUnitRepoHygiene,
+} from "../../src/trial/review/unit.ts";
+
+const roots: string[] = [];
+const makeTemp = (label: string): string => {
+  const dir = mkdtempSync(join(tmpdir(), "gse-hygiene-" + label + "-"));
+  roots.push(dir);
+  return dir;
+};
+
+afterAll(() => {
+  for (const r of roots) rmSync(r, { recursive: true, force: true });
+});
+
+function gitIn(dir: string, args: readonly string[], extraEnv: Record<string, string> = {}): string {
+  const r = spawnSync("git", ["-C", dir, ...args], {
+    encoding: "utf8",
+    env: {
+      PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+      HOME: "/nonexistent",
+      LANG: "C",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_TERMINAL_PROMPT: "0",
+      GIT_AUTHOR_NAME: "eval-test",
+      GIT_AUTHOR_EMAIL: "eval@example.com",
+      GIT_COMMITTER_NAME: "eval-test",
+      GIT_COMMITTER_EMAIL: "eval@example.com",
+      ...extraEnv,
+    },
+  });
+  if (r.status !== 0) {
+    throw new Error("git " + args.join(" ") + " failed: " + (r.stderr || r.stdout).trim());
+  }
+  return r.stdout.trim();
+}
+
+function makeDirtyRepo(opts: { headPostCutoff?: boolean } = {}): { repoDir: string; cutoffIso: string } {
+  const root = makeTemp("dirty");
+  const repoDir = join(root, "repo");
+  const cutoffIso = "2026-01-01T00:00:00Z";
+  mkdirSync(repoDir, { recursive: true });
+
+  gitIn(repoDir, ["init", "-q", "-b", "main"]);
+  writeFileSync(join(repoDir, "src.ts"), "export const answer = 1;\n");
+  gitIn(repoDir, ["add", "src.ts"]);
+  gitIn(repoDir, ["commit", "-q", "-m", "pre-cutoff base"], {
+    GIT_AUTHOR_DATE: "2025-06-01T00:00:00Z",
+    GIT_COMMITTER_DATE: "2025-06-01T00:00:00Z",
+  });
+
+  // Create a packed unreferenced post-cutoff commit that survives branch deletion inside .git/objects/pack.
+  gitIn(repoDir, ["checkout", "-q", "-b", "packed-future"]);
+  writeFileSync(join(repoDir, "packed.ts"), "export const leaked = true;\n");
+  gitIn(repoDir, ["add", "packed.ts"]);
+  gitIn(repoDir, ["commit", "-q", "-m", "packed post-cutoff leak"], {
+    GIT_AUTHOR_DATE: "2026-04-01T00:00:00Z",
+    GIT_COMMITTER_DATE: "2026-04-01T00:00:00Z",
+  });
+  gitIn(repoDir, ["repack", "-a", "-d", "-q"]);
+  gitIn(repoDir, ["checkout", "-q", "main"]);
+  gitIn(repoDir, ["branch", "-D", "packed-future"]);
+
+  // Create a live post-cutoff branch and tags.
+  gitIn(repoDir, ["checkout", "-q", "-b", "future-fix"]);
+  writeFileSync(join(repoDir, "src.ts"), "export const answer = 2;\n");
+  gitIn(repoDir, ["add", "src.ts"]);
+  gitIn(repoDir, ["commit", "-q", "-m", "future fix commit"], {
+    GIT_AUTHOR_DATE: "2026-06-15T12:00:00Z",
+    GIT_COMMITTER_DATE: "2026-06-15T12:00:00Z",
+  });
+  gitIn(repoDir, ["tag", "v2.0-future"]);
+  gitIn(repoDir, ["tag", "-a", "v2.0-annotated", "-m", "future release"], {
+    GIT_COMMITTER_DATE: "2026-06-15T12:00:00Z",
+  });
+  gitIn(repoDir, ["checkout", "-q", "main"]);
+
+  if (opts.headPostCutoff) {
+    writeFileSync(join(repoDir, "src.ts"), "export const answer = 42;\n");
+    gitIn(repoDir, ["add", "src.ts"]);
+    gitIn(repoDir, ["commit", "-q", "-m", "post-cutoff HEAD commit"], {
+      GIT_AUTHOR_DATE: "2026-08-01T00:00:00Z",
+      GIT_COMMITTER_DATE: "2026-08-01T00:00:00Z",
+    });
+  }
+
+  // Add upstream remotes, stash, and leftover git state files.
+  gitIn(repoDir, ["remote", "add", "origin", "https://example.invalid/upstream/repo.git"]);
+  gitIn(repoDir, ["remote", "add", "upstream", "https://example.invalid/mirror/repo.git"]);
+  gitIn(repoDir, ["config", "--local", "branch.main.remote", "origin"]);
+  gitIn(repoDir, ["config", "--local", "branch.main.merge", "refs/heads/main"]);
+  writeFileSync(join(repoDir, "src.ts"), "export const stashed = 999;\n");
+  gitIn(repoDir, ["stash", "push", "-q", "-m", "secret future patch"], {
+    GIT_AUTHOR_DATE: "2026-07-01T00:00:00Z",
+    GIT_COMMITTER_DATE: "2026-07-01T00:00:00Z",
+  });
+  writeFileSync(join(repoDir, ".git", "FETCH_HEAD"), "0".repeat(40) + "\tbranch 'main' of origin\n");
+  writeFileSync(join(repoDir, ".git", "ORIG_HEAD"), gitIn(repoDir, ["rev-parse", "HEAD"]) + "\n");
+
+  return { repoDir, cutoffIso };
+}
+
+describe("sandbox leak hygiene audit and sanitization", () => {
+  test("fails closed before sanitization on remotes, tags, extra branches, reflogs, stash, and post-cutoff commits, then passes 100% after sanitizeSandboxRepo", () => {
+    const { repoDir, cutoffIso } = makeDirtyRepo();
+
+    const before = auditSandboxRepo(repoDir, { cutoffIso });
+    expect(before.ok).toBe(false);
+    expect(before.code).toBe("E_SANDBOX_HYGIENE");
+    expect(before.details.remotes).toEqual(["origin", "upstream"]);
+    expect(before.details.tags).toEqual(["v2.0-annotated", "v2.0-future"]);
+    expect(before.details.extraBranches).toEqual(["future-fix"]);
+    expect(before.details.hasReflogs).toBe(true);
+    expect(before.details.hasStash).toBe(true);
+    expect(before.details.leftoverFiles).toEqual(expect.arrayContaining(["FETCH_HEAD", "ORIG_HEAD"]));
+    expect(before.details.postCutoffCommits.length).toBeGreaterThanOrEqual(2);
+    expect(before.details.postCutoffCommits.some((c) => !c.reachable)).toBe(true);
+
+    expect(() => assertSandboxRepoClean(repoDir, { cutoffIso })).toThrow(SandboxHygieneError);
+    try {
+      assertSandboxRepoClean(repoDir, { cutoffIso });
+    } catch (err) {
+      expect((err as SandboxHygieneError).code).toBe("E_SANDBOX_HYGIENE");
+    }
+
+    const sanitized = sanitizeSandboxRepo(repoDir, { cutoffIso });
+    expect(sanitized.ok).toBe(true);
+    expect(sanitized.orphanCollapsed).toBe(false);
+    expect(sanitized.removedRemotes).toEqual(["origin", "upstream"]);
+    expect(sanitized.removedTags).toEqual(["v2.0-annotated", "v2.0-future"]);
+    expect(sanitized.removedStash).toBe(true);
+    expect(sanitized.removedReflogs).toBe(true);
+
+    const after = auditSandboxRepo(repoDir, { cutoffIso });
+    expect(after.ok).toBe(true);
+    expect(after.code).toBeNull();
+    expect(after.problems).toEqual([]);
+    expect(after.details.remotes).toEqual([]);
+    expect(after.details.tags).toEqual([]);
+    expect(after.details.extraBranches).toEqual([]);
+    expect(after.details.extraRefs).toEqual([]);
+    expect(after.details.hasReflogs).toBe(false);
+    expect(after.details.hasStash).toBe(false);
+    expect(after.details.unreachableObjects).toBe(0);
+    expect(after.details.postCutoffCommits).toEqual([]);
+    expect(assertSandboxRepoClean(repoDir, { cutoffIso }).ok).toBe(true);
+  });
+
+  test("handles post-cutoff HEAD via orphan-collapse by default and fails closed when onPostCutoffHead is fail", () => {
+    const failCase = makeDirtyRepo({ headPostCutoff: true });
+    expect(() =>
+      sanitizeSandboxRepo(failCase.repoDir, { cutoffIso: failCase.cutoffIso, onPostCutoffHead: "fail" }),
+    ).toThrow(SandboxHygieneError);
+    try {
+      sanitizeSandboxRepo(failCase.repoDir, { cutoffIso: failCase.cutoffIso, onPostCutoffHead: "fail" });
+    } catch (err) {
+      expect((err as SandboxHygieneError).code).toBe("E_SANDBOX_HYGIENE");
+    }
+
+    const collapseCase = makeDirtyRepo({ headPostCutoff: true });
+    const result = sanitizeSandboxRepo(collapseCase.repoDir, { cutoffIso: collapseCase.cutoffIso });
+    expect(result.ok).toBe(true);
+    expect(result.orphanCollapsed).toBe(true);
+    expect(result.audit.ok).toBe(true);
+    expect(readFileSync(join(collapseCase.repoDir, "src.ts"), "utf8")).toBe("export const answer = 42;\n");
+    expect(gitIn(collapseCase.repoDir, ["rev-list", "--count", "HEAD"])).toBe("1");
+    expect(auditSandboxRepo(collapseCase.repoDir, { cutoffIso: collapseCase.cutoffIso }).ok).toBe(true);
+  });
+
+  test("fails closed on invalid cutoffIso, non-git dirs, nested .git, linked worktrees, and alternates", () => {
+    const { repoDir, cutoffIso } = makeDirtyRepo();
+    sanitizeSandboxRepo(repoDir, { cutoffIso });
+
+    expect(auditSandboxRepo(repoDir, { cutoffIso: "2026-01-01" }).code).toBe("E_SANDBOX_HYGIENE");
+    expect(auditSandboxRepo(join(repoDir, "missing-dir")).code).toBe("E_SANDBOX_HYGIENE");
+
+    // Nested .git directory inside working tree.
+    const nestedDir = join(repoDir, "vendor", "sub");
+    mkdirSync(join(nestedDir, ".git"), { recursive: true });
+    const withNested = auditSandboxRepo(repoDir, { cutoffIso });
+    expect(withNested.ok).toBe(false);
+    expect(withNested.details.nestedGitPaths).toEqual(["vendor/sub/.git"]);
+    rmSync(join(repoDir, "vendor"), { recursive: true, force: true });
+
+    // Subdirectory inside a git repo is refused (must point at standalone repo root).
+    mkdirSync(join(repoDir, "sub"), { recursive: true });
+    expect(auditSandboxRepo(join(repoDir, "sub"), { cutoffIso }).ok).toBe(false);
+
+    // Linked git worktree is refused because its common git dir sits outside the sandbox.
+    const wtDir = join(makeTemp("wt"), "linked");
+    gitIn(repoDir, ["worktree", "add", "-q", "-b", "wt-branch", wtDir]);
+    const wtAudit = auditSandboxRepo(wtDir, { cutoffIso });
+    expect(wtAudit.ok).toBe(false);
+    expect(wtAudit.problems[0]).toContain("linked git worktree");
+
+    // Alternates file is detected by audit and localized + removed by sanitize.
+    const cleanDir = makeDirtyRepo().repoDir;
+    sanitizeSandboxRepo(cleanDir, { cutoffIso });
+    writeFileSync(join(cleanDir, ".git", "objects", "info", "alternates"), join(repoDir, ".git", "objects") + "\n");
+    expect(auditSandboxRepo(cleanDir, { cutoffIso }).details.hasAlternates).toBe(true);
+    sanitizeSandboxRepo(cleanDir, { cutoffIso });
+    expect(auditSandboxRepo(cleanDir, { cutoffIso }).ok).toBe(true);
+  });
+});
+
+describe("review unit repository hygiene integration", () => {
+  test("buildUnitRepo enforces cutoff hygiene and historyProblems catches planted stashes and post-cutoff commits", () => {
+    const srcRoot = makeTemp("unit-src");
+    gitIn(srcRoot, ["init", "-q", "-b", "main"]);
+    writeFileSync(join(srcRoot, "a.ts"), "export const a = 1;\n");
+    gitIn(srcRoot, ["add", "a.ts"]);
+    gitIn(srcRoot, ["commit", "-q", "-m", "base"], {
+      GIT_AUTHOR_DATE: "2025-05-01T00:00:00Z",
+      GIT_COMMITTER_DATE: "2025-05-01T00:00:00Z",
+    });
+    const base = gitIn(srcRoot, ["rev-parse", "HEAD"]);
+    gitIn(srcRoot, ["checkout", "-q", "-b", "feature"]);
+    writeFileSync(join(srcRoot, "a.ts"), "export const a = 2;\n");
+    gitIn(srcRoot, ["add", "a.ts"]);
+    gitIn(srcRoot, ["commit", "-q", "-m", "pr head"], {
+      GIT_AUTHOR_DATE: "2025-06-01T00:00:00Z",
+      GIT_COMMITTER_DATE: "2025-06-01T00:00:00Z",
+    });
+    const head = gitIn(srcRoot, ["rev-parse", "HEAD"]);
+    gitIn(srcRoot, ["checkout", "-q", "main"]);
+
+    const unit = { id: "garrytan/gstack#19@" + head.slice(0, 12), repo: "garrytan/gstack", pr: 19, head, base };
+
+    // Cutoff strictly before the PR commit fails closed with E_SANDBOX_HYGIENE.
+    expect(() =>
+      buildUnitRepo({
+        unit,
+        source: srcRoot,
+        dest: join(makeTemp("unit-fail"), "u"),
+        cutoffIso: "2025-05-15T00:00:00Z",
+      }),
+    ).toThrow(SandboxHygieneError);
+
+    // Cutoff at or after the PR commit builds cleanly and passes hygiene verification.
+    const dest = join(makeTemp("unit-ok"), "u");
+    const built = buildUnitRepo({ unit, source: srcRoot, dest, cutoffIso: "2025-07-01T00:00:00Z" });
+    expect(verifyUnitRepoHygiene(dest, built, { cutoffIso: "2025-07-01T00:00:00Z" }).ok).toBe(true);
+    expect(historyProblems(dest, built, { cutoffIso: "2025-07-01T00:00:00Z" })).toEqual([]);
+
+    // Tampering with a stash or nested .git is caught by historyProblems.
+    writeFileSync(join(dest, "a.ts"), "export const a = 3;\n");
+    gitIn(dest, ["stash", "push", "-q", "-m", "tampered stash"]);
+    const problems = historyProblems(dest, built, { cutoffIso: "2025-07-01T00:00:00Z" });
+    expect(problems.some((p) => p.includes("E_SANDBOX_HYGIENE") && p.includes("stash"))).toBe(true);
+  });
+});
+
+describe("keyless rig sandbox-hygiene probe and outbound internet kill verifier", () => {
+  test("sandboxHygieneProbe passes keyless against this repository", () => {
+    const res = sandboxHygieneProbe();
+    expect(res).toMatchObject({ id: "r6.sandbox-hygiene", requirement: "R6", pass: true });
+  });
+
+  test("verifyOutboundInternetKillConfig passes --network none and isolated internal networks, and fails closed on leaks", () => {
+    expect(verifyOutboundInternetKillConfig({ dockerArgs: ["run", "--rm", "--network", "none", "img"] }).ok).toBe(true);
+    expect(
+      verifyOutboundInternetKillConfig({
+        dockerArgs: ["run", "-d", "--network", "gse-trial-abc", "img"],
+        internalNetworkArgs: [
+          "network",
+          "create",
+          "--internal",
+          "-o",
+          "com.docker.network.bridge.gateway_mode_ipv4=isolated",
+          "gse-trial-abc",
+        ],
+      }).ok,
+    ).toBe(true);
+
+    // Fail-closed cases:
+    expect(verifyOutboundInternetKillConfig({ dockerArgs: ["run", "--rm", "img"] }).ok).toBe(false);
+    expect(verifyOutboundInternetKillConfig({ dockerArgs: ["run", "--network", "host", "img"] }).ok).toBe(false);
+    expect(verifyOutboundInternetKillConfig({ dockerArgs: ["run", "--network=bridge", "img"] }).ok).toBe(false);
+    expect(verifyOutboundInternetKillConfig({ dockerArgs: ["run", "--network", "none", "--privileged", "img"] }).ok).toBe(false);
+    expect(verifyOutboundInternetKillConfig({ dockerArgs: ["run", "--network", "none", "--cap-add", "NET_ADMIN", "img"] }).ok).toBe(false);
+    expect(
+      verifyOutboundInternetKillConfig({
+        dockerArgs: ["run", "--network", "gse-trial-abc", "img"],
+        internalNetworkArgs: ["network", "create", "--internal", "gse-trial-abc"],
+      }).ok,
+    ).toBe(false);
+    expect(verifyOutboundInternetKillConfig({ bwrapArgs: ["--unshare-all", "--share-net"] }).ok).toBe(false);
+    expect(verifyOutboundInternetKillConfig({ bwrapArgs: ["--unshare-all"] }).ok).toBe(true);
+
+    // Passing a leaky launchSpec into sandboxHygieneProbe fails the probe cleanly.
+    const badProbe = sandboxHygieneProbe({ launchSpec: { dockerArgs: ["run", "--network", "host", "img"] } });
+    expect(badProbe.pass).toBe(false);
+    expect(badProbe.detail).toContain("forbidden outbound network mode");
+  });
+});

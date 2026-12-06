@@ -626,6 +626,9 @@ Each entry gives the meaning, the fix, and these facts:
 | [E_DTU_DEPS](#e_dtu_deps) | 2 | U20 |
 | [E_DTU_COLLECT](#e_dtu_collect) | 2 | U20 |
 | [E_DTU_TRANSPLANT](#e_dtu_transplant) | 2 | U20 |
+| [E_SANDBOX_HYGIENE](#e_sandbox_hygiene) | 2 | U20 |
+| [E_VCR_MISS](#e_vcr_miss) | 2 | U20 |
+| [E_HILLCLIMB_GUARD](#e_hillclimb_guard) | 2 | U20 |
 
 ## Exit 1: the edit lost something (FAIL)
 
@@ -5044,6 +5047,30 @@ Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable
 Gold-swap transplant grading could not stage or execute an isolated single-variant container because a reference variant tree was missing, a hash-locked config file did not match, or container staging failed.
 
 Fix: Verify reference/gold, reference/gold_refactored, and reference/faults/* exist and match the unit's hash-locked config files, confirm Docker can mount the staging directory, and rerun gstack-evals dtu transplant.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_SANDBOX_HYGIENE
+
+A coding or pull request evaluation repository failed sandbox leak hygiene: upstream git remotes, tags, non-HEAD branches, reflogs, stashes, fetch state files, alternates, nested .git directories, unreachable objects, or commits with author or committer timestamps strictly after the cutoff remained in .git.
+
+Fix: Run sanitizeSandboxRepo(repoDir, { cutoffIso }) to strip remotes, tags, extra refs, reflogs, stashes, and post-cutoff commits, or rebuild the unit repository from a clean checkout before launching a trial.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_VCR_MISS
+
+A deterministic VCR cassette running in replay mode received a tool request with no recorded entry matching its tool name, canonical normalized request SHA-256, and accept_datetime cutoff.
+
+Fix: Record the missing tool interaction into the cassette in record mode, verify the tool name, normalized request payload, and accept_datetime cutoff match the cassette, or disable replay mode when live calls are intended.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_HILLCLIMB_GUARD
+
+An automated single-knob hill-climbing step was refused by its safety guard: its reserve-inclusive worst-case spend would exceed the overnight cap, it referenced or touched a locked holdout unit, its candidate diff exceeded single-knob file, line, or allowed-path limits, or its lock or policy inputs were invalid.
+
+Fix: Keep each step inside the remaining overnight budget, evaluate only non-holdout development units matching the SHA-256 holdout lock, and limit candidate edits to a single bounded change within allowedPaths.
 
 Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
 
