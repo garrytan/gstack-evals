@@ -629,6 +629,7 @@ Each entry gives the meaning, the fix, and these facts:
 | [E_SANDBOX_HYGIENE](#e_sandbox_hygiene) | 2 | U20 |
 | [E_VCR_MISS](#e_vcr_miss) | 2 | U20 |
 | [E_HILLCLIMB_GUARD](#e_hillclimb_guard) | 2 | U20 |
+| [E_GRADER_LOCK](#e_grader_lock) | 2 | U20 |
 
 ## Exit 1: the edit lost something (FAIL)
 
@@ -5071,6 +5072,14 @@ Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable
 An automated single-knob hill-climbing step was refused by its safety guard: its reserve-inclusive worst-case spend would exceed the overnight cap, it referenced or touched a locked holdout unit, its candidate diff exceeded single-knob file, line, or allowed-path limits, or its lock or policy inputs were invalid.
 
 Fix: Keep each step inside the remaining overnight budget, evaluate only non-holdout development units matching the SHA-256 holdout lock, and limit candidate edits to a single bounded change within allowedPaths.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_GRADER_LOCK
+
+A hill-climbing step's immutable grader lock failed verification before execution: the lockfile or materialized read-only grader directory was missing, tampered, writable, contained unexpected files or symlinks, mismatched its pinned manifest SHA-256, drifted from its source files, or the verifier command failed or returned invalid output.
+
+Fix: Inspect the violation details, re-materialize the read-only grader snapshot from a clean trusted revision with gstack-eval-plan verify-grader --materialize --root &lt;dir> --files &lt;patterns> --out &lt;readonly-dir> --lock &lt;lock.json>, and update the pinned manifest digest before retrying.
 
 Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
 

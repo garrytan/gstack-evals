@@ -10,6 +10,7 @@
 //    improves, recall holds within maxRecallDrop (default 0), false blockers/PR drop
 //    without regressing, mean cost/PR does not spike >20%, and p95 latency does not
 //    spike >20%.
+import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
   closeSync,
@@ -20,11 +21,13 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  realpathSync,
   renameSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { canonical } from "../trial/cache.ts";
 
 export const DEFAULT_OVERNIGHT_CAP_USD = 150;
@@ -45,6 +48,15 @@ export class HillclimbGuardError extends Error {
   constructor(readonly reason: string, message?: string) {
     super(message ?? "E_HILLCLIMB_GUARD: " + reason);
     this.name = "HillclimbGuardError";
+  }
+}
+
+export class GraderLockError extends Error {
+  readonly code = "E_GRADER_LOCK" as const;
+
+  constructor(readonly reason: string, message?: string) {
+    super(message ?? "E_GRADER_LOCK: " + reason);
+    this.name = "GraderLockError";
   }
 }
 
@@ -73,6 +85,8 @@ export interface OvernightBudgetState {
   settledSteps?: Record<string, number>;
   /** Pinned SHA-256 digest of the locked holdout split for this overnight run. */
   holdoutLockSha256?: string;
+  /** Pinned SHA-256 manifest digest of the immutable grader lock for this overnight run. */
+  graderLockSha256?: string;
 }
 
 export interface StepBudgetRequest {
@@ -178,6 +192,7 @@ export function reserveOvernightStep(
     reservations: { ...existing, [stepId]: fromMicros(reserveMicros) },
     settledSteps: { ...existingSettled },
     ...(budget.holdoutLockSha256 ? { holdoutLockSha256: budget.holdoutLockSha256 } : {}),
+    ...(budget.graderLockSha256 ? { graderLockSha256: budget.graderLockSha256 } : {}),
   };
 }
 
@@ -205,6 +220,7 @@ export function releaseOvernightReservation(
     reservations: nextReservations,
     settledSteps: { ...existingSettled },
     ...(budget.holdoutLockSha256 ? { holdoutLockSha256: budget.holdoutLockSha256 } : {}),
+    ...(budget.graderLockSha256 ? { graderLockSha256: budget.graderLockSha256 } : {}),
   };
 }
 
@@ -232,6 +248,7 @@ export function settleOvernightStep(
           reservations: { ...existing },
           settledSteps: { ...existingSettled },
           ...(budget.holdoutLockSha256 ? { holdoutLockSha256: budget.holdoutLockSha256 } : {}),
+          ...(budget.graderLockSha256 ? { graderLockSha256: budget.graderLockSha256 } : {}),
         };
       }
       throw new HillclimbGuardError(
@@ -269,6 +286,7 @@ export function settleOvernightStep(
     reservations: nextReservations,
     settledSteps: { ...existingSettled, [stepId]: fromMicros(actualMicros) },
     ...(budget.holdoutLockSha256 ? { holdoutLockSha256: budget.holdoutLockSha256 } : {}),
+    ...(budget.graderLockSha256 ? { graderLockSha256: budget.graderLockSha256 } : {}),
   };
 }
 
@@ -960,11 +978,42 @@ export function evaluateHillclimbStep(input: EvaluatedHillclimbStepInput): Evalu
 // 5. Template policy loader and persistent overnight budget accounting
 // ---------------------------------------------------------------------------
 
+export interface GraderLockConfig {
+  /** Path to the materialized grader lockfile produced by gstack-eval-plan verify-grader --materialize. */
+  lock_path: string;
+  /** Optional expected 64-hex manifest SHA-256 digest pinning the immutable lockfile. */
+  expect_manifest_sha256?: string;
+  /** Optional explicit read-only materialized directory path (defaults to lockfile materialized_dir). */
+  materialized_dir?: string;
+  /** Verify mutable source files still match locked hashes (--check-source). Defaults to true. */
+  check_source?: boolean;
+  /** Optional explicit path or command name for gstack-eval-plan. */
+  verifier_bin?: string;
+}
+
+export interface GraderLockExecResult {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+}
+
+export type GraderLockExec = (argv: readonly string[], opts?: { cwd?: string }) => GraderLockExecResult;
+
+export interface VerifiedGraderLock {
+  status: "ok";
+  lock_sha256: string;
+  manifest_sha256: string;
+  file_count: number;
+  lock_path: string;
+  materialized_dir: string | null;
+}
+
 export interface HillclimbTemplatePolicy {
   target: string;
   overnight_cap_usd: number;
   holdout_fraction: number;
   split_seed: string;
+  grader_lock?: GraderLockConfig;
   single_knob: {
     max_files: number;
     max_changed_lines: number;
@@ -1069,12 +1118,14 @@ export function parseHillclimbTemplate(raw: unknown): HillclimbTemplatePolicy {
     maxCostSpikeRatio: rp.max_cost_spike_ratio as number,
     maxP95LatencySpikeRatio: rp.max_p95_latency_spike_ratio as number,
   });
+  const graderLock = hc.grader_lock !== undefined ? parseGraderLockConfig(hc.grader_lock) : undefined;
 
   return {
     target: target.trim(),
     overnight_cap_usd: cap,
     holdout_fraction: frac,
     split_seed: splitSeed,
+    ...(graderLock ? { grader_lock: graderLock } : {}),
     single_knob: {
       max_files: maxFiles as number,
       max_changed_lines: maxLines as number,
@@ -1153,6 +1204,11 @@ function validateBudgetState(state: OvernightBudgetState): void {
       throw new HillclimbGuardError("persisted overnight budget holdoutLockSha256 must be a valid sha256 hex digest");
     }
   }
+  if (state.graderLockSha256 !== undefined) {
+    if (typeof state.graderLockSha256 !== "string" || !SHA256_HEX.test(state.graderLockSha256)) {
+      throw new GraderLockError("persisted overnight budget graderLockSha256 must be a valid sha256 hex digest");
+    }
+  }
 }
 
 /** Loads a persistent overnight budget ledger from disk, initializing a fresh one if absent. */
@@ -1187,6 +1243,7 @@ export function loadOvernightBudget(filePath: string, capUsd: number = DEFAULT_O
     reservations: { ...(state.reservations ?? {}) },
     settledSteps: { ...(state.settledSteps ?? {}) },
     ...(state.holdoutLockSha256 ? { holdoutLockSha256: state.holdoutLockSha256 } : {}),
+    ...(state.graderLockSha256 ? { graderLockSha256: state.graderLockSha256 } : {}),
   };
 }
 
@@ -1380,6 +1437,304 @@ export function withBudgetLock<T>(
   }
 }
 
+// ---------------------------------------------------------------------------
+// 6. Immutable grader lock verification (gstack-eval-plan verify-grader, R152)
+// ---------------------------------------------------------------------------
+
+function safeCanonicalPath(p: string): string {
+  const abs = resolve(p);
+  try {
+    return realpathSync(abs);
+  } catch {
+    return abs;
+  }
+}
+
+/** Validates a GraderLockConfig object fail-closed (throws GraderLockError / E_GRADER_LOCK). */
+export function parseGraderLockConfig(raw: unknown): GraderLockConfig {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new GraderLockError("grader_lock must be a JSON object");
+  }
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.lock_path !== "string" || !obj.lock_path.trim() || obj.lock_path.includes("FILL:")) {
+    throw new GraderLockError("grader_lock.lock_path must be a non-empty path with no FILL: placeholder");
+  }
+  const out: GraderLockConfig = { lock_path: obj.lock_path.trim() };
+  if (obj.expect_manifest_sha256 !== undefined) {
+    if (typeof obj.expect_manifest_sha256 !== "string" || !SHA256_HEX.test(obj.expect_manifest_sha256.trim().toLowerCase())) {
+      throw new GraderLockError(
+        "grader_lock.expect_manifest_sha256 must be a 64-character hex sha256 digest, got " +
+          JSON.stringify(obj.expect_manifest_sha256),
+      );
+    }
+    out.expect_manifest_sha256 = obj.expect_manifest_sha256.trim().toLowerCase();
+  }
+  if (obj.materialized_dir !== undefined) {
+    if (typeof obj.materialized_dir !== "string" || !obj.materialized_dir.trim() || obj.materialized_dir.includes("FILL:")) {
+      throw new GraderLockError("grader_lock.materialized_dir must be a non-empty path with no FILL: placeholder");
+    }
+    out.materialized_dir = obj.materialized_dir.trim();
+  }
+  if (obj.check_source !== undefined) {
+    if (typeof obj.check_source !== "boolean") {
+      throw new GraderLockError("grader_lock.check_source must be a boolean");
+    }
+    out.check_source = obj.check_source;
+  }
+  if (obj.verifier_bin !== undefined) {
+    if (typeof obj.verifier_bin !== "string" || !obj.verifier_bin.trim() || obj.verifier_bin.includes("FILL:")) {
+      throw new GraderLockError("grader_lock.verifier_bin must be a non-empty command or path with no FILL: placeholder");
+    }
+    out.verifier_bin = obj.verifier_bin.trim();
+  }
+  return out;
+}
+
+/** Merges policy-level and call-level grader lock configs fail-closed (never allows conflicts or weakening). */
+export function mergeGraderLockConfig(
+  policyLock: GraderLockConfig | undefined,
+  overrideLock: GraderLockConfig | undefined,
+  cwd: string = process.cwd(),
+): GraderLockConfig | undefined {
+  if (!policyLock && !overrideLock) return undefined;
+  const p = policyLock ? parseGraderLockConfig(policyLock) : undefined;
+  const o = overrideLock ? parseGraderLockConfig(overrideLock) : undefined;
+  if (!p) return o;
+  if (!o) return p;
+
+  if (safeCanonicalPath(resolve(cwd, p.lock_path)) !== safeCanonicalPath(resolve(cwd, o.lock_path))) {
+    throw new GraderLockError(
+      "grader lock_path conflict: policy pins " + p.lock_path + ", call passed " + o.lock_path,
+    );
+  }
+  if (p.expect_manifest_sha256 && o.expect_manifest_sha256 && p.expect_manifest_sha256 !== o.expect_manifest_sha256) {
+    throw new GraderLockError(
+      "grader lock expect_manifest_sha256 conflict: policy pins " +
+        p.expect_manifest_sha256 +
+        ", call passed " +
+        o.expect_manifest_sha256,
+    );
+  }
+  if (
+    p.materialized_dir &&
+    o.materialized_dir &&
+    safeCanonicalPath(resolve(cwd, p.materialized_dir)) !== safeCanonicalPath(resolve(cwd, o.materialized_dir))
+  ) {
+    throw new GraderLockError(
+      "grader lock materialized_dir conflict: policy pins " + p.materialized_dir + ", call passed " + o.materialized_dir,
+    );
+  }
+  const policyCheckSource = p.check_source ?? true;
+  if (policyCheckSource && o.check_source === false) {
+    throw new GraderLockError("grader lock call override cannot weaken policy check_source from true to false");
+  }
+  return {
+    lock_path: p.lock_path,
+    ...(p.expect_manifest_sha256 ?? o.expect_manifest_sha256
+      ? { expect_manifest_sha256: p.expect_manifest_sha256 ?? o.expect_manifest_sha256 }
+      : {}),
+    ...(p.materialized_dir ?? o.materialized_dir
+      ? { materialized_dir: p.materialized_dir ?? o.materialized_dir }
+      : {}),
+    check_source: policyCheckSource && (o.check_source ?? true),
+    ...(o.verifier_bin ?? p.verifier_bin ? { verifier_bin: o.verifier_bin ?? p.verifier_bin } : {}),
+  };
+}
+
+/** Resolves the gstack-eval-plan verifier binary path without requiring PATH mutation on standard gstack installs. */
+export function resolveGraderVerifierBin(explicit?: string, cwd: string = process.cwd()): string {
+  if (explicit !== undefined) {
+    const trimmed = explicit.trim();
+    if (!trimmed || trimmed.includes("FILL:")) {
+      throw new GraderLockError("grader_lock.verifier_bin must be a non-empty command or path with no FILL: placeholder");
+    }
+    return trimmed.includes("/") || trimmed.includes("\\") ? resolve(cwd, trimmed) : trimmed;
+  }
+  const candidates = [
+    join(homedir(), ".local", "share", "gstack", "bin", "gstack-eval-plan"),
+    join(homedir(), ".claude", "skills", "gstack", "bin", "gstack-eval-plan"),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return "gstack-eval-plan";
+}
+
+function defaultGraderLockExec(argv: readonly string[], opts?: { cwd?: string }): GraderLockExecResult {
+  const [cmd, ...args] = argv;
+  if (!cmd) throw new GraderLockError("verifier argv is empty");
+  const res = spawnSync(cmd, args, {
+    cwd: opts?.cwd,
+    encoding: "utf8",
+    maxBuffer: 4 * 1024 * 1024,
+  });
+  if (res.error) {
+    throw new GraderLockError(
+      "failed to execute grader lock verifier " + JSON.stringify(cmd) + ": " + res.error.message,
+    );
+  }
+  if (res.signal) {
+    throw new GraderLockError("grader lock verifier terminated by signal " + res.signal);
+  }
+  return {
+    exitCode: res.status ?? 1,
+    stdout: res.stdout ?? "",
+    stderr: res.stderr ?? "",
+  };
+}
+
+function formatGraderViolations(parsed: Record<string, unknown>): string {
+  const violations = parsed.violations;
+  if (!Array.isArray(violations) || violations.length === 0) return "";
+  return violations
+    .slice(0, 5)
+    .map((v) => {
+      if (!v || typeof v !== "object") return String(v);
+      const rec = v as Record<string, unknown>;
+      return String(rec.kind ?? "violation") + "(" + String(rec.path ?? "?") + "): " + String(rec.detail ?? "");
+    })
+    .join("; ");
+}
+
+/**
+ * Verifies the immutable grader lock via gstack-eval-plan verify-grader (--lock ... --check-source --json).
+ * Accepts exit 0 JSON carrying status: "ok", a valid 64-hex lock_sha256/manifest_sha256, and file_count >= 1;
+ * fails closed with GraderLockError (E_GRADER_LOCK) on missing, tampered, drifted, or malformed output.
+ */
+export function verifyGraderLock(
+  config: GraderLockConfig,
+  opts?: { exec?: GraderLockExec; cwd?: string },
+): VerifiedGraderLock {
+  const validated = parseGraderLockConfig(config);
+  const cwd = opts?.cwd ?? process.cwd();
+  const lockPath = resolve(cwd, validated.lock_path);
+  const bin = resolveGraderVerifierBin(validated.verifier_bin, cwd);
+  const argv: string[] = [bin, "verify-grader", "--lock", lockPath];
+  const expectedMatDir = validated.materialized_dir ? resolve(cwd, validated.materialized_dir) : undefined;
+  if (expectedMatDir) {
+    argv.push("--materialized", expectedMatDir);
+  }
+  if (validated.expect_manifest_sha256) {
+    argv.push("--expect-manifest", validated.expect_manifest_sha256);
+  }
+  if (validated.check_source ?? true) {
+    argv.push("--check-source");
+  }
+  argv.push("--json");
+
+  const run = opts?.exec ?? defaultGraderLockExec;
+  let res: GraderLockExecResult;
+  try {
+    res = run(argv, { cwd });
+  } catch (err) {
+    if (err instanceof GraderLockError) throw err;
+    throw new GraderLockError("grader lock verifier threw: " + ((err as Error)?.message ?? String(err)));
+  }
+
+  const rawStdout = (res.stdout ?? "").trim();
+  let parsed: Record<string, unknown> | null = null;
+  if (rawStdout) {
+    try {
+      const candidate = JSON.parse(rawStdout);
+      if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
+        parsed = candidate as Record<string, unknown>;
+      }
+    } catch {
+      parsed = null;
+    }
+  }
+
+  if (res.exitCode !== 0) {
+    const status = parsed && typeof parsed.status === "string" ? parsed.status : "exit_" + res.exitCode;
+    const violationText = parsed ? formatGraderViolations(parsed) : "";
+    const detail = violationText || (res.stderr ?? "").trim() || rawStdout || "verifier exited " + res.exitCode;
+    throw new GraderLockError("grader lock verification failed (" + status + "): " + detail);
+  }
+
+  if (!parsed) {
+    throw new GraderLockError("grader lock verifier returned non-JSON stdout: " + rawStdout.slice(0, 200));
+  }
+  if (parsed.ok === false || parsed.status !== "ok") {
+    const violationText = formatGraderViolations(parsed);
+    throw new GraderLockError(
+      "grader lock verification did not report status ok (got " +
+        JSON.stringify(parsed.status) +
+        ")" +
+        (violationText ? ": " + violationText : ""),
+    );
+  }
+  if (Array.isArray(parsed.violations) && parsed.violations.length > 0) {
+    throw new GraderLockError("grader lock verification reported violations: " + formatGraderViolations(parsed));
+  }
+
+  const rawLockSha = parsed.lock_sha256;
+  const rawManifestSha = parsed.manifest_sha256;
+  let normLockSha: string | null = null;
+  let normManifestSha: string | null = null;
+  if (rawLockSha !== undefined && rawLockSha !== null) {
+    if (typeof rawLockSha !== "string" || !SHA256_HEX.test(rawLockSha.toLowerCase())) {
+      throw new GraderLockError("grader lock verifier returned invalid lock_sha256: " + JSON.stringify(rawLockSha));
+    }
+    normLockSha = rawLockSha.toLowerCase();
+  }
+  if (rawManifestSha !== undefined && rawManifestSha !== null) {
+    if (typeof rawManifestSha !== "string" || !SHA256_HEX.test(rawManifestSha.toLowerCase())) {
+      throw new GraderLockError(
+        "grader lock verifier returned invalid manifest_sha256: " + JSON.stringify(rawManifestSha),
+      );
+    }
+    normManifestSha = rawManifestSha.toLowerCase();
+  }
+  if (normLockSha && normManifestSha && normLockSha !== normManifestSha) {
+    throw new GraderLockError(
+      "grader lock verifier returned conflicting lock_sha256 (" +
+        normLockSha +
+        ") and manifest_sha256 (" +
+        normManifestSha +
+        ")",
+    );
+  }
+  const digest = normLockSha ?? normManifestSha;
+  if (!digest) {
+    throw new GraderLockError("grader lock verifier output is missing lock_sha256 / manifest_sha256");
+  }
+  if (validated.expect_manifest_sha256 && digest !== validated.expect_manifest_sha256) {
+    throw new GraderLockError(
+      "grader lock manifest digest " + digest + " does not match expected " + validated.expect_manifest_sha256,
+    );
+  }
+
+  const fileCount = parsed.file_count;
+  if (typeof fileCount !== "number" || !Number.isSafeInteger(fileCount) || fileCount < 1) {
+    throw new GraderLockError(
+      "grader lock verifier returned invalid file_count (must be integer >= 1): " + JSON.stringify(fileCount),
+    );
+  }
+
+  const reportedMatDir = parsed.materialized_dir;
+  if (reportedMatDir !== undefined && reportedMatDir !== null && typeof reportedMatDir !== "string") {
+    throw new GraderLockError("grader lock verifier returned non-string materialized_dir");
+  }
+  if (
+    expectedMatDir &&
+    typeof reportedMatDir === "string" &&
+    safeCanonicalPath(resolve(cwd, reportedMatDir)) !== safeCanonicalPath(expectedMatDir)
+  ) {
+    throw new GraderLockError(
+      "grader lock materialized_dir mismatch: expected " + expectedMatDir + ", verifier reported " + reportedMatDir,
+    );
+  }
+
+  return {
+    status: "ok",
+    lock_sha256: digest,
+    manifest_sha256: digest,
+    file_count: fileCount,
+    lock_path: lockPath,
+    materialized_dir: typeof reportedMatDir === "string" ? reportedMatDir : (expectedMatDir ?? null),
+  };
+}
+
 export interface GuardedHillclimbStepInput {
   budgetPath: string;
   stepId: string;
@@ -1390,6 +1745,12 @@ export interface GuardedHillclimbStepInput {
   requireKnownDevUnits?: boolean;
   diffSummary: DiffSummary;
   best: HillclimbMetrics;
+  /** Optional immutable grader lock configuration (merges fail-closed with templatePolicy.grader_lock). */
+  graderLock?: GraderLockConfig;
+  /** Optional verifier runner override for keyless tests (defaults to spawning gstack-eval-plan). */
+  graderLockExec?: GraderLockExec;
+  /** Optional working directory for resolving relative grader lock paths (defaults to process.cwd()). */
+  graderLockCwd?: string;
   execute: () => Promise<{ candidate: HillclimbMetrics; actualUsd: number }> | { candidate: HillclimbMetrics; actualUsd: number };
 }
 
@@ -1397,14 +1758,16 @@ export interface GuardedHillclimbStepResult {
   budget: OvernightBudgetState;
   diff: SingleKnobDiffResult;
   decision: HillclimbDecision;
+  graderLock?: VerifiedGraderLock;
 }
 
 /**
  * Executes one hill-climbing step under full persistent enforcement of a validated HillclimbTemplatePolicy:
- * checks holdout lock and single-knob diff, reserves reserve-inclusive worst-case spend on disk under an
- * exclusive lockfile BEFORE calling execute(), re-loads and settles metered spend on disk under the lockfile
- * after execution (persisting actual spend even on overrun before throwing E_HILLCLIMB_GUARD), and applies
- * multi-metric auto-revert. If execute() throws, the reservation stays persisted fail-closed until reconciled.
+ * checks holdout lock, single-knob diff, and optional immutable grader lock (verify-grader --check-source),
+ * reserves reserve-inclusive worst-case spend on disk under an exclusive lockfile BEFORE calling execute(),
+ * re-loads and settles metered spend on disk under the lockfile after execution (persisting actual spend even
+ * on overrun before throwing E_HILLCLIMB_GUARD), and applies multi-metric auto-revert. If execute() throws,
+ * the reservation stays persisted fail-closed until reconciled.
  */
 export async function runGuardedHillclimbStep(input: GuardedHillclimbStepInput): Promise<GuardedHillclimbStepResult> {
   const lock: HoldoutSplitLock = "lock" in input.holdoutLock ? input.holdoutLock.lock : input.holdoutLock;
@@ -1426,6 +1789,12 @@ export async function runGuardedHillclimbStep(input: GuardedHillclimbStepInput):
   }
   const diff = checkSingleKnobDiff(input.diffSummary, toSingleKnobOptions(input.templatePolicy));
 
+  const graderLockCwd = input.graderLockCwd ?? process.cwd();
+  const effectiveGraderLock = mergeGraderLockConfig(input.templatePolicy.grader_lock, input.graderLock, graderLockCwd);
+  const verifiedGraderLock = effectiveGraderLock
+    ? verifyGraderLock(effectiveGraderLock, { exec: input.graderLockExec, cwd: graderLockCwd })
+    : undefined;
+
   withBudgetLock(input.budgetPath, () => {
     const loaded = loadOvernightBudget(input.budgetPath, input.templatePolicy.overnight_cap_usd);
     if (loaded.holdoutLockSha256 && loaded.holdoutLockSha256 !== lock.lock_sha256) {
@@ -1433,9 +1802,25 @@ export async function runGuardedHillclimbStep(input: GuardedHillclimbStepInput):
         "holdout lock changed mid-run: pinned " + loaded.holdoutLockSha256 + ", got " + lock.lock_sha256,
       );
     }
-    const pinned: OvernightBudgetState = loaded.holdoutLockSha256
-      ? loaded
-      : { ...loaded, holdoutLockSha256: lock.lock_sha256 };
+    if (loaded.graderLockSha256) {
+      if (!verifiedGraderLock) {
+        throw new GraderLockError(
+          "grader lock was pinned at " + loaded.graderLockSha256 + " and cannot be omitted mid-run",
+        );
+      }
+      if (loaded.graderLockSha256 !== verifiedGraderLock.lock_sha256) {
+        throw new GraderLockError(
+          "grader lock changed mid-run: pinned " + loaded.graderLockSha256 + ", got " + verifiedGraderLock.lock_sha256,
+        );
+      }
+    }
+    const pinned: OvernightBudgetState = {
+      ...loaded,
+      holdoutLockSha256: loaded.holdoutLockSha256 ?? lock.lock_sha256,
+      ...(loaded.graderLockSha256 || verifiedGraderLock
+        ? { graderLockSha256: loaded.graderLockSha256 ?? verifiedGraderLock!.lock_sha256 }
+        : {}),
+    };
     const reserved = reserveOvernightStep(pinned, input.stepId, input.stepBudget);
     saveOvernightBudget(input.budgetPath, reserved);
   });
@@ -1466,5 +1851,10 @@ export async function runGuardedHillclimbStep(input: GuardedHillclimbStepInput):
   }
 
   const decision = decideHillclimbStep(outcome.candidate, input.best, toDecisionPolicy(input.templatePolicy));
-  return { budget: settled, diff, decision };
+  return {
+    budget: settled,
+    diff,
+    decision,
+    ...(verifiedGraderLock ? { graderLock: verifiedGraderLock } : {}),
+  };
 }
