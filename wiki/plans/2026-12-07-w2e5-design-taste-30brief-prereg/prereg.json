@@ -1,0 +1,379 @@
+{
+  "schema_version": 1,
+  "prereg_id": "2026-12-07-w2e5-design-taste-30brief-prereg",
+  "date_utc": "2026-12-07",
+  "status": "open",
+  "spend_authorized": false,
+  "target_gstack": {
+    "repo": "garrytan/gstack",
+    "commit": "180f3d54ffc0f952f32f9248763782df87f3bccc",
+    "pr": "garrytan/gstack#5159",
+    "tools": [
+      "/design-taste",
+      "bin/gstack-design-measure.ts (with lib/design-measure-digest.ts inkRoles body_ink and muted_ink)",
+      "bin/gstack-design-lint --render"
+    ]
+  },
+  "scope": {
+    "included_track": "track2_reference_style_transfer",
+    "brief_count": 30,
+    "attempts_per_cell": 3,
+    "counted_subject_sessions": 540,
+    "excluded_track": {
+      "name": "track1_redesign_preservation",
+      "reason": "Stage-0 single-page legacy forms already hit 3/3 frontier E2E ceiling and strict lint chasing visually regressed Gemini 4 Neon (0-3 blind Astra); returns in a separate prereg with harder multi-view stateful briefs after post-#5159 rules are re-checked."
+    },
+    "pilot_brief_count": 3,
+    "total_disjoint_briefs_created": 33
+  },
+  "models_unpooled": [
+    {
+      "slot": "claude-opus-5-5",
+      "model_id": "anthropic/claude-opus-5-5",
+      "pricing_entry": "anthropic:claude-opus-5-5",
+      "route": "direct_anthropic_api",
+      "max_tokens_min": 16384,
+      "streaming": false
+    },
+    {
+      "slot": "gemini-4-neon",
+      "model_id": "google/gemini-4-neon",
+      "openrouter_model": "google/gemini-4-neon-20261118",
+      "pricing_entry": "google/gemini-4-neon-20261118",
+      "route": "openrouter_zdr_pinned",
+      "openrouter_provider_pin": "google-vertex/global",
+      "zdr": true,
+      "max_tokens_min": 32768,
+      "streaming_sse": true,
+      "forbid_gemini_api_key": true
+    },
+    {
+      "slot": "particle-1",
+      "model_id": "particle-ai/particle-1",
+      "pricing_entry": "particle-ai/particle-1",
+      "route": "openrouter_provider_pinned",
+      "openrouter_provider_pin": "particle-ai",
+      "max_tokens_min": 32768,
+      "vision_and_tools_verified": true
+    }
+  ],
+  "arms": {
+    "arm0_plain_baseline": {
+      "id": "plain_baseline",
+      "loadout": "no-gstack",
+      "tools": [
+        "read_file",
+        "write_file",
+        "render_preview"
+      ],
+      "max_turns": 6,
+      "offline_headless_chromium": true,
+      "external_cdn_blocked": true,
+      "gstack_tools_visible": false
+    },
+    "arm1_explicit": {
+      "id": "gstack_design_taste_explicit",
+      "loadout": "design-taste",
+      "tools": [
+        "read_file",
+        "write_file",
+        "render_preview",
+        "run_design_measure",
+        "run_design_lint"
+      ],
+      "max_turns": 6,
+      "offline_headless_chromium": true,
+      "external_cdn_blocked": true,
+      "workflow_prompt": "explicit /design-taste workflow at garrytan/gstack@180f3d54ffc0"
+    },
+    "secondary_passive_discovery_probe": {
+      "id": "passive_discovery_probe",
+      "separate_from_primary_headline": true,
+      "subset_briefs": 10,
+      "stratified_across_archetypes": true,
+      "attempts_per_cell": 1,
+      "total_sessions": 30,
+      "prompt_policy": "neutral Arm 0 system prompt with gstack tools listed neutrally and zero mention of /design-taste",
+      "metric": "unforced Turn-1 and full-session invocation rate per model"
+    }
+  },
+  "suite_taxonomy": {
+    "total_briefs": 30,
+    "non_tailwind": true,
+    "local_system_fonts_only": true,
+    "external_network_allowed": false,
+    "archetypes": [
+      {
+        "id": "editorial_warm_serif",
+        "count": 5,
+        "description": "Warm paper editorial layouts with serif display/body and muted rules"
+      },
+      {
+        "id": "operational_nocturnal",
+        "count": 5,
+        "description": "High-density dark operational dashboards with crisp status contrast"
+      },
+      {
+        "id": "swiss_precision_mono",
+        "count": 5,
+        "description": "Grid-driven technical monochrome screens with sharp 0-2px radii"
+      },
+      {
+        "id": "tactile_studio_light",
+        "count": 5,
+        "description": "Soft neutral consumer or studio workspaces with tactile surfaces and 10-16px radii"
+      },
+      {
+        "id": "hairline_enterprise_ledger",
+        "count": 5,
+        "description": "Data-heavy tables, forms, and billing ledgers with hairline borders"
+      },
+      {
+        "id": "civic_scientific_telemetry",
+        "count": 5,
+        "description": "High-contrast public/scientific instrumentation and dispatch pages"
+      }
+    ],
+    "disjointness_exclusions": {
+      "prior_6_component_specimen_suite": [
+        "Alder & Press",
+        "KRONOS LAB",
+        "Vespera Cloud",
+        "Mosswork Studio",
+        "Cinder Financial",
+        "Solis Ceramics"
+      ],
+      "prior_6_brief_stage0_suite": [
+        "RelayDock",
+        "Harborview Family Clinic",
+        "Bayside Prototyping Lab",
+        "Northsound Harbor Authority",
+        "Kestrel & Oakhaven",
+        "Vane Flagging Systems"
+      ],
+      "rule": "100% disjoint brands, domains, palettes, reference HTML/PNG fixtures, and interactive workflows from both prior suites."
+    }
+  },
+  "seeds_uint32": {
+    "brief_order_seed": 793123355,
+    "pilot_selection_seed": 3772880009,
+    "passive_subset_seed": 3321758900,
+    "judge_pair_order_seed": 1015321453,
+    "bootstrap_seed": 3249189509,
+    "human_sample_seed": 4013584718
+  },
+  "grading": {
+    "tier1_deterministic": {
+      "grader_lock_command": "gstack-eval-plan verify-grader --materialize",
+      "selftest_command": "gstack-eval-plan selftest --order both",
+      "aa_noise_command": "gstack-eval-plan aa-noise --mode sessions --mdd-pct 23",
+      "checks": [
+        "independent Playwright E2E interactivity",
+        "zero console/page errors and zero desktop/mobile horizontal overflow",
+        "CIEDE2000 Delta-E palette fidelity, font-family, border-radius, and body_ink role fidelity",
+        "gstack-design-measure check",
+        "gstack-design-lint --render blocking count"
+      ],
+      "metrics_reported": [
+        "single_attempt_rep1_pass",
+        "pass_pow_3_all_3_attempts"
+      ]
+    },
+    "tier2_blind_judge": {
+      "model": "openai/gpt-6.2-astra",
+      "endpoint": "/v1/responses",
+      "pricing_source": "src/runner/pricing/prices.ts usageCost() including cache_write_tokens",
+      "rubric": "--bineval binary YES/NO across overall preference, visual hierarchy, and reference fidelity",
+      "viewport": "1280x800",
+      "position_swap": "automatic (A,B) and (B,A) per pair; inconsistent flips collapse to cant_tell",
+      "counted_calls": 540
+    },
+    "judge_calibration_r131": {
+      "outputs_min": 100,
+      "panel_models": [
+        "anthropic/claude-opus-5-5",
+        "xai/grok-4.7",
+        "deepseek/deepseek-v4-pro"
+      ],
+      "excluded_families": [
+        "openai",
+        "google"
+      ],
+      "panel_vote": "family-weighted majority (1.0 per provider family)",
+      "kappa_min": 0.6,
+      "max_cant_tell_drop_pct": 15,
+      "errors_read": "per_arm",
+      "anchors": [
+        {
+          "id": "anchor-01-editorial-gold-vs-offpalette",
+          "expected": "A"
+        },
+        {
+          "id": "anchor-02-nocturnal-offpalette-vs-gold",
+          "expected": "B"
+        },
+        {
+          "id": "anchor-03-swiss-gold-vs-wrongfont",
+          "expected": "A"
+        },
+        {
+          "id": "anchor-04-tactile-wrongradius-vs-gold",
+          "expected": "B"
+        },
+        {
+          "id": "anchor-05-ledger-gold-vs-mutedbodyink",
+          "expected": "A"
+        },
+        {
+          "id": "anchor-06-telemetry-mutedbodyink-vs-gold",
+          "expected": "B"
+        },
+        {
+          "id": "anchor-07-editorial-gold-vs-overflow",
+          "expected": "A"
+        },
+        {
+          "id": "anchor-08-nocturnal-genericslop-vs-gold",
+          "expected": "B"
+        },
+        {
+          "id": "anchor-09-swiss-gold-vs-brokenfilter",
+          "expected": "A"
+        },
+        {
+          "id": "anchor-10-ledger-genericslop-vs-gold",
+          "expected": "B"
+        }
+      ],
+      "anchor_pass_min": 9,
+      "anchors_digest": "2d2d11b1d0659591e1242c1eaf80c8dcc7a384475d8215dac7982d0b79907c3e",
+      "required_results_line": "judge checked against a model panel (claude-opus-5-5, grok-4.7, deepseek-v4-pro), one vote per provider family, not against people"
+    },
+    "human_ground_truth_r124": {
+      "sample_pairs": 5,
+      "ui": "blind-ab-picker",
+      "reply_format": "<choice-id>: 1A 2T 3B 4A 5B",
+      "required_before_publishing_taste_claims": true
+    }
+  },
+  "statistics": {
+    "unit_of_analysis": "paired_brief_cluster",
+    "n_per_model": 30,
+    "pooling": "forbidden_strictly_unpooled_per_model",
+    "primary_endpoints": [
+      "tier1_independent_pass_pow_3_delta",
+      "tier2_blind_astra_net_win_rate_excluding_flips"
+    ],
+    "secondary_endpoints": [
+      "tier1_independent_rep1_delta",
+      "tier2_blind_astra_itt_flip_sensitivity",
+      "tier2_visual_hierarchy_and_reference_fidelity_net_win",
+      "passive_discovery_unforced_activation_rate_n10"
+    ],
+    "tests": {
+      "p_value": "exact two-sided McNemar / paired sign-flip (src/runner/stats/sign-flip.ts)",
+      "ci": "10,000 paired bootstrap 95% CI (src/runner/stats/paired.ts)",
+      "alpha": 0.05
+    },
+    "mdd_paired_pp": {
+      "nominal_80pct_power": 23,
+      "discordance_range": "20-25pp"
+    }
+  },
+  "pilot_r111": {
+    "briefs": 3,
+    "share_pct": 10,
+    "subject_sessions": 18,
+    "judge_calls": 18,
+    "expected_api_usd": 12,
+    "hard_pilot_api_cap_usd": 15,
+    "gates": {
+      "truncations_max": 0,
+      "grader_defects_max": 0,
+      "arm1_activation_min_pct": 80,
+      "cost_reconciled": true
+    },
+    "pilot_pairs": 9,
+    "note": "3 dedicated uncounted pilot briefs (separate from the 30 counted briefs; 9 Arm 0 vs Arm 1 pairs x 2 swap orders = 18 Astra calls)."
+  },
+  "interim_look_r113": {
+    "at_briefs_per_model": 15,
+    "looks": 1,
+    "early_efficacy_stop": false,
+    "futility_harm_stop_per_model": "conditional power < 10% when Arm 1 trails or ties Arm 0, or >= 3 Tier-1 independent regressions"
+  },
+  "decision_rules_r48": {
+    "WIN": "Tier-1 independent pass^3 delta > 0 with 95% CI > 0 AND Tier-2 blind Astra net win > 0 (confirmed by R124 human check) -> ship /design-taste workflow for that model.",
+    "NULL": "95% CI spans 0 on primary endpoints with clean activation -> report baseline rate and 20-25pp MDD plainly, run one Why-null check, do not ship as win.",
+    "LOSS": "Arm 1 regresses Tier-1 pass^3 or blind Astra net preference with 95% CI < 0 -> hold workflow for that model and flag cut/fix candidate.",
+    "FIX_METHOD": "Pilot or interim reveals grader defect, truncation, calibration failure, or Arm-1 activation < 80% -> halt affected cell, fix harness/tooling, never score broken data."
+  },
+  "budget_usd": {
+    "observed_stage0_unit_costs": {
+      "claude-opus-5-5_session": 0.34,
+      "gemini-4-neon_session": 0.53,
+      "particle-1_session": 0.032,
+      "gpt-6.2-astra_judge_call": 0.09
+    },
+    "items": {
+      "pilot_r111": {
+        "expected": 12,
+        "cap": 15
+      },
+      "judge_calibration_r131_100_outputs": {
+        "expected": 95,
+        "range": "80-120",
+        "cap": 120
+      },
+      "counted_540_subject_sessions": {
+        "expected": 165,
+        "reserve_1_5x": 250
+      },
+      "passive_probe_30_sessions": {
+        "expected": 12,
+        "cap": 18
+      },
+      "counted_540_swapped_astra_judge_calls": {
+        "expected": 50,
+        "reserve_1_5x": 75
+      },
+      "unallocated_contingency_buffer": {
+        "expected": 0,
+        "cap": 172
+      }
+    },
+    "expected_paid_api": 334,
+    "expected_paid_api_range": "320-360",
+    "hard_paid_api_cap": 650,
+    "vm_usd": 0,
+    "crew_build_execution_list_range": "150-250",
+    "total_all_in_range": "500-900",
+    "arm_budgets_for_pilot_10pct_check": {
+      "claude-opus-5-5#no-gstack": {
+        "budget": 60,
+        "pilot_cap": 6
+      },
+      "claude-opus-5-5#design-taste": {
+        "budget": 100,
+        "pilot_cap": 10
+      },
+      "gemini-4-neon#no-gstack": {
+        "budget": 120,
+        "pilot_cap": 12
+      },
+      "gemini-4-neon#design-taste": {
+        "budget": 150,
+        "pilot_cap": 15
+      },
+      "particle-1#no-gstack": {
+        "budget": 40,
+        "pilot_cap": 4
+      },
+      "particle-1#design-taste": {
+        "budget": 60,
+        "pilot_cap": 6
+      }
+    },
+    "cap_reconciliation": "15 + 120 + 250 + 18 + 75 + 172 = 650 (equivalently 530 across 6 arm caps + 120 shared R131 calibration cap = 650)"
+  }
+}

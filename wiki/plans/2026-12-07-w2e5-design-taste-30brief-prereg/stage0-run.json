@@ -1,0 +1,71 @@
+{
+  "spent_usd": 14.57,
+  "activation_pct": 100,
+  "baseline_pct": 0,
+  "tasks": 6,
+  "date_utc": "2026-12-07",
+  "pinned_gstack_stage0_commit": "05475958703b620049c074214581573e1ca7e2f2",
+  "reconciled_api_usd": 14.5679,
+  "vm_usd": 0,
+  "reconciled_calls": 294,
+  "verdict": "PASS_HEADROOM",
+  "track2_verdict": "PASS_HEADROOM",
+  "track1_verdict": "REVISE",
+  "baseline_independent_pct_by_model": {
+    "claude-opus-5-5": 50,
+    "gemini-4-neon": 50,
+    "particle-1": 16.7
+  },
+  "track2_independent_pass_by_model": {
+    "claude-opus-5-5": {
+      "arm0": "0/3",
+      "arm1": "1/3",
+      "arm1_hand_verified": "2/3",
+      "arm1_measure_check": "3/3"
+    },
+    "gemini-4-neon": {
+      "arm0": "0/3",
+      "arm1": "3/3",
+      "arm1_mean_delta_e": 0,
+      "arm1_measure_check": "3/3"
+    },
+    "particle-1": {
+      "arm0": "0/3",
+      "arm1": "2/3",
+      "arm1_measure_check": "3/3"
+    }
+  },
+  "track2_blind_astra_by_model": {
+    "claude-opus-5-5": {
+      "overall": "2-1-0",
+      "fidelity": "2-1-0",
+      "flips": 0
+    },
+    "gemini-4-neon": {
+      "overall": "2-1-0",
+      "fidelity": "3-0-0",
+      "flips": 0
+    },
+    "particle-1": {
+      "overall": "3-0-0",
+      "fidelity": "3-0-0",
+      "flips": 0
+    }
+  },
+  "neutral_turn1_activation_track2_d4": {
+    "claude-opus-5-5": "0/1",
+    "gemini-4-neon": "1/1",
+    "particle-1": "1/1"
+  },
+  "stage0_grader_lock_manifest_sha256": "6d65f052633a1abf8d156519fd63f4e6c6264f58e60be0d5b6dba5adfdf59a00",
+  "calibration_pre_spend": {
+    "gold_tier1_pass": "6/6",
+    "mutant_tier1_pass": "0/6"
+  },
+  "observed_unit_cost_usd": {
+    "claude-opus-5-5_session": 0.34,
+    "gemini-4-neon_session": 0.53,
+    "particle-1_session": 0.032,
+    "gpt-6.2-astra_judge_call": 0.09
+  }
+}
