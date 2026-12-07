@@ -17,6 +17,7 @@ import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { canonical, judgeKey, sessionKey, SESSION_KEY_PARTS, type SessionKey, type SessionKeyInput } from "../trial/cache.ts";
 import { removeTree } from "../trial/cleanup.ts";
 import { capStopFile, sessionDir, type ReviewEntry } from "../trial/review/run.ts";
+import { DEFAULT_BRANCHES } from "../trial/review/unit.ts";
 import { loadSuite, resolveUnit, SUITES_DIR } from "../../lanes/review-noloss/suite.ts";
 import { readUnit, type SmUnit } from "../../lanes/outcome-skills/statemachines/unit.ts";
 import { exposure, readEvents, readStrictExposure, SESSION_HOME } from "../../lanes/outcome-skills/h2h/sessions/exposure.ts";
@@ -357,6 +358,8 @@ export function reviewUnitsRunner(c: LoopConfig & { runner: ReviewUnitsRunnerCon
       "--arms", ...req.arms.map((a) => (a.sha === null ? "none" : armName(a) + "=" + armRef(c, a.sha))),
       "--models", ...models,
       "--source", ...r.sources,
+      ...(r.base_branches?.length ? ["--base-branch", ...r.base_branches] : []),
+      ...(r.installs?.length ? ["--install", ...r.installs] : []),
       ...(r.tests?.length ? ["--test", ...r.tests] : []),
       ...(host === "claude" && r.voice !== true ? ["--no-voice"] : []),
       ...(host === "claude" ? ["--cap-stops"] : []),
@@ -376,7 +379,7 @@ export function reviewUnitsRunner(c: LoopConfig & { runner: ReviewUnitsRunnerCon
   };
   return {
     kind: "review-units",
-    pins: (m) => ({ fixture_tree: { suite: r.suite, suite_sha256: suiteSha(r.suite, o.root, r.sealed_root), units: r.units, ...(r.tests?.length ? { tests: [...r.tests] } : {}) }, verifier: r.evals_sha, image_digest: null, recipe: r.evals_sha, host_version: m.host === "codex" ? { host: m.host, codex_arms_sha256: r.codex_arms ? fileSha(resolve(o.root, r.codex_arms)) : null } : r.voice === true ? { host: m.host, voice: true } : m.host, adapter_sha256: r.evals_sha, isolation: "docker", timeout_s: r.timeout_s, env_values: null, policy: null }),
+    pins: (m) => ({ fixture_tree: { suite: r.suite, suite_sha256: suiteSha(r.suite, o.root, r.sealed_root), units: r.units, ...(r.base_branches?.length ? { base_branches: [...r.base_branches] } : {}), ...(r.installs?.length ? { installs: [...r.installs] } : {}), ...(r.tests?.length ? { tests: [...r.tests] } : {}) }, verifier: r.evals_sha, image_digest: null, recipe: r.evals_sha, host_version: m.host === "codex" ? { host: m.host, codex_arms_sha256: r.codex_arms ? fileSha(resolve(o.root, r.codex_arms)) : null } : r.voice === true ? { host: m.host, voice: true } : m.host, adapter_sha256: r.evals_sha, isolation: "docker", timeout_s: r.timeout_s, env_values: null, policy: null }),
     preflight: () => {
       const checkout = checkoutProblem(o.root, r.evals_sha, o.checkout ?? gitCheckout);
       if (checkout) return checkout;
@@ -387,8 +390,15 @@ export function reviewUnitsRunner(c: LoopConfig & { runner: ReviewUnitsRunnerCon
       } catch (e) {
         return "suite " + r.suite + " does not load, so review-units would refuse it after the try's lease was admitted: " + (e as Error).message;
       }
-      const refs = c.dev_slice.tasks.map((t) => ({ t, ...resolveUnit(loaded.suite, t) })).filter((x) => x.unit?.id !== x.t);
+      const resolved = c.dev_slice.tasks.map((t) => ({ t, ...resolveUnit(loaded.suite, t) }));
+      const refs = resolved.filter((x) => x.unit?.id !== x.t);
       if (refs.length) return "dev_slice names " + refs.length + " unit(s) by something other than their full unit id, and review-units reports sessions by full id, so the grid check would fail after spending: " + refs.slice(0, 5).map((x) => JSON.stringify(x.t) + (x.unit ? " is " + x.unit.id : ": " + x.problem)).join("; ") + "; write each dev task as its full id";
+      const branchRepos = new Set((r.base_branches ?? []).flatMap((entry) => {
+        const at = entry.indexOf("=");
+        return at > 0 && entry.slice(at + 1).trim().length > 0 ? [entry.slice(0, at)] : [];
+      }));
+      const missingBranch = [...new Set(resolved.map((x) => x.unit!.repo))].filter((repo) => !branchRepos.has(repo) && !Object.hasOwn(DEFAULT_BRANCHES, repo));
+      if (missingBranch.length) return "no base branch is known for " + missingBranch.join(", ") + ", so review-units would refuse it after the try's lease was admitted; add <owner>/<repo>=<branch> entries to runner.base_branches";
       try {
         suiteSha(r.suite, o.root, r.sealed_root);
       } catch (e) {

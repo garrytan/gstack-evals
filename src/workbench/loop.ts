@@ -35,6 +35,10 @@ export interface ReviewUnitsRunnerConfig {
   codex_arms?: string;
   /** review-units --sealed-root for a sealed suite's stub: the absolute directory outside the repo that holds the suite. */
   sealed_root?: string;
+  /** owner/repo=<branch>, forwarded as review-units --base-branch; omitted, review-units uses DEFAULT_BRANCHES. */
+  base_branches?: string[];
+  /** owner/repo=<command>, forwarded as review-units --install; omitted, review-units defaults to bun install --frozen-lockfile. */
+  installs?: string[];
   /** owner/repo=<command>, forwarded as review-units --test; omitted, review-units defaults to bun test. */
   tests?: string[];
   /** Whether host claude runs with the Codex second-model voice; default false (passes --no-voice to review-units). */
@@ -209,11 +213,69 @@ export function checkLoop(c: LoopConfig): { problems: LoopProblem[]; frozen: Fro
   else if (c.runner.kind === "l1" && (isAbsolute(c.runner.table_config) || c.runner.table_config.split(/[\\/]/).includes(".."))) bad("E_LOOP_CONFIG", "an l1 runner's table_config is a path relative to the gstack-evals checkout with no .. segment, not " + JSON.stringify(c.runner.table_config));
   else if (c.runner.kind === "review-units") {
     const rr = c.runner;
-    const repoPair = (v: unknown) => typeof v === "string" && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+=.+$/.test(v) && !v.includes("FILL:");
+    const parseRepoPair = (v: unknown): { repo: string; value: string } | null => {
+      if (typeof v !== "string" || v.includes("FILL:") || /[\x00-\x1f\x7f]/.test(v)) return null;
+      const m = /^([A-Za-z0-9][A-Za-z0-9_.-]*)\/([A-Za-z0-9_.-]+)=(.+)$/.exec(v);
+      if (!m) return null;
+      const owner = m[1]!;
+      const repo = m[2]!;
+      const value = m[3]!;
+      if (repo === "." || repo === ".." || !value.trim()) return null;
+      return { repo: owner + "/" + repo, value };
+    };
+    const duplicateRepo = (entries: readonly string[]): string | null => {
+      const seen = new Set<string>();
+      for (const entry of entries) {
+        const parsed = parseRepoPair(entry);
+        if (!parsed) continue;
+        if (seen.has(parsed.repo)) return parsed.repo;
+        seen.add(parsed.repo);
+      }
+      return null;
+    };
+    const validBranch = (b: string) =>
+      b.length > 0 &&
+      b !== "@" &&
+      !b.startsWith("-") &&
+      !b.startsWith("/") &&
+      !b.endsWith("/") &&
+      !b.endsWith(".") &&
+      !/[\s\x00-\x1f\x7f~^:?*[\\]/.test(b) &&
+      !b.includes("..") &&
+      !b.includes("//") &&
+      !b.includes("@{") &&
+      b.split("/").every((seg) => seg.length > 0 && !seg.startsWith(".") && !seg.endsWith(".lock"));
     if (rr.sealed_root !== undefined && (typeof rr.sealed_root !== "string" || !isAbsolute(rr.sealed_root) || rr.sealed_root.includes("FILL:"))) bad("E_LOOP_CONFIG", "a review-units runner's sealed_root is an absolute directory outside the repo, not " + JSON.stringify(rr.sealed_root));
     if (typeof rr.suite !== "string" || !rr.suite || rr.suite.includes("FILL:") || !Array.isArray(rr.units) || !rr.units.length || !Array.isArray(rr.sources) || !rr.sources.length) bad("E_LOOP_CONFIG", "a review-units runner needs suite, units and sources with no unfilled FILL: placeholders");
-    else if (rr.sources.some((s) => !repoPair(s))) bad("E_LOOP_CONFIG", "every entry of runner.sources must be <owner>/<repo>=<path> with no FILL: placeholder");
-    if (rr.tests !== undefined && (!Array.isArray(rr.tests) || rr.tests.some((t) => !repoPair(t)))) bad("E_LOOP_CONFIG", "runner.tests entries must be <owner>/<repo>=<command> with no FILL: placeholder");
+    else if (rr.sources.some((s) => !parseRepoPair(s))) bad("E_LOOP_CONFIG", "every entry of runner.sources must be <owner>/<repo>=<path> with no FILL: placeholder");
+    else {
+      const dupSource = duplicateRepo(rr.sources);
+      if (dupSource) bad("E_LOOP_CONFIG", "runner.sources names " + dupSource + " more than once");
+    }
+    if (rr.base_branches !== undefined) {
+      if (!Array.isArray(rr.base_branches) || rr.base_branches.some((b) => {
+        const parsed = parseRepoPair(b);
+        return !parsed || !validBranch(parsed.value);
+      })) bad("E_LOOP_CONFIG", "runner.base_branches entries must be <owner>/<repo>=<branch> with valid git branch names and no FILL: placeholder");
+      else {
+        const dupBranch = duplicateRepo(rr.base_branches);
+        if (dupBranch) bad("E_LOOP_CONFIG", "runner.base_branches names " + dupBranch + " more than once");
+      }
+    }
+    if (rr.installs !== undefined) {
+      if (!Array.isArray(rr.installs) || rr.installs.some((i) => !parseRepoPair(i))) bad("E_LOOP_CONFIG", "runner.installs entries must be <owner>/<repo>=<command> with no FILL: placeholder");
+      else {
+        const dupInstall = duplicateRepo(rr.installs);
+        if (dupInstall) bad("E_LOOP_CONFIG", "runner.installs names " + dupInstall + " more than once");
+      }
+    }
+    if (rr.tests !== undefined) {
+      if (!Array.isArray(rr.tests) || rr.tests.some((t) => !parseRepoPair(t))) bad("E_LOOP_CONFIG", "runner.tests entries must be <owner>/<repo>=<command> with no FILL: placeholder");
+      else {
+        const dupTest = duplicateRepo(rr.tests);
+        if (dupTest) bad("E_LOOP_CONFIG", "runner.tests names " + dupTest + " more than once");
+      }
+    }
     if (rr.voice !== undefined && typeof rr.voice !== "boolean") bad("E_LOOP_CONFIG", "runner.voice must be a boolean");
     if (c.models?.some((m) => m.host === "codex") && !rr.codex_arms) bad("E_LOOP_CONFIG", "a review-units runner with a Codex CLI model needs codex_arms, the --codex-arms file that pins each arm's settings and the Codex binary");
   } else if (c.runner.kind === "h2h") {

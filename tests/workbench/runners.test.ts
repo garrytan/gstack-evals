@@ -768,5 +768,146 @@ describe("review-units runner preflight flags (GST-4361)", () => {
     })[0]!;
     expect(roomyArgv).not.toContain("--parallel");
   });
+
+  test("forwards --base-branch and --install to review-units, pins them in armKey, preserves single-repo compatibility, and passes real dry-run", async () => {
+    const base = loopConfig({ models: [{ id: "claude-opus-5-5", host: "claude" }, { id: "gpt-6.2-sol", host: "codex" }] });
+    const m = base.models[0]!;
+
+    // Single-repo loops omitting base_branches/installs emit neither flag and match empty arrays identically in armKey.
+    const rBase = reviewUnitsRunner(base as never, { root: "/repo" });
+    const argvsBase = rBase.plan(request("/try", base));
+    expect(argvsBase[0]).not.toContain("--base-branch");
+    expect(argvsBase[0]).not.toContain("--install");
+    const kBase = armKey(rBase, m, { role: "best", sha: SHA(1) }, "slice", 1).sha256;
+    const withEmpty = { ...base, runner: { ...base.runner, base_branches: [], installs: [] } } as LoopConfig;
+    const rEmpty = reviewUnitsRunner(withEmpty as never, { root: "/repo" });
+    expect(rEmpty.plan(request("/try", withEmpty))[0]).not.toContain("--base-branch");
+    expect(rEmpty.plan(request("/try", withEmpty))[0]).not.toContain("--install");
+    expect(armKey(rEmpty, m, { role: "best", sha: SHA(1) }, "slice", 1).sha256).toBe(kBase);
+
+    // Multi-repo base_branches and installs are forwarded on every host and change armKey whenever modified.
+    const branchesA = ["honojs/hono=main", "fastapi/fastapi=master"];
+    const branchesB = ["honojs/hono=develop", "fastapi/fastapi=master"];
+    const installsA = ["honojs/hono=bun install --frozen-lockfile", "fastapi/fastapi=uv sync --frozen"];
+    const installsB = ["honojs/hono=true", "fastapi/fastapi=uv sync --frozen"];
+    const withBranchesA = { ...base, runner: { ...base.runner, base_branches: branchesA } } as LoopConfig;
+    const withBranchesB = { ...base, runner: { ...base.runner, base_branches: branchesB } } as LoopConfig;
+    const withBothA = { ...withBranchesA, runner: { ...withBranchesA.runner, installs: installsA } } as LoopConfig;
+    const withBothB = { ...withBranchesA, runner: { ...withBranchesA.runner, installs: installsB } } as LoopConfig;
+
+    const rBothA = reviewUnitsRunner(withBothA as never, { root: "/repo" });
+    const argvsBothA = rBothA.plan(request("/try", withBothA));
+    for (const argv of argvsBothA) {
+      const bbIdx = argv.indexOf("--base-branch");
+      expect(bbIdx).toBeGreaterThan(-1);
+      expect(argv.slice(bbIdx, bbIdx + 3)).toEqual(["--base-branch", "honojs/hono=main", "fastapi/fastapi=master"]);
+      const instIdx = argv.indexOf("--install");
+      expect(instIdx).toBeGreaterThan(-1);
+      expect(argv.slice(instIdx, instIdx + 3)).toEqual(["--install", "honojs/hono=bun install --frozen-lockfile", "fastapi/fastapi=uv sync --frozen"]);
+    }
+
+    const kBranchesA = armKey(reviewUnitsRunner(withBranchesA as never, { root: "/repo" }), m, { role: "best", sha: SHA(1) }, "slice", 1).sha256;
+    const kBranchesB = armKey(reviewUnitsRunner(withBranchesB as never, { root: "/repo" }), m, { role: "best", sha: SHA(1) }, "slice", 1).sha256;
+    const kBothA = armKey(rBothA, m, { role: "best", sha: SHA(1) }, "slice", 1).sha256;
+    const kBothB = armKey(reviewUnitsRunner(withBothB as never, { root: "/repo" }), m, { role: "best", sha: SHA(1) }, "slice", 1).sha256;
+    expect(kBranchesA).not.toBe(kBase);
+    expect(kBranchesB).not.toBe(kBranchesA);
+    expect(kBothA).not.toBe(kBranchesA);
+    expect(kBothB).not.toBe(kBothA);
+
+    // End-to-end preflight + real review-units --dry-run check on a multi-repo cohort (both directions).
+    const dir = scratch();
+    const recordDir = join(dir, "record");
+    const ledgerDb = join(dir, "ledger.sqlite");
+    recordApproval(recordDir, { action: "init", item: "loop-multi-repo", cap_micros: 50_000_000, quotes: [{ words: "multi-repo dry-run test", by: "test", source: "unit" }], admission: "warn" });
+    const local = LocalLedger.open(ledgerDb);
+    try {
+    const open = openLease(recordDir, local, { item: "loop-multi-repo", run_id: "multi-repo", amount_micros: 24_000_000, requireAdmission: () => null });
+    const suitePath = join(dir, "multi-repo-suite.json");
+    const unitGstack = "garrytan/gstack#3593@89156431975e";
+    const unitHono = "honojs/hono#4001@111111111111";
+    const unitFastapi = "fastapi/fastapi#9001@222222222222";
+    const blocker = { id: "B1", case: "sample-1", file: "src/index.ts", paths: ["src/index.ts"], line: 1, location: "added", counts: "blocking", summary: "test" };
+    writeFileSync(suitePath, JSON.stringify({
+      schema_version: 1,
+      id: "multi-repo-dryrun-test",
+      title: "Multi-repo dry-run test suite",
+      kind: "noloss",
+      development_only: true,
+      purpose: "test",
+      sealed: false,
+      catalogs: ["lanes/review-replay/catalog/public"],
+      sources: [],
+      prereg_freezes: [],
+      judging_rule: "test",
+      shelf_life: { rule: "none", released: null },
+      groups: {},
+      units: [
+        { id: unitGstack, repo: "garrytan/gstack", pr: 3593, head: "89156431975e5569f57130b37c8fcef3be676c89", base: "edf4c2e581e6e05b04545b15df00e2e4cedab23f", cluster: "garrytan/gstack#3593", group: null, blockers: [blocker] },
+        { id: unitHono, repo: "honojs/hono", pr: 4001, head: "1111111111111111111111111111111111111111", base: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", cluster: "honojs/hono#4001", group: null, blockers: [blocker] },
+        { id: unitFastapi, repo: "fastapi/fastapi", pr: 9001, head: "2222222222222222222222222222222222222222", base: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", cluster: "fastapi/fastapi#9001", group: null, blockers: [blocker] },
+      ],
+      ineligible: [],
+      excluded: [],
+      frozen_bars: [],
+    }));
+    const multiUnits = [unitGstack, unitHono, unitFastapi];
+    const multiCfg = loopConfig({
+      grader: SCORER,
+      dev_slice: { tasks: multiUnits, task_digests: multiUnits.map((_, i) => hex(300 + i)) },
+      runner: {
+        kind: "review-units",
+        suite: suitePath,
+        units: multiUnits,
+        sources: ["garrytan/gstack=/src/gstack", "honojs/hono=/src/hono", "fastapi/fastapi=/src/fastapi"],
+        timeout_s: 1800,
+        evals_sha: SHA(2),
+      },
+    });
+    const goodCheckout = () => ({ head: SHA(2), dirty: false });
+
+    // Without base_branches: preflight refuses missing outside-OSS repos and review-units --dry-run exits 2 with E_USAGE.
+    const rMissing = reviewUnitsRunner(multiCfg as never, { root: REPO_ROOT, checkout: goodCheckout });
+    expect(rMissing.preflight!()).toMatch(/no base branch is known for honojs\/hono, fastapi\/fastapi/);
+    const multiLease: SpendLease = { ...lease, lease_id: open.lease_id, item: "loop-multi-repo", run_id: "multi-repo" };
+    const reqMulti: ArmRequest = {
+      dir: join(dir, "try-0"),
+      arms: [{ role: "candidate", sha: SHA(0xa) }, { role: "best", sha: SHA(1) }, { role: "none", sha: null }],
+      models: multiCfg.models,
+      tasks: multiUnits,
+      trials: 1,
+      lease: multiLease,
+      allowance_usd: 2,
+      record: recordDir,
+      ledger: ledgerDb,
+    };
+    const ioMissing = collect();
+    const codeMissing = await reviewUnits([...rMissing.plan(reqMulti)[0]!.slice(3), "--dry-run"], ioMissing, {});
+    expect(codeMissing).toBe(2);
+    expect(ioMissing.text().err).toMatch(/E_USAGE .*no base branch is known for honojs\/hono/);
+
+    // With base_branches and installs: preflight returns null and review-units --dry-run exits 0 with expected branch and install commands.
+    const multiFixed: LoopConfig = {
+      ...multiCfg,
+      runner: {
+        ...multiCfg.runner,
+        base_branches: ["honojs/hono=main", "fastapi/fastapi=master"],
+        installs: ["honojs/hono=bun install --frozen-lockfile", "fastapi/fastapi=uv sync --frozen"],
+        tests: ["garrytan/gstack=true", "honojs/hono=true", "fastapi/fastapi=true"],
+      } as LoopConfig["runner"],
+    };
+    const rFixed = reviewUnitsRunner(multiFixed as never, { root: REPO_ROOT, checkout: goodCheckout });
+    expect(rFixed.preflight!()).toBeNull();
+    const ioFixed = collect();
+    const codeFixed = await reviewUnits([...rFixed.plan(reqMulti)[0]!.slice(3), "--dry-run"], ioFixed, {});
+    expect([codeFixed, ioFixed.text().err]).toEqual([0, ""]);
+    expect(ioFixed.text().out).toContain(unitHono + '  task hono-4001-11111111  base branch main  source /src/hono  install "bun install --frozen-lockfile"  test "true"');
+    expect(ioFixed.text().out).toContain(unitFastapi + '  task fastapi-9001-22222222  base branch master  source /src/fastapi  install "uv sync --frozen"  test "true"');
+    expect(ioFixed.text().out).toContain(unitGstack + '  task gstack-3593-89156431  base branch main  source /src/gstack  install "bun install --frozen-lockfile"  test "true"');
+    settleLease(recordDir, local, open.lease_id);
+    } finally {
+      local.close();
+    }
+  });
 });
 

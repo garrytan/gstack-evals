@@ -403,6 +403,18 @@ describe("review false-blocker hill-climber template and composed gate", () => {
     expect(neonChecked.frozen!.seeding_worst_micros).toBe(112_000_000);
     expect(neonChecked.frozen!.try_worst_micros).toBe(35_000_000);
 
+    const multiRepoChecked = checkLoop({
+      ...filled,
+      runner: {
+        ...filled.runner,
+        sources: ["garrytan/gstack=/src/gstack", "honojs/hono=/src/hono", "colinhacks/zod=/src/zod", "fastapi/fastapi=/src/fastapi"],
+        base_branches: ["honojs/hono=main", "colinhacks/zod=main", "fastapi/fastapi=master"],
+        installs: ["honojs/hono=bun install --frozen-lockfile", "colinhacks/zod=pnpm install --frozen-lockfile", "fastapi/fastapi=uv sync --frozen"],
+        tests: ["garrytan/gstack=true", "honojs/hono=true", "colinhacks/zod=true", "fastapi/fastapi=true"],
+      } as LoopConfig["runner"],
+    });
+    expect(multiRepoChecked.problems).toEqual([]);
+
     const stepResult = evaluateHillclimbStep({
       budget: createOvernightBudget(template.hillclimb.overnight_cap_usd),
       stepBudget: { worstCaseUsd: template.per_try_cap_usd, reserveUsd: 0 },
