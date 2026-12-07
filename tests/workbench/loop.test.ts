@@ -372,7 +372,8 @@ describe("hardening before try 0 (GST-4282)", () => {
     }))).toEqual([]);
     expect(codes(withRunner({ base_branches: [], installs: [] }))).toEqual([]);
 
-    // Malformed, empty, flag-like, control-char, or duplicate base_branches fail closed.
+    const multiSources = ["garrytan/gstack-evals=/src/gstack-evals", "honojs/hono=/src/hono", "fastapi/fastapi=/src/fastapi"];
+    // Malformed, empty, flag-like, reserved/unsafe branch, control-char, unknown/mis-cased repo, or duplicate base_branches fail closed.
     for (const badBranches of [
       "honojs/hono=main",
       [""],
@@ -387,6 +388,10 @@ describe("hardening before try 0 (GST-4282)", () => {
       ["honojs/hono=FILL: branch"],
       ["honojs/hono=-main"],
       ["honojs/hono=--delete"],
+      ["honojs/hono=HEAD"],
+      ["honojs/hono=release/$&"],
+      ["honojs/hono=main$(id)"],
+      ["honojs/hono=main;echo"],
       ["honojs/hono=main branch"],
       ["honojs/hono=main..dev"],
       ["honojs/hono=main@{0}"],
@@ -395,12 +400,14 @@ describe("hardening before try 0 (GST-4282)", () => {
       ["honojs/hono=main/"],
       ["honojs/hono=main.lock"],
       ["honojs/hono=main\ndev"],
+      ["HonoJS/hono=main"],
+      ["other/repo=main"],
       ["honojs/hono=main", "honojs/hono=develop"],
     ]) {
-      expect(codes(withRunner({ base_branches: badBranches }))).toEqual(["E_LOOP_CONFIG"]);
+      expect(codes(withRunner({ sources: multiSources, base_branches: badBranches }))).toEqual(["E_LOOP_CONFIG"]);
     }
 
-    // Malformed, empty, flag-like, control-char, or duplicate installs fail closed.
+    // Malformed, empty, flag-like, control-char, unknown/mis-cased repo, or duplicate installs fail closed.
     for (const badInstalls of [
       "fastapi/fastapi=true",
       [""],
@@ -414,9 +421,11 @@ describe("hardening before try 0 (GST-4282)", () => {
       ["owner/.=true"],
       ["fastapi/fastapi=FILL: install cmd"],
       ["fastapi/fastapi=true\necho hi"],
+      ["FastAPI/fastapi=true"],
+      ["other/repo=true"],
       ["fastapi/fastapi=true", "fastapi/fastapi=uv sync --frozen"],
     ]) {
-      expect(codes(withRunner({ installs: badInstalls }))).toEqual(["E_LOOP_CONFIG"]);
+      expect(codes(withRunner({ sources: multiSources, installs: badInstalls }))).toEqual(["E_LOOP_CONFIG"]);
     }
 
     // Duplicate repos in sources and tests fail closed as well.

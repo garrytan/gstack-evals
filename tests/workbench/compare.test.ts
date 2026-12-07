@@ -62,6 +62,8 @@ interface Fake {
   contaminateNone?: boolean;
   /** Only this model's none sessions in the grid are contaminated. */
   contaminateNoneModel?: string;
+  /** Optional built unit tree digest recorded per session to test cached-baseline drift detection. */
+  treeDigest?: (stage: "smoke" | "grid", task: string, arm: string) => string | undefined;
 }
 
 function fakeRunner(fake: Fake): ArmRunner {
@@ -91,7 +93,8 @@ function fakeRunner(fake: Fake): ArmRunner {
         const failure = stage === "smoke" && (fake.failSmoke || fake.failSmokeHost === m.host) ? "upstream" : timedOut ? "timeout" : armHit ? armHit.failure : tainted ? "contaminated" : null;
         const dropValue = failure !== null || armHit?.nullValue === true;
         const refused = stage === "smoke" && a.role === "candidate" ? (fake.smokeRefused ?? 0) : 0;
-        sessions.push({ model: m.id, arm: a.role, task, trial, value: dropValue ? null : value, failure, opened: a.role !== "none" && !(a.sha === HIDDEN && (stage === "grid" || fake.hideInSmoke)), procedure: null, transcript, ...(refused > 0 ? { refused } : {}), files: [transcript] });
+        const treeSha = fake.treeDigest?.(stage, task, a.role);
+        sessions.push({ model: m.id, arm: a.role, task, trial, value: dropValue ? null : value, failure, opened: a.role !== "none" && !(a.sha === HIDDEN && (stage === "grid" || fake.hideInSmoke)), procedure: null, transcript, ...(treeSha ? { tree_sha256: treeSha } : {}), ...(refused > 0 ? { refused } : {}), files: [transcript] });
       }
       writeFileSync(join(req.dir, "l1.jsonl"), rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
       await fake.gate;
@@ -1134,6 +1137,36 @@ describe("decoupled per-session allowance, per-model caps, and allowance_stop se
     s.fake.capStop = undefined;
     expect(await runTry(s.loop, { skill_sha: BAD, plan: PLAN }, s.deps)).toBe(2);
     expect(s.err.at(-1)).toStartWith("E_LOOP_CAPPED");
+  });
+
+  test("review-units try refuses cached-baseline comparison with E_CACHE_STALE when built unit tree_sha256 drifts", async () => {
+    let generation = 1;
+    const fake: Fake = {
+      calls: [],
+      labels: [],
+      treeDigest: (_stage, task) => createHash("sha256").update(task + "-gen-" + generation).digest("hex"),
+    };
+    const s = await opened({ fake });
+    // Try 0 seeds cached best and none arms at generation 1.
+    expect(await runTry(s.loop, { skill_sha: BASE, plan: "noise|floor|keep if delta > noise" }, s.deps)).toBe(0);
+
+    // Matching tree_sha256 at generation 1 compares and keeps cleanly.
+    expect(await runTry(s.loop, { skill_sha: GOOD, plan: PLAN }, s.deps)).toBe(0);
+    expect(s.rows().at(-1)).toMatchObject({ kind: "result", try: 1, outcome: "keep", best_after: GOOD });
+
+    // Drifting smoke tree_sha256 at generation 2 stops at smoke with E_CACHE_STALE before the grid spends.
+    generation = 2;
+    fake.labels!.length = 0;
+    expect(await runTry(s.loop, { skill_sha: BAD, plan: PLAN }, s.deps)).toBe(2);
+    expect(s.err.at(-1)).toMatch(/^E_CACHE_STALE .*unit tree digest drifted between cached baseline and smoke/);
+    expect(fake.labels).toEqual(["smoke-claude"]);
+
+    // Drifting only on a non-smoke task (t2) still stops before grading or comparing with E_CACHE_STALE.
+    fake.treeDigest = (_stage, task) => createHash("sha256").update(task + "-gen-" + (task === "t2" ? 3 : 1)).digest("hex");
+    fake.labels!.length = 0;
+    expect(await runTry(s.loop, { skill_sha: BAD, plan: PLAN }, s.deps)).toBe(2);
+    expect(s.err.at(-1)).toMatch(/^E_CACHE_STALE .*unit tree digest drifted between compared arms/);
+    expect(fake.labels).toEqual(["smoke-claude", "grid-claude"]);
   });
 });
 

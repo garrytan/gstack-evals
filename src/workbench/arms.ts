@@ -25,7 +25,7 @@ import type { Entry, Exposure, H2hArm, H2hScore, H2hSession, H2hUnit, Outcome as
 import { CAP_STOP_EXIT } from "../runner/spend.ts";
 import type { L1SessionRow, TrialRecord } from "../types.ts";
 import type { MeterRoute, SpendLease } from "../runner/spend.ts";
-import { DEADLINE_GRACE_MS, L1_VM_LEAD_S, l1VmMicros, type ArmRole, type ExposureConfig, type GraderConfig, type H2hRunnerConfig, type L1RunnerConfig, type LoopConfig, type ReviewUnitsRunnerConfig } from "./loop.ts";
+import { DEADLINE_GRACE_MS, isSafeGitBranch, L1_VM_LEAD_S, l1VmMicros, type ArmRole, type ExposureConfig, type GraderConfig, type H2hRunnerConfig, type L1RunnerConfig, type LoopConfig, type ReviewUnitsRunnerConfig } from "./loop.ts";
 
 /** Failures counted apart from scores (R38, R95): a provider safety stop is its own outcome, never a model failure. */
 export type FailureClass = "safety_stop" | "timeout" | "upstream" | "cap_stop" | "allowance_stop" | "arm_failure" | "contaminated";
@@ -53,6 +53,8 @@ export interface ArmSession {
   outcome_class?: H2hOutcome;
   /** Exposure markers matched for this session (diagnostic metadata). */
   exposure_markers?: string[];
+  /** Built unit tree digest from review-units units.json, when recorded, so cached arms refuse drifted dependency trees. */
+  tree_sha256?: string;
   /** Raw outputs to archive. */
   files: string[];
 }
@@ -393,12 +395,40 @@ export function reviewUnitsRunner(c: LoopConfig & { runner: ReviewUnitsRunnerCon
       const resolved = c.dev_slice.tasks.map((t) => ({ t, ...resolveUnit(loaded.suite, t) }));
       const refs = resolved.filter((x) => x.unit?.id !== x.t);
       if (refs.length) return "dev_slice names " + refs.length + " unit(s) by something other than their full unit id, and review-units reports sessions by full id, so the grid check would fail after spending: " + refs.slice(0, 5).map((x) => JSON.stringify(x.t) + (x.unit ? " is " + x.unit.id : ": " + x.problem)).join("; ") + "; write each dev task as its full id";
-      const branchRepos = new Set((r.base_branches ?? []).flatMap((entry) => {
-        const at = entry.indexOf("=");
-        return at > 0 && entry.slice(at + 1).trim().length > 0 ? [entry.slice(0, at)] : [];
-      }));
-      const missingBranch = [...new Set(resolved.map((x) => x.unit!.repo))].filter((repo) => !branchRepos.has(repo) && !Object.hasOwn(DEFAULT_BRANCHES, repo));
+      const parsePairs = (entries: readonly string[] | undefined): Map<string, string> => {
+        const map = new Map<string, string>();
+        for (const entry of entries ?? []) {
+          const at = entry.indexOf("=");
+          if (at > 0 && entry.slice(at + 1).trim().length > 0) map.set(entry.slice(0, at), entry.slice(at + 1));
+        }
+        return map;
+      };
+      const sourceMap = parsePairs(r.sources);
+      const branchMap = parsePairs(r.base_branches);
+      const installMap = parsePairs(r.installs);
+      for (const [repo, branch] of branchMap) {
+        if (!isSafeGitBranch(branch)) return "runner.base_branches gives " + repo + " an unsafe or invalid git branch name " + JSON.stringify(branch);
+      }
+      const resolvedRepos = [...new Set(resolved.map((x) => x.unit!.repo))];
+      const missingBranch = resolvedRepos.filter((repo) => !branchMap.has(repo) && !Object.hasOwn(DEFAULT_BRANCHES, repo));
       if (missingBranch.length) return "no base branch is known for " + missingBranch.join(", ") + ", so review-units would refuse it after the try's lease was admitted; add <owner>/<repo>=<branch> entries to runner.base_branches";
+      const enforceSourceCoverage = resolvedRepos.length > 1 || (r.base_branches?.length ?? 0) > 0 || (r.installs?.length ?? 0) > 0 || resolvedRepos.some((repo) => !Object.hasOwn(DEFAULT_BRANCHES, repo));
+      if (enforceSourceCoverage) {
+        const missingSource = resolvedRepos.filter((repo) => !sourceMap.has(repo));
+        if (missingSource.length) return "no --source entry in runner.sources for " + missingSource.join(", ") + ", so review-units would refuse it after the try's lease was admitted; add <owner>/<repo>=<clone path> entries to runner.sources";
+        const unknownBranches = [...branchMap.keys()].filter((repo) => !sourceMap.has(repo));
+        if (unknownBranches.length) return "runner.base_branches names " + unknownBranches.join(", ") + ", which is not in runner.sources";
+        const unknownInstalls = [...installMap.keys()].filter((repo) => !sourceMap.has(repo));
+        if (unknownInstalls.length) return "runner.installs names " + unknownInstalls.join(", ") + ", which is not in runner.sources";
+      }
+      const refCollisions = resolved
+        .map((x) => {
+          const u = x.unit!;
+          const effectiveBranch = branchMap.get(u.repo) ?? DEFAULT_BRANCHES[u.repo];
+          return effectiveBranch === "pr-" + u.pr ? u.id + " (base branch " + effectiveBranch + " collides with generated head ref pr-" + u.pr + ")" : null;
+        })
+        .filter((x): x is string => x !== null);
+      if (refCollisions.length) return "runner.base_branches collides with generated PR head ref(s): " + refCollisions.slice(0, 5).join("; ");
       try {
         suiteSha(r.suite, o.root, r.sealed_root);
       } catch (e) {
@@ -427,17 +457,20 @@ export function reviewUnitsRunner(c: LoopConfig & { runner: ReviewUnitsRunnerCon
         const journal = journalEntries(out);
         if (code !== 0) throw new (code === CAP_STOP_EXIT || existsSync(capStopFile(out)) ? RunnerCapStop : Error)("review-units exited " + code + (journal.length ? " after journaling " + journal.length + " session(s); a stopped grid is incomplete, and its outputs stay in " + out : " with no session journaled") + "; see " + log);
         const unitsFile = join(out, "units.json");
-        const taskDir = new Map(existsSync(unitsFile) ? (JSON.parse(readFileSync(unitsFile, "utf8")) as { units: { id: string; task: string }[] }).units.map((u) => [u.id, u.task]) : []);
+        const unitMeta = existsSync(unitsFile) ? ((JSON.parse(readFileSync(unitsFile, "utf8")) as { units?: { id: string; task: string; tree_sha256?: string }[] }).units ?? []) : [];
+        const taskDir = new Map(unitMeta.map((u) => [u.id, u.task]));
+        const treeSha = new Map(unitMeta.flatMap((u) => (typeof u.tree_sha256 === "string" && u.tree_sha256 ? [[u.id, u.tree_sha256]] : [])));
         for (const e of journal) {
           const role = e.cell.arm as ArmRole;
           const failure = reviewFailure(e.record, { codexAllowanceStops: e.codex?.allowance_stops });
           const task = taskDir.get(e.cell.unit);
+          const treeDigest = treeSha.get(e.cell.unit);
           const transcript = task === undefined ? null : join(sessionDir(out, e.cell.model, e.cell.arm, task, e.cell.pass), "host", "transcript.ndjson");
           const kept = transcript !== null && existsSync(transcript) ? transcript : null;
           const refused = e.cost?.refused ?? 0;
           const kind = (e.parse as { kind?: string } | undefined)?.kind;
           const gap = kind === "malformed" || kind === "incomplete" ? kind : null;
-          sessions.push({ model: e.cell.model, arm: role, task: e.cell.unit, trial: e.cell.pass, value: failure === null || failure === "arm_failure" ? (e.record.check === null ? null : e.record.check ? 1 : 0) : null, failure, opened: e.record.opened, procedure: null, transcript: kept, ...(refused > 0 ? { refused } : {}), ...(gap ? { gap } : {}), files: [join(out, "cells.ndjson"), ...(existsSync(unitsFile) ? [unitsFile] : []), ...(kept ? [kept] : [])] });
+          sessions.push({ model: e.cell.model, arm: role, task: e.cell.unit, trial: e.cell.pass, value: failure === null || failure === "arm_failure" ? (e.record.check === null ? null : e.record.check ? 1 : 0) : null, failure, opened: e.record.opened, procedure: null, transcript: kept, ...(treeDigest ? { tree_sha256: treeDigest } : {}), ...(refused > 0 ? { refused } : {}), ...(gap ? { gap } : {}), files: [join(out, "cells.ndjson"), ...(existsSync(unitsFile) ? [unitsFile] : []), ...(kept ? [kept] : [])] });
         }
       }
       return sessions;

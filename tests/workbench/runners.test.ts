@@ -904,6 +904,62 @@ describe("review-units runner preflight flags (GST-4361)", () => {
     expect(ioFixed.text().out).toContain(unitHono + '  task hono-4001-11111111  base branch main  source /src/hono  install "bun install --frozen-lockfile"  test "true"');
     expect(ioFixed.text().out).toContain(unitFastapi + '  task fastapi-9001-22222222  base branch master  source /src/fastapi  install "uv sync --frozen"  test "true"');
     expect(ioFixed.text().out).toContain(unitGstack + '  task gstack-3593-89156431  base branch main  source /src/gstack  install "bun install --frozen-lockfile"  test "true"');
+
+    // Preflight catches missing runner.sources, unknown override keys, unsafe branches, and PR head ref collisions before lease admission.
+    const missingSrcCfg: LoopConfig = {
+      ...multiFixed,
+      runner: { ...multiFixed.runner, sources: ["garrytan/gstack=/src/gstack", "honojs/hono=/src/hono"] } as LoopConfig["runner"],
+    };
+    expect(reviewUnitsRunner(missingSrcCfg as never, { root: REPO_ROOT, checkout: goodCheckout }).preflight!()).toContain("no --source entry in runner.sources for fastapi/fastapi");
+
+    const unknownBranchCfg: LoopConfig = {
+      ...multiFixed,
+      runner: { ...multiFixed.runner, base_branches: ["honojs/hono=main", "fastapi/fastapi=master", "GarryTan/gstack=main"] } as LoopConfig["runner"],
+    };
+    expect(reviewUnitsRunner(unknownBranchCfg as never, { root: REPO_ROOT, checkout: goodCheckout }).preflight!()).toContain("runner.base_branches names GarryTan/gstack, which is not in runner.sources");
+
+    const unknownInstallCfg: LoopConfig = {
+      ...multiFixed,
+      runner: { ...multiFixed.runner, installs: ["honojs/hono=true", "FastAPI/fastapi=uv sync --frozen"] } as LoopConfig["runner"],
+    };
+    expect(reviewUnitsRunner(unknownInstallCfg as never, { root: REPO_ROOT, checkout: goodCheckout }).preflight!()).toContain("runner.installs names FastAPI/fastapi, which is not in runner.sources");
+
+    const unsafeBranchCfg: LoopConfig = {
+      ...multiFixed,
+      runner: { ...multiFixed.runner, base_branches: ["honojs/hono=release/$&", "fastapi/fastapi=master"] } as LoopConfig["runner"],
+    };
+    expect(reviewUnitsRunner(unsafeBranchCfg as never, { root: REPO_ROOT, checkout: goodCheckout }).preflight!()).toMatch(/unsafe or invalid git branch name/);
+
+    const headBranchCfg: LoopConfig = {
+      ...multiFixed,
+      runner: { ...multiFixed.runner, base_branches: ["honojs/hono=HEAD", "fastapi/fastapi=master"] } as LoopConfig["runner"],
+    };
+    expect(reviewUnitsRunner(headBranchCfg as never, { root: REPO_ROOT, checkout: goodCheckout }).preflight!()).toMatch(/unsafe or invalid git branch name/);
+
+    const collisionBranchCfg: LoopConfig = {
+      ...multiFixed,
+      runner: { ...multiFixed.runner, base_branches: ["honojs/hono=pr-4001", "fastapi/fastapi=master"] } as LoopConfig["runner"],
+    };
+    expect(reviewUnitsRunner(collisionBranchCfg as never, { root: REPO_ROOT, checkout: goodCheckout }).preflight!()).toMatch(/collides with generated PR head ref/);
+
+    // reviewUnitsRunner.run records each unit's tree_sha256 from units.json on returned sessions.
+    const treeOutDir = scratch();
+    const treeExec: Exec = async (argv) => {
+      const out = argv[argv.indexOf("--out") + 1]!;
+      mkdirSync(out, { recursive: true });
+      writeFileSync(join(out, "units.json"), JSON.stringify({ units: [{ id: "t1", task: "hono-4001-11111111", tree_sha256: "a".repeat(64) }] }));
+      writeFileSync(join(out, "cells.ndjson"), JSON.stringify({ cell: { model: "claude-opus-5-5", arm: "candidate", unit: "t1", pass: 1 }, record: { opened: true, check: true, termination: { kind: "completed" } } }) + "\n");
+      return 0;
+    };
+    const [treeSess] = await reviewUnitsRunner(base as never, { root: "/repo", exec: treeExec }).run({
+      ...request(treeOutDir, base),
+      arms: [{ role: "candidate", sha: SHA(1) }],
+      models: [base.models[0]!],
+      tasks: ["t1"],
+      trials: 1,
+    });
+    expect(treeSess!.tree_sha256).toBe("a".repeat(64));
+
     settleLease(recordDir, local, open.lease_id);
     } finally {
       local.close();

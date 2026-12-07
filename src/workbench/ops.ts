@@ -318,6 +318,27 @@ export async function runTry(dir: string, a: TryArgs, deps: LoopDeps): Promise<n
   return locked(dir, deps, () => runTryLocked(dir, a, deps, false));
 }
 
+function treeDriftProblems(sessions: readonly ArmSession[]): string[] {
+  const seen = new Map<string, { tree: string; arm: ArmRole }>();
+  const drifted: string[] = [];
+  const reported = new Set<string>();
+  for (const x of sessions) {
+    if (!x.tree_sha256) continue;
+    const key = x.model + "\u0000" + x.task;
+    const prev = seen.get(key);
+    if (!prev) {
+      seen.set(key, { tree: x.tree_sha256, arm: x.arm });
+    } else if (prev.tree !== x.tree_sha256) {
+      const tag = x.model + "|" + x.task + "|" + x.arm;
+      if (!reported.has(tag)) {
+        reported.add(tag);
+        drifted.push(x.task + " on " + x.model + " (" + prev.arm + " " + prev.tree.slice(0, 12) + " != " + x.arm + " " + x.tree_sha256.slice(0, 12) + ")");
+      }
+    }
+  }
+  return drifted;
+}
+
 function resolveRunner(c: LoopConfig, deps: LoopDeps): ArmRunner {
   const runnerOpts = { root: deps.root, ...(deps.exec ? { exec: deps.exec } : {}), ...(deps.env ? { env: deps.env } : {}) };
   return deps.runner
@@ -658,6 +679,10 @@ async function runTryLocked(
         if (broken.length) throw new Stop("E_TRY_SMOKE", 2, "the real-model smoke failed, so the grid spends nothing: " + broken.join("; "));
         const unexposed = st.arms.includes("candidate") ? st.models.filter((m) => !sessions.some((x) => x.model === m.id && x.arm === "candidate" && x.task === st.tasks[0] && x.trial === 1 && exposed(c.exposure!, x))) : [];
         if (unexposed.length) throw new Stop("E_TRY_SMOKE", 2, "the candidate's smoke shows no exposure on " + unexposed.map((m) => m.id).join(", ") + " (no session opened the skill and ran its procedure), so the grid spends nothing on a build the model does not use");
+        if (c.runner.kind === "review-units" && cached.size > 0) {
+          const drifted = treeDriftProblems([...[...cached.values()].flat(), ...sessions]);
+          if (drifted.length) throw new Stop("E_CACHE_STALE", 2, "unit tree digest drifted between cached baseline and smoke (" + drifted.length + " cell(s), e.g. " + drifted.slice(0, 3).join("; ") + "); pin lockfiles in runner.installs or clear the arm cache before comparing");
+        }
       } else {
         const keys = sessions.map((x) => x.model + " " + x.arm + " " + x.task + " " + x.trial);
         const seen = new Set(keys);
@@ -667,6 +692,10 @@ async function runTryLocked(
         if (missing.length) throw new Stop("E_TRY_INCOMPLETE", 2, st.label + " returned no session for " + missing.length + " cell(s), so its grid is incomplete: " + missing.slice(0, 3).join("; "));
         fresh.push(...sessions);
       }
+    }
+    if (c.runner.kind === "review-units") {
+      const drifted = treeDriftProblems([...[...cached.values()].flat(), ...fresh]);
+      if (drifted.length) throw new Stop("E_CACHE_STALE", 2, "unit tree digest drifted between compared arms (" + drifted.length + " cell(s), e.g. " + drifted.slice(0, 3).join("; ") + "); pin lockfiles in runner.installs or clear the arm cache before comparing");
     }
     stage = "grade";
     pastDeadline("grade");

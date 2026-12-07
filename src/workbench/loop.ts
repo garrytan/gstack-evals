@@ -172,6 +172,23 @@ export interface LoopProblem {
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 export const sliceDigest = (taskDigests: readonly string[]) => sha(canonical([...taskDigests].sort()));
 const SHA40 = /^[0-9a-f]{40}$/;
+
+/** Checks a review-units base branch name against git check-ref-format --branch rules and prompt/shell-safe literals. */
+export function isSafeGitBranch(b: string): boolean {
+  return (
+    b.length > 0 &&
+    b !== "@" &&
+    b !== "HEAD" &&
+    /^[A-Za-z0-9._/+-]+$/.test(b) &&
+    !b.startsWith("-") &&
+    !b.startsWith("/") &&
+    !b.endsWith("/") &&
+    !b.endsWith(".") &&
+    !b.includes("..") &&
+    !b.includes("//") &&
+    b.split("/").every((seg) => seg.length > 0 && !seg.startsWith(".") && !seg.endsWith(".lock"))
+  );
+}
 const SHA256 = /^[0-9a-f]{64}$/;
 const positive = (x: unknown) => typeof x === "number" && Number.isFinite(x) && x > 0;
 const micros = (usdAmount: number) => Math.round(usdAmount * 1_000_000);
@@ -233,33 +250,27 @@ export function checkLoop(c: LoopConfig): { problems: LoopProblem[]; frozen: Fro
       }
       return null;
     };
-    const validBranch = (b: string) =>
-      b.length > 0 &&
-      b !== "@" &&
-      !b.startsWith("-") &&
-      !b.startsWith("/") &&
-      !b.endsWith("/") &&
-      !b.endsWith(".") &&
-      !/[\s\x00-\x1f\x7f~^:?*[\\]/.test(b) &&
-      !b.includes("..") &&
-      !b.includes("//") &&
-      !b.includes("@{") &&
-      b.split("/").every((seg) => seg.length > 0 && !seg.startsWith(".") && !seg.endsWith(".lock"));
+    const sourceRepos = new Set<string>();
     if (rr.sealed_root !== undefined && (typeof rr.sealed_root !== "string" || !isAbsolute(rr.sealed_root) || rr.sealed_root.includes("FILL:"))) bad("E_LOOP_CONFIG", "a review-units runner's sealed_root is an absolute directory outside the repo, not " + JSON.stringify(rr.sealed_root));
     if (typeof rr.suite !== "string" || !rr.suite || rr.suite.includes("FILL:") || !Array.isArray(rr.units) || !rr.units.length || !Array.isArray(rr.sources) || !rr.sources.length) bad("E_LOOP_CONFIG", "a review-units runner needs suite, units and sources with no unfilled FILL: placeholders");
     else if (rr.sources.some((s) => !parseRepoPair(s))) bad("E_LOOP_CONFIG", "every entry of runner.sources must be <owner>/<repo>=<path> with no FILL: placeholder");
     else {
       const dupSource = duplicateRepo(rr.sources);
       if (dupSource) bad("E_LOOP_CONFIG", "runner.sources names " + dupSource + " more than once");
+      for (const s of rr.sources) sourceRepos.add(parseRepoPair(s)!.repo);
     }
     if (rr.base_branches !== undefined) {
       if (!Array.isArray(rr.base_branches) || rr.base_branches.some((b) => {
         const parsed = parseRepoPair(b);
-        return !parsed || !validBranch(parsed.value);
+        return !parsed || !isSafeGitBranch(parsed.value);
       })) bad("E_LOOP_CONFIG", "runner.base_branches entries must be <owner>/<repo>=<branch> with valid git branch names and no FILL: placeholder");
       else {
         const dupBranch = duplicateRepo(rr.base_branches);
         if (dupBranch) bad("E_LOOP_CONFIG", "runner.base_branches names " + dupBranch + " more than once");
+        else if (sourceRepos.size > 0) {
+          const unknown = rr.base_branches.map((b) => parseRepoPair(b)!.repo).filter((repo) => !sourceRepos.has(repo));
+          if (unknown.length) bad("E_LOOP_CONFIG", "runner.base_branches names " + unknown.join(", ") + ", which is not in runner.sources");
+        }
       }
     }
     if (rr.installs !== undefined) {
@@ -267,6 +278,10 @@ export function checkLoop(c: LoopConfig): { problems: LoopProblem[]; frozen: Fro
       else {
         const dupInstall = duplicateRepo(rr.installs);
         if (dupInstall) bad("E_LOOP_CONFIG", "runner.installs names " + dupInstall + " more than once");
+        else if (sourceRepos.size > 0) {
+          const unknown = rr.installs.map((i) => parseRepoPair(i)!.repo).filter((repo) => !sourceRepos.has(repo));
+          if (unknown.length) bad("E_LOOP_CONFIG", "runner.installs names " + unknown.join(", ") + ", which is not in runner.sources");
+        }
       }
     }
     if (rr.tests !== undefined) {
