@@ -688,6 +688,13 @@
       "quick/lanea-quick/test/runrules.test.ts",
       "quick/lanea-quick/test/usersim.test.ts"
     ],
+    "quick/*-stage0/**": [
+      "quick/multisession-stage0/tests/blinding-and-hygiene.test.ts",
+      "quick/multisession-stage0/tests/graders-e1-e2-e3.test.ts",
+      "quick/multisession-stage0/tests/graders-e4-e5.test.ts",
+      "quick/multisession-stage0/tests/knobs.test.ts",
+      "quick/multisession-stage0/tests/score-and-runner.test.ts"
+    ],
     "docker/**": [
       "tests/trial/recipe.test.ts",
       "tests/trial/image.test.ts",

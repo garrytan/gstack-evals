@@ -106,7 +106,7 @@ export function parseStage0Args(argv: readonly string[]): Stage0CliArgs {
     } else if (arg === "--help" || arg === "-h") {
       console.log(
         [
-          "Usage: bun quick/eos-stage0/run-stage0.ts [options]",
+          "Usage: bun quick/multisession-stage0/run-stage0.ts [options]",
           "",
           "Options:",
           "  --dry-run                Run keyless offline fixture contrast verification ($0 API spend)",

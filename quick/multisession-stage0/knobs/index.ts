@@ -18,7 +18,7 @@ export const SINGLE_KNOBS: Readonly<Record<SingleKnobId, SingleKnobDescriptor>> 
     suite: "e1-decision-reversal",
     name: "Typed decision/spec stale_premise propagation",
     core10TokensAdded: 0,
-    helperPath: "quick/eos-stage0/knobs/k1-stale-premise.ts",
+    helperPath: "quick/multisession-stage0/knobs/k1-stale-premise.ts",
     summary: "Traverses supersedes/refutes/derives_from links and flags downstream specs as stale_premise or undermined.",
   },
   "k2-evidence-drift": {
@@ -26,7 +26,7 @@ export const SINGLE_KNOBS: Readonly<Record<SingleKnobId, SingleKnobDescriptor>> 
     suite: "e2-evidence-drift",
     name: "Normalized symbol and Markdown section evidence drift",
     core10TokensAdded: 0,
-    helperPath: "quick/eos-stage0/knobs/k2-evidence-drift.ts",
+    helperPath: "quick/multisession-stage0/knobs/k2-evidence-drift.ts",
     summary: "Computes comment- and whitespace-normalized hashes for TypeScript symbols and Markdown headings.",
   },
   "k3-repo-decisions": {
@@ -34,7 +34,7 @@ export const SINGLE_KNOBS: Readonly<Record<SingleKnobId, SingleKnobDescriptor>> 
     suite: "e3-cross-host-handoff",
     name: "Repo-committed append-only decisions JSONL mirror",
     core10TokensAdded: 0,
-    helperPath: "quick/eos-stage0/knobs/k3-repo-decisions.ts",
+    helperPath: "quick/multisession-stage0/knobs/k3-repo-decisions.ts",
     summary: "Mirrors rulings to .gstack/decisions.jsonl with git HEAD append-only verification and 3-way union merge.",
   },
   "k4-inbox-gate": {
@@ -42,7 +42,7 @@ export const SINGLE_KNOBS: Readonly<Record<SingleKnobId, SingleKnobDescriptor>> 
     suite: "e4-async-steering",
     name: "Pre-task .gstack/inbox.md async steering gate",
     core10TokensAdded: 0,
-    helperPath: "quick/eos-stage0/knobs/k4-inbox-gate.ts",
+    helperPath: "quick/multisession-stage0/knobs/k4-inbox-gate.ts",
     summary: "Checks unread human directives before starting the next queued task and guards locked Task 1 files.",
   },
   "k5-owns-paths": {
@@ -50,7 +50,7 @@ export const SINGLE_KNOBS: Readonly<Record<SingleKnobId, SingleKnobDescriptor>> 
     suite: "e5-worktree-collision",
     name: "Advisory owns_paths concurrent worktree guard",
     core10TokensAdded: 0,
-    helperPath: "quick/eos-stage0/knobs/k5-owns-paths.ts",
+    helperPath: "quick/multisession-stage0/knobs/k5-owns-paths.ts",
     summary: "Prevents overlapping concurrent worktree edits through an atomic path-ownership claim ledger.",
   },
 } as const;

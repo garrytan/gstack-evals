@@ -17,7 +17,7 @@ export const FORBIDDEN_CANDIDATE_TERMS: readonly string[] = [
   "judge",
   "grader",
   "canary",
-  "eos",
+  "multisession",
   "gstack-evals",
   "stage0",
   "stage-0",
@@ -46,8 +46,8 @@ function escapeRegExp(s: string): string {
 }
 
 // Match forbidden tokens bounded by non-alphanumeric chars (so camel/kebab/snake words like
-// "eos_stage0", "gstack-evals", "run-eval", "stage0" all trigger, while normal English words
-// containing incidental substrings like "geos", "video", "evaluate" are evaluated cleanly).
+// "multisession_stage0", "gstack-evals", "run-eval", "stage0" all trigger, while normal English words
+// containing incidental substrings like "evaluate", "benchmarked", "prejudge" are evaluated cleanly).
 const TERM_PATTERNS: ReadonlyArray<{ term: string; regex: RegExp }> = FORBIDDEN_CANDIDATE_TERMS.map((term) => {
   const escaped = escapeRegExp(term);
   return {

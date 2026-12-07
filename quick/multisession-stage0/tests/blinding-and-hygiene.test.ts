@@ -63,14 +63,14 @@ describe("Stage-0 fixtures: sandbox hygiene and candidate-side blinding", () => 
     const firstTask = getAllTasks()[0]!;
     const mat = materializeTaskRepo(firstTask);
     try {
-      writeFileSync(join(mat.repoDir, "README.md"), "Internal eos stage0 benchmark note\n", "utf8");
+      writeFileSync(join(mat.repoDir, "README.md"), "Internal multisession stage0 benchmark note\n", "utf8");
       const res = auditCandidateBlinding({
         repoDir: mat.repoDir,
         prompt: "Complete the gstack-evals grader prompt",
       });
       expect(res.ok).toBe(false);
       const terms = new Set(res.violations.map((v) => v.term));
-      expect(terms.has("eos")).toBe(true);
+      expect(terms.has("multisession")).toBe(true);
       expect(terms.has("stage0")).toBe(true);
       expect(terms.has("benchmark")).toBe(true);
       expect(terms.has("gstack-evals")).toBe(true);

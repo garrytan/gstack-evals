@@ -21,19 +21,19 @@ Clean-room MIT harness for running mechanical smoke checks across five multi-ses
 Run the keyless offline test suite (proving hygiene, blinding, 30/30 naive=0 and gold=1 contrast, single-knob helpers, and Stage-0 scoring):
 
 ```bash
-bun test quick/eos-stage0/
+bun test quick/multisession-stage0/
 ```
 
 Run the keyless Stage-0 dry-run CLI ($0 API spend) to verify offline fixture contrast (emits `DRY_RUN` verdicts; live R139 qualification requires Phase 2 frontier model runs):
 
 ```bash
-bun quick/eos-stage0/run-stage0.ts --dry-run --suite all --cap-usd 25
+bun quick/multisession-stage0/run-stage0.ts --dry-run --suite all --cap-usd 25
 ```
 
 Typecheck standalone:
 
 ```bash
-bunx tsc --ignoreConfig --noEmit --target esnext --module esnext --moduleResolution bundler --allowImportingTsExtensions --strict --skipLibCheck --types bun quick/eos-stage0/run-stage0.ts quick/eos-stage0/tests/*.test.ts
+bunx tsc --ignoreConfig --noEmit --target esnext --module esnext --moduleResolution bundler --allowImportingTsExtensions --strict --skipLibCheck --types bun quick/multisession-stage0/run-stage0.ts quick/multisession-stage0/tests/*.test.ts
 ```
 
 ## Phase 2 Live-Driver Boundary Notes
