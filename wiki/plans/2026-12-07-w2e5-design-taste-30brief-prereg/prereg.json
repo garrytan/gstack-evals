@@ -160,23 +160,28 @@
     "passive_subset_seed": 3321758900,
     "judge_pair_order_seed": 1015321453,
     "bootstrap_seed": 3249189509,
-    "human_sample_seed": 4013584718
+    "human_sample_seed": 4013584718,
+    "sign_flip_seed": 2761949298
   },
   "grading": {
     "tier1_deterministic": {
       "grader_lock_command": "gstack-eval-plan verify-grader --materialize",
       "selftest_command": "gstack-eval-plan selftest --order both",
       "aa_noise_command": "gstack-eval-plan aa-noise --mode sessions --mdd-pct 23",
-      "checks": [
+      "pre_spend_gate_requirement": "No paid pilot or counted row may start until grader lock, selftest, and aa-noise JSON receipts exist and pass.",
+      "primary_independent_checks": [
         "independent Playwright E2E interactivity",
         "zero console/page errors and zero desktop/mobile horizontal overflow",
-        "CIEDE2000 Delta-E palette fidelity, font-family, border-radius, and body_ink role fidelity",
-        "gstack-design-measure check",
-        "gstack-design-lint --render blocking count"
+        "standalone CIEDE2000 Delta-E palette fidelity, font-family, border-radius, and body_ink role fidelity computed without importing gstack-design-measure or gstack-design-lint modules"
+      ],
+      "secondary_diagnostic_checks": [
+        "gstack-design-measure check (diagnostic only; excluded from primary tier1_independent_pass_pow_3)",
+        "gstack-design-lint --render blocking count (diagnostic only; excluded from primary tier1_independent_pass_pow_3)"
       ],
       "metrics_reported": [
-        "single_attempt_rep1_pass",
-        "pass_pow_3_all_3_attempts"
+        "primary: tier1_independent_pass_pow_3 (all 3 independent attempts passing primary_independent_checks)",
+        "secondary: tier1_independent_rep1 (single-attempt pass rate on primary_independent_checks)",
+        "diagnostic: gstack-design-measure check pass rate and gstack-design-lint --render blocking count"
       ]
     },
     "tier2_blind_judge": {
@@ -186,10 +191,15 @@
       "rubric": "--bineval binary YES/NO across overall preference, visual hierarchy, and reference fidelity",
       "viewport": "1280x800",
       "position_swap": "automatic (A,B) and (B,A) per pair; inconsistent flips collapse to cant_tell",
-      "counted_calls": 540
+      "counted_calls": 540,
+      "primary_axis": "overall",
+      "secondary_axes": [
+        "visual_hierarchy",
+        "reference_fidelity"
+      ]
     },
     "judge_calibration_r131": {
-      "outputs_min": 100,
+      "outputs_min": 102,
       "panel_models": [
         "anthropic/claude-opus-5-5",
         "xai/grok-4.7",
@@ -247,13 +257,16 @@
       ],
       "anchor_pass_min": 9,
       "anchors_digest": "2d2d11b1d0659591e1242c1eaf80c8dcc7a384475d8215dac7982d0b79907c3e",
-      "required_results_line": "judge checked against a model panel (claude-opus-5-5, grok-4.7, deepseek-v4-pro), one vote per provider family, not against people"
+      "required_results_line": "judge checked against a model panel (claude-opus-5-5, grok-4.7, deepseek-v4-pro), one vote per provider family, not against people",
+      "stratification": "34 blind Arm-0-vs-Arm-1 pairs per model (102 total >= 100); Cohen's kappa >= 0.6 required on the full 102-pair set, with directional error rates audited per arm (Arm 0 vs Arm 1) and per model to detect any arm or model bias.",
+      "panel_exclusion_rationale": "Excludes OpenAI (judge family) and Google (Gemini 4 Neon subject family, per strict no-Google-on-Neon rule) using the deterministic R138 backup sequence (Anthropic, xAI, DeepSeek = 1.0 vote per family). Every comparison is within-model (Arm 0 vs Arm 1 of the same model, blind to arm), so subject-family style preferences cancel across arms; meta/muse-spark-1.3 is reserved as an optional sensitivity check if per-model error review detects Anthropic or DeepSeek bias."
     },
     "human_ground_truth_r124": {
       "sample_pairs": 5,
       "ui": "blind-ab-picker",
       "reply_format": "<choice-id>: 1A 2T 3B 4A 5B",
-      "required_before_publishing_taste_claims": true
+      "required_before_publishing_taste_claims": true,
+      "agreement_threshold": "At least 3/5 non-tie human picks agreeing with Astra's preferred arm and zero Arm-0 human majority; if human picks contradict a statistically significant Astra win, downgrade verdict to FIX-METHOD / human-audited note and do not claim a taste win."
     }
   },
   "statistics": {
@@ -261,19 +274,23 @@
     "n_per_model": 30,
     "pooling": "forbidden_strictly_unpooled_per_model",
     "primary_endpoints": [
-      "tier1_independent_pass_pow_3_delta",
-      "tier2_blind_astra_net_win_rate_excluding_flips"
+      "tier1_independent_pass_pow_3_delta (strictly tool-independent checks only)",
+      "tier2_blind_astra_overall_net_win_rate_excluding_flips (primary Tier-2 axis: overall preference)"
     ],
     "secondary_endpoints": [
       "tier1_independent_rep1_delta",
+      "tier1_diagnostic_measure_check_and_lint_blocks",
       "tier2_blind_astra_itt_flip_sensitivity",
       "tier2_visual_hierarchy_and_reference_fidelity_net_win",
       "passive_discovery_unforced_activation_rate_n10"
     ],
     "tests": {
-      "p_value": "exact two-sided McNemar / paired sign-flip (src/runner/stats/sign-flip.ts)",
-      "ci": "10,000 paired bootstrap 95% CI (src/runner/stats/paired.ts)",
-      "alpha": 0.05
+      "tier1_pass_pow_3": "exact two-sided McNemar test via exactMcNemar in src/runner/stats/paired.ts",
+      "tier2_net_win": "two-sided paired cluster sign-flip via clusteredPairedDelta in src/runner/stats/paired.ts (sign_flip_seed: 2761949298)",
+      "ci": "10,000 paired bootstrap 95% CI via src/runner/stats/paired.ts (bootstrap_seed: 3249189509)",
+      "alpha": 0.05,
+      "loss_alpha_bonferroni": 0.025,
+      "decision_precedence": "Two-sided p-value (exactMcNemar for Tier-1 pass^3, clusteredPairedDelta for Tier-2 overall net win) decides significance when boundary rounding differs from the bootstrap 95% CI; both are reported."
     },
     "mdd_paired_pp": {
       "nominal_80pct_power": 23,
@@ -300,13 +317,19 @@
     "at_briefs_per_model": 15,
     "looks": 1,
     "early_efficacy_stop": false,
-    "futility_harm_stop_per_model": "conditional power < 10% when Arm 1 trails or ties Arm 0, or >= 3 Tier-1 independent regressions"
+    "futility_harm_stop_per_model": "Stop a model early at N=15 if Arm 1 trails or ties Arm 0 on BOTH primary endpoints (Tier-1 independent pass^3 delta <= 0 AND Tier-2 overall blind Astra net win <= 0) with conditional power < 10% on each, OR shows >= 3 brief-level Tier-1 independent pass^3 regressions (Arm 0 passes all 3 reps while Arm 1 fails)."
   },
   "decision_rules_r48": {
-    "WIN": "Tier-1 independent pass^3 delta > 0 with 95% CI > 0 AND Tier-2 blind Astra net win > 0 (confirmed by R124 human check) -> ship /design-taste workflow for that model.",
-    "NULL": "95% CI spans 0 on primary endpoints with clean activation -> report baseline rate and 20-25pp MDD plainly, run one Why-null check, do not ship as win.",
-    "LOSS": "Arm 1 regresses Tier-1 pass^3 or blind Astra net preference with 95% CI < 0 -> hold workflow for that model and flag cut/fix candidate.",
-    "FIX_METHOD": "Pilot or interim reveals grader defect, truncation, calibration failure, or Arm-1 activation < 80% -> halt affected cell, fix harness/tooling, never score broken data."
+    "evaluation_order": [
+      "FIX_METHOD",
+      "WIN",
+      "LOSS",
+      "NULL"
+    ],
+    "FIX_METHOD": "Checked first across preflight, pilot, interim, and counted waves: any Arm-1 activation < 80%, > 0 truncations, grader lock/selftest/aa-noise failure, calibration failure (kappa < 0.6, > 15% cant_tell, or < 9/10 anchors), or R124 human check contradicting a significant Astra win -> halt affected cell, repair harness or judge, never publish broken data.",
+    "WIN": "Both primary endpoints significant and positive (Tier-1 independent pass^3 exactMcNemar p < 0.05 and delta > 0 AND Tier-2 overall blind Astra clusteredPairedDelta p < 0.05 and net win > 0) with R124 human confirmation (>= 3/5 non-tie agreement, no Arm-0 majority) -> keep /design-taste + gstack-design-measure recommended for Track-2 on that model.",
+    "LOSS": "Either primary endpoint significantly regresses under Bonferroni family-wise control (Tier-1 independent pass^3 exactMcNemar p < 0.025 and delta < 0, OR Tier-2 overall blind Astra clusteredPairedDelta p < 0.025 and net win < 0) -> hold recommendation for that model and file a fix or cut candidate.",
+    "NULL": "All remaining clean outcomes (including split outcomes where one primary is significant and the other is null, or both p >= 0.05) -> report baseline rate, both deltas/CIs/p-values, and 20-25pp MDD plainly, run one Why-null check, and do not ship as a win."
   },
   "budget_usd": {
     "observed_stage0_unit_costs": {
@@ -350,30 +373,40 @@
     "total_all_in_range": "500-900",
     "arm_budgets_for_pilot_10pct_check": {
       "claude-opus-5-5#no-gstack": {
-        "budget": 60,
-        "pilot_cap": 6
+        "budget": 70,
+        "pilot_cap": 7
       },
       "claude-opus-5-5#design-taste": {
-        "budget": 100,
-        "pilot_cap": 10
+        "budget": 110,
+        "pilot_cap": 11
       },
       "gemini-4-neon#no-gstack": {
         "budget": 120,
         "pilot_cap": 12
       },
       "gemini-4-neon#design-taste": {
-        "budget": 150,
-        "pilot_cap": 15
+        "budget": 160,
+        "pilot_cap": 16
       },
       "particle-1#no-gstack": {
-        "budget": 40,
-        "pilot_cap": 4
+        "budget": 30,
+        "pilot_cap": 3
       },
       "particle-1#design-taste": {
-        "budget": 60,
-        "pilot_cap": 6
+        "budget": 40,
+        "pilot_cap": 4
       }
     },
-    "cap_reconciliation": "15 + 120 + 250 + 18 + 75 + 172 = 650 (equivalently 530 across 6 arm caps + 120 shared R131 calibration cap = 650)"
+    "cap_reconciliation": "15 + 120 + 250 + 18 + 75 + 172 = 650 (equivalently 530 across 6 Stage-0-proportional arm ledger caps [70+110+120+160+30+40] + 120 shared R131 calibration cap = 650; joint pilot hard cap $15 binds first).",
+    "binding_caps": {
+      "pilot_hard_cap_usd": 15,
+      "total_paid_api_hard_cap_usd": 650,
+      "note": "Binding spend limits are $15 for the joint R111 pilot and $650 total paid API. Individual arm budgets below are Stage-0-proportional ledger allocations (each arm pilot cap <= 10% of its arm budget; the joint $15 pilot cap binds first)."
+    }
+  },
+  "stage0_reference": {
+    "file": "stage0-run.json",
+    "stage0_gstack_commit": "05475958703b620049c074214581573e1ca7e2f2",
+    "note": "Stage-0 ran on pre-#5159 tools (05475958); the R111 pilot re-verifies activation, zero truncations, and fidelity on pinned 180f3d54 before counted spend begins."
   }
 }

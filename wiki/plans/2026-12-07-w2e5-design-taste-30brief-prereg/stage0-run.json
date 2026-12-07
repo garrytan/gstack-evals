@@ -67,5 +67,24 @@
     "gemini-4-neon_session": 0.53,
     "particle-1_session": 0.032,
     "gpt-6.2-astra_judge_call": 0.09
+  },
+  "track1_e2e_baseline_by_model": {
+    "claude-opus-5-5": "3/3",
+    "gemini-4-neon": "3/3",
+    "particle-1": "1/3"
+  },
+  "track1_blind_astra_by_model": {
+    "claude-opus-5-5": {
+      "overall": "1-1-1",
+      "flips": 1
+    },
+    "gemini-4-neon": {
+      "overall": "0-3-0",
+      "flips": 0
+    },
+    "particle-1": {
+      "overall": "0-1-2",
+      "flips": 2
+    }
   }
 }
