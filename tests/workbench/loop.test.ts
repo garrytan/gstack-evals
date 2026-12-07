@@ -359,6 +359,80 @@ describe("hardening before try 0 (GST-4282)", () => {
     expect(codes({ ...c, runner: { ...c.runner, voice: "no" as unknown as boolean } as LoopConfig["runner"] })).toEqual(["E_LOOP_CONFIG"]);
   });
 
+  test("review-units runner accepts valid base_branches and installs and rejects malformed, unsafe, or duplicate entries", () => {
+    const c = loopConfig();
+    const withRunner = (over: Record<string, unknown>) => ({ ...c, runner: { ...c.runner, ...over } as LoopConfig["runner"] });
+
+    // Valid multi-repo base_branches and installs pass checkLoop (including empty arrays for backward compatibility).
+    expect(codes(withRunner({
+      sources: ["garrytan/gstack=/src/gstack", "honojs/hono=/src/hono", "colinhacks/zod=/src/zod", "fastapi/fastapi=/src/fastapi"],
+      base_branches: ["honojs/hono=main", "colinhacks/zod=release/v3.x", "fastapi/fastapi=master"],
+      installs: ["garrytan/gstack=true", "honojs/hono=bun install --frozen-lockfile", "fastapi/fastapi=PIP_NO_CACHE_DIR=1 uv sync --frozen"],
+      tests: ["garrytan/gstack=true", "honojs/hono=true", "fastapi/fastapi=true"],
+    }))).toEqual([]);
+    expect(codes(withRunner({ base_branches: [], installs: [] }))).toEqual([]);
+
+    const multiSources = ["garrytan/gstack-evals=/src/gstack-evals", "honojs/hono=/src/hono", "fastapi/fastapi=/src/fastapi"];
+    // Malformed, empty, flag-like, reserved/unsafe branch, control-char, unknown/mis-cased repo, or duplicate base_branches fail closed.
+    for (const badBranches of [
+      "honojs/hono=main",
+      [""],
+      ["honojs/hono"],
+      ["honojs/hono="],
+      ["honojs/hono=   "],
+      ["=main"],
+      ["noslash=main"],
+      ["--flag/repo=main"],
+      ["-flag/repo=main"],
+      ["owner/..=main"],
+      ["honojs/hono=FILL: branch"],
+      ["honojs/hono=-main"],
+      ["honojs/hono=--delete"],
+      ["honojs/hono=HEAD"],
+      ["honojs/hono=release/$&"],
+      ["honojs/hono=main$(id)"],
+      ["honojs/hono=main;echo"],
+      ["honojs/hono=main branch"],
+      ["honojs/hono=main..dev"],
+      ["honojs/hono=main@{0}"],
+      ["honojs/hono=@"],
+      ["honojs/hono=/main"],
+      ["honojs/hono=main/"],
+      ["honojs/hono=main.lock"],
+      ["honojs/hono=main\ndev"],
+      ["HonoJS/hono=main"],
+      ["other/repo=main"],
+      ["honojs/hono=main", "honojs/hono=develop"],
+    ]) {
+      expect(codes(withRunner({ sources: multiSources, base_branches: badBranches }))).toEqual(["E_LOOP_CONFIG"]);
+    }
+
+    // Malformed, empty, flag-like, control-char, unknown/mis-cased repo, or duplicate installs fail closed.
+    for (const badInstalls of [
+      "fastapi/fastapi=true",
+      [""],
+      ["fastapi/fastapi"],
+      ["fastapi/fastapi="],
+      ["fastapi/fastapi=   "],
+      ["=true"],
+      ["noslash=true"],
+      ["--install/repo=true"],
+      ["-flag/repo=true"],
+      ["owner/.=true"],
+      ["fastapi/fastapi=FILL: install cmd"],
+      ["fastapi/fastapi=true\necho hi"],
+      ["FastAPI/fastapi=true"],
+      ["other/repo=true"],
+      ["fastapi/fastapi=true", "fastapi/fastapi=uv sync --frozen"],
+    ]) {
+      expect(codes(withRunner({ sources: multiSources, installs: badInstalls }))).toEqual(["E_LOOP_CONFIG"]);
+    }
+
+    // Duplicate repos in sources and tests fail closed as well.
+    expect(codes(withRunner({ sources: ["garrytan/gstack=/src/a", "garrytan/gstack=/src/b"] }))).toEqual(["E_LOOP_CONFIG"]);
+    expect(codes(withRunner({ tests: ["garrytan/gstack=true", "garrytan/gstack=bun test"] }))).toEqual(["E_LOOP_CONFIG"]);
+  });
+
   test("the joint comparison matches models within each task, so a model missing the candidate cannot lift the delta", () => {
     const s = (model: string, arm: "best" | "candidate", task: string, value: number | null): ArmSession => ({ model, arm, task, trial: 1, value, failure: value === null ? "timeout" : null, opened: true, procedure: null, transcript: null, files: [] });
     const tasks = ["t1", "t2", "t3", "t4"];
