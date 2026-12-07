@@ -27,8 +27,10 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { canonical } from "../trial/cache.ts";
+import { GRADER_RUNTIMES, graderScript } from "./arms.ts";
+import type { GraderConfig } from "./loop.ts";
 
 export const DEFAULT_OVERNIGHT_CAP_USD = 150;
 export const DEFAULT_HOLDOUT_FRACTION = 0.3;
@@ -1524,6 +1526,13 @@ export function mergeGraderLockConfig(
       "grader lock materialized_dir conflict: policy pins " + p.materialized_dir + ", call passed " + o.materialized_dir,
     );
   }
+  const canonicalVerifierBin = (bin: string): string =>
+    bin.includes("/") || bin.includes("\\") ? safeCanonicalPath(resolve(cwd, bin)) : bin;
+  if (p.verifier_bin && o.verifier_bin && canonicalVerifierBin(p.verifier_bin) !== canonicalVerifierBin(o.verifier_bin)) {
+    throw new GraderLockError(
+      "grader lock verifier_bin conflict: policy pins " + p.verifier_bin + ", call passed " + o.verifier_bin,
+    );
+  }
   const policyCheckSource = p.check_source ?? true;
   if (policyCheckSource && o.check_source === false) {
     throw new GraderLockError("grader lock call override cannot weaken policy check_source from true to false");
@@ -1536,8 +1545,8 @@ export function mergeGraderLockConfig(
     ...(p.materialized_dir ?? o.materialized_dir
       ? { materialized_dir: p.materialized_dir ?? o.materialized_dir }
       : {}),
-    check_source: policyCheckSource && (o.check_source ?? true),
-    ...(o.verifier_bin ?? p.verifier_bin ? { verifier_bin: o.verifier_bin ?? p.verifier_bin } : {}),
+    check_source: o.check_source ?? policyCheckSource,
+    ...(p.verifier_bin ?? o.verifier_bin ? { verifier_bin: p.verifier_bin ?? o.verifier_bin } : {}),
   };
 }
 
@@ -1735,6 +1744,275 @@ export function verifyGraderLock(
   };
 }
 
+export interface BoundLockedGrader {
+  grader: Extract<GraderConfig, { kind: "command" }>;
+  scriptRelPosix: string;
+  materializedScript: string;
+  expectedSha256: string;
+  verifyBeforeGrade: () => void;
+}
+
+interface ParsedLockedFileEntry {
+  path: string;
+  sha256: string;
+  bytes: number;
+  mode: "0444" | "0555";
+}
+
+function computeGraderManifestDigest(files: readonly ParsedLockedFileEntry[]): string {
+  const body = [...files]
+    .sort((a, b) => a.path.localeCompare(b.path))
+    .map((f) => JSON.stringify([f.path, f.sha256, f.bytes, f.mode]))
+    .join("\n");
+  return sha256Hex(body);
+}
+
+function resolveRelPosixInsideRoot(rootDir: string, targetAbs: string): string | null {
+  const resolvedRoot = resolve(rootDir);
+  const rel = relative(resolvedRoot, targetAbs).replaceAll("\\", "/");
+  if (!rel || rel === "." || rel.startsWith("../") || rel === ".." || isAbsolute(rel)) return null;
+  if (existsSync(targetAbs)) {
+    const canonRoot = safeCanonicalPath(resolvedRoot);
+    const canonTarget = safeCanonicalPath(targetAbs);
+    const canonRel = relative(canonRoot, canonTarget).replaceAll("\\", "/");
+    if (!canonRel || canonRel === "." || canonRel.startsWith("../") || canonRel === ".." || isAbsolute(canonRel)) {
+      return null;
+    }
+  }
+  return rel;
+}
+
+/**
+ * Binds a configured command grader to its verified read-only materialized snapshot entry inside
+ * a gstack-eval-plan grader lock manifest, returning a rewritten command grader whose argv executes
+ * the immutable materialized copy instead of the mutable working-tree script.
+ * Fails closed with GraderLockError (E_GRADER_LOCK) if the grader is native, uncovered, mismatched,
+ * symlinked, writable, or tampered.
+ */
+export function bindLockedCommandGrader(
+  grader: GraderConfig,
+  verification: VerifiedGraderLock,
+  cwd: string = process.cwd(),
+): BoundLockedGrader {
+  if (grader.kind !== "command") {
+    throw new GraderLockError(
+      "grader_lock requires a command grader covered by the lock manifest; loop configures native grader " + grader.id,
+    );
+  }
+  const script = graderScript(grader.argv);
+  if (!script) {
+    throw new GraderLockError(
+      "command grader " + grader.id + " argv " + JSON.stringify(grader.argv) + " names no lockable script",
+    );
+  }
+  const scriptIndex = GRADER_RUNTIMES.includes(basename(grader.argv[0] ?? "")) ? 1 : 0;
+
+  let rawManifest: unknown;
+  try {
+    rawManifest = JSON.parse(readFileSync(verification.lock_path, "utf8"));
+  } catch (err) {
+    throw new GraderLockError(
+      "failed to read grader lock manifest " + verification.lock_path + ": " + ((err as Error)?.message ?? String(err)),
+    );
+  }
+  if (!rawManifest || typeof rawManifest !== "object" || Array.isArray(rawManifest)) {
+    throw new GraderLockError("grader lock manifest " + verification.lock_path + " must be a JSON object");
+  }
+  const manifest = rawManifest as Record<string, unknown>;
+  if (manifest.schema_version !== 1 || manifest.kind !== "gstack-eval-grader-lock") {
+    throw new GraderLockError(
+      "grader lock manifest " + verification.lock_path + " is not a schema_version 1 gstack-eval-grader-lock",
+    );
+  }
+  if (typeof manifest.manifest_sha256 !== "string" || !SHA256_HEX.test(manifest.manifest_sha256.toLowerCase())) {
+    throw new GraderLockError("grader lock manifest " + verification.lock_path + " has invalid manifest_sha256");
+  }
+  const manifestDigest = manifest.manifest_sha256.toLowerCase();
+  if (manifestDigest !== verification.lock_sha256) {
+    throw new GraderLockError(
+      "grader lock manifest digest " +
+        manifestDigest +
+        " does not match verified digest " +
+        verification.lock_sha256,
+    );
+  }
+  if (!Array.isArray(manifest.files) || manifest.files.length === 0) {
+    throw new GraderLockError("grader lock manifest " + verification.lock_path + " lists no locked files");
+  }
+  const lockedFiles: ParsedLockedFileEntry[] = [];
+  for (const item of manifest.files) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw new GraderLockError("grader lock manifest " + verification.lock_path + " contains a malformed file entry");
+    }
+    const rec = item as Record<string, unknown>;
+    if (
+      typeof rec.path !== "string" ||
+      !rec.path ||
+      rec.path.startsWith("/") ||
+      rec.path.includes("\\") ||
+      rec.path.split("/").some((seg) => !seg || seg === "." || seg === "..")
+    ) {
+      throw new GraderLockError("grader lock manifest has invalid locked file path: " + JSON.stringify(rec.path));
+    }
+    if (typeof rec.sha256 !== "string" || !SHA256_HEX.test(rec.sha256.toLowerCase())) {
+      throw new GraderLockError("grader lock manifest has invalid file sha256 for " + rec.path);
+    }
+    if (typeof rec.bytes !== "number" || !Number.isSafeInteger(rec.bytes) || rec.bytes < 0) {
+      throw new GraderLockError("grader lock manifest has invalid file bytes for " + rec.path);
+    }
+    if (rec.mode !== "0444" && rec.mode !== "0555") {
+      throw new GraderLockError("grader lock manifest has invalid file mode for " + rec.path);
+    }
+    lockedFiles.push({
+      path: rec.path,
+      sha256: rec.sha256.toLowerCase(),
+      bytes: rec.bytes,
+      mode: rec.mode,
+    });
+  }
+  const recomputedDigest = computeGraderManifestDigest(lockedFiles);
+  if (recomputedDigest !== verification.lock_sha256) {
+    throw new GraderLockError(
+      "grader lock manifest file list hashes to " +
+        recomputedDigest +
+        ", which does not match verified digest " +
+        verification.lock_sha256,
+    );
+  }
+
+  const manifestMatDir =
+    typeof manifest.materialized_dir === "string" && manifest.materialized_dir.trim()
+      ? resolve(dirname(verification.lock_path), manifest.materialized_dir.trim())
+      : null;
+  const verifiedMatDir = verification.materialized_dir ? resolve(cwd, verification.materialized_dir) : null;
+  if (verifiedMatDir && manifestMatDir && safeCanonicalPath(verifiedMatDir) !== safeCanonicalPath(manifestMatDir)) {
+    throw new GraderLockError(
+      "grader lock materialized_dir conflict between verification (" +
+        verifiedMatDir +
+        ") and manifest (" +
+        manifestMatDir +
+        ")",
+    );
+  }
+  const materializedDir = verifiedMatDir ?? manifestMatDir;
+  if (!materializedDir) {
+    throw new GraderLockError("grader lock does not specify a materialized_dir to execute");
+  }
+
+  const scriptAbs = resolve(cwd, script);
+  let scriptRelPosix = resolveRelPosixInsideRoot(cwd, scriptAbs);
+  if (!scriptRelPosix && typeof manifest.root === "string" && manifest.root.trim()) {
+    scriptRelPosix = resolveRelPosixInsideRoot(manifest.root.trim(), scriptAbs);
+  }
+  if (!scriptRelPosix) {
+    throw new GraderLockError(
+      "configured command grader script " + JSON.stringify(script) + " resolves outside the locked root",
+    );
+  }
+
+  const lockedEntry = lockedFiles.find((f) => f.path === scriptRelPosix);
+  if (!lockedEntry) {
+    throw new GraderLockError(
+      "grader lock manifest " +
+        verification.lock_path +
+        " does not cover configured command grader script " +
+        JSON.stringify(scriptRelPosix),
+    );
+  }
+  if (lockedEntry.sha256 !== grader.sha256.toLowerCase()) {
+    throw new GraderLockError(
+      "grader lock manifest sha256 for " +
+        JSON.stringify(scriptRelPosix) +
+        " (" +
+        lockedEntry.sha256 +
+        ") does not match loop grader.sha256 (" +
+        grader.sha256 +
+        ")",
+    );
+  }
+
+  const segments = scriptRelPosix.split("/");
+  const materializedScript = join(materializedDir, ...segments);
+  const expectedSha256 = lockedEntry.sha256;
+  const expectedBytes = lockedEntry.bytes;
+  const expectedMode = lockedEntry.mode;
+
+  const verifyBeforeGrade = (): void => {
+    let dirStat;
+    try {
+      dirStat = lstatSync(materializedDir);
+    } catch {
+      throw new GraderLockError("materialized grader directory is missing: " + materializedDir);
+    }
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      throw new GraderLockError("materialized grader directory must be a real directory (not a symlink): " + materializedDir);
+    }
+    if (process.platform !== "win32" && (dirStat.mode & 0o222) !== 0) {
+      throw new GraderLockError("materialized grader directory is writable (expected read-only): " + materializedDir);
+    }
+    let cur = materializedDir;
+    for (let i = 0; i < segments.length; i++) {
+      cur = join(cur, segments[i]!);
+      let st;
+      try {
+        st = lstatSync(cur);
+      } catch {
+        throw new GraderLockError("materialized grader path is missing: " + cur);
+      }
+      if (st.isSymbolicLink()) {
+        throw new GraderLockError("materialized grader path contains an unexpected symlink: " + cur);
+      }
+      const isLeaf = i === segments.length - 1;
+      if (!isLeaf) {
+        if (!st.isDirectory()) {
+          throw new GraderLockError("materialized grader parent path is not a directory: " + cur);
+        }
+        if (process.platform !== "win32" && (st.mode & 0o222) !== 0) {
+          throw new GraderLockError("materialized grader parent directory is writable: " + cur);
+        }
+      } else {
+        if (!st.isFile()) {
+          throw new GraderLockError("materialized grader script is not a regular file: " + cur);
+        }
+        if (process.platform !== "win32") {
+          if ((st.mode & 0o222) !== 0) {
+            throw new GraderLockError("materialized grader script is writable: " + cur);
+          }
+          const actualMode = (st.mode & 0o777).toString(8).padStart(4, "0");
+          if (actualMode !== expectedMode) {
+            throw new GraderLockError(
+              "materialized grader script mode " + actualMode + " does not match locked mode " + expectedMode,
+            );
+          }
+        }
+        if (st.size !== expectedBytes) {
+          throw new GraderLockError(
+            "materialized grader script size " + st.size + " does not match locked size " + expectedBytes,
+          );
+        }
+        const actualSha = createHash("sha256").update(readFileSync(cur)).digest("hex");
+        if (actualSha !== expectedSha256) {
+          throw new GraderLockError(
+            "materialized grader script sha256 " + actualSha + " does not match locked sha256 " + expectedSha256,
+          );
+        }
+      }
+    }
+  };
+
+  verifyBeforeGrade();
+
+  const boundArgv = [...grader.argv];
+  boundArgv[scriptIndex] = materializedScript;
+  return {
+    grader: { ...grader, argv: boundArgv },
+    scriptRelPosix,
+    materializedScript,
+    expectedSha256,
+    verifyBeforeGrade,
+  };
+}
+
 export interface GuardedHillclimbStepInput {
   budgetPath: string;
   stepId: string;
@@ -1751,6 +2029,8 @@ export interface GuardedHillclimbStepInput {
   graderLockExec?: GraderLockExec;
   /** Optional working directory for resolving relative grader lock paths (defaults to process.cwd()). */
   graderLockCwd?: string;
+  /** Optional hook run immediately after verifyGraderLock succeeds and before budget reservation (e.g. bind materialized grader). */
+  onGraderLockVerified?: (verified: VerifiedGraderLock) => void;
   execute: () => Promise<{ candidate: HillclimbMetrics; actualUsd: number }> | { candidate: HillclimbMetrics; actualUsd: number };
 }
 
@@ -1794,6 +2074,9 @@ export async function runGuardedHillclimbStep(input: GuardedHillclimbStepInput):
   const verifiedGraderLock = effectiveGraderLock
     ? verifyGraderLock(effectiveGraderLock, { exec: input.graderLockExec, cwd: graderLockCwd })
     : undefined;
+  if (verifiedGraderLock) {
+    input.onGraderLockVerified?.(verifiedGraderLock);
+  }
 
   withBudgetLock(input.budgetPath, () => {
     const loaded = loadOvernightBudget(input.budgetPath, input.templatePolicy.overnight_cap_usd);

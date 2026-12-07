@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gradeFile } from "../../scripts/workbench/review-units-grader-v2.ts";
@@ -36,8 +36,22 @@ const makeTemp = (label: string): string => {
   tempDirs.push(dir);
   return dir;
 };
+function unlockTree(path: string): void {
+  if (!existsSync(path)) return;
+  const st = lstatSync(path);
+  if (st.isSymbolicLink()) return;
+  if (st.isDirectory()) {
+    chmodSync(path, 0o700);
+    for (const name of readdirSync(path)) unlockTree(join(path, name));
+  } else if (st.isFile()) {
+    chmodSync(path, 0o600);
+  }
+}
 afterAll(() => {
-  for (const d of tempDirs) rmSync(d, { recursive: true, force: true });
+  for (const d of tempDirs) {
+    unlockTree(d);
+    rmSync(d, { recursive: true, force: true });
+  }
 });
 import { recordApproval } from "../../src/runner/ledger/ledger.ts";
 import type { ArmRequest, ArmRunner, ArmSession } from "../../src/workbench/arms.ts";
@@ -1817,7 +1831,8 @@ describe("immutable grader lock verification (gstack-eval-plan verify-grader, R1
       /conflicting lock_sha256/,
     );
 
-    // 5. mergeGraderLockConfig refuses conflicts and check_source weakening.
+    // 5. mergeGraderLockConfig refuses conflicts (including verifier_bin) and check_source weakening,
+    // while allowing explicit check_source strengthening (false -> true).
     expectGraderLockError(
       () =>
         mergeGraderLockConfig(
@@ -1834,16 +1849,115 @@ describe("immutable grader lock verification (gstack-eval-plan verify-grader, R1
         ),
       /expect_manifest_sha256 conflict/,
     );
+    expectGraderLockError(
+      () =>
+        mergeGraderLockConfig(
+          { lock_path: lockPath, verifier_bin: "/opt/gstack/bin/gstack-eval-plan" },
+          { lock_path: lockPath, verifier_bin: "/tmp/fake-verifier" },
+        ),
+      /verifier_bin conflict/,
+    );
+    const sameBinMerged = mergeGraderLockConfig(
+      { lock_path: lockPath, verifier_bin: "/opt/gstack/bin/gstack-eval-plan", check_source: false },
+      { lock_path: lockPath, verifier_bin: "/opt/gstack/bin/gstack-eval-plan", check_source: true },
+    );
+    expect(sameBinMerged?.verifier_bin).toBe("/opt/gstack/bin/gstack-eval-plan");
+    expect(sameBinMerged?.check_source).toBe(true);
+    const policyOnlyFalse = mergeGraderLockConfig(
+      { lock_path: lockPath, check_source: false },
+      { lock_path: lockPath },
+    );
+    expect(policyOnlyFalse?.check_source).toBe(false);
   });
 
-  test("runGuardedHillclimbStep and runHillclimbTry enforce grader lock before spend, skip on dry_run, and refuse tamper/mid-run swap/omission", async () => {
+  test("runGuardedHillclimbStep and runHillclimbTry bind and execute the materialized read-only grader snapshot and fail closed on drift, uncovered scripts, or tamper", async () => {
     const dir = makeTemp("verify-grader-ops");
     const record = join(dir, "record");
-    const lockPath = join(dir, "grader.lock.json");
     const templatePath = join(import.meta.dir, "../../src/workbench/templates/review-false-blocker-hillclimb.loop.json");
     const tpl = JSON.parse(readFileSync(templatePath, "utf8")) as Record<string, unknown> & {
       hillclimb: Record<string, unknown>;
     };
+
+    const relGrader = "scripts/mock-grader.ts";
+    const srcGraderAbs = join(dir, relGrader);
+    mkdirSync(join(dir, "scripts"), { recursive: true });
+    const lockedGraderCode = [
+      "#!/usr/bin/env bun",
+      'import { readFileSync, writeFileSync } from "node:fs";',
+      "const [inPath, outPath] = process.argv.slice(2);",
+      'const lines = readFileSync(inPath!, "utf8").split("\\n").filter((l) => l.trim());',
+      "const out = lines.map((l) => {",
+      "  const s = JSON.parse(l) as { model: string; arm: string; task: string; trial: number; value: number | null };",
+      "  return JSON.stringify({ model: s.model, arm: s.arm, task: s.task, trial: s.trial, value: s.value });",
+      "});",
+      'writeFileSync(outPath!, out.join("\\n") + "\\n");',
+    ].join("\n") + "\n";
+    writeFileSync(srcGraderAbs, lockedGraderCode);
+    const graderSha = sha256(lockedGraderCode);
+    const graderBytes = Buffer.byteLength(lockedGraderCode, "utf8");
+
+    const matDir = join(dir, "ro-grader");
+    const matScriptsDir = join(matDir, "scripts");
+    const matGraderAbs = join(matScriptsDir, "mock-grader.ts");
+    mkdirSync(matScriptsDir, { recursive: true });
+    writeFileSync(matGraderAbs, lockedGraderCode);
+    chmodSync(matGraderAbs, 0o444);
+    chmodSync(matScriptsDir, 0o555);
+    chmodSync(matDir, 0o555);
+
+    const lockedEntries = [{ path: relGrader, sha256: graderSha, bytes: graderBytes, mode: "0444" as const }];
+    const realManifestDigest = sha256(
+      lockedEntries.map((f) => JSON.stringify([f.path, f.sha256, f.bytes, f.mode])).join("\n"),
+    );
+    const lockPath = join(dir, "grader.lock.json");
+    writeFileSync(
+      lockPath,
+      JSON.stringify(
+        {
+          schema_version: 1,
+          kind: "gstack-eval-grader-lock",
+          created_at: "2026-12-07T00:00:00Z",
+          root: dir,
+          materialized_dir: matDir,
+          patterns: [relGrader],
+          file_count: 1,
+          manifest_sha256: realManifestDigest,
+          files: lockedEntries,
+        },
+        null,
+        2,
+      ) + "\n",
+    );
+
+    const otherMatDir = join(dir, "ro-other");
+    mkdirSync(join(otherMatDir, "scripts"), { recursive: true });
+    const otherCode = "// unrelated\n";
+    const otherPath = join(otherMatDir, "scripts", "other.ts");
+    writeFileSync(otherPath, otherCode);
+    chmodSync(otherPath, 0o444);
+    chmodSync(join(otherMatDir, "scripts"), 0o555);
+    chmodSync(otherMatDir, 0o555);
+    const otherEntries = [
+      { path: "scripts/other.ts", sha256: sha256(otherCode), bytes: Buffer.byteLength(otherCode, "utf8"), mode: "0444" as const },
+    ];
+    const otherManifestDigest = sha256(
+      otherEntries.map((f) => JSON.stringify([f.path, f.sha256, f.bytes, f.mode])).join("\n"),
+    );
+    const uncoveredLockPath = join(dir, "uncovered.lock.json");
+    writeFileSync(
+      uncoveredLockPath,
+      JSON.stringify({
+        schema_version: 1,
+        kind: "gstack-eval-grader-lock",
+        created_at: "2026-12-07T00:00:00Z",
+        root: dir,
+        materialized_dir: otherMatDir,
+        patterns: ["scripts/other.ts"],
+        file_count: 1,
+        manifest_sha256: otherManifestDigest,
+        files: otherEntries,
+      }),
+    );
 
     const units = Array.from({ length: 20 }, (_, i) => "garrytan/gstack#" + (4100 + i) + "@" + sha256("vg" + i).slice(0, 12));
     const split = lockHoldoutSplit(units, { holdoutFraction: 0.3, seed: "r152-grader-lock-seed" });
@@ -1852,22 +1966,33 @@ describe("immutable grader lock verification (gstack-eval-plan verify-grader, R1
       hillclimb: {
         ...tpl.hillclimb,
         split_seed: "r152-grader-lock-seed",
-        grader_lock: { lock_path: lockPath, expect_manifest_sha256: validManifest, check_source: true },
+        grader_lock: {
+          lock_path: lockPath,
+          materialized_dir: matDir,
+          expect_manifest_sha256: realManifestDigest,
+          check_source: true,
+        },
       },
     });
-    expect(policyWithLock.grader_lock?.expect_manifest_sha256).toBe(validManifest);
+    expect(policyWithLock.grader_lock?.expect_manifest_sha256).toBe(realManifestDigest);
 
-    // openLoop refuses malformed grader_lock with E_GRADER_LOCK.
     const baseCfg = loopConfig();
     const BASE_SHA = baseCfg.skill.base_sha;
     const CAND_SHA = "9".repeat(40);
     const PLAN = "tighten blocker bar|keep if recall holds|keep if ci_low > 0";
+    const commandGrader: LoopConfig["grader"] = {
+      kind: "command",
+      id: "mock-cmd-grader",
+      argv: ["bun", relGrader],
+      sha256: graderSha,
+    };
     const baseLoop = {
       ...loopConfig({
         loop_id: "hc-vglock-1",
         ledger: { item: "loop-hc-vglock-1" },
         models: [{ id: "m1", host: "claude" }],
         runner: { ...baseCfg.runner, units: split.devUnitIds } as LoopConfig["runner"],
+        grader: commandGrader,
         per_try_cap_usd: 35,
         session_allowance_usd: 3.5,
         smoke_session_usd: 1.0,
@@ -1885,17 +2010,13 @@ describe("immutable grader lock verification (gstack-eval-plan verify-grader, R1
       admission: "warn",
     });
 
-    const badLockCfgPath = join(dir, "bad-grader-lock.json");
-    writeFileSync(
-      badLockCfgPath,
-      JSON.stringify({
-        ...baseLoop,
-        hillclimb: { ...policyWithLock, grader_lock: { lock_path: "FILL: grader.lock.json" } },
-      }),
-    );
     const badErr: string[] = [];
     const baseOut: string[] = [];
     let runnerCalls = 0;
+    let mutateSourceDuringGrid = false;
+    let tamperMaterializedDuringGrid = false;
+    const executedGraderArgvs: string[][] = [];
+
     const fakeRunner: ArmRunner = {
       kind: "fake",
       pins: (m) => ({
@@ -1915,6 +2036,18 @@ describe("immutable grader lock verification (gstack-eval-plan verify-grader, R1
       plan: (req) => [["fake-run", req.dir]],
       async run(req: ArmRequest): Promise<ArmSession[]> {
         runnerCalls++;
+        if (mutateSourceDuringGrid && req.tasks.length > 1) {
+          writeFileSync(srcGraderAbs, 'throw new Error("working-tree grader must never execute under grader_lock");\n');
+        }
+        if (tamperMaterializedDuringGrid && req.tasks.length > 1) {
+          chmodSync(matDir, 0o700);
+          chmodSync(matScriptsDir, 0o700);
+          chmodSync(matGraderAbs, 0o600);
+          writeFileSync(matGraderAbs, "// tampered mid-grid\n");
+          chmodSync(matGraderAbs, 0o444);
+          chmodSync(matScriptsDir, 0o555);
+          chmodSync(matDir, 0o555);
+        }
         mkdirSync(req.dir, { recursive: true });
         const rows: object[] = [{ kind: "approval", id: "approval", usd_micros: req.lease.reserved_micros }];
         const sessions: ArmSession[] = [];
@@ -1952,11 +2085,88 @@ describe("immutable grader lock verification (gstack-eval-plan verify-grader, R1
       ledger: join(dir, "ledger.sqlite"),
       local: () => null,
       runner: () => fakeRunner,
+      exec: async (argv, opts) => {
+        executedGraderArgvs.push([...argv]);
+        const proc = Bun.spawn(argv, { cwd: opts.cwd, env: opts.env, stdout: "pipe", stderr: "pipe" });
+        return await proc.exited;
+      },
       out: (s) => baseOut.push(s),
       err: (s) => badErr.push(s),
     };
+
+    const badLockCfgPath = join(dir, "bad-grader-lock.json");
+    writeFileSync(
+      badLockCfgPath,
+      JSON.stringify({
+        ...baseLoop,
+        hillclimb: { ...policyWithLock, grader_lock: { lock_path: "FILL: grader.lock.json" } },
+      }),
+    );
     expect(openLoop(badLockCfgPath, join(dir, "loops"), deps)).toBe(2);
     expect(badErr.at(-1)).toContain("E_GRADER_LOCK");
+
+    const nativeLockCfgPath = join(dir, "native-grader-lock.json");
+    writeFileSync(
+      nativeLockCfgPath,
+      JSON.stringify({
+        ...baseLoop,
+        loop_id: "hc-vglock-native",
+        grader: { kind: "native", id: "native-1" },
+      }),
+    );
+    expect(openLoop(nativeLockCfgPath, join(dir, "loops"), deps)).toBe(2);
+    expect(badErr.at(-1)).toContain("E_GRADER_LOCK");
+
+    const uncoveredLoop = {
+      ...baseLoop,
+      loop_id: "hc-vglock-uncovered",
+      ledger: { item: "loop-hc-vglock-uncovered" },
+      hillclimb: {
+        ...policyWithLock,
+        grader_lock: {
+          lock_path: uncoveredLockPath,
+          materialized_dir: otherMatDir,
+          expect_manifest_sha256: otherManifestDigest,
+          check_source: false,
+        },
+      },
+    };
+    recordApproval(record, {
+      action: "init",
+      item: uncoveredLoop.ledger.item,
+      cap_micros: 150 * 1_000_000,
+      quotes: [uncoveredLoop.approval],
+      admission: "warn",
+    });
+    const uncoveredCfgPath = join(dir, "uncovered-loop.json");
+    writeFileSync(uncoveredCfgPath, JSON.stringify(uncoveredLoop));
+    expect(openLoop(uncoveredCfgPath, join(dir, "loops"), deps)).toBe(0);
+    const uncoveredLoopDir = join(dir, "loops", uncoveredLoop.skill.name, uncoveredLoop.loop_id);
+    const uncoveredRes = await runHillclimbTry(
+      uncoveredLoopDir,
+      {
+        tryArgs: { skill_sha: BASE_SHA, plan: "noise|sets floor|keep if delta > noise" },
+        holdoutLock: split.lock,
+        graderLockExec: () => ({
+          exitCode: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            status: "ok",
+            file_count: 1,
+            manifest_sha256: otherManifestDigest,
+            materialized_dir: otherMatDir,
+            violations: [],
+          }),
+          stderr: "",
+        }),
+      },
+      deps,
+    );
+    expect(uncoveredRes.exit).toBe(2);
+    expect(uncoveredRes.error).toContain("E_GRADER_LOCK");
+    expect(uncoveredRes.error).toContain("does not cover");
+    expect(runnerCalls).toBe(0);
+    expect(existsSync(join(uncoveredLoopDir, "hillclimb-budget.json"))).toBe(false);
 
     const cfgPath = join(dir, "loop.json");
     writeFileSync(cfgPath, JSON.stringify(baseLoop));
@@ -1964,7 +2174,6 @@ describe("immutable grader lock verification (gstack-eval-plan verify-grader, R1
     const loopDir = join(dir, "loops", baseLoop.skill.name, baseLoop.loop_id);
     const budgetPath = join(loopDir, "hillclimb-budget.json");
 
-    // 1. dry_run does NOT invoke live grader lock verifier.
     let verifierCalls = 0;
     let verifierTampered = true;
     const toggleExec: GraderLockExec = () => {
@@ -1976,15 +2185,23 @@ describe("immutable grader lock verification (gstack-eval-plan verify-grader, R1
             ok: false,
             status: "tampered",
             file_count: 1,
-            manifest_sha256: validManifest,
-            violations: [{ kind: "source_drift", path: "review-units-grader-v2.ts", detail: "drifted" }],
+            manifest_sha256: realManifestDigest,
+            materialized_dir: matDir,
+            violations: [{ kind: "source_drift", path: relGrader, detail: "drifted" }],
           }),
           stderr: "EVAL_GRADER_TAMPERED",
         };
       }
       return {
         exitCode: 0,
-        stdout: JSON.stringify({ ok: true, status: "ok", file_count: 1, manifest_sha256: validManifest, violations: [] }),
+        stdout: JSON.stringify({
+          ok: true,
+          status: "ok",
+          file_count: 1,
+          manifest_sha256: realManifestDigest,
+          materialized_dir: matDir,
+          violations: [],
+        }),
         stderr: "",
       };
     };
@@ -2002,7 +2219,6 @@ describe("immutable grader lock verification (gstack-eval-plan verify-grader, R1
     expect(verifierCalls).toBe(0);
     expect(runnerCalls).toBe(0);
 
-    // 2. Non-dry-run try 0 fails closed with E_GRADER_LOCK when grader is tampered/drifted (0 spend, 0 reserve, 0 runner calls).
     badErr.length = 0;
     const t0Tampered = await runHillclimbTry(
       loopDir,
@@ -2020,8 +2236,8 @@ describe("immutable grader lock verification (gstack-eval-plan verify-grader, R1
     expect(runnerCalls).toBe(0);
     expect(existsSync(budgetPath)).toBe(false);
 
-    // 3. Clean grader lock lets try 0 run and pins graderLockSha256 on disk in hillclimb-budget.json.
     verifierTampered = false;
+    mutateSourceDuringGrid = true;
     const t0Clean = await runHillclimbTry(
       loopDir,
       {
@@ -2031,13 +2247,17 @@ describe("immutable grader lock verification (gstack-eval-plan verify-grader, R1
       },
       deps,
     );
+    mutateSourceDuringGrid = false;
     expect(t0Clean.exit).toBe(0);
-    expect(t0Clean.graderLock?.lock_sha256).toBe(validManifest);
-    expect(loadOvernightBudget(budgetPath, 150).graderLockSha256).toBe(validManifest);
+    expect(t0Clean.graderLock?.lock_sha256).toBe(realManifestDigest);
+    expect(loadOvernightBudget(budgetPath, 150).graderLockSha256).toBe(realManifestDigest);
+    expect(executedGraderArgvs.length).toBe(1);
+    expect(executedGraderArgvs[0]![1]).toBe(matGraderAbs);
+    expect(executedGraderArgvs[0]![1]).not.toBe(relGrader);
+    writeFileSync(srcGraderAbs, lockedGraderCode);
     const spentAfterT0 = loadOvernightBudget(budgetPath, 150).spentUsd;
     const callsAfterT0 = runnerCalls;
 
-    // 4. Candidate try 1 fails closed with E_GRADER_LOCK if grader drifts mid-run (0 extra spend, 0 reservation leak, 0 runner calls).
     const best0: HillclimbMetrics = {
       primaryScore: 0.3133,
       recall: 0.3333,
@@ -2072,8 +2292,8 @@ describe("immutable grader lock verification (gstack-eval-plan verify-grader, R1
     expect(loadOvernightBudget(budgetPath, 150).spentUsd).toBe(spentAfterT0);
     expect(loadOvernightBudget(budgetPath, 150).activeReservedUsd).toBe(0);
 
-    // 5. Restoring clean grader lock allows candidate try 1 to succeed.
     verifierTampered = false;
+    mutateSourceDuringGrid = true;
     const t1Clean = await runHillclimbTry(
       loopDir,
       {
@@ -2087,11 +2307,36 @@ describe("immutable grader lock verification (gstack-eval-plan verify-grader, R1
       },
       deps,
     );
+    mutateSourceDuringGrid = false;
     expect(t1Clean.exit).toBe(0);
-    expect(t1Clean.graderLock?.lock_sha256).toBe(validManifest);
+    expect(t1Clean.graderLock?.lock_sha256).toBe(realManifestDigest);
     expect(t1Clean.guarded?.decision.action).toBe("keep");
+    expect(executedGraderArgvs.length).toBe(2);
+    expect(executedGraderArgvs[1]![1]).toBe(matGraderAbs);
+    writeFileSync(srcGraderAbs, lockedGraderCode);
 
-    // 6. runGuardedHillclimbStep refuses mid-run grader lock omission or manifest swap against pinned hillclimb-budget.json.
+    tamperMaterializedDuringGrid = true;
+    const CAND_SHA_2 = "8".repeat(40);
+    const t2MatTamper = await runHillclimbTry(
+      loopDir,
+      {
+        tryArgs: { skill_sha: CAND_SHA_2, plan: PLAN },
+        stepId: "vg-try-2-mat-tamper",
+        holdoutLock: split.lock,
+        diffSummary: { files: [{ path: "review/checklist.md", added: 3, deleted: 0 }], knobs: 1 },
+        best: candMetrics,
+        extractMetrics: () => candMetrics,
+        graderLockExec: toggleExec,
+      },
+      deps,
+    );
+    tamperMaterializedDuringGrid = false;
+    expect(t2MatTamper.exit).toBe(2);
+    expect(executedGraderArgvs.length).toBe(2);
+    const rowsAfterTamper = readLog(loopPaths(loopDir).log, loopPaths(loopDir).archive);
+    expect(rowsAfterTamper.at(-1)?.kind).toBe("incomplete");
+    expect(rowsAfterTamper.at(-1)?.code).toBe("E_GRADER_LOCK");
+
     const policyWithoutLock = parseHillclimbTemplate({
       ...tpl,
       hillclimb: { ...tpl.hillclimb, split_seed: "r152-grader-lock-seed" },
@@ -2138,5 +2383,194 @@ describe("immutable grader lock verification (gstack-eval-plan verify-grader, R1
       }),
     ).rejects.toThrow(/grader lock changed mid-run/);
     expect(omittedExecuted).toBe(false);
+  }, 30_000);
+
+  test("candidate-to-best promotion skips Codex models whose codex_arms candidate and best settings differ, and promotes only when identical", async () => {
+    const dir = makeTemp("codex-promotion-equiv");
+    const record = join(dir, "record");
+    const templatePath = join(import.meta.dir, "../../src/workbench/templates/review-false-blocker-hillclimb.loop.json");
+    const tpl = JSON.parse(readFileSync(templatePath, "utf8")) as Record<string, unknown> & {
+      hillclimb: Record<string, unknown>;
+    };
+    const units = Array.from({ length: 20 }, (_, i) => "garrytan/gstack#" + (4200 + i) + "@" + sha256("cx" + i).slice(0, 12));
+    const split = lockHoldoutSplit(units, { holdoutFraction: 0.3, seed: "r152-codex-equiv-seed" });
+    const policy = parseHillclimbTemplate({
+      ...tpl,
+      hillclimb: { ...tpl.hillclimb, split_seed: "r152-codex-equiv-seed", overnight_cap_usd: 150 },
+    });
+
+    const mkCodexSpec = (effort: string) => ({
+      effort,
+      hook_trust: false,
+      settings: {},
+      gstack_config: {},
+      switches: [],
+      install: null,
+      told_prefix: "$review",
+    });
+
+    const runScenario = async (label: string, candEffort: string, bestEffort: string) => {
+      const codexPath = join(dir, "codex-arms-" + label + ".json");
+      writeFileSync(
+        codexPath,
+        JSON.stringify({
+          schema_version: 1,
+          bin: null,
+          arms: {
+            none: { ...mkCodexSpec("low"), told_prefix: null },
+            best: mkCodexSpec(bestEffort),
+            candidate: mkCodexSpec(candEffort),
+          },
+        }),
+      );
+      const baseCfg = loopConfig();
+      const BASE_SHA = baseCfg.skill.base_sha;
+      const CAND_1 = "7".repeat(40);
+      const CAND_2 = "6".repeat(40);
+      const loop = {
+        ...loopConfig({
+          loop_id: "hc-cx-" + label,
+          ledger: { item: "loop-hc-cx-" + label },
+          models: [{ id: "gpt-6.2-sol", host: "codex" }],
+          runner: { ...baseCfg.runner, units: split.devUnitIds, codex_arms: codexPath } as LoopConfig["runner"],
+          per_try_cap_usd: 35,
+          session_allowance_usd: 3.5,
+          smoke_session_usd: 1.0,
+          baseline_seeding: "per-arm",
+          dev_slice: { tasks: split.devUnitIds, task_digests: split.lock.dev_unit_digests },
+          heldout_slice: { tasks: split.lock.holdout_count, task_digests: split.lock.holdout_unit_digests },
+        }),
+        hillclimb: policy,
+      };
+      recordApproval(record, {
+        action: "init",
+        item: loop.ledger.item,
+        cap_micros: 150 * 1_000_000,
+        quotes: [loop.approval],
+        admission: "warn",
+      });
+      const cfgPath = join(dir, "loop-" + label + ".json");
+      writeFileSync(cfgPath, JSON.stringify(loop));
+      const observedArmsPerTry: string[][] = [];
+      const runner: ArmRunner = {
+        kind: "fake-codex",
+        pins: (m) => ({
+          fixture_tree: "fixture-cx-" + label,
+          verifier: "v1",
+          image_digest: null,
+          recipe: "r1",
+          host_version: { host: m.host, codex_arms: codexPath },
+          adapter_sha256: "a1",
+          isolation: "none",
+          timeout_s: 60,
+          env_values: null,
+          policy: null,
+        }),
+        preflight: () => null,
+        route: (d) => ({ kind: "l1-ledger", ledger: join(d, "l1.jsonl") }),
+        plan: (req) => [["fake-codex", req.dir]],
+        async run(req: ArmRequest): Promise<ArmSession[]> {
+          if (req.tasks.length > 1) observedArmsPerTry.push(req.arms.map((a) => a.role));
+          mkdirSync(req.dir, { recursive: true });
+          const rows: object[] = [{ kind: "approval", id: "approval", usd_micros: req.lease.reserved_micros }];
+          const sessions: ArmSession[] = [];
+          for (const m of req.models) {
+            for (const a of req.arms) {
+              for (const [i, task] of req.tasks.entries()) {
+                for (let trial = 1; trial <= req.trials; trial++) {
+                  const id = [m.id, a.role, task, trial].join("/");
+                  rows.push({ kind: "reserve", id, usd_micros: 1_000_000 }, { kind: "settle", id, usd_micros: 200_000 });
+                  const transcript = join(req.dir, id.replaceAll("/", "_") + ".txt");
+                  writeFileSync(transcript, a.role === "none" ? "plain" : "opened; PROCEDURE ran");
+                  sessions.push({
+                    model: m.id,
+                    arm: a.role,
+                    task,
+                    trial,
+                    value: a.sha === CAND_1 || a.sha === CAND_2 ? (i < 10 ? 1 : 0) : i < 2 ? 1 : 0,
+                    failure: null,
+                    opened: a.role !== "none",
+                    procedure: null,
+                    transcript,
+                    files: [transcript],
+                  });
+                }
+              }
+            }
+          }
+          writeFileSync(join(req.dir, "l1.jsonl"), rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+          return sessions;
+        },
+      };
+      const deps: LoopDeps = {
+        root: dir,
+        record,
+        ledger: join(dir, "ledger-" + label + ".sqlite"),
+        local: () => null,
+        runner: () => runner,
+        out: () => {},
+        err: () => {},
+      };
+      expect(openLoop(cfgPath, join(dir, "loops"), deps)).toBe(0);
+      const loopDir = join(dir, "loops", loop.skill.name, loop.loop_id);
+      const t0 = await runHillclimbTry(
+        loopDir,
+        { tryArgs: { skill_sha: BASE_SHA, plan: "noise|sets floor|keep if delta > noise" }, holdoutLock: split.lock },
+        deps,
+      );
+      expect(t0.exit).toBe(0);
+
+      const best0: HillclimbMetrics = {
+        primaryScore: 0.31,
+        recall: 0.33,
+        falseBlockersPerPr: 0.63,
+        meanCostPerPrUsd: 2.9,
+        p95LatencyMs: 60_000,
+      };
+      const cand1: HillclimbMetrics = {
+        primaryScore: 0.45,
+        recall: 0.38,
+        falseBlockersPerPr: 0.18,
+        meanCostPerPrUsd: 2.8,
+        p95LatencyMs: 57_000,
+      };
+      const t1 = await runHillclimbTry(
+        loopDir,
+        {
+          tryArgs: { skill_sha: CAND_1, plan: "tighten|keep if recall holds|keep if ci_low > 0" },
+          stepId: "cx-" + label + "-1",
+          holdoutLock: split.lock,
+          diffSummary: { files: [{ path: "review/checklist.md", added: 4, deleted: 0 }], knobs: 1 },
+          best: best0,
+          extractMetrics: () => cand1,
+        },
+        deps,
+      );
+      expect(t1.exit).toBe(0);
+      expect(t1.guarded?.decision.action).toBe("keep");
+
+      const t2 = await runHillclimbTry(
+        loopDir,
+        {
+          tryArgs: { skill_sha: CAND_2, plan: "tighten2|keep if recall holds|keep if ci_low > 0" },
+          stepId: "cx-" + label + "-2",
+          holdoutLock: split.lock,
+          diffSummary: { files: [{ path: "review/checklist.md", added: 2, deleted: 0 }], knobs: 1 },
+          best: cand1,
+          extractMetrics: () => ({ ...cand1, primaryScore: 0.46, falseBlockersPerPr: 0.15 }),
+        },
+        deps,
+      );
+      expect(t2.exit).toBe(0);
+      return { try2Arms: observedArmsPerTry.at(-1) ?? [] };
+    };
+
+    const diffRoles = await runScenario("diff", "high", "medium");
+    expect(diffRoles.try2Arms).toContain("best");
+    expect(diffRoles.try2Arms).toContain("candidate");
+
+    const sameRoles = await runScenario("same", "high", "high");
+    expect(sameRoles.try2Arms).not.toContain("best");
+    expect(sameRoles.try2Arms).toContain("candidate");
   }, 30_000);
 });

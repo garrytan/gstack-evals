@@ -489,7 +489,7 @@ export function canonicalJson(value: unknown): string {
   return JSON.stringify(String(value));
 }
 
-type HeaderContext = "none" | "http" | "raw";
+type HeaderContext = "none" | "headers_suffix" | "http" | "raw";
 
 interface ScrubOptions {
   headerContext: HeaderContext;
@@ -501,7 +501,6 @@ interface ScrubOptions {
 const HTTP_HEADER_BAG_KEY =
   /^(?:headers|(?:raw[_-]?)?(?:request|response|req|res|http|fetch|init|extra|default|custom|proxy|client|server|upstream|downstream|incoming|outgoing|forwarded|common)[_-]?headers|raw[_-]?headers)$/;
 const RAW_HEADERS_KEY = /^raw[_-]?(?:(?:request|response|req|res|http)[_-]?)?headers$/;
-const HAR_HEADER_ALLOWED_KEYS = new Set(["name", "value", "comment"]);
 
 function normalizeContainerKey(key: string): string {
   return key.trim().replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase();
@@ -512,6 +511,7 @@ function headerContextForKey(key: string): HeaderContext {
   if (!norm) return "none";
   if (RAW_HEADERS_KEY.test(norm)) return "raw";
   if (HTTP_HEADER_BAG_KEY.test(norm)) return "http";
+  if (norm.endsWith("headers")) return "headers_suffix";
   return "none";
 }
 
@@ -519,12 +519,10 @@ function isHeaderTupleArray(value: readonly unknown[]): value is ReadonlyArray<r
   return value.length > 0 && value.every((item) => Array.isArray(item) && item.length === 2 && typeof item[0] === "string");
 }
 
-function isHarHeaderObject(value: unknown): value is Record<string, unknown> & { name: string; value: unknown } {
+function hasHarHeaderNameValue(value: unknown): value is Record<string, unknown> & { name: string; value: unknown } {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const obj = value as Record<string, unknown>;
-  if (typeof obj.name !== "string" || !Object.hasOwn(obj, "value")) return false;
-  const keys = Object.keys(obj);
-  return keys.length >= 2 && keys.every((k) => HAR_HEADER_ALLOWED_KEYS.has(k));
+  return typeof obj.name === "string" && Object.hasOwn(obj, "value");
 }
 
 function isPureHarHeaderArray(
@@ -532,7 +530,7 @@ function isPureHarHeaderArray(
 ): value is ReadonlyArray<Record<string, unknown> & { name: string; value: unknown }> {
   return (
     value.length > 0 &&
-    value.every((item) => isHarHeaderObject(item) && Object.keys(item).every((k) => k === "name" || k === "value"))
+    value.every((item) => hasHarHeaderNameValue(item) && Object.keys(item).every((k) => k === "name" || k === "value"))
   );
 }
 
@@ -750,8 +748,15 @@ function scrubValueTracked(
   }
   if (Array.isArray(value)) {
     const arr: readonly unknown[] = value;
-    const inHeaderBag = opts.headerContext !== "none";
-    if (opts.headerContext === "raw") {
+    const isHttpBag = opts.headerContext === "http" || opts.headerContext === "raw";
+    const scrubHeaderItems = opts.headerContext !== "none";
+    const isFlatPairSeq =
+      arr.length >= 2 &&
+      ((opts.headerContext === "raw" &&
+        typeof arr[0] === "string" &&
+        arr.every((item) => item === null || typeof item !== "object")) ||
+        (opts.headerContext === "http" && arr.every((item) => typeof item === "string")));
+    if (isHttpBag && isFlatPairSeq) {
       if (opts.canonicalize && isRawHeaderPairArray(arr)) {
         const pairs: Array<[string, string]> = [];
         for (let i = 0; i < arr.length; i += 2) {
@@ -759,42 +764,40 @@ function scrubValueTracked(
         }
         return normalizeHeaderEntries(pairs, opts.sortQueryParams, opts.canonicalize);
       }
-      if (arr.length >= 2 && typeof arr[0] === "string") {
-        let changed = false;
-        const out: unknown[] = [];
-        let i = 0;
-        while (i < arr.length) {
-          if (i + 1 < arr.length && typeof arr[i] === "string") {
-            const name = arr[i] as string;
-            const rawVal = arr[i + 1];
-            if (isSensitiveKey(name)) {
-              changed = true;
-              i += 2;
-              continue;
-            }
-            const scrubbedVal = scrubValueTracked(rawVal, {
-              headerContext: "none",
-              canonicalize: opts.canonicalize,
-              sortQueryParams: opts.sortQueryParams,
-            });
-            if (scrubbedVal.changed) changed = true;
-            out.push(name, scrubbedVal.value);
+      let changed = false;
+      const out: unknown[] = [];
+      let i = 0;
+      while (i < arr.length) {
+        if (i + 1 < arr.length && typeof arr[i] === "string") {
+          const name = arr[i] as string;
+          const rawVal = arr[i + 1];
+          if (isSensitiveKey(name)) {
+            changed = true;
             i += 2;
             continue;
           }
-          const trailing = scrubValueTracked(arr[i], {
+          const scrubbedVal = scrubValueTracked(rawVal, {
             headerContext: "none",
             canonicalize: opts.canonicalize,
             sortQueryParams: opts.sortQueryParams,
           });
-          if (trailing.changed) changed = true;
-          out.push(trailing.value);
-          i += 1;
+          if (scrubbedVal.changed) changed = true;
+          out.push(name, scrubbedVal.value);
+          i += 2;
+          continue;
         }
-        return { value: out, changed };
+        const trailing = scrubValueTracked(arr[i], {
+          headerContext: "none",
+          canonicalize: opts.canonicalize,
+          sortQueryParams: opts.sortQueryParams,
+        });
+        if (trailing.changed) changed = true;
+        out.push(trailing.value);
+        i += 1;
       }
+      return { value: out, changed };
     }
-    if (inHeaderBag && opts.canonicalize) {
+    if (isHttpBag && opts.canonicalize) {
       if (isHeaderTupleArray(arr)) {
         return normalizeHeaderEntries(arr, opts.sortQueryParams, opts.canonicalize);
       }
@@ -809,11 +812,17 @@ function scrubValueTracked(
     let changed = false;
     const items: unknown[] = [];
     for (const item of arr) {
-      if (inHeaderBag && Array.isArray(item) && item.length === 2 && typeof item[0] === "string" && isSensitiveKey(item[0])) {
+      if (
+        scrubHeaderItems &&
+        Array.isArray(item) &&
+        item.length === 2 &&
+        typeof item[0] === "string" &&
+        isSensitiveKey(item[0])
+      ) {
         changed = true;
         continue;
       }
-      if (inHeaderBag && isHarHeaderObject(item) && isSensitiveKey(item.name)) {
+      if (scrubHeaderItems && hasHarHeaderNameValue(item) && isSensitiveKey(item.name)) {
         changed = true;
         continue;
       }
@@ -829,7 +838,7 @@ function scrubValueTracked(
   }
   if (typeof value === "object") {
     const src = value as Record<string, unknown>;
-    if (opts.canonicalize && opts.headerContext !== "none") {
+    if (opts.canonicalize && (opts.headerContext === "http" || opts.headerContext === "raw")) {
       return normalizeHeaderEntries(Object.entries(src), opts.sortQueryParams, opts.canonicalize);
     }
     const pairs: Array<[string, unknown]> = [];
@@ -889,7 +898,7 @@ function iterHeaderPairs(headers: VcrHeadersInput | undefined): Array<[string, s
     for (const pair of headers) {
       if (Array.isArray(pair) && pair.length >= 2) {
         out.push([String(pair[0]), String(pair[1])]);
-      } else if (isHarHeaderObject(pair)) {
+      } else if (hasHarHeaderNameValue(pair)) {
         out.push([pair.name, String(pair.value)]);
       }
     }

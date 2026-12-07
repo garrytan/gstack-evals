@@ -27,11 +27,13 @@ import type { LocalLedger } from "../runner/ledger/local.ts";
 import { usd } from "../runner/ledger/money.ts";
 import { LedgerError, type Quote } from "../runner/ledger/record.ts";
 import { createSpend, type SpendLease } from "../runner/spend.ts";
+import { canonical } from "../trial/cache.ts";
 import { archiveRun } from "./archive.ts";
 import { armKey, exposed, grade, graderKey, graderPinProblem, h2hRunner, l1Runner, smokeCellProblems, readCachedArm, reviewUnitsRunner, RunnerCapStop, UnsettledRun, writeCachedArm, type ArmRunner, type ArmSession, type Exec } from "./arms.ts";
 import {
   assertHoldoutUntouched,
   assertOvernightBudget,
+  bindLockedCommandGrader,
   checkSingleKnobDiff,
   GraderLockError,
   HillclimbGuardError,
@@ -46,6 +48,7 @@ import {
   toSingleKnobOptions,
   verifyGraderLock,
   withBudgetLock,
+  type BoundLockedGrader,
   type DiffSummary,
   type GraderLockConfig,
   type GraderLockExec,
@@ -138,6 +141,14 @@ export function openLoop(configPath: string, root: string, deps: LoopDeps): numb
   if (hasHillclimbBlock(config)) {
     try {
       const policy = parseHillclimbTemplate(config);
+      if (policy.grader_lock && config.grader.kind !== "command") {
+        return fail(
+          deps,
+          "E_GRADER_LOCK",
+          "hillclimb.grader_lock requires a command grader whose script is covered by the lock manifest; loop configures native grader " +
+            config.grader.id,
+        );
+      }
       const capMicros = Math.round(policy.overnight_cap_usd * 1_000_000);
       if (frozen.try_worst_micros > capMicros) {
         return fail(deps, "E_HILLCLIMB_GUARD", "try worst case " + usd(frozen.try_worst_micros) + " exceeds hillclimb overnight cap $" + policy.overnight_cap_usd.toFixed(2));
@@ -366,12 +377,43 @@ interface HillclimbTryCapture {
   promoteCandidateToBest?: () => void;
 }
 
+function canPromoteCandidateToBest(
+  c: LoopConfig,
+  model: LoopConfig["models"][number],
+  root: string,
+): boolean {
+  if (c.runner.kind !== "review-units") return false;
+  if (model.host === "claude") return true;
+  if (model.host !== "codex" || !c.runner.codex_arms) return false;
+  try {
+    const parsed = JSON.parse(readFileSync(resolve(root, c.runner.codex_arms), "utf8")) as {
+      arms?: Record<string, unknown>;
+    };
+    const candSpec = parsed?.arms?.candidate;
+    const bestSpec = parsed?.arms?.best;
+    if (
+      !candSpec ||
+      typeof candSpec !== "object" ||
+      Array.isArray(candSpec) ||
+      !bestSpec ||
+      typeof bestSpec !== "object" ||
+      Array.isArray(bestSpec)
+    ) {
+      return false;
+    }
+    return canonical(candSpec) === canonical(bestSpec);
+  } catch {
+    return false;
+  }
+}
+
 async function runTryLocked(
   dir: string,
   a: TryArgs,
   deps: LoopDeps,
   hillclimbGuarded: boolean,
   hillclimbCapture?: HillclimbTryCapture,
+  lockedGrader?: BoundLockedGrader,
 ): Promise<number> {
   const s = load(dir, deps);
   if (typeof s === "number") return s;
@@ -402,7 +444,8 @@ async function runTryLocked(
   const plan = parsed.plan;
 
   const runner = resolveRunner(c, deps);
-  const pinProblem = runner.preflight?.() || graderPinProblem(c.grader, deps.root);
+  const effectiveGrader = lockedGrader?.grader ?? c.grader;
+  const pinProblem = runner.preflight?.() || graderPinProblem(effectiveGrader, deps.root);
   if (pinProblem) return fail(deps, "E_TRY_PIN", pinProblem);
   const portProblem = runner.busy?.();
   if (portProblem) return fail(deps, "E_LEDGER_PORT_BUSY", portProblem);
@@ -627,7 +670,15 @@ async function runTryLocked(
     }
     stage = "grade";
     pastDeadline("grade");
-    const all = await grade(c.grader, [...fresh, ...[...cached.values()].flat()], join(tryDir, "grade"), { root: deps.root, ...(deps.exec ? { exec: deps.exec } : {}), ...(deps.env ? { env: deps.env } : {}), deadline_ms: deadline });
+    if (lockedGrader) {
+      try {
+        lockedGrader.verifyBeforeGrade();
+      } catch (err) {
+        if (err instanceof GraderLockError) throw new Stop(err.code, 2, err.reason);
+        throw err;
+      }
+    }
+    const all = await grade(effectiveGrader, [...fresh, ...[...cached.values()].flat()], join(tryDir, "grade"), { root: deps.root, ...(deps.exec ? { exec: deps.exec } : {}), ...(deps.env ? { env: deps.env } : {}), deadline_ms: deadline });
     pastDeadline("the end of grading");
     const scored = new Map<string, number>();
     for (const x of all) {
@@ -686,6 +737,7 @@ async function runTryLocked(
     if (pendingHillclimb && hillclimbCapture && roles.includes("best")) {
       const promotable: Array<{ key: ReturnType<typeof armKey>; modelId: string; sessions: ArmSession[] }> = [];
       for (const m of c.models) {
+        if (!canPromoteCandidateToBest(c, m, deps.root)) continue;
         const own = fresh.filter((x) => x.model === m.id && x.arm === "candidate");
         const complete =
           own.length === c.dev_slice.tasks.length * c.trials_per_task &&
@@ -718,7 +770,7 @@ async function runTryLocked(
       keeps, dev_looks: s.looks + 1, best_after: outcome === "keep" && !pendingHillclimb ? a.skill_sha : s.best,
       ...(pendingHillclimb ? { hillclimb_pending: true } : {}),
       paid_micros: paid, meter_usd: null, leases, wall_s: Math.round((now().getTime() - started.getTime()) / 1000),
-      archive_manifest: archived.digest, grader_key: graderKey(c.grader, c.runner.evals_sha), next_action: a.next_action ?? null,
+      archive_manifest: archived.digest, grader_key: graderKey(effectiveGrader, c.runner.evals_sha), next_action: a.next_action ?? null,
     }, now());
     deps.out("try " + s.next.n + ": " + outcome + "; " + models.map((x) => x.model + " delta " + x.comparison.delta.toFixed(3) + (x.comparison.ci95 ? " [" + x.comparison.ci95.map((v) => v.toFixed(3)).join(", ") + "]" : "") + ", candidate exposure " + (x.exposure.candidate ?? "n/a")).join("; ") + "; paid " + usd(paid) + "; row " + row.seq);
     return 0;
@@ -941,6 +993,12 @@ export async function runHillclimbTry(
 
     const paths = loopPaths(dir);
     const effectiveGraderLock = mergeGraderLockConfig(templatePolicy.grader_lock, args.graderLock, deps.root);
+    if (effectiveGraderLock && s.config.grader.kind !== "command") {
+      throw new GraderLockError(
+        "grader_lock requires a command grader whose script is covered by the lock manifest; loop configures native grader " +
+          s.config.grader.id,
+      );
+    }
     const tryCapMicros = Math.round(s.config.per_try_cap_usd * 1_000_000);
     let stepWorstMicros = s.next.aa
       ? (s.frozen.seeding_worst_micros ?? s.frozen.try_worst_micros)
@@ -1024,6 +1082,9 @@ export async function runHillclimbTry(
       const verifiedGraderLock = effectiveGraderLock
         ? verifyGraderLock(effectiveGraderLock, { exec: args.graderLockExec, cwd: deps.root })
         : undefined;
+      const lockedGrader = verifiedGraderLock
+        ? bindLockedCommandGrader(s.config.grader, verifiedGraderLock, deps.root)
+        : undefined;
       withBudgetLock(budgetPath, () => {
         const loaded = loadOvernightBudget(budgetPath, templatePolicy.overnight_cap_usd);
         if (loaded.holdoutLockSha256 && loaded.holdoutLockSha256 !== lock.lock_sha256) {
@@ -1056,7 +1117,7 @@ export async function runHillclimbTry(
 
       let tryExit: number;
       try {
-        tryExit = await runTryLocked(dir, args.tryArgs, deps, true);
+        tryExit = await runTryLocked(dir, args.tryArgs, deps, true, undefined, lockedGrader);
       } catch (e) {
         reconcileFailedReservation();
         throw e;
@@ -1113,6 +1174,7 @@ export async function runHillclimbTry(
     let resultRow: LogRow | null = null;
     let tryExitLogged = false;
     let executeEntered = false;
+    let lockedGrader: BoundLockedGrader | undefined;
     const hillclimbCapture: HillclimbTryCapture = {};
     let guarded: GuardedHillclimbStepResult;
     try {
@@ -1129,9 +1191,12 @@ export async function runHillclimbTry(
         ...(effectiveGraderLock ? { graderLock: effectiveGraderLock } : {}),
         ...(args.graderLockExec ? { graderLockExec: args.graderLockExec } : {}),
         graderLockCwd: deps.root,
+        onGraderLockVerified: (verified) => {
+          lockedGrader = bindLockedCommandGrader(s.config.grader, verified, deps.root);
+        },
         execute: async () => {
           executeEntered = true;
-          const tryExit = await runTryLocked(dir, args.tryArgs, deps, true, hillclimbCapture);
+          const tryExit = await runTryLocked(dir, args.tryArgs, deps, true, hillclimbCapture, lockedGrader);
           if (tryExit !== 0) {
             tryExitLogged = true;
             throw new Stop("E_TRY_INCOMPLETE", tryExit === 10 ? 10 : 2, "try " + s.next.n + " exited " + tryExit);
