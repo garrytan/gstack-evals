@@ -1058,5 +1058,60 @@ describe("deterministic VCR cassette record and replay", () => {
     for (const secret of [sentTok, cachedCookie, flatAuth, flatKey, extHarSecret]) {
       expect(disk).not.toContain(secret);
     }
+
+    // 4. Complete HTTP header lines inside headers[] must NOT be misparsed as flat name/value pairs.
+    const lineSecret = "synth-header-line-secret-906";
+    const lineCookieSecret = "synth-header-line-cookie-907";
+    const headerLinesInput = {
+      headers: [
+        "Authorization: Bearer " + lineSecret,
+        "Accept: application/json",
+        "Cookie: sid=" + lineCookieSecret,
+      ],
+    };
+    const scrubbedLines = scrubSecrets(headerLinesInput) as Record<string, unknown>;
+    expect(JSON.stringify(scrubbedLines)).not.toContain(lineSecret);
+    expect(JSON.stringify(scrubbedLines)).not.toContain(lineCookieSecret);
+    expect(scrubbedLines.headers).toEqual([
+      "Authorization: [REDACTED]",
+      "Accept: application/json",
+      "Cookie: [REDACTED]",
+    ]);
+    const normLines = normalizeVcrRequest(headerLinesInput) as Record<string, unknown>;
+    expect(JSON.stringify(normLines)).not.toContain(lineSecret);
+    expect(JSON.stringify(normLines)).not.toContain(lineCookieSecret);
+    expect(normLines.headers).toEqual([
+      "Authorization: [REDACTED]",
+      "Accept: application/json",
+      "Cookie: [REDACTED]",
+    ]);
+
+    // 5. A structured item inside rawHeaders must NOT disable pair scrubbing for intact pairs in the same array.
+    const rawMixedOpaque = "synth-raw-mixed-opaque-908";
+    const rawMixedTuple = "synth-raw-mixed-tuple-909";
+    const rawMixedCookie = "synth-raw-mixed-cookie-910";
+    const mixedRawInput = {
+      rawHeaders: [
+        { meta: 1 },
+        "Authorization",
+        rawMixedOpaque,
+        "Content-Type",
+        "application/json",
+        ["X-API-Key", rawMixedTuple],
+        "Cookie",
+        "sid=" + rawMixedCookie,
+      ],
+    };
+    const scrubbedMixedRaw = scrubSecrets(mixedRawInput) as Record<string, unknown>;
+    expect(JSON.stringify(scrubbedMixedRaw)).not.toContain(rawMixedOpaque);
+    expect(JSON.stringify(scrubbedMixedRaw)).not.toContain(rawMixedTuple);
+    expect(JSON.stringify(scrubbedMixedRaw)).not.toContain(rawMixedCookie);
+    expect(scrubbedMixedRaw.rawHeaders).toEqual([{ meta: 1 }, "Content-Type", "application/json"]);
+
+    const normMixedRaw = normalizeVcrRequest(mixedRawInput) as Record<string, unknown>;
+    expect(JSON.stringify(normMixedRaw)).not.toContain(rawMixedOpaque);
+    expect(JSON.stringify(normMixedRaw)).not.toContain(rawMixedTuple);
+    expect(JSON.stringify(normMixedRaw)).not.toContain(rawMixedCookie);
+    expect(normMixedRaw.rawHeaders).toEqual([{ meta: 1 }, "Content-Type", "application/json"]);
   });
 });

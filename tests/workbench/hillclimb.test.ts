@@ -7,6 +7,7 @@ import { gradeFile } from "../../scripts/workbench/review-units-grader-v2.ts";
 import {
   assertHoldoutUntouched,
   assertOvernightBudget,
+  bindLockedCommandGrader,
   checkSingleKnobDiff,
   createOvernightBudget,
   decideHillclimbStep,
@@ -2573,4 +2574,78 @@ describe("immutable grader lock verification (gstack-eval-plan verify-grader, R1
     expect(sameRoles.try2Arms).not.toContain("best");
     expect(sameRoles.try2Arms).toContain("candidate");
   }, 30_000);
+
+  test("bindLockedCommandGrader resolves subdirectory manifest.root first and verifyBeforeGrade checks all helper files in the locked snapshot", () => {
+    const repoRoot = makeTemp("grader-subdir-multifile");
+    const subRoot = join(repoRoot, "scripts", "workbench");
+    mkdirSync(subRoot, { recursive: true });
+    const entrySrc = 'import { score } from "./helper.ts";\nconsole.log(score());\n';
+    const helperSrc = "export const score = () => 1;\n";
+    writeFileSync(join(subRoot, "g.ts"), entrySrc);
+    writeFileSync(join(subRoot, "helper.ts"), helperSrc);
+
+    const roDir = join(repoRoot, "ro-sub");
+    mkdirSync(roDir, { recursive: true });
+    const roEntry = join(roDir, "g.ts");
+    const roHelper = join(roDir, "helper.ts");
+    writeFileSync(roEntry, entrySrc);
+    writeFileSync(roHelper, helperSrc);
+    chmodSync(roEntry, 0o444);
+    chmodSync(roHelper, 0o444);
+    chmodSync(roDir, 0o555);
+
+    const files = [
+      { path: "g.ts", sha256: sha256(entrySrc), bytes: Buffer.byteLength(entrySrc, "utf8"), mode: "0444" as const },
+      { path: "helper.ts", sha256: sha256(helperSrc), bytes: Buffer.byteLength(helperSrc, "utf8"), mode: "0444" as const },
+    ];
+    const manifestSha = sha256(files.map((f) => JSON.stringify([f.path, f.sha256, f.bytes, f.mode])).join("\n"));
+    const lockPath = join(repoRoot, "subdir.lock.json");
+    writeFileSync(
+      lockPath,
+      JSON.stringify({
+        schema_version: 1,
+        kind: "gstack-eval-grader-lock",
+        created_at: "2026-12-07T00:00:00Z",
+        root: subRoot,
+        materialized_dir: roDir,
+        patterns: ["g.ts", "helper.ts"],
+        file_count: 2,
+        manifest_sha256: manifestSha,
+        files,
+      }),
+    );
+
+    const bound = bindLockedCommandGrader(
+      { kind: "command", id: "sub-grader", argv: ["bun", "scripts/workbench/g.ts"], sha256: sha256(entrySrc) },
+      {
+        status: "ok",
+        lock_sha256: manifestSha,
+        manifest_sha256: manifestSha,
+        file_count: 2,
+        lock_path: lockPath,
+        materialized_dir: roDir,
+      },
+      repoRoot,
+    );
+    expect(bound.scriptRelPosix).toBe("g.ts");
+    expect(bound.materializedScript).toBe(roEntry);
+    expect(bound.grader.argv).toEqual(["bun", roEntry]);
+    expect(() => bound.verifyBeforeGrade()).not.toThrow();
+
+    chmodSync(roDir, 0o700);
+    chmodSync(roHelper, 0o600);
+    writeFileSync(roHelper, "export const score = () => 999;\n");
+    chmodSync(roHelper, 0o444);
+    chmodSync(roDir, 0o555);
+    expectGraderLockError(() => bound.verifyBeforeGrade(), /helper\.ts/);
+
+    chmodSync(roDir, 0o700);
+    chmodSync(roHelper, 0o600);
+    writeFileSync(roHelper, helperSrc);
+    chmodSync(roHelper, 0o444);
+    writeFileSync(join(roDir, "injected.ts"), "// extra\n");
+    chmodSync(join(roDir, "injected.ts"), 0o444);
+    chmodSync(roDir, 0o555);
+    expectGraderLockError(() => bound.verifyBeforeGrade(), /unlisted file/);
+  });
 });

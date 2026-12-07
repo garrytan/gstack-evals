@@ -20,6 +20,7 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   renameSync,
@@ -1899,18 +1900,27 @@ export function bindLockedCommandGrader(
     throw new GraderLockError("grader lock does not specify a materialized_dir to execute");
   }
 
-  const scriptAbs = resolve(cwd, script);
-  let scriptRelPosix = resolveRelPosixInsideRoot(cwd, scriptAbs);
-  if (!scriptRelPosix && typeof manifest.root === "string" && manifest.root.trim()) {
-    scriptRelPosix = resolveRelPosixInsideRoot(manifest.root.trim(), scriptAbs);
+  const lockedByPath = new Map<string, ParsedLockedFileEntry>();
+  for (const entry of lockedFiles) {
+    if (lockedByPath.has(entry.path)) {
+      throw new GraderLockError("grader lock manifest contains duplicate file path: " + entry.path);
+    }
+    lockedByPath.set(entry.path, entry);
   }
+
+  const scriptAbs = resolve(cwd, script);
+  const manifestRoot =
+    typeof manifest.root === "string" && manifest.root.trim() ? resolve(cwd, manifest.root.trim()) : null;
+  const scriptRelPosix = manifestRoot
+    ? resolveRelPosixInsideRoot(manifestRoot, scriptAbs)
+    : resolveRelPosixInsideRoot(cwd, scriptAbs);
   if (!scriptRelPosix) {
     throw new GraderLockError(
       "configured command grader script " + JSON.stringify(script) + " resolves outside the locked root",
     );
   }
 
-  const lockedEntry = lockedFiles.find((f) => f.path === scriptRelPosix);
+  const lockedEntry = lockedByPath.get(scriptRelPosix);
   if (!lockedEntry) {
     throw new GraderLockError(
       "grader lock manifest " +
@@ -1934,8 +1944,6 @@ export function bindLockedCommandGrader(
   const segments = scriptRelPosix.split("/");
   const materializedScript = join(materializedDir, ...segments);
   const expectedSha256 = lockedEntry.sha256;
-  const expectedBytes = lockedEntry.bytes;
-  const expectedMode = lockedEntry.mode;
 
   const verifyBeforeGrade = (): void => {
     let dirStat;
@@ -1950,53 +1958,78 @@ export function bindLockedCommandGrader(
     if (process.platform !== "win32" && (dirStat.mode & 0o222) !== 0) {
       throw new GraderLockError("materialized grader directory is writable (expected read-only): " + materializedDir);
     }
-    let cur = materializedDir;
-    for (let i = 0; i < segments.length; i++) {
-      cur = join(cur, segments[i]!);
-      let st;
-      try {
-        st = lstatSync(cur);
-      } catch {
-        throw new GraderLockError("materialized grader path is missing: " + cur);
-      }
-      if (st.isSymbolicLink()) {
-        throw new GraderLockError("materialized grader path contains an unexpected symlink: " + cur);
-      }
-      const isLeaf = i === segments.length - 1;
-      if (!isLeaf) {
-        if (!st.isDirectory()) {
-          throw new GraderLockError("materialized grader parent path is not a directory: " + cur);
+
+    const observedFiles: ParsedLockedFileEntry[] = [];
+    const visited = new Set<string>();
+    const walk = (absDir: string, relPrefix: string): void => {
+      const names = readdirSync(absDir).sort((a, b) => a.localeCompare(b));
+      for (const name of names) {
+        const abs = join(absDir, name);
+        const rel = relPrefix ? relPrefix + "/" + name : name;
+        const st = lstatSync(abs);
+        if (st.isSymbolicLink()) {
+          throw new GraderLockError("materialized grader snapshot contains an unexpected symlink: " + rel);
         }
-        if (process.platform !== "win32" && (st.mode & 0o222) !== 0) {
-          throw new GraderLockError("materialized grader parent directory is writable: " + cur);
+        if (st.isDirectory()) {
+          if (process.platform !== "win32" && (st.mode & 0o222) !== 0) {
+            throw new GraderLockError("materialized grader directory is writable: " + rel);
+          }
+          walk(abs, rel);
+          continue;
         }
-      } else {
         if (!st.isFile()) {
-          throw new GraderLockError("materialized grader script is not a regular file: " + cur);
+          throw new GraderLockError("materialized grader snapshot contains an unexpected entry: " + rel);
+        }
+        const expected = lockedByPath.get(rel);
+        if (!expected) {
+          throw new GraderLockError("materialized grader snapshot contains an unlisted file: " + rel);
         }
         if (process.platform !== "win32") {
           if ((st.mode & 0o222) !== 0) {
-            throw new GraderLockError("materialized grader script is writable: " + cur);
+            throw new GraderLockError("materialized grader file is writable: " + rel);
           }
           const actualMode = (st.mode & 0o777).toString(8).padStart(4, "0");
-          if (actualMode !== expectedMode) {
+          if (actualMode !== expected.mode) {
             throw new GraderLockError(
-              "materialized grader script mode " + actualMode + " does not match locked mode " + expectedMode,
+              "materialized grader file " + rel + " mode " + actualMode + " does not match locked mode " + expected.mode,
             );
           }
         }
-        if (st.size !== expectedBytes) {
+        if (st.size !== expected.bytes) {
           throw new GraderLockError(
-            "materialized grader script size " + st.size + " does not match locked size " + expectedBytes,
+            "materialized grader file " + rel + " size " + st.size + " does not match locked size " + expected.bytes,
           );
         }
-        const actualSha = createHash("sha256").update(readFileSync(cur)).digest("hex");
-        if (actualSha !== expectedSha256) {
+        const actualSha = createHash("sha256").update(readFileSync(abs)).digest("hex");
+        if (actualSha !== expected.sha256) {
           throw new GraderLockError(
-            "materialized grader script sha256 " + actualSha + " does not match locked sha256 " + expectedSha256,
+            "materialized grader file " + rel + " sha256 " + actualSha + " does not match locked sha256 " + expected.sha256,
           );
         }
+        visited.add(rel);
+        observedFiles.push({
+          path: rel,
+          sha256: actualSha,
+          bytes: st.size,
+          mode: expected.mode,
+        });
       }
+    };
+    walk(materializedDir, "");
+
+    for (const entry of lockedFiles) {
+      if (!visited.has(entry.path)) {
+        throw new GraderLockError("materialized grader file is missing: " + entry.path);
+      }
+    }
+    const observedDigest = computeGraderManifestDigest(observedFiles);
+    if (observedDigest !== verification.lock_sha256) {
+      throw new GraderLockError(
+        "materialized grader snapshot digest " +
+          observedDigest +
+          " does not match verified digest " +
+          verification.lock_sha256,
+      );
     }
   };
 

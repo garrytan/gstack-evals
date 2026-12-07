@@ -534,8 +534,27 @@ function isPureHarHeaderArray(
   );
 }
 
+const HTTP_HEADER_FIELD_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+function isValidHeaderFieldName(value: unknown): value is string {
+  return typeof value === "string" && HTTP_HEADER_FIELD_NAME.test(value.trim());
+}
+
+function isFlatHeaderPairNames(arr: readonly string[]): boolean {
+  if (arr.length < 2) return false;
+  for (let i = 0; i + 1 < arr.length; i += 2) {
+    if (!isValidHeaderFieldName(arr[i])) return false;
+  }
+  return true;
+}
+
 function isRawHeaderPairArray(value: readonly unknown[]): value is readonly string[] {
-  return value.length >= 2 && value.length % 2 === 0 && value.every((item) => typeof item === "string");
+  return (
+    value.length >= 2 &&
+    value.length % 2 === 0 &&
+    value.every((item) => typeof item === "string") &&
+    isFlatHeaderPairNames(value as readonly string[])
+  );
 }
 
 function normalizeHeaderEntries(
@@ -750,25 +769,19 @@ function scrubValueTracked(
     const arr: readonly unknown[] = value;
     const isHttpBag = opts.headerContext === "http" || opts.headerContext === "raw";
     const scrubHeaderItems = opts.headerContext !== "none";
-    const isFlatPairSeq =
-      arr.length >= 2 &&
-      ((opts.headerContext === "raw" &&
-        typeof arr[0] === "string" &&
-        arr.every((item) => item === null || typeof item !== "object")) ||
-        (opts.headerContext === "http" && arr.every((item) => typeof item === "string")));
-    if (isHttpBag && isFlatPairSeq) {
-      if (opts.canonicalize && isRawHeaderPairArray(arr)) {
-        const pairs: Array<[string, string]> = [];
-        for (let i = 0; i < arr.length; i += 2) {
-          pairs.push([arr[i]!, arr[i + 1]!]);
-        }
-        return normalizeHeaderEntries(pairs, opts.sortQueryParams, opts.canonicalize);
+    if (isHttpBag && opts.canonicalize && isRawHeaderPairArray(arr)) {
+      const pairs: Array<[string, string]> = [];
+      for (let i = 0; i < arr.length; i += 2) {
+        pairs.push([arr[i]!, arr[i + 1]!]);
       }
+      return normalizeHeaderEntries(pairs, opts.sortQueryParams, opts.canonicalize);
+    }
+    if (opts.headerContext === "http" && arr.length >= 2 && arr.every((item) => typeof item === "string") && isFlatHeaderPairNames(arr as readonly string[])) {
       let changed = false;
       const out: unknown[] = [];
       let i = 0;
       while (i < arr.length) {
-        if (i + 1 < arr.length && typeof arr[i] === "string") {
+        if (i + 1 < arr.length && isValidHeaderFieldName(arr[i])) {
           const name = arr[i] as string;
           const rawVal = arr[i + 1];
           if (isSensitiveKey(name)) {
@@ -793,6 +806,65 @@ function scrubValueTracked(
         });
         if (trailing.changed) changed = true;
         out.push(trailing.value);
+        i += 1;
+      }
+      return { value: out, changed };
+    }
+    if (opts.headerContext === "raw") {
+      if (opts.canonicalize) {
+        if (isHeaderTupleArray(arr)) {
+          return normalizeHeaderEntries(arr, opts.sortQueryParams, opts.canonicalize);
+        }
+        if (isPureHarHeaderArray(arr)) {
+          return normalizeHeaderEntries(
+            arr.map((h) => [h.name, h.value] as const),
+            opts.sortQueryParams,
+            opts.canonicalize,
+          );
+        }
+      }
+      let changed = false;
+      const out: unknown[] = [];
+      let i = 0;
+      while (i < arr.length) {
+        const cur = arr[i];
+        if (Array.isArray(cur) && cur.length === 2 && typeof cur[0] === "string" && isSensitiveKey(cur[0])) {
+          changed = true;
+          i += 1;
+          continue;
+        }
+        if (hasHarHeaderNameValue(cur) && isSensitiveKey(cur.name)) {
+          changed = true;
+          i += 1;
+          continue;
+        }
+        if (i + 1 < arr.length && isValidHeaderFieldName(cur)) {
+          const next = arr[i + 1];
+          if (isSensitiveKey(cur)) {
+            changed = true;
+            i += 2;
+            continue;
+          }
+          const nextIsStructured = next !== null && typeof next === "object";
+          if (!nextIsStructured) {
+            const scrubbedVal = scrubValueTracked(next, {
+              headerContext: "none",
+              canonicalize: opts.canonicalize,
+              sortQueryParams: opts.sortQueryParams,
+            });
+            if (scrubbedVal.changed) changed = true;
+            out.push(cur, scrubbedVal.value);
+            i += 2;
+            continue;
+          }
+        }
+        const child = scrubValueTracked(cur, {
+          headerContext: "none",
+          canonicalize: opts.canonicalize,
+          sortQueryParams: opts.sortQueryParams,
+        });
+        if (child.changed) changed = true;
+        out.push(child.value);
         i += 1;
       }
       return { value: out, changed };
@@ -889,7 +961,7 @@ function iterHeaderPairs(headers: VcrHeadersInput | undefined): Array<[string, s
   }
   if (Array.isArray(headers)) {
     const out: Array<[string, string]> = [];
-    if (headers.length >= 2 && headers.every((x) => typeof x === "string")) {
+    if (headers.length >= 2 && headers.every((x) => typeof x === "string") && isFlatHeaderPairNames(headers)) {
       for (let i = 0; i + 1 < headers.length; i += 2) {
         out.push([headers[i]!, headers[i + 1]!]);
       }
