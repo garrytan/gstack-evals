@@ -13,8 +13,8 @@ links:
   - src/runner/pricing/prices.ts
   - src/runner/stats/paired.ts
 attachments:
-  - 24114ea559e045552e92fe74aa8a19596f3a82ae863fc7b925d22dd9db838e01  eval-plan.md
-  - c5ed79ea3fcbffb3e4ce3eea853f16bac0531ecf9ff56fbac3f12face2cdb021  prereg.json
+  - c3a2857ef0f6efab64a55ac58bc50d13e49d55fcf39525c952c959ecf15651bb  eval-plan.md
+  - bbc75f63c446b6509528a785cf4d9df855478b16eda09e9ebfccbcb7a2f2a1c2  prereg.json
   - feb23dde19478a7fab2314487b853b5ac9b740e78a32622bd5be52898120a667  stage0-run.json
 ---
 
@@ -55,7 +55,7 @@ Evaluate each model strictly unpooled in fixed order (**FIX-METHOD -> WIN -> LOS
 
 - **Tier 1 primary (standalone reference conformance, locked):** Read-only locked via `gstack-eval-plan verify-grader --materialize`. Primary `tier1_independent_pass_pow_3` scores strictly standalone checks (Playwright E2E interactivity, zero console/page errors, zero desktop/mobile overflow, and independent CIEDE2000 Delta-E, font-family, border-radius, and `body_ink` role checks without importing `gstack-design-measure` or `gstack-design-lint`). Because Arm 1 can query reference tokens during generation, Tier 1 proves deterministic spec conformance while Tier 2 blind Astra (+ human check) is required to prove visual craft. Reports **rep 1** and **`pass^3`** (**540 counted subject sessions** = 30 briefs x 3 models x 2 arms x 3 attempts); `gstack-design-measure check` and `gstack-design-lint --render` blocking counts are non-gating diagnostics.
 - **Tier 2 primary (cross-family blind vision judge):** `openai/gpt-6.2-astra` (`/v1/responses`, direct `OPENAI_API_KEY`, priced via `src/runner/pricing/prices.ts` `usageCost()` including `cache_write_tokens`) running `--bineval` binary YES/NO rubric with automatic `(A,B)`/`(B,A)` swap (flips collapse to `"can't tell"`) on desktop `1280x800` renders (**540 judge calls** = 270 pairs x 2 orders). **Primary axis:** `overall` preference; **secondary diagnostic axes:** `visual_hierarchy` and `reference_fidelity`.
-- **Pre-spend gate integrity lock and hand-check:** No paid pilot or counted row starts until the 33-brief SHA-256 manifest, keyless `gstack-eval-plan selftest --order both` (33/33 gold pass, 0/33 broken/slop decoy pass), and same-arm A/A noise-floor preflight (`gstack-eval-plan aa-noise --mode sessions --mdd-pct 26`) emit passing receipts. Before scaling past the pilot, manually audit 5 real pilot sessions across arms/models against Tier-1 grader verdicts to catch false negatives.
+- **Pre-spend gate integrity lock and hand-check:** No paid pilot or counted row starts until the 33-brief SHA-256 manifest, keyless `gstack-eval-plan selftest --order both` (33/33 gold pass, 0/33 broken/slop decoy pass), and same-arm A/A noise-floor preflight (`gstack-eval-plan aa-noise --mode sessions --mdd 0.26` on 0/1 binary brief scores, 26pp absolute) emit passing receipts. Before scaling past the pilot, manually audit 5 real pilot sessions across arms/models against Tier-1 grader verdicts to catch false negatives.
 - **Human ground-truth sanity check:** Before publishing any taste WIN, sample **5 non-cant_tell blind desktop pairs per winning model** (sub-seeds from `4013584718`) via `blind-ab-picker` (`<choice-id>: 1A 2T 3B 4A 5B`).
 
 ## Judge check

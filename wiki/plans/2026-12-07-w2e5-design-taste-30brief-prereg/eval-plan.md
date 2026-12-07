@@ -98,7 +98,7 @@ run: stage0-run.json
 Pre-spend execution lock: no paid pilot or counted row may start until the 33-brief corpus SHA-256 manifest and all three receipts exist and pass at harness build time before row 1:
 - Grader lock via gstack-eval-plan verify-grader --materialize pinning read-only standalone grader scripts and all 33 briefs/references/gold/decoys by SHA-256.
 - Keyless gate selftest via gstack-eval-plan selftest --order both confirming 33/33 gold pass and 0/33 broken/slop decoy pass.
-- Same-arm A/A noise-floor preflight via gstack-eval-plan aa-noise --mode sessions --mdd-pct 26 verifying repeated same-arm session jitter and judge-swap noise sit strictly below the 26pp exact McNemar MDD floor.
+- Same-arm A/A noise-floor preflight via gstack-eval-plan aa-noise --mode sessions --mdd 0.26 (on 0/1 binary brief scores; 0.26 = 26pp absolute) verifying repeated same-arm session jitter and judge-swap noise sit strictly below the 26pp exact McNemar MDD floor.
 
 ## Decoys
 
@@ -107,7 +107,7 @@ Every one of the 33 held-out briefs (3 pilot + 30 counted) pairs a reference-fai
 ## Stop rules
 
 - Binding hard caps: $15 joint R111 pilot API cap and $650 total reserve-inclusive paid API cap ($0 VM); stop immediately on budget_exhausted.
-- No paid pilot or counted row starts before the 33-brief corpus digest, grader-lock, selftest (33/33 vs 0/33), and aa-noise (--mdd-pct 26) receipts pass.
+- No paid pilot or counted row starts before the 33-brief corpus digest, grader-lock, selftest (33/33 vs 0/33), and aa-noise (--mdd 0.26 on 0/1 scores) receipts pass.
 - Pilot fails if any model has > 0 truncations, > 0 grader defects, < 80% Arm-1 activation on pinned 180f3d54, unreconciled pricing, or unresolved discrepancies in the 5-session hand-check audit.
 - Judge calibration fails if full 102-pair kappa < 0.6, > 15% cant_tell drop, directional arm/model bias fails audit, or panel misses anchor-pass (< 9/10).
 - Interim N=15 net harm (<= -3 net Tier-1 pass^3 briefs -> LOSS) or dual-endpoint futility (conditional power < 10% -> NULL) halts that model arm only.

@@ -170,7 +170,7 @@
     "tier1_deterministic": {
       "grader_lock_command": "gstack-eval-plan verify-grader --materialize",
       "selftest_command": "gstack-eval-plan selftest --order both",
-      "aa_noise_command": "gstack-eval-plan aa-noise --mode sessions --mdd-pct 26",
+      "aa_noise_command": "gstack-eval-plan aa-noise --mode sessions --mdd 0.26 (on 0/1 binary brief scores; 0.26 = 26 percentage points absolute)",
       "pre_spend_gate_requirement": "No paid pilot or counted row may start until grader lock, selftest, and aa-noise JSON receipts exist and pass.",
       "primary_independent_checks": [
         "independent Playwright E2E interactivity",
