@@ -942,24 +942,6 @@ describe("review-units runner preflight flags (GST-4361)", () => {
     };
     expect(reviewUnitsRunner(collisionBranchCfg as never, { root: REPO_ROOT, checkout: goodCheckout }).preflight!()).toMatch(/collides with generated PR head ref/);
 
-    // reviewUnitsRunner.run records each unit's tree_sha256 from units.json on returned sessions.
-    const treeOutDir = scratch();
-    const treeExec: Exec = async (argv) => {
-      const out = argv[argv.indexOf("--out") + 1]!;
-      mkdirSync(out, { recursive: true });
-      writeFileSync(join(out, "units.json"), JSON.stringify({ units: [{ id: "t1", task: "hono-4001-11111111", tree_sha256: "a".repeat(64) }] }));
-      writeFileSync(join(out, "cells.ndjson"), JSON.stringify({ cell: { model: "claude-opus-5-5", arm: "candidate", unit: "t1", pass: 1 }, record: { opened: true, check: true, termination: { kind: "completed" } } }) + "\n");
-      return 0;
-    };
-    const [treeSess] = await reviewUnitsRunner(base as never, { root: "/repo", exec: treeExec }).run({
-      ...request(treeOutDir, base),
-      arms: [{ role: "candidate", sha: SHA(1) }],
-      models: [base.models[0]!],
-      tasks: ["t1"],
-      trials: 1,
-    });
-    expect(treeSess!.tree_sha256).toBe("a".repeat(64));
-
     settleLease(recordDir, local, open.lease_id);
     } finally {
       local.close();

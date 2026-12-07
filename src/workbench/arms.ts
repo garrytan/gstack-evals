@@ -53,8 +53,6 @@ export interface ArmSession {
   outcome_class?: H2hOutcome;
   /** Exposure markers matched for this session (diagnostic metadata). */
   exposure_markers?: string[];
-  /** Built unit tree digest from review-units units.json, when recorded, so cached arms refuse drifted dependency trees. */
-  tree_sha256?: string;
   /** Raw outputs to archive. */
   files: string[];
 }
@@ -457,20 +455,17 @@ export function reviewUnitsRunner(c: LoopConfig & { runner: ReviewUnitsRunnerCon
         const journal = journalEntries(out);
         if (code !== 0) throw new (code === CAP_STOP_EXIT || existsSync(capStopFile(out)) ? RunnerCapStop : Error)("review-units exited " + code + (journal.length ? " after journaling " + journal.length + " session(s); a stopped grid is incomplete, and its outputs stay in " + out : " with no session journaled") + "; see " + log);
         const unitsFile = join(out, "units.json");
-        const unitMeta = existsSync(unitsFile) ? ((JSON.parse(readFileSync(unitsFile, "utf8")) as { units?: { id: string; task: string; tree_sha256?: string }[] }).units ?? []) : [];
-        const taskDir = new Map(unitMeta.map((u) => [u.id, u.task]));
-        const treeSha = new Map(unitMeta.flatMap((u) => (typeof u.tree_sha256 === "string" && u.tree_sha256 ? [[u.id, u.tree_sha256]] : [])));
+        const taskDir = new Map(existsSync(unitsFile) ? (JSON.parse(readFileSync(unitsFile, "utf8")) as { units: { id: string; task: string }[] }).units.map((u) => [u.id, u.task]) : []);
         for (const e of journal) {
           const role = e.cell.arm as ArmRole;
           const failure = reviewFailure(e.record, { codexAllowanceStops: e.codex?.allowance_stops });
           const task = taskDir.get(e.cell.unit);
-          const treeDigest = treeSha.get(e.cell.unit);
           const transcript = task === undefined ? null : join(sessionDir(out, e.cell.model, e.cell.arm, task, e.cell.pass), "host", "transcript.ndjson");
           const kept = transcript !== null && existsSync(transcript) ? transcript : null;
           const refused = e.cost?.refused ?? 0;
           const kind = (e.parse as { kind?: string } | undefined)?.kind;
           const gap = kind === "malformed" || kind === "incomplete" ? kind : null;
-          sessions.push({ model: e.cell.model, arm: role, task: e.cell.unit, trial: e.cell.pass, value: failure === null || failure === "arm_failure" ? (e.record.check === null ? null : e.record.check ? 1 : 0) : null, failure, opened: e.record.opened, procedure: null, transcript: kept, ...(treeDigest ? { tree_sha256: treeDigest } : {}), ...(refused > 0 ? { refused } : {}), ...(gap ? { gap } : {}), files: [join(out, "cells.ndjson"), ...(existsSync(unitsFile) ? [unitsFile] : []), ...(kept ? [kept] : [])] });
+          sessions.push({ model: e.cell.model, arm: role, task: e.cell.unit, trial: e.cell.pass, value: failure === null || failure === "arm_failure" ? (e.record.check === null ? null : e.record.check ? 1 : 0) : null, failure, opened: e.record.opened, procedure: null, transcript: kept, ...(refused > 0 ? { refused } : {}), ...(gap ? { gap } : {}), files: [join(out, "cells.ndjson"), ...(existsSync(unitsFile) ? [unitsFile] : []), ...(kept ? [kept] : [])] });
         }
       }
       return sessions;
