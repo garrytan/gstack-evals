@@ -139,7 +139,18 @@ export interface VcrRequest {
   accept_datetime?: string | null;
 }
 
-export type VcrHeadersInput = Record<string, string> | Headers | readonly (readonly [string, string])[];
+export interface VcrHarHeader {
+  readonly name: string;
+  readonly value: string;
+  readonly comment?: string;
+}
+
+export type VcrHeadersInput =
+  | Record<string, string>
+  | Headers
+  | readonly (readonly [string, string])[]
+  | readonly VcrHarHeader[]
+  | readonly string[];
 
 export interface VcrResponse {
   status: number;
@@ -478,21 +489,78 @@ export function canonicalJson(value: unknown): string {
   return JSON.stringify(String(value));
 }
 
-const NON_HEADER_COUNT_KEY = /^(?:num|count|total)[-_]?headers$/;
+type HeaderContext = "none" | "headers_suffix" | "http" | "raw";
 
-function isHeaderContainerKey(key: string): boolean {
-  const lower = key.trim().toLowerCase();
-  if (!lower || NON_HEADER_COUNT_KEY.test(lower)) return false;
-  return lower === "headers" || lower.endsWith("_headers") || lower.endsWith("-headers") || lower.endsWith("headers");
+interface ScrubOptions {
+  headerContext: HeaderContext;
+  /** True during normalizeVcrRequest (canonicalize HTTP header bags and sort query params); false during scrubSecrets (scrub in place without reshaping response bodies). */
+  canonicalize: boolean;
+  sortQueryParams: boolean;
+}
+
+const HTTP_HEADER_BAG_KEY =
+  /^(?:headers|(?:raw[_-]?)?(?:request|response|req|res|http|fetch|init|extra|default|custom|proxy|client|server|upstream|downstream|incoming|outgoing|forwarded|common)[_-]?headers|raw[_-]?headers)$/;
+const RAW_HEADERS_KEY = /^raw[_-]?(?:(?:request|response|req|res|http)[_-]?)?headers$/;
+
+function normalizeContainerKey(key: string): string {
+  return key.trim().replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase();
+}
+
+function headerContextForKey(key: string): HeaderContext {
+  const norm = normalizeContainerKey(key);
+  if (!norm) return "none";
+  if (RAW_HEADERS_KEY.test(norm)) return "raw";
+  if (HTTP_HEADER_BAG_KEY.test(norm)) return "http";
+  if (norm.endsWith("headers")) return "headers_suffix";
+  return "none";
 }
 
 function isHeaderTupleArray(value: readonly unknown[]): value is ReadonlyArray<readonly [string, unknown]> {
   return value.length > 0 && value.every((item) => Array.isArray(item) && item.length === 2 && typeof item[0] === "string");
 }
 
+function hasHarHeaderNameValue(value: unknown): value is Record<string, unknown> & { name: string; value: unknown } {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const obj = value as Record<string, unknown>;
+  return typeof obj.name === "string" && Object.hasOwn(obj, "value");
+}
+
+function isPureHarHeaderArray(
+  value: readonly unknown[],
+): value is ReadonlyArray<Record<string, unknown> & { name: string; value: unknown }> {
+  return (
+    value.length > 0 &&
+    value.every((item) => hasHarHeaderNameValue(item) && Object.keys(item).every((k) => k === "name" || k === "value"))
+  );
+}
+
+const HTTP_HEADER_FIELD_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+function isValidHeaderFieldName(value: unknown): value is string {
+  return typeof value === "string" && HTTP_HEADER_FIELD_NAME.test(value.trim());
+}
+
+function isFlatHeaderPairNames(arr: readonly string[]): boolean {
+  if (arr.length < 2) return false;
+  for (let i = 0; i + 1 < arr.length; i += 2) {
+    if (!isValidHeaderFieldName(arr[i])) return false;
+  }
+  return true;
+}
+
+function isRawHeaderPairArray(value: readonly unknown[]): value is readonly string[] {
+  return (
+    value.length >= 2 &&
+    value.length % 2 === 0 &&
+    value.every((item) => typeof item === "string") &&
+    isFlatHeaderPairNames(value as readonly string[])
+  );
+}
+
 function normalizeHeaderEntries(
   entries: Iterable<readonly [string, unknown]>,
   sortQueryParams: boolean,
+  canonicalize: boolean,
 ): { value: Record<string, unknown>; changed: boolean } {
   const acc = new Map<string, unknown>();
   let changed = false;
@@ -506,7 +574,7 @@ function normalizeHeaderEntries(
     const child =
       typeof rawVal === "string"
         ? scrubStringValue(rawVal, sortQueryParams)
-        : scrubValueTracked(rawVal, { lowercaseKeys: false, sortQueryParams });
+        : scrubValueTracked(rawVal, { headerContext: "none", canonicalize, sortQueryParams });
     if (child.changed) changed = true;
     if (acc.has(key)) {
       const prev = acc.get(key);
@@ -619,7 +687,11 @@ function scrubStringValue(value: string, sortQueryParams: boolean): { value: str
     try {
       const parsed = parseJsonPreservingLargeInts(trimmed);
       if (parsed && typeof parsed === "object") {
-        const scrubbed = scrubValueTracked(parsed, { lowercaseKeys: false, sortQueryParams });
+        const scrubbed = scrubValueTracked(parsed, {
+          headerContext: "none",
+          canonicalize: sortQueryParams,
+          sortQueryParams,
+        });
         if (scrubbed.changed || sortQueryParams) {
           return {
             value: stringifyPreservingRawNumbers(scrubbed.value),
@@ -660,7 +732,7 @@ function scrubStringValue(value: string, sortQueryParams: boolean): { value: str
 
 function scrubValueTracked(
   value: unknown,
-  opts: { lowercaseKeys: boolean; sortQueryParams: boolean },
+  opts: ScrubOptions,
 ): { value: unknown; changed: boolean } {
   if (value instanceof RawJsonNumber) return { value, changed: false };
   if (value === null || value === undefined) return { value: null, changed: false };
@@ -672,37 +744,165 @@ function scrubValueTracked(
     return scrubStringValue(value.toString(), opts.sortQueryParams);
   }
   if (value instanceof Headers) {
-    return normalizeHeaderEntries(value.entries(), opts.sortQueryParams);
+    return normalizeHeaderEntries(value.entries(), opts.sortQueryParams, opts.canonicalize);
   }
   if (value instanceof URLSearchParams) {
     const kept: Array<[string, string]> = [];
-    let removed = false;
+    let changed = false;
     for (const [k, v] of value.entries()) {
       if (isSensitiveQueryParam(k)) {
-        removed = true;
+        changed = true;
         continue;
       }
-      kept.push([k, v]);
+      const scrubbedVal = scrubStringValue(v, false);
+      if (scrubbedVal.changed) changed = true;
+      kept.push([k, scrubbedVal.value]);
     }
     if (opts.sortQueryParams && kept.length > 1) {
       kept.sort((a, b) => a[0].localeCompare(b[0]));
     }
     const rebuilt = new URLSearchParams();
     for (const [k, v] of kept) rebuilt.append(k, v);
-    return { value: rebuilt.toString(), changed: removed };
+    return { value: rebuilt.toString(), changed };
   }
   if (Array.isArray(value)) {
-    if (opts.lowercaseKeys && isHeaderTupleArray(value)) {
-      return normalizeHeaderEntries(value, opts.sortQueryParams);
+    const arr: readonly unknown[] = value;
+    const isHttpBag = opts.headerContext === "http" || opts.headerContext === "raw";
+    const scrubHeaderItems = opts.headerContext !== "none";
+    if (isHttpBag && opts.canonicalize && isRawHeaderPairArray(arr)) {
+      const pairs: Array<[string, string]> = [];
+      for (let i = 0; i < arr.length; i += 2) {
+        pairs.push([arr[i]!, arr[i + 1]!]);
+      }
+      return normalizeHeaderEntries(pairs, opts.sortQueryParams, opts.canonicalize);
+    }
+    if (opts.headerContext === "http" && arr.length >= 2 && arr.every((item) => typeof item === "string") && isFlatHeaderPairNames(arr as readonly string[])) {
+      let changed = false;
+      const out: unknown[] = [];
+      let i = 0;
+      while (i < arr.length) {
+        if (i + 1 < arr.length && isValidHeaderFieldName(arr[i])) {
+          const name = arr[i] as string;
+          const rawVal = arr[i + 1];
+          if (isSensitiveKey(name)) {
+            changed = true;
+            i += 2;
+            continue;
+          }
+          const scrubbedVal = scrubValueTracked(rawVal, {
+            headerContext: "none",
+            canonicalize: opts.canonicalize,
+            sortQueryParams: opts.sortQueryParams,
+          });
+          if (scrubbedVal.changed) changed = true;
+          out.push(name, scrubbedVal.value);
+          i += 2;
+          continue;
+        }
+        const trailing = scrubValueTracked(arr[i], {
+          headerContext: "none",
+          canonicalize: opts.canonicalize,
+          sortQueryParams: opts.sortQueryParams,
+        });
+        if (trailing.changed) changed = true;
+        out.push(trailing.value);
+        i += 1;
+      }
+      return { value: out, changed };
+    }
+    if (opts.headerContext === "raw") {
+      if (opts.canonicalize) {
+        if (isHeaderTupleArray(arr)) {
+          return normalizeHeaderEntries(arr, opts.sortQueryParams, opts.canonicalize);
+        }
+        if (isPureHarHeaderArray(arr)) {
+          return normalizeHeaderEntries(
+            arr.map((h) => [h.name, h.value] as const),
+            opts.sortQueryParams,
+            opts.canonicalize,
+          );
+        }
+      }
+      let changed = false;
+      const out: unknown[] = [];
+      let i = 0;
+      while (i < arr.length) {
+        const cur = arr[i];
+        if (Array.isArray(cur) && cur.length === 2 && typeof cur[0] === "string" && isSensitiveKey(cur[0])) {
+          changed = true;
+          i += 1;
+          continue;
+        }
+        if (hasHarHeaderNameValue(cur) && isSensitiveKey(cur.name)) {
+          changed = true;
+          i += 1;
+          continue;
+        }
+        if (i + 1 < arr.length && isValidHeaderFieldName(cur)) {
+          const next = arr[i + 1];
+          if (isSensitiveKey(cur)) {
+            changed = true;
+            i += 2;
+            continue;
+          }
+          const nextIsStructured = next !== null && typeof next === "object";
+          if (!nextIsStructured) {
+            const scrubbedVal = scrubValueTracked(next, {
+              headerContext: "none",
+              canonicalize: opts.canonicalize,
+              sortQueryParams: opts.sortQueryParams,
+            });
+            if (scrubbedVal.changed) changed = true;
+            out.push(cur, scrubbedVal.value);
+            i += 2;
+            continue;
+          }
+        }
+        const child = scrubValueTracked(cur, {
+          headerContext: "none",
+          canonicalize: opts.canonicalize,
+          sortQueryParams: opts.sortQueryParams,
+        });
+        if (child.changed) changed = true;
+        out.push(child.value);
+        i += 1;
+      }
+      return { value: out, changed };
+    }
+    if (isHttpBag && opts.canonicalize) {
+      if (isHeaderTupleArray(arr)) {
+        return normalizeHeaderEntries(arr, opts.sortQueryParams, opts.canonicalize);
+      }
+      if (isPureHarHeaderArray(arr)) {
+        return normalizeHeaderEntries(
+          arr.map((h) => [h.name, h.value] as const),
+          opts.sortQueryParams,
+          opts.canonicalize,
+        );
+      }
     }
     let changed = false;
     const items: unknown[] = [];
-    for (const item of value) {
-      if (opts.lowercaseKeys && Array.isArray(item) && item.length === 2 && typeof item[0] === "string" && isSensitiveKey(item[0])) {
+    for (const item of arr) {
+      if (
+        scrubHeaderItems &&
+        Array.isArray(item) &&
+        item.length === 2 &&
+        typeof item[0] === "string" &&
+        isSensitiveKey(item[0])
+      ) {
         changed = true;
         continue;
       }
-      const child = scrubValueTracked(item, { lowercaseKeys: false, sortQueryParams: opts.sortQueryParams });
+      if (scrubHeaderItems && hasHarHeaderNameValue(item) && isSensitiveKey(item.name)) {
+        changed = true;
+        continue;
+      }
+      const child = scrubValueTracked(item, {
+        headerContext: "none",
+        canonicalize: opts.canonicalize,
+        sortQueryParams: opts.sortQueryParams,
+      });
       if (child.changed) changed = true;
       items.push(child.value);
     }
@@ -710,8 +910,8 @@ function scrubValueTracked(
   }
   if (typeof value === "object") {
     const src = value as Record<string, unknown>;
-    if (opts.lowercaseKeys) {
-      return normalizeHeaderEntries(Object.entries(src), opts.sortQueryParams);
+    if (opts.canonicalize && (opts.headerContext === "http" || opts.headerContext === "raw")) {
+      return normalizeHeaderEntries(Object.entries(src), opts.sortQueryParams, opts.canonicalize);
     }
     const pairs: Array<[string, unknown]> = [];
     let changed = false;
@@ -723,8 +923,12 @@ function scrubValueTracked(
         continue;
       }
       const key = rawKey;
-      const childLowercase = isHeaderContainerKey(key);
-      const child = scrubValueTracked(v, { lowercaseKeys: childLowercase, sortQueryParams: opts.sortQueryParams });
+      const childHeaderContext = headerContextForKey(key);
+      const child = scrubValueTracked(v, {
+        headerContext: childHeaderContext,
+        canonicalize: opts.canonicalize,
+        sortQueryParams: opts.sortQueryParams,
+      });
       if (child.changed) changed = true;
       pairs.push([key, child.value]);
     }
@@ -736,18 +940,18 @@ function scrubValueTracked(
   return { value: String(value), changed: false };
 }
 
-function scrubValue(value: unknown, opts: { lowercaseKeys: boolean; sortQueryParams: boolean }): unknown {
+function scrubValue(value: unknown, opts: ScrubOptions): unknown {
   return scrubValueTracked(value, opts).value;
 }
 
 /** Recursively strips sensitive keys and secret URL query parameters from any structured value. */
 export function scrubSecrets<T = unknown>(value: T): T {
-  return scrubValue(value, { lowercaseKeys: false, sortQueryParams: false }) as T;
+  return scrubValue(value, { headerContext: "none", canonicalize: false, sortQueryParams: false }) as T;
 }
 
 /** Normalizes and scrubs a tool request payload so equivalent requests hash identically without secrets. */
 export function normalizeVcrRequest(input: unknown): unknown {
-  return scrubValue(input, { lowercaseKeys: false, sortQueryParams: true });
+  return scrubValue(input, { headerContext: "none", canonicalize: true, sortQueryParams: true });
 }
 
 function iterHeaderPairs(headers: VcrHeadersInput | undefined): Array<[string, string]> {
@@ -757,9 +961,17 @@ function iterHeaderPairs(headers: VcrHeadersInput | undefined): Array<[string, s
   }
   if (Array.isArray(headers)) {
     const out: Array<[string, string]> = [];
+    if (headers.length >= 2 && headers.every((x) => typeof x === "string") && isFlatHeaderPairNames(headers)) {
+      for (let i = 0; i + 1 < headers.length; i += 2) {
+        out.push([headers[i]!, headers[i + 1]!]);
+      }
+      return out;
+    }
     for (const pair of headers) {
       if (Array.isArray(pair) && pair.length >= 2) {
         out.push([String(pair[0]), String(pair[1])]);
+      } else if (hasHarHeaderNameValue(pair)) {
+        out.push([pair.name, String(pair.value)]);
       }
     }
     return out;

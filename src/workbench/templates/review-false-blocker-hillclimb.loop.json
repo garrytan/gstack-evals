@@ -6,7 +6,7 @@
     "name": "review",
     "repo": "garrytan/gstack",
     "path": "review/SKILL.md",
-    "base_sha": "FILL: 40-character gstack commit starting from 679b8829215faa7f7462b164fd87f9e53834b387 or newer"
+    "base_sha": "FILL: 40-character gstack commit starting from 0d0b83de2ab3ce6ee4024495d66f799bc181bc82 or newer"
   },
   "models": [
     {
@@ -99,7 +99,10 @@
     "split_seed": "FILL: private split seed held outside the repository",
     "baseline_reference": {
       "report": "wiki/board/2026-12-05-review-5088-heldout-confirmation-results/README.md",
-      "gstack_sha": "679b8829215faa7f7462b164fd87f9e53834b387",
+      "report_gstack_sha": "679b8829215faa7f7462b164fd87f9e53834b387",
+      "gstack_sha": "0d0b83de2ab3ce6ee4024495d66f799bc181bc82",
+      "gstack_pr": 5177,
+      "includes_fixes": "garrytan/gstack#5172 (Stop-hook and review/SKILL.md:39 fix) through garrytan/gstack#5177",
       "false_blockers_per_pr": 0.63,
       "target_false_blockers_per_pr": 0.2,
       "recall_minp05": 0.3333,
@@ -122,7 +125,9 @@
       "min_false_blocker_drop": 0,
       "max_cost_spike_ratio": 0.2,
       "max_p95_latency_spike_ratio": 0.2
-    }
+    },
+    "single_knob_note": "review/checklist.md is the primary additive single-knob target (no byte cap). review/SKILL.md sits at 10,017 / 10,020 bytes (3 B headroom) and is generated from review/SKILL.md.tmpl, so any edit to review/SKILL.md.tmpl must be byte-neutral or net-shrinking and regenerated via bun run gen:skill-docs.",
+    "grader_lock_note": "Before non-dry-run execution, materialize a read-only grader snapshot with gstack-eval-plan verify-grader --materialize --root scripts/workbench --files review-units-grader-v2.ts --out <ro-dir> --lock <lock.json> and pass hillclimb.grader_lock (or HillclimbTryArgs.graderLock) so every step verifies the immutable lock via verify-grader --check-source (E_GRADER_LOCK on tamper or drift)."
   },
   "approval": {
     "words": "FILL: owner approval words for the overnight hill-climbing loop",

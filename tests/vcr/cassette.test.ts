@@ -6,10 +6,13 @@ import {
   computeVcrKey,
   createVcrCassette,
   filterAllowedHeaders,
+  isSensitiveKey,
+  isSensitiveQueryParam,
+  normalizeVcrRequest,
   readCassetteFile,
+  scrubSecrets,
   VcrMissError,
 } from "../../src/vcr/index.ts";
-import { isSensitiveQueryParam } from "../../src/vcr/cassette.ts";
 
 const roots: string[] = [];
 const makeTemp = (label: string): string => {
@@ -688,5 +691,427 @@ describe("deterministic VCR cassette record and replay", () => {
       ),
     ).rejects.toThrow(RangeError);
     expect(existsSync(hugePath)).toBe(false);
+  });
+
+  test("preserves non-HTTP *headers payload fields without lowercasing or reshaping, and scrubs rawHeaders and HAR header arrays", async () => {
+    const dir = makeTemp("headers-scope-raw-har");
+    const cassettePath = join(dir, "scope-raw-har.jsonl");
+
+    // 1(d): Non-HTTP JSON payload keys ending in headers must NOT be lowercased or converted from tuple arrays to objects.
+    const tablePayload = {
+      columnHeaders: { DisplayName: "Total", CreatedAt: "Date" },
+      table_headers: [
+        ["ColumnA", "string"],
+        ["ColumnB", "integer"],
+      ],
+      sectionHeaders: [{ name: "Intro", value: "Overview" }],
+      csv_headers: { RowId: 1, SortOrder: "ASC" },
+      // Even a response body with a literal "headers" key must preserve object casing and 2-tuple array shape when scrubbed.
+      headers: [
+        ["ColOne", "text"],
+        ["ColTwo", "number"],
+      ],
+    };
+    const scrubbedBody = scrubSecrets(tablePayload) as Record<string, unknown>;
+    expect(scrubbedBody.columnHeaders).toEqual({ CreatedAt: "Date", DisplayName: "Total" });
+    expect(scrubbedBody.table_headers).toEqual([
+      ["ColumnA", "string"],
+      ["ColumnB", "integer"],
+    ]);
+    expect(scrubbedBody.sectionHeaders).toEqual([{ name: "Intro", value: "Overview" }]);
+    expect(scrubbedBody.csv_headers).toEqual({ RowId: 1, SortOrder: "ASC" });
+    expect(scrubbedBody.headers).toEqual([
+      ["ColOne", "text"],
+      ["ColTwo", "number"],
+    ]);
+
+    // Non-HTTP *headers keys inside a JSON-string response body stay verbatim (unchanged).
+    const cleanJsonTable = '{"columnHeaders":{"DisplayName":"Total"},"table_headers":[["ColA","str"]]}';
+    expect(scrubSecrets(cleanJsonTable)).toBe(cleanJsonTable);
+
+    // Non-HTTP *headers keys in requests also keep their casing and array shape.
+    const normReq = normalizeVcrRequest({
+      columnHeaders: { DisplayName: "Total" },
+      table_headers: [["ColA", "str"]],
+      headers: { "Content-Type": "application/json", Authorization: "Bearer synth-req-hdr-tok" },
+    }) as Record<string, unknown>;
+    expect(normReq.columnHeaders).toEqual({ DisplayName: "Total" });
+    expect(normReq.table_headers).toEqual([["ColA", "str"]]);
+    expect(normReq.headers).toEqual({ "content-type": "application/json" });
+
+    // 1(e): rawHeaders (flat alternating string pairs) and HAR { name, value }[] arrays scrub secrets everywhere.
+    const rawAuthSecret = "synth-raw-headers-auth-001";
+    const rawCookieSecret = "synth-raw-headers-cookie-002";
+    const rawUrlSecret = "synth-raw-headers-url-003";
+    const harAuthSecret = "synth-har-headers-auth-004";
+    const harKeySecret = "synth-har-headers-key-005";
+    const harUrlSecret = "synth-har-headers-url-006";
+
+    // Pure HAR { name, value }[] under headers canonicalizes identically to plain object / Fetch Headers / tuples.
+    const kHar = computeVcrKey({
+      tool: "fetch",
+      input: {
+        url: "https://api.example.test/v1",
+        headers: [
+          { name: "Authorization", value: "Bearer " + harAuthSecret },
+          { name: "Content-Type", value: "application/json" },
+        ],
+      },
+    });
+    const kPlain = computeVcrKey({
+      tool: "fetch",
+      input: { url: "https://api.example.test/v1", headers: { "content-type": "application/json" } },
+    });
+    expect(kHar.request_sha256).toBe(kPlain.request_sha256);
+
+    // Node rawHeaders pairs in request canonicalize identically with or without secrets.
+    const kRawKeyed = computeVcrKey({
+      tool: "node.http",
+      input: {
+        rawHeaders: [
+          "Authorization",
+          "Bearer " + rawAuthSecret,
+          "Content-Type",
+          "application/json",
+          "X-API-Key",
+          rawCookieSecret,
+        ],
+      },
+    });
+    const kRawClean = computeVcrKey({
+      tool: "node.http",
+      input: { rawHeaders: ["content-type", "application/json"] },
+    });
+    expect(kRawKeyed.request_sha256).toBe(kRawClean.request_sha256);
+
+    // filterAllowedHeaders handles BOTH rawHeaders string pairs and HAR { name, value }[] arrays.
+    expect(
+      filterAllowedHeaders([
+        "Content-Type",
+        "application/json",
+        "Set-Cookie",
+        "sid=" + rawCookieSecret,
+        "Authorization",
+        "Bearer " + rawAuthSecret,
+        "X-Request-Id",
+        "req-raw-1",
+      ]),
+    ).toEqual({ "content-type": "application/json", "x-request-id": "req-raw-1" });
+    expect(
+      filterAllowedHeaders([
+        { name: "Content-Type", value: "text/plain" },
+        { name: "X-API-Key", value: harKeySecret },
+        { name: "Set-Cookie", value: "sid=" + rawCookieSecret },
+        { name: "ETag", value: '"v1"' },
+      ]),
+    ).toEqual({ "content-type": "text/plain", etag: '"v1"' });
+
+    // Record & replay with non-HTTP *headers, rawHeaders, HAR headers (with comment), and JSON-string HAR response.
+    const rec = createVcrCassette({ path: cassettePath, mode: "record" });
+    const recorded = await rec.execute(
+      {
+        tool: "http.inspect",
+        input: {
+          rawHeaders: [
+            "Authorization",
+            "Bearer " + rawAuthSecret,
+            "Host",
+            "api.example.test",
+            "Set-Cookie",
+            "sid=" + rawCookieSecret,
+          ],
+          requestHeaders: [
+            { name: "X-API-Key", value: harKeySecret, comment: "drop me" },
+            { name: "Accept", value: "application/json", comment: "keep me" },
+          ],
+          columnHeaders: { DisplayName: "Amount" },
+        },
+      },
+      () => ({
+        status: 200,
+        headers: [
+          { name: "Content-Type", value: "application/json" },
+          { name: "Set-Cookie", value: "sid=" + rawCookieSecret },
+        ],
+        body: {
+          columnHeaders: { DisplayName: "Amount", CreatedAt: "2026-12-07" },
+          table_headers: [["ColA", "string"]],
+          rawHeaders: [
+            "Set-Cookie",
+            "sid=" + rawCookieSecret,
+            "Content-Type",
+            "application/json",
+            "Location",
+            "https://example.test/next?api_key=" + rawUrlSecret + "&page=2",
+          ],
+          responseHeaders: [
+            { name: "Authorization", value: "Bearer " + harAuthSecret },
+            { name: "Referer", value: "https://example.test/ref?token=" + harUrlSecret + "&q=1" },
+          ],
+          nestedHarString: JSON.stringify({
+            headers: [
+              { name: "X-API-Key", value: harKeySecret },
+              { name: "Content-Type", value: "text/plain" },
+            ],
+          }),
+        },
+        latency_ms: 6,
+      }),
+    );
+
+    const disk = readFileSync(cassettePath, "utf8");
+    for (const secret of [rawAuthSecret, rawCookieSecret, rawUrlSecret, harAuthSecret, harKeySecret, harUrlSecret]) {
+      expect(disk).not.toContain(secret);
+    }
+    const recBody = recorded.body as Record<string, unknown>;
+    expect(recBody.columnHeaders).toEqual({ CreatedAt: "2026-12-07", DisplayName: "Amount" });
+    expect(recBody.table_headers).toEqual([["ColA", "string"]]);
+    expect(recBody.rawHeaders).toEqual([
+      "Content-Type",
+      "application/json",
+      "Location",
+      "https://example.test/next?page=2",
+    ]);
+    expect(recBody.responseHeaders).toEqual([
+      { name: "Referer", value: "https://example.test/ref?q=1" },
+    ]);
+    expect(recBody.nestedHarString).toBe('{"headers":[{"name":"Content-Type","value":"text/plain"}]}');
+
+    // Replay without any secrets hits the recorded entry cleanly.
+    const rep = createVcrCassette({ path: cassettePath, mode: "replay" });
+    const replayed = await rep.execute({
+      tool: "http.inspect",
+      input: {
+        rawHeaders: ["host", "api.example.test"],
+        requestHeaders: [{ name: "Accept", value: "application/json", comment: "keep me" }],
+        columnHeaders: { DisplayName: "Amount" },
+      },
+    });
+    expect(replayed).toEqual(recorded);
+  });
+
+  test("URLSearchParams scrubs bare key via isSensitiveQueryParam while plain object key fields stay intact", () => {
+    expect(isSensitiveQueryParam("key")).toBe(true);
+    expect(isSensitiveKey("key")).toBe(false);
+
+    const secretQueryKey = "synth-urlsp-key-777";
+    const nestedUrlSecret = "synth-urlsp-nested-888";
+    const scrubbedParams = scrubSecrets<unknown>(
+      new URLSearchParams(
+        "key=" +
+          secretQueryKey +
+          "&q=hello&page_token=pt-42&next=" +
+          encodeURIComponent("https://example.test/cb?api_key=" + nestedUrlSecret + "&ok=1"),
+      ),
+    ) as string;
+    expect(scrubbedParams).not.toContain(secretQueryKey);
+    expect(scrubbedParams).not.toContain(nestedUrlSecret);
+    expect(scrubbedParams).toContain("q=hello");
+    expect(scrubbedParams).toContain("page_token=pt-42");
+    expect(scrubbedParams).toContain("ok%3D1");
+
+    // Plain JSON object key named "key" is preserved (not stripped by isSensitiveKey).
+    const plainObj = scrubSecrets({ key: "benign-cache-key", q: "hello" }) as Record<string, unknown>;
+    expect(plainObj).toEqual({ key: "benign-cache-key", q: "hello" });
+
+    // Keyed vs keyless URLSearchParams hash identically in computeVcrKey.
+    const kWithKey = computeVcrKey({
+      tool: "search",
+      input: { params: new URLSearchParams("q=hello&key=" + secretQueryKey), key: "benign-object-key" },
+    });
+    const kWithoutKey = computeVcrKey({
+      tool: "search",
+      input: { params: new URLSearchParams("q=hello"), key: "benign-object-key" },
+    });
+    expect(kWithKey.request_sha256).toBe(kWithoutKey.request_sha256);
+    expect((kWithKey.normalized_request as Record<string, unknown>).key).toBe("benign-object-key");
+  });
+
+  test("scrubs sensitive tuple/HAR entries under non-allowlisted *Headers keys, flat pairs under ordinary headers, and extended HAR headers", async () => {
+    const dir = makeTemp("headers-edge-scrub");
+    const cassettePath = join(dir, "edge.jsonl");
+
+    // 1. Non-allowlisted *Headers keys still scrub sensitive tuples & HAR objects without reshaping non-sensitive arrays.
+    const sentTok = "synth-sent-auth-901";
+    const cachedCookie = "synth-cached-cookie-902";
+    const nonAllowPayload = {
+      sentHeaders: [
+        ["Authorization", "Bearer " + sentTok],
+        ["X-Trace", "trace-1"],
+      ],
+      cachedHeaders: [
+        { name: "Cookie", value: "sid=" + cachedCookie, _ext: "keep-no-leak" },
+        { name: "ETag", value: '"v2"', _ext: "meta" },
+      ],
+      table_headers: [
+        ["ColA", "str"],
+        ["ColB", "int"],
+      ],
+    };
+    const scrubbedNonAllow = scrubSecrets(nonAllowPayload) as Record<string, unknown>;
+    expect(JSON.stringify(scrubbedNonAllow)).not.toContain(sentTok);
+    expect(JSON.stringify(scrubbedNonAllow)).not.toContain(cachedCookie);
+    expect(scrubbedNonAllow.sentHeaders).toEqual([["X-Trace", "trace-1"]]);
+    expect(scrubbedNonAllow.cachedHeaders).toEqual([{ _ext: "meta", name: "ETag", value: '"v2"' }]);
+    expect(scrubbedNonAllow.table_headers).toEqual([
+      ["ColA", "str"],
+      ["ColB", "int"],
+    ]);
+
+    const normNonAllow = normalizeVcrRequest(nonAllowPayload) as Record<string, unknown>;
+    expect(JSON.stringify(normNonAllow)).not.toContain(sentTok);
+    expect(JSON.stringify(normNonAllow)).not.toContain(cachedCookie);
+    expect(normNonAllow.sentHeaders).toEqual([["X-Trace", "trace-1"]]);
+    expect(normNonAllow.cachedHeaders).toEqual([{ _ext: "meta", name: "ETag", value: '"v2"' }]);
+    expect(normNonAllow.table_headers).toEqual([
+      ["ColA", "str"],
+      ["ColB", "int"],
+    ]);
+
+    // 2. Flat alternating string arrays under ordinary "headers" key scrub credentials in both requests and responses.
+    const flatAuth = "synth-flat-headers-auth-903";
+    const flatKey = "synth-flat-headers-key-904";
+    const flatReqKey = computeVcrKey({
+      tool: "http.flat",
+      input: {
+        headers: ["Authorization", "Bearer " + flatAuth, "Content-Type", "application/json", "X-API-Key", flatKey],
+      },
+    });
+    const plainReqKey = computeVcrKey({
+      tool: "http.flat",
+      input: { headers: { "content-type": "application/json" } },
+    });
+    expect(flatReqKey.request_sha256).toBe(plainReqKey.request_sha256);
+    expect(JSON.stringify(flatReqKey.normalized_request)).not.toContain(flatAuth);
+    expect(JSON.stringify(flatReqKey.normalized_request)).not.toContain(flatKey);
+
+    const scrubbedFlatBody = scrubSecrets({
+      headers: ["Authorization", "Bearer " + flatAuth, "Content-Type", "application/json"],
+    }) as Record<string, unknown>;
+    expect(JSON.stringify(scrubbedFlatBody)).not.toContain(flatAuth);
+    expect(scrubbedFlatBody.headers).toEqual(["Content-Type", "application/json"]);
+
+    // Odd-length flat string arrays under ordinary headers still strip leading sensitive pairs.
+    const oddFlatNorm = normalizeVcrRequest({
+      headers: ["Authorization", "Bearer " + flatAuth, "dangling"],
+    }) as Record<string, unknown>;
+    expect(JSON.stringify(oddFlatNorm)).not.toContain(flatAuth);
+    expect(oddFlatNorm.headers).toEqual(["dangling"]);
+
+    // 3. Extended HAR header objects with custom extension fields scrub sensitive names while keeping metadata on safe headers.
+    const extHarSecret = "synth-ext-har-auth-905";
+    const extHarInput = {
+      headers: [
+        { name: "Authorization", value: "Bearer " + extHarSecret, _source: "client" },
+        { name: "Accept", value: "application/json", _source: "client" },
+      ],
+    };
+    const scrubbedExtHar = scrubSecrets(extHarInput) as Record<string, unknown>;
+    expect(JSON.stringify(scrubbedExtHar)).not.toContain(extHarSecret);
+    expect(scrubbedExtHar.headers).toEqual([{ _source: "client", name: "Accept", value: "application/json" }]);
+
+    const normExtHar = normalizeVcrRequest(extHarInput) as Record<string, unknown>;
+    expect(JSON.stringify(normExtHar)).not.toContain(extHarSecret);
+    expect(normExtHar.headers).toEqual([{ _source: "client", name: "Accept", value: "application/json" }]);
+
+    expect(
+      filterAllowedHeaders([
+        { name: "Authorization", value: "Bearer " + extHarSecret, _source: "client" } as unknown as {
+          name: string;
+          value: string;
+        },
+        { name: "Content-Type", value: "application/json", _source: "server" } as unknown as {
+          name: string;
+          value: string;
+        },
+      ]),
+    ).toEqual({ "content-type": "application/json" });
+
+    // End-to-end record verifies none of the secrets reach disk in normalized_request or response.body.
+    const rec = createVcrCassette({ path: cassettePath, mode: "record" });
+    await rec.execute(
+      {
+        tool: "http.edge",
+        input: {
+          headers: ["Authorization", "Bearer " + flatAuth, "Accept", "application/json"],
+          sentHeaders: [["Cookie", "sid=" + cachedCookie]],
+          requestHeaders: [
+            { name: "X-API-Key", value: extHarSecret, _custom: "meta" },
+            { name: "Accept", value: "application/json", _custom: "ok" },
+          ],
+        },
+      },
+      () => ({
+        status: 200,
+        headers: { "content-type": "application/json" },
+        body: {
+          headers: ["Authorization", "Bearer " + flatAuth, "Content-Type", "application/json"],
+          responseHeaders: [
+            { name: "Authorization", value: "Bearer " + extHarSecret, _trace: "1" },
+            { name: "Content-Type", value: "application/json", _trace: "2" },
+          ],
+        },
+        latency_ms: 2,
+      }),
+    );
+    const disk = readFileSync(cassettePath, "utf8");
+    for (const secret of [sentTok, cachedCookie, flatAuth, flatKey, extHarSecret]) {
+      expect(disk).not.toContain(secret);
+    }
+
+    // 4. Complete HTTP header lines inside headers[] must NOT be misparsed as flat name/value pairs.
+    const lineSecret = "synth-header-line-secret-906";
+    const lineCookieSecret = "synth-header-line-cookie-907";
+    const headerLinesInput = {
+      headers: [
+        "Authorization: Bearer " + lineSecret,
+        "Accept: application/json",
+        "Cookie: sid=" + lineCookieSecret,
+      ],
+    };
+    const scrubbedLines = scrubSecrets(headerLinesInput) as Record<string, unknown>;
+    expect(JSON.stringify(scrubbedLines)).not.toContain(lineSecret);
+    expect(JSON.stringify(scrubbedLines)).not.toContain(lineCookieSecret);
+    expect(scrubbedLines.headers).toEqual([
+      "Authorization: [REDACTED]",
+      "Accept: application/json",
+      "Cookie: [REDACTED]",
+    ]);
+    const normLines = normalizeVcrRequest(headerLinesInput) as Record<string, unknown>;
+    expect(JSON.stringify(normLines)).not.toContain(lineSecret);
+    expect(JSON.stringify(normLines)).not.toContain(lineCookieSecret);
+    expect(normLines.headers).toEqual([
+      "Authorization: [REDACTED]",
+      "Accept: application/json",
+      "Cookie: [REDACTED]",
+    ]);
+
+    // 5. A structured item inside rawHeaders must NOT disable pair scrubbing for intact pairs in the same array.
+    const rawMixedOpaque = "synth-raw-mixed-opaque-908";
+    const rawMixedTuple = "synth-raw-mixed-tuple-909";
+    const rawMixedCookie = "synth-raw-mixed-cookie-910";
+    const mixedRawInput = {
+      rawHeaders: [
+        { meta: 1 },
+        "Authorization",
+        rawMixedOpaque,
+        "Content-Type",
+        "application/json",
+        ["X-API-Key", rawMixedTuple],
+        "Cookie",
+        "sid=" + rawMixedCookie,
+      ],
+    };
+    const scrubbedMixedRaw = scrubSecrets(mixedRawInput) as Record<string, unknown>;
+    expect(JSON.stringify(scrubbedMixedRaw)).not.toContain(rawMixedOpaque);
+    expect(JSON.stringify(scrubbedMixedRaw)).not.toContain(rawMixedTuple);
+    expect(JSON.stringify(scrubbedMixedRaw)).not.toContain(rawMixedCookie);
+    expect(scrubbedMixedRaw.rawHeaders).toEqual([{ meta: 1 }, "Content-Type", "application/json"]);
+
+    const normMixedRaw = normalizeVcrRequest(mixedRawInput) as Record<string, unknown>;
+    expect(JSON.stringify(normMixedRaw)).not.toContain(rawMixedOpaque);
+    expect(JSON.stringify(normMixedRaw)).not.toContain(rawMixedTuple);
+    expect(JSON.stringify(normMixedRaw)).not.toContain(rawMixedCookie);
+    expect(normMixedRaw.rawHeaders).toEqual([{ meta: 1 }, "Content-Type", "application/json"]);
   });
 });

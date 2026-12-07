@@ -5432,6 +5432,15 @@ export const CODES = {
     resumable: false,
     owner: "U20",
   },
+  E_GRADER_LOCK: {
+    exit: 2,
+    meaning: "A hill-climbing step's immutable grader lock failed verification before execution: the lockfile or materialized read-only grader directory was missing, tampered, writable, contained unexpected files or symlinks, mismatched its pinned manifest SHA-256, drifted from its source files, or the verifier command failed or returned invalid output.",
+    fix: "Inspect the violation details, re-materialize the read-only grader snapshot from a clean trusted revision with gstack-eval-plan verify-grader --materialize --root <dir> --files <patterns> --out <readonly-dir> --lock <lock.json>, and update the pinned manifest digest before retrying.",
+    side_effects: NO_SPEND,
+    retry_safe: true,
+    resumable: false,
+    owner: "U20",
+  },
 } as const satisfies Record<string, CodeInfo>;
 
 export type ReasonCode = keyof typeof CODES;
