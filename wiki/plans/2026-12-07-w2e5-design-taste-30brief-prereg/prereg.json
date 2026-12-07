@@ -32,8 +32,9 @@
       "model_id": "anthropic/claude-opus-5-5",
       "pricing_entry": "anthropic:claude-opus-5-5",
       "route": "direct_anthropic_api",
-      "max_tokens_min": 16384,
-      "streaming": false
+      "streaming": false,
+      "max_tokens": 16384,
+      "identical_across_arms": true
     },
     {
       "slot": "gemini-4-neon",
@@ -43,9 +44,10 @@
       "route": "openrouter_zdr_pinned",
       "openrouter_provider_pin": "google-vertex/global",
       "zdr": true,
-      "max_tokens_min": 32768,
       "streaming_sse": true,
-      "forbid_gemini_api_key": true
+      "forbid_gemini_api_key": true,
+      "max_tokens": 32768,
+      "identical_across_arms": true
     },
     {
       "slot": "particle-1",
@@ -53,8 +55,9 @@
       "pricing_entry": "particle-ai/particle-1",
       "route": "openrouter_provider_pinned",
       "openrouter_provider_pin": "particle-ai",
-      "max_tokens_min": 32768,
-      "vision_and_tools_verified": true
+      "vision_and_tools_verified": true,
+      "max_tokens": 32768,
+      "identical_across_arms": true
     }
   ],
   "arms": {
@@ -167,7 +170,7 @@
     "tier1_deterministic": {
       "grader_lock_command": "gstack-eval-plan verify-grader --materialize",
       "selftest_command": "gstack-eval-plan selftest --order both",
-      "aa_noise_command": "gstack-eval-plan aa-noise --mode sessions --mdd-pct 23",
+      "aa_noise_command": "gstack-eval-plan aa-noise --mode sessions --mdd-pct 26",
       "pre_spend_gate_requirement": "No paid pilot or counted row may start until grader lock, selftest, and aa-noise JSON receipts exist and pass.",
       "primary_independent_checks": [
         "independent Playwright E2E interactivity",
@@ -182,7 +185,10 @@
         "primary: tier1_independent_pass_pow_3 (all 3 independent attempts passing primary_independent_checks)",
         "secondary: tier1_independent_rep1 (single-attempt pass rate on primary_independent_checks)",
         "diagnostic: gstack-design-measure check pass rate and gstack-design-lint --render blocking count"
-      ]
+      ],
+      "construct_note": "Tier 1 measures deterministic spec conformance (E2E interactivity, zero errors/overflow, and standalone visual-token fidelity to reference without importing gstack measure/lint modules). Because Arm 1 can query reference tokens during generation, Tier 1 alone does not prove visual craft; Tier 2 blind Astra plus R124 human confirmation are required co-primaries for WIN.",
+      "corpus_and_grader_manifest": "Before pilot row 1, the harness commits a SHA-256 manifest covering all 33 briefs (3 pilot + 30 counted), reference PNGs, gold pages, broken/slop decoys, and the materialized grader directory; keyless selftest --order both must score 33/33 gold pass and 0/33 decoy pass.",
+      "pilot_hand_check_audit": "Before scaling past the R111 pilot, manually audit 5 real pilot sessions across arms and models against Tier-1 grader verdicts (checking for false negatives such as selector blind spots) and record all 5 checks in the run report."
     },
     "tier2_blind_judge": {
       "model": "openai/gpt-6.2-astra",
@@ -202,7 +208,7 @@
       "outputs_min": 102,
       "panel_models": [
         "anthropic/claude-opus-5-5",
-        "xai/grok-4.7",
+        "x-ai/grok-4.7",
         "deepseek/deepseek-v4-pro"
       ],
       "excluded_families": [
@@ -259,14 +265,16 @@
       "anchors_digest": "2d2d11b1d0659591e1242c1eaf80c8dcc7a384475d8215dac7982d0b79907c3e",
       "required_results_line": "judge checked against a model panel (claude-opus-5-5, grok-4.7, deepseek-v4-pro), one vote per provider family, not against people",
       "stratification": "34 blind Arm-0-vs-Arm-1 pairs per model (102 total >= 100); Cohen's kappa >= 0.6 required on the full 102-pair set, with directional error rates audited per arm (Arm 0 vs Arm 1) and per model to detect any arm or model bias.",
-      "panel_exclusion_rationale": "Excludes OpenAI (judge family) and Google (Gemini 4 Neon subject family, per strict no-Google-on-Neon rule) using the deterministic R138 backup sequence (Anthropic, xAI, DeepSeek = 1.0 vote per family). Every comparison is within-model (Arm 0 vs Arm 1 of the same model, blind to arm), so subject-family style preferences cancel across arms; meta/muse-spark-1.3 is reserved as an optional sensitivity check if per-model error review detects Anthropic or DeepSeek bias."
+      "panel_exclusion_rationale": "Excludes OpenAI (judge family) and Google (strict no-Google-on-Neon rule) via deterministic R138 backup order (Anthropic, x-ai, DeepSeek = 1.0 vote/family). Every comparison is within-model (Arm 0 vs Arm 1 of the same subject model, blind to arm) so model-family style preference cancels across arms; meta/muse-spark-1.3 runs as a sensitivity check if per-model error review detects Anthropic or DeepSeek bias on Opus 5.5 or particle-1 outputs.",
+      "calibration_pair_source": "102 blind desktop 1280x800 PNG pairs built before counted row 1 with $0 extra LLM subject sessions: 18 completed Stage-0 pairs + 9 R111 pilot pairs + 75 keyless rendered perturbation/candidate-vs-reference pairs drawn from the 33-brief corpus (34 pairs per model slot). Both gpt-6.2-astra and all 3 panel models inspect the exact same desktop 1280x800 screenshot pairs and reference PNG (identical visual input; no code-vs-screenshot mismatch)."
     },
     "human_ground_truth_r124": {
-      "sample_pairs": 5,
+      "sample_pairs_per_winning_model": 5,
+      "sampling_pool": "5 randomly sampled non-cant_tell desktop 1280x800 pairs per model candidate for WIN (deterministic per-model sub-seeds derived from human_sample_seed)",
       "ui": "blind-ab-picker",
       "reply_format": "<choice-id>: 1A 2T 3B 4A 5B",
-      "required_before_publishing_taste_claims": true,
-      "agreement_threshold": "At least 3/5 non-tie human picks agreeing with Astra's preferred arm and zero Arm-0 human majority; if human picks contradict a statistically significant Astra win, downgrade verdict to FIX-METHOD / human-audited note and do not claim a taste win."
+      "agreement_threshold": "Strict majority of non-tie human picks agrees with Astra's preferred arm, with at least 2 human Arm-1 picks and 0 Arm-0 human majority; if human picks contradict a significant Astra win, downgrade verdict to FIX-METHOD / human-audited note and do not claim a taste win.",
+      "required_before_publishing_taste_claims": true
     }
   },
   "statistics": {
@@ -293,8 +301,11 @@
       "decision_precedence": "Two-sided p-value (exactMcNemar for Tier-1 pass^3, clusteredPairedDelta for Tier-2 overall net win) decides significance when boundary rounding differs from the bootstrap 95% CI; both are reported."
     },
     "mdd_paired_pp": {
-      "nominal_80pct_power": 23,
-      "discordance_range": "20-25pp"
+      "exact_mcnemar_80pct_power_p01_0pct": 26,
+      "exact_mcnemar_80pct_power_p01_3pct": 31,
+      "exact_mcnemar_80pct_power_p01_5pct": 34,
+      "exact_mcnemar_80pct_power_p01_10pct": 40,
+      "stated_range": "26-34pp across 0-5% opposing discordance (26pp floor at 0% opposing discordance)"
     }
   },
   "pilot_r111": {
@@ -317,7 +328,8 @@
     "at_briefs_per_model": 15,
     "looks": 1,
     "early_efficacy_stop": false,
-    "futility_harm_stop_per_model": "Stop a model early at N=15 if Arm 1 trails or ties Arm 0 on BOTH primary endpoints (Tier-1 independent pass^3 delta <= 0 AND Tier-2 overall blind Astra net win <= 0) with conditional power < 10% on each, OR shows >= 3 brief-level Tier-1 independent pass^3 regressions (Arm 0 passes all 3 reps while Arm 1 fails)."
+    "harm_stop_per_model": "Halt a model early at N=15 with verdict LOSS if net Tier-1 independent pass^3 delta <= -3 briefs (Arm-0-only passes exceed Arm-1-only passes by >= 3; never halts a winning model).",
+    "futility_stop_per_model": "Halt a model early at N=15 with verdict NULL if Arm 1 trails or ties Arm 0 on BOTH primary endpoints (Tier-1 pass^3 delta <= 0 AND Tier-2 overall net win <= 0) with conditional power < 10% on each (evaluated via normal approximation assuming the 26pp minimum detectable effect over the remaining 15 briefs)."
   },
   "decision_rules_r48": {
     "evaluation_order": [
@@ -326,10 +338,10 @@
       "LOSS",
       "NULL"
     ],
-    "FIX_METHOD": "Checked first across preflight, pilot, interim, and counted waves: any Arm-1 activation < 80%, > 0 truncations, grader lock/selftest/aa-noise failure, calibration failure (kappa < 0.6, > 15% cant_tell, or < 9/10 anchors), or R124 human check contradicting a significant Astra win -> halt affected cell, repair harness or judge, never publish broken data.",
+    "FIX_METHOD": "Checked first across preflight, pilot, interim, and counted waves: > 0 truncations, grader lock/selftest/aa-noise failure, calibration failure (kappa < 0.6, > 15% cant_tell, or < 9/10 anchors), R124 human contradiction of a significant Astra win, or Arm-1 activation < 80%. Halt affected runs and repair tooling; if counted-wave Arm-1 activation falls below 80%, still publish the observed activation rate and arm scores transparently under FIX-METHOD (never withhold observed data).",
     "WIN": "Both primary endpoints significant and positive (Tier-1 independent pass^3 exactMcNemar p < 0.05 and delta > 0 AND Tier-2 overall blind Astra clusteredPairedDelta p < 0.05 and net win > 0) with R124 human confirmation (>= 3/5 non-tie agreement, no Arm-0 majority) -> keep /design-taste + gstack-design-measure recommended for Track-2 on that model.",
-    "LOSS": "Either primary endpoint significantly regresses under Bonferroni family-wise control (Tier-1 independent pass^3 exactMcNemar p < 0.025 and delta < 0, OR Tier-2 overall blind Astra clusteredPairedDelta p < 0.025 and net win < 0) -> hold recommendation for that model and file a fix or cut candidate.",
-    "NULL": "All remaining clean outcomes (including split outcomes where one primary is significant and the other is null, or both p >= 0.05) -> report baseline rate, both deltas/CIs/p-values, and 20-25pp MDD plainly, run one Why-null check, and do not ship as a win."
+    "LOSS": "Either primary endpoint significantly regresses under Bonferroni family-wise control (Tier-1 independent pass^3 exactMcNemar p < 0.025 and delta < 0, OR Tier-2 overall blind Astra clusteredPairedDelta p < 0.025 and net win < 0), or interim N=15 halts on net harm (net Tier-1 pass^3 delta <= -3 briefs) -> hold recommendation for that model and file a fix or cut candidate.",
+    "NULL": "All remaining clean outcomes (including split outcomes where one primary is significant and the other is null, both p >= 0.05, or interim N=15 dual-endpoint futility halt) -> report baseline rate, both deltas/CIs/p-values, and 26-34pp exact McNemar MDD plainly, run one Why-null check, and do not ship as a win."
   },
   "budget_usd": {
     "observed_stage0_unit_costs": {
