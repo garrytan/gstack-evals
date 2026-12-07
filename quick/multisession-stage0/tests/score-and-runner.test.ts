@@ -202,7 +202,7 @@ describe("R139 Stage-0 decision engine, budget guardrails, and --dry-run runner"
 
     const errCli = spawnSync(
       process.execPath || "bun",
-      ["quick/eos-stage0/run-stage0.ts", "--suite", "e1", "--cap-usd", "25"],
+      ["quick/multisession-stage0/run-stage0.ts", "--suite", "e1", "--cap-usd", "25"],
       { encoding: "utf8" },
     );
     expect(errCli.status).toBe(2);
@@ -252,7 +252,7 @@ describe("R139 Stage-0 decision engine, budget guardrails, and --dry-run runner"
 
     const cli = spawnSync(
       process.execPath || "bun",
-      ["quick/eos-stage0/run-stage0.ts", "--dry-run", "--suite", "e1", "--cap-usd", "25"],
+      ["quick/multisession-stage0/run-stage0.ts", "--dry-run", "--suite", "e1", "--cap-usd", "25"],
       { encoding: "utf8" },
     );
     expect(cli.status).toBe(0);
