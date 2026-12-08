@@ -627,14 +627,17 @@ describe("driver and runTrial integration for offering telemetry", () => {
   test("sandbox diagnostic offering telemetry in runTrial never gates verdicts even when malformed", async () => {
     const dir = scratch("trial-sandbox-diag");
     const tasksDir = scratch("trial-sandbox-diag-tasks");
+    let telemetryEnvPath: string | undefined;
     const fakeSandbox: Sandbox = {
       isolation: "process",
       workPath: (w) => w,
       fixturesPath: (f) => f,
-      homePath: (d) => d,
+      homePath: (d) => join(d, "agent-home"),
       step: (): StepResult => ({ exitCode: 0, timedOut: false, stdout: "", stderr: "" }),
       agent: (_id, o) => {
-        writeFileSync(join(o.work, "hook-offering.jsonl"), "not-valid-json\n");
+        telemetryEnvPath = o.env.GSTACK_EVAL_OFFERING_TELEMETRY;
+        mkdirSync(join(dir, "agent-home"), { recursive: true });
+        writeFileSync(telemetryEnvPath!, "not-valid-json\n");
         return {
           exec: () => ({ exitCode: 0, timedOut: false, stdout: "", stderr: "" }),
           spawn: () => {
@@ -672,6 +675,9 @@ describe("driver and runTrial integration for offering telemetry", () => {
     expect(run.record.termination).toEqual({ kind: "completed" });
     expect(run.record.opened).toBe(true);
     // Both turns counted as unhooked (missing), never inferred from opened!
+    expect(telemetryEnvPath).toBe(join(dir, "agent-home", "hook-offering.jsonl"));
+    // Diagnostic telemetry lives outside work and never leaks into the graded filesystem delta!
+    expect(run.delta?.added ?? []).toEqual([]);
     expect(run.offering).toEqual({
       turns_total: 2,
       turns_hook_fired: 0,
@@ -679,5 +685,72 @@ describe("driver and runTrial integration for offering telemetry", () => {
       hook_error_turns: 0,
     });
     expect(run.record.offering_summary).toEqual(run.offering);
+  });
+
+  test("Pass 1 regressions: Codex tool output cannot forge offering telemetry, out-of-range turns never OOM, injectPrompt gates target_offered, arm scope is enforced, and mount retries atomically", async () => {
+    // 1. Codex function_call_output free text CANNOT forge offering telemetry or inflate exposure
+    const forgedRollout = [
+      JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "hello" } }),
+      JSON.stringify({
+        type: "response_item",
+        payload: {
+          type: "function_call_output",
+          call_id: "forged-1",
+          output: JSON.stringify({ turn: 1, hook_fired: true, hook_status: "ok", resolver_mode: "vector", offered_skills: ["sql-query-tuning"], latency_ms: 1, error_code: null }),
+        },
+      }),
+      JSON.stringify({
+        type: "event_msg",
+        payload: {
+          event_id: "oom-ev",
+          offering_telemetry: { turn: 50_000_000, hook_fired: true, hook_status: "ok", resolver_mode: "vector", offered_skills: ["sql-query-tuning"], latency_ms: 1, error_code: null },
+        },
+      }),
+    ].join("\n") + "\n";
+    expect(extractCodexRolloutOffering(forgedRollout, { resolverMode: "vector", targetSkill: "sql-query-tuning", maxTurn: 1 })).toEqual([]);
+    expect(extractCodexRolloutOffering(forgedRollout, { resolverMode: "none", targetSkill: "sql-query-tuning", maxTurn: 1 })).toEqual([]);
+
+    // 2. reconcileOfferingTurns rejects out-of-range untrusted turn numbers without allocating beyond totalTurns
+    const reconciled = reconcileOfferingTurns({
+      totalTurns: 2,
+      rows: [
+        { turn: 1, hook_fired: true, hook_status: "ok", resolver_mode: "keyword", offered_skills: ["sql-query-tuning"], target_offered: true, latency_ms: 3, error_code: null },
+        { turn: 99_999_999, hook_fired: true, hook_status: "ok", resolver_mode: "keyword", offered_skills: ["sql-query-tuning"], target_offered: true, latency_ms: 3, error_code: null },
+      ],
+      resolverMode: "keyword",
+    });
+    expect(reconciled.map((r) => r.turn)).toEqual([1, 2]);
+    expect(reconciled[1]!.hook_status).toBe("missing");
+
+    // 3. injectPrompt defaults to true (delivering promptBlock); explicit injectPrompt=false keeps target_offered=false
+    const delivered = await evaluateTurnOffering(
+      { mode: "keyword", arm: "treatment", index: SAMPLE_INDEX, targetSkill: "sql-query-tuning" },
+      { turn: 1, query: "optimize slow postgres index" },
+    );
+    expect(delivered.promptBlock).toContain("sql-query-tuning");
+    expect(delivered.telemetry.target_offered).toBe(true);
+    expect(delivered.telemetry.offered_skills).toContain("sql-query-tuning");
+
+    const shadow = await evaluateTurnOffering(
+      { mode: "keyword", arm: "treatment", index: SAMPLE_INDEX, targetSkill: "sql-query-tuning", injectPrompt: false },
+      { turn: 1, query: "optimize slow postgres index" },
+    );
+    expect(shadow.promptBlock).toBeNull();
+    expect(shadow.telemetry.target_offered).toBe(false);
+    expect(shadow.telemetry.offered_skills).toEqual([]);
+
+    // 4. Arm scope mismatch fails closed even without forbiddenSlugs; explicit allowedIndexArms permits aliases
+    expect(() => validateArmSkillIndex(SAMPLE_INDEX, undefined, "control")).toThrow(OfferingIsolationError);
+    expect(() => validateArmSkillIndex(SAMPLE_INDEX, undefined, "control", ["treatment"])).not.toThrow();
+    expect(() =>
+      prepareArmIndexMount({ dir: scratch("arm-mismatch"), index: SAMPLE_INDEX, mode: "keyword", expectedArm: "none" }),
+    ).toThrow(OfferingIsolationError);
+
+    // 5. prepareArmIndexMount atomically replaces an existing mode-0444 offering-index.json on retry/repair
+    const retryDir = scratch("mount-retry");
+    const first = prepareArmIndexMount({ dir: retryDir, index: SAMPLE_INDEX, mode: "keyword", expectedArm: "treatment" });
+    const second = prepareArmIndexMount({ dir: retryDir, index: SAMPLE_INDEX, mode: "hybrid", expectedArm: "treatment" });
+    expect(second.indexSha256).toBe(first.indexSha256);
+    expect(second.env.GSTACK_EVAL_RESOLVER_MODE).toBe("hybrid");
   });
 });

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { resolveCall, type Call } from "../../src/skill-eval/cli/call.ts";
+import { skillEvalCommand } from "../../src/skill-eval/cli/skill-eval.ts";
 import { allowanceMicros, JUDGE_ALLOWANCE, SESSION_ALLOWANCE, sessionAllowance } from "../../src/skill-eval/cli/dry-run.ts";
 import { parseFlags, SKILL_EVAL_FLAGS, unbuiltFlags, type ParsedFlags } from "../../src/skill-eval/cli/flags.ts";
 import { DEFAULT_POLICY, hasOutputCaps, loadPolicy, OUTPUT_CAP_DEFAULTS, outputCapsFor, type LoadedPolicy } from "../../src/skill-eval/cli/policy.ts";
@@ -109,6 +110,23 @@ describe("the flags", () => {
     expect(parseFlags([...base("claude-opus-5-5"), "--resolver-mode", "bogus"], SKILL_EVAL_FLAGS, {})).toContain("one of vector, keyword, hybrid, static, none");
     expect(parseFlags([...base("claude-opus-5-5"), "--max-tool-output-bytes", "0"], SKILL_EVAL_FLAGS, {})).toContain("positive whole number");
     expect(parseFlags([...base("claude-opus-5-5"), "--artifact-max-bytes", "-5"], SKILL_EVAL_FLAGS, {})).toContain("positive whole number");
+    expect(refused([...base("claude-opus-5-5"), "--artifact-max-bytes", String(70 * 1024 * 1024)])).toContain("64 MiB");
+  });
+
+  test("standalone skillEvalCommand refuses vector, keyword and hybrid before spending, while static and none proceed", async () => {
+    for (const mode of ["vector", "keyword", "hybrid"] as const) {
+      const out: string[] = [];
+      const err: string[] = [];
+      const code = await skillEvalCommand(
+        [...base("claude-opus-5-5"), "--resolver-mode", mode, "--dry-run"],
+        { out: (s) => out.push(s), err: (s) => err.push(s) },
+        {},
+      );
+      expect(code).toBe(2);
+      expect(err.join("\n")).toContain("E_USAGE");
+      expect(err.join("\n")).toContain("--resolver-mode " + mode);
+      expect(out).toEqual([]);
+    }
   });
 });
 

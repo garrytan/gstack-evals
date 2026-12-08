@@ -752,7 +752,14 @@ export function claudeCodeDriver(o: ClaudeCodeOptions): ClaudeCodeDriver {
       }
       toolTraceWriter?.close();
       const offeringSummary: OfferingSummary | undefined = offeringRecorder ? offeringRecorder.finalize(offeringTurn) : undefined;
-      const artifactReceipt: ArtifactReceipt | undefined = o.artifacts ? compressTrialArtifacts({ trialDir: o.out, hostDir: o.out, config: o.artifacts }).receipt : undefined;
+      let artifactReceipt: ArtifactReceipt | undefined;
+      if (o.artifacts) {
+        try {
+          artifactReceipt = compressTrialArtifacts({ trialDir: o.out, hostDir: o.out, config: o.artifacts }).receipt;
+        } catch (error) {
+          infra(error);
+        }
+      }
       const size = (f: string) => {
         try {
           return o.skill?.dir ? statSync(join(o.skill.dir, f)).size : 0;

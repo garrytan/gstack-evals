@@ -18,7 +18,7 @@ import { unbuiltFlags, type ParsedFlags } from "./flags.ts";
 import { DEFAULT_POLICY, hasOutputCaps, loadPolicy, outputCapsFor, providerOf, type LoadedPolicy, type PolicyProvider } from "./policy.ts";
 import { MIN_SLOT_MAX_OUTPUT_TOKENS } from "../../runner/proxy/metering-proxy.ts";
 import { ITEM_NAME } from "../../runner/ledger/record.ts";
-import { DEFAULT_MAX_TOOL_OUTPUT_BYTES } from "../../trial/artifacts.ts";
+import { DEFAULT_MAX_DECOMPRESS_BYTES, DEFAULT_MAX_TOOL_OUTPUT_BYTES } from "../../trial/artifacts.ts";
 import { DEFAULT_RESOLVER_MODE, type ResolverMode } from "../../trial/offering.ts";
 import { canonical } from "./mirror.ts";
 
@@ -152,6 +152,7 @@ export function resolveCall(parsed: ParsedFlags, env: Env = process.env, home = 
   if (!Number.isSafeInteger(maxToolOutputBytes) || maxToolOutputBytes < 1) return usage("--max-tool-output-bytes must be a safe positive whole number");
   const artifactMaxBytes = (v.get("--artifact-max-bytes") as number | undefined) ?? null;
   if (artifactMaxBytes !== null && (!Number.isSafeInteger(artifactMaxBytes) || artifactMaxBytes < 1)) return usage("--artifact-max-bytes must be a safe positive whole number");
+  if (artifactMaxBytes !== null && artifactMaxBytes > DEFAULT_MAX_DECOMPRESS_BYTES) return usage("--artifact-max-bytes must be at most " + DEFAULT_MAX_DECOMPRESS_BYTES + " (64 MiB) so bounded archive verification can always decode stored trial artifacts");
   const ledger = ledgerPath(parsed.from.get("--ledger") === "flag" ? (v.get("--ledger") as string) : undefined, env, home);
   const record = recordPath(parsed.from.get("--ledger-record") === "flag" ? (v.get("--ledger-record") as string) : undefined, env, home);
   const runId = newRunId(arms.skill?.name ?? basename(dirname(tasks)));

@@ -142,6 +142,15 @@ export async function skillEvalCommand(argv: string[], io: Io = consoleIo, env: 
     if (json) writeErrorRecord(null, errorRecord({ code: call.code, operation: "call", message: call.message, context: errorContext(null, [], env) }, env), io.out);
     return 2;
   }
+  if (call.resolverMode === "vector" || call.resolverMode === "keyword" || call.resolverMode === "hybrid") {
+    const message =
+      "--resolver-mode " +
+      call.resolverMode +
+      " requires an arm-scoped skill index or evaluator-side resolver via HostRunInput.offering; the standalone CLI supports static or none";
+    io.err(codeLines("E_USAGE", ["skill-eval: " + message], HINT));
+    if (json) writeErrorRecord(null, errorRecord({ code: "E_USAGE", operation: "call", message, context: errorContext(call, [], env) }, env), io.out);
+    return 2;
+  }
   if (!json) io.out(effectiveLines(call).join("\n"));
   let report: PreflightReport | null = null;
   try {

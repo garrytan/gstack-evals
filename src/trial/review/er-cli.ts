@@ -272,7 +272,7 @@ async function erUnits(argv: string[], io: Io, env: Env): Promise<number> {
     io.out("lease " + closed.lease_id + " settled: " + usd(closed.committed) + " committed, " + closed.unknown + " unknown calls");
     const attempts = order.flatMap((c) => [1, 2].map((a) => join(sessionDir(out, c.model, c.arm, erTaskId(c.unit), c.pass), "a" + a)));
     const files = [runFile, join(out, "units.json"), erJournal(out), erStopsFile(out), ...attempts.flatMap((d) => [join(d, "trial.json"), ...["transcript.ndjson", "session.json", "er-opening.json", "gstack-state", "plan-coverage"].map((f) => join(d, "host", f))])];
-    copyToSink(out, files, sink.sink);
+    copyToSink(out, files, sink.sink, { includeCompressedSiblings: true });
     io.out("receipts copied to " + sink.sink);
     if (clone.fresh) rmSync(clone.dir, { recursive: true, force: true });
   }

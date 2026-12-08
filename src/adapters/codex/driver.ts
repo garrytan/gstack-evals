@@ -400,7 +400,7 @@ export function codexDriver(o: CodexOptions): CodexDriver {
           termination = { kind: "missing", code: "E_INFRA_FAILURE" };
           break;
         }
-        if (offeringRecorder) offeringRecorder.ingestCodexRollout(rollout);
+        if (offeringRecorder) offeringRecorder.ingestCodexRollout(rollout, turn);
         const fresh = codexQuestions(rollout).filter((q) => !seen.has(q.call_id) && q.questions.length);
         for (const q of fresh) seen.add(q.call_id);
         const ask = (x: CodexQuestion): AskQuestion => ({ question: x.title, ...(x.options ? { options: x.options.map((label) => ({ label })) } : {}) });
@@ -430,7 +430,14 @@ export function codexDriver(o: CodexOptions): CodexDriver {
       writeFileSync(join(o.out, "calls.json"), JSON.stringify({ calls, opened: use.opened, files_read: use.files }, null, 2) + "\n");
       toolTraceWriter?.close();
       const offeringSummary: OfferingSummary | undefined = offeringRecorder ? offeringRecorder.finalize(turnsExecuted) : undefined;
-      const artifactReceipt: ArtifactReceipt | undefined = o.artifacts ? compressTrialArtifacts({ trialDir: o.out, hostDir: o.out, config: o.artifacts }).receipt : undefined;
+      let artifactReceipt: ArtifactReceipt | undefined;
+      if (o.artifacts) {
+        try {
+          artifactReceipt = compressTrialArtifacts({ trialDir: o.out, hostDir: o.out, config: o.artifacts }).receipt;
+        } catch (error) {
+          appendFileSync(stderrLog, "adapter: artifact compression failed: " + (error instanceof Error ? error.message : String(error)) + "\n");
+        }
+      }
       const size = (f: string) => {
         try {
           return o.skill?.dir ? statSync(join(o.skill.dir, f)).size : 0;

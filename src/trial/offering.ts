@@ -10,8 +10,8 @@
 // deduplicate replayed Codex rollouts, treat sandbox-written telemetry as untrusted diagnostic
 // metadata that never gates verdicts, and strip skill slugs and target identifiers from mirrored
 // custody outputs.
-import { createHash } from "node:crypto";
-import { appendFileSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { appendFileSync, chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { OfferingSummary } from "../types.ts";
 import type { ReadOnlyMount } from "./sandbox.ts";
@@ -31,6 +31,7 @@ export const DEFAULT_OFFERING_TOP_K = 5;
 export const DEFAULT_OFFERING_TIMEOUT_MS = 5_000;
 export const MAX_SANDBOX_TELEMETRY_BYTES = 4 * 1024 * 1024;
 export const MAX_LOCAL_INDEX_BYTES = 16 * 1024 * 1024;
+export const MAX_OFFERING_TURNS = 10_000;
 const RRF_K = 60;
 
 export const isResolverMode = (value: unknown): value is ResolverMode =>
@@ -114,21 +115,25 @@ export interface OfferingConfig {
   forbiddenSlugs?: readonly string[];
   /** Arm label used for index validation and resolver requests. */
   arm?: string;
+  /** Optional explicit arm aliases accepted alongside arm when validating a shared LocalSkillIndex. */
+  allowedIndexArms?: readonly string[];
   /** Arm-scoped local index object or path to a JSON file. */
   index?: LocalSkillIndex | string;
   /** Optional evaluator-side resolver callback (overrides local index lookup when provided). */
   resolver?: SkillResolver;
+  /** Optional stable identifier for a programmatic resolver callback (included in session cache keys). */
+  resolverId?: string;
   /** Optional deterministic local embedder for vector or hybrid mode against a LocalSkillIndex. */
   embed?: (query: string) => Promise<readonly number[]> | readonly number[];
   /** Maximum skills offered per turn (default 5). */
   topK?: number;
   /** Per-turn resolver timeout in ms (default 5000). */
   timeoutMs?: number;
-  /** When true, prepend a compact offered-skills block to the turn prompt when skills are offered. */
+  /** Defaults to true when an evaluator-side index or resolver runs; set false for non-injecting observation (target_offered stays false). */
   injectPrompt?: boolean;
   /** Require embeddings in hybrid mode instead of falling back to keyword ranking when absent. */
   strictEmbeddings?: boolean;
-  /** Optional path relative to work dir where a sandbox hook may write diagnostic telemetry JSONL. */
+  /** Optional relative path under the agent's home directory where a sandbox hook may write diagnostic telemetry JSONL. */
   sandboxTelemetryRelPath?: string;
 }
 
@@ -155,14 +160,27 @@ function assertNoCredentials(obj: unknown, path = "index"): void {
   }
 }
 
-/** Validates an arm-scoped local skill index and enforces masked control slug isolation. */
-export function validateArmSkillIndex(index: LocalSkillIndex, forbiddenSlugs?: readonly string[]): void {
+/** Validates an arm-scoped local skill index and enforces arm scope and masked control slug isolation. */
+export function validateArmSkillIndex(
+  index: LocalSkillIndex,
+  forbiddenSlugs?: readonly string[],
+  expectedArm?: string,
+  allowedIndexArms?: readonly string[],
+): void {
   if (!index || typeof index !== "object" || Array.isArray(index)) {
     throw new OfferingIsolationError("local skill index must be a JSON object");
   }
   assertNoCredentials(index);
   if (index.schema_version !== 1) throw new OfferingIsolationError("local skill index schema_version must be 1");
   if (typeof index.arm !== "string" || !index.arm.trim()) throw new OfferingIsolationError("local skill index requires a non-empty arm name");
+  if (expectedArm !== undefined && expectedArm.trim()) {
+    const allowed = new Set<string>([normalizeSlug(expectedArm), ...(allowedIndexArms ?? []).map(normalizeSlug).filter(Boolean)]);
+    if (!allowed.has(normalizeSlug(index.arm))) {
+      throw new OfferingIsolationError(
+        "local skill index arm " + JSON.stringify(index.arm) + " does not match expected arm scope " + JSON.stringify(expectedArm),
+      );
+    }
+  }
   if (!Array.isArray(index.skills)) throw new OfferingIsolationError("local skill index skills must be an array");
   const forbidden = forbiddenSet(forbiddenSlugs);
   const seen = new Set<string>();
@@ -221,7 +239,12 @@ function readRegularFileBounded(filePath: string, maxBytes: number): Buffer {
 }
 
 /** Loads and validates a LocalSkillIndex from memory or a regular JSON file. */
-export function loadLocalSkillIndex(indexOrPath: LocalSkillIndex | string, forbiddenSlugs?: readonly string[]): LocalSkillIndex {
+export function loadLocalSkillIndex(
+  indexOrPath: LocalSkillIndex | string,
+  forbiddenSlugs?: readonly string[],
+  expectedArm?: string,
+  allowedIndexArms?: readonly string[],
+): LocalSkillIndex {
   let index: LocalSkillIndex;
   if (typeof indexOrPath === "string") {
     const raw = readRegularFileBounded(indexOrPath, MAX_LOCAL_INDEX_BYTES);
@@ -233,8 +256,15 @@ export function loadLocalSkillIndex(indexOrPath: LocalSkillIndex | string, forbi
   } else {
     index = indexOrPath;
   }
-  validateArmSkillIndex(index, forbiddenSlugs);
+  validateArmSkillIndex(index, forbiddenSlugs, expectedArm, allowedIndexArms);
   return index;
+}
+
+/** Canonicalizes a validated LocalSkillIndex and returns its payload and SHA-256 digest. */
+export function serializeLocalSkillIndex(index: LocalSkillIndex): { payload: string; sha256: string } {
+  const canonicalSkills = [...index.skills].sort((a, b) => a.slug.localeCompare(b.slug));
+  const payload = JSON.stringify({ schema_version: 1, arm: index.arm, skills: canonicalSkills }, null, 2) + "\n";
+  return { payload, sha256: createHash("sha256").update(payload).digest("hex") };
 }
 
 /**
@@ -246,20 +276,28 @@ export function prepareArmIndexMount(opts: {
   index: LocalSkillIndex | string;
   mode: ResolverMode;
   forbiddenSlugs?: readonly string[];
+  expectedArm?: string;
+  allowedIndexArms?: readonly string[];
   mountPath?: string;
 }): { mount: ReadOnlyMount; env: Record<string, string>; indexSha256: string } {
   if (!isResolverMode(opts.mode)) throw new OfferingIsolationError("invalid resolver mode: " + String(opts.mode));
-  const loaded = loadLocalSkillIndex(opts.index, opts.forbiddenSlugs);
-  const canonicalSkills = [...loaded.skills].sort((a, b) => a.slug.localeCompare(b.slug));
-  const payload = JSON.stringify({ schema_version: 1, arm: loaded.arm, skills: canonicalSkills }, null, 2) + "\n";
-  const indexSha256 = createHash("sha256").update(payload).digest("hex");
+  const loaded = loadLocalSkillIndex(opts.index, opts.forbiddenSlugs, opts.expectedArm, opts.allowedIndexArms);
+  const { payload, sha256: indexSha256 } = serializeLocalSkillIndex(loaded);
   const mountPath = opts.mountPath ?? ARM_INDEX_MOUNT_PATH;
   if (!mountPath.startsWith("/") || mountPath.includes("..") || mountPath.includes("://")) {
     throw new OfferingIsolationError("invalid container mount path for local skill index: " + mountPath);
   }
   mkdirSync(opts.dir, { recursive: true });
   const hostPath = join(opts.dir, "offering-index.json");
-  writeFileSync(hostPath, payload, { mode: 0o444 });
+  const tmpPath = join(opts.dir, ".offering-index.tmp-" + randomUUID());
+  try {
+    writeFileSync(tmpPath, payload, { mode: 0o600 });
+    chmodSync(tmpPath, 0o444);
+    renameSync(tmpPath, hostPath);
+  } catch (error) {
+    rmSync(tmpPath, { force: true });
+    throw error;
+  }
   return {
     mount: { host: hostPath, path: mountPath },
     env: {
@@ -489,7 +527,7 @@ export async function evaluateTurnOffering(
 
   let resolver: SkillResolver | null = config.resolver ?? null;
   if (!resolver && config.index !== undefined) {
-    const loaded = loadLocalSkillIndex(config.index, config.forbiddenSlugs);
+    const loaded = loadLocalSkillIndex(config.index, config.forbiddenSlugs, config.arm, config.allowedIndexArms);
     resolver = createLocalIndexResolver(loaded, {
       ...(config.embed ? { embed: config.embed } : {}),
       ...(config.forbiddenSlugs ? { forbiddenSlugs: config.forbiddenSlugs } : {}),
@@ -578,18 +616,22 @@ export async function evaluateTurnOffering(
         promptBlock: null,
       };
     }
-    const target_offered = targetNorm !== null && !forbidden.has(targetNorm) && offered.some((s) => normalizeSlug(s) === targetNorm);
+    const shouldInject = config.injectPrompt !== false;
+    const promptBlock = shouldInject && offered.length > 0 ? formatOfferedSkillsBlock(offered) : null;
+    const delivered = promptBlock !== null;
+    const deliveredSkills = delivered ? offered : [];
+    const target_offered =
+      delivered && targetNorm !== null && !forbidden.has(targetNorm) && deliveredSkills.some((s) => normalizeSlug(s) === targetNorm);
     const telemetry: OfferingTurnTelemetry = {
       turn,
       hook_fired: true,
       hook_status: "ok",
       resolver_mode: mode,
-      offered_skills: offered,
+      offered_skills: deliveredSkills,
       target_offered,
       latency_ms,
       error_code: null,
     };
-    const promptBlock = config.injectPrompt && offered.length > 0 ? formatOfferedSkillsBlock(offered) : null;
     return { telemetry, promptBlock };
   } catch (error) {
     if (error instanceof OfferingIsolationError) throw error;
@@ -636,7 +678,7 @@ export function appendOfferingTelemetry(filePath: string, row: OfferingTurnTelem
 function parseOfferingObject(raw: unknown): OfferingTurnTelemetry | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const o = raw as Record<string, unknown>;
-  if (typeof o.turn !== "number" || !Number.isInteger(o.turn) || o.turn < 1) return null;
+  if (typeof o.turn !== "number" || !Number.isInteger(o.turn) || o.turn < 1 || o.turn > MAX_OFFERING_TURNS) return null;
   if (typeof o.hook_fired !== "boolean") return null;
   if (!isOfferingHookStatus(o.hook_status)) return null;
   if (!isResolverMode(o.resolver_mode)) return null;
@@ -703,9 +745,10 @@ export function reconcileOfferingTurns(opts: {
   rows: readonly OfferingTurnTelemetry[];
   resolverMode: ResolverMode;
 }): OfferingTurnTelemetry[] {
-  const deduped = dedupeOfferingRows(opts.rows);
+  const maxTurn = Math.min(MAX_OFFERING_TURNS, Math.max(0, Math.floor(opts.totalTurns)));
+  const boundedRows = opts.rows.filter((r) => Number.isInteger(r.turn) && r.turn >= 1 && r.turn <= maxTurn);
+  const deduped = dedupeOfferingRows(boundedRows);
   const byTurn = new Map<number, OfferingTurnTelemetry>(deduped.map((r) => [r.turn, r]));
-  const maxTurn = Math.max(Math.max(0, Math.floor(opts.totalTurns)), ...byTurn.keys());
   const out: OfferingTurnTelemetry[] = [];
   for (let turn = 1; turn <= maxTurn; turn++) {
     const existing = byTurn.get(turn);
@@ -727,16 +770,20 @@ export function reconcileOfferingTurns(opts: {
 }
 
 /**
- * Extracts per-turn offering telemetry embedded in a Codex rollout JSONL (e.g. from hook output
- * or offering telemetry items), deduplicating replayed entries across resumes by event/call id
- * and turn number. Always diagnostic; never throws on malformed rollout lines.
+ * Extracts per-turn offering telemetry from dedicated structured hook events in a Codex rollout
+ * JSONL (type="event_msg" with payload.offering_telemetry, or top-level type="offering_telemetry").
+ * Never parses free-text tool outputs (function_call_output, assistant text, etc.), deduplicates
+ * replayed entries across resumes by event id and turn number, and rejects out-of-range turns.
  */
 export function extractCodexRolloutOffering(
   rollout: string,
-  opts: { resolverMode?: ResolverMode; targetSkill?: string | null; forbiddenSlugs?: readonly string[] } = {},
+  opts: { resolverMode?: ResolverMode; targetSkill?: string | null; forbiddenSlugs?: readonly string[]; maxTurn?: number } = {},
 ): OfferingTurnTelemetry[] {
+  if (opts.resolverMode === "none") return [];
   const forbidden = forbiddenSet(opts.forbiddenSlugs);
   const targetNorm = opts.targetSkill ? normalizeSlug(opts.targetSkill) : null;
+  const maxAllowedTurn =
+    opts.maxTurn !== undefined ? Math.min(MAX_OFFERING_TURNS, Math.max(0, Math.floor(opts.maxTurn))) : MAX_OFFERING_TURNS;
   const seenEvents = new Set<string>();
   const rawRows: OfferingTurnTelemetry[] = [];
   let userMsgTurns = 0;
@@ -761,40 +808,27 @@ export function extractCodexRolloutOffering(
     }
     const inferredTurn = userMsgTurns > 0 ? userMsgTurns : responseUserTurns;
 
+    // Accept only explicit hook/telemetry event envelopes; never inspect response_item or tool stdout.
+    if (obj.type !== "event_msg" && obj.type !== "offering_telemetry") continue;
     const payload = (obj.payload && typeof obj.payload === "object" && !Array.isArray(obj.payload) ? obj.payload : obj) as Record<string, unknown>;
     const eventId =
       typeof payload.event_id === "string"
         ? payload.event_id
-        : typeof payload.call_id === "string"
-          ? payload.call_id
-          : typeof obj.id === "string"
-            ? obj.id
-            : null;
+        : typeof obj.id === "string"
+          ? obj.id
+          : null;
 
     let candidate: unknown = null;
-    if (payload.offering_telemetry && typeof payload.offering_telemetry === "object") {
+    if (payload.offering_telemetry && typeof payload.offering_telemetry === "object" && !Array.isArray(payload.offering_telemetry)) {
       candidate = payload.offering_telemetry;
-    } else if (typeof payload.hook_fired === "boolean" && isOfferingHookStatus(payload.hook_status)) {
+    } else if (obj.type === "offering_telemetry" && typeof payload.hook_fired === "boolean" && isOfferingHookStatus(payload.hook_status)) {
       candidate = payload;
-    } else if (typeof payload.output === "string" && payload.output.includes("offered_skills") && payload.output.includes("hook_status")) {
-      for (const sub of payload.output.split("\n")) {
-        const s = sub.trim();
-        if (!s.startsWith("{") || !s.endsWith("}")) continue;
-        try {
-          const parsedSub = JSON.parse(s);
-          if (parsedSub && typeof parsedSub === "object" && "hook_status" in parsedSub && "offered_skills" in parsedSub) {
-            candidate = parsedSub;
-            break;
-          }
-        } catch {
-          continue;
-        }
-      }
     }
 
     if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) continue;
     const c = candidate as Record<string, unknown>;
     const turn = typeof c.turn === "number" && Number.isInteger(c.turn) && c.turn >= 1 ? c.turn : Math.max(1, inferredTurn);
+    if (turn > maxAllowedTurn) continue;
     const dedupeKey = eventId ? "id:" + eventId : "turn:" + turn + ":" + JSON.stringify(c.offered_skills ?? []);
     if (seenEvents.has(dedupeKey)) continue;
     seenEvents.add(dedupeKey);
@@ -837,10 +871,17 @@ export function readSandboxOfferingTelemetry(
     defaultResolverMode?: ResolverMode;
     targetSkill?: string | null;
     forbiddenSlugs?: readonly string[];
+    maxTurn?: number;
   } = {},
 ): { rows: OfferingTurnTelemetry[]; diagnostic_warnings: string[] } {
   const warnings: string[] = [];
+  if (opts.defaultResolverMode === "none") {
+    if (existsSync(filePath)) warnings.push("sandbox offering telemetry ignored in resolver_mode=none");
+    return { rows: [], diagnostic_warnings: warnings };
+  }
   if (!existsSync(filePath)) return { rows: [], diagnostic_warnings: warnings };
+  const maxAllowedTurn =
+    opts.maxTurn !== undefined ? Math.min(MAX_OFFERING_TURNS, Math.max(0, Math.floor(opts.maxTurn))) : MAX_OFFERING_TURNS;
   let raw: Buffer;
   try {
     raw = readRegularFileBounded(filePath, opts.maxBytes ?? MAX_SANDBOX_TELEMETRY_BYTES);
@@ -865,6 +906,10 @@ export function readSandboxOfferingTelemetry(
     const row = parseOfferingObject(obj);
     if (!row) {
       badLines++;
+      continue;
+    }
+    if (row.turn > maxAllowedTurn) {
+      warnings.push("sandbox offering telemetry ignored out-of-range turn " + row.turn + " (max " + maxAllowedTurn + ")");
       continue;
     }
     const filtered = row.offered_skills.filter((s) => !forbidden.has(normalizeSlug(s)));
@@ -973,22 +1018,26 @@ export class OfferingRecorder {
     });
   }
 
-  ingestCodexRollout(rollout: string): void {
+  ingestCodexRollout(rollout: string, maxTurn?: number): void {
+    if (this.config.mode === "none") return;
     const extracted = extractCodexRolloutOffering(rollout, {
       resolverMode: this.config.mode,
       targetSkill: this.config.targetSkill,
       forbiddenSlugs: this.config.forbiddenSlugs,
+      ...(maxTurn !== undefined ? { maxTurn } : {}),
     });
     for (const row of extracted) this.mergeRow(row);
   }
 
-  ingestSandboxFile(path: string): void {
+  ingestSandboxFile(path: string, maxTurn?: number): void {
     const { rows, diagnostic_warnings } = readSandboxOfferingTelemetry(path, {
       defaultResolverMode: this.config.mode,
       targetSkill: this.config.targetSkill,
       forbiddenSlugs: this.config.forbiddenSlugs,
+      ...(maxTurn !== undefined ? { maxTurn } : {}),
     });
     this.warnings.push(...diagnostic_warnings);
+    if (this.config.mode === "none") return;
     for (const row of rows) this.mergeRow(row);
   }
 

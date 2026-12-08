@@ -853,6 +853,11 @@ describe("offering telemetry and zstd trial artifacts in runOnHost (keyless)", (
   test("wires resolverMode, arm-scoped offering and zstd artifacts into trial records, cells.ndjson, mirror and verdict, and busts cache on mode change", async () => {
     const calibrationOffering: unknown[] = [];
     const taskOfferingModes: Record<string, string | undefined> = {};
+    const beforeIndex = {
+      schema_version: 1 as const,
+      arm: "before",
+      skills: [{ slug: SKILL, description: "Greet the user cleanly with hello", keywords: ["hello", "greet"] }],
+    };
     const treatmentIndex = {
       schema_version: 1 as const,
       arm: "after",
@@ -893,7 +898,7 @@ describe("offering telemetry and zstd trial artifacts in runOnHost (keyless)", (
       extra: {
         resolverMode: "keyword",
         offering: {
-          before: { index: treatmentIndex },
+          before: { index: beforeIndex },
           after: { index: treatmentIndex },
           none: { index: controlIndex, forbiddenSlugs: [SKILL] },
         },
@@ -949,18 +954,63 @@ describe("offering telemetry and zstd trial artifacts in runOnHost (keyless)", (
     expect(mirroredVerdict.artifacts).toEqual(verdict.artifacts);
     expect(readFileSync(join(mirror, "cells.ndjson"), "utf8")).not.toContain("neutral-style");
 
-    // Changing resolverMode on resume refuses with E_CACHE_STALE naming resolver_mode.
-    const resumed = await runHost("claude", {
+    // Changing resolverMode, per-arm offering config, OR artifact bounds on resume refuses with E_CACHE_STALE.
+    const resumedMode = await runHost("claude", {
       root,
-      extra: { resolverMode: "vector", reuse: journal },
+      extra: {
+        resolverMode: "vector",
+        offering: {
+          before: { index: beforeIndex },
+          after: { index: treatmentIndex },
+          none: { index: controlIndex, forbiddenSlugs: [SKILL] },
+        },
+        artifacts: { maxToolOutputBytes: 256, artifactMaxBytes: 64 * 1024 },
+        reuse: journal,
+      },
       rigOf: (h, arms) => ({ ...rig(h, "claude", arms), driver: driverFactory }),
     });
-    expect(resumed.run.stale.length).toBeGreaterThan(0);
-    expect(resumed.run.stale[0]!.code).toBe("E_CACHE_STALE");
-    expect(resumed.run.stale[0]!.message).toContain("resolver_mode");
+    expect(resumedMode.run.stale.length).toBeGreaterThan(0);
+    expect(resumedMode.run.stale[0]!.code).toBe("E_CACHE_STALE");
+    expect(resumedMode.run.stale[0]!.message).toContain("resolver_mode");
+
+    const resumedOffering = await runHost("claude", {
+      root,
+      extra: {
+        resolverMode: "keyword",
+        offering: {
+          before: { index: beforeIndex, topK: 2 },
+          after: { index: treatmentIndex, injectPrompt: false },
+          none: { index: controlIndex, forbiddenSlugs: [SKILL] },
+        },
+        artifacts: { maxToolOutputBytes: 256, artifactMaxBytes: 64 * 1024 },
+        reuse: journal,
+      },
+      rigOf: (h, arms) => ({ ...rig(h, "claude", arms), driver: driverFactory }),
+    });
+    expect(resumedOffering.run.stale.length).toBeGreaterThan(0);
+    expect(resumedOffering.run.stale[0]!.message).toContain("offering");
+
+    const resumedArtifacts = await runHost("claude", {
+      root,
+      extra: {
+        resolverMode: "keyword",
+        offering: {
+          before: { index: beforeIndex },
+          after: { index: treatmentIndex },
+          none: { index: controlIndex, forbiddenSlugs: [SKILL] },
+        },
+        artifacts: { maxToolOutputBytes: 128, artifactMaxBytes: 32 * 1024 },
+        reuse: journal,
+      },
+      rigOf: (h, arms) => ({ ...rig(h, "claude", arms), driver: driverFactory }),
+    });
+    expect(resumedArtifacts.run.stale.length).toBeGreaterThan(0);
+    expect(resumedArtifacts.run.stale[0]!.message).toContain("artifacts");
   });
 
-  test("masked control arm with forbidden treatment slug fails closed in runOnHost", async () => {
+  test("runOnHost refuses vector/keyword/hybrid without an arm index or resolver, fails closed on masked control leaks, and always finalizes meters on error", async () => {
+    const cleanBefore = { schema_version: 1 as const, arm: "before", skills: [{ slug: "neutral-a", description: "A" }] };
+    const cleanAfter = { schema_version: 1 as const, arm: "after", skills: [{ slug: SKILL, description: "Target" }] };
     const poisonedControl = {
       schema_version: 1 as const,
       arm: "none",
@@ -984,13 +1034,57 @@ describe("offering telemetry and zstd trial artifacts in runOnHost (keyless)", (
     });
     await expect(
       runHost("claude", {
+        extra: { resolverMode: "vector" },
+        rigOf: (h, arms) => ({ ...rig(h, "claude", arms), driver: driverFactory }),
+      }),
+    ).rejects.toThrow("E_USAGE");
+
+    await expect(
+      runHost("claude", {
         extra: {
           resolverMode: "keyword",
-          offering: { none: { index: poisonedControl, forbiddenSlugs: [SKILL] } },
+          offering: {
+            before: { index: cleanBefore },
+            after: { index: cleanAfter },
+            none: { index: poisonedControl, forbiddenSlugs: [SKILL] },
+          },
         },
         rigOf: (h, arms) => ({ ...rig(h, "claude", arms), driver: driverFactory }),
       }),
     ).rejects.toThrow(OfferingIsolationError);
+
+    let boundCount = 0;
+    let finalizedCount = 0;
+    const throwingDriver = (o: Parameters<NonNullable<HostRig["driver"]>>[0]) => ({
+      async run(_session: unknown, task: { id: string; prompt: string }) {
+        if (task.prompt.includes("gstack-evals-sentinel") || task.prompt.includes("Run this shell command")) {
+          return driverFactory(o).run(_session, task);
+        }
+        throw new OfferingIsolationError("mid-session resolver leak");
+      },
+    });
+    await expect(
+      runHost("claude", {
+        extra: { resolverMode: "none" },
+        rigOf: (h, arms) => {
+          const baseRig = rig(h, "claude", arms);
+          return {
+            ...baseRig,
+            driver: throwingDriver,
+            async bind(req) {
+              boundCount++;
+              return baseRig.bind(req);
+            },
+            async finalize(id) {
+              finalizedCount++;
+              return baseRig.finalize(id);
+            },
+          };
+        },
+      }),
+    ).rejects.toThrow(OfferingIsolationError);
+    expect(boundCount).toBeGreaterThan(0);
+    expect(finalizedCount).toBe(boundCount);
   });
 });
 

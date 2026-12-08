@@ -22,6 +22,16 @@ export const DEFAULT_MAX_TOOL_OUTPUT_BYTES = 256 * 1024;
 export const DEFAULT_ARTIFACT_MAX_BYTES = 32 * 1024 * 1024;
 export const DEFAULT_MAX_DECOMPRESS_BYTES = 64 * 1024 * 1024;
 
+/** Canonical filenames of zstd-compressed trial artifacts written by compressTrialArtifacts. */
+export const KNOWN_TRIAL_ZSTD_ARTIFACTS: ReadonlySet<string> = new Set([
+  "transcript.jsonl.zst",
+  "tool-trace.jsonl.zst",
+  "offering.jsonl.zst",
+  "wire.jsonl.zst",
+  "cli-stderr.log.zst",
+  "codex-sessions.tar.zst",
+]);
+
 export const MAX_TOOL_OUTPUT_BYTES_ENV = "GSTACK_EVALS_MAX_TOOL_OUTPUT_BYTES";
 export const ARTIFACT_MAX_BYTES_ENV = "GSTACK_EVALS_ARTIFACT_MAX_BYTES";
 
@@ -449,6 +459,27 @@ export function boundJsonValue(
       seen.delete(v);
       return out;
     }
+    if (isTruncatedBlobMarker(v)) {
+      const m = v as TruncatedBlobMarker;
+      const out: Record<string, unknown> = {
+        truncated: true,
+        original_bytes: m.original_bytes,
+        sha256: m.sha256,
+      };
+      if (typeof m.preview === "string") {
+        const previewCap = opts.previewBytes !== undefined ? Math.min(opts.previewBytes, maxToolOutputBytes) : maxToolOutputBytes;
+        out.preview =
+          Buffer.byteLength(m.preview, "utf8") <= previewCap
+            ? m.preview
+            : sliceUtf8Bytes(Buffer.from(m.preview, "utf8"), previewCap);
+      }
+      seen.delete(v);
+      return out;
+    }
+    if (isSpillTruncatedMarker(v)) {
+      seen.delete(v);
+      return { ...(v as Record<string, unknown>) };
+    }
     const out: Record<string, unknown> = {};
     for (const [k, child] of Object.entries(v as Record<string, unknown>)) {
       if (child === undefined) continue;
@@ -488,7 +519,8 @@ export class BoundedJsonlWriter {
     const bounded = boundJsonValue(record, this.bounds.maxToolOutputBytes, { previewBytes: this.bounds.previewBytes });
     const line = JSON.stringify(bounded.value) + "\n";
     const lineBytes = Buffer.byteLength(line, "utf8");
-    if (this.rawBytes + lineBytes > this.bounds.artifactMaxBytes) {
+    const reserve = this.bounds.artifactMaxBytes >= SPILL_MARKER_RESERVE ? SPILL_MARKER_RESERVE : 0;
+    if (this.droppedLines > 0 || this.rawBytes + lineBytes > this.bounds.artifactMaxBytes - reserve) {
       this.droppedLines++;
       this.droppedBytes += lineBytes;
       return false;
@@ -503,15 +535,12 @@ export class BoundedJsonlWriter {
     if (!this.closed) {
       this.closed = true;
       if (this.droppedLines > 0) {
-        const marker = JSON.stringify({
-          type: "artifact_spill_truncated",
-          truncated: true,
-          dropped_lines: this.droppedLines,
-          dropped_bytes: this.droppedBytes,
-          ceiling_bytes: this.bounds.artifactMaxBytes,
-        }) + "\n";
-        appendFileSync(this.filePath, marker);
-        this.rawBytes += Buffer.byteLength(marker, "utf8");
+        const marker = formatSpillMarker(this.droppedLines, this.droppedBytes, this.bounds.artifactMaxBytes);
+        const markerBytes = Buffer.byteLength(marker, "utf8");
+        if (this.rawBytes + markerBytes <= this.bounds.artifactMaxBytes) {
+          appendFileSync(this.filePath, marker);
+          this.rawBytes += markerBytes;
+        }
       }
     }
     return {
@@ -678,10 +707,86 @@ function writeAtomic(destPath: string, bytes: Uint8Array): void {
   }
 }
 
+const SPILL_MARKER_RESERVE = 192;
+
+function formatSpillMarker(droppedLines: number, droppedBytes: number, ceilingBytes: number): string {
+  return (
+    JSON.stringify({
+      type: "artifact_spill_truncated",
+      truncated: true,
+      dropped_lines: droppedLines,
+      dropped_bytes: droppedBytes,
+      ceiling_bytes: ceilingBytes,
+    }) + "\n"
+  );
+}
+
+function isSpillTruncatedMarker(v: unknown): boolean {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+  const o = v as Record<string, unknown>;
+  const keys = Object.keys(o);
+  return (
+    o.type === "artifact_spill_truncated" &&
+    o.truncated === true &&
+    typeof o.dropped_lines === "number" &&
+    Number.isSafeInteger(o.dropped_lines) &&
+    o.dropped_lines >= 0 &&
+    typeof o.dropped_bytes === "number" &&
+    Number.isSafeInteger(o.dropped_bytes) &&
+    o.dropped_bytes >= 0 &&
+    typeof o.ceiling_bytes === "number" &&
+    Number.isSafeInteger(o.ceiling_bytes) &&
+    o.ceiling_bytes >= 0 &&
+    keys.every((k) => k === "type" || k === "truncated" || k === "dropped_lines" || k === "dropped_bytes" || k === "ceiling_bytes")
+  );
+}
+
 function isTruncatedBlobMarker(v: unknown): boolean {
   if (!v || typeof v !== "object" || Array.isArray(v)) return false;
   const o = v as Record<string, unknown>;
-  return o.truncated === true && typeof o.original_bytes === "number" && typeof o.sha256 === "string" && /^[0-9a-f]{64}$/.test(o.sha256);
+  const keys = Object.keys(o);
+  if (!keys.every((k) => k === "truncated" || k === "original_bytes" || k === "sha256" || k === "preview")) return false;
+  if (o.preview !== undefined && typeof o.preview !== "string") return false;
+  return (
+    o.truncated === true &&
+    typeof o.original_bytes === "number" &&
+    Number.isSafeInteger(o.original_bytes) &&
+    o.original_bytes >= 0 &&
+    typeof o.sha256 === "string" &&
+    /^[0-9a-f]{64}$/.test(o.sha256)
+  );
+}
+
+function finalizeSpillBoundedLines(
+  outLines: string[],
+  outLineBytes: number[],
+  rawBytes: number,
+  droppedLines: number,
+  droppedBytes: number,
+  remainingCeiling: number,
+  ceilingBytes: number,
+): { rawBytes: number; droppedLines: number } {
+  if (droppedLines <= 0) return { rawBytes, droppedLines };
+  let curBytes = rawBytes;
+  let curDropped = droppedLines;
+  let curDroppedBytes = droppedBytes;
+  for (;;) {
+    const marker = formatSpillMarker(curDropped, curDroppedBytes, ceilingBytes);
+    const markerBytes = Buffer.byteLength(marker, "utf8");
+    if (curBytes + markerBytes <= remainingCeiling) {
+      outLines.push(marker);
+      outLineBytes.push(markerBytes);
+      return { rawBytes: curBytes + markerBytes, droppedLines: curDropped };
+    }
+    if (outLines.length === 0) {
+      return { rawBytes: curBytes, droppedLines: curDropped };
+    }
+    outLines.pop();
+    const poppedBytes = outLineBytes.pop()!;
+    curBytes -= poppedBytes;
+    curDropped++;
+    curDroppedBytes += poppedBytes;
+  }
 }
 
 function countPreTruncatedMarkers(v: unknown): number {
@@ -693,73 +798,11 @@ function countPreTruncatedMarkers(v: unknown): number {
   return count;
 }
 
-function boundJsonlContent(
-  text: string,
-  bounds: ResolvedArtifactBounds,
-  remainingCeiling: number,
-): { boundedText: string; rawBytes: number; truncatedBlobs: number; spillTruncated: boolean } {
-  const outLines: string[] = [];
-  let rawBytes = 0;
-  let truncatedBlobs = 0;
-  let preSpillTruncated = false;
-  let droppedLines = 0;
-  let droppedBytes = 0;
-
-  for (const rawLine of text.split("\n")) {
-    if (!rawLine.trim()) continue;
-    let serialized: string;
-    try {
-      const parsed = JSON.parse(rawLine);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && (parsed as Record<string, unknown>).type === "artifact_spill_truncated" && (parsed as Record<string, unknown>).truncated === true) {
-        preSpillTruncated = true;
-      }
-      const preMarkers = countPreTruncatedMarkers(parsed);
-      const bounded = boundJsonValue(parsed, bounds.maxToolOutputBytes, { previewBytes: bounds.previewBytes });
-      truncatedBlobs += preMarkers + bounded.truncatedBlobs;
-      serialized = JSON.stringify(bounded.value) + "\n";
-    } catch {
-      const bounded = boundBlob(rawLine, bounds.maxToolOutputBytes, { previewBytes: bounds.previewBytes });
-      if (typeof bounded !== "string") {
-        truncatedBlobs++;
-        serialized = JSON.stringify(bounded) + "\n";
-      } else {
-        serialized = bounded + "\n";
-      }
-    }
-    const lineBytes = Buffer.byteLength(serialized, "utf8");
-    if (rawBytes + lineBytes > remainingCeiling) {
-      droppedLines++;
-      droppedBytes += lineBytes;
-      continue;
-    }
-    outLines.push(serialized);
-    rawBytes += lineBytes;
-  }
-
-  if (droppedLines > 0) {
-    const marker = JSON.stringify({
-      type: "artifact_spill_truncated",
-      truncated: true,
-      dropped_lines: droppedLines,
-      dropped_bytes: droppedBytes,
-      ceiling_bytes: bounds.artifactMaxBytes,
-    }) + "\n";
-    outLines.push(marker);
-    rawBytes += Buffer.byteLength(marker, "utf8");
-  }
-
-  return {
-    boundedText: outLines.join(""),
-    rawBytes,
-    truncatedBlobs,
-    spillTruncated: preSpillTruncated || droppedLines > 0,
-  };
-}
-
 /**
- * Compresses a single JSONL / NDJSON file into a bounded sibling .jsonl.zst file without
- * modifying or renaming srcPath. Oversized blobs are hashed before truncation and replaced
- * prior to JSONL serialization so lines never tear.
+ * Streams a single JSONL / NDJSON file into a bounded UTF-8 buffer without buffering unbounded
+ * lines in RAM or modifying srcPath. Oversized blobs and oversized lines are hashed before
+ * truncation and replaced prior to JSONL serialization so lines never tear, and final rawBytes
+ * never exceeds remainingCeiling (including any spill marker).
  */
 function streamBoundJsonlFile(
   srcPath: string,
@@ -767,11 +810,25 @@ function streamBoundJsonlFile(
   remainingCeiling: number,
 ): { boundedText: string; rawBytes: number; truncatedBlobs: number; spillTruncated: boolean } {
   const outLines: string[] = [];
+  const outLineBytes: number[] = [];
   let rawBytes = 0;
   let truncatedBlobs = 0;
   let preSpillTruncated = false;
   let droppedLines = 0;
   let droppedBytes = 0;
+  const maxLineParseBytes = Math.min(16 * 1024 * 1024, Math.max(4 * 1024 * 1024, bounds.maxToolOutputBytes * 16));
+
+  const appendSerialized = (serialized: string) => {
+    const lineBytes = Buffer.byteLength(serialized, "utf8");
+    if (droppedLines > 0 || rawBytes + lineBytes > remainingCeiling) {
+      droppedLines++;
+      droppedBytes += lineBytes;
+      return;
+    }
+    outLines.push(serialized);
+    outLineBytes.push(lineBytes);
+    rawBytes += lineBytes;
+  };
 
   const processLine = (rawLine: string) => {
     if (!rawLine.trim()) return;
@@ -794,20 +851,76 @@ function streamBoundJsonlFile(
         serialized = bounded + "\n";
       }
     }
-    const lineBytes = Buffer.byteLength(serialized, "utf8");
-    if (rawBytes + lineBytes > remainingCeiling) {
-      droppedLines++;
-      droppedBytes += lineBytes;
-      return;
-    }
-    outLines.push(serialized);
-    rawBytes += lineBytes;
+    appendSerialized(serialized);
   };
 
-  const fd = openSync(srcPath, constants.O_RDONLY);
+  const fd = openSync(srcPath, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
-    const chunkBuf = Buffer.allocUnsafe(1024 * 1024);
-    let carry: Buffer = Buffer.alloc(0);
+    const chunkBuf = Buffer.allocUnsafe(64 * 1024);
+    let carryChunks: Buffer[] = [];
+    let carryBytes = 0;
+    let overflowHasher: ReturnType<typeof createHash> | null = null;
+    let previewChunks: Buffer[] = [];
+    let previewBytes = 0;
+    const previewLimit = Math.min(bounds.previewBytes, bounds.maxToolOutputBytes);
+
+    const addPreview = (buf: Uint8Array) => {
+      if (previewLimit <= 0 || previewBytes >= previewLimit || buf.byteLength === 0) return;
+      const take = Math.min(buf.byteLength, previewLimit - previewBytes);
+      previewChunks.push(Buffer.from(buf.subarray(0, take)));
+      previewBytes += take;
+    };
+
+    const feedSegment = (seg: Uint8Array) => {
+      if (seg.byteLength === 0) return;
+      if (overflowHasher) {
+        overflowHasher.update(seg);
+        addPreview(seg);
+        carryBytes += seg.byteLength;
+        return;
+      }
+      if (carryBytes + seg.byteLength > maxLineParseBytes) {
+        overflowHasher = createHash("sha256");
+        for (const c of carryChunks) {
+          overflowHasher.update(c);
+          addPreview(c);
+        }
+        carryChunks = [];
+        overflowHasher.update(seg);
+        addPreview(seg);
+        carryBytes += seg.byteLength;
+        return;
+      }
+      carryChunks.push(Buffer.from(seg));
+      carryBytes += seg.byteLength;
+    };
+
+    const flushLine = () => {
+      if (overflowHasher) {
+        const sha256 = overflowHasher.digest("hex");
+        const preview = previewLimit > 0 ? sliceUtf8Bytes(Buffer.concat(previewChunks), previewLimit) : "";
+        const marker: TruncatedBlobMarker = {
+          truncated: true,
+          original_bytes: carryBytes,
+          sha256,
+          ...(previewLimit > 0 ? { preview } : {}),
+        };
+        truncatedBlobs++;
+        overflowHasher = null;
+        previewChunks = [];
+        previewBytes = 0;
+        carryBytes = 0;
+        appendSerialized(JSON.stringify(marker) + "\n");
+        return;
+      }
+      if (carryChunks.length === 0) return;
+      const lineStr =
+        carryChunks.length === 1 ? carryChunks[0]!.toString("utf8") : Buffer.concat(carryChunks).toString("utf8");
+      carryChunks = [];
+      carryBytes = 0;
+      processLine(lineStr);
+    };
+
     for (;;) {
       const n = readSync(fd, chunkBuf, 0, chunkBuf.length, null);
       if (n === 0) break;
@@ -817,38 +930,38 @@ function streamBoundJsonlFile(
         const nl = piece.indexOf(0x0a, start);
         if (nl < 0) break;
         const slice = piece.subarray(start, nl);
-        const lineBuf = carry.length ? Buffer.concat([carry, slice]) : slice;
-        carry = Buffer.alloc(0);
-        processLine(lineBuf.toString("utf8"));
+        if (overflowHasher || carryChunks.length > 0) {
+          feedSegment(slice);
+          flushLine();
+        } else if (slice.byteLength > 0) {
+          processLine(Buffer.from(slice).toString("utf8"));
+        }
         start = nl + 1;
       }
       if (start < piece.length) {
-        const tail = Buffer.from(piece.subarray(start));
-        carry = carry.length ? Buffer.concat([carry, tail]) : tail;
+        feedSegment(piece.subarray(start));
       }
     }
-    if (carry.length) processLine(carry.toString("utf8"));
+    flushLine();
   } finally {
     closeSync(fd);
   }
 
-  if (droppedLines > 0) {
-    const marker = JSON.stringify({
-      type: "artifact_spill_truncated",
-      truncated: true,
-      dropped_lines: droppedLines,
-      dropped_bytes: droppedBytes,
-      ceiling_bytes: bounds.artifactMaxBytes,
-    }) + "\n";
-    outLines.push(marker);
-    rawBytes += Buffer.byteLength(marker, "utf8");
-  }
+  const finalized = finalizeSpillBoundedLines(
+    outLines,
+    outLineBytes,
+    rawBytes,
+    droppedLines,
+    droppedBytes,
+    remainingCeiling,
+    bounds.artifactMaxBytes,
+  );
 
   return {
     boundedText: outLines.join(""),
-    rawBytes,
+    rawBytes: finalized.rawBytes,
     truncatedBlobs,
-    spillTruncated: preSpillTruncated || droppedLines > 0,
+    spillTruncated: preSpillTruncated || finalized.droppedLines > 0,
   };
 }
 
@@ -883,18 +996,63 @@ function compressPlainLogFile(
   remainingCeiling: number,
   runtime?: ZstdRuntime,
 ): CompressedArtifactEntry {
-  const raw = readFileSync(srcPath);
+  const cap = Math.min(bounds.maxToolOutputBytes, remainingCeiling);
+  const previewCap = Math.min(bounds.previewBytes, cap);
+  const hasher = createHash("sha256");
+  const keptChunks: Buffer[] = [];
+  const previewChunks: Buffer[] = [];
+  let previewLen = 0;
+  let totalBytes = 0;
+  let exceeded = false;
+
+  const fd = openSync(srcPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const buf = Buffer.allocUnsafe(64 * 1024);
+    for (;;) {
+      const n = readSync(fd, buf, 0, buf.length, null);
+      if (n === 0) break;
+      const slice = buf.subarray(0, n);
+      hasher.update(slice);
+      if (previewCap > 0 && previewLen < previewCap) {
+        const take = Math.min(n, previewCap - previewLen);
+        previewChunks.push(Buffer.from(slice.subarray(0, take)));
+        previewLen += take;
+      }
+      totalBytes += n;
+      if (!exceeded) {
+        if (totalBytes > cap) {
+          exceeded = true;
+          keptChunks.length = 0;
+        } else {
+          keptChunks.push(Buffer.from(slice));
+        }
+      }
+    }
+  } finally {
+    closeSync(fd);
+  }
+
   let payload: Uint8Array;
   let truncatedBlobs = 0;
   let spillTruncated = false;
-  const cap = Math.min(bounds.maxToolOutputBytes, remainingCeiling);
-  if (raw.byteLength > cap) {
+  if (exceeded) {
     truncatedBlobs = 1;
-    spillTruncated = raw.byteLength > remainingCeiling;
-    const marker = boundBlob(raw, cap, { previewBytes: bounds.previewBytes });
-    payload = Buffer.from(JSON.stringify(marker) + "\n", "utf8");
+    spillTruncated = totalBytes > remainingCeiling;
+    const marker: TruncatedBlobMarker = {
+      truncated: true,
+      original_bytes: totalBytes,
+      sha256: hasher.digest("hex"),
+      ...(previewCap > 0 ? { preview: sliceUtf8Bytes(Buffer.concat(previewChunks), previewCap) } : {}),
+    };
+    const markerBuf = Buffer.from(JSON.stringify(marker) + "\n", "utf8");
+    if (markerBuf.byteLength <= remainingCeiling) {
+      payload = markerBuf;
+    } else {
+      payload = new Uint8Array(0);
+      spillTruncated = true;
+    }
   } else {
-    payload = new Uint8Array(raw);
+    payload = keptChunks.length === 1 ? new Uint8Array(keptChunks[0]!) : new Uint8Array(Buffer.concat(keptChunks));
   }
   const compressed = zstdCompress(payload, bounds.zstdLevel, runtime);
   writeAtomic(destPath, compressed);
@@ -973,14 +1131,14 @@ export function compressTrialArtifacts(opts: {
   assertNativeZstd(opts.runtime);
 
   const jsonlCandidates: { src: string; dest: string }[] = [
+    { src: join(hostDir, "offering.jsonl"), dest: join(hostDir, "offering.jsonl.zst") },
+    ...(hostDir !== opts.trialDir
+      ? [{ src: join(opts.trialDir, "offering.jsonl"), dest: join(opts.trialDir, "offering.jsonl.zst") }]
+      : []),
     { src: join(hostDir, "transcript.ndjson"), dest: join(hostDir, "transcript.jsonl.zst") },
     { src: join(hostDir, "tool-trace.jsonl"), dest: join(hostDir, "tool-trace.jsonl.zst") },
-    { src: join(hostDir, "offering.jsonl"), dest: join(hostDir, "offering.jsonl.zst") },
     { src: join(hostDir, "wire.jsonl"), dest: join(hostDir, "wire.jsonl.zst") },
   ];
-  if (hostDir !== opts.trialDir) {
-    jsonlCandidates.push({ src: join(opts.trialDir, "offering.jsonl"), dest: join(opts.trialDir, "offering.jsonl.zst") });
-  }
 
   for (const c of jsonlCandidates) {
     const st = lstatSync(c.src, { throwIfNoEntry: false });
@@ -1006,40 +1164,54 @@ export function compressTrialArtifacts(opts: {
     entries.push(entry);
   }
 
+  let extraSpillTruncated = false;
   const codexSessionsDir = join(hostDir, "codex-sessions");
   const rolloutFiles = collectRegularFiles(codexSessionsDir);
   if (rolloutFiles.length > 0) {
-    const tarEntries: { path: string; content: Uint8Array }[] = [];
-    let tarTruncatedBlobs = 0;
-    let tarSpillTruncated = false;
-    for (const rel of rolloutFiles) {
-      const full = join(codexSessionsDir, ...rel.split("/"));
-      const text = readFileSync(full, "utf8");
-      const bounded = boundJsonlContent(text, bounds, Math.max(0, remainingCeiling));
-      tarTruncatedBlobs += bounded.truncatedBlobs;
-      if (bounded.spillTruncated) tarSpillTruncated = true;
-      remainingCeiling = Math.max(0, remainingCeiling - bounded.rawBytes);
-      tarEntries.push({ path: rel, content: Buffer.from(bounded.boundedText, "utf8") });
+    const tarEofBytes = TAR_BLOCK * 2;
+    if (remainingCeiling < tarEofBytes) {
+      extraSpillTruncated = true;
+    } else {
+      let tarBudget = remainingCeiling - tarEofBytes;
+      const tarEntries: { path: string; content: Uint8Array }[] = [];
+      let tarTruncatedBlobs = 0;
+      let tarSpillTruncated = false;
+      for (const rel of rolloutFiles) {
+        if (tarBudget < TAR_BLOCK) {
+          tarSpillTruncated = true;
+          break;
+        }
+        const maxContentBytes = Math.floor((tarBudget - TAR_BLOCK) / TAR_BLOCK) * TAR_BLOCK;
+        const full = join(codexSessionsDir, ...rel.split("/"));
+        const bounded = streamBoundJsonlFile(full, bounds, maxContentBytes);
+        const content = Buffer.from(bounded.boundedText, "utf8");
+        const memberTarBytes = TAR_BLOCK + Math.ceil(content.byteLength / TAR_BLOCK) * TAR_BLOCK;
+        tarTruncatedBlobs += bounded.truncatedBlobs;
+        if (bounded.spillTruncated) tarSpillTruncated = true;
+        tarBudget = Math.max(0, tarBudget - memberTarBytes);
+        tarEntries.push({ path: rel, content });
+      }
+      const packed = packTarZstd(tarEntries, { level: bounds.zstdLevel, runtime: opts.runtime });
+      remainingCeiling = Math.max(0, remainingCeiling - packed.rawBytes);
+      const dest = join(hostDir, "codex-sessions.tar.zst");
+      writeAtomic(dest, packed.compressed);
+      entries.push({
+        relPath: relative(opts.trialDir, dest).split(sep).join("/"),
+        sourcePath: codexSessionsDir,
+        destPath: dest,
+        raw_bytes: packed.rawBytes,
+        compressed_bytes: packed.compressed.byteLength,
+        sha256: packed.sha256,
+        truncated_blobs: tarTruncatedBlobs,
+        spill_truncated: tarSpillTruncated,
+      });
     }
-    const packed = packTarZstd(tarEntries, { level: bounds.zstdLevel, runtime: opts.runtime });
-    const dest = join(hostDir, "codex-sessions.tar.zst");
-    writeAtomic(dest, packed.compressed);
-    entries.push({
-      relPath: relative(opts.trialDir, dest).split(sep).join("/"),
-      sourcePath: codexSessionsDir,
-      destPath: dest,
-      raw_bytes: packed.rawBytes,
-      compressed_bytes: packed.compressed.byteLength,
-      sha256: packed.sha256,
-      truncated_blobs: tarTruncatedBlobs,
-      spill_truncated: tarSpillTruncated,
-    });
   }
 
   const artifact_bytes_raw = entries.reduce((sum, e) => sum + e.raw_bytes, 0);
   const artifact_bytes_compressed = entries.reduce((sum, e) => sum + e.compressed_bytes, 0);
   const truncated_blobs = entries.reduce((sum, e) => sum + e.truncated_blobs, 0);
-  const spill_truncated = entries.some((e) => e.spill_truncated);
+  const spill_truncated = extraSpillTruncated || entries.some((e) => e.spill_truncated);
   const artifact_sha256 = computeArtifactsDigest(entries);
 
   return {

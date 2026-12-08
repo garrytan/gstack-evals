@@ -21,7 +21,7 @@ import { compressTrialArtifacts, toTrialArtifacts, type ArtifactBoundsConfig, ty
 import { removeTree, type CleanupOptions } from "./cleanup.ts";
 import { importDelta, PLACEHOLDER, snapshot, type Delta } from "./delta.ts";
 import { DELTA_VAR, EVAL_SUBJECT_ENV, trialEnv, TrialEnvError } from "./env.ts";
-import { dedupeOfferingRows, formatOfferingLine, loadLocalSkillIndex, OFFERING_TELEMETRY_FILE, parseOfferingTelemetry, prepareArmIndexMount, readSandboxOfferingTelemetry, reconcileOfferingTurns, sanitizeOfferingForCustody, summarizeOfferingTelemetry, type OfferingConfig, type OfferingSummary } from "./offering.ts";
+import { dedupeOfferingRows, formatOfferingLine, loadLocalSkillIndex, MAX_SANDBOX_TELEMETRY_BYTES, OFFERING_TELEMETRY_FILE, OfferingIsolationError, parseOfferingTelemetry, prepareArmIndexMount, readSandboxOfferingTelemetry, reconcileOfferingTurns, sanitizeOfferingForCustody, summarizeOfferingTelemetry, type OfferingConfig, type OfferingSummary } from "./offering.ts";
 import type { AgentSession, ReadOnlyMount, Sandbox, StepResult } from "./sandbox.ts";
 import { seedStateRoot, type Proactive } from "./state-root.ts";
 
@@ -221,7 +221,11 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRun> {
       record.offering_summary = offeringSummary;
     }
     if (spec.artifacts && (!artifactReceipt || sandboxTelemetryUpdated)) {
-      artifactReceipt = compressTrialArtifacts({ trialDir: spec.dir, config: spec.artifacts }).receipt;
+      try {
+        artifactReceipt = compressTrialArtifacts({ trialDir: spec.dir, config: spec.artifacts }).receipt;
+      } catch (error) {
+        logs.artifacts_error = error instanceof Error ? error.message : String(error);
+      }
     }
     if (artifactReceipt) {
       record.artifacts = toTrialArtifacts(artifactReceipt);
@@ -267,7 +271,9 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRun> {
     const stateEnv = spec.stateRoot === false ? {} : seedStateRoot(work, workPath, spec.proactive ?? "core", spec.stateConfig, spec.stateFiles, spec.stateProjectFiles);
     const offeringMounts: ReadOnlyMount[] = [...(spec.mounts ?? [])];
     const offeringEnv: Record<string, string> = {};
+    let safeSandboxTelemetryRel: string | null = null;
     if (spec.offering) {
+      const expectedArm = spec.offering.arm ?? spec.cell.arm;
       if (spec.offering.index !== undefined) {
         if (sandbox.isolation === "docker") {
           const mounted = prepareArmIndexMount({
@@ -275,44 +281,65 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRun> {
             index: spec.offering.index,
             mode: spec.offering.mode,
             forbiddenSlugs: spec.offering.forbiddenSlugs,
+            expectedArm,
+            allowedIndexArms: spec.offering.allowedIndexArms,
           });
           offeringMounts.push(mounted.mount);
           Object.assign(offeringEnv, mounted.env);
           logs.offering_index_sha256 = mounted.indexSha256;
         } else {
-          loadLocalSkillIndex(spec.offering.index, spec.offering.forbiddenSlugs);
+          loadLocalSkillIndex(spec.offering.index, spec.offering.forbiddenSlugs, expectedArm, spec.offering.allowedIndexArms);
           offeringEnv.GSTACK_EVAL_RESOLVER_MODE = spec.offering.mode;
         }
       } else {
         offeringEnv.GSTACK_EVAL_RESOLVER_MODE = spec.offering.mode;
       }
       if (spec.offering.sandboxTelemetryRelPath) {
-        offeringEnv.GSTACK_EVAL_OFFERING_TELEMETRY = workPath.replace(/\/+$/, "") + "/" + spec.offering.sandboxTelemetryRelPath.replace(/^\/+/, "");
+        const cleaned = spec.offering.sandboxTelemetryRelPath.replace(/^\/+/, "");
+        if (!cleaned || cleaned.includes("..") || !/^[A-Za-z0-9._/-]+$/.test(cleaned)) {
+          throw new OfferingIsolationError("invalid sandboxTelemetryRelPath: " + JSON.stringify(spec.offering.sandboxTelemetryRelPath));
+        }
+        safeSandboxTelemetryRel = cleaned;
+        offeringEnv.GSTACK_EVAL_OFFERING_TELEMETRY = home.replace(/\/+$/, "") + "/" + cleaned;
       }
     }
     snapshot(work, baseline);
     const session = sandbox.agent(task.id, { work, env: trialEnv("agent", { PATH, HOME: home, LANG: "C.UTF-8", TERM: "dumb", [EVAL_SUBJECT_ENV]: "1", ...stateEnv, ...offeringEnv, ...spec.agent.env }, declared, source), network: spec.network ?? null, ...(spec.root ? { root: true } : {}), ...(offeringMounts.length ? { mounts: offeringMounts } : {}) });
     let outcome: AgentOutcome;
+    let dockerDiagPath: string | null = null;
     try {
       outcome = await spec.agent.run(session, task, timeoutMs);
+      if (safeSandboxTelemetryRel && sandbox.isolation === "docker") {
+        const r = session.exec(
+          'f="$HOME/' + safeSandboxTelemetryRel + '"; [ -f "$f" ] && [ ! -h "$f" ] && head -c ' + (MAX_SANDBOX_TELEMETRY_BYTES + 1) + ' -- "$f"',
+          5_000,
+        );
+        if (r.exitCode === 0 && r.stdout.length > 0) {
+          dockerDiagPath = join(spec.dir, ".sandbox-offering-diag.jsonl");
+          writeFileSync(dockerDiagPath, r.stdout);
+        }
+      }
     } finally {
       session.stop();
     }
     if (outcome.offering) {
       offeringSummary = sanitizeOfferingForCustody(outcome.offering);
     }
-    if (spec.offering?.sandboxTelemetryRelPath) {
-      const diag = readSandboxOfferingTelemetry(join(work, spec.offering.sandboxTelemetryRelPath), {
+    if (spec.offering && safeSandboxTelemetryRel) {
+      const diagSource = dockerDiagPath ?? join(home, safeSandboxTelemetryRel);
+      const totalTurns = Math.max(outcome.offering?.turns_total ?? 0, outcome.turns.length, outcome.agent_turns ?? 0);
+      const diag = readSandboxOfferingTelemetry(diagSource, {
         defaultResolverMode: spec.offering.mode,
         targetSkill: spec.offering.targetSkill,
         forbiddenSlugs: spec.offering.forbiddenSlugs,
+        maxTurn: totalTurns,
       });
+      if (dockerDiagPath) rmSync(dockerDiagPath, { force: true });
       if (diag.diagnostic_warnings.length) logs.offering_diagnostic_warnings = diag.diagnostic_warnings;
       const hostTelemetry = join(spec.dir, "host", OFFERING_TELEMETRY_FILE);
       const targetTelemetry = existsSync(hostTelemetry) ? hostTelemetry : join(spec.dir, OFFERING_TELEMETRY_FILE);
       const existingRows = existsSync(targetTelemetry) ? parseOfferingTelemetry(readFileSync(targetTelemetry, "utf8")) : [];
       const merged = dedupeOfferingRows([...existingRows, ...diag.rows]);
-      const totalTurns = Math.max(outcome.offering?.turns_total ?? 0, outcome.turns.length, outcome.agent_turns ?? 0, merged.length);
       const reconciled = reconcileOfferingTurns({ totalTurns, rows: merged, resolverMode: spec.offering.mode });
       const jsonlBody = reconciled.map(formatOfferingLine).join("\n") + (reconciled.length ? "\n" : "");
       writeFileSync(targetTelemetry, jsonlBody);

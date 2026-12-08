@@ -410,45 +410,51 @@ describe("trial-close compression, .tar.zst, durable sink and archive sealed pri
     expect(trialJson.artifacts?.artifact_sha256).toBe(run.artifacts?.artifact_sha256);
   });
 
-  test("archivePut records artifact_bytes_raw/compressed/sha256 while preserving sealed pointer privacy and failing closed on corrupt .zst", async () => {
+  test("archivePut keeps sealed pointers digest-only, computes artifact-only manifest counts, skips unrelated .zst, and fails closed on corrupt trial .zst", async () => {
     const dir = scratch("archive-zst");
+    const hostDir = join(dir, "secret-task-123", "host");
+    mkdirSync(hostDir, { recursive: true });
     const raw = '{"secret_task":"held-out-body"}\n'.repeat(200);
-    const srcJsonl = join(dir, "secret-task-123.jsonl");
-    const destZst = join(dir, "secret-task-123.jsonl.zst");
+    const srcJsonl = join(hostDir, "transcript.ndjson");
+    const destZst = join(hostDir, "transcript.jsonl.zst");
     writeFileSync(srcJsonl, raw);
     compressJsonlFile(srcJsonl, destZst);
     rmSync(srcJsonl);
+    // Plain metadata file and unrelated non-trial .zst must NOT break upload or pollute artifact_bytes_raw!
+    writeFileSync(join(dir, "notes.txt"), "plain-metadata-bytes".repeat(50));
+    writeFileSync(join(dir, "unrelated-data.tar.zst"), Buffer.from("opaque-non-zstd-payload"));
 
-    const store = openStore(s3Env);
-    const pointer = await archivePut({ dir, runId: "run-zst-sealed", loop: "pr0b", sealed: true, store, recipients, env: s3Env });
-    // Sealed pointer privacy preserved: pointer.files carries digests ONLY, zero filenames or per-file bytes!
-    expect(pointer.sealed).toBe(true);
-    expect(pointer.files).toEqual([{ sha256: expect.any(String) }]);
-    expect(JSON.stringify(pointer)).not.toContain("secret-task-123");
-    expect(pointer.artifacts).toEqual({
+    const expectedArtifacts = {
       artifact_bytes_raw: Buffer.byteLength(raw, "utf8"),
       artifact_bytes_compressed: readFileSync(destZst).byteLength,
       artifact_sha256: expect.stringMatching(/^[0-9a-f]{64}$/),
-    });
-    // Round-trips cleanly through parsePointer, loadManifest, archiveVerify and archiveGet
+    };
+
+    const store = openStore(s3Env);
+    const pointer = await archivePut({ dir, runId: "run-zst-sealed", loop: "pr0b", sealed: true, store, recipients, env: s3Env });
+    // Sealed pointer privacy preserved: digests ONLY — zero filenames, zero artifact byte counts outside encrypted manifest!
+    expect(pointer.sealed).toBe(true);
+    expect(pointer.files).toHaveLength(3);
+    expect(pointer.files.every((f) => Object.keys(f).join(",") === "sha256")).toBe(true);
+    expect(pointer.artifacts).toBeUndefined();
+    expect(JSON.stringify(pointer)).not.toContain("secret-task-123");
+    // parsePointer refuses a sealed pointer carrying artifacts byte counts
+    expect(() => parsePointer(JSON.stringify({ ...pointer, artifacts: { artifact_bytes_raw: 1, artifact_bytes_compressed: 1, artifact_sha256: "a".repeat(64) } }))).toThrow(ArchiveError);
+    // Encrypted manifest carries exact artifact-only counts (excluding notes.txt and unrelated-data.tar.zst)
     const parsed = parsePointer(JSON.stringify(pointer));
-    expect(parsed.artifacts).toEqual(pointer.artifacts);
     const manifest = await loadManifest(store, parsed, [sealedId]);
-    expect(manifest.artifacts).toEqual(pointer.artifacts);
+    expect(manifest.artifacts).toEqual(expectedArtifacts);
     const custody = join(scratch("archive-custody"), "CUSTODY.md");
     await archiveVerify({ pointer: parsed, store, identities: [sealedId], custody });
 
-    // Tampered pointer.artifacts fails closed with E_ARCHIVE_TAMPER
-    const tampered: Pointer = { ...parsed, artifacts: { ...parsed.artifacts!, artifact_bytes_raw: parsed.artifacts!.artifact_bytes_raw + 1 } };
-    await expect(loadManifest(store, tampered, [sealedId])).rejects.toThrow(ArchiveError);
-
-    // Corrupt .zst fails archivePut BEFORE uploading any object and leaks NO sealed filename
+    // Corrupt known trial .zst fails archivePut BEFORE uploading any object and leaks NO sealed directory name
     const badDir = scratch("archive-corrupt-zst");
-    writeFileSync(join(badDir, "sealed-secret-name-99.jsonl.zst"), new Uint8Array([0x28, 0xb5, 0x2f, 0xfd, 0, 0]));
+    mkdirSync(join(badDir, "sealed-secret-name-99", "host"), { recursive: true });
+    writeFileSync(join(badDir, "sealed-secret-name-99", "host", "transcript.jsonl.zst"), new Uint8Array([0x28, 0xb5, 0x2f, 0xfd, 0, 0]));
     const reqsBefore = stub.requests.length;
     try {
       await archivePut({ dir: badDir, runId: "run-bad-zst", loop: "pr0b", sealed: true, store, recipients, env: s3Env });
-      expect.unreachable("corrupt zst must fail archivePut");
+      expect.unreachable("corrupt trial zst must fail archivePut");
     } catch (e) {
       expect(e).toBeInstanceOf(ArchiveError);
       expect((e as ArchiveError).code).toBe("E_USAGE");
@@ -456,12 +462,15 @@ describe("trial-close compression, .tar.zst, durable sink and archive sealed pri
       expect(stub.requests.length).toBe(reqsBefore);
     }
 
-    // Open archive round-trip restores .jsonl.zst and transparent reader reads it
+    // Open archive carries artifact-only counts on both pointer and manifest, catches tampered pointer.artifacts, and restores cleanly
     const openPtr = await archivePut({ dir, runId: "run-zst-open", loop: "pr0b", sealed: false, store, recipients, env: s3Env });
+    expect(openPtr.artifacts).toEqual(expectedArtifacts);
+    const tamperedOpen: Pointer = { ...openPtr, artifacts: { ...openPtr.artifacts!, artifact_bytes_raw: openPtr.artifacts!.artifact_bytes_raw + 1 } };
+    await expect(loadManifest(store, tamperedOpen, [openId])).rejects.toThrow(ArchiveError);
     const restoredDir = join(scratch("archive-open-out"), "restored");
     await archiveGet({ pointer: openPtr, dir: restoredDir, store, identities: [openId] });
-    expect(readArtifactText(join(restoredDir, "secret-task-123.jsonl.zst"))).toBe(raw);
-    expect(readArtifactText(join(restoredDir, "secret-task-123.jsonl"))).toBe(raw);
+    expect(readArtifactText(join(restoredDir, "secret-task-123", "host", "transcript.jsonl.zst"))).toBe(raw);
+    expect(readArtifactText(join(restoredDir, "secret-task-123", "host", "transcript.ndjson"))).toBe(raw);
   });
 
   test("compressTrialArtifacts preserves pre-truncated markers and spill flags written by BoundedJsonlWriter", () => {
@@ -545,5 +554,106 @@ describe("trial-close compression, .tar.zst, durable sink and archive sealed pri
     expect(aggAB).toEqual(aggBA);
     expect([aggAB.artifact_bytes_compressed, aggAB.artifact_bytes_raw]).toEqual([200, 2000]);
     expect(aggAB.artifact_sha256).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  test("Pass 1 regressions: preserves TruncatedBlobMarker sha256 under small cap, enforces strict artifactMaxBytes on tar/spill, prioritizes offering.jsonl, streams large logs, and runTrial finish survives compression errors", async () => {
+    // 1. Second-pass boundJsonValue under small cap (32 bytes) preserves 64-hex sha256 verbatim!
+    const origSha = createHash("sha256").update("HUGE_TOOL_OUTPUT_PAYLOAD_1234567890_ABCDEF").digest("hex");
+    const firstPass = boundJsonValue({ tool_result: "HUGE_TOOL_OUTPUT_PAYLOAD_1234567890_ABCDEF" }, 32);
+    const secondPass = boundJsonValue(firstPass.value, 32);
+    expect(secondPass.truncatedBlobs).toBe(0);
+    expect(secondPass.value).toEqual({
+      tool_result: { truncated: true, original_bytes: 42, sha256: origSha },
+    });
+
+    // 2. Strict artifactMaxBytes holds across tar headers/padding/EOF, spill markers, and stderr logs, and offering.jsonl is never starved
+    const tightDir = scratch("tight-budget");
+    const tightHost = join(tightDir, "host");
+    const rolloutDir = join(tightHost, "codex-sessions", "sessions", "2026", "12", "08");
+    mkdirSync(rolloutDir, { recursive: true });
+    writeFileSync(
+      join(tightHost, "offering.jsonl"),
+      JSON.stringify({ turn: 1, hook_fired: true, hook_status: "ok", resolver_mode: "keyword", offered_skills: ["s1"], target_offered: true, latency_ms: 2, error_code: null }) + "\n",
+    );
+    writeFileSync(join(tightHost, "transcript.ndjson"), Array.from({ length: 40 }, (_, i) => JSON.stringify({ turn: i, text: "T".repeat(120) })).join("\n") + "\n");
+    writeFileSync(join(tightHost, "cli-stderr.log"), "STDERR_LINE\n".repeat(400));
+    writeFileSync(join(rolloutDir, "rollout-1.jsonl"), JSON.stringify({ msg: "hello" }) + "\n");
+    const ceiling = 3072;
+    const tightRes = compressTrialArtifacts({ trialDir: tightDir, hostDir: tightHost, config: { maxToolOutputBytes: 256, artifactMaxBytes: ceiling } });
+    expect(tightRes.receipt.artifact_bytes_raw).toBeLessThanOrEqual(ceiling);
+    expect(tightRes.receipt.spill_truncated).toBe(true);
+    expect(readArtifactJsonl(join(tightHost, "offering.jsonl.zst"))).toHaveLength(1);
+
+    // 3. Single-member codex-sessions.tar.zst charges full 2048-byte tar overhead against artifactMaxBytes
+    const tarOnlyDir = scratch("tar-budget");
+    const tarRolloutDir = join(tarOnlyDir, "host", "codex-sessions", "sessions");
+    mkdirSync(tarRolloutDir, { recursive: true });
+    writeFileSync(join(tarRolloutDir, "rollout-tiny.jsonl"), "a\n");
+    const smallTar = compressTrialArtifacts({ trialDir: tarOnlyDir, config: { artifactMaxBytes: 1500 } });
+    expect(smallTar.receipt.artifact_bytes_raw).toBeLessThanOrEqual(1500);
+    expect(smallTar.receipt.spill_truncated).toBe(true);
+    const fitTar = compressTrialArtifacts({ trialDir: tarOnlyDir, config: { artifactMaxBytes: 2048 } });
+    expect(fitTar.receipt.artifact_bytes_raw).toBe(2048);
+    expect(fitTar.receipt.spill_truncated).toBe(false);
+
+    // 4. Streaming plain stderr log hashes complete original content incrementally
+    const bigLogDir = scratch("big-stderr");
+    mkdirSync(join(bigLogDir, "host"), { recursive: true });
+    const bigStderr = "LOG_CHUNK_0123456789\n".repeat(100_000);
+    const expectedStderrSha = createHash("sha256").update(bigStderr, "utf8").digest("hex");
+    writeFileSync(join(bigLogDir, "host", "cli-stderr.log"), bigStderr);
+    const logRes = compressTrialArtifacts({ trialDir: bigLogDir, config: { maxToolOutputBytes: 1024, artifactMaxBytes: 8192 } });
+    expect(logRes.receipt.artifact_bytes_raw).toBeLessThanOrEqual(8192);
+    const decodedLog = JSON.parse(readArtifactText(join(bigLogDir, "host", "cli-stderr.log.zst")));
+    expect(decodedLog).toEqual({
+      truncated: true,
+      original_bytes: Buffer.byteLength(bigStderr, "utf8"),
+      sha256: expectedStderrSha,
+    });
+
+    // 5. runTrial finish() catches artifact compression failures and still writes trial.json
+    const failDir = scratch("trial-compress-err");
+    const tasksDir = scratch("trial-compress-tasks");
+    mkdirSync(join(failDir, "host"), { recursive: true });
+    writeFileSync(join(failDir, "host", "transcript.ndjson"), '{"ok":true}\n');
+    mkdirSync(join(failDir, "host", "transcript.jsonl.zst"), { recursive: true });
+    const fakeSandbox: Sandbox = {
+      isolation: "process",
+      workPath: (w) => w,
+      fixturesPath: (f) => f,
+      homePath: (d) => d,
+      step: (): StepResult => ({ exitCode: 0, timedOut: false, stdout: "", stderr: "" }),
+      agent: () => ({
+        exec: () => ({ exitCode: 0, timedOut: false, stdout: "", stderr: "" }),
+        spawn: () => { throw new Error("unused"); },
+        stop: () => {},
+      }),
+    };
+    const run = await runTrial({
+      cell: { model: "claude-opus-5-5", arm: "after", round: 1, trial: 0 },
+      task: { id: "t1", prompt: "hi" },
+      tasksDir,
+      sandbox: fakeSandbox,
+      dir: failDir,
+      timeoutS: 60,
+      artifacts: { maxToolOutputBytes: 256, artifactMaxBytes: 4096 },
+      agent: {
+        run: async () => ({
+          turns: ["DONE"],
+          termination: { kind: "completed" },
+          opened: true,
+          files_read: [],
+          asked: [],
+          usage: null,
+          cost_micros: null,
+          agent_turns: 1,
+          loaded_bytes: null,
+        }),
+      },
+    });
+    expect(run.record.termination).toEqual({ kind: "completed" });
+    expect(existsSync(join(failDir, "trial.json"))).toBe(true);
+    const trialJson = JSON.parse(readFileSync(join(failDir, "trial.json"), "utf8")) as { logs?: { artifacts_error?: string } };
+    expect(trialJson.logs?.artifacts_error).toBeTruthy();
   });
 });

@@ -6,9 +6,10 @@
 // the passthrough env values (hashed) and policy. A resumed or reused session whose key differs refuses before any spend
 // (E_CACHE_STALE), names the parts that changed, and points at --repair.
 //
-// Two parts are optional: output_caps (the per-call and session output caps of the session's proxy slot) and
-// resolver_mode (when non-default). Each joins the key only when set, so a key for an uncapped static session is the
-// exact same bytes it was before those parts existed. A capped or non-static session never shares a key with a default one.
+// Four parts are optional: output_caps (the per-call and session output caps of the session's proxy slot),
+// resolver_mode (when non-default), offering (when per-arm offering config is supplied), and artifacts (when
+// artifact bounds differ from defaults). Each joins the key only when set, so a key for an uncapped default static
+// session is the exact same bytes it was before those parts existed.
 //
 // The judge is not in the session key, because the agent never sees it. A judgment has its own key (judgeKey): the judge
 // model, the rubric and the judge's code. A changed judge key judges the cached session again and never reruns it.
@@ -25,7 +26,7 @@ export const SESSION_KEY_PARTS = [
 ] as const;
 export type SessionKeyPart = (typeof SESSION_KEY_PARTS)[number];
 /** Parts a key holds only when the session has them (see the header). */
-export const OPTIONAL_SESSION_KEY_PARTS = ["output_caps", "resolver_mode"] as const;
+export const OPTIONAL_SESSION_KEY_PARTS = ["output_caps", "resolver_mode", "offering", "artifacts"] as const;
 export type OptionalSessionKeyPart = (typeof OPTIONAL_SESSION_KEY_PARTS)[number];
 export type SessionKeyInput = Record<SessionKeyPart, unknown> & Partial<Record<OptionalSessionKeyPart, unknown>>;
 

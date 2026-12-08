@@ -980,7 +980,7 @@ export async function runReviewUnits(o: ReviewRunInput, rig: HostRig, log: (line
   writeFileSync(join(o.out, "refusals.tsv"), refusalsTsv(refusals));
   writeFileSync(join(o.out, "units.json"), unitsJson);
 
-  const copied = "sink" in sink && sink.sink ? copyToSink(o.out, receipts, sink.sink) : [];
+  const copied = "sink" in sink && sink.sink ? copyToSink(o.out, receipts, sink.sink, { includeCompressedSiblings: true }) : [];
   return result(armDirs, copied);
   } finally {
     cleanNonPartialTrees();
