@@ -940,4 +940,19 @@ describe("driver and runTrial integration for offering telemetry", () => {
     const trapJson = JSON.parse(readFileSync(join(dockerTrapDir, "trial.json"), "utf8")) as { logs?: { offering_diagnostic_warnings?: string[] } };
     expect(trapJson.logs?.offering_diagnostic_warnings?.some((w) => w.includes("unavailable in docker"))).toBe(true);
   });
+
+  test("topK <= 0 returns zero offered skills and no prompt block even with a custom resolver", async () => {
+    const custom = () => ({ offered_skills: ["sql-query-tuning", "css-grid-layout"] });
+    for (const topK of [0, -1]) {
+      const res = await evaluateTurnOffering(
+        { mode: "vector", arm: "treatment", topK, resolver: custom, targetSkill: "sql-query-tuning" },
+        { turn: 1, query: "optimize postgres index" },
+      );
+      expect(res.promptBlock).toBeNull();
+      expect(res.telemetry.offered_skills).toEqual([]);
+      expect(res.telemetry.target_offered).toBe(false);
+      expect(res.telemetry.hook_fired).toBe(true);
+      expect(res.telemetry.hook_status).toBe("ok");
+    }
+  });
 });

@@ -491,6 +491,9 @@ function extractErrorCode(error: unknown): string {
 }
 
 function dedupeSlugs(slugs: readonly unknown[], topK: number): string[] {
+  if (!Number.isFinite(topK) || topK <= 0) return [];
+  const limit = Math.floor(topK);
+  if (limit <= 0) return [];
   const out: string[] = [];
   const seen = new Set<string>();
   for (const raw of slugs) {
@@ -501,7 +504,7 @@ function dedupeSlugs(slugs: readonly unknown[], topK: number): string[] {
     if (seen.has(norm)) continue;
     seen.add(norm);
     out.push(trimmed);
-    if (out.length >= topK) break;
+    if (out.length >= limit) break;
   }
   return out;
 }

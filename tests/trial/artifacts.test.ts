@@ -779,4 +779,67 @@ describe("trial-close compression, .tar.zst, durable sink and archive sealed pri
     expect(ccOutcome.artifacts).toBeUndefined();
     expect(readFileSync(join(ccFailOut, "cli-stderr.log"), "utf8")).toContain("artifact compression failed");
   });
+
+  test("archivePut verifies caller-supplied opts.artifacts against archived .zst bytes and rejects mismatches before upload", async () => {
+    const dir = scratch("archive-verify-caller-artifacts");
+    const hostDir = join(dir, "t1", "host");
+    mkdirSync(hostDir, { recursive: true });
+    const rawText = JSON.stringify({ turn: 1, text: "hello" }) + "\n";
+    const zstPath = join(hostDir, "transcript.jsonl.zst");
+    const zstBytes = zstdCompress(rawText);
+    writeFileSync(zstPath, zstBytes);
+    const actualSha = createHash("sha256").update(zstBytes).digest("hex");
+    const matching = {
+      artifact_bytes_raw: Buffer.byteLength(rawText, "utf8"),
+      artifact_bytes_compressed: zstBytes.byteLength,
+      artifact_sha256: actualSha,
+    };
+
+    const id = await generateX25519Identity();
+    const recipients: Recipients = { open: [await identityToRecipient(id)], sealed: [await identityToRecipient(id)] };
+    const store = openStore(s3Env);
+
+    // Mismatched caller receipt (stale raw bytes or wrong digest) is refused with E_USAGE BEFORE uploading any blob
+    const reqsBefore = stub.requests.length;
+    await expect(
+      archivePut({
+        dir,
+        runId: "run-stale-receipt",
+        loop: "pr0b",
+        sealed: false,
+        store,
+        recipients,
+        env: s3Env,
+        artifacts: { ...matching, artifact_bytes_raw: matching.artifact_bytes_raw + 10 },
+      }),
+    ).rejects.toThrow(ArchiveError);
+    await expect(
+      archivePut({
+        dir,
+        runId: "run-bad-digest",
+        loop: "pr0b",
+        sealed: false,
+        store,
+        recipients,
+        env: s3Env,
+        artifacts: { ...matching, artifact_sha256: "f".repeat(64) },
+      }),
+    ).rejects.toThrow(ArchiveError);
+    expect(stub.requests.length).toBe(reqsBefore);
+
+    // Exact matching caller receipt succeeds and records identical summary on pointer and manifest
+    const ptr = await archivePut({
+      dir,
+      runId: "run-matching-receipt",
+      loop: "pr0b",
+      sealed: false,
+      store,
+      recipients,
+      env: s3Env,
+      artifacts: matching,
+    });
+    expect(ptr.artifacts).toEqual(matching);
+    const manifest = await loadManifest(store, ptr, [id]);
+    expect(manifest.artifacts).toEqual(matching);
+  });
 });

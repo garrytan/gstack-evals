@@ -331,16 +331,37 @@ export async function archivePut(opts: PutOptions): Promise<Pointer> {
   let artifactRawBytes = 0;
   let artifactCompressedBytes = 0;
   const trialArtifactDigestInputs: { relPath: string; compressed_bytes: number; sha256: string }[] = [];
+  for (const pre of zstdMeta.values()) {
+    artifactRawBytes += pre.rawBytes;
+    artifactCompressedBytes += pre.bytes;
+    trialArtifactDigestInputs.push({ relPath: pre.relPath, compressed_bytes: pre.bytes, sha256: pre.sha256 });
+  }
+  const derivedArtifacts: ArchiveArtifactSummary | undefined = hasTrialZstd
+    ? {
+        artifact_bytes_raw: artifactRawBytes,
+        artifact_bytes_compressed: artifactCompressedBytes,
+        artifact_sha256: computeArtifactsDigest(trialArtifactDigestInputs),
+      }
+    : undefined;
+  if (opts.artifacts !== undefined) {
+    const expected = derivedArtifacts ?? {
+      artifact_bytes_raw: 0,
+      artifact_bytes_compressed: 0,
+      artifact_sha256: computeArtifactsDigest([]),
+    };
+    if (
+      opts.artifacts.artifact_bytes_raw !== expected.artifact_bytes_raw ||
+      opts.artifacts.artifact_bytes_compressed !== expected.artifact_bytes_compressed ||
+      opts.artifacts.artifact_sha256 !== expected.artifact_sha256
+    ) {
+      throw new ArchiveError("E_USAGE", "archive put: caller-supplied artifacts summary does not match the archived trial .zst files");
+    }
+  }
   for (const [i, f] of all.entries()) {
     const fd = openListed(root, f, i, opts.sealed);
     try {
       const pre = zstdMeta.get(i);
       const { sha256, bytes } = pre ? { sha256: pre.sha256, bytes: pre.bytes } : await hashStream(fdStream(fd));
-      if (pre) {
-        artifactRawBytes += pre.rawBytes;
-        artifactCompressedBytes += pre.bytes;
-        trialArtifactDigestInputs.push({ relPath: pre.relPath, compressed_bytes: pre.bytes, sha256: pre.sha256 });
-      }
       const object = objectKey(sha256, opts.sealed);
       files.push({ path: f.path, sha256, bytes, object });
       if (sent.has(object)) continue;
@@ -350,17 +371,13 @@ export async function archivePut(opts: PutOptions): Promise<Pointer> {
       closeSync(fd);
     }
   }
-  const artifacts: ArchiveArtifactSummary | undefined = opts.artifacts
-    ? {
-        artifact_bytes_raw: opts.artifacts.artifact_bytes_raw,
-        artifact_bytes_compressed: opts.artifacts.artifact_bytes_compressed,
-        artifact_sha256: opts.artifacts.artifact_sha256,
-      }
-    : hasTrialZstd
+  const artifacts: ArchiveArtifactSummary | undefined = derivedArtifacts
+    ? derivedArtifacts
+    : opts.artifacts
       ? {
-          artifact_bytes_raw: artifactRawBytes,
-          artifact_bytes_compressed: artifactCompressedBytes,
-          artifact_sha256: computeArtifactsDigest(trialArtifactDigestInputs),
+          artifact_bytes_raw: opts.artifacts.artifact_bytes_raw,
+          artifact_bytes_compressed: opts.artifacts.artifact_bytes_compressed,
+          artifact_sha256: opts.artifacts.artifact_sha256,
         }
       : undefined;
   const manifest: Manifest = { schema: MANIFEST_SCHEMA, run_id: opts.runId, loop: opts.loop, sealed: opts.sealed, created_at: (opts.now?.() ?? new Date()).toISOString(), files, ...(artifacts ? { artifacts } : {}) };
