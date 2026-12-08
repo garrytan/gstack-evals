@@ -612,17 +612,24 @@ async function reviewUnits(argv: string[], io: Io, env: Env, gateOpts: ReviewUni
       ? Object.values(cellItems.cells).reduce((sum, c) => sum + c.cap_usd, 0) + (cellItems.retry?.cap_usd ?? 0)
       : null;
     if (shouldEnforcePreflightGate({ budgetCapMicros: cap, budgetCapUsd: cellCapUsd })) {
+      const activeModels = [...new Set(arms.flatMap((a) => modelsOf(a.name)))];
+      const probeModels = activeModels.length > 0 ? activeModels : models;
       const voiceModels: string[] = [];
       if (!(lens || host === "codex" || noVoice)) {
-        for (const v of voices.values()) voiceModels.push(v);
-        if (arms.some((a) => !voices.has(a.name))) {
-          for (const m of models) {
-            const v = cellFor(m).voice;
-            if (v) voiceModels.push(v);
+        for (const spec of specs) {
+          if (spec.kind !== "stack") continue;
+          const explicitVoice = voices.get(spec.name);
+          if (explicitVoice) {
+            voiceModels.push(explicitVoice);
+          } else {
+            for (const m of modelsOf(spec.name)) {
+              const v = cellFor(m).voice;
+              if (v) voiceModels.push(v);
+            }
           }
         }
       }
-      const targets = resolvePreflightTargets(models, { voiceModels });
+      const targets = resolvePreflightTargets(probeModels, { host, voiceModels });
       await assertPreflightGate({
         providers: targets.providers,
         targets: targets.targets,

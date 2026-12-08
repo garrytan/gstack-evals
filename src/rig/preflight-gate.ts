@@ -7,7 +7,7 @@
 //   3. Cap-stop / reserve ceiling breach (proxy allowance exhaustion + overnight reserve ceiling overrun)
 //   4. Sandbox containment / network-leak fault (planted .git/file leak + disallowed container network egress)
 //   5. Judge-config / format fault (same-family Google-on-Google benchmark judge + malformed judge verdict)
-// - Check B: 1-call live provider API key/quota preflight (output-capped <=$0.01/call, typical <$0.001/call, injectable fetch)
+// - Check B: 1-call live provider API key/quota preflight (token-capped, typical <$0.001, estimated <=$0.01 on priced routes; injectable fetch)
 //   failing closed on missing/blank key, HTTP 401/402/403/429/5xx, timeout/network error, or empty HTTP 200.
 //
 // Enforced without bypass flags across active fleet and >=$100 launchers (weekly-stable, workbench compare/hillclimb,
@@ -457,10 +457,18 @@ export interface ModelRouteResolution {
  */
 export function resolveModelRoute(
   modelId: string,
-  opts: { proxyConfigPath?: string } = {},
+  opts: { proxyConfigPath?: string; host?: string } = {},
 ): ModelRouteResolution | null {
   const raw = modelId.trim();
   if (!raw) return null;
+
+  const finalize = (res: ModelRouteResolution | null): ModelRouteResolution | null => {
+    if (!res) return null;
+    if (res.provider === "openrouter" && !res.apiFormat && opts.host === "claude") {
+      return { ...res, apiFormat: "messages" };
+    }
+    return res;
+  };
 
   if (opts.proxyConfigPath) {
     const proxyCfg = readProxyRouteConfig(opts.proxyConfigPath);
@@ -472,46 +480,46 @@ export function resolveModelRoute(
       const routeCfg = proxyCfg?.routes?.[entry.route];
       const apiFormat: OpenRouterApiFormat | undefined =
         entry.route === "openrouter" && routeCfg?.api !== "responses" ? "messages" : undefined;
-      return {
+      return finalize({
         provider: entry.route,
         probeModel: entry.upstream_model?.trim() || raw,
         ...(pin ? { providerPin: pin } : {}),
         ...(apiFormat ? { apiFormat } : {}),
         ...(providerBlock && typeof providerBlock === "object" ? { providerRouting: { ...providerBlock } } : {}),
-      };
+      });
     }
   }
 
   const lower = raw.toLowerCase();
-  if (lower.startsWith("openrouter:")) return { provider: "openrouter", probeModel: raw.slice("openrouter:".length) };
-  if (lower.startsWith("anthropic:")) return { provider: "anthropic", probeModel: raw.slice("anthropic:".length) };
-  if (lower.startsWith("openai:")) return { provider: "openai", probeModel: raw.slice("openai:".length) };
-  if (lower.startsWith("gemini:")) return { provider: "gemini", probeModel: raw.slice("gemini:".length) };
-  if (lower.startsWith("google:")) return { provider: "gemini", probeModel: raw.slice("google:".length) };
+  if (lower.startsWith("openrouter:")) return finalize({ provider: "openrouter", probeModel: raw.slice("openrouter:".length) });
+  if (lower.startsWith("anthropic:")) return finalize({ provider: "anthropic", probeModel: raw.slice("anthropic:".length) });
+  if (lower.startsWith("openai:")) return finalize({ provider: "openai", probeModel: raw.slice("openai:".length) });
+  if (lower.startsWith("gemini:")) return finalize({ provider: "gemini", probeModel: raw.slice("gemini:".length) });
+  if (lower.startsWith("google:")) return finalize({ provider: "gemini", probeModel: raw.slice("google:".length) });
 
   const policy = getDefaultPolicy();
   const policyRow = policy?.policy.models[raw];
   if (policyRow && isPreflightProvider(policyRow.provider)) {
-    return { provider: policyRow.provider, probeModel: raw };
+    return finalize({ provider: policyRow.provider, probeModel: raw });
   }
 
-  if (Object.hasOwn(OPENROUTER_MODELS, raw)) return { provider: "openrouter", probeModel: raw };
-  if (lower === "particle-1") return { provider: "openrouter", probeModel: "particle-ai/particle-1", providerPin: "particle-ai" };
-  if (lower === "deepseek-v4.1-flash-1017") return { provider: "openrouter", probeModel: "deepseek/deepseek-v4.1-flash-1017", providerPin: "deepseek" };
-  if (raw.includes("/")) return { provider: "openrouter", probeModel: raw };
-  if (lower.startsWith("claude-") || lower.startsWith("claude_")) return { provider: "anthropic", probeModel: raw };
-  if (lower.startsWith("gpt-") || lower.startsWith("codex-") || /^o[134](?:[-_]|$)/.test(lower)) return { provider: "openai", probeModel: raw };
-  if (lower.startsWith("gemini-") || lower.startsWith("gemini_")) return { provider: "gemini", probeModel: raw };
+  if (Object.hasOwn(OPENROUTER_MODELS, raw)) return finalize({ provider: "openrouter", probeModel: raw });
+  if (lower === "particle-1") return finalize({ provider: "openrouter", probeModel: "particle-ai/particle-1", providerPin: "particle-ai" });
+  if (lower === "deepseek-v4.1-flash-1017") return finalize({ provider: "openrouter", probeModel: "deepseek/deepseek-v4.1-flash-1017", providerPin: "deepseek" });
+  if (raw.includes("/")) return finalize({ provider: "openrouter", probeModel: raw });
+  if (lower.startsWith("claude-") || lower.startsWith("claude_")) return finalize({ provider: "anthropic", probeModel: raw });
+  if (lower.startsWith("gpt-") || lower.startsWith("codex-") || /^o[134](?:[-_]|$)/.test(lower)) return finalize({ provider: "openai", probeModel: raw });
+  if (lower.startsWith("gemini-") || lower.startsWith("gemini_")) return finalize({ provider: "gemini", probeModel: raw });
   return null;
 }
 
 /** Infers the provider required for a single model identifier (returns null on unknown model ids; never guesses Anthropic). */
 export function inferProviderForModel(
   modelId: string,
-  _host?: string,
+  host?: string,
   opts: { proxyConfigPath?: string } = {},
 ): PreflightProvider | null {
-  return resolveModelRoute(modelId, opts)?.provider ?? null;
+  return resolveModelRoute(modelId, { ...opts, ...(host ? { host } : {}) })?.provider ?? null;
 }
 
 export interface InferredPreflightTargets {
@@ -531,6 +539,7 @@ export interface InferredPreflightTargets {
 export function resolvePreflightTargets(
   models: readonly (string | { id: string; host?: string })[],
   extra?: {
+    host?: string;
     codexVoice?: boolean;
     voiceModels?: readonly string[];
     judgeModel?: string | null;
@@ -545,8 +554,11 @@ export function resolvePreflightTargets(
   const providerPins: Partial<Record<PreflightProvider, string>> = {};
   const unknown: string[] = [];
 
-  const record = (modelId: string, useProxy = true) => {
-    const resolved = resolveModelRoute(modelId, useProxy ? { proxyConfigPath: extra?.proxyConfigPath } : {});
+  const record = (modelId: string, useProxy = true, host?: string) => {
+    const resolved = resolveModelRoute(modelId, {
+      ...(useProxy ? { proxyConfigPath: extra?.proxyConfigPath } : {}),
+      ...(host ? { host } : {}),
+    });
     if (!resolved) {
       unknown.push(modelId);
       return;
@@ -573,8 +585,9 @@ export function resolvePreflightTargets(
 
   for (const m of models) {
     const id = typeof m === "string" ? m : m.id;
-    record(id, true);
-    if (extra?.codexVoice) {
+    const mHost = typeof m === "string" ? extra?.host : (m.host ?? extra?.host);
+    record(id, true, mHost);
+    if (extra?.codexVoice && mHost !== "codex") {
       const voice = cellFor(id).voice;
       if (voice) record(voice, false);
     }
@@ -742,7 +755,7 @@ export function classifyProviderResponse(
   provider: PreflightProvider,
   status: number,
   bodyText: string,
-  opts: { secretValues?: readonly string[]; env?: Record<string, string | undefined> } = {},
+  opts: { secretValues?: readonly string[]; env?: Record<string, string | undefined>; apiFormat?: OpenRouterApiFormat } = {},
 ): ProviderResponseClassification {
   const secrets = opts.secretValues ?? [];
   const fail = (kind: ProviderFailureKind, detail: string, outputTokens: number | null = null, totalTokens: number | null = null): ProviderResponseClassification => ({
@@ -818,10 +831,12 @@ export function classifyProviderResponse(
       return fail("empty_200", "HTTP " + status + " Anthropic reply reported zero output or total tokens", outputTokens ?? 0, totalTokens ?? 0);
     }
   } else if (provider === "openrouter") {
-    if (Array.isArray(parsed.content)) {
+    const expectMessages =
+      opts.apiFormat === "messages" ? true : opts.apiFormat === "chat" ? false : Array.isArray(parsed.content);
+    if (expectMessages) {
       // OpenRouter Anthropic Messages adapter (/api/v1/messages)
-      if (parsed.content.length === 0) {
-        return fail("empty_200", "HTTP " + status + " OpenRouter messages reply has empty content array");
+      if (!Array.isArray(parsed.content) || parsed.content.length === 0) {
+        return fail("empty_200", "HTTP " + status + " OpenRouter messages reply missing content array");
       }
       text = extractTextFromContentParts(parsed.content).trim();
       if (!text) {
@@ -928,7 +943,7 @@ export function classifyProviderResponse(
   };
 }
 
-/** Builds the single minimal output-capped (typical <$0.001, <=$0.01/call) probe request for one route. Never places API keys in URLs and forbids redirects. */
+/** Builds the single minimal token-capped probe request for one route (typical <$0.001, estimated <=$0.01 on priced routes). Never places API keys in URLs and forbids redirects. */
 export function buildProviderProbeRequest(
   provider: PreflightProvider,
   apiKey: string,
@@ -1156,7 +1171,11 @@ export async function runProviderPreflight(options: ProviderPreflightOptions): P
     try {
       const response = await fetchImpl(req.url, { ...req.init, redirect: "error", signal: controller.signal });
       const bodyText = await response.text();
-      const classified = classifyProviderResponse(provider, response.status, bodyText, { secretValues: secrets, env });
+      const classified = classifyProviderResponse(provider, response.status, bodyText, {
+        secretValues: secrets,
+        env,
+        ...(req.apiFormat ? { apiFormat: req.apiFormat } : {}),
+      });
       results.push({
         provider,
         envVar,

@@ -2176,7 +2176,22 @@ export async function runGuardedHillclimbStep(input: GuardedHillclimbStepInput):
         durationMs: 0,
       });
     }
-    const targets = input.preflightTargets ?? inferred?.targets;
+    const targets = input.preflightTargets
+      ? [...input.preflightTargets]
+      : inferred?.targets.map((t) => {
+          const modelOver = input.probeModels?.[t.provider]?.trim();
+          const pinOver = input.providerPins?.[t.provider]?.trim();
+          if (!modelOver && !pinOver) return t;
+          const nextModel = modelOver || t.model;
+          const modelChanged = Boolean(modelOver && modelOver !== t.model);
+          const nextPin = pinOver ?? (modelChanged ? undefined : t.providerPin);
+          return {
+            ...t,
+            model: nextModel,
+            providerPin: nextPin,
+            ...(modelChanged ? { providerRouting: undefined } : {}),
+          };
+        });
     preflightGate = await assertPreflightGate({
       providers,
       ...(targets && targets.length > 0 ? { targets } : {}),

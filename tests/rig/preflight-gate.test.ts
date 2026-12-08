@@ -1472,10 +1472,88 @@ describe("Non-bypassable enforcement wiring across fleet and >=$100 entrypoints"
     );
     expect(code).toBe(2);
     expect(ruErr.join("\n")).toContain("E_PROVIDER_PREFLIGHT");
-    // Probed both Opus (Anthropic) and its cell voice gpt-6.1-sol (OpenAI)
+    // Bare --arms none runs no Codex voice, so it probes Anthropic only (not OpenAI)
     expect(probedUrls.some((u) => u.includes("anthropic.com"))).toBe(true);
-    expect(probedUrls.some((u) => u.includes("openai.com"))).toBe(true);
+    expect(probedUrls.some((u) => u.includes("openai.com"))).toBe(false);
     expect(existsSync(outDir)).toBe(false);
+
+    // Stack arm without --no-voice probes both the subject model and its cell voice (OpenAI)
+    const stackUrls: string[] = [];
+    const stackErr: string[] = [];
+    const stackCode = await reviewUnitsMain(
+      [
+        "--suite",
+        "gsta167-14pr",
+        "--units",
+        "3593",
+        "--arms",
+        "none",
+        "--arms",
+        "gstack=garrytan/gstack@0000000000000000000000000000000000000000",
+        "--models",
+        "claude-opus-5-5",
+        "--source",
+        "garrytan/gstack=/nowhere",
+        "--item",
+        "ru-preflight-stack",
+        "--spend-cap",
+        "100",
+        "--out",
+        outDir,
+      ],
+      { out: () => {}, err: (s) => stackErr.push(s) },
+      { ...stubEnv(), GSTACK_EVALS_DOCKER_BIN: "/nonexistent-docker-must-not-run" },
+      {
+        preflightSelftest: mockOkPreflightSelftest,
+        preflightFetch: async (input) => {
+          stackUrls.push(String(input));
+          return new Response("payment required", { status: 402 });
+        },
+      },
+    );
+    expect(stackCode).toBe(2);
+    expect(stackErr.join("\n")).toContain("E_PROVIDER_PREFLIGHT");
+    expect(stackUrls.some((u) => u.includes("anthropic.com"))).toBe(true);
+    expect(stackUrls.some((u) => u.includes("openai.com"))).toBe(true);
+
+    // Claude-hosted OpenRouter subject with --arm-models probes /api/v1/messages for the active model only
+    const orUrls: string[] = [];
+    const orCode = await reviewUnitsMain(
+      [
+        "--suite",
+        "gsta167-14pr",
+        "--units",
+        "3593",
+        "--arms",
+        "gstack=garrytan/gstack@0000000000000000000000000000000000000000",
+        "--models",
+        "claude-opus-5-5",
+        "--models",
+        "google/gemini-4-neon",
+        "--arm-models",
+        "gstack=google/gemini-4-neon",
+        "--no-voice",
+        "--source",
+        "garrytan/gstack=/nowhere",
+        "--item",
+        "ru-preflight-or",
+        "--spend-cap",
+        "100",
+        "--out",
+        outDir,
+      ],
+      { out: () => {}, err: () => {} },
+      { ...stubEnv(), GSTACK_EVALS_DOCKER_BIN: "/nonexistent-docker-must-not-run" },
+      {
+        preflightSelftest: mockOkPreflightSelftest,
+        preflightFetch: async (input) => {
+          orUrls.push(String(input));
+          return new Response("payment required", { status: 402 });
+        },
+      },
+    );
+    expect(orCode).toBe(2);
+    expect(orUrls).toEqual(["https://openrouter.ai/api/v1/messages"]);
   });
 
   test("l1.ts hostUp enforces Profile.beforeBoot strictly before writing host/pointer or reserving host hours", () => {
@@ -1562,5 +1640,102 @@ describe("Non-bypassable enforcement wiring across fleet and >=$100 entrypoints"
     // Ledger holds only the initial approval row; zero host reserve was written
     const ledgerRows = require("node:fs").readFileSync(ledgerPath, "utf8").trim().split("\n");
     expect(ledgerRows).toHaveLength(1);
+  });
+
+  test("classifyProviderResponse enforces strict OpenRouter apiFormat schema and rejects mismatched envelopes", () => {
+    const chatBody = JSON.stringify({ choices: [{ message: { content: "OK" } }], usage: { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 } });
+    const msgBody = JSON.stringify({ content: [{ type: "text", text: "OK" }], usage: { input_tokens: 4, output_tokens: 2 } });
+
+    expect(classifyProviderResponse("openrouter", 200, msgBody, { apiFormat: "messages" }).ok).toBe(true);
+    expect(classifyProviderResponse("openrouter", 200, chatBody, { apiFormat: "chat" }).ok).toBe(true);
+
+    const wrongForMessages = classifyProviderResponse("openrouter", 200, chatBody, { apiFormat: "messages" });
+    expect(wrongForMessages.ok).toBe(false);
+    expect(wrongForMessages.kind).toBe("empty_200");
+
+    const wrongForChat = classifyProviderResponse("openrouter", 200, msgBody, { apiFormat: "chat" });
+    expect(wrongForChat.ok).toBe(false);
+    expect(wrongForChat.kind).toBe("empty_200");
+  });
+
+  test("resolvePreflightTargets routes Claude-hosted OpenRouter subjects to /api/v1/messages while keeping Codex voices on chat/responses", () => {
+    const res = resolvePreflightTargets([{ id: "google/gemini-4-neon", host: "claude" }], {
+      codexVoice: true,
+      voiceModels: ["openrouter:deepseek/deepseek-v4.1-flash-1017"],
+    });
+    const neonTarget = res.targets.find((t) => t.provider === "openrouter" && t.model === "google/gemini-4-neon");
+    const voiceTarget = res.targets.find((t) => t.provider === "openrouter" && t.model === "deepseek/deepseek-v4.1-flash-1017");
+    expect(neonTarget?.apiFormat).toBe("messages");
+    expect(voiceTarget?.apiFormat).toBeUndefined();
+  });
+
+  test("preflight-gate CLI validates --api-format and forwards messages format on openrouter", async () => {
+    const bad = await captureCli(["--providers", "openrouter", "--api-format", "openrouter=invalid"]);
+    expect(bad.code).toBe(2);
+    expect(bad.stderr).toContain("E_USAGE");
+
+    const seenUrls: string[] = [];
+    const ok = await captureCli(
+      ["--providers", "openrouter", "--model", "openrouter=google/gemini-4-neon", "--api-format", "openrouter=messages", "--json"],
+      {
+        selftest: mockOkPreflightSelftest,
+        fetchImpl: async (input) => {
+          seenUrls.push(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+          return new Response(JSON.stringify({ content: [{ type: "text", text: "OK" }], usage: { input_tokens: 4, output_tokens: 2 } }), { status: 200 });
+        },
+      },
+    );
+    expect(ok.code).toBe(0);
+    expect(seenUrls).toEqual(["https://openrouter.ai/api/v1/messages"]);
+  });
+
+  test("runGuardedHillclimbStep lets explicit probeModels and providerPins override inferred targets", async () => {
+    const dir = tmp("gse-hc-override-");
+    const budgetPath = join(dir, "budget.json");
+    const split = lockHoldoutSplit(["u1", "u2", "u3", "u4"], { holdoutFraction: 0.25, seed: "hc-ov-seed" });
+    const policy: HillclimbTemplatePolicy = {
+      target: "review-false-blocker",
+      overnight_cap_usd: 150,
+      holdout_fraction: 0.25,
+      split_seed: "hc-ov-seed",
+      single_knob: { max_files: 1, max_changed_lines: 40, allowed_paths: ["review/SKILL.md"] },
+      revert_policy: {
+        primary_direction: "higher",
+        min_primary_improvement: 0.01,
+        max_recall_drop: 0,
+        require_false_blocker_drop: true,
+        min_false_blocker_drop: 0,
+        max_cost_spike_ratio: 0.2,
+        max_p95_latency_spike_ratio: 0.2,
+      },
+    };
+    const best: HillclimbMetrics = { primaryScore: 0.5, recall: 0.8, falseBlockersPerPr: 0.4, meanCostPerPrUsd: 1, p95LatencyMs: 1000 };
+    const seenBodies: Array<Record<string, unknown>> = [];
+
+    const out = await runGuardedHillclimbStep({
+      budgetPath,
+      stepId: "step-override",
+      stepBudget: { worstCaseUsd: 20, reserveUsd: 5 },
+      templatePolicy: policy,
+      usedUnitIds: split.devUnitIds,
+      holdoutLock: split,
+      diffSummary: { files: [{ path: "review/SKILL.md", added: 2, deleted: 1 }] },
+      best,
+      execution: "ubicloud",
+      models: ["google/gemini-4-neon"],
+      probeModels: { openrouter: "particle-ai/particle-1" },
+      providerPins: { openrouter: "particle-ai" },
+      env: stubEnv(),
+      preflightSelftest: mockOkPreflightSelftest,
+      preflightFetch: async (_url, init) => {
+        seenBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        return new Response(JSON.stringify({ choices: [{ message: { content: "OK" } }], usage: { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 } }), { status: 200 });
+      },
+      execute: async () => ({ candidate: best, actualUsd: 5 }),
+    });
+    expect(out.preflightGate?.ok).toBe(true);
+    expect(seenBodies).toHaveLength(1);
+    expect(seenBodies[0]?.model).toBe("particle-ai/particle-1");
+    expect((seenBodies[0]?.provider as { only?: string[] } | undefined)?.only).toEqual(["particle-ai"]);
   });
 });

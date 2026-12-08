@@ -11,6 +11,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statfsSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { ASYNC_QUESTION_MODELS, offersAsyncQuestion } from "../../adapters/codex/driver.ts";
+import { cellFor } from "../../arms/cells.ts";
 import type { ReasonCode } from "../../errors/codes.ts";
 import { usd } from "../../runner/ledger/money.ts";
 import { ledgerStatus, sharedRun, stageRoom } from "../../runner/ledger/ledger.ts";
@@ -314,7 +315,7 @@ export interface LivePreflightGateOptions {
   timeoutMs?: number;
 }
 
-/** Required providers and paired (provider, model) targets for a skill-eval call (subjects, judge when judged, usersim when interactive). */
+/** Required providers and paired (provider, model) targets for a skill-eval call (subjects, stack voices on Claude, judge when judged, usersim when interactive). */
 export function preflightTargets(
   call: Call,
   report: Pick<PreflightReport, "contract" | "tasks">,
@@ -322,25 +323,33 @@ export function preflightTargets(
   const ext = report.contract?.ext?.sidecar?.tasks ?? {};
   const interactive = report.tasks.some((t) => isInteractive(ext[t.id]));
   const judged = report.tasks.some((t) => ext[t.id]?.judge !== undefined);
+  const hasClaudeStack = call.host === "claude" && call.arms.arms.some((a) => a.kind === "stack");
   const providers = new Set<PreflightProvider>();
   const seenTargets = new Set<string>();
   const targets: PreflightTarget[] = [];
   const models: Partial<Record<PreflightProvider, string>> = {};
-  const add = (m: string) => {
+  const add = (m: string, isSubject = false) => {
     const p = providerOf(call.policy, m);
     if (p) {
+      const apiFormat = isSubject && p === "openrouter" && call.host === "claude" ? ("messages" as const) : undefined;
       providers.add(p);
       if (!models[p]) models[p] = m;
-      const key = p + "|" + m;
+      const key = p + "|" + m + "|" + (apiFormat ?? "");
       if (!seenTargets.has(key)) {
         seenTargets.add(key);
-        targets.push({ provider: p, model: m });
+        targets.push({ provider: p, model: m, ...(apiFormat ? { apiFormat } : {}) });
       }
     }
   };
-  for (const m of call.models) add(m);
-  if (judged) add(call.judgeModel);
-  if (interactive) add(call.usersimModel);
+  for (const m of call.models) {
+    add(m, true);
+    if (hasClaudeStack) {
+      const voice = cellFor(m).voice;
+      if (voice) add(voice, false);
+    }
+  }
+  if (judged) add(call.judgeModel, false);
+  if (interactive) add(call.usersimModel, false);
   return { providers: [...providers], models, targets };
 }
 

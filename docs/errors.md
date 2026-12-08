@@ -5128,7 +5128,7 @@ The 1-call live provider API key and quota preflight failed closed before bootin
 
 Fix: Inspect the named provider, HTTP status, and failure class on stderr (API keys and Authorization headers are never printed). Top up prepayment on 402, repair credentials on 401 or 403, or resolve quota and endpoint health, then rerun gstack-evals preflight-gate.
 
-Exit 2. Side effects: At most one minimal output-capped probe request per required route (typical &lt;$0.001, hard-capped &lt;=$0.01 per call); no VM was booted and no paid wave started. Retry safe: yes. Resumable: no. Owner: U20.
+Exit 2. Side effects: At most one minimal token-capped probe request per required route (typical &lt;$0.001, estimated &lt;=$0.01 on priced routes); no VM was booted and no paid wave started. Retry safe: yes. Resumable: no. Owner: U20.
 
 ### E_PREFLIGHT_GATE
 
@@ -5136,7 +5136,7 @@ The mandatory pre-fleet gate (keyless planted-bug selftest plus 1-call live prov
 
 Fix: Resolve every reported E_PREFLIGHT_SELFTEST or E_PROVIDER_PREFLIGHT failure and rerun; live Ubicloud boots and paid waves >= $100 have no bypass flag.
 
-Exit 2. Side effects: At most one minimal output-capped probe request per required route (typical &lt;$0.001, hard-capped &lt;=$0.01 per call); no VM was booted and no paid wave started. Retry safe: yes. Resumable: no. Owner: U20.
+Exit 2. Side effects: At most one minimal token-capped probe request per required route (typical &lt;$0.001, estimated &lt;=$0.01 on priced routes); no VM was booted and no paid wave started. Retry safe: yes. Resumable: no. Owner: U20.
 
 ## Exit 3: calibration failed (INCOMPLETE)
 

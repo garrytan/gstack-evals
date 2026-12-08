@@ -190,7 +190,7 @@ export async function skillEvalCommand(argv: string[], io: Io = consoleIo, env: 
     }
     if (mode === "preflight") {
       const spendNote = ranLiveProviderProbe
-        ? "1 minimal output-capped provider probe per route (typical <$0.001, <=$0.01/call); no eval wave spent"
+        ? "1 minimal token-capped provider probe per route (typical <$0.001, estimated <=$0.01 on priced routes); no eval wave spent"
         : "nothing was spent";
       io.out(
         json

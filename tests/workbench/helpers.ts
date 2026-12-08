@@ -11,7 +11,7 @@ export const STUB_PREFLIGHT_ENV: Record<string, string> = {
 
 export const mockOkPreflightFetch: FetchLike = async (input) => {
   const url = String(input);
-  if (url.includes("anthropic.com")) {
+  if (url.includes("anthropic.com") || url.includes("openrouter.ai/api/v1/messages")) {
     return Response.json({
       id: "msg_mock",
       type: "message",
