@@ -126,7 +126,7 @@ function combined(results: readonly CalibrationResult[]): CalibrationResult {
 
 /** One finished trial's outcome state under its task: outcomeState (src/trial/stop-codes.ts) fed the task's grade. Null for an end the closed list has no state for. */
 export function trialState(task: VerdictTask, record: TrialRecord): TrialOutcomeState | null {
-  return outcomeState({ termination: record.termination, grade: gradeTrial(task, record).outcome, judge_format_drop: record.judge_detail?.format === "dropped", check_missing: task.check && record.check === null });
+  return outcomeState({ termination: record.termination, grade: gradeTrial(task, record).outcome, judge_format_drop: record.judge_detail?.format === "dropped", check_missing: task.check && record.check === null, ...(record.meter_stops ? { meter: record.meter_stops } : {}) });
 }
 
 export function buildVerdict(input: VerdictInput, decision: Decision, context: VerdictContext, options: VerdictOptions) {

@@ -6,7 +6,7 @@
   "description": "verdict, reasons, harness_version, model, trials, calibration, arms, tasks and adjudication keep the contract's names and shapes. With several models, model lists them comma-separated and arms and tasks hold the first model's blocks; every model has a block under models. The contract's UNCOVERED is the BROKEN_TASK warning. Money in spend is integer micro-dollars.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["verdict", "reasons", "harness_version", "model", "trials", "calibration", "arms", "tasks", "adjudication", "schema_version", "verdict_id", "exit_code", "warnings", "resumable", "smallest_detectable_loss", "noninferior", "effective", "harness", "arm_trees", "lock", "lock_drift", "contract_lines_removed", "models", "levels", "spend", "resumed_from", "wall_s", "rig", "stop_subcodes", "judge_format_drops"],
+  "required": ["verdict", "reasons", "harness_version", "model", "trials", "calibration", "arms", "tasks", "adjudication", "schema_version", "verdict_id", "exit_code", "warnings", "resumable", "smallest_detectable_loss", "noninferior", "effective", "harness", "arm_trees", "lock", "lock_drift", "contract_lines_removed", "models", "levels", "spend", "resumed_from", "wall_s", "rig"],
   "properties": {
     "verdict": {"enum": ["PASS", "FAIL", "INCOMPLETE"]},
     "reasons": {"$ref": "#/$defs/reasons"},

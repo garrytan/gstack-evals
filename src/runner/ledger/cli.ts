@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { CODES, docAnchor, type ReasonCode } from "../../errors/codes.ts";
 import { approvalsBin, mirrorApproval, mirrorEnvelope } from "./approvals.ts";
 import { envelopeStatus, recordCrew, recordProgram, type EnvelopeLine } from "./envelope.ts";
-import { exportLease, importSettlement, ledgerStatus, machineId, openLease, reconcileLease, recordApproval, recordedStop, settleLease, sharedRun } from "./ledger.ts";
+import { exportLease, importSettlement, ledgerStatus, machineId, openLease, reconcileLease, recordApproval, recordedStop, settleLease, sharedHere, sharedRun } from "./ledger.ts";
 import { openLocalLedger, type LocalStage } from "./local.ts";
 import { parseUsd, usd } from "./money.ts";
 import { ledgerPath, recordPath } from "./paths.ts";
@@ -161,6 +161,7 @@ export async function ledgerCli(argv: string[], io: LedgerIo, env: Record<string
     } else if (cmd === "lease" && flags.has("--from")) {
       const file = readJson(need("--from"));
       if (!isRecordFile(file) || file.kind !== "lease") throw new Usage(one("--from") + " is not a lease export");
+      if (file.shared) throw sharedHere(file, "held from an export");
       const held = local();
       const prior = held.getLease(file.lease_id);
       if (prior && prior.state !== "open") throw new LedgerError("E_LEASE_CLOSED", "lease " + file.lease_id + " is already " + prior.state + " in the local ledger " + held.path + "; a settled lease is never held again");
@@ -198,6 +199,7 @@ export async function ledgerCli(argv: string[], io: LedgerIo, env: Record<string
     } else if (cmd === "settle") {
       const artifact = one("--artifact");
       const held = flags.has("--from") ? null : local();
+      if (artifact && held && (held.stageBudget(need("--lease")) !== null || held.getLease(need("--lease"))?.file.shared)) throw new Usage("a shared budget and its stages settle on the machine that holds them, so they take no --artifact");
       const close = held === null ? importSettlement(record, readJson(need("--from")), warn) : settleLease(artifact ? null : record, held, need("--lease"), warn, artifact ? recordedStop(record, need("--lease")) : undefined);
       const budget = held?.stageBudget(close.lease_id) ?? null;
       if (artifact) writeNew("--artifact", artifact, JSON.stringify(close, null, 2) + "\n", "the lease is staged to close in this ledger; run the same settle again with another --artifact file");

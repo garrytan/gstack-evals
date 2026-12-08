@@ -28,11 +28,11 @@ We learned that one flat "incomplete" hides why a trial stopped, and that a reas
 
 **Caps join the cache key only when a session has them.** Every session without caps keeps the key it had, so no existing cache goes stale.
 
-**The judge answers in JSON and gets one retry.** The retry is metered, names the fault, and quotes nothing from the bad reply. Nothing else is retried: not a cap stop, a provider error, a timeout or an ambiguous send. A second bad reply drops the judgment as `incomplete:judge_format`. A valid `cant_tell` is an answer, not a fault. The older one-line verdict still reads.
+**The judge answers in JSON and gets one retry.** The retry is metered, names the fault, and quotes nothing from the bad reply. Nothing else is retried: not a cap stop, a provider error, a timeout, an ambiguous send, or a reply the provider marks refused or filtered. A second bad reply drops the judgment as `incomplete:judge_format`. A valid `cant_tell` is an answer, not a fault. The older one-line verdict still reads.
 
 **Ten stop sub-codes, published only as counts.** A run prints one `STOP_SUBCODES` line and the verdict carries the same aggregate. It names no task, arm or cell, so a run on sealed tasks can publish it. Raw judge text stays in a private diagnostics folder that the mirror never copies.
 
-**Stages share one line item.** `--stage <name>` runs a call as a named stage of the item's budget, and `--spend-cap` is that stage's plan. One transaction checks that closed stages' spend and unknown holds, every open stage's plan and the new plan fit the budget. Closing a stage settles only that stage. A stage that crashed keeps its hold until it is recovered, so its money cannot be spent twice. A shared budget lives on one machine and cannot be exported.
+**Stages share one line item.** `--stage <name>` runs a call as a named stage of the item's budget, and `--spend-cap` is that stage's plan. One transaction checks that closed stages' spend and unknown holds, every open stage's plan and the new plan fit the budget. Closing a stage settles only that stage. A stage that crashed keeps its hold until it is recovered, so its money cannot be spent twice. A cap stop on one stage ends the budget for every later stage. A shared budget lives in one local ledger on one machine and cannot be exported.
 
 ## What was left out
 
@@ -40,4 +40,4 @@ No run skips trials yet: `skipped_math` and its gate are reserved, and the gate 
 
 ## What is not verified
 
-No paid call was made. Each provider's acceptance of its JSON-mode field is untested against the live API; a 400 falls back to the same request without it. Send one live judge probe per route before a paid run.
+No paid call was made. Each provider's acceptance of its JSON-mode field is untested against the live API. A 400 that names the field falls back to the same request without it, and the pattern that recognises such a 400 has not met a live one. Send one live judge probe per route before a paid run.

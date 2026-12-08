@@ -13,7 +13,8 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 import { ASYNC_QUESTION_MODELS, offersAsyncQuestion } from "../../adapters/codex/driver.ts";
 import type { ReasonCode } from "../../errors/codes.ts";
 import { usd } from "../../runner/ledger/money.ts";
-import { ledgerStatus } from "../../runner/ledger/ledger.ts";
+import { ledgerStatus, sharedRun, stageRoom } from "../../runner/ledger/ledger.ts";
+import { openLocalLedger, type LocalLedger } from "../../runner/ledger/local.ts";
 import { remoteMount, type Mount, readMounts } from "../../runner/ledger/paths.ts";
 import { LedgerError } from "../../runner/ledger/record.ts";
 import { ARM_REPO, stateRoot } from "../../trial/image.ts";
@@ -233,6 +234,27 @@ export function preflight(call: Call, opts: PreflightOptions): PreflightReport {
     }
     if (status === undefined || status.cap_micros === null) {
       if (!report.stops.some((s) => s.code === "E_LEDGER_RECORD")) stop("E_LEDGER_MISSING", "no approved cap is on record for line item " + call.item + " in " + call.record.path + " (" + call.record.rule + "). Escalate: a human approves a cap and records it with their exact words; on Capy, ask your Captain through a needs-you report.");
+    } else if (call.spendCap !== null && call.stage) {
+      const approval = status.approval!;
+      const words = approval.quotes.map((q) => JSON.stringify(q.words) + " (" + q.by + ", " + q.source + ")").join("; ");
+      const shared = sharedRun(call.item);
+      if (call.spendCap > status.cap_micros) stop("E_LEDGER_MISSING", "--spend-cap " + usd(call.spendCap) + " is above the approved cap of " + usd(status.cap_micros) + " for line item " + call.item + " (" + words + "). Escalate for a higher cap (gstack-evals ledger raise with the owner's words), or lower --spend-cap.");
+      else if (status.run_id !== null && status.run_id !== shared) stop("E_ITEM_BOUND", "line item " + call.item + " is bound to run " + status.run_id + ", so it takes no stage; a shared budget needs a line item no run has leased on its own");
+      else {
+        let local: LocalLedger | null = null;
+        try {
+          local = existsSync(call.ledger.path) ? openLocalLedger(call.ledger) : null;
+          const resumed = call.resume && existsSync(join(call.resume.dir, "run.json")) ? (JSON.parse(readFileSync(join(call.resume.dir, "run.json"), "utf8")) as { run_id?: string }).run_id : undefined;
+          const room = stageRoom(call.record.path, local, call.item, resumed);
+          if (call.spendCap > room.room_micros) stop("E_LEDGER_MISSING", "--spend-cap " + usd(call.spendCap) + " is above the " + usd(room.room_micros) + " that stage " + call.stage + " could plan on line item " + call.item + (room.budget ? " (shared budget " + room.budget + ": the rest is spent, held as unknown or planned by its other stages)" : " (cap " + usd(status.cap_micros) + ", " + usd(status.committed_micros) + " committed)") + ".");
+          else report.passed.push("ledger: line item " + call.item + " approved at " + usd(status.cap_micros) + " (" + words + "); stage " + call.stage + " plans " + usd(call.spendCap) + " of the " + usd(room.room_micros) + " its shared budget has free");
+        } catch (error) {
+          if (!(error instanceof LedgerError)) throw error;
+          stop(error.code, error.message);
+        } finally {
+          local?.close();
+        }
+      }
     } else if (call.spendCap !== null) {
       const approval = status.approval!;
       const resumed = call.resume && existsSync(join(call.resume.dir, "run.json")) ? (JSON.parse(readFileSync(join(call.resume.dir, "run.json"), "utf8")) as { run_id?: string }).run_id : undefined;

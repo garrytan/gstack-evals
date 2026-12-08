@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
-import { JUDGE_MAX_OUTPUT_TOKENS, judgeDriver, judgeRequest, resetJsonModeRejections, type JudgeFormat } from "../../src/adapters/judge.ts";
+import { JSON_MODE_REFUSAL, JUDGE_MAX_OUTPUT_TOKENS, judgeDriver, judgeRequest, resetJsonModeRejections, type JudgeFormat } from "../../src/adapters/judge.ts";
 import { judgeCorrection, judgeFormatError, judgeJsonSchema } from "../../src/grade/adjudicate.ts";
 import { refuseRequestShape, type Provider } from "../../src/runner/pricing/prices.ts";
 import type { AgentSession } from "../../src/trial/sandbox.ts";
@@ -131,6 +131,43 @@ describe("the judge driver's format retry and JSON mode", () => {
     // A second 400, without JSON mode, is a provider error: no further resend.
     const twice = await run("openrouter", [reject, reject, ok("openrouter", GOOD)], { model: "broken" });
     expect([twice.out.termination, twice.seen.length]).toEqual([{ kind: "missing", code: "UPSTREAM" }, 2]);
+  }, 60_000);
+
+  // Value: protects=only a provider's refusal of JSON mode itself drops JSON mode: any other 400 ends the session as the provider's error, at one request, and a model is remembered as refusing JSON mode only once it answers without it; fails_when=a 400 for a long prompt or a bad model id is sent again as a second paid attempt, or one unrelated 400 turns JSON mode off for the model for the rest of the run; why_new=every 400 used to count as a JSON-mode refusal; seam=judgeDriver against a local server answering 400s; no_claim=the exact words of a live provider's JSON-mode 400, which no paid call has shown
+  test("a 400 that does not name JSON mode is the provider's error: it is not sent again, and the model keeps JSON mode", async () => {
+    const tooLong = () => Response.json({ error: { message: "This model's maximum context length is 200000 tokens. However, your messages resulted in 240000 tokens." } }, { status: 400 });
+    const { out, seen } = await run("openrouter", [tooLong, ok("openrouter", GOOD)], { model: "long" });
+    expect([out.termination, out.turns, seen.length]).toEqual([{ kind: "missing", code: "UPSTREAM" }, [], 1]);
+    const next = await run("openrouter", [ok("openrouter", GOOD)], { model: "long" });
+    expect([next.out.termination, next.seen.length, next.seen[0].response_format !== undefined]).toEqual([{ kind: "completed" }, 1, true]);
+
+    // A model that refuses JSON mode and then fails the plain request too has not shown it can answer without it.
+    const reject = () => Response.json({ error: { message: "response_format is not supported by this model" } }, { status: 400 });
+    const twice = await run("openrouter", [reject, tooLong], { model: "unproven" });
+    expect([twice.out.termination, twice.seen.map((b) => b.response_format !== undefined)]).toEqual([{ kind: "missing", code: "UPSTREAM" }, [true, false]]);
+    const after = await run("openrouter", [ok("openrouter", GOOD)], { model: "unproven" });
+    expect(after.seen[0].response_format).toBeDefined();
+
+    for (const [text, named] of [["Invalid parameter: 'response_format' of type 'json_schema' is not supported with this model.", true], ["output_config.format: Extra inputs are not permitted", true], ["Unsupported parameter: 'text.format'", true], ["Structured outputs are not available for this model", true], ["model not found", false], ["messages: at least one message is required", false], ["max_tokens is too large: 8192", false]] as const) expect([text, JSON_MODE_REFUSAL.test(text)]).toEqual([text, named]);
+  }, 60_000);
+
+  // Value: protects=a provider's error object in a 200 body, and a reply the provider marks refused or filtered, are never read as a format fault: neither gets the metered retry; fails_when=an error body or a refusal is asked for again as if its format were wrong, which bills a second request and can file a refusal as a dropped judgment; why_new=the format retry used to run on any 200 whose text did not read; seam=judgeDriver against a local server; no_claim=which stop signals a live provider sends
+  test("an error object in a 200 body ends the session as a provider error, and a refused or filtered reply is not asked for again", async () => {
+    const errorBody = () => Response.json({ id: "gen_1", error: { code: 502, message: "upstream overloaded" } });
+    const failed = await run("openrouter", [errorBody, ok("openrouter", GOOD)]);
+    expect([failed.out.termination, failed.out.turns, failed.seen.length, failed.out.provider_stop]).toEqual([{ kind: "missing", code: "UPSTREAM" }, [], 1, { class: "other", signal: "error", refusal_part: false }]);
+    const onRetry = await run("openrouter", [ok("openrouter", BAD), errorBody, ok("openrouter", GOOD)]);
+    expect([onRetry.out.termination, onRetry.out.turns, onRetry.seen.length]).toEqual([{ kind: "missing", code: "UPSTREAM" }, [BAD], 2]);
+
+    const refusedBy: [Provider, unknown, string][] = [
+      ["anthropic", { id: "msg_1", type: "message", role: "assistant", content: [{ type: "text", text: "I can't grade this." }], stop_reason: "refusal", usage: { input_tokens: 1, output_tokens: 1 } }, "refusal"],
+      ["openrouter", { id: "gen_1", choices: [{ index: 0, finish_reason: "content_filter", message: { role: "assistant", content: "", refusal: null } }] }, "filtered"],
+      ["openrouter", { id: "gen_1", choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: "", refusal: "I can't grade this." } }] }, "refusal"],
+    ];
+    for (const [provider, body, cls] of refusedBy) {
+      const { out, seen } = await run(provider, [() => Response.json(body), ok(provider, GOOD)]);
+      expect([provider, cls, out.termination, seen.length, out.provider_stop?.class, out.agent_turns]).toEqual([provider, cls, { kind: "completed" }, 1, cls as never, 1]);
+    }
   }, 60_000);
 
   test("without a format the driver is what it was: one request, no JSON mode, no cap, and prose is not asked for again", async () => {

@@ -97,6 +97,12 @@ describe("stop_subcodes in the verdict", () => {
     expect(trialState(judged, record("opus", "after", "j", 1, 0, { judge: "unknown", judge_detail: { mode: "absolute", format: "dropped", attempts: 2, verdict: null, reason: "", evidence_quotes: [], criteria: [] } }))).toBe("incomplete:judge_format");
     expect(trialState(judged, record("opus", "after", "j", 1, 0, { judge: "unknown", judge_detail: { mode: "absolute", format: "json", attempts: 1, verdict: "cant_tell", reason: "The evidence does not show it.", evidence_quotes: [], criteria: [] } }))).toBeNull();
     expect(trialState(tasks[0]!, record("opus", "after", "a", 1, 0, { check: null }))).toBe("incomplete:precheck_error");
+    // A record's own meter counts reach the classifier; a record without them is filed by its termination alone.
+    const upstream = { kind: "missing", code: "UPSTREAM" } as const;
+    expect(trialState(tasks[0]!, record("opus", "after", "a", 1, 0, { termination: upstream }))).toBe("incomplete:provider_error");
+    expect(trialState(tasks[0]!, record("opus", "after", "a", 1, 0, { termination: upstream, meter_stops: { unknown_calls: 0, allowance_stops: 0 } }))).toBe("incomplete:provider_error");
+    expect(trialState(tasks[0]!, record("opus", "after", "a", 1, 0, { termination: upstream, meter_stops: { unknown_calls: 1, allowance_stops: 0 } }))).toBe("ambiguous_send");
+    expect(trialState(tasks[0]!, record("opus", "after", "a", 1, 0, { termination: { kind: "missing", code: "E_ALLOWANCE" }, meter_stops: { unknown_calls: 0, allowance_stops: 0 } }))).toBe("incomplete:sandbox_error");
   });
 });
 
@@ -106,8 +112,16 @@ describe("the schema", () => {
     expect(errors({ ...v, stop_subcodes: Object.fromEntries(STOP_SUBCODES.map((s, i) => [s, i + 1])) })).toEqual([]);
     for (const bad of [{ pass: 1 }, { fail: 2 }, { "incomplete:other": 1 }, { "task-7": 1 }, { "incomplete:timeout": 0 }, { "incomplete:timeout": 1.5 }, { "incomplete:timeout": "2" }, ["incomplete:timeout"]]) expect([bad, errors({ ...v, stop_subcodes: bad }).length > 0]).toEqual([bad, true]);
     expect(errors({ ...v, judge_format_drops: -1 }).length).toBeGreaterThan(0);
-    const { stop_subcodes: _s, ...without } = v;
-    expect(errors(without).length).toBeGreaterThan(0);
+  });
+
+  // Value: protects=a verdict written before the two aggregates existed still validates, as a minor schema version promises; fails_when=the schema requires stop_subcodes or judge_format_drops of a reader's older verdict; why_new=the aggregates were first added as required; seam=schema/verdict.schema.json against a verdict without them; no_claim=that a new verdict may leave them out, since the engine always writes both
+  test("a verdict written before the two aggregates existed still validates", () => {
+    const v = build(clean());
+    expect(Object.keys(v).slice(-2)).toEqual(["stop_subcodes", "judge_format_drops"]);
+    const { stop_subcodes: _s, judge_format_drops: _d, ...older } = v;
+    expect(errors(older)).toEqual([]);
+    const { rig: _r, ...broken } = older;
+    expect(errors(broken).length).toBeGreaterThan(0);
   });
 
   test("effective.output_caps is optional and names both caps per model, null for none", () => {

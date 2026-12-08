@@ -6,13 +6,14 @@
 //
 // With a format (JudgeFormat), the driver checks the reply and may send again, on the same slot and so under the same
 // allowance and the same ledger lease:
-// - The contract's JSON Schema goes out as the provider's native JSON mode. A provider that answers 400 to it, with no
-//   proxy refusal in the body, gets the same request once more without it (a 4xx settles at $0), and that model is sent
-//   without it for the rest of the process.
+// - The contract's JSON Schema goes out as the provider's native JSON mode. A provider that answers 400 naming JSON
+//   mode (JSON_MODE_REFUSAL), with no proxy refusal in the body, gets the same request once more without it (a 4xx
+//   settles at $0). When that second request is answered, the model is sent without JSON mode for the rest of the
+//   process. Any other 400 is the provider's error and ends the session.
 // - A 200 reply whose format the check refuses gets one metered retry: the same prompt with the correction after it.
-//   Nothing else is retried: a timeout, a provider error, a cap stop and a send with no recorded outcome end the session
-//   as they always did. If the retry itself cannot run, its termination stands, so a judge that could not answer is
-//   unavailable, not dropped.
+//   Nothing else is retried: a timeout, a provider error (a 200 whose body is the provider's error included), a
+//   refused or filtered reply, a cap stop and a send with no recorded outcome end the session as they always did. If
+//   the retry itself cannot run, its termination stands, so a judge that could not answer is unavailable, not dropped.
 import { createHash } from "node:crypto";
 import { chatPrice, openRouterRouting, type Provider } from "../runner/pricing/prices.ts";
 import type { AgentDriver, AgentOutcome } from "../trial/trial.ts";
@@ -47,8 +48,14 @@ export interface JudgeFormat {
   schema?: { name: string; schema: Record<string, unknown> };
 }
 
-/** provider:model ids that answered 400 to a JSON-mode request in this process; they are sent without it from then on. */
+/** provider:model ids that refused a JSON-mode request in this process and then answered the same prompt without it; they are sent without it from then on. */
 const jsonModeRejected = new Set<string>();
+/**
+ * What a 400 must name for it to be a refusal of JSON mode itself: the field that asks for it, or the feature. Any
+ * other 400 (a prompt too long for the context, a bad model id) is the provider's error and is neither sent again nor
+ * held against the model.
+ */
+export const JSON_MODE_REFUSAL = /response_format|output_config|json_schema|text\.format|structured[ _-]?outputs?/i;
 /** For tests: forgets which models refused JSON mode. */
 export const resetJsonModeRejections = (): void => jsonModeRejected.clear();
 
@@ -205,13 +212,18 @@ export function judgeDriver(o: { provider: Provider; model: string; proxy: { bas
           return { ended: end({ kind: "missing", code: "UPSTREAM" }) };
         }
       };
-      /** One request to a 200 reply's text, sending again without JSON mode when the provider refuses it. */
+      /**
+       * One request to a 200 reply's text. A 400 that names JSON mode (JSON_MODE_REFUSAL) and carries no proxy refusal
+       * is sent once more without it, and the model is remembered as one that refuses JSON mode only when that second
+       * request is answered. With a format, a 200 whose body is the provider's error ends the session as UPSTREAM: it
+       * is no reply to check.
+       */
       const answer = async (prompt: string): Promise<{ text: string; stop: ProviderStop } | { ended: AgentOutcome }> => {
         const json = o.format?.schema !== undefined && !jsonModeRejected.has(id);
         let sent = await ask(prompt, json);
-        if (json && "reply" in sent && sent.reply.status === 400 && !refusalIn(sent.reply.body)) {
-          jsonModeRejected.add(id);
+        if (json && "reply" in sent && sent.reply.status === 400 && !refusalIn(sent.reply.body) && JSON_MODE_REFUSAL.test(sent.reply.body)) {
           sent = await ask(prompt, false);
+          if ("reply" in sent && sent.reply.status === 200) jsonModeRejected.add(id);
         }
         if ("ended" in sent) return sent;
         const { reply } = sent;
@@ -221,7 +233,9 @@ export function judgeDriver(o: { provider: Provider; model: string; proxy: { bas
         }
         try {
           const body = JSON.parse(reply.body);
-          return { text: judgeAnswer(o.provider, body), stop: providerStop(o.provider, body) };
+          const stop = providerStop(o.provider, body);
+          if (o.format && stop.class === "other" && stop.signal === "error") return { ended: end({ kind: "missing", code: "UPSTREAM" }, stop) };
+          return { text: judgeAnswer(o.provider, body), stop };
         } catch {
           return { ended: end({ kind: "missing", code: "UPSTREAM" }) };
         }
@@ -230,7 +244,7 @@ export function judgeDriver(o: { provider: Provider; model: string; proxy: { bas
       if ("ended" in first) return first.ended;
       turns.push(first.text);
       const fault = o.format?.check(first.text) ?? null;
-      if (fault === null) return end({ kind: "completed" }, first.stop);
+      if (fault === null || first.stop.class === "refusal" || first.stop.class === "filtered") return end({ kind: "completed" }, first.stop);
       const second = await answer(task.prompt + "\n\n" + o.format!.correction(fault));
       if ("ended" in second) return second.ended;
       turns.push(second.text);

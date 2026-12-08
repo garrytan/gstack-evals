@@ -174,6 +174,33 @@ describe("the session cap", () => {
     expect(meter.micros).toBe(2 * (100 * 4 + 600 * 20));
   });
 
+  // Value: protects=a request that was waiting to retry when a sibling call spent the session cap does not send its retry; fails_when=the cap is read only when a request arrives, so a request held in a retry's delay sends one more paid call past a spent cap; why_new=the cap was checked once, before the attempt loop; seam=two requests on one slot through the proxy, with the retry's sleep held open by the test; no_claim=a stream already in flight, which is never cut
+  test("a request waiting to retry is refused, not sent again, once a sibling call has spent the cap", async () => {
+    let release: () => void = () => {};
+    let asleep: () => void = () => {};
+    const sleeping = new Promise<void>((resolve) => (asleep = resolve));
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const t = setup(
+      (_url, init) => (String(init.body).includes("retry me") ? new Response("{}", { status: 503, headers: { "retry-after-ms": "1" } }) : ok({ input_tokens: 100, output_tokens: 1200 })),
+      { retry: { attempts: 3, elapsed_ms: 60_000 }, sleep: async () => (asleep(), held) },
+    );
+    const a = t.bind({ session_output_cap: 1000 });
+    const waiting = t.call(a, MESSAGES, message({ max_tokens: 1000, messages: [{ role: "user", content: "retry me" }] }));
+    await sleeping;
+    expect((await t.call(a)).status).toBe(200);
+    expect(t.calls).toHaveLength(2);
+    release();
+    const res = await waiting;
+    expect(res.status).toBe(402);
+    expect((await problemOf(res)).detail).toStartWith("E_OUTPUT_CAP: ");
+    expect(t.calls).toHaveLength(2);
+    expect(t.ledger.reservations.size).toBe(2);
+    const meter = await t.proxy.finalize(a.meter_id);
+    expect(meter.output_caps).toEqual({ max_output_tokens: null, session_output_cap: 1000, output_tokens: 1200, stops: 1 });
+    expect([meter.refusals, meter.allowance_stops, meter.requests]).toEqual([["E_OUTPUT_CAP"], 0, 2]);
+    expect(t.journal().some((l) => JSON.stringify(l).includes("CAP_STOP"))).toBe(false);
+  });
+
   test("the refusal is never a ledger cap stop: no journal line, reservation or outcome names CAP_STOP", async () => {
     const t = setup(() => ok({ input_tokens: 100, output_tokens: 600 }));
     const a = t.bind({ session_output_cap: 500 });

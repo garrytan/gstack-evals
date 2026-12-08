@@ -2,6 +2,7 @@ import { describe, expect, setDefaultTimeout, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { openLease } from "../../src/runner/ledger/ledger.ts";
+import { LocalLedger, STAGE_STOP_SCOPE } from "../../src/runner/ledger/local.ts";
 import { join } from "node:path";
 import { REPO_ROOT } from "../../src/cli.ts";
 import { lockCommand } from "../../src/skill-eval/lock/cli.ts";
@@ -221,6 +222,62 @@ describe("preflight's lock step", () => {
     const own = await run(args("claude", "claude-opus-5-5", ["--resume", runDir("run-a")]));
     expect([own.code, own.err.includes("E_ITEM_BOUND")]).toEqual([0, false]);
     expect((await run(args("claude", "claude-opus-5-5", ["--resume", runDir("run-b")]))).err).toContain("E_ITEM_BOUND line item learn-fake is bound to run run-a");
+  });
+
+  // Value: protects=every stage after the first passes preflight's ledger step, up to what the budget's other stages leave, and a resumed stage is not counted against itself; fails_when=a later stage or a resume is refused because the shared budget leases the whole item, or a stage is passed past the budget, on another ledger or after a cap stop; why_new=the ledger step checked a stage against the item's remainder, which is $0 once the budget is leased; seam=preflight's ledger step over a record and a local ledger holding real stages; no_claim=the lease itself, which the ledger's own transaction admits or refuses
+  test("a stage passes the ledger step against what its shared budget has free, and a resumed stage against its own plan", async () => {
+    const { record, args } = await lockedLearn();
+    const ledger = join(mkdtempSync(join(TMP, "stage-ledger-")), "ledger.sqlite");
+    const staged = (stage: string, cap: string, extra: string[] = [], file = ledger) => {
+      const base = args("claude", "claude-opus-5-5", ["--stage", stage, ...extra]);
+      base[base.indexOf("--spend-cap") + 1] = cap;
+      base[base.indexOf("--ledger") + 1] = file;
+      return base;
+    };
+    const runDir = (id: string) => {
+      const d = mkdtempSync(join(TMP, "resume-"));
+      writeFileSync(join(d, "run.json"), JSON.stringify({ run_id: id }));
+      return d;
+    };
+    const first = await run(staged("smoke", "300"));
+    expect([first.code, existsSync(ledger)]).toEqual([0, false]);
+    expect(first.out).toContain("stage smoke plans $300.00 of the $500.00 its shared budget has free");
+
+    const local = LocalLedger.open(ledger);
+    const smoke = openLease(record, local, { item: "learn-fake", run_id: "run-smoke", stage: "smoke", amount_micros: 200_000_000 });
+    const pilot = await run(staged("pilot", "300"));
+    expect([pilot.code, pilot.err.split("\n").filter((l) => !l.startsWith("NEGATIVE_UNVALIDATED"))]).toEqual([0, []]);
+    expect(pilot.out).toContain("stage pilot plans $300.00 of the $300.00 its shared budget has free");
+    const over = await run(staged("pilot", "300.01"));
+    expect(over.code).toBe(2);
+    expect(over.err).toContain("E_LEDGER_MISSING --spend-cap $300.01 is above the $300.00 that stage pilot could plan on line item learn-fake (shared budget " + smoke.lease_id.slice(0, smoke.lease_id.lastIndexOf("+")));
+
+    const resumed = await run(staged("smoke", "300", ["--resume", runDir("run-smoke")]));
+    expect([resumed.code, resumed.err.includes("E_LEDGER_MISSING")]).toEqual([0, false]);
+    expect((await run(staged("smoke", "500", ["--resume", runDir("run-smoke")]))).code).toBe(0);
+    expect((await run(staged("smoke", "500", ["--resume", runDir("run-other")]))).err).toContain("E_LEDGER_MISSING --spend-cap $500.00 is above the $300.00");
+
+    const plain = args("claude", "claude-opus-5-5");
+    plain[plain.indexOf("--ledger") + 1] = ledger;
+    expect((await run(plain)).err).toContain("E_LEDGER_MISSING --spend-cap $300.00 is above the $0.00 left on line item learn-fake");
+    const elsewhere = await run(staged("pilot", "300", [], join(TMP, "no-such-ledger.sqlite")));
+    expect(elsewhere.code).toBe(2);
+    expect(elsewhere.err).toContain("E_LEASE_UNSETTLED shared budget");
+
+    local.stageStop(smoke.lease_id, STAGE_STOP_SCOPE);
+    local.close();
+    const stopped = await run(staged("pilot", "300"));
+    expect(stopped.code).toBe(2);
+    expect(stopped.err).toContain("CAP_STOP shared budget");
+  });
+
+  // Value: protects=an item one run leased on its own takes no stage; fails_when=preflight passes a stage on an item bound to a plain run; why_new=the stage branch of the ledger step; seam=preflight's ledger step over a record with a plain lease; no_claim=the lease, which refuses the same call with the same code
+  test("a stage on a line item bound to a plain run is refused at preflight", async () => {
+    const { record, args } = await lockedLearn();
+    openLease(record, null, { item: "learn-fake", run_id: "run-a", amount_micros: 1_000_000 });
+    const r = await run(args("claude", "claude-opus-5-5", ["--stage", "smoke"]));
+    expect(r.code).toBe(2);
+    expect(r.err).toContain("E_ITEM_BOUND line item learn-fake is bound to run run-a, so it takes no stage");
   });
 
   // Value: protects=a lock row edit is caught when only before is a folder and after is a repo@sha arm; fails_when=mixed arm types skip the re-derivation; why_new=PR #45 review; seam=U6's rederiveLock, which needs only the before copy; no_claim=a before arm given as repo@sha, whose files are not read yet

@@ -346,8 +346,7 @@ export async function runOnHost(o: HostRunInput, rig: HostRig, log: (line: strin
   const stale: CacheStop[] = [];
   let spent = 0;
   const input: VerdictInput = { tasks: o.verdict, models: o.models, arms: o.arms.map((a) => a.name), records, calibration, stops, ...(o.gate ? { gate: o.gate } : {}) };
-  let formatDrops = 0;
-  const result = (): HostRun => ({ input, spent, stopped: stops.some((s) => s.code === "CAP_STOP"), calibrationFailures, stale, stop_subcodes: countStopSubcodes(records), judge_format_drops: formatDrops });
+  const result = (): HostRun => ({ input, spent, stopped: stops.some((s) => s.code === "CAP_STOP"), calibrationFailures, stale, stop_subcodes: countStopSubcodes(records), judge_format_drops: records.filter((r) => r.judge_detail?.format === "dropped").length });
   const capsOf = (model: string): OutputCaps => o.outputCaps?.[model] ?? { max_output_tokens: null, session_output_cap: null };
   const allowance = (model: string, a: Allowance = sessionAllowance(capsOf(model))): number => {
     const micros = allowanceMicros({ policy: o.policy }, model, a);
@@ -429,6 +428,7 @@ export async function runOnHost(o: HostRunInput, rig: HostRig, log: (line: strin
     spent += meter.micros + (usersim ? await usersim.close() : 0);
     run.record.cost_micros = meter.micros;
     if (hasOutputCaps(caps)) run.record.output_caps = { ...caps, output_tokens: meter.output_caps?.output_tokens ?? 0 };
+    if (s.arm !== null) run.record.meter_stops = { unknown_calls: meter.unknown, allowance_stops: meter.allowance_stops };
     if (!holds && !s.watchSkill) run.record.opened = null;
     saveRecord(run.dir, run.record);
     const callsFile = join(s.dir, "host", "calls.json");
@@ -481,8 +481,12 @@ export async function runOnHost(o: HostRunInput, rig: HostRig, log: (line: strin
     const final = replies.at(-1) ?? "";
     const read = kind === "completed" ? readJudgment(final, "absolute") : null;
     let parse: JudgeParse | null = null;
+    const stopClass = (jr.record.provider_stop ?? STOP_UNAVAILABLE).class;
     if (read === null) rec.judge = null;
-    else if (read.ok) {
+    else if (!read.ok && (stopClass === "refusal" || stopClass === "filtered")) {
+      rec.judge = "unknown";
+      parse = final.trim() === "" ? "empty" : "malformed";
+    } else if (read.ok) {
       rec.judge = read.judgment;
       rec.judge_detail = { ...read.detail, attempts: replies.length };
       parse = read.detail.format === "json" ? "json" : "verdict";
@@ -493,7 +497,6 @@ export async function runOnHost(o: HostRunInput, rig: HostRig, log: (line: strin
       rec.judge = "unknown";
       rec.judge_detail = { mode: "absolute", format: "dropped", attempts: replies.length, verdict: null, reason: "", evidence_quotes: [], criteria: [], error: read.error, snippet };
       parse = final.trim() === "" ? "empty" : "malformed";
-      formatDrops++;
     }
     if (kind === "cap_stop") capped = true;
     else if (rec.judge === null && !stops.some((s) => s.code === "JUDGE_UNAVAILABLE" && s.subject === task.id)) stops.push({ code: "JUDGE_UNAVAILABLE", model: cell.model, subject: task.id });

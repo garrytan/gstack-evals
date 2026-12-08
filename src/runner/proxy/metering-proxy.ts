@@ -1127,11 +1127,19 @@ export class MeteringProxy {
     if (provider === "anthropic" && body.inference_geo === undefined && acceptsInferenceGeo(ctx.model)) body.inference_geo = "global";
     const listed = chatPrice(`${provider}:${ctx.model}`);
     if (provider === "openrouter" && listed) body.provider = openRouterRouting(listed);
-    if (slot.sessionOutputCap !== null && slot.outputTokens >= slot.sessionOutputCap) {
+    /**
+     * The session cap's refusal, or null while the slot's settled calls are under it. Read here and again before each
+     * attempt reserves: a call that waited (for a pause, for a sibling call to settle, for a retry's delay) may find
+     * the cap spent by a call that settled meanwhile, and must not send.
+     */
+    const sessionCapSpent = (): Response | null => {
+      if (slot.sessionOutputCap === null || slot.outputTokens < slot.sessionOutputCap) return null;
       const m = this.meter(slot);
       if (m.output_caps) m.output_caps.stops++;
       return this.refuse(ctx, "E_OUTPUT_CAP", 402, `the session's output cap of ${slot.sessionOutputCap} tokens is spent: its settled calls used ${slot.outputTokens} output and reasoning tokens, so no further model request is sent`, { session_output_cap: slot.sessionOutputCap, output_tokens: slot.outputTokens });
-    }
+    };
+    const spentAtArrival = sessionCapSpent();
+    if (spentAtArrival) return spentAtArrival;
     const cap = slot.maxOutputTokens ?? o.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS;
     /** A slot's own cap always clamps; the proxy's cap clamps only with clampMaxOutputTokens. */
     const clamps = slot.maxOutputTokens !== null || o.clampMaxOutputTokens === true;
@@ -1284,6 +1292,8 @@ export class MeteringProxy {
         meter.allowance_stops++;
         return this.refuse(ctx, stop ? "DR_ALLOWANCE_STOP" : "E_ALLOWANCE", stop ? 403 : 402, `the slot's allowance of ${usd(slot.allowanceMicros)} cannot hold this call's worst case of ${usd(slotReserve)} (${usd(slot.committedMicros)} already committed)`);
       }
+      const spentBeforeSend = sessionCapSpent();
+      if (spentBeforeSend) return spentBeforeSend;
       const idempotencyKey = `${slot.cell.meter_id}:${call}:${attempt}`;
       const reservation = { idempotency_key: idempotencyKey, lease_id: o.leaseId, cell: slot.cell, max_micros: maxMicros };
       this.journal({ kind: "reserve", ...reservation, ...(ctx.warmReserve ? { warm_reserve_micros: slotReserve } : {}), provider, route, model: ctx.model, try: attempt, source: ctx.source, ...(counted ? { input_count: counted.line } : {}), ...(ctx.requestId ? { request_id: ctx.requestId } : {}) });

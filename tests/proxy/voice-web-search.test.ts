@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { removeWebSearchTools, refuseRequestShape, PriceError } from "../../src/runner/pricing/prices.ts";
 import { MeteringProxy, type BindRequest } from "../../src/runner/proxy/metering-proxy.ts";
-import { carbonRoutePreflight, plantTools, PLANTED_WEB_SEARCH, recordedVoiceRequest, voiceWebSearchPreflight } from "../../src/trial/review/proxy-preflight.ts";
+import { carbonRoutePreflight, carbonRouting, plantTools, PLANTED_WEB_SEARCH, recordedVoiceRequest, voiceWebSearchPreflight } from "../../src/trial/review/proxy-preflight.ts";
 import type { CallOutcome, CellAttempt, LedgerReply, Reservation, ReservationLedger } from "../../src/types.ts";
 
 class Ledger implements ReservationLedger {
@@ -146,24 +146,30 @@ describe("keyless preflights", () => {
 
   // Value: protects=a Carbon judge request routes and settles at the shared Carbon row before any review spends; fails_when=the row, the routing or the settlement drifts from that row, or settles at a lower reported cost; why_new=GEVA-590 section 10 item 6; seam=carbonRoutePreflight; no_claim=OpenRouter's live endpoint list
   test("a Carbon judge request routes at the shared row's $2 and $10 and settles there", async () => {
-    // The preflight names the rates of Carbon's row as its review ran, before the row's 2026-12-08 change, so it is read at that date.
+    // The row's rates as the review ran, before its 2026-12-08 change.
     setSystemTime(new Date("2026-12-07T12:00:00Z"));
     try {
       const report = await carbonRoutePreflight();
       expect(report.checks.filter((c) => !c.ok)).toEqual([]);
+      expect(report.checks).toHaveLength(4);
       expect(report.ok).toBe(true);
+      expect(carbonRouting().max_price).toEqual({ prompt: 2, completion: 10, request: 0, image: 0.000002 });
+      expect(report.checks[3]!.detail).toContain("settled 40000 micros, expected 40000");
     } finally {
       setSystemTime();
     }
   });
 
-  // Value: protects=the closed review's preflight fails loudly, never quietly, once Carbon's row changes; fails_when=the preflight passes at rates its checks do not name; why_new=Carbon's 2026-12-08 price change; seam=carbonRoutePreflight at a clock past the change; no_claim=that the review runs again
-  test("after Carbon's 2026-12-08 price change the same preflight stops on its row check: it names the old rates and fails closed", async () => {
+  // Value: protects=a Carbon request sent after the 2026-12-08 price change carries the new max_price, so the provider does not turn it away as under its price; fails_when=the routing or the preflight keeps the row's earlier rates past the change; why_new=Carbon's 2026-12-08 price change; seam=carbonRoutePreflight and carbonRouting at a clock past the change; no_claim=OpenRouter's live endpoint list
+  test("from Carbon's 2026-12-08 price change the same preflight routes, reserves and settles at $4 and $20", async () => {
     setSystemTime(new Date("2026-12-08T00:00:00Z"));
     try {
       const report = await carbonRoutePreflight();
-      expect(report.ok).toBe(false);
-      expect(report.checks.filter((c) => !c.ok).map((c) => c.name)).toContain("the Carbon row holds the shared rate, pinned to google-vertex");
+      expect(report.checks.filter((c) => !c.ok)).toEqual([]);
+      expect(report.checks).toHaveLength(4);
+      expect(carbonRouting().max_price).toEqual({ prompt: 4, completion: 20, request: 0, image: 0.000004 });
+      expect(carbonRouting(new Date("2026-12-07T23:59:59Z")).max_price).toEqual({ prompt: 2, completion: 10, request: 0, image: 0.000002 });
+      expect(report.checks[3]!.detail).toContain("settled 80000 micros, expected 80000");
     } finally {
       setSystemTime();
     }

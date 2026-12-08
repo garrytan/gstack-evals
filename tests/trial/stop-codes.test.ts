@@ -47,6 +47,38 @@ describe("outcomeState: the one classifier", () => {
     for (const [termination, state] of cases) expect([termination, outcomeState({ termination, grade: "fail" })]).toEqual([termination, state]);
   });
 
+  // Value: protects=a session that ended on a provider or harness failure after the proxy sent a call with no recorded answer is an ambiguous send, whatever code its host reported, so it is never resent blind and never filed as a plain provider error; fails_when=the lost call is hidden behind UPSTREAM, infra or a harness code; why_new=only a termination of kind unknown used to count as ambiguous; seam=outcomeState with the meter's counts; no_claim=the proxy's own count of unknown sends, which tests/proxy covers
+  test("a provider or harness end with a call the meter never saw answered is an ambiguous send", () => {
+    const lost = { unknown_calls: 1, allowance_stops: 0 };
+    const clean = { unknown_calls: 0, allowance_stops: 0 };
+    const cases: [Termination, TrialOutcomeState, TrialOutcomeState][] = [
+      [{ kind: "infra" } as Termination, "ambiguous_send", "incomplete:provider_error"],
+      [{ kind: "missing", code: "UPSTREAM" }, "ambiguous_send", "incomplete:provider_error"],
+      [{ kind: "missing", code: "E_INFRA_FAILURE" }, "ambiguous_send", "incomplete:sandbox_error"],
+      [{ kind: "missing", code: "E_INTERNAL" }, "ambiguous_send", "incomplete:sandbox_error"],
+      [{ kind: "missing", code: "E_ALLOWANCE" }, "ambiguous_send", "incomplete:sandbox_error"],
+      [{ kind: "unknown", reservation_id: "res_1" }, "ambiguous_send", "ambiguous_send"],
+      [{ kind: "timeout" }, "incomplete:timeout", "incomplete:timeout"],
+      [{ kind: "output_cap" }, "incomplete:output_cap", "incomplete:output_cap"],
+      [{ kind: "cap_stop" }, "budget_exhausted", "budget_exhausted"],
+      [{ kind: "credentials_rejected" }, "incomplete:provider_error", "incomplete:provider_error"],
+      [{ kind: "missing", code: "E_VERIFIER" }, "incomplete:precheck_error", "incomplete:precheck_error"],
+      [{ kind: "missing", code: "E_SESSION_SETTINGS" }, "incomplete:arm_mismatch", "incomplete:arm_mismatch"],
+    ];
+    for (const [termination, withLost, withClean] of cases) expect([termination, outcomeState({ termination, meter: lost }), outcomeState({ termination, meter: clean })]).toEqual([termination, withLost, withClean]);
+    expect([outcomeState({ termination: completed, grade: "pass", meter: lost }), outcomeState({ termination: completed, grade: "fail", meter: lost })]).toEqual(["pass", "fail"]);
+  });
+
+  // Value: protects=budget_exhausted means the money ran out: E_ALLOWANCE files there only when the meter counted an allowance stop, and a metered session with none (a model off the slot's list, a body the proxy cannot price) is a sandbox error; fails_when=a harness fault is published as a spent budget, or a real allowance stop is not; why_new=E_ALLOWANCE names every request the proxy will not price; seam=outcomeState with the meter's counts; no_claim=a record with no meter, which keeps the code's own state
+  test("E_ALLOWANCE is budget_exhausted only when the meter counted an allowance stop", () => {
+    const termination: Termination = { kind: "missing", code: "E_ALLOWANCE" };
+    expect(outcomeState({ termination, meter: { unknown_calls: 0, allowance_stops: 1 } })).toBe("budget_exhausted");
+    expect(outcomeState({ termination, meter: { unknown_calls: 3, allowance_stops: 1 } })).toBe("budget_exhausted");
+    expect(outcomeState({ termination, meter: { unknown_calls: 0, allowance_stops: 0 } })).toBe("incomplete:sandbox_error");
+    expect(outcomeState({ termination })).toBe("budget_exhausted");
+    expect(outcomeState({ termination: { kind: "missing", code: "CAP_STOP" }, meter: { unknown_calls: 0, allowance_stops: 0 } })).toBe("budget_exhausted");
+  });
+
   test("only a completed trial graded pass or fail is scored as that; an arm failure is a fail", () => {
     expect(outcomeState({ termination: completed, grade: "pass" })).toBe("pass");
     expect(outcomeState({ termination: completed, grade: "fail" })).toBe("fail");

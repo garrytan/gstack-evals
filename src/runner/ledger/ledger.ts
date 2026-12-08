@@ -51,6 +51,10 @@ function write(record: string, file: RecordFile, code: ReasonCode = "E_LEDGER_RE
 }
 
 const sameQuotes = (a: Quote[] | undefined, b: Quote[]) => JSON.stringify(a) === JSON.stringify(b);
+/** The refusal for a shared budget asked to leave the machine whose local ledger holds its stages. */
+export const sharedHere = (lease: LeaseFile, what: string): LedgerError =>
+  new LedgerError("E_USAGE", "lease " + lease.lease_id + " is the shared budget of line item " + lease.item + ": its stages are held in one machine's local ledger, so it cannot be " + what + "; settle its stages and the budget on machine " + lease.machine_id);
+
 const closeText = (c: CloseFile) => c.how + " at " + usd(c.spent_micros) + " spent and " + usd(c.unknown_micros) + " unknown";
 
 /**
@@ -189,6 +193,7 @@ function openStage(record: string, local: LocalLedger | null, req: LeaseRequest)
       const unproven = state.admission && (req.requireAdmission ?? rigAdmission())(record, budget);
       if (unproven && state.admission === "required") throw new LedgerError("E_RIG_UNPROVEN", "line item " + req.item + " requires admission: " + unproven);
       if (unproven) req.warn?.("RIG_UNPROVEN", "line item " + req.item + " leased without admission: " + unproven);
+      awaitHeld(local, budget.lease_id);
     } else {
       const left = (state.cap_micros ?? 0) - state.committed_micros;
       if (state.cap_micros !== null && req.amount_micros !== undefined && req.amount_micros > left) {
@@ -204,6 +209,37 @@ function openStage(record: string, local: LocalLedger | null, req: LeaseRequest)
     }
     return local.openStage(budget, { stage, run_id: req.run_id, ...(req.amount_micros !== undefined ? { plan_micros: req.amount_micros } : {}) });
   }
+}
+
+/**
+ * Waits a moment for the local ledger to hold a shared budget the record already shows: the stage that leased it
+ * writes the record first and its local ledger right after, so a second stage at the same moment can read the record
+ * between the two. A ledger that still does not hold it is another ledger, and LocalLedger.openStage refuses it.
+ */
+function awaitHeld(local: LocalLedger, lease_id: string): void {
+  for (let i = 0; i < 40 && local.getLease(lease_id) === null; i++) Bun.sleepSync(50);
+}
+
+/**
+ * What a new stage of the item's shared budget could plan, for a preflight that leases nothing: with an open shared
+ * budget, its amount less what its stages hold in the local ledger (E_LEASE_UNSETTLED when this ledger does not hold
+ * the budget, CAP_STOP after a cap stop on it); with none, what the item has left in the record. With `run_id`, the
+ * room is that run's: its own stages, open or closed, are not counted against it, because a resumed run's cap covers
+ * what its earlier stages spent and a stage it left open is settled before the next one leases.
+ */
+export function stageRoom(record: string, local: LocalLedger | null, item: string, run_id?: string): { budget: string | null; room_micros: number } {
+  const state = read(record, item);
+  const stop = capStopRefusal(state);
+  if (stop) throw stop;
+  const open = state.leases.filter((l) => l.close === null).map((l) => l.lease);
+  const budget = open.find((l) => l.shared);
+  if (!budget) return { budget: null, room_micros: Math.max(0, (state.cap_micros ?? 0) - state.committed_micros) };
+  if (budget.machine_id !== machineId()) throw new LedgerError("E_LEASE_UNSETTLED", "the shared budget " + budget.lease_id + " of line item " + item + " is held on machine " + budget.machine_id + "; run its stages there, or settle it there before leasing here");
+  if (local === null || local.getLease(budget.lease_id) === null) throw new LedgerError("E_LEASE_UNSETTLED", "shared budget " + budget.lease_id + " of line item " + item + " is not in the local ledger" + (local ? " " + local.path : "") + "; its stages and their spend are in the local ledger that leased it, so run this stage with that --ledger");
+  const stages = local.stages(budget.lease_id);
+  const stopped = [budget.lease_id, ...stages.map((s) => s.stage_id)].find((id) => local.stagedStop(id) !== undefined);
+  if (stopped) throw new LedgerError("CAP_STOP", "shared budget " + budget.lease_id + " of line item " + item + " hit a cap stop on " + stopped + "; a cap stop is not retried, so no new stage is admitted on it");
+  return { budget: budget.lease_id, room_micros: Math.max(0, budget.reserved_micros - stages.reduce((sum, s) => sum + (s.run_id === run_id ? 0 : s.committed_micros), 0)) };
 }
 
 /** Leases a line item in the record and the local ledger: a run's own lease, or with shared the item's shared budget. */
@@ -292,10 +328,15 @@ export function recordStop(record: string, lease_id: string, scope: string, at: 
   return typeof result === "object" ? (result.conflict as StopFile) : stop;
 }
 
-/** The lease export for a sealed workflow that cannot reach the record: the open lease's file, passed as a dispatch input. */
+/**
+ * The lease export for a sealed workflow that cannot reach the record: the open lease's file, passed as a dispatch
+ * input. A shared budget is never exported: its stages live in the local ledger that leased it, so a worker holding
+ * an export would see none of them and could close the budget at $0 while they are open.
+ */
 export function exportLease(record: string, lease_id: string): LeaseFile {
   const { lease, close } = findLease(record, lease_id);
   if (close) throw new LedgerError("E_LEASE_CLOSED", "lease " + lease_id + " is already " + closeText(close));
+  if (lease.shared) throw sharedHere(lease, "exported");
   return lease;
 }
 
@@ -328,8 +369,11 @@ export function recordedStop(record: string, lease_id: string): string | undefin
  * yet, given here or kept in this ledger, is then written as the lease's stop record, which refuses every new lease.
  */
 export function settleLease(record: string | null, local: LocalLedger, lease_id: string, warn?: (code: ReasonCode, message: string) => void, cap_stop?: string): CloseFile {
-  if (local.stageBudget(lease_id) !== null) {
+  const budget = local.stageBudget(lease_id);
+  if (budget !== null) {
     const close = local.stageClose(lease_id, cap_stop);
+    const scope = close.cap_stop ?? cap_stop ?? local.stagedStop(lease_id);
+    if (scope && record !== null) recordStop(record, budget, scope);
     warnOverspent(local.getLease(lease_id)!.file, close, warn);
     local.markClosed(lease_id, "settled");
     return close;
@@ -379,6 +423,7 @@ const keysOf = (o: object | null) => (o === null || typeof o !== "object" ? "" :
 export function importSettlement(record: string, artifact: unknown, warn?: (code: ReasonCode, message: string) => void): CloseFile {
   if (!isRecordFile(artifact) || artifact.kind !== "close") throw new LedgerError("E_USAGE", "the settle artifact is not a lease close");
   const { state, lease, close: prior } = findLease(record, artifact.lease_id);
+  if (lease.shared) throw sharedHere(lease, "closed from a settle artifact");
   const { cap_stop, ...settled } = artifact;
   const usage = settled.usage as Record<string, unknown> | null;
   const shaped = keysOf(settled) === SETTLED_KEYS && isTime(settled.closed_at) && keysOf(usage) === USAGE_KEYS && Object.values(usage!).every(isMicros);

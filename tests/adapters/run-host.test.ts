@@ -14,7 +14,8 @@ import { mirrorRun } from "../../src/skill-eval/cli/mirror.ts";
 import { mirrorReceipts, runOnRealHost } from "../../src/skill-eval/cli/skill-eval.ts";
 import { PERSONA_MAX_OUTPUT_TOKENS, PERSONA_REASONING_EFFORT } from "../../src/usersim/persona.ts";
 import { collect } from "../cli/helpers.ts";
-import { recordApproval } from "../../src/runner/ledger/ledger.ts";
+import { openLease, recordApproval, recordedStop, settleLease } from "../../src/runner/ledger/ledger.ts";
+import { LocalLedger, STAGE_STOP_SCOPE } from "../../src/runner/ledger/local.ts";
 import { buildTrialImage, checkImagePin, stateRoot } from "../../src/trial/image.ts";
 import { copyLayers, dockerInstaller, installArms, localInstaller, sentinelLayer, type ArmInstall, type InstallRunner } from "../../src/arms/install.ts";
 import { resolveArms, type ResolvedArms } from "../../src/skill-eval/cli/arms.ts";
@@ -248,10 +249,31 @@ describe.skipIf(!HAS_CLAUDE_CLI || !HAS_CODEX_CLI)("the run loop on a real host'
     // The trial's own receipt on disk says the same as the journal: the final state, the caps and the cost.
     const receipts = journal.map((l) => JSON.parse(readFileSync(join(root, "out", "runs", l.cell.model.replaceAll("/", "_"), l.cell.arm, l.cell.task, "r" + l.cell.round + "-t" + l.cell.trial, "trial.json"), "utf8")).record);
     expect(receipts.map((r) => [r.outcome_state, r.output_caps, r.cost_micros])).toEqual(journal.map((l) => ["incomplete:output_cap", l.record.output_caps, l.record.cost_micros]));
+    // Every arm session's record carries what its meter counted: here no lost call, and no allowance stop, since a session cap stop is neither.
+    expect(run.input.records.map((r) => r.meter_stops)).toEqual(Array(3).fill({ unknown_calls: 0, allowance_stops: 0 }));
+    expect(receipts.map((r) => r.meter_stops)).toEqual(Array(3).fill({ unknown_calls: 0, allowance_stops: 0 }));
     // A model with no caps runs the same task to its answer, and its record carries no output_caps.
     const free = await runHost("claude", { script: chatty });
     expect(free.run.input.records.map((r) => [r.termination.kind, r.output_caps, r.outcome_state])).toEqual(Array(3).fill(["completed", undefined, "pass"]));
     expect(free.run.stop_subcodes).toEqual({});
+  }, 300_000);
+
+  // Value: protects=a judge reply the provider marks as a refusal is recorded as unknown, never as a format drop: one request, no retry, no judge_detail, no diagnostics file, no incomplete:judge_format, and judge_format_drops stays the count of records that carry a dropped reply; fails_when=a refusal is asked for again, or is counted in judge_format_drops and stop_subcodes as if the judge had written bad JSON; why_new=the format retry and drop used to run on any reply that did not read; seam=runOnHost's adjudication through the metering proxy with a refusal part in the judge's reply; no_claim=how often a live judge refuses
+  test("a judge reply the provider marks refused is unknown with no retry, and is not a format drop", async () => {
+    const prompts: string[] = [];
+    const judge: ResponsesScript = (turn) => {
+      const prompt = firstUser(turn.body);
+      if (!prompt.includes("You are grading one answer")) return codexModel(turn);
+      prompts.push(prompt);
+      return [{ type: "refusal", text: "I can't help with grading this." }];
+    };
+    const { run, root } = await runHost("claude", { judge: true, responses: judge });
+    expect(prompts).toHaveLength(3);
+    expect(run.input.records.map((r) => [r.judge, r.judge_detail, r.outcome_state ?? null])).toEqual(Array(3).fill(["unknown", undefined, null]));
+    expect([run.judge_format_drops, run.stop_subcodes, run.input.stops]).toEqual([0, {}, []]);
+    expect(existsSync(join(root, "out", "diagnostics"))).toBe(false);
+    const lines = readFileSync(join(root, "out", "adjudication.ndjson"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    expect(lines.map((l) => [l.judgment, l.parse, l.format, l.attempts, l.provider_stop])).toEqual(Array(3).fill(["unknown", "empty", null, 1, { class: "refusal", signal: "completed", refusal_part: true }]));
   }, 300_000);
 
   // Value: protects=a dropped judgment's raw reply is kept only in a private diagnostics file (0600, in a 0700 folder, redacted and cut), and nothing the judge wrote reaches the adjudication journal, the cell journal or the mirror; fails_when=judge text lands in a public sink, or the diagnostics file is readable by others or mirrored; why_new=the structured judge's retry and drop; seam=runOnHost's adjudication and mirrorRun; no_claim=other tools that copy the output folder whole
@@ -620,6 +642,54 @@ describe.skipIf(!HAS_CODEX_CLI)("--resume through the CLI's run layer, on Codex 
     const loneFlags = parseFlags(argv(["--repair", "x"]), SKILL_EVAL_FLAGS, env);
     const lone = typeof loneFlags === "string" ? loneFlags : resolveCall(loneFlags, env);
     expect(lone).toMatchObject({ code: "E_USAGE", message: expect.stringContaining("give that run's out directory with --resume <out>") });
+  }, 300_000);
+});
+
+describe.skipIf(!HAS_CODEX_CLI)("a stage of a shared budget through the CLI's run layer, on Codex against a fake upstream", () => {
+  // Value: protects=a run that is one stage of a shared budget and stops on its cap leaves the stop in the ledger: its stage's close and the record carry it, and no later stage is admitted; fails_when=a real-host stage stops because its next round does not fit and the budget stays open to another stage, which would retry the cap stop under a new name; why_new=only the fake host recorded a stage's cap stop; seam=runOnRealHost with a rig whose lease is a real stage in a real local ledger; no_claim=the Docker rig's own lease and proxy, which the Docker tier covers
+  test("a stage whose run stops on its cap keeps the stop in its close and in the record, and no later stage is admitted", async () => {
+    const h = harness(() => [], { responses: codexModel });
+    open.push(h);
+    const root = mkdtempSync(join(tmpdir(), "gse-stage-stop-"));
+    const tasks = join(root, "tasks", "tasks.json");
+    mkdirSync(join(root, "tasks"), { recursive: true });
+    writeFileSync(tasks, JSON.stringify([{ id: "hello", prompt: "Say hello.", must: ["hello"] }]));
+    const record = join(root, "record");
+    const item = "stage-stop";
+    recordApproval(record, { action: "init", item, cap_micros: 25_000_000, quotes: [{ words: "keyless test, no model call", by: "tests/adapters", source: "tests/adapters/run-host.test.ts" }], admission: "warn" });
+    const ledger = join(root, "ledger.sqlite");
+    const env = { OPENAI_API_KEY: "fake-openai-value" };
+    const parsed = parseFlags(["--arms", "before=" + armDir(root, "before") + ",after=" + armDir(root, "after") + ",none", "--tasks", tasks, "--host", "codex", "--model", MODELS.codex, "--trials", "1", "--spend-cap", "0.01", "--item", item, "--stage", "smoke", "--ledger", ledger, "--ledger-record", record, "--isolation", "docker", "--no-noise-floor", "--out", join(root, "out")], SKILL_EVAL_FLAGS, env);
+    if (typeof parsed === "string") throw new Error(parsed);
+    const call = resolveCall(parsed, env);
+    if ("code" in call) throw new Error(call.code + " " + call.message);
+    const report = preflight(call, { env, dryRun: true, host: () => null });
+    const held = LocalLedger.open(ledger);
+    const stage = openLease(record, held, { item, run_id: call.runId, stage: "smoke", amount_micros: call.spendCap! });
+    const budget = stage.lease_id.slice(0, stage.lease_id.lastIndexOf("+"));
+    const io = collect();
+    const code = await runOnRealHost(call, report, io, env, false, (c, o) => ({
+      ...rig(h, "codex", c.arms.arms, { nonce: o.nonce }),
+      recovery: { lease_id: stage.lease_id, proxy_container: "none", journal: join(root, "journal.ndjson") },
+      close: async () => {
+        const close = settleLease(record, held, stage.lease_id);
+        return { committed: close.spent_micros, unknown: 0, lease_id: stage.lease_id };
+      },
+    }));
+    expect(code).toBe(2);
+    expect(io.text().out).toContain("STOP: reason=budget_exhausted");
+    expect(io.text().out).toContain("reasons: NOT_MEASURABLE 0 informative tasks, CAP_STOP");
+    expect(h.upstream.filter((u) => JSON.stringify(u.body).includes("Say hello.")).length).toBe(0);
+    expect(held.stages(budget).map((s) => [s.stage, s.state, s.close?.cap_stop])).toEqual([["smoke", "settled", STAGE_STOP_SCOPE]]);
+    expect(recordedStop(record, budget)).toBe(STAGE_STOP_SCOPE);
+    let refusal = "admitted";
+    try {
+      openLease(record, held, { item, run_id: "run-pilot", stage: "pilot", amount_micros: 1_000_000 });
+    } catch (error) {
+      refusal = String((error as { code?: string }).code);
+    }
+    expect(refusal).toBe("CAP_STOP");
+    held.close();
   }, 300_000);
 });
 

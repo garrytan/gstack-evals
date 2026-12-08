@@ -67,6 +67,9 @@ export interface LocalStage {
   close: CloseFile | null;
 }
 
+/** The scope a stage's cap stop is recorded under: the stage's own plan ran out. reserve keeps it the moment it refuses a call for the plan, so no later stage of the budget is admitted even while this one is still open. */
+export const STAGE_STOP_SCOPE = "stage";
+
 export interface StageRequest {
   stage: string;
   run_id: string;
@@ -155,13 +158,15 @@ export class LocalLedger implements ReservationLedger {
   }
 
   /**
-   * Opens a named stage of a shared budget, holding the budget's lease file here first when this ledger does not yet.
-   * The whole admission is one BEGIN IMMEDIATE transaction, so two processes that ask for the last of the budget at the
+   * Opens a named stage of a shared budget this ledger holds. A ledger that does not hold the budget refuses
+   * (E_LEASE_UNSETTLED): the budget's stages and their spend live in the one ledger that leased it, and a second
+   * ledger would admit the whole budget again. The whole admission is one BEGIN IMMEDIATE transaction, so two processes that ask for the last of the budget at the
    * same moment serialize on SQLite's lock and one of them is refused. The check is
    *   closed stages' spend and unknown charge + every open stage's plan + this plan <= the budget's amount,
    * so a stage that crashed keeps its whole plan until it is settled, and a settled stage gives back only what it
-   * neither spent nor holds as unknown. A stage name is open at most once on a budget (E_STAGE_OPEN). After any stage
-   * closed on a cap stop no new stage is admitted: a cap stop is not retried. The stage's lease id is
+   * neither spent nor holds as unknown. A stage name is open at most once on a budget (E_STAGE_OPEN). After a cap stop
+   * on the budget or on any of its stages, open or closed, no new stage is admitted: a cap stop is not retried. The
+   * stage's lease id is
    * <budget lease id>+<stage>.<n>, and calls reserve against it like any lease.
    */
   openStage(budget: LeaseFile, req: StageRequest): LeaseFile {
@@ -169,16 +174,19 @@ export class LocalLedger implements ReservationLedger {
     if (!STAGE_NAME.test(req.stage)) throw new LedgerError("E_USAGE", "a stage name is lowercase letters, digits, dots, hyphens and underscores, such as smoke or pilot, not " + JSON.stringify(req.stage));
     if (req.plan_micros !== undefined && (!isMicros(req.plan_micros) || req.plan_micros === 0)) throw new LedgerError("E_USAGE", "a stage's plan must be a positive amount of dollars");
     return this.tx(() => {
-      this.addLease(budget);
-      const held = this.getLease(budget.lease_id)!;
+      const held = this.getLease(budget.lease_id);
+      if (!held) throw new LedgerError("E_LEASE_UNSETTLED", "shared budget " + budget.lease_id + " of line item " + budget.item + " is not in the local ledger " + this.path + "; its stages and their spend are in the local ledger that leased it, so run this stage with that --ledger");
       if (held.state !== "open") throw new LedgerError("E_LEASE_CLOSED", "shared budget " + budget.lease_id + " is " + held.state + " in the local ledger " + this.path + ", so it takes no new stage");
       const now = this.now();
       if (now >= new Date(budget.expires_at)) throw new LedgerError("E_LEASE_CLOSED", "shared budget " + budget.lease_id + " expired at " + budget.expires_at + "; settle its stages and the budget, then lease again");
       const stages = this.stages(budget.lease_id);
       const open = stages.find((s) => s.state === "open" && s.stage === req.stage);
       if (open) throw new LedgerError("E_STAGE_OPEN", "stage " + req.stage + " of shared budget " + budget.lease_id + " is still open as " + open.stage_id + " (run " + open.run_id + ", " + usd(open.plan_micros) + "); settle it with gstack-evals ledger settle --lease " + open.stage_id + ", or give this stage another name");
-      const stopped = stages.find((s) => s.close?.cap_stop);
-      if (stopped) throw new LedgerError("CAP_STOP", "stage " + stopped.stage_id + " of shared budget " + budget.lease_id + " closed on a cap stop (scope " + stopped.close!.cap_stop + "); a cap stop is not retried, so no new stage is admitted on it");
+      const stops = [budget.lease_id, ...stages.map((s) => s.stage_id)].flatMap((id) => {
+        const scope = this.stagedStop(id);
+        return scope === undefined ? [] : [{ id, scope }];
+      });
+      if (stops.length) throw new LedgerError("CAP_STOP", (stops[0]!.id === budget.lease_id ? "shared budget " + budget.lease_id : "stage " + stops[0]!.id + " of shared budget " + budget.lease_id) + " hit a cap stop (scope " + stops[0]!.scope + "); a cap stop is not retried, so no new stage is admitted on it");
       const committed = stages.reduce((sum, s) => sum + s.committed_micros, 0);
       const left = budget.reserved_micros - committed;
       const plan = req.plan_micros ?? left;
@@ -238,6 +246,7 @@ export class LocalLedger implements ReservationLedger {
       if (this.now() >= new Date(lease.file.expires_at)) return refuse("E_LEASE_CLOSED", "lease " + lease_id + " expired at " + lease.file.expires_at);
       const held = this.held(lease_id);
       if (held + max_micros > lease.file.reserved_micros) {
+        if (this.stageBudget(lease_id) !== null) this.stageStop(lease_id, STAGE_STOP_SCOPE);
         return refuse("CAP_STOP", "lease " + lease_id + " holds " + usd(held) + " of " + usd(lease.file.reserved_micros) + "; this call needs up to " + usd(max_micros));
       }
       const row: Row = { reservation_id: "rsv_" + randomUUID(), idempotency_key, lease_id, cell, max_micros, state: "reserved", spent_micros: null, usage: null };

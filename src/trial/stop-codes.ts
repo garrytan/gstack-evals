@@ -78,6 +78,8 @@ export interface OutcomeInput {
   check_missing?: boolean;
   /** The caller skipped this trial on purpose after a first trial that permitsSkippedMath allowed. */
   skipped?: boolean;
+  /** What the session's proxy meter counted (TrialRecord.meter_stops). Absent when no meter was read (a keyless host, an older record): the termination then decides alone. */
+  meter?: { unknown_calls: number; allowance_stops: number };
 }
 
 /** The state a missing cell's reason code files it under. A code not listed here is a sandbox error: the harness, not the model or the provider, left no outcome. */
@@ -100,6 +102,12 @@ const MISSING_CODE_STATE: Partial<Record<ReasonCode, StopSubcode>> = {
  * The one classifier: a finished trial's state, or null when the closed list has none for it (a valid judge answer of
  * cant_tell or unknown, a turn cap, or a completed trial nobody graded). Only a completed trial graded pass or fail, or
  * an arm failure (which the verdict engine scores as a fail), is scored.
+ *
+ * Two ends need the meter to be filed right. A session that ended on a provider or harness failure after the proxy
+ * sent a call it never got an answer for is an ambiguous send, whatever code the host reported: the call may have been
+ * billed. And E_ALLOWANCE is the proxy's code for every request it will not price (a model off the slot's list, a body
+ * it cannot read, a route with no price row) as well as for a spent allowance, so it is budget_exhausted only when the
+ * meter counted an allowance stop; a metered session with none is a sandbox error.
  */
 export function outcomeState(o: OutcomeInput): TrialOutcomeState | null {
   if (o.skipped) return "skipped_math";
@@ -122,14 +130,21 @@ export function outcomeState(o: OutcomeInput): TrialOutcomeState | null {
     case "unknown":
       return "ambiguous_send";
     case "infra":
+      return lost(o) ? "ambiguous_send" : "incomplete:provider_error";
     case "credentials_rejected":
       return "incomplete:provider_error";
-    case "missing":
-      return MISSING_CODE_STATE[t.code] ?? "incomplete:sandbox_error";
+    case "missing": {
+      if (t.code === "E_ALLOWANCE" && o.meter !== undefined && o.meter.allowance_stops === 0) return lost(o) ? "ambiguous_send" : "incomplete:sandbox_error";
+      const state = MISSING_CODE_STATE[t.code] ?? "incomplete:sandbox_error";
+      return lost(o) && (state === "incomplete:provider_error" || state === "incomplete:sandbox_error") ? "ambiguous_send" : state;
+    }
     case "turn_cap":
       return null;
   }
 }
+
+/** Whether the session's meter counted a call that was sent and never answered. */
+const lost = (o: OutcomeInput): boolean => (o.meter?.unknown_calls ?? 0) > 0;
 
 /**
  * Whether the first trial of a cell lets a caller skip the cell's later trials (early stop on pass^k): only a trial that

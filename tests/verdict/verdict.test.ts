@@ -100,8 +100,11 @@ describe("verdict.json", () => {
 
   test("the schema's top-level fields are exactly the ones the engine writes", () => {
     const v = run(metered(grid("opus", plan("111"))));
-    expect(Object.keys(v)).toEqual(schema.required);
-    expect(Object.keys(schema.properties)).toEqual(schema.required);
+    expect(Object.keys(v)).toEqual(Object.keys(schema.properties));
+    // The two fields 1.2.0 added are written by every new verdict and required of none, so a verdict written under 1.0 or 1.1 still validates.
+    const added = ["stop_subcodes", "judge_format_drops"];
+    expect(Object.keys(schema.properties).filter((k) => !added.includes(k))).toEqual(schema.required);
+    expect(Object.keys(schema.properties).slice(-added.length)).toEqual(added);
     expect(schema.$comment).toStartWith("Version 1.2.0 (semver).");
   });
 
