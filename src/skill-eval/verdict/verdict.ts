@@ -15,6 +15,8 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { CalibrationResult, Host, OutputCaps, RigBlock, TrialOutcomeState, TrialRecord } from "../../types.ts";
+import { aggregateTrialArtifacts } from "../../trial/artifacts.ts";
+import { aggregateOfferingSummaries, type ResolverMode } from "../../trial/offering.ts";
 import { countStopSubcodes, outcomeState } from "../../trial/stop-codes.ts";
 import { writeAtomic } from "./error-record.ts";
 import { reasonText, type Decision, type ModelVerdict, type VerdictInput, type VerdictOptions } from "./gates.ts";
@@ -29,7 +31,7 @@ export interface VerdictContext {
   harness_version: string;
   /** Scheduled trials per cell. */
   trials: number;
-  effective: { noise_floor: boolean; parallel: number; timeout_s: number; judge_model: string | null; isolation: "docker" | "process"; policy_sha256: string | null; base: string | null; skill: string | null; /** Each model's output caps on a real host: the per-request cap and the session cap its arm sessions ran under, null for none. */ output_caps?: Record<string, OutputCaps> };
+  effective: { noise_floor: boolean; parallel: number; timeout_s: number; judge_model: string | null; isolation: "docker" | "process"; policy_sha256: string | null; base: string | null; skill: string | null; /** Each model's output caps on a real host: the per-request cap and the session cap its arm sessions ran under, null for none. */ output_caps?: Record<string, OutputCaps>; /** Skill offering resolver mode on a real host. */ resolver_mode?: ResolverMode; /** Per-blob byte limit for stored trial artifacts. */ max_tool_output_bytes?: number; /** Per-trial uncompressed byte ceiling for stored trial artifacts, null for writer default. */ artifact_max_bytes?: number | null };
   harness: { host: Host; host_version: string | null; gstack_evals_version: string; adapter_sha256: string | null; image_digest: string | null; base: string | null };
   /** Each arm's installed-tree sha256 (a loadout's resolved tree). */
   arm_trees: Record<string, string>;
@@ -134,6 +136,8 @@ export function buildVerdict(input: VerdictInput, decision: Decision, context: V
   const several = decision.models.length > 1;
   const mdds = decision.models.map((m) => m.smallest_detectable_loss.mdd_points);
   const noninferior = decision.models.map((m) => m.margin?.noninferior ?? null);
+  const offeringRecords = input.records.flatMap((r) => (r.offering_summary ? [r.offering_summary] : []));
+  const artifactRecords = input.records.flatMap((r) => (r.artifacts ? [r.artifacts] : []));
   return {
     verdict: decision.verdict,
     reasons: decision.reasons,
@@ -171,6 +175,8 @@ export function buildVerdict(input: VerdictInput, decision: Decision, context: V
       return { outcome_state: task ? trialState(task, r) : r.outcome_state };
     })),
     judge_format_drops: input.records.filter((r) => r.judge_detail?.format === "dropped").length,
+    offering_summary: offeringRecords.length ? aggregateOfferingSummaries(offeringRecords) : null,
+    artifacts: artifactRecords.length ? aggregateTrialArtifacts(artifactRecords) : null,
   };
 }
 

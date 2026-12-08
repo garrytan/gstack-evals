@@ -18,6 +18,8 @@ import { unbuiltFlags, type ParsedFlags } from "./flags.ts";
 import { DEFAULT_POLICY, hasOutputCaps, loadPolicy, outputCapsFor, providerOf, type LoadedPolicy, type PolicyProvider } from "./policy.ts";
 import { MIN_SLOT_MAX_OUTPUT_TOKENS } from "../../runner/proxy/metering-proxy.ts";
 import { ITEM_NAME } from "../../runner/ledger/record.ts";
+import { DEFAULT_MAX_TOOL_OUTPUT_BYTES } from "../../trial/artifacts.ts";
+import { DEFAULT_RESOLVER_MODE, type ResolverMode } from "../../trial/offering.ts";
 import { canonical } from "./mirror.ts";
 
 /** The providers whose models each host runs: Claude Code runs Anthropic models; Codex runs OpenAI and OpenAI-compatible (OpenRouter) ones. */
@@ -70,6 +72,12 @@ export interface Call {
   sessionOutputCap?: number | null;
   /** --stage: the run is this named stage of the line item's shared budget; null or unset leases the item for the run alone. */
   stage?: string | null;
+  /** --resolver-mode: how an arm's skills are offered to a session; defaults to "static". */
+  resolverMode?: ResolverMode;
+  /** --max-tool-output-bytes: per-blob byte limit for stored trial artifacts (default 262144). */
+  maxToolOutputBytes?: number;
+  /** --artifact-max-bytes: per-trial uncompressed spill ceiling for stored artifacts; null leaves the writer default (32 MiB). */
+  artifactMaxBytes?: number | null;
 }
 
 export type CallError = { code: "E_USAGE" | "E_LOOSE_GSTACK" | "E_MODEL_POLICY"; message: string; fix?: string };
@@ -139,6 +147,11 @@ export function resolveCall(parsed: ParsedFlags, env: Env = process.env, home = 
   const stage = (v.get("--stage") as string | undefined) ?? null;
   if (stage !== null && !ITEM_NAME.test(stage)) return usage("--stage names a stage in lowercase letters, digits, dots, hyphens and underscores, such as smoke or pilot");
   if (stage !== null && item === null) return usage("--stage names a stage of a line item's shared budget; give the item with --item");
+  const resolverMode = (v.get("--resolver-mode") as ResolverMode | undefined) ?? DEFAULT_RESOLVER_MODE;
+  const maxToolOutputBytes = (v.get("--max-tool-output-bytes") as number | undefined) ?? DEFAULT_MAX_TOOL_OUTPUT_BYTES;
+  if (!Number.isSafeInteger(maxToolOutputBytes) || maxToolOutputBytes < 1) return usage("--max-tool-output-bytes must be a safe positive whole number");
+  const artifactMaxBytes = (v.get("--artifact-max-bytes") as number | undefined) ?? null;
+  if (artifactMaxBytes !== null && (!Number.isSafeInteger(artifactMaxBytes) || artifactMaxBytes < 1)) return usage("--artifact-max-bytes must be a safe positive whole number");
   const ledger = ledgerPath(parsed.from.get("--ledger") === "flag" ? (v.get("--ledger") as string) : undefined, env, home);
   const record = recordPath(parsed.from.get("--ledger-record") === "flag" ? (v.get("--ledger-record") as string) : undefined, env, home);
   const runId = newRunId(arms.skill?.name ?? basename(dirname(tasks)));
@@ -174,6 +187,9 @@ export function resolveCall(parsed: ParsedFlags, env: Env = process.env, home = 
   set("spend cap", capText === undefined ? "none" : "$" + capText, from("--spend-cap"));
   set("line item", item ?? "none", from("--item"));
   if (stage !== null) set("stage", stage + " of the shared budget on line item " + item, from("--stage"));
+  if (v.has("--resolver-mode")) set("resolver mode", resolverMode, from("--resolver-mode"));
+  if (v.has("--max-tool-output-bytes")) set("max tool output", maxToolOutputBytes + " bytes per stored tool output blob", from("--max-tool-output-bytes"));
+  if (v.has("--artifact-max-bytes")) set("artifact max", artifactMaxBytes + " uncompressed bytes per trial", from("--artifact-max-bytes"));
   set("ledger", ledger.path, ledger.rule);
   set("ledger record", record.path, record.rule);
   set("out", out.path, out.rule === "--out" ? "flag" : "default: " + out.rule);
@@ -210,6 +226,9 @@ export function resolveCall(parsed: ParsedFlags, env: Env = process.env, home = 
     maxOutputTokens,
     sessionOutputCap,
     stage,
+    resolverMode,
+    maxToolOutputBytes,
+    artifactMaxBytes,
   };
 }
 

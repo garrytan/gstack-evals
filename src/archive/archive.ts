@@ -7,6 +7,7 @@ import { hostname } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { CODES } from "../errors/codes.ts";
 import { ArtifactError, DEFAULT_MAX_DECOMPRESS_BYTES, zstdDecompress } from "../trial/artifacts.ts";
+import type { TrialArtifacts } from "../types.ts";
 import { Decrypter, Encrypter } from "./vendor/typage/index.ts";
 
 export const ARCHIVE_ENV = ["EVAL_ARCHIVE_S3_ENDPOINT", "EVAL_ARCHIVE_S3_BUCKET", "EVAL_ARCHIVE_S3_REGION", "EVAL_ARCHIVE_S3_ACCESS_KEY_ID", "EVAL_ARCHIVE_S3_SECRET_ACCESS_KEY"] as const;
@@ -54,11 +55,7 @@ export interface ManifestFile {
 }
 
 /** Custody-safe aggregate artifact sizes and content digest (never names files or sealed content). */
-export interface ArchiveArtifactSummary {
-  artifact_bytes_raw: number;
-  artifact_bytes_compressed: number;
-  artifact_sha256: string;
-}
+export type ArchiveArtifactSummary = TrialArtifacts;
 
 export interface Manifest {
   schema: typeof MANIFEST_SCHEMA;

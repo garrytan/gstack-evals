@@ -91,8 +91,8 @@ describe("flags", () => {
     const added = SKILL_EVAL_FLAGS.filter((f: any) => !base.has(f.name));
     expect(added.map((f: any) => f.name).sort()).toEqual(["--artifact-max-bytes", "--max-output-tokens", "--max-tool-output-bytes", "--resolver-mode", "--session-output-cap", "--stage"]);
     expect(added.filter((f: any) => f.required === true)).toEqual([]);
-    // The flags reserved for the next change are named and refused until their code exists.
-    expect(added.filter((f: any) => !f.built).map((f: any) => f.name).sort()).toEqual(["--artifact-max-bytes", "--max-tool-output-bytes", "--resolver-mode"]);
+    // Every flag added since base is built and optional.
+    expect(added.filter((f: any) => !f.built)).toEqual([]);
     const parsed = parseFlags(["--arms", "before=a,after=b,none", "--tasks", "t.json", "--host", "claude", "--model", "claude-opus-5-5"], SKILL_EVAL_FLAGS, {});
     expect(typeof parsed).toBe("object");
     for (const f of added) expect([f.name, parsed.values.has(f.name) && f.default === null]).toEqual([f.name, false]);
@@ -116,10 +116,10 @@ describe("a call written before the caps, stages and structured judge", () => {
     const call = await legacyCall();
     for (const field of ["arms", "tasks", "host", "models", "out", "ledger", "record", "item", "runId", "spendCap", "timeoutS", "parallel", "dryRun", "isolation", "usersimModel", "judgeModel", "calibrate", "resume"]) expect([field, field in call]).toEqual([field, true]);
     expect([call.out.path.endsWith("/out"), typeof call.record.path, typeof call.ledger.path, call.item, call.spendCap]).toEqual([true, "string", "string", "x", 300_000_000]);
-    expect([call.maxOutputTokens, call.sessionOutputCap, call.stage]).toEqual([null, null, null]);
+    expect([call.maxOutputTokens, call.sessionOutputCap, call.stage, call.resolverMode, call.maxToolOutputBytes, call.artifactMaxBytes]).toEqual([null, null, null, "static", 262_144, null]);
     const { effectiveLines } = await load("src/skill-eval/cli/call.ts");
     const lines: string[] = effectiveLines(call);
-    expect(lines.filter((l) => /^\s*(output cap|session cap|stage)\b/.test(l))).toEqual([]);
+    expect(lines.filter((l) => /^\s*(output cap|session cap|stage|resolver mode|max tool output|artifact max)\b/.test(l))).toEqual([]);
   });
 
   test("plans at the figures it planned at: an Opus session's worst case is unchanged", async () => {

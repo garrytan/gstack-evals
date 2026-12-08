@@ -235,8 +235,7 @@ export interface JudgeDetail {
 }
 
 /**
- * Per-session offering counters, derived from the session's per-turn offering telemetry. Reserved: the offering module
- * fills it; until then no record carries it.
+ * Per-session offering counters, derived from the session's per-turn offering telemetry (src/trial/offering.ts).
  */
 export interface OfferingSummary {
   turns_total: number;
@@ -245,7 +244,7 @@ export interface OfferingSummary {
   hook_error_turns: number;
 }
 
-/** The size and digest of a trial's stored artifacts. Reserved: the artifact writer fills it; until then no record carries it. */
+/** The size and digest of a trial's stored artifacts (src/trial/artifacts.ts). */
 export interface TrialArtifacts {
   artifact_bytes_compressed: number;
   artifact_bytes_raw: number;
@@ -380,9 +379,9 @@ export interface TrialRecord {
   judge_detail?: JudgeDetail;
   /** What the session's proxy meters counted that a termination alone does not say, over its own slot and its persona's: calls whose answer never arrived whole (Meter.lost_answers; a whole reply with no usage is not one), and calls refused because a slot's allowance could not hold them. Absent on a host with no meter and on an older record. */
   meter_stops?: { unknown_calls: number; allowance_stops: number };
-  /** Reserved for the offering module. */
+  /** Per-session offering counters derived strictly from offering.jsonl (counts only, never skill slugs). */
   offering_summary?: OfferingSummary;
-  /** Reserved for the artifact writer. */
+  /** Compressed and raw byte counts plus sha256 digest of the trial's stored artifacts. */
   artifacts?: TrialArtifacts;
 }
 

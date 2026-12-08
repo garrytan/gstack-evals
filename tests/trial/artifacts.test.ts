@@ -33,12 +33,15 @@ import {
   readArtifactJsonl,
   readArtifactText,
   resolveArtifactBounds,
+  aggregateTrialArtifacts,
   sanitizeArtifactReceiptForCustody,
+  toTrialArtifacts,
   sliceUtf8Bytes,
   unpackTarZstd,
   ZSTD_MAGIC,
   zstdCompress,
   zstdDecompress,
+  type ArtifactReceipt,
 } from "../../src/trial/artifacts.ts";
 import { copyToSink, expandCompressedSiblings } from "../../src/trial/durable.ts";
 import type { AgentSession, Sandbox, StepResult } from "../../src/trial/sandbox.ts";
@@ -394,7 +397,8 @@ describe("trial-close compression, .tar.zst, durable sink and archive sealed pri
     expect(existsSync(join(dir, "host", "tool-trace.jsonl.zst"))).toBe(true);
     expect(run.artifacts?.artifact_bytes_compressed).toBeGreaterThan(0);
     expect(run.artifacts?.artifact_bytes_raw).toBeGreaterThan(0);
-    expect(run.artifacts?.truncated_blobs).toBeGreaterThanOrEqual(2);
+    expect((run.artifacts as ArtifactReceipt | undefined)?.truncated_blobs).toBeGreaterThanOrEqual(2);
+    expect(run.record.artifacts).toEqual(toTrialArtifacts(run.artifacts!));
     const trace = readArtifactJsonl<{ kind: string; content?: { truncated: boolean; original_bytes: number; sha256: string } }>(join(dir, "host", "tool-trace.jsonl.zst"));
     const trRow = trace.find((r) => r.kind === "tool_result")!;
     expect(trRow.content).toEqual({
@@ -519,8 +523,27 @@ describe("trial-close compression, .tar.zst, durable sink and archive sealed pri
     expect(existsSync(join(out, "tool-trace.jsonl.zst"))).toBe(true);
     expect(existsSync(join(out, "codex-sessions.tar.zst"))).toBe(true);
     expect(outcome.artifacts?.artifact_bytes_compressed).toBeGreaterThan(0);
-    expect(outcome.artifacts?.truncated_blobs).toBeGreaterThanOrEqual(3);
+    expect((outcome.artifacts as ArtifactReceipt | undefined)?.truncated_blobs).toBeGreaterThanOrEqual(3);
     const unpacked = unpackTarZstd(readFileSync(join(out, "codex-sessions.tar.zst")));
     expect([...unpacked.keys()]).toEqual(["sessions/2026/12/08/rollout-001-t-art.jsonl"]);
+  });
+  test("toTrialArtifacts and aggregateTrialArtifacts produce schema-closed custody receipts", () => {
+    const a = toTrialArtifacts({
+      artifact_bytes_compressed: 120,
+      artifact_bytes_raw: 1200,
+      artifact_sha256: "a".repeat(64),
+    });
+    const b = toTrialArtifacts({
+      artifact_bytes_compressed: 80,
+      artifact_bytes_raw: 800,
+      artifact_sha256: "b".repeat(64),
+    });
+    expect(Object.keys(a).sort()).toEqual(["artifact_bytes_compressed", "artifact_bytes_raw", "artifact_sha256"]);
+    expect(aggregateTrialArtifacts([a])).toEqual(a);
+    const aggAB = aggregateTrialArtifacts([a, b]);
+    const aggBA = aggregateTrialArtifacts([b, a]);
+    expect(aggAB).toEqual(aggBA);
+    expect([aggAB.artifact_bytes_compressed, aggAB.artifact_bytes_raw]).toEqual([200, 2000]);
+    expect(aggAB.artifact_sha256).toMatch(/^[0-9a-f]{64}$/);
   });
 });

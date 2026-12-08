@@ -88,16 +88,27 @@ describe("the flags", () => {
     for (const bad of ["Smoke", "a b", "a+b", "-x", "x".repeat(65)]) expect([bad, refused([...base("claude-opus-5-5"), ...item, "--stage", bad]).startsWith("E_USAGE --stage names a stage in lowercase")]).toEqual([bad, true]);
   });
 
-  test("the three flags reserved for the offering and artifact work parse, and a call that uses one is named as not built", () => {
+  test("the offering and artifact flags are built, honor flags and env variables, and resolve cleanly", () => {
     const rows = Object.fromEntries(SKILL_EVAL_FLAGS.map((f) => [f.name, f]));
     expect(["--max-output-tokens", "--session-output-cap", "--stage"].map((n) => [rows[n]!.kind, rows[n]!.built, rows[n]!.owner])).toEqual([["int", true, "U3"], ["int", true, "U3"], ["string", true, "U4"]]);
-    expect(rows["--resolver-mode"]).toMatchObject({ kind: "enum", values: ["vector", "keyword", "hybrid", "static", "none"], default: "static", built: false });
-    expect(rows["--max-tool-output-bytes"]).toMatchObject({ kind: "int", default: 262_144, built: false });
-    expect(rows["--artifact-max-bytes"]).toMatchObject({ kind: "int", default: null, built: false });
-    expect(unbuiltFlags(parsed([...base(NEON), "--max-output-tokens", "20000", "--session-output-cap", "60000", "--item", "x", "--stage", "smoke"]))).toEqual([]);
-    for (const flag of [["--resolver-mode", "vector"], ["--max-tool-output-bytes", "1000"], ["--artifact-max-bytes", "1000"]]) {
-      expect([flag[0], unbuiltFlags(parsed([...base("claude-opus-5-5"), ...flag])).map((f) => f.name)]).toEqual([flag[0], [flag[0]!]]);
-    }
+    expect(rows["--resolver-mode"]).toMatchObject({ kind: "enum", values: ["vector", "keyword", "hybrid", "static", "none"], default: "static", built: true });
+    expect(rows["--max-tool-output-bytes"]).toMatchObject({ kind: "int", env: "GSTACK_EVALS_MAX_TOOL_OUTPUT_BYTES", default: 262_144, built: true });
+    expect(rows["--artifact-max-bytes"]).toMatchObject({ kind: "int", env: "GSTACK_EVALS_ARTIFACT_MAX_BYTES", default: null, built: true });
+    expect(unbuiltFlags(parsed([...base(NEON), "--max-output-tokens", "20000", "--session-output-cap", "60000", "--item", "x", "--stage", "smoke", "--resolver-mode", "vector", "--max-tool-output-bytes", "1024", "--artifact-max-bytes", "8192"]))).toEqual([]);
+    const fromFlags = ok([...base("claude-opus-5-5"), "--resolver-mode", "hybrid", "--max-tool-output-bytes", "4096", "--artifact-max-bytes", "1048576"]);
+    expect([fromFlags.resolverMode, fromFlags.maxToolOutputBytes, fromFlags.artifactMaxBytes]).toEqual(["hybrid", 4096, 1_048_576]);
+    expect(fromFlags.effective.find((s) => s.name === "resolver mode")).toEqual({ name: "resolver mode", value: "hybrid", source: "flag" });
+    expect(fromFlags.effective.find((s) => s.name === "max tool output")).toEqual({ name: "max tool output", value: "4096 bytes per stored tool output blob", source: "flag" });
+    expect(fromFlags.effective.find((s) => s.name === "artifact max")).toEqual({ name: "artifact max", value: "1048576 uncompressed bytes per trial", source: "flag" });
+    const fromEnv = ok(base("claude-opus-5-5"), { GSTACK_EVALS_MAX_TOOL_OUTPUT_BYTES: "8192", GSTACK_EVALS_ARTIFACT_MAX_BYTES: "2097152" });
+    expect([fromEnv.resolverMode, fromEnv.maxToolOutputBytes, fromEnv.artifactMaxBytes]).toEqual(["static", 8192, 2_097_152]);
+    expect(fromEnv.effective.find((s) => s.name === "max tool output")?.source).toBe("GSTACK_EVALS_MAX_TOOL_OUTPUT_BYTES");
+    expect(fromEnv.effective.find((s) => s.name === "artifact max")?.source).toBe("GSTACK_EVALS_ARTIFACT_MAX_BYTES");
+    const override = ok([...base("claude-opus-5-5"), "--max-tool-output-bytes", "512"], { GSTACK_EVALS_MAX_TOOL_OUTPUT_BYTES: "8192" });
+    expect(override.maxToolOutputBytes).toBe(512);
+    expect(parseFlags([...base("claude-opus-5-5"), "--resolver-mode", "bogus"], SKILL_EVAL_FLAGS, {})).toContain("one of vector, keyword, hybrid, static, none");
+    expect(parseFlags([...base("claude-opus-5-5"), "--max-tool-output-bytes", "0"], SKILL_EVAL_FLAGS, {})).toContain("positive whole number");
+    expect(parseFlags([...base("claude-opus-5-5"), "--artifact-max-bytes", "-5"], SKILL_EVAL_FLAGS, {})).toContain("positive whole number");
   });
 });
 

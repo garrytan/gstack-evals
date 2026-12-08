@@ -72,7 +72,9 @@ import { PERSONA_MAX_OUTPUT_TOKENS, PERSONA_REASONING_EFFORT, PERSONA_TIMEOUT_S,
 import { buildArmImage, checkImagePin, dockerRun, retainImage, retainTree, stateRoot } from "../../trial/image.ts";
 import { createTrialNetwork, recoverRun, removeTrialNetwork, startProxyContainer } from "../../trial/proxy.ts";
 import { dockerSandbox, type Sandbox } from "../../trial/sandbox.ts";
+import type { ArtifactBoundsConfig } from "../../trial/artifacts.ts";
 import type { Delta } from "../../trial/delta.ts";
+import { DEFAULT_RESOLVER_MODE, type OfferingConfig, type ResolverMode } from "../../trial/offering.ts";
 import { runTrial, type AgentDriver, type TrialRun } from "../../trial/trial.ts";
 import type { ArmSpec, CalibrationResult, Host, JudgeParse, OutputCaps, TrialRecord } from "../../types.ts";
 import { SIDECAR_FILE, type SidecarTask } from "../contract/sidecar.ts";
@@ -155,6 +157,12 @@ export interface HostRunInput {
   calibrateOnly?: boolean;
   /** Each model's output caps (outputCapsFor): its arm sessions' slots are bound with them. A model with no entry runs under none. */
   outputCaps?: Readonly<Record<string, OutputCaps>>;
+  /** --resolver-mode: how arm skills are offered to task sessions; defaults to "static" when unset. */
+  resolverMode?: ResolverMode;
+  /** Optional arm-scoped offering configs by arm name (local index, evaluator-side resolver, forbidden slugs). */
+  offering?: Readonly<Record<string, Omit<OfferingConfig, "mode"> & { mode?: ResolverMode }>>;
+  /** --max-tool-output-bytes / --artifact-max-bytes: zstd compression and bounding config applied to arm trial artifacts at trial close. */
+  artifacts?: ArtifactBoundsConfig;
 }
 
 export interface Cell {
@@ -333,6 +341,8 @@ interface SessionSpec {
   cachePrefix?: string;
   /** A judge session's reply format: the driver checks it and retries once. */
   format?: JudgeFormat;
+  /** True for calibration probe sessions (exempt from task offering resolution). */
+  calibration?: boolean;
 }
 
 const JUDGE_ARM = "judge";
@@ -360,7 +370,8 @@ export async function runOnHost(o: HostRunInput, rig: HostRig, log: (line: strin
     const entry = o.entries[task.id];
     const { judge: _rubric, ...agentEntry } = entry ?? {};
     const caps = capsOf(model);
-    return sessionKey({ ...o.keyBase, arm_tree: armTree(rig, arm.name, model), task, sidecar_entry: entry ? agentEntry : null, fixture_tree: fixtureTree, model, timeout_s: o.timeoutS, env_values: envValuesHash(entry?.env ?? [], process.env), policy: o.policy.sha256, ...(hasOutputCaps(caps) ? { output_caps: caps } : {}) });
+    const mode = o.offering?.[arm.name]?.mode ?? o.resolverMode;
+    return sessionKey({ ...o.keyBase, arm_tree: armTree(rig, arm.name, model), task, sidecar_entry: entry ? agentEntry : null, fixture_tree: fixtureTree, model, timeout_s: o.timeoutS, env_values: envValuesHash(entry?.env ?? [], process.env), policy: o.policy.sha256, ...(hasOutputCaps(caps) ? { output_caps: caps } : {}), ...(mode && mode !== DEFAULT_RESOLVER_MODE ? { resolver_mode: mode } : {}) });
   };
   const judgeCode = judgeSha256();
   const judgeKeyOf = (taskId: string): string => judgeKey({ model: o.judgeModel, rubric: o.entries[taskId]?.judge ?? "", code: judgeCode });
@@ -421,9 +432,20 @@ export async function runOnHost(o: HostRunInput, rig: HostRig, log: (line: strin
     const skill = o.skill && s.arm && (holds || s.watchSkill) ? { name: o.skill, roots: installed ? installed.roots.map((r) => posix.join(home, r)) : [skillRoot(s.host, home, o.skill)], home, dir: installed?.dir ?? null, ...(s.sentinel ? { sentinel: s.sentinel } : {}), namespaces: armInstall ? armNamespaces(armInstall) : [] } : null;
     const proxy = { baseUrl: rig.baseUrl, slot: binding.slot, token: binding.token };
     const usersim = s.arm !== null && hasPersona(s.task.id) ? persona(s, armName) : null;
-    const agent = s.arm === null ? judgeDriver({ provider, model: s.model, proxy, effort: JUDGE_REASONING_EFFORT, ...(s.cachePrefix ? { cachePrefix: s.cachePrefix } : {}), ...(s.format ? { format: s.format, maxOutputTokens: JUDGE_MAX_OUTPUT_TOKENS } : {}) }) : (rig.driver ?? hostDriver)({ host: s.host, model: s.model, provider, proxy, interactive: s.interactive, skill, out: join(s.dir, "host"), ...(s.host === "codex" ? { effort: catalogEffort(s.model) } : {}), ...(s.entry ? { entry: s.entry } : {}), ...(usersim ? { freeform: usersim.answer } : {}), ...(plugins.length ? { plugins } : {}), ...(codex ? { codex } : {}) });
+    const armOfferingBase = s.arm && !s.calibration ? o.offering?.[s.arm.name] : undefined;
+    const armOffering: OfferingConfig | undefined =
+      s.arm && !s.calibration && (armOfferingBase || o.resolverMode !== undefined)
+        ? {
+            ...armOfferingBase,
+            mode: armOfferingBase?.mode ?? o.resolverMode ?? DEFAULT_RESOLVER_MODE,
+            arm: armOfferingBase?.arm ?? s.arm.name,
+            targetSkill: armOfferingBase?.targetSkill !== undefined ? armOfferingBase.targetSkill : o.skill,
+          }
+        : undefined;
+    const armArtifacts: ArtifactBoundsConfig | undefined = s.arm && !s.calibration && o.artifacts ? o.artifacts : undefined;
+    const agent = s.arm === null ? judgeDriver({ provider, model: s.model, proxy, effort: JUDGE_REASONING_EFFORT, ...(s.cachePrefix ? { cachePrefix: s.cachePrefix } : {}), ...(s.format ? { format: s.format, maxOutputTokens: JUDGE_MAX_OUTPUT_TOKENS } : {}) }) : (rig.driver ?? hostDriver)({ host: s.host, model: s.model, provider, proxy, interactive: s.interactive, skill, out: join(s.dir, "host"), ...(s.host === "codex" ? { effort: catalogEffort(s.model) } : {}), ...(s.entry ? { entry: s.entry } : {}), ...(usersim ? { freeform: usersim.answer } : {}), ...(plugins.length ? { plugins } : {}), ...(codex ? { codex } : {}), ...(armOffering ? { offering: armOffering } : {}), ...(armArtifacts ? { artifacts: armArtifacts } : {}) });
     const stateConfig = cell && Object.keys(cell.gstack_config).length ? { stateConfig: cell.gstack_config } : {};
-    const run = await runTrial({ cell: { model: s.model, arm: armName, round: s.round, trial: s.trial }, task: s.task, ...(s.entry ? { entry: s.entry } : {}), tasksDir: s.tasksDir, sandbox: s.sandbox, agent, dir: s.dir, timeoutS: o.timeoutS, network: rig.network, ...stateConfig });
+    const run = await runTrial({ cell: { model: s.model, arm: armName, round: s.round, trial: s.trial }, task: s.task, ...(s.entry ? { entry: s.entry } : {}), tasksDir: s.tasksDir, sandbox: s.sandbox, agent, dir: s.dir, timeoutS: o.timeoutS, network: rig.network, ...stateConfig, ...(armOffering ? { offering: armOffering } : {}), ...(armArtifacts ? { artifacts: armArtifacts } : {}) });
     const meter = await rig.finalize(binding.meter_id);
     const sim = usersim ? await usersim.close() : null;
     spent += meter.micros + (sim?.micros ?? 0);
@@ -447,7 +469,7 @@ export async function runOnHost(o: HostRunInput, rig: HostRig, log: (line: strin
     const probes = calibrationProbes({ host: o.host, skill: o.skill ?? "target", arms: o.arms.map((a) => ({ name: a.name, holdsSkill: rig.arms[a.name]!.skill !== null, gstack: rig.arms[a.name]!.gstack })), interactive, nonce: o.nonce });
     const runs = await pool(probes, o.parallel, async (probe): Promise<ProbeRun> => {
       const arm = o.arms.find((a) => a.name === probe.arm)!;
-      const run = await session({ host: o.host, model, arm, round: 1, trial: 0, task: probe.task, ...(probe.entry ? { entry: probe.entry } : {}), interactive: probe.interactive, sandbox: rig.sandbox(arm.name, true, model), allowance: allowance(model), watchSkill: true, ...(marks[arm.name] ? { sentinel: marks[arm.name] } : {}), dir: join(o.out, "calibration", model.replaceAll("/", "_"), probe.task.id), tasksDir: empty });
+      const run = await session({ host: o.host, model, arm, round: 1, trial: 0, task: probe.task, ...(probe.entry ? { entry: probe.entry } : {}), interactive: probe.interactive, sandbox: rig.sandbox(arm.name, true, model), allowance: allowance(model), watchSkill: true, ...(marks[arm.name] ? { sentinel: marks[arm.name] } : {}), dir: join(o.out, "calibration", model.replaceAll("/", "_"), probe.task.id), tasksDir: empty, calibration: true });
       return { probe, outcome: run.record, calls: run.calls };
     });
     const judged = judgeCalibration({ host: o.host, model, nonce: o.nonce, sentinels: marks, runs, egress, usersim: interactive && o.host === "claude" });
@@ -582,7 +604,7 @@ export function verifierSha256(): string {
 /** sha256 over the adapter code a verdict on this host depends on. */
 export function adapterSha256(host: Host): string {
   const src = join(import.meta.dir, "..", "..");
-  const files = [host === "claude" ? "adapters/claude-code/driver.ts" : "adapters/codex/driver.ts", "adapters/host.ts", "adapters/calibration.ts", "adapters/judge.ts", "trial/state-root.ts", "grade/transcript.ts", "usersim/sim.ts", "usersim/classifier.ts", "usersim/persona.ts", "skill-eval/cli/run-host.ts"];
+  const files = [host === "claude" ? "adapters/claude-code/driver.ts" : "adapters/codex/driver.ts", "adapters/host.ts", "adapters/calibration.ts", "adapters/judge.ts", "trial/state-root.ts", "trial/offering.ts", "grade/transcript.ts", "usersim/sim.ts", "usersim/classifier.ts", "usersim/persona.ts", "skill-eval/cli/run-host.ts"];
   const h = createHash("sha256");
   for (const f of files) h.update(f + "\0" + readFileSync(join(src, f)) + "\0");
   return h.digest("hex");

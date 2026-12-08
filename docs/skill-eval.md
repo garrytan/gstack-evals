@@ -79,9 +79,9 @@ A flag row marked "not built" is refused with E_USAGE naming the unit that build
 | `--session-output-cap` | 80000 for `google/gemini-4-neon`, none for other models | The most output and reasoning tokens one session may use in all. Past it the session's next request is refused (E_OUTPUT_CAP) and the trial ends as `incomplete:output_cap`. |
 | `--stage` | `GSTACK_EVALS_STAGE`, else none | Run as a named stage of the line item's shared budget, so several calls spend from one item under one cap ([Stages of a shared budget](budget-ledger.md#stages-of-a-shared-budget)). Needs `--item`. |
 | `--arms-file` | none | The full arm manifest. Not built (U9). |
-| `--resolver-mode` | static | How an arm's skills are offered to a session: vector, keyword, hybrid, static or none. Not built (U9). |
-| `--max-tool-output-bytes` | 262144 | The most bytes of one tool output a stored trial artifact keeps before it is cut and marked. Not built (U9). |
-| `--artifact-max-bytes` | none | The most uncompressed bytes one trial's stored artifacts may hold. Not built (U9). |
+| `--resolver-mode` | static | How an arm's skills are offered to a session: vector, keyword, hybrid, static or none. Static is the offline, deterministic default. Non-static modes join the session cache key, and per-turn offering telemetry writes `offering.jsonl` with custody-safe counters in `offering_summary`. |
+| `--max-tool-output-bytes` | `GSTACK_EVALS_MAX_TOOL_OUTPUT_BYTES`, else 262144 | The most bytes of one tool output a stored trial artifact keeps before it is replaced with `{ truncated: true, original_bytes, sha256 }`. Live tool outputs returned to the agent are never clipped. |
+| `--artifact-max-bytes` | `GSTACK_EVALS_ARTIFACT_MAX_BYTES`, else 33554432 (32 MiB) | The most uncompressed bytes one trial's zstd-compressed stored artifacts may hold. Trial receipts and custody manifests record `artifact_bytes_compressed`, `artifact_bytes_raw` and `artifact_sha256`. |
 | `--json` | off | Stdout carries JSON only: the verdict, the plan or the preflight result. Every failure writes `<out>/error.json`. |
 | `--example` | off | A keyless fake-host example; takes only `--out` and `--json`. |
 | `--help` | off | Print the call and every flag. |

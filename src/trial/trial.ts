@@ -17,7 +17,7 @@ import type { SidecarTask } from "../skill-eval/contract/sidecar.ts";
 import { FIXTURES_VAR, type ContractTask } from "../skill-eval/contract/tasks.ts";
 import type { Category } from "../usersim/classifier.ts";
 import type { ProviderStop, SessionEnd, Termination, TokenUsage, TrialRecord } from "../types.ts";
-import { compressTrialArtifacts, type ArtifactBoundsConfig, type ArtifactReceipt } from "./artifacts.ts";
+import { compressTrialArtifacts, toTrialArtifacts, type ArtifactBoundsConfig, type ArtifactReceipt, type TrialArtifacts } from "./artifacts.ts";
 import { removeTree, type CleanupOptions } from "./cleanup.ts";
 import { importDelta, PLACEHOLDER, snapshot, type Delta } from "./delta.ts";
 import { DELTA_VAR, EVAL_SUBJECT_ENV, trialEnv, TrialEnvError } from "./env.ts";
@@ -53,8 +53,8 @@ export interface AgentOutcome {
   loaded_bytes: number | null;
   /** Session-level offering telemetry counters derived strictly from offering.jsonl (diagnostic; never gates verdicts). */
   offering?: OfferingSummary;
-  /** Compressed bounded trial artifact receipt (sizes and sha256 only). */
-  artifacts?: ArtifactReceipt;
+  /** Compressed bounded trial artifact receipt (sizes and sha256, plus optional diagnostic metadata). */
+  artifacts?: TrialArtifacts | ArtifactReceipt;
 }
 
 export interface AgentDriver {
@@ -124,7 +124,7 @@ export interface TrialRun {
   /** Custody-safe offering summary counters derived from offering.jsonl, when offering telemetry was enabled. */
   offering?: OfferingSummary;
   /** Custody-safe artifact size and digest receipt, when artifact compression ran at trial close. */
-  artifacts?: ArtifactReceipt;
+  artifacts?: TrialArtifacts | ArtifactReceipt;
 }
 
 const PATH = "/usr/local/bin:/usr/bin:/bin";
@@ -196,7 +196,8 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRun> {
   const source = spec.source ?? process.env;
   const logs: Record<string, unknown> = {};
   let offeringSummary: OfferingSummary | undefined;
-  let artifactReceipt: ArtifactReceipt | undefined;
+  let artifactReceipt: TrialArtifacts | ArtifactReceipt | undefined;
+  let sandboxTelemetryUpdated = false;
   const record: TrialRecord = {
     ...spec.cell, task: task.id, termination: { kind: "completed" }, turns: [], check: null, judge: null, opened: null, files_read: [], asked: [],
     usage: null, cost_micros: null, wall_ms: null, agent_turns: null, loaded_bytes: null, metrics: {},
@@ -215,8 +216,15 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRun> {
     if (gate?.copy_out.length) logs.copy_out = [...((logs.copy_out as string[] | undefined) ?? []), ...gate.copy_out];
     const leftovers = spec.keep ? [] : [work, baseline, grade, bare, fixtures].flatMap((tree) => removeTree(tree, spec.cleanup) ?? []);
     if (leftovers.length) logs.leftovers = leftovers;
-    if (spec.artifacts && !artifactReceipt) {
+    if (offeringSummary) {
+      offeringSummary = sanitizeOfferingForCustody(offeringSummary);
+      record.offering_summary = offeringSummary;
+    }
+    if (spec.artifacts && (!artifactReceipt || sandboxTelemetryUpdated)) {
       artifactReceipt = compressTrialArtifacts({ trialDir: spec.dir, config: spec.artifacts }).receipt;
+    }
+    if (artifactReceipt) {
+      record.artifacts = toTrialArtifacts(artifactReceipt);
     }
     writeFileSync(
       join(spec.dir, "trial.json"),
@@ -308,7 +316,8 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRun> {
       const reconciled = reconcileOfferingTurns({ totalTurns, rows: merged, resolverMode: spec.offering.mode });
       const jsonlBody = reconciled.map(formatOfferingLine).join("\n") + (reconciled.length ? "\n" : "");
       writeFileSync(targetTelemetry, jsonlBody);
-      offeringSummary = sanitizeOfferingForCustody(summarizeOfferingTelemetry(jsonlBody, { defaultResolverMode: spec.offering.mode }));
+      sandboxTelemetryUpdated = true;
+      offeringSummary = sanitizeOfferingForCustody(summarizeOfferingTelemetry(jsonlBody));
     }
     if (outcome.artifacts) artifactReceipt = outcome.artifacts;
     Object.assign(record, { turns: outcome.turns, termination: outcome.termination, model_output: outcome.model_output, text_output: outcome.text_output, exit_code: outcome.exit_code, signal: outcome.signal, credited_stall_ms: outcome.credited_stall_ms, session_end: outcome.session_end, opened: outcome.opened, files_read: outcome.files_read, asked: outcome.asked, ...(outcome.unanswered === undefined ? {} : { unanswered: outcome.unanswered }), ...(outcome.provider_stop === undefined ? {} : { provider_stop: outcome.provider_stop }), usage: outcome.usage, cost_micros: outcome.cost_micros, agent_turns: outcome.agent_turns, loaded_bytes: outcome.loaded_bytes });

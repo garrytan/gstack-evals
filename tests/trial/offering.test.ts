@@ -8,6 +8,7 @@ import { hostDriver } from "../../src/adapters/host.ts";
 import { SIDECAR_KEYS } from "../../src/skill-eval/contract/sidecar.ts";
 import { fixtureEnvProblem, OFFERING_ENV, ROLE_ENV, trialEnv, TrialEnvError } from "../../src/trial/env.ts";
 import {
+  aggregateOfferingSummaries,
   createLocalIndexResolver,
   dedupeOfferingRows,
   DEFAULT_RESOLVER_MODE,
@@ -228,7 +229,6 @@ describe("per-turn telemetry schema, summary counters, Codex rollout deduplicati
     expect(parseOfferingTelemetry(jsonl)).toEqual(rows);
     const summary = summarizeOfferingTelemetry(jsonl);
     expect(summary).toEqual({
-      resolver_mode: "hybrid",
       turns_total: 4,
       turns_hook_fired: 3,
       turns_target_offered: 1,
@@ -236,11 +236,17 @@ describe("per-turn telemetry schema, summary counters, Codex rollout deduplicati
     });
     const custody = sanitizeOfferingForCustody({
       ...summary,
-      ...({ offered_skills: ["secret-target-slug-912"], target_skill: "secret-target-slug-912" } as Record<string, unknown>),
+      ...({ resolver_mode: "hybrid", offered_skills: ["secret-target-slug-912"], target_skill: "secret-target-slug-912" } as Record<string, unknown>),
     } as typeof summary);
-    expect(Object.keys(custody).sort()).toEqual(["hook_error_turns", "resolver_mode", "turns_hook_fired", "turns_target_offered", "turns_total"]);
+    expect(Object.keys(custody).sort()).toEqual(["hook_error_turns", "turns_hook_fired", "turns_target_offered", "turns_total"]);
     expect(JSON.stringify(custody)).not.toContain("secret-target-slug-912");
     expect(JSON.stringify(custody)).not.toContain("other-slug");
+    expect(aggregateOfferingSummaries([summary, { turns_total: 2, turns_hook_fired: 1, turns_target_offered: 1, hook_error_turns: 0 }])).toEqual({
+      turns_total: 6,
+      turns_hook_fired: 4,
+      turns_target_offered: 2,
+      hook_error_turns: 1,
+    });
   });
 
   test("deduplicates replayed Codex rollouts across resumes and fills missing turns", () => {
@@ -291,7 +297,6 @@ describe("per-turn telemetry schema, summary counters, Codex rollout deduplicati
       error_code: null,
     });
     expect(summarizeOfferingTelemetry(reconciled)).toEqual({
-      resolver_mode: "vector",
       turns_total: 3,
       turns_hook_fired: 2,
       turns_target_offered: 1,
@@ -394,7 +399,6 @@ describe("driver and runTrial integration for offering telemetry", () => {
     // Agent never opened the skill, yet offering summary counts turn 1 offering from JSONL (never from opened!)
     expect(outcome.opened).toBe(false);
     expect(outcome.offering).toEqual({
-      resolver_mode: "keyword",
       turns_total: 2,
       turns_hook_fired: 2,
       turns_target_offered: 1,
@@ -482,7 +486,6 @@ describe("driver and runTrial integration for offering telemetry", () => {
     const outcome = await cx.run(session, { id: "t-cx", prompt: "first turn" }, 30_000);
     expect(outcome.opened).toBe(false);
     expect(outcome.offering).toEqual({
-      resolver_mode: "vector",
       turns_total: 2,
       turns_hook_fired: 2,
       turns_target_offered: 1,
@@ -558,12 +561,12 @@ describe("driver and runTrial integration for offering telemetry", () => {
     expect(capturedEnv?.GSTACK_EVAL_RESOLVER_INDEX).toBe("/offering/index.json");
     expect(Object.keys(capturedEnv ?? {}).some((k) => k.startsWith("GBRAIN_"))).toBe(false);
     expect(run.offering).toEqual({
-      resolver_mode: "hybrid",
       turns_total: 1,
       turns_hook_fired: 1,
       turns_target_offered: 1,
       hook_error_turns: 0,
     });
+    expect(run.record.offering_summary).toEqual(run.offering);
     const trialJson = readFileSync(join(dir, "trial.json"), "utf8");
     expect(trialJson).not.toContain("sql-query-tuning");
     expect(trialJson).not.toContain("css-grid-layout");
@@ -670,11 +673,11 @@ describe("driver and runTrial integration for offering telemetry", () => {
     expect(run.record.opened).toBe(true);
     // Both turns counted as unhooked (missing), never inferred from opened!
     expect(run.offering).toEqual({
-      resolver_mode: "keyword",
       turns_total: 2,
       turns_hook_fired: 0,
       turns_target_offered: 0,
       hook_error_turns: 0,
     });
+    expect(run.record.offering_summary).toEqual(run.offering);
   });
 });

@@ -13,7 +13,10 @@
 import { createHash } from "node:crypto";
 import { appendFileSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import type { OfferingSummary } from "../types.ts";
 import type { ReadOnlyMount } from "./sandbox.ts";
+
+export type { OfferingSummary };
 
 export const RESOLVER_MODES = ["vector", "keyword", "hybrid", "static", "none"] as const;
 export type ResolverMode = (typeof RESOLVER_MODES)[number];
@@ -101,15 +104,6 @@ export interface OfferingTurnTelemetry {
   target_offered: boolean;
   latency_ms: number;
   error_code: string | null;
-}
-
-/** Session-level offering counters derived strictly from offering.jsonl; safe for mirrored custody records. */
-export interface OfferingSummary {
-  resolver_mode: ResolverMode;
-  turns_total: number;
-  turns_hook_fired: number;
-  turns_target_offered: number;
-  hook_error_turns: number;
 }
 
 export interface OfferingConfig {
@@ -898,7 +892,6 @@ export function readSandboxOfferingTelemetry(
  */
 export function summarizeOfferingTelemetry(
   jsonlOrRows: string | readonly OfferingTurnTelemetry[],
-  opts: { defaultResolverMode?: ResolverMode } = {},
 ): OfferingSummary {
   const parsed = typeof jsonlOrRows === "string" ? parseOfferingTelemetry(jsonlOrRows) : jsonlOrRows;
   const rows = dedupeOfferingRows(parsed);
@@ -910,9 +903,7 @@ export function summarizeOfferingTelemetry(
     if (r.target_offered) turns_target_offered++;
     if (r.hook_status === "error" || r.hook_status === "timeout") hook_error_turns++;
   }
-  const resolver_mode = rows.at(-1)?.resolver_mode ?? opts.defaultResolverMode ?? DEFAULT_RESOLVER_MODE;
   return {
-    resolver_mode,
     turns_total: rows.length,
     turns_hook_fired,
     turns_target_offered,
@@ -921,17 +912,32 @@ export function summarizeOfferingTelemetry(
 }
 
 /**
- * Pure allowlisted custody projection for mirrored outputs: counters and resolver_mode only,
+ * Pure allowlisted custody projection for mirrored outputs: the four counters only,
  * with zero skill slugs, target identifiers, paths, or error strings.
  */
 export function sanitizeOfferingForCustody(summary: OfferingSummary): OfferingSummary {
   return {
-    resolver_mode: isResolverMode(summary.resolver_mode) ? summary.resolver_mode : DEFAULT_RESOLVER_MODE,
     turns_total: Math.max(0, Math.floor(Number.isFinite(summary.turns_total) ? summary.turns_total : 0)),
     turns_hook_fired: Math.max(0, Math.floor(Number.isFinite(summary.turns_hook_fired) ? summary.turns_hook_fired : 0)),
     turns_target_offered: Math.max(0, Math.floor(Number.isFinite(summary.turns_target_offered) ? summary.turns_target_offered : 0)),
     hook_error_turns: Math.max(0, Math.floor(Number.isFinite(summary.hook_error_turns) ? summary.hook_error_turns : 0)),
   };
+}
+
+/** Aggregates per-session offering counters across a run: counts only, never a skill or target. */
+export function aggregateOfferingSummaries(summaries: readonly OfferingSummary[]): OfferingSummary {
+  let turns_total = 0;
+  let turns_hook_fired = 0;
+  let turns_target_offered = 0;
+  let hook_error_turns = 0;
+  for (const raw of summaries) {
+    const s = sanitizeOfferingForCustody(raw);
+    turns_total += s.turns_total;
+    turns_hook_fired += s.turns_hook_fired;
+    turns_target_offered += s.turns_target_offered;
+    hook_error_turns += s.hook_error_turns;
+  }
+  return { turns_total, turns_hook_fired, turns_target_offered, hook_error_turns };
 }
 
 /**
@@ -1007,6 +1013,6 @@ export class OfferingRecorder {
     const body = reconciled.map(formatOfferingLine).join("\n") + (reconciled.length ? "\n" : "");
     writeFileSync(this.filePath, body);
     const onDisk = readFileSync(this.filePath, "utf8");
-    return sanitizeOfferingForCustody(summarizeOfferingTelemetry(onDisk, { defaultResolverMode: this.config.mode }));
+    return sanitizeOfferingForCustody(summarizeOfferingTelemetry(onDisk));
   }
 }

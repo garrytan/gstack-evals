@@ -12,6 +12,9 @@ import { createHash } from "node:crypto";
 import { appendFileSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
 import { zstdDecompressSync as zlibZstdDecompressSync } from "node:zlib";
+import type { TrialArtifacts } from "../types.ts";
+
+export type { TrialArtifacts };
 
 export const ZSTD_MAGIC = new Uint8Array([0x28, 0xb5, 0x2f, 0xfd]);
 export const DEFAULT_ZSTD_LEVEL = 3;
@@ -1056,11 +1059,34 @@ export function compressTrialArtifacts(opts: {
 
 /** Pure allowlisted custody projection for artifact receipts: sizes and sha256 only. */
 export function sanitizeArtifactReceiptForCustody(
-  receipt: Pick<ArtifactReceipt, "artifact_bytes_raw" | "artifact_bytes_compressed" | "artifact_sha256">,
-): { artifact_bytes_raw: number; artifact_bytes_compressed: number; artifact_sha256: string } {
+  receipt: Pick<TrialArtifacts, "artifact_bytes_raw" | "artifact_bytes_compressed" | "artifact_sha256">,
+): TrialArtifacts {
   return {
-    artifact_bytes_raw: Math.max(0, Math.floor(Number.isFinite(receipt.artifact_bytes_raw) ? receipt.artifact_bytes_raw : 0)),
     artifact_bytes_compressed: Math.max(0, Math.floor(Number.isFinite(receipt.artifact_bytes_compressed) ? receipt.artifact_bytes_compressed : 0)),
+    artifact_bytes_raw: Math.max(0, Math.floor(Number.isFinite(receipt.artifact_bytes_raw) ? receipt.artifact_bytes_raw : 0)),
     artifact_sha256: String(receipt.artifact_sha256),
   };
+}
+
+/** Alias projecting an ArtifactReceipt onto the closed TrialArtifacts schema shape. */
+export const toTrialArtifacts = sanitizeArtifactReceiptForCustody;
+
+/** Aggregates per-trial artifact receipts across a run: total sizes and a deterministic path-free sha256. */
+export function aggregateTrialArtifacts(items: readonly TrialArtifacts[]): TrialArtifacts {
+  const clean = items.map(sanitizeArtifactReceiptForCustody);
+  const artifact_bytes_compressed = clean.reduce((sum, a) => sum + a.artifact_bytes_compressed, 0);
+  const artifact_bytes_raw = clean.reduce((sum, a) => sum + a.artifact_bytes_raw, 0);
+  let artifact_sha256: string;
+  if (clean.length === 0) {
+    artifact_sha256 = createHash("sha256").update("").digest("hex");
+  } else if (clean.length === 1) {
+    artifact_sha256 = clean[0]!.artifact_sha256;
+  } else {
+    const lines = clean
+      .map((a) => a.artifact_bytes_compressed + ":" + a.artifact_sha256)
+      .sort()
+      .join("\n") + "\n";
+    artifact_sha256 = createHash("sha256").update("gstack-evals.run.artifacts/1\n" + lines).digest("hex");
+  }
+  return { artifact_bytes_compressed, artifact_bytes_raw, artifact_sha256 };
 }

@@ -8,7 +8,7 @@ const BEFORE_CAPS = "0601f176ff4b45a372941499e1de7eb091694d2f444fb8ff03af3a4d920
 describe("output caps in the session key", () => {
   test("a session with no cap keeps the key it had before caps existed, byte for byte", () => {
     expect([...SESSION_KEY_PARTS]).toEqual(["arm_tree", "task", "sidecar_entry", "fixture_tree", "verifier", "image_digest", "recipe", "model", "host_version", "adapter_sha256", "isolation", "timeout_s", "env_values", "policy"]);
-    expect([...OPTIONAL_SESSION_KEY_PARTS]).toEqual(["output_caps"]);
+    expect([...OPTIONAL_SESSION_KEY_PARTS]).toEqual(["output_caps", "resolver_mode"]);
     const plain = sessionKey(input());
     expect(plain.sha256).toBe(BEFORE_CAPS);
     expect(Object.keys(plain.parts)).toEqual([...SESSION_KEY_PARTS]);
@@ -39,5 +39,20 @@ describe("output caps in the session key", () => {
     expect(staleParts(capped, plain)).toEqual(["output_caps"]);
     expect(staleParts(capped, other)).toEqual(["output_caps"]);
     expect(cacheStale("cell-1", ["output_caps"]).message).toContain("output_caps");
+  });
+
+  test("resolver_mode joins the session key only when non-default, preserving legacy keys byte for byte", () => {
+    const plain = sessionKey(input());
+    for (const none of [undefined, null]) {
+      const key = sessionKey({ ...input(), resolver_mode: none });
+      expect([key.sha256, "resolver_mode" in key.parts]).toEqual([BEFORE_CAPS, false]);
+    }
+    const vec = sessionKey({ ...input(), resolver_mode: "vector" });
+    const kw = sessionKey({ ...input(), resolver_mode: "keyword" });
+    expect(vec.sha256).not.toBe(BEFORE_CAPS);
+    expect(vec.sha256).not.toBe(kw.sha256);
+    expect(staleParts(plain, vec)).toEqual(["resolver_mode"]);
+    expect(staleParts(vec, kw)).toEqual(["resolver_mode"]);
+    expect(cacheStale("cell-1", ["resolver_mode"]).message).toContain("resolver_mode");
   });
 });
