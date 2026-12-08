@@ -1,15 +1,16 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { NO_SKILL, sentinelFor, withSentinel } from "../../src/adapters/calibration.ts";
-import { JUDGE_REASONING_EFFORT, judgeDriver } from "../../src/adapters/judge.ts";
+import { JUDGE_MAX_OUTPUT_TOKENS, JUDGE_REASONING_EFFORT, judgeDriver } from "../../src/adapters/judge.ts";
 import { SKILL_DIRS } from "../../src/adapters/host.ts";
 import { DEFAULT_POLICY, loadPolicy, type LoadedPolicy } from "../../src/skill-eval/cli/policy.ts";
 import { armCells, armImages, armNamespaces, armTree, codexOption, dockerRig, hostReadiness, readJournal, runOnHost, sentinels, type HostRig, type HostRunInput } from "../../src/skill-eval/cli/run-host.ts";
 import { resolveCall, type Call } from "../../src/skill-eval/cli/call.ts";
 import { parseFlags, SKILL_EVAL_FLAGS } from "../../src/skill-eval/cli/flags.ts";
 import { preflight } from "../../src/skill-eval/cli/preflight.ts";
+import { mirrorRun } from "../../src/skill-eval/cli/mirror.ts";
 import { mirrorReceipts, runOnRealHost } from "../../src/skill-eval/cli/skill-eval.ts";
 import { PERSONA_MAX_OUTPUT_TOKENS, PERSONA_REASONING_EFFORT } from "../../src/usersim/persona.ts";
 import { collect } from "../cli/helpers.ts";
@@ -192,7 +193,10 @@ describe.skipIf(!HAS_CLAUDE_CLI || !HAS_CODEX_CLI)("the run loop on a real host'
     for (const l of lines) expect([l.parse, l.provider_stop]).toEqual(["verdict", { class: "natural", signal: "completed", refusal_part: false }]);
     const judged = h.upstream.filter((u) => JSON.stringify(u.body).includes("You are grading one answer"));
     expect(judged).toHaveLength(3);
-    for (const u of judged) expect([Object.keys(u.body).sort(), u.body.input.length, u.body.input[0].content.length, u.body.stream ?? false, u.body.reasoning]).toEqual([["input", "max_output_tokens", "model", "prompt_cache_key", "reasoning", "service_tier", "store"], 1, 2, false, { effort: JUDGE_REASONING_EFFORT }]);
+    for (const u of judged) expect([Object.keys(u.body).sort(), u.body.input.length, u.body.input[0].content.length, u.body.stream ?? false, u.body.reasoning]).toEqual([["input", "max_output_tokens", "model", "prompt_cache_key", "reasoning", "service_tier", "store", "text"], 1, 2, false, { effort: JUDGE_REASONING_EFFORT }]);
+    // The judge asks for one JSON object in the provider's JSON mode, under an explicit output cap that leaves room for one retry.
+    for (const u of judged) expect([u.body.max_output_tokens, u.body.text.format.type, u.body.text.format.strict, u.body.text.format.schema.required]).toEqual([JUDGE_MAX_OUTPUT_TOKENS, "json_schema", true, ["verdict", "reason", "evidence_quotes", "criteria"]]);
+    for (const p of prompts) expect(p).toContain('{"verdict": "pass" | "fail" | "cant_tell"');
     expect(new Set(judged.map((u) => u.body.prompt_cache_key)).size).toBe(1);
     for (const l of lines) expect(existsSync(join(l.dir, "host"))).toBe(false);
     expect(run.input.stops).toEqual([]);
@@ -210,10 +214,71 @@ describe.skipIf(!HAS_CLAUDE_CLI || !HAS_CODEX_CLI)("the run loop on a real host'
     expect(malformed.run.input.records.map((r) => r.judge)).toEqual(["unknown", "unknown", "unknown"]);
     const malformedLines = readFileSync(join(malformed.root, "out", "adjudication.ndjson"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
     for (const l of malformedLines) expect([l.judgment, l.parse, l.provider_stop.class]).toEqual(["unknown", "malformed", "natural"]);
-    expect(prompts).toHaveLength(3);
+    // Each malformed reply gets one metered retry, so the judge is asked twice per run and no more.
+    expect(prompts).toHaveLength(6);
+    expect(prompts.filter((p) => p.includes("Your reply could not be read"))).toHaveLength(3);
+    for (const l of malformedLines) expect([l.format, l.verdict, l.attempts]).toEqual(["dropped", null, 2]);
+    expect(malformed.run.input.records.map((r) => [r.outcome_state, r.judge_detail?.format, r.judge_detail?.attempts])).toEqual(Array(3).fill(["incomplete:judge_format", "dropped", 2]));
+    expect([malformed.run.judge_format_drops, malformed.run.stop_subcodes]).toEqual([3, { "incomplete:judge_format": 3 }]);
     const journal = join(down.root, "out", "cells.ndjson");
     expect(existsSync(journal) ? readFileSync(journal, "utf8").trim() : "").toBe("");
     expect(decide(down.run.input, DEFAULT_OPTIONS).reasons).toContain("JUDGE_UNAVAILABLE hello");
+  }, 300_000);
+
+  // Value: protects=a session that crosses its session output cap ends as output_cap, never as a ledger cap stop: the record, the journal and the trial's own trial.json all carry incomplete:output_cap, the caps, the tokens counted and the cost, and the run goes on; fails_when=the stop reads as CAP_STOP or a timeout, the on-disk receipt lacks the caps or the cost, or one stopped session stops the run; why_new=per-session output caps; seam=HostRunInput.outputCaps through the metering proxy and the real Claude Code adapter; no_claim=a live provider's token counts
+  test("a session that crosses its session output cap ends incomplete:output_cap, in the record, the journal and trial.json, and is no cap stop", async () => {
+    const caps = { max_output_tokens: 16_384, session_output_cap: 120 };
+    // The fake upstream reports 50 output tokens a call, so a task of three tool calls and an answer crosses 120 before it answers.
+    const chatty: Script = (turn) => {
+      if (!firstUser(turn.body).includes("Say hello")) return claudeModel(turn);
+      for (const id of ["toolu_one", "toolu_two", "toolu_three"]) if (!turn.results.has(id)) return [{ type: "tool_use", id, name: "Bash", input: { command: "echo " + id, description: "Echo" } }];
+      return [{ type: "text", text: "HELLO from the task." }];
+    };
+    const { run, root } = await runHost("claude", { script: chatty, extra: { outputCaps: { [MODELS.claude]: caps } } });
+    expect(run.calibrationFailures).toEqual([]);
+    expect(run.input.records.map((r) => [r.arm, r.termination, r.outcome_state])).toEqual(["before", "after", "none"].map((arm) => [arm, { kind: "output_cap" }, "incomplete:output_cap"]));
+    for (const r of run.input.records) {
+      expect(r.output_caps).toMatchObject(caps);
+      expect(r.output_caps!.output_tokens).toBeGreaterThanOrEqual(caps.session_output_cap);
+      expect(r.cost_micros).toBeGreaterThan(0);
+    }
+    expect([run.stopped, run.input.stops.filter((s) => s.code === "CAP_STOP"), run.stop_subcodes]).toEqual([false, [], { "incomplete:output_cap": 3 }]);
+    const journal = readFileSync(join(root, "out", "cells.ndjson"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    expect(journal.map((l) => [l.record.termination.kind, l.record.outcome_state, l.record.output_caps.session_output_cap])).toEqual(Array(3).fill(["output_cap", "incomplete:output_cap", 120]));
+    // The trial's own receipt on disk says the same as the journal: the final state, the caps and the cost.
+    const receipts = journal.map((l) => JSON.parse(readFileSync(join(root, "out", "runs", l.cell.model.replaceAll("/", "_"), l.cell.arm, l.cell.task, "r" + l.cell.round + "-t" + l.cell.trial, "trial.json"), "utf8")).record);
+    expect(receipts.map((r) => [r.outcome_state, r.output_caps, r.cost_micros])).toEqual(journal.map((l) => ["incomplete:output_cap", l.record.output_caps, l.record.cost_micros]));
+    // A model with no caps runs the same task to its answer, and its record carries no output_caps.
+    const free = await runHost("claude", { script: chatty });
+    expect(free.run.input.records.map((r) => [r.termination.kind, r.output_caps, r.outcome_state])).toEqual(Array(3).fill(["completed", undefined, "pass"]));
+    expect(free.run.stop_subcodes).toEqual({});
+  }, 300_000);
+
+  // Value: protects=a dropped judgment's raw reply is kept only in a private diagnostics file (0600, in a 0700 folder, redacted and cut), and nothing the judge wrote reaches the adjudication journal, the cell journal or the mirror; fails_when=judge text lands in a public sink, or the diagnostics file is readable by others or mirrored; why_new=the structured judge's retry and drop; seam=runOnHost's adjudication and mirrorRun; no_claim=other tools that copy the output folder whole
+  test("a dropped judgment keeps the judge's reply in a private diagnostics file and in no public sink", async () => {
+    const PLANTED = "sealed-judge-words-41c7";
+    const judge: ResponsesScript = (turn) => (firstUser(turn.body).includes("You are grading one answer") ? [{ type: "message", text: "Not JSON: " + PLANTED }] : codexModel(turn));
+    const { run, root } = await runHost("claude", { judge: true, responses: judge });
+    const out = join(root, "out");
+    expect([run.judge_format_drops, run.stop_subcodes]).toEqual([3, { "incomplete:judge_format": 3 }]);
+    const folder = join(out, "diagnostics", "judge-format");
+    const files = readdirSync(folder);
+    expect(files).toHaveLength(3);
+    expect(statSync(folder).mode & 0o777).toBe(0o700);
+    for (const f of files) {
+      expect(statSync(join(folder, f)).mode & 0o777).toBe(0o600);
+      expect(readFileSync(join(folder, f), "utf8")).toContain(PLANTED);
+    }
+    for (const r of run.input.records) {
+      expect(r.judge_detail?.snippet).toMatch(/^diagnostics\/judge-format\/[0-9a-f-]+\.json$/);
+      expect(JSON.stringify({ ...r, turns: [] })).not.toContain(PLANTED);
+    }
+    expect(readFileSync(join(out, "adjudication.ndjson"), "utf8")).not.toContain(PLANTED);
+    expect(JSON.stringify(readFileSync(join(out, "cells.ndjson"), "utf8").trim().split("\n").map((l) => ({ ...JSON.parse(l).record, turns: [] })))).not.toContain(PLANTED);
+    const dest = join(root, "mirror");
+    const mirrored = mirrorRun(out, dest);
+    expect(existsSync(join(dest, "diagnostics"))).toBe(false);
+    for (const file of mirrored) expect([file, readFileSync(file, "utf8").includes(PLANTED), readFileSync(file, "utf8").includes("judge-format/")]).toEqual([file, false, false]);
   }, 300_000);
 
   // Value: protects=--resume reuses every journaled session whose key still matches and spends nothing on it; a changed key stops with E_CACHE_STALE naming the changed part before any session runs; --repair reruns exactly the stale cells and journals them; fails_when=resume reruns a finished cell, runs over a changed key, or repair skips a stale cell; why_new=U10 done criterion (stale-cache conformance, --resume and --repair); seam=runOnHost's reuse and staleParts, readJournal, cells.ndjson; no_claim=the CLI's proxy recovery order, which recoverRun's own tests cover

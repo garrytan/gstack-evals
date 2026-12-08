@@ -143,8 +143,8 @@ export interface ProviderStop {
   refusal_part: boolean;
 }
 
-/** Whether a judge's final message was exactly one VERDICT line, had other text, or was empty (src/grade/adjudicate.ts); never changes the judgment. */
-export type JudgeParse = "verdict" | "malformed" | "empty";
+/** Whether a judge's final message was exactly one VERDICT line, the structured contract's one JSON object (json), had other text, or was empty (src/grade/adjudicate.ts); never changes the judgment. */
+export type JudgeParse = "verdict" | "json" | "malformed" | "empty";
 
 export type Termination =
   /** The agent finished; pass or fail is in grade. */
@@ -166,7 +166,91 @@ export type Termination =
   /** The session's slot allowance could not hold its next call (capStops; without it a missing cell, E_ALLOWANCE). */
   | { kind: "allowance_stop" }
   /** A paid send with no recorded outcome: it keeps its charge and is never resent. */
-  | { kind: "unknown"; reservation_id: string };
+  | { kind: "unknown"; reservation_id: string }
+  /** The session's cumulative output cap was spent, so the metering proxy refused its next model turn (E_OUTPUT_CAP). Never a pass or a fail, and never a ledger cap stop. */
+  | { kind: "output_cap" };
+
+/**
+ * The closed list of states a trial ends in (src/trial/stop-codes.ts holds the list as a value, the classifier and the
+ * aggregate counter). pass and fail are scored. Every other state is a stop sub-code: not scored, never counted as a
+ * fail, and never a reason to skip later trials.
+ * - incomplete:output_cap: the session crossed its cumulative output cap.
+ * - incomplete:timeout: the trial's wall clock or a provider request timed out before a response.
+ * - incomplete:provider_error: a 429 or 5xx, an empty 200, or a dropped connection, after the bounded retries.
+ * - incomplete:judge_format: the judge's reply failed its format again after the one metered retry.
+ * - incomplete:precheck_error: setup or the check runner failed before a result.
+ * - incomplete:sandbox_error: the harness, the container or the machine left no outcome.
+ * - incomplete:arm_mismatch: the arm that ran was not the arm the cell names.
+ * - ambiguous_send: a send whose completion is unknown; the trial halts and is never resent.
+ * - budget_exhausted: the ledger or the slot's allowance refused the call before dispatch.
+ * - skipped_math: a later trial skipped on purpose after a verified scored fail on the first.
+ */
+export type TrialOutcomeState =
+  | "pass"
+  | "fail"
+  | "incomplete:output_cap"
+  | "incomplete:timeout"
+  | "incomplete:provider_error"
+  | "incomplete:judge_format"
+  | "incomplete:precheck_error"
+  | "incomplete:sandbox_error"
+  | "incomplete:arm_mismatch"
+  | "ambiguous_send"
+  | "budget_exhausted"
+  | "skipped_math";
+
+/** A trial state that is not scored. */
+export type StopSubcode = Exclude<TrialOutcomeState, "pass" | "fail">;
+
+/** The output caps a session ran under: null where the session had none. */
+export interface OutputCaps {
+  /** The most output tokens one model request may ask for; a request that asks for more is clamped to it. */
+  max_output_tokens: number | null;
+  /** The most output and reasoning tokens the session's settled requests may total before its next request is refused. */
+  session_output_cap: number | null;
+}
+
+/** A judge's verdict under the structured contract: absolute (pass, fail, cant_tell) or pairwise (A, B, tie, cant_tell). */
+export type JudgeVerdict = "pass" | "fail" | "cant_tell" | "A" | "B" | "tie";
+
+/**
+ * What a judge's reply held beyond the three-way judgment (src/grade/adjudicate.ts). The judge's own words and its
+ * transcript quotes sit here, so a mirror drops the whole block.
+ */
+export interface JudgeDetail {
+  mode: "absolute" | "pairwise";
+  /** json: the structured contract. verdict_line: the older single VERDICT line. dropped: neither, after the one retry. */
+  format: "json" | "verdict_line" | "dropped";
+  /** Judge requests that returned a reply: 1, or 2 when the format-correction retry ran. */
+  attempts: number;
+  /** null when the reply was dropped. */
+  verdict: JudgeVerdict | null;
+  reason: string;
+  evidence_quotes: string[];
+  criteria: { id: string; passed: boolean; note: string }[];
+  /** A dropped reply only: why the last reply failed its format. */
+  error?: string;
+  /** A dropped reply only: the file under <out>/diagnostics/ that keeps the redacted start of each reply. */
+  snippet?: string;
+}
+
+/**
+ * Per-session offering counters, derived from the session's per-turn offering telemetry. Reserved: the offering module
+ * fills it; until then no record carries it.
+ */
+export interface OfferingSummary {
+  turns_total: number;
+  turns_hook_fired: number;
+  turns_target_offered: number;
+  hook_error_turns: number;
+}
+
+/** The size and digest of a trial's stored artifacts. Reserved: the artifact writer fills it; until then no record carries it. */
+export interface TrialArtifacts {
+  artifact_bytes_compressed: number;
+  artifact_bytes_raw: number;
+  artifact_sha256: string;
+}
 
 export interface TrialResult {
   termination: Termination;
@@ -288,6 +372,16 @@ export interface TrialRecord {
   metrics: Record<string, number | null>;
   /** Paths the graded delta's import dropped or graded as something else (delta.dropped), when there were any; the verdict warns DELTA_DROPPED. */
   dropped?: string[];
+  /** The trial's state in the closed list (src/trial/stop-codes.ts); absent on an older record and on an end the list has no state for. */
+  outcome_state?: TrialOutcomeState;
+  /** The output caps the session's proxy slot ran under, and the output and reasoning tokens its settled requests totalled; absent on a session bound with no cap. */
+  output_caps?: OutputCaps & { output_tokens: number };
+  /** What the judge's reply held under the structured contract; absent when no judge ran or on an older record. */
+  judge_detail?: JudgeDetail;
+  /** Reserved for the offering module. */
+  offering_summary?: OfferingSummary;
+  /** Reserved for the artifact writer. */
+  artifacts?: TrialArtifacts;
 }
 
 /** Calibration for one model (interface v0.4, "Calibration"): true passed, false failed, null not run for this host or arm set. */

@@ -154,6 +154,12 @@ export function routable(provider: string, model: string): boolean {
 const DROPPED_HEADERS = ["host", "content-length", "accept-encoding", "connection", "authorization", "x-api-key", "api-key", "openai-organization", "openai-project", "cookie", "proxy-authorization"];
 const MANAGEMENT_HEADER = "x-gstack-evals-management";
 export const DEFAULT_MAX_OUTPUT_TOKENS = 32_768;
+/**
+ * The least a slot's own per-call output cap (BindRequest.max_output_tokens) may be. Below it some reasoning models
+ * answer 200 with no content, having spent the whole cap thinking, so a smaller cap is refused at bind and the proxy
+ * never lowers a request's cap toward what is left of a session's output cap.
+ */
+export const MIN_SLOT_MAX_OUTPUT_TOKENS = 16_384;
 /** Conservative warm-cache TTL windows for cache-aware reservation: 4m for 5m ephemeral caches, 50m for 1h ephemeral caches. */
 export const WARM_CACHE_TTL_5M_MS = 4 * 60 * 1000;
 export const WARM_CACHE_TTL_1H_MS = 50 * 60 * 1000;
@@ -289,6 +295,19 @@ export interface BindRequest {
   canary?: string;
   /** The provider:model ids among models that are this slot's cross-family voice; with ProxyOptions.removeVoiceWebSearch their requests lose a web_search tool instead of being refused. */
   voices?: string[];
+  /**
+   * This slot's own per-call output cap, in place of ProxyOptions.maxOutputTokens: a request that names none gets it, and
+   * one that asks for more is clamped to it, never refused. At least MIN_SLOT_MAX_OUTPUT_TOKENS. Other slots keep the
+   * proxy's cap, so a cap for one model under test never reaches a judge's slot or another model's.
+   */
+  max_output_tokens?: number;
+  /**
+   * The most output and reasoning tokens this slot's settled calls may total. Once they reach it, the slot's next paid
+   * request is refused before dispatch with E_OUTPUT_CAP: nothing is reserved, so the ledger never records a cap stop
+   * for it. A call already in flight always finishes, so the total can pass the cap by what the calls in flight at that
+   * moment go on to use, each at most its own per-call cap.
+   */
+  session_output_cap?: number;
 }
 
 export interface Binding {
@@ -336,6 +355,12 @@ export interface Meter {
   web_search_removed?: number;
   /** With ProxyOptions.cacheAwareReserve only: settled calls whose upstream cache eviction caused spent_micros > reserved max_micros. Absent before the first. */
   cache_evictions?: number;
+  /**
+   * On a slot bound with max_output_tokens or session_output_cap only: the two caps (null for the one not set), the
+   * output and reasoning tokens the slot's settled calls total, and the requests refused with E_OUTPUT_CAP. Those
+   * refusals are in refused and refusals too, and never in allowance_stops.
+   */
+  output_caps?: { max_output_tokens: number | null; session_output_cap: number | null; output_tokens: number; stops: number };
 }
 
 interface WarmCacheState {
@@ -372,6 +397,11 @@ interface Slot {
   warmCache: WarmCacheState | null;
   /** Set permanently once a warm-reserved call on this slot experiences an upstream cache eviction overrun; forces full worst-case reservation for the slot's remaining life. */
   cacheEvicted: boolean;
+  /** The slot's own per-call output cap and session output cap (BindRequest), or null. */
+  maxOutputTokens: number | null;
+  sessionOutputCap: number | null;
+  /** Output plus reasoning tokens of the slot's settled calls, the count the session output cap is held against. */
+  outputTokens: number;
 }
 
 interface CallContext {
@@ -791,10 +821,14 @@ export class MeteringProxy {
     if (request.canary !== undefined && (typeof request.canary !== "string" || !request.forbidden_markers?.includes(request.canary))) throw new Error("E_USAGE: metering proxy: bind's canary must be one of its forbidden_markers");
     if (request.voices !== undefined && (!Array.isArray(request.voices) || request.voices.some(m => typeof m !== "string" || !request.models.includes(m)))) throw new Error("E_USAGE: metering proxy: bind's voices must be a list of ids from its models");
     if (this.options.allowanceCode === "DR_ALLOWANCE_STOP" && request.forbidden_markers?.length && request.canary === undefined) throw new Error("E_USAGE: metering proxy: a decision-routing bind with forbidden_markers must name its canary");
+    if (request.max_output_tokens !== undefined && (!Number.isSafeInteger(request.max_output_tokens) || request.max_output_tokens < MIN_SLOT_MAX_OUTPUT_TOKENS)) throw new Error(`E_USAGE: metering proxy: bind's max_output_tokens must be a whole number of at least ${MIN_SLOT_MAX_OUTPUT_TOKENS}`);
+    if (request.session_output_cap !== undefined && (!Number.isSafeInteger(request.session_output_cap) || request.session_output_cap <= 0)) throw new Error("E_USAGE: metering proxy: bind's session_output_cap must be a positive whole number");
     for (const m of request.forbidden_markers ?? []) this.slotMarkers.add(m);
     const binding = { slot: `s_${randomBytes(9).toString("base64url")}`, token: `gse_${randomBytes(32).toString("base64url")}`, meter_id: `m_${randomBytes(12).toString("hex")}` };
-    this.slots.set(binding.slot, { id: binding.slot, tokenHash: hash(binding.token), cell: { ...request.cell, meter_id: binding.meter_id }, models: new Set(request.models), markers: [...(request.forbidden_markers ?? [])], deciders: new Set(request.deciders ?? []), voices: new Set(request.voices ?? []), canary: request.canary ?? null, allowanceMicros: request.allowance_micros, committedMicros: 0, inflightMicros: 0, inflightCalls: 0, slotWaiters: new Set(), calls: 0, answers: new Map(), warmCache: null, cacheEvicted: false });
-    this.meters.set(binding.meter_id, newMeter(binding.meter_id));
+    this.slots.set(binding.slot, { id: binding.slot, tokenHash: hash(binding.token), cell: { ...request.cell, meter_id: binding.meter_id }, models: new Set(request.models), markers: [...(request.forbidden_markers ?? [])], deciders: new Set(request.deciders ?? []), voices: new Set(request.voices ?? []), canary: request.canary ?? null, allowanceMicros: request.allowance_micros, committedMicros: 0, inflightMicros: 0, inflightCalls: 0, slotWaiters: new Set(), calls: 0, answers: new Map(), warmCache: null, cacheEvicted: false, maxOutputTokens: request.max_output_tokens ?? null, sessionOutputCap: request.session_output_cap ?? null, outputTokens: 0 });
+    const meter = newMeter(binding.meter_id);
+    if (request.max_output_tokens !== undefined || request.session_output_cap !== undefined) meter.output_caps = { max_output_tokens: request.max_output_tokens ?? null, session_output_cap: request.session_output_cap ?? null, output_tokens: 0, stops: 0 };
+    this.meters.set(binding.meter_id, meter);
     return binding;
   }
 
@@ -1093,12 +1127,19 @@ export class MeteringProxy {
     if (provider === "anthropic" && body.inference_geo === undefined && acceptsInferenceGeo(ctx.model)) body.inference_geo = "global";
     const listed = chatPrice(`${provider}:${ctx.model}`);
     if (provider === "openrouter" && listed) body.provider = openRouterRouting(listed);
-    const cap = o.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS;
+    if (slot.sessionOutputCap !== null && slot.outputTokens >= slot.sessionOutputCap) {
+      const m = this.meter(slot);
+      if (m.output_caps) m.output_caps.stops++;
+      return this.refuse(ctx, "E_OUTPUT_CAP", 402, `the session's output cap of ${slot.sessionOutputCap} tokens is spent: its settled calls used ${slot.outputTokens} output and reasoning tokens, so no further model request is sent`, { session_output_cap: slot.sessionOutputCap, output_tokens: slot.outputTokens });
+    }
+    const cap = slot.maxOutputTokens ?? o.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS;
+    /** A slot's own cap always clamps; the proxy's cap clamps only with clampMaxOutputTokens. */
+    const clamps = slot.maxOutputTokens !== null || o.clampMaxOutputTokens === true;
     const fields = outputFields(provider, route);
     const stated = fields.map(f => body[f]).filter((v): v is number => typeof v === "number");
     if (stated.some(v => !Number.isFinite(v) || v < 0)) return this.refuse(ctx, "E_ALLOWANCE", 400, "the request asks for an invalid output token cap");
     if (stated.some(v => v > cap)) {
-      if (o.clampMaxOutputTokens) {
+      if (clamps) {
         for (const f of fields) {
           if (typeof body[f] === "number" && (body[f] as number) > cap) body[f] = cap;
         }
@@ -1107,7 +1148,7 @@ export class MeteringProxy {
       }
     }
     if (!stated.length && fields.length) body[fields[0]!] = cap;
-    if (o.clampMaxOutputTokens && (provider === "anthropic" || route === "/v1/messages") && body.thinking && typeof body.thinking === "object" && !Array.isArray(body.thinking)) {
+    if (clamps && (provider === "anthropic" || route === "/v1/messages") && body.thinking && typeof body.thinking === "object" && !Array.isArray(body.thinking)) {
       const thinking = body.thinking as Record<string, unknown>;
       const effectiveMax = typeof body.max_tokens === "number" ? body.max_tokens : cap;
       const thinkingEnabled = thinking.type === "enabled" || typeof thinking.budget_tokens === "number";
@@ -1450,6 +1491,10 @@ export class MeteringProxy {
     }
     meter.micros += micros;
     if (outcome.kind === "unknown") meter.unknown++;
+    if (outcome.kind === "spent") {
+      ctx.slot.outputTokens += outcome.usage.output + outcome.usage.reasoning;
+      if (meter.output_caps) meter.output_caps.output_tokens = ctx.slot.outputTokens;
+    }
     const id = `${ctx.provider}:${ctx.model}`;
     meter.by_model[id] ??= { micros: 0, requests: 0 };
     meter.by_model[id].micros += micros;

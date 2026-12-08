@@ -630,6 +630,18 @@ Each entry gives the meaning, the fix, and these facts:
 | [E_VCR_MISS](#e_vcr_miss) | 2 | U20 |
 | [E_HILLCLIMB_GUARD](#e_hillclimb_guard) | 2 | U20 |
 | [E_GRADER_LOCK](#e_grader_lock) | 2 | U20 |
+| [E_OUTPUT_CAP](#e_output_cap) | 2 | U3 |
+| [E_STAGE_OPEN](#e_stage_open) | 2 | U4 |
+| [INCOMPLETE_OUTPUT_CAP](#incomplete_output_cap) | warning | U9 |
+| [INCOMPLETE_TIMEOUT](#incomplete_timeout) | warning | U9 |
+| [INCOMPLETE_PROVIDER_ERROR](#incomplete_provider_error) | warning | U9 |
+| [INCOMPLETE_JUDGE_FORMAT](#incomplete_judge_format) | warning | U9 |
+| [INCOMPLETE_PRECHECK_ERROR](#incomplete_precheck_error) | warning | U9 |
+| [INCOMPLETE_SANDBOX_ERROR](#incomplete_sandbox_error) | warning | U9 |
+| [INCOMPLETE_ARM_MISMATCH](#incomplete_arm_mismatch) | warning | U9 |
+| [AMBIGUOUS_SEND](#ambiguous_send) | warning | U9 |
+| [BUDGET_EXHAUSTED](#budget_exhausted) | warning | U9 |
+| [SKIPPED_MATH](#skipped_math) | warning | U9 |
 
 ## Exit 1: the edit lost something (FAIL)
 
@@ -5083,6 +5095,22 @@ Fix: Inspect the violation details, re-materialize the read-only grader snapshot
 
 Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
 
+### E_OUTPUT_CAP
+
+The metering proxy refused a model request because the session's slot had already settled as many output and reasoning tokens as its session output cap allows. The request before it finished whole: a stream in flight is never cut. The trial ends as incomplete:output_cap, which is not a pass, a fail or a ledger cap stop.
+
+Fix: Read the cap in the message. Raise it with --session-output-cap &lt;n> for a new run when the task needs more output, or keep it when the session ran away. Do not rerun the same cell to change its outcome.
+
+Exit 2. Side effects: None for the refused request: it never reached the provider and held nothing in the ledger. The session's earlier calls are charged. Retry safe: yes. Resumable: yes. Owner: U3.
+
+### E_STAGE_OPEN
+
+A stage of a shared budget is still open where it must not be. Either a settle named the shared budget's lease while one of its stages was open, and closing it would turn that stage's calls in flight into unknown charges; or a lease asked for a stage name that is already open on the budget.
+
+Fix: Settle each open stage first with gstack-evals ledger settle --lease &lt;stage id> (gstack-evals ledger status lists them), then settle the shared budget. For a new stage, settle the open stage of that name or give the new one another name.
+
+Exit 2. Side effects: None: no lease or stage was closed and no reservation changed. Retry safe: yes. Resumable: yes. Owner: U4.
+
 ## Exit 3: calibration failed (INCOMPLETE)
 
 ### CALIBRATION_SKILL
@@ -5566,3 +5594,83 @@ A panel voter got under 80% of the known-answer anchors right. The result and th
 Fix: Send the flag, the voter's anchor score and its failure counts to the Captain, who decides whether a dated plan change drops it.
 
 Warning. Owner: U20.
+
+### INCOMPLETE_OUTPUT_CAP
+
+A trial ended as incomplete:output_cap. The session crossed its cumulative output cap and the proxy refused its next model turn (E_OUTPUT_CAP). It is a stop sub-code: not scored, never counted as a fail, and counted once per run in the verdict's stop_subcodes.
+
+Fix: Read the session's output_caps in its trial.json. Raise --session-output-cap for a new run only when the task needs the output.
+
+Warning. Owner: U9.
+
+### INCOMPLETE_TIMEOUT
+
+A trial ended as incomplete:timeout. The trial's wall clock, or a provider request inside it, ran out before a response. It is a stop sub-code: not scored, never counted as a fail, and counted once per run in the verdict's stop_subcodes.
+
+Fix: Read the trial's host log. Raise --timeout or the task's timeout_s for a new run when the task needs the time.
+
+Warning. Owner: U9.
+
+### INCOMPLETE_PROVIDER_ERROR
+
+A trial ended as incomplete:provider_error. The provider failed the session after the proxy's bounded retries: a 429 or 5xx, an empty 200, a dropped connection or a rejected key. It is a stop sub-code: not scored, never counted as a fail, and counted once per run in the verdict's stop_subcodes.
+
+Fix: Check the provider's status and the proxy journal, then --resume &lt;out>.
+
+Warning. Owner: U9.
+
+### INCOMPLETE_JUDGE_FORMAT
+
+A trial ended as incomplete:judge_format. The judge's reply was not the one JSON object its contract asks for, and its one metered retry failed the same check, so the judgment was dropped. The verdict counts these in judge_format_drops. It is a stop sub-code: not scored, never counted as a fail, and counted once per run in the verdict's stop_subcodes.
+
+Fix: Read the redacted start of each reply in the file the trial's judge_detail.snippet names, under &lt;out>/diagnostics/. A judge that drops many replies needs another judge model or a shorter rubric.
+
+Warning. Owner: U9.
+
+### INCOMPLETE_PRECHECK_ERROR
+
+A trial ended as incomplete:precheck_error. Setup or the check runner failed before the trial had a result to grade. It is a stop sub-code: not scored, never counted as a fail, and counted once per run in the verdict's stop_subcodes.
+
+Fix: Read the trial's logs in its trial.json and fix the task's setup or check. A changed task needs --repair.
+
+Warning. Owner: U9.
+
+### INCOMPLETE_SANDBOX_ERROR
+
+A trial ended as incomplete:sandbox_error. The harness, the container or the machine left the trial with no outcome, for no reason of the model's or the provider's. It is a stop sub-code: not scored, never counted as a fail, and counted once per run in the verdict's stop_subcodes.
+
+Fix: Read the trial's host log and the trace file, then --resume &lt;out>.
+
+Warning. Owner: U9.
+
+### INCOMPLETE_ARM_MISMATCH
+
+A trial ended as incomplete:arm_mismatch. The arm that ran was not the arm the cell names, so the trial cannot be filed under it. It is a stop sub-code: not scored, never counted as a fail, and counted once per run in the verdict's stop_subcodes.
+
+Fix: Rebuild the arm, then rerun the cell with --repair, which writes a new verdict id.
+
+Warning. Owner: U9.
+
+### AMBIGUOUS_SEND
+
+A trial ended as ambiguous_send. A request was sent and the connection ended before the proxy could record how the provider answered. The call keeps its full charge, the trial halts, and nothing is resent, so no scored run is counted twice. It is a stop sub-code: not scored, never counted as a fail, and counted once per run in the verdict's stop_subcodes.
+
+Fix: Nothing to rerun on the same cell. Reconcile the charge from the provider's usage export when the amount matters.
+
+Warning. Owner: U9.
+
+### BUDGET_EXHAUSTED
+
+A trial ended as budget_exhausted. The ledger's atomic check, or the slot's allowance, refused the call before dispatch: what was spent, held by every open stage and kept for unknown sends, plus this call's worst case, would pass the cap. It is a stop sub-code: not scored, never counted as a fail, and counted once per run in the verdict's stop_subcodes.
+
+Fix: Ask the owner for a higher cap and record it with gstack-evals ledger raise and their exact words. Never retry a cap stop on the same item without one.
+
+Warning. Owner: U9.
+
+### SKIPPED_MATH
+
+A trial ended as skipped_math. A later trial of a cell was skipped on purpose after its first trial completed and was graded fail, so the cell could no longer pass every trial. Only that verified scored fail permits the skip (permitsSkippedMath). It is a stop sub-code: not scored, never counted as a fail, and counted once per run in the verdict's stop_subcodes.
+
+Fix: None needed: the cell's result was already decided. Run every trial when the per-trial rate matters.
+
+Warning. Owner: U9.

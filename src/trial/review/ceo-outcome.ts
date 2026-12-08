@@ -128,8 +128,9 @@ export const CEO_END_STATES: readonly CeoEndState[] = ["scored", "no-block", "ga
 /**
  * Section 6's end-state table. The turn cap, the allowance, a timeout or a completed session: scored with a block, else
  * no-block (readings 1 and 2; a completed session has had its follow-up turn). A CLI failure, an infra failure (the
- * provider, the proxy, the container, the evaluator, a refusal other than the allowance's), rejected credentials, a send
- * with no recorded outcome or the background deadline: scored with a block, else gap. A session the ledger item's cap
+ * provider, the proxy, the container, the evaluator, a refusal other than the allowance's, which includes a session
+ * output cap no session of this lane binds), rejected credentials, a send with no recorded outcome or the background
+ * deadline: scored with a block, else gap. A session the ledger item's cap
  * stopped is incomplete (reading 3). An unreadable transcript is a gap (reading 4). The follow-up turn's own
  * terminations read the same way (reading 10).
  */
@@ -148,6 +149,7 @@ export function endState(termination: Termination, parse: CeoParse): CeoEndState
     case "infra":
     case "credentials_rejected":
     case "unknown":
+    case "output_cap":
       return block ? "scored" : "gap";
     default: {
       const unknown: never = termination;

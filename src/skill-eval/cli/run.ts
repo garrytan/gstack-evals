@@ -9,6 +9,7 @@ import type { Io } from "../../cli.ts";
 import { fakeRecord, HOST_MODULE, type FakeScript } from "../../adapters/_fake/host.ts";
 import type { CalibrationFailure } from "../../adapters/calibration.ts";
 import { usd } from "../../runner/ledger/money.ts";
+import { stopSubcodesLine } from "../../trial/stop-codes.ts";
 import type { CalibrationResult, TrialRecord } from "../../types.ts";
 import { decide, DEFAULT_OPTIONS, rerunPlan, type Stop, type VerdictInput, type VerdictOptions } from "../verdict/gates.ts";
 import type { VerdictTask } from "../verdict/grade.ts";
@@ -72,12 +73,14 @@ export function verdictLines(v: VerdictFile, path: string): string[] {
   ];
 }
 
-/** Decides with U6's engine under the call's options (--margin), writes <out>/verdict.json and prints the summary (or the verdict with --json); returns U6's exit code. */
+/** Decides with U6's engine under the call's options (--margin), writes <out>/verdict.json and prints the summary (or the verdict with --json); returns U6's exit code. When a trial ended in a stop sub-code, one STOP_SUBCODES line (sub-code names and counts only) comes before the summary. */
 export function finishRun(run: FakeRun, context: VerdictContext, out: string, io: Io, json: boolean, options: VerdictOptions = DEFAULT_OPTIONS): number {
   const decision = decide(run.input, options);
   const verdict = buildVerdict(run.input, decision, context, options);
   const path = writeVerdict(out, verdict);
   if (run.stopped && context.spend && !json) io.out("STOP: reason=budget_exhausted spent=" + usd(run.spent) + " reserved=" + usd(context.spend.reserved) + " unknown=" + context.spend.unknown + " cap=" + usd(context.spend.cap));
+  const stopped = stopSubcodesLine(verdict.stop_subcodes);
+  if (stopped && !json) io.out(stopped);
   io.out(json ? JSON.stringify(verdict) : verdictLines(verdict, path).join("\n"));
   return decision.exit_code;
 }

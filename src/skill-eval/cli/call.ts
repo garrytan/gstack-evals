@@ -15,7 +15,9 @@ import { parseUsd } from "../../runner/ledger/money.ts";
 import type { Host } from "../../types.ts";
 import { resolveArms, type ResolvedArms } from "./arms.ts";
 import { unbuiltFlags, type ParsedFlags } from "./flags.ts";
-import { DEFAULT_POLICY, loadPolicy, providerOf, type LoadedPolicy, type PolicyProvider } from "./policy.ts";
+import { DEFAULT_POLICY, hasOutputCaps, loadPolicy, outputCapsFor, providerOf, type LoadedPolicy, type PolicyProvider } from "./policy.ts";
+import { MIN_SLOT_MAX_OUTPUT_TOKENS } from "../../runner/proxy/metering-proxy.ts";
+import { ITEM_NAME } from "../../runner/ledger/record.ts";
 import { canonical } from "./mirror.ts";
 
 /** The providers whose models each host runs: Claude Code runs Anthropic models; Codex runs OpenAI and OpenAI-compatible (OpenRouter) ones. */
@@ -62,6 +64,12 @@ export interface Call {
   json: boolean;
   runId: string;
   effective: Setting[];
+  /** --max-output-tokens: the per-request output cap of every model's sessions; null or unset leaves each model its default (outputCapsFor). */
+  maxOutputTokens?: number | null;
+  /** --session-output-cap: the cumulative output cap of every model's sessions; null or unset leaves each model its default. */
+  sessionOutputCap?: number | null;
+  /** --stage: the run is this named stage of the line item's shared budget; null or unset leases the item for the run alone. */
+  stage?: string | null;
 }
 
 export type CallError = { code: "E_USAGE" | "E_LOOSE_GSTACK" | "E_MODEL_POLICY"; message: string; fix?: string };
@@ -125,6 +133,12 @@ export function resolveCall(parsed: ParsedFlags, env: Env = process.env, home = 
   const timeoutS = (v.get("--timeout") as number | undefined) ?? 600;
   const isolation = ((v.get("--isolation") as string | undefined) ?? "docker") as "docker" | "process";
   const item = (v.get("--item") as string | undefined) ?? null;
+  const maxOutputTokens = (v.get("--max-output-tokens") as number | undefined) ?? null;
+  const sessionOutputCap = (v.get("--session-output-cap") as number | undefined) ?? null;
+  if (maxOutputTokens !== null && maxOutputTokens < MIN_SLOT_MAX_OUTPUT_TOKENS) return usage("--max-output-tokens must be at least " + MIN_SLOT_MAX_OUTPUT_TOKENS + ": below it a reasoning model can answer with no content, having spent the whole cap thinking");
+  const stage = (v.get("--stage") as string | undefined) ?? null;
+  if (stage !== null && !ITEM_NAME.test(stage)) return usage("--stage names a stage in lowercase letters, digits, dots, hyphens and underscores, such as smoke or pilot");
+  if (stage !== null && item === null) return usage("--stage names a stage of a line item's shared budget; give the item with --item");
   const ledger = ledgerPath(parsed.from.get("--ledger") === "flag" ? (v.get("--ledger") as string) : undefined, env, home);
   const record = recordPath(parsed.from.get("--ledger-record") === "flag" ? (v.get("--ledger-record") as string) : undefined, env, home);
   const runId = newRunId(arms.skill?.name ?? basename(dirname(tasks)));
@@ -150,8 +164,16 @@ export function resolveCall(parsed: ParsedFlags, env: Env = process.env, home = 
   set("parallel", String(parallel), from("--parallel", "default: min(4, available parallelism)"));
   set("timeout", timeoutS + " s per session; a sidecar timeout_s overrides it per task", from("--timeout"));
   set("margin", v.has("--margin") ? v.get("--margin") + " points" : "none (no non-inferiority claim)", from("--margin"));
+  for (const model of models) {
+    const caps = outputCapsFor(model, { maxOutputTokens, sessionOutputCap });
+    const source = (flag: string, given: number | null) => (given !== null ? "flag" : "the default for " + model + "; " + flag + " changes it");
+    if (!hasOutputCaps(caps)) continue;
+    if (caps.max_output_tokens !== null) set("output cap", caps.max_output_tokens + " per request of a " + model + " session", source("--max-output-tokens", maxOutputTokens));
+    if (caps.session_output_cap !== null) set("session cap", caps.session_output_cap + " output and reasoning tokens per " + model + " session", source("--session-output-cap", sessionOutputCap));
+  }
   set("spend cap", capText === undefined ? "none" : "$" + capText, from("--spend-cap"));
   set("line item", item ?? "none", from("--item"));
+  if (stage !== null) set("stage", stage + " of the shared budget on line item " + item, from("--stage"));
   set("ledger", ledger.path, ledger.rule);
   set("ledger record", record.path, record.rule);
   set("out", out.path, out.rule === "--out" ? "flag" : "default: " + out.rule);
@@ -185,6 +207,9 @@ export function resolveCall(parsed: ParsedFlags, env: Env = process.env, home = 
     json: v.has("--json"),
     runId,
     effective,
+    maxOutputTokens,
+    sessionOutputCap,
+    stage,
   };
 }
 

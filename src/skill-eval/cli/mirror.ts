@@ -1,9 +1,9 @@
 // --mirror (U10): a copy of a run's verdict and receipts that is safe to publish. It copies only the top-level records
 // in MIRROR_FILES (verdict.json, calibration.json, run.json, progress.json and the cells, adjudication and usersim
-// journals) and nothing under runs/, judge/, calibration/ or proxy/, where the transcripts, work dirs, homes and the
-// proxy journal live. Each JSON value is scrubbed before it is written:
-// - A key on SCRUB_KEYS loses its value (an array becomes [], anything else null): transcript text, machine paths, and
-//   meter, lease and container ids.
+// journals) and nothing under runs/, judge/, calibration/, proxy/ or diagnostics/, where the transcripts, work dirs,
+// homes, the proxy journal and the starts of dropped judge replies live. Each JSON value is scrubbed before it is written:
+// - A key on SCRUB_KEYS loses its value (an array becomes [], anything else null): transcript text, a judge's reason
+//   and quotes, machine paths, and meter, lease and container ids.
 // - In every other string, the out dir and each root the caller names become <out> or <path>, any other absolute path
 //   becomes <path> (an API route under /v1/ stays), and a meter id becomes <meter>.
 // - A journal line that does not parse is dropped, not copied.
@@ -21,6 +21,7 @@ export const MIRROR_FILES = ["verdict.json", "calibration.json", "run.json", "pr
 /** Keys whose values a mirror drops, and what each holds. */
 export const SCRUB_KEYS: Readonly<Record<string, string>> = {
   turns: "transcript text",
+  judge_detail: "the judge's reason, its quotes from the transcript and the start of a dropped reply",
   dir: "a machine path",
   ledger: "a machine path",
   ledger_record: "a machine path",

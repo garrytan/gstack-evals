@@ -82,7 +82,11 @@ export interface ChatPrice extends TokenPrices {
  */
 export const OPENROUTER_MODELS: Record<string, ChatPrice> = {
   // OpenRouter's models API (https://openrouter.ai/api/v1/models), read 2026-10-30: $0.10 input, $1 output, $0.003 cache read.
-  "particle-ai/particle-1": { input: 0.1, output: 1, cache_read: 0.003, providers: ["particle-ai"] },
+  // The row's own rates stand for every call before 2026-12-08T00:00:00Z. OpenRouter's endpoints API
+  // (https://openrouter.ai/api/v1/models/particle-ai/particle-1/endpoints), read 2026-12-08T00:11Z, lists its one endpoint
+  // (particle-ai/us) at $0.07 input, $0.50 output and $0.03 cache read, with no cache-write or image price, so the schedule
+  // entry carries those three rates from that date on.
+  "particle-ai/particle-1": { input: 0.1, output: 1, cache_read: 0.003, providers: ["particle-ai"], schedule: [{ from: "2026-12-08T00:00:00Z", price: { input: 0.07, output: 0.5, cache_read: 0.03 } }] },
   // inference.net, a zero-retention host that serves it at fp8, at its price on OpenRouter's endpoints list for this model, read
   // 2026-10-31: $0.08 input, $0.55 output, $0.008 cache read. DeepSeek's own endpoint may train on prompts, so data_collection deny
   // leaves it no route; the rung runs on a third-party fp8 host instead (GST-575, the Captain's option B).
@@ -113,7 +117,12 @@ export const OPENROUTER_MODELS: Record<string, ChatPrice> = {
   // write and an image price of 0.000002, the same as Argon's row. Pinned to google-vertex like Argon; max_price at $2 and
   // $10 leaves out the dearer google-vertex/us, eu and priority endpoints ($2.20 and $3.60 input), and the image price is
   // carried for the reason Argon's comment gives.
-  "google/gemini-4-carbon": { input: 2, output: 10, cache_read: 0.1, cache_write: 0.1875, providers: ["google-vertex"], image: 0.000002 },
+  // The row's own rates stand for every call before 2026-12-08T00:00:00Z. The same endpoints API, read 2026-12-08T00:11Z,
+  // lists google-vertex/global at $4 input, $20 output, $0.20 cache read, $0.375 cache write and an image price of
+  // 0.000004. A schedule entry replaces the whole rate set, so it names the cache-write rate and the image price too: an
+  // entry without the image price would send max_price.image at 0, which OpenRouter's max-price filter answers with a 404
+  // (Argon's comment above). max_price at $4 and $20 still leaves out the priority endpoints ($7.20 and $36).
+  "google/gemini-4-carbon": { input: 2, output: 10, cache_read: 0.1, cache_write: 0.1875, providers: ["google-vertex"], image: 0.000002, schedule: [{ from: "2026-12-08T00:00:00Z", price: { input: 4, output: 20, cache_read: 0.2, cache_write: 0.375, image: 0.000004 } }] },
   // Gemini 4 Neon, a member of the R131 judge-check panel (wiki/README.md, Eval plans and results). OpenRouter's endpoints API
   // (https://openrouter.ai/api/v1/models/google/gemini-4-neon/endpoints), read 2026-11-29T22:14Z, lists Google Vertex
   // (google-vertex/global) at $3 input, $15 output, $0.15 cache read, $0.0833 cache write (rounded up here to $0.0834) and an

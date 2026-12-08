@@ -2,6 +2,12 @@
 // records a line item's cap with the owner's words. A run leases the item: the first lease binds the item to that run,
 // and a new lease waits until the previous one is settled or reconciled. The local ledger holds a lease's calls against
 // its amount, and the lease closes into the approval record. Nothing here releases an allowance whose spend is unknown.
+//
+// Several invocations can spend from one item as named stages of a shared budget (LeaseRequest.stage). The first stage
+// leases everything the item has left as the shared budget, in the record, under the run id sharedRun(item). Every stage
+// after it, in the same process or another, attaches to that lease. A stage's plan is admitted and its calls are held in
+// this machine's local ledger, which is the tier with a lock. A stage settles alone and writes nothing to the record;
+// the budget's lease closes into the record once, when it is settled with no stage open.
 import { createHash, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { hostname } from "node:os";
@@ -130,7 +136,16 @@ export interface LeaseRequest {
   requireAdmission?: RequireAdmission;
   /** Receives a warning, such as RIG_UNPROVEN on a warn item, without stopping the lease. */
   warn?: (code: ReasonCode, message: string) => void;
+  /**
+   * Names this lease as one stage of the item's shared budget, such as smoke or pilot. amount_micros is then the
+   * stage's plan, by default everything the budget has left, and the returned lease's id is the stage's. Needs a local
+   * ledger, and takes no holder, beside or machine_id: a shared budget lives on one machine.
+   */
+  stage?: string;
 }
+
+/** The run id a line item's shared budget is leased under in the record. */
+export const sharedRun = (item: string): string => "shared:" + item;
 
 /**
  * The seam U20 fills (GSTA-8, decision 3): runs before a lease is written and returns why the lease is not admitted,
@@ -146,6 +161,53 @@ export type RequireAdmission = (record: string, lease: LeaseFile) => string | nu
  * lease's expiry, so a lease whose expiry passes before it is written is refused with E_ENVELOPE_LATE.
  */
 export function openLease(record: string, local: LocalLedger | null, req: LeaseRequest): Lease {
+  return toLease(req.stage === undefined ? leaseItem(record, local, req, false) : openStage(record, local, req), "open");
+}
+
+/**
+ * Opens one stage of the item's shared budget. It attaches to the item's open shared lease, or leases the budget first
+ * when the item has none: two first stages at the same moment race for the lease's slot in the record, and the one that
+ * loses attaches to the winner's. On an item with an admission mode, the budget's admission record is checked at every
+ * stage. The stage's own admission against the budget is LocalLedger.openStage's one transaction.
+ */
+function openStage(record: string, local: LocalLedger | null, req: LeaseRequest): LeaseFile {
+  const stage = req.stage!;
+  if (local === null) throw new LedgerError("E_USAGE", "a stage of a shared budget is held in this machine's local ledger, so it cannot be exported; lease it with --ledger");
+  if (req.holder !== undefined || req.beside !== undefined) throw new LedgerError("E_USAGE", "a stage of a shared budget takes no holder and opens beside no lease");
+  if (req.machine_id !== undefined && req.machine_id !== machineId()) throw new LedgerError("E_USAGE", "a shared budget lives on one machine, so a stage cannot be leased for machine " + req.machine_id);
+  if (!ITEM_NAME.test(stage)) throw new LedgerError("E_USAGE", "a stage name is lowercase letters, digits, dots, hyphens and underscores, such as smoke or pilot, not " + JSON.stringify(stage));
+  if (req.amount_micros !== undefined && (!isMicros(req.amount_micros) || req.amount_micros === 0)) throw new LedgerError("CAP_STOP", "stage " + stage + " of line item " + req.item + " asks for " + String(req.amount_micros) + ", which is not a positive amount of dollars");
+  const run = sharedRun(req.item);
+  for (let attempt = 0; ; attempt++) {
+    const state = read(record, req.item);
+    const open = state.leases.filter((l) => l.close === null).map((l) => l.lease);
+    let budget = open.length === 1 && open[0]!.shared ? open[0]! : null;
+    if (budget) {
+      const stop = capStopRefusal(state);
+      if (stop) throw stop;
+      if (budget.machine_id !== machineId()) throw new LedgerError("E_LEASE_UNSETTLED", "the shared budget " + budget.lease_id + " of line item " + req.item + " is held on machine " + budget.machine_id + "; run its stages there, or settle it there before leasing here");
+      const unproven = state.admission && (req.requireAdmission ?? rigAdmission())(record, budget);
+      if (unproven && state.admission === "required") throw new LedgerError("E_RIG_UNPROVEN", "line item " + req.item + " requires admission: " + unproven);
+      if (unproven) req.warn?.("RIG_UNPROVEN", "line item " + req.item + " leased without admission: " + unproven);
+    } else {
+      const left = (state.cap_micros ?? 0) - state.committed_micros;
+      if (state.cap_micros !== null && req.amount_micros !== undefined && req.amount_micros > left) {
+        throw new LedgerError("CAP_STOP", "line item " + req.item + " has " + usd(Math.max(left, 0)) + " left of its " + usd(state.cap_micros) + " cap (" + usd(state.committed_micros) + " committed); stage " + stage + " asks for " + usd(req.amount_micros));
+      }
+      try {
+        budget = leaseItem(record, local, { item: req.item, run_id: run, ...(req.ttl_ms !== undefined ? { ttl_ms: req.ttl_ms } : {}), ...(req.now ? { now: req.now } : {}), ...(req.requireAdmission ? { requireAdmission: req.requireAdmission } : {}), ...(req.warn ? { warn: req.warn } : {}) }, true);
+      } catch (error) {
+        const raced = error instanceof LedgerError && error.code === "E_LEASE_UNSETTLED" && attempt < 2 && read(record, req.item).leases.some((l) => l.close === null && l.lease.shared);
+        if (raced) continue;
+        throw error;
+      }
+    }
+    return local.openStage(budget, { stage, run_id: req.run_id, ...(req.amount_micros !== undefined ? { plan_micros: req.amount_micros } : {}) });
+  }
+}
+
+/** Leases a line item in the record and the local ledger: a run's own lease, or with shared the item's shared budget. */
+function leaseItem(record: string, local: LocalLedger | null, req: LeaseRequest, shared: boolean): LeaseFile {
   if (req.holder !== undefined && !isHolder(req.holder)) throw new LedgerError("E_USAGE", "a lease's holder names its run directory's absolute path and a launch nonce");
   const state = read(record, req.item);
   admit(record, state, req.run_id, req.beside);
@@ -171,6 +233,7 @@ export function openLease(record: string, local: LocalLedger | null, req: LeaseR
     machine_id: req.machine_id ?? machineId(),
     ...(req.holder ? { holder: req.holder } : {}),
     ...(req.beside !== undefined ? { beside: req.beside } : {}),
+    ...(shared ? { shared: true as const } : {}),
     reserved_micros: amount,
     expires_at: new Date(now.getTime() + ttl).toISOString(),
     created_at: now.toISOString(),
@@ -203,7 +266,7 @@ export function openLease(record: string, local: LocalLedger | null, req: LeaseR
       throw new LedgerError("E_LEASE_UNSETTLED", "lease " + file.lease_id + " is in the approval record, but the local ledger " + local!.path + " failed while adding it (" + (error as Error).message + "); settle it on this machine once its ledger works, or the owner reconciles it after it expires at " + file.expires_at);
     }
   }
-  return toLease(file, "open");
+  return file;
 }
 
 const itemOf = (lease_id: string) => lease_id.replace(/\.\d{4}\.[0-9a-f]{6}$/, "");
@@ -265,6 +328,12 @@ export function recordedStop(record: string, lease_id: string): string | undefin
  * yet, given here or kept in this ledger, is then written as the lease's stop record, which refuses every new lease.
  */
 export function settleLease(record: string | null, local: LocalLedger, lease_id: string, warn?: (code: ReasonCode, message: string) => void, cap_stop?: string): CloseFile {
+  if (local.stageBudget(lease_id) !== null) {
+    const close = local.stageClose(lease_id, cap_stop);
+    warnOverspent(local.getLease(lease_id)!.file, close, warn);
+    local.markClosed(lease_id, "settled");
+    return close;
+  }
   let scope = cap_stop;
   if (record !== null) {
     const { state, lease, close: prior } = findLease(record, lease_id);

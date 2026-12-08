@@ -1,6 +1,12 @@
 // The local ledger, the machine-local tier: a SQLite file that holds one lease's calls against its amount. Every reserve
 // and settle is one BEGIN IMMEDIATE transaction, so processes that share the file serialize on SQLite's lock. It is
 // refused on a network or FUSE mount (E_LEDGER_PATH), where that lock does not hold.
+//
+// A shared budget (a lease file with shared: true) holds no call itself. Named stages spend from it: each stage is a
+// row here with its own lease id and its own plan, admitted by openStage in one BEGIN IMMEDIATE transaction that keeps
+// what closed stages spent and held as unknown, plus every open stage's plan, plus the new plan, at or under the
+// budget. A stage closes alone (stageClose on its id): its reserved calls turn unknown and keep their charge, and no
+// other stage and no record file is touched. The budget's own close sums its stages' closes and waits for all of them.
 import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync } from "node:fs";
@@ -20,6 +26,10 @@ CREATE TABLE IF NOT EXISTS reservations (
   cell TEXT NOT NULL, max_micros INTEGER NOT NULL, state TEXT NOT NULL, spent_micros INTEGER, usage TEXT, created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS reservations_lease ON reservations (lease_id, state);
 CREATE TABLE IF NOT EXISTS stops (lease_id TEXT PRIMARY KEY, scope TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS stages (
+  stage_id TEXT PRIMARY KEY REFERENCES leases (lease_id), budget_lease_id TEXT NOT NULL REFERENCES leases (lease_id),
+  stage TEXT NOT NULL, run_id TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS stages_budget ON stages (budget_lease_id);
 CREATE TABLE IF NOT EXISTS releases (
   reservation_id TEXT PRIMARY KEY REFERENCES reservations (reservation_id), idempotency_key TEXT NOT NULL, lease_id TEXT NOT NULL,
   generation_id TEXT NOT NULL, record_sha256 TEXT NOT NULL, prior_state TEXT NOT NULL, prior_spent_micros INTEGER, prior_usage TEXT,
@@ -43,10 +53,32 @@ export interface LocalLease {
   close: CloseFile | null;
 }
 
+/** One named stage of a shared budget, as this ledger holds it. */
+export interface LocalStage {
+  stage_id: string;
+  budget_lease_id: string;
+  stage: string;
+  run_id: string;
+  /** The stage's plan: the most its calls may hold. */
+  plan_micros: number;
+  state: LocalLease["state"];
+  /** What the stage counts against the budget: its close's spend and unknown charge once closed, else its plan, or what it holds when a call billed above its reservation took it past the plan. */
+  committed_micros: number;
+  close: CloseFile | null;
+}
+
+export interface StageRequest {
+  stage: string;
+  run_id: string;
+  /** The stage's plan, in micro-dollars; defaults to everything the budget has left. */
+  plan_micros?: number;
+}
+
 /** JSON with sorted keys, so equal cells and usages compare equal as text. */
 const flat = (value: object) => JSON.stringify(Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1))));
 const refuse = (code: ReasonCode, message: string): LedgerReply => ({ ok: false, code, message });
 const USAGE_KEYS = ["input", "output", "reasoning", "cache_read", "cache_write"] as const;
+const STAGE_NAME = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const isCount = (n: unknown) => Number.isSafeInteger(n) && (n as number) >= 0;
 const outcomeText = (r: Pick<Row, "state" | "spent_micros">) => (r.state === "settled" ? "spent " + usd(r.spent_micros ?? 0) : r.state);
 
@@ -107,6 +139,59 @@ export class LocalLedger implements ReservationLedger {
     return row && { file: JSON.parse(row.file), state: row.state, close: row.close === null ? null : JSON.parse(row.close) };
   }
 
+  /** The shared budget a stage id spends from, or null when the id is not a stage in this ledger. */
+  stageBudget(stage_id: string): string | null {
+    return (this.db.query("SELECT budget_lease_id FROM stages WHERE stage_id = ?").get(stage_id) as { budget_lease_id: string } | null)?.budget_lease_id ?? null;
+  }
+
+  /** Every stage of a shared budget, in the order they were opened. */
+  stages(budget_lease_id: string): LocalStage[] {
+    const rows = this.db.query("SELECT stage_id, stage, run_id FROM stages WHERE budget_lease_id = ? ORDER BY rowid").all(budget_lease_id) as { stage_id: string; stage: string; run_id: string }[];
+    return rows.map((r) => {
+      const lease = this.getLease(r.stage_id)!;
+      const committed = lease.close ? lease.close.spent_micros + lease.close.unknown_micros : Math.max(lease.file.reserved_micros, this.held(r.stage_id));
+      return { stage_id: r.stage_id, budget_lease_id, stage: r.stage, run_id: r.run_id, plan_micros: lease.file.reserved_micros, state: lease.state, committed_micros: committed, close: lease.close };
+    });
+  }
+
+  /**
+   * Opens a named stage of a shared budget, holding the budget's lease file here first when this ledger does not yet.
+   * The whole admission is one BEGIN IMMEDIATE transaction, so two processes that ask for the last of the budget at the
+   * same moment serialize on SQLite's lock and one of them is refused. The check is
+   *   closed stages' spend and unknown charge + every open stage's plan + this plan <= the budget's amount,
+   * so a stage that crashed keeps its whole plan until it is settled, and a settled stage gives back only what it
+   * neither spent nor holds as unknown. A stage name is open at most once on a budget (E_STAGE_OPEN). After any stage
+   * closed on a cap stop no new stage is admitted: a cap stop is not retried. The stage's lease id is
+   * <budget lease id>+<stage>.<n>, and calls reserve against it like any lease.
+   */
+  openStage(budget: LeaseFile, req: StageRequest): LeaseFile {
+    if (budget.shared !== true) throw new LedgerError("E_USAGE", "lease " + budget.lease_id + " is not a shared budget, so it takes no stage");
+    if (!STAGE_NAME.test(req.stage)) throw new LedgerError("E_USAGE", "a stage name is lowercase letters, digits, dots, hyphens and underscores, such as smoke or pilot, not " + JSON.stringify(req.stage));
+    if (req.plan_micros !== undefined && (!isMicros(req.plan_micros) || req.plan_micros === 0)) throw new LedgerError("E_USAGE", "a stage's plan must be a positive amount of dollars");
+    return this.tx(() => {
+      this.addLease(budget);
+      const held = this.getLease(budget.lease_id)!;
+      if (held.state !== "open") throw new LedgerError("E_LEASE_CLOSED", "shared budget " + budget.lease_id + " is " + held.state + " in the local ledger " + this.path + ", so it takes no new stage");
+      const now = this.now();
+      if (now >= new Date(budget.expires_at)) throw new LedgerError("E_LEASE_CLOSED", "shared budget " + budget.lease_id + " expired at " + budget.expires_at + "; settle its stages and the budget, then lease again");
+      const stages = this.stages(budget.lease_id);
+      const open = stages.find((s) => s.state === "open" && s.stage === req.stage);
+      if (open) throw new LedgerError("E_STAGE_OPEN", "stage " + req.stage + " of shared budget " + budget.lease_id + " is still open as " + open.stage_id + " (run " + open.run_id + ", " + usd(open.plan_micros) + "); settle it with gstack-evals ledger settle --lease " + open.stage_id + ", or give this stage another name");
+      const stopped = stages.find((s) => s.close?.cap_stop);
+      if (stopped) throw new LedgerError("CAP_STOP", "stage " + stopped.stage_id + " of shared budget " + budget.lease_id + " closed on a cap stop (scope " + stopped.close!.cap_stop + "); a cap stop is not retried, so no new stage is admitted on it");
+      const committed = stages.reduce((sum, s) => sum + s.committed_micros, 0);
+      const left = budget.reserved_micros - committed;
+      const plan = req.plan_micros ?? left;
+      if (plan <= 0 || plan > left) {
+        throw new LedgerError("CAP_STOP", "shared budget " + budget.lease_id + " has " + usd(Math.max(left, 0)) + " left of " + usd(budget.reserved_micros) + " (" + usd(committed) + " spent, held as unknown or planned by its open stages); stage " + req.stage + " asks for " + usd(Math.max(plan, 0)));
+      }
+      const file: LeaseFile = { schema: 1, kind: "lease", item: budget.item, seq: budget.seq, lease_id: budget.lease_id + "+" + req.stage + "." + (stages.length + 1), run_id: req.run_id, machine_id: budget.machine_id, reserved_micros: plan, expires_at: budget.expires_at, created_at: now.toISOString() };
+      this.db.run("INSERT INTO leases (lease_id, file, state) VALUES (?, ?, 'open')", [file.lease_id, JSON.stringify(file)]);
+      this.db.run("INSERT INTO stages (stage_id, budget_lease_id, stage, run_id, created_at) VALUES (?, ?, ?, ?, ?)", [file.lease_id, budget.lease_id, req.stage, req.run_id, file.created_at]);
+      return file;
+    });
+  }
+
   /** Spend that counts against the lease: settled calls at their cost, the rest at their full reservation. */
   held(lease_id: string): number {
     const row = this.db.query("SELECT COALESCE(SUM(CASE WHEN state = 'settled' THEN spent_micros ELSE max_micros END), 0) AS held FROM reservations WHERE lease_id = ?").get(lease_id) as { held: number };
@@ -149,6 +234,7 @@ export class LocalLedger implements ReservationLedger {
       const lease = this.getLease(lease_id);
       if (!lease) return refuse("E_LEDGER_MISSING", "no lease " + lease_id + " in the local ledger " + this.path + "; the run leases its line item before it spends");
       if (lease.state !== "open") return refuse("E_LEASE_CLOSED", "lease " + lease_id + " is " + lease.state);
+      if (lease.file.shared) return refuse("E_USAGE", "lease " + lease_id + " is a shared budget, which holds no call itself; a call spends from one of its stages");
       if (this.now() >= new Date(lease.file.expires_at)) return refuse("E_LEASE_CLOSED", "lease " + lease_id + " expired at " + lease.file.expires_at);
       const held = this.held(lease_id);
       if (held + max_micros > lease.file.reserved_micros) {
@@ -204,6 +290,18 @@ export class LocalLedger implements ReservationLedger {
         const stopped: CloseFile = { ...lease.close, cap_stop };
         this.db.run("UPDATE leases SET close = ? WHERE lease_id = ?", [JSON.stringify(stopped), lease_id]);
         return stopped;
+      }
+      if (lease.file.shared) {
+        const stages = this.stages(lease_id);
+        const open = stages.filter((s) => s.close === null);
+        if (open.length) throw new LedgerError("E_STAGE_OPEN", "shared budget " + lease_id + " still has " + open.length + " open stage" + (open.length === 1 ? "" : "s") + " (" + open.map((s) => s.stage_id).join(", ") + "); settle each with gstack-evals ledger settle --lease <stage id>, then settle the budget");
+        const usage: TokenUsage = { input: 0, output: 0, reasoning: 0, cache_read: 0, cache_write: 0 };
+        for (const s of stages) for (const k of USAGE_KEYS) usage[k] += s.close!.usage?.[k] ?? 0;
+        const scope = cap_stop ?? stages.find((s) => s.close!.cap_stop)?.close!.cap_stop;
+        const sum = (pick: (c: CloseFile) => number) => stages.reduce((total, s) => total + pick(s.close!), 0);
+        const close: CloseFile = { schema: 1, kind: "close", item: lease.file.item, seq: lease.file.seq, lease_id, how: "settled", spent_micros: sum((c) => c.spent_micros), unknown_micros: sum((c) => c.unknown_micros), unknown_calls: sum((c) => c.unknown_calls), usage, closed_at: this.now().toISOString(), ...(scope ? { cap_stop: scope } : {}) };
+        this.db.run("UPDATE leases SET state = 'closing', close = ? WHERE lease_id = ?", [JSON.stringify(close), lease_id]);
+        return close;
       }
       this.db.run("UPDATE reservations SET state = 'unknown' WHERE lease_id = ? AND state = 'reserved'", [lease_id]);
       const rows = this.db.query("SELECT * FROM reservations WHERE lease_id = ?").all(lease_id) as Row[];

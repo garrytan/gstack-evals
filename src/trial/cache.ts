@@ -6,6 +6,10 @@
 // the passthrough env values (hashed) and policy. A resumed or reused session whose key differs refuses before any spend
 // (E_CACHE_STALE), names the parts that changed, and points at --repair.
 //
+// One part is optional: output_caps, the per-call and session output caps of the session's proxy slot. It joins the key
+// only for a session that runs under a cap, so a key for a session with none is the same bytes it was before caps
+// existed. A capped session and an uncapped one of the same cell never share a key.
+//
 // The judge is not in the session key, because the agent never sees it. A judgment has its own key (judgeKey): the judge
 // model, the rubric and the judge's code. A changed judge key judges the cached session again and never reruns it.
 //
@@ -20,12 +24,15 @@ export const SESSION_KEY_PARTS = [
   "arm_tree", "task", "sidecar_entry", "fixture_tree", "verifier", "image_digest", "recipe", "model", "host_version", "adapter_sha256", "isolation", "timeout_s", "env_values", "policy",
 ] as const;
 export type SessionKeyPart = (typeof SESSION_KEY_PARTS)[number];
-export type SessionKeyInput = Record<SessionKeyPart, unknown>;
+/** Parts a key holds only when the session has them (see the header). */
+export const OPTIONAL_SESSION_KEY_PARTS = ["output_caps"] as const;
+export type OptionalSessionKeyPart = (typeof OPTIONAL_SESSION_KEY_PARTS)[number];
+export type SessionKeyInput = Record<SessionKeyPart, unknown> & Partial<Record<OptionalSessionKeyPart, unknown>>;
 
 export interface SessionKey {
   sha256: string;
   /** Each part's own sha256, so a mismatch can name what changed. */
-  parts: Record<SessionKeyPart, string>;
+  parts: Record<SessionKeyPart, string> & Partial<Record<OptionalSessionKeyPart, string>>;
 }
 
 const sha = (text: string | Buffer) => createHash("sha256").update(text).digest("hex");
@@ -38,8 +45,10 @@ export function canonical(value: unknown): string {
 }
 
 export function sessionKey(input: SessionKeyInput): SessionKey {
-  const parts = Object.fromEntries(SESSION_KEY_PARTS.map((name) => [name, sha(canonical(input[name]))])) as Record<SessionKeyPart, string>;
-  return { sha256: sha(SESSION_KEY_PARTS.map((name) => name + "=" + parts[name]).join("\n")), parts };
+  const parts: SessionKey["parts"] = Object.fromEntries(SESSION_KEY_PARTS.map((name) => [name, sha(canonical(input[name]))])) as Record<SessionKeyPart, string>;
+  const optional = OPTIONAL_SESSION_KEY_PARTS.filter((name) => input[name] !== undefined && input[name] !== null);
+  for (const name of optional) parts[name] = sha(canonical(input[name]));
+  return { sha256: sha([...SESSION_KEY_PARTS, ...optional].map((name) => name + "=" + parts[name]).join("\n")), parts };
 }
 
 /** A judgment's key: the judge model, the task's rubric and the sha256 of the judge's code. */
@@ -49,8 +58,8 @@ export const judgeKey = (input: { model: string; rubric: string; code: string })
 export const envValuesHash = (declared: readonly string[], source: Record<string, string | undefined>): string => sha(canonical(Object.fromEntries([...declared].sort().map((n) => [n, source[n] ?? null]))));
 
 /** The parts whose hashes differ between a stored key and the current one. */
-export function staleParts(stored: SessionKey, current: SessionKey): SessionKeyPart[] {
-  return SESSION_KEY_PARTS.filter((name) => stored.parts?.[name] !== current.parts[name]);
+export function staleParts(stored: SessionKey, current: SessionKey): (SessionKeyPart | OptionalSessionKeyPart)[] {
+  return [...SESSION_KEY_PARTS, ...OPTIONAL_SESSION_KEY_PARTS].filter((name) => stored.parts?.[name] !== current.parts[name]);
 }
 
 export interface CacheStop {
@@ -60,7 +69,7 @@ export interface CacheStop {
 }
 
 /** E_CACHE_STALE for one cell, naming the parts that changed. */
-export function cacheStale(cell: string, changed: readonly SessionKeyPart[]): CacheStop {
+export function cacheStale(cell: string, changed: readonly (SessionKeyPart | OptionalSessionKeyPart)[]): CacheStop {
   return {
     code: "E_CACHE_STALE",
     message: cell + ": the cached session's key no longer matches; changed: " + changed.join(", "),

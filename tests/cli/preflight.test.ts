@@ -85,7 +85,10 @@ describe("preflight on gstack's learn tasks", () => {
     }
     const dry = await run(["--arms", "before=" + repo.skill + ",after=" + repo.skill + ",none", "--tasks", repo.tasks, "--host", "claude", "--model", "google/gemini-4-neon", "--dry-run"], {}, "run");
     expect(dry.code).toBe(0);
-    expect(dry.out).toContain("sessions google/gemini-4-neon     120 x $5.28 = $633.60");
+    // 1.6M input at $3 and 108,672 output at $15 per session: Neon's 80,000-token session output cap plus one request's 28,672, so the allowance never stops a session before its output cap does.
+    expect(dry.out).toContain("sessions google/gemini-4-neon     120 x $6.43008 = $771.6096  (google/gemini-4-neon: 1600k input + 108.672k output tokens at list price)");
+    expect(dry.out).toContain("output cap     28672 per request of a google/gemini-4-neon session (the default for google/gemini-4-neon; --max-output-tokens changes it)");
+    expect(dry.out).toContain("session cap    80000 output and reasoning tokens per google/gemini-4-neon session (the default for google/gemini-4-neon; --session-output-cap changes it)");
     expect(dry.out).toContain("judge model    claude-opus-5-5");
 
     const carbonJudgesNeon = await run(args("claude", "google/gemini-4-neon", ["--judge-model", "google/gemini-4-carbon"]));
@@ -127,10 +130,11 @@ describe("preflight on gstack's learn tasks", () => {
     }
 
     // Neon-first multi-model order fails safe without --judge-model (default openrouter judge is Opus 5.5) and passes with a third-family judge.
+    // One arm-balanced round of the pair is $538.80 at the session allowance, now that a Neon session's allowance covers its output cap, so the cap is $600 on an item approved for that much.
     const neonFirstNoJudge = await run(args("claude", "google/gemini-4-neon,claude-opus-5-5"));
     expect(neonFirstNoJudge.code).toBe(2);
     expect(neonFirstNoJudge.err).toContain("E_MODEL_POLICY claude-opus-5-5 as the judge: judges come from another model family than the models under test");
-    const neonFirstWithAstra = args("claude", "google/gemini-4-neon,claude-opus-5-5", ["--judge-model", "gpt-6.2-astra"]).map((a, i, all) => (all[i - 1] === "--spend-cap" ? "500" : a));
+    const neonFirstWithAstra = args("claude", "google/gemini-4-neon,claude-opus-5-5", ["--judge-model", "gpt-6.2-astra"]).map((a, i, all) => (all[i - 1] === "--spend-cap" ? "600" : all[i - 1] === "--ledger-record" ? approvalRecord("learn-fake", 600) : a));
     expect((await run(neonFirstWithAstra)).code).toBe(0);
   });
 

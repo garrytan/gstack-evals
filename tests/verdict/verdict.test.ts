@@ -102,7 +102,7 @@ describe("verdict.json", () => {
     const v = run(metered(grid("opus", plan("111"))));
     expect(Object.keys(v)).toEqual(schema.required);
     expect(Object.keys(schema.properties)).toEqual(schema.required);
-    expect(schema.$comment).toStartWith("Version 1.1.0 (semver).");
+    expect(schema.$comment).toStartWith("Version 1.2.0 (semver).");
   });
 
   // The U6 brief's decision 3: the rig block is reserved for U20, which fills it with the recipe hash.

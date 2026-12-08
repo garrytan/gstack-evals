@@ -81,7 +81,8 @@ describe("the post's dry run", () => {
     copyFileSync(join(POST, "dryrun.ts.txt"), join(B, "dryrun.ts"));
     copyFileSync(SCORER, join(B, "ceo-rule.ts"));
     for (const f of readdirSync(B)) if (/^(README\.md|dryrun\.txt|dryrun-merged\.txt|ceo-rule\.ts\.txt|dryrun\.ts\.txt)$/.test(f)) rmSync(join(B, f));
-    spawnSync("bun", [join(B, "dryrun.ts"), ROOT, join(DIR, "scratch")], { encoding: "utf8", env: KEYLESS, maxBuffer: 1 << 26 });
+    // The post's scorer prices particle-1 at the wall clock, and its dry run names the trip points at the rates of its day. particle-1's row changed on 2026-12-08, so the dry run and every process it starts run on a clock from the day before.
+    spawnSync("bun", [join(B, "dryrun.ts"), ROOT, join(DIR, "scratch")], { encoding: "utf8", env: { ...KEYLESS, BUN_OPTIONS: "--preload " + join(ROOT, "tests/fixtures/clock/pin-clock.ts"), GSTACK_EVALS_TEST_NOW: "2026-12-07T12:00:00Z" }, maxBuffer: 1 << 26 });
     const closing = readFileSync(join(B, "dryrun.txt"), "utf8").trim().split("\n").pop();
     expect(closing).toMatch(/^PASS \d+, FAIL 0$/);
   }, 1_200_000);

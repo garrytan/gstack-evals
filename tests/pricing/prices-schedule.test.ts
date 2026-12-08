@@ -2,7 +2,7 @@
 // settlement at the row in force when a call was made, reservation at the highest row in force inside a lease's life,
 // and no change ever applied backwards.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { CHAT_PRICES, chatPrice, maxPriceOverWindow, OPENROUTER_MODELS, PriceError, priceAt, type ChatPrice } from "../../src/runner/pricing/prices.ts";
+import { CHAT_PRICES, chatPrice, maxPriceOverWindow, OPENROUTER_MODELS, openRouterRouting, PriceError, priceAt, priceRequest, reservationMicros, usageCost, type ChatPrice } from "../../src/runner/pricing/prices.ts";
 
 const ID = "anthropic:test-dated-row";
 const FROM = "2026-12-01T08:00:00Z";
@@ -125,6 +125,77 @@ describe("the table's own rows", () => {
   });
 
   test("a row's routing survives a lookup, so OpenRouter's pin and max price still come from the row", () => {
-    expect(priceAt("openrouter:google/gemini-4-carbon", FROM)).toEqual(OPENROUTER_MODELS["google/gemini-4-carbon"]!);
+    const { schedule: _dated, ...own } = OPENROUTER_MODELS["google/gemini-4-carbon"]!;
+    expect(priceAt("openrouter:google/gemini-4-carbon", FROM)).toEqual(own);
+    expect(own).toEqual({ input: 2, output: 10, cache_read: 0.1, cache_write: 0.1875, providers: ["google-vertex"], image: 0.000002 });
+  });
+});
+
+// The two rows whose OpenRouter price changed on 2026-12-08: particle-1 fell, Carbon doubled. Every instant here is
+// pinned, so these hold whatever the wall clock says.
+describe("the rows dated 2026-12-08: particle-1 and Carbon", () => {
+  const CHANGE = "2026-12-08T00:00:00Z";
+  const BEFORE = "2026-12-07T23:59:59.999Z";
+  const AFTER = "2026-12-20T12:00:00Z";
+  const PARTICLE = "openrouter:particle-ai/particle-1";
+  const CARBON = "openrouter:google/gemini-4-carbon";
+  const OLD_PARTICLE = { input: 0.1, output: 1, cache_read: 0.003, providers: ["particle-ai"] };
+  const NEW_PARTICLE = { input: 0.07, output: 0.5, cache_read: 0.03, providers: ["particle-ai"] };
+  const OLD_CARBON = { input: 2, output: 10, cache_read: 0.1, cache_write: 0.1875, providers: ["google-vertex"], image: 0.000002 };
+  const NEW_CARBON = { input: 4, output: 20, cache_read: 0.2, cache_write: 0.375, providers: ["google-vertex"], image: 0.000004 };
+
+  test("before the change each row pays its old rates; at the instant of the change and after, its new ones", () => {
+    expect([priceAt(PARTICLE, "2026-10-30T00:00:00Z"), priceAt(PARTICLE, BEFORE)]).toEqual([OLD_PARTICLE, OLD_PARTICLE]);
+    expect([priceAt(PARTICLE, CHANGE), priceAt(PARTICLE, AFTER)]).toEqual([NEW_PARTICLE, NEW_PARTICLE]);
+    expect([priceAt(CARBON, "2026-11-15T03:37:00Z"), priceAt(CARBON, BEFORE)]).toEqual([OLD_CARBON, OLD_CARBON]);
+    expect([priceAt(CARBON, CHANGE), priceAt(CARBON, AFTER)]).toEqual([NEW_CARBON, NEW_CARBON]);
+  });
+
+  test("a live lookup takes the row in force at its clock, and the base rows are the old rates, untouched", () => {
+    expect(chatPrice(PARTICLE, new Date(BEFORE))).toEqual(OLD_PARTICLE);
+    expect(chatPrice(PARTICLE, new Date(CHANGE))).toEqual(NEW_PARTICLE);
+    expect(chatPrice(CARBON, new Date(BEFORE))).toEqual(OLD_CARBON);
+    expect(chatPrice(CARBON, new Date(AFTER))).toEqual(NEW_CARBON);
+    const { schedule: particleDated, ...particle } = OPENROUTER_MODELS["particle-ai/particle-1"]!;
+    const { schedule: carbonDated, ...carbon } = OPENROUTER_MODELS["google/gemini-4-carbon"]!;
+    expect([particle, carbon]).toEqual([OLD_PARTICLE, OLD_CARBON]);
+    expect(particleDated).toEqual([{ from: CHANGE, price: { input: 0.07, output: 0.5, cache_read: 0.03 } }]);
+    expect(carbonDated).toEqual([{ from: CHANGE, price: { input: 4, output: 20, cache_read: 0.2, cache_write: 0.375, image: 0.000004 } }]);
+  });
+
+  test("the routing a call sends follows the row in force: max_price moves with the rates, and Carbon's image price never drops to 0", () => {
+    expect(openRouterRouting(priceAt(PARTICLE, BEFORE)!)).toEqual({ only: ["particle-ai"], allow_fallbacks: false, data_collection: "deny", max_price: { prompt: 0.1, completion: 1, request: 0, image: 0 } });
+    expect(openRouterRouting(priceAt(PARTICLE, CHANGE)!)).toEqual({ only: ["particle-ai"], allow_fallbacks: false, data_collection: "deny", max_price: { prompt: 0.07, completion: 0.5, request: 0, image: 0 } });
+    expect(JSON.stringify(openRouterRouting(priceAt(CARBON, BEFORE)!))).toBe('{"only":["google-vertex"],"allow_fallbacks":false,"data_collection":"deny","max_price":{"prompt":2,"completion":10,"request":0,"image":0.000002}}');
+    expect(JSON.stringify(openRouterRouting(priceAt(CARBON, CHANGE)!))).toBe('{"only":["google-vertex"],"allow_fallbacks":false,"data_collection":"deny","max_price":{"prompt":4,"completion":20,"request":0,"image":0.000004}}');
+    expect(openRouterRouting(priceAt(CARBON, AFTER)!).max_price.image).toBeGreaterThan(0);
+  });
+
+  test("a call settles at the rates in force when it was made, on either side of the change", () => {
+    const usage = { prompt_tokens: 1000, completion_tokens: 200, prompt_tokens_details: { cached_tokens: 400 } };
+    const cost = (id: string, at: string) => usageCost({ provider: "openrouter", model: id, format: "openai", cacheWrite: "none", inputTokens: 0, maxOutputTokens: 0, ...priceAt(id, at)! }, usage)!.micros;
+    // 600 fresh input, 400 cache read, 200 output.
+    expect(cost(PARTICLE, BEFORE)).toBe(Math.ceil(600 * 0.1 + 400 * 0.003 + 200 * 1));
+    expect(cost(PARTICLE, CHANGE)).toBe(Math.ceil(600 * 0.07 + 400 * 0.03 + 200 * 0.5));
+    expect(cost(CARBON, BEFORE)).toBe(600 * 2 + 400 * 0.1 + 200 * 10);
+    expect(cost(CARBON, AFTER)).toBe(600 * 4 + 400 * 0.2 + 200 * 20);
+  });
+
+  test("a window that straddles the change reserves at the higher rate of each kind, and one on a single side at that side's", () => {
+    expect(maxPriceOverWindow(PARTICLE, "2026-12-07T12:00:00Z", "2026-12-08T12:00:00Z")).toEqual({ input: 0.1, output: 1, cache_read: 0.03, providers: ["particle-ai"] });
+    expect(maxPriceOverWindow(CARBON, "2026-12-07T12:00:00Z", "2026-12-08T12:00:00Z")).toEqual(NEW_CARBON);
+    expect(maxPriceOverWindow(PARTICLE, "2026-12-01T00:00:00Z", BEFORE)).toEqual(OLD_PARTICLE);
+    expect(maxPriceOverWindow(CARBON, "2026-12-01T00:00:00Z", BEFORE)).toEqual(OLD_CARBON);
+    expect(maxPriceOverWindow(PARTICLE, CHANGE, AFTER)).toEqual(NEW_PARTICLE);
+    expect(maxPriceOverWindow(CARBON, CHANGE, AFTER)).toEqual(NEW_CARBON);
+    // A window that ends exactly on the change takes it in, since a call at that instant pays the new rates.
+    expect(maxPriceOverWindow(CARBON, "2026-12-07T00:00:00Z", CHANGE)).toEqual(NEW_CARBON);
+  });
+
+  test("a request priced now reserves at the row in force now", () => {
+    const now = chatPrice(CARBON)!;
+    const price = priceRequest("openrouter", { model: "google/gemini-4-carbon", max_tokens: 1000, messages: [{ role: "user", content: "hi" }] }, 1000, "/v1/chat/completions");
+    expect([price.input, price.output]).toEqual([now.input, now.output]);
+    expect(reservationMicros(price)).toBe(Math.ceil(price.inputTokens * Math.max(now.input, now.cache_write ?? 0) + 1000 * now.output));
   });
 });

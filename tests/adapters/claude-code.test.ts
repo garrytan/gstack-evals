@@ -11,7 +11,7 @@ import { parseFindings } from "../../src/trial/review/findings.ts";
 import { mainAgentTexts } from "../../src/trial/review/capped.ts";
 import { codeParse, mainAgentTurns } from "../../src/trial/review/held.ts";
 import { loadReaderMap, readerUsage, readTranscript } from "../../src/trial/review/readers.ts";
-import { priceRequest, usageCost } from "../../src/runner/pricing/prices.ts";
+import { chatPrice, priceRequest, usageCost } from "../../src/runner/pricing/prices.ts";
 import { DEFAULT_MAX_OUTPUT_TOKENS } from "../../src/runner/proxy/metering-proxy.ts";
 import { trialEnv } from "../../src/trial/env.ts";
 import { gradeTrial, type VerdictTask } from "../../src/skill-eval/verdict/grade.ts";
@@ -215,6 +215,9 @@ describe.skipIf(!HAS_CLAUDE_CLI)("Claude Code adapter on the Agent SDK, against 
 
   // Value: protects=a Claude Code arm reaches an OpenRouter model through OpenRouter's Anthropic-compatible /v1/messages route: the proxy sends the OpenRouter key as a bearer, pins the row's routing and settles Anthropic-shaped usage at the row's price; fails_when=the route is refused, the key or routing is wrong, or cache tokens are priced as OpenAI counts them; why_new=particle-1 is a fixed rung in every lane (Garry's rule), on a Claude Code arm; seam=ROUTES.openrouter, priceRequest's format; no_claim=OpenRouter accepts provider routing on /v1/messages, which only a paid call can show
   test("particle-1 through OpenRouter's /v1/messages route: bearer key, pinned routing, usage priced in Anthropic's shape", async () => {
+    // The session runs on the wall clock, so it is checked against particle-1's row in force now: its rates changed on 2026-12-08 (tests/pricing/prices-schedule.test.ts pins both sides).
+    const row = chatPrice("openrouter:particle-ai/particle-1")!;
+    expect([[0.1, 1, 0.003], [0.07, 0.5, 0.03]] as (number | undefined)[][]).toContainEqual([row.input, row.output, row.cache_read]);
     const r = await run(({ results }) => (results.size ? [{ type: "text", text: "done" }] : [{ type: "text", text: "PARTICLE-OK" }]), { provider: "openrouter", model: "particle-ai/particle-1" });
     expect(r.outcome.termination).toEqual({ kind: "completed" });
     expect(r.outcome.turns).toEqual(["PARTICLE-OK"]);
@@ -224,10 +227,10 @@ describe.skipIf(!HAS_CLAUDE_CLI)("Claude Code adapter on the Agent SDK, against 
       expect(u.headers.get("authorization")).toBe("Bearer " + KEYS.OPENROUTER_API_KEY);
       expect(u.headers.get("x-api-key")).toBeNull();
       expect(u.body.model).toBe("particle-ai/particle-1");
-      expect(u.body.provider).toEqual({ only: ["particle-ai"], allow_fallbacks: false, data_collection: "deny", max_price: { prompt: 0.1, completion: 1, request: 0, image: 0 } });
+      expect(u.body.provider).toEqual({ only: ["particle-ai"], allow_fallbacks: false, data_collection: "deny", max_price: { prompt: row.input, completion: row.output, request: 0, image: 0 } });
     }
     // 100 fresh input, 2000 cache read and 500 cache write tokens, 50 output, per call, at particle-1's row (cache reads at its cache-read rate; it has no write rate, so writes pay input).
-    expect(r.meter.micros).toBe(r.meter.requests * Math.ceil(100 * 0.1 + 2000 * 0.003 + 500 * 0.1 + 50 * 1));
+    expect(r.meter.micros).toBe(r.meter.requests * Math.ceil(100 * row.input + 2000 * row.cache_read! + 500 * row.input + 50 * row.output));
   }, 180_000);
 });
 
@@ -251,8 +254,12 @@ describe("Claude Code adapter pieces", () => {
   test("OpenRouter's Messages route reads usage in Anthropic's shape; its chat route keeps OpenAI's", () => {
     const body = { model: "particle-ai/particle-1", messages: [{ role: "user", content: "hi" }] };
     const usage = { input_tokens: 100, cache_read_input_tokens: 2000, cache_creation_input_tokens: 0, output_tokens: 50 };
-    expect(usageCost(priceRequest("openrouter", body, 100, "/v1/messages"), usage)).toEqual({ micros: Math.ceil(100 * 0.1 + 2000 * 0.003 + 50), usage: { input: 100, output: 50, reasoning: 0, cache_read: 2000, cache_write: 0 } });
-    expect(usageCost(priceRequest("openrouter", body, 100, "/v1/chat/completions"), { prompt_tokens: 2100, completion_tokens: 50, prompt_tokens_details: { cached_tokens: 2000 } })!.micros).toBe(Math.ceil(100 * 0.1 + 2000 * 0.003 + 50));
+    // particle-1's row in force now (its rates changed on 2026-12-08): 66 micros at the old rates, 92 at the new.
+    const row = chatPrice("openrouter:particle-ai/particle-1")!;
+    const micros = Math.ceil(100 * row.input + 2000 * row.cache_read! + 50 * row.output);
+    expect([66, 92]).toContain(micros);
+    expect(usageCost(priceRequest("openrouter", body, 100, "/v1/messages"), usage)).toEqual({ micros, usage: { input: 100, output: 50, reasoning: 0, cache_read: 2000, cache_write: 0 } });
+    expect(usageCost(priceRequest("openrouter", body, 100, "/v1/chat/completions"), { prompt_tokens: 2100, completion_tokens: 50, prompt_tokens_details: { cached_tokens: 2000 } })!.micros).toBe(micros);
   });
 
   // Value: protects=the proxy's refusal codes read out of an API error's text; fails_when=a code is missed or a substring of another word matches; why_new=U10 (cap stop, rejected keys, missing cells from the proxy); seam=refusalIn; no_claim=none beyond protects

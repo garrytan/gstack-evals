@@ -37,8 +37,21 @@
 // - Each Codex session runs at the reasoning effort codex 0.166.0's own catalog gives its model (catalogEffort), the
 //   default it ran on before, now written explicitly; a model the catalog lacks gets none, as before. Neither the call
 //   nor the policy carries an effort.
+// - A model with output caps (HostRunInput.outputCaps; google/gemini-4-neon by default) binds each of its arm sessions'
+//   slots with them, so the proxy clamps each request and refuses the session's next request once its settled output
+//   reaches the session cap (E_OUTPUT_CAP). That session ends as incomplete:output_cap. Judge and usersim slots, and
+//   every other model's, carry no cap. The caps are in the session key of a capped session only.
+// - Every trial is filed in one state of the closed list (src/trial/stop-codes.ts) by one classifier, which progress,
+//   the journal and the verdict's stop_subcodes all read. Only a pass or a fail is scored: a judge that could not tell,
+//   a dropped judgment, a missing check and every stop are missing cells in progress.json, never fails.
+// - trial.json is written by runTrial before the session's meter is final and before the judge runs, so the run writes
+//   each session's record into it again once its cost, output caps, judgment and state are known.
+// - The judge is asked for one JSON object (src/grade/adjudicate.ts). A reply in neither that form nor the older VERDICT
+//   line gets one metered retry on the same slot; if that fails too the judgment is dropped (incomplete:judge_format),
+//   counted in judge_format_drops, and the redacted start of each reply is kept under <out>/diagnostics/, which no
+//   mirror copies.
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, posix, relative, resolve, sep } from "node:path";
 import { calibrationProbes, judgeCalibration, sentinelFor, withSentinel, type CalibrationFailure, type ProbeRun } from "../../adapters/calibration.ts";
@@ -52,24 +65,26 @@ import { rigAdmission } from "../../rig/admission.ts";
 import { openLocalLedger } from "../../runner/ledger/local.ts";
 import { ProxyControl, type BindRequest, type Binding, type Meter } from "../../runner/proxy/metering-proxy.ts";
 import { cacheStale, dirTreeSha256, envValuesHash, judgeKey, newProgress, recordSession, sessionKey, staleParts, writeProgress, type CacheStop, type SessionKey } from "../../trial/cache.ts";
-import { judgeParse, judgePrefix, judgePrompt, parseJudgment, redact } from "../../grade/adjudicate.ts";
-import { JUDGE_REASONING_EFFORT, JUDGE_ROUTE, judgeDriver, STOP_UNAVAILABLE } from "../../adapters/judge.ts";
+import { judgeCorrection, judgeFormatError, judgeJsonSchema, judgePrefix, judgePrompt, readJudgment, redact } from "../../grade/adjudicate.ts";
+import { JUDGE_MAX_OUTPUT_TOKENS, JUDGE_REASONING_EFFORT, JUDGE_ROUTE, judgeDriver, STOP_UNAVAILABLE, type JudgeFormat } from "../../adapters/judge.ts";
+import { countStopSubcodes, progressOutcome, type StopSubcodeCounts } from "../../trial/stop-codes.ts";
 import { PERSONA_MAX_OUTPUT_TOKENS, PERSONA_REASONING_EFFORT, PERSONA_TIMEOUT_S, personaAnswer, personaPrompt, type PersonaAnswer } from "../../usersim/persona.ts";
 import { buildArmImage, checkImagePin, dockerRun, retainImage, retainTree, stateRoot } from "../../trial/image.ts";
 import { createTrialNetwork, recoverRun, removeTrialNetwork, startProxyContainer } from "../../trial/proxy.ts";
 import { dockerSandbox, type Sandbox } from "../../trial/sandbox.ts";
 import type { Delta } from "../../trial/delta.ts";
 import { runTrial, type AgentDriver, type TrialRun } from "../../trial/trial.ts";
-import type { ArmSpec, CalibrationResult, Host, TrialRecord } from "../../types.ts";
+import type { ArmSpec, CalibrationResult, Host, JudgeParse, OutputCaps, TrialRecord } from "../../types.ts";
 import { SIDECAR_FILE, type SidecarTask } from "../contract/sidecar.ts";
 import type { ContractTask } from "../contract/tasks.ts";
 import { LOCK_FILE } from "../lock/lock.ts";
 import { rerunPlan, type Stop, type VerdictInput } from "../verdict/gates.ts";
-import { gradeScope, gradeTrial, type VerdictTask } from "../verdict/grade.ts";
+import { gradeScope, type VerdictTask } from "../verdict/grade.ts";
 import type { GateEvidence } from "../verdict/lock.ts";
+import { trialState } from "../verdict/verdict.ts";
 import type { Call } from "./call.ts";
-import { allowanceMicros, JUDGE_ALLOWANCE, SESSION_ALLOWANCE, USERSIM_ALLOWANCE } from "./dry-run.ts";
-import { providerOf, type LoadedPolicy } from "./policy.ts";
+import { allowanceMicros, JUDGE_ALLOWANCE, sessionAllowance, USERSIM_ALLOWANCE, type Allowance } from "./dry-run.ts";
+import { hasOutputCaps, providerOf, type LoadedPolicy } from "./policy.ts";
 
 type Env = Record<string, string | undefined>;
 
@@ -138,6 +153,8 @@ export interface HostRunInput {
   repair?: boolean;
   /** --calibrate: stop after calibration, before any trial. */
   calibrateOnly?: boolean;
+  /** Each model's output caps (outputCapsFor): its arm sessions' slots are bound with them. A model with no entry runs under none. */
+  outputCaps?: Readonly<Record<string, OutputCaps>>;
 }
 
 export interface Cell {
@@ -185,6 +202,30 @@ export interface HostRun {
   calibrationFailures: CalibrationFailure[];
   /** Journaled cells whose key changed, refused before any spend. */
   stale: CacheStop[];
+  /** How many trials ended in each stop sub-code: the run's aggregate, with no cell in it (countStopSubcodes). */
+  stop_subcodes: StopSubcodeCounts;
+  /** Judgments dropped because the judge's reply failed its format again after the one retry. */
+  judge_format_drops: number;
+}
+
+/** The judge's format: the structured contract, checked and asked for again by the judge driver. */
+export const JUDGE_FORMAT: JudgeFormat = { check: (reply) => judgeFormatError(reply, "absolute"), correction: (error) => judgeCorrection(error, "absolute"), schema: { name: "judgment", schema: judgeJsonSchema("absolute") } };
+
+/** The characters of each judge reply a dropped judgment's diagnostics file keeps, after redaction. */
+export const JUDGE_SNIPPET_CHARS = 2000;
+
+/** Writes a session's final record into its trial.json, which runTrial wrote before the meter closed and the judge ran. A trial.json that is missing or unreadable is left alone. */
+export function saveRecord(dir: string, record: TrialRecord): void {
+  const path = join(dir, "trial.json");
+  let file: Record<string, unknown>;
+  try {
+    file = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+  } catch {
+    return;
+  }
+  const tmp = path + "." + process.pid + ".tmp";
+  writeFileSync(tmp, JSON.stringify({ ...file, record }, null, 2) + "\n");
+  renameSync(tmp, path);
 }
 
 /** The models a session's proxy slot admits: its own model, and the cell's voice when the cell keeps one. */
@@ -290,6 +331,8 @@ interface SessionSpec {
   tasksDir: string;
   /** A judge session's shared prompt prefix, marked for the provider's prompt cache. */
   cachePrefix?: string;
+  /** A judge session's reply format: the driver checks it and retries once. */
+  format?: JudgeFormat;
 }
 
 const JUDGE_ARM = "judge";
@@ -303,8 +346,10 @@ export async function runOnHost(o: HostRunInput, rig: HostRig, log: (line: strin
   const stale: CacheStop[] = [];
   let spent = 0;
   const input: VerdictInput = { tasks: o.verdict, models: o.models, arms: o.arms.map((a) => a.name), records, calibration, stops, ...(o.gate ? { gate: o.gate } : {}) };
-  const result = (): HostRun => ({ input, spent, stopped: stops.some((s) => s.code === "CAP_STOP"), calibrationFailures, stale });
-  const allowance = (model: string, a = SESSION_ALLOWANCE): number => {
+  let formatDrops = 0;
+  const result = (): HostRun => ({ input, spent, stopped: stops.some((s) => s.code === "CAP_STOP"), calibrationFailures, stale, stop_subcodes: countStopSubcodes(records), judge_format_drops: formatDrops });
+  const capsOf = (model: string): OutputCaps => o.outputCaps?.[model] ?? { max_output_tokens: null, session_output_cap: null };
+  const allowance = (model: string, a: Allowance = sessionAllowance(capsOf(model))): number => {
     const micros = allowanceMicros({ policy: o.policy }, model, a);
     if (micros === null) throw new Error("E_INTERNAL: no price row for " + model + " passed preflight");
     return micros;
@@ -315,7 +360,8 @@ export async function runOnHost(o: HostRunInput, rig: HostRig, log: (line: strin
   const keyOf = (model: string, arm: ArmSpec, task: ContractTask): SessionKey => {
     const entry = o.entries[task.id];
     const { judge: _rubric, ...agentEntry } = entry ?? {};
-    return sessionKey({ ...o.keyBase, arm_tree: armTree(rig, arm.name, model), task, sidecar_entry: entry ? agentEntry : null, fixture_tree: fixtureTree, model, timeout_s: o.timeoutS, env_values: envValuesHash(entry?.env ?? [], process.env), policy: o.policy.sha256 });
+    const caps = capsOf(model);
+    return sessionKey({ ...o.keyBase, arm_tree: armTree(rig, arm.name, model), task, sidecar_entry: entry ? agentEntry : null, fixture_tree: fixtureTree, model, timeout_s: o.timeoutS, env_values: envValuesHash(entry?.env ?? [], process.env), policy: o.policy.sha256, ...(hasOutputCaps(caps) ? { output_caps: caps } : {}) });
   };
   const judgeCode = judgeSha256();
   const judgeKeyOf = (taskId: string): string => judgeKey({ model: o.judgeModel, rubric: o.entries[taskId]?.judge ?? "", code: judgeCode });
@@ -366,7 +412,8 @@ export async function runOnHost(o: HostRunInput, rig: HostRig, log: (line: strin
     const armName = s.arm?.name ?? JUDGE_ARM;
     const cell = s.arm ? (rig.cells?.[s.arm.name]?.[s.model] ?? null) : null;
     const codex = s.host === "claude" ? codexOption(o.policy, cell) : null;
-    const binding = await rig.bind({ cell: { run_id: o.runId, arm: armName, task: s.task.id, model: s.model, trial: s.trial, attempt: s.round }, models: s.arm ? slotModels(o.policy, s.model, codex ? cell : null) : [provider + ":" + s.model], allowance_micros: s.allowance, ...(codex ? { voices: [codex.provider + ":" + codex.model] } : {}) });
+    const caps: OutputCaps = s.arm ? capsOf(s.model) : { max_output_tokens: null, session_output_cap: null };
+    const binding = await rig.bind({ cell: { run_id: o.runId, arm: armName, task: s.task.id, model: s.model, trial: s.trial, attempt: s.round }, models: s.arm ? slotModels(o.policy, s.model, codex ? cell : null) : [provider + ":" + s.model], allowance_micros: s.allowance, ...(codex ? { voices: [codex.provider + ":" + codex.model] } : {}), ...(caps.max_output_tokens !== null ? { max_output_tokens: caps.max_output_tokens } : {}), ...(caps.session_output_cap !== null ? { session_output_cap: caps.session_output_cap } : {}) });
     const home = s.sandbox.homePath(s.dir);
     const armInstall = s.arm ? rig.arms[s.arm.name]! : null;
     const installed = armInstall?.skill ?? null;
@@ -375,13 +422,15 @@ export async function runOnHost(o: HostRunInput, rig: HostRig, log: (line: strin
     const skill = o.skill && s.arm && (holds || s.watchSkill) ? { name: o.skill, roots: installed ? installed.roots.map((r) => posix.join(home, r)) : [skillRoot(s.host, home, o.skill)], home, dir: installed?.dir ?? null, ...(s.sentinel ? { sentinel: s.sentinel } : {}), namespaces: armInstall ? armNamespaces(armInstall) : [] } : null;
     const proxy = { baseUrl: rig.baseUrl, slot: binding.slot, token: binding.token };
     const usersim = s.arm !== null && hasPersona(s.task.id) ? persona(s, armName) : null;
-    const agent = s.arm === null ? judgeDriver({ provider, model: s.model, proxy, effort: JUDGE_REASONING_EFFORT, ...(s.cachePrefix ? { cachePrefix: s.cachePrefix } : {}) }) : (rig.driver ?? hostDriver)({ host: s.host, model: s.model, provider, proxy, interactive: s.interactive, skill, out: join(s.dir, "host"), ...(s.host === "codex" ? { effort: catalogEffort(s.model) } : {}), ...(s.entry ? { entry: s.entry } : {}), ...(usersim ? { freeform: usersim.answer } : {}), ...(plugins.length ? { plugins } : {}), ...(codex ? { codex } : {}) });
+    const agent = s.arm === null ? judgeDriver({ provider, model: s.model, proxy, effort: JUDGE_REASONING_EFFORT, ...(s.cachePrefix ? { cachePrefix: s.cachePrefix } : {}), ...(s.format ? { format: s.format, maxOutputTokens: JUDGE_MAX_OUTPUT_TOKENS } : {}) }) : (rig.driver ?? hostDriver)({ host: s.host, model: s.model, provider, proxy, interactive: s.interactive, skill, out: join(s.dir, "host"), ...(s.host === "codex" ? { effort: catalogEffort(s.model) } : {}), ...(s.entry ? { entry: s.entry } : {}), ...(usersim ? { freeform: usersim.answer } : {}), ...(plugins.length ? { plugins } : {}), ...(codex ? { codex } : {}) });
     const stateConfig = cell && Object.keys(cell.gstack_config).length ? { stateConfig: cell.gstack_config } : {};
     const run = await runTrial({ cell: { model: s.model, arm: armName, round: s.round, trial: s.trial }, task: s.task, ...(s.entry ? { entry: s.entry } : {}), tasksDir: s.tasksDir, sandbox: s.sandbox, agent, dir: s.dir, timeoutS: o.timeoutS, network: rig.network, ...stateConfig });
     const meter = await rig.finalize(binding.meter_id);
     spent += meter.micros + (usersim ? await usersim.close() : 0);
     run.record.cost_micros = meter.micros;
+    if (hasOutputCaps(caps)) run.record.output_caps = { ...caps, output_tokens: meter.output_caps?.output_tokens ?? 0 };
     if (!holds && !s.watchSkill) run.record.opened = null;
+    saveRecord(run.dir, run.record);
     const callsFile = join(s.dir, "host", "calls.json");
     const calls = existsSync(callsFile) ? ((JSON.parse(readFileSync(callsFile, "utf8")) as { calls?: HostCall[] }).calls ?? []) : [];
     return { ...run, calls };
@@ -424,15 +473,39 @@ export async function runOnHost(o: HostRunInput, rig: HostRig, log: (line: strin
     const answer = redact(gradeScope(task) === "turns" ? rec.turns.join("\n\n") : (rec.turns.at(-1) ?? ""), names);
     const evidence = redact(JSON.stringify({ files_added: delta?.added ?? [], files_changed: delta?.changed ?? [], files_deleted: delta?.deleted ?? [], check_passed: rec.check }, null, 2), names);
     const shared = { prompt: byId.get(task.id)!.prompt, rubric: o.entries[task.id]?.judge ?? "" };
-    const prompt = judgePrompt({ ...shared, answer: answer.text, evidence: evidence.text, nonce: randomUUID().slice(0, 8) });
+    const prompt = judgePrompt({ ...shared, answer: answer.text, evidence: evidence.text, nonce: randomUUID().slice(0, 8), format: "json" });
     const judgeDir = join(o.out, "judge", randomUUID());
-    const jr = await session({ host: o.host, model: o.judgeModel, arm: null, round: cell.round, trial: cell.trial, task: { id: task.id + "-judge", prompt }, interactive: false, sandbox: rig.judgeSandbox(), allowance: judgeAllowance, watchSkill: false, dir: judgeDir, tasksDir: empty, cachePrefix: judgePrefix(shared) });
+    const jr = await session({ host: o.host, model: o.judgeModel, arm: null, round: cell.round, trial: cell.trial, task: { id: task.id + "-judge", prompt }, interactive: false, sandbox: rig.judgeSandbox(), allowance: judgeAllowance, watchSkill: false, dir: judgeDir, tasksDir: empty, cachePrefix: judgePrefix(shared), format: JUDGE_FORMAT });
     const kind = jr.record.termination.kind;
-    const final = jr.record.turns.at(-1) ?? "";
-    rec.judge = kind === "completed" ? parseJudgment(final) : null;
+    const replies = jr.record.turns;
+    const final = replies.at(-1) ?? "";
+    const read = kind === "completed" ? readJudgment(final, "absolute") : null;
+    let parse: JudgeParse | null = null;
+    if (read === null) rec.judge = null;
+    else if (read.ok) {
+      rec.judge = read.judgment;
+      rec.judge_detail = { ...read.detail, attempts: replies.length };
+      parse = read.detail.format === "json" ? "json" : "verdict";
+    } else {
+      const snippet = join("diagnostics", "judge-format", randomUUID() + ".json");
+      mkdirSync(join(o.out, "diagnostics", "judge-format"), { recursive: true, mode: 0o700 });
+      writeFileSync(join(o.out, snippet), JSON.stringify({ cell, judge_model: o.judgeModel, error: read.error, replies: replies.map((text) => ({ chars: text.length, redacted_start: redact(text, names).text.slice(0, JUDGE_SNIPPET_CHARS) })) }, null, 2) + "\n", { mode: 0o600 });
+      rec.judge = "unknown";
+      rec.judge_detail = { mode: "absolute", format: "dropped", attempts: replies.length, verdict: null, reason: "", evidence_quotes: [], criteria: [], error: read.error, snippet };
+      parse = final.trim() === "" ? "empty" : "malformed";
+      formatDrops++;
+    }
     if (kind === "cap_stop") capped = true;
     else if (rec.judge === null && !stops.some((s) => s.code === "JUDGE_UNAVAILABLE" && s.subject === task.id)) stops.push({ code: "JUDGE_UNAVAILABLE", model: cell.model, subject: task.id });
-    appendFileSync(join(o.out, "adjudication.ndjson"), JSON.stringify({ cell, judge_model: o.judgeModel, judge_route: judgeProvider + " " + JUDGE_ROUTE[judgeProvider!], dir: judgeDir, redacted: answer.hits + evidence.hits, judgment: rec.judge, parse: kind === "completed" ? judgeParse(final) : null, provider_stop: jr.record.provider_stop ?? STOP_UNAVAILABLE, termination: jr.record.termination, cost_micros: jr.record.cost_micros }) + "\n");
+    appendFileSync(join(o.out, "adjudication.ndjson"), JSON.stringify({ cell, judge_model: o.judgeModel, judge_route: judgeProvider + " " + JUDGE_ROUTE[judgeProvider!], dir: judgeDir, redacted: answer.hits + evidence.hits, judgment: rec.judge, parse, format: rec.judge_detail?.format ?? null, verdict: rec.judge_detail?.verdict ?? null, attempts: replies.length, provider_stop: jr.record.provider_stop ?? STOP_UNAVAILABLE, termination: jr.record.termination, cost_micros: jr.record.cost_micros }) + "\n");
+  };
+
+  /** Files a trial in its state (the one classifier), writes it into the record and returns what progress counts it as. */
+  const file = (task: VerdictTask, rec: TrialRecord): ReturnType<typeof progressOutcome> => {
+    const state = trialState(task, rec);
+    if (state === null) delete rec.outcome_state;
+    else rec.outcome_state = state;
+    return progressOutcome(state);
   };
 
   const round = async (r: 1 | 2, models: readonly string[]): Promise<boolean> => {
@@ -447,9 +520,14 @@ export async function runOnHost(o: HostRunInput, rig: HostRig, log: (line: strin
       }
       const runs = await pool(batch, o.parallel, async (c) => {
         const reused = reuse.get(cellId(c.cell));
-        if (reused && !needsJudgment(c.task, reused)) return reused.record;
+        if (reused && !needsJudgment(c.task, reused)) {
+          file(c.task, reused.record);
+          return reused.record;
+        }
         if (reused) {
+          delete reused.record.judge_detail;
           await adjudicate(c.cell, c.task, reused.record, reused.delta);
+          file(c.task, reused.record);
           if (reused.record.judge !== null) appendFileSync(journal, JSON.stringify({ ...reused, judge_key: judgeKeyOf(c.task.id) } satisfies JournalEntry) + "\n");
           return reused.record;
         }
@@ -457,9 +535,10 @@ export async function runOnHost(o: HostRunInput, rig: HostRig, log: (line: strin
         const run = await session({ host: o.host, model: c.cell.model, arm: c.arm, round: r, trial, task: byId.get(c.task.id)!, ...(o.entries[c.task.id] ? { entry: o.entries[c.task.id] } : {}), interactive: c.task.interactive, sandbox: rig.sandbox(c.arm.name, false, c.cell.model), allowance: allowance(c.cell.model), watchSkill: false, dir, tasksDir: o.tasksDir });
         const delta = run.delta ? { added: run.delta.added, changed: run.delta.changed, deleted: run.delta.deleted } : null;
         await adjudicate(c.cell, c.task, run.record, delta);
-        const g = gradeTrial(c.task, run.record);
+        const counted = file(c.task, run.record);
+        saveRecord(run.dir, run.record);
         wall += run.record.wall_ms ?? 0;
-        progress = recordSession(progress, cellName(c.cell), run.record.termination.kind === "completed" ? (g.outcome === "pass" ? "pass" : "fail") : run.record.termination.kind === "timeout" ? "timeout" : "missing", wall / 1000 / (records.length + 1), o.parallel);
+        progress = recordSession(progress, cellName(c.cell), counted, wall / 1000 / (records.length + 1), o.parallel);
         writeProgress(o.out, progress);
         const unjudged = judges(c.task) && run.record.termination.kind === "completed" && run.record.judge === null;
         if (run.record.termination.kind !== "cap_stop" && !unjudged) appendFileSync(journal, JSON.stringify({ cell: c.cell, key: keyOf(c.cell.model, c.arm, byId.get(c.task.id)!), record: run.record, delta, judge_key: judges(c.task) ? judgeKeyOf(c.task.id) : null } satisfies JournalEntry) + "\n");
@@ -555,7 +634,7 @@ export function armImages(o: { trialImage: string; home: string; installs: reado
 }
 
 /** The Docker rig: arm installs and images, the lease (or the open lease o.lease names, which a caller such as compare admitted; close still settles it), the trial network and the proxy container. Throws with a reason code when a step fails, after undoing the steps before it, the installs the run built included. */
-export function dockerRig(call: Pick<Call, "host" | "arms" | "tasks" | "out" | "ledger" | "item" | "runId" | "record" | "models" | "policy">, o: { env: Env; skill: string | null; skills?: Readonly<Record<string, string>>; nonce: string; cap: number; lease?: string; voice?: boolean; sources?: readonly string[]; gstackConfig?: Readonly<Record<string, Readonly<Record<string, string>>>>; voices?: Readonly<Record<string, string>>; voiceCli?: VoiceCli; upstream?: string; requestFields?: string[]; removeVoiceWebSearch?: boolean; reservationWaitMs?: number }): HostRig {
+export function dockerRig(call: Pick<Call, "host" | "arms" | "tasks" | "out" | "ledger" | "item" | "runId" | "record" | "models" | "policy"> & Partial<Pick<Call, "stage">>, o: { env: Env; skill: string | null; skills?: Readonly<Record<string, string>>; nonce: string; cap: number; lease?: string; voice?: boolean; sources?: readonly string[]; gstackConfig?: Readonly<Record<string, Readonly<Record<string, string>>>>; voices?: Readonly<Record<string, string>>; voiceCli?: VoiceCli; upstream?: string; requestFields?: string[]; removeVoiceWebSearch?: boolean; reservationWaitMs?: number }): HostRig {
   const bin = o.env.GSTACK_EVALS_DOCKER_BIN || "docker";
   const state = stateRoot(o.env);
   const pin = checkImagePin({ state, docker: bin });
@@ -571,7 +650,7 @@ export function dockerRig(call: Pick<Call, "host" | "arms" | "tasks" | "out" | "
     const cells = armCells(installs, call.models, call.policy, join(state, "cells"), { voice: o.voice ?? true, ...(o.gstackConfig ? { gstackConfig: o.gstackConfig } : {}), ...(o.voices ? { voices: o.voices } : {}), ...(o.voiceCli ? { voiceCli: o.voiceCli } : {}) });
     const images = armImages({ trialImage: pin.pin.tag, home, installs, marks: sentinels(call.arms.arms, o.nonce), tasksDir: dirname(resolve(call.tasks)), state, docker: bin, out: call.out.path, retain, cells: Object.fromEntries(Object.entries(cells).map(([arm, byModel]) => [arm, Object.values(byModel)])) });
     const local = openLocalLedger(call.ledger);
-    const lease = o.lease ? { lease_id: o.lease } : openLease(call.record.path, local, { item: call.item!, run_id: call.runId, amount_micros: o.cap, requireAdmission: rigAdmission({ proof: "trial" }) });
+    const lease = o.lease ? { lease_id: o.lease } : openLease(call.record.path, local, { item: call.item!, run_id: call.runId, amount_micros: o.cap, requireAdmission: rigAdmission({ proof: "trial" }), ...(call.stage ? { stage: call.stage } : {}) });
     undo.unshift(() => settleLease(call.record.path, local, lease.lease_id));
     const network = createTrialNetwork(bin);
     undo.unshift(() => removeTrialNetwork(network, bin));
