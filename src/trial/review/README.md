@@ -16,7 +16,8 @@ it gets the session cache key, resume, receipts and the rig's lease admission. N
 - run.ts: runReviewUnits, the run loop on a HostRig.
 - codex.ts: what a Codex arm adds (`--host codex`): the codex-arms file's arm specs and the keyless capture of each arm's
   model input before its first session.
-- cli.ts: the command.
+- cli.ts: the command. A live run whose `--spend-cap`, or its cells' summed caps, reach $100 runs the pre-fleet gate
+  (src/rig/preflight-gate.ts) before any image check, unit build or Docker rig.
 - rm-cells.ts: the review-models eval's five cells (OS, OA, FS, FA and N) and the review-units flags that hold them.
 - rm-exposure.ts: that eval's exposure reader (its prereg's section 6): did one gstack review run its specialists, its
   red team, its Claude adversarial subagent and both second-model passes on the cell's voice.
@@ -35,7 +36,9 @@ it gets the session cache key, resume, receipts and the rig's lease admission. N
   stripped.
 - proxy-preflight.ts: the review-models eval's keyless proxy preflights (prereg 2026-11-24-geva-590, section 10 items 2
   and 6): a recorded gstack voice request (recorded/) passes the metering proxy with its web_search tool removed, and a
-  Carbon judge request routes and settles at Carbon's 2026-12-01 rate. `bun src/trial/review/proxy-preflight.ts`.
+  Carbon judge request routes and settles at Carbon's 2026-12-01 rate. A third check runs the shared fail-closed provider
+  classifier (src/rig/preflight-gate.ts) on HTTP 401, 402, 403 and 429, an empty 200 and an error inside a 200.
+  `bun src/trial/review/proxy-preflight.ts`.
 - contamination.ts: that eval's search extraction and contamination rule (section 5): every attempted search per review,
   per-arm counts, and the blind second read's input file. `bun src/trial/review/contamination.ts <input.json> <out>`.
 - supply/: the review-models eval's unit supply (`gstack-evals rm-supply`, plan 2026-11-24-geva-590): P units from Harness

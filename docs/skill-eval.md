@@ -6,7 +6,7 @@ This page is for callers: /write-skill (the gstack Captain), the harness Captain
 
 ## What runs today
 
-- Every check before spend: the contract, the host, the model policy, keys by name, the vacuity check, the lock, the ledger and the spend cap.
+- Every check before spend: the contract, the host, the model policy, keys by name, the vacuity check, the lock, the ledger, the spend cap and the pre-fleet gate.
 - `--dry-run`, `--example`, `doctor`, `explain`, `validate`, `init` and `--lock`.
 - Full runs on the keyless fake host, which writes a real verdict through the verdict engine.
 
@@ -24,7 +24,7 @@ gstack-evals skill-eval init --skill <dir>        # scaffold tasks.json with a s
 gstack-evals skill-eval --lock --tasks <tasks.json>
 git add <tasks dir> && git commit -m "test: lock <skill> eval tasks"
 gstack-evals skill-eval <call> --dry-run          # matrix and worst-case cost in parts; spends nothing
-gstack-evals preflight <call>                     # every free check, then stop
+gstack-evals preflight <call>                     # every check before spend, then stop
 gstack-evals explain <CODE>                       # a reason code's meaning, fix, side effects and retry safety
 ```
 
@@ -100,6 +100,7 @@ A flag row marked "not built" is refused with E_USAGE naming the unit that build
 8. **PDF flag.** A task that sends a PDF gets the PDF_INPUT warning.
 9. **Disk.** On a real host, the filesystems the call fills need room for its peak: 10 GB free for the state root and 10 GB for Docker's root dir, or 20 GB when they share one (E_DISK_LOW; docs/rig.md, Disk space). The fake host and `--dry-run` skip it.
 10. **Host adapter.** The fake host is ready. A real host is ready for every arm kind but loadout under `--isolation docker`; a loadout arm or a persona task stops here with E_USAGE.
+11. **Pre-fleet gate.** On a real host, without `--dry-run`, and only when every step above passed (src/rig/preflight-gate.ts). `preflight` with a `--spend-cap` under $100 runs only the keyless planted-bug selftest, which makes no API call (E_PREFLIGHT_SELFTEST); a `skill-eval` run under $100 skips the gate. At $100 or more, `preflight` and `skill-eval` also send one minimal token-capped probe per provider and model the call uses: the models under test, Claude stack arms' second-model voices, the judge when a task is judged and the user simulator when one is interactive (typically under $0.001, at most about $0.01 on priced routes). A missing or blank key, HTTP 401, 402, 403, 429 or 5xx, a timeout or an empty 200 stops the call (E_PROVIDER_PREFLIGHT). There is no bypass flag. A `--resume` run settles its crash recovery first, then runs the gate. `gstack-evals preflight-gate` runs the same checks on their own.
 
 `skill-eval --lock` runs the contract and vacuity checks first and refuses to lock a set that fails them, so a rebuilt task set is checked and locked fresh. It runs the controls in containers on the pinned trial image when Docker answers, and otherwise as you with the trial's env allowlist; its vacuity line says which.
 
