@@ -9,7 +9,7 @@
 // before the check runs; if the check passes, it runs again on that copy without the placeholders, and the trial passes
 // only when that run passes too. A fail or an error in that run, or a copy that cannot be built, is a fail, never a
 // missing cell.
-import { chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { ReasonCode } from "../errors/codes.ts";
 import { judgeCheck } from "../skill-eval/contract/check.ts";
@@ -17,9 +17,11 @@ import type { SidecarTask } from "../skill-eval/contract/sidecar.ts";
 import { FIXTURES_VAR, type ContractTask } from "../skill-eval/contract/tasks.ts";
 import type { Category } from "../usersim/classifier.ts";
 import type { ProviderStop, SessionEnd, Termination, TokenUsage, TrialRecord } from "../types.ts";
+import { compressTrialArtifacts, type ArtifactBoundsConfig, type ArtifactReceipt } from "./artifacts.ts";
 import { removeTree, type CleanupOptions } from "./cleanup.ts";
 import { importDelta, PLACEHOLDER, snapshot, type Delta } from "./delta.ts";
 import { DELTA_VAR, EVAL_SUBJECT_ENV, trialEnv, TrialEnvError } from "./env.ts";
+import { dedupeOfferingRows, formatOfferingLine, loadLocalSkillIndex, OFFERING_TELEMETRY_FILE, parseOfferingTelemetry, prepareArmIndexMount, readSandboxOfferingTelemetry, reconcileOfferingTurns, sanitizeOfferingForCustody, summarizeOfferingTelemetry, type OfferingConfig, type OfferingSummary } from "./offering.ts";
 import type { AgentSession, ReadOnlyMount, Sandbox, StepResult } from "./sandbox.ts";
 import { seedStateRoot, type Proactive } from "./state-root.ts";
 
@@ -49,6 +51,10 @@ export interface AgentOutcome {
   cost_micros: number | null;
   agent_turns: number | null;
   loaded_bytes: number | null;
+  /** Session-level offering telemetry counters derived strictly from offering.jsonl (diagnostic; never gates verdicts). */
+  offering?: OfferingSummary;
+  /** Compressed bounded trial artifact receipt (sizes and sha256 only). */
+  artifacts?: ArtifactReceipt;
 }
 
 export interface AgentDriver {
@@ -102,6 +108,10 @@ export interface TrialSpec {
   stateRoot?: false;
   /** Like copyDir, for more directories, after it. */
   copyDirs?: ReadonlyArray<{ from: string; to: string }>;
+  /** Optional arm-scoped offering resolver and per-turn telemetry configuration. */
+  offering?: OfferingConfig;
+  /** Optional zstd compression and bounding config applied to trial artifacts at trial close. */
+  artifacts?: ArtifactBoundsConfig;
 }
 
 export interface TrialRun {
@@ -111,6 +121,10 @@ export interface TrialRun {
   dir: string;
   /** Why a tree is still on disk after the trial (CLEANUP_INCOMPLETE), one line per tree; also in trial.json. */
   leftovers: string[];
+  /** Custody-safe offering summary counters derived from offering.jsonl, when offering telemetry was enabled. */
+  offering?: OfferingSummary;
+  /** Custody-safe artifact size and digest receipt, when artifact compression ran at trial close. */
+  artifacts?: ArtifactReceipt;
 }
 
 const PATH = "/usr/local/bin:/usr/bin:/bin";
@@ -181,6 +195,8 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRun> {
   const declared = spec.entry?.env ?? [];
   const source = spec.source ?? process.env;
   const logs: Record<string, unknown> = {};
+  let offeringSummary: OfferingSummary | undefined;
+  let artifactReceipt: ArtifactReceipt | undefined;
   const record: TrialRecord = {
     ...spec.cell, task: task.id, termination: { kind: "completed" }, turns: [], check: null, judge: null, opened: null, files_read: [], asked: [],
     usage: null, cost_micros: null, wall_ms: null, agent_turns: null, loaded_bytes: null, metrics: {},
@@ -199,8 +215,32 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRun> {
     if (gate?.copy_out.length) logs.copy_out = [...((logs.copy_out as string[] | undefined) ?? []), ...gate.copy_out];
     const leftovers = spec.keep ? [] : [work, baseline, grade, bare, fixtures].flatMap((tree) => removeTree(tree, spec.cleanup) ?? []);
     if (leftovers.length) logs.leftovers = leftovers;
-    writeFileSync(join(spec.dir, "trial.json"), JSON.stringify({ record, delta, logs, ...(gate ? { gate: gate.gate } : {}) }, null, 2) + "\n");
-    return { record, delta, dir: spec.dir, leftovers };
+    if (spec.artifacts && !artifactReceipt) {
+      artifactReceipt = compressTrialArtifacts({ trialDir: spec.dir, config: spec.artifacts }).receipt;
+    }
+    writeFileSync(
+      join(spec.dir, "trial.json"),
+      JSON.stringify(
+        {
+          record,
+          delta,
+          logs,
+          ...(gate ? { gate: gate.gate } : {}),
+          ...(offeringSummary ? { offering: offeringSummary } : {}),
+          ...(artifactReceipt ? { artifacts: artifactReceipt } : {}),
+        },
+        null,
+        2,
+      ) + "\n",
+    );
+    return {
+      record,
+      delta,
+      dir: spec.dir,
+      leftovers,
+      ...(offeringSummary ? { offering: offeringSummary } : {}),
+      ...(artifactReceipt ? { artifacts: artifactReceipt } : {}),
+    };
   };
   const missing = (code: ReasonCode, why: string): TrialRun => {
     record.termination = { kind: "missing", code };
@@ -217,14 +257,60 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRun> {
       if (r.exitCode !== 0) return missing("E_TASKS_INVALID", "setup " + (r.timedOut ? "timed out" : "exited " + r.exitCode) + ": " + tail(r));
     }
     const stateEnv = spec.stateRoot === false ? {} : seedStateRoot(work, workPath, spec.proactive ?? "core", spec.stateConfig, spec.stateFiles, spec.stateProjectFiles);
+    const offeringMounts: ReadOnlyMount[] = [...(spec.mounts ?? [])];
+    const offeringEnv: Record<string, string> = {};
+    if (spec.offering) {
+      if (spec.offering.index !== undefined) {
+        if (sandbox.isolation === "docker") {
+          const mounted = prepareArmIndexMount({
+            dir: spec.dir,
+            index: spec.offering.index,
+            mode: spec.offering.mode,
+            forbiddenSlugs: spec.offering.forbiddenSlugs,
+          });
+          offeringMounts.push(mounted.mount);
+          Object.assign(offeringEnv, mounted.env);
+          logs.offering_index_sha256 = mounted.indexSha256;
+        } else {
+          loadLocalSkillIndex(spec.offering.index, spec.offering.forbiddenSlugs);
+          offeringEnv.GSTACK_EVAL_RESOLVER_MODE = spec.offering.mode;
+        }
+      } else {
+        offeringEnv.GSTACK_EVAL_RESOLVER_MODE = spec.offering.mode;
+      }
+      if (spec.offering.sandboxTelemetryRelPath) {
+        offeringEnv.GSTACK_EVAL_OFFERING_TELEMETRY = workPath.replace(/\/+$/, "") + "/" + spec.offering.sandboxTelemetryRelPath.replace(/^\/+/, "");
+      }
+    }
     snapshot(work, baseline);
-    const session = sandbox.agent(task.id, { work, env: trialEnv("agent", { PATH, HOME: home, LANG: "C.UTF-8", TERM: "dumb", [EVAL_SUBJECT_ENV]: "1", ...stateEnv, ...spec.agent.env }, declared, source), network: spec.network ?? null, ...(spec.root ? { root: true } : {}), ...(spec.mounts?.length ? { mounts: spec.mounts } : {}) });
+    const session = sandbox.agent(task.id, { work, env: trialEnv("agent", { PATH, HOME: home, LANG: "C.UTF-8", TERM: "dumb", [EVAL_SUBJECT_ENV]: "1", ...stateEnv, ...offeringEnv, ...spec.agent.env }, declared, source), network: spec.network ?? null, ...(spec.root ? { root: true } : {}), ...(offeringMounts.length ? { mounts: offeringMounts } : {}) });
     let outcome: AgentOutcome;
     try {
       outcome = await spec.agent.run(session, task, timeoutMs);
     } finally {
       session.stop();
     }
+    if (outcome.offering) {
+      offeringSummary = sanitizeOfferingForCustody(outcome.offering);
+    }
+    if (spec.offering?.sandboxTelemetryRelPath) {
+      const diag = readSandboxOfferingTelemetry(join(work, spec.offering.sandboxTelemetryRelPath), {
+        defaultResolverMode: spec.offering.mode,
+        targetSkill: spec.offering.targetSkill,
+        forbiddenSlugs: spec.offering.forbiddenSlugs,
+      });
+      if (diag.diagnostic_warnings.length) logs.offering_diagnostic_warnings = diag.diagnostic_warnings;
+      const hostTelemetry = join(spec.dir, "host", OFFERING_TELEMETRY_FILE);
+      const targetTelemetry = existsSync(hostTelemetry) ? hostTelemetry : join(spec.dir, OFFERING_TELEMETRY_FILE);
+      const existingRows = existsSync(targetTelemetry) ? parseOfferingTelemetry(readFileSync(targetTelemetry, "utf8")) : [];
+      const merged = dedupeOfferingRows([...existingRows, ...diag.rows]);
+      const totalTurns = Math.max(outcome.offering?.turns_total ?? 0, outcome.turns.length, outcome.agent_turns ?? 0, merged.length);
+      const reconciled = reconcileOfferingTurns({ totalTurns, rows: merged, resolverMode: spec.offering.mode });
+      const jsonlBody = reconciled.map(formatOfferingLine).join("\n") + (reconciled.length ? "\n" : "");
+      writeFileSync(targetTelemetry, jsonlBody);
+      offeringSummary = sanitizeOfferingForCustody(summarizeOfferingTelemetry(jsonlBody, { defaultResolverMode: spec.offering.mode }));
+    }
+    if (outcome.artifacts) artifactReceipt = outcome.artifacts;
     Object.assign(record, { turns: outcome.turns, termination: outcome.termination, model_output: outcome.model_output, text_output: outcome.text_output, exit_code: outcome.exit_code, signal: outcome.signal, credited_stall_ms: outcome.credited_stall_ms, session_end: outcome.session_end, opened: outcome.opened, files_read: outcome.files_read, asked: outcome.asked, ...(outcome.unanswered === undefined ? {} : { unanswered: outcome.unanswered }), ...(outcome.provider_stop === undefined ? {} : { provider_stop: outcome.provider_stop }), usage: outcome.usage, cost_micros: outcome.cost_micros, agent_turns: outcome.agent_turns, loaded_bytes: outcome.loaded_bytes });
     if (outcome.termination.kind !== "completed") return finish(null);
     snapshot(baseline, grade);

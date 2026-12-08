@@ -120,7 +120,9 @@ import type { ContractTask } from "../../skill-eval/contract/tasks.ts";
 import type { AgentSession } from "../../trial/sandbox.ts";
 import type { AgentDriver, AgentOutcome } from "../../trial/trial.ts";
 import { DEFAULT_MAX_OUTPUT_TOKENS } from "../../runner/proxy/metering-proxy.ts";
+import { BoundedJsonlWriter, compressTrialArtifacts, type ArtifactBoundsConfig, type ArtifactReceipt } from "../../trial/artifacts.ts";
 import { EVAL_SUBJECT_ENV } from "../../trial/env.ts";
+import { OFFERING_TELEMETRY_FILE, OfferingIsolationError, OfferingRecorder, type OfferingConfig, type OfferingSummary } from "../../trial/offering.ts";
 import type { SessionEnd, Termination, TokenUsage } from "../../types.ts";
 import { parseClaudeCode, skillUse, type SkillRef } from "../../grade/transcript.ts";
 import { UserSim } from "../../usersim/sim.ts";
@@ -198,6 +200,10 @@ export interface ClaudeCodeOptions {
   codexNoSandbox?: boolean;
   /** After the session, copy every rollout under the session's $CODEX_HOME/sessions to codex-sessions/ beside the records, so the voice's own events can be read. Only with codex. */
   codexRollouts?: boolean;
+  /** Optional arm-scoped offering resolver and per-turn telemetry configuration. */
+  offering?: OfferingConfig;
+  /** Optional bounded tool trace capture and trial-close zstd artifact compression config. */
+  artifacts?: ArtifactBoundsConfig;
 }
 
 /** What nextUser returns: the next user message, the session's end, or a termination that ends it. */
@@ -211,7 +217,7 @@ export const assistantText = (m: SdkMessage): string => (m.message?.content ?? [
 type QueryFn = (args: { prompt: AsyncIterable<SdkMessage>; options: Record<string, unknown> }) => AsyncIterable<SdkMessage>;
 
 /** The agent env the adapter adds: proxy, bearer, model purity and host settings. Every name is on U9's agent allowlist. */
-export function claudeCodeEnv(o: Pick<ClaudeCodeOptions, "model" | "provider" | "proxy" | "codex" | "sessionKind" | "skillGateDeadlineMs" | "disable1mContext" | "codexNoSandbox">): Record<string, string> {
+export function claudeCodeEnv(o: Pick<ClaudeCodeOptions, "model" | "provider" | "proxy" | "codex" | "sessionKind" | "skillGateDeadlineMs" | "disable1mContext" | "codexNoSandbox" | "offering">): Record<string, string> {
   return {
     ...(o.codex ? { OPENAI_API_KEY: (o.codex.proxy ?? o.proxy).token } : {}),
     ...(o.codex && o.codexNoSandbox ? { GSTACK_CODEX_NO_SANDBOX: "1" } : {}),
@@ -234,6 +240,7 @@ export function claudeCodeEnv(o: Pick<ClaudeCodeOptions, "model" | "provider" | 
     ...(o.sessionKind ? { GSTACK_SESSION_KIND: o.sessionKind } : {}),
     ...(o.skillGateDeadlineMs ? { GSTACK_SKILL_GATE_DEADLINE_MS: String(o.skillGateDeadlineMs) } : {}),
     ...(o.disable1mContext ? { CLAUDE_CODE_DISABLE_1M_CONTEXT: "1" } : {}),
+    ...(o.offering ? { GSTACK_EVAL_RESOLVER_MODE: o.offering.mode } : {}),
   };
 }
 
@@ -411,10 +418,20 @@ export function claudeCodeDriver(o: ClaudeCodeOptions): ClaudeCodeDriver {
         }
       }
       const transcript = join(o.out, "transcript.ndjson");
+      const offeringRecorder = o.offering ? new OfferingRecorder(o.offering, join(o.out, OFFERING_TELEMETRY_FILE)) : null;
+      const toolTraceWriter = o.artifacts ? new BoundedJsonlWriter(join(o.out, "tool-trace.jsonl"), o.artifacts) : null;
+      let offeringTurn = 0;
+      const prepareUserPrompt = async (rawPrompt: string): Promise<string> => {
+        if (!offeringRecorder) return rawPrompt;
+        offeringTurn++;
+        const { promptBlock } = await offeringRecorder.recordTurn(offeringTurn, rawPrompt);
+        return promptBlock ? promptBlock + "\n\n" + rawPrompt : rawPrompt;
+      };
+      const firstPrompt = await prepareUserPrompt(task.prompt);
       const query = o.query ?? ((await import("@anthropic-ai/claude-agent-sdk")).query as unknown as QueryFn);
       const messages: SdkMessage[] = [];
       const inbox = new Inbox();
-      inbox.push(userMessage(task.prompt));
+      inbox.push(userMessage(firstPrompt));
       const abort = new AbortController();
       let stop: Termination | null = null;
       let missingQuestion: string | null = null;
@@ -596,6 +613,16 @@ export function claudeCodeDriver(o: ClaudeCodeOptions): ClaudeCodeDriver {
           try {
             messages.push(m);
             appendFileSync(transcript, JSON.stringify(m) + "\n");
+            if (toolTraceWriter && (m.type === "assistant" || m.type === "user") && Array.isArray(m.message?.content)) {
+              const turnNum = offeringTurn || agentTurns + 1;
+              for (const b of m.message.content as SdkMessage[]) {
+                if (m.type === "assistant" && b.type === "tool_use") {
+                  toolTraceWriter.write({ turn: turnNum, kind: "tool_use", id: b.id, name: b.name, input: b.input, subagent: Boolean(m.parent_tool_use_id) });
+                } else if (m.type === "user" && b.type === "tool_result") {
+                  toolTraceWriter.write({ turn: turnNum, kind: "tool_result", tool_use_id: b.tool_use_id, is_error: b.is_error === true, content: b.content, subagent: Boolean(m.parent_tool_use_id) });
+                }
+              }
+            }
             if (m.type === "system" && m.subtype === "init") {
               if (!m.parent_tool_use_id && idleSince !== null) {
                 waited += performance.now() - idleSince;
@@ -654,14 +681,16 @@ export function claudeCodeDriver(o: ClaudeCodeOptions): ClaudeCodeDriver {
               const next = asked ?? (m.subtype === "success" ? await sim.afterTurn(turnText) : { end: "max_turns" });
               turnText = "";
               if ("reply" in next) {
-                inbox.push(userMessage(next.reply));
+                const replyText = await pausing(() => prepareUserPrompt(next.reply));
+                inbox.push(userMessage(replyText));
                 awaitingResult = true;
               } else if (waitMs !== null && m.subtype === "success" && holding().length) {
                 idleSince = performance.now();
                 awaitingResult = true;
               } else if (o.followUp && !followed && m.subtype === "success" && o.followUp.needed(messages.map((x) => JSON.stringify(x) + "\n").join(""))) {
                 followed = true;
-                inbox.push(userMessage(o.followUp.text));
+                const followText = await pausing(() => prepareUserPrompt(o.followUp!.text));
+                inbox.push(userMessage(followText));
                 awaitingResult = true;
               } else {
                 if (waitMs === null && holding().length) log("adapter: the session ended at its turn's result with background work still out (" + holding().join("; ") + "); this run sets no background wait, so nothing held it\n");
@@ -671,6 +700,7 @@ export function claudeCodeDriver(o: ClaudeCodeOptions): ClaudeCodeDriver {
               }
             }
           } catch (error) {
+            if (error instanceof OfferingIsolationError) throw error;
             infra(error);
             break;
           }
@@ -680,6 +710,7 @@ export function claudeCodeDriver(o: ClaudeCodeOptions): ClaudeCodeDriver {
           log("adapter: infra failure, not the arm's: the SDK stream ended with no result for the turn (CLI exit code " + exitCode + ", signal " + exitSignal + ")\n");
         }
       } catch (error) {
+        if (error instanceof OfferingIsolationError) throw error;
         stoppedAt = performance.now();
         settled = true;
         clearTimeout(timer);
@@ -719,6 +750,9 @@ export function claudeCodeDriver(o: ClaudeCodeOptions): ClaudeCodeDriver {
       } catch (error) {
         infra(error);
       }
+      toolTraceWriter?.close();
+      const offeringSummary: OfferingSummary | undefined = offeringRecorder ? offeringRecorder.finalize(offeringTurn) : undefined;
+      const artifactReceipt: ArtifactReceipt | undefined = o.artifacts ? compressTrialArtifacts({ trialDir: o.out, hostDir: o.out, config: o.artifacts }).receipt : undefined;
       const size = (f: string) => {
         try {
           return o.skill?.dir ? statSync(join(o.skill.dir, f)).size : 0;
@@ -742,6 +776,8 @@ export function claudeCodeDriver(o: ClaudeCodeOptions): ClaudeCodeDriver {
         cost_micros: null,
         agent_turns: agentTurns || null,
         loaded_bytes: o.skill?.dir ? use.files.reduce((s, f) => s + size(f), 0) : null,
+        ...(offeringSummary ? { offering: offeringSummary } : {}),
+        ...(artifactReceipt ? { artifacts: artifactReceipt } : {}),
       };
     },
   };

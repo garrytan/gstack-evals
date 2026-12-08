@@ -56,8 +56,10 @@ import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import type { SidecarTask } from "../../skill-eval/contract/sidecar.ts";
 import type { ContractTask } from "../../skill-eval/contract/tasks.ts";
-import type { AgentSession } from "../../trial/sandbox.ts";
+import { BoundedJsonlWriter, compressTrialArtifacts, type ArtifactBoundsConfig, type ArtifactReceipt } from "../../trial/artifacts.ts";
 import { EVAL_SUBJECT_ENV } from "../../trial/env.ts";
+import { OFFERING_TELEMETRY_FILE, OfferingRecorder, type OfferingConfig, type OfferingSummary } from "../../trial/offering.ts";
+import type { AgentSession } from "../../trial/sandbox.ts";
 import type { AgentDriver, AgentOutcome } from "../../trial/trial.ts";
 import type { Termination, TokenUsage } from "../../types.ts";
 import { parseCodex, skillUse, type SkillRef } from "../../grade/transcript.ts";
@@ -124,6 +126,10 @@ export interface CodexOptions {
   switches?: { bin: string; keys: readonly string[] };
   /** What init.json records about the arm beside the host's own facts: gstack's pin, the arm tree's digest and the sha256 of the arm's prompt-input capture, each null where the arm has none. */
   arm?: CodexArmRecord;
+  /** Optional arm-scoped offering resolver and per-turn telemetry configuration. */
+  offering?: OfferingConfig;
+  /** Optional bounded tool trace capture and trial-close zstd artifact compression config. */
+  artifacts?: ArtifactBoundsConfig;
 }
 
 export interface CodexArmRecord {
@@ -133,8 +139,8 @@ export interface CodexArmRecord {
 }
 
 /** The agent env the adapter adds: the slot's bearer, by the name the provider definition reads, and the session kind. */
-export function codexEnv(o: Pick<CodexOptions, "proxy" | "sessionKind">): Record<string, string> {
-  return { OPENAI_API_KEY: o.proxy.token, [EVAL_SUBJECT_ENV]: "1", ...(o.sessionKind ? { GSTACK_SESSION_KIND: o.sessionKind } : {}) };
+export function codexEnv(o: Pick<CodexOptions, "proxy" | "sessionKind" | "offering">): Record<string, string> {
+  return { OPENAI_API_KEY: o.proxy.token, [EVAL_SUBJECT_ENV]: "1", ...(o.sessionKind ? { GSTACK_SESSION_KIND: o.sessionKind } : {}), ...(o.offering ? { GSTACK_EVAL_RESOLVER_MODE: o.offering.mode } : {}) };
 }
 
 /** The proxy provider and host settings, as -c key=value pairs whose values are TOML; Claude Code's Codex voice writes the same. */
@@ -315,6 +321,9 @@ export function codexDriver(o: CodexOptions): CodexDriver {
       let message = task.prompt;
       let termination: Termination = { kind: "completed" };
       const host = await hostFacts(session, o);
+      const offeringRecorder = o.offering ? new OfferingRecorder(o.offering, join(o.out, OFFERING_TELEMETRY_FILE)) : null;
+      const toolTraceWriter = o.artifacts ? new BoundedJsonlWriter(join(o.out, "tool-trace.jsonl"), o.artifacts) : null;
+      let turnsExecuted = 0;
       let rollouts: { copied: string[]; failed: string[] } | null = null;
       const records = () => {
         writeFileSync(join(o.out, "init.json"), JSON.stringify({ model: o.model, provider: o.provider, reasoning_effort: o.effort, hook_trust: o.hookTrust === true, bin: o.bin ?? CODEX_BIN, codex_version: host.codex_version, hooks_json_sha256: host.hooks_json_sha256, switches: host.switches, gstack: o.arm?.gstack ?? null, arm_tree_sha256: o.arm?.tree_sha256 ?? null, prompt_input_sha256: o.arm?.prompt_input_sha256 ?? null, settings: o.settings ?? {}, thread_id: thread, argv: first, resume_argv: resumes, rollouts }, null, 2) + "\n");
@@ -324,6 +333,12 @@ export function codexDriver(o: CodexOptions): CodexDriver {
         if (left <= 0) {
           termination = { kind: "timeout" };
           break;
+        }
+        turnsExecuted = turn;
+        let stdinMessage = message;
+        if (offeringRecorder) {
+          const { promptBlock } = await offeringRecorder.recordTurn(turn, message);
+          if (promptBlock) stdinMessage = promptBlock + "\n\n" + message;
         }
         const argv = [o.bin ?? CODEX_BIN, ...codexArgs(o, thread)];
         if (thread) resumes.push(argv);
@@ -342,7 +357,7 @@ export function codexDriver(o: CodexOptions): CodexDriver {
         }, left);
         child.stderr?.on("data", (d: Buffer) => appendFileSync(stderrLog, d));
         child.stdin?.on("error", () => {});
-        child.stdin?.end(message);
+        child.stdin?.end(stdinMessage);
         const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => child.on("close", (code, signal) => resolve({ code, signal })));
         const spawnError = new Promise<Error>((resolve) => child.on("error", resolve));
         if (child.stdout) {
@@ -357,6 +372,9 @@ export function codexDriver(o: CodexOptions): CodexDriver {
             }
             if (typeof ev.item?.id === "string") ev.item.id = turn + ":" + ev.item.id;
             events.push(ev);
+            if (toolTraceWriter && ev.type === "item.completed" && ev.item && ev.item.type !== "agent_message") {
+              toolTraceWriter.write({ turn, ...ev.item });
+            }
             if (ev.type === "thread.started" && typeof ev.thread_id === "string") thread ??= ev.thread_id;
             else if (ev.type === "item.completed" && ev.item?.type === "agent_message" && ev.item.text?.trim()) texts.push(ev.item.text);
             else if (ev.type === "turn.completed") {
@@ -382,6 +400,7 @@ export function codexDriver(o: CodexOptions): CodexDriver {
           termination = { kind: "missing", code: "E_INFRA_FAILURE" };
           break;
         }
+        if (offeringRecorder) offeringRecorder.ingestCodexRollout(rollout);
         const fresh = codexQuestions(rollout).filter((q) => !seen.has(q.call_id) && q.questions.length);
         for (const q of fresh) seen.add(q.call_id);
         const ask = (x: CodexQuestion): AskQuestion => ({ question: x.title, ...(x.options ? { options: x.options.map((label) => ({ label })) } : {}) });
@@ -409,6 +428,9 @@ export function codexDriver(o: CodexOptions): CodexDriver {
       const { turns, calls, outputs } = parseCodex(events);
       const use = skillUse(calls, o.skill, outputs);
       writeFileSync(join(o.out, "calls.json"), JSON.stringify({ calls, opened: use.opened, files_read: use.files }, null, 2) + "\n");
+      toolTraceWriter?.close();
+      const offeringSummary: OfferingSummary | undefined = offeringRecorder ? offeringRecorder.finalize(turnsExecuted) : undefined;
+      const artifactReceipt: ArtifactReceipt | undefined = o.artifacts ? compressTrialArtifacts({ trialDir: o.out, hostDir: o.out, config: o.artifacts }).receipt : undefined;
       const size = (f: string) => {
         try {
           return o.skill?.dir ? statSync(join(o.skill.dir, f)).size : 0;
@@ -419,6 +441,8 @@ export function codexDriver(o: CodexOptions): CodexDriver {
       return {
         turns, termination, opened: o.skill ? use.opened : null, files_read: use.files, asked: [...sim.asked, ...classified], unanswered: questions.filter((q) => q.unanswered).reduce((n, q) => n + q.questions.length, 0), usage, cost_micros: null, agent_turns: null,
         loaded_bytes: o.skill?.dir ? use.files.reduce((s, f) => s + size(f), 0) : null,
+        ...(offeringSummary ? { offering: offeringSummary } : {}),
+        ...(artifactReceipt ? { artifacts: artifactReceipt } : {}),
       };
     },
   };
