@@ -1,7 +1,55 @@
 // Shared fixtures for the workbench tests: a loop config that opens cleanly. Not a test file, so test files may import it.
+import type { FetchLike, SelftestRunner } from "../../src/rig/preflight-gate.ts";
 import type { LoopConfig } from "../../src/workbench/loop.ts";
 
 export const hex = (n: number, len = 64) => n.toString(16).padStart(len, "0");
+
+export const STUB_PREFLIGHT_ENV: Record<string, string> = {
+  PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+  ANTHROPIC_API_KEY: "stub-not-a-key",
+  OPENAI_API_KEY: "stub-not-a-key",
+  OPENROUTER_API_KEY: "stub-not-a-key",
+  GEMINI_API_KEY: "stub-not-a-key",
+};
+
+export const mockOkPreflightFetch: FetchLike = async (input) => {
+  const url = String(input);
+  if (url.includes("anthropic.com")) {
+    return Response.json({
+      id: "msg_mock",
+      type: "message",
+      content: [{ type: "text", text: "OK" }],
+      stop_reason: "end_turn",
+      usage: { input_tokens: 4, output_tokens: 2 },
+    });
+  }
+  if (url.includes("openai.com")) {
+    return Response.json({
+      id: "resp_mock",
+      status: "completed",
+      output: [{ type: "message", content: [{ type: "output_text", text: "OK" }] }],
+      usage: { input_tokens: 4, output_tokens: 2, total_tokens: 6 },
+    });
+  }
+  if (url.includes("generativelanguage.googleapis.com")) {
+    return Response.json({
+      candidates: [{ content: { parts: [{ text: "OK" }] } }],
+      usageMetadata: { promptTokenCount: 4, candidatesTokenCount: 2, totalTokenCount: 6 },
+    });
+  }
+  return Response.json({
+    id: "gen_mock",
+    choices: [{ index: 0, message: { role: "assistant", content: "OK" }, finish_reason: "stop" }],
+    usage: { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 },
+  });
+};
+
+export const mockOkPreflightSelftest: SelftestRunner = async () => ({
+  ok: true,
+  code: null,
+  checks: [],
+  durationMs: 0,
+});
 
 export function loopConfig(over: Partial<LoopConfig> = {}): LoopConfig {
   const tasks = Array.from({ length: 12 }, (_, i) => "t" + (i + 1));

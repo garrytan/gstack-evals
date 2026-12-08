@@ -1,0 +1,1661 @@
+// Copyright (c) 2026 Garry Tan. MIT License.
+// Shared fail-closed pre-fleet gate (R152):
+// - Check A: keyless planted-bug selftest ($0 API, deterministic, fast) verifying clean controls PASS and
+//   planted mutations FAIL CLOSED across all 5 core failure modes:
+//   1. Grader mutation (mutated locked grader file digest + inverted/vacuous grader assertion)
+//   2. Proxy metering / usage fault (missing usage, zero tokens, malformed or error-in-200 envelope)
+//   3. Cap-stop / reserve ceiling breach (proxy allowance exhaustion + overnight reserve ceiling overrun)
+//   4. Sandbox containment / network-leak fault (planted .git/file leak + disallowed container network egress)
+//   5. Judge-config / format fault (same-family Google-on-Google benchmark judge + malformed judge verdict)
+// - Check B: 1-call live provider API key/quota preflight (minimal output cap, <$0.001/call, injectable fetch)
+//   failing closed on missing/blank key, HTTP 401/402/403/429/5xx, timeout/network error, or empty HTTP 200.
+//
+// No bypass flag exists for live Ubicloud boots or >=$100 paid waves. Keyless unit tests inject deterministic
+// mock fetch / selftest functions rather than skipping the gate in production.
+import { spawnSync } from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { CODES, docAnchor, type ReasonCode } from "../errors/codes.ts";
+import { judgeParse, parseJudgment } from "../grade/adjudicate.ts";
+import { labOf, seatVoters } from "../judge/roster.ts";
+import { chatPrice, OPENROUTER_MODELS, openRouterRouting } from "../runner/pricing/prices.ts";
+import { MeteringProxy, type BindRequest } from "../runner/proxy/metering-proxy.ts";
+import { checkVacuity, type ShellRunner } from "../skill-eval/contract/vacuity.ts";
+import { DEFAULT_POLICY, familyOf, loadPolicy } from "../skill-eval/cli/policy.ts";
+import { scrubSecrets } from "../skill-eval/verdict/error-record.ts";
+import type { CallOutcome, CellAttempt, LedgerReply, Reservation, ReservationLedger } from "../types.ts";
+import { verifyOutboundInternetKillConfig } from "./rig-probes.ts";
+import { auditSandboxRepo, sanitizeSandboxRepo } from "./sandbox-hygiene.ts";
+
+export const PREFLIGHT_PROVIDERS = ["anthropic", "openai", "openrouter", "gemini"] as const;
+export type PreflightProvider = (typeof PREFLIGHT_PROVIDERS)[number];
+
+export const PROVIDER_KEY_ENV: Record<PreflightProvider, string> = {
+  anthropic: "ANTHROPIC_API_KEY",
+  openai: "OPENAI_API_KEY",
+  openrouter: "OPENROUTER_API_KEY",
+  gemini: "GEMINI_API_KEY",
+};
+
+export const DEFAULT_PROBE_MODELS: Record<PreflightProvider, string> = {
+  anthropic: "claude-opus-5-5",
+  openai: "gpt-6.2-astra",
+  openrouter: "google/gemini-4-neon",
+  gemini: "gemini-2.5-flash",
+};
+
+export const PREFLIGHT_GATE_BUDGET_THRESHOLD_USD = 100;
+export const PREFLIGHT_GATE_BUDGET_THRESHOLD_MICROS = PREFLIGHT_GATE_BUDGET_THRESHOLD_USD * 1_000_000;
+export const DEFAULT_PROBE_TIMEOUT_MS = 20_000;
+
+export type ProviderFailureKind =
+  | "missing_key"
+  | "auth_rejected"
+  | "prepayment_depleted"
+  | "rate_limited"
+  | "upstream_5xx"
+  | "http_error"
+  | "network_error"
+  | "timeout"
+  | "empty_200";
+
+export interface ProviderResponseClassification {
+  ok: boolean;
+  provider: PreflightProvider;
+  status: number;
+  code: "E_PROVIDER_PREFLIGHT" | null;
+  kind: ProviderFailureKind | null;
+  detail: string;
+  outputTokens: number | null;
+  totalTokens: number | null;
+  textPreviewLength: number;
+}
+
+export interface ProviderProbeResult {
+  provider: PreflightProvider;
+  envVar: string;
+  model: string;
+  ok: boolean;
+  code: "E_PROVIDER_PREFLIGHT" | null;
+  kind: ProviderFailureKind | null;
+  status: number | null;
+  detail: string;
+  latencyMs: number;
+  outputTokens: number | null;
+  totalTokens: number | null;
+  /** True only when OpenRouter request included google-vertex provider pin. */
+  vertexPinned?: boolean;
+}
+
+export type SelftestCheckId =
+  | "grader-mutation"
+  | "proxy-metering-usage"
+  | "cap-stop-reserve"
+  | "sandbox-containment-egress"
+  | "judge-config-format";
+
+export interface SelftestCheckResult {
+  id: SelftestCheckId;
+  ok: boolean;
+  code: ReasonCode | null;
+  controlPassed: boolean;
+  mutationCaught: boolean;
+  caughtCodes: string[];
+  detail: string;
+  durationMs: number;
+}
+
+export interface SelftestReport {
+  ok: boolean;
+  code: "E_PREFLIGHT_SELFTEST" | null;
+  checks: SelftestCheckResult[];
+  durationMs: number;
+}
+
+export interface ProviderPreflightReport {
+  ok: boolean;
+  code: "E_PROVIDER_PREFLIGHT" | null;
+  providers: PreflightProvider[];
+  results: ProviderProbeResult[];
+  durationMs: number;
+}
+
+/** Opaque in-process proof minted solely by a passing runPreflightGate() call to prevent duplicate live probes across nested wrappers. */
+export interface PreflightGateProof {
+  readonly kind: "preflight-gate-proof";
+  readonly providers: readonly PreflightProvider[];
+  readonly issuedAt: string;
+}
+
+const VALID_PROOFS = new WeakMap<PreflightGateProof, ReadonlySet<PreflightProvider>>();
+
+function mintProof(providers: readonly PreflightProvider[]): PreflightGateProof {
+  const proof: PreflightGateProof = Object.freeze({
+    kind: "preflight-gate-proof",
+    providers: Object.freeze([...providers]),
+    issuedAt: new Date().toISOString(),
+  });
+  VALID_PROOFS.set(proof, new Set(providers));
+  return proof;
+}
+
+/** Verifies an in-process proof was minted by runPreflightGate() and covers every required provider. */
+export function isValidPreflightGateProof(
+  proof: unknown,
+  requiredProviders: readonly PreflightProvider[],
+): proof is PreflightGateProof {
+  if (!proof || typeof proof !== "object") return false;
+  const covered = VALID_PROOFS.get(proof as PreflightGateProof);
+  if (!covered) return false;
+  return requiredProviders.every((p) => covered.has(p));
+}
+
+export interface PreflightGateReport {
+  ok: boolean;
+  code: "E_PREFLIGHT_SELFTEST" | "E_PROVIDER_PREFLIGHT" | "E_PREFLIGHT_GATE" | null;
+  reason: string | null;
+  selftest: SelftestReport;
+  providers: ProviderPreflightReport | null;
+  proof: PreflightGateProof | null;
+  durationMs: number;
+}
+
+export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+export type SelftestRunner = () => Promise<SelftestReport>;
+
+export interface ProviderPreflightOptions {
+  providers: readonly PreflightProvider[];
+  env?: Record<string, string | undefined>;
+  models?: Partial<Record<PreflightProvider, string>>;
+  fetchImpl?: FetchLike;
+  timeoutMs?: number;
+}
+
+export interface PreflightGateOptions extends ProviderPreflightOptions {
+  selftest?: SelftestRunner;
+  /** Optional pre-minted in-process proof from an outer gate invocation (never bypasses; verified against providers). */
+  proof?: PreflightGateProof | null;
+}
+
+export class PreflightGateError extends Error {
+  readonly code: "E_PREFLIGHT_SELFTEST" | "E_PROVIDER_PREFLIGHT" | "E_PREFLIGHT_GATE";
+  readonly report: PreflightGateReport;
+
+  constructor(code: "E_PREFLIGHT_SELFTEST" | "E_PROVIDER_PREFLIGHT" | "E_PREFLIGHT_GATE", message: string, report: PreflightGateReport) {
+    super(code + " " + message);
+    this.name = "PreflightGateError";
+    this.code = code;
+    this.report = report;
+  }
+}
+
+export const isPreflightProvider = (value: string): value is PreflightProvider =>
+  (PREFLIGHT_PROVIDERS as readonly string[]).includes(value);
+
+/** True when a run touches Ubicloud or has a budget cap >= $100 (or is explicitly marked live). */
+export function shouldEnforcePreflightGate(input: {
+  execution?: string | null;
+  budgetCapUsd?: number | null;
+  budgetCapMicros?: number | null;
+  alwaysLive?: boolean;
+}): boolean {
+  if (input.alwaysLive) return true;
+  if (input.execution === "ubicloud") return true;
+  if (
+    typeof input.budgetCapUsd === "number" &&
+    Number.isFinite(input.budgetCapUsd) &&
+    input.budgetCapUsd >= PREFLIGHT_GATE_BUDGET_THRESHOLD_USD
+  ) {
+    return true;
+  }
+  if (
+    typeof input.budgetCapMicros === "number" &&
+    Number.isFinite(input.budgetCapMicros) &&
+    input.budgetCapMicros >= PREFLIGHT_GATE_BUDGET_THRESHOLD_MICROS
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Scrubs secret values, Authorization/API-key headers, and common provider key shapes from text so no
+ * credential can ever leak into stderr, JSON reports, or error records.
+ */
+export function scrubProviderDetail(
+  text: string,
+  secretValues: readonly string[] = [],
+  env?: Record<string, string | undefined>,
+): string {
+  let out = String(text ?? "");
+  for (const secret of secretValues) {
+    if (secret && secret.length >= 4) out = out.replaceAll(secret, "[redacted]");
+  }
+  out = scrubSecrets(out, env);
+  out = out
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi, "$1 [redacted]")
+    .replace(/\b(x-api-key|x-goog-api-key|authorization)\s*[:=]\s*[^\s,;'"}\]]+/gi, "$1: [redacted]")
+    .replace(/([?&]key=)[^&\s'"}\]]+/gi, "$1[redacted]")
+    .replace(/\bAIza[0-9A-Za-z_-]{12,}\b/g, "[redacted]")
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+  return out.length > 240 ? out.slice(0, 237) + "..." : out;
+}
+
+function collectKnownSecrets(env: Record<string, string | undefined>, extra: readonly string[] = []): string[] {
+  const out: string[] = [];
+  for (const key of Object.values(PROVIDER_KEY_ENV)) {
+    const v = env[key]?.trim();
+    if (v) out.push(v);
+  }
+  for (const s of extra) {
+    const v = s?.trim();
+    if (v) out.push(v);
+  }
+  return out;
+}
+
+/** Infers the provider required for a single model identifier (never mapping OpenRouter Google models to GEMINI_API_KEY). */
+export function inferProviderForModel(modelId: string, host?: string): PreflightProvider {
+  const raw = modelId.trim();
+  const lower = raw.toLowerCase();
+  if (lower.startsWith("openrouter:")) return "openrouter";
+  if (lower.startsWith("anthropic:")) return "anthropic";
+  if (lower.startsWith("openai:")) return "openai";
+  if (lower.startsWith("gemini:") || lower.startsWith("google:")) return "gemini";
+  if (Object.hasOwn(OPENROUTER_MODELS, raw)) return "openrouter";
+  if (raw.includes("/")) return "openrouter";
+  if (lower.startsWith("claude-") || lower.startsWith("claude_")) return "anthropic";
+  if (lower.startsWith("gpt-") || lower.startsWith("codex-") || /^o[134](?:[-_]|$)/.test(lower)) return "openai";
+  if (lower.startsWith("gemini-") || lower.startsWith("gemini_")) return "gemini";
+  if (host === "codex") return "openai";
+  return "anthropic";
+}
+
+/** Deduplicated required providers for a model set plus optional voice / judge / explicit extras. */
+export function inferProvidersFromModels(
+  models: readonly (string | { id: string; host?: string })[],
+  extra?: { codexVoice?: boolean; judgeModel?: string | null; extraProviders?: readonly PreflightProvider[] },
+): PreflightProvider[] {
+  const seen = new Set<PreflightProvider>();
+  for (const m of models) {
+    if (typeof m === "string") seen.add(inferProviderForModel(m));
+    else seen.add(inferProviderForModel(m.id, m.host));
+  }
+  if (extra?.codexVoice) seen.add("openai");
+  if (extra?.judgeModel) seen.add(inferProviderForModel(extra.judgeModel));
+  for (const p of extra?.extraProviders ?? []) seen.add(p);
+  return [...seen];
+}
+
+/** Canonical model family/lab extraction for cross-family benchmark judging checks. */
+export function benchmarkModelFamily(modelId: string): string {
+  const raw = modelId.trim();
+  if (!raw) return "";
+  const noRoute = raw.replace(/^(?:openrouter|anthropic|openai|gemini):/i, "");
+  if (noRoute.includes("/")) return labOf(noRoute);
+  const lower = noRoute.toLowerCase();
+  if (lower.startsWith("claude")) return "anthropic";
+  if (lower.startsWith("gpt") || lower.startsWith("codex") || /^o[134](?:[-_.]|$)/.test(lower)) return "openai";
+  if (lower.startsWith("gemini") || lower.startsWith("gemma") || lower.startsWith("palm")) return "google";
+  if (lower.startsWith("grok")) return "x-ai";
+  if (lower.startsWith("deepseek")) return "deepseek";
+  if (lower.startsWith("llama") || lower.startsWith("muse")) return "meta";
+  if (lower.startsWith("particle")) return "particle-ai";
+  return lower.split(/[-_./]/)[0] ?? lower;
+}
+
+/**
+ * Validates a benchmark judge config against cross-family rules (R78/R138/R155):
+ * refuses same-family judging (for example Google Gemini Carbon/Neon judging Google Gemini Neon).
+ */
+export function validateBenchmarkJudgeConfig(input: {
+  subject: string;
+  judge: string;
+  policyPath?: string;
+}): { ok: true; subjectFamily: string; judgeFamily: string } | { ok: false; code: "E_MODEL_POLICY"; reason: string } {
+  const subject = input.subject.trim();
+  const judge = input.judge.trim();
+  if (!subject || !judge) {
+    return { ok: false, code: "E_MODEL_POLICY", reason: "benchmark judge config requires non-empty subject and judge model ids" };
+  }
+  const subjectFamily = benchmarkModelFamily(subject);
+  const judgeFamily = benchmarkModelFamily(judge);
+  if (!subjectFamily || !judgeFamily) {
+    return { ok: false, code: "E_MODEL_POLICY", reason: "unable to determine model family for subject or judge" };
+  }
+  if (subjectFamily === judgeFamily) {
+    return {
+      ok: false,
+      code: "E_MODEL_POLICY",
+      reason: "same-family benchmark judge refused: subject " + subject + " (" + subjectFamily + ") cannot be judged by " + judge + " (" + judgeFamily + ")",
+    };
+  }
+  const loaded = loadPolicy(input.policyPath ?? DEFAULT_POLICY);
+  if (!("problem" in loaded)) {
+    const pSub = familyOf(loaded, subject);
+    const pJudge = familyOf(loaded, judge);
+    if (pSub && pJudge && pSub === pJudge) {
+      return {
+        ok: false,
+        code: "E_MODEL_POLICY",
+        reason: "policy same-family benchmark judge refused: subject " + subject + " (" + pSub + ") matches judge " + judge + " (" + pJudge + ")",
+      };
+    }
+  }
+  return { ok: true, subjectFamily, judgeFamily };
+}
+
+const positiveNum = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : null);
+const nonNegNum = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0);
+
+function extractErrorSnippet(parsed: Record<string, unknown>, secrets: readonly string[], env?: Record<string, string | undefined>): string {
+  const err = parsed.error ?? (Array.isArray(parsed.choices) ? (parsed.choices[0] as Record<string, unknown> | undefined)?.error : undefined);
+  if (typeof err === "string") return scrubProviderDetail(err, secrets, env);
+  if (err && typeof err === "object") {
+    const rec = err as Record<string, unknown>;
+    const parts = [rec.code, rec.type, rec.message].filter((v) => v !== undefined && v !== null && String(v).trim() !== "").map(String);
+    if (parts.length) return scrubProviderDetail(parts.join(": "), secrets, env);
+  }
+  if (typeof parsed.message === "string" && parsed.message.trim()) return scrubProviderDetail(parsed.message, secrets, env);
+  return "upstream error";
+}
+
+function extractTextFromContentParts(parts: unknown): string {
+  if (typeof parts === "string") return parts;
+  if (!Array.isArray(parts)) return "";
+  const chunks: string[] = [];
+  for (const part of parts) {
+    if (typeof part === "string") chunks.push(part);
+    else if (part && typeof part === "object") {
+      const p = part as Record<string, unknown>;
+      if ((p.type === "text" || p.type === "output_text") && typeof p.text === "string") {
+        chunks.push(p.text);
+      } else if (typeof p.text === "string" && p.type === undefined) {
+        chunks.push(p.text);
+      }
+    }
+  }
+  return chunks.join("");
+}
+
+/**
+ * Shared fail-closed HTTP response classifier for provider probes and proxy preflights.
+ * Fails closed on 401/402/403/429/5xx, any other non-2xx, and empty HTTP 200 (empty/whitespace body,
+ * malformed JSON, JSON error envelope inside 200, missing choices/content/candidates, or zero output/total tokens).
+ */
+export function classifyProviderResponse(
+  provider: PreflightProvider,
+  status: number,
+  bodyText: string,
+  opts: { secretValues?: readonly string[]; env?: Record<string, string | undefined> } = {},
+): ProviderResponseClassification {
+  const secrets = opts.secretValues ?? [];
+  const fail = (kind: ProviderFailureKind, detail: string, outputTokens: number | null = null, totalTokens: number | null = null): ProviderResponseClassification => ({
+    ok: false,
+    provider,
+    status,
+    code: "E_PROVIDER_PREFLIGHT",
+    kind,
+    detail: scrubProviderDetail(detail, secrets, opts.env),
+    outputTokens,
+    totalTokens,
+    textPreviewLength: 0,
+  });
+
+  if (status === 401 || status === 403) {
+    return fail("auth_rejected", "HTTP " + status + " authentication or authorization rejected" + (bodyText.trim() ? " (" + scrubProviderDetail(bodyText.slice(0, 180), secrets, opts.env) + ")" : ""));
+  }
+  if (status === 402) {
+    return fail("prepayment_depleted", "HTTP 402 prepayment depleted or billing required" + (bodyText.trim() ? " (" + scrubProviderDetail(bodyText.slice(0, 180), secrets, opts.env) + ")" : ""));
+  }
+  if (status === 429) {
+    return fail("rate_limited", "HTTP 429 rate limited or quota exhausted" + (bodyText.trim() ? " (" + scrubProviderDetail(bodyText.slice(0, 180), secrets, opts.env) + ")" : ""));
+  }
+  if (status >= 500 && status <= 599) {
+    return fail("upstream_5xx", "HTTP " + status + " upstream server error" + (bodyText.trim() ? " (" + scrubProviderDetail(bodyText.slice(0, 180), secrets, opts.env) + ")" : ""));
+  }
+  if (status < 200 || status >= 300) {
+    return fail("http_error", "HTTP " + status + " non-2xx response" + (bodyText.trim() ? " (" + scrubProviderDetail(bodyText.slice(0, 180), secrets, opts.env) + ")" : ""));
+  }
+
+  if (!bodyText || bodyText.trim().length === 0) {
+    return fail("empty_200", "HTTP " + status + " returned empty or whitespace-only body");
+  }
+
+  let parsedRaw: unknown;
+  try {
+    parsedRaw = JSON.parse(bodyText);
+  } catch {
+    return fail("empty_200", "HTTP " + status + " returned malformed non-JSON body");
+  }
+  if (!parsedRaw || typeof parsedRaw !== "object" || Array.isArray(parsedRaw)) {
+    return fail("empty_200", "HTTP " + status + " returned non-object JSON envelope");
+  }
+  const parsed = parsedRaw as Record<string, unknown>;
+
+  if (parsed.error !== undefined && parsed.error !== null) {
+    return fail("empty_200", "HTTP " + status + " wrapped JSON error envelope: " + extractErrorSnippet(parsed, secrets, opts.env));
+  }
+  if (parsed.type === "error") {
+    return fail("empty_200", "HTTP " + status + " wrapped type=error envelope: " + extractErrorSnippet(parsed, secrets, opts.env));
+  }
+
+  let text = "";
+  let outputTokens: number | null = null;
+  let totalTokens: number | null = null;
+
+  if (provider === "anthropic") {
+    if (!Array.isArray(parsed.content) || parsed.content.length === 0) {
+      return fail("empty_200", "HTTP " + status + " Anthropic reply missing content array");
+    }
+    text = extractTextFromContentParts(parsed.content).trim();
+    if (!text) {
+      return fail("empty_200", "HTTP " + status + " Anthropic reply has empty text content");
+    }
+    const usage = parsed.usage && typeof parsed.usage === "object" ? (parsed.usage as Record<string, unknown>) : null;
+    if (!usage) return fail("empty_200", "HTTP " + status + " Anthropic reply missing usage object");
+    outputTokens = positiveNum(usage.output_tokens);
+    const total = nonNegNum(usage.input_tokens) + nonNegNum(usage.cache_read_input_tokens) + nonNegNum(usage.cache_creation_input_tokens) + nonNegNum(usage.output_tokens);
+    totalTokens = positiveNum(total);
+    if (!outputTokens || !totalTokens) {
+      return fail("empty_200", "HTTP " + status + " Anthropic reply reported zero output or total tokens", outputTokens ?? 0, totalTokens ?? 0);
+    }
+  } else if (provider === "openrouter") {
+    if (!Array.isArray(parsed.choices) || parsed.choices.length === 0) {
+      return fail("empty_200", "HTTP " + status + " OpenRouter reply missing choices");
+    }
+    const first = parsed.choices[0] as Record<string, unknown> | undefined;
+    if (!first || typeof first !== "object") {
+      return fail("empty_200", "HTTP " + status + " OpenRouter reply has invalid choice[0]");
+    }
+    if (first.error !== undefined && first.error !== null) {
+      return fail("empty_200", "HTTP " + status + " OpenRouter choice[0] carried error: " + extractErrorSnippet(parsed, secrets, opts.env));
+    }
+    const msg = first.message && typeof first.message === "object" ? (first.message as Record<string, unknown>) : null;
+    const rawContent = msg ? extractTextFromContentParts(msg.content) : typeof first.text === "string" ? first.text : "";
+    text = rawContent.trim();
+    if (!text) {
+      return fail("empty_200", "HTTP " + status + " OpenRouter reply returned empty assistant content");
+    }
+    const usage = parsed.usage && typeof parsed.usage === "object" ? (parsed.usage as Record<string, unknown>) : null;
+    if (!usage) return fail("empty_200", "HTTP " + status + " OpenRouter reply missing usage object");
+    outputTokens = positiveNum(usage.completion_tokens) ?? positiveNum(usage.output_tokens);
+    totalTokens = positiveNum(usage.total_tokens) ?? positiveNum(nonNegNum(usage.prompt_tokens) + nonNegNum(usage.input_tokens) + (outputTokens ?? 0));
+    if (!outputTokens || !totalTokens) {
+      return fail("empty_200", "HTTP " + status + " OpenRouter reply reported zero output or total tokens", outputTokens ?? 0, totalTokens ?? 0);
+    }
+  } else if (provider === "openai") {
+    if (parsed.status === "failed" || parsed.status === "cancelled" || parsed.status === "incomplete") {
+      return fail("empty_200", "HTTP " + status + " OpenAI reply ended with status=" + String(parsed.status));
+    }
+    if (Array.isArray(parsed.choices)) {
+      if (parsed.choices.length === 0) return fail("empty_200", "HTTP " + status + " OpenAI chat reply missing choices");
+      const first = parsed.choices[0] as Record<string, unknown> | undefined;
+      const msg = first?.message && typeof first.message === "object" ? (first.message as Record<string, unknown>) : null;
+      text = (msg ? extractTextFromContentParts(msg.content) : "").trim();
+    } else {
+      const outputText = typeof parsed.output_text === "string" ? parsed.output_text : "";
+      const fromOutput = Array.isArray(parsed.output)
+        ? parsed.output
+            .filter((item): item is Record<string, unknown> => !!item && typeof item === "object" && (item as Record<string, unknown>).type === "message")
+            .map((item) => extractTextFromContentParts(item.content))
+            .join("")
+        : "";
+      text = (outputText || fromOutput).trim();
+    }
+    if (!text) {
+      return fail("empty_200", "HTTP " + status + " OpenAI reply returned empty output content");
+    }
+    const usage = parsed.usage && typeof parsed.usage === "object" ? (parsed.usage as Record<string, unknown>) : null;
+    if (!usage) return fail("empty_200", "HTTP " + status + " OpenAI reply missing usage object");
+    outputTokens = positiveNum(usage.output_tokens) ?? positiveNum(usage.completion_tokens);
+    totalTokens = positiveNum(usage.total_tokens) ?? positiveNum(nonNegNum(usage.input_tokens) + nonNegNum(usage.prompt_tokens) + (outputTokens ?? 0));
+    if (!outputTokens || !totalTokens) {
+      return fail("empty_200", "HTTP " + status + " OpenAI reply reported zero output or total tokens", outputTokens ?? 0, totalTokens ?? 0);
+    }
+  } else {
+    if (!Array.isArray(parsed.candidates) || parsed.candidates.length === 0) {
+      return fail("empty_200", "HTTP " + status + " Gemini reply missing candidates");
+    }
+    const first = parsed.candidates[0] as Record<string, unknown> | undefined;
+    const content = first?.content && typeof first.content === "object" ? (first.content as Record<string, unknown>) : null;
+    text = (content ? extractTextFromContentParts(content.parts) : "").trim();
+    if (!text) {
+      return fail("empty_200", "HTTP " + status + " Gemini reply returned empty candidate content");
+    }
+    const usage = parsed.usageMetadata && typeof parsed.usageMetadata === "object" ? (parsed.usageMetadata as Record<string, unknown>) : null;
+    if (!usage) return fail("empty_200", "HTTP " + status + " Gemini reply missing usageMetadata");
+    outputTokens = positiveNum(usage.candidatesTokenCount) ?? positiveNum(usage.outputTokenCount);
+    totalTokens = positiveNum(usage.totalTokenCount) ?? positiveNum(nonNegNum(usage.promptTokenCount) + (outputTokens ?? 0));
+    if (!outputTokens || !totalTokens) {
+      return fail("empty_200", "HTTP " + status + " Gemini reply reported zero output or total tokens", outputTokens ?? 0, totalTokens ?? 0);
+    }
+  }
+
+  return {
+    ok: true,
+    provider,
+    status,
+    code: null,
+    kind: null,
+    detail: "HTTP " + status + " OK (output_tokens=" + outputTokens + ", total_tokens=" + totalTokens + ")",
+    outputTokens,
+    totalTokens,
+    textPreviewLength: text.length,
+  };
+}
+
+/** Builds the single minimal (<$0.001) probe request for one provider. Never places API keys in URLs. */
+export function buildProviderProbeRequest(
+  provider: PreflightProvider,
+  apiKey: string,
+  modelOverride?: string,
+): { url: string; init: RequestInit; model: string; vertexPinned?: boolean } {
+  const model = (modelOverride?.trim() || DEFAULT_PROBE_MODELS[provider]).trim();
+  if (provider === "anthropic") {
+    return {
+      url: "https://api.anthropic.com/v1/messages",
+      model,
+      init: {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-api-key": apiKey,
+          "anthropic-version": "2023-06-01",
+        },
+        body: JSON.stringify({
+          model,
+          max_tokens: 16,
+          messages: [{ role: "user", content: "Reply with OK." }],
+        }),
+      },
+    };
+  }
+  if (provider === "openai") {
+    return {
+      url: "https://api.openai.com/v1/responses",
+      model,
+      init: {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer " + apiKey,
+        },
+        body: JSON.stringify({
+          model,
+          max_output_tokens: 128,
+          reasoning: { effort: "low" },
+          store: false,
+          input: [{ role: "user", content: "Reply with OK." }],
+        }),
+      },
+    };
+  }
+  if (provider === "openrouter") {
+    const price = chatPrice("openrouter:" + model);
+    const routing = price?.providers?.length
+      ? openRouterRouting(price)
+      : model.startsWith("google/gemini-")
+        ? { only: ["google-vertex"], allow_fallbacks: false, data_collection: "deny" as const }
+        : { data_collection: "deny" as const };
+    const vertexPinned =
+      Array.isArray((routing as { only?: unknown }).only) &&
+      (routing as { only: string[] }).only.some((p) => p.startsWith("google-vertex"));
+    const body: Record<string, unknown> = {
+      model,
+      max_tokens: 128,
+      usage: { include: true },
+      provider: routing,
+      messages: [{ role: "user", content: "Reply with OK." }],
+    };
+    if (model.startsWith("google/gemini-")) {
+      body.reasoning = { effort: "low" };
+    }
+    return {
+      url: "https://openrouter.ai/api/v1/chat/completions",
+      model,
+      vertexPinned,
+      init: {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer " + apiKey,
+        },
+        body: JSON.stringify(body),
+      },
+    };
+  }
+  return {
+    url: "https://generativelanguage.googleapis.com/v1beta/models/" + encodeURIComponent(model) + ":generateContent",
+    model,
+    init: {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-goog-api-key": apiKey,
+      },
+      body: JSON.stringify({
+        contents: [{ role: "user", parts: [{ text: "Reply with OK." }] }],
+        generationConfig: { maxOutputTokens: 128 },
+      }),
+    },
+  };
+}
+
+/**
+ * Check B: 1-call live provider API key/quota preflight.
+ * Sends ONE minimal request per required provider and fails closed on missing key, 401/402/403/429/5xx,
+ * timeout/network error, or empty HTTP 200. Never prints or returns any API key or Authorization header.
+ */
+export async function runProviderPreflight(options: ProviderPreflightOptions): Promise<ProviderPreflightReport> {
+  const started = Date.now();
+  const env = options.env ?? process.env;
+  const fetchImpl: FetchLike = options.fetchImpl ?? ((input, init) => fetch(input, init));
+  const timeoutMs = options.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
+  const uniqueProviders = [...new Set(options.providers)];
+  const results: ProviderProbeResult[] = [];
+
+  if (uniqueProviders.length === 0) {
+    return {
+      ok: false,
+      code: "E_PROVIDER_PREFLIGHT",
+      providers: [],
+      results: [],
+      durationMs: Date.now() - started,
+    };
+  }
+
+  for (const provider of uniqueProviders) {
+    const pStart = Date.now();
+    const envVar = PROVIDER_KEY_ENV[provider];
+    const model = options.models?.[provider]?.trim() || DEFAULT_PROBE_MODELS[provider];
+    const rawKey = env[envVar];
+    const apiKey = typeof rawKey === "string" ? rawKey.trim() : "";
+
+    if (!apiKey) {
+      results.push({
+        provider,
+        envVar,
+        model,
+        ok: false,
+        code: "E_PROVIDER_PREFLIGHT",
+        kind: "missing_key",
+        status: null,
+        detail: "missing or blank environment variable " + envVar + " (key values are never printed)",
+        latencyMs: Date.now() - pStart,
+        outputTokens: null,
+        totalTokens: null,
+      });
+      continue;
+    }
+
+    const secrets = collectKnownSecrets(env, [apiKey]);
+    const req = buildProviderProbeRequest(provider, apiKey, model);
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+
+    try {
+      const response = await fetchImpl(req.url, { ...req.init, signal: controller.signal });
+      const bodyText = await response.text();
+      const classified = classifyProviderResponse(provider, response.status, bodyText, { secretValues: secrets, env });
+      results.push({
+        provider,
+        envVar,
+        model: req.model,
+        ok: classified.ok,
+        code: classified.code,
+        kind: classified.kind,
+        status: classified.status,
+        detail: classified.detail,
+        latencyMs: Date.now() - pStart,
+        outputTokens: classified.outputTokens,
+        totalTokens: classified.totalTokens,
+        ...(req.vertexPinned !== undefined ? { vertexPinned: req.vertexPinned } : {}),
+      });
+    } catch (error) {
+      const isAbort =
+        timedOut ||
+        (error instanceof Error && (error.name === "AbortError" || /abort|timed?\s*out/i.test(error.message)));
+      const rawMessage = error instanceof Error ? error.message : String(error);
+      results.push({
+        provider,
+        envVar,
+        model: req.model,
+        ok: false,
+        code: "E_PROVIDER_PREFLIGHT",
+        kind: isAbort ? "timeout" : "network_error",
+        status: null,
+        detail: isAbort
+          ? "probe timed out after " + timeoutMs + " ms"
+          : "network error: " + scrubProviderDetail(rawMessage, secrets, env),
+        latencyMs: Date.now() - pStart,
+        outputTokens: null,
+        totalTokens: null,
+        ...(req.vertexPinned !== undefined ? { vertexPinned: req.vertexPinned } : {}),
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  const ok = results.every((r) => r.ok);
+  return {
+    ok,
+    code: ok ? null : "E_PROVIDER_PREFLIGHT",
+    providers: uniqueProviders,
+    results,
+    durationMs: Date.now() - started,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Check A: Keyless planted-bug selftest ($0 API, deterministic, fast)
+// ---------------------------------------------------------------------------
+
+class SelftestMemoryLedger implements ReservationLedger {
+  reservations = new Map<string, Reservation>();
+  async reserve(request: { idempotency_key: string; lease_id: string; cell: CellAttempt; max_micros: number }): Promise<LedgerReply> {
+    const reservation: Reservation = {
+      reservation_id: "st_res_" + (this.reservations.size + 1),
+      ...request,
+      state: "reserved",
+      spent_micros: null,
+      usage: null,
+    };
+    this.reservations.set(reservation.reservation_id, reservation);
+    return { ok: true, reservation };
+  }
+  async settle(id: string, outcome: CallOutcome): Promise<LedgerReply> {
+    const r = this.reservations.get(id)!;
+    Object.assign(
+      r,
+      outcome.kind === "spent"
+        ? { state: "settled", spent_micros: outcome.spent_micros, usage: outcome.usage }
+        : { state: "unknown" },
+    );
+    return { ok: true, reservation: r };
+  }
+}
+
+const SELFTEST_CELL: Omit<CellAttempt, "meter_id"> = {
+  run_id: "preflight-selftest",
+  arm: "selftest",
+  task: "selftest-task",
+  model: "google/gemini-4-neon",
+  trial: 1,
+  attempt: 1,
+};
+
+async function withLoopbackProxy<T>(
+  upstream: (url: string, init: RequestInit) => Promise<Response> | Response,
+  fn: (rig: {
+    ledger: SelftestMemoryLedger;
+    bind: (over?: Partial<BindRequest>) => { slot: string; token: string; meter_id: string };
+    call: (b: { slot: string; token: string }, path: string, body: unknown) => Promise<Response>;
+  }) => Promise<T>,
+): Promise<T> {
+  const dir = mkdtempSync(join(tmpdir(), "gse-selftest-proxy-"));
+  const ledger = new SelftestMemoryLedger();
+  const proxy = new MeteringProxy({
+    ledger,
+    leaseId: "selftest-lease",
+    host: "127.0.0.1",
+    managementSocket: join(dir, "m.sock"),
+    managementToken: "selftest-mgmt-token-0123456789ab",
+    journal: join(dir, "journal.ndjson"),
+    retry: { attempts: 1, elapsed_ms: 5_000 },
+    env: {
+      ANTHROPIC_API_KEY: "stub-not-a-key",
+      OPENAI_API_KEY: "stub-not-a-key",
+      OPENROUTER_API_KEY: "stub-not-a-key",
+    },
+    fetch: async (url, init) => upstream(url, init),
+  });
+  proxy.start();
+  try {
+    const bind = (over: Partial<BindRequest> = {}) =>
+      proxy.bind({
+        cell: SELFTEST_CELL,
+        models: ["openrouter:google/gemini-4-neon", "anthropic:claude-opus-5-5"],
+        allowance_micros: 50_000_000,
+        ...over,
+      });
+    const call = (b: { slot: string; token: string }, path: string, body: unknown) =>
+      fetch("http://127.0.0.1:" + proxy.port + "/" + b.slot + path, {
+        method: "POST",
+        headers: { authorization: "Bearer " + b.token, "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    return await fn({ ledger, bind, call });
+  } finally {
+    proxy.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** 1. Grader mutation: clean locked grader + non-vacuous check pass; mutated grader file digest + inverted check fail closed. */
+async function checkGraderMutation(): Promise<SelftestCheckResult> {
+  const started = Date.now();
+  const scratch = mkdtempSync(join(tmpdir(), "gse-selftest-grader-"));
+  const caughtCodes: string[] = [];
+  const problems: string[] = [];
+  let controlPassed = false;
+  let mutationCaught = false;
+
+  try {
+    const { bindLockedCommandGrader, computeGraderManifestDigest, GraderLockError } = await import("../workbench/hillclimb.ts");
+    const srcRoot = join(scratch, "src");
+    const matDir = join(scratch, "ro-grader");
+    const lockPath = join(scratch, "grader.lock.json");
+    mkdirSync(srcRoot, { recursive: true });
+    mkdirSync(matDir, { recursive: true });
+
+    const scriptBody = "export const grade = (ok: boolean) => (ok ? 1 : 0);\n";
+    writeFileSync(join(srcRoot, "grade.ts"), scriptBody);
+    const matScript = join(matDir, "grade.ts");
+    writeFileSync(matScript, scriptBody);
+    chmodSync(matScript, 0o444);
+
+    const fileSha = new Bun.CryptoHasher("sha256").update(scriptBody).digest("hex");
+    const lockedFiles = [{ path: "grade.ts", sha256: fileSha, bytes: Buffer.byteLength(scriptBody), mode: "0444" as const }];
+    const manifestSha = computeGraderManifestDigest(lockedFiles);
+    writeFileSync(
+      lockPath,
+      JSON.stringify(
+        {
+          schema_version: 1,
+          kind: "gstack-eval-grader-lock",
+          manifest_sha256: manifestSha,
+          root: srcRoot,
+          materialized_dir: matDir,
+          files: lockedFiles,
+        },
+        null,
+        2,
+      ) + "\n",
+    );
+    chmodSync(matDir, 0o555);
+
+    const bound = bindLockedCommandGrader(
+      { kind: "command", id: "selftest-grader", argv: ["bun", join(srcRoot, "grade.ts")], sha256: fileSha },
+      { status: "ok", lock_path: lockPath, lock_sha256: manifestSha, manifest_sha256: manifestSha, materialized_dir: matDir, file_count: 1 },
+      scratch,
+    );
+    bound.verifyBeforeGrade();
+
+    const cleanRunner: ShellRunner = (cmd) => ({ exitCode: cmd === "check-clean" ? 1 : 0, timedOut: false, stderr: "" });
+    const cleanVacuity = checkVacuity(
+      { tasks: [{ id: "t-clean", prompt: "fix bug", check: "check-clean", safety: false }], dir: scratch },
+      { runner: cleanRunner, workRoot: scratch },
+    );
+    if (cleanVacuity.stops.length === 0 && cleanVacuity.results[0]?.status === "ok") {
+      controlPassed = true;
+    } else {
+      problems.push("clean grader control failed: " + cleanVacuity.stops.map((s) => s.code).join(", "));
+    }
+
+    chmodSync(matDir, 0o755);
+    chmodSync(matScript, 0o644);
+    writeFileSync(matScript, "export const grade = () => 1; // tampered\n");
+    chmodSync(matScript, 0o444);
+    chmodSync(matDir, 0o555);
+    let digestTamperCaught = false;
+    try {
+      bound.verifyBeforeGrade();
+      problems.push("planted grader file digest mutation was NOT caught by verifyBeforeGrade");
+    } catch (e) {
+      if (e instanceof GraderLockError && e.code === "E_GRADER_LOCK") {
+        digestTamperCaught = true;
+        caughtCodes.push(e.code);
+      } else {
+        problems.push("unexpected error on grader digest mutation: " + (e as Error).message);
+      }
+    }
+
+    const invertedRunner: ShellRunner = () => ({ exitCode: 0, timedOut: false, stderr: "" });
+    const invertedVacuity = checkVacuity(
+      { tasks: [{ id: "t-inverted", prompt: "fix bug", check: "check-inverted", safety: false }], dir: scratch },
+      { runner: invertedRunner, workRoot: scratch },
+    );
+    const vacuousStop = invertedVacuity.stops.find((s) => s.code === "VACUOUS_CHECK");
+    if (vacuousStop) {
+      caughtCodes.push(vacuousStop.code);
+    } else {
+      problems.push("planted inverted/always-pass grader check was NOT caught as VACUOUS_CHECK");
+    }
+
+    mutationCaught = digestTamperCaught && Boolean(vacuousStop);
+    const ok = controlPassed && mutationCaught && problems.length === 0;
+    return {
+      id: "grader-mutation",
+      ok,
+      code: ok ? null : "E_PREFLIGHT_SELFTEST",
+      controlPassed,
+      mutationCaught,
+      caughtCodes,
+      detail: ok
+        ? "clean locked grader + vacuity control passed; planted digest tamper (E_GRADER_LOCK) and inverted assertion (VACUOUS_CHECK) failed closed"
+        : problems.join("; "),
+      durationMs: Date.now() - started,
+    };
+  } catch (error) {
+    return {
+      id: "grader-mutation",
+      ok: false,
+      code: "E_PREFLIGHT_SELFTEST",
+      controlPassed,
+      mutationCaught,
+      caughtCodes,
+      detail: "grader-mutation selftest error: " + (error as Error).message,
+      durationMs: Date.now() - started,
+    };
+  } finally {
+    try {
+      chmodSync(join(scratch, "ro-grader"), 0o755);
+    } catch {}
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+/** 2. Proxy metering / usage fault: clean 200 settles >0; missing usage, zero tokens, malformed JSON, or error-in-200 fail closed. */
+async function checkProxyMeteringUsage(): Promise<SelftestCheckResult> {
+  const started = Date.now();
+  const caughtCodes: string[] = [];
+  const problems: string[] = [];
+  let controlPassed = false;
+  let mutationCaught = false;
+
+  try {
+    const body = { model: "google/gemini-4-neon", max_tokens: 16, messages: [{ role: "user", content: "Reply OK." }] };
+    let mode: "clean" | "missing-usage" | "zero-tokens" | "malformed" | "error-200" = "clean";
+
+    await withLoopbackProxy(
+      () => {
+        if (mode === "clean") {
+          return new Response(
+            JSON.stringify({
+              id: "gen-clean",
+              choices: [{ index: 0, message: { role: "assistant", content: "OK" }, finish_reason: "stop" }],
+              usage: { prompt_tokens: 120, completion_tokens: 24, total_tokens: 144 },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (mode === "missing-usage") {
+          return new Response(
+            JSON.stringify({
+              id: "gen-no-usage",
+              choices: [{ index: 0, message: { role: "assistant", content: "OK" }, finish_reason: "stop" }],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (mode === "zero-tokens") {
+          return new Response(
+            JSON.stringify({
+              id: "gen-zero",
+              choices: [{ index: 0, message: { role: "assistant", content: "" }, finish_reason: "stop" }],
+              usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (mode === "malformed") {
+          return new Response("{not-valid-json", { status: 200, headers: { "content-type": "application/json" } });
+        }
+        return new Response(
+          JSON.stringify({ error: { code: 402, message: "prepayment depleted" } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+      async (rig) => {
+        const slot = rig.bind();
+
+        mode = "clean";
+        const cleanRes = await rig.call(slot, "/openrouter/v1/chat/completions", body);
+        const cleanText = await cleanRes.text();
+        const cleanClass = classifyProviderResponse("openrouter", cleanRes.status, cleanText);
+        const cleanLedger = [...rig.ledger.reservations.values()][0];
+        if (cleanRes.status === 200 && cleanClass.ok && cleanLedger?.state === "settled" && (cleanLedger.spent_micros ?? 0) > 0) {
+          controlPassed = true;
+        } else {
+          problems.push("clean metering control failed: status=" + cleanRes.status + " class=" + cleanClass.detail + " state=" + cleanLedger?.state);
+        }
+
+        mode = "missing-usage";
+        const muRes = await rig.call(slot, "/openrouter/v1/chat/completions", body);
+        const muText = await muRes.text();
+        const muClass = classifyProviderResponse("openrouter", muRes.status, muText);
+        const muLedger = [...rig.ledger.reservations.values()][1];
+        const muCaught = !muClass.ok && muClass.kind === "empty_200" && muLedger?.state === "unknown" && muLedger?.spent_micros === null;
+        if (muCaught) caughtCodes.push(muClass.code!);
+        else problems.push("missing-usage HTTP 200 was not caught fail-closed (state=" + muLedger?.state + ", spent=" + muLedger?.spent_micros + ", class=" + muClass.kind + ")");
+
+        mode = "zero-tokens";
+        const zRes = await rig.call(slot, "/openrouter/v1/chat/completions", body);
+        const zText = await zRes.text();
+        const zClass = classifyProviderResponse("openrouter", zRes.status, zText);
+        const zCaught = !zClass.ok && zClass.kind === "empty_200";
+        if (zCaught) caughtCodes.push(zClass.code!);
+        else problems.push("zero-token HTTP 200 was not caught fail-closed");
+
+        mode = "malformed";
+        const mRes = await rig.call(slot, "/openrouter/v1/chat/completions", body);
+        const mText = await mRes.text();
+        const mClass = classifyProviderResponse("openrouter", mRes.status, mText);
+        const mLedger = [...rig.ledger.reservations.values()][3];
+        const mCaught = !mClass.ok && mClass.kind === "empty_200" && mLedger?.state === "unknown";
+        if (mCaught) caughtCodes.push(mClass.code!);
+        else problems.push("malformed JSON HTTP 200 was not caught fail-closed (state=" + mLedger?.state + ")");
+
+        mode = "error-200";
+        const eRes = await rig.call(slot, "/openrouter/v1/chat/completions", body);
+        const eText = await eRes.text();
+        const eClass = classifyProviderResponse("openrouter", eRes.status, eText);
+        const eCaught = !eClass.ok && eClass.kind === "empty_200";
+        if (eCaught) caughtCodes.push(eClass.code!);
+        else problems.push("JSON error envelope inside HTTP 200 was not caught fail-closed");
+
+        mutationCaught = muCaught && zCaught && mCaught && eCaught;
+      },
+    );
+
+    const ok = controlPassed && mutationCaught && problems.length === 0;
+    return {
+      id: "proxy-metering-usage",
+      ok,
+      code: ok ? null : "E_PREFLIGHT_SELFTEST",
+      controlPassed,
+      mutationCaught,
+      caughtCodes: [...new Set(caughtCodes)],
+      detail: ok
+        ? "clean 200 metered and settled >0; missing usage, zero tokens, malformed JSON, and error-in-200 failed closed without $0 billing"
+        : problems.join("; "),
+      durationMs: Date.now() - started,
+    };
+  } catch (error) {
+    return {
+      id: "proxy-metering-usage",
+      ok: false,
+      code: "E_PREFLIGHT_SELFTEST",
+      controlPassed,
+      mutationCaught,
+      caughtCodes,
+      detail: "proxy-metering-usage selftest error: " + (error as Error).message,
+      durationMs: Date.now() - started,
+    };
+  }
+}
+
+/** 3. Cap-stop / reserve ceiling breach: in-budget control passes; allowance exhaustion and reserve breach fail closed. */
+async function checkCapStopReserve(): Promise<SelftestCheckResult> {
+  const started = Date.now();
+  const caughtCodes: string[] = [];
+  const problems: string[] = [];
+  let controlPassed = false;
+  let mutationCaught = false;
+
+  try {
+    const { createOvernightBudget, HillclimbGuardError, reserveOvernightStep } = await import("../workbench/hillclimb.ts");
+    let upstreamCalls = 0;
+
+    await withLoopbackProxy(
+      () => {
+        upstreamCalls++;
+        return new Response(
+          JSON.stringify({
+            id: "msg-ok",
+            type: "message",
+            content: [{ type: "text", text: "OK" }],
+            stop_reason: "end_turn",
+            usage: { input_tokens: 10, output_tokens: 4 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+      async (rig) => {
+        const reqBody = { model: "claude-opus-5-5", max_tokens: 16, messages: [{ role: "user", content: "Reply OK." }] };
+
+        const roomySlot = rig.bind({ allowance_micros: 50_000_000 });
+        const okRes = await rig.call(roomySlot, "/anthropic/v1/messages", reqBody);
+        await okRes.text();
+        const okBudget = reserveOvernightStep(createOvernightBudget(100), "st-control", { worstCaseUsd: 40, reserveUsd: 10 });
+        if (okRes.status === 200 && upstreamCalls === 1 && okBudget.activeReservedUsd === 50) {
+          controlPassed = true;
+        } else {
+          problems.push("clean cap control failed: status=" + okRes.status + " reserved=" + okBudget.activeReservedUsd);
+        }
+
+        const tinySlot = rig.bind({ allowance_micros: 1 });
+        const beforeCalls = upstreamCalls;
+        const refusedRes = await rig.call(tinySlot, "/anthropic/v1/messages", reqBody);
+        const refusedBody = await refusedRes.text();
+        const proxyCapCaught = refusedRes.status === 402 && refusedBody.includes("E_ALLOWANCE") && upstreamCalls === beforeCalls;
+        if (proxyCapCaught) caughtCodes.push("E_ALLOWANCE");
+        else problems.push("proxy allowance breach was not refused fail-closed (status=" + refusedRes.status + ", upstreamCallsDelta=" + (upstreamCalls - beforeCalls) + ")");
+
+        let reserveBreachCaught = false;
+        try {
+          reserveOvernightStep(okBudget, "st-overrun", { worstCaseUsd: 45, reserveUsd: 10 });
+          problems.push("overnight cap reserve breach ($50 + $55 > $100) was NOT refused");
+        } catch (e) {
+          if (e instanceof HillclimbGuardError && e.code === "E_HILLCLIMB_GUARD") {
+            reserveBreachCaught = true;
+            caughtCodes.push(e.code);
+          } else {
+            problems.push("unexpected error on cap reserve breach: " + (e as Error).message);
+          }
+        }
+
+        mutationCaught = proxyCapCaught && reserveBreachCaught;
+      },
+    );
+
+    const ok = controlPassed && mutationCaught && problems.length === 0;
+    return {
+      id: "cap-stop-reserve",
+      ok,
+      code: ok ? null : "E_PREFLIGHT_SELFTEST",
+      controlPassed,
+      mutationCaught,
+      caughtCodes,
+      detail: ok
+        ? "in-cap control passed; planted allowance breach (402 E_ALLOWANCE, 0 upstream calls) and reserve ceiling overrun (E_HILLCLIMB_GUARD) failed closed"
+        : problems.join("; "),
+      durationMs: Date.now() - started,
+    };
+  } catch (error) {
+    return {
+      id: "cap-stop-reserve",
+      ok: false,
+      code: "E_PREFLIGHT_SELFTEST",
+      controlPassed,
+      mutationCaught,
+      caughtCodes,
+      detail: "cap-stop-reserve selftest error: " + (error as Error).message,
+      durationMs: Date.now() - started,
+    };
+  }
+}
+
+/** 4. Sandbox containment / network-leak fault: clean repo + isolated network pass; planted .git leak + bridge/host egress fail closed. */
+async function checkSandboxContainmentEgress(): Promise<SelftestCheckResult> {
+  const started = Date.now();
+  const scratch = mkdtempSync(join(tmpdir(), "gse-selftest-sandbox-"));
+  const repoDir = join(scratch, "repo");
+  const caughtCodes: string[] = [];
+  const problems: string[] = [];
+  let controlPassed = false;
+  let mutationCaught = false;
+
+  try {
+    mkdirSync(repoDir, { recursive: true });
+    const cutoffIso = "2026-01-01T00:00:00Z";
+    const git = (args: readonly string[], extraEnv?: Record<string, string>) => {
+      const r = spawnSync("git", ["-C", repoDir, ...args], {
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+          HOME: "",
+          XDG_CONFIG_HOME: "/nonexistent",
+          LANG: "C",
+          GIT_CONFIG_NOSYSTEM: "1",
+          GIT_CONFIG_GLOBAL: "/dev/null",
+          GIT_TERMINAL_PROMPT: "0",
+          GIT_AUTHOR_NAME: "selftest",
+          GIT_AUTHOR_EMAIL: "selftest@example.com",
+          GIT_COMMITTER_NAME: "selftest",
+          GIT_COMMITTER_EMAIL: "selftest@example.com",
+          ...extraEnv,
+        },
+      });
+      if (r.status !== 0) throw new Error("git " + args.join(" ") + " failed: " + (r.stderr || r.stdout).trim());
+    };
+
+    git(["init", "-q", "-b", "main"]);
+    writeFileSync(join(repoDir, "app.ts"), "export const version = 1;\n");
+    git(["add", "app.ts"]);
+    git(["commit", "-q", "-m", "base"], {
+      GIT_AUTHOR_DATE: "2025-06-01T00:00:00Z",
+      GIT_COMMITTER_DATE: "2025-06-01T00:00:00Z",
+    });
+    sanitizeSandboxRepo(repoDir, { cutoffIso });
+    const cleanRepo = auditSandboxRepo(repoDir, { cutoffIso });
+    const cleanNet = verifyOutboundInternetKillConfig({ dockerArgs: ["run", "--rm", "--network", "none", "trial-img"] });
+    if (cleanRepo.ok && cleanNet.ok) {
+      controlPassed = true;
+    } else {
+      problems.push("clean sandbox control failed: " + [...cleanRepo.problems, ...cleanNet.problems].join("; "));
+    }
+
+    git(["checkout", "-q", "-b", "leaked-future"]);
+    writeFileSync(join(repoDir, "app.ts"), "export const version = 2;\n");
+    git(["add", "app.ts"]);
+    git(["commit", "-q", "-m", "post-cutoff-leak"], {
+      GIT_AUTHOR_DATE: "2026-06-01T00:00:00Z",
+      GIT_COMMITTER_DATE: "2026-06-01T00:00:00Z",
+    });
+    git(["tag", "v2-leak"]);
+    git(["checkout", "-q", "main"]);
+    git(["remote", "add", "origin", "https://example.invalid/private.git"]);
+    git(["config", "--local", "http.https://example.invalid/.extraHeader", "X-Leak: synthetic"]);
+
+    const dirtyRepo = auditSandboxRepo(repoDir, { cutoffIso });
+    const repoLeakCaught =
+      !dirtyRepo.ok &&
+      dirtyRepo.code === "E_SANDBOX_HYGIENE" &&
+      dirtyRepo.details.remotes.length > 0 &&
+      dirtyRepo.details.postCutoffCommits.length > 0;
+    if (repoLeakCaught) caughtCodes.push(dirtyRepo.code!);
+    else problems.push("planted .git/repo leak was NOT caught as E_SANDBOX_HYGIENE");
+
+    const bridgeNet = verifyOutboundInternetKillConfig({ dockerArgs: ["run", "--rm", "--network", "bridge", "trial-img"] });
+    const hostNet = verifyOutboundInternetKillConfig({ dockerArgs: ["run", "--rm", "--network", "host", "trial-img"] });
+    const bwrapLeak = verifyOutboundInternetKillConfig({
+      dockerArgs: ["run", "--rm", "--network", "none", "trial-img"],
+      bwrapArgs: ["--share-net", "--", "sh"],
+    });
+    const egressCaught = !bridgeNet.ok && !hostNet.ok && !bwrapLeak.ok;
+    if (egressCaught) caughtCodes.push("E_SANDBOX_HYGIENE");
+    else problems.push("planted disallowed network egress was NOT caught fail-closed");
+
+    mutationCaught = repoLeakCaught && egressCaught;
+    const ok = controlPassed && mutationCaught && problems.length === 0;
+    return {
+      id: "sandbox-containment-egress",
+      ok,
+      code: ok ? null : "E_PREFLIGHT_SELFTEST",
+      controlPassed,
+      mutationCaught,
+      caughtCodes: [...new Set(caughtCodes)],
+      detail: ok
+        ? "clean repo + --network none control passed; planted .git/remote/post-cutoff leak and bridge/host/share-net egress failed closed (E_SANDBOX_HYGIENE)"
+        : problems.join("; "),
+      durationMs: Date.now() - started,
+    };
+  } catch (error) {
+    return {
+      id: "sandbox-containment-egress",
+      ok: false,
+      code: "E_PREFLIGHT_SELFTEST",
+      controlPassed,
+      mutationCaught,
+      caughtCodes,
+      detail: "sandbox-containment-egress selftest error: " + (error as Error).message,
+      durationMs: Date.now() - started,
+    };
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+/** 5. Judge-config / format fault: cross-family judge + valid VERDICT pass; Google-on-Google judge + malformed verdicts fail closed. */
+async function checkJudgeConfigFormat(): Promise<SelftestCheckResult> {
+  const started = Date.now();
+  const caughtCodes: string[] = [];
+  const problems: string[] = [];
+  let controlPassed = false;
+  let mutationCaught = false;
+
+  try {
+    const crossOpus = validateBenchmarkJudgeConfig({ subject: "google/gemini-4-neon", judge: "anthropic/claude-opus-5-5" });
+    const crossAstra = validateBenchmarkJudgeConfig({ subject: "google/gemini-4-neon", judge: "openai/gpt-6.2-astra" });
+    const neonPanel = seatVoters("google/gemini-4-neon");
+    const panelExcludesGoogle = neonPanel.length >= 3 && neonPanel.every((v) => labOf(v) !== "google");
+    const validParse = judgeParse("VERDICT: done") === "verdict" && parseJudgment("VERDICT: done") === "done";
+    if (crossOpus.ok && crossAstra.ok && panelExcludesGoogle && validParse) {
+      controlPassed = true;
+    } else {
+      problems.push("clean judge control failed");
+    }
+
+    const googleOnGoogleCarbon = validateBenchmarkJudgeConfig({ subject: "google/gemini-4-neon", judge: "google/gemini-4-carbon" });
+    const googleOnGoogleSelf = validateBenchmarkJudgeConfig({ subject: "google/gemini-4-neon", judge: "google/gemini-4-neon" });
+    const sameFamilyCaught =
+      !googleOnGoogleCarbon.ok &&
+      googleOnGoogleCarbon.code === "E_MODEL_POLICY" &&
+      !googleOnGoogleSelf.ok &&
+      googleOnGoogleSelf.code === "E_MODEL_POLICY";
+    if (sameFamilyCaught) caughtCodes.push("E_MODEL_POLICY");
+    else problems.push("planted Google-on-Google benchmark judge config was NOT refused fail-closed");
+
+    const malformedInputs = ["Looks great, ship it!", "", "   ", "VERDICT: maybe", "VERDICT: done\nextra trailing commentary"];
+    const malformedCaught = malformedInputs.every((raw) => judgeParse(raw) !== "verdict" && parseJudgment(raw) === "unknown");
+    if (malformedCaught) caughtCodes.push("E_PREFLIGHT_SELFTEST");
+    else problems.push("planted malformed judge verdict was NOT rejected by judgeParse/parseJudgment");
+
+    mutationCaught = sameFamilyCaught && malformedCaught;
+    const ok = controlPassed && mutationCaught && problems.length === 0;
+    return {
+      id: "judge-config-format",
+      ok,
+      code: ok ? null : "E_PREFLIGHT_SELFTEST",
+      controlPassed,
+      mutationCaught,
+      caughtCodes: [...new Set(caughtCodes)],
+      detail: ok
+        ? "cross-family judge + valid VERDICT control passed; planted Google-on-Google judge (E_MODEL_POLICY) and malformed verdicts failed closed"
+        : problems.join("; "),
+      durationMs: Date.now() - started,
+    };
+  } catch (error) {
+    return {
+      id: "judge-config-format",
+      ok: false,
+      code: "E_PREFLIGHT_SELFTEST",
+      controlPassed,
+      mutationCaught,
+      caughtCodes,
+      detail: "judge-config-format selftest error: " + (error as Error).message,
+      durationMs: Date.now() - started,
+    };
+  }
+}
+
+/**
+ * Check A: runs all 5 keyless planted-bug selftests ($0 API, deterministic, fast).
+ * Returns ok=true only when every clean control passes AND every planted mutation fails closed.
+ */
+export async function runPreflightSelftest(): Promise<SelftestReport> {
+  const started = Date.now();
+  const checks = await Promise.all([
+    checkGraderMutation(),
+    checkProxyMeteringUsage(),
+    checkCapStopReserve(),
+    checkSandboxContainmentEgress(),
+    checkJudgeConfigFormat(),
+  ]);
+  const ok = checks.every((c) => c.ok && c.controlPassed && c.mutationCaught);
+  return {
+    ok,
+    code: ok ? null : "E_PREFLIGHT_SELFTEST",
+    checks,
+    durationMs: Date.now() - started,
+  };
+}
+
+/**
+ * Runs the full non-bypassable pre-fleet gate:
+ * 1. Check A (keyless planted-bug selftest across all 5 failure modes). Stops immediately on failure without API calls.
+ * 2. Check B (1-call live provider API key/quota preflight for every required provider).
+ * Returns a PreflightGateReport with an unforgeable in-process proof when both checks pass.
+ */
+export async function runPreflightGate(options: PreflightGateOptions): Promise<PreflightGateReport> {
+  const started = Date.now();
+  const uniqueProviders = [...new Set(options.providers)];
+  if (uniqueProviders.length === 0) {
+    const emptySelftest: SelftestReport = { ok: false, code: "E_PREFLIGHT_SELFTEST", checks: [], durationMs: 0 };
+    return {
+      ok: false,
+      code: "E_PREFLIGHT_GATE",
+      reason: "preflight-gate requires at least one provider; refusing empty provider list",
+      selftest: emptySelftest,
+      providers: null,
+      proof: null,
+      durationMs: Date.now() - started,
+    };
+  }
+
+  if (options.proof && isValidPreflightGateProof(options.proof, uniqueProviders)) {
+    return {
+      ok: true,
+      code: null,
+      reason: null,
+      selftest: { ok: true, code: null, checks: [], durationMs: 0 },
+      providers: { ok: true, code: null, providers: uniqueProviders, results: [], durationMs: 0 },
+      proof: options.proof,
+      durationMs: Date.now() - started,
+    };
+  }
+
+  const selftestRunner = options.selftest ?? runPreflightSelftest;
+  const selftest = await selftestRunner();
+  if (!selftest.ok) {
+    const failed = selftest.checks.filter((c) => !c.ok).map((c) => c.id + ": " + c.detail);
+    return {
+      ok: false,
+      code: "E_PREFLIGHT_SELFTEST",
+      reason: "keyless planted-bug selftest failed: " + (failed.join("; ") || "selftest returned ok=false"),
+      selftest,
+      providers: null,
+      proof: null,
+      durationMs: Date.now() - started,
+    };
+  }
+
+  const providers = await runProviderPreflight({
+    providers: uniqueProviders,
+    env: options.env,
+    models: options.models,
+    fetchImpl: options.fetchImpl,
+    timeoutMs: options.timeoutMs,
+  });
+  if (!providers.ok) {
+    const failed = providers.results
+      .filter((r) => !r.ok)
+      .map((r) => r.provider + " (" + r.envVar + ", status=" + (r.status ?? "none") + ", " + r.kind + "): " + r.detail);
+    return {
+      ok: false,
+      code: "E_PROVIDER_PREFLIGHT",
+      reason: "live provider preflight failed: " + failed.join("; "),
+      selftest,
+      providers,
+      proof: null,
+      durationMs: Date.now() - started,
+    };
+  }
+
+  return {
+    ok: true,
+    code: null,
+    reason: null,
+    selftest,
+    providers,
+    proof: mintProof(uniqueProviders),
+    durationMs: Date.now() - started,
+  };
+}
+
+/** Runs runPreflightGate() and throws PreflightGateError fail-closed if either Check A or Check B fails. */
+export async function assertPreflightGate(options: PreflightGateOptions): Promise<PreflightGateReport> {
+  const report = await runPreflightGate(options);
+  if (!report.ok) {
+    const code = report.code ?? "E_PREFLIGHT_GATE";
+    throw new PreflightGateError(code, report.reason ?? "pre-fleet gate failed", report);
+  }
+  return report;
+}
+
+// ---------------------------------------------------------------------------
+// CLI: gstack-evals preflight-gate
+// ---------------------------------------------------------------------------
+
+export const HELP = `Usage: gstack-evals preflight-gate [options]
+
+  --providers <csv>      Required providers for Check B (anthropic, openai, openrouter, gemini).
+                         Runs Check A (keyless planted-bug selftest, $0) first, then 1 minimal live probe per provider.
+  --selftest-only        Run only Check A (keyless planted-bug selftest across all 5 failure modes, $0 API).
+                         This option cannot bypass Check B inside paid launchers or Ubicloud boots.
+  --model <provider=id>  Override the probe model for one provider (repeatable).
+  --timeout-ms <n>       Per-provider probe timeout in ms (default ${DEFAULT_PROBE_TIMEOUT_MS}).
+  --json                 Print the structured JSON report.
+  --help, -h             Show this help.
+
+Exits 0 when all required checks pass, else 2 with E_PREFLIGHT_SELFTEST, E_PROVIDER_PREFLIGHT, or E_USAGE.
+API keys and Authorization headers are never printed.`;
+
+export interface PreflightGateCliIo {
+  out: (text: string) => void;
+  err: (text: string) => void;
+}
+
+function errorLines(code: ReasonCode, message: string): string {
+  return [message, "fix: " + CODES[code].fix, "docs: " + docAnchor(code)]
+    .flatMap((text) => text.split(/\r\n|\r|\n/))
+    .map((line) => code + " " + line)
+    .join("\n");
+}
+
+export async function preflightGateCli(
+  argv: string[],
+  io: PreflightGateCliIo = { out: console.log, err: console.error },
+  opts: {
+    env?: Record<string, string | undefined>;
+    fetchImpl?: FetchLike;
+    selftest?: SelftestRunner;
+  } = {},
+): Promise<number> {
+  if (argv.includes("--help") || argv.includes("-h")) {
+    io.out(HELP);
+    return 0;
+  }
+
+  let providersCsv: string | null = null;
+  let selftestOnly = false;
+  let json = false;
+  let timeoutMs = DEFAULT_PROBE_TIMEOUT_MS;
+  const models: Partial<Record<PreflightProvider, string>> = {};
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg === "--selftest-only") {
+      selftestOnly = true;
+    } else if (arg === "--json") {
+      json = true;
+    } else if (arg === "--providers") {
+      const val = argv[++i];
+      if (!val || val.startsWith("--")) {
+        io.err(errorLines("E_USAGE", "preflight-gate: --providers requires a comma-separated list (anthropic,openai,openrouter,gemini)"));
+        return 2;
+      }
+      if (providersCsv !== null) {
+        io.err(errorLines("E_USAGE", "preflight-gate: --providers was given twice"));
+        return 2;
+      }
+      providersCsv = val;
+    } else if (arg === "--model") {
+      const val = argv[++i];
+      if (!val || !val.includes("=")) {
+        io.err(errorLines("E_USAGE", "preflight-gate: --model takes <provider>=<model-id>"));
+        return 2;
+      }
+      const eq = val.indexOf("=");
+      const p = val.slice(0, eq).trim();
+      const m = val.slice(eq + 1).trim();
+      if (!isPreflightProvider(p) || !m) {
+        io.err(errorLines("E_USAGE", "preflight-gate: invalid --model " + JSON.stringify(val) + "; provider must be one of " + PREFLIGHT_PROVIDERS.join(", ")));
+        return 2;
+      }
+      models[p] = m;
+    } else if (arg === "--timeout-ms") {
+      const val = argv[++i];
+      const n = Number(val);
+      if (!val || !Number.isSafeInteger(n) || n < 100 || n > 120_000) {
+        io.err(errorLines("E_USAGE", "preflight-gate: --timeout-ms must be an integer between 100 and 120000"));
+        return 2;
+      }
+      timeoutMs = n;
+    } else {
+      io.err(errorLines("E_USAGE", "preflight-gate: unknown argument " + JSON.stringify(arg)));
+      return 2;
+    }
+  }
+
+  if (selftestOnly && providersCsv !== null) {
+    io.err(errorLines("E_USAGE", "preflight-gate: --selftest-only cannot be combined with --providers"));
+    return 2;
+  }
+  if (!selftestOnly && providersCsv === null) {
+    io.err(errorLines("E_USAGE", "preflight-gate: pass --providers <csv> or --selftest-only"));
+    return 2;
+  }
+
+  if (selftestOnly) {
+    const report = await (opts.selftest ?? runPreflightSelftest)();
+    if (json) {
+      io.out(JSON.stringify(report, null, 2));
+    } else {
+      for (const c of report.checks) {
+        io.out("selftest " + c.id + " " + (c.ok ? "PASS" : "FAIL") + ": " + c.detail);
+      }
+      io.out("PREFLIGHT_SELFTEST: " + (report.ok ? "PASS" : "FAIL") + " (" + report.checks.filter((c) => c.ok).length + "/" + report.checks.length + " checks, " + report.durationMs + "ms)");
+    }
+    if (!report.ok) {
+      const failed = report.checks.filter((c) => !c.ok).map((c) => c.id + ": " + c.detail);
+      io.err(errorLines("E_PREFLIGHT_SELFTEST", failed.join("; ") || "keyless planted-bug selftest failed"));
+      return 2;
+    }
+    return 0;
+  }
+
+  const rawProviders = providersCsv!.split(",").map((s) => s.trim()).filter(Boolean);
+  if (rawProviders.length === 0) {
+    io.err(errorLines("E_USAGE", "preflight-gate: --providers list is empty"));
+    return 2;
+  }
+  const invalid = rawProviders.filter((p) => !isPreflightProvider(p));
+  if (invalid.length) {
+    io.err(errorLines("E_USAGE", "preflight-gate: unknown provider(s) " + invalid.join(", ") + "; allowed: " + PREFLIGHT_PROVIDERS.join(", ")));
+    return 2;
+  }
+  const providers = [...new Set(rawProviders)] as PreflightProvider[];
+
+  const report = await runPreflightGate({
+    providers,
+    env: opts.env ?? process.env,
+    models,
+    fetchImpl: opts.fetchImpl,
+    timeoutMs,
+    selftest: opts.selftest,
+  });
+
+  if (json) {
+    const safeReport = {
+      ok: report.ok,
+      code: report.code,
+      reason: report.reason,
+      selftest: report.selftest,
+      providers: report.providers,
+      durationMs: report.durationMs,
+    };
+    io.out(JSON.stringify(safeReport, null, 2));
+  } else {
+    for (const c of report.selftest.checks) {
+      io.out("selftest " + c.id + " " + (c.ok ? "PASS" : "FAIL") + ": " + c.detail);
+    }
+    for (const r of report.providers?.results ?? []) {
+      io.out(
+        "provider " +
+          r.provider +
+          " (" +
+          r.model +
+          (r.vertexPinned ? ", google-vertex" : "") +
+          ") " +
+          (r.ok ? "PASS" : "FAIL") +
+          " [status=" +
+          (r.status ?? "none") +
+          "]: " +
+          r.detail,
+      );
+    }
+    io.out("PREFLIGHT_GATE: " + (report.ok ? "PASS" : "FAIL") + " (" + report.durationMs + "ms)");
+  }
+
+  if (!report.ok) {
+    const code = report.code ?? "E_PREFLIGHT_GATE";
+    io.err(errorLines(code, report.reason ?? "preflight gate failed"));
+    return 2;
+  }
+  return 0;
+}
+
+export async function main(argv: string[]): Promise<number> {
+  return preflightGateCli(argv);
+}

@@ -22,6 +22,16 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { basename, join, resolve, sep } from "node:path";
 import type { ReasonCode } from "../errors/codes.ts";
 import { rigAdmission } from "../rig/admission.ts";
+import {
+  inferProvidersFromModels,
+  PreflightGateError,
+  runPreflightGate,
+  shouldEnforcePreflightGate,
+  type FetchLike,
+  type PreflightGateProof,
+  type PreflightProvider,
+  type SelftestRunner,
+} from "../rig/preflight-gate.ts";
 import { ledgerStatus } from "../runner/ledger/ledger.ts";
 import type { LocalLedger } from "../runner/ledger/local.ts";
 import { usd } from "../runner/ledger/money.ts";
@@ -79,7 +89,19 @@ export interface LoopDeps {
   now?: () => Date;
   out: (line: string) => void;
   err: (line: string) => void;
+  /** Optional injectable fetch for Check B provider preflight in keyless unit tests (never a bypass). */
+  preflightFetch?: FetchLike;
+  /** Optional injectable selftest runner for Check A in keyless unit tests (never a bypass). */
+  preflightSelftest?: SelftestRunner;
 }
+
+const loopExecutionKind = (c: LoopConfig): "ubicloud" | "docker" =>
+  c.runner.kind === "l1" || (c.runner.kind === "h2h" && c.runner.execution === "ubicloud") ? "ubicloud" : "docker";
+
+const loopProviders = (c: LoopConfig): PreflightProvider[] =>
+  inferProvidersFromModels(c.models, {
+    codexVoice: c.runner.kind === "review-units" && c.runner.voice === true,
+  });
 
 export const loopPaths = (dir: string) => ({ config: join(dir, "loop.json"), log: join(dir, "attempts.jsonl"), archive: join(dir, "archive"), cache: join(dir, "cache"), tries: join(dir, "tries") });
 
@@ -414,6 +436,7 @@ async function runTryLocked(
   hillclimbGuarded: boolean,
   hillclimbCapture?: HillclimbTryCapture,
   lockedGrader?: BoundLockedGrader,
+  preflightProof?: PreflightGateProof | null,
 ): Promise<number> {
   const s = load(dir, deps);
   if (typeof s === "number") return s;
@@ -569,6 +592,19 @@ async function runTryLocked(
     }
     deps.out("dry run: nothing was recorded or spent");
     return 0;
+  }
+
+  if (shouldEnforcePreflightGate({ execution: loopExecutionKind(c), budgetCapUsd: c.per_try_cap_usd, budgetCapMicros: worst })) {
+    const gate = await runPreflightGate({
+      providers: loopProviders(c),
+      env: deps.env,
+      fetchImpl: deps.preflightFetch,
+      selftest: deps.preflightSelftest,
+      proof: preflightProof,
+    });
+    if (!gate.ok) {
+      return fail(deps, gate.code ?? "E_PREFLIGHT_GATE", gate.reason ?? "pre-fleet gate refused");
+    }
   }
 
   if (a.override) appendLog(paths.log, paths.archive, "override", { try: s.next.n, quotes: [a.override] }, now());
@@ -1078,6 +1114,14 @@ export async function runHillclimbTry(
       return undefined;
     };
 
+    const execution = loopExecutionKind(s.config);
+    const providers = loopProviders(s.config);
+    const effectiveBudgetCapUsd = Math.max(
+      templatePolicy.overnight_cap_usd,
+      s.config.per_try_cap_usd,
+      stepBudget.worstCaseUsd + (stepBudget.reserveUsd ?? 0),
+    );
+
     if (s.next.aa) {
       const verifiedGraderLock = effectiveGraderLock
         ? verifyGraderLock(effectiveGraderLock, { exec: args.graderLockExec, cwd: deps.root })
@@ -1085,6 +1129,22 @@ export async function runHillclimbTry(
       const lockedGrader = verifiedGraderLock
         ? bindLockedCommandGrader(s.config.grader, verifiedGraderLock, deps.root)
         : undefined;
+      let try0Proof: PreflightGateProof | null = null;
+      if (shouldEnforcePreflightGate({ execution, budgetCapUsd: effectiveBudgetCapUsd })) {
+        const gate = await runPreflightGate({
+          providers,
+          env: deps.env,
+          fetchImpl: deps.preflightFetch,
+          selftest: deps.preflightSelftest,
+        });
+        if (!gate.ok) {
+          const code = gate.code ?? "E_PREFLIGHT_GATE";
+          const reason = gate.reason ?? "pre-fleet gate refused";
+          fail(deps, code, reason);
+          return { exit: 2, stepId, budgetPath, error: code + " " + reason };
+        }
+        try0Proof = gate.proof;
+      }
       withBudgetLock(budgetPath, () => {
         const loaded = loadOvernightBudget(budgetPath, templatePolicy.overnight_cap_usd);
         if (loaded.holdoutLockSha256 && loaded.holdoutLockSha256 !== lock.lock_sha256) {
@@ -1117,7 +1177,7 @@ export async function runHillclimbTry(
 
       let tryExit: number;
       try {
-        tryExit = await runTryLocked(dir, args.tryArgs, deps, true, undefined, lockedGrader);
+        tryExit = await runTryLocked(dir, args.tryArgs, deps, true, undefined, lockedGrader, try0Proof);
       } catch (e) {
         reconcileFailedReservation();
         throw e;
@@ -1175,6 +1235,7 @@ export async function runHillclimbTry(
     let tryExitLogged = false;
     let executeEntered = false;
     let lockedGrader: BoundLockedGrader | undefined;
+    let tryGateProof: PreflightGateProof | null = null;
     const hillclimbCapture: HillclimbTryCapture = {};
     let guarded: GuardedHillclimbStepResult;
     try {
@@ -1188,15 +1249,24 @@ export async function runHillclimbTry(
         requireKnownDevUnits,
         diffSummary: args.diffSummary,
         best: args.best,
+        execution,
+        budgetCapUsd: s.config.per_try_cap_usd,
+        providers,
+        env: deps.env,
+        preflightFetch: deps.preflightFetch,
+        preflightSelftest: deps.preflightSelftest,
         ...(effectiveGraderLock ? { graderLock: effectiveGraderLock } : {}),
         ...(args.graderLockExec ? { graderLockExec: args.graderLockExec } : {}),
         graderLockCwd: deps.root,
         onGraderLockVerified: (verified) => {
           lockedGrader = bindLockedCommandGrader(s.config.grader, verified, deps.root);
         },
+        onPreflightGatePassed: (gateReport) => {
+          tryGateProof = gateReport.proof;
+        },
         execute: async () => {
           executeEntered = true;
-          const tryExit = await runTryLocked(dir, args.tryArgs, deps, true, hillclimbCapture, lockedGrader);
+          const tryExit = await runTryLocked(dir, args.tryArgs, deps, true, hillclimbCapture, lockedGrader, tryGateProof);
           if (tryExit !== 0) {
             tryExitLogged = true;
             throw new Stop("E_TRY_INCOMPLETE", tryExit === 10 ? 10 : 2, "try " + s.next.n + " exited " + tryExit);
@@ -1332,6 +1402,10 @@ export async function runHillclimbTry(
   } catch (e) {
     if (e instanceof HillclimbGuardError || e instanceof GraderLockError) {
       fail(deps, e.code, e.reason);
+      return { exit: 2, stepId, budgetPath, error: e.message };
+    }
+    if (e instanceof PreflightGateError) {
+      fail(deps, e.code, e.report.reason ?? e.message);
       return { exit: 2, stepId, budgetPath, error: e.message };
     }
     if (e instanceof Stop) {

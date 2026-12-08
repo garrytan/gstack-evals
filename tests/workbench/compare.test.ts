@@ -12,7 +12,7 @@ import { l1Runner, RunnerCapStop, type ArmRequest, type ArmRunner, type ArmSessi
 import { appendLog, readLog } from "../../src/workbench/log.ts";
 import type { LoopConfig } from "../../src/workbench/loop.ts";
 import { closeLoop, graduate, loopPaths, openLoop, runTry, showLog, type LoopDeps } from "../../src/workbench/ops.ts";
-import { loopConfig } from "./helpers.ts";
+import { loopConfig, mockOkPreflightFetch, mockOkPreflightSelftest, STUB_PREFLIGHT_ENV } from "./helpers.ts";
 
 const dirs: string[] = [];
 afterAll(() => dirs.forEach((d) => rmSync(d, { recursive: true, force: true })));
@@ -118,7 +118,7 @@ function setup(o: { cap?: number; config?: Partial<LoopConfig>; fake?: Fake } = 
   const fake: Fake = o.fake ?? { calls: [] };
   const out: string[] = [];
   const err: string[] = [];
-  const deps: LoopDeps = { root: dir, record, ledger: join(dir, "ledger.sqlite"), local: () => null, runner: () => fakeRunner(fake), out: (s) => out.push(s), err: (s) => err.push(s) };
+  const deps: LoopDeps = { root: dir, record, ledger: join(dir, "ledger.sqlite"), local: () => null, runner: () => fakeRunner(fake), env: STUB_PREFLIGHT_ENV, preflightFetch: mockOkPreflightFetch, preflightSelftest: mockOkPreflightSelftest, out: (s) => out.push(s), err: (s) => err.push(s) };
   const loop = join(dir, "loops", config.skill.name, config.loop_id);
   return { dir, record, config, configPath, fake, out, err, deps, loop, rows: () => readLog(loopPaths(loop).log, loopPaths(loop).archive) };
 }
@@ -470,8 +470,12 @@ describe("hardening before try 0 (GST-4282)", () => {
   test("a second compare command on a loop with a try running fails fast with E_LOOP_LOCKED and writes nothing; the lock goes when the try ends", async () => {
     const s = await opened();
     let open!: () => void;
+    let enteredSmoke!: () => void;
+    const smokeStarted = new Promise<void>((r) => (enteredSmoke = r));
+    s.fake.onRun = () => enteredSmoke();
     s.fake.gate = new Promise<void>((r) => (open = r));
     const first = runTry(s.loop, { skill_sha: BASE, plan: NOISE_PLAN }, s.deps);
+    await smokeStarted;
     expect(existsSync(join(s.loop, "lock"))).toBe(true);
     const rows = s.rows().length;
     expect(await runTry(s.loop, { skill_sha: BASE, plan: NOISE_PLAN }, s.deps)).toBe(2);

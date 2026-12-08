@@ -12,6 +12,7 @@ import { loopTarget } from "../../src/smoke/loops.ts";
 import { armKey, exposed, h2hFailure, h2hRunner, RunnerCapStop, UnsettledRun, type ArmRequest, type Exec, type H2hRunCell } from "../../src/workbench/arms.ts";
 import { checkLoop, l1VmMicros, type H2hRunnerConfig, type LoopConfig } from "../../src/workbench/loop.ts";
 import { loopPaths, openLoop, runTry, type LoopDeps } from "../../src/workbench/ops.ts";
+import { mockOkPreflightFetch, mockOkPreflightSelftest, STUB_PREFLIGHT_ENV } from "./helpers.ts";
 import { readLog } from "../../src/workbench/log.ts";
 import { events, exposure, readStrictExposure, strictExposure, type Ev } from "../../lanes/outcome-skills/h2h/sessions/exposure.ts";
 import { Ledger } from "../../quick/laneb/runner/ledger.ts";
@@ -1093,6 +1094,9 @@ describe("h2hRunner execution, metering, validation, confinement, cache pins, an
       record,
       ledger: join(work, "local.sqlite"),
       local: () => null,
+      env: STUB_PREFLIGHT_ENV,
+      preflightFetch: mockOkPreflightFetch,
+      preflightSelftest: mockOkPreflightSelftest,
       out: (l) => out.push(l),
       err: (l) => err.push(l),
       runner: (c) => {

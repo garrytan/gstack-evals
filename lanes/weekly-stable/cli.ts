@@ -7,6 +7,13 @@ import { createHash } from "node:crypto";
 import { closeSync, copyFileSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { L1, l1Main, unsettledHostLoss, type PartPlan } from "../../quick/laneb/l1/l1.ts";
+import {
+  assertPreflightGate,
+  type FetchLike,
+  type PreflightGateReport,
+  type SelftestRunner,
+} from "../../src/rig/preflight-gate.ts";
+import { weeklyProvidersForModel } from "./prepare-run.ts";
 import { readRows, type Row } from "../../quick/laneb/runner/ledger.ts";
 import { ARMS_DIR, armsCheck, contaminationSearch, skillRoutingOf, tarShasOf, treesOf, writeManifests, type SkillSwitch } from "./arms.ts";
 import { approve, baseOf, dirOf, guard, isoWeek, loadTaskSetFile, markDone, modelsOf, partItems, partNameOf, pilotTaskSetOf, pinnedV2NeonTaskSet, profileFor, projection, resolveModelMultiLangPins, resolveMultiLangPins, solEffortOf, taskSetForModel, taskSetOf, teardownProfileFor, WEEK_DIR_SYM, weekBase, weekPlan, weekSeed, type ModelTaskSetRef, type TaskSetRef, type TaskSetSpec, type WeekState } from "./plan.ts";
@@ -16,7 +23,7 @@ import { byWeekDesc, decide, resolveWeek, standingHold, type Decision, type Held
 
 const usage = (m: string): never => { throw new Error("E_USAGE " + m); };
 const USAGE = "usage: weekly resolve <work> [--now <iso>] [--remeasure <n> --week <YYYY-MM-DD>] [--task-set v1|v2 --task-set-file <manifest.json> [--neon-task-set-file <manifest.json>] [--multilang-payload-pins <pins.json>]] | build <work> [--model opus|sol|neon] | arms manifest|check <work> [--model opus|sol|neon] | contamination <work> [--model opus|sol|neon] | plan <work> | approve --ledger <jsonl> --item <item> --usd <cap> --approved-by <who> | done --ledger <jsonl> --item <item> | guard <part-work> | prepare <part-work> --item <item> [--task-set v1|v2 --task-set-file <manifest.json> [--multilang-payload-pins <pins.json>]] | host-up|attach|recover|host-down <part-work> | launch|relaunch|rerun <part-work> --part <part> | table <config.json> <out.jsonl> [--week <work>] | smoke <table.jsonl> <work> [--model opus|sol|neon] | look <table.jsonl> <work> [--model opus|sol|neon] | pilot-report <table.jsonl> [--model opus|sol|neon] [--work <pilot-work>] [--week <work>] [--task-set v1|v2 --task-set-file <manifest.json>] [--multilang-payload-pins <pins.json>] [--out <dir>] | report <table.jsonl> <work> --out <dir> [--stopped [sol=|neon=]HOLD|GAIN]... [--incomplete <why>]... [--flag <line>]... | record <work> --out <dir> | publish <out> [--dry-run]";
-const LAUNCHER = ["prepare", "host-up", "launch", "attach", "relaunch", "rerun", "recover", "host-down"], GUARDED = ["host-up", "launch", "relaunch"], TEARDOWN = ["attach", "recover", "host-down"];
+const LAUNCHER = ["prepare", "host-up", "launch", "attach", "relaunch", "rerun", "recover", "host-down"], GUARDED = ["host-up", "launch", "relaunch"], VM_BOOT_COMMANDS = ["host-up", "launch", "relaunch", "rerun"], TEARDOWN = ["attach", "recover", "host-down"];
 /** The commands that can start paid work; after a STOP only attach, recover and host-down run (pre-run change 4 section 4). */
 export const PAID = ["prepare", "host-up", "launch", "relaunch", "rerun"];
 const LOOK_ROWS = "look-rows.jsonl";
@@ -385,14 +392,41 @@ const pageRow = (w: WeekFile, rec: ReturnType<typeof weekRecord>) => {
   return "| " + rec.week + " | " + (w.stable_tag || "-") + " " + (w.stable ? w.stable.slice(0, 12) : "-") + " | " + (w.candidate ? w.candidate.slice(0, 12) : "-") + " | " + rec.verdict + (rec.stopped_early ? " (stopped at the look)" : "") + " | " + ids.map(cell).join("; ") + " | " + rec.flags.length + " flags |";
 };
 
-export async function main(argv: string[]): Promise<number> {
-  try { return await run(argv); } catch (e) {
+export interface WeeklyCliDeps {
+  env?: Record<string, string | undefined>;
+  preflightFetch?: FetchLike;
+  preflightSelftest?: SelftestRunner;
+  l1?: typeof l1Main;
+}
+
+/**
+ * Mandatory non-bypassable pre-fleet gate for weekly Ubicloud VM launches (host-up, launch, relaunch, rerun).
+ * Runs Check A (keyless planted-bug selftest) + Check B (1-call live provider preflight) for the item's model wing
+ * strictly before any Ubicloud VM can boot.
+ */
+export async function enforceWeeklyPreflightGate(item: string, deps: WeeklyCliDeps = {}): Promise<PreflightGateReport> {
+  const model = modelOfItem(item);
+  const providers = weeklyProvidersForModel(model);
+  return assertPreflightGate({
+    providers,
+    env: deps.env ?? process.env,
+    fetchImpl: deps.preflightFetch,
+    selftest: deps.preflightSelftest,
+  });
+}
+
+export async function runWeeklyCli(argv: string[], deps: WeeklyCliDeps = {}): Promise<number> {
+  try { return await run(argv, deps); } catch (e) {
     const m = (e as Error).message;
     console.error(m.startsWith("E_") ? m : "E_INTERNAL " + m);
     return m.startsWith("E_") ? 2 : 1;
   }
 }
-async function run(argv: string[]): Promise<number> {
+
+export async function main(argv: string[]): Promise<number> {
+  return runWeeklyCli(argv);
+}
+async function run(argv: string[], deps: WeeklyCliDeps = {}): Promise<number> {
   const [cmd, ...rest] = argv, opt = (k: string) => { const i = rest.indexOf("--" + k); return i >= 0 ? rest[i + 1] : undefined; };
   const opts = (k: string) => rest.flatMap((x, i) => (x === "--" + k && rest[i + 1] !== undefined ? [rest[i + 1]!] : []));
   if (cmd === "resolve") {
@@ -650,10 +684,13 @@ async function run(argv: string[]): Promise<number> {
     } else if (opt("task-set") !== undefined || opt("task-set-file") !== undefined || opt("multilang-payload-pins") !== undefined) {
       return usage("--task-set, --task-set-file and --multilang-payload-pins on prepare apply to pilot items only; week parts read week.json");
     }
+    if (VM_BOOT_COMMANDS.includes(cmd)) {
+      await enforceWeeklyPreflightGate(item, deps);
+    }
     const prevSolEffort = process.env.WEEKLY_SOL_EFFORT;
     if (modelOfItem(item) === "sol") process.env.WEEKLY_SOL_EFFORT = solEffortOf(week);
     try {
-      l1Main(forwardArgv, { ...profileFor(item, week, REPO, week ? dirname(work) : work, pilotRef), salvageOnAttach: !!(week && stateOf(week, modelOfItem(item)).look?.stop) });
+      (deps.l1 ?? l1Main)(forwardArgv, { ...profileFor(item, week, REPO, week ? dirname(work) : work, pilotRef), salvageOnAttach: !!(week && stateOf(week, modelOfItem(item)).look?.stop) });
     } finally {
       if (modelOfItem(item) === "sol") {
         if (prevSolEffort === undefined) delete process.env.WEEKLY_SOL_EFFORT;

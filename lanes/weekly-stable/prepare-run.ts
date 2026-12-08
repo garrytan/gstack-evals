@@ -13,6 +13,7 @@ import { join, resolve } from "node:path";
 import { codexArgs, codexEnv } from "../../src/adapters/codex/driver.ts";
 import { CODEX_BIN, CODEX_HOME, HOSTS, QUESTION_REPLY, sha256 } from "../test-first/pins.ts";
 import { PROXY_SLOT } from "../test-first/prepare-run.ts";
+import { runPreflightSelftest, type PreflightProvider, type SelftestReport, type SelftestRunner } from "../../src/rig/preflight-gate.ts";
 import { armOfLabel, CODEX, MODEL_KEYS, MODELS, REPO, WEEKLY, WEEKLY_CLAUDE_AGENT, WEEKLY_CODEX_AGENT, type ModelKey } from "./pins.ts";
 import { weeklyProxyConfig } from "./proxy.ts";
 
@@ -127,6 +128,38 @@ export function weeklyRun(run: string, model: ModelKey, manifests = join(REPO, "
   writeFileSync(join(run, "manifest.json"), JSON.stringify(m, null, 2) + "\n");
 }
 
+/** Provider required for a weekly wing (never GEMINI_API_KEY; Neon runs via OpenRouter google-vertex). */
+export function weeklyProvidersForModel(model: ModelKey): PreflightProvider[] {
+  const route = MODELS[model].route;
+  if (route === "anthropic" || route === "openai" || route === "openrouter") return [route];
+  return prepErr("unsupported weekly route " + JSON.stringify(route) + " for model " + model);
+}
+
+/**
+ * Keyless ($0 API) pre-prepare verification: runs Check A (planted-bug selftest) and confirms the
+ * generated weekly proxy config routes only through the expected provider without requiring GEMINI_API_KEY.
+ */
+export async function verifyWeeklyPreparePreflight(
+  model: ModelKey,
+  opts: { selftest?: SelftestRunner } = {},
+): Promise<SelftestReport> {
+  const cfg = weeklyProxyConfig(model);
+  const expectedRoute = MODELS[model].route;
+  const routes = Object.keys(cfg.routes);
+  if (routes.length !== 1 || routes[0] !== expectedRoute) {
+    throw new Error("E_PREFLIGHT_SELFTEST weekly proxy config for " + model + " must expose only route " + expectedRoute + ", got " + routes.join(", "));
+  }
+  if (JSON.stringify(cfg).includes("GEMINI_API_KEY")) {
+    throw new Error("E_PREFLIGHT_SELFTEST weekly proxy config for " + model + " must not reference GEMINI_API_KEY");
+  }
+  const report = await (opts.selftest ?? runPreflightSelftest)();
+  if (!report.ok) {
+    const failed = report.checks.filter((c) => !c.ok).map((c) => c.id + ": " + c.detail);
+    throw new Error("E_PREFLIGHT_SELFTEST " + (failed.join("; ") || "keyless planted-bug selftest failed"));
+  }
+  return report;
+}
+
 /** Backwards-compatible alias rewriting a prepared Sol run dir. */
 export const solRun = (run: string, manifests = join(REPO, "quick/laneb", WEEKLY.armManifests)) => weeklyRun(run, "sol", manifests);
 
@@ -134,6 +167,7 @@ if (import.meta.main) {
   const args = Bun.argv.slice(2);
   if (args.length !== 7) prepErr("usage: prepare-run.ts <run dir> <job name> <models csv> <arms csv> <arm tar dir> <attempts> <concurrent>");
   const model = modelKeyOfId(args[2]!);
+  await verifyWeeklyPreparePreflight(model);
   const env = {
     ...process.env,
     ...(model === "sol" ? { TASK_SETUP: HOSTS.codex.taskSetup.file, TASK_SETUP_SHA256: HOSTS.codex.taskSetup.sha256 } : {}),

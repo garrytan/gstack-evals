@@ -5519,6 +5519,33 @@ export const CODES = {
     fix: "None needed: the cell's result was already decided. Run every trial when the per-trial rate matters.",
     owner: "U9",
   },
+  E_PREFLIGHT_SELFTEST: {
+    exit: 2,
+    meaning: "The keyless pre-fleet planted-bug selftest failed before booting any VM or starting a paid wave: a clean control fixture failed or a planted mutation (grader mutation, proxy metering or usage fault, cap-stop or reserve ceiling breach, sandbox containment or network-leak fault, or judge-config or verdict-format fault) did not fail closed.",
+    fix: "Inspect the failing selftest check id and detail on stderr, fix the broken guard or fixture, and rerun gstack-evals preflight-gate --selftest-only.",
+    side_effects: NO_SPEND,
+    retry_safe: true,
+    resumable: false,
+    owner: "U20",
+  },
+  E_PROVIDER_PREFLIGHT: {
+    exit: 2,
+    meaning: "The 1-call live provider API key and quota preflight failed closed before booting any VM or starting a paid wave: a required key was missing or blank, the provider returned HTTP 401, 402 (prepayment depleted), 403, 429, or 5xx, the request timed out or failed on the network, or HTTP 200 returned an empty body, error envelope, missing content, or zero output tokens.",
+    fix: "Inspect the named provider, HTTP status, and failure class on stderr (API keys and Authorization headers are never printed). Top up prepayment on 402, repair credentials on 401 or 403, or resolve quota and endpoint health, then rerun gstack-evals preflight-gate.",
+    side_effects: "At most one minimal probe request per required provider (<$0.001 per call); no VM was booted and no paid wave started.",
+    retry_safe: true,
+    resumable: false,
+    owner: "U20",
+  },
+  E_PREFLIGHT_GATE: {
+    exit: 2,
+    meaning: "The mandatory pre-fleet gate (keyless planted-bug selftest plus 1-call live provider API key and quota preflight) refused to start a Ubicloud VM boot or paid wave >= $100.",
+    fix: "Resolve every reported E_PREFLIGHT_SELFTEST or E_PROVIDER_PREFLIGHT failure and rerun; live Ubicloud boots and paid waves >= $100 have no bypass flag.",
+    side_effects: "At most one minimal probe request per required provider (<$0.001 per call); no VM was booted and no paid wave started.",
+    retry_safe: true,
+    resumable: false,
+    owner: "U20",
+  },
 } as const satisfies Record<string, CodeInfo>;
 
 export type ReasonCode = keyof typeof CODES;
