@@ -31,6 +31,9 @@ import {
   type SelftestReport,
 } from "../../src/rig/preflight-gate.ts";
 import * as preflightModule from "../../src/skill-eval/cli/preflight.ts";
+import { main as reviewUnitsMain } from "../../src/trial/review/cli.ts";
+import { l1Main, L1_PROFILE, sha256 as l1Sha256 } from "../../quick/laneb/l1/l1.ts";
+import { Ledger as L1Ledger } from "../../quick/laneb/runner/ledger.ts";
 import * as skillEvalModule from "../../src/skill-eval/cli/skill-eval.ts";
 import * as proxyPreflightModule from "../../src/trial/review/proxy-preflight.ts";
 import { resolveCall } from "../../src/skill-eval/cli/call.ts";
@@ -205,16 +208,18 @@ describe("Check B: 1-call live provider API key/quota preflight and fail-closed 
     expect(orBody.provider.allow_fallbacks).toBe(false);
     expect(orBody.provider.data_collection).toBe("deny");
     expect(orBody.reasoning).toEqual({ effort: "low" });
-    expect(orBody.max_tokens).toBe(512);
+    expect(orBody.max_tokens).toBe(128);
     expect(orBody.usage).toEqual({ include: true });
 
-    // Explicit providerPin (e.g. weekly Neon google-vertex/global) sets only + zdr: true
+    // Explicit providerPin (e.g. weekly Neon google-vertex/global) + messages format hits /api/v1/messages with zdr: true
     const pinnedWeekly = buildProviderProbeRequest(
       "openrouter",
       sentinel,
       "google/gemini-4-neon-20261118",
       "google-vertex/global",
+      { apiFormat: "messages" },
     );
+    expect(pinnedWeekly.url).toBe("https://openrouter.ai/api/v1/messages");
     expect(pinnedWeekly.model).toBe("google/gemini-4-neon-20261118");
     expect(pinnedWeekly.vertexPinned).toBe(true);
     expect(pinnedWeekly.providerPin).toBe("google-vertex/global");
@@ -223,13 +228,29 @@ describe("Check B: 1-call live provider API key/quota preflight and fail-closed 
     expect(weeklyOrBody.provider.allow_fallbacks).toBe(false);
     expect(weeklyOrBody.provider.data_collection).toBe("deny");
     expect(weeklyOrBody.provider.zdr).toBe(true);
+    expect(weeklyOrBody.max_tokens).toBe(128);
+
+    // Explicit non-vertex pin (e.g. Lane B deepseek) does NOT inherit unrelated inference-net fp8/max_price/data_collection constraints
+    const lanebProxy = join(process.cwd(), "quick/laneb/config/proxy.json");
+    const dsRoute = resolveModelRoute("deepseek-v4.1-flash-1017", { proxyConfigPath: lanebProxy });
+    expect(dsRoute?.provider).toBe("openrouter");
+    expect(dsRoute?.providerPin).toBe("deepseek");
+    const dsReq = buildProviderProbeRequest("openrouter", sentinel, dsRoute!.probeModel, dsRoute!.providerPin, {
+      apiFormat: dsRoute!.apiFormat,
+      providerRouting: dsRoute!.providerRouting,
+    });
+    const dsBody = JSON.parse(String(dsReq.init.body));
+    expect(dsBody.provider).toEqual({ only: ["deepseek"], allow_fallbacks: false });
+    expect(dsBody.provider.quantizations).toBeUndefined();
+    expect(dsBody.provider.max_price).toBeUndefined();
+    expect(dsBody.provider.data_collection).toBeUndefined();
 
     const openai = buildProviderProbeRequest("openai", sentinel);
     expect(openai.model).toBe("gpt-6.2-astra");
     expect(openai.url).toBe("https://api.openai.com/v1/responses");
     const oaiBody = JSON.parse(String(openai.init.body));
     expect(oaiBody.reasoning).toEqual({ effort: "low" });
-    expect(oaiBody.max_output_tokens).toBe(512);
+    expect(oaiBody.max_output_tokens).toBe(128);
     expect(oaiBody.store).toBe(false);
 
     const anthropic = buildProviderProbeRequest("anthropic", sentinel);
@@ -257,16 +278,45 @@ describe("Check B: 1-call live provider API key/quota preflight and fail-closed 
       provider: "openrouter",
       probeModel: "particle-ai/particle-1",
       providerPin: "particle-ai",
+      apiFormat: "messages",
+      providerRouting: { only: ["particle-ai"], allow_fallbacks: false },
     });
     expect(resolveModelRoute("gpt-6.1-sol", { proxyConfigPath: lanebProxy })).toEqual({
       provider: "openrouter",
       probeModel: "openai/gpt-6.1-sol",
       providerPin: "openai",
+      apiFormat: "messages",
+      providerRouting: { only: ["openai"], allow_fallbacks: false },
     });
     const targets = resolvePreflightTargets(["particle-1", "gpt-6.1-sol"], { proxyConfigPath: lanebProxy });
     expect(targets.providers).toEqual(["openrouter"]);
     expect(targets.models.openrouter).toBe("particle-ai/particle-1");
     expect(targets.providerPins.openrouter).toBe("particle-ai");
+    expect(targets.targets).toHaveLength(2);
+
+    // Multi-model OpenRouter mix (Opus + Neon + particle-1) never mixes Neon's model with particle-1's pin
+    const roster = resolvePreflightTargets(["claude-opus-5-5", "google/gemini-4-neon", "particle-1"]);
+    expect(roster.providers).toEqual(["anthropic", "openrouter"]);
+    expect(roster.models.openrouter).toBe("google/gemini-4-neon");
+    expect(roster.providerPins.openrouter).toBeUndefined();
+    expect(roster.targets).toEqual([
+      { provider: "anthropic", model: "claude-opus-5-5" },
+      { provider: "openrouter", model: "google/gemini-4-neon" },
+      { provider: "openrouter", model: "particle-ai/particle-1", providerPin: "particle-ai" },
+    ]);
+
+    // codexVoice resolves actual cell voices via cellFor (Opus -> gpt-6.1-sol, Neon -> none)
+    const opusVoice = resolvePreflightTargets(["claude-opus-5-5"], { codexVoice: true });
+    expect(opusVoice.providers).toEqual(["anthropic", "openai"]);
+    expect(opusVoice.models.openai).toBe("gpt-6.1-sol");
+    const neonNoVoice = resolvePreflightTargets(["google/gemini-4-neon"], { codexVoice: true });
+    expect(neonNoVoice.providers).toEqual(["openrouter"]);
+
+    // Malformed proxyConfigPath fails closed with E_PREFLIGHT_GATE rather than falling back to heuristics
+    const badProxyDir = tmp("bad-proxy-");
+    const badProxyPath = join(badProxyDir, "proxy.json");
+    writeFileSync(badProxyPath, "{not-json");
+    expect(() => resolveModelRoute("gpt-6.1-sol", { proxyConfigPath: badProxyPath })).toThrow(PreflightGateError);
 
     expect(
       inferProvidersFromModels(["claude-opus-5-5", "google/gemini-4-neon", "gpt-6.2-astra", "particle-ai/particle-1"]),
@@ -377,6 +427,32 @@ describe("Check B: 1-call live provider API key/quota preflight and fail-closed 
         JSON.stringify({
           candidates: [{ content: { parts: [{ text: "OK" }] } }],
           usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 3, totalTokenCount: 0 },
+        }),
+      ).kind,
+    ).toBe("empty_200");
+
+    // OpenRouter Anthropic Messages adapter (/api/v1/messages) accepts redacted_thinking + text + usage, rejects thinking-only
+    expect(
+      classifyProviderResponse(
+        "openrouter",
+        200,
+        JSON.stringify({
+          id: "msg_or",
+          type: "message",
+          content: [{ type: "redacted_thinking", data: "abc" }, { type: "text", text: "OK." }],
+          usage: { input_tokens: 38, output_tokens: 32 },
+        }),
+      ).ok,
+    ).toBe(true);
+    expect(
+      classifyProviderResponse(
+        "openrouter",
+        200,
+        JSON.stringify({
+          id: "msg_or_empty",
+          type: "message",
+          content: [{ type: "redacted_thinking", data: "abc" }],
+          usage: { input_tokens: 38, output_tokens: 32 },
         }),
       ).kind,
     ).toBe("empty_200");
@@ -942,22 +1018,31 @@ describe("Non-bypassable enforcement wiring across fleet and >=$100 entrypoints"
     expect(weeklyPreflightSpec("weekly-pilot-sol").models.openai).toBe("gpt-6.2-sol");
     expect(weeklyPreflightSpec("weekly-pilot-opus").models.anthropic).toBe("claude-opus-5-5");
 
-    // enforceWeeklyPreflightGate probes OpenRouter for Neon wing's exact pinned model + google-vertex/global ZDR without GEMINI_API_KEY
-    const capturedBodies: Array<Record<string, unknown>> = [];
+    // enforceWeeklyPreflightGate probes OpenRouter /api/v1/messages for Neon wing's exact pinned model + google-vertex/global ZDR without GEMINI_API_KEY
+    const capturedCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
     const neonGate = await enforceWeeklyPreflightGate("weekly-pilot-neon", {
       env: { OPENROUTER_API_KEY: "stub-not-a-key" },
       preflightSelftest: mockOkPreflightSelftest,
       preflightFetch: async (input, init) => {
-        capturedBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        const url = String(input);
+        capturedCalls.push({ url, body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown> });
+        if (url.endsWith("/api/v1/messages")) {
+          return Response.json({
+            id: "msg_neon",
+            type: "message",
+            content: [{ type: "redacted_thinking", data: "x" }, { type: "text", text: "OK." }],
+            usage: { input_tokens: 30, output_tokens: 18 },
+          });
+        }
         return mockOkPreflightFetch(input, init);
       },
     });
     expect(neonGate.ok).toBe(true);
     expect(neonGate.providers!.providers).toEqual(["openrouter"]);
-    const capturedBody = capturedBodies[0];
-    expect(capturedBody?.model).toBe("google/gemini-4-neon-20261118");
-    expect((capturedBody?.provider as Record<string, unknown>)?.only).toEqual(["google-vertex/global"]);
-    expect((capturedBody?.provider as Record<string, unknown>)?.zdr).toBe(true);
+    expect(capturedCalls[0]?.url).toBe("https://openrouter.ai/api/v1/messages");
+    expect(capturedCalls[0]?.body?.model).toBe("google/gemini-4-neon-20261118");
+    expect((capturedCalls[0]?.body?.provider as Record<string, unknown>)?.only).toEqual(["google-vertex/global"]);
+    expect((capturedCalls[0]?.body?.provider as Record<string, unknown>)?.zdr).toBe(true);
 
     // runWeeklyCli blocks host-up BEFORE calling l1Main when Check B fails
     const workDir = tmp("preflight-weekly-");
@@ -1245,13 +1330,14 @@ describe("Non-bypassable enforcement wiring across fleet and >=$100 entrypoints"
       ],
       host: () => null,
     });
+    const resumeOut: string[] = [];
     const resumeErrs: string[] = [];
     const resumeExit = await skillEvalModule.runOnRealHost(
       resumeCall,
       resumeReport,
-      { out: () => {}, err: (s) => resumeErrs.push(s) },
+      { out: (s) => resumeOut.push(s), err: (s) => resumeErrs.push(s) },
       { ...stubEnv(), GSTACK_EVALS_DOCKER_BIN: "true" },
-      false,
+      true,
       (() => {
         rigCalls += 1;
         throw new Error("makeRig must not run when Check B fails after recovery");
@@ -1264,12 +1350,15 @@ describe("Non-bypassable enforcement wiring across fleet and >=$100 entrypoints"
     expect(resumeExit).toBe(2);
     expect(resumeErrs.join("\n")).toContain("E_PROVIDER_PREFLIGHT");
     expect(rigCalls).toBe(0);
-    // Crash recovery settled the open lease and persisted run.json even though Check B refused the new launch
+    // Crash recovery settled the open lease, atomically persisted run.json, AND emitted structured error.json in --json mode
     const recoveredRun = JSON.parse(await Bun.file(join(resumeOutDir, "run.json")).text());
     expect(recoveredRun.ended).not.toBeNull();
     expect(recoveredRun.recovery).toBeNull();
     const itemAfterRecovery = readItem(resumeRecord, "preflight-resume-test");
     expect(itemAfterRecovery.leases.every((l) => l.close !== null)).toBe(true);
+    expect(existsSync(join(resumeOutDir, "error.json"))).toBe(true);
+    const resumeErrRec = JSON.parse(await Bun.file(join(resumeOutDir, "error.json")).text());
+    expect(resumeErrRec.code).toBe("E_PROVIDER_PREFLIGHT");
 
     // skill-eval preflight: under $100 stays strictly $0 (Check A only, 0 live fetches)
     let under100Fetches = 0;
@@ -1344,5 +1433,134 @@ describe("Non-bypassable enforcement wiring across fleet and >=$100 entrypoints"
     expect(typeof proxyPreflightModule.plantTools).toBe("function");
     expect(typeof proxyPreflightModule.carbonJudgeRequest).toBe("function");
     expect(PROVIDER_KEY_ENV.openrouter).toBe("OPENROUTER_API_KEY");
+  });
+
+  test("direct review-units CLI enforces Check A + Check B at >= $100 before image pin or unit builds", async () => {
+    const dir = mkdtempSync(join(process.cwd(), ".preflight-ru-"));
+    dirs.push(dir);
+    const outDir = join(dir, "out-ru");
+    const probedUrls: string[] = [];
+    const ruErr: string[] = [];
+    const code = await reviewUnitsMain(
+      [
+        "--suite",
+        "gsta167-14pr",
+        "--units",
+        "3593",
+        "--arms",
+        "none",
+        "--models",
+        "claude-opus-5-5",
+        "--source",
+        "garrytan/gstack=/nowhere",
+        "--item",
+        "ru-preflight-item",
+        "--spend-cap",
+        "100",
+        "--out",
+        outDir,
+      ],
+      { out: () => {}, err: (s) => ruErr.push(s) },
+      { ...stubEnv(), GSTACK_EVALS_DOCKER_BIN: "/nonexistent-docker-must-not-run" },
+      {
+        preflightSelftest: mockOkPreflightSelftest,
+        preflightFetch: async (input) => {
+          probedUrls.push(String(input));
+          return new Response("payment required", { status: 402 });
+        },
+      },
+    );
+    expect(code).toBe(2);
+    expect(ruErr.join("\n")).toContain("E_PROVIDER_PREFLIGHT");
+    // Probed both Opus (Anthropic) and its cell voice gpt-6.1-sol (OpenAI)
+    expect(probedUrls.some((u) => u.includes("anthropic.com"))).toBe(true);
+    expect(probedUrls.some((u) => u.includes("openai.com"))).toBe(true);
+    expect(existsSync(outDir)).toBe(false);
+  });
+
+  test("l1.ts hostUp enforces Profile.beforeBoot strictly before writing host/pointer or reserving host hours", () => {
+    const dir = tmp("preflight-l1-order-");
+    const work = join(dir, "work");
+    mkdirSync(work, { recursive: true });
+    const item = "pilot-opus";
+    const capUsd = L1_PROFILE.items[item]!.capUsd;
+    const ledgerPath = join(dir, item + ".jsonl");
+    const ledger = new L1Ledger(ledgerPath, item);
+    ledger.approve(capUsd, { quotes: ["test approval"] });
+    writeFileSync(
+      join(work, "plan.json"),
+      JSON.stringify({
+        item,
+        run_id: "run-l1-order",
+        cap_usd: capUsd,
+        model: "claude-opus-5-5",
+        task_set: "tb2-split",
+        cells: "cells",
+        seed: 1,
+        concurrent: 1,
+        parts: [],
+        inputs: {},
+        git_head: "HEAD",
+        host_ttl_hours: 1,
+      }),
+    );
+    const fakeRunner = join(dir, "ubi-fake.sh");
+    writeFileSync(fakeRunner, "#!/bin/sh\necho SHOULD_NOT_BOOT >&2\nexit 99\n");
+    const runnerSha = l1Sha256(Bun.file(fakeRunner).name ? require("node:fs").readFileSync(fakeRunner) : "");
+
+    const prevEnv: Record<string, string | undefined> = {};
+    const setEnv = (k: string, v: string | undefined) => {
+      prevEnv[k] = process.env[k];
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    };
+    setEnv("LEDGER", ledgerPath);
+    setEnv("UBICLOUD_API_KEY", "test-not-a-key");
+    setEnv("ANTHROPIC_API_KEY", "test-not-a-key");
+    const recoveryDir = join(dir, "recovery");
+    mkdirSync(recoveryDir, { recursive: true });
+    setEnv("UBI_RUNNER", fakeRunner);
+    setEnv("UBI_RUNNER_SHA256", runnerSha);
+    setEnv("UBI_OWNER", "test-l1-order");
+    setEnv("UBI_RECOVERY_DIR", recoveryDir);
+    setEnv("UBI_RECOVERY_KEY", undefined);
+
+    let beforeBootCalls = 0;
+    let capturedExit: number | null = null;
+    const origExit = process.exit;
+    const origErr = console.error;
+    const errLines: string[] = [];
+    process.exit = ((code?: number) => {
+      capturedExit = code ?? 0;
+      throw new Error("PROCESS_EXIT:" + String(code ?? 0));
+    }) as typeof process.exit;
+    console.error = (...args: unknown[]) => errLines.push(args.map(String).join(" "));
+    try {
+      expect(() =>
+        l1Main(["host-up", work], {
+          ...L1_PROFILE,
+          beforeBoot: (_plan, op) => {
+            beforeBootCalls += 1;
+            expect(op).toBe("host-up");
+            throw new Error("E_PROVIDER_PREFLIGHT blocked before host reserve");
+          },
+        }),
+      ).toThrow(/PROCESS_EXIT:2|E_PROVIDER_PREFLIGHT/);
+    } finally {
+      process.exit = origExit;
+      console.error = origErr;
+      for (const [k, v] of Object.entries(prevEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+    expect(beforeBootCalls).toBe(1);
+    expect(capturedExit === null || capturedExit === 2).toBe(true);
+    expect(errLines.join("\n")).toContain("E_PROVIDER_PREFLIGHT");
+    expect(existsSync(join(work, "host/pointer"))).toBe(false);
+    expect(existsSync(join(work, "host"))).toBe(false);
+    // Ledger holds only the initial approval row; zero host reserve was written
+    const ledgerRows = require("node:fs").readFileSync(ledgerPath, "utf8").trim().split("\n");
+    expect(ledgerRows).toHaveLength(1);
   });
 });

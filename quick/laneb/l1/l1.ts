@@ -1091,6 +1091,17 @@ function launchDir(work: string, plan: Plan, host: any, part: PartPlan, beforeBo
   if (left < L1.host.launchHours * 3600) refuse("host " + host.name + " has " + (left / 3600).toFixed(1) + " h of its TTL left, under the " + L1.host.launchHours + " h a launch needs; run host-down, then host-up");
   mirror(work, host);
   if (!beforeBootChecked) P.beforeBoot?.(plan, "launch", part);
+  if (P.beforeBoot) {
+    const proxy = readJson(P.proxyConfig ?? join(LANEB, "config/proxy.json"));
+    const keyEnv: string | undefined = proxy.routes?.[proxy.models?.[plan.model]?.route]?.key_env;
+    const extraKeys = P.proxyKeys?.(plan) ?? [];
+    if (keyEnv && process.env[keyEnv]) {
+      const secrets = hostSecretKeys(keyEnv, extraKeys)
+        .map((k) => k + "=" + (process.env[k] ?? (k === "UBICLOUD_API_KEY" ? process.env.UBICLOUD_API_TOKEN ?? "" : "")))
+        .join("\n") + "\n";
+      must(ubi(["ssh", host.name, "umask 077; cat > ~/.l1-secrets"], { input: secrets }), "refreshing the host's secrets file");
+    }
+  }
   if (!st.bound) must(remoteL1(host.name, "bun " + H + "/laneb/l1/l1.ts host-bind " + H + " " + plan.run_id + " " + JSON.stringify(resolve(work))), "binding the run on the host");
   else if (st.bound.run_id !== plan.run_id) refuse(plan.item + " is bound to run " + st.bound.run_id);
   must(ubi(["sync", host.name, join(work, part.name), H + "/work/" + part.name]), "syncing " + part.name);

@@ -407,23 +407,27 @@ export function weeklyPreflightSpec(item: string): {
   providers: ReturnType<typeof weeklyProvidersForModel>;
   models: Partial<Record<ReturnType<typeof weeklyProvidersForModel>[number], string>>;
   providerPins: Partial<Record<ReturnType<typeof weeklyProvidersForModel>[number], string>>;
+  apiFormats: Partial<Record<ReturnType<typeof weeklyProvidersForModel>[number], "chat" | "messages">>;
 } {
   const model = modelOfItem(item);
   const providers = weeklyProvidersForModel(model);
   const route = providers[0]!;
   const spec = MODELS[model];
   const providerPin = "providerPin" in spec && typeof spec.providerPin === "string" ? spec.providerPin : undefined;
+  // Weekly Neon runs Claude Code through OpenRouter's Anthropic Messages adapter (/api/v1/messages).
+  const apiFormats = route === "openrouter" ? ({ openrouter: "messages" } as const) : {};
   return {
     providers,
     models: { [route]: spec.id },
     providerPins: providerPin ? { [route]: providerPin } : {},
+    apiFormats,
   };
 }
 
 /**
  * Mandatory non-bypassable pre-fleet gate for weekly Ubicloud VM boots/launches (host-up, launch, relaunch).
  * Runs Check A (keyless planted-bug selftest) + Check B (1-call live provider preflight) for the item's actual
- * pinned model and routing policy strictly before any Ubicloud VM can boot.
+ * pinned model, routing policy, and wire format strictly before any Ubicloud VM can boot.
  */
 export async function enforceWeeklyPreflightGate(item: string, deps: WeeklyCliDeps = {}): Promise<PreflightGateReport> {
   const spec = weeklyPreflightSpec(item);
@@ -431,6 +435,7 @@ export async function enforceWeeklyPreflightGate(item: string, deps: WeeklyCliDe
     providers: spec.providers,
     models: spec.models,
     providerPins: spec.providerPins,
+    apiFormats: spec.apiFormats,
     env: deps.env ?? process.env,
     fetchImpl: deps.preflightFetch,
     selftest: deps.preflightSelftest,
@@ -442,7 +447,9 @@ function enforceWeeklyPreflightGateSync(item: string, env?: Record<string, strin
   const route = spec.providers[0]!;
   const modelId = spec.models[route]!;
   const pin = spec.providerPins[route];
+  const apiFormat = spec.apiFormats[route];
   const argv = [
+    "--no-env-file",
     join(REPO, "bin/gstack-evals"),
     "preflight-gate",
     "--providers",
@@ -450,17 +457,23 @@ function enforceWeeklyPreflightGateSync(item: string, env?: Record<string, strin
     "--model",
     route + "=" + modelId,
     ...(pin ? ["--provider-pin", route + "=" + pin] : []),
+    ...(apiFormat ? ["--api-format", route + "=" + apiFormat] : []),
   ];
   const childEnv = env ? { PATH: process.env.PATH, ...env } : process.env;
   const r = spawnSync(process.execPath, argv, {
     cwd: REPO,
     env: childEnv,
     encoding: "utf8",
+    timeout: 60_000,
   });
   if (r.stdout) process.stdout.write(r.stdout);
   if (r.status !== 0) {
     const errText = (r.stderr ?? "").trim();
+    if (errText) process.stderr.write(errText + "\n");
     const firstCodeLine = errText.split("\n").find((l) => /^E_[A-Z0-9_]+/.test(l));
+    if (r.error && (r.error as NodeJS.ErrnoException).code === "ETIMEDOUT") {
+      throw new Error("E_PREFLIGHT_GATE preflight-gate child timed out after 60000 ms");
+    }
     throw new Error(firstCodeLine ?? "E_PREFLIGHT_GATE preflight-gate exited " + String(r.status ?? 1));
   }
 }

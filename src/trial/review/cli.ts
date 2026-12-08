@@ -8,7 +8,15 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { dirname, join, resolve } from "node:path";
 import { ceoSuiteBinding, insideRepo, loadSuite, readsSealedRoot, resolveUnit, type Unit } from "../../../lanes/review-noloss/suite.ts";
 import { exportLease, ledgerStatus } from "../../runner/ledger/ledger.ts";
+import { cellFor } from "../../arms/cells.ts";
 import { rigAdmission } from "../../rig/admission.ts";
+import {
+  assertPreflightGate,
+  resolvePreflightTargets,
+  shouldEnforcePreflightGate,
+  type FetchLike,
+  type SelftestRunner,
+} from "../../rig/preflight-gate.ts";
 import { ledgerPath, recordPath } from "../../runner/ledger/paths.ts";
 import { LedgerError, type LeaseFile } from "../../runner/ledger/record.ts";
 import { DEFAULT_RESERVATION_WAIT_MS } from "../../runner/proxy/metering-proxy.ts";
@@ -182,7 +190,14 @@ const pairs = (flag: string, values: readonly string[] = []): Map<string, string
 
 const usd = (micros: number) => "$" + (micros / 1_000_000).toFixed(2);
 
-export async function main(argv: string[], io: Io = { out: console.log, err: console.error }, env: Env = process.env): Promise<number> {
+export interface ReviewUnitsGateOptions {
+  /** Injectable fetch for keyless tests of the pre-fleet gate (never a bypass). */
+  preflightFetch?: FetchLike;
+  /** Injectable selftest runner for keyless tests of the pre-fleet gate (never a bypass). */
+  preflightSelftest?: SelftestRunner;
+}
+
+export async function main(argv: string[], io: Io = { out: console.log, err: console.error }, env: Env = process.env, gateOpts: ReviewUnitsGateOptions = {}): Promise<number> {
   if (argv.some((a, i) => a === "--plan" && argv[i + 1] === PV_LENS)) return pvMain(argv, io, env);
   if (argv.some((a, i) => a === "--plan" && argv[i + 1] === ER_LENS)) return erMain(argv, io, env);
   if (argv[0] === "cell-check") return cellCheckMain(argv.slice(1), io);
@@ -191,7 +206,7 @@ export async function main(argv: string[], io: Io = { out: console.log, err: con
     return 0;
   }
   try {
-    return await reviewUnits(argv, io, env);
+    return await reviewUnits(argv, io, env, gateOpts);
   } catch (e) {
     if (e instanceof Usage) {
       io.err("E_USAGE review-units: " + e.message);
@@ -205,7 +220,7 @@ export async function main(argv: string[], io: Io = { out: console.log, err: con
   }
 }
 
-async function reviewUnits(argv: string[], io: Io, env: Env): Promise<number> {
+async function reviewUnits(argv: string[], io: Io, env: Env, gateOpts: ReviewUnitsGateOptions = {}): Promise<number> {
   const flags = parseArgs(argv);
   if (flags.has("--cell-items") && !flags.has("--dry-run")) requireLive("review-units --cell-items");
   const one = (f: string) => flags.get(f)?.[0] ?? null;
@@ -589,6 +604,35 @@ async function reviewUnits(argv: string[], io: Io, env: Env): Promise<number> {
     bound = ceo ? ceoSuiteBinding(suite) : null;
   } catch (e) {
     throw new Usage((e as Error).message + "; a ceo-outcome run records its units dir's digest, so ceo rows can bind --units to it\n  fix: pass --sealed-root <dir>, the root whose units dir holds every unit's key.json and plan.md");
+  }
+
+  // Enforce non-bypassable Check A + Check B before any image check, unit build, or Docker rig on live >= $100 waves.
+  if (upstream === null) {
+    const cellCapUsd = cellItems
+      ? Object.values(cellItems.cells).reduce((sum, c) => sum + c.cap_usd, 0) + (cellItems.retry?.cap_usd ?? 0)
+      : null;
+    if (shouldEnforcePreflightGate({ budgetCapMicros: cap, budgetCapUsd: cellCapUsd })) {
+      const voiceModels: string[] = [];
+      if (!(lens || host === "codex" || noVoice)) {
+        for (const v of voices.values()) voiceModels.push(v);
+        if (arms.some((a) => !voices.has(a.name))) {
+          for (const m of models) {
+            const v = cellFor(m).voice;
+            if (v) voiceModels.push(v);
+          }
+        }
+      }
+      const targets = resolvePreflightTargets(models, { voiceModels });
+      await assertPreflightGate({
+        providers: targets.providers,
+        targets: targets.targets,
+        models: targets.models,
+        providerPins: targets.providerPins,
+        env,
+        fetchImpl: gateOpts.preflightFetch,
+        selftest: gateOpts.preflightSelftest,
+      });
+    }
   }
 
   const state = stateRoot(env);

@@ -38,6 +38,7 @@ import {
   type PreflightGateProof,
   type PreflightGateReport,
   type PreflightProvider,
+  type PreflightTarget,
   type SelftestRunner,
 } from "../rig/preflight-gate.ts";
 import { canonical } from "../trial/cache.ts";
@@ -2087,6 +2088,8 @@ export interface GuardedHillclimbStepInput {
   probeModels?: Partial<Record<PreflightProvider, string>>;
   /** Optional explicit per-provider OpenRouter pin overrides. */
   providerPins?: Partial<Record<PreflightProvider, string>>;
+  /** Optional paired per-route probe targets (preserves multi-model/pin combinations per provider). */
+  preflightTargets?: readonly PreflightTarget[];
   /** Optional environment map for provider key lookup (defaults to process.env). */
   env?: Record<string, string | undefined>;
   /** Injectable fetch for deterministic keyless tests (never a bypass). */
@@ -2173,8 +2176,10 @@ export async function runGuardedHillclimbStep(input: GuardedHillclimbStepInput):
         durationMs: 0,
       });
     }
+    const targets = input.preflightTargets ?? inferred?.targets;
     preflightGate = await assertPreflightGate({
       providers,
+      ...(targets && targets.length > 0 ? { targets } : {}),
       models: { ...(inferred?.models ?? {}), ...(input.probeModels ?? {}) },
       providerPins: { ...(inferred?.providerPins ?? {}), ...(input.providerPins ?? {}) },
       env: input.env,

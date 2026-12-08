@@ -605,6 +605,7 @@ async function runTryLocked(
     }
     const gate = await runPreflightGate({
       providers: targets.providers,
+      targets: targets.targets,
       models: targets.models,
       providerPins: targets.providerPins,
       env: deps.env,
@@ -1143,6 +1144,7 @@ export async function runHillclimbTry(
         const targets = loopPreflightTargets(s.config, deps.root);
         const gate = await runPreflightGate({
           providers: targets.providers,
+          targets: targets.targets,
           models: targets.models,
           providerPins: targets.providerPins,
           env: deps.env,
@@ -1268,6 +1270,7 @@ export async function runHillclimbTry(
               const targets = loopPreflightTargets(s.config, deps.root);
               return {
                 providers: targets.providers,
+                preflightTargets: targets.targets,
                 probeModels: targets.models,
                 providerPins: targets.providerPins,
               };

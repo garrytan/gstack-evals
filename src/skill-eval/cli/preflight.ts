@@ -34,6 +34,7 @@ import {
   type PreflightGateProof,
   type PreflightGateReport,
   type PreflightProvider,
+  type PreflightTarget,
   type SelftestRunner,
 } from "../../rig/preflight-gate.ts";
 import { HOST_PROVIDERS, type Call } from "./call.ts";
@@ -313,27 +314,34 @@ export interface LivePreflightGateOptions {
   timeoutMs?: number;
 }
 
-/** Required providers and concrete model ids for a skill-eval call (subjects, judge when judged, usersim when interactive). */
+/** Required providers and paired (provider, model) targets for a skill-eval call (subjects, judge when judged, usersim when interactive). */
 export function preflightTargets(
   call: Call,
   report: Pick<PreflightReport, "contract" | "tasks">,
-): { providers: PreflightProvider[]; models: Partial<Record<PreflightProvider, string>> } {
+): { providers: PreflightProvider[]; models: Partial<Record<PreflightProvider, string>>; targets: PreflightTarget[] } {
   const ext = report.contract?.ext?.sidecar?.tasks ?? {};
   const interactive = report.tasks.some((t) => isInteractive(ext[t.id]));
   const judged = report.tasks.some((t) => ext[t.id]?.judge !== undefined);
   const providers = new Set<PreflightProvider>();
+  const seenTargets = new Set<string>();
+  const targets: PreflightTarget[] = [];
   const models: Partial<Record<PreflightProvider, string>> = {};
   const add = (m: string) => {
     const p = providerOf(call.policy, m);
     if (p) {
       providers.add(p);
       if (!models[p]) models[p] = m;
+      const key = p + "|" + m;
+      if (!seenTargets.has(key)) {
+        seenTargets.add(key);
+        targets.push({ provider: p, model: m });
+      }
     }
   };
   for (const m of call.models) add(m);
   if (judged) add(call.judgeModel);
   if (interactive) add(call.usersimModel);
-  return { providers: [...providers], models };
+  return { providers: [...providers], models, targets };
 }
 
 /** Required providers for a skill-eval call (subjects, judge when judged, usersim when interactive). */
@@ -354,9 +362,10 @@ export async function runLivePreflightGate(
   if (!shouldEnforcePreflightGate({ budgetCapMicros: call.spendCap, alwaysLive: opts.livePreflight === true })) {
     return null;
   }
-  const { providers, models } = preflightTargets(call, report);
+  const { providers, models, targets } = preflightTargets(call, report);
   const gate = await runPreflightGate({
     providers,
+    targets,
     models,
     env: opts.env ?? process.env,
     fetchImpl: opts.fetchImpl,

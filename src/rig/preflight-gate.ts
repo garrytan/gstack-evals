@@ -7,15 +7,17 @@
 //   3. Cap-stop / reserve ceiling breach (proxy allowance exhaustion + overnight reserve ceiling overrun)
 //   4. Sandbox containment / network-leak fault (planted .git/file leak + disallowed container network egress)
 //   5. Judge-config / format fault (same-family Google-on-Google benchmark judge + malformed judge verdict)
-// - Check B: 1-call live provider API key/quota preflight (minimal output cap, <$0.001/call, injectable fetch)
+// - Check B: 1-call live provider API key/quota preflight (output-capped <=$0.01/call, typical <$0.001/call, injectable fetch)
 //   failing closed on missing/blank key, HTTP 401/402/403/429/5xx, timeout/network error, or empty HTTP 200.
 //
-// No bypass flag exists for live Ubicloud boots or >=$100 paid waves. Keyless unit tests inject deterministic
-// mock fetch / selftest functions rather than skipping the gate in production.
+// Enforced without bypass flags across active fleet and >=$100 launchers (weekly-stable, workbench compare/hillclimb,
+// review-units, and skill-eval). Frozen historical Lane B L1_PROFILE retains its Profile.beforeBoot hook so offline
+// l1-host tests stay keyless. Keyless unit tests inject deterministic mock fetch / selftest functions.
 import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { cellFor } from "../arms/cells.ts";
 import { CODES, docAnchor, type ReasonCode } from "../errors/codes.ts";
 import { judgeParse, parseJudgment } from "../grade/adjudicate.ts";
 import { labOf, seatVoters } from "../judge/roster.ts";
@@ -113,6 +115,17 @@ export interface SelftestReport {
   durationMs: number;
 }
 
+export type OpenRouterApiFormat = "chat" | "messages";
+
+export interface PreflightTarget {
+  provider: PreflightProvider;
+  model: string;
+  providerPin?: string;
+  apiFormat?: OpenRouterApiFormat;
+  /** Exact provider routing object from a runner proxy config (e.g. quick/laneb/config/proxy.json body_overrides.provider). */
+  providerRouting?: Record<string, unknown>;
+}
+
 export interface ProviderPreflightReport {
   ok: boolean;
   code: "E_PROVIDER_PREFLIGHT" | null;
@@ -127,6 +140,7 @@ export interface PreflightGateProof {
   readonly providers: readonly PreflightProvider[];
   readonly models: Readonly<Partial<Record<PreflightProvider, string>>>;
   readonly providerPins: Readonly<Partial<Record<PreflightProvider, string>>>;
+  readonly targets?: readonly string[];
   readonly issuedAt: string;
 }
 
@@ -134,46 +148,122 @@ interface ProofRecord {
   providers: ReadonlySet<PreflightProvider>;
   models: Readonly<Record<string, string>>;
   providerPins: Readonly<Record<string, string>>;
+  targetKeys: ReadonlySet<string>;
 }
 
 const VALID_PROOFS = new WeakMap<PreflightGateProof, ProofRecord>();
 
-function mintProof(
-  providers: readonly PreflightProvider[],
-  models: Partial<Record<PreflightProvider, string>> = {},
-  providerPins: Partial<Record<PreflightProvider, string>> = {},
-): PreflightGateProof {
+function targetKey(t: PreflightTarget): string {
+  const model = t.model.trim() || DEFAULT_PROBE_MODELS[t.provider];
+  const pin = t.providerPin?.trim() || "";
+  const fmt = t.provider === "openrouter" ? (t.apiFormat ?? "chat") : "default";
+  const routing = t.providerRouting ? JSON.stringify(t.providerRouting) : "";
+  return [t.provider, model, pin, fmt, routing].join("|");
+}
+
+function normalizeTargets(opts: {
+  providers: readonly PreflightProvider[];
+  models?: Partial<Record<PreflightProvider, string>>;
+  providerPins?: Partial<Record<PreflightProvider, string>>;
+  apiFormats?: Partial<Record<PreflightProvider, OpenRouterApiFormat>>;
+  targets?: readonly PreflightTarget[];
+}): PreflightTarget[] {
+  const raw: PreflightTarget[] = [];
+  if (opts.targets && opts.targets.length > 0) {
+    for (const t of opts.targets) {
+      raw.push({
+        provider: t.provider,
+        model: t.model.trim() || DEFAULT_PROBE_MODELS[t.provider],
+        ...(t.providerPin?.trim() ? { providerPin: t.providerPin.trim() } : {}),
+        ...(t.apiFormat ? { apiFormat: t.apiFormat } : {}),
+        ...(t.providerRouting ? { providerRouting: t.providerRouting } : {}),
+      });
+    }
+    const covered = new Set(raw.map((t) => t.provider));
+    for (const p of opts.providers) {
+      if (!covered.has(p)) {
+        raw.push({
+          provider: p,
+          model: opts.models?.[p]?.trim() || DEFAULT_PROBE_MODELS[p],
+          ...(opts.providerPins?.[p]?.trim() ? { providerPin: opts.providerPins[p]!.trim() } : {}),
+          ...(opts.apiFormats?.[p] ? { apiFormat: opts.apiFormats[p] } : {}),
+        });
+      }
+    }
+  } else {
+    for (const p of new Set(opts.providers)) {
+      raw.push({
+        provider: p,
+        model: opts.models?.[p]?.trim() || DEFAULT_PROBE_MODELS[p],
+        ...(opts.providerPins?.[p]?.trim() ? { providerPin: opts.providerPins[p]!.trim() } : {}),
+        ...(opts.apiFormats?.[p] ? { apiFormat: opts.apiFormats[p] } : {}),
+      });
+    }
+  }
+  const seen = new Set<string>();
+  const deduped: PreflightTarget[] = [];
+  for (const t of raw) {
+    const k = targetKey(t);
+    if (seen.has(k)) continue;
+    seen.add(k);
+    deduped.push(t);
+  }
+  return deduped;
+}
+
+function mintProof(targets: readonly PreflightTarget[]): PreflightGateProof {
+  const providers = [...new Set(targets.map((t) => t.provider))];
   const normModels: Record<string, string> = {};
   const normPins: Record<string, string> = {};
-  for (const p of providers) {
-    normModels[p] = models[p]?.trim() || DEFAULT_PROBE_MODELS[p];
-    if (providerPins[p]?.trim()) normPins[p] = providerPins[p]!.trim();
+  const keys: string[] = [];
+  for (const t of targets) {
+    keys.push(targetKey(t));
+    if (!normModels[t.provider]) {
+      normModels[t.provider] = t.model;
+      if (t.providerPin) normPins[t.provider] = t.providerPin;
+    }
   }
   const proof: PreflightGateProof = Object.freeze({
     kind: "preflight-gate-proof",
-    providers: Object.freeze([...providers]),
+    providers: Object.freeze(providers),
     models: Object.freeze({ ...normModels }),
     providerPins: Object.freeze({ ...normPins }),
+    targets: Object.freeze(keys),
     issuedAt: new Date().toISOString(),
   });
   VALID_PROOFS.set(proof, {
     providers: new Set(providers),
     models: normModels,
     providerPins: normPins,
+    targetKeys: new Set(keys),
   });
   return proof;
 }
 
-/** Verifies an in-process proof was minted by runPreflightGate() and covers every required provider, model, and pin. */
+/** Verifies an in-process proof was minted by runPreflightGate() and covers every required provider, model, pin, and target route. */
 export function isValidPreflightGateProof(
   proof: unknown,
   requiredProviders: readonly PreflightProvider[],
   requiredModels?: Partial<Record<PreflightProvider, string>>,
   requiredPins?: Partial<Record<PreflightProvider, string>>,
+  requiredTargets?: readonly PreflightTarget[],
+  requiredApiFormats?: Partial<Record<PreflightProvider, OpenRouterApiFormat>>,
 ): proof is PreflightGateProof {
   if (!proof || typeof proof !== "object") return false;
   const record = VALID_PROOFS.get(proof as PreflightGateProof);
   if (!record) return false;
+  if (requiredTargets && requiredTargets.length > 0) {
+    return requiredTargets.every((t) => record.targetKeys.has(targetKey(t)));
+  }
+  if (requiredApiFormats && Object.keys(requiredApiFormats).length > 0) {
+    const needed = normalizeTargets({
+      providers: requiredProviders,
+      models: requiredModels,
+      providerPins: requiredPins,
+      apiFormats: requiredApiFormats,
+    });
+    return needed.every((t) => record.targetKeys.has(targetKey(t)));
+  }
   return requiredProviders.every((p) => {
     if (!record.providers.has(p)) return false;
     if (requiredModels?.[p]?.trim() && record.models[p] !== requiredModels[p]!.trim()) return false;
@@ -201,6 +291,10 @@ export interface ProviderPreflightOptions {
   models?: Partial<Record<PreflightProvider, string>>;
   /** Optional explicit OpenRouter provider pin (e.g. "google-vertex/global" with ZDR). */
   providerPins?: Partial<Record<PreflightProvider, string>>;
+  /** Optional OpenRouter API wire format ("chat" default, or "messages" for Anthropic-Messages proxy routes). */
+  apiFormats?: Partial<Record<PreflightProvider, OpenRouterApiFormat>>;
+  /** Optional paired per-route targets; when given, Check B probes every distinct (provider, model, pin, apiFormat) route. */
+  targets?: readonly PreflightTarget[];
   fetchImpl?: FetchLike;
   timeoutMs?: number;
 }
@@ -291,13 +385,13 @@ function collectKnownSecrets(env: Record<string, string | undefined>, extra: rea
 }
 
 interface ProxyRouteConfig {
-  routes?: Record<string, { key_env?: string }>;
+  routes?: Record<string, { key_env?: string; api?: string }>;
   models?: Record<
     string,
     {
       route?: string;
       upstream_model?: string;
-      body_overrides?: { provider?: { only?: string[] } };
+      body_overrides?: { provider?: Record<string, unknown> & { only?: string[] } };
     }
   >;
 }
@@ -314,35 +408,52 @@ function getDefaultPolicy(): LoadedPolicy | null {
   return cachedDefaultPolicy;
 }
 
-const cachedProxyConfigs = new Map<string, ProxyRouteConfig | null>();
 function readProxyRouteConfig(path: string): ProxyRouteConfig | null {
   const abs = resolve(path);
-  if (cachedProxyConfigs.has(abs)) return cachedProxyConfigs.get(abs)!;
-  if (!existsSync(abs)) {
-    cachedProxyConfigs.set(abs, null);
-    return null;
-  }
+  if (!existsSync(abs)) return null;
+  let parsed: unknown;
   try {
-    const parsed = JSON.parse(readFileSync(abs, "utf8")) as ProxyRouteConfig;
-    cachedProxyConfigs.set(abs, parsed);
-    return parsed;
-  } catch {
-    cachedProxyConfigs.set(abs, null);
-    return null;
+    parsed = JSON.parse(readFileSync(abs, "utf8"));
+  } catch (err) {
+    const reason = "malformed proxy config at " + abs + ": " + (err instanceof Error ? err.message : String(err));
+    throw new PreflightGateError("E_PREFLIGHT_GATE", reason, {
+      ok: false,
+      code: "E_PREFLIGHT_GATE",
+      reason,
+      selftest: { ok: false, code: "E_PREFLIGHT_SELFTEST", checks: [], durationMs: 0 },
+      providers: null,
+      proof: null,
+      durationMs: 0,
+    });
   }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    const reason = "proxy config at " + abs + " is not a JSON object";
+    throw new PreflightGateError("E_PREFLIGHT_GATE", reason, {
+      ok: false,
+      code: "E_PREFLIGHT_GATE",
+      reason,
+      selftest: { ok: false, code: "E_PREFLIGHT_SELFTEST", checks: [], durationMs: 0 },
+      providers: null,
+      proof: null,
+      durationMs: 0,
+    });
+  }
+  return parsed as ProxyRouteConfig;
 }
 
 export interface ModelRouteResolution {
   provider: PreflightProvider;
   probeModel: string;
   providerPin?: string;
+  apiFormat?: OpenRouterApiFormat;
+  providerRouting?: Record<string, unknown>;
 }
 
 /**
- * Resolves the provider, probe model id, and optional OpenRouter provider pin for one model.
+ * Resolves the provider, probe model id, and optional OpenRouter provider pin / routing for one model.
  * Consults any runner proxy config first (e.g. quick/laneb/config/proxy.json), then explicit route prefix,
  * then policy/models.json, then OPENROUTER_MODELS and known provider prefixes.
- * Returns null for unrecognized model ids (failing closed rather than guessing Anthropic).
+ * Fails closed on malformed proxy configs and returns null for unrecognized model ids (never guessing Anthropic).
  */
 export function resolveModelRoute(
   modelId: string,
@@ -355,12 +466,18 @@ export function resolveModelRoute(
     const proxyCfg = readProxyRouteConfig(opts.proxyConfigPath);
     const entry = proxyCfg?.models?.[raw];
     if (entry?.route && isPreflightProvider(entry.route)) {
-      const only = entry.body_overrides?.provider?.only;
+      const providerBlock = entry.body_overrides?.provider;
+      const only = providerBlock?.only;
       const pin = Array.isArray(only) && typeof only[0] === "string" && only[0].trim() ? only[0].trim() : undefined;
+      const routeCfg = proxyCfg?.routes?.[entry.route];
+      const apiFormat: OpenRouterApiFormat | undefined =
+        entry.route === "openrouter" && routeCfg?.api !== "responses" ? "messages" : undefined;
       return {
         provider: entry.route,
         probeModel: entry.upstream_model?.trim() || raw,
         ...(pin ? { providerPin: pin } : {}),
+        ...(apiFormat ? { apiFormat } : {}),
+        ...(providerBlock && typeof providerBlock === "object" ? { providerRouting: { ...providerBlock } } : {}),
       };
     }
   }
@@ -401,43 +518,83 @@ export interface InferredPreflightTargets {
   providers: PreflightProvider[];
   models: Partial<Record<PreflightProvider, string>>;
   providerPins: Partial<Record<PreflightProvider, string>>;
+  /** Deduplicated paired (provider, model, providerPin, apiFormat, providerRouting) probe targets; never mixes fields across models. */
+  targets: PreflightTarget[];
 }
 
 /**
- * Resolves deduplicated providers, actual run model ids, and OpenRouter provider pins for a model list.
+ * Resolves deduplicated providers and paired per-route targets for a model list.
+ * Keeps each model's pin, apiFormat, and proxy routing strictly bound to that model (never mixing model 1 with model 2's pin).
+ * When codexVoice is enabled, resolves actual cell voices via cellFor() (e.g. gpt-6.1-sol for Opus 5.5) instead of guessing.
  * Fails closed with E_PREFLIGHT_GATE when any model id cannot be mapped to a known provider route.
  */
 export function resolvePreflightTargets(
   models: readonly (string | { id: string; host?: string })[],
   extra?: {
     codexVoice?: boolean;
+    voiceModels?: readonly string[];
     judgeModel?: string | null;
     extraProviders?: readonly PreflightProvider[];
     proxyConfigPath?: string;
   },
 ): InferredPreflightTargets {
-  const seen = new Set<PreflightProvider>();
+  const seenProviders = new Set<PreflightProvider>();
+  const seenTargetKeys = new Set<string>();
+  const targets: PreflightTarget[] = [];
   const probeModels: Partial<Record<PreflightProvider, string>> = {};
   const providerPins: Partial<Record<PreflightProvider, string>> = {};
   const unknown: string[] = [];
 
-  const record = (modelId: string) => {
-    const resolved = resolveModelRoute(modelId, { proxyConfigPath: extra?.proxyConfigPath });
+  const record = (modelId: string, useProxy = true) => {
+    const resolved = resolveModelRoute(modelId, useProxy ? { proxyConfigPath: extra?.proxyConfigPath } : {});
     if (!resolved) {
       unknown.push(modelId);
       return;
     }
-    seen.add(resolved.provider);
-    if (!probeModels[resolved.provider]) probeModels[resolved.provider] = resolved.probeModel;
-    if (resolved.providerPin && !providerPins[resolved.provider]) providerPins[resolved.provider] = resolved.providerPin;
+    const target: PreflightTarget = {
+      provider: resolved.provider,
+      model: resolved.probeModel,
+      ...(resolved.providerPin ? { providerPin: resolved.providerPin } : {}),
+      ...(resolved.apiFormat ? { apiFormat: resolved.apiFormat } : {}),
+      ...(resolved.providerRouting ? { providerRouting: resolved.providerRouting } : {}),
+    };
+    const key = targetKey(target);
+    if (!seenTargetKeys.has(key)) {
+      seenTargetKeys.add(key);
+      targets.push(target);
+    }
+    seenProviders.add(resolved.provider);
+    // Keep probeModels[p] and providerPins[p] strictly paired from the FIRST target of provider p.
+    if (!probeModels[resolved.provider]) {
+      probeModels[resolved.provider] = resolved.probeModel;
+      if (resolved.providerPin) providerPins[resolved.provider] = resolved.providerPin;
+    }
   };
 
   for (const m of models) {
-    record(typeof m === "string" ? m : m.id);
+    const id = typeof m === "string" ? m : m.id;
+    record(id, true);
+    if (extra?.codexVoice) {
+      const voice = cellFor(id).voice;
+      if (voice) record(voice, false);
+    }
   }
-  if (extra?.codexVoice) seen.add("openai");
-  if (extra?.judgeModel) record(extra.judgeModel);
-  for (const p of extra?.extraProviders ?? []) seen.add(p);
+  for (const v of extra?.voiceModels ?? []) {
+    if (v.trim()) record(v.trim(), false);
+  }
+  if (extra?.judgeModel) record(extra.judgeModel, false);
+  for (const p of extra?.extraProviders ?? []) {
+    seenProviders.add(p);
+    if (!probeModels[p]) {
+      const fallback: PreflightTarget = { provider: p, model: DEFAULT_PROBE_MODELS[p] };
+      const key = targetKey(fallback);
+      if (!seenTargetKeys.has(key)) {
+        seenTargetKeys.add(key);
+        targets.push(fallback);
+      }
+      probeModels[p] = fallback.model;
+    }
+  }
 
   if (unknown.length > 0) {
     const reason =
@@ -454,7 +611,7 @@ export function resolvePreflightTargets(
       durationMs: 0,
     });
   }
-  return { providers: [...seen], models: probeModels, providerPins };
+  return { providers: [...seenProviders], models: probeModels, providerPins, targets };
 }
 
 /** Deduplicated required providers for a model set plus optional voice / judge / explicit extras. Fails closed on unknown models. */
@@ -661,29 +818,52 @@ export function classifyProviderResponse(
       return fail("empty_200", "HTTP " + status + " Anthropic reply reported zero output or total tokens", outputTokens ?? 0, totalTokens ?? 0);
     }
   } else if (provider === "openrouter") {
-    if (!Array.isArray(parsed.choices) || parsed.choices.length === 0) {
-      return fail("empty_200", "HTTP " + status + " OpenRouter reply missing choices");
-    }
-    const first = parsed.choices[0] as Record<string, unknown> | undefined;
-    if (!first || typeof first !== "object") {
-      return fail("empty_200", "HTTP " + status + " OpenRouter reply has invalid choice[0]");
-    }
-    if (first.error !== undefined && first.error !== null) {
-      return fail("empty_200", "HTTP " + status + " OpenRouter choice[0] carried error: " + extractErrorSnippet(parsed, secrets, opts.env));
-    }
-    const msg = first.message && typeof first.message === "object" ? (first.message as Record<string, unknown>) : null;
-    const rawContent = msg ? extractTextFromContentParts(msg.content) : typeof first.text === "string" ? first.text : "";
-    text = rawContent.trim();
-    if (!text) {
-      return fail("empty_200", "HTTP " + status + " OpenRouter reply returned empty assistant content");
-    }
-    const usage = parsed.usage && typeof parsed.usage === "object" ? (parsed.usage as Record<string, unknown>) : null;
-    if (!usage) return fail("empty_200", "HTTP " + status + " OpenRouter reply missing usage object");
-    outputTokens = positiveNum(usage.completion_tokens) ?? positiveNum(usage.output_tokens);
-    const orFallbackTotal = nonNegNum(usage.prompt_tokens) + nonNegNum(usage.input_tokens) + (outputTokens ?? 0);
-    totalTokens = resolveTotalTokens(usage.total_tokens, orFallbackTotal, outputTokens);
-    if (!outputTokens || !totalTokens) {
-      return fail("empty_200", "HTTP " + status + " OpenRouter reply reported zero or inconsistent output/total tokens", outputTokens ?? 0, totalTokens ?? 0);
+    if (Array.isArray(parsed.content)) {
+      // OpenRouter Anthropic Messages adapter (/api/v1/messages)
+      if (parsed.content.length === 0) {
+        return fail("empty_200", "HTTP " + status + " OpenRouter messages reply has empty content array");
+      }
+      text = extractTextFromContentParts(parsed.content).trim();
+      if (!text) {
+        return fail("empty_200", "HTTP " + status + " OpenRouter messages reply returned empty text content");
+      }
+      const usage = parsed.usage && typeof parsed.usage === "object" ? (parsed.usage as Record<string, unknown>) : null;
+      if (!usage) return fail("empty_200", "HTTP " + status + " OpenRouter messages reply missing usage object");
+      outputTokens = positiveNum(usage.output_tokens) ?? positiveNum(usage.completion_tokens);
+      const msgFallbackTotal =
+        nonNegNum(usage.input_tokens) +
+        nonNegNum(usage.cache_read_input_tokens) +
+        nonNegNum(usage.cache_creation_input_tokens) +
+        (outputTokens ?? 0);
+      totalTokens = resolveTotalTokens(usage.total_tokens, msgFallbackTotal, outputTokens);
+      if (!outputTokens || !totalTokens) {
+        return fail("empty_200", "HTTP " + status + " OpenRouter messages reply reported zero or inconsistent output/total tokens", outputTokens ?? 0, totalTokens ?? 0);
+      }
+    } else {
+      if (!Array.isArray(parsed.choices) || parsed.choices.length === 0) {
+        return fail("empty_200", "HTTP " + status + " OpenRouter reply missing choices");
+      }
+      const first = parsed.choices[0] as Record<string, unknown> | undefined;
+      if (!first || typeof first !== "object") {
+        return fail("empty_200", "HTTP " + status + " OpenRouter reply has invalid choice[0]");
+      }
+      if (first.error !== undefined && first.error !== null) {
+        return fail("empty_200", "HTTP " + status + " OpenRouter choice[0] carried error: " + extractErrorSnippet(parsed, secrets, opts.env));
+      }
+      const msg = first.message && typeof first.message === "object" ? (first.message as Record<string, unknown>) : null;
+      const rawContent = msg ? extractTextFromContentParts(msg.content) : typeof first.text === "string" ? first.text : "";
+      text = rawContent.trim();
+      if (!text) {
+        return fail("empty_200", "HTTP " + status + " OpenRouter reply returned empty assistant content");
+      }
+      const usage = parsed.usage && typeof parsed.usage === "object" ? (parsed.usage as Record<string, unknown>) : null;
+      if (!usage) return fail("empty_200", "HTTP " + status + " OpenRouter reply missing usage object");
+      outputTokens = positiveNum(usage.completion_tokens) ?? positiveNum(usage.output_tokens);
+      const orFallbackTotal = nonNegNum(usage.prompt_tokens) + nonNegNum(usage.input_tokens) + (outputTokens ?? 0);
+      totalTokens = resolveTotalTokens(usage.total_tokens, orFallbackTotal, outputTokens);
+      if (!outputTokens || !totalTokens) {
+        return fail("empty_200", "HTTP " + status + " OpenRouter reply reported zero or inconsistent output/total tokens", outputTokens ?? 0, totalTokens ?? 0);
+      }
     }
   } else if (provider === "openai") {
     if (parsed.status === "failed" || parsed.status === "cancelled" || parsed.status === "incomplete") {
@@ -748,13 +928,14 @@ export function classifyProviderResponse(
   };
 }
 
-/** Builds the single minimal (<$0.001) probe request for one provider. Never places API keys in URLs and forbids redirects. */
+/** Builds the single minimal output-capped (typical <$0.001, <=$0.01/call) probe request for one route. Never places API keys in URLs and forbids redirects. */
 export function buildProviderProbeRequest(
   provider: PreflightProvider,
   apiKey: string,
   modelOverride?: string,
   providerPin?: string,
-): { url: string; init: RequestInit; model: string; vertexPinned?: boolean; providerPin?: string } {
+  extra: { apiFormat?: OpenRouterApiFormat; providerRouting?: Record<string, unknown> } = {},
+): { url: string; init: RequestInit; model: string; vertexPinned?: boolean; providerPin?: string; apiFormat?: OpenRouterApiFormat } {
   const model = (modelOverride?.trim() || DEFAULT_PROBE_MODELS[provider]).trim();
   const explicitPin = providerPin?.trim() || undefined;
   if (provider === "anthropic") {
@@ -790,7 +971,7 @@ export function buildProviderProbeRequest(
         },
         body: JSON.stringify({
           model,
-          max_output_tokens: 512,
+          max_output_tokens: 128,
           reasoning: { effort: "low" },
           store: false,
           input: [{ role: "user", content: "Reply with OK." }],
@@ -801,14 +982,30 @@ export function buildProviderProbeRequest(
   if (provider === "openrouter") {
     const price = chatPrice("openrouter:" + model);
     let routing: Record<string, unknown>;
-    if (explicitPin) {
-      routing = {
-        ...(price?.providers?.length ? openRouterRouting(price) : {}),
-        only: [explicitPin],
-        allow_fallbacks: false,
-        data_collection: "deny",
-        ...(explicitPin.startsWith("google-vertex") ? { zdr: true } : {}),
-      };
+    if (extra.providerRouting) {
+      routing = { ...extra.providerRouting };
+      if (explicitPin) {
+        routing.only = [explicitPin];
+        routing.allow_fallbacks = false;
+        if (explicitPin.startsWith("google-vertex")) {
+          routing.data_collection = "deny";
+          routing.zdr = true;
+        }
+      }
+    } else if (explicitPin) {
+      // Never merge another upstream provider's quantization/max_price/data_collection constraints onto an explicit pin.
+      const priceMatchesPin = price?.providers?.includes(explicitPin) === true;
+      routing = priceMatchesPin
+        ? {
+            ...(openRouterRouting(price!) as Record<string, unknown>),
+            only: [explicitPin],
+            allow_fallbacks: false,
+          }
+        : {
+            only: [explicitPin],
+            allow_fallbacks: false,
+            ...(explicitPin.startsWith("google-vertex") ? { data_collection: "deny", zdr: true } : {}),
+          };
     } else if (price?.providers?.length) {
       routing = openRouterRouting(price) as Record<string, unknown>;
     } else if (model.startsWith("google/gemini-")) {
@@ -819,9 +1016,34 @@ export function buildProviderProbeRequest(
     const onlyList = Array.isArray(routing.only) ? (routing.only as string[]) : [];
     const activePin = onlyList[0];
     const vertexPinned = onlyList.some((p) => p.startsWith("google-vertex"));
+    const apiFormat: OpenRouterApiFormat = extra.apiFormat ?? "chat";
+    if (apiFormat === "messages") {
+      return {
+        url: "https://openrouter.ai/api/v1/messages",
+        model,
+        vertexPinned,
+        apiFormat,
+        ...(activePin ? { providerPin: activePin } : {}),
+        init: {
+          method: "POST",
+          redirect: "error",
+          headers: {
+            "content-type": "application/json",
+            authorization: "Bearer " + apiKey,
+            "anthropic-version": "2023-06-01",
+          },
+          body: JSON.stringify({
+            model,
+            max_tokens: 128,
+            provider: routing,
+            messages: [{ role: "user", content: "Reply with OK." }],
+          }),
+        },
+      };
+    }
     const body: Record<string, unknown> = {
       model,
-      max_tokens: 512,
+      max_tokens: 128,
       usage: { include: true },
       provider: routing,
       messages: [{ role: "user", content: "Reply with OK." }],
@@ -833,6 +1055,7 @@ export function buildProviderProbeRequest(
       url: "https://openrouter.ai/api/v1/chat/completions",
       model,
       vertexPinned,
+      apiFormat,
       ...(activePin ? { providerPin: activePin } : {}),
       init: {
         method: "POST",
@@ -857,7 +1080,7 @@ export function buildProviderProbeRequest(
       },
       body: JSON.stringify({
         contents: [{ role: "user", parts: [{ text: "Reply with OK." }] }],
-        generationConfig: { maxOutputTokens: 512 },
+        generationConfig: { maxOutputTokens: 128 },
       }),
     },
   };
@@ -873,10 +1096,17 @@ export async function runProviderPreflight(options: ProviderPreflightOptions): P
   const env = options.env ?? process.env;
   const fetchImpl: FetchLike = options.fetchImpl ?? ((input, init) => fetch(input, init));
   const timeoutMs = options.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
-  const uniqueProviders = [...new Set(options.providers)];
+  const targets = normalizeTargets({
+    providers: options.providers,
+    models: options.models,
+    providerPins: options.providerPins,
+    apiFormats: options.apiFormats,
+    targets: options.targets,
+  });
+  const uniqueProviders = [...new Set(targets.map((t) => t.provider))];
   const results: ProviderProbeResult[] = [];
 
-  if (uniqueProviders.length === 0) {
+  if (targets.length === 0) {
     return {
       ok: false,
       code: "E_PROVIDER_PREFLIGHT",
@@ -886,10 +1116,11 @@ export async function runProviderPreflight(options: ProviderPreflightOptions): P
     };
   }
 
-  for (const provider of uniqueProviders) {
+  for (const target of targets) {
+    const provider = target.provider;
     const pStart = Date.now();
     const envVar = PROVIDER_KEY_ENV[provider];
-    const model = options.models?.[provider]?.trim() || DEFAULT_PROBE_MODELS[provider];
+    const model = target.model;
     const rawKey = env[envVar];
     const apiKey = typeof rawKey === "string" ? rawKey.trim() : "";
 
@@ -911,8 +1142,10 @@ export async function runProviderPreflight(options: ProviderPreflightOptions): P
     }
 
     const secrets = collectKnownSecrets(env, [apiKey]);
-    const pin = options.providerPins?.[provider]?.trim();
-    const req = buildProviderProbeRequest(provider, apiKey, model, pin);
+    const req = buildProviderProbeRequest(provider, apiKey, model, target.providerPin, {
+      apiFormat: target.apiFormat,
+      providerRouting: target.providerRouting,
+    });
     const controller = new AbortController();
     let timedOut = false;
     const timer = setTimeout(() => {
@@ -1257,9 +1490,11 @@ async function checkProxyMeteringUsage(): Promise<SelftestCheckResult> {
         const zRes = await rig.call(slot, "/openrouter/v1/chat/completions", body);
         const zText = await zRes.text();
         const zClass = classifyProviderResponse("openrouter", zRes.status, zText);
-        const zCaught = !zClass.ok && zClass.kind === "empty_200";
+        const zLedger = [...rig.ledger.reservations.values()][2];
+        const zNotZeroSettled = zLedger !== undefined && !(zLedger.state === "settled" && zLedger.spent_micros === 0);
+        const zCaught = !zClass.ok && zClass.kind === "empty_200" && zNotZeroSettled;
         if (zCaught) caughtCodes.push(zClass.code!);
-        else problems.push("zero-token HTTP 200 was not caught fail-closed");
+        else problems.push("zero-token HTTP 200 was not caught fail-closed (state=" + zLedger?.state + ", spent=" + zLedger?.spent_micros + ")");
 
         mode = "malformed";
         const mRes = await rig.call(slot, "/openrouter/v1/chat/completions", body);
@@ -1274,9 +1509,10 @@ async function checkProxyMeteringUsage(): Promise<SelftestCheckResult> {
         const eRes = await rig.call(slot, "/openrouter/v1/chat/completions", body);
         const eText = await eRes.text();
         const eClass = classifyProviderResponse("openrouter", eRes.status, eText);
-        const eCaught = !eClass.ok && eClass.kind === "empty_200";
+        const eLedger = [...rig.ledger.reservations.values()][4];
+        const eCaught = !eClass.ok && eClass.kind === "empty_200" && eLedger?.state === "unknown" && eLedger?.spent_micros === null;
         if (eCaught) caughtCodes.push(eClass.code!);
-        else problems.push("JSON error envelope inside HTTP 200 was not caught fail-closed");
+        else problems.push("JSON error envelope inside HTTP 200 was not caught fail-closed (state=" + eLedger?.state + ", spent=" + eLedger?.spent_micros + ")");
 
         mutationCaught = muCaught && zCaught && mCaught && eCaught;
       },
@@ -1604,8 +1840,15 @@ export async function runPreflightSelftest(): Promise<SelftestReport> {
  */
 export async function runPreflightGate(options: PreflightGateOptions): Promise<PreflightGateReport> {
   const started = Date.now();
-  const uniqueProviders = [...new Set(options.providers)];
-  if (uniqueProviders.length === 0) {
+  const targets = normalizeTargets({
+    providers: options.providers,
+    models: options.models,
+    providerPins: options.providerPins,
+    apiFormats: options.apiFormats,
+    targets: options.targets,
+  });
+  const uniqueProviders = [...new Set(targets.map((t) => t.provider))];
+  if (targets.length === 0) {
     const emptySelftest: SelftestReport = { ok: false, code: "E_PREFLIGHT_SELFTEST", checks: [], durationMs: 0 };
     return {
       ok: false,
@@ -1618,7 +1861,17 @@ export async function runPreflightGate(options: PreflightGateOptions): Promise<P
     };
   }
 
-  if (options.proof && isValidPreflightGateProof(options.proof, uniqueProviders, options.models, options.providerPins)) {
+  if (
+    options.proof &&
+    isValidPreflightGateProof(
+      options.proof,
+      uniqueProviders,
+      options.models,
+      options.providerPins,
+      targets,
+      options.apiFormats,
+    )
+  ) {
     return {
       ok: true,
       code: null,
@@ -1647,9 +1900,11 @@ export async function runPreflightGate(options: PreflightGateOptions): Promise<P
 
   const providers = await runProviderPreflight({
     providers: uniqueProviders,
+    targets,
     env: options.env,
     models: options.models,
     providerPins: options.providerPins,
+    apiFormats: options.apiFormats,
     fetchImpl: options.fetchImpl,
     timeoutMs: options.timeoutMs,
   });
@@ -1674,7 +1929,7 @@ export async function runPreflightGate(options: PreflightGateOptions): Promise<P
     reason: null,
     selftest,
     providers,
-    proof: mintProof(uniqueProviders, options.models, options.providerPins),
+    proof: mintProof(targets),
     durationMs: Date.now() - started,
   };
 }
@@ -1701,6 +1956,7 @@ export const HELP = `Usage: gstack-evals preflight-gate [options]
                          This option cannot bypass Check B inside paid launchers or Ubicloud boots.
   --model <provider=id>  Override the probe model for one provider (repeatable).
   --provider-pin <p=pin> Pin an OpenRouter upstream provider route (e.g. openrouter=google-vertex/global, repeatable).
+  --api-format <p=fmt>   OpenRouter probe wire format: chat (default) or messages (/api/v1/messages, repeatable).
   --timeout-ms <n>       Per-provider probe timeout in ms (default ${DEFAULT_PROBE_TIMEOUT_MS}).
   --json                 Print the structured JSON report.
   --help, -h             Show this help.
@@ -1740,6 +1996,7 @@ export async function preflightGateCli(
   let timeoutMs = DEFAULT_PROBE_TIMEOUT_MS;
   const models: Partial<Record<PreflightProvider, string>> = {};
   const providerPins: Partial<Record<PreflightProvider, string>> = {};
+  const apiFormats: Partial<Record<PreflightProvider, OpenRouterApiFormat>> = {};
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
@@ -1786,6 +2043,20 @@ export async function preflightGateCli(
         return 2;
       }
       providerPins[p] = pin;
+    } else if (arg === "--api-format") {
+      const val = argv[++i];
+      if (!val || !val.includes("=")) {
+        io.err(errorLines("E_USAGE", "preflight-gate: --api-format takes <provider>=<chat|messages>"));
+        return 2;
+      }
+      const eq = val.indexOf("=");
+      const p = val.slice(0, eq).trim();
+      const fmt = val.slice(eq + 1).trim();
+      if (p !== "openrouter" || (fmt !== "chat" && fmt !== "messages")) {
+        io.err(errorLines("E_USAGE", "preflight-gate: invalid --api-format " + JSON.stringify(val) + "; expected openrouter=chat or openrouter=messages"));
+        return 2;
+      }
+      apiFormats[p] = fmt;
     } else if (arg === "--timeout-ms") {
       const val = argv[++i];
       const n = Number(val);
@@ -1844,6 +2115,7 @@ export async function preflightGateCli(
     env: opts.env ?? process.env,
     models,
     providerPins,
+    apiFormats,
     fetchImpl: opts.fetchImpl,
     timeoutMs,
     selftest: opts.selftest,

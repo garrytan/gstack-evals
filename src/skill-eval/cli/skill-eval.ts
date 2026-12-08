@@ -7,7 +7,7 @@
 // literal call (diet.md's) runs in tests. The real Claude Code and Codex adapters are U10's and the trial module U9's;
 // until they land, a call on a real host stops after preflight's own checks.
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { FakeHostError, loadScript } from "../../adapters/_fake/host.ts";
 import { containerRunner } from "../../trial/sandbox.ts";
@@ -190,7 +190,7 @@ export async function skillEvalCommand(argv: string[], io: Io = consoleIo, env: 
     }
     if (mode === "preflight") {
       const spendNote = ranLiveProviderProbe
-        ? "1 minimal provider probe per route (<$0.001/call); no eval wave spent"
+        ? "1 minimal output-capped provider probe per route (typical <$0.001, <=$0.01/call); no eval wave spent"
         : "nothing was spent";
       io.out(
         json
@@ -310,7 +310,9 @@ export async function runOnRealHost(call: Call, report: PreflightReport, io: Io,
         const { settled } = await recoverRun({ stopProxy: () => void spawnSync(bin, ["rm", "-f", recovery.proxy_container], { stdio: "ignore" }), journal: recovery.journal, ledger: local, settle: (journaled) => settleLease(call.record.path, local, recovery.lease_id, undefined, journaledStop(local, recovery.lease_id, journaled)) });
         prior.ended = { exit_code: 2, reasons: [], committed: settled.spent_micros, ...(settled.unknown_micros ? { held: settled.unknown_micros } : {}) };
         prior.recovery = null;
-        writeFileSync(runFile, JSON.stringify(prior, null, 2) + "\n");
+        const tmpRun = runFile + ".tmp-" + process.pid + "-" + randomUUID().slice(0, 8);
+        writeFileSync(tmpRun, JSON.stringify(prior, null, 2) + "\n");
+        renameSync(tmpRun, runFile);
       } finally {
         local.close();
       }
@@ -324,7 +326,23 @@ export async function runOnRealHost(call: Call, report: PreflightReport, io: Io,
     selftest: gateOpts.preflightSelftest,
   });
   if (report.stops.length > gateBefore) {
-    printStops(io, report.stops.slice(gateBefore));
+    const newStops = report.stops.slice(gateBefore);
+    printStops(io, newStops);
+    if (json) {
+      writeErrorRecord(
+        out,
+        errorRecord(
+          {
+            code: newStops[0]!.code,
+            operation: "preflight",
+            message: newStops.map((s) => s.code + " " + s.message).join("\n"),
+            context: errorContext(call, report.env_names, env),
+          },
+          env,
+        ),
+        io.out,
+      );
+    }
     return 2;
   }
   const committedBefore = prior ? prior.committed_before + (prior.ended?.committed ?? 0) : 0;
