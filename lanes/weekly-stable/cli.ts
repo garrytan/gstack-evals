@@ -23,7 +23,7 @@ import { byWeekDesc, decide, resolveWeek, standingHold, type Decision, type Held
 
 const usage = (m: string): never => { throw new Error("E_USAGE " + m); };
 const USAGE = "usage: weekly resolve <work> [--now <iso>] [--remeasure <n> --week <YYYY-MM-DD>] [--task-set v1|v2 --task-set-file <manifest.json> [--neon-task-set-file <manifest.json>] [--multilang-payload-pins <pins.json>]] | build <work> [--model opus|sol|neon] | arms manifest|check <work> [--model opus|sol|neon] | contamination <work> [--model opus|sol|neon] | plan <work> | approve --ledger <jsonl> --item <item> --usd <cap> --approved-by <who> | done --ledger <jsonl> --item <item> | guard <part-work> | prepare <part-work> --item <item> [--task-set v1|v2 --task-set-file <manifest.json> [--multilang-payload-pins <pins.json>]] | host-up|attach|recover|host-down <part-work> | launch|relaunch|rerun <part-work> --part <part> | table <config.json> <out.jsonl> [--week <work>] | smoke <table.jsonl> <work> [--model opus|sol|neon] | look <table.jsonl> <work> [--model opus|sol|neon] | pilot-report <table.jsonl> [--model opus|sol|neon] [--work <pilot-work>] [--week <work>] [--task-set v1|v2 --task-set-file <manifest.json>] [--multilang-payload-pins <pins.json>] [--out <dir>] | report <table.jsonl> <work> --out <dir> [--stopped [sol=|neon=]HOLD|GAIN]... [--incomplete <why>]... [--flag <line>]... | record <work> --out <dir> | publish <out> [--dry-run]";
-const LAUNCHER = ["prepare", "host-up", "launch", "attach", "relaunch", "rerun", "recover", "host-down"], GUARDED = ["host-up", "launch", "relaunch"], VM_BOOT_COMMANDS = ["host-up", "launch", "relaunch", "rerun"], TEARDOWN = ["attach", "recover", "host-down"];
+const LAUNCHER = ["prepare", "host-up", "launch", "attach", "relaunch", "rerun", "recover", "host-down"], GUARDED = ["host-up", "launch", "relaunch"], VM_BOOT_COMMANDS = ["host-up", "launch", "relaunch"], TEARDOWN = ["attach", "recover", "host-down"];
 /** The commands that can start paid work; after a STOP only attach, recover and host-down run (pre-run change 4 section 4). */
 export const PAID = ["prepare", "host-up", "launch", "relaunch", "rerun"];
 const LOOK_ROWS = "look-rows.jsonl";
@@ -400,19 +400,69 @@ export interface WeeklyCliDeps {
 }
 
 /**
- * Mandatory non-bypassable pre-fleet gate for weekly Ubicloud VM launches (host-up, launch, relaunch, rerun).
- * Runs Check A (keyless planted-bug selftest) + Check B (1-call live provider preflight) for the item's model wing
- * strictly before any Ubicloud VM can boot.
+ * Builds the exact probe model and OpenRouter provider pin for one weekly wing so Check B validates
+ * the wing's actual pinned model and routing policy (e.g. google/gemini-4-neon-20261118 on google-vertex/global ZDR).
  */
-export async function enforceWeeklyPreflightGate(item: string, deps: WeeklyCliDeps = {}): Promise<PreflightGateReport> {
+export function weeklyPreflightSpec(item: string): {
+  providers: ReturnType<typeof weeklyProvidersForModel>;
+  models: Partial<Record<ReturnType<typeof weeklyProvidersForModel>[number], string>>;
+  providerPins: Partial<Record<ReturnType<typeof weeklyProvidersForModel>[number], string>>;
+} {
   const model = modelOfItem(item);
   const providers = weeklyProvidersForModel(model);
-  return assertPreflightGate({
+  const route = providers[0]!;
+  const spec = MODELS[model];
+  const providerPin = "providerPin" in spec && typeof spec.providerPin === "string" ? spec.providerPin : undefined;
+  return {
     providers,
+    models: { [route]: spec.id },
+    providerPins: providerPin ? { [route]: providerPin } : {},
+  };
+}
+
+/**
+ * Mandatory non-bypassable pre-fleet gate for weekly Ubicloud VM boots/launches (host-up, launch, relaunch).
+ * Runs Check A (keyless planted-bug selftest) + Check B (1-call live provider preflight) for the item's actual
+ * pinned model and routing policy strictly before any Ubicloud VM can boot.
+ */
+export async function enforceWeeklyPreflightGate(item: string, deps: WeeklyCliDeps = {}): Promise<PreflightGateReport> {
+  const spec = weeklyPreflightSpec(item);
+  return assertPreflightGate({
+    providers: spec.providers,
+    models: spec.models,
+    providerPins: spec.providerPins,
     env: deps.env ?? process.env,
     fetchImpl: deps.preflightFetch,
     selftest: deps.preflightSelftest,
   });
+}
+
+function enforceWeeklyPreflightGateSync(item: string, env?: Record<string, string | undefined>): void {
+  const spec = weeklyPreflightSpec(item);
+  const route = spec.providers[0]!;
+  const modelId = spec.models[route]!;
+  const pin = spec.providerPins[route];
+  const argv = [
+    join(REPO, "bin/gstack-evals"),
+    "preflight-gate",
+    "--providers",
+    spec.providers.join(","),
+    "--model",
+    route + "=" + modelId,
+    ...(pin ? ["--provider-pin", route + "=" + pin] : []),
+  ];
+  const childEnv = env ? { PATH: process.env.PATH, ...env } : process.env;
+  const r = spawnSync(process.execPath, argv, {
+    cwd: REPO,
+    env: childEnv,
+    encoding: "utf8",
+  });
+  if (r.stdout) process.stdout.write(r.stdout);
+  if (r.status !== 0) {
+    const errText = (r.stderr ?? "").trim();
+    const firstCodeLine = errText.split("\n").find((l) => /^E_[A-Z0-9_]+/.test(l));
+    throw new Error(firstCodeLine ?? "E_PREFLIGHT_GATE preflight-gate exited " + String(r.status ?? 1));
+  }
 }
 
 export async function runWeeklyCli(argv: string[], deps: WeeklyCliDeps = {}): Promise<number> {
@@ -684,13 +734,27 @@ async function run(argv: string[], deps: WeeklyCliDeps = {}): Promise<number> {
     } else if (opt("task-set") !== undefined || opt("task-set-file") !== undefined || opt("multilang-payload-pins") !== undefined) {
       return usage("--task-set, --task-set-file and --multilang-payload-pins on prepare apply to pilot items only; week parts read week.json");
     }
-    if (VM_BOOT_COMMANDS.includes(cmd)) {
+    // host-up has no salvage path and is always gated before l1Main; launch and relaunch salvage first inside
+    // l1Main and then invoke beforeBoot inside launchDir strictly before any part VM starts (rerun never boots VMs).
+    let preflightCheckedBeforeL1 = false;
+    if (cmd === "host-up") {
       await enforceWeeklyPreflightGate(item, deps);
+      preflightCheckedBeforeL1 = true;
     }
     const prevSolEffort = process.env.WEEKLY_SOL_EFFORT;
     if (modelOfItem(item) === "sol") process.env.WEEKLY_SOL_EFFORT = solEffortOf(week);
     try {
-      (deps.l1 ?? l1Main)(forwardArgv, { ...profileFor(item, week, REPO, week ? dirname(work) : work, pilotRef), salvageOnAttach: !!(week && stateOf(week, modelOfItem(item)).look?.stop) });
+      (deps.l1 ?? l1Main)(forwardArgv, {
+        ...profileFor(item, week, REPO, week ? dirname(work) : work, pilotRef),
+        salvageOnAttach: !!(week && stateOf(week, modelOfItem(item)).look?.stop),
+        ...(VM_BOOT_COMMANDS.includes(cmd)
+          ? {
+              beforeBoot: preflightCheckedBeforeL1
+                ? () => {}
+                : () => enforceWeeklyPreflightGateSync(item, deps.env),
+            }
+          : {}),
+      });
     } finally {
       if (modelOfItem(item) === "sol") {
         if (prevSolEffort === undefined) delete process.env.WEEKLY_SOL_EFFORT;

@@ -13,16 +13,16 @@
 // No bypass flag exists for live Ubicloud boots or >=$100 paid waves. Keyless unit tests inject deterministic
 // mock fetch / selftest functions rather than skipping the gate in production.
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { CODES, docAnchor, type ReasonCode } from "../errors/codes.ts";
 import { judgeParse, parseJudgment } from "../grade/adjudicate.ts";
 import { labOf, seatVoters } from "../judge/roster.ts";
 import { chatPrice, OPENROUTER_MODELS, openRouterRouting } from "../runner/pricing/prices.ts";
 import { MeteringProxy, type BindRequest } from "../runner/proxy/metering-proxy.ts";
 import { checkVacuity, type ShellRunner } from "../skill-eval/contract/vacuity.ts";
-import { DEFAULT_POLICY, familyOf, loadPolicy } from "../skill-eval/cli/policy.ts";
+import { DEFAULT_POLICY, familyOf, loadPolicy, type LoadedPolicy } from "../skill-eval/cli/policy.ts";
 import { scrubSecrets } from "../skill-eval/verdict/error-record.ts";
 import type { CallOutcome, CellAttempt, LedgerReply, Reservation, ReservationLedger } from "../types.ts";
 import { verifyOutboundInternetKillConfig } from "./rig-probes.ts";
@@ -125,30 +125,61 @@ export interface ProviderPreflightReport {
 export interface PreflightGateProof {
   readonly kind: "preflight-gate-proof";
   readonly providers: readonly PreflightProvider[];
+  readonly models: Readonly<Partial<Record<PreflightProvider, string>>>;
+  readonly providerPins: Readonly<Partial<Record<PreflightProvider, string>>>;
   readonly issuedAt: string;
 }
 
-const VALID_PROOFS = new WeakMap<PreflightGateProof, ReadonlySet<PreflightProvider>>();
+interface ProofRecord {
+  providers: ReadonlySet<PreflightProvider>;
+  models: Readonly<Record<string, string>>;
+  providerPins: Readonly<Record<string, string>>;
+}
 
-function mintProof(providers: readonly PreflightProvider[]): PreflightGateProof {
+const VALID_PROOFS = new WeakMap<PreflightGateProof, ProofRecord>();
+
+function mintProof(
+  providers: readonly PreflightProvider[],
+  models: Partial<Record<PreflightProvider, string>> = {},
+  providerPins: Partial<Record<PreflightProvider, string>> = {},
+): PreflightGateProof {
+  const normModels: Record<string, string> = {};
+  const normPins: Record<string, string> = {};
+  for (const p of providers) {
+    normModels[p] = models[p]?.trim() || DEFAULT_PROBE_MODELS[p];
+    if (providerPins[p]?.trim()) normPins[p] = providerPins[p]!.trim();
+  }
   const proof: PreflightGateProof = Object.freeze({
     kind: "preflight-gate-proof",
     providers: Object.freeze([...providers]),
+    models: Object.freeze({ ...normModels }),
+    providerPins: Object.freeze({ ...normPins }),
     issuedAt: new Date().toISOString(),
   });
-  VALID_PROOFS.set(proof, new Set(providers));
+  VALID_PROOFS.set(proof, {
+    providers: new Set(providers),
+    models: normModels,
+    providerPins: normPins,
+  });
   return proof;
 }
 
-/** Verifies an in-process proof was minted by runPreflightGate() and covers every required provider. */
+/** Verifies an in-process proof was minted by runPreflightGate() and covers every required provider, model, and pin. */
 export function isValidPreflightGateProof(
   proof: unknown,
   requiredProviders: readonly PreflightProvider[],
+  requiredModels?: Partial<Record<PreflightProvider, string>>,
+  requiredPins?: Partial<Record<PreflightProvider, string>>,
 ): proof is PreflightGateProof {
   if (!proof || typeof proof !== "object") return false;
-  const covered = VALID_PROOFS.get(proof as PreflightGateProof);
-  if (!covered) return false;
-  return requiredProviders.every((p) => covered.has(p));
+  const record = VALID_PROOFS.get(proof as PreflightGateProof);
+  if (!record) return false;
+  return requiredProviders.every((p) => {
+    if (!record.providers.has(p)) return false;
+    if (requiredModels?.[p]?.trim() && record.models[p] !== requiredModels[p]!.trim()) return false;
+    if (requiredPins?.[p]?.trim() && record.providerPins[p] !== requiredPins[p]!.trim()) return false;
+    return true;
+  });
 }
 
 export interface PreflightGateReport {
@@ -168,6 +199,8 @@ export interface ProviderPreflightOptions {
   providers: readonly PreflightProvider[];
   env?: Record<string, string | undefined>;
   models?: Partial<Record<PreflightProvider, string>>;
+  /** Optional explicit OpenRouter provider pin (e.g. "google-vertex/global" with ZDR). */
+  providerPins?: Partial<Record<PreflightProvider, string>>;
   fetchImpl?: FetchLike;
   timeoutMs?: number;
 }
@@ -257,37 +290,184 @@ function collectKnownSecrets(env: Record<string, string | undefined>, extra: rea
   return out;
 }
 
-/** Infers the provider required for a single model identifier (never mapping OpenRouter Google models to GEMINI_API_KEY). */
-export function inferProviderForModel(modelId: string, host?: string): PreflightProvider {
-  const raw = modelId.trim();
-  const lower = raw.toLowerCase();
-  if (lower.startsWith("openrouter:")) return "openrouter";
-  if (lower.startsWith("anthropic:")) return "anthropic";
-  if (lower.startsWith("openai:")) return "openai";
-  if (lower.startsWith("gemini:") || lower.startsWith("google:")) return "gemini";
-  if (Object.hasOwn(OPENROUTER_MODELS, raw)) return "openrouter";
-  if (raw.includes("/")) return "openrouter";
-  if (lower.startsWith("claude-") || lower.startsWith("claude_")) return "anthropic";
-  if (lower.startsWith("gpt-") || lower.startsWith("codex-") || /^o[134](?:[-_]|$)/.test(lower)) return "openai";
-  if (lower.startsWith("gemini-") || lower.startsWith("gemini_")) return "gemini";
-  if (host === "codex") return "openai";
-  return "anthropic";
+interface ProxyRouteConfig {
+  routes?: Record<string, { key_env?: string }>;
+  models?: Record<
+    string,
+    {
+      route?: string;
+      upstream_model?: string;
+      body_overrides?: { provider?: { only?: string[] } };
+    }
+  >;
 }
 
-/** Deduplicated required providers for a model set plus optional voice / judge / explicit extras. */
-export function inferProvidersFromModels(
+let cachedDefaultPolicy: LoadedPolicy | null | undefined;
+function getDefaultPolicy(): LoadedPolicy | null {
+  if (cachedDefaultPolicy !== undefined) return cachedDefaultPolicy;
+  try {
+    const loaded = loadPolicy(DEFAULT_POLICY);
+    cachedDefaultPolicy = "policy" in loaded ? loaded : null;
+  } catch {
+    cachedDefaultPolicy = null;
+  }
+  return cachedDefaultPolicy;
+}
+
+const cachedProxyConfigs = new Map<string, ProxyRouteConfig | null>();
+function readProxyRouteConfig(path: string): ProxyRouteConfig | null {
+  const abs = resolve(path);
+  if (cachedProxyConfigs.has(abs)) return cachedProxyConfigs.get(abs)!;
+  if (!existsSync(abs)) {
+    cachedProxyConfigs.set(abs, null);
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(readFileSync(abs, "utf8")) as ProxyRouteConfig;
+    cachedProxyConfigs.set(abs, parsed);
+    return parsed;
+  } catch {
+    cachedProxyConfigs.set(abs, null);
+    return null;
+  }
+}
+
+export interface ModelRouteResolution {
+  provider: PreflightProvider;
+  probeModel: string;
+  providerPin?: string;
+}
+
+/**
+ * Resolves the provider, probe model id, and optional OpenRouter provider pin for one model.
+ * Consults any runner proxy config first (e.g. quick/laneb/config/proxy.json), then explicit route prefix,
+ * then policy/models.json, then OPENROUTER_MODELS and known provider prefixes.
+ * Returns null for unrecognized model ids (failing closed rather than guessing Anthropic).
+ */
+export function resolveModelRoute(
+  modelId: string,
+  opts: { proxyConfigPath?: string } = {},
+): ModelRouteResolution | null {
+  const raw = modelId.trim();
+  if (!raw) return null;
+
+  if (opts.proxyConfigPath) {
+    const proxyCfg = readProxyRouteConfig(opts.proxyConfigPath);
+    const entry = proxyCfg?.models?.[raw];
+    if (entry?.route && isPreflightProvider(entry.route)) {
+      const only = entry.body_overrides?.provider?.only;
+      const pin = Array.isArray(only) && typeof only[0] === "string" && only[0].trim() ? only[0].trim() : undefined;
+      return {
+        provider: entry.route,
+        probeModel: entry.upstream_model?.trim() || raw,
+        ...(pin ? { providerPin: pin } : {}),
+      };
+    }
+  }
+
+  const lower = raw.toLowerCase();
+  if (lower.startsWith("openrouter:")) return { provider: "openrouter", probeModel: raw.slice("openrouter:".length) };
+  if (lower.startsWith("anthropic:")) return { provider: "anthropic", probeModel: raw.slice("anthropic:".length) };
+  if (lower.startsWith("openai:")) return { provider: "openai", probeModel: raw.slice("openai:".length) };
+  if (lower.startsWith("gemini:")) return { provider: "gemini", probeModel: raw.slice("gemini:".length) };
+  if (lower.startsWith("google:")) return { provider: "gemini", probeModel: raw.slice("google:".length) };
+
+  const policy = getDefaultPolicy();
+  const policyRow = policy?.policy.models[raw];
+  if (policyRow && isPreflightProvider(policyRow.provider)) {
+    return { provider: policyRow.provider, probeModel: raw };
+  }
+
+  if (Object.hasOwn(OPENROUTER_MODELS, raw)) return { provider: "openrouter", probeModel: raw };
+  if (lower === "particle-1") return { provider: "openrouter", probeModel: "particle-ai/particle-1", providerPin: "particle-ai" };
+  if (lower === "deepseek-v4.1-flash-1017") return { provider: "openrouter", probeModel: "deepseek/deepseek-v4.1-flash-1017", providerPin: "deepseek" };
+  if (raw.includes("/")) return { provider: "openrouter", probeModel: raw };
+  if (lower.startsWith("claude-") || lower.startsWith("claude_")) return { provider: "anthropic", probeModel: raw };
+  if (lower.startsWith("gpt-") || lower.startsWith("codex-") || /^o[134](?:[-_]|$)/.test(lower)) return { provider: "openai", probeModel: raw };
+  if (lower.startsWith("gemini-") || lower.startsWith("gemini_")) return { provider: "gemini", probeModel: raw };
+  return null;
+}
+
+/** Infers the provider required for a single model identifier (returns null on unknown model ids; never guesses Anthropic). */
+export function inferProviderForModel(
+  modelId: string,
+  _host?: string,
+  opts: { proxyConfigPath?: string } = {},
+): PreflightProvider | null {
+  return resolveModelRoute(modelId, opts)?.provider ?? null;
+}
+
+export interface InferredPreflightTargets {
+  providers: PreflightProvider[];
+  models: Partial<Record<PreflightProvider, string>>;
+  providerPins: Partial<Record<PreflightProvider, string>>;
+}
+
+/**
+ * Resolves deduplicated providers, actual run model ids, and OpenRouter provider pins for a model list.
+ * Fails closed with E_PREFLIGHT_GATE when any model id cannot be mapped to a known provider route.
+ */
+export function resolvePreflightTargets(
   models: readonly (string | { id: string; host?: string })[],
-  extra?: { codexVoice?: boolean; judgeModel?: string | null; extraProviders?: readonly PreflightProvider[] },
-): PreflightProvider[] {
+  extra?: {
+    codexVoice?: boolean;
+    judgeModel?: string | null;
+    extraProviders?: readonly PreflightProvider[];
+    proxyConfigPath?: string;
+  },
+): InferredPreflightTargets {
   const seen = new Set<PreflightProvider>();
+  const probeModels: Partial<Record<PreflightProvider, string>> = {};
+  const providerPins: Partial<Record<PreflightProvider, string>> = {};
+  const unknown: string[] = [];
+
+  const record = (modelId: string) => {
+    const resolved = resolveModelRoute(modelId, { proxyConfigPath: extra?.proxyConfigPath });
+    if (!resolved) {
+      unknown.push(modelId);
+      return;
+    }
+    seen.add(resolved.provider);
+    if (!probeModels[resolved.provider]) probeModels[resolved.provider] = resolved.probeModel;
+    if (resolved.providerPin && !providerPins[resolved.provider]) providerPins[resolved.provider] = resolved.providerPin;
+  };
+
   for (const m of models) {
-    if (typeof m === "string") seen.add(inferProviderForModel(m));
-    else seen.add(inferProviderForModel(m.id, m.host));
+    record(typeof m === "string" ? m : m.id);
   }
   if (extra?.codexVoice) seen.add("openai");
-  if (extra?.judgeModel) seen.add(inferProviderForModel(extra.judgeModel));
+  if (extra?.judgeModel) record(extra.judgeModel);
   for (const p of extra?.extraProviders ?? []) seen.add(p);
-  return [...seen];
+
+  if (unknown.length > 0) {
+    const reason =
+      "cannot resolve provider route for model(s): " +
+      unknown.join(", ") +
+      " (fail-closed; declare an explicit provider prefix or policy/proxy route)";
+    throw new PreflightGateError("E_PREFLIGHT_GATE", reason, {
+      ok: false,
+      code: "E_PREFLIGHT_GATE",
+      reason,
+      selftest: { ok: false, code: "E_PREFLIGHT_SELFTEST", checks: [], durationMs: 0 },
+      providers: null,
+      proof: null,
+      durationMs: 0,
+    });
+  }
+  return { providers: [...seen], models: probeModels, providerPins };
+}
+
+/** Deduplicated required providers for a model set plus optional voice / judge / explicit extras. Fails closed on unknown models. */
+export function inferProvidersFromModels(
+  models: readonly (string | { id: string; host?: string })[],
+  extra?: {
+    codexVoice?: boolean;
+    judgeModel?: string | null;
+    extraProviders?: readonly PreflightProvider[];
+    proxyConfigPath?: string;
+  },
+): PreflightProvider[] {
+  return resolvePreflightTargets(models, extra).providers;
 }
 
 /** Canonical model family/lab extraction for cross-family benchmark judging checks. */
@@ -351,6 +531,21 @@ export function validateBenchmarkJudgeConfig(input: {
 const positiveNum = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : null);
 const nonNegNum = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0);
 
+/**
+ * Validates explicit total_tokens / totalTokenCount strictly: if the provider explicitly sent a
+ * zero, negative, non-numeric, or smaller-than-output value, fail closed instead of falling back
+ * to a computed sum. Only fall back when the field is absent (undefined/null).
+ */
+function resolveTotalTokens(reported: unknown, fallbackSum: number, outputTokens: number | null): number | null {
+  if (reported !== undefined && reported !== null) {
+    const pos = positiveNum(reported);
+    if (pos === null) return null;
+    if (outputTokens !== null && pos < outputTokens) return null;
+    return pos;
+  }
+  return positiveNum(fallbackSum);
+}
+
 function extractErrorSnippet(parsed: Record<string, unknown>, secrets: readonly string[], env?: Record<string, string | undefined>): string {
   const err = parsed.error ?? (Array.isArray(parsed.choices) ? (parsed.choices[0] as Record<string, unknown> | undefined)?.error : undefined);
   if (typeof err === "string") return scrubProviderDetail(err, secrets, env);
@@ -405,20 +600,22 @@ export function classifyProviderResponse(
     textPreviewLength: 0,
   });
 
+  const scrubbedErrBody = bodyText.trim() ? scrubProviderDetail(bodyText, secrets, opts.env) : "";
+  const errSuffix = scrubbedErrBody ? " (" + scrubbedErrBody + ")" : "";
   if (status === 401 || status === 403) {
-    return fail("auth_rejected", "HTTP " + status + " authentication or authorization rejected" + (bodyText.trim() ? " (" + scrubProviderDetail(bodyText.slice(0, 180), secrets, opts.env) + ")" : ""));
+    return fail("auth_rejected", "HTTP " + status + " authentication or authorization rejected" + errSuffix);
   }
   if (status === 402) {
-    return fail("prepayment_depleted", "HTTP 402 prepayment depleted or billing required" + (bodyText.trim() ? " (" + scrubProviderDetail(bodyText.slice(0, 180), secrets, opts.env) + ")" : ""));
+    return fail("prepayment_depleted", "HTTP 402 prepayment depleted or billing required" + errSuffix);
   }
   if (status === 429) {
-    return fail("rate_limited", "HTTP 429 rate limited or quota exhausted" + (bodyText.trim() ? " (" + scrubProviderDetail(bodyText.slice(0, 180), secrets, opts.env) + ")" : ""));
+    return fail("rate_limited", "HTTP 429 rate limited or quota exhausted" + errSuffix);
   }
   if (status >= 500 && status <= 599) {
-    return fail("upstream_5xx", "HTTP " + status + " upstream server error" + (bodyText.trim() ? " (" + scrubProviderDetail(bodyText.slice(0, 180), secrets, opts.env) + ")" : ""));
+    return fail("upstream_5xx", "HTTP " + status + " upstream server error" + errSuffix);
   }
   if (status < 200 || status >= 300) {
-    return fail("http_error", "HTTP " + status + " non-2xx response" + (bodyText.trim() ? " (" + scrubProviderDetail(bodyText.slice(0, 180), secrets, opts.env) + ")" : ""));
+    return fail("http_error", "HTTP " + status + " non-2xx response" + errSuffix);
   }
 
   if (!bodyText || bodyText.trim().length === 0) {
@@ -483,9 +680,10 @@ export function classifyProviderResponse(
     const usage = parsed.usage && typeof parsed.usage === "object" ? (parsed.usage as Record<string, unknown>) : null;
     if (!usage) return fail("empty_200", "HTTP " + status + " OpenRouter reply missing usage object");
     outputTokens = positiveNum(usage.completion_tokens) ?? positiveNum(usage.output_tokens);
-    totalTokens = positiveNum(usage.total_tokens) ?? positiveNum(nonNegNum(usage.prompt_tokens) + nonNegNum(usage.input_tokens) + (outputTokens ?? 0));
+    const orFallbackTotal = nonNegNum(usage.prompt_tokens) + nonNegNum(usage.input_tokens) + (outputTokens ?? 0);
+    totalTokens = resolveTotalTokens(usage.total_tokens, orFallbackTotal, outputTokens);
     if (!outputTokens || !totalTokens) {
-      return fail("empty_200", "HTTP " + status + " OpenRouter reply reported zero output or total tokens", outputTokens ?? 0, totalTokens ?? 0);
+      return fail("empty_200", "HTTP " + status + " OpenRouter reply reported zero or inconsistent output/total tokens", outputTokens ?? 0, totalTokens ?? 0);
     }
   } else if (provider === "openai") {
     if (parsed.status === "failed" || parsed.status === "cancelled" || parsed.status === "incomplete") {
@@ -512,9 +710,10 @@ export function classifyProviderResponse(
     const usage = parsed.usage && typeof parsed.usage === "object" ? (parsed.usage as Record<string, unknown>) : null;
     if (!usage) return fail("empty_200", "HTTP " + status + " OpenAI reply missing usage object");
     outputTokens = positiveNum(usage.output_tokens) ?? positiveNum(usage.completion_tokens);
-    totalTokens = positiveNum(usage.total_tokens) ?? positiveNum(nonNegNum(usage.input_tokens) + nonNegNum(usage.prompt_tokens) + (outputTokens ?? 0));
+    const oaiFallbackTotal = nonNegNum(usage.input_tokens) + nonNegNum(usage.prompt_tokens) + (outputTokens ?? 0);
+    totalTokens = resolveTotalTokens(usage.total_tokens, oaiFallbackTotal, outputTokens);
     if (!outputTokens || !totalTokens) {
-      return fail("empty_200", "HTTP " + status + " OpenAI reply reported zero output or total tokens", outputTokens ?? 0, totalTokens ?? 0);
+      return fail("empty_200", "HTTP " + status + " OpenAI reply reported zero or inconsistent output/total tokens", outputTokens ?? 0, totalTokens ?? 0);
     }
   } else {
     if (!Array.isArray(parsed.candidates) || parsed.candidates.length === 0) {
@@ -529,9 +728,10 @@ export function classifyProviderResponse(
     const usage = parsed.usageMetadata && typeof parsed.usageMetadata === "object" ? (parsed.usageMetadata as Record<string, unknown>) : null;
     if (!usage) return fail("empty_200", "HTTP " + status + " Gemini reply missing usageMetadata");
     outputTokens = positiveNum(usage.candidatesTokenCount) ?? positiveNum(usage.outputTokenCount);
-    totalTokens = positiveNum(usage.totalTokenCount) ?? positiveNum(nonNegNum(usage.promptTokenCount) + (outputTokens ?? 0));
+    const gemFallbackTotal = nonNegNum(usage.promptTokenCount) + (outputTokens ?? 0);
+    totalTokens = resolveTotalTokens(usage.totalTokenCount, gemFallbackTotal, outputTokens);
     if (!outputTokens || !totalTokens) {
-      return fail("empty_200", "HTTP " + status + " Gemini reply reported zero output or total tokens", outputTokens ?? 0, totalTokens ?? 0);
+      return fail("empty_200", "HTTP " + status + " Gemini reply reported zero or inconsistent output/total tokens", outputTokens ?? 0, totalTokens ?? 0);
     }
   }
 
@@ -548,19 +748,22 @@ export function classifyProviderResponse(
   };
 }
 
-/** Builds the single minimal (<$0.001) probe request for one provider. Never places API keys in URLs. */
+/** Builds the single minimal (<$0.001) probe request for one provider. Never places API keys in URLs and forbids redirects. */
 export function buildProviderProbeRequest(
   provider: PreflightProvider,
   apiKey: string,
   modelOverride?: string,
-): { url: string; init: RequestInit; model: string; vertexPinned?: boolean } {
+  providerPin?: string,
+): { url: string; init: RequestInit; model: string; vertexPinned?: boolean; providerPin?: string } {
   const model = (modelOverride?.trim() || DEFAULT_PROBE_MODELS[provider]).trim();
+  const explicitPin = providerPin?.trim() || undefined;
   if (provider === "anthropic") {
     return {
       url: "https://api.anthropic.com/v1/messages",
       model,
       init: {
         method: "POST",
+        redirect: "error",
         headers: {
           "content-type": "application/json",
           "x-api-key": apiKey,
@@ -580,13 +783,14 @@ export function buildProviderProbeRequest(
       model,
       init: {
         method: "POST",
+        redirect: "error",
         headers: {
           "content-type": "application/json",
           authorization: "Bearer " + apiKey,
         },
         body: JSON.stringify({
           model,
-          max_output_tokens: 128,
+          max_output_tokens: 512,
           reasoning: { effort: "low" },
           store: false,
           input: [{ role: "user", content: "Reply with OK." }],
@@ -596,17 +800,28 @@ export function buildProviderProbeRequest(
   }
   if (provider === "openrouter") {
     const price = chatPrice("openrouter:" + model);
-    const routing = price?.providers?.length
-      ? openRouterRouting(price)
-      : model.startsWith("google/gemini-")
-        ? { only: ["google-vertex"], allow_fallbacks: false, data_collection: "deny" as const }
-        : { data_collection: "deny" as const };
-    const vertexPinned =
-      Array.isArray((routing as { only?: unknown }).only) &&
-      (routing as { only: string[] }).only.some((p) => p.startsWith("google-vertex"));
+    let routing: Record<string, unknown>;
+    if (explicitPin) {
+      routing = {
+        ...(price?.providers?.length ? openRouterRouting(price) : {}),
+        only: [explicitPin],
+        allow_fallbacks: false,
+        data_collection: "deny",
+        ...(explicitPin.startsWith("google-vertex") ? { zdr: true } : {}),
+      };
+    } else if (price?.providers?.length) {
+      routing = openRouterRouting(price) as Record<string, unknown>;
+    } else if (model.startsWith("google/gemini-")) {
+      routing = { only: ["google-vertex"], allow_fallbacks: false, data_collection: "deny", zdr: true };
+    } else {
+      routing = { data_collection: "deny" };
+    }
+    const onlyList = Array.isArray(routing.only) ? (routing.only as string[]) : [];
+    const activePin = onlyList[0];
+    const vertexPinned = onlyList.some((p) => p.startsWith("google-vertex"));
     const body: Record<string, unknown> = {
       model,
-      max_tokens: 128,
+      max_tokens: 512,
       usage: { include: true },
       provider: routing,
       messages: [{ role: "user", content: "Reply with OK." }],
@@ -618,8 +833,10 @@ export function buildProviderProbeRequest(
       url: "https://openrouter.ai/api/v1/chat/completions",
       model,
       vertexPinned,
+      ...(activePin ? { providerPin: activePin } : {}),
       init: {
         method: "POST",
+        redirect: "error",
         headers: {
           "content-type": "application/json",
           authorization: "Bearer " + apiKey,
@@ -633,13 +850,14 @@ export function buildProviderProbeRequest(
     model,
     init: {
       method: "POST",
+      redirect: "error",
       headers: {
         "content-type": "application/json",
         "x-goog-api-key": apiKey,
       },
       body: JSON.stringify({
         contents: [{ role: "user", parts: [{ text: "Reply with OK." }] }],
-        generationConfig: { maxOutputTokens: 128 },
+        generationConfig: { maxOutputTokens: 512 },
       }),
     },
   };
@@ -693,7 +911,8 @@ export async function runProviderPreflight(options: ProviderPreflightOptions): P
     }
 
     const secrets = collectKnownSecrets(env, [apiKey]);
-    const req = buildProviderProbeRequest(provider, apiKey, model);
+    const pin = options.providerPins?.[provider]?.trim();
+    const req = buildProviderProbeRequest(provider, apiKey, model, pin);
     const controller = new AbortController();
     let timedOut = false;
     const timer = setTimeout(() => {
@@ -702,7 +921,7 @@ export async function runProviderPreflight(options: ProviderPreflightOptions): P
     }, timeoutMs);
 
     try {
-      const response = await fetchImpl(req.url, { ...req.init, signal: controller.signal });
+      const response = await fetchImpl(req.url, { ...req.init, redirect: "error", signal: controller.signal });
       const bodyText = await response.text();
       const classified = classifyProviderResponse(provider, response.status, bodyText, { secretValues: secrets, env });
       results.push({
@@ -1399,7 +1618,7 @@ export async function runPreflightGate(options: PreflightGateOptions): Promise<P
     };
   }
 
-  if (options.proof && isValidPreflightGateProof(options.proof, uniqueProviders)) {
+  if (options.proof && isValidPreflightGateProof(options.proof, uniqueProviders, options.models, options.providerPins)) {
     return {
       ok: true,
       code: null,
@@ -1430,6 +1649,7 @@ export async function runPreflightGate(options: PreflightGateOptions): Promise<P
     providers: uniqueProviders,
     env: options.env,
     models: options.models,
+    providerPins: options.providerPins,
     fetchImpl: options.fetchImpl,
     timeoutMs: options.timeoutMs,
   });
@@ -1454,7 +1674,7 @@ export async function runPreflightGate(options: PreflightGateOptions): Promise<P
     reason: null,
     selftest,
     providers,
-    proof: mintProof(uniqueProviders),
+    proof: mintProof(uniqueProviders, options.models, options.providerPins),
     durationMs: Date.now() - started,
   };
 }
@@ -1480,6 +1700,7 @@ export const HELP = `Usage: gstack-evals preflight-gate [options]
   --selftest-only        Run only Check A (keyless planted-bug selftest across all 5 failure modes, $0 API).
                          This option cannot bypass Check B inside paid launchers or Ubicloud boots.
   --model <provider=id>  Override the probe model for one provider (repeatable).
+  --provider-pin <p=pin> Pin an OpenRouter upstream provider route (e.g. openrouter=google-vertex/global, repeatable).
   --timeout-ms <n>       Per-provider probe timeout in ms (default ${DEFAULT_PROBE_TIMEOUT_MS}).
   --json                 Print the structured JSON report.
   --help, -h             Show this help.
@@ -1518,6 +1739,7 @@ export async function preflightGateCli(
   let json = false;
   let timeoutMs = DEFAULT_PROBE_TIMEOUT_MS;
   const models: Partial<Record<PreflightProvider, string>> = {};
+  const providerPins: Partial<Record<PreflightProvider, string>> = {};
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
@@ -1550,6 +1772,20 @@ export async function preflightGateCli(
         return 2;
       }
       models[p] = m;
+    } else if (arg === "--provider-pin") {
+      const val = argv[++i];
+      if (!val || !val.includes("=")) {
+        io.err(errorLines("E_USAGE", "preflight-gate: --provider-pin takes <provider>=<pin>"));
+        return 2;
+      }
+      const eq = val.indexOf("=");
+      const p = val.slice(0, eq).trim();
+      const pin = val.slice(eq + 1).trim();
+      if (!isPreflightProvider(p) || !pin) {
+        io.err(errorLines("E_USAGE", "preflight-gate: invalid --provider-pin " + JSON.stringify(val) + "; provider must be one of " + PREFLIGHT_PROVIDERS.join(", ")));
+        return 2;
+      }
+      providerPins[p] = pin;
     } else if (arg === "--timeout-ms") {
       const val = argv[++i];
       const n = Number(val);
@@ -1607,6 +1843,7 @@ export async function preflightGateCli(
     providers,
     env: opts.env ?? process.env,
     models,
+    providerPins,
     fetchImpl: opts.fetchImpl,
     timeoutMs,
     selftest: opts.selftest,

@@ -63,6 +63,7 @@ import { mockOkPreflightFetch, mockOkPreflightSelftest, STUB_PREFLIGHT_ENV } fro
 
 const runGuardedHillclimbStep: typeof rawRunGuardedHillclimbStep = (input) =>
   rawRunGuardedHillclimbStep({
+    models: ["claude-opus-5-5"],
     env: STUB_PREFLIGHT_ENV,
     preflightFetch: mockOkPreflightFetch,
     preflightSelftest: mockOkPreflightSelftest,
@@ -884,7 +885,7 @@ describe("review false-blocker hill-climber template and composed gate", () => {
       ...loopConfig({
         loop_id: "hc-ops-1",
         ledger: { item: "loop-hc-ops-1" },
-        models: [{ id: "m1", host: "claude" }],
+        models: [{ id: "claude-opus-5-5", host: "claude" }],
         runner: { ...baseCfg.runner, units: split.devUnitIds } as LoopConfig["runner"],
         per_try_cap_usd: 35,
         session_allowance_usd: 3.5,
@@ -1136,7 +1137,7 @@ describe("review false-blocker hill-climber template and composed gate", () => {
       ...loopConfig({
         loop_id: "hc-ops-grad",
         ledger: { item: "loop-hc-ops-grad" },
-        models: [{ id: "m1", host: "claude" }],
+        models: [{ id: "claude-opus-5-5", host: "claude" }],
         runner: { ...baseCfg.runner, units: bigSubLock.devUnitIds } as LoopConfig["runner"],
         per_try_cap_usd: 35,
         session_allowance_usd: 3.5,
@@ -1389,7 +1390,7 @@ describe("review false-blocker hill-climber template and composed gate", () => {
       ...loopConfig({
         loop_id: "hc-promote-1",
         ledger: { item: "loop-hc-promote-1" },
-        models: [{ id: "m1", host: "claude" }],
+        models: [{ id: "claude-opus-5-5", host: "claude" }],
         runner: { ...baseCfg.runner, units: split.devUnitIds } as LoopConfig["runner"],
         per_try_cap_usd: 35,
         session_allowance_usd: 3.5,
@@ -2018,7 +2019,7 @@ describe("immutable grader lock verification (gstack-eval-plan verify-grader, R1
       ...loopConfig({
         loop_id: "hc-vglock-1",
         ledger: { item: "loop-hc-vglock-1" },
-        models: [{ id: "m1", host: "claude" }],
+        models: [{ id: "claude-opus-5-5", host: "claude" }],
         runner: { ...baseCfg.runner, units: split.devUnitIds } as LoopConfig["runner"],
         grader: commandGrader,
         per_try_cap_usd: 35,

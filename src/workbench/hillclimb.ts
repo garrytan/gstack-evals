@@ -31,7 +31,8 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {
   assertPreflightGate,
-  inferProvidersFromModels,
+  PreflightGateError,
+  resolvePreflightTargets,
   shouldEnforcePreflightGate,
   type FetchLike,
   type PreflightGateProof,
@@ -2078,10 +2079,14 @@ export interface GuardedHillclimbStepInput {
   execution?: "docker" | "ubicloud";
   /** Optional explicit budget cap in USD (combined with templatePolicy.overnight_cap_usd and stepBudget). */
   budgetCapUsd?: number;
-  /** Required providers for Check B (inferred from models when omitted; defaults to ["anthropic"]). */
+  /** Required providers for Check B (inferred from models when omitted; fails closed if both are absent). */
   providers?: readonly PreflightProvider[];
-  /** Optional model ids used to infer providers when providers is omitted. */
+  /** Optional model ids used to infer providers, probe models, and pins. */
   models?: readonly (string | { id: string; host?: string })[];
+  /** Optional explicit per-provider probe model overrides. */
+  probeModels?: Partial<Record<PreflightProvider, string>>;
+  /** Optional explicit per-provider OpenRouter pin overrides. */
+  providerPins?: Partial<Record<PreflightProvider, string>>;
   /** Optional environment map for provider key lookup (defaults to process.env). */
   env?: Record<string, string | undefined>;
   /** Injectable fetch for deterministic keyless tests (never a bypass). */
@@ -2147,14 +2152,31 @@ export async function runGuardedHillclimbStep(input: GuardedHillclimbStepInput):
   );
   let preflightGate: PreflightGateReport | undefined;
   if (shouldEnforcePreflightGate({ execution: input.execution, budgetCapUsd: effectiveBudgetCapUsd })) {
+    const inferred =
+      input.models && input.models.length > 0 ? resolvePreflightTargets(input.models) : null;
     const providers =
       input.providers && input.providers.length > 0
         ? [...input.providers]
-        : input.models && input.models.length > 0
-          ? inferProvidersFromModels(input.models)
-          : (["anthropic"] as PreflightProvider[]);
+        : inferred && inferred.providers.length > 0
+          ? inferred.providers
+          : null;
+    if (!providers || providers.length === 0) {
+      const reason =
+        "runGuardedHillclimbStep requires explicit providers or models when pre-fleet gate applies (fail-closed; no default provider)";
+      throw new PreflightGateError("E_PREFLIGHT_GATE", reason, {
+        ok: false,
+        code: "E_PREFLIGHT_GATE",
+        reason,
+        selftest: { ok: false, code: "E_PREFLIGHT_SELFTEST", checks: [], durationMs: 0 },
+        providers: null,
+        proof: null,
+        durationMs: 0,
+      });
+    }
     preflightGate = await assertPreflightGate({
       providers,
+      models: { ...(inferred?.models ?? {}), ...(input.probeModels ?? {}) },
+      providerPins: { ...(inferred?.providerPins ?? {}), ...(input.providerPins ?? {}) },
       env: input.env,
       fetchImpl: input.preflightFetch,
       selftest: input.preflightSelftest,

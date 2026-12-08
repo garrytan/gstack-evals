@@ -313,30 +313,37 @@ export interface LivePreflightGateOptions {
   timeoutMs?: number;
 }
 
-/** Required providers for a skill-eval call (subjects, judge when judged, usersim when interactive). */
-export function preflightProviders(call: Call, report: Pick<PreflightReport, "contract" | "tasks">): PreflightProvider[] {
+/** Required providers and concrete model ids for a skill-eval call (subjects, judge when judged, usersim when interactive). */
+export function preflightTargets(
+  call: Call,
+  report: Pick<PreflightReport, "contract" | "tasks">,
+): { providers: PreflightProvider[]; models: Partial<Record<PreflightProvider, string>> } {
   const ext = report.contract?.ext?.sidecar?.tasks ?? {};
   const interactive = report.tasks.some((t) => isInteractive(ext[t.id]));
   const judged = report.tasks.some((t) => ext[t.id]?.judge !== undefined);
   const providers = new Set<PreflightProvider>();
-  for (const m of call.models) {
+  const models: Partial<Record<PreflightProvider, string>> = {};
+  const add = (m: string) => {
     const p = providerOf(call.policy, m);
-    if (p) providers.add(p);
-  }
-  if (judged) {
-    const jp = providerOf(call.policy, call.judgeModel);
-    if (jp) providers.add(jp);
-  }
-  if (interactive) {
-    const up = providerOf(call.policy, call.usersimModel);
-    if (up) providers.add(up);
-  }
-  return [...providers];
+    if (p) {
+      providers.add(p);
+      if (!models[p]) models[p] = m;
+    }
+  };
+  for (const m of call.models) add(m);
+  if (judged) add(call.judgeModel);
+  if (interactive) add(call.usersimModel);
+  return { providers: [...providers], models };
+}
+
+/** Required providers for a skill-eval call (subjects, judge when judged, usersim when interactive). */
+export function preflightProviders(call: Call, report: Pick<PreflightReport, "contract" | "tasks">): PreflightProvider[] {
+  return preflightTargets(call, report).providers;
 }
 
 /**
  * Enforces the non-bypassable pre-fleet gate (keyless planted-bug selftest + 1-call live provider preflight)
- * whenever spend cap >= $100 or live preflight is invoked on a non-dry-run call.
+ * whenever spend cap >= $100 or live preflight is explicitly requested on a non-dry-run call.
  */
 export async function runLivePreflightGate(
   call: Call,
@@ -347,9 +354,10 @@ export async function runLivePreflightGate(
   if (!shouldEnforcePreflightGate({ budgetCapMicros: call.spendCap, alwaysLive: opts.livePreflight === true })) {
     return null;
   }
-  const providers = preflightProviders(call, report);
+  const { providers, models } = preflightTargets(call, report);
   const gate = await runPreflightGate({
     providers,
+    models,
     env: opts.env ?? process.env,
     fetchImpl: opts.fetchImpl,
     selftest: opts.selftest,

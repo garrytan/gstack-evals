@@ -23,13 +23,13 @@ import { basename, join, resolve, sep } from "node:path";
 import type { ReasonCode } from "../errors/codes.ts";
 import { rigAdmission } from "../rig/admission.ts";
 import {
-  inferProvidersFromModels,
   PreflightGateError,
+  resolvePreflightTargets,
   runPreflightGate,
   shouldEnforcePreflightGate,
   type FetchLike,
+  type InferredPreflightTargets,
   type PreflightGateProof,
-  type PreflightProvider,
   type SelftestRunner,
 } from "../rig/preflight-gate.ts";
 import { ledgerStatus } from "../runner/ledger/ledger.ts";
@@ -98,9 +98,10 @@ export interface LoopDeps {
 const loopExecutionKind = (c: LoopConfig): "ubicloud" | "docker" =>
   c.runner.kind === "l1" || (c.runner.kind === "h2h" && c.runner.execution === "ubicloud") ? "ubicloud" : "docker";
 
-const loopProviders = (c: LoopConfig): PreflightProvider[] =>
-  inferProvidersFromModels(c.models, {
+const loopPreflightTargets = (c: LoopConfig, root: string): InferredPreflightTargets =>
+  resolvePreflightTargets(c.models, {
     codexVoice: c.runner.kind === "review-units" && c.runner.voice === true,
+    ...(c.runner.kind === "l1" ? { proxyConfigPath: join(root, "quick/laneb/config/proxy.json") } : {}),
   });
 
 export const loopPaths = (dir: string) => ({ config: join(dir, "loop.json"), log: join(dir, "attempts.jsonl"), archive: join(dir, "archive"), cache: join(dir, "cache"), tries: join(dir, "tries") });
@@ -595,8 +596,17 @@ async function runTryLocked(
   }
 
   if (shouldEnforcePreflightGate({ execution: loopExecutionKind(c), budgetCapUsd: c.per_try_cap_usd, budgetCapMicros: worst })) {
+    let targets: InferredPreflightTargets;
+    try {
+      targets = loopPreflightTargets(c, deps.root);
+    } catch (err) {
+      if (err instanceof PreflightGateError) return fail(deps, err.code, err.report.reason ?? err.message);
+      throw err;
+    }
     const gate = await runPreflightGate({
-      providers: loopProviders(c),
+      providers: targets.providers,
+      models: targets.models,
+      providerPins: targets.providerPins,
       env: deps.env,
       fetchImpl: deps.preflightFetch,
       selftest: deps.preflightSelftest,
@@ -1115,7 +1125,6 @@ export async function runHillclimbTry(
     };
 
     const execution = loopExecutionKind(s.config);
-    const providers = loopProviders(s.config);
     const effectiveBudgetCapUsd = Math.max(
       templatePolicy.overnight_cap_usd,
       s.config.per_try_cap_usd,
@@ -1131,8 +1140,11 @@ export async function runHillclimbTry(
         : undefined;
       let try0Proof: PreflightGateProof | null = null;
       if (shouldEnforcePreflightGate({ execution, budgetCapUsd: effectiveBudgetCapUsd })) {
+        const targets = loopPreflightTargets(s.config, deps.root);
         const gate = await runPreflightGate({
-          providers,
+          providers: targets.providers,
+          models: targets.models,
+          providerPins: targets.providerPins,
           env: deps.env,
           fetchImpl: deps.preflightFetch,
           selftest: deps.preflightSelftest,
@@ -1251,7 +1263,16 @@ export async function runHillclimbTry(
         best: args.best,
         execution,
         budgetCapUsd: s.config.per_try_cap_usd,
-        providers,
+        ...(shouldEnforcePreflightGate({ execution, budgetCapUsd: effectiveBudgetCapUsd })
+          ? (() => {
+              const targets = loopPreflightTargets(s.config, deps.root);
+              return {
+                providers: targets.providers,
+                probeModels: targets.models,
+                providerPins: targets.providerPins,
+              };
+            })()
+          : {}),
         env: deps.env,
         preflightFetch: deps.preflightFetch,
         preflightSelftest: deps.preflightSelftest,

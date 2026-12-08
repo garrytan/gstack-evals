@@ -38,7 +38,7 @@ import { skillName } from "./arms.ts";
 import { isReasonCode } from "../../errors/codes.ts";
 import { flagHelp, parseFlags, SKILL_EVAL_FLAGS } from "./flags.ts";
 import { diskReadings, preflight, runLivePreflightGate, type PreflightReport, type Stop } from "./preflight.ts";
-import type { FetchLike, SelftestRunner } from "../../rig/preflight-gate.ts";
+import { runPreflightSelftest, shouldEnforcePreflightGate, type FetchLike, type SelftestRunner } from "../../rig/preflight-gate.ts";
 import { MirrorAliasError, mirrorRun } from "./mirror.ts";
 import { outputCapsFor } from "./policy.ts";
 import { homedir, tmpdir } from "node:os";
@@ -162,13 +162,26 @@ export async function skillEvalCommand(argv: string[], io: Io = consoleIo, env: 
       io.out(json ? JSON.stringify(report.plan) : planLines(report.plan!, call.parallel).join("\n"));
       return 0;
     }
+    let ranLiveProviderProbe = false;
     if (!call.dryRun && !isFakeHost(env) && report.stops.length === 0) {
-      await runLivePreflightGate(call, report, {
-        env,
-        livePreflight: mode === "preflight",
-        fetchImpl: gateOpts.preflightFetch,
-        selftest: gateOpts.preflightSelftest,
-      });
+      if (mode === "preflight" && !shouldEnforcePreflightGate({ budgetCapMicros: call.spendCap })) {
+        // Under $100, preflight stays strictly $0 by running Check A (keyless planted-bug selftest) only.
+        const st = await (gateOpts.preflightSelftest ?? runPreflightSelftest)();
+        if (!st.ok) {
+          const failed = st.checks.filter((c) => !c.ok).map((c) => c.id + ": " + c.detail);
+          report.stops.push({ code: "E_PREFLIGHT_SELFTEST", message: failed.join("; ") || "keyless planted-bug selftest failed" });
+        } else {
+          report.passed.push("preflight-gate: keyless planted-bug selftest passed ($0 API)");
+        }
+      } else if (!(mode === "run" && call.resume)) {
+        // For --resume runs, crash recovery (recoverRun) runs first inside runOnRealHost before Check B.
+        const gateRes = await runLivePreflightGate(call, report, {
+          env,
+          fetchImpl: gateOpts.preflightFetch,
+          selftest: gateOpts.preflightSelftest,
+        });
+        if (gateRes) ranLiveProviderProbe = true;
+      }
     }
     if (!json) for (const line of report.passed) io.out("ok " + line);
     if (report.stops.length) {
@@ -176,7 +189,14 @@ export async function skillEvalCommand(argv: string[], io: Io = consoleIo, env: 
       return refuse(report.stops, report.env_names);
     }
     if (mode === "preflight") {
-      io.out(json ? JSON.stringify({ preflight: "pass", steps: report.passed, warnings: report.warnings.map((w) => w.code + " " + w.message) }) : "PREFLIGHT: pass (" + report.passed.length + " steps; nothing was spent)");
+      const spendNote = ranLiveProviderProbe
+        ? "1 minimal provider probe per route (<$0.001/call); no eval wave spent"
+        : "nothing was spent";
+      io.out(
+        json
+          ? JSON.stringify({ preflight: "pass", steps: report.passed, live_provider_probe: ranLiveProviderProbe, warnings: report.warnings.map((w) => w.code + " " + w.message) })
+          : "PREFLIGHT: pass (" + report.passed.length + " steps; " + spendNote + ")",
+      );
       return 0;
     }
     if (isFakeHost(env) && call.resume) {
@@ -268,16 +288,6 @@ export async function runOnRealHost(call: Call, report: PreflightReport, io: Io,
     printStops(io, [notReady]);
     return 2;
   }
-  const gateBefore = report.stops.length;
-  await runLivePreflightGate(call, report, {
-    env,
-    fetchImpl: gateOpts.preflightFetch,
-    selftest: gateOpts.preflightSelftest,
-  });
-  if (report.stops.length > gateBefore) {
-    printStops(io, report.stops.slice(gateBefore));
-    return 2;
-  }
   const out = resume?.dir ?? call.out.path;
   const runFile = join(out, "run.json");
   let prior: RunFile | null = null;
@@ -295,10 +305,27 @@ export async function runOnRealHost(call: Call, report: PreflightReport, io: Io,
     if (prior.recovery && !prior.ended) {
       const bin = env.GSTACK_EVALS_DOCKER_BIN || "docker";
       const local = openLocalLedger(call.ledger);
-      const recovery = prior.recovery;
-      const { settled } = await recoverRun({ stopProxy: () => void spawnSync(bin, ["rm", "-f", recovery.proxy_container], { stdio: "ignore" }), journal: recovery.journal, ledger: local, settle: (journaled) => settleLease(call.record.path, local, recovery.lease_id, undefined, journaledStop(local, recovery.lease_id, journaled)) });
-      prior.ended = { exit_code: 2, reasons: [], committed: settled.spent_micros, ...(settled.unknown_micros ? { held: settled.unknown_micros } : {}) };
+      try {
+        const recovery = prior.recovery;
+        const { settled } = await recoverRun({ stopProxy: () => void spawnSync(bin, ["rm", "-f", recovery.proxy_container], { stdio: "ignore" }), journal: recovery.journal, ledger: local, settle: (journaled) => settleLease(call.record.path, local, recovery.lease_id, undefined, journaledStop(local, recovery.lease_id, journaled)) });
+        prior.ended = { exit_code: 2, reasons: [], committed: settled.spent_micros, ...(settled.unknown_micros ? { held: settled.unknown_micros } : {}) };
+        prior.recovery = null;
+        writeFileSync(runFile, JSON.stringify(prior, null, 2) + "\n");
+      } finally {
+        local.close();
+      }
     }
+  }
+  // Enforce pre-fleet gate strictly AFTER any crash recovery (so dead proxy/lease always settle) and BEFORE makeRig / any new lease.
+  const gateBefore = report.stops.length;
+  await runLivePreflightGate(call, report, {
+    env,
+    fetchImpl: gateOpts.preflightFetch,
+    selftest: gateOpts.preflightSelftest,
+  });
+  if (report.stops.length > gateBefore) {
+    printStops(io, report.stops.slice(gateBefore));
+    return 2;
   }
   const committedBefore = prior ? prior.committed_before + (prior.ended?.committed ?? 0) : 0;
   const runId = prior?.run_id ?? call.runId;

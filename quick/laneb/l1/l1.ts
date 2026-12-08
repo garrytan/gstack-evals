@@ -223,6 +223,8 @@ export type Profile = {
   /** The proxy config whose route for the item's model names the key host-up ships, in place of config/proxy.json (part R's
    * OpenAI Responses route). L1 declares none. */
   proxyConfig?: string;
+  /** Optional non-bypassable pre-fleet gate invoked inside hostUp (before VM reservation/boot) and launchDir (after salvage, before part VM launch). */
+  beforeBoot?: (plan: Plan, op: "host-up" | "launch", part?: PartPlan) => void;
 };
 function l1Parts(item: string, frozen: (f: { file: string; sha256: string }) => string, inputs: Record<string, string>): PartPlan[] {
   let tb2Parts: string | undefined;
@@ -954,6 +956,7 @@ function hostUp(work: string) {
   for (const k of extraKeys) if (!process.env[k]) usage("set " + k + ", a proxy key " + plan.item + " needs for its judge parts; the host passes it to each part VM's judge metering proxy");
   if (process.env.UBI_RECOVERY_KEY) refuse("UBI_RECOVERY_KEY is set, but the host seals part-VM recovery bundles with UBICLOUD_API_KEY, so recover could not open them; unset it");
   runner();
+  P.beforeBoot?.(plan, "host-up");
   const n = new Set(hosts(work).map((r) => r.n)).size + 1;
   mkdirSync(join(work, "host"), { recursive: true });
   writeJson(join(work, "host/pointer"), { ledger });
@@ -1077,7 +1080,7 @@ export function verifyMultiLangLaunchPart(
   checkMultiLangPartManifest(join(work, part.name), planPinSha || payloadPins?.sha256, payloadPins?.file, partTasks, expectedManifestSha);
 }
 
-function launchDir(work: string, plan: Plan, host: any, part: PartPlan) {
+function launchDir(work: string, plan: Plan, host: any, part: PartPlan, beforeBootChecked = false) {
   verifyMultiLangLaunchPart(work, plan, part, P.payloadPins);
   const st = status(host) ?? refuse("host " + host.name + " did not answer; run attach");
   const running = Object.entries(st.parts).filter(([, s]: any) => s.alive || (s.launch_exit === null && !s.salvage));
@@ -1087,6 +1090,7 @@ function launchDir(work: string, plan: Plan, host: any, part: PartPlan) {
   const left = host.up_at + host.ttl_hours * 3600 - nowSec();
   if (left < L1.host.launchHours * 3600) refuse("host " + host.name + " has " + (left / 3600).toFixed(1) + " h of its TTL left, under the " + L1.host.launchHours + " h a launch needs; run host-down, then host-up");
   mirror(work, host);
+  if (!beforeBootChecked) P.beforeBoot?.(plan, "launch", part);
   if (!st.bound) must(remoteL1(host.name, "bun " + H + "/laneb/l1/l1.ts host-bind " + H + " " + plan.run_id + " " + JSON.stringify(resolve(work))), "binding the run on the host");
   else if (st.bound.run_id !== plan.run_id) refuse(plan.item + " is bound to run " + st.bound.run_id);
   must(ubi(["sync", host.name, join(work, part.name), H + "/work/" + part.name]), "syncing " + part.name);
@@ -1273,11 +1277,12 @@ function relaunch(work: string, partName: string) {
   const evidence = JSON.stringify({ event: "relaunch", part: partName, relaunch: rects.length ? partName + "-relaunch" : null, host: host.name, loss: result.loss, vm_deaths: readJsonl(evidencePath(work)).filter((e) => e.event === "vm_death" && e.part === partName).map((e) => e.vm), replicates: cells.neverStarted.reduce((n, c) => n + c.replicates, 0), at: record.at }) + "\n";
   if (!rects.length) { writeJson(join(work, partName + ".relaunch.json"), { ...record, launched: false }); appendFileSync(evidencePath(work), evidence); console.log(partName + ": every planned cell started; nothing to relaunch"); return; }
   const rp: PartPlan = { name: partName + "-relaunch", prefix: prefixOf(plan.item, partName + "-relaunch"), rects, relaunch_of: partName, ...(part.model ? { model: part.model, cells: part.cells } : {}) };
+  P.beforeBoot?.(plan, "launch", rp);
   preparePart(work, rp, P.items[plan.item]!, process.env.ARMS ?? usage("set ARMS to the arm tar directory"));
   const relaunchManifestSha = plan.task_set === "swerebench-multilang" ? sha256File(join(work, rp.name, "manifest.json")) : undefined;
   writeJson(join(work, partName + ".relaunch.json"), { ...record, launched: true, ...(relaunchManifestSha ? { manifest_sha256: relaunchManifestSha } : {}) });
   appendFileSync(evidencePath(work), evidence);
-  launchDir(work, plan, host, rp);
+  launchDir(work, plan, host, rp, true);
 }
 
 // Section 13's attempt 2, for a lane whose profile has one. Once a part has finished, and its relaunch after a loss, the

@@ -17,6 +17,8 @@ import {
   inferProvidersFromModels,
   isValidPreflightGateProof,
   preflightGateCli,
+  resolveModelRoute,
+  resolvePreflightTargets,
   runPreflightGate,
   runPreflightSelftest,
   runProviderPreflight,
@@ -44,8 +46,10 @@ import {
 import type { ArmRequest, ArmRunner } from "../../src/workbench/arms.ts";
 import { readLog } from "../../src/workbench/log.ts";
 import { loopPaths, openLoop, runHillclimbTry, runTry, type LoopDeps } from "../../src/workbench/ops.ts";
-import { recordApproval } from "../../src/runner/ledger/ledger.ts";
-import { enforceWeeklyPreflightGate, runWeeklyCli } from "../../lanes/weekly-stable/cli.ts";
+import { openLease, recordApproval } from "../../src/runner/ledger/ledger.ts";
+import { readItem } from "../../src/runner/ledger/record.ts";
+import { enforceWeeklyPreflightGate, runWeeklyCli, weeklyPreflightSpec } from "../../lanes/weekly-stable/cli.ts";
+import { openLocalLedger } from "../../src/runner/ledger/local.ts";
 import { verifyWeeklyPreparePreflight, weeklyProvidersForModel } from "../../lanes/weekly-stable/prepare-run.ts";
 import { STUB_PREFLIGHT_ENV, hex, loopConfig, mockOkPreflightFetch, mockOkPreflightSelftest } from "../workbench/helpers.ts";
 
@@ -183,13 +187,14 @@ describe("Check A: keyless planted-bug selftest ($0 API)", () => {
 });
 
 describe("Check B: 1-call live provider API key/quota preflight and fail-closed classifier", () => {
-  test("buildProviderProbeRequest never puts keys in URLs and pins OpenRouter Neon to google-vertex without GEMINI_API_KEY", () => {
+  test("buildProviderProbeRequest never puts keys in URLs, forbids redirects, and pins OpenRouter Neon to google-vertex without GEMINI_API_KEY", () => {
     const sentinel = ["probe", "secret", "value", "123456"].join("-");
     for (const provider of PREFLIGHT_PROVIDERS) {
       const req = buildProviderProbeRequest(provider, sentinel);
       expect(req.url).not.toContain(sentinel);
       expect(req.url).not.toContain("key=");
       expect(req.init.method).toBe("POST");
+      expect(req.init.redirect).toBe("error");
     }
 
     const openrouter = buildProviderProbeRequest("openrouter", sentinel);
@@ -200,15 +205,31 @@ describe("Check B: 1-call live provider API key/quota preflight and fail-closed 
     expect(orBody.provider.allow_fallbacks).toBe(false);
     expect(orBody.provider.data_collection).toBe("deny");
     expect(orBody.reasoning).toEqual({ effort: "low" });
-    expect(orBody.max_tokens).toBe(128);
+    expect(orBody.max_tokens).toBe(512);
     expect(orBody.usage).toEqual({ include: true });
+
+    // Explicit providerPin (e.g. weekly Neon google-vertex/global) sets only + zdr: true
+    const pinnedWeekly = buildProviderProbeRequest(
+      "openrouter",
+      sentinel,
+      "google/gemini-4-neon-20261118",
+      "google-vertex/global",
+    );
+    expect(pinnedWeekly.model).toBe("google/gemini-4-neon-20261118");
+    expect(pinnedWeekly.vertexPinned).toBe(true);
+    expect(pinnedWeekly.providerPin).toBe("google-vertex/global");
+    const weeklyOrBody = JSON.parse(String(pinnedWeekly.init.body));
+    expect(weeklyOrBody.provider.only).toEqual(["google-vertex/global"]);
+    expect(weeklyOrBody.provider.allow_fallbacks).toBe(false);
+    expect(weeklyOrBody.provider.data_collection).toBe("deny");
+    expect(weeklyOrBody.provider.zdr).toBe(true);
 
     const openai = buildProviderProbeRequest("openai", sentinel);
     expect(openai.model).toBe("gpt-6.2-astra");
     expect(openai.url).toBe("https://api.openai.com/v1/responses");
     const oaiBody = JSON.parse(String(openai.init.body));
     expect(oaiBody.reasoning).toEqual({ effort: "low" });
-    expect(oaiBody.max_output_tokens).toBe(128);
+    expect(oaiBody.max_output_tokens).toBe(512);
     expect(oaiBody.store).toBe(false);
 
     const anthropic = buildProviderProbeRequest("anthropic", sentinel);
@@ -218,14 +239,35 @@ describe("Check B: 1-call live provider API key/quota preflight and fail-closed 
     expect(antBody.max_tokens).toBe(16);
   });
 
-  test("inferProviderForModel routes Neon/Carbon/Particle through openrouter, never gemini", () => {
+  test("resolveModelRoute / inferProviderForModel route proxy-mapped models accurately and fail closed on unknown models", () => {
     expect(inferProviderForModel("google/gemini-4-neon")).toBe("openrouter");
     expect(inferProviderForModel("google/gemini-4-neon-20261118", "claude")).toBe("openrouter");
     expect(inferProviderForModel("openrouter/google/gemini-4-carbon")).toBe("openrouter");
     expect(inferProviderForModel("particle-ai/particle-1")).toBe("openrouter");
+    expect(inferProviderForModel("particle-1")).toBe("openrouter");
     expect(inferProviderForModel("claude-opus-5-5")).toBe("anthropic");
     expect(inferProviderForModel("gpt-6.2-astra")).toBe("openai");
     expect(inferProviderForModel("gpt-6.2-sol", "codex")).toBe("openai");
+    expect(inferProviderForModel("unknown-custom-model-xyz")).toBeNull();
+    expect(() => inferProvidersFromModels(["unknown-custom-model-xyz"])).toThrow(PreflightGateError);
+
+    // Runner proxy config takes precedence for Lane B aliases (e.g. gpt-6.1-sol -> openrouter, particle-1 -> openrouter)
+    const lanebProxy = join(process.cwd(), "quick/laneb/config/proxy.json");
+    expect(resolveModelRoute("particle-1", { proxyConfigPath: lanebProxy })).toEqual({
+      provider: "openrouter",
+      probeModel: "particle-ai/particle-1",
+      providerPin: "particle-ai",
+    });
+    expect(resolveModelRoute("gpt-6.1-sol", { proxyConfigPath: lanebProxy })).toEqual({
+      provider: "openrouter",
+      probeModel: "openai/gpt-6.1-sol",
+      providerPin: "openai",
+    });
+    const targets = resolvePreflightTargets(["particle-1", "gpt-6.1-sol"], { proxyConfigPath: lanebProxy });
+    expect(targets.providers).toEqual(["openrouter"]);
+    expect(targets.models.openrouter).toBe("particle-ai/particle-1");
+    expect(targets.providerPins.openrouter).toBe("particle-ai");
+
     expect(
       inferProvidersFromModels(["claude-opus-5-5", "google/gemini-4-neon", "gpt-6.2-astra", "particle-ai/particle-1"]),
     ).toEqual(["anthropic", "openrouter", "openai"]);
@@ -304,6 +346,39 @@ describe("Check B: 1-call live provider API key/quota preflight and fail-closed 
     ).toBe("empty_200");
     expect(
       classifyProviderResponse("gemini", 200, JSON.stringify({ candidates: [{ content: { parts: [{ text: "OK" }] } }] })).kind,
+    ).toBe("empty_200");
+
+    // Explicit zero, negative, or inconsistent total_tokens / totalTokenCount fail closed (never silently fallback)
+    expect(
+      classifyProviderResponse(
+        "openrouter",
+        200,
+        JSON.stringify({
+          choices: [{ message: { role: "assistant", content: "OK" } }],
+          usage: { prompt_tokens: 10, completion_tokens: 3, total_tokens: 0 },
+        }),
+      ).kind,
+    ).toBe("empty_200");
+    expect(
+      classifyProviderResponse(
+        "openai",
+        200,
+        JSON.stringify({
+          status: "completed",
+          output: [{ type: "message", content: [{ type: "output_text", text: "OK" }] }],
+          usage: { input_tokens: 10, output_tokens: 5, total_tokens: 2 },
+        }),
+      ).kind,
+    ).toBe("empty_200");
+    expect(
+      classifyProviderResponse(
+        "gemini",
+        200,
+        JSON.stringify({
+          candidates: [{ content: { parts: [{ text: "OK" }] } }],
+          usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 3, totalTokenCount: 0 },
+        }),
+      ).kind,
     ).toBe("empty_200");
 
     // Clean 200 across all 4 providers
@@ -390,6 +465,19 @@ describe("Check B: 1-call live provider API key/quota preflight and fail-closed 
     expect(scrubbed).not.toContain(fakeAntKey);
     expect(scrubbed).not.toContain("testredactionvalue");
 
+    // Secret appearing across or beyond char 180 truncation boundary must still be fully redacted
+    const longPrefix = "x".repeat(170) + " prefix ";
+    const boundaryClass = classifyProviderResponse(
+      "openrouter",
+      401,
+      longPrefix + fakeOrKey + " tail " + fakeAntKey,
+      { secretValues: [fakeOrKey, fakeAntKey], env },
+    );
+    expect(boundaryClass.ok).toBe(false);
+    expect(boundaryClass.detail).not.toContain(fakeOrKey);
+    expect(boundaryClass.detail).not.toContain(fakeOrKey.slice(0, 12));
+    expect(boundaryClass.detail).not.toContain("testredactionvalue");
+
     const echoFetch: FetchLike = async () =>
       new Response(
         JSON.stringify({
@@ -427,20 +515,46 @@ describe("Unforgeable PreflightGateProof, threshold policy, and CLI", () => {
     const forged: PreflightGateProof = {
       kind: "preflight-gate-proof",
       providers: ["anthropic", "openrouter"],
+      models: {},
+      providerPins: {},
       issuedAt: new Date().toISOString(),
     };
     expect(isValidPreflightGateProof(forged, ["anthropic"])).toBe(false);
 
     const passed = await runPreflightGate({
-      providers: ["anthropic"],
+      providers: ["anthropic", "openrouter"],
+      models: { anthropic: "claude-opus-5-5", openrouter: "google/gemini-4-neon-20261118" },
+      providerPins: { openrouter: "google-vertex/global" },
       env: stubEnv(),
       fetchImpl: mockOkPreflightFetch,
       selftest: mockOkPreflightSelftest,
     });
     expect(passed.ok).toBe(true);
     expect(passed.proof).not.toBeNull();
-    expect(isValidPreflightGateProof(passed.proof, ["anthropic"])).toBe(true);
-    expect(isValidPreflightGateProof(passed.proof, ["anthropic", "openrouter"])).toBe(false);
+    expect(
+      isValidPreflightGateProof(passed.proof, ["anthropic"], { anthropic: "claude-opus-5-5" }),
+    ).toBe(true);
+    expect(
+      isValidPreflightGateProof(
+        passed.proof,
+        ["anthropic", "openrouter"],
+        { anthropic: "claude-opus-5-5", openrouter: "google/gemini-4-neon-20261118" },
+        { openrouter: "google-vertex/global" },
+      ),
+    ).toBe(true);
+    // Proof bound to one model/pin cannot authorize a different model or OpenRouter pin
+    expect(
+      isValidPreflightGateProof(passed.proof, ["anthropic"], { anthropic: "claude-fable-5-2" }),
+    ).toBe(false);
+    expect(
+      isValidPreflightGateProof(
+        passed.proof,
+        ["openrouter"],
+        { openrouter: "google/gemini-4-neon-20261118" },
+        { openrouter: "particle-ai" },
+      ),
+    ).toBe(false);
+    expect(isValidPreflightGateProof(passed.proof, ["anthropic", "openai"])).toBe(false);
 
     // Passing a valid proof avoids duplicate live probes for the same provider set
     let extraCalls = 0;
@@ -767,6 +881,29 @@ describe("Non-bypassable enforcement wiring across fleet and >=$100 entrypoints"
 
     expect(executed).toBe(0);
     expect(existsSync(budgetPath)).toBe(false);
+
+    // Calling runGuardedHillclimbStep on an enforced path without models or providers fails closed (never guesses Anthropic)
+    await expect(
+      runGuardedHillclimbStep({
+        budgetPath,
+        stepId: "step-missing-models",
+        stepBudget: { worstCaseUsd: 20, reserveUsd: 5 },
+        templatePolicy: policy,
+        usedUnitIds: split.devUnitIds,
+        holdoutLock: split,
+        diffSummary: { files: [{ path: "review/SKILL.md", added: 2, deleted: 1 }] },
+        best,
+        execution: "ubicloud",
+        env: stubEnv(),
+        preflightSelftest: mockOkPreflightSelftest,
+        preflightFetch: mockOkPreflightFetch,
+        execute: async () => {
+          executed += 1;
+          return { candidate: best, actualUsd: 10 };
+        },
+      }),
+    ).rejects.toThrow(/E_PREFLIGHT_GATE/);
+    expect(executed).toBe(0);
   });
 
   test("weekly-stable maps wings cleanly (Neon -> openrouter, never gemini) and blocks VM boot commands before l1Main", async () => {
@@ -797,16 +934,32 @@ describe("Non-bypassable enforcement wiring across fleet and >=$100 entrypoints"
       }),
     ).rejects.toThrow(/E_PREFLIGHT_SELFTEST/);
 
-    // enforceWeeklyPreflightGate probes OpenRouter for Neon wing without GEMINI_API_KEY
+    // weeklyPreflightSpec targets the exact wing model + OpenRouter provider pin
+    const neonSpec = weeklyPreflightSpec("weekly-pilot-neon");
+    expect(neonSpec.providers).toEqual(["openrouter"]);
+    expect(neonSpec.models.openrouter).toBe("google/gemini-4-neon-20261118");
+    expect(neonSpec.providerPins.openrouter).toBe("google-vertex/global");
+    expect(weeklyPreflightSpec("weekly-pilot-sol").models.openai).toBe("gpt-6.2-sol");
+    expect(weeklyPreflightSpec("weekly-pilot-opus").models.anthropic).toBe("claude-opus-5-5");
+
+    // enforceWeeklyPreflightGate probes OpenRouter for Neon wing's exact pinned model + google-vertex/global ZDR without GEMINI_API_KEY
+    const capturedBodies: Array<Record<string, unknown>> = [];
     const neonGate = await enforceWeeklyPreflightGate("weekly-pilot-neon", {
       env: { OPENROUTER_API_KEY: "stub-not-a-key" },
       preflightSelftest: mockOkPreflightSelftest,
-      preflightFetch: mockOkPreflightFetch,
+      preflightFetch: async (input, init) => {
+        capturedBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        return mockOkPreflightFetch(input, init);
+      },
     });
     expect(neonGate.ok).toBe(true);
     expect(neonGate.providers!.providers).toEqual(["openrouter"]);
+    const capturedBody = capturedBodies[0];
+    expect(capturedBody?.model).toBe("google/gemini-4-neon-20261118");
+    expect((capturedBody?.provider as Record<string, unknown>)?.only).toEqual(["google-vertex/global"]);
+    expect((capturedBody?.provider as Record<string, unknown>)?.zdr).toBe(true);
 
-    // runWeeklyCli blocks host-up/launch/relaunch/rerun BEFORE calling l1Main when Check B fails
+    // runWeeklyCli blocks host-up BEFORE calling l1Main when Check B fails
     const workDir = tmp("preflight-weekly-");
     writeFileSync(
       join(workDir, "plan.json"),
@@ -817,14 +970,13 @@ describe("Non-bypassable enforcement wiring across fleet and >=$100 entrypoints"
     );
 
     const origErr = console.error;
-    for (const cmd of ["host-up", "launch", "relaunch", "rerun"]) {
+    {
       let l1Calls = 0;
       const capturedErr: string[] = [];
       console.error = (...args: unknown[]) => capturedErr.push(args.map(String).join(" "));
       let exit: number;
       try {
-        const argv = cmd === "relaunch" ? [cmd, workDir, "--part", "neon-pilot"] : [cmd, workDir];
-        exit = await runWeeklyCli(argv, {
+        exit = await runWeeklyCli(["host-up", workDir], {
           env: { OPENROUTER_API_KEY: "stub-not-a-key" },
           preflightSelftest: mockOkPreflightSelftest,
           preflightFetch: async () => new Response("payment required", { status: 402 }),
@@ -838,6 +990,62 @@ describe("Non-bypassable enforcement wiring across fleet and >=$100 entrypoints"
       expect(exit).toBe(2);
       expect(capturedErr.join("\n")).toContain("E_PROVIDER_PREFLIGHT");
       expect(l1Calls).toBe(0);
+    }
+
+    // rerun prepares attempt-2 locally with 0 VMs and is NOT blocked by Check B
+    let rerunL1Calls = 0;
+    let rerunHadBeforeBoot = false;
+    const rerunExit = await runWeeklyCli(["rerun", workDir, "--part", "neon-pilot"], {
+      env: { OPENROUTER_API_KEY: "" },
+      preflightSelftest: mockOkPreflightSelftest,
+      preflightFetch: async () => new Response("payment required", { status: 402 }),
+      l1: (_argv, profile) => {
+        rerunL1Calls += 1;
+        rerunHadBeforeBoot = typeof profile?.beforeBoot === "function";
+      },
+    });
+    expect(rerunExit).toBe(0);
+    expect(rerunL1Calls).toBe(1);
+    expect(rerunHadBeforeBoot).toBe(false);
+
+    // launch and relaunch let l1Main run salvage first, then enforce profile.beforeBoot before any part VM starts
+    for (const cmd of ["launch", "relaunch"] as const) {
+      let salvagedFirst = false;
+      const capturedErr: string[] = [];
+      console.error = (...args: unknown[]) => capturedErr.push(args.map(String).join(" "));
+      let exit: number;
+      try {
+        const argv = [cmd, workDir, "--part", "neon-pilot"];
+        exit = await runWeeklyCli(argv, {
+          env: { OPENROUTER_API_KEY: "" },
+          l1: (_argv, profile) => {
+            salvagedFirst = true;
+            expect(typeof profile?.beforeBoot).toBe("function");
+            profile!.beforeBoot!(
+              {
+                item: "weekly-pilot-neon",
+                run_id: "r1",
+                cap_usd: 10,
+                model: "google/gemini-4-neon-20261118",
+                task_set: "swerebench-multilang",
+                cells: "1",
+                seed: 1,
+                concurrent: 1,
+                parts: [],
+                inputs: {},
+                git_head: "HEAD",
+                host_ttl_hours: 1,
+              },
+              "launch",
+            );
+          },
+        });
+      } finally {
+        console.error = origErr;
+      }
+      expect(salvagedFirst).toBe(true);
+      expect(exit).toBe(2);
+      expect(capturedErr.join("\n")).toContain("E_PROVIDER_PREFLIGHT");
     }
 
     // When preflight passes, host-up proceeds to l1Main
@@ -963,6 +1171,146 @@ describe("Non-bypassable enforcement wiring across fleet and >=$100 entrypoints"
     expect(realHostExit).toBe(2);
     expect(realHostErrs.join("\n")).toContain("E_PROVIDER_PREFLIGHT");
     expect(rigCalls).toBe(0);
+
+    // --resume runs crash recovery (settling crashed lease + dead proxy container) BEFORE Check B refuses on 402
+    const resumeOutDir = join(taskDir, "resume-out");
+    mkdirSync(resumeOutDir, { recursive: true });
+    const resumeRecord = join(taskDir, "resume-record");
+    const resumeLedgerPath = join(taskDir, "resume-ledger.sqlite");
+    recordApproval(resumeRecord, {
+      action: "init",
+      item: "preflight-resume-test",
+      cap_micros: 200_000_000,
+      quotes: [{ by: "test", source: "test", words: "approved for resume recovery test" }],
+      admission: "warn",
+    });
+    const resumeFlags = parseFlags(
+      [
+        "--arms",
+        "before=" + skillDir + ",after=" + skillDir + ",none",
+        "--tasks",
+        contractPath,
+        "--host",
+        "claude",
+        "--model",
+        "claude-opus-5-5",
+        "--spend-cap",
+        "100",
+        "--item",
+        "preflight-resume-test",
+        "--ledger",
+        resumeLedgerPath,
+        "--ledger-record",
+        resumeRecord,
+        "--resume",
+        resumeOutDir,
+      ],
+      SKILL_EVAL_FLAGS,
+    );
+    expect(typeof resumeFlags).not.toBe("string");
+    if (typeof resumeFlags === "string") return;
+    const resumeCall = resolveCall(resumeFlags, stubEnv());
+    expect("code" in resumeCall).toBe(false);
+    if ("code" in resumeCall) return;
+    const localLedger = openLocalLedger(resumeCall.ledger);
+    const crashedLease = openLease(resumeRecord, localLedger, {
+      item: "preflight-resume-test",
+      run_id: "run-crash-1",
+      amount_micros: 10_000_000,
+    });
+    localLedger.close();
+    const journalPath = join(resumeOutDir, "proxy.journal.jsonl");
+    writeFileSync(journalPath, "");
+    writeFileSync(
+      join(resumeOutDir, "run.json"),
+      JSON.stringify({
+        schema: 1,
+        run_id: "run-crash-1",
+        verdict_id: "verdict-crash-1",
+        item: "preflight-resume-test",
+        committed_before: 0,
+        recovery: {
+          lease_id: crashedLease.lease_id,
+          journal: journalPath,
+          proxy_container: "dead-proxy-container",
+        },
+        ended: null,
+      }),
+    );
+    const resumeReport = preflight(resumeCall, {
+      env: stubEnv(),
+      disk: [
+        { what: "state", path: taskDir, free: 50e9, need: 10e9 },
+        { what: "docker", path: taskDir, free: 50e9, need: 10e9 },
+      ],
+      host: () => null,
+    });
+    const resumeErrs: string[] = [];
+    const resumeExit = await skillEvalModule.runOnRealHost(
+      resumeCall,
+      resumeReport,
+      { out: () => {}, err: (s) => resumeErrs.push(s) },
+      { ...stubEnv(), GSTACK_EVALS_DOCKER_BIN: "true" },
+      false,
+      (() => {
+        rigCalls += 1;
+        throw new Error("makeRig must not run when Check B fails after recovery");
+      }) as unknown as Parameters<typeof skillEvalModule.runOnRealHost>[5],
+      {
+        preflightSelftest: mockOkPreflightSelftest,
+        preflightFetch: async () => new Response("billing exhausted", { status: 402 }),
+      },
+    );
+    expect(resumeExit).toBe(2);
+    expect(resumeErrs.join("\n")).toContain("E_PROVIDER_PREFLIGHT");
+    expect(rigCalls).toBe(0);
+    // Crash recovery settled the open lease and persisted run.json even though Check B refused the new launch
+    const recoveredRun = JSON.parse(await Bun.file(join(resumeOutDir, "run.json")).text());
+    expect(recoveredRun.ended).not.toBeNull();
+    expect(recoveredRun.recovery).toBeNull();
+    const itemAfterRecovery = readItem(resumeRecord, "preflight-resume-test");
+    expect(itemAfterRecovery.leases.every((l) => l.close !== null)).toBe(true);
+
+    // skill-eval preflight: under $100 stays strictly $0 (Check A only, 0 live fetches)
+    let under100Fetches = 0;
+    const under100Out: string[] = [];
+    const under100Err: string[] = [];
+    const under100Exit = await skillEvalModule.skillEvalCommand(
+      [
+        "--arms",
+        "before=" + skillDir + ",after=" + skillDir + ",none",
+        "--tasks",
+        contractPath,
+        "--host",
+        "claude",
+        "--model",
+        "claude-opus-5-5",
+        "--spend-cap",
+        "25",
+        "--item",
+        "preflight-resume-test",
+        "--ledger",
+        resumeLedgerPath,
+        "--ledger-record",
+        resumeRecord,
+        "--out",
+        join(taskDir, "out-under-100"),
+      ],
+      { out: (s) => under100Out.push(s), err: (s) => under100Err.push(s) },
+      stubEnv(),
+      "preflight",
+      {
+        preflightSelftest: mockOkPreflightSelftest,
+        preflightFetch: async (input, init) => {
+          under100Fetches += 1;
+          return mockOkPreflightFetch(input, init);
+        },
+      },
+    );
+    expect(under100Fetches).toBe(0);
+    if (under100Exit === 0) {
+      expect(under100Out.join("\n")).toContain("nothing was spent");
+    }
 
     // Exact export + arity compatibility check for external runner consumers
     expect(typeof preflightModule.preflight).toBe("function");
