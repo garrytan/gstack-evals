@@ -145,7 +145,7 @@ export type SystemPrompt = (typeof SYSTEM_PROMPTS)[number];
 export const DISALLOWED_TOOLS = ["WebSearch", "WebFetch"];
 
 /** Proxy refusal codes the adapter maps to a termination when an API error names them. */
-const REFUSALS: ReasonCode[] = ["CAP_STOP", "E_OUTPUT_CAP", "E_KEY_REJECTED", "E_KEY_MISSING", "E_SLOT_DENIED", "E_ALLOWANCE", "E_LEDGER_UNAVAILABLE", "UPSTREAM"];
+const REFUSALS: ReasonCode[] = ["CAP_STOP", "E_OUTPUT_CAP", "E_KEY_REJECTED", "E_KEY_MISSING", "E_SLOT_DENIED", "E_ALLOWANCE", "E_LEDGER_UNAVAILABLE", "E_LEASE_CLOSED", "UPSTREAM"];
 
 export interface ClaudeCodeOptions {
   model: string;

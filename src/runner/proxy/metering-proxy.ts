@@ -1570,6 +1570,29 @@ export async function reconcileJournal(path: string, ledger: ReservationLedger):
   }
 }
 
+/**
+ * The leases a live proxy journaled a CAP_STOP refusal for: the ledger refused one of their calls while the run was
+ * going. Each such refusal line carries its reserve's idempotency key, and the reserve line names the lease. The probes
+ * reconcileJournal makes are never journaled, so a probe the ledger refuses is not among them. Read it after the proxy
+ * stopped; a line torn by a crash is skipped.
+ */
+export function journalCapStops(path: string): string[] {
+  const leases = new Map<string, string>();
+  const stopped = new Set<string>();
+  for (const line of readFileSync(path, "utf8").split("\n")) {
+    if (!line.trim()) continue;
+    let entry: { kind?: string; code?: string; idempotency_key?: string; lease_id?: string };
+    try {
+      entry = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (entry.kind === "reserve" && entry.idempotency_key && typeof entry.lease_id === "string") leases.set(entry.idempotency_key, entry.lease_id);
+    if (entry.kind === "refusal" && entry.code === "CAP_STOP" && entry.idempotency_key && leases.has(entry.idempotency_key)) stopped.add(leases.get(entry.idempotency_key)!);
+  }
+  return [...stopped];
+}
+
 async function reconcileLocked(path: string, ledger: ReservationLedger): Promise<Awaited<ReturnType<typeof reconcileJournal>>> {
   const calls = new Set<string>();
   const outcomes = new Map<string, CallOutcome>();

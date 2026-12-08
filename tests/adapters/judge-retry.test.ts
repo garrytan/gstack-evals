@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
-import { JSON_MODE_REFUSAL, JUDGE_MAX_OUTPUT_TOKENS, judgeDriver, judgeRequest, resetJsonModeRejections, type JudgeFormat } from "../../src/adapters/judge.ts";
+import { JSON_MODE_REFUSAL, JUDGE_MAX_OUTPUT_TOKENS, judgeAnswer, judgeDriver, judgeRequest, resetJsonModeRejections, type JudgeFormat } from "../../src/adapters/judge.ts";
 import { judgeCorrection, judgeFormatError, judgeJsonSchema } from "../../src/grade/adjudicate.ts";
 import { refuseRequestShape, type Provider } from "../../src/runner/pricing/prices.ts";
 import type { AgentSession } from "../../src/trial/sandbox.ts";
@@ -177,6 +177,17 @@ describe("the judge driver's format retry and JSON mode", () => {
       const { out, seen } = await run(provider, [() => Response.json(body), ok(provider, GOOD)]);
       expect([provider, cls, out.termination, seen.length, out.provider_stop?.class, out.agent_turns]).toEqual([provider, cls, { kind: "completed" }, 1, cls as never, 1]);
     }
+  }, 60_000);
+
+  test("chat content sent as a list of parts is read as its text, and content with no text is a reply that fails its format, not a crash", async () => {
+    const parts = (content: unknown) => () => Response.json({ id: "gen_1", choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content, refusal: null } }] });
+    const read = await run("openrouter", [parts([{ type: "text", text: GOOD.slice(0, 10) }, { type: "text", text: GOOD.slice(10) }])]);
+    expect([read.out.termination, read.out.turns, read.seen.length]).toEqual([{ kind: "completed" }, [GOOD], 1]);
+    const empty = await run("openrouter", [parts([{ type: "image_url", image_url: { url: "data:," } }]), ok("openrouter", GOOD)]);
+    expect([empty.out.termination, empty.out.turns, empty.seen.length]).toEqual([{ kind: "completed" }, ["", GOOD], 2]);
+    const odd = await run("openrouter", [parts({ text: GOOD }), parts(7)]);
+    expect([odd.out.termination, odd.out.turns, odd.seen.length]).toEqual([{ kind: "completed" }, ["", ""], 2]);
+    expect([judgeAnswer("openrouter", reply.openrouter(GOOD)), judgeAnswer("openrouter", { choices: [{ message: { content: null } }] }), judgeAnswer("openrouter", {})]).toEqual([GOOD, "", ""]);
   }, 60_000);
 
   test("without a format the driver is what it was: one request, no JSON mode, no cap, and prose is not asked for again", async () => {

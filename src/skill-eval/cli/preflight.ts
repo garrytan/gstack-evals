@@ -244,9 +244,12 @@ export function preflight(call: Call, opts: PreflightOptions): PreflightReport {
         let local: LocalLedger | null = null;
         try {
           local = existsSync(call.ledger.path) ? openLocalLedger(call.ledger) : null;
-          // A resumed run leases only what its cap has left after what it already spent, as the run itself does.
-          const prior = call.resume && existsSync(join(call.resume.dir, "run.json")) ? (JSON.parse(readFileSync(join(call.resume.dir, "run.json"), "utf8")) as { run_id?: string; committed_before?: number; ended?: { committed?: number } }) : null;
-          const spentBefore = prior ? (prior.committed_before ?? 0) + (prior.ended?.committed ?? 0) : 0;
+          // A resumed run leases only what its cap has left after what it already spent or left held as unknown, as the
+          // run itself does. An attempt that died before run.json got its end may have a stage that is settled all the
+          // same (by an earlier resume that stopped later, or by hand): its close is in the local ledger, counted once here.
+          const prior = call.resume && existsSync(join(call.resume.dir, "run.json")) ? (JSON.parse(readFileSync(join(call.resume.dir, "run.json"), "utf8")) as { run_id?: string; committed_before?: number; held_before?: number; recovery?: { lease_id?: string } | null; ended?: { committed?: number; held?: number } }) : null;
+          const died = prior && !prior.ended && typeof prior.recovery?.lease_id === "string" ? (local?.getLease(prior.recovery.lease_id)?.close ?? null) : null;
+          const spentBefore = prior ? (prior.committed_before ?? 0) + (prior.held_before ?? 0) + (prior.ended?.committed ?? 0) + (prior.ended?.held ?? 0) + (died ? died.spent_micros + died.unknown_micros : 0) : 0;
           const plan = Math.max(0, call.spendCap - spentBefore);
           const room = stageRoom(call.record.path, local, call.item, prior?.run_id);
           if (plan > room.room_micros) stop("E_LEDGER_MISSING", "--spend-cap " + usd(call.spendCap) + (spentBefore > 0 ? " less the " + usd(spentBefore) + " this run already spent is " + usd(plan) + ", which" : "") + " is above the " + usd(room.room_micros) + " that stage " + call.stage + " could plan on line item " + call.item + (room.budget ? " (shared budget " + room.budget + ": the rest is spent, held as unknown or planned by its other stages)" : " (cap " + usd(status.cap_micros) + ", " + usd(status.committed_micros) + " committed)") + ".");

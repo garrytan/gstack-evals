@@ -386,8 +386,9 @@ describe.skipIf(!HAS_CLAUDE_CLI || !HAS_CODEX_CLI)("the run loop on a real host'
     const responses: ResponsesScript = (turn) => {
       if (!JSON.stringify(turn.body.input).includes("You are grading one answer")) return codexModel(turn);
       judged.push(turn.body);
-      return [{ type: "message", text: "VERDICT: done" }];
+      return [{ type: "message", text: "VERDICT: " + ruling }];
     };
+    let ruling = "done";
     const root = mkdtempSync(join(tmpdir(), "gse-runhost-"));
     const tasks = join(root, "tasks");
     const sidecar = (rubric: string) => {
@@ -430,9 +431,16 @@ describe.skipIf(!HAS_CLAUDE_CLI || !HAS_CODEX_CLI)("the run loop on a real host'
     const lines = readFileSync(join(out, "adjudication.ndjson"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
     expect(lines.slice(-3).map((l) => [l.judge_model, l.judgment])).toEqual(Array(3).fill(["gpt-6-astra", "done"]));
 
+    // Under the new rubric the judge rules the other way: each session's trial.json follows the new judgment, as the journal does.
+    const receipts = () => journal().slice(-3).map((e) => [e.record.judge, JSON.parse(readFileSync(join(out, "runs", e.cell.model.replaceAll("/", "_"), e.cell.arm, e.cell.task, "r" + e.cell.round + "-t" + e.cell.trial, "trial.json"), "utf8")).record.judge]);
+    expect(receipts()).toEqual(Array(3).fill(["done", "done"]));
     sidecar("The answer greets the user by name.");
+    ruling = "not_done";
     const newRubric = await again({ judgeModel: "gpt-6-astra", entries: { hello: { judge: "The answer greets the user by name." } } });
+    ruling = "done";
     expect([newRubric.run.stale, newRubric.sessions, newRubric.judged.length, journal().length]).toEqual([[], 0, 3, 9]);
+    expect(newRubric.run.input.records.map((r) => r.judge)).toEqual(["not_done", "not_done", "not_done"]);
+    expect(receipts()).toEqual(Array(3).fill(["not_done", "not_done"]));
 
     writeFileSync(join(tasks, "fixture.txt"), "second\n");
     const fixture = await again({ judgeModel: "gpt-6-astra", entries: { hello: { judge: "The answer greets the user by name." } } });

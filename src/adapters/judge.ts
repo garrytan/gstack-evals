@@ -128,11 +128,13 @@ export function judgeCacheKey(k: JudgeCacheInput): string {
   return createHash("sha256").update(JSON.stringify(["judge-cache-v1", k.output_digest, k.judge_model, k.rubric_sha256, k.effort, k.max_tokens])).digest("hex");
 }
 
-/** The text of the model's answer in the provider's response shape. */
+/** The text of the model's answer in the provider's response shape: always a string. Chat content sent as a list of parts gives its text parts joined; content that is neither text nor parts gives none. */
 export function judgeAnswer(provider: Provider, body: any): string {
   if (provider === "anthropic") return (body?.content ?? []).filter((b: any) => b?.type === "text").map((b: any) => b.text).join("");
   if (provider === "openai") return (body?.output ?? []).filter((i: any) => i?.type === "message").flatMap((i: any) => i.content ?? []).filter((c: any) => c?.type === "output_text").map((c: any) => c.text).join("");
-  return body?.choices?.[0]?.message?.content ?? "";
+  const content = body?.choices?.[0]?.message?.content;
+  if (typeof content === "string") return content;
+  return Array.isArray(content) ? content.map((part: any) => (typeof part === "string" ? part : part?.type === "text" && typeof part.text === "string" ? part.text : "")).join("") : "";
 }
 
 const ANTHROPIC_STOPS: Record<string, ProviderStop["class"]> = { end_turn: "natural", stop_sequence: "natural", max_tokens: "truncated", model_context_window_exceeded: "truncated", refusal: "refusal", pause_turn: "other", tool_use: "other" };

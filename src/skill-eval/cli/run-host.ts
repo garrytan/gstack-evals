@@ -60,7 +60,7 @@ import { cellFor, cellSettings, type CellSettings, type VoiceCli } from "../../a
 import { catalogEffort, type CodexProvider } from "../../adapters/codex/driver.ts";
 import { hostDriver, skillRoot, type HostDriverOptions } from "../../adapters/host.ts";
 import type { Call as HostCall } from "../../grade/transcript.ts";
-import { openLease, settleLease } from "../../runner/ledger/ledger.ts";
+import { journaledStop, openLease, settleLease } from "../../runner/ledger/ledger.ts";
 import { rigAdmission } from "../../rig/admission.ts";
 import { openLocalLedger } from "../../runner/ledger/local.ts";
 import { ProxyControl, type BindRequest, type Binding, type Meter } from "../../runner/proxy/metering-proxy.ts";
@@ -109,8 +109,8 @@ export interface HostRig {
   judgeSandbox(): Sandbox;
   /** The evaluator's egress probe to a non-model host, from an agent session on the agents' network. */
   egress(): { open: boolean; detail: string };
-  /** Stops the proxy, reconciles its journal and settles the lease, in that order, then deletes the installs the run built. cap_stop is the scope of the cap stop the run ended on: the lease's close carries it, in the one write that closes the lease. */
-  close(o?: { cap_stop?: string }): Promise<{ committed: number; unknown: number; lease_id: string | null }>;
+  /** Stops the proxy, reconciles its journal and settles the lease, in that order, then deletes the installs the run built. cap_stop is the scope of the cap stop the run ended on: the lease's close carries it, in the one write that closes the lease. held is the micro-dollars the close keeps as unknown, which a resumed attempt takes off its cap with committed. */
+  close(o?: { cap_stop?: string }): Promise<{ committed: number; unknown: number; lease_id: string | null; held?: number }>;
   /** What --resume needs to recover this run if the process dies: the lease and the proxy container. */
   recovery: { lease_id: string; proxy_container: string; journal: string } | null;
   /** A rig composed of several, one lease each (review-units --cell-items): the proxy URL, network, journal and sandbox that serve a session of arm on model at this attempt. Unset, the rig's own. */
@@ -530,14 +530,16 @@ export async function runOnHost(o: HostRunInput, rig: HostRig, log: (line: strin
           file(c.task, reused.record);
           return reused.record;
         }
+        const dir = join(o.out, "runs", c.cell.model.replaceAll("/", "_"), c.arm.name, c.task.id, "r" + r + "-t" + trial);
         if (reused) {
           delete reused.record.judge_detail;
           await adjudicate(c.cell, c.task, reused.record, reused.delta);
           file(c.task, reused.record);
+          // The session's trial.json follows the new judgment, as the journal line below does, so the two never disagree.
+          saveRecord(dir, reused.record);
           if (reused.record.judge !== null) appendFileSync(journal, JSON.stringify({ ...reused, judge_key: judgeKeyOf(c.task.id) } satisfies JournalEntry) + "\n");
           return reused.record;
         }
-        const dir = join(o.out, "runs", c.cell.model.replaceAll("/", "_"), c.arm.name, c.task.id, "r" + r + "-t" + trial);
         const run = await session({ host: o.host, model: c.cell.model, arm: c.arm, round: r, trial, task: byId.get(c.task.id)!, ...(o.entries[c.task.id] ? { entry: o.entries[c.task.id] } : {}), interactive: c.task.interactive, sandbox: rig.sandbox(c.arm.name, false, c.cell.model), allowance: allowance(c.cell.model), watchSkill: false, dir, tasksDir: o.tasksDir });
         const delta = run.delta ? { added: run.delta.added, changed: run.delta.changed, deleted: run.delta.deleted } : null;
         await adjudicate(c.cell, c.task, run.record, delta);
@@ -687,10 +689,10 @@ export function dockerRig(call: Pick<Call, "host" | "arms" | "tasks" | "out" | "
         }
       },
       async close(o) {
-        const { settled } = await recoverRun({ stopProxy: () => proxy.stop(), journal: proxy.journal, ledger: local, settle: () => settleLease(call.record.path, local, lease.lease_id, undefined, o?.cap_stop) });
+        const { settled } = await recoverRun({ stopProxy: () => proxy.stop(), journal: proxy.journal, ledger: local, settle: (journaled) => settleLease(call.record.path, local, lease.lease_id, undefined, o?.cap_stop ?? journaledStop(local, lease.lease_id, journaled)) });
         removeTrialNetwork(network, bin);
         releaseInstalls(hold);
-        return { committed: settled.spent_micros, unknown: settled.unknown_calls, lease_id: lease.lease_id };
+        return { committed: settled.spent_micros, unknown: settled.unknown_calls, lease_id: lease.lease_id, held: settled.unknown_micros };
       },
     };
   } catch (error) {

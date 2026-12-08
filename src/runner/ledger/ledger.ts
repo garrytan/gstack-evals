@@ -15,7 +15,7 @@ import type { ReasonCode } from "../../errors/codes.ts";
 import { rigAdmission } from "../../rig/admission.ts";
 import type { Lease } from "../../types.ts";
 import { admitLease, programSkills } from "./envelope.ts";
-import type { LocalLedger } from "./local.ts";
+import { STAGE_STOP_SCOPE, type LocalLedger } from "./local.ts";
 import { isMicros, usd } from "./money.ts";
 import { capStopRefusal, checkQuotes, holderBound, isHolder, isRecordFile, isSkillList, isTime, ITEM_NAME, LedgerError, listItems, readItem, writeOnce, type Admission, type ApprovalFile, type CloseFile, type Holder, type ItemState, type LeaseFile, type Quote, type RecordFile, type StopFile } from "./record.ts";
 
@@ -242,6 +242,15 @@ export function stageRoom(record: string, local: LocalLedger | null, item: strin
   return { budget: budget.lease_id, room_micros: Math.max(0, budget.reserved_micros - stages.reduce((sum, s) => sum + (s.run_id === run_id && s.state === "open" ? 0 : s.committed_micros), 0)) };
 }
 
+/**
+ * The cap stop a recovered lease settles with. A stage whose proxy journaled a live CAP_STOP refusal (journalCapStops)
+ * stopped on its cap even when the run died before it could say so, so its close carries the stop and no later
+ * stage of the budget is admitted. A probe that recovery itself makes is never journaled, so it gives no stop.
+ */
+export function journaledStop(local: LocalLedger, lease_id: string, journaled: { cap_stops?: readonly string[] }): string | undefined {
+  return local.stageBudget(lease_id) !== null && (journaled.cap_stops ?? []).includes(lease_id) ? STAGE_STOP_SCOPE : undefined;
+}
+
 /** Leases a line item in the record and the local ledger: a run's own lease, or with shared the item's shared budget. */
 function leaseItem(record: string, local: LocalLedger | null, req: LeaseRequest, shared: boolean): LeaseFile {
   if (req.holder !== undefined && !isHolder(req.holder)) throw new LedgerError("E_USAGE", "a lease's holder names its run directory's absolute path and a launch nonce");
@@ -260,7 +269,7 @@ function leaseItem(record: string, local: LocalLedger | null, req: LeaseRequest,
   const now = req.now ?? new Date();
   const seq = state.leases.length + 1;
   const file: LeaseFile = {
-    schema: 1,
+    schema: shared ? 2 : 1,
     kind: "lease",
     item: req.item,
     seq,

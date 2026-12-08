@@ -311,6 +311,48 @@ describe("preflight's lock step", () => {
     expect((await resumed("500", ended)).out).toContain("stage smoke plans $460.00 of the $460.00 its shared budget has free");
   });
 
+  // Value: protects=a resume plans its cap less everything the run already committed: settled spend, what its closes hold as unknown, and a stage that settled though run.json never got its end, counted once; fails_when=an unknown hold is planned a second time, or a valid resume is refused because a settled stage is counted in the room and not in the plan; why_new=the plan took off settled spend only, and only from an ended run.json; seam=preflight's ledger step over a real local ledger and record; no_claim=the lease, which the resume recovery tests cover
+  test("a resume counts unknown holds and a stage settled with no end in run.json against its cap", async () => {
+    const { record, args } = await lockedLearn();
+    const ledger = join(mkdtempSync(join(TMP, "stage-held-")), "ledger.sqlite");
+    const resumed = (cap: string, runFile: Record<string, unknown>) => {
+      const dir = mkdtempSync(join(TMP, "resume-"));
+      writeFileSync(join(dir, "run.json"), JSON.stringify(runFile));
+      const base = args("claude", "claude-opus-5-5", ["--stage", "smoke", "--resume", dir]);
+      base[base.indexOf("--spend-cap") + 1] = cap;
+      base[base.indexOf("--ledger") + 1] = ledger;
+      return run(base);
+    };
+    const local = LocalLedger.open(ledger);
+    const smoke = openLease(record, local, { item: "learn-fake", run_id: "run-smoke", stage: "smoke", amount_micros: 300_000_000 });
+    const cell = { run_id: "run-smoke", arm: "after", task: "t1", model: "claude-opus-5-5", trial: 0, attempt: 1, meter_id: "m1" };
+    const spent = await local.reserve({ idempotency_key: "k1", lease_id: smoke.lease_id, cell, max_micros: 40_000_000 });
+    if (!spent.ok) throw new Error(spent.code);
+    await local.settle(spent.reservation.reservation_id, { kind: "spent", spent_micros: 40_000_000, usage: { input: 1, output: 1, reasoning: 0, cache_read: 0, cache_write: 0 } });
+    const lost = await local.reserve({ idempotency_key: "k2", lease_id: smoke.lease_id, cell, max_micros: 20_000_000 });
+    if (!lost.ok) throw new Error(lost.code);
+    const close = settleLease(record, local, smoke.lease_id);
+    expect([close.spent_micros, close.unknown_micros]).toEqual([40_000_000, 20_000_000]);
+    local.close();
+    const recovery = { lease_id: smoke.lease_id, proxy_container: "none", journal: join(TMP, "no-journal.ndjson") };
+
+    // The run ended and wrote its end: $40 spent and $20 held come off the $300 cap.
+    const ended = await resumed("300", { run_id: "run-smoke", committed_before: 0, recovery, ended: { exit_code: 2, reasons: [], committed: 40_000_000, held: 20_000_000 } });
+    expect(ended.out).toContain("stage smoke plans $240.00 of the $440.00 its shared budget has free");
+    // A later attempt carries both forward.
+    const later = await resumed("300", { run_id: "run-smoke", committed_before: 40_000_000, held_before: 20_000_000, recovery: null, ended: { exit_code: 2, reasons: [], committed: 0 } });
+    expect(later.out).toContain("stage smoke plans $240.00 of the $440.00 its shared budget has free");
+    // The run died after its stage settled: run.json has no end, and the stage's close in the local ledger stands in for it.
+    const died = await resumed("300", { run_id: "run-smoke", committed_before: 0, recovery });
+    expect([died.code, died.err.includes("E_LEDGER_MISSING")]).toEqual([0, false]);
+    expect(died.out).toContain("stage smoke plans $240.00 of the $440.00 its shared budget has free");
+    const whole = await resumed("500", { run_id: "run-smoke", committed_before: 0, recovery });
+    expect([whole.code, whole.out.includes("stage smoke plans $440.00 of the $440.00 its shared budget has free")]).toEqual([0, true]);
+    // With no hold and no settled stage on file, the plan is the cap less the settled spend, as before.
+    const plain = await resumed("300", { run_id: "run-smoke", committed_before: 0, recovery: null, ended: { exit_code: 2, reasons: [], committed: 40_000_000 } });
+    expect(plain.out).toContain("stage smoke plans $260.00 of the $440.00 its shared budget has free");
+  });
+
   // Value: protects=an item one run leased on its own takes no stage; fails_when=preflight passes a stage on an item bound to a plain run; why_new=the stage branch of the ledger step; seam=preflight's ledger step over a record with a plain lease; no_claim=the lease, which refuses the same call with the same code
   test("a stage on a line item bound to a plain run is refused at preflight", async () => {
     const { record, args } = await lockedLearn();

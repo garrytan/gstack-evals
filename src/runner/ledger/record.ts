@@ -57,7 +57,9 @@ export interface Holder {
   nonce: string;
 }
 
-export interface LeaseFile extends Slot {
+export interface LeaseFile extends Omit<Slot, "schema"> {
+  /** 2 on a shared budget, so that a reader from before stages refuses the item instead of treating its budget as a lease that holds calls; 1 on every other lease. */
+  schema: 1 | 2;
   kind: "lease";
   lease_id: string;
   run_id: string;
@@ -223,12 +225,12 @@ export function holderBound(rival: LeaseFile, holder: Holder): LedgerError {
 /** The shape checks every record file passes, also applied to a lease export or settle artifact before it is used. */
 export function isRecordFile(f: unknown): f is RecordFile {
   const r = f as RecordFile | null;
-  if (typeof r !== "object" || r === null || (r.schema !== 1 && !(r.kind === "approval" && r.schema === 2)) || typeof r.item !== "string" || !ITEM_NAME.test(r.item) || !Number.isSafeInteger(r.seq)) return false;
+  if (typeof r !== "object" || r === null || (r.schema !== 1 && !((r.kind === "approval" || r.kind === "lease") && r.schema === 2)) || typeof r.item !== "string" || !ITEM_NAME.test(r.item) || !Number.isSafeInteger(r.seq)) return false;
   if (r.kind === "approval") {
     const member = r.program === undefined ? r.skills === undefined && r.schema === 1 : r.schema === 2 && r.action === "init" && ITEM_NAME.test(r.program) && isSkillList(r.skills);
     return isMicros(r.cap_micros) && Array.isArray(r.quotes) && r.quotes.length > 0 && (r.action === "init" ? r.admission === "required" || r.admission === "warn" : r.admission === undefined) && member;
   }
-  if (r.kind === "lease") return isMicros(r.reserved_micros) && typeof r.lease_id === "string" && typeof r.run_id === "string" && isTime(r.expires_at) && (r.holder === undefined || isHolder(r.holder)) && (r.beside === undefined || (typeof r.beside === "string" && r.beside.length > 0)) && (r.shared === undefined || r.shared === true);
+  if (r.kind === "lease") return isMicros(r.reserved_micros) && typeof r.lease_id === "string" && typeof r.run_id === "string" && isTime(r.expires_at) && (r.holder === undefined || isHolder(r.holder)) && (r.beside === undefined || (typeof r.beside === "string" && r.beside.length > 0)) && (r.shared === undefined ? r.schema === 1 : r.shared === true && r.schema === 2);
   if (r.kind === "stop") return typeof r.lease_id === "string" && typeof r.run_id === "string" && typeof r.scope === "string" && r.scope.length > 0 && isTime(r.at);
   return r.kind === "close" && isMicros(r.spent_micros) && isMicros(r.unknown_micros) && isMicros(r.unknown_calls) && typeof r.lease_id === "string" && (r.cap_stop === undefined || (typeof r.cap_stop === "string" && r.cap_stop.length > 0));
 }

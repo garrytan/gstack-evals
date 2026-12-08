@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { refusalIn, refusalTermination } from "../../src/adapters/claude-code/driver.ts";
 import { CODES } from "../../src/errors/codes.ts";
+import { problem } from "../../src/runner/proxy/metering-proxy.ts";
 import { countStopSubcodes, isScored, isStopSubcode, isTrialOutcomeState, outcomeState, permitsSkippedMath, progressOutcome, STOP_SUBCODES, stopSubcodesLine, SUBCODE_REASON, TRIAL_OUTCOME_STATES } from "../../src/trial/stop-codes.ts";
 import type { Termination, TrialOutcomeState } from "../../src/types.ts";
 
@@ -45,6 +47,17 @@ describe("outcomeState: the one classifier", () => {
       [{ kind: "turn_cap" } as Termination, null],
     ];
     for (const [termination, state] of cases) expect([termination, outcomeState({ termination, grade: "fail" })]).toEqual([termination, state]);
+  });
+
+  // Value: protects=a call the proxy refuses because its lease closed or expired mid-run ends the session on that code and files as budget_exhausted, not as a provider error; fails_when=the drivers' refusal list lacks E_LEASE_CLOSED, so the refusal body reads as no refusal at all; why_new=the budget_exhausted mapping for the code was unreachable from a real host; seam=the proxy's own problem body through the drivers' refusalIn and refusalTermination; no_claim=the host CLI's wording around the body
+  test("the proxy's refusal for a closed lease reaches budget_exhausted through the drivers' refusal list", async () => {
+    const body = await problem("E_LEASE_CLOSED", 402, "lease item.0001.abc123 expired at 2026-12-08T00:00:00.000Z").text();
+    const refusal = refusalIn("API Error: 402 " + body);
+    expect(refusal).toBe("E_LEASE_CLOSED");
+    const termination = refusalTermination(refusal!);
+    expect(termination).toEqual({ kind: "missing", code: "E_LEASE_CLOSED" });
+    expect(outcomeState({ termination, grade: "fail" })).toBe("budget_exhausted");
+    expect(refusalIn("API Error: 402 " + (await problem("CAP_STOP", 402, "lease item.0001.abc123 holds $1.00 of $1.00").text()))).toBe("CAP_STOP");
   });
 
   // Value: protects=a session that ended on a provider or harness failure after the proxy sent a call with no recorded answer is an ambiguous send, whatever code its host reported, so it is never resent blind and never filed as a plain provider error; fails_when=the lost call is hidden behind UPSTREAM, infra or a harness code; why_new=only a termination of kind unknown used to count as ambiguous; seam=outcomeState with the meter's counts; no_claim=the proxy's own count of unknown sends, which tests/proxy covers

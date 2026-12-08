@@ -26,13 +26,13 @@ We learned that one flat "incomplete" hides why a trial stopped, and that a reas
 
 **A session cap stop is not a budget stop.** It has its own code, `E_OUTPUT_CAP`, and ends the trial as `incomplete:output_cap`. The ledger records no `CAP_STOP`, the run goes on, and the next session starts with a fresh count. A budget stop means the money ran out. A cap stop means one session talked too much. Mixing them would stop whole runs for one runaway session.
 
-**Caps join the cache key only when a session has them.** Every session without caps keeps the key it had, so no existing cache goes stale.
+**Caps join the cache key only when a session has them.** Every session without caps keeps the shape of the key it had. The adapter's own digest is part of every key and it changed here, so a session journaled before this change still stops a resume with `E_CACHE_STALE` until it is repaired.
 
 **The judge answers in JSON and gets one retry.** The retry is metered, names the fault, and quotes nothing from the bad reply. Nothing else is retried: not a cap stop, a provider error, a timeout, an ambiguous send, or a reply the provider marks refused or filtered. A second bad reply drops the judgment as `incomplete:judge_format`. A valid `cant_tell` is an answer, not a fault. The older one-line verdict still reads.
 
 **Ten stop sub-codes, published only as counts.** A run prints one `STOP_SUBCODES` line and the verdict carries the same aggregate. It names no task, arm or cell, so a run on sealed tasks can publish it. Raw judge text stays in a private diagnostics folder that the mirror never copies.
 
-**Stages share one line item.** `--stage <name>` runs a call as a named stage of the item's budget, and `--spend-cap` is that stage's plan. One transaction checks that closed stages' spend and unknown holds, every open stage's plan and the new plan fit the budget. Closing a stage settles only that stage. A stage that crashed keeps its hold until it is recovered, so its money cannot be spent twice. A cap stop on one stage ends the budget for every later stage. A shared budget lives in one local ledger on one machine and cannot be exported.
+**Stages share one line item.** `--stage <name>` runs a call as a named stage of the item's budget, and `--spend-cap` is that stage's plan. One transaction checks that closed stages' spend and unknown holds, every open stage's plan and the new plan fit the budget. Closing a stage settles only that stage. A stage that crashed keeps its hold until it is recovered, so its money cannot be spent twice. A cap stop on one stage ends the budget for every later stage, and a stop the proxy journaled survives a run that died before it settled. A resumed run takes its earlier spend and its unknown holds off its cap. The budget's lease file is written at schema 2, so an older ledger reader refuses the item instead of misreading it. A shared budget lives in one local ledger on one machine and cannot be exported.
 
 ## What was left out
 

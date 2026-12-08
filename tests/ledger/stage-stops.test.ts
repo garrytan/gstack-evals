@@ -2,7 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { exportLease, importSettlement, ledgerStatus, openLease, recordApproval, recordedStop, settleLease, sharedHere, stageRoom } from "../../src/runner/ledger/ledger.ts";
+import { exportLease, importSettlement, journaledStop, ledgerStatus, openLease, recordApproval, recordedStop, settleLease, sharedHere, stageRoom } from "../../src/runner/ledger/ledger.ts";
 import { LocalLedger, STAGE_STOP_SCOPE } from "../../src/runner/ledger/local.ts";
 import { LedgerError } from "../../src/runner/ledger/record.ts";
 import type { CellAttempt, LedgerReply } from "../../src/types.ts";
@@ -138,6 +138,20 @@ describe("a cap stop on a stage", () => {
     expect(settleLease(record, local, budget).cap_stop).toBe(STAGE_STOP_SCOPE);
     expect(refused(() => openLease(record, local, { item, run_id: "run-wave", stage: "wave", amount_micros: 1 })).code).toBe("CAP_STOP");
     expect(refused(() => openLease(record, local, { item, run_id: "run-plain", amount_micros: 1 })).code).toBe("E_ITEM_BOUND");
+  });
+
+  // Value: protects=recovery gives a stop only to a stage the live proxy journaled a cap stop for; fails_when=a plain lease, another lease's journaled stop or a journal with none settles a stage as stopped; why_new=recovery now reads the stop from the journal; seam=journaledStop over a real local ledger; no_claim=how the journal's refusal lines are read, which the resume tests cover
+  test("only a stage named among the journal's cap stops is recovered as stopped", () => {
+    const { record, local, item } = setup();
+    const smoke = openLease(record, local, { item, run_id: "run-smoke", stage: "smoke", amount_micros: DOLLAR });
+    const plain = setup(10 * DOLLAR, "plain-b");
+    const lease = openLease(plain.record, plain.local, { item: "plain-b", run_id: "run-plain", amount_micros: DOLLAR });
+    expect(journaledStop(local, smoke.lease_id, { cap_stops: [smoke.lease_id] })).toBe(STAGE_STOP_SCOPE);
+    expect(journaledStop(local, smoke.lease_id, { cap_stops: [budgetOf(smoke.lease_id), "other.0001.abc123+smoke.1"] })).toBeUndefined();
+    expect(journaledStop(local, smoke.lease_id, {})).toBeUndefined();
+    expect(journaledStop(plain.local, lease.lease_id, { cap_stops: [lease.lease_id] })).toBeUndefined();
+    local.close();
+    plain.local.close();
   });
 
   // Value: protects=a refused reserve alone never stops a budget: recovery probes a journaled reserve by asking the ledger for it again, and that probe is refused with CAP_STOP on a stage that finished cleanly near its plan; fails_when=the refusal records a stage stop, so settling a healthy stage cap-stops the whole line item; why_new=the ledger briefly kept a stop whenever it refused a stage's call; seam=LocalLedger.reserve refusing a call past the stage's plan, then settleLease and a new stage; no_claim=the proxy's journal reconcile itself, which tests/proxy covers
