@@ -77,7 +77,7 @@ function parse(messages: any[]): Pick<Turn, "results" | "users"> {
 }
 
 /** One item of a scripted Responses answer: an assistant message, a shell call Codex runs as exec_command, a call to any other tool by name, or a Code Mode exec call whose input is JavaScript. */
-export type Item = { type: "message"; text: string } | { type: "shell"; id: string; cmd: string } | { type: "call"; id: string; name: string; args: Record<string, unknown> } | { type: "code"; id: string; js: string };
+export type Item = { type: "message"; text: string } | { type: "refusal"; text: string } | { type: "shell"; id: string; cmd: string } | { type: "call"; id: string; name: string; args: Record<string, unknown> } | { type: "code"; id: string; js: string };
 
 export interface ResponsesTurn {
   /** Tool outputs so far, by call id, Code Mode exec outputs included. */
@@ -98,6 +98,8 @@ export function responsesResponse(body: Record<string, any>, items: Item[]): Res
   const output = items.map((it, i) =>
     it.type === "message"
       ? { type: "message", id: "msg_" + i, role: "assistant", status: "completed", content: [{ type: "output_text", text: it.text, annotations: [] }] }
+      : it.type === "refusal"
+      ? { type: "message", id: "msg_" + i, role: "assistant", status: "completed", content: [{ type: "refusal", refusal: it.text }] }
       : it.type === "code"
       ? { type: "custom_tool_call", id: "ctc_" + i, call_id: it.id, name: "exec", input: it.js, status: "completed" }
       : { type: "function_call", id: "fc_" + i, call_id: it.id, name: it.type === "shell" ? "exec_command" : it.name, arguments: JSON.stringify(it.type === "shell" ? { cmd: it.cmd } : it.args), status: "completed" },

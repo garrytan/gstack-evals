@@ -1,0 +1,412 @@
+{
+ "base": "7ffde489a8575fdc4eeee3d4a0bb9f64183cc4c3",
+ "exports": {
+  "src/skill-eval/cli/flags.ts": {
+   "SKILL_EVAL_FLAGS": "object",
+   "flagHelp": "function:1",
+   "parseFlags": "function:2",
+   "unbuiltFlags": "function:1"
+  },
+  "src/skill-eval/cli/call.ts": {
+   "HOST_PROVIDERS": "object",
+   "SKILL_EVAL_HELP": "string",
+   "effectiveLines": "function:1",
+   "newRunId": "function:1",
+   "resolveCall": "function:1",
+   "runsRoot": "function:0"
+  },
+  "src/skill-eval/cli/preflight.ts": {
+   "DISK_NEED": "object",
+   "PROVIDER_KEYS": "object",
+   "diskReadings": "function:1",
+   "lockSteps": "function:2",
+   "main": "function:1",
+   "preflight": "function:2"
+  },
+  "src/skill-eval/cli/run-host.ts": {
+   "adapterSha256": "function:1",
+   "armCells": "function:4",
+   "armImages": "function:1",
+   "armNamespaces": "function:1",
+   "armTree": "function:3",
+   "cellId": "function:1",
+   "codexOption": "function:2",
+   "dockerRig": "function:2",
+   "hostReadiness": "function:2",
+   "judgeSha256": "function:0",
+   "readJournal": "function:1",
+   "runOnHost": "function:2",
+   "sentinels": "function:2",
+   "slotModels": "function:3",
+   "verifierSha256": "function:0"
+  },
+  "src/skill-eval/cli/dry-run.ts": {
+   "JUDGE_ALLOWANCE": "object",
+   "SESSION_ALLOWANCE": "object",
+   "USERSIM_ALLOWANCE": "object",
+   "allowanceMicros": "function:3",
+   "plan": "function:2",
+   "planLines": "function:2"
+  },
+  "src/skill-eval/cli/skill-eval.ts": {
+   "errorContext": "function:3",
+   "internal": "function:7",
+   "isFakeHost": "function:1",
+   "main": "function:1",
+   "mirrorReceipts": "function:3",
+   "runOnRealHost": "function:5",
+   "skillEvalCommand": "function:1",
+   "version": "function:0"
+  },
+  "src/skill-eval/cli/doctor.ts": {
+   "doctorChecks": "function:1",
+   "doctorCommand": "function:1",
+   "main": "function:1"
+  },
+  "src/skill-eval/cli/policy.ts": {
+   "DEFAULT_POLICY": "string",
+   "ROLES": "object",
+   "familyOf": "function:2",
+   "loadPolicy": "function:1",
+   "modelProblem": "function:4",
+   "policyProblems": "function:1",
+   "providerOf": "function:2"
+  },
+  "src/skill-eval/lock/contract-lines.ts": {
+   "CATEGORY_RULES": "object",
+   "EXTRACTOR_SHA256": "string",
+   "EXTRACTOR_VERSION": "number",
+   "REWRITE_THRESHOLD": "number",
+   "contractLines": "function:1",
+   "lineCategories": "function:1",
+   "lineFates": "function:2",
+   "lineId": "function:1",
+   "normalize": "function:1",
+   "parseUnits": "function:2",
+   "readSkillFiles": "function:1"
+  },
+  "src/skill-eval/contract/sidecar.ts": {
+   "SIDECAR_FILE": "string",
+   "SIDECAR_KEYS": "object",
+   "SIDECAR_SCHEMA_VERSION": "number",
+   "checkSidecar": "function:2",
+   "isInteractive": "function:1",
+   "loadContract": "function:2",
+   "readSidecar": "function:2"
+  },
+  "src/errors/codes.ts": {
+   "CODES": "object",
+   "docAnchor": "function:1",
+   "isReasonCode": "function:1"
+  },
+  "src/trial/image.ts": {
+   "ARM_REPO": "string",
+   "FIXTURE_PATH": "object",
+   "RECIPE_LABEL": "string",
+   "TRIAL_REPO": "string",
+   "WRITABLE": "object",
+   "buildArmImage": "function:1",
+   "buildTrialImage": "function:0",
+   "checkImagePin": "function:0",
+   "dockerRun": "function:3",
+   "fixtureDigests": "function:1",
+   "imageFixtures": "function:2",
+   "retainImage": "function:2",
+   "retainTree": "function:2",
+   "stateRoot": "function:0",
+   "trialTag": "function:1"
+  },
+  "src/trial/sandbox.ts": {
+   "IsolationError": "function:0",
+   "bwrapArgs": "function:3",
+   "bwrapArgv": "function:3",
+   "containerRunner": "function:1",
+   "dockerAvailable": "function:0",
+   "dockerSandbox": "function:1",
+   "dockerShell": "function:2",
+   "processSandbox": "function:0"
+  },
+  "src/trial/proxy.ts": {
+   "TrialNetworkError": "function:0",
+   "createTrialNetwork": "function:0",
+   "recoverRun": "function:1",
+   "removeTrialNetwork": "function:1",
+   "startProxyContainer": "function:1"
+  },
+  "src/runner/ledger/local.ts": {
+   "LocalLedger": "function:3",
+   "openLocalLedger": "function:1"
+  },
+  "src/runner/ledger/ledger.ts": {
+   "DEFAULT_LEASE_TTL_MS": "number",
+   "MAX_LEASE_TTL_MS": "number",
+   "exportLease": "function:2",
+   "importSettlement": "function:3",
+   "ledgerStatus": "function:2",
+   "machineId": "function:0",
+   "openLease": "function:3",
+   "reconcileLease": "function:2",
+   "recordApproval": "function:3",
+   "recordStop": "function:3",
+   "recordedStop": "function:2",
+   "rivalHolder": "function:3",
+   "settleLease": "function:5"
+  },
+  "src/runner/proxy/metering-proxy.ts": {
+   "COUNT_TIMEOUT_MS": "number",
+   "DEFAULT_MAX_OUTPUT_TOKENS": "number",
+   "DEFAULT_RESERVATION_WAIT_MS": "number",
+   "FINALIZE_MAX_MS": "number",
+   "FINALIZE_TIMEOUT_MS": "number",
+   "MAX_DECODED_BODY_BYTES": "number",
+   "MeteringProxy": "function:1",
+   "NO_USAGE_5XX_REASON": "string",
+   "ProxyControl": "function:2",
+   "RESERVATION_RETRY_AFTER_S": "number",
+   "UPSTREAM": "object",
+   "UPSTREAM_BODY_BYTES": "number",
+   "UPSTREAM_DEADLINE_MS": "number",
+   "WARM_CACHE_TTL_1H_MS": "number",
+   "WARM_CACHE_TTL_5M_MS": "number",
+   "isTrialNetworkHost": "function:1",
+   "problem": "function:4",
+   "reconcileJournal": "function:2",
+   "routable": "function:2",
+   "scrubbedCause": "function:2",
+   "upstreamBody": "function:3"
+  },
+  "src/rig/admission.ts": {
+   "ADMISSION_TTL_MS": "number",
+   "HOST_TRIAL_PROBES": "object",
+   "PROOF_WORKFLOWS": "object",
+   "REQUIRED_PROBES": "object",
+   "RigError": "function:2",
+   "admissionPath": "function:4",
+   "admit": "function:1",
+   "fingerprintSha": "function:1",
+   "gatherCheck": "function:6",
+   "ghCli": "function:0",
+   "hostFingerprint": "function:1",
+   "latestAdmission": "function:3",
+   "redness": "function:1",
+   "rigAdmission": "function:0",
+   "writeAdmission": "function:2"
+  },
+  "src/adapters/calibration.ts": {
+   "CONFIG_EXPECTED": "object",
+   "NO_SKILL": "string",
+   "SENTINEL": "string",
+   "calibrationProbes": "function:1",
+   "judgeCalibration": "function:1",
+   "quotes": "function:2",
+   "sentinelFor": "function:2",
+   "withSentinel": "function:2"
+  }
+ },
+ "flags": [
+  {
+   "name": "--arms",
+   "kind": "list",
+   "default": null,
+   "built": true
+  },
+  {
+   "name": "--tasks",
+   "kind": "path",
+   "default": null,
+   "built": true
+  },
+  {
+   "name": "--host",
+   "kind": "enum",
+   "default": null,
+   "built": true,
+   "values": [
+    "claude",
+    "codex"
+   ]
+  },
+  {
+   "name": "--model",
+   "kind": "list",
+   "default": null,
+   "built": true
+  },
+  {
+   "name": "--trials",
+   "kind": "int",
+   "default": 3,
+   "built": true
+  },
+  {
+   "name": "--spend-cap",
+   "kind": "usd",
+   "default": null,
+   "built": true
+  },
+  {
+   "name": "--out",
+   "kind": "path",
+   "default": null,
+   "built": true
+  },
+  {
+   "name": "--dry-run",
+   "kind": "switch",
+   "default": false,
+   "built": true
+  },
+  {
+   "name": "--calibrate",
+   "kind": "switch",
+   "default": false,
+   "built": true
+  },
+  {
+   "name": "--tasks-only",
+   "kind": "list",
+   "default": null,
+   "built": true
+  },
+  {
+   "name": "--base",
+   "kind": "string",
+   "default": null,
+   "built": true
+  },
+  {
+   "name": "--skill",
+   "kind": "string",
+   "default": null,
+   "built": true
+  },
+  {
+   "name": "--ext",
+   "kind": "path",
+   "default": null,
+   "built": true
+  },
+  {
+   "name": "--policy",
+   "kind": "path",
+   "default": "policy/models.json",
+   "built": true
+  },
+  {
+   "name": "--smoke",
+   "kind": "switch",
+   "default": false,
+   "built": true
+  },
+  {
+   "name": "--no-noise-floor",
+   "kind": "switch",
+   "default": false,
+   "built": true
+  },
+  {
+   "name": "--ledger",
+   "kind": "path",
+   "default": null,
+   "built": true,
+   "env": "GSTACK_EVALS_LEDGER"
+  },
+  {
+   "name": "--ledger-record",
+   "kind": "path",
+   "default": null,
+   "built": true,
+   "env": "GSTACK_EVALS_LEDGER_RECORD"
+  },
+  {
+   "name": "--item",
+   "kind": "string",
+   "default": null,
+   "built": true,
+   "env": "GSTACK_EVALS_ITEM"
+  },
+  {
+   "name": "--isolation",
+   "kind": "enum",
+   "default": "docker",
+   "built": true,
+   "values": [
+    "docker",
+    "process"
+   ]
+  },
+  {
+   "name": "--parallel",
+   "kind": "int",
+   "default": null,
+   "built": true
+  },
+  {
+   "name": "--timeout",
+   "kind": "int",
+   "default": 600,
+   "built": true
+  },
+  {
+   "name": "--judge-model",
+   "kind": "string",
+   "default": null,
+   "built": true
+  },
+  {
+   "name": "--margin",
+   "kind": "number",
+   "default": null,
+   "built": true
+  },
+  {
+   "name": "--resume",
+   "kind": "path",
+   "default": null,
+   "built": true
+  },
+  {
+   "name": "--repair",
+   "kind": "string",
+   "default": null,
+   "built": true
+  },
+  {
+   "name": "--mirror",
+   "kind": "path",
+   "default": null,
+   "built": true
+  },
+  {
+   "name": "--arms-file",
+   "kind": "path",
+   "default": null,
+   "built": false
+  },
+  {
+   "name": "--json",
+   "kind": "switch",
+   "default": false,
+   "built": true
+  },
+  {
+   "name": "--example",
+   "kind": "optional-enum",
+   "default": null,
+   "built": true,
+   "values": [
+    "miss",
+    "safety",
+    "unopened",
+    "not-measurable",
+    "cap-stop"
+   ]
+  },
+  {
+   "name": "--help",
+   "kind": "switch",
+   "default": false,
+   "built": true
+  }
+ ]
+}

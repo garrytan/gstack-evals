@@ -161,9 +161,10 @@ describe("item4-parser-shapes: the block, the last block and the end state on re
       [{ kind: "infra", incident: "provider outage" }, "gap", "scored"],
       [{ kind: "credentials_rejected" }, "gap", "scored"],
       [{ kind: "unknown", reservation_id: "r1" }, "gap", "scored"],
+      [{ kind: "output_cap" }, "gap", "scored"],
       [{ kind: "cap_stop" }, "incomplete", "incomplete"],
     ];
-    const kinds: Record<Termination["kind"], true> = { completed: true, arm_failure: true, timeout: true, missing: true, infra: true, credentials_rejected: true, cap_stop: true, turn_cap: true, allowance_stop: true, unknown: true };
+    const kinds: Record<Termination["kind"], true> = { completed: true, arm_failure: true, timeout: true, missing: true, infra: true, credentials_rejected: true, cap_stop: true, turn_cap: true, allowance_stop: true, unknown: true, output_cap: true };
     expect(new Set<string>(table.map(([t]) => t.kind))).toEqual(new Set<string>(Object.keys(kinds)));
     const at = (t: Termination, state: string) => JSON.stringify(t) + " " + state;
     for (const [t, before, after] of table) {

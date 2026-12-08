@@ -1,19 +1,21 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { NO_SKILL, sentinelFor, withSentinel } from "../../src/adapters/calibration.ts";
-import { JUDGE_REASONING_EFFORT, judgeDriver } from "../../src/adapters/judge.ts";
+import { JUDGE_MAX_OUTPUT_TOKENS, JUDGE_REASONING_EFFORT, judgeDriver } from "../../src/adapters/judge.ts";
 import { SKILL_DIRS } from "../../src/adapters/host.ts";
 import { DEFAULT_POLICY, loadPolicy, type LoadedPolicy } from "../../src/skill-eval/cli/policy.ts";
 import { armCells, armImages, armNamespaces, armTree, codexOption, dockerRig, hostReadiness, readJournal, runOnHost, sentinels, type HostRig, type HostRunInput } from "../../src/skill-eval/cli/run-host.ts";
 import { resolveCall, type Call } from "../../src/skill-eval/cli/call.ts";
 import { parseFlags, SKILL_EVAL_FLAGS } from "../../src/skill-eval/cli/flags.ts";
 import { preflight } from "../../src/skill-eval/cli/preflight.ts";
+import { mirrorRun } from "../../src/skill-eval/cli/mirror.ts";
 import { mirrorReceipts, runOnRealHost } from "../../src/skill-eval/cli/skill-eval.ts";
 import { PERSONA_MAX_OUTPUT_TOKENS, PERSONA_REASONING_EFFORT } from "../../src/usersim/persona.ts";
 import { collect } from "../cli/helpers.ts";
-import { recordApproval } from "../../src/runner/ledger/ledger.ts";
+import { openLease, recordApproval, recordedStop, settleLease } from "../../src/runner/ledger/ledger.ts";
+import { LocalLedger, STAGE_STOP_SCOPE } from "../../src/runner/ledger/local.ts";
 import { buildTrialImage, checkImagePin, stateRoot } from "../../src/trial/image.ts";
 import { copyLayers, dockerInstaller, installArms, localInstaller, sentinelLayer, type ArmInstall, type InstallRunner } from "../../src/arms/install.ts";
 import { resolveArms, type ResolvedArms } from "../../src/skill-eval/cli/arms.ts";
@@ -192,7 +194,10 @@ describe.skipIf(!HAS_CLAUDE_CLI || !HAS_CODEX_CLI)("the run loop on a real host'
     for (const l of lines) expect([l.parse, l.provider_stop]).toEqual(["verdict", { class: "natural", signal: "completed", refusal_part: false }]);
     const judged = h.upstream.filter((u) => JSON.stringify(u.body).includes("You are grading one answer"));
     expect(judged).toHaveLength(3);
-    for (const u of judged) expect([Object.keys(u.body).sort(), u.body.input.length, u.body.input[0].content.length, u.body.stream ?? false, u.body.reasoning]).toEqual([["input", "max_output_tokens", "model", "prompt_cache_key", "reasoning", "service_tier", "store"], 1, 2, false, { effort: JUDGE_REASONING_EFFORT }]);
+    for (const u of judged) expect([Object.keys(u.body).sort(), u.body.input.length, u.body.input[0].content.length, u.body.stream ?? false, u.body.reasoning]).toEqual([["input", "max_output_tokens", "model", "prompt_cache_key", "reasoning", "service_tier", "store", "text"], 1, 2, false, { effort: JUDGE_REASONING_EFFORT }]);
+    // The judge asks for one JSON object in the provider's JSON mode, under an explicit output cap that leaves room for one retry.
+    for (const u of judged) expect([u.body.max_output_tokens, u.body.text.format.type, u.body.text.format.strict, u.body.text.format.schema.required]).toEqual([JUDGE_MAX_OUTPUT_TOKENS, "json_schema", true, ["verdict", "reason", "evidence_quotes", "criteria"]]);
+    for (const p of prompts) expect(p).toContain('{"verdict": "pass" | "fail" | "cant_tell"');
     expect(new Set(judged.map((u) => u.body.prompt_cache_key)).size).toBe(1);
     for (const l of lines) expect(existsSync(join(l.dir, "host"))).toBe(false);
     expect(run.input.stops).toEqual([]);
@@ -210,10 +215,100 @@ describe.skipIf(!HAS_CLAUDE_CLI || !HAS_CODEX_CLI)("the run loop on a real host'
     expect(malformed.run.input.records.map((r) => r.judge)).toEqual(["unknown", "unknown", "unknown"]);
     const malformedLines = readFileSync(join(malformed.root, "out", "adjudication.ndjson"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
     for (const l of malformedLines) expect([l.judgment, l.parse, l.provider_stop.class]).toEqual(["unknown", "malformed", "natural"]);
-    expect(prompts).toHaveLength(3);
+    // Each malformed reply gets one metered retry, so the judge is asked twice per run and no more.
+    expect(prompts).toHaveLength(6);
+    expect(prompts.filter((p) => p.includes("Your reply could not be read"))).toHaveLength(3);
+    for (const l of malformedLines) expect([l.format, l.verdict, l.attempts]).toEqual(["dropped", null, 2]);
+    expect(malformed.run.input.records.map((r) => [r.outcome_state, r.judge_detail?.format, r.judge_detail?.attempts])).toEqual(Array(3).fill(["incomplete:judge_format", "dropped", 2]));
+    expect([malformed.run.judge_format_drops, malformed.run.stop_subcodes]).toEqual([3, { "incomplete:judge_format": 3 }]);
     const journal = join(down.root, "out", "cells.ndjson");
     expect(existsSync(journal) ? readFileSync(journal, "utf8").trim() : "").toBe("");
     expect(decide(down.run.input, DEFAULT_OPTIONS).reasons).toContain("JUDGE_UNAVAILABLE hello");
+  }, 300_000);
+
+  // Value: protects=a session that crosses its session output cap ends as output_cap, never as a ledger cap stop: the record, the journal and the trial's own trial.json all carry incomplete:output_cap, the caps, the tokens counted and the cost, and the run goes on; fails_when=the stop reads as CAP_STOP or a timeout, the on-disk receipt lacks the caps or the cost, or one stopped session stops the run; why_new=per-session output caps; seam=HostRunInput.outputCaps through the metering proxy and the real Claude Code adapter; no_claim=a live provider's token counts
+  test("a session that crosses its session output cap ends incomplete:output_cap, in the record, the journal and trial.json, and is no cap stop", async () => {
+    const caps = { max_output_tokens: 16_384, session_output_cap: 120 };
+    // The fake upstream reports 50 output tokens a call, so a task of three tool calls and an answer crosses 120 before it answers.
+    const chatty: Script = (turn) => {
+      if (!firstUser(turn.body).includes("Say hello")) return claudeModel(turn);
+      for (const id of ["toolu_one", "toolu_two", "toolu_three"]) if (!turn.results.has(id)) return [{ type: "tool_use", id, name: "Bash", input: { command: "echo " + id, description: "Echo" } }];
+      return [{ type: "text", text: "HELLO from the task." }];
+    };
+    const { run, root } = await runHost("claude", { script: chatty, extra: { outputCaps: { [MODELS.claude]: caps } } });
+    expect(run.calibrationFailures).toEqual([]);
+    expect(run.input.records.map((r) => [r.arm, r.termination, r.outcome_state])).toEqual(["before", "after", "none"].map((arm) => [arm, { kind: "output_cap" }, "incomplete:output_cap"]));
+    for (const r of run.input.records) {
+      expect(r.output_caps).toMatchObject(caps);
+      expect(r.output_caps!.output_tokens).toBeGreaterThanOrEqual(caps.session_output_cap);
+      expect(r.cost_micros).toBeGreaterThan(0);
+    }
+    expect([run.stopped, run.input.stops.filter((s) => s.code === "CAP_STOP"), run.stop_subcodes]).toEqual([false, [], { "incomplete:output_cap": 3 }]);
+    const journal = readFileSync(join(root, "out", "cells.ndjson"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    expect(journal.map((l) => [l.record.termination.kind, l.record.outcome_state, l.record.output_caps.session_output_cap])).toEqual(Array(3).fill(["output_cap", "incomplete:output_cap", 120]));
+    // The trial's own receipt on disk says the same as the journal: the final state, the caps and the cost.
+    const receipts = journal.map((l) => JSON.parse(readFileSync(join(root, "out", "runs", l.cell.model.replaceAll("/", "_"), l.cell.arm, l.cell.task, "r" + l.cell.round + "-t" + l.cell.trial, "trial.json"), "utf8")).record);
+    expect(receipts.map((r) => [r.outcome_state, r.output_caps, r.cost_micros])).toEqual(journal.map((l) => ["incomplete:output_cap", l.record.output_caps, l.record.cost_micros]));
+    // Every arm session's record carries what its meter counted: here no lost call, and no allowance stop, since a session cap stop is neither.
+    expect(run.input.records.map((r) => r.meter_stops)).toEqual(Array(3).fill({ unknown_calls: 0, allowance_stops: 0 }));
+    expect(receipts.map((r) => r.meter_stops)).toEqual(Array(3).fill({ unknown_calls: 0, allowance_stops: 0 }));
+    // A model with no caps runs the same task to its answer, and its record carries no output_caps.
+    const free = await runHost("claude", { script: chatty });
+    expect(free.run.input.records.map((r) => [r.termination.kind, r.output_caps, r.outcome_state])).toEqual(Array(3).fill(["completed", undefined, "pass"]));
+    expect(free.run.stop_subcodes).toEqual({});
+  }, 300_000);
+
+  // Value: protects=a judge reply the provider marks as a refusal is recorded as unknown, never as a format drop: one request, no retry, no judge_detail, no diagnostics file, no incomplete:judge_format, and judge_format_drops stays the count of records that carry a dropped reply; fails_when=a refusal is asked for again, or is counted in judge_format_drops and stop_subcodes as if the judge had written bad JSON; why_new=the format retry and drop used to run on any reply that did not read; seam=runOnHost's adjudication through the metering proxy with a refusal part in the judge's reply; no_claim=how often a live judge refuses
+  test("a judge reply the provider marks refused is unknown with no retry, and is not a format drop", async () => {
+    const prompts: string[] = [];
+    const judge: ResponsesScript = (turn) => {
+      const prompt = firstUser(turn.body);
+      if (!prompt.includes("You are grading one answer")) return codexModel(turn);
+      prompts.push(prompt);
+      return [{ type: "refusal", text: "I can't help with grading this." }];
+    };
+    const { run, root } = await runHost("claude", { judge: true, responses: judge });
+    expect(prompts).toHaveLength(3);
+    expect(run.input.records.map((r) => [r.judge, r.judge_detail, r.outcome_state ?? null])).toEqual(Array(3).fill(["unknown", undefined, null]));
+    expect([run.judge_format_drops, run.stop_subcodes, run.input.stops]).toEqual([0, {}, []]);
+    expect(existsSync(join(root, "out", "diagnostics"))).toBe(false);
+    const lines = readFileSync(join(root, "out", "adjudication.ndjson"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    expect(lines.map((l) => [l.judgment, l.parse, l.format, l.attempts, l.provider_stop])).toEqual(Array(3).fill(["unknown", "empty", null, 1, { class: "refusal", signal: "completed", refusal_part: true }]));
+
+    // The provider's stop outranks the text: a refused reply that still holds a readable pass is unknown, not a pass.
+    const both: ResponsesScript = (turn) => (firstUser(turn.body).includes("You are grading one answer") ? [{ type: "message", text: JSON.stringify({ verdict: "pass", reason: "It greets the user.", evidence_quotes: [], criteria: [] }) }, { type: "refusal", text: "I can't help with grading this." }] : codexModel(turn));
+    const kept = await runHost("claude", { judge: true, responses: both });
+    expect(kept.run.input.records.map((r) => [r.judge, r.judge_detail, r.outcome_state ?? null])).toEqual(Array(3).fill(["unknown", undefined, null]));
+    expect([kept.run.judge_format_drops, kept.run.stop_subcodes]).toEqual([0, {}]);
+    const keptLines = readFileSync(join(kept.root, "out", "adjudication.ndjson"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    expect(keptLines.map((l) => [l.judgment, l.parse, l.format, l.verdict, l.provider_stop.class])).toEqual(Array(3).fill(["unknown", "malformed", null, null, "refusal"]));
+  }, 300_000);
+
+  // Value: protects=a dropped judgment's raw reply is kept only in a private diagnostics file (0600, in a 0700 folder, redacted and cut), and nothing the judge wrote reaches the adjudication journal, the cell journal or the mirror; fails_when=judge text lands in a public sink, or the diagnostics file is readable by others or mirrored; why_new=the structured judge's retry and drop; seam=runOnHost's adjudication and mirrorRun; no_claim=other tools that copy the output folder whole
+  test("a dropped judgment keeps the judge's reply in a private diagnostics file and in no public sink", async () => {
+    const PLANTED = "sealed-judge-words-41c7";
+    const judge: ResponsesScript = (turn) => (firstUser(turn.body).includes("You are grading one answer") ? [{ type: "message", text: "Not JSON: " + PLANTED }] : codexModel(turn));
+    const { run, root } = await runHost("claude", { judge: true, responses: judge });
+    const out = join(root, "out");
+    expect([run.judge_format_drops, run.stop_subcodes]).toEqual([3, { "incomplete:judge_format": 3 }]);
+    const folder = join(out, "diagnostics", "judge-format");
+    const files = readdirSync(folder);
+    expect(files).toHaveLength(3);
+    expect(statSync(folder).mode & 0o777).toBe(0o700);
+    for (const f of files) {
+      expect(statSync(join(folder, f)).mode & 0o777).toBe(0o600);
+      expect(readFileSync(join(folder, f), "utf8")).toContain(PLANTED);
+    }
+    for (const r of run.input.records) {
+      expect(r.judge_detail?.snippet).toMatch(/^diagnostics\/judge-format\/[0-9a-f-]+\.json$/);
+      expect(JSON.stringify({ ...r, turns: [] })).not.toContain(PLANTED);
+    }
+    expect(readFileSync(join(out, "adjudication.ndjson"), "utf8")).not.toContain(PLANTED);
+    expect(JSON.stringify(readFileSync(join(out, "cells.ndjson"), "utf8").trim().split("\n").map((l) => ({ ...JSON.parse(l).record, turns: [] })))).not.toContain(PLANTED);
+    const dest = join(root, "mirror");
+    const mirrored = mirrorRun(out, dest);
+    expect(existsSync(join(dest, "diagnostics"))).toBe(false);
+    for (const file of mirrored) expect([file, readFileSync(file, "utf8").includes(PLANTED), readFileSync(file, "utf8").includes("judge-format/")]).toEqual([file, false, false]);
   }, 300_000);
 
   // Value: protects=--resume reuses every journaled session whose key still matches and spends nothing on it; a changed key stops with E_CACHE_STALE naming the changed part before any session runs; --repair reruns exactly the stale cells and journals them; fails_when=resume reruns a finished cell, runs over a changed key, or repair skips a stale cell; why_new=U10 done criterion (stale-cache conformance, --resume and --repair); seam=runOnHost's reuse and staleParts, readJournal, cells.ndjson; no_claim=the CLI's proxy recovery order, which recoverRun's own tests cover
@@ -291,8 +386,9 @@ describe.skipIf(!HAS_CLAUDE_CLI || !HAS_CODEX_CLI)("the run loop on a real host'
     const responses: ResponsesScript = (turn) => {
       if (!JSON.stringify(turn.body.input).includes("You are grading one answer")) return codexModel(turn);
       judged.push(turn.body);
-      return [{ type: "message", text: "VERDICT: done" }];
+      return [{ type: "message", text: "VERDICT: " + ruling }];
     };
+    let ruling = "done";
     const root = mkdtempSync(join(tmpdir(), "gse-runhost-"));
     const tasks = join(root, "tasks");
     const sidecar = (rubric: string) => {
@@ -335,9 +431,16 @@ describe.skipIf(!HAS_CLAUDE_CLI || !HAS_CODEX_CLI)("the run loop on a real host'
     const lines = readFileSync(join(out, "adjudication.ndjson"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
     expect(lines.slice(-3).map((l) => [l.judge_model, l.judgment])).toEqual(Array(3).fill(["gpt-6-astra", "done"]));
 
+    // Under the new rubric the judge rules the other way: each session's trial.json follows the new judgment, as the journal does.
+    const receipts = () => journal().slice(-3).map((e) => [e.record.judge, JSON.parse(readFileSync(join(out, "runs", e.cell.model.replaceAll("/", "_"), e.cell.arm, e.cell.task, "r" + e.cell.round + "-t" + e.cell.trial, "trial.json"), "utf8")).record.judge]);
+    expect(receipts()).toEqual(Array(3).fill(["done", "done"]));
     sidecar("The answer greets the user by name.");
+    ruling = "not_done";
     const newRubric = await again({ judgeModel: "gpt-6-astra", entries: { hello: { judge: "The answer greets the user by name." } } });
+    ruling = "done";
     expect([newRubric.run.stale, newRubric.sessions, newRubric.judged.length, journal().length]).toEqual([[], 0, 3, 9]);
+    expect(newRubric.run.input.records.map((r) => r.judge)).toEqual(["not_done", "not_done", "not_done"]);
+    expect(receipts()).toEqual(Array(3).fill(["not_done", "not_done"]));
 
     writeFileSync(join(tasks, "fixture.txt"), "second\n");
     const fixture = await again({ judgeModel: "gpt-6-astra", entries: { hello: { judge: "The answer greets the user by name." } } });
@@ -380,6 +483,17 @@ describe.skipIf(!HAS_CLAUDE_CLI || !HAS_CODEX_CLI)("the run loop on a real host'
     const inits = readdirSync(join(root, "out"), { recursive: true }).map(String).filter((p) => p.endsWith("host/init.json")).map((p) => JSON.parse(readFileSync(join(root, "out", p), "utf8")));
     expect(inits.length).toBeGreaterThan(3);
     expect(inits.every((i) => i.reasoning_effort === "low" && i.argv.includes('model_reasoning_effort="low"'))).toBe(true);
+  }, 300_000);
+
+  // Value: protects=a session's meter counts cover both of its slots: when the persona's slot runs out of allowance, the arm's record carries that allowance stop and files as budget_exhausted; fails_when=only the arm slot's counts are kept, so a persona's spent allowance reads as a sandbox error; why_new=meter_stops was read from the arm's slot alone; seam=runOnHost with the persona's slot bound at an allowance no call fits; no_claim=a persona's lost send, which the proxy tests count
+  test("a persona slot that runs out of allowance is counted on the arm's record, which files as budget_exhausted", async () => {
+    const { run } = await runHost("claude", {
+      persona: true, script: personaModel, responses: personaResponses,
+      rigOf: (h, arms) => ({ ...rig(h, "claude", arms), bind: async (request) => h.proxy.bind(request.cell.task === "hello-usersim" ? { ...request, allowance_micros: 1 } : request) }),
+    });
+    expect(run.calibrationFailures).toEqual([]);
+    expect(run.input.records.map((r) => [r.arm, r.termination, r.meter_stops, r.outcome_state])).toEqual(["before", "after", "none"].map((arm) => [arm, { kind: "missing", code: "E_ALLOWANCE" }, { unknown_calls: 0, allowance_stops: 1 }, "budget_exhausted"]));
+    expect(run.stop_subcodes).toEqual({ budget_exhausted: 3 });
   }, 300_000);
 
   // Value: protects=calibration passes on both hosts against the fake upstream (each skill arm quotes its own sentinel and shows the read, none answers NO-SKILL, the shell output comes back, the user simulator round trip completes on Claude Code), then the trials run in every arm, each metered, and U6's verdict reads them; fails_when=a check passes without its evidence, a session's cost is not metered, or the loop skips an arm; why_new=U10 done criterion (calibration passes on both hosts against the fake upstream); seam=runOnHost, calibrationProbes, judgeCalibration, the adapters; no_claim=a real model, Docker isolation or the egress lock, which the Docker rig covers
@@ -555,6 +669,58 @@ describe.skipIf(!HAS_CODEX_CLI)("--resume through the CLI's run layer, on Codex 
     const loneFlags = parseFlags(argv(["--repair", "x"]), SKILL_EVAL_FLAGS, env);
     const lone = typeof loneFlags === "string" ? loneFlags : resolveCall(loneFlags, env);
     expect(lone).toMatchObject({ code: "E_USAGE", message: expect.stringContaining("give that run's out directory with --resume <out>") });
+  }, 300_000);
+});
+
+describe.skipIf(!HAS_CODEX_CLI)("a stage of a shared budget through the CLI's run layer, on Codex against a fake upstream", () => {
+  // Value: protects=a run that is one stage of a shared budget and stops on its cap leaves the stop in the ledger: its stage's close and the record carry it, and no later stage is admitted; fails_when=a real-host stage stops because its next round does not fit and the budget stays open to another stage, which would retry the cap stop under a new name; why_new=only the fake host recorded a stage's cap stop; seam=runOnRealHost with a rig whose lease is a real stage in a real local ledger; no_claim=the Docker rig's own lease and proxy, which the Docker tier covers
+  test("a stage whose run stops on its cap keeps the stop in its close and in the record, and no later stage is admitted", async () => {
+    const h = harness(() => [], { responses: codexModel });
+    open.push(h);
+    const root = mkdtempSync(join(tmpdir(), "gse-stage-stop-"));
+    const tasks = join(root, "tasks", "tasks.json");
+    mkdirSync(join(root, "tasks"), { recursive: true });
+    writeFileSync(tasks, JSON.stringify([{ id: "hello", prompt: "Say hello.", must: ["hello"] }]));
+    const record = join(root, "record");
+    const item = "stage-stop";
+    recordApproval(record, { action: "init", item, cap_micros: 25_000_000, quotes: [{ words: "keyless test, no model call", by: "tests/adapters", source: "tests/adapters/run-host.test.ts" }], admission: "warn" });
+    const ledger = join(root, "ledger.sqlite");
+    const env = { OPENAI_API_KEY: "fake-openai-value" };
+    const parsed = parseFlags(["--arms", "before=" + armDir(root, "before") + ",after=" + armDir(root, "after") + ",none", "--tasks", tasks, "--host", "codex", "--model", MODELS.codex, "--trials", "1", "--spend-cap", "0.01", "--item", item, "--stage", "smoke", "--ledger", ledger, "--ledger-record", record, "--isolation", "docker", "--no-noise-floor", "--out", join(root, "out")], SKILL_EVAL_FLAGS, env);
+    if (typeof parsed === "string") throw new Error(parsed);
+    const call = resolveCall(parsed, env);
+    if ("code" in call) throw new Error(call.code + " " + call.message);
+    const report = preflight(call, { env, dryRun: true, host: () => null });
+    const held = LocalLedger.open(ledger);
+    const stage = openLease(record, held, { item, run_id: call.runId, stage: "smoke", amount_micros: call.spendCap! });
+    const budget = stage.lease_id.slice(0, stage.lease_id.lastIndexOf("+"));
+    const io = collect();
+    const closes: unknown[] = [];
+    const code = await runOnRealHost(call, report, io, env, false, (c, o) => ({
+      ...rig(h, "codex", c.arms.arms, { nonce: o.nonce }),
+      recovery: { lease_id: stage.lease_id, proxy_container: "none", journal: join(root, "journal.ndjson") },
+      close: async (o) => {
+        closes.push(o);
+        const close = settleLease(record, held, stage.lease_id, undefined, o?.cap_stop);
+        return { committed: close.spent_micros, unknown: 0, lease_id: stage.lease_id };
+      },
+    }));
+    expect(code).toBe(2);
+    expect(io.text().out).toContain("STOP: reason=budget_exhausted");
+    expect(io.text().out).toContain("reasons: NOT_MEASURABLE 0 informative tasks, CAP_STOP");
+    expect(h.upstream.filter((u) => JSON.stringify(u.body).includes("Say hello.")).length).toBe(0);
+    // The stop rides the one close that settles the stage: there is no second ledger write that could fail and skip the teardown.
+    expect(closes).toEqual([{ cap_stop: STAGE_STOP_SCOPE }]);
+    expect(held.stages(budget).map((s) => [s.stage, s.state, s.close?.cap_stop])).toEqual([["smoke", "settled", STAGE_STOP_SCOPE]]);
+    expect(recordedStop(record, budget)).toBe(STAGE_STOP_SCOPE);
+    let refusal = "admitted";
+    try {
+      openLease(record, held, { item, run_id: "run-pilot", stage: "pilot", amount_micros: 1_000_000 });
+    } catch (error) {
+      refusal = String((error as { code?: string }).code);
+    }
+    expect(refusal).toBe("CAP_STOP");
+    held.close();
   }, 300_000);
 });
 

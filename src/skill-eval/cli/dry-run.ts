@@ -12,10 +12,18 @@
 // request past the threshold at it; at base rates Haiku 5.5's allowance could not hold one 190 KB request. Judges get
 // 200k and 40k per judged run, and the user simulator 80k and 5k per interactive session. The rerun stage can rerun
 // every task in every arm once, so it doubles the agent, judge and user simulator parts.
+//
+// A model whose sessions run under a session output cap above the 32k output allowance (google/gemini-4-neon's default
+// is 80,000) gets a larger output allowance: the cap plus one request's own output cap (sessionAllowance). A session may
+// settle output up to its cap, and the request that reaches it reserves one more request's cap. With the smaller
+// allowance the proxy's allowance refusal would end such a session first, and it would never be filed as
+// incomplete:output_cap.
 import { chatPrice } from "../../runner/pricing/prices.ts";
 import { usd } from "../../runner/ledger/money.ts";
+import { DEFAULT_MAX_OUTPUT_TOKENS } from "../../runner/proxy/metering-proxy.ts";
+import type { OutputCaps } from "../../types.ts";
 import type { Call } from "./call.ts";
-import { providerOf } from "./policy.ts";
+import { outputCapsFor, providerOf } from "./policy.ts";
 
 export interface Allowance {
   input: number;
@@ -23,11 +31,19 @@ export interface Allowance {
 }
 
 export const SESSION_ALLOWANCE: Allowance = { input: 1_600_000, output: 32_000 };
+
+/** An agent session's allowance under its output caps: SESSION_ALLOWANCE, with the output raised to the session output cap plus one request's cap when that cap is above the 32k default (see the header). */
+export function sessionAllowance(caps: OutputCaps): Allowance {
+  if (caps.session_output_cap === null || caps.session_output_cap <= SESSION_ALLOWANCE.output) return SESSION_ALLOWANCE;
+  return { input: SESSION_ALLOWANCE.input, output: caps.session_output_cap + (caps.max_output_tokens ?? DEFAULT_MAX_OUTPUT_TOKENS) };
+}
+
 /**
- * A judge is one request with no tools. The proxy writes its 32,768-token output cap into a request that names none and
- * reserves for it, so the output allowance must cover that cap (a reasoning judge thinks before its one line). The input
- * holds the whole answer (every turn of an interactive task, up to a session's 32,000 output tokens) and the evidence's
- * file lists. Only what the call uses is metered and spent.
+ * A judge is one request with no tools, and at most one more when its first reply fails its format (a metered
+ * format-correction retry on the same slot). Each request names JUDGE_MAX_OUTPUT_TOKENS (src/adapters/judge.ts) as its
+ * output cap, so both reservations fit this output allowance together; a request that named no cap would reserve the
+ * proxy's 32,768 and leave no room for the retry. The input holds the whole answer (every turn of an interactive task,
+ * up to a session's output) and the evidence's file lists. Only what the calls use is metered and spent.
  */
 export const JUDGE_ALLOWANCE: Allowance = { input: 200_000, output: 40_000 };
 export const USERSIM_ALLOWANCE: Allowance = { input: 80_000, output: 5_000 };
@@ -80,15 +96,16 @@ export function allowanceMicros(call: Pick<Call, "policy">, model: string, a: Al
 const describe = (model: string, a: Allowance) => model + ": " + a.input / 1000 + "k input + " + a.output / 1000 + "k output tokens at list price";
 
 /** The worst case in parts. With --calibrate it holds only the calibration sessions, and `round` is all of them. */
-export function plan(call: Pick<Call, "policy" | "models" | "arms" | "trials" | "parallel" | "timeoutS" | "judgeModel" | "usersimModel"> & Partial<Pick<Call, "calibrate">>, tasks: readonly PlanTask[]): Plan {
+export function plan(call: Pick<Call, "policy" | "models" | "arms" | "trials" | "parallel" | "timeoutS" | "judgeModel" | "usersimModel"> & Partial<Pick<Call, "calibrate" | "maxOutputTokens" | "sessionOutputCap">>, tasks: readonly PlanTask[]): Plan {
   const arms = call.arms.arms.map((a) => a.name);
   const perModel = call.calibrate ? 0 : arms.length * tasks.length * call.trials;
   const parts: Part[] = [];
   const add = (name: string, sessions: number, each: number | null, detail: string) => parts.push({ name, sessions, each, total: each === null ? null : each * sessions, detail });
+  const sessionOf = (model: string) => sessionAllowance(outputCapsFor(model, call));
   for (const model of call.models) {
-    const each = allowanceMicros(call, model, SESSION_ALLOWANCE);
+    const each = allowanceMicros(call, model, sessionOf(model));
     if (!call.calibrate) {
-      add("sessions " + model, perModel, each, describe(model, SESSION_ALLOWANCE));
+      add("sessions " + model, perModel, each, describe(model, sessionOf(model)));
       add("rerun stage " + model, perModel, each, "up to every task in every arm once more, if a task goes red in round 1");
     }
     const calibration = arms.length + 3 + (call.arms.base ? 1 : 0) + (tasks.some((t) => t.interactive) ? 1 : 0);
@@ -102,7 +119,7 @@ export function plan(call: Pick<Call, "policy" | "models" | "arms" | "trials" | 
   }
   const totals = parts.map((p) => p.total);
   const total = totals.includes(null) ? null : (totals as number[]).reduce((s, x) => s + x, 0);
-  const roundParts = call.models.map((m) => allowanceMicros(call, m, SESSION_ALLOWANCE));
+  const roundParts = call.models.map((m) => allowanceMicros(call, m, sessionOf(m)));
   const taskSeconds = call.calibrate ? 0 : tasks.reduce((s, t) => s + t.timeout_s, 0) * arms.length * call.trials * 2;
   const calibrationSeconds = parts.filter((p) => p.name.startsWith("calibration ")).reduce((s, p) => s + p.sessions, 0) * call.timeoutS;
   const longest = call.calibrate ? call.timeoutS : Math.max(call.timeoutS, ...tasks.map((t) => t.timeout_s));

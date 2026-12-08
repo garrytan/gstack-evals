@@ -8,15 +8,16 @@
 //   proxy's own fields, the journal holds one tool_removed line naming both, and the call's request line carries its
 //   request_id. The same web_search keeps today's refusal from the session's own model, from a slot that names no voice and
 //   on a proxy without removeVoiceWebSearch, and a web_fetch beside it is still refused.
-// - carbonRoutePreflight: a Carbon judge request goes out pinned to google-vertex with max_price at the shared Carbon row's
-//   $2 and $10, and reserves and settles at the row even when OpenRouter reports a lower cost. The pilot ran this check
-//   against a $4 and $20 row (Carbon's announced 2026-12-01 rate); the eval has closed, so it now holds the shared row.
+// - carbonRoutePreflight: a Carbon judge request goes out pinned to google-vertex with max_price at the rates of the
+//   shared Carbon row in force when it runs, and reserves and settles at that row even when OpenRouter reports a lower
+//   cost. The eval has closed, so the check follows the shared row and its dated schedule and names no rate of its own:
+//   $2 and $10 before 2026-12-08T00:00:00Z, $4 and $20 from then on.
 // Run: bun src/trial/review/proxy-preflight.ts. It prints both reports as JSON and exits 0 when every check passes, else
 // 2 with an E_RM_PROXY_PREFLIGHT line naming each failed check.
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { chatPrice, OPENROUTER_MODELS, openRouterRouting, priceRequest, removeWebSearchTools, reservationMicros } from "../../runner/pricing/prices.ts";
+import { chatPrice, openRouterRouting, priceRequest, removeWebSearchTools, reservationMicros } from "../../runner/pricing/prices.ts";
 import { MeteringProxy, type BindRequest } from "../../runner/proxy/metering-proxy.ts";
 import type { CallOutcome, CellAttempt, LedgerReply, Reservation, ReservationLedger } from "../../types.ts";
 
@@ -26,8 +27,8 @@ export const VOICE = "openai:gpt-6.2-sol";
 export const CARBON = "google/gemini-4-carbon";
 /** The tool gstack's web_search "cached" stands for, in the Responses shape: hosted web search without live access. */
 export const PLANTED_WEB_SEARCH = { type: "web_search", external_web_access: false };
-/** Carbon's routing from the shared price row: google-vertex only, max_price at the row's rates and image price. */
-export const CARBON_ROUTING = openRouterRouting(OPENROUTER_MODELS[CARBON]!);
+/** Carbon's routing from the shared price row in force at `at`: google-vertex only, max_price at the row's rates and image price. */
+export const carbonRouting = (at: Date = new Date()) => openRouterRouting(chatPrice("openrouter:" + CARBON, at)!);
 
 export interface Check {
   name: string;
@@ -180,8 +181,12 @@ export const carbonJudgeRequest = () => ({ model: CARBON, max_tokens: 16_000, me
 
 export async function carbonRoutePreflight(): Promise<PreflightReport> {
   const checks: Check[] = [];
-  const row = chatPrice("openrouter:" + CARBON);
-  checks.push(check("the Carbon row holds the shared rate, pinned to google-vertex", !!row && row.input === 2 && row.output === 10 && row.cache_read === 0.1 && row.cache_write === 0.1875 && same(row.providers, ["google-vertex"]) && row.image === 0.000002, JSON.stringify(row ?? null)));
+  const at = new Date();
+  const row = chatPrice("openrouter:" + CARBON, at);
+  const priced = (n: number | undefined): n is number => typeof n === "number" && n > 0;
+  checks.push(check("the Carbon row in force holds every rate, pinned to google-vertex", !!row && priced(row.input) && priced(row.output) && priced(row.cache_read) && priced(row.cache_write) && priced(row.image) && same(row.providers, ["google-vertex"]), JSON.stringify(row ?? null)));
+  if (!row) return { preflight: "carbon-route", ok: false, checks };
+  const rates = "$" + row.input + " input and $" + row.output + " output";
   const usage = { prompt_tokens: 10_000, completion_tokens: 2_000, cost: 0.02 };
   const answer = () => new Response(JSON.stringify({ id: "gen-preflight", model: CARBON, provider: "Google", choices: [{ index: 0, message: { role: "assistant", content: "1: names the bug" }, finish_reason: "stop" }], usage }), { headers: { "content-type": "application/json", "x-generation-id": "gen-preflight" } });
   await withProxy(answer, false, async (rig) => {
@@ -189,11 +194,11 @@ export async function carbonRoutePreflight(): Promise<PreflightReport> {
     const res = await rig.call(judge, "/openrouter/v1/chat/completions", carbonJudgeRequest());
     await res.text();
     const out = rig.sent[0]?.body;
-    checks.push(check("the judge request goes out pinned to google-vertex with max_price at $2 and $10", res.status === 200 && same(out?.provider, CARBON_ROUTING), "status " + res.status + ", provider " + JSON.stringify(out?.provider ?? null)));
+    checks.push(check("the judge request goes out pinned to google-vertex with max_price at the row in force", res.status === 200 && same(out?.provider, carbonRouting(at)), "status " + res.status + ", row " + rates + ", provider " + JSON.stringify(out?.provider ?? null)));
     const reservation = [...rig.ledger.reservations.values()][0];
     const price = out ? priceRequest("openrouter", out, 16_000, "/v1/chat/completions") : null;
-    checks.push(check("it reserves at $2 input and $10 output", !!price && price.input === 2 && price.output === 10 && reservation?.max_micros === reservationMicros(price), "reserved " + (reservation?.max_micros ?? "nothing") + " micros"));
-    const settled = 10_000 * 2 + 2_000 * 10;
+    checks.push(check("it reserves at the row in force", !!price && price.input === row.input && price.output === row.output && reservation?.max_micros === reservationMicros(price), "reserved " + (reservation?.max_micros ?? "nothing") + " micros at " + rates));
+    const settled = usage.prompt_tokens * row.input + usage.completion_tokens * row.output;
     checks.push(check("it settles at the row even when OpenRouter reports a lower cost", reservation?.state === "settled" && reservation.spent_micros === settled, "settled " + (reservation?.spent_micros ?? "nothing") + " micros, expected " + settled + "; OpenRouter reported " + usage.cost * 1e6));
   });
   return { preflight: "carbon-route", ok: checks.every((c) => c.ok), checks };

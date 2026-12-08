@@ -13,7 +13,7 @@ import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { reconcileJournal, type RetryBudget } from "../runner/proxy/metering-proxy.ts";
+import { journalCapStops, reconcileJournal, type RetryBudget } from "../runner/proxy/metering-proxy.ts";
 import type { ReservationLedger } from "../types.ts";
 import { dockerEnvArgs, trialEnv } from "./env.ts";
 import type { ProxyConfig } from "./proxy-entry.ts";
@@ -121,10 +121,10 @@ export function startProxyContainer(opts: { image: string; net: TrialNetwork; di
   return handle;
 }
 
-/** Resume's recovery, in the only safe order: stop the proxy, reconcile its journal, then settle the lease. */
-export async function recoverRun<T>(opts: { stopProxy: () => void | Promise<void>; journal: string; ledger: ReservationLedger; settle: () => T | Promise<T> }): Promise<{ reconciled: Awaited<ReturnType<typeof reconcileJournal>>; settled: T }> {
+/** Resume's recovery, in the only safe order: stop the proxy, reconcile its journal, then settle the lease. settle is given the leases the live proxy journaled a cap stop for (journalCapStops), so such a lease settles with that stop. */
+export async function recoverRun<T>(opts: { stopProxy: () => void | Promise<void>; journal: string; ledger: ReservationLedger; settle: (journaled: { cap_stops: string[] }) => T | Promise<T> }): Promise<{ reconciled: Awaited<ReturnType<typeof reconcileJournal>>; settled: T }> {
   await opts.stopProxy();
   const reconciled = await reconcileJournal(opts.journal, opts.ledger);
-  const settled = await opts.settle();
+  const settled = await opts.settle({ cap_stops: journalCapStops(opts.journal) });
   return { reconciled, settled };
 }

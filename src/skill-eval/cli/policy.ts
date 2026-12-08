@@ -24,6 +24,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { REPO_ROOT } from "../../cli.ts";
 import { routable } from "../../runner/proxy/metering-proxy.ts";
+import type { OutputCaps } from "../../types.ts";
 
 export const ROLES = ["subject", "judge", "adjudicator", "usersim"] as const;
 export type Role = (typeof ROLES)[number];
@@ -124,6 +125,28 @@ export function modelProblem(loaded: LoadedPolicy, model: string, role: Role, op
 }
 
 export const providerOf = (loaded: LoadedPolicy, model: string): PolicyProvider | null => loaded.policy.models[model]?.provider ?? null;
+
+/**
+ * Default output caps by model, kept in code and not in the policy file, whose bytes are pinned by locks. A model listed
+ * here runs each session under both caps unless the call gives its own (--max-output-tokens, --session-output-cap); a
+ * model not listed runs under none, as before.
+ *
+ * google/gemini-4-neon: its sessions ran to several times another frontier model's output when nothing capped its
+ * reasoning. 28,672 per request stays above the 16,384 floor under which it can answer 200 with no content, and 80,000
+ * per session ends a runaway session without cutting an ordinary one.
+ */
+export const OUTPUT_CAP_DEFAULTS: Readonly<Record<string, Readonly<{ max_output_tokens: number; session_output_cap: number }>>> = {
+  "google/gemini-4-neon": { max_output_tokens: 28_672, session_output_cap: 80_000 },
+};
+
+/** The output caps a model's sessions run under: each of the call's own values where it gives one, else the model's default, else null (no cap). */
+export function outputCapsFor(model: string, given: { maxOutputTokens?: number | null; sessionOutputCap?: number | null } = {}): OutputCaps {
+  const defaults = Object.hasOwn(OUTPUT_CAP_DEFAULTS, model) ? OUTPUT_CAP_DEFAULTS[model]! : null;
+  return { max_output_tokens: given.maxOutputTokens ?? defaults?.max_output_tokens ?? null, session_output_cap: given.sessionOutputCap ?? defaults?.session_output_cap ?? null };
+}
+
+/** True when a session runs under at least one cap. */
+export const hasOutputCaps = (caps: OutputCaps): boolean => caps.max_output_tokens !== null || caps.session_output_cap !== null;
 
 /** The model family the judge rule compares: the provider for direct routes (anthropic, openai), and the upstream lab prefix for OpenRouter routes (google/gemini-4-neon and google/gemini-4-carbon are both google, openai/gpt-6.1-sol is openai, x-ai/grok-4.7 is x-ai, particle-ai/particle-1 is particle-ai). */
 export const familyOf = (loaded: LoadedPolicy, model: string): string | null => {

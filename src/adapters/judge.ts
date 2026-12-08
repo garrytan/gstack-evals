@@ -3,6 +3,17 @@
 // command, read a file or open a skill: it can only answer from the prompt it is sent. The request leaves from the
 // judge's own container on the trial network, which holds no skill and no copy of the agent's work, through its own
 // proxy slot; the proxy writes the cell's output cap into it and meters it like any session.
+//
+// With a format (JudgeFormat), the driver checks the reply and may send again, on the same slot and so under the same
+// allowance and the same ledger lease:
+// - The contract's JSON Schema goes out as the provider's native JSON mode. A provider that answers 400 naming JSON
+//   mode (JSON_MODE_REFUSAL), with no proxy refusal in the body, gets the same request once more without it (a 4xx
+//   settles at $0). When that second request returns an answer (a body that reads and is no provider error), the model
+//   is sent without JSON mode for the rest of the process. Any other 400 is the provider's error and ends the session.
+// - A 200 reply whose format the check refuses gets one metered retry: the same prompt with the correction after it.
+//   Nothing else is retried: a timeout, a provider error (a 200 whose body is the provider's error included), a
+//   refused or filtered reply, a cap stop and a send with no recorded outcome end the session as they always did. If
+//   the retry itself cannot run, its termination stands, so a judge that could not answer is unavailable, not dropped.
 import { createHash } from "node:crypto";
 import { chatPrice, openRouterRouting, type Provider } from "../runner/pricing/prices.ts";
 import type { AgentDriver, AgentOutcome } from "../trial/trial.ts";
@@ -20,19 +31,51 @@ export const JUDGE_ROUTE: Record<Provider, string> = { anthropic: "/v1/messages"
 export const JUDGE_REASONING_EFFORT = "medium";
 
 /**
+ * The output cap a skill-eval judge request names. A request that named none would reserve the proxy's 32,768 tokens,
+ * and a second one would not fit the judge's allowance (JUDGE_ALLOWANCE's 40,000 output tokens, src/skill-eval/cli/
+ * dry-run.ts). At 8,192 the first request and its one format-correction retry fit together, with room for a reasoning
+ * judge to think before its one JSON object.
+ */
+export const JUDGE_MAX_OUTPUT_TOKENS = 8192;
+
+/** What judgeDriver checks a reply against, and how it asks again (src/grade/adjudicate.ts builds one). */
+export interface JudgeFormat {
+  /** The reply's format fault, or null when it reads. */
+  check: (reply: string) => string | null;
+  /** The text that follows the prompt in the one retry, for the fault. */
+  correction: (error: string) => string;
+  /** The contract's JSON Schema, sent as the provider's native JSON mode. */
+  schema?: { name: string; schema: Record<string, unknown> };
+}
+
+/** provider:model ids that refused a JSON-mode request in this process and then answered the same prompt without it; they are sent without it from then on. */
+const jsonModeRejected = new Set<string>();
+/**
+ * What a 400 must name for it to be a refusal of JSON mode itself: the field that asks for it, or the feature. Any
+ * other 400 (a prompt too long for the context, a bad model id) is the provider's error and is neither sent again nor
+ * held against the model.
+ */
+export const JSON_MODE_REFUSAL = /response_format|output_config|json_schema|text\.format|structured[ _-]?outputs?/i;
+/** For tests: forgets which models refused JSON mode. */
+export const resetJsonModeRejections = (): void => jsonModeRejected.clear();
+
+/**
  * The request body: the model and one user message, and no tools, tool choice or system prompt; with maxOutputTokens, the
  * output cap a smaller request asks for; with effort, reasoning.effort on OpenAI requests. With cachePrefix, the start of
  * a prompt that other requests share, the message is two text blocks that join to the same prompt: on Anthropic the first
  * carries a 5-minute cache_control marker, and on OpenAI, which caches on its own, the request names the prefix's hash as
- * its prompt_cache_key. OpenRouter's message stays one string.
+ * its prompt_cache_key. OpenRouter's message stays one string. With jsonSchema, the request asks for the provider's
+ * native JSON mode under that schema: output_config.format on Anthropic, text.format on OpenAI's Responses route and
+ * response_format on OpenRouter's chat route. Without it the body is what it always was.
  */
-export function judgeRequest(provider: Provider, model: string, prompt: string, maxOutputTokens?: number, effort?: string, cachePrefix?: string): Record<string, unknown> {
+export function judgeRequest(provider: Provider, model: string, prompt: string, maxOutputTokens?: number, effort?: string, cachePrefix?: string, jsonSchema?: { name: string; schema: Record<string, unknown> }): Record<string, unknown> {
   const split = cachePrefix && provider !== "openrouter" && prompt.length > cachePrefix.length && prompt.startsWith(cachePrefix);
   const blocks = (type: string) => [{ type, text: cachePrefix!, ...(provider === "anthropic" ? { cache_control: { type: "ephemeral" } } : {}) }, { type, text: prompt.slice(cachePrefix!.length) }];
   const messages = [{ role: "user", content: split ? blocks(provider === "openai" ? "input_text" : "text") : prompt }];
   const cap = maxOutputTokens === undefined ? {} : { [provider === "openai" ? "max_output_tokens" : "max_tokens"]: maxOutputTokens };
-  if (provider === "anthropic" || provider === "openrouter") return { model, messages, ...cap };
-  return { model, input: messages, store: false, ...cap, ...(effort === undefined ? {} : { reasoning: { effort } }), ...(split ? { prompt_cache_key: createHash("sha256").update(cachePrefix!).digest("hex").slice(0, 32) } : {}) };
+  if (provider === "anthropic") return { model, messages, ...cap, ...(jsonSchema ? { output_config: { format: { type: "json_schema", schema: jsonSchema.schema } } } : {}) };
+  if (provider === "openrouter") return { model, messages, ...cap, ...(jsonSchema ? { response_format: { type: "json_schema", json_schema: { name: jsonSchema.name, strict: true, schema: jsonSchema.schema } } } : {}) };
+  return { model, input: messages, store: false, ...cap, ...(effort === undefined ? {} : { reasoning: { effort } }), ...(split ? { prompt_cache_key: createHash("sha256").update(cachePrefix!).digest("hex").slice(0, 32) } : {}), ...(jsonSchema ? { text: { format: { type: "json_schema", name: jsonSchema.name, strict: true, schema: jsonSchema.schema } } } : {}) };
 }
 
 /**
@@ -85,11 +128,13 @@ export function judgeCacheKey(k: JudgeCacheInput): string {
   return createHash("sha256").update(JSON.stringify(["judge-cache-v1", k.output_digest, k.judge_model, k.rubric_sha256, k.effort, k.max_tokens])).digest("hex");
 }
 
-/** The text of the model's answer in the provider's response shape. */
+/** The text of the model's answer in the provider's response shape: always a string. Chat content sent as a list of parts gives its text parts joined; content that is neither text nor parts gives none. */
 export function judgeAnswer(provider: Provider, body: any): string {
   if (provider === "anthropic") return (body?.content ?? []).filter((b: any) => b?.type === "text").map((b: any) => b.text).join("");
   if (provider === "openai") return (body?.output ?? []).filter((i: any) => i?.type === "message").flatMap((i: any) => i.content ?? []).filter((c: any) => c?.type === "output_text").map((c: any) => c.text).join("");
-  return body?.choices?.[0]?.message?.content ?? "";
+  const content = body?.choices?.[0]?.message?.content;
+  if (typeof content === "string") return content;
+  return Array.isArray(content) ? content.map((part: any) => (typeof part === "string" ? part : part?.type === "text" && typeof part.text === "string" ? part.text : "")).join("") : "";
 }
 
 const ANTHROPIC_STOPS: Record<string, ProviderStop["class"]> = { end_turn: "natural", stop_sequence: "natural", max_tokens: "truncated", model_context_window_exceeded: "truncated", refusal: "refusal", pause_turn: "other", tool_use: "other" };
@@ -134,42 +179,80 @@ export function providerStop(provider: Provider, body: any): ProviderStop {
 const send = (route: string): string =>
   "const r = await fetch((process.env.ANTHROPIC_BASE_URL ?? process.env.OPENAI_BASE_URL) + " + JSON.stringify(route) + ", { method: 'POST', headers: { 'content-type': 'application/json', 'anthropic-version': '2023-06-01', authorization: 'Bearer ' + (process.env.ANTHROPIC_AUTH_TOKEN ?? process.env.OPENAI_API_KEY) }, body: await Bun.stdin.text() }); process.stdout.write(JSON.stringify({ status: r.status, body: await r.text() }));";
 
-export function judgeDriver(o: { provider: Provider; model: string; proxy: { baseUrl: string; slot: string; token: string }; maxOutputTokens?: number; effort?: string; cachePrefix?: string }): AgentDriver {
+export function judgeDriver(o: { provider: Provider; model: string; proxy: { baseUrl: string; slot: string; token: string }; maxOutputTokens?: number; effort?: string; cachePrefix?: string; format?: JudgeFormat }): AgentDriver {
   const base = o.proxy.baseUrl.replace(/\/+$/, "") + "/" + o.proxy.slot + "/" + o.provider;
+  const id = o.provider + ":" + o.model;
   return {
     env: o.provider === "anthropic" ? { ANTHROPIC_BASE_URL: base, ANTHROPIC_AUTH_TOKEN: o.proxy.token } : { OPENAI_BASE_URL: base, OPENAI_API_KEY: o.proxy.token },
     run: async (session, task, timeoutMs) => {
-      const child = session.spawn(["bun", "-e", send(JUDGE_ROUTE[o.provider])]);
-      let out = "";
-      child.stdout?.on("data", (d) => (out += d));
-      const closed = new Promise<boolean>((resolve) => {
-        child.on("close", () => resolve(true));
-        child.on("error", () => resolve(true));
-      });
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const timedOut = new Promise<boolean>((resolve) => (timer = setTimeout(() => resolve(false), timeoutMs)));
-      child.stdin?.end(JSON.stringify(judgeRequest(o.provider, o.model, task.prompt, o.maxOutputTokens, o.effort, o.cachePrefix)));
-      const done = await Promise.race([closed, timedOut]);
-      clearTimeout(timer);
-      if (!done) child.kill("SIGKILL");
-      const end = (termination: Termination, turns: string[] = [], provider_stop: ProviderStop = STOP_UNAVAILABLE): AgentOutcome => ({ turns, termination, provider_stop: { ...provider_stop }, opened: null, files_read: [], asked: [], usage: null, cost_micros: null, agent_turns: turns.length, loaded_bytes: null });
-      if (!done) return end({ kind: "timeout" });
-      let reply: { status: number; body: string };
-      try {
-        reply = JSON.parse(out);
-      } catch {
-        return end({ kind: "missing", code: "UPSTREAM" });
-      }
-      if (reply.status !== 200) {
-        const refusal = refusalIn(reply.body);
-        return end(refusal ? refusalTermination(refusal) : { kind: "missing", code: "UPSTREAM" });
-      }
-      try {
-        const body = JSON.parse(reply.body);
-        return end({ kind: "completed" }, [judgeAnswer(o.provider, body)], providerStop(o.provider, body));
-      } catch {
-        return end({ kind: "missing", code: "UPSTREAM" });
-      }
+      const deadline = Date.now() + timeoutMs;
+      const turns: string[] = [];
+      const end = (termination: Termination, provider_stop: ProviderStop = STOP_UNAVAILABLE): AgentOutcome => ({ turns, termination, provider_stop: { ...provider_stop }, opened: null, files_read: [], asked: [], usage: null, cost_micros: null, agent_turns: turns.length, loaded_bytes: null });
+      /** One request: the reply, or how the session ends without one. */
+      const ask = async (prompt: string, json: boolean): Promise<{ reply: { status: number; body: string } } | { ended: AgentOutcome }> => {
+        const left = deadline - Date.now();
+        if (left <= 0) return { ended: end({ kind: "timeout" }) };
+        const child = session.spawn(["bun", "-e", send(JUDGE_ROUTE[o.provider])]);
+        let out = "";
+        child.stdout?.on("data", (d) => (out += d));
+        const closed = new Promise<boolean>((resolve) => {
+          child.on("close", () => resolve(true));
+          child.on("error", () => resolve(true));
+        });
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const timedOut = new Promise<boolean>((resolve) => (timer = setTimeout(() => resolve(false), left)));
+        child.stdin?.end(JSON.stringify(judgeRequest(o.provider, o.model, prompt, o.maxOutputTokens, o.effort, o.cachePrefix, json ? o.format!.schema : undefined)));
+        const done = await Promise.race([closed, timedOut]);
+        clearTimeout(timer);
+        if (!done) {
+          child.kill("SIGKILL");
+          return { ended: end({ kind: "timeout" }) };
+        }
+        try {
+          return { reply: JSON.parse(out) };
+        } catch {
+          return { ended: end({ kind: "missing", code: "UPSTREAM" }) };
+        }
+      };
+      /**
+       * One request to a 200 reply's text. A 400 that names JSON mode (JSON_MODE_REFUSAL) and carries no proxy refusal
+       * is sent once more without it, and the model is remembered as one that refuses JSON mode only when that second
+       * request's body is read and holds an answer, not the provider's error. With a format, a 200 whose body is the provider's error ends the session as UPSTREAM: it
+       * is no reply to check.
+       */
+      const answer = async (prompt: string): Promise<{ text: string; stop: ProviderStop } | { ended: AgentOutcome }> => {
+        const json = o.format?.schema !== undefined && !jsonModeRejected.has(id);
+        let sent = await ask(prompt, json);
+        let plain = false;
+        if (json && "reply" in sent && sent.reply.status === 400 && !refusalIn(sent.reply.body) && JSON_MODE_REFUSAL.test(sent.reply.body)) {
+          sent = await ask(prompt, false);
+          plain = true;
+        }
+        if ("ended" in sent) return sent;
+        const { reply } = sent;
+        if (reply.status !== 200) {
+          const refusal = refusalIn(reply.body);
+          return { ended: end(refusal ? refusalTermination(refusal) : { kind: "missing", code: "UPSTREAM" }) };
+        }
+        try {
+          const body = JSON.parse(reply.body);
+          const stop = providerStop(o.provider, body);
+          if (o.format && stop.class === "other" && stop.signal === "error") return { ended: end({ kind: "missing", code: "UPSTREAM" }, stop) };
+          if (plain) jsonModeRejected.add(id);
+          return { text: judgeAnswer(o.provider, body), stop };
+        } catch {
+          return { ended: end({ kind: "missing", code: "UPSTREAM" }) };
+        }
+      };
+      const first = await answer(task.prompt);
+      if ("ended" in first) return first.ended;
+      turns.push(first.text);
+      const fault = o.format?.check(first.text) ?? null;
+      if (fault === null || first.stop.class === "refusal" || first.stop.class === "filtered") return end({ kind: "completed" }, first.stop);
+      const second = await answer(task.prompt + "\n\n" + o.format!.correction(fault));
+      if ("ended" in second) return second.ended;
+      turns.push(second.text);
+      return end({ kind: "completed" }, second.stop);
     },
   };
 }

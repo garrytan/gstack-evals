@@ -75,7 +75,13 @@ A flag row marked "not built" is refused with E_USAGE naming the unit that build
 | `--resume` | none | Continue a stopped run on Claude Code or Codex from its out directory: finished sessions whose key still matches are reused. A reused judged session whose judge model, rubric or judge code changed is judged again from its journaled answer and evidence, and is not rerun. The fake host refuses it (E_USAGE). |
 | `--repair` | none | With `--resume <out>`: rerun the cells whose key changed under a new verdict id; the value names the repair. |
 | `--mirror` | none | Copy verdict.json, calibration.json, run.json, progress.json and the cells, adjudication and usersim journals to this directory, with transcript turns, machine paths and meter, lease and container ids scrubbed (src/skill-eval/cli/mirror.ts). Nothing under runs/, judge/ or proxy/ is copied. It may not be the out directory under any name, and a reused mirror directory loses the records this run did not write. |
+| `--max-output-tokens` | 28672 for `google/gemini-4-neon`, none for other models | The most output tokens one model request of a session may ask for, at least 16384. A request that asks for more is clamped to it, never refused. |
+| `--session-output-cap` | 80000 for `google/gemini-4-neon`, none for other models | The most output and reasoning tokens one session may use in all. Past it the session's next request is refused (E_OUTPUT_CAP) and the trial ends as `incomplete:output_cap`. |
+| `--stage` | `GSTACK_EVALS_STAGE`, else none | Run as a named stage of the line item's shared budget, so several calls spend from one item under one cap ([Stages of a shared budget](budget-ledger.md#stages-of-a-shared-budget)). Needs `--item`. |
 | `--arms-file` | none | The full arm manifest. Not built (U9). |
+| `--resolver-mode` | static | How an arm's skills are offered to a session: vector, keyword, hybrid, static or none. Not built (U9). |
+| `--max-tool-output-bytes` | 262144 | The most bytes of one tool output a stored trial artifact keeps before it is cut and marked. Not built (U9). |
+| `--artifact-max-bytes` | none | The most uncompressed bytes one trial's stored artifacts may hold. Not built (U9). |
 | `--json` | off | Stdout carries JSON only: the verdict, the plan or the preflight result. Every failure writes `<out>/error.json`. |
 | `--example` | off | A keyless fake-host example; takes only `--out` and `--json`. |
 | `--help` | off | Print the call and every flag. |
@@ -99,9 +105,42 @@ A flag row marked "not built" is refused with E_USAGE naming the unit that build
 
 ## Spend
 
-- The dry run prices every session at its allowance: 1.6M input and 32k output tokens per agent session (room for its spend plus the proxy's bound on its next request, one token per body byte plus the output cap), 200k and 40k per judged run (one request with no tools: the input holds the whole answer and the evidence, and the output covers the proxy's 32,768-token cap, which a request that names none reserves), 80k and 5k per user-simulator session, at list price. A model whose long-prompt row starts below the allowance's input (Haiku 5.5 at 100k tokens, gpt-6.1-sol at 272k) is priced at that row, because the proxy reserves any request past the threshold at it. The rerun stage doubles each part.
+- The dry run prices every session at its allowance: 1.6M input and 32k output tokens per agent session (room for its spend plus the proxy's bound on its next request, one token per body byte plus the output cap), 200k and 40k per judged run (the input holds the answer and evidence, and the output allowance covers both the initial 8,192-token request and one format-correction retry at the same cap), 80k and 5k per user-simulator session, at list price. A model whose long-prompt row starts below the allowance's input (Haiku 5.5 at 100k tokens, gpt-6.1-sol at 272k) is priced at that row, because the proxy reserves any request past the threshold at it. The rerun stage doubles each part.
 - One arm-balanced round is one trial of every task in every arm, for every model. A round that would pass the cap is not started, so a cap stop keeps complete paired cells, exits 2 with CAP_STOP and prints `STOP: reason=budget_exhausted spent=<usd> reserved=<usd> unknown=<n> cap=<usd>`.
 - Approvals are recorded by a person with `gstack-evals ledger init|raise` and their exact words (docs/budget-ledger.md). The CLI never implies or suggests a cap.
+- With `--stage <name>` the run is one stage of the item's shared budget, and `--spend-cap` is the stage's plan. The stage is admitted only when what the budget's other stages spent, hold as unknown and plan, plus this plan, stays at or under the budget. Preflight checks the plan against that room without leasing, and a `--resume` against the room less the run's own earlier stages. A resumed run, staged or not, plans and leases `--spend-cap` less what its earlier attempts spent and less what they left held as unknown (`held_before` and `ended.held` in run.json). It settles alone when the run ends. A stage that stops on its cap ends the budget for every later stage: a cap stop is not retried under another stage's name.
+
+## Output caps
+
+A model with output caps runs each arm session under two limits, both enforced by the metering proxy on the session's own slot:
+
+- `--max-output-tokens` caps one request. A request that asks for more is sent with the cap instead. It is at least 16384, because below that a reasoning model can spend the whole cap thinking and answer with nothing.
+- `--session-output-cap` caps the session. The proxy adds each settled call's output and reasoning tokens. Once the sum reaches the cap, the next request is refused with E_OUTPUT_CAP before it is priced or sent. A response in flight is never cut, so a session can end a little past the cap.
+
+A session stopped this way ends as `incomplete:output_cap`. It is not a pass, not a fail and not a ledger cap stop: the run goes on, and other sessions are untouched. `google/gemini-4-neon` gets 28672 and 80000 by default; other models run under no cap unless the call names one. The caps a session ran under are in its `trial.json` (`output_caps`, with the output it used) and in the verdict's `effective.output_caps`, and they are part of the session's cache key only when set.
+
+## How a trial ends
+
+Every trial is filed in one state: `pass`, `fail`, or one stop sub-code. Only `pass` and `fail` are scored. A stop sub-code is never counted as a fail and never lets a caller skip a cell's later trials.
+
+| State | What happened |
+|---|---|
+| `incomplete:output_cap` | The session crossed its session output cap. |
+| `incomplete:timeout` | The trial's wall clock, or a provider request inside it, ran out. |
+| `incomplete:provider_error` | The provider failed the session after the proxy's bounded retries, or rejected the key. |
+| `incomplete:judge_format` | The judge's reply was not the one JSON object asked for, and its one retry failed too. |
+| `incomplete:precheck_error` | Setup or the check runner failed before there was a result to grade. |
+| `incomplete:sandbox_error` | The harness, the container or the machine left the trial with no outcome. |
+| `incomplete:arm_mismatch` | The arm that ran was not the arm the cell names. |
+| `ambiguous_send` | A request was sent and the connection ended before the proxy recorded an answer. The trial halts and is never resent blind. A session that ended on a provider or harness failure after such a call is filed here too, whatever code its host reported. |
+| `budget_exhausted` | The ledger or the slot's allowance refused the call before it was sent. A request the proxy refused for another reason (a model off the slot's list, a body it cannot price) is `incomplete:sandbox_error`. |
+| `skipped_math` | A later trial of a cell was skipped on purpose after its first trial completed and was graded fail. No run skips trials yet; the state and its gate are reserved. |
+
+A valid judge answer of `cant_tell`, and a session that ran out of its own turns, stay unscored and take none of these states. The verdict carries one aggregate, `stop_subcodes`, with each sub-code's count, and a run prints it once as `STOP_SUBCODES: {...}` before the summary. It names no task, arm or cell, so it is safe to publish from a run on sealed tasks. `judge_format_drops` counts the dropped judgments. Each arm session's `trial.json` carries `meter_stops`, the two counts those last two rows read from the proxy's meter, summed over the session's own slot and its persona's: calls whose answer never arrived whole, and calls a slot's allowance refused.
+
+## The judge's reply
+
+A judged task asks its judge for one JSON object: `{"verdict": "pass" | "fail" | "cant_tell", "reason": ..., "evidence_quotes": [...], "criteria": [...]}`. A pairwise judgment answers `A`, `B`, `tie` or `cant_tell` in the same shape. The request asks the provider for JSON output; a provider whose 400 names that field gets the same request once more without it, at no charge, and any other 400 is a provider error. A reply that is not that object gets one metered retry that names what was wrong. The judge's request is capped at 8192 output tokens so both attempts fit its allowance. Nothing else is retried: not a cap stop, not a provider error (an error object in a 200 body included), not an ambiguous send. A reply the provider marks refused or filtered is not asked for again either: it records `unknown` and is not a format drop. A second bad reply drops the judgment: the trial ends as `incomplete:judge_format`, and the redacted first 2000 characters of each reply are kept under `<out>/diagnostics/judge-format/`, which `--mirror` never copies. The older `VERDICT:` line is still read.
 
 ## Run it from a Capy thread
 

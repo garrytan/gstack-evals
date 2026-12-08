@@ -2,7 +2,7 @@
 // The dry run's own logic, keyless: the stub's reply script, the fixture files and manifest, and how entry outcomes and
 // record misses are read. The full dry run (Docker, the Claude Agent SDK's bundled CLI, about 25 minutes) runs only with
 // PF_DRYRUN_DOCKER=1 and PF_PYTHON pointing at a Python with claude_agent_sdk 0.2.174.
-import { expect, test } from "bun:test";
+import { expect, setSystemTime, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
@@ -69,6 +69,16 @@ test("at the one-hour cache-write rate Sol's wrap-up allowance would not hold th
 
 test("the concurrency line: each allowance holds the worst case of one call at a 200k-token context once for each call a session can hold in flight", () => {
   expect(CLAUDE_ENV.CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS).toBe("2");
+  // The lane's figures are at the rates in force when it ran: the day before the 2026-12-08 price change.
+  setSystemTime(new Date("2026-12-07T12:00:00Z"));
+  try {
+    concurrencyLine();
+  } finally {
+    setSystemTime();
+  }
+});
+
+function concurrencyLine(): void {
   const now = concurrencyCheck(CLAUDE_ENV);
   expect(now.inflight).toBe(3);
   expect(now.ok).toBe(true);
@@ -90,7 +100,7 @@ test("the concurrency line: each allowance holds the worst case of one call at a
   const { CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS: _, ...unset } = CLAUDE_ENV;
   expect(concurrencyCheck(unset)).toMatchObject({ inflight: 21, ok: false });
   expect(concurrencyCheck({ ...CLAUDE_ENV, CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS: "3" })).toMatchObject({ inflight: 4, ok: false });
-});
+}
 
 test("the fixture manifest covers section 15's entry fixtures and reads as the scorer reads it", () => {
   const files = agentFiles("h".repeat(64));

@@ -29,8 +29,9 @@ import { runExample, type ExampleMode } from "./example.ts";
 import { FAKE_ADAPTER_SHA256, finishCalibration, finishRun, runFake } from "./run.ts";
 import { adapterSha256, dockerRig, hostReadiness, readJournal, runOnHost, verifierSha256, type HostRig } from "./run-host.ts";
 import { recipeHash } from "../../rig/recipe.ts";
-import { openLocalLedger } from "../../runner/ledger/local.ts";
-import { settleLease } from "../../runner/ledger/ledger.ts";
+import { openLocalLedger, STAGE_STOP_SCOPE } from "../../runner/ledger/local.ts";
+import { journaledStop, settleLease } from "../../runner/ledger/ledger.ts";
+import { LedgerError } from "../../runner/ledger/record.ts";
 import { recoverRun } from "../../trial/proxy.ts";
 import { spawnSync } from "node:child_process";
 import { skillName } from "./arms.ts";
@@ -38,6 +39,7 @@ import { isReasonCode } from "../../errors/codes.ts";
 import { flagHelp, parseFlags, SKILL_EVAL_FLAGS } from "./flags.ts";
 import { diskReadings, preflight, type PreflightReport, type Stop } from "./preflight.ts";
 import { MirrorAliasError, mirrorRun } from "./mirror.ts";
+import { outputCapsFor } from "./policy.ts";
 import { homedir, tmpdir } from "node:os";
 
 type Env = Record<string, string | undefined>;
@@ -234,9 +236,11 @@ interface RunFile {
   started_at: string;
   /** Micro-dollars committed by earlier attempts of this run, before this one started. */
   committed_before: number;
+  /** Micro-dollars earlier attempts of this run left held as unknown: sends whose spend is not known. Absent when none. A resumed attempt plans and leases its cap less both. */
+  held_before?: number;
   repair: string | null;
   recovery: { lease_id: string; proxy_container: string; journal: string } | null;
-  ended?: { exit_code: number; reasons: string[]; committed: number };
+  ended?: { exit_code: number; reasons: string[]; committed: number; held?: number };
 }
 
 /** After preflight on Claude Code or Codex: the Docker rig, calibration, the trials, then U6's verdict. makeRig is the Docker rig except in tests. --resume continues the run in its out directory; --repair reruns the cells whose key changed under a new verdict id. */
@@ -268,47 +272,51 @@ export async function runOnRealHost(call: Call, report: PreflightReport, io: Io,
       const bin = env.GSTACK_EVALS_DOCKER_BIN || "docker";
       const local = openLocalLedger(call.ledger);
       const recovery = prior.recovery;
-      const { settled } = await recoverRun({ stopProxy: () => void spawnSync(bin, ["rm", "-f", recovery.proxy_container], { stdio: "ignore" }), journal: recovery.journal, ledger: local, settle: () => settleLease(call.record.path, local, recovery.lease_id) });
-      prior.ended = { exit_code: 2, reasons: [], committed: settled.spent_micros };
+      const { settled } = await recoverRun({ stopProxy: () => void spawnSync(bin, ["rm", "-f", recovery.proxy_container], { stdio: "ignore" }), journal: recovery.journal, ledger: local, settle: (journaled) => settleLease(call.record.path, local, recovery.lease_id, undefined, journaledStop(local, recovery.lease_id, journaled)) });
+      prior.ended = { exit_code: 2, reasons: [], committed: settled.spent_micros, ...(settled.unknown_micros ? { held: settled.unknown_micros } : {}) };
     }
   }
   const committedBefore = prior ? prior.committed_before + (prior.ended?.committed ?? 0) : 0;
   const runId = prior?.run_id ?? call.runId;
   const verdictId = prior && !resume?.repair ? prior.verdict_id : call.runId;
-  const cap = Math.max(0, call.spendCap! - committedBefore);
+  const heldBefore = prior ? (prior.held_before ?? 0) + (prior.ended?.held ?? 0) : 0;
+  const cap = Math.max(0, call.spendCap! - committedBefore - heldBefore);
   const holder = call.arms.arms.find((a) => a.kind === "overlay" && a.dir !== null);
   const skill = call.arms.skill?.name ?? (holder && holder.kind === "overlay" && holder.dir ? skillName(holder.dir) : null);
   const nonce = randomUUID().slice(0, 8);
+  const outputCaps = Object.fromEntries(call.models.map((m) => [m, outputCapsFor(m, call)]));
   let rig: HostRig;
   try {
     rig = makeRig({ ...call, runId, out: { ...call.out, path: out } }, { env, skill, nonce, cap });
   } catch (error) {
     const message = String((error as Error)?.message ?? error);
-    const code = message.split(":")[0]!;
+    const code = error instanceof LedgerError ? error.code : message.split(":")[0]!;
     if (!isReasonCode(code)) throw error;
-    printStops(io, [{ code, message: message.slice(code.length + 1).trim() }]);
+    printStops(io, [{ code, message: error instanceof LedgerError ? message : message.slice(code.length + 1).trim() }]);
     return 2;
   }
-  const record: RunFile = { schema_version: 1, run_id: runId, verdict_id: verdictId, started_at: new Date(started).toISOString(), committed_before: committedBefore, repair: resume?.repair ?? null, recovery: rig.recovery };
+  const record: RunFile = { schema_version: 1, run_id: runId, verdict_id: verdictId, started_at: new Date(started).toISOString(), committed_before: committedBefore, ...(heldBefore ? { held_before: heldBefore } : {}), repair: resume?.repair ?? null, recovery: rig.recovery };
   mkdirSync(out, { recursive: true });
   writeFileSync(runFile, JSON.stringify(record, null, 2) + "\n");
   const pins = JSON.parse(readFileSync(join(REPO_ROOT, "docker", "host-cli.json"), "utf8")) as Record<string, string | null>;
   let run;
   let spend: Awaited<ReturnType<HostRig["close"]>>;
   try {
-    run = await runOnHost({ host: call.host, models: call.models, trials: call.trials, parallel: call.parallel, timeoutS: call.timeoutS, cap, runId, out, tasksDir: dirname(resolve(call.tasks)), policy: call.policy, arms: call.arms.arms, skill, tasks: report.tasks, verdict: tasks, entries: report.contract!.ext?.sidecar?.tasks ?? {}, sidecar: report.contract!.ext?.path ?? null, nonce, calibrateOnly: call.calibrate, judgeModel: call.judgeModel, usersimModel: call.usersimModel, keyBase: { image_digest: rig.imageDigest, recipe: recipeHash(), host_version: pins[call.host] ?? null, adapter_sha256: adapterSha256(call.host), isolation: call.isolation, verifier: verifierSha256() }, ...(resume ? { reuse: readJournal(out), repair: resume.repair !== null } : {}), ...(report.lock?.gate ? { gate: report.lock.gate } : {}) }, rig, (line) => io.err(line));
+    run = await runOnHost({ host: call.host, models: call.models, trials: call.trials, parallel: call.parallel, timeoutS: call.timeoutS, cap, runId, out, tasksDir: dirname(resolve(call.tasks)), policy: call.policy, arms: call.arms.arms, skill, tasks: report.tasks, verdict: tasks, entries: report.contract!.ext?.sidecar?.tasks ?? {}, sidecar: report.contract!.ext?.path ?? null, nonce, calibrateOnly: call.calibrate, judgeModel: call.judgeModel, usersimModel: call.usersimModel, outputCaps, keyBase: { image_digest: rig.imageDigest, recipe: recipeHash(), host_version: pins[call.host] ?? null, adapter_sha256: adapterSha256(call.host), isolation: call.isolation, verifier: verifierSha256() }, ...(resume ? { reuse: readJournal(out), repair: resume.repair !== null } : {}), ...(report.lock?.gate ? { gate: report.lock.gate } : {}) }, rig, (line) => io.err(line));
   } finally {
-    spend = await rig.close();
+    // A stage whose run stopped on its cap settles with the stop, in the write that closes it, so no later stage of the
+    // shared budget is admitted: a cap stop is not retried under another stage's name.
+    spend = await rig.close(call.stage && run?.stopped ? { cap_stop: STAGE_STOP_SCOPE } : undefined);
   }
   if (run.stale.length) {
     printStops(io, run.stale);
-    writeFileSync(runFile, JSON.stringify({ ...record, ended: { exit_code: 2, reasons: ["E_CACHE_STALE"], committed: spend.committed } }, null, 2) + "\n");
+    writeFileSync(runFile, JSON.stringify({ ...record, ended: { exit_code: 2, reasons: ["E_CACHE_STALE"], committed: spend.committed, ...(spend.held ? { held: spend.held } : {}) } }, null, 2) + "\n");
     return 2;
   }
   for (const f of run.calibrationFailures) io.err(codeLines(f.code, [f.message], f.fix));
   if (call.calibrate) {
     const exit = finishCalibration(run, run.calibrationFailures, { committed: committedBefore + spend.committed, unknown: spend.unknown, lease_id: spend.lease_id, cap: call.spendCap! }, out, io, json);
-    writeFileSync(runFile, JSON.stringify({ ...record, ended: { exit_code: exit, reasons: run.calibrationFailures.map((f) => f.code), committed: spend.committed } }, null, 2) + "\n");
+    writeFileSync(runFile, JSON.stringify({ ...record, ended: { exit_code: exit, reasons: run.calibrationFailures.map((f) => f.code), committed: spend.committed, ...(spend.held ? { held: spend.held } : {}) } }, null, 2) + "\n");
     return exit;
   }
   const judged = tasks.some((t) => t.judge);
@@ -317,7 +325,7 @@ export async function runOnRealHost(call: Call, report: PreflightReport, io: Io,
     verdict_id: verdictId,
     harness_version: version(),
     trials: call.trials,
-    effective: { noise_floor: call.noiseFloor, parallel: call.parallel, timeout_s: call.timeoutS, judge_model: judged ? call.judgeModel : null, isolation: call.isolation, policy_sha256: call.policy.sha256, base, skill },
+    effective: { noise_floor: call.noiseFloor, parallel: call.parallel, timeout_s: call.timeoutS, judge_model: judged ? call.judgeModel : null, isolation: call.isolation, policy_sha256: call.policy.sha256, base, skill, output_caps: outputCaps },
     harness: { host: call.host, host_version: pins[call.host] ?? "unpinned", gstack_evals_version: version(), adapter_sha256: adapterSha256(call.host), image_digest: rig.imageDigest, base },
     arm_trees: Object.fromEntries(call.arms.arms.flatMap((a) => (a.kind === "overlay" && a.dir ? [[a.name, treeSha256(readSkillFiles(a.dir))]] : []))),
     lock: report.lock ? { tasks_sha256: report.lock.lock.tasks.sha256, ext_sha256: report.lock.lock.ext?.sha256 ?? null, commit: report.lock.commit, post_hoc: false } : null,
@@ -330,7 +338,7 @@ export async function runOnRealHost(call: Call, report: PreflightReport, io: Io,
   };
   const exit = finishRun(run, context, out, io, json, { ...DEFAULT_OPTIONS, margin_points: call.margin });
   const verdict = JSON.parse(readFileSync(join(out, "verdict.json"), "utf8")) as { reasons?: string[] };
-  writeFileSync(runFile, JSON.stringify({ ...record, ended: { exit_code: exit, reasons: verdict.reasons ?? [], committed: spend.committed } }, null, 2) + "\n");
+  writeFileSync(runFile, JSON.stringify({ ...record, ended: { exit_code: exit, reasons: verdict.reasons ?? [], committed: spend.committed, ...(spend.held ? { held: spend.held } : {}) } }, null, 2) + "\n");
   return exit;
 }
 

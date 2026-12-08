@@ -7,11 +7,18 @@
 // gstack-evals' fields sit beside them, and schema/verdict.schema.json describes all of it. rig is reserved for U20 (CI
 // plan v5): the recipe hash U9's cache key also takes. The engine writes what the caller hands it, null until rig admit
 // exists. Money in spend is integer micro-dollars; the contract's cost_usd is dollars.
+//
+// stop_subcodes is the run's aggregate of unscored trial ends (src/trial/stop-codes.ts): sub-code names and counts, and
+// nothing that names a task, an arm or a cell. judge_format_drops counts the judgments dropped for their format.
+// trialState files one record with the one classifier; a run stores it on the record as outcome_state, and a record
+// with none (the fake host's, or one written before the field existed) is filed here the same way.
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import type { CalibrationResult, Host, RigBlock, TrialRecord } from "../../types.ts";
+import type { CalibrationResult, Host, OutputCaps, RigBlock, TrialOutcomeState, TrialRecord } from "../../types.ts";
+import { countStopSubcodes, outcomeState } from "../../trial/stop-codes.ts";
 import { writeAtomic } from "./error-record.ts";
 import { reasonText, type Decision, type ModelVerdict, type VerdictInput, type VerdictOptions } from "./gates.ts";
+import { gradeTrial, type VerdictTask } from "./grade.ts";
 
 export const VERDICT_FILE = "verdict.json";
 
@@ -22,7 +29,7 @@ export interface VerdictContext {
   harness_version: string;
   /** Scheduled trials per cell. */
   trials: number;
-  effective: { noise_floor: boolean; parallel: number; timeout_s: number; judge_model: string | null; isolation: "docker" | "process"; policy_sha256: string | null; base: string | null; skill: string | null };
+  effective: { noise_floor: boolean; parallel: number; timeout_s: number; judge_model: string | null; isolation: "docker" | "process"; policy_sha256: string | null; base: string | null; skill: string | null; /** Each model's output caps on a real host: the per-request cap and the session cap its arm sessions ran under, null for none. */ output_caps?: Record<string, OutputCaps> };
   harness: { host: Host; host_version: string | null; gstack_evals_version: string; adapter_sha256: string | null; image_digest: string | null; base: string | null };
   /** Each arm's installed-tree sha256 (a loadout's resolved tree). */
   arm_trees: Record<string, string>;
@@ -117,6 +124,11 @@ function combined(results: readonly CalibrationResult[]): CalibrationResult {
   })) as unknown as CalibrationResult;
 }
 
+/** One finished trial's outcome state under its task: outcomeState (src/trial/stop-codes.ts) fed the task's grade. Null for an end the closed list has no state for. */
+export function trialState(task: VerdictTask, record: TrialRecord): TrialOutcomeState | null {
+  return outcomeState({ termination: record.termination, grade: gradeTrial(task, record).outcome, judge_format_drop: record.judge_detail?.format === "dropped", check_missing: task.check && record.check === null, ...(record.meter_stops ? { meter: record.meter_stops } : {}) });
+}
+
 export function buildVerdict(input: VerdictInput, decision: Decision, context: VerdictContext, options: VerdictOptions) {
   const blocks = decision.models.map((m) => modelBlock(input, m));
   const several = decision.models.length > 1;
@@ -154,6 +166,11 @@ export function buildVerdict(input: VerdictInput, decision: Decision, context: V
     resumed_from: context.resumed_from,
     wall_s: context.wall_s,
     rig: context.rig,
+    stop_subcodes: countStopSubcodes(input.records.map((r) => {
+      const task = r.outcome_state === undefined ? input.tasks.find((t) => t.id === r.task) : undefined;
+      return { outcome_state: task ? trialState(task, r) : r.outcome_state };
+    })),
+    judge_format_drops: input.records.filter((r) => r.judge_detail?.format === "dropped").length,
   };
 }
 

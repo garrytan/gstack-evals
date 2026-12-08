@@ -56,6 +56,32 @@ gstack-evals ledger settle --lease <lease id>
 gstack-evals ledger status [--item lanea-quick]
 ```
 
+## Stages of a shared budget
+
+A line item funds one run. Some work is several calls under one cap: a smoke run, then a pilot, sometimes at the same moment. Those calls lease the item as named stages of one shared budget.
+
+```
+gstack-evals ledger lease --item pilot-lane --run <run id> --stage smoke --amount 25
+gstack-evals ledger lease --item pilot-lane --run <run id> --stage pilot --amount 150
+gstack-evals ledger settle --lease <stage id>
+gstack-evals ledger settle --lease <budget lease id>
+```
+
+`skill-eval --stage <name>` (or `GSTACK_EVALS_STAGE`) does the same for a run, with `--spend-cap` as the stage's plan.
+
+- The first stage leases everything the item has left as the budget. That lease is in the record, marked `shared`, under the run id `shared:<item>`. Its file is written at `schema: 2`, and every other lease stays at `schema: 1`: a ledger reader from before stages refuses the item (E_LEDGER_RECORD) instead of reading its budget as a lease that holds calls. Every later stage attaches to it, from the same process or another. Two first stages at the same moment race for the lease's slot, and the one that loses attaches to the winner's.
+- A stage lives in the machine's local ledger, the tier with a lock. Its id is `<budget lease id>+<stage>.<n>`, and calls reserve against it like any lease.
+- A stage is admitted in one SQLite `BEGIN IMMEDIATE` transaction. What the budget's closed stages spent and hold as unknown, plus every open stage's plan, plus the new plan, must stay at or under the budget. Otherwise the stage is refused with CAP_STOP and nothing changes. Two processes that ask for the last of the budget serialize on the lock, and one is refused. Inside a stage, a call is refused with CAP_STOP when the stage's own calls would pass its plan.
+- A stage closes alone. `ledger settle --lease <stage id>` turns that stage's calls still in flight into unknown charges, fixes its close, and touches no other stage and no record file. A settled stage gives back only what it neither spent nor holds as unknown.
+- A stage that crashed keeps its whole plan until it is settled. `skill-eval --resume <out>` settles its own stage; `ledger status` lists every stage of an open budget with its id.
+- A stage name is open at most once on a budget. A second lease of an open name is refused with E_STAGE_OPEN. Once that stage is settled the name is free again.
+- The budget closes into the record once: `ledger settle --lease <budget lease id>` writes one close that sums its stages. It is refused with E_STAGE_OPEN while any stage is open. Until then the record counts the whole budget as committed.
+- A cap stop on any stage ends the budget for new stages: a cap stop is not retried. A `skill-eval` stage whose run stops on its cap (a call refused for the stage's plan, or a next round that does not fit) settles its stage with the stop, in the one write that closes it. The settle writes the stop into the record, the budget's close carries it, and from then on no new stage is admitted. A refused call alone records nothing in the ledger: recovery probes a journaled reserve the same way, and that must not stop a stage that finished cleanly. The live proxy does journal each call the ledger refused with CAP_STOP. If the run dies before it settles, `--resume` (and the rig's own close) reads that line and settles the stage with the stop; a probe is never journaled, so it gives none. A stage settled by hand with `ledger settle` is settled as the ledger holds it, without the journal, so recover a stage whose run died with `--resume`.
+- A shared budget lives on one machine, in one local ledger. A stage asked for on another machine, or with a `--ledger` file that does not hold the budget, is refused with E_LEASE_UNSETTLED. Neither the budget nor a stage can be exported to a sealed workflow, held from an export or closed from a settle artifact. If the machine or its local ledger is lost, the owner reconciles the budget's lease after it expires, as for any lease.
+- An item is either one run's or a shared budget's. A plain lease on an item with a shared budget, or a stage on an item bound to a run, is refused with E_ITEM_BOUND.
+- The budget expires like any lease: 24 hours by default, set with `--ttl` on the first stage, up to 168. A call on any stage is refused after that.
+- On an item with an admission mode, the admission record sits in the budget lease's slot and admits run `shared:<item>` (or, in slot 1, no run). It is checked when the budget is leased and again at every stage.
+
 ## Program envelopes
 
 A program is a set of line items under one owner-approved total, with a ceiling for each of its skills as well. The outcome-per-skill plan v3 (wiki/plans/2026-11-03-geva-225-outcome-per-skill-plan, build step O6) is the first: one total for wave 1 and a ceiling for each of its six skills, both set in the plan. The envelope counts every dollar the program commits, so a stage is refused before it spends rather than after.
@@ -134,10 +160,10 @@ Keep the local ledger at its default on the run host (for example `~/.capy/work/
 - `settle(reservation_id, outcome)` records the cost, or `unknown`, which keeps the full charge. The same outcome again returns the same reservation. A different one is refused with E_SETTLE_CONFLICT.
 - `releaseUnbilled({ lease_id, idempotency_key, journal, generation_id, record })` settles one send on an open lease at $0 when the provider's own record shows it was not billed. The OpenRouter generation record must name `generation_id` with a `total_cost` of 0 and 0 prompt and completion tokens, and the proxy journal must show the send ended with no usage: `unknown`, or a 5xx charged at its reservation. A send still in flight is never released. The record's sha256 and the prior outcome are kept, so a later settle of that prior outcome returns the released reservation. The tbv driver calls it ([lanes/tbv/README.md](../lanes/tbv/README.md)).
 
-`openLease` takes `requireAdmission`, the seam U20 fills, and a `warn` callback for RIG_UNPROVEN.
+`openLease` takes `requireAdmission`, the seam U20 fills, and a `warn` callback for RIG_UNPROVEN. With `stage` it opens a stage of the item's shared budget and returns the stage's lease; `settleLease` on a stage's id closes that stage alone. `LocalLedger` has `openStage`, `stages` and `stageBudget`.
 
 `src/runner/ledger/envelope.ts` has `recordProgram`, `admitLease` (which `openLease` calls for a program's item), `recordCrew` and `envelopeStatus`.
 
 ## Reason codes
 
-[CAP_STOP](errors.md#cap_stop), [E_LEDGER_MISSING](errors.md#e_ledger_missing), [E_LEDGER_PATH](errors.md#e_ledger_path), [E_LEDGER_RECORD](errors.md#e_ledger_record), [E_LEASE_UNSETTLED](errors.md#e_lease_unsettled), [E_LEASE_CLOSED](errors.md#e_lease_closed), [E_ITEM_BOUND](errors.md#e_item_bound), [E_RIG_UNPROVEN](errors.md#e_rig_unproven), [RIG_UNPROVEN](errors.md#rig_unproven), [LEASE_OVERSPENT](errors.md#lease_overspent), [SESSIONS_OPEN](errors.md#sessions_open), [E_APPROVAL_RECORD](errors.md#e_approval_record), [E_RESERVE_CONFLICT](errors.md#e_reserve_conflict), [E_SETTLE_CONFLICT](errors.md#e_settle_conflict), [ENVELOPE_PROGRAM_STOP](errors.md#envelope_program_stop), [ENVELOPE_SKILL_STOP](errors.md#envelope_skill_stop), [E_ENVELOPE_MISSING](errors.md#e_envelope_missing), [E_ENVELOPE_LATE](errors.md#e_envelope_late), [ENVELOPE_OVER](errors.md#envelope_over). Every error line on stderr starts with its code.
+[CAP_STOP](errors.md#cap_stop), [E_LEDGER_MISSING](errors.md#e_ledger_missing), [E_LEDGER_PATH](errors.md#e_ledger_path), [E_LEDGER_RECORD](errors.md#e_ledger_record), [E_LEASE_UNSETTLED](errors.md#e_lease_unsettled), [E_LEASE_CLOSED](errors.md#e_lease_closed), [E_ITEM_BOUND](errors.md#e_item_bound), [E_RIG_UNPROVEN](errors.md#e_rig_unproven), [RIG_UNPROVEN](errors.md#rig_unproven), [LEASE_OVERSPENT](errors.md#lease_overspent), [SESSIONS_OPEN](errors.md#sessions_open), [E_APPROVAL_RECORD](errors.md#e_approval_record), [E_RESERVE_CONFLICT](errors.md#e_reserve_conflict), [E_SETTLE_CONFLICT](errors.md#e_settle_conflict), [ENVELOPE_PROGRAM_STOP](errors.md#envelope_program_stop), [ENVELOPE_SKILL_STOP](errors.md#envelope_skill_stop), [E_ENVELOPE_MISSING](errors.md#e_envelope_missing), [E_ENVELOPE_LATE](errors.md#e_envelope_late), [ENVELOPE_OVER](errors.md#envelope_over), [E_STAGE_OPEN](errors.md#e_stage_open). Every error line on stderr starts with its code.

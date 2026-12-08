@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/garrytan/gstack-evals/blob/main/schema/verdict.schema.json",
-  "$comment": "Version 1.1.0 (semver). The root is <out>/verdict.json; #/$defs/error is <out>/error.json. Adding an optional field is a minor version; renaming, removing or retyping one is a major version.",
+  "$comment": "Version 1.2.0 (semver). The root is <out>/verdict.json; #/$defs/error is <out>/error.json. Adding an optional field is a minor version; renaming, removing or retyping one is a major version.",
   "title": "Skill eval verdict (a superset of gstack's contract verdict file)",
   "description": "verdict, reasons, harness_version, model, trials, calibration, arms, tasks and adjudication keep the contract's names and shapes. With several models, model lists them comma-separated and arms and tasks hold the first model's blocks; every model has a block under models. The contract's UNCOVERED is the BROKEN_TASK warning. Money in spend is integer micro-dollars.",
   "type": "object",
@@ -67,7 +67,12 @@
             "max_dropped_share": {"type": "number"}
           }
         },
-        "simulations": {"type": "integer", "minimum": 0}
+        "simulations": {"type": "integer", "minimum": 0},
+        "output_caps": {
+          "description": "Each model's output caps on a real host: the per-request cap and the session cap its arm sessions ran under, null for none. Absent on a run that enforces none, such as the fake host's.",
+          "type": "object",
+          "additionalProperties": {"$ref": "#/$defs/output_caps"}
+        }
       }
     },
     "harness": {
@@ -189,9 +194,63 @@
     },
     "resumed_from": {"type": ["string", "null"]},
     "wall_s": {"type": ["number", "null"]},
-    "rig": {"$ref": "#/$defs/rig"}
+    "rig": {"$ref": "#/$defs/rig"},
+    "stop_subcodes": {
+      "description": "How many trials ended in each stop sub-code (src/trial/stop-codes.ts), with only the sub-codes that occurred. A run aggregate: sub-code names and counts, never a task, an arm or a cell.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "incomplete:output_cap": {"type": "integer", "minimum": 1},
+        "incomplete:timeout": {"type": "integer", "minimum": 1},
+        "incomplete:provider_error": {"type": "integer", "minimum": 1},
+        "incomplete:judge_format": {"type": "integer", "minimum": 1},
+        "incomplete:precheck_error": {"type": "integer", "minimum": 1},
+        "incomplete:sandbox_error": {"type": "integer", "minimum": 1},
+        "incomplete:arm_mismatch": {"type": "integer", "minimum": 1},
+        "ambiguous_send": {"type": "integer", "minimum": 1},
+        "budget_exhausted": {"type": "integer", "minimum": 1},
+        "skipped_math": {"type": "integer", "minimum": 1}
+      }
+    },
+    "judge_format_drops": {
+      "description": "Judgments dropped because the judge's reply failed its format again after the one metered retry.",
+      "type": "integer",
+      "minimum": 0
+    }
   },
   "$defs": {
+    "output_caps": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["max_output_tokens", "session_output_cap"],
+      "properties": {
+        "max_output_tokens": {"type": ["integer", "null"], "minimum": 1},
+        "session_output_cap": {"type": ["integer", "null"], "minimum": 1}
+      }
+    },
+    "offering_summary": {
+      "description": "Offering counters derived from per-turn offering telemetry: counts only, never a skill or a target. Reserved for the offering module: no field refers to it and no run writes it yet.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["turns_total", "turns_hook_fired", "turns_target_offered", "hook_error_turns"],
+      "properties": {
+        "turns_total": {"type": "integer", "minimum": 0},
+        "turns_hook_fired": {"type": "integer", "minimum": 0},
+        "turns_target_offered": {"type": "integer", "minimum": 0},
+        "hook_error_turns": {"type": "integer", "minimum": 0}
+      }
+    },
+    "artifacts": {
+      "description": "The size and digest of stored trial artifacts. Reserved for the artifact writer: no field refers to it and no run writes it yet.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["artifact_bytes_compressed", "artifact_bytes_raw", "artifact_sha256"],
+      "properties": {
+        "artifact_bytes_compressed": {"type": "integer", "minimum": 0},
+        "artifact_bytes_raw": {"type": "integer", "minimum": 0},
+        "artifact_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      }
+    },
     "reasons": {
       "description": "Reason or warning lines: a code from docs/errors.md, then a subject (a task id, an arm or a detail) and, with several models, 'on <model>'.",
       "type": "array",

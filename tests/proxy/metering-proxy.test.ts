@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, setSystemTime, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -552,12 +552,42 @@ describe("streaming usage", () => {
   });
 });
 
+// The instant the OpenRouter tests below price at: the day before particle-1's and Carbon's rows changed (2026-12-08),
+// so the rates they name are the ones in force then whatever the wall clock says. The proxy prices a call at its clock.
+const BEFORE_DEC8_RATES = new Date("2026-12-07T12:00:00Z");
+
 describe("OpenRouter route", () => {
   const PARTICLE = "particle-ai/particle-1";
   const DEEPSEEK = "deepseek/deepseek-v4.1-flash-1017";
   const models = [`openrouter:${PARTICLE}`, `openrouter:${DEEPSEEK}`, `openrouter:${PARTICLE}:online`];
   const chat = (model = PARTICLE, extra: Record<string, unknown> = {}) => ({ model, messages: [{ role: "user", content: "hi" }], ...extra });
   const PATH = "/openrouter/v1/chat/completions";
+  beforeEach(() => void setSystemTime(BEFORE_DEC8_RATES));
+  afterEach(() => void setSystemTime());
+
+  test("from 2026-12-08 a particle-1 call goes out at the new max_price and settles at the new rates", async () => {
+    setSystemTime(new Date("2026-12-08T00:00:00Z"));
+    const t = setup(() => ok({ prompt_tokens: 1000, completion_tokens: 200, prompt_tokens_details: { cached_tokens: 400 }, cost: 0.00001 }));
+    const a = t.bind({ models });
+    expect((await t.call(a.slot, a.token, PATH, chat())).status).toBe(200);
+    expect(t.calls[0]!.body.provider).toEqual({ only: ["particle-ai"], allow_fallbacks: false, data_collection: "deny", max_price: { prompt: 0.07, completion: 0.5, request: 0, image: 0 } });
+    // 600 fresh input at $0.07, 400 cache read at $0.03, 200 output at $0.50.
+    expect(t.ledger.settles).toEqual([["res_1", { kind: "spent", spent_micros: 600 * 0.07 + 400 * 0.03 + 200 * 0.5, usage: { input: 600, output: 200, reasoning: 0, cache_read: 400, cache_write: 0 } }]]);
+    expect((await t.proxy.finalize(a.meter_id)).by_model[`openrouter:${PARTICLE}`]).toEqual({ micros: 154, requests: 1 });
+  });
+
+  test("from 2026-12-08 a Carbon call goes out at $4 and $20 with its image price, reserves there and settles there", async () => {
+    setSystemTime(new Date("2026-12-09T08:00:00Z"));
+    const carbon = '{"only":["google-vertex"],"allow_fallbacks":false,"data_collection":"deny","max_price":{"prompt":4,"completion":20,"request":0,"image":0.000004}}';
+    const t = setup(() => ok({ prompt_tokens: 1000, completion_tokens: 100, cost: 0.001 }));
+    const a = t.bind({ models: [`openrouter:${CARBON}`] });
+    expect((await t.call(a.slot, a.token, PATH, { model: CARBON, messages: [{ role: "user", content: "Hello" }], max_tokens: 500 })).status).toBe(200);
+    expect(t.calls.map(c => c.raw)).toEqual([`{"model":"${CARBON}","messages":[{"role":"user","content":"Hello"}],"max_tokens":500,"provider":${carbon},"usage":{"include":true}}`]);
+    const held = t.ledger.reservations.get("res_1")!.max_micros;
+    expect(held).toBe(reservationMicros(priceRequest("openrouter", t.calls[0]!.body, 500)));
+    expect(held).toBeGreaterThanOrEqual(500 * 20);
+    expect(t.ledger.settles[0]![1]).toMatchObject({ kind: "spent", spent_micros: 1000 * 4 + 100 * 20 });
+  });
 
   test("the DeepSeek V4.1 Flash row routes only to zero-retention fp8 hosts, with deny, and never to DeepSeek's own endpoint", () => {
     // OpenRouter's provider-logging table and this model's endpoints list, read 2026-10-31: inference.net keeps no prompts and serves it at fp8; DeepSeek may train on prompts.
@@ -2498,6 +2528,8 @@ describe("OpenRouter billed cost in the journal", () => {
   const PATH = "/openrouter/v1/chat/completions";
   const chat = (extra: Record<string, unknown> = {}) => ({ model: PARTICLE, messages: [{ role: "user", content: "hi" }], ...extra });
   const outcomes = (t: ReturnType<typeof setup>) => t.journal().filter(l => l.kind === "outcome");
+  beforeEach(() => void setSystemTime(BEFORE_DEC8_RATES));
+  afterEach(() => void setSystemTime());
 
   // Value: protects=the decision-routing eval can reconcile the meter against OpenRouter's bill for every particle-1 call; fails_when=the outcome line keeps only max(table, cost), so the billed figure is lost; why_new=decision-routing meter reconciliation; seam=the request body and the outcome line; no_claim=what OpenRouter bills
   test("a chat call asks OpenRouter for usage accounting, and a caller's own usage setting is kept", async () => {

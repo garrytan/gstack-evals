@@ -5,8 +5,8 @@ import { join } from "node:path";
 import { CODES, docAnchor, type ReasonCode } from "../../errors/codes.ts";
 import { approvalsBin, mirrorApproval, mirrorEnvelope } from "./approvals.ts";
 import { envelopeStatus, recordCrew, recordProgram, type EnvelopeLine } from "./envelope.ts";
-import { exportLease, importSettlement, ledgerStatus, machineId, openLease, reconcileLease, recordApproval, recordedStop, settleLease } from "./ledger.ts";
-import { openLocalLedger } from "./local.ts";
+import { exportLease, importSettlement, ledgerStatus, machineId, openLease, reconcileLease, recordApproval, recordedStop, settleLease, sharedHere, sharedRun } from "./ledger.ts";
+import { openLocalLedger, type LocalStage } from "./local.ts";
 import { parseUsd, usd } from "./money.ts";
 import { ledgerPath, recordPath } from "./paths.ts";
 import { isRecordFile, LedgerError, readItem, type Admission, type CloseFile, type Quote } from "./record.ts";
@@ -24,10 +24,16 @@ export const HELP = `Usage: gstack-evals ledger <command> [options]
   lease     --item <name> --run <id> [--amount <usd>] [--ttl <hours>] [--machine <id> --export <file>]
             Lease a line item for a run. The first lease binds the item to that run. --ttl is 24 by default, at most
             168. --export writes the lease for a sealed workflow instead of holding it here.
+  lease     --item <name> --run <id> --stage <name> [--amount <usd>] [--ttl <hours>]
+            Open one named stage of the item's shared budget, such as smoke or pilot. The first stage leases all the
+            item has left as the budget; later stages, from this or another process on this machine, attach to it.
+            --amount is the stage's plan. A stage is refused with CAP_STOP when what the budget's stages spent, hold
+            as unknown and plan, plus this plan, would pass the budget. The printed lease id is the stage's.
   lease     --lease <id> --export <file> Write an open lease's export again.
   lease     --from <lease file>          In the sealed workflow: hold an exported lease in this machine's ledger.
   settle    --lease <id> [--artifact <file>]
-            Close a lease into the approval record. In the sealed workflow, --artifact writes the settle artifact.
+            Close a lease into the approval record. A stage's id closes that stage alone, in the local ledger; a
+            shared budget's id closes the budget into the record once every stage is settled (E_STAGE_OPEN before). In the sealed workflow, --artifact writes the settle artifact.
             Either form copies a cap stop on the lease into the close, --artifact when it can read the record.
             Without --artifact, it writes a close line for each session the lease's run directory still shows open.
   settle    --from <settle artifact>     Copy a sealed workflow's settle artifact into the approval record,
@@ -35,7 +41,8 @@ export const HELP = `Usage: gstack-evals ledger <command> [options]
   reconcile --lease <id> --spent <usd> --words <text> --by <who> --source <provider usage export>
             The owner's settlement of a lease whose machine or local ledger is gone. It writes a close line for each
             session the lease's run directory still shows open.
-  status    [--item <name>]              Caps, committed spend, open leases and the approval words per line item.
+  status    [--item <name>]              Caps, committed spend, open leases and the approval words per line item,
+                                         and each stage of an open shared budget this machine's ledger holds.
   envelope  --program <name> --cap <usd> --skill-cap <usd> --skills <a,b,...> --credit-rate <usd per 1000 credits>
             --words <text> --by <who> --source <ref> [--branch <name>]
             Record a program's envelope with the owner's exact words: a ceiling for the program and one for each skill.
@@ -51,7 +58,7 @@ and --json. Amounts are dollars with up to six decimals. Guide: docs/budget-ledg
 const ALLOWED: Record<string, string[]> = {
   init: ["--cap", "--item", "--admission", "--words", "--by", "--source", "--branch", "--program", "--skills"],
   raise: ["--cap", "--item", "--words", "--by", "--source", "--branch"],
-  lease: ["--item", "--run", "--amount", "--ttl", "--machine", "--export", "--from", "--lease"],
+  lease: ["--item", "--run", "--amount", "--ttl", "--machine", "--export", "--from", "--lease", "--stage"],
   settle: ["--lease", "--artifact", "--from"],
   reconcile: ["--lease", "--spent", "--words", "--by", "--source"],
   status: ["--item", "--program"],
@@ -154,6 +161,7 @@ export async function ledgerCli(argv: string[], io: LedgerIo, env: Record<string
     } else if (cmd === "lease" && flags.has("--from")) {
       const file = readJson(need("--from"));
       if (!isRecordFile(file) || file.kind !== "lease") throw new Usage(one("--from") + " is not a lease export");
+      if (file.shared) throw sharedHere(file, "held from an export");
       const held = local();
       const prior = held.getLease(file.lease_id);
       if (prior && prior.state !== "open") throw new LedgerError("E_LEASE_CLOSED", "lease " + file.lease_id + " is already " + prior.state + " in the local ledger " + held.path + "; a settled lease is never held again");
@@ -169,7 +177,9 @@ export async function ledgerCli(argv: string[], io: LedgerIo, env: Record<string
       const ttl = one("--ttl") === undefined ? undefined : Math.round(Number(one("--ttl")) * 3_600_000);
       if (ttl !== undefined && !(ttl > 0)) throw new Usage("--ttl must be a positive number of hours");
       const amount = one("--amount") === undefined ? undefined : dollars("--amount");
-      const request = { item: need("--item"), run_id: need("--run"), machine_id: one("--machine"), amount_micros: amount, ttl_ms: ttl, warn };
+      const stage = one("--stage");
+      if (stage !== undefined && (exportTo || flags.has("--machine"))) throw new Usage("a stage of a shared budget is held in this machine's local ledger, so it takes no --export and no --machine");
+      const request = { item: need("--item"), run_id: need("--run"), machine_id: one("--machine"), amount_micros: amount, ttl_ms: ttl, warn, ...(stage !== undefined ? { stage } : {}) };
       if (exportTo) {
         try {
           writeFileSync(exportTo, "", { flag: "wx" });
@@ -185,15 +195,17 @@ export async function ledgerCli(argv: string[], io: LedgerIo, env: Record<string
         throw error;
       }
       if (exportTo) writeNew("--export", exportTo, JSON.stringify(exportLease(record, lease.lease_id), null, 2) + "\n", "lease " + lease.lease_id + " is recorded; write its export with gstack-evals ledger lease --lease " + lease.lease_id + " --export <file>");
-      print({ ...lease, warnings }, "LEASE: " + lease.lease_id + " item=" + lease.line_item + " run=" + lease.run_id + " amount=" + usd(lease.reserved_micros) + " machine=" + lease.machine_id + " expires=" + lease.expires_at + (exportTo ? " export=" + exportTo : ""));
+      print({ ...lease, warnings }, "LEASE: " + lease.lease_id + " item=" + lease.line_item + " run=" + lease.run_id + " amount=" + usd(lease.reserved_micros) + " machine=" + lease.machine_id + " expires=" + lease.expires_at + (exportTo ? " export=" + exportTo : "") + (stage !== undefined ? " stage=" + stage + " budget=" + lease.lease_id.slice(0, lease.lease_id.lastIndexOf("+")) : ""));
     } else if (cmd === "settle") {
       const artifact = one("--artifact");
       const held = flags.has("--from") ? null : local();
+      if (artifact && held && (held.stageBudget(need("--lease")) !== null || held.getLease(need("--lease"))?.file.shared)) throw new Usage("a shared budget and its stages settle on the machine that holds them, so they take no --artifact");
       const close = held === null ? importSettlement(record, readJson(need("--from")), warn) : settleLease(artifact ? null : record, held, need("--lease"), warn, artifact ? recordedStop(record, need("--lease")) : undefined);
+      const budget = held?.stageBudget(close.lease_id) ?? null;
       if (artifact) writeNew("--artifact", artifact, JSON.stringify(close, null, 2) + "\n", "the lease is staged to close in this ledger; run the same settle again with another --artifact file");
-      else if (held) closeSessions(record, close, held.getLease(close.lease_id) ? meterFigures(held, close.lease_id) : null, warn);
-      else closeSessions(record, close, null, warn, "the imported close carries no per-session figures", "gstack-evals ledger settle --lease " + close.lease_id);
-      print(close, "SETTLED: " + close.lease_id + " spent=" + usd(close.spent_micros) + " unknown=" + usd(close.unknown_micros) + " (" + close.unknown_calls + " calls)" + (artifact ? " artifact=" + artifact : " record=" + record));
+      else if (held && !budget) closeSessions(record, close, held.getLease(close.lease_id) ? meterFigures(held, close.lease_id) : null, warn);
+      else if (!held) closeSessions(record, close, null, warn, "the imported close carries no per-session figures", "gstack-evals ledger settle --lease " + close.lease_id);
+      print(close, "SETTLED: " + close.lease_id + " spent=" + usd(close.spent_micros) + " unknown=" + usd(close.unknown_micros) + " (" + close.unknown_calls + " calls)" + (artifact ? " artifact=" + artifact : budget ? " budget=" + budget : " record=" + record));
     } else if (cmd === "reconcile") {
       const source = need("--source");
       if (flags.get("--source")!.length > 1) throw new Usage("reconcile takes one --source, the provider usage export");
@@ -204,11 +216,16 @@ export async function ledgerCli(argv: string[], io: LedgerIo, env: Record<string
       const items = ledgerStatus(record, one("--item"));
       const paths = { record: recordPath(one("--ledger-record"), env), ledger: ledgerPath(one("--ledger"), env) };
       const lines = ["RECORD: " + paths.record.path + " (" + paths.record.rule + ")", "LEDGER: " + paths.ledger.path + " (" + paths.ledger.rule + ")"];
+      const stages: Record<string, LocalStage[]> = {};
       for (const s of items) {
         lines.push("ITEM: " + s.item + " cap=" + usd(s.cap_micros ?? 0) + " admission=" + (s.admission ?? "-") + " committed=" + usd(s.committed_micros) + " left=" + usd(Math.max(s.left_micros, 0)) + " run=" + (s.run_id ?? "-") + " leases=" + s.leases + " open=" + (s.open_lease?.lease_id ?? "-"));
         for (const q of s.approval?.quotes ?? []) lines.push("  words: " + JSON.stringify(q.words) + " by " + q.by + " (" + q.source + ")");
+        if (!s.open_lease || s.run_id !== sharedRun(s.item) || !existsSync(paths.ledger.path)) continue;
+        const held = local().stages(s.open_lease.lease_id);
+        if (held.length) stages[s.open_lease.lease_id] = held;
+        for (const g of held) lines.push("  STAGE: " + g.stage_id + " stage=" + g.stage + " run=" + g.run_id + " plan=" + usd(g.plan_micros) + " counts=" + usd(g.committed_micros) + " state=" + (g.state === "open" ? "open" : "closed"));
       }
-      print({ ...paths, items }, lines.join("\n"));
+      print({ ...paths, items, ...(Object.keys(stages).length ? { stages } : {}) }, lines.join("\n"));
     }
     if (warnings.length) io.err(warnings.join("\n"));
     return 0;

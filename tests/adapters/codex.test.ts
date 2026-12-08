@@ -7,6 +7,7 @@ import { join } from "node:path";
 import type { NextUser } from "../../src/adapters/claude-code/driver.ts";
 import { catalogEffort, codexArgs, codexConfig, codexDriver, codexEnv, readRollout, type CodexOptions } from "../../src/adapters/codex/driver.ts";
 import { hostDriver } from "../../src/adapters/host.ts";
+import { chatPrice } from "../../src/runner/pricing/prices.ts";
 import type { SidecarTask } from "../../src/skill-eval/contract/sidecar.ts";
 import type { AgentSession } from "../../src/trial/sandbox.ts";
 import { trialEnv } from "../../src/trial/env.ts";
@@ -295,6 +296,9 @@ describe.skipIf(!HAS_CODEX_CLI)("Codex adapter on codex exec --json, against a f
 
   // Value: protects=particle-1 runs on a Codex arm through OpenRouter's Responses route with the OpenRouter key and the row's routing; fails_when=the provider path or key is wrong; why_new=particle-1 is a fixed rung in every lane (Garry's rule); seam=codexConfig's base_url; no_claim=OpenRouter accepts Codex's request shape, which only a paid call shows
   test("particle-1 through OpenRouter's Responses route", async () => {
+    // The session runs on the wall clock, so it is checked against particle-1's row in force now: its rates changed on 2026-12-08 (tests/pricing/prices-schedule.test.ts pins both sides).
+    const row = chatPrice("openrouter:particle-ai/particle-1")!;
+    expect([[0.1, 1], [0.07, 0.5]]).toContainEqual([row.input, row.output]);
     const r = await run(final, { provider: "openrouter", model: "particle-ai/particle-1" });
     expect(r.outcome.termination).toEqual({ kind: "completed" });
     expect(r.outcome.turns).toEqual(["FINAL: summarized."]);
@@ -303,7 +307,7 @@ describe.skipIf(!HAS_CODEX_CLI)("Codex adapter on codex exec --json, against a f
     for (const u of sent) {
       expect(new URL(u.url).origin + new URL(u.url).pathname).toBe("https://openrouter.ai/api/v1/responses");
       expect(u.headers.get("authorization")).toBe("Bearer " + KEYS.OPENROUTER_API_KEY);
-      expect(u.body.provider).toEqual({ only: ["particle-ai"], allow_fallbacks: false, data_collection: "deny", max_price: { prompt: 0.1, completion: 1, request: 0, image: 0 } });
+      expect(u.body.provider).toEqual({ only: ["particle-ai"], allow_fallbacks: false, data_collection: "deny", max_price: { prompt: row.input, completion: row.output, request: 0, image: 0 } });
     }
   }, 180_000);
 });
