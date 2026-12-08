@@ -29,6 +29,18 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import {
+  assertPreflightGate,
+  PreflightGateError,
+  resolvePreflightTargets,
+  shouldEnforcePreflightGate,
+  type FetchLike,
+  type PreflightGateProof,
+  type PreflightGateReport,
+  type PreflightProvider,
+  type PreflightTarget,
+  type SelftestRunner,
+} from "../rig/preflight-gate.ts";
 import { canonical } from "../trial/cache.ts";
 import { GRADER_RUNTIMES, graderScript } from "./arms.ts";
 import type { GraderConfig } from "./loop.ts";
@@ -1760,7 +1772,7 @@ interface ParsedLockedFileEntry {
   mode: "0444" | "0555";
 }
 
-function computeGraderManifestDigest(files: readonly ParsedLockedFileEntry[]): string {
+export function computeGraderManifestDigest(files: readonly ParsedLockedFileEntry[]): string {
   const body = [...files]
     .sort((a, b) => a.path.localeCompare(b.path))
     .map((f) => JSON.stringify([f.path, f.sha256, f.bytes, f.mode]))
@@ -2064,6 +2076,30 @@ export interface GuardedHillclimbStepInput {
   graderLockCwd?: string;
   /** Optional hook run immediately after verifyGraderLock succeeds and before budget reservation (e.g. bind materialized grader). */
   onGraderLockVerified?: (verified: VerifiedGraderLock) => void;
+  /** Execution target; when "ubicloud" or budget >= $100, the pre-fleet gate runs before reservation/execution. */
+  execution?: "docker" | "ubicloud";
+  /** Optional explicit budget cap in USD (combined with templatePolicy.overnight_cap_usd and stepBudget). */
+  budgetCapUsd?: number;
+  /** Required providers for Check B (inferred from models when omitted; fails closed if both are absent). */
+  providers?: readonly PreflightProvider[];
+  /** Optional model ids used to infer providers, probe models, and pins. */
+  models?: readonly (string | { id: string; host?: string })[];
+  /** Optional explicit per-provider probe model overrides. */
+  probeModels?: Partial<Record<PreflightProvider, string>>;
+  /** Optional explicit per-provider OpenRouter pin overrides. */
+  providerPins?: Partial<Record<PreflightProvider, string>>;
+  /** Optional paired per-route probe targets (preserves multi-model/pin combinations per provider). */
+  preflightTargets?: readonly PreflightTarget[];
+  /** Optional environment map for provider key lookup (defaults to process.env). */
+  env?: Record<string, string | undefined>;
+  /** Injectable fetch for deterministic keyless tests (never a bypass). */
+  preflightFetch?: FetchLike;
+  /** Injectable selftest runner for deterministic keyless tests (never a bypass). */
+  preflightSelftest?: SelftestRunner;
+  /** In-process proof minted by an outer runPreflightGate() call to prevent duplicate live probes. */
+  preflightProof?: PreflightGateProof | null;
+  /** Optional callback invoked immediately after the pre-fleet gate passes. */
+  onPreflightGatePassed?: (report: PreflightGateReport) => void;
   execute: () => Promise<{ candidate: HillclimbMetrics; actualUsd: number }> | { candidate: HillclimbMetrics; actualUsd: number };
 }
 
@@ -2072,6 +2108,7 @@ export interface GuardedHillclimbStepResult {
   diff: SingleKnobDiffResult;
   decision: HillclimbDecision;
   graderLock?: VerifiedGraderLock;
+  preflightGate?: PreflightGateReport;
 }
 
 /**
@@ -2109,6 +2146,63 @@ export async function runGuardedHillclimbStep(input: GuardedHillclimbStepInput):
     : undefined;
   if (verifiedGraderLock) {
     input.onGraderLockVerified?.(verifiedGraderLock);
+  }
+
+  const effectiveBudgetCapUsd = Math.max(
+    input.templatePolicy.overnight_cap_usd,
+    input.budgetCapUsd ?? 0,
+    input.stepBudget.worstCaseUsd + (input.stepBudget.reserveUsd ?? 0),
+  );
+  let preflightGate: PreflightGateReport | undefined;
+  if (shouldEnforcePreflightGate({ execution: input.execution, budgetCapUsd: effectiveBudgetCapUsd })) {
+    const inferred =
+      input.models && input.models.length > 0 ? resolvePreflightTargets(input.models) : null;
+    const providers =
+      input.providers && input.providers.length > 0
+        ? [...input.providers]
+        : inferred && inferred.providers.length > 0
+          ? inferred.providers
+          : null;
+    if (!providers || providers.length === 0) {
+      const reason =
+        "runGuardedHillclimbStep requires explicit providers or models when pre-fleet gate applies (fail-closed; no default provider)";
+      throw new PreflightGateError("E_PREFLIGHT_GATE", reason, {
+        ok: false,
+        code: "E_PREFLIGHT_GATE",
+        reason,
+        selftest: { ok: false, code: "E_PREFLIGHT_SELFTEST", checks: [], durationMs: 0 },
+        providers: null,
+        proof: null,
+        durationMs: 0,
+      });
+    }
+    const targets = input.preflightTargets
+      ? [...input.preflightTargets]
+      : inferred?.targets.map((t) => {
+          const modelOver = input.probeModels?.[t.provider]?.trim();
+          const pinOver = input.providerPins?.[t.provider]?.trim();
+          if (!modelOver && !pinOver) return t;
+          const nextModel = modelOver || t.model;
+          const modelChanged = Boolean(modelOver && modelOver !== t.model);
+          const nextPin = pinOver ?? (modelChanged ? undefined : t.providerPin);
+          return {
+            ...t,
+            model: nextModel,
+            providerPin: nextPin,
+            ...(modelChanged ? { providerRouting: undefined } : {}),
+          };
+        });
+    preflightGate = await assertPreflightGate({
+      providers,
+      ...(targets && targets.length > 0 ? { targets } : {}),
+      models: { ...(inferred?.models ?? {}), ...(input.probeModels ?? {}) },
+      providerPins: { ...(inferred?.providerPins ?? {}), ...(input.providerPins ?? {}) },
+      env: input.env,
+      fetchImpl: input.preflightFetch,
+      selftest: input.preflightSelftest,
+      proof: input.preflightProof,
+    });
+    input.onPreflightGatePassed?.(preflightGate);
   }
 
   withBudgetLock(input.budgetPath, () => {
@@ -2172,5 +2266,6 @@ export async function runGuardedHillclimbStep(input: GuardedHillclimbStepInput):
     diff,
     decision,
     ...(verifiedGraderLock ? { graderLock: verifiedGraderLock } : {}),
+    ...(preflightGate ? { preflightGate } : {}),
   };
 }

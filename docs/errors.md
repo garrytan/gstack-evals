@@ -642,6 +642,9 @@ Each entry gives the meaning, the fix, and these facts:
 | [AMBIGUOUS_SEND](#ambiguous_send) | warning | U9 |
 | [BUDGET_EXHAUSTED](#budget_exhausted) | warning | U9 |
 | [SKIPPED_MATH](#skipped_math) | warning | U9 |
+| [E_PREFLIGHT_SELFTEST](#e_preflight_selftest) | 2 | U20 |
+| [E_PROVIDER_PREFLIGHT](#e_provider_preflight) | 2 | U20 |
+| [E_PREFLIGHT_GATE](#e_preflight_gate) | 2 | U20 |
 
 ## Exit 1: the edit lost something (FAIL)
 
@@ -5110,6 +5113,30 @@ A stage of a shared budget is still open where it must not be. Either a settle n
 Fix: Settle each open stage first with gstack-evals ledger settle --lease &lt;stage id> (gstack-evals ledger status lists them), then settle the shared budget. For a new stage, settle the open stage of that name or give the new one another name.
 
 Exit 2. Side effects: None: no lease or stage was closed and no reservation changed. Retry safe: yes. Resumable: yes. Owner: U4.
+
+### E_PREFLIGHT_SELFTEST
+
+The keyless pre-fleet planted-bug selftest failed before booting any VM or starting a paid wave: a clean control fixture failed or a planted mutation (grader mutation, proxy metering or usage fault, cap-stop or reserve ceiling breach, sandbox containment or network-leak fault, or judge-config or verdict-format fault) did not fail closed.
+
+Fix: Inspect the failing selftest check id and detail on stderr, fix the broken guard or fixture, and rerun gstack-evals preflight-gate --selftest-only.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_PROVIDER_PREFLIGHT
+
+The 1-call live provider API key and quota preflight failed closed before booting any VM or starting a paid wave: a required key was missing or blank, the provider returned HTTP 401, 402 (prepayment depleted), 403, 429, or 5xx, the request timed out or failed on the network, or HTTP 200 returned an empty body, error envelope, missing content, or zero output tokens.
+
+Fix: Inspect the named provider, HTTP status, and failure class on stderr (API keys and Authorization headers are never printed). Top up prepayment on 402, repair credentials on 401 or 403, or resolve quota and endpoint health, then rerun gstack-evals preflight-gate.
+
+Exit 2. Side effects: At most one minimal token-capped probe request per required route (typical &lt;$0.001, estimated &lt;=$0.01 on priced routes); no VM was booted and no paid wave started. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_PREFLIGHT_GATE
+
+The mandatory pre-fleet gate (keyless planted-bug selftest plus 1-call live provider API key and quota preflight) refused to start a Ubicloud VM boot or paid wave >= $100.
+
+Fix: Resolve every reported E_PREFLIGHT_SELFTEST or E_PROVIDER_PREFLIGHT failure and rerun; live Ubicloud boots and paid waves >= $100 have no bypass flag.
+
+Exit 2. Side effects: At most one minimal token-capped probe request per required route (typical &lt;$0.001, estimated &lt;=$0.01 on priced routes); no VM was booted and no paid wave started. Retry safe: yes. Resumable: no. Owner: U20.
 
 ## Exit 3: calibration failed (INCOMPLETE)
 

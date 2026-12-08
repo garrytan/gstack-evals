@@ -7,7 +7,7 @@
 // literal call (diet.md's) runs in tests. The real Claude Code and Codex adapters are U10's and the trial module U9's;
 // until they land, a call on a real host stops after preflight's own checks.
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { FakeHostError, loadScript } from "../../adapters/_fake/host.ts";
 import { containerRunner } from "../../trial/sandbox.ts";
@@ -39,7 +39,8 @@ import { spawnSync } from "node:child_process";
 import { skillName } from "./arms.ts";
 import { isReasonCode } from "../../errors/codes.ts";
 import { flagHelp, parseFlags, SKILL_EVAL_FLAGS } from "./flags.ts";
-import { diskReadings, preflight, type PreflightReport, type Stop } from "./preflight.ts";
+import { diskReadings, preflight, runLivePreflightGate, type PreflightReport, type Stop } from "./preflight.ts";
+import { runPreflightSelftest, shouldEnforcePreflightGate, type FetchLike, type SelftestRunner } from "../../rig/preflight-gate.ts";
 import { MirrorAliasError, mirrorRun } from "./mirror.ts";
 import { outputCapsFor } from "./policy.ts";
 import { homedir, tmpdir } from "node:os";
@@ -114,7 +115,12 @@ function printStops(io: Io, stops: readonly Stop[]): void {
   for (const s of stops) io.err(codeLines(s.code, [s.message], s.fix));
 }
 
-export async function skillEvalCommand(argv: string[], io: Io = consoleIo, env: Env = process.env, mode: "run" | "preflight" = "run"): Promise<number> {
+export interface SkillEvalGateOptions {
+  preflightFetch?: FetchLike;
+  preflightSelftest?: SelftestRunner;
+}
+
+export async function skillEvalCommand(argv: string[], io: Io = consoleIo, env: Env = process.env, mode: "run" | "preflight" = "run", gateOpts: SkillEvalGateOptions = {}): Promise<number> {
   if (mode === "run" && argv[0] === "init") return initCommand(argv.slice(1), io);
   if (mode === "run" && argv.includes("--lock")) return lockWithChecks(argv.filter((a) => a !== "--lock"), io, env);
   const parsed = parseFlags(argv, SKILL_EVAL_FLAGS, env);
@@ -167,20 +173,48 @@ export async function skillEvalCommand(argv: string[], io: Io = consoleIo, env: 
       io.out(json ? JSON.stringify(report.plan) : planLines(report.plan!, call.parallel).join("\n"));
       return 0;
     }
+    let ranLiveProviderProbe = false;
+    if (!call.dryRun && !isFakeHost(env) && report.stops.length === 0) {
+      if (mode === "preflight" && !shouldEnforcePreflightGate({ budgetCapMicros: call.spendCap })) {
+        // Under $100, preflight stays strictly $0 by running Check A (keyless planted-bug selftest) only.
+        const st = await (gateOpts.preflightSelftest ?? runPreflightSelftest)();
+        if (!st.ok) {
+          const failed = st.checks.filter((c) => !c.ok).map((c) => c.id + ": " + c.detail);
+          report.stops.push({ code: "E_PREFLIGHT_SELFTEST", message: failed.join("; ") || "keyless planted-bug selftest failed" });
+        } else {
+          report.passed.push("preflight-gate: keyless planted-bug selftest passed ($0 API)");
+        }
+      } else if (!(mode === "run" && call.resume)) {
+        // For --resume runs, crash recovery (recoverRun) runs first inside runOnRealHost before Check B.
+        const gateRes = await runLivePreflightGate(call, report, {
+          env,
+          fetchImpl: gateOpts.preflightFetch,
+          selftest: gateOpts.preflightSelftest,
+        });
+        if (gateRes) ranLiveProviderProbe = true;
+      }
+    }
     if (!json) for (const line of report.passed) io.out("ok " + line);
     if (report.stops.length) {
       if (report.plan && report.stops.some((s) => s.code === "E_USAGE" && s.message.startsWith("--spend-cap"))) io.out(planLines(report.plan, call.parallel).join("\n"));
       return refuse(report.stops, report.env_names);
     }
     if (mode === "preflight") {
-      io.out(json ? JSON.stringify({ preflight: "pass", steps: report.passed, warnings: report.warnings.map((w) => w.code + " " + w.message) }) : "PREFLIGHT: pass (" + report.passed.length + " steps; nothing was spent)");
+      const spendNote = ranLiveProviderProbe
+        ? "1 minimal token-capped provider probe per route (typical <$0.001, estimated <=$0.01 on priced routes); no eval wave spent"
+        : "nothing was spent";
+      io.out(
+        json
+          ? JSON.stringify({ preflight: "pass", steps: report.passed, live_provider_probe: ranLiveProviderProbe, warnings: report.warnings.map((w) => w.code + " " + w.message) })
+          : "PREFLIGHT: pass (" + report.passed.length + " steps; " + spendNote + ")",
+      );
       return 0;
     }
     if (isFakeHost(env) && call.resume) {
       io.err(codeLines("E_USAGE", ["skill-eval: --resume continues a run on Claude Code or Codex; the fake host keeps no journal to resume"], HINT));
       return 2;
     }
-    const exit = isFakeHost(env) ? runOnFakeHost(call, report, io, env, json) : await runOnRealHost(call, report, io, env, json);
+    const exit = isFakeHost(env) ? runOnFakeHost(call, report, io, env, json) : await runOnRealHost(call, report, io, env, json, dockerRig, gateOpts);
     return mirrorReceipts(call, io, json) ? exit : 2;
   } catch (error) {
     return internal(io, call, error, report?.env_names ?? [], env, json, mode);
@@ -255,7 +289,7 @@ interface RunFile {
 }
 
 /** After preflight on Claude Code or Codex: the Docker rig, calibration, the trials, then U6's verdict. makeRig is the Docker rig except in tests. --resume continues the run in its out directory; --repair reruns the cells whose key changed under a new verdict id. */
-export async function runOnRealHost(call: Call, report: PreflightReport, io: Io, env: Env, json: boolean, makeRig: typeof dockerRig = dockerRig): Promise<number> {
+export async function runOnRealHost(call: Call, report: PreflightReport, io: Io, env: Env, json: boolean, makeRig: typeof dockerRig = dockerRig, gateOpts: SkillEvalGateOptions = {}): Promise<number> {
   const resume = call.resume;
   const started = Date.now();
   const ids = new Set(report.tasks.map((t) => t.id));
@@ -282,10 +316,45 @@ export async function runOnRealHost(call: Call, report: PreflightReport, io: Io,
     if (prior.recovery && !prior.ended) {
       const bin = env.GSTACK_EVALS_DOCKER_BIN || "docker";
       const local = openLocalLedger(call.ledger);
-      const recovery = prior.recovery;
-      const { settled } = await recoverRun({ stopProxy: () => void spawnSync(bin, ["rm", "-f", recovery.proxy_container], { stdio: "ignore" }), journal: recovery.journal, ledger: local, settle: (journaled) => settleLease(call.record.path, local, recovery.lease_id, undefined, journaledStop(local, recovery.lease_id, journaled)) });
-      prior.ended = { exit_code: 2, reasons: [], committed: settled.spent_micros, ...(settled.unknown_micros ? { held: settled.unknown_micros } : {}) };
+      try {
+        const recovery = prior.recovery;
+        const { settled } = await recoverRun({ stopProxy: () => void spawnSync(bin, ["rm", "-f", recovery.proxy_container], { stdio: "ignore" }), journal: recovery.journal, ledger: local, settle: (journaled) => settleLease(call.record.path, local, recovery.lease_id, undefined, journaledStop(local, recovery.lease_id, journaled)) });
+        prior.ended = { exit_code: 2, reasons: [], committed: settled.spent_micros, ...(settled.unknown_micros ? { held: settled.unknown_micros } : {}) };
+        prior.recovery = null;
+        const tmpRun = runFile + ".tmp-" + process.pid + "-" + randomUUID().slice(0, 8);
+        writeFileSync(tmpRun, JSON.stringify(prior, null, 2) + "\n");
+        renameSync(tmpRun, runFile);
+      } finally {
+        local.close();
+      }
     }
+  }
+  // Enforce pre-fleet gate strictly AFTER any crash recovery (so dead proxy/lease always settle) and BEFORE makeRig / any new lease.
+  const gateBefore = report.stops.length;
+  await runLivePreflightGate(call, report, {
+    env,
+    fetchImpl: gateOpts.preflightFetch,
+    selftest: gateOpts.preflightSelftest,
+  });
+  if (report.stops.length > gateBefore) {
+    const newStops = report.stops.slice(gateBefore);
+    printStops(io, newStops);
+    if (json) {
+      writeErrorRecord(
+        out,
+        errorRecord(
+          {
+            code: newStops[0]!.code,
+            operation: "preflight",
+            message: newStops.map((s) => s.code + " " + s.message).join("\n"),
+            context: errorContext(call, report.env_names, env),
+          },
+          env,
+        ),
+        io.out,
+      );
+    }
+    return 2;
   }
   const committedBefore = prior ? prior.committed_before + (prior.ended?.committed ?? 0) : 0;
   const runId = prior?.run_id ?? call.runId;

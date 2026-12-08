@@ -18,8 +18,11 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chatPrice, openRouterRouting, priceRequest, removeWebSearchTools, reservationMicros } from "../../runner/pricing/prices.ts";
+import { classifyProviderResponse } from "../../rig/preflight-gate.ts";
 import { MeteringProxy, type BindRequest } from "../../runner/proxy/metering-proxy.ts";
 import type { CallOutcome, CellAttempt, LedgerReply, Reservation, ReservationLedger } from "../../types.ts";
+
+export { classifyProviderResponse };
 
 export const RECORDED_VOICE_REQUEST = join(import.meta.dir, "recorded", "codex-0.170-voice-request.json");
 export const MAIN = "anthropic:claude-opus-5-5";
@@ -36,7 +39,7 @@ export interface Check {
   detail: string;
 }
 export interface PreflightReport {
-  preflight: "voice-web-search" | "carbon-route";
+  preflight: "voice-web-search" | "carbon-route" | "fail-closed-classifier";
   ok: boolean;
   checks: Check[];
 }
@@ -204,8 +207,60 @@ export async function carbonRoutePreflight(): Promise<PreflightReport> {
   return { preflight: "carbon-route", ok: checks.every((c) => c.ok), checks };
 }
 
+/**
+ * Shared fail-closed provider response classifier check: proves clean 200 responses pass while
+ * HTTP 401/402/403/429 and empty HTTP 200 variants fail closed through the shared preflight-gate classifier.
+ */
+export async function failClosedClassifierPreflight(): Promise<PreflightReport> {
+  const checks: Check[] = [];
+  let nextResponse: () => Response = () => new Response("", { status: 200 });
+  await withProxy(() => nextResponse(), false, async (rig) => {
+    const judge = rig.bind({ models: ["openrouter:" + CARBON], cell: { ...CELL, arm: "judge", model: CARBON } });
+    const req = () => rig.call(judge, "/openrouter/v1/chat/completions", carbonJudgeRequest());
+
+    nextResponse = () =>
+      new Response(
+        JSON.stringify({
+          id: "gen-ok",
+          model: CARBON,
+          choices: [{ index: 0, message: { role: "assistant", content: "OK" }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 100, completion_tokens: 12, total_tokens: 112 },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    const okRes = await req();
+    const okBody = await okRes.text();
+    const okClass = classifyProviderResponse("openrouter", okRes.status, okBody);
+    checks.push(check("clean 200 passes shared classifier", okRes.status === 200 && okClass.ok, okClass.detail));
+
+    for (const [status, wantKind] of [[401, "auth_rejected"], [402, "prepayment_depleted"], [403, "auth_rejected"], [429, "rate_limited"]] as const) {
+      const direct = classifyProviderResponse("openrouter", status, JSON.stringify({ error: { code: status, message: "refused" } }));
+      checks.push(check("HTTP " + status + " fails closed as " + wantKind, !direct.ok && direct.kind === wantKind && direct.code === "E_PROVIDER_PREFLIGHT", direct.detail));
+    }
+
+    nextResponse = () => new Response(JSON.stringify({ error: { message: "bad key" } }), { status: 401, headers: { "content-type": "application/json" } });
+    const proxy401 = await req();
+    const proxy401Body = await proxy401.text();
+    checks.push(check("proxy turns upstream 401 into fail-closed E_KEY_REJECTED", proxy401.status === 502 && proxy401Body.includes("E_KEY_REJECTED"), "status " + proxy401.status));
+
+    nextResponse = () => new Response("", { status: 200, headers: { "content-type": "application/json" } });
+    const emptyRes = await req();
+    const emptyBody = await emptyRes.text();
+    const emptyClass = classifyProviderResponse("openrouter", emptyRes.status, emptyBody);
+    const emptyLedger = [...rig.ledger.reservations.values()].at(-1);
+    checks.push(check("empty HTTP 200 fails closed as empty_200 without $0 billing", !emptyClass.ok && emptyClass.kind === "empty_200" && emptyLedger?.state === "unknown", emptyClass.detail + "; state=" + emptyLedger?.state));
+
+    const errorIn200 = classifyProviderResponse("openrouter", 200, JSON.stringify({ error: { code: 402, message: "prepayment depleted" } }));
+    checks.push(check("JSON error inside HTTP 200 fails closed as empty_200", !errorIn200.ok && errorIn200.kind === "empty_200", errorIn200.detail));
+
+    const emptyContent = classifyProviderResponse("openrouter", 200, JSON.stringify({ choices: [{ message: { role: "assistant", content: "", reasoning: "thought" } }], usage: { prompt_tokens: 10, completion_tokens: 16, total_tokens: 26 } }));
+    checks.push(check("empty assistant content inside HTTP 200 fails closed as empty_200", !emptyContent.ok && emptyContent.kind === "empty_200", emptyContent.detail));
+  });
+  return { preflight: "fail-closed-classifier", ok: checks.every((c) => c.ok), checks };
+}
+
 if (import.meta.main) {
-  const reports = [await voiceWebSearchPreflight(), await carbonRoutePreflight()];
+  const reports = [await voiceWebSearchPreflight(), await carbonRoutePreflight(), await failClosedClassifierPreflight()];
   console.log(JSON.stringify(reports, null, 2));
   const failed = reports.flatMap((r) => r.checks.filter((c) => !c.ok).map((c) => r.preflight + ": " + c.name));
   if (failed.length) {

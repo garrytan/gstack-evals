@@ -11,6 +11,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statfsSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { ASYNC_QUESTION_MODELS, offersAsyncQuestion } from "../../adapters/codex/driver.ts";
+import { cellFor } from "../../arms/cells.ts";
 import type { ReasonCode } from "../../errors/codes.ts";
 import { usd } from "../../runner/ledger/money.ts";
 import { ledgerStatus, sharedRun, stageRoom } from "../../runner/ledger/ledger.ts";
@@ -26,6 +27,17 @@ import { owningSkill } from "../lock/cli.ts";
 import { LOCK_FILE, lockCommit, lockDrift, readLock, type Lock } from "../lock/lock.ts";
 import type { GateEvidence } from "../verdict/lock.ts";
 import { rederiveLock } from "../verdict/lock.ts";
+import {
+  PREFLIGHT_GATE_BUDGET_THRESHOLD_MICROS,
+  runPreflightGate,
+  shouldEnforcePreflightGate,
+  type FetchLike,
+  type PreflightGateProof,
+  type PreflightGateReport,
+  type PreflightProvider,
+  type PreflightTarget,
+  type SelftestRunner,
+} from "../../rig/preflight-gate.ts";
 import { HOST_PROVIDERS, type Call } from "./call.ts";
 import { plan, type Plan } from "./dry-run.ts";
 import { DEFAULT_POLICY, familyOf, modelProblem, providerOf, type PolicyProvider } from "./policy.ts";
@@ -51,6 +63,8 @@ export interface PreflightReport {
   lock: { lock: Lock; commit: string; gate: GateEvidence | null } | null;
   /** Names of the variables preflight read, never their values. */
   env_names: string[];
+  /** In-process proof minted when runLivePreflightGate passes, avoiding duplicate live probes in runOnRealHost. */
+  gateProof?: PreflightGateProof | null;
 }
 
 export interface PreflightOptions {
@@ -288,6 +302,96 @@ export function preflight(call: Call, opts: PreflightOptions): PreflightReport {
   if (host) report.stops.push(host);
   else report.passed.push("host: " + call.host + " adapter ready");
   return report;
+}
+
+export const PREFLIGHT_GATE_MIN_SPEND_CAP_MICROS = PREFLIGHT_GATE_BUDGET_THRESHOLD_MICROS;
+
+export interface LivePreflightGateOptions {
+  env?: Record<string, string | undefined>;
+  /** True when live preflight is explicitly invoked (e.g. gstack-evals preflight on a real host). */
+  livePreflight?: boolean;
+  fetchImpl?: FetchLike;
+  selftest?: SelftestRunner;
+  timeoutMs?: number;
+}
+
+/** Required providers and paired (provider, model) targets for a skill-eval call (subjects, stack voices on Claude, judge when judged, usersim when interactive). */
+export function preflightTargets(
+  call: Call,
+  report: Pick<PreflightReport, "contract" | "tasks">,
+): { providers: PreflightProvider[]; models: Partial<Record<PreflightProvider, string>>; targets: PreflightTarget[] } {
+  const ext = report.contract?.ext?.sidecar?.tasks ?? {};
+  const interactive = report.tasks.some((t) => isInteractive(ext[t.id]));
+  const judged = report.tasks.some((t) => ext[t.id]?.judge !== undefined);
+  const hasClaudeStack = call.host === "claude" && call.arms.arms.some((a) => a.kind === "stack");
+  const providers = new Set<PreflightProvider>();
+  const seenTargets = new Set<string>();
+  const targets: PreflightTarget[] = [];
+  const models: Partial<Record<PreflightProvider, string>> = {};
+  const add = (m: string, isSubject = false) => {
+    const p = providerOf(call.policy, m);
+    if (p) {
+      const apiFormat = isSubject && p === "openrouter" && call.host === "claude" ? ("messages" as const) : undefined;
+      providers.add(p);
+      if (!models[p]) models[p] = m;
+      const key = p + "|" + m + "|" + (apiFormat ?? "");
+      if (!seenTargets.has(key)) {
+        seenTargets.add(key);
+        targets.push({ provider: p, model: m, ...(apiFormat ? { apiFormat } : {}) });
+      }
+    }
+  };
+  for (const m of call.models) {
+    add(m, true);
+    if (hasClaudeStack) {
+      const voice = cellFor(m).voice;
+      if (voice) add(voice, false);
+    }
+  }
+  if (judged) add(call.judgeModel, false);
+  if (interactive) add(call.usersimModel, false);
+  return { providers: [...providers], models, targets };
+}
+
+/** Required providers for a skill-eval call (subjects, judge when judged, usersim when interactive). */
+export function preflightProviders(call: Call, report: Pick<PreflightReport, "contract" | "tasks">): PreflightProvider[] {
+  return preflightTargets(call, report).providers;
+}
+
+/**
+ * Enforces the non-bypassable pre-fleet gate (keyless planted-bug selftest + 1-call live provider preflight)
+ * whenever spend cap >= $100 or live preflight is explicitly requested on a non-dry-run call.
+ */
+export async function runLivePreflightGate(
+  call: Call,
+  report: PreflightReport,
+  opts: LivePreflightGateOptions = {},
+): Promise<PreflightGateReport | null> {
+  if (call.dryRun) return null;
+  if (!shouldEnforcePreflightGate({ budgetCapMicros: call.spendCap, alwaysLive: opts.livePreflight === true })) {
+    return null;
+  }
+  const { providers, models, targets } = preflightTargets(call, report);
+  const gate = await runPreflightGate({
+    providers,
+    targets,
+    models,
+    env: opts.env ?? process.env,
+    fetchImpl: opts.fetchImpl,
+    selftest: opts.selftest,
+    timeoutMs: opts.timeoutMs,
+    proof: report.gateProof ?? null,
+  });
+  if (!gate.ok) {
+    report.stops.push({
+      code: gate.code ?? "E_PREFLIGHT_GATE",
+      message: gate.reason ?? "pre-fleet gate refused",
+    });
+  } else {
+    report.gateProof = gate.proof;
+    report.passed.push("preflight-gate: keyless selftest + 1-call live provider preflight passed (" + providers.join(", ") + ")");
+  }
+  return gate;
 }
 
 /** gstack-evals preflight: the call's flags, the same steps as a paid call, and no run. */

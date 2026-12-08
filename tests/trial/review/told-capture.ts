@@ -159,8 +159,23 @@ export async function captureOne(name: string, args: readonly string[]): Promise
     io.out = (t: string) => (process.stderr.write("OUT " + t + "\n"), o(t));
     io.err = (t: string) => (process.stderr.write("ERR " + t + "\n"), e(t));
   }
+  const stubPreflightFetch = async (input: string | URL | Request) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.includes("anthropic.com") || url.includes("openrouter.ai/api/v1/messages")) {
+      return new Response(JSON.stringify({ content: [{ type: "text", text: "OK" }], usage: { input_tokens: 4, output_tokens: 2 } }), { status: 200 });
+    }
+    if (url.includes("openai.com")) {
+      return new Response(JSON.stringify({ status: "completed", output_text: "OK", usage: { input_tokens: 4, output_tokens: 2, total_tokens: 6 } }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ choices: [{ message: { content: "OK" } }], usage: { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 } }), { status: 200 });
+  };
+  const stubPreflightSelftest = async () => ({ ok: true, code: null, checks: [], durationMs: 0 });
+  const stubEnv: Record<string, string> = {
+    XDG_STATE_HOME: join(root, "state"),
+    ...Object.fromEntries(["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"].map((k) => [k, "capture-stub"])),
+  };
   try {
-    const code = await main(argv, io, { XDG_STATE_HOME: join(root, "state") });
+    const code = await main(argv, io, stubEnv, { preflightFetch: stubPreflightFetch, preflightSelftest: stubPreflightSelftest });
     const text = io.text();
     const clean = (value: unknown): unknown => JSON.parse(JSON.stringify(value ?? null).replaceAll(root, "<root>").replaceAll(s.root, "<source>").replaceAll(REPO_ROOT, "<repo>").replaceAll(proxyUrl || "\u0000", "<proxy>").replaceAll(s.head, "<head>").replaceAll(s.head.slice(0, 12), "<head12>").replaceAll(s.head.slice(0, 8), "<head8>").replaceAll(s.base, "<base>"));
     const journal = (() => {

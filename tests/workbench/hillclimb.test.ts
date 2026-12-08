@@ -22,7 +22,7 @@ import {
   parseGitNumstat,
   parseHillclimbTemplate,
   reserveOvernightStep,
-  runGuardedHillclimbStep,
+  runGuardedHillclimbStep as rawRunGuardedHillclimbStep,
   settleOvernightStep,
   verifyGraderLock,
   verifyHoldoutLock,
@@ -59,6 +59,16 @@ import type { ArmRequest, ArmRunner, ArmSession } from "../../src/workbench/arms
 import { readLog } from "../../src/workbench/log.ts";
 import { checkLoop, type LoopConfig } from "../../src/workbench/loop.ts";
 import { graduate, loopPaths, openLoop, runHillclimbTry, runTry, showLog, type LoopDeps } from "../../src/workbench/ops.ts";
+import { mockOkPreflightFetch, mockOkPreflightSelftest, STUB_PREFLIGHT_ENV } from "./helpers.ts";
+
+const runGuardedHillclimbStep: typeof rawRunGuardedHillclimbStep = (input) =>
+  rawRunGuardedHillclimbStep({
+    models: ["claude-opus-5-5"],
+    env: STUB_PREFLIGHT_ENV,
+    preflightFetch: mockOkPreflightFetch,
+    preflightSelftest: mockOkPreflightSelftest,
+    ...input,
+  });
 import { loopConfig } from "./helpers.ts";
 
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -875,7 +885,7 @@ describe("review false-blocker hill-climber template and composed gate", () => {
       ...loopConfig({
         loop_id: "hc-ops-1",
         ledger: { item: "loop-hc-ops-1" },
-        models: [{ id: "m1", host: "claude" }],
+        models: [{ id: "claude-opus-5-5", host: "claude" }],
         runner: { ...baseCfg.runner, units: split.devUnitIds } as LoopConfig["runner"],
         per_try_cap_usd: 35,
         session_allowance_usd: 3.5,
@@ -975,6 +985,9 @@ describe("review false-blocker hill-climber template and composed gate", () => {
       ledger: join(dir, "ledger.sqlite"),
       local: () => null,
       runner: () => fakeRunner,
+      env: STUB_PREFLIGHT_ENV,
+      preflightFetch: mockOkPreflightFetch,
+      preflightSelftest: mockOkPreflightSelftest,
       out: (s) => out.push(s),
       err: (s) => err.push(s),
     };
@@ -1124,7 +1137,7 @@ describe("review false-blocker hill-climber template and composed gate", () => {
       ...loopConfig({
         loop_id: "hc-ops-grad",
         ledger: { item: "loop-hc-ops-grad" },
-        models: [{ id: "m1", host: "claude" }],
+        models: [{ id: "claude-opus-5-5", host: "claude" }],
         runner: { ...baseCfg.runner, units: bigSubLock.devUnitIds } as LoopConfig["runner"],
         per_try_cap_usd: 35,
         session_allowance_usd: 3.5,
@@ -1377,7 +1390,7 @@ describe("review false-blocker hill-climber template and composed gate", () => {
       ...loopConfig({
         loop_id: "hc-promote-1",
         ledger: { item: "loop-hc-promote-1" },
-        models: [{ id: "m1", host: "claude" }],
+        models: [{ id: "claude-opus-5-5", host: "claude" }],
         runner: { ...baseCfg.runner, units: split.devUnitIds } as LoopConfig["runner"],
         per_try_cap_usd: 35,
         session_allowance_usd: 3.5,
@@ -1473,6 +1486,9 @@ describe("review false-blocker hill-climber template and composed gate", () => {
       ledger: join(dir, "ledger.sqlite"),
       local: () => null,
       runner: () => fakeRunner,
+      env: STUB_PREFLIGHT_ENV,
+      preflightFetch: mockOkPreflightFetch,
+      preflightSelftest: mockOkPreflightSelftest,
       out: (s) => out.push(s),
       err: (s) => err.push(s),
     };
@@ -2003,7 +2019,7 @@ describe("immutable grader lock verification (gstack-eval-plan verify-grader, R1
       ...loopConfig({
         loop_id: "hc-vglock-1",
         ledger: { item: "loop-hc-vglock-1" },
-        models: [{ id: "m1", host: "claude" }],
+        models: [{ id: "claude-opus-5-5", host: "claude" }],
         runner: { ...baseCfg.runner, units: split.devUnitIds } as LoopConfig["runner"],
         grader: commandGrader,
         per_try_cap_usd: 35,
@@ -2098,6 +2114,9 @@ describe("immutable grader lock verification (gstack-eval-plan verify-grader, R1
       ledger: join(dir, "ledger.sqlite"),
       local: () => null,
       runner: () => fakeRunner,
+      env: STUB_PREFLIGHT_ENV,
+      preflightFetch: mockOkPreflightFetch,
+      preflightSelftest: mockOkPreflightSelftest,
       exec: async (argv, opts) => {
         executedGraderArgvs.push([...argv]);
         const proc = Bun.spawn(argv, { cwd: opts.cwd, env: opts.env, stdout: "pipe", stderr: "pipe" });
@@ -2521,6 +2540,9 @@ describe("immutable grader lock verification (gstack-eval-plan verify-grader, R1
         ledger: join(dir, "ledger-" + label + ".sqlite"),
         local: () => null,
         runner: () => runner,
+        env: STUB_PREFLIGHT_ENV,
+        preflightFetch: mockOkPreflightFetch,
+        preflightSelftest: mockOkPreflightSelftest,
         out: () => {},
         err: () => {},
       };
