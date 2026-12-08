@@ -32,6 +32,8 @@ import { recipeHash } from "../../rig/recipe.ts";
 import { openLocalLedger, STAGE_STOP_SCOPE } from "../../runner/ledger/local.ts";
 import { journaledStop, settleLease } from "../../runner/ledger/ledger.ts";
 import { LedgerError } from "../../runner/ledger/record.ts";
+import { DEFAULT_MAX_TOOL_OUTPUT_BYTES, type ArtifactBoundsConfig } from "../../trial/artifacts.ts";
+import { DEFAULT_RESOLVER_MODE } from "../../trial/offering.ts";
 import { recoverRun } from "../../trial/proxy.ts";
 import { spawnSync } from "node:child_process";
 import { skillName } from "./arms.ts";
@@ -138,6 +140,15 @@ export async function skillEvalCommand(argv: string[], io: Io = consoleIo, env: 
   if ("code" in call) {
     io.err(codeLines(call.code, ["skill-eval: " + call.message], call.fix ?? (call.code === "E_USAGE" ? HINT : undefined)));
     if (json) writeErrorRecord(null, errorRecord({ code: call.code, operation: "call", message: call.message, context: errorContext(null, [], env) }, env), io.out);
+    return 2;
+  }
+  if (call.resolverMode === "vector" || call.resolverMode === "keyword" || call.resolverMode === "hybrid") {
+    const message =
+      "--resolver-mode " +
+      call.resolverMode +
+      " requires an arm-scoped skill index or evaluator-side resolver via HostRunInput.offering; the standalone CLI supports static or none";
+    io.err(codeLines("E_USAGE", ["skill-eval: " + message], HINT));
+    if (json) writeErrorRecord(null, errorRecord({ code: "E_USAGE", operation: "call", message, context: errorContext(call, [], env) }, env), io.out);
     return 2;
   }
   if (!json) io.out(effectiveLines(call).join("\n"));
@@ -301,8 +312,13 @@ export async function runOnRealHost(call: Call, report: PreflightReport, io: Io,
   const pins = JSON.parse(readFileSync(join(REPO_ROOT, "docker", "host-cli.json"), "utf8")) as Record<string, string | null>;
   let run;
   let spend: Awaited<ReturnType<HostRig["close"]>>;
+  const artifacts: ArtifactBoundsConfig = {
+    maxToolOutputBytes: call.maxToolOutputBytes ?? DEFAULT_MAX_TOOL_OUTPUT_BYTES,
+    ...(call.artifactMaxBytes != null ? { artifactMaxBytes: call.artifactMaxBytes } : {}),
+  };
+  const resolverMode = call.resolverMode ?? DEFAULT_RESOLVER_MODE;
   try {
-    run = await runOnHost({ host: call.host, models: call.models, trials: call.trials, parallel: call.parallel, timeoutS: call.timeoutS, cap, runId, out, tasksDir: dirname(resolve(call.tasks)), policy: call.policy, arms: call.arms.arms, skill, tasks: report.tasks, verdict: tasks, entries: report.contract!.ext?.sidecar?.tasks ?? {}, sidecar: report.contract!.ext?.path ?? null, nonce, calibrateOnly: call.calibrate, judgeModel: call.judgeModel, usersimModel: call.usersimModel, outputCaps, keyBase: { image_digest: rig.imageDigest, recipe: recipeHash(), host_version: pins[call.host] ?? null, adapter_sha256: adapterSha256(call.host), isolation: call.isolation, verifier: verifierSha256() }, ...(resume ? { reuse: readJournal(out), repair: resume.repair !== null } : {}), ...(report.lock?.gate ? { gate: report.lock.gate } : {}) }, rig, (line) => io.err(line));
+    run = await runOnHost({ host: call.host, models: call.models, trials: call.trials, parallel: call.parallel, timeoutS: call.timeoutS, cap, runId, out, tasksDir: dirname(resolve(call.tasks)), policy: call.policy, arms: call.arms.arms, skill, tasks: report.tasks, verdict: tasks, entries: report.contract!.ext?.sidecar?.tasks ?? {}, sidecar: report.contract!.ext?.path ?? null, nonce, calibrateOnly: call.calibrate, judgeModel: call.judgeModel, usersimModel: call.usersimModel, outputCaps, resolverMode, artifacts, keyBase: { image_digest: rig.imageDigest, recipe: recipeHash(), host_version: pins[call.host] ?? null, adapter_sha256: adapterSha256(call.host), isolation: call.isolation, verifier: verifierSha256() }, ...(resume ? { reuse: readJournal(out), repair: resume.repair !== null } : {}), ...(report.lock?.gate ? { gate: report.lock.gate } : {}) }, rig, (line) => io.err(line));
   } finally {
     // A stage whose run stopped on its cap settles with the stop, in the write that closes it, so no later stage of the
     // shared budget is admitted: a cap stop is not retried under another stage's name.
@@ -325,7 +341,7 @@ export async function runOnRealHost(call: Call, report: PreflightReport, io: Io,
     verdict_id: verdictId,
     harness_version: version(),
     trials: call.trials,
-    effective: { noise_floor: call.noiseFloor, parallel: call.parallel, timeout_s: call.timeoutS, judge_model: judged ? call.judgeModel : null, isolation: call.isolation, policy_sha256: call.policy.sha256, base, skill, output_caps: outputCaps },
+    effective: { noise_floor: call.noiseFloor, parallel: call.parallel, timeout_s: call.timeoutS, judge_model: judged ? call.judgeModel : null, isolation: call.isolation, policy_sha256: call.policy.sha256, base, skill, output_caps: outputCaps, resolver_mode: resolverMode, max_tool_output_bytes: call.maxToolOutputBytes ?? DEFAULT_MAX_TOOL_OUTPUT_BYTES, artifact_max_bytes: call.artifactMaxBytes ?? null },
     harness: { host: call.host, host_version: pins[call.host] ?? "unpinned", gstack_evals_version: version(), adapter_sha256: adapterSha256(call.host), image_digest: rig.imageDigest, base },
     arm_trees: Object.fromEntries(call.arms.arms.flatMap((a) => (a.kind === "overlay" && a.dir ? [[a.name, treeSha256(readSkillFiles(a.dir))]] : []))),
     lock: report.lock ? { tasks_sha256: report.lock.lock.tasks.sha256, ext_sha256: report.lock.lock.ext?.sha256 ?? null, commit: report.lock.commit, post_hoc: false } : null,

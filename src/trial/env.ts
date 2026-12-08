@@ -14,6 +14,7 @@
 // (U5's sidecar calls fixtureEnvProblem), and trialEnv checks them again before any child starts.
 
 import { FIXTURES_VAR } from "../skill-eval/contract/tasks.ts";
+import { isResolverMode } from "./offering.ts";
 
 export type EnvRole = "setup" | "agent" | "check" | "proxy";
 
@@ -22,6 +23,9 @@ export const DELTA_VAR = "SKILL_EVAL_DELTA";
 
 /** Marks an eval subject session so gstack keeps the model under test fixed instead of auto-escalating. */
 export const EVAL_SUBJECT_ENV = "GSTACK_EVAL_SUBJECT";
+
+/** Arm-scoped, local-only skill offering settings allowed in the agent env (never credentials or network URLs). */
+export const OFFERING_ENV: readonly string[] = ["GSTACK_EVAL_RESOLVER_MODE", "GSTACK_EVAL_RESOLVER_INDEX", "GSTACK_EVAL_OFFERING_TELEMETRY"];
 
 /** Names the trial sets itself in every role but the proxy; a task may not declare them. */
 export const TRIAL_BASE_ENV: readonly string[] = ["PATH", "HOME", "LANG", "TERM", "GSTACK_STATE_ROOT", "GSTACK_HOME"];
@@ -34,6 +38,7 @@ export const HOST_ENV: readonly string[] = [
   "ANTHROPIC_MODEL", "ANTHROPIC_SMALL_FAST_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL",
   "CLAUDE_CODE_SUBAGENT_MODEL", "CLAUDE_CODE_MAX_OUTPUT_TOKENS", "CLAUDE_CODE_MAX_RETRIES", "CLAUDE_CODE_DISABLE_BUNDLED_SKILLS", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "CLAUDE_CODE_DISABLE_1M_CONTEXT", "CLAUDE_CONFIG_DIR", "DISABLE_AUTOUPDATER", "DISABLE_TELEMETRY",
   "CODEX_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "GSTACK_SESSION_KIND", "GSTACK_SKILL_GATE_DEADLINE_MS", "GSTACK_CODEX_NO_SANDBOX", EVAL_SUBJECT_ENV,
+  ...OFFERING_ENV,
 ];
 
 /** The proxy container's names: provider keys and the management credential. */
@@ -84,7 +89,7 @@ const CREDENTIAL = /API_?KEY|TOKEN|SECRET|PASS(WORD|WD|PHRASE)?($|_)|CREDENTIAL|
 const BEARER_ENV: readonly string[] = ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"];
 
 /** Settings that change how a host, runtime, loader, shell, git or cloud client behaves, or route traffic. */
-const HOST_SETTING = /^(LD_|DYLD_|NODE_OPTIONS$|NODE_PATH$|NODE_EXTRA_CA_CERTS$|BUN_|NPM_CONFIG_|YARN_|PNPM_|PYTHON(PATH|HOME|STARTUP|USERBASE)$|PIP_|RUBYOPT$|RUBYLIB$|GEM_|BUNDLE_|PERL5(OPT|LIB)$|JAVA_TOOL_OPTIONS$|_JAVA_OPTIONS$|GIT_|SSH_|GPG_|GNUPG|DOCKER_|KUBECONFIG$|AWS_|GOOGLE_|GCLOUD_|CLOUDSDK_|AZURE_|GITHUB_|GH_|GITLAB_|CI$|.*_PROXY$|BASH_ENV$|ENV$|BASHOPTS$|SHELLOPTS$|SHELL$|PS4$|IFS$|PROMPT_COMMAND$|CDPATH$|TMPDIR$|USER$|LOGNAME$|XDG_|CLAUDE|CODEX|ANTHROPIC|OPENAI|OPENROUTER|GSTACK_|SKILL_EVAL_)/i;
+const HOST_SETTING = /^(LD_|DYLD_|NODE_OPTIONS$|NODE_PATH$|NODE_EXTRA_CA_CERTS$|BUN_|NPM_CONFIG_|YARN_|PNPM_|PYTHON(PATH|HOME|STARTUP|USERBASE)$|PIP_|RUBYOPT$|RUBYLIB$|GEM_|BUNDLE_|PERL5(OPT|LIB)$|JAVA_TOOL_OPTIONS$|_JAVA_OPTIONS$|GIT_|SSH_|GPG_|GNUPG|DOCKER_|KUBECONFIG$|AWS_|GOOGLE_|GCLOUD_|CLOUDSDK_|AZURE_|GITHUB_|GH_|GITLAB_|CI$|.*_PROXY$|BASH_ENV$|ENV$|BASHOPTS$|SHELLOPTS$|SHELL$|PS4$|IFS$|PROMPT_COMMAND$|CDPATH$|TMPDIR$|USER$|LOGNAME$|XDG_|CLAUDE|CODEX|ANTHROPIC|OPENAI|OPENROUTER|GSTACK_|GBRAIN_|SKILL_EVAL_)/i;
 
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -122,6 +127,21 @@ export function trialEnv(role: EnvRole, values: Record<string, string>, declared
   if (role === "agent") {
     if (Object.hasOwn(env, EVAL_SUBJECT_ENV) && env[EVAL_SUBJECT_ENV] !== "1") throw new TrialEnvError(EVAL_SUBJECT_ENV + ' in the agent env must be "1"');
     env[EVAL_SUBJECT_ENV] = "1";
+    if (Object.hasOwn(env, "GSTACK_EVAL_RESOLVER_MODE") && !isResolverMode(env.GSTACK_EVAL_RESOLVER_MODE)) {
+      throw new TrialEnvError("GSTACK_EVAL_RESOLVER_MODE must be one of vector, keyword, hybrid, static, none");
+    }
+    if (Object.hasOwn(env, "GSTACK_EVAL_RESOLVER_INDEX")) {
+      const idx = env.GSTACK_EVAL_RESOLVER_INDEX!;
+      if (!idx.startsWith("/") || idx.includes("://") || idx.split("/").includes("..")) {
+        throw new TrialEnvError("GSTACK_EVAL_RESOLVER_INDEX must be an absolute local container path with no URL scheme or traversal");
+      }
+    }
+    if (Object.hasOwn(env, "GSTACK_EVAL_OFFERING_TELEMETRY")) {
+      const tel = env.GSTACK_EVAL_OFFERING_TELEMETRY!;
+      if (!tel || tel.includes("://") || tel.split("/").includes("..")) {
+        throw new TrialEnvError("GSTACK_EVAL_OFFERING_TELEMETRY must be a local path with no URL scheme or traversal");
+      }
+    }
   }
   for (const [name, value] of Object.entries(env)) {
     if (role === "agent" && BEARER_ENV.includes(name) && !SESSION_BEARER.test(value)) throw new TrialEnvError(name + " in the agent env must carry a per-session bearer from the metering proxy, never a provider key");

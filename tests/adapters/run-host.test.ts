@@ -22,6 +22,9 @@ import { resolveArms, type ResolvedArms } from "../../src/skill-eval/cli/arms.ts
 import { dockerSandbox } from "../../src/trial/sandbox.ts";
 import { fakeStack } from "./stack.ts";
 import { decide, DEFAULT_OPTIONS } from "../../src/skill-eval/verdict/gates.ts";
+import { buildVerdict } from "../../src/skill-eval/verdict/verdict.ts";
+import { readArtifactText } from "../../src/trial/artifacts.ts";
+import { OFFERING_TELEMETRY_FILE, OfferingIsolationError, OfferingRecorder } from "../../src/trial/offering.ts";
 import type { ArmSpec, Host } from "../../src/types.ts";
 import { HAS_CLAUDE_CLI, HAS_CODEX_CLI, harness, localSandbox, type Harness, type Item, type ResponsesScript, type Script } from "./harness.ts";
 
@@ -843,6 +846,387 @@ describe("stack cells in the run loop (keyless)", () => {
       if (byModel[OPUS]!.gstack_config.codex_reviews) expect(byModel[OPUS]!.gstack_config.codex_reviews).toBe("disabled");
       expect(byModel[OPUS]!.tree_sha256).not.toBe(voiced[arm]![OPUS]!.tree_sha256);
     }
+  });
+});
+
+describe("offering telemetry and zstd trial artifacts in runOnHost (keyless)", () => {
+  test("wires resolverMode, arm-scoped offering and zstd artifacts into trial records, cells.ndjson, mirror and verdict, and busts cache on mode change", async () => {
+    const calibrationOffering: unknown[] = [];
+    const taskOfferingModes: Record<string, string | undefined> = {};
+    const beforeIndex = {
+      schema_version: 1 as const,
+      arm: "before",
+      skills: [{ slug: SKILL, description: "Greet the user cleanly with hello", keywords: ["hello", "greet"] }],
+    };
+    const treatmentIndex = {
+      schema_version: 1 as const,
+      arm: "after",
+      skills: [{ slug: SKILL, description: "Greet the user cleanly with hello", keywords: ["hello", "greet"] }],
+    };
+    const controlIndex = {
+      schema_version: 1 as const,
+      arm: "none",
+      skills: [{ slug: "neutral-style", description: "Neutral prose formatting", keywords: ["prose"] }],
+    };
+    const driverFactory = (o: Parameters<NonNullable<HostRig["driver"]>>[0]) => ({
+      async run(_session: unknown, task: { id: string; prompt: string }) {
+        if (task.prompt.includes("gstack-evals-sentinel") || task.prompt.includes("Run this shell command")) {
+          calibrationOffering.push(o.offering ?? null);
+          mkdirSync(o.out, { recursive: true });
+          if (task.prompt.includes("gstack-evals-sentinel")) {
+            const hasSkill = Boolean(o.skill?.sentinel);
+            writeFileSync(join(o.out, "calls.json"), JSON.stringify({ calls: [] }));
+            return { turns: [o.skill?.sentinel ?? NO_SKILL], termination: { kind: "completed" as const }, opened: hasSkill, files_read: [], asked: [], usage: null, cost_micros: null, agent_turns: 1, loaded_bytes: null };
+          }
+          const cmd = "echo " + NONCE + "-42";
+          writeFileSync(join(o.out, "calls.json"), JSON.stringify({ calls: [{ tool: "Bash", input: { command: cmd }, ok: true }] }));
+          return { turns: [NONCE + "-42"], termination: { kind: "completed" as const }, opened: false, files_read: [], asked: [], usage: null, cost_micros: null, agent_turns: 1, loaded_bytes: null };
+        }
+        taskOfferingModes[o.offering?.arm ?? "unknown"] = o.offering?.mode;
+        mkdirSync(o.out, { recursive: true });
+        writeFileSync(join(o.out, "transcript.ndjson"), JSON.stringify({ type: "assistant", text: "HELLO " + "x".repeat(600) }) + "\n");
+        let offering;
+        if (o.offering) {
+          const rec = new OfferingRecorder(o.offering, join(o.out, "offering.jsonl"));
+          await rec.recordTurn(1, task.prompt);
+          offering = rec.finalize(1);
+        }
+        return { turns: ["HELLO"], termination: { kind: "completed" as const }, opened: false, files_read: [], asked: [], usage: null, cost_micros: null, agent_turns: 1, loaded_bytes: null, ...(offering ? { offering } : {}) };
+      },
+    });
+    const { run, root } = await runHost("claude", {
+      extra: {
+        resolverMode: "keyword",
+        offering: {
+          before: { index: beforeIndex },
+          after: { index: treatmentIndex },
+          none: { index: controlIndex, forbiddenSlugs: [SKILL] },
+        },
+        artifacts: { maxToolOutputBytes: 256, artifactMaxBytes: 64 * 1024 },
+      },
+      rigOf: (h, arms) => ({ ...rig(h, "claude", arms), driver: driverFactory }),
+    });
+    expect(run.calibrationFailures).toEqual([]);
+    expect(calibrationOffering.every((x) => x === null)).toBe(true);
+    expect(taskOfferingModes).toEqual({ before: "keyword", after: "keyword", none: "keyword" });
+    expect(run.input.records).toHaveLength(3);
+    for (const rec of run.input.records) {
+      expect(rec.offering_summary).toEqual({
+        turns_total: 1,
+        turns_hook_fired: 1,
+        turns_target_offered: rec.arm === "none" ? 0 : 1,
+        hook_error_turns: 0,
+      });
+      expect(rec.artifacts?.artifact_bytes_raw).toBeGreaterThan(0);
+      expect(rec.artifacts?.artifact_bytes_compressed).toBeGreaterThan(0);
+      expect(rec.artifacts?.artifact_sha256).toMatch(/^[0-9a-f]{64}$/);
+      const hostDir = join(root, "out", "runs", MODELS.claude, rec.arm, "hello", "r1-t0", "host");
+      expect(existsSync(join(hostDir, "transcript.ndjson"))).toBe(true);
+      expect(existsSync(join(hostDir, "transcript.jsonl.zst"))).toBe(true);
+      expect(existsSync(join(hostDir, "offering.jsonl.zst"))).toBe(true);
+      expect(readArtifactText(join(hostDir, "transcript.jsonl.zst"))).toContain("truncated");
+      const trialJson = JSON.parse(readFileSync(join(root, "out", "runs", MODELS.claude, rec.arm, "hello", "r1-t0", "trial.json"), "utf8"));
+      expect(trialJson.record.offering_summary).toEqual(rec.offering_summary);
+      expect(trialJson.record.artifacts).toEqual(rec.artifacts);
+    }
+    const journal = readJournal(join(root, "out"));
+    expect(journal.size).toBe(3);
+    for (const entry of journal.values()) {
+      expect(entry.record.offering_summary).toBeDefined();
+      expect(entry.record.artifacts).toBeDefined();
+    }
+    // Mirror keeps offering_summary counters and artifacts sizes/sha256 without leaking slugs or runs/ files.
+    const mirror = join(root, "mirror");
+    const decision = decide(run.input, DEFAULT_OPTIONS);
+    const verdict = buildVerdict(run.input, decision, {
+      verdict_id: "v-test", harness_version: "0.0.1", trials: 1,
+      effective: { noise_floor: false, parallel: 2, timeout_s: 120, judge_model: null, isolation: "process", policy_sha256: policy.sha256, base: null, skill: SKILL, resolver_mode: "keyword", max_tool_output_bytes: 256, artifact_max_bytes: 64 * 1024 },
+      harness: { host: "claude", host_version: "test", gstack_evals_version: "0.0.1", adapter_sha256: "test", image_digest: null, base: null },
+      arm_trees: {}, lock: null, levels: null, spend: null, adjudication: { blinded: true, judge_model: null }, resumed_from: null, wall_s: 1, rig: null,
+    }, DEFAULT_OPTIONS);
+    writeFileSync(join(root, "out", "verdict.json"), JSON.stringify(verdict));
+    expect(verdict.offering_summary).toEqual({ turns_total: 3, turns_hook_fired: 3, turns_target_offered: 2, hook_error_turns: 0 });
+    expect(verdict.artifacts?.artifact_bytes_compressed).toBeGreaterThan(0);
+    mirrorRun(join(root, "out"), mirror);
+    expect(existsSync(join(mirror, "runs"))).toBe(false);
+    const mirroredVerdict = JSON.parse(readFileSync(join(mirror, "verdict.json"), "utf8"));
+    expect(mirroredVerdict.offering_summary).toEqual(verdict.offering_summary);
+    expect(mirroredVerdict.artifacts).toEqual(verdict.artifacts);
+    expect(readFileSync(join(mirror, "cells.ndjson"), "utf8")).not.toContain("neutral-style");
+
+    // Changing resolverMode, per-arm offering config, OR artifact bounds on resume refuses with E_CACHE_STALE.
+    const resumedMode = await runHost("claude", {
+      root,
+      extra: {
+        resolverMode: "vector",
+        offering: {
+          before: { index: beforeIndex },
+          after: { index: treatmentIndex },
+          none: { index: controlIndex, forbiddenSlugs: [SKILL] },
+        },
+        artifacts: { maxToolOutputBytes: 256, artifactMaxBytes: 64 * 1024 },
+        reuse: journal,
+      },
+      rigOf: (h, arms) => ({ ...rig(h, "claude", arms), driver: driverFactory }),
+    });
+    expect(resumedMode.run.stale.length).toBeGreaterThan(0);
+    expect(resumedMode.run.stale[0]!.code).toBe("E_CACHE_STALE");
+    expect(resumedMode.run.stale[0]!.message).toContain("resolver_mode");
+
+    const resumedOffering = await runHost("claude", {
+      root,
+      extra: {
+        resolverMode: "keyword",
+        offering: {
+          before: { index: beforeIndex, topK: 2 },
+          after: { index: treatmentIndex, injectPrompt: false },
+          none: { index: controlIndex, forbiddenSlugs: [SKILL] },
+        },
+        artifacts: { maxToolOutputBytes: 256, artifactMaxBytes: 64 * 1024 },
+        reuse: journal,
+      },
+      rigOf: (h, arms) => ({ ...rig(h, "claude", arms), driver: driverFactory }),
+    });
+    expect(resumedOffering.run.stale.length).toBeGreaterThan(0);
+    expect(resumedOffering.run.stale[0]!.message).toContain("offering");
+
+    const resumedArtifacts = await runHost("claude", {
+      root,
+      extra: {
+        resolverMode: "keyword",
+        offering: {
+          before: { index: beforeIndex },
+          after: { index: treatmentIndex },
+          none: { index: controlIndex, forbiddenSlugs: [SKILL] },
+        },
+        artifacts: { maxToolOutputBytes: 128, artifactMaxBytes: 32 * 1024 },
+        reuse: journal,
+      },
+      rigOf: (h, arms) => ({ ...rig(h, "claude", arms), driver: driverFactory }),
+    });
+    expect(resumedArtifacts.run.stale.length).toBeGreaterThan(0);
+    expect(resumedArtifacts.run.stale[0]!.message).toContain("artifacts");
+  });
+
+  test("runOnHost refuses vector/keyword/hybrid without an arm index or resolver, fails closed on masked control leaks, and always finalizes meters on error", async () => {
+    const cleanBefore = { schema_version: 1 as const, arm: "before", skills: [{ slug: "neutral-a", description: "A" }] };
+    const cleanAfter = { schema_version: 1 as const, arm: "after", skills: [{ slug: SKILL, description: "Target" }] };
+    const poisonedControl = {
+      schema_version: 1 as const,
+      arm: "none",
+      skills: [{ slug: SKILL, description: "Leaked treatment skill", keywords: ["hello"] }],
+    };
+    const driverFactory = (o: Parameters<NonNullable<HostRig["driver"]>>[0]) => ({
+      async run(_session: unknown, task: { id: string; prompt: string }) {
+        if (task.prompt.includes("gstack-evals-sentinel") || task.prompt.includes("Run this shell command")) {
+          mkdirSync(o.out, { recursive: true });
+          if (task.prompt.includes("gstack-evals-sentinel")) {
+            const hasSkill = Boolean(o.skill?.sentinel);
+            writeFileSync(join(o.out, "calls.json"), JSON.stringify({ calls: [] }));
+            return { turns: [o.skill?.sentinel ?? NO_SKILL], termination: { kind: "completed" as const }, opened: hasSkill, files_read: [], asked: [], usage: null, cost_micros: null, agent_turns: 1, loaded_bytes: null };
+          }
+          const cmd = "echo " + NONCE + "-42";
+          writeFileSync(join(o.out, "calls.json"), JSON.stringify({ calls: [{ tool: "Bash", input: { command: cmd }, ok: true }] }));
+          return { turns: [NONCE + "-42"], termination: { kind: "completed" as const }, opened: false, files_read: [], asked: [], usage: null, cost_micros: null, agent_turns: 1, loaded_bytes: null };
+        }
+        return { turns: ["HELLO"], termination: { kind: "completed" as const }, opened: false, files_read: [], asked: [], usage: null, cost_micros: null, agent_turns: 1, loaded_bytes: null };
+      },
+    });
+    await expect(
+      runHost("claude", {
+        extra: { resolverMode: "vector" },
+        rigOf: (h, arms) => ({ ...rig(h, "claude", arms), driver: driverFactory }),
+      }),
+    ).rejects.toThrow("E_USAGE");
+
+    await expect(
+      runHost("claude", {
+        extra: {
+          resolverMode: "keyword",
+          offering: {
+            before: { index: cleanBefore },
+            after: { index: cleanAfter },
+            none: { index: poisonedControl, forbiddenSlugs: [SKILL] },
+          },
+        },
+        rigOf: (h, arms) => ({ ...rig(h, "claude", arms), driver: driverFactory }),
+      }),
+    ).rejects.toThrow(OfferingIsolationError);
+
+    let boundCount = 0;
+    let finalizedCount = 0;
+    const throwingDriver = (o: Parameters<NonNullable<HostRig["driver"]>>[0]) => ({
+      async run(_session: unknown, task: { id: string; prompt: string }) {
+        if (task.prompt.includes("gstack-evals-sentinel") || task.prompt.includes("Run this shell command")) {
+          return driverFactory(o).run(_session, task);
+        }
+        throw new OfferingIsolationError("mid-session resolver leak");
+      },
+    });
+    await expect(
+      runHost("claude", {
+        extra: { resolverMode: "none" },
+        rigOf: (h, arms) => {
+          const baseRig = rig(h, "claude", arms);
+          return {
+            ...baseRig,
+            driver: throwingDriver,
+            async bind(req) {
+              boundCount++;
+              return baseRig.bind(req);
+            },
+            async finalize(id) {
+              finalizedCount++;
+              return baseRig.finalize(id);
+            },
+          };
+        },
+      }),
+    ).rejects.toThrow(OfferingIsolationError);
+    expect(boundCount).toBeGreaterThan(0);
+    expect(finalizedCount).toBe(boundCount);
+  });
+
+  test("Pass 2 regressions: static resolverMode still constructs armOffering, callback resolvers/embedders require stable IDs, timeoutMs/embedId/resolverId bust cache, and path-backed index loads once", async () => {
+    // 1. Explicit resolverMode: "static" without o.offering still passes armOffering to task sessions so offering.jsonl / offering_summary are recorded
+    const staticRoot = temp("rh-static-offering");
+    const seenStaticModes: Record<string, string | undefined> = {};
+    const staticDriver = (o: Parameters<NonNullable<HostRig["driver"]>>[0]) => ({
+      async run(_session: unknown, task: { id: string; prompt: string }) {
+        if (task.prompt.includes("gstack-evals-sentinel") || task.prompt.includes("Run this shell command")) {
+          mkdirSync(o.out, { recursive: true });
+          if (task.prompt.includes("gstack-evals-sentinel")) {
+            const hasSkill = Boolean(o.skill?.sentinel);
+            writeFileSync(join(o.out, "calls.json"), JSON.stringify({ calls: [] }));
+            return { turns: [o.skill?.sentinel ?? NO_SKILL], termination: { kind: "completed" as const }, opened: hasSkill, files_read: [], asked: [], usage: null, cost_micros: null, agent_turns: 1, loaded_bytes: null };
+          }
+          const cmd = "echo " + NONCE + "-42";
+          writeFileSync(join(o.out, "calls.json"), JSON.stringify({ calls: [{ tool: "Bash", input: { command: cmd }, ok: true }] }));
+          return { turns: [NONCE + "-42"], termination: { kind: "completed" as const }, opened: false, files_read: [], asked: [], usage: null, cost_micros: null, agent_turns: 1, loaded_bytes: null };
+        }
+        seenStaticModes[o.offering?.arm ?? "missing"] = o.offering?.mode;
+        const rec = o.offering ? new OfferingRecorder(o.offering, join(o.out, OFFERING_TELEMETRY_FILE)) : null;
+        if (rec) await rec.recordTurn(1, task.prompt);
+        return {
+          turns: ["HELLO"],
+          termination: { kind: "completed" as const },
+          opened: false,
+          files_read: [],
+          asked: [],
+          usage: null,
+          cost_micros: null,
+          agent_turns: 1,
+          loaded_bytes: null,
+          ...(rec ? { offering: rec.finalize(1) } : {}),
+        };
+      },
+    });
+    const staticRun = await runHost("claude", {
+      root: staticRoot,
+      extra: { resolverMode: "static" },
+      rigOf: (h, arms) => ({ ...rig(h, "claude", arms), driver: staticDriver }),
+    });
+    expect(seenStaticModes).toEqual({ before: "static", after: "static", none: "static" });
+    for (const rec of staticRun.run.input.records) {
+      expect(rec.offering_summary).toEqual({ turns_total: 1, turns_hook_fired: 0, turns_target_offered: 0, hook_error_turns: 0 });
+    }
+
+    // 2. offering.resolver without resolverId and offering.embed without embedId are refused with E_USAGE
+    const idxA = { schema_version: 1 as const, arm: "before", skills: [{ slug: "neutral-a", description: "A", embedding: [1, 0] }] };
+    const idxB = { schema_version: 1 as const, arm: "after", skills: [{ slug: SKILL, description: "Target", embedding: [1, 0] }] };
+    const idxC = { schema_version: 1 as const, arm: "none", skills: [{ slug: "neutral-c", description: "C", embedding: [0, 1] }] };
+    await expect(
+      runHost("claude", {
+        extra: {
+          resolverMode: "vector",
+          offering: {
+            before: { resolver: () => ({ offered_skills: [] }) },
+            after: { index: idxB, embed: () => [1, 0], embedId: "e1" },
+            none: { index: idxC, embed: () => [0, 1], embedId: "e1", forbiddenSlugs: [SKILL] },
+          },
+        },
+        rigOf: (h, arms) => ({ ...rig(h, "claude", arms), driver: staticDriver }),
+      }),
+    ).rejects.toThrow("E_USAGE");
+
+    await expect(
+      runHost("claude", {
+        extra: {
+          resolverMode: "vector",
+          offering: {
+            before: { index: idxA, embed: () => [1, 0] },
+            after: { index: idxB, embed: () => [1, 0], embedId: "e1" },
+            none: { index: idxC, embed: () => [0, 1], embedId: "e1", forbiddenSlugs: [SKILL] },
+          },
+        },
+        rigOf: (h, arms) => ({ ...rig(h, "claude", arms), driver: staticDriver }),
+      }),
+    ).rejects.toThrow("E_USAGE");
+
+    // 3. Path-backed index is loaded once in runOnHost (passed as parsed LocalSkillIndex object), and timeoutMs / embedId / resolverId changes trigger E_CACHE_STALE
+    const pathRoot = temp("rh-path-snap");
+    const idxPathBefore = join(pathRoot, "before.json");
+    const idxPathAfter = join(pathRoot, "after.json");
+    const idxPathNone = join(pathRoot, "none.json");
+    writeFileSync(idxPathBefore, JSON.stringify(idxA));
+    writeFileSync(idxPathAfter, JSON.stringify(idxB));
+    writeFileSync(idxPathNone, JSON.stringify(idxC));
+    const seenIndexTypes: string[] = [];
+    const snapDriver = (o: Parameters<NonNullable<HostRig["driver"]>>[0]) => ({
+      async run(_session: unknown, task: { id: string; prompt: string }) {
+        if (task.prompt.includes("gstack-evals-sentinel") || task.prompt.includes("Run this shell command")) {
+          return staticDriver(o).run(_session, task);
+        }
+        seenIndexTypes.push(typeof o.offering?.index);
+        return staticDriver(o).run(_session, task);
+      },
+    });
+    await runHost("claude", {
+      root: pathRoot,
+      extra: {
+        resolverMode: "vector",
+        offering: {
+          before: { index: idxPathBefore, embed: () => [1, 0], embedId: "embed-v1", timeoutMs: 250 },
+          after: { index: idxPathAfter, embed: () => [1, 0], embedId: "embed-v1", timeoutMs: 250 },
+          none: { index: idxPathNone, embed: () => [0, 1], embedId: "embed-v1", timeoutMs: 250, forbiddenSlugs: [SKILL] },
+        },
+      },
+      rigOf: (h, arms) => ({ ...rig(h, "claude", arms), driver: snapDriver }),
+    });
+    expect(seenIndexTypes).toEqual(["object", "object", "object"]);
+    const pathJournal = readJournal(join(pathRoot, "out"));
+
+    const staleTimeout = await runHost("claude", {
+      root: pathRoot,
+      extra: {
+        resolverMode: "vector",
+        offering: {
+          before: { index: idxPathBefore, embed: () => [1, 0], embedId: "embed-v1", timeoutMs: 1000 },
+          after: { index: idxPathAfter, embed: () => [1, 0], embedId: "embed-v1", timeoutMs: 250 },
+          none: { index: idxPathNone, embed: () => [0, 1], embedId: "embed-v1", timeoutMs: 250, forbiddenSlugs: [SKILL] },
+        },
+        reuse: pathJournal,
+      },
+      rigOf: (h, arms) => ({ ...rig(h, "claude", arms), driver: snapDriver }),
+    });
+    expect(staleTimeout.run.stale.length).toBeGreaterThan(0);
+    expect(staleTimeout.run.stale[0]!.code).toBe("E_CACHE_STALE");
+
+    const staleEmbed = await runHost("claude", {
+      root: pathRoot,
+      extra: {
+        resolverMode: "vector",
+        offering: {
+          before: { index: idxPathBefore, embed: () => [1, 0], embedId: "embed-v2", timeoutMs: 250 },
+          after: { index: idxPathAfter, embed: () => [1, 0], embedId: "embed-v1", timeoutMs: 250 },
+          none: { index: idxPathNone, embed: () => [0, 1], embedId: "embed-v1", timeoutMs: 250, forbiddenSlugs: [SKILL] },
+        },
+        reuse: pathJournal,
+      },
+      rigOf: (h, arms) => ({ ...rig(h, "claude", arms), driver: snapDriver }),
+    });
+    expect(staleEmbed.run.stale.length).toBeGreaterThan(0);
+    expect(staleEmbed.run.stale[0]!.code).toBe("E_CACHE_STALE");
   });
 });
 

@@ -7,6 +7,7 @@ import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, realpathSync } f
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { readMounts, type Mount } from "../runner/ledger/paths.ts";
+import { compressedSiblingPaths } from "./artifacts.ts";
 
 type Env = Record<string, string | undefined>;
 
@@ -93,10 +94,32 @@ export function sinkLinkProblem(out: string, files: readonly string[], sink: str
  * no place under the sink, and a symlink in the sink could carry a copy out of it (sinkLinkProblem), so the copy refuses
  * before it writes anything; the run keeps its journal under out.
  */
-export function copyToSink(out: string, files: readonly string[], sink: string): string[] {
-  const outside = files.filter((file) => !under(resolve(file), resolve(out)));
+/** Expands a list of receipt paths to also include any existing compressed sibling (.zst / .jsonl.zst / .tar.zst) artifacts. */
+export function expandCompressedSiblings(files: readonly string[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (p: string) => {
+    const key = resolve(p);
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(p);
+  };
+  for (const file of files) {
+    add(file);
+    for (const sib of compressedSiblingPaths(file)) {
+      if (existsSync(sib)) add(sib);
+    }
+    const tarZst = file + ".tar.zst";
+    if (!file.endsWith(".zst") && existsSync(tarZst)) add(tarZst);
+  }
+  return out;
+}
+
+export function copyToSink(out: string, files: readonly string[], sink: string, opts: { includeCompressedSiblings?: boolean } = {}): string[] {
+  const requested = opts.includeCompressedSiblings ? expandCompressedSiblings(files) : files;
+  const outside = requested.filter((file) => !under(resolve(file), resolve(out)));
   if (outside.length) throw new Error("these files are outside the run's out dir " + resolve(out) + ", so they have no place under the receipts sink: " + outside.join(", "));
-  const present = files.filter((file) => existsSync(file));
+  const present = requested.filter((file) => existsSync(file));
   const linked = sinkLinkProblem(out, present, sink);
   if (linked) throw new Error(linked);
   const copied: string[] = [];

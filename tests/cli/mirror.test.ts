@@ -109,4 +109,49 @@ describe("--mirror's scrub", () => {
     expect(io.text().out).toBe("");
     expect(readFileSync(join(out, "cells.ndjson"), "utf8")).toContain("kept in the source");
   });
+
+  test("offering counters and artifact receipts survive mirror scrub while planted slugs and raw offering files never leak", () => {
+    const root = mkdtempSync(join(tmpdir(), "gse-mirror-offering-"));
+    const out = join(root, "out");
+    const dest = join(root, "mirror");
+    mkdirSync(join(out, "runs", "m", "after", "t", "r1-t0", "host"), { recursive: true });
+    writeFileSync(join(out, "runs", "m", "after", "t", "r1-t0", "host", "offering.jsonl"), JSON.stringify({ turn: 1, hook_fired: true, hook_status: "ok", resolver_mode: "vector", offered_skills: ["sealed-secret-slug-99"], target_offered: true, latency_ms: 12, error_code: null }) + "\n");
+    writeFileSync(join(out, "runs", "m", "after", "t", "r1-t0", "host", "transcript.jsonl.zst"), "zstd-bytes-with-sealed-secret-slug-99");
+    const sha = "c".repeat(64);
+    writeFileSync(
+      join(out, "cells.ndjson"),
+      JSON.stringify({
+        cell: { model: "m", arm: "after", task: "t", round: 1, trial: 0 },
+        record: {
+          turns: ["secret transcript mentioning sealed-secret-slug-99"],
+          offering_summary: { turns_total: 4, turns_hook_fired: 3, turns_target_offered: 2, hook_error_turns: 1 },
+          artifacts: { artifact_bytes_compressed: 420, artifact_bytes_raw: 4200, artifact_sha256: sha },
+          offered_skills: ["sealed-secret-slug-99"],
+          target_skill: "sealed-secret-slug-99",
+          forbidden_slugs: ["sealed-secret-slug-99"],
+        },
+      }) + "\n",
+    );
+    writeFileSync(
+      join(out, "verdict.json"),
+      JSON.stringify({
+        verdict: "PASS",
+        offering_summary: { turns_total: 4, turns_hook_fired: 3, turns_target_offered: 2, hook_error_turns: 1 },
+        artifacts: { artifact_bytes_compressed: 420, artifact_bytes_raw: 4200, artifact_sha256: sha },
+      }),
+    );
+    const written = mirrorRun(out, dest);
+    expect(written).toHaveLength(2);
+    expect(existsSync(join(dest, "runs"))).toBe(false);
+    for (const file of written) {
+      expect(readFileSync(file, "utf8")).not.toContain("sealed-secret-slug-99");
+    }
+    const cell = JSON.parse(readFileSync(join(dest, "cells.ndjson"), "utf8").trim());
+    expect(cell.record.offering_summary).toEqual({ turns_total: 4, turns_hook_fired: 3, turns_target_offered: 2, hook_error_turns: 1 });
+    expect(cell.record.artifacts).toEqual({ artifact_bytes_compressed: 420, artifact_bytes_raw: 4200, artifact_sha256: sha });
+    expect([cell.record.offered_skills, cell.record.target_skill, cell.record.forbidden_slugs]).toEqual([[], null, []]);
+    const verdict = JSON.parse(readFileSync(join(dest, "verdict.json"), "utf8"));
+    expect(verdict.offering_summary).toEqual({ turns_total: 4, turns_hook_fired: 3, turns_target_offered: 2, hook_error_turns: 1 });
+    expect(verdict.artifacts).toEqual({ artifact_bytes_compressed: 420, artifact_bytes_raw: 4200, artifact_sha256: sha });
+  });
 });

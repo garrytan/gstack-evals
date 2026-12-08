@@ -117,8 +117,10 @@ describe("the schema", () => {
   // Value: protects=a verdict written before the two aggregates existed still validates, as a minor schema version promises; fails_when=the schema requires stop_subcodes or judge_format_drops of a reader's older verdict; why_new=the aggregates were first added as required; seam=schema/verdict.schema.json against a verdict without them; no_claim=that a new verdict may leave them out, since the engine always writes both
   test("a verdict written before the two aggregates existed still validates", () => {
     const v = build(clean());
-    expect(Object.keys(v).slice(-2)).toEqual(["stop_subcodes", "judge_format_drops"]);
-    const { stop_subcodes: _s, judge_format_drops: _d, ...older } = v;
+    expect(Object.keys(v).slice(-4)).toEqual(["stop_subcodes", "judge_format_drops", "offering_summary", "artifacts"]);
+    const { offering_summary: _o, artifacts: _a, ...v12 } = v;
+    expect(errors(v12)).toEqual([]);
+    const { stop_subcodes: _s, judge_format_drops: _d, ...older } = v12;
     expect(errors(older)).toEqual([]);
     const { rig: _r, ...broken } = older;
     expect(errors(broken).length).toBeGreaterThan(0);
@@ -132,15 +134,35 @@ describe("the schema", () => {
     for (const bad of [{ m: { max_output_tokens: 28_672 } }, { m: { max_output_tokens: 0, session_output_cap: null } }, { m: { max_output_tokens: 28_672, session_output_cap: 80_000, extra: 1 } }, { m: 28_672 }]) expect([bad, errors({ ...capped, effective: { ...capped.effective, output_caps: bad } }).length > 0]).toEqual([bad, true]);
   });
 
-  test("the reserved offering and artifact blocks are defined, closed, and referred to by no field yet", () => {
+  test("offering_summary and artifacts are wired into the verdict schema, closed, and aggregated from trial records", () => {
     const defs = schema.$defs as Record<string, { required: string[]; additionalProperties: boolean; properties: Record<string, unknown> }>;
     expect([defs.offering_summary!.required, defs.offering_summary!.additionalProperties]).toEqual([["turns_total", "turns_hook_fired", "turns_target_offered", "hook_error_turns"], false]);
     expect([defs.artifacts!.required, defs.artifacts!.additionalProperties]).toEqual([["artifact_bytes_compressed", "artifact_bytes_raw", "artifact_sha256"], false]);
     const text = JSON.stringify(schema);
-    for (const name of ["offering_summary", "artifacts"]) expect([name, text.includes("#/$defs/" + name)]).toEqual([name, false]);
+    for (const name of ["offering_summary", "artifacts"]) expect([name, text.includes("#/$defs/" + name)]).toEqual([name, true]);
     const offering = ajv.getSchema(schema.$id + "#/$defs/offering_summary")!;
     const artifacts = ajv.getSchema(schema.$id + "#/$defs/artifacts")!;
     expect([offering({ turns_total: 9, turns_hook_fired: 7, turns_target_offered: 3, hook_error_turns: 0 }), offering({ turns_total: 9 }), offering({ turns_total: 9, turns_hook_fired: 7, turns_target_offered: 3, hook_error_turns: 0, offered_skills: ["x"] })]).toEqual([true, false, false]);
     expect([artifacts({ artifact_bytes_compressed: 10, artifact_bytes_raw: 100, artifact_sha256: SHA }), artifacts({ artifact_bytes_compressed: 10, artifact_bytes_raw: 100 }), artifacts({ artifact_bytes_compressed: 10, artifact_bytes_raw: 100, artifact_sha256: "nope" })]).toEqual([true, false, false]);
+    const baseVerdict = build(clean());
+    expect([baseVerdict.offering_summary, baseVerdict.artifacts]).toEqual([null, null]);
+    expect(errors(baseVerdict)).toEqual([]);
+    const recs = clean().map((r, i) => ({
+      ...r,
+      offering_summary: { turns_total: 3, turns_hook_fired: 2, turns_target_offered: i % 2, hook_error_turns: i === 0 ? 1 : 0 },
+      artifacts: { artifact_bytes_compressed: 100 + i, artifact_bytes_raw: 1000 + i, artifact_sha256: SHA },
+    }));
+    const full = build(recs, { effective: { ...context.effective, resolver_mode: "hybrid", max_tool_output_bytes: 262_144, artifact_max_bytes: 8_388_608 } });
+    expect(errors(full)).toEqual([]);
+    expect(full.offering_summary).toEqual({
+      turns_total: recs.length * 3,
+      turns_hook_fired: recs.length * 2,
+      turns_target_offered: recs.filter((_, i) => i % 2 === 1).length,
+      hook_error_turns: 1,
+    });
+    expect(full.artifacts?.artifact_bytes_compressed).toBe(recs.reduce((s, _, i) => s + 100 + i, 0));
+    expect(full.artifacts?.artifact_bytes_raw).toBe(recs.reduce((s, _, i) => s + 1000 + i, 0));
+    expect(full.artifacts?.artifact_sha256).toMatch(/^[0-9a-f]{64}$/);
+    expect([full.effective.resolver_mode, full.effective.max_tool_output_bytes, full.effective.artifact_max_bytes]).toEqual(["hybrid", 262_144, 8_388_608]);
   });
 });

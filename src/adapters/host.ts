@@ -5,6 +5,8 @@ import { posix } from "node:path";
 import type { Provider } from "../runner/pricing/prices.ts";
 import type { SidecarTask } from "../skill-eval/contract/sidecar.ts";
 import type { SkillRef } from "../grade/transcript.ts";
+import type { ArtifactBoundsConfig } from "../trial/artifacts.ts";
+import type { OfferingConfig } from "../trial/offering.ts";
 import type { AgentDriver } from "../trial/trial.ts";
 import type { PersonaAnswer } from "../usersim/persona.ts";
 import type { Host } from "../types.ts";
@@ -58,15 +60,19 @@ export interface HostDriverOptions {
   followUp?: { text: string; needed: (transcript: string) => boolean };
   /** Claude Code only: an SDK-side Stop hook on the transcript so far (its driver's stopHook). */
   stopHook?: (transcript: string) => string | null;
+  /** Optional arm-scoped offering resolver and per-turn offering telemetry config, on either host. */
+  offering?: OfferingConfig;
+  /** Optional zstd compression and per-blob truncation config for trial artifacts, on either host. */
+  artifacts?: ArtifactBoundsConfig;
 }
 
 /** The adapter for one session. Claude Code takes Anthropic and OpenRouter models; Codex takes OpenAI and OpenRouter ones. */
 export function hostDriver(o: HostDriverOptions): AgentDriver {
   if (o.host === "claude") {
     if (o.provider === "openai") throw new Error("E_INTERNAL: Claude Code cannot run the openai model " + o.model);
-    return claudeCodeDriver({ model: o.model, provider: o.provider, proxy: o.proxy, skill: o.skill, out: o.out, ...(o.entry ? { entry: o.entry } : {}), ...(o.freeform ? { freeform: o.freeform } : {}), ...(o.plugins ? { plugins: o.plugins } : {}), ...(o.codex ? { codex: o.codex } : {}), ...(o.systemPrompt ? { systemPrompt: o.systemPrompt } : {}), ...(o.maxTurns ? { maxTurns: o.maxTurns } : {}), ...(o.sessionKind ? { sessionKind: o.sessionKind } : {}), ...(o.skillGateDeadlineMs ? { skillGateDeadlineMs: o.skillGateDeadlineMs } : {}), ...(o.disable1mContext ? { disable1mContext: true } : {}), ...(o.query ? { query: o.query } : {}), ...(o.settings ? { settings: o.settings } : {}), ...(o.capStops ? { capStops: o.capStops } : {}), ...(o.backgroundWaitMs !== undefined ? { backgroundWaitMs: o.backgroundWaitMs } : {}), ...(o.followUp ? { followUp: o.followUp } : {}), ...(o.stopHook ? { stopHook: o.stopHook } : {}), ...(o.codexNoSandbox ? { codexNoSandbox: true } : {}), ...(o.codexRollouts ? { codexRollouts: true } : {}) });
+    return claudeCodeDriver({ model: o.model, provider: o.provider, proxy: o.proxy, skill: o.skill, out: o.out, ...(o.entry ? { entry: o.entry } : {}), ...(o.freeform ? { freeform: o.freeform } : {}), ...(o.plugins ? { plugins: o.plugins } : {}), ...(o.codex ? { codex: o.codex } : {}), ...(o.systemPrompt ? { systemPrompt: o.systemPrompt } : {}), ...(o.maxTurns ? { maxTurns: o.maxTurns } : {}), ...(o.sessionKind ? { sessionKind: o.sessionKind } : {}), ...(o.skillGateDeadlineMs ? { skillGateDeadlineMs: o.skillGateDeadlineMs } : {}), ...(o.disable1mContext ? { disable1mContext: true } : {}), ...(o.query ? { query: o.query } : {}), ...(o.settings ? { settings: o.settings } : {}), ...(o.capStops ? { capStops: o.capStops } : {}), ...(o.backgroundWaitMs !== undefined ? { backgroundWaitMs: o.backgroundWaitMs } : {}), ...(o.followUp ? { followUp: o.followUp } : {}), ...(o.stopHook ? { stopHook: o.stopHook } : {}), ...(o.codexNoSandbox ? { codexNoSandbox: true } : {}), ...(o.codexRollouts ? { codexRollouts: true } : {}), ...(o.offering ? { offering: o.offering } : {}), ...(o.artifacts ? { artifacts: o.artifacts } : {}) });
   }
   if (o.provider === "anthropic") throw new Error("E_INTERNAL: Codex cannot run the anthropic model " + o.model);
   if (o.effort === undefined) throw new Error("E_INTERNAL: a Codex session needs its reasoning effort, and none was passed for " + o.model);
-  return codexDriver({ model: o.model, provider: o.provider, proxy: o.proxy, effort: o.effort, skill: o.skill, out: o.out, ...(o.entry ? { entry: o.entry } : {}), ...(o.freeform ? { freeform: o.freeform } : {}), ...(o.sessionKind ? { sessionKind: o.sessionKind } : {}), ...o.codexSession });
+  return codexDriver({ model: o.model, provider: o.provider, proxy: o.proxy, effort: o.effort, skill: o.skill, out: o.out, ...(o.entry ? { entry: o.entry } : {}), ...(o.freeform ? { freeform: o.freeform } : {}), ...(o.sessionKind ? { sessionKind: o.sessionKind } : {}), ...(o.offering ? { offering: o.offering } : {}), ...(o.artifacts ? { artifacts: o.artifacts } : {}), ...o.codexSession });
 }

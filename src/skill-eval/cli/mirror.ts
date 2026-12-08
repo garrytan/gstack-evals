@@ -22,6 +22,9 @@ export const MIRROR_FILES = ["verdict.json", "calibration.json", "run.json", "pr
 export const SCRUB_KEYS: Readonly<Record<string, string>> = {
   turns: "transcript text",
   judge_detail: "the judge's reason, its quotes from the transcript and the start of a dropped reply",
+  offered_skills: "per-turn offered skill slugs from offering telemetry",
+  target_skill: "a target skill identifier from offering config",
+  forbidden_slugs: "masked control forbidden skill slugs",
   dir: "a machine path",
   ledger: "a machine path",
   ledger_record: "a machine path",

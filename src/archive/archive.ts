@@ -6,6 +6,8 @@ import { appendFileSync, closeSync, constants, existsSync, fstatSync, lstatSync,
 import { hostname } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { CODES } from "../errors/codes.ts";
+import { ArtifactError, computeArtifactsDigest, DEFAULT_MAX_DECOMPRESS_BYTES, KNOWN_TRIAL_ZSTD_ARTIFACTS, zstdDecompress } from "../trial/artifacts.ts";
+import type { TrialArtifacts } from "../types.ts";
 import { Decrypter, Encrypter } from "./vendor/typage/index.ts";
 
 export const ARCHIVE_ENV = ["EVAL_ARCHIVE_S3_ENDPOINT", "EVAL_ARCHIVE_S3_BUCKET", "EVAL_ARCHIVE_S3_REGION", "EVAL_ARCHIVE_S3_ACCESS_KEY_ID", "EVAL_ARCHIVE_S3_SECRET_ACCESS_KEY"] as const;
@@ -52,6 +54,9 @@ export interface ManifestFile {
   object: string;
 }
 
+/** Custody-safe aggregate artifact sizes and content digest (never names files or sealed content). */
+export type ArchiveArtifactSummary = TrialArtifacts;
+
 export interface Manifest {
   schema: typeof MANIFEST_SCHEMA;
   run_id: string;
@@ -59,6 +64,7 @@ export interface Manifest {
   sealed: boolean;
   created_at: string;
   files: ManifestFile[];
+  artifacts?: ArchiveArtifactSummary;
 }
 
 /** The local copy of a manifest that sits beside the attempt log. Sealed pointers carry digests only, no paths. */
@@ -70,6 +76,7 @@ export interface Pointer {
   manifest_sha256: string;
   manifest_object: string;
   files: { path?: string; sha256: string; bytes?: number }[];
+  artifacts?: ArchiveArtifactSummary;
 }
 
 export interface Store {
@@ -259,6 +266,10 @@ export interface PutOptions {
   recipients: Recipients;
   env?: Env;
   now?: () => Date;
+  /** Optional explicit custody-safe artifact receipt to record in the encrypted manifest (and open pointers). */
+  artifacts?: ArchiveArtifactSummary;
+  /** Optional per-file uncompressed ceiling when validating known trial .zst artifacts (defaults to 64 MiB). */
+  maxArtifactDecompressBytes?: number;
 }
 
 /** Archives every regular file under dir. Any failed upload throws and no manifest is written. */
@@ -271,15 +282,86 @@ export async function archivePut(opts: PutOptions): Promise<Pointer> {
   if (!recipients.length) throw new ArchiveError("E_ARCHIVE_RECIPIENTS", "archive put: no " + (opts.sealed ? "sealed" : "open") + " recipients in the recipients file");
   const root = resolve(opts.dir);
   if (!existsSync(root) || !lstatSync(root).isDirectory()) throw new ArchiveError("E_USAGE", "archive put: not a directory" + (opts.sealed ? "" : ": " + opts.dir));
+  if (opts.artifacts !== undefined && !validArtifactSummary(opts.artifacts)) {
+    throw new ArchiveError("E_USAGE", "archive put: artifacts summary must carry non-negative integer byte counts and a 64-hex sha256");
+  }
   const files: ManifestFile[] = [];
   const sent = new Set<string>();
   const all = listFiles(root, opts.sealed).map((f) => ({ ...f, path: relative(root, f.full).split(sep).join("/") }));
   const unsafe = all.find((f) => !safePath(f.path));
   if (unsafe) throw new ArchiveError("E_USAGE", "archive put: get could never restore a path in this run, so nothing was uploaded" + (opts.sealed ? "" : ": " + JSON.stringify(unsafe.path)));
+  if (
+    opts.maxArtifactDecompressBytes !== undefined &&
+    (!Number.isSafeInteger(opts.maxArtifactDecompressBytes) || opts.maxArtifactDecompressBytes <= 0)
+  ) {
+    throw new ArchiveError("E_USAGE", "archive put: maxArtifactDecompressBytes must be a positive integer");
+  }
+  const decodeLimit = opts.maxArtifactDecompressBytes ?? DEFAULT_MAX_DECOMPRESS_BYTES;
+  const zstdMeta = new Map<number, { relPath: string; sha256: string; bytes: number; rawBytes: number }>();
+  for (const [i, f] of all.entries()) {
+    if (!KNOWN_TRIAL_ZSTD_ARTIFACTS.has(basename(f.path))) continue;
+    const fd = openListed(root, f, i, opts.sealed);
+    try {
+      const chunks: Uint8Array[] = [];
+      const hasher = new Bun.CryptoHasher("sha256");
+      let bytes = 0;
+      for await (const chunk of fdStream(fd)) {
+        hasher.update(chunk);
+        bytes += chunk.length;
+        if (bytes > decodeLimit * 2) {
+          throw new ArchiveError("E_USAGE", "archive put: zstd artifact exceeds size limit" + (opts.sealed ? " at file " + (i + 1) : ": " + f.path));
+        }
+        chunks.push(chunk);
+      }
+      const sha256 = hasher.digest("hex");
+      const buf = Buffer.concat(chunks);
+      let decoded: Uint8Array;
+      try {
+        decoded = zstdDecompress(new Uint8Array(buf), { maxOutputLength: decodeLimit });
+      } catch (e) {
+        const reason = e instanceof ArtifactError ? e.code : "ZSTD_CORRUPT";
+        throw new ArchiveError("E_USAGE", "archive put: invalid zstd artifact" + (opts.sealed ? " at file " + (i + 1) : " " + f.path) + " (" + reason + ")");
+      }
+      zstdMeta.set(i, { relPath: f.path, sha256, bytes, rawBytes: decoded.byteLength });
+    } finally {
+      closeSync(fd);
+    }
+  }
+  const hasTrialZstd = zstdMeta.size > 0;
+  let artifactRawBytes = 0;
+  let artifactCompressedBytes = 0;
+  const trialArtifactDigestInputs: { relPath: string; compressed_bytes: number; sha256: string }[] = [];
+  for (const pre of zstdMeta.values()) {
+    artifactRawBytes += pre.rawBytes;
+    artifactCompressedBytes += pre.bytes;
+    trialArtifactDigestInputs.push({ relPath: pre.relPath, compressed_bytes: pre.bytes, sha256: pre.sha256 });
+  }
+  const derivedArtifacts: ArchiveArtifactSummary | undefined = hasTrialZstd
+    ? {
+        artifact_bytes_raw: artifactRawBytes,
+        artifact_bytes_compressed: artifactCompressedBytes,
+        artifact_sha256: computeArtifactsDigest(trialArtifactDigestInputs),
+      }
+    : undefined;
+  if (opts.artifacts !== undefined) {
+    const expected = derivedArtifacts ?? {
+      artifact_bytes_raw: 0,
+      artifact_bytes_compressed: 0,
+      artifact_sha256: computeArtifactsDigest([]),
+    };
+    if (
+      opts.artifacts.artifact_bytes_raw !== expected.artifact_bytes_raw ||
+      opts.artifacts.artifact_bytes_compressed !== expected.artifact_bytes_compressed ||
+      opts.artifacts.artifact_sha256 !== expected.artifact_sha256
+    ) {
+      throw new ArchiveError("E_USAGE", "archive put: caller-supplied artifacts summary does not match the archived trial .zst files");
+    }
+  }
   for (const [i, f] of all.entries()) {
     const fd = openListed(root, f, i, opts.sealed);
     try {
-      const { sha256, bytes } = await hashStream(fdStream(fd));
+      const pre = zstdMeta.get(i);
+      const { sha256, bytes } = pre ? { sha256: pre.sha256, bytes: pre.bytes } : await hashStream(fdStream(fd));
       const object = objectKey(sha256, opts.sealed);
       files.push({ path: f.path, sha256, bytes, object });
       if (sent.has(object)) continue;
@@ -289,7 +371,16 @@ export async function archivePut(opts: PutOptions): Promise<Pointer> {
       closeSync(fd);
     }
   }
-  const manifest: Manifest = { schema: MANIFEST_SCHEMA, run_id: opts.runId, loop: opts.loop, sealed: opts.sealed, created_at: (opts.now?.() ?? new Date()).toISOString(), files };
+  const artifacts: ArchiveArtifactSummary | undefined = derivedArtifacts
+    ? derivedArtifacts
+    : opts.artifacts
+      ? {
+          artifact_bytes_raw: opts.artifacts.artifact_bytes_raw,
+          artifact_bytes_compressed: opts.artifacts.artifact_bytes_compressed,
+          artifact_sha256: opts.artifacts.artifact_sha256,
+        }
+      : undefined;
+  const manifest: Manifest = { schema: MANIFEST_SCHEMA, run_id: opts.runId, loop: opts.loop, sealed: opts.sealed, created_at: (opts.now?.() ?? new Date()).toISOString(), files, ...(artifacts ? { artifacts } : {}) };
   const body = new TextEncoder().encode(JSON.stringify(manifest, null, 2) + "\n");
   if (body.length > MAX_MANIFEST_BYTES) throw new ArchiveError("E_USAGE", "archive put: the run manifest would be " + body.length + " bytes, over the " + MAX_MANIFEST_BYTES + " get reads, so no manifest was written; split the run into smaller directories");
   const manifestSha = new Bun.CryptoHasher("sha256").update(body).digest("hex");
@@ -303,7 +394,23 @@ export async function archivePut(opts: PutOptions): Promise<Pointer> {
     manifest_sha256: manifestSha,
     manifest_object: manifestObject,
     files: files.map((f) => (opts.sealed ? { sha256: f.sha256 } : { path: f.path, sha256: f.sha256, bytes: f.bytes })),
+    ...(!opts.sealed && artifacts ? { artifacts } : {}),
   };
+}
+
+function validArtifactSummary(a: unknown): a is ArchiveArtifactSummary {
+  if (!a || typeof a !== "object" || Array.isArray(a)) return false;
+  const o = a as Record<string, unknown>;
+  return (
+    typeof o.artifact_bytes_raw === "number" &&
+    Number.isSafeInteger(o.artifact_bytes_raw) &&
+    o.artifact_bytes_raw >= 0 &&
+    typeof o.artifact_bytes_compressed === "number" &&
+    Number.isSafeInteger(o.artifact_bytes_compressed) &&
+    o.artifact_bytes_compressed >= 0 &&
+    typeof o.artifact_sha256 === "string" &&
+    /^[0-9a-f]{64}$/.test(o.artifact_sha256)
+  );
 }
 
 export function parsePointer(text: string): Pointer {
@@ -318,6 +425,14 @@ export function parsePointer(text: string): Pointer {
   }
   if (typeof p.run_id !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(p.run_id) || typeof p.loop !== "string" || !/^[A-Za-z0-9._:/-]{1,128}$/.test(p.loop)) {
     throw new ArchiveError("E_USAGE", "archive: the manifest pointer's run id or loop has characters put never writes");
+  }
+  if (p.artifacts !== undefined) {
+    if (!validArtifactSummary(p.artifacts)) {
+      throw new ArchiveError("E_USAGE", "archive: the manifest pointer's artifacts summary is invalid");
+    }
+    if (p.sealed) {
+      delete p.artifacts;
+    }
   }
   if (p.manifest_object !== objectKey(p.manifest_sha256, p.sealed)) throw new ArchiveError("E_ARCHIVE_TAMPER", "archive: the pointer's manifest object is not the key its digest and sealed flag give");
   return p;
@@ -411,6 +526,37 @@ export async function loadManifest(store: Store, pointer: Pointer, identities: s
   if (m.schema !== MANIFEST_SCHEMA || !Array.isArray(m.files)) throw tamper("is not a " + MANIFEST_SCHEMA + " manifest");
   if (m.run_id !== pointer.run_id || m.loop !== pointer.loop || m.sealed !== pointer.sealed) throw tamper("names a different run, loop or sealed flag than the pointer");
   if (m.files.length !== pointer.files.length) throw tamper("lists " + m.files.length + " files, the pointer " + pointer.files.length);
+  if (m.artifacts !== undefined && !validArtifactSummary(m.artifacts)) {
+    throw tamper("has an invalid artifact summary");
+  }
+  if (pointer.sealed) {
+    if (pointer.artifacts !== undefined) {
+      if (!validArtifactSummary(pointer.artifacts)) {
+        throw tamper("sealed pointer has an invalid artifact summary");
+      }
+      if (
+        !m.artifacts ||
+        m.artifacts.artifact_bytes_raw !== pointer.artifacts.artifact_bytes_raw ||
+        m.artifacts.artifact_bytes_compressed !== pointer.artifacts.artifact_bytes_compressed ||
+        m.artifacts.artifact_sha256 !== pointer.artifacts.artifact_sha256
+      ) {
+        throw tamper("disagrees with the pointer's artifact summary");
+      }
+    }
+  } else {
+    if ((pointer.artifacts === undefined) !== (m.artifacts === undefined)) {
+      throw tamper("disagrees with the pointer on artifact summary presence");
+    }
+    if (pointer.artifacts && m.artifacts) {
+      if (
+        m.artifacts.artifact_bytes_raw !== pointer.artifacts.artifact_bytes_raw ||
+        m.artifacts.artifact_bytes_compressed !== pointer.artifacts.artifact_bytes_compressed ||
+        m.artifacts.artifact_sha256 !== pointer.artifacts.artifact_sha256
+      ) {
+        throw tamper("disagrees with the pointer's artifact summary");
+      }
+    }
+  }
   for (const [i, f] of m.files.entries()) {
     const p = pointer.files[i]!;
     if (!safePath(f.path)) throw tamper("has an unsafe path at file " + (i + 1));
