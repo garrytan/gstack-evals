@@ -268,7 +268,7 @@ export interface PutOptions {
   now?: () => Date;
   /** Optional explicit custody-safe artifact receipt to record in the encrypted manifest (and open pointers). */
   artifacts?: ArchiveArtifactSummary;
-  /** Optional per-file uncompressed ceiling when validating known trial .zst artifacts (defaults to at least 64 MiB). */
+  /** Optional per-file uncompressed ceiling when validating known trial .zst artifacts (defaults to 64 MiB). */
   maxArtifactDecompressBytes?: number;
 }
 
@@ -290,13 +290,13 @@ export async function archivePut(opts: PutOptions): Promise<Pointer> {
   const all = listFiles(root, opts.sealed).map((f) => ({ ...f, path: relative(root, f.full).split(sep).join("/") }));
   const unsafe = all.find((f) => !safePath(f.path));
   if (unsafe) throw new ArchiveError("E_USAGE", "archive put: get could never restore a path in this run, so nothing was uploaded" + (opts.sealed ? "" : ": " + JSON.stringify(unsafe.path)));
-  const decodeLimit = Math.max(
-    DEFAULT_MAX_DECOMPRESS_BYTES,
-    opts.maxArtifactDecompressBytes !== undefined && Number.isSafeInteger(opts.maxArtifactDecompressBytes) && opts.maxArtifactDecompressBytes > 0
-      ? opts.maxArtifactDecompressBytes
-      : 0,
-    opts.artifacts?.artifact_bytes_raw ?? 0,
-  );
+  if (
+    opts.maxArtifactDecompressBytes !== undefined &&
+    (!Number.isSafeInteger(opts.maxArtifactDecompressBytes) || opts.maxArtifactDecompressBytes <= 0)
+  ) {
+    throw new ArchiveError("E_USAGE", "archive put: maxArtifactDecompressBytes must be a positive integer");
+  }
+  const decodeLimit = opts.maxArtifactDecompressBytes ?? DEFAULT_MAX_DECOMPRESS_BYTES;
   const zstdMeta = new Map<number, { relPath: string; sha256: string; bytes: number; rawBytes: number }>();
   for (const [i, f] of all.entries()) {
     if (!KNOWN_TRIAL_ZSTD_ARTIFACTS.has(basename(f.path))) continue;
@@ -410,11 +410,11 @@ export function parsePointer(text: string): Pointer {
     throw new ArchiveError("E_USAGE", "archive: the manifest pointer's run id or loop has characters put never writes");
   }
   if (p.artifacts !== undefined) {
-    if (p.sealed) {
-      throw new ArchiveError("E_USAGE", "archive: sealed manifest pointers must carry digests only, without artifact byte counts");
-    }
     if (!validArtifactSummary(p.artifacts)) {
       throw new ArchiveError("E_USAGE", "archive: the manifest pointer's artifacts summary is invalid");
+    }
+    if (p.sealed) {
+      delete p.artifacts;
     }
   }
   if (p.manifest_object !== objectKey(p.manifest_sha256, p.sealed)) throw new ArchiveError("E_ARCHIVE_TAMPER", "archive: the pointer's manifest object is not the key its digest and sealed flag give");
@@ -514,7 +514,17 @@ export async function loadManifest(store: Store, pointer: Pointer, identities: s
   }
   if (pointer.sealed) {
     if (pointer.artifacts !== undefined) {
-      throw tamper("sealed pointer must not carry artifact byte counts");
+      if (!validArtifactSummary(pointer.artifacts)) {
+        throw tamper("sealed pointer has an invalid artifact summary");
+      }
+      if (
+        !m.artifacts ||
+        m.artifacts.artifact_bytes_raw !== pointer.artifacts.artifact_bytes_raw ||
+        m.artifacts.artifact_bytes_compressed !== pointer.artifacts.artifact_bytes_compressed ||
+        m.artifacts.artifact_sha256 !== pointer.artifacts.artifact_sha256
+      ) {
+        throw tamper("disagrees with the pointer's artifact summary");
+      }
     }
   } else {
     if ((pointer.artifacts === undefined) !== (m.artifacts === undefined)) {

@@ -9,6 +9,7 @@ import { SIDECAR_KEYS } from "../../src/skill-eval/contract/sidecar.ts";
 import { fixtureEnvProblem, OFFERING_ENV, ROLE_ENV, trialEnv, TrialEnvError } from "../../src/trial/env.ts";
 import {
   aggregateOfferingSummaries,
+  applyOfferedSkillsBlock,
   createLocalIndexResolver,
   dedupeOfferingRows,
   DEFAULT_RESOLVER_MODE,
@@ -533,6 +534,7 @@ describe("driver and runTrial integration for offering telemetry", () => {
         mode: "hybrid",
         index: SAMPLE_INDEX,
         targetSkill: "sql-query-tuning",
+        injectPrompt: false,
       },
       agent: {
         run: async () => {
@@ -752,5 +754,190 @@ describe("driver and runTrial integration for offering telemetry", () => {
     const second = prepareArmIndexMount({ dir: retryDir, index: SAMPLE_INDEX, mode: "hybrid", expectedArm: "treatment" });
     expect(second.indexSha256).toBe(first.indexSha256);
     expect(second.env.GSTACK_EVAL_RESOLVER_MODE).toBe("hybrid");
+  });
+
+  test("Pass 2 regressions: slash commands stay at index 0, evaluator injection avoids docker double delivery, path index snapshots once, docker diag never reads host HOME, and turn ceiling prefers recorder turns_total", async () => {
+    // 1. applyOfferedSkillsBlock preserves leading /command at index 0 while prepending on plain prompts
+    const block = "[Offered skills for this turn: demo, sql-query-tuning]";
+    expect(applyOfferedSkillsBlock("/demo fix the bug", block)).toBe("/demo fix the bug\n\n" + block);
+    expect(applyOfferedSkillsBlock("/gstack:demo", block)).toBe("/gstack:demo\n\n" + block);
+    expect(applyOfferedSkillsBlock("Fix the bug", block)).toBe(block + "\n\nFix the bug");
+    expect(applyOfferedSkillsBlock("/demo fix the bug", null)).toBe("/demo fix the bug");
+
+    // 2. claudeCodeDriver preserves leading /demo with default injectPrompt and scores exact firstPrompt sent
+    const ccOut = scratch("cc-slash");
+    const sentPrompts: string[] = [];
+    const driver = claudeCodeDriver({
+      model: "claude-opus-5-5",
+      provider: "anthropic",
+      proxy: { baseUrl: "http://10.231.0.2:8080", slot: "s1", token: "gse_" + "z".repeat(43) },
+      skill: { name: "demo", dir: null, roots: ["/skills/demo"], namespaces: ["gstack"] },
+      out: ccOut,
+      offering: { mode: "keyword", arm: "treatment", index: SAMPLE_INDEX, targetSkill: "sql-query-tuning" },
+      query: (({ prompt }: { prompt: AsyncIterable<{ message: { content: string } }> }) => {
+        async function* stream() {
+          for await (const msg of prompt) {
+            sentPrompts.push(msg.message.content);
+            yield { type: "system", subtype: "init", slash_commands: ["demo"], skills: ["demo"] };
+            yield { type: "assistant", message: { content: [{ type: "text", text: "done" }] } };
+            yield { type: "result", subtype: "success", num_turns: 1, usage: { input_tokens: 10, output_tokens: 5 } };
+            break;
+          }
+        }
+        return stream();
+      }) as never,
+    });
+    const fakeSession: AgentSession = {
+      exec: () => ({ exitCode: 0, timedOut: false, stdout: "", stderr: "" }),
+      spawn: () => { throw new Error("unused"); },
+      stop: () => {},
+    };
+    const ccOutcome = await driver.run(fakeSession, { id: "t-slash", prompt: "/demo optimize postgres index" }, 30_000);
+    expect(sentPrompts).toHaveLength(1);
+    expect(sentPrompts[0]).toMatch(/^\/demo optimize postgres index\n\n\[Offered skills for this turn:/);
+    expect(ccOutcome.opened).toBe(true);
+    expect(ccOutcome.offering?.turns_target_offered).toBe(1);
+
+    // 3. Default evaluator prompt injection in docker does NOT mount /offering/index.json or export resolver env (no double delivery) and still logs offering_index_sha256
+    const noDoubleDir = scratch("no-double-docker");
+    const tasksDir = scratch("no-double-tasks");
+    let capturedMounts: readonly { host: string; path: string }[] | undefined;
+    let capturedEnv: Record<string, string> | undefined;
+    const dockerStub: Sandbox = {
+      isolation: "docker",
+      workPath: (w) => w,
+      fixturesPath: (f) => f,
+      homePath: () => "/home/agent",
+      step: (): StepResult => ({ exitCode: 0, timedOut: false, stdout: "", stderr: "" }),
+      agent: (_id, o) => {
+        capturedMounts = o.mounts;
+        capturedEnv = o.env;
+        return fakeSession;
+      },
+    };
+    await runTrial({
+      cell: { model: "claude-opus-5-5", arm: "treatment", round: 1, trial: 0 },
+      task: { id: "t1", prompt: "Optimize postgres index" },
+      tasksDir,
+      sandbox: dockerStub,
+      dir: noDoubleDir,
+      timeoutS: 60,
+      offering: { mode: "hybrid", index: SAMPLE_INDEX, targetSkill: "sql-query-tuning" },
+      agent: {
+        run: async () => ({
+          turns: ["done"],
+          termination: { kind: "completed" },
+          opened: false,
+          files_read: [],
+          asked: [],
+          usage: null,
+          cost_micros: null,
+          agent_turns: 1,
+          loaded_bytes: null,
+        }),
+      },
+    });
+    expect(capturedMounts).toBeUndefined();
+    expect(capturedEnv?.GSTACK_EVAL_RESOLVER_INDEX).toBeUndefined();
+    expect(capturedEnv?.GSTACK_EVAL_RESOLVER_MODE).toBeUndefined();
+    const noDoubleLog = JSON.parse(readFileSync(join(noDoubleDir, "trial.json"), "utf8")) as { logs?: { offering_index_sha256?: string } };
+    expect(noDoubleLog.logs?.offering_index_sha256).toMatch(/^[0-9a-f]{64}$/);
+
+    // Combining evaluator injection with sandboxTelemetryRelPath fails closed
+    await expect(
+      runTrial({
+        cell: { model: "claude-opus-5-5", arm: "treatment", round: 1, trial: 0 },
+        task: { id: "t1", prompt: "Optimize postgres index" },
+        tasksDir,
+        sandbox: dockerStub,
+        dir: scratch("ambiguous-delivery"),
+        timeoutS: 60,
+        offering: { mode: "keyword", index: SAMPLE_INDEX, sandboxTelemetryRelPath: "hook-offering.jsonl" },
+        agent: {
+          run: async () => ({
+            turns: ["done"],
+            termination: { kind: "completed" },
+            opened: false,
+            files_read: [],
+            asked: [],
+            usage: null,
+            cost_micros: null,
+            agent_turns: 1,
+            loaded_bytes: null,
+          }),
+        },
+      }),
+    ).rejects.toThrow(OfferingIsolationError);
+
+    // 4. OfferingRecorder caches path-backed LocalSkillIndex snapshot once in constructor
+    const snapDir = scratch("idx-snap");
+    const idxFile = join(snapDir, "index.json");
+    writeFileSync(idxFile, JSON.stringify(SAMPLE_INDEX));
+    const snapRec = new OfferingRecorder(
+      { mode: "keyword", arm: "treatment", index: idxFile, targetSkill: "sql-query-tuning" },
+      join(snapDir, OFFERING_TELEMETRY_FILE),
+    );
+    const turn1 = await snapRec.recordTurn(1, "optimize slow postgres index");
+    expect(turn1.telemetry.target_offered).toBe(true);
+    // Overwrite file on disk mid-session with an empty index
+    writeFileSync(idxFile, JSON.stringify({ schema_version: 1, arm: "treatment", skills: [] }));
+    const turn2 = await snapRec.recordTurn(2, "optimize slow postgres index");
+    expect(turn2.telemetry.target_offered).toBe(true);
+
+    // 5. Docker sandbox telemetry readback NEVER falls back to host path when container exec returns empty, and turn ceiling uses outcome.offering.turns_total
+    const hostFakeHome = scratch("host-home-trap");
+    writeFileSync(
+      join(hostFakeHome, "hook-offering.jsonl"),
+      JSON.stringify({ turn: 1, hook_fired: true, hook_status: "ok", resolver_mode: "keyword", offered_skills: ["sql-query-tuning"], target_offered: true, latency_ms: 5, error_code: null }) + "\n",
+    );
+    const dockerTrapDir = scratch("docker-trap");
+    const dockerTrapSandbox: Sandbox = {
+      isolation: "docker",
+      workPath: (w) => w,
+      fixturesPath: (f) => f,
+      homePath: () => hostFakeHome,
+      step: (): StepResult => ({ exitCode: 0, timedOut: false, stdout: "", stderr: "" }),
+      agent: () => ({
+        exec: () => ({ exitCode: 1, timedOut: false, stdout: "", stderr: "not found" }),
+        spawn: () => { throw new Error("unused"); },
+        stop: () => {},
+      }),
+    };
+    const trapRun = await runTrial({
+      cell: { model: "claude-opus-5-5", arm: "treatment", round: 1, trial: 0 },
+      task: { id: "t1", prompt: "hello" },
+      tasksDir,
+      sandbox: dockerTrapSandbox,
+      dir: dockerTrapDir,
+      timeoutS: 60,
+      offering: { mode: "keyword", targetSkill: "sql-query-tuning", sandboxTelemetryRelPath: "hook-offering.jsonl" },
+      agent: {
+        run: async () => {
+          const rec = new OfferingRecorder({ mode: "keyword", targetSkill: "sql-query-tuning" }, join(dockerTrapDir, "host", OFFERING_TELEMETRY_FILE));
+          await rec.recordTurn(1, "hello");
+          return {
+            turns: ["step 1", "step 2", "step 3"],
+            termination: { kind: "completed" },
+            opened: false,
+            files_read: [],
+            asked: [],
+            usage: null,
+            cost_micros: null,
+            agent_turns: 5,
+            loaded_bytes: null,
+            offering: rec.finalize(1),
+          };
+        },
+      },
+    });
+    // Must NOT have read hostFakeHome/hook-offering.jsonl AND must NOT inflate turns_total from 1 to 5
+    expect(trapRun.offering).toEqual({
+      turns_total: 1,
+      turns_hook_fired: 0,
+      turns_target_offered: 0,
+      hook_error_turns: 0,
+    });
+    const trapJson = JSON.parse(readFileSync(join(dockerTrapDir, "trial.json"), "utf8")) as { logs?: { offering_diagnostic_warnings?: string[] } };
+    expect(trapJson.logs?.offering_diagnostic_warnings?.some((w) => w.includes("unavailable in docker"))).toBe(true);
   });
 });

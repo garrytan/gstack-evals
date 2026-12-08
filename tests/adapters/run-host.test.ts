@@ -24,7 +24,7 @@ import { fakeStack } from "./stack.ts";
 import { decide, DEFAULT_OPTIONS } from "../../src/skill-eval/verdict/gates.ts";
 import { buildVerdict } from "../../src/skill-eval/verdict/verdict.ts";
 import { readArtifactText } from "../../src/trial/artifacts.ts";
-import { OfferingIsolationError, OfferingRecorder } from "../../src/trial/offering.ts";
+import { OFFERING_TELEMETRY_FILE, OfferingIsolationError, OfferingRecorder } from "../../src/trial/offering.ts";
 import type { ArmSpec, Host } from "../../src/types.ts";
 import { HAS_CLAUDE_CLI, HAS_CODEX_CLI, harness, localSandbox, type Harness, type Item, type ResponsesScript, type Script } from "./harness.ts";
 
@@ -1085,6 +1085,148 @@ describe("offering telemetry and zstd trial artifacts in runOnHost (keyless)", (
     ).rejects.toThrow(OfferingIsolationError);
     expect(boundCount).toBeGreaterThan(0);
     expect(finalizedCount).toBe(boundCount);
+  });
+
+  test("Pass 2 regressions: static resolverMode still constructs armOffering, callback resolvers/embedders require stable IDs, timeoutMs/embedId/resolverId bust cache, and path-backed index loads once", async () => {
+    // 1. Explicit resolverMode: "static" without o.offering still passes armOffering to task sessions so offering.jsonl / offering_summary are recorded
+    const staticRoot = temp("rh-static-offering");
+    const seenStaticModes: Record<string, string | undefined> = {};
+    const staticDriver = (o: Parameters<NonNullable<HostRig["driver"]>>[0]) => ({
+      async run(_session: unknown, task: { id: string; prompt: string }) {
+        if (task.prompt.includes("gstack-evals-sentinel") || task.prompt.includes("Run this shell command")) {
+          mkdirSync(o.out, { recursive: true });
+          if (task.prompt.includes("gstack-evals-sentinel")) {
+            const hasSkill = Boolean(o.skill?.sentinel);
+            writeFileSync(join(o.out, "calls.json"), JSON.stringify({ calls: [] }));
+            return { turns: [o.skill?.sentinel ?? NO_SKILL], termination: { kind: "completed" as const }, opened: hasSkill, files_read: [], asked: [], usage: null, cost_micros: null, agent_turns: 1, loaded_bytes: null };
+          }
+          const cmd = "echo " + NONCE + "-42";
+          writeFileSync(join(o.out, "calls.json"), JSON.stringify({ calls: [{ tool: "Bash", input: { command: cmd }, ok: true }] }));
+          return { turns: [NONCE + "-42"], termination: { kind: "completed" as const }, opened: false, files_read: [], asked: [], usage: null, cost_micros: null, agent_turns: 1, loaded_bytes: null };
+        }
+        seenStaticModes[o.offering?.arm ?? "missing"] = o.offering?.mode;
+        const rec = o.offering ? new OfferingRecorder(o.offering, join(o.out, OFFERING_TELEMETRY_FILE)) : null;
+        if (rec) await rec.recordTurn(1, task.prompt);
+        return {
+          turns: ["HELLO"],
+          termination: { kind: "completed" as const },
+          opened: false,
+          files_read: [],
+          asked: [],
+          usage: null,
+          cost_micros: null,
+          agent_turns: 1,
+          loaded_bytes: null,
+          ...(rec ? { offering: rec.finalize(1) } : {}),
+        };
+      },
+    });
+    const staticRun = await runHost("claude", {
+      root: staticRoot,
+      extra: { resolverMode: "static" },
+      rigOf: (h, arms) => ({ ...rig(h, "claude", arms), driver: staticDriver }),
+    });
+    expect(seenStaticModes).toEqual({ before: "static", after: "static", none: "static" });
+    for (const rec of staticRun.run.input.records) {
+      expect(rec.offering_summary).toEqual({ turns_total: 1, turns_hook_fired: 0, turns_target_offered: 0, hook_error_turns: 0 });
+    }
+
+    // 2. offering.resolver without resolverId and offering.embed without embedId are refused with E_USAGE
+    const idxA = { schema_version: 1 as const, arm: "before", skills: [{ slug: "neutral-a", description: "A", embedding: [1, 0] }] };
+    const idxB = { schema_version: 1 as const, arm: "after", skills: [{ slug: SKILL, description: "Target", embedding: [1, 0] }] };
+    const idxC = { schema_version: 1 as const, arm: "none", skills: [{ slug: "neutral-c", description: "C", embedding: [0, 1] }] };
+    await expect(
+      runHost("claude", {
+        extra: {
+          resolverMode: "vector",
+          offering: {
+            before: { resolver: () => ({ offered_skills: [] }) },
+            after: { index: idxB, embed: () => [1, 0], embedId: "e1" },
+            none: { index: idxC, embed: () => [0, 1], embedId: "e1", forbiddenSlugs: [SKILL] },
+          },
+        },
+        rigOf: (h, arms) => ({ ...rig(h, "claude", arms), driver: staticDriver }),
+      }),
+    ).rejects.toThrow("E_USAGE");
+
+    await expect(
+      runHost("claude", {
+        extra: {
+          resolverMode: "vector",
+          offering: {
+            before: { index: idxA, embed: () => [1, 0] },
+            after: { index: idxB, embed: () => [1, 0], embedId: "e1" },
+            none: { index: idxC, embed: () => [0, 1], embedId: "e1", forbiddenSlugs: [SKILL] },
+          },
+        },
+        rigOf: (h, arms) => ({ ...rig(h, "claude", arms), driver: staticDriver }),
+      }),
+    ).rejects.toThrow("E_USAGE");
+
+    // 3. Path-backed index is loaded once in runOnHost (passed as parsed LocalSkillIndex object), and timeoutMs / embedId / resolverId changes trigger E_CACHE_STALE
+    const pathRoot = temp("rh-path-snap");
+    const idxPathBefore = join(pathRoot, "before.json");
+    const idxPathAfter = join(pathRoot, "after.json");
+    const idxPathNone = join(pathRoot, "none.json");
+    writeFileSync(idxPathBefore, JSON.stringify(idxA));
+    writeFileSync(idxPathAfter, JSON.stringify(idxB));
+    writeFileSync(idxPathNone, JSON.stringify(idxC));
+    const seenIndexTypes: string[] = [];
+    const snapDriver = (o: Parameters<NonNullable<HostRig["driver"]>>[0]) => ({
+      async run(_session: unknown, task: { id: string; prompt: string }) {
+        if (task.prompt.includes("gstack-evals-sentinel") || task.prompt.includes("Run this shell command")) {
+          return staticDriver(o).run(_session, task);
+        }
+        seenIndexTypes.push(typeof o.offering?.index);
+        return staticDriver(o).run(_session, task);
+      },
+    });
+    await runHost("claude", {
+      root: pathRoot,
+      extra: {
+        resolverMode: "vector",
+        offering: {
+          before: { index: idxPathBefore, embed: () => [1, 0], embedId: "embed-v1", timeoutMs: 250 },
+          after: { index: idxPathAfter, embed: () => [1, 0], embedId: "embed-v1", timeoutMs: 250 },
+          none: { index: idxPathNone, embed: () => [0, 1], embedId: "embed-v1", timeoutMs: 250, forbiddenSlugs: [SKILL] },
+        },
+      },
+      rigOf: (h, arms) => ({ ...rig(h, "claude", arms), driver: snapDriver }),
+    });
+    expect(seenIndexTypes).toEqual(["object", "object", "object"]);
+    const pathJournal = readJournal(join(pathRoot, "out"));
+
+    const staleTimeout = await runHost("claude", {
+      root: pathRoot,
+      extra: {
+        resolverMode: "vector",
+        offering: {
+          before: { index: idxPathBefore, embed: () => [1, 0], embedId: "embed-v1", timeoutMs: 1000 },
+          after: { index: idxPathAfter, embed: () => [1, 0], embedId: "embed-v1", timeoutMs: 250 },
+          none: { index: idxPathNone, embed: () => [0, 1], embedId: "embed-v1", timeoutMs: 250, forbiddenSlugs: [SKILL] },
+        },
+        reuse: pathJournal,
+      },
+      rigOf: (h, arms) => ({ ...rig(h, "claude", arms), driver: snapDriver }),
+    });
+    expect(staleTimeout.run.stale.length).toBeGreaterThan(0);
+    expect(staleTimeout.run.stale[0]!.code).toBe("E_CACHE_STALE");
+
+    const staleEmbed = await runHost("claude", {
+      root: pathRoot,
+      extra: {
+        resolverMode: "vector",
+        offering: {
+          before: { index: idxPathBefore, embed: () => [1, 0], embedId: "embed-v2", timeoutMs: 250 },
+          after: { index: idxPathAfter, embed: () => [1, 0], embedId: "embed-v1", timeoutMs: 250 },
+          none: { index: idxPathNone, embed: () => [0, 1], embedId: "embed-v1", timeoutMs: 250, forbiddenSlugs: [SKILL] },
+        },
+        reuse: pathJournal,
+      },
+      rigOf: (h, arms) => ({ ...rig(h, "claude", arms), driver: snapDriver }),
+    });
+    expect(staleEmbed.run.stale.length).toBeGreaterThan(0);
+    expect(staleEmbed.run.stale[0]!.code).toBe("E_CACHE_STALE");
   });
 });
 

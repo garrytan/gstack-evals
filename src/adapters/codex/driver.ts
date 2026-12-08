@@ -58,7 +58,7 @@ import type { SidecarTask } from "../../skill-eval/contract/sidecar.ts";
 import type { ContractTask } from "../../skill-eval/contract/tasks.ts";
 import { BoundedJsonlWriter, compressTrialArtifacts, type ArtifactBoundsConfig, type ArtifactReceipt } from "../../trial/artifacts.ts";
 import { EVAL_SUBJECT_ENV } from "../../trial/env.ts";
-import { OFFERING_TELEMETRY_FILE, OfferingRecorder, type OfferingConfig, type OfferingSummary } from "../../trial/offering.ts";
+import { applyOfferedSkillsBlock, OFFERING_TELEMETRY_FILE, OfferingRecorder, type OfferingConfig, type OfferingSummary } from "../../trial/offering.ts";
 import type { AgentSession } from "../../trial/sandbox.ts";
 import type { AgentDriver, AgentOutcome } from "../../trial/trial.ts";
 import type { Termination, TokenUsage } from "../../types.ts";
@@ -338,7 +338,7 @@ export function codexDriver(o: CodexOptions): CodexDriver {
         let stdinMessage = message;
         if (offeringRecorder) {
           const { promptBlock } = await offeringRecorder.recordTurn(turn, message);
-          if (promptBlock) stdinMessage = promptBlock + "\n\n" + message;
+          stdinMessage = applyOfferedSkillsBlock(message, promptBlock);
         }
         const argv = [o.bin ?? CODEX_BIN, ...codexArgs(o, thread)];
         if (thread) resumes.push(argv);

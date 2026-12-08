@@ -122,7 +122,7 @@ import type { AgentDriver, AgentOutcome } from "../../trial/trial.ts";
 import { DEFAULT_MAX_OUTPUT_TOKENS } from "../../runner/proxy/metering-proxy.ts";
 import { BoundedJsonlWriter, compressTrialArtifacts, type ArtifactBoundsConfig, type ArtifactReceipt } from "../../trial/artifacts.ts";
 import { EVAL_SUBJECT_ENV } from "../../trial/env.ts";
-import { OFFERING_TELEMETRY_FILE, OfferingIsolationError, OfferingRecorder, type OfferingConfig, type OfferingSummary } from "../../trial/offering.ts";
+import { applyOfferedSkillsBlock, OFFERING_TELEMETRY_FILE, OfferingIsolationError, OfferingRecorder, type OfferingConfig, type OfferingSummary } from "../../trial/offering.ts";
 import type { SessionEnd, Termination, TokenUsage } from "../../types.ts";
 import { parseClaudeCode, skillUse, type SkillRef } from "../../grade/transcript.ts";
 import { UserSim } from "../../usersim/sim.ts";
@@ -425,7 +425,7 @@ export function claudeCodeDriver(o: ClaudeCodeOptions): ClaudeCodeDriver {
         if (!offeringRecorder) return rawPrompt;
         offeringTurn++;
         const { promptBlock } = await offeringRecorder.recordTurn(offeringTurn, rawPrompt);
-        return promptBlock ? promptBlock + "\n\n" + rawPrompt : rawPrompt;
+        return applyOfferedSkillsBlock(rawPrompt, promptBlock);
       };
       const firstPrompt = await prepareUserPrompt(task.prompt);
       const query = o.query ?? ((await import("@anthropic-ai/claude-agent-sdk")).query as unknown as QueryFn);
@@ -737,7 +737,7 @@ export function claudeCodeDriver(o: ClaudeCodeOptions): ClaudeCodeDriver {
       const session_end: SessionEnd = { cause: overdue ? "deadline" : held.length ? "tasks_pending" : "clean", pending: held, waited_ms: Math.ceil(waited), released_wakeups: wakeup && wakeup.running.length && !running().length ? [wakeup] : [] };
       if (unapprovedAsks(messages, approved, hooked).length && (stop as Termination | null)?.kind !== "cap_stop") stop = { kind: "missing", code: "E_APPROVAL_BYPASS" };
       const { turns, calls, outputs, expandable } = parseClaudeCode(messages);
-      const use = skillUse(calls, o.skill, outputs, { prompt: task.prompt, commands: expandable ?? [] });
+      const use = skillUse(calls, o.skill, outputs, { prompt: firstPrompt, commands: expandable ?? [] });
       try {
         writeFileSync(join(o.out, "calls.json"), JSON.stringify({ calls, opened: use.opened, files_read: use.files, missing_question: missingQuestion }, null, 2) + "\n");
       } catch (error) {
@@ -757,7 +757,7 @@ export function claudeCodeDriver(o: ClaudeCodeOptions): ClaudeCodeDriver {
         try {
           artifactReceipt = compressTrialArtifacts({ trialDir: o.out, hostDir: o.out, config: o.artifacts }).receipt;
         } catch (error) {
-          infra(error);
+          log("adapter: artifact compression failed: " + (error instanceof Error ? error.message : String(error)) + "\n");
         }
       }
       const size = (f: string) => {

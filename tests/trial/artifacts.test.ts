@@ -438,8 +438,10 @@ describe("trial-close compression, .tar.zst, durable sink and archive sealed pri
     expect(pointer.files.every((f) => Object.keys(f).join(",") === "sha256")).toBe(true);
     expect(pointer.artifacts).toBeUndefined();
     expect(JSON.stringify(pointer)).not.toContain("secret-task-123");
-    // parsePointer refuses a sealed pointer carrying artifacts byte counts
-    expect(() => parsePointer(JSON.stringify({ ...pointer, artifacts: { artifact_bytes_raw: 1, artifact_bytes_compressed: 1, artifact_sha256: "a".repeat(64) } }))).toThrow(ArchiveError);
+    // parsePointer accepts legacy sealed pointers carrying valid artifacts by stripping the summary on input, while rejecting invalid artifacts shapes
+    const legacyParsed = parsePointer(JSON.stringify({ ...pointer, artifacts: { artifact_bytes_raw: expectedArtifacts.artifact_bytes_raw, artifact_bytes_compressed: expectedArtifacts.artifact_bytes_compressed, artifact_sha256: "a".repeat(64) } }));
+    expect(legacyParsed.artifacts).toBeUndefined();
+    expect(() => parsePointer(JSON.stringify({ ...pointer, artifacts: { artifact_bytes_raw: -1, artifact_bytes_compressed: 1, artifact_sha256: "bad" } }))).toThrow(ArchiveError);
     // Encrypted manifest carries exact artifact-only counts (excluding notes.txt and unrelated-data.tar.zst)
     const parsed = parsePointer(JSON.stringify(pointer));
     const manifest = await loadManifest(store, parsed, [sealedId]);
@@ -655,5 +657,126 @@ describe("trial-close compression, .tar.zst, durable sink and archive sealed pri
     expect(existsSync(join(failDir, "trial.json"))).toBe(true);
     const trialJson = JSON.parse(readFileSync(join(failDir, "trial.json"), "utf8")) as { logs?: { artifacts_error?: string } };
     expect(trialJson.logs?.artifacts_error).toBeTruthy();
+  });
+
+  test("Pass 2 regressions: archivePut keeps per-file decode limit independent of aggregate receipt, stale codex-sessions.tar.zst is removed when budget drops, failed recompression invalidates stale receipt, and claudeCodeDriver keeps completed termination on compression error", async () => {
+    // 1. archivePut per-file decodeLimit is NOT inflated by run-wide opts.artifacts.artifact_bytes_raw
+    const decDir = scratch("decode-limit");
+    mkdirSync(join(decDir, "t1", "host"), { recursive: true });
+    writeFileSync(join(decDir, "t1", "host", "transcript.jsonl.zst"), zstdCompress("A".repeat(4096)));
+    const sealedId = await generateX25519Identity();
+    const recipients: Recipients = { open: [await identityToRecipient(sealedId)], sealed: [await identityToRecipient(sealedId)] };
+    const store = openStore(s3Env);
+    await expect(
+      archivePut({
+        dir: decDir,
+        runId: "run-decode-cap",
+        loop: "pr0b",
+        sealed: false,
+        store,
+        recipients,
+        env: s3Env,
+        maxArtifactDecompressBytes: 1024,
+        artifacts: { artifact_bytes_raw: 100_000_000, artifact_bytes_compressed: 1000, artifact_sha256: "a".repeat(64) },
+      }),
+    ).rejects.toThrow(ArchiveError);
+
+    // 2. Recompression removes stale codex-sessions.tar.zst when larger offering.jsonl leaves <1024 bytes for tar
+    const staleTarDir = scratch("stale-tar");
+    const staleHost = join(staleTarDir, "host");
+    const staleRollout = join(staleHost, "codex-sessions", "sessions");
+    mkdirSync(staleRollout, { recursive: true });
+    writeFileSync(join(staleHost, "offering.jsonl"), JSON.stringify({ turn: 1, hook_fired: true, hook_status: "ok", resolver_mode: "keyword", offered_skills: ["a"], target_offered: false, latency_ms: 1, error_code: null }) + "\n");
+    writeFileSync(join(staleRollout, "rollout-1.jsonl"), JSON.stringify({ ok: true }) + "\n");
+    const pass1 = compressTrialArtifacts({ trialDir: staleTarDir, hostDir: staleHost, config: { artifactMaxBytes: 3000 } });
+    expect(existsSync(join(staleHost, "codex-sessions.tar.zst"))).toBe(true);
+    expect(pass1.entries.some((e) => e.relPath.endsWith("codex-sessions.tar.zst"))).toBe(true);
+    // Grow offering.jsonl past 2200 bytes so remaining ceiling < 1024 bytes
+    const manyRows = Array.from({ length: 18 }, (_, i) =>
+      JSON.stringify({ turn: i + 1, hook_fired: true, hook_status: "ok", resolver_mode: "keyword", offered_skills: ["skill-" + i], target_offered: false, latency_ms: 1, error_code: null }),
+    ).join("\n") + "\n";
+    writeFileSync(join(staleHost, "offering.jsonl"), manyRows);
+    const pass2 = compressTrialArtifacts({ trialDir: staleTarDir, hostDir: staleHost, config: { artifactMaxBytes: 3000 } });
+    expect(pass2.receipt.spill_truncated).toBe(true);
+    expect(pass2.entries.some((e) => e.relPath.endsWith("codex-sessions.tar.zst"))).toBe(false);
+    expect(existsSync(join(staleHost, "codex-sessions.tar.zst"))).toBe(false);
+
+    // 3. Failed recompression after sandbox telemetry update invalidates stale adapter artifactReceipt instead of publishing a mismatched digest
+    const recompressDir = scratch("recompress-invalidate");
+    const tasksDir = scratch("recompress-tasks");
+    const homeDir = scratch("recompress-home");
+    mkdirSync(join(recompressDir, "host"), { recursive: true });
+    writeFileSync(join(homeDir, "hook-offering.jsonl"), JSON.stringify({ turn: 1, hook_fired: true, hook_status: "ok", resolver_mode: "keyword", offered_skills: ["s1"], target_offered: false, latency_ms: 2, error_code: null }) + "\n");
+    // Block offering.jsonl.zst with a directory so recompression fails in finish()
+    mkdirSync(join(recompressDir, "host", "offering.jsonl.zst"), { recursive: true });
+    const fakeSandbox: Sandbox = {
+      isolation: "process",
+      workPath: (w) => w,
+      fixturesPath: (f) => f,
+      homePath: () => homeDir,
+      step: (): StepResult => ({ exitCode: 0, timedOut: false, stdout: "", stderr: "" }),
+      agent: () => ({
+        exec: () => ({ exitCode: 0, timedOut: false, stdout: "", stderr: "" }),
+        spawn: () => { throw new Error("unused"); },
+        stop: () => {},
+      }),
+    };
+    const recompressRun = await runTrial({
+      cell: { model: "claude-opus-5-5", arm: "after", round: 1, trial: 0 },
+      task: { id: "t1", prompt: "hi" },
+      tasksDir,
+      sandbox: fakeSandbox,
+      dir: recompressDir,
+      timeoutS: 60,
+      offering: { mode: "keyword", sandboxTelemetryRelPath: "hook-offering.jsonl" },
+      artifacts: { maxToolOutputBytes: 256, artifactMaxBytes: 4096 },
+      agent: {
+        run: async () => ({
+          turns: ["DONE"],
+          termination: { kind: "completed" },
+          opened: true,
+          files_read: [],
+          asked: [],
+          usage: null,
+          cost_micros: null,
+          agent_turns: 1,
+          loaded_bytes: null,
+          artifacts: { artifact_bytes_raw: 10, artifact_bytes_compressed: 8, artifact_sha256: "b".repeat(64) },
+        }),
+      },
+    });
+    expect(recompressRun.record.termination).toEqual({ kind: "completed" });
+    expect(recompressRun.record.artifacts).toBeUndefined();
+    expect(recompressRun.artifacts).toBeUndefined();
+    const recompressJson = JSON.parse(readFileSync(join(recompressDir, "trial.json"), "utf8")) as { record: { artifacts?: unknown }; logs?: { artifacts_error?: string } };
+    expect(recompressJson.record.artifacts).toBeUndefined();
+    expect(recompressJson.logs?.artifacts_error).toBeTruthy();
+
+    // 4. claudeCodeDriver preserves termination.kind === "completed" when artifact compression fails (matches codexDriver)
+    const ccFailOut = scratch("cc-art-fail");
+    mkdirSync(join(ccFailOut, "transcript.jsonl.zst"), { recursive: true });
+    const ccDriver = claudeCodeDriver({
+      model: "claude-opus-5-5",
+      provider: "anthropic",
+      proxy: { baseUrl: "http://10.231.0.2:8080", slot: "s1", token: "gse_" + "f".repeat(43) },
+      skill: null,
+      out: ccFailOut,
+      artifacts: { maxToolOutputBytes: 256, artifactMaxBytes: 4096 },
+      query: (() => {
+        async function* stream() {
+          yield { type: "assistant", message: { content: [{ type: "text", text: "all good" }] } };
+          yield { type: "result", subtype: "success", num_turns: 1, usage: { input_tokens: 10, output_tokens: 5 } };
+        }
+        return stream();
+      }) as never,
+    });
+    const ccOutcome = await ccDriver.run(
+      { exec: () => ({ exitCode: 0, timedOut: false, stdout: "", stderr: "" }), spawn: () => { throw new Error("unused"); }, stop: () => {} },
+      { id: "t-art-fail", prompt: "hello" },
+      30_000,
+    );
+    expect(ccOutcome.termination).toEqual({ kind: "completed" });
+    expect(ccOutcome.artifacts).toBeUndefined();
+    expect(readFileSync(join(ccFailOut, "cli-stderr.log"), "utf8")).toContain("artifact compression failed");
   });
 });

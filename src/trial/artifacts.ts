@@ -695,11 +695,21 @@ export function unpackTarZstd(
   return files;
 }
 
-function writeAtomic(destPath: string, bytes: Uint8Array): void {
+function writeStagedTemp(destPath: string, bytes: Uint8Array): string {
   mkdirSync(dirname(destPath), { recursive: true });
   const tmp = join(dirname(destPath), ".zst-tmp-" + crypto.randomUUID());
   try {
     writeFileSync(tmp, bytes);
+    return tmp;
+  } catch (error) {
+    rmSync(tmp, { force: true });
+    throw error;
+  }
+}
+
+function writeAtomic(destPath: string, bytes: Uint8Array): void {
+  const tmp = writeStagedTemp(destPath, bytes);
+  try {
     renameSync(tmp, destPath);
   } catch (error) {
     rmSync(tmp, { force: true });
@@ -965,37 +975,55 @@ function streamBoundJsonlFile(
   };
 }
 
+function stageJsonlFile(
+  srcPath: string,
+  destPath: string,
+  opts: ArtifactBoundsConfig & { relPath?: string; remainingCeiling?: number; runtime?: ZstdRuntime } = {},
+): { entry: CompressedArtifactEntry; tmpPath: string } {
+  const bounds = resolveArtifactBounds(opts);
+  const ceiling = opts.remainingCeiling ?? bounds.artifactMaxBytes;
+  const { boundedText, rawBytes, truncatedBlobs, spillTruncated } = streamBoundJsonlFile(srcPath, bounds, ceiling);
+  const compressed = zstdCompress(boundedText, bounds.zstdLevel, opts.runtime);
+  const tmpPath = writeStagedTemp(destPath, compressed);
+  const sha256 = createHash("sha256").update(compressed).digest("hex");
+  return {
+    tmpPath,
+    entry: {
+      relPath: opts.relPath ?? destPath,
+      sourcePath: srcPath,
+      destPath,
+      raw_bytes: rawBytes,
+      compressed_bytes: compressed.byteLength,
+      sha256,
+      truncated_blobs: truncatedBlobs,
+      spill_truncated: spillTruncated,
+    },
+  };
+}
+
 export function compressJsonlFile(
   srcPath: string,
   destPath: string,
   opts: ArtifactBoundsConfig & { relPath?: string; remainingCeiling?: number; runtime?: ZstdRuntime } = {},
 ): CompressedArtifactEntry {
-  const bounds = resolveArtifactBounds(opts);
-  const ceiling = opts.remainingCeiling ?? bounds.artifactMaxBytes;
-  const { boundedText, rawBytes, truncatedBlobs, spillTruncated } = streamBoundJsonlFile(srcPath, bounds, ceiling);
-  const compressed = zstdCompress(boundedText, bounds.zstdLevel, opts.runtime);
-  writeAtomic(destPath, compressed);
-  const sha256 = createHash("sha256").update(compressed).digest("hex");
-  return {
-    relPath: opts.relPath ?? destPath,
-    sourcePath: srcPath,
-    destPath,
-    raw_bytes: rawBytes,
-    compressed_bytes: compressed.byteLength,
-    sha256,
-    truncated_blobs: truncatedBlobs,
-    spill_truncated: spillTruncated,
-  };
+  const { entry, tmpPath } = stageJsonlFile(srcPath, destPath, opts);
+  try {
+    renameSync(tmpPath, destPath);
+    return entry;
+  } catch (error) {
+    rmSync(tmpPath, { force: true });
+    throw error;
+  }
 }
 
-function compressPlainLogFile(
+function stagePlainLogFile(
   srcPath: string,
   destPath: string,
   relPath: string,
   bounds: ResolvedArtifactBounds,
   remainingCeiling: number,
   runtime?: ZstdRuntime,
-): CompressedArtifactEntry {
+): { entry: CompressedArtifactEntry; tmpPath: string } {
   const cap = Math.min(bounds.maxToolOutputBytes, remainingCeiling);
   const previewCap = Math.min(bounds.previewBytes, cap);
   const hasher = createHash("sha256");
@@ -1055,17 +1083,20 @@ function compressPlainLogFile(
     payload = keptChunks.length === 1 ? new Uint8Array(keptChunks[0]!) : new Uint8Array(Buffer.concat(keptChunks));
   }
   const compressed = zstdCompress(payload, bounds.zstdLevel, runtime);
-  writeAtomic(destPath, compressed);
+  const tmpPath = writeStagedTemp(destPath, compressed);
   const sha256 = createHash("sha256").update(compressed).digest("hex");
   return {
-    relPath,
-    sourcePath: srcPath,
-    destPath,
-    raw_bytes: payload.byteLength,
-    compressed_bytes: compressed.byteLength,
-    sha256,
-    truncated_blobs: truncatedBlobs,
-    spill_truncated: spillTruncated,
+    tmpPath,
+    entry: {
+      relPath,
+      sourcePath: srcPath,
+      destPath,
+      raw_bytes: payload.byteLength,
+      compressed_bytes: compressed.byteLength,
+      sha256,
+      truncated_blobs: truncatedBlobs,
+      spill_truncated: spillTruncated,
+    },
   };
 }
 
@@ -1140,72 +1171,110 @@ export function compressTrialArtifacts(opts: {
     { src: join(hostDir, "wire.jsonl"), dest: join(hostDir, "wire.jsonl.zst") },
   ];
 
-  for (const c of jsonlCandidates) {
-    const st = lstatSync(c.src, { throwIfNoEntry: false });
-    if (!st || !st.isFile() || st.isSymbolicLink()) continue;
-    const relPath = relative(opts.trialDir, c.dest).split(sep).join("/");
-    const entry = compressJsonlFile(c.src, c.dest, {
-      ...bounds,
-      relPath,
-      remainingCeiling: Math.max(0, remainingCeiling),
-      runtime: opts.runtime,
-    });
-    remainingCeiling = Math.max(0, remainingCeiling - entry.raw_bytes);
-    entries.push(entry);
-  }
-
-  const stderrSrc = join(hostDir, "cli-stderr.log");
-  const stderrSt = lstatSync(stderrSrc, { throwIfNoEntry: false });
-  if (stderrSt?.isFile() && !stderrSt.isSymbolicLink()) {
-    const dest = join(hostDir, "cli-stderr.log.zst");
-    const relPath = relative(opts.trialDir, dest).split(sep).join("/");
-    const entry = compressPlainLogFile(stderrSrc, dest, relPath, bounds, Math.max(0, remainingCeiling), opts.runtime);
-    remainingCeiling = Math.max(0, remainingCeiling - entry.raw_bytes);
-    entries.push(entry);
-  }
-
+  const stderrDest = join(hostDir, "cli-stderr.log.zst");
+  const codexTarDest = join(hostDir, "codex-sessions.tar.zst");
+  const managedDests = [...jsonlCandidates.map((c) => c.dest), stderrDest, codexTarDest];
+  const staged: { tmpPath: string; destPath: string }[] = [];
+  const committed: string[] = [];
   let extraSpillTruncated = false;
-  const codexSessionsDir = join(hostDir, "codex-sessions");
-  const rolloutFiles = collectRegularFiles(codexSessionsDir);
-  if (rolloutFiles.length > 0) {
-    const tarEofBytes = TAR_BLOCK * 2;
-    if (remainingCeiling < tarEofBytes) {
-      extraSpillTruncated = true;
-    } else {
-      let tarBudget = remainingCeiling - tarEofBytes;
-      const tarEntries: { path: string; content: Uint8Array }[] = [];
-      let tarTruncatedBlobs = 0;
-      let tarSpillTruncated = false;
-      for (const rel of rolloutFiles) {
-        if (tarBudget < TAR_BLOCK) {
-          tarSpillTruncated = true;
-          break;
-        }
-        const maxContentBytes = Math.floor((tarBudget - TAR_BLOCK) / TAR_BLOCK) * TAR_BLOCK;
-        const full = join(codexSessionsDir, ...rel.split("/"));
-        const bounded = streamBoundJsonlFile(full, bounds, maxContentBytes);
-        const content = Buffer.from(bounded.boundedText, "utf8");
-        const memberTarBytes = TAR_BLOCK + Math.ceil(content.byteLength / TAR_BLOCK) * TAR_BLOCK;
-        tarTruncatedBlobs += bounded.truncatedBlobs;
-        if (bounded.spillTruncated) tarSpillTruncated = true;
-        tarBudget = Math.max(0, tarBudget - memberTarBytes);
-        tarEntries.push({ path: rel, content });
-      }
-      const packed = packTarZstd(tarEntries, { level: bounds.zstdLevel, runtime: opts.runtime });
-      remainingCeiling = Math.max(0, remainingCeiling - packed.rawBytes);
-      const dest = join(hostDir, "codex-sessions.tar.zst");
-      writeAtomic(dest, packed.compressed);
-      entries.push({
-        relPath: relative(opts.trialDir, dest).split(sep).join("/"),
-        sourcePath: codexSessionsDir,
-        destPath: dest,
-        raw_bytes: packed.rawBytes,
-        compressed_bytes: packed.compressed.byteLength,
-        sha256: packed.sha256,
-        truncated_blobs: tarTruncatedBlobs,
-        spill_truncated: tarSpillTruncated,
+
+  try {
+    for (const c of jsonlCandidates) {
+      const st = lstatSync(c.src, { throwIfNoEntry: false });
+      if (!st || !st.isFile() || st.isSymbolicLink()) continue;
+      const relPath = relative(opts.trialDir, c.dest).split(sep).join("/");
+      const { entry, tmpPath } = stageJsonlFile(c.src, c.dest, {
+        ...bounds,
+        relPath,
+        remainingCeiling: Math.max(0, remainingCeiling),
+        runtime: opts.runtime,
       });
+      staged.push({ tmpPath, destPath: c.dest });
+      remainingCeiling = Math.max(0, remainingCeiling - entry.raw_bytes);
+      entries.push(entry);
     }
+
+    const stderrSrc = join(hostDir, "cli-stderr.log");
+    const stderrSt = lstatSync(stderrSrc, { throwIfNoEntry: false });
+    if (stderrSt?.isFile() && !stderrSt.isSymbolicLink()) {
+      const relPath = relative(opts.trialDir, stderrDest).split(sep).join("/");
+      const { entry, tmpPath } = stagePlainLogFile(stderrSrc, stderrDest, relPath, bounds, Math.max(0, remainingCeiling), opts.runtime);
+      staged.push({ tmpPath, destPath: stderrDest });
+      remainingCeiling = Math.max(0, remainingCeiling - entry.raw_bytes);
+      entries.push(entry);
+    }
+
+    const codexSessionsDir = join(hostDir, "codex-sessions");
+    const rolloutFiles = collectRegularFiles(codexSessionsDir);
+    if (rolloutFiles.length > 0) {
+      const tarEofBytes = TAR_BLOCK * 2;
+      if (remainingCeiling < tarEofBytes) {
+        extraSpillTruncated = true;
+      } else {
+        let tarBudget = remainingCeiling - tarEofBytes;
+        const tarEntries: { path: string; content: Uint8Array }[] = [];
+        let tarTruncatedBlobs = 0;
+        let tarSpillTruncated = false;
+        for (const rel of rolloutFiles) {
+          if (tarBudget < TAR_BLOCK) {
+            tarSpillTruncated = true;
+            break;
+          }
+          const maxContentBytes = Math.floor((tarBudget - TAR_BLOCK) / TAR_BLOCK) * TAR_BLOCK;
+          const full = join(codexSessionsDir, ...rel.split("/"));
+          const bounded = streamBoundJsonlFile(full, bounds, maxContentBytes);
+          const content = Buffer.from(bounded.boundedText, "utf8");
+          const memberTarBytes = TAR_BLOCK + Math.ceil(content.byteLength / TAR_BLOCK) * TAR_BLOCK;
+          tarTruncatedBlobs += bounded.truncatedBlobs;
+          if (bounded.spillTruncated) tarSpillTruncated = true;
+          tarBudget = Math.max(0, tarBudget - memberTarBytes);
+          tarEntries.push({ path: rel, content });
+        }
+        const packed = packTarZstd(tarEntries, { level: bounds.zstdLevel, runtime: opts.runtime });
+        remainingCeiling = Math.max(0, remainingCeiling - packed.rawBytes);
+        const tmpPath = writeStagedTemp(codexTarDest, packed.compressed);
+        staged.push({ tmpPath, destPath: codexTarDest });
+        entries.push({
+          relPath: relative(opts.trialDir, codexTarDest).split(sep).join("/"),
+          sourcePath: codexSessionsDir,
+          destPath: codexTarDest,
+          raw_bytes: packed.rawBytes,
+          compressed_bytes: packed.compressed.byteLength,
+          sha256: packed.sha256,
+          truncated_blobs: tarTruncatedBlobs,
+          spill_truncated: tarSpillTruncated,
+        });
+      }
+    }
+
+    const producedDests = new Set(staged.map((s) => s.destPath));
+    for (const item of staged) {
+      renameSync(item.tmpPath, item.destPath);
+      committed.push(item.destPath);
+    }
+    for (const dest of managedDests) {
+      if (!producedDests.has(dest)) {
+        rmSync(dest, { force: true });
+      }
+    }
+  } catch (error) {
+    for (const item of staged) {
+      try {
+        rmSync(item.tmpPath, { force: true });
+      } catch {
+        // best-effort temp cleanup
+      }
+    }
+    if (committed.length > 0) {
+      for (const dest of managedDests) {
+        try {
+          rmSync(dest, { force: true });
+        } catch {
+          // best-effort partial-commit cleanup
+        }
+      }
+    }
+    throw error;
   }
 
   const artifact_bytes_raw = entries.reduce((sum, e) => sum + e.raw_bytes, 0);

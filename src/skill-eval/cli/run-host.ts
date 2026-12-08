@@ -74,7 +74,7 @@ import { createTrialNetwork, recoverRun, removeTrialNetwork, startProxyContainer
 import { dockerSandbox, type Sandbox } from "../../trial/sandbox.ts";
 import { DEFAULT_ARTIFACT_MAX_BYTES, DEFAULT_MAX_TOOL_OUTPUT_BYTES, DEFAULT_ZSTD_LEVEL, resolveArtifactBounds, type ArtifactBoundsConfig } from "../../trial/artifacts.ts";
 import type { Delta } from "../../trial/delta.ts";
-import { DEFAULT_OFFERING_TOP_K, DEFAULT_RESOLVER_MODE, loadLocalSkillIndex, normalizeSlug, serializeLocalSkillIndex, type OfferingConfig, type ResolverMode } from "../../trial/offering.ts";
+import { DEFAULT_OFFERING_TIMEOUT_MS, DEFAULT_OFFERING_TOP_K, DEFAULT_RESOLVER_MODE, loadLocalSkillIndex, normalizeSlug, serializeLocalSkillIndex, type LocalSkillIndex, type OfferingConfig, type ResolverMode } from "../../trial/offering.ts";
 import { runTrial, type AgentDriver, type TrialRun } from "../../trial/trial.ts";
 import type { ArmSpec, CalibrationResult, Host, JudgeParse, OutputCaps, TrialRecord } from "../../types.ts";
 import { SIDECAR_FILE, type SidecarTask } from "../contract/sidecar.ts";
@@ -375,8 +375,35 @@ export async function runOnHost(o: HostRunInput, rig: HostRig, log: (line: strin
           " without an arm-scoped skill index or evaluator-side resolver in HostRunInput.offering",
       );
     }
+    if (armCfg?.resolver !== undefined && !(typeof armCfg.resolverId === "string" && armCfg.resolverId.trim().length > 0)) {
+      throw new Error(
+        "E_USAGE: arm " +
+          arm.name +
+          " configured offering.resolver without a non-empty offering.resolverId for deterministic session cache keys",
+      );
+    }
+    if (armCfg?.embed !== undefined && !(typeof armCfg.embedId === "string" && armCfg.embedId.trim().length > 0)) {
+      throw new Error(
+        "E_USAGE: arm " +
+          arm.name +
+          " configured offering.embed without a non-empty offering.embedId for deterministic session cache keys",
+      );
+    }
+    if (
+      armCfg?.sandboxTelemetryRelPath &&
+      mode !== "none" &&
+      armCfg.injectPrompt !== false &&
+      (armCfg.index !== undefined || armCfg.resolver !== undefined)
+    ) {
+      throw new Error(
+        "E_USAGE: arm " +
+          arm.name +
+          " combined sandboxTelemetryRelPath with evaluator prompt injection; set injectPrompt: false for sandbox-hook delivery",
+      );
+    }
   }
   const offeringKeyByArm = new Map<string, Record<string, unknown>>();
+  const loadedIndexByArm = new Map<string, LocalSkillIndex>();
   for (const arm of o.arms) {
     const cfg = o.offering?.[arm.name];
     if (!cfg) continue;
@@ -385,6 +412,7 @@ export async function runOnHost(o: HostRunInput, rig: HostRig, log: (line: strin
     let indexSha256: string | null = null;
     if (cfg.index !== undefined) {
       const loaded = loadLocalSkillIndex(cfg.index, cfg.forbiddenSlugs, expectedArm, cfg.allowedIndexArms);
+      loadedIndexByArm.set(arm.name, loaded);
       indexSha256 = serializeLocalSkillIndex(loaded).sha256;
     }
     offeringKeyByArm.set(arm.name, {
@@ -393,11 +421,12 @@ export async function runOnHost(o: HostRunInput, rig: HostRig, log: (line: strin
       target_skill: cfg.targetSkill !== undefined ? cfg.targetSkill : o.skill,
       inject_prompt: cfg.injectPrompt !== false,
       top_k: cfg.topK ?? DEFAULT_OFFERING_TOP_K,
+      timeout_ms: cfg.timeoutMs ?? DEFAULT_OFFERING_TIMEOUT_MS,
       strict_embeddings: cfg.strictEmbeddings ?? false,
       forbidden_slugs: [...(cfg.forbiddenSlugs ?? [])].map(normalizeSlug).filter(Boolean).sort(),
       index_sha256: indexSha256,
-      resolver_id: cfg.resolver ? (cfg.resolverId ?? (cfg.resolver.name || "custom")) : null,
-      has_embed: Boolean(cfg.embed),
+      resolver_id: cfg.resolver ? cfg.resolverId!.trim() : null,
+      embed_id: cfg.embed ? cfg.embedId!.trim() : null,
       allowed_index_arms: [...(cfg.allowedIndexArms ?? [])].map(normalizeSlug).filter(Boolean).sort(),
       sandbox_telemetry_rel_path: cfg.sandboxTelemetryRelPath ?? null,
     });
@@ -503,13 +532,15 @@ export async function runOnHost(o: HostRunInput, rig: HostRig, log: (line: strin
     const proxy = { baseUrl: rig.baseUrl, slot: binding.slot, token: binding.token };
     const usersim = s.arm !== null && hasPersona(s.task.id) ? persona(s, armName) : null;
     const armOfferingBase = s.arm && !s.calibration ? o.offering?.[s.arm.name] : undefined;
+    const loadedArmIndex = s.arm && !s.calibration ? loadedIndexByArm.get(s.arm.name) : undefined;
     const armOffering: OfferingConfig | undefined =
-      s.arm && !s.calibration && (armOfferingBase || (o.resolverMode !== undefined && o.resolverMode !== DEFAULT_RESOLVER_MODE))
+      s.arm && !s.calibration && (armOfferingBase || o.resolverMode !== undefined)
         ? {
             ...armOfferingBase,
             mode: armOfferingBase?.mode ?? o.resolverMode ?? DEFAULT_RESOLVER_MODE,
             arm: armOfferingBase?.arm ?? s.arm.name,
             targetSkill: armOfferingBase?.targetSkill !== undefined ? armOfferingBase.targetSkill : o.skill,
+            ...(loadedArmIndex !== undefined ? { index: loadedArmIndex } : {}),
           }
         : undefined;
     const armArtifacts: ArtifactBoundsConfig | undefined = s.arm && !s.calibration && o.artifacts ? o.artifacts : undefined;

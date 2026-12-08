@@ -121,10 +121,12 @@ export interface OfferingConfig {
   index?: LocalSkillIndex | string;
   /** Optional evaluator-side resolver callback (overrides local index lookup when provided). */
   resolver?: SkillResolver;
-  /** Optional stable identifier for a programmatic resolver callback (included in session cache keys). */
+  /** Optional stable identifier for a programmatic resolver callback (required by runOnHost for session cache keys). */
   resolverId?: string;
   /** Optional deterministic local embedder for vector or hybrid mode against a LocalSkillIndex. */
   embed?: (query: string) => Promise<readonly number[]> | readonly number[];
+  /** Optional stable identifier for a programmatic embed callback (required by runOnHost for session cache keys). */
+  embedId?: string;
   /** Maximum skills offered per turn (default 5). */
   topK?: number;
   /** Per-turn resolver timeout in ms (default 5000). */
@@ -466,6 +468,18 @@ export function createLocalIndexResolver(
 /** Formats a compact, deterministic prompt block listing offered skill slugs for a turn. */
 export function formatOfferedSkillsBlock(offeredSkills: readonly string[]): string {
   return "[Offered skills for this turn: " + offeredSkills.join(", ") + "]";
+}
+
+/**
+ * Applies an evaluator-side offered-skills prompt block while preserving any leading /command
+ * at index 0 so host native slash-command expansion keeps working.
+ */
+export function applyOfferedSkillsBlock(prompt: string, promptBlock: string | null): string {
+  if (!promptBlock) return prompt;
+  if (/^\/\S+/.test(prompt)) {
+    return prompt + "\n\n" + promptBlock;
+  }
+  return promptBlock + "\n\n" + prompt;
 }
 
 function extractErrorCode(error: unknown): string {
@@ -991,15 +1005,28 @@ export function aggregateOfferingSummaries(summaries: readonly OfferingSummary[]
  */
 export class OfferingRecorder {
   private readonly rowsByTurn = new Map<number, OfferingTurnTelemetry>();
+  private readonly resolvedConfig: OfferingConfig;
   readonly warnings: string[] = [];
 
   constructor(
     readonly config: OfferingConfig,
     readonly filePath: string,
-  ) {}
+  ) {
+    if (config.mode !== "none" && !config.resolver && config.index !== undefined) {
+      const loaded = loadLocalSkillIndex(config.index, config.forbiddenSlugs, config.arm, config.allowedIndexArms);
+      const resolver = createLocalIndexResolver(loaded, {
+        ...(config.embed ? { embed: config.embed } : {}),
+        ...(config.forbiddenSlugs ? { forbiddenSlugs: config.forbiddenSlugs } : {}),
+        ...(config.strictEmbeddings !== undefined ? { strictEmbeddings: config.strictEmbeddings } : {}),
+      });
+      this.resolvedConfig = { ...config, index: loaded, resolver };
+    } else {
+      this.resolvedConfig = config;
+    }
+  }
 
   async recordTurn(turn: number, query: string): Promise<{ telemetry: OfferingTurnTelemetry; promptBlock: string | null }> {
-    const res = await evaluateTurnOffering(this.config, { turn, query });
+    const res = await evaluateTurnOffering(this.resolvedConfig, { turn, query });
     this.mergeRow(res.telemetry);
     return res;
   }

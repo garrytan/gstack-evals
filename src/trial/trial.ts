@@ -21,7 +21,7 @@ import { compressTrialArtifacts, toTrialArtifacts, type ArtifactBoundsConfig, ty
 import { removeTree, type CleanupOptions } from "./cleanup.ts";
 import { importDelta, PLACEHOLDER, snapshot, type Delta } from "./delta.ts";
 import { DELTA_VAR, EVAL_SUBJECT_ENV, trialEnv, TrialEnvError } from "./env.ts";
-import { dedupeOfferingRows, formatOfferingLine, loadLocalSkillIndex, MAX_SANDBOX_TELEMETRY_BYTES, OFFERING_TELEMETRY_FILE, OfferingIsolationError, parseOfferingTelemetry, prepareArmIndexMount, readSandboxOfferingTelemetry, reconcileOfferingTurns, sanitizeOfferingForCustody, summarizeOfferingTelemetry, type OfferingConfig, type OfferingSummary } from "./offering.ts";
+import { dedupeOfferingRows, formatOfferingLine, loadLocalSkillIndex, MAX_SANDBOX_TELEMETRY_BYTES, OFFERING_TELEMETRY_FILE, OfferingIsolationError, parseOfferingTelemetry, prepareArmIndexMount, readSandboxOfferingTelemetry, reconcileOfferingTurns, sanitizeOfferingForCustody, serializeLocalSkillIndex, summarizeOfferingTelemetry, type OfferingConfig, type OfferingSummary } from "./offering.ts";
 import type { AgentSession, ReadOnlyMount, Sandbox, StepResult } from "./sandbox.ts";
 import { seedStateRoot, type Proactive } from "./state-root.ts";
 
@@ -224,6 +224,7 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRun> {
       try {
         artifactReceipt = compressTrialArtifacts({ trialDir: spec.dir, config: spec.artifacts }).receipt;
       } catch (error) {
+        artifactReceipt = undefined;
         logs.artifacts_error = error instanceof Error ? error.message : String(error);
       }
     }
@@ -274,11 +275,21 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRun> {
     let safeSandboxTelemetryRel: string | null = null;
     if (spec.offering) {
       const expectedArm = spec.offering.arm ?? spec.cell.arm;
+      const evaluatorCanInject =
+        spec.offering.mode !== "none" &&
+        spec.offering.injectPrompt !== false &&
+        (spec.offering.index !== undefined || spec.offering.resolver !== undefined);
+      if (evaluatorCanInject && spec.offering.sandboxTelemetryRelPath) {
+        throw new OfferingIsolationError(
+          "ambiguous offering delivery: set injectPrompt: false when collecting sandbox hook telemetry alongside an evaluator index or resolver",
+        );
+      }
       if (spec.offering.index !== undefined) {
-        if (sandbox.isolation === "docker") {
+        const loadedIndex = loadLocalSkillIndex(spec.offering.index, spec.offering.forbiddenSlugs, expectedArm, spec.offering.allowedIndexArms);
+        if (sandbox.isolation === "docker" && spec.offering.mode !== "none" && !evaluatorCanInject) {
           const mounted = prepareArmIndexMount({
             dir: spec.dir,
-            index: spec.offering.index,
+            index: loadedIndex,
             mode: spec.offering.mode,
             forbiddenSlugs: spec.offering.forbiddenSlugs,
             expectedArm,
@@ -288,10 +299,12 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRun> {
           Object.assign(offeringEnv, mounted.env);
           logs.offering_index_sha256 = mounted.indexSha256;
         } else {
-          loadLocalSkillIndex(spec.offering.index, spec.offering.forbiddenSlugs, expectedArm, spec.offering.allowedIndexArms);
-          offeringEnv.GSTACK_EVAL_RESOLVER_MODE = spec.offering.mode;
+          logs.offering_index_sha256 = serializeLocalSkillIndex(loadedIndex).sha256;
+          if (!evaluatorCanInject) {
+            offeringEnv.GSTACK_EVAL_RESOLVER_MODE = spec.offering.mode;
+          }
         }
-      } else {
+      } else if (!evaluatorCanInject) {
         offeringEnv.GSTACK_EVAL_RESOLVER_MODE = spec.offering.mode;
       }
       if (spec.offering.sandboxTelemetryRelPath) {
@@ -310,13 +323,17 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRun> {
     try {
       outcome = await spec.agent.run(session, task, timeoutMs);
       if (safeSandboxTelemetryRel && sandbox.isolation === "docker") {
-        const r = session.exec(
-          'f="$HOME/' + safeSandboxTelemetryRel + '"; [ -f "$f" ] && [ ! -h "$f" ] && head -c ' + (MAX_SANDBOX_TELEMETRY_BYTES + 1) + ' -- "$f"',
-          5_000,
-        );
-        if (r.exitCode === 0 && r.stdout.length > 0) {
-          dockerDiagPath = join(spec.dir, ".sandbox-offering-diag.jsonl");
-          writeFileSync(dockerDiagPath, r.stdout);
+        try {
+          const r = session.exec(
+            'f="$HOME/' + safeSandboxTelemetryRel + '"; [ -f "$f" ] && [ ! -h "$f" ] && head -c ' + (MAX_SANDBOX_TELEMETRY_BYTES + 1) + ' -- "$f"',
+            5_000,
+          );
+          if (r.exitCode === 0 && r.stdout.length > 0) {
+            dockerDiagPath = join(spec.dir, ".sandbox-offering-diag.jsonl");
+            writeFileSync(dockerDiagPath, r.stdout);
+          }
+        } catch {
+          dockerDiagPath = null;
         }
       }
     } finally {
@@ -326,24 +343,43 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRun> {
       offeringSummary = sanitizeOfferingForCustody(outcome.offering);
     }
     if (spec.offering && safeSandboxTelemetryRel) {
-      const diagSource = dockerDiagPath ?? join(home, safeSandboxTelemetryRel);
-      const totalTurns = Math.max(outcome.offering?.turns_total ?? 0, outcome.turns.length, outcome.agent_turns ?? 0);
-      const diag = readSandboxOfferingTelemetry(diagSource, {
-        defaultResolverMode: spec.offering.mode,
-        targetSkill: spec.offering.targetSkill,
-        forbiddenSlugs: spec.offering.forbiddenSlugs,
-        maxTurn: totalTurns,
-      });
-      if (dockerDiagPath) rmSync(dockerDiagPath, { force: true });
+      const totalTurns =
+        outcome.offering !== undefined
+          ? outcome.offering.turns_total
+          : Math.max(outcome.turns.length, outcome.agent_turns ?? 0);
+      let diag: ReturnType<typeof readSandboxOfferingTelemetry>;
+      if (sandbox.isolation === "docker") {
+        if (dockerDiagPath) {
+          diag = readSandboxOfferingTelemetry(dockerDiagPath, {
+            defaultResolverMode: spec.offering.mode,
+            targetSkill: spec.offering.targetSkill,
+            forbiddenSlugs: spec.offering.forbiddenSlugs,
+            maxTurn: totalTurns,
+          });
+          rmSync(dockerDiagPath, { force: true });
+        } else {
+          diag = { rows: [], diagnostic_warnings: ["sandbox offering telemetry unavailable in docker container"] };
+        }
+      } else {
+        diag = readSandboxOfferingTelemetry(join(home, safeSandboxTelemetryRel), {
+          defaultResolverMode: spec.offering.mode,
+          targetSkill: spec.offering.targetSkill,
+          forbiddenSlugs: spec.offering.forbiddenSlugs,
+          maxTurn: totalTurns,
+        });
+      }
       if (diag.diagnostic_warnings.length) logs.offering_diagnostic_warnings = diag.diagnostic_warnings;
       const hostTelemetry = join(spec.dir, "host", OFFERING_TELEMETRY_FILE);
       const targetTelemetry = existsSync(hostTelemetry) ? hostTelemetry : join(spec.dir, OFFERING_TELEMETRY_FILE);
-      const existingRows = existsSync(targetTelemetry) ? parseOfferingTelemetry(readFileSync(targetTelemetry, "utf8")) : [];
+      const existingRaw = existsSync(targetTelemetry) ? readFileSync(targetTelemetry, "utf8") : null;
+      const existingRows = existingRaw !== null ? parseOfferingTelemetry(existingRaw) : [];
       const merged = dedupeOfferingRows([...existingRows, ...diag.rows]);
       const reconciled = reconcileOfferingTurns({ totalTurns, rows: merged, resolverMode: spec.offering.mode });
       const jsonlBody = reconciled.map(formatOfferingLine).join("\n") + (reconciled.length ? "\n" : "");
-      writeFileSync(targetTelemetry, jsonlBody);
-      sandboxTelemetryUpdated = true;
+      if (existingRaw !== jsonlBody) {
+        writeFileSync(targetTelemetry, jsonlBody);
+        sandboxTelemetryUpdated = true;
+      }
       offeringSummary = sanitizeOfferingForCustody(summarizeOfferingTelemetry(jsonlBody));
     }
     if (outcome.artifacts) artifactReceipt = outcome.artifacts;
