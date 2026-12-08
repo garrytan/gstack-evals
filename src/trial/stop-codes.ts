@@ -104,8 +104,8 @@ const MISSING_CODE_STATE: Partial<Record<ReasonCode, StopSubcode>> = {
  * an arm failure (which the verdict engine scores as a fail), is scored.
  *
  * Two ends need the meter to be filed right. A session that ended on a provider or harness failure after the proxy
- * sent a call it never got an answer for is an ambiguous send, whatever code the host reported: the call may have been
- * billed. And E_ALLOWANCE is the proxy's code for every request it will not price (a model off the slot's list, a body
+ * sent a call whose answer never arrived whole is an ambiguous send, whatever code the host reported: the call may
+ * have been billed. A reply that arrived whole with no usage in it is not one. And E_ALLOWANCE is the proxy's code for every request it will not price (a model off the slot's list, a body
  * it cannot read, a route with no price row) as well as for a spent allowance, so it is budget_exhausted only when the
  * meter counted an allowance stop; a metered session with none is a sandbox error.
  */
@@ -143,7 +143,7 @@ export function outcomeState(o: OutcomeInput): TrialOutcomeState | null {
   }
 }
 
-/** Whether the session's meter counted a call that was sent and never answered. */
+/** Whether the session's meter counted a call whose answer never arrived whole. */
 const lost = (o: OutcomeInput): boolean => (o.meter?.unknown_calls ?? 0) > 0;
 
 /**

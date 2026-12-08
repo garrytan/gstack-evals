@@ -223,9 +223,9 @@ function awaitHeld(local: LocalLedger, lease_id: string): void {
 /**
  * What a new stage of the item's shared budget could plan, for a preflight that leases nothing: with an open shared
  * budget, its amount less what its stages hold in the local ledger (E_LEASE_UNSETTLED when this ledger does not hold
- * the budget, CAP_STOP after a cap stop on it); with none, what the item has left in the record. With `run_id`, the
- * room is that run's: its own stages, open or closed, are not counted against it, because a resumed run's cap covers
- * what its earlier stages spent and a stage it left open is settled before the next one leases.
+ * the budget, CAP_STOP after a cap stop on it); with none, what the item has left in the record. With `run_id`, a
+ * stage that run left open is not counted: a resumed run settles it before its next stage leases. Its closed stages
+ * count like any other, so the caller compares the room with what the run's cap has left after their spend.
  */
 export function stageRoom(record: string, local: LocalLedger | null, item: string, run_id?: string): { budget: string | null; room_micros: number } {
   const state = read(record, item);
@@ -239,7 +239,7 @@ export function stageRoom(record: string, local: LocalLedger | null, item: strin
   const stages = local.stages(budget.lease_id);
   const stopped = [budget.lease_id, ...stages.map((s) => s.stage_id)].find((id) => local.stagedStop(id) !== undefined);
   if (stopped) throw new LedgerError("CAP_STOP", "shared budget " + budget.lease_id + " of line item " + item + " hit a cap stop on " + stopped + "; a cap stop is not retried, so no new stage is admitted on it");
-  return { budget: budget.lease_id, room_micros: Math.max(0, budget.reserved_micros - stages.reduce((sum, s) => sum + (s.run_id === run_id ? 0 : s.committed_micros), 0)) };
+  return { budget: budget.lease_id, room_micros: Math.max(0, budget.reserved_micros - stages.reduce((sum, s) => sum + (s.run_id === run_id && s.state === "open" ? 0 : s.committed_micros), 0)) };
 }
 
 /** Leases a line item in the record and the local ledger: a run's own lease, or with shared the item's shared budget. */

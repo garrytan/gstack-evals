@@ -1,7 +1,7 @@
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { openLease } from "../../src/runner/ledger/ledger.ts";
+import { openLease, settleLease } from "../../src/runner/ledger/ledger.ts";
 import { LocalLedger, STAGE_STOP_SCOPE } from "../../src/runner/ledger/local.ts";
 import { join } from "node:path";
 import { REPO_ROOT } from "../../src/cli.ts";
@@ -269,6 +269,46 @@ describe("preflight's lock step", () => {
     const stopped = await run(staged("pilot", "300"));
     expect(stopped.code).toBe(2);
     expect(stopped.err).toContain("CAP_STOP shared budget");
+  });
+
+  // Value: protects=a resumed stage is checked the way the run will lease it: its cap less what it already spent, against the room its closed stages are counted in, before and after the shared budget settles into the record; fails_when=a funded resume is refused because the whole cap is compared with a room that already holds the run's own spend, or a resume is passed past what the other stages leave; why_new=settling the budget made a valid resume fail the ledger step; seam=preflight's ledger step over a real stage that spent, settled, and whose budget then settled; no_claim=a stage that holds unknown charges, which the lease's own transaction decides
+  test("a resume plans its cap less what the run spent, and passes before and after its shared budget settles", async () => {
+    const { record, args } = await lockedLearn();
+    const ledger = join(mkdtempSync(join(TMP, "stage-resume-")), "ledger.sqlite");
+    const resumed = (cap: string, runFile: Record<string, unknown>) => {
+      const dir = mkdtempSync(join(TMP, "resume-"));
+      writeFileSync(join(dir, "run.json"), JSON.stringify(runFile));
+      const base = args("claude", "claude-opus-5-5", ["--stage", "smoke", "--resume", dir]);
+      base[base.indexOf("--spend-cap") + 1] = cap;
+      base[base.indexOf("--ledger") + 1] = ledger;
+      return run(base);
+    };
+    const local = LocalLedger.open(ledger);
+    const smoke = openLease(record, local, { item: "learn-fake", run_id: "run-smoke", stage: "smoke", amount_micros: 300_000_000 });
+    const budget = smoke.lease_id.slice(0, smoke.lease_id.lastIndexOf("+"));
+    const held = await local.reserve({ idempotency_key: "k1", lease_id: smoke.lease_id, cell: { run_id: "run-smoke", arm: "after", task: "t1", model: "claude-opus-5-5", trial: 0, attempt: 1, meter_id: "m1" }, max_micros: 40_000_000 });
+    if (!held.ok) throw new Error(held.code);
+    await local.settle(held.reservation.reservation_id, { kind: "spent", spent_micros: 40_000_000, usage: { input: 1, output: 1, reasoning: 0, cache_read: 0, cache_write: 0 } });
+    const crashed = { run_id: "run-smoke", committed_before: 0 };
+    const ended = { run_id: "run-smoke", committed_before: 0, ended: { exit_code: 2, reasons: [], committed: 40_000_000 } };
+
+    // The stage is still open, as after a crash: it is settled before the next one leases, so the whole budget is the room.
+    expect((await resumed("500", crashed)).out).toContain("stage smoke plans $500.00 of the $500.00 its shared budget has free");
+    settleLease(record, local, smoke.lease_id);
+    // The stage settled at $40: the run plans $260 more, and its $40 is counted in the room.
+    const open = await resumed("300", ended);
+    expect([open.code, open.err.includes("E_LEDGER_MISSING")]).toEqual([0, false]);
+    expect(open.out).toContain("stage smoke plans $260.00 of the $460.00 its shared budget has free");
+    const pilot = openLease(record, local, { item: "learn-fake", run_id: "run-pilot", stage: "pilot", amount_micros: 250_000_000 });
+    expect((await resumed("300", ended)).err).toContain("E_LEDGER_MISSING --spend-cap $300.00 less the $40.00 this run already spent is $260.00, which is above the $210.00 that stage smoke could plan on line item learn-fake (shared budget " + budget);
+    settleLease(record, local, pilot.lease_id);
+    settleLease(record, local, budget);
+    local.close();
+    // The budget settled into the record: the item has $460 left, and the same resume still fits, up to its whole cap.
+    const settled = await resumed("300", ended);
+    expect([settled.code, settled.err.includes("E_LEDGER_MISSING")]).toEqual([0, false]);
+    expect(settled.out).toContain("stage smoke plans $260.00 of the $460.00 its shared budget has free");
+    expect((await resumed("500", ended)).out).toContain("stage smoke plans $460.00 of the $460.00 its shared budget has free");
   });
 
   // Value: protects=an item one run leased on its own takes no stage; fails_when=preflight passes a stage on an item bound to a plain run; why_new=the stage branch of the ledger step; seam=preflight's ledger step over a record with a plain lease; no_claim=the lease, which refuses the same call with the same code

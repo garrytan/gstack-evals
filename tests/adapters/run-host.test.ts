@@ -274,6 +274,14 @@ describe.skipIf(!HAS_CLAUDE_CLI || !HAS_CODEX_CLI)("the run loop on a real host'
     expect(existsSync(join(root, "out", "diagnostics"))).toBe(false);
     const lines = readFileSync(join(root, "out", "adjudication.ndjson"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
     expect(lines.map((l) => [l.judgment, l.parse, l.format, l.attempts, l.provider_stop])).toEqual(Array(3).fill(["unknown", "empty", null, 1, { class: "refusal", signal: "completed", refusal_part: true }]));
+
+    // The provider's stop outranks the text: a refused reply that still holds a readable pass is unknown, not a pass.
+    const both: ResponsesScript = (turn) => (firstUser(turn.body).includes("You are grading one answer") ? [{ type: "message", text: JSON.stringify({ verdict: "pass", reason: "It greets the user.", evidence_quotes: [], criteria: [] }) }, { type: "refusal", text: "I can't help with grading this." }] : codexModel(turn));
+    const kept = await runHost("claude", { judge: true, responses: both });
+    expect(kept.run.input.records.map((r) => [r.judge, r.judge_detail, r.outcome_state ?? null])).toEqual(Array(3).fill(["unknown", undefined, null]));
+    expect([kept.run.judge_format_drops, kept.run.stop_subcodes]).toEqual([0, {}]);
+    const keptLines = readFileSync(join(kept.root, "out", "adjudication.ndjson"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    expect(keptLines.map((l) => [l.judgment, l.parse, l.format, l.verdict, l.provider_stop.class])).toEqual(Array(3).fill(["unknown", "malformed", null, null, "refusal"]));
   }, 300_000);
 
   // Value: protects=a dropped judgment's raw reply is kept only in a private diagnostics file (0600, in a 0700 folder, redacted and cut), and nothing the judge wrote reaches the adjudication journal, the cell journal or the mirror; fails_when=judge text lands in a public sink, or the diagnostics file is readable by others or mirrored; why_new=the structured judge's retry and drop; seam=runOnHost's adjudication and mirrorRun; no_claim=other tools that copy the output folder whole
@@ -467,6 +475,17 @@ describe.skipIf(!HAS_CLAUDE_CLI || !HAS_CODEX_CLI)("the run loop on a real host'
     const inits = readdirSync(join(root, "out"), { recursive: true }).map(String).filter((p) => p.endsWith("host/init.json")).map((p) => JSON.parse(readFileSync(join(root, "out", p), "utf8")));
     expect(inits.length).toBeGreaterThan(3);
     expect(inits.every((i) => i.reasoning_effort === "low" && i.argv.includes('model_reasoning_effort="low"'))).toBe(true);
+  }, 300_000);
+
+  // Value: protects=a session's meter counts cover both of its slots: when the persona's slot runs out of allowance, the arm's record carries that allowance stop and files as budget_exhausted; fails_when=only the arm slot's counts are kept, so a persona's spent allowance reads as a sandbox error; why_new=meter_stops was read from the arm's slot alone; seam=runOnHost with the persona's slot bound at an allowance no call fits; no_claim=a persona's lost send, which the proxy tests count
+  test("a persona slot that runs out of allowance is counted on the arm's record, which files as budget_exhausted", async () => {
+    const { run } = await runHost("claude", {
+      persona: true, script: personaModel, responses: personaResponses,
+      rigOf: (h, arms) => ({ ...rig(h, "claude", arms), bind: async (request) => h.proxy.bind(request.cell.task === "hello-usersim" ? { ...request, allowance_micros: 1 } : request) }),
+    });
+    expect(run.calibrationFailures).toEqual([]);
+    expect(run.input.records.map((r) => [r.arm, r.termination, r.meter_stops, r.outcome_state])).toEqual(["before", "after", "none"].map((arm) => [arm, { kind: "missing", code: "E_ALLOWANCE" }, { unknown_calls: 0, allowance_stops: 1 }, "budget_exhausted"]));
+    expect(run.stop_subcodes).toEqual({ budget_exhausted: 3 });
   }, 300_000);
 
   // Value: protects=calibration passes on both hosts against the fake upstream (each skill arm quotes its own sentinel and shows the read, none answers NO-SKILL, the shell output comes back, the user simulator round trip completes on Claude Code), then the trials run in every arm, each metered, and U6's verdict reads them; fails_when=a check passes without its evidence, a session's cost is not metered, or the loop skips an arm; why_new=U10 done criterion (calibration passes on both hosts against the fake upstream); seam=runOnHost, calibrationProbes, judgeCalibration, the adapters; no_claim=a real model, Docker isolation or the egress lock, which the Docker rig covers
@@ -668,11 +687,13 @@ describe.skipIf(!HAS_CODEX_CLI)("a stage of a shared budget through the CLI's ru
     const stage = openLease(record, held, { item, run_id: call.runId, stage: "smoke", amount_micros: call.spendCap! });
     const budget = stage.lease_id.slice(0, stage.lease_id.lastIndexOf("+"));
     const io = collect();
+    const closes: unknown[] = [];
     const code = await runOnRealHost(call, report, io, env, false, (c, o) => ({
       ...rig(h, "codex", c.arms.arms, { nonce: o.nonce }),
       recovery: { lease_id: stage.lease_id, proxy_container: "none", journal: join(root, "journal.ndjson") },
-      close: async () => {
-        const close = settleLease(record, held, stage.lease_id);
+      close: async (o) => {
+        closes.push(o);
+        const close = settleLease(record, held, stage.lease_id, undefined, o?.cap_stop);
         return { committed: close.spent_micros, unknown: 0, lease_id: stage.lease_id };
       },
     }));
@@ -680,6 +701,8 @@ describe.skipIf(!HAS_CODEX_CLI)("a stage of a shared budget through the CLI's ru
     expect(io.text().out).toContain("STOP: reason=budget_exhausted");
     expect(io.text().out).toContain("reasons: NOT_MEASURABLE 0 informative tasks, CAP_STOP");
     expect(h.upstream.filter((u) => JSON.stringify(u.body).includes("Say hello.")).length).toBe(0);
+    // The stop rides the one close that settles the stage: there is no second ledger write that could fail and skip the teardown.
+    expect(closes).toEqual([{ cap_stop: STAGE_STOP_SCOPE }]);
     expect(held.stages(budget).map((s) => [s.stage, s.state, s.close?.cap_stop])).toEqual([["smoke", "settled", STAGE_STOP_SCOPE]]);
     expect(recordedStop(record, budget)).toBe(STAGE_STOP_SCOPE);
     let refusal = "admitted";

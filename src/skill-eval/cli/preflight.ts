@@ -244,10 +244,13 @@ export function preflight(call: Call, opts: PreflightOptions): PreflightReport {
         let local: LocalLedger | null = null;
         try {
           local = existsSync(call.ledger.path) ? openLocalLedger(call.ledger) : null;
-          const resumed = call.resume && existsSync(join(call.resume.dir, "run.json")) ? (JSON.parse(readFileSync(join(call.resume.dir, "run.json"), "utf8")) as { run_id?: string }).run_id : undefined;
-          const room = stageRoom(call.record.path, local, call.item, resumed);
-          if (call.spendCap > room.room_micros) stop("E_LEDGER_MISSING", "--spend-cap " + usd(call.spendCap) + " is above the " + usd(room.room_micros) + " that stage " + call.stage + " could plan on line item " + call.item + (room.budget ? " (shared budget " + room.budget + ": the rest is spent, held as unknown or planned by its other stages)" : " (cap " + usd(status.cap_micros) + ", " + usd(status.committed_micros) + " committed)") + ".");
-          else report.passed.push("ledger: line item " + call.item + " approved at " + usd(status.cap_micros) + " (" + words + "); stage " + call.stage + " plans " + usd(call.spendCap) + " of the " + usd(room.room_micros) + " its shared budget has free");
+          // A resumed run leases only what its cap has left after what it already spent, as the run itself does.
+          const prior = call.resume && existsSync(join(call.resume.dir, "run.json")) ? (JSON.parse(readFileSync(join(call.resume.dir, "run.json"), "utf8")) as { run_id?: string; committed_before?: number; ended?: { committed?: number } }) : null;
+          const spentBefore = prior ? (prior.committed_before ?? 0) + (prior.ended?.committed ?? 0) : 0;
+          const plan = Math.max(0, call.spendCap - spentBefore);
+          const room = stageRoom(call.record.path, local, call.item, prior?.run_id);
+          if (plan > room.room_micros) stop("E_LEDGER_MISSING", "--spend-cap " + usd(call.spendCap) + (spentBefore > 0 ? " less the " + usd(spentBefore) + " this run already spent is " + usd(plan) + ", which" : "") + " is above the " + usd(room.room_micros) + " that stage " + call.stage + " could plan on line item " + call.item + (room.budget ? " (shared budget " + room.budget + ": the rest is spent, held as unknown or planned by its other stages)" : " (cap " + usd(status.cap_micros) + ", " + usd(status.committed_micros) + " committed)") + ".");
+          else report.passed.push("ledger: line item " + call.item + " approved at " + usd(status.cap_micros) + " (" + words + "); stage " + call.stage + " plans " + usd(plan) + " of the " + usd(room.room_micros) + " its shared budget has free");
         } catch (error) {
           if (!(error instanceof LedgerError)) throw error;
           stop(error.code, error.message);

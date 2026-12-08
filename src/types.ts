@@ -378,7 +378,7 @@ export interface TrialRecord {
   output_caps?: OutputCaps & { output_tokens: number };
   /** What the judge's reply held under the structured contract; absent when no judge ran or on an older record. */
   judge_detail?: JudgeDetail;
-  /** What the session's proxy meter counted that a termination alone does not say: calls sent with no recorded answer, and calls refused because the slot's allowance could not hold them. Absent on a host with no meter and on an older record. */
+  /** What the session's proxy meters counted that a termination alone does not say, over its own slot and its persona's: calls whose answer never arrived whole (Meter.lost_answers; a whole reply with no usage is not one), and calls refused because a slot's allowance could not hold them. Absent on a host with no meter and on an older record. */
   meter_stops?: { unknown_calls: number; allowance_stops: number };
   /** Reserved for the offering module. */
   offering_summary?: OfferingSummary;

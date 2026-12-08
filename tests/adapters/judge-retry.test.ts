@@ -148,6 +148,15 @@ describe("the judge driver's format retry and JSON mode", () => {
     const after = await run("openrouter", [ok("openrouter", GOOD)], { model: "unproven" });
     expect(after.seen[0].response_format).toBeDefined();
 
+    // Nor has one whose plain request comes back 200 with the provider's error in the body: that is no answer.
+    const errorBody = () => Response.json({ id: "gen_1", error: { code: 502, message: "upstream overloaded" } });
+    const failed = await run("openrouter", [reject, errorBody], { model: "erroring" });
+    expect([failed.out.termination, failed.seen.map((b) => b.response_format !== undefined)]).toEqual([{ kind: "missing", code: "UPSTREAM" }, [true, false]]);
+    expect((await run("openrouter", [ok("openrouter", GOOD)], { model: "erroring" })).seen[0].response_format).toBeDefined();
+    const garbled = await run("openrouter", [reject, () => new Response("not json", { status: 200 })], { model: "garbling" });
+    expect(garbled.out.termination).toEqual({ kind: "missing", code: "UPSTREAM" });
+    expect((await run("openrouter", [ok("openrouter", GOOD)], { model: "garbling" })).seen[0].response_format).toBeDefined();
+
     for (const [text, named] of [["Invalid parameter: 'response_format' of type 'json_schema' is not supported with this model.", true], ["output_config.format: Extra inputs are not permitted", true], ["Unsupported parameter: 'text.format'", true], ["Structured outputs are not available for this model", true], ["model not found", false], ["messages: at least one message is required", false], ["max_tokens is too large: 8192", false]] as const) expect([text, JSON_MODE_REFUSAL.test(text)]).toEqual([text, named]);
   }, 60_000);
 

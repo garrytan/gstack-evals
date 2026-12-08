@@ -67,7 +67,7 @@ export interface LocalStage {
   close: CloseFile | null;
 }
 
-/** The scope a stage's cap stop is recorded under: the stage's own plan ran out. reserve keeps it the moment it refuses a call for the plan, so no later stage of the budget is admitted even while this one is still open. */
+/** The scope a stage's cap stop is recorded under: the stage's own plan ran out. The run that owns the stage gives it to the stage's settle; reserve itself records nothing when it refuses a call, because a recovery probe is refused the same way on a stage that finished cleanly. */
 export const STAGE_STOP_SCOPE = "stage";
 
 export interface StageRequest {
@@ -246,7 +246,6 @@ export class LocalLedger implements ReservationLedger {
       if (this.now() >= new Date(lease.file.expires_at)) return refuse("E_LEASE_CLOSED", "lease " + lease_id + " expired at " + lease.file.expires_at);
       const held = this.held(lease_id);
       if (held + max_micros > lease.file.reserved_micros) {
-        if (this.stageBudget(lease_id) !== null) this.stageStop(lease_id, STAGE_STOP_SCOPE);
         return refuse("CAP_STOP", "lease " + lease_id + " holds " + usd(held) + " of " + usd(lease.file.reserved_micros) + "; this call needs up to " + usd(max_micros));
       }
       const row: Row = { reservation_id: "rsv_" + randomUUID(), idempotency_key, lease_id, cell, max_micros, state: "reserved", spent_micros: null, usage: null };

@@ -283,6 +283,28 @@ describe("the session cap", () => {
   });
 });
 
+describe("the meter's count of lost answers", () => {
+  // Value: protects=lost_answers counts only the sends whose answer never arrived whole, so a trial is filed as an ambiguous send only when one was lost; fails_when=a reply that arrived whole with no usage in it is counted as lost, which would publish a received provider error as an ambiguous send; why_new=the stop classifier read the meter's unknown count, which also holds replies with no usage; seam=the proxy's meter after a failed send, a lost body and a whole reply with no usage; no_claim=a broken stream, which takes the same line of code
+  test("a failed send and a lost body are lost answers; a whole reply with no usage is unknown but not lost", async () => {
+    let n = 0;
+    const t = setup(() => {
+      n++;
+      if (n === 1) throw new Error("connection reset");
+      if (n === 2) return new Response(new ReadableStream({ pull: (c) => c.error(new Error("socket closed")) }), { status: 200, headers: { "content-type": "application/json" } });
+      if (n === 3) return Response.json({ id: "msg", error: { type: "overloaded_error", message: "overloaded" } });
+      return ok({ input_tokens: 10, output_tokens: 40 });
+    });
+    const a = t.bind();
+    const statuses: number[] = [];
+    for (let i = 0; i < 4; i++) statuses.push((await t.call(a)).status);
+    expect(statuses).toEqual([502, 502, 200, 200]);
+    const meter = await t.proxy.finalize(a.meter_id);
+    expect([meter.unknown, meter.lost_answers, meter.requests]).toEqual([3, 2, 4]);
+    const fresh = await t.proxy.finalize(t.bind().meter_id);
+    expect([fresh.unknown, fresh.lost_answers]).toEqual([0, 0]);
+  });
+});
+
 describe("what a driver makes of the refusal", () => {
   test("E_OUTPUT_CAP in an API error's text ends the session as output_cap, not as a cap stop or an allowance stop", () => {
     const text = 'API Error: 402 {"type":"https://github.com/garrytan/gstack-evals/blob/main/docs/errors.md#e_output_cap","title":"E_OUTPUT_CAP","detail":"E_OUTPUT_CAP: the session\'s output cap of 80000 tokens is spent"}';

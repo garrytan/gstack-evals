@@ -109,8 +109,8 @@ export interface HostRig {
   judgeSandbox(): Sandbox;
   /** The evaluator's egress probe to a non-model host, from an agent session on the agents' network. */
   egress(): { open: boolean; detail: string };
-  /** Stops the proxy, reconciles its journal and settles the lease, in that order, then deletes the installs the run built. */
-  close(): Promise<{ committed: number; unknown: number; lease_id: string | null }>;
+  /** Stops the proxy, reconciles its journal and settles the lease, in that order, then deletes the installs the run built. cap_stop is the scope of the cap stop the run ended on: the lease's close carries it, in the one write that closes the lease. */
+  close(o?: { cap_stop?: string }): Promise<{ committed: number; unknown: number; lease_id: string | null }>;
   /** What --resume needs to recover this run if the process dies: the lease and the proxy container. */
   recovery: { lease_id: string; proxy_container: string; journal: string } | null;
   /** A rig composed of several, one lease each (review-units --cell-items): the proxy URL, network, journal and sandbox that serve a session of arm on model at this attempt. Unset, the rig's own. */
@@ -395,12 +395,12 @@ export async function runOnHost(o: HostRunInput, rig: HostRig, log: (line: strin
     };
     return {
       answer: (text: string, question: string): Promise<PersonaAnswer> => (pending = ask(text, question)),
-      close: async (): Promise<number> => {
+      close: async (): Promise<{ micros: number; unknown_calls: number; allowance_stops: number }> => {
         await pending;
-        if (!binding) return 0;
+        if (!binding) return { micros: 0, unknown_calls: 0, allowance_stops: 0 };
         const meter = await rig.finalize(binding.meter_id);
         appendFileSync(usersimLog, JSON.stringify({ cell: { model: s.model, arm, task: s.task.id, round: s.round, trial: s.trial }, usersim_model: o.usersimModel, usersim_route: provider + " " + JUDGE_ROUTE[provider], answers, cost_micros: meter.micros }) + "\n");
-        return meter.micros;
+        return { micros: meter.micros, unknown_calls: meter.lost_answers ?? 0, allowance_stops: meter.allowance_stops };
       },
     };
   };
@@ -425,10 +425,12 @@ export async function runOnHost(o: HostRunInput, rig: HostRig, log: (line: strin
     const stateConfig = cell && Object.keys(cell.gstack_config).length ? { stateConfig: cell.gstack_config } : {};
     const run = await runTrial({ cell: { model: s.model, arm: armName, round: s.round, trial: s.trial }, task: s.task, ...(s.entry ? { entry: s.entry } : {}), tasksDir: s.tasksDir, sandbox: s.sandbox, agent, dir: s.dir, timeoutS: o.timeoutS, network: rig.network, ...stateConfig });
     const meter = await rig.finalize(binding.meter_id);
-    spent += meter.micros + (usersim ? await usersim.close() : 0);
+    const sim = usersim ? await usersim.close() : null;
+    spent += meter.micros + (sim?.micros ?? 0);
     run.record.cost_micros = meter.micros;
     if (hasOutputCaps(caps)) run.record.output_caps = { ...caps, output_tokens: meter.output_caps?.output_tokens ?? 0 };
-    if (s.arm !== null) run.record.meter_stops = { unknown_calls: meter.unknown, allowance_stops: meter.allowance_stops };
+    // The session's two slots together: a persona's stop ends the arm's session with the persona's termination.
+    if (s.arm !== null) run.record.meter_stops = { unknown_calls: (meter.lost_answers ?? 0) + (sim?.unknown_calls ?? 0), allowance_stops: meter.allowance_stops + (sim?.allowance_stops ?? 0) };
     if (!holds && !s.watchSkill) run.record.opened = null;
     saveRecord(run.dir, run.record);
     const callsFile = join(s.dir, "host", "calls.json");
@@ -483,7 +485,8 @@ export async function runOnHost(o: HostRunInput, rig: HostRig, log: (line: strin
     let parse: JudgeParse | null = null;
     const stopClass = (jr.record.provider_stop ?? STOP_UNAVAILABLE).class;
     if (read === null) rec.judge = null;
-    else if (!read.ok && (stopClass === "refusal" || stopClass === "filtered")) {
+    else if (stopClass === "refusal" || stopClass === "filtered") {
+      // The provider's stop outranks the text: a reply it marks refused or filtered is no judgment, even when what is left of it reads.
       rec.judge = "unknown";
       parse = final.trim() === "" ? "empty" : "malformed";
     } else if (read.ok) {
@@ -683,8 +686,8 @@ export function dockerRig(call: Pick<Call, "host" | "arms" | "tasks" | "out" | "
           s.stop();
         }
       },
-      async close() {
-        const { settled } = await recoverRun({ stopProxy: () => proxy.stop(), journal: proxy.journal, ledger: local, settle: () => settleLease(call.record.path, local, lease.lease_id) });
+      async close(o) {
+        const { settled } = await recoverRun({ stopProxy: () => proxy.stop(), journal: proxy.journal, ledger: local, settle: () => settleLease(call.record.path, local, lease.lease_id, undefined, o?.cap_stop) });
         removeTrialNetwork(network, bin);
         releaseInstalls(hold);
         return { committed: settled.spent_micros, unknown: settled.unknown_calls, lease_id: lease.lease_id };

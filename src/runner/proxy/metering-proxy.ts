@@ -325,6 +325,8 @@ export interface Meter {
   requests: number;
   /** Sends with no recorded outcome; each keeps its full reservation. */
   unknown: number;
+  /** Of those, the sends whose answer never arrived whole: the send failed after it may have reached the provider, the body was lost, or the stream broke. A reply that arrived whole with no usage in it is unknown but not lost. */
+  lost_answers?: number;
   /** Requests from this slot's bearer that the proxy refused. */
   refused: number;
   /** The distinct reason codes of those refusals, in the order first met. */
@@ -555,7 +557,7 @@ const hitFields = (slot: Slot, leaks: string[]) => {
 const custodyReason = (n: number) => `the request carries ${n} runner-only marker(s); custody hit, the run stops`;
 const tripwireReason = (n: number) => `the request carries ${n} forbidden marker(s); the cell is invalid`;
 const sameSecret = (expected: Buffer, presented: string | null) => presented !== null && timingSafeEqual(expected, hash(presented));
-const newMeter = (meter_id: string): Meter => ({ meter_id, micros: 0, requests: 0, unknown: 0, refused: 0, refusals: [], allowance_stops: 0, unsettled: 0, by_model: {}, upstream: { statuses: {}, failed: 0 }, undrained: 0, peak_inflight_micros: 0, peak_inflight_calls: 0, largest_prompt: null, bytes_per_token: null, cache_write: [] });
+const newMeter = (meter_id: string): Meter => ({ meter_id, micros: 0, requests: 0, unknown: 0, lost_answers: 0, refused: 0, refusals: [], allowance_stops: 0, unsettled: 0, by_model: {}, upstream: { statuses: {}, failed: 0 }, undrained: 0, peak_inflight_micros: 0, peak_inflight_calls: 0, largest_prompt: null, bytes_per_token: null, cache_write: [] });
 
 const GENERATION_ID = /^[A-Za-z0-9_-]{1,128}$/;
 /** An answer's own id: the JSON body's id, or in a stream the message_start event's message.id (or a chat chunk's id). */
@@ -1349,6 +1351,7 @@ export class MeteringProxy {
       } catch (e) {
         const reason = `the send failed after it may have reached the provider, so it keeps its charge and is not resent: ${scrubbedCause(e, ctx.secrets)}`;
         meter.upstream.failed++;
+        meter.lost_answers = (meter.lost_answers ?? 0) + 1;
         await this.settle(ctx, rid, maxMicros, { kind: "unknown" }, null, reason);
         return problem("UPSTREAM", 502, reason);
       } finally {
@@ -1369,7 +1372,10 @@ export class MeteringProxy {
               const cost = usageCost(price, usage);
               return this.settle(ctx, rid, maxMicros, cost ? { kind: "spent", spent_micros: cost.micros, usage: cost.usage } : { kind: "unknown" }, res.status, cost ? undefined : "the stream ended without usage", undefined, undefined, openRouterBilledMicros(usage), answered(text, true));
             },
-            e => this.settle(ctx, rid, maxMicros, { kind: "unknown" }, res.status, `the stream broke: ${scrubbedCause(e, ctx.secrets)}`),
+            e => {
+              meter.lost_answers = (meter.lost_answers ?? 0) + 1;
+              return this.settle(ctx, rid, maxMicros, { kind: "unknown" }, res.status, `the stream broke: ${scrubbedCause(e, ctx.secrets)}`);
+            },
           )
           .finally(finish);
         const reader = client.getReader();
@@ -1395,6 +1401,7 @@ export class MeteringProxy {
         const reason = `the response body was lost after ${provider} answered ${res.status}, so the call keeps its charge and is not resent: ${scrubbedCause(e, ctx.secrets)}`;
         meter.upstream.failed++;
         if (res.status === 429) this.pausedUntil[provider] = Math.max(this.pausedUntil[provider], Date.now() + retryDelayMs(res, attempt));
+        meter.lost_answers = (meter.lost_answers ?? 0) + 1;
         await this.settle(ctx, rid, maxMicros, { kind: "unknown" }, res.status, reason);
         return problem("UPSTREAM", 502, reason);
       }

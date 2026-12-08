@@ -120,26 +120,19 @@ describe("a shared budget stays on its machine", () => {
 });
 
 describe("a cap stop on a stage", () => {
-  // Value: protects=a cap stop is not retried under another stage's name; fails_when=a new stage is admitted while the stopped stage is still open, or after it and the budget closed; why_new=only a stage already closed on a cap stop used to block, and the stop never reached the record; seam=LocalLedger.reserve refusing a stage's call, then openLease and settleLease; no_claim=the stage's own later calls, which the stage's plan still decides
-  test("a call refused for the stage's plan stops new stages at once, and the stage's settle writes the stop to the record", async () => {
+  // Value: protects=a cap stop is not retried under another stage's name: the stage's settle carries the stop its run gives it, the record gets it, and no later stage is admitted, before and after the budget closes; fails_when=a stop given with a stage's settle is lost, or a new stage is admitted after it; why_new=only a stage already closed on a cap stop used to block, and the stop never reached the record; seam=settleLease on a stage with a cap stop, then openLease; no_claim=which runs give the stop, which tests/adapters covers
+  test("a stage settled with a cap stop writes the stop to the record, and no later stage is admitted", async () => {
     const { record, local, item } = setup();
     const smoke = openLease(record, local, { item, run_id: "run-smoke", stage: "smoke", amount_micros: 1 * DOLLAR });
     const pilot = openLease(record, local, { item, run_id: "run-pilot", stage: "pilot", amount_micros: 2 * DOLLAR });
     const budget = budgetOf(smoke.lease_id);
-    expect(local.stagedStop(smoke.lease_id)).toBeUndefined();
-    expect(refusal(await local.reserve({ idempotency_key: "k1", lease_id: smoke.lease_id, cell: cell("run-smoke", 0), max_micros: 1 * DOLLAR + 1 }))).toBe("CAP_STOP");
-    expect(local.stagedStop(smoke.lease_id)).toBe(STAGE_STOP_SCOPE);
-    expect(local.stagedStop(pilot.lease_id)).toBeUndefined();
-    const wave = refused(() => openLease(record, local, { item, run_id: "run-wave", stage: "wave", amount_micros: 1 }));
-    expect(wave.code).toBe("CAP_STOP");
-    expect(wave.message).toContain("stage " + smoke.lease_id + " of shared budget " + budget + " hit a cap stop");
-    expect(refused(() => stageRoom(record, local, item)).code).toBe("CAP_STOP");
-    expect(refusal(await local.reserve({ idempotency_key: "k2", lease_id: pilot.lease_id, cell: cell("run-pilot", 0), max_micros: 1 * DOLLAR }))).toBe("ok");
-
     expect(recordedStop(record, budget)).toBeUndefined();
-    expect(settleLease(record, local, smoke.lease_id).cap_stop).toBe(STAGE_STOP_SCOPE);
+    expect(settleLease(record, local, smoke.lease_id, undefined, STAGE_STOP_SCOPE).cap_stop).toBe(STAGE_STOP_SCOPE);
     expect(recordedStop(record, budget)).toBe(STAGE_STOP_SCOPE);
     expect(local.getLease(pilot.lease_id)!.state).toBe("open");
+    expect(refusal(await local.reserve({ idempotency_key: "k2", lease_id: pilot.lease_id, cell: cell("run-pilot", 0), max_micros: 1 * DOLLAR }))).toBe("ok");
+    const wave = refused(() => openLease(record, local, { item, run_id: "run-wave", stage: "wave", amount_micros: 1 }));
+    expect(wave.code).toBe("CAP_STOP");
     expect(refused(() => stageRoom(record, local, item)).code).toBe("CAP_STOP");
     settleLease(record, local, pilot.lease_id);
     expect(settleLease(record, local, budget).cap_stop).toBe(STAGE_STOP_SCOPE);
@@ -147,7 +140,22 @@ describe("a cap stop on a stage", () => {
     expect(refused(() => openLease(record, local, { item, run_id: "run-plain", amount_micros: 1 })).code).toBe("E_ITEM_BOUND");
   });
 
-  // Value: protects=a run that stopped because its next round did not fit leaves the same stop as a refused call; fails_when=a stop kept with stageStop is lost when the stage settles with no stop argument; why_new=a real-host run stops on a round's worst case before any call is refused; seam=LocalLedger.stageStop then settleLease; no_claim=which runs call stageStop, which tests/cli covers
+  // Value: protects=a refused reserve alone never stops a budget: recovery probes a journaled reserve by asking the ledger for it again, and that probe is refused with CAP_STOP on a stage that finished cleanly near its plan; fails_when=the refusal records a stage stop, so settling a healthy stage cap-stops the whole line item; why_new=the ledger briefly kept a stop whenever it refused a stage's call; seam=LocalLedger.reserve refusing a call past the stage's plan, then settleLease and a new stage; no_claim=the proxy's journal reconcile itself, which tests/proxy covers
+  test("a reserve refused for the stage's plan, as a recovery probe is, records no stop: the stage settles clean and the next stage is admitted", async () => {
+    const { record, local, item } = setup();
+    const smoke = openLease(record, local, { item, run_id: "run-smoke", stage: "smoke", amount_micros: 1 * DOLLAR });
+    const spent = await local.reserve({ idempotency_key: "k1", lease_id: smoke.lease_id, cell: cell("run-smoke", 0), max_micros: 900_000 });
+    if (!spent.ok) throw new Error(spent.code);
+    await local.settle(spent.reservation.reservation_id, { kind: "spent", spent_micros: 900_000, usage: { input: 1, output: 1, reasoning: 0, cache_read: 0, cache_write: 0 } });
+    expect(refusal(await local.reserve({ idempotency_key: "probe", lease_id: smoke.lease_id, cell: cell("run-smoke", 1), max_micros: 200_000 }))).toBe("CAP_STOP");
+    expect(local.stagedStop(smoke.lease_id)).toBeUndefined();
+    const close = settleLease(record, local, smoke.lease_id);
+    expect([close.cap_stop, close.spent_micros]).toEqual([undefined, 900_000]);
+    expect(recordedStop(record, budgetOf(smoke.lease_id))).toBeUndefined();
+    expect(openLease(record, local, { item, run_id: "run-pilot", stage: "pilot", amount_micros: 9 * DOLLAR }).reserved_micros).toBe(9 * DOLLAR);
+  });
+
+  // Value: protects=a stop kept on a stage ahead of its settle blocks new stages at once and is carried by the close; fails_when=a stop kept with stageStop is lost when the stage settles with no stop argument, or a stage is admitted while the stopped one is still open; why_new=only a closed stage's stop used to block; seam=LocalLedger.stageStop then openLease and settleLease; no_claim=which callers keep a stop ahead of the settle
   test("a stop kept on a stage before it settles is carried by its close and the record", () => {
     const { record, local, item } = setup();
     const smoke = openLease(record, local, { item, run_id: "run-smoke", stage: "smoke", amount_micros: 1 * DOLLAR });
@@ -155,15 +163,6 @@ describe("a cap stop on a stage", () => {
     expect(refused(() => openLease(record, local, { item, run_id: "run-pilot", stage: "pilot", amount_micros: 1 })).code).toBe("CAP_STOP");
     expect(settleLease(record, local, smoke.lease_id).cap_stop).toBe(STAGE_STOP_SCOPE);
     expect(recordedStop(record, budgetOf(smoke.lease_id))).toBe(STAGE_STOP_SCOPE);
-  });
-
-  // Value: protects=an ordinary lease's refused call leaves no stage stop behind; fails_when=the stage bookkeeping touches a lease that is no stage; why_new=reserve now keeps a stop when it refuses a stage's call; seam=LocalLedger.reserve on a plain lease; no_claim=the plain lease's own cap stop handling, unchanged
-  test("a plain lease's refused call keeps no stage stop", async () => {
-    const { record, local } = setup(10 * DOLLAR, "plain-b");
-    const lease = openLease(record, local, { item: "plain-b", run_id: "run-plain", amount_micros: 1 * DOLLAR });
-    expect(refusal(await local.reserve({ idempotency_key: "k1", lease_id: lease.lease_id, cell: cell("run-plain", 0), max_micros: 1 * DOLLAR + 1 }))).toBe("CAP_STOP");
-    expect(local.stagedStop(lease.lease_id)).toBeUndefined();
-    expect(local.stageBudget(lease.lease_id)).toBeNull();
   });
 });
 

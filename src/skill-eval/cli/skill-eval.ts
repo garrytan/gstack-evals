@@ -240,20 +240,6 @@ interface RunFile {
   ended?: { exit_code: number; reasons: string[]; committed: number };
 }
 
-/**
- * Keeps a stage's cap stop in the local ledger before the stage settles, so its close carries it and no later stage of
- * the shared budget is admitted. The ledger keeps the stop itself when it refuses a call; this covers a run that
- * stopped because its next round did not fit, which no call was refused for.
- */
-function stopStage(call: Call, lease_id: string): void {
-  const local = openLocalLedger(call.ledger);
-  try {
-    if (local.stageBudget(lease_id) !== null) local.stageStop(lease_id, STAGE_STOP_SCOPE);
-  } finally {
-    local.close();
-  }
-}
-
 /** After preflight on Claude Code or Codex: the Docker rig, calibration, the trials, then U6's verdict. makeRig is the Docker rig except in tests. --resume continues the run in its out directory; --repair reruns the cells whose key changed under a new verdict id. */
 export async function runOnRealHost(call: Call, report: PreflightReport, io: Io, env: Env, json: boolean, makeRig: typeof dockerRig = dockerRig): Promise<number> {
   const resume = call.resume;
@@ -314,8 +300,9 @@ export async function runOnRealHost(call: Call, report: PreflightReport, io: Io,
   try {
     run = await runOnHost({ host: call.host, models: call.models, trials: call.trials, parallel: call.parallel, timeoutS: call.timeoutS, cap, runId, out, tasksDir: dirname(resolve(call.tasks)), policy: call.policy, arms: call.arms.arms, skill, tasks: report.tasks, verdict: tasks, entries: report.contract!.ext?.sidecar?.tasks ?? {}, sidecar: report.contract!.ext?.path ?? null, nonce, calibrateOnly: call.calibrate, judgeModel: call.judgeModel, usersimModel: call.usersimModel, outputCaps, keyBase: { image_digest: rig.imageDigest, recipe: recipeHash(), host_version: pins[call.host] ?? null, adapter_sha256: adapterSha256(call.host), isolation: call.isolation, verifier: verifierSha256() }, ...(resume ? { reuse: readJournal(out), repair: resume.repair !== null } : {}), ...(report.lock?.gate ? { gate: report.lock.gate } : {}) }, rig, (line) => io.err(line));
   } finally {
-    if (call.stage && run?.stopped && rig.recovery) stopStage(call, rig.recovery.lease_id);
-    spend = await rig.close();
+    // A stage whose run stopped on its cap settles with the stop, in the write that closes it, so no later stage of the
+    // shared budget is admitted: a cap stop is not retried under another stage's name.
+    spend = await rig.close(call.stage && run?.stopped ? { cap_stop: STAGE_STOP_SCOPE } : undefined);
   }
   if (run.stale.length) {
     printStops(io, run.stale);
