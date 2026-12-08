@@ -811,11 +811,7 @@ async function withLoopbackProxy<T>(
     managementToken: "selftest-mgmt-token-0123456789ab",
     journal: join(dir, "journal.ndjson"),
     retry: { attempts: 1, elapsed_ms: 5_000 },
-    env: {
-      ANTHROPIC_API_KEY: "stub-not-a-key",
-      OPENAI_API_KEY: "stub-not-a-key",
-      OPENROUTER_API_KEY: "stub-not-a-key",
-    },
+    env: Object.fromEntries(PREFLIGHT_PROVIDERS.map((p) => [PROVIDER_KEY_ENV[p], "selftest-loopback"])),
     fetch: async (url, init) => upstream(url, init),
   });
   proxy.start();

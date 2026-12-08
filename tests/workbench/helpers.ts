@@ -1,15 +1,12 @@
 // Shared fixtures for the workbench tests: a loop config that opens cleanly. Not a test file, so test files may import it.
-import type { FetchLike, SelftestRunner } from "../../src/rig/preflight-gate.ts";
+import { PREFLIGHT_PROVIDERS, PROVIDER_KEY_ENV, type FetchLike, type SelftestRunner } from "../../src/rig/preflight-gate.ts";
 import type { LoopConfig } from "../../src/workbench/loop.ts";
 
 export const hex = (n: number, len = 64) => n.toString(16).padStart(len, "0");
 
 export const STUB_PREFLIGHT_ENV: Record<string, string> = {
   PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
-  ANTHROPIC_API_KEY: "stub-not-a-key",
-  OPENAI_API_KEY: "stub-not-a-key",
-  OPENROUTER_API_KEY: "stub-not-a-key",
-  GEMINI_API_KEY: "stub-not-a-key",
+  ...Object.fromEntries(PREFLIGHT_PROVIDERS.map((p) => [PROVIDER_KEY_ENV[p], "test-loopback"])),
 };
 
 export const mockOkPreflightFetch: FetchLike = async (input) => {
