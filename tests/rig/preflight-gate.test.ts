@@ -49,11 +49,11 @@ import {
 import type { ArmRequest, ArmRunner } from "../../src/workbench/arms.ts";
 import { readLog } from "../../src/workbench/log.ts";
 import { loopPaths, openLoop, runHillclimbTry, runTry, type LoopDeps } from "../../src/workbench/ops.ts";
-import { machineId, openLease, recordApproval } from "../../src/runner/ledger/ledger.ts";
+import { machineId, openLease, reconcileLease, recordApproval } from "../../src/runner/ledger/ledger.ts";
 import { fingerprintSha, hostFingerprint, REQUIRED_PROBES, writeAdmission } from "../../src/rig/admission.ts";
 import { checkout } from "../../src/rig/checkout.ts";
 import { recipeHash, recipeInputs } from "../../src/rig/recipe.ts";
-import { readItem } from "../../src/runner/ledger/record.ts";
+import { LedgerError, readItem } from "../../src/runner/ledger/record.ts";
 import { enforceWeeklyPreflightGate, runWeeklyCli, weeklyPreflightSpec } from "../../lanes/weekly-stable/cli.ts";
 import { openLocalLedger } from "../../src/runner/ledger/local.ts";
 import { verifyWeeklyPreparePreflight, weeklyProvidersForModel } from "../../lanes/weekly-stable/prepare-run.ts";
@@ -2489,7 +2489,7 @@ describe("Non-bypassable enforcement wiring across fleet and >=$100 entrypoints"
       });
     };
 
-    // 0. --item missing/unapproved in record -> E_NO_APPROVAL before Check A/B (0 probes)
+    // 0a. --item missing/unapproved on a >=$100 launch -> E_LEDGER_MISSING before Check A/B (0 probes)
     let missingFetchCalls = 0;
     const missingErr: string[] = [];
     const missingCode = await reviewUnitsMain(
@@ -2524,8 +2524,137 @@ describe("Non-bypassable enforcement wiring across fleet and >=$100 entrypoints"
       },
     );
     expect(missingCode).toBe(2);
-    expect(missingErr.join("\n")).toContain("E_NO_APPROVAL");
+    expect(missingErr.join("\n")).toMatch(/^E_LEDGER_MISSING review-units: /);
     expect(missingFetchCalls).toBe(0);
+
+    // 0b. <$100 launch with unapproved item skips the early pre-Check-B gate so unit prep + openLease still own startup
+    let smallFetchCalls = 0;
+    const smallErr: string[] = [];
+    const smallCode = await reviewUnitsMain(
+      [
+        "--suite",
+        "gsta167-14pr",
+        "--units",
+        "3593",
+        "--arms",
+        "none",
+        "--models",
+        "claude-opus-5-5",
+        "--source",
+        "garrytan/gstack=/nowhere",
+        "--record",
+        record,
+        "--item",
+        "unrecorded-item",
+        "--spend-cap",
+        "1",
+        "--out",
+        join(dir, "out-small-unapproved"),
+      ],
+      { out: () => {}, err: (s) => smallErr.push(s) },
+      { ...stubEnv(), GSTACK_EVALS_DOCKER_BIN: fakeDocker, XDG_STATE_HOME: join(dir, "empty-state") },
+      {
+        preflightSelftest: mockOkPreflightSelftest,
+        preflightFetch: async () => {
+          smallFetchCalls += 1;
+          return new Response("payment required", { status: 402 });
+        },
+      },
+    );
+    expect(smallCode).toBe(2);
+    expect(smallErr.join("\n")).not.toContain("E_LEDGER_MISSING");
+    expect(smallFetchCalls).toBe(0);
+
+    // 0c. Exhausted $100 cap (admission=warn, $0 left) fails closed with CAP_STOP before Check B (0 probes)
+    const reconcileSrc = join(dir, "usage-export.json");
+    writeFileSync(reconcileSrc, "{}\n");
+    const afterExpiry = new Date(Date.now() + 8 * 86_400_000);
+    recordApproval(record, { action: "init", item: "exhausted-item", cap_micros: 100_000_000, quotes: [quote], admission: "warn" });
+    const exhaustedLease = openLease(record, null, { item: "exhausted-item", run_id: "prior-run-exhausted", amount_micros: 100_000_000 });
+    reconcileLease(record, { lease_id: exhaustedLease.lease_id, spent_micros: 100_000_000, quotes: [quote], source: reconcileSrc, now: afterExpiry });
+    // Also verify bound-to-other-run item with room left fails with E_ITEM_BOUND before Check B (0 probes)
+    recordApproval(record, { action: "init", item: "bound-other-run", cap_micros: 200_000_000, quotes: [quote], admission: "warn" });
+    const boundLease = openLease(record, null, { item: "bound-other-run", run_id: "other-run-id", amount_micros: 10_000_000 });
+    reconcileLease(record, { lease_id: boundLease.lease_id, spent_micros: 10_000_000, quotes: [quote], source: reconcileSrc, now: afterExpiry });
+
+    // Resuming the same run_id on an exhausted item hits CAP_STOP directly via reviewUnitsMain (0 probes)
+    const exhaustedOut = join(dir, "out-exhausted");
+    mkdirSync(exhaustedOut, { recursive: true });
+    writeFileSync(join(exhaustedOut, "run.json"), JSON.stringify({ run_id: "prior-run-exhausted" }) + "\n");
+    let capStopFetchCalls = 0;
+    const capStopErr: string[] = [];
+    const capStopCode = await reviewUnitsMain(
+      [
+        "--suite",
+        "gsta167-14pr",
+        "--units",
+        "3593",
+        "--arms",
+        "none",
+        "--models",
+        "claude-opus-5-5",
+        "--source",
+        "garrytan/gstack=/nowhere",
+        "--record",
+        record,
+        "--item",
+        "exhausted-item",
+        "--spend-cap",
+        "100",
+        "--resume",
+        "--out",
+        exhaustedOut,
+      ],
+      { out: () => {}, err: (s) => capStopErr.push(s) },
+      { ...stubEnv(), GSTACK_EVALS_DOCKER_BIN: fakeDocker },
+      {
+        preflightSelftest: mockOkPreflightSelftest,
+        preflightFetch: async () => {
+          capStopFetchCalls += 1;
+          return new Response("payment required", { status: 402 });
+        },
+      },
+    );
+    expect(capStopCode).toBe(2);
+    expect(capStopErr.join("\n")).toMatch(/^CAP_STOP review-units: /);
+    expect(capStopFetchCalls).toBe(0);
+
+    let boundFetchCalls = 0;
+    const boundErr: string[] = [];
+    const boundCode = await reviewUnitsMain(
+      [
+        "--suite",
+        "gsta167-14pr",
+        "--units",
+        "3593",
+        "--arms",
+        "none",
+        "--models",
+        "claude-opus-5-5",
+        "--source",
+        "garrytan/gstack=/nowhere",
+        "--record",
+        record,
+        "--item",
+        "bound-other-run",
+        "--spend-cap",
+        "100",
+        "--out",
+        join(dir, "out-bound-other"),
+      ],
+      { out: () => {}, err: (s) => boundErr.push(s) },
+      { ...stubEnv(), GSTACK_EVALS_DOCKER_BIN: fakeDocker },
+      {
+        preflightSelftest: mockOkPreflightSelftest,
+        preflightFetch: async () => {
+          boundFetchCalls += 1;
+          return new Response("payment required", { status: 402 });
+        },
+      },
+    );
+    expect(boundCode).toBe(2);
+    expect(boundErr.join("\n")).toMatch(/^E_ITEM_BOUND review-units: /);
+    expect(boundFetchCalls).toBe(0);
 
     // 1. --item negative direction: required admission missing -> E_RIG_UNPROVEN before Check A/B (0 probes)
     recordApproval(record, { action: "init", item: "admit-single", cap_micros: 150_000_000, quotes: [quote], admission: "required" });
@@ -2567,7 +2696,7 @@ describe("Non-bypassable enforcement wiring across fleet and >=$100 entrypoints"
       },
     );
     expect(singleFailCode).toBe(2);
-    expect(singleErr.join("\n")).toContain("E_RIG_UNPROVEN");
+    expect(singleErr.join("\n")).toMatch(/^E_RIG_UNPROVEN review-units: /);
     expect(singleSelftestCalls).toBe(0);
     expect(singleFetchCalls).toBe(0);
 
@@ -2621,14 +2750,23 @@ describe("Non-bypassable enforcement wiring across fleet and >=$100 entrypoints"
       { item: "admit-cell-none", runId: "ru-run-1-none-opus", capMicros: 70_000_000 },
       { item: "admit-cell-retry", runId: "fixed-retry-1", capMicros: 35_000_000 },
     ];
-    expect(() => checkReviewLedgerAdmissions(record, cellEntries, fakeDocker)).toThrow(/E_RIG_UNPROVEN.*admit-cell-retry/);
+    let retryUnproven: unknown = null;
+    try {
+      checkReviewLedgerAdmissions(record, cellEntries, fakeDocker);
+    } catch (e) {
+      retryUnproven = e;
+    }
+    expect(retryUnproven).toBeInstanceOf(LedgerError);
+    expect((retryUnproven as LedgerError).code).toBe("E_RIG_UNPROVEN");
+    expect((retryUnproven as LedgerError).message).toContain("admit-cell-retry");
 
     // 4. --cell-items positive direction: retry item also admitted for its fixed run_id -> passes cleanly
     writeValidTrialAdmission("admit-cell-retry", "fixed-retry-1");
     expect(() => checkReviewLedgerAdmissions(record, cellEntries, fakeDocker)).not.toThrow();
 
     // Wrong run_id on retry admission still fails closed
-    expect(() =>
+    let retryWrongRun: unknown = null;
+    try {
       checkReviewLedgerAdmissions(
         record,
         [
@@ -2636,7 +2774,12 @@ describe("Non-bypassable enforcement wiring across fleet and >=$100 entrypoints"
           { item: "admit-cell-retry", runId: "wrong-retry-run", capMicros: 35_000_000 },
         ],
         fakeDocker,
-      ),
-    ).toThrow(/E_RIG_UNPROVEN.*admit-cell-retry/);
+      );
+    } catch (e) {
+      retryWrongRun = e;
+    }
+    expect(retryWrongRun).toBeInstanceOf(LedgerError);
+    expect((retryWrongRun as LedgerError).code).toBe("E_RIG_UNPROVEN");
+    expect((retryWrongRun as LedgerError).message).toContain("admit-cell-retry");
   });
 });
