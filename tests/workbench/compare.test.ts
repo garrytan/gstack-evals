@@ -11,7 +11,7 @@ import { compareCli } from "../../src/runner/compare.ts";
 import { l1Runner, RunnerCapStop, type ArmRequest, type ArmRunner, type ArmSession } from "../../src/workbench/arms.ts";
 import { appendLog, readLog } from "../../src/workbench/log.ts";
 import type { LoopConfig } from "../../src/workbench/loop.ts";
-import { closeLoop, graduate, loopPaths, openLoop, runTry, showLog, type LoopDeps } from "../../src/workbench/ops.ts";
+import { closeLoop, graduate, loopPaths, opaqueTaskToken, openLoop, perArmSeedingAdmissionFloorMicros, runTry, sanitizeComparisonForLog, showLog, type LoopDeps } from "../../src/workbench/ops.ts";
 import { loopConfig, mockOkPreflightFetch, mockOkPreflightSelftest, STUB_PREFLIGHT_ENV } from "./helpers.ts";
 
 const dirs: string[] = [];
@@ -510,13 +510,19 @@ describe("hardening before try 0 (GST-4282)", () => {
     const config = { models, session_allowance_usd: 1, smoke_session_usd: 0.5, decision: { min_effect: 0.3, sd_conservative: 0.3, keep: "joint" as const } };
     const clean = await afterTryZero({ config });
     expect(await runTry(clean.loop, { skill_sha: GOOD, plan: PLAN }, clean.deps)).toBe(0);
-    expect(clean.rows().at(-1)).toMatchObject({ outcome: "keep", joint: { comparison: { dropped: [] } } });
+    expect(clean.rows().at(-1)).toMatchObject({ outcome: "keep", joint: { comparison: { dropped: [], dropped_count: 0 } } });
     const s = await afterTryZero({ config });
+    const devTasks = (JSON.parse(readFileSync(loopPaths(s.loop).config, "utf8")) as LoopConfig).dev_slice.tasks;
     s.fake.timeoutCandidate = { model: "claude-fable-5-2", tasks: 3 };
     expect(await runTry(s.loop, { skill_sha: GOOD, plan: PLAN }, s.deps)).toBe(0);
     const row = s.rows().at(-1)!;
-    const joint = (row.joint as { comparison: { dropped: string[]; n_tasks: number } }).comparison;
-    expect(joint.dropped).toEqual(["claude-fable-5-2 t1", "claude-fable-5-2 t2", "claude-fable-5-2 t3"]);
+    const joint = (row.joint as { comparison: { dropped: string[]; dropped_count: number; n_tasks: number } }).comparison;
+    expect(joint.dropped).toEqual([
+      "claude-fable-5-2 " + opaqueTaskToken(devTasks[0]!),
+      "claude-fable-5-2 " + opaqueTaskToken(devTasks[1]!),
+      "claude-fable-5-2 " + opaqueTaskToken(devTasks[2]!),
+    ]);
+    expect(joint.dropped_count).toBe(3);
     expect(joint.n_tasks).toBe(12);
     expect(row.outcome).not.toBe("keep");
   });
@@ -1138,6 +1144,228 @@ describe("decoupled per-session allowance, per-model caps, and allowance_stop se
     s.fake.capStop = undefined;
     expect(await runTry(s.loop, { skill_sha: BAD, plan: PLAN }, s.deps)).toBe(2);
     expect(s.err.at(-1)).toStartWith("E_LOOP_CAPPED");
+  });
+
+  test("comparison.dropped in attempts.jsonl scrubs raw task IDs and sealed paths into opaque digest tokens with dropped_count", async () => {
+    const sealedTasks = Array.from({ length: 12 }, (_, i) => "/sealed/custody/private-repo#" + (700 + i) + "@deadbeef" + String(i).padStart(4, "0"));
+    const taskDigests = sealedTasks.map((t) => createHash("sha256").update("sealed-body:" + t).digest("hex"));
+    const s = await afterTryZero({
+      config: {
+        dev_slice: { tasks: sealedTasks, task_digests: taskDigests },
+        models: [{ id: "claude-opus-5-5", host: "claude" }, { id: "claude-fable-5-2", host: "claude" }],
+        session_allowance_usd: 1,
+        smoke_session_usd: 0.5,
+        decision: { min_effect: 0.3, sd_conservative: 0.3, keep: "joint" },
+      },
+    });
+    s.fake.timeoutCandidate = { model: "claude-fable-5-2", tasks: 2 };
+    expect(await runTry(s.loop, { skill_sha: GOOD, plan: PLAN }, s.deps)).toBe(0);
+    const logText = readFileSync(loopPaths(s.loop).log, "utf8");
+    for (const task of sealedTasks) {
+      expect(logText).not.toContain(task);
+      expect(logText).not.toContain("private-repo#");
+      expect(logText).not.toContain("/sealed/custody");
+    }
+    const row = s.rows().at(-1)!;
+    const fableModel = (row.models as { model: string; comparison: { dropped: string[]; dropped_count: number } }[]).find(
+      (m) => m.model === "claude-fable-5-2",
+    )!;
+    expect(fableModel.comparison.dropped).toEqual([
+      opaqueTaskToken(sealedTasks[0]!),
+      opaqueTaskToken(sealedTasks[1]!),
+    ]);
+    expect(fableModel.comparison.dropped_count).toBe(2);
+    const joint = (row.joint as { comparison: { dropped: string[]; dropped_count: number } }).comparison;
+    expect(joint.dropped).toEqual([
+      "claude-fable-5-2 " + opaqueTaskToken(sealedTasks[0]!),
+      "claude-fable-5-2 " + opaqueTaskToken(sealedTasks[1]!),
+    ]);
+    expect(joint.dropped_count).toBe(2);
+
+    // Incomplete attempt logs (unplanned smoke on task 0, missing grid cell, and cap_stop) also scrub raw sealed task IDs.
+    s.fake.timeoutCandidate = undefined;
+    const smokeErr = await opened({
+      config: {
+        dev_slice: { tasks: sealedTasks, task_digests: taskDigests },
+        models: [{ id: "claude-opus-5-5", host: "claude" }],
+        session_allowance_usd: 1,
+        smoke_session_usd: 0.5,
+      },
+      fake: {
+        calls: [],
+        onRun: () => {},
+      },
+    });
+    const origRunner = smokeErr.deps.runner!;
+    smokeErr.deps.runner = (c) => {
+      const inner = origRunner(c);
+      return {
+        ...inner,
+        async run(req) {
+          const out = await inner.run(req);
+          if (req.tasks.length === 1 && out[0]) {
+            // Unplanned trial 2 on st.tasks[0]: smokeCellProblems must report opaque token, never raw sealed path.
+            return [...out, { ...out[0], trial: 2 }];
+          }
+          return out;
+        },
+      };
+    };
+    expect(await runTry(smokeErr.loop, { skill_sha: BASE, plan: "noise|floor|keep if delta > noise" }, smokeErr.deps)).toBe(2);
+    const smokeLog = readFileSync(loopPaths(smokeErr.loop).log, "utf8");
+    expect(smokeLog).not.toContain("/sealed/custody");
+    expect(smokeLog).not.toContain("private-repo#");
+    expect(smokeErr.err.join("\n")).not.toContain("/sealed/custody");
+    expect(smokeLog).toContain(opaqueTaskToken(sealedTasks[0]!));
+
+    s.fake.dropGrid = true;
+    expect(await runTry(s.loop, { skill_sha: BAD, plan: PLAN }, s.deps)).toBe(2);
+    s.fake.dropGrid = false;
+    s.fake.capStop = "session";
+    expect(await runTry(s.loop, { skill_sha: BAD, plan: PLAN }, s.deps)).toBe(10);
+    const fullLog = readFileSync(loopPaths(s.loop).log, "utf8");
+    for (const task of sealedTasks) {
+      expect(fullLog).not.toContain(task);
+      expect(fullLog).not.toContain("private-repo#");
+      expect(fullLog).not.toContain("/sealed/custody");
+    }
+    const incompleteRows = s.rows().filter((r) => r.kind === "incomplete");
+    expect(incompleteRows).toHaveLength(2);
+    expect(String(incompleteRows[0]!.message)).toContain("task:");
+    expect(String(incompleteRows[1]!.message)).toContain("task:");
+
+    // openLoop also enforces the per-arm seeding admission floor ($103.60) against the ledger line item balance.
+    const floorTasks = Array.from({ length: 14 }, (_, i) => "u" + (i + 1));
+    const floorCfg = loopConfig({
+      loop_id: "per-arm-ledger-floor",
+      ledger: { item: "item-per-arm-ledger-floor" },
+      dev_slice: { tasks: floorTasks, task_digests: floorTasks.map((_, i) => hex(600 + i, 64)) },
+      runner: { ...loopConfig().runner, units: floorTasks } as LoopConfig["runner"],
+      per_try_cap_usd: 45,
+      session_allowance_usd: 9,
+      smoke_session_usd: 2.2,
+      baseline_seeding: "per-arm",
+    });
+    const floorDir = mkdtempSync(join(tmpdir(), "workbench-floor-"));
+    dirs.push(floorDir);
+    const floorRec = join(floorDir, "record");
+    recordApproval(floorRec, { action: "init", item: floorCfg.ledger.item, cap_micros: 96_800_000, quotes: [floorCfg.approval], admission: "warn" });
+    const floorPath = join(floorDir, "loop.json");
+    writeFileSync(floorPath, JSON.stringify(floorCfg));
+    const floorErr: string[] = [];
+    const floorDeps: LoopDeps = {
+      root: floorDir,
+      record: floorRec,
+      ledger: join(floorDir, "ledger.sqlite"),
+      local: () => null,
+      runner: () => fakeRunner({ calls: [] }),
+      out: () => {},
+      err: (line) => floorErr.push(line),
+    };
+    expect(openLoop(floorPath, join(floorDir, "loops"), floorDeps)).toBe(10);
+    expect(floorErr.at(-1)).toContain("CAP_STOP");
+    expect(floorErr.at(-1)).toContain("$103.60");
+    // Raising the item cap to $103.60 admits openLoop cleanly.
+    const floorRecOk = join(floorDir, "record-ok");
+    recordApproval(floorRecOk, { action: "init", item: floorCfg.ledger.item, cap_micros: 103_600_000, quotes: [floorCfg.approval], admission: "warn" });
+    expect(openLoop(floorPath, join(floorDir, "loops-ok"), { ...floorDeps, record: floorRecOk })).toBe(0);
+
+    // Alignment test (ops.ts:860): when rawStepWorst ($24) <= stepBudget ($25) on per-arm seeding,
+    // a $25 ledger item admits (floor $20.50) and completes Try 0 by clamping later arm leases to itemLeft;
+    // contrast: an item below the $20.50 floor refuses before spending, and an overrun below the $7.50 step floor CAP_STOPs.
+    const alignTasks = Array.from({ length: 12 }, (_, i) => "a" + (i + 1));
+    const alignLeases: number[] = [];
+    const alignOk = await opened({
+      cap: 25,
+      config: {
+        dev_slice: { tasks: alignTasks, task_digests: alignTasks.map((_, i) => hex(700 + i, 64)) },
+        runner: { ...loopConfig().runner, units: alignTasks } as LoopConfig["runner"],
+        per_try_cap_usd: 25,
+        session_allowance_usd: 2,
+        smoke_session_usd: 0.5,
+        baseline_seeding: "per-arm",
+      },
+      fake: {
+        calls: [],
+        cost: 500_000,
+        onRun: (req) => alignLeases.push(req.lease.reserved_micros),
+      },
+    });
+    expect(await runTry(alignOk.loop, { skill_sha: BASE, plan: "noise|floor|keep if delta > noise" }, alignOk.deps)).toBe(0);
+    // Smoke ($4 -> spends $1), none ($24 -> spends $6, $18 left), best clamps $24 -> $18 (spends $6, $12 left), candidate clamps $24 -> $12.
+    expect(alignLeases).toEqual([4_000_000, 24_000_000, 18_000_000, 12_000_000]);
+
+    const alignOverrun = await opened({
+      cap: 25,
+      config: {
+        dev_slice: { tasks: alignTasks, task_digests: alignTasks.map((_, i) => hex(750 + i, 64)) },
+        runner: { ...loopConfig().runner, units: alignTasks } as LoopConfig["runner"],
+        per_try_cap_usd: 25,
+        session_allowance_usd: 2,
+        smoke_session_usd: 0.5,
+        baseline_seeding: "per-arm",
+      },
+      fake: { calls: [], cost: 1_500_000 },
+    });
+    // Smoke spends $3 + none spends $18 = $21 -> $4 left < $7.50 step floor -> CAP_STOP before admitting grid-claude-best.
+    expect(await runTry(alignOverrun.loop, { skill_sha: BASE, plan: "noise|floor|keep if delta > noise" }, alignOverrun.deps)).toBe(10);
+    expect(alignOverrun.rows().at(-1)).toMatchObject({ kind: "incomplete", code: "CAP_STOP", stage: "grid-claude-best" });
+
+    // L1 per-arm seeding admission floor includes final-round allowance headroom (not just expected spend).
+    const l1Tasks = Array.from({ length: 14 }, (_, i) => "l1-" + (i + 1));
+    const l1Cfg = loopConfig({
+      dev_slice: { tasks: l1Tasks, task_digests: l1Tasks.map((_, i) => hex(800 + i, 64)) },
+      runner: {
+        kind: "l1",
+        task_set: "x",
+        timeout_s: 3600,
+        evals_sha: "2".repeat(40),
+        prepare_argv: ["p"],
+        table_config: "l1/table.json",
+        arm_map: { candidate: "a", best: "b", none: "none" },
+        vm_usd_per_hour: 1,
+        vm_reserve_hours: 1,
+      },
+      exposure: { kind: "harness", min_rate: 0.5 },
+      per_try_cap_usd: 80,
+      session_allowance_usd: 9,
+      smoke_session_usd: 2.2,
+      baseline_seeding: "per-arm",
+      try_hours: 1,
+    });
+    // Overhead = $2/step (try_hours=1 + vm_reserve_hours=1 at $1/h); smoke expected = $4.40+$2=$6.40;
+    // 2 prior grids = 2*($30.80+$2) = $65.60; final grid headroom = 13*$2.20+$9+$2 = $39.60 -> peak = $111.60.
+    expect(perArmSeedingAdmissionFloorMicros(l1Cfg)).toBe(111_600_000);
+
+    // Direct helper check: unknown tasks, malformed digest values, and prefix-overlapping model IDs fail closed,
+    // and deriving from raw task IDs directly avoids index-order mismatches with independently sorted digest arrays.
+    const raw = {
+      n_tasks: 10,
+      dropped: [
+        "claude-opus-5-5-fast /sealed/alpha",
+        "claude-opus-5-5 /sealed/beta",
+        "unrecognized-prefix /sealed/gamma",
+      ],
+      mean_best: 0.5,
+      mean_candidate: 0.6,
+      delta: 0.1,
+      ci95: [-0.1, 0.3] as [number, number],
+      sd_diff: 0.2,
+    };
+    const scrubbed = sanitizeComparisonForLog(raw, {
+      joint: true,
+      devSliceDigest: "a".repeat(64),
+      taskDigests: new Map([["/sealed/alpha", "not-a-hex-digest"]]),
+      modelIds: ["claude-opus-5-5", "claude-opus-5-5-fast"],
+    });
+    expect(scrubbed.dropped_count).toBe(3);
+    expect(scrubbed.dropped[0]).toBe("claude-opus-5-5-fast " + opaqueTaskToken("/sealed/alpha"));
+    expect(scrubbed.dropped[1]).toBe("claude-opus-5-5 " + opaqueTaskToken("/sealed/beta"));
+    expect(scrubbed.dropped[2]).toBe(opaqueTaskToken("unrecognized-prefix /sealed/gamma"));
+    const serialized = JSON.stringify(scrubbed);
+    expect(serialized).not.toContain("/sealed/");
+    expect(serialized).not.toContain("not-a-hex-digest");
+    expect(serialized).not.toContain("unrecognized-prefix");
   });
 });
 
