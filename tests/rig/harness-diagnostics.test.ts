@@ -425,3 +425,142 @@ describe("opt-in elapsed-time clock formatter (--show-elapsed-clock)", () => {
     expect(unchanged.messages).toEqual(systemOnly);
   });
 });
+
+describe("pre-wiring hardening for cookie tails, URL credentials, auth whitespace, and torn JSONL tails", () => {
+  test("scrubs full RFC 6265 quoted and JSON Cookie/Set-Cookie values through end-of-line without over-redacting next line or JSON siblings", () => {
+    const quotedCookie = redactDiagnosticText('Cookie: a="x y"; b=2; sid=secret_tail', { maxChars: 240 });
+    expect(quotedCookie.redacted).toBe(true);
+    expect(quotedCookie.text).toBe("Cookie: [scrubbed]");
+    expect(quotedCookie.text).not.toContain("x y");
+    expect(quotedCookie.text).not.toContain("b=2");
+    expect(quotedCookie.text).not.toContain("secret_tail");
+
+    const jsonCookie = redactDiagnosticText('Set-Cookie: user={"id":"u1","tok":"s3cr3t"}; Path=/; HttpOnly', { maxChars: 240 });
+    expect(jsonCookie.redacted).toBe(true);
+    expect(jsonCookie.text).toBe("Set-Cookie: [scrubbed]");
+    expect(jsonCookie.text).not.toContain("u1");
+    expect(jsonCookie.text).not.toContain("s3cr3t");
+
+    const leadingQuotedCookie = redactDiagnosticText('Cookie: "first_secret"; second=leak_val', { maxChars: 240 });
+    expect(leadingQuotedCookie.redacted).toBe(true);
+    expect(leadingQuotedCookie.text).toBe("Cookie: [scrubbed]");
+    expect(leadingQuotedCookie.text).not.toContain("first_secret");
+    expect(leadingQuotedCookie.text).not.toContain("leak_val");
+
+    // Negative direction: next header line after newline stays intact, and JSON sibling keys survive.
+    const multilineHeader = redactDiagnosticText('Cookie: a="x y"; b=2\nHost: api.example.com', { maxChars: 240 });
+    expect(multilineHeader.redacted).toBe(true);
+    expect(multilineHeader.text).toBe("Cookie: [scrubbed]\nHost: api.example.com");
+
+    const jsonObj = redactDiagnosticText(JSON.stringify({ Cookie: 'a="x y"; b=2', safe: "keep_me" }), { maxChars: 240 });
+    expect(jsonObj.redacted).toBe(true);
+    expect(jsonObj.text).toContain('"safe":"keep_me"');
+    expect(jsonObj.text).not.toContain("x y");
+    expect(jsonObj.text).not.toContain("b=2");
+  });
+
+  test("scrubs password-only URLs and digit/sign-prefixed schemes in strictly linear time without touching passwordless URLs", () => {
+    const redisPwOnly = redactDiagnosticText("connect failed redis://:super_secret_pw@127.0.0.1:6379/0", { maxChars: 240 });
+    expect(redisPwOnly.redacted).toBe(true);
+    expect(redisPwOnly.text).toBe("connect failed redis://:[scrubbed]@127.0.0.1:6379/0");
+    expect(redisPwOnly.text).not.toContain("super_secret_pw");
+
+    const digitPrefixed = redactDiagnosticText("retry 2https://alice:hunter2@proxy.internal/v1", { maxChars: 240 });
+    expect(digitPrefixed.redacted).toBe(true);
+    expect(digitPrefixed.text).toBe("retry 2https://[scrubbed]:[scrubbed]@proxy.internal/v1");
+    expect(digitPrefixed.text).not.toContain("alice");
+    expect(digitPrefixed.text).not.toContain("hunter2");
+
+    const signPrefixed = redactDiagnosticText("err +redis://:pw_plus@cache -amqp://bob:pw_minus@mq .http://u:p@ss@host:8080/p", { maxChars: 240 });
+    expect(signPrefixed.redacted).toBe(true);
+    expect(signPrefixed.text).not.toContain("pw_plus");
+    expect(signPrefixed.text).not.toContain("pw_minus");
+    expect(signPrefixed.text).not.toContain("p@ss");
+    expect(signPrefixed.text).toContain("+redis://:[scrubbed]@cache");
+    expect(signPrefixed.text).toContain("-amqp://[scrubbed]:[scrubbed]@mq");
+    expect(signPrefixed.text).toContain(".http://[scrubbed]:[scrubbed]@host:8080/p");
+
+    // Negative direction: passwordless URLs, ports, JSON siblings, and non-letter schemes stay intact.
+    const clean = redactDiagnosticText('ssh://git@github.com:22/org/repo redis://:@host {"url":"http://host","note":"a:b@c"} 123://u:p@h', { maxChars: 240 });
+    expect(clean.redacted).toBe(false);
+    expect(clean.text).toBe('ssh://git@github.com:22/org/repo redis://:@host {"url":"http://host","note":"a:b@c"} 123://u:p@h');
+
+    // Strictly linear-time O(n) check on 65k-char adversarial inputs.
+    const t0 = performance.now();
+    redactDiagnosticText("a".repeat(65_536), { maxChars: 240 });
+    redactDiagnosticText("a://".repeat(16_384), { maxChars: 240 });
+    redactDiagnosticText("2https://" + ":".repeat(65_536), { maxChars: 240 });
+    expect(performance.now() - t0).toBeLessThan(250);
+  });
+
+  test("skips arbitrary horizontal whitespace after Authorization scheme before scrubbing token without eating next line", () => {
+    const spaces25 = " ".repeat(25);
+    const tabs20 = "\t".repeat(20);
+    const bearer = redactDiagnosticText("Authorization: Bearer" + spaces25 + "live_secret_token_99", { maxChars: 240 });
+    expect(bearer.redacted).toBe(true);
+    expect(bearer.text).toBe("Authorization: [scrubbed]");
+    expect(bearer.text).not.toContain("live_secret_token_99");
+
+    const tokenTabs = redactDiagnosticText("Authorization: Token" + tabs20 + "tok_secret_tabs_88", { maxChars: 240 });
+    expect(tokenTabs.redacted).toBe(true);
+    expect(tokenTabs.text).toBe("Authorization: [scrubbed]");
+    expect(tokenTabs.text).not.toContain("tok_secret_tabs_88");
+
+    const basicSpaced = redactDiagnosticText("Authorization:" + spaces25 + "Basic" + spaces25 + "dXNlcjpwYXNz", { maxChars: 240 });
+    expect(basicSpaced.redacted).toBe(true);
+    expect(basicSpaced.text).toBe("Authorization: [scrubbed]");
+    expect(basicSpaced.text).not.toContain("dXNlcjpwYXNz");
+
+    // Negative direction: scheme with trailing whitespace and no token does not eat the next line, and runs in O(n).
+    const t0 = performance.now();
+    const emptyAuth = redactDiagnosticText("Authorization: Bearer" + " ".repeat(20_000) + "\nstatus: healthy", { maxChars: 240 });
+    expect(performance.now() - t0).toBeLessThan(250);
+    expect(emptyAuth.text).toContain("status: healthy");
+  });
+
+  test("tolerates a torn partial final JSONL line on summary read and isolates it before appending the next healthy record", () => {
+    const dir = makeTemp("harness-diag-torn");
+    const logPath = diagnosticsPath(dir);
+
+    const first = appendHarnessIssue(
+      logPath,
+      { category: "tool", summary: "rg binary missing in sandbox" },
+      { now: new Date("2026-12-09T18:00:00Z") },
+    );
+    expect(first.persisted).toBe(true);
+
+    // Simulate a crash leaving a torn partial JSONL line with no trailing newline.
+    writeFileSync(logPath, readFileSync(logPath, "utf8") + '{"schema_version":1,"non_grading":true,"summary":"torn', "utf8");
+
+    // Read/summarize tolerates the torn tail without throwing and counts it as malformed.
+    const mid = summarizeHarnessIssues(logPath);
+    expect(mid.total_reports).toBe(1);
+    expect(mid.malformed_lines).toBe(1);
+    expect(mid.issues[0]!.sample_summary).toBe("rg binary missing in sandbox");
+
+    // Appending the next healthy record inserts a newline separator so the torn tail never corrupts the new record.
+    const second = appendHarnessIssue(
+      logPath,
+      { category: "permissions", summary: "workspace cache read-only" },
+      { now: new Date("2026-12-09T18:01:00Z") },
+    );
+    expect(second.persisted).toBe(true);
+
+    const after = summarizeHarnessIssues(logPath);
+    expect(after.total_reports).toBe(2);
+    expect(after.unique_issues).toBe(2);
+    expect(after.malformed_lines).toBe(1);
+    expect(after.issues.map((i) => i.category).sort()).toEqual(["permissions", "tool"]);
+
+    // Negative direction: appending to a clean newline-terminated file adds zero blank lines or malformed counts.
+    const cleanPath = join(dir, "clean", "harness-issues.jsonl");
+    appendHarnessIssue(cleanPath, { category: "timeout", summary: "first clean record" });
+    appendHarnessIssue(cleanPath, { category: "timeout", summary: "second clean record" });
+    const rawClean = readFileSync(cleanPath, "utf8");
+    expect(rawClean.endsWith("\n")).toBe(true);
+    expect(rawClean.split("\n").filter((l) => l.length > 0)).toHaveLength(2);
+    const cleanSummary = summarizeHarnessIssues(cleanPath);
+    expect(cleanSummary.total_reports).toBe(2);
+    expect(cleanSummary.malformed_lines).toBe(0);
+  });
+});

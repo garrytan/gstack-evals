@@ -1367,5 +1367,111 @@ describe("decoupled per-session allowance, per-model caps, and allowance_stop se
     expect(serialized).not.toContain("not-a-hex-digest");
     expect(serialized).not.toContain("unrecognized-prefix");
   });
+
+  test("scrubStopTasks scrubs path- and slug-embedded task IDs without corrupting superstrings", async () => {
+    const tasks = ["a1", "a10", "u3", "u4", "u5", "u6", "u7", "u8", "u9", "u10", "u11", "u12"];
+    const s = await opened({
+      config: {
+        dev_slice: { tasks, task_digests: tasks.map((_, i) => hex(900 + i, 64)) },
+        runner: { ...loopConfig().runner, units: tasks } as LoopConfig["runner"],
+      },
+    });
+    const origRunner = s.deps.runner!;
+    s.deps.runner = (c) => {
+      const inner = origRunner(c);
+      return {
+        ...inner,
+        async run() {
+          throw new Error("failed reading sessions/claude__candidate__a1__t1/unit.json and /work/a10/a1/log with token a100");
+        },
+      };
+    };
+    expect(await runTry(s.loop, { skill_sha: BASE, plan: "noise|floor|keep if delta > noise" }, s.deps)).toBe(2);
+    const msg = String(s.rows().at(-1)!.message);
+    expect(msg).toContain("__" + opaqueTaskToken("a1") + "__");
+    expect(msg).toContain("/" + opaqueTaskToken("a10") + "/" + opaqueTaskToken("a1") + "/");
+    // Superstring a100 must NOT be corrupted by scrubbing a1 or a10.
+    expect(msg).toContain("token a100");
+  });
+
+  test("custom prepare_argv L1 loop binds runTry preflight to prepared run/proxy.json before launch.sh (both directions)", async () => {
+    const l1 = {
+      kind: "l1" as const,
+      task_set: "x",
+      timeout_s: 3600,
+      evals_sha: hex(2),
+      prepare_argv: ["bun", "custom-prepare.ts"],
+      table_config: "l1/table.json",
+      arm_map: { candidate: "a", best: "b", none: "none" },
+      vm_usd_per_hour: 0.5,
+      vm_reserve_hours: 2,
+    };
+    const customProxy = {
+      routes: { openrouter: { base_url: "https://openrouter.ai/api", key_env: "OPENROUTER_API_KEY", auth: "bearer" } },
+      models: { "claude-opus-5-5": { route: "openrouter", upstream_model: "anthropic/claude-opus-5-5" } },
+    };
+
+    // Direction 1 (fail closed): pre-try default Anthropic probe passes, but custom prepare_argv writes OpenRouter run/proxy.json
+    // whose live probe returns 401 -> runTry exits 2 with E_PROVIDER_PREFLIGHT and launch.sh NEVER runs.
+    const sFail = await opened({ config: { runner: l1, exposure: { kind: "harness", min_rate: 0.5 } } });
+    mkdirSync(join(sFail.dir, "l1"), { recursive: true });
+    writeFileSync(join(sFail.dir, "l1", "table.json"), JSON.stringify({ jobs: [{ dir: "{run}/pulled/jobs" }], sessions: ["{run}/pulled/out/proxy-sessions.jsonl"] }));
+    let failLaunches = 0;
+    sFail.deps.preflightFetch = async (url, init) => {
+      if (String(url).includes("openrouter.ai")) return new Response('{"error":"unauthorized"}', { status: 401 });
+      return mockOkPreflightFetch(url, init);
+    };
+    sFail.deps.runner = (c) => l1Runner(c as never, {
+      root: sFail.dir,
+      portTaken: () => false,
+      checkout: () => ({ head: hex(2), dirty: false }),
+      exec: async (argv, o) => {
+        if (argv[1] === "custom-prepare.ts") {
+          const reqObj = JSON.parse(readFileSync(o.env.WORKBENCH_REQUEST!, "utf8")) as { run: string };
+          mkdirSync(reqObj.run, { recursive: true });
+          writeFileSync(join(reqObj.run, "proxy.json"), JSON.stringify(customProxy));
+          return 0;
+        }
+        if (argv.some((a) => a.endsWith("launch.sh"))) failLaunches++;
+        return 0;
+      },
+    });
+    expect(await runTry(sFail.loop, { skill_sha: BASE, plan: "noise|floor|keep if delta > noise" }, sFail.deps)).toBe(2);
+    expect(failLaunches).toBe(0);
+    expect(sFail.err.at(-1)).toMatch(/^E_PROVIDER_PREFLIGHT /);
+    expect(sFail.rows().at(-1)).toMatchObject({ kind: "incomplete", code: "E_PROVIDER_PREFLIGHT" });
+
+    // Direction 2 (pass): when OpenRouter probe succeeds for prepared run/proxy.json, launch.sh runs cleanly.
+    const sOk = await opened({ config: { runner: l1, exposure: { kind: "harness", min_rate: 0.5 } } });
+    mkdirSync(join(sOk.dir, "l1"), { recursive: true });
+    writeFileSync(join(sOk.dir, "l1", "table.json"), JSON.stringify({ jobs: [{ dir: "{run}/pulled/jobs" }], sessions: ["{run}/pulled/out/proxy-sessions.jsonl"] }));
+    let okLaunches = 0;
+    const probedUrls: string[] = [];
+    sOk.deps.preflightFetch = async (url, init) => {
+      probedUrls.push(String(url));
+      return mockOkPreflightFetch(url, init);
+    };
+    sOk.deps.runner = (c) => l1Runner(c as never, {
+      root: sOk.dir,
+      portTaken: () => false,
+      checkout: () => ({ head: hex(2), dirty: false }),
+      exec: async (argv, o) => {
+        if (argv[1] === "custom-prepare.ts") {
+          const reqObj = JSON.parse(readFileSync(o.env.WORKBENCH_REQUEST!, "utf8")) as { run: string };
+          mkdirSync(reqObj.run, { recursive: true });
+          writeFileSync(join(reqObj.run, "proxy.json"), JSON.stringify(customProxy));
+          return 0;
+        }
+        if (argv.some((a) => a.endsWith("launch.sh"))) {
+          okLaunches++;
+          return 1; // stop after proving launch.sh was reached
+        }
+        return 0;
+      },
+    });
+    await runTry(sOk.loop, { skill_sha: BASE, plan: "noise|floor|keep if delta > noise" }, sOk.deps);
+    expect(okLaunches).toBe(1);
+    expect(probedUrls.some((u) => u.includes("openrouter.ai"))).toBe(true);
+  });
 });
 

@@ -2,7 +2,7 @@
 // Strictly for new workbench and Stage-0 harnesses: never wire into frozen laneb_agent.py or TASK_SETUP pins.
 // All diagnostic records stay under a dedicated non-grading diagnostics path and are never used as grading inputs.
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { scrubSecrets } from "../skill-eval/verdict/error-record.ts";
 
@@ -76,13 +76,105 @@ const EXTRA_SECRET_PATTERNS: readonly [RegExp, string][] = [
   [/\bglpat-[A-Za-z0-9_-]{16,}\b/g, "[scrubbed]"],
   [/\bhf_[A-Za-z0-9]{20,}\b/g, "[scrubbed]"],
   [/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, "[scrubbed]"],
-  [/(?<![a-z0-9+.-])([a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+):([^/\s@]+)@/gi, "$1[scrubbed]:[scrubbed]@"],
 ];
 
 const SENSITIVE_KEY_RE =
   /(?:^|[_-])(?:api[_-]?key|access[_-]?key|secret[_-]?key|private[_-]?key|auth(?:orization)?|token|secret|password|passwd|cookie|session[_-]?id)$/i;
 const COOKIE_KEY_RE = /(?:^|[_-])cookie$/i;
-const AUTH_SCHEME_RE = /^(?:Bearer|Basic|Token)[ \t]+/i;
+const AUTH_SCHEME_RE = /^(?:Bearer|Basic|Token)[ \t]/i;
+const REDACTED_PLACEHOLDER_RE = /^\[(?:scrubbed(?: [A-Z][A-Z0-9_]*)?|REDACTED_(?:PRIVATE_KEY|FILE_CONTENT))\]/;
+
+function isAsciiLetter(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isUrlSchemeChar(code: number): boolean {
+  return (
+    isAsciiLetter(code) ||
+    (code >= 48 && code <= 57) || // 0-9
+    code === 43 || // +
+    code === 45 || // -
+    code === 46 // .
+  );
+}
+
+/**
+ * Strictly O(N) single-pass scanner that redacts URL userinfo credentials, including
+ * password-only URLs (redis://:pw@host) and schemes preceded by digits or signs (2https://user:pw@host).
+ */
+function redactUrlCredentials(input: string): string {
+  const len = input.length;
+  let out = "";
+  let cursor = 0;
+  let scanFloor = 0;
+  let pos = 0;
+
+  while (pos < len) {
+    const sep = input.indexOf("://", pos);
+    if (sep === -1) break;
+
+    let runStart = sep;
+    while (runStart > scanFloor && isUrlSchemeChar(input.charCodeAt(runStart - 1))) {
+      runStart -= 1;
+    }
+    let schemeStart = runStart;
+    while (schemeStart < sep && !isAsciiLetter(input.charCodeAt(schemeStart))) {
+      schemeStart += 1;
+    }
+    if (schemeStart >= sep) {
+      pos = sep + 3;
+      continue;
+    }
+
+    const authStart = sep + 3;
+    let i = authStart;
+    let colonIdx = -1;
+    let atIdx = -1;
+    while (i < len) {
+      const c = input[i]!;
+      if (
+        c === "/" ||
+        c === "?" ||
+        c === "#" ||
+        c === " " ||
+        c === "\t" ||
+        c === "\n" ||
+        c === "\r" ||
+        c === "\v" ||
+        c === "\f" ||
+        c === '"' ||
+        c === "'" ||
+        c === "<" ||
+        c === ">" ||
+        c === "," ||
+        c === ";" ||
+        c === ")" ||
+        c === "]" ||
+        c === "}"
+      ) {
+        break;
+      }
+      if (c === "@") {
+        atIdx = i;
+      } else if (c === ":" && colonIdx === -1) {
+        colonIdx = i;
+      }
+      i += 1;
+    }
+
+    if (atIdx !== -1 && colonIdx !== -1 && colonIdx < atIdx && atIdx > colonIdx + 1) {
+      const replacement = colonIdx === authStart ? ":[scrubbed]" : "[scrubbed]:[scrubbed]";
+      out += input.slice(cursor, authStart) + replacement;
+      cursor = atIdx;
+      pos = atIdx + 1;
+      scanFloor = atIdx + 1;
+    } else {
+      pos = sep + 3;
+    }
+  }
+
+  return cursor === 0 ? input : out + input.slice(cursor);
+}
 
 function isKeyChar(code: number): boolean {
   return (
@@ -119,7 +211,9 @@ function redactCredentialAssignments(input: string): string {
     while (kEnd > scanFloor && (input[kEnd - 1] === " " || input[kEnd - 1] === "\t")) {
       kEnd -= 1;
     }
+    let keyQuoted = false;
     if (kEnd > scanFloor && (input[kEnd - 1] === '"' || input[kEnd - 1] === "'")) {
+      keyQuoted = true;
       kEnd -= 1;
       if (kEnd > scanFloor && input[kEnd - 1] === "\\") kEnd -= 1;
     }
@@ -153,6 +247,24 @@ function redactCredentialAssignments(input: string): string {
     if (valStart >= len || input[valStart] === "\n") {
       pos = valStart;
       scanFloor = valStart;
+      continue;
+    }
+
+    // Full HTTP Cookie / Set-Cookie header value: scrub through end-of-line so RFC 6265 quoted values and JSON cookies never leak past the first quote.
+    if (ch === ":" && !keyQuoted && COOKIE_KEY_RE.test(keyName)) {
+      let i = valStart;
+      while (i < len && input[i] !== "\n" && input[i] !== "\r") {
+        i += 1;
+      }
+      while (i > valStart && (input[i - 1] === " " || input[i - 1] === "\t")) {
+        i -= 1;
+      }
+      if (i > valStart) {
+        out += input.slice(cursor, valStart) + "[scrubbed]";
+        cursor = i;
+      }
+      pos = i;
+      scanFloor = i;
       continue;
     }
 
@@ -204,12 +316,9 @@ function redactCredentialAssignments(input: string): string {
       continue;
     }
 
-    // Full HTTP Cookie / Set-Cookie header value (multiple semicolon-separated cookies until line/struct end).
     if (ch === ":" && COOKIE_KEY_RE.test(keyName)) {
       let i = valStart;
-      while (i < len) {
-        const c = input[i]!;
-        if (c === "\n" || c === "\r" || c === '"' || c === "'" || c === "}" || c === "]") break;
+      while (i < len && input[i] !== "\n" && input[i] !== "\r") {
         i += 1;
       }
       while (i > valStart && (input[i - 1] === " " || input[i - 1] === "\t")) {
@@ -224,28 +333,50 @@ function redactCredentialAssignments(input: string): string {
       continue;
     }
 
-    // Unquoted value: skip optional auth scheme prefix, consume until delimiter or newline (keeping backslashes).
+    // Already-redacted exact placeholder token from an earlier pass: skip intact without spoofing risk.
+    const existingPlaceholder = input[valStart] === "[" ? REDACTED_PLACEHOLDER_RE.exec(input.slice(valStart, valStart + 64)) : null;
+    if (existingPlaceholder) {
+      const end = valStart + existingPlaceholder[0].length;
+      pos = end;
+      scanFloor = end;
+      continue;
+    }
+
+    // Unquoted value: probe auth scheme prefix and skip arbitrary horizontal whitespace before the token.
     let scan = valStart;
-    const scheme = AUTH_SCHEME_RE.exec(input.slice(scan, scan + 16));
-    if (scheme) scan += scheme[0].length;
-    let i = scan;
-    while (i < len) {
-      const c = input[i]!;
-      if (
-        c === " " ||
-        c === "\t" ||
-        c === "\n" ||
-        c === "\r" ||
-        c === '"' ||
-        c === "'" ||
-        c === "," ||
-        c === ";" ||
-        c === "}" ||
-        c === "]"
-      ) {
-        break;
+    const scheme = AUTH_SCHEME_RE.exec(input.slice(scan, scan + 7));
+    if (scheme) {
+      scan += scheme[0].length;
+      while (scan < len && (input[scan] === " " || input[scan] === "\t")) {
+        scan += 1;
       }
-      i += 1;
+    }
+    let i = scan;
+    let matchedPlaceholder = false;
+    const schemePlaceholder = input[scan] === "[" ? REDACTED_PLACEHOLDER_RE.exec(input.slice(scan, scan + 64)) : null;
+    if (schemePlaceholder) {
+      i = scan + schemePlaceholder[0].length;
+      matchedPlaceholder = true;
+    }
+    if (!matchedPlaceholder) {
+      while (i < len) {
+        const c = input[i]!;
+        if (
+          c === " " ||
+          c === "\t" ||
+          c === "\n" ||
+          c === "\r" ||
+          c === '"' ||
+          c === "'" ||
+          c === "," ||
+          c === ";" ||
+          c === "}" ||
+          c === "]"
+        ) {
+          break;
+        }
+        i += 1;
+      }
     }
     if (i > scan) {
       out += input.slice(cursor, valStart) + "[scrubbed]";
@@ -253,8 +384,8 @@ function redactCredentialAssignments(input: string): string {
       pos = i;
       scanFloor = i;
     } else {
-      pos = valStart;
-      scanFloor = valStart;
+      pos = scan;
+      scanFloor = scan;
     }
   }
 
@@ -296,6 +427,11 @@ export function redactDiagnosticText(raw: string, opts: RedactOptions): { text: 
     out = envScrubbed;
   }
   for (const [pattern, replacement] of EXTRA_SECRET_PATTERNS) apply(pattern, replacement);
+  const urlScrubbed = redactUrlCredentials(out);
+  if (urlScrubbed !== out) {
+    redacted = true;
+    out = urlScrubbed;
+  }
   const credScrubbed = redactCredentialAssignments(out);
   if (credScrubbed !== out) {
     redacted = true;
@@ -466,7 +602,21 @@ export function appendHarnessIssue(
   }
   try {
     mkdirSync(dirname(logPath), { recursive: true });
-    appendFileSync(logPath, JSON.stringify(prepared.record) + "\n", "utf8");
+    let prefix = "";
+    if (existsSync(logPath)) {
+      const st = statSync(logPath);
+      if (st.size > 0) {
+        const fd = openSync(logPath, "r");
+        try {
+          const tail = Buffer.alloc(1);
+          readSync(fd, tail, 0, 1, st.size - 1);
+          if (tail[0] !== 0x0a) prefix = "\n";
+        } finally {
+          closeSync(fd);
+        }
+      }
+    }
+    appendFileSync(logPath, prefix + JSON.stringify(prepared.record) + "\n", "utf8");
     return { ...prepared, persisted: true };
   } catch (err) {
     const code =

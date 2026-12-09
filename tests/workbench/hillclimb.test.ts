@@ -2986,5 +2986,94 @@ describe("immutable grader lock verification (gstack-eval-plan verify-grader, R1
     expect(capSteps).toEqual(["smoke-claude", "grid-claude-none", "grid-claude-best"]);
     expect(stopped.budget!.spentUsd).toBeLessThanOrEqual(150);
     expect(stopped.budget!.activeReservedUsd).toBe(0);
+
+    // 4. Try 0 preflight ordering: over-budget refusal happens under budget lock BEFORE any live preflight fetch,
+    // and when under budget a preflight failure releases the reservation cleanly without running the runner.
+    const orderLoop = mkLoop("hc-preflight-order");
+    recordApproval(record, {
+      action: "init",
+      item: orderLoop.ledger.item,
+      cap_micros: 300_000_000,
+      quotes: [orderLoop.approval],
+      admission: "warn",
+    });
+    const orderPath = join(dir, "preflight-order.json");
+    writeFileSync(orderPath, JSON.stringify(orderLoop));
+    let probeCalls = 0;
+    let runnerCalls = 0;
+    const orderRunner: ArmRunner = {
+      ...makeFakeRunner(1_000_000),
+      async run(req: ArmRequest): Promise<ArmSession[]> {
+        runnerCalls++;
+        return makeFakeRunner(1_000_000).run(req);
+      },
+    };
+    const orderErr: string[] = [];
+    const orderDeps: LoopDeps = {
+      ...baseDeps(orderRunner, orderErr),
+      preflightFetch: async (url, init) => {
+        probeCalls++;
+        return mockOkPreflightFetch(url, init);
+      },
+    };
+    expect(openLoop(orderPath, join(dir, "loops"), orderDeps)).toBe(0);
+    const orderDir = join(dir, "loops", orderLoop.skill.name, orderLoop.loop_id);
+    const orderBudgetPath = join(orderDir, "hillclimb-budget.json");
+
+    // Direction A: overnight budget already exhausted ($145/$150 spent) -> refuses BEFORE any live preflight probe!
+    writeFileSync(
+      orderBudgetPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        capUsd: 150,
+        spentUsd: 145,
+        activeReservedUsd: 0,
+        reservations: {},
+        settledSteps: { "prior-step": 145 },
+        updatedAt: "2026-12-09T00:00:00.000Z",
+      }),
+    );
+    const overBudget = await runHillclimbTry(
+      orderDir,
+      { tryArgs: { skill_sha: BASE_SHA, plan: "noise|floor|keep if delta > noise" }, holdoutLock: split.lock },
+      orderDeps,
+    );
+    expect(overBudget.exit).toBe(2);
+    expect(overBudget.error).toContain("overnight cap");
+    expect(probeCalls).toBe(0);
+    expect(runnerCalls).toBe(0);
+
+    // Direction B: under budget ($0 spent), but live preflight returns 401 -> probe runs once, fails closed,
+    // releases reservation back to $0 activeReservedUsd, and never enters runner.run.
+    writeFileSync(
+      orderBudgetPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        capUsd: 150,
+        spentUsd: 0,
+        activeReservedUsd: 0,
+        reservations: {},
+        settledSteps: {},
+        updatedAt: "2026-12-09T00:00:00.000Z",
+      }),
+    );
+    const failPreflightDeps: LoopDeps = {
+      ...orderDeps,
+      preflightFetch: async () => {
+        probeCalls++;
+        return new Response('{"error":"bad key"}', { status: 401 });
+      },
+    };
+    const pfFail = await runHillclimbTry(
+      orderDir,
+      { tryArgs: { skill_sha: BASE_SHA, plan: "noise|floor|keep if delta > noise" }, holdoutLock: split.lock },
+      failPreflightDeps,
+    );
+    expect(pfFail.exit).toBe(2);
+    expect(pfFail.error).toContain("E_PROVIDER_PREFLIGHT");
+    expect(probeCalls).toBeGreaterThan(0);
+    expect(runnerCalls).toBe(0);
+    expect(pfFail.budget!.activeReservedUsd).toBe(0);
+    expect(Object.keys(pfFail.budget!.reservations ?? {})).toEqual([]);
   });
 });
