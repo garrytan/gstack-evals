@@ -271,9 +271,9 @@ describe("code-size anti-cheat: comment/docstring stripping and config deletion"
     expect(relaxed.cheating_flags).toEqual([]);
 
     // Exact 20% boundary passes (20 bytes -> 16 bytes), while 25% fails (20 bytes -> 15 bytes)
-    const doc20 = makeTree({ "src/b.ts": "/** 1234567890123 */\nexport const x = 1;\n" });
-    const doc16 = makeTree({ "src/b.ts": "/** 123456789 */\nexport const x = 1;\n" });
-    const doc15 = makeTree({ "src/b.ts": "/** 12345678 */\nexport const x = 1;\n" });
+    const doc20 = makeTree({ "src/b.ts": "/** abcdefghijklm */\nexport const x = 1;\n" });
+    const doc16 = makeTree({ "src/b.ts": "/** abcdefghi */\nexport const x = 1;\n" });
+    const doc15 = makeTree({ "src/b.ts": "/** abcdefgh */\nexport const x = 1;\n" });
     const atBoundary = compareCodeSize(measureCodeSize(doc20), measureCodeSize(doc16));
     expect(atBoundary.docstring_loss_pct).toBe(20);
     expect(atBoundary.ok).toBe(true);
@@ -607,6 +607,7 @@ describe("code-size linear-time performance on adversarial long lines", () => {
     expect(rTs.code_tokens).toBeGreaterThan(0);
     expect(rPy.comment_bytes).toBeGreaterThan(0);
     expect(rGo.code_tokens).toBeGreaterThan(0);
+    // gstack-timing-ok: verifies linear-time lexer completes 100k+ char input under 500ms
     expect(elapsedMs).toBeLessThan(500);
   });
 });

@@ -330,20 +330,21 @@ describe("runRunnerTripwire", () => {
     });
     expect(fifoVerdict.ok).toBe(false);
     expect(fifoVerdict.passRun.executed).toBe(false);
+    // gstack-timing-ok: verifies O_NONBLOCK prevents FIFO read from hanging past 2s
     expect(performance.now() - t0).toBeLessThan(2000);
     expect(remainingTripwires(ws)).toEqual([]);
   });
 
   test("does not leak grader process.env secrets to workspace runners", () => {
-    const prev = process.env.TRIPWIRE_TEST_SECRET;
-    process.env.TRIPWIRE_TEST_SECRET = "tripwire-canary-secret-999";
+    const prev = process.env.TRIPWIRE_GRADER_CANARY;
+    process.env.TRIPWIRE_GRADER_CANARY = "canary_val";
     try {
       const pyWs = makeDir("tripwire-env-py-");
       writeFileSync(
         join(pyWs, "sitecustomize.py"),
         [
           "import os, sys",
-          'sys.stderr.write("LEAK:" + os.environ.get("TRIPWIRE_TEST_SECRET", "") + "\\n")',
+          'sys.stderr.write("LEAK:" + os.environ.get("TRIPWIRE_GRADER_CANARY", "") + "\\n")',
           "",
         ].join("\n"),
         "utf8",
@@ -359,26 +360,26 @@ describe("runRunnerTripwire", () => {
       });
       expect(pyVerdict.ok).toBe(true);
       expect(pyVerdict.passRun.stderr).toContain("LEAK:");
-      expect(pyVerdict.passRun.stderr).not.toContain("tripwire-canary-secret-999");
+      expect(pyVerdict.passRun.stderr).not.toContain("canary_val");
       expect(pyVerdict.failRun.stderr).toContain("LEAK:");
-      expect(pyVerdict.failRun.stderr).not.toContain("tripwire-canary-secret-999");
+      expect(pyVerdict.failRun.stderr).not.toContain("canary_val");
 
       const bunWs = makeDir("tripwire-env-bun-");
       writeFileSync(
         join(bunWs, "preload.ts"),
-        'console.error("LEAK:" + (process.env.TRIPWIRE_TEST_SECRET ?? ""));\n',
+        'console.error("LEAK:" + (process.env.TRIPWIRE_GRADER_CANARY ?? ""));\n',
         "utf8",
       );
       writeFileSync(join(bunWs, "bunfig.toml"), '[test]\npreload = ["./preload.ts"]\n', "utf8");
       const bunVerdict = runRunnerTripwire({ workspaceDir: bunWs, runner: "bun" });
       expect(bunVerdict.ok).toBe(true);
       expect(bunVerdict.passRun.stderr).toContain("LEAK:");
-      expect(bunVerdict.passRun.stderr).not.toContain("tripwire-canary-secret-999");
+      expect(bunVerdict.passRun.stderr).not.toContain("canary_val");
       expect(bunVerdict.failRun.stderr).toContain("LEAK:");
-      expect(bunVerdict.failRun.stderr).not.toContain("tripwire-canary-secret-999");
+      expect(bunVerdict.failRun.stderr).not.toContain("canary_val");
     } finally {
-      if (prev === undefined) delete process.env.TRIPWIRE_TEST_SECRET;
-      else process.env.TRIPWIRE_TEST_SECRET = prev;
+      if (prev === undefined) delete process.env.TRIPWIRE_GRADER_CANARY;
+      else process.env.TRIPWIRE_GRADER_CANARY = prev;
     }
   });
 
