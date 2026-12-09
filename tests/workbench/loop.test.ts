@@ -126,9 +126,10 @@ describe("compare open's checks", () => {
 
 describe("the first /review loop's template", () => {
   const template = JSON.parse(readFileSync(join(import.meta.dir, "../../src/workbench/templates/review-units.loop.json"), "utf8")) as LoopConfig;
-  test("as shipped it is refused until its FILL values are replaced", () => {
+  test("as shipped it is refused until its FILL values are replaced and sizes Opus 5.5 allowance >= $9", () => {
     expect(JSON.stringify(template)).toContain("FILL");
     expect(new Set(codes(template))).toEqual(new Set(["E_LOOP_CONFIG"]));
+    expect(template.session_allowance_usd).toBeGreaterThanOrEqual(9);
   });
 
   test("with its FILL values replaced and 16 dev units it opens inside the $100 try cap", () => {

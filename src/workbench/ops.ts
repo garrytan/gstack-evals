@@ -176,7 +176,11 @@ export function openLoop(configPath: string, root: string, deps: LoopDeps): numb
       if (frozen.try_worst_micros > capMicros) {
         return fail(deps, "E_HILLCLIMB_GUARD", "try worst case " + usd(frozen.try_worst_micros) + " exceeds hillclimb overnight cap $" + policy.overnight_cap_usd.toFixed(2));
       }
-      if ((frozen.seeding_worst_micros ?? 0) > capMicros) {
+      if (frozen.baseline_seeding === "per-arm") {
+        if ((frozen.seeding_expected_micros ?? 0) > capMicros) {
+          return fail(deps, "E_HILLCLIMB_GUARD", "baseline seeding expected spend " + usd(frozen.seeding_expected_micros!) + " exceeds hillclimb overnight cap $" + policy.overnight_cap_usd.toFixed(2));
+        }
+      } else if ((frozen.seeding_worst_micros ?? 0) > capMicros) {
         return fail(deps, "E_HILLCLIMB_GUARD", "baseline seeding worst case " + usd(frozen.seeding_worst_micros!) + " exceeds hillclimb overnight cap $" + policy.overnight_cap_usd.toFixed(2));
       }
     } catch (e) {
@@ -430,6 +434,70 @@ function canPromoteCandidateToBest(
   }
 }
 
+export interface LoggedComparison extends Comparison {
+  dropped_count: number;
+}
+
+const HEX_DIGEST = /^[0-9a-f]{12,}$/i;
+
+/**
+ * Replaces raw dropped task IDs and sealed paths with opaque digest tokens before persisting
+ * comparison rows into attempts.jsonl, preserving dropped_count and joint model attribution.
+ */
+export function sanitizeComparisonForLog(
+  comparison: Comparison,
+  opts: {
+    joint: boolean;
+    devSliceDigest: string;
+    taskDigests: ReadonlyMap<string, string>;
+    modelIds?: readonly string[];
+  },
+): LoggedComparison {
+  const tokenOf = (rawTask: string): string => {
+    const known = opts.taskDigests.get(rawTask);
+    const digest =
+      typeof known === "string" && HEX_DIGEST.test(known)
+        ? known.toLowerCase()
+        : createHash("sha256").update(opts.devSliceDigest + " " + rawTask).digest("hex");
+    return "task:" + digest.slice(0, 12);
+  };
+  const knownModels = [...(opts.modelIds ?? [])].sort((a, b) => b.length - a.length);
+  const dropped = comparison.dropped.map((entry) => {
+    if (opts.joint) {
+      const model = knownModels.find((m) => entry.startsWith(m + " "));
+      if (model !== undefined) return model + " " + tokenOf(entry.slice(model.length + 1));
+    }
+    return tokenOf(entry);
+  });
+  return {
+    ...comparison,
+    dropped,
+    dropped_count: dropped.length,
+  };
+}
+
+function resolveTry0PerArmBudget(
+  budget: OvernightBudgetState,
+  seedingWorstMicros: number,
+  seedingFloorMicros: number,
+  reserveUsd: number,
+): { worstCaseMicros: number; runCapMicros: number } {
+  if (!Number.isFinite(reserveUsd) || reserveUsd < 0) {
+    return { worstCaseMicros: seedingWorstMicros, runCapMicros: seedingWorstMicros };
+  }
+  const capMicros = Math.round(budget.capUsd * 1_000_000);
+  const usedMicros = Math.round(budget.spentUsd * 1_000_000) + Math.round(budget.activeReservedUsd * 1_000_000);
+  const reserveMicros = Math.round(reserveUsd * 1_000_000);
+  const availableMicros = capMicros - usedMicros - reserveMicros;
+  if (seedingWorstMicros <= availableMicros) {
+    return { worstCaseMicros: seedingWorstMicros, runCapMicros: seedingWorstMicros };
+  }
+  if (availableMicros >= seedingFloorMicros) {
+    return { worstCaseMicros: availableMicros, runCapMicros: availableMicros };
+  }
+  return { worstCaseMicros: seedingWorstMicros, runCapMicros: seedingWorstMicros };
+}
+
 async function runTryLocked(
   dir: string,
   a: TryArgs,
@@ -438,6 +506,7 @@ async function runTryLocked(
   hillclimbCapture?: HillclimbTryCapture,
   lockedGrader?: BoundLockedGrader,
   preflightProof?: PreflightGateProof | null,
+  runCapMicros?: number,
 ): Promise<number> {
   const s = load(dir, deps);
   if (typeof s === "number") return s;
@@ -642,9 +711,10 @@ async function runTryLocked(
       const stepDir = join(tryDir, st.label);
       const resolvedTry = resolve(tryDir);
       if (!resolve(stepDir).startsWith(resolvedTry + sep)) throw new Stop("E_LOOP_CONFIG", 2, st.label + " resolves outside " + tryDir);
+      const runLeft = runCapMicros !== undefined ? Math.max(0, runCapMicros - paid) : null;
       const stepBudget = splitGrid
-        ? bucketCap(st.bucket)
-        : Math.min(Math.max(0, tryCapMicros - paid), Math.max(0, bucketCap(st.bucket) - (paidByBucket.get(st.bucket) ?? 0)));
+        ? Math.min(bucketCap(st.bucket), ...(runLeft !== null ? [runLeft] : []))
+        : Math.min(Math.max(0, tryCapMicros - paid), Math.max(0, bucketCap(st.bucket) - (paidByBucket.get(st.bucket) ?? 0)), ...(runLeft !== null ? [runLeft] : []));
       const isGrid = st.label.startsWith("grid");
       const itemStatus = (() => {
         try {
@@ -655,11 +725,17 @@ async function runTryLocked(
       })();
       const itemLeft = itemStatus && itemStatus.cap_micros !== null ? Math.max(0, itemStatus.left_micros) : null;
       const minStepRound = isGrid ? (c.runner.kind === "review-units" ? st.arms.length * allowance : st.models.length * allowance) : 0;
-      if (stepBudget <= overhead || (minStepRound > 0 && stepBudget < overhead + minStepRound)) throw new Stop("CAP_STOP", 10, st.label + " has " + usd(stepBudget) + " left inside the " + usd(tryCapMicros) + " try cap (needs " + usd(overhead + minStepRound) + " minimum), so no round can be admitted");
       const rawStepWorst = worstOf(st);
       const stepFloor = isGrid
         ? (c.runner.kind === "review-units" ? reviewStepHeadroom(st) : Math.max(expectedOf(st), overhead + minStepRound))
         : rawStepWorst;
+      if (runLeft !== null) {
+        const runFloor = isGrid ? Math.min(rawStepWorst, stepFloor) : rawStepWorst;
+        if (runLeft < runFloor) {
+          throw new Stop("CAP_STOP", 10, st.label + " has " + usd(runLeft) + " left inside the " + usd(runCapMicros!) + " overnight run cap (needs " + usd(runFloor) + "), so no lease can be admitted");
+        }
+      }
+      if (stepBudget <= overhead || (minStepRound > 0 && stepBudget < overhead + minStepRound)) throw new Stop("CAP_STOP", 10, st.label + " has " + usd(stepBudget) + " left inside the " + usd(tryCapMicros) + " try cap (needs " + usd(overhead + minStepRound) + " minimum), so no round can be admitted");
       let stepLease = Math.min(rawStepWorst, stepBudget);
       if (isGrid && rawStepWorst > stepBudget && itemLeft !== null && itemLeft < stepLease) {
         if (itemLeft < stepFloor) throw new Stop("CAP_STOP", 10, st.label + " has " + usd(itemLeft) + " left on line item " + c.ledger.item + " (needs " + usd(stepFloor) + " for expected spend and final round headroom), so no lease can be admitted");
@@ -754,11 +830,13 @@ async function runTryLocked(
     stage = "compare";
     const isExposed = (x: ArmSession) => exposed(c.exposure!, x);
     const seed = parseInt(plan.sha256.slice(0, 8), 16);
+    const taskDigests = new Map(c.dev_slice.tasks.map((t, i) => [t, c.dev_slice.task_digests[i]!]));
+    const modelIds = c.models.map((m) => m.id);
     const summarize = (sessions: ArmSession[], label: string) => {
-      const comparison: Comparison = label === "joint" ? compareJoint(sessions, seed) : compare(sessions, seed);
+      const rawComparison: Comparison = label === "joint" ? compareJoint(sessions, seed) : compare(sessions, seed);
       const exposure = Object.fromEntries(roles.map((r) => [r, exposureRate(sessions, r, isExposed)])) as Record<ArmRole, number | null>;
       const none_mean = armMean(sessions, "none");
-      const ruled: Outcome | "noise_floor" = s.next.aa ? "noise_floor" : outcomeOf(plan.rule, comparison, s.noise![label] ?? 0, exposure.candidate, c.exposure!.min_rate);
+      const ruled: Outcome | "noise_floor" = s.next.aa ? "noise_floor" : outcomeOf(plan.rule, rawComparison, s.noise![label] ?? 0, exposure.candidate, c.exposure!.min_rate);
       const noneMissing = roles.includes("none") && (label === "joint" ? c.models.map((m) => m.id) : [label]).some((m) => armMean(sessions.filter((x) => x.model === m), "none") === null || sessions.some((x) => x.model === m && x.arm === "none" && x.value === null));
       const outcome = ruled === "keep" && noneMissing ? "inconclusive" : ruled;
       const outcomeClasses = (arm: ArmRole) => {
@@ -767,6 +845,12 @@ async function runTryLocked(
         return out;
       };
       const hasOutcomeClasses = sessions.some((x) => x.outcome_class !== undefined);
+      const comparison = sanitizeComparisonForLog(rawComparison, {
+        joint: label === "joint",
+        devSliceDigest: frozen.dev_slice_digest,
+        taskDigests,
+        modelIds,
+      });
       return {
         comparison,
         exposure,
@@ -1066,8 +1150,12 @@ export async function runHillclimbTry(
         stepWorstMicros = tryCapMicros;
       }
     }
+    const perArmTry0 =
+      s.next.aa && s.frozen.baseline_seeding === "per-arm" && s.frozen.seeding_worst_micros !== undefined;
+    const seedingFloorMicros = Math.max(s.frozen.try_worst_micros, s.frozen.seeding_expected_micros ?? 0);
+    const reserveUsd = args.reserveUsd ?? 0;
     const stepWorstUsd = stepWorstMicros / 1_000_000;
-    const stepBudget = { worstCaseUsd: stepWorstUsd, reserveUsd: args.reserveUsd ?? 0 };
+    const stepBudget = { worstCaseUsd: stepWorstUsd, reserveUsd };
 
     if (args.tryArgs.dry_run) {
       if (!s.next.aa) {
@@ -1080,7 +1168,15 @@ export async function runHillclimbTry(
           "holdout lock changed mid-run: pinned " + currentBudget.holdoutLockSha256 + ", got " + lock.lock_sha256,
         );
       }
-      assertOvernightBudget(currentBudget, stepBudget);
+      const dryBudget = perArmTry0
+        ? {
+            worstCaseUsd:
+              resolveTry0PerArmBudget(currentBudget, stepWorstMicros, seedingFloorMicros, reserveUsd).worstCaseMicros /
+              1_000_000,
+            reserveUsd,
+          }
+        : stepBudget;
+      assertOvernightBudget(currentBudget, dryBudget);
       const dryExit = await runTryLocked(dir, args.tryArgs, deps, true);
       return { exit: dryExit, stepId, budgetPath, budget: currentBudget };
     }
@@ -1159,6 +1255,7 @@ export async function runHillclimbTry(
         }
         try0Proof = gate.proof;
       }
+      let try0RunCapMicros: number | undefined;
       withBudgetLock(budgetPath, () => {
         const loaded = loadOvernightBudget(budgetPath, templatePolicy.overnight_cap_usd);
         if (loaded.holdoutLockSha256 && loaded.holdoutLockSha256 !== lock.lock_sha256) {
@@ -1185,13 +1282,20 @@ export async function runHillclimbTry(
             ? { graderLockSha256: loaded.graderLockSha256 ?? verifiedGraderLock!.lock_sha256 }
             : {}),
         };
-        const reserved = reserveOvernightStep(pinned, stepId, stepBudget);
+        const try0Resolved = perArmTry0
+          ? resolveTry0PerArmBudget(pinned, stepWorstMicros, seedingFloorMicros, reserveUsd)
+          : { worstCaseMicros: stepWorstMicros, runCapMicros: stepWorstMicros };
+        try0RunCapMicros = try0Resolved.runCapMicros;
+        const reserved = reserveOvernightStep(pinned, stepId, {
+          worstCaseUsd: try0Resolved.worstCaseMicros / 1_000_000,
+          reserveUsd,
+        });
         saveOvernightBudget(budgetPath, reserved);
       });
 
       let tryExit: number;
       try {
-        tryExit = await runTryLocked(dir, args.tryArgs, deps, true, undefined, lockedGrader, try0Proof);
+        tryExit = await runTryLocked(dir, args.tryArgs, deps, true, undefined, lockedGrader, try0Proof, try0RunCapMicros);
       } catch (e) {
         reconcileFailedReservation();
         throw e;

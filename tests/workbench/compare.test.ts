@@ -11,7 +11,7 @@ import { compareCli } from "../../src/runner/compare.ts";
 import { l1Runner, RunnerCapStop, type ArmRequest, type ArmRunner, type ArmSession } from "../../src/workbench/arms.ts";
 import { appendLog, readLog } from "../../src/workbench/log.ts";
 import type { LoopConfig } from "../../src/workbench/loop.ts";
-import { closeLoop, graduate, loopPaths, openLoop, runTry, showLog, type LoopDeps } from "../../src/workbench/ops.ts";
+import { closeLoop, graduate, loopPaths, openLoop, runTry, sanitizeComparisonForLog, showLog, type LoopDeps } from "../../src/workbench/ops.ts";
 import { loopConfig, mockOkPreflightFetch, mockOkPreflightSelftest, STUB_PREFLIGHT_ENV } from "./helpers.ts";
 
 const dirs: string[] = [];
@@ -510,13 +510,19 @@ describe("hardening before try 0 (GST-4282)", () => {
     const config = { models, session_allowance_usd: 1, smoke_session_usd: 0.5, decision: { min_effect: 0.3, sd_conservative: 0.3, keep: "joint" as const } };
     const clean = await afterTryZero({ config });
     expect(await runTry(clean.loop, { skill_sha: GOOD, plan: PLAN }, clean.deps)).toBe(0);
-    expect(clean.rows().at(-1)).toMatchObject({ outcome: "keep", joint: { comparison: { dropped: [] } } });
+    expect(clean.rows().at(-1)).toMatchObject({ outcome: "keep", joint: { comparison: { dropped: [], dropped_count: 0 } } });
     const s = await afterTryZero({ config });
+    const devDigests = (JSON.parse(readFileSync(loopPaths(s.loop).config, "utf8")) as LoopConfig).dev_slice.task_digests;
     s.fake.timeoutCandidate = { model: "claude-fable-5-2", tasks: 3 };
     expect(await runTry(s.loop, { skill_sha: GOOD, plan: PLAN }, s.deps)).toBe(0);
     const row = s.rows().at(-1)!;
-    const joint = (row.joint as { comparison: { dropped: string[]; n_tasks: number } }).comparison;
-    expect(joint.dropped).toEqual(["claude-fable-5-2 t1", "claude-fable-5-2 t2", "claude-fable-5-2 t3"]);
+    const joint = (row.joint as { comparison: { dropped: string[]; dropped_count: number; n_tasks: number } }).comparison;
+    expect(joint.dropped).toEqual([
+      "claude-fable-5-2 task:" + devDigests[0]!.slice(0, 12),
+      "claude-fable-5-2 task:" + devDigests[1]!.slice(0, 12),
+      "claude-fable-5-2 task:" + devDigests[2]!.slice(0, 12),
+    ]);
+    expect(joint.dropped_count).toBe(3);
     expect(joint.n_tasks).toBe(12);
     expect(row.outcome).not.toBe("keep");
   });
@@ -1138,6 +1144,72 @@ describe("decoupled per-session allowance, per-model caps, and allowance_stop se
     s.fake.capStop = undefined;
     expect(await runTry(s.loop, { skill_sha: BAD, plan: PLAN }, s.deps)).toBe(2);
     expect(s.err.at(-1)).toStartWith("E_LOOP_CAPPED");
+  });
+
+  test("comparison.dropped in attempts.jsonl scrubs raw task IDs and sealed paths into opaque digest tokens with dropped_count", async () => {
+    const sealedTasks = Array.from({ length: 12 }, (_, i) => "/sealed/custody/private-repo#" + (700 + i) + "@deadbeef" + String(i).padStart(4, "0"));
+    const taskDigests = sealedTasks.map((t) => createHash("sha256").update("sealed-body:" + t).digest("hex"));
+    const s = await afterTryZero({
+      config: {
+        dev_slice: { tasks: sealedTasks, task_digests: taskDigests },
+        models: [{ id: "claude-opus-5-5", host: "claude" }, { id: "claude-fable-5-2", host: "claude" }],
+        session_allowance_usd: 1,
+        smoke_session_usd: 0.5,
+        decision: { min_effect: 0.3, sd_conservative: 0.3, keep: "joint" },
+      },
+    });
+    s.fake.timeoutCandidate = { model: "claude-fable-5-2", tasks: 2 };
+    expect(await runTry(s.loop, { skill_sha: GOOD, plan: PLAN }, s.deps)).toBe(0);
+    const logText = readFileSync(loopPaths(s.loop).log, "utf8");
+    for (const task of sealedTasks) {
+      expect(logText).not.toContain(task);
+      expect(logText).not.toContain("private-repo#");
+      expect(logText).not.toContain("/sealed/custody");
+    }
+    const row = s.rows().at(-1)!;
+    const fableModel = (row.models as { model: string; comparison: { dropped: string[]; dropped_count: number } }[]).find(
+      (m) => m.model === "claude-fable-5-2",
+    )!;
+    expect(fableModel.comparison.dropped).toEqual([
+      "task:" + taskDigests[0]!.slice(0, 12),
+      "task:" + taskDigests[1]!.slice(0, 12),
+    ]);
+    expect(fableModel.comparison.dropped_count).toBe(2);
+    const joint = (row.joint as { comparison: { dropped: string[]; dropped_count: number } }).comparison;
+    expect(joint.dropped).toEqual([
+      "claude-fable-5-2 task:" + taskDigests[0]!.slice(0, 12),
+      "claude-fable-5-2 task:" + taskDigests[1]!.slice(0, 12),
+    ]);
+    expect(joint.dropped_count).toBe(2);
+
+    // Direct helper check: unknown tasks, malformed digest values, and prefix-overlapping model IDs fail closed.
+    const raw = {
+      n_tasks: 10,
+      dropped: [
+        "claude-opus-5-5-fast /sealed/alpha",
+        "claude-opus-5-5 /sealed/beta",
+        "unrecognized-prefix /sealed/gamma",
+      ],
+      mean_best: 0.5,
+      mean_candidate: 0.6,
+      delta: 0.1,
+      ci95: [-0.1, 0.3] as [number, number],
+      sd_diff: 0.2,
+    };
+    const scrubbed = sanitizeComparisonForLog(raw, {
+      joint: true,
+      devSliceDigest: "a".repeat(64),
+      taskDigests: new Map([["/sealed/alpha", "not-a-hex-digest"]]),
+      modelIds: ["claude-opus-5-5", "claude-opus-5-5-fast"],
+    });
+    expect(scrubbed.dropped_count).toBe(3);
+    expect(scrubbed.dropped[0]).toMatch(/^claude-opus-5-5-fast task:[0-9a-f]{12}$/);
+    expect(scrubbed.dropped[1]).toMatch(/^claude-opus-5-5 task:[0-9a-f]{12}$/);
+    expect(scrubbed.dropped[2]).toMatch(/^task:[0-9a-f]{12}$/);
+    const serialized = JSON.stringify(scrubbed);
+    expect(serialized).not.toContain("/sealed/");
+    expect(serialized).not.toContain("not-a-hex-digest");
+    expect(serialized).not.toContain("unrecognized-prefix");
   });
 });
 

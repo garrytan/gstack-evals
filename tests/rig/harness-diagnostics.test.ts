@@ -1,0 +1,307 @@
+import { afterAll, describe, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  appendHarnessIssue,
+  attachElapsedClock,
+  DIAGNOSTICS_SUBDIR,
+  diagnosticsPath,
+  formatElapsedClock,
+  HARNESS_ISSUE_CATEGORIES,
+  HARNESS_ISSUES_FILENAME,
+  hasElapsedClockFlag,
+  MAX_DETAILS_CHARS,
+  MAX_SUMMARY_CHARS,
+  MAX_TOOL_NAME_CHARS,
+  normalizeIssueSummary,
+  prepareHarnessIssue,
+  readHarnessIssues,
+  redactDiagnosticText,
+  REPORT_HARNESS_ISSUE_ACK,
+  REPORT_HARNESS_ISSUE_TOOL_NAME,
+  REPORT_HARNESS_ISSUE_TOOL_SPEC,
+  SHOW_ELAPSED_CLOCK_FLAG,
+  summarizeHarnessIssues,
+  type ElapsedClockMessage,
+} from "../../src/rig/harness-diagnostics.ts";
+
+const tempDirs: string[] = [];
+const makeTemp = (prefix: string): string => {
+  const dir = mkdtempSync(join(tmpdir(), prefix + "-"));
+  tempDirs.push(dir);
+  return dir;
+};
+
+afterAll(() => {
+  for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
+});
+
+describe("report_harness_issue passive diagnostic channel", () => {
+  test("exports strict tool spec, constant non-interactive ack, and non-grading diagnostics path", () => {
+    expect(REPORT_HARNESS_ISSUE_TOOL_NAME).toBe("report_harness_issue");
+    expect(REPORT_HARNESS_ISSUE_ACK).toBe("Recorded; nobody answers during the run.");
+    expect(REPORT_HARNESS_ISSUE_TOOL_SPEC.name).toBe("report_harness_issue");
+    expect(REPORT_HARNESS_ISSUE_TOOL_SPEC.input_schema.additionalProperties).toBe(false);
+    expect(REPORT_HARNESS_ISSUE_TOOL_SPEC.input_schema.required).toEqual(["category", "summary"]);
+    expect(REPORT_HARNESS_ISSUE_TOOL_SPEC.input_schema.properties.category.enum).toEqual([
+      ...HARNESS_ISSUE_CATEGORIES,
+    ]);
+    expect(diagnosticsPath("/tmp/run-1")).toBe(join("/tmp/run-1", DIAGNOSTICS_SUBDIR, HARNESS_ISSUES_FILENAME));
+  });
+
+  test("appends valid non-grading JSONL records and deduplicates by (category, normalized_summary)", () => {
+    const runDir = makeTemp("harness-diag-happy");
+    const logPath = diagnosticsPath(runDir);
+
+    const r1 = appendHarnessIssue(
+      logPath,
+      {
+        category: "tool",
+        summary: "Cargo binary missing from PATH!",
+        details: "command cargo exited 127 in sandbox",
+        tool_name: "bash",
+        exit_code: 127,
+      },
+      {
+        now: new Date("2026-12-09T10:00:00.000Z"),
+        meta: { session_id: "sess-1", arm: "candidate", model: "claude-opus-5-5", turn: 3 },
+      },
+    );
+    expect(r1.accepted).toBe(true);
+    expect(r1.ack).toBe(REPORT_HARNESS_ISSUE_ACK);
+    expect(r1.record).not.toBeNull();
+    expect(r1.record!.non_grading).toBe(true);
+    expect(r1.record!.redacted).toBe(false);
+    expect(r1.record!.normalized_summary).toBe("cargo binary missing from path");
+    expect(r1.record!.session_id).toBe("sess-1");
+    expect(r1.record!.turn).toBe(3);
+
+    const r2 = appendHarnessIssue(
+      logPath,
+      {
+        category: "TOOL",
+        summary: "  cargo   binary missing from path  ",
+        tool_name: "exec",
+        exit_code: 127,
+      },
+      { now: new Date("2026-12-09T10:05:00.000Z") },
+    );
+    expect(r2.accepted).toBe(true);
+    expect(r2.ack).toBe(REPORT_HARNESS_ISSUE_ACK);
+    expect(r2.record!.dedup_key).toBe(r1.record!.dedup_key);
+
+    const r3 = appendHarnessIssue(
+      logPath,
+      {
+        category: "fixture",
+        summary: "Cargo binary missing from PATH!",
+        exit_code: 1,
+      },
+      { now: new Date("2026-12-09T10:02:00.000Z") },
+    );
+    expect(r3.accepted).toBe(true);
+    expect(r3.record!.dedup_key).not.toBe(r1.record!.dedup_key);
+
+    const summary = summarizeHarnessIssues(logPath);
+    expect(summary.non_grading).toBe(true);
+    expect(summary.total_reports).toBe(3);
+    expect(summary.unique_issues).toBe(2);
+    expect(summary.malformed_lines).toBe(0);
+    expect(summary.by_category).toEqual({ tool: 2, fixture: 1 });
+    expect(summary.issues[0]).toMatchObject({
+      category: "tool",
+      normalized_summary: "cargo binary missing from path",
+      count: 2,
+      first_seen: "2026-12-09T10:00:00.000Z",
+      last_seen: "2026-12-09T10:05:00.000Z",
+      tool_names: ["bash", "exec"],
+      exit_codes: [127],
+    });
+    expect(summary.issues[1]).toMatchObject({
+      category: "fixture",
+      normalized_summary: "cargo binary missing from path",
+      count: 1,
+      exit_codes: [1],
+    });
+  });
+
+  test("redacts provider secrets, env credentials, URL userinfo, PEM keys, code fences, diffs, and long payloads", () => {
+    const fakeAnthropic = "sk-" + "ant-api03-abcdefghijklmnop";
+    const fakeGithub = "ghp_" + "AbCdEf0123456789GhIjKlMn";
+    const fakeAws = "AKIA" + "IOSFODNN7EXAMPLE";
+    const fakeGoogle = "AIza" + "SyD-ExampleKeyValue0123456789abcd";
+    const fakeJwt = "eyJhbGciOiJIUzI1NiJ9" + "." + "eyJzdWIiOiJ0ZXN0In0" + "." + "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV";
+    const fakePem = "-----BEGIN " + "PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0\n-----END " + "PRIVATE KEY-----";
+    const fakeEnvSecret = "ultra-secret-env-val-98765";
+    const env = { CUSTOM_API_KEY: fakeEnvSecret, HARMLESS_VAR: "keep-me" };
+
+    const secretInput = [
+      "auth failed with " + fakeAnthropic,
+      "and " + fakeGithub + " " + fakeAws + " " + fakeGoogle + " " + fakeJwt,
+      "url https://alice:s3cr3tpass@example.com/repo.git DB_PASSWORD=mysecretvalue header authorization: Bearer tok123456789012345 env " + fakeEnvSecret,
+    ].join(" ");
+    const scrubbed = redactDiagnosticText(secretInput, { maxChars: 600, singleLine: true, env });
+    expect(scrubbed.redacted).toBe(true);
+    for (const secret of [fakeAnthropic, fakeGithub, fakeAws, fakeGoogle, fakeJwt, fakeEnvSecret, "s3cr3tpass", "mysecretvalue", "tok123456789012345"]) {
+      expect(scrubbed.text).not.toContain(secret);
+    }
+
+    const pemScrubbed = redactDiagnosticText("key leak: " + fakePem, { maxChars: 300, env });
+    expect(pemScrubbed.redacted).toBe(true);
+    expect(pemScrubbed.text).toContain("[REDACTED_PRIVATE_KEY]");
+    expect(pemScrubbed.text).not.toContain("MIIEvQIBADAN");
+
+    const fencedScrubbed = redactDiagnosticText("saw source:\n```ts\nconst x = 'private-file-body';\n```", { maxChars: 300, env });
+    expect(fencedScrubbed.redacted).toBe(true);
+    expect(fencedScrubbed.text).toContain("[REDACTED_FILE_CONTENT]");
+    expect(fencedScrubbed.text).not.toContain("private-file-body");
+
+    const diffScrubbed = redactDiagnosticText("patch error\ndiff --git a/secret.ts b/secret.ts\n@@ -1,2 +1,2 @@\n-oldSecretLine\n+newSecretLine", { maxChars: 300, env });
+    expect(diffScrubbed.redacted).toBe(true);
+    expect(diffScrubbed.text).toContain("[REDACTED_FILE_CONTENT]");
+    expect(diffScrubbed.text).not.toContain("oldSecretLine");
+
+    const multiLineDump = "line one\nline two\nline three\nline four secret body\nline five";
+    const multiScrubbed = redactDiagnosticText(multiLineDump, { maxChars: 300, env });
+    expect(multiScrubbed.redacted).toBe(true);
+    expect(multiScrubbed.text).toContain("[REDACTED_FILE_CONTENT]");
+    expect(multiScrubbed.text).not.toContain("line four secret body");
+
+    const hugeSummary = "x".repeat(MAX_SUMMARY_CHARS + 100);
+    const hugeDetails = "y".repeat(MAX_DETAILS_CHARS + 100);
+    const hugeTool = "z".repeat(MAX_TOOL_NAME_CHARS + 50);
+    const prepared = prepareHarnessIssue(
+      { category: "environment", summary: hugeSummary, details: hugeDetails, tool_name: hugeTool },
+      { env },
+    );
+    expect(prepared.accepted).toBe(true);
+    expect(prepared.record!.redacted).toBe(true);
+    expect(prepared.record!.summary.length).toBeLessThanOrEqual(MAX_SUMMARY_CHARS);
+    expect(prepared.record!.summary.endsWith("...")).toBe(true);
+    expect(prepared.record!.details!.length).toBeLessThanOrEqual(MAX_DETAILS_CHARS);
+    expect(prepared.record!.details!.endsWith("...")).toBe(true);
+    expect(prepared.record!.tool_name!.length).toBeLessThanOrEqual(MAX_TOOL_NAME_CHARS);
+    expect(prepared.record!.tool_name!.endsWith("...")).toBe(true);
+  });
+
+  test("handles malformed inputs and corrupted JSONL lines gracefully without crashing", () => {
+    const runDir = makeTemp("harness-diag-malformed");
+    const logPath = diagnosticsPath(runDir);
+
+    for (const bad of [null, undefined, "oops", 42, [], {}, { category: "tool" }, { summary: "   " }, { summary: "!!!" }]) {
+      const res = appendHarnessIssue(logPath, bad);
+      expect(res.accepted).toBe(false);
+      expect(res.ack).toBe(REPORT_HARNESS_ISSUE_ACK);
+      expect(res.record).toBeNull();
+    }
+    expect(existsSync(logPath)).toBe(false);
+
+    // Unknown category coerces cleanly to "other"; non-integer exit_code is ignored as null.
+    const coerced = appendHarnessIssue(logPath, {
+      category: "weird-unknown-category",
+      summary: "Sandbox socket timed out",
+      exit_code: 1.5,
+    });
+    expect(coerced.accepted).toBe(true);
+    expect(coerced.record!.category).toBe("other");
+    expect(coerced.record!.exit_code).toBeNull();
+
+    // Corrupted JSONL lines are counted in malformed_lines without breaking reads or summaries.
+    const existing = readFileSync(logPath, "utf8");
+    writeFileSync(logPath, existing + "{not valid json\n{\"schema_version\":99}\n");
+    const read = readHarnessIssues(logPath);
+    expect(read.records).toHaveLength(1);
+    expect(read.malformedLines).toBe(2);
+
+    const summary = summarizeHarnessIssues(logPath);
+    expect(summary.total_reports).toBe(1);
+    expect(summary.unique_issues).toBe(1);
+    expect(summary.malformed_lines).toBe(2);
+    expect(normalizeIssueSummary("  Hello, World! 42  ")).toBe("hello world 42");
+  });
+});
+
+describe("opt-in elapsed-time clock formatter (--show-elapsed-clock)", () => {
+  test("formats elapsed clock exactly with and without budget and rejects invalid inputs", () => {
+    expect(SHOW_ELAPSED_CLOCK_FLAG).toBe("--show-elapsed-clock");
+    expect(formatElapsedClock({ elapsedSeconds: 340, budgetSeconds: 1800 })).toBe("[clock] elapsed 340s / 1800s");
+    expect(formatElapsedClock({ elapsedSeconds: 340.9, budgetSeconds: 1800.7 })).toBe("[clock] elapsed 340s / 1800s");
+    expect(formatElapsedClock({ elapsedSeconds: 0, budgetSeconds: 60 })).toBe("[clock] elapsed 0s / 60s");
+    expect(formatElapsedClock({ elapsedSeconds: 340 })).toBe("[clock] elapsed 340s");
+    expect(formatElapsedClock({ elapsedSeconds: 340, budgetSeconds: null })).toBe("[clock] elapsed 340s");
+
+    expect(() => formatElapsedClock({ elapsedSeconds: -1 })).toThrow(RangeError);
+    expect(() => formatElapsedClock({ elapsedSeconds: Number.NaN })).toThrow(RangeError);
+    expect(() => formatElapsedClock({ elapsedSeconds: 10, budgetSeconds: 0 })).toThrow(RangeError);
+    expect(() => formatElapsedClock({ elapsedSeconds: 10, budgetSeconds: -5 })).toThrow(RangeError);
+
+    expect(hasElapsedClockFlag(["--foo", "--show-elapsed-clock"])).toBe(true);
+    expect(hasElapsedClockFlag(["--foo"])).toBe(false);
+    expect(hasElapsedClockFlag(["--", "--show-elapsed-clock"])).toBe(false);
+  });
+
+  test("appends strictly to the newest user or tool message and guarantees byte-invariant system prefix", () => {
+    const systemPrompt = "You are an automated coding assistant.\nCached prefix line 2.";
+    const messages: ElapsedClockMessage[] = [
+      { role: "system", content: "Secondary system instructions." },
+      { role: "user", content: "Fix the failing parser test." },
+      { role: "assistant", content: "Running tests now." },
+      { role: "tool", content: "exit 1: expected 2, got 3" },
+    ];
+    const snapshotBefore = JSON.stringify({ system: systemPrompt, messages });
+
+    // Opt-in disabled: exact byte-for-byte no-op.
+    const disabled = attachElapsedClock(
+      { system: systemPrompt, messages },
+      { enabled: false, elapsedSeconds: 340, budgetSeconds: 1800 },
+    );
+    expect(disabled.system).toBe(systemPrompt);
+    expect(disabled.messages).toEqual(messages);
+
+    // Opt-in enabled: appends strictly to newest user/tool message (index 3, tool); system and earlier messages byte-identical.
+    const enabled = attachElapsedClock(
+      { system: systemPrompt, messages },
+      { enabled: true, elapsedSeconds: 340, budgetSeconds: 1800 },
+    );
+    expect(enabled.system).toBe(systemPrompt);
+    expect(Buffer.from(enabled.system!, "utf8").equals(Buffer.from(systemPrompt, "utf8"))).toBe(true);
+    expect(enabled.messages[0]).toBe(messages[0]);
+    expect(enabled.messages[1]).toBe(messages[1]);
+    expect(enabled.messages[2]).toBe(messages[2]);
+    expect(enabled.messages[3]!.content).toBe("exit 1: expected 2, got 3\n[clock] elapsed 340s / 1800s");
+    // Input payload and objects were never mutated.
+    expect(JSON.stringify({ system: systemPrompt, messages })).toBe(snapshotBefore);
+
+    // Block-array content on newest user message without a task budget.
+    const blockMessages: ElapsedClockMessage[] = [
+      { role: "system", content: "Frozen system prompt." },
+      { role: "user", content: [{ type: "text", text: "Check build output." }] },
+      { role: "assistant", content: "Checking." },
+    ];
+    const withBlocks = attachElapsedClock(
+      { system: systemPrompt, messages: blockMessages },
+      { enabled: true, elapsedSeconds: 95 },
+    );
+    expect(withBlocks.system).toBe(systemPrompt);
+    expect(withBlocks.messages[0]).toBe(blockMessages[0]);
+    expect(withBlocks.messages[2]).toBe(blockMessages[2]);
+    expect(withBlocks.messages[1]!.content).toEqual([
+      { type: "text", text: "Check build output." },
+      { type: "text", text: "[clock] elapsed 95s" },
+    ]);
+    expect(blockMessages[1]!.content).toEqual([{ type: "text", text: "Check build output." }]);
+
+    // When no user or tool message exists, never mutates system or assistant messages.
+    const systemOnly: ElapsedClockMessage[] = [
+      { role: "system", content: "Frozen system prompt." },
+      { role: "assistant", content: "Ready." },
+    ];
+    const unchanged = attachElapsedClock(
+      { system: systemPrompt, messages: systemOnly },
+      { enabled: true, elapsedSeconds: 120, budgetSeconds: 600 },
+    );
+    expect(unchanged.system).toBe(systemPrompt);
+    expect(unchanged.messages).toEqual(systemOnly);
+  });
+});

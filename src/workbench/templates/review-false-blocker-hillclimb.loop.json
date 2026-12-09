@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "loop_id": "review-false-blocker-hillclimb",
-  "notes": "Guarded single-knob hill-climber template targeting /review false-blocker reduction from the 0.63/PR baseline (wiki/board/2026-12-05-review-5088-heldout-confirmation-results/README.md) toward <=0.20/PR while holding Recall@minP>=0.5, mean cost/PR (+20% guardrail), and p95 latency (+20% guardrail). Active default frontier subjects for new hill-climbing loops are Claude Opus 5.5 (claude-opus-5-5) and Gemini 4 Neon (google/gemini-4-neon, routed through OpenRouter on host claude with OPENROUTER_API_KEY), plus particle-ai/particle-1 as the low-cost primary. This single-model template pins claude-opus-5-5 to match the 0.63/PR baseline inside the $150 overnight cap; to run a Gemini 4 Neon overnight hill-climb under the same $150 cap, set models[0].id to google/gemini-4-neon (host claude) or run Opus 5.5 and Neon in separate $150 loops. Whenever google/gemini-4-neon is an arm under test, any LLM judge or calibration panel must be non-Google (for example claude-opus-5-5 or gpt-6.2-astra; never Google judging Google). GPT-6.2 Sol (gpt-6.2-sol) is retained only for frozen plans or optional explicit Codex-host loops. openLoop validates the hillclimb policy block fail-closed, bare runTry refuses unguarded execution, and runHillclimbTry in src/workbench/ops.ts routes tries through runGuardedHillclimbStep (persistent <=$150 overnight budget, SHA-256 30% holdout lock, single-knob diff guard, and strict multi-metric auto-revert). Budget sizing on 14 dev units (70% dev / 30% locked holdout out of 20 units, MDD 0.225 <= 0.25 at SD 0.30) with baseline_seeding per-arm, per_try_cap_usd $35, session_allowance_usd $3.50, and smoke_session_usd $2.20 (#535 measured $2.22/PR on <=300L candidate PRs and $0.63/PR on none-p1): cold-start try 0 baseline seeding is $112 worst case ($7 smoke + 3 x $35 per-arm grid leases; $96.80 expected) and each steady-state candidate hill-climb step is $35 worst case ($33 expected), so cold-start seeding plus 1 hill-climb step fits at $147 worst case ($129.80 expected) strictly within the $150 overnight cap, and warm-cache runs fit up to 4 steady-state steps ($140 worst case). Cap the underlying ledger item at <=$150 as defense-in-depth and replace every FILL value outside this repository before execution.",
+  "notes": "Guarded single-knob hill-climber template targeting /review false-blocker reduction from the 0.63/PR baseline (wiki/board/2026-12-05-review-5088-heldout-confirmation-results/README.md) toward <=0.20/PR while holding Recall@minP>=0.5, mean cost/PR (+20% guardrail), and p95 latency (+20% guardrail). Active default frontier subjects for new hill-climbing loops are Claude Opus 5.5 (claude-opus-5-5) and Gemini 4 Neon (google/gemini-4-neon, routed through OpenRouter on host claude with OPENROUTER_API_KEY), plus particle-ai/particle-1 as the low-cost primary. This single-model template pins claude-opus-5-5 to match the 0.63/PR baseline inside the $150 overnight cap; to run a Gemini 4 Neon overnight hill-climb under the same $150 cap, set models[0].id to google/gemini-4-neon (host claude) or run Opus 5.5 and Neon in separate $150 loops. Whenever google/gemini-4-neon is an arm under test, any LLM judge or calibration panel must be non-Google (for example claude-opus-5-5 or gpt-6.2-astra; never Google judging Google). GPT-6.2 Sol (gpt-6.2-sol) is retained only for frozen plans or optional explicit Codex-host loops. openLoop validates the hillclimb policy block fail-closed, bare runTry refuses unguarded execution, and runHillclimbTry in src/workbench/ops.ts routes tries through runGuardedHillclimbStep (persistent <=$150 overnight budget, SHA-256 30% holdout lock, single-knob diff guard, and strict multi-metric auto-revert). Budget sizing on 14 dev units (70% dev / 30% locked holdout out of 20 units, MDD 0.225 <= 0.25 at SD 0.30) with baseline_seeding per-arm, per_try_cap_usd $45, session_allowance_usd $9.00, and smoke_session_usd $2.20 (Opus 5.5 reserves $1.09-$1.29 per call with thinking enabled, which clipped >300L sessions at $3.50 and $6.50): cold-start try 0 baseline seeding has a $153 sequential lease sum ($18 smoke + 3 x $45 per-arm grid leases; $96.80 expected) clamped by runHillclimbTry to the $150 overnight cap across sequential steps, and each steady-state candidate hill-climb step is $45 worst case ($33 expected, $39.80 final-round headroom), so cold-start seeding expected spend plus 1 hill-climb step cap fits at $141.80 <= $150, and warm-cache runs fit up to 3 steady-state steps ($135 worst case). Cap the underlying ledger item at <=$150 as defense-in-depth and replace every FILL value outside this repository before execution.",
   "skill": {
     "name": "review",
     "repo": "garrytan/gstack",
@@ -69,8 +69,8 @@
     "min_rate": 0.5
   },
   "trials_per_task": 1,
-  "per_try_cap_usd": 35,
-  "session_allowance_usd": 3.5,
+  "per_try_cap_usd": 45,
+  "session_allowance_usd": 9,
   "smoke_session_usd": 2.2,
   "try_hours": 8,
   "baseline_seeding": "per-arm",
@@ -87,13 +87,14 @@
     "overnight_cap_usd": 150,
     "invocation": "Run via runHillclimbTry in src/workbench/ops.ts (bare compare try / runTry refuses unguarded non-dry-run tries on hillclimb loops).",
     "budget_plan": {
-      "baseline_seeding_worst_usd": 112,
+      "baseline_seeding_worst_usd": 153,
+      "baseline_seeding_capped_usd": 150,
       "baseline_seeding_expected_usd": 96.8,
-      "steady_state_step_cap_usd": 35,
-      "cold_start_plus_one_step_worst_usd": 147,
-      "warm_cache_max_steps_worst": 4,
+      "steady_state_step_cap_usd": 45,
+      "cold_start_expected_plus_one_step_cap_usd": 141.8,
+      "warm_cache_max_steps_worst": 3,
       "overnight_cap_usd": 150,
-      "smoke_session_usd_note": "Configured at $2.20/session (vs $2.22 observed mean) so 15 steady-state sessions ($33 expected) fit the $35 cap; above-average tries cap-stop cleanly rather than exceeding $150."
+      "smoke_session_usd_note": "Opus 5.5 reserves $1.09-$1.29 per call with thinking enabled, so session_allowance_usd is $9.00 (preventing >300L allowance_stop clips seen at $3.50 and $6.50) and per_try_cap_usd is $45.00; smoke_session_usd stays at $2.20 so 15 steady-state sessions ($33 expected, $39.80 final-round headroom) fit inside $45 and runHillclimbTry enforces the $150 overnight cap across try 0 sequential per-arm leases."
     },
     "holdout_fraction": 0.3,
     "split_seed": "FILL: private split seed held outside the repository",
