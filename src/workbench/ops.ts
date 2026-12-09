@@ -263,11 +263,24 @@ export function openLoop(configPath: string, root: string, deps: LoopDeps): numb
   const status = ledgerStatus(deps.record, config.ledger.item)[0];
   if (!status?.cap_micros) return fail(deps, "E_LEDGER_MISSING", "line item " + config.ledger.item + " has no approved cap in " + deps.record + "; the loop's cap is recorded with the owner's words before it opens");
   if (status.run_id !== null && status.run_id !== config.loop_id) return fail(deps, "E_ITEM_BOUND", "line item " + config.ledger.item + " is bound to run " + status.run_id + ", not loop " + config.loop_id);
-  const openNeed = Math.max(frozen.try_worst_micros, frozen.seeding_expected_micros ?? 0);
+  const seedingFloor =
+    frozen.baseline_seeding === "per-arm"
+      ? Math.max(frozen.seeding_expected_micros ?? 0, perArmSeedingAdmissionFloorMicros(config))
+      : (frozen.seeding_expected_micros ?? 0);
+  const openNeed = Math.max(frozen.try_worst_micros, seedingFloor);
   if (status.left_micros < openNeed) {
-    const needDesc = frozen.seeding_expected_micros && openNeed === frozen.seeding_expected_micros
-      ? "try 0's expected baseline-seeding spend " + usd(openNeed) + " (seeding lease sum " + usd(frozen.seeding_worst_micros!) + ", steady-state worst case " + usd(frozen.try_worst_micros) + ")"
-      : "one try's " + usd(frozen.try_worst_micros) + " worst case";
+    const needDesc =
+      frozen.baseline_seeding === "per-arm" && openNeed === seedingFloor
+        ? "try 0's baseline-seeding admission floor " +
+          usd(openNeed) +
+          " (expected " +
+          usd(frozen.seeding_expected_micros!) +
+          ", seeding lease sum " +
+          usd(frozen.seeding_worst_micros!) +
+          ", steady-state worst case " +
+          usd(frozen.try_worst_micros) +
+          ")"
+        : "one try's " + usd(frozen.try_worst_micros) + " worst case";
     return fail(deps, "CAP_STOP", "line item " + config.ledger.item + " has " + usd(status.left_micros) + " left, less than " + needDesc, 10);
   }
   const dir = join(root, config.skill.name, config.loop_id);
@@ -776,6 +789,42 @@ async function runTryLocked(
   const fresh: ArmSession[] = [];
   const files: string[] = [];
   try {
+    if (splitGrid) {
+      let priorExpected = 0;
+      let peakRequired = 0;
+      for (const st of steps) {
+        const isGridStep = st.label.startsWith("grid");
+        const rawW = worstOf(st);
+        const minR = isGridStep ? (c.runner.kind === "review-units" ? st.arms.length * allowance : st.models.length * allowance) : 0;
+        const stFloor = isGridStep
+          ? (c.runner.kind === "review-units" ? reviewStepHeadroom(st) : Math.max(expectedOf(st), overhead + minR))
+          : rawW;
+        const reqFloor = isGridStep ? Math.min(rawW, stFloor) : rawW;
+        peakRequired = Math.max(peakRequired, priorExpected + reqFloor);
+        priorExpected += expectedOf(st);
+      }
+      const initItem = (() => {
+        try {
+          return ledgerStatus(deps.record, c.ledger.item)[0] ?? null;
+        } catch {
+          return null;
+        }
+      })();
+      const initItemLeft = initItem && initItem.cap_micros !== null ? Math.max(0, initItem.left_micros) : null;
+      if (initItemLeft !== null && initItemLeft < peakRequired) {
+        throw new Stop(
+          "CAP_STOP",
+          10,
+          "line item " +
+            c.ledger.item +
+            " has " +
+            usd(initItemLeft) +
+            " left before try 0 starts (needs " +
+            usd(peakRequired) +
+            " for expected per-arm seeding spend plus final-step headroom), so no lease can be admitted",
+        );
+      }
+    }
     for (const st of steps) {
       stage = st.label;
       pastDeadline(st.label);
@@ -853,8 +902,8 @@ async function runTryLocked(
       if (capped.length) throw new Stop("CAP_STOP", 10, st.label + " ended " + capped.length + " session(s) at a cap stop, so the try is incomplete: " + capped.slice(0, 3).map((x) => x.arm + " on " + x.model + " " + opaqueTaskToken(x.task)).join("; "));
       pastDeadline("the end of " + st.label);
       if (st.label.startsWith("smoke")) {
-        const sanitizedSmoke = sessions.map((x) => (x.task === st.tasks[0] ? x : { ...x, task: opaqueTaskToken(x.task) }));
-        const broken = smokeCellProblems(sanitizedSmoke, st.models, st.arms, st.tasks[0]!);
+        const sanitizedSmoke = sessions.map((x) => ({ ...x, task: opaqueTaskToken(x.task) }));
+        const broken = smokeCellProblems(sanitizedSmoke, st.models, st.arms, opaqueTaskToken(st.tasks[0]!));
         if (broken.length) throw new Stop("E_TRY_SMOKE", 2, "the real-model smoke failed, so the grid spends nothing: " + broken.join("; "));
         const unexposed = st.arms.includes("candidate") ? st.models.filter((m) => !sessions.some((x) => x.model === m.id && x.arm === "candidate" && x.task === st.tasks[0] && x.trial === 1 && exposed(c.exposure!, x))) : [];
         if (unexposed.length) throw new Stop("E_TRY_SMOKE", 2, "the candidate's smoke shows no exposure on " + unexposed.map((m) => m.id).join(", ") + " (no session opened the skill and ran its procedure), so the grid spends nothing on a build the model does not use");
@@ -985,9 +1034,23 @@ async function runTryLocked(
     deps.out("try " + s.next.n + ": " + outcome + "; " + models.map((x) => x.model + " delta " + x.comparison.delta.toFixed(3) + (x.comparison.ci95 ? " [" + x.comparison.ci95.map((v) => v.toFixed(3)).join(", ") + "]" : "") + ", candidate exposure " + (x.exposure.candidate ?? "n/a")).join("; ") + "; paid " + usd(paid) + "; row " + row.seq);
     return 0;
   } catch (e) {
-    const stop = e instanceof Stop ? e : e instanceof LedgerError ? new Stop(e.code, e.code === "CAP_STOP" ? 10 : 2, e.message) : new Stop("E_TRY_INCOMPLETE", 2, (e as Error).message ?? String(e));
-    appendLog(paths.log, paths.archive, "incomplete", { try: s.next.n, aa: s.next.aa, skill_sha: a.skill_sha, stage, code: stop.code, message: stop.message, grid_ran: gridRan, paid_micros: paid, leases, wall_s: Math.round((now().getTime() - started.getTime()) / 1000), next_action: a.next_action ?? null }, now());
-    return fail(deps, stop.code, "try " + s.next.n + " is incomplete at " + stage + ": " + stop.message + "; its row is in the log, and a try is never rerun into the same output", stop.exit);
+    const rawStop = e instanceof Stop ? e : e instanceof LedgerError ? new Stop(e.code, e.code === "CAP_STOP" ? 10 : 2, e.message) : new Stop("E_TRY_INCOMPLETE", 2, (e as Error).message ?? String(e));
+    const scrubStopTasks = (msg: string): string => {
+      let scrubbed = msg;
+      const tasksByLen = [...c.dev_slice.tasks].sort((x, y) => y.length - x.length);
+      for (const task of tasksByLen) {
+        if (!scrubbed.includes(task)) continue;
+        const escaped = task.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        scrubbed = scrubbed.replace(
+          new RegExp(`(^|[\\s"'(\\[{,;:=])${escaped}(?=$|[\\s"')\\]}.,;:])`, "g"),
+          (_, prefix: string) => prefix + opaqueTaskToken(task),
+        );
+      }
+      return scrubbed;
+    };
+    const safeMessage = scrubStopTasks(rawStop.message);
+    appendLog(paths.log, paths.archive, "incomplete", { try: s.next.n, aa: s.next.aa, skill_sha: a.skill_sha, stage, code: rawStop.code, message: safeMessage, grid_ran: gridRan, paid_micros: paid, leases, wall_s: Math.round((now().getTime() - started.getTime()) / 1000), next_action: a.next_action ?? null }, now());
+    return fail(deps, rawStop.code, "try " + s.next.n + " is incomplete at " + stage + ": " + safeMessage + "; its row is in the log, and a try is never rerun into the same output", rawStop.exit);
   }
 }
 

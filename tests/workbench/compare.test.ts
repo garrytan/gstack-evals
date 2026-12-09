@@ -1182,8 +1182,42 @@ describe("decoupled per-session allowance, per-model caps, and allowance_stop se
     ]);
     expect(joint.dropped_count).toBe(2);
 
-    // Incomplete attempt logs (missing cell and cap_stop) also scrub raw sealed task IDs into opaqueTaskToken values.
+    // Incomplete attempt logs (unplanned smoke on task 0, missing grid cell, and cap_stop) also scrub raw sealed task IDs.
     s.fake.timeoutCandidate = undefined;
+    const smokeErr = await opened({
+      config: {
+        dev_slice: { tasks: sealedTasks, task_digests: taskDigests },
+        models: [{ id: "claude-opus-5-5", host: "claude" }],
+        session_allowance_usd: 1,
+        smoke_session_usd: 0.5,
+      },
+      fake: {
+        calls: [],
+        onRun: () => {},
+      },
+    });
+    const origRunner = smokeErr.deps.runner!;
+    smokeErr.deps.runner = (c) => {
+      const inner = origRunner(c);
+      return {
+        ...inner,
+        async run(req) {
+          const out = await inner.run(req);
+          if (req.tasks.length === 1 && out[0]) {
+            // Unplanned trial 2 on st.tasks[0]: smokeCellProblems must report opaque token, never raw sealed path.
+            return [...out, { ...out[0], trial: 2 }];
+          }
+          return out;
+        },
+      };
+    };
+    expect(await runTry(smokeErr.loop, { skill_sha: BASE, plan: "noise|floor|keep if delta > noise" }, smokeErr.deps)).toBe(2);
+    const smokeLog = readFileSync(loopPaths(smokeErr.loop).log, "utf8");
+    expect(smokeLog).not.toContain("/sealed/custody");
+    expect(smokeLog).not.toContain("private-repo#");
+    expect(smokeErr.err.join("\n")).not.toContain("/sealed/custody");
+    expect(smokeLog).toContain(opaqueTaskToken(sealedTasks[0]!));
+
     s.fake.dropGrid = true;
     expect(await runTry(s.loop, { skill_sha: BAD, plan: PLAN }, s.deps)).toBe(2);
     s.fake.dropGrid = false;
@@ -1199,6 +1233,42 @@ describe("decoupled per-session allowance, per-model caps, and allowance_stop se
     expect(incompleteRows).toHaveLength(2);
     expect(String(incompleteRows[0]!.message)).toContain("task:");
     expect(String(incompleteRows[1]!.message)).toContain("task:");
+
+    // openLoop also enforces the per-arm seeding admission floor ($103.60) against the ledger line item balance.
+    const floorTasks = Array.from({ length: 14 }, (_, i) => "u" + (i + 1));
+    const floorCfg = loopConfig({
+      loop_id: "per-arm-ledger-floor",
+      ledger: { item: "item-per-arm-ledger-floor" },
+      dev_slice: { tasks: floorTasks, task_digests: floorTasks.map((_, i) => hex(600 + i, 64)) },
+      runner: { ...loopConfig().runner, units: floorTasks } as LoopConfig["runner"],
+      per_try_cap_usd: 45,
+      session_allowance_usd: 9,
+      smoke_session_usd: 2.2,
+      baseline_seeding: "per-arm",
+    });
+    const floorDir = mkdtempSync(join(tmpdir(), "workbench-floor-"));
+    dirs.push(floorDir);
+    const floorRec = join(floorDir, "record");
+    recordApproval(floorRec, { action: "init", item: floorCfg.ledger.item, cap_micros: 96_800_000, quotes: [floorCfg.approval], admission: "warn" });
+    const floorPath = join(floorDir, "loop.json");
+    writeFileSync(floorPath, JSON.stringify(floorCfg));
+    const floorErr: string[] = [];
+    const floorDeps: LoopDeps = {
+      root: floorDir,
+      record: floorRec,
+      ledger: join(floorDir, "ledger.sqlite"),
+      local: () => null,
+      runner: () => fakeRunner({ calls: [] }),
+      out: () => {},
+      err: (line) => floorErr.push(line),
+    };
+    expect(openLoop(floorPath, join(floorDir, "loops"), floorDeps)).toBe(10);
+    expect(floorErr.at(-1)).toContain("CAP_STOP");
+    expect(floorErr.at(-1)).toContain("$103.60");
+    // Raising the item cap to $103.60 admits openLoop cleanly.
+    const floorRecOk = join(floorDir, "record-ok");
+    recordApproval(floorRecOk, { action: "init", item: floorCfg.ledger.item, cap_micros: 103_600_000, quotes: [floorCfg.approval], admission: "warn" });
+    expect(openLoop(floorPath, join(floorDir, "loops-ok"), { ...floorDeps, record: floorRecOk })).toBe(0);
 
     // Direct helper check: unknown tasks, malformed digest values, and prefix-overlapping model IDs fail closed,
     // and deriving from raw task IDs directly avoids index-order mismatches with independently sorted digest arrays.

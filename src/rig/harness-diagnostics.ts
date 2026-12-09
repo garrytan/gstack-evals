@@ -69,8 +69,6 @@ export const REPORT_HARNESS_ISSUE_TOOL_SPEC = {
   },
 } as const;
 
-const CREDENTIAL_KEY = String.raw`(?:(?:\\?["'])?[A-Za-z0-9_-]*[_-]|(?:\\?["'])?\b)(?:api[_-]?key|access[_-]?key|secret[_-]?key|private[_-]?key|auth(?:orization)?|token|secret|password|passwd|cookie|session[_-]?id)\b(?:\\?["'])?\s*[:=]\s*`;
-
 const EXTRA_SECRET_PATTERNS: readonly [RegExp, string][] = [
   [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, "[REDACTED_PRIVATE_KEY]"],
   [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*/g, "[REDACTED_PRIVATE_KEY]"],
@@ -79,21 +77,109 @@ const EXTRA_SECRET_PATTERNS: readonly [RegExp, string][] = [
   [/\bhf_[A-Za-z0-9]{20,}\b/g, "[scrubbed]"],
   [/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, "[scrubbed]"],
   [/([a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+):([^/\s@]+)@/gi, "$1[scrubbed]:[scrubbed]@"],
-  [
-    new RegExp(
-      `(${CREDENTIAL_KEY})(\\\\?["'])(?:(?:Bearer|Basic|Token)\\s+)?(?:(?!\\2)(?:\\\\[^\\n]|[^\\n]))+?(\\2)`,
-      "gi",
-    ),
-    "$1$2[scrubbed]$3",
-  ],
-  [
-    new RegExp(
-      `(${CREDENTIAL_KEY})(?:(?:Bearer|Basic|Token)\\s+)?([^\\s"',;}\\]\\\\]+)`,
-      "gi",
-    ),
-    "$1[scrubbed]",
-  ],
 ];
+
+const ASSIGNMENT_KEY_RE = /(?:\\?["'])?([A-Za-z0-9_-]+)(?:\\?["'])?[ \t]*[:=][ \t]*/g;
+const SENSITIVE_KEY_RE =
+  /(?:^|[_-])(?:api[_-]?key|access[_-]?key|secret[_-]?key|private[_-]?key|auth(?:orization)?|token|secret|password|passwd|cookie|session[_-]?id)$/i;
+const AUTH_SCHEME_RE = /^(?:Bearer|Basic|Token)[ \t]+/i;
+
+/**
+ * Single-pass linear-time scanner that redacts quoted, escaped-JSON, truncated/unclosed quoted,
+ * and unquoted credential assignments (including embedded backslashes) without regex backtracking.
+ */
+function redactCredentialAssignments(input: string): string {
+  ASSIGNMENT_KEY_RE.lastIndex = 0;
+  let out = "";
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = ASSIGNMENT_KEY_RE.exec(input)) !== null) {
+    if (match.index < cursor) continue;
+    const keyName = match[1]!;
+    if (!SENSITIVE_KEY_RE.test(keyName)) continue;
+
+    const valStart = match.index + match[0].length;
+    if (valStart >= input.length) break;
+
+    let quote = "";
+    if (input[valStart] === '"' || input[valStart] === "'") {
+      quote = input[valStart]!;
+    } else if (
+      input[valStart] === "\\" &&
+      valStart + 1 < input.length &&
+      (input[valStart + 1] === '"' || input[valStart + 1] === "'")
+    ) {
+      quote = input.slice(valStart, valStart + 2);
+    }
+
+    if (quote) {
+      const innerStart = valStart + quote.length;
+      let i = innerStart;
+      let closed = false;
+      while (i < input.length && input[i] !== "\n") {
+        if (quote.length === 2) {
+          if (input[i] === "\\" && i + 1 < input.length && input[i + 1] === quote[1]) {
+            closed = true;
+            break;
+          }
+          if (input[i] === "\\" && i + 1 < input.length && input[i + 1] === "\\") {
+            i += 2;
+            continue;
+          }
+          i += 1;
+        } else {
+          if (input[i] === "\\" && i + 1 < input.length && input[i + 1] !== "\n") {
+            i += 2;
+            continue;
+          }
+          if (input[i] === quote) {
+            closed = true;
+            break;
+          }
+          i += 1;
+        }
+      }
+      const valEnd = closed ? i + quote.length : i;
+      if (i > innerStart) {
+        out += input.slice(cursor, innerStart) + "[scrubbed]" + (closed ? quote : "");
+        cursor = valEnd;
+      }
+      ASSIGNMENT_KEY_RE.lastIndex = Math.max(ASSIGNMENT_KEY_RE.lastIndex, valEnd);
+      continue;
+    }
+
+    let scan = valStart;
+    const scheme = AUTH_SCHEME_RE.exec(input.slice(scan));
+    if (scheme) scan += scheme[0].length;
+    let i = scan;
+    while (i < input.length) {
+      const ch = input[i]!;
+      if (
+        ch === " " ||
+        ch === "\t" ||
+        ch === "\n" ||
+        ch === "\r" ||
+        ch === '"' ||
+        ch === "'" ||
+        ch === "," ||
+        ch === ";" ||
+        ch === "}" ||
+        ch === "]"
+      ) {
+        break;
+      }
+      i += 1;
+    }
+    if (i > scan) {
+      out += input.slice(cursor, valStart) + "[scrubbed]";
+      cursor = i;
+      ASSIGNMENT_KEY_RE.lastIndex = Math.max(ASSIGNMENT_KEY_RE.lastIndex, i);
+    }
+  }
+
+  return cursor === 0 ? input : out + input.slice(cursor);
+}
 
 const FENCED_BLOCK = /```[\s\S]*?```/g;
 const UNCLOSED_FENCE = /```[\s\S]*/g;
@@ -128,6 +214,11 @@ export function redactDiagnosticText(raw: string, opts: RedactOptions): { text: 
     out = envScrubbed;
   }
   for (const [pattern, replacement] of EXTRA_SECRET_PATTERNS) apply(pattern, replacement);
+  const credScrubbed = redactCredentialAssignments(out);
+  if (credScrubbed !== out) {
+    redacted = true;
+    out = credScrubbed;
+  }
   apply(FENCED_BLOCK, "[REDACTED_FILE_CONTENT]");
   apply(UNCLOSED_FENCE, "[REDACTED_FILE_CONTENT]");
   apply(DIFF_BLOCK, "\n[REDACTED_FILE_CONTENT]");

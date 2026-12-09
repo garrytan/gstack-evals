@@ -270,6 +270,31 @@ describe("report_harness_issue passive diagnostic channel", () => {
     expect(blocked.record).not.toBeNull();
     expect(typeof blocked.write_error).toBe("string");
     expect(blocked.write_error!.length).toBeGreaterThan(0);
+
+    // Backslash run with unclosed quote never stalls and still redacts subsequent secrets in linear time.
+    const backslashAttack = 'token="' + "\\".repeat(200) + '\n api_key="sk-abcdefSECRET"';
+    const t0 = performance.now();
+    const bs = redactDiagnosticText(backslashAttack, { maxChars: 500, singleLine: false, env: {} });
+    expect(performance.now() - t0).toBeLessThan(100);
+    expect(bs.redacted).toBe(true);
+    expect(bs.text).not.toContain("sk-abcdefSECRET");
+
+    // Unquoted credentials containing embedded backslashes are fully scrubbed.
+    const withBackslash = redactDiagnosticText("password=abc\\SECRETTAIL", { maxChars: 500, singleLine: true, env: {} });
+    expect(withBackslash.redacted).toBe(true);
+    expect(withBackslash.text).toBe("password=[scrubbed]");
+    expect(withBackslash.text).not.toContain("SECRETTAIL");
+
+    // Truncated / unclosed quoted secrets at EOF or before newline are still scrubbed.
+    const eofTrunc = redactDiagnosticText('password="hunter2', { maxChars: 500, singleLine: true, env: {} });
+    expect(eofTrunc.redacted).toBe(true);
+    expect(eofTrunc.text).toBe('password="[scrubbed]');
+    expect(eofTrunc.text).not.toContain("hunter2");
+
+    const nlTrunc = redactDiagnosticText('token="abc123\nstatus=ok', { maxChars: 500, singleLine: false, env: {} });
+    expect(nlTrunc.redacted).toBe(true);
+    expect(nlTrunc.text).not.toContain("abc123");
+    expect(nlTrunc.text).toContain("status=ok");
   });
 });
 
