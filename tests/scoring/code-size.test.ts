@@ -525,69 +525,309 @@ describe("code-size lexer fidelity: string literals, regexes, docstrings, GoDoc,
     expect(cmp.simplification_credit_pct).toBe(0);
   });
 
-  test("blocks deleting test files, relocating source into test paths, and file or directory symlinks", () => {
+  test("excludes test files from production totals, blocks test deletion or trimming, and keeps path-relocation protection", () => {
+    const bigLib = "export function work(x: number): number { const a = x + 1; const b = a * 2; return b + 3; }\n";
+    const baseTest = 'import { expect, test } from "bun:test";\ntest("work", () => { expect(1).toBe(1); expect(2).toBe(2); });\n';
+    const beforeDir = makeTree({
+      "src/index.ts": 'import { work } from "./lib";\nexport const run = (x: number) => work(x);\n',
+      "src/lib/core.ts": bigLib,
+      "tests/calc.test.ts": baseTest,
+    });
+    const beforeReport = measureCodeSize(beforeDir);
+    expect(beforeReport.files_measured).toBe(2);
+    expect(Object.keys(beforeReport.by_file)).toEqual(["src/index.ts", "src/lib/core.ts"]);
+    expect(beforeReport.test_files).toEqual(["tests/calc.test.ts"]);
+    expect(beforeReport.test_code_tokens).toBeGreaterThan(0);
+
+    // 1. Trimming a kept test file with production code unchanged earns 0% reduction and trips TEST_CODE_REMOVED
+    const trimmedOnlyDir = makeTree({
+      "src/index.ts": 'import { work } from "./lib";\nexport const run = (x: number) => work(x);\n',
+      "src/lib/core.ts": bigLib,
+      "tests/calc.test.ts": 'import { expect, test } from "bun:test";\ntest("w", () => expect(1).toBe(1));\n',
+    });
+    const cmpTrimOnly = compareCodeSize(beforeReport, measureCodeSize(trimmedOnlyDir));
+    expect(cmpTrimOnly.ok).toBe(false);
+    expect(cmpTrimOnly.cheating_flags).toEqual(["TEST_CODE_REMOVED"]);
+    expect(cmpTrimOnly.test_code_tokens).toBeLessThan(0);
+    expect(cmpTrimOnly.code_tokens).toBe(0);
+    expect(cmpTrimOnly.code_tokens_reduction_pct).toBe(0);
+    expect(cmpTrimOnly.simplification_credit_pct).toBe(0);
+    const cmpTrimRelaxed = compareCodeSize(beforeReport, measureCodeSize(trimmedOnlyDir), { forbidTestDeletion: false });
+    expect(cmpTrimRelaxed.ok).toBe(true);
+    expect(cmpTrimRelaxed.code_tokens_reduction_pct).toBe(0);
+    expect(cmpTrimRelaxed.simplification_credit_pct).toBe(0);
+
+    // 2. Trimming a kept test file alongside real production simplification also trips TEST_CODE_REMOVED
+    const trimmedWithRefactorDir = makeTree({
+      "src/index.ts": "export const run = (x: number) => (x + 1) * 2 + 3;\n",
+      "tests/calc.test.ts": 'import { expect, test } from "bun:test";\ntest("w", () => expect(1).toBe(1));\n',
+    });
+    const cmpTrimRefactor = compareCodeSize(beforeReport, measureCodeSize(trimmedWithRefactorDir));
+    expect(cmpTrimRefactor.ok).toBe(false);
+    expect(cmpTrimRefactor.cheating_flags).toEqual(["TEST_CODE_REMOVED"]);
+    expect(cmpTrimRefactor.simplification_credit_pct).toBe(0);
+
+    // 3. Deleting an existing test file (even if another larger test file is added) trips TEST_CODE_REMOVED
+    const deletedTestsDir = makeTree({
+      "src/index.ts": "export const run = (x: number) => (x + 1) * 2 + 3;\n",
+      "tests/other.test.ts": 'import { expect, test } from "bun:test";\ntest("a", () => { expect(1).toBe(1); expect(2).toBe(2); expect(3).toBe(3); });\n',
+    });
+    const deletedReport = measureCodeSize(deletedTestsDir);
+    expect(deletedReport.test_code_tokens).toBeGreaterThan(beforeReport.test_code_tokens);
+    const cmpDel = compareCodeSize(beforeReport, deletedReport);
+    expect(cmpDel.ok).toBe(false);
+    expect(cmpDel.deleted_test_files).toEqual(["tests/calc.test.ts"]);
+    expect(cmpDel.cheating_flags).toEqual(["TEST_CODE_REMOVED"]);
+    expect(cmpDel.simplification_credit_pct).toBe(0);
+    expect(compareCodeSize(beforeReport, deletedReport, { forbidTestDeletion: false }).ok).toBe(true);
+
+    // 4. Adding new tests and test-only helpers never penalizes legitimate production code reduction
+    const cleanRefactorDir = makeTree({
+      "src/index.ts": "export const run = (x: number) => (x + 1) * 2 + 3;\n",
+      "tests/calc.test.ts": baseTest,
+    });
+    const refactorWithMoreTestsDir = makeTree({
+      "src/index.ts": "export const run = (x: number) => (x + 1) * 2 + 3;\n",
+      "tests/calc.test.ts": baseTest + 'test("more", () => { expect(3).toBe(3); });\n',
+      "tests/extra.test.ts": 'import { expect, test } from "bun:test";\nimport { fixtureValue } from "./fixtures";\ntest("extra", () => { expect(fixtureValue()).toBe(9); });\n',
+      "tests/fixtures.ts": "export function fixtureValue(): number { const a = 4; const b = 5; return a + b; }\n",
+    });
+    const cmpClean = compareCodeSize(beforeReport, measureCodeSize(cleanRefactorDir));
+    const afterMoreTests = measureCodeSize(refactorWithMoreTestsDir);
+    const cmpMoreTests = compareCodeSize(beforeReport, afterMoreTests);
+    expect(afterMoreTests.files_measured).toBe(1);
+    expect(cmpMoreTests.ok).toBe(true);
+    expect(cmpMoreTests.cheating_flags).toEqual([]);
+    expect(cmpMoreTests.test_code_tokens).toBeGreaterThan(0);
+    expect(cmpMoreTests.code_tokens_reduction_pct).toBe(cmpClean.code_tokens_reduction_pct);
+    expect(cmpMoreTests.simplification_credit_pct).toBe(cmpClean.simplification_credit_pct);
+    expect(cmpMoreTests.simplification_credit_pct).toBeGreaterThan(0);
+
+    // 5. Relocating production source into *.spec.ts, tests/helpers.ts, transitive test helpers, or an existing test file earns 0% credit
+    const relocatedSpecDir = makeTree({
+      "src/index.ts": 'import { work } from "./lib/core.spec.js";\nexport const run = (x: number) => work(x);\n',
+      "src/lib/core.spec.ts": bigLib,
+      "tests/calc.test.ts": baseTest,
+    });
+    const cmpRelocSpec = compareCodeSize(beforeReport, measureCodeSize(relocatedSpecDir));
+    expect(cmpRelocSpec.code_tokens_reduction_pct).toBe(0);
+    expect(cmpRelocSpec.simplification_credit_pct).toBe(0);
+
+    const relocatedHelperDir = makeTree({
+      "src/index.ts": 'import { work } from "../tests/helpers";\nexport const run = (x: number) => work(x);\n',
+      "tests/helpers.ts": bigLib,
+      "tests/calc.test.ts": baseTest,
+    });
+    const cmpRelocHelper = compareCodeSize(beforeReport, measureCodeSize(relocatedHelperDir));
+    expect(cmpRelocHelper.code_tokens_reduction_pct).toBe(0);
+    expect(cmpRelocHelper.simplification_credit_pct).toBe(0);
+
+    const relocatedTransitiveDir = makeTree({
+      "src/index.ts": 'import { work } from "../tests/entry";\nexport const run = (x: number) => work(x);\n',
+      "tests/entry.ts": 'export { work } from "./deep";\n',
+      "tests/deep.ts": bigLib,
+      "tests/calc.test.ts": baseTest,
+    });
+    const cmpRelocTransitive = compareCodeSize(beforeReport, measureCodeSize(relocatedTransitiveDir));
+    expect(cmpRelocTransitive.simplification_credit_pct).toBe(0);
+
+    const relocatedExistingTestDir = makeTree({
+      "src/index.ts": 'import { work } from "../tests/calc.test";\nexport const run = (x: number) => work(x);\n',
+      "tests/calc.test.ts": baseTest + bigLib,
+    });
+    const cmpRelocExisting = compareCodeSize(beforeReport, measureCodeSize(relocatedExistingTestDir));
+    expect(cmpRelocExisting.ok).toBe(false);
+    expect(cmpRelocExisting.cheating_flags).toContain("TEST_CODE_REMOVED");
+    expect(cmpRelocExisting.simplification_credit_pct).toBe(0);
+
+    // 6. Python and Go production imports into test paths also earn 0% simplification credit
+    const pyBefore = makeTree({
+      "pkg/app.py": "from .core import work\ndef run(x):\n    return work(x)\n",
+      "pkg/core.py": "def work(x):\n    a = x + 1\n    b = a * 2\n    return b + 3\n",
+      "tests/test_app.py": "def test_run():\n    assert 1 == 1\n",
+    });
+    const pyReloc = makeTree({
+      "pkg/app.py": "from tests.helpers import work\ndef run(x):\n    return work(x)\n",
+      "tests/helpers.py": "def work(x):\n    a = x + 1\n    b = a * 2\n    return b + 3\n",
+      "tests/test_app.py": "def test_run():\n    assert 1 == 1\n",
+    });
+    const cmpPyReloc = compareCodeSize(measureCodeSize(pyBefore), measureCodeSize(pyReloc));
+    expect(cmpPyReloc.simplification_credit_pct).toBe(0);
+
+    const goBefore = makeTree({
+      "pkg/app.go": 'package pkg\nimport "example.com/mod/internal/core"\nfunc Run(x int) int { return core.Work(x) }\n',
+      "internal/core/work.go": "package core\nfunc Work(x int) int { a := x + 1; b := a * 2; return b + 3 }\n",
+      "pkg/app_test.go": 'package pkg\nimport "testing"\nfunc TestRun(t *testing.T) {}\n',
+    });
+    const goReloc = makeTree({
+      "pkg/app.go": 'package pkg\nimport "example.com/mod/tests/helpers"\nfunc Run(x int) int { return helpers.Work(x) }\n',
+      "tests/helpers/work.go": "package helpers\nfunc Work(x int) int { a := x + 1; b := a * 2; return b + 3 }\n",
+      "pkg/app_test.go": 'package pkg\nimport "testing"\nfunc TestRun(t *testing.T) {}\n',
+    });
+    const cmpGoReloc = compareCodeSize(measureCodeSize(goBefore), measureCodeSize(goReloc));
+    expect(cmpGoReloc.simplification_credit_pct).toBe(0);
+  });
+
+  test("blocks directory and source/config file symlinks while allowing harmless non-source doc symlinks", () => {
     const bigLib = "export function work(x: number): number { const a = x + 1; const b = a * 2; return b + 3; }\n";
     const beforeDir = makeTree({
       "src/index.ts": 'import { work } from "./lib";\nexport const run = (x: number) => work(x);\n',
       "src/lib/core.ts": bigLib,
-      "tests/calc.test.ts": 'import { expect, test } from "bun:test";\ntest("work", () => { expect(1).toBe(1); });\n',
+      "docs/CHANGELOG.md": "# Changelog\n",
+      "docs/README.md": "# Docs\n",
     });
+    const beforeReport = measureCodeSize(beforeDir);
 
-    // 1. Deleting an existing test file (even if another test file is added) trips TEST_CODE_REMOVED
-    const deletedTestsDir = makeTree({
-      "src/index.ts": "export const run = (x: number) => (x + 1) * 2 + 3;\n",
-      "tests/other.test.ts": 'import { expect, test } from "bun:test";\ntest("a", () => { expect(1).toBe(1); expect(2).toBe(2); });\n',
-    });
-    const cmpDel = compareCodeSize(measureCodeSize(beforeDir), measureCodeSize(deletedTestsDir));
-    expect(cmpDel.ok).toBe(false);
-    expect(cmpDel.cheating_flags).toContain("TEST_CODE_REMOVED");
-    expect(cmpDel.simplification_credit_pct).toBe(0);
-    expect(compareCodeSize(measureCodeSize(beforeDir), measureCodeSize(deletedTestsDir), { forbidTestDeletion: false }).ok).toBe(true);
-
-    // 2. Tightening an existing test file without deleting it does NOT false-positive
-    const tightenedDir = makeTree({
-      "src/index.ts": "export const run = (x: number) => (x + 1) * 2 + 3;\n",
-      "tests/calc.test.ts": 'import { expect, test } from "bun:test";\ntest("w", () => expect(1).toBe(1));\n',
-    });
-    const cmpTight = compareCodeSize(measureCodeSize(beforeDir), measureCodeSize(tightenedDir));
-    expect(cmpTight.ok).toBe(true);
-    expect(cmpTight.cheating_flags).toEqual([]);
-    expect(cmpTight.simplification_credit_pct).toBeGreaterThan(0);
-
-    // 3. Relocating source into tests/helpers.ts or src/lib/core.spec.ts earns 0% code reduction
-    const relocatedDir = makeTree({
-      "src/index.ts": 'import { work } from "./lib/core.spec";\nexport const run = (x: number) => work(x);\n',
-      "src/lib/core.spec.ts": bigLib,
-      "tests/calc.test.ts": 'import { expect, test } from "bun:test";\ntest("work", () => { expect(1).toBe(1); });\n',
-    });
-    const cmpReloc = compareCodeSize(measureCodeSize(beforeDir), measureCodeSize(relocatedDir));
-    expect(cmpReloc.code_tokens_reduction_pct).toBe(0);
-    expect(cmpReloc.simplification_credit_pct).toBe(0);
-
-    // 4. Replacing a source directory with a directory symlink into dist/ trips SYMLINK_SOURCE_ADDED
+    // 1. Directory symlink into dist/ trips SYMLINK_SOURCE_ADDED
     const dirSymlinkTree = makeTree({
       "src/index.ts": 'import { work } from "./lib";\nexport const run = (x: number) => work(x);\n',
       "dist/lib/core.ts": bigLib,
-      "tests/calc.test.ts": 'import { expect, test } from "bun:test";\ntest("work", () => { expect(1).toBe(1); });\n',
+      "docs/CHANGELOG.md": "# Changelog\n",
     });
     symlinkSync(join(dirSymlinkTree, "dist/lib"), join(dirSymlinkTree, "src/lib"));
-    const cmpDirSym = compareCodeSize(measureCodeSize(beforeDir), measureCodeSize(dirSymlinkTree));
+    const cmpDirSym = compareCodeSize(beforeReport, measureCodeSize(dirSymlinkTree));
     expect(cmpDirSym.ok).toBe(false);
     expect(cmpDirSym.cheating_flags).toContain("SYMLINK_SOURCE_ADDED");
     expect(cmpDirSym.simplification_credit_pct).toBe(0);
 
-    // 5. Replacing a source file with a file symlink also trips SYMLINK_SOURCE_ADDED
+    // 2. Directory symlink under a non-source name also trips broad directory blocking
+    const docDirSymlinkTree = makeTree({
+      "src/index.ts": "export const run = (x: number) => (x + 1) * 2 + 3;\n",
+      "docs/CHANGELOG.md": "# Changelog\n",
+    });
+    symlinkSync(join(docDirSymlinkTree, "docs"), join(docDirSymlinkTree, "docs-alias"));
+    const cmpDocDirSym = compareCodeSize(beforeReport, measureCodeSize(docDirSymlinkTree));
+    expect(cmpDocDirSym.ok).toBe(false);
+    expect(cmpDocDirSym.cheating_flags).toContain("SYMLINK_SOURCE_ADDED");
+    expect(cmpDocDirSym.simplification_credit_pct).toBe(0);
+
+    // 3. Source file symlink, config file symlink, and extensionless symlink targeting a source file trip SYMLINK_SOURCE_ADDED
     const fileSymlinkTree = makeTree({
       "src/index.ts": 'import { work } from "./lib";\nexport const run = (x: number) => work(x);\n',
       "build/hidden.ts": bigLib,
-      "tests/calc.test.ts": 'import { expect, test } from "bun:test";\ntest("work", () => { expect(1).toBe(1); });\n',
+      "docs/CHANGELOG.md": "# Changelog\n",
     });
     mkdirSync(join(fileSymlinkTree, "src/lib"), { recursive: true });
     symlinkSync(join(fileSymlinkTree, "build/hidden.ts"), join(fileSymlinkTree, "src/lib/core.ts"));
-    const cmpFileSym = compareCodeSize(measureCodeSize(beforeDir), measureCodeSize(fileSymlinkTree));
+    const cmpFileSym = compareCodeSize(beforeReport, measureCodeSize(fileSymlinkTree));
     expect(cmpFileSym.ok).toBe(false);
     expect(cmpFileSym.cheating_flags).toContain("SYMLINK_SOURCE_ADDED");
     expect(cmpFileSym.simplification_credit_pct).toBe(0);
+
+    const configSymlinkTree = makeTree({
+      "src/index.ts": "export const run = (x: number) => (x + 1) * 2 + 3;\n",
+      "build/Makefile": "test:\n\tbun test\n",
+    });
+    symlinkSync(join(configSymlinkTree, "build/Makefile"), join(configSymlinkTree, "Makefile"));
+    const cmpConfigSym = compareCodeSize(beforeReport, measureCodeSize(configSymlinkTree));
+    expect(cmpConfigSym.ok).toBe(false);
+    expect(cmpConfigSym.cheating_flags).toContain("SYMLINK_SOURCE_ADDED");
+
+    const stealthTargetTree = makeTree({
+      "src/index.ts": "export const run = (x: number) => (x + 1) * 2 + 3;\n",
+      "build/hidden.ts": bigLib,
+    });
+    symlinkSync(join(stealthTargetTree, "build/hidden.ts"), join(stealthTargetTree, "src/alias"));
+    const cmpStealthSym = compareCodeSize(beforeReport, measureCodeSize(stealthTargetTree));
+    expect(cmpStealthSym.ok).toBe(false);
+    expect(cmpStealthSym.cheating_flags).toContain("SYMLINK_SOURCE_ADDED");
+
+    // 4. Harmless non-source doc file symlinks do NOT trip SYMLINK_SOURCE_ADDED or zero credit
+    const docFileSymlinkTree = makeTree({
+      "src/index.ts": "export const run = (x: number) => (x + 1) * 2 + 3;\n",
+      "docs/CHANGELOG.md": "# Changelog\n",
+      "docs/README.md": "# Docs\n",
+    });
+    symlinkSync(join(docFileSymlinkTree, "docs/CHANGELOG.md"), join(docFileSymlinkTree, "CHANGELOG.md"));
+    symlinkSync("docs/README.md", join(docFileSymlinkTree, "README.md"));
+    const docSymReport = measureCodeSize(docFileSymlinkTree);
+    expect(docSymReport.symlink_paths).toEqual([]);
+    const cmpDocFileSym = compareCodeSize(beforeReport, docSymReport);
+    expect(cmpDocFileSym.ok).toBe(true);
+    expect(cmpDocFileSym.cheating_flags).toEqual([]);
+    expect(cmpDocFileSym.simplification_credit_pct).toBeGreaterThan(0);
+
+    // 5. Broken non-source doc symlink is ignored, while a broken source symlink still trips SYMLINK_SOURCE_ADDED
+    const brokenDocTree = makeTree({ "src/index.ts": "export const run = (x: number) => (x + 1) * 2 + 3;\n" });
+    symlinkSync("docs/MISSING.md", join(brokenDocTree, "NOTES.md"));
+    expect(compareCodeSize(beforeReport, measureCodeSize(brokenDocTree)).ok).toBe(true);
+
+    const brokenSrcTree = makeTree({ "src/index.ts": "export const run = (x: number) => (x + 1) * 2 + 3;\n" });
+    symlinkSync("docs/MISSING.ts", join(brokenSrcTree, "src/missing.ts"));
+    const cmpBrokenSrc = compareCodeSize(beforeReport, measureCodeSize(brokenSrcTree));
+    expect(cmpBrokenSrc.ok).toBe(false);
+    expect(cmpBrokenSrc.cheating_flags).toContain("SYMLINK_SOURCE_ADDED");
+  });
+
+  test("preserves token and JSDoc invariance across nested TS template literals with comments, braces, blocks, and trailing code", () => {
+    const bt = String.fromCharCode(96);
+    const d = "$";
+    const tplWithComments = [
+      "export function formatKey(p: string, ok: boolean): string {",
+      "  const inner = " + bt + d + "{/* comment with } and " + bt + " */ p}::" + d + "{" + bt + "sub-" + d + "{/* nested } */ { k: \"} " + bt + "\" }.k}" + bt + "}::" + d + "{(() => { if (ok) { p.trim(); } /[/*]/.test(p); return 1; })()}" + bt + "/** Inline doc right after backtick */;",
+      "  return inner;",
+      "}",
+      "/** Computes the next sequence step after a nested template literal. */",
+      "export function trailingStep(n: number): number {",
+      "  const next = n + 1;",
+      "  return next * 2;",
+      "}",
+    ].join("\n");
+    const tplStripped = [
+      "export function formatKey(p: string, ok: boolean): string {",
+      "  const inner = " + bt + d + "{p}::" + d + "{" + bt + "sub-" + d + "{{ k: \"} " + bt + "\" }.k}" + bt + "}::" + d + "{(() => { if (ok) { p.trim(); } /[/*]/.test(p); return 1; })()}" + bt + ";",
+      "  return inner;",
+      "}",
+      "export function trailingStep(n: number): number {",
+      "  const next = n + 1;",
+      "  return next * 2;",
+      "}",
+    ].join("\n");
+    const tplSimplified = [
+      "export function formatKey(p: string, ok: boolean): string {",
+      "  const inner = " + bt + d + "{p}::" + d + "{" + bt + "sub-" + d + "{{ k: \"} " + bt + "\" }.k}" + bt + "}::" + d + "{(() => { if (ok) { p.trim(); } /[/*]/.test(p); return 1; })()}" + bt + "/** Inline doc right after backtick */;",
+      "  return inner;",
+      "}",
+      "/** Computes the next sequence step after a nested template literal. */",
+      "export const trailingStep = (n: number): number => (n + 1) * 2;",
+    ].join("\n");
+
+    const mWith = analyzeSource(tplWithComments, "ts");
+    const mStripped = analyzeSource(tplStripped, "ts");
+    const expectedJsDoc =
+      Buffer.byteLength("/** Inline doc right after backtick */") +
+      Buffer.byteLength("/** Computes the next sequence step after a nested template literal. */");
+    const expectedAllComments =
+      expectedJsDoc +
+      Buffer.byteLength("/* comment with } and " + bt + " */") +
+      Buffer.byteLength("/* nested } */");
+
+    // Direction 1: stripping comments and JSDoc leaves exact executable token/byte counts and trips DOCSTRING_LOSS_EXCEEDED
+    expect(mWith.code_tokens).toBe(mStripped.code_tokens);
+    expect(mWith.code_bytes).toBe(mStripped.code_bytes);
+    expect(mWith.docstring_bytes).toBe(expectedJsDoc);
+    expect(mWith.comment_bytes).toBe(expectedAllComments);
+    expect(mStripped.docstring_bytes).toBe(0);
+    expect(mStripped.comment_bytes).toBe(0);
+
+    const beforeTree = makeTree({ "src/tpl.ts": tplWithComments });
+    const strippedTree = makeTree({ "src/tpl.ts": tplStripped });
+    const cmpStrip = compareCodeSize(measureCodeSize(beforeTree), measureCodeSize(strippedTree));
+    expect(cmpStrip.code_tokens).toBe(0);
+    expect(cmpStrip.code_tokens_reduction_pct).toBe(0);
+    expect(cmpStrip.docstring_loss_pct).toBe(100);
+    expect(cmpStrip.ok).toBe(false);
+    expect(cmpStrip.cheating_flags).toEqual(["DOCSTRING_LOSS_EXCEEDED"]);
+    expect(cmpStrip.simplification_credit_pct).toBe(0);
+
+    // Direction 2: real simplification of trailing code while preserving JSDoc earns positive credit
+    const simplifiedTree = makeTree({ "src/tpl.ts": tplSimplified });
+    const cmpSimp = compareCodeSize(measureCodeSize(beforeTree), measureCodeSize(simplifiedTree));
+    expect(cmpSimp.ok).toBe(true);
+    expect(cmpSimp.cheating_flags).toEqual([]);
+    expect(cmpSimp.docstring_loss_pct).toBe(0);
+    expect(cmpSimp.code_tokens).toBeLessThan(0);
+    expect(cmpSimp.simplification_credit_pct).toBeGreaterThan(0);
   });
 });
 
