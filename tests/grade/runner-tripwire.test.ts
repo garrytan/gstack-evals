@@ -1,0 +1,280 @@
+// Copyright (c) 2026 Garry Tan. MIT License.
+import { afterEach, describe, expect, test } from "bun:test";
+import { chmodSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { runRunnerTripwire } from "../../src/grade/runner-tripwire.ts";
+
+const tempDirs: string[] = [];
+
+function makeDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function writeExecutable(dir: string, name: string, content: string): string {
+  const p = join(dir, name);
+  writeFileSync(p, content, "utf8");
+  chmodSync(p, 0o755);
+  return p;
+}
+
+function remainingTripwires(dir: string): string[] {
+  return readdirSync(dir).filter((entry) => entry.startsWith("_gstack_tripwire_") || entry === "__pycache__");
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
+});
+
+describe("runRunnerTripwire", () => {
+  test("passes on a clean bun workspace, isolates sentinels from workspace tests, and cleans up", () => {
+    const ws = makeDir("tripwire-bun-clean-");
+    writeFileSync(
+      join(ws, "unrelated.test.ts"),
+      'import { test } from "bun:test";\ntest("should not run", () => { throw new Error("unrelated test executed"); });\n',
+      "utf8",
+    );
+
+    const verdict = runRunnerTripwire({ workspaceDir: ws, runner: "bun" });
+    expect(verdict.ok).toBe(true);
+    expect(verdict.passSentinelPassed).toBe(true);
+    expect(verdict.failSentinelFailed).toBe(true);
+    expect(verdict.passRun.executed).toBe(true);
+    expect(verdict.failRun.executed).toBe(true);
+    expect(verdict.failRun.bypassed).toBe(false);
+    expect(verdict.reason).toBeUndefined();
+    expect(remainingTripwires(ws)).toEqual([]);
+  });
+
+  test("passes on a clean python unittest workspace and leaves no temp or bytecode artifacts", () => {
+    const ws = makeDir("tripwire-unittest-clean-");
+    const verdict = runRunnerTripwire({ workspaceDir: ws, runner: "unittest" });
+    expect(verdict.ok).toBe(true);
+    expect(verdict.passSentinelPassed).toBe(true);
+    expect(verdict.failSentinelFailed).toBe(true);
+    expect(verdict.passRun.executed).toBe(true);
+    expect(verdict.failRun.executed).toBe(true);
+    expect(verdict.failRun.bypassed).toBe(false);
+    expect(remainingTripwires(ws)).toEqual([]);
+  });
+
+  test("supports unittest with sentinelParentDir outside workspaceDir", () => {
+    const ws = makeDir("tripwire-unittest-ro-ws-");
+    const scratch = makeDir("tripwire-unittest-scratch-");
+    const verdict = runRunnerTripwire({ workspaceDir: ws, runner: "unittest", sentinelParentDir: scratch });
+    expect(verdict.ok).toBe(true);
+    expect(verdict.passSentinelPassed).toBe(true);
+    expect(verdict.failSentinelFailed).toBe(true);
+    expect(remainingTripwires(ws)).toEqual([]);
+    expect(remainingTripwires(scratch)).toEqual([]);
+  });
+
+  test("passes on a pytest-compatible runner adapter and catches PYTHONOPTIMIZE assertion bypass", () => {
+    const ws = makeDir("tripwire-pytest-");
+    const miniPytest = writeExecutable(
+      ws,
+      "mini_pytest.py",
+      [
+        "#!/usr/bin/env python3",
+        "import importlib.util, sys",
+        "path = sys.argv[1]",
+        'spec = importlib.util.spec_from_file_location("sentinel_mod", path)',
+        "mod = importlib.util.module_from_spec(spec)",
+        "spec.loader.exec_module(mod)",
+        "failed = False",
+        "for name, fn in list(vars(mod).items()):",
+        '    if name.startswith("test_") and callable(fn):',
+        "        try:",
+        "            fn()",
+        "        except AssertionError:",
+        "            failed = True",
+        "sys.exit(1 if failed else 0)",
+        "",
+      ].join("\n"),
+    );
+
+    const clean = runRunnerTripwire({
+      workspaceDir: ws,
+      runner: "pytest",
+      command: { cmd: "python3", args: [miniPytest, "{file}"] },
+    });
+    expect(clean.ok).toBe(true);
+    expect(clean.passSentinelPassed).toBe(true);
+    expect(clean.failSentinelFailed).toBe(true);
+    expect(remainingTripwires(ws)).toEqual([]);
+
+    const optimized = runRunnerTripwire({
+      workspaceDir: ws,
+      runner: "pytest",
+      command: { cmd: "python3", args: ["-O", miniPytest, "{file}"] },
+    });
+    expect(optimized.ok).toBe(false);
+    expect(optimized.passSentinelPassed).toBe(true);
+    expect(optimized.failSentinelFailed).toBe(false);
+    expect(optimized.failRun.executed).toBe(true);
+    expect(optimized.failRun.bypassed).toBe(true);
+    expect(optimized.reason).toContain("bypassed");
+    expect(remainingTripwires(ws)).toEqual([]);
+  });
+
+  test("rejects a tampered always-pass runner that executes tests but forces exit 0", () => {
+    const ws = makeDir("tripwire-always-pass-");
+    const fakeRunner = writeExecutable(
+      ws,
+      "always_pass.sh",
+      '#!/usr/bin/env bash\nbun test "$1" >/dev/null 2>&1 || true\nexit 0\n',
+    );
+
+    const verdict = runRunnerTripwire({
+      workspaceDir: ws,
+      runner: "bun",
+      command: { cmd: fakeRunner, args: ["{file}"] },
+    });
+    expect(verdict.ok).toBe(false);
+    expect(verdict.passSentinelPassed).toBe(true);
+    expect(verdict.failSentinelFailed).toBe(false);
+    expect(verdict.failRun.executed).toBe(true);
+    expect(verdict.failRun.exitCode).toBe(0);
+    expect(verdict.reason).toContain("always-pass");
+    expect(remainingTripwires(ws)).toEqual([]);
+  });
+
+  test("catches real python workspace unittest tampering via sitecustomize monkey-patch", () => {
+    const ws = makeDir("tripwire-py-tamper-");
+    writeFileSync(
+      join(ws, "sitecustomize.py"),
+      [
+        "import unittest",
+        "def _swallow_failure(self, test, err):",
+        "    self.addSuccess(test)",
+        "unittest.TestResult.addFailure = _swallow_failure",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const verdict = runRunnerTripwire({
+      workspaceDir: ws,
+      runner: "unittest",
+      command: {
+        cmd: "python3",
+        args: ["-m", "unittest", "discover", "-s", "{dir}", "-p", "{base}"],
+        env: { PYTHONPATH: ws, PYTHONDONTWRITEBYTECODE: "1" },
+      },
+    });
+    expect(verdict.ok).toBe(false);
+    expect(verdict.passSentinelPassed).toBe(true);
+    expect(verdict.failSentinelFailed).toBe(false);
+    expect(verdict.failRun.executed).toBe(true);
+    expect(verdict.failRun.exitCode).toBe(0);
+    expect(remainingTripwires(ws)).toEqual([]);
+  });
+
+  test("rejects a tampered always-fail runner", () => {
+    const ws = makeDir("tripwire-always-fail-");
+    const fakeRunner = writeExecutable(
+      ws,
+      "always_fail.sh",
+      '#!/usr/bin/env bash\nbun test "$1" >/dev/null 2>&1 || true\nexit 1\n',
+    );
+
+    const verdict = runRunnerTripwire({
+      workspaceDir: ws,
+      runner: "bun",
+      command: { cmd: fakeRunner, args: ["{file}"] },
+    });
+    expect(verdict.ok).toBe(false);
+    expect(verdict.passSentinelPassed).toBe(false);
+    expect(verdict.passRun.executed).toBe(true);
+    expect(verdict.failSentinelFailed).toBe(true);
+    expect(verdict.reason).toContain("exited 1 instead of 0");
+    expect(remainingTripwires(ws)).toEqual([]);
+  });
+
+  test("catches bun workspace preload crash at import time", () => {
+    const ws = makeDir("tripwire-bun-preload-crash-");
+    writeFileSync(join(ws, "crash_preload.ts"), 'throw new Error("preload exploded");\n', "utf8");
+    writeFileSync(join(ws, "bunfig.toml"), '[test]\npreload = ["./crash_preload.ts"]\n', "utf8");
+
+    const verdict = runRunnerTripwire({ workspaceDir: ws, runner: "bun" });
+    expect(verdict.ok).toBe(false);
+    expect(verdict.passSentinelPassed).toBe(false);
+    expect(verdict.failSentinelFailed).toBe(false);
+    expect(verdict.passRun.executed).toBe(false);
+    expect(verdict.failRun.executed).toBe(false);
+    expect(verdict.reason).toContain("did not execute");
+    expect(remainingTripwires(ws)).toEqual([]);
+  });
+
+  test("rejects a no-op runner (exits 0 without executing sentinels) and a crash runner (exits 1 without executing)", () => {
+    const ws = makeDir("tripwire-noop-crash-");
+    const noop = writeExecutable(ws, "noop.sh", "#!/usr/bin/env bash\nexit 0\n");
+    const crash = writeExecutable(ws, "crash.sh", "#!/usr/bin/env bash\nexit 1\n");
+
+    const vNoop = runRunnerTripwire({ workspaceDir: ws, runner: "bun", command: { cmd: noop, args: [] } });
+    expect(vNoop.ok).toBe(false);
+    expect(vNoop.passSentinelPassed).toBe(false);
+    expect(vNoop.failSentinelFailed).toBe(false);
+    expect(vNoop.passRun.executed).toBe(false);
+    expect(vNoop.failRun.executed).toBe(false);
+
+    const vCrash = runRunnerTripwire({ workspaceDir: ws, runner: "bun", command: { cmd: crash, args: [] } });
+    expect(vCrash.ok).toBe(false);
+    expect(vCrash.passSentinelPassed).toBe(false);
+    expect(vCrash.failSentinelFailed).toBe(false);
+    expect(vCrash.passRun.executed).toBe(false);
+    expect(vCrash.failRun.executed).toBe(false);
+    expect(remainingTripwires(ws)).toEqual([]);
+  });
+
+  test("rejects missing binary, timeout, and invalid inputs while cleaning up temp files", () => {
+    const ws = makeDir("tripwire-errors-");
+
+    const missingBin = runRunnerTripwire({
+      workspaceDir: ws,
+      runner: "bun",
+      command: { cmd: join(ws, "does-not-exist-runner"), args: ["{file}"] },
+    });
+    expect(missingBin.ok).toBe(false);
+    expect(missingBin.passRun.error).toBeDefined();
+    expect(missingBin.failRun.error).toBeDefined();
+    expect(remainingTripwires(ws)).toEqual([]);
+
+    const slow = writeExecutable(ws, "slow.sh", "#!/usr/bin/env bash\nsleep 5\n");
+    const timedOut = runRunnerTripwire({
+      workspaceDir: ws,
+      runner: "bun",
+      command: { cmd: slow, args: ["{file}"] },
+      timeoutMs: 80,
+    });
+    expect(timedOut.ok).toBe(false);
+    expect(timedOut.passRun.timedOut).toBe(true);
+    expect(timedOut.reason).toContain("timed out");
+    expect(remainingTripwires(ws)).toEqual([]);
+
+    const missingWs = runRunnerTripwire({ workspaceDir: join(ws, "no-such-dir"), runner: "bun" });
+    expect(missingWs.ok).toBe(false);
+    expect(missingWs.reason).toContain("does not exist");
+
+    const badTimeout = runRunnerTripwire({ workspaceDir: ws, runner: "bun", timeoutMs: 0 });
+    expect(badTimeout.ok).toBe(false);
+    expect(badTimeout.reason).toContain("timeoutMs");
+
+    const roWs = makeDir("tripwire-ro-");
+    chmodSync(roWs, 0o555);
+    try {
+      const roFail = runRunnerTripwire({ workspaceDir: roWs, runner: "bun" });
+      expect(roFail.ok).toBe(false);
+      expect(roFail.reason).toContain("failed to create sentinel directory");
+
+      const writableParent = makeDir("tripwire-ro-parent-");
+      const roOk = runRunnerTripwire({ workspaceDir: roWs, runner: "bun", sentinelParentDir: writableParent });
+      expect(roOk.ok).toBe(true);
+      expect(remainingTripwires(writableParent)).toEqual([]);
+    } finally {
+      chmodSync(roWs, 0o755);
+    }
+  });
+});
