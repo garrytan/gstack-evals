@@ -11,7 +11,7 @@ import { compareCli } from "../../src/runner/compare.ts";
 import { l1Runner, RunnerCapStop, type ArmRequest, type ArmRunner, type ArmSession } from "../../src/workbench/arms.ts";
 import { appendLog, readLog } from "../../src/workbench/log.ts";
 import type { LoopConfig } from "../../src/workbench/loop.ts";
-import { closeLoop, graduate, loopPaths, opaqueTaskToken, openLoop, runTry, sanitizeComparisonForLog, showLog, type LoopDeps } from "../../src/workbench/ops.ts";
+import { closeLoop, graduate, loopPaths, opaqueTaskToken, openLoop, perArmSeedingAdmissionFloorMicros, runTry, sanitizeComparisonForLog, showLog, type LoopDeps } from "../../src/workbench/ops.ts";
 import { loopConfig, mockOkPreflightFetch, mockOkPreflightSelftest, STUB_PREFLIGHT_ENV } from "./helpers.ts";
 
 const dirs: string[] = [];
@@ -1269,6 +1269,73 @@ describe("decoupled per-session allowance, per-model caps, and allowance_stop se
     const floorRecOk = join(floorDir, "record-ok");
     recordApproval(floorRecOk, { action: "init", item: floorCfg.ledger.item, cap_micros: 103_600_000, quotes: [floorCfg.approval], admission: "warn" });
     expect(openLoop(floorPath, join(floorDir, "loops-ok"), { ...floorDeps, record: floorRecOk })).toBe(0);
+
+    // Alignment test (ops.ts:860): when rawStepWorst ($24) <= stepBudget ($25) on per-arm seeding,
+    // a $25 ledger item admits (floor $20.50) and completes Try 0 by clamping later arm leases to itemLeft;
+    // contrast: an item below the $20.50 floor refuses before spending, and an overrun below the $7.50 step floor CAP_STOPs.
+    const alignTasks = Array.from({ length: 12 }, (_, i) => "a" + (i + 1));
+    const alignLeases: number[] = [];
+    const alignOk = await opened({
+      cap: 25,
+      config: {
+        dev_slice: { tasks: alignTasks, task_digests: alignTasks.map((_, i) => hex(700 + i, 64)) },
+        runner: { ...loopConfig().runner, units: alignTasks } as LoopConfig["runner"],
+        per_try_cap_usd: 25,
+        session_allowance_usd: 2,
+        smoke_session_usd: 0.5,
+        baseline_seeding: "per-arm",
+      },
+      fake: {
+        calls: [],
+        cost: 500_000,
+        onRun: (req) => alignLeases.push(req.lease.reserved_micros),
+      },
+    });
+    expect(await runTry(alignOk.loop, { skill_sha: BASE, plan: "noise|floor|keep if delta > noise" }, alignOk.deps)).toBe(0);
+    // Smoke ($4 -> spends $1), none ($24 -> spends $6, $18 left), best clamps $24 -> $18 (spends $6, $12 left), candidate clamps $24 -> $12.
+    expect(alignLeases).toEqual([4_000_000, 24_000_000, 18_000_000, 12_000_000]);
+
+    const alignOverrun = await opened({
+      cap: 25,
+      config: {
+        dev_slice: { tasks: alignTasks, task_digests: alignTasks.map((_, i) => hex(750 + i, 64)) },
+        runner: { ...loopConfig().runner, units: alignTasks } as LoopConfig["runner"],
+        per_try_cap_usd: 25,
+        session_allowance_usd: 2,
+        smoke_session_usd: 0.5,
+        baseline_seeding: "per-arm",
+      },
+      fake: { calls: [], cost: 1_500_000 },
+    });
+    // Smoke spends $3 + none spends $18 = $21 -> $4 left < $7.50 step floor -> CAP_STOP before admitting grid-claude-best.
+    expect(await runTry(alignOverrun.loop, { skill_sha: BASE, plan: "noise|floor|keep if delta > noise" }, alignOverrun.deps)).toBe(10);
+    expect(alignOverrun.rows().at(-1)).toMatchObject({ kind: "incomplete", code: "CAP_STOP", stage: "grid-claude-best" });
+
+    // L1 per-arm seeding admission floor includes final-round allowance headroom (not just expected spend).
+    const l1Tasks = Array.from({ length: 14 }, (_, i) => "l1-" + (i + 1));
+    const l1Cfg = loopConfig({
+      dev_slice: { tasks: l1Tasks, task_digests: l1Tasks.map((_, i) => hex(800 + i, 64)) },
+      runner: {
+        kind: "l1",
+        task_set: "x",
+        timeout_s: 3600,
+        evals_sha: "2".repeat(40),
+        prepare_argv: ["p"],
+        table_config: "l1/table.json",
+        arm_map: { candidate: "a", best: "b", none: "none" },
+        vm_usd_per_hour: 1,
+        vm_reserve_hours: 1,
+      },
+      exposure: { kind: "harness", min_rate: 0.5 },
+      per_try_cap_usd: 80,
+      session_allowance_usd: 9,
+      smoke_session_usd: 2.2,
+      baseline_seeding: "per-arm",
+      try_hours: 1,
+    });
+    // Overhead = $2/step (try_hours=1 + vm_reserve_hours=1 at $1/h); smoke expected = $4.40+$2=$6.40;
+    // 2 prior grids = 2*($30.80+$2) = $65.60; final grid headroom = 13*$2.20+$9+$2 = $39.60 -> peak = $111.60.
+    expect(perArmSeedingAdmissionFloorMicros(l1Cfg)).toBe(111_600_000);
 
     // Direct helper check: unknown tasks, malformed digest values, and prefix-overlapping model IDs fail closed,
     // and deriving from raw task IDs directly avoids index-order mismatches with independently sorted digest arrays.

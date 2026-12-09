@@ -295,6 +295,50 @@ describe("report_harness_issue passive diagnostic channel", () => {
     expect(nlTrunc.redacted).toBe(true);
     expect(nlTrunc.text).not.toContain("abc123");
     expect(nlTrunc.text).toContain("status=ok");
+
+    // Multiline credential after separator (DB_PASSWORD:\n  secret and password:\n"secret").
+    const multiUnquoted = redactDiagnosticText("config:\nDB_PASSWORD:\n  hunter2", { maxChars: 500, singleLine: false, env: {} });
+    expect(multiUnquoted.redacted).toBe(true);
+    expect(multiUnquoted.text).not.toContain("hunter2");
+    const multiQuoted = redactDiagnosticText('password:\n"hunter3"', { maxChars: 500, singleLine: false, env: {} });
+    expect(multiQuoted.redacted).toBe(true);
+    expect(multiQuoted.text).not.toContain("hunter3");
+
+    // Full HTTP Cookie and Set-Cookie headers scrub every semicolon-separated cookie (not just the first).
+    const cookieHeader = redactDiagnosticText("Cookie: theme=dark; sid=secret-session-99; lang=en\nHost: api.example.com", {
+      maxChars: 500,
+      singleLine: false,
+      env: {},
+    });
+    expect(cookieHeader.redacted).toBe(true);
+    expect(cookieHeader.text).not.toContain("secret-session-99");
+    expect(cookieHeader.text).not.toContain("theme=dark");
+    expect(cookieHeader.text).toContain("Host: api.example.com");
+
+    const setCookie = redactDiagnosticText("Set-Cookie: pref=1; session_token=live-cookie-88; HttpOnly", {
+      maxChars: 500,
+      singleLine: true,
+      env: {},
+    });
+    expect(setCookie.redacted).toBe(true);
+    expect(setCookie.text).not.toContain("live-cookie-88");
+
+    // Non-secret false-positive safety: normal text and non-credential keys stay intact.
+    const benign = redactDiagnosticText('status: "ok", token_count: 42, cookie_banner: enabled, password reset failed', {
+      maxChars: 500,
+      singleLine: true,
+      env: {},
+    });
+    expect(benign.redacted).toBe(false);
+    expect(benign.text).toBe('status: "ok", token_count: 42, cookie_banner: enabled, password reset failed');
+
+    // Long unbroken non-delimiter string + long backslash run stay strictly linear (< 100ms).
+    const longWord = "a".repeat(50_000) + ' password="final-secret-77"';
+    const tLong = performance.now();
+    const longRes = redactDiagnosticText(longWord, { maxChars: 500, singleLine: true, env: {} });
+    expect(performance.now() - tLong).toBeLessThan(100);
+    expect(longRes.redacted).toBe(true);
+    expect(longRes.text).not.toContain("final-secret-77");
   });
 });
 

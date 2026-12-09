@@ -172,11 +172,8 @@ export function perArmSeedingAdmissionFloorMicros(c: LoopConfig): number {
       const sessions = mCount * tasksPerArm;
       const rawWorst = sessions * allow + overhead;
       const stepExpected = sessions * expected + overhead;
-      const minRound = (c.runner.kind === "review-units" ? 1 : mCount) * allow;
-      const stepFloor =
-        c.runner.kind === "review-units"
-          ? Math.max(0, sessions - 1) * expected + allow + overhead
-          : Math.max(stepExpected, overhead + minRound);
+      const roundWidth = c.runner.kind === "review-units" ? 1 : mCount;
+      const stepFloor = Math.max(0, sessions - roundWidth) * expected + roundWidth * allow + overhead;
       const runFloor = Math.min(rawWorst, stepFloor);
       peak = Math.max(peak, priorExpected + runFloor);
       priorExpected += stepExpected;
@@ -795,9 +792,11 @@ async function runTryLocked(
       for (const st of steps) {
         const isGridStep = st.label.startsWith("grid");
         const rawW = worstOf(st);
-        const minR = isGridStep ? (c.runner.kind === "review-units" ? st.arms.length * allowance : st.models.length * allowance) : 0;
+        const roundW = c.runner.kind === "review-units" ? st.arms.length : st.models.length;
         const stFloor = isGridStep
-          ? (c.runner.kind === "review-units" ? reviewStepHeadroom(st) : Math.max(expectedOf(st), overhead + minR))
+          ? (c.runner.kind === "review-units"
+              ? reviewStepHeadroom(st)
+              : Math.max(0, sessionsOf(st) - roundW) * expectedSession + roundW * allowance + overhead)
           : rawW;
         const reqFloor = isGridStep ? Math.min(rawW, stFloor) : rawW;
         peakRequired = Math.max(peakRequired, priorExpected + reqFloor);
@@ -846,8 +845,11 @@ async function runTryLocked(
       const itemLeft = itemStatus && itemStatus.cap_micros !== null ? Math.max(0, itemStatus.left_micros) : null;
       const minStepRound = isGrid ? (c.runner.kind === "review-units" ? st.arms.length * allowance : st.models.length * allowance) : 0;
       const rawStepWorst = worstOf(st);
+      const stepRoundWidth = c.runner.kind === "review-units" ? st.arms.length : st.models.length;
       const stepFloor = isGrid
-        ? (c.runner.kind === "review-units" ? reviewStepHeadroom(st) : Math.max(expectedOf(st), overhead + minStepRound))
+        ? (c.runner.kind === "review-units"
+            ? reviewStepHeadroom(st)
+            : Math.max(0, sessionsOf(st) - stepRoundWidth) * expectedSession + stepRoundWidth * allowance + overhead)
         : rawStepWorst;
       if (runLeft !== null) {
         const runFloor = isGrid ? Math.min(rawStepWorst, stepFloor) : rawStepWorst;
@@ -857,7 +859,7 @@ async function runTryLocked(
       }
       if (stepBudget <= overhead || (minStepRound > 0 && stepBudget < overhead + minStepRound)) throw new Stop("CAP_STOP", 10, st.label + " has " + usd(stepBudget) + " left inside the " + usd(tryCapMicros) + " try cap (needs " + usd(overhead + minStepRound) + " minimum), so no round can be admitted");
       let stepLease = Math.min(rawStepWorst, stepBudget);
-      if (isGrid && rawStepWorst > stepBudget && itemLeft !== null && itemLeft < stepLease) {
+      if (isGrid && (splitGrid || rawStepWorst > stepBudget) && itemLeft !== null && itemLeft < stepLease) {
         if (itemLeft < stepFloor) throw new Stop("CAP_STOP", 10, st.label + " has " + usd(itemLeft) + " left on line item " + c.ledger.item + " (needs " + usd(stepFloor) + " for expected spend and final round headroom), so no lease can be admitted");
         stepLease = itemLeft;
       }

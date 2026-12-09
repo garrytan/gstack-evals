@@ -76,38 +76,92 @@ const EXTRA_SECRET_PATTERNS: readonly [RegExp, string][] = [
   [/\bglpat-[A-Za-z0-9_-]{16,}\b/g, "[scrubbed]"],
   [/\bhf_[A-Za-z0-9]{20,}\b/g, "[scrubbed]"],
   [/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, "[scrubbed]"],
-  [/([a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+):([^/\s@]+)@/gi, "$1[scrubbed]:[scrubbed]@"],
+  [/(?<![a-z0-9+.-])([a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+):([^/\s@]+)@/gi, "$1[scrubbed]:[scrubbed]@"],
 ];
 
-const ASSIGNMENT_KEY_RE = /(?:\\?["'])?([A-Za-z0-9_-]+)(?:\\?["'])?[ \t]*[:=][ \t]*/g;
 const SENSITIVE_KEY_RE =
   /(?:^|[_-])(?:api[_-]?key|access[_-]?key|secret[_-]?key|private[_-]?key|auth(?:orization)?|token|secret|password|passwd|cookie|session[_-]?id)$/i;
+const COOKIE_KEY_RE = /(?:^|[_-])cookie$/i;
 const AUTH_SCHEME_RE = /^(?:Bearer|Basic|Token)[ \t]+/i;
 
+function isKeyChar(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) || // 0-9
+    (code >= 65 && code <= 90) || // A-Z
+    (code >= 97 && code <= 122) || // a-z
+    code === 95 || // _
+    code === 45 // -
+  );
+}
+
 /**
- * Single-pass linear-time scanner that redacts quoted, escaped-JSON, truncated/unclosed quoted,
- * and unquoted credential assignments (including embedded backslashes) without regex backtracking.
+ * Strictly O(N) single-pass character scanner (zero backtracking regexes) that redacts
+ * quoted, escaped-JSON, truncated/unclosed quoted, multiline-after-separator, full Cookie
+ * header, and unquoted credential values (including embedded backslashes).
  */
 function redactCredentialAssignments(input: string): string {
-  ASSIGNMENT_KEY_RE.lastIndex = 0;
+  const len = input.length;
   let out = "";
   let cursor = 0;
-  let match: RegExpExecArray | null;
+  let scanFloor = 0;
+  let pos = 0;
 
-  while ((match = ASSIGNMENT_KEY_RE.exec(input)) !== null) {
-    if (match.index < cursor) continue;
-    const keyName = match[1]!;
-    if (!SENSITIVE_KEY_RE.test(keyName)) continue;
+  while (pos < len) {
+    const ch = input[pos]!;
+    if (ch !== ":" && ch !== "=") {
+      pos += 1;
+      continue;
+    }
 
-    const valStart = match.index + match[0].length;
-    if (valStart >= input.length) break;
+    const sep = pos;
+    // Walk backward from sep - 1 (bounded by scanFloor) to extract the key identifier.
+    let kEnd = sep;
+    while (kEnd > scanFloor && (input[kEnd - 1] === " " || input[kEnd - 1] === "\t")) {
+      kEnd -= 1;
+    }
+    if (kEnd > scanFloor && (input[kEnd - 1] === '"' || input[kEnd - 1] === "'")) {
+      kEnd -= 1;
+      if (kEnd > scanFloor && input[kEnd - 1] === "\\") kEnd -= 1;
+    }
+    let kStart = kEnd;
+    while (kStart > scanFloor && isKeyChar(input.charCodeAt(kStart - 1))) {
+      kStart -= 1;
+    }
+    scanFloor = sep + 1;
+
+    if (kStart === kEnd) {
+      pos = sep + 1;
+      continue;
+    }
+    const keyName = input.slice(kStart, kEnd);
+    if (!SENSITIVE_KEY_RE.test(keyName)) {
+      pos = sep + 1;
+      continue;
+    }
+
+    // Consume horizontal whitespace and at most one newline + indentation after the separator.
+    let valStart = sep + 1;
+    while (valStart < len && (input[valStart] === " " || input[valStart] === "\t")) {
+      valStart += 1;
+    }
+    if (valStart < len && input[valStart] === "\n") {
+      valStart += 1;
+      while (valStart < len && (input[valStart] === " " || input[valStart] === "\t")) {
+        valStart += 1;
+      }
+    }
+    if (valStart >= len || input[valStart] === "\n") {
+      pos = valStart;
+      scanFloor = valStart;
+      continue;
+    }
 
     let quote = "";
     if (input[valStart] === '"' || input[valStart] === "'") {
       quote = input[valStart]!;
     } else if (
       input[valStart] === "\\" &&
-      valStart + 1 < input.length &&
+      valStart + 1 < len &&
       (input[valStart + 1] === '"' || input[valStart + 1] === "'")
     ) {
       quote = input.slice(valStart, valStart + 2);
@@ -117,19 +171,19 @@ function redactCredentialAssignments(input: string): string {
       const innerStart = valStart + quote.length;
       let i = innerStart;
       let closed = false;
-      while (i < input.length && input[i] !== "\n") {
+      while (i < len && input[i] !== "\n") {
         if (quote.length === 2) {
-          if (input[i] === "\\" && i + 1 < input.length && input[i + 1] === quote[1]) {
+          if (input[i] === "\\" && i + 1 < len && input[i + 1] === quote[1]) {
             closed = true;
             break;
           }
-          if (input[i] === "\\" && i + 1 < input.length && input[i + 1] === "\\") {
+          if (input[i] === "\\" && i + 1 < len && input[i + 1] === "\\") {
             i += 2;
             continue;
           }
           i += 1;
         } else {
-          if (input[i] === "\\" && i + 1 < input.length && input[i + 1] !== "\n") {
+          if (input[i] === "\\" && i + 1 < len && input[i + 1] !== "\n") {
             i += 2;
             continue;
           }
@@ -145,27 +199,49 @@ function redactCredentialAssignments(input: string): string {
         out += input.slice(cursor, innerStart) + "[scrubbed]" + (closed ? quote : "");
         cursor = valEnd;
       }
-      ASSIGNMENT_KEY_RE.lastIndex = Math.max(ASSIGNMENT_KEY_RE.lastIndex, valEnd);
+      pos = valEnd;
+      scanFloor = valEnd;
       continue;
     }
 
+    // Full HTTP Cookie / Set-Cookie header value (multiple semicolon-separated cookies until line/struct end).
+    if (ch === ":" && COOKIE_KEY_RE.test(keyName)) {
+      let i = valStart;
+      while (i < len) {
+        const c = input[i]!;
+        if (c === "\n" || c === "\r" || c === '"' || c === "'" || c === "}" || c === "]") break;
+        i += 1;
+      }
+      while (i > valStart && (input[i - 1] === " " || input[i - 1] === "\t")) {
+        i -= 1;
+      }
+      if (i > valStart) {
+        out += input.slice(cursor, valStart) + "[scrubbed]";
+        cursor = i;
+      }
+      pos = i;
+      scanFloor = i;
+      continue;
+    }
+
+    // Unquoted value: skip optional auth scheme prefix, consume until delimiter or newline (keeping backslashes).
     let scan = valStart;
-    const scheme = AUTH_SCHEME_RE.exec(input.slice(scan));
+    const scheme = AUTH_SCHEME_RE.exec(input.slice(scan, scan + 16));
     if (scheme) scan += scheme[0].length;
     let i = scan;
-    while (i < input.length) {
-      const ch = input[i]!;
+    while (i < len) {
+      const c = input[i]!;
       if (
-        ch === " " ||
-        ch === "\t" ||
-        ch === "\n" ||
-        ch === "\r" ||
-        ch === '"' ||
-        ch === "'" ||
-        ch === "," ||
-        ch === ";" ||
-        ch === "}" ||
-        ch === "]"
+        c === " " ||
+        c === "\t" ||
+        c === "\n" ||
+        c === "\r" ||
+        c === '"' ||
+        c === "'" ||
+        c === "," ||
+        c === ";" ||
+        c === "}" ||
+        c === "]"
       ) {
         break;
       }
@@ -174,7 +250,11 @@ function redactCredentialAssignments(input: string): string {
     if (i > scan) {
       out += input.slice(cursor, valStart) + "[scrubbed]";
       cursor = i;
-      ASSIGNMENT_KEY_RE.lastIndex = Math.max(ASSIGNMENT_KEY_RE.lastIndex, i);
+      pos = i;
+      scanFloor = i;
+    } else {
+      pos = valStart;
+      scanFloor = valStart;
     }
   }
 
@@ -187,6 +267,7 @@ const DIFF_BLOCK = /(?:^|\n)(?:diff --git [^\n]*|--- a\/[^\n]*\n\+\+\+ b\/[^\n]*
 const NUMBERED_LINES = /(?:^|\n)(?:\s*\d+(?:→|\t|: )[^\n]*(?:\n|$)){3,}/g;
 const CONTROL_CHARS = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
 const MAX_DIAGNOSTIC_LINES = 3;
+const MAX_RAW_SCAN_CHARS = 65_536;
 
 export interface RedactOptions {
   maxChars: number;
@@ -196,9 +277,10 @@ export interface RedactOptions {
 
 /** Deterministically strips secrets, raw file/code/diff dumps, control chars, and enforces maxChars. */
 export function redactDiagnosticText(raw: string, opts: RedactOptions): { text: string; redacted: boolean } {
-  const normalizedNewlines = raw.replace(/\r\n?/g, "\n");
+  const bounded = raw.length > MAX_RAW_SCAN_CHARS ? raw.slice(0, MAX_RAW_SCAN_CHARS) : raw;
+  const normalizedNewlines = bounded.replace(/\r\n?/g, "\n");
   let out = normalizedNewlines.replace(CONTROL_CHARS, "");
-  let redacted = out !== normalizedNewlines;
+  let redacted = bounded.length !== raw.length || out !== normalizedNewlines;
 
   const apply = (pattern: RegExp, replacement: string) => {
     const next = out.replace(pattern, replacement);
