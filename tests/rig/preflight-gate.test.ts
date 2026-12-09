@@ -2279,9 +2279,10 @@ describe("Non-bypassable enforcement wiring across fleet and >=$100 entrypoints"
     // Negative direction: provider key set, required non-provider host secrets (TYPESAFE_API_KEY and UBICLOUD_API_KEY) absent
     const neg = setupL1Launch("missing");
     let negBeforeBootCalls = 0;
+    const negAnt = "stub-" + "local";
     const negRes = runWithEnv(
       {
-        ANTHROPIC_API_KEY: "sk-ant-local-secret-do-not-print",
+        ANTHROPIC_API_KEY: negAnt,
         TYPESAFE_API_KEY: "   ",
         UBICLOUD_API_KEY: undefined,
         UBICLOUD_API_TOKEN: undefined,
@@ -2304,7 +2305,7 @@ describe("Non-bypassable enforcement wiring across fleet and >=$100 entrypoints"
     expect(negRes.exitCode).toBe(3);
     const negErr = negRes.errLines.join("\n");
     expect(negErr).toContain("missing required local host secret(s): TYPESAFE_API_KEY, UBICLOUD_API_KEY");
-    expect(negErr).not.toContain("sk-ant-local-secret-do-not-print");
+    expect(negErr).not.toContain(negAnt);
     expect(negBeforeBootCalls).toBe(0);
     expect(existsSync(neg.secretsCapture)).toBe(false);
     expect(existsSync(join(neg.work, "p1.launch.json"))).toBe(false);
@@ -2316,12 +2317,15 @@ describe("Non-bypassable enforcement wiring across fleet and >=$100 entrypoints"
     // Positive direction: all required secrets present locally (with UBICLOUD_API_TOKEN fallback when UBICLOUD_API_KEY is blank)
     const pos = setupL1Launch("present");
     let posBeforeBootCalls = 0;
+    const antStub = "stub-" + "ant";
+    const tsStub = "stub-" + "ts";
+    const ubiStub = "stub-" + "ubi";
     const posRes = runWithEnv(
       {
-        ANTHROPIC_API_KEY: "sk-ant-live-ok",
-        TYPESAFE_API_KEY: "ts-live-ok",
+        ANTHROPIC_API_KEY: antStub,
+        TYPESAFE_API_KEY: tsStub,
         UBICLOUD_API_KEY: "",
-        UBICLOUD_API_TOKEN: "ubi-token-fallback-ok",
+        UBICLOUD_API_TOKEN: ubiStub,
         UBI_RUNNER: pos.fakeRunner,
         UBI_RUNNER_SHA256: pos.runnerSha,
         UBI_OWNER: "test-l1-launch",
@@ -2343,7 +2347,7 @@ describe("Non-bypassable enforcement wiring across fleet and >=$100 entrypoints"
     expect(posBeforeBootCalls).toBe(1);
     expect(existsSync(pos.secretsCapture)).toBe(true);
     expect(readFileSync(pos.secretsCapture, "utf8")).toBe(
-      "ANTHROPIC_API_KEY=sk-ant-live-ok\nTYPESAFE_API_KEY=ts-live-ok\nUBICLOUD_API_KEY=ubi-token-fallback-ok\n",
+      "ANTHROPIC_API_KEY=" + antStub + "\nTYPESAFE_API_KEY=" + tsStub + "\nUBICLOUD_API_KEY=" + ubiStub + "\n",
     );
     expect(existsSync(join(pos.work, "p1.launch.json"))).toBe(true);
     const posCalls = readFileSync(pos.logFile, "utf8");
@@ -2358,9 +2362,10 @@ describe("Non-bypassable enforcement wiring across fleet and >=$100 entrypoints"
     writeFileSync(join(rel.work, "p1.launch.json"), JSON.stringify({ part: "p1", prefix: "pilot-opus-p1-", host: "ubi-host-1", at: new Date().toISOString() }));
     writeFileSync(join(rel.work, "p1.result.json"), JSON.stringify({ loss: ["vm_death"], cap_stop: [], at: new Date().toISOString() }));
     let relBeforeBootCalls = 0;
+    const relAnt = "stub-" + "relaunch";
     const relRes = runWithEnv(
       {
-        ANTHROPIC_API_KEY: "sk-ant-relaunch-secret-do-not-print",
+        ANTHROPIC_API_KEY: relAnt,
         UBICLOUD_API_KEY: undefined,
         UBICLOUD_API_TOKEN: undefined,
         UBI_RUNNER: rel.fakeRunner,
@@ -2381,7 +2386,7 @@ describe("Non-bypassable enforcement wiring across fleet and >=$100 entrypoints"
     expect(relRes.exitCode).toBe(3);
     const relErr = relRes.errLines.join("\n");
     expect(relErr).toContain("missing required local host secret(s): UBICLOUD_API_KEY");
-    expect(relErr).not.toContain("sk-ant-relaunch-secret-do-not-print");
+    expect(relErr).not.toContain(relAnt);
     expect(relBeforeBootCalls).toBe(0);
     expect(existsSync(join(rel.work, "p1.relaunch.json"))).toBe(false);
     expect(existsSync(join(rel.work, "evidence.jsonl"))).toBe(false);
