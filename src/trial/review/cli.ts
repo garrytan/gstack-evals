@@ -7,9 +7,9 @@ import { BACKGROUND_WAIT_MS, MAX_TURNS, SYSTEM_PROMPTS, type SystemPrompt } from
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { ceoSuiteBinding, insideRepo, loadSuite, readsSealedRoot, resolveUnit, type Unit } from "../../../lanes/review-noloss/suite.ts";
-import { exportLease, ledgerStatus } from "../../runner/ledger/ledger.ts";
+import { exportLease, ledgerStatus, machineId } from "../../runner/ledger/ledger.ts";
 import { cellFor } from "../../arms/cells.ts";
-import { rigAdmission } from "../../rig/admission.ts";
+import { hostFingerprint, rigAdmission } from "../../rig/admission.ts";
 import {
   assertPreflightGate,
   resolvePreflightTargets,
@@ -18,7 +18,7 @@ import {
   type SelftestRunner,
 } from "../../rig/preflight-gate.ts";
 import { ledgerPath, recordPath } from "../../runner/ledger/paths.ts";
-import { LedgerError, type LeaseFile } from "../../runner/ledger/record.ts";
+import { capStopRefusal, LedgerError, readItem, type LeaseFile } from "../../runner/ledger/record.ts";
 import { DEFAULT_RESERVATION_WAIT_MS } from "../../runner/proxy/metering-proxy.ts";
 import { CAP_STOP_EXIT } from "../../runner/spend.ts";
 import { recipeHash, recipeInputs } from "../../rig/recipe.ts";
@@ -197,6 +197,117 @@ export interface ReviewUnitsGateOptions {
   preflightSelftest?: SelftestRunner;
 }
 
+/** Sums cellItems cell caps and optional retry cap in rounded integer micro-dollars (zero float drift). */
+export function sumCellItemsCapMicros(cellItems: CellItems): number {
+  return (
+    Object.values(cellItems.cells).reduce((sum, c) => sum + Math.round(c.cap_usd * 1_000_000), 0) +
+    (cellItems.retry ? Math.round(cellItems.retry.cap_usd * 1_000_000) : 0)
+  );
+}
+
+/**
+ * Verifies ledger lease eligibility and required trial rig admission before live Check B probes run.
+ * Throws registered LedgerError codes (E_LEDGER_MISSING, E_ITEM_BOUND, CAP_STOP, E_LEASE_UNSETTLED,
+ * E_RIG_UNPROVEN, or E_LEDGER_RECORD on a damaged record) so billable probes never run on an item openLease will refuse.
+ */
+export function checkReviewLedgerAdmissions(
+  record: string,
+  entries: ReadonlyArray<{ item: string; runId: string; capMicros: number }>,
+  dockerBin: string,
+): void {
+  const cachedFingerprints = new Map<string, ReturnType<typeof hostFingerprint>>();
+  const checkAdmission = rigAdmission({
+    proof: "trial",
+    fingerprint: (proof) => {
+      let fp = cachedFingerprints.get(proof);
+      if (!fp) {
+        fp = hostFingerprint(proof, dockerBin);
+        cachedFingerprints.set(proof, fp);
+      }
+      return fp;
+    },
+  });
+  const plannedMicrosByItem = new Map<string, number>();
+  const slotsByItem = new Map<string, number>();
+  const nowIso = new Date().toISOString();
+  for (const entry of entries) {
+    const state = readItem(record, entry.item);
+    if (state.cap_micros === null) {
+      throw new LedgerError(
+        "E_LEDGER_MISSING",
+        "no approved cap is on record for line item " +
+          entry.item +
+          " in " +
+          record +
+          "; record it with gstack-evals ledger init before running paid probes",
+      );
+    }
+    if (state.run_id !== null && state.run_id !== entry.runId) {
+      throw new LedgerError(
+        "E_ITEM_BOUND",
+        "line item " + entry.item + " is bound to run " + state.run_id + ", so run " + entry.runId + " cannot spend from it",
+      );
+    }
+    const stop = capStopRefusal(state);
+    if (stop) throw stop;
+    if (state.open) {
+      throw new LedgerError(
+        "E_LEASE_UNSETTLED",
+        "lease " +
+          state.open.lease_id +
+          " on line item " +
+          entry.item +
+          " (machine " +
+          state.open.machine_id +
+          ", " +
+          usd(state.open.reserved_micros) +
+          ") is still open; settle or reconcile it before running paid probes",
+      );
+    }
+    const left = state.cap_micros - state.committed_micros;
+    const needed = (plannedMicrosByItem.get(entry.item) ?? 0) + entry.capMicros;
+    if (!Number.isSafeInteger(entry.capMicros) || entry.capMicros <= 0 || needed > left) {
+      throw new LedgerError(
+        "CAP_STOP",
+        "line item " +
+          entry.item +
+          " has " +
+          usd(Math.max(left, 0)) +
+          " left of its " +
+          usd(state.cap_micros) +
+          " cap (" +
+          usd(state.committed_micros) +
+          " committed); this launch asks for " +
+          usd(needed),
+      );
+    }
+    plannedMicrosByItem.set(entry.item, needed);
+    if (state.admission !== "required") continue;
+    const offset = (slotsByItem.get(entry.item) ?? 0) + 1;
+    slotsByItem.set(entry.item, offset);
+    const seq = state.leases.length + offset;
+    const candidate: LeaseFile = {
+      schema: 1,
+      kind: "lease",
+      item: entry.item,
+      seq,
+      lease_id: entry.item + "." + String(seq).padStart(4, "0") + ".000000",
+      run_id: entry.runId,
+      machine_id: machineId(),
+      reserved_micros: entry.capMicros,
+      expires_at: nowIso,
+      created_at: nowIso,
+    };
+    const unproven = checkAdmission(record, candidate);
+    if (unproven) {
+      throw new LedgerError(
+        "E_RIG_UNPROVEN",
+        "line item " + entry.item + " requires admission, and a review-units grid needs the trial proof: " + unproven,
+      );
+    }
+  }
+}
+
 export async function main(argv: string[], io: Io = { out: console.log, err: console.error }, env: Env = process.env, gateOpts: ReviewUnitsGateOptions = {}): Promise<number> {
   if (argv.some((a, i) => a === "--plan" && argv[i + 1] === PV_LENS)) return pvMain(argv, io, env);
   if (argv.some((a, i) => a === "--plan" && argv[i + 1] === ER_LENS)) return erMain(argv, io, env);
@@ -215,7 +326,7 @@ export async function main(argv: string[], io: Io = { out: console.log, err: con
     }
     const message = (e as Error).message;
     const code = (e as { code?: unknown }).code;
-    io.err(/^E_[A-Z_]+[: ]/.test(message) ? message : (typeof code === "string" && /^E_[A-Z_]+$/.test(code) ? code : "E_INTERNAL") + " review-units: " + message);
+    io.err(/^(?:E_[A-Z_]+|CAP_STOP)[: ]/.test(message) ? message : (typeof code === "string" && /^(?:E_[A-Z_]+|CAP_STOP)$/.test(code) ? code : "E_INTERNAL") + " review-units: " + message);
     return 2;
   }
 }
@@ -468,11 +579,15 @@ async function reviewUnits(argv: string[], io: Io, env: Env, gateOpts: ReviewUni
   if (allowance !== null && !(allowance > 0)) throw new Usage("--allowance must be a positive number of dollars");
   const leaseFlag = one("--lease");
   if (leaseFlag !== null && (one("--item") !== null || one("--spend-cap") !== null)) throw new Usage("--lease names its line item and amount; leave out --item and --spend-cap");
+  const record = recordPath(one("--record") ?? undefined, env).path;
+  const dockerBin = env.GSTACK_EVALS_DOCKER_BIN || "docker";
   let held: LeaseFile | null = null;
   try {
-    const record = recordPath(one("--record") ?? undefined, env).path;
     held = leaseFlag === null ? null : exportLease(record, leaseFlag);
-    const unproven = held && ledgerStatus(record, held.item)[0]?.admission === "required" ? rigAdmission({ proof: "trial" })(record, held) : null;
+    const unproven =
+      held && ledgerStatus(record, held.item)[0]?.admission === "required"
+        ? rigAdmission({ proof: "trial", fingerprint: (proof) => hostFingerprint(proof, dockerBin) })(record, held)
+        : null;
     if (unproven) throw new Usage("E_RIG_UNPROVEN line item " + held!.item + " requires admission, and a review-units grid needs the trial proof: " + unproven);
   } catch (e) {
     if (e instanceof LedgerError) throw new Usage(e.code + " " + e.message);
@@ -606,12 +721,34 @@ async function reviewUnits(argv: string[], io: Io, env: Env, gateOpts: ReviewUni
     throw new Usage((e as Error).message + "; a ceo-outcome run records its units dir's digest, so ceo rows can bind --units to it\n  fix: pass --sealed-root <dir>, the root whose units dir holds every unit's key.json and plan.md");
   }
 
+  const runId = held?.run_id ?? prior?.run_id ?? newRunId("review-units");
+
   // Enforce non-bypassable Check A + Check B before any image check, unit build, or Docker rig on live >= $100 waves.
   if (upstream === null) {
-    const cellCapUsd = cellItems
-      ? Object.values(cellItems.cells).reduce((sum, c) => sum + c.cap_usd, 0) + (cellItems.retry?.cap_usd ?? 0)
-      : null;
-    if (shouldEnforcePreflightGate({ budgetCapMicros: cap, budgetCapUsd: cellCapUsd })) {
+    const cellCapMicros = cellItems ? sumCellItemsCapMicros(cellItems) : null;
+    if (shouldEnforcePreflightGate({ budgetCapMicros: cellItems ? cellCapMicros : cap })) {
+      // Check ledger lease eligibility and required admission for --item and --cell-items before Check B
+      // live provider probes run, while preserving normal openLease flow for <$100 and keyless launches.
+      if (!held) {
+        const orderedArms = [...specs.filter((a) => a.kind !== "placebo"), ...specs.filter((a) => a.kind === "placebo")];
+        const itemsToCheck: Array<{ item: string; runId: string; capMicros: number }> = cellItems
+          ? [
+              ...orderedArms.flatMap((a) =>
+                modelsOf(a.name).map((m) => {
+                  const id = armId(a.name, m);
+                  const c = cellItems.cells[id]!;
+                  return { item: c.item, runId: cellRunId(runId, id), capMicros: Math.round(c.cap_usd * 1_000_000) };
+                }),
+              ),
+              ...(cellItems.retry
+                ? [{ item: cellItems.retry.item, runId: cellItems.retry.run_id, capMicros: Math.round(cellItems.retry.cap_usd * 1_000_000) }]
+                : []),
+            ]
+          : item !== null && cap !== null
+            ? [{ item, runId, capMicros: cap }]
+            : [];
+        checkReviewLedgerAdmissions(record, itemsToCheck, dockerBin);
+      }
       const activeModels = [...new Set(arms.flatMap((a) => modelsOf(a.name)))];
       const probeModels = activeModels.length > 0 ? activeModels : models;
       const voiceModels: string[] = [];
@@ -747,7 +884,6 @@ async function reviewUnits(argv: string[], io: Io, env: Env, gateOpts: ReviewUni
   const tasks = join(out, "fixtures", "tasks.json");
   mkdirSync(dirname(tasks), { recursive: true });
   writeFileSync(tasks, "[]\n");
-  const runId = held?.run_id ?? prior?.run_id ?? newRunId("review-units");
   writeFileSync(runFile, JSON.stringify({ run_id: runId, ...(host === "codex" ? { host, codex_arms_sha256: codexArms!.sha256 } : {}), ...(upstream !== null ? { upstream: "keyless" } : {}), ...(prebuilt ? { unit_repos_sha256: prebuilt.sha256 } : {}), ...(orderSeed !== null ? { order_seed: orderSeed } : {}), ...(cellItems ? { cell_items_sha256: createHash("sha256").update(readFileSync(cellItemsFile!)).digest("hex") } : {}), ...(removeWebSearch ? { remove_voice_web_search: true } : {}), ...(noVoice ? { voice: false } : {}), ...(queueReservations ? { queue_reservations: true } : {}), ...(stripArmBundles ? { strip_arm_bundles: true } : {}), max_turns: maxTurns, session_kind: sessionKind, ...(armKinds.size ? { arm_session_kinds: Object.fromEntries([...armKinds].sort()) } : {}), background_wait_s: backgroundWaitS, ...(allowanceUsd !== null ? { allowance_usd: allowanceUsd } : {}), ...(mapPin ? { reader_map: { sha256: mapPin.sha256, gstack: mapPin.gstack } } : {}), ...(voices.size ? { arm_voices: Object.fromEntries([...voices].sort()) } : {}), ...(voiceCli !== null ? { voice_cli: voiceCli } : {}) }, null, 2) + "\n");
   const served = specs.map((a): ArmSpec => {
     if (a.kind !== "stack") return a;

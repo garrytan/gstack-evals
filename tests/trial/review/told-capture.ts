@@ -14,6 +14,7 @@ import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSyn
 import { join, relative } from "node:path";
 import { hostDriver, type HostDriverOptions } from "../../../src/adapters/host.ts";
 import { REPO_ROOT } from "../../../src/cli.ts";
+import { recordApproval } from "../../../src/runner/ledger/ledger.ts";
 import type { HostRig } from "../../../src/skill-eval/cli/run-host.ts";
 import * as runHost from "../../../src/skill-eval/cli/run-host.ts";
 import { removeTree } from "../../../src/trial/cleanup.ts";
@@ -151,8 +152,10 @@ export async function captureOne(name: string, args: readonly string[]): Promise
   const suite = JSON.parse(readFileSync(join(REPO_ROOT, "lanes", "review-noloss", "suites", "gsta167-14pr.json"), "utf8"));
   writeFileSync(join(root, "suite.json"), JSON.stringify({ ...suite, id: "capture", units: [{ ...unit, blockers: [{ ...suite.units[0].blockers[0], paths: ["src/a.ts"], file: "src/a.ts", line: 1 }] }], ineligible: [], excluded: [], frozen_bars: [] }));
   const out = join(root, "out");
+  const record = join(root, "record");
+  recordApproval(record, { action: "init", item: "capture", cap_micros: 1_000_000_000, admission: "warn", quotes: [{ words: "capture fixture", by: "test", source: "tests/trial/review/told-capture.ts" }] });
   const { main } = await import("../../../src/trial/review/cli.ts");
-  const argv = ["--suite", join(root, "suite.json"), "--units", "all", "--out", out, "--source", "garrytan/gstack=" + s.root, "--test", "garrytan/gstack=true", "--test", "garrytan/gbrain=true", "--item", "capture", "--spend-cap", "1000", "--parallel", "1", "--date", "2026-11-02", "--ledger", join(root, "ledger.sqlite"), "--record", join(root, "record"), ...args];
+  const argv = ["--suite", join(root, "suite.json"), "--units", "all", "--out", out, "--source", "garrytan/gstack=" + s.root, "--test", "garrytan/gstack=true", "--test", "garrytan/gbrain=true", "--item", "capture", "--spend-cap", "1000", "--parallel", "1", "--date", "2026-11-02", "--ledger", join(root, "ledger.sqlite"), "--record", record, ...args];
   const io = collect();
   if (process.env.CAPTURE_DEBUG) {
     const [o, e] = [io.out, io.err];
@@ -164,7 +167,7 @@ export async function captureOne(name: string, args: readonly string[]): Promise
     if (url.includes("anthropic.com") || url.includes("openrouter.ai/api/v1/messages")) {
       return new Response(JSON.stringify({ content: [{ type: "text", text: "OK" }], usage: { input_tokens: 4, output_tokens: 2 } }), { status: 200 });
     }
-    if (url.includes("openai.com")) {
+    if (url.includes("openai.com") || url.includes("/api/v1/responses")) {
       return new Response(JSON.stringify({ status: "completed", output_text: "OK", usage: { input_tokens: 4, output_tokens: 2, total_tokens: 6 } }), { status: 200 });
     }
     return new Response(JSON.stringify({ choices: [{ message: { content: "OK" } }], usage: { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 } }), { status: 200 });

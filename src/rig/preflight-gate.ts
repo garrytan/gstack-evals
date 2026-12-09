@@ -56,6 +56,7 @@ export type ProviderFailureKind =
   | "auth_rejected"
   | "prepayment_depleted"
   | "rate_limited"
+  | "not_found"
   | "upstream_5xx"
   | "http_error"
   | "network_error"
@@ -115,7 +116,7 @@ export interface SelftestReport {
   durationMs: number;
 }
 
-export type OpenRouterApiFormat = "chat" | "messages";
+export type OpenRouterApiFormat = "chat" | "messages" | "responses";
 
 export interface PreflightTarget {
   provider: PreflightProvider;
@@ -464,8 +465,9 @@ export function resolveModelRoute(
 
   const finalize = (res: ModelRouteResolution | null): ModelRouteResolution | null => {
     if (!res) return null;
-    if (res.provider === "openrouter" && !res.apiFormat && opts.host === "claude") {
-      return { ...res, apiFormat: "messages" };
+    if (res.provider === "openrouter" && !res.apiFormat) {
+      if (opts.host === "claude") return { ...res, apiFormat: "messages" };
+      if (opts.host === "codex") return { ...res, apiFormat: "responses" };
     }
     return res;
   };
@@ -479,7 +481,17 @@ export function resolveModelRoute(
       const pin = Array.isArray(only) && typeof only[0] === "string" && only[0].trim() ? only[0].trim() : undefined;
       const routeCfg = proxyCfg?.routes?.[entry.route];
       const apiFormat: OpenRouterApiFormat | undefined =
-        entry.route === "openrouter" && routeCfg?.api !== "responses" ? "messages" : undefined;
+        entry.route === "openrouter"
+          ? routeCfg?.api === "responses"
+            ? "responses"
+            : routeCfg?.api === "chat"
+              ? "chat"
+              : routeCfg?.api === "messages"
+                ? "messages"
+                : opts.host === "codex"
+                  ? "responses"
+                  : "messages"
+          : undefined;
       return finalize({
         provider: entry.route,
         probeModel: entry.upstream_model?.trim() || raw,
@@ -589,11 +601,11 @@ export function resolvePreflightTargets(
     record(id, true, mHost);
     if (extra?.codexVoice && mHost !== "codex") {
       const voice = cellFor(id).voice;
-      if (voice) record(voice, false);
+      if (voice) record(voice, false, "codex");
     }
   }
   for (const v of extra?.voiceModels ?? []) {
-    if (v.trim()) record(v.trim(), false);
+    if (v.trim()) record(v.trim(), false, "codex");
   }
   if (extra?.judgeModel) record(extra.judgeModel, false);
   for (const p of extra?.extraProviders ?? []) {
@@ -781,6 +793,9 @@ export function classifyProviderResponse(
   if (status === 429) {
     return fail("rate_limited", "HTTP 429 rate limited or quota exhausted" + errSuffix);
   }
+  if (status === 404) {
+    return fail("not_found", "HTTP 404 unsupported endpoint or model" + errSuffix);
+  }
   if (status >= 500 && status <= 599) {
     return fail("upstream_5xx", "HTTP " + status + " upstream server error" + errSuffix);
   }
@@ -831,9 +846,18 @@ export function classifyProviderResponse(
       return fail("empty_200", "HTTP " + status + " Anthropic reply reported zero output or total tokens", outputTokens ?? 0, totalTokens ?? 0);
     }
   } else if (provider === "openrouter") {
-    const expectMessages =
-      opts.apiFormat === "messages" ? true : opts.apiFormat === "chat" ? false : Array.isArray(parsed.content);
-    if (expectMessages) {
+    const detectedFormat: OpenRouterApiFormat =
+      opts.apiFormat ??
+      (Array.isArray(parsed.content)
+        ? "messages"
+        : Array.isArray(parsed.output) ||
+            typeof parsed.output_text === "string" ||
+            parsed.object === "response" ||
+            ((parsed.status === "failed" || parsed.status === "cancelled" || parsed.status === "incomplete") &&
+              !Array.isArray(parsed.choices))
+          ? "responses"
+          : "chat");
+    if (detectedFormat === "messages") {
       // OpenRouter Anthropic Messages adapter (/api/v1/messages)
       if (!Array.isArray(parsed.content) || parsed.content.length === 0) {
         return fail("empty_200", "HTTP " + status + " OpenRouter messages reply missing content array");
@@ -854,6 +878,56 @@ export function classifyProviderResponse(
       if (!outputTokens || !totalTokens) {
         return fail("empty_200", "HTTP " + status + " OpenRouter messages reply reported zero or inconsistent output/total tokens", outputTokens ?? 0, totalTokens ?? 0);
       }
+    } else if (detectedFormat === "responses") {
+      // OpenRouter OpenAI-compatible Responses API (/api/v1/responses)
+      if (typeof parsed.status === "string" && parsed.status.trim().toLowerCase() !== "completed") {
+        return fail("empty_200", "HTTP " + status + " OpenRouter responses reply ended with status=" + parsed.status);
+      }
+      if (!Array.isArray(parsed.output) && typeof parsed.output_text !== "string") {
+        return fail("empty_200", "HTTP " + status + " OpenRouter responses reply missing output");
+      }
+      if (Array.isArray(parsed.output)) {
+        for (const item of parsed.output) {
+          if (!item || typeof item !== "object") continue;
+          const rec = item as Record<string, unknown>;
+          if (rec.error !== undefined && rec.error !== null) {
+            return fail(
+              "empty_200",
+              "HTTP " + status + " OpenRouter responses output item carried error: " + extractErrorSnippet(rec, secrets, opts.env),
+            );
+          }
+          if (typeof rec.status === "string" && rec.status.trim().toLowerCase() !== "completed") {
+            return fail(
+              "empty_200",
+              "HTTP " + status + " OpenRouter responses output item ended with status=" + rec.status,
+            );
+          }
+        }
+      }
+      const outputText = typeof parsed.output_text === "string" ? parsed.output_text : "";
+      const fromOutput = Array.isArray(parsed.output)
+        ? parsed.output
+            .filter((item): item is Record<string, unknown> => !!item && typeof item === "object" && (item as Record<string, unknown>).type === "message")
+            .map((item) => extractTextFromContentParts(item.content))
+            .join("")
+        : "";
+      text = (outputText || fromOutput).trim();
+      if (!text) {
+        return fail("empty_200", "HTTP " + status + " OpenRouter responses reply returned empty output content");
+      }
+      const usage = parsed.usage && typeof parsed.usage === "object" ? (parsed.usage as Record<string, unknown>) : null;
+      if (!usage) return fail("empty_200", "HTTP " + status + " OpenRouter responses reply missing usage object");
+      outputTokens = positiveNum(usage.output_tokens) ?? positiveNum(usage.completion_tokens);
+      const respFallbackTotal = nonNegNum(usage.input_tokens) + nonNegNum(usage.prompt_tokens) + (outputTokens ?? 0);
+      totalTokens = resolveTotalTokens(usage.total_tokens, respFallbackTotal, outputTokens);
+      if (!outputTokens || !totalTokens) {
+        return fail(
+          "empty_200",
+          "HTTP " + status + " OpenRouter responses reply reported zero or inconsistent output/total tokens",
+          outputTokens ?? 0,
+          totalTokens ?? 0,
+        );
+      }
     } else {
       if (!Array.isArray(parsed.choices) || parsed.choices.length === 0) {
         return fail("empty_200", "HTTP " + status + " OpenRouter reply missing choices");
@@ -864,6 +938,16 @@ export function classifyProviderResponse(
       }
       if (first.error !== undefined && first.error !== null) {
         return fail("empty_200", "HTTP " + status + " OpenRouter choice[0] carried error: " + extractErrorSnippet(parsed, secrets, opts.env));
+      }
+      if (typeof first.finish_reason === "string" && first.finish_reason.trim().toLowerCase() === "error") {
+        const nativeReason =
+          typeof first.native_finish_reason === "string" && first.native_finish_reason.trim()
+            ? " (native_finish_reason=" + first.native_finish_reason.trim() + ")"
+            : "";
+        return fail(
+          "empty_200",
+          "HTTP " + status + " OpenRouter choice[0] ended with finish_reason=error" + nativeReason,
+        );
       }
       const msg = first.message && typeof first.message === "object" ? (first.message as Record<string, unknown>) : null;
       const rawContent = msg ? extractTextFromContentParts(msg.content) : typeof first.text === "string" ? first.text : "";
@@ -1053,6 +1137,34 @@ export function buildProviderProbeRequest(
             provider: routing,
             messages: [{ role: "user", content: "Reply with OK." }],
           }),
+        },
+      };
+    }
+    if (apiFormat === "responses") {
+      const body: Record<string, unknown> = {
+        model,
+        max_output_tokens: 128,
+        store: false,
+        provider: routing,
+        input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "Reply with OK." }] }],
+      };
+      if (model.startsWith("google/gemini-")) {
+        body.reasoning = { effort: "low" };
+      }
+      return {
+        url: "https://openrouter.ai/api/v1/responses",
+        model,
+        vertexPinned,
+        apiFormat,
+        ...(activePin ? { providerPin: activePin } : {}),
+        init: {
+          method: "POST",
+          redirect: "error",
+          headers: {
+            "content-type": "application/json",
+            authorization: "Bearer " + apiKey,
+          },
+          body: JSON.stringify(body),
         },
       };
     }
@@ -1975,7 +2087,7 @@ export const HELP = `Usage: gstack-evals preflight-gate [options]
                          This option cannot bypass Check B inside paid launchers or Ubicloud boots.
   --model <provider=id>  Override the probe model for one provider (repeatable).
   --provider-pin <p=pin> Pin an OpenRouter upstream provider route (e.g. openrouter=google-vertex/global, repeatable).
-  --api-format <p=fmt>   OpenRouter probe wire format: chat (default) or messages (/api/v1/messages, repeatable).
+  --api-format <p=fmt>   OpenRouter probe wire format: chat (default), messages (/api/v1/messages), or responses (/api/v1/responses, repeatable).
   --timeout-ms <n>       Per-provider probe timeout in ms (default ${DEFAULT_PROBE_TIMEOUT_MS}).
   --json                 Print the structured JSON report.
   --help, -h             Show this help.
@@ -2065,14 +2177,14 @@ export async function preflightGateCli(
     } else if (arg === "--api-format") {
       const val = argv[++i];
       if (!val || !val.includes("=")) {
-        io.err(errorLines("E_USAGE", "preflight-gate: --api-format takes <provider>=<chat|messages>"));
+        io.err(errorLines("E_USAGE", "preflight-gate: --api-format takes <provider>=<chat|messages|responses>"));
         return 2;
       }
       const eq = val.indexOf("=");
       const p = val.slice(0, eq).trim();
       const fmt = val.slice(eq + 1).trim();
-      if (p !== "openrouter" || (fmt !== "chat" && fmt !== "messages")) {
-        io.err(errorLines("E_USAGE", "preflight-gate: invalid --api-format " + JSON.stringify(val) + "; expected openrouter=chat or openrouter=messages"));
+      if (p !== "openrouter" || (fmt !== "chat" && fmt !== "messages" && fmt !== "responses")) {
+        io.err(errorLines("E_USAGE", "preflight-gate: invalid --api-format " + JSON.stringify(val) + "; expected openrouter=chat, openrouter=messages, or openrouter=responses"));
         return 2;
       }
       apiFormats[p] = fmt;
