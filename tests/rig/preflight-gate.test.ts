@@ -38,7 +38,7 @@ import * as skillEvalModule from "../../src/skill-eval/cli/skill-eval.ts";
 import * as proxyPreflightModule from "../../src/trial/review/proxy-preflight.ts";
 import { resolveCall } from "../../src/skill-eval/cli/call.ts";
 import { parseFlags, SKILL_EVAL_FLAGS } from "../../src/skill-eval/cli/flags.ts";
-import { preflight, preflightProviders, runLivePreflightGate } from "../../src/skill-eval/cli/preflight.ts";
+import { preflight, preflightProviders, preflightTargets, runLivePreflightGate } from "../../src/skill-eval/cli/preflight.ts";
 import { failClosedClassifierPreflight } from "../../src/trial/review/proxy-preflight.ts";
 import {
   lockHoldoutSplit,
@@ -1441,6 +1441,11 @@ describe("Non-bypassable enforcement wiring across fleet and >=$100 entrypoints"
   test("direct review-units CLI enforces Check A + Check B at >= $100 before image pin or unit builds", async () => {
     const dir = mkdtempSync(join(process.cwd(), ".preflight-ru-"));
     dirs.push(dir);
+    const ruRecord = join(tmp("preflight-ru-rec-"), "record");
+    const ruQuote = { words: "Approve keyless review-units test", by: "test", source: "tests/rig/preflight-gate.test.ts" };
+    for (const itemName of ["ru-preflight-item", "ru-preflight-stack", "ru-preflight-or"]) {
+      recordApproval(ruRecord, { action: "init", item: itemName, cap_micros: 150_000_000, quotes: [ruQuote], admission: "warn" });
+    }
     const outDir = join(dir, "out-ru");
     const probedUrls: string[] = [];
     const ruErr: string[] = [];
@@ -1456,6 +1461,8 @@ describe("Non-bypassable enforcement wiring across fleet and >=$100 entrypoints"
         "claude-opus-5-5",
         "--source",
         "garrytan/gstack=/nowhere",
+        "--record",
+        ruRecord,
         "--item",
         "ru-preflight-item",
         "--spend-cap",
@@ -1497,6 +1504,8 @@ describe("Non-bypassable enforcement wiring across fleet and >=$100 entrypoints"
         "claude-opus-5-5",
         "--source",
         "garrytan/gstack=/nowhere",
+        "--record",
+        ruRecord,
         "--item",
         "ru-preflight-stack",
         "--spend-cap",
@@ -1538,6 +1547,8 @@ describe("Non-bypassable enforcement wiring across fleet and >=$100 entrypoints"
         "--no-voice",
         "--source",
         "garrytan/gstack=/nowhere",
+        "--record",
+        ruRecord,
         "--item",
         "ru-preflight-or",
         "--spend-cap",
@@ -1839,8 +1850,8 @@ describe("Non-bypassable enforcement wiring across fleet and >=$100 entrypoints"
     expect(classifyProviderResponse("openrouter", 500, '{"error":{"message":"boom"}}', { apiFormat: "responses" }).kind).toBe("upstream_5xx");
     expect(classifyProviderResponse("openrouter", 503, "service unavailable", { apiFormat: "responses" }).kind).toBe("upstream_5xx");
 
-    // Classifier negative directions: HTTP 200 failed/incomplete/empty/mismatched-format envelopes
-    for (const badStatus of ["failed", "cancelled", "incomplete"] as const) {
+    // Classifier negative directions: HTTP 200 failed/incomplete/in_progress/queued/empty/mismatched-format envelopes
+    for (const badStatus of ["failed", "cancelled", "incomplete", "in_progress", "queued"] as const) {
       const r = classifyProviderResponse(
         "openrouter",
         200,
@@ -1851,18 +1862,21 @@ describe("Non-bypassable enforcement wiring across fleet and >=$100 entrypoints"
       expect(r.kind).toBe("empty_200");
       expect(r.detail).toContain("status=" + badStatus);
     }
-    const itemError = classifyProviderResponse(
-      "openrouter",
-      200,
-      JSON.stringify({
-        status: "completed",
-        output: [{ type: "message", status: "failed", content: [{ type: "output_text", text: "OK" }] }],
-        usage: { input_tokens: 4, output_tokens: 2 },
-      }),
-      { apiFormat: "responses" },
-    );
-    expect(itemError.ok).toBe(false);
-    expect(itemError.kind).toBe("empty_200");
+    for (const badItemStatus of ["failed", "incomplete", "in_progress"] as const) {
+      const itemError = classifyProviderResponse(
+        "openrouter",
+        200,
+        JSON.stringify({
+          status: "completed",
+          output: [{ type: "message", status: badItemStatus, content: [{ type: "output_text", text: "OK" }] }],
+          usage: { input_tokens: 4, output_tokens: 2 },
+        }),
+        { apiFormat: "responses" },
+      );
+      expect(itemError.ok).toBe(false);
+      expect(itemError.kind).toBe("empty_200");
+      expect(itemError.detail).toContain("status=" + badItemStatus);
+    }
 
     const reasoningOnly = classifyProviderResponse(
       "openrouter",
@@ -1956,6 +1970,10 @@ describe("Non-bypassable enforcement wiring across fleet and >=$100 entrypoints"
     );
     const ruDir = mkdtempSync(join(process.cwd(), ".preflight-ru-codex-"));
     dirs.push(ruDir);
+    const ruCodexRec = join(dir, "ru-codex-record");
+    const ruCodexQuote = { words: "Approve codex responses probe test", by: "test", source: "tests/rig/preflight-gate.test.ts" };
+    recordApproval(ruCodexRec, { action: "init", item: "ru-codex-or", cap_micros: 150_000_000, quotes: [ruCodexQuote], admission: "warn" });
+    recordApproval(ruCodexRec, { action: "init", item: "ru-or-voice", cap_micros: 150_000_000, quotes: [ruCodexQuote], admission: "warn" });
     const outDir = join(ruDir, "out-ru-codex");
     const codexUrls: string[] = [];
     const codexCode = await reviewUnitsMain(
@@ -1974,6 +1992,8 @@ describe("Non-bypassable enforcement wiring across fleet and >=$100 entrypoints"
         "google/gemini-4-neon",
         "--source",
         "garrytan/gstack=/nowhere",
+        "--record",
+        ruCodexRec,
         "--item",
         "ru-codex-or",
         "--spend-cap",
@@ -2011,6 +2031,8 @@ describe("Non-bypassable enforcement wiring across fleet and >=$100 entrypoints"
         "gstack=google/gemini-4-neon",
         "--source",
         "garrytan/gstack=/nowhere",
+        "--record",
+        ruCodexRec,
         "--item",
         "ru-or-voice",
         "--spend-cap",
@@ -2031,6 +2053,64 @@ describe("Non-bypassable enforcement wiring across fleet and >=$100 entrypoints"
     expect(voiceCode).toBe(2);
     expect(voiceUrls).toContain("https://api.anthropic.com/v1/messages");
     expect(voiceUrls).toContain("https://openrouter.ai/api/v1/responses");
+
+    // skill-eval preflightTargets routes --host codex OpenRouter subjects to /api/v1/responses (and --host claude to /api/v1/messages)
+    const seSkillDir = join(dir, "se-skill");
+    mkdirSync(seSkillDir, { recursive: true });
+    writeFileSync(join(seSkillDir, "SKILL.md"), "# test skill\n");
+    const tasksFile = join(dir, "tasks.json");
+    writeFileSync(tasksFile, JSON.stringify([{ id: "t1", prompt: "do x", check: "true" }]));
+    const seFlags = parseFlags(
+      [
+        "--arms",
+        "before=" + seSkillDir + ",after=" + seSkillDir + ",none",
+        "--tasks",
+        tasksFile,
+        "--host",
+        "codex",
+        "--model",
+        "google/gemini-4-neon",
+        "--trials",
+        "1",
+        "--spend-cap",
+        "100",
+        "--item",
+        "se-codex-or",
+        "--ledger",
+        join(ruDir, "se-ledger.sqlite"),
+        "--ledger-record",
+        ruCodexRec,
+        "--out",
+        join(ruDir, "se-codex"),
+      ],
+      SKILL_EVAL_FLAGS,
+    );
+    expect(typeof seFlags).not.toBe("string");
+    if (typeof seFlags === "string") return;
+    const codexCall = resolveCall(seFlags, stubEnv());
+    expect("code" in codexCall).toBe(false);
+    if ("code" in codexCall) return;
+    const codexTargets = preflightTargets(codexCall, { contract: null, tasks: [{ id: "t1", prompt: "do x", check: "true", safety: false }] });
+    expect(codexTargets.targets.find((t) => t.provider === "openrouter" && t.model === "google/gemini-4-neon")?.apiFormat).toBe("responses");
+
+    const seUrls: string[] = [];
+    const seReport = { ok: true, stops: [] as Array<{ code: string; message: string }>, contract: null, tasks: [{ id: "t1", prompt: "do x", check: "true", safety: false }] };
+    const seGate = await runLivePreflightGate(
+      codexCall,
+      seReport as unknown as Parameters<typeof runLivePreflightGate>[1],
+      {
+        env: stubEnv(),
+        selftest: mockOkPreflightSelftest,
+        fetchImpl: async (input) => {
+          seUrls.push(String(input));
+          return new Response('{"error":{"message":"not found"}}', { status: 404 });
+        },
+      },
+    );
+    expect(seGate?.ok).toBe(false);
+    expect(seGate?.code).toBe("E_PROVIDER_PREFLIGHT");
+    expect(seReport.stops.some((s) => s.code === "E_PROVIDER_PREFLIGHT")).toBe(true);
+    expect(seUrls).toEqual(["https://openrouter.ai/api/v1/responses"]);
   });
 
   test("classifyProviderResponse and runProviderPreflight reject HTTP 200 OpenRouter finish_reason=error without top-level error (both directions)", async () => {
@@ -2269,6 +2349,42 @@ describe("Non-bypassable enforcement wiring across fleet and >=$100 entrypoints"
     const posCalls = readFileSync(pos.logFile, "utf8");
     expect(posCalls).toContain("mv -f ~/.l1-secrets.tmp ~/.l1-secrets");
     expect(posCalls).toContain("sync ubi-host-1");
+
+    // Negative direction for relaunch: missing UBICLOUD_API_KEY refuses BEFORE beforeBoot, preparePart, or writing p1.relaunch.json
+    const rel = setupL1Launch("relaunch");
+    const relPlan = JSON.parse(readFileSync(join(rel.work, "plan.json"), "utf8"));
+    relPlan.parts = [{ name: "p1", prefix: "pilot-opus-p1-", rects: [{ tasks: ["task-1"], arms: ["none"], attempts: 1 }] }];
+    writeFileSync(join(rel.work, "plan.json"), JSON.stringify(relPlan));
+    writeFileSync(join(rel.work, "p1.launch.json"), JSON.stringify({ part: "p1", prefix: "pilot-opus-p1-", host: "ubi-host-1", at: new Date().toISOString() }));
+    writeFileSync(join(rel.work, "p1.result.json"), JSON.stringify({ loss: ["vm_death"], cap_stop: [], at: new Date().toISOString() }));
+    let relBeforeBootCalls = 0;
+    const relRes = runWithEnv(
+      {
+        ANTHROPIC_API_KEY: "sk-ant-relaunch-secret-do-not-print",
+        UBICLOUD_API_KEY: undefined,
+        UBICLOUD_API_TOKEN: undefined,
+        UBI_RUNNER: rel.fakeRunner,
+        UBI_RUNNER_SHA256: rel.runnerSha,
+        UBI_OWNER: "test-l1-relaunch",
+        UBI_RECOVERY_DIR: rel.dir,
+        L1_BUNDLE_WAIT_SEC: "0",
+      },
+      () => {
+        l1Main(["relaunch", rel.work, "--part", "p1"], {
+          ...L1_PROFILE,
+          beforeBoot: () => {
+            relBeforeBootCalls += 1;
+          },
+        });
+      },
+    );
+    expect(relRes.exitCode).toBe(3);
+    const relErr = relRes.errLines.join("\n");
+    expect(relErr).toContain("missing required local host secret(s): UBICLOUD_API_KEY");
+    expect(relErr).not.toContain("sk-ant-relaunch-secret-do-not-print");
+    expect(relBeforeBootCalls).toBe(0);
+    expect(existsSync(join(rel.work, "p1.relaunch.json"))).toBe(false);
+    expect(existsSync(join(rel.work, "evidence.jsonl"))).toBe(false);
   });
 
   test("sumCellItemsCapMicros sums cellItems caps in integer micro-dollars without float drift (both directions)", () => {
@@ -2372,6 +2488,44 @@ describe("Non-bypassable enforcement wiring across fleet and >=$100 entrypoints"
         expires_at: new Date(now + 3600_000).toISOString(),
       });
     };
+
+    // 0. --item missing/unapproved in record -> E_NO_APPROVAL before Check A/B (0 probes)
+    let missingFetchCalls = 0;
+    const missingErr: string[] = [];
+    const missingCode = await reviewUnitsMain(
+      [
+        "--suite",
+        "gsta167-14pr",
+        "--units",
+        "3593",
+        "--arms",
+        "none",
+        "--models",
+        "claude-opus-5-5",
+        "--source",
+        "garrytan/gstack=/nowhere",
+        "--record",
+        record,
+        "--item",
+        "unrecorded-item",
+        "--spend-cap",
+        "100",
+        "--out",
+        join(dir, "out-missing-item"),
+      ],
+      { out: () => {}, err: (s) => missingErr.push(s) },
+      { ...stubEnv(), GSTACK_EVALS_DOCKER_BIN: fakeDocker },
+      {
+        preflightSelftest: mockOkPreflightSelftest,
+        preflightFetch: async () => {
+          missingFetchCalls += 1;
+          return new Response("payment required", { status: 402 });
+        },
+      },
+    );
+    expect(missingCode).toBe(2);
+    expect(missingErr.join("\n")).toContain("E_NO_APPROVAL");
+    expect(missingFetchCalls).toBe(0);
 
     // 1. --item negative direction: required admission missing -> E_RIG_UNPROVEN before Check A/B (0 probes)
     recordApproval(record, { action: "init", item: "admit-single", cap_micros: 150_000_000, quotes: [quote], admission: "required" });

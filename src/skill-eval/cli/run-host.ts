@@ -61,7 +61,7 @@ import { catalogEffort, type CodexProvider } from "../../adapters/codex/driver.t
 import { hostDriver, skillRoot, type HostDriverOptions } from "../../adapters/host.ts";
 import type { Call as HostCall } from "../../grade/transcript.ts";
 import { journaledStop, openLease, settleLease } from "../../runner/ledger/ledger.ts";
-import { rigAdmission } from "../../rig/admission.ts";
+import { hostFingerprint, rigAdmission } from "../../rig/admission.ts";
 import { openLocalLedger } from "../../runner/ledger/local.ts";
 import { ProxyControl, type BindRequest, type Binding, type Meter } from "../../runner/proxy/metering-proxy.ts";
 import { cacheStale, dirTreeSha256, envValuesHash, judgeKey, newProgress, recordSession, sessionKey, staleParts, writeProgress, type CacheStop, type SessionKey } from "../../trial/cache.ts";
@@ -790,7 +790,7 @@ export function dockerRig(call: Pick<Call, "host" | "arms" | "tasks" | "out" | "
     const cells = armCells(installs, call.models, call.policy, join(state, "cells"), { voice: o.voice ?? true, ...(o.gstackConfig ? { gstackConfig: o.gstackConfig } : {}), ...(o.voices ? { voices: o.voices } : {}), ...(o.voiceCli ? { voiceCli: o.voiceCli } : {}) });
     const images = armImages({ trialImage: pin.pin.tag, home, installs, marks: sentinels(call.arms.arms, o.nonce), tasksDir: dirname(resolve(call.tasks)), state, docker: bin, out: call.out.path, retain, cells: Object.fromEntries(Object.entries(cells).map(([arm, byModel]) => [arm, Object.values(byModel)])) });
     const local = openLocalLedger(call.ledger);
-    const lease = o.lease ? { lease_id: o.lease } : openLease(call.record.path, local, { item: call.item!, run_id: call.runId, amount_micros: o.cap, requireAdmission: rigAdmission({ proof: "trial" }), ...(call.stage ? { stage: call.stage } : {}) });
+    const lease = o.lease ? { lease_id: o.lease } : openLease(call.record.path, local, { item: call.item!, run_id: call.runId, amount_micros: o.cap, requireAdmission: rigAdmission({ proof: "trial", fingerprint: (proof) => hostFingerprint(proof, bin) }), ...(call.stage ? { stage: call.stage } : {}) });
     undo.unshift(() => settleLease(call.record.path, local, lease.lease_id));
     const network = createTrialNetwork(bin);
     undo.unshift(() => removeTrialNetwork(network, bin));

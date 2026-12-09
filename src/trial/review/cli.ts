@@ -214,15 +214,32 @@ export function checkReviewLedgerAdmissions(
   entries: ReadonlyArray<{ item: string; runId: string; capMicros: number }>,
   dockerBin: string,
 ): void {
+  const cachedFingerprints = new Map<string, ReturnType<typeof hostFingerprint>>();
   const checkAdmission = rigAdmission({
     proof: "trial",
-    fingerprint: (proof) => hostFingerprint(proof, dockerBin),
+    fingerprint: (proof) => {
+      let fp = cachedFingerprints.get(proof);
+      if (!fp) {
+        fp = hostFingerprint(proof, dockerBin);
+        cachedFingerprints.set(proof, fp);
+      }
+      return fp;
+    },
   });
   try {
     const nowIso = new Date().toISOString();
     for (const entry of entries) {
       const status = ledgerStatus(record, entry.item)[0];
-      if (status?.admission !== "required") continue;
+      if (!status || status.cap_micros === null) {
+        throw new Usage(
+          "E_NO_APPROVAL line item " +
+            entry.item +
+            " has no recorded approval in " +
+            record +
+            "; record it with gstack-evals ledger init before running paid probes",
+        );
+      }
+      if (status.admission !== "required") continue;
       const seq = status.leases + 1;
       const candidate: LeaseFile = {
         schema: 1,
@@ -519,7 +536,7 @@ async function reviewUnits(argv: string[], io: Io, env: Env, gateOpts: ReviewUni
   const leaseFlag = one("--lease");
   if (leaseFlag !== null && (one("--item") !== null || one("--spend-cap") !== null)) throw new Usage("--lease names its line item and amount; leave out --item and --spend-cap");
   const record = recordPath(one("--record") ?? undefined, env).path;
-  const dockerBin = env.GSTACK_EVALS_DOCKER_BIN || process.env.GSTACK_EVALS_DOCKER_BIN || "docker";
+  const dockerBin = env.GSTACK_EVALS_DOCKER_BIN || "docker";
   let held: LeaseFile | null = null;
   try {
     held = leaseFlag === null ? null : exportLease(record, leaseFlag);

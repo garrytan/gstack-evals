@@ -880,8 +880,8 @@ export function classifyProviderResponse(
       }
     } else if (detectedFormat === "responses") {
       // OpenRouter OpenAI-compatible Responses API (/api/v1/responses)
-      if (parsed.status === "failed" || parsed.status === "cancelled" || parsed.status === "incomplete") {
-        return fail("empty_200", "HTTP " + status + " OpenRouter responses reply ended with status=" + String(parsed.status));
+      if (typeof parsed.status === "string" && parsed.status.trim().toLowerCase() !== "completed") {
+        return fail("empty_200", "HTTP " + status + " OpenRouter responses reply ended with status=" + parsed.status);
       }
       if (!Array.isArray(parsed.output) && typeof parsed.output_text !== "string") {
         return fail("empty_200", "HTTP " + status + " OpenRouter responses reply missing output");
@@ -896,10 +896,10 @@ export function classifyProviderResponse(
               "HTTP " + status + " OpenRouter responses output item carried error: " + extractErrorSnippet(rec, secrets, opts.env),
             );
           }
-          if (rec.status === "failed" || rec.status === "cancelled" || rec.status === "incomplete") {
+          if (typeof rec.status === "string" && rec.status.trim().toLowerCase() !== "completed") {
             return fail(
               "empty_200",
-              "HTTP " + status + " OpenRouter responses output item ended with status=" + String(rec.status),
+              "HTTP " + status + " OpenRouter responses output item ended with status=" + rec.status,
             );
           }
         }

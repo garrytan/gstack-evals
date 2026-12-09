@@ -32,6 +32,7 @@ import {
   runPreflightGate,
   shouldEnforcePreflightGate,
   type FetchLike,
+  type OpenRouterApiFormat,
   type PreflightGateProof,
   type PreflightGateReport,
   type PreflightProvider,
@@ -328,10 +329,17 @@ export function preflightTargets(
   const seenTargets = new Set<string>();
   const targets: PreflightTarget[] = [];
   const models: Partial<Record<PreflightProvider, string>> = {};
-  const add = (m: string, isSubject = false) => {
+  const add = (m: string, role: "subject" | "voice" | "other") => {
     const p = providerOf(call.policy, m);
     if (p) {
-      const apiFormat = isSubject && p === "openrouter" && call.host === "claude" ? ("messages" as const) : undefined;
+      const apiFormat: OpenRouterApiFormat | undefined =
+        p === "openrouter"
+          ? role === "voice" || (role === "subject" && call.host === "codex")
+            ? "responses"
+            : role === "subject" && call.host === "claude"
+              ? "messages"
+              : undefined
+          : undefined;
       providers.add(p);
       if (!models[p]) models[p] = m;
       const key = p + "|" + m + "|" + (apiFormat ?? "");
@@ -342,14 +350,14 @@ export function preflightTargets(
     }
   };
   for (const m of call.models) {
-    add(m, true);
+    add(m, "subject");
     if (hasClaudeStack) {
       const voice = cellFor(m).voice;
-      if (voice) add(voice, false);
+      if (voice) add(voice, "voice");
     }
   }
-  if (judged) add(call.judgeModel, false);
-  if (interactive) add(call.usersimModel, false);
+  if (judged) add(call.judgeModel, "other");
+  if (interactive) add(call.usersimModel, "other");
   return { providers: [...providers], models, targets };
 }
 
