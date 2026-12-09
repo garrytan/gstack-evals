@@ -1202,36 +1202,56 @@ describe("h2hRunner execution, metering, validation, confinement, cache pins, an
     });
   });
 
-  test("H2H per-arm admission floor and cap-share checks align with runner.concurrency rather than mCount (both directions)", async () => {
-    const s = stageUnits(12);
-    // 1 model, 12 tasks, allow $4, smoke $1, concurrency 4 vs concurrency 1:
+  test("H2H per-arm admission floor, effective per_session_cap_usd headroom, and corrupt held-out preflight scrubbing (both directions)", async () => {
+    const s = stageUnits(13);
+    const devTasks = s.tasks.slice(0, 12);
+    const devDigests = s.digests.slice(0, 12);
+    const heldoutTask = s.tasks[12]!;
+
+    // Corrupt held-out unit.json must never leak the raw held-out unit ID through preflight().
+    writeFileSync(join(s.unitsDir, heldoutTask, "unit.json"), "{corrupt");
+    const heldoutCfg = h2hLoop(s.unitsDir, devTasks, devDigests, {}, { heldout_units: [heldoutTask], default_entry: "bug" });
+    const heldoutErr = h2hRunner(heldoutCfg, { root: s.root, checkout: () => ({ head: SHA(2), dirty: false }) }).preflight!();
+    expect(heldoutErr).not.toBeNull();
+    expect(heldoutErr!).toContain(opaqueTaskToken(heldoutTask));
+    expect(heldoutErr!).not.toContain(heldoutTask);
+
+    // 1 model, 12 tasks, allow $4, per_session_cap_usd $4, smoke $1, concurrency 4 vs concurrency 1:
     // concurrency=4: smoke expected $2, 2 prior grids 2*$12=$24, final grid headroom (12-4)*$1 + 4*$4 = $24 -> peak $50.
     // concurrency=1: smoke expected $2, 2 prior grids 2*$12=$24, final grid headroom (12-1)*$1 + 1*$4 = $15 -> peak $41.
-    const cfgConc4 = h2hLoop(s.unitsDir, s.tasks, s.digests, {
+    // Lower per_session_cap_usd=$2 with concurrency=4: headroom (12-4)*$1 + 4*$2 = $16 -> peak $42.
+    const cfgConc4 = h2hLoop(s.unitsDir, devTasks, devDigests, {
       per_try_cap_usd: 50,
       session_allowance_usd: 4,
       smoke_session_usd: 1,
       baseline_seeding: "per-arm",
-    }, { concurrency: 4 });
-    const cfgConc1 = h2hLoop(s.unitsDir, s.tasks, s.digests, {
+    }, { concurrency: 4, per_session_cap_usd: 4 });
+    const cfgConc1 = h2hLoop(s.unitsDir, devTasks, devDigests, {
       per_try_cap_usd: 50,
       session_allowance_usd: 4,
       smoke_session_usd: 1,
       baseline_seeding: "per-arm",
-    }, { concurrency: 1 });
+    }, { concurrency: 1, per_session_cap_usd: 4 });
+    const cfgLowerCellCap = h2hLoop(s.unitsDir, devTasks, devDigests, {
+      per_try_cap_usd: 22,
+      session_allowance_usd: 4,
+      smoke_session_usd: 1,
+      baseline_seeding: "per-arm",
+    }, { concurrency: 4, per_session_cap_usd: 2 });
     expect(perArmSeedingAdmissionFloorMicros(cfgConc4)).toBe(50_000_000);
     expect(perArmSeedingAdmissionFloorMicros(cfgConc1)).toBe(41_000_000);
+    expect(perArmSeedingAdmissionFloorMicros(cfgLowerCellCap)).toBe(42_000_000);
 
-    // Direction 1 (reject): H2H with concurrency=4 at $22 try cap passes checkLoop (1*4<=22, 12*1<=22)
+    // Direction 1 (reject): H2H with concurrency=4 and per_session_cap_usd=$4 at $22 try cap passes checkLoop
     // but step headroom is 8*$1 + 4*$4 = $24 > $22 cap share -> runTry refuses with E_LOOP_TRY_CAP before spending!
-    const tightCfg = h2hLoop(s.unitsDir, s.tasks, s.digests, {
+    const tightCfg = h2hLoop(s.unitsDir, devTasks, devDigests, {
       loop_id: "h2h-tight-capshare",
       ledger: { item: "item-h2h-tight-capshare" },
       per_try_cap_usd: 22,
       session_allowance_usd: 4,
       smoke_session_usd: 1,
       baseline_seeding: "per-arm",
-    }, { concurrency: 4 });
+    }, { concurrency: 4, per_session_cap_usd: 4 });
     const d1 = scratch();
     const rec1 = join(d1, "record");
     recordApproval(rec1, { action: "init", item: tightCfg.ledger.item, cap_micros: 100_000_000, quotes: [tightCfg.approval], admission: "warn" });
@@ -1268,14 +1288,14 @@ describe("h2hRunner execution, metering, validation, confinement, cache pins, an
     expect(runnerCalled).toBe(false);
 
     // Direction 2 (pass): raising per_try_cap_usd to $24 admits dry_run cleanly (headroom $24 <= $24 cap share).
-    const okCfg = h2hLoop(s.unitsDir, s.tasks, s.digests, {
+    const okCfg = h2hLoop(s.unitsDir, devTasks, devDigests, {
       loop_id: "h2h-ok-capshare",
       ledger: { item: "item-h2h-ok-capshare" },
       per_try_cap_usd: 24,
       session_allowance_usd: 4,
       smoke_session_usd: 1,
       baseline_seeding: "per-arm",
-    }, { concurrency: 4 });
+    }, { concurrency: 4, per_session_cap_usd: 4 });
     const d2 = scratch();
     const rec2 = join(d2, "record");
     recordApproval(rec2, { action: "init", item: okCfg.ledger.item, cap_micros: 100_000_000, quotes: [okCfg.approval], admission: "warn" });
@@ -1286,5 +1306,17 @@ describe("h2hRunner execution, metering, validation, confinement, cache pins, an
     expect(openLoop(cfgPath2, join(d2, "loops"), deps2)).toBe(0);
     const loopDir2 = join(d2, "loops", okCfg.skill.name, okCfg.loop_id);
     expect(await runTry(loopDir2, { skill_sha: SHA(1), plan: "check cap|admit at exact headroom|keep if ci_low > 0", dry_run: true }, deps2)).toBe(0);
+
+    // Direction 3 (pass): lower runner.per_session_cap_usd=$2 under session_allowance_usd=$4 has headroom 8*$1 + 4*$2 = $16 <= $22 -> admits!
+    const lowCapCfg = { ...cfgLowerCellCap, loop_id: "h2h-low-cellcap", ledger: { item: "item-h2h-low-cellcap" } };
+    const d3 = scratch();
+    const rec3 = join(d3, "record");
+    recordApproval(rec3, { action: "init", item: lowCapCfg.ledger.item, cap_micros: 100_000_000, quotes: [lowCapCfg.approval], admission: "warn" });
+    const cfgPath3 = join(d3, "loop.json");
+    writeFileSync(cfgPath3, JSON.stringify(lowCapCfg));
+    const deps3: LoopDeps = { ...deps1, record: rec3, ledger: join(d3, "ledger.sqlite"), err: () => {} };
+    expect(openLoop(cfgPath3, join(d3, "loops"), deps3)).toBe(0);
+    const loopDir3 = join(d3, "loops", lowCapCfg.skill.name, lowCapCfg.loop_id);
+    expect(await runTry(loopDir3, { skill_sha: SHA(1), plan: "check cap|admit with lower cell cap|keep if ci_low > 0", dry_run: true }, deps3)).toBe(0);
   });
 });

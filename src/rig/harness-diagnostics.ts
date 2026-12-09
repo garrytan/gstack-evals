@@ -134,17 +134,18 @@ function redactUrlCredentials(input: string): string {
       const c = input[i]!;
       if (
         c === "/" ||
-        c === "?" ||
-        c === "#" ||
         c === " " ||
         c === "\t" ||
         c === "\n" ||
         c === "\r" ||
         c === "\v" ||
-        c === "\f" ||
-        c === '"' ||
-        c === "<" ||
-        c === ">"
+        c === "\f"
+      ) {
+        break;
+      }
+      if (
+        (colonIdx === -1 || atIdx !== -1) &&
+        (c === "?" || c === "#" || c === '"' || c === "<" || c === ">")
       ) {
         break;
       }
@@ -327,30 +328,53 @@ function redactCredentialAssignments(input: string): string {
       continue;
     }
 
-    // Already-redacted exact placeholder token from an earlier pass: skip intact without spoofing risk.
+    const isUnquotedDelimiter = (c: string): boolean =>
+      c === " " ||
+      c === "\t" ||
+      c === "\n" ||
+      c === "\r" ||
+      c === '"' ||
+      c === "'" ||
+      c === "," ||
+      c === ";" ||
+      c === "}" ||
+      c === "]" ||
+      c === ")";
+
+    // Already-redacted exact placeholder token from an earlier pass: skip intact only when followed by a delimiter or EOF.
     const existingPlaceholder = input[valStart] === "[" ? REDACTED_PLACEHOLDER_RE.exec(input.slice(valStart, valStart + 64)) : null;
+    let partialPlaceholderEnd = -1;
     if (existingPlaceholder) {
       const end = valStart + existingPlaceholder[0].length;
-      pos = end;
-      scanFloor = end;
-      continue;
+      if (end >= len || isUnquotedDelimiter(input[end]!)) {
+        pos = end;
+        scanFloor = end;
+        continue;
+      }
+      partialPlaceholderEnd = end;
     }
 
     // Unquoted value: probe auth scheme prefix and skip arbitrary horizontal whitespace before the token.
     let scan = valStart;
-    const scheme = AUTH_SCHEME_RE.exec(input.slice(scan, scan + 7));
+    const scheme = partialPlaceholderEnd === -1 ? AUTH_SCHEME_RE.exec(input.slice(scan, scan + 7)) : null;
     if (scheme) {
       scan += scheme[0].length;
       while (scan < len && (input[scan] === " " || input[scan] === "\t")) {
         scan += 1;
       }
     }
-    let i = scan;
+    let i = partialPlaceholderEnd !== -1 ? partialPlaceholderEnd : scan;
     let matchedPlaceholder = false;
-    const schemePlaceholder = input[scan] === "[" ? REDACTED_PLACEHOLDER_RE.exec(input.slice(scan, scan + 64)) : null;
+    const schemePlaceholder =
+      partialPlaceholderEnd === -1 && input[scan] === "[" ? REDACTED_PLACEHOLDER_RE.exec(input.slice(scan, scan + 64)) : null;
     if (schemePlaceholder) {
-      i = scan + schemePlaceholder[0].length;
-      matchedPlaceholder = true;
+      const end = scan + schemePlaceholder[0].length;
+      if (end >= len || isUnquotedDelimiter(input[end]!)) {
+        i = end;
+        matchedPlaceholder = true;
+      } else {
+        i = end;
+      }
     }
     if (!matchedPlaceholder) {
       while (i < len) {
@@ -600,13 +624,17 @@ export function appendHarnessIssue(
     if (existsSync(logPath)) {
       const st = statSync(logPath);
       if (st.size > 0) {
-        const fd = openSync(logPath, "r");
         try {
-          const tail = Buffer.alloc(1);
-          readSync(fd, tail, 0, 1, st.size - 1);
-          if (tail[0] !== 0x0a) prefix = "\n";
-        } finally {
-          closeSync(fd);
+          const fd = openSync(logPath, "r");
+          try {
+            const tail = Buffer.alloc(1);
+            readSync(fd, tail, 0, 1, st.size - 1);
+            if (tail[0] !== 0x0a) prefix = "\n";
+          } finally {
+            closeSync(fd);
+          }
+        } catch {
+          prefix = "\n";
         }
       }
     }

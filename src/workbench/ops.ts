@@ -134,10 +134,36 @@ const sha256Hex = (data: string): string => createHash("sha256").update(data).di
 
 export { opaqueTaskToken } from "./arms.ts";
 
+function scrubStopTasks(msg: string, c: LoopConfig): string {
+  let scrubbed = msg;
+  const rawTasks = [
+    ...c.dev_slice.tasks,
+    ...(c.runner.kind === "h2h" ? (c.runner.heldout_units ?? []) : []),
+  ];
+  const tasksByLen = [...new Set(rawTasks)].sort((x, y) => y.length - x.length);
+  for (const task of tasksByLen) {
+    if (!scrubbed.includes(task)) continue;
+    const escaped = task.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    scrubbed = scrubbed.replace(
+      new RegExp(`(^|[\\s"'(\\[{,;:=\\\\/]|__)${escaped}(?=$|[\\s"')\\]}.,;:\\\\/]|__)`, "g"),
+      (_, prefix: string) => prefix + opaqueTaskToken(task),
+    );
+  }
+  return scrubbed;
+}
+
 function gridRoundWidth(c: LoopConfig, armCount: number, modelCount: number, sessions: number): number {
   if (c.runner.kind === "review-units") return Math.min(sessions, armCount);
   if (c.runner.kind === "h2h") return Math.min(sessions, Math.max(1, c.runner.concurrency ?? 1));
   return Math.min(sessions, modelCount);
+}
+
+function effectiveSessionCapMicros(c: LoopConfig): number {
+  const capUsd =
+    c.runner.kind === "h2h" && c.runner.per_session_cap_usd !== undefined
+      ? Math.min(c.session_allowance_usd, c.runner.per_session_cap_usd)
+      : c.session_allowance_usd;
+  return Math.round(capUsd * 1_000_000);
 }
 
 function stepOverheadMicros(c: LoopConfig): number {
@@ -153,7 +179,7 @@ function stepOverheadMicros(c: LoopConfig): number {
  * without hitting a predictable mid-run runFloor CAP_STOP on a later arm step.
  */
 export function perArmSeedingAdmissionFloorMicros(c: LoopConfig): number {
-  const allow = Math.round(c.session_allowance_usd * 1_000_000);
+  const allow = effectiveSessionCapMicros(c);
   const expected = Math.round(c.smoke_session_usd * 1_000_000);
   const tryCap = Math.round(c.per_try_cap_usd * 1_000_000);
   const maxModelCap = Math.round(MAX_TRY_USD * 1_000_000);
@@ -637,11 +663,12 @@ async function runTryLocked(
   const runner = resolveRunner(c, deps);
   const effectiveGrader = lockedGrader?.grader ?? c.grader;
   const pinProblem = runner.preflight?.() || graderPinProblem(effectiveGrader, deps.root);
-  if (pinProblem) return fail(deps, "E_TRY_PIN", pinProblem);
+  if (pinProblem) return fail(deps, "E_TRY_PIN", scrubStopTasks(pinProblem, c));
   const portProblem = runner.busy?.();
   if (portProblem) return fail(deps, "E_LEDGER_PORT_BUSY", portProblem);
 
   const allowance = Math.round(c.session_allowance_usd * 1_000_000);
+  const cellCap = effectiveSessionCapMicros(c);
   const roles = c.arms as ArmRole[];
   const shaOf = (role: ArmRole) => (role === "candidate" ? a.skill_sha : role === "best" ? s.best : null);
   const keyOf = (role: ArmRole, model: LoopConfig["models"][number]) => armKey(runner, model, { role, sha: shaOf(role) }, frozen.dev_slice_digest, c.trials_per_task);
@@ -704,7 +731,7 @@ async function runTryLocked(
   const stepHeadroom = (st: (typeof steps)[number]) => {
     const total = sessionsOf(st);
     const width = gridRoundWidth(c, st.arms.length, st.models.length, total);
-    return Math.max(0, total - width) * expectedSession + width * allowance + overhead;
+    return Math.max(0, total - width) * expectedSession + width * cellCap + overhead;
   };
   if (splitGrid) {
     for (const role of seedOrder) {
@@ -714,7 +741,7 @@ async function runTryLocked(
       for (const st of armSteps) {
         const capShare = bucketCap(st.bucket);
         if (expectedOf(st) > capShare) return fail(deps, "E_LOOP_TRY_CAP", st.label + "'s expected spend " + usd(expectedOf(st)) + " passes its " + usd(capShare) + " cap share of the " + usd(tryCapMicros) + " try cap");
-        const minRound = gridRoundWidth(c, st.arms.length, st.models.length, sessionsOf(st)) * allowance;
+        const minRound = gridRoundWidth(c, st.arms.length, st.models.length, sessionsOf(st)) * cellCap;
         if (overhead + minRound > capShare) return fail(deps, "E_LOOP_TRY_CAP", st.label + "'s minimum round (" + usd(minRound) + ") plus overhead passes its " + usd(capShare) + " cap share");
         if ((c.runner.kind === "review-units" || c.runner.kind === "h2h") && stepHeadroom(st) > capShare) return fail(deps, "E_LOOP_TRY_CAP", st.label + "'s prior expected spend plus final round (" + usd(stepHeadroom(st)) + ") passes its " + usd(capShare) + " cap share");
       }
@@ -733,7 +760,7 @@ async function runTryLocked(
       const groupGridOverhead = gridSteps.filter((st) => st.bucket === g.key).reduce((t, st) => t + overhead, 0);
       if (groupSmokeWorst + groupGridOverhead > capShare) return fail(deps, "E_LOOP_TRY_CAP", g.key + "'s smoke worst case plus grid overhead " + usd(groupSmokeWorst + groupGridOverhead) + " passes its " + usd(capShare) + " cap share");
       for (const st of gridSteps.filter((x) => x.bucket === g.key)) {
-        const minRound = gridRoundWidth(c, st.arms.length, st.models.length, sessionsOf(st)) * allowance;
+        const minRound = gridRoundWidth(c, st.arms.length, st.models.length, sessionsOf(st)) * cellCap;
         if (overhead + minRound > capShare) return fail(deps, "E_LOOP_TRY_CAP", st.label + "'s minimum round (" + usd(minRound) + ") plus overhead passes its " + usd(capShare) + " cap share");
         if ((c.runner.kind === "review-units" || c.runner.kind === "h2h") && groupSmokeExpected + stepHeadroom(st) > capShare) return fail(deps, "E_LOOP_TRY_CAP", st.label + "'s smoke plus prior expected spend and final round (" + usd(groupSmokeExpected + stepHeadroom(st)) + ") passes its " + usd(capShare) + " cap share");
       }
@@ -859,7 +886,7 @@ async function runTryLocked(
       })();
       const itemLeft = itemStatus && itemStatus.cap_micros !== null ? Math.max(0, itemStatus.left_micros) : null;
       const stepRoundWidth = isGrid ? gridRoundWidth(c, st.arms.length, st.models.length, sessionsOf(st)) : 0;
-      const minStepRound = stepRoundWidth * allowance;
+      const minStepRound = stepRoundWidth * cellCap;
       const rawStepWorst = worstOf(st);
       const stepFloor = isGrid ? stepHeadroom(st) : rawStepWorst;
       if (runLeft !== null) {
@@ -1064,24 +1091,7 @@ async function runTryLocked(
     return 0;
   } catch (e) {
     const rawStop = e instanceof Stop ? e : e instanceof LedgerError ? new Stop(e.code, e.code === "CAP_STOP" ? 10 : 2, e.message) : new Stop("E_TRY_INCOMPLETE", 2, (e as Error).message ?? String(e));
-    const scrubStopTasks = (msg: string): string => {
-      let scrubbed = msg;
-      const rawTasks = [
-        ...c.dev_slice.tasks,
-        ...(c.runner.kind === "h2h" ? (c.runner.heldout_units ?? []) : []),
-      ];
-      const tasksByLen = [...new Set(rawTasks)].sort((x, y) => y.length - x.length);
-      for (const task of tasksByLen) {
-        if (!scrubbed.includes(task)) continue;
-        const escaped = task.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-        scrubbed = scrubbed.replace(
-          new RegExp(`(^|[\\s"'(\\[{,;:=\\\\/]|__)${escaped}(?=$|[\\s"')\\]}.,;:\\\\/]|__)`, "g"),
-          (_, prefix: string) => prefix + opaqueTaskToken(task),
-        );
-      }
-      return scrubbed;
-    };
-    const safeMessage = scrubStopTasks(rawStop.message);
+    const safeMessage = scrubStopTasks(rawStop.message, c);
     appendLog(paths.log, paths.archive, "incomplete", { try: s.next.n, aa: s.next.aa, skill_sha: a.skill_sha, stage, code: rawStop.code, message: safeMessage, grid_ran: gridRan, paid_micros: paid, leases, wall_s: Math.round((now().getTime() - started.getTime()) / 1000), next_action: a.next_action ?? null }, now());
     return fail(deps, rawStop.code, "try " + s.next.n + " is incomplete at " + stage + ": " + safeMessage + "; its row is in the log, and a try is never rerun into the same output", rawStop.exit);
   }
@@ -1467,7 +1477,11 @@ export async function runHillclimbTry(
             selftest: deps.preflightSelftest,
           });
         } catch (e) {
-          reconcileFailedReservation();
+          try {
+            reconcileFailedReservation();
+          } catch {
+            // Preserve the primary preflight error if reservation reconciliation also fails.
+          }
           throw e;
         }
         if (!gate.ok) {
@@ -1491,7 +1505,11 @@ export async function runHillclimbTry(
       try {
         tryExit = await runTryLocked(dir, args.tryArgs, deps, true, undefined, lockedGrader, try0Proof, try0RunCapMicros);
       } catch (e) {
-        reconcileFailedReservation();
+        try {
+          reconcileFailedReservation();
+        } catch {
+          // Preserve the primary try error if reservation reconciliation also fails.
+        }
         throw e;
       }
       if (tryExit !== 0) {

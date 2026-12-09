@@ -25,10 +25,12 @@ import type { Entry, Exposure, H2hArm, H2hScore, H2hSession, H2hUnit, Outcome as
 import {
   isValidPreflightGateProof,
   PreflightGateError,
+  PROVIDER_KEY_ENV,
   resolvePreflightTargets,
   runPreflightGate,
   type FetchLike,
   type PreflightGateProof,
+  type PreflightProvider,
   type SelftestRunner,
 } from "../rig/preflight-gate.ts";
 import { CAP_STOP_EXIT } from "../runner/spend.ts";
@@ -565,6 +567,95 @@ export function smokeCellProblems(sessions: readonly ArmSession[], models: reado
 /** launch.sh's exit when its own ledger service did not bind the ledger port, which it checks after the probe above. */
 export const LAUNCH_UNBOUND_EXIT = 8;
 
+const CANONICAL_L1_PROVIDER_BASE_URLS: Record<PreflightProvider, string> = {
+  anthropic: "https://api.anthropic.com",
+  openrouter: "https://openrouter.ai/api",
+  openai: "https://api.openai.com",
+  gemini: "https://generativelanguage.googleapis.com",
+};
+
+function preflightConfigError(reason: string): PreflightGateError {
+  return new PreflightGateError("E_PREFLIGHT_GATE", reason, {
+    ok: false,
+    code: "E_PREFLIGHT_GATE",
+    reason,
+    selftest: { ok: false, code: "E_PREFLIGHT_SELFTEST", checks: [], durationMs: 0 },
+    providers: null,
+    proof: null,
+    durationMs: 0,
+  });
+}
+
+function validatePreparedL1ProxyConfig(proxyPath: string, models: LoopConfig["models"]): void {
+  const abs = resolve(proxyPath);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(abs, "utf8"));
+  } catch (err) {
+    throw preflightConfigError("malformed proxy config at " + abs + ": " + (err instanceof Error ? err.message : String(err)));
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw preflightConfigError("proxy config at " + abs + " is not a JSON object");
+  }
+  const obj = parsed as {
+    routes?: Record<string, { key_env?: unknown; base_url?: unknown }>;
+    models?: Record<string, { route?: unknown }>;
+  };
+  if (!obj.models || typeof obj.models !== "object" || Array.isArray(obj.models)) {
+    throw preflightConfigError("prepared proxy config at " + abs + " is missing a models object");
+  }
+  if (!obj.routes || typeof obj.routes !== "object" || Array.isArray(obj.routes)) {
+    throw preflightConfigError("prepared proxy config at " + abs + " is missing a routes object");
+  }
+  for (const m of models) {
+    const entry = obj.models[m.id];
+    if (!entry || typeof entry !== "object") {
+      throw preflightConfigError("prepared proxy config at " + abs + " has no model entry for " + JSON.stringify(m.id));
+    }
+    const route = typeof entry.route === "string" ? entry.route.trim() : "";
+    if (!(route in PROVIDER_KEY_ENV)) {
+      throw preflightConfigError("prepared proxy config at " + abs + " maps " + JSON.stringify(m.id) + " to unsupported route " + JSON.stringify(entry.route));
+    }
+    const provider = route as PreflightProvider;
+    const routeCfg = obj.routes[provider];
+    if (!routeCfg || typeof routeCfg !== "object") {
+      throw preflightConfigError("prepared proxy config at " + abs + " is missing route definition " + JSON.stringify(provider) + " for " + JSON.stringify(m.id));
+    }
+    if (routeCfg.key_env !== undefined) {
+      if (typeof routeCfg.key_env !== "string" || routeCfg.key_env.trim() !== PROVIDER_KEY_ENV[provider]) {
+        throw preflightConfigError(
+          "prepared proxy config at " +
+            abs +
+            " route " +
+            JSON.stringify(provider) +
+            " sets unsupported key_env " +
+            JSON.stringify(routeCfg.key_env) +
+            " (expected " +
+            PROVIDER_KEY_ENV[provider] +
+            ")",
+        );
+      }
+    }
+    if (routeCfg.base_url !== undefined) {
+      const normalized = typeof routeCfg.base_url === "string" ? routeCfg.base_url.trim().replace(/\/+$/, "") : "";
+      const expected = CANONICAL_L1_PROVIDER_BASE_URLS[provider];
+      if (normalized !== expected) {
+        throw preflightConfigError(
+          "prepared proxy config at " +
+            abs +
+            " route " +
+            JSON.stringify(provider) +
+            " sets unverified base_url " +
+            JSON.stringify(routeCfg.base_url) +
+            " (expected " +
+            expected +
+            ")",
+        );
+      }
+    }
+  }
+}
+
 export function l1Runner(c: LoopConfig & { runner: L1RunnerConfig }, o: { root: string; exec?: Exec; env?: Record<string, string | undefined>; checkout?: Checkout; portTaken?: (host: string, port: string) => boolean | null; preflightFetch?: FetchLike; preflightSelftest?: SelftestRunner }): ArmRunner {
   const r = c.runner;
   const exec = o.exec ?? execLogged;
@@ -628,6 +719,7 @@ export function l1Runner(c: LoopConfig & { runner: L1RunnerConfig }, o: { root: 
         if (i === 0) {
           const preparedProxy = join(req.dir, "run", "proxy.json");
           if (existsSync(preparedProxy)) {
+            validatePreparedL1ProxyConfig(preparedProxy, req.models);
             const targets = resolvePreflightTargets(req.models, { proxyConfigPath: preparedProxy });
             const usableProof =
               (req.preflight_proof &&
@@ -1307,7 +1399,8 @@ export function h2hRunner(
         try {
           u = readUnit(dir);
         } catch (e) {
-          return sliceLabel + " unit " + tok + " is invalid: " + (e as Error).message;
+          const rawMsg = e instanceof Error ? e.message : String(e);
+          return sliceLabel + " unit " + tok + " is invalid: " + rawMsg.replaceAll(dir, tok).replaceAll(id, tok);
         }
         if (u.id !== id) return sliceLabel + " unit " + tok + " has mismatched unit.json id " + opaqueTaskToken(u.id);
         const imgDigest = u.image.ref.split("@sha256:")[1] ?? "";
@@ -1355,7 +1448,13 @@ export function h2hRunner(
         if (set.manifestUnits && !set.manifestUnits.has(task)) throw new Error("h2h runner refused unit " + tok + " missing from " + set.manifestPath);
         const entry = resolveEntry(set, task);
         if (entry === null) throw new Error("h2h runner refused unit " + tok + " with no bug/feature entry in units.json and no runner.default_entry");
-        const unit = readUnit(dir);
+        let unit: SmUnit;
+        try {
+          unit = readUnit(dir);
+        } catch (e) {
+          const rawMsg = e instanceof Error ? e.message : String(e);
+          throw new Error("h2h runner refused invalid unit " + tok + ": " + rawMsg.replaceAll(dir, tok).replaceAll(task, tok));
+        }
         units.set(task, { dir, unit, entry });
       }
       mkdirSync(req.dir, { recursive: true });

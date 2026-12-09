@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -491,13 +491,22 @@ describe("pre-wiring hardening for cookie tails, URL credentials, auth whitespac
     expect(signPrefixed.text).toContain(authUrl("-amqp", "[scrubbed]", "[scrubbed]", "mq"));
     expect(signPrefixed.text).toContain(authUrl(".http", "[scrubbed]", "[scrubbed]", "host:8080/p"));
 
-    // Valid RFC 3986 userinfo punctuation in passwords (semicolon, comma, apostrophe, parens) must also scrub.
-    for (const pw of ["p;ss", "p,ss", "p'ss", "p(s)s", "p]s}s"]) {
+    // Punctuation-bearing passwords (including ? # " < > ; , ' ( ) ] }) must scrub cleanly without leaking,
+    // while hosts followed by JSON quotes or query/fragment @ stay intact.
+    for (const pw of ["p;ss", "p,ss", "p'ss", "p(s)s", "p]s}s", "pa?ss1", "pa#ss1", 'pa"ss1', "pa<ss1", "pa>ss1"]) {
       const punct = redactDiagnosticText("db err " + authUrl("postgres", "alice", pw, "db.example.test/app"), { maxChars: 240 });
       expect(punct.redacted).toBe(true);
       expect(punct.text).toBe("db err " + authUrl("postgres", "[scrubbed]", "[scrubbed]", "db.example.test/app"));
       expect(punct.text).not.toContain(pw);
+      expect(punct.text).not.toContain("alice");
     }
+    const hostWithQueryAt = redactDiagnosticText("q " + authUrl("postgres", "alice", "pw1", "db.example.test") + "?foo=bar" + "@baz", { maxChars: 240 });
+    expect(hostWithQueryAt.redacted).toBe(true);
+    expect(hostWithQueryAt.text).toBe("q " + authUrl("postgres", "[scrubbed]", "[scrubbed]", "db.example.test") + "?foo=bar" + "@baz");
+    const jsonWithCredUrl = redactDiagnosticText(JSON.stringify({ url: authUrl("postgres", "alice", "pw1", "db.example.test"), note: "a" + "@b" }), { maxChars: 240 });
+    expect(jsonWithCredUrl.redacted).toBe(true);
+    expect(jsonWithCredUrl.text).toContain('"note":"a' + '@b"');
+    expect(jsonWithCredUrl.text).not.toContain("pw1");
 
     // Negative direction: passwordless URLs, ports, JSON siblings, query/fragment @, and non-letter schemes stay intact.
     const cleanInput = [
@@ -537,6 +546,21 @@ describe("pre-wiring hardening for cookie tails, URL credentials, auth whitespac
     expect(basicSpaced.redacted).toBe(true);
     expect(basicSpaced.text).toBe("Authorization: [scrubbed]");
     expect(basicSpaced.text).not.toContain("dXNlcjpwYXNz");
+
+    // Partially redacted placeholder followed by unscrubbed suffix must scrub the full value,
+    // while standalone [scrubbed] followed by a delimiter or EOF stays intact without double brackets.
+    const partialSuffix = redactDiagnosticText("Authorization: Bearer [scrubbed]%2Fsecret_tail next=ok", { maxChars: 240 });
+    expect(partialSuffix.redacted).toBe(true);
+    expect(partialSuffix.text).toBe("Authorization: [scrubbed] next=ok");
+    expect(partialSuffix.text).not.toContain("secret_tail");
+
+    const plainPlaceholderTail = redactDiagnosticText("token=[scrubbed]_leak_suffix, ok=1", { maxChars: 240 });
+    expect(plainPlaceholderTail.redacted).toBe(true);
+    expect(plainPlaceholderTail.text).toBe("token=[scrubbed], ok=1");
+    expect(plainPlaceholderTail.text).not.toContain("leak_suffix");
+
+    const exactPlaceholder = redactDiagnosticText("token=[scrubbed], ok=1", { maxChars: 240 });
+    expect(exactPlaceholder.text).toBe("token=[scrubbed], ok=1");
 
     // Negative direction: scheme with trailing whitespace and no token does not eat the next line, and runs in O(n).
     const t0 = performance.now();
@@ -590,5 +614,22 @@ describe("pre-wiring hardening for cookie tails, URL credentials, auth whitespac
     const cleanSummary = summarizeHarnessIssues(cleanPath);
     expect(cleanSummary.total_reports).toBe(2);
     expect(cleanSummary.malformed_lines).toBe(0);
+
+    // Append-only (write-only 0o200) diagnostics log still persists subsequent records even when tail probe cannot read.
+    if (typeof process.getuid === "function" && process.getuid() !== 0) {
+      const woDir = makeTemp("harness-diag-writeonly");
+      const woLog = diagnosticsPath(woDir);
+      expect(appendHarnessIssue(woLog, { category: "tool", summary: "first write before chmod" }).persisted).toBe(true);
+      chmodSync(woLog, 0o200);
+      try {
+        const secondWo = appendHarnessIssue(woLog, { category: "timeout", summary: "second write while write-only" });
+        expect(secondWo.persisted).toBe(true);
+      } finally {
+        chmodSync(woLog, 0o600);
+      }
+      const woParsed = readHarnessIssues(woLog);
+      expect(woParsed.records).toHaveLength(2);
+      expect(woParsed.malformedLines).toBe(0);
+    }
   });
 });

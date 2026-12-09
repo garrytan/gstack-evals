@@ -1086,6 +1086,55 @@ describe("L1 runner prepared run/proxy.json preflight binding", () => {
     await rOk.run(request(okDir2, c));
     expect(launchCalls).toBe(2);
     expect(probedUrls).toHaveLength(1);
+
+    // Direction 4: prepared run/proxy.json missing the requested model, or overriding base_url / key_env to an unverified value,
+    // refuses BEFORE launch.sh even after an earlier proof was minted.
+    const invalidProxies: [string, Record<string, unknown>, RegExp][] = [
+      [
+        "missing-model",
+        { routes: { openrouter: { base_url: "https://openrouter.ai/api", key_env: "OPENROUTER_API_KEY" } }, models: {} },
+        /has no model entry/,
+      ],
+      [
+        "bad-base-url",
+        {
+          routes: { openrouter: { base_url: "https://unverified-proxy.example.test/api", key_env: "OPENROUTER_API_KEY" } },
+          models: { "claude-opus-5-5": { route: "openrouter", upstream_model: "anthropic/claude-opus-5-5" } },
+        },
+        /unverified base_url/,
+      ],
+      [
+        "bad-key-env",
+        {
+          routes: { openrouter: { base_url: "https://openrouter.ai/api", key_env: "CUSTOM_UNPROBED_KEY" } },
+          models: { "claude-opus-5-5": { route: "openrouter", upstream_model: "anthropic/claude-opus-5-5" } },
+        },
+        /unsupported key_env/,
+      ],
+    ];
+    for (const [label, badProxy, pat] of invalidProxies) {
+      const dir = scratch();
+      let badLaunches = 0;
+      const rReject = l1Runner(c as never, {
+        root,
+        portTaken: () => false,
+        env: STUB_PREFLIGHT_ENV,
+        preflightFetch: mockOkPreflightFetch,
+        preflightSelftest: mockOkPreflightSelftest,
+        exec: async (argv, o) => {
+          if (argv[1] === "custom-prepare.ts") {
+            const reqObj = JSON.parse(readFileSync(o.env.WORKBENCH_REQUEST!, "utf8")) as { run: string };
+            mkdirSync(reqObj.run, { recursive: true });
+            writeFileSync(join(reqObj.run, "proxy.json"), JSON.stringify(badProxy));
+            return 0;
+          }
+          if (argv.some((a) => a.endsWith("launch.sh"))) badLaunches++;
+          return 0;
+        },
+      });
+      await expect(rReject.run(request(dir, c))).rejects.toThrow(pat);
+      expect(badLaunches, label + " must never launch").toBe(0);
+    }
   });
 });
 
