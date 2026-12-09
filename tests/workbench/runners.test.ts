@@ -10,11 +10,12 @@ import { openLease, recordApproval, settleLease } from "../../src/runner/ledger/
 import { LocalLedger } from "../../src/runner/ledger/local.ts";
 import type { SpendLease } from "../../src/runner/spend.ts";
 import { guardedRig, main as reviewUnits, reviewUnitsExit, stoppableRig } from "../../src/trial/review/cli.ts";
-import { armKey, DEADLINE_EXIT, execLogged, SIGNAL_EXIT, UnsettledRun, exposed, grade, l1Runner, readCachedArm, reviewFailure, reviewUnitsRunner, RunnerCapStop, tableTemplateProblem, writeCachedArm, type ArmRequest, type ArmSession, type Exec } from "../../src/workbench/arms.ts";
+import { PreflightGateError } from "../../src/rig/preflight-gate.ts";
+import { armKey, DEADLINE_EXIT, execLogged, opaqueTaskToken, SIGNAL_EXIT, smokeCellProblems, UnsettledRun, exposed, grade, l1Runner, readCachedArm, reviewFailure, reviewUnitsRunner, RunnerCapStop, tableTemplateProblem, writeCachedArm, type ArmRequest, type ArmSession, type Exec } from "../../src/workbench/arms.ts";
 import { PROCEDURAL_CUSTODY, SUITES_DIR, suiteStub } from "../../lanes/review-noloss/suite.ts";
 import type { LoopConfig } from "../../src/workbench/loop.ts";
 import { collect } from "../cli/helpers.ts";
-import { hex, loopConfig } from "./helpers.ts";
+import { hex, loopConfig, mockOkPreflightFetch, mockOkPreflightSelftest, STUB_PREFLIGHT_ENV } from "./helpers.ts";
 
 const dirs: string[] = [];
 afterAll(() => dirs.forEach((d) => rmSync(d, { recursive: true, force: true })));
@@ -344,16 +345,51 @@ describe("hardening before try 0 (GST-4282)", () => {
     expect(reviewUnitsRunner(realSuiteConfig({ runner: { suite: stub, sealed_root: scratch() } as never }) as never, { root: "/repo", checkout: good }).preflight!()).toMatch(/^suite .* does not load/);
   });
 
-  test("a command grader's partial or malformed output is refused, and an explicit null is an allowed no outcome", async () => {
-    const sessions: ArmSession[] = ["candidate", "best"].map((arm) => ({ model: "m", arm: arm as ArmSession["arm"], task: "t1", trial: 1, value: null, failure: null, opened: true, procedure: null, transcript: null, files: [] }));
-    const row = (arm: string, value: unknown, task = "t1") => JSON.stringify({ model: "m", arm, task, trial: 1, value });
+  test("a command grader's partial or malformed output is refused with opaque task tokens, and an explicit null is an allowed no outcome", async () => {
+    const sealedTask = "/sealed/private-repo#42@deadbeef";
+    const unexpectedTask = "/sealed/unplanned-repo#99@cafebabe";
+    const tok = opaqueTaskToken(sealedTask);
+    const unexpectedTok = opaqueTaskToken(unexpectedTask);
+    const sessions: ArmSession[] = ["candidate", "best"].map((arm) => ({ model: "m", arm: arm as ArmSession["arm"], task: sealedTask, trial: 1, value: null, failure: null, opened: true, procedure: null, transcript: null, files: [] }));
+    const row = (arm: string, value: unknown, task = sealedTask) => JSON.stringify({ model: "m", arm, task, trial: 1, value });
     const run = (lines: string[]) => grade(SCORER, sessions, scratch(), { root: "/repo", exec: async (argv) => (writeFileSync(argv.at(-1)!, lines.join("\n") + "\n"), 0) });
     expect((await run([row("candidate", 0.5), row("best", null)])).map((s) => s.value)).toEqual([0.5, null]);
-    await expect(run([row("candidate", 0.5)])).rejects.toThrow(/partial or malformed .*1 scoreable session\(s\) have no row, such as m best t1 1/);
-    await expect(run([row("candidate", 0.5), row("best", 1), row("best", 0)])).rejects.toThrow(/line 3 scores m best t1 1 a second time/);
-    await expect(run([row("candidate", 0.5), row("best", 1), row("best", 1, "t9")])).rejects.toThrow(/line 3 scores a session it was not given/);
+
+    for (const [lines, mustContain, forbidden] of [
+      [[row("candidate", 0.5)], "1 scoreable session(s) have no row, such as m best " + tok + " 1", sealedTask],
+      [[row("candidate", 0.5), row("best", 1), row("best", 0)], "line 3 scores m best " + tok + " 1 a second time", sealedTask],
+      [[row("candidate", 0.5), row("best", 1), row("best", 1, unexpectedTask)], "line 3 scores a session it was not given (m best " + unexpectedTok + " 1)", unexpectedTask],
+    ] as const) {
+      let msg = "";
+      try {
+        await run([...lines]);
+      } catch (e) {
+        msg = (e as Error).message;
+      }
+      expect(msg).toContain(mustContain);
+      expect(msg).not.toContain(forbidden);
+    }
     await expect(run([row("candidate", "0.5"), row("best", 1)])).rejects.toThrow(/line 1 is not \{model, arm, task, trial, value\}/);
     await expect(run(["{not json", row("best", 1)])).rejects.toThrow(/line 1 is not JSON/);
+
+    // Native grader and smokeCellProblems also emit opaque task tokens rather than raw sealed task IDs.
+    let nativeErr = "";
+    try {
+      await grade({ kind: "native", id: "n" }, [{ ...sessions[0]!, value: null }], scratch(), { root: "/repo" });
+    } catch (e) {
+      nativeErr = (e as Error).message;
+    }
+    expect(nativeErr).toContain(tok);
+    expect(nativeErr).not.toContain(sealedTask);
+
+    const smokeProbs = smokeCellProblems(
+      [{ ...sessions[0]!, task: unexpectedTask, trial: 1 }],
+      [{ id: "m" }],
+      ["candidate"],
+      sealedTask,
+    );
+    expect(smokeProbs.join("\n")).toContain(unexpectedTok);
+    expect(smokeProbs.join("\n")).not.toContain(unexpectedTask);
   });
 
   test("review-units exits 10 for a cap stop on a --lease run, and the runner raises it as a cap stop", async () => {
@@ -731,6 +767,7 @@ describe("review-units runner preflight flags (GST-4361)", () => {
     };
     const keptSessions = await reviewUnitsRunner(c as never, { root: "/repo", exec: execBadUnitsOk }).run({ ...request(badUnitsOk, c), arms: [{ role: "candidate", sha: SHA(1) }], tasks: ["t1"], trials: 1 });
     expect(keptSessions).toHaveLength(1);
+
     expect(readFileSync(join(badUnitsOk, "review-units-claude.log"), "utf8")).toContain("cleanup warning:");
 
     const badUnitsCap = scratch();
@@ -945,6 +982,158 @@ describe("review-units runner preflight flags (GST-4361)", () => {
     settleLease(recordDir, local, open.lease_id);
     } finally {
       local.close();
+    }
+  });
+});
+describe("L1 runner prepared run/proxy.json preflight binding", () => {
+  test("binds custom prepare_argv L1 runs to their prepared run/proxy.json before launch.sh (fail-closed on bad route/JSON, pass on valid route)", async () => {
+    const root = l1Root();
+    const c = {
+      ...loopConfig(),
+      runner: {
+        kind: "l1",
+        task_set: "x",
+        timeout_s: 3600,
+        evals_sha: SHA(2),
+        prepare_argv: ["bun", "custom-prepare.ts"],
+        table_config: "l1/table.json",
+        arm_map: { candidate: "a", best: "b", none: "none" },
+        vm_usd_per_hour: 0.5,
+        vm_reserve_hours: 2,
+      },
+    } as LoopConfig;
+
+    // Direction 1: custom prepare_argv writes run/proxy.json routing claude-opus-5-5 through openrouter with missing key -> refuses BEFORE launch.sh.
+    const badDir = scratch();
+    let launchCalls = 0;
+    const customProxy = {
+      routes: { openrouter: { base_url: "https://openrouter.ai/api", key_env: "OPENROUTER_API_KEY", auth: "bearer" } },
+      models: { "claude-opus-5-5": { route: "openrouter", upstream_model: "anthropic/claude-opus-5-5", body_overrides: { provider: { only: ["vertex"] } } } },
+    };
+    const rBad = l1Runner(c as never, {
+      root,
+      portTaken: () => false,
+      env: { ANTHROPIC_API_KEY: "sk-ant-only-not-openrouter" },
+      preflightFetch: mockOkPreflightFetch,
+      preflightSelftest: mockOkPreflightSelftest,
+      exec: async (argv) => {
+        if (argv[1] === "custom-prepare.ts") {
+          mkdirSync(join(badDir, "run"), { recursive: true });
+          writeFileSync(join(badDir, "run", "proxy.json"), JSON.stringify(customProxy));
+          return 0;
+        }
+        if (argv.some((a) => a.endsWith("launch.sh"))) launchCalls++;
+        return 0;
+      },
+    });
+    await expect(rBad.run(request(badDir, c))).rejects.toThrow(PreflightGateError);
+    expect(launchCalls).toBe(0);
+
+    // Direction 2: malformed prepared run/proxy.json refuses BEFORE launch.sh.
+    const malformedDir = scratch();
+    const rMalformed = l1Runner(c as never, {
+      root,
+      portTaken: () => false,
+      env: STUB_PREFLIGHT_ENV,
+      preflightFetch: mockOkPreflightFetch,
+      preflightSelftest: mockOkPreflightSelftest,
+      exec: async (argv) => {
+        if (argv[1] === "custom-prepare.ts") {
+          mkdirSync(join(malformedDir, "run"), { recursive: true });
+          writeFileSync(join(malformedDir, "run", "proxy.json"), "{broken json");
+          return 0;
+        }
+        if (argv.some((a) => a.endsWith("launch.sh"))) launchCalls++;
+        return 0;
+      },
+    });
+    await expect(rMalformed.run(request(malformedDir, c))).rejects.toThrow(/malformed proxy config/);
+    expect(launchCalls).toBe(0);
+
+    // Direction 3: valid prepared run/proxy.json passes Check B against its custom OpenRouter route and proceeds to launch.sh (and reuses proof on second step).
+    const okDir1 = scratch();
+    const okDir2 = scratch();
+    const probedUrls: string[] = [];
+    const countingFetch: typeof mockOkPreflightFetch = async (url, init) => {
+      probedUrls.push(String(url));
+      return mockOkPreflightFetch(url, init);
+    };
+    const rOk = l1Runner(c as never, {
+      root,
+      portTaken: () => false,
+      env: STUB_PREFLIGHT_ENV,
+      preflightFetch: countingFetch,
+      preflightSelftest: mockOkPreflightSelftest,
+      exec: async (argv, o) => {
+        if (argv[1] === "custom-prepare.ts") {
+          const reqObj = JSON.parse(readFileSync(o.env.WORKBENCH_REQUEST!, "utf8")) as { run: string };
+          mkdirSync(reqObj.run, { recursive: true });
+          writeFileSync(join(reqObj.run, "proxy.json"), JSON.stringify(customProxy));
+          return 0;
+        }
+        if (argv.some((a) => a.endsWith("launch.sh"))) launchCalls++;
+        if (argv.some((a) => a.endsWith("table.ts"))) {
+          writeFileSync(argv.at(-1)!, JSON.stringify({ model: "claude-opus-5-5", arm: "a", task: "t1", outcome: "graded", pass: true, load_investigate: true, complete: true }) + "\n");
+        }
+        return 0;
+      },
+    });
+    await rOk.run(request(okDir1, c));
+    expect(launchCalls).toBe(1);
+    expect(probedUrls).toHaveLength(1);
+    expect(probedUrls[0]).toContain("openrouter.ai");
+    // Second step with identical prepared run/proxy.json reuses the minted proof with 0 extra HTTP probes.
+    await rOk.run(request(okDir2, c));
+    expect(launchCalls).toBe(2);
+    expect(probedUrls).toHaveLength(1);
+
+    // Direction 4: prepared run/proxy.json missing the requested model, or overriding base_url / key_env to an unverified value,
+    // refuses BEFORE launch.sh even after an earlier proof was minted.
+    const invalidProxies: [string, Record<string, unknown>, RegExp][] = [
+      [
+        "missing-model",
+        { routes: { openrouter: { base_url: "https://openrouter.ai/api", key_env: "OPENROUTER_API_KEY" } }, models: {} },
+        /has no model entry/,
+      ],
+      [
+        "bad-base-url",
+        {
+          routes: { openrouter: { base_url: "https://unverified-proxy.example.test/api", key_env: "OPENROUTER_API_KEY" } },
+          models: { "claude-opus-5-5": { route: "openrouter", upstream_model: "anthropic/claude-opus-5-5" } },
+        },
+        /unverified base_url/,
+      ],
+      [
+        "bad-key-env",
+        {
+          routes: { openrouter: { base_url: "https://openrouter.ai/api", key_env: "CUSTOM_UNPROBED_KEY" } },
+          models: { "claude-opus-5-5": { route: "openrouter", upstream_model: "anthropic/claude-opus-5-5" } },
+        },
+        /unsupported key_env/,
+      ],
+    ];
+    for (const [label, badProxy, pat] of invalidProxies) {
+      const dir = scratch();
+      let badLaunches = 0;
+      const rReject = l1Runner(c as never, {
+        root,
+        portTaken: () => false,
+        env: STUB_PREFLIGHT_ENV,
+        preflightFetch: mockOkPreflightFetch,
+        preflightSelftest: mockOkPreflightSelftest,
+        exec: async (argv, o) => {
+          if (argv[1] === "custom-prepare.ts") {
+            const reqObj = JSON.parse(readFileSync(o.env.WORKBENCH_REQUEST!, "utf8")) as { run: string };
+            mkdirSync(reqObj.run, { recursive: true });
+            writeFileSync(join(reqObj.run, "proxy.json"), JSON.stringify(badProxy));
+            return 0;
+          }
+          if (argv.some((a) => a.endsWith("launch.sh"))) badLaunches++;
+          return 0;
+        },
+      });
+      await expect(rReject.run(request(dir, c))).rejects.toThrow(pat);
+      expect(badLaunches, label + " must never launch").toBe(0);
     }
   });
 });

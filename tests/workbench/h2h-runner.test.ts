@@ -9,9 +9,9 @@ import { REPO_ROOT } from "../../src/cli.ts";
 import { recordApproval } from "../../src/runner/ledger/ledger.ts";
 import { CAP_STOP_EXIT, l1Figures, type SpendLease } from "../../src/runner/spend.ts";
 import { loopTarget } from "../../src/smoke/loops.ts";
-import { armKey, exposed, h2hFailure, h2hRunner, RunnerCapStop, UnsettledRun, type ArmRequest, type Exec, type H2hRunCell } from "../../src/workbench/arms.ts";
+import { armKey, exposed, h2hFailure, h2hRunner, opaqueTaskToken, RunnerCapStop, UnsettledRun, type ArmRequest, type Exec, type H2hRunCell } from "../../src/workbench/arms.ts";
 import { checkLoop, l1VmMicros, type H2hRunnerConfig, type LoopConfig } from "../../src/workbench/loop.ts";
-import { loopPaths, openLoop, runTry, type LoopDeps } from "../../src/workbench/ops.ts";
+import { loopPaths, openLoop, perArmSeedingAdmissionFloorMicros, runTry, type LoopDeps } from "../../src/workbench/ops.ts";
 import { mockOkPreflightFetch, mockOkPreflightSelftest, STUB_PREFLIGHT_ENV } from "./helpers.ts";
 import { readLog } from "../../src/workbench/log.ts";
 import { events, exposure, readStrictExposure, strictExposure, type Ev } from "../../lanes/outcome-skills/h2h/sessions/exposure.ts";
@@ -878,9 +878,20 @@ describe("h2hRunner execution, metering, validation, confinement, cache pins, an
     const row0 = JSON.stringify({ model: "claude-opus-5-5", arm: "candidate", task: s.tasks[0], trial: 1, session: fakeSession(s.tasks[0]!, "gstack", { cost_usd: 0.2 }), score: fakeScore(s.tasks[0]!, "gstack", "clean_fix") });
     const row1 = JSON.stringify({ model: "claude-opus-5-5", arm: "candidate", task: s.tasks[1], trial: 1, session: fakeSession(s.tasks[1]!, "gstack", { cost_usd: 0.2 }), score: fakeScore(s.tasks[1]!, "gstack", "clean_fix") });
     const rowUnplanned = JSON.stringify({ model: "claude-opus-5-5", arm: "candidate", task: "repo__unplanned-99", trial: 1, session: fakeSession("repo__unplanned-99", "gstack", { cost_usd: 0.2 }), score: fakeScore("repo__unplanned-99", "gstack", "clean_fix") });
-    await expect(runBadBatch(row0 + "\n")).rejects.toThrow(/missing 1 planned cell/);
-    await expect(runBadBatch(row0 + "\n" + row0 + "\n")).rejects.toThrow(/duplicates cell/);
-    await expect(runBadBatch(row0 + "\n" + rowUnplanned + "\n")).rejects.toThrow(/unplanned cell/);
+    for (const [body, expectedPattern, rawLeak] of [
+      [row0 + "\n", new RegExp("missing 1 planned cell.*" + opaqueTaskToken(s.tasks[1]!)), s.tasks[1]!],
+      [row0 + "\n" + row0 + "\n", new RegExp("duplicates cell.*" + opaqueTaskToken(s.tasks[0]!)), s.tasks[0]!],
+      [row0 + "\n" + rowUnplanned + "\n", new RegExp("unplanned cell.*" + opaqueTaskToken("repo__unplanned-99")), "repo__unplanned-99"],
+    ] as const) {
+      let msg = "";
+      try {
+        await runBadBatch(body);
+      } catch (e) {
+        msg = (e as Error).message;
+      }
+      expect(msg).toMatch(expectedPattern);
+      expect(msg).not.toContain(rawLeak);
+    }
     await expect(runBadBatch(row0 + "\n{not json\n")).rejects.toThrow(/line 2 is not valid JSON/);
     await expect(runBadBatch("null\n")).rejects.toThrow(/must be a JSON object/);
     await expect(runBadBatch("[]\n")).rejects.toThrow(/must be a JSON object/);
@@ -894,10 +905,22 @@ describe("h2hRunner execution, metering, validation, confinement, cache pins, an
     const badEnd = JSON.stringify({ model: "claude-opus-5-5", arm: "candidate", task: s.tasks[0], trial: 1, session: fakeSession(s.tasks[0]!, "gstack", { end: "bogus" as H2hSession["end"], cost_usd: 0.1 }), score: fakeScore(s.tasks[0]!, "gstack", "clean_fix") });
     const badOutcome = JSON.stringify({ model: "claude-opus-5-5", arm: "candidate", task: s.tasks[0], trial: 1, session: fakeSession(s.tasks[0]!, "gstack", { cost_usd: 0.1 }), score: fakeScore(s.tasks[0]!, "gstack", "passed" as H2hOutcome) });
     const badCost = JSON.stringify({ model: "claude-opus-5-5", arm: "candidate", task: s.tasks[0], trial: 1, session: fakeSession(s.tasks[0]!, "gstack", { cost_usd: -1 }), score: fakeScore(s.tasks[0]!, "gstack", "clean_fix") });
-    await expect(runBadBatch(badSessionUnit + "\n" + row1 + "\n")).rejects.toThrow(/session\.unit .* does not match planned task/);
+    for (const [body, pat] of [
+      [badSessionUnit + "\n" + row1 + "\n", /session\.unit task:[0-9a-f]{12} does not match planned task task:[0-9a-f]{12}/],
+      [badScoreUnit + "\n" + row1 + "\n", /score\.unit task:[0-9a-f]{12} does not match planned task task:[0-9a-f]{12}/],
+    ] as const) {
+      let msg = "";
+      try {
+        await runBadBatch(body);
+      } catch (e) {
+        msg = (e as Error).message;
+      }
+      expect(msg).toMatch(pat);
+      expect(msg).not.toContain(s.tasks[0]!);
+      expect(msg).not.toContain(s.tasks[1]!);
+    }
     await expect(runBadBatch(badSessionArm + "\n" + row1 + "\n")).rejects.toThrow(/session\.arm .* does not match planned arm/);
     await expect(runBadBatch(badSessionModel + "\n" + row1 + "\n")).rejects.toThrow(/session\.model .* does not match planned model/);
-    await expect(runBadBatch(badScoreUnit + "\n" + row1 + "\n")).rejects.toThrow(/score\.unit .* does not match planned task/);
     await expect(runBadBatch(badScoreArm + "\n" + row1 + "\n")).rejects.toThrow(/score\.arm .* does not match planned arm/);
     await expect(runBadBatch(badEnd + "\n" + row1 + "\n")).rejects.toThrow(/invalid session\.end/);
     await expect(runBadBatch(badOutcome + "\n" + row1 + "\n")).rejects.toThrow(/invalid score\.outcome/);
@@ -1177,5 +1200,123 @@ describe("h2hRunner execution, metering, validation, confinement, cache pins, an
         },
       }],
     });
+  });
+
+  test("H2H per-arm admission floor, effective per_session_cap_usd headroom, and corrupt held-out preflight scrubbing (both directions)", async () => {
+    const s = stageUnits(13);
+    const devTasks = s.tasks.slice(0, 12);
+    const devDigests = s.digests.slice(0, 12);
+    const heldoutTask = s.tasks[12]!;
+
+    // Corrupt held-out unit.json must never leak the raw held-out unit ID through preflight().
+    writeFileSync(join(s.unitsDir, heldoutTask, "unit.json"), "{corrupt");
+    const heldoutCfg = h2hLoop(s.unitsDir, devTasks, devDigests, {}, { heldout_units: [heldoutTask], default_entry: "bug" });
+    const heldoutErr = h2hRunner(heldoutCfg, { root: s.root, checkout: () => ({ head: SHA(2), dirty: false }) }).preflight!();
+    expect(heldoutErr).not.toBeNull();
+    expect(heldoutErr!).toContain(opaqueTaskToken(heldoutTask));
+    expect(heldoutErr!).not.toContain(heldoutTask);
+
+    // 1 model, 12 tasks, allow $4, per_session_cap_usd $4, smoke $1, concurrency 4 vs concurrency 1:
+    // concurrency=4: smoke expected $2, 2 prior grids 2*$12=$24, final grid headroom (12-4)*$1 + 4*$4 = $24 -> peak $50.
+    // concurrency=1: smoke expected $2, 2 prior grids 2*$12=$24, final grid headroom (12-1)*$1 + 1*$4 = $15 -> peak $41.
+    // Lower per_session_cap_usd=$2 with concurrency=4: headroom (12-4)*$1 + 4*$2 = $16 -> peak $42.
+    const cfgConc4 = h2hLoop(s.unitsDir, devTasks, devDigests, {
+      per_try_cap_usd: 50,
+      session_allowance_usd: 4,
+      smoke_session_usd: 1,
+      baseline_seeding: "per-arm",
+    }, { concurrency: 4, per_session_cap_usd: 4 });
+    const cfgConc1 = h2hLoop(s.unitsDir, devTasks, devDigests, {
+      per_try_cap_usd: 50,
+      session_allowance_usd: 4,
+      smoke_session_usd: 1,
+      baseline_seeding: "per-arm",
+    }, { concurrency: 1, per_session_cap_usd: 4 });
+    const cfgLowerCellCap = h2hLoop(s.unitsDir, devTasks, devDigests, {
+      per_try_cap_usd: 22,
+      session_allowance_usd: 4,
+      smoke_session_usd: 1,
+      baseline_seeding: "per-arm",
+    }, { concurrency: 4, per_session_cap_usd: 2 });
+    expect(perArmSeedingAdmissionFloorMicros(cfgConc4)).toBe(50_000_000);
+    expect(perArmSeedingAdmissionFloorMicros(cfgConc1)).toBe(41_000_000);
+    expect(perArmSeedingAdmissionFloorMicros(cfgLowerCellCap)).toBe(42_000_000);
+
+    // Direction 1 (reject): H2H with concurrency=4 and per_session_cap_usd=$4 at $22 try cap passes checkLoop
+    // but step headroom is 8*$1 + 4*$4 = $24 > $22 cap share -> runTry refuses with E_LOOP_TRY_CAP before spending!
+    const tightCfg = h2hLoop(s.unitsDir, devTasks, devDigests, {
+      loop_id: "h2h-tight-capshare",
+      ledger: { item: "item-h2h-tight-capshare" },
+      per_try_cap_usd: 22,
+      session_allowance_usd: 4,
+      smoke_session_usd: 1,
+      baseline_seeding: "per-arm",
+    }, { concurrency: 4, per_session_cap_usd: 4 });
+    const d1 = scratch();
+    const rec1 = join(d1, "record");
+    recordApproval(rec1, { action: "init", item: tightCfg.ledger.item, cap_micros: 100_000_000, quotes: [tightCfg.approval], admission: "warn" });
+    const cfgPath1 = join(d1, "loop.json");
+    writeFileSync(cfgPath1, JSON.stringify(tightCfg));
+    const err1: string[] = [];
+    let runnerCalled = false;
+    const deps1: LoopDeps = {
+      root: s.root,
+      record: rec1,
+      ledger: join(d1, "ledger.sqlite"),
+      local: () => null,
+      env: STUB_PREFLIGHT_ENV,
+      preflightFetch: mockOkPreflightFetch,
+      preflightSelftest: mockOkPreflightSelftest,
+      out: () => {},
+      err: (l) => err1.push(l),
+      runner: (c) => {
+        const inner = h2hRunner(c as LoopConfig & { runner: H2hRunnerConfig }, {
+          root: s.root,
+          checkout: () => ({ head: SHA(2), dirty: false }),
+          runCell: async () => {
+            runnerCalled = true;
+            throw new Error("should not execute");
+          },
+        });
+        return { ...inner, preflight: () => null };
+      },
+    };
+    expect(openLoop(cfgPath1, join(d1, "loops"), deps1)).toBe(0);
+    const loopDir1 = join(d1, "loops", tightCfg.skill.name, tightCfg.loop_id);
+    expect(await runTry(loopDir1, { skill_sha: SHA(1), plan: "check cap|refuse tight concurrency|keep if ci_low > 0" }, deps1)).toBe(2);
+    expect(err1.at(-1)).toMatch(/^E_LOOP_TRY_CAP .*final round .* passes its \$22\.00 cap share/);
+    expect(runnerCalled).toBe(false);
+
+    // Direction 2 (pass): raising per_try_cap_usd to $24 admits dry_run cleanly (headroom $24 <= $24 cap share).
+    const okCfg = h2hLoop(s.unitsDir, devTasks, devDigests, {
+      loop_id: "h2h-ok-capshare",
+      ledger: { item: "item-h2h-ok-capshare" },
+      per_try_cap_usd: 24,
+      session_allowance_usd: 4,
+      smoke_session_usd: 1,
+      baseline_seeding: "per-arm",
+    }, { concurrency: 4, per_session_cap_usd: 4 });
+    const d2 = scratch();
+    const rec2 = join(d2, "record");
+    recordApproval(rec2, { action: "init", item: okCfg.ledger.item, cap_micros: 100_000_000, quotes: [okCfg.approval], admission: "warn" });
+    const cfgPath2 = join(d2, "loop.json");
+    writeFileSync(cfgPath2, JSON.stringify(okCfg));
+    const err2: string[] = [];
+    const deps2: LoopDeps = { ...deps1, record: rec2, ledger: join(d2, "ledger.sqlite"), err: (l) => err2.push(l) };
+    expect(openLoop(cfgPath2, join(d2, "loops"), deps2)).toBe(0);
+    const loopDir2 = join(d2, "loops", okCfg.skill.name, okCfg.loop_id);
+    expect(await runTry(loopDir2, { skill_sha: SHA(1), plan: "check cap|admit at exact headroom|keep if ci_low > 0", dry_run: true }, deps2)).toBe(0);
+
+    // Direction 3 (pass): lower runner.per_session_cap_usd=$2 under session_allowance_usd=$4 has headroom 8*$1 + 4*$2 = $16 <= $22 -> admits!
+    const lowCapCfg = { ...cfgLowerCellCap, loop_id: "h2h-low-cellcap", ledger: { item: "item-h2h-low-cellcap" } };
+    const d3 = scratch();
+    const rec3 = join(d3, "record");
+    recordApproval(rec3, { action: "init", item: lowCapCfg.ledger.item, cap_micros: 100_000_000, quotes: [lowCapCfg.approval], admission: "warn" });
+    const cfgPath3 = join(d3, "loop.json");
+    writeFileSync(cfgPath3, JSON.stringify(lowCapCfg));
+    const deps3: LoopDeps = { ...deps1, record: rec3, ledger: join(d3, "ledger.sqlite"), err: () => {} };
+    expect(openLoop(cfgPath3, join(d3, "loops"), deps3)).toBe(0);
+    const loopDir3 = join(d3, "loops", lowCapCfg.skill.name, lowCapCfg.loop_id);
+    expect(await runTry(loopDir3, { skill_sha: SHA(1), plan: "check cap|admit with lower cell cap|keep if ci_low > 0", dry_run: true }, deps3)).toBe(0);
   });
 });

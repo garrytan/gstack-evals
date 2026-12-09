@@ -22,6 +22,17 @@ import { loadSuite, resolveUnit, SUITES_DIR } from "../../lanes/review-noloss/su
 import { readUnit, type SmUnit } from "../../lanes/outcome-skills/statemachines/unit.ts";
 import { exposure, readEvents, readStrictExposure, SESSION_HOME } from "../../lanes/outcome-skills/h2h/sessions/exposure.ts";
 import type { Entry, Exposure, H2hArm, H2hScore, H2hSession, H2hUnit, Outcome as H2hOutcome, SessionEnd } from "../../lanes/outcome-skills/h2h/types.ts";
+import {
+  isValidPreflightGateProof,
+  PreflightGateError,
+  PROVIDER_KEY_ENV,
+  resolvePreflightTargets,
+  runPreflightGate,
+  type FetchLike,
+  type PreflightGateProof,
+  type PreflightProvider,
+  type SelftestRunner,
+} from "../rig/preflight-gate.ts";
 import { CAP_STOP_EXIT } from "../runner/spend.ts";
 import type { L1SessionRow, TrialRecord } from "../types.ts";
 import type { MeterRoute, SpendLease } from "../runner/spend.ts";
@@ -70,6 +81,14 @@ export interface ArmRequest {
   ledger: string;
   /** The try's deadline (epoch ms): a command still running then is stopped. */
   deadline_ms?: number;
+  /** Optional in-process preflight gate proof minted by ops.ts for reuse when prepared proxy targets match. */
+  preflight_proof?: PreflightGateProof | null;
+  /** Optional injectable fetch for prepared L1 proxy.json preflight checks in keyless unit tests. */
+  preflight_fetch?: FetchLike;
+  /** Optional environment for prepared L1 proxy.json preflight checks when l1Runner's own env is omitted. */
+  preflight_env?: Record<string, string | undefined>;
+  /** Optional injectable selftest runner for prepared L1 proxy.json preflight checks in keyless unit tests. */
+  preflight_selftest?: SelftestRunner;
 }
 
 /** A harness's own cap stop: compare records it as CAP_STOP and exits 10, and it is never retried to change a verdict. */
@@ -183,6 +202,18 @@ export const execLogged: Exec = (argv, o) =>
   });
 
 const armRef = (c: LoopConfig, sha40: string) => c.skill.repo + "@" + sha40;
+
+/** Deterministic opaque token for a task ID or sealed path, matching lockHoldoutSplit's sha256Hex(id) prefix. */
+export const opaqueTaskToken = (rawTask: string): string => "task:" + createHash("sha256").update(rawTask).digest("hex").slice(0, 12);
+
+const opaqueCellLabel = (cell: { model: string | { id: string }; arm: string | { role: string }; task: string; trial: number }): string =>
+  (typeof cell.model === "string" ? cell.model : cell.model.id) +
+  " " +
+  (typeof cell.arm === "string" ? cell.arm : cell.arm.role) +
+  " " +
+  opaqueTaskToken(cell.task) +
+  " trial " +
+  cell.trial;
 
 /** The VM blocks launch.sh reserved on an L1 ledger file (<prefix>vm, <prefix>vm-<n>) that no settle row closes. */
 function openVmBlocks(ledger: string, prefix: string): string[] {
@@ -390,9 +421,15 @@ export function reviewUnitsRunner(c: LoopConfig & { runner: ReviewUnitsRunnerCon
       } catch (e) {
         return "suite " + r.suite + " does not load, so review-units would refuse it after the try's lease was admitted: " + (e as Error).message;
       }
+      const isSealedSuite = loaded.suite.sealed === true || Boolean(r.sealed_root);
       const resolved = c.dev_slice.tasks.map((t) => ({ t, ...resolveUnit(loaded.suite, t) }));
       const refs = resolved.filter((x) => x.unit?.id !== x.t);
-      if (refs.length) return "dev_slice names " + refs.length + " unit(s) by something other than their full unit id, and review-units reports sessions by full id, so the grid check would fail after spending: " + refs.slice(0, 5).map((x) => JSON.stringify(x.t) + (x.unit ? " is " + x.unit.id : ": " + x.problem)).join("; ") + "; write each dev task as its full id";
+      if (refs.length) {
+        if (isSealedSuite) {
+          return "dev_slice names " + refs.length + " unit(s) by something other than their full unit id (" + refs.slice(0, 5).map((x) => opaqueTaskToken(x.t)).join("; ") + "), and review-units reports sessions by full id, so the grid check would fail after spending; write each dev task as its full id";
+        }
+        return "dev_slice names " + refs.length + " unit(s) by something other than their full unit id, and review-units reports sessions by full id, so the grid check would fail after spending: " + refs.slice(0, 5).map((x) => JSON.stringify(x.t) + (x.unit ? " is " + x.unit.id : ": " + x.problem)).join("; ") + "; write each dev task as its full id";
+      }
       const parsePairs = (entries: readonly string[] | undefined): Map<string, string> => {
         const map = new Map<string, string>();
         for (const entry of entries ?? []) {
@@ -423,7 +460,7 @@ export function reviewUnitsRunner(c: LoopConfig & { runner: ReviewUnitsRunnerCon
         .map((x) => {
           const u = x.unit!;
           const effectiveBranch = branchMap.get(u.repo) ?? DEFAULT_BRANCHES[u.repo];
-          return effectiveBranch === "pr-" + u.pr ? u.id + " (base branch " + effectiveBranch + " collides with generated head ref pr-" + u.pr + ")" : null;
+          return effectiveBranch === "pr-" + u.pr ? (isSealedSuite ? opaqueTaskToken(u.id) : u.id) + " (base branch " + effectiveBranch + " collides with generated head ref pr-" + u.pr + ")" : null;
         })
         .filter((x): x is string => x !== null);
       if (refCollisions.length) return "runner.base_branches collides with generated PR head ref(s): " + refCollisions.slice(0, 5).join("; ");
@@ -511,8 +548,8 @@ export function portTaken(host: string, port: string): boolean | null {
  * stopping under --allow-coverage-gaps), and a session for any other cell is a problem too. compare try and tier 1 share it.
  */
 export function smokeCellProblems(sessions: readonly ArmSession[], models: readonly { id: string }[], arms: readonly ArmRole[], task: string): string[] {
-  const cell = (s: { model: string; arm: string; task: string; trial: number }) => s.model + " " + s.arm + " " + s.task + " trial " + s.trial;
-  const planned = new Set(models.flatMap((m) => arms.map((role) => cell({ model: m.id, arm: role, task, trial: 1 }))));
+  const cellKey = (s: { model: string; arm: string; task: string; trial: number }) => s.model + "\u0000" + s.arm + "\u0000" + s.task + "\u0000" + s.trial;
+  const planned = new Set(models.flatMap((m) => arms.map((role) => cellKey({ model: m.id, arm: role, task, trial: 1 }))));
   return [
     ...models.flatMap((m) => arms.flatMap((role) => {
       const own = sessions.filter((s) => s.model === m.id && s.arm === role && s.task === task && s.trial === 1);
@@ -523,16 +560,106 @@ export function smokeCellProblems(sessions: readonly ArmSession[], models: reado
       if (own[0]!.gap) return [role + " on " + m.id + ": coverage gap (" + own[0]!.gap + " output; see the run's cells.ndjson)"];
       return [];
     })),
-    ...sessions.filter((s) => !planned.has(cell(s))).map((s) => cell(s) + " is a session the smoke did not plan"),
+    ...sessions.filter((s) => !planned.has(cellKey(s))).map((s) => opaqueCellLabel(s) + " is a session the smoke did not plan"),
   ];
 }
 
 /** launch.sh's exit when its own ledger service did not bind the ledger port, which it checks after the probe above. */
 export const LAUNCH_UNBOUND_EXIT = 8;
 
-export function l1Runner(c: LoopConfig & { runner: L1RunnerConfig }, o: { root: string; exec?: Exec; env?: Record<string, string | undefined>; checkout?: Checkout; portTaken?: (host: string, port: string) => boolean | null }): ArmRunner {
+const CANONICAL_L1_PROVIDER_BASE_URLS: Record<PreflightProvider, string> = {
+  anthropic: "https://api.anthropic.com",
+  openrouter: "https://openrouter.ai/api",
+  openai: "https://api.openai.com",
+  gemini: "https://generativelanguage.googleapis.com",
+};
+
+function preflightConfigError(reason: string): PreflightGateError {
+  return new PreflightGateError("E_PREFLIGHT_GATE", reason, {
+    ok: false,
+    code: "E_PREFLIGHT_GATE",
+    reason,
+    selftest: { ok: false, code: "E_PREFLIGHT_SELFTEST", checks: [], durationMs: 0 },
+    providers: null,
+    proof: null,
+    durationMs: 0,
+  });
+}
+
+function validatePreparedL1ProxyConfig(proxyPath: string, models: LoopConfig["models"]): void {
+  const abs = resolve(proxyPath);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(abs, "utf8"));
+  } catch (err) {
+    throw preflightConfigError("malformed proxy config at " + abs + ": " + (err instanceof Error ? err.message : String(err)));
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw preflightConfigError("proxy config at " + abs + " is not a JSON object");
+  }
+  const obj = parsed as {
+    routes?: Record<string, { key_env?: unknown; base_url?: unknown }>;
+    models?: Record<string, { route?: unknown }>;
+  };
+  if (!obj.models || typeof obj.models !== "object" || Array.isArray(obj.models)) {
+    throw preflightConfigError("prepared proxy config at " + abs + " is missing a models object");
+  }
+  if (!obj.routes || typeof obj.routes !== "object" || Array.isArray(obj.routes)) {
+    throw preflightConfigError("prepared proxy config at " + abs + " is missing a routes object");
+  }
+  for (const m of models) {
+    const entry = obj.models[m.id];
+    if (!entry || typeof entry !== "object") {
+      throw preflightConfigError("prepared proxy config at " + abs + " has no model entry for " + JSON.stringify(m.id));
+    }
+    const route = typeof entry.route === "string" ? entry.route.trim() : "";
+    if (!(route in PROVIDER_KEY_ENV)) {
+      throw preflightConfigError("prepared proxy config at " + abs + " maps " + JSON.stringify(m.id) + " to unsupported route " + JSON.stringify(entry.route));
+    }
+    const provider = route as PreflightProvider;
+    const routeCfg = obj.routes[provider];
+    if (!routeCfg || typeof routeCfg !== "object") {
+      throw preflightConfigError("prepared proxy config at " + abs + " is missing route definition " + JSON.stringify(provider) + " for " + JSON.stringify(m.id));
+    }
+    if (routeCfg.key_env !== undefined) {
+      if (typeof routeCfg.key_env !== "string" || routeCfg.key_env.trim() !== PROVIDER_KEY_ENV[provider]) {
+        throw preflightConfigError(
+          "prepared proxy config at " +
+            abs +
+            " route " +
+            JSON.stringify(provider) +
+            " sets unsupported key_env " +
+            JSON.stringify(routeCfg.key_env) +
+            " (expected " +
+            PROVIDER_KEY_ENV[provider] +
+            ")",
+        );
+      }
+    }
+    if (routeCfg.base_url !== undefined) {
+      const normalized = typeof routeCfg.base_url === "string" ? routeCfg.base_url.trim().replace(/\/+$/, "") : "";
+      const expected = CANONICAL_L1_PROVIDER_BASE_URLS[provider];
+      if (normalized !== expected) {
+        throw preflightConfigError(
+          "prepared proxy config at " +
+            abs +
+            " route " +
+            JSON.stringify(provider) +
+            " sets unverified base_url " +
+            JSON.stringify(routeCfg.base_url) +
+            " (expected " +
+            expected +
+            ")",
+        );
+      }
+    }
+  }
+}
+
+export function l1Runner(c: LoopConfig & { runner: L1RunnerConfig }, o: { root: string; exec?: Exec; env?: Record<string, string | undefined>; checkout?: Checkout; portTaken?: (host: string, port: string) => boolean | null; preflightFetch?: FetchLike; preflightSelftest?: SelftestRunner }): ArmRunner {
   const r = c.runner;
   const exec = o.exec ?? execLogged;
+  let preparedProof: PreflightGateProof | null = null;
   const busy = () => {
     const port = (o.env ?? process.env).LEDGER_PORT || "9911";
     if (!/^\d{1,5}$/.test(port) || Number(port) < 1 || Number(port) > 65535) return "LEDGER_PORT " + JSON.stringify(port) + " is not a TCP port from 1 to 65535";
@@ -589,6 +716,52 @@ export function l1Runner(c: LoopConfig & { runner: L1RunnerConfig }, o: { root: 
           if (unbound) throw new Error("E_LEDGER_PORT_BUSY " + unbound);
         }
         if (code !== 0) throw new Error("L1 step " + (i + 1) + " (" + argv.slice(0, 2).join(" ") + ") exited " + code + "; see " + join(req.dir, "l1-step-" + (i + 1) + ".log"));
+        if (i === 0) {
+          const preparedProxy = join(req.dir, "run", "proxy.json");
+          if (existsSync(preparedProxy)) {
+            validatePreparedL1ProxyConfig(preparedProxy, req.models);
+            const targets = resolvePreflightTargets(req.models, { proxyConfigPath: preparedProxy });
+            const usableProof =
+              (req.preflight_proof &&
+              isValidPreflightGateProof(
+                req.preflight_proof,
+                targets.providers,
+                targets.models,
+                targets.providerPins,
+                targets.targets,
+              )
+                ? req.preflight_proof
+                : null) ??
+              (preparedProof &&
+              isValidPreflightGateProof(
+                preparedProof,
+                targets.providers,
+                targets.models,
+                targets.providerPins,
+                targets.targets,
+              )
+                ? preparedProof
+                : null);
+            const gate = await runPreflightGate({
+              providers: targets.providers,
+              targets: targets.targets,
+              models: targets.models,
+              providerPins: targets.providerPins,
+              env: o.env ?? req.preflight_env,
+              fetchImpl: req.preflight_fetch ?? o.preflightFetch,
+              selftest: req.preflight_selftest ?? o.preflightSelftest,
+              proof: usableProof,
+            });
+            if (!gate.ok) {
+              throw new PreflightGateError(
+                gate.code ?? "E_PREFLIGHT_GATE",
+                gate.reason ?? "pre-fleet gate refused prepared run/proxy.json",
+                gate,
+              );
+            }
+            if (gate.proof) preparedProof = gate.proof;
+          }
+        }
       }
       const roleOf = new Map(Object.entries(r.arm_map).map(([role, arm]) => [arm, role as ArmRole]));
       const rows = readFileSync(join(req.dir, "sessions.jsonl"), "utf8").split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l) as L1SessionRow);
@@ -779,7 +952,7 @@ function resolveConfinedFile(rawPath: string, rootAbs: string, rootReal: string,
     throw new Error("h2h " + label + " path " + JSON.stringify(rawPath) + " escapes run directory " + rootReal);
   }
   if (!existsSync(candidate)) {
-    if (required) throw new Error("h2h " + label + " file does not exist: " + candidate);
+    if (required) throw new Error("h2h " + label + " file does not exist inside run directory");
     return null;
   }
   const real = realpathSync(candidate);
@@ -888,44 +1061,45 @@ function validCostMicros(session: H2hSession, label: string): number {
   return Math.round(session.cost_usd * 1_000_000);
 }
 
-function validateH2hCellOutput(cell: { cellId: string; task: string; model: LoopConfig["models"][number]; arm: { role: ArmRole } }, out: H2hCellOutput): void {
+function validateH2hCellOutput(cell: { cellId: string; task: string; trial: number; model: LoopConfig["models"][number]; arm: { role: ArmRole } }, out: H2hCellOutput): void {
   const s = out.session;
+  const cellLabel = opaqueCellLabel(cell);
   const expectedArm: H2hArm = cell.arm.role === "none" ? "none" : "gstack";
   if (!s || typeof s !== "object" || Array.isArray(s)) {
-    throw new Error("h2h cell " + cell.cellId + " missing valid session object");
+    throw new Error("h2h cell " + cellLabel + " missing valid session object");
   }
   if (s.unit !== cell.task) {
-    throw new Error("h2h cell " + cell.cellId + " session.unit " + JSON.stringify(s.unit) + " does not match planned task " + JSON.stringify(cell.task));
+    throw new Error("h2h cell " + cellLabel + " session.unit " + opaqueTaskToken(String(s.unit ?? "")) + " does not match planned task " + opaqueTaskToken(cell.task));
   }
   if (s.arm !== expectedArm) {
-    throw new Error("h2h cell " + cell.cellId + " session.arm " + JSON.stringify(s.arm) + " does not match planned arm " + JSON.stringify(expectedArm));
+    throw new Error("h2h cell " + cellLabel + " session.arm " + JSON.stringify(s.arm) + " does not match planned arm " + JSON.stringify(expectedArm));
   }
   if (s.model !== cell.model.id) {
-    throw new Error("h2h cell " + cell.cellId + " session.model " + JSON.stringify(s.model) + " does not match planned model " + JSON.stringify(cell.model.id));
+    throw new Error("h2h cell " + cellLabel + " session.model " + JSON.stringify(s.model) + " does not match planned model " + JSON.stringify(cell.model.id));
   }
   if (typeof s.end !== "string" || !H2H_SESSION_ENDS.has(s.end)) {
-    throw new Error("h2h cell " + cell.cellId + " has invalid session.end " + JSON.stringify(s.end));
+    throw new Error("h2h cell " + cellLabel + " has invalid session.end " + JSON.stringify(s.end));
   }
   if (s.gap !== null && typeof s.gap !== "string") {
-    throw new Error("h2h cell " + cell.cellId + " has invalid session.gap " + JSON.stringify(s.gap));
+    throw new Error("h2h cell " + cellLabel + " has invalid session.gap " + JSON.stringify(s.gap));
   }
-  validCostMicros(s, cell.cellId);
+  validCostMicros(s, cellLabel);
   if (out.score !== null && out.score !== undefined) {
     const sc = out.score;
     if (typeof sc !== "object" || Array.isArray(sc)) {
-      throw new Error("h2h cell " + cell.cellId + " has invalid score object");
+      throw new Error("h2h cell " + cellLabel + " has invalid score object");
     }
     if (sc.unit !== cell.task) {
-      throw new Error("h2h cell " + cell.cellId + " score.unit " + JSON.stringify(sc.unit) + " does not match planned task " + JSON.stringify(cell.task));
+      throw new Error("h2h cell " + cellLabel + " score.unit " + opaqueTaskToken(String(sc.unit ?? "")) + " does not match planned task " + opaqueTaskToken(cell.task));
     }
     if (sc.arm !== expectedArm) {
-      throw new Error("h2h cell " + cell.cellId + " score.arm " + JSON.stringify(sc.arm) + " does not match planned arm " + JSON.stringify(expectedArm));
+      throw new Error("h2h cell " + cellLabel + " score.arm " + JSON.stringify(sc.arm) + " does not match planned arm " + JSON.stringify(expectedArm));
     }
     if (sc.outcome !== null && (typeof sc.outcome !== "string" || !H2H_OUTCOMES.has(sc.outcome))) {
-      throw new Error("h2h cell " + cell.cellId + " has invalid score.outcome " + JSON.stringify(sc.outcome));
+      throw new Error("h2h cell " + cellLabel + " has invalid score.outcome " + JSON.stringify(sc.outcome));
     }
     if (sc.gap !== null && typeof sc.gap !== "string") {
-      throw new Error("h2h cell " + cell.cellId + " has invalid score.gap " + JSON.stringify(sc.gap));
+      throw new Error("h2h cell " + cellLabel + " has invalid score.gap " + JSON.stringify(sc.gap));
     }
   }
 }
@@ -1215,25 +1389,27 @@ export function h2hRunner(
       const { set } = loaded;
       const heldDigests = new Set(c.heldout_slice.task_digests);
       const checkUnit = (id: string, sliceLabel: string, expectedDigest: string | null, checkHeldoutLeak: boolean): string | null => {
+        const tok = opaqueTaskToken(id);
         const dir = resolveSafeUnitDir(set.baseDir, id);
-        if (!dir) return sliceLabel + " names unsafe unit id " + JSON.stringify(id) + " (must not escape units_dir)";
-        if (set.manifestUnits && !set.manifestUnits.has(id)) return sliceLabel + " names unit " + JSON.stringify(id) + " which is missing from unit manifest " + set.manifestPath;
-        if (resolveEntry(set, id) === null) return sliceLabel + " unit " + JSON.stringify(id) + " has no bug/feature entry in units.json and runner.default_entry is not set; provide units.json with per-unit entries or set runner.default_entry explicitly";
-        if (!existsSync(join(dir, "unit.json"))) return sliceLabel + " unit " + JSON.stringify(id) + " has no staged sm-unit.v1 directory at " + dir;
+        if (!dir) return sliceLabel + " names unsafe unit id " + tok + " (must not escape units_dir)";
+        if (set.manifestUnits && !set.manifestUnits.has(id)) return sliceLabel + " names unit " + tok + " which is missing from unit manifest " + set.manifestPath;
+        if (resolveEntry(set, id) === null) return sliceLabel + " unit " + tok + " has no bug/feature entry in units.json and runner.default_entry is not set; provide units.json with per-unit entries or set runner.default_entry explicitly";
+        if (!existsSync(join(dir, "unit.json"))) return sliceLabel + " unit " + tok + " has no staged sm-unit.v1 directory under " + set.baseDir;
         let u: SmUnit;
         try {
           u = readUnit(dir);
         } catch (e) {
-          return sliceLabel + " unit " + JSON.stringify(id) + " is invalid: " + (e as Error).message;
+          const rawMsg = e instanceof Error ? e.message : String(e);
+          return sliceLabel + " unit " + tok + " is invalid: " + rawMsg.replaceAll(dir, tok).replaceAll(id, tok);
         }
-        if (u.id !== id) return sliceLabel + " unit " + JSON.stringify(id) + " has mismatched unit.json id " + JSON.stringify(u.id);
+        if (u.id !== id) return sliceLabel + " unit " + tok + " has mismatched unit.json id " + opaqueTaskToken(u.id);
         const imgDigest = u.image.ref.split("@sha256:")[1] ?? "";
         const unitSha = sha(readFileSync(join(dir, "unit.json")));
         if (expectedDigest !== null && expectedDigest !== imgDigest && expectedDigest !== unitSha) {
-          return sliceLabel + " unit " + JSON.stringify(id) + " does not match its frozen digest " + expectedDigest + " (staged image digest " + (imgDigest || "none") + ", unit.json sha256 " + unitSha + ")";
+          return sliceLabel + " unit " + tok + " does not match its frozen digest " + expectedDigest + " (staged image digest " + (imgDigest || "none") + ", unit.json sha256 " + unitSha + ")";
         }
         if (checkHeldoutLeak) {
-          if ((imgDigest && heldDigests.has(imgDigest)) || heldDigests.has(unitSha)) return "dev_slice unit " + JSON.stringify(id) + " matches a digest in heldout_slice, so the held-out set would not stay held out";
+          if ((imgDigest && heldDigests.has(imgDigest)) || heldDigests.has(unitSha)) return "dev_slice unit " + tok + " matches a digest in heldout_slice, so the held-out set would not stay held out";
         }
         return null;
       };
@@ -1244,7 +1420,7 @@ export function h2hRunner(
       if (r.heldout_units?.length) {
         const devSet = new Set(c.dev_slice.tasks);
         for (const id of r.heldout_units) {
-          if (devSet.has(id)) return "heldout_units overlaps dev_slice on unit " + JSON.stringify(id);
+          if (devSet.has(id)) return "heldout_units overlaps dev_slice on unit " + opaqueTaskToken(id);
           const err = checkUnit(id, "heldout_units", null, false);
           if (err) return err;
         }
@@ -1266,12 +1442,19 @@ export function h2hRunner(
       const { set } = loaded;
       const units = new Map<string, { dir: string; unit: SmUnit; entry: Entry }>();
       for (const task of req.tasks) {
+        const tok = opaqueTaskToken(task);
         const dir = resolveSafeUnitDir(set.baseDir, task);
-        if (!dir) throw new Error("h2h runner refused unsafe task id " + JSON.stringify(task));
-        if (set.manifestUnits && !set.manifestUnits.has(task)) throw new Error("h2h runner refused unit " + JSON.stringify(task) + " missing from " + set.manifestPath);
+        if (!dir) throw new Error("h2h runner refused unsafe task id " + tok);
+        if (set.manifestUnits && !set.manifestUnits.has(task)) throw new Error("h2h runner refused unit " + tok + " missing from " + set.manifestPath);
         const entry = resolveEntry(set, task);
-        if (entry === null) throw new Error("h2h runner refused unit " + JSON.stringify(task) + " with no bug/feature entry in units.json and no runner.default_entry");
-        const unit = readUnit(dir);
+        if (entry === null) throw new Error("h2h runner refused unit " + tok + " with no bug/feature entry in units.json and no runner.default_entry");
+        let unit: SmUnit;
+        try {
+          unit = readUnit(dir);
+        } catch (e) {
+          const rawMsg = e instanceof Error ? e.message : String(e);
+          throw new Error("h2h runner refused invalid unit " + tok + ": " + rawMsg.replaceAll(dir, tok).replaceAll(task, tok));
+        }
         units.set(task, { dir, unit, entry });
       }
       mkdirSync(req.dir, { recursive: true });
@@ -1355,7 +1538,7 @@ export function h2hRunner(
 
       const toArmSession = (cell: (typeof cells)[number], out: H2hCellOutput, defaultFiles: string[]): ArmSession => {
         const u = units.get(cell.task);
-        if (!u) throw new Error("h2h runner received unexpected task " + JSON.stringify(cell.task));
+        if (!u) throw new Error("h2h runner received unexpected task " + opaqueTaskToken(cell.task));
         validateH2hCellOutput(cell, out);
         const h2hArm: H2hArm = cell.arm.role === "none" ? "none" : "gstack";
         const failure = h2hFailure(out.session, out.score);
@@ -1407,7 +1590,7 @@ export function h2hRunner(
           settled.add(cellId);
         };
         return await runPool(cells, concurrency, async (cell) => {
-          if (req.deadline_ms !== undefined && Date.now() >= req.deadline_ms) throw new Error("h2h cell " + cell.cellId + " skipped past try deadline");
+          if (req.deadline_ms !== undefined && Date.now() >= req.deadline_ms) throw new Error("h2h cell " + opaqueCellLabel(cell) + " skipped past try deadline");
           mkdirSync(cell.outDir, { recursive: true });
           const u = units.get(cell.task)!;
           const h2hArm: H2hArm = cell.arm.role === "none" ? "none" : "gstack";
@@ -1448,7 +1631,7 @@ export function h2hRunner(
           if (!existsSync(sessionFile)) writeFileSync(sessionFile, JSON.stringify(out.session, null, 2) + "\n");
           if (out.score && !existsSync(scoreFile)) writeFileSync(scoreFile, JSON.stringify(out.score, null, 2) + "\n");
           settleCell(cell.cellId, out.session);
-          if (out.session.end === "cap_stop") throw new RunnerCapStop("h2h cell " + cell.cellId + " stopped at cap");
+          if (out.session.end === "cap_stop") throw new RunnerCapStop("h2h cell " + opaqueCellLabel(cell) + " stopped at cap");
           return toArmSession(cell, out, [sessionFile, scoreFile]);
         });
       }
@@ -1505,26 +1688,26 @@ export function h2hRunner(
           const k = h2hCellKey(String(row.model ?? ""), String(row.arm ?? ""), String(row.task ?? ""), trial);
           const cell = plannedByKey.get(k);
           if (!cell) {
-            throw new Error("h2h results file " + batchFile + " line " + (i + 1) + " names unplanned cell " + String(row.model) + " " + String(row.arm) + " " + String(row.task) + " trial " + String(trial));
+            throw new Error("h2h results file " + batchFile + " line " + (i + 1) + " names unplanned cell " + String(row.model) + " " + String(row.arm) + " " + opaqueTaskToken(String(row.task ?? "")) + " trial " + String(trial));
           }
           if (byKey.has(k)) {
-            throw new Error("h2h results file " + batchFile + " line " + (i + 1) + " duplicates cell " + cell.cellId);
+            throw new Error("h2h results file " + batchFile + " line " + (i + 1) + " duplicates cell " + opaqueCellLabel(cell));
           }
           byKey.set(k, row);
         }
         if (byKey.size !== cells.length) {
-          const missing = cells.filter((c2) => !byKey.has(c2.key)).map((c2) => c2.cellId);
+          const missing = cells.filter((c2) => !byKey.has(c2.key)).map((c2) => opaqueCellLabel(c2));
           throw new Error("h2h results file " + batchFile + " is missing " + missing.length + " planned cell(s): " + missing.slice(0, 3).join(", "));
         }
       } else {
         for (const cell of cells) {
           const sessionFile = existsSync(join(cell.runDir, "session.json")) ? join(cell.runDir, "session.json") : join(cell.outDir, "session.json");
-          if (!existsSync(sessionFile)) throw new Error("h2h batch output missing session.json for cell " + cell.cellId);
+          if (!existsSync(sessionFile)) throw new Error("h2h batch output missing session.json for cell " + opaqueCellLabel(cell));
           let session: H2hSession;
           try {
             session = JSON.parse(readFileSync(sessionFile, "utf8")) as H2hSession;
           } catch (e) {
-            throw new Error("h2h session file " + sessionFile + " is not valid JSON: " + (e as Error).message);
+            throw new Error("h2h session file for cell " + opaqueCellLabel(cell) + " is not valid JSON: " + (e as Error).message);
           }
           const scoreFile = join(cell.outDir, "score.json");
           let score: H2hScore | null = null;
@@ -1532,7 +1715,7 @@ export function h2hRunner(
             try {
               score = JSON.parse(readFileSync(scoreFile, "utf8")) as H2hScore;
             } catch (e) {
-              throw new Error("h2h score file " + scoreFile + " is not valid JSON: " + (e as Error).message);
+              throw new Error("h2h score file for cell " + opaqueCellLabel(cell) + " is not valid JSON: " + (e as Error).message);
             }
           }
           byKey.set(cell.key, { model: cell.model.id, arm: cell.arm.role, task: cell.task, trial: cell.trial, session, score });
@@ -1544,7 +1727,7 @@ export function h2hRunner(
       for (const cell of cells) {
         const row = byKey.get(cell.key)!;
         validateH2hCellOutput(cell, { session: row.session, score: row.score ?? null, transcript: row.transcript, files: row.files });
-        const cost = validCostMicros(row.session, cell.cellId);
+        const cost = validCostMicros(row.session, opaqueCellLabel(cell));
         reportedMicros += cost;
         if (cost > 0) paidCells++;
       }
@@ -1633,7 +1816,7 @@ export async function grade(g: GraderConfig, sessions: ArmSession[], dir: string
   const scoreable = (s: ArmSession) => s.failure === null || s.failure === "arm_failure";
   if (g.kind === "native") {
     const unscored = sessions.filter((s) => s.failure === null && s.value === null);
-    if (unscored.length) throw new Error("native grader " + g.id + " has no outcome for " + unscored.length + " session(s) that ended without a failure, so it would score them as missing: " + unscored.slice(0, 3).map((s) => [s.model, s.arm, s.task, s.trial].join(" ")).join("; "));
+    if (unscored.length) throw new Error("native grader " + g.id + " has no outcome for " + unscored.length + " session(s) that ended without a failure, so it would score them as missing: " + unscored.slice(0, 3).map((s) => [s.model, s.arm, opaqueTaskToken(s.task), s.trial].join(" ")).join("; "));
     return sessions;
   }
   mkdirSync(dir, { recursive: true });
@@ -1659,12 +1842,13 @@ export async function grade(g: GraderConfig, sessions: ArmSession[], dir: string
       continue;
     }
     const k = keyOf(row as { model: string; arm: string; task: string; trial: number });
-    if (!given.has(k)) problems.push("line " + (i + 1) + " scores a session it was not given (" + [row.model, row.arm, row.task, row.trial].join(" ") + ")");
-    else if (scores.has(k)) problems.push("line " + (i + 1) + " scores " + [row.model, row.arm, row.task, row.trial].join(" ") + " a second time");
+    const rowLabel = [row.model, row.arm, opaqueTaskToken(row.task), row.trial].join(" ");
+    if (!given.has(k)) problems.push("line " + (i + 1) + " scores a session it was not given (" + rowLabel + ")");
+    else if (scores.has(k)) problems.push("line " + (i + 1) + " scores " + rowLabel + " a second time");
     else scores.set(k, row.value as number | null);
   }
   const missing = sessions.filter((s) => scoreable(s) && !scores.has(keyOf(s)));
-  if (missing.length) problems.push(missing.length + " scoreable session(s) have no row, such as " + missing.slice(0, 3).map((s) => [s.model, s.arm, s.task, s.trial].join(" ")).join("; "));
+  if (missing.length) problems.push(missing.length + " scoreable session(s) have no row, such as " + missing.slice(0, 3).map((s) => [s.model, s.arm, opaqueTaskToken(s.task), s.trial].join(" ")).join("; "));
   if (problems.length) throw new Error("grader " + g.id + " wrote a partial or malformed " + output + ", which is refused rather than read as missing outcomes: " + problems.slice(0, 5).join("; "));
   return sessions.map((s) => ({ ...s, value: scoreable(s) ? scores.get(keyOf(s))! : null }));
 }

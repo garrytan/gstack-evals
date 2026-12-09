@@ -9,7 +9,7 @@ import { ledgerStatus, recordApproval } from "../../src/runner/ledger/ledger.ts"
 import { createSpend } from "../../src/runner/spend.ts";
 import { smokeCli } from "../../src/smoke/cli.ts";
 import { admitTier1, planTier1, runTier1, type Tier1Plan } from "../../src/smoke/tier1.ts";
-import type { ArmRequest, ArmRunner, ArmSession } from "../../src/workbench/arms.ts";
+import { opaqueTaskToken, type ArmRequest, type ArmRunner, type ArmSession } from "../../src/workbench/arms.ts";
 import { checkLoop, type LoopConfig } from "../../src/workbench/loop.ts";
 import { closeLoop, openLoop, type LoopDeps } from "../../src/workbench/ops.ts";
 import { loopConfig } from "../workbench/helpers.ts";
@@ -131,7 +131,7 @@ describe("tier 1 run", () => {
     const cases: [string, (s: ArmSession[]) => ArmSession[], string][] = [
       ["wrong trial", (s) => s.map((x) => (x.arm === "candidate" ? { ...x, trial: 2 } : x)), "candidate on claude-opus-5-5 ran no session"],
       ["repeat", (s) => [...s, s[0]!], "ran 2 sessions for one cell"],
-      ["unplanned", (s) => [...s, { ...s[0]!, task: "t9" }], "t9 trial 1 is a session the smoke did not plan"],
+      ["unplanned", (s) => [...s, { ...s[0]!, task: "t9" }], opaqueTaskToken("t9") + " trial 1 is a session the smoke did not plan"],
     ];
     for (const [, mangle, message] of cases) {
       const s = setup(2000);
