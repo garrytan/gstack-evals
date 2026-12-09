@@ -1080,6 +1080,29 @@ export function verifyMultiLangLaunchPart(
   checkMultiLangPartManifest(join(work, part.name), planPinSha || payloadPins?.sha256, payloadPins?.file, partTasks, expectedManifestSha);
 }
 
+function resolveRefreshHostSecrets(plan: Plan, hostName: string): string {
+  const proxyName = P.proxyConfig ?? "config/proxy.json";
+  const proxy = readJson(P.proxyConfig ?? join(LANEB, "config/proxy.json"));
+  const keyEnv: string | undefined = proxy.routes?.[proxy.models?.[plan.model]?.route]?.key_env;
+  if (!keyEnv) refuse(proxyName + " has no route for " + plan.model);
+  const extraKeys = P.proxyKeys?.(plan) ?? [];
+  const resolved = hostSecretKeys(keyEnv!, extraKeys).map((k) => {
+    const val = process.env[k]?.trim() || (k === "UBICLOUD_API_KEY" ? process.env.UBICLOUD_API_TOKEN?.trim() : undefined) || "";
+    return [k, val] as const;
+  });
+  const missing = resolved.filter(([, v]) => v.length === 0).map(([k]) => k);
+  if (missing.length > 0) {
+    refuse(
+      "cannot refresh ~/.l1-secrets on " +
+        hostName +
+        ": missing required local host secret(s): " +
+        missing.join(", ") +
+        "; set them locally before launching (secret values are never printed)",
+    );
+  }
+  return resolved.map(([k, v]) => k + "=" + v).join("\n") + "\n";
+}
+
 function launchDir(work: string, plan: Plan, host: any, part: PartPlan, beforeBootChecked = false) {
   verifyMultiLangLaunchPart(work, plan, part, P.payloadPins);
   const st = status(host) ?? refuse("host " + host.name + " did not answer; run attach");
@@ -1090,26 +1113,15 @@ function launchDir(work: string, plan: Plan, host: any, part: PartPlan, beforeBo
   const left = host.up_at + host.ttl_hours * 3600 - nowSec();
   if (left < L1.host.launchHours * 3600) refuse("host " + host.name + " has " + (left / 3600).toFixed(1) + " h of its TTL left, under the " + L1.host.launchHours + " h a launch needs; run host-down, then host-up");
   mirror(work, host);
+  const refreshSecrets = P.beforeBoot ? resolveRefreshHostSecrets(plan, host.name) : null;
   if (!beforeBootChecked) P.beforeBoot?.(plan, "launch", part);
   if (!st.bound) must(remoteL1(host.name, "bun " + H + "/laneb/l1/l1.ts host-bind " + H + " " + plan.run_id + " " + JSON.stringify(resolve(work))), "binding the run on the host");
   else if (st.bound.run_id !== plan.run_id) refuse(plan.item + " is bound to run " + st.bound.run_id);
-  if (P.beforeBoot) {
-    const proxy = readJson(P.proxyConfig ?? join(LANEB, "config/proxy.json"));
-    const keyEnv: string | undefined = proxy.routes?.[proxy.models?.[plan.model]?.route]?.key_env;
-    const extraKeys = P.proxyKeys?.(plan) ?? [];
-    if (keyEnv) {
-      const resolved = hostSecretKeys(keyEnv, extraKeys).map((k) => [
-        k,
-        (process.env[k] ?? (k === "UBICLOUD_API_KEY" ? process.env.UBICLOUD_API_TOKEN : undefined))?.trim() ?? "",
-      ] as const);
-      if (resolved.every(([, v]) => v.length > 0)) {
-        const secrets = resolved.map(([k, v]) => k + "=" + v).join("\n") + "\n";
-        must(
-          ubi(["ssh", host.name, "umask 077; cat > ~/.l1-secrets.tmp && mv -f ~/.l1-secrets.tmp ~/.l1-secrets"], { input: secrets }),
-          "refreshing the host's secrets file",
-        );
-      }
-    }
+  if (refreshSecrets !== null) {
+    must(
+      ubi(["ssh", host.name, "umask 077; cat > ~/.l1-secrets.tmp && mv -f ~/.l1-secrets.tmp ~/.l1-secrets"], { input: refreshSecrets }),
+      "refreshing the host's secrets file",
+    );
   }
   must(ubi(["sync", host.name, join(work, part.name), H + "/work/" + part.name]), "syncing " + part.name);
   const lp = join(work, part.name + ".launch.json"), at = new Date().toISOString();
@@ -1295,6 +1307,7 @@ function relaunch(work: string, partName: string) {
   const evidence = JSON.stringify({ event: "relaunch", part: partName, relaunch: rects.length ? partName + "-relaunch" : null, host: host.name, loss: result.loss, vm_deaths: readJsonl(evidencePath(work)).filter((e) => e.event === "vm_death" && e.part === partName).map((e) => e.vm), replicates: cells.neverStarted.reduce((n, c) => n + c.replicates, 0), at: record.at }) + "\n";
   if (!rects.length) { writeJson(join(work, partName + ".relaunch.json"), { ...record, launched: false }); appendFileSync(evidencePath(work), evidence); console.log(partName + ": every planned cell started; nothing to relaunch"); return; }
   const rp: PartPlan = { name: partName + "-relaunch", prefix: prefixOf(plan.item, partName + "-relaunch"), rects, relaunch_of: partName, ...(part.model ? { model: part.model, cells: part.cells } : {}) };
+  if (P.beforeBoot) resolveRefreshHostSecrets(plan, host.name);
   P.beforeBoot?.(plan, "launch", rp);
   preparePart(work, rp, P.items[plan.item]!, process.env.ARMS ?? usage("set ARMS to the arm tar directory"));
   const relaunchManifestSha = plan.task_set === "swerebench-multilang" ? sha256File(join(work, rp.name, "manifest.json")) : undefined;

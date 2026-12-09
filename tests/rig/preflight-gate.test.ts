@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -31,7 +31,7 @@ import {
   type SelftestReport,
 } from "../../src/rig/preflight-gate.ts";
 import * as preflightModule from "../../src/skill-eval/cli/preflight.ts";
-import { main as reviewUnitsMain } from "../../src/trial/review/cli.ts";
+import { checkReviewLedgerAdmissions, main as reviewUnitsMain, sumCellItemsCapMicros } from "../../src/trial/review/cli.ts";
 import { l1Main, L1_PROFILE, sha256 as l1Sha256 } from "../../quick/laneb/l1/l1.ts";
 import { Ledger as L1Ledger } from "../../quick/laneb/runner/ledger.ts";
 import * as skillEvalModule from "../../src/skill-eval/cli/skill-eval.ts";
@@ -49,7 +49,10 @@ import {
 import type { ArmRequest, ArmRunner } from "../../src/workbench/arms.ts";
 import { readLog } from "../../src/workbench/log.ts";
 import { loopPaths, openLoop, runHillclimbTry, runTry, type LoopDeps } from "../../src/workbench/ops.ts";
-import { openLease, recordApproval } from "../../src/runner/ledger/ledger.ts";
+import { machineId, openLease, recordApproval } from "../../src/runner/ledger/ledger.ts";
+import { fingerprintSha, hostFingerprint, REQUIRED_PROBES, writeAdmission } from "../../src/rig/admission.ts";
+import { checkout } from "../../src/rig/checkout.ts";
+import { recipeHash, recipeInputs } from "../../src/rig/recipe.ts";
 import { readItem } from "../../src/runner/ledger/record.ts";
 import { enforceWeeklyPreflightGate, runWeeklyCli, weeklyPreflightSpec } from "../../lanes/weekly-stable/cli.ts";
 import { openLocalLedger } from "../../src/runner/ledger/local.ts";
@@ -1658,15 +1661,31 @@ describe("Non-bypassable enforcement wiring across fleet and >=$100 entrypoints"
     expect(wrongForChat.kind).toBe("empty_200");
   });
 
-  test("resolvePreflightTargets routes Claude-hosted OpenRouter subjects to /api/v1/messages while keeping Codex voices on chat/responses", () => {
+  test("resolvePreflightTargets routes Claude OpenRouter subjects to /api/v1/messages, Codex subjects/voices to /api/v1/responses, and OpenRouter judges to chat", () => {
     const res = resolvePreflightTargets([{ id: "google/gemini-4-neon", host: "claude" }], {
       codexVoice: true,
       voiceModels: ["openrouter:deepseek/deepseek-v4.1-flash-1017"],
+      judgeModel: "openrouter:google/gemini-4-carbon",
     });
     const neonTarget = res.targets.find((t) => t.provider === "openrouter" && t.model === "google/gemini-4-neon");
     const voiceTarget = res.targets.find((t) => t.provider === "openrouter" && t.model === "deepseek/deepseek-v4.1-flash-1017");
+    const judgeTarget = res.targets.find((t) => t.provider === "openrouter" && t.model === "google/gemini-4-carbon");
     expect(neonTarget?.apiFormat).toBe("messages");
-    expect(voiceTarget?.apiFormat).toBeUndefined();
+    expect(voiceTarget?.apiFormat).toBe("responses");
+    expect(judgeTarget?.apiFormat).toBeUndefined();
+
+    // Same model as Claude subject and Codex voice produces two distinct targets (/messages + /responses)
+    const dual = resolvePreflightTargets([{ id: "google/gemini-4-neon", host: "claude" }], {
+      voiceModels: ["google/gemini-4-neon"],
+    });
+    expect(dual.targets.filter((t) => t.provider === "openrouter" && t.model === "google/gemini-4-neon").map((t) => t.apiFormat).sort()).toEqual([
+      "messages",
+      "responses",
+    ]);
+
+    // Codex-hosted OpenRouter subject routes directly to /api/v1/responses
+    const codexSubj = resolvePreflightTargets(["particle-ai/particle-1", "google/gemini-4-neon"], { host: "codex" });
+    expect(codexSubj.targets.every((t) => t.provider === "openrouter" && t.apiFormat === "responses")).toBe(true);
   });
 
   test("preflight-gate CLI validates --api-format and forwards messages format on openrouter", async () => {
@@ -1737,5 +1756,733 @@ describe("Non-bypassable enforcement wiring across fleet and >=$100 entrypoints"
     expect(seenBodies).toHaveLength(1);
     expect(seenBodies[0]?.model).toBe("particle-ai/particle-1");
     expect((seenBodies[0]?.provider as { only?: string[] } | undefined)?.only).toEqual(["particle-ai"]);
+  });
+
+  test("OpenRouter /api/v1/responses probe request builder, proxy config routing, and response classifier (both directions)", async () => {
+    const p1Req = buildProviderProbeRequest("openrouter", "sk-or-secret-responses", "particle-ai/particle-1", undefined, {
+      apiFormat: "responses",
+    });
+    expect(p1Req.url).toBe("https://openrouter.ai/api/v1/responses");
+    expect(p1Req.apiFormat).toBe("responses");
+    expect(p1Req.init.redirect).toBe("error");
+    const p1Body = JSON.parse(String(p1Req.init.body)) as Record<string, unknown>;
+    expect(p1Body.model).toBe("particle-ai/particle-1");
+    expect(p1Body.max_output_tokens).toBe(128);
+    expect(p1Body.store).toBe(false);
+    expect(p1Body.reasoning).toBeUndefined();
+    expect(p1Body.input).toEqual([{ type: "message", role: "user", content: [{ type: "input_text", text: "Reply with OK." }] }]);
+    expect(p1Body.provider).toBeTruthy();
+
+    const neonReq = buildProviderProbeRequest("openrouter", "sk-or-secret-responses", "google/gemini-4-neon", undefined, {
+      apiFormat: "responses",
+    });
+    expect(neonReq.url).toBe("https://openrouter.ai/api/v1/responses");
+    expect(neonReq.vertexPinned).toBe(true);
+    const neonBody = JSON.parse(String(neonReq.init.body)) as Record<string, unknown>;
+    expect(neonBody.reasoning).toEqual({ effort: "low" });
+
+    // Proxy config declaring api: "responses" selects responses format; default proxy config keeps messages
+    const dir = tmp("preflight-or-resp-proxy-");
+    const respProxyPath = join(dir, "proxy-responses.json");
+    writeFileSync(
+      respProxyPath,
+      JSON.stringify({
+        routes: { openrouter: { api: "responses", key_env: "OPENROUTER_API_KEY" } },
+        models: {
+          "particle-1": {
+            route: "openrouter",
+            upstream_model: "particle-ai/particle-1",
+            body_overrides: { provider: { only: ["particle-ai"], allow_fallbacks: false } },
+          },
+        },
+      }),
+    );
+    const resolvedProxy = resolveModelRoute("particle-1", { proxyConfigPath: respProxyPath });
+    expect(resolvedProxy?.provider).toBe("openrouter");
+    expect(resolvedProxy?.probeModel).toBe("particle-ai/particle-1");
+    expect(resolvedProxy?.apiFormat).toBe("responses");
+    expect(resolvedProxy?.providerPin).toBe("particle-ai");
+
+    // Classifier positive direction: clean 200 output array (without and with total_tokens) and output_text
+    const cleanOutput = JSON.stringify({
+      id: "resp_1",
+      status: "completed",
+      output: [{ type: "message", status: "completed", content: [{ type: "output_text", text: "OK" }] }],
+      usage: { input_tokens: 12, output_tokens: 4 },
+    });
+    const okOut = classifyProviderResponse("openrouter", 200, cleanOutput, { apiFormat: "responses" });
+    expect(okOut.ok).toBe(true);
+    expect(okOut.outputTokens).toBe(4);
+    expect(okOut.totalTokens).toBe(16);
+
+    const cleanOutputText = JSON.stringify({
+      id: "resp_2",
+      status: "completed",
+      output_text: "OK",
+      usage: { input_tokens: 8, output_tokens: 2, total_tokens: 10 },
+    });
+    expect(classifyProviderResponse("openrouter", 200, cleanOutputText, { apiFormat: "responses" }).ok).toBe(true);
+
+    // Classifier negative directions: distinct status classes 401/403, 402, 429, 404, 5xx
+    expect(classifyProviderResponse("openrouter", 401, '{"error":{"message":"invalid key"}}', { apiFormat: "responses" }).kind).toBe("auth_rejected");
+    expect(classifyProviderResponse("openrouter", 403, '{"error":{"message":"forbidden"}}', { apiFormat: "responses" }).kind).toBe("auth_rejected");
+    expect(classifyProviderResponse("openrouter", 402, '{"error":{"message":"insufficient credits"}}', { apiFormat: "responses" }).kind).toBe("prepayment_depleted");
+    expect(classifyProviderResponse("openrouter", 429, '{"error":{"message":"rate limit"}}', { apiFormat: "responses" }).kind).toBe("rate_limited");
+    const notFound = classifyProviderResponse("openrouter", 404, '{"error":{"message":"No endpoints found for model sk-or-secret-responses"}}', {
+      apiFormat: "responses",
+      secretValues: ["sk-or-secret-responses"],
+    });
+    expect(notFound.ok).toBe(false);
+    expect(notFound.kind).toBe("not_found");
+    expect(notFound.detail).toContain("HTTP 404 unsupported endpoint or model");
+    expect(notFound.detail).not.toContain("sk-or-secret-responses");
+    expect(classifyProviderResponse("openrouter", 500, '{"error":{"message":"boom"}}', { apiFormat: "responses" }).kind).toBe("upstream_5xx");
+    expect(classifyProviderResponse("openrouter", 503, "service unavailable", { apiFormat: "responses" }).kind).toBe("upstream_5xx");
+
+    // Classifier negative directions: HTTP 200 failed/incomplete/empty/mismatched-format envelopes
+    for (const badStatus of ["failed", "cancelled", "incomplete"] as const) {
+      const r = classifyProviderResponse(
+        "openrouter",
+        200,
+        JSON.stringify({ status: badStatus, output: [{ type: "message", content: [{ type: "output_text", text: "OK" }] }], usage: { input_tokens: 4, output_tokens: 2 } }),
+        { apiFormat: "responses" },
+      );
+      expect(r.ok).toBe(false);
+      expect(r.kind).toBe("empty_200");
+      expect(r.detail).toContain("status=" + badStatus);
+    }
+    const itemError = classifyProviderResponse(
+      "openrouter",
+      200,
+      JSON.stringify({
+        status: "completed",
+        output: [{ type: "message", status: "failed", content: [{ type: "output_text", text: "OK" }] }],
+        usage: { input_tokens: 4, output_tokens: 2 },
+      }),
+      { apiFormat: "responses" },
+    );
+    expect(itemError.ok).toBe(false);
+    expect(itemError.kind).toBe("empty_200");
+
+    const reasoningOnly = classifyProviderResponse(
+      "openrouter",
+      200,
+      JSON.stringify({ status: "completed", output: [{ type: "reasoning", summary: [] }], usage: { input_tokens: 4, output_tokens: 2 } }),
+      { apiFormat: "responses" },
+    );
+    expect(reasoningOnly.ok).toBe(false);
+    expect(reasoningOnly.kind).toBe("empty_200");
+
+    // Strict schema mismatch: chat body rejected when responses expected, and responses body rejected when chat/messages expected
+    const chatBody = JSON.stringify({ choices: [{ message: { content: "OK" }, finish_reason: "stop" }], usage: { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 } });
+    expect(classifyProviderResponse("openrouter", 200, chatBody, { apiFormat: "responses" }).ok).toBe(false);
+    expect(classifyProviderResponse("openrouter", 200, cleanOutput, { apiFormat: "chat" }).ok).toBe(false);
+    expect(classifyProviderResponse("openrouter", 200, cleanOutput, { apiFormat: "messages" }).ok).toBe(false);
+
+    // Proof scoping: a chat proof cannot satisfy a responses target; a responses proof satisfies it
+    const chatGate = await runPreflightGate({
+      providers: ["openrouter"],
+      targets: [{ provider: "openrouter", model: "particle-ai/particle-1", apiFormat: "chat" }],
+      env: stubEnv(),
+      selftest: mockOkPreflightSelftest,
+      fetchImpl: async () => new Response(chatBody, { status: 200 }),
+    });
+    expect(chatGate.ok).toBe(true);
+    expect(
+      isValidPreflightGateProof(
+        chatGate.proof,
+        ["openrouter"],
+        undefined,
+        undefined,
+        [{ provider: "openrouter", model: "particle-ai/particle-1", apiFormat: "responses" }],
+      ),
+    ).toBe(false);
+
+    const respGate = await runPreflightGate({
+      providers: ["openrouter"],
+      targets: [{ provider: "openrouter", model: "particle-ai/particle-1", apiFormat: "responses" }],
+      env: stubEnv(),
+      selftest: mockOkPreflightSelftest,
+      fetchImpl: async (input) => {
+        expect(String(input)).toBe("https://openrouter.ai/api/v1/responses");
+        return new Response(cleanOutput, { status: 200 });
+      },
+    });
+    expect(respGate.ok).toBe(true);
+    expect(
+      isValidPreflightGateProof(
+        respGate.proof,
+        ["openrouter"],
+        undefined,
+        undefined,
+        [{ provider: "openrouter", model: "particle-ai/particle-1", apiFormat: "responses" }],
+      ),
+    ).toBe(true);
+
+    // CLI --api-format openrouter=responses end-to-end
+    const cliUrls: string[] = [];
+    const cliOk = await captureCli(
+      ["--providers", "openrouter", "--model", "openrouter=particle-ai/particle-1", "--api-format", "openrouter=responses", "--json"],
+      {
+        selftest: mockOkPreflightSelftest,
+        fetchImpl: async (input) => {
+          cliUrls.push(String(input));
+          return new Response(cleanOutput, { status: 200 });
+        },
+      },
+    );
+    expect(cliOk.code).toBe(0);
+    expect(cliUrls).toEqual(["https://openrouter.ai/api/v1/responses"]);
+
+    // review-units --host codex on OpenRouter subject and --host claude with OpenRouter --arm-voice both probe /api/v1/responses
+    const codexArmsFile = join(dir, "codex-arms.json");
+    writeFileSync(
+      codexArmsFile,
+      JSON.stringify({
+        schema_version: 1,
+        bin: null,
+        arms: {
+          none: {
+            effort: "low",
+            hook_trust: false,
+            settings: {},
+            gstack_config: {},
+            switches: [],
+            install: null,
+            told_prefix: null,
+          },
+        },
+      }),
+    );
+    const ruDir = mkdtempSync(join(process.cwd(), ".preflight-ru-codex-"));
+    dirs.push(ruDir);
+    const outDir = join(ruDir, "out-ru-codex");
+    const codexUrls: string[] = [];
+    const codexCode = await reviewUnitsMain(
+      [
+        "--suite",
+        "gsta167-14pr",
+        "--units",
+        "3593",
+        "--host",
+        "codex",
+        "--codex-arms",
+        codexArmsFile,
+        "--arms",
+        "none",
+        "--models",
+        "google/gemini-4-neon",
+        "--source",
+        "garrytan/gstack=/nowhere",
+        "--item",
+        "ru-codex-or",
+        "--spend-cap",
+        "100",
+        "--out",
+        outDir,
+      ],
+      { out: () => {}, err: () => {} },
+      { ...stubEnv(), GSTACK_EVALS_DOCKER_BIN: "/nonexistent-docker-must-not-run" },
+      {
+        preflightSelftest: mockOkPreflightSelftest,
+        preflightFetch: async (input) => {
+          codexUrls.push(String(input));
+          return new Response('{"error":{"message":"not supported"}}', { status: 404 });
+        },
+      },
+    );
+    expect(codexCode).toBe(2);
+    expect(codexUrls).toEqual(["https://openrouter.ai/api/v1/responses"]);
+
+    const voiceUrls: string[] = [];
+    const voiceCode = await reviewUnitsMain(
+      [
+        "--suite",
+        "gsta167-14pr",
+        "--units",
+        "3593",
+        "--host",
+        "claude",
+        "--arms",
+        "gstack=garrytan/gstack@0000000000000000000000000000000000000000",
+        "--models",
+        "claude-opus-5-5",
+        "--arm-voice",
+        "gstack=google/gemini-4-neon",
+        "--source",
+        "garrytan/gstack=/nowhere",
+        "--item",
+        "ru-or-voice",
+        "--spend-cap",
+        "100",
+        "--out",
+        join(ruDir, "out-ru-voice"),
+      ],
+      { out: () => {}, err: () => {} },
+      { ...stubEnv(), GSTACK_EVALS_DOCKER_BIN: "/nonexistent-docker-must-not-run" },
+      {
+        preflightSelftest: mockOkPreflightSelftest,
+        preflightFetch: async (input) => {
+          voiceUrls.push(String(input));
+          return new Response("quota exceeded", { status: 429 });
+        },
+      },
+    );
+    expect(voiceCode).toBe(2);
+    expect(voiceUrls).toContain("https://api.anthropic.com/v1/messages");
+    expect(voiceUrls).toContain("https://openrouter.ai/api/v1/responses");
+  });
+
+  test("classifyProviderResponse and runProviderPreflight reject HTTP 200 OpenRouter finish_reason=error without top-level error (both directions)", async () => {
+    const finishErrorBody = JSON.stringify({
+      id: "gen-finish-err",
+      choices: [
+        {
+          index: 0,
+          message: { role: "assistant", content: "OK" },
+          finish_reason: "error",
+          native_finish_reason: "UPSTREAM_ERROR sk-or-v1-secret-value",
+        },
+      ],
+      usage: { prompt_tokens: 10, completion_tokens: 4, total_tokens: 14 },
+    });
+    const rejected = classifyProviderResponse("openrouter", 200, finishErrorBody, {
+      apiFormat: "chat",
+      secretValues: ["sk-or-v1-secret-value"],
+    });
+    expect(rejected.ok).toBe(false);
+    expect(rejected.code).toBe("E_PROVIDER_PREFLIGHT");
+    expect(rejected.kind).toBe("empty_200");
+    expect(rejected.detail).toContain("finish_reason=error");
+    expect(rejected.detail).toContain("native_finish_reason=");
+    expect(rejected.detail).not.toContain("sk-or-v1-secret-value");
+
+    // Bare finish_reason="error" with no native_finish_reason and no top-level/choice error still fails closed
+    const bareFinishError = JSON.stringify({
+      id: "gen-finish-err-bare",
+      choices: [{ index: 0, message: { role: "assistant", content: "OK" }, finish_reason: "error" }],
+      usage: { prompt_tokens: 8, completion_tokens: 2, total_tokens: 10 },
+    });
+    const probeReport = await runProviderPreflight({
+      providers: ["openrouter"],
+      env: stubEnv(),
+      fetchImpl: async () => new Response(bareFinishError, { status: 200 }),
+    });
+    expect(probeReport.ok).toBe(false);
+    expect(probeReport.code).toBe("E_PROVIDER_PREFLIGHT");
+    expect(probeReport.results[0]?.detail).toContain("finish_reason=error");
+
+    // Positive direction: identical envelope with finish_reason="stop" passes
+    const cleanBody = JSON.stringify({
+      id: "gen-finish-stop",
+      choices: [{ index: 0, message: { role: "assistant", content: "OK" }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 8, completion_tokens: 2, total_tokens: 10 },
+    });
+    const cleanReport = await runProviderPreflight({
+      providers: ["openrouter"],
+      env: stubEnv(),
+      fetchImpl: async () => new Response(cleanBody, { status: 200 }),
+    });
+    expect(cleanReport.ok).toBe(true);
+    expect(cleanReport.results[0]?.ok).toBe(true);
+  });
+
+  test("l1.ts launch refuses when a required non-provider host secret is absent locally and refreshes ~/.l1-secrets when all are present (both directions)", () => {
+    const setupL1Launch = (name: string) => {
+      const dir = tmp("preflight-l1-launch-" + name + "-");
+      const work = join(dir, "work");
+      const item = "pilot-opus";
+      const capUsd = L1_PROFILE.items[item]!.capUsd;
+      mkdirSync(join(work, "host"), { recursive: true });
+      mkdirSync(join(work, "p1"), { recursive: true });
+      const ledgerFile = join(dir, item + ".jsonl");
+      const ledger = new L1Ledger(ledgerFile, item);
+      ledger.approve(capUsd, { quotes: ["test approval"] });
+      const ledgerContent = readFileSync(ledgerFile, "utf8");
+      writeFileSync(join(work, "host", "ledger.jsonl"), ledgerContent);
+      writeFileSync(
+        join(work, "host", "hosts.jsonl"),
+        JSON.stringify({ event: "up", n: 1, name: "ubi-host-1", up_at: Math.floor(Date.now() / 1000), ttl_hours: 24 }) + "\n",
+      );
+      writeFileSync(
+        join(work, "plan.json"),
+        JSON.stringify({
+          item,
+          run_id: "run-l1-launch-" + name,
+          cap_usd: capUsd,
+          model: "claude-opus-5-5",
+          task_set: "tb2-split",
+          cells: "cells",
+          seed: 1,
+          concurrent: 1,
+          parts: [{ name: "p1", prefix: item + "-p1-", rects: [] }],
+          inputs: {},
+          git_head: "HEAD",
+          host_ttl_hours: 24,
+        }),
+      );
+      const logFile = join(dir, "ubi-calls.log");
+      const secretsCapture = join(dir, "captured-secrets.txt");
+      const ledgerSource = join(dir, "remote-ledger.jsonl");
+      writeFileSync(ledgerSource, ledgerContent);
+      const fakeRunner = join(dir, "ubi-fake.sh");
+      writeFileSync(
+        fakeRunner,
+        [
+          "#!/bin/sh",
+          "set -eu",
+          'printf "%s\\n" "$*" >> ' + JSON.stringify(logFile),
+          'if [ "$1" = "pull" ]; then',
+          '  mkdir -p "$4/ledger"',
+          '  cp ' + JSON.stringify(ledgerSource) + ' "$4/ledger/' + item + '.jsonl"',
+          "  exit 0",
+          "fi",
+          'if [ "$1" = "ssh" ]; then',
+          '  case "$3" in',
+          '    *host-status*)',
+          '      printf \'{"now":%s,"item":"' + item + '","ledger":{"path":"l","sha256":"x","bytes":1},"bound":{"run_id":"run-l1-launch-' + name + '"},"parts":{},"port_open":false}\\n\' "$(date +%s)"',
+          "      exit 0",
+          "      ;;",
+          '    *.l1-secrets*)',
+          '      cat > ' + JSON.stringify(secretsCapture),
+          "      exit 0",
+          "      ;;",
+          "  esac",
+          "  exit 0",
+          "fi",
+          "exit 0",
+        ].join("\n") + "\n",
+      );
+      chmodSync(fakeRunner, 0o755);
+      const runnerSha = l1Sha256(readFileSync(fakeRunner));
+      return { dir, work, fakeRunner, runnerSha, logFile, secretsCapture };
+    };
+
+    const runWithEnv = (
+      envPatch: Record<string, string | undefined>,
+      fn: () => void,
+    ): { exitCode: number | null; errLines: string[]; threw: unknown } => {
+      const prevEnv: Record<string, string | undefined> = {};
+      for (const [k, v] of Object.entries(envPatch)) {
+        prevEnv[k] = process.env[k];
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      const origExit = process.exit;
+      const origErr = console.error;
+      const origLog = console.log;
+      let exitCode: number | null = null;
+      const errLines: string[] = [];
+      let threw: unknown = null;
+      process.exit = ((code?: number) => {
+        exitCode = code ?? 0;
+        throw new Error("PROCESS_EXIT:" + String(code ?? 0));
+      }) as typeof process.exit;
+      console.error = (...args: unknown[]) => errLines.push(args.map(String).join(" "));
+      console.log = () => {};
+      try {
+        fn();
+      } catch (e) {
+        threw = e;
+      } finally {
+        process.exit = origExit;
+        console.error = origErr;
+        console.log = origLog;
+        for (const [k, v] of Object.entries(prevEnv)) {
+          if (v === undefined) delete process.env[k];
+          else process.env[k] = v;
+        }
+      }
+      return { exitCode, errLines, threw };
+    };
+
+    // Negative direction: provider key set, required non-provider host secrets (TYPESAFE_API_KEY and UBICLOUD_API_KEY) absent
+    const neg = setupL1Launch("missing");
+    let negBeforeBootCalls = 0;
+    const negRes = runWithEnv(
+      {
+        ANTHROPIC_API_KEY: "sk-ant-local-secret-do-not-print",
+        TYPESAFE_API_KEY: "   ",
+        UBICLOUD_API_KEY: undefined,
+        UBICLOUD_API_TOKEN: undefined,
+        UBI_RUNNER: neg.fakeRunner,
+        UBI_RUNNER_SHA256: neg.runnerSha,
+        UBI_OWNER: "test-l1-launch",
+        UBI_RECOVERY_DIR: neg.dir,
+        L1_BUNDLE_WAIT_SEC: "0",
+      },
+      () => {
+        l1Main(["launch", neg.work, "--part", "p1"], {
+          ...L1_PROFILE,
+          proxyKeys: () => ["TYPESAFE_API_KEY"],
+          beforeBoot: () => {
+            negBeforeBootCalls += 1;
+          },
+        });
+      },
+    );
+    expect(negRes.exitCode).toBe(3);
+    const negErr = negRes.errLines.join("\n");
+    expect(negErr).toContain("missing required local host secret(s): TYPESAFE_API_KEY, UBICLOUD_API_KEY");
+    expect(negErr).not.toContain("sk-ant-local-secret-do-not-print");
+    expect(negBeforeBootCalls).toBe(0);
+    expect(existsSync(neg.secretsCapture)).toBe(false);
+    expect(existsSync(join(neg.work, "p1.launch.json"))).toBe(false);
+    const negCalls = readFileSync(neg.logFile, "utf8");
+    expect(negCalls).not.toContain(".l1-secrets");
+    expect(negCalls).not.toContain("sync ");
+    expect(negCalls).not.toContain("host.sh run");
+
+    // Positive direction: all required secrets present locally (with UBICLOUD_API_TOKEN fallback when UBICLOUD_API_KEY is blank)
+    const pos = setupL1Launch("present");
+    let posBeforeBootCalls = 0;
+    const posRes = runWithEnv(
+      {
+        ANTHROPIC_API_KEY: "sk-ant-live-ok",
+        TYPESAFE_API_KEY: "ts-live-ok",
+        UBICLOUD_API_KEY: "",
+        UBICLOUD_API_TOKEN: "ubi-token-fallback-ok",
+        UBI_RUNNER: pos.fakeRunner,
+        UBI_RUNNER_SHA256: pos.runnerSha,
+        UBI_OWNER: "test-l1-launch",
+        UBI_RECOVERY_DIR: pos.dir,
+        L1_BUNDLE_WAIT_SEC: "0",
+      },
+      () => {
+        l1Main(["launch", pos.work, "--part", "p1"], {
+          ...L1_PROFILE,
+          proxyKeys: () => ["TYPESAFE_API_KEY"],
+          beforeBoot: () => {
+            posBeforeBootCalls += 1;
+          },
+        });
+      },
+    );
+    expect(posRes.exitCode).toBeNull();
+    expect(posRes.threw).toBeNull();
+    expect(posBeforeBootCalls).toBe(1);
+    expect(existsSync(pos.secretsCapture)).toBe(true);
+    expect(readFileSync(pos.secretsCapture, "utf8")).toBe(
+      "ANTHROPIC_API_KEY=sk-ant-live-ok\nTYPESAFE_API_KEY=ts-live-ok\nUBICLOUD_API_KEY=ubi-token-fallback-ok\n",
+    );
+    expect(existsSync(join(pos.work, "p1.launch.json"))).toBe(true);
+    const posCalls = readFileSync(pos.logFile, "utf8");
+    expect(posCalls).toContain("mv -f ~/.l1-secrets.tmp ~/.l1-secrets");
+    expect(posCalls).toContain("sync ubi-host-1");
+  });
+
+  test("sumCellItemsCapMicros sums cellItems caps in integer micro-dollars without float drift (both directions)", () => {
+    // At/above $100 in rounded integer micros (33_333_334 + 33_333_333 + 33_333_333 = 100_000_000)
+    // even though the raw float dollar sum 33.3333336 + 33.3333332 + 33.333333 = 99.9999998 < 100.
+    expect(33.3333336 + 33.3333332 + 33.333333).toBeLessThan(100);
+    const atMicros = sumCellItemsCapMicros({
+      schema: "rm-cell-items.v1",
+      cells: {
+        "none-opus": { item: "cell-none-at100", cap_usd: 33.3333336, allowance_usd: 5 },
+        "gstack-opus": { item: "cell-gstack-at100", cap_usd: 33.3333332, allowance_usd: 5 },
+      },
+      retry: { item: "cell-retry-at100", run_id: "retry-run-1", cap_usd: 33.333333 },
+    });
+    expect(atMicros).toBe(100_000_000);
+    expect(shouldEnforcePreflightGate({ budgetCapMicros: atMicros })).toBe(true);
+
+    // Without retry, exact $100.00 across two cells triggers enforcement
+    const noRetryAt100 = sumCellItemsCapMicros({
+      schema: "rm-cell-items.v1",
+      cells: {
+        "none-opus": { item: "cell-none-50", cap_usd: 50, allowance_usd: 5 },
+        "gstack-opus": { item: "cell-gstack-50", cap_usd: 50, allowance_usd: 5 },
+      },
+      retry: null,
+    });
+    expect(noRetryAt100).toBe(100_000_000);
+    expect(shouldEnforcePreflightGate({ budgetCapMicros: noRetryAt100 })).toBe(true);
+
+    // Negative direction: 1 micro-dollar under $100 (99_999_999 micros) stays below threshold
+    const belowMicros = sumCellItemsCapMicros({
+      schema: "rm-cell-items.v1",
+      cells: {
+        "none-opus": { item: "cell-none-below", cap_usd: 49.999999, allowance_usd: 5 },
+        "gstack-opus": { item: "cell-gstack-below", cap_usd: 40, allowance_usd: 5 },
+      },
+      retry: { item: "cell-retry-below", run_id: "retry-run-2", cap_usd: 10 },
+    });
+    expect(belowMicros).toBe(99_999_999);
+    expect(shouldEnforcePreflightGate({ budgetCapMicros: belowMicros })).toBe(false);
+  });
+
+  test("review-units checks ledger item admission before running Check B on --item and --cell-items (both directions)", async () => {
+    // Keep record and fake docker outside the git working tree so writeAdmission does not alter checkout().tree.
+    const extDir = tmp("preflight-ru-admit-ext-");
+    const dir = mkdtempSync(join(process.cwd(), ".preflight-ru-admit-"));
+    dirs.push(dir);
+    const record = join(extDir, "record");
+    const quote = { words: "Approve keyless test item", by: "test", source: "tests/rig/preflight-gate.test.ts" };
+    const fakeDocker = join(extDir, "fake-docker.sh");
+    writeFileSync(
+      fakeDocker,
+      [
+        "#!/bin/sh",
+        'if [ "$1" = "info" ]; then',
+        '  echo \'{"ServerVersion":"27.0.0","KernelVersion":"6.8","OSType":"linux","Architecture":"x86_64","SecurityOptions":[],"CgroupDriver":"systemd","CgroupVersion":"2","Driver":"overlay2"}\'',
+        "  exit 0",
+        "fi",
+        "exit 1",
+      ].join("\n") + "\n",
+    );
+    chmodSync(fakeDocker, 0o755);
+
+    const writeValidTrialAdmission = (itemName: string, runId: string | null = null) => {
+      const co = checkout();
+      const host = hostFingerprint("trial", fakeDocker);
+      const now = Date.now();
+      writeAdmission(record, {
+        schema: 1,
+        kind: "admission",
+        item: itemName,
+        seq: 1,
+        attempt: 1,
+        run_id: runId,
+        machine_id: machineId(),
+        proof: "trial",
+        prereg: { path: "prereg.md", sha256: "0".repeat(64) },
+        repo: "garrytan/gstack-evals",
+        commit: co.commit,
+        tree: co.tree,
+        recipe_sha256: recipeHash(recipeInputs()),
+        checks: [
+          {
+            workflow: "rig.yml",
+            run_id: 1,
+            url: "https://github.com/garrytan/gstack-evals/actions/runs/1",
+            event: "push",
+            head_sha: co.commit,
+            tree: co.tree,
+            conclusion: "success",
+            tier: null,
+            problems: [],
+          },
+        ],
+        probes: REQUIRED_PROBES.trial.map((id) => ({ id, requirement: "R6", pass: true, detail: "ok" })),
+        host,
+        host_sha256: fingerprintSha(host),
+        verdict: "green",
+        problems: [],
+        admitted_at: new Date(now).toISOString(),
+        expires_at: new Date(now + 3600_000).toISOString(),
+      });
+    };
+
+    // 1. --item negative direction: required admission missing -> E_RIG_UNPROVEN before Check A/B (0 probes)
+    recordApproval(record, { action: "init", item: "admit-single", cap_micros: 150_000_000, quotes: [quote], admission: "required" });
+    let singleSelftestCalls = 0;
+    let singleFetchCalls = 0;
+    const singleErr: string[] = [];
+    const singleFailCode = await reviewUnitsMain(
+      [
+        "--suite",
+        "gsta167-14pr",
+        "--units",
+        "3593",
+        "--arms",
+        "none",
+        "--models",
+        "claude-opus-5-5",
+        "--source",
+        "garrytan/gstack=/nowhere",
+        "--record",
+        record,
+        "--item",
+        "admit-single",
+        "--spend-cap",
+        "100",
+        "--out",
+        join(dir, "out-single-fail"),
+      ],
+      { out: () => {}, err: (s) => singleErr.push(s) },
+      { ...stubEnv(), GSTACK_EVALS_DOCKER_BIN: fakeDocker },
+      {
+        preflightSelftest: async () => {
+          singleSelftestCalls += 1;
+          return mockOkPreflightSelftest();
+        },
+        preflightFetch: async () => {
+          singleFetchCalls += 1;
+          return new Response("payment required", { status: 402 });
+        },
+      },
+    );
+    expect(singleFailCode).toBe(2);
+    expect(singleErr.join("\n")).toContain("E_RIG_UNPROVEN");
+    expect(singleSelftestCalls).toBe(0);
+    expect(singleFetchCalls).toBe(0);
+
+    // 2. --item positive direction: valid trial admission present -> passes admission and reaches Check B
+    writeValidTrialAdmission("admit-single");
+    const singlePassErr: string[] = [];
+    const singlePassCode = await reviewUnitsMain(
+      [
+        "--suite",
+        "gsta167-14pr",
+        "--units",
+        "3593",
+        "--arms",
+        "none",
+        "--models",
+        "claude-opus-5-5",
+        "--source",
+        "garrytan/gstack=/nowhere",
+        "--record",
+        record,
+        "--item",
+        "admit-single",
+        "--spend-cap",
+        "100",
+        "--out",
+        join(dir, "out-single-pass"),
+      ],
+      { out: () => {}, err: (s) => singlePassErr.push(s) },
+      { ...stubEnv(), GSTACK_EVALS_DOCKER_BIN: fakeDocker },
+      {
+        preflightSelftest: async () => {
+          singleSelftestCalls += 1;
+          return mockOkPreflightSelftest();
+        },
+        preflightFetch: async () => {
+          singleFetchCalls += 1;
+          return new Response("payment required", { status: 402 });
+        },
+      },
+    );
+    expect(singlePassCode).toBe(2);
+    expect(singlePassErr.join("\n")).toContain("E_PROVIDER_PREFLIGHT");
+    expect(singleSelftestCalls).toBe(1);
+    expect(singleFetchCalls).toBe(1);
+
+    // 3. --cell-items negative direction: cell admitted, retry unproven -> E_RIG_UNPROVEN
+    recordApproval(record, { action: "init", item: "admit-cell-none", cap_micros: 80_000_000, quotes: [quote], admission: "required" });
+    recordApproval(record, { action: "init", item: "admit-cell-retry", cap_micros: 40_000_000, quotes: [quote], admission: "required" });
+    writeValidTrialAdmission("admit-cell-none");
+    const cellEntries = [
+      { item: "admit-cell-none", runId: "ru-run-1-none-opus", capMicros: 70_000_000 },
+      { item: "admit-cell-retry", runId: "fixed-retry-1", capMicros: 35_000_000 },
+    ];
+    expect(() => checkReviewLedgerAdmissions(record, cellEntries, fakeDocker)).toThrow(/E_RIG_UNPROVEN.*admit-cell-retry/);
+
+    // 4. --cell-items positive direction: retry item also admitted for its fixed run_id -> passes cleanly
+    writeValidTrialAdmission("admit-cell-retry", "fixed-retry-1");
+    expect(() => checkReviewLedgerAdmissions(record, cellEntries, fakeDocker)).not.toThrow();
+
+    // Wrong run_id on retry admission still fails closed
+    expect(() =>
+      checkReviewLedgerAdmissions(
+        record,
+        [
+          { item: "admit-cell-none", runId: "ru-run-1-none-opus", capMicros: 70_000_000 },
+          { item: "admit-cell-retry", runId: "wrong-retry-run", capMicros: 35_000_000 },
+        ],
+        fakeDocker,
+      ),
+    ).toThrow(/E_RIG_UNPROVEN.*admit-cell-retry/);
   });
 });
