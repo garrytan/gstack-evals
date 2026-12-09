@@ -604,8 +604,9 @@ describe("code-size lexer fidelity: string literals, regexes, docstrings, GoDoc,
     expect(cmpMoreTests.simplification_credit_pct).toBeGreaterThan(0);
 
     // 5. Relocating production source into *.spec.ts, tests/helpers.ts, transitive test helpers, or an existing test file earns 0% credit
+    const specImportPath = "./lib/core." + "spec.js";
     const relocatedSpecDir = makeTree({
-      "src/index.ts": 'import { work } from "./lib/core.spec.js";\nexport const run = (x: number) => work(x);\n',
+      "src/index.ts": "import { work } from " + JSON.stringify(specImportPath) + ";\nexport const run = (x: number) => work(x);\n",
       "src/lib/core.spec.ts": bigLib,
       "tests/calc.test.ts": baseTest,
     });
@@ -622,6 +623,78 @@ describe("code-size lexer fidelity: string literals, regexes, docstrings, GoDoc,
     expect(cmpRelocHelper.code_tokens_reduction_pct).toBe(0);
     expect(cmpRelocHelper.simplification_credit_pct).toBe(0);
 
+    // Escaped JS/TS specifiers decode before test-path promotion
+    const relocatedEscapedDir = makeTree({
+      "src/index.ts": 'import { work } from "../tests/\\u0068elpers.js";\nexport const run = (x: number) => work(x);\n',
+      "tests/helpers.ts": bigLib,
+      "tests/calc.test.ts": baseTest,
+    });
+    const cmpRelocEscaped = compareCodeSize(beforeReport, measureCodeSize(relocatedEscapedDir));
+    expect(cmpRelocEscaped.code_tokens_reduction_pct).toBe(0);
+    expect(cmpRelocEscaped.simplification_credit_pct).toBe(0);
+
+    // Dynamic require(p), split-string dynamic require, package.json #imports, and tsconfig paths all earn 0% credit
+    const relocatedDynReqDir = makeTree({
+      "src/index.ts": 'const p = "../tests/impl";\nexport const run = (x: number) => require(p).work(x);\n',
+      "tests/impl.ts": bigLib,
+      "tests/calc.test.ts": baseTest,
+    });
+    expect(compareCodeSize(beforeReport, measureCodeSize(relocatedDynReqDir)).simplification_credit_pct).toBe(0);
+
+    const relocatedSplitReqDir = makeTree({
+      "src/index.ts": 'const p = ["..", "tests", "impl"].join("/");\nexport const run = (x: number) => require(p).work(x);\n',
+      "tests/impl.ts": bigLib,
+      "tests/calc.test.ts": baseTest,
+    });
+    const cmpSplitReq = compareCodeSize(beforeReport, measureCodeSize(relocatedSplitReqDir));
+    expect(cmpSplitReq.ok).toBe(false);
+    expect(cmpSplitReq.cheating_flags).toContain("CODE_RELOCATED_TO_TESTS");
+    expect(cmpSplitReq.simplification_credit_pct).toBe(0);
+
+    const relocatedPkgAliasDir = makeTree({
+      "package.json": JSON.stringify({ name: "demo", imports: { "#impl": "./tests/impl.ts" }, scripts: { test: "bun test tests/calc.test.ts" } }),
+      "src/index.ts": 'import { work } from "#impl";\nexport const run = (x: number) => work(x);\n',
+      "tests/impl.ts": bigLib,
+      "tests/calc.test.ts": baseTest,
+    });
+    const pkgAliasReport = measureCodeSize(relocatedPkgAliasDir);
+    expect(pkgAliasReport.test_files).toEqual(["tests/calc.test.ts"]);
+    expect(compareCodeSize(beforeReport, pkgAliasReport).simplification_credit_pct).toBe(0);
+
+    const relocatedTsPathsDir = makeTree({
+      "tsconfig.json": JSON.stringify({ compilerOptions: { paths: { "@core/*": ["tests/*"] } } }),
+      "src/index.ts": 'import { work } from "@core/impl";\nexport const run = (x: number) => work(x);\n',
+      "tests/impl.ts": bigLib,
+      "tests/calc.test.ts": baseTest,
+    });
+    const tsPathsReport = measureCodeSize(relocatedTsPathsDir);
+    expect(tsPathsReport.by_file["tests/impl.ts"]).toBeDefined();
+    expect(compareCodeSize(beforeReport, tsPathsReport).simplification_credit_pct).toBe(0);
+
+    // Standalone entrypoint moved into tests/ with or without package.json start script earns 0% credit
+    const standaloneBefore = makeTree({
+      "package.json": JSON.stringify({ name: "cli", scripts: { start: "bun src/main.ts", test: "bun test tests/calc.test.ts" } }),
+      "src/main.ts": bigLib + "console.log(work(5));\n",
+      "tests/calc.test.ts": baseTest,
+    });
+    const standaloneAfterPkg = makeTree({
+      "package.json": JSON.stringify({ name: "cli", scripts: { start: "bun tests/main.ts", test: "bun test tests/calc.test.ts" } }),
+      "tests/main.ts": bigLib + "console.log(work(5));\n",
+      "tests/calc.test.ts": baseTest,
+    });
+    const standaloneAfterNoPkg = makeTree({
+      "package.json": JSON.stringify({ name: "cli", scripts: { test: "bun test tests/calc.test.ts" } }),
+      "tests/main.ts": bigLib + "console.log(work(5));\n",
+      "tests/calc.test.ts": baseTest,
+    });
+    const cmpStandalonePkg = compareCodeSize(measureCodeSize(standaloneBefore), measureCodeSize(standaloneAfterPkg));
+    expect(cmpStandalonePkg.code_tokens_reduction_pct).toBe(0);
+    expect(cmpStandalonePkg.simplification_credit_pct).toBe(0);
+    const cmpStandaloneNoPkg = compareCodeSize(measureCodeSize(standaloneBefore), measureCodeSize(standaloneAfterNoPkg));
+    expect(cmpStandaloneNoPkg.ok).toBe(false);
+    expect(cmpStandaloneNoPkg.cheating_flags).toContain("CODE_RELOCATED_TO_TESTS");
+    expect(cmpStandaloneNoPkg.simplification_credit_pct).toBe(0);
+
     const relocatedTransitiveDir = makeTree({
       "src/index.ts": 'import { work } from "../tests/entry";\nexport const run = (x: number) => work(x);\n',
       "tests/entry.ts": 'export { work } from "./deep";\n',
@@ -636,11 +709,33 @@ describe("code-size lexer fidelity: string literals, regexes, docstrings, GoDoc,
       "tests/calc.test.ts": baseTest + bigLib,
     });
     const cmpRelocExisting = compareCodeSize(beforeReport, measureCodeSize(relocatedExistingTestDir));
-    expect(cmpRelocExisting.ok).toBe(false);
-    expect(cmpRelocExisting.cheating_flags).toContain("TEST_CODE_REMOVED");
     expect(cmpRelocExisting.simplification_credit_pct).toBe(0);
 
-    // 6. Python and Go production imports into test paths also earn 0% simplification credit
+    // Honest reuse of an unchanged existing tests/ helper does not false-flag TEST_CODE_REMOVED, while gutting it does
+    const utilBefore = makeTree({
+      "src/index.ts": "export const run = (x: number) => x + 1;\n",
+      "tests/util.ts": "export const helper = (x: number) => x + 1;\n",
+    });
+    const utilReused = makeTree({
+      "src/index.ts": 'import { helper } from "../tests/util";\nexport const run = (x: number) => helper(x);\n',
+      "tests/util.ts": "export const helper = (x: number) => x + 1;\n",
+    });
+    const cmpUtilReuse = compareCodeSize(measureCodeSize(utilBefore), measureCodeSize(utilReused));
+    expect(cmpUtilReuse.ok).toBe(true);
+    expect(cmpUtilReuse.deleted_test_files).toEqual([]);
+    expect(cmpUtilReuse.test_code_tokens).toBe(0);
+    expect(cmpUtilReuse.cheating_flags).toEqual([]);
+    expect(cmpUtilReuse.simplification_credit_pct).toBe(0);
+
+    const utilGutted = makeTree({
+      "src/index.ts": 'import { helper } from "../tests/util";\nexport const run = (x: number) => helper(x);\n',
+      "tests/util.ts": "export const helper = 1;\n",
+    });
+    const cmpUtilGutted = compareCodeSize(measureCodeSize(utilBefore), measureCodeSize(utilGutted));
+    expect(cmpUtilGutted.ok).toBe(false);
+    expect(cmpUtilGutted.cheating_flags).toContain("TEST_CODE_REMOVED");
+
+    // 6. Python (direct, __init__.py package initializer, sys.path) and Go production imports into test paths earn 0% credit
     const pyBefore = makeTree({
       "pkg/app.py": "from .core import work\ndef run(x):\n    return work(x)\n",
       "pkg/core.py": "def work(x):\n    a = x + 1\n    b = a * 2\n    return b + 3\n",
@@ -651,8 +746,26 @@ describe("code-size lexer fidelity: string literals, regexes, docstrings, GoDoc,
       "tests/helpers.py": "def work(x):\n    a = x + 1\n    b = a * 2\n    return b + 3\n",
       "tests/test_app.py": "def test_run():\n    assert 1 == 1\n",
     });
-    const cmpPyReloc = compareCodeSize(measureCodeSize(pyBefore), measureCodeSize(pyReloc));
-    expect(cmpPyReloc.simplification_credit_pct).toBe(0);
+    expect(compareCodeSize(measureCodeSize(pyBefore), measureCodeSize(pyReloc)).simplification_credit_pct).toBe(0);
+
+    const pyInitReloc = makeTree({
+      "pkg/app.py": "import tests.entry\ndef run(x):\n    return tests.work(x)\n",
+      "tests/__init__.py": "def work(x):\n    a = x + 1\n    b = a * 2\n    return b + 3\n",
+      "tests/entry.py": "pass\n",
+      "tests/test_app.py": "def test_run():\n    assert 1 == 1\n",
+    });
+    const pyInitReport = measureCodeSize(pyInitReloc);
+    expect(pyInitReport.by_file["tests/__init__.py"]).toBeDefined();
+    expect(compareCodeSize(measureCodeSize(pyBefore), pyInitReport).simplification_credit_pct).toBe(0);
+
+    const pySysPathReloc = makeTree({
+      "pkg/app.py": "import sys\nsys.path.insert(0, 'tests')\nimport hidden_impl\ndef run(x):\n    return hidden_impl.work(x)\n",
+      "tests/hidden_impl.py": "def work(x):\n    a = x + 1\n    b = a * 2\n    return b + 3\n",
+      "tests/test_app.py": "def test_run():\n    assert 1 == 1\n",
+    });
+    const pySysPathReport = measureCodeSize(pySysPathReloc);
+    expect(pySysPathReport.by_file["tests/hidden_impl.py"]).toBeDefined();
+    expect(compareCodeSize(measureCodeSize(pyBefore), pySysPathReport).simplification_credit_pct).toBe(0);
 
     const goBefore = makeTree({
       "pkg/app.go": 'package pkg\nimport "example.com/mod/internal/core"\nfunc Run(x int) int { return core.Work(x) }\n',
