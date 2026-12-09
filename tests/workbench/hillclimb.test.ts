@@ -2904,17 +2904,18 @@ describe("immutable grader lock verification (gstack-eval-plan verify-grader, R1
     const capDeps = baseDeps(heavyRunner, capErr);
     expect(openLoop(capPath, join(dir, "loops"), capDeps)).toBe(0);
     const capDir = join(dir, "loops", capLoop.skill.name, capLoop.loop_id);
-    // Pre-spend $60 on the overnight budget so only $90 < $96.80 seeding expected remains -> must refuse BEFORE running any step!
+    // Pre-spend $53.20 so exactly $96.80 remains: below the $103.60 sequential admission floor
+    // ($4.40 smoke + 2 x $30.80 prior grids + $37.60 final-grid headroom), so must refuse BEFORE spending anything!
     const preBudgetPath = join(capDir, "hillclimb-budget.json");
     writeFileSync(
       preBudgetPath,
       JSON.stringify({
         schemaVersion: 1,
         capUsd: 150,
-        spentUsd: 60,
+        spentUsd: 53.2,
         activeReservedUsd: 0,
         reservations: {},
-        settledSteps: { "prior-step": 60 },
+        settledSteps: { "prior-step": 53.2 },
         updatedAt: "2026-12-09T00:00:00.000Z",
       }),
     );
@@ -2927,7 +2928,42 @@ describe("immutable grader lock verification (gstack-eval-plan verify-grader, R1
     expect(refused.error).toContain("overnight cap");
     expect(capSteps).toEqual([]);
 
-    // Now pre-spend $35 so $115 >= $96.80 remains; smoke ($18) + none ($44.80) + best ($44.80) = $107.60 spent,
+    // At exactly $103.60 remaining ($46.40 pre-spent) and exact $2.20/session actual spend,
+    // all 4 sequential steps complete without hitting a predictable final-grid CAP_STOP!
+    const exactLoop = mkLoop("hc-opus9-exact-floor");
+    recordApproval(record, {
+      action: "init",
+      item: exactLoop.ledger.item,
+      cap_micros: 300_000_000,
+      quotes: [exactLoop.approval],
+      admission: "warn",
+    });
+    const exactPath = join(dir, "exact-floor.json");
+    writeFileSync(exactPath, JSON.stringify(exactLoop));
+    const exactDeps = baseDeps(makeFakeRunner(2_200_000), []);
+    expect(openLoop(exactPath, join(dir, "loops"), exactDeps)).toBe(0);
+    const exactDir = join(dir, "loops", exactLoop.skill.name, exactLoop.loop_id);
+    writeFileSync(
+      join(exactDir, "hillclimb-budget.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        capUsd: 150,
+        spentUsd: 46.4,
+        activeReservedUsd: 0,
+        reservations: {},
+        settledSteps: { "prior-step": 46.4 },
+        updatedAt: "2026-12-09T00:00:00.000Z",
+      }),
+    );
+    const exactRes = await runHillclimbTry(
+      exactDir,
+      { tryArgs: { skill_sha: BASE_SHA, plan: "noise|floor|keep if delta > noise" }, holdoutLock: split.lock },
+      exactDeps,
+    );
+    expect(exactRes.exit).toBe(0);
+    expect(exactRes.budget!.spentUsd).toBeCloseTo(143.2, 4);
+
+    // Now pre-spend $35 on capDir so $115 >= $103.60 remains; smoke ($18) + none ($44.80) + best ($44.80) = $107.60 spent,
     // leaving $7.40 < $37.60 headroom floor for candidate -> must CAP_STOP BEFORE admitting candidate lease (total <= $150)!
     writeFileSync(
       preBudgetPath,

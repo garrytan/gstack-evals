@@ -69,6 +69,8 @@ export const REPORT_HARNESS_ISSUE_TOOL_SPEC = {
   },
 } as const;
 
+const CREDENTIAL_KEY = String.raw`(?:(?:\\?["'])?[A-Za-z0-9_-]*[_-]|(?:\\?["'])?\b)(?:api[_-]?key|access[_-]?key|secret[_-]?key|private[_-]?key|auth(?:orization)?|token|secret|password|passwd|cookie|session[_-]?id)\b(?:\\?["'])?\s*[:=]\s*`;
+
 const EXTRA_SECRET_PATTERNS: readonly [RegExp, string][] = [
   [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, "[REDACTED_PRIVATE_KEY]"],
   [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*/g, "[REDACTED_PRIVATE_KEY]"],
@@ -78,8 +80,18 @@ const EXTRA_SECRET_PATTERNS: readonly [RegExp, string][] = [
   [/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, "[scrubbed]"],
   [/([a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+):([^/\s@]+)@/gi, "$1[scrubbed]:[scrubbed]@"],
   [
-    /((?:\b|[A-Za-z0-9_]*[_-])(?:api[_-]?key|access[_-]?key|secret[_-]?key|private[_-]?key|auth(?:orization)?|token|secret|password|passwd|cookie|session[_-]?id)\b\s*[:=]\s*["']?)(?:(?:Bearer|Basic|Token)\s+)?([^\s"',;}\]]+)(["']?)/gi,
-    "$1[scrubbed]$3",
+    new RegExp(
+      `(${CREDENTIAL_KEY})(\\\\?["'])(?:(?:Bearer|Basic|Token)\\s+)?(?:(?!\\2)(?:\\\\[^\\n]|[^\\n]))+?(\\2)`,
+      "gi",
+    ),
+    "$1$2[scrubbed]$3",
+  ],
+  [
+    new RegExp(
+      `(${CREDENTIAL_KEY})(?:(?:Bearer|Basic|Token)\\s+)?([^\\s"',;}\\]\\\\]+)`,
+      "gi",
+    ),
+    "$1[scrubbed]",
   ],
 ];
 
@@ -142,9 +154,9 @@ export function redactDiagnosticText(raw: string, opts: RedactOptions): { text: 
   return { text: out, redacted };
 }
 
-/** Canonical dedup form of an issue summary: lowercase alphanumeric tokens separated by single spaces. */
+/** Canonical dedup form of an issue summary: NFKC-normalized lowercase Unicode letter/number tokens separated by single spaces. */
 export function normalizeIssueSummary(summary: string): string {
-  return summary.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+  return summary.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 }
 
 export function issueDedupKey(category: HarnessIssueCategory, normalizedSummary: string): string {
@@ -184,9 +196,11 @@ export interface PrepareHarnessIssueOptions {
 
 export interface HarnessIssueResult {
   accepted: boolean;
+  persisted?: boolean;
   ack: typeof REPORT_HARNESS_ISSUE_ACK;
   record: HarnessIssueRecord | null;
   reason?: string;
+  write_error?: string;
 }
 
 /** Validates, redacts, and normalizes one report_harness_issue tool call without throwing on malformed input. */
@@ -267,17 +281,39 @@ export function diagnosticsPath(runDir: string): string {
   return join(runDir, DIAGNOSTICS_SUBDIR, HARNESS_ISSUES_FILENAME);
 }
 
-/** Appends one sanitized harness issue record to JSONL when valid and always returns the constant non-interactive ack. */
+/** Appends one sanitized harness issue record to JSONL when valid and always returns the constant non-interactive ack without throwing on disk errors. */
 export function appendHarnessIssue(
   logPath: string,
   input: unknown,
   opts: PrepareHarnessIssueOptions = {},
 ): HarnessIssueResult {
   const prepared = prepareHarnessIssue(input, opts);
-  if (!prepared.accepted || !prepared.record) return prepared;
-  mkdirSync(dirname(logPath), { recursive: true });
-  appendFileSync(logPath, JSON.stringify(prepared.record) + "\n", "utf8");
-  return prepared;
+  if (!prepared.accepted || !prepared.record) {
+    return { ...prepared, persisted: false };
+  }
+  try {
+    mkdirSync(dirname(logPath), { recursive: true });
+    appendFileSync(logPath, JSON.stringify(prepared.record) + "\n", "utf8");
+    return { ...prepared, persisted: true };
+  } catch (err) {
+    const code =
+      err && typeof err === "object" && "code" in err && typeof (err as { code?: unknown }).code === "string"
+        ? (err as { code: string }).code
+        : undefined;
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const cleaned = redactDiagnosticText(code ? `${code}: ${rawMsg}` : rawMsg, {
+      maxChars: MAX_META_CHARS,
+      singleLine: true,
+      env: opts.env,
+    });
+    return {
+      accepted: true,
+      persisted: false,
+      ack: REPORT_HARNESS_ISSUE_ACK,
+      record: prepared.record,
+      write_error: cleaned.text || "diagnostic write failed",
+    };
+  }
 }
 
 function isHarnessIssueRecord(value: unknown): value is HarnessIssueRecord {

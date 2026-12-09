@@ -491,5 +491,50 @@ describe("hardening before try 0 (GST-4282)", () => {
     expect(checkLoop(loopConfig()).frozen!.seeding_worst_micros).toBeUndefined();
     expect(codes(loopConfig({ runner: { ...l1, vm_usd_per_hour: 5.5 }, exposure: { kind: "harness", min_rate: 0.5 }, baseline_seeding: "per-arm" }))).toEqual(["E_LOOP_TRY_CAP"]);
   });
+
+  test("review-units.loop.json template starter and every documented multi-model recipe pass checkLoop at $9 allowance", () => {
+    const raw = JSON.parse(readFileSync("src/workbench/templates/review-units.loop.json", "utf8")) as LoopConfig;
+    expect(raw.session_allowance_usd).toBe(9);
+    const fill = (n: number, overrides: Partial<LoopConfig> = {}): LoopConfig => {
+      const tasks = Array.from({ length: n }, (_, i) => "garrytan/gstack#" + (i + 1) + "@1234567890ab");
+      return {
+        ...structuredClone(raw),
+        skill: { ...raw.skill, base_sha: "a".repeat(40) },
+        runner: { ...raw.runner, suite: "s", units: tasks, sources: ["garrytan/gstack=/tmp/g"], evals_sha: "b".repeat(40) } as LoopConfig["runner"],
+        dev_slice: { tasks, task_digests: tasks.map((_, i) => hex(100 + i, 64)) },
+        heldout_slice: { tasks: 4, task_digests: Array.from({ length: 4 }, (_, i) => hex(200 + i, 64)) },
+        grader: { kind: "command", id: "g", argv: ["bun", "g.ts"], sha256: "c".repeat(64) },
+        exposure: { kind: "opened", procedure_pattern: "PROCEDURE", min_rate: 0.5 },
+        approval: { words: "approve", by: "owner", source: "test" },
+        ...overrides,
+      };
+    };
+    const twoModels: LoopConfig["models"] = [
+      { id: "claude-opus-5-5", host: "claude" },
+      { id: "google/gemini-4-neon", host: "claude" },
+    ];
+    const threeModels: LoopConfig["models"] = [...twoModels, { id: "particle-ai/particle-1", host: "claude" }];
+
+    // 1-model starter (16 units, $1, cap $100)
+    expect(checkLoop(fill(16)).problems).toEqual([]);
+    // 2-model combined at per_try_cap_usd $200: 16u @ $1, 16u @ $1.50, 12u @ $2
+    expect(checkLoop(fill(16, { models: twoModels, smoke_session_usd: 1, per_try_cap_usd: 200 })).problems).toEqual([]);
+    expect(checkLoop(fill(16, { models: twoModels, smoke_session_usd: 1.5, per_try_cap_usd: 200 })).problems).toEqual([]);
+    expect(checkLoop(fill(12, { models: twoModels, smoke_session_usd: 2, per_try_cap_usd: 200 })).problems).toEqual([]);
+    // 2-model per-arm 12u @ $3.50 cap $100 -> $266 expected, $336 lease sum
+    const twoPerArm = checkLoop(fill(12, { models: twoModels, smoke_session_usd: 3.5, per_try_cap_usd: 100, baseline_seeding: "per-arm" }));
+    expect(twoPerArm.problems).toEqual([]);
+    expect(twoPerArm.frozen!.seeding_expected_micros).toBe(266_000_000);
+    expect(twoPerArm.frozen!.seeding_worst_micros).toBe(336_000_000);
+    // 3-model per-arm 12u @ $2.20 cap $100 -> $250.80 expected, $354 lease sum; @ $2.50 cap $300 -> $285 expected, $954 lease sum
+    const threeCap100 = checkLoop(fill(12, { models: threeModels, smoke_session_usd: 2.2, per_try_cap_usd: 100, baseline_seeding: "per-arm" }));
+    expect(threeCap100.problems).toEqual([]);
+    expect(threeCap100.frozen!.seeding_expected_micros).toBe(250_800_000);
+    expect(threeCap100.frozen!.seeding_worst_micros).toBe(354_000_000);
+    const threeCap300 = checkLoop(fill(12, { models: threeModels, smoke_session_usd: 2.5, per_try_cap_usd: 300, baseline_seeding: "per-arm" }));
+    expect(threeCap300.problems).toEqual([]);
+    expect(threeCap300.frozen!.seeding_expected_micros).toBe(285_000_000);
+    expect(threeCap300.frozen!.seeding_worst_micros).toBe(954_000_000);
+  });
 });
 

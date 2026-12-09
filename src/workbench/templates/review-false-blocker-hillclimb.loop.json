@@ -90,6 +90,7 @@
       "baseline_seeding_worst_usd": 153,
       "baseline_seeding_capped_usd": 150,
       "baseline_seeding_expected_usd": 96.8,
+      "baseline_seeding_admission_floor_usd": 103.6,
       "steady_state_step_cap_usd": 45,
       "cold_start_expected_plus_one_step_cap_usd": 141.8,
       "warm_cache_max_steps_worst": 3,

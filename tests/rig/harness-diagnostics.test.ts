@@ -220,6 +220,57 @@ describe("report_harness_issue passive diagnostic channel", () => {
     expect(summary.malformed_lines).toBe(2);
     expect(normalizeIssueSummary("  Hello, World! 42  ")).toBe("hello world 42");
   });
+
+  test("redacts quoted JSON and escaped JSON credentials, accepts Unicode summaries, and never throws on unwritable disk", () => {
+    const dir = makeTemp("harness-diag-hardened");
+    const logPath = diagnosticsPath(dir);
+
+    const jsonSecret = appendHarnessIssue(
+      logPath,
+      {
+        category: "tool_failure",
+        summary: 'Response contained {"password":"fixture-password-999","status":"ok"}',
+        details: 'Payload: {"api_key": "Bearer json-tok-777", "cookie": "sid=abc def"} and {\"passwd\":\"escaped-pass-321\"}',
+      },
+      { env: {} },
+    );
+    expect(jsonSecret.accepted).toBe(true);
+    expect(jsonSecret.persisted).toBe(true);
+    expect(jsonSecret.ack).toBe(REPORT_HARNESS_ISSUE_ACK);
+    expect(jsonSecret.record!.redacted).toBe(true);
+    const written = readFileSync(logPath, "utf8");
+    expect(written).not.toContain("fixture-password-999");
+    expect(written).not.toContain("json-tok-777");
+    expect(written).not.toContain("sid=abc def");
+    expect(written).not.toContain("escaped-pass-321");
+    expect(jsonSecret.record!.summary).toContain('"status":"ok"');
+    expect(jsonSecret.record!.summary).toBe('Response contained {"password":"[scrubbed]","status":"ok"}');
+
+    // Non-ASCII / CJK summaries normalize cleanly without being discarded.
+    const cjk1 = appendHarnessIssue(logPath, { category: "sandbox_timeout", summary: "工具超时：数据库连接失败" });
+    const cjk2 = appendHarnessIssue(logPath, { category: "sandbox_timeout", summary: "工具超时 数据库连接失败！" });
+    const jp = appendHarnessIssue(logPath, { category: "tool_failure", summary: "ツールがタイムアウトしました" });
+    expect(cjk1.accepted).toBe(true);
+    expect(cjk1.persisted).toBe(true);
+    expect(cjk1.record!.normalized_summary).toBe("工具超时 数据库连接失败");
+    expect(cjk2.record!.dedup_key).toBe(cjk1.record!.dedup_key);
+    expect(jp.accepted).toBe(true);
+    expect(jp.persisted).toBe(true);
+
+    // Unwritable path (parent is a regular file, not a directory) returns the constant ack without throwing.
+    const blockerFile = join(dir, "not-a-dir");
+    writeFileSync(blockerFile, "file", "utf8");
+    const blocked = appendHarnessIssue(join(blockerFile, "harness-issues.jsonl"), {
+      category: "missing_binary",
+      summary: "rg binary missing in sandbox",
+    });
+    expect(blocked.accepted).toBe(true);
+    expect(blocked.persisted).toBe(false);
+    expect(blocked.ack).toBe(REPORT_HARNESS_ISSUE_ACK);
+    expect(blocked.record).not.toBeNull();
+    expect(typeof blocked.write_error).toBe("string");
+    expect(blocked.write_error!.length).toBeGreaterThan(0);
+  });
 });
 
 describe("opt-in elapsed-time clock formatter (--show-elapsed-clock)", () => {
