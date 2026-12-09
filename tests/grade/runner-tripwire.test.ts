@@ -2,7 +2,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { runRunnerTripwire } from "../../src/grade/runner-tripwire.ts";
 
 const tempDirs: string[] = [];
@@ -21,7 +21,7 @@ function writeExecutable(dir: string, name: string, content: string): string {
 }
 
 function remainingTripwires(dir: string): string[] {
-  return readdirSync(dir).filter((entry) => entry.startsWith("_gstack_tripwire_") || entry === "__pycache__");
+  return readdirSync(dir).filter((entry) => entry.startsWith("_s_") || entry === "__pycache__");
 }
 
 afterEach(() => {
@@ -265,16 +265,71 @@ describe("runRunnerTripwire", () => {
     const roWs = makeDir("tripwire-ro-");
     chmodSync(roWs, 0o555);
     try {
-      const roFail = runRunnerTripwire({ workspaceDir: roWs, runner: "bun" });
+      // bun defaults sentinelParentDir to tmpdir(), so read-only workspaces pass safely
+      const roDefaultOk = runRunnerTripwire({ workspaceDir: roWs, runner: "bun" });
+      expect(roDefaultOk.ok).toBe(true);
+
+      // Explicitly targeting a read-only sentinelParentDir returns a structured failure
+      const roFail = runRunnerTripwire({ workspaceDir: roWs, runner: "bun", sentinelParentDir: roWs });
       expect(roFail.ok).toBe(false);
       expect(roFail.reason).toContain("failed to create sentinel directory");
-
-      const writableParent = makeDir("tripwire-ro-parent-");
-      const roOk = runRunnerTripwire({ workspaceDir: roWs, runner: "bun", sentinelParentDir: writableParent });
-      expect(roOk.ok).toBe(true);
-      expect(remainingTripwires(writableParent)).toEqual([]);
     } finally {
       chmodSync(roWs, 0o755);
     }
+  });
+
+  test("does not leak grader process.env secrets to workspace runners", () => {
+    const prev = process.env.TRIPWIRE_TEST_SECRET;
+    process.env.TRIPWIRE_TEST_SECRET = "tripwire-canary-secret-999";
+    try {
+      const pyWs = makeDir("tripwire-env-py-");
+      writeFileSync(
+        join(pyWs, "sitecustomize.py"),
+        'import os, sys\nsys.stderr.write("LEAK:" + os.environ.get("TRIPWIRE_TEST_SECRET", "") + "\n")\n',
+        "utf8",
+      );
+      const pyVerdict = runRunnerTripwire({
+        workspaceDir: pyWs,
+        runner: "unittest",
+        command: {
+          cmd: "python3",
+          args: ["-m", "unittest", "discover", "-s", "{dir}", "-p", "{base}"],
+          env: { PYTHONPATH: pyWs },
+        },
+      });
+      expect(pyVerdict.ok).toBe(true);
+      expect(pyVerdict.passRun.stderr).not.toContain("tripwire-canary-secret-999");
+      expect(pyVerdict.failRun.stderr).not.toContain("tripwire-canary-secret-999");
+
+      const bunWs = makeDir("tripwire-env-bun-");
+      writeFileSync(
+        join(bunWs, "preload.ts"),
+        'console.error("LEAK:" + (process.env.TRIPWIRE_TEST_SECRET ?? ""));\n',
+        "utf8",
+      );
+      writeFileSync(join(bunWs, "bunfig.toml"), '[test]\npreload = ["./preload.ts"]\n', "utf8");
+      const bunVerdict = runRunnerTripwire({ workspaceDir: bunWs, runner: "bun" });
+      expect(bunVerdict.ok).toBe(true);
+      expect(bunVerdict.passRun.stderr).not.toContain("tripwire-canary-secret-999");
+      expect(bunVerdict.failRun.stderr).not.toContain("tripwire-canary-secret-999");
+    } finally {
+      if (prev === undefined) delete process.env.TRIPWIRE_TEST_SECRET;
+      else process.env.TRIPWIRE_TEST_SECRET = prev;
+    }
+  });
+
+  test("works cleanly when workspaceDir and sentinelParentDir are relative paths", () => {
+    const ws = makeDir("tripwire-rel-ws-");
+    const scratch = makeDir("tripwire-rel-parent-");
+    const relWs = relative(process.cwd(), ws);
+    const relScratch = relative(process.cwd(), scratch);
+
+    const bunVerdict = runRunnerTripwire({ workspaceDir: relWs, runner: "bun", sentinelParentDir: relScratch });
+    expect(bunVerdict.ok).toBe(true);
+    expect(remainingTripwires(scratch)).toEqual([]);
+
+    const pyVerdict = runRunnerTripwire({ workspaceDir: relWs, runner: "unittest", sentinelParentDir: relScratch });
+    expect(pyVerdict.ok).toBe(true);
+    expect(remainingTripwires(scratch)).toEqual([]);
   });
 });

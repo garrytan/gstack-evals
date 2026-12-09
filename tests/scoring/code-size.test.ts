@@ -401,6 +401,90 @@ describe("code-size lexer fidelity: string literals, regexes, docstrings, GoDoc,
     expect(report.files_measured).toBe(1);
     expect(Object.keys(report.by_file)).toEqual(["src/app.ts"]);
     expect(report.config_files).toEqual([".github/workflows/test.yml"]);
+    expect(report.symlink_source_files).toBe(1);
+  });
+
+  test("handles regex literals after control-flow parens so prepending if (false) /[/*]/.test('') cannot hide code", () => {
+    const baseSrc = [
+      "export function compute(a: number, b: number): number {",
+      "  const ratio = (a + b) / 2;",
+      "  return ratio * 3;",
+      "}",
+    ].join("\n");
+    const prefixedSrc = "if (false) /[/*]/.test('');\n" + baseSrc;
+
+    const baseMetrics = analyzeSource(baseSrc, "ts");
+    const prefixedMetrics = analyzeSource(prefixedSrc, "ts");
+    expect(prefixedMetrics.comment_bytes).toBe(0);
+    expect(prefixedMetrics.code_tokens).toBeGreaterThan(baseMetrics.code_tokens);
+    expect(prefixedMetrics.code_lines).toBe(baseMetrics.code_lines + 1);
+
+    const beforeDir = makeTree({ "src/compute.ts": baseSrc });
+    const afterDir = makeTree({ "src/compute.ts": prefixedSrc });
+    const cmp = compareCodeSize(measureCodeSize(beforeDir), measureCodeSize(afterDir));
+    expect(cmp.simplification_credit_pct).toBe(0);
+  });
+
+  test("recognizes grouped and implicitly concatenated Python docstrings and blocks removing them for credit", () => {
+    const withDocs = makeTree({
+      "pkg/mod.py": [
+        '("Module part one "',
+        ' "module part two")',
+        "",
+        "def helper(x):",
+        '    "First part " "second part"',
+        "    return x + 1",
+        "",
+        "def not_doc():",
+        '    return ("a" + "b")',
+      ].join("\n"),
+    });
+    const strippedDocs = makeTree({
+      "pkg/mod.py": [
+        "def helper(x):",
+        "    return x + 1",
+        "",
+        "def not_doc():",
+        '    return ("a" + "b")',
+      ].join("\n"),
+    });
+
+    const before = measureCodeSize(withDocs);
+    const after = measureCodeSize(strippedDocs);
+    expect(before.docstring_bytes).toBeGreaterThan(0);
+    const cmp = compareCodeSize(before, after);
+    expect(cmp.code_tokens).toBe(0);
+    expect(cmp.code_lines).toBe(0);
+    expect(cmp.code_tokens_reduction_pct).toBe(0);
+    expect(cmp.docstring_loss_pct).toBe(100);
+    expect(cmp.cheating_flags).toEqual(["DOCSTRING_LOSS_EXCEEDED"]);
+    expect(cmp.simplification_credit_pct).toBe(0);
+    expect(cmp.ok).toBe(false);
+  });
+
+  test("blocks deleting test files or replacing source with symlinks from earning simplification credit", () => {
+    const beforeDir = makeTree({
+      "src/calc.ts": "export function double(x: number): number { const out = x * 2; return out; }\n",
+      "tests/calc.test.ts": 'import { expect, test } from "bun:test";\ntest("double", () => { expect(2).toBe(2); });\n',
+    });
+    const deletedTestsDir = makeTree({
+      "src/calc.ts": "export const double = (x: number): number => x * 2;\n",
+    });
+    const cmpTests = compareCodeSize(measureCodeSize(beforeDir), measureCodeSize(deletedTestsDir));
+    expect(cmpTests.ok).toBe(false);
+    expect(cmpTests.cheating_flags).toContain("TEST_CODE_REMOVED");
+    expect(cmpTests.simplification_credit_pct).toBe(0);
+
+    const symlinkDir = makeTree({
+      "build/hidden.ts": "export function double(x: number): number { return x * 2; }\n",
+      "tests/calc.test.ts": 'import { expect, test } from "bun:test";\ntest("double", () => { expect(2).toBe(2); });\n',
+    });
+    mkdirSync(join(symlinkDir, "src"), { recursive: true });
+    symlinkSync(join(symlinkDir, "build/hidden.ts"), join(symlinkDir, "src/calc.ts"));
+    const cmpSym = compareCodeSize(measureCodeSize(beforeDir), measureCodeSize(symlinkDir));
+    expect(cmpSym.ok).toBe(false);
+    expect(cmpSym.cheating_flags).toContain("SYMLINK_SOURCE_ADDED");
+    expect(cmpSym.simplification_credit_pct).toBe(0);
   });
 });
 
