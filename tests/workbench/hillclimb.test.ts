@@ -398,10 +398,15 @@ describe("review false-blocker hill-climber template and composed gate", () => {
     const checked = checkLoop(filled);
     expect(checked.problems).toEqual([]);
     expect(checked.frozen!.mdd).toBeLessThan(0.25);
-    // Cold-start try 0 seeding (14 dev * 2 arms * 1 model * $3.50 + $14 reserve = $112) + 1 steady-state try ($35) <= $150 cap.
-    expect(checked.frozen!.seeding_worst_micros).toBe(112_000_000);
-    expect(checked.frozen!.try_worst_micros).toBe(35_000_000);
-    expect(checked.frozen!.seeding_worst_micros! + checked.frozen!.try_worst_micros).toBeLessThanOrEqual(
+    // Opus 5.5 allowance >= $9.00 and try cap >= $45.00: try 0 sequential lease sum is $153 ($18 smoke + 3 x $45),
+    // expected seeding is $96.80, and steady-state try worst case is $45 ($141.80 expected cold-start + 1 step <= $150).
+    expect(template.session_allowance_usd).toBeGreaterThanOrEqual(9);
+    expect(template.per_try_cap_usd).toBeGreaterThanOrEqual(45);
+    expect(checked.frozen!.smoke_micros).toBe(18_000_000);
+    expect(checked.frozen!.seeding_worst_micros).toBe(153_000_000);
+    expect(checked.frozen!.seeding_expected_micros).toBe(96_800_000);
+    expect(checked.frozen!.try_worst_micros).toBe(45_000_000);
+    expect(checked.frozen!.seeding_expected_micros! + checked.frozen!.try_worst_micros).toBeLessThanOrEqual(
       template.hillclimb.overnight_cap_usd * 1_000_000,
     );
 
@@ -410,8 +415,9 @@ describe("review false-blocker hill-climber template and composed gate", () => {
       models: [{ id: "google/gemini-4-neon", host: "claude" }],
     });
     expect(neonChecked.problems).toEqual([]);
-    expect(neonChecked.frozen!.seeding_worst_micros).toBe(112_000_000);
-    expect(neonChecked.frozen!.try_worst_micros).toBe(35_000_000);
+    expect(neonChecked.frozen!.seeding_worst_micros).toBe(153_000_000);
+    expect(neonChecked.frozen!.seeding_expected_micros).toBe(96_800_000);
+    expect(neonChecked.frozen!.try_worst_micros).toBe(45_000_000);
 
     const multiRepoChecked = checkLoop({
       ...filled,
@@ -461,7 +467,7 @@ describe("review false-blocker hill-climber template and composed gate", () => {
         maxP95LatencySpikeRatio: template.hillclimb.revert_policy.max_p95_latency_spike_ratio,
       },
     });
-    expect(stepResult.budgetProjection.remainingUsd).toBe(115);
+    expect(stepResult.budgetProjection.remainingUsd).toBe(105);
     expect(stepResult.decision.action).toBe("keep");
   });
 
@@ -2681,5 +2687,304 @@ describe("immutable grader lock verification (gstack-eval-plan verify-grader, R1
     chmodSync(join(roDir, "injected.ts"), 0o444);
     chmodSync(roDir, 0o555);
     expectGraderLockError(() => bound.verifyBeforeGrade(), /unlisted file/);
+  });
+
+  test("raised Opus 5.5 $9 allowance / $45 try cap hillclimb template opens, runs try 0 and try 1, and clamps sequential try 0 leases strictly within the $150 overnight cap", async () => {
+    const dir = makeTemp("opus-allowance-9-45");
+    const record = join(dir, "record");
+    const templatePath = join(import.meta.dir, "../../src/workbench/templates/review-false-blocker-hillclimb.loop.json");
+    const tpl = JSON.parse(readFileSync(templatePath, "utf8")) as LoopConfig & {
+      hillclimb: Record<string, unknown>;
+    };
+    const units = Array.from({ length: 20 }, (_, i) => "garrytan/gstack#" + (6100 + i) + "@" + sha256("opus9-" + i).slice(0, 12));
+    const split = lockHoldoutSplit(units, { holdoutFraction: 0.3, seed: "opus9-cap45-seed" });
+    const BASE_SHA = "0d0b83de2ab3ce6ee4024495d66f799bc181bc82";
+    const CAND_SHA = "8".repeat(40);
+    const policy = parseHillclimbTemplate({
+      ...tpl,
+      hillclimb: { ...tpl.hillclimb, split_seed: "opus9-cap45-seed", overnight_cap_usd: 150 },
+    });
+
+    const mkLoop = (id: string, overrides: Partial<LoopConfig> = {}) => ({
+      ...tpl,
+      loop_id: id,
+      ledger: { item: "loop-" + id },
+      skill: { ...tpl.skill, base_sha: BASE_SHA },
+      runner: {
+        ...tpl.runner,
+        suite: "review-fb-dev",
+        units: split.devUnitIds,
+        sources: ["garrytan/gstack=/src/gstack"],
+        evals_sha: "d5b84250e17ce35419ae87ac816eb1b4bcf76e5a",
+      } as LoopConfig["runner"],
+      dev_slice: { tasks: split.devUnitIds, task_digests: split.lock.dev_unit_digests },
+      heldout_slice: { tasks: split.lock.holdout_count, task_digests: split.lock.holdout_unit_digests },
+      grader: { kind: "native" as const, id: "native-f1" },
+      exposure: { kind: "opened" as const, procedure_pattern: "PROCEDURE", min_rate: 0.5 },
+      approval: { words: "approve opus 9 allowance loop", by: "Captain", source: "test" },
+      ...overrides,
+      hillclimb: policy,
+    });
+
+    // 1. Refuse a per-arm loop whose seeding_expected_micros exceeds the $150 overnight cap.
+    const tooExpensiveLoop = mkLoop("hc-opus9-too-high", {
+      smoke_session_usd: 3.5,
+      per_try_cap_usd: 60,
+    });
+    recordApproval(record, {
+      action: "init",
+      item: tooExpensiveLoop.ledger.item,
+      cap_micros: 300_000_000,
+      quotes: [tooExpensiveLoop.approval],
+      admission: "warn",
+    });
+    const tooHighPath = join(dir, "too-high.json");
+    writeFileSync(tooHighPath, JSON.stringify(tooExpensiveLoop));
+    const tooHighErr: string[] = [];
+    const baseDeps = (runner: ArmRunner, errOut: string[] = []): LoopDeps => ({
+      record,
+      ledger: join(dir, "ledger.sqlite"),
+      local: () => {
+        throw new Error("no proxy");
+      },
+      root: dir,
+      runner: () => runner,
+      env: STUB_PREFLIGHT_ENV,
+      preflightFetch: mockOkPreflightFetch,
+      preflightSelftest: mockOkPreflightSelftest,
+      out: () => {},
+      err: (s) => errOut.push(s),
+    });
+    const noopRunner: ArmRunner = {
+      kind: "review-units",
+      pins: () => ({
+        fixture_tree: "f",
+        verifier: "v",
+        image_digest: null,
+        recipe: "r",
+        host_version: {},
+        adapter_sha256: "a",
+        isolation: "none",
+        timeout_s: 60,
+        env_values: null,
+        policy: null,
+      }),
+      preflight: () => null,
+      route: (d) => ({ kind: "l1-ledger", ledger: join(d, "l1.jsonl") }),
+      plan: (req) => [["fake", req.dir]],
+      async run() {
+        return [];
+      },
+    };
+    expect(openLoop(tooHighPath, join(dir, "loops"), baseDeps(noopRunner, tooHighErr))).toBe(2);
+    expect(tooHighErr.at(-1)).toContain("E_HILLCLIMB_GUARD");
+
+    // 2. Raised template ($9 allowance / $45 try cap / $153 sequential lease sum / $96.80 expected) opens and runs Try 0 + Try 1.
+    const okLoop = mkLoop("hc-opus9-ok");
+    recordApproval(record, {
+      action: "init",
+      item: okLoop.ledger.item,
+      cap_micros: 150_000_000,
+      quotes: [okLoop.approval],
+      admission: "warn",
+    });
+    const okPath = join(dir, "ok.json");
+    writeFileSync(okPath, JSON.stringify(okLoop));
+    const okErr: string[] = [];
+    const observedLeases: { label: string; reserved: number; allowance: number }[] = [];
+    const makeFakeRunner = (costPerSessionMicros: number): ArmRunner => ({
+      ...noopRunner,
+      async run(req: ArmRequest): Promise<ArmSession[]> {
+        observedLeases.push({
+          label: req.dir.split("/").at(-1)!,
+          reserved: req.lease.reserved_micros,
+          allowance: req.allowance_usd,
+        });
+        mkdirSync(req.dir, { recursive: true });
+        const rows: object[] = [{ kind: "approval", id: "approval", usd_micros: req.lease.reserved_micros }];
+        const sessions: ArmSession[] = [];
+        for (const m of req.models) {
+          for (const a of req.arms) {
+            for (const [idx, task] of req.tasks.entries()) {
+              for (let trial = 1; trial <= req.trials; trial++) {
+                const id = [m.id, a.role, task, trial].join("/");
+                rows.push(
+                  { kind: "reserve", id, usd_micros: costPerSessionMicros },
+                  { kind: "settle", id, usd_micros: costPerSessionMicros },
+                );
+                const transcript = join(req.dir, id.replaceAll("/", "_") + ".txt");
+                writeFileSync(transcript, a.role === "none" ? "plain" : "opened; PROCEDURE ran");
+                const value = a.role === "candidate" && a.sha === CAND_SHA ? (idx < 10 ? 1 : 0) : idx < 3 ? 1 : 0;
+                sessions.push({
+                  model: m.id,
+                  arm: a.role,
+                  task,
+                  trial,
+                  value,
+                  failure: null,
+                  opened: a.role !== "none",
+                  procedure: a.role !== "none",
+                  transcript,
+                  files: [transcript],
+                  cost_usd: costPerSessionMicros / 1_000_000,
+                });
+              }
+            }
+          }
+        }
+        writeFileSync(join(req.dir, "l1.jsonl"), rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+        return sessions;
+      },
+    });
+    const okDeps = baseDeps(makeFakeRunner(1_000_000), okErr);
+    expect(openLoop(okPath, join(dir, "loops"), okDeps)).toBe(0);
+    const okDir = join(dir, "loops", okLoop.skill.name, okLoop.loop_id);
+
+    const dry = await runHillclimbTry(
+      okDir,
+      { tryArgs: { skill_sha: BASE_SHA, plan: "noise|floor|keep if delta > noise", dry_run: true }, holdoutLock: split.lock },
+      okDeps,
+    );
+    expect(dry.exit).toBe(0);
+
+    const t0 = await runHillclimbTry(
+      okDir,
+      { tryArgs: { skill_sha: BASE_SHA, plan: "noise|floor|keep if delta > noise" }, holdoutLock: split.lock },
+      okDeps,
+    );
+    expect(t0.exit).toBe(0);
+    expect(t0.budget!.spentUsd).toBe(44);
+    expect(observedLeases).toEqual([
+      { label: "smoke-claude", reserved: 18_000_000, allowance: 9 },
+      { label: "grid-claude-none", reserved: 45_000_000, allowance: 9 },
+      { label: "grid-claude-best", reserved: 45_000_000, allowance: 9 },
+      { label: "grid-claude-candidate", reserved: 45_000_000, allowance: 9 },
+    ]);
+
+    const t1 = await runHillclimbTry(
+      okDir,
+      {
+        tryArgs: { skill_sha: CAND_SHA, plan: "improve|keep|keep if ci_low > 0" },
+        holdoutLock: split.lock,
+        diffSummary: { files: [{ path: "review/checklist.md", added: 4, deleted: 0 }] },
+        best: { primaryScore: 0.31, recall: 0.33, falseBlockersPerPr: 0.63, meanCostPerPrUsd: 2.9, p95LatencyMs: 60_000 },
+        extractMetrics: () => ({ primaryScore: 0.45, recall: 0.40, falseBlockersPerPr: 0.25, meanCostPerPrUsd: 2.5, p95LatencyMs: 55_000 }),
+      },
+      okDeps,
+    );
+    expect(t1.exit).toBe(0);
+    expect(t1.guarded!.decision.action).toBe("keep");
+    expect(t1.budget!.spentUsd).toBe(59);
+
+    // 3. Even if the underlying ledger item has $300 cap, Try 0's runCapMicros enforces <= $150 fail-closed across sequential steps.
+    const capLoop = mkLoop("hc-opus9-capclamp");
+    recordApproval(record, {
+      action: "init",
+      item: capLoop.ledger.item,
+      cap_micros: 300_000_000,
+      quotes: [capLoop.approval],
+      admission: "warn",
+    });
+    const capPath = join(dir, "capclamp.json");
+    writeFileSync(capPath, JSON.stringify(capLoop));
+    const capSteps: string[] = [];
+    const heavyRunner: ArmRunner = {
+      ...makeFakeRunner(3_200_000),
+      async run(req: ArmRequest): Promise<ArmSession[]> {
+        capSteps.push(req.dir.split("/").at(-1)!);
+        // Smoke spends $18 ($9/session), none spends $44.80, best spends $44.80 -> $107.60 spent, leaving $42.40 >= $37.60 floor;
+        // if smoke spends $18 and none/best spend $45 each -> $108 spent, leaving $42 (clamped lease <= $42, total <= $150!).
+        // Push $45 per grid step + $18 smoke? Actually test overshoot stop: make smoke spend $18 and none+best spend $45 each -> $108 -> clamp candidate to $42.
+        const perSession = req.tasks.length === 1 ? 9_000_000 : 3_200_000;
+        const inner = makeFakeRunner(perSession);
+        return inner.run(req);
+      },
+    };
+    const capErr: string[] = [];
+    const capDeps = baseDeps(heavyRunner, capErr);
+    expect(openLoop(capPath, join(dir, "loops"), capDeps)).toBe(0);
+    const capDir = join(dir, "loops", capLoop.skill.name, capLoop.loop_id);
+    // Pre-spend $53.20 so exactly $96.80 remains: below the $103.60 sequential admission floor
+    // ($4.40 smoke + 2 x $30.80 prior grids + $37.60 final-grid headroom), so must refuse BEFORE spending anything!
+    const preBudgetPath = join(capDir, "hillclimb-budget.json");
+    writeFileSync(
+      preBudgetPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        capUsd: 150,
+        spentUsd: 53.2,
+        activeReservedUsd: 0,
+        reservations: {},
+        settledSteps: { "prior-step": 53.2 },
+        updatedAt: "2026-12-09T00:00:00.000Z",
+      }),
+    );
+    const refused = await runHillclimbTry(
+      capDir,
+      { tryArgs: { skill_sha: BASE_SHA, plan: "noise|floor|keep if delta > noise" }, holdoutLock: split.lock },
+      capDeps,
+    );
+    expect(refused.exit).toBe(2);
+    expect(refused.error).toContain("overnight cap");
+    expect(capSteps).toEqual([]);
+
+    // At exactly $103.60 remaining ($46.40 pre-spent) and exact $2.20/session actual spend,
+    // all 4 sequential steps complete without hitting a predictable final-grid CAP_STOP!
+    const exactLoop = mkLoop("hc-opus9-exact-floor");
+    recordApproval(record, {
+      action: "init",
+      item: exactLoop.ledger.item,
+      cap_micros: 300_000_000,
+      quotes: [exactLoop.approval],
+      admission: "warn",
+    });
+    const exactPath = join(dir, "exact-floor.json");
+    writeFileSync(exactPath, JSON.stringify(exactLoop));
+    const exactDeps = baseDeps(makeFakeRunner(2_200_000), []);
+    expect(openLoop(exactPath, join(dir, "loops"), exactDeps)).toBe(0);
+    const exactDir = join(dir, "loops", exactLoop.skill.name, exactLoop.loop_id);
+    writeFileSync(
+      join(exactDir, "hillclimb-budget.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        capUsd: 150,
+        spentUsd: 46.4,
+        activeReservedUsd: 0,
+        reservations: {},
+        settledSteps: { "prior-step": 46.4 },
+        updatedAt: "2026-12-09T00:00:00.000Z",
+      }),
+    );
+    const exactRes = await runHillclimbTry(
+      exactDir,
+      { tryArgs: { skill_sha: BASE_SHA, plan: "noise|floor|keep if delta > noise" }, holdoutLock: split.lock },
+      exactDeps,
+    );
+    expect(exactRes.exit).toBe(0);
+    expect(exactRes.budget!.spentUsd).toBeCloseTo(143.2, 4);
+
+    // Now pre-spend $35 on capDir so $115 >= $103.60 remains; smoke ($18) + none ($44.80) + best ($44.80) = $107.60 spent,
+    // leaving $7.40 < $37.60 headroom floor for candidate -> must CAP_STOP BEFORE admitting candidate lease (total <= $150)!
+    writeFileSync(
+      preBudgetPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        capUsd: 150,
+        spentUsd: 35,
+        activeReservedUsd: 0,
+        reservations: {},
+        settledSteps: { "prior-step": 35 },
+        updatedAt: "2026-12-09T00:00:00.000Z",
+      }),
+    );
+    const stopped = await runHillclimbTry(
+      capDir,
+      { tryArgs: { skill_sha: BASE_SHA, plan: "noise|floor|keep if delta > noise" }, holdoutLock: split.lock },
+      capDeps,
+    );
+    expect(stopped.exit).toBe(10);
+    expect(capSteps).toEqual(["smoke-claude", "grid-claude-none", "grid-claude-best"]);
+    expect(stopped.budget!.spentUsd).toBeLessThanOrEqual(150);
+    expect(stopped.budget!.activeReservedUsd).toBe(0);
   });
 });
