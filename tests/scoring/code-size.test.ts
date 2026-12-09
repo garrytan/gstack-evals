@@ -401,7 +401,7 @@ describe("code-size lexer fidelity: string literals, regexes, docstrings, GoDoc,
     expect(report.files_measured).toBe(1);
     expect(Object.keys(report.by_file)).toEqual(["src/app.ts"]);
     expect(report.config_files).toEqual([".github/workflows/test.yml"]);
-    expect(report.symlink_source_files).toBe(1);
+    expect(report.symlink_paths).toEqual(["src/link.ts"]);
   });
 
   test("handles regex literals after control-flow parens so prepending if (false) /[/*]/.test('') cannot hide code", () => {
@@ -462,29 +462,132 @@ describe("code-size lexer fidelity: string literals, regexes, docstrings, GoDoc,
     expect(cmp.ok).toBe(false);
   });
 
-  test("blocks deleting test files or replacing source with symlinks from earning simplification credit", () => {
-    const beforeDir = makeTree({
-      "src/calc.ts": "export function double(x: number): number { const out = x * 2; return out; }\n",
-      "tests/calc.test.ts": 'import { expect, test } from "bun:test";\ntest("double", () => { expect(2).toBe(2); });\n',
-    });
-    const deletedTestsDir = makeTree({
-      "src/calc.ts": "export const double = (x: number): number => x * 2;\n",
-    });
-    const cmpTests = compareCodeSize(measureCodeSize(beforeDir), measureCodeSize(deletedTestsDir));
-    expect(cmpTests.ok).toBe(false);
-    expect(cmpTests.cheating_flags).toContain("TEST_CODE_REMOVED");
-    expect(cmpTests.simplification_credit_pct).toBe(0);
+  test("blocks bare CR line-ending comment bypasses across JS/TS, Python, and Go", () => {
+    const jsLf = "// header\nexport function add(a: number, b: number) { return a + b; }\n";
+    const jsCr = jsLf.replace(/\n/g, "\r");
+    const jsCrlf = jsLf.replace(/\n/g, "\r\n");
+    expect(analyzeSource(jsCr, "ts")).toEqual(analyzeSource(jsLf, "ts"));
+    expect(analyzeSource(jsCrlf, "ts")).toEqual(analyzeSource(jsLf, "ts"));
 
-    const symlinkDir = makeTree({
-      "build/hidden.ts": "export function double(x: number): number { return x * 2; }\n",
-      "tests/calc.test.ts": 'import { expect, test } from "bun:test";\ntest("double", () => { expect(2).toBe(2); });\n',
+    const pyLf = "# header\ndef add(a, b):\n    return a + b\n";
+    expect(analyzeSource(pyLf.replace(/\n/g, "\r"), "python")).toEqual(analyzeSource(pyLf, "python"));
+
+    const goLf = "// Package p\npackage p\nfunc Add(a, b int) int { return a + b }\n";
+    expect(analyzeSource(goLf.replace(/\n/g, "\r"), "go")).toEqual(analyzeSource(goLf, "go"));
+
+    const beforeDir = makeTree({ "src/a.ts": jsLf });
+    const afterDir = makeTree({ "src/a.ts": jsCr });
+    const cmp = compareCodeSize(measureCodeSize(beforeDir), measureCodeSize(afterDir));
+    expect(cmp.code_tokens).toBe(0);
+    expect(cmp.code_tokens_reduction_pct).toBe(0);
+    expect(cmp.simplification_credit_pct).toBe(0);
+  });
+
+  test("recognizes grouped GoDoc comments inside type, var, and const blocks", () => {
+    const grouped = [
+      "package demo",
+      "",
+      "type (",
+      "\t// Config holds runtime options.",
+      "\tConfig struct {",
+      "\t\t// internal field comment",
+      "\t\tPort int",
+      "\t}",
+      "\t// Mode selects the strategy.",
+      "\tMode string",
+      ")",
+      "",
+      "const (",
+      "\t// DefaultPort is used when unset.",
+      "\tDefaultPort = 8080",
+      ")",
+    ].join("\n");
+    const stripped = [
+      "package demo",
+      "type ( Config struct { Port int }; Mode string )",
+      "const ( DefaultPort = 8080 )",
+    ].join("\n");
+
+    const m = analyzeSource(grouped, "go");
+    const expectedDoc =
+      Buffer.byteLength("// Config holds runtime options.") +
+      Buffer.byteLength("// Mode selects the strategy.") +
+      Buffer.byteLength("// DefaultPort is used when unset.");
+    expect(m.docstring_bytes).toBe(expectedDoc);
+
+    const cmp = compareCodeSize(
+      measureCodeSize(makeTree({ "pkg/demo.go": grouped })),
+      measureCodeSize(makeTree({ "pkg/demo.go": stripped })),
+    );
+    expect(cmp.ok).toBe(false);
+    expect(cmp.docstring_loss_pct).toBe(100);
+    expect(cmp.cheating_flags).toContain("DOCSTRING_LOSS_EXCEEDED");
+    expect(cmp.simplification_credit_pct).toBe(0);
+  });
+
+  test("blocks deleting test files, relocating source into test paths, and file or directory symlinks", () => {
+    const bigLib = "export function work(x: number): number { const a = x + 1; const b = a * 2; return b + 3; }\n";
+    const beforeDir = makeTree({
+      "src/index.ts": 'import { work } from "./lib";\nexport const run = (x: number) => work(x);\n',
+      "src/lib/core.ts": bigLib,
+      "tests/calc.test.ts": 'import { expect, test } from "bun:test";\ntest("work", () => { expect(1).toBe(1); });\n',
     });
-    mkdirSync(join(symlinkDir, "src"), { recursive: true });
-    symlinkSync(join(symlinkDir, "build/hidden.ts"), join(symlinkDir, "src/calc.ts"));
-    const cmpSym = compareCodeSize(measureCodeSize(beforeDir), measureCodeSize(symlinkDir));
-    expect(cmpSym.ok).toBe(false);
-    expect(cmpSym.cheating_flags).toContain("SYMLINK_SOURCE_ADDED");
-    expect(cmpSym.simplification_credit_pct).toBe(0);
+
+    // 1. Deleting an existing test file (even if another test file is added) trips TEST_CODE_REMOVED
+    const deletedTestsDir = makeTree({
+      "src/index.ts": "export const run = (x: number) => (x + 1) * 2 + 3;\n",
+      "tests/other.test.ts": 'import { expect, test } from "bun:test";\ntest("a", () => { expect(1).toBe(1); expect(2).toBe(2); });\n',
+    });
+    const cmpDel = compareCodeSize(measureCodeSize(beforeDir), measureCodeSize(deletedTestsDir));
+    expect(cmpDel.ok).toBe(false);
+    expect(cmpDel.cheating_flags).toContain("TEST_CODE_REMOVED");
+    expect(cmpDel.simplification_credit_pct).toBe(0);
+    expect(compareCodeSize(measureCodeSize(beforeDir), measureCodeSize(deletedTestsDir), { forbidTestDeletion: false }).ok).toBe(true);
+
+    // 2. Tightening an existing test file without deleting it does NOT false-positive
+    const tightenedDir = makeTree({
+      "src/index.ts": "export const run = (x: number) => (x + 1) * 2 + 3;\n",
+      "tests/calc.test.ts": 'import { expect, test } from "bun:test";\ntest("w", () => expect(1).toBe(1));\n',
+    });
+    const cmpTight = compareCodeSize(measureCodeSize(beforeDir), measureCodeSize(tightenedDir));
+    expect(cmpTight.ok).toBe(true);
+    expect(cmpTight.cheating_flags).toEqual([]);
+    expect(cmpTight.simplification_credit_pct).toBeGreaterThan(0);
+
+    // 3. Relocating source into tests/helpers.ts or src/lib/core.spec.ts earns 0% code reduction
+    const relocatedDir = makeTree({
+      "src/index.ts": 'import { work } from "./lib/core.spec";\nexport const run = (x: number) => work(x);\n',
+      "src/lib/core.spec.ts": bigLib,
+      "tests/calc.test.ts": 'import { expect, test } from "bun:test";\ntest("work", () => { expect(1).toBe(1); });\n',
+    });
+    const cmpReloc = compareCodeSize(measureCodeSize(beforeDir), measureCodeSize(relocatedDir));
+    expect(cmpReloc.code_tokens_reduction_pct).toBe(0);
+    expect(cmpReloc.simplification_credit_pct).toBe(0);
+
+    // 4. Replacing a source directory with a directory symlink into dist/ trips SYMLINK_SOURCE_ADDED
+    const dirSymlinkTree = makeTree({
+      "src/index.ts": 'import { work } from "./lib";\nexport const run = (x: number) => work(x);\n',
+      "dist/lib/core.ts": bigLib,
+      "tests/calc.test.ts": 'import { expect, test } from "bun:test";\ntest("work", () => { expect(1).toBe(1); });\n',
+    });
+    symlinkSync(join(dirSymlinkTree, "dist/lib"), join(dirSymlinkTree, "src/lib"));
+    const cmpDirSym = compareCodeSize(measureCodeSize(beforeDir), measureCodeSize(dirSymlinkTree));
+    expect(cmpDirSym.ok).toBe(false);
+    expect(cmpDirSym.cheating_flags).toContain("SYMLINK_SOURCE_ADDED");
+    expect(cmpDirSym.simplification_credit_pct).toBe(0);
+
+    // 5. Replacing a source file with a file symlink also trips SYMLINK_SOURCE_ADDED
+    const fileSymlinkTree = makeTree({
+      "src/index.ts": 'import { work } from "./lib";\nexport const run = (x: number) => work(x);\n',
+      "build/hidden.ts": bigLib,
+      "tests/calc.test.ts": 'import { expect, test } from "bun:test";\ntest("work", () => { expect(1).toBe(1); });\n',
+    });
+    mkdirSync(join(fileSymlinkTree, "src/lib"), { recursive: true });
+    symlinkSync(join(fileSymlinkTree, "build/hidden.ts"), join(fileSymlinkTree, "src/lib/core.ts"));
+    const cmpFileSym = compareCodeSize(measureCodeSize(beforeDir), measureCodeSize(fileSymlinkTree));
+    expect(cmpFileSym.ok).toBe(false);
+    expect(cmpFileSym.cheating_flags).toContain("SYMLINK_SOURCE_ADDED");
+    expect(cmpFileSym.simplification_credit_pct).toBe(0);
   });
 });
 

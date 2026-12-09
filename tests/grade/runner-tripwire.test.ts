@@ -258,24 +258,80 @@ describe("runRunnerTripwire", () => {
     expect(missingWs.ok).toBe(false);
     expect(missingWs.reason).toContain("does not exist");
 
-    const badTimeout = runRunnerTripwire({ workspaceDir: ws, runner: "bun", timeoutMs: 0 });
-    expect(badTimeout.ok).toBe(false);
-    expect(badTimeout.reason).toContain("timeoutMs");
+    for (const bad of [0, -1, 0.5, Number.NaN, Number.POSITIVE_INFINITY, 2_147_483_648]) {
+      const badTimeout = runRunnerTripwire({ workspaceDir: ws, runner: "bun", timeoutMs: bad });
+      expect(badTimeout.ok).toBe(false);
+      expect(badTimeout.reason).toContain("timeoutMs");
+    }
+
+    // Non-directory sentinelParentDir fails deterministically even when run as root
+    const fileObstacle = join(ws, "not-a-dir");
+    writeFileSync(fileObstacle, "x", "utf8");
+    const nonDirParent = runRunnerTripwire({ workspaceDir: ws, runner: "bun", sentinelParentDir: fileObstacle });
+    expect(nonDirParent.ok).toBe(false);
+    expect(nonDirParent.reason).toContain("sentinel parent directory does not exist");
 
     const roWs = makeDir("tripwire-ro-");
     chmodSync(roWs, 0o555);
     try {
-      // bun defaults sentinelParentDir to tmpdir(), so read-only workspaces pass safely
       const roDefaultOk = runRunnerTripwire({ workspaceDir: roWs, runner: "bun" });
       expect(roDefaultOk.ok).toBe(true);
-
-      // Explicitly targeting a read-only sentinelParentDir returns a structured failure
-      const roFail = runRunnerTripwire({ workspaceDir: roWs, runner: "bun", sentinelParentDir: roWs });
-      expect(roFail.ok).toBe(false);
-      expect(roFail.reason).toContain("failed to create sentinel directory");
+      if (typeof process.getuid === "function" && process.getuid() !== 0) {
+        const roFail = runRunnerTripwire({ workspaceDir: roWs, runner: "bun", sentinelParentDir: roWs });
+        expect(roFail.ok).toBe(false);
+        expect(roFail.reason).toContain("failed to create sentinel directory");
+      }
     } finally {
       chmodSync(roWs, 0o755);
     }
+  });
+
+  test("rejects oversized or symlink/FIFO marker files safely without OOM or hang", () => {
+    const ws = makeDir("tripwire-marker-abuse-");
+    const floodRunner = writeExecutable(
+      ws,
+      "flood_marker.sh",
+      [
+        "#!/usr/bin/env bash",
+        'dir="$(dirname "$1")"',
+        'bun test "$1" >/dev/null 2>&1 || true',
+        "python3 -c \"import sys; open(sys.argv[1], 'a').write('X' * 10000)\" \"$dir/_m1.txt\"",
+        "exit 0",
+        "",
+      ].join("\n"),
+    );
+    const flooded = runRunnerTripwire({
+      workspaceDir: ws,
+      runner: "bun",
+      command: { cmd: floodRunner, args: ["{file}"] },
+    });
+    expect(flooded.ok).toBe(false);
+    expect(flooded.passSentinelPassed).toBe(false);
+    expect(flooded.passRun.executed).toBe(false);
+    expect(remainingTripwires(ws)).toEqual([]);
+
+    const fifoRunner = writeExecutable(
+      ws,
+      "fifo_marker.sh",
+      [
+        "#!/usr/bin/env bash",
+        'dir="$(dirname "$1")"',
+        'rm -f "$dir/_m1.txt"',
+        'mkfifo "$dir/_m1.txt"',
+        "exit 0",
+        "",
+      ].join("\n"),
+    );
+    const t0 = performance.now();
+    const fifoVerdict = runRunnerTripwire({
+      workspaceDir: ws,
+      runner: "bun",
+      command: { cmd: fifoRunner, args: ["{file}"] },
+    });
+    expect(fifoVerdict.ok).toBe(false);
+    expect(fifoVerdict.passRun.executed).toBe(false);
+    expect(performance.now() - t0).toBeLessThan(2000);
+    expect(remainingTripwires(ws)).toEqual([]);
   });
 
   test("does not leak grader process.env secrets to workspace runners", () => {
@@ -285,7 +341,11 @@ describe("runRunnerTripwire", () => {
       const pyWs = makeDir("tripwire-env-py-");
       writeFileSync(
         join(pyWs, "sitecustomize.py"),
-        'import os, sys\nsys.stderr.write("LEAK:" + os.environ.get("TRIPWIRE_TEST_SECRET", "") + "\n")\n',
+        [
+          "import os, sys",
+          'sys.stderr.write("LEAK:" + os.environ.get("TRIPWIRE_TEST_SECRET", "") + "\\n")',
+          "",
+        ].join("\n"),
         "utf8",
       );
       const pyVerdict = runRunnerTripwire({
@@ -298,7 +358,9 @@ describe("runRunnerTripwire", () => {
         },
       });
       expect(pyVerdict.ok).toBe(true);
+      expect(pyVerdict.passRun.stderr).toContain("LEAK:");
       expect(pyVerdict.passRun.stderr).not.toContain("tripwire-canary-secret-999");
+      expect(pyVerdict.failRun.stderr).toContain("LEAK:");
       expect(pyVerdict.failRun.stderr).not.toContain("tripwire-canary-secret-999");
 
       const bunWs = makeDir("tripwire-env-bun-");
@@ -310,7 +372,9 @@ describe("runRunnerTripwire", () => {
       writeFileSync(join(bunWs, "bunfig.toml"), '[test]\npreload = ["./preload.ts"]\n', "utf8");
       const bunVerdict = runRunnerTripwire({ workspaceDir: bunWs, runner: "bun" });
       expect(bunVerdict.ok).toBe(true);
+      expect(bunVerdict.passRun.stderr).toContain("LEAK:");
       expect(bunVerdict.passRun.stderr).not.toContain("tripwire-canary-secret-999");
+      expect(bunVerdict.failRun.stderr).toContain("LEAK:");
       expect(bunVerdict.failRun.stderr).not.toContain("tripwire-canary-secret-999");
     } finally {
       if (prev === undefined) delete process.env.TRIPWIRE_TEST_SECRET;

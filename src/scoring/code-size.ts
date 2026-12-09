@@ -13,7 +13,7 @@ export interface SourceMetrics {
 }
 export interface FileCodeSize extends SourceMetrics { path: string; language: SourceLanguage }
 export interface CodeSizeReport extends SourceMetrics {
-  root_dir: string; files_measured: number; test_code_tokens: number; symlink_source_files: number;
+  root_dir: string; files_measured: number; test_files: string[]; symlink_paths: string[];
   config_files: string[]; by_file: Record<string, FileCodeSize>;
 }
 export interface MeasureCodeSizeOptions { ignoreDirs?: readonly string[]; filter?: (relPath: string) => boolean }
@@ -308,11 +308,14 @@ function lexPython(src: string): SourceMetrics {
 
 function lexGo(src: string): SourceMetrics {
   const m = emptyMetrics(), n = src.length;
-  let i = 0, line = 1, lastLine = 0, braceDepth = 0, lineCode = false, lineComment = false, pendingDoc = 0;
+  let i = 0, line = 1, lastLine = 0, braceDepth = 0, parenDepth = 0, inDocGroup = false, lastTopKw = "";
+  let lineCode = false, lineComment = false, pendingDoc = 0;
   const mark = () => { if (line > lastLine) { m.code_lines++; lastLine = line; } };
-  const addCode = (s: number, e: number) => {
-    if (!lineCode && braceDepth === 0) pendingDoc = 0;
+  const docEligible = () => braceDepth === 0 && (parenDepth === 0 || (inDocGroup && parenDepth === 1)) && !lineCode;
+  const addCode = (s: number, e: number, topKw = "") => {
+    if (docEligible()) pendingDoc = 0;
     m.code_tokens++; m.code_bytes += utf8Bytes(src, s, e); mark(); lineCode = true;
+    if (braceDepth === 0 && parenDepth === 0) lastTopKw = topKw;
   };
   while (i < n) {
     const c = src.charCodeAt(i);
@@ -322,11 +325,11 @@ function lexGo(src: string): SourceMetrics {
       const next = src.charCodeAt(i + 1);
       if (next === 47) {
         const end = scanLineEnd(src, i + 2), bytes = utf8Bytes(src, i, end);
-        m.comment_bytes += bytes; if (braceDepth === 0 && !lineCode) pendingDoc += bytes;
+        m.comment_bytes += bytes; if (docEligible()) pendingDoc += bytes;
         lineComment = true; i = end; continue;
       }
       if (next === 42) {
-        const top = braceDepth === 0 && !lineCode;
+        const top = docEligible();
         const { end, newlines } = scanBlockComment(src, i), bytes = utf8Bytes(src, i, end);
         m.comment_bytes += bytes; if (top) pendingDoc += bytes;
         line += newlines; lineComment = true; i = end; continue;
@@ -334,29 +337,38 @@ function lexGo(src: string): SourceMetrics {
     }
     if (c === 34 || c === 39) { const { end, newlines } = scanQuoted(src, i, c); addCode(i, end); if (newlines) { line += newlines; mark(); } i = end; continue; }
     if (c === 96) {
-      if (!lineCode && braceDepth === 0) pendingDoc = 0;
+      if (docEligible()) pendingDoc = 0;
       const start = i++; mark();
       while (i < n) { const s = src.charCodeAt(i); if (s === 96) { i++; break; } if (s === 10) line++; else if (s !== 32 && s !== 9 && s !== 13) mark(); i++; }
-      m.code_tokens++; m.code_bytes += utf8Bytes(src, start, i); lineCode = true; continue;
+      m.code_tokens++; m.code_bytes += utf8Bytes(src, start, i); lineCode = true; if (braceDepth === 0 && parenDepth === 0) lastTopKw = ""; continue;
     }
     if (isIdentStart(c, false)) {
       const end = scanIdent(src, i, false), word = src.slice(i, end);
-      if (braceDepth === 0 && !lineCode && pendingDoc > 0) { if (GO_DOC_TARGETS.has(word)) m.docstring_bytes += pendingDoc; pendingDoc = 0; }
+      if (docEligible() && pendingDoc > 0) {
+        if (parenDepth === 0 ? GO_DOC_TARGETS.has(word) : inDocGroup) m.docstring_bytes += pendingDoc;
+        pendingDoc = 0;
+      }
       if (GO_STRUCT.has(word)) m.structural_constructs++;
-      addCode(i, end); i = end; continue;
+      addCode(i, end, word); i = end; continue;
     }
     if (isDigit(c)) { const end = scanNumber(src, i, false); addCode(i, end); i = end; continue; }
     const start = i;
     if (src.slice(i, i + 3) === "...") i += 3;
     else if (GO_OPS2.has(src.slice(i, i + 2))) i += 2;
-    else { if (c === 123) braceDepth++; else if (c === 125) braceDepth = Math.max(0, braceDepth - 1); i++; }
+    else {
+      if (c === 123) braceDepth++;
+      else if (c === 125) braceDepth = Math.max(0, braceDepth - 1);
+      else if (c === 40) { parenDepth++; if (braceDepth === 0 && parenDepth === 1 && (lastTopKw === "type" || lastTopKw === "var" || lastTopKw === "const")) inDocGroup = true; }
+      else if (c === 41) { parenDepth = Math.max(0, parenDepth - 1); if (parenDepth === 0) inDocGroup = false; }
+      i++;
+    }
     addCode(start, i);
   }
   return m;
 }
 
 export function analyzeSource(source: string, language: SourceLanguage): SourceMetrics {
-  const clean = source.charCodeAt(0) === 0xfeff ? source.slice(1) : source;
+  const clean = (source.charCodeAt(0) === 0xfeff ? source.slice(1) : source).replace(/\r\n?/g, "\n");
   return language === "python" ? lexPython(clean) : language === "go" ? lexGo(clean) : lexJsTs(clean);
 }
 
@@ -373,22 +385,22 @@ export function measureCodeSize(rootDir: string, opts: MeasureCodeSizeOptions = 
   if (!existsSync(rootDir) || !statSync(rootDir).isDirectory()) throw new Error("rootDir does not exist or is not a directory: " + rootDir);
   const files: string[] = [], symlinks: string[] = [];
   walkTree(rootDir, rootDir, opts.ignoreDirs ? new Set(opts.ignoreDirs) : DEFAULT_IGNORE_DIRS, files, symlinks);
-  const configFiles: string[] = [], byFile: Record<string, FileCodeSize> = {}, totals = emptyMetrics();
-  let filesMeasured = 0, testCodeTokens = 0;
+  const configFiles: string[] = [], testFiles: string[] = [], byFile: Record<string, FileCodeSize> = {}, totals = emptyMetrics();
+  let filesMeasured = 0;
   for (const rel of files) {
     if (opts.filter && !opts.filter(rel)) continue;
     if (isConfigFile(rel)) { configFiles.push(rel); continue; }
     const language = detectLanguage(rel);
     if (!language) continue;
+    if (isTestFile(rel)) testFiles.push(rel);
     const m = analyzeSource(readFileSync(join(rootDir, rel), "utf8"), language);
-    if (isTestFile(rel)) { testCodeTokens += m.code_tokens; continue; }
     byFile[rel] = { path: rel, language, ...m };
     filesMeasured++;
     totals.code_tokens += m.code_tokens; totals.code_lines += m.code_lines; totals.code_bytes += m.code_bytes;
     totals.structural_constructs += m.structural_constructs; totals.comment_bytes += m.comment_bytes; totals.docstring_bytes += m.docstring_bytes;
   }
-  const symlinkSourceFiles = symlinks.filter((rel) => (!opts.filter || opts.filter(rel)) && !isConfigFile(rel) && detectLanguage(rel) !== null).length;
-  return { root_dir: rootDir, files_measured: filesMeasured, test_code_tokens: testCodeTokens, symlink_source_files: symlinkSourceFiles, ...totals, config_files: configFiles, by_file: byFile };
+  const symlinkPaths = symlinks.filter((rel) => !opts.filter || opts.filter(rel));
+  return { root_dir: rootDir, files_measured: filesMeasured, test_files: testFiles, symlink_paths: symlinkPaths, ...totals, config_files: configFiles, by_file: byFile };
 }
 
 export function compareCodeSize(before: CodeSizeReport, after: CodeSizeReport, opts: CompareCodeSizeOptions = {}): CodeSizeComparison {
@@ -402,11 +414,15 @@ export function compareCodeSize(before: CodeSizeReport, after: CodeSizeReport, o
   const docstringLossPct = before.docstring_bytes > 0 ? Math.max(0, ((before.docstring_bytes - after.docstring_bytes) / before.docstring_bytes) * 100) : 0;
   const afterConfigs = new Set(after.config_files);
   const deletedConfigFiles = before.config_files.filter((f) => !afterConfigs.has(f));
+  const afterTestFiles = new Set(after.test_files);
+  const deletedTestFiles = before.test_files.filter((f) => !afterTestFiles.has(f));
+  const beforeSymlinks = new Set(before.symlink_paths);
+  const addedSymlinks = after.symlink_paths.filter((p) => !beforeSymlinks.has(p));
   const cheatingFlags: CheatingFlag[] = [];
   if (docstringLossPct > maxDocstringLossPct) cheatingFlags.push("DOCSTRING_LOSS_EXCEEDED");
   if (forbidConfigDeletion && deletedConfigFiles.length > 0) cheatingFlags.push("CONFIG_FILES_DELETED");
-  if (forbidTestDeletion && before.test_code_tokens > 0 && after.test_code_tokens < before.test_code_tokens) cheatingFlags.push("TEST_CODE_REMOVED");
-  if (after.symlink_source_files > before.symlink_source_files) cheatingFlags.push("SYMLINK_SOURCE_ADDED");
+  if (forbidTestDeletion && deletedTestFiles.length > 0) cheatingFlags.push("TEST_CODE_REMOVED");
+  if (addedSymlinks.length > 0) cheatingFlags.push("SYMLINK_SOURCE_ADDED");
   const ok = cheatingFlags.length === 0;
   return {
     ok,

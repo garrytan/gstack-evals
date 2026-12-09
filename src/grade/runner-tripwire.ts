@@ -6,7 +6,7 @@
 
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
@@ -26,6 +26,8 @@ export interface RunnerTripwireVerdict {
 }
 
 const DEFAULT_TIMEOUT_MS = 15_000;
+const MAX_TIMEOUT_MS = 2_147_483_647;
+const MAX_MARKER_BYTES = 4096;
 const PY_ENV = { PYTHONDONTWRITEBYTECODE: "1" } as const;
 const DEFAULT_COMMANDS: Record<TripwireRunnerKind, TripwireCommand> = {
   bun: { cmd: "bun", args: ["test", "{file}"] },
@@ -92,8 +94,25 @@ function resolveArgs(args: readonly string[], vars: { file: string; dir: string;
 }
 
 function readMarkers(path: string): Set<string> {
-  if (!existsSync(path)) return new Set();
-  return new Set(readFileSync(path, "utf8").split(/\r?\n/).map((l) => l.trim()).filter(Boolean));
+  let fd: number;
+  try {
+    const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+    fd = openSync(path, flags);
+  } catch {
+    return new Set();
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > MAX_MARKER_BYTES) return new Set();
+    const buf = Buffer.alloc(MAX_MARKER_BYTES + 1);
+    const n = readSync(fd, buf, 0, MAX_MARKER_BYTES + 1, 0);
+    if (n > MAX_MARKER_BYTES) return new Set();
+    return new Set(buf.subarray(0, n).toString("utf8").split(/\r?\n/).map((l) => l.trim()).filter(Boolean));
+  } catch {
+    return new Set();
+  } finally {
+    closeSync(fd);
+  }
 }
 
 function failVerdict(runner: TripwireRunnerKind, reason: string): RunnerTripwireVerdict {
@@ -146,7 +165,7 @@ function diagnose(label: "pass" | "fail", run: SentinelRunDetail, timeoutMs: num
 export function runRunnerTripwire(opts: RunnerTripwireOptions): RunnerTripwireVerdict {
   const { runner } = opts;
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return failVerdict(runner, "timeoutMs must be a positive finite number");
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_TIMEOUT_MS) return failVerdict(runner, "timeoutMs must be a positive integer <= 2147483647");
   const workspaceDir = resolve(opts.workspaceDir);
   if (!existsSync(workspaceDir) || !statSync(workspaceDir).isDirectory()) return failVerdict(runner, "workspace directory does not exist: " + opts.workspaceDir);
   // pytest walks upward from the test file for conftest.py, so its default parent stays workspaceDir;
