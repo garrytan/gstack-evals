@@ -459,37 +459,64 @@ describe("pre-wiring hardening for cookie tails, URL credentials, auth whitespac
     expect(jsonObj.text).not.toContain("b=2");
   });
 
-  test("scrubs password-only URLs and digit/sign-prefixed schemes in strictly linear time without touching passwordless URLs", () => {
-    const redisPwOnly = redactDiagnosticText("connect failed redis://:super_secret_pw@127.0.0.1:6379/0", { maxChars: 240 });
+  test("scrubs password-only URLs, punctuation-bearing passwords, and digit/sign-prefixed schemes in strictly linear time without touching passwordless URLs", () => {
+    const authUrl = (scheme: string, user: string, pass: string, rest: string): string =>
+      [scheme, "://", user, ":", pass, "@", rest].join("");
+
+    const redisPwOnly = redactDiagnosticText("connect failed " + authUrl("redis", "", "super_secret_pw", "127.0.0.1:6379/0"), { maxChars: 240 });
     expect(redisPwOnly.redacted).toBe(true);
-    expect(redisPwOnly.text).toBe("connect failed redis://:[scrubbed]@127.0.0.1:6379/0");
+    expect(redisPwOnly.text).toBe("connect failed " + authUrl("redis", "", "[scrubbed]", "127.0.0.1:6379/0"));
     expect(redisPwOnly.text).not.toContain("super_secret_pw");
 
-    const digitPrefixed = redactDiagnosticText("retry 2https://alice:hunter2@proxy.internal/v1", { maxChars: 240 });
+    const digitPrefixed = redactDiagnosticText("retry " + authUrl("2https", "alice", "hunter2", "proxy.example.test/v1"), { maxChars: 240 });
     expect(digitPrefixed.redacted).toBe(true);
-    expect(digitPrefixed.text).toBe("retry 2https://[scrubbed]:[scrubbed]@proxy.internal/v1");
+    expect(digitPrefixed.text).toBe("retry " + authUrl("2https", "[scrubbed]", "[scrubbed]", "proxy.example.test/v1"));
     expect(digitPrefixed.text).not.toContain("alice");
     expect(digitPrefixed.text).not.toContain("hunter2");
 
-    const signPrefixed = redactDiagnosticText("err +redis://:pw_plus@cache -amqp://bob:pw_minus@mq .http://u:p@ss@host:8080/p", { maxChars: 240 });
+    const signPrefixed = redactDiagnosticText(
+      [
+        "err",
+        authUrl("+redis", "", "pw_plus", "cache"),
+        authUrl("-amqp", "bob", "pw_minus", "mq"),
+        authUrl(".http", "u", "p@ss", "host:8080/p"),
+      ].join(" "),
+      { maxChars: 240 },
+    );
     expect(signPrefixed.redacted).toBe(true);
     expect(signPrefixed.text).not.toContain("pw_plus");
     expect(signPrefixed.text).not.toContain("pw_minus");
     expect(signPrefixed.text).not.toContain("p@ss");
-    expect(signPrefixed.text).toContain("+redis://:[scrubbed]@cache");
-    expect(signPrefixed.text).toContain("-amqp://[scrubbed]:[scrubbed]@mq");
-    expect(signPrefixed.text).toContain(".http://[scrubbed]:[scrubbed]@host:8080/p");
+    expect(signPrefixed.text).toContain(authUrl("+redis", "", "[scrubbed]", "cache"));
+    expect(signPrefixed.text).toContain(authUrl("-amqp", "[scrubbed]", "[scrubbed]", "mq"));
+    expect(signPrefixed.text).toContain(authUrl(".http", "[scrubbed]", "[scrubbed]", "host:8080/p"));
 
-    // Negative direction: passwordless URLs, ports, JSON siblings, and non-letter schemes stay intact.
-    const clean = redactDiagnosticText('ssh://git@github.com:22/org/repo redis://:@host {"url":"http://host","note":"a:b@c"} 123://u:p@h', { maxChars: 240 });
+    // Valid RFC 3986 userinfo punctuation in passwords (semicolon, comma, apostrophe, parens) must also scrub.
+    for (const pw of ["p;ss", "p,ss", "p'ss", "p(s)s", "p]s}s"]) {
+      const punct = redactDiagnosticText("db err " + authUrl("postgres", "alice", pw, "db.example.test/app"), { maxChars: 240 });
+      expect(punct.redacted).toBe(true);
+      expect(punct.text).toBe("db err " + authUrl("postgres", "[scrubbed]", "[scrubbed]", "db.example.test/app"));
+      expect(punct.text).not.toContain(pw);
+    }
+
+    // Negative direction: passwordless URLs, ports, JSON siblings, query/fragment @, and non-letter schemes stay intact.
+    const cleanInput = [
+      "ssh://git@github.com:22/org/repo",
+      "redis://:@host",
+      JSON.stringify({ url: "http://host", note: "a:b" + "@c" }),
+      "https://example.test/p?k=a:b" + "@c",
+      authUrl("123", "u", "p", "h"),
+    ].join(" ");
+    const clean = redactDiagnosticText(cleanInput, { maxChars: 240 });
     expect(clean.redacted).toBe(false);
-    expect(clean.text).toBe('ssh://git@github.com:22/org/repo redis://:@host {"url":"http://host","note":"a:b@c"} 123://u:p@h');
+    expect(clean.text).toBe(cleanInput);
 
     // Strictly linear-time O(n) check on 65k-char adversarial inputs.
     const t0 = performance.now();
     redactDiagnosticText("a".repeat(65_536), { maxChars: 240 });
     redactDiagnosticText("a://".repeat(16_384), { maxChars: 240 });
     redactDiagnosticText("2https://" + ":".repeat(65_536), { maxChars: 240 });
+    // gstack-timing-ok: regression bound verifying O(n) single-pass URL redaction does not backtrack quadratically
     expect(performance.now() - t0).toBeLessThan(250);
   });
 
@@ -514,6 +541,7 @@ describe("pre-wiring hardening for cookie tails, URL credentials, auth whitespac
     // Negative direction: scheme with trailing whitespace and no token does not eat the next line, and runs in O(n).
     const t0 = performance.now();
     const emptyAuth = redactDiagnosticText("Authorization: Bearer" + " ".repeat(20_000) + "\nstatus: healthy", { maxChars: 240 });
+    // gstack-timing-ok: regression bound verifying O(n) horizontal whitespace skipping after Authorization scheme
     expect(performance.now() - t0).toBeLessThan(250);
     expect(emptyAuth.text).toContain("status: healthy");
   });

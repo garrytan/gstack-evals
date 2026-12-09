@@ -100,7 +100,7 @@ function isUrlSchemeChar(code: number): boolean {
 
 /**
  * Strictly O(N) single-pass scanner that redacts URL userinfo credentials, including
- * password-only URLs (redis://:pw@host) and schemes preceded by digits or signs (2https://user:pw@host).
+ * password-only authorities, punctuation-bearing passwords, and schemes preceded by digits or signs.
  */
 function redactUrlCredentials(input: string): string {
   const len = input.length;
@@ -143,14 +143,8 @@ function redactUrlCredentials(input: string): string {
         c === "\v" ||
         c === "\f" ||
         c === '"' ||
-        c === "'" ||
         c === "<" ||
-        c === ">" ||
-        c === "," ||
-        c === ";" ||
-        c === ")" ||
-        c === "]" ||
-        c === "}"
+        c === ">"
       ) {
         break;
       }
