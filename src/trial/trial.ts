@@ -10,6 +10,7 @@
 // only when that run passes too. A fail or an error in that run, or a copy that cannot be built, is a fail, never a
 // missing cell.
 import { chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { cpus, totalmem } from "node:os";
 import { dirname, join } from "node:path";
 import type { ReasonCode } from "../errors/codes.ts";
 import { judgeCheck } from "../skill-eval/contract/check.ts";
@@ -22,8 +23,10 @@ import { removeTree, type CleanupOptions } from "./cleanup.ts";
 import { importDelta, PLACEHOLDER, snapshot, type Delta } from "./delta.ts";
 import { DELTA_VAR, EVAL_SUBJECT_ENV, trialEnv, TrialEnvError } from "./env.ts";
 import { dedupeOfferingRows, formatOfferingLine, loadLocalSkillIndex, MAX_SANDBOX_TELEMETRY_BYTES, OFFERING_TELEMETRY_FILE, OfferingIsolationError, parseOfferingTelemetry, prepareArmIndexMount, readSandboxOfferingTelemetry, reconcileOfferingTurns, sanitizeOfferingForCustody, serializeLocalSkillIndex, summarizeOfferingTelemetry, type OfferingConfig, type OfferingSummary } from "./offering.ts";
-import type { AgentSession, ReadOnlyMount, Sandbox, StepResult } from "./sandbox.ts";
+import { DeliverableStageError } from "./reward.ts";
+import { IsolationError, resolveResourceEnvelope, type AgentSession, type ReadOnlyMount, type ResourceEnvelope, type Sandbox, type SeparateDeliverablesOptions, type StepResult } from "./sandbox.ts";
 import { seedStateRoot, type Proactive } from "./state-root.ts";
+import { classifyFailure, type FailureClass, type InfraErrorKind } from "./stop-codes.ts";
 
 /** What a host adapter (U10) or the replay driver reports for one session. */
 export interface AgentOutcome {
@@ -112,6 +115,40 @@ export interface TrialSpec {
   offering?: OfferingConfig;
   /** Optional zstd compression and bounding config applied to trial artifacts at trial close. */
   artifacts?: ArtifactBoundsConfig;
+  /** Optional Docker resource envelope (floor vs bounded spike ceiling) applied to trial steps and agent container. */
+  resources?: ResourceEnvelope;
+  /** Optional Harbor-compatible separate verifier mode staging only declared deliverables for the check step. */
+  separateDeliverables?: SeparateDeliverablesOptions;
+}
+
+export interface TrialProvenance {
+  host_cpus: number;
+  host_memory_mb: number;
+  started_at_utc: string;
+  finished_at_utc: string;
+  resource_floor_mb?: number;
+  resource_ceiling_mb?: number;
+}
+
+/** Builds deterministic host and runtime provenance metadata stamped onto every trial receipt. */
+export function collectTrialProvenance(opts: {
+  startedAtMs: number;
+  finishedAtMs: number;
+  resources?: ResourceEnvelope;
+  hostCpus?: number;
+  hostMemoryMb?: number;
+}): TrialProvenance {
+  const resolved = resolveResourceEnvelope(opts.resources);
+  const hostCpus = opts.hostCpus ?? (cpus().length || 1);
+  const hostMemoryMb = opts.hostMemoryMb ?? Math.floor(totalmem() / (1024 * 1024));
+  return {
+    host_cpus: hostCpus,
+    host_memory_mb: hostMemoryMb,
+    started_at_utc: new Date(opts.startedAtMs).toISOString(),
+    finished_at_utc: new Date(opts.finishedAtMs).toISOString(),
+    ...(resolved?.memoryReservationMb !== undefined ? { resource_floor_mb: resolved.memoryReservationMb } : {}),
+    ...(resolved?.memoryLimitMb !== undefined ? { resource_ceiling_mb: resolved.memoryLimitMb } : {}),
+  };
 }
 
 export interface TrialRun {
@@ -121,6 +158,12 @@ export interface TrialRun {
   dir: string;
   /** Why a tree is still on disk after the trial (CLEANUP_INCOMPLETE), one line per tree; also in trial.json. */
   leftovers: string[];
+  /** Deterministic host and runtime provenance stamped into trial.json. */
+  provenance: TrialProvenance;
+  /** Separates infrastructure errors from scored model failures so infra glitches are never miscounted as zero-scores. */
+  failure_class: FailureClass;
+  /** Specific infrastructure error kind when failure_class is infra_error, else null. */
+  infra_error: InfraErrorKind | null;
   /** Custody-safe offering summary counters derived from offering.jsonl, when offering telemetry was enabled. */
   offering?: OfferingSummary;
   /** Custody-safe artifact size and digest receipt, when artifact compression ran at trial close. */
@@ -194,16 +237,38 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRun> {
   const home = sandbox.homePath(spec.dir);
   const declared = spec.entry?.env ?? [];
   const source = spec.source ?? process.env;
+  const effectiveResources = resolveResourceEnvelope(spec.resources ?? sandbox.resources);
   const logs: Record<string, unknown> = {};
   let offeringSummary: OfferingSummary | undefined;
   let artifactReceipt: TrialArtifacts | ArtifactReceipt | undefined;
   let sandboxTelemetryUpdated = false;
+  let infraDiag: {
+    exit_code?: number | null;
+    timed_out?: boolean;
+    oom_killed?: boolean;
+    stderr?: string;
+    error?: string;
+    sandbox_step?: "setup" | "check" | "agent_container";
+  } | null = null;
   const record: TrialRecord = {
     ...spec.cell, task: task.id, termination: { kind: "completed" }, turns: [], check: null, judge: null, opened: null, files_read: [], asked: [],
     usage: null, cost_micros: null, wall_ms: null, agent_turns: null, loaded_bytes: null, metrics: {},
   };
   const finish = (delta: Delta | null): TrialRun => {
-    record.wall_ms = Date.now() - started;
+    const finished = Date.now();
+    record.wall_ms = finished - started;
+    const provenance = collectTrialProvenance({ startedAtMs: started, finishedAtMs: finished, resources: effectiveResources });
+    const classification = classifyFailure({
+      termination: record.termination,
+      grade: record.check === true ? "pass" : record.check === false ? "fail" : null,
+      exit_code: infraDiag ? infraDiag.exit_code : record.termination.kind === "completed" ? null : record.exit_code,
+      signal: record.termination.kind === "completed" ? null : record.signal,
+      oom_killed: infraDiag ? infraDiag.oom_killed : sandbox.isolation === "docker" ? false : undefined,
+      timed_out: infraDiag?.timed_out,
+      stderr: infraDiag?.stderr,
+      error: infraDiag?.error,
+      sandbox_step: infraDiag?.sandbox_step,
+    });
     if (spec.copyOut) {
       const failures = copyNamed(work, spec.copyOut.name, spec.copyOut.to);
       if (failures.length) logs.copy_out = failures;
@@ -238,6 +303,9 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRun> {
           record,
           delta,
           logs,
+          provenance,
+          failure_class: classification.failure_class,
+          infra_error: classification.infra_error,
           ...(gate ? { gate: gate.gate } : {}),
           ...(offeringSummary ? { offering: offeringSummary } : {}),
           ...(artifactReceipt ? { artifacts: artifactReceipt } : {}),
@@ -251,6 +319,9 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRun> {
       delta,
       dir: spec.dir,
       leftovers,
+      provenance,
+      failure_class: classification.failure_class,
+      infra_error: classification.infra_error,
       ...(offeringSummary ? { offering: offeringSummary } : {}),
       ...(artifactReceipt ? { artifacts: artifactReceipt } : {}),
     };
@@ -260,14 +331,35 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRun> {
     logs.missing = why;
     return finish(null);
   };
+  if (spec.separateDeliverables && sandbox.isolation !== "docker") {
+    throw new IsolationError("separateDeliverables runs under --isolation docker");
+  }
   try {
     if (lstatSync(join(fixtures, DELTA_FILE), { throwIfNoEntry: false })) return missing("E_TASKS_INVALID", "the tasks directory holds " + DELTA_FILE + ", a name the evaluator reserves for the check's copy of delta.json");
     const childEnv = (role: "setup" | "check", state: Record<string, string>) => trialEnv(role, { PATH, HOME: home, LANG: "C.UTF-8", TERM: "dumb", [FIXTURES_VAR]: sandbox.fixturesPath(fixtures), ...state }, declared, source);
     const stateVars = (path: string) => ({ GSTACK_STATE_ROOT: path + "/.gstack-home", GSTACK_HOME: path + "/.gstack-home" });
     if (task.setup !== undefined) {
-      const r = sandbox.step("setup", task.setup, task.id, { work, fixtures, env: childEnv("setup", stateVars(workPath)), timeoutMs });
-      logs.setup = { exitCode: r.exitCode, timedOut: r.timedOut, stderr: tail(r) };
-      if (r.exitCode !== 0) return missing("E_TASKS_INVALID", "setup " + (r.timedOut ? "timed out" : "exited " + r.exitCode) + ": " + tail(r));
+      const r = sandbox.step("setup", task.setup, task.id, { work, fixtures, env: childEnv("setup", stateVars(workPath)), timeoutMs, ...(effectiveResources ? { resources: effectiveResources } : {}) });
+      logs.setup = { exitCode: r.exitCode, timedOut: r.timedOut, ...(r.oomKilled ? { oomKilled: true } : {}), ...(r.cleanupWarning ? { cleanupWarning: r.cleanupWarning } : {}), stderr: tail(r) };
+      if (r.exitCode !== 0) {
+        const setupInfra = r.oomKilled === true || r.oomInspectFailed === true || r.daemonFailed === true;
+        infraDiag = { exit_code: r.exitCode, timed_out: r.timedOut, oom_killed: r.oomKilled, stderr: r.stderr, error: r.error, sandbox_step: "setup" };
+        return missing(
+          setupInfra ? "E_INFRA_FAILURE" : "E_TASKS_INVALID",
+          "setup " +
+            (r.oomKilled
+              ? "was OOM-killed (exit 137)"
+              : r.oomInspectFailed
+                ? "exited 137 and OOM state inspection failed"
+                : r.daemonFailed
+                  ? "failed to start container (docker exit 125)"
+                  : r.timedOut
+                    ? "timed out"
+                    : "exited " + r.exitCode) +
+            ": " +
+            tail(r),
+        );
+      }
     }
     const stateEnv = spec.stateRoot === false ? {} : seedStateRoot(work, workPath, spec.proactive ?? "core", spec.stateConfig, spec.stateFiles, spec.stateProjectFiles);
     const offeringMounts: ReadOnlyMount[] = [...(spec.mounts ?? [])];
@@ -317,9 +409,10 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRun> {
       }
     }
     snapshot(work, baseline);
-    const session = sandbox.agent(task.id, { work, env: trialEnv("agent", { PATH, HOME: home, LANG: "C.UTF-8", TERM: "dumb", [EVAL_SUBJECT_ENV]: "1", ...stateEnv, ...offeringEnv, ...spec.agent.env }, declared, source), network: spec.network ?? null, ...(spec.root ? { root: true } : {}), ...(offeringMounts.length ? { mounts: offeringMounts } : {}) });
-    let outcome: AgentOutcome;
+    const session = sandbox.agent(task.id, { work, env: trialEnv("agent", { PATH, HOME: home, LANG: "C.UTF-8", TERM: "dumb", [EVAL_SUBJECT_ENV]: "1", ...stateEnv, ...offeringEnv, ...spec.agent.env }, declared, source), network: spec.network ?? null, ...(spec.root ? { root: true } : {}), ...(offeringMounts.length ? { mounts: offeringMounts } : {}), ...(effectiveResources ? { resources: effectiveResources } : {}) });
+    let outcome: AgentOutcome | undefined;
     let dockerDiagPath: string | null = null;
+    let agentOomKilled = false;
     try {
       outcome = await spec.agent.run(session, task, timeoutMs);
       if (safeSandboxTelemetryRel && sandbox.isolation === "docker") {
@@ -337,6 +430,11 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRun> {
         }
       }
     } finally {
+      try {
+        agentOomKilled = session.inspectOomKilled?.() ?? false;
+      } catch {
+        agentOomKilled = false;
+      }
       session.stop();
     }
     if (outcome.offering) {
@@ -384,6 +482,18 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRun> {
     }
     if (outcome.artifacts) artifactReceipt = outcome.artifacts;
     Object.assign(record, { turns: outcome.turns, termination: outcome.termination, model_output: outcome.model_output, text_output: outcome.text_output, exit_code: outcome.exit_code, signal: outcome.signal, credited_stall_ms: outcome.credited_stall_ms, session_end: outcome.session_end, opened: outcome.opened, files_read: outcome.files_read, asked: outcome.asked, ...(outcome.unanswered === undefined ? {} : { unanswered: outcome.unanswered }), ...(outcome.provider_stop === undefined ? {} : { provider_stop: outcome.provider_stop }), usage: outcome.usage, cost_micros: outcome.cost_micros, agent_turns: outcome.agent_turns, loaded_bytes: outcome.loaded_bytes });
+    if (agentOomKilled && outcome.exit_code !== 0) {
+      infraDiag = {
+        exit_code: outcome.exit_code ?? 137,
+        oom_killed: true,
+        sandbox_step: "agent_container",
+      };
+      if (outcome.termination.kind === "completed" || outcome.termination.kind === "arm_failure") {
+        record.termination = { kind: "missing", code: "E_INFRA_FAILURE" };
+        logs.missing = "agent container was OOM-killed (Docker OOMKilled)";
+        return finish(null);
+      }
+    }
     if (outcome.termination.kind !== "completed") return finish(null);
     snapshot(baseline, grade);
     const delta = importDelta(baseline, work, grade, spec.entry?.paths);
@@ -399,10 +509,68 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRun> {
       } finally {
         chmodSync(fixtures, mode);
       }
-      const check = (tree: string) => {
+      const check = (tree: string, isBare = false) => {
         const path = sandbox.workPath(tree, task.id);
-        const r = sandbox.step("check", task.check!, task.id, { work: tree, fixtures, env: childEnv("check", { ...stateVars(path), [DELTA_VAR]: sandbox.fixturesPath(fixtures) + "/" + DELTA_FILE }), timeoutMs });
-        return { log: { exitCode: r.exitCode, timedOut: r.timedOut, stderr: tail(r) }, verdict: judgeCheck(r, path) };
+        const separateOpts = spec.separateDeliverables
+          ? isBare
+            ? { deliverables: spec.separateDeliverables.deliverables }
+            : spec.separateDeliverables
+          : undefined;
+        let r: StepResult;
+        try {
+          r = sandbox.step("check", task.check!, task.id, {
+            work: tree,
+            fixtures,
+            env: childEnv("check", { ...stateVars(path), [DELTA_VAR]: sandbox.fixturesPath(fixtures) + "/" + DELTA_FILE }),
+            timeoutMs,
+            ...(effectiveResources ? { resources: effectiveResources } : {}),
+            ...(separateOpts ? { separateDeliverables: separateOpts } : {}),
+          });
+        } catch (error) {
+          if (error instanceof DeliverableStageError) {
+            if (error.causeKind === "submission") {
+              return {
+                raw: null as StepResult | null,
+                oom: false,
+                infraFailure: false,
+                log: { exitCode: null, timedOut: false, stderr: error.message },
+                verdict: { kind: "fail" } as const,
+              };
+            }
+            return {
+              raw: null as StepResult | null,
+              oom: false,
+              infraFailure: true,
+              log: { exitCode: null, timedOut: false, stderr: error.message },
+              verdict: { kind: "error", reason: "deliverable staging config error: " + error.message } as const,
+            };
+          }
+          throw error;
+        }
+        const confirmedOom = r.oomKilled === true;
+        const inspectFailedOom = r.oomInspectFailed === true;
+        const dockerDaemonError = r.daemonFailed === true;
+        const infraFailure = confirmedOom || inspectFailedOom || dockerDaemonError;
+        const verdict = confirmedOom
+          ? ({ kind: "error", reason: "check container was OOM-killed (Docker OOMKilled)" } as const)
+          : inspectFailedOom
+            ? ({ kind: "error", reason: "check exited 137 and Docker OOM state inspection failed" } as const)
+            : dockerDaemonError
+              ? ({ kind: "error", reason: "docker failed to start check container (exit 125)" } as const)
+              : judgeCheck(r, path);
+        return {
+          raw: r,
+          oom: confirmedOom,
+          infraFailure,
+          log: {
+            exitCode: r.exitCode,
+            timedOut: r.timedOut,
+            ...(confirmedOom ? { oomKilled: true } : {}),
+            ...(r.cleanupWarning ? { cleanupWarning: r.cleanupWarning } : {}),
+            stderr: tail(r),
+          },
+          verdict,
+        };
       };
       const placeholders = delta.dropped.map((d) => d.path).filter((p) => existsSync(join(grade, p, PLACEHOLDER)));
       let copyFailure: unknown;
@@ -413,9 +581,18 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRun> {
           copyFailure = error;
         }
       }
-      const first = check(grade);
+      const first = check(grade, false);
       logs.check = first.log;
+      if (first.raw?.staged) logs.staged_deliverables = { artifacts: first.raw.staged.artifacts.length, missing: first.raw.staged.missing, regrade_inputs_sha256: first.raw.staged.regrade_inputs_sha256 };
       if (first.verdict.kind === "error") {
+        infraDiag = {
+          exit_code: first.raw?.exitCode,
+          timed_out: first.raw?.timedOut,
+          oom_killed: first.oom || undefined,
+          stderr: first.raw?.stderr,
+          error: first.raw?.error,
+          sandbox_step: "check",
+        };
         record.termination = { kind: "missing", code: "E_VERIFIER" };
         logs.missing = first.verdict.reason;
         return finish(delta);
@@ -436,8 +613,22 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRun> {
         record.check = false;
         return finish(delta);
       }
-      const second = check(bare);
+      const second = check(bare, true);
       logs.check_bare = second.log;
+      if (second.infraFailure) {
+        infraDiag = {
+          exit_code: second.raw?.exitCode,
+          timed_out: second.raw?.timedOut,
+          oom_killed: second.oom || undefined,
+          stderr: second.raw?.stderr,
+          error: second.raw?.error,
+          sandbox_step: "check",
+        };
+        record.check = null;
+        record.termination = { kind: "missing", code: "E_VERIFIER" };
+        logs.missing = second.verdict.kind === "error" ? second.verdict.reason : "bare check failed due to infrastructure error";
+        return finish(delta);
+      }
       record.check = second.verdict.kind === "pass";
     }
     return finish(delta);

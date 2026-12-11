@@ -187,3 +187,199 @@ export function stopSubcodesLine(counts: StopSubcodeCounts): string | null {
   });
   return kept.length ? "STOP_SUBCODES: " + JSON.stringify(Object.fromEntries(kept)) : null;
 }
+
+export const INFRA_ERROR_KINDS = [
+  "oom_killed",
+  "container_crash",
+  "sandbox_timeout",
+  "network_proxy_error",
+] as const;
+
+export type InfraErrorKind = (typeof INFRA_ERROR_KINDS)[number];
+
+export type FailureClass = "infra_error" | "model_failure" | "none";
+
+const INFRA_KINDS: ReadonlySet<string> = new Set(INFRA_ERROR_KINDS);
+
+export const isInfraErrorKind = (value: unknown): value is InfraErrorKind => typeof value === "string" && INFRA_KINDS.has(value);
+
+export interface FailureClassificationInput {
+  termination?: Termination;
+  outcome_state?: TrialOutcomeState | null;
+  grade?: GradeOutcome | null;
+  exit_code?: number | null;
+  signal?: string | null;
+  /** True when container runtime metadata explicitly reports an OOM kill (for example Docker State.OOMKilled). */
+  oom_killed?: boolean;
+  /** True when the step or container was killed due to a wall-clock timeout. */
+  timed_out?: boolean;
+  /** Diagnostic error string from harness/sandbox execution. */
+  error?: string | null;
+  /** Diagnostic stderr from harness/sandbox execution. */
+  stderr?: string | null;
+  /** Which infrastructure phase produced this outcome, if any. */
+  sandbox_step?: "setup" | "check" | "agent_container" | null;
+}
+
+export interface FailureClassification {
+  failure_class: FailureClass;
+  infra_error: InfraErrorKind | null;
+  /** True only when the trial reflects a scored model failure rather than an infrastructure glitch or unscored stop. */
+  counts_as_model_failure: boolean;
+  reason: string;
+}
+
+const TIMEOUT_CODES: ReadonlySet<ReasonCode> = new Set<ReasonCode>(["E_BACKGROUND_DEADLINE", "TIMEOUTS"]);
+const NETWORK_PROXY_CODES: ReadonlySet<ReasonCode> = new Set<ReasonCode>([
+  "UPSTREAM",
+  "E_REAL_SANDBOX_EGRESS",
+  "E_RM_PROXY_PREFLIGHT",
+  "E_REPLAY_TRANSPORT",
+]);
+const CONTAINER_CRASH_CODES: ReadonlySet<ReasonCode> = new Set<ReasonCode>([
+  "E_INFRA_FAILURE",
+  "E_ISOLATION_UNSAFE",
+  "E_IMAGE_STALE",
+  "E_IMAGE_BUILD",
+  "E_SANDBOX_HYGIENE",
+  "E_REAL_TASK_DOCKER",
+  "E_REAL_SANDBOX_SETUP",
+  "E_UNIT_IMAGE",
+  "E_DISK_LOW",
+]);
+const CREDENTIAL_CODES: ReadonlySet<ReasonCode> = new Set<ReasonCode>(["E_KEY_REJECTED", "E_KEY_MISSING"]);
+const CRASH_EXIT_CODES: ReadonlySet<number> = new Set([125, 134, 135, 139]);
+const CRASH_SIGNALS: ReadonlySet<string> = new Set(["SIGSEGV", "SIGABRT", "SIGBUS"]);
+const NETWORK_PROXY_RE = /ECONNREFUSED|ECONNRESET|EPIPE|EAI_AGAIN|ENOTFOUND|ETIMEDOUT|socket hang up|metering proxy|proxy refused|network unreachable/i;
+const CONTAINER_CRASH_RE = /could not start the agent container|could not seed the agent's RAM-backed home|cannot connect to the docker daemon|oci runtime|no such container|container died|container is not running/i;
+
+/**
+ * Classifies a trial or sandbox step outcome into infra_error, model_failure, or none.
+ * Infrastructure failures (oom_killed, container_crash, sandbox_timeout, network_proxy_error)
+ * are always separated from model_failure so infra glitches are never silently counted as model zero-scores.
+ */
+export function classifyFailure(input: FailureClassificationInput): FailureClassification {
+  const t = input.termination;
+  const diag = [input.error ?? "", input.stderr ?? ""].filter(Boolean).join("\n");
+  const isTimeout =
+    input.timed_out === true ||
+    t?.kind === "timeout" ||
+    input.outcome_state === "incomplete:timeout" ||
+    (t?.kind === "missing" && TIMEOUT_CODES.has(t.code));
+
+  if (input.oom_killed === true) {
+    return { failure_class: "infra_error", infra_error: "oom_killed", counts_as_model_failure: false, reason: "container runtime reported OOMKilled" };
+  }
+  if (!isTimeout && input.exit_code === 137 && input.oom_killed !== false) {
+    return { failure_class: "infra_error", infra_error: "oom_killed", counts_as_model_failure: false, reason: "process exited 137 (SIGKILL / OOM)" };
+  }
+  if (isTimeout) {
+    return { failure_class: "infra_error", infra_error: "sandbox_timeout", counts_as_model_failure: false, reason: "sandbox or session timed out" };
+  }
+
+  const isCredentialError = t?.kind === "credentials_rejected" || (t?.kind === "missing" && CREDENTIAL_CODES.has(t.code));
+  const nonCompletedOrInfraStep = t?.kind !== "completed" || input.sandbox_step != null;
+
+  if (
+    t?.kind === "infra" ||
+    (t?.kind === "missing" && NETWORK_PROXY_CODES.has(t.code)) ||
+    (!isCredentialError && input.outcome_state === "incomplete:provider_error") ||
+    (nonCompletedOrInfraStep && diag.length > 0 && NETWORK_PROXY_RE.test(diag))
+  ) {
+    return { failure_class: "infra_error", infra_error: "network_proxy_error", counts_as_model_failure: false, reason: "network or metering proxy error" };
+  }
+
+  if (
+    (t?.kind === "missing" && CONTAINER_CRASH_CODES.has(t.code)) ||
+    input.outcome_state === "incomplete:sandbox_error" ||
+    (input.sandbox_step === "agent_container" && ((input.exit_code !== undefined && input.exit_code !== null && input.exit_code !== 0) || diag.length > 0)) ||
+    (nonCompletedOrInfraStep && typeof input.exit_code === "number" && CRASH_EXIT_CODES.has(input.exit_code)) ||
+    (typeof input.signal === "string" && CRASH_SIGNALS.has(input.signal)) ||
+    (nonCompletedOrInfraStep && diag.length > 0 && CONTAINER_CRASH_RE.test(diag))
+  ) {
+    return { failure_class: "infra_error", infra_error: "container_crash", counts_as_model_failure: false, reason: "container or sandbox runtime crash" };
+  }
+
+  if (
+    input.outcome_state === "fail" ||
+    t?.kind === "arm_failure" ||
+    ((t === undefined || t.kind === "completed") && input.grade === "fail")
+  ) {
+    return { failure_class: "model_failure", infra_error: null, counts_as_model_failure: true, reason: "completed trial graded fail" };
+  }
+
+  return { failure_class: "none", infra_error: null, counts_as_model_failure: false, reason: "no failure recorded" };
+}
+
+/** Returns the classified InfraErrorKind, or null when the outcome is not an infrastructure failure. */
+export function classifyInfraError(input: FailureClassificationInput): InfraErrorKind | null {
+  return classifyFailure(input).infra_error;
+}
+
+export interface InfraNoiseSummary {
+  total: number;
+  scored_pass: number;
+  scored_fail: number;
+  infra_error_total: number;
+  infra_errors: Partial<Record<InfraErrorKind, number>>;
+  unscored_other: number;
+  /** Fraction of all trials that ended in an infra_error (null when total is 0). */
+  infra_error_rate: number | null;
+  /** Fraction of scored trials (pass + fail, excluding infra_error) that failed (null when no scored trials). */
+  model_failure_rate: number | null;
+}
+
+/**
+ * Aggregates trial records while keeping infra_error counts and rates strictly separate from scored model_failure rates.
+ * A record carrying a valid infra_error is never counted as a scored model pass or fail.
+ */
+export function summarizeInfraNoise(
+  records: Iterable<{ outcome_state?: unknown; infra_error?: unknown; failure_class?: unknown }>,
+): InfraNoiseSummary {
+  let total = 0;
+  let scoredPass = 0;
+  let scoredFail = 0;
+  let infraTotal = 0;
+  let unscoredOther = 0;
+  const infraCounts = new Map<InfraErrorKind, number>();
+
+  for (const r of records) {
+    if (!r || typeof r !== "object") continue;
+    total++;
+    if (isInfraErrorKind(r.infra_error)) {
+      infraTotal++;
+      infraCounts.set(r.infra_error, (infraCounts.get(r.infra_error) ?? 0) + 1);
+      continue;
+    }
+    if (r.failure_class === "infra_error") {
+      infraTotal++;
+      infraCounts.set("container_crash", (infraCounts.get("container_crash") ?? 0) + 1);
+      continue;
+    }
+    if (r.outcome_state === "pass") {
+      scoredPass++;
+    } else if (r.outcome_state === "fail" || r.failure_class === "model_failure") {
+      scoredFail++;
+    } else {
+      unscoredOther++;
+    }
+  }
+
+  const infra_errors: Partial<Record<InfraErrorKind, number>> = {};
+  for (const kind of INFRA_ERROR_KINDS) {
+    const count = infraCounts.get(kind);
+    if (count) infra_errors[kind] = count;
+  }
+  const scoredTotal = scoredPass + scoredFail;
+  return {
+    total,
+    scored_pass: scoredPass,
+    scored_fail: scoredFail,
+    infra_error_total: infraTotal,
+    infra_errors,
+    unscored_other: unscoredOther,
+    infra_error_rate: total > 0 ? infraTotal / total : null,
+    model_failure_rate: scoredTotal > 0 ? scoredFail / scoredTotal : null,
+  };
+}
+

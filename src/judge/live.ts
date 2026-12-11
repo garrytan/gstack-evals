@@ -18,7 +18,8 @@ import type { ReasonCode } from "../errors/codes.ts";
 import { recordStop, type RequireAdmission } from "../runner/ledger/ledger.ts";
 import type { LocalLedger } from "../runner/ledger/local.ts";
 import { priceRequest, reservationMicros } from "../runner/pricing/prices.ts";
-import { MeteringProxy, reconcileJournal } from "../runner/proxy/metering-proxy.ts";
+import { MeteringProxy, reconcileJournal, UPSTREAM_DEADLINE_MS } from "../runner/proxy/metering-proxy.ts";
+import { resolveReasoningBounds, type ResolvedReasoningBounds } from "../runner/reasoning-bounds.ts";
 import { createSpend } from "../runner/spend.ts";
 import { sha256, type PacketSet } from "./packets.ts";
 import { bareModel } from "./roster.ts";
@@ -44,6 +45,10 @@ export interface LiveOptions {
   concurrency: number;
   requireAdmission?: RequireAdmission;
   fetch?: (url: string | URL | Request, init?: RequestInit) => Promise<Response>;
+  /** Optional per-call timeout override in ms (validated against reasoning-model bounds; >=300s for reasoning voters). */
+  callTimeoutMs?: number;
+  /** Explicit test-only escape hatch allowing undersized token caps or <300s timeouts in unit tests. */
+  allowUnsafeTestOverride?: boolean;
   warn: (code: ReasonCode, message: string) => void;
 }
 
@@ -60,19 +65,39 @@ interface Call {
   key: string;
   prompt_sha256: string;
   worst: number;
+  timeoutMs: number;
 }
 
 const cacheFile = (dir: string, key: string) => join(dir, key + ".json");
 
 export async function runLive(o: LiveOptions): Promise<LiveResult> {
   const { receipt, prompts, prefix } = o.packets;
+  const voterBounds = new Map<string, ResolvedReasoningBounds>();
+  for (const voter of receipt.voters) {
+    voterBounds.set(
+      voter,
+      resolveReasoningBounds(voter, {
+        maxOutputTokens: receipt.max_tokens,
+        ...(o.callTimeoutMs !== undefined ? { timeoutMs: o.callTimeoutMs } : {}),
+        ...(o.allowUnsafeTestOverride ? { allowUnsafeTestOverride: true } : {}),
+      }),
+    );
+  }
   const digest = new Map(receipt.items.map((i) => [i.label, i.output_digest]));
   const replies: Record<string, Reply[]> = Object.fromEntries(receipt.voters.map((v) => [v, []]));
   const calls: Call[] = [];
-  for (const voter of receipt.voters)
+  for (const voter of receipt.voters) {
+    const bounds = voterBounds.get(voter)!;
+    const effectiveMaxTokens = bounds.maxOutputTokens;
+    // When callTimeoutMs is not overridden, cover the metering proxy's retry start window plus a full final upstream
+    // attempt (RETRY.elapsed_ms + UPSTREAM_DEADLINE_MS + 60s) so client aborts never cut off a valid in-flight retry.
+    const clientTimeoutMs =
+      o.callTimeoutMs !== undefined
+        ? bounds.timeoutMs
+        : Math.max(bounds.timeoutMs, RETRY.elapsed_ms + UPSTREAM_DEADLINE_MS + 60_000);
     for (const label of receipt.orders[voter]!.order) {
-      const req = panelRequest(voter, prompts[label]!, receipt.max_tokens, receipt.effort, prefix);
-      const key = judgeCacheKey({ output_digest: digest.get(label)!, judge_model: voter, rubric_sha256: receipt.rubric_sha256, effort: receipt.effort, max_tokens: receipt.max_tokens });
+      const req = panelRequest(voter, prompts[label]!, effectiveMaxTokens, receipt.effort, prefix);
+      const key = judgeCacheKey({ output_digest: digest.get(label)!, judge_model: voter, rubric_sha256: receipt.rubric_sha256, effort: receipt.effort, max_tokens: effectiveMaxTokens });
       const prompt_sha256 = sha256(prompts[label]!);
       let stored: Reply | null = null;
       if (o.cacheDir && existsSync(cacheFile(o.cacheDir, key)))
@@ -82,13 +107,15 @@ export async function runLive(o: LiveOptions): Promise<LiveResult> {
           o.warn("E_PANEL_CACHE", "cache entry " + cacheFile(o.cacheDir, key) + " is unreadable, so the call is made: " + (e instanceof Error ? e.message : String(e)));
         }
       if (stored?.prompt_sha256 === prompt_sha256) replies[voter]!.push({ ...stored, label, micros: 0 });
-      else calls.push({ voter, label, ...req, key, prompt_sha256, worst: reservationMicros(priceRequest(req.provider, req.body, receipt.max_tokens, req.route)) });
+      else calls.push({ voter, label, ...req, key, prompt_sha256, worst: reservationMicros(priceRequest(req.provider, req.body, effectiveMaxTokens, req.route)), timeoutMs: clientTimeoutMs });
     }
+  }
   if (!calls.length) {
     writeReplies(o.out, replies);
     return { ok: true, replies, failedRoutes: [], spend: { item: o.item, lease_id: null, reserved_micros: 0, spent_micros: 0, unknown_micros: 0 } };
   }
 
+  const proxyMaxOutputTokens = Math.max(...[...voterBounds.values()].map((b) => b.maxOutputTokens), 1);
   const spend = createSpend({ record: o.record, local: o.local, run_id: o.run_id, ...(o.requireAdmission ? { requireAdmission: o.requireAdmission } : {}), warn: o.warn });
   const worst = Math.ceil(calls.reduce((s, c) => s + c.worst, 0) * RETRY.attempts * WORST_MARGIN);
   const admitted = spend.admit(o.item, worst);
@@ -103,7 +130,7 @@ export async function runLive(o: LiveOptions): Promise<LiveResult> {
   const answered = new Set<string>();
   let proxy: MeteringProxy | null = null;
   try {
-    proxy = new MeteringProxy({ ledger: o.local, leaseId: lease.lease_id, host: "127.0.0.1", managementSocket: join(tmpdir(), "panel-" + randomBytes(6).toString("hex") + ".sock"), managementToken: randomBytes(24).toString("hex"), journal, retry: RETRY, env: o.env, maxOutputTokens: receipt.max_tokens, ...(o.fetch ? { fetch: o.fetch as never } : {}) });
+    proxy = new MeteringProxy({ ledger: o.local, leaseId: lease.lease_id, host: "127.0.0.1", managementSocket: join(tmpdir(), "panel-" + randomBytes(6).toString("hex") + ".sock"), managementToken: randomBytes(24).toString("hex"), journal, retry: RETRY, env: o.env, maxOutputTokens: proxyMaxOutputTokens, ...(o.fetch ? { fetch: o.fetch as never } : {}) });
     proxy.start();
     const p = proxy;
     let next = 0;
@@ -189,13 +216,16 @@ export async function runLive(o: LiveOptions): Promise<LiveResult> {
     const b = p.bind({ cell: { run_id: o.run_id, arm: "panel", task: c.label, model: api, trial: 1, attempt: 1 }, models: [c.provider + ":" + api], allowance_micros: allowance });
     let status: number | null = null;
     let text = "";
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(new Error("judge call timed out after " + c.timeoutMs + "ms")), c.timeoutMs);
     try {
-      const res = await fetch("http://127.0.0.1:" + p.port + "/" + b.slot + "/" + c.provider + c.route, { method: "POST", headers: { authorization: "Bearer " + b.token, "content-type": "application/json", "anthropic-version": "2023-06-01" }, body: JSON.stringify(c.body), timeout: false } as RequestInit);
+      const res = await fetch("http://127.0.0.1:" + p.port + "/" + b.slot + "/" + c.provider + c.route, { method: "POST", headers: { authorization: "Bearer " + b.token, "content-type": "application/json", "anthropic-version": "2023-06-01" }, body: JSON.stringify(c.body), signal: ac.signal, timeout: false } as RequestInit);
       status = res.status;
       text = await res.text();
     } catch (e) {
       text = e instanceof Error ? e.message : String(e);
     } finally {
+      clearTimeout(timer);
       await p.finalize(b.meter_id);
       p.unbind(b.slot);
     }

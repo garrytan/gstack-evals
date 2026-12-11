@@ -45,6 +45,6 @@ All gate thresholds use exact integer (`BigInt`) rational arithmetic so boundary
 
 - `roster.ts`: core roster, backup independent-family roster, family normalization, `seatVoters`, `WEIGHTING_SCHEME`, and `voterWeights`.
 - `packets.ts`: manifest validation, blinding, random-byte label minting, seeded shuffling, and `receipt.json` writing.
-- `live.ts`: metered live provider calls on one spend lease, reply caching keyed by output digest, voter, rubric, effort and token cap (reused only for the same blinded prompt), and route-failure fallback detection.
+- `live.ts`: metered live provider calls on one spend lease, reply caching keyed by output digest, voter, rubric, effort and effective token cap (reused only for the same blinded prompt), per-voter reasoning-model bounds from `src/runner/reasoning-bounds.ts` (reasoning voters need a call timeout of at least 300 s and a token cap of at least 1,025, and `--max-tokens` above 24,576 clamped to 24,576 for Gemini 4 Neon and Carbon), and route-failure fallback detection.
 - `score.ts`: reply classification, `familyWeightedMajority`, exact `cohenKappa`, `cohenKappaCi95`, gate checks, `scorePanel`, and `judgeCheckBlock`.
 - `cli.ts`: `gstack-evals panel check`, `packets`, and `score` commands, `--exclude-family` flag handling, exclusive `--out` claiming, and durable `run.json` state.
