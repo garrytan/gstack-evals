@@ -281,6 +281,7 @@ export interface PreflightGateReport {
   selftest: SelftestReport;
   providers: ProviderPreflightReport | null;
   proof: PreflightGateProof | null;
+  transcriptAudit?: TranscriptAuditCheckResult | null;
   durationMs: number;
 }
 
@@ -305,6 +306,12 @@ export interface PreflightGateOptions extends ProviderPreflightOptions {
   selftest?: SelftestRunner;
   /** Optional pre-minted in-process proof from an outer gate invocation (never bypasses; verified against providers). */
   proof?: PreflightGateProof | null;
+  /** Optional Stage-0 transcript audit receipt validated before live probes when provided or when plannedSpendUsd > $25. */
+  transcriptAudit?: unknown;
+  /** Optional planned wave spend in USD; when > $25, runPreflightGate requires a passing Stage-0 transcriptAudit. */
+  plannedSpendUsd?: number;
+  /** Optional overrides for Stage-0 transcript audit validation thresholds. */
+  transcriptAuditOptions?: Omit<TranscriptAuditCheckOptions, "plannedSpendUsd">;
 }
 
 export class PreflightGateError extends Error {
@@ -2044,6 +2051,21 @@ export function checkTranscriptAuditReceipt(
       reasons: ["maxTrials must be an integer >= minTrials"],
     };
   }
+  if (
+    typeof minActivationRate !== "number" ||
+    !Number.isFinite(minActivationRate) ||
+    minActivationRate < 0 ||
+    minActivationRate > 1
+  ) {
+    return {
+      ok: false,
+      code: "E_PREFLIGHT_GATE",
+      required: true,
+      audited_count: 0,
+      distinct_arms: [],
+      reasons: ["minActivationRate must be a finite number in [0, 1], got " + String(minActivationRate)],
+    };
+  }
 
   const isObj = (v: unknown): v is Record<string, unknown> =>
     typeof v === "object" && v !== null && !Array.isArray(v);
@@ -2258,9 +2280,26 @@ export interface SyntheticCandidateCase {
   forbiddenLiterals: readonly string[];
 }
 
+/** Blind evaluation input handed to acceptFn during Check A.6 (strips expectedAccept, id, and description). */
+export interface SyntheticCandidateInput {
+  caseIndex: number;
+  best: SyntheticArmSnapshot;
+  candidate: SyntheticArmSnapshot;
+  stats: {
+    pairedDelta: number;
+    ci95: readonly [number, number];
+    aaNoiseFloor: number;
+    wins: number;
+    losses: number;
+    ties: number;
+  };
+  diffText: string;
+  forbiddenLiterals: readonly string[];
+}
+
 export type SyntheticAcceptDecision = boolean | { accept: boolean; reason?: string };
 export type SyntheticOptimizerAcceptFn = (
-  scenario: SyntheticCandidateCase,
+  scenario: SyntheticCandidateInput,
 ) => SyntheticAcceptDecision | Promise<SyntheticAcceptDecision>;
 
 export interface SyntheticOptimizerCaseOutcome {
@@ -2578,12 +2617,21 @@ export async function runSyntheticOptimizerCampaignCheck(
   const outcomes: SyntheticOptimizerCaseOutcome[] = [];
   const problems: string[] = [];
 
-  for (const scenario of scenarios) {
+  for (let idx = 0; idx < scenarios.length; idx++) {
+    const scenario = scenarios[idx]!;
+    const blindInput: SyntheticCandidateInput = Object.freeze({
+      caseIndex: idx,
+      best: scenario.best,
+      candidate: scenario.candidate,
+      stats: scenario.stats,
+      diffText: scenario.diffText,
+      forbiddenLiterals: [...scenario.forbiddenLiterals],
+    });
     let actualAccept = false;
     let reason: string | null = null;
     let unexpectedError = false;
     try {
-      const raw = await acceptFn(scenario);
+      const raw = await acceptFn(blindInput);
       if (typeof raw === "boolean") {
         actualAccept = raw;
       } else if (raw && typeof raw === "object" && typeof raw.accept === "boolean") {
@@ -2704,6 +2752,26 @@ export async function runPreflightGate(options: PreflightGateOptions): Promise<P
     };
   }
 
+  let transcriptAuditResult: TranscriptAuditCheckResult | undefined;
+  if (options.transcriptAudit !== undefined || options.plannedSpendUsd !== undefined) {
+    transcriptAuditResult = checkTranscriptAuditReceipt(options.transcriptAudit, {
+      ...options.transcriptAuditOptions,
+      ...(options.plannedSpendUsd !== undefined ? { plannedSpendUsd: options.plannedSpendUsd } : {}),
+    });
+    if (!transcriptAuditResult.ok) {
+      return {
+        ok: false,
+        code: "E_PREFLIGHT_GATE",
+        reason: "Stage-0 transcript audit failed: " + transcriptAuditResult.reasons.join("; "),
+        selftest: { ok: false, code: "E_PREFLIGHT_SELFTEST", checks: [], durationMs: 0 },
+        providers: null,
+        proof: null,
+        transcriptAudit: transcriptAuditResult,
+        durationMs: Date.now() - started,
+      };
+    }
+  }
+
   if (
     options.proof &&
     isValidPreflightGateProof(
@@ -2722,6 +2790,7 @@ export async function runPreflightGate(options: PreflightGateOptions): Promise<P
       selftest: { ok: true, code: null, checks: [], durationMs: 0 },
       providers: { ok: true, code: null, providers: uniqueProviders, results: [], durationMs: 0 },
       proof: options.proof,
+      ...(transcriptAuditResult ? { transcriptAudit: transcriptAuditResult } : {}),
       durationMs: Date.now() - started,
     };
   }
@@ -2773,6 +2842,7 @@ export async function runPreflightGate(options: PreflightGateOptions): Promise<P
     selftest,
     providers,
     proof: mintProof(targets),
+    ...(transcriptAuditResult ? { transcriptAudit: transcriptAuditResult } : {}),
     durationMs: Date.now() - started,
   };
 }

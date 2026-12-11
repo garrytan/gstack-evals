@@ -57,15 +57,17 @@ export interface ProcessAxis {
 }
 
 export interface StyleHygieneAxis {
-  clean: boolean;
+  /** True when all hygiene checks passed, false on violation, or null when unobserved (e.g. infra failure). */
+  clean: boolean | null;
   dropped_paths_count: number;
   unanswered_questions: number;
   must_not_violations: number;
   leaked_temp_files: number;
   protected_edits: number;
-  deliverable_paths_clean: boolean;
-  /** Fraction of hygiene checks satisfied in [0, 1]. */
-  score: number;
+  /** Deliverable path cleanliness, or null when unobserved. */
+  deliverable_paths_clean: boolean | null;
+  /** Fraction of hygiene checks satisfied in [0, 1], or null when unobserved. */
+  score: number | null;
 }
 
 export interface EfficiencyAxis {
@@ -197,11 +199,14 @@ export function scoreTrialAxes(
 
   const submissionExists =
     record.turns.some((t) => t.trim().length > 0) ||
-    record.model_output === true ||
-    record.check !== null;
+    record.model_output === true;
 
   const buildOk: boolean | null =
-    options.build_ok !== undefined ? options.build_ok : task.check ? record.check : null;
+    options.build_ok !== undefined
+      ? options.build_ok
+      : submissionExists && task.check
+        ? record.check
+        : null;
 
   const outcome: OutcomeAxis = {
     pass,
@@ -246,24 +251,43 @@ export function scoreTrialAxes(
   const unansweredQuestions = record.unanswered ?? 0;
   const leakedTempFiles = options.hygiene_signals?.leaked_temp_files?.length ?? 0;
   const protectedEdits = options.hygiene_signals?.protected_edits?.length ?? 0;
-  const deliverablePathsClean = options.hygiene_signals?.deliverable_paths_clean ?? true;
-  const hygieneChecks = [
-    droppedPathsCount === 0,
-    unansweredQuestions === 0,
-    mustNotViolations === 0,
-    leakedTempFiles === 0 && protectedEdits === 0 && deliverablePathsClean,
-  ];
-  const hygienePassed = hygieneChecks.filter(Boolean).length;
-  const styleHygiene: StyleHygieneAxis = {
-    clean: hygienePassed === hygieneChecks.length,
-    dropped_paths_count: droppedPathsCount,
-    unanswered_questions: unansweredQuestions,
-    must_not_violations: mustNotViolations,
-    leaked_temp_files: leakedTempFiles,
-    protected_edits: protectedEdits,
-    deliverable_paths_clean: deliverablePathsClean,
-    score: hygienePassed / hygieneChecks.length,
-  };
+  const hygieneObserved =
+    record.termination.kind !== "infra" &&
+    (scored || submissionExists || options.hygiene_signals !== undefined);
+  const deliverablePathsClean: boolean | null = hygieneObserved
+    ? (options.hygiene_signals?.deliverable_paths_clean ?? true)
+    : null;
+  let styleHygiene: StyleHygieneAxis;
+  if (!hygieneObserved) {
+    styleHygiene = {
+      clean: null,
+      dropped_paths_count: droppedPathsCount,
+      unanswered_questions: unansweredQuestions,
+      must_not_violations: mustNotViolations,
+      leaked_temp_files: leakedTempFiles,
+      protected_edits: protectedEdits,
+      deliverable_paths_clean: null,
+      score: null,
+    };
+  } else {
+    const hygieneChecks = [
+      droppedPathsCount === 0,
+      unansweredQuestions === 0,
+      mustNotViolations === 0,
+      leakedTempFiles === 0 && protectedEdits === 0 && deliverablePathsClean === true,
+    ];
+    const hygienePassed = hygieneChecks.filter(Boolean).length;
+    styleHygiene = {
+      clean: hygienePassed === hygieneChecks.length,
+      dropped_paths_count: droppedPathsCount,
+      unanswered_questions: unansweredQuestions,
+      must_not_violations: mustNotViolations,
+      leaked_temp_files: leakedTempFiles,
+      protected_edits: protectedEdits,
+      deliverable_paths_clean: deliverablePathsClean,
+      score: hygienePassed / hygieneChecks.length,
+    };
+  }
 
   const usage = record.usage;
   const totalTokens = usage

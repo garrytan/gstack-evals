@@ -31,6 +31,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {
   assertPreflightGate,
+  checkTranscriptAuditReceipt,
   PreflightGateError,
   resolvePreflightTargets,
   shouldEnforcePreflightGate,
@@ -1171,7 +1172,19 @@ export function evaluateHillclimbStep(input: EvaluatedHillclimbStepInput): Evalu
     requireKnownDevUnits: input.requireKnownDevUnits ?? true,
   });
   const diff = checkSingleKnobDiff(input.diffSummary, input.diffPolicy);
-  if (input.diffText !== undefined && input.forbiddenLiterals && input.forbiddenLiterals.length > 0) {
+  if (input.forbiddenLiterals && input.forbiddenLiterals.length > 0) {
+    if (typeof input.diffText !== "string") {
+      throw new HillclimbGuardError(
+        "forbiddenLiterals requires diffText to run the pre-eval literal leakage screen (fail-closed)",
+      );
+    }
+    if (input.diffText.trim().length === 0 && diff.changedLines > 0) {
+      throw new HillclimbGuardError(
+        "diffText is empty while diffSummary reports " +
+          diff.changedLines +
+          " changed line(s); refusing to skip literal leakage screen",
+      );
+    }
     assertNoTaskLiteralLeakage(input.diffText, input.forbiddenLiterals);
   }
   const trajectory =
@@ -1179,9 +1192,7 @@ export function evaluateHillclimbStep(input: EvaluatedHillclimbStepInput): Evalu
       ? scoreTrajectory(input.trajectoryCheckpoints)
       : input.candidate.trajectory;
   const candidate =
-    trajectory !== undefined && input.candidate.trajectory === undefined
-      ? { ...input.candidate, trajectory }
-      : input.candidate;
+    trajectory !== undefined ? { ...input.candidate, trajectory } : input.candidate;
   const decision = decideHillclimbStep(candidate, input.best, input.decisionPolicy);
   return {
     budgetProjection,
@@ -1244,6 +1255,7 @@ export interface HillclimbTemplatePolicy {
     min_false_blocker_drop: number;
     max_cost_spike_ratio: number;
     max_p95_latency_spike_ratio: number;
+    max_regressive_flips?: number;
   };
 }
 
@@ -1264,6 +1276,9 @@ export function toDecisionPolicy(policy: HillclimbTemplatePolicy): HillclimbDeci
     minFalseBlockerDrop: policy.revert_policy.min_false_blocker_drop,
     maxCostSpikeRatio: policy.revert_policy.max_cost_spike_ratio,
     maxP95LatencySpikeRatio: policy.revert_policy.max_p95_latency_spike_ratio,
+    ...(policy.revert_policy.max_regressive_flips !== undefined
+      ? { maxRegressiveFlips: policy.revert_policy.max_regressive_flips }
+      : {}),
   };
 }
 
@@ -1334,6 +1349,9 @@ export function parseHillclimbTemplate(raw: unknown): HillclimbTemplatePolicy {
     minFalseBlockerDrop: rp.min_false_blocker_drop as number,
     maxCostSpikeRatio: rp.max_cost_spike_ratio as number,
     maxP95LatencySpikeRatio: rp.max_p95_latency_spike_ratio as number,
+    ...(rp.max_regressive_flips !== undefined
+      ? { maxRegressiveFlips: rp.max_regressive_flips as number }
+      : {}),
   });
   const graderLock = hc.grader_lock !== undefined ? parseGraderLockConfig(hc.grader_lock) : undefined;
 
@@ -1356,6 +1374,9 @@ export function parseHillclimbTemplate(raw: unknown): HillclimbTemplatePolicy {
       min_false_blocker_drop: validatedRevert.minFalseBlockerDrop,
       max_cost_spike_ratio: validatedRevert.maxCostSpikeRatio,
       max_p95_latency_spike_ratio: validatedRevert.maxP95LatencySpikeRatio,
+      ...(validatedRevert.maxRegressiveFlips !== undefined
+        ? { max_regressive_flips: validatedRevert.maxRegressiveFlips }
+        : {}),
     },
   };
 }
@@ -2304,6 +2325,10 @@ export interface GuardedHillclimbStepInput {
   preflightSelftest?: SelftestRunner;
   /** In-process proof minted by an outer runPreflightGate() call to prevent duplicate live probes. */
   preflightProof?: PreflightGateProof | null;
+  /** Optional Stage-0 transcript audit receipt validated before spending when provided or required. */
+  transcriptAudit?: unknown;
+  /** Optional flag requiring a valid Stage-0 transcript audit receipt before spending. */
+  requireTranscriptAudit?: boolean;
   /** Optional callback invoked immediately after the pre-fleet gate passes. */
   onPreflightGatePassed?: (report: PreflightGateReport) => void;
   execute: () =>
@@ -2347,7 +2372,19 @@ export async function runGuardedHillclimbStep(input: GuardedHillclimbStepInput):
     );
   }
   const diff = checkSingleKnobDiff(input.diffSummary, toSingleKnobOptions(input.templatePolicy));
-  if (input.diffText !== undefined && input.forbiddenLiterals && input.forbiddenLiterals.length > 0) {
+  if (input.forbiddenLiterals && input.forbiddenLiterals.length > 0) {
+    if (typeof input.diffText !== "string") {
+      throw new HillclimbGuardError(
+        "forbiddenLiterals requires diffText to run the pre-eval literal leakage screen (fail-closed)",
+      );
+    }
+    if (input.diffText.trim().length === 0 && diff.changedLines > 0) {
+      throw new HillclimbGuardError(
+        "diffText is empty while diffSummary reports " +
+          diff.changedLines +
+          " changed line(s); refusing to skip literal leakage screen",
+      );
+    }
     assertNoTaskLiteralLeakage(input.diffText, input.forbiddenLiterals);
   }
 
@@ -2365,6 +2402,24 @@ export async function runGuardedHillclimbStep(input: GuardedHillclimbStepInput):
     input.budgetCapUsd ?? 0,
     input.stepBudget.worstCaseUsd + (input.stepBudget.reserveUsd ?? 0),
   );
+  if (input.transcriptAudit !== undefined || input.requireTranscriptAudit === true) {
+    const auditCheck = checkTranscriptAuditReceipt(input.transcriptAudit, {
+      plannedSpendUsd: effectiveBudgetCapUsd,
+    });
+    if (!auditCheck.ok) {
+      const reason = "Stage-0 transcript audit failed: " + auditCheck.reasons.join("; ");
+      throw new PreflightGateError("E_PREFLIGHT_GATE", reason, {
+        ok: false,
+        code: "E_PREFLIGHT_GATE",
+        reason,
+        selftest: { ok: false, code: "E_PREFLIGHT_SELFTEST", checks: [], durationMs: 0 },
+        providers: null,
+        proof: null,
+        transcriptAudit: auditCheck,
+        durationMs: 0,
+      });
+    }
+  }
   let preflightGate: PreflightGateReport | undefined;
   if (shouldEnforcePreflightGate({ execution: input.execution, budgetCapUsd: effectiveBudgetCapUsd })) {
     const inferred =
@@ -2477,9 +2532,7 @@ export async function runGuardedHillclimbStep(input: GuardedHillclimbStepInput):
       ? scoreTrajectory(outcome.trajectoryCheckpoints)
       : outcome.candidate.trajectory;
   const candidateWithTrajectory =
-    trajectory !== undefined && outcome.candidate.trajectory === undefined
-      ? { ...outcome.candidate, trajectory }
-      : outcome.candidate;
+    trajectory !== undefined ? { ...outcome.candidate, trajectory } : outcome.candidate;
   const decision = decideHillclimbStep(candidateWithTrajectory, input.best, toDecisionPolicy(input.templatePolicy));
   return {
     budget: settled,

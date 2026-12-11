@@ -136,4 +136,34 @@ describe("scoreTrajectory multi-step non-regression checkpoints", () => {
     expect(summary.full_pass_rate).toBe(0.5);
     expect(summary.non_regressive_rate).toBe(0.5);
   });
+
+  test("partial checkpoints with evaluated_checks avoid false regressive flips on unevaluated checks while catching true regressions", () => {
+    // Disjoint subsets passing at step 1 and step 2 -> 0 regressive flips and 100% retention.
+    const disjoint = scoreTrajectory([
+      { step: 1, evaluated_checks: ["a"], passed_checks: ["a"], total_checks: 2 },
+      { step: 2, evaluated_checks: ["b"], passed_checks: ["b"], total_checks: 2 },
+    ]);
+    expect(disjoint.regressive_flips).toBe(0);
+    expect(disjoint.flip_events).toEqual([]);
+    expect(disjoint.non_regressive).toBe(true);
+    expect(disjoint.final_retention_rate).toBe(1);
+    expect(disjoint.monotonicity_score).toBe(1);
+
+    // When a previously passing check IS re-evaluated and fails, count it as a regressive flip.
+    const trueFlip = scoreTrajectory([
+      { step: 1, evaluated_checks: ["a", "b"], passed_checks: ["a"], total_checks: 2 },
+      { step: 2, evaluated_checks: ["a", "b"], passed_checks: ["b"], total_checks: 2 },
+    ]);
+    expect(trueFlip.regressive_flips).toBe(1);
+    expect(trueFlip.flip_events).toEqual([{ from_step: 1, to_step: 2, check_id: "a" }]);
+    expect(trueFlip.final_retention_rate).toBe(0.5);
+
+    // Rejects passed check absent from evaluated_checks or evaluated_checks exceeding total_checks.
+    expect(() =>
+      scoreTrajectory([{ step: 1, evaluated_checks: ["a"], passed_checks: ["b"], total_checks: 2 }]),
+    ).toThrow(/absent from evaluated_checks/i);
+    expect(() =>
+      scoreTrajectory([{ step: 1, evaluated_checks: ["a", "b"], passed_checks: ["a"], total_checks: 1 }]),
+    ).toThrow(/unique evaluated checks, exceeding total_checks/i);
+  });
 });

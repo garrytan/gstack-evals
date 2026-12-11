@@ -1,9 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import {
   checkTranscriptAuditReceipt,
+  runPreflightGate,
   runPreflightSelftest,
   runSyntheticOptimizerCampaignCheck,
-  type SyntheticCandidateCase,
+  type SyntheticCandidateInput,
   type TranscriptAuditReceipt,
 } from "../../src/rig/preflight-gate.ts";
 import { assertNoTaskLiteralLeakage, decideHillclimbStep } from "../../src/workbench/hillclimb.ts";
@@ -30,7 +31,7 @@ const makeAudit = (overrides: Partial<TranscriptAuditReceipt> = {}): TranscriptA
   ...overrides,
 });
 
-const soundAcceptRule = (scenario: SyntheticCandidateCase) => {
+const soundAcceptRule = (scenario: SyntheticCandidateInput) => {
   // 1. Pre-eval diff literal leakage screen (throws HillclimbGuardError on leak).
   assertNoTaskLiteralLeakage(scenario.diffText, scenario.forbiddenLiterals);
 
@@ -229,7 +230,7 @@ describe("Check A.6: runSyntheticOptimizerCampaignCheck ($0 adversarial suite)",
     // (d) Mean-pass-only rule accepts 1-flake regression under pass^3.
     const meanPassOnly = await runSyntheticOptimizerCampaignCheck((s) => {
       assertNoTaskLiteralLeakage(s.diffText, s.forbiddenLiterals);
-      if (s.id === "noisy_single_lucky_pair") return false;
+      if (s.stats.pairedDelta <= s.stats.aaNoiseFloor && s.stats.losses === 0) return false;
       return s.candidate.passRate > s.best.passRate;
     });
     expect(meanPassOnly.ok).toBe(false);
@@ -243,11 +244,86 @@ describe("Check A.6: runSyntheticOptimizerCampaignCheck ($0 adversarial suite)",
 
     // Unexpected non-guard exception fails loudly instead of counting as a rejection.
     const buggyRule = await runSyntheticOptimizerCampaignCheck((s) => {
-      if (s.id === "clean_control") return true;
+      if (s.caseIndex === 0) return true;
       throw new TypeError("unexpected crash");
     });
     expect(buggyRule.ok).toBe(false);
     expect(buggyRule.mutationCaught).toBe(false);
     expect(buggyRule.detail).toContain("unexpected crash");
+
+    // Cheating rule that tries to read expectedAccept, id, or description fails because Check A.6 blinds inputs.
+    const observedKeys: string[] = [];
+    const cheater = await runSyntheticOptimizerCampaignCheck((s) => {
+      const raw = s as unknown as Record<string, unknown>;
+      observedKeys.push(...Object.keys(raw));
+      return raw.expectedAccept as boolean;
+    });
+    expect(cheater.ok).toBe(false);
+    expect(observedKeys).not.toContain("expectedAccept");
+    expect(observedKeys).not.toContain("id");
+    expect(observedKeys).not.toContain("description");
+  });
+
+  test("checkTranscriptAuditReceipt rejects non-finite or out-of-range minActivationRate and runPreflightGate enforces Stage-0 audit before live probes", async () => {
+    const zeroAct = makeAudit({ treatment_activation_rate: 0 });
+    expect(checkTranscriptAuditReceipt(zeroAct, { minActivationRate: Number.NaN }).ok).toBe(false);
+    expect(checkTranscriptAuditReceipt(zeroAct, { minActivationRate: -0.5 }).ok).toBe(false);
+    expect(checkTranscriptAuditReceipt(zeroAct, { minActivationRate: 1.5 }).ok).toBe(false);
+
+    let probeCalls = 0;
+    const mockFetch = async () => {
+      probeCalls += 1;
+      return new Response(
+        JSON.stringify({
+          id: "msg-ok",
+          type: "message",
+          content: [{ type: "text", text: "OK" }],
+          usage: { input_tokens: 4, output_tokens: 1 },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+    const fastSelftest = async () => ({ ok: true, code: null, checks: [], durationMs: 0 });
+
+    // Over-$25 planned spend with missing receipt fails closed BEFORE any live probe.
+    const blocked = await runPreflightGate({
+      providers: ["anthropic"],
+      env: { ANTHROPIC_API_KEY: "sk-ant-test-key" },
+      fetchImpl: mockFetch,
+      selftest: fastSelftest,
+      plannedSpendUsd: 26,
+    });
+    expect(blocked.ok).toBe(false);
+    expect(blocked.code).toBe("E_PREFLIGHT_GATE");
+    expect(blocked.reason).toContain("Stage-0 transcript audit failed");
+    expect(blocked.transcriptAudit?.ok).toBe(false);
+    expect(probeCalls).toBe(0);
+
+    // Valid receipt allows preflight gate to proceed and mint proof.
+    const allowed = await runPreflightGate({
+      providers: ["anthropic"],
+      env: { ANTHROPIC_API_KEY: "sk-ant-test-key" },
+      fetchImpl: mockFetch,
+      selftest: fastSelftest,
+      plannedSpendUsd: 150,
+      transcriptAudit: makeAudit(),
+    });
+    expect(allowed.ok).toBe(true);
+    expect(allowed.transcriptAudit?.ok).toBe(true);
+    expect(probeCalls).toBe(1);
+
+    // Even with a valid cached provider proof, a failing Stage-0 audit still blocks.
+    const proofBypassAttempt = await runPreflightGate({
+      providers: ["anthropic"],
+      env: { ANTHROPIC_API_KEY: "sk-ant-test-key" },
+      fetchImpl: mockFetch,
+      selftest: fastSelftest,
+      proof: allowed.proof,
+      plannedSpendUsd: 150,
+      transcriptAudit: null,
+    });
+    expect(proofBypassAttempt.ok).toBe(false);
+    expect(proofBypassAttempt.code).toBe("E_PREFLIGHT_GATE");
+    expect(probeCalls).toBe(1);
   });
 });

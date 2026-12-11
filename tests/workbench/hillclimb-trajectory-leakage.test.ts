@@ -9,9 +9,11 @@ import {
   HillclimbGuardError,
   loadOvernightBudget,
   lockHoldoutSplit,
+  parseHillclimbTemplate,
   runGuardedHillclimbStep,
   scanDiffTaskLiteralLeakage,
   scoreTrajectory,
+  toDecisionPolicy,
   type DiffSummary,
   type HillclimbMetrics,
   type HillclimbTemplatePolicy,
@@ -245,5 +247,218 @@ describe("hillclimb trajectory summary and pre-eval leakage wiring", () => {
         { step: 2, passed_checks: ["a", "b"], total_checks: 2 },
       ]),
     );
+  });
+
+  test("fails closed when forbiddenLiterals is configured without diffText or with empty diffText on non-empty diff", async () => {
+    const split = lockHoldoutSplit(["u1", "u2", "u3", "u4", "u5", "u6", "u7", "u8", "u9", "u10"], {
+      seed: "leak-missing-diff",
+    });
+    expect(() =>
+      evaluateHillclimbStep({
+        budget: createOvernightBudget(100),
+        stepBudget: { worstCaseUsd: 10 },
+        holdoutLock: split,
+        usedUnitIds: split.devUnitIds,
+        diffSummary: DIFF_SUMMARY,
+        diffPolicy: { allowedPaths: ["skills/review/SKILL.md"] },
+        forbiddenLiterals: ["dev-task-secret-42"],
+        candidate: BETTER_CANDIDATE,
+        best: BASE_BEST,
+      }),
+    ).toThrow(/forbiddenLiterals requires diffText/i);
+
+    expect(() =>
+      evaluateHillclimbStep({
+        budget: createOvernightBudget(100),
+        stepBudget: { worstCaseUsd: 10 },
+        holdoutLock: split,
+        usedUnitIds: split.devUnitIds,
+        diffSummary: DIFF_SUMMARY,
+        diffPolicy: { allowedPaths: ["skills/review/SKILL.md"] },
+        diffText: "   ",
+        forbiddenLiterals: ["dev-task-secret-42"],
+        candidate: BETTER_CANDIDATE,
+        best: BASE_BEST,
+      }),
+    ).toThrow(/diffText is empty/i);
+
+    const dir = scratch();
+    const budgetPath = join(dir, "budget.json");
+    const policy: HillclimbTemplatePolicy = {
+      target: "skills/review/SKILL.md",
+      overnight_cap_usd: 80,
+      holdout_fraction: 0.3,
+      split_seed: "leak-missing-diff",
+      single_knob: { max_files: 1, max_changed_lines: 80, allowed_paths: ["skills/review/SKILL.md"] },
+      revert_policy: {
+        primary_direction: "higher",
+        min_primary_improvement: 0.02,
+        max_recall_drop: 0,
+        require_false_blocker_drop: false,
+        min_false_blocker_drop: 0,
+        max_cost_spike_ratio: 1.2,
+        max_p95_latency_spike_ratio: 1.2,
+      },
+    };
+    let ran = false;
+    await expect(
+      runGuardedHillclimbStep({
+        budgetPath,
+        stepId: "step-missing-diff",
+        stepBudget: { worstCaseUsd: 10 },
+        templatePolicy: policy,
+        usedUnitIds: split.devUnitIds,
+        holdoutLock: split,
+        diffSummary: DIFF_SUMMARY,
+        forbiddenLiterals: ["dev-task-secret-42"],
+        best: BASE_BEST,
+        execute: () => {
+          ran = true;
+          return { candidate: BETTER_CANDIDATE, actualUsd: 5 };
+        },
+      }),
+    ).rejects.toThrow(/forbiddenLiterals requires diffText/i);
+    expect(ran).toBe(false);
+  });
+
+  test("freshly scored trajectoryCheckpoints override stale candidate.trajectory and template max_regressive_flips reverts", async () => {
+    const split = lockHoldoutSplit(["u1", "u2", "u3", "u4", "u5", "u6", "u7", "u8", "u9", "u10"], {
+      seed: "traj-override-seed",
+    });
+    const staleClean = scoreTrajectory([
+      { step: 1, passed_checks: ["a"], total_checks: 2 },
+      { step: 2, passed_checks: ["a", "b"], total_checks: 2 },
+    ]);
+    const oscillatingCheckpoints = [
+      { step: 1, passed_checks: ["a", "b"], total_checks: 3 },
+      { step: 2, passed_checks: ["c"], total_checks: 3 },
+    ];
+
+    const evalRes = evaluateHillclimbStep({
+      budget: createOvernightBudget(100),
+      stepBudget: { worstCaseUsd: 10 },
+      holdoutLock: split,
+      usedUnitIds: split.devUnitIds,
+      diffSummary: DIFF_SUMMARY,
+      diffPolicy: { allowedPaths: ["skills/review/SKILL.md"] },
+      trajectoryCheckpoints: oscillatingCheckpoints,
+      candidate: { ...BETTER_CANDIDATE, trajectory: staleClean },
+      best: BASE_BEST,
+      decisionPolicy: { maxRegressiveFlips: 0 },
+    });
+    expect(evalRes.trajectory!.regressive_flips).toBe(2);
+    expect(evalRes.decision.action).toBe("revert");
+    expect(evalRes.decision.reasons.some((r) => /regressive flip/i.test(r))).toBe(true);
+
+    const parsed = parseHillclimbTemplate({
+      hillclimb: {
+        target: "skills/review/SKILL.md",
+        overnight_cap_usd: 80,
+        holdout_fraction: 0.3,
+        split_seed: "traj-override-seed",
+        single_knob: { max_files: 1, max_changed_lines: 80, allowed_paths: ["skills/review/SKILL.md"] },
+        revert_policy: {
+          primary_direction: "higher",
+          min_primary_improvement: 0.02,
+          max_recall_drop: 0,
+          require_false_blocker_drop: false,
+          min_false_blocker_drop: 0,
+          max_cost_spike_ratio: 1.2,
+          max_p95_latency_spike_ratio: 1.2,
+          max_regressive_flips: 0,
+        },
+      },
+    });
+    expect(parsed.revert_policy.max_regressive_flips).toBe(0);
+    expect(toDecisionPolicy(parsed).maxRegressiveFlips).toBe(0);
+
+    expect(() =>
+      parseHillclimbTemplate({
+        hillclimb: {
+          target: "skills/review/SKILL.md",
+          overnight_cap_usd: 80,
+          holdout_fraction: 0.3,
+          split_seed: "traj-override-seed",
+          single_knob: { max_files: 1, max_changed_lines: 80, allowed_paths: ["skills/review/SKILL.md"] },
+          revert_policy: {
+            primary_direction: "higher",
+            min_primary_improvement: 0.02,
+            max_recall_drop: 0,
+            require_false_blocker_drop: false,
+            min_false_blocker_drop: 0,
+            max_cost_spike_ratio: 1.2,
+            max_p95_latency_spike_ratio: 1.2,
+            max_regressive_flips: -1,
+          },
+        },
+      }),
+    ).toThrow(/maxRegressiveFlips/i);
+
+    const dir = scratch();
+    const budgetPath = join(dir, "budget.json");
+    const guardedRes = await runGuardedHillclimbStep({
+      budgetPath,
+      stepId: "step-flip-revert",
+      stepBudget: { worstCaseUsd: 10 },
+      templatePolicy: parsed,
+      usedUnitIds: split.devUnitIds,
+      holdoutLock: split,
+      diffSummary: DIFF_SUMMARY,
+      best: BASE_BEST,
+      execute: () => ({
+        candidate: { ...BETTER_CANDIDATE, trajectory: staleClean },
+        actualUsd: 4,
+        trajectoryCheckpoints: oscillatingCheckpoints,
+      }),
+    });
+    expect(guardedRes.trajectory!.regressive_flips).toBe(2);
+    expect(guardedRes.decision.action).toBe("revert");
+    expect(guardedRes.decision.reasons.some((r) => /regressive flip/i.test(r))).toBe(true);
+  });
+
+  test("runGuardedHillclimbStep enforces optional transcriptAudit before reserving budget", async () => {
+    const split = lockHoldoutSplit(["u1", "u2", "u3", "u4", "u5", "u6", "u7", "u8", "u9", "u10"], {
+      seed: "audit-guard-seed",
+    });
+    const policy = parseHillclimbTemplate({
+      hillclimb: {
+        target: "skills/review/SKILL.md",
+        overnight_cap_usd: 80,
+        holdout_fraction: 0.3,
+        split_seed: "audit-guard-seed",
+        single_knob: { max_files: 1, max_changed_lines: 80, allowed_paths: ["skills/review/SKILL.md"] },
+        revert_policy: {
+          primary_direction: "higher",
+          min_primary_improvement: 0.02,
+          max_recall_drop: 0,
+          require_false_blocker_drop: false,
+          min_false_blocker_drop: 0,
+          max_cost_spike_ratio: 1.2,
+          max_p95_latency_spike_ratio: 1.2,
+        },
+      },
+    });
+    const dir = scratch();
+    const budgetPath = join(dir, "budget.json");
+    let executed = false;
+    await expect(
+      runGuardedHillclimbStep({
+        budgetPath,
+        stepId: "step-missing-audit",
+        stepBudget: { worstCaseUsd: 10 },
+        templatePolicy: policy,
+        usedUnitIds: split.devUnitIds,
+        holdoutLock: split,
+        diffSummary: DIFF_SUMMARY,
+        best: BASE_BEST,
+        requireTranscriptAudit: true,
+        execute: () => {
+          executed = true;
+          return { candidate: BETTER_CANDIDATE, actualUsd: 5 };
+        },
+      }),
+    ).rejects.toThrow(/Stage-0 transcript audit failed/i);
+    expect(executed).toBe(false);
+    expect(loadOvernightBudget(budgetPath, 80).activeReservedUsd).toBe(0);
   });
 });

@@ -10,6 +10,8 @@ export interface TrajectoryCheckpoint {
   passed_checks: readonly string[];
   /** Total number of checks evaluated at this checkpoint (non-negative integer). */
   total_checks: number;
+  /** Optional explicit check identifiers evaluated at this checkpoint; when set, unevaluated checks do not count as regressive flips. */
+  evaluated_checks?: readonly string[];
 }
 
 export interface RegressiveFlipEvent {
@@ -75,10 +77,12 @@ export function scoreTrajectory(checkpoints: readonly TrajectoryCheckpoint[]): T
   }
 
   const passedSets: Set<string>[] = [];
+  const evaluatedSets: Array<Set<string> | null> = [];
   let prevStep: number | null = null;
   let firstFullPassStep: number | null = null;
   let peakPassRate = 0;
   const everPassed = new Set<string>();
+  const latestStatus = new Map<string, boolean>();
 
   for (let i = 0; i < checkpoints.length; i++) {
     const cp = checkpoints[i];
@@ -102,10 +106,40 @@ export function scoreTrajectory(checkpoints: readonly TrajectoryCheckpoint[]): T
       throw new Error("checkpoint[" + i + "].passed_checks must be an array of non-empty strings");
     }
 
+    let evaluatedSet: Set<string> | null = null;
+    if (cp.evaluated_checks !== undefined) {
+      if (!Array.isArray(cp.evaluated_checks)) {
+        throw new Error("checkpoint[" + i + "].evaluated_checks must be an array of non-empty strings");
+      }
+      evaluatedSet = new Set<string>();
+      for (const id of cp.evaluated_checks) {
+        if (typeof id !== "string" || !id.trim()) {
+          throw new Error("checkpoint[" + i + "].evaluated_checks contains a non-string or blank check id");
+        }
+        evaluatedSet.add(id);
+      }
+      if (evaluatedSet.size > cp.total_checks) {
+        throw new Error(
+          "checkpoint[" +
+            i +
+            "] has " +
+            evaluatedSet.size +
+            " unique evaluated checks, exceeding total_checks (" +
+            cp.total_checks +
+            ")",
+        );
+      }
+    }
+
     const set = new Set<string>();
     for (const id of cp.passed_checks) {
       if (typeof id !== "string" || !id.trim()) {
         throw new Error("checkpoint[" + i + "].passed_checks contains a non-string or blank check id");
+      }
+      if (evaluatedSet !== null && !evaluatedSet.has(id)) {
+        throw new Error(
+          "checkpoint[" + i + "] passed check " + JSON.stringify(id) + " is absent from evaluated_checks",
+        );
       }
       set.add(id);
       everPassed.add(id);
@@ -122,6 +156,21 @@ export function scoreTrajectory(checkpoints: readonly TrajectoryCheckpoint[]): T
       );
     }
 
+    if (evaluatedSet === null) {
+      for (const prevId of latestStatus.keys()) {
+        if (!set.has(prevId)) latestStatus.set(prevId, false);
+      }
+    } else {
+      for (const evalId of evaluatedSet) {
+        if (latestStatus.has(evalId) && !set.has(evalId)) {
+          latestStatus.set(evalId, false);
+        }
+      }
+    }
+    for (const id of set) {
+      latestStatus.set(id, true);
+    }
+
     const rate = cp.total_checks > 0 ? set.size / cp.total_checks : 0;
     if (rate > peakPassRate) peakPassRate = rate;
     if (firstFullPassStep === null && cp.total_checks > 0 && set.size === cp.total_checks) {
@@ -129,6 +178,7 @@ export function scoreTrajectory(checkpoints: readonly TrajectoryCheckpoint[]): T
     }
 
     passedSets.push(set);
+    evaluatedSets.push(evaluatedSet);
     prevStep = cp.step;
   }
 
@@ -139,10 +189,12 @@ export function scoreTrajectory(checkpoints: readonly TrajectoryCheckpoint[]): T
   for (let t = 1; t < checkpoints.length; t++) {
     const prev = passedSets[t - 1]!;
     const curr = passedSets[t]!;
+    const currEvaluated = evaluatedSets[t];
     const fromStep = checkpoints[t - 1]!.step;
     const toStep = checkpoints[t]!.step;
-    retentionOpportunities += prev.size;
     for (const checkId of prev) {
+      if (currEvaluated !== null && !currEvaluated.has(checkId)) continue;
+      retentionOpportunities += 1;
       if (!curr.has(checkId)) {
         regressiveFlips += 1;
         flipEvents.push({ from_step: fromStep, to_step: toStep, check_id: checkId });
@@ -152,7 +204,11 @@ export function scoreTrajectory(checkpoints: readonly TrajectoryCheckpoint[]): T
 
   const last = checkpoints[checkpoints.length - 1]!;
   const lastPassed = passedSets[passedSets.length - 1]!;
-  const finalRetentionRate = everPassed.size > 0 ? lastPassed.size / everPassed.size : 0;
+  let retainedCount = 0;
+  for (const id of everPassed) {
+    if (latestStatus.get(id) === true) retainedCount += 1;
+  }
+  const finalRetentionRate = everPassed.size > 0 ? retainedCount / everPassed.size : 0;
   const monotonicityScore =
     retentionOpportunities > 0 ? (retentionOpportunities - regressiveFlips) / retentionOpportunities : 1;
   const finalPassRate = last.total_checks > 0 ? lastPassed.size / last.total_checks : 0;

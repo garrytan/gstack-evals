@@ -673,6 +673,13 @@ async function runTryLocked(
   const shaOf = (role: ArmRole) => (role === "candidate" ? a.skill_sha : role === "best" ? s.best : null);
   const keyOf = (role: ArmRole, model: LoopConfig["models"][number]) => armKey(runner, model, { role, sha: shaOf(role) }, frozen.dev_slice_digest, c.trials_per_task);
   const interleaved = c.execution_order === "interleaved";
+  if (interleaved && c.baseline_seeding === "per-arm") {
+    return fail(
+      deps,
+      "E_LOOP_CONFIG",
+      "baseline_seeding \"per-arm\" cannot be combined with execution_order \"interleaved\"",
+    );
+  }
   const cached = new Map<string, ArmSession[]>();
   for (const m of c.models) {
     for (const role of roles) {

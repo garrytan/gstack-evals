@@ -224,4 +224,10 @@ describe("loop.ts validation and ops.ts compare try dispatch for execution_order
     expect(modelSummary.none_reused).toBe(true);
     expect(err.filter((e) => !e.startsWith("RIG_UNPROVEN "))).toEqual([]);
   });
+
+  test("checkLoop rejects combining baseline_seeding per-arm with execution_order interleaved", () => {
+    const checked = checkLoop(loopConfig({ baseline_seeding: "per-arm", execution_order: "interleaved" }));
+    expect(checked.frozen).toBeNull();
+    expect(checked.problems.some((p) => p.code === "E_LOOP_CONFIG" && p.message.includes("per-arm"))).toBe(true);
+  });
 });

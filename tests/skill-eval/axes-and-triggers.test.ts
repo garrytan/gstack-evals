@@ -370,4 +370,55 @@ describe("4-bucket trigger summary and optional verdict.json attachment", () => 
     const direct = buildVerdictAxes(verdictTasks, records, sidecarTasks);
     expect(direct.trigger_summary).toEqual(upgraded.trigger_summary!);
   });
+
+  test("empty runs with a failed check report submission_exists=false and infra crashes leave style_hygiene null without inflating arm means", () => {
+    const checkTask = makeTask("check-task", { check: true, must: ["done"] });
+
+    // Empty run: zero model output, failed shell check -> submission_exists must be false, build_ok null.
+    const emptyRecord = makeRecord({
+      task: "check-task",
+      turns: [],
+      model_output: false,
+      check: false,
+      opened: false,
+    });
+    const emptyCard = scoreTrialAxes(checkTask, emptyRecord);
+    expect(emptyCard.axes.outcome.submission_exists).toBe(false);
+    expect(emptyCard.axes.outcome.build_ok).toBeNull();
+
+    // Infra crash with zero output -> style_hygiene unobserved (null), excluded from arm mean.
+    const infraRecord = makeRecord({
+      task: "check-task",
+      arm: "after",
+      trial: 1,
+      turns: [],
+      model_output: false,
+      check: null,
+      opened: null,
+      termination: { kind: "infra", incident: "network" },
+    });
+    const infraCard = scoreTrialAxes(checkTask, infraRecord);
+    expect(infraCard.axes.style_hygiene.clean).toBeNull();
+    expect(infraCard.axes.style_hygiene.score).toBeNull();
+    expect(infraCard.axes.style_hygiene.deliverable_paths_clean).toBeNull();
+
+    // Dirty completed trial (score 0.5) + infra crash (null) -> arm mean stays 0.5, NOT inflated to 0.75.
+    const dirtyCompleted = makeRecord({
+      task: "check-task",
+      arm: "after",
+      trial: 2,
+      turns: ["done"],
+      model_output: true,
+      check: true,
+      opened: true,
+      dropped: ["src/a.ts"],
+      unanswered: 1,
+    });
+    const report = buildVerdictAxes([checkTask], [infraRecord, dirtyCompleted]);
+    expect(report.scorecard.by_arm.after!.mean_style_hygiene_score).toBe(0.5);
+
+    // Arm with only infra crashes has null mean_style_hygiene_score.
+    const onlyInfra = buildVerdictAxes([checkTask], [infraRecord]);
+    expect(onlyInfra.scorecard.by_arm.after!.mean_style_hygiene_score).toBeNull();
+  });
 });
