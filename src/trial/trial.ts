@@ -24,7 +24,7 @@ import { importDelta, PLACEHOLDER, snapshot, type Delta } from "./delta.ts";
 import { DELTA_VAR, EVAL_SUBJECT_ENV, trialEnv, TrialEnvError } from "./env.ts";
 import { dedupeOfferingRows, formatOfferingLine, loadLocalSkillIndex, MAX_SANDBOX_TELEMETRY_BYTES, OFFERING_TELEMETRY_FILE, OfferingIsolationError, parseOfferingTelemetry, prepareArmIndexMount, readSandboxOfferingTelemetry, reconcileOfferingTurns, sanitizeOfferingForCustody, serializeLocalSkillIndex, summarizeOfferingTelemetry, type OfferingConfig, type OfferingSummary } from "./offering.ts";
 import { DeliverableStageError } from "./reward.ts";
-import { resolveResourceEnvelope, type AgentSession, type ReadOnlyMount, type ResourceEnvelope, type Sandbox, type SeparateDeliverablesOptions, type StepResult } from "./sandbox.ts";
+import { IsolationError, resolveResourceEnvelope, type AgentSession, type ReadOnlyMount, type ResourceEnvelope, type Sandbox, type SeparateDeliverablesOptions, type StepResult } from "./sandbox.ts";
 import { seedStateRoot, type Proactive } from "./state-root.ts";
 import { classifyFailure, type FailureClass, type InfraErrorKind } from "./stop-codes.ts";
 
@@ -261,9 +261,9 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRun> {
     const classification = classifyFailure({
       termination: record.termination,
       grade: record.check === true ? "pass" : record.check === false ? "fail" : null,
-      exit_code: infraDiag?.exit_code ?? record.exit_code,
-      signal: record.signal,
-      oom_killed: infraDiag?.oom_killed,
+      exit_code: infraDiag ? infraDiag.exit_code : record.termination.kind === "completed" ? null : record.exit_code,
+      signal: record.termination.kind === "completed" ? null : record.signal,
+      oom_killed: infraDiag ? infraDiag.oom_killed : sandbox.isolation === "docker" ? false : undefined,
       timed_out: infraDiag?.timed_out,
       stderr: infraDiag?.stderr,
       error: infraDiag?.error,
@@ -331,16 +331,34 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRun> {
     logs.missing = why;
     return finish(null);
   };
+  if (spec.separateDeliverables && sandbox.isolation !== "docker") {
+    throw new IsolationError("separateDeliverables runs under --isolation docker");
+  }
   try {
     if (lstatSync(join(fixtures, DELTA_FILE), { throwIfNoEntry: false })) return missing("E_TASKS_INVALID", "the tasks directory holds " + DELTA_FILE + ", a name the evaluator reserves for the check's copy of delta.json");
     const childEnv = (role: "setup" | "check", state: Record<string, string>) => trialEnv(role, { PATH, HOME: home, LANG: "C.UTF-8", TERM: "dumb", [FIXTURES_VAR]: sandbox.fixturesPath(fixtures), ...state }, declared, source);
     const stateVars = (path: string) => ({ GSTACK_STATE_ROOT: path + "/.gstack-home", GSTACK_HOME: path + "/.gstack-home" });
     if (task.setup !== undefined) {
       const r = sandbox.step("setup", task.setup, task.id, { work, fixtures, env: childEnv("setup", stateVars(workPath)), timeoutMs, ...(effectiveResources ? { resources: effectiveResources } : {}) });
-      logs.setup = { exitCode: r.exitCode, timedOut: r.timedOut, ...(r.oomKilled ? { oomKilled: true } : {}), stderr: tail(r) };
+      logs.setup = { exitCode: r.exitCode, timedOut: r.timedOut, ...(r.oomKilled ? { oomKilled: true } : {}), ...(r.cleanupWarning ? { cleanupWarning: r.cleanupWarning } : {}), stderr: tail(r) };
       if (r.exitCode !== 0) {
+        const setupInfra = r.oomKilled === true || r.oomInspectFailed === true || r.daemonFailed === true;
         infraDiag = { exit_code: r.exitCode, timed_out: r.timedOut, oom_killed: r.oomKilled, stderr: r.stderr, error: r.error, sandbox_step: "setup" };
-        return missing(r.oomKilled ? "E_INFRA_FAILURE" : "E_TASKS_INVALID", "setup " + (r.oomKilled ? "was OOM-killed (exit 137)" : r.timedOut ? "timed out" : "exited " + r.exitCode) + ": " + tail(r));
+        return missing(
+          setupInfra ? "E_INFRA_FAILURE" : "E_TASKS_INVALID",
+          "setup " +
+            (r.oomKilled
+              ? "was OOM-killed (exit 137)"
+              : r.oomInspectFailed
+                ? "exited 137 and OOM state inspection failed"
+                : r.daemonFailed
+                  ? "failed to start container (docker exit 125)"
+                  : r.timedOut
+                    ? "timed out"
+                    : "exited " + r.exitCode) +
+            ": " +
+            tail(r),
+        );
       }
     }
     const stateEnv = spec.stateRoot === false ? {} : seedStateRoot(work, workPath, spec.proactive ?? "core", spec.stateConfig, spec.stateFiles, spec.stateProjectFiles);
@@ -475,12 +493,6 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRun> {
         logs.missing = "agent container was OOM-killed (Docker OOMKilled)";
         return finish(null);
       }
-    } else if (outcome.exit_code === 137 && outcome.termination.kind !== "timeout") {
-      infraDiag = {
-        exit_code: 137,
-        oom_killed: true,
-        sandbox_step: "agent_container",
-      };
     }
     if (outcome.termination.kind !== "completed") return finish(null);
     snapshot(baseline, grade);
@@ -516,26 +528,47 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRun> {
           });
         } catch (error) {
           if (error instanceof DeliverableStageError) {
+            if (error.causeKind === "submission") {
+              return {
+                raw: null as StepResult | null,
+                oom: false,
+                infraFailure: false,
+                log: { exitCode: null, timedOut: false, stderr: error.message },
+                verdict: { kind: "fail" } as const,
+              };
+            }
             return {
               raw: null as StepResult | null,
               oom: false,
+              infraFailure: true,
               log: { exitCode: null, timedOut: false, stderr: error.message },
-              verdict: { kind: "fail" } as const,
+              verdict: { kind: "error", reason: "deliverable staging config error: " + error.message } as const,
             };
           }
           throw error;
         }
         const confirmedOom = r.oomKilled === true;
-        const dockerDaemonError = sandbox.isolation === "docker" && !r.timedOut && r.exitCode === 125;
+        const inspectFailedOom = r.oomInspectFailed === true;
+        const dockerDaemonError = r.daemonFailed === true;
+        const infraFailure = confirmedOom || inspectFailedOom || dockerDaemonError;
         const verdict = confirmedOom
           ? ({ kind: "error", reason: "check container was OOM-killed (Docker OOMKilled)" } as const)
-          : dockerDaemonError
-            ? ({ kind: "error", reason: "docker failed to run check container (exit 125)" } as const)
-            : judgeCheck(r, path);
+          : inspectFailedOom
+            ? ({ kind: "error", reason: "check exited 137 and Docker OOM state inspection failed" } as const)
+            : dockerDaemonError
+              ? ({ kind: "error", reason: "docker failed to start check container (exit 125)" } as const)
+              : judgeCheck(r, path);
         return {
           raw: r,
           oom: confirmedOom,
-          log: { exitCode: r.exitCode, timedOut: r.timedOut, ...(confirmedOom ? { oomKilled: true } : {}), stderr: tail(r) },
+          infraFailure,
+          log: {
+            exitCode: r.exitCode,
+            timedOut: r.timedOut,
+            ...(confirmedOom ? { oomKilled: true } : {}),
+            ...(r.cleanupWarning ? { cleanupWarning: r.cleanupWarning } : {}),
+            stderr: tail(r),
+          },
           verdict,
         };
       };
@@ -582,6 +615,20 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRun> {
       }
       const second = check(bare, true);
       logs.check_bare = second.log;
+      if (second.infraFailure) {
+        infraDiag = {
+          exit_code: second.raw?.exitCode,
+          timed_out: second.raw?.timedOut,
+          oom_killed: second.oom || undefined,
+          stderr: second.raw?.stderr,
+          error: second.raw?.error,
+          sandbox_step: "check",
+        };
+        record.check = null;
+        record.termination = { kind: "missing", code: "E_VERIFIER" };
+        logs.missing = second.verdict.kind === "error" ? second.verdict.reason : "bare check failed due to infrastructure error";
+        return finish(delta);
+      }
       record.check = second.verdict.kind === "pass";
     }
     return finish(delta);

@@ -8,11 +8,21 @@
 // writeRewardBundle writes both reward.json (strict binary pass 0/1 plus multi-channel partial credit) and
 // grading.json (deterministic per-check outcomes and staged artifact digests).
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 import { isInfraErrorKind, type InfraErrorKind } from "./stop-codes.ts";
 
-export class DeliverableStageError extends Error {}
+export type DeliverableStageErrorCause = "submission" | "config";
+
+export class DeliverableStageError extends Error {
+  readonly causeKind: DeliverableStageErrorCause;
+
+  constructor(message: string, causeKind: DeliverableStageErrorCause = "config") {
+    super(message);
+    this.name = "DeliverableStageError";
+    this.causeKind = causeKind;
+  }
+}
 
 export const DEFAULT_MAX_STAGED_FILE_BYTES = 64 * 1024 * 1024;
 export const DEFAULT_MAX_STAGED_TOTAL_BYTES = 256 * 1024 * 1024;
@@ -205,7 +215,7 @@ function globCouldEnterDir(pattern: string, dirRel: string): boolean {
  */
 function resolveContained(realSrc: string, relParts: readonly string[], hops = 0): { realPath: string; exists: boolean } {
   if (hops > MAX_SYMLINK_HOPS) {
-    throw new DeliverableStageError("symlink chain exceeds " + MAX_SYMLINK_HOPS + " hops");
+    throw new DeliverableStageError("symlink chain exceeds " + MAX_SYMLINK_HOPS + " hops", "submission");
   }
   const current: string[] = [];
   for (let i = 0; i < relParts.length; i++) {
@@ -213,13 +223,13 @@ function resolveContained(realSrc: string, relParts: readonly string[], hops = 0
     if (part === "" || part === ".") continue;
     if (part === "..") {
       if (current.length === 0) {
-        throw new DeliverableStageError("path traversal escapes source directory: " + relParts.join("/"));
+        throw new DeliverableStageError("path traversal escapes source directory: " + relParts.join("/"), "submission");
       }
       current.pop();
       continue;
     }
     if (part === ".git") {
-      throw new DeliverableStageError("path references forbidden .git directory");
+      throw new DeliverableStageError("path references forbidden .git directory", "submission");
     }
     current.push(part);
     const candidate = join(realSrc, ...current);
@@ -231,7 +241,7 @@ function resolveContained(realSrc: string, relParts: readonly string[], hops = 0
         if (p === "" || p === ".") continue;
         if (p === "..") {
           if (rem.length === 0) {
-            throw new DeliverableStageError("path traversal escapes source directory: " + relParts.join("/"));
+            throw new DeliverableStageError("path traversal escapes source directory: " + relParts.join("/"), "submission");
           }
           rem.pop();
         } else {
@@ -246,7 +256,7 @@ function resolveContained(realSrc: string, relParts: readonly string[], hops = 0
       if (isAbsolute(target)) {
         const normTarget = normalize(target);
         if (normTarget !== realSrc && !normTarget.startsWith(realSrc + sep)) {
-          throw new DeliverableStageError("symlink escapes source directory: " + current.join("/") + " -> " + target);
+          throw new DeliverableStageError("symlink escapes source directory: " + current.join("/") + " -> " + target, "submission");
         }
         const insideRel = relative(realSrc, normTarget);
         const nextParts = [...(insideRel ? insideRel.split(sep) : []), ...remaining];
@@ -259,7 +269,7 @@ function resolveContained(realSrc: string, relParts: readonly string[], hops = 0
   const finalPath = join(realSrc, ...current);
   const finalReal = realpathSync(finalPath);
   if (finalReal !== realSrc && !finalReal.startsWith(realSrc + sep)) {
-    throw new DeliverableStageError("resolved path escapes source directory: " + relParts.join("/"));
+    throw new DeliverableStageError("resolved path escapes source directory: " + relParts.join("/"), "submission");
   }
   return { realPath: finalReal, exists: true };
 }
@@ -272,7 +282,7 @@ function collectDirectoryFiles(
   visitedDirs: Set<string>,
 ): number {
   if (visitedDirs.has(dirReal)) {
-    throw new DeliverableStageError("directory symlink cycle detected at " + dirRel);
+    throw new DeliverableStageError("directory symlink cycle detected at " + dirRel, "submission");
   }
   visitedDirs.add(dirReal);
   let added = 0;
@@ -282,7 +292,7 @@ function collectDirectoryFiles(
       const entryRel = dirRel + "/" + name;
       const resolved = resolveContained(realSrc, entryRel.split("/"));
       if (!resolved.exists) {
-        throw new DeliverableStageError("dangling symlink inside deliverable directory: " + entryRel);
+        throw new DeliverableStageError("dangling symlink inside deliverable directory: " + entryRel, "submission");
       }
       const st = statSync(resolved.realPath);
       if (st.isDirectory()) {
@@ -291,7 +301,7 @@ function collectDirectoryFiles(
         out.set(entryRel, resolved.realPath);
         added++;
       } else {
-        throw new DeliverableStageError("unsupported non-regular file inside deliverable directory: " + entryRel);
+        throw new DeliverableStageError("unsupported non-regular file inside deliverable directory: " + entryRel, "submission");
       }
     }
   } finally {
@@ -310,7 +320,7 @@ function collectGlobMatches(
   visitedDirs: Set<string>,
 ): number {
   if (visitedDirs.has(dirReal)) {
-    throw new DeliverableStageError("directory symlink cycle detected while matching " + pattern);
+    throw new DeliverableStageError("directory symlink cycle detected while matching " + pattern, "submission");
   }
   visitedDirs.add(dirReal);
   let matched = 0;
@@ -327,7 +337,7 @@ function collectGlobMatches(
       if (lst.isSymbolicLink()) {
         const resolved = resolveContained(realSrc, entryRel.split("/"));
         if (!resolved.exists) {
-          throw new DeliverableStageError("dangling symlink matches deliverable pattern " + pattern + ": " + entryRel);
+          throw new DeliverableStageError("dangling symlink matches deliverable pattern " + pattern + ": " + entryRel, "submission");
         }
         const st = statSync(resolved.realPath);
         if (st.isFile() && isDirectMatch) {
@@ -336,7 +346,7 @@ function collectGlobMatches(
         } else if (st.isDirectory() && canEnter) {
           matched += collectGlobMatches(realSrc, pattern, re, entryRel, resolved.realPath, out, visitedDirs);
         } else if (!st.isFile() && !st.isDirectory()) {
-          throw new DeliverableStageError("unsupported non-regular deliverable: " + entryRel);
+          throw new DeliverableStageError("unsupported non-regular deliverable: " + entryRel, "submission");
         }
         continue;
       }
@@ -350,7 +360,7 @@ function collectGlobMatches(
           matched++;
         }
       } else if (isDirectMatch) {
-        throw new DeliverableStageError("unsupported non-regular deliverable: " + entryRel);
+        throw new DeliverableStageError("unsupported non-regular deliverable: " + entryRel, "submission");
       }
     }
   } finally {
@@ -426,7 +436,7 @@ export function stageSeparateDeliverables(
         const count = collectDirectoryFiles(realSrc, item.normalized, resolved.realPath, matchedFiles, new Set());
         if (count === 0) missing.push(item.raw);
       } else {
-        throw new DeliverableStageError("unsupported non-regular deliverable: " + item.normalized);
+        throw new DeliverableStageError("unsupported non-regular deliverable: " + item.normalized, "submission");
       }
     } else {
       const re = globToRegExp(item.normalized);
@@ -443,21 +453,23 @@ export function stageSeparateDeliverables(
     const sourceReal = matchedFiles.get(relPath)!;
     const srcFileStat = statSync(sourceReal);
     if (!srcFileStat.isFile()) {
-      throw new DeliverableStageError("unsupported non-regular deliverable: " + relPath);
+      throw new DeliverableStageError("unsupported non-regular deliverable: " + relPath, "submission");
     }
     if (srcFileStat.size > maxFileBytes) {
       throw new DeliverableStageError(
         "deliverable " + relPath + " (" + srcFileStat.size + " bytes) exceeds maxFileBytes (" + maxFileBytes + ")",
+        "submission",
       );
     }
     if (totalBytes + srcFileStat.size > maxTotalBytes) {
       throw new DeliverableStageError(
         "staged deliverables exceed maxTotalBytes (" + maxTotalBytes + ") at " + relPath,
+        "submission",
       );
     }
     const buf = readFileSync(sourceReal);
     if (buf.length > maxFileBytes || totalBytes + buf.length > maxTotalBytes) {
-      throw new DeliverableStageError("deliverable size grew past staging limit at " + relPath);
+      throw new DeliverableStageError("deliverable size grew past staging limit at " + relPath, "submission");
     }
     const targetPath = resolve(realDst, relPath);
     if (!targetPath.startsWith(realDst + sep)) {
@@ -635,16 +647,16 @@ export function computeReward(input: RewardBundleInput): { reward: RewardJson; g
 /**
  * Emits Harbor-compatible reward.json and grading.json into dir.
  */
-function writeFileAtomic(targetPath: string, content: string): void {
+function writeFileExclusiveAtomic(targetPath: string, content: string): void {
   const tmpPath = targetPath + "." + process.pid + "." + randomBytes(6).toString("hex") + ".tmp";
   try {
     writeFileSync(tmpPath, content, { flag: "wx" });
-    renameSync(tmpPath, targetPath);
-  } catch (err) {
+    // Hard-linking from a freshly written temp file publishes atomically and fails with EEXIST if targetPath already exists.
+    linkSync(tmpPath, targetPath);
+  } finally {
     try {
-      rmSync(tmpPath, { force: true });
+      unlinkSync(tmpPath);
     } catch {}
-    throw err;
   }
 }
 
@@ -653,8 +665,18 @@ export function writeRewardBundle(dir: string, input: RewardBundleInput): Reward
   mkdirSync(dir, { recursive: true });
   const rewardPath = join(dir, "reward.json");
   const gradingPath = join(dir, "grading.json");
-  // Publish grading.json atomically before reward.json so consumers never observe a reward without matching grading details.
-  writeFileAtomic(gradingPath, JSON.stringify(grading, null, 2) + "\n");
-  writeFileAtomic(rewardPath, JSON.stringify(reward, null, 2) + "\n");
+  if (existsSync(gradingPath) || existsSync(rewardPath)) {
+    throw new Error("reward bundle already exists in " + dir + "; write each bundle to a fresh directory");
+  }
+  // Publish grading.json exclusively before reward.json so concurrent writers or crash-restarts never leave mismatched pairs.
+  writeFileExclusiveAtomic(gradingPath, JSON.stringify(grading, null, 2) + "\n");
+  try {
+    writeFileExclusiveAtomic(rewardPath, JSON.stringify(reward, null, 2) + "\n");
+  } catch (err) {
+    try {
+      rmSync(gradingPath, { force: true });
+    } catch {}
+    throw err;
+  }
   return { rewardPath, gradingPath, reward, grading };
 }

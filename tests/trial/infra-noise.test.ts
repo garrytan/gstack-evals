@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -31,11 +31,16 @@ const scratch = (name: string): string => {
 };
 afterAll(() => roots.forEach((d) => rmSync(d, { recursive: true, force: true })));
 
-function makeDockerStub(dir: string, opts: { stepExit?: number; inspectOut?: string; inspectExit?: number } = {}): string {
+function makeDockerStub(
+  dir: string,
+  opts: { stepExit?: number; inspectOut?: string; inspectExit?: number; rmExit?: number; rmStderr?: string } = {},
+): string {
   const bin = join(dir, "docker");
   const stepExit = opts.stepExit ?? 0;
-  const inspectOut = opts.inspectOut ?? "false";
+  const inspectOut = opts.inspectOut ?? "false|2026-12-11T16:00:00Z";
   const inspectExit = opts.inspectExit ?? 0;
+  const rmExit = opts.rmExit ?? 0;
+  const rmStderr = opts.rmStderr ?? "";
   writeFileSync(
     bin,
     [
@@ -47,7 +52,7 @@ function makeDockerStub(dir: string, opts: { stepExit?: number; inspectOut?: str
       'printf "%s\\n" "---" >> "$d/calls.log"',
       'case "$cmd" in',
       '  inspect) printf "%s\\n" ' + JSON.stringify(inspectOut) + '; exit ' + inspectExit + ' ;;',
-      "  rm) exit 0 ;;",
+      '  rm) ' + (rmStderr ? 'printf "%s\\n" ' + JSON.stringify(rmStderr) + ' >&2; ' : '') + 'exit ' + rmExit + ' ;;',
       "  run)",
       '    for a in "$@"; do',
       '      if [ "$a" = "-d" ]; then exit 0; fi',
@@ -174,8 +179,62 @@ describe("docker resource envelope (floor vs bounded spike ceiling)", () => {
     expect(session.inspectOomKilled?.()).toBe(false);
 
     const inspectCall = readCalls(oomDir).find((c) => c[0] === "inspect")!;
-    expect(inspectCall.slice(0, 3)).toEqual(["inspect", "--format", "{{.State.OOMKilled}}"]);
+    expect(inspectCall.slice(0, 3)).toEqual(["inspect", "--format", "{{.State.OOMKilled}}|{{.State.StartedAt}}"]);
     expect(inspectCall.join(" ")).not.toContain("Env");
+
+    // Exit 137 when docker inspect fails must flag oomInspectFailed (never silently misclassify as non-OOM)
+    const inspectFailDir = scratch("inspect-fail-137");
+    mkdirSync(join(inspectFailDir, "work"), { recursive: true });
+    mkdirSync(join(inspectFailDir, "fixtures"), { recursive: true });
+    const inspectFailDocker = makeDockerStub(inspectFailDir, { stepExit: 137, inspectExit: 1 });
+    const inspectFailStep = dockerSandbox({ trialImage: "trial:v1", docker: inspectFailDocker }).step("check", "true", "t1", {
+      work: join(inspectFailDir, "work"),
+      fixtures: join(inspectFailDir, "fixtures"),
+      env: {},
+      timeoutMs: 10_000,
+    });
+    expect(inspectFailStep.exitCode).toBe(137);
+    expect(inspectFailStep.oomKilled).toBeUndefined();
+    expect(inspectFailStep.oomInspectFailed).toBe(true);
+
+    // Exit 125 when container never started -> daemonFailed=true; when container DID start -> daemonFailed=undefined
+    const daemonFailDir = scratch("daemon-125");
+    mkdirSync(join(daemonFailDir, "work"), { recursive: true });
+    mkdirSync(join(daemonFailDir, "fixtures"), { recursive: true });
+    const daemonFailDocker = makeDockerStub(daemonFailDir, { stepExit: 125, inspectOut: "false|0001-01-01T00:00:00Z" });
+    const daemonFailStep = dockerSandbox({ trialImage: "trial:v1", docker: daemonFailDocker }).step("check", "true", "t1", {
+      work: join(daemonFailDir, "work"),
+      fixtures: join(daemonFailDir, "fixtures"),
+      env: {},
+      timeoutMs: 10_000,
+    });
+    expect(daemonFailStep.daemonFailed).toBe(true);
+
+    const inContainer125Dir = scratch("in-container-125");
+    mkdirSync(join(inContainer125Dir, "work"), { recursive: true });
+    mkdirSync(join(inContainer125Dir, "fixtures"), { recursive: true });
+    const inContainer125Docker = makeDockerStub(inContainer125Dir, { stepExit: 125, inspectOut: "false|2026-12-11T16:00:00Z" });
+    const inContainer125Step = dockerSandbox({ trialImage: "trial:v1", docker: inContainer125Docker }).step("check", "exit 125", "t1", {
+      work: join(inContainer125Dir, "work"),
+      fixtures: join(inContainer125Dir, "fixtures"),
+      env: {},
+      timeoutMs: 10_000,
+    });
+    expect(inContainer125Step.exitCode).toBe(125);
+    expect(inContainer125Step.daemonFailed).toBeUndefined();
+
+    // Failed docker rm -f surfaces cleanupWarning instead of being silently swallowed
+    const rmWarnDir = scratch("rm-warn");
+    mkdirSync(join(rmWarnDir, "work"), { recursive: true });
+    mkdirSync(join(rmWarnDir, "fixtures"), { recursive: true });
+    const rmWarnDocker = makeDockerStub(rmWarnDir, { stepExit: 0, rmExit: 1, rmStderr: "daemon busy" });
+    const rmWarnStep = dockerSandbox({ trialImage: "trial:v1", docker: rmWarnDocker }).step("check", "true", "t1", {
+      work: join(rmWarnDir, "work"),
+      fixtures: join(rmWarnDir, "fixtures"),
+      env: {},
+      timeoutMs: 10_000,
+    });
+    expect(rmWarnStep.cleanupWarning).toContain("daemon busy");
 
     // Exit 137 when Docker State.OOMKilled is false (for example timeout -k or kill -9) must NOT set oomKilled
     const nonOom137Dir = scratch("non-oom-137");
@@ -307,9 +366,14 @@ describe("runTrial provenance, OOM isolation, and opt-in separate verifier hook"
     isolation?: "docker" | "process";
     checkExit?: number;
     checkOom?: boolean;
+    checkDaemonFailed?: boolean;
+    checkInspectFailed?: boolean;
+    bareCheckExit?: number;
+    bareCheckOom?: boolean;
     agentOom?: boolean;
     stageThrow?: Error;
   } = {}): Sandbox {
+    let checkCalls = 0;
     return {
       isolation: opts.isolation ?? "process",
       resources: { memoryReservationMb: 512, memoryLimitMb: 1536 },
@@ -323,14 +387,22 @@ describe("runTrial provenance, OOM isolation, and opt-in separate verifier hook"
         if (role === "check" && o.separateDeliverables && opts.stageThrow) {
           throw opts.stageThrow;
         }
-        const exitCode = role === "check" ? (opts.checkExit ?? 0) : 0;
-        return {
-          exitCode,
-          timedOut: false,
-          stdout: "",
-          stderr: exitCode === 137 ? "Killed" : "",
-          ...(role === "check" && opts.checkOom ? { oomKilled: true } : {}),
-        };
+        if (role === "check") {
+          checkCalls++;
+          const isBare = checkCalls > 1;
+          const exitCode = isBare ? (opts.bareCheckExit ?? opts.checkExit ?? 0) : (opts.checkExit ?? 0);
+          const oomKilled = isBare ? opts.bareCheckOom === true : opts.checkOom === true;
+          return {
+            exitCode,
+            timedOut: false,
+            stdout: "",
+            stderr: exitCode === 137 ? "Killed" : "",
+            ...(oomKilled ? { oomKilled: true } : {}),
+            ...(!isBare && opts.checkDaemonFailed ? { daemonFailed: true } : {}),
+            ...(!isBare && opts.checkInspectFailed ? { oomInspectFailed: true } : {}),
+          };
+        }
+        return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
       },
       agent: (): AgentSession => ({
         exec: () => ({ exitCode: 0, timedOut: false, stdout: "", stderr: "" }),
@@ -470,14 +542,14 @@ describe("runTrial provenance, OOM isolation, and opt-in separate verifier hook"
     expect(checkSigkillRun.failure_class).toBe("model_failure");
     expect(checkSigkillRun.infra_error).toBeNull();
 
-    // Case 2c: Docker daemon error (exit 125) on check -> E_VERIFIER + container_crash
+    // Case 2c: Confirmed Docker daemon error (exit 125, container never started) -> E_VERIFIER + container_crash
     const check125Dir = join(root, "check-125");
     mkdirSync(check125Dir, { recursive: true });
     const check125Run = await runTrial({
       cell: { model: "claude-opus-5-5", arm: "bare", round: 1, trial: 0 },
       task: { id: "t1", prompt: "solve", check: "true" },
       tasksDir,
-      sandbox: fakeSandbox({ isolation: "docker", checkExit: 125 }),
+      sandbox: fakeSandbox({ isolation: "docker", checkExit: 125, checkDaemonFailed: true }),
       agent: { run: async () => baseOutcome({ exit_code: 0 }) },
       dir: check125Dir,
       timeoutS: 30,
@@ -487,6 +559,81 @@ describe("runTrial provenance, OOM isolation, and opt-in separate verifier hook"
     expect(check125Run.record.termination).toEqual({ kind: "missing", code: "E_VERIFIER" });
     expect(check125Run.failure_class).toBe("infra_error");
     expect(check125Run.infra_error).toBe("container_crash");
+
+    // Case 2d: Check container that started and itself exited 125 stays a scored model failure (not E_VERIFIER)
+    const inContainer125Dir = join(root, "check-in-container-125");
+    mkdirSync(inContainer125Dir, { recursive: true });
+    const inContainer125Run = await runTrial({
+      cell: { model: "claude-opus-5-5", arm: "bare", round: 1, trial: 0 },
+      task: { id: "t1", prompt: "solve", check: "exit 125" },
+      tasksDir,
+      sandbox: fakeSandbox({ isolation: "docker", checkExit: 125, checkDaemonFailed: false }),
+      agent: { run: async () => baseOutcome({ exit_code: 0 }) },
+      dir: inContainer125Dir,
+      timeoutS: 30,
+      stateRoot: false,
+    });
+    expect(inContainer125Run.record.check).toBe(false);
+    expect(inContainer125Run.record.termination).toEqual({ kind: "completed" });
+    expect(inContainer125Run.failure_class).toBe("model_failure");
+
+    // Case 2e: Exit 137 with failed Docker inspect leaves the trial unscored E_VERIFIER (not a false model zero)
+    const inspectFailDir = join(root, "check-inspect-fail");
+    mkdirSync(inspectFailDir, { recursive: true });
+    const inspectFailRun = await runTrial({
+      cell: { model: "claude-opus-5-5", arm: "bare", round: 1, trial: 0 },
+      task: { id: "t1", prompt: "solve", check: "true" },
+      tasksDir,
+      sandbox: fakeSandbox({ isolation: "docker", checkExit: 137, checkInspectFailed: true }),
+      agent: { run: async () => baseOutcome({ exit_code: 0 }) },
+      dir: inspectFailDir,
+      timeoutS: 30,
+      stateRoot: false,
+    });
+    expect(inspectFailRun.record.check).toBeNull();
+    expect(inspectFailRun.record.termination).toEqual({ kind: "missing", code: "E_VERIFIER" });
+    expect(inspectFailRun.failure_class).toBe("infra_error");
+
+    // Case 2f: Unconfirmed agent exit 137 (agentOom=false) does NOT falsely mark oom_killed or skip scoring
+    const unconfirmedAgent137Dir = join(root, "agent-137-unconfirmed");
+    mkdirSync(unconfirmedAgent137Dir, { recursive: true });
+    const unconfirmedAgent137Run = await runTrial({
+      cell: { model: "claude-opus-5-5", arm: "bare", round: 1, trial: 0 },
+      task: { id: "t1", prompt: "solve", check: "exit 1" },
+      tasksDir,
+      sandbox: fakeSandbox({ isolation: "docker", checkExit: 1, agentOom: false }),
+      agent: { run: async () => baseOutcome({ termination: { kind: "completed" }, exit_code: 137 }) },
+      dir: unconfirmedAgent137Dir,
+      timeoutS: 30,
+      stateRoot: false,
+    });
+    expect(unconfirmedAgent137Run.record.check).toBe(false);
+    expect(unconfirmedAgent137Run.record.termination).toEqual({ kind: "completed" });
+    expect(unconfirmedAgent137Run.failure_class).toBe("model_failure");
+    expect(unconfirmedAgent137Run.infra_error).toBeNull();
+
+    // Case 2g: Bare recheck (after placeholder drop) that suffers confirmed Docker OOM is E_VERIFIER, not a scored fail
+    const bareOomDir = join(root, "bare-check-oom");
+    mkdirSync(bareOomDir, { recursive: true });
+    const bareOomRun = await runTrial({
+      cell: { model: "claude-opus-5-5", arm: "bare", round: 1, trial: 0 },
+      task: { id: "t1", prompt: "solve", check: "true" },
+      tasksDir,
+      sandbox: fakeSandbox({ isolation: "docker", checkExit: 0, bareCheckExit: 137, bareCheckOom: true }),
+      agent: {
+        run: async () => {
+          symlinkSync("/etc/hosts", join(bareOomDir, "work", "t1", "escape-link"));
+          return baseOutcome({ exit_code: 0 });
+        },
+      },
+      dir: bareOomDir,
+      timeoutS: 30,
+      stateRoot: false,
+    });
+    expect(bareOomRun.record.check).toBeNull();
+    expect(bareOomRun.record.termination).toEqual({ kind: "missing", code: "E_VERIFIER" });
+    expect(bareOomRun.failure_class).toBe("infra_error");
+    expect(bareOomRun.infra_error).toBe("oom_killed");
 
     // Case 3: Normal check exit 1 -> record.check = false + model_failure
     const modelFailDir = join(root, "model-fail");
@@ -505,14 +652,14 @@ describe("runTrial provenance, OOM isolation, and opt-in separate verifier hook"
     expect(modelFailRun.failure_class).toBe("model_failure");
     expect(modelFailRun.infra_error).toBeNull();
 
-    // Case 4: DeliverableStageError from adversarial agent deliverable fails the cell cleanly instead of crashing runTrial
+    // Case 4a: Submission-caused DeliverableStageError fails the cell as model_failure
     const stageErrDir = join(root, "stage-err");
     mkdirSync(stageErrDir, { recursive: true });
     const stageErrRun = await runTrial({
       cell: { model: "claude-opus-5-5", arm: "bare", round: 1, trial: 0 },
       task: { id: "t1", prompt: "solve", check: "true" },
       tasksDir,
-      sandbox: fakeSandbox({ isolation: "docker", stageThrow: new DeliverableStageError("symlink escapes source directory") }),
+      sandbox: fakeSandbox({ isolation: "docker", stageThrow: new DeliverableStageError("symlink escapes source directory", "submission") }),
       agent: { run: async () => baseOutcome({ exit_code: 0 }) },
       dir: stageErrDir,
       timeoutS: 30,
@@ -521,6 +668,47 @@ describe("runTrial provenance, OOM isolation, and opt-in separate verifier hook"
     });
     expect(stageErrRun.record.check).toBe(false);
     expect(stageErrRun.failure_class).toBe("model_failure");
+
+    // Case 4b: Config-caused DeliverableStageError records unscored E_VERIFIER missing (never a model zero)
+    const stageCfgDir = join(root, "stage-cfg-err");
+    mkdirSync(stageCfgDir, { recursive: true });
+    const stageCfgRun = await runTrial({
+      cell: { model: "claude-opus-5-5", arm: "bare", round: 1, trial: 0 },
+      task: { id: "t1", prompt: "solve", check: "true" },
+      tasksDir,
+      sandbox: fakeSandbox({ isolation: "docker", stageThrow: new DeliverableStageError("staging destination must be empty", "config") }),
+      agent: { run: async () => baseOutcome({ exit_code: 0 }) },
+      dir: stageCfgDir,
+      timeoutS: 30,
+      stateRoot: false,
+      separateDeliverables: { deliverables: ["out/answer.txt"] },
+    });
+    expect(stageCfgRun.record.check).toBeNull();
+    expect(stageCfgRun.record.termination).toEqual({ kind: "missing", code: "E_VERIFIER" });
+
+    // Case 5: separateDeliverables on process sandbox fails fast BEFORE agent dispatch
+    let agentCalled = false;
+    const procSepDir = join(root, "proc-sep");
+    mkdirSync(procSepDir, { recursive: true });
+    await expect(
+      runTrial({
+        cell: { model: "claude-opus-5-5", arm: "bare", round: 1, trial: 0 },
+        task: { id: "t1", prompt: "solve", check: "true" },
+        tasksDir,
+        sandbox: fakeSandbox({ isolation: "process" }),
+        agent: {
+          run: async () => {
+            agentCalled = true;
+            return baseOutcome({ exit_code: 0 });
+          },
+        },
+        dir: procSepDir,
+        timeoutS: 30,
+        stateRoot: false,
+        separateDeliverables: { deliverables: ["out/answer.txt"] },
+      }),
+    ).rejects.toThrow(IsolationError);
+    expect(agentCalled).toBe(false);
   });
 
   test("opt-in separateDeliverables hook mounts only declared deliverables into check and refuses setup role", () => {

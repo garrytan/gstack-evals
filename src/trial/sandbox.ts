@@ -54,8 +54,14 @@ export interface SeparateDeliverablesOptions {
 
 export interface StepResult extends ShellResult {
   stdout: string;
-  /** True when the container or process ended with an OOM kill (exit code 137 without timeout or Docker OOMKilled). */
+  /** True when Docker confirmed State.OOMKilled for the container. */
   oomKilled?: boolean;
+  /** True when exit 137 occurred on Docker and State.OOMKilled inspection failed or timed out. */
+  oomInspectFailed?: boolean;
+  /** True when Docker exited 125 and inspection confirmed the container never started. */
+  daemonFailed?: boolean;
+  /** Populated when bounded container cleanup (docker rm -f) failed or timed out. */
+  cleanupWarning?: string;
   /** Artifact staging receipt when separateDeliverables mode ran on a check step. */
   staged?: StagedDeliverablesResult;
 }
@@ -162,10 +168,40 @@ export function dockerResourceFlags(resources?: ResourceEnvelope): string[] {
   return flags;
 }
 
+const DOCKER_INSPECT_TIMEOUT_MS = 10_000;
+const DOCKER_RM_TIMEOUT_MS = 15_000;
+
+export type ContainerStateInspection =
+  | { ok: true; oomKilled: boolean; started: boolean }
+  | { ok: false; error: string };
+
+/** Queries only State.OOMKilled and State.StartedAt for a Docker container (never inspects container Env). */
+export function inspectContainerState(docker: string, name: string): ContainerStateInspection {
+  const r = spawnSync(docker, ["inspect", "--format", "{{.State.OOMKilled}}|{{.State.StartedAt}}", name], {
+    encoding: "utf8",
+    timeout: DOCKER_INSPECT_TIMEOUT_MS,
+  });
+  if (r.status !== 0) {
+    const reason = (r.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT"
+      ? "docker inspect timed out"
+      : String(r.stderr ?? r.error?.message ?? "docker inspect exited " + String(r.status)).trim() || "docker inspect failed";
+    return { ok: false, error: reason };
+  }
+  const raw = String(r.stdout ?? "").trim();
+  const pipe = raw.indexOf("|");
+  const oomStr = (pipe >= 0 ? raw.slice(0, pipe) : raw).trim();
+  const startedAt = pipe >= 0 ? raw.slice(pipe + 1).trim() : "";
+  return {
+    ok: true,
+    oomKilled: oomStr === "true",
+    started: startedAt.length > 0 && !startedAt.startsWith("0001-01-01"),
+  };
+}
+
 /** Queries only State.OOMKilled for a Docker container (never inspects container Env). */
 export function inspectContainerOomKilled(docker: string, name: string): boolean {
-  const r = spawnSync(docker, ["inspect", "--format", "{{.State.OOMKilled}}", name], { encoding: "utf8", timeout: 10_000 });
-  return r.status === 0 && String(r.stdout ?? "").trim() === "true";
+  const st = inspectContainerState(docker, name);
+  return st.ok && st.oomKilled;
 }
 
 function result(r: ReturnType<typeof spawnSync>): StepResult {
@@ -182,8 +218,8 @@ function result(r: ReturnType<typeof spawnSync>): StepResult {
 
 /**
  * docker run with the env between its flags and its image, credential values through the docker client's own env, and
- * the named container removed on timeout (or always in finally when inspectOom is enabled so State.OOMKilled can be
- * verified before removal without confusing non-OOM exit 137 with an OOM kill).
+ * the named container removed with a bounded timeout (always in finally when inspectOom is enabled so State.OOMKilled
+ * and State.StartedAt can be verified before removal without confusing non-OOM exit 137 or in-container exit 125).
  */
 function dockerStep(
   docker: string,
@@ -198,16 +234,35 @@ function dockerStep(
   const client = Object.fromEntries(["PATH", "HOME", "DOCKER_HOST", "DOCKER_CONFIG", "DOCKER_CONTEXT", "XDG_RUNTIME_DIR"].flatMap((k) => (process.env[k] ? [[k, process.env[k]!]] : [])));
   const r = result(spawnSync(docker, ["run", "--name", name, ...flags, ...envArgs, ...image], { env: { ...client, ...clientEnv }, timeout: timeoutMs, encoding: "utf8", maxBuffer: STEP_BUFFER }));
   if (inspectOom) {
+    let out: StepResult = r;
     try {
-      if (!r.timedOut && r.exitCode === 137 && inspectContainerOomKilled(docker, name)) {
-        return { ...r, oomKilled: true };
+      if (!r.timedOut && r.exitCode === 137) {
+        const st = inspectContainerState(docker, name);
+        if (!st.ok) {
+          out = { ...r, oomInspectFailed: true, error: r.error ? r.error + "; " + st.error : st.error };
+        } else if (st.oomKilled) {
+          out = { ...r, oomKilled: true };
+        }
+      } else if (!r.timedOut && r.exitCode === 125) {
+        const st = inspectContainerState(docker, name);
+        if (!st.ok || !st.started) {
+          out = { ...r, daemonFailed: true };
+        }
       }
-      return r;
     } finally {
-      spawnSync(docker, ["rm", "-f", name], { stdio: "ignore" });
+      const rmRes = spawnSync(docker, ["rm", "-f", name], { encoding: "utf8", timeout: DOCKER_RM_TIMEOUT_MS });
+      if (rmRes.status !== 0 && !out.daemonFailed) {
+        const detail = (rmRes.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT"
+          ? "docker rm -f timed out"
+          : String(rmRes.stderr ?? rmRes.error?.message ?? "exit " + String(rmRes.status)).trim();
+        if (detail && !/no such container/i.test(detail)) {
+          out = { ...out, cleanupWarning: "failed to remove container " + name + ": " + detail };
+        }
+      }
     }
+    return out;
   }
-  if (r.timedOut) spawnSync(docker, ["rm", "-f", name], { stdio: "ignore" });
+  if (r.timedOut) spawnSync(docker, ["rm", "-f", name], { stdio: "ignore", timeout: DOCKER_RM_TIMEOUT_MS });
   return r;
 }
 
@@ -294,7 +349,7 @@ export function dockerSandbox(opts: { trialImage: string; armImage?: string; doc
         },
         inspectOomKilled: () => (!stopped ? inspectContainerOomKilled(docker, name) : false),
         stop: () => {
-          if (!stopped) spawnSync(docker, ["rm", "-f", name], { stdio: "ignore" });
+          if (!stopped) spawnSync(docker, ["rm", "-f", name], { stdio: "ignore", timeout: DOCKER_RM_TIMEOUT_MS });
           stopped = true;
         },
       };

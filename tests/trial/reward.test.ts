@@ -428,5 +428,17 @@ describe("writeRewardBundle and multi-channel partial credit", () => {
         timestamp_utc: ts,
       }),
     ).toThrow("overall_score must be 0");
+
+    const dupDir = scratch("dup-reward");
+    const validBundle = {
+      submission_exists: true,
+      build_ok: true,
+      checks_passed: 1,
+      checks_total: 1,
+      regrade_inputs_sha256: digest,
+      timestamp_utc: ts,
+    };
+    writeRewardBundle(dupDir, validBundle);
+    expect(() => writeRewardBundle(dupDir, validBundle)).toThrow("already exists");
   });
 });

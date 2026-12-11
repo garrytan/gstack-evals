@@ -270,7 +270,7 @@ export function classifyFailure(input: FailureClassificationInput): FailureClass
   if (input.oom_killed === true) {
     return { failure_class: "infra_error", infra_error: "oom_killed", counts_as_model_failure: false, reason: "container runtime reported OOMKilled" };
   }
-  if (!isTimeout && input.exit_code === 137) {
+  if (!isTimeout && input.exit_code === 137 && input.oom_killed !== false) {
     return { failure_class: "infra_error", infra_error: "oom_killed", counts_as_model_failure: false, reason: "process exited 137 (SIGKILL / OOM)" };
   }
   if (isTimeout) {
@@ -293,7 +293,7 @@ export function classifyFailure(input: FailureClassificationInput): FailureClass
     (t?.kind === "missing" && CONTAINER_CRASH_CODES.has(t.code)) ||
     input.outcome_state === "incomplete:sandbox_error" ||
     (input.sandbox_step === "agent_container" && ((input.exit_code !== undefined && input.exit_code !== null && input.exit_code !== 0) || diag.length > 0)) ||
-    (typeof input.exit_code === "number" && CRASH_EXIT_CODES.has(input.exit_code)) ||
+    (nonCompletedOrInfraStep && typeof input.exit_code === "number" && CRASH_EXIT_CODES.has(input.exit_code)) ||
     (typeof input.signal === "string" && CRASH_SIGNALS.has(input.signal)) ||
     (nonCompletedOrInfraStep && diag.length > 0 && CONTAINER_CRASH_RE.test(diag))
   ) {
