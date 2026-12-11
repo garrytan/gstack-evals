@@ -25,6 +25,8 @@ describe("roster (amended R138)", () => {
     expect(resolvePanelModelAlias("astra")).toBe("openai/gpt-6.3-astra");
     expect(resolvePanelModelAlias("ASTRA")).toBe("openai/gpt-6.3-astra");
     expect(resolvePanelModelAlias("openai/gpt-6.2-astra")).toBe("openai/gpt-6.2-astra");
+    expect(resolvePanelModelAlias("constructor")).toBe("constructor");
+    expect(resolvePanelModelAlias("__proto__")).toBe("__proto__");
     expect([...PANEL_BACKUPS]).toEqual(["x-ai/grok-4.7", "deepseek/deepseek-v4-pro", "meta/muse-spark-1.3"]);
     expect(MIN_PANEL_FAMILIES).toBe(3);
     expect(PANEL_ALL_MODELS.some((m) => /fable/.test(m))).toBe(false);

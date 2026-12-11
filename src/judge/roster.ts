@@ -18,7 +18,10 @@ export const ASTRA_63_FROM = "2026-12-11";
 export const WEIGHTING_SCHEME = "family-1.0" as const;
 
 /** Resolves a short panel alias (such as "astra") to its active canonical <lab>/<model> id, leaving other ids unchanged. */
-export const resolvePanelModelAlias = (id: string): string => PANEL_MODEL_ALIASES[id.trim().toLowerCase()] ?? id;
+export const resolvePanelModelAlias = (id: string): string => {
+  const key = id.trim().toLowerCase();
+  return Object.hasOwn(PANEL_MODEL_ALIASES, key) ? PANEL_MODEL_ALIASES[key]! : id;
+};
 
 /** True when s is a real calendar day written YYYY-MM-DD. */
 export const isCalendarDay = (s: string): boolean => {

@@ -2,7 +2,8 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { checkWiki, gitBaseFiles } from "../scripts/wiki.ts";
+import { ASTRA_63_FROM as WIKI_ASTRA_63_FROM, checkWiki, gitBaseFiles } from "../scripts/wiki.ts";
+import { ASTRA_63_FROM as ROSTER_ASTRA_63_FROM } from "../src/judge/roster.ts";
 
 const repoRoot = join(import.meta.dir, "..");
 const roots: string[] = [];
@@ -394,6 +395,7 @@ describe("practice 5: the judge check", () => {
   });
 
   test("active frontier panel (2026-12-11+) requires gpt-6.3-astra and rejects gpt-6.2-astra while preserving Carbon and non-OpenAI seats", () => {
+    expect(WIKI_ASTRA_63_FROM).toBe(ROSTER_ASTRA_63_FROM);
     const id = "2026-12-11-geva-9-hook-prereg";
     const run = (j: string, lines: string) =>
       check(prereg(PASSING_PREREG.replace("Judge: openai/gpt-6-astra scores anthropic/claude-opus-5-5", j).replace("Labels by: people\n", lines).replace("Labelled outputs: 40", "Labelled outputs: 100"), id));

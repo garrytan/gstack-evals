@@ -21,7 +21,7 @@ import { PANEL_ROUTES } from "../adapters/judge.ts";
 import { cellFor } from "../arms/cells.ts";
 import { CODES, docAnchor, type ReasonCode } from "../errors/codes.ts";
 import { judgeParse, parseJudgment } from "../grade/adjudicate.ts";
-import { labOf, seatVoters } from "../judge/roster.ts";
+import { labOf, resolvePanelModelAlias, seatVoters } from "../judge/roster.ts";
 import { chatPrice, OPENROUTER_MODELS, openRouterRouting } from "../runner/pricing/prices.ts";
 import { MeteringProxy, type BindRequest } from "../runner/proxy/metering-proxy.ts";
 import { checkVacuity, type ShellRunner } from "../skill-eval/contract/vacuity.ts";
@@ -525,13 +525,13 @@ export function resolveModelRoute(
   }
 
   if (Object.hasOwn(OPENROUTER_MODELS, raw)) return finalize({ provider: "openrouter", probeModel: raw });
-  if (Object.hasOwn(PANEL_ROUTES, lower)) {
-    const panelRoute = PANEL_ROUTES[lower]!;
+  const aliasTarget = resolvePanelModelAlias(raw).toLowerCase();
+  if (Object.hasOwn(PANEL_ROUTES, aliasTarget)) {
+    const panelRoute = PANEL_ROUTES[aliasTarget]!;
     if (isPreflightProvider(panelRoute.provider)) {
       return finalize({ provider: panelRoute.provider, probeModel: panelRoute.api });
     }
   }
-  if (lower === "astra") return finalize({ provider: "openai", probeModel: "gpt-6.3-astra" });
   if (lower === "particle-1") return finalize({ provider: "openrouter", probeModel: "particle-ai/particle-1", providerPin: "particle-ai" });
   if (lower === "deepseek-v4.1-flash-1017") return finalize({ provider: "openrouter", probeModel: "deepseek/deepseek-v4.1-flash-1017", providerPin: "deepseek" });
   if (raw.includes("/")) return finalize({ provider: "openrouter", probeModel: raw });
