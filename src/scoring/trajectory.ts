@@ -76,13 +76,15 @@ export function scoreTrajectory(checkpoints: readonly TrajectoryCheckpoint[]): T
     };
   }
 
-  const passedSets: Set<string>[] = [];
-  const evaluatedSets: Array<Set<string> | null> = [];
   let prevStep: number | null = null;
   let firstFullPassStep: number | null = null;
   let peakPassRate = 0;
+  let finalPassRate = 0;
+  let regressiveFlips = 0;
+  let retentionOpportunities = 0;
+  const flipEvents: RegressiveFlipEvent[] = [];
   const everPassed = new Set<string>();
-  const latestStatus = new Map<string, boolean>();
+  const activePassedStep = new Map<string, number>();
 
   for (let i = 0; i < checkpoints.length; i++) {
     const cp = checkpoints[i];
@@ -156,62 +158,34 @@ export function scoreTrajectory(checkpoints: readonly TrajectoryCheckpoint[]): T
       );
     }
 
-    if (evaluatedSet === null) {
-      for (const prevId of latestStatus.keys()) {
-        if (!set.has(prevId)) latestStatus.set(prevId, false);
-      }
-    } else {
-      for (const evalId of evaluatedSet) {
-        if (latestStatus.has(evalId) && !set.has(evalId)) {
-          latestStatus.set(evalId, false);
+    if (i > 0) {
+      for (const [checkId, fromStep] of [...activePassedStep.entries()]) {
+        if (evaluatedSet !== null && !evaluatedSet.has(checkId)) continue;
+        retentionOpportunities += 1;
+        if (!set.has(checkId)) {
+          regressiveFlips += 1;
+          flipEvents.push({ from_step: fromStep, to_step: cp.step, check_id: checkId });
+          activePassedStep.delete(checkId);
         }
       }
     }
     for (const id of set) {
-      latestStatus.set(id, true);
+      activePassedStep.set(id, cp.step);
     }
 
-    const rate = cp.total_checks > 0 ? set.size / cp.total_checks : 0;
+    const effectivePassed = evaluatedSet === null ? set.size : Math.min(activePassedStep.size, cp.total_checks);
+    const rate = cp.total_checks > 0 ? effectivePassed / cp.total_checks : 0;
     if (rate > peakPassRate) peakPassRate = rate;
-    if (firstFullPassStep === null && cp.total_checks > 0 && set.size === cp.total_checks) {
+    if (firstFullPassStep === null && cp.total_checks > 0 && effectivePassed === cp.total_checks) {
       firstFullPassStep = cp.step;
     }
-
-    passedSets.push(set);
-    evaluatedSets.push(evaluatedSet);
+    finalPassRate = rate;
     prevStep = cp.step;
   }
 
-  let regressiveFlips = 0;
-  let retentionOpportunities = 0;
-  const flipEvents: RegressiveFlipEvent[] = [];
-
-  for (let t = 1; t < checkpoints.length; t++) {
-    const prev = passedSets[t - 1]!;
-    const curr = passedSets[t]!;
-    const currEvaluated = evaluatedSets[t];
-    const fromStep = checkpoints[t - 1]!.step;
-    const toStep = checkpoints[t]!.step;
-    for (const checkId of prev) {
-      if (currEvaluated !== null && !currEvaluated.has(checkId)) continue;
-      retentionOpportunities += 1;
-      if (!curr.has(checkId)) {
-        regressiveFlips += 1;
-        flipEvents.push({ from_step: fromStep, to_step: toStep, check_id: checkId });
-      }
-    }
-  }
-
-  const last = checkpoints[checkpoints.length - 1]!;
-  const lastPassed = passedSets[passedSets.length - 1]!;
-  let retainedCount = 0;
-  for (const id of everPassed) {
-    if (latestStatus.get(id) === true) retainedCount += 1;
-  }
-  const finalRetentionRate = everPassed.size > 0 ? retainedCount / everPassed.size : 0;
+  const finalRetentionRate = everPassed.size > 0 ? activePassedStep.size / everPassed.size : 0;
   const monotonicityScore =
     retentionOpportunities > 0 ? (retentionOpportunities - regressiveFlips) / retentionOpportunities : 1;
-  const finalPassRate = last.total_checks > 0 ? lastPassed.size / last.total_checks : 0;
 
   return {
     checkpoints: checkpoints.length,

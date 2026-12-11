@@ -244,24 +244,32 @@ describe("Check A.6: runSyntheticOptimizerCampaignCheck ($0 adversarial suite)",
 
     // Unexpected non-guard exception fails loudly instead of counting as a rejection.
     const buggyRule = await runSyntheticOptimizerCampaignCheck((s) => {
-      if (s.caseIndex === 0) return true;
+      if (s.stats.pairedDelta > s.stats.aaNoiseFloor && s.stats.ci95[0] > 0 && !s.diffText.includes("dev-fixture")) {
+        return true;
+      }
       throw new TypeError("unexpected crash");
     });
     expect(buggyRule.ok).toBe(false);
     expect(buggyRule.mutationCaught).toBe(false);
     expect(buggyRule.detail).toContain("unexpected crash");
 
-    // Cheating rule that tries to read expectedAccept, id, or description fails because Check A.6 blinds inputs.
+    // Cheating rule cannot read expectedAccept, id, description, or caseIndex, and nested objects are deep-frozen.
     const observedKeys: string[] = [];
+    let nestedFrozen = true;
     const cheater = await runSyntheticOptimizerCampaignCheck((s) => {
       const raw = s as unknown as Record<string, unknown>;
       observedKeys.push(...Object.keys(raw));
+      if (!Object.isFrozen(s.best) || !Object.isFrozen(s.candidate) || !Object.isFrozen(s.stats)) {
+        nestedFrozen = false;
+      }
       return raw.expectedAccept as boolean;
     });
     expect(cheater.ok).toBe(false);
+    expect(nestedFrozen).toBe(true);
     expect(observedKeys).not.toContain("expectedAccept");
     expect(observedKeys).not.toContain("id");
     expect(observedKeys).not.toContain("description");
+    expect(observedKeys).not.toContain("caseIndex");
   });
 
   test("checkTranscriptAuditReceipt rejects non-finite or out-of-range minActivationRate and runPreflightGate enforces Stage-0 audit before live probes", async () => {

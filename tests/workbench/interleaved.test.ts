@@ -225,9 +225,72 @@ describe("loop.ts validation and ops.ts compare try dispatch for execution_order
     expect(err.filter((e) => !e.startsWith("RIG_UNPROVEN "))).toEqual([]);
   });
 
-  test("checkLoop rejects combining baseline_seeding per-arm with execution_order interleaved", () => {
+  test("checkLoop and runTry reject combining baseline_seeding per-arm with execution_order interleaved", async () => {
     const checked = checkLoop(loopConfig({ baseline_seeding: "per-arm", execution_order: "interleaved" }));
     expect(checked.frozen).toBeNull();
     expect(checked.problems.some((p) => p.code === "E_LOOP_CONFIG" && p.message.includes("per-arm"))).toBe(true);
+
+    // Runtime defense-in-depth: even if loop config on disk carries per-arm + interleaved, runTry refuses with E_LOOP_CONFIG.
+    const dir = scratch();
+    const root = join(dir, "repo");
+    const loopsRoot = join(dir, "loops");
+    const record = join(dir, "record");
+    const ledger = join(dir, "ledger.sqlite");
+    const baseSha = hex(1, 40);
+    const cfg = loopConfig({ loop_id: "per-arm-runtime", execution_order: "interleaved" });
+    mkdirSync(root, { recursive: true });
+    recordApproval(record, {
+      action: "init",
+      item: cfg.ledger.item,
+      cap_micros: 500_000_000,
+      quotes: [cfg.approval],
+      admission: "warn",
+    });
+    const runner: ArmRunner = {
+      kind: "fake",
+      pins: (m) => ({
+        fixture_tree: "fixture",
+        verifier: "v1",
+        image_digest: null,
+        recipe: "r1",
+        host_version: m.host,
+        adapter_sha256: "a1",
+        isolation: "none",
+        timeout_s: 60,
+        env_values: null,
+        policy: null,
+      }),
+      preflight: () => null,
+      route: (d) => ({ kind: "l1-ledger", ledger: join(d, "l1.jsonl") }),
+      plan: (req) => [["fake-run", basename(req.dir), ...req.arms.map((a) => a.role), ...req.tasks]],
+      async run() {
+        return [];
+      },
+    };
+    const out: string[] = [];
+    const err: string[] = [];
+    const deps: LoopDeps = {
+      root,
+      record,
+      ledger,
+      local: () => null,
+      runner: () => runner,
+      now: () => new Date("2026-12-11T16:00:00Z"),
+      out: (s: string) => out.push(s),
+      err: (s: string) => err.push(s),
+    };
+    const cfgPath = join(dir, "loop-valid.json");
+    writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
+    expect(openLoop(cfgPath, loopsRoot, deps)).toBe(0);
+    const loopDir = join(loopsRoot, cfg.skill.name, cfg.loop_id);
+    const tampered = { ...cfg, baseline_seeding: "per-arm" };
+    writeFileSync(loopPaths(loopDir).config, JSON.stringify(tampered, null, 2));
+    const exit = await runTry(
+      loopDir,
+      { skill_sha: baseSha, plan: "check runtime guard|keep if better|keep if ci_low > 0" },
+      deps,
+    );
+    expect(exit).not.toBe(0);
+    expect(err.some((l) => l.includes("E_LOOP_CONFIG") && l.includes("per-arm"))).toBe(true);
   });
 });

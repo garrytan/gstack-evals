@@ -147,7 +147,21 @@ describe("scoreTrajectory multi-step non-regression checkpoints", () => {
     expect(disjoint.flip_events).toEqual([]);
     expect(disjoint.non_regressive).toBe(true);
     expect(disjoint.final_retention_rate).toBe(1);
+    expect(disjoint.final_pass_rate).toBe(1);
+    expect(disjoint.first_full_pass_step).toBe(2);
     expect(disjoint.monotonicity_score).toBe(1);
+
+    // 3-step skip-then-fail: a passes at step 1, skipped at step 2, fails at step 3 -> 1 regressive flip (1 -> 3).
+    const skipThenFail = scoreTrajectory([
+      { step: 1, evaluated_checks: ["a"], passed_checks: ["a"], total_checks: 2 },
+      { step: 2, evaluated_checks: ["b"], passed_checks: ["b"], total_checks: 2 },
+      { step: 3, evaluated_checks: ["a"], passed_checks: [], total_checks: 2 },
+    ]);
+    expect(skipThenFail.regressive_flips).toBe(1);
+    expect(skipThenFail.non_regressive).toBe(false);
+    expect(skipThenFail.flip_events).toEqual([{ from_step: 1, to_step: 3, check_id: "a" }]);
+    expect(skipThenFail.final_retention_rate).toBe(0.5);
+    expect(skipThenFail.final_pass_rate).toBe(0.5);
 
     // When a previously passing check IS re-evaluated and fails, count it as a regressive flip.
     const trueFlip = scoreTrajectory([

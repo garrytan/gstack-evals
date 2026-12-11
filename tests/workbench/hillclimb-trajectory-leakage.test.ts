@@ -460,5 +460,55 @@ describe("hillclimb trajectory summary and pre-eval leakage wiring", () => {
     ).rejects.toThrow(/Stage-0 transcript audit failed/i);
     expect(executed).toBe(false);
     expect(loadOvernightBudget(budgetPath, 80).activeReservedUsd).toBe(0);
+
+    // requireTranscriptAudit: true must still fail closed when overnight_cap_usd <= $25.
+    const smallPolicy = parseHillclimbTemplate({
+      hillclimb: {
+        target: "skills/review/SKILL.md",
+        overnight_cap_usd: 20,
+        holdout_fraction: 0.3,
+        split_seed: "audit-guard-seed",
+        single_knob: { max_files: 1, max_changed_lines: 80, allowed_paths: ["skills/review/SKILL.md"] },
+        revert_policy: {
+          primary_direction: "higher",
+          min_primary_improvement: 0.02,
+          max_recall_drop: 0,
+          require_false_blocker_drop: false,
+          min_false_blocker_drop: 0,
+          max_cost_spike_ratio: 1.2,
+          max_p95_latency_spike_ratio: 1.2,
+        },
+      },
+    });
+    const smallBudgetPath = join(dir, "small-budget.json");
+    await expect(
+      runGuardedHillclimbStep({
+        budgetPath: smallBudgetPath,
+        stepId: "step-small-missing-audit",
+        stepBudget: { worstCaseUsd: 10 },
+        templatePolicy: smallPolicy,
+        usedUnitIds: split.devUnitIds,
+        holdoutLock: split,
+        diffSummary: DIFF_SUMMARY,
+        best: BASE_BEST,
+        requireTranscriptAudit: true,
+        execute: () => ({ candidate: BETTER_CANDIDATE, actualUsd: 5 }),
+      }),
+    ).rejects.toThrow(/Stage-0 transcript audit failed/i);
+
+    // Policy with maxRegressiveFlips reverts fail-closed when candidate trajectory is omitted.
+    const missingTraj = evaluateHillclimbStep({
+      budget: createOvernightBudget(100),
+      stepBudget: { worstCaseUsd: 10 },
+      holdoutLock: split,
+      usedUnitIds: split.devUnitIds,
+      diffSummary: DIFF_SUMMARY,
+      diffPolicy: { allowedPaths: ["skills/review/SKILL.md"] },
+      candidate: BETTER_CANDIDATE,
+      best: BASE_BEST,
+      decisionPolicy: { maxRegressiveFlips: 0 },
+    });
+    expect(missingTraj.decision.action).toBe("revert");
+    expect(missingTraj.decision.reasons.some((r) => r.includes("candidate trajectory is missing"))).toBe(true);
   });
 });

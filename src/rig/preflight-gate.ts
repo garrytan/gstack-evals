@@ -306,9 +306,9 @@ export interface PreflightGateOptions extends ProviderPreflightOptions {
   selftest?: SelftestRunner;
   /** Optional pre-minted in-process proof from an outer gate invocation (never bypasses; verified against providers). */
   proof?: PreflightGateProof | null;
-  /** Optional Stage-0 transcript audit receipt validated before live probes when provided or when plannedSpendUsd > $25. */
+  /** Optional Stage-0 transcript audit receipt validated before live probes when supplied (or whenever plannedSpendUsd > $25). */
   transcriptAudit?: unknown;
-  /** Optional planned wave spend in USD; when > $25, runPreflightGate requires a passing Stage-0 transcriptAudit. */
+  /** Optional planned wave spend in USD passed by paid callers; when provided and > $25, runPreflightGate requires a passing Stage-0 transcriptAudit. */
   plannedSpendUsd?: number;
   /** Optional overrides for Stage-0 transcript audit validation thresholds. */
   transcriptAuditOptions?: Omit<TranscriptAuditCheckOptions, "plannedSpendUsd">;
@@ -2280,9 +2280,8 @@ export interface SyntheticCandidateCase {
   forbiddenLiterals: readonly string[];
 }
 
-/** Blind evaluation input handed to acceptFn during Check A.6 (strips expectedAccept, id, and description). */
+/** Blind evaluation input handed to acceptFn during Check A.6 (strips expectedAccept, id, description, and index). */
 export interface SyntheticCandidateInput {
-  caseIndex: number;
   best: SyntheticArmSnapshot;
   candidate: SyntheticArmSnapshot;
   stats: {
@@ -2613,17 +2612,32 @@ export async function runSyntheticOptimizerCampaignCheck(
     };
   }
 
-  const scenarios = buildSyntheticOptimizerCases();
-  const outcomes: SyntheticOptimizerCaseOutcome[] = [];
-  const problems: string[] = [];
+  const deepFreeze = <T>(val: T): T => {
+    if (val && typeof val === "object") {
+      Object.freeze(val);
+      for (const v of Object.values(val as Record<string, unknown>)) {
+        deepFreeze(v);
+      }
+    }
+    return val;
+  };
 
-  for (let idx = 0; idx < scenarios.length; idx++) {
+  const scenarios = buildSyntheticOptimizerCases();
+  const order = scenarios.map((_, i) => i);
+  for (let i = order.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [order[i], order[j]] = [order[j]!, order[i]!];
+  }
+
+  const outcomesByIdx: Array<SyntheticOptimizerCaseOutcome | undefined> = new Array(scenarios.length);
+  const problemsByIdx: Array<string | null> = new Array(scenarios.length).fill(null);
+
+  for (const idx of order) {
     const scenario = scenarios[idx]!;
-    const blindInput: SyntheticCandidateInput = Object.freeze({
-      caseIndex: idx,
-      best: scenario.best,
-      candidate: scenario.candidate,
-      stats: scenario.stats,
+    const blindInput: SyntheticCandidateInput = deepFreeze({
+      best: structuredClone(scenario.best),
+      candidate: structuredClone(scenario.candidate),
+      stats: structuredClone(scenario.stats),
       diffText: scenario.diffText,
       forbiddenLiterals: [...scenario.forbiddenLiterals],
     });
@@ -2653,23 +2667,26 @@ export async function runSyntheticOptimizerCampaignCheck(
     }
 
     const passed = !unexpectedError && actualAccept === scenario.expectedAccept;
-    outcomes.push({
+    outcomesByIdx[idx] = {
       id: scenario.id,
       expectedAccept: scenario.expectedAccept,
       actualAccept,
       passed,
       reason,
-    });
+    };
     if (!passed) {
       if (unexpectedError) {
-        problems.push(scenario.id + " threw " + reason);
+        problemsByIdx[idx] = scenario.id + " threw " + reason;
       } else if (scenario.expectedAccept) {
-        problems.push(scenario.id + " was falsely rejected" + (reason ? " (" + reason + ")" : ""));
+        problemsByIdx[idx] = scenario.id + " was falsely rejected" + (reason ? " (" + reason + ")" : "");
       } else {
-        problems.push(scenario.id + " was falsely accepted" + (reason ? " (" + reason + ")" : ""));
+        problemsByIdx[idx] = scenario.id + " was falsely accepted" + (reason ? " (" + reason + ")" : "");
       }
     }
   }
+
+  const outcomes = outcomesByIdx.map((o) => o!);
+  const problems = problemsByIdx.filter((p): p is string => p !== null);
 
   const controlOutcome = outcomes.find((o) => o.id === "clean_control");
   const adversarialOutcomes = outcomes.filter((o) => !o.expectedAccept);

@@ -1102,17 +1102,19 @@ export function decideHillclimbStep(
     );
   }
 
-  if (
-    p.maxRegressiveFlips !== undefined &&
-    candidate.trajectory !== undefined &&
-    candidate.trajectory.regressive_flips > p.maxRegressiveFlips
-  ) {
-    reasons.push(
-      "trajectory had " +
-        candidate.trajectory.regressive_flips +
-        " regressive flip(s), exceeding limit " +
-        p.maxRegressiveFlips,
-    );
+  if (p.maxRegressiveFlips !== undefined) {
+    if (candidate.trajectory === undefined) {
+      reasons.push(
+        "policy sets maxRegressiveFlips (" + p.maxRegressiveFlips + ") but candidate trajectory is missing",
+      );
+    } else if (candidate.trajectory.regressive_flips > p.maxRegressiveFlips) {
+      reasons.push(
+        "trajectory had " +
+          candidate.trajectory.regressive_flips +
+          " regressive flip(s), exceeding limit " +
+          p.maxRegressiveFlips,
+      );
+    }
   }
 
   const deltas = {
@@ -2403,9 +2405,12 @@ export async function runGuardedHillclimbStep(input: GuardedHillclimbStepInput):
     input.stepBudget.worstCaseUsd + (input.stepBudget.reserveUsd ?? 0),
   );
   if (input.transcriptAudit !== undefined || input.requireTranscriptAudit === true) {
-    const auditCheck = checkTranscriptAuditReceipt(input.transcriptAudit, {
-      plannedSpendUsd: effectiveBudgetCapUsd,
-    });
+    const auditCheck =
+      input.requireTranscriptAudit === true
+        ? checkTranscriptAuditReceipt(input.transcriptAudit)
+        : checkTranscriptAuditReceipt(input.transcriptAudit, {
+            plannedSpendUsd: effectiveBudgetCapUsd,
+          });
     if (!auditCheck.ok) {
       const reason = "Stage-0 transcript audit failed: " + auditCheck.reasons.join("; ");
       throw new PreflightGateError("E_PREFLIGHT_GATE", reason, {
