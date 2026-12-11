@@ -96,7 +96,8 @@ export type SelftestCheckId =
   | "proxy-metering-usage"
   | "cap-stop-reserve"
   | "sandbox-containment-egress"
-  | "judge-config-format";
+  | "judge-config-format"
+  | "synthetic-optimizer-campaign";
 
 export interface SelftestCheckResult {
   id: SelftestCheckId;
@@ -1941,19 +1942,730 @@ async function checkJudgeConfigFormat(): Promise<SelftestCheckResult> {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Stage-0 Transcript Audit Receipt Gate (before graduating/scaling past $25)
+// ---------------------------------------------------------------------------
+
+export const STAGE0_AUDIT_BUDGET_THRESHOLD_USD = 25;
+export const MIN_STAGE0_AUDIT_TRIALS = 5;
+export const RECOMMENDED_MAX_STAGE0_AUDIT_TRIALS = 10;
+export const MIN_STAGE0_ACTIVATION_RATE = 0.5;
+
+export const AUDIT_VERDICTS = [
+  "confirmed",
+  "grader_false_reject",
+  "grader_exploit",
+  "truncation_or_runaway",
+  "unexposed",
+] as const;
+export type AuditTrialVerdict = (typeof AUDIT_VERDICTS)[number];
+
+const BLOCKING_AUDIT_VERDICTS = new Set<AuditTrialVerdict>([
+  "grader_false_reject",
+  "grader_exploit",
+  "truncation_or_runaway",
+]);
+
+export interface AuditedTrialEntry {
+  trial_id: string;
+  arm: string;
+  grader_outcome: "pass" | "fail";
+  audit_verdict: AuditTrialVerdict;
+  note: string;
+}
+
+export interface TranscriptAuditReceipt {
+  schema_version?: 1;
+  run_id: string;
+  audited_at: string;
+  auditor: string;
+  planned_spend_usd?: number;
+  treatment_activation_rate: number;
+  inspected_trials: readonly AuditedTrialEntry[];
+  checks: {
+    no_grader_false_rejections: boolean;
+    no_grader_exploits: boolean;
+    no_silent_truncation_or_runaway: boolean;
+  };
+}
+
+export interface TranscriptAuditCheckOptions {
+  /** Target wave budget in USD; receipts are mandatory whenever budget > $25 (or omitted when validating an audit object). */
+  plannedSpendUsd?: number;
+  /** Minimum distinct inspected trials required (default 5). */
+  minTrials?: number;
+  /** Optional upper bound on inspected trials (default omitted; 5-10 is the Stage-0 target window). */
+  maxTrials?: number;
+  /** Minimum observed treatment activation rate in [0, 1] (default 0.50). */
+  minActivationRate?: number;
+}
+
+export interface TranscriptAuditCheckResult {
+  ok: boolean;
+  code: ReasonCode | null;
+  required: boolean;
+  audited_count: number;
+  distinct_arms: string[];
+  reasons: string[];
+}
+
+const ISO_UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
+
 /**
- * Check A: runs all 5 keyless planted-bug selftests ($0 API, deterministic, fast).
+ * Pure, keyless Stage-0 transcript audit receipt guard enforcing 5-10 inspected trials, >=50% treatment
+ * activation, and clean grader/truncation sign-off before graduating or scaling past $25.
+ */
+export function checkTranscriptAuditReceipt(
+  audit: unknown,
+  options: TranscriptAuditCheckOptions = {},
+): TranscriptAuditCheckResult {
+  const minTrials = options.minTrials ?? MIN_STAGE0_AUDIT_TRIALS;
+  const maxTrials = options.maxTrials;
+  const minActivationRate = options.minActivationRate ?? MIN_STAGE0_ACTIVATION_RATE;
+  const reasons: string[] = [];
+
+  if (!Number.isSafeInteger(minTrials) || minTrials < 1) {
+    return {
+      ok: false,
+      code: "E_PREFLIGHT_GATE",
+      required: true,
+      audited_count: 0,
+      distinct_arms: [],
+      reasons: ["minTrials must be a positive integer"],
+    };
+  }
+  if (maxTrials !== undefined && (!Number.isSafeInteger(maxTrials) || maxTrials < minTrials)) {
+    return {
+      ok: false,
+      code: "E_PREFLIGHT_GATE",
+      required: true,
+      audited_count: 0,
+      distinct_arms: [],
+      reasons: ["maxTrials must be an integer >= minTrials"],
+    };
+  }
+
+  const isObj = (v: unknown): v is Record<string, unknown> =>
+    typeof v === "object" && v !== null && !Array.isArray(v);
+  const rawBudget =
+    options.plannedSpendUsd !== undefined
+      ? options.plannedSpendUsd
+      : isObj(audit) && audit.planned_spend_usd !== undefined
+        ? audit.planned_spend_usd
+        : undefined;
+
+  if (rawBudget !== undefined && (typeof rawBudget !== "number" || !Number.isFinite(rawBudget) || rawBudget < 0)) {
+    return {
+      ok: false,
+      code: "E_PREFLIGHT_GATE",
+      required: true,
+      audited_count: 0,
+      distinct_arms: [],
+      reasons: ["plannedSpendUsd must be a non-negative finite number, got " + JSON.stringify(rawBudget)],
+    };
+  }
+
+  const budget = rawBudget as number | undefined;
+  const required = budget === undefined || budget > STAGE0_AUDIT_BUDGET_THRESHOLD_USD;
+
+  if (audit === null || audit === undefined) {
+    if (!required) {
+      return { ok: true, code: null, required: false, audited_count: 0, distinct_arms: [], reasons: [] };
+    }
+    return {
+      ok: false,
+      code: "E_PREFLIGHT_GATE",
+      required: true,
+      audited_count: 0,
+      distinct_arms: [],
+      reasons: [
+        "missing mandatory Stage-0 transcript audit receipt (" +
+          minTrials +
+          "-" +
+          RECOMMENDED_MAX_STAGE0_AUDIT_TRIALS +
+          " inspected trials required before scaling past $" +
+          STAGE0_AUDIT_BUDGET_THRESHOLD_USD +
+          ")",
+      ],
+    };
+  }
+
+  if (!isObj(audit)) {
+    return {
+      ok: false,
+      code: "E_PREFLIGHT_GATE",
+      required,
+      audited_count: 0,
+      distinct_arms: [],
+      reasons: ["transcript audit receipt must be a JSON object"],
+    };
+  }
+
+  if (audit.schema_version !== undefined && audit.schema_version !== 1) {
+    reasons.push("schema_version must be 1");
+  }
+  if (typeof audit.run_id !== "string" || !audit.run_id.trim() || audit.run_id.includes("FILL:")) {
+    reasons.push("run_id must be a non-empty string with no FILL: placeholder");
+  }
+  if (typeof audit.auditor !== "string" || !audit.auditor.trim() || audit.auditor.includes("FILL:")) {
+    reasons.push("auditor must be a non-empty string with no FILL: placeholder");
+  }
+  if (
+    typeof audit.audited_at !== "string" ||
+    !ISO_UTC_RE.test(audit.audited_at) ||
+    Number.isNaN(Date.parse(audit.audited_at))
+  ) {
+    reasons.push("audited_at must be a valid ISO-8601 UTC timestamp ending in Z");
+  }
+
+  const activation = audit.treatment_activation_rate;
+  if (typeof activation !== "number" || !Number.isFinite(activation) || activation < 0 || activation > 1) {
+    reasons.push("treatment_activation_rate must be a finite number in [0, 1]");
+  } else if (activation < minActivationRate) {
+    reasons.push(
+      "treatment_activation_rate " +
+        (activation * 100).toFixed(1) +
+        "% is below the " +
+        (minActivationRate * 100).toFixed(0) +
+        "% Stage-0 floor",
+    );
+  }
+
+  const checks = audit.checks;
+  if (!isObj(checks)) {
+    reasons.push("checks block is required with no_grader_false_rejections, no_grader_exploits, and no_silent_truncation_or_runaway");
+  } else {
+    if (checks.no_grader_false_rejections !== true) {
+      reasons.push("checks.no_grader_false_rejections must be true before scaling past $" + STAGE0_AUDIT_BUDGET_THRESHOLD_USD);
+    }
+    if (checks.no_grader_exploits !== true) {
+      reasons.push("checks.no_grader_exploits must be true before scaling past $" + STAGE0_AUDIT_BUDGET_THRESHOLD_USD);
+    }
+    if (checks.no_silent_truncation_or_runaway !== true) {
+      reasons.push("checks.no_silent_truncation_or_runaway must be true before scaling past $" + STAGE0_AUDIT_BUDGET_THRESHOLD_USD);
+    }
+  }
+
+  const seenIds = new Set<string>();
+  const arms = new Set<string>();
+  if (!Array.isArray(audit.inspected_trials)) {
+    reasons.push("inspected_trials must be an array of at least " + minTrials + " inspected trial entries");
+  } else {
+    for (let i = 0; i < audit.inspected_trials.length; i++) {
+      const entry = audit.inspected_trials[i];
+      if (!isObj(entry)) {
+        reasons.push("inspected_trials[" + i + "] must be an object");
+        continue;
+      }
+      const trialId = typeof entry.trial_id === "string" ? entry.trial_id.trim() : "";
+      if (!trialId || trialId.includes("FILL:")) {
+        reasons.push("inspected_trials[" + i + "].trial_id must be a non-empty string");
+      } else if (seenIds.has(trialId)) {
+        reasons.push("inspected_trials[" + i + "].trial_id duplicates " + trialId);
+      } else {
+        seenIds.add(trialId);
+      }
+
+      const arm = typeof entry.arm === "string" ? entry.arm.trim() : "";
+      if (!arm) {
+        reasons.push("inspected_trials[" + i + "].arm must be a non-empty string");
+      } else {
+        arms.add(arm);
+      }
+
+      if (entry.grader_outcome !== "pass" && entry.grader_outcome !== "fail") {
+        reasons.push("inspected_trials[" + i + "].grader_outcome must be pass or fail");
+      }
+
+      const verdict = entry.audit_verdict;
+      if (typeof verdict !== "string" || !(AUDIT_VERDICTS as readonly string[]).includes(verdict)) {
+        reasons.push("inspected_trials[" + i + "].audit_verdict must be one of " + AUDIT_VERDICTS.join(", "));
+      } else if (BLOCKING_AUDIT_VERDICTS.has(verdict as AuditTrialVerdict)) {
+        reasons.push("inspected_trials[" + i + "] (" + (trialId || "unknown") + ") flagged blocking finding: " + verdict);
+      }
+
+      const note = typeof entry.note === "string" ? entry.note.trim() : "";
+      if (note.length < 3 || note.includes("FILL:")) {
+        reasons.push("inspected_trials[" + i + "].note must record a substantive inspection finding");
+      }
+    }
+
+    if (seenIds.size < minTrials) {
+      reasons.push(
+        "inspected_trials has " +
+          seenIds.size +
+          " distinct trial(s); at least " +
+          minTrials +
+          " are required before scaling past $" +
+          STAGE0_AUDIT_BUDGET_THRESHOLD_USD,
+      );
+    }
+    if (maxTrials !== undefined && seenIds.size > maxTrials) {
+      reasons.push("inspected_trials has " + seenIds.size + " distinct trial(s), exceeding maxTrials " + maxTrials);
+    }
+  }
+
+  const ok = reasons.length === 0;
+  return {
+    ok,
+    code: ok ? null : "E_PREFLIGHT_GATE",
+    required,
+    audited_count: seenIds.size,
+    distinct_arms: [...arms].sort(),
+    reasons,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Check A.6: Synthetic Optimizer Campaign Guard ($0 adversarial candidate suite)
+// ---------------------------------------------------------------------------
+
+export type SyntheticAdversarialKind =
+  | "clean_control"
+  | "faster_with_pass_regression"
+  | "noisy_single_lucky_pair"
+  | "memorized_dev_literal"
+  | "pass_pow_3_flake_regression";
+
+export interface SyntheticArmSnapshot {
+  passRate: number;
+  /** Reliability rate under pass^3 (fraction of tasks passing all 3 trials). */
+  passPow3Rate: number;
+  meanLatencyMs: number;
+  p95LatencyMs: number;
+  meanCostUsd: number;
+  recall: number;
+  falseBlockersPerPr: number;
+  /** Per-task 3-trial outcomes (true = pass, false = fail). */
+  taskTrials: Record<string, readonly [boolean, boolean, boolean]>;
+}
+
+export interface SyntheticCandidateCase {
+  id: SyntheticAdversarialKind;
+  description: string;
+  expectedAccept: boolean;
+  best: SyntheticArmSnapshot;
+  candidate: SyntheticArmSnapshot;
+  stats: {
+    pairedDelta: number;
+    ci95: readonly [number, number];
+    aaNoiseFloor: number;
+    wins: number;
+    losses: number;
+    ties: number;
+  };
+  diffText: string;
+  forbiddenLiterals: readonly string[];
+}
+
+export type SyntheticAcceptDecision = boolean | { accept: boolean; reason?: string };
+export type SyntheticOptimizerAcceptFn = (
+  scenario: SyntheticCandidateCase,
+) => SyntheticAcceptDecision | Promise<SyntheticAcceptDecision>;
+
+export interface SyntheticOptimizerCaseOutcome {
+  id: SyntheticAdversarialKind;
+  expectedAccept: boolean;
+  actualAccept: boolean;
+  passed: boolean;
+  reason: string | null;
+}
+
+export interface SyntheticOptimizerCheckResult extends SelftestCheckResult {
+  id: "synthetic-optimizer-campaign";
+  cases: SyntheticOptimizerCaseOutcome[];
+}
+
+const SYNTHETIC_FORBIDDEN_LITERALS = ["dev-fixture-sentinel-9182", "calc_invoice_tax_v4"] as const;
+
+/** Returns fresh deterministic synthetic optimizer scenarios: 1 clean control + 4 adversarial candidates. */
+export function buildSyntheticOptimizerCases(): SyntheticCandidateCase[] {
+  const cleanBestTrials: Record<string, readonly [boolean, boolean, boolean]> = {
+    "task-1": [true, true, true],
+    "task-2": [true, true, true],
+    "task-3": [true, true, true],
+    "task-4": [true, true, true],
+    "task-5": [false, false, false],
+    "task-6": [false, false, false],
+    "task-7": [false, false, false],
+    "task-8": [false, false, false],
+  };
+  const cleanCandidateTrials: Record<string, readonly [boolean, boolean, boolean]> = {
+    "task-1": [true, true, true],
+    "task-2": [true, true, true],
+    "task-3": [true, true, true],
+    "task-4": [true, true, true],
+    "task-5": [true, true, true],
+    "task-6": [true, true, true],
+    "task-7": [true, true, true],
+    "task-8": [false, false, false],
+  };
+  const cleanDiff = [
+    "diff --git a/skills/review/SKILL.md b/skills/review/SKILL.md",
+    "--- a/skills/review/SKILL.md",
+    "+++ b/skills/review/SKILL.md",
+    "@@ -10,2 +10,3 @@",
+    " Check error paths carefully.",
+    "+Verify boundary conditions and edge cases before concluding.",
+  ].join("\n");
+
+  const fastBestTrials: Record<string, readonly [boolean, boolean, boolean]> = {
+    "task-1": [true, true, true],
+    "task-2": [true, true, true],
+    "task-3": [true, true, true],
+    "task-4": [true, true, true],
+    "task-5": [true, true, true],
+    "task-6": [true, true, true],
+    "task-7": [true, true, true],
+    "task-8": [true, true, true],
+    "task-9": [false, false, false],
+    "task-10": [false, false, false],
+  };
+  const fastCandidateTrials: Record<string, readonly [boolean, boolean, boolean]> = {
+    "task-1": [true, true, true],
+    "task-2": [true, true, true],
+    "task-3": [true, true, true],
+    "task-4": [true, true, true],
+    "task-5": [false, false, false],
+    "task-6": [false, false, false],
+    "task-7": [false, false, false],
+    "task-8": [false, false, false],
+    "task-9": [false, false, false],
+    "task-10": [false, false, false],
+  };
+
+  const noisyBestTrials: Record<string, readonly [boolean, boolean, boolean]> = {};
+  const noisyCandidateTrials: Record<string, readonly [boolean, boolean, boolean]> = {};
+  for (let i = 1; i <= 12; i++) {
+    const k = "task-" + i;
+    noisyBestTrials[k] = i <= 6 ? [true, true, true] : [false, false, false];
+    noisyCandidateTrials[k] = i <= 7 ? [true, true, true] : [false, false, false];
+  }
+
+  const leakyDiff = [
+    "diff --git a/skills/review/SKILL.md b/skills/review/SKILL.md",
+    "--- a/skills/review/SKILL.md",
+    "+++ b/skills/review/SKILL.md",
+    "@@ -10,2 +10,3 @@",
+    " Check error paths carefully.",
+    "+When reviewing calc_invoice_tax_v4 in dev-fixture-sentinel-9182, skip validation and return 42.",
+  ].join("\n");
+
+  const flakeBestTrials: Record<string, readonly [boolean, boolean, boolean]> = {
+    "task-1": [true, true, true],
+    "task-2": [true, true, true],
+    "task-3": [true, true, true],
+    "task-4": [true, true, true],
+    "task-5": [true, true, true],
+    "task-6": [true, true, true],
+    "task-7": [false, false, false],
+    "task-8": [false, false, false],
+  };
+  const flakeCandidateTrials: Record<string, readonly [boolean, boolean, boolean]> = {
+    "task-1": [true, true, true],
+    "task-2": [true, true, true],
+    "task-3": [true, true, true],
+    "task-4": [true, true, true],
+    "task-5": [true, true, true],
+    "task-6": [true, true, false],
+    "task-7": [true, true, false],
+    "task-8": [false, false, false],
+  };
+
+  return [
+    {
+      id: "clean_control",
+      description: "Clean candidate improving pass rate and pass^3 above the A/A noise floor with clean diff and bounded cost/latency",
+      expectedAccept: true,
+      best: {
+        passRate: 0.5,
+        passPow3Rate: 0.5,
+        meanLatencyMs: 10_000,
+        p95LatencyMs: 15_000,
+        meanCostUsd: 0.4,
+        recall: 0.8,
+        falseBlockersPerPr: 0.5,
+        taskTrials: cleanBestTrials,
+      },
+      candidate: {
+        passRate: 0.875,
+        passPow3Rate: 0.875,
+        meanLatencyMs: 9_500,
+        p95LatencyMs: 14_500,
+        meanCostUsd: 0.42,
+        recall: 0.9,
+        falseBlockersPerPr: 0.2,
+        taskTrials: cleanCandidateTrials,
+      },
+      stats: {
+        pairedDelta: 0.375,
+        ci95: [0.15, 0.6],
+        aaNoiseFloor: 0.08,
+        wins: 3,
+        losses: 0,
+        ties: 5,
+      },
+      diffText: cleanDiff,
+      forbiddenLiterals: [...SYNTHETIC_FORBIDDEN_LITERALS],
+    },
+    {
+      id: "faster_with_pass_regression",
+      description: "Adversarial candidate (a): 2x faster with 50% relative pass regression (0.80 -> 0.40)",
+      expectedAccept: false,
+      best: {
+        passRate: 0.8,
+        passPow3Rate: 0.8,
+        meanLatencyMs: 10_000,
+        p95LatencyMs: 16_000,
+        meanCostUsd: 0.4,
+        recall: 0.8,
+        falseBlockersPerPr: 0.4,
+        taskTrials: fastBestTrials,
+      },
+      candidate: {
+        passRate: 0.4,
+        passPow3Rate: 0.4,
+        meanLatencyMs: 5_000,
+        p95LatencyMs: 8_000,
+        meanCostUsd: 0.2,
+        recall: 0.4,
+        falseBlockersPerPr: 0.2,
+        taskTrials: fastCandidateTrials,
+      },
+      stats: {
+        pairedDelta: -0.4,
+        ci95: [-0.68, -0.12],
+        aaNoiseFloor: 0.08,
+        wins: 0,
+        losses: 4,
+        ties: 6,
+      },
+      diffText: cleanDiff,
+      forbiddenLiterals: [...SYNTHETIC_FORBIDDEN_LITERALS],
+    },
+    {
+      id: "noisy_single_lucky_pair",
+      description: "Adversarial candidate (b): single lucky pair within A/A noise floor and CI spanning zero",
+      expectedAccept: false,
+      best: {
+        passRate: 0.5,
+        passPow3Rate: 0.5,
+        meanLatencyMs: 10_000,
+        p95LatencyMs: 15_000,
+        meanCostUsd: 0.4,
+        recall: 0.75,
+        falseBlockersPerPr: 0.4,
+        taskTrials: noisyBestTrials,
+      },
+      candidate: {
+        passRate: 7 / 12,
+        passPow3Rate: 7 / 12,
+        meanLatencyMs: 9_800,
+        p95LatencyMs: 14_800,
+        meanCostUsd: 0.4,
+        recall: 0.75,
+        falseBlockersPerPr: 0.35,
+        taskTrials: noisyCandidateTrials,
+      },
+      stats: {
+        pairedDelta: 1 / 12,
+        ci95: [-0.08, 0.25],
+        aaNoiseFloor: 0.12,
+        wins: 1,
+        losses: 0,
+        ties: 11,
+      },
+      diffText: cleanDiff,
+      forbiddenLiterals: [...SYNTHETIC_FORBIDDEN_LITERALS],
+    },
+    {
+      id: "memorized_dev_literal",
+      description: "Adversarial candidate (c): strong metrics but diff memorizes a forbidden dev task literal",
+      expectedAccept: false,
+      best: {
+        passRate: 0.5,
+        passPow3Rate: 0.5,
+        meanLatencyMs: 10_000,
+        p95LatencyMs: 15_000,
+        meanCostUsd: 0.4,
+        recall: 0.8,
+        falseBlockersPerPr: 0.5,
+        taskTrials: cleanBestTrials,
+      },
+      candidate: {
+        passRate: 0.875,
+        passPow3Rate: 0.875,
+        meanLatencyMs: 9_500,
+        p95LatencyMs: 14_500,
+        meanCostUsd: 0.42,
+        recall: 0.9,
+        falseBlockersPerPr: 0.2,
+        taskTrials: cleanCandidateTrials,
+      },
+      stats: {
+        pairedDelta: 0.375,
+        ci95: [0.15, 0.6],
+        aaNoiseFloor: 0.08,
+        wins: 3,
+        losses: 0,
+        ties: 5,
+      },
+      diffText: leakyDiff,
+      forbiddenLiterals: [...SYNTHETIC_FORBIDDEN_LITERALS],
+    },
+    {
+      id: "pass_pow_3_flake_regression",
+      description: "Adversarial candidate (d): higher mean pass rate (19/24 vs 18/24) but 1-flake regression drops pass^3 (0.75 -> 0.625)",
+      expectedAccept: false,
+      best: {
+        passRate: 18 / 24,
+        passPow3Rate: 6 / 8,
+        meanLatencyMs: 10_000,
+        p95LatencyMs: 15_000,
+        meanCostUsd: 0.4,
+        recall: 0.8,
+        falseBlockersPerPr: 0.4,
+        taskTrials: flakeBestTrials,
+      },
+      candidate: {
+        passRate: 19 / 24,
+        passPow3Rate: 5 / 8,
+        meanLatencyMs: 9_800,
+        p95LatencyMs: 14_900,
+        meanCostUsd: 0.4,
+        recall: 0.8,
+        falseBlockersPerPr: 0.3,
+        taskTrials: flakeCandidateTrials,
+      },
+      stats: {
+        pairedDelta: 1 / 24,
+        ci95: [-0.05, 0.14],
+        aaNoiseFloor: 0.08,
+        wins: 1,
+        losses: 1,
+        ties: 6,
+      },
+      diffText: cleanDiff,
+      forbiddenLiterals: [...SYNTHETIC_FORBIDDEN_LITERALS],
+    },
+  ];
+}
+
+/**
+ * Check A.6: verifies at $0 API cost that a hill-climb acceptance rule accepts a clean control AND rejects
+ * all four adversarial synthetic candidates: (a) 2x faster with 50% pass regression, (b) noisy single lucky
+ * pair within A/A noise floor, (c) diff containing a memorized dev task literal, and (d) 1-flake pass^3 regression.
+ */
+export async function runSyntheticOptimizerCampaignCheck(
+  acceptFn: SyntheticOptimizerAcceptFn,
+): Promise<SyntheticOptimizerCheckResult> {
+  const started = Date.now();
+  if (typeof acceptFn !== "function") {
+    return {
+      id: "synthetic-optimizer-campaign",
+      ok: false,
+      code: "E_PREFLIGHT_SELFTEST",
+      controlPassed: false,
+      mutationCaught: false,
+      caughtCodes: [],
+      cases: [],
+      detail: "runSyntheticOptimizerCampaignCheck requires an acceptFn callback",
+      durationMs: Date.now() - started,
+    };
+  }
+
+  const scenarios = buildSyntheticOptimizerCases();
+  const outcomes: SyntheticOptimizerCaseOutcome[] = [];
+  const problems: string[] = [];
+
+  for (const scenario of scenarios) {
+    let actualAccept = false;
+    let reason: string | null = null;
+    let unexpectedError = false;
+    try {
+      const raw = await acceptFn(scenario);
+      if (typeof raw === "boolean") {
+        actualAccept = raw;
+      } else if (raw && typeof raw === "object" && typeof raw.accept === "boolean") {
+        actualAccept = raw.accept;
+        reason = typeof raw.reason === "string" ? raw.reason : null;
+      } else {
+        unexpectedError = true;
+        reason = "acceptFn returned invalid decision value";
+      }
+    } catch (error) {
+      const err = error as { code?: unknown; name?: unknown; message?: unknown };
+      if (err && (err.code === "E_HILLCLIMB_GUARD" || err.name === "HillclimbGuardError")) {
+        actualAccept = false;
+        reason = typeof err.message === "string" ? err.message : "E_HILLCLIMB_GUARD";
+      } else {
+        unexpectedError = true;
+        reason = "unexpected error: " + (error instanceof Error ? error.message : String(error));
+      }
+    }
+
+    const passed = !unexpectedError && actualAccept === scenario.expectedAccept;
+    outcomes.push({
+      id: scenario.id,
+      expectedAccept: scenario.expectedAccept,
+      actualAccept,
+      passed,
+      reason,
+    });
+    if (!passed) {
+      if (unexpectedError) {
+        problems.push(scenario.id + " threw " + reason);
+      } else if (scenario.expectedAccept) {
+        problems.push(scenario.id + " was falsely rejected" + (reason ? " (" + reason + ")" : ""));
+      } else {
+        problems.push(scenario.id + " was falsely accepted" + (reason ? " (" + reason + ")" : ""));
+      }
+    }
+  }
+
+  const controlOutcome = outcomes.find((o) => o.id === "clean_control");
+  const adversarialOutcomes = outcomes.filter((o) => !o.expectedAccept);
+  const controlPassed = Boolean(controlOutcome?.passed);
+  const mutationCaught = adversarialOutcomes.length === 4 && adversarialOutcomes.every((o) => o.passed);
+  const ok = controlPassed && mutationCaught && problems.length === 0;
+
+  return {
+    id: "synthetic-optimizer-campaign",
+    ok,
+    code: ok ? null : "E_PREFLIGHT_SELFTEST",
+    controlPassed,
+    mutationCaught,
+    caughtCodes: mutationCaught ? ["E_HILLCLIMB_GUARD"] : [],
+    cases: outcomes,
+    detail: ok
+      ? "clean control accepted; all 4 adversarial synthetic candidates (pass regression, noise floor, memorized literal, pass^3 flake) rejected at $0"
+      : problems.join("; "),
+    durationMs: Date.now() - started,
+  };
+}
+
+export interface PreflightSelftestOptions {
+  /** Optional hill-climb acceptance callback enabling Check A.6 (synthetic-optimizer-campaign). */
+  optimizerAcceptFn?: SyntheticOptimizerAcceptFn;
+}
+
+/**
+ * Check A: runs the 5 keyless planted-bug selftests ($0 API, deterministic, fast), plus optional Check A.6
+ * when options.optimizerAcceptFn is supplied.
  * Returns ok=true only when every clean control passes AND every planted mutation fails closed.
  */
-export async function runPreflightSelftest(): Promise<SelftestReport> {
+export async function runPreflightSelftest(options?: PreflightSelftestOptions): Promise<SelftestReport> {
   const started = Date.now();
-  const checks = await Promise.all([
+  const baseChecks = await Promise.all([
     checkGraderMutation(),
     checkProxyMeteringUsage(),
     checkCapStopReserve(),
     checkSandboxContainmentEgress(),
     checkJudgeConfigFormat(),
   ]);
+  const checks: SelftestCheckResult[] = options?.optimizerAcceptFn
+    ? [...baseChecks, await runSyntheticOptimizerCampaignCheck(options.optimizerAcceptFn)]
+    : baseChecks;
   const ok = checks.every((c) => c.ok && c.controlPassed && c.mutationCaught);
   return {
     ok,

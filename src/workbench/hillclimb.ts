@@ -41,9 +41,26 @@ import {
   type PreflightTarget,
   type SelftestRunner,
 } from "../rig/preflight-gate.ts";
+import {
+  scoreTrajectory,
+  summarizeTrajectories,
+  type RegressiveFlipEvent,
+  type TrajectoryAggregateSummary,
+  type TrajectoryCheckpoint,
+  type TrajectoryScore,
+} from "../scoring/trajectory.ts";
 import { canonical } from "../trial/cache.ts";
 import { GRADER_RUNTIMES, graderScript } from "./arms.ts";
 import type { GraderConfig } from "./loop.ts";
+
+export {
+  scoreTrajectory,
+  summarizeTrajectories,
+  type RegressiveFlipEvent,
+  type TrajectoryAggregateSummary,
+  type TrajectoryCheckpoint,
+  type TrajectoryScore,
+};
 
 export const DEFAULT_OVERNIGHT_CAP_USD = 150;
 export const DEFAULT_HOLDOUT_FRACTION = 0.3;
@@ -707,6 +724,130 @@ export function checkSingleKnobDiff(
 }
 
 // ---------------------------------------------------------------------------
+// 3b. Pre-eval diff-literal leakage screen
+// ---------------------------------------------------------------------------
+
+export interface TaskLiteralLeakageOptions {
+  /** Match literals case-sensitively when true (default false: case-insensitive). */
+  caseSensitive?: boolean;
+}
+
+export interface TaskLiteralLeakageMatch {
+  /** 0-based index of the matched literal in forbiddenLiterals. */
+  index: number;
+  /** SHA-256 digest of the normalized forbidden literal (safe to log without echoing sealed text). */
+  sha256: string;
+  /** Character length of the normalized forbidden literal. */
+  length: number;
+}
+
+export interface TaskLiteralLeakageResult {
+  ok: boolean;
+  scannedLines: number;
+  checkedLiterals: number;
+  matches: TaskLiteralLeakageMatch[];
+}
+
+function extractAddedDiffSegments(diffText: string): string[] {
+  const lines = diffText.split(/\r?\n/);
+  const isUnifiedDiff = lines.some(
+    (line) => line.startsWith("diff --git ") || line.startsWith("+++ ") || line.startsWith("@@ "),
+  );
+  if (!isUnifiedDiff) return lines;
+  const added: string[] = [];
+  for (const line of lines) {
+    if (line.startsWith("+++ ")) {
+      const target = line.slice(4).trim();
+      if (target && target !== "/dev/null") added.push(target);
+    } else if (line.startsWith("+")) {
+      added.push(line.slice(1));
+    }
+  }
+  return added;
+}
+
+function normalizeForLiteralScan(text: string, caseSensitive: boolean): string {
+  const collapsed = text.replace(/\s+/g, " ").trim();
+  return caseSensitive ? collapsed : collapsed.toLowerCase();
+}
+
+/**
+ * Scans added diff lines (or raw candidate text) against forbidden dev/held-out task literals.
+ * Returns match metadata using SHA-256 digests so potentially sealed literal text is never echoed.
+ */
+export function scanDiffTaskLiteralLeakage(
+  diffText: string,
+  forbiddenLiterals: readonly string[],
+  options: TaskLiteralLeakageOptions = {},
+): TaskLiteralLeakageResult {
+  if (typeof diffText !== "string") {
+    throw new HillclimbGuardError("diffText must be a string");
+  }
+  if (!Array.isArray(forbiddenLiterals)) {
+    throw new HillclimbGuardError("forbiddenLiterals must be an array of non-empty strings");
+  }
+  const caseSensitive = options.caseSensitive === true;
+  const segments = extractAddedDiffSegments(diffText);
+  const normalizedLines = segments.map((s) => normalizeForLiteralScan(s, caseSensitive));
+  const normalizedJoined = normalizeForLiteralScan(segments.join(" "), caseSensitive);
+  const rawJoined = caseSensitive ? segments.join("\n") : segments.join("\n").toLowerCase();
+
+  const matches: TaskLiteralLeakageMatch[] = [];
+  for (let i = 0; i < forbiddenLiterals.length; i++) {
+    const raw = forbiddenLiterals[i];
+    if (typeof raw !== "string" || !raw.trim()) {
+      throw new HillclimbGuardError("forbiddenLiterals[" + i + "] must be a non-empty string");
+    }
+    const norm = normalizeForLiteralScan(raw, caseSensitive);
+    const rawNeedle = caseSensitive ? raw.trim() : raw.trim().toLowerCase();
+    const hit =
+      rawJoined.includes(rawNeedle) ||
+      normalizedJoined.includes(norm) ||
+      normalizedLines.some((line) => line.includes(norm));
+    if (hit) {
+      matches.push({
+        index: i,
+        sha256: sha256Hex(norm),
+        length: norm.length,
+      });
+    }
+  }
+
+  return {
+    ok: matches.length === 0,
+    scannedLines: segments.length,
+    checkedLiterals: forbiddenLiterals.length,
+    matches,
+  };
+}
+
+/**
+ * Pre-eval diff-literal leakage guard: throws HillclimbGuardError (E_HILLCLIMB_GUARD) if any added line
+ * in diffText contains a memorized dev or held-out task literal.
+ */
+export function assertNoTaskLiteralLeakage(
+  diffText: string,
+  forbiddenLiterals: readonly string[],
+  options: TaskLiteralLeakageOptions = {},
+): TaskLiteralLeakageResult {
+  const result = scanDiffTaskLiteralLeakage(diffText, forbiddenLiterals, options);
+  if (!result.ok) {
+    const tags = result.matches
+      .slice(0, 5)
+      .map((m) => "index=" + m.index + " sha256=" + m.sha256.slice(0, 12))
+      .join(", ");
+    throw new HillclimbGuardError(
+      "task literal leakage detected: diff matched " +
+        result.matches.length +
+        " forbidden literal(s) [" +
+        tags +
+        "]; candidate refused before evaluation",
+    );
+  }
+  return result;
+}
+
+// ---------------------------------------------------------------------------
 // 4. Strict multi-metric auto-revert decision
 // ---------------------------------------------------------------------------
 
@@ -721,6 +862,8 @@ export interface HillclimbMetrics {
   meanCostPerPrUsd: number;
   /** p95 latency in milliseconds (>= 0; lower is better). */
   p95LatencyMs: number;
+  /** Optional multi-turn trajectory retention / non-regression summary for this candidate. */
+  trajectory?: TrajectoryScore;
 }
 
 export interface HillclimbDecisionPolicy {
@@ -738,6 +881,8 @@ export interface HillclimbDecisionPolicy {
   maxCostSpikeRatio?: number;
   /** Maximum allowed fractional increase in p95LatencyMs (default 0.20 = +20%). */
   maxP95LatencySpikeRatio?: number;
+  /** Optional cap on regressive check flips when candidate.trajectory is supplied. */
+  maxRegressiveFlips?: number;
 }
 
 export interface HillclimbDecision {
@@ -750,9 +895,14 @@ export interface HillclimbDecision {
     costSpikeRatio: number;
     p95LatencySpikeRatio: number;
   };
+  trajectory?: TrajectoryScore;
 }
 
-function validatePolicy(policy: HillclimbDecisionPolicy): Required<HillclimbDecisionPolicy> {
+type ValidatedDecisionPolicy = Required<Omit<HillclimbDecisionPolicy, "maxRegressiveFlips">> & {
+  maxRegressiveFlips?: number;
+};
+
+function validatePolicy(policy: HillclimbDecisionPolicy): ValidatedDecisionPolicy {
   const primaryDirection = policy.primaryDirection ?? "higher";
   const minPrimaryImprovement = policy.minPrimaryImprovement ?? 0;
   const maxRecallDrop = policy.maxRecallDrop ?? DEFAULT_MAX_RECALL_DROP;
@@ -760,6 +910,7 @@ function validatePolicy(policy: HillclimbDecisionPolicy): Required<HillclimbDeci
   const minFalseBlockerDrop = policy.minFalseBlockerDrop ?? 0;
   const maxCostSpikeRatio = policy.maxCostSpikeRatio ?? DEFAULT_MAX_COST_SPIKE_RATIO;
   const maxP95LatencySpikeRatio = policy.maxP95LatencySpikeRatio ?? DEFAULT_MAX_P95_LATENCY_SPIKE_RATIO;
+  const maxRegressiveFlips = policy.maxRegressiveFlips;
 
   if (primaryDirection !== "higher" && primaryDirection !== "lower") {
     throw new HillclimbGuardError("policy.primaryDirection must be higher or lower");
@@ -775,6 +926,14 @@ function validatePolicy(policy: HillclimbDecisionPolicy): Required<HillclimbDeci
       throw new HillclimbGuardError("policy." + name + " must be a non-negative finite number, got " + JSON.stringify(value));
     }
   }
+  if (
+    maxRegressiveFlips !== undefined &&
+    (!Number.isSafeInteger(maxRegressiveFlips) || maxRegressiveFlips < 0)
+  ) {
+    throw new HillclimbGuardError(
+      "policy.maxRegressiveFlips must be a non-negative integer, got " + JSON.stringify(maxRegressiveFlips),
+    );
+  }
   return {
     primaryDirection,
     minPrimaryImprovement,
@@ -783,6 +942,7 @@ function validatePolicy(policy: HillclimbDecisionPolicy): Required<HillclimbDeci
     minFalseBlockerDrop,
     maxCostSpikeRatio,
     maxP95LatencySpikeRatio,
+    ...(maxRegressiveFlips !== undefined ? { maxRegressiveFlips } : {}),
   };
 }
 
@@ -941,6 +1101,19 @@ export function decideHillclimbStep(
     );
   }
 
+  if (
+    p.maxRegressiveFlips !== undefined &&
+    candidate.trajectory !== undefined &&
+    candidate.trajectory.regressive_flips > p.maxRegressiveFlips
+  ) {
+    reasons.push(
+      "trajectory had " +
+        candidate.trajectory.regressive_flips +
+        " regressive flip(s), exceeding limit " +
+        p.maxRegressiveFlips,
+    );
+  }
+
   const deltas = {
     primaryImprovement,
     recallDelta,
@@ -950,12 +1123,18 @@ export function decideHillclimbStep(
   };
 
   if (reasons.length > 0) {
-    return { action: "revert", reasons, deltas };
+    return {
+      action: "revert",
+      reasons,
+      deltas,
+      ...(candidate.trajectory ? { trajectory: candidate.trajectory } : {}),
+    };
   }
   return {
     action: "keep",
     reasons: ["all guardrails cleared: primary improved, recall held, false blockers reduced, cost and p95 latency within bounds"],
     deltas,
+    ...(candidate.trajectory ? { trajectory: candidate.trajectory } : {}),
   };
 }
 
@@ -967,6 +1146,12 @@ export interface EvaluatedHillclimbStepInput {
   requireKnownDevUnits?: boolean;
   diffSummary: DiffSummary;
   diffPolicy: SingleKnobDiffOptions;
+  /** Optional unified diff text screened pre-eval against forbiddenLiterals. */
+  diffText?: string;
+  /** Optional dev or held-out task literals forbidden from appearing in diffText. */
+  forbiddenLiterals?: readonly string[];
+  /** Optional multi-turn verification checkpoints scored and attached to the step result. */
+  trajectoryCheckpoints?: readonly TrajectoryCheckpoint[];
   candidate: HillclimbMetrics;
   best: HillclimbMetrics;
   decisionPolicy?: HillclimbDecisionPolicy;
@@ -976,17 +1161,34 @@ export interface EvaluatedHillclimbStepResult {
   budgetProjection: OvernightBudgetProjection;
   diff: SingleKnobDiffResult;
   decision: HillclimbDecision;
+  trajectory?: TrajectoryScore;
 }
 
-/** Runs all four R149 hill-climber gates in sequence: overnight cap, holdout lock, single-knob diff, and auto-revert decision. */
+/** Runs hill-climber gates in sequence: overnight cap, holdout lock, single-knob diff, optional diff-literal screen, and auto-revert decision. */
 export function evaluateHillclimbStep(input: EvaluatedHillclimbStepInput): EvaluatedHillclimbStepResult {
   const budgetProjection = assertOvernightBudget(input.budget, input.stepBudget);
   assertHoldoutUntouched(input.usedUnitIds, input.holdoutLock, {
     requireKnownDevUnits: input.requireKnownDevUnits ?? true,
   });
   const diff = checkSingleKnobDiff(input.diffSummary, input.diffPolicy);
-  const decision = decideHillclimbStep(input.candidate, input.best, input.decisionPolicy);
-  return { budgetProjection, diff, decision };
+  if (input.diffText !== undefined && input.forbiddenLiterals && input.forbiddenLiterals.length > 0) {
+    assertNoTaskLiteralLeakage(input.diffText, input.forbiddenLiterals);
+  }
+  const trajectory =
+    input.trajectoryCheckpoints !== undefined
+      ? scoreTrajectory(input.trajectoryCheckpoints)
+      : input.candidate.trajectory;
+  const candidate =
+    trajectory !== undefined && input.candidate.trajectory === undefined
+      ? { ...input.candidate, trajectory }
+      : input.candidate;
+  const decision = decideHillclimbStep(candidate, input.best, input.decisionPolicy);
+  return {
+    budgetProjection,
+    diff,
+    decision,
+    ...(trajectory ? { trajectory } : {}),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -2067,6 +2269,10 @@ export interface GuardedHillclimbStepInput {
   holdoutLock: HoldoutSplitLock | HoldoutSplitResult;
   requireKnownDevUnits?: boolean;
   diffSummary: DiffSummary;
+  /** Optional unified diff text screened pre-eval against forbiddenLiterals before spending. */
+  diffText?: string;
+  /** Optional dev or held-out task literals forbidden from appearing in diffText. */
+  forbiddenLiterals?: readonly string[];
   best: HillclimbMetrics;
   /** Optional immutable grader lock configuration (merges fail-closed with templatePolicy.grader_lock). */
   graderLock?: GraderLockConfig;
@@ -2100,13 +2306,16 @@ export interface GuardedHillclimbStepInput {
   preflightProof?: PreflightGateProof | null;
   /** Optional callback invoked immediately after the pre-fleet gate passes. */
   onPreflightGatePassed?: (report: PreflightGateReport) => void;
-  execute: () => Promise<{ candidate: HillclimbMetrics; actualUsd: number }> | { candidate: HillclimbMetrics; actualUsd: number };
+  execute: () =>
+    | Promise<{ candidate: HillclimbMetrics; actualUsd: number; trajectoryCheckpoints?: readonly TrajectoryCheckpoint[] }>
+    | { candidate: HillclimbMetrics; actualUsd: number; trajectoryCheckpoints?: readonly TrajectoryCheckpoint[] };
 }
 
 export interface GuardedHillclimbStepResult {
   budget: OvernightBudgetState;
   diff: SingleKnobDiffResult;
   decision: HillclimbDecision;
+  trajectory?: TrajectoryScore;
   graderLock?: VerifiedGraderLock;
   preflightGate?: PreflightGateReport;
 }
@@ -2138,6 +2347,9 @@ export async function runGuardedHillclimbStep(input: GuardedHillclimbStepInput):
     );
   }
   const diff = checkSingleKnobDiff(input.diffSummary, toSingleKnobOptions(input.templatePolicy));
+  if (input.diffText !== undefined && input.forbiddenLiterals && input.forbiddenLiterals.length > 0) {
+    assertNoTaskLiteralLeakage(input.diffText, input.forbiddenLiterals);
+  }
 
   const graderLockCwd = input.graderLockCwd ?? process.cwd();
   const effectiveGraderLock = mergeGraderLockConfig(input.templatePolicy.grader_lock, input.graderLock, graderLockCwd);
@@ -2260,11 +2472,20 @@ export async function runGuardedHillclimbStep(input: GuardedHillclimbStepInput):
     throw new HillclimbGuardError(overrunMessage);
   }
 
-  const decision = decideHillclimbStep(outcome.candidate, input.best, toDecisionPolicy(input.templatePolicy));
+  const trajectory =
+    outcome.trajectoryCheckpoints !== undefined
+      ? scoreTrajectory(outcome.trajectoryCheckpoints)
+      : outcome.candidate.trajectory;
+  const candidateWithTrajectory =
+    trajectory !== undefined && outcome.candidate.trajectory === undefined
+      ? { ...outcome.candidate, trajectory }
+      : outcome.candidate;
+  const decision = decideHillclimbStep(candidateWithTrajectory, input.best, toDecisionPolicy(input.templatePolicy));
   return {
     budget: settled,
     diff,
     decision,
+    ...(trajectory ? { trajectory } : {}),
     ...(verifiedGraderLock ? { graderLock: verifiedGraderLock } : {}),
     ...(preflightGate ? { preflightGate } : {}),
   };
