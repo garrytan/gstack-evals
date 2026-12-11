@@ -23,9 +23,41 @@ import type { ShellResult, ShellRunner } from "../skill-eval/contract/vacuity.ts
 import { removeTree } from "./cleanup.ts";
 import { dockerEnvArgs } from "./env.ts";
 import { checkImagePin, dockerRun, stateRoot, type Runner } from "./image.ts";
+import { stageSeparateDeliverables, type StagedDeliverablesResult } from "./reward.ts";
+
+/** Default ratio between hard memory ceiling (--memory) and guaranteed floor (--memory-reservation) to prevent strict-1x OOM crashes. */
+export const DEFAULT_MEMORY_CEILING_MULTIPLIER = 3;
+
+export interface ResourceEnvelope {
+  /** Guaranteed memory floor in MiB (--memory-reservation). */
+  memoryReservationMb?: number;
+  /** Bounded hard memory ceiling in MiB (--memory). Defaults to 3x memoryReservationMb when floor is set. */
+  memoryLimitMb?: number;
+  /** Optional CPU quota (--cpus). */
+  cpus?: number;
+}
+
+export interface ResolvedResourceEnvelope {
+  memoryReservationMb?: number;
+  memoryLimitMb?: number;
+  cpus?: number;
+}
+
+export interface SeparateDeliverablesOptions {
+  /** Relative deliverable file paths or globs copied from work into a clean staging directory before check runs. */
+  deliverables: readonly string[];
+  /** Explicit staging directory to populate (preserved after check unless keepStaged is false). */
+  stageDir?: string;
+  /** Keep the staging directory on disk after the check step finishes. */
+  keepStaged?: boolean;
+}
 
 export interface StepResult extends ShellResult {
   stdout: string;
+  /** True when the container or process ended with an OOM kill (exit code 137 without timeout or Docker OOMKilled). */
+  oomKilled?: boolean;
+  /** Artifact staging receipt when separateDeliverables mode ran on a check step. */
+  staged?: StagedDeliverablesResult;
 }
 
 export interface StepOptions {
@@ -35,6 +67,10 @@ export interface StepOptions {
   fixtures: string;
   env: Record<string, string>;
   timeoutMs: number;
+  /** Optional resource-envelope override for this step (Docker only). */
+  resources?: ResourceEnvelope;
+  /** Opt-in Harbor-compatible separate verifier mode (check role only): mounts only declared deliverables into the check step. */
+  separateDeliverables?: SeparateDeliverablesOptions;
 }
 
 export interface AgentSession {
@@ -45,12 +81,16 @@ export interface AgentSession {
    * host CLI a driver streams to. env adds non-credential names on top of the session's env. The caller kills it.
    */
   spawn(argv: string[], env?: Record<string, string>): ChildProcess;
+  /** Returns true when Docker container state reports OOMKilled for this session's container. */
+  inspectOomKilled?(): boolean;
   /** Ends the session and removes its container; safe to call twice. */
   stop(): void;
 }
 
 export interface Sandbox {
   isolation: "docker" | "process";
+  /** Default resolved resource envelope configured on this sandbox, when any. */
+  resources?: ResolvedResourceEnvelope;
   /** Where the work dir appears to the trial's children; root mounts it at the sandbox's work root itself (/work in docker). */
   workPath(work: string, task: string, root?: boolean): string;
   /** Where the tasks directory copy appears to setup and check. */
@@ -59,7 +99,7 @@ export interface Sandbox {
   homePath(dir: string): string;
   step(role: "setup" | "check", command: string, task: string, opts: StepOptions): StepResult;
   /** ram puts the agent's HOME and /tmp on tmpfs of that size, owned by the runner's uid and gid like the container's user, HOME seeded with the image's own copy; unset, both stay on the container's disk layer. */
-  agent(task: string, opts: { work: string; env: Record<string, string>; network?: string | null; root?: boolean; mounts?: readonly ReadOnlyMount[]; ram?: { size: string } }): AgentSession;
+  agent(task: string, opts: { work: string; env: Record<string, string>; network?: string | null; root?: boolean; mounts?: readonly ReadOnlyMount[]; ram?: { size: string }; resources?: ResourceEnvelope }): AgentSession;
 }
 
 /** A host file or directory the agent sees read-only at path. */
@@ -74,9 +114,72 @@ const STEP_BUFFER = 64 * 1024 * 1024;
 const uid = () => (process.getuid?.() ?? 1000) + ":" + (process.getgid?.() ?? 1000);
 const HARDENING = ["--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "1024"];
 
+/**
+ * Validates and resolves a Docker resource envelope.
+ * When memoryReservationMb (floor) is provided without memoryLimitMb (ceiling), defaults the ceiling to 3x the floor
+ * so transient memory spikes do not trigger spurious OOM kills.
+ */
+export function resolveResourceEnvelope(resources?: ResourceEnvelope): ResolvedResourceEnvelope | undefined {
+  if (!resources) return undefined;
+  const { memoryReservationMb, memoryLimitMb, cpus } = resources;
+  if (memoryReservationMb === undefined && memoryLimitMb === undefined && cpus === undefined) return undefined;
+
+  if (memoryReservationMb !== undefined && (!Number.isSafeInteger(memoryReservationMb) || memoryReservationMb <= 0)) {
+    throw new IsolationError("memoryReservationMb must be a positive integer (got " + String(memoryReservationMb) + ")");
+  }
+  if (memoryLimitMb !== undefined && (!Number.isSafeInteger(memoryLimitMb) || memoryLimitMb <= 0)) {
+    throw new IsolationError("memoryLimitMb must be a positive integer (got " + String(memoryLimitMb) + ")");
+  }
+  if (cpus !== undefined && (!Number.isFinite(cpus) || cpus <= 0)) {
+    throw new IsolationError("cpus must be a finite positive number (got " + String(cpus) + ")");
+  }
+
+  const resolvedLimit =
+    memoryLimitMb ??
+    (memoryReservationMb !== undefined ? memoryReservationMb * DEFAULT_MEMORY_CEILING_MULTIPLIER : undefined);
+
+  if (memoryReservationMb !== undefined && resolvedLimit !== undefined && resolvedLimit < memoryReservationMb) {
+    throw new IsolationError(
+      "memoryLimitMb (" + resolvedLimit + ") cannot be smaller than memoryReservationMb (" + memoryReservationMb + ")",
+    );
+  }
+
+  return {
+    ...(memoryReservationMb !== undefined ? { memoryReservationMb } : {}),
+    ...(resolvedLimit !== undefined ? { memoryLimitMb: resolvedLimit } : {}),
+    ...(cpus !== undefined ? { cpus } : {}),
+  };
+}
+
+/** Formats a resolved resource envelope as Docker CLI flags (--memory-reservation, --memory, --cpus). */
+export function dockerResourceFlags(resources?: ResourceEnvelope): string[] {
+  const resolved = resolveResourceEnvelope(resources);
+  if (!resolved) return [];
+  const flags: string[] = [];
+  if (resolved.memoryReservationMb !== undefined) flags.push("--memory-reservation", resolved.memoryReservationMb + "m");
+  if (resolved.memoryLimitMb !== undefined) flags.push("--memory", resolved.memoryLimitMb + "m");
+  if (resolved.cpus !== undefined) flags.push("--cpus", String(resolved.cpus));
+  return flags;
+}
+
+/** Queries only State.OOMKilled for a Docker container (never inspects container Env). */
+export function inspectContainerOomKilled(docker: string, name: string): boolean {
+  const r = spawnSync(docker, ["inspect", "--format", "{{.State.OOMKilled}}", name], { encoding: "utf8", timeout: 10_000 });
+  return r.status === 0 && String(r.stdout ?? "").trim() === "true";
+}
+
 function result(r: ReturnType<typeof spawnSync>): StepResult {
   const timedOut = (r.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT";
-  return { exitCode: timedOut ? null : r.status, timedOut, stdout: String(r.stdout ?? ""), stderr: String(r.stderr ?? ""), error: r.error?.message ?? (r.signal ? "ended by " + r.signal : undefined) };
+  const exitCode = timedOut ? null : r.status;
+  const oomKilled = !timedOut && exitCode === 137;
+  return {
+    exitCode,
+    timedOut,
+    stdout: String(r.stdout ?? ""),
+    stderr: String(r.stderr ?? ""),
+    error: r.error?.message ?? (r.signal ? "ended by " + r.signal : undefined),
+    ...(oomKilled ? { oomKilled: true } : {}),
+  };
 }
 
 /**
@@ -94,19 +197,47 @@ function dockerStep(docker: string, flags: string[], image: string[], name: stri
 export const dockerAvailable = (docker = "docker"): boolean => spawnSync(docker, ["version", "--format", "{{.Server.Version}}"], { stdio: "ignore", timeout: 15_000 }).status === 0;
 
 /** Containers for setup and check (the trial image) and for the agent (the arm image). */
-export function dockerSandbox(opts: { trialImage: string; armImage?: string; docker?: string }): Sandbox {
+export function dockerSandbox(opts: { trialImage: string; armImage?: string; docker?: string; resources?: ResourceEnvelope }): Sandbox {
   const docker = opts.docker ?? "docker";
+  const defaultResources = resolveResourceEnvelope(opts.resources);
   const workPath = (_work: string, task: string, root?: boolean) => (root ? "/work" : "/work/" + task);
   return {
     isolation: "docker",
+    ...(defaultResources ? { resources: defaultResources } : {}),
     workPath,
     fixturesPath: () => "/fixtures",
     homePath: () => "/home/agent",
     step(role, command, task, o) {
+      if (o.separateDeliverables && role !== "check") {
+        throw new IsolationError("separateDeliverables is only supported for check steps");
+      }
       const name = "gse-" + role + "-" + randomBytes(6).toString("hex");
       const path = workPath(o.work, task);
       const readOnly = role === "check" ? ["--read-only", "--tmpfs", "/tmp", "--tmpfs", "/home/agent:mode=1777"] : [];
-      return dockerStep(docker, ["--rm", "--network", "none", "--user", uid(), ...HARDENING, ...readOnly, "-v", o.work + ":" + path, "-v", o.fixtures + ":/fixtures:ro", "-w", path], ["--entrypoint", "sh", opts.trialImage, "-c", command], name, o.env, o.timeoutMs);
+      const resFlags = dockerResourceFlags(o.resources ?? defaultResources);
+      let mountWork = o.work;
+      let staged: StagedDeliverablesResult | undefined;
+      let tempStageDir: string | null = null;
+      try {
+        if (o.separateDeliverables) {
+          const autoDir = o.separateDeliverables.stageDir === undefined;
+          const stageDir = o.separateDeliverables.stageDir ?? mkdtempSync(join(tmpdir(), "gse-separate-"));
+          if (autoDir && o.separateDeliverables.keepStaged !== true) tempStageDir = stageDir;
+          staged = stageSeparateDeliverables(o.work, stageDir, o.separateDeliverables.deliverables);
+          mountWork = stageDir;
+        }
+        const res = dockerStep(
+          docker,
+          ["--rm", "--network", "none", "--user", uid(), ...HARDENING, ...resFlags, ...readOnly, "-v", mountWork + ":" + path, "-v", o.fixtures + ":/fixtures:ro", "-w", path],
+          ["--entrypoint", "sh", opts.trialImage, "-c", command],
+          name,
+          o.env,
+          o.timeoutMs,
+        );
+        return staged ? { ...res, staged } : res;
+      } finally {
+        if (tempStageDir) removeTree(tempStageDir);
+      }
     },
     agent(task, o) {
       const name = "gse-agent-" + randomBytes(6).toString("hex");
@@ -115,7 +246,8 @@ export function dockerSandbox(opts: { trialImage: string; armImage?: string; doc
       const image = opts.armImage ?? opts.trialImage;
       const owner = ",uid=" + (process.getuid?.() ?? 1000) + ",gid=" + (process.getgid?.() ?? 1000);
       const ram = o.ram ? ["--tmpfs", "/tmp:rw,exec,mode=1777,size=" + o.ram.size + owner, "--tmpfs", "/home/agent:rw,exec,mode=1777,size=" + o.ram.size + owner] : [];
-      const start = dockerStep(docker, ["-d", "--network", o.network ?? "none", "--user", uid(), ...HARDENING, ...ram, "-v", o.work + ":" + path, ...ro, "-w", path], ["--entrypoint", "sleep", image, "infinity"], name, o.env, 120_000);
+      const resFlags = dockerResourceFlags(o.resources ?? defaultResources);
+      const start = dockerStep(docker, ["-d", "--network", o.network ?? "none", "--user", uid(), ...HARDENING, ...resFlags, ...ram, "-v", o.work + ":" + path, ...ro, "-w", path], ["--entrypoint", "sleep", image, "infinity"], name, o.env, 120_000);
       if (start.exitCode !== 0) throw new IsolationError("could not start the agent container: " + start.stderr.trim().split("\n").slice(-1)[0]);
       if (o.ram) {
         const seed = 'set -o pipefail; d=$1 img=$2 n=$3; shift 3; "$d" run --rm --network none "$@" --entrypoint tar "$img" -C /home/agent -cf - . | "$d" exec -i "$n" tar -C /home/agent -xf -';
@@ -137,6 +269,7 @@ export function dockerSandbox(opts: { trialImage: string; armImage?: string; doc
           if (r.timedOut) spawnSync(docker, ["exec", name, "sh", "-c", "kill -9 -1"], { stdio: "ignore" });
           return r;
         },
+        inspectOomKilled: () => (!stopped ? inspectContainerOomKilled(docker, name) : false),
         stop: () => {
           if (!stopped) spawnSync(docker, ["rm", "-f", name], { stdio: "ignore" });
           stopped = true;
@@ -174,12 +307,27 @@ export function processSandbox(opts: { bwrap?: string } = {}): Sandbox {
       mkdirSync(join(dir, "home"), { recursive: true });
       return join(dir, "home");
     },
-    step: (_role, command, _task, o) => {
+    step: (role, command, _task, o) => {
+      if (o.separateDeliverables && role !== "check") {
+        throw new IsolationError("separateDeliverables is only supported for check steps");
+      }
       const home = mkdtempSync(join(tmpdir(), "gse-step-home-"));
+      let stepWork = o.work;
+      let staged: StagedDeliverablesResult | undefined;
+      let tempStageDir: string | null = null;
       try {
-        return local(command, o.work, { ...o.env, HOME: home }, o.timeoutMs);
+        if (o.separateDeliverables) {
+          const autoDir = o.separateDeliverables.stageDir === undefined;
+          const stageDir = o.separateDeliverables.stageDir ?? mkdtempSync(join(tmpdir(), "gse-separate-"));
+          if (autoDir && o.separateDeliverables.keepStaged !== true) tempStageDir = stageDir;
+          staged = stageSeparateDeliverables(o.work, stageDir, o.separateDeliverables.deliverables);
+          stepWork = stageDir;
+        }
+        const res = local(command, stepWork, { ...o.env, HOME: home }, o.timeoutMs);
+        return staged ? { ...res, staged } : res;
       } finally {
         removeTree(home);
+        if (tempStageDir) removeTree(tempStageDir);
       }
     },
     agent(_task, o) {
