@@ -443,10 +443,13 @@ const MORE_LABELS_FROM = "2026-11-22";
 const LABELS_BY_FROM = "2026-11-26";
 const FAMILY_WEIGHTED_FROM = "2026-11-30";
 const AMENDED_R138_FROM = "2026-12-01";
-const PANEL = ["gemini-4-neon", "gemini-4-carbon", "gpt-6.2-astra", "claude-opus-5-5"];
+const ASTRA_63_FROM = "2026-12-11";
+const PANEL = ["gemini-4-neon", "gemini-4-carbon", "gpt-6.3-astra", "claude-opus-5-5"];
+const LEGACY_PANEL = ["gemini-4-neon", "gemini-4-carbon", "gpt-6.2-astra", "claude-opus-5-5"];
 const PANEL_FAMILIES: Record<string, string> = {
   "gemini-4-neon": "google",
   "gemini-4-carbon": "google",
+  "gpt-6-3-astra": "openai",
   "gpt-6-2-astra": "openai",
   "claude-opus-5-5": "anthropic",
 };
@@ -475,7 +478,7 @@ function checkPrereg(lines: string[], date: string, p: (message: string) => void
   if (judges.some(emptyJudge)) p('practice 5: "Judge:" line is empty; write "Judge: none" or "<lab>/<model> scores <lab>/<model>"' + HOW);
   if (judge && hasJudge) {
     const knownPanelModels: { id: string; family: string }[] = [
-      ...PANEL.map((id) => ({ id, family: PANEL_FAMILIES[id.replaceAll(".", "-")]! })),
+      ...[...new Set([...PANEL, ...LEGACY_PANEL])].map((id) => ({ id, family: PANEL_FAMILIES[id.replaceAll(".", "-")]! })),
       ...PANEL_BACKUPS,
     ];
     for (const j of judges.filter((j) => !emptyJudge(j))) {
@@ -556,7 +559,8 @@ function checkPrereg(lines: string[], date: string, p: (message: string) => void
             excludedLabs.add(fam);
           }
         }
-        const coreWant = PANEL.filter((m) => !excludedLabs.has(PANEL_FAMILIES[same(m)]!));
+        const activePanel = date >= ASTRA_63_FROM ? PANEL : LEGACY_PANEL;
+        const coreWant = activePanel.filter((m) => !excludedLabs.has(PANEL_FAMILIES[same(m)]!));
         const coreFamilies = new Set(coreWant.map((m) => PANEL_FAMILIES[same(m)]!));
         const backupsNeeded = Math.max(0, 3 - coreFamilies.size);
         const eligibleBackups = PANEL_BACKUPS.filter((b) => !excludedLabs.has(b.family) && !coreFamilies.has(b.family));
@@ -588,12 +592,12 @@ function checkPrereg(lines: string[], date: string, p: (message: string) => void
         const judgeIds = judgeModels.map((m) => same((m.toLowerCase().split("/").filter(Boolean).pop() ?? "").replace(/[:@].*$/, "")));
         const member = (j: string, m: string) => j === same(m) || (j.startsWith(same(m)) && /^(?:-(?:\d{3,8}|\d{2}-\d{2}|preview|latest|exp))+$/.test(j.slice(m.length)));
         for (const j of judgeIds)
-          for (const m of PANEL.filter((m) => !member(j, m) && j.startsWith(same(m) + "-")))
+          for (const m of LEGACY_PANEL.filter((m) => !member(j, m) && j.startsWith(same(m) + "-")))
             p('practice 5: judge "' + j + '" has an id that starts with panel member ' + m + "'s but is not that model or a dated or tagged id of it; name the judge by its exact model id" + HOW);
-        const want = PANEL.filter((m) => !judgeIds.some((j) => member(j, m)));
+        const want = LEGACY_PANEL.filter((m) => !judgeIds.some((j) => member(j, m)));
         if (want.length < 3) p('practice 5: "Labels by: panel" needs at least three panel members once each judge sits out; use a judge from outside the panel, or label with people' + HOW);
         else if (members.length !== want.length || new Set(members).size !== members.length || members.some((m) => !want.map(same).includes(m)))
-          p('practice 5: "Labels by: panel" needs one "Panel:" line naming exactly ' + want.join(", ") + ", the R131 panel (" + PANEL.join(", ") + ") less the judge's own model" + HOW);
+          p('practice 5: "Labels by: panel" needs one "Panel:" line naming exactly ' + want.join(", ") + ", the R131 panel (" + LEGACY_PANEL.join(", ") + ") less the judge's own model" + HOW);
       }
       const vote = field("Panel vote");
       const voteVal = vote.length === 1 ? bare(vote[0]) : "";

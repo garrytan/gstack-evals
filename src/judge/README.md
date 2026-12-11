@@ -4,7 +4,7 @@
 
 ## Roster, family exclusion, and 4th-family seating (amended R138)
 
-The core roster holds four frontier models across three provider families: `google/gemini-4-neon`, `google/gemini-4-carbon`, `openai/gpt-6.2-astra`, and `anthropic/claude-opus-5-5`.
+The core roster holds four frontier models across three provider families: `google/gemini-4-neon`, `google/gemini-4-carbon`, `openai/gpt-6.3-astra`, and `anthropic/claude-opus-5-5` (plans frozen or created before 2026-12-11 retain `openai/gpt-6.2-astra`).
 
 `seatVoters()` excludes the judge's entire provider family (`labOf(judge)`) plus any extra panel provider families passed through `--exclude-family <lab>` (repeatable or comma-separated; valid values are the panel families `google`, `openai`, `anthropic`, `x-ai`, `deepseek`, and `meta`; omit labs outside the panel since they have no panel voter to exclude). Whenever exclusions leave fewer than three distinct provider families, `seatVoters()` automatically backfills from independent backup families in deterministic priority order (`x-ai/grok-4.7`, `deepseek/deepseek-v4-pro`, `meta/muse-spark-1.3`) at weight 1.0 until at least three distinct provider families sit on the panel (total weight at least 3.0). Plans frozen before 2026-12-01 (`--frozen < 2026-12-01`) with no `--exclude-family` keep the pre-amendment core roster and 20% `cant_tell` cap. If fewer than three distinct provider families remain available under amended R138, seating refuses.
 
@@ -12,11 +12,11 @@ Under R138 (`weighting: "family-1.0"`), every seated provider family holds 1.0 v
 
 | Judge (and optional `--exclude-family`) | Seated voters | Weights | Total family weight | Strict majority threshold |
 |---|---|---|---|---|
-| `openai/gpt-6.2-astra` | Neon, Carbon, Opus, Grok 4.7 | 1/2, 1/2, 1, 1 | 3 | > 1.5 (any two families; e.g. Opus + Grok = 2.0) |
+| `openai/gpt-6.3-astra` | Neon, Carbon, Opus, Grok 4.7 | 1/2, 1/2, 1, 1 | 3 | > 1.5 (any two families; e.g. Opus + Grok = 2.0) |
 | `anthropic/claude-opus-5-5` | Neon, Carbon, Astra, Grok 4.7 | 1/2, 1/2, 1, 1 | 3 | > 1.5 (any two families; e.g. Astra + Grok = 2.0) |
 | `google/gemini-4-neon` or `google/gemini-4-carbon` | Astra, Opus, Grok 4.7 (Google excluded) | 1, 1, 1 | 3 | > 1.5 (any 2 of 3) |
 | `x-ai/grok-4.7` | Neon, Carbon, Astra, Opus | 1/2, 1/2, 1, 1 | 3 | > 1.5 (any two families) |
-| `openai/gpt-6.2-astra` + `--exclude-family anthropic` | Neon, Carbon, Grok 4.7, DeepSeek V4 Pro | 1/2, 1/2, 1, 1 | 3 | > 1.5 (any two families) |
+| `openai/gpt-6.3-astra` + `--exclude-family anthropic` | Neon, Carbon, Grok 4.7, DeepSeek V4 Pro | 1/2, 1/2, 1, 1 | 3 | > 1.5 (any two families) |
 | `google/gemini-4-neon` + `--exclude-family anthropic,openai` | Grok 4.7, DeepSeek V4 Pro, Muse Spark 1.3 | 1, 1, 1 | 3 | > 1.5 (any 2 of 3) |
 
 A label wins only when its exact rational weight strictly exceeds half of the seated family total (`2 * score > total_weight`). Ties and splits without a strict majority count as `cant_tell`.

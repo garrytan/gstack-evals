@@ -104,6 +104,7 @@ describe("preflight on gstack's learn tasks", () => {
     expect(neonJudgesNeon.code).toBe(2);
     expect(neonJudgesNeon.err).toContain("E_MODEL_POLICY google/gemini-4-neon as the judge: judges come from another model family than the models under test (google/gemini-4-neon)");
 
+    expect((await run(args("claude", "google/gemini-4-neon", ["--judge-model", "gpt-6.3-astra"]))).code).toBe(0);
     expect((await run(args("claude", "google/gemini-4-neon", ["--judge-model", "gpt-6.2-astra"]))).code).toBe(0);
     expect((await run(args("claude", "google/gemini-4-neon", ["--judge-model", "x-ai/grok-4.7"]))).code).toBe(0);
     expect((await run(args("claude", "particle-ai/particle-1", ["--judge-model", "google/gemini-4-neon"]))).code).toBe(0);
@@ -114,8 +115,12 @@ describe("preflight on gstack's learn tasks", () => {
 
     // Active frontier pair: Opus 5.5 judged by Neon or Astra, and paired Opus 5.5 + Neon judged by a non-Anthropic, non-Google third family.
     expect((await run(args("claude", "claude-opus-5-5", ["--judge-model", "google/gemini-4-neon"]))).code).toBe(0);
+    expect((await run(args("claude", "claude-opus-5-5", ["--judge-model", "gpt-6.3-astra"]))).code).toBe(0);
     expect((await run(args("claude", "claude-opus-5-5", ["--judge-model", "gpt-6.2-astra"]))).code).toBe(0);
 
+    const opusAndNeonAstra63 = await run(["--arms", "before=" + repo.skill + ",after=" + repo.skill + ",none", "--tasks", repo.tasks, "--host", "claude", "--model", "claude-opus-5-5,google/gemini-4-neon", "--judge-model", "gpt-6.3-astra", "--dry-run"], {}, "run");
+    expect(opusAndNeonAstra63.code).toBe(0);
+    expect(opusAndNeonAstra63.out).toContain("judge model    gpt-6.3-astra");
     const opusAndNeonAstra = await run(["--arms", "before=" + repo.skill + ",after=" + repo.skill + ",none", "--tasks", repo.tasks, "--host", "claude", "--model", "claude-opus-5-5,google/gemini-4-neon", "--judge-model", "gpt-6.2-astra", "--dry-run"], {}, "run");
     expect(opusAndNeonAstra.code).toBe(0);
     expect(opusAndNeonAstra.out).toContain("judge model    gpt-6.2-astra");

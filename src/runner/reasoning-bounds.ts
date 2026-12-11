@@ -59,7 +59,7 @@ const GEMINI_REASONING_PATTERNS: readonly RegExp[] = [
 
 const OTHER_REASONING_PATTERNS: readonly RegExp[] = [
   /^claude-(?:opus|sonnet|fable)-(?:4|5)(?:$|[-_])/,
-  /^gpt-6(?:-[12])?-(?:astra|sol)(?:$|[-_])/,
+  /^gpt-6(?:-[123])?-(?:astra|sol)(?:$|[-_])/,
   /^o[134](?:$|[-_])/,
   /^grok-4-7(?:$|[-_])/,
   /^deepseek-(?:v4-pro|r1)(?:$|[-_])/,

@@ -561,13 +561,21 @@ describe("pre-live-panel hardening", () => {
     expect(block).toContain("Panel: gemini-4-neon, gemini-4-carbon, grok-4-7, deepseek-v4-pro");
     expect(wikiProblems(block, "2026-12-01")).toEqual([]);
 
-    // Google judge excludes all Google voters and seats Astra, Opus, Grok
+    // Google judge excludes all Google voters and seats active GPT-6.3 Astra, Opus, Grok
     recordApproval(w.record, { action: "init", item: "panel-proof-neon", cap_micros: 50 * DOLLAR, quotes: [{ words: "(test) approve neon judge panel", by: "Captain", source: "test" }], admission: "warn" });
     const neonSeen: Array<{ url: string; body: any }> = [];
     const neonArgs = w.args("neon1").map((a) => (a === "openai/gpt-6.2-astra" ? "google/gemini-4-neon" : a === "panel-proof" ? "panel-proof-neon" : a));
     expect(await panelCli(neonArgs, { env: KEYS, io: io().io, requireAdmission: () => null, fetch: upstream({ seen: neonSeen }) as never })).toBe(0);
-    expect(new Set(neonSeen.map((s) => s.body.model))).toEqual(new Set(["gpt-6.2-astra", "claude-opus-5-5", "x-ai/grok-4.7"]));
-    expect(wikiProblems(readFileSync(join(w.d, "neon1", "judge-check.md"), "utf8"), "2026-12-01")).toEqual([]);
+    expect(new Set(neonSeen.map((s) => s.body.model))).toEqual(new Set(["gpt-6.3-astra", "claude-opus-5-5", "x-ai/grok-4.7"]));
+    expect(wikiProblems(readFileSync(join(w.d, "neon1", "judge-check.md"), "utf8"), "2026-12-11")).toEqual([]);
+
+    // Pre-2026-12-11 frozen plan retains GPT-6.2 Astra cleanly
+    recordApproval(w.record, { action: "init", item: "panel-proof-neon-legacy", cap_micros: 50 * DOLLAR, quotes: [{ words: "(test) approve frozen neon judge panel", by: "Captain", source: "test" }], admission: "warn" });
+    const legacyNeonSeen: Array<{ url: string; body: any }> = [];
+    const legacyNeonArgs = [...w.args("neon-legacy").map((a) => (a === "openai/gpt-6.2-astra" ? "google/gemini-4-neon" : a === "panel-proof" ? "panel-proof-neon-legacy" : a)), "--frozen", "2026-12-01"];
+    expect(await panelCli(legacyNeonArgs, { env: KEYS, io: io().io, requireAdmission: () => null, fetch: upstream({ seen: legacyNeonSeen }) as never })).toBe(0);
+    expect(new Set(legacyNeonSeen.map((s) => s.body.model))).toEqual(new Set(["gpt-6.2-astra", "claude-opus-5-5", "x-ai/grok-4.7"]));
+    expect(wikiProblems(readFileSync(join(w.d, "neon-legacy", "judge-check.md"), "utf8"), "2026-12-01")).toEqual([]);
 
     // Typo/alias and over-excluded --exclude-family fail before creating --out
     const typoEx = io();

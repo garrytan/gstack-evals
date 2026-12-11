@@ -6,7 +6,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { AMENDED_R138_FROM, bareModel, isCalendarDay, labOf, normalizeFamily, PANEL_ALL_MODELS, seatVoters, voterWeights, WEIGHTING_SCHEME, type RationalWeight } from "./roster.ts";
+import { AMENDED_R138_FROM, bareModel, isCalendarDay, labOf, LEGACY_PANEL_ROSTER, normalizeFamily, PANEL_ALL_MODELS, seatVoters, voterWeights, WEIGHTING_SCHEME, type RationalWeight } from "./roster.ts";
 import { CANT_TELL } from "./score.ts";
 
 export class PanelError extends Error {
@@ -249,16 +249,18 @@ export interface PacketSet {
 /** Blinds the items, mints their labels and each voter's seed, and builds every prompt. Spends nothing. */
 export function buildPackets(o: { judge: string; excludeFamilies?: readonly string[]; manifest: PanelManifest; manifestSha: string; rubric: string; judgeLabels: { path: string; sha256: string }; effort: string; maxTokens: number; frozen: string | null; rand?: RandomBytes; now?: Date }): PacketSet {
   const rand = o.rand ?? randomBytes;
+  const now = o.now ?? new Date();
+  if (o.frozen !== null && !isCalendarDay(o.frozen)) throw new PanelError("E_PANEL_ITEMS", "frozen must be null or a real YYYY-MM-DD date, not " + JSON.stringify(o.frozen));
   let excludedFamilies: string[];
   let voters: string[];
   try {
     excludedFamilies = [...new Set((o.excludeFamilies ?? []).map(normalizeFamily))];
-    voters = seatVoters(o.judge, { excludeFamilies: excludedFamilies, frozen: o.frozen });
+    voters = seatVoters(o.judge, { excludeFamilies: excludedFamilies, frozen: o.frozen, rosterDate: o.frozen ?? now.toISOString().slice(0, 10) });
   } catch (e) {
     throw new PanelError("E_PANEL_ITEMS", (e as Error).message);
   }
   for (const s of o.manifest.scores) if (labOf(s) === labOf(o.judge)) throw new PanelError("E_PANEL_ITEMS", "the judge " + o.judge + " is from the same lab as " + s + ", which it scores; use a judge from another lab");
-  const terms = [...o.manifest.items.flatMap((it) => (it.arm && /[^A-Za-z]/.test(it.arm) ? [it.arm] : [])), ...o.manifest.scores, ...PANEL_ALL_MODELS, ...PANEL_ALL_MODELS.map(bareModel), o.judge, ...o.manifest.blind_terms];
+  const terms = [...o.manifest.items.flatMap((it) => (it.arm && /[^A-Za-z]/.test(it.arm) ? [it.arm] : [])), ...o.manifest.scores, ...PANEL_ALL_MODELS, ...PANEL_ALL_MODELS.map(bareModel), ...LEGACY_PANEL_ROSTER, ...LEGACY_PANEL_ROSTER.map(bareModel), o.judge, ...o.manifest.blind_terms];
   const prefix = promptPrefix(o.rubric, o.manifest.labels);
   const used = new Set<string>();
   const items: ReceiptItem[] = [];
@@ -275,7 +277,6 @@ export function buildPackets(o: { judge: string; excludeFamilies?: readonly stri
     const seed = rand(32).toString("hex");
     orders[v] = { seed, order: shuffle(items.map((i) => i.label), seed) };
   }
-  if (o.frozen !== null && !isCalendarDay(o.frozen)) throw new PanelError("E_PANEL_ITEMS", "frozen must be null or a real YYYY-MM-DD date, not " + JSON.stringify(o.frozen));
   const regime: PanelRegime = o.frozen !== null && o.frozen < AMENDED_R138_FROM && excludedFamilies.length === 0 ? "legacy" : "amended";
   const receipt: PanelReceipt = {
     schema: 1,
@@ -297,7 +298,7 @@ export function buildPackets(o: { judge: string; excludeFamilies?: readonly stri
     minted_with: "crypto.randomBytes",
     items,
     orders,
-    created_at: (o.now ?? new Date()).toISOString(),
+    created_at: now.toISOString(),
   };
   return { receipt, prefix, prompts };
 }

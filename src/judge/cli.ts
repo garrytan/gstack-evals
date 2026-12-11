@@ -23,7 +23,7 @@ export const HELP = `Usage: gstack-evals panel <command> [options]
   check --judge <lab/model> --items <items.json> --rubric <file> --labels <judge labels.json> --out <new dir>
         --item <ledger item> [--exclude-family <lab>] [--ledger <local ledger>] [--record <approval record>] [--cache <dir>]
         [--run-id <id>] [--effort <effort>] [--max-tokens <n>] [--frozen <YYYY-MM-DD>] [--concurrency <n>]
-                       The R131/R138 check: the core roster (Gemini 4 Neon, Gemini 4 Carbon, GPT-6.2 Astra, Claude Opus 5.5) less
+                       The R131/R138 check: the core roster (Gemini 4 Neon, Gemini 4 Carbon, GPT-6.3 Astra, Claude Opus 5.5) less
                        the judge's provider family and any --exclude-family labs (repeatable or comma-separated), automatically
                        backfilled from independent backup families (x-ai/grok-4.7, deepseek/deepseek-v4-pro, meta/muse-spark-1.3)
                        so every panel spans at least 3 distinct provider families (>=3.0 total weight). Labels every item blind by
@@ -44,7 +44,7 @@ items.json: { "labels": [...], "scores": ["<lab>/<model>"], "blind_terms": [...]
 item that is not an anchor. --exclude-family <lab> excludes an extra panel provider family (google, openai, anthropic,
 x-ai, deepseek, or meta; omit labs outside the panel) and can be repeated or comma-separated. --frozen is the plan's
 freeze date: before 2026-11-22 the gate needs 40 majority items (else 100), and before 2026-12-01 without
---exclude-family it keeps the pre-amendment core roster and 20% can't-tell cap. --max-tokens (default 8000) caps every voter's output, reasoning included. Gemini voters spend most of it
+--exclude-family it keeps the pre-amendment core roster and 20% can't-tell cap; before 2026-12-11 it retains GPT-6.2 Astra. --max-tokens (default 8000) caps every voter's output, reasoning included. Gemini voters spend most of it
 on reasoning at medium effort (a live check saw Gemini 4 Carbon use 1,441 of 1,500 tokens to answer one label), so keep it
 at 4000 or more; a reply cut off at the cap is a failure, not a vote.
 

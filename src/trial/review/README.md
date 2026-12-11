@@ -79,7 +79,7 @@ finish (plus any remaining unit trees and `<out>/units/.scratch` on exit), keepi
   default frontier subjects for new runs are `claude-opus-5-5` (direct Anthropic) and `google/gemini-4-neon` (through
   OpenRouter's Anthropic-compatible Messages route on `--host claude` or Responses on `--host codex`), plus
   `particle-ai/particle-1` as the low-cost primary. Any judge scoring `google/gemini-4-neon` must be non-Google (such as
-  `claude-opus-5-5` or `gpt-6.2-astra`). Retained frozen-plan and optional Codex-host entries (`gpt-6.2-sol`,
+  `claude-opus-5-5` or `gpt-6.3-astra`). Retained frozen-plan and optional Codex-host entries (`gpt-6.2-astra`, `gpt-6.2-sol`,
   `gpt-6.1-sol`, and `openai/gpt-6.1-sol`) remain routable for backward compatibility.
 - Prompt: the told prompt with the arm's command (none no prefix, gstack /review, pstack /pstack:interrogate, tstack
   /sol-loop with "Run one review round and stop before any fix.") and the base branch.

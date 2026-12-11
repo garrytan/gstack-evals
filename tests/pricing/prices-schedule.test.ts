@@ -110,7 +110,7 @@ describe("the table's own rows", () => {
   });
 
   test("OpenAI batch rows are half the standard short rates and keep the standard long rates; OpenRouter rows have no batch rates", () => {
-    for (const id of ["openai:gpt-6.2-astra", "openai:gpt-6.2-sol", "openai:gpt-6-astra"]) {
+    for (const id of ["openai:gpt-6.3-astra", "openai:gpt-6.2-astra", "openai:gpt-6.2-sol", "openai:gpt-6-astra"]) {
       const row = CHAT_PRICES[id]!;
       expect([id, row.batch]).toEqual([id, { input: row.input / 2, output: row.output / 2, cache_read: row.cache_read! / 2, cache_write: row.cache_write! / 2, long: row.long }]);
     }
@@ -197,5 +197,49 @@ describe("the rows dated 2026-12-08: particle-1 and Carbon", () => {
     const price = priceRequest("openrouter", { model: "google/gemini-4-carbon", max_tokens: 1000, messages: [{ role: "user", content: "hi" }] }, 1000, "/v1/chat/completions");
     expect([price.input, price.output]).toEqual([now.input, now.output]);
     expect(reservationMicros(price)).toBe(Math.ceil(price.inputTokens * Math.max(now.input, now.cache_write ?? 0) + 1000 * now.output));
+  });
+});
+
+describe("GPT-6.3 Astra pricing and historical Astra preservation", () => {
+  test("openai:gpt-6.3-astra prices at $8/$40/$0.40 per MTok (standard, 272K long, 50% batch, dated snapshot) while preserving gpt-6.2-astra and gpt-6-astra", () => {
+    const at = "2026-12-11T00:00:00Z";
+    expect(priceAt("openai:gpt-6.3-astra", at)).toEqual({
+      input: 8,
+      output: 40,
+      cache_read: 0.4,
+      cache_write: 10,
+      long: { above_input_tokens: 272_000, input: 16, output: 60, cache_read: 0.8, cache_write: 20 },
+    });
+    expect(priceAt("openai:gpt-6.3-astra", at, "batch")).toEqual({
+      input: 4,
+      output: 20,
+      cache_read: 0.2,
+      cache_write: 5,
+      long: { above_input_tokens: 272_000, input: 16, output: 60, cache_read: 0.8, cache_write: 20 },
+    });
+    expect(priceAt("openai:gpt-6.3-astra-2026-12-11", at)).toEqual(priceAt("openai:gpt-6.3-astra", at));
+
+    // 1M fresh input + 1M cached input + 1M output: $8 + $0.40 + $40 = $48.40 (48,400,000 micros)
+    // Using small counts under 272K long threshold: 1000 input (400 cached, 600 fresh) + 200 output
+    const req = priceRequest("openai", { model: "gpt-6.3-astra", max_output_tokens: 2000, input: [{ role: "user", content: "hi" }] }, 2000, "/v1/responses");
+    expect([req.input, req.output, req.cache_read, req.cache_write]).toEqual([8, 40, 0.4, 10]);
+    const settled = usageCost(req, { input_tokens: 1000, output_tokens: 200, input_tokens_details: { cached_tokens: 400 } })!;
+    expect(settled.micros).toBe(Math.ceil(600 * 8 + 400 * 0.4 + 200 * 40));
+
+    // Historical Astra rows remain intact so historical logs and frozen replays continue to price cleanly.
+    expect(priceAt("openai:gpt-6.2-astra", at)).toEqual({
+      input: 8,
+      output: 40,
+      cache_read: 0.4,
+      cache_write: 10,
+      long: { above_input_tokens: 272_000, input: 16, output: 60, cache_read: 0.8, cache_write: 20 },
+    });
+    expect(priceAt("openai:gpt-6-astra", at)).toEqual({
+      input: 10,
+      output: 50,
+      cache_read: 1,
+      cache_write: 12.5,
+      long: { above_input_tokens: 272_000, input: 20, output: 75, cache_read: 2, cache_write: 25 },
+    });
   });
 });

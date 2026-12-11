@@ -16,7 +16,7 @@
 // recommended frontier subjects (claude-opus-5-5 and google/gemini-4-neon, plus particle-1 low-cost) alongside retained
 // frozen-plan and optional Codex-host rows (gpt-6.2-sol, gpt-6.1-sol). Default judges remain claude-opus-5-5 for
 // OpenRouter (non-Google for Neon) and OpenAI subjects, and gpt-6.1-sol for Anthropic subjects for backward compatibility
-// (new Anthropic runs may pass --judge-model google/gemini-4-neon or gpt-6.2-astra, and multi-family pairs pass a
+// (new Anthropic runs may pass --judge-model google/gemini-4-neon or gpt-6.3-astra, and multi-family pairs pass a
 // third-family judge). familyOf compares upstream lab prefixes across OpenRouter so same-lab judging is refused. A
 // caller's own policy sets its own roles.
 import { createHash } from "node:crypto";
