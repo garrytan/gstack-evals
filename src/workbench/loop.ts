@@ -21,6 +21,34 @@ export type ArmRole = (typeof ARM_ROLES)[number];
 export const DEFAULT_DESIGN: PowerDesign = { alpha: 0.025, power: 0.8 };
 
 export type Host = "claude" | "codex";
+export type ExecutionOrder = "sequential" | "interleaved";
+
+export interface InterleavedPair {
+  /** 0-based index of this unit pair in the interleaved schedule. */
+  pair_index: number;
+  /** The unit / task identifier executed in this window. */
+  unit: string;
+  /** Balanced arm ordering for this unit in the same time window. */
+  pair_order: readonly ["best", "candidate"] | readonly ["candidate", "best"];
+  first: "best" | "candidate";
+  second: "best" | "candidate";
+}
+
+export interface InterleavedRunEntry {
+  /** 0-based global slot across all paired arm executions. */
+  slot: number;
+  pair_index: number;
+  unit: string;
+  arm: "best" | "candidate";
+}
+
+export interface InterleavedSchedule {
+  seed: string;
+  units: string[];
+  pairs: InterleavedPair[];
+  entries: InterleavedRunEntry[];
+  balance: { best_first: number; candidate_first: number };
+}
 
 export interface ReviewUnitsRunnerConfig {
   kind: "review-units";
@@ -137,6 +165,8 @@ export interface LoopConfig {
   try_hours: number;
   /** How try 0 (the uncached A/A baseline-seeding try) runs its grid: "combined" (default, every arm in one lease under per_try_cap_usd) or "per-arm" (try 0 runs smoke plus each uncached arm in its own <= per_try_cap_usd lease; steady-state tries fit smoke worst case, minimum grid round, and expected spend under per_try_cap_usd). */
   baseline_seeding?: "combined" | "per-arm";
+  /** Paired execution schedule: "sequential" (default, backwards-compatible) or "interleaved" (pairs best and candidate per unit in the same time window with balanced alternation). */
+  execution_order?: ExecutionOrder;
   ledger: { item: string };
   decision: { min_effect: number; sd_conservative: number; keep: "per-model" | "joint" };
   approval: Quote;
@@ -161,6 +191,8 @@ export interface Frozen {
   seeding_worst_micros?: number;
   /** Under baseline_seeding "per-arm", try 0's expected spend across all smoke + grid sessions at smoke_session_usd plus step VM overhead. */
   seeding_expected_micros?: number;
+  /** Recorded when execution_order is "interleaved". */
+  execution_order?: "interleaved";
   keep: "per-model" | "joint";
 }
 
@@ -171,6 +203,69 @@ export interface LoopProblem {
 
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 export const sliceDigest = (taskDigests: readonly string[]) => sha(canonical([...taskDigests].sort()));
+
+/**
+ * Builds a deterministic interleaved paired schedule for (best, candidate) across units.
+ * Units are ordered by SHA-256(seed, unit) independent of input ordering, and consecutive pairs
+ * strictly alternate best-first and candidate-first so best_first and candidate_first differ by at most 1.
+ */
+export function buildInterleavedSchedule(units: readonly string[], seed: string): InterleavedSchedule {
+  if (typeof seed !== "string" || !seed.trim()) {
+    throw new Error("buildInterleavedSchedule requires a non-empty seed");
+  }
+  if (!Array.isArray(units)) {
+    throw new Error("buildInterleavedSchedule requires an array of unit ids");
+  }
+  const seen = new Set<string>();
+  for (const unit of units) {
+    if (typeof unit !== "string" || !unit.trim()) {
+      throw new Error("buildInterleavedSchedule requires non-empty string unit ids");
+    }
+    if (seen.has(unit)) {
+      throw new Error("buildInterleavedSchedule received duplicate unit id: " + unit);
+    }
+    seen.add(unit);
+  }
+  const orderedUnits = [...units]
+    .map((unit) => ({ unit, rank: sha(seed + " unit " + unit) }))
+    .sort((a, b) => (a.rank < b.rank ? -1 : a.rank > b.rank ? 1 : a.unit < b.unit ? -1 : a.unit > b.unit ? 1 : 0))
+    .map((x) => x.unit);
+
+  const startCandidateFirst = (createHash("sha256").update(seed + " polarity").digest()[0]! & 1) === 1;
+  const pairs: InterleavedPair[] = [];
+  const entries: InterleavedRunEntry[] = [];
+  let bestFirst = 0;
+  let candidateFirst = 0;
+
+  for (let i = 0; i < orderedUnits.length; i++) {
+    const unit = orderedUnits[i]!;
+    const isCandidateFirst = i % 2 === 0 ? startCandidateFirst : !startCandidateFirst;
+    const pairOrder: readonly ["best", "candidate"] | readonly ["candidate", "best"] = isCandidateFirst
+      ? ["candidate", "best"]
+      : ["best", "candidate"];
+    if (isCandidateFirst) candidateFirst += 1;
+    else bestFirst += 1;
+    pairs.push({
+      pair_index: i,
+      unit,
+      pair_order: pairOrder,
+      first: pairOrder[0],
+      second: pairOrder[1],
+    });
+    entries.push(
+      { slot: i * 2, pair_index: i, unit, arm: pairOrder[0] },
+      { slot: i * 2 + 1, pair_index: i, unit, arm: pairOrder[1] },
+    );
+  }
+
+  return {
+    seed,
+    units: orderedUnits,
+    pairs,
+    entries,
+    balance: { best_first: bestFirst, candidate_first: candidateFirst },
+  };
+}
 const SHA40 = /^[0-9a-f]{40}$/;
 
 /** Checks a review-units base branch name against git check-ref-format --branch rules and prompt/shell-safe literals. */
@@ -350,6 +445,8 @@ export function checkLoop(c: LoopConfig): { problems: LoopProblem[]; frozen: Fro
   const d = c.decision;
   if (!d || !positive(d.min_effect) || !positive(d.sd_conservative) || (d.keep !== "per-model" && d.keep !== "joint")) bad("E_LOOP_CONFIG", "decision needs min_effect and sd_conservative above 0 and keep per-model or joint, frozen at open");
   if (c.baseline_seeding !== undefined && c.baseline_seeding !== "combined" && c.baseline_seeding !== "per-arm") bad("E_LOOP_CONFIG", "baseline_seeding must be \"combined\" or \"per-arm\", not " + JSON.stringify(c.baseline_seeding));
+  if (c.execution_order !== undefined && c.execution_order !== "sequential" && c.execution_order !== "interleaved") bad("E_LOOP_CONFIG", "execution_order must be \"sequential\" or \"interleaved\", not " + JSON.stringify(c.execution_order));
+  if (c.baseline_seeding === "per-arm" && c.execution_order === "interleaved") bad("E_LOOP_CONFIG", "baseline_seeding \"per-arm\" cannot be combined with execution_order \"interleaved\" (per-arm seeding runs whole arms sequentially on try 0, conflicting with paired interleaved execution)");
   const modelCount = Array.isArray(c.models) && c.models.length > 0 ? c.models.length : 1;
   const maxTryUsd = MAX_TRY_USD * modelCount;
   if (!positive(c.per_try_cap_usd) || c.per_try_cap_usd > maxTryUsd) bad("E_LOOP_TRY_CAP", "per_try_cap_usd must be above $0 and at most $" + maxTryUsd + " ($" + MAX_TRY_USD + "/model across " + modelCount + " model(s), R112), not " + c.per_try_cap_usd);
@@ -374,7 +471,8 @@ export function checkLoop(c: LoopConfig): { problems: LoopProblem[]; frozen: Fro
       ? l1VmMicros({ vm_usd_per_hour: c.runner.vm_usd_per_hour!, vm_reserve_hours: c.runner.vm_reserve_hours! }, c.try_hours)
       : 0;
   const stepVm = bucketCount * vmPerBucket;
-  const vm = 2 * stepVm;
+  const interleavedGridStepsPerBucket = c.execution_order === "interleaved" ? c.dev_slice.tasks.length : 1;
+  const vm = (1 + interleavedGridStepsPerBucket) * stepVm;
   const bucketCapOf = (mCount: number) => (bucketCount === 1 ? cap : Math.floor((cap * mCount) / modelCount));
   if (c.smoke_session_usd > c.session_allowance_usd) bad("E_LOOP_TRY_CAP", "a session measured at $" + c.smoke_session_usd + " does not fit the $" + c.session_allowance_usd + " session allowance; raise the allowance or trim the task");
   if (c.runner.kind === "h2h" && c.runner.per_session_cap_usd !== undefined && c.runner.per_session_cap_usd > c.session_allowance_usd) bad("E_LOOP_TRY_CAP", "runner.per_session_cap_usd ($" + c.runner.per_session_cap_usd + ") exceeds session_allowance_usd ($" + c.session_allowance_usd + ")");
@@ -393,15 +491,17 @@ export function checkLoop(c: LoopConfig): { problems: LoopProblem[]; frozen: Fro
   let seedingWorst: number | undefined;
   let seedingExpected: number | undefined;
   if (c.baseline_seeding === "per-arm") {
-    const steadySmoke = c.models.length * allow + stepVm;
+    const steadySmokeSessions = c.models.length;
+    const steadySmoke = steadySmokeSessions * allow + stepVm;
     const armGridSessions = c.models.length * tasksPerArm;
     const armGrid = armGridSessions * allow + stepVm;
-    const steadyExpected = (c.models.length + armGridSessions) * expectedSession + vm;
+    const steadyExpected = (steadySmokeSessions + armGridSessions) * expectedSession + vm;
     const armExpected = armGridSessions * expectedSession + stepVm;
     const steadyHeadroomViolation = c.runner.kind === "review-units"
       ? bucketModelCounts.map((mCount) => {
+          const bSmoke = mCount;
           const bGrid = mCount * tasksPerArm;
-          const need = (mCount + Math.max(0, bGrid - 1)) * expectedSession + allow + 2 * vmPerBucket;
+          const need = (bSmoke + Math.max(0, bGrid - 1)) * expectedSession + allow + 2 * vmPerBucket;
           return { need, share: bucketCapOf(mCount) };
         }).find((x) => x.need > x.share) ?? null
       : null;
@@ -420,7 +520,7 @@ export function checkLoop(c: LoopConfig): { problems: LoopProblem[]; frozen: Fro
     if (smokeStep > cap) bad("E_LOOP_TRY_CAP", "the uncached smoke step's worst case is $" + (smokeStep / 1e6).toFixed(2) + " (" + n.smoke + " smoke sessions at the $" + c.session_allowance_usd + " allowance" + (stepVm ? ", and $" + (stepVm / 1e6).toFixed(2) + " of VM hours" : "") + "), above the $" + c.per_try_cap_usd + " try cap");
     else if (steadySmoke + stepVm > cap) bad("E_LOOP_TRY_CAP", "a steady-state smoke plus grid VM overhead is $" + ((steadySmoke + stepVm) / 1e6).toFixed(2) + ", above the $" + c.per_try_cap_usd + " try cap");
     else if (minRoundExceeded) bad("E_LOOP_TRY_CAP", "a single full-allowance grid round plus VM overhead is $" + (minRoundExceeded.need / 1e6).toFixed(2) + ", above its $" + (minRoundExceeded.share / 1e6).toFixed(2) + " cap share");
-    else if (steadyExpected > cap) bad("E_LOOP_TRY_CAP", "a steady-state try's expected spend is $" + (steadyExpected / 1e6).toFixed(2) + " (" + c.models.length + " smoke and " + armGridSessions + " grid sessions at $" + c.smoke_session_usd + " expected" + (vm ? ", and $" + (vm / 1e6).toFixed(2) + " of VM hours" : "") + "), above the $" + c.per_try_cap_usd + " try cap; trim tasks, trials or models");
+    else if (steadyExpected > cap) bad("E_LOOP_TRY_CAP", "a steady-state try's expected spend is $" + (steadyExpected / 1e6).toFixed(2) + " (" + steadySmokeSessions + " smoke and " + armGridSessions + " grid sessions at $" + c.smoke_session_usd + " expected" + (vm ? ", and $" + (vm / 1e6).toFixed(2) + " of VM hours" : "") + "), above the $" + c.per_try_cap_usd + " try cap; trim tasks, trials or models");
     else if (steadyHeadroomViolation) bad("E_LOOP_TRY_CAP", "a steady-state try's smoke plus prior expected grid spend and final round headroom is $" + (steadyHeadroomViolation.need / 1e6).toFixed(2) + ", above its $" + (steadyHeadroomViolation.share / 1e6).toFixed(2) + " cap share; lower session_allowance_usd, raise per_try_cap_usd, or trim tasks");
     else if (armExpected > cap) bad("E_LOOP_TRY_CAP", "one baseline arm's expected spend is $" + (armExpected / 1e6).toFixed(2) + " (" + armGridSessions + " sessions at $" + c.smoke_session_usd + " expected" + (stepVm ? ", and $" + (stepVm / 1e6).toFixed(2) + " of VM hours" : "") + "), above the $" + c.per_try_cap_usd + " try cap");
     else if (armHeadroomViolation) bad("E_LOOP_TRY_CAP", "one baseline arm's prior expected spend plus final round headroom is $" + (armHeadroomViolation.need / 1e6).toFixed(2) + ", above its $" + (armHeadroomViolation.share / 1e6).toFixed(2) + " cap share; lower session_allowance_usd, raise per_try_cap_usd, or trim tasks");
@@ -431,13 +531,13 @@ export function checkLoop(c: LoopConfig): { problems: LoopProblem[]; frozen: Fro
       ? bucketModelCounts.map((mCount) => {
           const bSmoke = mCount * smokeArmsPerModel;
           const bGrid = mCount * c.arms.length * tasksPerArm;
-          const need = (bSmoke + Math.max(0, bGrid - reviewArmsPerRound)) * expectedSession + reviewArmsPerRound * allow + 2 * vmPerBucket;
+          const need = (bSmoke + Math.max(0, bGrid - reviewArmsPerRound)) * expectedSession + reviewArmsPerRound * allow + (1 + interleavedGridStepsPerBucket) * vmPerBucket;
           return { need, share: bucketCapOf(mCount) };
         }).find((x) => x.need > x.share) ?? null
       : null;
     worst = Math.min(rawWorst, cap);
     if (smokeStep > cap) bad("E_LOOP_TRY_CAP", "the smoke step's worst case is $" + (smokeStep / 1e6).toFixed(2) + " (" + n.smoke + " smoke sessions at the $" + c.session_allowance_usd + " allowance" + (stepVm ? ", and $" + (stepVm / 1e6).toFixed(2) + " of VM hours" : "") + "), above the $" + c.per_try_cap_usd + " try cap");
-    else if (smokeStep + stepVm > cap) bad("E_LOOP_TRY_CAP", "the smoke step plus grid VM overhead is $" + ((smokeStep + stepVm) / 1e6).toFixed(2) + ", above the $" + c.per_try_cap_usd + " try cap");
+    else if (smokeStep + interleavedGridStepsPerBucket * stepVm > cap) bad("E_LOOP_TRY_CAP", "the smoke step plus grid VM overhead is $" + ((smokeStep + interleavedGridStepsPerBucket * stepVm) / 1e6).toFixed(2) + ", above the $" + c.per_try_cap_usd + " try cap");
     else if (minRoundExceeded) bad("E_LOOP_TRY_CAP", "a single full-allowance grid round plus VM overhead is $" + (minRoundExceeded.need / 1e6).toFixed(2) + ", above its $" + (minRoundExceeded.share / 1e6).toFixed(2) + " cap share");
     else if (expected > cap) bad("E_LOOP_TRY_CAP", "one try's expected spend is $" + (expected / 1e6).toFixed(2) + " (" + n.smoke + " smoke and " + n.grid + " grid sessions at $" + c.smoke_session_usd + " expected" + (vm ? ", and $" + (vm / 1e6).toFixed(2) + " of VM hours" : "") + "), above the $" + c.per_try_cap_usd + " try cap; trim tasks, trials or models");
     else if (reviewHeadroomViolation) bad("E_LOOP_TRY_CAP", "one try's smoke plus prior expected grid spend and final round headroom is $" + (reviewHeadroomViolation.need / 1e6).toFixed(2) + ", above its $" + (reviewHeadroomViolation.share / 1e6).toFixed(2) + " cap share; lower session_allowance_usd, raise per_try_cap_usd, or trim tasks");
@@ -456,6 +556,7 @@ export function checkLoop(c: LoopConfig): { problems: LoopProblem[]; frozen: Fro
     smoke_expected_micros: n.smoke * micros(c.smoke_session_usd),
     try_worst_micros: worst,
     ...(c.baseline_seeding === "per-arm" ? { baseline_seeding: "per-arm" as const, seeding_worst_micros: seedingWorst, seeding_expected_micros: seedingExpected } : {}),
+    ...(c.execution_order === "interleaved" ? { execution_order: "interleaved" as const } : {}),
     keep: d.keep,
   };
   return { problems, frozen: problems.length ? null : frozen };

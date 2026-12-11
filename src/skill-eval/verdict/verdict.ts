@@ -18,6 +18,8 @@ import type { CalibrationResult, Host, OutputCaps, RigBlock, TrialOutcomeState, 
 import { aggregateTrialArtifacts } from "../../trial/artifacts.ts";
 import { aggregateOfferingSummaries, type ResolverMode } from "../../trial/offering.ts";
 import { countStopSubcodes, outcomeState } from "../../trial/stop-codes.ts";
+import type { SidecarTask } from "../contract/sidecar.ts";
+import { buildVerdictAxes, type TrialAxisOptions } from "./axes.ts";
 import { writeAtomic } from "./error-record.ts";
 import { reasonText, type Decision, type ModelVerdict, type VerdictInput, type VerdictOptions } from "./gates.ts";
 import { gradeTrial, type VerdictTask } from "./grade.ts";
@@ -56,6 +58,12 @@ export interface VerdictContext {
   /** Seconds from the first command to the verdict. */
   wall_s: number | null;
   rig: RigBlock | null;
+  /** Optional sidecar task annotations for 4-bucket trigger summary and 4-axis trial scorecard. */
+  sidecar_tasks?: Readonly<Record<string, SidecarTask>>;
+  /** Optional per-trial process/hygiene telemetry keyed by model:arm:task:round:trial. */
+  trial_axis_options?: Readonly<Record<string, Omit<TrialAxisOptions, "sidecar">>>;
+  /** Attach optional scorecard and trigger_summary blocks even when sidecar_tasks is omitted. */
+  include_axes?: boolean;
 }
 
 const mean = (xs: readonly (number | null)[]): number | null => {
@@ -138,6 +146,10 @@ export function buildVerdict(input: VerdictInput, decision: Decision, context: V
   const noninferior = decision.models.map((m) => m.margin?.noninferior ?? null);
   const offeringRecords = input.records.flatMap((r) => (r.offering_summary ? [r.offering_summary] : []));
   const artifactRecords = input.records.flatMap((r) => (r.artifacts ? [r.artifacts] : []));
+  const axesReport =
+    context.sidecar_tasks !== undefined || context.include_axes === true
+      ? buildVerdictAxes(input.tasks, input.records, context.sidecar_tasks, context.trial_axis_options)
+      : null;
   return {
     verdict: decision.verdict,
     reasons: decision.reasons,
@@ -177,6 +189,7 @@ export function buildVerdict(input: VerdictInput, decision: Decision, context: V
     judge_format_drops: input.records.filter((r) => r.judge_detail?.format === "dropped").length,
     offering_summary: offeringRecords.length ? aggregateOfferingSummaries(offeringRecords) : null,
     artifacts: artifactRecords.length ? aggregateTrialArtifacts(artifactRecords) : null,
+    ...(axesReport ? { scorecard: axesReport.scorecard, trigger_summary: axesReport.trigger_summary } : {}),
   };
 }
 

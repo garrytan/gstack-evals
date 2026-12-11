@@ -71,7 +71,7 @@ import {
   type VerifiedGraderLock,
 } from "./hillclimb.ts";
 import { appendLog, lockLoop, LockError, LogError, readLog, type LogRow } from "./log.ts";
-import { checkLoop, l1VmMicros, MAX_TRIES, MAX_TRY_USD, type ArmRole, type Frozen, type LoopConfig } from "./loop.ts";
+import { buildInterleavedSchedule, checkLoop, l1VmMicros, MAX_TRIES, MAX_TRY_USD, type ArmRole, type Frozen, type InterleavedSchedule, type LoopConfig } from "./loop.ts";
 import { parsePlan } from "./plan.ts";
 import { armMean, combine, compare, compareJoint, exposureRate, failureCounts, graduationSize, noiseOf, outcomeOf, pooledSdUpper, type Comparison, type Outcome } from "./stats.ts";
 
@@ -327,7 +327,7 @@ export function openLoop(configPath: string, root: string, deps: LoopDeps): numb
     writeFileSync(paths.config, JSON.stringify(config, null, 2) + "\n");
     appendLog(paths.log, paths.archive, "open", { loop_id: config.loop_id, skill: config.skill, models: config.models.map((m) => m.id), arms: config.arms, item: config.ledger.item, approval: config.approval, frozen }, deps.now?.());
     deps.out("opened loop " + config.loop_id + " at " + dir);
-    deps.out("frozen: decision effect " + frozen.min_effect + ", per-try MDD " + frozen.mdd.toFixed(3) + " at SD " + frozen.sd_conservative + ", keep " + frozen.keep + ", try worst case " + usd(frozen.try_worst_micros) + " (smoke " + usd(frozen.smoke_micros) + (frozen.baseline_seeding === "per-arm" ? "; baseline seeding per-arm, seeding lease sum " + usd(frozen.seeding_worst_micros!) + ", expected " + usd(frozen.seeding_expected_micros!) : "") + ")");
+    deps.out("frozen: decision effect " + frozen.min_effect + ", per-try MDD " + frozen.mdd.toFixed(3) + " at SD " + frozen.sd_conservative + ", keep " + frozen.keep + ", try worst case " + usd(frozen.try_worst_micros) + " (smoke " + usd(frozen.smoke_micros) + (frozen.baseline_seeding === "per-arm" ? "; baseline seeding per-arm, seeding lease sum " + usd(frozen.seeding_worst_micros!) + ", expected " + usd(frozen.seeding_expected_micros!) : "") + (frozen.execution_order === "interleaved" ? "; execution order interleaved" : "") + ")");
     deps.out("next: try 0, the current best (" + config.skill.base_sha + ") against itself");
     return 0;
   });
@@ -672,10 +672,18 @@ async function runTryLocked(
   const roles = c.arms as ArmRole[];
   const shaOf = (role: ArmRole) => (role === "candidate" ? a.skill_sha : role === "best" ? s.best : null);
   const keyOf = (role: ArmRole, model: LoopConfig["models"][number]) => armKey(runner, model, { role, sha: shaOf(role) }, frozen.dev_slice_digest, c.trials_per_task);
+  const interleaved = c.execution_order === "interleaved";
+  if (interleaved && c.baseline_seeding === "per-arm") {
+    return fail(
+      deps,
+      "E_LOOP_CONFIG",
+      "baseline_seeding \"per-arm\" cannot be combined with execution_order \"interleaved\"",
+    );
+  }
   const cached = new Map<string, ArmSession[]>();
   for (const m of c.models) {
     for (const role of roles) {
-      if (role === "candidate" || (s.next.aa && role === "best")) continue;
+      if (role === "candidate" || ((s.next.aa || interleaved) && role === "best")) continue;
       const hit = readCachedArm(paths.cache, keyOf(role, m));
       if (hit) cached.set(role + "|" + m.id, hit.sessions);
     }
@@ -701,10 +709,32 @@ async function runTryLocked(
   const armsOf = (g: (typeof hosts)[number]) => [...new Set(g.models.flatMap(toRun))];
   const seedOrder: readonly ArmRole[] = ["none", "best", "candidate"];
   const splitGrid = c.baseline_seeding === "per-arm" && s.next.aa && hosts.some((g) => armsOf(g).length > 1);
+  const interleavedSchedule: InterleavedSchedule | null =
+    interleaved && !splitGrid
+      ? buildInterleavedSchedule(c.dev_slice.tasks, c.loop_id + ":try:" + s.next.n + ":" + frozen.dev_slice_digest)
+      : null;
   const smokeSteps = hosts.map((g) => ({ bucket: g.key, host: g.host, label: "smoke-" + g.key, models: g.models, arms: armsOf(g).filter((r) => r !== "none"), tasks: c.dev_slice.tasks.slice(0, 1), trials: 1 })).filter((st) => st.arms.length);
   const gridSteps = splitGrid
     ? seedOrder.flatMap((role) => hosts.filter((g) => armsOf(g).includes(role)).map((g) => ({ bucket: g.key, host: g.host, label: "grid-" + g.key + "-" + role, models: g.models, arms: [role], tasks: c.dev_slice.tasks, trials: c.trials_per_task })))
-    : hosts.map((g) => ({ bucket: g.key, host: g.host, label: "grid-" + g.key, models: g.models, arms: armsOf(g), tasks: c.dev_slice.tasks, trials: c.trials_per_task })).filter((st) => st.arms.length);
+    : interleavedSchedule
+      ? hosts.flatMap((g) => {
+          const arms = armsOf(g);
+          if (!arms.length) return [];
+          if (arms.includes("best") && arms.includes("candidate")) {
+            const hasNone = arms.includes("none");
+            return interleavedSchedule.pairs.map((pair) => ({
+              bucket: g.key,
+              host: g.host,
+              label: "grid-" + g.key + "-p" + pair.pair_index,
+              models: g.models,
+              arms: (hasNone ? [pair.first, pair.second, "none"] : [pair.first, pair.second]) as ArmRole[],
+              tasks: [pair.unit],
+              trials: c.trials_per_task,
+            }));
+          }
+          return [{ bucket: g.key, host: g.host, label: "grid-" + g.key, models: g.models, arms, tasks: interleavedSchedule.units, trials: c.trials_per_task }];
+        })
+      : hosts.map((g) => ({ bucket: g.key, host: g.host, label: "grid-" + g.key, models: g.models, arms: armsOf(g), tasks: c.dev_slice.tasks, trials: c.trials_per_task })).filter((st) => st.arms.length);
   const steps = [...smokeSteps, ...gridSteps];
   for (const k of hosts.flatMap((g) => g.models.flatMap((m) => armsOf(g).map((r) => r + "|" + m.id)))) cached.delete(k);
   const missingCached: string[] = [];
@@ -753,7 +783,6 @@ async function runTryLocked(
     if (smokeWorst + gridOverhead > tryCapMicros) return fail(deps, "E_LOOP_TRY_CAP", "this try's smoke worst case plus grid overhead " + usd(smokeWorst + gridOverhead) + " passes the " + usd(tryCapMicros) + " try cap");
     for (const g of hosts) {
       const capShare = bucketCap(g.key);
-      const groupSmokeExpected = smokeSteps.filter((st) => st.bucket === g.key).reduce((t, st) => t + expectedOf(st), 0);
       const groupExpected = steps.filter((st) => st.bucket === g.key).reduce((t, st) => t + expectedOf(st), 0);
       if (groupExpected > capShare) return fail(deps, "E_LOOP_TRY_CAP", g.key + "'s expected spend " + usd(groupExpected) + " passes its " + usd(capShare) + " cap share of the " + usd(tryCapMicros) + " try cap");
       const groupSmokeWorst = smokeSteps.filter((st) => st.bucket === g.key).reduce((t, st) => t + worstOf(st), 0);
@@ -762,7 +791,8 @@ async function runTryLocked(
       for (const st of gridSteps.filter((x) => x.bucket === g.key)) {
         const minRound = gridRoundWidth(c, st.arms.length, st.models.length, sessionsOf(st)) * cellCap;
         if (overhead + minRound > capShare) return fail(deps, "E_LOOP_TRY_CAP", st.label + "'s minimum round (" + usd(minRound) + ") plus overhead passes its " + usd(capShare) + " cap share");
-        if ((c.runner.kind === "review-units" || c.runner.kind === "h2h") && groupSmokeExpected + stepHeadroom(st) > capShare) return fail(deps, "E_LOOP_TRY_CAP", st.label + "'s smoke plus prior expected spend and final round (" + usd(groupSmokeExpected + stepHeadroom(st)) + ") passes its " + usd(capShare) + " cap share");
+        const priorGroupExpected = groupExpected - expectedOf(st);
+        if ((c.runner.kind === "review-units" || c.runner.kind === "h2h") && priorGroupExpected + stepHeadroom(st) > capShare) return fail(deps, "E_LOOP_TRY_CAP", st.label + "'s smoke plus prior expected spend and final round (" + usd(priorGroupExpected + stepHeadroom(st)) + ") passes its " + usd(capShare) + " cap share");
       }
     }
   }
@@ -815,7 +845,7 @@ async function runTryLocked(
   }
 
   if (a.override) appendLog(paths.log, paths.archive, "override", { try: s.next.n, quotes: [a.override] }, now());
-  appendLog(paths.log, paths.archive, "plan", { try: s.next.n, aa: s.next.aa, skill_sha: a.skill_sha, best_sha: s.best, plan: { question: plan.question, decision: plan.decision, stop_rule: plan.stop_rule }, plan_sha256: plan.sha256, dev_slice_digest: frozen.dev_slice_digest, worst_micros: worst, cached: [...cached.keys()], dir: tryDir }, now());
+  appendLog(paths.log, paths.archive, "plan", { try: s.next.n, aa: s.next.aa, skill_sha: a.skill_sha, best_sha: s.best, plan: { question: plan.question, decision: plan.decision, stop_rule: plan.stop_rule }, plan_sha256: plan.sha256, dev_slice_digest: frozen.dev_slice_digest, worst_micros: worst, cached: [...cached.keys()], dir: tryDir, ...(interleavedSchedule ? { execution_order: "interleaved", interleaved_balance: interleavedSchedule.balance } : {}) }, now());
   mkdirSync(tryDir, { recursive: true });
 
   const started = now();
@@ -1205,6 +1235,10 @@ export interface HillclimbTryArgs {
   stepId?: string;
   /** Single-knob diff summary for candidate tries (required when try >= 1). */
   diffSummary?: DiffSummary;
+  /** Optional unified diff text screened pre-eval against forbiddenLiterals. */
+  diffText?: string;
+  /** Optional forbidden task literals screened out of diffText before spending. */
+  forbiddenLiterals?: readonly string[];
   /** Incumbent best metrics for multi-metric auto-revert (required when try >= 1). */
   best?: HillclimbMetrics;
   /** Extracts candidate HillclimbMetrics from the try's completed result row (required when try >= 1). */
@@ -1578,6 +1612,8 @@ export async function runHillclimbTry(
         holdoutLock: lock,
         requireKnownDevUnits,
         diffSummary: args.diffSummary,
+        ...(args.diffText !== undefined ? { diffText: args.diffText } : {}),
+        ...(args.forbiddenLiterals !== undefined ? { forbiddenLiterals: args.forbiddenLiterals } : {}),
         best: args.best,
         execution,
         budgetCapUsd: s.config.per_try_cap_usd,
