@@ -7,17 +7,29 @@
 //
 // writeRewardBundle writes both reward.json (strict binary pass 0/1 plus multi-channel partial credit) and
 // grading.json (deterministic per-check outcomes and staged artifact digests).
-import { createHash } from "node:crypto";
-import { lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { chmodSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 import { isInfraErrorKind, type InfraErrorKind } from "./stop-codes.ts";
 
 export class DeliverableStageError extends Error {}
 
+export const DEFAULT_MAX_STAGED_FILE_BYTES = 64 * 1024 * 1024;
+export const DEFAULT_MAX_STAGED_TOTAL_BYTES = 256 * 1024 * 1024;
+
+export interface StageDeliverablesOptions {
+  /** Maximum size in bytes allowed for any single staged deliverable file (default 64 MiB). */
+  maxFileBytes?: number;
+  /** Maximum aggregate bytes across all staged deliverable files (default 256 MiB). */
+  maxTotalBytes?: number;
+}
+
 export interface StagedArtifact {
   path: string;
   sha256: string;
   bytes: number;
+  /** File permission mode preserved on staging (0o644 plus preserved executable bits). */
+  mode?: number;
 }
 
 export interface StagedDeliverablesResult {
@@ -356,9 +368,18 @@ export function stageSeparateDeliverables(
   srcDir: string,
   dstDir: string,
   globsOrPaths: readonly string[],
+  opts: StageDeliverablesOptions = {},
 ): StagedDeliverablesResult {
   if (!Array.isArray(globsOrPaths) || globsOrPaths.length === 0) {
     throw new DeliverableStageError("globsOrPaths must declare at least one deliverable path or glob");
+  }
+  const maxFileBytes = opts.maxFileBytes ?? DEFAULT_MAX_STAGED_FILE_BYTES;
+  const maxTotalBytes = opts.maxTotalBytes ?? DEFAULT_MAX_STAGED_TOTAL_BYTES;
+  if (!Number.isSafeInteger(maxFileBytes) || maxFileBytes <= 0) {
+    throw new DeliverableStageError("maxFileBytes must be a positive integer");
+  }
+  if (!Number.isSafeInteger(maxTotalBytes) || maxTotalBytes <= 0) {
+    throw new DeliverableStageError("maxTotalBytes must be a positive integer");
   }
   const srcStat = lstatSync(srcDir, { throwIfNoEntry: false });
   if (!srcStat) throw new DeliverableStageError("source directory does not exist: " + srcDir);
@@ -382,6 +403,9 @@ export function stageSeparateDeliverables(
   const realDst = realpathSync(absDst);
   if (realDst === realSrc || realDst.startsWith(realSrc + sep) || realSrc.startsWith(realDst + sep)) {
     throw new DeliverableStageError("resolved staging destination must not overlap source directory");
+  }
+  if (readdirSync(realDst).length > 0) {
+    throw new DeliverableStageError("staging destination must be empty: " + dstDir);
   }
 
   const parsed = globsOrPaths.map((raw) => ({ raw, ...validateAndNormalizePattern(raw) }));
@@ -417,19 +441,40 @@ export function stageSeparateDeliverables(
 
   for (const relPath of sortedPaths) {
     const sourceReal = matchedFiles.get(relPath)!;
+    const srcFileStat = statSync(sourceReal);
+    if (!srcFileStat.isFile()) {
+      throw new DeliverableStageError("unsupported non-regular deliverable: " + relPath);
+    }
+    if (srcFileStat.size > maxFileBytes) {
+      throw new DeliverableStageError(
+        "deliverable " + relPath + " (" + srcFileStat.size + " bytes) exceeds maxFileBytes (" + maxFileBytes + ")",
+      );
+    }
+    if (totalBytes + srcFileStat.size > maxTotalBytes) {
+      throw new DeliverableStageError(
+        "staged deliverables exceed maxTotalBytes (" + maxTotalBytes + ") at " + relPath,
+      );
+    }
     const buf = readFileSync(sourceReal);
+    if (buf.length > maxFileBytes || totalBytes + buf.length > maxTotalBytes) {
+      throw new DeliverableStageError("deliverable size grew past staging limit at " + relPath);
+    }
     const targetPath = resolve(realDst, relPath);
     if (!targetPath.startsWith(realDst + sep)) {
       throw new DeliverableStageError("staged path escapes destination directory: " + relPath);
     }
+    const preservedMode = 0o644 | (srcFileStat.mode & 0o111);
     mkdirSync(dirname(targetPath), { recursive: true });
-    writeFileSync(targetPath, buf);
+    writeFileSync(targetPath, buf, { mode: preservedMode });
+    chmodSync(targetPath, preservedMode);
     const digest = sha256Hex(buf);
     totalBytes += buf.length;
-    artifacts.push({ path: relPath, sha256: digest, bytes: buf.length });
+    artifacts.push({ path: relPath, sha256: digest, bytes: buf.length, mode: preservedMode });
   }
 
-  const manifestText = artifacts.map((a) => a.sha256 + "  " + a.path + "\n").join("");
+  const manifestText = artifacts
+    .map((a) => a.sha256 + "  " + (a.mode ?? 0o644).toString(8).padStart(4, "0") + "  " + a.path + "\n")
+    .join("");
   const regradeInputsSha256 = sha256Hex(manifestText);
 
   return {
@@ -590,12 +635,26 @@ export function computeReward(input: RewardBundleInput): { reward: RewardJson; g
 /**
  * Emits Harbor-compatible reward.json and grading.json into dir.
  */
+function writeFileAtomic(targetPath: string, content: string): void {
+  const tmpPath = targetPath + "." + process.pid + "." + randomBytes(6).toString("hex") + ".tmp";
+  try {
+    writeFileSync(tmpPath, content, { flag: "wx" });
+    renameSync(tmpPath, targetPath);
+  } catch (err) {
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch {}
+    throw err;
+  }
+}
+
 export function writeRewardBundle(dir: string, input: RewardBundleInput): RewardBundleResult {
   const { reward, grading } = computeReward(input);
   mkdirSync(dir, { recursive: true });
   const rewardPath = join(dir, "reward.json");
   const gradingPath = join(dir, "grading.json");
-  writeFileSync(rewardPath, JSON.stringify(reward, null, 2) + "\n");
-  writeFileSync(gradingPath, JSON.stringify(grading, null, 2) + "\n");
+  // Publish grading.json atomically before reward.json so consumers never observe a reward without matching grading details.
+  writeFileAtomic(gradingPath, JSON.stringify(grading, null, 2) + "\n");
+  writeFileAtomic(rewardPath, JSON.stringify(reward, null, 2) + "\n");
   return { rewardPath, gradingPath, reward, grading };
 }

@@ -89,6 +89,12 @@ export async function runLive(o: LiveOptions): Promise<LiveResult> {
   for (const voter of receipt.voters) {
     const bounds = voterBounds.get(voter)!;
     const effectiveMaxTokens = bounds.maxOutputTokens;
+    // When callTimeoutMs is not overridden, cover the metering proxy's full retry envelope (>= RETRY.elapsed_ms + 60s)
+    // so client aborts never cut off in-flight retries while still enforcing >=300s bounds on explicit callTimeoutMs.
+    const clientTimeoutMs =
+      o.callTimeoutMs !== undefined
+        ? bounds.timeoutMs
+        : Math.max(bounds.timeoutMs, RETRY.elapsed_ms + 60_000);
     for (const label of receipt.orders[voter]!.order) {
       const req = panelRequest(voter, prompts[label]!, effectiveMaxTokens, receipt.effort, prefix);
       const key = judgeCacheKey({ output_digest: digest.get(label)!, judge_model: voter, rubric_sha256: receipt.rubric_sha256, effort: receipt.effort, max_tokens: effectiveMaxTokens });
@@ -101,7 +107,7 @@ export async function runLive(o: LiveOptions): Promise<LiveResult> {
           o.warn("E_PANEL_CACHE", "cache entry " + cacheFile(o.cacheDir, key) + " is unreadable, so the call is made: " + (e instanceof Error ? e.message : String(e)));
         }
       if (stored?.prompt_sha256 === prompt_sha256) replies[voter]!.push({ ...stored, label, micros: 0 });
-      else calls.push({ voter, label, ...req, key, prompt_sha256, worst: reservationMicros(priceRequest(req.provider, req.body, effectiveMaxTokens, req.route)), timeoutMs: bounds.timeoutMs });
+      else calls.push({ voter, label, ...req, key, prompt_sha256, worst: reservationMicros(priceRequest(req.provider, req.body, effectiveMaxTokens, req.route)), timeoutMs: clientTimeoutMs });
     }
   }
   if (!calls.length) {

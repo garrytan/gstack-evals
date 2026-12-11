@@ -1,7 +1,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -202,7 +202,32 @@ describe("stageSeparateDeliverables", () => {
     const mk = spawnSync("mkfifo", [fifoPath]);
     if (mk.status !== 0) return;
     expect(() => stageSeparateDeliverables(src, dst, ["pipe.out"])).toThrow(DeliverableStageError);
-    expect(() => stageSeparateDeliverables(src, dst, ["*.out"])).toThrow(DeliverableStageError);
+    expect(() => stageSeparateDeliverables(src, join(root, "dst2"), ["*.out"])).toThrow(DeliverableStageError);
+  });
+
+  test("refuses non-empty staging destination, preserves executable bits, and enforces byte limits", () => {
+    const root = scratch("hardening");
+    const src = join(root, "src");
+    const dst = join(root, "dst");
+    mkdirSync(join(src, "bin"), { recursive: true });
+    const scriptPath = join(src, "bin", "tool.sh");
+    writeFileSync(scriptPath, "#!/bin/sh\necho ok\n");
+    chmodSync(scriptPath, 0o755);
+
+    const staged = stageSeparateDeliverables(src, dst, ["bin/tool.sh"]);
+    expect(staged.artifacts[0]!.mode).toBe(0o755);
+    expect(statSync(join(dst, "bin", "tool.sh")).mode & 0o111).toBe(0o111);
+
+    // Reusing a non-empty staging directory must fail closed to prevent stale deliverable leaks
+    expect(() => stageSeparateDeliverables(src, dst, ["bin/tool.sh"])).toThrow("must be empty");
+
+    // Enforces per-file and aggregate size limits before reading files into memory
+    expect(() => stageSeparateDeliverables(src, join(root, "dst-small"), ["bin/tool.sh"], { maxFileBytes: 4 })).toThrow(
+      "maxFileBytes",
+    );
+    expect(() => stageSeparateDeliverables(src, join(root, "dst-tot"), ["bin/tool.sh"], { maxTotalBytes: 4 })).toThrow(
+      "maxTotalBytes",
+    );
   });
 });
 
@@ -247,6 +272,7 @@ describe("writeRewardBundle and multi-channel partial credit", () => {
     expect(gradingDisk.verifier_mode).toBe("separate");
     expect(gradingDisk.checks).toHaveLength(4);
     expect(gradingDisk.staged_artifacts).toHaveLength(1);
+    expect(readdirSync(join(dir, "full")).sort()).toEqual(["grading.json", "reward.json"]);
 
     // Partial credit: 2/4 checks pass -> pass = 0, overall_score = 0.1 + 0.2 + 0.7 * 0.5 = 0.65
     const partial = computeReward({

@@ -15,7 +15,7 @@
 // on PATH it refuses (E_ISOLATION_UNSAFE). The verdict records the mode.
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { ReasonCode } from "../errors/codes.ts";
@@ -171,25 +171,42 @@ export function inspectContainerOomKilled(docker: string, name: string): boolean
 function result(r: ReturnType<typeof spawnSync>): StepResult {
   const timedOut = (r.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT";
   const exitCode = timedOut ? null : r.status;
-  const oomKilled = !timedOut && exitCode === 137;
   return {
     exitCode,
     timedOut,
     stdout: String(r.stdout ?? ""),
     stderr: String(r.stderr ?? ""),
     error: r.error?.message ?? (r.signal ? "ended by " + r.signal : undefined),
-    ...(oomKilled ? { oomKilled: true } : {}),
   };
 }
 
 /**
  * docker run with the env between its flags and its image, credential values through the docker client's own env, and
- * the named container removed when the step times out (the client's exit leaves it running).
+ * the named container removed on timeout (or always in finally when inspectOom is enabled so State.OOMKilled can be
+ * verified before removal without confusing non-OOM exit 137 with an OOM kill).
  */
-function dockerStep(docker: string, flags: string[], image: string[], name: string, env: Record<string, string>, timeoutMs: number): StepResult {
+function dockerStep(
+  docker: string,
+  flags: string[],
+  image: string[],
+  name: string,
+  env: Record<string, string>,
+  timeoutMs: number,
+  inspectOom = false,
+): StepResult {
   const { args: envArgs, clientEnv } = dockerEnvArgs(env);
   const client = Object.fromEntries(["PATH", "HOME", "DOCKER_HOST", "DOCKER_CONFIG", "DOCKER_CONTEXT", "XDG_RUNTIME_DIR"].flatMap((k) => (process.env[k] ? [[k, process.env[k]!]] : [])));
   const r = result(spawnSync(docker, ["run", "--name", name, ...flags, ...envArgs, ...image], { env: { ...client, ...clientEnv }, timeout: timeoutMs, encoding: "utf8", maxBuffer: STEP_BUFFER }));
+  if (inspectOom) {
+    try {
+      if (!r.timedOut && r.exitCode === 137 && inspectContainerOomKilled(docker, name)) {
+        return { ...r, oomKilled: true };
+      }
+      return r;
+    } finally {
+      spawnSync(docker, ["rm", "-f", name], { stdio: "ignore" });
+    }
+  }
   if (r.timedOut) spawnSync(docker, ["rm", "-f", name], { stdio: "ignore" });
   return r;
 }
@@ -218,24 +235,30 @@ export function dockerSandbox(opts: { trialImage: string; armImage?: string; doc
       let mountWork = o.work;
       let staged: StagedDeliverablesResult | undefined;
       let tempStageDir: string | null = null;
+      let tempRunWork: string | null = null;
       try {
         if (o.separateDeliverables) {
           const autoDir = o.separateDeliverables.stageDir === undefined;
           const stageDir = o.separateDeliverables.stageDir ?? mkdtempSync(join(tmpdir(), "gse-separate-"));
           if (autoDir && o.separateDeliverables.keepStaged !== true) tempStageDir = stageDir;
           staged = stageSeparateDeliverables(o.work, stageDir, o.separateDeliverables.deliverables);
-          mountWork = stageDir;
+          // Give the verifier container a disposable copy so the hashed snapshot in stageDir stays immutable for regrading.
+          tempRunWork = mkdtempSync(join(tmpdir(), "gse-separate-work-"));
+          cpSync(stageDir, tempRunWork, { recursive: true });
+          mountWork = tempRunWork;
         }
         const res = dockerStep(
           docker,
-          ["--rm", "--network", "none", "--user", uid(), ...HARDENING, ...resFlags, ...readOnly, "-v", mountWork + ":" + path, "-v", o.fixtures + ":/fixtures:ro", "-w", path],
+          ["--network", "none", "--user", uid(), ...HARDENING, ...resFlags, ...readOnly, "-v", mountWork + ":" + path, "-v", o.fixtures + ":/fixtures:ro", "-w", path],
           ["--entrypoint", "sh", opts.trialImage, "-c", command],
           name,
           o.env,
           o.timeoutMs,
+          true,
         );
         return staged ? { ...res, staged } : res;
       } finally {
+        if (tempRunWork) removeTree(tempRunWork);
         if (tempStageDir) removeTree(tempStageDir);
       }
     },
@@ -307,27 +330,15 @@ export function processSandbox(opts: { bwrap?: string } = {}): Sandbox {
       mkdirSync(join(dir, "home"), { recursive: true });
       return join(dir, "home");
     },
-    step: (role, command, _task, o) => {
-      if (o.separateDeliverables && role !== "check") {
-        throw new IsolationError("separateDeliverables is only supported for check steps");
+    step: (_role, command, _task, o) => {
+      if (o.separateDeliverables) {
+        throw new IsolationError("separateDeliverables runs under --isolation docker");
       }
       const home = mkdtempSync(join(tmpdir(), "gse-step-home-"));
-      let stepWork = o.work;
-      let staged: StagedDeliverablesResult | undefined;
-      let tempStageDir: string | null = null;
       try {
-        if (o.separateDeliverables) {
-          const autoDir = o.separateDeliverables.stageDir === undefined;
-          const stageDir = o.separateDeliverables.stageDir ?? mkdtempSync(join(tmpdir(), "gse-separate-"));
-          if (autoDir && o.separateDeliverables.keepStaged !== true) tempStageDir = stageDir;
-          staged = stageSeparateDeliverables(o.work, stageDir, o.separateDeliverables.deliverables);
-          stepWork = stageDir;
-        }
-        const res = local(command, stepWork, { ...o.env, HOME: home }, o.timeoutMs);
-        return staged ? { ...res, staged } : res;
+        return local(command, o.work, { ...o.env, HOME: home }, o.timeoutMs);
       } finally {
         removeTree(home);
-        if (tempStageDir) removeTree(tempStageDir);
       }
     },
     agent(_task, o) {
