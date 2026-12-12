@@ -610,23 +610,24 @@ function itemProjection(item: string, rows: Row[], plan: { parts: PartPlan[]; fi
  *  salvages first. Astra's own items also answer to Wing 1's $406 hard cap, which counts each Astra item at its full ledger
  *  authorization and Astra's meter (its own when given, else the whole thread's). A launch over it is refused; a relaunch
  *  over it salvages first and is refused before any VM boots (strict, run from the relaunch's beforeBoot). */
-export function guard(item: string, ledgers: Record<string, Row[]>, plans: Record<string, { parts: PartPlan[]; finished: string[] }>, meterUsd: number, relaunching?: string, models: readonly ModelKey[] = ["opus"], closed: readonly ModelKey[] = [], astra: { meterUsd?: number; strict?: boolean } = {}) {
+export function guard(item: string, ledgers: Record<string, Row[]>, plans: Record<string, { parts: PartPlan[]; finished: string[] }>, meterUsd: number, relaunching?: string, models: readonly ModelKey[] = ["opus"], closed: readonly ModelKey[] = [], astra: { meterUsd?: number; strict?: boolean; weekBase?: string } = {}) {
   const why: string[] = [], usd = (m: number) => "$" + fromMicros(m).toFixed(2), week = !isPilot(item), stop = weekStop(models);
   if (week && !models.includes(modelOfItem(item))) usage("refused: " + item + " is " + modelOfItem(item) + "'s, and this week runs " + models.join(" and "));
-  const items = week ? partItems(baseOf(item), models) : [item];
+  const astraPilotBound = item === ASTRA_PILOT.item && astra.weekBase !== undefined;
+  const items = week ? partItems(baseOf(item), models) : astraPilotBound ? [item, ...partItems(astra.weekBase!, ["astra"])] : [item];
   const all = items.map((i) => itemProjection(i, ledgers[i] ?? [], plans[i] ?? usage("the guard has no plan for " + i), i === item ? relaunching : undefined, i !== item && closed.includes(modelOfItem(i))));
   const own = all.find((x) => x.item === item)!;
   const astraWeek = week && models.includes("astra"), astraPilotRows = ledgers[ASTRA_PILOT.item] ?? [];
-  const astraPilotTotals = astraWeek && astraPilotRows.length ? totals(astraPilotRows, ASTRA_PILOT.item) : null;
-  const astraPilotCounted = !astraWeek ? 0 : astraPilotTotals ? (astraPilotTotals.done ? astraPilotTotals.settled : Math.max(astraPilotTotals.settled + astraPilotTotals.open, astraPilotTotals.cap)) : toMicros(ASTRA_PILOT.capUsd);
+  const astraPilotTotals = (astraWeek || astraPilotBound) && astraPilotRows.length ? totals(astraPilotRows, ASTRA_PILOT.item) : null;
+  const astraPilotCounted = !astraWeek && !astraPilotBound ? 0 : astraPilotTotals ? (astraPilotTotals.done ? astraPilotTotals.settled : Math.max(astraPilotTotals.settled + astraPilotTotals.open, astraPilotTotals.cap)) : toMicros(ASTRA_PILOT.capUsd);
   const astraStopBonus = astraWeek ? ASTRA_PILOT.capUsd : 0;
   const sum = all.reduce((x, i) => x + i.counted, 0) + astraPilotCounted + (week ? toMicros(meterUsd) : 0);
   if (own.done) why.push(item + " is marked done; a done item never launches again");
   const money: string[] = [];
   if (own.total > own.cap) money.push(item + "'s projection " + usd(own.total) + " passes its cap " + usd(own.cap));
   const astraMoney: string[] = [];
-  if (astraWeek && modelOfItem(item) === "astra") {
-    const astraAuthorized = all.filter((x) => modelOfItem(x.item) === "astra").reduce((x, i) => x + (i.done || i.closed ? i.counted : Math.max(i.counted, i.cap)), 0);
+  if ((astraWeek && modelOfItem(item) === "astra") || astraPilotBound) {
+    const astraAuthorized = all.filter((x) => modelOfItem(x.item) === "astra" && !isPilot(x.item)).reduce((x, i) => x + (i.done || i.closed ? i.counted : Math.max(i.counted, i.cap)), 0);
     const astraMeter = Math.max(toMicros(WEEK_CAPS.astra.meter), toMicros(astra.meterUsd ?? meterUsd));
     const astraAllIn = astraAuthorized + astraPilotCounted + astraMeter, astraCap = wingPaid("astra") + ASTRA_PILOT.capUsd + WEEK_CAPS.astra.meter;
     if (astraAllIn > toMicros(astraCap)) astraMoney.push("Astra all-in " + usd(astraAllIn) + " (the weekly item's ledger authorization, the standalone pilot and " + (astra.meterUsd === undefined ? "the whole weekly thread's meter; set WEEKLY_ASTRA_METER to Astra's own meter in a mixed week" : "Astra's own meter") + ") passes Wing 1's $" + astraCap + " hard cap");

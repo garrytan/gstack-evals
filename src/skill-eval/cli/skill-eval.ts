@@ -10,6 +10,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { FakeHostError, loadScript } from "../../adapters/_fake/host.ts";
+import { codexHostVersion } from "../../adapters/host.ts";
 import { containerRunner } from "../../trial/sandbox.ts";
 import { REPO_ROOT, type Io } from "../../cli.ts";
 import type { ErrorContext } from "../../types.ts";
@@ -379,6 +380,7 @@ export async function runOnRealHost(call: Call, report: PreflightReport, io: Io,
   mkdirSync(out, { recursive: true });
   writeFileSync(runFile, JSON.stringify(record, null, 2) + "\n");
   const pins = JSON.parse(readFileSync(join(REPO_ROOT, "docker", "host-cli.json"), "utf8")) as Record<string, string | null>;
+  const hostVersion = call.host === "codex" ? codexHostVersion(call.models, pins.codex ?? null) : (pins[call.host] ?? null);
   let run;
   let spend: Awaited<ReturnType<HostRig["close"]>>;
   const artifacts: ArtifactBoundsConfig = {
@@ -387,7 +389,7 @@ export async function runOnRealHost(call: Call, report: PreflightReport, io: Io,
   };
   const resolverMode = call.resolverMode ?? DEFAULT_RESOLVER_MODE;
   try {
-    run = await runOnHost({ host: call.host, models: call.models, trials: call.trials, parallel: call.parallel, timeoutS: call.timeoutS, cap, runId, out, tasksDir: dirname(resolve(call.tasks)), policy: call.policy, arms: call.arms.arms, skill, tasks: report.tasks, verdict: tasks, entries: report.contract!.ext?.sidecar?.tasks ?? {}, sidecar: report.contract!.ext?.path ?? null, nonce, calibrateOnly: call.calibrate, judgeModel: call.judgeModel, usersimModel: call.usersimModel, outputCaps, resolverMode, artifacts, keyBase: { image_digest: rig.imageDigest, recipe: recipeHash(), host_version: pins[call.host] ?? null, adapter_sha256: adapterSha256(call.host), isolation: call.isolation, verifier: verifierSha256() }, ...(resume ? { reuse: readJournal(out), repair: resume.repair !== null } : {}), ...(report.lock?.gate ? { gate: report.lock.gate } : {}) }, rig, (line) => io.err(line));
+    run = await runOnHost({ host: call.host, models: call.models, trials: call.trials, parallel: call.parallel, timeoutS: call.timeoutS, cap, runId, out, tasksDir: dirname(resolve(call.tasks)), policy: call.policy, arms: call.arms.arms, skill, tasks: report.tasks, verdict: tasks, entries: report.contract!.ext?.sidecar?.tasks ?? {}, sidecar: report.contract!.ext?.path ?? null, nonce, calibrateOnly: call.calibrate, judgeModel: call.judgeModel, usersimModel: call.usersimModel, outputCaps, resolverMode, artifacts, keyBase: { image_digest: rig.imageDigest, recipe: recipeHash(), host_version: hostVersion, adapter_sha256: adapterSha256(call.host), isolation: call.isolation, verifier: verifierSha256() }, ...(resume ? { reuse: readJournal(out), repair: resume.repair !== null } : {}), ...(report.lock?.gate ? { gate: report.lock.gate } : {}) }, rig, (line) => io.err(line));
   } finally {
     // A stage whose run stopped on its cap settles with the stop, in the write that closes it, so no later stage of the
     // shared budget is admitted: a cap stop is not retried under another stage's name.
@@ -411,7 +413,7 @@ export async function runOnRealHost(call: Call, report: PreflightReport, io: Io,
     harness_version: version(),
     trials: call.trials,
     effective: { noise_floor: call.noiseFloor, parallel: call.parallel, timeout_s: call.timeoutS, judge_model: judged ? call.judgeModel : null, isolation: call.isolation, policy_sha256: call.policy.sha256, base, skill, output_caps: outputCaps, resolver_mode: resolverMode, max_tool_output_bytes: call.maxToolOutputBytes ?? DEFAULT_MAX_TOOL_OUTPUT_BYTES, artifact_max_bytes: call.artifactMaxBytes ?? null },
-    harness: { host: call.host, host_version: pins[call.host] ?? "unpinned", gstack_evals_version: version(), adapter_sha256: adapterSha256(call.host), image_digest: rig.imageDigest, base },
+    harness: { host: call.host, host_version: hostVersion ?? "unpinned", gstack_evals_version: version(), adapter_sha256: adapterSha256(call.host), image_digest: rig.imageDigest, base },
     arm_trees: Object.fromEntries(call.arms.arms.flatMap((a) => (a.kind === "overlay" && a.dir ? [[a.name, treeSha256(readSkillFiles(a.dir))]] : []))),
     lock: report.lock ? { tasks_sha256: report.lock.lock.tasks.sha256, ext_sha256: report.lock.lock.ext?.sha256 ?? null, commit: report.lock.commit, post_hoc: false } : null,
     levels: null,

@@ -11,7 +11,7 @@ import type { AgentDriver } from "../trial/trial.ts";
 import type { PersonaAnswer } from "../usersim/persona.ts";
 import type { Host } from "../types.ts";
 import { claudeCodeDriver, type ClaudeCodeOptions, type SystemPrompt } from "./claude-code/driver.ts";
-import { codexDriver, GPT63_ASTRA_TRIAL_CODEX_BIN, MODEL_CATALOG_JSON_KEY, needsGpt63AstraCatalog, type CodexOptions, type CodexProvider } from "./codex/driver.ts";
+import { codexDriver, GPT63_ASTRA_CODEX_VERSION, GPT63_ASTRA_TRIAL_CODEX_BIN, MODEL_CATALOG_JSON_KEY, needsGpt63AstraCatalog, type CodexOptions, type CodexProvider } from "./codex/driver.ts";
 
 export const SKILL_DIRS: Record<Host, string> = { claude: ".claude/skills", codex: ".codex/skills" };
 
@@ -71,6 +71,14 @@ export interface HostDriverOptions {
 export function codexSessionFor(model: string, s: HostDriverOptions["codexSession"]): HostDriverOptions["codexSession"] {
   const own = s?.bin !== undefined || s?.modelCatalogJson !== undefined || (s?.settings !== undefined && MODEL_CATALOG_JSON_KEY in s.settings);
   return needsGpt63AstraCatalog(model) && !own ? { ...s, bin: GPT63_ASTRA_TRIAL_CODEX_BIN } : s;
+}
+
+/** The Codex CLI version a run's sessions record: gpt-6.3-astra runs the pinned 0.170.0 (codexSessionFor), every other model
+ *  the image's pinned default; a run with both names each. */
+export function codexHostVersion(models: readonly string[], pinned: string | null): string | null {
+  const astra = models.filter(needsGpt63AstraCatalog).length;
+  if (!astra) return pinned;
+  return astra === models.length ? GPT63_ASTRA_CODEX_VERSION : (pinned ?? "unpinned") + "+" + GPT63_ASTRA_CODEX_VERSION + " (gpt-6.3-astra)";
 }
 
 /** The adapter for one session. Claude Code takes Anthropic and OpenRouter models; Codex takes OpenAI and OpenRouter ones. */

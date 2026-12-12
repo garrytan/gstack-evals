@@ -94,6 +94,9 @@ export const GPT63_ASTRA_TRIAL_CATALOG_PATH = "/opt/codex-0.170.0/model_catalog_
 /** The pinned Codex 0.170.0 binary in docker/trial.Dockerfile, which reads GPT63_ASTRA_TRIAL_CATALOG_PATH. */
 export const GPT63_ASTRA_TRIAL_CODEX_BIN = "/opt/codex-0.170.0/bin/codex";
 
+/** The Codex CLI version GPT63_ASTRA_TRIAL_CODEX_BIN runs. */
+export const GPT63_ASTRA_CODEX_VERSION = "0.170.0";
+
 /** Baked model catalog path in Lane B Codex task/arm images (lanes/weekly-stable/astra-task-setup.Dockerfile and codex.Dockerfile). */
 export const GPT63_ASTRA_LANEB_CATALOG_PATH = "/opt/laneb/codex/model_catalog_gpt63.json";
 

@@ -369,7 +369,7 @@ function guardWork(work: string, relaunching?: string, strictAstra = false) {
     if (!meterFile || !existsSync(meterFile)) usage("weekly launch guard: set WEEKLY_METER to a file {as_of, usd} written from this thread's cost.dollars");
     meter = meterReading(meterFile, Date.now());
     const astraMeterFile = process.env.WEEKLY_ASTRA_METER;
-    if (models.includes("astra") && astraMeterFile) astraMeter = meterReading(astraMeterFile, Date.now());
+    if (modelOfItem(me.item) === "astra" && astraMeterFile) astraMeter = meterReading(astraMeterFile, Date.now());
     for (const item of partItems(baseOf(me.item), models)) {
       if (item === me.item) continue;
       const dir = join(dirname(work), dirOf(item)), im = modelOfItem(item);
@@ -386,7 +386,23 @@ function guardWork(work: string, relaunching?: string, strictAstra = false) {
       plans[item] = existsSync(join(dir, "plan.json")) ? partState(dir) : { parts: weekPlan(item, itemTs.run, itemTs.pilot, w.dropped, w.seed, itemTs.lookTasks), finished: [] };
     }
   }
-  const g = guard(me.item, ledgers, plans, meter, relaunching, models, buildClosed, { meterUsd: astraMeter, strict: strictAstra });
+  let astraWeekBase: string | undefined;
+  if (me.item === ASTRA_PILOT.item && existsSync(join(dirname(work), "week.json"))) {
+    const w = readWeek(dirname(work));
+    if (modelsOf(w).includes("astra")) {
+      const mf = process.env.WEEKLY_ASTRA_METER ?? process.env.WEEKLY_METER ?? "";
+      if (!mf || !existsSync(mf)) usage("weekly launch guard: the Astra pilot sits beside an Astra week; set WEEKLY_ASTRA_METER (or WEEKLY_METER) so Wing 1's $406 cap can be checked");
+      astraMeter = meterReading(mf, Date.now());
+      astraWeekBase = w.base;
+      const ats = taskSetForModel(w, "astra");
+      for (const item of partItems(w.base, ["astra"])) {
+        const dir = join(dirname(work), dirOf(item));
+        ledgers[item] = ledgerOf(dir, item);
+        plans[item] = existsSync(join(dir, "plan.json")) ? partState(dir) : { parts: weekPlan(item, ats.run, ats.pilot, w.dropped, w.seed, ats.lookTasks), finished: [] };
+      }
+    }
+  }
+  const g = guard(me.item, ledgers, plans, meter, relaunching, models, buildClosed, { meterUsd: astraMeter, strict: strictAstra, weekBase: astraWeekBase });
   for (const l of g.lines) console.log(l);
   if (!g.ok) throw new Error("E_WEEKLY_LAUNCH " + me.item + ": " + g.why.join("; ") + "; take it to the Captain before launching");
 }
@@ -818,8 +834,8 @@ async function run(argv: string[], deps: WeeklyCliDeps = {}): Promise<number> {
               beforeBoot: preflightCheckedBeforeL1
                 ? () => {}
                 : () => {
-                    enforceWeeklyPreflightGateSync(item, deps.env);
                     if (cmd === "relaunch" && week && modelOfItem(item) === "astra") guardWork(work, opt("part"), true);
+                    enforceWeeklyPreflightGateSync(item, deps.env);
                   },
             }
           : {}),
@@ -1087,7 +1103,7 @@ async function run(argv: string[], deps: WeeklyCliDeps = {}): Promise<number> {
         const gate = unread ? [] : reportGate(w, rows, stopped, m);
         if (gate.length && m !== "astra") usage("refused: " + (models.length > 1 ? m + ": " : "") + gate.join("; "));
         const gated = m === "astra" && gate.length > 0, kept = gated ? [] : rows;
-        return { m, stopped, frozen, rows: kept, noArms, gate: gated ? gate : [], counted: reportRows(w, kept, stopped, m), parts: stopped || unread ? { caps: [], missing: [], unsettled: [] } : partProblems(work, m) };
+        return { m, stopped, frozen, rows: kept, noArms, gate: gated ? gate : [], counted: reportRows(w, kept, stopped, m), parts: unread ? { caps: [], missing: [], unsettled: [] } : stopped ? { caps: m === "astra" ? partCapStops(work, m) : [], missing: [], unsettled: [] } : partProblems(work, m) };
       });
       const modelSpecs = Object.fromEntries(models.map((m) => [m, taskSetForModel(w, m)])) as Record<ModelKey, TaskSetSpec>;
       const mergedStrata = Object.assign({}, ...models.map((m) => modelSpecs[m]?.strata), ts.strata);

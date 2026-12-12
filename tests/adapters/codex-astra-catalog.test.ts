@@ -21,7 +21,7 @@ import {
   resolveCodexSettings,
   verifyCodexCatalogJson,
 } from "../../src/adapters/codex/driver.ts";
-import { codexSessionFor } from "../../src/adapters/host.ts";
+import { codexHostVersion, codexSessionFor } from "../../src/adapters/host.ts";
 import { dockerDirFindings } from "../../src/rig/pins.ts";
 import { captureArgv, parseCodexArms } from "../../src/trial/review/codex.ts";
 import { main as reviewUnitsMain } from "../../src/trial/review/cli.ts";
@@ -296,6 +296,9 @@ describe("GPT-6.3 Astra Codex catalog override (keyless, two-way)", () => {
     expect(codexSessionFor("openai/" + GPT63_ASTRA_MODEL, { hookTrust: true })).toEqual({ hookTrust: true, bin: GPT63_ASTRA_TRIAL_CODEX_BIN });
     expect(codexSessionFor("gpt-6.2-sol", undefined)).toBeUndefined();
     expect(codexSessionFor("gpt-6.2-sol", { hookTrust: true })).toEqual({ hookTrust: true });
+    expect(codexHostVersion([GPT63_ASTRA_MODEL], "0.166.0")).toBe("0.170.0");
+    expect(codexHostVersion(["gpt-6.2-sol"], "0.166.0")).toBe("0.166.0");
+    expect(codexHostVersion(["gpt-6.2-sol", "openai/" + GPT63_ASTRA_MODEL], "0.166.0")).toBe("0.166.0+0.170.0 (gpt-6.3-astra)");
     expect(codexSessionFor(GPT63_ASTRA_MODEL, { bin: "/opt/laneb/codex/bin/codex" })).toEqual({ bin: "/opt/laneb/codex/bin/codex" });
     expect(codexSessionFor(GPT63_ASTRA_MODEL, { modelCatalogJson: "/x/catalog.json" })).toEqual({ modelCatalogJson: "/x/catalog.json" });
     expect(codexSessionFor(GPT63_ASTRA_MODEL, { settings: { model_catalog_json: "/x/catalog.json" } })).toEqual({ settings: { model_catalog_json: "/x/catalog.json" } });

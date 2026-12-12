@@ -37,6 +37,7 @@ from laneb_weekly_immunity import (
     WEEKLY_CODEX_AGENT_NAME,
     WeeklyPatchExportError,
     auto_escalate_off_script,
+    astra_catalog_problem,
     codex_catalog_path_from_argv,
     codex_catalog_verify_script,
     enforce_eval_subject_env,
@@ -398,8 +399,11 @@ class LanebWeeklyCodexAgent(LanebB2CodexAgent):
         weekly_codex_plain_env(self.options.codex_env, "__SESSION_TOKEN__", self.options.codex_home)
         try:
             catalog_path = codex_catalog_path_from_argv(self.options.codex_argv)
+            astra_problem = astra_catalog_problem(self.options.upstream_model, self.options.codex_argv, self.options.codex_resume_argv)
         except ValueError as e:
             raise LanebInfraError(f"arm {self.options.arm}: {e}") from e
+        if astra_problem is not None:
+            raise LanebInfraError(f"arm {self.options.arm}: {astra_problem}")
         if catalog_path is not None:
             want_sha = ASTRA_CATALOG_SHA256 if catalog_path == ASTRA_CATALOG_PATH else None
             res = self._exec(container, codex_catalog_verify_script(catalog_path, want_sha), timeout=laneb_agent.PROBE_TIMEOUT_S)

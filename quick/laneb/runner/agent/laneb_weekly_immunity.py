@@ -48,6 +48,18 @@ def codex_catalog_path_from_argv(argv: list[str]) -> str | None:
     return None
 
 
+def astra_catalog_problem(model: str | None, argv: list[str], resume_argv: list[str]) -> str | None:
+    """For gpt-6.3-astra, why the first or resume argv lacks exactly the pinned model_catalog_json override; None when both carry it or the model is another."""
+    if (model or "").rsplit("/", 1)[-1] != "gpt-6.3-astra":
+        return None
+    for name, a in (("codex_argv", argv), ("codex_resume_argv", resume_argv)):
+        if name == "codex_resume_argv" and not a:
+            continue
+        if codex_catalog_path_from_argv(a) != ASTRA_CATALOG_PATH:
+            return f"gpt-6.3-astra requires -c model_catalog_json={ASTRA_CATALOG_PATH} in {name}"
+    return None
+
+
 def codex_catalog_verify_script(path: str, expected_sha256: str | None = None) -> str:
     """Container shell command that fail-closed verifies model_catalog_json exists as a regular file and matches expected_sha256 when pinned."""
     q_path = shlex.quote(path)

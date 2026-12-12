@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { GPT63_ASTRA_CATALOG_SHA256, GPT63_ASTRA_LANEB_CATALOG_PATH } from "../../src/adapters/codex/driver.ts";
 import { priceAt } from "../../src/runner/pricing/prices.ts";
-import { main, paidGate, resultsCheck, tableGate, type WeekFile } from "../../lanes/weekly-stable/cli.ts";
+import { main, paidGate, resultsCheck, runWeeklyCli, tableGate, type WeekFile } from "../../lanes/weekly-stable/cli.ts";
 import {
   armOfLabel,
   ASTRA_CATALOG,
@@ -244,6 +244,10 @@ describe("opt-in GPT-6.3 Astra weekly-stable wing (ASTRA_ENABLED=false default)"
     expect(guard(items[0]!, {}, mixedPlans, 50, undefined, [...mixed], [], { meterUsd: 21 }).why.join(" ")).toContain("Astra all-in $407.00");
     // With no pilot ledger yet, the pilot still counts at its $20 cap
     expect(guard(items[0]!, { [items[0]!]: weekRows }, { [items[0]!]: { parts, finished: [] } }, 21, undefined, ["astra"]).why.join(" ")).toContain("Astra all-in $407.00");
+    // A standalone Astra pilot beside an Astra week answers to the same $406: $366 + $20 + a $21 Astra meter is refused, $20 passes
+    const pilotBound = (meterUsd: number) => guard(ASTRA_PILOT.item, { [ASTRA_PILOT.item]: pilotRows, [items[0]!]: weekRows }, { [ASTRA_PILOT.item]: { parts: pilotParts, finished: [] }, [items[0]!]: { parts, finished: [] } }, 0, undefined, ["opus"], [], { meterUsd, weekBase: base });
+    expect(pilotBound(21).why.join(" ")).toContain("Astra all-in $407.00");
+    expect(pilotBound(20).ok).toBe(true);
 
     // Custom Astra task-set without explicit max_ungraded computes none budget for 3 sessions/task (not 1) and stable=0
     const customSlice = join(ledgerDir, "custom-astra.json");
@@ -336,10 +340,19 @@ sys.path.insert(0, ${JSON.stringify(join(REPO, "quick/laneb/runner/agent"))})
 from laneb_weekly_immunity import (
     ASTRA_CATALOG_PATH,
     ASTRA_CATALOG_SHA256,
+    astra_catalog_problem,
     codex_catalog_path_from_argv,
     codex_catalog_verify_script,
     is_gstack_arm,
 )
+
+pinned = ["exec", "-c", 'model_catalog_json="/opt/laneb/codex/model_catalog_gpt63.json"']
+assert astra_catalog_problem("gpt-6.3-astra", pinned, ["exec", "resume", *pinned[1:]]) is None
+assert astra_catalog_problem("gpt-6.3-astra", pinned, []) is None
+assert "codex_argv" in astra_catalog_problem("gpt-6.3-astra", ["exec"], [])
+assert "codex_resume_argv" in astra_catalog_problem("gpt-6.3-astra", pinned, ["exec", "resume"])
+assert "codex_resume_argv" in astra_catalog_problem("gpt-6.3-astra", pinned, ["exec", "-c", 'model_catalog_json="/tmp/other.json"'])
+assert astra_catalog_problem("gpt-6.2-sol", ["exec"], ["exec", "resume"]) is None
 
 assert is_gstack_arm("astra-none") is False
 assert is_gstack_arm("astra-candidate") is True
@@ -654,5 +667,74 @@ describe("an Astra fault never stops the release models' look or report", () => 
     writeFileSync(cleanTable, jsonl(opusCells));
     expect(await main(["report", cleanTable, clean.dir, "--out", clean.out])).toBe(0);
     expect(JSON.stringify(JSON.parse(readFileSync(join(clean.out, "weekly.json"), "utf8")))).not.toContain("table gate refused");
+  });
+  test("a stopped Astra report keeps its parts' cap-stop evidence; Opus's report is unchanged", async () => {
+    const { dir, out } = weekDir({ look: { stop: null, at: "2026-12-12T09:00:00Z" }, astra: { smoke: ok, arms: { pass: true, tars: TARS }, look: { stop: "HOLD", at: "2026-12-12T09:00:00Z", rows: "look-rows-astra.jsonl", rows_sha256: createHash("sha256").update("").digest("hex") } } as WeekFile["astra"] });
+    writeFileSync(join(dir, "look-rows-astra.jsonl"), "");
+    writeFileSync(join(dir, "table.jsonl"), jsonl(opusCells));
+    mkdirSync(join(dir, "a1"));
+    writeFileSync(join(dir, "a1", "astra-s390-1.result.json"), JSON.stringify({ cap_stop: ["item cap $366 reached"] }));
+    const logs: string[] = [], log = console.log;
+    console.log = (...a: unknown[]) => logs.push(a.join(" "));
+    try { expect(await main(["report", join(dir, "table.jsonl"), dir, "--out", out, "--stopped", "astra=HOLD"])).toBe(0); } finally { console.log = log; }
+    const text = logs.join("\n") + readdirSync(out).map((f) => readFileSync(join(out, f), "utf8")).join("\n");
+    expect(text).toContain("cap stop: a1/astra-s390-1: item cap $366 reached");
+    expect(text.split("\n").filter((l) => l.includes("cap stop:")).every((l) => l.includes("a1/"))).toBe(true);
+  });
+  const meterAt = (dir: string, name: string, usd: number, agoMin = 0) => {
+    const f = join(dir, name);
+    writeFileSync(f, JSON.stringify({ as_of: new Date(Date.now() - agoMin * 60_000).toISOString(), usd }));
+    return f;
+  };
+  const planIn = (dir: string, sub: string, item: string) => {
+    mkdirSync(join(dir, sub), { recursive: true });
+    const ts = taskSetForModel(JSON.parse(readFileSync(join(dir, "week.json"), "utf8")), modelOfItem(item));
+    writeFileSync(join(dir, sub, "plan.json"), JSON.stringify({ item, parts: weekPlan(item, ts.run, ts.pilot, [], weekSeed("2026-12-12"), ts.lookTasks), inputs: { "week:dropped": "-" } }));
+    return join(dir, sub);
+  };
+  const guardCli = (work: string, env: Record<string, string>) => spawnSync(process.execPath, [join(REPO, "lanes/weekly-stable/cli.ts"), "guard", work], { encoding: "utf8", env: { PATH: process.env.PATH, ...env } });
+  test("weekly guard reads WEEKLY_ASTRA_METER for Astra's items only, and binds a standalone Astra pilot beside an Astra week to $406", () => {
+    const { dir } = weekDir({}), base = weekBase("2026-12-12");
+    const meter = meterAt(dir, "meter.json", 0), stale = meterAt(dir, "astra-stale.json", 0, 24 * 60);
+    const opusG = guardCli(planIn(dir, "p1", base + "-1"), { WEEKLY_METER: meter, WEEKLY_ASTRA_METER: stale });
+    expect(opusG.stderr).not.toContain("older than");
+    expect(opusG.stdout).toContain("WEEKLY_LAUNCH REFUSE " + base + "-1");
+    const astraGuard = guardCli(planIn(dir, "a1", itemsOf(base, "astra")[0]!), { WEEKLY_METER: meter, WEEKLY_ASTRA_METER: stale });
+    expect([astraGuard.status, astraGuard.stderr]).toEqual([2, expect.stringContaining("older than")]);
+    const pilot = planIn(dir, "pilot-astra", ASTRA_PILOT.item);
+    expect(guardCli(pilot, {}).stderr).toContain("WEEKLY_ASTRA_METER");
+    const over = guardCli(pilot, { WEEKLY_ASTRA_METER: meterAt(dir, "astra-0.json", 0) });
+    expect([over.status, over.stderr]).toEqual([2, expect.stringContaining("$406 hard cap")]);
+    expect(over.stdout).toContain("ws-2026-12-12-astra-1: settled $0.00");
+    const lone = join(scratch("astra-lone-pilot-"), "pilot-astra");
+    mkdirSync(lone);
+    writeFileSync(join(lone, "plan.json"), readFileSync(join(pilot, "plan.json")));
+    expect(guardCli(lone, {}).status).toBe(0);
+  });
+  test("an Astra relaunch over $406 is refused in beforeBoot before the paid live preflight; Opus's relaunch still reaches it", async () => {
+    const { dir } = weekDir({}), base = weekBase("2026-12-12"), prevMeter = process.env.WEEKLY_METER, err = console.error, log = console.log;
+    process.env.WEEKLY_METER = meterAt(dir, "meter.json", 30);
+    const relaunch = async (work: string, part: string) => {
+      const errs: string[] = [];
+      console.error = (...a: unknown[]) => errs.push(a.join(" "));
+      console.log = () => {};
+      try {
+        const exit = await runWeeklyCli(["relaunch", work, "--part", part], { env: { OPENAI_API_KEY: "", ANTHROPIC_API_KEY: "" }, l1: (_argv, profile) => profile!.beforeBoot!({} as never, "launch") });
+        return [exit, errs.join("\n")] as const;
+      } finally {
+        console.error = err;
+        console.log = log;
+      }
+    };
+    try {
+      const [astraExit, astraErr] = await relaunch(planIn(dir, "a1", itemsOf(base, "astra")[0]!), "astra-s390-1");
+      expect([astraExit, astraErr]).toEqual([2, expect.stringMatching(/^E_WEEKLY_LAUNCH .*\$406 hard cap/)]);
+      expect(astraErr).not.toContain("PREFLIGHT");
+      const [opusExit, opusErr] = await relaunch(planIn(dir, "p1", base + "-1"), "s390-1");
+      expect([opusExit, opusErr]).toEqual([2, expect.stringMatching(/^E_PROVIDER_PREFLIGHT|^E_PREFLIGHT/m)]);
+    } finally {
+      if (prevMeter === undefined) delete process.env.WEEKLY_METER;
+      else process.env.WEEKLY_METER = prevMeter;
+    }
   });
 });
