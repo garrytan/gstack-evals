@@ -548,6 +548,11 @@ describe("cells.ndjson journal integrity and interrupted-write recovery (keyless
       { name: "blank line before corrupt line preserves physical line number", content: ok1 + "\n\n" + '{"secret":"' + secret + '" broken\n' + ok2 + "\n", expectedLine: 3 },
       { name: "terminated valid JSON missing cell identity", content: ok1 + "\n" + JSON.stringify({ secret }) + "\n", expectedLine: 2 },
       { name: "terminated valid JSON with cell but missing record", content: ok1 + "\n" + JSON.stringify({ cell: { model: OPUS, arm: "none", unit: secret, pass: 1 } }) + "\n", expectedLine: 2 },
+      { name: "terminated row missing key for resume", content: ok1 + "\n" + JSON.stringify({ cell: { model: OPUS, arm: "none", unit: secret, pass: 1 }, record: { termination: { kind: "completed" } }, parse: { kind: "missing" } }) + "\n", expectedLine: 2 },
+      { name: "terminated row missing parse for resume", content: ok1 + "\n" + JSON.stringify({ cell: { model: OPUS, arm: "none", unit: secret, pass: 1 }, key: { sha256: "a".repeat(64), parts: {} }, record: { termination: { kind: "completed" } } }) + "\n", expectedLine: 2 },
+      { name: "terminated row with findings parse missing findings array", content: ok1 + "\n" + JSON.stringify({ cell: { model: OPUS, arm: "none", unit: secret, pass: 1 }, key: { sha256: "a".repeat(64), parts: {} }, record: { termination: { kind: "completed" } }, parse: { kind: "findings" } }) + "\n", expectedLine: 2 },
+      { name: "terminated row with malformed parse missing reason", content: ok1 + "\n" + JSON.stringify({ cell: { model: OPUS, arm: "none", unit: secret, pass: 1 }, key: { sha256: "a".repeat(64), parts: {} }, record: { termination: { kind: "completed" } }, parse: { kind: "malformed" } }) + "\n", expectedLine: 2 },
+      { name: "terminated row with unknown parse kind", content: ok1 + "\n" + JSON.stringify({ cell: { model: OPUS, arm: "none", unit: secret, pass: 1 }, key: { sha256: "a".repeat(64), parts: {} }, record: { termination: { kind: "completed" } }, parse: { kind: "bogus" } }) + "\n", expectedLine: 2 },
     ];
 
     for (const tc of cases) {
@@ -625,6 +630,101 @@ describe("cells.ndjson journal integrity and interrupted-write recovery (keyless
     expect(singleLogs[0]).not.toContain(secret);
     expect(readReviewJournalEntries(singleOut, () => {}).entries.map((e) => e.cell.arm)).toEqual(["none"]);
   });
+
+  test("invalid UTF-8 bytes fail closed on terminated lines and heal cleanly on an unterminated final line", () => {
+    const out = durable();
+    const file = join(out, "cells.ndjson");
+    const e1 = sampleEntry("none", "org/repo#1@aaaa", 1);
+    const e2 = sampleEntry("gstack", "org/repo#1@aaaa", 1);
+    const ok1 = Buffer.from(JSON.stringify(e1) + "\n", "utf8");
+    const ok2 = Buffer.from(JSON.stringify(e2) + "\n", "utf8");
+
+    // Terminated line with invalid UTF-8 bytes inside a JSON string throws E_JOURNAL_CORRUPT instead of silently decoding to U+FFFD.
+    const badUtf8Line = Buffer.concat([
+      Buffer.from('{"cell":{"model":"' + OPUS + '","arm":"bad","unit":"', "utf8"),
+      Buffer.from([0xff, 0xfe]),
+      Buffer.from('","pass":1},"key":{"sha256":"' + "a".repeat(64) + '","parts":{}},"record":{"termination":{"kind":"completed"}},"parse":{"kind":"missing"}}\n', "utf8"),
+    ]);
+    writeFileSync(file, Buffer.concat([ok1, badUtf8Line, ok2]));
+    let caught: unknown = null;
+    try {
+      readReviewJournal(out, () => {});
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(JournalCorruptError);
+    expect((caught as JournalCorruptError).code).toBe("E_JOURNAL_CORRUPT");
+    expect((caught as JournalCorruptError).line).toBe(2);
+    expect((caught as JournalCorruptError).message).toContain("is not valid UTF-8");
+
+    // Unterminated final line cut mid-codepoint (leading bytes of a 3-byte UTF-8 character without newline) is tolerated and truncated on append.
+    const tornOut = durable();
+    const tornFile = join(tornOut, "cells.ndjson");
+    const tornTail = Buffer.concat([Buffer.from('{"cell":{"unit":"', "utf8"), Buffer.from([0xe6, 0x97])]);
+    writeFileSync(tornFile, Buffer.concat([ok1, tornTail]));
+    const warnings: string[] = [];
+    const read = readReviewJournalEntries(tornOut, (w) => warnings.push(w));
+    expect(read.entries.map((e) => e.cell.arm)).toEqual(["none"]);
+    expect(read.unterminated).toEqual({ line: 2, valid: false });
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("line 2");
+
+    const healLogs: string[] = [];
+    appendReviewJournal(tornFile, e2, (l) => healLogs.push(l));
+    expect(healLogs).toHaveLength(1);
+    const afterWarnings: string[] = [];
+    const reopened = readReviewJournalEntries(tornOut, (w) => afterWarnings.push(w));
+    expect(afterWarnings).toEqual([]);
+    expect(reopened.unterminated).toBeNull();
+    expect(reopened.entries.map((e) => e.cell.arm)).toEqual(["none", "gstack"]);
+  });
+
+  test("concurrent multi-process appendReviewJournal calls serialize tail healing and preserve every appended row", async () => {
+    const out = durable();
+    const file = join(out, "cells.ndjson");
+    const seed = sampleEntry("seed", "org/repo#1@aaaa", 1);
+    writeFileSync(file, JSON.stringify(seed) + '\n{"cell":{"unit":"torn-by-crash');
+
+    const runMod = join(process.cwd(), "src/trial/review/run.ts");
+    const workerScript = [
+      'import { appendReviewJournal } from ' + JSON.stringify(runMod) + ';',
+      'const [file, arm, countStr] = process.argv.slice(2);',
+      'const count = Number(countStr);',
+      'for (let pass = 1; pass <= count; pass++) {',
+      '  appendReviewJournal(file, {',
+      '    cell: { model: ' + JSON.stringify(OPUS) + ', arm, unit: "org/repo#1@aaaa", pass },',
+      '    key: { sha256: "a".repeat(64), parts: {} },',
+      '    meter_id: "m-" + arm + "-" + pass,',
+      '    record: { turns: ["ok"], termination: { kind: "completed" }, opened: null, files_read: [], asked: [], usage: null, cost_micros: 0, agent_turns: 1, loaded_bytes: null, wall_ms: 5 },',
+      '    parse: { kind: "findings", findings: [] },',
+      '    cost: null,',
+      '  } as any);',
+      '}',
+    ].join("\n");
+
+    const scriptPath = join(out, "worker.ts");
+    writeFileSync(scriptPath, workerScript);
+    const p1 = Bun.spawn(["bun", "run", scriptPath, file, "procA", "5"], { stdout: "pipe", stderr: "pipe" });
+    const p2 = Bun.spawn(["bun", "run", scriptPath, file, "procB", "5"], { stdout: "pipe", stderr: "pipe" });
+    const [c1, c2] = await Promise.all([p1.exited, p2.exited]);
+    expect(c1).toBe(0);
+    expect(c2).toBe(0);
+
+    const warnings: string[] = [];
+    const read = readReviewJournalEntries(out, (w) => warnings.push(w));
+    expect(warnings).toEqual([]);
+    expect(read.unterminated).toBeNull();
+    expect(read.entries).toHaveLength(11);
+    const byArm = new Map<string, number[]>();
+    for (const e of read.entries) {
+      const list = byArm.get(e.cell.arm) ?? [];
+      list.push(e.cell.pass);
+      byArm.set(e.cell.arm, list);
+    }
+    expect(byArm.get("seed")).toEqual([1]);
+    expect(byArm.get("procA")?.sort((a, b) => a - b)).toEqual([1, 2, 3, 4, 5]);
+    expect(byArm.get("procB")?.sort((a, b) => a - b)).toEqual([1, 2, 3, 4, 5]);
+  }, 30_000);
 
   test("unterminated torn final line on resume preserves completed cells and survives a second read and resume", async () => {
     const h = harness(() => [{ type: "text", text: "ok" }]);

@@ -5145,7 +5145,7 @@ A review-units cells.ndjson journal contains a non-empty terminated line (a mid-
 
 Fix: Inspect the named 1-based line number in cells.ndjson, restore the journal from the run's receipts sink copy, or start a new run in a new --out.
 
-Exit 2. Side effects: None on --resume before new spend; when raised after a completed runner step, that step's settled spend and files stay on disk. Retry safe: yes. Resumable: no. Owner: U20.
+Exit 2. Side effects: No new review session runs on --resume (earlier preflight probes or prepared unit files remain on disk); when raised after a completed runner step, that step's settled spend and files stay on disk. Retry safe: yes. Resumable: no. Owner: U20.
 
 ## Exit 3: calibration failed (INCOMPLETE)
 

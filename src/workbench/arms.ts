@@ -323,7 +323,7 @@ export function reviewFailure(r: Pick<TrialRecord, "termination" | "provider_sto
  * cell into its last entry, which would hide a duplicate cell from the smoke's and the grid's one-session-per-cell checks.
  */
 function journalEntries(out: string, onWarning: (line: string) => void = console.error): ReviewEntry[] {
-  return readReviewJournalEntries(out, onWarning).entries;
+  return readReviewJournalEntries(out, onWarning, { requireReusable: false }).entries;
 }
 
 /** Best-effort count of valid entries for non-zero exit diagnostics; never throws so cap stops and signal exits are never masked. */
