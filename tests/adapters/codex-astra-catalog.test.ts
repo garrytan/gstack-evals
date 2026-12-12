@@ -15,11 +15,13 @@ import {
   GPT63_ASTRA_LANEB_CATALOG_PATH,
   GPT63_ASTRA_MODEL,
   GPT63_ASTRA_TRIAL_CATALOG_PATH,
+  GPT63_ASTRA_TRIAL_CODEX_BIN,
   needsGpt63AstraCatalog,
   offersAsyncQuestion,
   resolveCodexSettings,
   verifyCodexCatalogJson,
 } from "../../src/adapters/codex/driver.ts";
+import { codexSessionFor } from "../../src/adapters/host.ts";
 import { dockerDirFindings } from "../../src/rig/pins.ts";
 import { captureArgv, parseCodexArms } from "../../src/trial/review/codex.ts";
 import { main as reviewUnitsMain } from "../../src/trial/review/cli.ts";
@@ -284,5 +286,20 @@ describe("GPT-6.3 Astra Codex catalog override (keyless, two-way)", () => {
     // Frozen codex-hooks task-setup.Dockerfile must never be modified
     const frozenHash = createHash("sha256").update(readFileSync(join(REPO, "lanes/codex-hooks/r/task-setup.Dockerfile"))).digest("hex");
     expect(frozenHash).toBe("153dca92670706a3c13c8d45167a78712073472cb5b4410506f04136a3146488");
+  });
+
+  test("skill-eval --host codex runs gpt-6.3-astra on the trial image's pinned Codex 0.170.0 and its baked catalog, and an explicit pin wins", () => {
+    expect(() => resolveCodexSettings({ model: GPT63_ASTRA_MODEL })).toThrow(/E_USAGE/);
+    const pinned = codexSessionFor(GPT63_ASTRA_MODEL, undefined)!;
+    expect(pinned.bin).toBe(GPT63_ASTRA_TRIAL_CODEX_BIN);
+    expect(resolveCodexSettings({ model: GPT63_ASTRA_MODEL, ...pinned })).toEqual({ model_catalog_json: GPT63_ASTRA_TRIAL_CATALOG_PATH });
+    expect(codexSessionFor("openai/" + GPT63_ASTRA_MODEL, { hookTrust: true })).toEqual({ hookTrust: true, bin: GPT63_ASTRA_TRIAL_CODEX_BIN });
+    expect(codexSessionFor("gpt-6.2-sol", undefined)).toBeUndefined();
+    expect(codexSessionFor("gpt-6.2-sol", { hookTrust: true })).toEqual({ hookTrust: true });
+    expect(codexSessionFor(GPT63_ASTRA_MODEL, { bin: "/opt/laneb/codex/bin/codex" })).toEqual({ bin: "/opt/laneb/codex/bin/codex" });
+    expect(codexSessionFor(GPT63_ASTRA_MODEL, { modelCatalogJson: "/x/catalog.json" })).toEqual({ modelCatalogJson: "/x/catalog.json" });
+    expect(codexSessionFor(GPT63_ASTRA_MODEL, { settings: { model_catalog_json: "/x/catalog.json" } })).toEqual({ settings: { model_catalog_json: "/x/catalog.json" } });
+    const tampered = Buffer.from(JSON.stringify({ models: [{ slug: GPT63_ASTRA_MODEL }] }));
+    expect(verifyCodexCatalogJson(tampered, GPT63_ASTRA_MODEL, GPT63_ASTRA_TRIAL_CATALOG_PATH).ok).toBe(false);
   });
 });

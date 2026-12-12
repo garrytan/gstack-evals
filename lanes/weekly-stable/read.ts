@@ -169,7 +169,7 @@ export function codexWeeklyRow(dir: string, ctx: WeeklyRowCtx): WeeklyRow | null
   return {
     schema: "b1-session/1", model: String(kwargs.upstream_model ?? "?"), part: ctx.part, arm: a.arm, task, trial, outcome, reason,
     pass: outcome === "graded" && reward !== null && reward >= 1, reward, allowance_stop: allowance, turn_cap: false,
-    cost_usd: rows.length ? rows.reduce((x, r) => x + (r.spent_micros ?? 0), 0) / 1e6 : null,
+    cost_usd: rows.length && (a.model !== "astra" || rows.every((r) => Number.isInteger(r.spent_micros) && r.spent_micros! >= 0)) ? rows.reduce((x, r) => x + (r.spent_micros ?? 0), 0) / 1e6 : null,
     tokens: usage ? ["input_tokens", "cache_creation_input_tokens", "cache_creation_1h_input_tokens", "cache_read_input_tokens", "output_tokens"].reduce((x, k) => x + (Number(usage[k]) || 0), 0) : null,
     steps_seen: null, skill_loads: calls.length, safety_stop: codexSafety(existsSync(join(ev, "codex-events.jsonl")) ? readFileSync(join(ev, "codex-events.jsonl"), "utf8") : ""),
     audit_hits: Array.from({ length: audit }, (_, i) => "codex read audit call " + (i + 1)), detect: c ? detectB2(c.recs, patch, c.cwd ?? "/testbed") : (null as unknown as B1Row["detect"]),
@@ -328,6 +328,12 @@ setOwedReruns(owed);
 export const wingOf = (r: { wing?: ModelKey; model?: string }): ModelKey => r.wing ?? (r.model === MODELS.sol.id ? "sol" : r.model === MODELS.neon.id ? "neon" : r.model === MODELS.astra.id ? "astra" : "opus");
 /** One model's rows. */
 export const ofModel = (rows: WeeklyRow[], m: ModelKey) => rows.filter((r) => wingOf(r) === m);
+/** An Astra attempt that started, reached the model or graded without a verified proxy settlement is unsettled, never $0. */
+export const astraUnsettled = (r: WeeklyRow) => (r.outcome === "graded" || r.responded || r.started === true) && (r.cost_usd === null || !Number.isFinite(r.cost_usd));
+/** An Astra attempt that failed containment: positive evidence (a read-audit hit, gstack in a plain session's listing or a
+ *  hook log) on any attempt, graded or not, or a graded plain session whose listing was never read. */
+export const astraContaminated = (r: WeeklyRow) =>
+  r.audit_hits.length > 0 || (r.arm === "none" && (r.listing === true || (r.hook_events ?? null) !== null || (r.outcome === "graded" && r.listing !== false)));
 
 // ---- Pairs and cluster-robust statistics (preregistration section 3, pre-run change 1 sections 4 and 5).
 const graded = (r: WeeklyRow) => r.outcome === "graded";
@@ -446,12 +452,10 @@ export function reading(w: WeekInput) {
     const allAstra = ofModel(w.rows, model);
     const mismatches = allAstra.filter((r) => Boolean(r.config_mismatch) || (expectedCodexEff && r.effort && r.effort !== expectedCodexEff));
     if (mismatches.length) why.push(mismatches.length + " Astra session" + (mismatches.length === 1 ? " had" : "s had") + " a model or effort mismatch (" + (mismatches[0]!.config_mismatch ?? ("effort " + mismatches[0]!.effort + ", not " + expectedCodexEff)) + ")");
-    const unsettled = rows.filter((r) => (r.outcome === "graded" || r.responded) && (r.cost_usd === null || !Number.isFinite(r.cost_usd)));
+    const unsettled = rows.filter(astraUnsettled);
     if (unsettled.length) why.push(unsettled.length + " paid Astra session" + (unsettled.length === 1 ? " is" : "s are") + " missing verified proxy cost_usd settlement");
-    const contam = rows.filter((r) => r.outcome === "graded" && (
-      r.audit_hits.length > 0 || (r.arm === "none" && (r.listing !== false || r.hook_events !== null))
-    ));
-    if (contam.length) why.push(contam.length + " graded Astra session" + (contam.length === 1 ? " failed" : "s failed") + " containment (" + contam[0]!.arm + " on " + contam[0]!.task + ")");
+    const contam = rows.filter(astraContaminated);
+    if (contam.length) why.push(contam.length + " Astra session" + (contam.length === 1 ? " failed" : "s failed") + " containment (" + contam[0]!.arm + " on " + contam[0]!.task + ")");
   }
   if (codexWing && expectedCodexEff && (model === "astra" || expectedCodexEff !== "low") && missingEff > 0) {
     why.push(missingEff + " graded " + wingName + " session" + (missingEff === 1 ? " is" : "s are") + " missing a verified effort field for effort " + expectedCodexEff);
@@ -462,7 +466,8 @@ export function reading(w: WeekInput) {
   const totalKept = w.run.filter((t) => !w.dropped.includes(t)).length;
   const share = totalKept ? kept.length / totalKept : 1;
   const ungraded = Object.fromEntries(WEEKLY_ARM_NAMES.map((a) => [a, kept.reduce((x, t) => x + Math.max(0, sessionsPerTaskOf(model, a) - gradedOf(rows, t, a, model).length), 0)])) as Record<WeeklyArm, number>;
-  for (const a of activeArms) { const max = Math.floor(maxUngraded[a] * (early ? share : 1)); if (ungraded[a] > max) why.push(a + " has " + ungraded[a] + " of " + kept.length * sessionsPerTaskOf(model, a) + " sessions ungraded, more than " + max); }
+  const ungradedScale = model === "astra" ? (w.run.length ? kept.length / w.run.length : 1) : early ? share : 1;
+  for (const a of activeArms) { const max = Math.floor(maxUngraded[a] * ungradedScale); if (ungraded[a] > max) why.push(a + " has " + ungraded[a] + " of " + kept.length * sessionsPerTaskOf(model, a) + " sessions ungraded, more than " + max); }
   const bound = early ? S390.look.z : S390.zEnd;
   const stat = clusterStat(pairsOf(rows, kept, baselineArm, model), bound);
   if (stat.tasks < 2 || !Number.isFinite(stat.lo) || !Number.isFinite(stat.hi)) why.push("fewer than two paired tasks graded (" + stat.tasks + "), so no interval can be estimated");
@@ -823,7 +828,7 @@ export function resultsMarkdown(
   const line = (m: ModelKey, a: WeeklyArm) => {
     const rows = ofModel(all, m), k = Array.isArray(kept) ? kept : (kept[m] ?? []), g = k.flatMap((t) => gradedOf(rows, t, a, m)), planned = k.length * sessionsPerTaskOf(m, a);
     const armRows = rows.filter((r) => r.arm === a);
-    const missingCost = m === "astra" && armRows.some((r) => (r.outcome === "graded" || r.responded) && (r.cost_usd === null || !Number.isFinite(r.cost_usd)));
+    const missingCost = m === "astra" && armRows.some(astraUnsettled);
     const costCell = missingCost ? "n/a (unsettled)" : "$" + armRows.reduce((x, r) => x + (r.cost_usd ?? 0), 0).toFixed(2);
     return "| `" + armIds(m)[a] + "` | " + g.length + " of " + planned + " | " + g.filter((r) => r.pass).length + " of " + g.length + " | " + costCell + " |";
   };

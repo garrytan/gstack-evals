@@ -11,7 +11,7 @@ import { appendRow, fromMicros, Ledger, readRows, toMicros, type Row } from "../
 import { loadMultiLangPool, MULTILANG_POOL_FILE, MULTILANG_POOL_SHA256, parseMultiLangPayloadPins } from "../../quick/laneb/runner/materialize-multilang.ts";
 import { blockUsd } from "../delivery-route/money.ts";
 import { frontMatterDigests, sha256, TASK_SETUP } from "../delivery-route/pins.ts";
-import { armNamesOf, armOfLabel, ASTRA_PILOT, ASTRA_PREREG, ASTRA_TASK_SETUP, CHANGE1, CHANGE6, CHANGE9, CHANGE11, isPilot, isTaskSetId, isWeeklyArm, labelOf, labelsOf, MODELS, modelOfItem, PART_CAPS, partsOf, PILOTS, PREREG, REPO, S390, S390_TASKS, sessionsPerTaskOf, specOf, tarNameOf, TASK_SET, TASK_SETS, TASKS, V2_ASTRA_TASKS, V2_NEON_TASKS, V2_TASKS, WEEK_ITEM, weekStop, WEEKLY, WEEKLY_ARM_NAMES, WEEKLY_ARMS, wingPaid, type ModelKey, type TaskSetId, type WeeklyArm } from "./pins.ts";
+import { armNamesOf, armOfLabel, ASTRA_PILOT, ASTRA_PREREG, ASTRA_TASK_SETUP, CHANGE1, CHANGE6, CHANGE9, CHANGE11, isPilot, isTaskSetId, isWeeklyArm, labelOf, labelsOf, MODELS, modelOfItem, PART_CAPS, partsOf, PILOTS, PREREG, REPO, S390, S390_TASKS, sessionsPerTaskOf, specOf, tarNameOf, TASK_SET, TASK_SETS, TASKS, V2_ASTRA_TASKS, V2_NEON_TASKS, V2_TASKS, WEEK_CAPS, WEEK_ITEM, weekStop, WEEKLY, WEEKLY_ARM_NAMES, WEEKLY_ARMS, wingPaid, type ModelKey, type TaskSetId, type WeeklyArm } from "./pins.ts";
 
 /** Task-set names Lane B's prepare-run.ts and L1 ItemDef materialize natively. */
 export const HARNESS_TASK_SETS = ["swerebench-r3a4", "swerebench-multilang", "tb2"] as const satisfies readonly ItemDef["taskSet"][];
@@ -605,30 +605,33 @@ function itemProjection(item: string, rows: Row[], plan: { parts: PartPlan[]; fi
  *  weekly thread's own meter against the week stop ($645 Opus alone, $1,145 Opus+Neon, $1,020 Opus+Sol, $1,520 Opus+Sol+Neon). The other items
  *  of a closed model (Sol after its build failed before ./setup, pre-run change 7) count only what they spent, since none of
  *  their parts will run. A relaunch is never refused on money: an overshoot prints OVERSHOOT for the Captain and the relaunch
- *  salvages first. */
+ *  salvages first. Astra's $406 hard cap is the exception: it counts each Astra item at its full ledger authorization and
+ *  refuses on launch and on relaunch alike. */
 export function guard(item: string, ledgers: Record<string, Row[]>, plans: Record<string, { parts: PartPlan[]; finished: string[] }>, meterUsd: number, relaunching?: string, models: readonly ModelKey[] = ["opus"], closed: readonly ModelKey[] = []) {
   const why: string[] = [], usd = (m: number) => "$" + fromMicros(m).toFixed(2), week = !isPilot(item), stop = weekStop(models);
   if (week && !models.includes(modelOfItem(item))) usage("refused: " + item + " is " + modelOfItem(item) + "'s, and this week runs " + models.join(" and "));
   const items = week ? partItems(baseOf(item), models) : [item];
   const all = items.map((i) => itemProjection(i, ledgers[i] ?? [], plans[i] ?? usage("the guard has no plan for " + i), i === item ? relaunching : undefined, i !== item && closed.includes(modelOfItem(i))));
   const own = all.find((x) => x.item === item)!;
-  const astraPilotRows = ledgers[ASTRA_PILOT.item] ?? [];
-  const astraPilotTotals = week && models.includes("astra") && astraPilotRows.length ? totals(astraPilotRows, ASTRA_PILOT.item) : null;
-  const astraPilotCounted = astraPilotTotals ? (astraPilotTotals.done ? astraPilotTotals.settled : Math.max(astraPilotTotals.settled + astraPilotTotals.open, astraPilotTotals.cap)) : 0;
-  const astraStopBonus = astraPilotCounted > 0 ? ASTRA_PILOT.capUsd : 0;
+  const astraWeek = week && models.includes("astra"), astraPilotRows = ledgers[ASTRA_PILOT.item] ?? [];
+  const astraPilotTotals = astraWeek && astraPilotRows.length ? totals(astraPilotRows, ASTRA_PILOT.item) : null;
+  const astraPilotCounted = !astraWeek ? 0 : astraPilotTotals ? (astraPilotTotals.done ? astraPilotTotals.settled : Math.max(astraPilotTotals.settled + astraPilotTotals.open, astraPilotTotals.cap)) : toMicros(ASTRA_PILOT.capUsd);
+  const astraStopBonus = astraWeek ? ASTRA_PILOT.capUsd : 0;
   const sum = all.reduce((x, i) => x + i.counted, 0) + astraPilotCounted + (week ? toMicros(meterUsd) : 0);
   if (own.done) why.push(item + " is marked done; a done item never launches again");
   const money: string[] = [];
   if (own.total > own.cap) money.push(item + "'s projection " + usd(own.total) + " passes its cap " + usd(own.cap));
-  if (week && models.includes("astra")) {
-    const astraPartsCounted = all.filter((x) => modelOfItem(x.item) === "astra").reduce((x, i) => x + i.counted, 0);
-    const astraPaidCap = wingPaid("astra") + ASTRA_PILOT.capUsd;
-    if (astraPartsCounted + astraPilotCounted > toMicros(astraPaidCap)) {
-      money.push("Astra combined paid spend " + usd(astraPartsCounted + astraPilotCounted) + " (weekly item + standalone pilot) passes Wing 1's $" + astraPaidCap + " paid cap");
-    }
+  const astraMoney: string[] = [];
+  if (astraWeek) {
+    const astraAuthorized = all.filter((x) => modelOfItem(x.item) === "astra").reduce((x, i) => x + (i.done || i.closed ? i.counted : Math.max(i.counted, i.cap)), 0);
+    const otherMeters = models.filter((x) => x !== "astra").reduce((x, y) => x + WEEK_CAPS[y].meter, 0);
+    const astraMeter = Math.max(toMicros(WEEK_CAPS.astra.meter), toMicros(meterUsd) - toMicros(otherMeters));
+    const astraAllIn = astraAuthorized + astraPilotCounted + astraMeter, astraCap = wingPaid("astra") + ASTRA_PILOT.capUsd + WEEK_CAPS.astra.meter;
+    if (astraAllIn > toMicros(astraCap)) astraMoney.push("Astra all-in " + usd(astraAllIn) + " (the weekly item's ledger authorization, the standalone pilot and Astra's meter share) passes Wing 1's $" + astraCap + " hard cap");
   }
   if (week && sum > toMicros(stop + astraStopBonus)) money.push("all-in " + usd(sum) + ", every part with the weekly thread's meter, passes the $" + (stop + astraStopBonus) + " week stop");
   if (!relaunching) why.push(...money);
+  why.push(...astraMoney);
   const over = !why.length && money.length ? ["  relaunch of " + relaunching + " runs anyway, salvage first; report to the Captain at once: " + money.join("; ")] : [];
   const lines = ["WEEKLY_LAUNCH " + (why.length ? "REFUSE" : over.length ? "OVERSHOOT" : "PASS") + " " + item + ": " + usd(own.total) + " of cap " + usd(own.cap) + " (" + own.left + " parts to run)" + (week ? "; all-in " + usd(sum) + " of $" + stop : ""), ...over,
     ...all.map((i) => "  " + i.item + (i.done ? " done" : "") + (i.closed ? " build failed, no parts left" : "") + ": settled " + usd(i.settled) + ", open " + usd(i.open) + ", counted " + usd(i.counted)), ...(week ? ["  meter " + usd(toMicros(meterUsd))] : [])];

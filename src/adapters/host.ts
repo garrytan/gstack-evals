@@ -11,7 +11,7 @@ import type { AgentDriver } from "../trial/trial.ts";
 import type { PersonaAnswer } from "../usersim/persona.ts";
 import type { Host } from "../types.ts";
 import { claudeCodeDriver, type ClaudeCodeOptions, type SystemPrompt } from "./claude-code/driver.ts";
-import { codexDriver, type CodexOptions, type CodexProvider } from "./codex/driver.ts";
+import { codexDriver, GPT63_ASTRA_TRIAL_CODEX_BIN, MODEL_CATALOG_JSON_KEY, needsGpt63AstraCatalog, type CodexOptions, type CodexProvider } from "./codex/driver.ts";
 
 export const SKILL_DIRS: Record<Host, string> = { claude: ".claude/skills", codex: ".codex/skills" };
 
@@ -66,6 +66,13 @@ export interface HostDriverOptions {
   artifacts?: ArtifactBoundsConfig;
 }
 
+/** A Codex session's options: gpt-6.3-astra with no pinned binary or catalog of its own runs the trial image's pinned Codex
+ *  0.170.0, whose baked catalog the driver verifies by sha256 before the first turn (a missing or changed one fails closed). */
+export function codexSessionFor(model: string, s: HostDriverOptions["codexSession"]): HostDriverOptions["codexSession"] {
+  const own = s?.bin !== undefined || s?.modelCatalogJson !== undefined || (s?.settings !== undefined && MODEL_CATALOG_JSON_KEY in s.settings);
+  return needsGpt63AstraCatalog(model) && !own ? { ...s, bin: GPT63_ASTRA_TRIAL_CODEX_BIN } : s;
+}
+
 /** The adapter for one session. Claude Code takes Anthropic and OpenRouter models; Codex takes OpenAI and OpenRouter ones. */
 export function hostDriver(o: HostDriverOptions): AgentDriver {
   if (o.host === "claude") {
@@ -74,5 +81,5 @@ export function hostDriver(o: HostDriverOptions): AgentDriver {
   }
   if (o.provider === "anthropic") throw new Error("E_INTERNAL: Codex cannot run the anthropic model " + o.model);
   if (o.effort === undefined) throw new Error("E_INTERNAL: a Codex session needs its reasoning effort, and none was passed for " + o.model);
-  return codexDriver({ model: o.model, provider: o.provider, proxy: o.proxy, effort: o.effort, skill: o.skill, out: o.out, ...(o.entry ? { entry: o.entry } : {}), ...(o.freeform ? { freeform: o.freeform } : {}), ...(o.sessionKind ? { sessionKind: o.sessionKind } : {}), ...(o.offering ? { offering: o.offering } : {}), ...(o.artifacts ? { artifacts: o.artifacts } : {}), ...o.codexSession });
+  return codexDriver({ model: o.model, provider: o.provider, proxy: o.proxy, effort: o.effort, skill: o.skill, out: o.out, ...(o.entry ? { entry: o.entry } : {}), ...(o.freeform ? { freeform: o.freeform } : {}), ...(o.sessionKind ? { sessionKind: o.sessionKind } : {}), ...(o.offering ? { offering: o.offering } : {}), ...(o.artifacts ? { artifacts: o.artifacts } : {}), ...codexSessionFor(o.model, o.codexSession) });
 }

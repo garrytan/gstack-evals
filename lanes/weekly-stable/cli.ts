@@ -18,7 +18,7 @@ import { readRows, type Row } from "../../quick/laneb/runner/ledger.ts";
 import { ARMS_DIR, armsCheck, contaminationSearch, gstackArmsOf, skillRoutingOf, tarShasOf, treesOf, writeManifests, type SkillSwitch } from "./arms.ts";
 import { approve, baseOf, dirOf, guard, isoWeek, loadTaskSetFile, markDone, modelsOf, partItems, partNameOf, pilotTaskSetOf, pinnedV2AstraTaskSet, pinnedV2NeonTaskSet, profileFor, projection, resolveModelMultiLangPins, resolveMultiLangPins, solEffortOf, taskSetForModel, taskSetOf, teardownProfileFor, WEEK_DIR_SYM, weekBase, weekPlan, weekSeed, type ModelTaskSetRef, type TaskSetRef, type TaskSetSpec, type WeekState } from "./plan.ts";
 import { armNamesOf, armOfLabel, ASTRA_PILOT, baselineArmOf, CHANGE2, CHANGE6, CHANGE9, CHANGE11, GSTACK_ARMS, isCodexModel, isItem, isModelKey, isPilot, isTaskSetId, labelOf, MODEL_KEYS, MODELS, modelOfItem, partsOf, PILOTS, RECORD, REPO, S390, tarNameOf, V2_TASKS, WEEK_ITEM, weekModels, WEEKLY, WEEKLY_ARM_NAMES, type GstackArm, type ModelKey, type TaskSetId, type WeeklyArm } from "./pins.ts";
-import { buildWeeklyTable, formatWeeklyReliabilityLines, look, ofModel, pilotCheck, reading, resultsMarkdown, smokeCheck, uniqueTrials, weekRecord, wingOf, type ModelReading, type Verdict, type WeeklyRow } from "./read.ts";
+import { astraContaminated, astraUnsettled, buildWeeklyTable, formatWeeklyReliabilityLines, look, ofModel, pilotCheck, reading, resultsMarkdown, smokeCheck, uniqueTrials, weekRecord, wingOf, type ModelReading, type Verdict, type WeeklyRow } from "./read.ts";
 import { byWeekDesc, decide, resolveWeek, standingHold, type Decision, type Held } from "./resolve.ts";
 
 const usage = (m: string): never => { throw new Error("E_USAGE " + m); };
@@ -231,10 +231,10 @@ export function tableGate(w: WeekFile, rows: WeeklyRow[]): string[] {
       if (m === "astra") {
         const mismatches = mine.filter((r) => Boolean(r.config_mismatch) || (r.effort && r.effort !== wantEffort));
         if (mismatches.length) why.push(mismatches.length + " Astra session" + (mismatches.length === 1 ? " had" : "s had") + " a model or effort mismatch (" + (mismatches[0]!.config_mismatch ?? ("effort " + mismatches[0]!.effort + ", not this week's " + wantEffort)) + ")");
-        const unsettled = mine.filter((r) => (r.outcome === "graded" || r.responded) && (r.cost_usd === null || !Number.isFinite(r.cost_usd)));
+        const unsettled = mine.filter(astraUnsettled);
         if (unsettled.length) why.push(unsettled.length + " paid Astra session" + (unsettled.length === 1 ? " is" : "s are") + " missing verified proxy cost_usd settlement");
-        const contam = gradedCodex.filter((r) => r.audit_hits.length > 0 || (r.arm === "none" && (r.listing !== false || r.hook_events !== null)));
-        if (contam.length) why.push(contam.length + " graded Astra session" + (contam.length === 1 ? " failed" : "s failed") + " containment (" + contam[0]!.arm + " on " + contam[0]!.task + ")");
+        const contam = mine.filter(astraContaminated);
+        if (contam.length) why.push(contam.length + " Astra session" + (contam.length === 1 ? " failed" : "s failed") + " containment (" + contam[0]!.arm + " on " + contam[0]!.task + ")");
       } else {
         const wrongEff = gradedCodex.filter((r) => r.effort && r.effort !== wantEffort);
         if (wrongEff.length) why.push(wrongEff.length + " graded " + modelTitle(m) + " session" + (wrongEff.length === 1 ? "" : "s") + " ran at effort " + [...new Set(wrongEff.map((r) => r.effort!))].join("/") + ", not this week's " + wantEffort);
@@ -867,7 +867,7 @@ async function run(argv: string[], deps: WeeklyCliDeps = {}): Promise<number> {
   if (cmd === "look") {
     const m = modelOpt(opt("model")), work = resolve(rest[1] ?? usage(USAGE)), rows = rowsOf(rest[0] ?? usage(USAGE)), w = readWeek(work), ts = taskSetForModel(w, m);
     if (!modelsOf(w).includes(m)) return usage("this week runs " + modelsOf(w).join(" and ") + ", not " + m);
-    const gate = tableGate(w, rows);
+    const gate = tableGate(w, m === "astra" ? ofModel(rows, m) : rows.filter((r) => wingOf(r) !== "astra"));
     if (gate.length) return usage("refused: " + gate.join("; "));
     const l = look(rows, ts.run, w.dropped, m, ts.lookTasks), tasks = new Set(l.tasks), body = jsonl(ofModel(rows, m).filter((r) => tasks.has(r.task))), file = lookRowsFile(m);
     withWeek(work, (fresh) => { if (recordLook(stateOf(fresh, m), l, new Date().toISOString(), { rows: file, rows_sha256: createHash("sha256").update(body).digest("hex") })) writeFileSync(join(work, file), body); });
@@ -1080,8 +1080,9 @@ async function run(argv: string[], deps: WeeklyCliDeps = {}): Promise<number> {
         const stopped = stoppedOf(m), st = stateOf(w, m), frozen = stopped !== undefined && st.look?.stop === stopped && !!st.look.rows_sha256;
         const noArms = models.length > 1 && !failedOf(m).length && !st.arms?.pass, unread = !!failedOf(m).length || noArms, rows = unread ? [] : frozen ? frozenLookRows(work, w, m) : ofModel(liveRows(), m);
         const gate = unread ? [] : reportGate(w, rows, stopped, m);
-        if (gate.length) usage("refused: " + (models.length > 1 ? m + ": " : "") + gate.join("; "));
-        return { m, stopped, frozen, rows, noArms, counted: reportRows(w, rows, stopped, m), parts: stopped || unread ? { caps: [], missing: [], unsettled: [] } : partProblems(work, m) };
+        if (gate.length && m !== "astra") usage("refused: " + (models.length > 1 ? m + ": " : "") + gate.join("; "));
+        const gated = m === "astra" && gate.length > 0, kept = gated ? [] : rows;
+        return { m, stopped, frozen, rows: kept, noArms, gate: gated ? gate : [], counted: reportRows(w, kept, stopped, m), parts: stopped || unread ? { caps: [], missing: [], unsettled: [] } : partProblems(work, m) };
       });
       const modelSpecs = Object.fromEntries(models.map((m) => [m, taskSetForModel(w, m)])) as Record<ModelKey, TaskSetSpec>;
       const mergedStrata = Object.assign({}, ...models.map((m) => modelSpecs[m]?.strata), ts.strata);
@@ -1102,6 +1103,7 @@ async function run(argv: string[], deps: WeeklyCliDeps = {}): Promise<number> {
         const wingEffort = x.m === "sol" ? solEffortOf(w) : x.m === "astra" ? MODELS.astra.effort : undefined;
         if (failedOf(x.m).length) return { model: x.m, r: null, verdict: "INCOMPLETE", reason: setupWhy(x.m), effort: wingEffort };
         if (x.noArms) return { model: x.m, r: null, verdict: "INCOMPLETE", reason: "the arms check never passed for " + MODELS[x.m].id + ", so none of its sessions count", effort: wingEffort };
+        if (x.gate.length) return { model: x.m, r: null, verdict: "INCOMPLETE", reason: "Astra's table gate refused its sessions, so none count: " + x.gate.join("; "), effort: wingEffort };
         const incomplete = [...(st.look ? [] : ["the interim look was never recorded, so the week has no verdict"]), ...shared, ...capStopReason(x.parts.caps), ...missingReason(x.parts.missing), ...unsettledReason(x.parts.unsettled), ...(st.smoke?.rig.length ? ["the weekly smoke failed for a rig reason in " + st.smoke.rig.length + " of its checks"] : [])];
         return { model: x.m, r: reading({ rows: x.rows, run: mts.run, dropped: w.dropped, seed: w.seed, model: x.m, taskSet: mts, expectedEffort: wingEffort, incomplete, flags: [...(st.smoke?.flag ? [st.smoke.flag] : []), ...opts("flag")], stoppedAt: x.stopped ?? null }) };
       });

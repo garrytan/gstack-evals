@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { GPT63_ASTRA_CATALOG_SHA256, GPT63_ASTRA_LANEB_CATALOG_PATH } from "../../src/adapters/codex/driver.ts";
 import { priceAt } from "../../src/runner/pricing/prices.ts";
-import { paidGate, resultsCheck, tableGate, type WeekFile } from "../../lanes/weekly-stable/cli.ts";
+import { main, paidGate, resultsCheck, tableGate, type WeekFile } from "../../lanes/weekly-stable/cli.ts";
 import {
   armOfLabel,
   ASTRA_CATALOG,
@@ -46,6 +46,7 @@ import {
   pinnedV2TaskSet,
   profileFor,
   projection,
+  taskLists,
   taskSetForModel,
   weekBase,
   weekPlan,
@@ -213,6 +214,17 @@ describe("opt-in GPT-6.3 Astra weekly-stable wing (ASTRA_ENABLED=false default)"
     const gWeekOver = guard(items[0]!, { [items[0]!]: weekRows, [ASTRA_PILOT.item]: pilotRows }, { [items[0]!]: { parts, finished: [] } }, 75, undefined, ["astra"]);
     expect(gWeekOver.ok).toBe(false);
     expect(gWeekOver.why.join(" ")).toContain("week stop");
+    // The $406 hard cap counts the weekly item at its full $366 ledger authorization, not its projection: a $50 meter passes
+    // the projected week stop ($315.51 + $20 + $50) but $366 + $20 + $50 = $436 is refused, on launch and on relaunch alike
+    const gMeter50 = guard(items[0]!, { [items[0]!]: weekRows, [ASTRA_PILOT.item]: pilotRows }, { [items[0]!]: { parts, finished: [] } }, 50, undefined, ["astra"]);
+    expect(gMeter50.ok).toBe(false);
+    expect(gMeter50.why.join(" ")).toContain("Astra all-in $436.00");
+    expect(gMeter50.why.join(" ")).not.toContain("week stop");
+    const gRelaunch50 = guard(items[0]!, { [items[0]!]: weekRows, [ASTRA_PILOT.item]: pilotRows }, { [items[0]!]: { parts, finished: [] } }, 50, items[0]!, ["astra"]);
+    expect([gRelaunch50.ok, gRelaunch50.why.join(" ")]).toEqual([false, expect.stringContaining("$406 hard cap")]);
+    expect(guard(items[0]!, { [items[0]!]: weekRows, [ASTRA_PILOT.item]: pilotRows }, { [items[0]!]: { parts, finished: [] } }, 20, items[0]!, ["astra"]).ok).toBe(true);
+    // With no pilot ledger yet, the pilot still counts at its $20 cap
+    expect(guard(items[0]!, { [items[0]!]: weekRows }, { [items[0]!]: { parts, finished: [] } }, 21, undefined, ["astra"]).why.join(" ")).toContain("Astra all-in $407.00");
 
     // Custom Astra task-set without explicit max_ungraded computes none budget for 3 sessions/task (not 1) and stable=0
     const customSlice = join(ledgerDir, "custom-astra.json");
@@ -356,7 +368,7 @@ print("PY_ASTRA_OK")
       modelInRollout: string,
       effortInRollout: string,
       meteredEffort: string,
-      opts?: { withProxySession?: boolean; stripRootModel?: boolean; childModel?: string },
+      opts?: { withProxySession?: boolean; stripRootModel?: boolean; childModel?: string; noSpent?: boolean },
     ) => {
       const dir = scratch("astra-trial-"), ev = join(dir, "evaluator"), dst = join(ev, "codex-sessions/2026/12/12");
       mkdirSync(join(dir, "artifacts/logs/artifacts"), { recursive: true });
@@ -378,7 +390,7 @@ print("PY_ASTRA_OK")
       }
       writeFileSync(join(ev, "codex-agent-events.jsonl"), JSON.stringify({ t: 1, event: "arm", arm, tar_sha256: "tar-cx" }) + "\n");
       const sessions = (opts?.withProxySession ?? true)
-        ? new Map([["t_astra_1", [{ ok_responses: 1, spent_micros: 1_100_000, refused_budget: 0, opened_at: "2026-12-12T07:00:00Z" }]]])
+        ? new Map([["t_astra_1", [{ ok_responses: 1, ...(opts?.noSpent ? {} : { spent_micros: 1_100_000 }), refused_budget: 0, opened_at: "2026-12-12T07:00:00Z" }]]])
         : new Map();
       return codexWeeklyRow(dir, { part: "astra-smoke", sessions, home: "/root", metered: new Map([["t_astra_1", new Set([meteredEffort])]]) })!;
     };
@@ -415,6 +427,8 @@ print("PY_ASTRA_OK")
     // Planted-bad: missing proxy session settlement leaves cost_usd null and fails tableGate + reading + resultsMarkdown
     const unsettledRow = makeTrial("astra-candidate", "gpt-6.3-astra", "high", "high", { withProxySession: false });
     expect(unsettledRow.cost_usd).toBeNull();
+    // A proxy close row with no spent_micros is unsettled too, never $0
+    expect(makeTrial("astra-candidate", "gpt-6.3-astra", "high", "high", { noSpent: true }).cost_usd).toBeNull();
 
     // tableGate enforces zero-mismatch, verified cost_usd, and containment across Astra rows
     const tars = { candidate: "tar-cx", stable: "tar-cx", none: "tar-cx" };
@@ -432,6 +446,16 @@ print("PY_ASTRA_OK")
     expect(tableGate(wk, [good, badModel])[0]).toContain("model or effort mismatch");
     expect(tableGate(wk, [good, unsettledRow])[0]).toContain("missing verified proxy cost_usd settlement");
     expect(tableGate(wk, [{ ...good, arm: "none", label: "astra-none", listing: true }])[0]).toContain("containment");
+    // A started attempt that never settled is unsettled even when it never responded; one that never started is not
+    const startedInfra = { ...good, outcome: "infra" as const, pass: false, reward: null, responded: false, started: true, cost_usd: null };
+    expect(tableGate(wk, [good, startedInfra])[0]).toContain("missing verified proxy cost_usd settlement");
+    expect(tableGate(wk, [good, { ...startedInfra, started: false, opened_at: null }])).toEqual([]);
+    // Positive containment evidence on an ungraded plain attempt fails the gate; a clean ungraded plain attempt does not
+    const plainInfra = { ...good, arm: "none" as const, label: "astra-none", outcome: "infra" as const, pass: false, listing: false, hook_events: null };
+    expect(tableGate(wk, [good, plainInfra])).toEqual([]);
+    expect(tableGate(wk, [good, { ...plainInfra, listing: true }])[0]).toContain("containment");
+    expect(tableGate(wk, [good, { ...plainInfra, hook_events: 2 }])[0]).toContain("containment");
+    expect(tableGate(wk, [good, { ...plainInfra, audit_hits: ["codex read audit call 1"] }])[0]).toContain("containment");
 
     // 2-arm 3+3 Astra reading, look, reliability (pass^3 on both candidate and none), regression detection, and zero-mismatch enforcement
     const tasks = Array.from({ length: 10 }, (_, i) => "org__repo-" + (i + 1));
@@ -486,6 +510,20 @@ print("PY_ASTRA_OK")
     const rContam = reading({ rows: rows.map((x, i) => (x.arm === "none" && i === 3 ? { ...x, audit_hits: ["hit-1"] } : x)), run: tasks, dropped: [], seed: 1, model: "astra", taskSet: taskSetArg, expectedEffort: "high", incomplete: [], flags: [], stoppedAt: null });
     expect(rContam.verdict).toBe("INCOMPLETE");
     expect(rContam.incomplete_reason).toContain("containment");
+    const rContamInfra = reading({ rows: rows.map((x, i) => (x.arm === "none" && i === 3 ? { ...x, outcome: "infra" as const, pass: false, listing: true } : x)), run: tasks, dropped: [], seed: 1, model: "astra", taskSet: taskSetArg, expectedEffort: "high", incomplete: [], flags: [], stoppedAt: null });
+    expect(rContamInfra.incomplete_reason).toContain("containment");
+    const rStarted = reading({ rows: [...rows, { ...rows[0]!, trial: "started-only", outcome: "infra" as const, pass: false, responded: false, started: true, cost_usd: null }], run: tasks, dropped: [], seed: 1, model: "astra", taskSet: taskSetArg, expectedEffort: "high", incomplete: [], flags: [], stoppedAt: null });
+    expect(rStarted.incomplete_reason).toContain("missing verified proxy cost_usd settlement");
+    const rNeverStarted = reading({ rows: [...rows, { ...rows[0]!, trial: "never-started", outcome: "infra" as const, pass: false, responded: false, started: false, opened_at: null, cost_usd: null }], run: tasks, dropped: [], seed: 1, model: "astra", taskSet: taskSetArg, expectedEffort: "high", incomplete: [], flags: [], stoppedAt: null });
+    expect(rNeverStarted.incomplete_reason ?? "").not.toContain("settlement");
+
+    // The ungraded allowance shrinks with the surviving tasks: 2 of 10 dropped leaves floor(3 * 8/10) = 2 per arm
+    const dropped2 = tasks.slice(8), drop1 = { ...taskSetArg, maxDropped: 2 };
+    const lose = (n: number) => { let left = n; return rows.filter((x) => !(x.arm === "none" && !dropped2.includes(x.task) && left-- > 0)); };
+    const rDrop2 = reading({ rows: lose(2), run: tasks, dropped: dropped2, seed: 1, model: "astra", taskSet: drop1, expectedEffort: "high", incomplete: [], flags: [], stoppedAt: null });
+    expect(rDrop2.incomplete_reason ?? "").not.toContain("ungraded");
+    const rDrop3 = reading({ rows: lose(3), run: tasks, dropped: dropped2, seed: 1, model: "astra", taskSet: drop1, expectedEffort: "high", incomplete: [], flags: [], stoppedAt: null });
+    expect(rDrop3.incomplete_reason).toContain("none has 3 of 24 sessions ungraded, more than 2");
 
     // pilotCheck + smokeCheck on 2-arm Astra fail closed on unverified cost_usd: null, cap overshoot, and missing skill listing
     const pilotTasks = tasks.slice(0, 3);
@@ -531,5 +569,49 @@ print("PY_ASTRA_OK")
     expect(recAstraOnly.advisory_models?.["gpt-6.3-astra"]?.effort).toBe("high");
     expect(recAstraOnly.advisory_models?.["gpt-6.3-astra"]?.control_arm).toBe("none");
     expect(resultsCheck(scratch("astra-rc-"), scratch("astra-rc-out-"), ["astra"])).toContain("not run");
+  });
+});
+
+describe("an Astra fault never stops the release models' look or report", () => {
+  const TARS = { candidate: "tc", stable: "ts", none: "tn" }, ok = { rig: [], flag: null, detail: [] }, run = taskLists().run;
+  let k = 0;
+  const wrow = (wing: "opus" | "astra", task: string, arm: "candidate" | "stable" | "none", extra: object = {}) => ({
+    schema: "b1-session/1", model: MODELS[wing].id, wing, label: labelOf(wing, arm), part: wing === "astra" ? "astra-s390-1" : "s390-1", arm, task, trial: wing + "-" + task + "__" + ++k, outcome: "graded", reason: "graded",
+    pass: true, reward: 1, cost_usd: 0.1, safety_stop: false, audit_hits: [], responded: true, opened_at: String(k).padStart(6, "0"), tar_sha256: TARS[arm], ...extra,
+  });
+  const opusCells = run.flatMap((t) => [...[0, 1, 2].map(() => wrow("opus", t, "candidate")), ...[0, 1, 2].map(() => wrow("opus", t, "stable")), wrow("opus", t, "none")]);
+  const badAstra = wrow("astra", run[0]!, "candidate", { outcome: "infra", reason: "model mismatch", pass: false, reward: null, config_mismatch: "root thread ran gpt-6.2-sol, not gpt-6.3-astra" });
+  const jsonl = (rows: object[]) => rows.map((r) => JSON.stringify(r)).join("\n") + "\n";
+  const weekDir = (o: Partial<WeekFile>) => {
+    const dir = scratch("weekly-astra-iso-"), out = join(dir, "out");
+    mkdirSync(join(dir, "gstack-clone", "bin"), { recursive: true });
+    writeFileSync(join(dir, "gstack-clone", "bin", "gstack-eval-plan"), "process.exit(0);\n");
+    writeFileSync(join(dir, "week.json"), JSON.stringify({
+      date: "2026-12-12", week_of: null, base: weekBase("2026-12-12"), seed: weekSeed("2026-12-12"), start: "2026-12-12T06:00:00.000Z", candidate: "c".repeat(40), stable: "s".repeat(40), stable_tag: "v1",
+      decision: { kind: "run", stable: { tag: "v1", sha: "s".repeat(40) } }, held: null, dropped: [], setup_failed: [], contamination: {}, contamination_searched: ["candidate", "stable", "cx-candidate"],
+      smoke: ok, arms: { pass: true, tars: TARS }, look: null, models: ["opus", "astra"], astra: { smoke: ok, arms: { pass: true, tars: TARS }, look: null }, ...o,
+    }));
+    return { dir, out };
+  };
+  test("weekly look --model opus gates on the release rows only, and Astra's own look still refuses its bad row", async () => {
+    const { dir } = weekDir({}), table = join(dir, "table.jsonl");
+    writeFileSync(table, jsonl([...opusCells, badAstra]));
+    expect(tableGate(JSON.parse(readFileSync(join(dir, "week.json"), "utf8")), [...opusCells, badAstra] as unknown as WeeklyRow[]).join(" ")).toContain("model or effort mismatch");
+    expect(await main(["look", table, dir, "--model", "opus"])).toBe(0);
+    expect(await main(["look", table, dir, "--model", "astra"])).not.toBe(0);
+  });
+  test("weekly report records Astra INCOMPLETE on its gate and keeps Opus's verdict and results", async () => {
+    const { dir, out } = weekDir({ look: { stop: null, at: "2026-12-12T09:00:00Z" } }), table = join(dir, "table.jsonl");
+    writeFileSync(table, jsonl([...opusCells, badAstra]));
+    expect(await main(["report", table, dir, "--out", out])).toBe(0);
+    const rec = JSON.parse(readFileSync(join(out, "weekly.json"), "utf8"));
+    expect([rec.verdict, rec.model_verdicts[MODELS.opus.id].verdict]).toEqual(["NO_CHANGE", "NO_CHANGE"]);
+    const astra = rec.model_verdicts[MODELS.astra.id] ?? rec.advisory_models?.[MODELS.astra.id];
+    expect(astra.verdict).toBe("INCOMPLETE");
+    expect(JSON.stringify(rec)).toContain("Astra's table gate refused its sessions");
+    const clean = weekDir({ look: { stop: null, at: "2026-12-12T09:00:00Z" } }), cleanTable = join(clean.dir, "table.jsonl");
+    writeFileSync(cleanTable, jsonl(opusCells));
+    expect(await main(["report", cleanTable, clean.dir, "--out", clean.out])).toBe(0);
+    expect(JSON.stringify(JSON.parse(readFileSync(join(clean.out, "weekly.json"), "utf8")))).not.toContain("table gate refused");
   });
 });
