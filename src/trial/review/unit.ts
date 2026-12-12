@@ -6,8 +6,10 @@
 // refs/remotes/origin/<base branch> sit at the merge-base of head and the unit's base, and refs/remotes/origin/HEAD points
 // at it, so a review procedure that asks for origin/<base>, <base> or origin/HEAD finds the PR's base. .gstack-home/ goes
 // in .git/info/exclude, since the trial seeds a gstack state root in the work dir. Instruction files the repository
-// carries (CLAUDE.md, AGENTS.md, the .gstack/ tree) stay, since they are part of the PR, and their sha256 digests are
-// recorded per unit.
+// carries (CLAUDE.md, AGENTS.md, the .gstack/ tree) stay in the shared unit repo and their sha256 digests are recorded
+// per unit; for plain/none arms, stripPlainArmInstructionFiles (or buildUnitRepo with stripPlainArmInstructions) strips
+// untouched repo harness instruction files (AGENTS.md, AGENTS.override.md, CLAUDE.md, CLAUDE.local.md, .claude/,
+// .agents/, .codex/) while preserving any path touched by the unit's diff.
 //
 // A unit tree is the repository plus its dependencies: the install command (bun install --frozen-lockfile by default)
 // runs in a builder container on the trial image with egress, at the path the agent sees (/work/<task id>), then the
@@ -17,8 +19,8 @@
 // the repository alone, with the same history check.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { appendFileSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmdirSync, rmSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { auditSandboxRepo, parseStrictIsoTimestampMs, type SandboxAuditResult } from "../../rig/sandbox-hygiene.ts";
 import { dirTreeSha256 } from "../cache.ts";
 import { removeTree } from "../cleanup.ts";
@@ -105,6 +107,89 @@ const unitAllowedRefs = (baseBranch: string, headBranch: string): string[] => [
 
 const STRIPPED_MCP_RE = /(^|\/)\.mcp\.json$/;
 const STRIPPED_SETTINGS_RE = /(^|\/)\.claude\/settings[^/]*\.json$/;
+const PLAIN_ARM_INSTRUCTION_FILES = new Set(["AGENTS.md", "AGENTS.override.md", "CLAUDE.md", "CLAUDE.local.md"]);
+const PLAIN_ARM_INSTRUCTION_DIRS = new Set([".claude", ".agents", ".codex"]);
+const PLAIN_ARM_SKIP_ROOTS = new Set(["node_modules", ".gstack-home"]);
+
+/** Whether a repo-relative path is a harness instruction file or lives under .claude/ or .agents/. */
+export function isPlainArmInstructionPath(relPath: string): boolean {
+  const parts = relPath.split("/").filter(Boolean);
+  if (!parts.length) return false;
+  const name = parts[parts.length - 1]!;
+  return PLAIN_ARM_INSTRUCTION_FILES.has(name) || parts.some((p) => PLAIN_ARM_INSTRUCTION_DIRS.has(p));
+}
+
+function unitDiffTouchedPaths(dir: string, baseBranch: string): Set<string> {
+  const diff = git(dir, ["diff", "--name-only", "--no-renames", "-z", baseBranch + "...HEAD"]);
+  if (diff.status !== 0) {
+    throw new UnitError("E_UNIT_REPO", [dir + ": git diff --name-only " + baseBranch + "...HEAD: " + lastLine(diff.stderr)]);
+  }
+  return new Set(diff.stdout.split("\0").filter(Boolean));
+}
+
+/**
+ * Strips untouched repository harness instruction files (AGENTS.md, AGENTS.override.md, CLAUDE.md,
+ * CLAUDE.local.md, .claude/, .agents/, .codex/) — both tracked and untracked/ignored outside
+ * node_modules and .gstack-home — from a checked-out unit repository for the plain/none arm and
+ * marks removed tracked files skip-worktree so git status and git diff stay clean while
+ * git diff <base>...HEAD stays unchanged. Paths touched by the unit's diff are never stripped.
+ */
+export function stripPlainArmInstructionFiles(dir: string, baseBranch: string): { stripped: string[]; preserved_in_diff: string[] } {
+  const touched = unitDiffTouchedPaths(dir, baseBranch);
+  const listed = git(dir, ["ls-files", "-z"]);
+  if (listed.status !== 0) {
+    throw new UnitError("E_UNIT_REPO", [dir + ": git ls-files: " + lastLine(listed.stderr)]);
+  }
+  const strippedTracked: string[] = [];
+  const strippedUntracked: string[] = [];
+  const preserved: string[] = [];
+  for (const relPath of listed.stdout.split("\0").filter(Boolean).sort()) {
+    if (!isPlainArmInstructionPath(relPath)) continue;
+    if (touched.has(relPath)) {
+      preserved.push(relPath);
+      continue;
+    }
+    rmSync(join(dir, relPath), { recursive: true, force: true });
+    strippedTracked.push(relPath);
+  }
+  const others = git(dir, ["ls-files", "--others", "-z"]);
+  if (others.status !== 0) {
+    throw new UnitError("E_UNIT_REPO", [dir + ": git ls-files --others: " + lastLine(others.stderr)]);
+  }
+  for (const relPath of others.stdout.split("\0").filter(Boolean).sort()) {
+    const parts = relPath.split("/").filter(Boolean);
+    if (!parts.length || PLAIN_ARM_SKIP_ROOTS.has(parts[0]!)) continue;
+    if (!isPlainArmInstructionPath(relPath) || touched.has(relPath)) continue;
+    rmSync(join(dir, relPath), { recursive: true, force: true });
+    strippedUntracked.push(relPath);
+  }
+  if (strippedTracked.length) {
+    const marked = git(dir, ["update-index", "--skip-worktree", "--", ...strippedTracked]);
+    if (marked.status !== 0) {
+      throw new UnitError("E_UNIT_REPO", [dir + ": git update-index --skip-worktree: " + lastLine(marked.stderr)]);
+    }
+  }
+  const allStripped = [...strippedTracked, ...strippedUntracked].sort();
+  if (allStripped.length) {
+    const root = resolve(dir);
+    for (const relPath of allStripped) {
+      let relParent = dirname(relPath);
+      while (relParent && relParent !== "." && relParent !== "/") {
+        if (!relParent.split("/").some((p) => PLAIN_ARM_INSTRUCTION_DIRS.has(p))) break;
+        const absParent = resolve(dir, relParent);
+        if (absParent === root || !absParent.startsWith(root + "/")) break;
+        try {
+          if (readdirSync(absParent).length === 0) rmdirSync(absParent);
+          else break;
+        } catch {
+          break;
+        }
+        relParent = dirname(relParent);
+      }
+    }
+  }
+  return { stripped: allStripped, preserved_in_diff: preserved };
+}
 const STRIPPED_EXEC_KEYS = new Set([
   "hooks",
   "permissions",
@@ -157,12 +242,25 @@ function isVerifiedStrippedConfigPath(dir: string, relPath: string): boolean {
 export function verifyUnitRepoHygiene(
   dir: string,
   repo: Pick<UnitRepo, "base_branch" | "head_branch" | "cutoff_iso">,
-  opts?: { cutoffIso?: string; skipUnreachableCheck?: boolean },
+  opts?: { cutoffIso?: string; skipUnreachableCheck?: boolean; allowStrippedPlainInstructions?: boolean },
 ): SandboxAuditResult {
+  let cachedTouched: Set<string> | null | undefined;
+  const isVerifiedStrippedPlainInstruction = (relPath: string): boolean => {
+    if (!opts?.allowStrippedPlainInstructions || !isPlainArmInstructionPath(relPath)) return false;
+    if (lstatSync(join(dir, relPath), { throwIfNoEntry: false }) !== undefined) return false;
+    if (cachedTouched === undefined) {
+      try {
+        cachedTouched = unitDiffTouchedPaths(dir, repo.base_branch);
+      } catch {
+        cachedTouched = null;
+      }
+    }
+    return cachedTouched !== null && !cachedTouched.has(relPath);
+  };
   const baseOpts = {
     allowedRefs: unitAllowedRefs(repo.base_branch, repo.head_branch),
     allowUninitializedGitlinks: true,
-    allowedSkipWorktreePath: (p: string) => isVerifiedStrippedConfigPath(dir, p),
+    allowedSkipWorktreePath: (p: string) => isVerifiedStrippedConfigPath(dir, p) || isVerifiedStrippedPlainInstruction(p),
     ...(opts?.skipUnreachableCheck ? { skipUnreachableCheck: true } : {}),
   };
   const hasRepoCutoff = repo.cutoff_iso !== undefined;
@@ -197,7 +295,7 @@ export function verifyUnitRepoHygiene(
 }
 
 /** Builds the unit repository at dest (which must not exist) from a full local clone. Throws UnitError E_UNIT_REPO. */
-export function buildUnitRepo(o: { unit: UnitRef; source: string; dest: string; baseBranch?: string; cutoffIso?: string }): UnitRepo {
+export function buildUnitRepo(o: { unit: UnitRef; source: string; dest: string; baseBranch?: string; cutoffIso?: string; stripPlainArmInstructions?: boolean }): UnitRepo {
   const { unit } = o;
   const baseBranch = o.baseBranch ?? DEFAULT_BRANCHES[unit.repo];
   const fail = (why: string): never => {
@@ -243,11 +341,22 @@ export function buildUnitRepo(o: { unit: UnitRef; source: string; dest: string; 
   if (!hygiene.ok) {
     throw new UnitError("E_UNIT_REPO", hygiene.problems.map((p) => unit.id + ": E_SANDBOX_HYGIENE: " + p));
   }
+  if (o.stripPlainArmInstructions) {
+    stripPlainArmInstructionFiles(o.dest, baseBranch!);
+    const strippedHygiene = verifyUnitRepoHygiene(
+      o.dest,
+      { base_branch: baseBranch!, head_branch: headBranch, ...(o.cutoffIso !== undefined ? { cutoff_iso: o.cutoffIso } : {}) },
+      { allowStrippedPlainInstructions: true, skipUnreachableCheck: true },
+    );
+    if (!strippedHygiene.ok) {
+      throw new UnitError("E_UNIT_REPO", strippedHygiene.problems.map((p) => unit.id + ": E_SANDBOX_HYGIENE: " + p));
+    }
+  }
   return { unit: unit.id, dir: o.dest, head, base, merge_base: mergeBase, head_branch: headBranch, base_branch: baseBranch!, ancestry: { count: ancestry.length, sha256: sha(ancestry.join("\n")) }, diff_sha256: sha(diff.stdout), instructions: instructionDigests(o.dest), ...(o.cutoffIso !== undefined ? { cutoff_iso: o.cutoffIso } : {}) };
 }
 
 /** Every way the repository at dir differs from the unit repository that was built: an empty list means it passes. */
-export function historyProblems(dir: string, repo: UnitRepo, opts?: { cutoffIso?: string }): string[] {
+export function historyProblems(dir: string, repo: UnitRepo, opts?: { cutoffIso?: string; allowStrippedPlainInstructions?: boolean }): string[] {
   const problems: string[] = [];
   const out = (args: readonly string[]): string | null => {
     const r = git(dir, args);
