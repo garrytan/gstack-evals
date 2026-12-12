@@ -350,10 +350,10 @@ const ledgerOf = (work: string, item: string, own?: string) => {
   const dir = process.env.WEEKLY_LEDGERS ?? "", mirror = join(work, "host/ledger.jsonl");
   return own && existsSync(own) ? readRows(own) : existsSync(mirror) ? readRows(mirror) : dir && existsSync(join(dir, item + ".jsonl")) ? readRows(join(dir, item + ".jsonl")) : [];
 };
-/** The launch guard's inputs: this part's plan and ledger, each sibling part's, and WEEKLY_METER. */
-function guardWork(work: string, relaunching?: string) {
+/** The launch guard's inputs: this part's plan and ledger, each sibling part's, WEEKLY_METER and, for Astra, WEEKLY_ASTRA_METER. */
+function guardWork(work: string, relaunching?: string, strictAstra = false) {
   const me = partState(work, relaunching), ledgers: Record<string, Row[]> = { [me.item]: ledgerOf(work, me.item, process.env.LEDGER) }, plans: Record<string, { parts: PartPlan[]; finished: string[] }> = { [me.item]: me };
-  let meter = 0, models: ModelKey[] = [modelOfItem(me.item)];
+  let meter = 0, astraMeter: number | undefined, models: ModelKey[] = [modelOfItem(me.item)];
   const buildClosed: ModelKey[] = [], contamClosed = new Set<ModelKey>();
   if (!isPilot(me.item)) {
     const w = readWeek(dirname(work)), meterFile = process.env.WEEKLY_METER ?? "";
@@ -368,6 +368,8 @@ function guardWork(work: string, relaunching?: string) {
     }
     if (!meterFile || !existsSync(meterFile)) usage("weekly launch guard: set WEEKLY_METER to a file {as_of, usd} written from this thread's cost.dollars");
     meter = meterReading(meterFile, Date.now());
+    const astraMeterFile = process.env.WEEKLY_ASTRA_METER;
+    if (models.includes("astra") && astraMeterFile) astraMeter = meterReading(astraMeterFile, Date.now());
     for (const item of partItems(baseOf(me.item), models)) {
       if (item === me.item) continue;
       const dir = join(dirname(work), dirOf(item)), im = modelOfItem(item);
@@ -384,7 +386,7 @@ function guardWork(work: string, relaunching?: string) {
       plans[item] = existsSync(join(dir, "plan.json")) ? partState(dir) : { parts: weekPlan(item, itemTs.run, itemTs.pilot, w.dropped, w.seed, itemTs.lookTasks), finished: [] };
     }
   }
-  const g = guard(me.item, ledgers, plans, meter, relaunching, models, buildClosed);
+  const g = guard(me.item, ledgers, plans, meter, relaunching, models, buildClosed, { meterUsd: astraMeter, strict: strictAstra });
   for (const l of g.lines) console.log(l);
   if (!g.ok) throw new Error("E_WEEKLY_LAUNCH " + me.item + ": " + g.why.join("; ") + "; take it to the Captain before launching");
 }
@@ -815,7 +817,10 @@ async function run(argv: string[], deps: WeeklyCliDeps = {}): Promise<number> {
           ? {
               beforeBoot: preflightCheckedBeforeL1
                 ? () => {}
-                : () => enforceWeeklyPreflightGateSync(item, deps.env),
+                : () => {
+                    enforceWeeklyPreflightGateSync(item, deps.env);
+                    if (cmd === "relaunch" && week && modelOfItem(item) === "astra") guardWork(work, opt("part"), true);
+                  },
             }
           : {}),
       });

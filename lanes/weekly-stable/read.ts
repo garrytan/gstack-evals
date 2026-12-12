@@ -334,6 +334,11 @@ export const astraUnsettled = (r: WeeklyRow) => (r.outcome === "graded" || r.res
  *  hook log) on any attempt, graded or not, or a graded plain session whose listing was never read. */
 export const astraContaminated = (r: WeeklyRow) =>
   r.audit_hits.length > 0 || (r.arm === "none" && (r.listing === true || (r.hook_events ?? null) !== null || (r.outcome === "graded" && r.listing !== false)));
+/** Astra's zero-mismatch and zero-containment rules over every attempt (a retried or ungraded one included), for its smoke and pilot. */
+export const astraIntegrity = (rows: WeeklyRow[]) => {
+  const mismatch = rows.filter((r) => Boolean(r.config_mismatch) || (r.effort && r.effort !== MODELS.astra.effort)).length, contam = rows.filter(astraContaminated).length;
+  return [...(mismatch ? [mismatch + " session(s) had a model or effort mismatch"] : []), ...(contam ? [contam + " session(s) failed containment"] : [])];
+};
 
 // ---- Pairs and cluster-robust statistics (preregistration section 3, pre-run change 1 sections 4 and 5).
 const graded = (r: WeeklyRow) => r.outcome === "graded";
@@ -537,6 +542,8 @@ export interface PublicWeeklyReliability {
     none_tasks: number;
     paired_candidate: number | null;
     paired_stable: number | null;
+    /** The paired control mean when the wing's control arm is plain none (Astra); paired_stable is then null. */
+    paired_none?: number | null;
     paired_tasks: number;
     delta: number | null;
     ci95: [number, number] | null;
@@ -550,6 +557,8 @@ export interface PublicWeeklyReliability {
     none_tasks: number;
     paired_candidate: number | null;
     paired_stable: number | null;
+    /** The paired control mean when the wing's control arm is plain none (Astra); paired_stable is then null. */
+    paired_none?: number | null;
     paired_tasks: number;
     delta: number | null;
     ci95: [number, number] | null;
@@ -635,6 +644,7 @@ export function weeklyReliability(
 }
 
 function publicReliability(rel: WeeklyReliabilitySummary): PublicWeeklyReliability {
+  const control = (mean: number | null | undefined) => (rel.lanes.control_arm === "none" ? { paired_stable: null, paired_none: mean ?? null } : { paired_stable: mean ?? null });
   return {
     units: "proportion",
     pass_at_1: {
@@ -645,7 +655,7 @@ function publicReliability(rel: WeeklyReliabilitySummary): PublicWeeklyReliabili
       none: rel.arms.none.pass_at_1,
       none_tasks: rel.arms.none.tasks,
       paired_candidate: rel.paired.pass_at_1?.candidate_mean ?? null,
-      paired_stable: rel.paired.pass_at_1?.control_mean ?? null,
+      ...control(rel.paired.pass_at_1?.control_mean),
       paired_tasks: rel.paired.pass_at_1?.n_tasks ?? 0,
       delta: rel.paired.pass_at_1?.delta ?? null,
       ci95: rel.paired.pass_at_1?.ci95 ?? null,
@@ -658,7 +668,7 @@ function publicReliability(rel: WeeklyReliabilitySummary): PublicWeeklyReliabili
       none: rel.arms.none.pass_pow_3,
       none_tasks: rel.arms.none.eligible_k_tasks,
       paired_candidate: rel.paired.pass_pow_3?.candidate_mean ?? null,
-      paired_stable: rel.paired.pass_pow_3?.control_mean ?? null,
+      ...control(rel.paired.pass_pow_3?.control_mean),
       paired_tasks: rel.paired.pass_pow_3?.n_tasks ?? 0,
       delta: rel.paired.pass_pow_3?.delta ?? null,
       ci95: rel.paired.pass_pow_3?.ci95 ?? null,
@@ -829,7 +839,7 @@ export function resultsMarkdown(
     const rows = ofModel(all, m), k = Array.isArray(kept) ? kept : (kept[m] ?? []), g = k.flatMap((t) => gradedOf(rows, t, a, m)), planned = k.length * sessionsPerTaskOf(m, a);
     const armRows = rows.filter((r) => r.arm === a);
     const missingCost = m === "astra" && armRows.some(astraUnsettled);
-    const costCell = missingCost ? "n/a (unsettled)" : "$" + armRows.reduce((x, r) => x + (r.cost_usd ?? 0), 0).toFixed(2);
+    const costCell = missingCost ? "n/a (unsettled)" : m === "astra" && !armRows.length ? "n/a (no counted sessions)" : "$" + armRows.reduce((x, r) => x + (r.cost_usd ?? 0), 0).toFixed(2);
     return "| `" + armIds(m)[a] + "` | " + g.length + " of " + planned + " | " + g.filter((r) => r.pass).length + " of " + g.length + " | " + costCell + " |";
   };
   let out = "# " + title + "\n\n| Arm | Sessions graded | Passes | Metered cost |\n|---|---|---|---|\n" + models.flatMap((m) => armNamesOf(m).map((a) => line(m, a))).join("\n") + "\n";
@@ -903,7 +913,8 @@ export function pilotCheck(all: WeeklyRow[], tars: ArmTars, tasks: string[], mod
     const armRows = rows.filter((r) => r.arm === arm);
     const p = partRan(rows, arm, tars, tasks, routing), spent = armRows.reduce((x, r) => x + (r.cost_usd ?? 0), 0), cap = PILOTS[model].settleCaps[arm];
     const unverifiedCost = model === "astra" ? armRows.filter((r) => r.cost_usd === null || !Number.isFinite(r.cost_usd)).length : 0;
-    const why = [...p.why, ...p.exposure, ...p.supply.map((s) => "supply: " + s), ...(unverifiedCost ? [unverifiedCost + " session(s) missing verified proxy settlement (cost_usd null)"] : []), ...(spent > cap ? ["settled $" + spent.toFixed(2) + ", above its pilot cap $" + cap] : [])];
+    const integrity = model === "astra" ? astraIntegrity(armRows) : [];
+    const why = [...p.why, ...p.exposure, ...p.supply.map((s) => "supply: " + s), ...(unverifiedCost ? [unverifiedCost + " session(s) missing verified proxy settlement (cost_usd null)"] : []), ...integrity, ...(spent > cap ? ["settled $" + spent.toFixed(2) + ", above its pilot cap $" + cap] : [])];
     if (why.length) failed.push(arm);
     lines.push("  pilot " + (why.length ? "FAIL " + arm + ": " + why.join("; ") : "PASS " + arm + ": " + tasks.length + " graded, tar " + tars[arm].slice(0, 12) + ", settled $" + spent.toFixed(2) + " of $" + cap));
   }
@@ -923,6 +934,7 @@ export function smokeCheck(all: WeeklyRow[], tars: ArmTars, tasks: string[], mod
       const armRows = mine.filter((r) => r.arm === arm && taskSet.has(r.task));
       const missingCost = armRows.filter((r) => r.cost_usd === null || !Number.isFinite(r.cost_usd)).length;
       if (missingCost) astraRig.push(arm + ": " + missingCost + " smoke session(s) missing verified proxy settlement (cost_usd null)");
+      astraRig.push(...astraIntegrity(armRows).map((x) => arm + ": smoke " + x));
       const spent = armRows.reduce((x, r) => x + (r.cost_usd ?? 0), 0);
       const cap = PILOTS.astra.settleCaps[arm];
       if (spent > cap) astraRig.push(arm + ": smoke settled $" + spent.toFixed(2) + ", above pilot cap $" + cap);

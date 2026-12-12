@@ -56,6 +56,7 @@ import { codexAgent, weeklyCodexSession, weeklyRun } from "../../lanes/weekly-st
 import { weeklyProxyConfig } from "../../lanes/weekly-stable/proxy.ts";
 import { codexWeeklyRow, look, ofModel, pilotCheck, reading, recomputedHold, resultsMarkdown, smokeCheck, weekRecord, wingOf, type WeeklyRow } from "../../lanes/weekly-stable/read.ts";
 import { treesOf } from "../../lanes/weekly-stable/arms.ts";
+import { hostEnvText } from "../../quick/laneb/l1/l1.ts";
 
 const REPO = resolve(import.meta.dir, "../..");
 const roots: string[] = [];
@@ -220,9 +221,27 @@ describe("opt-in GPT-6.3 Astra weekly-stable wing (ASTRA_ENABLED=false default)"
     expect(gMeter50.ok).toBe(false);
     expect(gMeter50.why.join(" ")).toContain("Astra all-in $436.00");
     expect(gMeter50.why.join(" ")).not.toContain("week stop");
+    // A relaunch over the cap salvages first (OVERSHOOT, never stranding the VM); its beforeBoot check (strict) refuses the boot
     const gRelaunch50 = guard(items[0]!, { [items[0]!]: weekRows, [ASTRA_PILOT.item]: pilotRows }, { [items[0]!]: { parts, finished: [] } }, 50, items[0]!, ["astra"]);
-    expect([gRelaunch50.ok, gRelaunch50.why.join(" ")]).toEqual([false, expect.stringContaining("$406 hard cap")]);
-    expect(guard(items[0]!, { [items[0]!]: weekRows, [ASTRA_PILOT.item]: pilotRows }, { [items[0]!]: { parts, finished: [] } }, 20, items[0]!, ["astra"]).ok).toBe(true);
+    expect([gRelaunch50.ok, gRelaunch50.lines[0]!.startsWith("WEEKLY_LAUNCH OVERSHOOT"), gRelaunch50.lines[1]]).toEqual([true, true, expect.stringContaining("$406 hard cap")]);
+    const gBoot50 = guard(items[0]!, { [items[0]!]: weekRows, [ASTRA_PILOT.item]: pilotRows }, { [items[0]!]: { parts, finished: [] } }, 50, items[0]!, ["astra"], [], { strict: true });
+    expect([gBoot50.ok, gBoot50.why.join(" ")]).toEqual([false, expect.stringContaining("$406 hard cap")]);
+    expect(guard(items[0]!, { [items[0]!]: weekRows, [ASTRA_PILOT.item]: pilotRows }, { [items[0]!]: { parts, finished: [] } }, 20, items[0]!, ["astra"], [], { strict: true }).ok).toBe(true);
+    // The Astra hard cap binds Astra's own items only: an Opus part in an Opus+Neon+Astra week launches and relaunches on the shared week stop
+    const mixed = ["opus", "neon", "astra"] as const, opusItem = itemsOf(base, "opus")[0]!;
+    const opusParts = weekPlan(opusItem, ts.run, ts.pilot, [], weekSeed("2026-12-12"));
+    const mixedPlans = Object.fromEntries([...itemsOf(base, "opus"), ...itemsOf(base, "neon"), ...items].map((i) => [i, { parts: i === opusItem ? opusParts : weekPlan(i, ts.run, ts.pilot, [], weekSeed("2026-12-12")), finished: [] }]));
+    const gOpus80 = guard(opusItem, {}, mixedPlans, 80, opusItem, [...mixed]);
+    expect([gOpus80.ok, gOpus80.lines.join(" ")]).toEqual([true, expect.not.stringContaining("hard cap")]);
+    expect(guard(opusItem, {}, mixedPlans, 80, undefined, [...mixed]).why.join(" ")).not.toContain("hard cap");
+    expect(guard(items[0]!, {}, mixedPlans, 80, items[0]!, [...mixed], [], { strict: true }).why.join(" ")).toContain("$406 hard cap");
+    // In a mixed week Astra's meter share is its own measured meter, else the whole thread's: a $50 thread meter with Opus
+    // spending none of it is all charged to Astra ($436, refused); Astra's own $15 meter reading passes
+    const gMixed50 = guard(items[0]!, {}, mixedPlans, 50, undefined, [...mixed]);
+    expect(gMixed50.why.join(" ")).toContain("Astra all-in $436.00");
+    expect(gMixed50.why.join(" ")).toContain("WEEKLY_ASTRA_METER");
+    expect(guard(items[0]!, {}, mixedPlans, 50, undefined, [...mixed], [], { meterUsd: 15 }).why.join(" ")).not.toContain("hard cap");
+    expect(guard(items[0]!, {}, mixedPlans, 50, undefined, [...mixed], [], { meterUsd: 21 }).why.join(" ")).toContain("Astra all-in $407.00");
     // With no pilot ledger yet, the pilot still counts at its $20 cap
     expect(guard(items[0]!, { [items[0]!]: weekRows }, { [items[0]!]: { parts, finished: [] } }, 21, undefined, ["astra"]).why.join(" ")).toContain("Astra all-in $407.00");
 
@@ -267,6 +286,11 @@ describe("opt-in GPT-6.3 Astra weekly-stable wing (ASTRA_ENABLED=false default)"
     expect(prof.tars).toEqual(["cx-candidate", "cx-none"]);
     expect(prof.concurrent).toBe(6);
     expect(prof.taskSetup).toEqual(ASTRA_TASK_SETUP);
+    // Astra's part VM is standard-4 (R148) and reaches the remote host environment; other items keep launch.sh's default
+    expect(prof.vmSize).toBe("standard-4");
+    expect(hostEnvText(items[0]!, 366, "owner", prof.vmSize)).toContain("\nUBI_SIZE=standard-4\n");
+    expect(hostEnvText("pilot-opus", 80, "owner")).not.toContain("UBI_SIZE");
+    expect(() => hostEnvText(items[0]!, 366, "owner", "standard-4; rm -rf /")).toThrow(/E_USAGE/);
     expect(prof.payloadPins?.file).toBe(pinsPath);
   });
 
@@ -536,6 +560,14 @@ print("PY_ASTRA_OK")
     expect(smokeCheck(pilotRows.map((x, i) => (i === 0 ? { ...x, cost_usd: null } : x)), tars, pilotTasks, "astra", { candidate: "off" }).rig[0]).toContain("missing verified proxy settlement");
     expect(smokeCheck(pilotRows.map((x) => (x.arm === "candidate" ? { ...x, cost_usd: 3.0 } : x)), tars, pilotTasks, "astra", { candidate: "off" }).rig[0]).toContain("above pilot cap $6");
     expect(smokeCheck(pilotRows.map((x, i) => (i === 0 ? { ...x, listing: false } : x)), tars, pilotTasks, "astra", { candidate: "off" }).rig[0]).toContain("skill listing");
+    // A failed earlier attempt with a model mismatch or a plain-arm containment hit, followed by a clean graded retry, still fails smoke and pilot
+    const retried = (bad: Partial<WeeklyRow>) => [...pilotRows, { ...pilotRows[1]!, trial: "early-attempt", outcome: "infra" as const, pass: false, reward: null, responded: false, ...bad }];
+    expect(smokeCheck(retried({}), tars, pilotTasks, "astra", { candidate: "off" }).rig).toEqual([]);
+    expect(smokeCheck(retried({ config_mismatch: "root thread ran gpt-6.2-sol" }), tars, pilotTasks, "astra", { candidate: "off" }).rig.join(" ")).toContain("model or effort mismatch");
+    expect(smokeCheck(retried({ audit_hits: ["codex read audit call 1"] }), tars, pilotTasks, "astra", { candidate: "off" }).rig.join(" ")).toContain("failed containment");
+    expect(pilotCheck(retried({}), tars, pilotTasks, "astra", { candidate: "off" }).failed).toEqual([]);
+    expect(pilotCheck(retried({ effort: "low" }), tars, pilotTasks, "astra", { candidate: "off" }).failed).toEqual(["none"]);
+    expect(pilotCheck(retried({ listing: true }), tars, pilotTasks, "astra", { candidate: "off" }).failed).toEqual(["none"]);
     expect(resultsMarkdown(rows, tasks, "Astra test", ["astra"], { includeReliability: true, area: "multilang-bugfix" })).toContain("vs none");
 
     // weekRecord isolates Astra (control_arm: none) from candidate-vs-stable release verdict & recomputedHold
@@ -568,6 +600,13 @@ print("PY_ASTRA_OK")
     expect(recAstraOnly.advisory_models?.["gpt-6.3-astra"]?.host).toBe("codex-cli");
     expect(recAstraOnly.advisory_models?.["gpt-6.3-astra"]?.effort).toBe("high");
     expect(recAstraOnly.advisory_models?.["gpt-6.3-astra"]?.control_arm).toBe("none");
+    // Astra's paired control is plain none: published as paired_none, never as paired_stable; Opus keeps paired_stable
+    const astraRel = (recAstraOnly.advisory_models?.["gpt-6.3-astra"] as { reliability?: { pass_at_1: Record<string, unknown>; pass_pow_3: Record<string, unknown> } }).reliability!;
+    expect([astraRel.pass_at_1.paired_stable, astraRel.pass_pow_3.paired_stable]).toEqual([null, null]);
+    expect([astraRel.pass_at_1.paired_none, astraRel.pass_pow_3.paired_none]).toEqual([1, 1]);
+    const opusRel = (recMixed.models[MODELS.opus.id] as { reliability?: { pass_at_1: Record<string, unknown> } }).reliability!;
+    expect(opusRel.pass_at_1.paired_stable).toBe(1);
+    expect("paired_none" in opusRel.pass_at_1).toBe(false);
     expect(resultsCheck(scratch("astra-rc-"), scratch("astra-rc-out-"), ["astra"])).toContain("not run");
   });
 });
@@ -609,6 +648,8 @@ describe("an Astra fault never stops the release models' look or report", () => 
     const astra = rec.model_verdicts[MODELS.astra.id] ?? rec.advisory_models?.[MODELS.astra.id];
     expect(astra.verdict).toBe("INCOMPLETE");
     expect(JSON.stringify(rec)).toContain("Astra's table gate refused its sessions");
+    expect(readFileSync(join(out, "results.md"), "utf8")).toContain("n/a (no counted sessions)");
+    expect(readFileSync(join(out, "results.md"), "utf8")).not.toMatch(/gpt-6\.3-astra[^|]*\| [^|]+\| [^|]+\| \$0\.00/);
     const clean = weekDir({ look: { stop: null, at: "2026-12-12T09:00:00Z" } }), cleanTable = join(clean.dir, "table.jsonl");
     writeFileSync(cleanTable, jsonl(opusCells));
     expect(await main(["report", cleanTable, clean.dir, "--out", clean.out])).toBe(0);
