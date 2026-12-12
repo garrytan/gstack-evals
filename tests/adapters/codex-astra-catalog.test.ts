@@ -1,0 +1,260 @@
+import { describe, expect, test } from "bun:test";
+import type { ChildProcess } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { PassThrough } from "node:stream";
+import {
+  catalogEffort,
+  codexArgs,
+  codexDriver,
+  defaultCodexCatalogPath,
+  GPT63_ASTRA_CATALOG_SHA256,
+  GPT63_ASTRA_LANEB_CATALOG_PATH,
+  GPT63_ASTRA_MODEL,
+  GPT63_ASTRA_TRIAL_CATALOG_PATH,
+  needsGpt63AstraCatalog,
+  offersAsyncQuestion,
+  resolveCodexSettings,
+  verifyCodexCatalogJson,
+} from "../../src/adapters/codex/driver.ts";
+import { dockerDirFindings } from "../../src/rig/pins.ts";
+import { captureArgv, parseCodexArms } from "../../src/trial/review/codex.ts";
+import { main as reviewUnitsMain } from "../../src/trial/review/cli.ts";
+import type { AgentSession } from "../../src/trial/sandbox.ts";
+
+const REPO = resolve(import.meta.dir, "../..");
+const PROXY = { baseUrl: "http://127.0.0.1:8787", slot: "s1", token: "tok" };
+
+function fakeSpawn(code: number, stdout = "", stderr = ""): ChildProcess {
+  const proc = new EventEmitter() as ChildProcess;
+  const out = new PassThrough();
+  const err = new PassThrough();
+  const inp = new PassThrough();
+  (proc as unknown as { stdout: PassThrough }).stdout = out;
+  (proc as unknown as { stderr: PassThrough }).stderr = err;
+  (proc as unknown as { stdin: PassThrough }).stdin = inp;
+  proc.kill = () => true;
+  queueMicrotask(() => {
+    if (stdout) out.write(stdout);
+    out.end();
+    if (stderr) err.write(stderr);
+    err.end();
+    proc.emit("close", code, null);
+  });
+  return proc;
+}
+
+function makeFakeSession(handler: (argv: string[]) => ChildProcess): { session: AgentSession; calls: string[][] } {
+  const calls: string[][] = [];
+  const session: AgentSession = {
+    exec() {
+      throw new Error("unexpected exec");
+    },
+    spawn(argv: string[]) {
+      calls.push([...argv]);
+      return handler(argv);
+    },
+    stop() {},
+  };
+  return { session, calls };
+}
+
+describe("GPT-6.3 Astra Codex catalog override (keyless, two-way)", () => {
+  test("auto-injects baked model_catalog_json for gpt-6.3-astra and validates explicit overrides", () => {
+    expect(needsGpt63AstraCatalog("gpt-6.3-astra")).toBe(true);
+    expect(needsGpt63AstraCatalog("openai/gpt-6.3-astra")).toBe(true);
+    expect(needsGpt63AstraCatalog("gpt-6.2-sol")).toBe(false);
+    expect(catalogEffort("gpt-6.3-astra")).toBe("low");
+    expect(catalogEffort("openai/gpt-6.3-astra")).toBe("low");
+    expect(offersAsyncQuestion("gpt-6.3-astra")).toBe(true);
+
+    expect(defaultCodexCatalogPath("gpt-6.3-astra", "/opt/codex-0.170.0/bin/codex")).toBe(GPT63_ASTRA_TRIAL_CATALOG_PATH);
+    expect(defaultCodexCatalogPath("gpt-6.3-astra", "/opt/laneb/codex/bin/codex")).toBe(GPT63_ASTRA_LANEB_CATALOG_PATH);
+    expect(defaultCodexCatalogPath("gpt-6.2-sol", "/opt/codex-0.170.0/bin/codex")).toBeNull();
+
+    const trialArgv = codexArgs({ model: GPT63_ASTRA_MODEL, provider: "openai", proxy: PROXY, effort: "high", bin: "/opt/codex-0.170.0/bin/codex" });
+    expect(trialArgv).toContain('model_catalog_json="/opt/codex-0.170.0/model_catalog_gpt63.json"');
+    const lanebArgv = codexArgs({ model: GPT63_ASTRA_MODEL, provider: "openai", proxy: PROXY, effort: "high", bin: "/opt/laneb/codex/bin/codex" }, "thr-1");
+    expect(lanebArgv).toContain('model_catalog_json="/opt/laneb/codex/model_catalog_gpt63.json"');
+    expect(lanebArgv.slice(-3)).toEqual(["resume", "thr-1", "-"]);
+
+    const solArgv = codexArgs({ model: "gpt-6.2-sol", provider: "openai", proxy: PROXY, effort: "high" });
+    expect(solArgv.some((a) => a.startsWith("model_catalog_json="))).toBe(false);
+
+    // Planted-bad overrides fail closed
+    expect(() => resolveCodexSettings({ model: GPT63_ASTRA_MODEL, modelCatalogJson: "/a.json", settings: { model_catalog_json: "/b.json" } })).toThrow(/not both/);
+    expect(() => resolveCodexSettings({ model: GPT63_ASTRA_MODEL, modelCatalogJson: "relative.json" })).toThrow(/single-line absolute path/);
+    expect(() => resolveCodexSettings({ model: GPT63_ASTRA_MODEL, settings: { model_catalog_json: "/bad\npath.json" } })).toThrow(/single-line absolute path/);
+    expect(() => resolveCodexSettings({ model: GPT63_ASTRA_MODEL, settings: { model_catalog_json: 123 } })).toThrow(/single-line absolute path/);
+  });
+
+  test("verifyCodexCatalogJson accepts valid Code Mode catalog and rejects tampered, missing-slug, or degraded catalogs", () => {
+    const validCustom = Buffer.from(JSON.stringify({
+      models: [{ slug: "gpt-6.3-astra", display_name: "GPT-6.3-Astra", apply_patch_tool_type: "freeform", shell_type: "unified_exec" }],
+    }));
+    const ok = verifyCodexCatalogJson(validCustom, "gpt-6.3-astra", "/tmp/custom-catalog.json");
+    expect(ok.ok).toBe(true);
+
+    // Baked path enforces exact pinned sha256
+    const tamperedBaked = verifyCodexCatalogJson(validCustom, "gpt-6.3-astra", GPT63_ASTRA_TRIAL_CATALOG_PATH);
+    expect(tamperedBaked.ok).toBe(false);
+    if (!tamperedBaked.ok) expect(tamperedBaked.reason).toContain("not pinned " + GPT63_ASTRA_CATALOG_SHA256);
+
+    // Missing gpt-6.3-astra slug rejected
+    const missingSlug = verifyCodexCatalogJson(Buffer.from(JSON.stringify({ models: [{ slug: "gpt-6.2-sol" }] })), "gpt-6.3-astra", "/tmp/custom.json");
+    expect(missingSlug.ok).toBe(false);
+    if (!missingSlug.ok) expect(missingSlug.reason).toContain("no entry for gpt-6.3-astra");
+
+    // Degraded non-Code-Mode entry rejected
+    const degraded = verifyCodexCatalogJson(Buffer.from(JSON.stringify({
+      models: [{ slug: "gpt-6.3-astra", apply_patch_tool_type: "json", shell_type: "legacy" }],
+    })), "gpt-6.3-astra", "/tmp/custom.json");
+    expect(degraded.ok).toBe(false);
+    if (!degraded.ok) expect(degraded.reason).toContain("GPT-6 Code Mode");
+
+    // Invalid JSON rejected
+    const badJson = verifyCodexCatalogJson(Buffer.from("{not json"), "gpt-6.3-astra", "/tmp/custom.json");
+    expect(badJson.ok).toBe(false);
+  });
+
+  test("codexDriver fails closed before spawning codex exec when catalog is missing or invalid, and runs when valid", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "codex-astra-drv-"));
+    try {
+      const task = { id: "t1", prompt: "Fix it." } as any;
+
+      // Planted-bad: catalog missing in container -> E_INFRA_FAILURE, zero codex exec spawns
+      const missingOut = join(dir, "missing");
+      const missing = makeFakeSession((argv) => {
+        if (argv[1] === "--version") return fakeSpawn(0, "codex-cli 0.170.0\n");
+        if (argv[0] === "sh" && argv[2]?.includes("hooks.json")) return fakeSpawn(3);
+        if (argv[0] === "sh" && argv[4] === GPT63_ASTRA_TRIAL_CATALOG_PATH) return fakeSpawn(1);
+        if (argv[0] === "sh" && argv[2]?.includes("find sessions")) return fakeSpawn(0, "");
+        throw new Error("unexpected spawn: " + JSON.stringify(argv));
+      });
+      const rMissing = await codexDriver({
+        model: GPT63_ASTRA_MODEL,
+        provider: "openai",
+        proxy: PROXY,
+        effort: "high",
+        bin: "/opt/codex-0.170.0/bin/codex",
+        skill: null,
+        out: missingOut,
+      }).run(missing.session, task, 10_000);
+      expect(rMissing.termination).toEqual({ kind: "missing", code: "E_INFRA_FAILURE" });
+      expect(missing.calls.some((c) => c[1] === "exec")).toBe(false);
+      const initMissing = JSON.parse(readFileSync(join(missingOut, "init.json"), "utf8"));
+      expect(initMissing.model_catalog_json).toBe(GPT63_ASTRA_TRIAL_CATALOG_PATH);
+      expect(initMissing.model_catalog_sha256).toBeNull();
+      expect(initMissing.model_catalog_error).toContain("missing or unreadable");
+      expect(readFileSync(join(missingOut, "cli-stderr.log"), "utf8")).toContain("model_catalog_json missing or unreadable");
+
+      // Known-good: custom valid catalog -> spawns codex exec with -c model_catalog_json and records sha256 in init.json
+      const goodOut = join(dir, "good");
+      const customPath = "/opt/custom/astra.json";
+      const customBody = JSON.stringify({
+        models: [{ slug: "gpt-6.3-astra", display_name: "GPT-6.3-Astra", apply_patch_tool_type: "freeform", shell_type: "unified_exec" }],
+      }) + "\n";
+      const customSha = createHash("sha256").update(customBody).digest("hex");
+      const rollout = JSON.stringify({ type: "session_meta", payload: { id: "thr-ok" } }) + "\n";
+      const good = makeFakeSession((argv) => {
+        if (argv[1] === "--version") return fakeSpawn(0, "codex-cli 0.170.0\n");
+        if (argv[0] === "sh" && argv[2]?.includes("hooks.json")) return fakeSpawn(3);
+        if (argv[0] === "sh" && argv[4] === customPath) return fakeSpawn(0, customBody);
+        if (argv[1] === "exec") {
+          const events = [
+            JSON.stringify({ type: "thread.started", thread_id: "thr-ok" }),
+            JSON.stringify({ type: "item.completed", item: { id: "item_0", type: "agent_message", text: "Fixed." } }),
+            JSON.stringify({ type: "turn.completed", usage: { input_tokens: 100, output_tokens: 20 } }),
+          ].join("\n") + "\n";
+          return fakeSpawn(0, events);
+        }
+        if (argv[0] === "sh" && argv[4] === "thr-ok") return fakeSpawn(0, rollout);
+        if (argv[0] === "sh" && argv[2]?.includes("find sessions")) return fakeSpawn(0, "");
+        throw new Error("unexpected spawn: " + JSON.stringify(argv));
+      });
+      const rGood = await codexDriver({
+        model: GPT63_ASTRA_MODEL,
+        provider: "openai",
+        proxy: PROXY,
+        effort: "high",
+        bin: "/opt/codex-0.170.0/bin/codex",
+        modelCatalogJson: customPath,
+        skill: null,
+        out: goodOut,
+      }).run(good.session, task, 10_000);
+      expect(rGood.termination).toEqual({ kind: "completed" });
+      const execCall = good.calls.find((c) => c[1] === "exec");
+      expect(execCall).toBeDefined();
+      expect(execCall!).toContain('model_catalog_json="/opt/custom/astra.json"');
+      const initGood = JSON.parse(readFileSync(join(goodOut, "init.json"), "utf8"));
+      expect(initGood.model_catalog_json).toBe(customPath);
+      expect(initGood.model_catalog_sha256).toBe(customSha);
+      expect(initGood.model_catalog_error).toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("review-units --host codex wires model_catalog_json in captureArgv, parseCodexArms, and dry-run for gpt-6.3-astra", async () => {
+    const cap = captureArgv("/opt/codex-0.170.0/bin/codex", "gpt-6.3-astra", { settings: { "features.sleep_tool": false } }, "Review diff.");
+    expect(cap).toContain('model_catalog_json="/opt/codex-0.170.0/model_catalog_gpt63.json"');
+
+    const armsPath = join(REPO, "wiki/plans/2026-12-12-astra63-coding-and-review-prereg/codex-arms-astra-review.json");
+    const raw = readFileSync(armsPath, "utf8");
+    const parsed = parseCodexArms(raw, ["astra-review", "astra-none"]);
+    expect(parsed.bin).toBe("/opt/codex-0.170.0/bin/codex");
+    expect(parsed.arms["astra-review"]!.settings.model_catalog_json).toBe(GPT63_ASTRA_TRIAL_CATALOG_PATH);
+    expect(parsed.arms["astra-none"]!.settings.model_catalog_json).toBe(GPT63_ASTRA_TRIAL_CATALOG_PATH);
+
+    // Planted-bad relative catalog path rejected by parseCodexArms
+    const bad = JSON.parse(raw);
+    bad.arms["astra-none"].settings.model_catalog_json = "relative.json";
+    expect(() => parseCodexArms(JSON.stringify(bad), ["astra-review", "astra-none"])).toThrow(/E_USAGE: --codex-arms arm astra-none: settings.model_catalog_json/);
+
+    // Dry run of Wing 2 command exits 0 without touching out dir
+    const dir = mkdtempSync(join(REPO, ".review-astra-dry-"));
+    const out = join(dir, "out");
+    let stdout = "";
+    let stderr = "";
+    try {
+      const code = await reviewUnitsMain(
+        [
+          "--suite", "gsta167-14pr",
+          "--units", "3593",
+          "--models", "gpt-6.3-astra",
+          "--out", out,
+          "--source", "garrytan/gstack=/nowhere",
+          "--host", "codex",
+          "--arms", "astra-review=garrytan/gstack@735065bcd832f862d73feb5e9f8bbc9199a572eb", "astra-none=none",
+          "--codex-arms", armsPath,
+          "--spend-cap", "250",
+          "--allowance", "4",
+          "--dry-run",
+        ],
+        { out: (s) => { stdout += s + "\n"; }, err: (s) => { stderr += s + "\n"; } },
+        {},
+      );
+      expect(stderr).toBe("");
+      expect(code).toBe(0);
+      expect(stdout).toContain("gpt-6.3-astra");
+      expect(stdout).toContain("model_catalog_gpt63.json");
+      expect(stdout).toContain("effort high");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("docker/trial.Dockerfile bakes sha256-verified catalog cleanly and frozen codex-hooks task-setup stays untouched", () => {
+    const df = readFileSync(join(REPO, "docker/trial.Dockerfile"), "utf8");
+    expect(df).toContain("/opt/codex-0.170.0/model_catalog_gpt63.json");
+    expect(df).toContain(GPT63_ASTRA_CATALOG_SHA256 + "  /opt/codex-0.170.0/model_catalog_gpt63.json");
+    expect(dockerDirFindings()).toEqual([]);
+
+    // Frozen codex-hooks task-setup.Dockerfile must never be modified
+    const frozenHash = createHash("sha256").update(readFileSync(join(REPO, "lanes/codex-hooks/r/task-setup.Dockerfile"))).digest("hex");
+    expect(frozenHash).toBe("153dca92670706a3c13c8d45167a78712073472cb5b4410506f04136a3146488");
+  });
+});

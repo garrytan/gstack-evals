@@ -4,6 +4,7 @@
 // models (Claude Opus 5.5 in Claude Code, GPT-6.2 Sol in Codex CLI at effort high, and the feature-flagged Gemini 4 Neon wing
 // through OpenRouter google-vertex/global), the items and caps, the stop bounds and the record's fixed fields.
 import { join } from "node:path";
+import { GPT63_ASTRA_CATALOG_SHA256, GPT63_ASTRA_LANEB_CATALOG_PATH, GPT63_ASTRA_TRIAL_CATALOG_PATH } from "../../src/adapters/codex/driver.ts";
 import { CODEX } from "../codex-hooks/pins.ts";
 import { ARMS, CLOSING } from "../delivery-route/pins.ts";
 
@@ -18,6 +19,7 @@ export const CHANGE8 = "wiki/plans/2026-12-05-weekly-stable-pre-run-change-8";
 export const CHANGE9 = "wiki/plans/2026-12-05-weekly-stable-pre-run-change-9";
 export const CHANGE10 = "wiki/plans/2026-12-06-weekly-stable-pre-run-change-10";
 export const CHANGE11 = "wiki/plans/2026-12-06-weekly-stable-pre-run-change-11";
+export const ASTRA_PREREG = "wiki/plans/2026-12-12-astra63-coding-and-review-prereg";
 
 // tasks.txt: 80 "run" lines in run order, then the three "pilot" lines. s390-tasks.txt: all 130 in run order, its first 80
 // the run lines. task-set-v2.json: 120 oracle-verified MultiLang bug tasks + 3 pilot tasks. task-set-v2-neon-20.json: frozen
@@ -27,6 +29,9 @@ export const TASKS = { file: PREREG + "/tasks.txt", sha256: "ea4f2f65f90a1f06f18
 export const S390_TASKS = { file: CHANGE1 + "/s390-tasks.txt", sha256: "09e92ddec3ac05c92414cc66b8bf88271e9f820ab55db811b17ceeeeb4abd79e", tasks: 130 } as const;
 export const V2_TASKS = { file: CHANGE9 + "/task-set-v2.json", sha256: "de85339f50f612d3d9131e9c9fb5bfef6329812694b78eb0e01a86e5c8f71c8a", tasks: 120, pilot: 3 } as const;
 export const V2_NEON_TASKS = { file: CHANGE11 + "/task-set-v2-neon-20.json", sha256: "ed2c90eae9a6a85b44b1d25488f791fd5e6f02ef0ba9e3b27e4ca33e410751de", tasks: 20, pilot: 3 } as const;
+export const V2_ASTRA_TASKS = { file: ASTRA_PREREG + "/task-set-v2-astra-40.json", sha256: "087f928f0ab46cc3b76b1f80fca22f57ab99773e65d690e1fafe1e86c530551e", tasks: 40, pilot: 3 } as const;
+export const ASTRA_TASK_SETUP = { file: "lanes/weekly-stable/astra-task-setup.Dockerfile", sha256: "39ec1a02b18bf5982afbfa00a43bd503b1df39f6f842cf128d52ff69de06a08e" } as const;
+export const ASTRA_CATALOG = { path: GPT63_ASTRA_LANEB_CATALOG_PATH, trialPath: GPT63_ASTRA_TRIAL_CATALOG_PATH, sha256: GPT63_ASTRA_CATALOG_SHA256 } as const;
 export const TASK_SET = { name: "swerebench-r3a4", record: "v1", area: "python-bugfix" } as const;
 
 export type TaskSetId = "v1" | "v2";
@@ -67,10 +72,12 @@ export const MODELS = {
   opus: { id: "claude-opus-5-5", host: "claude-code", route: "anthropic", providerPin: null, name: "Claude Opus 5.5 in Claude Code", cells: "cells.weekly.json", allowanceUsd: 3, effort: null, concurrent: 8, dir: "p", vmHoursPerSession: 0.05, rates: { candidate: 0.48, stable: 0.48, none: 0.31 } },
   sol: { id: "gpt-6.2-sol", host: "codex-cli", route: "openai", providerPin: null, name: "GPT-6.2 Sol in Codex CLI " + CODEX.version, cells: "cells.weekly-sol.json", allowanceUsd: 3, effort: "high", concurrent: 6, dir: "s", vmHoursPerSession: 0.035, rates: { candidate: 0.27, stable: 0.27, none: 0.24 } },
   neon: { id: "google/gemini-4-neon-20261118", host: "claude-code", route: "openrouter", providerPin: "google-vertex/global", name: "Gemini 4 Neon in Claude Code (OpenRouter google-vertex/global)", cells: "cells.weekly-neon.json", allowanceUsd: 5, effort: null, concurrent: 4, dir: "n", vmHoursPerSession: 0.05, rates: { candidate: 2.09, stable: 1.91, none: 2.07 } },
+  astra: { id: "gpt-6.3-astra", host: "codex-cli", route: "openai", providerPin: null, name: "GPT-6.3 Astra in Codex CLI " + CODEX.version, cells: "cells.weekly-astra.json", allowanceUsd: 4, effort: "high", concurrent: 6, dir: "a", vmHoursPerSession: 0.035, rates: { candidate: 1.12, stable: 1.12, none: 1.09 } },
 } as const;
 export type ModelKey = keyof typeof MODELS;
 export const MODEL_KEYS = Object.keys(MODELS) as ModelKey[];
 export const isModelKey = (x: string): x is ModelKey => Object.hasOwn(MODELS, x);
+export const isCodexModel = (m: ModelKey): m is "sol" | "astra" => MODELS[m].host === "codex-cli";
 /** Sol wing toggle: turned off by default in pre-run change 11 in favor of OpenRouter Gemini 4 Neon; set SOL_ENABLED=true in
  *  the environment (or pass sol=true to weekModels) to include Sol explicitly. Historical resolved weeks keep their own models. */
 export const SOL_ENABLED = false;
@@ -89,18 +96,28 @@ export function neonEnabled(env: Record<string, string | undefined> = process.en
   if (v === "false" || v === "0") return false;
   return NEON_ENABLED;
 }
-/** The models resolve writes into a new week: Opus, Sol when SOL_ENABLED=true, and Neon while NEON_ENABLED is on (default ["opus", "neon"]). */
-export const weekModels = (sol: boolean = solEnabled(), neon: boolean = neonEnabled()): ModelKey[] => [
+/** Opt-in GPT-6.3 Astra wing toggle: strictly off by default so live weekly-stable runs stay Opus+Neon ($1,145/wk);
+ *  set ASTRA_ENABLED=true (or pass astra=true to weekModels) to enable Astra explicitly. */
+export const ASTRA_ENABLED = false;
+export function astraEnabled(env: Record<string, string | undefined> = process.env): boolean {
+  const v = env.ASTRA_ENABLED?.trim().toLowerCase();
+  if (v === "true" || v === "1") return true;
+  if (v === "false" || v === "0") return false;
+  return ASTRA_ENABLED;
+}
+/** The models resolve writes into a new week: Opus, Sol when SOL_ENABLED=true, Neon while NEON_ENABLED is on, and Astra when ASTRA_ENABLED=true (default ["opus", "neon"]). */
+export const weekModels = (sol: boolean = solEnabled(), neon: boolean = neonEnabled(), astra: boolean = astraEnabled()): ModelKey[] => [
   "opus",
   ...(sol ? (["sol"] as const) : []),
   ...(neon ? (["neon"] as const) : []),
+  ...(astra ? (["astra"] as const) : []),
 ];
 const CC_TAIL = ARMS.none.spec.slice("none".length);
 const CX_TAIL = ":strip_snapshot=true:closing_line=" + CLOSING.key;
-export const labelOf = (m: ModelKey, a: WeeklyArm) => (m === "sol" ? "cx-" + a : m === "neon" ? "neon-" + a : a);
-/** The arm tar basename a model's arm uses: Opus and Neon share the Claude Code arm tars; Sol uses cx-*. */
-export const tarNameOf = (m: ModelKey, a: WeeklyArm) => (m === "sol" ? labelOf("sol", a) : a);
-/** A label's model and arm: cx-<arm> is Sol's, neon-<arm> is Neon's, a bare arm Opus's; null for any other label. */
+export const labelOf = (m: ModelKey, a: WeeklyArm) => (m === "sol" ? "cx-" + a : m === "neon" ? "neon-" + a : m === "astra" ? "astra-" + a : a);
+/** The arm tar basename a model's arm uses: Opus and Neon share Claude Code arm tars; Sol and Astra share Codex cx-* arm tars. */
+export const tarNameOf = (m: ModelKey, a: WeeklyArm) => (isCodexModel(m) ? "cx-" + a : a);
+/** A label's model and arm: cx-<arm> is Sol's, neon-<arm> is Neon's, astra-<arm> is Astra's, a bare arm Opus's; null for any other label. */
 export function armOfLabel(label: string): { model: ModelKey; arm: WeeklyArm } | null {
   if (label.startsWith("cx-")) {
     const arm = label.slice(3);
@@ -110,18 +127,24 @@ export function armOfLabel(label: string): { model: ModelKey; arm: WeeklyArm } |
     const arm = label.slice(5);
     return isWeeklyArm(arm) ? { model: "neon", arm } : null;
   }
+  if (label.startsWith("astra-")) {
+    const arm = label.slice(6);
+    return isWeeklyArm(arm) ? { model: "astra", arm } : null;
+  }
   return isWeeklyArm(label) ? { model: "opus", arm: label } : null;
 }
-/** The launcher's arm spec. Opus: B1's tail as before. Sol: B2's Codex tail, the gstack arms in gstack's unattended session
- *  kind. Neon: neon-<arm> reusing Claude Code's tar=<arm> with B1's Claude Code tail. */
+/** The launcher's arm spec. Opus: B1's tail as before. Sol: B2's Codex tail, gstack arms unattended.
+ *  Neon: neon-<arm> reusing Claude Code's tar=<arm>. Astra: astra-<arm> reusing Codex's tar=cx-<arm>, gstack arms unattended. */
 export const specOf = (m: ModelKey, a: WeeklyArm): string =>
   m === "opus"
     ? (a === "none" ? ARMS.none.spec : a + ":tar=" + a + CC_TAIL)
     : m === "neon"
       ? labelOf("neon", a) + ":tar=" + a + CC_TAIL
-      : labelOf("sol", a) + (a === "none" ? "" : ":session_kind=unattended") + CX_TAIL;
+      : m === "astra"
+        ? labelOf("astra", a) + ":tar=" + tarNameOf("astra", a) + (a === "none" ? "" : ":session_kind=unattended") + CX_TAIL
+        : labelOf("sol", a) + (a === "none" ? "" : ":session_kind=unattended") + CX_TAIL;
 export const labelsOf = (m: ModelKey) => WEEKLY_ARM_NAMES.map((a) => labelOf(m, a));
-export const noneTarOf = (m: ModelKey) => (m === "sol" ? CX_NONE_TAR_SHA256 : NONE_TAR_SHA256);
+export const noneTarOf = (m: ModelKey) => (isCodexModel(m) ? CX_NONE_TAR_SHA256 : NONE_TAR_SHA256);
 
 export const SOL_LINE = "gpt-6.2-sol not run: it joins once its own pilot passes and a dated change switches it on (pre-run change 6)";
 
@@ -153,30 +176,33 @@ export const WEEK_CAPS = {
   opus: { model: 535, ubicloud: 75, meter: 35 },
   sol: { model: 320, ubicloud: 35, meter: 20 },
   neon: { model: 465, ubicloud: 15, meter: 20 },
+  astra: { model: 450, ubicloud: 25, meter: 20 },
 } as const;
 export const wingPaid = (m: ModelKey) => WEEK_CAPS[m].model + WEEK_CAPS[m].ubicloud;
 export const weekStop = (models: readonly ModelKey[]) => models.reduce((x, m) => x + wingPaid(m) + WEEK_CAPS[m].meter, 0);
-export const PART_CAPS = { opus: [204, 203, 203], sol: [119, 118, 118], neon: [480] } as const;
+export const PART_CAPS = { opus: [204, 203, 203], sol: [119, 118, 118], neon: [480], astra: [475] } as const;
 export const partsOf = (m: ModelKey) => PART_CAPS[m].length;
 export const PILOT = { item: "weekly-pilot", capUsd: 20, concurrent: 2, settleCaps: { candidate: 5, stable: 5, none: 3.5 } } as const;
 export const SOL_PILOT = { item: "weekly-pilot-sol", capUsd: 20, concurrent: 2, settleCaps: { candidate: 3, stable: 3, none: 2 } } as const;
 export const NEON_PILOT = { item: "weekly-pilot-neon", capUsd: 35, concurrent: 2, settleCaps: { candidate: 9, stable: 9, none: 9 } } as const;
-export const PILOTS = { opus: PILOT, sol: SOL_PILOT, neon: NEON_PILOT } as const;
-export const WEEK_ITEM = /^ws-(\d{4}-\d{2}-\d{2})(-r[1-9]\d*)?-(sol-|neon-)?([1-3])$/;
-export const isPilot = (x: string) => x === PILOT.item || x === SOL_PILOT.item || x === NEON_PILOT.item;
+export const ASTRA_PILOT = { item: "weekly-pilot-astra", capUsd: 25, concurrent: 2, settleCaps: { candidate: 6, stable: 6, none: 6 } } as const;
+export const PILOTS = { opus: PILOT, sol: SOL_PILOT, neon: NEON_PILOT, astra: ASTRA_PILOT } as const;
+export const WEEK_ITEM = /^ws-(\d{4}-\d{2}-\d{2})(-r[1-9]\d*)?-(sol-|neon-|astra-)?([1-3])$/;
+export const isPilot = (x: string) => x === PILOT.item || x === SOL_PILOT.item || x === NEON_PILOT.item || x === ASTRA_PILOT.item;
 export function isItem(x: string): boolean {
   if (isPilot(x)) return true;
   const match = WEEK_ITEM.exec(x);
   if (!match) return false;
-  const model: ModelKey = match[3] === "sol-" ? "sol" : match[3] === "neon-" ? "neon" : "opus";
+  const model: ModelKey = match[3] === "sol-" ? "sol" : match[3] === "neon-" ? "neon" : match[3] === "astra-" ? "astra" : "opus";
   return Number(match[4]) <= partsOf(model);
 }
-/** The model an item runs: a Sol pilot or ws-...-sol-<k> is Sol's, a Neon pilot or ws-...-neon-<k> is Neon's, else Opus's. */
+/** The model an item runs: a Sol pilot or ws-...-sol-<k> is Sol's, Neon's or Astra's similarly, else Opus's. */
 export function modelOfItem(x: string): ModelKey {
   if (x === SOL_PILOT.item) return "sol";
   if (x === NEON_PILOT.item) return "neon";
+  if (x === ASTRA_PILOT.item) return "astra";
   const wing = WEEK_ITEM.exec(x)?.[3];
-  return wing === "sol-" ? "sol" : wing === "neon-" ? "neon" : "opus";
+  return wing === "sol-" ? "sol" : wing === "neon-" ? "neon" : wing === "astra-" ? "astra" : "opus";
 }
 
 export const WEEKLY = {

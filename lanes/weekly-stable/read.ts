@@ -35,7 +35,7 @@ import { codexTranscript, detectB2 } from "../test-first/scorer.ts";
 import { codexGstackLoads, codexListed, meteredEfforts, SKILL_LINES } from "../test-first/table.ts";
 import type { SkillSwitch } from "./arms.ts";
 import { setOwedReruns, type TaskSetSpec } from "./plan.ts";
-import { armOfLabel, CODEX, GSTACK_ARMS, labelOf, MODELS, PILOTS, RECORD, S390, SOL_LINE, TASK_SET, WEEKLY, WEEKLY_ARM_NAMES, WEEKLY_ARMS, WEEKLY_CLAUDE_AGENT, WEEKLY_CODEX_AGENT, type GstackArm, type ModelKey, type WeeklyArm } from "./pins.ts";
+import { armOfLabel, CODEX, GSTACK_ARMS, isCodexModel, labelOf, MODELS, PILOTS, RECORD, S390, SOL_LINE, TASK_SET, WEEKLY, WEEKLY_ARM_NAMES, WEEKLY_ARMS, WEEKLY_CLAUDE_AGENT, WEEKLY_CODEX_AGENT, type GstackArm, type ModelKey, type WeeklyArm } from "./pins.ts";
 
 // ---- Session rows: B1's row shape, plus when the session opened, the arm tar it ran, and exposure.
 export type WeeklyRow = Omit<B1Row, "arm"> & {
@@ -116,7 +116,7 @@ export function codexWeeklyRow(dir: string, ctx: WeeklyRowCtx): WeeklyRow | null
   const config = readJson(join(dir, "config.json"));
   if (!config || !CODEX_AGENT_NAMES.has(String(config.agent?.name ?? ""))) return null;
   const result = readJson(join(dir, "result.json")), kwargs = config.agent.kwargs ?? {}, a = armOfLabel(String(kwargs.arm ?? ""));
-  if (!a || a.model !== "sol") throw new Error("E_USAGE weekly table: " + dir + " has arm " + JSON.stringify(kwargs.arm) + ", not one of " + WEEKLY_ARM_NAMES.map((x) => labelOf("sol", x)).join(", "));
+  if (!a || !isCodexModel(a.model)) throw new Error("E_USAGE weekly table: " + dir + " has arm " + JSON.stringify(kwargs.arm) + ", not one of " + [...WEEKLY_ARM_NAMES.map((x) => labelOf("sol", x)), ...WEEKLY_ARM_NAMES.map((x) => labelOf("astra", x))].join(", "));
   const task = String(config.task?.path ?? result?.task_name ?? "").split("/").filter(Boolean).at(-1) ?? "?";
   const trial = String(result?.trial_name ?? dir.split("/").filter(Boolean).at(-1)), rows = ctx.sessions.get(trial) ?? [], last: any = rows.at(-1);
   const ev = join(dir, "evaluator"), summary = readJson(join(ev, "laneb-summary.json")), patchFile = join(dir, "artifacts", "logs", "artifacts", "model.patch"), patch = existsSync(patchFile) ? readFileSync(patchFile, "utf8") : "";
@@ -125,7 +125,7 @@ export function codexWeeklyRow(dir: string, ctx: WeeklyRowCtx): WeeklyRow | null
   const root = threads.find((t) => rootId !== null && t.id === rootId) ?? (rootId === null ? threads.find((t) => t.parent === null) ?? null : null);
   const exc = result?.exception_info?.exception_type ?? null, rewards = result?.verifier_result?.rewards, keys = rewards && typeof rewards === "object" ? Object.keys(rewards) : [];
   const responded = (last ? (last.ok_responses ?? 0) > 0 : (summary?.session?.ok_responses ?? 0) > 0) || exc === "WeeklyPatchExportError";
-  const efforts = [...new Set(threads.flatMap((t) => t.efforts))], metered = [...(ctx.metered?.get(trial) ?? [])].sort(), M = MODELS.sol, wantEffort = ctx.expectedEffort ?? M.effort;
+  const efforts = [...new Set(threads.flatMap((t) => t.efforts))], metered = [...(ctx.metered?.get(trial) ?? [])].sort(), M = MODELS[a.model], wantEffort = a.model === "sol" ? (ctx.expectedEffort ?? M.effort) : M.effort;
   const v = keys.includes("reward") ? rewards.reward : keys.length === 1 ? rewards[keys[0]!] : undefined, raw = typeof v === "number" ? v : typeof v === "string" && v.trim() !== "" ? Number(v) : NaN;
   const reward = result && Number.isFinite(raw) ? raw : null, allowance = (last?.refused_budget ?? 0) > 0, time = exc === "AgentTimeoutError";
   const patchErr = patchExportFailed(summary);
@@ -157,7 +157,7 @@ export function codexWeeklyRow(dir: string, ctx: WeeklyRowCtx): WeeklyRow | null
     tokens: usage ? ["input_tokens", "cache_creation_input_tokens", "cache_creation_1h_input_tokens", "cache_read_input_tokens", "output_tokens"].reduce((x, k) => x + (Number(usage[k]) || 0), 0) : null,
     steps_seen: null, skill_loads: calls.length, safety_stop: codexSafety(existsSync(join(ev, "codex-events.jsonl")) ? readFileSync(join(ev, "codex-events.jsonl"), "utf8") : ""),
     audit_hits: Array.from({ length: audit }, (_, i) => "codex read audit call " + (i + 1)), detect: c ? detectB2(c.recs, patch, c.cwd ?? "/testbed") : (null as unknown as B1Row["detect"]),
-    wing: "sol", label: labelOf("sol", a.arm),
+    wing: a.model, label: labelOf(a.model, a.arm),
     responded: outcome !== "cap_stop" && responded, opened_at: rows[0]?.opened_at ?? null, tar_sha256: armEvent(dir, "codex-agent-events.jsonl"),
     listing: listed === null ? null : listed.includes("gstack"), listed: listed === null ? null : listed.length,
     hook_events: hook === null ? null : hook.event === null ? 0 : hook.lines, routed: hook === null ? null : hook.named,
@@ -307,8 +307,8 @@ export function owed(runs: { part: string; dir: string }[], expectedEffort?: str
 }
 setOwedReruns(owed);
 
-/** A row's model: its wing; a row with none is inferred from its model id (Sol, Neon, else Opus). */
-export const wingOf = (r: { wing?: ModelKey; model?: string }): ModelKey => r.wing ?? (r.model === MODELS.sol.id ? "sol" : r.model === MODELS.neon.id ? "neon" : "opus");
+/** A row's model: its wing; a row with none is inferred from its model id (Sol, Neon, Astra, else Opus). */
+export const wingOf = (r: { wing?: ModelKey; model?: string }): ModelKey => r.wing ?? (r.model === MODELS.sol.id ? "sol" : r.model === MODELS.neon.id ? "neon" : r.model === MODELS.astra.id ? "astra" : "opus");
 /** One model's rows. */
 export const ofModel = (rows: WeeklyRow[], m: ModelKey) => rows.filter((r) => wingOf(r) === m);
 
@@ -418,15 +418,17 @@ export function reading(w: WeekInput) {
   if (torn) why.push("a proxy request log is torn, so " + torn + " session" + (torn === 1 ? "'s" : "s'") + " metered efforts can't be checked");
   const capStop = rows.some((r) => r.outcome === "cap_stop");
   if (capStop) why.push("a ledger item hit a cap stop");
-  const gradedSol = model === "sol" ? rows.filter((r) => r.outcome === "graded") : [];
-  const effs = [...new Set(gradedSol.filter((r) => r.effort).map((r) => r.effort!))];
-  const missingEff = gradedSol.filter((r) => !r.effort).length;
-  if (model === "sol" && w.expectedEffort && w.expectedEffort !== "low" && missingEff > 0) {
-    why.push(missingEff + " graded Sol session" + (missingEff === 1 ? " is" : "s are") + " missing a verified effort field for effort " + w.expectedEffort);
+  const codexWing = isCodexModel(model), wingName = model === "astra" ? "Astra" : "Sol";
+  const gradedCodex = codexWing ? rows.filter((r) => r.outcome === "graded") : [];
+  const effs = [...new Set(gradedCodex.filter((r) => r.effort).map((r) => r.effort!))];
+  const missingEff = gradedCodex.filter((r) => !r.effort).length;
+  const expectedCodexEff = codexWing ? (w.expectedEffort ?? (model === "astra" ? MODELS.astra.effort : undefined)) : undefined;
+  if (codexWing && expectedCodexEff && (model === "astra" || expectedCodexEff !== "low") && missingEff > 0) {
+    why.push(missingEff + " graded " + wingName + " session" + (missingEff === 1 ? " is" : "s are") + " missing a verified effort field for effort " + expectedCodexEff);
   }
-  if (model === "sol" && effs.length > 1) why.push("Sol sessions mixed reasoning efforts (" + effs.join(", ") + ")");
-  else if (model === "sol" && w.expectedEffort && effs.length === 1 && effs[0] !== w.expectedEffort) why.push("Sol sessions ran at effort " + effs[0] + ", not " + w.expectedEffort);
-  const effort = model === "sol" ? (effs[0] ?? w.expectedEffort ?? MODELS.sol.effort) : MODELS[model].effort;
+  if (codexWing && effs.length > 1) why.push(wingName + " sessions mixed reasoning efforts (" + effs.join(", ") + ")");
+  else if (codexWing && expectedCodexEff && effs.length === 1 && effs[0] !== expectedCodexEff) why.push(wingName + " sessions ran at effort " + effs[0] + ", not " + expectedCodexEff);
+  const effort = codexWing ? (effs[0] ?? expectedCodexEff ?? MODELS[model].effort) : MODELS[model].effort;
   const totalKept = w.run.filter((t) => !w.dropped.includes(t)).length;
   const share = totalKept ? kept.length / totalKept : 1;
   const ungraded = Object.fromEntries(WEEKLY_ARM_NAMES.map((a) => [a, kept.reduce((x, t) => x + Math.max(0, WEEKLY_ARMS[a].sessions - gradedOf(rows, t, a).length), 0)])) as Record<WeeklyArm, number>;

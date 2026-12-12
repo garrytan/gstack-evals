@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "bin": "/opt/codex-0.170.0/bin/codex",
+  "arms": {
+    "astra-review": {
+      "effort": "high",
+      "hook_trust": true,
+      "settings": {
+        "features.sleep_tool": false,
+        "model_catalog_json": "/opt/codex-0.170.0/model_catalog_gpt63.json"
+      },
+      "gstack_config": {
+        "auto_escalate": "off",
+        "telemetry": "off"
+      },
+      "switches": [
+        "skill_routing",
+        "skill_contracts",
+        "auto_escalate"
+      ],
+      "install": "PATH=/opt/codex-0.170.0/bin:$PATH ./setup --host codex --no-browser -q",
+      "told_prefix": "$review Report findings only; do not make Fix-First edits. Writes to gstack's own state (its learnings, timeline and review log) are allowed. If a stop hook blocks your reply, end your next reply again with the complete fenced json block."
+    },
+    "astra-none": {
+      "effort": "high",
+      "hook_trust": false,
+      "settings": {
+        "features.sleep_tool": false,
+        "model_catalog_json": "/opt/codex-0.170.0/model_catalog_gpt63.json"
+      },
+      "gstack_config": {},
+      "switches": [],
+      "install": null,
+      "told_prefix": null
+    }
+  }
+}

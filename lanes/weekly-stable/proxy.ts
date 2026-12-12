@@ -36,6 +36,7 @@ export function weeklyProxyConfig(model?: ModelKey, atIso: string = new Date().t
   const opus = requirePrice("anthropic:" + MODELS.opus.id, atIso);
   const sol = requirePrice("openai:" + MODELS.sol.id, atIso);
   const neon = requirePrice("openrouter:" + MODELS.neon.id, atIso);
+  const astra = requirePrice("openai:" + MODELS.astra.id, atIso);
 
   const allModels: Record<ModelKey, [string, ModelCfg]> = {
     opus: [MODELS.opus.id, {
@@ -63,9 +64,17 @@ export function weeklyProxyConfig(model?: ModelKey, atIso: string = new Date().t
         provider: openRouterRouting(neon),
       },
     }],
+    astra: [MODELS.astra.id, {
+      route: "openai",
+      upstream_model: MODELS.astra.id,
+      bound_bytes_per_token: 3,
+      output_cap_tokens: 32000,
+      price_per_mtok: toProxyPrice(astra, false),
+      ...(astra.long ? { long_prompt: { over_tokens: astra.long.above_input_tokens, price_per_mtok: toProxyPrice(astra.long, false) } } : {}),
+    }],
   };
 
-  const keys: ModelKey[] = model ? [model] : ["opus", "sol", "neon"];
+  const keys: ModelKey[] = model ? [model] : ["opus", "sol", "neon", "astra"];
   const models: Record<string, ModelCfg> = {};
   const routes: Record<string, RouteCfg> = {};
   for (const k of keys) {

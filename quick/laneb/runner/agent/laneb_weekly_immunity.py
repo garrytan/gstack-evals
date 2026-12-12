@@ -21,12 +21,46 @@ AUTO_ESCALATE_VALUE = "off"
 WEEKLY_CLAUDE_AGENT_NAME = "laneb-weekly-claude"
 WEEKLY_CODEX_AGENT_NAME = "laneb-weekly-codex"
 
-NONE_ARMS = frozenset({"none", "cx-none", "neon-none"})
+NONE_ARMS = frozenset({"none", "cx-none", "neon-none", "astra-none"})
+ASTRA_CATALOG_PATH = "/opt/laneb/codex/model_catalog_gpt63.json"
+ASTRA_CATALOG_SHA256 = "a64e3645672373de2b318cabd492e605465144df07086d5a1a305e5c1d187c79"
 
 
 def is_gstack_arm(arm: str) -> bool:
-    """True for every weekly gstack arm (candidate/stable across Opus, Sol, and Neon); False for plain none arms."""
+    """True for every weekly gstack arm (candidate/stable across Opus, Sol, Neon, and Astra); False for plain none arms."""
     return arm not in NONE_ARMS
+
+
+def codex_catalog_path_from_argv(argv: list[str]) -> str | None:
+    """Extracts the decoded model_catalog_json path from a Codex CLI -c argv list, or None if absent."""
+    for i, tok in enumerate(argv):
+        if tok == "-c" and i + 1 < len(argv):
+            kv = argv[i + 1]
+            if kv.startswith("model_catalog_json="):
+                raw = kv.split("=", 1)[1]
+                try:
+                    val = json.loads(raw)
+                except ValueError as e:
+                    raise ValueError(f"invalid model_catalog_json value in codex_argv: {raw!r}") from e
+                if not isinstance(val, str) or not val.startswith("/") or len(val) < 2:
+                    raise ValueError(f"model_catalog_json must be an absolute path, got {val!r}")
+                return val
+    return None
+
+
+def codex_catalog_verify_script(path: str, expected_sha256: str | None = None) -> str:
+    """Container shell command that fail-closed verifies model_catalog_json exists as a regular file and matches expected_sha256 when pinned."""
+    q_path = shlex.quote(path)
+    check_sha = ""
+    if expected_sha256 is not None:
+        q_sum = shlex.quote(f"{expected_sha256}  {path}")
+        check_sha = f"printf '%s\\n' {q_sum} | sha256sum -c - >/dev/null; "
+    return (
+        "set -eu; "
+        f"if [ ! -f {q_path} ] || [ -h {q_path} ]; then echo 'missing regular model_catalog_json' >&2; exit 2; fi; "
+        f"{check_sha}"
+        f"test -s {q_path}"
+    )
 
 
 def enforce_eval_subject_env(env: dict[str, str]) -> dict[str, str]:

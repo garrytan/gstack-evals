@@ -27,6 +27,8 @@ from laneb_agent import LanebInfraError
 from laneb_b2_codex import LanebB2CodexAgent
 from laneb_hooks import STRIP_SNAPSHOT, LanebHooksAgent
 from laneb_weekly_immunity import (
+    ASTRA_CATALOG_PATH,
+    ASTRA_CATALOG_SHA256,
     AUTO_ESCALATE_ENV,
     AUTO_ESCALATE_SETTING,
     AUTO_ESCALATE_VALUE,
@@ -35,6 +37,8 @@ from laneb_weekly_immunity import (
     WEEKLY_CODEX_AGENT_NAME,
     WeeklyPatchExportError,
     auto_escalate_off_script,
+    codex_catalog_path_from_argv,
+    codex_catalog_verify_script,
     enforce_eval_subject_env,
     is_gstack_arm,
     patch_export_failure,
@@ -390,11 +394,19 @@ class LanebWeeklyCodexAgent(LanebB2CodexAgent):
             raise WeeklyPatchExportError(f"patch export failed: {patch_err}")
 
     def _run_codex(self, container: str, prompt: str, token: str, evdir: Path, log) -> dict:
-        # Validate codex_env before any exec runs so a non-"1" GSTACK_EVAL_SUBJECT override fails fast.
+        # Validate codex_env and any model_catalog_json override before any exec runs so missing/tampered files fail closed.
         weekly_codex_plain_env(self.options.codex_env, "__SESSION_TOKEN__", self.options.codex_home)
+        catalog_path = codex_catalog_path_from_argv(self.options.codex_argv)
+        if catalog_path is not None:
+            want_sha = ASTRA_CATALOG_SHA256 if catalog_path == ASTRA_CATALOG_PATH else None
+            res = self._exec(container, codex_catalog_verify_script(catalog_path, want_sha), timeout=laneb_agent.PROBE_TIMEOUT_S)
+            if res.returncode != 0:
+                err = (res.stderr or b"").decode(errors="replace").strip()[:300]
+                raise LanebInfraError(f"arm {self.options.arm}: model_catalog_json verification failed for {catalog_path}: {err}")
         log({
             "event": "eval_subject",
             EVAL_SUBJECT_ENV: "1",
             AUTO_ESCALATE_SETTING: AUTO_ESCALATE_VALUE if is_gstack_arm(self.options.arm) else "none",
+            **({"model_catalog_json": catalog_path} if catalog_path else {}),
         })
         return super()._run_codex(container, prompt, token, evdir, log)

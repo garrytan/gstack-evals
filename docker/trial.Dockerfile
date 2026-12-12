@@ -40,6 +40,9 @@ RUN mkdir -p /opt/codex-0.170.0 \
  && echo "880819aab735adcf16f36cd628940b9f1e652a36c01d10a5d32f83cc84902971  /opt/codex-0.170.0/bin/codex" | sha256sum -c - \
  && /opt/codex-0.170.0/bin/codex --version \
  && test "$(/opt/codex-0.170.0/bin/codex --version)" = "codex-cli 0.170.0" \
- && /opt/codex-0.170.0/bin/codex-code-mode-host --help >/dev/null
+ && /opt/codex-0.170.0/bin/codex-code-mode-host --help >/dev/null \
+ && /opt/codex-0.170.0/bin/codex debug models \
+    | bun -e 'const d = JSON.parse(await Bun.stdin.text()); const b = d.models.find((m: any) => m.slug === "gpt-6.2-astra"); if (!b) throw new Error("missing gpt-6.2-astra"); await Bun.write("/opt/codex-0.170.0/model_catalog_gpt63.json", JSON.stringify({ models: [{ ...b, slug: "gpt-6.3-astra", display_name: "GPT-6.3-Astra" }, ...d.models] }, null, 2) + "\n");' \
+ && echo "a64e3645672373de2b318cabd492e605465144df07086d5a1a305e5c1d187c79  /opt/codex-0.170.0/model_catalog_gpt63.json" | sha256sum -c -
 ENV HOME=/home/agent LANG=C.UTF-8
 WORKDIR /work

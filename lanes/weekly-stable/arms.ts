@@ -12,7 +12,7 @@ import { normalizePromptInput, skillsListed } from "../codex-hooks/r/arms.ts";
 import { TAR_ARGS } from "../delivery-route/arms.ts";
 import { settingsHooks } from "../delivery-route/b1d.ts";
 import { sha256 } from "../delivery-route/pins.ts";
-import { CODEX, CX_NONE_TAR_SHA256, GSTACK, GSTACK_ARMS, labelOf, NONE_TAR_SHA256, REPO, specOf, tarNameOf, WEEKLY, WEEKLY_ARM_NAMES, type GstackArm, type ModelKey, type WeeklyArm } from "./pins.ts";
+import { CODEX, CX_NONE_TAR_SHA256, GSTACK, GSTACK_ARMS, isCodexModel, labelOf, NONE_TAR_SHA256, REPO, specOf, tarNameOf, WEEKLY, WEEKLY_ARM_NAMES, type GstackArm, type ModelKey, type WeeklyArm } from "./pins.ts";
 
 const pinErr = (m: string): never => { throw new Error("E_WEEKLY_PIN " + m); };
 export const ARMS_DIR = () => process.env[WEEKLY.armsDirEnv] ?? join(process.env.HOME ?? "", ".capy/work/weekly/arms");
@@ -130,7 +130,7 @@ export function skillRoutingOf(model: ModelKey, manifests = manifestDir()): Reco
  *  from their built trees). Sol: cx-none copied from B2, cx-candidate and cx-stable from build-codex.sh's outputs. */
 export function writeManifests(out: string, shas: Record<GstackArm, string>, model: ModelKey = "opus"): string[] {
   mkdirSync(manifestDir(), { recursive: true });
-  if (model === "sol") {
+  if (isCodexModel(model)) {
     cpSync(B2_CX_NONE(), join(manifestDir(), "cx-none.json"));
     return GSTACK_ARMS.map((a) => {
       const m = codexManifestOf(out, a, shas[a]);
@@ -194,7 +194,7 @@ function codexArmsCheck(out: string, shas: Record<GstackArm, string>): { pass: b
 /** A model's arms check. Opus and Neon share Claude Code's manifests and tars (none's manifest B1's byte for byte, each
  *  gstack arm's tar.gz unpacking to its manifest's tar at the week's sha with its tree's checks passing). Sol: codexArmsCheck. */
 export function armsCheck(out: string, shas: Record<GstackArm, string>, model: ModelKey = "opus"): { pass: boolean; lines: string[] } {
-  if (model === "sol") return codexArmsCheck(out, shas);
+  if (isCodexModel(model)) return codexArmsCheck(out, shas);
   const lines: string[] = [], problems: string[] = [], m = (a: string) => join(manifestDir(), a + ".json");
   if (!existsSync(m("none")) || !readFileSync(m("none")).equals(readFileSync(B1_NONE()))) problems.push(WEEKLY.armManifests + "/none.json is not arms/manifests/b1/none.json byte for byte");
   else if (JSON.parse(readFileSync(m("none"), "utf8")).tar?.sha256 !== NONE_TAR_SHA256) problems.push("none's manifest does not pin B1's tar " + NONE_TAR_SHA256);

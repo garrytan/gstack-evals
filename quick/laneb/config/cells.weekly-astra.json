@@ -1,0 +1,20 @@
+{
+  "note": "Cells for the opt-in weekly GPT-6.3 Astra wing (lanes/weekly-stable, ASTRA_ENABLED=false by default): gpt-6.3-astra in Codex CLI 0.170.0 with baked model_catalog_gpt63.json override through Lane B's metering proxy on the OpenAI Responses API, at reasoning effort high, reserved in the item's ledger before each session at a $4 allowance. pins.ts MODELS.astra.allowanceUsd must equal session_cap_usd here. max_output_tokens is a Claude Code setting the Codex agent does not take; the weekly prepare step drops it from the agent kwargs, and the proxy writes the model's output_cap_tokens on a Responses request that sends none.",
+  "models": [
+    {
+      "id": "gpt-6.3-astra",
+      "harbor_model": "openai/gpt-6.3-astra",
+      "session_cap_usd": 4
+    }
+  ],
+  "codex": {
+    "version": "0.170.0",
+    "tarball_sha256": "67c4bccce8e6c3a2b9ae0e586750e0efac7e0b8cd85e6b4734ad474317d2cc32",
+    "binary_sha256": "880819aab735adcf16f36cd628940b9f1e652a36c01d10a5d32f83cc84902971",
+    "model_catalog_json": "/opt/laneb/codex/model_catalog_gpt63.json",
+    "model_catalog_sha256": "a64e3645672373de2b318cabd492e605465144df07086d5a1a305e5c1d187c79"
+  },
+  "effort": "high",
+  "max_output_tokens": 32000,
+  "verifier_timeout_multiplier": 2
+}
