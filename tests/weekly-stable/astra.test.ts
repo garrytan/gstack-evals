@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { GPT63_ASTRA_CATALOG_SHA256, GPT63_ASTRA_LANEB_CATALOG_PATH } from "../../src/adapters/codex/driver.ts";
 import { priceAt } from "../../src/runner/pricing/prices.ts";
-import { paidGate, tableGate, type WeekFile } from "../../lanes/weekly-stable/cli.ts";
+import { paidGate, resultsCheck, tableGate, type WeekFile } from "../../lanes/weekly-stable/cli.ts";
 import {
   armOfLabel,
   ASTRA_CATALOG,
@@ -39,6 +39,7 @@ import {
   dirOf,
   guard,
   itemsOf,
+  loadTaskSetFile,
   partNameOf,
   pinnedV2AstraTaskSet,
   pinnedV2NeonTaskSet,
@@ -52,7 +53,7 @@ import {
 } from "../../lanes/weekly-stable/plan.ts";
 import { codexAgent, weeklyCodexSession, weeklyRun } from "../../lanes/weekly-stable/prepare-run.ts";
 import { weeklyProxyConfig } from "../../lanes/weekly-stable/proxy.ts";
-import { codexWeeklyRow, look, ofModel, pilotCheck, reading, resultsMarkdown, smokeCheck, weekRecord, wingOf, type WeeklyRow } from "../../lanes/weekly-stable/read.ts";
+import { codexWeeklyRow, look, ofModel, pilotCheck, reading, recomputedHold, resultsMarkdown, smokeCheck, weekRecord, wingOf, type WeeklyRow } from "../../lanes/weekly-stable/read.ts";
 import { treesOf } from "../../lanes/weekly-stable/arms.ts";
 
 const REPO = resolve(import.meta.dir, "../..");
@@ -77,12 +78,13 @@ describe("opt-in GPT-6.3 Astra weekly-stable wing (ASTRA_ENABLED=false default)"
 
     expect(weekModels()).toEqual(["opus", "neon"]);
     expect(weekStop(weekModels())).toBe(1145);
-    expect(weekStop(["astra"])).toBe(406);
-    expect(weekStop(["astra"]) + 250).toBe(656);
+    expect(weekStop(["astra"])).toBe(386);
+    expect(weekStop(["astra"]) + ASTRA_PILOT.capUsd).toBe(406);
+    expect(weekStop(["astra"]) + ASTRA_PILOT.capUsd + 250).toBe(656);
     expect(weekModels(false, true, true)).toEqual(["opus", "neon", "astra"]);
-    expect(weekStop(weekModels(false, true, true))).toBe(1551);
+    expect(weekStop(weekModels(false, true, true))).toBe(1531);
     expect(weekModels(false, false, true)).toEqual(["opus", "astra"]);
-    expect(weekStop(weekModels(false, false, true))).toBe(1051);
+    expect(weekStop(weekModels(false, false, true))).toBe(1031);
   });
 
   test("pins, cells config, non-frozen task-setup Dockerfile, and proxy config match canonical GPT-6.3 Astra values", () => {
@@ -170,10 +172,10 @@ describe("opt-in GPT-6.3 Astra weekly-stable wing (ASTRA_ENABLED=false default)"
     expect(modelOfItem(ASTRA_PILOT.item)).toBe("astra");
     expect(dirOf(items[0]!)).toBe("a1");
     expect(baseOf(items[0]!)).toBe(base);
-    expect(capOf(items[0]!)).toBe(386);
-    expect(capOf(items[0]!) + WEEK_CAPS.astra.meter).toBe(406);
+    expect(capOf(items[0]!)).toBe(366);
+    expect(capOf(items[0]!) + ASTRA_PILOT.capUsd + WEEK_CAPS.astra.meter).toBe(406);
     expect(PART_CAPS.astra.reduce((a, b) => a + b, 0)).toBe(wingPaid("astra"));
-    expect(WEEK_CAPS.astra).toEqual({ model: 368, ubicloud: 18, meter: 20 });
+    expect(WEEK_CAPS.astra).toEqual({ model: 348, ubicloud: 18, meter: 20 });
     expect([concurrentOf(items[0]!), concurrentOf(ASTRA_PILOT.item)]).toEqual([6, 2]);
 
     expect(labelsOf("astra")).toEqual(["astra-candidate", "astra-none"]);
@@ -201,6 +203,22 @@ describe("opt-in GPT-6.3 Astra weekly-stable wing (ASTRA_ENABLED=false default)"
     const pilotRows = readFileSync(ledgerPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
     const gPilot = guard(ASTRA_PILOT.item, { [ASTRA_PILOT.item]: pilotRows }, { [ASTRA_PILOT.item]: { parts: pilotParts, finished: [] } }, 0);
     expect(gPilot.ok).toBe(true);
+    // Combined Astra paid cap ($366 weekly item + $20 standalone pilot = $386 + $20 meter = $406 hard cap)
+    const weekLedgerPath = join(ledgerDir, "week-astra.jsonl");
+    approve(weekLedgerPath, items[0]!, capOf(items[0]!), "test");
+    const weekRows = readFileSync(weekLedgerPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    const gWeekWithPilot = guard(items[0]!, { [items[0]!]: weekRows, [ASTRA_PILOT.item]: pilotRows }, { [items[0]!]: { parts, finished: [] } }, 15, undefined, ["astra"]);
+    expect(gWeekWithPilot.ok).toBe(true);
+    // Overshooting the $406 combined cap (e.g. $75 meter on top of $315.51 + $20 pilot = $410.51 > $406) fails closed
+    const gWeekOver = guard(items[0]!, { [items[0]!]: weekRows, [ASTRA_PILOT.item]: pilotRows }, { [items[0]!]: { parts, finished: [] } }, 75, undefined, ["astra"]);
+    expect(gWeekOver.ok).toBe(false);
+    expect(gWeekOver.why.join(" ")).toContain("week stop");
+
+    // Custom Astra task-set without explicit max_ungraded computes none budget for 3 sessions/task (not 1) and stable=0
+    const customSlice = join(ledgerDir, "custom-astra.json");
+    writeFileSync(customSlice, JSON.stringify({ schema: 1, id: "v2", record: "v2", harness_task_set: "swerebench-multilang", area: "multilang-bugfix", run: ts.run.slice(0, 20), pilot: ts.pilot, parts: 1 }));
+    const customSpec = loadTaskSetFile(customSlice, REPO, 1, "astra");
+    expect(customSpec.maxUngraded).toEqual({ candidate: 6, stable: 0, none: 6 });
 
     // paidGate requires half-N look before astra-s390-2
     const tars = { candidate: "tc", stable: "ts", none: "tn" };
@@ -215,6 +233,9 @@ describe("opt-in GPT-6.3 Astra weekly-stable wing (ASTRA_ENABLED=false default)"
     };
     expect(taskSetForModel(wk, "astra").run).toHaveLength(40);
     expect(paidGate(wk, "launch", "a1", "astra-s390-1", "astra")).toEqual([]);
+    // Sol-only cx-stable build failure must not close Astra (which only uses cx-candidate and cx-none)
+    expect(paidGate({ ...wk, build_failed: ["cx-stable"] }, "launch", "a1", "astra-s390-1", "astra")).toEqual([]);
+    expect(paidGate({ ...wk, build_failed: ["cx-candidate"] }, "launch", "a1", "astra-s390-1", "astra")[0]).toContain("BUILD_FAILED");
     expect(paidGate(wk, "launch", "a1", "astra-s390-2", "astra")[0]).toContain("half-N interim look has not been read");
     expect(partsOf("astra")).toBe(1);
     expect(() => profileFor(items[0]!, wk, REPO)).toThrow(/E_WEEKLY_PIN.*payload_digests/);
@@ -330,7 +351,13 @@ print("PY_ASTRA_OK")
     const ROOT_ID = "01a1fd16-c08c-7630-b92a-219a28233bb5";
     const LISTING = JSON.stringify({ type: "response_item", payload: { type: "message", role: "developer", content: [{ type: "input_text", text: "<skills_instructions>\n- gstack: route\n</skills_instructions>" }] } });
 
-    const makeTrial = (arm: string, modelInRollout: string, effortInRollout: string, meteredEffort: string) => {
+    const makeTrial = (
+      arm: string,
+      modelInRollout: string,
+      effortInRollout: string,
+      meteredEffort: string,
+      opts?: { withProxySession?: boolean; stripRootModel?: boolean; childModel?: string },
+    ) => {
       const dir = scratch("astra-trial-"), ev = join(dir, "evaluator"), dst = join(ev, "codex-sessions/2026/12/12");
       mkdirSync(join(dir, "artifacts/logs/artifacts"), { recursive: true });
       mkdirSync(dst, { recursive: true });
@@ -339,29 +366,44 @@ print("PY_ASTRA_OK")
       writeFileSync(join(ev, "laneb-summary.json"), JSON.stringify({ session: { ok_responses: 1, usage: { input_tokens: 100, output_tokens: 20 } } }));
       writeFileSync(join(dir, "artifacts/logs/artifacts/model.patch"), readFileSync(join(FX, "final.patch"), "utf8"));
       for (const f of readdirSync(join(FX, "codex-sessions/2026/11/21"))) {
-        const text = readFileSync(join(FX, "codex-sessions/2026/11/21", f), "utf8")
-          .replaceAll("gpt-6.2-sol", modelInRollout)
+        const isRoot = f.includes(ROOT_ID);
+        let text = readFileSync(join(FX, "codex-sessions/2026/11/21", f), "utf8")
+          .replaceAll("gpt-6.2-sol", isRoot ? modelInRollout : (opts?.childModel ?? modelInRollout))
           .replaceAll('"reasoning_effort":"low"', '"reasoning_effort":"' + effortInRollout + '"')
           .replaceAll('"effort":"low"', '"effort":"' + effortInRollout + '"');
-        writeFileSync(join(dst, f), f.includes(ROOT_ID) ? text.replace("\n", "\n" + LISTING + "\n") : text);
+        if (isRoot && opts?.stripRootModel) {
+          text = text.replaceAll('"model":"' + modelInRollout + '"', '"other":"x"');
+        }
+        writeFileSync(join(dst, f), isRoot ? text.replace("\n", "\n" + LISTING + "\n") : text);
       }
       writeFileSync(join(ev, "codex-agent-events.jsonl"), JSON.stringify({ t: 1, event: "arm", arm, tar_sha256: "tar-cx" }) + "\n");
-      return codexWeeklyRow(dir, { part: "astra-smoke", sessions: new Map(), home: "/root", metered: new Map([["t_astra_1", new Set([meteredEffort])]]) })!;
+      const sessions = (opts?.withProxySession ?? true)
+        ? new Map([["t_astra_1", [{ ok_responses: 1, spent_micros: 1_100_000, refused_budget: 0, opened_at: "2026-12-12T07:00:00Z" }]]])
+        : new Map();
+      return codexWeeklyRow(dir, { part: "astra-smoke", sessions, home: "/root", metered: new Map([["t_astra_1", new Set([meteredEffort])]]) })!;
     };
 
     const good = makeTrial("astra-candidate", "gpt-6.3-astra", "high", "high");
-    expect([good.wing, good.label, good.arm, good.model, good.outcome, good.pass, good.effort, good.listing]).toEqual([
-      "astra", "astra-candidate", "candidate", "gpt-6.3-astra", "graded", true, "high", true,
+    expect([good.wing, good.label, good.arm, good.model, good.outcome, good.pass, good.effort, good.listing, good.cost_usd]).toEqual([
+      "astra", "astra-candidate", "candidate", "gpt-6.3-astra", "graded", true, "high", true, 1.1,
     ]);
     expect(wingOf({ model: MODELS.astra.id })).toBe("astra");
     expect(ofModel([good], "astra")).toHaveLength(1);
     expect(ofModel([good], "sol")).toHaveLength(0);
 
-    // Planted-bad: wrong model inside rollout fails closed as infra and records config_mismatch
+    // Planted-bad: wrong model, empty root.models, or wrong child-thread model all fail closed as infra + config_mismatch
     const badModel = makeTrial("astra-candidate", "gpt-6.2-sol", "high", "high");
     expect(badModel.outcome).toBe("infra");
     expect(badModel.reason).toContain("not gpt-6.3-astra");
     expect(badModel.config_mismatch).toContain("not gpt-6.3-astra");
+
+    const emptyRootModel = makeTrial("astra-candidate", "gpt-6.3-astra", "high", "high", { stripRootModel: true });
+    expect(emptyRootModel.outcome).toBe("infra");
+    expect(emptyRootModel.config_mismatch).toContain("no observed model");
+
+    const badChildModel = makeTrial("astra-candidate", "gpt-6.3-astra", "high", "high", { childModel: "gpt-6.2-sol" });
+    expect(badChildModel.outcome).toBe("infra");
+    expect(badChildModel.config_mismatch).toContain("child thread");
 
     // Planted-bad: wrong metered effort fails closed as infra and preserves observed effort (never overwrites with expected)
     const badEffort = makeTrial("astra-candidate", "gpt-6.3-astra", "high", "low");
@@ -370,7 +412,11 @@ print("PY_ASTRA_OK")
     expect(badEffort.effort).toBe("low");
     expect(badEffort.config_mismatch).toContain("not high");
 
-    // tableGate enforces zero-mismatch across ALL Astra rows (graded AND infra)
+    // Planted-bad: missing proxy session settlement leaves cost_usd null and fails tableGate + reading + resultsMarkdown
+    const unsettledRow = makeTrial("astra-candidate", "gpt-6.3-astra", "high", "high", { withProxySession: false });
+    expect(unsettledRow.cost_usd).toBeNull();
+
+    // tableGate enforces zero-mismatch, verified cost_usd, and containment across Astra rows
     const tars = { candidate: "tar-cx", stable: "tar-cx", none: "tar-cx" };
     const wk: WeekFile = {
       date: "2026-12-12", week_of: null, base: "ws-2026-12-12", seed: 1, start: "2026-12-12T06:00:00Z",
@@ -384,6 +430,8 @@ print("PY_ASTRA_OK")
     expect(tableGate(wk, [good])).toEqual([]);
     expect(tableGate(wk, [good, badEffort])[0]).toContain("model or effort mismatch");
     expect(tableGate(wk, [good, badModel])[0]).toContain("model or effort mismatch");
+    expect(tableGate(wk, [good, unsettledRow])[0]).toContain("missing verified proxy cost_usd settlement");
+    expect(tableGate(wk, [{ ...good, arm: "none", label: "astra-none", listing: true }])[0]).toContain("containment");
 
     // 2-arm 3+3 Astra reading, look, reliability (pass^3 on both candidate and none), regression detection, and zero-mismatch enforcement
     const tasks = Array.from({ length: 10 }, (_, i) => "org__repo-" + (i + 1));
@@ -408,26 +456,38 @@ print("PY_ASTRA_OK")
     const r = reading({ rows, run: tasks, dropped: [], seed: 1, model: "astra", taskSet: taskSetArg, expectedEffort: "high", incomplete: [], flags: [], stoppedAt: null });
     expect(r.verdict).toBe("NO_CHANGE");
     expect(r.stat.n).toBe(30);
+    expect(r.none.pairs).toBe(0);
     expect(r.reliability.lanes.control_arm).toBe("none");
     expect(r.reliability.arms.candidate.pass_pow_3).toBe(1);
     expect(r.reliability.arms.none.pass_pow_3).toBe(1);
 
-    // Regression of candidate against plain none triggers HOLD (not NO_CHANGE) and look stops HOLD
+    // Regression of candidate against plain none triggers HOLD on Astra's reading and look stops HOLD
     const regRows = tasks.flatMap((t) => [
       mk(t, "candidate", 0, false), mk(t, "candidate", 1, false), mk(t, "candidate", 2, false),
       mk(t, "none", 0, true), mk(t, "none", 1, true), mk(t, "none", 2, true),
     ]);
-    expect(reading({ rows: regRows, run: tasks, dropped: [], seed: 1, model: "astra", taskSet: taskSetArg, expectedEffort: "high", incomplete: [], flags: [], stoppedAt: null }).verdict).toBe("HOLD");
+    const rHold = reading({ rows: regRows, run: tasks, dropped: [], seed: 1, model: "astra", taskSet: taskSetArg, expectedEffort: "high", incomplete: [], flags: [], stoppedAt: null });
+    expect(rHold.verdict).toBe("HOLD");
+    expect(rHold.flags.some((f) => f.includes("candidate minus none"))).toBe(false);
     const lk = look(regRows, tasks, [], "astra", 5);
     expect(lk.ready).toBe(true);
     expect(lk.stop).toBe("HOLD");
 
-    // Single wrong-effort infra row among otherwise all-passing rows invalidates Astra reading (zero-mismatch rule)
+    // Single wrong-effort infra row, unsettled cost_usd, or plain-arm containment violation all invalidate Astra reading
     const rBad = reading({ rows: [...rows, badEffort], run: tasks, dropped: [], seed: 1, model: "astra", taskSet: taskSetArg, expectedEffort: "high", incomplete: [], flags: [], stoppedAt: null });
     expect(rBad.verdict).toBe("INCOMPLETE");
     expect(rBad.incomplete_reason).toContain("model or effort mismatch");
 
-    // pilotCheck + smokeCheck on 2-arm Astra (candidate + none) and fail-closed on unverified cost_usd: null
+    const rUnsettled = reading({ rows: rows.map((x, i) => (i === 0 ? { ...x, cost_usd: null } : x)), run: tasks, dropped: [], seed: 1, model: "astra", taskSet: taskSetArg, expectedEffort: "high", incomplete: [], flags: [], stoppedAt: null });
+    expect(rUnsettled.verdict).toBe("INCOMPLETE");
+    expect(rUnsettled.incomplete_reason).toContain("missing verified proxy cost_usd settlement");
+    expect(resultsMarkdown(rows.map((x, i) => (i === 0 ? { ...x, cost_usd: null } : x)), tasks, "Astra test", ["astra"])).toContain("n/a (unsettled)");
+
+    const rContam = reading({ rows: rows.map((x, i) => (x.arm === "none" && i === 3 ? { ...x, audit_hits: ["hit-1"] } : x)), run: tasks, dropped: [], seed: 1, model: "astra", taskSet: taskSetArg, expectedEffort: "high", incomplete: [], flags: [], stoppedAt: null });
+    expect(rContam.verdict).toBe("INCOMPLETE");
+    expect(rContam.incomplete_reason).toContain("containment");
+
+    // pilotCheck + smokeCheck on 2-arm Astra fail closed on unverified cost_usd: null, cap overshoot, and missing skill listing
     const pilotTasks = tasks.slice(0, 3);
     const pilotRows = pilotTasks.flatMap((t) => [mk(t, "candidate", 0, true, 1.1), mk(t, "none", 0, true, 1.0)]);
     expect(pilotCheck(pilotRows, tars, pilotTasks, "astra", { candidate: "off" }).failed).toEqual([]);
@@ -435,13 +495,41 @@ print("PY_ASTRA_OK")
     expect(unverifiedPilot.failed).toEqual(["candidate"]);
     expect(unverifiedPilot.lines[0]).toContain("missing verified proxy settlement");
     expect(smokeCheck(pilotRows, tars, pilotTasks, "astra", { candidate: "off" }).rig).toEqual([]);
+    expect(smokeCheck(pilotRows.map((x, i) => (i === 0 ? { ...x, cost_usd: null } : x)), tars, pilotTasks, "astra", { candidate: "off" }).rig[0]).toContain("missing verified proxy settlement");
+    expect(smokeCheck(pilotRows.map((x) => (x.arm === "candidate" ? { ...x, cost_usd: 3.0 } : x)), tars, pilotTasks, "astra", { candidate: "off" }).rig[0]).toContain("above pilot cap $6");
+    expect(smokeCheck(pilotRows.map((x, i) => (i === 0 ? { ...x, listing: false } : x)), tars, pilotTasks, "astra", { candidate: "off" }).rig[0]).toContain("skill listing");
     expect(resultsMarkdown(rows, tasks, "Astra test", ["astra"], { includeReliability: true, area: "multilang-bugfix" })).toContain("vs none");
 
-    const rec = weekRecord([{ model: "astra", r }], {
+    // weekRecord isolates Astra (control_arm: none) from candidate-vs-stable release verdict & recomputedHold
+    const opusRows = tasks.flatMap((t) => [
+      { ...mk(t, "candidate", 0, true, 0.5), wing: "opus" as const, model: MODELS.opus.id, label: "candidate" },
+      { ...mk(t, "candidate", 1, true, 0.5), wing: "opus" as const, model: MODELS.opus.id, label: "candidate" },
+      { ...mk(t, "candidate", 2, true, 0.5), wing: "opus" as const, model: MODELS.opus.id, label: "candidate" },
+      { ...mk(t, "stable", 0, true, 0.5), wing: "opus" as const, model: MODELS.opus.id, label: "stable" },
+      { ...mk(t, "stable", 1, true, 0.5), wing: "opus" as const, model: MODELS.opus.id, label: "stable" },
+      { ...mk(t, "stable", 2, true, 0.5), wing: "opus" as const, model: MODELS.opus.id, label: "stable" },
+      { ...mk(t, "none", 0, true, 0.5), wing: "opus" as const, model: MODELS.opus.id, label: "none" },
+    ]);
+    const rOpus = reading({ rows: opusRows, run: tasks, dropped: [], seed: 1, model: "opus", taskSet: { ...taskSetArg, maxUngraded: { candidate: 3, stable: 3, none: 1 } }, incomplete: [], flags: [], stoppedAt: null });
+    const recMixed = weekRecord([{ model: "opus", r: rOpus }, { model: "astra", r: rHold }], {
       week: "2026-W50", candidate: "c".repeat(40), stable: { tag: "v1.110.3.0", sha: "s".repeat(40) },
       window: { start: "2026-12-12T06:00:00Z", end: "2026-12-12T09:00:00Z" }, results_check: "pass", results: "https://example.com", run: "https://example.com",
     });
-    expect(rec.models["gpt-6.3-astra"]?.host).toBe("codex-cli");
-    expect(rec.models["gpt-6.3-astra"]?.effort).toBe("high");
+    expect(recMixed.verdict).toBe("NO_CHANGE");
+    expect(recomputedHold(recMixed)).toBe(false);
+    expect(Object.keys(recMixed.models)).toEqual([MODELS.opus.id]);
+    expect(recMixed.advisory_models?.["gpt-6.3-astra"]?.control_arm).toBe("none");
+    expect(recMixed.advisory_models?.["gpt-6.3-astra"]?.verdict).toBe("HOLD");
+
+    // Standalone Astra-only week keeps rec.models empty (never triggers release recomputedHold) and resultsCheck never falsely claims pass
+    const recAstraOnly = weekRecord([{ model: "astra", r }], {
+      week: "2026-W50", candidate: "c".repeat(40), stable: { tag: "v1.110.3.0", sha: "s".repeat(40) },
+      window: { start: "2026-12-12T06:00:00Z", end: "2026-12-12T09:00:00Z" }, results_check: "not run: astra prereg uses separate reporting checklist", results: "https://example.com", run: "https://example.com",
+    });
+    expect(recAstraOnly.models).toEqual({});
+    expect(recAstraOnly.advisory_models?.["gpt-6.3-astra"]?.host).toBe("codex-cli");
+    expect(recAstraOnly.advisory_models?.["gpt-6.3-astra"]?.effort).toBe("high");
+    expect(recAstraOnly.advisory_models?.["gpt-6.3-astra"]?.control_arm).toBe("none");
+    expect(resultsCheck(scratch("astra-rc-"), scratch("astra-rc-out-"), ["astra"])).toContain("not run");
   });
 });

@@ -17,7 +17,7 @@ import { weeklyProvidersForModel } from "./prepare-run.ts";
 import { readRows, type Row } from "../../quick/laneb/runner/ledger.ts";
 import { ARMS_DIR, armsCheck, contaminationSearch, gstackArmsOf, skillRoutingOf, tarShasOf, treesOf, writeManifests, type SkillSwitch } from "./arms.ts";
 import { approve, baseOf, dirOf, guard, isoWeek, loadTaskSetFile, markDone, modelsOf, partItems, partNameOf, pilotTaskSetOf, pinnedV2AstraTaskSet, pinnedV2NeonTaskSet, profileFor, projection, resolveModelMultiLangPins, resolveMultiLangPins, solEffortOf, taskSetForModel, taskSetOf, teardownProfileFor, WEEK_DIR_SYM, weekBase, weekPlan, weekSeed, type ModelTaskSetRef, type TaskSetRef, type TaskSetSpec, type WeekState } from "./plan.ts";
-import { armNamesOf, armOfLabel, baselineArmOf, CHANGE2, CHANGE6, CHANGE9, CHANGE11, GSTACK_ARMS, isCodexModel, isItem, isModelKey, isPilot, isTaskSetId, labelOf, MODEL_KEYS, MODELS, modelOfItem, partsOf, PILOTS, RECORD, REPO, S390, tarNameOf, V2_TASKS, WEEK_ITEM, weekModels, WEEKLY, WEEKLY_ARM_NAMES, type GstackArm, type ModelKey, type TaskSetId, type WeeklyArm } from "./pins.ts";
+import { armNamesOf, armOfLabel, ASTRA_PILOT, baselineArmOf, CHANGE2, CHANGE6, CHANGE9, CHANGE11, GSTACK_ARMS, isCodexModel, isItem, isModelKey, isPilot, isTaskSetId, labelOf, MODEL_KEYS, MODELS, modelOfItem, partsOf, PILOTS, RECORD, REPO, S390, tarNameOf, V2_TASKS, WEEK_ITEM, weekModels, WEEKLY, WEEKLY_ARM_NAMES, type GstackArm, type ModelKey, type TaskSetId, type WeeklyArm } from "./pins.ts";
 import { buildWeeklyTable, formatWeeklyReliabilityLines, look, ofModel, pilotCheck, reading, resultsMarkdown, smokeCheck, uniqueTrials, weekRecord, wingOf, type ModelReading, type Verdict, type WeeklyRow } from "./read.ts";
 import { byWeekDesc, decide, resolveWeek, standingHold, type Decision, type Held } from "./resolve.ts";
 
@@ -117,14 +117,10 @@ const shasOf = (w: WeekFile): Record<GstackArm, string> => ({ candidate: w.candi
 /** A model's part work dirs beside week.json: p1..p3 for Opus, s1..s3 for Sol, n1 for Neon (pre-run change 11). */
 const partDirs = (m: ModelKey) => Array.from({ length: partsOf(m) }, (_, i) => MODELS[m].dir + (i + 1));
 const VERDICTS = ["HOLD", "GAIN", "NO_CHANGE", "INCOMPLETE"];
-/** Sol's build failed before ./setup this week, a final state: Sol is INCOMPLETE and nothing waits for its trees. */
-const solBuildFailed = (w: WeekFile) => !!w.build_failed?.length;
-/** Whether a failed arm tar label belongs to model m (Opus and Neon share Claude Code arm tars; Sol and Astra share Codex cx-* arm tars). */
-const tarMatchesModel = (label: string, m: ModelKey) => {
-  const a = armOfLabel(label);
-  if (!a) return m === "opus";
-  return isCodexModel(m) ? isCodexModel(a.model) : !isCodexModel(a.model);
-};
+/** Whether a failed arm tar label belongs to model m's active gstack arms (Astra only uses cx-candidate, never cx-stable). */
+const tarMatchesModel = (label: string, m: ModelKey) => gstackArmsOf(m).some((a) => tarNameOf(m, a) === label);
+/** Whether model m's Codex arm build failed before ./setup this week (scoped to m's active tars). */
+const codexBuildFailed = (w: WeekFile, m: ModelKey) => isCodexModel(m) && (w.build_failed ?? []).some((x) => tarMatchesModel(x, m));
 /** Why a part's plan.json can't launch: prepare froze its tasks from week.json's dropped list as week:dropped, and the list
  *  in week.json now differs, so a contamination search changed it after that prepare read it. */
 export function planDroppedGate(plan: { item?: string; parts?: { name: string }[]; inputs?: Record<string, string> }, w: WeekFile, work: string): string[] {
@@ -154,7 +150,7 @@ export const searchedLabels = (w: WeekFile): string[] => w.contamination_searche
 export function contaminationGate(w: WeekFile, models: readonly ModelKey[]): string[] {
   if (w.contamination === null) return ["the contamination search has not run; run weekly contamination"];
   const seen = new Set<string>(), out: string[] = [];
-  for (const model of models.filter((m) => !(isCodexModel(m) && solBuildFailed(w)))) {
+  for (const model of models.filter((m) => !codexBuildFailed(w, m))) {
     const tars = gstackArmsOf(model).map((a) => tarNameOf(model, a));
     const key = tars.join(",");
     if (seen.has(key)) continue;
@@ -170,7 +166,7 @@ export function contaminationGate(w: WeekFile, models: readonly ModelKey[]): str
 export function paidGate(w: WeekFile, cmd: string, workPart: string, part?: string, model: ModelKey = "opus"): string[] {
   const st = stateOf(w, model), flag = modelFlag(model), baseTs = taskSetOf(w), ts = taskSetForModel(w, model);
   const runSet = new Set(ts.run), modelDropped = w.dropped.filter((t) => runSet.has(t));
-  if (isCodexModel(model) && solBuildFailed(w)) return [modelTitle(model) + "'s arm build failed before ./setup for " + (w.build_failed ?? []).join(" and ") + " (BUILD_FAILED), a final state for the week, so " + modelTitle(model) + " runs nothing paid"];
+  if (codexBuildFailed(w, model)) return [modelTitle(model) + "'s arm build failed before ./setup for " + (w.build_failed ?? []).filter((x) => tarMatchesModel(x, model)).join(" and ") + " (BUILD_FAILED), a final state for the week, so " + modelTitle(model) + " runs nothing paid"];
   if (st.look?.stop) return [(model === "opus" ? "the " : modelTitle(model) + "'s ") + "look stopped for " + st.look.stop + " at " + st.look.at + "; after a STOP only attach, recover and host-down run"];
   const why: string[] = [];
   if (!st.arms?.pass) why.push("the arms check has not passed for this week; run weekly arms check" + flag);
@@ -235,6 +231,10 @@ export function tableGate(w: WeekFile, rows: WeeklyRow[]): string[] {
       if (m === "astra") {
         const mismatches = mine.filter((r) => Boolean(r.config_mismatch) || (r.effort && r.effort !== wantEffort));
         if (mismatches.length) why.push(mismatches.length + " Astra session" + (mismatches.length === 1 ? " had" : "s had") + " a model or effort mismatch (" + (mismatches[0]!.config_mismatch ?? ("effort " + mismatches[0]!.effort + ", not this week's " + wantEffort)) + ")");
+        const unsettled = mine.filter((r) => (r.outcome === "graded" || r.responded) && (r.cost_usd === null || !Number.isFinite(r.cost_usd)));
+        if (unsettled.length) why.push(unsettled.length + " paid Astra session" + (unsettled.length === 1 ? " is" : "s are") + " missing verified proxy cost_usd settlement");
+        const contam = gradedCodex.filter((r) => r.audit_hits.length > 0 || (r.arm === "none" && (r.listing !== false || r.hook_events !== null)));
+        if (contam.length) why.push(contam.length + " graded Astra session" + (contam.length === 1 ? " failed" : "s failed") + " containment (" + contam[0]!.arm + " on " + contam[0]!.task + ")");
       } else {
         const wrongEff = gradedCodex.filter((r) => r.effort && r.effort !== wantEffort);
         if (wrongEff.length) why.push(wrongEff.length + " graded " + modelTitle(m) + " session" + (wrongEff.length === 1 ? "" : "s") + " ran at effort " + [...new Set(wrongEff.map((r) => r.effort!))].join("/") + ", not this week's " + wantEffort);
@@ -358,7 +358,8 @@ function guardWork(work: string, relaunching?: string) {
   if (!isPilot(me.item)) {
     const w = readWeek(dirname(work)), meterFile = process.env.WEEKLY_METER ?? "";
     models = modelsOf(w);
-    if (solBuildFailed(w)) buildClosed.push(...models.filter(isCodexModel));
+    buildClosed.push(...models.filter((m) => codexBuildFailed(w, m)));
+    if (models.includes("astra")) ledgers[ASTRA_PILOT.item] = ledgerOf(join(dirname(work), "pilot-astra"), ASTRA_PILOT.item);
     for (const m of models) {
       if (m === modelOfItem(me.item) || buildClosed.includes(m)) continue;
       const mts = taskSetForModel(w, m), runSet = new Set(mts.run);
@@ -391,7 +392,7 @@ function guardWork(work: string, relaunching?: string) {
 /** gstack's results check on results.md: change 11 for Opus+Neon, change 9 for Opus+Sol+Neon, change 6 for Opus+Sol, and change 2 for Opus alone. */
 export function resultsCheck(work: string, out: string, models: readonly ModelKey[], resultsFile = "results.md"): string {
   const weeklyModels = models.filter((m) => m !== "astra");
-  if (!weeklyModels.length) return "pass";
+  if (!weeklyModels.length) return "not run: astra prereg uses separate reporting checklist";
   const clone = join(work, "gstack-clone"), planDir = weeklyModels.includes("neon") ? (weeklyModels.includes("sol") ? CHANGE9 : CHANGE11) : weeklyModels.includes("sol") ? CHANGE6 : CHANGE2, plan = join(REPO, planDir, "eval-plan.md");
   if (!existsSync(join(clone, "bin/gstack-eval-plan"))) return "not run: no gstack clone at " + clone;
   const r = spawnSync(process.execPath, [join(clone, "bin/gstack-eval-plan"), "results", "--check", plan, join(out, resultsFile)], { cwd: clone, encoding: "utf8" });
@@ -404,8 +405,14 @@ export function recordInput(w: WeekFile, check: string, ts?: Pick<TaskSetSpec, "
   return { tag, input: { week: wk.label, candidate: w.candidate || stable.sha, stable, window: { start: w.start, end: new Date().toISOString() }, results_check: check, results: "https://github.com/" + RECORD.repo + "/releases/tag/" + tag, run: "https://github.com/" + RECORD.repo + "/tree/" + head + "/lanes/weekly-stable", supersedes: suffix ? (suffix === "-r1" ? wk.tag : wk.tag + "-r" + (Number(suffix.slice(2)) - 1)) : null, ...(ts ? { task_set: ts.record, area: ts.area, mdd_points: ts.mddPoints } : { mdd_points: S390.mddPoints }), ...(modelsOf(w).includes("sol") ? { sol_effort: solEffortOf(w) } : {}), ...(modelsOf(w).includes("astra") ? { astra_effort: MODELS.astra.effort } : {}) } };
 }
 const pageRow = (w: WeekFile, rec: ReturnType<typeof weekRecord>) => {
-  const ids = Object.keys(rec.model_verdicts), multi = ids.length > 1;
-  const cell = (id: string) => { const m = rec.models[id], v = rec.model_verdicts[id]!; return (multi ? id + " " + v.verdict + ": " : "") + (m ? m.d.toFixed(1) + " [" + m.lo.toFixed(1) + ", " + m.hi.toFixed(1) + "] on " + m.n + " pairs; vs none " + (m.vs_none ? m.vs_none.d.toFixed(1) + " [" + m.vs_none.lo.toFixed(1) + ", " + m.vs_none.hi.toFixed(1) + "]" : "n/a") : (multi ? v.incomplete_reason : rec.incomplete_reason) ?? "-"); };
+  const relIds = Object.keys(rec.model_verdicts), advIds = Object.keys(rec.advisory_models ?? {});
+  const ids = [...relIds, ...advIds], multi = ids.length > 1;
+  const cell = (id: string) => {
+    const m = rec.models[id], v = rec.model_verdicts[id];
+    if (v) return (multi ? id + " " + v.verdict + ": " : "") + (m ? m.d.toFixed(1) + " [" + m.lo.toFixed(1) + ", " + m.hi.toFixed(1) + "] on " + m.n + " pairs; vs none " + (m.vs_none ? m.vs_none.d.toFixed(1) + " [" + m.vs_none.lo.toFixed(1) + ", " + m.vs_none.hi.toFixed(1) + "]" : "n/a") : (multi ? v.incomplete_reason : rec.incomplete_reason) ?? "-");
+    const adv = rec.advisory_models![id]!;
+    return (multi ? id + " (advisory vs " + adv.control_arm + ") " + adv.verdict + ": " : "") + (adv.n !== undefined && adv.d !== undefined && adv.lo !== undefined && adv.hi !== undefined ? adv.d.toFixed(1) + " [" + adv.lo.toFixed(1) + ", " + adv.hi.toFixed(1) + "] on " + adv.n + " pairs vs " + adv.control_arm : adv.incomplete_reason ?? "-");
+  };
   return "| " + rec.week + " | " + (w.stable_tag || "-") + " " + (w.stable ? w.stable.slice(0, 12) : "-") + " | " + (w.candidate ? w.candidate.slice(0, 12) : "-") + " | " + rec.verdict + (rec.stopped_early ? " (stopped at the look)" : "") + " | " + ids.map(cell).join("; ") + " | " + rec.flags.length + " flags |";
 };
 
@@ -641,7 +648,7 @@ async function run(argv: string[], deps: WeeklyCliDeps = {}): Promise<number> {
         const label = tarNameOf(m, a), script = isCodexModel(m) ? "build-codex.sh" : "build.sh";
         if (builtThisCall.has(label)) continue;
         builtThisCall.add(label);
-        if (isCodexModel(m) && solBuildFailed(w)) { console.log("build: " + label + " skipped, " + modelTitle(m) + "'s build failed before ./setup for " + (w.build_failed ?? []).join(" and ") + ", so " + modelTitle(m) + " is INCOMPLETE this week"); continue; }
+        if (codexBuildFailed(w, m)) { console.log("build: " + label + " skipped, " + modelTitle(m) + "'s build failed before ./setup for " + (w.build_failed ?? []).filter((x) => tarMatchesModel(x, m)).join(" and ") + ", so " + modelTitle(m) + " is INCOMPLETE this week"); continue; }
         if (w.setup_failed.includes(label)) { console.log("build: " + label + " skipped, its ./setup failed earlier this week, a final state"); continue; }
         const tars = [".tar", ".tar.gz"].map((x) => join(dir, label + x)), entry = w.builds?.[label];
         if (entry && entry.dir !== dir) { console.error("E_WEEKLY_BUILD " + label + ": this week's build started it in " + entry.dir + ", not " + dir + "; set " + WEEKLY.armsDirEnv + " back to that folder and rerun"); return 1; }
@@ -658,7 +665,7 @@ async function run(argv: string[], deps: WeeklyCliDeps = {}): Promise<number> {
         withWeek(work, (fresh) => { fresh.setup_failed = [...fresh.setup_failed.filter((x) => x !== label), ...(st === 3 ? [label] : [])]; w.setup_failed = fresh.setup_failed; });
       }
     } finally { closeSync(fd); rmSync(lock, { force: true }); }
-    const failed = w.setup_failed.filter((x) => models.some((m) => tarMatchesModel(x, m))), codexModels = models.filter(isCodexModel), solBuild = codexModels.length ? (w.build_failed ?? []) : [];
+    const failed = w.setup_failed.filter((x) => models.some((m) => tarMatchesModel(x, m))), codexModels = models.filter((m) => codexBuildFailed(w, m)), solBuild = codexModels.length ? (w.build_failed ?? []).filter((x) => codexModels.some((m) => tarMatchesModel(x, m))) : [];
     if (solBuild.length) console.log("WEEK INCOMPLETE for " + codexModels.join(" and ") + ": Codex arm build failed before gstack's ./setup for " + solBuild.join(" and ") + " (BUILD_FAILED, final for this week; Claude wings read on their own)");
     if (failed.length) { console.log("WEEK INCOMPLETE for " + [...new Set(models.filter((m) => failed.some((x) => tarMatchesModel(x, m))))].join(" and ") + ": gstack's own ./setup failed for " + failed.join(" and ") + " (candidate: broken-install report to GStack Minder; stable: to the gstack-evals Captain)"); return 1; }
     return solBuild.length ? 1 : 0;
@@ -682,7 +689,7 @@ async function run(argv: string[], deps: WeeklyCliDeps = {}): Promise<number> {
     for (const m of models) for (const t of treesOf(ARMS_DIR(), m)) { if (!seenLabels.has(t.label)) { seenLabels.add(t.label); uniqueTrees.push({ model: m, ...t }); } }
     const labels = uniqueTrees.map((t) => t.label), found: Record<string, string[]> = {}, searched: string[] = [];
     for (const t of uniqueTrees) {
-      if (isCodexModel(t.model) && solBuildFailed(w)) { console.log("contamination: " + t.label + " skipped, " + modelTitle(t.model) + "'s build failed before ./setup, so " + modelTitle(t.model) + " is INCOMPLETE"); continue; }
+      if (codexBuildFailed(w, t.model)) { console.log("contamination: " + t.label + " skipped, " + modelTitle(t.model) + "'s build failed before ./setup, so " + modelTitle(t.model) + " is INCOMPLETE"); continue; }
       if (w.setup_failed.includes(t.label)) { console.log("contamination: " + t.label + " skipped, its ./setup failed, so its model is INCOMPLETE"); continue; }
       if (!existsSync(t.dir)) { console.error("E_WEEKLY_BUILD " + t.label + ": no built tree at " + t.dir + " to search; build the week's arms first"); return 1; }
       const r = contaminationSearch(t.dir, ids);
@@ -1089,7 +1096,7 @@ async function run(argv: string[], deps: WeeklyCliDeps = {}): Promise<number> {
         checkFile = "results-weekly.md";
         writeFileSync(join(out, checkFile), resultsMarkdown(allCounted, keptByModel, mdTitle, nonAstra, relOpts));
       }
-      const check = resultsCheck(work, out, models, checkFile), shared = [...opts("incomplete"), ...(check === "pass" ? [] : ["gstack's results check: " + check])];
+      const check = resultsCheck(work, out, models, checkFile), shared = [...opts("incomplete"), ...(nonAstra.length && check !== "pass" ? ["gstack's results check: " + check] : [])];
       const readings: ModelReading[] = per.map((x) => {
         const st = stateOf(w, x.m), mts = modelSpecs[x.m]!;
         const wingEffort = x.m === "sol" ? solEffortOf(w) : x.m === "astra" ? MODELS.astra.effort : undefined;
@@ -1103,7 +1110,8 @@ async function run(argv: string[], deps: WeeklyCliDeps = {}): Promise<number> {
       lines = ["== weekly " + rec.week + " (" + w.base + "): candidate " + w.candidate.slice(0, 12) + " against stable " + w.stable_tag, "  verdict " + rec.verdict + (rec.stopped_early ? " (a model stopped at its look)" : "") + (rec.incomplete_reason ? ": " + rec.incomplete_reason : "")];
       for (const [i, x] of per.entries()) {
         const r = readings[i]!.r, st = stateOf(w, x.m);
-        lines.push("  -- " + MODELS[x.m].name + ": " + rec.model_verdicts[MODELS[x.m].id]!.verdict + (r?.incomplete_reason ? ": " + r.incomplete_reason : ""));
+        const mv = rec.model_verdicts[MODELS[x.m].id] ?? rec.advisory_models?.[MODELS[x.m].id];
+        lines.push("  -- " + MODELS[x.m].name + ": " + (mv?.verdict ?? "INCOMPLETE") + (r?.incomplete_reason ? ": " + r.incomplete_reason : ""));
         if (r) {
           const s = r.stat, baseArm = baselineArmOf(x.m), activeArms = armNamesOf(x.m);
           lines.push("  candidate minus " + baseArm + ": " + p(s.d) + " points [" + p(s.lo) + ", " + p(s.hi) + "] at " + s.bound + " SE on " + s.n + " pairs over " + s.tasks + " tasks; z " + s.z.toFixed(3) + "; disagreement " + p(s.disagree) + "%, rho " + (s.rho === null ? "n/a" : s.rho.toFixed(3)) + ", realized MDD " + p(s.mdd) + " points (planned " + r.mdd_points + ")" + (r.stopped_early ? " (stopped at the look)" : ""),

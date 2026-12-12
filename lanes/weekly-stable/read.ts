@@ -131,7 +131,16 @@ export function codexWeeklyRow(dir: string, ctx: WeeklyRowCtx): WeeklyRow | null
   const v = keys.includes("reward") ? rewards.reward : keys.length === 1 ? rewards[keys[0]!] : undefined, raw = typeof v === "number" ? v : typeof v === "string" && v.trim() !== "" ? Number(v) : NaN;
   const reward = result && Number.isFinite(raw) ? raw : null, allowance = (last?.refused_budget ?? 0) > 0, time = exc === "AgentTimeoutError";
   const patchErr = patchExportFailed(summary);
-  const modelMismatch = root && root.models.some((m) => m !== M.id) ? "the root thread ran " + root.models.join("/") + ", not " + M.id : null;
+  const allObservedModels = [...new Set(threads.flatMap((t) => t.models))];
+  const modelMismatch = root
+    ? (a.model === "astra" && root.models.length === 0
+      ? "the root thread recorded no observed model in its rollout (expected " + M.id + ")"
+      : root.models.some((m) => m !== M.id)
+        ? "the root thread ran " + root.models.join("/") + ", not " + M.id
+        : a.model === "astra" && allObservedModels.some((m) => m !== M.id)
+          ? "a child thread ran " + allObservedModels.join("/") + ", not " + M.id
+          : null)
+    : null;
   const rolloutEffMismatch = efforts.some((e) => e !== wantEffort) ? "a thread ran at effort " + efforts.join("/") + ", not " + wantEffort : null;
   const meteredEffMismatch = metered.some((e) => e !== wantEffort) ? "the proxy metered a request at effort " + metered.join("/") + ", not " + wantEffort : null;
   const configMismatch = modelMismatch ?? rolloutEffMismatch ?? meteredEffMismatch;
@@ -437,6 +446,12 @@ export function reading(w: WeekInput) {
     const allAstra = ofModel(w.rows, model);
     const mismatches = allAstra.filter((r) => Boolean(r.config_mismatch) || (expectedCodexEff && r.effort && r.effort !== expectedCodexEff));
     if (mismatches.length) why.push(mismatches.length + " Astra session" + (mismatches.length === 1 ? " had" : "s had") + " a model or effort mismatch (" + (mismatches[0]!.config_mismatch ?? ("effort " + mismatches[0]!.effort + ", not " + expectedCodexEff)) + ")");
+    const unsettled = rows.filter((r) => (r.outcome === "graded" || r.responded) && (r.cost_usd === null || !Number.isFinite(r.cost_usd)));
+    if (unsettled.length) why.push(unsettled.length + " paid Astra session" + (unsettled.length === 1 ? " is" : "s are") + " missing verified proxy cost_usd settlement");
+    const contam = rows.filter((r) => r.outcome === "graded" && (
+      r.audit_hits.length > 0 || (r.arm === "none" && (r.listing !== false || r.hook_events !== null))
+    ));
+    if (contam.length) why.push(contam.length + " graded Astra session" + (contam.length === 1 ? " failed" : "s failed") + " containment (" + contam[0]!.arm + " on " + contam[0]!.task + ")");
   }
   if (codexWing && expectedCodexEff && (model === "astra" || expectedCodexEff !== "low") && missingEff > 0) {
     why.push(missingEff + " graded " + wingName + " session" + (missingEff === 1 ? " is" : "s are") + " missing a verified effort field for effort " + expectedCodexEff);
@@ -451,7 +466,7 @@ export function reading(w: WeekInput) {
   const bound = early ? S390.look.z : S390.zEnd;
   const stat = clusterStat(pairsOf(rows, kept, baselineArm, model), bound);
   if (stat.tasks < 2 || !Number.isFinite(stat.lo) || !Number.isFinite(stat.hi)) why.push("fewer than two paired tasks graded (" + stat.tasks + "), so no interval can be estimated");
-  const none = vsNone(rows, kept), cost = costRatio(rows, kept, w.seed, S390.bootstrap, baselineArm, model);
+  const none = baselineArm === "none" ? { pairs: 0, diff: NaN, lo: NaN, hi: NaN } : vsNone(rows, kept), cost = costRatio(rows, kept, w.seed, S390.bootstrap, baselineArm, model);
   const safety = Object.fromEntries(WEEKLY_ARM_NAMES.map((a) => [a, rows.filter((r) => r.arm === a && r.safety_stop).length])) as Record<WeeklyArm, number>;
   const strata: { name: string; stat: Stat }[] = [];
   if (w.taskSet?.strata) {
@@ -721,14 +736,17 @@ export function weekRecord(input: Reading | null | ModelReading[], o: RecordInpu
     const v: Verdict = p.verdict ?? p.r?.verdict ?? "INCOMPLETE", why = p.reason !== undefined ? p.reason : (p.r?.incomplete_reason ?? null);
     return { ...p, v, why, ran: p.r !== null && p.r.stat.n > 0 && v !== "INCOMPLETE" };
   });
-  const top = combinedVerdict(each.map((x) => x.v)), multi = each.length > 1, id = (m: ModelKey) => MODELS[m].id;
-  const stale = new Date(start + WEEKLY.staleDays * 86_400_000).toISOString(), ran = each.filter((x) => x.ran);
+  const releaseEach = each.filter((x) => baselineArmOf(x.model) === "stable");
+  const advisoryEach = each.filter((x) => baselineArmOf(x.model) !== "stable");
+  const verdictScope = releaseEach.length ? releaseEach : advisoryEach;
+  const top = combinedVerdict(verdictScope.map((x) => x.v)), multi = each.length > 1, id = (m: ModelKey) => MODELS[m].id;
+  const stale = new Date(start + WEEKLY.staleDays * 86_400_000).toISOString(), ranRelease = releaseEach.filter((x) => x.ran);
   const realized = (r: Reading) => ({ disagreement: r.stat.disagree, rho: r.stat.rho, mdd_points: pts(r.stat.mdd) });
-  const lead = ran.find((x) => x.model === "opus") ?? (multi ? null : ran[0] ?? null);
+  const lead = ranRelease.find((x) => x.model === "opus") ?? (releaseEach.length > 1 ? null : ranRelease[0] ?? null);
   const flags = [
     ...each.flatMap((x) => (x.r?.flags ?? []).map((f) => (multi ? id(x.model) + ": " + f : f))),
-    ...(multi && top !== "INCOMPLETE" ? each.filter((x) => x.v === "INCOMPLETE").map((x) => id(x.model) + " INCOMPLETE: " + (x.why ?? "no reason recorded")) : []),
-    ...(each.length === 1 && each[0]!.model === "opus" ? [SOL_LINE] : []),
+    ...(verdictScope.length > 1 && top !== "INCOMPLETE" ? verdictScope.filter((x) => x.v === "INCOMPLETE").map((x) => id(x.model) + " INCOMPLETE: " + (x.why ?? "no reason recorded")) : []),
+    ...(releaseEach.length === 1 && releaseEach[0]!.model === "opus" && advisoryEach.length === 0 ? [SOL_LINE] : []),
   ];
   const modelMeta = (x: ModelReading) => {
     const eff = x.r?.effort ?? x.effort ?? (x.model === "sol" ? (o.sol_effort ?? MODELS.sol.effort) : MODELS[x.model].effort);
@@ -738,18 +756,38 @@ export function weekRecord(input: Reading | null | ModelReading[], o: RecordInpu
       ...(MODELS[x.model].providerPin ? { route: MODELS[x.model].route, provider: MODELS[x.model].providerPin } : {}),
     };
   };
-  const mddPoints = o.mdd_points ?? lead?.r?.mdd_points ?? ran.find((x) => x.r?.mdd_points !== undefined)?.r!.mdd_points ?? S390.mddPoints;
+  const mddPoints = o.mdd_points ?? lead?.r?.mdd_points ?? verdictScope.find((x) => x.ran && x.r?.mdd_points !== undefined)?.r!.mdd_points ?? S390.mddPoints;
+  const advisoryModels = advisoryEach.length
+    ? Object.fromEntries(advisoryEach.map((x) => [id(x.model), {
+      ...modelMeta(x),
+      control_arm: baselineArmOf(x.model),
+      verdict: x.v,
+      incomplete_reason: x.v === "INCOMPLETE" ? x.why : null,
+      stopped_early: x.r?.stopped_early ?? false,
+      ...(x.r ? { planned_mdd_points: x.r.mdd_points } : {}),
+      realized: x.ran ? realized(x.r!) : null,
+      ...(x.ran ? {
+        n: x.r!.stat.n, d: pts(x.r!.stat.d), lo: pts(x.r!.stat.lo), hi: pts(x.r!.stat.hi),
+        ...(x.r!.reliability ? { reliability: publicReliability(x.r!.reliability) } : {}),
+        areas: [
+          { name: o.area ?? x.r!.area ?? TASK_SET.area, d: pts(x.r!.stat.d), lo: pts(x.r!.stat.lo), hi: pts(x.r!.stat.hi) },
+          ...(x.r!.strata ?? []).map((st) => ({ name: st.name, d: pts(st.stat.d), lo: pts(st.stat.lo), hi: pts(st.stat.hi) })),
+        ],
+      } : {}),
+    }]))
+    : undefined;
   return {
     schema: RECORD.schema, week: o.week, task_set: o.task_set ?? TASK_SET.record, candidate: { sha: o.candidate }, stable: o.stable, window: o.window, verdict: top,
     mdd_points: mddPoints, interval: RECORD.interval,
-    models: Object.fromEntries(ran.map((x) => [id(x.model), { ...modelMeta(x), n: x.r!.stat.n, d: pts(x.r!.stat.d), lo: pts(x.r!.stat.lo), hi: pts(x.r!.stat.hi), ...(x.r!.none.pairs >= 1 && Number.isFinite(x.r!.none.diff) && Number.isFinite(x.r!.none.lo) && Number.isFinite(x.r!.none.hi) ? { vs_none: { d: pts(x.r!.none.diff), lo: pts(x.r!.none.lo), hi: pts(x.r!.none.hi) } } : {}), ...(x.r!.reliability ? { reliability: publicReliability(x.r!.reliability) } : {}) }])),
-    model_verdicts: Object.fromEntries(each.map((x) => [id(x.model), { ...modelMeta(x), verdict: x.v, incomplete_reason: x.v === "INCOMPLETE" ? x.why : null, stopped_early: x.r?.stopped_early ?? false, ...(x.r ? { planned_mdd_points: x.r.mdd_points } : {}), realized: x.ran ? realized(x.r!) : null }])),
-    areas: ran.flatMap((x) => [
+    models: Object.fromEntries(ranRelease.map((x) => [id(x.model), { ...modelMeta(x), n: x.r!.stat.n, d: pts(x.r!.stat.d), lo: pts(x.r!.stat.lo), hi: pts(x.r!.stat.hi), ...(x.r!.none.pairs >= 1 && Number.isFinite(x.r!.none.diff) && Number.isFinite(x.r!.none.lo) && Number.isFinite(x.r!.none.hi) ? { vs_none: { d: pts(x.r!.none.diff), lo: pts(x.r!.none.lo), hi: pts(x.r!.none.hi) } } : {}), ...(x.r!.reliability ? { reliability: publicReliability(x.r!.reliability) } : {}) }])),
+    model_verdicts: Object.fromEntries(releaseEach.map((x) => [id(x.model), { ...modelMeta(x), verdict: x.v, incomplete_reason: x.v === "INCOMPLETE" ? x.why : null, stopped_early: x.r?.stopped_early ?? false, ...(x.r ? { planned_mdd_points: x.r.mdd_points } : {}), realized: x.ran ? realized(x.r!) : null }])),
+    ...(advisoryModels ? { advisory_models: advisoryModels } : {}),
+    areas: ranRelease.flatMap((x) => [
       { name: o.area ?? x.r!.area ?? TASK_SET.area, model: id(x.model), d: pts(x.r!.stat.d), lo: pts(x.r!.stat.lo), hi: pts(x.r!.stat.hi) },
       ...(x.r!.strata ?? []).map((st) => ({ name: st.name, model: id(x.model), d: pts(st.stat.d), lo: pts(st.stat.lo), hi: pts(st.stat.hi) })),
     ]),
-    flags, incomplete_reason: top === "INCOMPLETE" ? each.map((x) => (multi ? id(x.model) + ": " : "") + (x.why ?? "no reason recorded")).join("; ") : null,
-    stopped_early: each.some((x) => x.r?.stopped_early ?? false),
+    flags, incomplete_reason: top === "INCOMPLETE" ? verdictScope.map((x) => (verdictScope.length > 1 ? id(x.model) + ": " : "") + (x.why ?? "no reason recorded")).join("; ") : null,
+    stopped_early: verdictScope.some((x) => x.r?.stopped_early ?? false),
     stale_after: { verdict: top === "HOLD" ? null : stale, flags: stale },
     realized: lead ? realized(lead.r!) : null,
     results_check: o.results_check, prereg: RECORD.prereg, results: o.results, run: o.run,
@@ -784,7 +822,10 @@ export function resultsMarkdown(
 ): string {
   const line = (m: ModelKey, a: WeeklyArm) => {
     const rows = ofModel(all, m), k = Array.isArray(kept) ? kept : (kept[m] ?? []), g = k.flatMap((t) => gradedOf(rows, t, a, m)), planned = k.length * sessionsPerTaskOf(m, a);
-    return "| `" + armIds(m)[a] + "` | " + g.length + " of " + planned + " | " + g.filter((r) => r.pass).length + " of " + g.length + " | $" + rows.filter((r) => r.arm === a).reduce((x, r) => x + (r.cost_usd ?? 0), 0).toFixed(2) + " |";
+    const armRows = rows.filter((r) => r.arm === a);
+    const missingCost = m === "astra" && armRows.some((r) => (r.outcome === "graded" || r.responded) && (r.cost_usd === null || !Number.isFinite(r.cost_usd)));
+    const costCell = missingCost ? "n/a (unsettled)" : "$" + armRows.reduce((x, r) => x + (r.cost_usd ?? 0), 0).toFixed(2);
+    return "| `" + armIds(m)[a] + "` | " + g.length + " of " + planned + " | " + g.filter((r) => r.pass).length + " of " + g.length + " | " + costCell + " |";
   };
   let out = "# " + title + "\n\n| Arm | Sessions graded | Passes | Metered cost |\n|---|---|---|---|\n" + models.flatMap((m) => armNamesOf(m).map((a) => line(m, a))).join("\n") + "\n";
   if (!options?.includeReliability) return out;
@@ -870,6 +911,20 @@ export function smokeCheck(all: WeeklyRow[], tars: ArmTars, tasks: string[], mod
   const mine = ofModel(all, model);
   const p = partRan(mine.filter((r) => r.arm === "candidate"), "candidate", tars, tasks, routing);
   const pNone = model === "astra" ? partRan(mine.filter((r) => r.arm === "none"), "none", tars, tasks, routing) : { why: [], supply: [], exposure: [] };
+  const astraRig: string[] = [];
+  if (model === "astra") {
+    const taskSet = new Set(tasks);
+    for (const arm of armNamesOf("astra")) {
+      const armRows = mine.filter((r) => r.arm === arm && taskSet.has(r.task));
+      const missingCost = armRows.filter((r) => r.cost_usd === null || !Number.isFinite(r.cost_usd)).length;
+      if (missingCost) astraRig.push(arm + ": " + missingCost + " smoke session(s) missing verified proxy settlement (cost_usd null)");
+      const spent = armRows.reduce((x, r) => x + (r.cost_usd ?? 0), 0);
+      const cap = PILOTS.astra.settleCaps[arm];
+      if (spent > cap) astraRig.push(arm + ": smoke settled $" + spent.toFixed(2) + ", above pilot cap $" + cap);
+    }
+    const missingListing = p.exposure.filter((x) => /skill listing/.test(x));
+    if (missingListing.length) astraRig.push(...missingListing);
+  }
   const n = (re: RegExp) => p.exposure.filter((x) => re.test(x)).length;
   const parts = [
     [n(/skill listing/), "gstack's skill listing did not reach the model"],
@@ -880,6 +935,6 @@ export function smokeCheck(all: WeeklyRow[], tars: ArmTars, tasks: string[], mod
   if (candSwitch && stableSwitch && candSwitch !== stableSwitch) {
     parts.push("candidate sets skill_routing " + candSwitch + " while stable sets it " + stableSwitch);
   }
-  return { rig: [...p.why, ...p.supply, ...pNone.why, ...pNone.supply], flag: parts.length ? "exposure changed: " + parts.join("; ") : null, detail: [...p.exposure, ...pNone.exposure] };
+  return { rig: [...p.why, ...p.supply, ...pNone.why, ...pNone.supply, ...astraRig], flag: parts.length ? "exposure changed: " + parts.join("; ") : null, detail: [...p.exposure, ...pNone.exposure] };
 }
 export const isGstackArm = (a: string): a is GstackArm => (GSTACK_ARMS as readonly string[]).includes(a);

@@ -396,7 +396,10 @@ class LanebWeeklyCodexAgent(LanebB2CodexAgent):
     def _run_codex(self, container: str, prompt: str, token: str, evdir: Path, log) -> dict:
         # Validate codex_env and any model_catalog_json override before any exec runs so missing/tampered files fail closed.
         weekly_codex_plain_env(self.options.codex_env, "__SESSION_TOKEN__", self.options.codex_home)
-        catalog_path = codex_catalog_path_from_argv(self.options.codex_argv)
+        try:
+            catalog_path = codex_catalog_path_from_argv(self.options.codex_argv)
+        except ValueError as e:
+            raise LanebInfraError(f"arm {self.options.arm}: {e}") from e
         if catalog_path is not None:
             want_sha = ASTRA_CATALOG_SHA256 if catalog_path == ASTRA_CATALOG_PATH else None
             res = self._exec(container, codex_catalog_verify_script(catalog_path, want_sha), timeout=laneb_agent.PROBE_TIMEOUT_S)

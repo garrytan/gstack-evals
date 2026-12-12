@@ -185,11 +185,11 @@ export const WEEK_CAPS = {
   opus: { model: 535, ubicloud: 75, meter: 35 },
   sol: { model: 320, ubicloud: 35, meter: 20 },
   neon: { model: 465, ubicloud: 15, meter: 20 },
-  astra: { model: 368, ubicloud: 18, meter: 20 },
+  astra: { model: 348, ubicloud: 18, meter: 20 },
 } as const;
 export const wingPaid = (m: ModelKey) => WEEK_CAPS[m].model + WEEK_CAPS[m].ubicloud;
 export const weekStop = (models: readonly ModelKey[]) => models.reduce((x, m) => x + wingPaid(m) + WEEK_CAPS[m].meter, 0);
-export const PART_CAPS = { opus: [204, 203, 203], sol: [119, 118, 118], neon: [480], astra: [386] } as const;
+export const PART_CAPS = { opus: [204, 203, 203], sol: [119, 118, 118], neon: [480], astra: [366] } as const;
 export const partsOf = (m: ModelKey) => PART_CAPS[m].length;
 export const PILOT = { item: "weekly-pilot", capUsd: 20, concurrent: 2, settleCaps: { candidate: 5, stable: 5, none: 3.5 } } as const;
 export const SOL_PILOT = { item: "weekly-pilot-sol", capUsd: 20, concurrent: 2, settleCaps: { candidate: 3, stable: 3, none: 2 } } as const;
