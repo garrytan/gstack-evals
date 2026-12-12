@@ -2,7 +2,7 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { contaminationSearch, formsOf, otherPattern, scanText } from "../../lanes/weekly-stable/arms.ts";
@@ -4000,6 +4000,101 @@ describe("PR #529 Pass-2 deferred guards and v2 end-to-end pipeline", () => {
       rmSync(tmp, { recursive: true, force: true });
     }
   }, 30_000);
+
+  test("multiLangPreTaskSetupScript works on older git that rejects '--' on remote remove while keeping '--' for dash-prefixed remotes", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "w50-old-git-remote-"));
+    try {
+      const realGit = spawnSync("which", ["git"], { encoding: "utf8" }).stdout.trim();
+      expect(realGit.length).toBeGreaterThan(0);
+
+      // Wrapper simulating older git (as in rust-lang__rust-bindgen-3390) where "git remote remove -- <name>" fails with exit 129
+      const shimDir = join(tmp, "old-git-bin");
+      mkdirSync(shimDir, { recursive: true });
+      const shimGit = join(shimDir, "git");
+      writeFileSync(
+        shimGit,
+        [
+          "#!/bin/sh",
+          'prev=""',
+          "in_rm=0",
+          'for arg in "$@"; do',
+          '  if [ "$prev" = "remote" ] && { [ "$arg" = "remove" ] || [ "$arg" = "rm" ]; }; then',
+          "    in_rm=1",
+          '  elif [ "$in_rm" = "1" ] && [ "$arg" = "--" ]; then',
+          '    echo "usage: git remote remove <name>" >&2',
+          "    exit 129",
+          "  fi",
+          '  prev="$arg"',
+          "done",
+          "exec '" + realGit + "' \"$@\"",
+        ].join("\n") + "\n",
+      );
+      chmodSync(shimGit, 0o755);
+
+      const envWithPath = (homeDir: string, hmOrigin: string, pathPrefix?: string) => ({
+        ...process.env,
+        PATH: pathPrefix ? pathPrefix + ":" + (process.env.PATH ?? "") : (process.env.PATH ?? ""),
+        HOME: homeDir,
+        GIT_CONFIG_GLOBAL: join(homeDir, ".gitconfig"),
+        GIT_CONFIG_NOSYSTEM: "1",
+        HM_ORIGIN: hmOrigin,
+      });
+
+      const initRepo = (name: string, remotes: string[]) => {
+        const dir = join(tmp, name);
+        mkdirSync(dir, { recursive: true });
+        const initHome = join(tmp, "init-" + name);
+        mkdirSync(initHome, { recursive: true });
+        const env = envWithPath(initHome, join(tmp, "init-" + name + ".git"));
+        expect(spawnSync(realGit, ["-C", dir, "init", "-q"], { encoding: "utf8", env }).status).toBe(0);
+        for (const rem of remotes) {
+          expect(spawnSync(realGit, ["-C", dir, "remote", "add", "--", rem, "https://example.com/" + rem + ".git"], { encoding: "utf8", env }).status).toBe(0);
+        }
+        return dir;
+      };
+
+      // Negative control: older-git shim reproduces the exact failure when "--" is passed to git remote remove
+      const reproRepo = initRepo("repro", ["origin"]);
+      const reproHome = join(tmp, "home-repro");
+      mkdirSync(reproHome, { recursive: true });
+      const oldEnv = envWithPath(reproHome, join(tmp, "repro-origin.git"), shimDir);
+      const oldDoubleDash = spawnSync(shimGit, ["-C", reproRepo, "remote", "remove", "--", "origin"], { encoding: "utf8", env: oldEnv });
+      expect(oldDoubleDash.status).toBe(129);
+      expect(oldDoubleDash.stderr).toContain("usage: git remote remove <name>");
+
+      // Positive path on older git: non-dash remotes (origin, upstream) strip cleanly without "--"
+      const oldOkRepo = initRepo("old-ok", ["origin", "upstream"]);
+      const oldOkHome = join(tmp, "home-old-ok");
+      mkdirSync(oldOkHome, { recursive: true });
+      const oldOkEnv = envWithPath(oldOkHome, join(tmp, "old-ok-origin.git"), shimDir);
+      const oldOkRes = spawnSync("/bin/sh", ["-c", multiLangPreTaskSetupScript(oldOkRepo)], { encoding: "utf8", env: oldOkEnv });
+      expect(oldOkRes.status).toBe(0);
+      expect(spawnSync(realGit, ["-C", oldOkRepo, "remote"], { encoding: "utf8", env: oldOkEnv }).stdout.trim()).toBe("");
+      expect(spawnSync(realGit, ["config", "--global", "--get", "receive.shallowUpdate"], { encoding: "utf8", env: oldOkEnv }).stdout.trim()).toBe("true");
+
+      // Fail-closed on older git when a dash-prefixed remote exists: script keeps "--" for "-*" and exits non-zero before mutating global git config
+      const oldDashRepo = initRepo("old-dash", ["origin", "-extra"]);
+      const oldDashHome = join(tmp, "home-old-dash");
+      mkdirSync(oldDashHome, { recursive: true });
+      const oldDashEnv = envWithPath(oldDashHome, join(tmp, "old-dash-origin.git"), shimDir);
+      const oldDashRes = spawnSync("/bin/sh", ["-c", multiLangPreTaskSetupScript(oldDashRepo)], { encoding: "utf8", env: oldDashEnv });
+      expect(oldDashRes.status).not.toBe(0);
+      expect(spawnSync(realGit, ["-C", oldDashRepo, "remote"], { encoding: "utf8", env: oldDashEnv }).stdout.trim().split("\n")).toContain("-extra");
+      expect(spawnSync(realGit, ["config", "--global", "--get", "receive.shallowUpdate"], { encoding: "utf8", env: oldDashEnv }).status).not.toBe(0);
+
+      // Positive path on modern git: mixed standard and dash-prefixed remotes (-extra, --help) all strip cleanly
+      const modernRepo = initRepo("modern-dash", ["origin", "upstream", "-extra", "--help"]);
+      const modernHome = join(tmp, "home-modern");
+      mkdirSync(modernHome, { recursive: true });
+      const modernEnv = envWithPath(modernHome, join(tmp, "modern-origin.git"));
+      const modernRes = spawnSync("/bin/sh", ["-c", multiLangPreTaskSetupScript(modernRepo)], { encoding: "utf8", env: modernEnv });
+      expect(modernRes.status).toBe(0);
+      expect(spawnSync(realGit, ["-C", modernRepo, "remote"], { encoding: "utf8", env: modernEnv }).stdout.trim()).toBe("");
+      expect(spawnSync(realGit, ["config", "--global", "--get", "receive.shallowUpdate"], { encoding: "utf8", env: modernEnv }).stdout.trim()).toBe("true");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 
   test("pre-run change 10 calibrates Sol high rates/caps and enforces estimate-route proxy bounds (NEON_ENABLED enabled in change 11)", () => {
     expect(existsSync(join(REPO, CHANGE10, "README.md"))).toBe(true);
