@@ -32,7 +32,7 @@ import { hostFingerprint, rigAdmission } from "../../rig/admission.ts";
 import { recipeHash } from "../../rig/recipe.ts";
 import { openLocalLedger, STAGE_STOP_SCOPE } from "../../runner/ledger/local.ts";
 import { journaledStop, openLease, settleLease } from "../../runner/ledger/ledger.ts";
-import { LedgerError, type CloseFile } from "../../runner/ledger/record.ts";
+import { LedgerError, readItem, type CloseFile } from "../../runner/ledger/record.ts";
 import { journalCapStops, reconcileJournal } from "../../runner/proxy/metering-proxy.ts";
 import { DEFAULT_MAX_TOOL_OUTPUT_BYTES, type ArtifactBoundsConfig } from "../../trial/artifacts.ts";
 import { DEFAULT_RESOLVER_MODE } from "../../trial/offering.ts";
@@ -561,9 +561,34 @@ async function runMeteredSkillEvalPreflight(
       });
     } catch (error) {
       if (claimedFreshRunFile) {
+        let itemBoundToUs = false;
         try {
-          rmSync(runFile, { force: true });
+          itemBoundToUs = readItem(call.record.path, call.item!).run_id === opts.runId;
         } catch {}
+        if (itemBoundToUs) {
+          try {
+            atomicWriteJson(runFile, {
+              schema_version: 1,
+              run_id: opts.runId,
+              verdict_id: opts.verdictId,
+              started_at: opts.startedAt,
+              committed_before: opts.committedBefore,
+              ...(opts.heldBefore ? { held_before: opts.heldBefore } : {}),
+              ...(opts.unknownBefore ? { unknown_before: opts.unknownBefore } : {}),
+              repair: opts.repair,
+              recovery: null,
+              ended: {
+                exit_code: 2,
+                reasons: [error instanceof LedgerError ? error.code + " " + error.message : String((error as Error)?.message ?? error)],
+                committed: 0,
+              },
+            } satisfies RunFile);
+          } catch {}
+        } else {
+          try {
+            rmSync(runFile, { force: true });
+          } catch {}
+        }
       }
       if (error instanceof LedgerError) {
         const stop: Stop = { code: error.code, message: error.message };
@@ -574,6 +599,8 @@ async function runMeteredSkillEvalPreflight(
     }
     leaseId = lease.lease_id;
     mkdirSync(join(opts.out, "proxy"), { recursive: true });
+    // Create the journal file before publishing recovery metadata so a SIGKILL before MeteringProxy.start() never hits ENOENT on --resume.
+    writeFileSync(journal, "", { flag: "a" });
     // Persist recovery metadata BEFORE the first live probe sends so a mid-probe crash settles cleanly on --resume.
     atomicWriteJson(runFile, {
       schema_version: 1,
@@ -687,12 +714,22 @@ async function runMeteredSkillEvalPreflight(
   } catch (error) {
     if (leaseId && !leaseSettled) {
       let closed: CloseFile | null = null;
+      let journalReadable = true;
+      let stopScope: string | undefined;
       try {
-        if (existsSync(journal)) await reconcileJournal(journal, local);
-      } catch {}
-      try {
-        closed = settleLease(call.record.path, local, leaseId);
-      } catch {}
+        if (existsSync(journal)) {
+          await reconcileJournal(journal, local);
+          const journaled = journalCapStops(journal);
+          stopScope = journaled.includes(leaseId) && call.stage ? STAGE_STOP_SCOPE : journaledStop(local, leaseId, { cap_stops: journaled });
+        }
+      } catch {
+        journalReadable = false;
+      }
+      if (journalReadable) {
+        try {
+          closed = settleLease(call.record.path, local, leaseId, undefined, stopScope);
+        } catch {}
+      }
       if (closed) {
         try {
           atomicWriteJson(join(opts.out, "run.json"), {
@@ -896,8 +933,22 @@ export async function skillEvalCommand(argv: string[], io: Io = consoleIo, env: 
       io.err(codeLines("E_USAGE", ["skill-eval: --resume continues a run on Claude Code or Codex; the fake host keeps no journal to resume"], HINT));
       return 2;
     }
-    const exit = isFakeHost(env) ? runOnFakeHost(call, report, io, env, json) : await runOnRealHost(call, report, io, env, json, dockerRig, gateOpts);
-    return mirrorReceipts(call, io, json) ? exit : 2;
+    const fake = isFakeHost(env);
+    const exit = fake ? runOnFakeHost(call, report, io, env, json) : await runOnRealHost(call, report, io, env, json, dockerRig, gateOpts);
+    const ownedOut =
+      fake ||
+      exit !== 2 ||
+      (() => {
+        const rf = join(call.resume?.dir ?? call.out.path, "run.json");
+        if (!existsSync(rf)) return false;
+        try {
+          const parsed = JSON.parse(readFileSync(rf, "utf8")) as Partial<RunFile>;
+          return Boolean(call.resume) || parsed.run_id === call.runId;
+        } catch {
+          return false;
+        }
+      })();
+    return ownedOut && !mirrorReceipts(call, io, json) ? 2 : exit;
   } catch (error) {
     return internal(io, call, error, report?.env_names ?? [], env, json, mode);
   }
@@ -999,6 +1050,27 @@ export async function runOnRealHost(call: Call, report: PreflightReport, io: Io,
       return 2;
     }
     await recoverPriorRun(call, runFile, prior, env);
+  } else {
+    const occupied = checkFreshOutDir(runFile, out, call.runId);
+    if (occupied) {
+      printStops(io, [occupied]);
+      if (json) {
+        writeErrorRecord(
+          null,
+          errorRecord(
+            {
+              code: occupied.code,
+              operation: "preflight",
+              message: occupied.code + " " + occupied.message,
+              context: errorContext(call, report.env_names, env),
+            },
+            env,
+          ),
+          io.out,
+        );
+      }
+      return 2;
+    }
   }
   const priorCommittedBefore = prior ? prior.committed_before + (prior.ended?.committed ?? 0) : 0;
   let committedBefore = priorCommittedBefore;

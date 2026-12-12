@@ -11,7 +11,7 @@ import {
 } from "../../src/rig/preflight-gate.ts";
 import { readItem } from "../../src/runner/ledger/record.ts";
 import { LocalLedger } from "../../src/runner/ledger/local.ts";
-import { recordApproval, settleLease } from "../../src/runner/ledger/ledger.ts";
+import { openLease, recordApproval, settleLease } from "../../src/runner/ledger/ledger.ts";
 import { journalCapStops } from "../../src/runner/proxy/metering-proxy.ts";
 import { journalSpend } from "../../src/scoring/journal-spend.ts";
 import { mirrorRun } from "../../src/skill-eval/cli/mirror.ts";
@@ -1643,5 +1643,206 @@ describe("metered and budgeted live preflight probes in skill-eval", () => {
     const runAfter2 = JSON.parse(readFileSync(join(ws.outDir, "run.json"), "utf8"));
     expect(runAfter2.started_at).toBe(originalStartedAt);
     expect(runAfter2.unknown_before).toBe(1);
+  });
+
+  test("OpenRouter 5xx with explicit positive usage.cost (no token counts) bills usage.cost instead of waiving to $0", async () => {
+    const ws = setupJudgedWorkspace({ item: "openrouter-5xx-explicit-cost" });
+    const mock = startMockProviderServer((hit) => {
+      if (hit.pathname === "/api/v1/messages") {
+        // Upstream 500 with missing token counts but explicit OpenRouter usage.cost = $0.0042 (4,200 micros)
+        return new Response(
+          JSON.stringify({
+            error: { message: "upstream 500 after partial generation" },
+            usage: { cost: 0.0042 },
+          }),
+          { status: 500, headers: { "content-type": "application/json" } },
+        );
+      }
+      return openaiOkResponse(14, 4);
+    });
+    const orEnv = stubEnv({ OPENROUTER_API_KEY: "sk-or-stub-openrouter-0000000001" });
+    const { call, report } = buildCallAndReport(ws, {
+      host: "claude",
+      model: "google/gemini-4-neon",
+      spendCap: "110",
+      item: "openrouter-5xx-explicit-cost",
+      env: orEnv,
+    });
+    const exit = await runOnRealHost(
+      call,
+      report,
+      { out: () => {}, err: () => {} },
+      orEnv,
+      true,
+      makeKeylessMockRig({}),
+      { preflightSelftest: mockOkSelftest, preflightFetch: mock.fetchImpl },
+    );
+    expect(exit).toBe(2);
+    const receipt = JSON.parse(readFileSync(join(ws.outDir, "preflight.json"), "utf8")) as PreflightReceipt;
+    expect(receipt.ok).toBe(false);
+    expect(receipt.spent_micros).toBe(4_200);
+    expect(readItem(ws.recordPath, "openrouter-5xx-explicit-cost").committed_micros).toBe(4_200);
+    const journalLines = readJournalEntries(join(ws.outDir, "proxy", "journal.ndjson"));
+    const outcomeLine = journalLines.find((l) => l.kind === "outcome");
+    expect(outcomeLine).toBeDefined();
+    expect(outcomeLine!.no_usage_5xx).toBeUndefined();
+    expect(outcomeLine!.billed_micros).toBe(4_200);
+  });
+
+  test("sub-threshold fresh run refuses occupied --out without touching files, and --mirror skips copying rival run or wiping prior mirror on pre-claim refusal", async () => {
+    const ws = setupJudgedWorkspace({ item: "sub-threshold-occupied-mirror" });
+    await lockWorkspace(ws, true);
+    mkdirSync(join(ws.outDir, "proxy"), { recursive: true });
+    const rivalRun = {
+      schema_version: 1,
+      run_id: "r_rival_live",
+      verdict_id: "r_rival_live",
+      started_at: "2026-12-12T00:00:00.000Z",
+      committed_before: 777,
+      repair: null,
+      recovery: { lease_id: "lease_rival_open", proxy_container: "", journal: join(ws.outDir, "proxy", "journal.ndjson") },
+    };
+    const rivalRunBytes = JSON.stringify(rivalRun, null, 2) + "\n";
+    writeFileSync(join(ws.outDir, "run.json"), rivalRunBytes);
+    writeFileSync(join(ws.outDir, "verdict.json"), JSON.stringify({ verdict_id: "r_rival_live", secret_marker: "rival-data" }));
+
+    const mirrorDir = join(ws.dir, "mirror");
+    mkdirSync(mirrorDir, { recursive: true });
+    const priorMirrorVerdict = JSON.stringify({ verdict_id: "prior-mirror-kept" });
+    writeFileSync(join(mirrorDir, "verdict.json"), priorMirrorVerdict);
+
+    // 1. Sub-threshold (< $100) fresh run via skillEvalCommand with --mirror refuses E_LEASE_UNSETTLED, leaves run.json + error.json untouched, and leaves mirrorDir untouched
+    const fakeEnv = stubEnv(setupFakeDockerEnv(ws.dir));
+    const { argv: subArgs } = buildCallAndReport(ws, {
+      spendCap: "50",
+      item: "sub-threshold-occupied-mirror",
+      env: fakeEnv,
+      extraFlags: ["--json", "--mirror", mirrorDir],
+    });
+    const subOut: string[] = [];
+    const subErr: string[] = [];
+    const subExit = await skillEvalCommand(
+      subArgs,
+      { out: (s) => subOut.push(s), err: (s) => subErr.push(s) },
+      fakeEnv,
+      "run",
+      { preflightSelftest: mockOkSelftest },
+    );
+    expect(subExit).toBe(2);
+    expect(subErr.join("\n")).toContain("E_LEASE_UNSETTLED");
+    expect(readFileSync(join(ws.outDir, "run.json"), "utf8")).toBe(rivalRunBytes);
+    expect(existsSync(join(ws.outDir, "error.json"))).toBe(false);
+    // Mirror MUST still hold its prior verdict (neither overwritten with rival's verdict nor deleted)
+    expect(readFileSync(join(mirrorDir, "verdict.json"), "utf8")).toBe(priorMirrorVerdict);
+
+    // 2. Fresh run on empty --out that fails Check A selftest before claiming --out does NOT wipe existing mirror files
+    const emptyOut = join(ws.dir, "empty-out");
+    const { argv: failSelftestArgs } = buildCallAndReport(ws, {
+      spendCap: "110",
+      item: "sub-threshold-occupied-mirror",
+      outDir: emptyOut,
+      env: fakeEnv,
+      extraFlags: ["--json", "--mirror", mirrorDir],
+    });
+    const sfExit = await skillEvalCommand(
+      failSelftestArgs,
+      { out: () => {}, err: () => {} },
+      fakeEnv,
+      "run",
+      {
+        preflightSelftest: async () => ({
+          ok: false,
+          code: "E_PREFLIGHT_SELFTEST" as const,
+          durationMs: 1,
+          checks: [
+            {
+              id: "grader-mutation",
+              ok: false,
+              code: "E_PREFLIGHT_SELFTEST" as const,
+              controlPassed: true,
+              mutationCaught: false,
+              caughtCodes: [],
+              detail: "planted selftest failure",
+              durationMs: 1,
+            },
+          ],
+        }),
+      },
+    );
+    expect(sfExit).toBe(2);
+    expect(readFileSync(join(mirrorDir, "verdict.json"), "utf8")).toBe(priorMirrorVerdict);
+  });
+
+  test("journal file exists on disk before probe 1 starts so pre-send SIGKILL recovers without ENOENT", async () => {
+    const ws = setupJudgedWorkspace({ item: "pre-send-journal-exists" });
+    // Verify that runMeteredSkillEvalPreflight creates journal.ndjson before probe 1 fires
+    let journalExistedDuringProbe = false;
+    const mock = startMockProviderServer((hit) => {
+      if (hit.pathname === "/v1/messages") {
+        journalExistedDuringProbe = existsSync(join(ws.outDir, "proxy", "journal.ndjson"));
+        return anthropicOkResponse(12, 4);
+      }
+      return openaiOkResponse(10, 4);
+    });
+    const { call, report } = buildCallAndReport(ws, { spendCap: "110", item: "pre-send-journal-exists" });
+    const exit = await runOnRealHost(
+      call,
+      report,
+      { out: () => {}, err: () => {} },
+      stubEnv(),
+      true,
+      makeKeylessMockRig({}),
+      { preflightSelftest: mockOkSelftest, preflightFetch: mock.fetchImpl },
+    );
+    expect([0, 3]).toContain(exit);
+    expect(journalExistedDuringProbe).toBe(true);
+
+    // Simulate a SIGKILL right after atomicWriteJson(runFile) with an empty pre-created journal.ndjson and an open lease
+    const wsKill = setupJudgedWorkspace({ item: "pre-send-sigkill-recover" });
+    const local = LocalLedger.open(wsKill.ledgerPath);
+    const openOnlyLease = openLease(wsKill.recordPath, local, {
+      item: "pre-send-sigkill-recover",
+      run_id: "r_presend_kill",
+      amount_micros: 110_000_000,
+    });
+    local.close();
+    const emptyJournal = join(wsKill.outDir, "proxy", "journal.ndjson");
+    mkdirSync(join(wsKill.outDir, "proxy"), { recursive: true });
+    writeFileSync(emptyJournal, "", { flag: "a" });
+    writeFileSync(
+      join(wsKill.outDir, "run.json"),
+      JSON.stringify({
+        schema_version: 1,
+        run_id: "r_presend_kill",
+        verdict_id: "r_presend_kill",
+        started_at: "2026-12-12T00:00:00.000Z",
+        committed_before: 0,
+        repair: null,
+        recovery: { lease_id: openOnlyLease.lease_id, proxy_container: "", journal: emptyJournal },
+      }),
+    );
+
+    const mock2 = startMockProviderServer((hit) => {
+      if (hit.pathname === "/v1/messages") return anthropicOkResponse(12, 4);
+      return openaiOkResponse(10, 4);
+    });
+    const { call: rCall, report: rReport } = buildCallAndReport(wsKill, {
+      spendCap: "110",
+      item: "pre-send-sigkill-recover",
+      resume: wsKill.outDir,
+    });
+    const rExit = await runOnRealHost(
+      rCall,
+      rReport,
+      { out: () => {}, err: () => {} },
+      stubEnv(),
+      true,
+      makeKeylessMockRig({}),
+      { preflightSelftest: mockOkSelftest, preflightFetch: mock2.fetchImpl },
+    );
+    expect([0, 3]).toContain(rExit);
+    const state = readItem(wsKill.recordPath, "pre-send-sigkill-recover");
+    expect(state.open).toBeNull();
+    expect(state.leases[0]!.close?.spent_micros).toBe(0);
   });
 });
