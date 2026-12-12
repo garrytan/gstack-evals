@@ -16,7 +16,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { canonical, judgeKey, sessionKey, SESSION_KEY_PARTS, type SessionKey, type SessionKeyInput } from "../trial/cache.ts";
 import { removeTree } from "../trial/cleanup.ts";
-import { capStopFile, sessionDir, type ReviewEntry } from "../trial/review/run.ts";
+import { capStopFile, isValidReviewEntry, readReviewJournalEntries, sessionDir, type ReviewEntry } from "../trial/review/run.ts";
 import { DEFAULT_BRANCHES } from "../trial/review/unit.ts";
 import { loadSuite, resolveUnit, SUITES_DIR } from "../../lanes/review-noloss/suite.ts";
 import { readUnit, type SmUnit } from "../../lanes/outcome-skills/statemachines/unit.ts";
@@ -322,17 +322,28 @@ export function reviewFailure(r: Pick<TrialRecord, "termination" | "provider_sto
  * Every entry of a review-units journal (cells.ndjson), in order, repeated cells kept. readReviewJournal merges a repeated
  * cell into its last entry, which would hide a duplicate cell from the smoke's and the grid's one-session-per-cell checks.
  */
-function journalEntries(out: string): ReviewEntry[] {
+function journalEntries(out: string, onWarning: (line: string) => void = console.error): ReviewEntry[] {
+  return readReviewJournalEntries(out, onWarning).entries;
+}
+
+/** Best-effort count of valid entries for non-zero exit diagnostics; never throws so cap stops and signal exits are never masked. */
+function bestEffortJournalCount(out: string): number {
   const file = join(out, "cells.ndjson");
-  if (!existsSync(file)) return [];
-  return readFileSync(file, "utf8").split("\n").flatMap((line) => {
-    if (!line.trim()) return [];
-    try {
-      return [JSON.parse(line) as ReviewEntry];
-    } catch {
-      return [];
+  if (!existsSync(file)) return 0;
+  try {
+    let count = 0;
+    for (const line of readFileSync(file, "utf8").split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        if (isValidReviewEntry(JSON.parse(line))) count++;
+      } catch {
+        continue;
+      }
     }
-  });
+    return count;
+  } catch {
+    return 0;
+  }
 }
 
 function cleanUnitTrees(out: string, log: string): void {
@@ -489,8 +500,19 @@ export function reviewUnitsRunner(c: LoopConfig & { runner: ReviewUnitsRunnerCon
         } finally {
           cleanUnitTrees(out, log);
         }
-        const journal = journalEntries(out);
-        if (code !== 0) throw new (code === CAP_STOP_EXIT || existsSync(capStopFile(out)) ? RunnerCapStop : Error)("review-units exited " + code + (journal.length ? " after journaling " + journal.length + " session(s); a stopped grid is incomplete, and its outputs stay in " + out : " with no session journaled") + "; see " + log);
+        if (code !== 0) {
+          const count = bestEffortJournalCount(out);
+          throw new (code === CAP_STOP_EXIT || existsSync(capStopFile(out)) ? RunnerCapStop : Error)("review-units exited " + code + (count ? " after journaling " + count + " session(s); a stopped grid is incomplete, and its outputs stay in " + out : " with no session journaled") + "; see " + log);
+        }
+        const journal = journalEntries(out, (warning) => {
+          try {
+            mkdirSync(dirname(log), { recursive: true });
+            appendFileSync(log, warning + "\n");
+          } catch {
+            // warning log is best-effort and must never mask the runner outcome
+          }
+          console.error(warning);
+        });
         const unitsFile = join(out, "units.json");
         const taskDir = new Map(existsSync(unitsFile) ? (JSON.parse(readFileSync(unitsFile, "utf8")) as { units: { id: string; task: string }[] }).units.map((u) => [u.id, u.task]) : []);
         for (const e of journal) {

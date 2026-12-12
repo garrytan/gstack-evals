@@ -645,6 +645,7 @@ Each entry gives the meaning, the fix, and these facts:
 | [E_PREFLIGHT_SELFTEST](#e_preflight_selftest) | 2 | U20 |
 | [E_PROVIDER_PREFLIGHT](#e_provider_preflight) | 2 | U20 |
 | [E_PREFLIGHT_GATE](#e_preflight_gate) | 2 | U20 |
+| [E_JOURNAL_CORRUPT](#e_journal_corrupt) | 2 | U20 |
 
 ## Exit 1: the edit lost something (FAIL)
 
@@ -5137,6 +5138,14 @@ The mandatory pre-fleet gate (keyless planted-bug selftest plus 1-call live prov
 Fix: Resolve every reported E_PREFLIGHT_SELFTEST or E_PROVIDER_PREFLIGHT failure and rerun; live Ubicloud boots and paid waves >= $100 have no bypass flag.
 
 Exit 2. Side effects: At most one minimal token-capped probe request per required route (typical &lt;$0.001, estimated &lt;=$0.01 on priced routes); no VM was booted and no paid wave started. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_JOURNAL_CORRUPT
+
+A review-units cells.ndjson journal contains a non-empty terminated line (a mid-file line or a newline-terminated final line) that is not valid JSON or not a valid review journal entry. Only an unterminated final line from an interrupted write is tolerated and reported; mid-file corruption stops the read so damaged records are never dropped silently.
+
+Fix: Inspect the named 1-based line number in cells.ndjson, restore the journal from the run's receipts sink copy, or start a new run in a new --out.
+
+Exit 2. Side effects: None on --resume before new spend; when raised after a completed runner step, that step's settled spend and files stay on disk. Retry safe: yes. Resumable: no. Owner: U20.
 
 ## Exit 3: calibration failed (INCOMPLETE)
 

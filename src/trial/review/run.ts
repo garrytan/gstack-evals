@@ -91,7 +91,7 @@
 //   path, or a dangling one at or above the sink, is refused too. Both checks run before any session.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { insideRepo } from "../../../lanes/review-noloss/suite.ts";
 import { BACKGROUND_WAIT_MS, MAX_TURNS, type SystemPrompt } from "../../adapters/claude-code/driver.ts";
@@ -402,19 +402,143 @@ export function sealedSinkProblem(suite: Pick<ReviewRunInput["suite"], "id" | "s
  */
 export const capStopFile = (out: string) => join(out, "cap-stops.ndjson");
 
-/** The journal of finished review sessions in an out directory, by cell. */
-export function readReviewJournal(out: string): Map<string, ReviewEntry> {
+/** Raised when a terminated non-empty line in cells.ndjson is not valid JSON or not a valid review journal entry. */
+export class JournalCorruptError extends Error {
+  readonly code = "E_JOURNAL_CORRUPT" as const;
+  readonly file: string;
+  readonly line: number;
+
+  constructor(file: string, line: number, reason: "json" | "shape") {
+    const detail = reason === "json" ? "is not valid JSON" : "is not a valid review journal entry";
+    super("E_JOURNAL_CORRUPT: " + file + " line " + line + " " + detail + "\n  fix: restore cells.ndjson from the run's receipts sink copy, or start a new run in a new --out");
+    this.name = "JournalCorruptError";
+    this.file = file;
+    this.line = line;
+  }
+}
+
+/** Whether a parsed JSON value has the required ReviewCell identity and record termination fields. */
+export function isValidReviewEntry(v: unknown): v is ReviewEntry {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+  const obj = v as Record<string, unknown>;
+  const cell = obj.cell;
+  if (!cell || typeof cell !== "object" || Array.isArray(cell)) return false;
+  const c = cell as Record<string, unknown>;
+  if (typeof c.model !== "string" || typeof c.arm !== "string" || typeof c.unit !== "string" || typeof c.pass !== "number" || !Number.isInteger(c.pass)) return false;
+  const rec = obj.record;
+  if (!rec || typeof rec !== "object" || Array.isArray(rec)) return false;
+  const term = (rec as Record<string, unknown>).termination;
+  if (!term || typeof term !== "object" || Array.isArray(term)) return false;
+  return typeof (term as Record<string, unknown>).kind === "string";
+}
+
+function parseReviewJournalLine(line: string): { ok: true; entry: ReviewEntry } | { ok: false; reason: "json" | "shape" } {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    return { ok: false, reason: "json" };
+  }
+  if (!isValidReviewEntry(parsed)) return { ok: false, reason: "shape" };
+  return { ok: true, entry: parsed };
+}
+
+export interface ReviewJournalRead {
+  entries: ReviewEntry[];
+  /** Non-null when the final non-empty line lacked a trailing newline (either valid JSON or a torn partial tail). */
+  unterminated: { line: number; valid: boolean } | null;
+}
+
+/**
+ * Reads every entry of a review-units journal (cells.ndjson) in order, keeping repeated cells.
+ * Terminated non-empty lines that fail to parse throw E_JOURNAL_CORRUPT naming the 1-based line number without quoting
+ * raw line text. Only an unterminated final line (missing trailing newline) is tolerated and visibly reported.
+ */
+export function readReviewJournalEntries(out: string, onWarning: (line: string) => void = console.error): ReviewJournalRead {
   const file = join(out, "cells.ndjson");
-  const map = new Map<string, ReviewEntry>();
-  if (!existsSync(file)) return map;
-  for (const line of readFileSync(file, "utf8").split("\n")) {
+  if (!existsSync(file)) return { entries: [], unterminated: null };
+  const raw = readFileSync(file, "utf8");
+  if (!raw.length) return { entries: [], unterminated: null };
+  const hasTrailingNewline = raw.endsWith("\n");
+  const lines = raw.split("\n");
+  const entries: ReviewEntry[] = [];
+  let unterminated: { line: number; valid: boolean } | null = null;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
     if (!line.trim()) continue;
-    try {
-      const e = JSON.parse(line) as ReviewEntry;
-      map.set(reviewCellId(e.cell), e);
-    } catch {
+    const lineNumber = i + 1;
+    const isUnterminatedFinal = !hasTrailingNewline && i === lines.length - 1;
+    const parsed = parseReviewJournalLine(line);
+    if (parsed.ok) {
+      entries.push(parsed.entry);
+      if (isUnterminatedFinal) {
+        unterminated = { line: lineNumber, valid: true };
+        onWarning("cells.ndjson warning: " + file + " line " + lineNumber + " is missing a trailing newline; its entry is preserved and the next append will start on a new line");
+      }
       continue;
     }
+    if (isUnterminatedFinal) {
+      unterminated = { line: lineNumber, valid: false };
+      onWarning("cells.ndjson warning: " + file + " line " + lineNumber + " is an unterminated torn final line and was ignored; completed prior cells are preserved");
+      continue;
+    }
+    throw new JournalCorruptError(file, lineNumber, parsed.reason);
+  }
+  return { entries, unterminated };
+}
+
+/**
+ * Appends one entry to cells.ndjson. If the existing file does not end with a newline, a valid unterminated final entry
+ * (or trailing whitespace) is preserved behind a leading newline separator, while an unparseable torn final line is
+ * truncated at its byte offset and reported so subsequent reads and resumes stay valid.
+ */
+export function appendReviewJournal(file: string, entry: ReviewEntry, log?: (line: string) => void): void {
+  const line = JSON.stringify(entry) + "\n";
+  let prefix = "";
+  if (existsSync(file)) {
+    const fd = openSync(file, "r+");
+    try {
+      const { size } = fstatSync(fd);
+      if (size > 0) {
+        const last = Buffer.alloc(1);
+        if (readSync(fd, last, 0, 1, size - 1) === 1 && last[0] !== 0x0a) {
+          const buf = Buffer.alloc(size);
+          let read = 0;
+          while (read < size) {
+            const n = readSync(fd, buf, read, size - read, read);
+            if (n <= 0) break;
+            read += n;
+          }
+          const slice = buf.subarray(0, read);
+          if (slice.length > 0 && slice[slice.length - 1] !== 0x0a) {
+            const lastNl = slice.lastIndexOf(0x0a);
+            const tailStart = lastNl === -1 ? 0 : lastNl + 1;
+            const tailText = slice.subarray(tailStart).toString("utf8");
+            if (!tailText.trim() || parseReviewJournalLine(tailText).ok) {
+              prefix = "\n";
+            } else {
+              let lineNumber = 1;
+              for (let i = 0; i < tailStart; i++) {
+                if (slice[i] === 0x0a) lineNumber++;
+              }
+              ftruncateSync(fd, tailStart);
+              log?.("cells.ndjson warning: " + file + " line " + lineNumber + " had an unterminated torn final line; truncated the incomplete tail before appending the next entry");
+            }
+          }
+        }
+      }
+    } finally {
+      closeSync(fd);
+    }
+  }
+  appendFileSync(file, prefix + line);
+}
+
+/** The journal of finished review sessions in an out directory, by cell. */
+export function readReviewJournal(out: string, onWarning: (line: string) => void = console.error): Map<string, ReviewEntry> {
+  const map = new Map<string, ReviewEntry>();
+  for (const e of readReviewJournalEntries(out, onWarning).entries) {
+    map.set(reviewCellId(e.cell), e);
   }
   return map;
 }
@@ -804,7 +928,7 @@ export async function runReviewUnits(o: ReviewRunInput, rig: HostRig, log: (line
     progress = recordSession(progress, cellName(cell), pvSession ? PV_PROGRESS[pvSession.end_state ?? "missing"] : ceoOutcome ? CEO_PROGRESS[ceoOutcome.end_state] : plan ? PROGRESS[planScore(entry)] : kind === "timeout" ? "timeout" : parse.kind === "findings" ? "pass" : parse.kind === "incomplete" ? "missing" : "fail", wall / 1000 / ran, o.parallel);
     writeProgress(o.out, progress);
     if (kind !== "cap_stop") {
-      appendFileSync(journal, JSON.stringify(entry) + "\n");
+      appendReviewJournal(journal, entry, log);
       settledCells.add(reviewCellId(cell));
     } else {
       appendFileSync(capStopFile(o.out), JSON.stringify({ cell, at: new Date().toISOString() }) + "\n");

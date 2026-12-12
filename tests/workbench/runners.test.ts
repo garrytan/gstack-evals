@@ -10,6 +10,7 @@ import { openLease, recordApproval, settleLease } from "../../src/runner/ledger/
 import { LocalLedger } from "../../src/runner/ledger/local.ts";
 import type { SpendLease } from "../../src/runner/spend.ts";
 import { guardedRig, main as reviewUnits, reviewUnitsExit, stoppableRig } from "../../src/trial/review/cli.ts";
+import { capStopFile, JournalCorruptError } from "../../src/trial/review/run.ts";
 import { PreflightGateError } from "../../src/rig/preflight-gate.ts";
 import { armKey, DEADLINE_EXIT, execLogged, opaqueTaskToken, SIGNAL_EXIT, smokeCellProblems, UnsettledRun, exposed, grade, l1Runner, readCachedArm, reviewFailure, reviewUnitsRunner, RunnerCapStop, tableTemplateProblem, writeCachedArm, type ArmRequest, type ArmSession, type Exec } from "../../src/workbench/arms.ts";
 import { PROCEDURAL_CUSTODY, SUITES_DIR, suiteStub } from "../../lanes/review-noloss/suite.ts";
@@ -90,6 +91,169 @@ describe("the review-units runner", () => {
       return 10;
     };
     await expect(reviewUnitsRunner(c as never, { root: "/repo", exec }).run(request(scratch(), c))).rejects.toThrow(/exited 10 after journaling 1 session/);
+  });
+
+  test("strict journal checks throw E_JOURNAL_CORRUPT on mid-file or terminated corruption after exit 0 without leaking line text", async () => {
+    const c = loopConfig();
+    const secret = "SEALED_RUNNER_CANARY_4321";
+    const validRow = JSON.stringify({ cell: { model: "claude-opus-5-5", arm: "candidate", unit: "t1", pass: 1 }, record: { opened: true, check: true, termination: { kind: "completed" } } });
+    const validRow2 = JSON.stringify({ cell: { model: "claude-opus-5-5", arm: "best", unit: "t1", pass: 1 }, record: { opened: true, check: true, termination: { kind: "completed" } } });
+
+    for (const [label, content] of [
+      ["mid-file corrupt line", validRow + '\n{"secret":"' + secret + '" bad\n' + validRow2 + "\n"],
+      ["terminated corrupt final line", validRow + '\n{"secret":"' + secret + '" bad\n'],
+    ] as const) {
+      const exec: Exec = async (argv) => {
+        const out = argv[argv.indexOf("--out") + 1]!;
+        mkdirSync(out, { recursive: true });
+        writeFileSync(join(out, "cells.ndjson"), content);
+        return 0;
+      };
+      let caught: unknown = null;
+      try {
+        await reviewUnitsRunner(c as never, { root: "/repo", exec }).run(request(scratch(), c));
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught, label).toBeInstanceOf(JournalCorruptError);
+      const err = caught as JournalCorruptError;
+      expect(err.code, label).toBe("E_JOURNAL_CORRUPT");
+      expect(err.line, label).toBe(2);
+      expect(err.message, label).toContain("line 2");
+      expect(err.message, label).not.toContain(secret);
+    }
+  });
+
+  test("unterminated final line after exit 0 is tolerated and visibly reported in the runner log without leaking content", async () => {
+    const c = loopConfig();
+    const secret = "SEALED_TAIL_RUNNER_CANARY";
+    const row1 = JSON.stringify({ cell: { model: "claude-opus-5-5", arm: "candidate", unit: "t1", pass: 1 }, record: { opened: true, check: true, termination: { kind: "completed" } } });
+    const row2 = JSON.stringify({ cell: { model: "claude-opus-5-5", arm: "best", unit: "t1", pass: 1 }, record: { opened: true, check: false, termination: { kind: "completed" } } });
+
+    const origErr = console.error;
+    const seenErr: string[] = [];
+    console.error = (...args: unknown[]) => {
+      seenErr.push(args.map(String).join(" "));
+    };
+    try {
+      // Torn partial JSON final line (no trailing newline): preserves row 1 and logs warning.
+      const tornDir = scratch();
+      const tornExec: Exec = async (argv) => {
+        const out = argv[argv.indexOf("--out") + 1]!;
+        mkdirSync(out, { recursive: true });
+        writeFileSync(join(out, "cells.ndjson"), row1 + '\n{"secret":"' + secret);
+        return 0;
+      };
+      const tornSessions = await reviewUnitsRunner(c as never, { root: "/repo", exec: tornExec }).run(request(tornDir, c));
+      expect(tornSessions.map((s) => s.arm)).toEqual(["candidate"]);
+      const tornLog = readFileSync(join(tornDir, "review-units-claude.log"), "utf8");
+      expect(tornLog).toContain("cells.ndjson warning:");
+      expect(tornLog).toContain("line 2");
+      expect(tornLog).not.toContain(secret);
+
+      // Valid unterminated final line (no trailing newline): preserves both rows and logs warning.
+      const validDir = scratch();
+      const validExec: Exec = async (argv) => {
+        const out = argv[argv.indexOf("--out") + 1]!;
+        mkdirSync(out, { recursive: true });
+        writeFileSync(join(out, "cells.ndjson"), row1 + "\n" + row2);
+        return 0;
+      };
+      const validSessions = await reviewUnitsRunner(c as never, { root: "/repo", exec: validExec }).run(request(validDir, c));
+      expect(validSessions.map((s) => [s.arm, s.value])).toEqual([["candidate", 1], ["best", 0]]);
+      const validLog = readFileSync(join(validDir, "review-units-claude.log"), "utf8");
+      expect(validLog).toContain("cells.ndjson warning:");
+      expect(validLog).toContain("line 2");
+
+      // Clean newline-terminated journal writes no warning to the runner log.
+      const cleanDir = scratch();
+      const cleanExec: Exec = async (argv) => {
+        const out = argv[argv.indexOf("--out") + 1]!;
+        mkdirSync(out, { recursive: true });
+        writeFileSync(join(out, "cells.ndjson"), row1 + "\n" + row2 + "\n");
+        return 0;
+      };
+      const cleanSessions = await reviewUnitsRunner(c as never, { root: "/repo", exec: cleanExec }).run(request(cleanDir, c));
+      expect(cleanSessions).toHaveLength(2);
+      expect(existsSync(join(cleanDir, "review-units-claude.log"))).toBe(false);
+    } finally {
+      console.error = origErr;
+    }
+    expect(seenErr.every((line) => !line.includes(secret))).toBe(true);
+  });
+
+  test("cap-stop exit 10 and deadline kills are preserved and never masked by E_JOURNAL_CORRUPT", async () => {
+    const c = loopConfig();
+    const row1 = JSON.stringify({ cell: { model: "claude-opus-5-5", arm: "candidate", unit: "t1", pass: 1 }, record: { opened: true, check: true, termination: { kind: "completed" } } });
+
+    // Exit 10 with torn trailing line preserves RunnerCapStop and valid session count.
+    const capTornExec: Exec = async (argv) => {
+      const out = argv[argv.indexOf("--out") + 1]!;
+      mkdirSync(out, { recursive: true });
+      writeFileSync(join(out, "cells.ndjson"), row1 + '\n{"cell":{"torn');
+      return 10;
+    };
+    let err1: unknown = null;
+    try {
+      await reviewUnitsRunner(c as never, { root: "/repo", exec: capTornExec }).run(request(scratch(), c));
+    } catch (e) {
+      err1 = e;
+    }
+    expect(err1).toBeInstanceOf(RunnerCapStop);
+    expect((err1 as Error).message).toMatch(/exited 10 after journaling 1 session/);
+    expect((err1 as Error).message).not.toContain("E_JOURNAL_CORRUPT");
+
+    // Exit 10 with terminated corrupt mid-file line still preserves RunnerCapStop.
+    const capCorruptExec: Exec = async (argv) => {
+      const out = argv[argv.indexOf("--out") + 1]!;
+      mkdirSync(out, { recursive: true });
+      writeFileSync(join(out, "cells.ndjson"), row1 + "\n{bad line\n");
+      return 10;
+    };
+    let err2: unknown = null;
+    try {
+      await reviewUnitsRunner(c as never, { root: "/repo", exec: capCorruptExec }).run(request(scratch(), c));
+    } catch (e) {
+      err2 = e;
+    }
+    expect(err2).toBeInstanceOf(RunnerCapStop);
+    expect((err2 as Error).message).toMatch(/exited 10 after journaling 1 session/);
+    expect((err2 as Error).message).not.toContain("E_JOURNAL_CORRUPT");
+
+    // Deadline kill (exit 143) with cap-stops.ndjson and corrupt journal preserves RunnerCapStop.
+    const deadlineCapExec: Exec = async (argv) => {
+      const out = argv[argv.indexOf("--out") + 1]!;
+      mkdirSync(out, { recursive: true });
+      writeFileSync(join(out, "cells.ndjson"), "{corrupt\n");
+      writeFileSync(capStopFile(out), JSON.stringify({ cell: null, at: "2026-12-12T00:00:00Z" }) + "\n");
+      return 143;
+    };
+    let err3: unknown = null;
+    try {
+      await reviewUnitsRunner(c as never, { root: "/repo", exec: deadlineCapExec }).run(request(scratch(), c));
+    } catch (e) {
+      err3 = e;
+    }
+    expect(err3).toBeInstanceOf(RunnerCapStop);
+    expect((err3 as Error).message).toMatch(/exited 143 with no session journaled/);
+
+    // Deadline kill (exit 143) without cap-stops.ndjson and corrupt journal preserves exit 143 error (not E_JOURNAL_CORRUPT).
+    const deadlineExec: Exec = async (argv) => {
+      const out = argv[argv.indexOf("--out") + 1]!;
+      mkdirSync(out, { recursive: true });
+      writeFileSync(join(out, "cells.ndjson"), "{corrupt\n");
+      return 143;
+    };
+    let err4: unknown = null;
+    try {
+      await reviewUnitsRunner(c as never, { root: "/repo", exec: deadlineExec }).run(request(scratch(), c));
+    } catch (e) {
+      err4 = e;
+    }
+    expect(err4).toBeInstanceOf(Error);
+    expect(err4).not.toBeInstanceOf(RunnerCapStop);
+    expect(err4).not.toBeInstanceOf(JournalCorruptError);
+    expect((err4 as Error).message).toMatch(/exited 143 with no session journaled/);
   });
 
   test("transcripts are found under each unit's task directory from units.json, not under the suite unit id", async () => {

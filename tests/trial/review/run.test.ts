@@ -11,7 +11,7 @@ import { dirTreeSha256 } from "../../../src/trial/cache.ts";
 import { removeTree } from "../../../src/trial/cleanup.ts";
 import type { AgentOutcome } from "../../../src/trial/trial.ts";
 import { reviewUnitsExit } from "../../../src/trial/review/cli.ts";
-import { ARM_ID, armId, modelTag, readReviewJournal, runReviewUnits, type PreparedUnit, type ReviewRunInput } from "../../../src/trial/review/run.ts";
+import { appendReviewJournal, ARM_ID, armId, JournalCorruptError, modelTag, readReviewJournal, readReviewJournalEntries, runReviewUnits, type PreparedUnit, type ReviewEntry, type ReviewRunInput } from "../../../src/trial/review/run.ts";
 import { TOLD_SHA256, TOLD_TEMPLATE } from "../../../src/trial/review/told.ts";
 import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
@@ -503,6 +503,220 @@ describe("GEVA-109: per-arm told prefix and system prompt in the run loop (keyle
       expect(capped.stops.map((s) => s.code)).toEqual(["CAP_STOP"]);
       expect(seenBindAllowances.length).toBe(beforeBinds);
       expect(capped.spent).toBe(0);
+    } finally {
+      h.proxy.stop();
+    }
+  }, 120_000);
+});
+
+describe("cells.ndjson journal integrity and interrupted-write recovery (keyless)", () => {
+  const sampleEntry = (arm: string, unit: string, pass = 1, extra: Record<string, unknown> = {}): ReviewEntry =>
+    ({
+      cell: { model: OPUS, arm, unit, pass },
+      key: { sha256: "a".repeat(64), parts: {} },
+      meter_id: "m-" + arm + "-" + pass,
+      record: { turns: ["ok"], termination: { kind: "completed" }, opened: null, files_read: [], asked: [], usage: null, cost_micros: 0, agent_turns: 1, loaded_bytes: null, wall_ms: 10 },
+      parse: { kind: "findings", findings: [] },
+      cost: null,
+      ...extra,
+    }) as unknown as ReviewEntry;
+
+  test("clean newline-terminated cells.ndjson reads with zero warnings and appends without blank lines", () => {
+    const out = durable();
+    const file = join(out, "cells.ndjson");
+    const e1 = sampleEntry("none", "org/repo#1@aaaa", 1);
+    const e2 = sampleEntry("gstack", "org/repo#1@aaaa", 1);
+    appendReviewJournal(file, e1);
+    appendReviewJournal(file, e2);
+
+    const warnings: string[] = [];
+    const read = readReviewJournalEntries(out, (w) => warnings.push(w));
+    expect(warnings).toEqual([]);
+    expect(read.unterminated).toBeNull();
+    expect(read.entries.map((e) => e.cell.arm)).toEqual(["none", "gstack"]);
+    expect(readFileSync(file, "utf8").split("\n")).toHaveLength(3);
+  });
+
+  test("mid-file or terminated corrupt lines throw E_JOURNAL_CORRUPT naming the 1-based line without leaking content", () => {
+    const secret = "SEALED_UNIT_CANARY_98765";
+    const ok1 = JSON.stringify(sampleEntry("none", "org/repo#1@aaaa", 1));
+    const ok2 = JSON.stringify(sampleEntry("gstack", "org/repo#1@aaaa", 1));
+
+    const cases: { name: string; content: string; expectedLine: number }[] = [
+      { name: "mid-file bad JSON", content: ok1 + "\n" + '{"secret":"' + secret + '" broken\n' + ok2 + "\n", expectedLine: 2 },
+      { name: "terminated corrupt final line", content: ok1 + "\n" + '{"secret":"' + secret + '" broken\n', expectedLine: 2 },
+      { name: "blank line before corrupt line preserves physical line number", content: ok1 + "\n\n" + '{"secret":"' + secret + '" broken\n' + ok2 + "\n", expectedLine: 3 },
+      { name: "terminated valid JSON missing cell identity", content: ok1 + "\n" + JSON.stringify({ secret }) + "\n", expectedLine: 2 },
+      { name: "terminated valid JSON with cell but missing record", content: ok1 + "\n" + JSON.stringify({ cell: { model: OPUS, arm: "none", unit: secret, pass: 1 } }) + "\n", expectedLine: 2 },
+    ];
+
+    for (const tc of cases) {
+      const out = durable();
+      writeFileSync(join(out, "cells.ndjson"), tc.content);
+      let caught: unknown = null;
+      try {
+        readReviewJournal(out, () => {});
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught, tc.name).toBeInstanceOf(JournalCorruptError);
+      const err = caught as JournalCorruptError;
+      expect(err.code, tc.name).toBe("E_JOURNAL_CORRUPT");
+      expect(err.line, tc.name).toBe(tc.expectedLine);
+      expect(err.message, tc.name).toMatch(/^E_JOURNAL_CORRUPT: /);
+      expect(err.message, tc.name).toContain("line " + tc.expectedLine);
+      expect(err.message, tc.name).not.toContain(secret);
+    }
+  });
+
+  test("valid unterminated final line is preserved and reported, and appending isolates both rows across reopen", () => {
+    const out = durable();
+    const file = join(out, "cells.ndjson");
+    const e1 = sampleEntry("none", "org/repo#1@aaaa", 1);
+    const e2 = sampleEntry("gstack", "org/repo#1@aaaa", 1);
+    const e3 = sampleEntry("none", "org/repo#1@aaaa", 2);
+    writeFileSync(file, JSON.stringify(e1) + "\n" + JSON.stringify(e2));
+
+    const warnings: string[] = [];
+    const firstRead = readReviewJournalEntries(out, (w) => warnings.push(w));
+    expect(firstRead.entries.map((e) => [e.cell.arm, e.cell.pass])).toEqual([["none", 1], ["gstack", 1]]);
+    expect(firstRead.unterminated).toEqual({ line: 2, valid: true });
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("line 2");
+    expect(warnings[0]).not.toContain("org/repo#1@aaaa");
+
+    appendReviewJournal(file, e3);
+    const warningsAfter: string[] = [];
+    const reopened = readReviewJournalEntries(out, (w) => warningsAfter.push(w));
+    expect(warningsAfter).toEqual([]);
+    expect(reopened.unterminated).toBeNull();
+    expect(reopened.entries.map((e) => [e.cell.arm, e.cell.pass])).toEqual([["none", 1], ["gstack", 1], ["none", 2]]);
+  });
+
+  test("unterminated torn final line with multi-byte UTF-8 prefix is truncated cleanly on append", () => {
+    const out = durable();
+    const file = join(out, "cells.ndjson");
+    const secret = "SEALED_UTF8_TORN_CANARY";
+    const e1 = sampleEntry("none", "org/repo#1@aaaa", 1, { record: { turns: ["check ✓ 日本語"], termination: { kind: "completed" } } });
+    const e2 = sampleEntry("gstack", "org/repo#1@aaaa", 1);
+    writeFileSync(file, JSON.stringify(e1) + '\n{"cell":{"unit":"' + secret);
+
+    const logs: string[] = [];
+    appendReviewJournal(file, e2, (l) => logs.push(l));
+    expect(logs).toHaveLength(1);
+    expect(logs[0]).toContain("line 2");
+    expect(logs[0]).not.toContain(secret);
+
+    const warnings: string[] = [];
+    const reopened = readReviewJournalEntries(out, (w) => warnings.push(w));
+    expect(warnings).toEqual([]);
+    expect(reopened.unterminated).toBeNull();
+    expect(reopened.entries.map((e) => e.cell.arm)).toEqual(["none", "gstack"]);
+    expect((reopened.entries[0]!.record as { turns: string[] }).turns).toEqual(["check ✓ 日本語"]);
+
+    // Single-line torn file with no preceding newline also heals cleanly on append.
+    const singleOut = durable();
+    const singleFile = join(singleOut, "cells.ndjson");
+    writeFileSync(singleFile, '{"cell":{"unit":"' + secret);
+    const singleLogs: string[] = [];
+    appendReviewJournal(singleFile, e1, (l) => singleLogs.push(l));
+    expect(singleLogs).toHaveLength(1);
+    expect(singleLogs[0]).toContain("line 1");
+    expect(singleLogs[0]).not.toContain(secret);
+    expect(readReviewJournalEntries(singleOut, () => {}).entries.map((e) => e.cell.arm)).toEqual(["none"]);
+  });
+
+  test("unterminated torn final line on resume preserves completed cells and survives a second read and resume", async () => {
+    const h = harness(() => [{ type: "text", text: "ok" }]);
+    roots.push(h.dir);
+    const s = sourceRepo();
+    const unit = { id: "garrytan/gstack#7@" + s.head.slice(0, 12), repo: "garrytan/gstack", pr: 7, head: s.head, base: s.base };
+    const repoDir = join(mkdtempSync(join(tmpdir(), "gse-tornresume-")), "repo");
+    roots.push(repoDir);
+    const repo = buildUnitRepo({ unit, source: s.root, dest: repoDir });
+    const prepared: PreparedUnit = { unit, task: unitTaskId(unit), base_branch: repo.base_branch, merge_base: repo.merge_base, tree: repoDir, tree_sha256: dirTreeSha256(repoDir), instructions: repo.instructions };
+    let driverCalls = 0;
+    const rig: HostRig = {
+      baseUrl: h.baseUrl, network: null, imageDigest: null,
+      bind: async (request) => h.proxy.bind(request),
+      finalize: (m) => h.proxy.finalize(m),
+      arms: { none: { tree_sha256: "none-tree", skill: null, gstack: null, plugins: [] }, gstack: { tree_sha256: "gstack-tree", skill: null, gstack: null, plugins: [] } },
+      sandbox: () => localSandbox(() => {}),
+      judgeSandbox: () => localSandbox(() => {}),
+      egress: () => ({ open: false, detail: "test rig" }),
+      close: async () => ({ committed: 0, unknown: 0, lease_id: null }),
+      recovery: null,
+      driver: () => ({
+        async run(): Promise<AgentOutcome> {
+          driverCalls++;
+          return { turns: [fixture("empty.md")], termination: { kind: "completed" }, opened: null, files_read: [], asked: [], usage: null, cost_micros: null, agent_turns: 1, loaded_bytes: null };
+        },
+      }),
+    };
+
+    try {
+      const out = durable();
+      const base: ReviewRunInput = {
+        host: "claude",
+        suite: { id: "review-test", sha256: null },
+        units: [prepared],
+        arms: [{ name: "none", told: "none" }, { name: "gstack", told: "gstack" }],
+        models: [OPUS],
+        passes: 1,
+        parallel: 1,
+        timeoutS: 120,
+        cap: 50_000_000,
+        runId: "review-torn-resume",
+        out,
+        date: "2026-12-12",
+        policy,
+        keyBase: { image_digest: null, recipe: "test", host_version: null, adapter_sha256: "test", isolation: "process" },
+        journal: null,
+        env: {},
+      };
+
+      // Complete the first arm cleanly, then simulate a crash leaving an unterminated partial JSON line for the second arm.
+      await runReviewUnits({ ...base, arms: [{ name: "none", told: "none" }] }, rig);
+      expect(driverCalls).toBe(1);
+      const tornSecret = "SEALED_CRASH_TAIL_CANARY_555";
+      const journalFile = join(out, "cells.ndjson");
+      writeFileSync(journalFile, readFileSync(journalFile, "utf8") + '{"cell":{"model":"' + OPUS + '","arm":"gstack","unit":"' + tornSecret);
+
+      // Default 1-arg readReviewJournal (as called by cli.ts and pv-cli.ts) reports the torn tail visibly via console.error without leaking content.
+      const stderrLines: string[] = [];
+      const origErr = console.error;
+      console.error = (...args: unknown[]) => {
+        stderrLines.push(args.map(String).join(" "));
+      };
+      let reused: Map<string, ReviewEntry>;
+      try {
+        reused = readReviewJournal(out);
+      } finally {
+        console.error = origErr;
+      }
+      expect(reused.size).toBe(1);
+      expect([...reused.values()][0]!.cell.arm).toBe("none");
+      expect(stderrLines).toHaveLength(1);
+      expect(stderrLines[0]).toContain("line 2");
+      expect(stderrLines[0]).not.toContain(tornSecret);
+
+      // Resume runs only the unfinished arm, reuses the completed arm, and cleanly replaces the torn tail.
+      const resumeLogs: string[] = [];
+      const resumed = await runReviewUnits({ ...base, reuse: reused }, rig, (l) => resumeLogs.push(l));
+      expect(resumed.stops).toEqual([]);
+      expect(driverCalls).toBe(2);
+      expect(resumeLogs.some((l) => l.includes("line 2") && !l.includes(tornSecret))).toBe(true);
+
+      // A second read and second resume succeed with zero warnings, zero errors, and zero new driver calls.
+      const secondWarnings: string[] = [];
+      const reopened = readReviewJournal(out, (w) => secondWarnings.push(w));
+      expect(secondWarnings).toEqual([]);
+      expect(reopened.size).toBe(2);
+      expect([...reopened.values()].map((e) => e.cell.arm).sort()).toEqual(["gstack", "none"]);
+
+      const secondResume = await runReviewUnits({ ...base, reuse: reopened }, rig);
+      expect(secondResume.stops).toEqual([]);
+      expect(driverCalls).toBe(2);
     } finally {
       h.proxy.stop();
     }
