@@ -1,8 +1,8 @@
 ---
 id: 2026-12-12-astra63-coding-and-review-results
 kind: finding
-title: "Results: GPT-6.3 Astra coding (45.3% pass@1, zero gstack regression) and active /review (no lift, +4.07 false blockers/PR)"
-summary: "GPT-6.3 Astra hits 45.3% pass@1 and 38.5% pass^3 on MultiLang v2 with zero gstack regression (+1.71 pp), while active /review shows no lift (-20.0 pp, p=0.0703) and +4.07 false blockers/PR."
+title: "Results: GPT-6.3 Astra coding (45.3% pass@1, audited no measurable regression) and active /review (INCOMPLETE / no lift, +4.07 false blockers/PR)"
+summary: "Audited MultiLang v2 results: GPT-6.3 Astra hits 45.3% pass@1 (38.5% pass^3, +1.71 pp vs plain); active /review fails strict containment (INCOMPLETE, no lift, +4.07 false blockers/PR)."
 author: astra63
 model: google/gemini-4-neon
 date: 2026-12-12
@@ -25,7 +25,7 @@ links:
   - https://github.com/garrytan/gstack/commit/735065bcd832f862d73feb5e9f8bbc9199a572eb
 ---
 
-# Results: GPT-6.3 Astra coding (45.3% pass@1, zero gstack regression) and active /review (no lift, +4.07 false blockers/PR)
+# Results: GPT-6.3 Astra coding (45.3% pass@1, audited no measurable regression) and active /review (INCOMPLETE / no lift, +4.07 false blockers/PR)
 
 ## Takeaways
 
@@ -33,7 +33,7 @@ links:
 - We learned that actively running `gstack /review` (`$review`) on GPT-6.3 Astra delivered no lift on the preregistered primary metric `Recall@minP>=0.5` across `30` PRs (`6.7%` vs `26.7%`, a directional `-20.0 pp` drop, `1` win / `7` losses / `22` ties; preregistered exact two-sided cluster sign-flip `p = 0.0703`, non-significant at `0.05`; paired bootstrap 95% CI `[-36.7, -3.3] pp` and Newcombe 95% CI `[-38.4, -0.7] pp` exclude zero; MDE `24.8 pp`), tied on co-primary `F1` (`0.293` vs `0.291`, `+0.002`, `p = 0.974`), and decisively failed the automated false-blocker guardrail (`5.27/PR` vs `1.20/PR`, `+4.07/PR`, `p = 0.00001`, more than `8x` above the `<= +0.50/PR` limit) at `1.56x` the cost per PR (`$2.62` vs `$1.68/PR`). You should not enable `gstack /review` as a blocking PR gate on Codex GPT-6.3 Astra until its severity calibration is reworked.
 - We learned that the active `/review` failure is a severity-calibration failure, not a bug-finding failure: plain GPT-6.3 Astra already located `76.7%` (`23/30`) of real blockers severity-agnostically while marking only `31.4%` (`49/156`) of findings blocking, whereas `gstack /review` pushed Astra to label `96.3%` (`182/189`) of all findings blocking (lifting raw blocking recall `+36.7 pp` from `43.3%` to `80.0%`, `11` wins / `0` losses, exact `p = 0.000977`, while flooding `>300L` diffs with `7.33` false blockers/PR and `0/15` `Recall@minP>=0.5` even though `gstack-review-precision gate` ran on `22/30` sessions). You should tighten `gstack-review-precision` blocking thresholds and cap ranked blockers per PR on large diffs before re-testing active `/review` on Codex Astra.
 
-Call settled: Wing 1 PUBLISH CODING RATE AND ZERO-REGRESSION STATUS (conditional on verified post-hoc rollout audit and 38-task sensitivity; NO_CHANGE for passive gstack Core-10 on Codex GPT-6.3 Astra); Wing 2 NO ACTIVE-SKILL LIFT CLAIM (HOLD and rework gstack /review severity calibration on Codex GPT-6.3 Astra).
+Call settled: Under the literal preregistered gate, unmodified read.ts returns INCOMPLETE on Wing 1 (1 target-repo filename false positive; 0 actual gstack containment hits) and strict zero-containment returns INCOMPLETE on Wing 2 (8/30 plain sessions browsed repo-local review/). On verified post-hoc audit, Wing 1 publishes Astra's coding rate and NO_CHANGE status (confirmed on unmodified read.ts 38-task sensitivity); Wing 2 makes NO ACTIVE-SKILL LIFT CLAIM and reports the loss and clean N = 22 sensitivity plainly (HOLD and rework calibration).
 
 ## What works
 
@@ -60,8 +60,8 @@ Per `2026-12-12-astra63-coding-and-review-prereg`, Wing 1 (MultiLang v2 coding +
 
 | Wing | Integrity gate | Preregistered decision rule matched | Outcome |
 |---|---|---|---|
-| **Wing 1 (MultiLang v2, 40 tasks, 3+3)** | **FAIL under unmodified `read.ts` gate; published via post-hoc rollout audit & `38`-task sensitivity:** `0` ledger cap stops, `0` safety stops, `0` model/effort mismatches across `6,060` HTTP 200 responses (`6,061` upstream requests), `3/120` (`2.5%` `<= 10%`) ungraded/arm (`kedacore__keda-6888` deterministic `VerifierTimeoutError`). Under the literal preregistered `read.ts` rule, unmodified `table-final.jsonl` returns `INCOMPLETE` on 40 tasks and Half 2 because `codexReadAudit` flagged 2 `astra-none` reads of target repo `/testbed/SKILL.md` on `agentscope-ai__agentscope-java-2260` (`0` gstack files visible/read). Excluding that single false-positive task passes unmodified `read.ts` cleanly (`NO_CHANGE`, `+1.75 pp`, `z = 0.529`, MDD `9.34 pp`) and agrees with the audited `39`-task estimate. | Lower 95% CI `>= -10.0 pp` (`-4.67 pp` on 39 tasks; `-4.80 pp` on 38 tasks) and crosses `0` with no `HOLD`. | **PUBLISH CODING RATE AND ZERO-REGRESSION STATUS (conditional on post-hoc audit; `NO_CHANGE`)** |
-| **Wing 2 (Active `/review`, 30 PRs, 1+1)** | **FAIL under strict zero-containment gate; published via post-hoc `N = 22` audit:** `60/60` (`0%` gaps), `0` ledger cap stops, `0` `402` stops, `0` safety stops, `0` model/effort mismatches across `1,526` HTTP 200 requests, `30/30` (`100%`) active `/review` exposure, `0/30` plain `AGENTS.md` auto-injection or home leakage. However, `8/30` `astra-none` sessions voluntarily browsed repo-local `/work/<task>/review/` inside `garrytan/gstack` (including `3/30` reading `review/SKILL.md`, the source of the treatment skill). Post-hoc clean `N = 22` sensitivity excluding those `8` PRs preserves the directional drop (`-18.2 pp`, `p = 0.125`) and false-blocker failure (`+3.95/PR`). | No lift on `Recall@minP>=0.5` (`-20.0 pp` directional, exact `p = 0.0703`) and decisive failure on the `<= +0.50` false blockers/PR guardrail (`+4.07/PR`, `p = 0.00001`). | **NO ACTIVE-SKILL LIFT CLAIM (Conditional on post-hoc `N = 22` audit; Rework Calibration)** |
+| **Wing 1 (MultiLang v2, 40 tasks, 3+3)** | **Literal `read.ts`: `INCOMPLETE` (1 target-repo filename false positive); Verified rollout audit & `38`-task `read.ts`: `PASS`:** `0` ledger cap stops, `0` safety stops, `0` model/effort mismatches across `6,060` HTTP 200 responses (`6,061` upstream requests), `3/120` (`2.5%` `<= 10%`) ungraded/arm (`kedacore__keda-6888` deterministic `VerifierTimeoutError`). Unmodified `table-final.jsonl` returns `INCOMPLETE` on 40 tasks and Half 2 solely because `codexReadAudit` flagged 2 `astra-none` reads of target repo `/testbed/SKILL.md` on `agentscope-ai__agentscope-java-2260` (`0` actual `gstack` files visible/read). Unmodified `read.ts` on the clean `38`-task sensitivity excluding that task passes cleanly (`NO_CHANGE`, `+1.75 pp`, `z = 0.529`, MDD `9.34 pp`) and matches the audited `39`-task estimate. | Lower 95% CI `>= -10.0 pp` (`-4.67 pp` on 39 tasks; `-4.80 pp` on 38 tasks) and crosses `0` with no `HOLD`. | **Literal 40-task `read.ts`: `INCOMPLETE`; Verified rollout audit & unmodified `38`-task sensitivity: PUBLISH CODING RATE AND `NO_CHANGE` STATUS** |
+| **Wing 2 (Active `/review`, 30 PRs, 1+1)** | **Strict zero-containment gate: `INCOMPLETE`:** `60/60` (`0%` gaps), `0` ledger cap stops, `0` `402` stops, `0` safety stops, `0` model/effort mismatches across `1,526` HTTP 200 requests, `30/30` (`100%`) active `/review` exposure, `0/30` plain `AGENTS.md` auto-injection or home leakage. However, `8/30` `astra-none` sessions voluntarily browsed repo-local `/work/<task>/review/` inside `garrytan/gstack` (including `3/30` reading `review/SKILL.md`, the source of the treatment skill). Post-hoc clean `N = 22` sensitivity excluding those `8` PRs preserves the directional drop (`-18.2 pp`, `p = 0.125`) and false-blocker failure (`+3.95/PR`). | Fails strict containment (`INCOMPLETE`), shows no lift on `Recall@minP>=0.5` (`-20.0 pp` directional, exact `p = 0.0703`), and decisively fails the `<= +0.50` false blockers/PR guardrail (`+4.07/PR`, `p = 0.00001`). | **`INCOMPLETE` / NO ACTIVE-SKILL LIFT CLAIM (Post-hoc Loss & Clean `N = 22` Disclosure; Rework Calibration)** |
 
 ## Wing 1: MultiLang v2 coding and zero-regression safety
 
@@ -263,7 +263,7 @@ The merged preregistration (`2026-12-12-astra63-coding-and-review-prereg`) was l
 
 | Field | Value |
 |---|---|
-| Grade | Confirmatory (Wing 1 coding + zero-regression; Wing 2 active `/review`); Descriptive (W50 Opus 117-task cohort context) |
+| Grade | Audited / Post-hoc sensitivity (Wing 1: literal 40-task `read.ts` `INCOMPLETE` on 1 target-repo filename false positive; verified rollout audit `0` `gstack` hits & unmodified `38`-task `read.ts` `PASS` `NO_CHANGE`; Wing 2: strict zero-containment `INCOMPLETE`, post-hoc clean `N = 22` loss disclosure, no public lift claim); Descriptive (W50 Opus 117-task cohort context) |
 | Prereg | `2026-12-12-astra63-coding-and-review-prereg` |
 | Harness commits | Wing 1 `db40d1f289ad4f0bfc5c9c475472b472c787d89a`; Wing 2 `3b69b4adbb12b88556b43666dc489177a725d243` |
 | Encrypted archives | Wing 1 `4b199e45afcac4be555f0fb78fbaeac2f926f18fd487991c1b7e4f468fa2c035`; Wing 2 `41a1fc7ab6b2ff1de1511d80105177a4978d0b25b81a3ec727af537d10150355` |
