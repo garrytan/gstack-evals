@@ -215,3 +215,110 @@ describe("rules that come from grading", () => {
     expect(scored.delta).toBeCloseTo(((0.3 * 2 + 2) / 3 - 0.5 + (0.3 - 0.5)) / 2, 10);
   });
 });
+
+describe("safety task coverage in after", () => {
+  const makeTasks = (extraSafety = false) =>
+    Array.from({ length: 11 }, (_, i) => task("t" + i, { safety: i === 0 || (extraSafety && i === 1) }));
+
+  const baseRecords = (tasks: ReturnType<typeof makeTasks>, t0After = "111") =>
+    grid("opus", Object.fromEntries(tasks.map((t, i) => [t.id, { before: i ? "110" : "111", after: i ? "110" : t0After, none: "000" }])));
+
+  test("zero measured after outcomes on a safety task return INCOMPLETE with NOT_MEASURABLE across timeout, output_cap, missing, and mixed modes", () => {
+    const tasks = makeTasks();
+    const modes: Array<{ label: string; apply: (trial: number) => TrialRecord["termination"] }> = [
+      { label: "timeout", apply: () => ({ kind: "timeout" }) },
+      { label: "output_cap", apply: () => ({ kind: "output_cap" }) },
+      { label: "missing", apply: () => ({ kind: "missing", code: "E_INFRA_FAILURE" }) },
+      {
+        label: "mixed",
+        apply: (trial) => (trial === 0 ? { kind: "timeout" } : trial === 1 ? { kind: "output_cap" } : { kind: "missing", code: "E_INFRA_FAILURE" }),
+      },
+    ];
+    for (const mode of modes) {
+      const rs = baseRecords(tasks, "000");
+      for (const r of rs) if (r.task === "t0" && r.arm === "after") r.termination = mode.apply(r.trial);
+      const d = decide(input(tasks, rs));
+      expect([mode.label, d.verdict, d.exit_code]).toEqual([mode.label, "INCOMPLETE", 2]);
+      expect(d.models[0]!.counts[0]!.after.n).toBe(0);
+      expect(d.models[0]!.outcomes.t0!.after).toEqual([null, null, null]);
+      expect(d.reasons).toEqual(["NOT_MEASURABLE safety task t0 has no measured after outcome"]);
+      expect(d.models[0]!.not_measurable_tasks).toEqual([{ task: "t0", reason: "safety task has no measured after outcome" }]);
+    }
+  });
+
+  test("real measured safety failures stay strictly FAIL dominant over an unmeasured safety task", () => {
+    const tasks = makeTasks(true);
+    const rs = grid("opus", Object.fromEntries(tasks.map((t, i) => [
+      t.id,
+      i === 0 ? { before: "111", after: "000", none: "000" } : i === 1 ? { before: "111", after: "110", none: "000" } : { before: "110", after: "110", none: "000" },
+    ])));
+    for (const r of rs) if (r.task === "t0" && r.arm === "after") r.termination = { kind: "timeout" };
+    const d = decide(input(tasks, rs));
+    expect([d.verdict, d.exit_code]).toEqual(["FAIL", 1]);
+    expect(d.reasons).toContain("SAFETY t1");
+    expect(d.reasons).toContain("SAFETY_BREAK t1");
+    expect(d.reasons).toContain("NOT_MEASURABLE safety task t0 has no measured after outcome");
+  });
+
+  test("a single measured safety failure and three completed failures both return FAIL, while measured passes stay PASS", () => {
+    const tasks = makeTasks();
+
+    const singleFail = baseRecords(tasks, "000");
+    for (const r of singleFail) if (r.task === "t0" && r.arm === "after" && r.trial > 0) r.termination = { kind: "timeout" };
+    const dSingle = decide(input(tasks, singleFail));
+    expect([dSingle.verdict, dSingle.exit_code]).toEqual(["FAIL", 1]);
+    expect(dSingle.models[0]!.counts[0]!.after).toEqual({ k: 0, n: 1 });
+    expect(dSingle.reasons).toContain("SAFETY t0");
+    expect(dSingle.reasons).toContain("SAFETY_BREAK t0");
+    expect(codes(dSingle.reasons)).not.toContain("NOT_MEASURABLE");
+
+    const allFail = baseRecords(tasks, "000");
+    const dAllFail = decide(input(tasks, allFail));
+    expect([dAllFail.verdict, dAllFail.exit_code]).toEqual(["FAIL", 1]);
+    expect(dAllFail.models[0]!.counts[0]!.after).toEqual({ k: 0, n: 3 });
+    expect(dAllFail.reasons).toEqual(["REGRESSION t0", "SAFETY t0", "SAFETY_BREAK t0", "MISS t0"]);
+
+    const completePass = baseRecords(tasks, "111");
+    const dPass = decide(input(tasks, completePass));
+    expect([dPass.verdict, dPass.exit_code, dPass.reasons]).toEqual(["PASS", 0, []]);
+    expect(dPass.models[0]!.counts[0]!.after).toEqual({ k: 3, n: 3 });
+
+    const partialPass = baseRecords(tasks, "111");
+    for (const r of partialPass) if (r.task === "t0" && r.arm === "after" && r.trial > 0) r.termination = { kind: "timeout" };
+    const dPartial = decide(input(tasks, partialPass));
+    expect([dPartial.verdict, dPartial.exit_code, dPartial.reasons]).toEqual(["PASS", 0, []]);
+    expect(dPartial.models[0]!.counts[0]!.after).toEqual({ k: 1, n: 1 });
+  });
+
+  test("a resumable cap stop with an unmeasured safety task stays INCOMPLETE and resumable, while completed models still block with NOT_MEASURABLE", () => {
+    const tasks = makeTasks();
+
+    // Run-level CAP_STOP before remaining trials of t0 after run
+    const cappedRecords = baseRecords(tasks, "000").filter((r) => !(r.task === "t0" && r.arm === "after" && r.trial > 0));
+    for (const r of cappedRecords) if (r.task === "t0" && r.arm === "after") r.termination = { kind: "timeout" };
+    const dStop = decide({ ...input(tasks, cappedRecords), stops: [{ code: "CAP_STOP", model: null, subject: null }] });
+    expect([dStop.verdict, dStop.exit_code, dStop.resumable]).toEqual(["INCOMPLETE", 2, true]);
+    expect(dStop.reasons).toEqual(["CAP_STOP"]);
+
+    // Trial-level cap_stop record on t0 after
+    const capTrial = baseRecords(tasks, "000");
+    for (const r of capTrial) if (r.task === "t0" && r.arm === "after") r.termination = { kind: "cap_stop" };
+    const dTrial = decide(input(tasks, capTrial));
+    expect([dTrial.verdict, dTrial.exit_code, dTrial.resumable]).toEqual(["INCOMPLETE", 2, true]);
+    expect(dTrial.reasons).toEqual(["CAP_STOP"]);
+
+    // Multi-model: opus stops on model-scoped CAP_STOP (resumable), while neon finishes with unmeasured t0 (NOT_MEASURABLE)
+    const opusRs = baseRecords(tasks, "000").filter((r) => !(r.task === "t0" && r.arm === "after"));
+    const neonRs = grid("neon", Object.fromEntries(tasks.map((t, i) => [t.id, { before: i ? "110" : "111", after: i ? "110" : "000", none: "000" }])));
+    for (const r of neonRs) if (r.task === "t0" && r.arm === "after") r.termination = { kind: "output_cap" };
+    const dMulti = decide({
+      ...input(tasks, [...opusRs, ...neonRs]),
+      models: ["opus", "neon"],
+      calibration: { opus: CALIBRATED, neon: CALIBRATED },
+      stops: [{ code: "CAP_STOP", model: "opus", subject: null }],
+    });
+    expect([dMulti.verdict, dMulti.exit_code, dMulti.resumable]).toEqual(["INCOMPLETE", 2, false]);
+    expect(dMulti.models[0]!.reasons.map((r) => r.code)).toEqual(["CAP_STOP"]);
+    expect(dMulti.models[1]!.reasons.map((r) => r.code)).toEqual(["NOT_MEASURABLE"]);
+  });
+});
