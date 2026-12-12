@@ -650,11 +650,14 @@ export function startProxy(opts: ProxyOptions) {
       // any input the response already reported, so a request whose real count passed its bound is never charged below it.
       // On OpenRouter routes, settlement also floors at provider_cost_usd so upstream pricing drift or surcharges never under-bill.
       const applyProviderFloor = isOpenRouterRoute(model.route, route);
-      const failWorst = (u: Usage, providerCost: number | null = null) => Math.max(
-        worst,
-        worstCaseMicros(u.input_tokens + u.cache_creation_input_tokens + u.cache_creation_1h_input_tokens + u.cache_read_input_tokens, maxOut, maxPrice(model), longTtl),
-        applyProviderFloor ? providerCostMicros(providerCost) : 0,
-      );
+      const failWorst = (u: Usage, providerCost: number | null = null) => {
+        const observedPrompt = u.input_tokens + u.cache_creation_input_tokens + u.cache_creation_1h_input_tokens + u.cache_read_input_tokens;
+        return Math.max(
+          worst,
+          worstCaseMicros(observedPrompt, Math.max(maxOut, u.output_tokens), worstCasePrice(Math.max(tierUpperBound, observedPrompt), model, unboundedMedia), longTtl),
+          applyProviderFloor ? providerCostMicros(providerCost) : 0,
+        );
+      };
       const account = (usage: Usage, providerCost: number | null, status: number, stream: boolean, stopReason: string | null, complete: boolean, extra: Record<string, unknown> = {}) => {
         const tokenMicros = costMicros(usage, priceFor(usage, model));
         const billedMicros = applyProviderFloor ? providerCostMicros(providerCost) : 0;

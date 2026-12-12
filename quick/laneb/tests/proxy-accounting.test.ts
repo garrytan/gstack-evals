@@ -675,6 +675,7 @@ describe("tier-aware worst-case pricing (fail-closed long_prompt)", () => {
   test("proxy reserves Responses short bodies at short tier and fails closed to long tier on 1-byte/token crossing, inline images, or uncounted Messages media", async () => {
     const tdir = mkdtempSync(join(tmpdir(), "laneb-tier-"));
     let lastBody = "";
+    let mode: "ok" | "spend550" | "cut_short" | "cut_over_tier" = "ok";
     const upstream = Bun.serve({
       port: 0,
       hostname: "127.0.0.1",
@@ -682,6 +683,17 @@ describe("tier-aware worst-case pricing (fail-closed long_prompt)", () => {
         lastBody = await req.text();
         const url = new URL(req.url);
         if (url.pathname.endsWith("/v1/responses")) {
+          if (mode === "spend550") {
+            return Response.json({ id: "resp_s", status: "completed", usage: { input_tokens: 150_000, output_tokens: 100_000 } });
+          }
+          if (mode === "cut_short") {
+            const body = "event: response.created\ndata: " + JSON.stringify({ type: "response.created", response: { id: "resp_cut" } }) + "\n\n";
+            return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+          }
+          if (mode === "cut_over_tier") {
+            const body = "event: response.failed\ndata: " + JSON.stringify({ type: "response.failed", response: { id: "resp_hi", status: "failed", error: { code: "server_error", message: "boom" }, usage: { input_tokens: 300_000, output_tokens: 10 } } }) + "\n\n";
+            return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+          }
           return Response.json({ id: "resp_1", status: "completed", usage: { input_tokens: 100, output_tokens: 10 } });
         }
         return Response.json({ id: "msg_1", stop_reason: "end_turn", usage: { input_tokens: 100, output_tokens: 10 } });
@@ -787,6 +799,50 @@ describe("tier-aware worst-case pricing (fail-closed long_prompt)", () => {
       const boundMedia = Math.ceil(bytesMedia / 3) + BYTE_SLACK_TOKENS;
       expect(bytesMedia + BYTE_SLACK_TOKENS).toBeLessThan(272_000);
       expect(lastReq(sMedia.id).worst_micros).toBe(worstCaseMicros(boundMedia, 1000, longP, false));
+
+      // 5. Truncated short-prompt Responses stream after $5.50 prior spend settles at short-tier worst (<= $7 cap), never long tier
+      const sCut = await open("gpt-6.3-astra", 7);
+      mode = "spend550";
+      const rSpend = await fetch(`http://127.0.0.1:${proxy.data.port}/v1/responses`, {
+        method: "POST",
+        headers: { authorization: "Bearer " + sCut.token, "content-type": "application/json" },
+        body: JSON.stringify({ model: "gpt-6.3-astra", input: "seed" }),
+      });
+      expect(rSpend.status).toBe(200);
+      await rSpend.text();
+      mode = "cut_short";
+      const rCut = await fetch(`http://127.0.0.1:${proxy.data.port}/v1/responses`, {
+        method: "POST",
+        headers: { authorization: "Bearer " + sCut.token, "content-type": "application/json" },
+        body: JSON.stringify({ model: "gpt-6.3-astra", input: "short follow-up", stream: true }),
+      });
+      expect(rCut.status).toBe(200);
+      await rCut.text();
+      const cCut = await close(sCut.id);
+      const cutEntry = lastReq(sCut.id);
+      const bytesCut = Buffer.byteLength(lastBody);
+      const boundCut = Math.ceil(bytesCut / 3) + BYTE_SLACK_TOKENS;
+      const expectedShortWorst = worstCaseMicros(boundCut, 32_000, shortP, false);
+      expect(cutEntry.complete).toBe(false);
+      expect(cutEntry.worst_micros).toBe(expectedShortWorst);
+      expect(cutEntry.cost_micros).toBe(expectedShortWorst);
+      expect(cCut.spent_micros).toBeLessThanOrEqual(7_000_000);
+
+      // 6. Truncated short-prompt stream whose reported usage crosses over_tokens escalates failWorst to long tier
+      const sEsc = await open("gpt-6.3-astra", 7);
+      mode = "cut_over_tier";
+      const rEsc = await fetch(`http://127.0.0.1:${proxy.data.port}/v1/responses`, {
+        method: "POST",
+        headers: { authorization: "Bearer " + sEsc.token, "content-type": "application/json" },
+        body: JSON.stringify({ model: "gpt-6.3-astra", input: "tiny", stream: true }),
+      });
+      expect(rEsc.status).toBe(200);
+      await rEsc.text();
+      await close(sEsc.id);
+      const escEntry = lastReq(sEsc.id);
+      expect(escEntry.complete).toBe(false);
+      expect(escEntry.cost_micros).toBe(worstCaseMicros(300_000, 32_000, longP, false));
+      mode = "ok";
     } finally {
       proxy.stop();
       upstream.stop();
