@@ -108,6 +108,12 @@ const patchExportFailed = (summary: any): string | null => {
 };
 let LINES: any = null;
 
+const verifiedCostUsd = (rows: readonly { spent_micros?: unknown }[]): number | null =>
+  rows.length > 0 && rows.every((r) => typeof r.spent_micros === "number" && Number.isSafeInteger(r.spent_micros) && r.spent_micros >= 0)
+    ? rows.reduce((x, r) => x + (r.spent_micros as number), 0) / 1e6
+    : null;
+const verifiedCost = (cost: unknown): cost is number => typeof cost === "number" && Number.isFinite(cost) && cost >= 0;
+
 export type WeeklyRowCtx = { part: string | null; sessions: Map<string, any[]>; home: string; metered?: Map<string, Set<string>>; meterError?: string | null; expectedEffort?: string };
 
 /** A Sol session's row from the weekly (or B2) Codex agent's records, on B2's outcome rules: graded when it has a verifier
@@ -169,7 +175,7 @@ export function codexWeeklyRow(dir: string, ctx: WeeklyRowCtx): WeeklyRow | null
   return {
     schema: "b1-session/1", model: String(kwargs.upstream_model ?? "?"), part: ctx.part, arm: a.arm, task, trial, outcome, reason,
     pass: outcome === "graded" && reward !== null && reward >= 1, reward, allowance_stop: allowance, turn_cap: false,
-    cost_usd: rows.length && (a.model !== "astra" || rows.every((r) => Number.isInteger(r.spent_micros) && r.spent_micros! >= 0)) ? rows.reduce((x, r) => x + (r.spent_micros ?? 0), 0) / 1e6 : null,
+    cost_usd: verifiedCostUsd(rows),
     tokens: usage ? ["input_tokens", "cache_creation_input_tokens", "cache_creation_1h_input_tokens", "cache_read_input_tokens", "output_tokens"].reduce((x, k) => x + (Number(usage[k]) || 0), 0) : null,
     steps_seen: null, skill_loads: calls.length, safety_stop: codexSafety(existsSync(join(ev, "codex-events.jsonl")) ? readFileSync(join(ev, "codex-events.jsonl"), "utf8") : ""),
     audit_hits: Array.from({ length: audit }, (_, i) => "codex read audit call " + (i + 1)), detect: c ? detectB2(c.recs, patch, c.cwd ?? "/testbed") : (null as unknown as B1Row["detect"]),
@@ -221,7 +227,7 @@ export function claudeWeeklyRow(dir: string, ctx: WeeklyRowCtx): WeeklyRow | nul
   return {
     schema: "b1-session/1", model: String(kwargs.upstream_model ?? "?"), part: ctx.part, arm: a.arm, task, trial, outcome, reason,
     pass: outcome === "graded" && reward !== null && reward >= 1, reward, allowance_stop: allowance, turn_cap: p.turn_cap,
-    cost_usd: sessions.length ? sessions.reduce((x, r) => x + (r.spent_micros ?? 0), 0) / 1e6 : null,
+    cost_usd: verifiedCostUsd(sessions),
     tokens: usage ? ["input_tokens", "cache_creation_input_tokens", "cache_creation_1h_input_tokens", "cache_read_input_tokens", "output_tokens"].reduce((x, k) => x + (Number(usage[k]) || 0), 0) : null,
     steps_seen: transcript === null ? null : stepsSeen(transcript), skill_loads: 0,
     safety_stop: transcript !== null && safetyStop(transcript),
@@ -290,7 +296,7 @@ export function buildWeeklyTable(cfg: B1TableConfig & { requests?: string[]; exp
       trials.set(row.trial, d);
       out.push({
         ...row,
-        started: row.opened_at !== null || reserved.has(row.trial),
+        started: row.opened_at !== null || (sessions.get(row.trial)?.length ?? 0) > 0 || reserved.has(row.trial),
         ...(partPinsSha ? { payload_pins_sha256: partPinsSha } : {}),
         ...(workRunId ? { run_id: workRunId } : {}),
       });
@@ -328,8 +334,11 @@ setOwedReruns(owed);
 export const wingOf = (r: { wing?: ModelKey; model?: string }): ModelKey => r.wing ?? (r.model === MODELS.sol.id ? "sol" : r.model === MODELS.neon.id ? "neon" : r.model === MODELS.astra.id ? "astra" : "opus");
 /** One model's rows. */
 export const ofModel = (rows: WeeklyRow[], m: ModelKey) => rows.filter((r) => wingOf(r) === m);
-/** An Astra attempt that started, reached the model or graded without a verified proxy settlement is unsettled, never $0. */
-export const astraUnsettled = (r: WeeklyRow) => (r.outcome === "graded" || r.responded || r.started === true) && (r.cost_usd === null || !Number.isFinite(r.cost_usd));
+/** Any attempt that started, reached the model, or graded without verified non-negative finite proxy settlement is unsettled, never $0; a malformed non-null cost_usd is unsettled too. */
+export const unsettledCost = (r: WeeklyRow): boolean =>
+  (r.cost_usd !== null && r.cost_usd !== undefined && !verifiedCost(r.cost_usd)) ||
+  ((r.outcome === "graded" || r.responded || (r.started ?? r.opened_at !== null)) && !verifiedCost(r.cost_usd));
+export const astraUnsettled = unsettledCost;
 /** An Astra attempt that failed containment: positive evidence (a read-audit hit, gstack in a plain session's listing or a
  *  hook log) on any attempt, graded or not, or a graded plain session whose listing was never read. */
 export const astraContaminated = (r: WeeklyRow) =>
@@ -845,8 +854,8 @@ export function resultsMarkdown(
   const line = (m: ModelKey, a: WeeklyArm) => {
     const rows = ofModel(all, m), k = Array.isArray(kept) ? kept : (kept[m] ?? []), g = k.flatMap((t) => gradedOf(rows, t, a, m)), planned = k.length * sessionsPerTaskOf(m, a);
     const armRows = rows.filter((r) => r.arm === a);
-    const missingCost = m === "astra" && armRows.some(astraUnsettled);
-    const costCell = missingCost ? "n/a (unsettled)" : m === "astra" && !armRows.length ? "n/a (no counted sessions)" : "$" + armRows.reduce((x, r) => x + (r.cost_usd ?? 0), 0).toFixed(2);
+    const missingCost = armRows.some(unsettledCost);
+    const costCell = missingCost ? "n/a (unsettled)" : m === "astra" && !armRows.length ? "n/a (no counted sessions)" : "$" + armRows.reduce((x, r) => x + (verifiedCost(r.cost_usd) ? r.cost_usd : 0), 0).toFixed(2);
     return "| `" + armIds(m)[a] + "` | " + g.length + " of " + planned + " | " + g.filter((r) => r.pass).length + " of " + g.length + " | " + costCell + " |";
   };
   let out = "# " + title + "\n\n| Arm | Sessions graded | Passes | Metered cost |\n|---|---|---|---|\n" + models.flatMap((m) => armNamesOf(m).map((a) => line(m, a))).join("\n") + "\n";
@@ -918,10 +927,11 @@ export function pilotCheck(all: WeeklyRow[], tars: ArmTars, tasks: string[], mod
   const lines: string[] = [], failed: string[] = [], rows = ofModel(all, model);
   for (const arm of armNamesOf(model)) {
     const armRows = rows.filter((r) => r.arm === arm);
-    const p = partRan(rows, arm, tars, tasks, routing), spent = armRows.reduce((x, r) => x + (r.cost_usd ?? 0), 0), cap = PILOTS[model].settleCaps[arm];
-    const unverifiedCost = model === "astra" ? armRows.filter((r) => r.cost_usd === null || !Number.isFinite(r.cost_usd)).length : 0;
+    const p = partRan(rows, arm, tars, tasks, routing);
+    const spent = armRows.reduce((x, r) => x + (verifiedCost(r.cost_usd) ? r.cost_usd : 0), 0), cap = PILOTS[model].settleCaps[arm];
+    const unverifiedCost = armRows.filter(unsettledCost).length;
     const integrity = model === "astra" ? astraIntegrity(armRows) : [];
-    const why = [...p.why, ...p.exposure, ...p.supply.map((s) => "supply: " + s), ...(unverifiedCost ? [unverifiedCost + " session(s) missing verified proxy settlement (cost_usd null)"] : []), ...integrity, ...(spent > cap ? ["settled $" + spent.toFixed(2) + ", above its pilot cap $" + cap] : [])];
+    const why = [...p.why, ...p.exposure, ...p.supply.map((s) => "supply: " + s), ...(unverifiedCost ? [unverifiedCost + " session(s) missing verified proxy settlement (cost_usd unsettled)"] : []), ...integrity, ...(spent > cap ? ["settled $" + spent.toFixed(2) + ", above its pilot cap $" + cap] : [])];
     if (why.length) failed.push(arm);
     lines.push("  pilot " + (why.length ? "FAIL " + arm + ": " + why.join("; ") : "PASS " + arm + ": " + tasks.length + " graded, tar " + tars[arm].slice(0, 12) + ", settled $" + spent.toFixed(2) + " of $" + cap));
   }
@@ -939,10 +949,10 @@ export function smokeCheck(all: WeeklyRow[], tars: ArmTars, tasks: string[], mod
     const taskSet = new Set(tasks);
     for (const arm of armNamesOf("astra")) {
       const armRows = mine.filter((r) => r.arm === arm && taskSet.has(r.task));
-      const missingCost = armRows.filter((r) => r.cost_usd === null || !Number.isFinite(r.cost_usd)).length;
-      if (missingCost) astraRig.push(arm + ": " + missingCost + " smoke session(s) missing verified proxy settlement (cost_usd null)");
+      const missingCost = armRows.filter(unsettledCost).length;
+      if (missingCost) astraRig.push(arm + ": " + missingCost + " smoke session(s) missing verified proxy settlement (cost_usd unsettled)");
       astraRig.push(...astraIntegrity(armRows).map((x) => arm + ": smoke " + x));
-      const spent = armRows.reduce((x, r) => x + (r.cost_usd ?? 0), 0);
+      const spent = armRows.reduce((x, r) => x + (verifiedCost(r.cost_usd) ? r.cost_usd : 0), 0);
       const cap = PILOTS.astra.settleCaps[arm];
       if (spent > cap) astraRig.push(arm + ": smoke settled $" + spent.toFixed(2) + ", above pilot cap $" + cap);
     }

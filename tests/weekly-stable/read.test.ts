@@ -5,9 +5,9 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pulledInputs } from "../../lanes/delivery-route/table.ts";
-import { MODELS, S390, SOL_LINE } from "../../lanes/weekly-stable/pins.ts";
+import { labelOf, MODELS, PILOTS, S390, SOL_LINE } from "../../lanes/weekly-stable/pins.ts";
 const MODEL = MODELS.opus;
-import { buildWeeklyTable, clusterStat, costRatio, look, pairsOf, pilotCheck, reading, recomputedHold, resultsMarkdown, smokeCheck, vsNone, weekRecord, type Pair, type WeeklyRow } from "../../lanes/weekly-stable/read.ts";
+import { buildWeeklyTable, clusterStat, costRatio, look, pairsOf, pilotCheck, reading, recomputedHold, resultsMarkdown, smokeCheck, unsettledCost, vsNone, weekRecord, type Pair, type WeeklyRow } from "../../lanes/weekly-stable/read.ts";
 
 const FIX = join(import.meta.dir, "fixtures"), CAPTURED = join(import.meta.dir, "../delivery-route/fixtures/b1f-sessions"), roots: string[] = [];
 afterAll(() => { for (const d of roots) rmSync(d, { recursive: true, force: true }); });
@@ -178,4 +178,124 @@ describe("rows from trial folders, on sessions Claude Code really ran (B1f's cap
     expect(pilotCheck(rows, TARS, PILOT).failed).toEqual(["candidate"]);
     expect(smokeCheck(rows, { ...TARS, candidate: "other" }, PILOT).rig.length).toBe(3);
   });
+});
+
+describe("pilot settlement verification across models", () => {
+  const TASKS = ["a", "b", "c"];
+  const TARS = { candidate: "aa", stable: "bb", none: "cc" };
+
+  const buildPilotFixture = (model: "opus" | "neon", candidateMicros: readonly unknown[], opts?: { neverStartedTrial?: boolean }) => {
+    const dir = mkdtempSync(join(tmpdir(), "weekly-pilot-spend-" + model + "-"));
+    roots.push(dir);
+    const sessions: string[] = [];
+    for (let i = 0; i < TASKS.length; i++) {
+      const t = TASKS[i]!;
+      for (const arm of ["candidate", "stable", "none"] as const) {
+        const trial = t + "_" + model + "_" + arm;
+        const d = join(dir, trial);
+        const g = arm !== "none";
+        mkdirSync(join(d, "evaluator/gstack-hooks/hooks"), { recursive: true });
+        writeFileSync(join(d, "config.json"), JSON.stringify({ agent: { name: "laneb-weekly-claude", kwargs: { arm: labelOf(model, arm), upstream_model: MODELS[model].id } }, task: { path: t } }) + "\n");
+        writeFileSync(join(d, "result.json"), JSON.stringify({ trial_name: trial, verifier_result: { rewards: { reward: 1 } } }) + "\n");
+        const micros = arm === "candidate" ? candidateMicros[i] : 200_000;
+        const session: Record<string, unknown> = { id: trial, trial, ok_responses: 1, opened_at: "2026-01-01", closed_at: "2026-01-02" };
+        if (micros !== undefined) session.spent_micros = micros;
+        writeFileSync(join(d, "evaluator/laneb-summary.json"), JSON.stringify({ session }) + "\n");
+        sessions.push(JSON.stringify(session));
+        writeFileSync(join(d, "evaluator/usersim-events.jsonl"), JSON.stringify({ event: "arm", tar_sha256: TARS[arm] }) + "\n");
+        writeFileSync(join(d, "evaluator/sdk-messages.jsonl"), JSON.stringify({ type: "SystemMessage", init: { skills: g ? ["gstack"] : [] } }) + "\n");
+        if (g) writeFileSync(join(d, "evaluator/gstack-hooks/hooks/skill-route.log"), "event=route\n");
+      }
+    }
+    if (opts?.neverStartedTrial) {
+      const trial = "a_" + model + "_candidate_prestart";
+      const d = join(dir, trial);
+      mkdirSync(join(d, "evaluator"), { recursive: true });
+      writeFileSync(join(d, "config.json"), JSON.stringify({ agent: { name: "laneb-weekly-claude", kwargs: { arm: labelOf(model, "candidate"), upstream_model: MODELS[model].id } }, task: { path: "a" } }) + "\n");
+      writeFileSync(join(d, "result.json"), JSON.stringify({ trial_name: trial, agent_execution: null, exception_info: { exception_type: "RuntimeError", exception_message: "docker compose build failed" } }) + "\n");
+    }
+    return { dir, sessions };
+  };
+
+  for (const cfg of [
+    { model: "opus" as const, over: [2_000_000, 2_000_000, 2_000_000], overText: "$6.00", under: [1_000_000, 1_000_000, 2_000_000], underText: "$4.00", droppedTotal: "$4.00" },
+    { model: "neon" as const, over: [4_000_000, 4_000_000, 4_000_000], overText: "$12.00", under: [2_000_000, 3_000_000, 3_000_000], underText: "$8.00", droppedTotal: "$8.00" },
+  ]) {
+    test(cfg.model + ": over-cap pilot fails, dropped session row fails closed as unsettled, malformed spent_micros fails closed, complete under-cap passes, and never-started rows are preserved", () => {
+      const cap = PILOTS[cfg.model].settleCaps.candidate;
+
+      // (a) Full over-cap sessions stay FAIL
+      const overFx = buildPilotFixture(cfg.model, cfg.over);
+      const allPath = join(overFx.dir, "all.jsonl");
+      const partialPath = join(overFx.dir, "partial.jsonl");
+      writeFileSync(allPath, overFx.sessions.join("\n") + "\n");
+      writeFileSync(partialPath, overFx.sessions.slice(1).join("\n") + "\n");
+
+      const allRows = buildWeeklyTable({ jobs: [{ dir: overFx.dir, part: "pilot" }], sessions: [allPath] });
+      const allPilot = pilotCheck(allRows, TARS, TASKS, cfg.model);
+      expect(allPilot.failed).toEqual(["candidate"]);
+      expect(allPilot.lines[0]).toContain("settled " + cfg.overText + ", above its pilot cap $" + cap);
+      const allMd = resultsMarkdown(allRows, TASKS, "test", [cfg.model]).split("\n")[4]!;
+      expect(allMd).toContain("| " + cfg.overText + " |");
+
+      // (b) Dropping the first candidate session row never turns FAIL into PASS and renders unsettled in markdown
+      const partialRows = buildWeeklyTable({ jobs: [{ dir: overFx.dir, part: "pilot" }], sessions: [partialPath] });
+      expect(partialRows.find((r) => r.arm === "candidate" && r.task === "a")!.cost_usd).toBeNull();
+      const partialPilot = pilotCheck(partialRows, TARS, TASKS, cfg.model);
+      expect(partialPilot.failed).toEqual(["candidate"]);
+      expect(partialPilot.lines[0]).toContain("pilot FAIL candidate:");
+      expect(partialPilot.lines[0]).toContain("1 session(s) missing verified proxy settlement");
+      expect(partialPilot.lines[0]).not.toContain("pilot PASS");
+      const partialMd = resultsMarkdown(partialRows, TASKS, "test", [cfg.model]).split("\n")[4]!;
+      expect(partialMd).toContain("| n/a (unsettled) |");
+      expect(partialMd).not.toContain(cfg.droppedTotal);
+
+      // (c) Absent, null, non-numeric, negative, and non-integer spent_micros all fail closed as unsettled
+      for (const bad of [undefined, null, "2000000", -100, 12.5]) {
+        const badFx = buildPilotFixture(cfg.model, [bad, cfg.under[1], cfg.under[2]]);
+        const badPath = join(badFx.dir, "sessions.jsonl");
+        writeFileSync(badPath, badFx.sessions.join("\n") + "\n");
+        const badRows = buildWeeklyTable({ jobs: [{ dir: badFx.dir, part: "pilot" }], sessions: [badPath] });
+        expect(badRows.find((r) => r.arm === "candidate" && r.task === "a")!.cost_usd).toBeNull();
+        const badPilot = pilotCheck(badRows, TARS, TASKS, cfg.model);
+        expect(badPilot.failed).toEqual(["candidate"]);
+        expect(badPilot.lines[0]).toContain("missing verified proxy settlement");
+        expect(resultsMarkdown(badRows, TASKS, "test", [cfg.model]).split("\n")[4]).toContain("| n/a (unsettled) |");
+      }
+
+      // Non-finite or negative cost_usd directly on a WeeklyRow also fails closed without masking a cap overrun on remaining rows
+      const nanRows = allRows.map((r) => (r.arm === "candidate" && r.task === "a" ? { ...r, cost_usd: Number.NaN } : r.arm === "candidate" ? { ...r, cost_usd: cap } : r));
+      const nanPilot = pilotCheck(nanRows, TARS, TASKS, cfg.model);
+      expect(nanPilot.failed).toEqual(["candidate"]);
+      expect(nanPilot.lines[0]).toContain("missing verified proxy settlement");
+      expect(nanPilot.lines[0]).toContain("above its pilot cap $" + cap);
+      expect(resultsMarkdown(nanRows, TASKS, "test", [cfg.model]).split("\n")[4]).toContain("| n/a (unsettled) |");
+
+      // (d) Genuine complete under-cap pilot stays PASS green
+      const underFx = buildPilotFixture(cfg.model, cfg.under);
+      const underPath = join(underFx.dir, "sessions.jsonl");
+      writeFileSync(underPath, underFx.sessions.join("\n") + "\n");
+      const underRows = buildWeeklyTable({ jobs: [{ dir: underFx.dir, part: "pilot" }], sessions: [underPath] });
+      const underPilot = pilotCheck(underRows, TARS, TASKS, cfg.model);
+      expect(underPilot.failed).toEqual([]);
+      expect(underPilot.lines[0]).toContain("pilot PASS candidate: 3 graded, tar aa, settled " + cfg.underText + " of $" + cap);
+      expect(resultsMarkdown(underRows, TASKS, "test", [cfg.model]).split("\n")[4]).toContain("| " + cfg.underText + " |");
+
+      // (e) A genuinely never-started pre-start failure row is preserved cleanly; a started-only row with null cost fails closed
+      const nsFx = buildPilotFixture(cfg.model, cfg.under, { neverStartedTrial: true });
+      const nsPath = join(nsFx.dir, "sessions.jsonl");
+      writeFileSync(nsPath, nsFx.sessions.join("\n") + "\n");
+      const nsRows = buildWeeklyTable({ jobs: [{ dir: nsFx.dir, part: "pilot" }], sessions: [nsPath] });
+      const neverStarted = nsRows.find((r) => r.trial.endsWith("_prestart"))!;
+      expect([neverStarted.outcome, neverStarted.responded, neverStarted.started, neverStarted.opened_at, neverStarted.cost_usd]).toEqual(["infra", false, false, null, null]);
+      expect(unsettledCost(neverStarted)).toBe(false);
+      expect(pilotCheck(nsRows, TARS, TASKS, cfg.model).failed).toEqual([]);
+      expect(resultsMarkdown(nsRows, TASKS, "test", [cfg.model]).split("\n")[4]).toContain("| " + cfg.underText + " |");
+
+      const startedUnsettled = nsRows.map((r) => (r.trial === neverStarted.trial ? { ...r, started: true } : r));
+      expect(unsettledCost(startedUnsettled.find((r) => r.trial === neverStarted.trial)!)).toBe(true);
+      expect(pilotCheck(startedUnsettled, TARS, TASKS, cfg.model).failed).toEqual(["candidate"]);
+      expect(resultsMarkdown(startedUnsettled, TASKS, "test", [cfg.model]).split("\n")[4]).toContain("| n/a (unsettled) |");
+    });
+  }
 });
