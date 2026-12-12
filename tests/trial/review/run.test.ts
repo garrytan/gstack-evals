@@ -553,6 +553,10 @@ describe("cells.ndjson journal integrity and interrupted-write recovery (keyless
       { name: "terminated row with findings parse missing findings array", content: ok1 + "\n" + JSON.stringify({ cell: { model: OPUS, arm: "none", unit: secret, pass: 1 }, key: { sha256: "a".repeat(64), parts: {} }, record: { termination: { kind: "completed" } }, parse: { kind: "findings" } }) + "\n", expectedLine: 2 },
       { name: "terminated row with malformed parse missing reason", content: ok1 + "\n" + JSON.stringify({ cell: { model: OPUS, arm: "none", unit: secret, pass: 1 }, key: { sha256: "a".repeat(64), parts: {} }, record: { termination: { kind: "completed" } }, parse: { kind: "malformed" } }) + "\n", expectedLine: 2 },
       { name: "terminated row with unknown parse kind", content: ok1 + "\n" + JSON.stringify({ cell: { model: OPUS, arm: "none", unit: secret, pass: 1 }, key: { sha256: "a".repeat(64), parts: {} }, record: { termination: { kind: "completed" } }, parse: { kind: "bogus" } }) + "\n", expectedLine: 2 },
+      { name: "terminated row with null item in findings array", content: ok1 + "\n" + JSON.stringify(sampleEntry("none", secret, 1, { parse: { kind: "findings", findings: [null] } })) + "\n", expectedLine: 2 },
+      { name: "terminated row with non-string item in changes array", content: ok1 + "\n" + JSON.stringify(sampleEntry("none", secret, 1, { parse: { kind: "changes", changes: [123] } })) + "\n", expectedLine: 2 },
+      { name: "terminated row with null item in ceo block top array", content: ok1 + "\n" + JSON.stringify(sampleEntry("none", secret, 1, { parse: { kind: "block", top: [null] } })) + "\n", expectedLine: 2 },
+      { name: "unterminated complete JSON object missing key fails closed as shape corruption", content: ok1 + "\n" + JSON.stringify({ cell: { model: OPUS, arm: "none", unit: secret, pass: 1 }, record: { termination: { kind: "completed" } }, parse: { kind: "missing" } }), expectedLine: 2 },
     ];
 
     for (const tc of cases) {
@@ -629,6 +633,22 @@ describe("cells.ndjson journal integrity and interrupted-write recovery (keyless
     expect(singleLogs[0]).toContain("line 1");
     expect(singleLogs[0]).not.toContain(secret);
     expect(readReviewJournalEntries(singleOut, () => {}).entries.map((e) => e.cell.arm)).toEqual(["none"]);
+
+    // Unterminated complete JSON object that fails schema validation throws E_JOURNAL_CORRUPT on append without truncating the file.
+    const shapeOut = durable();
+    const shapeFile = join(shapeOut, "cells.ndjson");
+    const shapeContent = JSON.stringify(e1) + "\n" + JSON.stringify({ cell: { model: OPUS, arm: "gstack", unit: secret, pass: 1 }, record: { termination: { kind: "completed" } }, parse: { kind: "missing" } });
+    writeFileSync(shapeFile, shapeContent);
+    let shapeErr: unknown = null;
+    try {
+      appendReviewJournal(shapeFile, e2);
+    } catch (err) {
+      shapeErr = err;
+    }
+    expect(shapeErr).toBeInstanceOf(JournalCorruptError);
+    expect((shapeErr as JournalCorruptError).code).toBe("E_JOURNAL_CORRUPT");
+    expect((shapeErr as JournalCorruptError).line).toBe(2);
+    expect(readFileSync(shapeFile, "utf8")).toBe(shapeContent);
   });
 
   test("invalid UTF-8 bytes fail closed on terminated lines and heal cleanly on an unterminated final line", () => {

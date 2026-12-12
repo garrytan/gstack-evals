@@ -426,23 +426,9 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return Boolean(v) && typeof v === "object" && !Array.isArray(v);
 }
 
-/** Whether a parsed JSON value has the minimal ReviewCell identity and record termination fields read by workbench runners. */
-export function isValidReviewEntry(v: unknown): v is ReviewEntry {
-  if (!isPlainObject(v)) return false;
-  const cell = v.cell;
-  if (!isPlainObject(cell)) return false;
-  if (typeof cell.model !== "string" || typeof cell.arm !== "string" || typeof cell.unit !== "string" || typeof cell.pass !== "number" || !Number.isInteger(cell.pass)) return false;
-  const rec = v.record;
-  if (!isPlainObject(rec)) return false;
-  const term = rec.termination;
-  if (!isPlainObject(term) || typeof term.kind !== "string") return false;
-  if (v.parse !== undefined && (!isPlainObject(v.parse) || typeof v.parse.kind !== "string")) return false;
-  return true;
-}
-
 const REASON_PARSE_KINDS = new Set(["malformed", "incomplete", "no-block", "unreadable"]);
 
-function isValidParse(v: unknown): boolean {
+function isValidWorkbenchParse(v: unknown): boolean {
   if (!isPlainObject(v) || typeof v.kind !== "string") return false;
   if (v.kind === "findings") return Array.isArray(v.findings);
   if (v.kind === "changes") return Array.isArray(v.changes);
@@ -452,13 +438,53 @@ function isValidParse(v: unknown): boolean {
   return false;
 }
 
+function isValidFindingItem(v: unknown): boolean {
+  if (!isPlainObject(v)) return false;
+  if (typeof v.severity !== "string" || typeof v.claim !== "string" || typeof v.evidence !== "string") return false;
+  if (v.line !== null && (typeof v.line !== "number" || !Number.isFinite(v.line))) return false;
+  const isTold = (v.file === null || typeof v.file === "string") && (v.confirmed === undefined || typeof v.confirmed === "boolean");
+  const isPlan = typeof v.section === "string" && typeof v.fix === "string";
+  return isTold || isPlan;
+}
+
+function isValidCeoItem(v: unknown): boolean {
+  if (!isPlainObject(v)) return false;
+  return typeof v.issue === "string" && typeof v.fix === "string";
+}
+
+function isValidReusableParse(v: unknown): boolean {
+  if (!isValidWorkbenchParse(v)) return false;
+  const p = v as Record<string, unknown>;
+  if (p.kind === "findings") return (p.findings as unknown[]).every(isValidFindingItem);
+  if (p.kind === "changes") return (p.changes as unknown[]).every((item) => typeof item === "string");
+  if (p.kind === "block") return (p.top as unknown[]).every(isValidCeoItem);
+  return true;
+}
+
+/** Whether a parsed JSON value has the minimal ReviewCell identity, record termination, and valid parse kind read by workbench runners. */
+export function isValidReviewEntry(v: unknown): v is ReviewEntry {
+  if (!isPlainObject(v)) return false;
+  const cell = v.cell;
+  if (!isPlainObject(cell)) return false;
+  if (typeof cell.model !== "string" || typeof cell.arm !== "string" || typeof cell.unit !== "string" || typeof cell.pass !== "number" || !Number.isInteger(cell.pass)) return false;
+  const rec = v.record;
+  if (!isPlainObject(rec)) return false;
+  const term = rec.termination;
+  if (!isPlainObject(term) || typeof term.kind !== "string") return false;
+  if (v.parse !== undefined && !isValidWorkbenchParse(v.parse)) return false;
+  return true;
+}
+
 /** Whether a parsed JSON value is a complete reusable ReviewEntry for review-units --resume (cell, key, record, parse). */
 export function isValidReusableReviewEntry(v: unknown): v is ReviewEntry {
   if (!isValidReviewEntry(v)) return false;
   const obj = v as unknown as Record<string, unknown>;
   const key = obj.key;
   if (!isPlainObject(key) || typeof key.sha256 !== "string" || !isPlainObject(key.parts)) return false;
-  return isValidParse(obj.parse);
+  if (obj.cost !== undefined && obj.cost !== null) {
+    if (!isPlainObject(obj.cost) || !isPlainObject(obj.cost.all) || typeof obj.cost.all.requests !== "number" || typeof obj.cost.refused !== "number") return false;
+  }
+  return isValidReusableParse(obj.parse);
 }
 
 const UTF8_FATAL = new TextDecoder("utf-8", { fatal: true });
@@ -547,7 +573,7 @@ export function readReviewJournalEntries(
       }
       continue;
     }
-    if (!terminated) {
+    if (!terminated && (parsed.reason === "utf8" || parsed.reason === "json")) {
       unterminated = { line: lineNumber, valid: false };
       onWarning("cells.ndjson warning: " + file + " line " + lineNumber + " is an unterminated torn final line and was ignored; completed prior cells are preserved");
       continue;
@@ -592,6 +618,9 @@ export function appendReviewJournal(file: string, entry: ReviewEntry, log?: (lin
             let lineNumber = 1;
             for (let i = 0; i < tailStart; i++) {
               if (slice[i] === 0x0a) lineNumber++;
+            }
+            if (parsedTail.reason === "shape") {
+              throw new JournalCorruptError(file, lineNumber, "shape");
             }
             ftruncateSync(fd, tailStart);
             log?.("cells.ndjson warning: " + file + " line " + lineNumber + " had an unterminated torn final line; truncated the incomplete tail before appending the next entry");

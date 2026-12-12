@@ -102,6 +102,7 @@ describe("the review-units runner", () => {
     for (const [label, content] of [
       ["mid-file corrupt line", validRow + '\n{"secret":"' + secret + '" bad\n' + validRow2 + "\n"],
       ["terminated corrupt final line", validRow + '\n{"secret":"' + secret + '" bad\n'],
+      ["unrecognized parse kind on workbench row", validRow + "\n" + JSON.stringify({ cell: { model: "claude-opus-5-5", arm: "best", unit: secret, pass: 1 }, record: { opened: true, check: true, termination: { kind: "completed" } }, parse: { kind: "malformeD", reason: secret } }) + "\n"],
     ] as const) {
       const exec: Exec = async (argv) => {
         const out = argv[argv.indexOf("--out") + 1]!;
