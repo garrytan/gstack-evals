@@ -100,7 +100,12 @@ want="codex-cli $(cd "$ROOT" && bun -e 'import { CODEX } from "./lanes/weekly-st
 got=$(tr -d '\n' < "$EXP/codex-version.txt")
 [ "$got" = "$want" ] || { echo "refusing: the builder's Codex reports $got, not $want" >&2; exit 1; }
 for ext in .tar .files.tsv .switches.tsv .prompt-input.json; do mv "$EXP/$LABEL$ext" "$OUT/$LABEL$ext"; done
-if [ -e "$EXP/$LABEL.astra-prompt-input.json" ]; then mv "$EXP/$LABEL.astra-prompt-input.json" "$OUT/$LABEL.astra-prompt-input.json"; fi
+if [ -e "$EXP/$LABEL.astra-prompt-input.json" ]; then
+  mv "$EXP/$LABEL.astra-prompt-input.json" "$OUT/$LABEL.astra-prompt-input.json"
+elif [ "${WEEKLY_REQUIRE_ASTRA_PROMPT_INPUT:-0}" = "1" ]; then
+  echo "E_WEEKLY_BUILD $LABEL $SHA: missing $LABEL.astra-prompt-input.json from codex.Dockerfile" >&2
+  exit 1
+fi
 if [ -e "$OUT/cx-none.tar" ]; then cmp "$EXP/cx-none.tar" "$OUT/cx-none.tar"; else mv "$EXP/cx-none.tar" "$OUT/cx-none.tar"; fi
 rm -rf "$EXP" "$CTX" "$SRC"
 

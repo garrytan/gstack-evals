@@ -71,9 +71,16 @@ describe("GPT-6.3 Astra Codex catalog override (keyless, two-way)", () => {
     expect(catalogEffort("openai/gpt-6.3-astra")).toBe("low");
     expect(offersAsyncQuestion("gpt-6.3-astra")).toBe(true);
 
+    // 0.166.0 tables stay untouched for gpt-6.2-sol / gpt-6.2-astra
+    expect(catalogEffort("gpt-6.2-sol")).toBeNull();
+    expect(offersAsyncQuestion("gpt-6.2-sol")).toBe(false);
+
     expect(defaultCodexCatalogPath("gpt-6.3-astra", "/opt/codex-0.170.0/bin/codex")).toBe(GPT63_ASTRA_TRIAL_CATALOG_PATH);
     expect(defaultCodexCatalogPath("gpt-6.3-astra", "/opt/laneb/codex/bin/codex")).toBe(GPT63_ASTRA_LANEB_CATALOG_PATH);
+    expect(defaultCodexCatalogPath("gpt-6.3-astra")).toBeNull();
+    expect(defaultCodexCatalogPath("gpt-6.3-astra", "codex")).toBeNull();
     expect(defaultCodexCatalogPath("gpt-6.2-sol", "/opt/codex-0.170.0/bin/codex")).toBeNull();
+    expect(() => resolveCodexSettings({ model: GPT63_ASTRA_MODEL, settings: {} })).toThrow(/E_USAGE.*0.170.0/);
 
     const trialArgv = codexArgs({ model: GPT63_ASTRA_MODEL, provider: "openai", proxy: PROXY, effort: "high", bin: "/opt/codex-0.170.0/bin/codex" });
     expect(trialArgv).toContain('model_catalog_json="/opt/codex-0.170.0/model_catalog_gpt63.json"');
@@ -150,6 +157,27 @@ describe("GPT-6.3 Astra Codex catalog override (keyless, two-way)", () => {
       expect(initMissing.model_catalog_sha256).toBeNull();
       expect(initMissing.model_catalog_error).toContain("missing or unreadable");
       expect(readFileSync(join(missingOut, "cli-stderr.log"), "utf8")).toContain("model_catalog_json missing or unreadable");
+
+      // Planted-bad: wrong CLI version (0.166.0) with baked 0.170.0 catalog fails closed before exec
+      const wrongVerOut = join(dir, "wrong-ver");
+      const wrongVer = makeFakeSession((argv) => {
+        if (argv[1] === "--version") return fakeSpawn(0, "codex-cli 0.166.0\n");
+        if (argv[0] === "sh" && argv[2]?.includes("hooks.json")) return fakeSpawn(3);
+        if (argv[0] === "sh" && argv[2]?.includes("find sessions")) return fakeSpawn(0, "");
+        throw new Error("unexpected spawn: " + JSON.stringify(argv));
+      });
+      const rWrongVer = await codexDriver({
+        model: GPT63_ASTRA_MODEL,
+        provider: "openai",
+        proxy: PROXY,
+        effort: "high",
+        bin: "/opt/codex-0.170.0/bin/codex",
+        skill: null,
+        out: wrongVerOut,
+      }).run(wrongVer.session, task, 10_000);
+      expect(rWrongVer.termination).toEqual({ kind: "missing", code: "E_INFRA_FAILURE" });
+      expect(wrongVer.calls.some((c) => c[1] === "exec")).toBe(false);
+      expect(JSON.parse(readFileSync(join(wrongVerOut, "init.json"), "utf8")).model_catalog_error).toContain("requires codex-cli 0.170.0");
 
       // Known-good: custom valid catalog -> spawns codex exec with -c model_catalog_json and records sha256 in init.json
       const goodOut = join(dir, "good");

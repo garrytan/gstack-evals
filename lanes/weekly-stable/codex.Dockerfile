@@ -71,7 +71,7 @@ RUN set -eu; \
     done) > "/out/$ARM.files.tsv"; \
     for k in skill_routing skill_contracts telemetry auto_escalate; do printf '%s\t%s\n' "$k" "$(/root/gstack/bin/gstack-config get "$k")"; done > "/out/$ARM.switches.tsv"; \
     (cd /testbed && codex debug prompt-input -c 'model="gpt-6.2-sol"' -c skills.bundled.enabled=false "$PROMPT_STANDIN") > "/out/$ARM.prompt-input.json"; \
-    /opt/laneb/codex/bin/codex debug models | /opt/laneb/bin/bun -e 'const d = JSON.parse(await Bun.stdin.text()); const b = d.models.find((m: any) => m.slug === "gpt-6.2-astra"); if (!b) throw new Error("missing gpt-6.2-astra"); await Bun.write("/opt/laneb/codex/model_catalog_gpt63.json", JSON.stringify({ models: [{ ...b, slug: "gpt-6.3-astra", display_name: "GPT-6.3-Astra" }, ...d.models] }, null, 2) + "\n");'; \
+    ch="$(mktemp -d)"; CODEX_HOME="$ch" /opt/laneb/codex/bin/codex debug models | /opt/laneb/bin/bun -e 'const d = JSON.parse(await Bun.stdin.text()); const b = d.models.find((m: any) => m.slug === "gpt-6.2-astra"); if (!b) throw new Error("missing gpt-6.2-astra"); await Bun.write("/opt/laneb/codex/model_catalog_gpt63.json", JSON.stringify({ models: [{ ...b, slug: "gpt-6.3-astra", display_name: "GPT-6.3-Astra" }, ...d.models] }, null, 2) + "\n");'; rm -rf "$ch"; \
     echo "a64e3645672373de2b318cabd492e605465144df07086d5a1a305e5c1d187c79  /opt/laneb/codex/model_catalog_gpt63.json" | sha256sum -c -; \
     (cd /testbed && codex debug prompt-input -c 'model="gpt-6.3-astra"' -c 'model_catalog_json="/opt/laneb/codex/model_catalog_gpt63.json"' -c skills.bundled.enabled=false "$PROMPT_STANDIN") > "/out/$ARM.astra-prompt-input.json"; \
     codex --version > /out/codex-version.txt

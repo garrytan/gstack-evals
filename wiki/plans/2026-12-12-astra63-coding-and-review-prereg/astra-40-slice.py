@@ -135,8 +135,8 @@ def main() -> None:
         "max_dropped": 4,
         "max_ungraded": {
             "candidate": 12,
-            "stable": 12,
-            "none": 4,
+            "stable": 0,
+            "none": 12,
         },
     }
     sys.stdout.write(json.dumps(manifest, indent=2) + "\n")

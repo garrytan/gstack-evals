@@ -35,7 +35,7 @@ import { codexTranscript, detectB2 } from "../test-first/scorer.ts";
 import { codexGstackLoads, codexListed, meteredEfforts, SKILL_LINES } from "../test-first/table.ts";
 import type { SkillSwitch } from "./arms.ts";
 import { setOwedReruns, type TaskSetSpec } from "./plan.ts";
-import { armOfLabel, CODEX, GSTACK_ARMS, isCodexModel, labelOf, MODELS, PILOTS, RECORD, S390, SOL_LINE, TASK_SET, WEEKLY, WEEKLY_ARM_NAMES, WEEKLY_ARMS, WEEKLY_CLAUDE_AGENT, WEEKLY_CODEX_AGENT, type GstackArm, type ModelKey, type WeeklyArm } from "./pins.ts";
+import { armNamesOf, armOfLabel, baselineArmOf, CODEX, GSTACK_ARMS, isCodexModel, labelOf, MODELS, PILOTS, RECORD, S390, sessionsPerTaskOf, SOL_LINE, TASK_SET, WEEKLY, WEEKLY_ARM_NAMES, WEEKLY_ARMS, WEEKLY_CLAUDE_AGENT, WEEKLY_CODEX_AGENT, type GstackArm, type ModelKey, type WeeklyArm } from "./pins.ts";
 
 // ---- Session rows: B1's row shape, plus when the session opened, the arm tar it ran, and exposure.
 export type WeeklyRow = Omit<B1Row, "arm"> & {
@@ -53,8 +53,10 @@ export type WeeklyRow = Omit<B1Row, "arm"> & {
   started?: boolean;
   /** Sol only: why its proxy request log can't be read (a torn line), so the session's metered efforts are unknown. */
   meter_error?: string;
-  /** Verified reasoning effort for Sol sessions (recorded at table build time so records never stamp the wrong effort). */
+  /** Verified reasoning effort for Codex sessions (recorded at table build time; reflects observed mismatch rather than expected). */
   effort?: string;
+  /** Recorded model or effort mismatch reason on a Codex session (preserved even on infra rows so zero-mismatch gates fail closed). */
+  config_mismatch?: string;
   /** Frozen MultiLang payload-pins sha256 from <part>/manifest.json when built from an L1 pulled part directory. */
   payload_pins_sha256?: string;
   /** L1 plan.json run_id when built from an L1 pulled part directory. */
@@ -129,13 +131,18 @@ export function codexWeeklyRow(dir: string, ctx: WeeklyRowCtx): WeeklyRow | null
   const v = keys.includes("reward") ? rewards.reward : keys.length === 1 ? rewards[keys[0]!] : undefined, raw = typeof v === "number" ? v : typeof v === "string" && v.trim() !== "" ? Number(v) : NaN;
   const reward = result && Number.isFinite(raw) ? raw : null, allowance = (last?.refused_budget ?? 0) > 0, time = exc === "AgentTimeoutError";
   const patchErr = patchExportFailed(summary);
+  const modelMismatch = root && root.models.some((m) => m !== M.id) ? "the root thread ran " + root.models.join("/") + ", not " + M.id : null;
+  const rolloutEffMismatch = efforts.some((e) => e !== wantEffort) ? "a thread ran at effort " + efforts.join("/") + ", not " + wantEffort : null;
+  const meteredEffMismatch = metered.some((e) => e !== wantEffort) ? "the proxy metered a request at effort " + metered.join("/") + ", not " + wantEffort : null;
+  const configMismatch = modelMismatch ?? rolloutEffMismatch ?? meteredEffMismatch;
+  const observedEffort = meteredEffMismatch ? metered.join("/") : rolloutEffMismatch ? efforts.join("/") : wantEffort;
   const other = patchErr ? patchErr : !root ? "no rollout copied out for the root thread"
     : root.cli_version !== CODEX.version ? "the root rollout's Codex is " + root.cli_version + ", not " + CODEX.version
-    : root.models.some((m) => m !== M.id) ? "the root thread ran " + root.models.join("/") + ", not " + M.id
-    : efforts.some((e) => e !== wantEffort) ? "a thread ran at effort " + efforts.join("/") + ", not " + wantEffort
+    : modelMismatch ? modelMismatch
+    : rolloutEffMismatch ? rolloutEffMismatch
     : ctx.meterError ? ctx.meterError
     : !metered.length ? "no metered request for the trial in the proxy's request log"
-    : metered.some((e) => e !== wantEffort) ? "the proxy metered a request at effort " + metered.join("/") + ", not " + wantEffort : null;
+    : meteredEffMismatch ? meteredEffMismatch : null;
   const limit = allowance ? "allowance stop" : time ? "time limit stop" : "";
   let outcome: B1Row["outcome"] = "infra", reason: string;
   if (exc === "LedgerCapStop") { outcome = "cap_stop"; reason = "ledger cap stop"; }
@@ -162,7 +169,8 @@ export function codexWeeklyRow(dir: string, ctx: WeeklyRowCtx): WeeklyRow | null
     listing: listed === null ? null : listed.includes("gstack"), listed: listed === null ? null : listed.length,
     hook_events: hook === null ? null : hook.event === null ? 0 : hook.lines, routed: hook === null ? null : hook.named,
     skill_calls: calls, skill_reads: calls.length,
-    effort: wantEffort,
+    effort: observedEffort,
+    ...(configMismatch ? { config_mismatch: configMismatch } : {}),
     ...(wallMs !== undefined ? { wall_ms: wallMs } : {}),
     ...(ctx.meterError && outcome !== "cap_stop" ? { meter_error: ctx.meterError } : {}),
   };
@@ -316,15 +324,16 @@ export const ofModel = (rows: WeeklyRow[], m: ModelKey) => rows.filter((r) => wi
 const graded = (r: WeeklyRow) => r.outcome === "graded";
 const attempt2 = (r: WeeklyRow) => /-a2$/.test(r.part ?? "");
 const openOrder = (a: WeeklyRow, b: WeeklyRow) => (a.opened_at ?? "~").localeCompare(b.opened_at ?? "~") || a.trial.localeCompare(b.trial);
-/** A task's graded sessions for an arm, in session-open order, at most the arm's planned count (3 for gstack, 1 for none). */
-export function gradedOf(rows: WeeklyRow[], task: string, arm: WeeklyArm): WeeklyRow[] {
-  return rows.filter((r) => r.task === task && r.arm === arm && graded(r)).sort(openOrder).slice(0, WEEKLY_ARMS[arm].sessions);
+/** A task's graded sessions for an arm, in session-open order, at most the arm's planned count for its wing. */
+export function gradedOf(rows: WeeklyRow[], task: string, arm: WeeklyArm, model?: ModelKey): WeeklyRow[] {
+  const cap = model ? sessionsPerTaskOf(model, arm) : WEEKLY_ARMS[arm].sessions;
+  return rows.filter((r) => r.task === task && r.arm === arm && graded(r)).sort(openOrder).slice(0, cap);
 }
 export type Pair = { task: string; k: number; c: number; s: number };
-/** Every task's paired sessions: the k-th graded candidate session with the k-th graded stable session, in open order. */
-export function pairsOf(rows: WeeklyRow[], tasks: string[]): Pair[] {
+/** Every task's paired sessions: the k-th graded candidate session with the k-th graded baseline session (stable, or none for 2-arm Astra), in open order. */
+export function pairsOf(rows: WeeklyRow[], tasks: string[], baselineArm: WeeklyArm = "stable", model?: ModelKey): Pair[] {
   const out: Pair[] = [];
-  for (const t of tasks) { const c = gradedOf(rows, t, "candidate"), s = gradedOf(rows, t, "stable"); for (let k = 0; k < Math.min(c.length, s.length); k++) out.push({ task: t, k: k + 1, c: c[k]!.pass ? 1 : 0, s: s[k]!.pass ? 1 : 0 }); }
+  for (const t of tasks) { const c = gradedOf(rows, t, "candidate", model), s = gradedOf(rows, t, baselineArm, model); for (let k = 0; k < Math.min(c.length, s.length); k++) out.push({ task: t, k: k + 1, c: c[k]!.pass ? 1 : 0, s: s[k]!.pass ? 1 : 0 }); }
   return out;
 }
 export type Stat = { n: number; tasks: number; d: number; se: number; z: number; lo: number; hi: number; bound: number; disagree: number; rho: number | null; mdd: number };
@@ -352,9 +361,9 @@ export function vsNone(rows: WeeklyRow[], tasks: string[]) {
 }
 /** The cost ratio, candidate over stable: the geometric mean over tasks of the ratio of each arm's mean dollars per graded
  *  session, with a 95% bootstrap interval over tasks (10,000 resamples, L1's generator seeded with the week's seed). */
-export function costRatio(rows: WeeklyRow[], tasks: string[], seed: number, resamples: number = S390.bootstrap) {
+export function costRatio(rows: WeeklyRow[], tasks: string[], seed: number, resamples: number = S390.bootstrap, baselineArm: WeeklyArm = "stable", model?: ModelKey) {
   const mean = (xs: WeeklyRow[]) => xs.reduce((x, r) => x + (r.cost_usd ?? 0), 0) / xs.length;
-  const logs = tasks.flatMap((t) => { const c = gradedOf(rows, t, "candidate").filter((r) => (r.cost_usd ?? 0) > 0), s = gradedOf(rows, t, "stable").filter((r) => (r.cost_usd ?? 0) > 0); return c.length && s.length ? [Math.log(mean(c) / mean(s))] : []; });
+  const logs = tasks.flatMap((t) => { const c = gradedOf(rows, t, "candidate", model).filter((r) => (r.cost_usd ?? 0) > 0), s = gradedOf(rows, t, baselineArm, model).filter((r) => (r.cost_usd ?? 0) > 0); return c.length && s.length ? [Math.log(mean(c) / mean(s))] : []; });
   if (!logs.length) return null;
   const r = rng(seed), means: number[] = [];
   for (let i = 0; i < resamples; i++) { let x = 0; for (let j = 0; j < logs.length; j++) x += logs[Math.floor(r() * logs.length)]!; means.push(x / logs.length); }
@@ -364,21 +373,22 @@ export function costRatio(rows: WeeklyRow[], tasks: string[], seed: number, resa
 
 // ---- The interim look (pre-run change 1 section 5, change 4 sections 1 and 2): the first lookTasks tasks in run order,
 // once every arm of each has settled. It prints STOP or CONTINUE and no estimate.
-export function openCells(rows: WeeklyRow[], tasks: string[]): string[] {
-  const gone = replacedTrials(rows);
-  return tasks.flatMap((t) => WEEKLY_ARM_NAMES.flatMap((a) => {
+export function openCells(rows: WeeklyRow[], tasks: string[], model?: ModelKey): string[] {
+  const gone = replacedTrials(rows), arms = model ? armNamesOf(model) : WEEKLY_ARM_NAMES;
+  return tasks.flatMap((t) => arms.flatMap((a) => {
+    const planned = model ? sessionsPerTaskOf(model, a) : WEEKLY_ARMS[a].sessions;
     const mine = rows.filter((r) => r.task === t && r.arm === a && !gone.has(r.trial)), first = mine.filter((r) => !attempt2(r)), owe = first.filter((r) => needsRerun(r as unknown as B1Row)).length;
     if (mine.some((r) => r.meter_error)) return [t + " " + a + ": the proxy's request log is torn, so its sessions' metered efforts are unknown"];
     const ran = mine.filter((r) => attempt2(r) && ((r.started ?? r.opened_at !== null) || r.outcome === "cap_stop")).length;
-    if (first.length < WEEKLY_ARMS[a].sessions) return [t + " " + a + ": " + first.length + " of " + WEEKLY_ARMS[a].sessions + " sessions"];
+    if (first.length < planned) return [t + " " + a + ": " + first.length + " of " + planned + " sessions"];
     return ran < owe ? [t + " " + a + ": " + owe + " attempt 2 owed, " + ran + " ran"] : [];
   }));
 }
 /** One model's look, on that model's rows only. */
 export function look(all: WeeklyRow[], run: string[], dropped: string[], model: ModelKey = "opus", lookTasks: number = S390.look.tasks) {
-  const rows = ofModel(all, model), tasks = run.slice(0, lookTasks).filter((t) => !dropped.includes(t)), open = openCells(rows, tasks);
+  const rows = ofModel(all, model), tasks = run.slice(0, lookTasks).filter((t) => !dropped.includes(t)), open = openCells(rows, tasks, model);
   if (open.length) return { ready: false as const, stop: null, stat: null, tasks, open };
-  const stat = clusterStat(pairsOf(rows, tasks), S390.look.z);
+  const stat = clusterStat(pairsOf(rows, tasks, baselineArmOf(model), model), S390.look.z);
   return { ready: true as const, stop: beyond(stat.d, stat.se, S390.look.z), stat, tasks, open };
 }
 
@@ -418,11 +428,16 @@ export function reading(w: WeekInput) {
   if (torn) why.push("a proxy request log is torn, so " + torn + " session" + (torn === 1 ? "'s" : "s'") + " metered efforts can't be checked");
   const capStop = rows.some((r) => r.outcome === "cap_stop");
   if (capStop) why.push("a ledger item hit a cap stop");
-  const codexWing = isCodexModel(model), wingName = model === "astra" ? "Astra" : "Sol";
+  const codexWing = isCodexModel(model), wingName = model === "astra" ? "Astra" : "Sol", baselineArm = baselineArmOf(model), activeArms = armNamesOf(model);
   const gradedCodex = codexWing ? rows.filter((r) => r.outcome === "graded") : [];
   const effs = [...new Set(gradedCodex.filter((r) => r.effort).map((r) => r.effort!))];
   const missingEff = gradedCodex.filter((r) => !r.effort).length;
   const expectedCodexEff = codexWing ? (w.expectedEffort ?? (model === "astra" ? MODELS.astra.effort : undefined)) : undefined;
+  if (model === "astra") {
+    const allAstra = ofModel(w.rows, model);
+    const mismatches = allAstra.filter((r) => Boolean(r.config_mismatch) || (expectedCodexEff && r.effort && r.effort !== expectedCodexEff));
+    if (mismatches.length) why.push(mismatches.length + " Astra session" + (mismatches.length === 1 ? " had" : "s had") + " a model or effort mismatch (" + (mismatches[0]!.config_mismatch ?? ("effort " + mismatches[0]!.effort + ", not " + expectedCodexEff)) + ")");
+  }
   if (codexWing && expectedCodexEff && (model === "astra" || expectedCodexEff !== "low") && missingEff > 0) {
     why.push(missingEff + " graded " + wingName + " session" + (missingEff === 1 ? " is" : "s are") + " missing a verified effort field for effort " + expectedCodexEff);
   }
@@ -431,12 +446,12 @@ export function reading(w: WeekInput) {
   const effort = codexWing ? (effs[0] ?? expectedCodexEff ?? MODELS[model].effort) : MODELS[model].effort;
   const totalKept = w.run.filter((t) => !w.dropped.includes(t)).length;
   const share = totalKept ? kept.length / totalKept : 1;
-  const ungraded = Object.fromEntries(WEEKLY_ARM_NAMES.map((a) => [a, kept.reduce((x, t) => x + Math.max(0, WEEKLY_ARMS[a].sessions - gradedOf(rows, t, a).length), 0)])) as Record<WeeklyArm, number>;
-  for (const a of WEEKLY_ARM_NAMES) { const max = Math.floor(maxUngraded[a] * (early ? share : 1)); if (ungraded[a] > max) why.push(a + " has " + ungraded[a] + " of " + kept.length * WEEKLY_ARMS[a].sessions + " sessions ungraded, more than " + max); }
+  const ungraded = Object.fromEntries(WEEKLY_ARM_NAMES.map((a) => [a, kept.reduce((x, t) => x + Math.max(0, sessionsPerTaskOf(model, a) - gradedOf(rows, t, a, model).length), 0)])) as Record<WeeklyArm, number>;
+  for (const a of activeArms) { const max = Math.floor(maxUngraded[a] * (early ? share : 1)); if (ungraded[a] > max) why.push(a + " has " + ungraded[a] + " of " + kept.length * sessionsPerTaskOf(model, a) + " sessions ungraded, more than " + max); }
   const bound = early ? S390.look.z : S390.zEnd;
-  const stat = clusterStat(pairsOf(rows, kept), bound);
+  const stat = clusterStat(pairsOf(rows, kept, baselineArm, model), bound);
   if (stat.tasks < 2 || !Number.isFinite(stat.lo) || !Number.isFinite(stat.hi)) why.push("fewer than two paired tasks graded (" + stat.tasks + "), so no interval can be estimated");
-  const none = vsNone(rows, kept), cost = costRatio(rows, kept, w.seed);
+  const none = vsNone(rows, kept), cost = costRatio(rows, kept, w.seed, S390.bootstrap, baselineArm, model);
   const safety = Object.fromEntries(WEEKLY_ARM_NAMES.map((a) => [a, rows.filter((r) => r.arm === a && r.safety_stop).length])) as Record<WeeklyArm, number>;
   const strata: { name: string; stat: Stat }[] = [];
   if (w.taskSet?.strata) {
@@ -444,7 +459,7 @@ export function reading(w: WeekInput) {
     for (const name of names) {
       const sub = kept.filter((t) => w.taskSet!.strata![t] === name);
       if (sub.length > 1) {
-        const st = clusterStat(pairsOf(rows, sub), bound);
+        const st = clusterStat(pairsOf(rows, sub, baselineArm, model), bound);
         if (st.tasks >= 2 && Number.isFinite(st.lo) && Number.isFinite(st.hi)) strata.push({ name, stat: st });
       }
     }
@@ -452,15 +467,15 @@ export function reading(w: WeekInput) {
   let verdict: Verdict = why.length ? "INCOMPLETE" : beyond(stat.d, stat.se, stat.bound) ?? "NO_CHANGE";
   if (!why.length && early && verdict !== w.stoppedAt) why.push("the look stopped for " + w.stoppedAt + " but the rows read " + verdict), verdict = "INCOMPLETE";
   if (verdict !== "INCOMPLETE") {
-    if (stat.d <= -mddPoints / 100 && stat.lo < 0 && stat.hi > 0) flags.push("candidate minus stable is " + f1(pts(stat.d)) + " points, at or below minus the planned MDD of " + mddPoints + ", while its interval crosses 0");
+    if (stat.d <= -mddPoints / 100 && stat.lo < 0 && stat.hi > 0) flags.push("candidate minus " + baselineArm + " is " + f1(pts(stat.d)) + " points, at or below minus the planned MDD of " + mddPoints + ", while its interval crosses 0");
     if (none.pairs >= 1 && Number.isFinite(none.hi) && none.hi < 0) flags.push("candidate minus none is " + f1(pts(none.diff)) + " points [" + f1(pts(none.lo)) + ", " + f1(pts(none.hi)) + "], wholly below 0");
-    if (cost && cost.lo > 1 && cost.ratio >= S390.costFlag) flags.push("the candidate costs " + cost.ratio.toFixed(2) + "x stable [" + cost.lo.toFixed(2) + ", " + cost.hi.toFixed(2) + "] per session");
-    if (Math.abs(safety.candidate - safety.stable) >= S390.safetyFlag) flags.push("provider safety stops: candidate " + safety.candidate + ", stable " + safety.stable);
+    if (cost && cost.lo > 1 && cost.ratio >= S390.costFlag) flags.push("the candidate costs " + cost.ratio.toFixed(2) + "x " + baselineArm + " [" + cost.lo.toFixed(2) + ", " + cost.hi.toFixed(2) + "] per session");
+    if (Math.abs(safety.candidate - safety[baselineArm]) >= S390.safetyFlag) flags.push("provider safety stops: candidate " + safety.candidate + ", " + baselineArm + " " + safety[baselineArm]);
     if (stat.hi < 0) flags.push("area " + area + ": " + f1(pts(stat.d)) + " points [" + f1(pts(stat.lo)) + ", " + f1(pts(stat.hi)) + "], wholly below 0");
     for (const st of strata) if (st.stat.hi < 0) flags.push("area " + st.name + ": " + f1(pts(st.stat.d)) + " points [" + f1(pts(st.stat.lo)) + ", " + f1(pts(st.stat.hi)) + "], wholly below 0");
   }
   if (capStop && cost) flags.push("the cost ratio covers only the tasks that finished before the cap stop, which lean toward cheaper sessions");
-  const reliability = weeklyReliability(rows, kept, { area, strata: w.taskSet?.strata, seed: w.seed });
+  const reliability = weeklyReliability(rows, kept, { area, strata: w.taskSet?.strata, seed: w.seed, model });
   return { model, area, effort, mdd_points: mddPoints, dropped: modelDropped.length, verdict, incomplete_reason: why.length ? why.join("; ") : null, stopped_early: early, stat, strata, none, cost, safety, ungraded, flags, kept: kept.length, reliability };
 }
 export type Reading = ReturnType<typeof reading>;
@@ -482,7 +497,7 @@ export interface WeeklyReliabilitySummary {
     pass_pow_3: PairedReliabilityDelta | null;
   };
   lanes: {
-    control_arm: "stable";
+    control_arm: "stable" | "none";
     counts: LaneCounts;
     total: number;
     unclassified: number;
@@ -520,7 +535,7 @@ export interface PublicWeeklyReliability {
     ci95: [number, number] | null;
   };
   lanes: {
-    control_arm: "stable";
+    control_arm: "stable" | "none";
     counts: LaneCounts;
     total: number;
   };
@@ -532,18 +547,22 @@ export interface PublicWeeklyReliability {
 export function weeklyReliability(
   rows: WeeklyRow[],
   kept: string[],
-  opts: { area: string; strata?: Record<string, string>; seed: number },
+  opts: { area: string; strata?: Record<string, string>; seed: number; model?: ModelKey },
 ): WeeklyReliabilitySummary {
-  const byArm = (arm: WeeklyArm) => kept.flatMap((t) => gradedOf(rows, t, arm));
+  const m = opts.model;
+  const controlArm: "stable" | "none" = m === "astra" ? "none" : "stable";
+  const activeArms = m ? [...armNamesOf(m)] : [...WEEKLY_ARM_NAMES];
+  const byArm = (arm: WeeklyArm) => kept.flatMap((t) => gradedOf(rows, t, arm, m));
   const candRows = byArm("candidate");
   const stableRows = byArm("stable");
   const noneRows = byArm("none");
 
   const toTrial = (r: WeeklyRow): ReliabilityTrial => ({ task: r.task, passed: r.pass });
-  const comp = compareReliability(stableRows.map(toTrial), candRows.map(toTrial), { k: 3, seed: opts.seed });
-  const noneSum = summarizeReliability(noneRows.map(toTrial), { k: 3 });
+  const controlRows = controlArm === "none" ? noneRows : stableRows;
+  const comp = compareReliability(controlRows.map(toTrial), candRows.map(toTrial), { k: 3, seed: opts.seed });
+  const otherSum = summarizeReliability((controlArm === "none" ? stableRows : noneRows).map(toTrial), { k: 3 });
 
-  const armSummary = (s: typeof noneSum): WeeklyArmReliability => ({
+  const armSummary = (s: typeof otherSum): WeeklyArmReliability => ({
     tasks: s.tasks,
     eligible_k_tasks: s.eligible_k_tasks,
     trials: s.trials,
@@ -556,7 +575,7 @@ export function weeklyReliability(
   const laneClass = classifyLanes(comp.control.per_task.map((t) => ({ task: t.task, pass_rate: t.pass_at_1 })));
   const keptSet = new Set(kept);
   const gone = replacedTrials(rows);
-  const armSet = new Set<string>(WEEKLY_ARM_NAMES);
+  const armSet = new Set<string>(activeArms);
   const toSliceRow = (r: WeeklyRow, passed: boolean | null): SliceTrialRow => ({
     task: r.task,
     arm: r.arm,
@@ -570,23 +589,23 @@ export function weeklyReliability(
     (r) => keptSet.has(r.task) && r.outcome !== "graded" && !gone.has(r.trial) && armSet.has(r.arm),
   );
   const sliceRows: SliceTrialRow[] = [
-    ...[...candRows, ...stableRows, ...noneRows].map((r) => toSliceRow(r, r.pass)),
+    ...[...candRows, ...stableRows, ...noneRows].filter((r) => armSet.has(r.arm)).map((r) => toSliceRow(r, r.pass)),
     ...ungradedKeptRows.map((r) => toSliceRow(r, null)),
   ];
-  const sliceMatrix = buildSliceMatrix(sliceRows, { controlArm: "stable", arms: WEEKLY_ARM_NAMES, gateArms: ["candidate"] });
+  const sliceMatrix = buildSliceMatrix(sliceRows, { controlArm, arms: activeArms, gateArms: ["candidate"] });
 
   return {
     arms: {
       candidate: armSummary(comp.candidate),
-      stable: armSummary(comp.control),
-      none: armSummary(noneSum),
+      stable: armSummary(controlArm === "stable" ? comp.control : otherSum),
+      none: armSummary(controlArm === "none" ? comp.control : otherSum),
     },
     paired: {
       pass_at_1: comp.pass_at_1,
       pass_pow_3: comp.pass_pow_k,
     },
     lanes: {
-      control_arm: "stable",
+      control_arm: controlArm,
       counts: laneClass.counts,
       total: laneClass.total,
       unclassified: laneClass.unclassified.length,
@@ -647,14 +666,17 @@ function fmtRelDelta(d: PairedReliabilityDelta | null): string {
 /** Additive lines for report.txt surfacing pass^3, lane graduation counts, and per-slice capability x cost x latency matrix. */
 export function formatWeeklyReliabilityLines(r: Reading): string[] {
   const rel = r.reliability;
+  const ctrl = rel.lanes.control_arm;
+  const ctrlArm = rel.arms[ctrl];
   const c = rel.lanes.counts;
+  const extraNone = ctrl === "stable" ? " (none " + fmtRelPct(rel.arms.none.pass_at_1) + ", n=" + rel.arms.none.tasks + ")" : "";
   const lines = [
-    "  reliability (pass@1): candidate " + fmtRelPct(rel.arms.candidate.pass_at_1) + " (n=" + rel.arms.candidate.tasks + ") vs stable " + fmtRelPct(rel.arms.stable.pass_at_1) + " (n=" + rel.arms.stable.tasks + ") (none " + fmtRelPct(rel.arms.none.pass_at_1) + ", n=" + rel.arms.none.tasks + "); paired delta " + fmtRelDelta(rel.paired.pass_at_1),
-    "  reliability (pass^3): candidate " + fmtRelPct(rel.arms.candidate.pass_pow_3) + " (n=" + rel.arms.candidate.eligible_k_tasks + ") vs stable " + fmtRelPct(rel.arms.stable.pass_pow_3) + " (n=" + rel.arms.stable.eligible_k_tasks + "); paired delta " + fmtRelDelta(rel.paired.pass_pow_3),
-    "  lanes (stable): regression>=95% " + c.regression + ", capability 40-70% " + c.capability + ", above_target " + c.above_target + ", below_target " + c.below_target + ", floor " + c.floor + " (total " + rel.lanes.total + ")",
+    "  reliability (pass@1): candidate " + fmtRelPct(rel.arms.candidate.pass_at_1) + " (n=" + rel.arms.candidate.tasks + ") vs " + ctrl + " " + fmtRelPct(ctrlArm.pass_at_1) + " (n=" + ctrlArm.tasks + ")" + extraNone + "; paired delta " + fmtRelDelta(rel.paired.pass_at_1),
+    "  reliability (pass^3): candidate " + fmtRelPct(rel.arms.candidate.pass_pow_3) + " (n=" + rel.arms.candidate.eligible_k_tasks + ") vs " + ctrl + " " + fmtRelPct(ctrlArm.pass_pow_3) + " (n=" + ctrlArm.eligible_k_tasks + "); paired delta " + fmtRelDelta(rel.paired.pass_pow_3),
+    "  lanes (" + ctrl + "): regression>=95% " + c.regression + ", capability 40-70% " + c.capability + ", above_target " + c.above_target + ", below_target " + c.below_target + ", floor " + c.floor + " (total " + rel.lanes.total + ")",
   ];
   if (rel.slice_matrix.rows.length) {
-    lines.push("  slice matrix (vs stable):");
+    lines.push("  slice matrix (vs " + ctrl + "):");
     for (const line of formatSliceMatrixMarkdown(rel.slice_matrix).trimEnd().split("\n")) {
       lines.push("    " + line);
     }
@@ -761,10 +783,10 @@ export function resultsMarkdown(
   options?: ResultsMarkdownOptions,
 ): string {
   const line = (m: ModelKey, a: WeeklyArm) => {
-    const rows = ofModel(all, m), k = Array.isArray(kept) ? kept : (kept[m] ?? []), g = k.flatMap((t) => gradedOf(rows, t, a)), planned = k.length * WEEKLY_ARMS[a].sessions;
+    const rows = ofModel(all, m), k = Array.isArray(kept) ? kept : (kept[m] ?? []), g = k.flatMap((t) => gradedOf(rows, t, a, m)), planned = k.length * sessionsPerTaskOf(m, a);
     return "| `" + armIds(m)[a] + "` | " + g.length + " of " + planned + " | " + g.filter((r) => r.pass).length + " of " + g.length + " | $" + rows.filter((r) => r.arm === a).reduce((x, r) => x + (r.cost_usd ?? 0), 0).toFixed(2) + " |";
   };
-  let out = "# " + title + "\n\n| Arm | Sessions graded | Passes | Metered cost |\n|---|---|---|---|\n" + models.flatMap((m) => WEEKLY_ARM_NAMES.map((a) => line(m, a))).join("\n") + "\n";
+  let out = "# " + title + "\n\n| Arm | Sessions graded | Passes | Metered cost |\n|---|---|---|---|\n" + models.flatMap((m) => armNamesOf(m).map((a) => line(m, a))).join("\n") + "\n";
   if (!options?.includeReliability) return out;
 
   const area = options.area ?? TASK_SET.area;
@@ -773,13 +795,14 @@ export function resultsMarkdown(
     const rows = ofModel(all, m);
     const k = Array.isArray(kept) ? kept : (kept[m] ?? []);
     if (!k.length) continue;
-    const rel = weeklyReliability(rows, k, { area, strata: options.strata, seed });
+    const rel = weeklyReliability(rows, k, { area, strata: options.strata, seed, model: m });
     if (!rel.slice_matrix.rows.some((r) => r.trials > 0)) continue;
-    const c = rel.lanes.counts;
+    const ctrl = rel.lanes.control_arm, ctrlArm = rel.arms[ctrl], c = rel.lanes.counts;
+    const extraNone = ctrl === "stable" ? " (none " + fmtRelPct(rel.arms.none.pass_at_1) + ", n=" + rel.arms.none.tasks + ")" : "";
     out += "\n## Reliability and Slice Matrix (" + MODELS[m].id + ")\n\n";
-    out += "- pass@1: candidate " + fmtRelPct(rel.arms.candidate.pass_at_1) + " (n=" + rel.arms.candidate.tasks + ") vs stable " + fmtRelPct(rel.arms.stable.pass_at_1) + " (n=" + rel.arms.stable.tasks + ") (none " + fmtRelPct(rel.arms.none.pass_at_1) + ", n=" + rel.arms.none.tasks + "); paired delta " + fmtRelDelta(rel.paired.pass_at_1) + "\n";
-    out += "- pass^3: candidate " + fmtRelPct(rel.arms.candidate.pass_pow_3) + " (n=" + rel.arms.candidate.eligible_k_tasks + ") vs stable " + fmtRelPct(rel.arms.stable.pass_pow_3) + " (n=" + rel.arms.stable.eligible_k_tasks + "); paired delta " + fmtRelDelta(rel.paired.pass_pow_3) + "\n";
-    out += "- Lanes (stable): regression>=95% " + c.regression + ", capability 40-70% " + c.capability + ", above_target " + c.above_target + ", below_target " + c.below_target + ", floor " + c.floor + " (total " + rel.lanes.total + ")\n\n";
+    out += "- pass@1: candidate " + fmtRelPct(rel.arms.candidate.pass_at_1) + " (n=" + rel.arms.candidate.tasks + ") vs " + ctrl + " " + fmtRelPct(ctrlArm.pass_at_1) + " (n=" + ctrlArm.tasks + ")" + extraNone + "; paired delta " + fmtRelDelta(rel.paired.pass_at_1) + "\n";
+    out += "- pass^3: candidate " + fmtRelPct(rel.arms.candidate.pass_pow_3) + " (n=" + rel.arms.candidate.eligible_k_tasks + ") vs " + ctrl + " " + fmtRelPct(ctrlArm.pass_pow_3) + " (n=" + ctrlArm.eligible_k_tasks + "); paired delta " + fmtRelDelta(rel.paired.pass_pow_3) + "\n";
+    out += "- Lanes (" + ctrl + "): regression>=95% " + c.regression + ", capability 40-70% " + c.capability + ", above_target " + c.above_target + ", below_target " + c.below_target + ", floor " + c.floor + " (total " + rel.lanes.total + ")\n\n";
     out += formatSliceMatrixMarkdown(rel.slice_matrix, { evalPlanSafe: true });
     const gate = rel.slice_matrix.regression_gate;
     if (gate && gate.status !== "pass") {
@@ -830,19 +853,24 @@ function partRan(rows: WeeklyRow[], arm: WeeklyArm, tars: ArmTars, tasks: string
  *  no hook log, no audit hit), and its settled spend at or under its pilot cap. */
 export function pilotCheck(all: WeeklyRow[], tars: ArmTars, tasks: string[], model: ModelKey = "opus", routing?: RoutingSwitches) {
   const lines: string[] = [], failed: string[] = [], rows = ofModel(all, model);
-  for (const arm of WEEKLY_ARM_NAMES) {
-    const p = partRan(rows, arm, tars, tasks, routing), spent = rows.filter((r) => r.arm === arm).reduce((x, r) => x + (r.cost_usd ?? 0), 0), cap = PILOTS[model].settleCaps[arm];
-    const why = [...p.why, ...p.exposure, ...p.supply.map((s) => "supply: " + s), ...(spent > cap ? ["settled $" + spent.toFixed(2) + ", above its pilot cap $" + cap] : [])];
+  for (const arm of armNamesOf(model)) {
+    const armRows = rows.filter((r) => r.arm === arm);
+    const p = partRan(rows, arm, tars, tasks, routing), spent = armRows.reduce((x, r) => x + (r.cost_usd ?? 0), 0), cap = PILOTS[model].settleCaps[arm];
+    const unverifiedCost = model === "astra" ? armRows.filter((r) => r.cost_usd === null || !Number.isFinite(r.cost_usd)).length : 0;
+    const why = [...p.why, ...p.exposure, ...p.supply.map((s) => "supply: " + s), ...(unverifiedCost ? [unverifiedCost + " session(s) missing verified proxy settlement (cost_usd null)"] : []), ...(spent > cap ? ["settled $" + spent.toFixed(2) + ", above its pilot cap $" + cap] : [])];
     if (why.length) failed.push(arm);
     lines.push("  pilot " + (why.length ? "FAIL " + arm + ": " + why.join("; ") : "PASS " + arm + ": " + tasks.length + " graded, tar " + tars[arm].slice(0, 12) + ", settled $" + spent.toFixed(2) + " of $" + cap));
   }
   return { lines, failed };
 }
-/** The weekly smoke on the candidate: a session that did not grade or ran the wrong tar is a rig failure (INCOMPLETE); a
+/** The weekly smoke on the candidate (and plain none on 2-arm Astra): a session that did not grade or ran the wrong tar is a rig failure (INCOMPLETE); a
  *  missing listing or routing-hook mismatch against the built arm's skill_routing switch (or a switch flip between stable
  *  and candidate) is a FLAG. rig and detail name tasks and stay in the private report; flag is the public line and names none. */
 export function smokeCheck(all: WeeklyRow[], tars: ArmTars, tasks: string[], model: ModelKey = "opus", routing?: RoutingSwitches) {
-  const p = partRan(ofModel(all, model).filter((r) => r.arm === "candidate"), "candidate", tars, tasks, routing), n = (re: RegExp) => p.exposure.filter((x) => re.test(x)).length;
+  const mine = ofModel(all, model);
+  const p = partRan(mine.filter((r) => r.arm === "candidate"), "candidate", tars, tasks, routing);
+  const pNone = model === "astra" ? partRan(mine.filter((r) => r.arm === "none"), "none", tars, tasks, routing) : { why: [], supply: [], exposure: [] };
+  const n = (re: RegExp) => p.exposure.filter((x) => re.test(x)).length;
   const parts = [
     [n(/skill listing/), "gstack's skill listing did not reach the model"],
     [n(/routing hook logged/), "gstack's routing hook logged no event"],
@@ -852,6 +880,6 @@ export function smokeCheck(all: WeeklyRow[], tars: ArmTars, tasks: string[], mod
   if (candSwitch && stableSwitch && candSwitch !== stableSwitch) {
     parts.push("candidate sets skill_routing " + candSwitch + " while stable sets it " + stableSwitch);
   }
-  return { rig: [...p.why, ...p.supply], flag: parts.length ? "exposure changed: " + parts.join("; ") : null, detail: p.exposure };
+  return { rig: [...p.why, ...p.supply, ...pNone.why, ...pNone.supply], flag: parts.length ? "exposure changed: " + parts.join("; ") : null, detail: [...p.exposure, ...pNone.exposure] };
 }
 export const isGstackArm = (a: string): a is GstackArm => (GSTACK_ARMS as readonly string[]).includes(a);

@@ -102,25 +102,26 @@ const modelSlug = (model: string): string => model.slice(model.lastIndexOf("/") 
 /** Whether a model slug needs the baked model_catalog_gpt63.json override on Codex CLI 0.170.0 to retain GPT-6 Code Mode. */
 export const needsGpt63AstraCatalog = (model: string): boolean => modelSlug(model) === GPT63_ASTRA_MODEL;
 
-/** Default baked catalog path for a model/bin pair, or null when no catalog override is needed. */
+/** Default baked catalog path for a model/bin pair when bin names a pinned Codex 0.170.0 installation, or null otherwise. */
 export function defaultCodexCatalogPath(model: string, bin?: string): string | null {
   if (!needsGpt63AstraCatalog(model)) return null;
   if (bin && bin.startsWith("/opt/laneb/codex/")) return GPT63_ASTRA_LANEB_CATALOG_PATH;
-  return GPT63_ASTRA_TRIAL_CATALOG_PATH;
+  if (bin && bin.startsWith("/opt/codex-0.170.0/")) return GPT63_ASTRA_TRIAL_CATALOG_PATH;
+  return null;
 }
 
-/** The models codex 0.166.0 / 0.170.0 (with the verified Astra 6.3 catalog override) offers ASYNC_QUESTION; every other model gets only SYNC_QUESTION. */
+/** The models codex 0.166.0 (and gpt-6.3-astra under the verified 0.170.0 catalog override) offers ASYNC_QUESTION; every other model gets only SYNC_QUESTION. */
 export const ASYNC_QUESTION_MODELS: ReadonlySet<string> = new Set([
-  "gpt-6-astra", "gpt-6.2-astra", "gpt-6.3-astra", "gpt-6-luna", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.1-terra",
+  "gpt-6-astra", "gpt-6.3-astra", "gpt-6-luna", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.1-terra",
 ]);
 
 /** Whether the pinned CLI offers a model ASYNC_QUESTION, by its slug or the slug after a provider prefix, as catalogEffort matches it. */
 export const offersAsyncQuestion = (model: string): boolean => ASYNC_QUESTION_MODELS.has(model) || ASYNC_QUESTION_MODELS.has(modelSlug(model));
 
-/** default_reasoning_level of each listed model in codex 0.166.0 / 0.170.0's own catalog (and the verified gpt-6.3-astra clone of gpt-6.2-astra). */
+/** default_reasoning_level of each listed model in codex 0.166.0's own catalog (plus gpt-6.3-astra from the verified 0.170.0 catalog override). */
 export const CATALOG_EFFORT: Readonly<Record<string, string>> = {
-  "gpt-6-astra": "low", "gpt-6.2-astra": "low", "gpt-6.3-astra": "low", "gpt-6.1-sol": "low", "gpt-6.2-sol": "low",
-  "gpt-6.1-terra": "low", "gpt-6-sol": "medium", "gpt-6-luna": "medium",
+  "gpt-6-astra": "low", "gpt-6.3-astra": "low", "gpt-6.1-sol": "low", "gpt-6.1-terra": "low",
+  "gpt-6-sol": "medium", "gpt-6-luna": "medium",
   "gpt-5.6-sol": "low", "gpt-5.6-terra": "medium", "gpt-5.6-luna": "medium", "gpt-5.5": "medium",
 };
 
@@ -211,7 +212,11 @@ export function resolveCodexSettings(o: Pick<CodexOptions, "model" | "bin" | "se
   } else if (MODEL_CATALOG_JSON_KEY in out) {
     out[MODEL_CATALOG_JSON_KEY] = validateCatalogPath(out[MODEL_CATALOG_JSON_KEY]);
   } else if (needsGpt63AstraCatalog(o.model)) {
-    out[MODEL_CATALOG_JSON_KEY] = defaultCodexCatalogPath(o.model, o.bin)!;
+    const baked = defaultCodexCatalogPath(o.model, o.bin);
+    if (!baked) {
+      throw new Error("E_USAGE: " + o.model + " requires Codex 0.170.0 (--codex-bin /opt/codex-0.170.0/bin/codex or /opt/laneb/codex/bin/codex) or an explicit model_catalog_json setting");
+    }
+    out[MODEL_CATALOG_JSON_KEY] = baked;
   }
   return out;
 }
@@ -365,13 +370,18 @@ export async function hostFacts(
   let model_catalog_sha256: string | null = null;
   let model_catalog_error: string | null = null;
   if (catalogPath !== null) {
-    const cat = await sessionRead(session, ["sh", "-c", 'f="$1"; [ -f "$f" ] && [ ! -h "$f" ] && cat -- "$f"', "sh", catalogPath], ROLLOUT_READ_MS, 16 * 1024 * 1024);
-    if (!cat || cat.code !== 0 || !cat.out.length) {
-      model_catalog_error = "model_catalog_json missing or unreadable in agent session: " + catalogPath;
+    const baked0170 = catalogPath === GPT63_ASTRA_TRIAL_CATALOG_PATH || catalogPath === GPT63_ASTRA_LANEB_CATALOG_PATH;
+    if (baked0170 && (!version || !/\b0\.170\.0\b/.test(version))) {
+      model_catalog_error = "baked 0.170.0 model_catalog_json at " + catalogPath + " requires codex-cli 0.170.0, got " + JSON.stringify(version);
     } else {
-      const check = verifyCodexCatalogJson(cat.out, o.model ?? "", catalogPath);
-      model_catalog_sha256 = check.sha256;
-      if (!check.ok) model_catalog_error = check.reason;
+      const cat = await sessionRead(session, ["sh", "-c", 'f="$1"; [ -f "$f" ] && [ ! -h "$f" ] && cat -- "$f"', "sh", catalogPath], ROLLOUT_READ_MS, 16 * 1024 * 1024);
+      if (!cat || cat.code !== 0 || !cat.out.length) {
+        model_catalog_error = "model_catalog_json missing or unreadable in agent session: " + catalogPath;
+      } else {
+        const check = verifyCodexCatalogJson(cat.out, o.model ?? "", catalogPath);
+        model_catalog_sha256 = check.sha256;
+        if (!check.ok) model_catalog_error = check.reason;
+      }
     }
   }
   return {

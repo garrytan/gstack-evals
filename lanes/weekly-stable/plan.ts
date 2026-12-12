@@ -11,7 +11,7 @@ import { appendRow, fromMicros, Ledger, readRows, toMicros, type Row } from "../
 import { loadMultiLangPool, MULTILANG_POOL_FILE, MULTILANG_POOL_SHA256, parseMultiLangPayloadPins } from "../../quick/laneb/runner/materialize-multilang.ts";
 import { blockUsd } from "../delivery-route/money.ts";
 import { frontMatterDigests, sha256, TASK_SETUP } from "../delivery-route/pins.ts";
-import { armOfLabel, ASTRA_PREREG, ASTRA_TASK_SETUP, CHANGE1, CHANGE6, CHANGE9, CHANGE11, isPilot, isTaskSetId, isWeeklyArm, labelsOf, MODELS, modelOfItem, PART_CAPS, partsOf, PILOTS, PREREG, REPO, S390, S390_TASKS, specOf, tarNameOf, TASK_SET, TASK_SETS, TASKS, V2_ASTRA_TASKS, V2_NEON_TASKS, V2_TASKS, WEEK_ITEM, weekStop, WEEKLY, WEEKLY_ARM_NAMES, WEEKLY_ARMS, wingPaid, type ModelKey, type TaskSetId, type WeeklyArm } from "./pins.ts";
+import { armNamesOf, armOfLabel, ASTRA_PREREG, ASTRA_TASK_SETUP, CHANGE1, CHANGE6, CHANGE9, CHANGE11, isPilot, isTaskSetId, isWeeklyArm, labelOf, labelsOf, MODELS, modelOfItem, PART_CAPS, partsOf, PILOTS, PREREG, REPO, S390, S390_TASKS, specOf, tarNameOf, TASK_SET, TASK_SETS, TASKS, V2_ASTRA_TASKS, V2_NEON_TASKS, V2_TASKS, WEEK_ITEM, weekStop, WEEKLY, WEEKLY_ARM_NAMES, WEEKLY_ARMS, wingPaid, type ModelKey, type TaskSetId, type WeeklyArm } from "./pins.ts";
 
 /** Task-set names Lane B's prepare-run.ts and L1 ItemDef materialize natively. */
 export const HARNESS_TASK_SETS = ["swerebench-r3a4", "swerebench-multilang", "tb2"] as const satisfies readonly ItemDef["taskSet"][];
@@ -442,12 +442,14 @@ export function partTasks(run: string[], parts: number = S390.parts): string[][]
  *  all three arms interleaved, jobs 2 and 3 the candidate and stable. Each job's task and arm order is L1's seeded() from the
  *  week's seed. The pilot: its three tasks on every arm, in one job. */
 export function weekPlan(item: string, run: string[], pilot: string[], dropped: string[], seed: number, lookTasks?: number): PartPlan[] {
-  const m = modelOfItem(item), name = (p: string) => partNameOf(m, p), [c, s] = labelsOf(m);
+  const m = modelOfItem(item), name = (p: string) => partNameOf(m, p), arms = labelsOf(m), c = labelOf(m, "candidate"), s = labelOf(m, "stable");
   const part = (p: string, rects: { tasks: string[]; arms: string[]; attempts: number }[]): PartPlan => ({ name: name(p), prefix: prefixOf(item, name(p)), rects: seeded(rects, seed) });
-  if (isPilot(item)) return [part("pilot", [{ tasks: pilot, arms: labelsOf(m), attempts: 1 }])];
+  if (isPilot(item)) return [part("pilot", [{ tasks: pilot, arms, attempts: 1 }])];
   const k = partOf(item);
+  const pairArms = m === "astra" ? arms : [c, s];
+  const smokeArms = m === "astra" ? arms : [c];
   const counted = (p: string, tasks: string[]) => part(p, [
-    { tasks, arms: labelsOf(m), attempts: 1 }, { tasks, arms: [c!, s!], attempts: 1 }, { tasks, arms: [c!, s!], attempts: 1 },
+    { tasks, arms, attempts: 1 }, { tasks, arms: pairArms, attempts: 1 }, { tasks, arms: pairArms, attempts: 1 },
   ]);
   if (partsOf(m) === 1) {
     const half = lookTasks ?? Math.floor(run.length / 2);
@@ -455,13 +457,13 @@ export function weekPlan(item: string, run: string[], pilot: string[], dropped: 
     const second = run.slice(half).filter((t) => !dropped.includes(t));
     if (!first.length && !second.length) usage("part " + k + " holds no task");
     return [
-      part("smoke", [{ tasks: pilot, arms: [c!], attempts: 1 }]),
+      part("smoke", [{ tasks: pilot, arms: smokeArms, attempts: 1 }]),
       ...(first.length ? [counted("s390-1", first)] : []),
       ...(second.length ? [counted("s390-2", second)] : []),
     ];
   }
   const tasks = partTasks(run.filter((t) => !dropped.includes(t)), partsOf(m))[k - 1] ?? usage("part " + k + " holds no task");
-  return [...(k === 1 ? [part("smoke", [{ tasks: pilot, arms: [c!], attempts: 1 }])] : []), counted("s390-" + k, tasks)];
+  return [...(k === 1 ? [part("smoke", [{ tasks: pilot, arms: smokeArms, attempts: 1 }])] : []), counted("s390-" + k, tasks)];
 }
 export const sessionsOf = (p: PartPlan) => [...plannedCells(p).values()].reduce((a, b) => a + b, 0);
 export function partProjection(p: PartPlan) {
@@ -501,8 +503,8 @@ export function profileFor(item: string, week: WeekState | null, repo = REPO, ba
   const payloadPins = resolveModelMultiLangPins(baseTs, ts, ref, baseDir);
   return {
     items: { [item]: def },
-    armSpecs: Object.fromEntries(WEEKLY_ARM_NAMES.map((a, i) => [labelsOf(m)[i]!, specOf(m, a)])),
-    tars: WEEKLY_ARM_NAMES.map((a) => tarNameOf(m, a)),
+    armSpecs: Object.fromEntries(armNamesOf(m).map((a) => [labelOf(m, a), specOf(m, a)])),
+    tars: armNamesOf(m).map((a) => tarNameOf(m, a)),
     prepareRun: WEEKLY_PREPARE,
     proxyConfig: WEEKLY_PROXY_ROUTES,
     armManifests: WEEKLY.armManifests,
@@ -531,8 +533,8 @@ export function teardownProfileFor(item: string, planTaskSet?: string): Profile 
   const def: ItemDef = { capUsd: capOf(item), taskSet, cells: M.cells, allowanceUsd: M.allowanceUsd, model: M.id };
   return {
     items: { [item]: def },
-    armSpecs: Object.fromEntries(WEEKLY_ARM_NAMES.map((a, i) => [labelsOf(m)[i]!, specOf(m, a)])),
-    tars: WEEKLY_ARM_NAMES.map((a) => tarNameOf(m, a)),
+    armSpecs: Object.fromEntries(armNamesOf(m).map((a) => [labelOf(m, a), specOf(m, a)])),
+    tars: armNamesOf(m).map((a) => tarNameOf(m, a)),
     prepareRun: WEEKLY_PREPARE,
     proxyConfig: WEEKLY_PROXY_ROUTES,
     armManifests: WEEKLY.armManifests,

@@ -14,13 +14,13 @@ import { codexArgs, codexEnv } from "../../src/adapters/codex/driver.ts";
 import { CODEX_BIN, CODEX_HOME, HOSTS, QUESTION_REPLY, sha256 } from "../test-first/pins.ts";
 import { PROXY_SLOT } from "../test-first/prepare-run.ts";
 import { runPreflightSelftest, type PreflightProvider, type SelftestReport, type SelftestRunner } from "../../src/rig/preflight-gate.ts";
-import { armOfLabel, ASTRA_CATALOG, ASTRA_TASK_SETUP, CODEX, isCodexModel, MODEL_KEYS, MODELS, REPO, tarNameOf, WEEKLY, WEEKLY_CLAUDE_AGENT, WEEKLY_CODEX_AGENT, type ModelKey } from "./pins.ts";
+import { armOfLabel, ASTRA_CATALOG, ASTRA_TASK_SETUP, ASTRA_TASK_SETUP_REL, CODEX, isCodexModel, MODEL_KEYS, MODELS, REPO, tarNameOf, WEEKLY, WEEKLY_CLAUDE_AGENT, WEEKLY_CODEX_AGENT, type ModelKey } from "./pins.ts";
 import { weeklyProxyConfig } from "./proxy.ts";
 
 const DROP = ["max_output_tokens", "sdk_max_turns", "system_prompt", "gstack_hooks", "told_skill"];
 const KEEP = ["skip_install", "arm", "arm_tar", "arm_sha256", "upstream_model", "session_cap_usd", "persona_path", "wrapper_path", "session_kind", "closing_line", "strip_snapshot", "repo_dir"];
 const prepErr = (m: string): never => { throw new Error("E_WEEKLY_PREPARE " + m); };
-type Manifest = { gstack?: { sha: string } | null; tree: { digest: string }; prompt_input?: { sha256: string } };
+type Manifest = { gstack?: { sha: string } | null; tree: { digest: string }; prompt_input?: { sha256: string }; astra_prompt_input?: { sha256: string } };
 
 /** Resolves a model id from cells.*.json to its weekly wing key. */
 export function modelKeyOfId(modelId: string): ModelKey {
@@ -56,13 +56,15 @@ export function codexAgent(agent: { name: string; import_path: string; kwargs: R
   if (k.told_skill) prepErr(k.arm + " is told skill " + JSON.stringify(k.told_skill) + "; no weekly arm types a skill");
   const gstack = a.arm !== "none";
   if (gstack && !manifest.gstack?.sha) prepErr(k.arm + "'s manifest pins no gstack sha");
+  const promptSha = expectedModel === "astra" ? manifest.astra_prompt_input?.sha256 : manifest.prompt_input?.sha256;
+  if (expectedModel === "astra" && gstack && !promptSha) prepErr(k.arm + "'s manifest pins no astra_prompt_input sha256 for gpt-6.3-astra");
   const s = weeklyCodexSession(gstack, effort ?? MODELS[expectedModel].effort, expectedModel);
   return {
     ...agent, name: WEEKLY_CODEX_AGENT.name, import_path: WEEKLY_CODEX_AGENT.import_path,
     kwargs: {
       ...Object.fromEntries(KEEP.filter((x) => x in k).map((x) => [x, k[x]])),
       codex_bin: CODEX_BIN, codex_argv: s.argv, codex_resume_argv: s.resume, codex_env: s.env, codex_home: CODEX_HOME, hook_trust: gstack,
-      gstack_config: gstack ? "/root/gstack/bin/gstack-config" : "", gstack_pin: gstack ? manifest.gstack!.sha : "", arm_tree_sha256: manifest.tree.digest, prompt_input_sha256: manifest.prompt_input?.sha256 ?? "", question_reply: QUESTION_REPLY,
+      gstack_config: gstack ? "/root/gstack/bin/gstack-config" : "", gstack_pin: gstack ? manifest.gstack!.sha : "", arm_tree_sha256: manifest.tree.digest, prompt_input_sha256: promptSha ?? "", question_reply: QUESTION_REPLY,
     },
   };
 }
@@ -142,7 +144,7 @@ export function weeklyRun(run: string, model: ModelKey, manifests = join(REPO, "
     m.weekly_astra = {
       host: "codex",
       proxy_config: "lanes/weekly-stable/proxy.ts",
-      task_setup: ASTRA_TASK_SETUP.file,
+      task_setup: ASTRA_TASK_SETUP_REL,
       task_setup_sha256: ASTRA_TASK_SETUP.sha256,
       model_catalog_json: ASTRA_CATALOG.path,
       model_catalog_sha256: ASTRA_CATALOG.sha256,
