@@ -471,9 +471,14 @@ describe("GEVA-109: per-arm told prefix and system prompt in the run loop (keyle
 
       const res = await runReviewUnits(baseInput, rig);
       expect(res.stops).toEqual([]);
+      expect(seenBindAllowances).toHaveLength(4);
       expect(seenBindAllowances.every((b) => b.allowance === 8_000_000)).toBe(true);
-      expect(seenDriverOpts.filter((d) => d.arm === "astra-none").every((d) => d.disableProjectDocs === true)).toBe(true);
-      expect(seenDriverOpts.filter((d) => d.arm === "astra-review").every((d) => d.disableProjectDocs === undefined)).toBe(true);
+      const noneOpts = seenDriverOpts.filter((d) => d.arm === "astra-none");
+      const revOpts = seenDriverOpts.filter((d) => d.arm === "astra-review");
+      expect(noneOpts).toHaveLength(2);
+      expect(revOpts).toHaveLength(2);
+      expect(noneOpts.every((d) => d.disableProjectDocs === true)).toBe(true);
+      expect(revOpts.every((d) => d.disableProjectDocs === undefined)).toBe(true);
 
       // Keyless captures record project_doc_max_bytes=0 only on astra-none
       const capMeta = JSON.parse(readFileSync(join(out, "captures", "captures.json"), "utf8"));

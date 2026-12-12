@@ -8,7 +8,7 @@
 //   ./setup --host codex) and told_prefix (the prompt's prefix; on Codex a gstack arm's opens with $review). Every arm the
 //   run names needs an entry and no entry names another arm. The file's sha256 rides in run.json.
 // - Before the first session, each arm's model input is captured in the arm's own image with "<bin> debug prompt-input",
-//   the arm's settings and its prompt for a unit on base branch main. It makes no model call. The text goes to
+//   the arm's resolved settings (including project_doc_max_bytes=0 on plain none arms) and its prompt for a unit on base branch main. It makes no model call. The text goes to
 //   <out>/captures/<arm id>.txt, its sha256 into every session's init.json, and a capture that fails refuses the run
 //   (E_CODEX_CAPTURE) before any session.
 // - After each session the trial copies the state root's hooks/ (gstack's hook logs) and skill-contracts/ (the contract

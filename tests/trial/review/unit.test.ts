@@ -62,10 +62,12 @@ describe("unit repositories from head-only fetches (T5)", () => {
 
   test("plain-arm instruction stripping removes untouched AGENTS.md/CLAUDE.md/.claude/.agents, preserves PR-touched instruction paths, and leaves candidate arm intact", () => {
     expect(isPlainArmInstructionPath("AGENTS.md")).toBe(true);
+    expect(isPlainArmInstructionPath("AGENTS.override.md")).toBe(true);
     expect(isPlainArmInstructionPath("docs/CLAUDE.md")).toBe(true);
     expect(isPlainArmInstructionPath("CLAUDE.local.md")).toBe(true);
     expect(isPlainArmInstructionPath(".claude/settings.json")).toBe(true);
     expect(isPlainArmInstructionPath(".agents/skills/gstack-review/SKILL.md")).toBe(true);
+    expect(isPlainArmInstructionPath(".codex/skills/review/SKILL.md")).toBe(true);
     expect(isPlainArmInstructionPath("src/a.ts")).toBe(false);
 
     // Helper: source clone where base carries all harness instruction files, and PR optionally touches AGENTS.md + .claude/rules.md
@@ -118,13 +120,17 @@ describe("unit repositories from head-only fetches (T5)", () => {
     git(plainUntouched, "update-index", "--skip-worktree", "--", "src/a.ts");
     expect(verifyUnitRepoHygiene(plainUntouched, plainRepo, { allowStrippedPlainInstructions: true }).ok).toBe(false);
 
-    // Case 2: PR modifies AGENTS.md and .claude/rules.md -> those stay, untouched instruction files strip cleanly
+    // Case 2: PR modifies AGENTS.md and .claude/rules.md -> those stay, untouched tracked + untracked/ignored instruction files strip cleanly (while node_modules stays untouched)
     const touched = makeClone(true);
     const plainTouched = join(scratch("plain-touched"), "unit");
     const touchedRepo = buildUnitRepo({ unit: unitOf(touched), source: touched.root, dest: plainTouched });
+    tree({ ".agents/skills/generated/SKILL.md": "# Generated\n", "AGENTS.override.md": "# Override\n", ".codex/skills/x/SKILL.md": "# Codex\n", "node_modules/pkg/AGENTS.md": "# Dep\n" }, plainTouched);
     const res = stripPlainArmInstructionFiles(plainTouched, touchedRepo.base_branch);
     expect(res.preserved_in_diff).toEqual([".claude/rules.md", "AGENTS.md"]);
-    expect(res.stripped).toEqual([".agents/skills/gstack-review/SKILL.md", ".claude/settings.json", "CLAUDE.local.md", "CLAUDE.md", "docs/AGENTS.md"]);
+    expect(res.stripped).toEqual([".agents/skills/generated/SKILL.md", ".agents/skills/gstack-review/SKILL.md", ".claude/settings.json", ".codex/skills/x/SKILL.md", "AGENTS.override.md", "CLAUDE.local.md", "CLAUDE.md", "docs/AGENTS.md"]);
+    expect(existsSync(join(plainTouched, "AGENTS.override.md"))).toBe(false);
+    expect(existsSync(join(plainTouched, ".codex"))).toBe(false);
+    expect(existsSync(join(plainTouched, "node_modules/pkg/AGENTS.md"))).toBe(true);
     expect(existsSync(join(plainTouched, "AGENTS.md"))).toBe(true);
     expect(existsSync(join(plainTouched, ".claude/rules.md"))).toBe(true);
     expect(existsSync(join(plainTouched, ".claude/settings.json"))).toBe(false);
@@ -132,8 +138,14 @@ describe("unit repositories from head-only fetches (T5)", () => {
     expect(existsSync(join(plainTouched, "CLAUDE.md"))).toBe(false);
     expect(existsSync(join(plainTouched, "CLAUDE.local.md"))).toBe(false);
     expect(existsSync(join(plainTouched, "docs/AGENTS.md"))).toBe(false);
-    expect(git(plainTouched, "status", "--porcelain")).toBe("");
-    expect(historyProblems(plainTouched, touchedRepo, { allowStrippedPlainInstructions: true })).toEqual([]);
+    expect(git(plainTouched, "status", "--porcelain", "--untracked-files=no")).toBe("");
+    // Planted-bad: masking a PR-touched AGENTS.md behind skip-worktree fails closed even with allowStrippedPlainInstructions
+    const tamperedTouched = join(scratch("tampered-touched"), "unit");
+    const tamperedRepo = buildUnitRepo({ unit: unitOf(touched), source: touched.root, dest: tamperedTouched, stripPlainArmInstructions: true });
+    expect(historyProblems(tamperedTouched, tamperedRepo, { allowStrippedPlainInstructions: true })).toEqual([]);
+    removeTree(join(tamperedTouched, "AGENTS.md"));
+    git(tamperedTouched, "update-index", "--skip-worktree", "--", "AGENTS.md");
+    expect(verifyUnitRepoHygiene(tamperedTouched, tamperedRepo, { allowStrippedPlainInstructions: true }).ok).toBe(false);
 
     // Case 3: candidate gstack arm (default stripPlainArmInstructions=false) keeps all instruction files intact
     const candidateDest = join(scratch("candidate-intact"), "unit");
