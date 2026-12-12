@@ -1252,7 +1252,14 @@ describe("Non-bypassable enforcement wiring across fleet and >=$100 entrypoints"
     expect(passed?.ok).toBe(true);
     expect(isValidPreflightGateProof(report2.gateProof, ["anthropic"])).toBe(true);
 
-    // Direct runOnRealHost call enforces Check A + Check B before makeRig() is ever invoked
+    // Direct runOnRealHost call refuses with E_LEDGER_MISSING (0 probes) without an approved ledger item, then enforces metered Check A + Check B before makeRig() is ever invoked
+    recordApproval(join(taskDir, "record"), {
+      action: "init",
+      item: "preflight-gate-test",
+      cap_micros: 200_000_000,
+      quotes: [{ by: "test", source: "test", words: "approved for preflight gate test" }],
+      admission: "warn",
+    });
     const report3 = preflight(res, {
       env: stubEnv(),
       disk: [

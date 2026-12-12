@@ -271,6 +271,8 @@ export interface ProxyOptions {
   sleep?: (ms: number) => Promise<void>;
   /** The code a slot's allowance refusal carries: E_ALLOWANCE (402, the default) or DR_ALLOWANCE_STOP (403, decision routing). */
   allowanceCode?: "E_ALLOWANCE" | "DR_ALLOWANCE_STOP";
+  /** When true, an upstream 5xx that reports no usage settles at $0 with shadow_micros instead of charging its reservation (still reserves before send and bills when usage is present). Off by default. */
+  freeNoUsage5xx?: boolean;
   /**
    * Sends the free input-token counts that size a paid call's input reservation (countPlan). Defaults to fetch when the
    * proxy sends upstream itself; a proxy given fetch and no count counts nothing and reserves every call at its byte bound,
@@ -308,6 +310,8 @@ export interface BindRequest {
    * moment go on to use, each at most its own per-call cap.
    */
   session_output_cap?: number;
+  /** Optional call category stamped onto reserve, request, outcome and refusal journal lines to distinguish preflight probes from task sends. */
+  call_kind?: "task" | "preflight_probe";
 }
 
 export interface Binding {
@@ -404,6 +408,8 @@ interface Slot {
   sessionOutputCap: number | null;
   /** Output plus reasoning tokens of the slot's settled calls, the count the session output cap is held against. */
   outputTokens: number;
+  /** Optional call category stamped on journal lines for this slot. */
+  callKind?: "task" | "preflight_probe";
 }
 
 interface CallContext {
@@ -827,11 +833,16 @@ export class MeteringProxy {
     if (request.session_output_cap !== undefined && (!Number.isSafeInteger(request.session_output_cap) || request.session_output_cap <= 0)) throw new Error("E_USAGE: metering proxy: bind's session_output_cap must be a positive whole number");
     for (const m of request.forbidden_markers ?? []) this.slotMarkers.add(m);
     const binding = { slot: `s_${randomBytes(9).toString("base64url")}`, token: `gse_${randomBytes(32).toString("base64url")}`, meter_id: `m_${randomBytes(12).toString("hex")}` };
-    this.slots.set(binding.slot, { id: binding.slot, tokenHash: hash(binding.token), cell: { ...request.cell, meter_id: binding.meter_id }, models: new Set(request.models), markers: [...(request.forbidden_markers ?? [])], deciders: new Set(request.deciders ?? []), voices: new Set(request.voices ?? []), canary: request.canary ?? null, allowanceMicros: request.allowance_micros, committedMicros: 0, inflightMicros: 0, inflightCalls: 0, slotWaiters: new Set(), calls: 0, answers: new Map(), warmCache: null, cacheEvicted: false, maxOutputTokens: request.max_output_tokens ?? null, sessionOutputCap: request.session_output_cap ?? null, outputTokens: 0 });
+    this.slots.set(binding.slot, { id: binding.slot, tokenHash: hash(binding.token), cell: { ...request.cell, meter_id: binding.meter_id }, models: new Set(request.models), markers: [...(request.forbidden_markers ?? [])], deciders: new Set(request.deciders ?? []), voices: new Set(request.voices ?? []), canary: request.canary ?? null, allowanceMicros: request.allowance_micros, committedMicros: 0, inflightMicros: 0, inflightCalls: 0, slotWaiters: new Set(), calls: 0, answers: new Map(), warmCache: null, cacheEvicted: false, maxOutputTokens: request.max_output_tokens ?? null, sessionOutputCap: request.session_output_cap ?? null, outputTokens: 0, ...(request.call_kind ? { callKind: request.call_kind } : {}) });
     const meter = newMeter(binding.meter_id);
     if (request.max_output_tokens !== undefined || request.session_output_cap !== undefined) meter.output_caps = { max_output_tokens: request.max_output_tokens ?? null, session_output_cap: request.session_output_cap ?? null, output_tokens: 0, stops: 0 };
     this.meters.set(binding.meter_id, meter);
     return binding;
+  }
+
+  /** Appends one fsynced preflight_probe summary record to the proxy journal, distinct from task sends and carrying no task data. */
+  recordPreflightProbe(record: Record<string, unknown>): void {
+    this.journal({ kind: "preflight_probe", ...record });
   }
 
   /** Closes the slot and revokes its bearer; calls already in flight finish and are metered. */
@@ -961,7 +972,7 @@ export class MeteringProxy {
 
   /** Journals a refusal line as refuse() writes it, with no answer and no count on the meter. */
   private refusalLine(ctx: CallContext, code: ReasonCode, reason: string, extra: Record<string, unknown> = {}): void {
-    this.journal({ kind: "refusal", code, meter_id: ctx.slot.cell.meter_id, provider: ctx.provider, route: ctx.route, model: ctx.model || null, reason, source: ctx.source, ...(ctx.requestId ? { request_id: ctx.requestId } : {}), ...extra });
+    this.journal({ kind: "refusal", code, meter_id: ctx.slot.cell.meter_id, ...(ctx.slot.callKind ? { call_kind: ctx.slot.callKind } : {}), provider: ctx.provider, route: ctx.route, model: ctx.model || null, reason, source: ctx.source, ...(ctx.requestId ? { request_id: ctx.requestId } : {}), ...extra });
   }
 
   private refuse(ctx: CallContext, code: ReasonCode, status: number, reason: string, extra: Record<string, unknown> = {}, headers: Record<string, string> = {}): Response {
@@ -1298,7 +1309,7 @@ export class MeteringProxy {
       if (spentBeforeSend) return spentBeforeSend;
       const idempotencyKey = `${slot.cell.meter_id}:${call}:${attempt}`;
       const reservation = { idempotency_key: idempotencyKey, lease_id: o.leaseId, cell: slot.cell, max_micros: maxMicros };
-      this.journal({ kind: "reserve", ...reservation, ...(ctx.warmReserve ? { warm_reserve_micros: slotReserve } : {}), provider, route, model: ctx.model, try: attempt, source: ctx.source, ...(counted ? { input_count: counted.line } : {}), ...(ctx.requestId ? { request_id: ctx.requestId } : {}) });
+      this.journal({ kind: "reserve", ...reservation, ...(slot.callKind ? { call_kind: slot.callKind } : {}), ...(ctx.warmReserve ? { warm_reserve_micros: slotReserve } : {}), provider, route, model: ctx.model, try: attempt, source: ctx.source, ...(counted ? { input_count: counted.line } : {}), ...(ctx.requestId ? { request_id: ctx.requestId } : {}) });
       slot.committedMicros += slotReserve;
       slot.inflightMicros += slotReserve;
       slot.inflightCalls++;
@@ -1328,7 +1339,7 @@ export class MeteringProxy {
       }
       const rid = held.reservation.reservation_id;
       try {
-        this.journal({ kind: "request", reservation_id: rid, idempotency_key: idempotencyKey, lease_id: o.leaseId, cell: slot.cell, provider, route, model: ctx.model, try: attempt, max_micros: maxMicros, ...(ctx.warmReserve ? { warm_reserve_micros: slotReserve } : {}), source: ctx.source, ...(sentFields ? { fields: sentFields } : {}), ...(ctx.requestId ? { request_id: ctx.requestId } : {}) });
+        this.journal({ kind: "request", reservation_id: rid, idempotency_key: idempotencyKey, lease_id: o.leaseId, cell: slot.cell, ...(slot.callKind ? { call_kind: slot.callKind } : {}), provider, route, model: ctx.model, try: attempt, max_micros: maxMicros, ...(ctx.warmReserve ? { warm_reserve_micros: slotReserve } : {}), source: ctx.source, ...(sentFields ? { fields: sentFields } : {}), ...(ctx.requestId ? { request_id: ctx.requestId } : {}) });
       } catch (e) {
         await this.settle(ctx, rid, maxMicros, { kind: "spent", spent_micros: 0, usage: NO_TOKENS }, null, "not sent: the request line could not be journaled");
         throw e;
@@ -1410,17 +1421,26 @@ export class MeteringProxy {
         reported = (JSON.parse(text) as { usage?: unknown })?.usage;
       } catch {}
       const cost = usageCost(price, reported);
+      const billed = openRouterBilledMicros(reported);
+      const explicitFiveXxBill = res.status >= 500 && !cost && provider === "openrouter" && typeof billed === "number" && billed > 0 ? billed : 0;
       const retryable = res.status === 429 || res.status >= 500;
       const delay = retryable ? retryDelayMs(res, attempt) : 0;
       let outcome: CallOutcome;
-      const freeFiveXx = res.status >= 500 && !cost && o.allowanceCode === "DR_ALLOWANCE_STOP";
+      const freeFiveXx = res.status >= 500 && !cost && explicitFiveXxBill === 0 && (o.allowanceCode === "DR_ALLOWANCE_STOP" || o.freeNoUsage5xx === true);
       if (cost) outcome = { kind: "spent", spent_micros: cost.micros, usage: cost.usage };
+      else if (explicitFiveXxBill > 0) outcome = { kind: "spent", spent_micros: explicitFiveXxBill, usage: NO_TOKENS };
       else if (res.status >= 400 && res.status < 500) outcome = { kind: "spent", spent_micros: 0, usage: NO_TOKENS };
       else if (res.status >= 500) outcome = { kind: "spent", spent_micros: freeFiveXx ? 0 : maxMicros, usage: NO_TOKENS };
       else outcome = { kind: "unknown" };
-      const reason = freeFiveXx ? NO_USAGE_5XX_REASON : res.status >= 500 && !cost ? "a 5xx without usage is charged at its reservation" : undefined;
+      const reason = freeFiveXx
+        ? o.allowanceCode === "DR_ALLOWANCE_STOP"
+          ? NO_USAGE_5XX_REASON
+          : "a 5xx without usage settles at $0; shadow_micros is the reservation it would have charged"
+        : res.status >= 500 && !cost && explicitFiveXxBill === 0
+          ? "a 5xx without usage is charged at its reservation"
+          : undefined;
       if (res.status === 429) this.pausedUntil[provider] = Math.max(this.pausedUntil[provider], Date.now() + delay);
-      await this.settle(ctx, rid, maxMicros, outcome, res.status, reason, res.ok ? undefined : upstreamBody(text, body, ctx.secrets), freeFiveXx ? { no_usage_5xx: true, shadow_micros: maxMicros } : undefined, openRouterBilledMicros(reported), answered(text, false));
+      await this.settle(ctx, rid, maxMicros, outcome, res.status, reason, res.ok ? undefined : upstreamBody(text, body, ctx.secrets), freeFiveXx ? { no_usage_5xx: true, shadow_micros: maxMicros } : undefined, billed, answered(text, false));
       if (res.status === 401 || res.status === 403) return problem("E_KEY_REJECTED", 502, `${provider} answered ${res.status} to the proxy's key`);
       if (!retryable) return new Response(text, { status: res.status, headers: strip(res) });
       if (attempt >= o.retry.attempts || Date.now() - started + delay > o.retry.elapsed_ms) {
@@ -1487,7 +1507,7 @@ export class MeteringProxy {
     const micros = outcome.kind === "spent" ? outcome.spent_micros : maxMicros;
     let journaled = true;
     try {
-      this.journal({ kind: "outcome", reservation_id: rid, meter_id: ctx.slot.cell.meter_id, status, outcome, ...(ctx.provider === "openrouter" ? { billed_micros: billed } : {}), latency_ms: ctx.sentAt === undefined ? null : Date.now() - ctx.sentAt, ...(reason ? { reason } : {}), ...(upstream !== undefined ? { upstream_body: upstream } : {}), ...mark, ...answer });
+      this.journal({ kind: "outcome", reservation_id: rid, meter_id: ctx.slot.cell.meter_id, ...(ctx.slot.callKind ? { call_kind: ctx.slot.callKind } : {}), status, outcome, ...(ctx.provider === "openrouter" ? { billed_micros: billed } : {}), latency_ms: ctx.sentAt === undefined ? null : Date.now() - ctx.sentAt, ...(reason ? { reason } : {}), ...(upstream !== undefined ? { upstream_body: upstream } : {}), ...mark, ...answer });
     } catch (e) {
       journaled = false;
       console.error(`E_INTERNAL: metering proxy: the outcome of reservation ${rid} was not journaled: ${scrubbedCause(e, ctx.secrets)}`);
