@@ -8,8 +8,8 @@ import type { Runner } from "../../../src/trial/image.ts";
 import { buildTrialImage, stateRoot } from "../../../src/trial/image.ts";
 import { createTrialNetwork, removeTrialNetwork } from "../../../src/trial/proxy.ts";
 import { dockerSandbox } from "../../../src/trial/sandbox.ts";
-import { buildUnitRepo, buildUnitTree, historyProblems, unitTaskId } from "../../../src/trial/review/unit.ts";
-import { git } from "../../cli/helpers.ts";
+import { buildUnitRepo, buildUnitTree, historyProblems, isPlainArmInstructionPath, stripPlainArmInstructionFiles, unitTaskId, verifyUnitRepoHygiene } from "../../../src/trial/review/unit.ts";
+import { git, tree } from "../../cli/helpers.ts";
 import { sourceRepo } from "./helpers.ts";
 
 const roots: string[] = [];
@@ -58,6 +58,90 @@ describe("unit repositories from head-only fetches (T5)", () => {
     const dest = join(scratch("relative"), "unit");
     const repo = buildUnitRepo({ unit: unitOf(s), source: relative(process.cwd(), s.root), dest });
     expect(historyProblems(dest, repo)).toEqual([]);
+  });
+
+  test("plain-arm instruction stripping removes untouched AGENTS.md/CLAUDE.md/.claude/.agents, preserves PR-touched instruction paths, and leaves candidate arm intact", () => {
+    expect(isPlainArmInstructionPath("AGENTS.md")).toBe(true);
+    expect(isPlainArmInstructionPath("docs/CLAUDE.md")).toBe(true);
+    expect(isPlainArmInstructionPath("CLAUDE.local.md")).toBe(true);
+    expect(isPlainArmInstructionPath(".claude/settings.json")).toBe(true);
+    expect(isPlainArmInstructionPath(".agents/skills/gstack-review/SKILL.md")).toBe(true);
+    expect(isPlainArmInstructionPath("src/a.ts")).toBe(false);
+
+    // Helper: source clone where base carries all harness instruction files, and PR optionally touches AGENTS.md + .claude/rules.md
+    const makeClone = (touchAgentsInPr: boolean) => {
+      const root = tree({
+        "src/a.ts": "export const a = 1;\n",
+        "AGENTS.md": "# Repo agents\n",
+        "docs/AGENTS.md": "# Nested agents\n",
+        "CLAUDE.md": "# Repo claude\n",
+        "CLAUDE.local.md": "# Local claude\n",
+        ".claude/settings.json": "{\"hooks\":{}}\n",
+        ".claude/rules.md": "# Rules\n",
+        ".agents/skills/gstack-review/SKILL.md": "# Skill\n",
+      });
+      roots.push(root);
+      spawnSync("git", ["-C", root, "init", "-q", "-b", "main"]);
+      git(root, "config", "user.email", "eval@example.com");
+      git(root, "config", "user.name", "eval");
+      git(root, "add", "-A");
+      git(root, "commit", "-q", "-m", "base");
+      const base = git(root, "rev-parse", "HEAD");
+      git(root, "checkout", "-q", "-b", "pr");
+      writeFileSync(join(root, "src/a.ts"), "export const a = 2;\n");
+      if (touchAgentsInPr) {
+        writeFileSync(join(root, "AGENTS.md"), "# Updated agents in PR\n");
+        writeFileSync(join(root, ".claude/rules.md"), "# Updated rules in PR\n");
+      }
+      git(root, "add", "-A");
+      git(root, "commit", "-q", "-m", "pr");
+      const head = git(root, "rev-parse", "HEAD");
+      git(root, "checkout", "-q", "main");
+      return { root, base, head };
+    };
+
+    // Case 1: PR does not touch any instruction files -> plain arm strips all of them and keeps git status/diff clean
+    const untouched = makeClone(false);
+    const plainUntouched = join(scratch("plain-untouched"), "unit");
+    const plainRepo = buildUnitRepo({ unit: unitOf(untouched), source: untouched.root, dest: plainUntouched, stripPlainArmInstructions: true });
+    for (const p of ["AGENTS.md", "docs/AGENTS.md", "CLAUDE.md", "CLAUDE.local.md", ".claude", ".agents"]) {
+      expect(existsSync(join(plainUntouched, p))).toBe(false);
+    }
+    expect(existsSync(join(plainUntouched, "src/a.ts"))).toBe(true);
+    expect(plainRepo.instructions).toEqual({});
+    expect(git(plainUntouched, "status", "--porcelain")).toBe("");
+    expect(git(plainUntouched, "diff")).toBe("");
+    expect(historyProblems(plainUntouched, plainRepo, { allowStrippedPlainInstructions: true })).toEqual([]);
+    // Planted-bad: strict unstripped audit rejects skip-worktree bits unless explicitly opted in
+    expect(historyProblems(plainUntouched, plainRepo).some((p) => p.includes("skip-worktree"))).toBe(true);
+    // Planted-bad: masking a non-instruction file fails closed even when allowStrippedPlainInstructions is true
+    git(plainUntouched, "update-index", "--skip-worktree", "--", "src/a.ts");
+    expect(verifyUnitRepoHygiene(plainUntouched, plainRepo, { allowStrippedPlainInstructions: true }).ok).toBe(false);
+
+    // Case 2: PR modifies AGENTS.md and .claude/rules.md -> those stay, untouched instruction files strip cleanly
+    const touched = makeClone(true);
+    const plainTouched = join(scratch("plain-touched"), "unit");
+    const touchedRepo = buildUnitRepo({ unit: unitOf(touched), source: touched.root, dest: plainTouched });
+    const res = stripPlainArmInstructionFiles(plainTouched, touchedRepo.base_branch);
+    expect(res.preserved_in_diff).toEqual([".claude/rules.md", "AGENTS.md"]);
+    expect(res.stripped).toEqual([".agents/skills/gstack-review/SKILL.md", ".claude/settings.json", "CLAUDE.local.md", "CLAUDE.md", "docs/AGENTS.md"]);
+    expect(existsSync(join(plainTouched, "AGENTS.md"))).toBe(true);
+    expect(existsSync(join(plainTouched, ".claude/rules.md"))).toBe(true);
+    expect(existsSync(join(plainTouched, ".claude/settings.json"))).toBe(false);
+    expect(existsSync(join(plainTouched, ".agents"))).toBe(false);
+    expect(existsSync(join(plainTouched, "CLAUDE.md"))).toBe(false);
+    expect(existsSync(join(plainTouched, "CLAUDE.local.md"))).toBe(false);
+    expect(existsSync(join(plainTouched, "docs/AGENTS.md"))).toBe(false);
+    expect(git(plainTouched, "status", "--porcelain")).toBe("");
+    expect(historyProblems(plainTouched, touchedRepo, { allowStrippedPlainInstructions: true })).toEqual([]);
+
+    // Case 3: candidate gstack arm (default stripPlainArmInstructions=false) keeps all instruction files intact
+    const candidateDest = join(scratch("candidate-intact"), "unit");
+    const candidateRepo = buildUnitRepo({ unit: unitOf(untouched), source: untouched.root, dest: candidateDest });
+    for (const p of ["AGENTS.md", "docs/AGENTS.md", "CLAUDE.md", "CLAUDE.local.md", ".claude/settings.json", ".agents/skills/gstack-review/SKILL.md"]) {
+      expect(existsSync(join(candidateDest, p))).toBe(true);
+    }
+    expect(historyProblems(candidateDest, candidateRepo)).toEqual([]);
   });
 });
 

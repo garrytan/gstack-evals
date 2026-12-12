@@ -13,9 +13,14 @@ import type { AgentOutcome } from "../../../src/trial/trial.ts";
 import { reviewUnitsExit } from "../../../src/trial/review/cli.ts";
 import { ARM_ID, armId, modelTag, readReviewJournal, runReviewUnits, type PreparedUnit, type ReviewRunInput } from "../../../src/trial/review/run.ts";
 import { TOLD_SHA256, TOLD_TEMPLATE } from "../../../src/trial/review/told.ts";
+import { spawnSync } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
 import { buildUnitRepo, unitTaskId } from "../../../src/trial/review/unit.ts";
+import { GPT63_ASTRA_MODEL, GPT63_ASTRA_TRIAL_CATALOG_PATH, GPT63_ASTRA_TRIAL_CODEX_BIN } from "../../../src/adapters/codex/driver.ts";
 import { createHash } from "node:crypto";
 import type { HostDriverOptions } from "../../../src/adapters/host.ts";
+import { git, tree } from "../../cli/helpers.ts";
 import { harness, localSandbox } from "../../adapters/harness.ts";
 import { sourceRepo } from "./helpers.ts";
 
@@ -326,6 +331,173 @@ describe("GEVA-109: per-arm told prefix and system prompt in the run loop (keyle
       expect(bad.outcomes["gstack-opus"]?.incomplete).toBe(1);
       const badJournal = readReviewJournal(badOut);
       expect([...badJournal.values()][0]!.record.termination).toEqual({ kind: "missing", code: "E_TASKS_INVALID" });
+    } finally {
+      h.proxy.stop();
+    }
+  }, 120_000);
+
+  test("Codex review-units isolates plain none arm (project_doc_max_bytes=0 + untouched instruction strip), leaves gstack arm intact, and enforces --allowance 8.00 against cap", async () => {
+    const h = harness(() => [{ type: "text", text: "ok" }]);
+    roots.push(h.dir);
+
+    const makeUnit = (pr: number, touchAgents: boolean): PreparedUnit => {
+      const root = tree({
+        "src/app.ts": "export const v = 1;\n",
+        "AGENTS.md": "# Repo agents\n",
+        "CLAUDE.md": "# Repo claude\n",
+        ".claude/settings.json": "{}\n",
+        ".agents/skills/gstack-review/SKILL.md": "# Skill\n",
+      });
+      roots.push(root);
+      spawnSync("git", ["-C", root, "init", "-q", "-b", "main"]);
+      git(root, "config", "user.email", "eval@example.com");
+      git(root, "config", "user.name", "eval");
+      git(root, "add", "-A");
+      git(root, "commit", "-q", "-m", "base");
+      const base = git(root, "rev-parse", "HEAD");
+      git(root, "checkout", "-q", "-b", "pr-" + pr);
+      writeFileSync(join(root, "src/app.ts"), "export const v = " + pr + ";\n");
+      if (touchAgents) writeFileSync(join(root, "AGENTS.md"), "# Modified in PR\n");
+      git(root, "add", "-A");
+      git(root, "commit", "-q", "-m", "pr");
+      const head = git(root, "rev-parse", "HEAD");
+      git(root, "checkout", "-q", "main");
+      const unit = { id: "garrytan/gstack#" + pr + "@" + head.slice(0, 12), repo: "garrytan/gstack", pr, head, base };
+      const repoDir = join(mkdtempSync(join(tmpdir(), "gse-cxunit-")), "repo");
+      roots.push(repoDir);
+      const repo = buildUnitRepo({ unit, source: root, dest: repoDir });
+      return { unit, task: unitTaskId(unit), base_branch: repo.base_branch, merge_base: repo.merge_base, tree: repoDir, tree_sha256: dirTreeSha256(repoDir), instructions: repo.instructions };
+    };
+
+    const uUntouched = makeUnit(101, false);
+    const uTouched = makeUnit(102, true);
+    const codexArms = {
+      bin: GPT63_ASTRA_TRIAL_CODEX_BIN,
+      sha256: "a".repeat(64),
+      arms: {
+        "astra-review": { effort: "high", hook_trust: true, settings: { model_catalog_json: GPT63_ASTRA_TRIAL_CATALOG_PATH }, gstack_config: {}, switches: [], install: null, told_prefix: "$review" },
+        "astra-none": { effort: "high", hook_trust: false, settings: { model_catalog_json: GPT63_ASTRA_TRIAL_CATALOG_PATH }, gstack_config: {}, switches: [], install: null, told_prefix: null },
+      },
+    };
+
+    const seenBindAllowances: Array<{ arm: string; allowance: number | undefined }> = [];
+    const seenDriverOpts: Array<{ arm: string; disableProjectDocs: boolean | undefined }> = [];
+    const seenWorkState: Array<{ arm: string; task: string; hasAgents: boolean; hasClaude: boolean; hasClaudeDir: boolean; hasAgentsDir: boolean; clean: boolean }> = [];
+    const slots = new Map<string, string>();
+    const captureArgvs: string[][] = [];
+
+    const rig: HostRig = {
+      baseUrl: h.baseUrl, network: null, imageDigest: null,
+      bind: async (request) => {
+        const b = h.proxy.bind(request);
+        slots.set(b.slot, request.cell.arm);
+        seenBindAllowances.push({ arm: request.cell.arm, allowance: request.allowance_micros });
+        return b;
+      },
+      finalize: (m) => h.proxy.finalize(m),
+      arms: {
+        "astra-review": { tree_sha256: "rev-tree", skill: null, gstack: null, plugins: [] },
+        "astra-none": { tree_sha256: "none-tree", skill: null, gstack: null, plugins: [] },
+      },
+      sandbox: (armName) => {
+        const inner = localSandbox(() => {});
+        return {
+          ...inner,
+          agent: (taskId, opts) => {
+            if (taskId === "capture") {
+              return {
+                exec() { throw new Error("unexpected exec"); },
+                spawn(argv: string[]) {
+                  captureArgvs.push([...argv]);
+                  const proc = new EventEmitter() as any;
+                  const out = new PassThrough();
+                  const err = new PassThrough();
+                  const inp = new PassThrough();
+                  proc.stdout = out; proc.stderr = err; proc.stdin = inp;
+                  proc.kill = () => true;
+                  queueMicrotask(() => { out.write("captured-" + armName + "\n"); out.end(); err.end(); proc.emit("close", 0, null); });
+                  return proc;
+                },
+                stop() {},
+              };
+            }
+            seenWorkState.push({
+              arm: armName,
+              task: taskId,
+              hasAgents: existsSync(join(opts.work, "AGENTS.md")),
+              hasClaude: existsSync(join(opts.work, "CLAUDE.md")),
+              hasClaudeDir: existsSync(join(opts.work, ".claude")),
+              hasAgentsDir: existsSync(join(opts.work, ".agents")),
+              clean: git(opts.work, "status", "--porcelain") === "",
+            });
+            return inner.agent(taskId, opts);
+          },
+        };
+      },
+      judgeSandbox: () => localSandbox(() => {}),
+      egress: () => ({ open: false, detail: "test rig" }),
+      close: async () => ({ committed: 0, unknown: 0, lease_id: null }),
+      recovery: null,
+      driver: (o) => ({
+        async run(): Promise<AgentOutcome> {
+          seenDriverOpts.push({ arm: slots.get(o.proxy.slot)!, disableProjectDocs: o.codexSession?.disableProjectDocs });
+          return { turns: [fixture("empty.md")], termination: { kind: "completed" }, opened: null, files_read: [], asked: [], usage: null, cost_micros: null, agent_turns: 1, loaded_bytes: null };
+        },
+      }),
+    };
+
+    try {
+      const out = durable();
+      const baseInput: ReviewRunInput = {
+        host: "codex",
+        codex: codexArms,
+        suite: { id: "review-codex-test", sha256: null },
+        units: [uUntouched, uTouched],
+        arms: [{ name: "astra-review", told: "gstack", toldPrefix: "$review" }, { name: "astra-none", told: "none" }],
+        models: [GPT63_ASTRA_MODEL],
+        passes: 1,
+        parallel: 2,
+        timeoutS: 120,
+        allowanceMicros: 8_000_000,
+        cap: 24_000_000,
+        runId: "review-codex-plain-fix",
+        out,
+        date: "2026-12-12",
+        policy,
+        keyBase: { image_digest: null, recipe: "test", host_version: null, adapter_sha256: "test", isolation: "process" },
+        journal: null,
+        env: {},
+      };
+
+      const res = await runReviewUnits(baseInput, rig);
+      expect(res.stops).toEqual([]);
+      expect(seenBindAllowances.every((b) => b.allowance === 8_000_000)).toBe(true);
+      expect(seenDriverOpts.filter((d) => d.arm === "astra-none").every((d) => d.disableProjectDocs === true)).toBe(true);
+      expect(seenDriverOpts.filter((d) => d.arm === "astra-review").every((d) => d.disableProjectDocs === undefined)).toBe(true);
+
+      // Keyless captures record project_doc_max_bytes=0 only on astra-none
+      const capMeta = JSON.parse(readFileSync(join(out, "captures", "captures.json"), "utf8"));
+      expect(capMeta.captures["astra-none-gpt-6-3-astra"].argv).toContain("project_doc_max_bytes=0");
+      expect(capMeta.captures["astra-review-gpt-6-3-astra"].argv.some((a: string) => a.startsWith("project_doc_max_bytes="))).toBe(false);
+
+      // Plain arm strips untouched instruction files while keeping diff-touched AGENTS.md; gstack arm stays intact
+      const stateOf = (arm: string, task: string) => seenWorkState.find((w) => w.arm === arm && w.task === task)!;
+      expect(stateOf("astra-none", uUntouched.task)).toEqual({ arm: "astra-none", task: uUntouched.task, hasAgents: false, hasClaude: false, hasClaudeDir: false, hasAgentsDir: false, clean: true });
+      expect(stateOf("astra-none", uTouched.task)).toEqual({ arm: "astra-none", task: uTouched.task, hasAgents: true, hasClaude: false, hasClaudeDir: false, hasAgentsDir: false, clean: true });
+      expect(stateOf("astra-review", uUntouched.task)).toEqual({ arm: "astra-review", task: uUntouched.task, hasAgents: true, hasClaude: true, hasClaudeDir: true, hasAgentsDir: true, clean: true });
+      expect(stateOf("astra-review", uTouched.task)).toEqual({ arm: "astra-review", task: uTouched.task, hasAgents: true, hasClaude: true, hasClaudeDir: true, hasAgentsDir: true, clean: true });
+
+      // Shared seed unit tree was never mutated
+      expect(existsSync(join(uUntouched.tree, "AGENTS.md"))).toBe(true);
+      expect(existsSync(join(uUntouched.tree, ".agents/skills/gstack-review/SKILL.md"))).toBe(true);
+
+      // Cap enforcement with --allowance 8.00: round worst-case is $16.00 (2 arms x $8.00), so cap $12.00 stops before binding
+      const beforeBinds = seenBindAllowances.length;
+      const capOut = durable();
+      const capped = await runReviewUnits({ ...baseInput, out: capOut, cap: 12_000_000, units: [uUntouched] }, rig);
+      expect(capped.stops.map((s) => s.code)).toEqual(["CAP_STOP"]);
+      expect(seenBindAllowances.length).toBe(beforeBinds);
+      expect(capped.spent).toBe(0);
     } finally {
       h.proxy.stop();
     }

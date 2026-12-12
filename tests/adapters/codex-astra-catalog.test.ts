@@ -18,12 +18,13 @@ import {
   GPT63_ASTRA_TRIAL_CODEX_BIN,
   needsGpt63AstraCatalog,
   offersAsyncQuestion,
+  PROJECT_DOC_MAX_BYTES_KEY,
   resolveCodexSettings,
   verifyCodexCatalogJson,
 } from "../../src/adapters/codex/driver.ts";
 import { codexHostVersion, codexSessionFor } from "../../src/adapters/host.ts";
 import { dockerDirFindings } from "../../src/rig/pins.ts";
-import { captureArgv, parseCodexArms } from "../../src/trial/review/codex.ts";
+import { captureArgv, isPlainCodexArm, parseCodexArms } from "../../src/trial/review/codex.ts";
 import { main as reviewUnitsMain } from "../../src/trial/review/cli.ts";
 import type { AgentSession } from "../../src/trial/sandbox.ts";
 
@@ -304,5 +305,106 @@ describe("GPT-6.3 Astra Codex catalog override (keyless, two-way)", () => {
     expect(codexSessionFor(GPT63_ASTRA_MODEL, { settings: { model_catalog_json: "/x/catalog.json" } })).toEqual({ settings: { model_catalog_json: "/x/catalog.json" } });
     const tampered = Buffer.from(JSON.stringify({ models: [{ slug: GPT63_ASTRA_MODEL }] }));
     expect(verifyCodexCatalogJson(tampered, GPT63_ASTRA_MODEL, GPT63_ASTRA_TRIAL_CATALOG_PATH).ok).toBe(false);
+  });
+
+  test("plain Codex baseline enforces -c project_doc_max_bytes=0 while candidate arm stays intact, and review-units accepts --allowance 8.00 for gpt-6.3-astra", async () => {
+    expect(isPlainCodexArm({ told: "none" })).toBe(true);
+    expect(isPlainCodexArm({ told: "gstack" })).toBe(false);
+
+    // Plain baseline resolves project_doc_max_bytes=0 on both exec and resume, and in captureArgv
+    const plainSettings = resolveCodexSettings({ model: GPT63_ASTRA_MODEL, bin: GPT63_ASTRA_TRIAL_CODEX_BIN, disableProjectDocs: true });
+    expect(plainSettings).toEqual({ [PROJECT_DOC_MAX_BYTES_KEY]: 0, model_catalog_json: GPT63_ASTRA_TRIAL_CATALOG_PATH });
+    const plainArgv = codexArgs({ model: GPT63_ASTRA_MODEL, provider: "openai", proxy: PROXY, effort: "high", bin: GPT63_ASTRA_TRIAL_CODEX_BIN, disableProjectDocs: true });
+    expect(plainArgv).toContain("project_doc_max_bytes=0");
+    const plainResume = codexArgs({ model: GPT63_ASTRA_MODEL, provider: "openai", proxy: PROXY, effort: "high", bin: GPT63_ASTRA_TRIAL_CODEX_BIN, disableProjectDocs: true }, "thr-plain");
+    expect(plainResume).toContain("project_doc_max_bytes=0");
+    const plainCap = captureArgv(GPT63_ASTRA_TRIAL_CODEX_BIN, GPT63_ASTRA_MODEL, { settings: { "features.sleep_tool": false } }, "Review.", { disableProjectDocs: true });
+    expect(plainCap).toContain("project_doc_max_bytes=0");
+
+    // Candidate gstack arm leaves project_doc_max_bytes unset
+    const candidateArgv = codexArgs({ model: GPT63_ASTRA_MODEL, provider: "openai", proxy: PROXY, effort: "high", bin: GPT63_ASTRA_TRIAL_CODEX_BIN });
+    expect(candidateArgv.some((a) => a.startsWith("project_doc_max_bytes="))).toBe(false);
+    const candidateCap = captureArgv(GPT63_ASTRA_TRIAL_CODEX_BIN, GPT63_ASTRA_MODEL, { settings: { "features.sleep_tool": false } }, "Review.");
+    expect(candidateCap.some((a) => a.startsWith("project_doc_max_bytes="))).toBe(false);
+
+    // Planted-bad overrides fail closed
+    expect(() => resolveCodexSettings({ model: GPT63_ASTRA_MODEL, bin: GPT63_ASTRA_TRIAL_CODEX_BIN, disableProjectDocs: true, settings: { project_doc_max_bytes: 1024 } })).toThrow(/disableProjectDocs conflicts/);
+    expect(() => resolveCodexSettings({ model: GPT63_ASTRA_MODEL, bin: GPT63_ASTRA_TRIAL_CODEX_BIN, settings: { project_doc_max_bytes: -1 } })).toThrow(/non-negative integer/);
+    expect(() => resolveCodexSettings({ model: GPT63_ASTRA_MODEL, bin: GPT63_ASTRA_TRIAL_CODEX_BIN, settings: { project_doc_max_bytes: 1.5 } })).toThrow(/non-negative integer/);
+
+    const armsPath = join(REPO, "wiki/plans/2026-12-12-astra63-coding-and-review-prereg/codex-arms-astra-review.json");
+    const badArms = JSON.parse(readFileSync(armsPath, "utf8"));
+    badArms.arms["astra-none"].settings.project_doc_max_bytes = -5;
+    expect(() => parseCodexArms(JSON.stringify(badArms), ["astra-review", "astra-none"])).toThrow(/E_USAGE.*project_doc_max_bytes/);
+
+    // codexDriver records settings.project_doc_max_bytes=0 in init.json and spawns codex exec with it
+    const drvDir = mkdtempSync(join(tmpdir(), "codex-plain-drv-"));
+    try {
+      const customPath = "/opt/custom/astra.json";
+      const customBody = JSON.stringify({ models: [{ slug: "gpt-6.3-astra", apply_patch_tool_type: "freeform", shell_type: "unified_exec" }] }) + "\n";
+      const rollout = JSON.stringify({ type: "session_meta", payload: { id: "thr-p" } }) + "\n";
+      const fake = makeFakeSession((argv) => {
+        if (argv[1] === "--version") return fakeSpawn(0, "codex-cli 0.170.0\n");
+        if (argv[0] === "sh" && argv[2]?.includes("hooks.json")) return fakeSpawn(3);
+        if (argv[0] === "sh" && argv[4] === customPath) return fakeSpawn(0, customBody);
+        if (argv[1] === "exec") {
+          return fakeSpawn(0, [
+            JSON.stringify({ type: "thread.started", thread_id: "thr-p" }),
+            JSON.stringify({ type: "item.completed", item: { id: "item_0", type: "agent_message", text: "Done." } }),
+            JSON.stringify({ type: "turn.completed", usage: { input_tokens: 50, output_tokens: 10 } }),
+          ].join("\n") + "\n");
+        }
+        if (argv[0] === "sh" && argv[4] === "thr-p") return fakeSpawn(0, rollout);
+        if (argv[0] === "sh" && argv[2]?.includes("find sessions")) return fakeSpawn(0, "");
+        throw new Error("unexpected spawn: " + JSON.stringify(argv));
+      });
+      const res = await codexDriver({
+        model: GPT63_ASTRA_MODEL,
+        provider: "openai",
+        proxy: PROXY,
+        effort: "high",
+        bin: GPT63_ASTRA_TRIAL_CODEX_BIN,
+        modelCatalogJson: customPath,
+        disableProjectDocs: true,
+        skill: null,
+        out: drvDir,
+      }).run(fake.session, { id: "t-plain", prompt: "Review." } as any, 10_000);
+      expect(res.termination).toEqual({ kind: "completed" });
+      const execCall = fake.calls.find((c) => c[1] === "exec")!;
+      expect(execCall).toContain("project_doc_max_bytes=0");
+      const init = JSON.parse(readFileSync(join(drvDir, "init.json"), "utf8"));
+      expect(init.settings.project_doc_max_bytes).toBe(0);
+    } finally {
+      rmSync(drvDir, { recursive: true, force: true });
+    }
+
+    // review-units --host codex accepts --allowance 8.00 for gpt-6.3-astra and computes worst case at $8/session
+    const dryDir = mkdtempSync(join(REPO, ".review-astra-allow8-"));
+    let stdout = "";
+    let stderr = "";
+    try {
+      const code = await reviewUnitsMain(
+        [
+          "--suite", "gsta167-14pr",
+          "--units", "3593",
+          "--models", "gpt-6.3-astra",
+          "--out", join(dryDir, "out"),
+          "--source", "garrytan/gstack=/nowhere",
+          "--host", "codex",
+          "--arms", "astra-review=garrytan/gstack@735065bcd832f862d73feb5e9f8bbc9199a572eb", "astra-none=none",
+          "--codex-arms", armsPath,
+          "--spend-cap", "24",
+          "--allowance", "8.00",
+          "--dry-run",
+        ],
+        { out: (s) => { stdout += s + "\n"; }, err: (s) => { stderr += s + "\n"; } },
+        {},
+      );
+      expect(stderr).toBe("");
+      expect(code).toBe(0);
+      expect(stdout).toContain("worst case at the allowance: $16.00; spend cap $24.00");
+    } finally {
+      rmSync(dryDir, { recursive: true, force: true });
+    }
   });
 });

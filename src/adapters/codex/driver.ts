@@ -103,6 +103,9 @@ export const GPT63_ASTRA_LANEB_CATALOG_PATH = "/opt/laneb/codex/model_catalog_gp
 /** Codex CLI config key overriding the built-in model catalog JSON file. */
 export const MODEL_CATALOG_JSON_KEY = "model_catalog_json";
 
+/** Codex CLI config key bounding automatic project instruction (AGENTS.md) discovery; 0 disables it. */
+export const PROJECT_DOC_MAX_BYTES_KEY = "project_doc_max_bytes";
+
 const modelSlug = (model: string): string => model.slice(model.lastIndexOf("/") + 1);
 
 /** Whether a model slug needs the baked model_catalog_gpt63.json override on Codex CLI 0.170.0 to retain GPT-6 Code Mode. */
@@ -157,6 +160,8 @@ export interface CodexOptions {
   settings?: Record<string, string | number | boolean>;
   /** Absolute path to a model_catalog_json file in the agent's environment (auto-defaulted for gpt-6.3-astra when omitted). */
   modelCatalogJson?: string;
+  /** Pass -c project_doc_max_bytes=0 so Codex CLI does not auto-load repository AGENTS.md on plain baseline sessions. */
+  disableProjectDocs?: boolean;
   /** Pass --dangerously-bypass-hook-trust, so hooks in $CODEX_HOME/hooks.json run without Codex's trust prompt; recorded in init.json. */
   hookTrust?: boolean;
   /** The Codex CLI to run in the agent's environment, when a run pins one beside the image's default; unset, CODEX_BIN. Recorded in init.json. */
@@ -207,12 +212,28 @@ function validateCatalogPath(raw: unknown): string {
   return raw;
 }
 
-/** Resolves extra -c settings for a Codex invocation, validating explicit model_catalog_json and defaulting gpt-6.3-astra to the baked catalog path so it never silently drops GPT-6 Code Mode. */
-export function resolveCodexSettings(o: Pick<CodexOptions, "model" | "bin" | "settings" | "modelCatalogJson">): Record<string, string | number | boolean> {
+function validateProjectDocMaxBytes(raw: unknown): number {
+  if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 0) {
+    throw new Error("E_INTERNAL: project_doc_max_bytes must be a non-negative integer");
+  }
+  return raw;
+}
+
+/** Resolves extra -c settings for a Codex invocation, validating explicit overrides, enforcing project_doc_max_bytes=0 when disableProjectDocs is set, and defaulting gpt-6.3-astra to the baked catalog path so it never silently drops GPT-6 Code Mode. */
+export function resolveCodexSettings(o: Pick<CodexOptions, "model" | "bin" | "settings" | "modelCatalogJson" | "disableProjectDocs">): Record<string, string | number | boolean> {
   if (o.modelCatalogJson !== undefined && o.settings && MODEL_CATALOG_JSON_KEY in o.settings) {
     throw new Error("E_INTERNAL: pass modelCatalogJson or settings.model_catalog_json, not both");
   }
   const out: Record<string, string | number | boolean> = { ...(o.settings ?? {}) };
+  if (PROJECT_DOC_MAX_BYTES_KEY in out) {
+    out[PROJECT_DOC_MAX_BYTES_KEY] = validateProjectDocMaxBytes(out[PROJECT_DOC_MAX_BYTES_KEY]);
+  }
+  if (o.disableProjectDocs === true) {
+    if (PROJECT_DOC_MAX_BYTES_KEY in out && out[PROJECT_DOC_MAX_BYTES_KEY] !== 0) {
+      throw new Error("E_INTERNAL: disableProjectDocs conflicts with non-zero settings.project_doc_max_bytes");
+    }
+    out[PROJECT_DOC_MAX_BYTES_KEY] = 0;
+  }
   if (o.modelCatalogJson !== undefined) {
     out[MODEL_CATALOG_JSON_KEY] = validateCatalogPath(o.modelCatalogJson);
   } else if (MODEL_CATALOG_JSON_KEY in out) {
@@ -258,7 +279,7 @@ export function verifyCodexCatalogJson(raw: Buffer, model: string, catalogPath: 
 }
 
 /** The argv after the CLI's name: the session's first exec, or with thread a resume of it; the message follows on stdin. */
-export function codexArgs(o: Pick<CodexOptions, "model" | "provider" | "proxy" | "effort" | "settings" | "hookTrust" | "bin" | "modelCatalogJson">, thread: string | null = null): string[] {
+export function codexArgs(o: Pick<CodexOptions, "model" | "provider" | "proxy" | "effort" | "settings" | "hookTrust" | "bin" | "modelCatalogJson" | "disableProjectDocs">, thread: string | null = null): string[] {
   const own = { ...codexConfig(o), ...(o.effort === null ? {} : { model_reasoning_effort: o.effort }) };
   const resolved = resolveCodexSettings(o);
   const clash = Object.keys(resolved).filter((k) => k in own || k === "model_reasoning_effort");
@@ -357,7 +378,7 @@ export const ROLLOUT_PATH = /^sessions\/\d{4}\/\d{2}\/\d{2}\/rollout-[A-Za-z0-9_
 /** The host facts init.json records, read in the agent's session before the first exec. */
 export async function hostFacts(
   session: AgentSession,
-  o: Pick<CodexOptions, "bin" | "switches"> & Partial<Pick<CodexOptions, "model" | "settings" | "modelCatalogJson">>,
+  o: Pick<CodexOptions, "bin" | "switches"> & Partial<Pick<CodexOptions, "model" | "settings" | "modelCatalogJson" | "disableProjectDocs">>,
 ): Promise<{
   codex_version: string | null;
   hooks_json_sha256: string | null;
@@ -371,7 +392,7 @@ export async function hostFacts(
   const hooks = await sessionRead(session, ["sh", "-c", 'f="${CODEX_HOME:-$HOME/.codex}/hooks.json"; if [ -f "$f" ] && [ ! -h "$f" ]; then cat -- "$f"; elif [ -e "$f" ] || [ -h "$f" ]; then exit 1; else exit 3; fi']);
   const switches: Record<string, string | null> = {};
   for (const key of o.switches?.keys ?? []) switches[key] = line(await sessionRead(session, [o.switches!.bin, "get", key], ROLLOUT_READ_MS, 4096));
-  const resolved = o.model ? resolveCodexSettings({ model: o.model, bin: o.bin, settings: o.settings, modelCatalogJson: o.modelCatalogJson }) : (o.settings ?? {});
+  const resolved = o.model ? resolveCodexSettings({ model: o.model, bin: o.bin, settings: o.settings, modelCatalogJson: o.modelCatalogJson, disableProjectDocs: o.disableProjectDocs }) : (o.settings ?? {});
   const catalogPath = typeof resolved[MODEL_CATALOG_JSON_KEY] === "string" ? (resolved[MODEL_CATALOG_JSON_KEY] as string) : (o.modelCatalogJson ?? null);
   let model_catalog_sha256: string | null = null;
   let model_catalog_error: string | null = null;

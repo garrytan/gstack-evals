@@ -103,6 +103,8 @@ export interface TrialSpec {
   stateProjectFiles?: Record<string, string>;
   /** A directory copied into the work dir before setup, such as a review unit's repository; it never holds an answer key. */
   seed?: string;
+  /** Optional arm-specific transform run on the copied work dir before the baseline snapshot and agent container start. */
+  prepareWork?: (work: string) => void;
   /** The agent sees the work dir at the sandbox's work root (/work in docker) instead of under its task id. */
   root?: boolean;
   /** Host files and directories the agent sees read-only, such as an eng-review eng phase session's rendered input. */
@@ -232,6 +234,7 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRun> {
   const timeoutMs = (spec.entry?.timeout_s ?? spec.timeoutS) * 1000;
   mkdirSync(work, { recursive: true });
   if (spec.seed) cpSync(spec.seed, work, { recursive: true, verbatimSymlinks: true });
+  spec.prepareWork?.(work);
   cpSync(spec.tasksDir, fixtures, { recursive: true });
   const workPath = sandbox.workPath(work, task.id, spec.root);
   const home = sandbox.homePath(spec.dir);

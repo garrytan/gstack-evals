@@ -32,7 +32,7 @@ export interface HostDriverOptions {
   /** Codex only, and every Codex session needs it: model_reasoning_effort, or null for a model Codex's catalog lacks (its driver's effort). */
   effort?: string | null;
   /** Codex only: the arm's hook trust, pinned CLI, extra settings, catalog override, switches to record and arm record (its driver's options). */
-  codexSession?: Pick<CodexOptions, "hookTrust" | "bin" | "settings" | "modelCatalogJson" | "switches" | "arm">;
+  codexSession?: Pick<CodexOptions, "hookTrust" | "bin" | "settings" | "modelCatalogJson" | "disableProjectDocs" | "switches" | "arm">;
   /** Plugin roots in the agent's HOME for the session (Claude Code only). */
   plugins?: string[];
   /** The cell's cross-family voice through the Codex CLI (Claude Code only), and the directory whose codex goes first on PATH when the cell names one. */
