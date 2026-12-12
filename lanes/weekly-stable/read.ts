@@ -391,6 +391,10 @@ export function costRatio(rows: WeeklyRow[], tasks: string[], seed: number, resa
   return { tasks: logs.length, ratio: Math.exp(logs.reduce((x, y) => x + y, 0) / logs.length), lo: Math.exp(means[Math.floor(0.025 * resamples)]!), hi: Math.exp(means[Math.ceil(0.975 * resamples) - 1]!) };
 }
 
+const PRE_START_BUILD_ERROR = "no model response reached the agent (RuntimeError)";
+const preStartBuildError = (r: WeeklyRow) =>
+  r.outcome === "infra" && !r.responded && !(r.started ?? r.opened_at !== null) && r.reason === PRE_START_BUILD_ERROR;
+
 // ---- The interim look (pre-run change 1 section 5, change 4 sections 1 and 2): the first lookTasks tasks in run order,
 // once every arm of each has settled. It prints STOP or CONTINUE and no estimate.
 export function openCells(rows: WeeklyRow[], tasks: string[], model?: ModelKey): string[] {
@@ -399,7 +403,10 @@ export function openCells(rows: WeeklyRow[], tasks: string[], model?: ModelKey):
     const planned = model ? sessionsPerTaskOf(model, a) : WEEKLY_ARMS[a].sessions;
     const mine = rows.filter((r) => r.task === t && r.arm === a && !gone.has(r.trial)), first = mine.filter((r) => !attempt2(r)), owe = first.filter((r) => needsRerun(r as unknown as B1Row)).length;
     if (mine.some((r) => r.meter_error)) return [t + " " + a + ": the proxy's request log is torn, so its sessions' metered efforts are unknown"];
-    const ran = mine.filter((r) => attempt2(r) && ((r.started ?? r.opened_at !== null) || r.outcome === "cap_stop")).length;
+    const a2 = mine.filter(attempt2);
+    const startedA2 = a2.filter((r) => (r.started ?? r.opened_at !== null) || r.outcome === "cap_stop").length;
+    const buildErrA2 = Math.min(first.filter(preStartBuildError).length, a2.filter(preStartBuildError).length);
+    const ran = startedA2 + buildErrA2;
     if (first.length < planned) return [t + " " + a + ": " + first.length + " of " + planned + " sessions"];
     return ran < owe ? [t + " " + a + ": " + owe + " attempt 2 owed, " + ran + " ran"] : [];
   }));

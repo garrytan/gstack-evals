@@ -610,3 +610,165 @@ describe("pre-run change 5: a host loss settles only through the recovery of tha
     expect(readFileSync(join(f.out, "report.txt"), "utf8")).toContain("  not settled: p3/host");
   });
 });
+
+describe("attempt-2 deterministic pre-start build RuntimeError settling in openCells and look", () => {
+  const BUILD_ERR = "no model response reached the agent (RuntimeError)";
+  const buildErrRow = (task: string, arm: WeeklyRow["arm"], part: string) =>
+    row(task, arm, false, { part, outcome: "infra", reason: BUILD_ERR, responded: false, opened_at: null, started: false });
+
+  test("end-to-end buildWeeklyTable: deterministic pre-start RuntimeError result.json on attempt 1 and attempt 2 settles openCells and look on Claude and Codex wings", () => {
+    const dir = scratch("weekly-builderr-e2e-");
+    const task = RUN[0]!;
+    const writeTrial = (
+      part: string,
+      name: string,
+      agentName: string,
+      armLabel: string,
+      modelId: string,
+      resultJson: object | null,
+    ) => {
+      const tdir = join(dir, part, "pulled", "jobs", part, name);
+      mkdirSync(join(tdir, "evaluator"), { recursive: true });
+      writeFileSync(join(tdir, "config.json"), JSON.stringify({ agent: { name: agentName, kwargs: { arm: armLabel, upstream_model: modelId } }, task: { path: "tasks/" + task } }));
+      if (resultJson !== null) writeFileSync(join(tdir, "result.json"), JSON.stringify(resultJson));
+    };
+    const runtimeErr = (trial_name: string) => ({
+      trial_name,
+      agent_execution: null,
+      exception_info: { exception_type: "RuntimeError", exception_message: "docker compose build failed" },
+    });
+
+    // Claude (opus) wing: 3 candidate, 3 stable, 1 none fail pre-start build RuntimeError on s390-1 and s390-1-a2
+    for (const part of ["s390-1", "s390-1-a2"]) {
+      mkdirSync(join(dir, part, "pulled", "out"), { recursive: true });
+      writeFileSync(join(dir, part, "pulled", "out", "proxy-sessions.jsonl"), "");
+      for (const [arm, count] of [["candidate", 3], ["stable", 3], ["none", 1]] as const) {
+        for (let i = 0; i < count; i++) {
+          const name = task + "__" + arm + "_" + i + "_" + part;
+          writeTrial(part, name, "laneb-weekly-claude", arm, MODELS.opus.id, runtimeErr(name));
+        }
+      }
+    }
+    const opusA1 = buildWeeklyTable(pulledInputs(join(dir, "s390-1", "pulled"), "s390-1"));
+    const opusA2 = buildWeeklyTable(pulledInputs(join(dir, "s390-1-a2", "pulled"), "s390-1-a2"));
+    expect(opusA1.every((r) => r.outcome === "infra" && !r.responded && r.started === false && r.opened_at === null && r.reason === BUILD_ERR)).toBe(true);
+    expect(openCells(opusA1, [task], "opus")).toEqual([
+      task + " candidate: 3 attempt 2 owed, 0 ran",
+      task + " stable: 3 attempt 2 owed, 0 ran",
+      task + " none: 1 attempt 2 owed, 0 ran",
+    ]);
+    expect(openCells([...opusA1, ...opusA2], [task], "opus")).toEqual([]);
+
+    // Plug the real buildWeeklyTable rows for RUN[0] into a 65-task look: look becomes ready
+    const otherLookRows = lookRows().filter((r) => r.task !== task);
+    expect(look([...otherLookRows, ...opusA1], RUN, [], "opus").ready).toBe(false);
+    expect(look([...otherLookRows, ...opusA1, ...opusA2], RUN, [], "opus").ready).toBe(true);
+
+    // Codex (sol) wing: same deterministic pre-start build RuntimeError settles openCells
+    for (const part of ["cx-1", "cx-1-a2"]) {
+      mkdirSync(join(dir, part, "pulled", "out"), { recursive: true });
+      writeFileSync(join(dir, part, "pulled", "out", "proxy-sessions.jsonl"), "");
+      for (const [arm, count] of [["cx-candidate", 3], ["cx-stable", 3], ["cx-none", 1]] as const) {
+        for (let i = 0; i < count; i++) {
+          const name = task + "__" + arm + "_" + i + "_" + part;
+          writeTrial(part, name, "laneb-weekly-codex", arm, MODELS.sol.id, runtimeErr(name));
+        }
+      }
+    }
+    const solA1 = buildWeeklyTable(pulledInputs(join(dir, "cx-1", "pulled"), "cx-1"));
+    const solA2 = buildWeeklyTable(pulledInputs(join(dir, "cx-1-a2", "pulled"), "cx-1-a2"));
+    expect(openCells(solA1, [task], "sol")).toHaveLength(3);
+    expect(openCells([...solA1, ...solA2], [task], "sol")).toEqual([]);
+
+    // Negative controls via buildWeeklyTable: missing result.json (dead VM), AgentCancelled, EnvironmentStartTimeoutError, or null exception_info on attempt 2 stay blocked
+    for (const [tag, resObj] of [
+      ["missing", null],
+      ["cancelled", { trial_name: "t", agent_execution: null, exception_info: { exception_type: "AgentCancelled" } }],
+      ["start-timeout", { trial_name: "t", agent_execution: null, exception_info: { exception_type: "EnvironmentStartTimeoutError" } }],
+      ["no-exc", { trial_name: "t", agent_execution: null, exception_info: null }],
+    ] as const) {
+      const part = "neg-" + tag + "-a2";
+      mkdirSync(join(dir, part, "pulled", "out"), { recursive: true });
+      writeFileSync(join(dir, part, "pulled", "out", "proxy-sessions.jsonl"), "");
+      for (const [arm, count] of [["candidate", 3], ["stable", 3], ["none", 1]] as const) {
+        for (let i = 0; i < count; i++) {
+          const name = task + "__" + arm + "_" + i + "_" + part;
+          writeTrial(part, name, "laneb-weekly-claude", arm, MODELS.opus.id, resObj ? { ...resObj, trial_name: name } : null);
+        }
+      }
+      const badA2 = buildWeeklyTable(pulledInputs(join(dir, part, "pulled"), part));
+      expect(openCells([...opusA1, ...badA2], [task], "opus")).toEqual([
+        task + " candidate: 3 attempt 2 owed, 0 ran",
+        task + " stable: 3 attempt 2 owed, 0 ran",
+        task + " none: 1 attempt 2 owed, 0 ran",
+      ]);
+    }
+  });
+
+  test("attempt-2 pre-start RuntimeError settling is capped to attempt-1 pre-start build errors and stays fail-closed for non-build-error attempt 1 or bad attempt 2", () => {
+    const task = RUN[0]!;
+    const base = lookRows().filter((r) => !(r.task === task && r.arm === "candidate"));
+
+    // 1) Mixed attempt 1: 1 pre-start RuntimeError + 1 VerifierTimeoutError + 1 graded (owe = 2, firstBuildErr = 1)
+    const mixedA1 = [
+      buildErrRow(task, "candidate", "s390-1"),
+      row(task, "candidate", false, { part: "s390-1", outcome: "infra", reason: "no verifier reward, verifier infrastructure error (VerifierTimeoutError)", responded: true, opened_at: "000100", started: true }),
+      row(task, "candidate", true, { part: "s390-1" }),
+    ];
+    // Two unstarted attempt-2 RuntimeErrors settle only 1 (capped by firstBuildErr = 1)
+    expect(look([...base, ...mixedA1, buildErrRow(task, "candidate", "s390-1-a2"), buildErrRow(task, "candidate", "s390-1-a2")], RUN, []).open)
+      .toEqual([task + " candidate: 2 attempt 2 owed, 1 ran"]);
+    // One started attempt-2 row + one pre-start RuntimeError settles both
+    expect(look([...base, ...mixedA1, row(task, "candidate", true, { part: "s390-1-a2" }), buildErrRow(task, "candidate", "s390-1-a2")], RUN, []).ready).toBe(true);
+
+    // 2) Attempt 1 was NOT a pre-start build error (no result.json, bare no-response, or VerifierTimeoutError): attempt-2 unstarted RuntimeError never settles it
+    for (const a1Override of [
+      { reason: "no result.json", responded: false, opened_at: null, started: false },
+      { reason: NO_RESPONSE, responded: false, opened_at: null, started: false },
+      { reason: "no verifier reward, verifier infrastructure error (VerifierTimeoutError)", responded: true, opened_at: "000101", started: true },
+    ]) {
+      const a1 = [
+        row(task, "candidate", false, { part: "s390-1", outcome: "infra", ...a1Override }),
+        row(task, "candidate", true, { part: "s390-1" }),
+        row(task, "candidate", true, { part: "s390-1" }),
+      ];
+      expect(look([...base, ...a1, buildErrRow(task, "candidate", "s390-1-a2")], RUN, []).open)
+        .toEqual([task + " candidate: 1 attempt 2 owed, 0 ran"]);
+    }
+
+    // 3) Partial recovery on attempt 2: 3 pre-start RuntimeErrors on attempt 1 -> 1 graded + 2 pre-start RuntimeErrors on attempt 2 settles all 3
+    const all3BuildErr = [
+      buildErrRow(task, "candidate", "s390-1"),
+      buildErrRow(task, "candidate", "s390-1"),
+      buildErrRow(task, "candidate", "s390-1"),
+    ];
+    expect(look([
+      ...base,
+      ...all3BuildErr,
+      row(task, "candidate", true, { part: "s390-1-a2" }),
+      buildErrRow(task, "candidate", "s390-1-a2"),
+      buildErrRow(task, "candidate", "s390-1-a2"),
+    ], RUN, []).ready).toBe(true);
+    // Only 2 of 3 attempt-2 slots present remains open
+    expect(look([
+      ...base,
+      ...all3BuildErr,
+      row(task, "candidate", true, { part: "s390-1-a2" }),
+      buildErrRow(task, "candidate", "s390-1-a2"),
+    ], RUN, []).open).toEqual([task + " candidate: 3 attempt 2 owed, 2 ran"]);
+
+    // 4) Malformed row claiming responded: true with RuntimeError and started: false does not count as pre-start build error
+    const oneBuildErr = [
+      buildErrRow(task, "candidate", "s390-1"),
+      row(task, "candidate", true, { part: "s390-1" }),
+      row(task, "candidate", true, { part: "s390-1" }),
+    ];
+    const malformed = row(task, "candidate", false, { part: "s390-1-a2", outcome: "infra", reason: BUILD_ERR, responded: true, opened_at: null, started: false });
+    expect(look([...base, ...oneBuildErr, malformed], RUN, []).open).toEqual([task + " candidate: 1 attempt 2 owed, 0 ran"]);
+
+    // 5) Relaunch + attempt-2 interaction: s390-1 replaced by s390-1-relaunch (both pre-start RuntimeError), then settled by s390-1-a2
+    const relaunched = buildErrRow(task, "candidate", "s390-1-relaunch");
+    expect(look([...base, ...oneBuildErr, relaunched], RUN, []).open).toEqual([task + " candidate: 1 attempt 2 owed, 0 ran"]);
+    expect(look([...base, ...oneBuildErr, relaunched, buildErrRow(task, "candidate", "s390-1-a2")], RUN, []).ready).toBe(true);
+  });
+});

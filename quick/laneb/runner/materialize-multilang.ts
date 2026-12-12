@@ -618,7 +618,7 @@ export function multiLangPreTaskSetupScript(repoDir: string): string {
     '[ ! -e "$o" ] && [ ! -L "$o" ] || { printf \'laneb: D1 origin destination already exists: %s\\n\' "$o" >&2; exit 1; }',
     `g() { git -C '${safeDir}' -c 'safe.directory=*' "$@"; }`,
     'remotes="$(g remote)"',
-    'if [ -n "$remotes" ]; then printf \'%s\\n\' "$remotes" | while IFS= read -r r; do [ -n "$r" ] || continue; g remote remove -- "$r" || exit 1; done; fi',
+    'if [ -n "$remotes" ]; then printf \'%s\\n\' "$remotes" | while IFS= read -r r; do [ -n "$r" ] || continue; case "$r" in -*) g remote remove -- "$r" ;; *) g remote remove "$r" ;; esac || exit 1; done; fi',
     'rem_left="$(g remote)"',
     `[ -z "$rem_left" ] || { printf 'laneb: upstream git remotes remain in %s: %s\\n' '${safeDir}' "$rem_left" >&2; exit 1; }`,
     "git config --global --replace-all receive.shallowUpdate true",
