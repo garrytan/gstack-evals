@@ -17,7 +17,7 @@
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { sessionRead } from "../../adapters/codex/driver.ts";
+import { MODEL_CATALOG_JSON_KEY, resolveCodexSettings, sessionRead } from "../../adapters/codex/driver.ts";
 import type { Sandbox } from "../sandbox.ts";
 
 export interface CodexArmSpec {
@@ -68,6 +68,10 @@ export function parseCodexArms(text: string, names: readonly string[]): CodexArm
     if (a.effort !== null && (typeof a.effort !== "string" || !/^[a-z]+$/.test(a.effort))) refuse(at + "effort must be null or a level such as low");
     if (typeof a.hook_trust !== "boolean") refuse(at + "hook_trust must be true or false");
     if (typeof a.settings !== "object" || a.settings === null || Array.isArray(a.settings) || !Object.values(a.settings).every(isScalar)) refuse(at + "settings must map -c keys to strings, numbers or booleans");
+    if (MODEL_CATALOG_JSON_KEY in a.settings) {
+      const cat = a.settings[MODEL_CATALOG_JSON_KEY];
+      if (typeof cat !== "string" || !cat.startsWith("/") || cat.length < 2 || /[\r\n\0]/.test(cat)) refuse(at + "settings." + MODEL_CATALOG_JSON_KEY + " must be a single-line absolute path in the arm image");
+    }
     if (typeof a.gstack_config !== "object" || a.gstack_config === null || Array.isArray(a.gstack_config) || !Object.entries(a.gstack_config).every(([k, x]) => /^[a-z_]+$/.test(k) && typeof x === "string" && !/[\n\r]/.test(x))) refuse(at + "gstack_config must map config keys to one-line strings");
     if (!Array.isArray(a.switches) || !a.switches.every((k: unknown) => typeof k === "string" && /^[a-z_]+$/.test(k))) refuse(at + "switches must list gstack-config keys");
     if (a.install !== null && (typeof a.install !== "string" || !a.install.trim())) refuse(at + "install must be null or a command");
@@ -80,9 +84,10 @@ export function parseCodexArms(text: string, names: readonly string[]): CodexArm
 /** Reads and checks a codex-arms file. */
 export const loadCodexArms = (file: string, names: readonly string[]): CodexArms => parseCodexArms(readFileSync(file, "utf8"), names);
 
-/** The argv of an arm's keyless model-input capture: "<bin> debug prompt-input" with the model, bundled skills off, the arm's settings and its prompt. */
+/** The argv of an arm's keyless model-input capture: "<bin> debug prompt-input" with the model, bundled skills off, the arm's resolved settings (including baked model_catalog_json for gpt-6.3-astra) and its prompt. */
 export function captureArgv(bin: string | null, model: string, spec: Pick<CodexArmSpec, "settings">, prompt: string): string[] {
-  const pairs = Object.entries({ model, "skills.bundled.enabled": false, ...spec.settings }).flatMap(([k, x]) => ["-c", k + "=" + JSON.stringify(x)]);
+  const resolved = resolveCodexSettings({ model, bin: bin ?? undefined, settings: spec.settings });
+  const pairs = Object.entries({ model, "skills.bundled.enabled": false, ...resolved }).flatMap(([k, x]) => ["-c", k + "=" + JSON.stringify(x)]);
   return [bin ?? "codex", "debug", "prompt-input", ...pairs, prompt];
 }
 

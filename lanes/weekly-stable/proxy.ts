@@ -33,43 +33,25 @@ function requirePrice(id: string, atIso: string): ChatPrice {
 /** Metering proxy config for weekly-stable runs, with every rate derived from src/runner/pricing/prices.ts.
  *  When model is given, emits only that model's route and entry so launch.sh ships only the API key that wing uses. */
 export function weeklyProxyConfig(model?: ModelKey, atIso: string = new Date().toISOString()): ProxyConfig {
-  const opus = requirePrice("anthropic:" + MODELS.opus.id, atIso);
-  const sol = requirePrice("openai:" + MODELS.sol.id, atIso);
-  const neon = requirePrice("openrouter:" + MODELS.neon.id, atIso);
-
-  const allModels: Record<ModelKey, [string, ModelCfg]> = {
-    opus: [MODELS.opus.id, {
-      route: "anthropic",
-      upstream_model: MODELS.opus.id,
-      price_per_mtok: toProxyPrice(opus, true),
-      ...(opus.long ? { long_prompt: { over_tokens: opus.long.above_input_tokens, price_per_mtok: toProxyPrice(opus.long, true) } } : {}),
-    }],
-    sol: [MODELS.sol.id, {
-      route: "openai",
-      upstream_model: MODELS.sol.id,
-      bound_bytes_per_token: 3,
-      output_cap_tokens: 32000,
-      price_per_mtok: toProxyPrice(sol, false),
-      ...(sol.long ? { long_prompt: { over_tokens: sol.long.above_input_tokens, price_per_mtok: toProxyPrice(sol.long, false) } } : {}),
-    }],
-    neon: [MODELS.neon.id, {
-      route: "openrouter",
-      upstream_model: MODELS.neon.id,
-      bound_bytes_per_token: 3,
-      output_cap_tokens: 32000,
-      price_per_mtok: toProxyPrice(neon, false),
-      ...(neon.long ? { long_prompt: { over_tokens: neon.long.above_input_tokens, price_per_mtok: toProxyPrice(neon.long, false) } } : {}),
-      body_overrides: {
-        provider: openRouterRouting(neon),
-      },
-    }],
+  const buildEntry = (k: ModelKey): [string, ModelCfg] => {
+    const M = MODELS[k];
+    const row = requirePrice(M.route + ":" + M.id, atIso);
+    const isAnthropic = M.route === "anthropic";
+    return [M.id, {
+      route: M.route,
+      upstream_model: M.id,
+      ...(isAnthropic ? {} : { bound_bytes_per_token: 3, output_cap_tokens: 32000 }),
+      price_per_mtok: toProxyPrice(row, isAnthropic),
+      ...(row.long ? { long_prompt: { over_tokens: row.long.above_input_tokens, price_per_mtok: toProxyPrice(row.long, isAnthropic) } } : {}),
+      ...(M.route === "openrouter" ? { body_overrides: { provider: openRouterRouting(row) } } : {}),
+    }];
   };
 
-  const keys: ModelKey[] = model ? [model] : ["opus", "sol", "neon"];
+  const keys: ModelKey[] = model ? [model] : ["opus", "sol", "neon", "astra"];
   const models: Record<string, ModelCfg> = {};
   const routes: Record<string, RouteCfg> = {};
   for (const k of keys) {
-    const [id, cfg] = allModels[k];
+    const [id, cfg] = buildEntry(k);
     models[id] = cfg;
     routes[cfg.route] = structuredClone(WEEKLY_PROXY_ROUTES_CONFIG[cfg.route]!);
   }

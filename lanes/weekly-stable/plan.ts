@@ -11,7 +11,7 @@ import { appendRow, fromMicros, Ledger, readRows, toMicros, type Row } from "../
 import { loadMultiLangPool, MULTILANG_POOL_FILE, MULTILANG_POOL_SHA256, parseMultiLangPayloadPins } from "../../quick/laneb/runner/materialize-multilang.ts";
 import { blockUsd } from "../delivery-route/money.ts";
 import { frontMatterDigests, sha256, TASK_SETUP } from "../delivery-route/pins.ts";
-import { armOfLabel, CHANGE1, CHANGE6, CHANGE9, CHANGE11, isPilot, isTaskSetId, isWeeklyArm, labelsOf, MODELS, modelOfItem, PART_CAPS, partsOf, PILOTS, PREREG, REPO, S390, S390_TASKS, specOf, tarNameOf, TASK_SET, TASK_SETS, TASKS, V2_NEON_TASKS, V2_TASKS, WEEK_ITEM, weekStop, WEEKLY, WEEKLY_ARM_NAMES, WEEKLY_ARMS, wingPaid, type ModelKey, type TaskSetId, type WeeklyArm } from "./pins.ts";
+import { armNamesOf, armOfLabel, ASTRA_PILOT, ASTRA_PREREG, ASTRA_VM_SIZE, ASTRA_TASK_SETUP, CHANGE1, CHANGE6, CHANGE9, CHANGE11, isPilot, isTaskSetId, isWeeklyArm, labelOf, labelsOf, MODELS, modelOfItem, PART_CAPS, partsOf, PILOTS, PREREG, REPO, S390, S390_TASKS, sessionsPerTaskOf, specOf, tarNameOf, TASK_SET, TASK_SETS, TASKS, V2_ASTRA_TASKS, V2_NEON_TASKS, V2_TASKS, WEEK_CAPS, WEEK_ITEM, weekStop, WEEKLY, WEEKLY_ARM_NAMES, WEEKLY_ARMS, wingPaid, type ModelKey, type TaskSetId, type WeeklyArm } from "./pins.ts";
 
 /** Task-set names Lane B's prepare-run.ts and L1 ItemDef materialize natively. */
 export const HARNESS_TASK_SETS = ["swerebench-r3a4", "swerebench-multilang", "tb2"] as const satisfies readonly ItemDef["taskSet"][];
@@ -52,11 +52,11 @@ export function partOf(item: string): number {
   const maxParts = partsOf(modelOfItem(item));
   const k = match ? Number(match[4]) : NaN;
   if (!match || k < 1 || k > maxParts) {
-    usage("unknown item " + item + "; ws-<YYYY-MM-DD>[-r<n>]-[sol-|neon-]<" + (maxParts === 1 ? "1" : "1.." + maxParts) + ">, " + PILOTS.opus.item + ", " + PILOTS.sol.item + " or " + PILOTS.neon.item);
+    usage("unknown item " + item + "; ws-<YYYY-MM-DD>[-r<n>]-[sol-|neon-|astra-]<" + (maxParts === 1 ? "1" : "1.." + maxParts) + ">, " + PILOTS.opus.item + ", " + PILOTS.sol.item + ", " + PILOTS.neon.item + " or " + PILOTS.astra.item);
   }
   return k;
 }
-export const baseOf = (item: string) => item.replace(/-(sol-|neon-)?[1-3]$/, "");
+export const baseOf = (item: string) => item.replace(/-(sol-|neon-|astra-)?[1-3]$/, "");
 /** A week part item's work dir beside week.json: p<k> for Opus, s<k> for Sol, n<k> for Neon. */
 export const dirOf = (item: string) => MODELS[modelOfItem(item)].dir + partOf(item);
 /** A part name in a model's items: non-Opus models prefix <model>- so one table of multiple models never mixes their parts. */
@@ -133,7 +133,7 @@ function harnessPoolTasks(harnessTaskSet: HarnessTaskSet, repo: string): Set<str
 }
 
 /** Loads and validates a pluggable v2 (or v1) task-set manifest JSON file. */
-export function loadTaskSetFile(file: string, repo = REPO, expectedParts: number = S390.parts): TaskSetSpec {
+export function loadTaskSetFile(file: string, repo = REPO, expectedParts: number = S390.parts, model?: ModelKey): TaskSetSpec {
   if (!existsSync(file)) pinErr("task_set manifest does not exist: " + file);
   const raw = readFileSync(file, "utf8");
   let m: TaskSetManifest;
@@ -189,10 +189,11 @@ export function loadTaskSetFile(file: string, repo = REPO, expectedParts: number
   }
   let maxUngraded: Record<WeeklyArm, number>;
   if (m.max_ungraded === undefined) {
+    const sess = (a: WeeklyArm) => (model ? sessionsPerTaskOf(model, a) : WEEKLY_ARMS[a].sessions);
     maxUngraded = {
-      candidate: Math.max(1, Math.floor(m.run.length * WEEKLY_ARMS.candidate.sessions * 0.1)),
-      stable: Math.max(1, Math.floor(m.run.length * WEEKLY_ARMS.stable.sessions * 0.1)),
-      none: Math.max(1, Math.floor(m.run.length * WEEKLY_ARMS.none.sessions * 0.1)),
+      candidate: sess("candidate") ? Math.max(1, Math.floor(m.run.length * sess("candidate") * 0.1)) : 0,
+      stable: sess("stable") ? Math.max(1, Math.floor(m.run.length * sess("stable") * 0.1)) : 0,
+      none: sess("none") ? Math.max(1, Math.floor(m.run.length * sess("none") * 0.1)) : 0,
     };
   } else {
     if (!m.max_ungraded || typeof m.max_ungraded !== "object" || Array.isArray(m.max_ungraded)) {
@@ -263,6 +264,32 @@ export function pinnedV2NeonTaskSet(repo = REPO): TaskSetSpec {
   for (const t of spec.run) {
     if (base.strata?.[t] && spec.strata?.[t] !== base.strata[t]) {
       pinErr(V2_NEON_TASKS.file + " stratum for " + t + " (" + spec.strata?.[t] + ") differs from " + V2_TASKS.file + " (" + base.strata[t] + ")");
+    }
+  }
+  return spec;
+}
+
+/** Verifies and loads the SHA256-pinned 40-task language-stratified MultiLang v2 slice for opt-in GPT-6.3 Astra,
+ *  asserting strict subset membership in pre-run change 9's 120-task run list, 20/20 first-half overlap with Neon's
+ *  frozen 20-task slice, and zero overlap with pilot tasks. */
+export function pinnedV2AstraTaskSet(repo = REPO): TaskSetSpec {
+  bundleText(V2_ASTRA_TASKS.file, V2_ASTRA_TASKS.sha256, repo);
+  const spec = loadTaskSetFile(join(repo, V2_ASTRA_TASKS.file), repo, partsOf("astra"));
+  if (spec.id !== "v2" || spec.run.length !== V2_ASTRA_TASKS.tasks || spec.pilot.length !== V2_ASTRA_TASKS.pilot) {
+    pinErr(V2_ASTRA_TASKS.file + " does not hold " + V2_ASTRA_TASKS.tasks + " run and " + V2_ASTRA_TASKS.pilot + " pilot tasks");
+  }
+  const base = pinnedV2TaskSet(repo), neon = pinnedV2NeonTaskSet(repo);
+  const baseRun = new Set(base.run), basePilot = new Set(base.pilot);
+  const stray = spec.run.filter((t) => !baseRun.has(t));
+  if (stray.length) pinErr(V2_ASTRA_TASKS.file + " contains task(s) outside " + V2_TASKS.file + "'s run list: " + stray.slice(0, 3).join(", "));
+  if (spec.run.some((t) => basePilot.has(t))) pinErr(V2_ASTRA_TASKS.file + " run overlaps " + V2_TASKS.file + "'s pilot tasks");
+  if (spec.pilot.join(",") !== base.pilot.join(",")) pinErr(V2_ASTRA_TASKS.file + " pilot list differs from " + V2_TASKS.file);
+  if (spec.run.slice(0, neon.run.length).join(",") !== neon.run.join(",")) {
+    pinErr(V2_ASTRA_TASKS.file + "'s first " + neon.run.length + " tasks do not match " + V2_NEON_TASKS.file);
+  }
+  for (const t of spec.run) {
+    if (base.strata?.[t] && spec.strata?.[t] !== base.strata[t]) {
+      pinErr(V2_ASTRA_TASKS.file + " stratum for " + t + " (" + spec.strata?.[t] + ") differs from " + V2_TASKS.file + " (" + base.strata[t] + ")");
     }
   }
   return spec;
@@ -379,7 +406,7 @@ export function taskSetForModel(week?: TaskSetRef | null, model: ModelKey = "opu
     }
     const dir = baseDir ?? week?.[WEEK_DIR_SYM];
     const file = isAbsolute(override.task_set_file) ? override.task_set_file : dir ? join(dir, override.task_set_file) : override.task_set_file;
-    const spec = loadTaskSetFile(file, repo, partsOf(model));
+    const spec = loadTaskSetFile(file, repo, partsOf(model), model);
     if (spec.id !== base.id) pinErr(file + ": model slice id is " + spec.id + ", not " + base.id);
     if (spec.harnessTaskSet !== base.harnessTaskSet) pinErr(file + ": model slice harness_task_set is " + spec.harnessTaskSet + ", not " + base.harnessTaskSet);
     if (spec.sha256 !== override.task_set_sha256) pinErr(file + ": sha256 " + spec.sha256 + " does not match week.json's " + override.task_set_sha256);
@@ -398,6 +425,9 @@ export function taskSetForModel(week?: TaskSetRef | null, model: ModelKey = "opu
   if (model === "neon" && base.id === "v2" && base.sha256 === V2_TASKS.sha256) {
     return pinnedV2NeonTaskSet(repo);
   }
+  if (model === "astra" && base.id === "v2" && base.sha256 === V2_TASKS.sha256) {
+    return pinnedV2AstraTaskSet(repo);
+  }
   return base;
 }
 
@@ -413,12 +443,14 @@ export function partTasks(run: string[], parts: number = S390.parts): string[][]
  *  all three arms interleaved, jobs 2 and 3 the candidate and stable. Each job's task and arm order is L1's seeded() from the
  *  week's seed. The pilot: its three tasks on every arm, in one job. */
 export function weekPlan(item: string, run: string[], pilot: string[], dropped: string[], seed: number, lookTasks?: number): PartPlan[] {
-  const m = modelOfItem(item), name = (p: string) => partNameOf(m, p), [c, s] = labelsOf(m);
+  const m = modelOfItem(item), name = (p: string) => partNameOf(m, p), arms = labelsOf(m), c = labelOf(m, "candidate"), s = labelOf(m, "stable");
   const part = (p: string, rects: { tasks: string[]; arms: string[]; attempts: number }[]): PartPlan => ({ name: name(p), prefix: prefixOf(item, name(p)), rects: seeded(rects, seed) });
-  if (isPilot(item)) return [part("pilot", [{ tasks: pilot, arms: labelsOf(m), attempts: 1 }])];
+  if (isPilot(item)) return [part("pilot", [{ tasks: pilot, arms, attempts: 1 }])];
   const k = partOf(item);
+  const pairArms = m === "astra" ? arms : [c, s];
+  const smokeArms = m === "astra" ? arms : [c];
   const counted = (p: string, tasks: string[]) => part(p, [
-    { tasks, arms: labelsOf(m), attempts: 1 }, { tasks, arms: [c!, s!], attempts: 1 }, { tasks, arms: [c!, s!], attempts: 1 },
+    { tasks, arms, attempts: 1 }, { tasks, arms: pairArms, attempts: 1 }, { tasks, arms: pairArms, attempts: 1 },
   ]);
   if (partsOf(m) === 1) {
     const half = lookTasks ?? Math.floor(run.length / 2);
@@ -426,13 +458,13 @@ export function weekPlan(item: string, run: string[], pilot: string[], dropped: 
     const second = run.slice(half).filter((t) => !dropped.includes(t));
     if (!first.length && !second.length) usage("part " + k + " holds no task");
     return [
-      part("smoke", [{ tasks: pilot, arms: [c!], attempts: 1 }]),
+      part("smoke", [{ tasks: pilot, arms: smokeArms, attempts: 1 }]),
       ...(first.length ? [counted("s390-1", first)] : []),
       ...(second.length ? [counted("s390-2", second)] : []),
     ];
   }
   const tasks = partTasks(run.filter((t) => !dropped.includes(t)), partsOf(m))[k - 1] ?? usage("part " + k + " holds no task");
-  return [...(k === 1 ? [part("smoke", [{ tasks: pilot, arms: [c!], attempts: 1 }])] : []), counted("s390-" + k, tasks)];
+  return [...(k === 1 ? [part("smoke", [{ tasks: pilot, arms: smokeArms, attempts: 1 }])] : []), counted("s390-" + k, tasks)];
 }
 export const sessionsOf = (p: PartPlan) => [...plannedCells(p).values()].reduce((a, b) => a + b, 0);
 export function partProjection(p: PartPlan) {
@@ -472,8 +504,8 @@ export function profileFor(item: string, week: WeekState | null, repo = REPO, ba
   const payloadPins = resolveModelMultiLangPins(baseTs, ts, ref, baseDir);
   return {
     items: { [item]: def },
-    armSpecs: Object.fromEntries(WEEKLY_ARM_NAMES.map((a, i) => [labelsOf(m)[i]!, specOf(m, a)])),
-    tars: WEEKLY_ARM_NAMES.map((a) => tarNameOf(m, a)),
+    armSpecs: Object.fromEntries(armNamesOf(m).map((a) => [labelOf(m, a), specOf(m, a)])),
+    tars: armNamesOf(m).map((a) => tarNameOf(m, a)),
     prepareRun: WEEKLY_PREPARE,
     proxyConfig: WEEKLY_PROXY_ROUTES,
     armManifests: WEEKLY.armManifests,
@@ -481,11 +513,12 @@ export function profileFor(item: string, week: WeekState | null, repo = REPO, ba
     ledgerPort: WEEKLY.ledgerPort,
     seed,
     concurrent: concurrentOf(item),
-    taskSetup: TASK_SETUP,
+    taskSetup: m === "astra" ? ASTRA_TASK_SETUP : TASK_SETUP,
+    ...(m === "astra" ? { vmSize: ASTRA_VM_SIZE } : {}),
     ...(payloadPins ? { payloadPins } : {}),
-    attempt2: { skip: () => null, owed: (runs) => owedReruns(runs, m === "sol" ? solEffortOf(week) : undefined) },
+    attempt2: { skip: () => null, owed: (runs) => owedReruns(runs, m === "sol" ? solEffortOf(week) : m === "astra" ? MODELS.astra.effort : undefined) },
     parts: (name, _frozen, inputs) => {
-      for (const dir of [PREREG, CHANGE1, ...(m === "sol" ? [CHANGE6] : []), ...(m === "neon" || ts.id === "v2" ? [CHANGE9] : []), ...(m === "neon" ? [CHANGE11] : [])]) for (const [f, d] of frontMatterDigests(readFileSync(join(repo, dir, "README.md"), "utf8"))) inputs[dir.split("/").pop() + "/" + f] = d;
+      for (const dir of [PREREG, CHANGE1, ...(m === "sol" || m === "astra" ? [CHANGE6] : []), ...(m === "neon" || m === "astra" || ts.id === "v2" ? [CHANGE9] : []), ...(m === "neon" ? [CHANGE11] : []), ...(m === "astra" ? [ASTRA_PREREG] : [])]) for (const [f, d] of frontMatterDigests(readFileSync(join(repo, dir, "README.md"), "utf8"))) inputs[dir.split("/").pop() + "/" + f] = d;
       if (week) {
         inputs["week:candidate"] = week.candidate; inputs["week:stable"] = week.stable; inputs["week:dropped"] = week.dropped.join(",") || "-";
       }
@@ -502,8 +535,8 @@ export function teardownProfileFor(item: string, planTaskSet?: string): Profile 
   const def: ItemDef = { capUsd: capOf(item), taskSet, cells: M.cells, allowanceUsd: M.allowanceUsd, model: M.id };
   return {
     items: { [item]: def },
-    armSpecs: Object.fromEntries(WEEKLY_ARM_NAMES.map((a, i) => [labelsOf(m)[i]!, specOf(m, a)])),
-    tars: WEEKLY_ARM_NAMES.map((a) => tarNameOf(m, a)),
+    armSpecs: Object.fromEntries(armNamesOf(m).map((a) => [labelOf(m, a), specOf(m, a)])),
+    tars: armNamesOf(m).map((a) => tarNameOf(m, a)),
     prepareRun: WEEKLY_PREPARE,
     proxyConfig: WEEKLY_PROXY_ROUTES,
     armManifests: WEEKLY.armManifests,
@@ -511,7 +544,8 @@ export function teardownProfileFor(item: string, planTaskSet?: string): Profile 
     ledgerPort: WEEKLY.ledgerPort,
     seed: 0,
     concurrent: concurrentOf(item),
-    taskSetup: TASK_SETUP,
+    taskSetup: m === "astra" ? ASTRA_TASK_SETUP : TASK_SETUP,
+    ...(m === "astra" ? { vmSize: ASTRA_VM_SIZE } : {}),
     attempt2: { skip: () => null, owed: (runs) => owedReruns(runs) },
     parts: () => usage("teardown profile cannot plan parts"),
   };
@@ -525,12 +559,14 @@ export function approve(path: string, item: string, capUsd: number, by: string) 
   if (!by.trim()) usage("weekly approve: --approved-by names who recorded the cap");
   if (toMicros(capUsd) !== toMicros(capOf(item))) usage("refused: " + item + "'s recorded cap is $" + capOf(item) + ", not $" + capUsd);
   if (readRows(path).length) usage("refused: " + path + " already holds rows; an item's ledger starts with its approval row");
-  const m = modelOfItem(item), wing = m === "sol" ? "Sol " : m === "neon" ? "Neon " : "";
+  const m = modelOfItem(item), wing = m === "sol" ? "Sol " : m === "neon" ? "Neon " : m === "astra" ? "Astra " : "";
   const pilotSource = m === "sol"
     ? "Sol's one-time pilot's $" + PILOTS.sol.capUsd + " cap (pre-run change 6)"
     : m === "neon"
       ? "Neon's one-time pilot's $" + PILOTS.neon.capUsd + " cap (OpenRouter google-vertex/global, pre-run change 11)"
-      : "the one-time pilot's $" + PILOTS.opus.capUsd + " cap (pre-run change 3)";
+      : m === "astra"
+        ? "Astra's one-time pilot's $" + PILOTS.astra.capUsd + " cap (Codex CLI 0.170.0 with model_catalog_gpt63.json)"
+        : "the one-time pilot's $" + PILOTS.opus.capUsd + " cap (pre-run change 3)";
   new Ledger(path, item).approve(capUsd, { approved_by: by, source: isPilot(item) ? "weekly stable number: " + pilotSource : "weekly stable number: " + wing + "part " + partOf(item) + "'s share of the week's $" + wingPaid(m) + " " + wing + "paid cap" });
   itemCheck(readRows(path), item, capOf(item));
 }
@@ -571,17 +607,34 @@ function itemProjection(item: string, rows: Row[], plan: { parts: PartPlan[]; fi
  *  weekly thread's own meter against the week stop ($645 Opus alone, $1,145 Opus+Neon, $1,020 Opus+Sol, $1,520 Opus+Sol+Neon). The other items
  *  of a closed model (Sol after its build failed before ./setup, pre-run change 7) count only what they spent, since none of
  *  their parts will run. A relaunch is never refused on money: an overshoot prints OVERSHOOT for the Captain and the relaunch
- *  salvages first. */
-export function guard(item: string, ledgers: Record<string, Row[]>, plans: Record<string, { parts: PartPlan[]; finished: string[] }>, meterUsd: number, relaunching?: string, models: readonly ModelKey[] = ["opus"], closed: readonly ModelKey[] = []) {
+ *  salvages first. Astra's own items also answer to Wing 1's $406 hard cap, which counts each Astra item at its full ledger
+ *  authorization and Astra's meter (its own when given, else the whole thread's). A launch over it is refused; a relaunch
+ *  over it salvages first and is refused before any VM boots (strict, run from the relaunch's beforeBoot). */
+export function guard(item: string, ledgers: Record<string, Row[]>, plans: Record<string, { parts: PartPlan[]; finished: string[] }>, meterUsd: number, relaunching?: string, models: readonly ModelKey[] = ["opus"], closed: readonly ModelKey[] = [], astra: { meterUsd?: number; strict?: boolean; weekBase?: string } = {}) {
   const why: string[] = [], usd = (m: number) => "$" + fromMicros(m).toFixed(2), week = !isPilot(item), stop = weekStop(models);
   if (week && !models.includes(modelOfItem(item))) usage("refused: " + item + " is " + modelOfItem(item) + "'s, and this week runs " + models.join(" and "));
-  const items = week ? partItems(baseOf(item), models) : [item];
+  const astraPilotBound = item === ASTRA_PILOT.item && astra.weekBase !== undefined;
+  const items = week ? partItems(baseOf(item), models) : astraPilotBound ? [item, ...partItems(astra.weekBase!, ["astra"])] : [item];
   const all = items.map((i) => itemProjection(i, ledgers[i] ?? [], plans[i] ?? usage("the guard has no plan for " + i), i === item ? relaunching : undefined, i !== item && closed.includes(modelOfItem(i))));
-  const own = all.find((x) => x.item === item)!, sum = all.reduce((x, i) => x + i.counted, 0) + (week ? toMicros(meterUsd) : 0);
+  const own = all.find((x) => x.item === item)!;
+  const astraWeek = week && models.includes("astra"), astraPilotRows = ledgers[ASTRA_PILOT.item] ?? [];
+  const astraPilotTotals = (astraWeek || astraPilotBound) && astraPilotRows.length ? totals(astraPilotRows, ASTRA_PILOT.item) : null;
+  const astraPilotCounted = !astraWeek && !astraPilotBound ? 0 : astraPilotTotals ? (astraPilotTotals.done ? astraPilotTotals.settled : Math.max(astraPilotTotals.settled + astraPilotTotals.open, astraPilotTotals.cap)) : toMicros(ASTRA_PILOT.capUsd);
+  const astraStopBonus = astraWeek ? ASTRA_PILOT.capUsd : 0;
+  const sum = all.reduce((x, i) => x + i.counted, 0) + astraPilotCounted + (week ? toMicros(meterUsd) : 0);
   if (own.done) why.push(item + " is marked done; a done item never launches again");
   const money: string[] = [];
   if (own.total > own.cap) money.push(item + "'s projection " + usd(own.total) + " passes its cap " + usd(own.cap));
-  if (week && sum > toMicros(stop)) money.push("all-in " + usd(sum) + ", every part with the weekly thread's meter, passes the $" + stop + " week stop");
+  const astraMoney: string[] = [];
+  if ((astraWeek && modelOfItem(item) === "astra") || astraPilotBound) {
+    const astraAuthorized = all.filter((x) => modelOfItem(x.item) === "astra" && !isPilot(x.item)).reduce((x, i) => x + (i.done || i.closed ? i.counted : Math.max(i.counted, i.cap)), 0);
+    const astraMeter = Math.max(toMicros(WEEK_CAPS.astra.meter), toMicros(astra.meterUsd ?? meterUsd));
+    const astraAllIn = astraAuthorized + astraPilotCounted + astraMeter, astraCap = wingPaid("astra") + ASTRA_PILOT.capUsd + WEEK_CAPS.astra.meter;
+    if (astraAllIn > toMicros(astraCap)) astraMoney.push("Astra all-in " + usd(astraAllIn) + " (the weekly item's ledger authorization, the standalone pilot and " + (astra.meterUsd === undefined ? "the whole weekly thread's meter; set WEEKLY_ASTRA_METER to Astra's own meter in a mixed week" : "Astra's own meter") + ") passes Wing 1's $" + astraCap + " hard cap");
+  }
+  if (week && sum > toMicros(stop + astraStopBonus)) money.push("all-in " + usd(sum) + ", every part with the weekly thread's meter, passes the $" + (stop + astraStopBonus) + " week stop");
+  if (relaunching && !astra.strict) money.push(...astraMoney);
+  else why.push(...astraMoney);
   if (!relaunching) why.push(...money);
   const over = !why.length && money.length ? ["  relaunch of " + relaunching + " runs anyway, salvage first; report to the Captain at once: " + money.join("; ")] : [];
   const lines = ["WEEKLY_LAUNCH " + (why.length ? "REFUSE" : over.length ? "OVERSHOOT" : "PASS") + " " + item + ": " + usd(own.total) + " of cap " + usd(own.cap) + " (" + own.left + " parts to run)" + (week ? "; all-in " + usd(sum) + " of $" + stop : ""), ...over,

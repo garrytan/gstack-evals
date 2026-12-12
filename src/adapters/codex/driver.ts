@@ -82,20 +82,57 @@ export const ASYNC_QUESTION = "request_user_input_async";
 /** Codex's own question tool, which Codex answers itself on every model ("request_user_input is unavailable in Default mode"); its questions are recorded unanswered. */
 export const SYNC_QUESTION = "request_user_input";
 
-/** The models codex 0.166.0 offers ASYNC_QUESTION, read from the tool names in the first request body the pinned binary sends to a recording server for each CATALOG_EFFORT model, particle-1 and DeepSeek V4.1 Flash; every other model gets only SYNC_QUESTION. */
-export const ASYNC_QUESTION_MODELS: ReadonlySet<string> = new Set(["gpt-6-astra", "gpt-6-luna", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.1-terra"]);
+/** Model slug absent from pinned Codex CLI 0.170.0's built-in catalog that requires model_catalog_json to retain GPT-6 Code Mode. */
+export const GPT63_ASTRA_MODEL = "gpt-6.3-astra";
+
+/** SHA-256 of the verified model_catalog_gpt63.json generated from codex 0.170.0's `codex debug models` by cloning gpt-6.2-astra to gpt-6.3-astra. */
+export const GPT63_ASTRA_CATALOG_SHA256 = "a64e3645672373de2b318cabd492e605465144df07086d5a1a305e5c1d187c79";
+
+/** Baked model catalog path in docker/trial.Dockerfile (Lane A, review-units, and skill-eval). */
+export const GPT63_ASTRA_TRIAL_CATALOG_PATH = "/opt/codex-0.170.0/model_catalog_gpt63.json";
+
+/** The pinned Codex 0.170.0 binary in docker/trial.Dockerfile, which reads GPT63_ASTRA_TRIAL_CATALOG_PATH. */
+export const GPT63_ASTRA_TRIAL_CODEX_BIN = "/opt/codex-0.170.0/bin/codex";
+
+/** The Codex CLI version GPT63_ASTRA_TRIAL_CODEX_BIN runs. */
+export const GPT63_ASTRA_CODEX_VERSION = "0.170.0";
+
+/** Baked model catalog path in Lane B Codex task/arm images (lanes/weekly-stable/astra-task-setup.Dockerfile and codex.Dockerfile). */
+export const GPT63_ASTRA_LANEB_CATALOG_PATH = "/opt/laneb/codex/model_catalog_gpt63.json";
+
+/** Codex CLI config key overriding the built-in model catalog JSON file. */
+export const MODEL_CATALOG_JSON_KEY = "model_catalog_json";
+
+const modelSlug = (model: string): string => model.slice(model.lastIndexOf("/") + 1);
+
+/** Whether a model slug needs the baked model_catalog_gpt63.json override on Codex CLI 0.170.0 to retain GPT-6 Code Mode. */
+export const needsGpt63AstraCatalog = (model: string): boolean => modelSlug(model) === GPT63_ASTRA_MODEL;
+
+/** Default baked catalog path for a model/bin pair when bin names a pinned Codex 0.170.0 installation, or null otherwise. */
+export function defaultCodexCatalogPath(model: string, bin?: string): string | null {
+  if (!needsGpt63AstraCatalog(model)) return null;
+  if (bin && bin.startsWith("/opt/laneb/codex/")) return GPT63_ASTRA_LANEB_CATALOG_PATH;
+  if (bin && bin.startsWith("/opt/codex-0.170.0/")) return GPT63_ASTRA_TRIAL_CATALOG_PATH;
+  return null;
+}
+
+/** The models codex 0.166.0 (and gpt-6.3-astra under the verified 0.170.0 catalog override) offers ASYNC_QUESTION; every other model gets only SYNC_QUESTION. */
+export const ASYNC_QUESTION_MODELS: ReadonlySet<string> = new Set([
+  "gpt-6-astra", "gpt-6.3-astra", "gpt-6-luna", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.1-terra",
+]);
 
 /** Whether the pinned CLI offers a model ASYNC_QUESTION, by its slug or the slug after a provider prefix, as catalogEffort matches it. */
-export const offersAsyncQuestion = (model: string): boolean => ASYNC_QUESTION_MODELS.has(model) || ASYNC_QUESTION_MODELS.has(model.slice(model.lastIndexOf("/") + 1));
+export const offersAsyncQuestion = (model: string): boolean => ASYNC_QUESTION_MODELS.has(model) || ASYNC_QUESTION_MODELS.has(modelSlug(model));
 
-/** default_reasoning_level of each listed model in codex 0.166.0's own catalog (codex debug models; docker/host-cli.json's pin). */
+/** default_reasoning_level of each listed model in codex 0.166.0's own catalog (plus gpt-6.3-astra from the verified 0.170.0 catalog override). */
 export const CATALOG_EFFORT: Readonly<Record<string, string>> = {
-  "gpt-6-astra": "low", "gpt-6.1-sol": "low", "gpt-6.1-terra": "low", "gpt-6-sol": "medium", "gpt-6-luna": "medium",
+  "gpt-6-astra": "low", "gpt-6.3-astra": "low", "gpt-6.1-sol": "low", "gpt-6.1-terra": "low",
+  "gpt-6-sol": "medium", "gpt-6-luna": "medium",
   "gpt-5.6-sol": "low", "gpt-5.6-terra": "medium", "gpt-5.6-luna": "medium", "gpt-5.5": "medium",
 };
 
 /** The effort the pinned catalog gives a model, by its slug or, as Codex matches it, by the slug after a provider prefix ("openai/"); null for a model the catalog lacks, for which Codex sends no effort. */
-export const catalogEffort = (model: string): string | null => CATALOG_EFFORT[model] ?? CATALOG_EFFORT[model.slice(model.lastIndexOf("/") + 1)] ?? null;
+export const catalogEffort = (model: string): string | null => CATALOG_EFFORT[model] ?? CATALOG_EFFORT[modelSlug(model)] ?? null;
 
 export interface CodexOptions {
   model: string;
@@ -118,6 +155,8 @@ export interface CodexOptions {
   freeform?: (persona: string, question: string) => Promise<PersonaAnswer>;
   /** More -c settings after the adapter's own, as TOML scalars; one that names an adapter setting is refused. */
   settings?: Record<string, string | number | boolean>;
+  /** Absolute path to a model_catalog_json file in the agent's environment (auto-defaulted for gpt-6.3-astra when omitted). */
+  modelCatalogJson?: string;
   /** Pass --dangerously-bypass-hook-trust, so hooks in $CODEX_HOME/hooks.json run without Codex's trust prompt; recorded in init.json. */
   hookTrust?: boolean;
   /** The Codex CLI to run in the agent's environment, when a run pins one beside the image's default; unset, CODEX_BIN. Recorded in init.json. */
@@ -161,12 +200,70 @@ export function codexConfig(o: Pick<CodexOptions, "provider" | "proxy">): Record
   };
 }
 
+function validateCatalogPath(raw: unknown): string {
+  if (typeof raw !== "string" || !raw.startsWith("/") || raw.length < 2 || /[\r\n\0]/.test(raw)) {
+    throw new Error("E_INTERNAL: model_catalog_json must be a single-line absolute path in the agent environment");
+  }
+  return raw;
+}
+
+/** Resolves extra -c settings for a Codex invocation, validating explicit model_catalog_json and defaulting gpt-6.3-astra to the baked catalog path so it never silently drops GPT-6 Code Mode. */
+export function resolveCodexSettings(o: Pick<CodexOptions, "model" | "bin" | "settings" | "modelCatalogJson">): Record<string, string | number | boolean> {
+  if (o.modelCatalogJson !== undefined && o.settings && MODEL_CATALOG_JSON_KEY in o.settings) {
+    throw new Error("E_INTERNAL: pass modelCatalogJson or settings.model_catalog_json, not both");
+  }
+  const out: Record<string, string | number | boolean> = { ...(o.settings ?? {}) };
+  if (o.modelCatalogJson !== undefined) {
+    out[MODEL_CATALOG_JSON_KEY] = validateCatalogPath(o.modelCatalogJson);
+  } else if (MODEL_CATALOG_JSON_KEY in out) {
+    out[MODEL_CATALOG_JSON_KEY] = validateCatalogPath(out[MODEL_CATALOG_JSON_KEY]);
+  } else if (needsGpt63AstraCatalog(o.model)) {
+    const baked = defaultCodexCatalogPath(o.model, o.bin);
+    if (!baked) {
+      throw new Error("E_USAGE: " + o.model + " requires Codex 0.170.0 (--codex-bin /opt/codex-0.170.0/bin/codex or /opt/laneb/codex/bin/codex) or an explicit model_catalog_json setting");
+    }
+    out[MODEL_CATALOG_JSON_KEY] = baked;
+  }
+  return out;
+}
+
+/** Validates the bytes of a model_catalog_json file read from the agent environment before codex exec starts. */
+export function verifyCodexCatalogJson(raw: Buffer, model: string, catalogPath: string): { ok: true; sha256: string } | { ok: false; sha256: string | null; reason: string } {
+  const digest = createHash("sha256").update(raw).digest("hex");
+  let parsed: { models?: unknown };
+  try {
+    parsed = JSON.parse(raw.toString("utf8")) as { models?: unknown };
+  } catch {
+    return { ok: false, sha256: digest, reason: "model_catalog_json at " + catalogPath + " is not valid JSON" };
+  }
+  if (!parsed || !Array.isArray(parsed.models)) {
+    return { ok: false, sha256: digest, reason: "model_catalog_json at " + catalogPath + " has no models array" };
+  }
+  const slug = modelSlug(model);
+  if (slug) {
+    const entry = (parsed.models as Record<string, unknown>[]).find((m) => m && typeof m === "object" && m.slug === slug);
+    if (!entry) {
+      return { ok: false, sha256: digest, reason: "model_catalog_json at " + catalogPath + " has no entry for " + slug };
+    }
+    if (needsGpt63AstraCatalog(model)) {
+      if (entry.apply_patch_tool_type !== "freeform" || entry.shell_type !== "unified_exec") {
+        return { ok: false, sha256: digest, reason: "model_catalog_json at " + catalogPath + " does not enable GPT-6 Code Mode (freeform apply_patch + unified_exec) for " + slug };
+      }
+      if ((catalogPath === GPT63_ASTRA_TRIAL_CATALOG_PATH || catalogPath === GPT63_ASTRA_LANEB_CATALOG_PATH) && digest !== GPT63_ASTRA_CATALOG_SHA256) {
+        return { ok: false, sha256: digest, reason: "baked model_catalog_json at " + catalogPath + " has sha256 " + digest + ", not pinned " + GPT63_ASTRA_CATALOG_SHA256 };
+      }
+    }
+  }
+  return { ok: true, sha256: digest };
+}
+
 /** The argv after the CLI's name: the session's first exec, or with thread a resume of it; the message follows on stdin. */
-export function codexArgs(o: Pick<CodexOptions, "model" | "provider" | "proxy" | "effort" | "settings" | "hookTrust">, thread: string | null = null): string[] {
+export function codexArgs(o: Pick<CodexOptions, "model" | "provider" | "proxy" | "effort" | "settings" | "hookTrust" | "bin" | "modelCatalogJson">, thread: string | null = null): string[] {
   const own = { ...codexConfig(o), ...(o.effort === null ? {} : { model_reasoning_effort: o.effort }) };
-  const clash = Object.keys(o.settings ?? {}).filter((k) => k in own || k === "model_reasoning_effort");
+  const resolved = resolveCodexSettings(o);
+  const clash = Object.keys(resolved).filter((k) => k in own || k === "model_reasoning_effort");
   if (clash.length) throw new Error("E_INTERNAL: extra Codex settings may not replace the adapter's own: " + clash.join(", "));
-  const settings = Object.entries({ ...own, ...o.settings }).flatMap(([k, v]) => ["-c", k + "=" + JSON.stringify(v)]);
+  const settings = Object.entries({ ...own, ...resolved }).flatMap(([k, v]) => ["-c", k + "=" + JSON.stringify(v)]);
   return ["exec", "--json", "--strict-config", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox", ...(o.hookTrust ? ["--dangerously-bypass-hook-trust"] : []), "--color", "never", "-m", o.model, ...settings, ...(thread ? ["resume", thread] : []), "-"];
 }
 
@@ -258,13 +355,49 @@ export const readRollout = async (session: AgentSession, thread: string, ms = RO
 export const ROLLOUT_PATH = /^sessions\/\d{4}\/\d{2}\/\d{2}\/rollout-[A-Za-z0-9_.:-]+\.jsonl$/;
 
 /** The host facts init.json records, read in the agent's session before the first exec. */
-export async function hostFacts(session: AgentSession, o: Pick<CodexOptions, "bin" | "switches">): Promise<{ codex_version: string | null; hooks_json_sha256: string | null; switches: Record<string, string | null> | null }> {
+export async function hostFacts(
+  session: AgentSession,
+  o: Pick<CodexOptions, "bin" | "switches"> & Partial<Pick<CodexOptions, "model" | "settings" | "modelCatalogJson">>,
+): Promise<{
+  codex_version: string | null;
+  hooks_json_sha256: string | null;
+  switches: Record<string, string | null> | null;
+  model_catalog_json: string | null;
+  model_catalog_sha256: string | null;
+  model_catalog_error: string | null;
+}> {
   const line = (r: { code: number | null; out: Buffer } | null) => (r && r.code === 0 ? r.out.toString("utf8").trim() || null : null);
   const version = line(await sessionRead(session, [o.bin ?? CODEX_BIN, "--version"], ROLLOUT_READ_MS, 4096));
   const hooks = await sessionRead(session, ["sh", "-c", 'f="${CODEX_HOME:-$HOME/.codex}/hooks.json"; if [ -f "$f" ] && [ ! -h "$f" ]; then cat -- "$f"; elif [ -e "$f" ] || [ -h "$f" ]; then exit 1; else exit 3; fi']);
   const switches: Record<string, string | null> = {};
   for (const key of o.switches?.keys ?? []) switches[key] = line(await sessionRead(session, [o.switches!.bin, "get", key], ROLLOUT_READ_MS, 4096));
-  return { codex_version: version, hooks_json_sha256: hooks?.code === 0 ? createHash("sha256").update(hooks.out).digest("hex") : null, switches: o.switches ? switches : null };
+  const resolved = o.model ? resolveCodexSettings({ model: o.model, bin: o.bin, settings: o.settings, modelCatalogJson: o.modelCatalogJson }) : (o.settings ?? {});
+  const catalogPath = typeof resolved[MODEL_CATALOG_JSON_KEY] === "string" ? (resolved[MODEL_CATALOG_JSON_KEY] as string) : (o.modelCatalogJson ?? null);
+  let model_catalog_sha256: string | null = null;
+  let model_catalog_error: string | null = null;
+  if (catalogPath !== null) {
+    const baked0170 = catalogPath === GPT63_ASTRA_TRIAL_CATALOG_PATH || catalogPath === GPT63_ASTRA_LANEB_CATALOG_PATH;
+    if (baked0170 && (!version || !/\b0\.170\.0\b/.test(version))) {
+      model_catalog_error = "baked 0.170.0 model_catalog_json at " + catalogPath + " requires codex-cli 0.170.0, got " + JSON.stringify(version);
+    } else {
+      const cat = await sessionRead(session, ["sh", "-c", 'f="$1"; [ -f "$f" ] && [ ! -h "$f" ] && cat -- "$f"', "sh", catalogPath], ROLLOUT_READ_MS, 16 * 1024 * 1024);
+      if (!cat || cat.code !== 0 || !cat.out.length) {
+        model_catalog_error = "model_catalog_json missing or unreadable in agent session: " + catalogPath;
+      } else {
+        const check = verifyCodexCatalogJson(cat.out, o.model ?? "", catalogPath);
+        model_catalog_sha256 = check.sha256;
+        if (!check.ok) model_catalog_error = check.reason;
+      }
+    }
+  }
+  return {
+    codex_version: version,
+    hooks_json_sha256: hooks?.code === 0 ? createHash("sha256").update(hooks.out).digest("hex") : null,
+    switches: o.switches ? switches : null,
+    model_catalog_json: catalogPath,
+    model_catalog_sha256,
+    model_catalog_error,
+  };
 }
 
 /** Copies every regular rollout file under the session's $CODEX_HOME/sessions to out at its path under sessions/; returns the paths copied and a line for each that failed. */
@@ -320,16 +453,22 @@ export function codexDriver(o: CodexOptions): CodexDriver {
       let left = timeoutMs;
       let message = task.prompt;
       let termination: Termination = { kind: "completed" };
+      const resolvedSettings = resolveCodexSettings(o);
       const host = await hostFacts(session, o);
       const offeringRecorder = o.offering ? new OfferingRecorder(o.offering, join(o.out, OFFERING_TELEMETRY_FILE)) : null;
       const toolTraceWriter = o.artifacts ? new BoundedJsonlWriter(join(o.out, "tool-trace.jsonl"), o.artifacts) : null;
       let turnsExecuted = 0;
       let rollouts: { copied: string[]; failed: string[] } | null = null;
       const records = () => {
-        writeFileSync(join(o.out, "init.json"), JSON.stringify({ model: o.model, provider: o.provider, reasoning_effort: o.effort, hook_trust: o.hookTrust === true, bin: o.bin ?? CODEX_BIN, codex_version: host.codex_version, hooks_json_sha256: host.hooks_json_sha256, switches: host.switches, gstack: o.arm?.gstack ?? null, arm_tree_sha256: o.arm?.tree_sha256 ?? null, prompt_input_sha256: o.arm?.prompt_input_sha256 ?? null, settings: o.settings ?? {}, thread_id: thread, argv: first, resume_argv: resumes, rollouts }, null, 2) + "\n");
+        writeFileSync(join(o.out, "init.json"), JSON.stringify({ model: o.model, provider: o.provider, reasoning_effort: o.effort, hook_trust: o.hookTrust === true, bin: o.bin ?? CODEX_BIN, codex_version: host.codex_version, hooks_json_sha256: host.hooks_json_sha256, switches: host.switches, gstack: o.arm?.gstack ?? null, arm_tree_sha256: o.arm?.tree_sha256 ?? null, prompt_input_sha256: o.arm?.prompt_input_sha256 ?? null, settings: resolvedSettings, ...(host.model_catalog_json ? { model_catalog_json: host.model_catalog_json, model_catalog_sha256: host.model_catalog_sha256, ...(host.model_catalog_error ? { model_catalog_error: host.model_catalog_error } : {}) } : {}), thread_id: thread, argv: first, resume_argv: resumes, rollouts }, null, 2) + "\n");
         writeFileSync(join(o.out, "questions.json"), JSON.stringify(questions, null, 2) + "\n");
       };
-      for (let turn = 1; ; turn++) {
+      if (host.model_catalog_error) {
+        appendFileSync(stderrLog, "adapter: infra failure, not the arm's: " + host.model_catalog_error + "\n");
+        termination = { kind: "missing", code: "E_INFRA_FAILURE" };
+        records();
+      }
+      for (let turn = 1; termination.kind === "completed"; turn++) {
         if (left <= 0) {
           termination = { kind: "timeout" };
           break;

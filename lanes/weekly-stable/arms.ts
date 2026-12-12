@@ -12,7 +12,7 @@ import { normalizePromptInput, skillsListed } from "../codex-hooks/r/arms.ts";
 import { TAR_ARGS } from "../delivery-route/arms.ts";
 import { settingsHooks } from "../delivery-route/b1d.ts";
 import { sha256 } from "../delivery-route/pins.ts";
-import { CODEX, CX_NONE_TAR_SHA256, GSTACK, GSTACK_ARMS, labelOf, NONE_TAR_SHA256, REPO, specOf, tarNameOf, WEEKLY, WEEKLY_ARM_NAMES, type GstackArm, type ModelKey, type WeeklyArm } from "./pins.ts";
+import { armNamesOf, CODEX, CX_NONE_TAR_SHA256, GSTACK, GSTACK_ARMS, isCodexModel, labelOf, NONE_TAR_SHA256, REPO, specOf, tarNameOf, WEEKLY, WEEKLY_ARM_NAMES, type GstackArm, type ModelKey, type WeeklyArm } from "./pins.ts";
 
 const pinErr = (m: string): never => { throw new Error("E_WEEKLY_PIN " + m); };
 export const ARMS_DIR = () => process.env[WEEKLY.armsDirEnv] ?? join(process.env.HOME ?? "", ".capy/work/weekly/arms");
@@ -92,6 +92,8 @@ export function codexManifestOf(out: string, a: GstackArm, sha: string) {
   const label = labelOf("sol", a), f = (ext: string) => join(out, label + ext), fetch = JSON.parse(readFileSync(f(".fetch-pin.json"), "utf8")) as FetchPin;
   if (fetch.sha !== sha || fetch.head !== sha) pinErr(label + ".fetch-pin.json is not " + sha);
   const list = readFileSync(f(".files.tsv"), "utf8"), pi = readFileSync(f(".prompt-input.json"), "utf8"), rows = list.split("\n").filter(Boolean).map((l) => l.split("\t"));
+  const astraPiPath = f(".astra-prompt-input.json");
+  const astraPi = existsSync(astraPiPath) ? readFileSync(astraPiPath, "utf8") : null;
   return {
     arm: label, base_arm: a, host: "codex", cli: "codex-cli " + CODEX.version, spec: specOf("sol", a), typed: false, session_kind: "unattended", hook_trust: true,
     gstack: { repo: GSTACK.repo, sha, version: fetch.version, setup: GSTACK.codexSetup, git_archive_sha256: fetch.git_archive_sha256, fetch: fetch.method, rev_list_all: fetch.rev_list_all, remotes: fetch.remotes },
@@ -101,6 +103,7 @@ export function codexManifestOf(out: string, a: GstackArm, sha: string) {
     tree: { files: rows.filter((r) => r[0] === "f").length, symlinks: rows.filter((r) => r[0] === "l").length, dirs: rows.filter((r) => r[0] === "d").length, digest: sha256(list) },
     inventory_sha256: sha256(list),
     prompt_input: { sha256: sha256(normalizePromptInput(pi)), skills: skillsListed(pi).skills, prove_it_line: null, agents_md: false },
+    ...(astraPi !== null ? { astra_prompt_input: { sha256: sha256(normalizePromptInput(astraPi)), skills: skillsListed(astraPi).skills, prove_it_line: null, agents_md: false } } : {}),
   };
 }
 const sha256File = (p: string) => (spawnSync("sha256sum", [p], { encoding: "utf8" }).stdout ?? "").split(" ")[0] ?? "";
@@ -128,11 +131,14 @@ export function skillRoutingOf(model: ModelKey, manifests = manifestDir()): Reco
 
 /** Writes every arm's manifest for a model. Opus and Neon share Claude Code's manifests (none copied from B1, gstack arms
  *  from their built trees). Sol: cx-none copied from B2, cx-candidate and cx-stable from build-codex.sh's outputs. */
+export const gstackArmsOf = (model: ModelKey): readonly GstackArm[] =>
+  armNamesOf(model).filter((a): a is GstackArm => a !== "none");
+
 export function writeManifests(out: string, shas: Record<GstackArm, string>, model: ModelKey = "opus"): string[] {
   mkdirSync(manifestDir(), { recursive: true });
-  if (model === "sol") {
+  if (isCodexModel(model)) {
     cpSync(B2_CX_NONE(), join(manifestDir(), "cx-none.json"));
-    return GSTACK_ARMS.map((a) => {
+    return gstackArmsOf(model).map((a) => {
       const m = codexManifestOf(out, a, shas[a]);
       writeFileSync(join(manifestDir(), m.arm + ".json"), JSON.stringify(m, null, 2) + "\n");
       return m.arm + " manifest: gstack " + shas[a].slice(0, 12) + ", files " + m.tree.files + ", tar " + m.tar.sha256;
@@ -162,7 +168,7 @@ export function noneArchiveProblem(dir: string, want: string = NONE_TAR_SHA256, 
 }
 /** Sol's arms (pre-run change 6): cx-none's manifest B2's byte for byte at B2's tar digest, and its archive at that digest;
  *  each Codex gstack arm's tar.gz unpacking to its manifest's tar, at the week's sha, with its home's checks passing. */
-function codexArmsCheck(out: string, shas: Record<GstackArm, string>): { pass: boolean; lines: string[] } {
+function codexArmsCheck(out: string, shas: Record<GstackArm, string>, model: "sol" | "astra" = "sol"): { pass: boolean; lines: string[] } {
   const lines: string[] = [], problems: string[] = [], m = (l: string) => join(manifestDir(), l + ".json");
   if (!existsSync(m("cx-none")) || !readFileSync(m("cx-none")).equals(readFileSync(B2_CX_NONE()))) problems.push(WEEKLY.armManifests + "/cx-none.json is not arms/manifests/b2/cx-none.json byte for byte");
   else if (JSON.parse(readFileSync(m("cx-none"), "utf8")).tar?.sha256 !== CX_NONE_TAR_SHA256) problems.push("cx-none's manifest does not pin B2's tar " + CX_NONE_TAR_SHA256);
@@ -170,7 +176,8 @@ function codexArmsCheck(out: string, shas: Record<GstackArm, string>): { pass: b
   const none = noneArchiveProblem(out, CX_NONE_TAR_SHA256, "cx-none");
   if (none) problems.push("cx-none: " + none);
   else lines.push("cx-none: the archive the run stages unpacks to tar " + CX_NONE_TAR_SHA256);
-  for (const a of GSTACK_ARMS) {
+  const requiredArms = gstackArmsOf(model);
+  for (const a of requiredArms) {
     const l = labelOf("sol", a);
     if (!existsSync(m(l))) { problems.push("no manifest " + m(l)); continue; }
     const want = JSON.parse(readFileSync(m(l), "utf8")), gz = join(out, l + ".tar.gz");
@@ -183,18 +190,20 @@ function codexArmsCheck(out: string, shas: Record<GstackArm, string>): { pass: b
     else lines.push(l + ": tar.gz " + want.tar_gz_sha256 + " unpacks to the manifest's tar " + want.tar.sha256);
     const tree = join(out, "trees", l);
     if (!existsSync(tree)) { problems.push(l + ": no tree at " + tree); continue; }
-    const p = codexTreeProblems(tree, shas[a], readTsv(join(out, l + ".switches.tsv")), want.prompt_input?.skills ?? []);
+    const promptRec = model === "astra" ? want.astra_prompt_input : want.prompt_input;
+    if (model === "astra" && !promptRec?.sha256) problems.push(l + ": manifest is missing astra_prompt_input capture for gpt-6.3-astra");
+    const p = codexTreeProblems(tree, shas[a], readTsv(join(out, l + ".switches.tsv")), promptRec?.skills ?? []);
     problems.push(...p.map((x) => l + ": " + x));
-    if (!p.length) lines.push(l + ": gstack " + shas[a].slice(0, 12) + " (" + want.gstack.version + "), one commit, no remote, Codex " + CODEX.version + " lists " + want.prompt_input.skills.length + " skills, the seeded user, telemetry off, auto_escalate off, skill_routing " + want.switches.skill_routing);
+    if (!p.length && (model !== "astra" || promptRec?.sha256)) lines.push(l + ": gstack " + shas[a].slice(0, 12) + " (" + want.gstack.version + "), one commit, no remote, Codex " + CODEX.version + " lists " + (promptRec?.skills?.length ?? 0) + " skills, the seeded user, telemetry off, auto_escalate off, skill_routing " + want.switches.skill_routing);
   }
-  if (shas.candidate === shas.stable) problems.push("candidate and stable are the same sha " + shas.stable);
+  if (requiredArms.includes("stable") && shas.candidate === shas.stable) problems.push("candidate and stable are the same sha " + shas.stable);
   for (const p of problems) lines.push("PROBLEM " + p);
   return { pass: !problems.length, lines };
 }
 /** A model's arms check. Opus and Neon share Claude Code's manifests and tars (none's manifest B1's byte for byte, each
- *  gstack arm's tar.gz unpacking to its manifest's tar at the week's sha with its tree's checks passing). Sol: codexArmsCheck. */
+ *  gstack arm's tar.gz unpacking to its manifest's tar at the week's sha with its tree's checks passing). Sol/Astra: codexArmsCheck. */
 export function armsCheck(out: string, shas: Record<GstackArm, string>, model: ModelKey = "opus"): { pass: boolean; lines: string[] } {
-  if (model === "sol") return codexArmsCheck(out, shas);
+  if (isCodexModel(model)) return codexArmsCheck(out, shas, model);
   const lines: string[] = [], problems: string[] = [], m = (a: string) => join(manifestDir(), a + ".json");
   if (!existsSync(m("none")) || !readFileSync(m("none")).equals(readFileSync(B1_NONE()))) problems.push(WEEKLY.armManifests + "/none.json is not arms/manifests/b1/none.json byte for byte");
   else if (JSON.parse(readFileSync(m("none"), "utf8")).tar?.sha256 !== NONE_TAR_SHA256) problems.push("none's manifest does not pin B1's tar " + NONE_TAR_SHA256);
@@ -271,6 +280,13 @@ export function contaminationSearch(tree: string, ids: string[]): { hits: Record
 }
 /** The trees a model's gstack arms built (step 2), each searched whole: Opus and Neon share ~/.claude and ~/.gstack,
  *  Sol uses ~/gstack, ~/.codex and ~/.gstack. */
-export const treesOf = (out: string, model: ModelKey) => GSTACK_ARMS.map((a) => ({ label: tarNameOf(model, a), dir: join(out, "trees", tarNameOf(model, a)) }));
+export const treesOf = (out: string, model: ModelKey) => gstackArmsOf(model).map((a) => ({ label: tarNameOf(model, a), dir: join(out, "trees", tarNameOf(model, a)) }));
 /** The tar digest each of a model's arm labels ran, from this week's manifests. */
-export const tarShasOf = (model: ModelKey): Record<WeeklyArm, string> => Object.fromEntries(WEEKLY_ARM_NAMES.map((a) => [a, JSON.parse(readFileSync(join(manifestDir(), tarNameOf(model, a) + ".json"), "utf8")).tar.sha256])) as Record<WeeklyArm, string>;
+export const tarShasOf = (model: ModelKey): Record<WeeklyArm, string> => {
+  const active = new Set<WeeklyArm>(armNamesOf(model));
+  return Object.fromEntries(WEEKLY_ARM_NAMES.map((a) => {
+    const p = join(manifestDir(), tarNameOf(model, a) + ".json");
+    if (!active.has(a) && !existsSync(p)) return [a, ""];
+    return [a, JSON.parse(readFileSync(p, "utf8")).tar.sha256];
+  })) as Record<WeeklyArm, string>;
+};

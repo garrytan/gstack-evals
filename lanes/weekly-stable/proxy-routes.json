@@ -29,6 +29,9 @@
     },
     "google/gemini-4-neon-20261118": {
       "route": "openrouter"
+    },
+    "gpt-6.3-astra": {
+      "route": "openai"
     }
   }
 }

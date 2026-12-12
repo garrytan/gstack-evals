@@ -14,13 +14,13 @@ import { codexArgs, codexEnv } from "../../src/adapters/codex/driver.ts";
 import { CODEX_BIN, CODEX_HOME, HOSTS, QUESTION_REPLY, sha256 } from "../test-first/pins.ts";
 import { PROXY_SLOT } from "../test-first/prepare-run.ts";
 import { runPreflightSelftest, type PreflightProvider, type SelftestReport, type SelftestRunner } from "../../src/rig/preflight-gate.ts";
-import { armOfLabel, CODEX, MODEL_KEYS, MODELS, REPO, WEEKLY, WEEKLY_CLAUDE_AGENT, WEEKLY_CODEX_AGENT, type ModelKey } from "./pins.ts";
+import { armOfLabel, ASTRA_CATALOG, ASTRA_TASK_SETUP, ASTRA_TASK_SETUP_REL, CODEX, isCodexModel, MODEL_KEYS, MODELS, REPO, tarNameOf, WEEKLY, WEEKLY_CLAUDE_AGENT, WEEKLY_CODEX_AGENT, type ModelKey } from "./pins.ts";
 import { weeklyProxyConfig } from "./proxy.ts";
 
 const DROP = ["max_output_tokens", "sdk_max_turns", "system_prompt", "gstack_hooks", "told_skill"];
 const KEEP = ["skip_install", "arm", "arm_tar", "arm_sha256", "upstream_model", "session_cap_usd", "persona_path", "wrapper_path", "session_kind", "closing_line", "strip_snapshot", "repo_dir"];
 const prepErr = (m: string): never => { throw new Error("E_WEEKLY_PREPARE " + m); };
-type Manifest = { gstack?: { sha: string } | null; tree: { digest: string }; prompt_input?: { sha256: string } };
+type Manifest = { gstack?: { sha: string } | null; tree: { digest: string }; prompt_input?: { sha256: string }; astra_prompt_input?: { sha256: string } };
 
 /** Resolves a model id from cells.*.json to its weekly wing key. */
 export function modelKeyOfId(modelId: string): ModelKey {
@@ -28,9 +28,18 @@ export function modelKeyOfId(modelId: string): ModelKey {
   return key ?? prepErr("this prepare step runs weekly models only (" + MODEL_KEYS.map((k) => MODELS[k].id).join(", ") + "), not " + modelId);
 }
 
-/** Sol's Codex CLI argv, resume argv and env built directly from the shared Codex driver at Sol's pinned effort (high). */
-export function weeklyCodexSession(gstack: boolean, effort: string = MODELS.sol.effort) {
-  const o = { model: MODELS.sol.id, provider: "openai" as const, proxy: { baseUrl: "http://__GATEWAY__:8787", slot: PROXY_SLOT, token: "" }, effort, settings: { allow_login_shell: false }, hookTrust: gstack };
+/** Weekly Codex CLI argv, resume argv and env built directly from the shared Codex driver (Sol or opt-in Astra with baked model_catalog_json). */
+export function weeklyCodexSession(gstack: boolean, effort?: string, model: "sol" | "astra" = "sol") {
+  const M = MODELS[model];
+  const o = {
+    model: M.id,
+    provider: "openai" as const,
+    proxy: { baseUrl: "http://__GATEWAY__:8787", slot: PROXY_SLOT, token: "" },
+    effort: effort ?? M.effort,
+    bin: CODEX_BIN,
+    settings: { allow_login_shell: false, ...(model === "astra" ? { model_catalog_json: ASTRA_CATALOG.path } : {}) },
+    hookTrust: gstack,
+  };
   return {
     argv: codexArgs(o),
     resume: codexArgs(o, "__THREAD__"),
@@ -38,22 +47,24 @@ export function weeklyCodexSession(gstack: boolean, effort: string = MODELS.sol.
   };
 }
 
-/** One Lane B agent entry rewritten to the unpinned eval-subject-immune weekly Codex agent for a weekly Sol arm. */
-export function codexAgent(agent: { name: string; import_path: string; kwargs: Record<string, unknown> }, manifest: Manifest, effort: string = MODELS.sol.effort) {
+/** One Lane B agent entry rewritten to the unpinned eval-subject-immune weekly Codex agent for a weekly Sol or Astra arm. */
+export function codexAgent(agent: { name: string; import_path: string; kwargs: Record<string, unknown> }, manifest: Manifest, effort?: string, expectedModel: "sol" | "astra" = "sol") {
   const k = agent.kwargs, a = armOfLabel(String(k.arm ?? ""));
-  if (!a || a.model !== "sol") return prepErr("job.json names arm " + JSON.stringify(k.arm) + ", not one of the weekly Sol arms");
+  if (!a || a.model !== expectedModel) return prepErr("job.json names arm " + JSON.stringify(k.arm) + ", not one of the weekly " + (expectedModel === "astra" ? "Astra" : "Sol") + " arms");
   const extra = Object.keys(k).filter((x) => !KEEP.includes(x) && !DROP.includes(x));
   if (extra.length) prepErr("the " + k.arm + " agent carries kwargs the weekly Codex agent does not take: " + extra.join(", "));
   if (k.told_skill) prepErr(k.arm + " is told skill " + JSON.stringify(k.told_skill) + "; no weekly arm types a skill");
   const gstack = a.arm !== "none";
   if (gstack && !manifest.gstack?.sha) prepErr(k.arm + "'s manifest pins no gstack sha");
-  const s = weeklyCodexSession(gstack, effort);
+  const promptSha = expectedModel === "astra" ? manifest.astra_prompt_input?.sha256 : manifest.prompt_input?.sha256;
+  if (expectedModel === "astra" && gstack && !promptSha) prepErr(k.arm + "'s manifest pins no astra_prompt_input sha256 for gpt-6.3-astra");
+  const s = weeklyCodexSession(gstack, effort ?? MODELS[expectedModel].effort, expectedModel);
   return {
     ...agent, name: WEEKLY_CODEX_AGENT.name, import_path: WEEKLY_CODEX_AGENT.import_path,
     kwargs: {
       ...Object.fromEntries(KEEP.filter((x) => x in k).map((x) => [x, k[x]])),
       codex_bin: CODEX_BIN, codex_argv: s.argv, codex_resume_argv: s.resume, codex_env: s.env, codex_home: CODEX_HOME, hook_trust: gstack,
-      gstack_config: gstack ? "/root/gstack/bin/gstack-config" : "", gstack_pin: gstack ? manifest.gstack!.sha : "", arm_tree_sha256: manifest.tree.digest, prompt_input_sha256: manifest.prompt_input?.sha256 ?? "", question_reply: QUESTION_REPLY,
+      gstack_config: gstack ? "/root/gstack/bin/gstack-config" : "", gstack_pin: gstack ? manifest.gstack!.sha : "", arm_tree_sha256: manifest.tree.digest, prompt_input_sha256: promptSha ?? "", question_reply: QUESTION_REPLY,
     },
   };
 }
@@ -77,8 +88,12 @@ export function weeklyRun(run: string, model: ModelKey, manifests = join(REPO, "
   const proxyJson = JSON.stringify(weeklyProxyConfig(model), null, 2) + "\n";
   writeFileSync(join(run, "proxy.json"), proxyJson);
   const job = JSON.parse(readFileSync(join(run, "job.json"), "utf8"));
-  if (model === "sol") {
-    job.agents = job.agents.map((x: any) => codexAgent(x, JSON.parse(readFileSync(join(manifests, String(x.kwargs?.arm) + ".json"), "utf8")), solEff));
+  if (isCodexModel(model)) {
+    job.agents = job.agents.map((x: any) => {
+      const parsed = armOfLabel(String(x.kwargs?.arm ?? ""));
+      const mfName = parsed ? tarNameOf(model, parsed.arm) : String(x.kwargs?.arm ?? "");
+      return codexAgent(x, JSON.parse(readFileSync(join(manifests, mfName + ".json"), "utf8")), effort ?? MODELS[model].effort, model);
+    });
   } else {
     job.agents = job.agents.map((x: any) => claudeAgent(x, model));
   }
@@ -86,7 +101,7 @@ export function weeklyRun(run: string, model: ModelKey, manifests = join(REPO, "
   const m = JSON.parse(readFileSync(join(run, "manifest.json"), "utf8"));
   m.proxy_config_sha256 = sha256(readFileSync(join(run, "proxy.json")));
   const M = MODELS[model];
-  const agentImport = model === "sol" ? WEEKLY_CODEX_AGENT.import_path : WEEKLY_CLAUDE_AGENT.import_path;
+  const agentImport = isCodexModel(model) ? WEEKLY_CODEX_AGENT.import_path : WEEKLY_CLAUDE_AGENT.import_path;
   m.weekly = {
     wing: model,
     model: M.id,
@@ -123,6 +138,23 @@ export function weeklyRun(run: string, model: ModelKey, manifests = join(REPO, "
       model: MODELS.neon.id,
       allowance_usd: MODELS.neon.allowanceUsd,
       effort: MODELS.neon.effort,
+    };
+  }
+  if (model === "astra") {
+    m.weekly_astra = {
+      host: "codex",
+      proxy_config: "lanes/weekly-stable/proxy.ts",
+      task_setup: ASTRA_TASK_SETUP_REL,
+      task_setup_sha256: ASTRA_TASK_SETUP.sha256,
+      model_catalog_json: ASTRA_CATALOG.path,
+      model_catalog_sha256: ASTRA_CATALOG.sha256,
+      agent: WEEKLY_CODEX_AGENT.import_path,
+      codex: CODEX.version,
+      codex_bin: CODEX_BIN,
+      model: MODELS.astra.id,
+      allowance_usd: MODELS.astra.allowanceUsd,
+      effort,
+      question_reply_sha256: sha256(QUESTION_REPLY),
     };
   }
   writeFileSync(join(run, "manifest.json"), JSON.stringify(m, null, 2) + "\n");
@@ -170,10 +202,14 @@ if (import.meta.main) {
   await verifyWeeklyPreparePreflight(model);
   const env = {
     ...process.env,
-    ...(model === "sol" ? { TASK_SETUP: HOSTS.codex.taskSetup.file, TASK_SETUP_SHA256: HOSTS.codex.taskSetup.sha256 } : {}),
+    ...(model === "sol"
+      ? { TASK_SETUP: HOSTS.codex.taskSetup.file, TASK_SETUP_SHA256: HOSTS.codex.taskSetup.sha256 }
+      : model === "astra"
+        ? { TASK_SETUP: ASTRA_TASK_SETUP.file, TASK_SETUP_SHA256: ASTRA_TASK_SETUP.sha256 }
+        : {}),
   } as Record<string, string>;
   const r = Bun.spawnSync([process.execPath, process.env.WEEKLY_LANEB_PREPARE ?? join(REPO, "quick/laneb/runner/prepare-run.ts"), ...args], { env, stdout: "inherit", stderr: "inherit" });
   if (r.exitCode !== 0) process.exit(r.exitCode ?? 1);
   weeklyRun(resolve(args[0]!), model);
-  console.log(resolve(args[0]!) + ": the weekly " + model + " part on lanes/weekly-stable/proxy.ts and " + (model === "sol" ? WEEKLY_CODEX_AGENT.name : WEEKLY_CLAUDE_AGENT.name));
+  console.log(resolve(args[0]!) + ": the weekly " + model + " part on lanes/weekly-stable/proxy.ts and " + (isCodexModel(model) ? WEEKLY_CODEX_AGENT.name : WEEKLY_CLAUDE_AGENT.name));
 }

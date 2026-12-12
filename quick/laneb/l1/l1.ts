@@ -223,6 +223,8 @@ export type Profile = {
   /** The proxy config whose route for the item's model names the key host-up ships, in place of config/proxy.json (part R's
    * OpenAI Responses route). L1 declares none. */
   proxyConfig?: string;
+  /** The Ubicloud size launch.sh boots for each part VM, written into host.env as UBI_SIZE; unset, launch.sh's standard-16. */
+  vmSize?: string;
   /** Optional non-bypassable pre-fleet gate invoked inside hostUp (before VM reservation/boot) and launchDir (after salvage, before part VM launch). */
   beforeBoot?: (plan: Plan, op: "host-up" | "launch", part?: PartPlan) => void;
 };
@@ -707,7 +709,10 @@ export function unsettledHostLoss(work: string): string | null {
 }
 const readPlan = (work: string): Plan => { if (!existsSync(join(work, "plan.json"))) usage(work + " has no plan.json; run prepare first"); return readJson(join(work, "plan.json")); };
 // The environment host.sh sources before it runs launch.sh, so these values reach launch.sh and its ubi-runner calls.
-export const hostEnvText = (item: string, capUsd: number, owner: string) => ["ITEM=" + item, "LEDGER=$HOME/" + H + "/ledger/" + item + ".jsonl", "LEDGER_PORT=" + (process.env.L1_HOST_LEDGER_PORT ?? P.ledgerPort), "CAP_USD=" + capUsd, "VM_USD_PER_HOUR=" + L1.vm.usdPerHour, "VM_RESERVE_HOURS=" + L1.vm.reserveHours, "UBI_TTL_HOURS=" + L1.vm.ttlHours, "UBI_STORAGE=" + L1.vm.storageGib, "UBI_OWNER=" + owner].join("\n") + "\n";
+export const hostEnvText = (item: string, capUsd: number, owner: string, vmSize?: string) => {
+  if (vmSize !== undefined && !/^[a-z][a-z0-9-]*$/.test(vmSize)) throw new Error("E_USAGE: vmSize " + JSON.stringify(vmSize) + " is not a Ubicloud size such as standard-4");
+  return ["ITEM=" + item, "LEDGER=$HOME/" + H + "/ledger/" + item + ".jsonl", "LEDGER_PORT=" + (process.env.L1_HOST_LEDGER_PORT ?? P.ledgerPort), "CAP_USD=" + capUsd, "VM_USD_PER_HOUR=" + L1.vm.usdPerHour, "VM_RESERVE_HOURS=" + L1.vm.reserveHours, "UBI_TTL_HOURS=" + L1.vm.ttlHours, "UBI_STORAGE=" + L1.vm.storageGib, "UBI_OWNER=" + owner, ...(vmSize ? ["UBI_SIZE=" + vmSize] : [])].join("\n") + "\n";
+};
 const mirrorPath = (work: string) => join(work, "host/ledger.jsonl");
 const ownerTag = (owner = process.env.UBI_OWNER ?? "") => owner.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 12);
 const bundlePath = (vm: string) => join(process.env.UBI_RECOVERY_DIR ?? "", ownerTag(), vm + ".bundle");
@@ -986,7 +991,7 @@ function hostUp(work: string) {
     if (!shaOut.includes(process.env.UBI_RUNNER_SHA256!)) throw new Error("the host's ubi-runner copy does not hash to UBI_RUNNER_SHA256");
     const secrets = hostSecretKeys(keyEnv!, extraKeys).map((k) => k + "=" + (process.env[k] ?? (k === "UBICLOUD_API_KEY" ? process.env.UBICLOUD_API_TOKEN ?? "" : ""))).join("\n") + "\n";
     must(ubi(["ssh", name, "umask 077; cat > ~/.l1-secrets"], { input: secrets }), "writing the host's secrets file");
-    must(ubi(["ssh", name, "mkdir -p " + H + "/work " + H + "/recovery " + H + "/ubi-state && cat > " + H + "/host.env.in && sed \"s#\\$HOME#$HOME#\" " + H + "/host.env.in > " + H + "/host.env"], { input: hostEnvText(plan.item, plan.cap_usd, process.env.UBI_OWNER ?? "") }), "writing host.env");
+    must(ubi(["ssh", name, "mkdir -p " + H + "/work " + H + "/recovery " + H + "/ubi-state && cat > " + H + "/host.env.in && sed \"s#\\$HOME#$HOME#\" " + H + "/host.env.in > " + H + "/host.env"], { input: hostEnvText(plan.item, plan.cap_usd, process.env.UBI_OWNER ?? "", P.vmSize) }), "writing host.env");
     const stage = mkdtempSync(join(tmpdir(), "l1-ledger-"));
     copyFileSync(ledger, join(stage, plan.item + ".jsonl"));
     if (bound) copyFileSync(ledger + ".bound", join(stage, plan.item + ".jsonl.bound"));
