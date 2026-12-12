@@ -13,6 +13,7 @@ import {
   ASTRA_ENABLED,
   ASTRA_PILOT,
   ASTRA_TASK_SETUP,
+  ASTRA_VM_SIZE,
   astraEnabled,
   CODEX,
   isItem,
@@ -290,11 +291,15 @@ describe("opt-in GPT-6.3 Astra weekly-stable wing (ASTRA_ENABLED=false default)"
     expect(prof.tars).toEqual(["cx-candidate", "cx-none"]);
     expect(prof.concurrent).toBe(6);
     expect(prof.taskSetup).toEqual(ASTRA_TASK_SETUP);
-    // Astra's part VM is standard-4 (R148) and reaches the remote host environment; other items keep launch.sh's default
-    expect(prof.vmSize).toBe("standard-4");
-    expect(hostEnvText(items[0]!, 366, "owner", prof.vmSize)).toContain("\nUBI_SIZE=standard-4\n");
+    // Astra's part VM is standard-16 (matching L1's 640 GiB disk for MultiLang v2) and reaches the remote host environment; other items keep launch.sh's default
+    expect(ASTRA_VM_SIZE).toBe("standard-16");
+    expect(prof.vmSize).toBe("standard-16");
+    expect(profileFor(ASTRA_PILOT.item, wkPinned, REPO).vmSize).toBe("standard-16");
+    const envText = hostEnvText(items[0]!, 366, "owner", prof.vmSize);
+    expect(envText).toContain("\nUBI_SIZE=standard-16\n");
+    expect(envText).toContain("\nUBI_STORAGE=640\n");
     expect(hostEnvText("pilot-opus", 80, "owner")).not.toContain("UBI_SIZE");
-    expect(() => hostEnvText(items[0]!, 366, "owner", "standard-4; rm -rf /")).toThrow(/E_USAGE/);
+    expect(() => hostEnvText(items[0]!, 366, "owner", "standard-16; rm -rf /")).toThrow(/E_USAGE/);
     expect(prof.payloadPins?.file).toBe(pinsPath);
   });
 

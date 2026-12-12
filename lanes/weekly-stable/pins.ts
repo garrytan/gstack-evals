@@ -194,8 +194,8 @@ export const partsOf = (m: ModelKey) => PART_CAPS[m].length;
 export const PILOT = { item: "weekly-pilot", capUsd: 20, concurrent: 2, settleCaps: { candidate: 5, stable: 5, none: 3.5 } } as const;
 export const SOL_PILOT = { item: "weekly-pilot-sol", capUsd: 20, concurrent: 2, settleCaps: { candidate: 3, stable: 3, none: 2 } } as const;
 export const NEON_PILOT = { item: "weekly-pilot-neon", capUsd: 35, concurrent: 2, settleCaps: { candidate: 9, stable: 9, none: 9 } } as const;
-/** Astra's part VM size (R148's standard-4), written into the host environment so launch.sh boots it instead of standard-16. */
-export const ASTRA_VM_SIZE = "standard-4";
+/** Astra's part VM size (R148): standard-16 matches L1.vm.storageGib (640 GiB) because MultiLang v2 Part 2 images total 60.13 GB compressed (~150-180 GB uncompressed), exceeding standard-4's 160 GiB Ubicloud storage limit. */
+export const ASTRA_VM_SIZE = "standard-16";
 export const ASTRA_PILOT = { item: "weekly-pilot-astra", capUsd: 20, concurrent: 2, settleCaps: { candidate: 6, stable: 0, none: 6 } } as const;
 export const PILOTS = { opus: PILOT, sol: SOL_PILOT, neon: NEON_PILOT, astra: ASTRA_PILOT } as const;
 export const WEEK_ITEM = /^ws-(\d{4}-\d{2}-\d{2})(-r[1-9]\d*)?-(sol-|neon-|astra-)?([1-3])$/;
