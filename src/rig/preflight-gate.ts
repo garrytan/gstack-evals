@@ -1658,7 +1658,7 @@ async function runMeteredProviderPreflight(
             ...(isCapStop ? { capStop: true } : {}),
           },
         };
-      } else if (upstream.status === null || upstream.bodyReadError !== null) {
+      } else if (timedOut || upstream.status === null || upstream.bodyReadError !== null) {
         const cause = upstream.error ?? upstream.bodyReadError ?? proxyFetchError;
         const isAbort = timedOut || isAbortLikeError(cause) || isAbortLikeError(proxyFetchError);
         const rawMessage = cause instanceof Error ? cause.message : String(cause ?? "upstream transport error");

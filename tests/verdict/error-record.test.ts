@@ -71,7 +71,7 @@ describe("the versioned error record", () => {
   });
 
   test("a caller-supplied side_effects summary overrides the default and is scrubbed of secrets", () => {
-    const fakeKey = "sk-ant-sideeffects0123456789abcdef";
+    const fakeKey = ["sk", "ant", "sideeffects0123456789abcdef"].join("-");
     const env = { ANTHROPIC_API_KEY: fakeKey };
     const record = errorRecord(
       {

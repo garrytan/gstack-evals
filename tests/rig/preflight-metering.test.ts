@@ -272,6 +272,8 @@ function buildCallAndReport(
   opts: {
     spendCap: string;
     item: string;
+    host?: string;
+    model?: string;
     env?: Record<string, string | undefined>;
     judged?: boolean;
     resume?: string;
@@ -288,9 +290,9 @@ function buildCallAndReport(
     ws.contractPath,
     ...(opts.judged !== false ? ["--ext", ws.extPath] : []),
     "--host",
-    "claude",
+    opts.host ?? "claude",
     "--model",
-    "claude-opus-5-5",
+    opts.model ?? "claude-opus-5-5",
     "--judge-model",
     "gpt-6.3-astra",
     "--trials",
@@ -1377,5 +1379,269 @@ describe("metered and budgeted live preflight probes in skill-eval", () => {
     const verdict = JSON.parse(readFileSync(join(wsCrash.outDir, "verdict.json"), "utf8"));
     expect(validateVerdict(verdict)).toBe(true);
     expect(verdict.spend.committed).toBe(500 + crashedProbeSpend + newPreflightReceipt.spent_micros + 1_500);
+  });
+
+  test("OpenRouter google/gemini-4-neon metered preflight routes through openrouter_messages on Claude host and openrouter_responses on Codex host", async () => {
+    // 1. Claude host -> OpenRouter Messages (/api/v1/messages) + OpenAI judge (/v1/responses)
+    const wsClaude = setupJudgedWorkspace({ item: "openrouter-messages-claude" });
+    const mockClaude = startMockProviderServer((hit) => {
+      if (hit.pathname === "/api/v1/messages") {
+        return anthropicOkResponse(24, 6);
+      }
+      if (hit.pathname === "/v1/responses") {
+        return openaiOkResponse(18, 5);
+      }
+      return new Response("unexpected " + hit.pathname, { status: 404 });
+    });
+    const orEnv = stubEnv({ OPENROUTER_API_KEY: "sk-or-stub-openrouter-0000000001" });
+    const { call: claudeCall, report: claudeReport } = buildCallAndReport(wsClaude, {
+      host: "claude",
+      model: "google/gemini-4-neon",
+      spendCap: "110",
+      item: "openrouter-messages-claude",
+      env: orEnv,
+    });
+    const claudeExit = await runOnRealHost(
+      claudeCall,
+      claudeReport,
+      { out: () => {}, err: () => {} },
+      orEnv,
+      true,
+      makeKeylessMockRig({ sessionSpentMicros: 2_500 }),
+      { preflightSelftest: mockOkSelftest, preflightFetch: mockClaude.fetchImpl },
+    );
+    expect([0, 3]).toContain(claudeExit);
+    expect(mockClaude.hits.map((h) => h.pathname)).toEqual(["/api/v1/messages", "/v1/responses"]);
+    const claudeReceipt = JSON.parse(readFileSync(join(wsClaude.outDir, "preflight.json"), "utf8")) as PreflightReceipt;
+    expect(claudeReceipt.ok).toBe(true);
+    expect(claudeReceipt.probes[0]!.provider).toBe("openrouter");
+    expect(claudeReceipt.probes[0]!.api_format).toBe("messages");
+    expect(claudeReceipt.probes[0]!.spent_micros).toBeGreaterThan(0);
+    expect(claudeReceipt.probes[1]!.provider).toBe("openai");
+    expect(claudeReceipt.probes[1]!.spent_micros).toBeGreaterThan(0);
+    const claudeJournal = readJournalEntries(join(wsClaude.outDir, "proxy", "journal.ndjson"));
+    expect(
+      claudeJournal.some(
+        (l) => l.kind === "reserve" && l.call_kind === "preflight_probe" && l.provider === "openrouter" && l.route === "/v1/messages",
+      ),
+    ).toBe(true);
+    expect(
+      claudeJournal.some(
+        (l) => l.kind === "preflight_probe" && l.provider === "openrouter" && l.api_format === "messages",
+      ),
+    ).toBe(true);
+
+    // 2. Codex host -> OpenRouter Responses (/api/v1/responses) + OpenAI judge (/v1/responses)
+    const wsCodex = setupJudgedWorkspace({ item: "openrouter-responses-codex" });
+    const mockCodex = startMockProviderServer((hit) => {
+      if (hit.pathname === "/api/v1/responses") {
+        return new Response(
+          JSON.stringify({
+            id: "resp_or_1",
+            output_text: "OK",
+            output: [{ type: "message", content: [{ type: "output_text", text: "OK" }] }],
+            usage: { input_tokens: 22, output_tokens: 7 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (hit.pathname === "/v1/responses") {
+        return openaiOkResponse(16, 4);
+      }
+      return new Response("unexpected " + hit.pathname, { status: 404 });
+    });
+    const { call: codexCall, report: codexReport } = buildCallAndReport(wsCodex, {
+      host: "codex",
+      model: "google/gemini-4-neon",
+      spendCap: "110",
+      item: "openrouter-responses-codex",
+      env: orEnv,
+    });
+    const codexExit = await runOnRealHost(
+      codexCall,
+      codexReport,
+      { out: () => {}, err: () => {} },
+      orEnv,
+      true,
+      makeKeylessMockRig({ sessionSpentMicros: 2_500 }),
+      { preflightSelftest: mockOkSelftest, preflightFetch: mockCodex.fetchImpl },
+    );
+    expect([0, 3]).toContain(codexExit);
+    expect(mockCodex.hits.map((h) => h.pathname)).toEqual(["/api/v1/responses", "/v1/responses"]);
+    const codexReceipt = JSON.parse(readFileSync(join(wsCodex.outDir, "preflight.json"), "utf8")) as PreflightReceipt;
+    expect(codexReceipt.ok).toBe(true);
+    expect(codexReceipt.probes[0]!.provider).toBe("openrouter");
+    expect(codexReceipt.probes[0]!.api_format).toBe("responses");
+    expect(codexReceipt.probes[0]!.spent_micros).toBeGreaterThan(0);
+    expect(codexReceipt.probes[1]!.provider).toBe("openai");
+    expect(codexReceipt.probes[1]!.spent_micros).toBeGreaterThan(0);
+    const codexJournal = readJournalEntries(join(wsCodex.outDir, "proxy", "journal.ndjson"));
+    expect(
+      codexJournal.some(
+        (l) => l.kind === "reserve" && l.call_kind === "preflight_probe" && l.provider === "openrouter" && l.route === "/v1/responses",
+      ),
+    ).toBe(true);
+    expect(
+      codexJournal.some(
+        (l) => l.kind === "preflight_probe" && l.provider === "openrouter" && l.api_format === "responses",
+      ),
+    ).toBe(true);
+    const codexVerdict = JSON.parse(readFileSync(join(wsCodex.outDir, "verdict.json"), "utf8"));
+    expect(validateVerdict(codexVerdict)).toBe(true);
+    expect(codexVerdict.spend.committed).toBe(codexReceipt.spent_micros + 2_500);
+  });
+
+  test("non-resume fresh run and standalone preflight refuse an occupied --out holding an unrecovered or completed run.json without clobbering it", async () => {
+    const ws = setupJudgedWorkspace({ item: "occupied-out-refusal" });
+    await lockWorkspace(ws, true);
+    mkdirSync(join(ws.outDir, "proxy"), { recursive: true });
+    const unrecoveredRun = {
+      schema_version: 1,
+      run_id: "r_prior_unrecovered",
+      verdict_id: "r_prior_unrecovered",
+      started_at: "2026-12-12T00:00:00.000Z",
+      committed_before: 1234,
+      repair: null,
+      recovery: { lease_id: "lease_prior_open", proxy_container: "", journal: join(ws.outDir, "proxy", "journal.ndjson") },
+    };
+    const originalBytes = JSON.stringify(unrecoveredRun, null, 2) + "\n";
+    writeFileSync(join(ws.outDir, "run.json"), originalBytes);
+
+    let providerHits = 0;
+    const mock = startMockProviderServer(() => {
+      providerHits += 1;
+      return anthropicOkResponse();
+    });
+
+    // 1. Fresh runOnRealHost without --resume refuses with E_LEASE_UNSETTLED and leaves run.json byte-identical
+    const { call: freshRunCall, report: freshRunReport } = buildCallAndReport(ws, {
+      spendCap: "110",
+      item: "occupied-out-refusal",
+    });
+    const runErr: string[] = [];
+    const runExit = await runOnRealHost(
+      freshRunCall,
+      freshRunReport,
+      { out: () => {}, err: (s) => runErr.push(s) },
+      stubEnv(),
+      true,
+      makeKeylessMockRig({}),
+      { preflightSelftest: mockOkSelftest, preflightFetch: mock.fetchImpl },
+    );
+    expect(runExit).toBe(2);
+    expect(runErr.join("\n")).toContain("E_LEASE_UNSETTLED");
+    expect(providerHits).toBe(0);
+    expect(readFileSync(join(ws.outDir, "run.json"), "utf8")).toBe(originalBytes);
+    expect(readItem(ws.recordPath, "occupied-out-refusal").leases).toHaveLength(0);
+
+    // 2. Standalone preflight without --resume also refuses with E_LEASE_UNSETTLED and leaves run.json intact
+    const pfEnv = stubEnv(setupFakeDockerEnv(ws.dir));
+    const { argv: pfArgs } = buildCallAndReport(ws, {
+      spendCap: "110",
+      item: "occupied-out-refusal",
+      env: pfEnv,
+      extraFlags: ["--json"],
+    });
+    const pfErr: string[] = [];
+    const pfExit = await skillEvalCommand(
+      pfArgs,
+      { out: () => {}, err: (s) => pfErr.push(s) },
+      pfEnv,
+      "preflight",
+      { preflightSelftest: mockOkSelftest, preflightFetch: mock.fetchImpl },
+    );
+    expect(pfExit).toBe(2);
+    expect(pfErr.join("\n")).toContain("E_LEASE_UNSETTLED");
+    expect(providerHits).toBe(0);
+    expect(readFileSync(join(ws.outDir, "run.json"), "utf8")).toBe(originalBytes);
+    expect(readItem(ws.recordPath, "occupied-out-refusal").leases).toHaveLength(0);
+
+    // 3. A completed run.json in --out also refuses fresh non-resume with E_USAGE without clobbering it
+    const completedBytes =
+      JSON.stringify({ ...unrecoveredRun, recovery: null, ended: { exit_code: 0, reasons: [], committed: 42 } }, null, 2) + "\n";
+    writeFileSync(join(ws.outDir, "run.json"), completedBytes);
+    const { call: freshRunCall2, report: freshRunReport2 } = buildCallAndReport(ws, {
+      spendCap: "110",
+      item: "occupied-out-refusal",
+    });
+    const runErr2: string[] = [];
+    const runExit2 = await runOnRealHost(
+      freshRunCall2,
+      freshRunReport2,
+      { out: () => {}, err: (s) => runErr2.push(s) },
+      stubEnv(),
+      true,
+      makeKeylessMockRig({}),
+      { preflightSelftest: mockOkSelftest, preflightFetch: mock.fetchImpl },
+    );
+    expect(runExit2).toBe(2);
+    expect(runErr2.join("\n")).toContain("E_USAGE");
+    expect(providerHits).toBe(0);
+    expect(readFileSync(join(ws.outDir, "run.json"), "utf8")).toBe(completedBytes);
+    expect(readItem(ws.recordPath, "occupied-out-refusal").leases).toHaveLength(0);
+  });
+
+  test("unknown-outcome call count and started_at persist across --resume into verdict.json.spend.unknown", async () => {
+    const ws = setupJudgedWorkspace({ item: "unknown-count-resume" });
+    let dropOpenAiUsage = true;
+    const mock = startMockProviderServer((hit) => {
+      if (hit.pathname === "/v1/messages") return anthropicOkResponse(18, 5);
+      if (dropOpenAiUsage) {
+        // HTTP 200 with empty body and no usage -> conservative unknown reserve + unknown_calls === 1
+        return new Response("", { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return openaiOkResponse(14, 4);
+    });
+
+    // Attempt 1: fails closed on provider 2 with 1 unknown-outcome call and emits --resume hint on stderr
+    const { call: call1, report: report1 } = buildCallAndReport(ws, {
+      spendCap: "110",
+      item: "unknown-count-resume",
+    });
+    const err1: string[] = [];
+    const exit1 = await runOnRealHost(
+      call1,
+      report1,
+      { out: () => {}, err: (s) => err1.push(s) },
+      stubEnv(),
+      true,
+      makeKeylessMockRig({}),
+      { preflightSelftest: mockOkSelftest, preflightFetch: mock.fetchImpl },
+    );
+    expect(exit1).toBe(2);
+    expect(err1.join("\n")).toContain("--resume " + ws.outDir);
+    const receipt1 = JSON.parse(readFileSync(join(ws.outDir, "preflight.json"), "utf8")) as PreflightReceipt;
+    expect(receipt1.unknown_calls).toBe(1);
+    expect(receipt1.unknown_micros).toBeGreaterThan(0);
+    const runAfter1 = JSON.parse(readFileSync(join(ws.outDir, "run.json"), "utf8"));
+    expect(runAfter1.ended.unknown).toBe(1);
+    expect(runAfter1.ended.held).toBe(receipt1.unknown_micros);
+    const originalStartedAt = runAfter1.started_at;
+
+    // Attempt 2: provider 2 fixed, --resume carries unknown call count and original started_at through to verdict.json
+    dropOpenAiUsage = false;
+    const { call: call2, report: report2 } = buildCallAndReport(ws, {
+      spendCap: "110",
+      item: "unknown-count-resume",
+      resume: ws.outDir,
+    });
+    const exit2 = await runOnRealHost(
+      call2,
+      report2,
+      { out: () => {}, err: () => {} },
+      stubEnv(),
+      true,
+      makeKeylessMockRig({ sessionSpentMicros: 2_000 }),
+      { preflightSelftest: mockOkSelftest, preflightFetch: mock.fetchImpl },
+    );
+    expect([0, 3]).toContain(exit2);
+    const receipt2 = JSON.parse(readFileSync(join(ws.outDir, "preflight.json"), "utf8")) as PreflightReceipt;
+    const verdict = JSON.parse(readFileSync(join(ws.outDir, "verdict.json"), "utf8"));
+    expect(validateVerdict(verdict)).toBe(true);
+    expect(verdict.spend.unknown).toBe(1);
+    expect(verdict.spend.committed).toBe(receipt1.spent_micros + receipt2.spent_micros + 2_000);
+    const runAfter2 = JSON.parse(readFileSync(join(ws.outDir, "run.json"), "utf8"));
+    expect(runAfter2.started_at).toBe(originalStartedAt);
+    expect(runAfter2.unknown_before).toBe(1);
   });
 });
