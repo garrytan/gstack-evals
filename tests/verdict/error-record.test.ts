@@ -69,4 +69,22 @@ describe("the versioned error record", () => {
     expect(writeErrorRecord(null, record, (t) => printed.push(t))).toBeNull();
     expect(printed.map((t) => JSON.parse(t))).toEqual([record, record]);
   });
+
+  test("a caller-supplied side_effects summary overrides the default and is scrubbed of secrets", () => {
+    const fakeKey = "sk-ant-sideeffects0123456789abcdef";
+    const env = { ANTHROPIC_API_KEY: fakeKey };
+    const record = errorRecord(
+      {
+        code: "E_PROVIDER_PREFLIGHT",
+        operation: "preflight",
+        message: "probe 2 failed",
+        side_effects: "1 probe succeeded ($0.000120) using key " + fakeKey,
+        context,
+      },
+      env,
+    );
+    expect(record.side_effects).toContain("$0.000120");
+    expect(record.side_effects).toContain("[scrubbed ANTHROPIC_API_KEY]");
+    expect(record.side_effects).not.toContain(fakeKey);
+  });
 });

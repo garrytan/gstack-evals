@@ -618,7 +618,7 @@ describe("metered and budgeted live preflight probes in skill-eval", () => {
   });
 
   test("standalone preflight mode (>= $100) meters probes on a settled lease and exposes exact receipt in JSON and plain stdout", async () => {
-    const ws = setupJudgedWorkspace({ item: "standalone-preflight-110" });
+    const ws = setupJudgedWorkspace({ item: "standalone-preflight-110", capMicros: 110_000_000 });
     const mock = startMockProviderServer((hit) => {
       if (hit.pathname === "/v1/messages") return anthropicOkResponse(12, 3);
       if (hit.pathname === "/v1/responses") return openaiOkResponse(10, 4);
@@ -644,9 +644,44 @@ describe("metered and budgeted live preflight probes in skill-eval", () => {
     expect(payload.preflight_probes.attempted).toBe(2);
     expect(payload.preflight_probes.succeeded).toBe(2);
     expect(payload.preflight_probes.spent_micros).toBeGreaterThan(0);
+    expect(payload.run_id).toBeTruthy();
+    expect(payload.resume_dir).toBe(ws.outDir);
     expect(existsSync(join(ws.outDir, "preflight.json"))).toBe(true);
+    expect(existsSync(join(ws.outDir, "run.json"))).toBe(true);
+    const pfRunJson = JSON.parse(readFileSync(join(ws.outDir, "run.json"), "utf8"));
+    expect(pfRunJson.run_id).toBe(payload.run_id);
+    expect(pfRunJson.recovery).toBeNull();
+    expect(pfRunJson.ended.committed).toBe(payload.preflight_probes.spent_micros);
     expect(readItem(ws.recordPath, "standalone-preflight-110").committed_micros).toBe(payload.preflight_probes.spent_micros);
     expect(readItem(ws.recordPath, "standalone-preflight-110").open).toBeNull();
+
+    // Continuing with --resume <out> after standalone preflight succeeds without E_ITEM_BOUND or E_NOT_RESUMABLE and carries spend forward
+    const contRigCaps: number[] = [];
+    const { call: contCall, report: contReport } = buildCallAndReport(ws, {
+      spendCap: "110",
+      item: "standalone-preflight-110",
+      env: pfEnv,
+      resume: ws.outDir,
+    });
+    expect(contReport.stops.filter((s) => s.code !== "E_ISOLATION_UNSAFE")).toEqual([]);
+    const contExit = await runOnRealHost(
+      contCall,
+      contReport,
+      { out: () => {}, err: () => {} },
+      pfEnv,
+      true,
+      makeKeylessMockRig({
+        onCreate: (o) => contRigCaps.push(o.cap),
+        sessionSpentMicros: 2_000,
+      }),
+      { preflightSelftest: mockOkSelftest, preflightFetch: mock.fetchImpl },
+    );
+    expect([0, 3]).toContain(contExit);
+    const contReceipt = JSON.parse(readFileSync(join(ws.outDir, "preflight.json"), "utf8")) as PreflightReceipt;
+    expect(contRigCaps[0]).toBe(110_000_000 - payload.preflight_probes.spent_micros - contReceipt.spent_micros);
+    const contVerdict = JSON.parse(readFileSync(join(ws.outDir, "verdict.json"), "utf8"));
+    expect(validateVerdict(contVerdict)).toBe(true);
+    expect(contVerdict.spend.committed).toBe(payload.preflight_probes.spent_micros + contReceipt.spent_micros + 2_000);
   });
 
   for (const failureCase of [
@@ -1207,5 +1242,140 @@ describe("metered and budgeted live preflight probes in skill-eval", () => {
     // run.json recorded the preflight spend so --resume does not lose it
     const throwRun = JSON.parse(readFileSync(join(wsThrow.outDir, "run.json"), "utf8"));
     expect(throwRun.ended.committed).toBe(throwReceipt.spent_micros);
+  });
+
+  test("crash recovery: run.json recovery pointer is written before probe 1 sends (fresh and resumed), and --resume settles a crashed mid-probe lease cleanly", async () => {
+    const ws = setupJudgedWorkspace({ item: "crash-mid-probe" });
+    let observedRunDuringProbe: Record<string, unknown> | null = null;
+    const mock = startMockProviderServer((hit) => {
+      if (hit.pathname === "/v1/messages") {
+        // Observe run.json on disk RIGHT AS probe 1 reaches the upstream endpoint
+        observedRunDuringProbe = JSON.parse(readFileSync(join(ws.outDir, "run.json"), "utf8")) as Record<string, unknown>;
+        return anthropicOkResponse(18, 4);
+      }
+      return openaiOkResponse(14, 5);
+    });
+
+    // 1. Verify fresh run persists recovery metadata BEFORE probe 1 sends
+    const { call, report } = buildCallAndReport(ws, { spendCap: "110", item: "crash-mid-probe" });
+    const exit = await runOnRealHost(
+      call,
+      report,
+      { out: () => {}, err: () => {} },
+      stubEnv(),
+      true,
+      makeKeylessMockRig({ sessionSpentMicros: 1_000 }),
+      { preflightSelftest: mockOkSelftest, preflightFetch: mock.fetchImpl },
+    );
+    expect([0, 3]).toContain(exit);
+    expect(observedRunDuringProbe).not.toBeNull();
+    expect(observedRunDuringProbe!.ended).toBeUndefined();
+    const recMeta = observedRunDuringProbe!.recovery as { lease_id: string; proxy_container: string; journal: string };
+    expect(recMeta.lease_id).toBeTruthy();
+    expect(recMeta.proxy_container).toBe("");
+    expect(recMeta.journal).toBe(join(ws.outDir, "proxy", "journal.ndjson"));
+
+    // 2. Simulate a process SIGKILL mid-probe on a resumed run: open lease + journaled probe 1 outcome + run.json holding recovery with no ended
+    const wsCrash = setupJudgedWorkspace({ item: "crash-mid-probe-resume" });
+    const local = LocalLedger.open(wsCrash.ledgerPath);
+    const { openLease: openLeaseFn } = await import("../../src/runner/ledger/ledger.ts");
+    const { MeteringProxy } = await import("../../src/runner/proxy/metering-proxy.ts");
+    const crashedLease = openLeaseFn(wsCrash.recordPath, local, {
+      item: "crash-mid-probe-resume",
+      run_id: "r_crashed_pf",
+      amount_micros: 110_000_000 - 500,
+    });
+    const crashJournal = join(wsCrash.outDir, "proxy", "journal.ndjson");
+    mkdirSync(join(wsCrash.outDir, "proxy"), { recursive: true });
+    const crashProxy = new MeteringProxy({
+      ledger: local,
+      leaseId: crashedLease.lease_id,
+      host: "127.0.0.1",
+      port: 0,
+      managementSocket: join(tmpdir(), "gse-crash-" + Math.random().toString(36).slice(2, 8) + ".sock"),
+      managementToken: "crash-recovery-token-0123456789",
+      journal: crashJournal,
+      retry: { attempts: 1, elapsed_ms: 10_000 },
+      env: stubEnv(),
+      fetch: async () => anthropicOkResponse(20, 5),
+    });
+    crashProxy.start();
+    const slot = crashProxy.bind({
+      cell: { run_id: "r_crashed_pf", arm: "preflight_probe", task: "preflight_probe", model: "claude-opus-5-5", trial: 0, attempt: 1 },
+      models: ["anthropic:claude-opus-5-5"],
+      allowance_micros: 1_000_000,
+      call_kind: "preflight_probe",
+    });
+    await fetch("http://127.0.0.1:" + crashProxy.port + "/" + slot.slot + "/anthropic/v1/messages", {
+      method: "POST",
+      headers: { authorization: "Bearer " + slot.token, "content-type": "application/json", "anthropic-version": "2023-06-01" },
+      body: JSON.stringify({ model: "claude-opus-5-5", max_tokens: 16, messages: [{ role: "user", content: "Reply with OK." }] }),
+    });
+    await crashProxy.finalize(slot.meter_id);
+    const crashedProbeSpend = local.held(crashedLease.lease_id);
+    expect(crashedProbeSpend).toBeGreaterThan(0);
+    // Stop proxy (simulating OS process death releasing flock) WITHOUT settling crashedLease
+    crashProxy.stop();
+    local.close();
+
+    // Write run.json exactly as runMeteredSkillEvalPreflight wrote it before probe 1 sent (with prior committed_before=500)
+    writeFileSync(
+      join(wsCrash.outDir, "run.json"),
+      JSON.stringify({
+        schema_version: 1,
+        run_id: "r_crashed_pf",
+        verdict_id: "r_crashed_pf",
+        started_at: new Date().toISOString(),
+        committed_before: 500,
+        repair: null,
+        recovery: { lease_id: crashedLease.lease_id, proxy_container: "", journal: crashJournal },
+      }),
+    );
+
+    // Resuming settles crashedLease cleanly, writes new recovery metadata before new probe 1 sends, and accounts for 500 + crashedProbeSpend + newPreflightSpend + sessionSpend
+    let observedResumedRunDuringProbe: Record<string, unknown> | null = null;
+    const mockResume = startMockProviderServer((hit) => {
+      if (hit.pathname === "/v1/messages") {
+        observedResumedRunDuringProbe = JSON.parse(readFileSync(join(wsCrash.outDir, "run.json"), "utf8")) as Record<string, unknown>;
+        return anthropicOkResponse(18, 4);
+      }
+      return openaiOkResponse(14, 5);
+    });
+    const resumedCaps: number[] = [];
+    const { call: resumeCall, report: resumeReport } = buildCallAndReport(wsCrash, {
+      spendCap: "110",
+      item: "crash-mid-probe-resume",
+      resume: wsCrash.outDir,
+    });
+    const resumeExit = await runOnRealHost(
+      resumeCall,
+      resumeReport,
+      { out: () => {}, err: () => {} },
+      stubEnv(),
+      true,
+      makeKeylessMockRig({
+        onCreate: (o) => resumedCaps.push(o.cap),
+        sessionSpentMicros: 1_500,
+      }),
+      { preflightSelftest: mockOkSelftest, preflightFetch: mockResume.fetchImpl },
+    );
+    expect([0, 3]).toContain(resumeExit);
+    // Crashed lease is settled, no leases left open
+    const crashItem = readItem(wsCrash.recordPath, "crash-mid-probe-resume");
+    expect(crashItem.open).toBeNull();
+    expect(crashItem.leases).toHaveLength(2);
+    expect(crashItem.leases[0]!.close?.spent_micros).toBe(crashedProbeSpend);
+    // On the resumed attempt, run.json ALREADY pointed at the new lease with committed_before = 500 + crashedProbeSpend BEFORE probe 1 hit upstream
+    expect(observedResumedRunDuringProbe).not.toBeNull();
+    expect(observedResumedRunDuringProbe!.ended).toBeUndefined();
+    expect(observedResumedRunDuringProbe!.committed_before).toBe(500 + crashedProbeSpend);
+    const newRec = observedResumedRunDuringProbe!.recovery as { lease_id: string };
+    expect(newRec.lease_id).not.toBe(crashedLease.lease_id);
+    // Final verdict accounts for every single micro-dollar across prior + crashed probe + resumed preflight + session
+    const newPreflightReceipt = JSON.parse(readFileSync(join(wsCrash.outDir, "preflight.json"), "utf8")) as PreflightReceipt;
+    expect(resumedCaps[0]).toBe(110_000_000 - 500 - crashedProbeSpend - newPreflightReceipt.spent_micros);
+    const verdict = JSON.parse(readFileSync(join(wsCrash.outDir, "verdict.json"), "utf8"));
+    expect(validateVerdict(verdict)).toBe(true);
+    expect(verdict.spend.committed).toBe(500 + crashedProbeSpend + newPreflightReceipt.spent_micros + 1_500);
   });
 });
