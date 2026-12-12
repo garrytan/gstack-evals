@@ -35,6 +35,7 @@ import {
   type OpenRouterApiFormat,
   type PreflightGateProof,
   type PreflightGateReport,
+  type PreflightMeteringOptions,
   type PreflightProvider,
   type PreflightTarget,
   type SelftestRunner,
@@ -314,6 +315,10 @@ export interface LivePreflightGateOptions {
   fetchImpl?: FetchLike;
   selftest?: SelftestRunner;
   timeoutMs?: number;
+  /** When set, routes every live preflight probe through MeteringProxy backed by this open lease and proxy journal. */
+  metering?: PreflightMeteringOptions;
+  /** Stop probing remaining targets immediately after the first failure (default true when metered). */
+  failFast?: boolean;
 }
 
 /** Required providers and paired (provider, model) targets for a skill-eval call (subjects, stack voices on Claude, judge when judged, usersim when interactive). */
@@ -389,6 +394,8 @@ export async function runLivePreflightGate(
     selftest: opts.selftest,
     timeoutMs: opts.timeoutMs,
     proof: report.gateProof ?? null,
+    ...(opts.metering ? { metering: opts.metering } : {}),
+    ...(opts.failFast !== undefined ? { failFast: opts.failFast } : {}),
   });
   if (!gate.ok) {
     report.stops.push({
@@ -397,7 +404,19 @@ export async function runLivePreflightGate(
     });
   } else {
     report.gateProof = gate.proof;
-    report.passed.push("preflight-gate: keyless selftest + 1-call live provider preflight passed (" + providers.join(", ") + ")");
+    const m = gate.providers?.metering;
+    const spendSuffix = m
+      ? "; " +
+        m.succeeded +
+        "/" +
+        m.attempted +
+        " probes metered, spent $" +
+        (m.spentMicros / 1e6).toFixed(6) +
+        (m.unknownMicros ? ", unknown $" + (m.unknownMicros / 1e6).toFixed(6) : "") +
+        ", lease " +
+        m.leaseId
+      : "";
+    report.passed.push("preflight-gate: keyless selftest + 1-call live provider preflight passed (" + providers.join(", ") + spendSuffix + ")");
   }
   return gate;
 }

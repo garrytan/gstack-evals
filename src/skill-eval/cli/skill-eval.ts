@@ -12,7 +12,7 @@ import { dirname, join, resolve } from "node:path";
 import { FakeHostError, loadScript } from "../../adapters/_fake/host.ts";
 import { containerRunner } from "../../trial/sandbox.ts";
 import { REPO_ROOT, type Io } from "../../cli.ts";
-import type { ErrorContext } from "../../types.ts";
+import type { ErrorContext, TokenUsage } from "../../types.ts";
 import { codeLines, consoleIo, parseFlags as parseLockFlags } from "../contract/cli-io.ts";
 import { loadContract } from "../contract/sidecar.ts";
 import { checkVacuity } from "../contract/vacuity.ts";
@@ -28,19 +28,21 @@ import { planLines } from "./dry-run.ts";
 import { runExample, type ExampleMode } from "./example.ts";
 import { FAKE_ADAPTER_SHA256, finishCalibration, finishRun, runFake } from "./run.ts";
 import { adapterSha256, dockerRig, hostReadiness, readJournal, runOnHost, verifierSha256, type HostRig } from "./run-host.ts";
+import { hostFingerprint, rigAdmission } from "../../rig/admission.ts";
 import { recipeHash } from "../../rig/recipe.ts";
 import { openLocalLedger, STAGE_STOP_SCOPE } from "../../runner/ledger/local.ts";
-import { journaledStop, settleLease } from "../../runner/ledger/ledger.ts";
-import { LedgerError } from "../../runner/ledger/record.ts";
+import { journaledStop, openLease, settleLease } from "../../runner/ledger/ledger.ts";
+import { LedgerError, type CloseFile } from "../../runner/ledger/record.ts";
+import { journalCapStops, reconcileJournal } from "../../runner/proxy/metering-proxy.ts";
 import { DEFAULT_MAX_TOOL_OUTPUT_BYTES, type ArtifactBoundsConfig } from "../../trial/artifacts.ts";
 import { DEFAULT_RESOLVER_MODE } from "../../trial/offering.ts";
 import { recoverRun } from "../../trial/proxy.ts";
 import { spawnSync } from "node:child_process";
 import { skillName } from "./arms.ts";
-import { isReasonCode } from "../../errors/codes.ts";
+import { isReasonCode, type ReasonCode } from "../../errors/codes.ts";
 import { flagHelp, parseFlags, SKILL_EVAL_FLAGS } from "./flags.ts";
-import { diskReadings, preflight, runLivePreflightGate, type PreflightReport, type Stop } from "./preflight.ts";
-import { runPreflightSelftest, shouldEnforcePreflightGate, type FetchLike, type SelftestRunner } from "../../rig/preflight-gate.ts";
+import { diskReadings, preflight, preflightTargets, runLivePreflightGate, type PreflightReport, type Stop } from "./preflight.ts";
+import { isValidPreflightGateProof, runPreflightSelftest, shouldEnforcePreflightGate, type FetchLike, type PreflightGateReport, type SelftestRunner } from "../../rig/preflight-gate.ts";
 import { MirrorAliasError, mirrorRun } from "./mirror.ts";
 import { outputCapsFor } from "./policy.ts";
 import { homedir, tmpdir } from "node:os";
@@ -118,6 +120,397 @@ function printStops(io: Io, stops: readonly Stop[]): void {
 export interface SkillEvalGateOptions {
   preflightFetch?: FetchLike;
   preflightSelftest?: SelftestRunner;
+  /** Optional per-probe slot allowance ceiling in micro-dollars (defaults to 1_000_000 = $1.00; lease cap still enforces overall budget). */
+  preflightProbeAllowanceMicros?: number;
+  /** When true, keep the open preflight lease for makeRig to reuse (defaults to true for dockerRig, false for custom makeRig). */
+  reusePreflightLease?: boolean;
+}
+
+export interface PreflightProbeReceiptEntry {
+  kind: "preflight_probe";
+  provider: string;
+  model: string;
+  route: string;
+  api_format: string | null;
+  meter_id: string | null;
+  reservation_id: string | null;
+  ok: boolean;
+  status: number | null;
+  code: string | null;
+  failure_kind: string | null;
+  reserved_micros: number;
+  spent_micros: number;
+  unknown_micros: number;
+  usage: TokenUsage | null;
+  latency_ms: number;
+  detail: string;
+}
+
+export interface PreflightReceipt {
+  schema_version: 1;
+  kind: "preflight_probe";
+  run_id: string;
+  lease_id: string;
+  journal: string;
+  recorded_at: string;
+  ok: boolean;
+  code: ReasonCode | null;
+  attempted: number;
+  succeeded: number;
+  failed: number;
+  reserved_micros: number;
+  spent_micros: number;
+  unknown_micros: number;
+  unknown_calls: number;
+  cost_usd: number;
+  probes: PreflightProbeReceiptEntry[];
+}
+
+interface RunPreflightSummary {
+  kind: "preflight_probe";
+  receipt: string;
+  lease_id: string;
+  journal: string;
+  ok: boolean;
+  code: string | null;
+  attempted: number;
+  succeeded: number;
+  failed: number;
+  reserved_micros: number;
+  spent_micros: number;
+  unknown_micros: number;
+  unknown_calls: number;
+  cost_usd: number;
+}
+
+type MeteredPreflightOutcome =
+  | { ran: false; ok: true }
+  | { ran: false; ok: false; stops: Stop[] }
+  | {
+      ran: true;
+      ok: boolean;
+      receipt: PreflightReceipt;
+      receiptPath: string;
+      journal: string;
+      leaseId: string;
+      settled: CloseFile | null;
+      sharedLeaseId: string | null;
+      stops: Stop[];
+      summaryLine: string;
+      sideEffects: string;
+      resourceIds: Record<string, string>;
+      runSummary: RunPreflightSummary;
+      passedLine: string | null;
+    };
+
+const PREFLIGHT_RECEIPT_FILE = "preflight.json";
+const fmtUsd = (micros: number): string => "$" + (micros / 1e6).toFixed(6);
+
+function atomicWriteJson(path: string, value: unknown): void {
+  mkdirSync(dirname(path), { recursive: true });
+  const tmp = path + ".tmp-" + process.pid + "-" + randomUUID().slice(0, 8);
+  writeFileSync(tmp, JSON.stringify(value, null, 2) + "\n");
+  renameSync(tmp, path);
+}
+
+function buildPreflightReceipt(
+  runId: string,
+  leaseId: string,
+  journal: string,
+  gate: PreflightGateReport,
+  settled: CloseFile | null,
+): PreflightReceipt {
+  const results = gate.providers?.results ?? [];
+  const probes: PreflightProbeReceiptEntry[] = results.map((r) => ({
+    kind: "preflight_probe",
+    provider: r.provider,
+    model: r.model,
+    route: r.metering?.route ?? "",
+    api_format: r.metering?.apiFormat ?? null,
+    meter_id: r.metering?.meterId ?? null,
+    reservation_id: r.metering?.reservationId ?? null,
+    ok: r.ok,
+    status: r.status,
+    code: r.code,
+    failure_kind: r.kind,
+    reserved_micros: r.metering?.reservedMicros ?? 0,
+    spent_micros: r.metering?.spentMicros ?? 0,
+    unknown_micros: r.metering?.unknownMicros ?? 0,
+    usage: r.metering?.usage ?? null,
+    latency_ms: r.latencyMs,
+    detail: r.detail,
+  }));
+  const metering = gate.providers?.metering;
+  const spentMicros = settled ? settled.spent_micros : (metering?.spentMicros ?? probes.reduce((s, p) => s + p.spent_micros, 0));
+  const unknownMicros = settled ? settled.unknown_micros : (metering?.unknownMicros ?? probes.reduce((s, p) => s + p.unknown_micros, 0));
+  const unknownCalls = settled ? settled.unknown_calls : (metering?.unknownCalls ?? probes.filter((p) => p.unknown_micros > 0).length);
+  const reservedMicros = metering?.reservedMicros ?? probes.reduce((s, p) => s + p.reserved_micros, 0);
+  const attempted = metering?.attempted ?? probes.length;
+  const succeeded = metering?.succeeded ?? probes.filter((p) => p.ok).length;
+  const failed = metering?.failed ?? probes.filter((p) => !p.ok).length;
+  return {
+    schema_version: 1,
+    kind: "preflight_probe",
+    run_id: runId,
+    lease_id: leaseId,
+    journal,
+    recorded_at: new Date().toISOString(),
+    ok: gate.ok,
+    code: gate.code,
+    attempted,
+    succeeded,
+    failed,
+    reserved_micros: reservedMicros,
+    spent_micros: spentMicros,
+    unknown_micros: unknownMicros,
+    unknown_calls: unknownCalls,
+    cost_usd: Number(((spentMicros + unknownMicros) / 1e6).toFixed(6)),
+    probes,
+  };
+}
+
+function preflightAccountingSummary(receipt: PreflightReceipt, receiptPath: string): {
+  summaryLine: string;
+  sideEffects: string;
+  resourceIds: Record<string, string>;
+  runSummary: RunPreflightSummary;
+} {
+  const summaryLine =
+    "preflight probes metered: " +
+    receipt.attempted +
+    " attempted (" +
+    receipt.succeeded +
+    " succeeded, " +
+    receipt.failed +
+    " failed); spent " +
+    fmtUsd(receipt.spent_micros) +
+    (receipt.unknown_micros ? ", unknown " + fmtUsd(receipt.unknown_micros) : "") +
+    "; lease " +
+    receipt.lease_id +
+    "; receipt " +
+    receiptPath +
+    "; journal " +
+    receipt.journal;
+  const anySpendOrSuccess = receipt.spent_micros > 0 || receipt.unknown_micros > 0 || receipt.succeeded > 0;
+  const sideEffects = anySpendOrSuccess
+    ? "No eval wave was started, but " +
+      receipt.attempted +
+      " live preflight probe(s) ran before stopping (" +
+      receipt.succeeded +
+      " succeeded, " +
+      receipt.failed +
+      " failed): " +
+      fmtUsd(receipt.spent_micros) +
+      " committed" +
+      (receipt.unknown_micros ? " and " + fmtUsd(receipt.unknown_micros) + " held as unknown" : "") +
+      " on settled lease " +
+      receipt.lease_id +
+      "; recorded in " +
+      receiptPath +
+      " and " +
+      receipt.journal +
+      "."
+    : "No eval wave was started. " +
+      receipt.attempted +
+      " preflight probe(s) were attempted with " +
+      fmtUsd(0) +
+      " spent on settled lease " +
+      receipt.lease_id +
+      "; recorded in " +
+      receiptPath +
+      " and " +
+      receipt.journal +
+      ".";
+  const resourceIds: Record<string, string> = {
+    preflight_receipt: receiptPath,
+    proxy_journal: receipt.journal,
+    preflight_lease_id: receipt.lease_id,
+    preflight_probes_attempted: String(receipt.attempted),
+    preflight_probes_succeeded: String(receipt.succeeded),
+    preflight_probes_failed: String(receipt.failed),
+    preflight_spent_micros: String(receipt.spent_micros),
+    preflight_unknown_micros: String(receipt.unknown_micros),
+    preflight_cost_usd: ((receipt.spent_micros + receipt.unknown_micros) / 1e6).toFixed(6),
+  };
+  const runSummary: RunPreflightSummary = {
+    kind: "preflight_probe",
+    receipt: PREFLIGHT_RECEIPT_FILE,
+    lease_id: receipt.lease_id,
+    journal: receipt.journal,
+    ok: receipt.ok,
+    code: receipt.code,
+    attempted: receipt.attempted,
+    succeeded: receipt.succeeded,
+    failed: receipt.failed,
+    reserved_micros: receipt.reserved_micros,
+    spent_micros: receipt.spent_micros,
+    unknown_micros: receipt.unknown_micros,
+    unknown_calls: receipt.unknown_calls,
+    cost_usd: receipt.cost_usd,
+  };
+  return { summaryLine, sideEffects, resourceIds, runSummary };
+}
+
+function settleOpenLeaseIfNeeded(
+  recordPath: string,
+  ledgerOpts: Call["ledger"],
+  leaseId: string,
+  capStopScope?: string,
+): { settledNow: boolean; close: CloseFile | null } {
+  const local = openLocalLedger(ledgerOpts);
+  try {
+    const lease = local.getLease(leaseId);
+    if (!lease || lease.state === "settled" || lease.state === "reconciled") {
+      return { settledNow: false, close: lease?.close ?? null };
+    }
+    return { settledNow: true, close: settleLease(recordPath, local, leaseId, undefined, capStopScope) };
+  } finally {
+    local.close();
+  }
+}
+
+async function runMeteredSkillEvalPreflight(
+  call: Call,
+  report: PreflightReport,
+  opts: {
+    out: string;
+    runId: string;
+    leaseCap: number;
+    keepLeaseOpen: boolean;
+    env: Env;
+    gateOpts: SkillEvalGateOptions;
+  },
+): Promise<MeteredPreflightOutcome> {
+  if (call.dryRun || !shouldEnforcePreflightGate({ budgetCapMicros: call.spendCap })) {
+    return { ran: false, ok: true };
+  }
+  const { providers, models, targets } = preflightTargets(call, report);
+  if (
+    report.gateProof &&
+    isValidPreflightGateProof(report.gateProof, providers, models, undefined, targets)
+  ) {
+    return { ran: false, ok: true };
+  }
+
+  // Check A runs strictly before opening any lease or sending any live provider probe ($0).
+  const selftest = await (opts.gateOpts.preflightSelftest ?? runPreflightSelftest)();
+  if (!selftest.ok) {
+    const failed = selftest.checks.filter((c) => !c.ok).map((c) => c.id + ": " + c.detail);
+    const stop: Stop = {
+      code: "E_PREFLIGHT_SELFTEST",
+      message: "keyless planted-bug selftest failed: " + (failed.join("; ") || "selftest returned ok=false"),
+    };
+    report.stops.push(stop);
+    return { ran: false, ok: false, stops: [stop] };
+  }
+
+  if (targets.length === 0) {
+    const stop: Stop = {
+      code: "E_PREFLIGHT_GATE",
+      message: "preflight-gate requires at least one provider; refusing empty provider list",
+    };
+    report.stops.push(stop);
+    return { ran: false, ok: false, stops: [stop] };
+  }
+
+  const bin = opts.env.GSTACK_EVALS_DOCKER_BIN || "docker";
+  const local = openLocalLedger(call.ledger);
+  let leaseId: string | null = null;
+  let leaseSettled = false;
+  const journal = join(opts.out, "proxy", "journal.ndjson");
+  const receiptPath = join(opts.out, PREFLIGHT_RECEIPT_FILE);
+
+  try {
+    let lease;
+    try {
+      lease = openLease(call.record.path, local, {
+        item: call.item!,
+        run_id: opts.runId,
+        amount_micros: opts.leaseCap,
+        requireAdmission: rigAdmission({ proof: "trial", fingerprint: (proof) => hostFingerprint(proof, bin) }),
+        ...(call.stage ? { stage: call.stage } : {}),
+      });
+    } catch (error) {
+      if (error instanceof LedgerError) {
+        const stop: Stop = { code: error.code, message: error.message };
+        report.stops.push(stop);
+        return { ran: false, ok: false, stops: [stop] };
+      }
+      throw error;
+    }
+    leaseId = lease.lease_id;
+    mkdirSync(join(opts.out, "proxy"), { recursive: true });
+
+    const stopsBefore = report.stops.length;
+    const passedBefore = report.passed.length;
+    const gate = await runLivePreflightGate(call, report, {
+      env: opts.env,
+      fetchImpl: opts.gateOpts.preflightFetch,
+      selftest: async () => selftest,
+      metering: {
+        ledger: local,
+        leaseId,
+        runId: opts.runId,
+        journal,
+        ...(opts.gateOpts.preflightProbeAllowanceMicros !== undefined
+          ? { probeAllowanceMicros: opts.gateOpts.preflightProbeAllowanceMicros }
+          : {}),
+      },
+    });
+    if (!gate) {
+      settleLease(call.record.path, local, leaseId);
+      leaseSettled = true;
+      return { ran: false, ok: true };
+    }
+
+    if (existsSync(journal)) {
+      await reconcileJournal(journal, local);
+    }
+
+    const newStops = report.stops.slice(stopsBefore);
+    const passedLine = report.passed.length > passedBefore ? report.passed[report.passed.length - 1]! : null;
+    let settled: CloseFile | null = null;
+    if (!gate.ok || !opts.keepLeaseOpen) {
+      const journaled = existsSync(journal) ? journalCapStops(journal) : [];
+      const capStopped = gate.code === "CAP_STOP" || journaled.includes(leaseId);
+      const stopScope = capStopped && call.stage ? STAGE_STOP_SCOPE : journaledStop(local, leaseId, { cap_stops: journaled });
+      settled = settleLease(call.record.path, local, leaseId, undefined, stopScope);
+      leaseSettled = true;
+    }
+
+    const receipt = buildPreflightReceipt(opts.runId, leaseId, journal, gate, settled);
+    atomicWriteJson(receiptPath, receipt);
+    const { summaryLine, sideEffects, resourceIds, runSummary } = preflightAccountingSummary(receipt, receiptPath);
+
+    return {
+      ran: true,
+      ok: gate.ok,
+      receipt,
+      receiptPath,
+      journal,
+      leaseId,
+      settled,
+      sharedLeaseId: gate.ok && opts.keepLeaseOpen ? leaseId : null,
+      stops: newStops,
+      summaryLine,
+      sideEffects,
+      resourceIds,
+      runSummary,
+      passedLine,
+    };
+  } catch (error) {
+    if (leaseId && !leaseSettled) {
+      try {
+        if (existsSync(journal)) await reconcileJournal(journal, local);
+      } catch {}
+      try {
+        settleLease(call.record.path, local, leaseId);
+      } catch {}
+    }
+    throw error;
+  } finally {
+    local.close();
+  }
 }
 
 export async function skillEvalCommand(argv: string[], io: Io = consoleIo, env: Env = process.env, mode: "run" | "preflight" = "run", gateOpts: SkillEvalGateOptions = {}): Promise<number> {
@@ -173,9 +566,9 @@ export async function skillEvalCommand(argv: string[], io: Io = consoleIo, env: 
       io.out(json ? JSON.stringify(report.plan) : planLines(report.plan!, call.parallel).join("\n"));
       return 0;
     }
-    let ranLiveProviderProbe = false;
-    if (!call.dryRun && !isFakeHost(env) && report.stops.length === 0) {
-      if (mode === "preflight" && !shouldEnforcePreflightGate({ budgetCapMicros: call.spendCap })) {
+    let preflightMetered: Extract<MeteredPreflightOutcome, { ran: true }> | null = null;
+    if (mode === "preflight" && !call.dryRun && !isFakeHost(env) && report.stops.length === 0) {
+      if (!shouldEnforcePreflightGate({ budgetCapMicros: call.spendCap })) {
         // Under $100, preflight stays strictly $0 by running Check A (keyless planted-bug selftest) only.
         const st = await (gateOpts.preflightSelftest ?? runPreflightSelftest)();
         if (!st.ok) {
@@ -184,28 +577,69 @@ export async function skillEvalCommand(argv: string[], io: Io = consoleIo, env: 
         } else {
           report.passed.push("preflight-gate: keyless planted-bug selftest passed ($0 API)");
         }
-      } else if (!(mode === "run" && call.resume)) {
-        // For --resume runs, crash recovery (recoverRun) runs first inside runOnRealHost before Check B.
-        const gateRes = await runLivePreflightGate(call, report, {
+      } else {
+        const metered = await runMeteredSkillEvalPreflight(call, report, {
+          out: call.out.path,
+          runId: call.runId,
+          leaseCap: call.spendCap!,
+          keepLeaseOpen: false,
           env,
-          fetchImpl: gateOpts.preflightFetch,
-          selftest: gateOpts.preflightSelftest,
+          gateOpts,
         });
-        if (gateRes) ranLiveProviderProbe = true;
+        if (metered.ran) preflightMetered = metered;
       }
     }
     if (!json) for (const line of report.passed) io.out("ok " + line);
     if (report.stops.length) {
       if (report.plan && report.stops.some((s) => s.code === "E_USAGE" && s.message.startsWith("--spend-cap"))) io.out(planLines(report.plan, call.parallel).join("\n"));
+      if (preflightMetered) {
+        for (const s of report.stops) io.err(codeLines(s.code, [s.message, preflightMetered.summaryLine], s.fix));
+        if (json) {
+          const baseCtx = errorContext(call, report.env_names, env);
+          writeErrorRecord(
+            call.out.path,
+            errorRecord(
+              {
+                code: report.stops[0]!.code,
+                operation: "preflight",
+                message: report.stops.map((s) => s.code + " " + s.message).join("\n") + "\n" + preflightMetered.summaryLine,
+                side_effects: preflightMetered.sideEffects,
+                context: { ...baseCtx, resource_ids: { ...baseCtx.resource_ids, ...preflightMetered.resourceIds } },
+              },
+              env,
+            ),
+            io.out,
+          );
+        }
+        return 2;
+      }
       return refuse(report.stops, report.env_names);
     }
     if (mode === "preflight") {
-      const spendNote = ranLiveProviderProbe
-        ? "1 minimal token-capped provider probe per route (typical <$0.001, estimated <=$0.01 on priced routes); no eval wave spent"
+      const spendNote = preflightMetered
+        ? preflightMetered.receipt.succeeded +
+          "/" +
+          preflightMetered.receipt.attempted +
+          " live preflight probe(s) metered on lease " +
+          preflightMetered.leaseId +
+          " (spent " +
+          fmtUsd(preflightMetered.receipt.spent_micros) +
+          (preflightMetered.receipt.unknown_micros ? ", unknown " + fmtUsd(preflightMetered.receipt.unknown_micros) : "") +
+          "; receipt " +
+          preflightMetered.receiptPath +
+          "); no eval wave spent"
         : "nothing was spent";
       io.out(
         json
-          ? JSON.stringify({ preflight: "pass", steps: report.passed, live_provider_probe: ranLiveProviderProbe, warnings: report.warnings.map((w) => w.code + " " + w.message) })
+          ? JSON.stringify({
+              preflight: "pass",
+              steps: report.passed,
+              live_provider_probe: preflightMetered !== null,
+              ...(preflightMetered
+                ? { preflight_probes: { ...preflightMetered.receipt, receipt: preflightMetered.receiptPath } }
+                : {}),
+              warnings: report.warnings.map((w) => w.code + " " + w.message),
+            })
           : "PREFLIGHT: pass (" + report.passed.length + " steps; " + spendNote + ")",
       );
       return 0;
@@ -285,6 +719,7 @@ interface RunFile {
   held_before?: number;
   repair: string | null;
   recovery: { lease_id: string; proxy_container: string; journal: string } | null;
+  preflight?: RunPreflightSummary;
   ended?: { exit_code: number; reasons: string[]; committed: number; held?: number };
 }
 
@@ -329,24 +764,80 @@ export async function runOnRealHost(call: Call, report: PreflightReport, io: Io,
       }
     }
   }
-  // Enforce pre-fleet gate strictly AFTER any crash recovery (so dead proxy/lease always settle) and BEFORE makeRig / any new lease.
-  const gateBefore = report.stops.length;
-  await runLivePreflightGate(call, report, {
+  const priorCommittedBefore = prior ? prior.committed_before + (prior.ended?.committed ?? 0) : 0;
+  let committedBefore = priorCommittedBefore;
+  const runId = prior?.run_id ?? call.runId;
+  const verdictId = prior && !resume?.repair ? prior.verdict_id : call.runId;
+  const priorHeldBefore = prior ? (prior.held_before ?? 0) + (prior.ended?.held ?? 0) : 0;
+  let heldBefore = priorHeldBefore;
+  const totalCap = Math.max(0, call.spendCap! - committedBefore - heldBefore);
+  const reusePreflightLease = gateOpts.reusePreflightLease ?? (makeRig === dockerRig);
+
+  // Enforce pre-fleet gate strictly AFTER any crash recovery (so dead proxy/lease always settle) and BEFORE makeRig.
+  // Live probes (>= $100) are budgeted and metered through MeteringProxy on a real lease and recorded in <out>/proxy/journal.ndjson and <out>/preflight.json.
+  const preflightOutcome = await runMeteredSkillEvalPreflight(call, report, {
+    out,
+    runId,
+    leaseCap: totalCap,
+    keepLeaseOpen: reusePreflightLease,
     env,
-    fetchImpl: gateOpts.preflightFetch,
-    selftest: gateOpts.preflightSelftest,
+    gateOpts,
   });
-  if (report.stops.length > gateBefore) {
-    const newStops = report.stops.slice(gateBefore);
-    printStops(io, newStops);
+  if (!preflightOutcome.ok) {
+    if (preflightOutcome.ran) {
+      const settled = preflightOutcome.settled;
+      const failRunRecord: RunFile = {
+        schema_version: 1,
+        run_id: runId,
+        verdict_id: verdictId,
+        started_at: new Date(started).toISOString(),
+        committed_before: committedBefore,
+        ...(heldBefore ? { held_before: heldBefore } : {}),
+        repair: resume?.repair ?? null,
+        recovery: null,
+        preflight: preflightOutcome.runSummary,
+        ended: {
+          exit_code: 2,
+          reasons: preflightOutcome.stops.map((s) => s.code + " " + s.message),
+          committed: settled?.spent_micros ?? preflightOutcome.receipt.spent_micros,
+          ...((settled?.unknown_micros ?? preflightOutcome.receipt.unknown_micros)
+            ? { held: settled?.unknown_micros ?? preflightOutcome.receipt.unknown_micros }
+            : {}),
+        },
+      };
+      atomicWriteJson(runFile, failRunRecord);
+      for (const s of preflightOutcome.stops) io.err(codeLines(s.code, [s.message, preflightOutcome.summaryLine], s.fix));
+      if (json) {
+        const baseCtx = errorContext(call, report.env_names, env);
+        writeErrorRecord(
+          out,
+          errorRecord(
+            {
+              code: preflightOutcome.stops[0]!.code,
+              operation: "preflight",
+              message: preflightOutcome.stops.map((s) => s.code + " " + s.message).join("\n") + "\n" + preflightOutcome.summaryLine,
+              side_effects: preflightOutcome.sideEffects,
+              context: {
+                ...baseCtx,
+                resource_ids: { ...baseCtx.resource_ids, out, run_id: runId, ...preflightOutcome.resourceIds },
+              },
+            },
+            env,
+          ),
+          io.out,
+        );
+      }
+      return 2;
+    }
+    printStops(io, preflightOutcome.stops);
     if (json) {
       writeErrorRecord(
         out,
         errorRecord(
           {
-            code: newStops[0]!.code,
+            code: preflightOutcome.stops[0]!.code,
             operation: "preflight",
-            message: newStops.map((s) => s.code + " " + s.message).join("\n"),
+            message: preflightOutcome.stops.map((s) => s.code + " " + s.message).join("\n"),
             context: errorContext(call, report.env_names, env),
           },
           env,
@@ -356,26 +847,69 @@ export async function runOnRealHost(call: Call, report: PreflightReport, io: Io,
     }
     return 2;
   }
-  const committedBefore = prior ? prior.committed_before + (prior.ended?.committed ?? 0) : 0;
-  const runId = prior?.run_id ?? call.runId;
-  const verdictId = prior && !resume?.repair ? prior.verdict_id : call.runId;
-  const heldBefore = prior ? (prior.held_before ?? 0) + (prior.ended?.held ?? 0) : 0;
-  const cap = Math.max(0, call.spendCap! - committedBefore - heldBefore);
+
+  let sharedLeaseId: string | null = null;
+  let preflightUnknownCalls = 0;
+  let preflightRunSummary: RunPreflightSummary | undefined;
+  let cap = totalCap;
+  if (preflightOutcome.ran) {
+    preflightRunSummary = preflightOutcome.runSummary;
+    if (!json && preflightOutcome.passedLine) io.out("ok " + preflightOutcome.passedLine);
+    if (preflightOutcome.sharedLeaseId) {
+      sharedLeaseId = preflightOutcome.sharedLeaseId;
+      cap = Math.max(0, totalCap - preflightOutcome.receipt.spent_micros - preflightOutcome.receipt.unknown_micros);
+    } else if (preflightOutcome.settled) {
+      committedBefore += preflightOutcome.settled.spent_micros;
+      heldBefore += preflightOutcome.settled.unknown_micros;
+      preflightUnknownCalls = preflightOutcome.settled.unknown_calls;
+      cap = Math.max(0, call.spendCap! - committedBefore - heldBefore);
+    }
+  }
+
   const holder = call.arms.arms.find((a) => a.kind === "overlay" && a.dir !== null);
   const skill = call.arms.skill?.name ?? (holder && holder.kind === "overlay" && holder.dir ? skillName(holder.dir) : null);
   const nonce = randomUUID().slice(0, 8);
   const outputCaps = Object.fromEntries(call.models.map((m) => [m, outputCapsFor(m, call)]));
   let rig: HostRig;
   try {
-    rig = makeRig({ ...call, runId, out: { ...call.out, path: out } }, { env, skill, nonce, cap });
+    rig = makeRig({ ...call, runId, out: { ...call.out, path: out } }, { env, skill, nonce, cap, ...(sharedLeaseId ? { lease: sharedLeaseId } : {}) });
   } catch (error) {
+    let closedShared: CloseFile | null = null;
+    if (sharedLeaseId) {
+      closedShared = settleOpenLeaseIfNeeded(call.record.path, call.ledger, sharedLeaseId).close;
+    }
     const message = String((error as Error)?.message ?? error);
     const code = error instanceof LedgerError ? error.code : message.split(":")[0]!;
+    if (preflightOutcome.ran) {
+      const committedOnFail = sharedLeaseId
+        ? (closedShared?.spent_micros ?? preflightOutcome.receipt.spent_micros)
+        : (preflightOutcome.settled?.spent_micros ?? preflightOutcome.receipt.spent_micros);
+      const heldOnFail = sharedLeaseId
+        ? (closedShared?.unknown_micros ?? preflightOutcome.receipt.unknown_micros)
+        : (preflightOutcome.settled?.unknown_micros ?? preflightOutcome.receipt.unknown_micros);
+      atomicWriteJson(runFile, {
+        schema_version: 1,
+        run_id: runId,
+        verdict_id: verdictId,
+        started_at: new Date(started).toISOString(),
+        committed_before: priorCommittedBefore,
+        ...(priorHeldBefore ? { held_before: priorHeldBefore } : {}),
+        repair: resume?.repair ?? null,
+        recovery: null,
+        preflight: preflightRunSummary,
+        ended: {
+          exit_code: 2,
+          reasons: [isReasonCode(code) ? code + " " + (error instanceof LedgerError ? message : message.slice(code.length + 1).trim()) : message],
+          committed: committedOnFail,
+          ...(heldOnFail ? { held: heldOnFail } : {}),
+        },
+      } satisfies RunFile);
+    }
     if (!isReasonCode(code)) throw error;
     printStops(io, [{ code, message: error instanceof LedgerError ? message : message.slice(code.length + 1).trim() }]);
     return 2;
   }
-  const record: RunFile = { schema_version: 1, run_id: runId, verdict_id: verdictId, started_at: new Date(started).toISOString(), committed_before: committedBefore, ...(heldBefore ? { held_before: heldBefore } : {}), repair: resume?.repair ?? null, recovery: rig.recovery };
+  const record: RunFile = { schema_version: 1, run_id: runId, verdict_id: verdictId, started_at: new Date(started).toISOString(), committed_before: committedBefore, ...(heldBefore ? { held_before: heldBefore } : {}), repair: resume?.repair ?? null, recovery: rig.recovery, ...(preflightRunSummary ? { preflight: preflightRunSummary } : {}) };
   mkdirSync(out, { recursive: true });
   writeFileSync(runFile, JSON.stringify(record, null, 2) + "\n");
   const pins = JSON.parse(readFileSync(join(REPO_ROOT, "docker", "host-cli.json"), "utf8")) as Record<string, string | null>;
@@ -391,7 +925,19 @@ export async function runOnRealHost(call: Call, report: PreflightReport, io: Io,
   } finally {
     // A stage whose run stopped on its cap settles with the stop, in the write that closes it, so no later stage of the
     // shared budget is admitted: a cap stop is not retried under another stage's name.
-    spend = await rig.close(call.stage && run?.stopped ? { cap_stop: STAGE_STOP_SCOPE } : undefined);
+    const capStopScope = call.stage && run?.stopped ? STAGE_STOP_SCOPE : undefined;
+    spend = await rig.close(capStopScope ? { cap_stop: capStopScope } : undefined);
+    if (sharedLeaseId) {
+      const fallback = settleOpenLeaseIfNeeded(call.record.path, call.ledger, sharedLeaseId, capStopScope);
+      if (fallback.settledNow && fallback.close) {
+        spend = {
+          committed: spend.committed + fallback.close.spent_micros,
+          held: (spend.held ?? 0) + fallback.close.unknown_micros,
+          unknown: spend.unknown + fallback.close.unknown_calls,
+          lease_id: sharedLeaseId,
+        };
+      }
+    }
   }
   if (run.stale.length) {
     printStops(io, run.stale);
@@ -400,7 +946,7 @@ export async function runOnRealHost(call: Call, report: PreflightReport, io: Io,
   }
   for (const f of run.calibrationFailures) io.err(codeLines(f.code, [f.message], f.fix));
   if (call.calibrate) {
-    const exit = finishCalibration(run, run.calibrationFailures, { committed: committedBefore + spend.committed, unknown: spend.unknown, lease_id: spend.lease_id, cap: call.spendCap! }, out, io, json);
+    const exit = finishCalibration(run, run.calibrationFailures, { committed: committedBefore + spend.committed, unknown: preflightUnknownCalls + spend.unknown, lease_id: spend.lease_id, cap: call.spendCap! }, out, io, json);
     writeFileSync(runFile, JSON.stringify({ ...record, ended: { exit_code: exit, reasons: run.calibrationFailures.map((f) => f.code), committed: spend.committed, ...(spend.held ? { held: spend.held } : {}) } }, null, 2) + "\n");
     return exit;
   }
@@ -415,7 +961,7 @@ export async function runOnRealHost(call: Call, report: PreflightReport, io: Io,
     arm_trees: Object.fromEntries(call.arms.arms.flatMap((a) => (a.kind === "overlay" && a.dir ? [[a.name, treeSha256(readSkillFiles(a.dir))]] : []))),
     lock: report.lock ? { tasks_sha256: report.lock.lock.tasks.sha256, ext_sha256: report.lock.lock.ext?.sha256 ?? null, commit: report.lock.commit, post_hoc: false } : null,
     levels: null,
-    spend: { ledger: call.ledger.path, ledger_record: call.record.path, committed: committedBefore + spend.committed, reserved: 0, unknown: spend.unknown, cap: call.spendCap!, line_item: call.item, lease_id: spend.lease_id, approval: null, caps_history: [call.spendCap!] },
+    spend: { ledger: call.ledger.path, ledger_record: call.record.path, committed: committedBefore + spend.committed, reserved: 0, unknown: preflightUnknownCalls + spend.unknown, cap: call.spendCap!, line_item: call.item, lease_id: spend.lease_id, approval: null, caps_history: [call.spendCap!] },
     adjudication: { blinded: true, judge_model: judged ? call.judgeModel : null },
     resumed_from: prior ? prior.verdict_id : null,
     wall_s: (Date.now() - started) / 1000,

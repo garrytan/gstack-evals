@@ -52,6 +52,8 @@ export interface ErrorInput {
   trace?: string | null;
   /** Retries the caller allows; defaults to 1 when a retry is safe and 0 when it is not. */
   retry_max?: number;
+  /** Optional caller-supplied side-effects summary when runtime metering observed actual external calls or spend. */
+  side_effects?: string;
 }
 
 function causeOf(cause: unknown, env: Record<string, string | undefined>): ErrorRecord["cause"] {
@@ -77,7 +79,7 @@ export function errorRecord(input: ErrorInput, env: Record<string, string | unde
     context: input.context,
     fix: info.fix,
     doc: docAnchor(input.code),
-    side_effects: info.side_effects,
+    side_effects: input.side_effects ? scrubSecrets(input.side_effects, env) : info.side_effects,
     retry: { safe: info.retry_safe, max: input.retry_max ?? (info.retry_safe ? 1 : 0) },
     resumable: info.resumable,
     correlation_id: input.correlation_id ?? (input.code === "E_INTERNAL" ? randomUUID() : null),

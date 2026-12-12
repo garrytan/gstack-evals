@@ -14,9 +14,10 @@
 // review-units, and skill-eval). Frozen historical Lane B L1_PROFILE retains its Profile.beforeBoot hook so offline
 // l1-host tests stay keyless. Keyless unit tests inject deterministic mock fetch / selftest functions.
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { PANEL_ROUTES } from "../adapters/judge.ts";
 import { cellFor } from "../arms/cells.ts";
 import { CODES, docAnchor, type ReasonCode } from "../errors/codes.ts";
@@ -27,7 +28,7 @@ import { MeteringProxy, type BindRequest } from "../runner/proxy/metering-proxy.
 import { checkVacuity, type ShellRunner } from "../skill-eval/contract/vacuity.ts";
 import { DEFAULT_POLICY, familyOf, loadPolicy, type LoadedPolicy } from "../skill-eval/cli/policy.ts";
 import { scrubSecrets } from "../skill-eval/verdict/error-record.ts";
-import type { CallOutcome, CellAttempt, LedgerReply, Reservation, ReservationLedger } from "../types.ts";
+import type { CallOutcome, CellAttempt, LedgerReply, Reservation, ReservationLedger, TokenUsage } from "../types.ts";
 import { verifyOutboundInternetKillConfig } from "./rig-probes.ts";
 import { auditSandboxRepo, sanitizeSandboxRepo } from "./sandbox-hygiene.ts";
 
@@ -62,7 +63,9 @@ export type ProviderFailureKind =
   | "http_error"
   | "network_error"
   | "timeout"
-  | "empty_200";
+  | "empty_200"
+  | "cap_stop"
+  | "proxy_refused";
 
 export interface ProviderResponseClassification {
   ok: boolean;
@@ -76,12 +79,55 @@ export interface ProviderResponseClassification {
   textPreviewLength: number;
 }
 
+export interface ProviderProbeMetering {
+  kind: "preflight_probe";
+  leaseId: string;
+  meterId: string | null;
+  reservationId: string | null;
+  route: string;
+  apiFormat: OpenRouterApiFormat | null;
+  reservedMicros: number;
+  spentMicros: number;
+  unknownMicros: number;
+  usage: TokenUsage | null;
+  capStop?: boolean;
+}
+
+export interface ProviderPreflightMeteringSummary {
+  kind: "preflight_probe";
+  leaseId: string;
+  journal: string;
+  attempted: number;
+  succeeded: number;
+  failed: number;
+  reservedMicros: number;
+  spentMicros: number;
+  unknownMicros: number;
+  unknownCalls: number;
+  capStop: boolean;
+}
+
+export interface PreflightMeteringOptions {
+  /** Local ledger holding the open lease that bounds and settles every live preflight probe. */
+  ledger: ReservationLedger;
+  /** Open lease id in ledger against which probes reserve and settle. */
+  leaseId: string;
+  /** Run id stamped onto probe CellAttempt and journal records (zero task data). */
+  runId: string;
+  /** Append-only proxy journal path (e.g. <out>/proxy/journal.ndjson). */
+  journal: string;
+  /** Optional path for the temporary loopback management unix socket. */
+  managementSocket?: string;
+  /** Optional per-probe slot allowance ceiling in micro-dollars (defaults to 1_000_000 = $1.00; lease cap still enforces overall budget). */
+  probeAllowanceMicros?: number;
+}
+
 export interface ProviderProbeResult {
   provider: PreflightProvider;
   envVar: string;
   model: string;
   ok: boolean;
-  code: "E_PROVIDER_PREFLIGHT" | null;
+  code: "E_PROVIDER_PREFLIGHT" | "CAP_STOP" | null;
   kind: ProviderFailureKind | null;
   status: number | null;
   detail: string;
@@ -90,6 +136,8 @@ export interface ProviderProbeResult {
   totalTokens: number | null;
   /** True only when OpenRouter request included google-vertex provider pin. */
   vertexPinned?: boolean;
+  /** Present when probes ran through MeteringProxy against a live lease and journal. */
+  metering?: ProviderProbeMetering;
 }
 
 export type SelftestCheckId =
@@ -131,9 +179,10 @@ export interface PreflightTarget {
 
 export interface ProviderPreflightReport {
   ok: boolean;
-  code: "E_PROVIDER_PREFLIGHT" | null;
+  code: "E_PROVIDER_PREFLIGHT" | "CAP_STOP" | null;
   providers: PreflightProvider[];
   results: ProviderProbeResult[];
+  metering?: ProviderPreflightMeteringSummary;
   durationMs: number;
 }
 
@@ -277,7 +326,7 @@ export function isValidPreflightGateProof(
 
 export interface PreflightGateReport {
   ok: boolean;
-  code: "E_PREFLIGHT_SELFTEST" | "E_PROVIDER_PREFLIGHT" | "E_PREFLIGHT_GATE" | null;
+  code: "E_PREFLIGHT_SELFTEST" | "E_PROVIDER_PREFLIGHT" | "E_PREFLIGHT_GATE" | "CAP_STOP" | null;
   reason: string | null;
   selftest: SelftestReport;
   providers: ProviderPreflightReport | null;
@@ -301,6 +350,10 @@ export interface ProviderPreflightOptions {
   targets?: readonly PreflightTarget[];
   fetchImpl?: FetchLike;
   timeoutMs?: number;
+  /** When set, routes every live probe through MeteringProxy backed by the given open lease and append-only proxy journal. */
+  metering?: PreflightMeteringOptions;
+  /** Stop immediately after the first failing target (defaults to true when metering is set, false otherwise). */
+  failFast?: boolean;
 }
 
 export interface PreflightGateOptions extends ProviderPreflightOptions {
@@ -316,10 +369,10 @@ export interface PreflightGateOptions extends ProviderPreflightOptions {
 }
 
 export class PreflightGateError extends Error {
-  readonly code: "E_PREFLIGHT_SELFTEST" | "E_PROVIDER_PREFLIGHT" | "E_PREFLIGHT_GATE";
+  readonly code: "E_PREFLIGHT_SELFTEST" | "E_PROVIDER_PREFLIGHT" | "E_PREFLIGHT_GATE" | "CAP_STOP";
   readonly report: PreflightGateReport;
 
-  constructor(code: "E_PREFLIGHT_SELFTEST" | "E_PROVIDER_PREFLIGHT" | "E_PREFLIGHT_GATE", message: string, report: PreflightGateReport) {
+  constructor(code: "E_PREFLIGHT_SELFTEST" | "E_PROVIDER_PREFLIGHT" | "E_PREFLIGHT_GATE" | "CAP_STOP", message: string, report: PreflightGateReport) {
     super(code + " " + message);
     this.name = "PreflightGateError";
     this.code = code;
@@ -1229,6 +1282,500 @@ export function buildProviderProbeRequest(
   };
 }
 
+interface ProbeJournalAccounting {
+  reservationId: string | null;
+  reservedMicros: number;
+  spentMicros: number;
+  unknownMicros: number;
+  usage: TokenUsage | null;
+  refusalCode: string | null;
+}
+
+function readProbeJournalAccounting(journalPath: string, offsetBefore: number, meterId: string): ProbeJournalAccounting {
+  const out: ProbeJournalAccounting = {
+    reservationId: null,
+    reservedMicros: 0,
+    spentMicros: 0,
+    unknownMicros: 0,
+    usage: null,
+    refusalCode: null,
+  };
+  if (!existsSync(journalPath)) return out;
+  const size = statSync(journalPath).size;
+  if (size <= offsetBefore) return out;
+  const len = size - offsetBefore;
+  const buf = Buffer.alloc(len);
+  const fd = openSync(journalPath, "r");
+  let bytesRead = 0;
+  try {
+    while (bytesRead < len) {
+      const n = readSync(fd, buf, bytesRead, len - bytesRead, offsetBefore + bytesRead);
+      if (n <= 0) break;
+      bytesRead += n;
+    }
+  } finally {
+    closeSync(fd);
+  }
+  const chunk = buf.subarray(0, bytesRead).toString("utf8");
+  let sawOutcome = false;
+  for (const raw of chunk.split("\n")) {
+    if (!raw.trim()) continue;
+    let line: Record<string, unknown>;
+    try {
+      line = JSON.parse(raw) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    const lineMeter =
+      typeof line.meter_id === "string"
+        ? line.meter_id
+        : typeof (line.cell as { meter_id?: unknown } | undefined)?.meter_id === "string"
+          ? (line.cell as { meter_id: string }).meter_id
+          : null;
+    if (lineMeter !== meterId) continue;
+    if (line.kind === "request") {
+      if (typeof line.reservation_id === "string") out.reservationId = line.reservation_id;
+      if (typeof line.max_micros === "number" && Number.isFinite(line.max_micros)) out.reservedMicros = line.max_micros;
+    } else if (line.kind === "outcome") {
+      sawOutcome = true;
+      if (typeof line.reservation_id === "string" && !out.reservationId) out.reservationId = line.reservation_id;
+      const outcome = line.outcome as CallOutcome | undefined;
+      if (outcome?.kind === "spent") {
+        out.spentMicros = outcome.spent_micros;
+        out.unknownMicros = 0;
+        out.usage = outcome.usage;
+      } else if (outcome?.kind === "unknown") {
+        out.spentMicros = 0;
+        out.unknownMicros = out.reservedMicros;
+        out.usage = null;
+      }
+    } else if (line.kind === "refusal" && typeof line.code === "string") {
+      out.refusalCode = line.code;
+    }
+  }
+  if (out.reservationId && !sawOutcome) {
+    out.unknownMicros = out.reservedMicros;
+  }
+  return out;
+}
+
+function isAbortLikeError(error: unknown): boolean {
+  return error instanceof Error && (error.name === "AbortError" || /abort|timed?\s*out/i.test(error.message));
+}
+
+function parseProxyProblem(text: string): { code: string | null; detail: string | null } {
+  try {
+    const parsed = JSON.parse(text) as { code?: unknown; detail?: unknown; error?: { message?: unknown } };
+    const code = typeof parsed.code === "string" ? parsed.code : null;
+    const detail =
+      typeof parsed.detail === "string"
+        ? parsed.detail
+        : typeof parsed.error?.message === "string"
+          ? parsed.error.message
+          : null;
+    return { code, detail };
+  } catch {
+    return { code: null, detail: null };
+  }
+}
+
+async function runMeteredProviderPreflight(
+  targets: readonly PreflightTarget[],
+  uniqueProviders: PreflightProvider[],
+  options: ProviderPreflightOptions,
+  started: number,
+): Promise<ProviderPreflightReport> {
+  const metering = options.metering!;
+  const env = options.env ?? process.env;
+  const fetchImpl: FetchLike = options.fetchImpl ?? ((input, init) => fetch(input, init));
+  const timeoutMs = options.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
+  const failFast = options.failFast ?? true;
+  const probeAllowance = metering.probeAllowanceMicros ?? 1_000_000;
+  mkdirSync(dirname(metering.journal), { recursive: true });
+  const socketPath =
+    metering.managementSocket ?? join(tmpdir(), "gse-pf-" + randomBytes(6).toString("hex") + ".sock");
+  const managementToken = randomBytes(24).toString("hex");
+
+  let currentUpstream: {
+    called: boolean;
+    status: number | null;
+    bodyText: string | null;
+    bodyReadError: unknown;
+    error: unknown;
+  } | null = null;
+
+  const proxyEnv: Record<string, string | undefined> = { ...env };
+  for (const keyName of Object.values(PROVIDER_KEY_ENV)) {
+    const raw = proxyEnv[keyName];
+    if (typeof raw === "string") proxyEnv[keyName] = raw.trim();
+  }
+
+  const proxy = new MeteringProxy({
+    ledger: metering.ledger,
+    leaseId: metering.leaseId,
+    host: "127.0.0.1",
+    port: 0,
+    managementSocket: socketPath,
+    managementToken,
+    journal: metering.journal,
+    retry: { attempts: 1, elapsed_ms: Math.max(1_000, timeoutMs) },
+    env: proxyEnv,
+    freeNoUsage5xx: true,
+    fetch: async (url, init) => {
+      if (currentUpstream) currentUpstream.called = true;
+      try {
+        const res = await fetchImpl(url, { ...init, redirect: "error" });
+        if (currentUpstream) {
+          currentUpstream.status = res.status;
+          try {
+            const cloned = res.clone();
+            currentUpstream.bodyText = await cloned.text();
+          } catch (err) {
+            currentUpstream.bodyReadError = err;
+          }
+        }
+        return res;
+      } catch (err) {
+        if (currentUpstream) currentUpstream.error = err;
+        throw err;
+      }
+    },
+  });
+
+  const results: ProviderProbeResult[] = [];
+  proxy.start();
+  try {
+    for (let idx = 0; idx < targets.length; idx++) {
+      const target = targets[idx]!;
+      const provider = target.provider;
+      const pStart = Date.now();
+      const envVar = PROVIDER_KEY_ENV[provider];
+      const model = target.model;
+
+      if (provider !== "anthropic" && provider !== "openai" && provider !== "openrouter") {
+        const result: ProviderProbeResult = {
+          provider,
+          envVar,
+          model,
+          ok: false,
+          code: "E_PROVIDER_PREFLIGHT",
+          kind: "proxy_refused",
+          status: null,
+          detail: "provider " + provider + " has no metered proxy route; refusing unmetered live preflight probe",
+          latencyMs: Date.now() - pStart,
+          outputTokens: null,
+          totalTokens: null,
+          metering: {
+            kind: "preflight_probe",
+            leaseId: metering.leaseId,
+            meterId: null,
+            reservationId: null,
+            route: "",
+            apiFormat: target.apiFormat ?? null,
+            reservedMicros: 0,
+            spentMicros: 0,
+            unknownMicros: 0,
+            usage: null,
+          },
+        };
+        results.push(result);
+        proxy.recordPreflightProbe({
+          lease_id: metering.leaseId,
+          run_id: metering.runId,
+          meter_id: null,
+          reservation_id: null,
+          provider,
+          model,
+          route: "",
+          api_format: target.apiFormat ?? null,
+          ok: false,
+          status: null,
+          code: result.code,
+          failure_kind: result.kind,
+          reserved_micros: 0,
+          spent_micros: 0,
+          unknown_micros: 0,
+          usage: null,
+          latency_ms: result.latencyMs,
+        });
+        if (failFast) break;
+        continue;
+      }
+
+      const rawKey = env[envVar];
+      const apiKey = typeof rawKey === "string" ? rawKey.trim() : "";
+      const req = buildProviderProbeRequest(provider, apiKey || "missing-key", model, target.providerPin, {
+        apiFormat: target.apiFormat,
+        providerRouting: target.providerRouting,
+      });
+      const proxyRoute = new URL(req.url).pathname.replace(/^\/api(?=\/v1\/)/, "");
+
+      if (!apiKey) {
+        const result: ProviderProbeResult = {
+          provider,
+          envVar,
+          model: req.model,
+          ok: false,
+          code: "E_PROVIDER_PREFLIGHT",
+          kind: "missing_key",
+          status: null,
+          detail: "missing or blank environment variable " + envVar + " (key values are never printed)",
+          latencyMs: Date.now() - pStart,
+          outputTokens: null,
+          totalTokens: null,
+          ...(req.vertexPinned !== undefined ? { vertexPinned: req.vertexPinned } : {}),
+          metering: {
+            kind: "preflight_probe",
+            leaseId: metering.leaseId,
+            meterId: null,
+            reservationId: null,
+            route: proxyRoute,
+            apiFormat: req.apiFormat ?? null,
+            reservedMicros: 0,
+            spentMicros: 0,
+            unknownMicros: 0,
+            usage: null,
+          },
+        };
+        results.push(result);
+        proxy.recordPreflightProbe({
+          lease_id: metering.leaseId,
+          run_id: metering.runId,
+          meter_id: null,
+          reservation_id: null,
+          provider,
+          model: req.model,
+          route: proxyRoute,
+          api_format: req.apiFormat ?? null,
+          ok: false,
+          status: null,
+          code: result.code,
+          failure_kind: result.kind,
+          reserved_micros: 0,
+          spent_micros: 0,
+          unknown_micros: 0,
+          usage: null,
+          latency_ms: result.latencyMs,
+        });
+        if (failFast) break;
+        continue;
+      }
+
+      const secrets = collectKnownSecrets(env, [apiKey]);
+      const binding = proxy.bind({
+        cell: {
+          run_id: metering.runId,
+          arm: "preflight_probe",
+          task: "preflight_probe",
+          model: req.model,
+          trial: 0,
+          attempt: idx + 1,
+        },
+        models: [provider + ":" + req.model],
+        allowance_micros: probeAllowance,
+        call_kind: "preflight_probe",
+      });
+      secrets.push(binding.token);
+
+      const journalOffsetBefore = existsSync(metering.journal) ? statSync(metering.journal).size : 0;
+      currentUpstream = { called: false, status: null, bodyText: null, bodyReadError: null, error: null };
+      const controller = new AbortController();
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, timeoutMs);
+
+      let proxyStatus: number | null = null;
+      let proxyBodyText = "";
+      let proxyFetchError: unknown = null;
+
+      try {
+        const proxyHeaders: Record<string, string> = {
+          "content-type": "application/json",
+          authorization: "Bearer " + binding.token,
+        };
+        if (provider === "anthropic" || (provider === "openrouter" && req.apiFormat === "messages")) {
+          proxyHeaders["anthropic-version"] = "2023-06-01";
+        }
+        const proxyUrl = "http://127.0.0.1:" + proxy.port + "/" + binding.slot + "/" + provider + proxyRoute;
+        const proxyRes = await fetch(proxyUrl, {
+          method: "POST",
+          headers: proxyHeaders,
+          body: req.init.body,
+          redirect: "error",
+          signal: controller.signal,
+        });
+        proxyStatus = proxyRes.status;
+        proxyBodyText = await proxyRes.text();
+      } catch (error) {
+        proxyFetchError = error;
+      } finally {
+        clearTimeout(timer);
+        proxy.unbind(binding.slot);
+        await proxy.finalize(binding.meter_id);
+      }
+
+      const upstream = currentUpstream;
+      currentUpstream = null;
+      const acct = readProbeJournalAccounting(metering.journal, journalOffsetBefore, binding.meter_id);
+      const latencyMs = Date.now() - pStart;
+
+      let probeResult: ProviderProbeResult;
+      if (!upstream.called) {
+        const parsedProblem = parseProxyProblem(proxyBodyText);
+        const refusalCode = acct.refusalCode ?? parsedProblem.code;
+        const isCapStop = refusalCode === "CAP_STOP";
+        const isMissingKey = refusalCode === "E_KEY_MISSING";
+        const rawDetail =
+          parsedProblem.detail ??
+          (proxyFetchError instanceof Error ? proxyFetchError.message : proxyBodyText || "proxy refused preflight probe");
+        probeResult = {
+          provider,
+          envVar,
+          model: req.model,
+          ok: false,
+          code: isCapStop ? "CAP_STOP" : "E_PROVIDER_PREFLIGHT",
+          kind: isCapStop ? "cap_stop" : isMissingKey ? "missing_key" : "proxy_refused",
+          status: proxyStatus,
+          detail:
+            (refusalCode ? refusalCode + ": " : "") + scrubProviderDetail(rawDetail, secrets, env),
+          latencyMs,
+          outputTokens: null,
+          totalTokens: null,
+          ...(req.vertexPinned !== undefined ? { vertexPinned: req.vertexPinned } : {}),
+          metering: {
+            kind: "preflight_probe",
+            leaseId: metering.leaseId,
+            meterId: binding.meter_id,
+            reservationId: acct.reservationId,
+            route: proxyRoute,
+            apiFormat: req.apiFormat ?? null,
+            reservedMicros: acct.reservedMicros,
+            spentMicros: acct.spentMicros,
+            unknownMicros: acct.unknownMicros,
+            usage: acct.usage,
+            ...(isCapStop ? { capStop: true } : {}),
+          },
+        };
+      } else if (upstream.status === null || upstream.bodyReadError !== null) {
+        const cause = upstream.error ?? upstream.bodyReadError ?? proxyFetchError;
+        const isAbort = timedOut || isAbortLikeError(cause) || isAbortLikeError(proxyFetchError);
+        const rawMessage = cause instanceof Error ? cause.message : String(cause ?? "upstream transport error");
+        probeResult = {
+          provider,
+          envVar,
+          model: req.model,
+          ok: false,
+          code: "E_PROVIDER_PREFLIGHT",
+          kind: isAbort ? "timeout" : "network_error",
+          status: upstream.status,
+          detail: isAbort
+            ? "probe timed out after " + timeoutMs + " ms"
+            : "network error: " + scrubProviderDetail(rawMessage, secrets, env),
+          latencyMs,
+          outputTokens: null,
+          totalTokens: null,
+          ...(req.vertexPinned !== undefined ? { vertexPinned: req.vertexPinned } : {}),
+          metering: {
+            kind: "preflight_probe",
+            leaseId: metering.leaseId,
+            meterId: binding.meter_id,
+            reservationId: acct.reservationId,
+            route: proxyRoute,
+            apiFormat: req.apiFormat ?? null,
+            reservedMicros: acct.reservedMicros,
+            spentMicros: acct.spentMicros,
+            unknownMicros: acct.unknownMicros,
+            usage: acct.usage,
+          },
+        };
+      } else {
+        const classified = classifyProviderResponse(provider, upstream.status, upstream.bodyText ?? "", {
+          secretValues: secrets,
+          env,
+          ...(req.apiFormat ? { apiFormat: req.apiFormat } : {}),
+        });
+        probeResult = {
+          provider,
+          envVar,
+          model: req.model,
+          ok: classified.ok,
+          code: classified.code,
+          kind: classified.kind,
+          status: classified.status,
+          detail: classified.detail,
+          latencyMs,
+          outputTokens: classified.outputTokens,
+          totalTokens: classified.totalTokens,
+          ...(req.vertexPinned !== undefined ? { vertexPinned: req.vertexPinned } : {}),
+          metering: {
+            kind: "preflight_probe",
+            leaseId: metering.leaseId,
+            meterId: binding.meter_id,
+            reservationId: acct.reservationId,
+            route: proxyRoute,
+            apiFormat: req.apiFormat ?? null,
+            reservedMicros: acct.reservedMicros,
+            spentMicros: acct.spentMicros,
+            unknownMicros: acct.unknownMicros,
+            usage: acct.usage,
+          },
+        };
+      }
+
+      results.push(probeResult);
+      proxy.recordPreflightProbe({
+        lease_id: metering.leaseId,
+        run_id: metering.runId,
+        meter_id: probeResult.metering?.meterId ?? null,
+        reservation_id: probeResult.metering?.reservationId ?? null,
+        provider,
+        model: req.model,
+        route: proxyRoute,
+        api_format: req.apiFormat ?? null,
+        ok: probeResult.ok,
+        status: probeResult.status,
+        code: probeResult.code,
+        failure_kind: probeResult.kind,
+        reserved_micros: probeResult.metering?.reservedMicros ?? 0,
+        spent_micros: probeResult.metering?.spentMicros ?? 0,
+        unknown_micros: probeResult.metering?.unknownMicros ?? 0,
+        usage: probeResult.metering?.usage ?? null,
+        latency_ms: probeResult.latencyMs,
+      });
+
+      if (!probeResult.ok && failFast) break;
+    }
+  } finally {
+    proxy.stop();
+  }
+
+  const ok = results.length === targets.length && results.every((r) => r.ok);
+  const capStop = results.some((r) => r.metering?.capStop === true || r.code === "CAP_STOP");
+  const summary: ProviderPreflightMeteringSummary = {
+    kind: "preflight_probe",
+    leaseId: metering.leaseId,
+    journal: metering.journal,
+    attempted: results.length,
+    succeeded: results.filter((r) => r.ok).length,
+    failed: results.filter((r) => !r.ok).length,
+    reservedMicros: results.reduce((sum, r) => sum + (r.metering?.reservedMicros ?? 0), 0),
+    spentMicros: results.reduce((sum, r) => sum + (r.metering?.spentMicros ?? 0), 0),
+    unknownMicros: results.reduce((sum, r) => sum + (r.metering?.unknownMicros ?? 0), 0),
+    unknownCalls: results.filter((r) => (r.metering?.unknownMicros ?? 0) > 0).length,
+    capStop,
+  };
+  return {
+    ok,
+    code: ok ? null : capStop ? "CAP_STOP" : "E_PROVIDER_PREFLIGHT",
+    providers: uniqueProviders,
+    results,
+    metering: summary,
+    durationMs: Date.now() - started,
+  };
+}
+
 /**
  * Check B: 1-call live provider API key/quota preflight.
  * Sends ONE minimal request per required provider and fails closed on missing key, 401/402/403/429/5xx,
@@ -1257,6 +1804,10 @@ export async function runProviderPreflight(options: ProviderPreflightOptions): P
       results: [],
       durationMs: Date.now() - started,
     };
+  }
+
+  if (options.metering) {
+    return runMeteredProviderPreflight(targets, uniqueProviders, options, started);
   }
 
   for (const target of targets) {
@@ -2844,15 +3395,18 @@ export async function runPreflightGate(options: PreflightGateOptions): Promise<P
     apiFormats: options.apiFormats,
     fetchImpl: options.fetchImpl,
     timeoutMs: options.timeoutMs,
+    ...(options.metering ? { metering: options.metering } : {}),
+    ...(options.failFast !== undefined ? { failFast: options.failFast } : {}),
   });
   if (!providers.ok) {
     const failed = providers.results
       .filter((r) => !r.ok)
       .map((r) => r.provider + " (" + r.envVar + ", status=" + (r.status ?? "none") + ", " + r.kind + "): " + r.detail);
+    const failCode = providers.code ?? "E_PROVIDER_PREFLIGHT";
     return {
       ok: false,
-      code: "E_PROVIDER_PREFLIGHT",
-      reason: "live provider preflight failed: " + failed.join("; "),
+      code: failCode,
+      reason: (failCode === "CAP_STOP" ? "live provider preflight stopped by spend cap: " : "live provider preflight failed: ") + failed.join("; "),
       selftest,
       providers,
       proof: null,
