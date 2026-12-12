@@ -23,7 +23,7 @@ import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Ledger, readRows } from "../runner/ledger.ts";
-import { asksLongTtl, byteBoundTokens, costMicros, emptyUsage, maxPrice, mergeUsage, providerCostMicros, settledCostMicros, SseUsage, startProxy, worstCaseMicros, BYTE_SLACK_TOKENS, COUNT_SLACK_TOKENS, type ProxyConfig } from "../runner/proxy.ts";
+import { asksLongTtl, byteBoundTokens, costMicros, emptyUsage, maxPrice, mergeUsage, providerCostMicros, settledCostMicros, SseUsage, startProxy, worstCaseMicros, worstCasePrice, BYTE_SLACK_TOKENS, COUNT_SLACK_TOKENS, type ProxyConfig } from "../runner/proxy.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "laneb-acct-"));
 const price = { input: 5, output: 25, cache_write_5m: 6.25, cache_write_1h: 10, cache_read: 0.5 };
@@ -308,7 +308,7 @@ describe("per-model byte bound on estimate routes (L1 Amendment F)", () => {
         failCount = fail;
         const { e, bytes } = await run(m);
         const bound = forward && !fail ? 10 + COUNT_SLACK_TOKENS : bytes + 1024;
-        expect([m, fail, e.counted, e.input_tokens_bound, e.worst_micros]).toEqual([m, fail, forward && !fail, bound, worstCaseMicros(bound, 1000, maxPrice(cfg), asksLongTtl(lastBody))]);
+        expect([m, fail, e.counted, e.input_tokens_bound, e.worst_micros]).toEqual([m, fail, forward && !fail, bound, worstCaseMicros(bound, 1000, worstCasePrice(bound, cfg, false), asksLongTtl(lastBody))]);
       }
     }
     failCount = false;
@@ -316,7 +316,7 @@ describe("per-model byte bound on estimate routes (L1 Amendment F)", () => {
     expect(shipped.routes[sol.route]!.count_tokens).toBe("estimate");
     const { e, bytes } = await run("gpt-6.1-sol");
     expect(bytes).toBeGreaterThan(lastBody.length);
-    expect([e.counted, e.input_tokens_bound, e.worst_micros]).toEqual([false, Math.ceil(bytes / 3) + 1024, worstCaseMicros(Math.ceil(bytes / 3) + 1024, 1000, maxPrice(sol), asksLongTtl(lastBody))]);
+    expect([e.counted, e.input_tokens_bound, e.worst_micros]).toEqual([false, Math.ceil(bytes / 3) + 1024, worstCaseMicros(Math.ceil(bytes / 3) + 1024, 1000, worstCasePrice(bytes + 1024, sol, false), asksLongTtl(lastBody))]);
   }, 30_000);
 
   test("Sol's bound at 3 bytes per token stays above the real prompt count on all 1,014 pilot-sol requests", () => {
@@ -654,4 +654,144 @@ describe("HTTP-200 SSE upstream error billing stays zero before output and fail-
     expect(p.beforeOutput).toBe(false);
     expect(enc.encode("ok").length).toBe(2);
   });
+});
+
+describe("tier-aware worst-case pricing (fail-closed long_prompt)", () => {
+  const shortP = { input: 10, output: 40, cache_write_5m: 10, cache_write_1h: 10, cache_read: 1 };
+  const longP = { input: 20, output: 60, cache_write_5m: 20, cache_write_1h: 20, cache_read: 2 };
+  const tieredModel = { price_per_mtok: shortP, long_prompt: { over_tokens: 272_000, price_per_mtok: longP } };
+
+  test("worstCasePrice selects short tier only when fail-closed upper bound is within over_tokens and has no unbounded media", () => {
+    expect(worstCasePrice(0, tieredModel)).toEqual(shortP);
+    expect(worstCasePrice(272_000, tieredModel)).toEqual(shortP);
+    expect(worstCasePrice(272_001, tieredModel)).toEqual(maxPrice(tieredModel));
+    expect(worstCasePrice(100, tieredModel, true)).toEqual(maxPrice(tieredModel));
+    expect(worstCasePrice(-1, tieredModel)).toEqual(maxPrice(tieredModel));
+    expect(worstCasePrice(Number.NaN, tieredModel)).toEqual(maxPrice(tieredModel));
+    expect(worstCasePrice(Number.POSITIVE_INFINITY, tieredModel)).toEqual(maxPrice(tieredModel));
+    expect(worstCasePrice(999_999, { price_per_mtok: shortP }, true)).toEqual(shortP);
+  });
+
+  test("proxy reserves Responses short bodies at short tier and fails closed to long tier on 1-byte/token crossing, inline images, or uncounted Messages media", async () => {
+    const tdir = mkdtempSync(join(tmpdir(), "laneb-tier-"));
+    let lastBody = "";
+    const upstream = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        lastBody = await req.text();
+        const url = new URL(req.url);
+        if (url.pathname.endsWith("/v1/responses")) {
+          return Response.json({ id: "resp_1", status: "completed", usage: { input_tokens: 100, output_tokens: 10 } });
+        }
+        return Response.json({ id: "msg_1", stop_reason: "end_turn", usage: { input_tokens: 100, output_tokens: 10 } });
+      },
+    });
+    const config: ProxyConfig = {
+      routes: {
+        openai: { base_url: `http://127.0.0.1:${upstream.port}`, key_env: "TEST_TIER_KEY", auth: "bearer", count_tokens: "estimate" },
+      },
+      models: {
+        "gpt-6.3-astra": {
+          route: "openai",
+          upstream_model: "gpt-6.3-astra",
+          bound_bytes_per_token: 3,
+          output_cap_tokens: 32_000,
+          price_per_mtok: shortP,
+          long_prompt: { over_tokens: 272_000, price_per_mtok: longP },
+        },
+        "estimate-msg": {
+          route: "openai",
+          upstream_model: "estimate-msg",
+          bound_bytes_per_token: 3,
+          price_per_mtok: shortP,
+          long_prompt: { over_tokens: 272_000, price_per_mtok: longP },
+        },
+      },
+    };
+    process.env.TEST_TIER_KEY = "sk-test";
+    const logPath = join(tdir, "log.jsonl");
+    const sessionsPath = join(tdir, "sessions.jsonl");
+    const proxy = startProxy({ config, logPath, sessionsPath, controlToken: "ctrl-tier", dataPort: 0, controlPort: 0 });
+    const control = `http://127.0.0.1:${proxy.control.port}`;
+    const open = async (model: string, cap = 10) =>
+      (await (await fetch(control + "/sessions", { method: "POST", headers: { "x-laneb-control": "ctrl-tier" }, body: JSON.stringify({ trial: "t-" + model, model, cap_usd: cap }) })).json()) as any;
+    const close = async (id: string) =>
+      (await (await fetch(control + `/sessions/${id}/close`, { method: "POST", headers: { "x-laneb-control": "ctrl-tier" }, body: "{}" })).json()) as any;
+    const lastReq = (id: string) =>
+      readFileSync(logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((e) => e.event === "request" && e.session === id).at(-1);
+
+    try {
+      // 1. Short Responses body (~200 KB): raw bytes + 1024 <= 272,000 -> short tier ($10/$40)
+      const sShort = await open("gpt-6.3-astra", 7);
+      const rShort = await fetch(`http://127.0.0.1:${proxy.data.port}/v1/responses`, {
+        method: "POST",
+        headers: { authorization: "Bearer " + sShort.token, "content-type": "application/json" },
+        body: JSON.stringify({ model: "gpt-6.3-astra", input: "a".repeat(200_000) }),
+      });
+      expect(rShort.status).toBe(200);
+      await rShort.text();
+      await close(sShort.id);
+      const bytesShort = Buffer.byteLength(lastBody);
+      const boundShort = Math.ceil(bytesShort / 3) + BYTE_SLACK_TOKENS;
+      expect(bytesShort + BYTE_SLACK_TOKENS).toBeLessThanOrEqual(272_000);
+      expect(lastReq(sShort.id).worst_micros).toBe(worstCaseMicros(boundShort, 32_000, shortP, false));
+      expect(lastReq(sShort.id).worst_micros).toBeLessThan(2_200_000);
+
+      // 2. Mid-size Responses body (~272 KB raw): bytes/3 + 1024 (~92k) <= 272k, BUT bytes + 1024 > 272k -> fails closed to long tier ($20/$60)
+      const sMid = await open("gpt-6.3-astra", 7);
+      const rMid = await fetch(`http://127.0.0.1:${proxy.data.port}/v1/responses`, {
+        method: "POST",
+        headers: { authorization: "Bearer " + sMid.token, "content-type": "application/json" },
+        body: JSON.stringify({ model: "gpt-6.3-astra", input: "b".repeat(272_000) }),
+      });
+      expect(rMid.status).toBe(200);
+      await rMid.text();
+      await close(sMid.id);
+      const bytesMid = Buffer.byteLength(lastBody);
+      const boundMid = Math.ceil(bytesMid / 3) + BYTE_SLACK_TOKENS;
+      expect(boundMid).toBeLessThan(272_000);
+      expect(bytesMid + BYTE_SLACK_TOKENS).toBeGreaterThan(272_000);
+      expect(lastReq(sMid.id).worst_micros).toBe(worstCaseMicros(boundMid, 32_000, longP, false));
+
+      // 3. Short Responses body + 5 inline images (5 * 60,000 = 300,000 > 272,000) -> fails closed to long tier
+      const sImg = await open("gpt-6.3-astra", 10);
+      const images = Array.from({ length: 5 }, () => ({ type: "input_image", image_url: "data:image/png;base64,AA==" }));
+      const rImg = await fetch(`http://127.0.0.1:${proxy.data.port}/v1/responses`, {
+        method: "POST",
+        headers: { authorization: "Bearer " + sImg.token, "content-type": "application/json" },
+        body: JSON.stringify({ model: "gpt-6.3-astra", input: [{ role: "user", content: images }] }),
+      });
+      expect(rImg.status).toBe(200);
+      await rImg.text();
+      await close(sImg.id);
+      const bytesImg = Buffer.byteLength(lastBody);
+      const boundImg = Math.ceil(bytesImg / 3) + BYTE_SLACK_TOKENS + 5 * 60_000;
+      expect(lastReq(sImg.id).worst_micros).toBe(worstCaseMicros(boundImg, 32_000, longP, false));
+
+      // 4. Uncounted Messages API request with inline media (hasMedia=true) -> fails closed to long tier even on tiny body
+      const sMedia = await open("estimate-msg", 5);
+      const rMedia = await fetch(`http://127.0.0.1:${proxy.data.port}/v1/messages`, {
+        method: "POST",
+        headers: { "x-api-key": sMedia.token, "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "estimate-msg",
+          max_tokens: 1000,
+          messages: [{ role: "user", content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: "AA==" } }] }],
+        }),
+      });
+      expect(rMedia.status).toBe(200);
+      await rMedia.text();
+      await close(sMedia.id);
+      const bytesMedia = Buffer.byteLength(lastBody);
+      const boundMedia = Math.ceil(bytesMedia / 3) + BYTE_SLACK_TOKENS;
+      expect(bytesMedia + BYTE_SLACK_TOKENS).toBeLessThan(272_000);
+      expect(lastReq(sMedia.id).worst_micros).toBe(worstCaseMicros(boundMedia, 1000, longP, false));
+    } finally {
+      proxy.stop();
+      upstream.stop();
+      delete process.env.TEST_TIER_KEY;
+      rmSync(tdir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

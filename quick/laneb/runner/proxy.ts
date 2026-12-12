@@ -52,6 +52,18 @@ export function maxPrice(m: Pick<ModelCfg, "price_per_mtok" | "long_prompt">): P
   return { input: Math.max(a.input, b.input), output: Math.max(a.output, b.output), cache_write_5m: Math.max(a.cache_write_5m, b.cache_write_5m), cache_write_1h: Math.max(a.cache_write_1h, b.cache_write_1h), cache_read: Math.max(a.cache_read, b.cache_read) };
 }
 
+export function worstCasePrice(
+  upperBoundTokens: number,
+  m: Pick<ModelCfg, "price_per_mtok" | "long_prompt">,
+  unboundedMedia = false,
+): Price {
+  if (!m.long_prompt) return m.price_per_mtok;
+  if (unboundedMedia || !Number.isFinite(upperBoundTokens) || upperBoundTokens < 0 || upperBoundTokens > m.long_prompt.over_tokens) {
+    return maxPrice(m);
+  }
+  return m.price_per_mtok;
+}
+
 export function costMicros(u: Usage, p: Price): number {
   const usd = (u.input_tokens * p.input + u.output_tokens * p.output + u.cache_creation_input_tokens * p.cache_write_5m + u.cache_creation_1h_input_tokens * p.cache_write_1h + u.cache_read_input_tokens * p.cache_read) / 1_000_000;
   return Math.ceil(usd * 1_000_000);
@@ -612,7 +624,11 @@ export function startProxy(opts: ProxyOptions) {
         return anthropicError(529, "overloaded_error", "laneb proxy: token count unavailable, retry");
       }
       const longTtl = !responses && asksLongTtl(outBody);
-      const worst = worstCaseMicros(inputTokens, maxOut, maxPrice(model), longTtl);
+      const tierUpperBound = counted
+        ? inputTokens
+        : Math.max(inputTokens, byteBoundTokens(outBody, 1) + (responses ? responsesImageBound(body) : 0));
+      const unboundedMedia = !counted && !responses && hasMedia([body.messages, body.system]);
+      const worst = worstCaseMicros(inputTokens, maxOut, worstCasePrice(tierUpperBound, model, unboundedMedia), longTtl);
       if (!Number.isFinite(worst) || worst <= 0) return refuse("worst_case", "the request's worst-case cost is not a positive number", { worst_micros: worst });
       const inflight = [...s.pending.values()].reduce((x, p) => x + p.worst, 0);
       if (s.spentMicros + inflight + worst > s.capMicros) {
