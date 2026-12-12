@@ -41,7 +41,7 @@ describe("output cap defaults", () => {
 
   test("the defaults live in code: the model policy file names no output cap", () => {
     expect(JSON.stringify(policy.policy)).not.toMatch(/output_cap|max_output_tokens|session_output/);
-    expect(policy.sha256).toBe("a617a6b6d23ec760ef53ad9e5a47b27f226f18ae2d7a07fd47a2ca8ced7da2ca");
+    expect(policy.sha256).toBe("56b8f132894a0c61f6c8753c75b78953abfa2cf85efc619ec3b99faf1b735fde");
   });
 
   test("a call's own value wins for every model, each cap on its own", () => {

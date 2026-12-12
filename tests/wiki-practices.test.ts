@@ -2,7 +2,8 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { checkWiki, gitBaseFiles } from "../scripts/wiki.ts";
+import { ASTRA_63_FROM as WIKI_ASTRA_63_FROM, checkWiki, gitBaseFiles } from "../scripts/wiki.ts";
+import { ASTRA_63_FROM as ROSTER_ASTRA_63_FROM } from "../src/judge/roster.ts";
 
 const repoRoot = join(import.meta.dir, "..");
 const roots: string[] = [];
@@ -391,6 +392,27 @@ describe("practice 5: the judge check", () => {
     expect(has(run(astra, panel("gemini-4-neon, gemini-4-carbon, grok-4.7, deepseek-v4-pro", "Panel exclude: anthropic\nPanel exclude: google\n")), "may appear at most once")).toBe(true);
     expect(has(run(astra, panel("gemini-4-neon, gemini-4-carbon, grok-4.7, deepseek-v4-pro", "Panel exclude: bad lab\n")), "known panel provider families")).toBe(true);
     expect(has(run(grok, panel("gemini-4-neon, gemini-4-carbon, gpt-6.2-astra, claude-opus-5-5", "Panel exclude: gemini\n")), "known panel provider families")).toBe(true);
+  });
+
+  test("active frontier panel (2026-12-11+) requires gpt-6.3-astra and rejects gpt-6.2-astra while preserving Carbon and non-OpenAI seats", () => {
+    expect(WIKI_ASTRA_63_FROM).toBe(ROSTER_ASTRA_63_FROM);
+    const id = "2026-12-11-geva-9-hook-prereg";
+    const run = (j: string, lines: string) =>
+      check(prereg(PASSING_PREREG.replace("Judge: openai/gpt-6-astra scores anthropic/claude-opus-5-5", j).replace("Labels by: people\n", lines).replace("Labelled outputs: 40", "Labelled outputs: 100"), id));
+    const panel = (list: string, extra = "") => "Labels by: panel\nPanel: " + list + "\n" + extra + "Panel vote: family-weighted majority\n";
+    const astra63 = "Judge: openai/gpt-6.3-astra scores anthropic/claude-opus-5-5";
+    const opus = "Judge: anthropic/claude-opus-5-5 scores openai/gpt-6.2-sol";
+    const neon = "Judge: google/gemini-4-neon scores anthropic/claude-opus-5-5";
+    const grok = "Judge: x-ai/grok-4.7 scores anthropic/claude-opus-5-5";
+
+    expect(run(astra63, panel("gemini-4-neon, gemini-4-carbon, claude-opus-5-5, grok-4.7"))).toEqual([]);
+    expect(run(opus, panel("gemini-4-neon, gemini-4-carbon, gpt-6.3-astra, grok-4.7"))).toEqual([]);
+    expect(run(neon, panel("gpt-6.3-astra, claude-opus-5-5, grok-4.7"))).toEqual([]);
+    expect(run(grok, panel("gemini-4-neon, gemini-4-carbon, gpt-6.3-astra, claude-opus-5-5"))).toEqual([]);
+    // Rejects stale gpt-6.2-astra on new 2026-12-11+ plans and wrong-lab gpt-6.3-astra judge ids
+    expect(has(run(opus, panel("gemini-4-neon, gemini-4-carbon, gpt-6.2-astra, grok-4.7")), "naming exactly gemini-4-neon, gemini-4-carbon, gpt-6.3-astra, grok-4.7")).toBe(true);
+    expect(has(run(neon, panel("gpt-6.2-astra, claude-opus-5-5, grok-4.7")), "naming exactly gpt-6.3-astra, claude-opus-5-5, grok-4.7")).toBe(true);
+    expect(has(run("Judge: google/gpt-6.3-astra scores anthropic/claude-opus-5-5", panel("gpt-6.3-astra, claude-opus-5-5, grok-4.7")), "whose provider lab is openai, not google")).toBe(true);
   });
 
   test("ad-hoc or same-family model agreement is still not a label set", () => {

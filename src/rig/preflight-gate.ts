@@ -17,10 +17,11 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { PANEL_ROUTES } from "../adapters/judge.ts";
 import { cellFor } from "../arms/cells.ts";
 import { CODES, docAnchor, type ReasonCode } from "../errors/codes.ts";
 import { judgeParse, parseJudgment } from "../grade/adjudicate.ts";
-import { labOf, seatVoters } from "../judge/roster.ts";
+import { labOf, resolvePanelModelAlias, seatVoters } from "../judge/roster.ts";
 import { chatPrice, OPENROUTER_MODELS, openRouterRouting } from "../runner/pricing/prices.ts";
 import { MeteringProxy, type BindRequest } from "../runner/proxy/metering-proxy.ts";
 import { checkVacuity, type ShellRunner } from "../skill-eval/contract/vacuity.ts";
@@ -42,7 +43,7 @@ export const PROVIDER_KEY_ENV: Record<PreflightProvider, string> = {
 
 export const DEFAULT_PROBE_MODELS: Record<PreflightProvider, string> = {
   anthropic: "claude-opus-5-5",
-  openai: "gpt-6.2-astra",
+  openai: "gpt-6.3-astra",
   openrouter: "google/gemini-4-neon",
   gemini: "gemini-2.5-flash",
 };
@@ -524,6 +525,13 @@ export function resolveModelRoute(
   }
 
   if (Object.hasOwn(OPENROUTER_MODELS, raw)) return finalize({ provider: "openrouter", probeModel: raw });
+  const aliasTarget = resolvePanelModelAlias(raw).toLowerCase();
+  if (Object.hasOwn(PANEL_ROUTES, aliasTarget)) {
+    const panelRoute = PANEL_ROUTES[aliasTarget]!;
+    if (isPreflightProvider(panelRoute.provider)) {
+      return finalize({ provider: panelRoute.provider, probeModel: panelRoute.api });
+    }
+  }
   if (lower === "particle-1") return finalize({ provider: "openrouter", probeModel: "particle-ai/particle-1", providerPin: "particle-ai" });
   if (lower === "deepseek-v4.1-flash-1017") return finalize({ provider: "openrouter", probeModel: "deepseek/deepseek-v4.1-flash-1017", providerPin: "deepseek" });
   if (raw.includes("/")) return finalize({ provider: "openrouter", probeModel: raw });
@@ -668,7 +676,7 @@ export function benchmarkModelFamily(modelId: string): string {
   if (noRoute.includes("/")) return labOf(noRoute);
   const lower = noRoute.toLowerCase();
   if (lower.startsWith("claude")) return "anthropic";
-  if (lower.startsWith("gpt") || lower.startsWith("codex") || /^o[134](?:[-_.]|$)/.test(lower)) return "openai";
+  if (lower === "astra" || lower.startsWith("gpt") || lower.startsWith("codex") || /^o[134](?:[-_.]|$)/.test(lower)) return "openai";
   if (lower.startsWith("gemini") || lower.startsWith("gemma") || lower.startsWith("palm")) return "google";
   if (lower.startsWith("grok")) return "x-ai";
   if (lower.startsWith("deepseek")) return "deepseek";
@@ -1896,7 +1904,7 @@ async function checkJudgeConfigFormat(): Promise<SelftestCheckResult> {
 
   try {
     const crossOpus = validateBenchmarkJudgeConfig({ subject: "google/gemini-4-neon", judge: "anthropic/claude-opus-5-5" });
-    const crossAstra = validateBenchmarkJudgeConfig({ subject: "google/gemini-4-neon", judge: "openai/gpt-6.2-astra" });
+    const crossAstra = validateBenchmarkJudgeConfig({ subject: "google/gemini-4-neon", judge: "openai/gpt-6.3-astra" });
     const neonPanel = seatVoters("google/gemini-4-neon");
     const panelExcludesGoogle = neonPanel.length >= 3 && neonPanel.every((v) => labOf(v) !== "google");
     const validParse = judgeParse("VERDICT: done") === "verdict" && parseJudgment("VERDICT: done") === "done";

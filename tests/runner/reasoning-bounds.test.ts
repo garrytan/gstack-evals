@@ -24,7 +24,7 @@ describe("reasoning-model bounds constants and classification", () => {
       expect(isGeminiReasoningModel(m)).toBe(true);
       expect(isReasoningModel(m)).toBe(true);
     }
-    for (const m of ["anthropic/claude-opus-5-5", "openai/gpt-6.2-astra", "openai/gpt-6.2-sol", "x-ai/grok-4.7", "deepseek/deepseek-v4-pro"]) {
+    for (const m of ["anthropic/claude-opus-5-5", "openai/gpt-6.3-astra", "gpt-6.3-astra:high", "openai/gpt-6.3-astra-2026-12-11", "openai/gpt-6.2-astra", "openai/gpt-6-astra", "openai/gpt-6.2-sol", "x-ai/grok-4.7", "deepseek/deepseek-v4-pro"]) {
       expect(isGeminiReasoningModel(m)).toBe(false);
       expect(isReasoningModel(m)).toBe(true);
     }
@@ -87,6 +87,9 @@ describe("resolveReasoningBounds", () => {
     expect(resolveReasoningBounds("anthropic/claude-opus-5-5", { maxOutputTokens: 1025 }).maxOutputTokens).toBe(1025);
 
     expect(() => resolveReasoningBounds("google/gemini-4-carbon", { timeoutMs: 120_000 })).toThrow(ReasoningBoundsError);
+    expect(() => resolveReasoningBounds("openai/gpt-6.3-astra", { timeoutMs: 299_999 })).toThrow(ReasoningBoundsError);
+    expect(() => resolveReasoningBounds("openai/gpt-6.3-astra", { maxOutputTokens: 1024 })).toThrow(ReasoningBoundsError);
+    expect(resolveReasoningBounds("openai/gpt-6.3-astra")).toMatchObject({ isReasoningModel: true, isGeminiReasoning: false, timeoutMs: 300_000, maxOutputTokens: DEFAULT_REASONING_MAX_OUTPUT_TOKENS, maxOutputTokensCeiling: null });
     expect(() => resolveReasoningBounds("openai/gpt-6.2-astra", { timeoutMs: 299_999 })).toThrow(ReasoningBoundsError);
     expect(resolveReasoningBounds("openai/gpt-6.2-astra", { timeoutMs: 300_000 }).timeoutMs).toBe(300_000);
 

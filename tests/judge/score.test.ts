@@ -5,7 +5,7 @@ import { seatVoters, voterWeights, WEIGHTING_SCHEME } from "../../src/judge/rost
 import { belowAnchorBar, CANT_TELL, CANT_TELL_CAP, CANT_TELL_CAP_LEGACY, classify, cohenKappa, cohenKappaCi95, exceedsCantTellCap, familyWeightedMajority, judgeCheckBlock, meetsKappaBar, scorePanel, validateReceiptWeighting, type Reply } from "../../src/judge/score.ts";
 import type { ProviderStop } from "../../src/types.ts";
 
-const ASTRA_VOTERS = seatVoters("openai/gpt-6.2-astra");
+const ASTRA_VOTERS = seatVoters("openai/gpt-6.3-astra");
 const OPUS_VOTERS = seatVoters("anthropic/claude-opus-5-5");
 const NEON_VOTERS = seatVoters("google/gemini-4-neon");
 const CARBON_VOTERS = seatVoters("google/gemini-4-carbon");
@@ -16,7 +16,7 @@ const LABELS = ["pass", "fail"];
 const natural: ProviderStop = { class: "natural", signal: "stop", refusal_part: false };
 const D = "0".repeat(64);
 
-function receipt(items: ReceiptItem[], floor = 100, judge = "openai/gpt-6.2-astra", scores = ["anthropic/claude-opus-5-5"], excludeFamilies?: string[]): PanelReceipt {
+function receipt(items: ReceiptItem[], floor = 100, judge = "openai/gpt-6.3-astra", scores = ["anthropic/claude-opus-5-5"], excludeFamilies?: string[]): PanelReceipt {
   const voters = seatVoters(judge, { excludeFamilies });
   return {
     schema: 1,
@@ -37,7 +37,7 @@ function receipt(items: ReceiptItem[], floor = 100, judge = "openai/gpt-6.2-astr
     minted_with: "crypto.randomBytes",
     items,
     orders: Object.fromEntries(voters.map((v) => [v, { seed: D, order: items.map((i) => i.label) }])),
-    created_at: "2026-12-01T00:00:00Z",
+    created_at: "2026-12-11T00:00:00Z",
   };
 }
 
@@ -45,7 +45,7 @@ const vote = (label: string, voter: string, v: string): Reply => ({ label, voter
 const err = (label: string, voter: string): Reply => ({ label, voter, route: "api", status: 500, stop: null, text: "", error: "upstream", cache_key: D, micros: null });
 
 /** n labelled items in two arms, plus two anchors; votes(i, voter, label) gives each voter's reply for item i. */
-function world(n: number, votes: (i: number, voter: string, label: string) => Reply, judgeFn: (i: number) => string, floor = 100, judgeModel = "openai/gpt-6.2-astra", scores = ["anthropic/claude-opus-5-5"]) {
+function world(n: number, votes: (i: number, voter: string, label: string) => Reply, judgeFn: (i: number) => string, floor = 100, judgeModel = "openai/gpt-6.3-astra", scores = ["anthropic/claude-opus-5-5"]) {
   const rec = receipt(
     [
       ...Array.from({ length: n }, (_, i) => ({ label: "L" + i, id: "t" + i, arm: i % 2 ? "gstack" : "none", anchor: null, output_digest: D })),
@@ -60,18 +60,18 @@ function world(n: number, votes: (i: number, voter: string, label: string) => Re
   return scorePanel(rec, replies, Object.fromEntries(rec.items.filter((i) => !i.anchor).map((it, i) => [it.id, judgeFn(i)])));
 }
 
-const TWO_FAMILY_VOTERS = ["google/gemini-4-neon", "google/gemini-4-carbon", "openai/gpt-6.2-astra"];
+const TWO_FAMILY_VOTERS = ["google/gemini-4-neon", "google/gemini-4-carbon", "openai/gpt-6.3-astra"];
 
 describe("familyWeightedMajority (amended R138)", () => {
   test("Opus judge seats 4 voters across 3 families (Neon 0.5, Carbon 0.5, Astra 1.0, Grok 1.0; total 3.0)", () => {
-    expect(OPUS_VOTERS).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "openai/gpt-6.2-astra", "x-ai/grok-4.7"]);
+    expect(OPUS_VOTERS).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "openai/gpt-6.3-astra", "x-ai/grok-4.7"]);
 
     // Astra + Grok (2.0) beat Neon + Carbon (1.0): 2 families beat 1 family
     expect(
       familyWeightedMajority(OPUS_VOTERS, [
         { voter: "google/gemini-4-neon", vote: "pass" },
         { voter: "google/gemini-4-carbon", vote: "pass" },
-        { voter: "openai/gpt-6.2-astra", vote: "fail" },
+        { voter: "openai/gpt-6.3-astra", vote: "fail" },
         { voter: "x-ai/grok-4.7", vote: "fail" },
       ]),
     ).toEqual({
@@ -87,7 +87,7 @@ describe("familyWeightedMajority (amended R138)", () => {
       familyWeightedMajority(OPUS_VOTERS, [
         { voter: "google/gemini-4-neon", vote: "pass" },
         { voter: "google/gemini-4-carbon", vote: "pass" },
-        { voter: "openai/gpt-6.2-astra", vote: "pass" },
+        { voter: "openai/gpt-6.3-astra", vote: "pass" },
         { voter: "x-ai/grok-4.7", vote: "fail" },
       ]),
     ).toMatchObject({ winner: "pass", tie: false, family_scores: { pass: { num: 2, den: 1, value: 2 }, fail: { num: 1, den: 1, value: 1 } }, total_weight: 3 });
@@ -97,7 +97,7 @@ describe("familyWeightedMajority (amended R138)", () => {
       familyWeightedMajority(OPUS_VOTERS, [
         { voter: "google/gemini-4-neon", vote: "pass" },
         { voter: "google/gemini-4-carbon", vote: "fail" },
-        { voter: "openai/gpt-6.2-astra", vote: "pass" },
+        { voter: "openai/gpt-6.3-astra", vote: "pass" },
         { voter: "x-ai/grok-4.7", vote: "fail" },
       ]),
     ).toEqual({
@@ -113,7 +113,7 @@ describe("familyWeightedMajority (amended R138)", () => {
       familyWeightedMajority(OPUS_VOTERS, [
         { voter: "google/gemini-4-neon", vote: "pass" },
         { voter: "google/gemini-4-carbon", vote: "fail" },
-        { voter: "openai/gpt-6.2-astra", vote: "pass" },
+        { voter: "openai/gpt-6.3-astra", vote: "pass" },
         { voter: "x-ai/grok-4.7", vote: "pass" },
       ]),
     ).toMatchObject({ winner: "pass", tie: false, family_scores: { pass: { num: 5, den: 2, value: 2.5 }, fail: { num: 1, den: 2, value: 0.5 } }, total_weight: 3 });
@@ -143,11 +143,11 @@ describe("familyWeightedMajority (amended R138)", () => {
 
   test("Neon and Carbon judges exclude Google as a family and seat Astra, Opus, Grok (1.0 each; total 3.0)", () => {
     for (const voters of [NEON_VOTERS, CARBON_VOTERS]) {
-      expect(voters).toEqual(["openai/gpt-6.2-astra", "anthropic/claude-opus-5-5", "x-ai/grok-4.7"]);
+      expect(voters).toEqual(["openai/gpt-6.3-astra", "anthropic/claude-opus-5-5", "x-ai/grok-4.7"]);
       expect(
         familyWeightedMajority(voters, [
           { voter: "x-ai/grok-4.7", vote: "pass" },
-          { voter: "openai/gpt-6.2-astra", vote: "pass" },
+          { voter: "openai/gpt-6.3-astra", vote: "pass" },
           { voter: "anthropic/claude-opus-5-5", vote: "fail" },
         ]),
       ).toEqual({
@@ -161,7 +161,7 @@ describe("familyWeightedMajority (amended R138)", () => {
       expect(
         familyWeightedMajority(voters, [
           { voter: "x-ai/grok-4.7", vote: "pass" },
-          { voter: "openai/gpt-6.2-astra", vote: "fail" },
+          { voter: "openai/gpt-6.3-astra", vote: "fail" },
           { voter: "anthropic/claude-opus-5-5", vote: "maybe" },
         ]),
       ).toMatchObject({ winner: CANT_TELL, tie: true, total_weight: 3 });
@@ -170,14 +170,14 @@ describe("familyWeightedMajority (amended R138)", () => {
       expect(
         familyWeightedMajority(voters, [
           { voter: "x-ai/grok-4.7", vote: null },
-          { voter: "openai/gpt-6.2-astra", vote: "pass" },
+          { voter: "openai/gpt-6.3-astra", vote: "pass" },
           { voter: "anthropic/claude-opus-5-5", vote: "pass" },
         ]),
       ).toMatchObject({ winner: "pass", tie: false });
       expect(
         familyWeightedMajority(voters, [
           { voter: "x-ai/grok-4.7", vote: null },
-          { voter: "openai/gpt-6.2-astra", vote: "pass" },
+          { voter: "openai/gpt-6.3-astra", vote: "pass" },
           { voter: "anthropic/claude-opus-5-5", vote: "fail" },
         ]),
       ).toMatchObject({ winner: CANT_TELL, tie: true });
@@ -189,7 +189,7 @@ describe("familyWeightedMajority (amended R138)", () => {
       familyWeightedMajority(TWO_FAMILY_VOTERS, [
         { voter: "google/gemini-4-neon", vote: "pass" },
         { voter: "google/gemini-4-carbon", vote: "pass" },
-        { voter: "openai/gpt-6.2-astra", vote: "fail" },
+        { voter: "openai/gpt-6.3-astra", vote: "fail" },
       ]),
     ).toEqual({
       winner: CANT_TELL,
@@ -202,13 +202,13 @@ describe("familyWeightedMajority (amended R138)", () => {
       familyWeightedMajority(TWO_FAMILY_VOTERS, [
         { voter: "google/gemini-4-neon", vote: "pass" },
         { voter: "google/gemini-4-carbon", vote: "fail" },
-        { voter: "openai/gpt-6.2-astra", vote: "pass" },
+        { voter: "openai/gpt-6.3-astra", vote: "pass" },
       ]),
     ).toMatchObject({ winner: "pass", tie: false, family_scores: { pass: { num: 3, den: 2, value: 1.5 }, fail: { num: 1, den: 2, value: 0.5 } } });
   });
 
   test("Grok judge seats all 4 core voters (0.5, 0.5, 1.0, 1.0; total 3.0): 2 families beat 1, 1.5 vs 1.5 ties", () => {
-    expect(GROK_VOTERS).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "openai/gpt-6.2-astra", "anthropic/claude-opus-5-5"]);
+    expect(GROK_VOTERS).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "openai/gpt-6.3-astra", "anthropic/claude-opus-5-5"]);
     expect(GROK_VOTERS).toHaveLength(4);
 
     // Astra + Opus (2.0) beat Neon + Carbon (1.0): 2 families beat 1 family
@@ -216,7 +216,7 @@ describe("familyWeightedMajority (amended R138)", () => {
       familyWeightedMajority(GROK_VOTERS, [
         { voter: "google/gemini-4-neon", vote: "fail" },
         { voter: "google/gemini-4-carbon", vote: "fail" },
-        { voter: "openai/gpt-6.2-astra", vote: "pass" },
+        { voter: "openai/gpt-6.3-astra", vote: "pass" },
         { voter: "anthropic/claude-opus-5-5", vote: "pass" },
       ]),
     ).toEqual({
@@ -232,7 +232,7 @@ describe("familyWeightedMajority (amended R138)", () => {
       familyWeightedMajority(GROK_VOTERS, [
         { voter: "google/gemini-4-neon", vote: "pass" },
         { voter: "google/gemini-4-carbon", vote: "pass" },
-        { voter: "openai/gpt-6.2-astra", vote: "pass" },
+        { voter: "openai/gpt-6.3-astra", vote: "pass" },
         { voter: "anthropic/claude-opus-5-5", vote: "fail" },
       ]),
     ).toMatchObject({ winner: "pass", tie: false, family_scores: { pass: { num: 2, den: 1, value: 2 }, fail: { num: 1, den: 1, value: 1 } } });
@@ -242,7 +242,7 @@ describe("familyWeightedMajority (amended R138)", () => {
       familyWeightedMajority(GROK_VOTERS, [
         { voter: "google/gemini-4-neon", vote: "pass" },
         { voter: "google/gemini-4-carbon", vote: "fail" },
-        { voter: "openai/gpt-6.2-astra", vote: "pass" },
+        { voter: "openai/gpt-6.3-astra", vote: "pass" },
         { voter: "anthropic/claude-opus-5-5", vote: "fail" },
       ]),
     ).toMatchObject({ winner: CANT_TELL, tie: true, family_scores: { pass: { num: 3, den: 2, value: 1.5 }, fail: { num: 3, den: 2, value: 1.5 } } });
@@ -252,7 +252,7 @@ describe("familyWeightedMajority (amended R138)", () => {
       familyWeightedMajority(GROK_VOTERS, [
         { voter: "google/gemini-4-neon", vote: "pass" },
         { voter: "google/gemini-4-carbon", vote: "maybe" },
-        { voter: "openai/gpt-6.2-astra", vote: "pass" },
+        { voter: "openai/gpt-6.3-astra", vote: "pass" },
         { voter: "anthropic/claude-opus-5-5", vote: "fail" },
       ]),
     ).toMatchObject({ winner: CANT_TELL, tie: true, family_scores: { pass: { num: 3, den: 2, value: 1.5 }, maybe: { num: 1, den: 2, value: 0.5 }, fail: { num: 1, den: 1, value: 1 } } });
@@ -265,7 +265,7 @@ describe("familyWeightedMajority (amended R138)", () => {
         familyWeightedMajority(TWO_FAMILY_VOTERS, [
           { voter: "google/gemini-4-neon", vote: "pass" },
           { voter: "google/gemini-4-carbon", vote: carbonVote },
-          { voter: "openai/gpt-6.2-astra", vote: "pass" },
+          { voter: "openai/gpt-6.3-astra", vote: "pass" },
         ]),
       ).toMatchObject({ winner: "pass", tie: false, family_scores: { pass: { num: 3, den: 2, value: 1.5 } } });
     }
@@ -273,7 +273,7 @@ describe("familyWeightedMajority (amended R138)", () => {
     expect(
       familyWeightedMajority(TWO_FAMILY_VOTERS, [
         { voter: "google/gemini-4-neon", vote: "pass" },
-        { voter: "openai/gpt-6.2-astra", vote: "pass" },
+        { voter: "openai/gpt-6.3-astra", vote: "pass" },
       ]),
     ).toMatchObject({ winner: "pass", tie: false, family_scores: { pass: { num: 3, den: 2, value: 1.5 } } });
 
@@ -282,7 +282,7 @@ describe("familyWeightedMajority (amended R138)", () => {
       familyWeightedMajority(TWO_FAMILY_VOTERS, [
         { voter: "google/gemini-4-neon", vote: "fail" },
         { voter: "google/gemini-4-carbon", vote: null },
-        { voter: "openai/gpt-6.2-astra", vote: "pass" },
+        { voter: "openai/gpt-6.3-astra", vote: "pass" },
       ]),
     ).toMatchObject({ winner: CANT_TELL, tie: true, family_scores: { fail: { num: 1, den: 2, value: 0.5 }, pass: { num: 1, den: 1, value: 1 } } });
 
@@ -292,13 +292,13 @@ describe("familyWeightedMajority (amended R138)", () => {
         familyWeightedMajority(TWO_FAMILY_VOTERS, [
           { voter: "google/gemini-4-neon", vote: "pass" },
           { voter: "google/gemini-4-carbon", vote: "pass" },
-          { voter: "openai/gpt-6.2-astra", vote: astraVote },
+          { voter: "openai/gpt-6.3-astra", vote: astraVote },
         ]),
       ).toMatchObject({ winner: CANT_TELL, tie: true, family_scores: { pass: { num: 1, den: 1, value: 1 } } });
     }
 
     // Single surviving voter never carries a vote
-    expect(familyWeightedMajority(OPUS_VOTERS, [{ voter: "openai/gpt-6.2-astra", vote: "pass" }])).toMatchObject({ winner: CANT_TELL, tie: true });
+    expect(familyWeightedMajority(OPUS_VOTERS, [{ voter: "openai/gpt-6.3-astra", vote: "pass" }])).toMatchObject({ winner: CANT_TELL, tie: true });
     expect(familyWeightedMajority(OPUS_VOTERS, [{ voter: "google/gemini-4-neon", vote: "pass" }])).toMatchObject({ winner: CANT_TELL, tie: true });
 
     // All abstentions or all failures never claim cant_tell as a non-tie winner
@@ -306,7 +306,7 @@ describe("familyWeightedMajority (amended R138)", () => {
       familyWeightedMajority(OPUS_VOTERS, [
         { voter: "google/gemini-4-neon", vote: CANT_TELL },
         { voter: "google/gemini-4-carbon", vote: CANT_TELL },
-        { voter: "openai/gpt-6.2-astra", vote: CANT_TELL },
+        { voter: "openai/gpt-6.3-astra", vote: CANT_TELL },
         { voter: "x-ai/grok-4.7", vote: CANT_TELL },
       ]),
     ).toEqual({ winner: CANT_TELL, tie: true, family_scores: {}, raw_counts: {}, total_weight: 3 });
@@ -317,7 +317,7 @@ describe("familyWeightedMajority (amended R138)", () => {
       familyWeightedMajority(GROK_VOTERS, [
         { voter: "google/gemini-4-neon", vote: "fail" },
         { voter: "google/gemini-4-carbon", vote: null },
-        { voter: "openai/gpt-6.2-astra", vote: "pass" },
+        { voter: "openai/gpt-6.3-astra", vote: "pass" },
         { voter: "anthropic/claude-opus-5-5", vote: "pass" },
       ]),
     ).toMatchObject({ winner: "pass", tie: false, family_scores: { pass: { num: 2, den: 1, value: 2 }, fail: { num: 1, den: 2, value: 0.5 } } });
@@ -325,7 +325,7 @@ describe("familyWeightedMajority (amended R138)", () => {
       familyWeightedMajority(GROK_VOTERS, [
         { voter: "google/gemini-4-neon", vote: "pass" },
         { voter: "google/gemini-4-carbon", vote: null },
-        { voter: "openai/gpt-6.2-astra", vote: "pass" },
+        { voter: "openai/gpt-6.3-astra", vote: "pass" },
         { voter: "anthropic/claude-opus-5-5", vote: "fail" },
       ]),
     ).toMatchObject({ winner: CANT_TELL, tie: true, family_scores: { pass: { num: 3, den: 2, value: 1.5 }, fail: { num: 1, den: 1, value: 1 } } });
@@ -335,7 +335,7 @@ describe("familyWeightedMajority (amended R138)", () => {
       familyWeightedMajority(GROK_VOTERS, [
         { voter: "google/gemini-4-neon", vote: "pass" },
         { voter: "google/gemini-4-carbon", vote: "pass" },
-        { voter: "openai/gpt-6.2-astra", vote: "pass" },
+        { voter: "openai/gpt-6.3-astra", vote: "pass" },
         { voter: "anthropic/claude-opus-5-5", vote: null },
       ]),
     ).toMatchObject({ winner: "pass", tie: false });
@@ -343,7 +343,7 @@ describe("familyWeightedMajority (amended R138)", () => {
       familyWeightedMajority(GROK_VOTERS, [
         { voter: "google/gemini-4-neon", vote: "pass" },
         { voter: "google/gemini-4-carbon", vote: "fail" },
-        { voter: "openai/gpt-6.2-astra", vote: "pass" },
+        { voter: "openai/gpt-6.3-astra", vote: "pass" },
         { voter: "anthropic/claude-opus-5-5", vote: null },
       ]),
     ).toMatchObject({ winner: CANT_TELL, tie: true });
@@ -351,7 +351,7 @@ describe("familyWeightedMajority (amended R138)", () => {
     // 4-voter panel: both Google voters fail, Astra + Opus agree -> 2.0 > 1.5 wins; Astra + Opus fail, both Google voters agree -> 1.0 <= 1.5 cant_tell
     expect(
       familyWeightedMajority(GROK_VOTERS, [
-        { voter: "openai/gpt-6.2-astra", vote: "pass" },
+        { voter: "openai/gpt-6.3-astra", vote: "pass" },
         { voter: "anthropic/claude-opus-5-5", vote: "pass" },
       ]),
     ).toMatchObject({ winner: "pass", tie: false });
@@ -633,7 +633,7 @@ describe("gates", () => {
     );
     expect([neonRes.verdict, neonRes.total_family_weight, neonRes.majority_items]).toEqual(["pass", 3, 100]);
     expect(neonRes.voters.map((v) => [v.voter, v.weight.value])).toEqual([
-      ["openai/gpt-6.2-astra", 1],
+      ["openai/gpt-6.3-astra", 1],
       ["anthropic/claude-opus-5-5", 1],
       ["x-ai/grok-4.7", 1],
     ]);
@@ -756,7 +756,7 @@ describe("gates", () => {
     const res = familyWeightedMajority(TWO_FAMILY_VOTERS, [
       { voter: "google/gemini-4-neon", vote: "constructor" },
       { voter: "google/gemini-4-carbon", vote: "__proto__" },
-      { voter: "openai/gpt-6.2-astra", vote: "constructor" },
+      { voter: "openai/gpt-6.3-astra", vote: "constructor" },
     ]);
     expect(res.winner).toBe("constructor");
     expect(res.tie).toBe(false);
@@ -772,7 +772,7 @@ describe("gates", () => {
     const protoWins = familyWeightedMajority(TWO_FAMILY_VOTERS, [
       { voter: "google/gemini-4-neon", vote: "__proto__" },
       { voter: "google/gemini-4-carbon", vote: "constructor" },
-      { voter: "openai/gpt-6.2-astra", vote: "__proto__" },
+      { voter: "openai/gpt-6.3-astra", vote: "__proto__" },
     ]);
     expect(protoWins.winner).toBe("__proto__");
     expect(Object.hasOwn(protoWins.family_scores, "__proto__")).toBe(true);
@@ -891,5 +891,31 @@ describe("gates", () => {
     expect(() => scorePanel({ ...badLegacyRec, voters: ["google/gemini-4-neon", "google/gemini-4-carbon", "anthropic/claude-opus-5-5"], voter_weights: voterWeights(["google/gemini-4-neon", "google/gemini-4-carbon", "anthropic/claude-opus-5-5"]), regime: "amended" }, okReplies, { t0: "pass" })).toThrow(
       "contradicts receipt dates/exclusions",
     );
+
+    // Date-gated Astra 6.3 boundary: historical 2026-12-05 receipt with gpt-6.2-astra validates cleanly,
+    // while a post-2026-12-11 receipt substituting gpt-6.2-astra or a fallback for gpt-6.3-astra is rejected.
+    const histVoters = ["openai/gpt-6.2-astra", "anthropic/claude-opus-5-5", "x-ai/grok-4.7"];
+    const histNeonRec: PanelReceipt = {
+      ...receipt(items, 100, "google/gemini-4-neon", ["anthropic/claude-opus-5-5"]),
+      voters: histVoters,
+      voter_weights: voterWeights(histVoters),
+      orders: Object.fromEntries(histVoters.map((v) => [v, { seed: D, order: items.map((i) => i.label) }])),
+      frozen: "2026-12-05",
+      created_at: "2026-12-05T12:00:00Z",
+    };
+    expect(validateReceiptWeighting(histNeonRec)).toEqual(histNeonRec.voter_weights);
+    expect(() => validateReceiptWeighting({ ...histNeonRec, frozen: null, created_at: "2026-12-11T00:00:00Z" })).toThrow(
+      "do not match the expected amended roster",
+    );
+    const fallbackSubVoters = ["deepseek/deepseek-v4-pro", "anthropic/claude-opus-5-5", "x-ai/grok-4.7"];
+    expect(() =>
+      validateReceiptWeighting({
+        ...histNeonRec,
+        voters: fallbackSubVoters,
+        voter_weights: voterWeights(fallbackSubVoters),
+        frozen: null,
+        created_at: "2026-12-11T00:00:00Z",
+      }),
+    ).toThrow("do not match the expected amended roster");
   });
 });

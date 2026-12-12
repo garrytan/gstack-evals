@@ -63,7 +63,7 @@ describe("the default model policy", () => {
       for (const role of ["subject", "judge", "adjudicator"] as const) expect(modelProblem(def, id, role, { smoke: false })).toBeNull();
       expect(modelProblem(def, id, "usersim", { smoke: false })).toContain("allows it only as subject, judge, adjudicator");
     }
-    for (const id of ["gpt-6.2-sol", "gpt-6.2-astra"]) {
+    for (const id of ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra"]) {
       expect(def.policy.models[id]).toEqual({ provider: "openai", roles: ["subject", "judge", "adjudicator"] });
       for (const role of ["subject", "judge", "adjudicator"] as const) expect(modelProblem(def, id, role, { smoke: false })).toBeNull();
     }
@@ -80,16 +80,16 @@ describe("the default model policy", () => {
     expect(def.policy.defaults.adjudicator).toEqual({ anthropic: "gpt-6.1-sol", openai: "claude-opus-5-5", openrouter: "claude-opus-5-5" });
     expect(subject(def, "particle-ai/particle-1")).toBeNull();
 
-    // Gemini 4 Neon as primary subject judged by non-Google frontier judges (Opus 5.5 default, GPT-6.2 Astra, or Grok 4.7).
+    // Gemini 4 Neon as primary subject judged by non-Google frontier judges (Opus 5.5 default, GPT-6.3 Astra, retained GPT-6.2 Astra, or Grok 4.7).
     expect(subject(def, "google/gemini-4-neon")).toBeNull();
-    for (const j of ["claude-opus-5-5", "gpt-6.2-astra", "x-ai/grok-4.7"]) {
+    for (const j of ["claude-opus-5-5", "gpt-6.3-astra", "gpt-6.2-astra", "x-ai/grok-4.7"]) {
       expect(judge(def, j)).toBeNull();
       expect(familyOf(def, j)).not.toBe(familyOf(def, "google/gemini-4-neon"));
     }
 
-    // Claude Opus 5.5 as primary subject judged by Gemini 4 Neon or GPT-6.2 Astra.
+    // Claude Opus 5.5 as primary subject judged by Gemini 4 Neon, GPT-6.3 Astra, or retained GPT-6.2 Astra.
     expect(subject(def, "claude-opus-5-5")).toBeNull();
-    for (const j of ["google/gemini-4-neon", "gpt-6.2-astra"]) {
+    for (const j of ["google/gemini-4-neon", "gpt-6.3-astra", "gpt-6.2-astra"]) {
       expect(judge(def, j)).toBeNull();
       expect(familyOf(def, j)).not.toBe(familyOf(def, "claude-opus-5-5"));
     }
@@ -98,6 +98,8 @@ describe("the default model policy", () => {
   // Value: protects=familyOf resolves upstream lab families across OpenRouter so Google models share one family while distinct OpenRouter labs stay distinct; fails_when=Neon and Carbon map to different families or non-Google OpenRouter labs collapse into the same family as Google; why_new=OpenRouter now hosts multiple judge and subject labs; seam=familyOf in policy.ts; no_claim=provider routing
   test("familyOf resolves upstream lab families across direct and OpenRouter routes", () => {
     expect(familyOf(def, "claude-opus-5-5")).toBe("anthropic");
+    expect(familyOf(def, "gpt-6.3-astra")).toBe("openai");
+    expect(familyOf(def, "gpt-6.2-astra")).toBe("openai");
     expect(familyOf(def, "gpt-6.2-sol")).toBe("openai");
     expect(familyOf(def, "openai/gpt-6.1-sol")).toBe("openai");
     expect(familyOf(def, "google/gemini-4-neon")).toBe("google");

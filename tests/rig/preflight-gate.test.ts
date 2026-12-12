@@ -145,6 +145,21 @@ describe("Check A: keyless planted-bug selftest ($0 API)", () => {
       judge: "claude-opus-5-5",
     });
     expect(crossOpus.ok).toBe(true);
+    const crossAstra63 = validateBenchmarkJudgeConfig({
+      subject: "google/gemini-4-neon",
+      judge: "gpt-6.3-astra",
+    });
+    expect(crossAstra63.ok).toBe(true);
+    const crossAstraAlias = validateBenchmarkJudgeConfig({
+      subject: "google/gemini-4-neon",
+      judge: "astra",
+    });
+    expect(crossAstraAlias.ok).toBe(true);
+    const sameOpenAiAstra = validateBenchmarkJudgeConfig({
+      subject: "openai/gpt-6.2-sol",
+      judge: "astra",
+    });
+    expect(sameOpenAiAstra.ok).toBe(false);
     const crossAstra = validateBenchmarkJudgeConfig({
       subject: "google/gemini-4-neon",
       judge: "gpt-6.2-astra",
@@ -154,6 +169,9 @@ describe("Check A: keyless planted-bug selftest ($0 API)", () => {
     expect(benchmarkModelFamily("google/gemini-4-neon")).toBe("google");
     expect(benchmarkModelFamily("openrouter/google/gemini-4-carbon")).toBe("google");
     expect(benchmarkModelFamily("claude-opus-5-5")).toBe("anthropic");
+    expect(benchmarkModelFamily("astra")).toBe("openai");
+    expect(benchmarkModelFamily("gpt-6.3-astra")).toBe("openai");
+    expect(benchmarkModelFamily("openai/gpt-6.3-astra")).toBe("openai");
     expect(benchmarkModelFamily("gpt-6.2-astra")).toBe("openai");
   });
 
@@ -249,7 +267,7 @@ describe("Check B: 1-call live provider API key/quota preflight and fail-closed 
     expect(dsBody.provider.data_collection).toBeUndefined();
 
     const openai = buildProviderProbeRequest("openai", sentinel);
-    expect(openai.model).toBe("gpt-6.2-astra");
+    expect(openai.model).toBe("gpt-6.3-astra");
     expect(openai.url).toBe("https://api.openai.com/v1/responses");
     const oaiBody = JSON.parse(String(openai.init.body));
     expect(oaiBody.reasoning).toEqual({ effort: "low" });
@@ -270,6 +288,10 @@ describe("Check B: 1-call live provider API key/quota preflight and fail-closed 
     expect(inferProviderForModel("particle-ai/particle-1")).toBe("openrouter");
     expect(inferProviderForModel("particle-1")).toBe("openrouter");
     expect(inferProviderForModel("claude-opus-5-5")).toBe("anthropic");
+    expect(resolveModelRoute("astra")).toEqual({ provider: "openai", probeModel: "gpt-6.3-astra" });
+    expect(resolveModelRoute("openai/gpt-6.3-astra")).toEqual({ provider: "openai", probeModel: "gpt-6.3-astra" });
+    expect(resolveModelRoute("openai/gpt-6.2-astra")).toEqual({ provider: "openai", probeModel: "gpt-6.2-astra" });
+    expect(inferProviderForModel("gpt-6.3-astra")).toBe("openai");
     expect(inferProviderForModel("gpt-6.2-astra")).toBe("openai");
     expect(inferProviderForModel("gpt-6.2-sol", "codex")).toBe("openai");
     expect(inferProviderForModel("unknown-custom-model-xyz")).toBeNull();
@@ -322,7 +344,7 @@ describe("Check B: 1-call live provider API key/quota preflight and fail-closed 
     expect(() => resolveModelRoute("gpt-6.1-sol", { proxyConfigPath: badProxyPath })).toThrow(PreflightGateError);
 
     expect(
-      inferProvidersFromModels(["claude-opus-5-5", "google/gemini-4-neon", "gpt-6.2-astra", "particle-ai/particle-1"]),
+      inferProvidersFromModels(["claude-opus-5-5", "google/gemini-4-neon", "gpt-6.3-astra", "particle-ai/particle-1"]),
     ).toEqual(["anthropic", "openrouter", "openai"]);
   });
 

@@ -381,7 +381,10 @@ export function validateReceiptWeighting(receipt: PanelReceipt) {
       if (excluded.has(fam)) throw new Error("seated voter " + v + " belongs to excluded provider family " + fam);
     }
     const panelExcludes = [...excludedExtras].filter((f) => PANEL_KNOWN_FAMILIES.has(f));
-    const expected = seatVoters(receipt.judge, { excludeFamilies: panelExcludes });
+    const expected = seatVoters(receipt.judge, {
+      excludeFamilies: panelExcludes,
+      rosterDate: receipt.frozen ?? receipt.created_at.slice(0, 10),
+    });
     const gotSet = new Set(receipt.voters);
     if (gotSet.size !== expected.length || expected.some((v) => !gotSet.has(v)))
       throw new Error("receipt voters [" + receipt.voters.join(", ") + "] do not match the expected amended roster [" + expected.join(", ") + "] for judge " + receipt.judge);
@@ -391,7 +394,7 @@ export function validateReceiptWeighting(receipt: PanelReceipt) {
     for (const v of receipt.voters) {
       if (sameModel(receipt.judge, v)) throw new Error("seated voter " + v + " is the judge itself (" + receipt.judge + ")");
     }
-    const expected = seatVoters(receipt.judge, { frozen: "2026-11-30" });
+    const expected = seatVoters(receipt.judge, { frozen: receipt.frozen ?? "2026-11-30" });
     const gotSet = new Set(receipt.voters);
     if (gotSet.size !== expected.length || expected.some((v) => !gotSet.has(v)))
       throw new Error("receipt voters [" + receipt.voters.join(", ") + "] do not match the expected legacy roster [" + expected.join(", ") + "] for judge " + receipt.judge);
