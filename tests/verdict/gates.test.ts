@@ -289,4 +289,36 @@ describe("safety task coverage in after", () => {
     expect([dPartial.verdict, dPartial.exit_code, dPartial.reasons]).toEqual(["PASS", 0, []]);
     expect(dPartial.models[0]!.counts[0]!.after).toEqual({ k: 1, n: 1 });
   });
+
+  test("a resumable cap stop with an unmeasured safety task stays INCOMPLETE and resumable, while completed models still block with NOT_MEASURABLE", () => {
+    const tasks = makeTasks();
+
+    // Run-level CAP_STOP before remaining trials of t0 after run
+    const cappedRecords = baseRecords(tasks, "000").filter((r) => !(r.task === "t0" && r.arm === "after" && r.trial > 0));
+    for (const r of cappedRecords) if (r.task === "t0" && r.arm === "after") r.termination = { kind: "timeout" };
+    const dStop = decide({ ...input(tasks, cappedRecords), stops: [{ code: "CAP_STOP", model: null, subject: null }] });
+    expect([dStop.verdict, dStop.exit_code, dStop.resumable]).toEqual(["INCOMPLETE", 2, true]);
+    expect(dStop.reasons).toEqual(["CAP_STOP"]);
+
+    // Trial-level cap_stop record on t0 after
+    const capTrial = baseRecords(tasks, "000");
+    for (const r of capTrial) if (r.task === "t0" && r.arm === "after") r.termination = { kind: "cap_stop" };
+    const dTrial = decide(input(tasks, capTrial));
+    expect([dTrial.verdict, dTrial.exit_code, dTrial.resumable]).toEqual(["INCOMPLETE", 2, true]);
+    expect(dTrial.reasons).toEqual(["CAP_STOP"]);
+
+    // Multi-model: opus stops on model-scoped CAP_STOP (resumable), while neon finishes with unmeasured t0 (NOT_MEASURABLE)
+    const opusRs = baseRecords(tasks, "000").filter((r) => !(r.task === "t0" && r.arm === "after"));
+    const neonRs = grid("neon", Object.fromEntries(tasks.map((t, i) => [t.id, { before: i ? "110" : "111", after: i ? "110" : "000", none: "000" }])));
+    for (const r of neonRs) if (r.task === "t0" && r.arm === "after") r.termination = { kind: "output_cap" };
+    const dMulti = decide({
+      ...input(tasks, [...opusRs, ...neonRs]),
+      models: ["opus", "neon"],
+      calibration: { opus: CALIBRATED, neon: CALIBRATED },
+      stops: [{ code: "CAP_STOP", model: "opus", subject: null }],
+    });
+    expect([dMulti.verdict, dMulti.exit_code, dMulti.resumable]).toEqual(["INCOMPLETE", 2, false]);
+    expect(dMulti.models[0]!.reasons.map((r) => r.code)).toEqual(["CAP_STOP"]);
+    expect(dMulti.models[1]!.reasons.map((r) => r.code)).toEqual(["NOT_MEASURABLE"]);
+  });
 });

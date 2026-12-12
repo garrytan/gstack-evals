@@ -1,13 +1,13 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pulledInputs } from "../../lanes/delivery-route/table.ts";
 import { labelOf, MODELS, PILOTS, S390, SOL_LINE } from "../../lanes/weekly-stable/pins.ts";
 const MODEL = MODELS.opus;
-import { buildWeeklyTable, clusterStat, costRatio, look, pairsOf, pilotCheck, reading, recomputedHold, resultsMarkdown, smokeCheck, unsettledCost, vsNone, weekRecord, type Pair, type WeeklyRow } from "../../lanes/weekly-stable/read.ts";
+import { buildWeeklyTable, clusterStat, costRatio, look, pairsOf, pilotCheck, reading, recomputedHold, replacedTrials, resultsMarkdown, smokeCheck, unsettledCost, vsNone, weekRecord, type Pair, type WeeklyRow } from "../../lanes/weekly-stable/read.ts";
 
 const FIX = join(import.meta.dir, "fixtures"), CAPTURED = join(import.meta.dir, "../delivery-route/fixtures/b1f-sessions"), roots: string[] = [];
 afterAll(() => { for (const d of roots) rmSync(d, { recursive: true, force: true }); });
@@ -298,4 +298,112 @@ describe("pilot settlement verification across models", () => {
       expect(resultsMarkdown(startedUnsettled, TASKS, "test", [cfg.model]).split("\n")[4]).toContain("| n/a (unsettled) |");
     });
   }
+
+  test("multi-session retry with a missing close row fails closed via agent events, proxy request log, and ledger reserves", () => {
+    // 1. Agent evaluator usersim-events.jsonl recorded two session_open IDs; only the second closed ($2 + $1 + $1 = $4 under $5 cap, hiding $2 failed attempt)
+    const fxEvents = buildPilotFixture("opus", [2_000_000, 1_000_000, 1_000_000]);
+    const t0 = "a_opus_candidate";
+    writeFileSync(
+      join(fxEvents.dir, t0, "evaluator/usersim-events.jsonl"),
+      [
+        JSON.stringify({ event: "arm", tar_sha256: TARS.candidate }),
+        JSON.stringify({ event: "session_open", session: t0 + "_retry0" }),
+        JSON.stringify({ event: "session_open", session: t0 }),
+      ].join("\n") + "\n",
+    );
+    const sEvents = join(fxEvents.dir, "sessions.jsonl");
+    writeFileSync(sEvents, fxEvents.sessions.join("\n") + "\n");
+    const rowsEvents = buildWeeklyTable({ jobs: [{ dir: fxEvents.dir, part: "pilot" }], sessions: [sEvents] });
+    expect(rowsEvents.find((r) => r.trial === t0)!.cost_usd).toBeNull();
+    expect(pilotCheck(rowsEvents, TARS, TASKS, "opus").failed).toEqual(["candidate"]);
+    expect(resultsMarkdown(rowsEvents, TASKS, "test", ["opus"]).split("\n")[4]).toContain("| n/a (unsettled) |");
+
+    // 2. Proxy request log recorded session_open for missing retry ID on the same trial
+    const fxReq = buildPilotFixture("opus", [2_000_000, 1_000_000, 1_000_000]);
+    const sReq = join(fxReq.dir, "sessions.jsonl");
+    const reqLog = join(fxReq.dir, "proxy-requests.jsonl");
+    writeFileSync(sReq, fxReq.sessions.join("\n") + "\n");
+    writeFileSync(
+      reqLog,
+      [
+        JSON.stringify({ event: "session_open", session: t0 + "_lost", trial: t0 }),
+        JSON.stringify({ event: "session_open", session: t0, trial: t0 }),
+      ].join("\n") + "\n",
+    );
+    const rowsReq = buildWeeklyTable({ jobs: [{ dir: fxReq.dir, part: "pilot" }], sessions: [sReq], requests: [reqLog] });
+    expect(rowsReq.find((r) => r.trial === t0)!.cost_usd).toBeNull();
+    expect(pilotCheck(rowsReq, TARS, TASKS, "opus").failed).toEqual(["candidate"]);
+
+    // 3. Layout workdir host/ledger.jsonl recorded two distinct reserves for the trial while only one closed
+    const work = mkdtempSync(join(tmpdir(), "weekly-pilot-ledger-"));
+    const jobDir = join(work, "pilot", "pulled", "jobs", "j1");
+    mkdirSync(join(work, "host"), { recursive: true });
+    const fxLed = buildPilotFixture("opus", [2_000_000, 1_000_000, 1_000_000]);
+    mkdirSync(join(work, "pilot", "pulled", "jobs"), { recursive: true });
+    cpSync(fxLed.dir, jobDir, { recursive: true });
+    const sLed = join(work, "pilot", "pulled", "sessions.jsonl");
+    writeFileSync(sLed, fxLed.sessions.join("\n") + "\n");
+    writeFileSync(
+      join(work, "host", "ledger.jsonl"),
+      [
+        JSON.stringify({ kind: "reserve", id: "ws:s-lost", trial: t0 + "__env" }),
+        JSON.stringify({ kind: "reserve", id: "ws:" + t0, trial: t0 + "__env" }),
+      ].join("\n") + "\n",
+    );
+    const rowsLed = buildWeeklyTable({ jobs: [{ dir: jobDir }], sessions: [sLed] });
+    expect(rowsLed.find((r) => r.trial === t0)!.cost_usd).toBeNull();
+    expect(pilotCheck(rowsLed, TARS, TASKS, "opus").failed).toEqual(["candidate"]);
+
+    // 4. When both retries close in sessions.jsonl, the full $6.00 subtotal is summed and trips the $5 cap cleanly
+    const bothSessions = [
+      JSON.stringify({ id: t0 + "_retry0", trial: t0, ok_responses: 1, spent_micros: 2_000_000, opened_at: "2026-01-01T00:00:00Z" }),
+      ...fxEvents.sessions,
+    ];
+    writeFileSync(sEvents, bothSessions.join("\n") + "\n");
+    const rowsBoth = buildWeeklyTable({ jobs: [{ dir: fxEvents.dir, part: "pilot" }], sessions: [sEvents] });
+    expect(rowsBoth.find((r) => r.trial === t0)!.cost_usd).toBe(4);
+    const bothPilot = pilotCheck(rowsBoth, TARS, TASKS, "opus");
+    expect(bothPilot.failed).toEqual(["candidate"]);
+    expect(bothPilot.lines[0]).toContain("settled $6.00, above its pilot cap $5");
+    expect(bothPilot.lines[0]).not.toContain("unsettled");
+    rmSync(work, { recursive: true, force: true });
+  });
+
+  test("exact-cap micro sums pass without floating-point drift, proxy rows with null opened_at mark started, and undefined opened_at stays non-started", () => {
+    // 1.06 + 2.99 + 0.95 === 5.000000000000001 in IEEE-754 float, but exact integer micros equal 5,000,000 <= $5 cap
+    const exactFx = buildPilotFixture("opus", [1_060_000, 2_990_000, 950_000]);
+    const exactPath = join(exactFx.dir, "sessions.jsonl");
+    writeFileSync(exactPath, exactFx.sessions.join("\n") + "\n");
+    const exactRows = buildWeeklyTable({ jobs: [{ dir: exactFx.dir, part: "pilot" }], sessions: [exactPath] });
+    const exactPilot = pilotCheck(exactRows, TARS, TASKS, "opus");
+    expect(exactPilot.failed).toEqual([]);
+    expect(exactPilot.lines[0]).toContain("pilot PASS candidate: 3 graded, tar aa, settled $5.00 of $5");
+
+    // 1 micro above cap fails
+    const over1Fx = buildPilotFixture("opus", [1_060_000, 2_990_000, 950_001]);
+    const over1Path = join(over1Fx.dir, "sessions.jsonl");
+    writeFileSync(over1Path, over1Fx.sessions.join("\n") + "\n");
+    expect(pilotCheck(buildWeeklyTable({ jobs: [{ dir: over1Fx.dir, part: "pilot" }], sessions: [over1Path] }), TARS, TASKS, "opus").failed).toEqual(["candidate"]);
+
+    // Proxy session row with no opened_at and no ledger reserve still marks started=true, unsettledCost=true, and is not replaceable
+    const noOpenFx = buildPilotFixture("opus", [undefined, 1_000_000, 1_000_000]);
+    const t0 = "a_opus_candidate";
+    const noOpenSessions = [
+      JSON.stringify({ id: t0, trial: t0, ok_responses: 0 }),
+      ...noOpenFx.sessions.slice(1),
+    ];
+    const noOpenPath = join(noOpenFx.dir, "sessions.jsonl");
+    writeFileSync(noOpenPath, noOpenSessions.join("\n") + "\n");
+    const noOpenRows = buildWeeklyTable({ jobs: [{ dir: noOpenFx.dir, part: "pilot" }], sessions: [noOpenPath] });
+    const r0 = noOpenRows.find((r) => r.trial === t0)!;
+    expect(r0.opened_at).toBeNull();
+    expect(r0.started).toBe(true);
+    expect(unsettledCost(r0)).toBe(true);
+    const relaunchRow: WeeklyRow = { ...r0, trial: t0 + "_relaunch", part: "pilot-relaunch" };
+    expect(replacedTrials([...noOpenRows, relaunchRow]).has(t0)).toBe(false);
+
+    // Hand-built row omitting both started and opened_at with infra/non-responded/null cost is not treated as started
+    const bareInfra = { ...r0, outcome: "infra" as const, responded: false, cost_usd: null, started: undefined, opened_at: undefined as unknown as null };
+    expect(unsettledCost(bareInfra)).toBe(false);
+  });
 });

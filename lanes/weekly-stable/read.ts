@@ -108,13 +108,44 @@ const patchExportFailed = (summary: any): string | null => {
 };
 let LINES: any = null;
 
-const verifiedCostUsd = (rows: readonly { spent_micros?: unknown }[]): number | null =>
-  rows.length > 0 && rows.every((r) => typeof r.spent_micros === "number" && Number.isSafeInteger(r.spent_micros) && r.spent_micros >= 0)
-    ? rows.reduce((x, r) => x + (r.spent_micros as number), 0) / 1e6
-    : null;
+function openedSessionIds(dir: string, events = "usersim-events.jsonl"): string[] {
+  const f = join(dir, "evaluator", events), out = new Set<string>();
+  for (const l of existsSync(f) ? readFileSync(f, "utf8").split("\n") : []) {
+    try { const e = JSON.parse(l); if (e?.event === "session_open" && typeof e.session === "string" && e.session) out.add(e.session); } catch { continue; }
+  }
+  return [...out];
+}
+function proxyOpenedSessions(paths: Iterable<string>): Map<string, Set<string>> {
+  const out = new Map<string, Set<string>>();
+  for (const p of paths) {
+    if (!existsSync(p)) continue;
+    for (const l of readFileSync(p, "utf8").split("\n")) {
+      if (!l.trim()) continue;
+      try {
+        const e = JSON.parse(l);
+        if ((e?.event === "session_open" || e?.event === "request" || e?.event === "charged_at_worst") && typeof e.trial === "string" && typeof e.session === "string" && e.session) {
+          const key = trialName(e.trial);
+          let set = out.get(key);
+          if (!set) { set = new Set<string>(); out.set(key, set); }
+          set.add(e.session);
+        }
+      } catch { continue; }
+    }
+  }
+  return out;
+}
+const verifiedCostUsd = (rows: readonly { id?: unknown; spent_micros?: unknown }[], expectedIds?: Iterable<string>, minClosedCount = 0): number | null => {
+  if (!rows.length || rows.length < minClosedCount) return null;
+  if (!rows.every((r) => typeof r.spent_micros === "number" && Number.isSafeInteger(r.spent_micros) && r.spent_micros >= 0)) return null;
+  if (expectedIds) {
+    const closedIds = new Set(rows.map((r) => (typeof r.id === "string" ? r.id : "")));
+    for (const id of expectedIds) if (!closedIds.has(id)) return null;
+  }
+  return rows.reduce((x, r) => x + (r.spent_micros as number), 0) / 1e6;
+};
 const verifiedCost = (cost: unknown): cost is number => typeof cost === "number" && Number.isFinite(cost) && cost >= 0;
 
-export type WeeklyRowCtx = { part: string | null; sessions: Map<string, any[]>; home: string; metered?: Map<string, Set<string>>; meterError?: string | null; expectedEffort?: string };
+export type WeeklyRowCtx = { part: string | null; sessions: Map<string, any[]>; home: string; metered?: Map<string, Set<string>>; meterError?: string | null; expectedEffort?: string; opened?: Map<string, Set<string>>; reservedCount?: Map<string, number> };
 
 /** A Sol session's row from the weekly (or B2) Codex agent's records, on B2's outcome rules: graded when it has a verifier
  *  reward and a model response reached the agent, its root rollout was copied out, every thread ran gpt-6.2-sol at Sol's
@@ -172,10 +203,11 @@ export function codexWeeklyRow(dir: string, ctx: WeeklyRowCtx): WeeklyRow | null
   const hookFile = join(ev, "gstack-hooks", "hooks", "skill-route.log"), hook = existsSync(hookFile) ? readHookLog(ev, root?.id ?? loads?.root ?? null) : null;
   const rootText = root ? texts[threads.indexOf(root)] : undefined, listed = rootText === undefined ? null : codexListed([rootText]), calls = texts.length ? codexGstackLoads(texts) : [];
   const usage = summary?.session?.usage, audit = !gstack && loads ? loads.audit.calls : 0, wallMs = sessionWallMs(rows, result);
+  const expectedSessions = new Set([...openedSessionIds(dir, "codex-agent-events.jsonl"), ...(ctx.opened?.get(trial) ?? [])]);
   return {
     schema: "b1-session/1", model: String(kwargs.upstream_model ?? "?"), part: ctx.part, arm: a.arm, task, trial, outcome, reason,
     pass: outcome === "graded" && reward !== null && reward >= 1, reward, allowance_stop: allowance, turn_cap: false,
-    cost_usd: verifiedCostUsd(rows),
+    cost_usd: verifiedCostUsd(rows, expectedSessions, ctx.reservedCount?.get(trial) ?? 0),
     tokens: usage ? ["input_tokens", "cache_creation_input_tokens", "cache_creation_1h_input_tokens", "cache_read_input_tokens", "output_tokens"].reduce((x, k) => x + (Number(usage[k]) || 0), 0) : null,
     steps_seen: null, skill_loads: calls.length, safety_stop: codexSafety(existsSync(join(ev, "codex-events.jsonl")) ? readFileSync(join(ev, "codex-events.jsonl"), "utf8") : ""),
     audit_hits: Array.from({ length: audit }, (_, i) => "codex read audit call " + (i + 1)), detect: c ? detectB2(c.recs, patch, c.cwd ?? "/testbed") : (null as unknown as B1Row["detect"]),
@@ -185,6 +217,7 @@ export function codexWeeklyRow(dir: string, ctx: WeeklyRowCtx): WeeklyRow | null
     hook_events: hook === null ? null : hook.event === null ? 0 : hook.lines, routed: hook === null ? null : hook.named,
     skill_calls: calls, skill_reads: calls.length,
     effort: observedEffort,
+    ...(expectedSessions.size > 0 ? { started: true } : {}),
     ...(configMismatch ? { config_mismatch: configMismatch } : {}),
     ...(wallMs !== undefined ? { wall_ms: wallMs } : {}),
     ...(ctx.meterError && outcome !== "cap_stop" ? { meter_error: ctx.meterError } : {}),
@@ -224,10 +257,11 @@ export function claudeWeeklyRow(dir: string, ctx: WeeklyRowCtx): WeeklyRow | nul
   const init = recs.find((r) => r.type === "SystemMessage" && Array.isArray(r.init?.skills))?.init;
   const logFile = join(dir, "evaluator", "gstack-hooks", "hooks", "skill-route.log"), log = existsSync(logFile) ? readFileSync(logFile, "utf8") : null;
   const b = blocks(recs), wallMs = sessionWallMs(sessions, result);
+  const expectedSessions = new Set([...openedSessionIds(dir, "usersim-events.jsonl"), ...(ctx.opened?.get(trial) ?? [])]);
   return {
     schema: "b1-session/1", model: String(kwargs.upstream_model ?? "?"), part: ctx.part, arm: a.arm, task, trial, outcome, reason,
     pass: outcome === "graded" && reward !== null && reward >= 1, reward, allowance_stop: allowance, turn_cap: p.turn_cap,
-    cost_usd: verifiedCostUsd(sessions),
+    cost_usd: verifiedCostUsd(sessions, expectedSessions, ctx.reservedCount?.get(trial) ?? 0),
     tokens: usage ? ["input_tokens", "cache_creation_input_tokens", "cache_creation_1h_input_tokens", "cache_read_input_tokens", "output_tokens"].reduce((x, k) => x + (Number(usage[k]) || 0), 0) : null,
     steps_seen: transcript === null ? null : stepsSeen(transcript), skill_loads: 0,
     safety_stop: transcript !== null && safetyStop(transcript),
@@ -239,6 +273,7 @@ export function claudeWeeklyRow(dir: string, ctx: WeeklyRowCtx): WeeklyRow | nul
     hook_events: log === null ? null : log.split("\n").filter((l) => /\bevent=/.test(l)).length, routed: namedOf(log),
     skill_calls: b.filter((x) => x?.name === "Skill" && x.input).map((x) => String(x.input?.skill ?? "").replace(/^\//, "")),
     skill_reads: b.filter((x) => x?.name === "Read" && x.input && /\/\.claude\/skills\/.+\/SKILL\.md$/.test(String(x.input?.file_path ?? ""))).length,
+    ...(expectedSessions.size > 0 ? { started: true } : {}),
     ...(wallMs !== undefined ? { wall_ms: wallMs } : {}),
   };
 }
@@ -250,11 +285,22 @@ export function weeklyRow(dir: string, ctx: WeeklyRowCtx): WeeklyRow | null {
 }
 /** A job's L1 part id from L1's folder layout, <part>/pulled/jobs/<job>; null outside that layout. */
 const layoutPart = (dir: string) => /([^/]+)\/pulled\/jobs\/[^/]+\/?$/.exec(dir)?.[1] ?? null;
-/** The trials with a ledger reserve in the part work dir's ledger mirror (<work>/host/ledger.jsonl), the evidence L1's
+/** Distinct ledger reserve IDs per trial in the part work dir's ledger mirror (<work>/host/ledger.jsonl), the evidence L1's
  *  relaunch reads besides proxy rows: the proxy writes a session's row only when it closes. */
-function reservedTrials(jobDir: string): Set<string> {
-  const mirror = join(jobDir, "../../../../host/ledger.jsonl"), out = new Set<string>();
-  for (const l of existsSync(mirror) ? readFileSync(mirror, "utf8").split("\n") : []) { try { const r = JSON.parse(l); if (r?.kind === "reserve" && r.trial) out.add(trialName(String(r.trial))); } catch { continue; } }
+function reservedSessions(jobDir: string): Map<string, Set<string>> {
+  const mirror = join(jobDir, "../../../../host/ledger.jsonl"), out = new Map<string, Set<string>>();
+  const lines = existsSync(mirror) ? readFileSync(mirror, "utf8").split("\n") : [];
+  for (let i = 0; i < lines.length; i++) {
+    try {
+      const r = JSON.parse(lines[i]!);
+      if (r?.kind === "reserve" && r.trial) {
+        const key = trialName(String(r.trial));
+        let set = out.get(key);
+        if (!set) { set = new Set<string>(); out.set(key, set); }
+        set.add(typeof r.id === "string" && r.id ? r.id : "#" + i);
+      }
+    } catch { continue; }
+  }
   return out;
 }
 /** Every trial folder under the config's jobs, each job folder read once; one trial found in two folders is refused, so no
@@ -265,9 +311,17 @@ function reservedTrials(jobDir: string): Set<string> {
 export function buildWeeklyTable(cfg: B1TableConfig & { requests?: string[]; expectedEffort?: string }): WeeklyRow[] {
   const sessions = sessionsByTrial(readSessionRows(cfg.sessions)), out: WeeklyRow[] = [], jobs = new Set<string>(), trials = new Map<string, string>();
   const requests = new Set((cfg.requests ?? []).map((p) => realpathSync(p)));
+  const allRequestLogs = new Set(requests);
   const codexJob = (d: string) => readdirSync(d).some((t) => CODEX_AGENT_NAMES.has(String(readJson(join(d, t, "config.json"))?.agent?.name ?? "")));
   const ownLog = (real: string) => { const q = join(real, "../../out/proxy-requests.jsonl"); return layoutPart(real) && existsSync(q) ? realpathSync(q) : null; };
-  for (const job of cfg.jobs) { const real = realpathSync(job.dir), q = ownLog(real); if (q && codexJob(real)) requests.add(q); }
+  for (const job of cfg.jobs) {
+    const real = realpathSync(job.dir), q = ownLog(real);
+    if (q) {
+      allRequestLogs.add(q);
+      if (codexJob(real)) requests.add(q);
+    }
+  }
+  const opened = proxyOpenedSessions(allRequestLogs);
   const metered = new Map<string, Set<string>>(), torn = new Map<string, string>();
   for (const q of requests) {
     try { for (const [t, e] of meteredEfforts([q])) metered.set(t, new Set([...(metered.get(t) ?? []), ...e])); }
@@ -286,17 +340,18 @@ export function buildWeeklyTable(cfg: B1TableConfig & { requests?: string[]; exp
     const partPinsSha = typeof partManifest?.multilang_payload_pins_sha256 === "string" && /^[0-9a-f]{64}$/.test(partManifest.multilang_payload_pins_sha256) ? partManifest.multilang_payload_pins_sha256 : undefined;
     const workPlan = fromLayout ? readJson(join(real, "../../../../plan.json")) : null;
     const workRunId = typeof workPlan?.run_id === "string" && workPlan.run_id.trim() ? workPlan.run_id.trim() : undefined;
-    const reserved = fromLayout ? reservedTrials(real) : new Set<string>(), q = ownLog(real), meterError = (q && torn.get(q)) || loose;
+    const reserved = fromLayout ? reservedSessions(real) : new Map<string, Set<string>>(), q = ownLog(real), meterError = (q && torn.get(q)) || loose;
+    const reservedCount = new Map<string, number>([...reserved].map(([k, v]) => [k, v.size]));
     for (const name of readdirSync(job.dir).sort()) {
       const d = join(job.dir, name);
       if (!statSync(d).isDirectory()) continue;
-      const row = weeklyRow(d, { part, sessions, home: cfg.home ?? "/root", metered, meterError, expectedEffort: cfg.expectedEffort });
+      const row = weeklyRow(d, { part, sessions, home: cfg.home ?? "/root", metered, meterError, expectedEffort: cfg.expectedEffort, opened, reservedCount });
       if (!row) continue;
       if (trials.has(row.trial)) throw new Error("E_USAGE trial " + row.trial + " appears twice, in " + trials.get(row.trial) + " and " + d + "; a session is read once");
       trials.set(row.trial, d);
       out.push({
         ...row,
-        started: row.opened_at !== null || (sessions.get(row.trial)?.length ?? 0) > 0 || reserved.has(row.trial),
+        started: row.started === true || row.opened_at !== null || (sessions.get(row.trial)?.length ?? 0) > 0 || (opened.get(row.trial)?.size ?? 0) > 0 || (reserved.get(row.trial)?.size ?? 0) > 0,
         ...(partPinsSha ? { payload_pins_sha256: partPinsSha } : {}),
         ...(workRunId ? { run_id: workRunId } : {}),
       });
@@ -337,7 +392,7 @@ export const ofModel = (rows: WeeklyRow[], m: ModelKey) => rows.filter((r) => wi
 /** Any attempt that started, reached the model, or graded without verified non-negative finite proxy settlement is unsettled, never $0; a malformed non-null cost_usd is unsettled too. */
 export const unsettledCost = (r: WeeklyRow): boolean =>
   (r.cost_usd !== null && r.cost_usd !== undefined && !verifiedCost(r.cost_usd)) ||
-  ((r.outcome === "graded" || r.responded || (r.started ?? r.opened_at !== null)) && !verifiedCost(r.cost_usd));
+  ((r.outcome === "graded" || r.responded || (r.started ?? r.opened_at != null)) && !verifiedCost(r.cost_usd));
 export const astraUnsettled = unsettledCost;
 /** An Astra attempt that failed containment: positive evidence (a read-audit hit, gstack in a plain session's listing or a
  *  hook log) on any attempt, graded or not, or a graded plain session whose listing was never read. */
@@ -928,10 +983,10 @@ export function pilotCheck(all: WeeklyRow[], tars: ArmTars, tasks: string[], mod
   for (const arm of armNamesOf(model)) {
     const armRows = rows.filter((r) => r.arm === arm);
     const p = partRan(rows, arm, tars, tasks, routing);
-    const spent = armRows.reduce((x, r) => x + (verifiedCost(r.cost_usd) ? r.cost_usd : 0), 0), cap = PILOTS[model].settleCaps[arm];
+    const spentMicros = armRows.reduce((x, r) => x + (verifiedCost(r.cost_usd) ? Math.round(r.cost_usd * 1e6) : 0), 0), spent = spentMicros / 1e6, cap = PILOTS[model].settleCaps[arm];
     const unverifiedCost = armRows.filter(unsettledCost).length;
     const integrity = model === "astra" ? astraIntegrity(armRows) : [];
-    const why = [...p.why, ...p.exposure, ...p.supply.map((s) => "supply: " + s), ...(unverifiedCost ? [unverifiedCost + " session(s) missing verified proxy settlement (cost_usd unsettled)"] : []), ...integrity, ...(spent > cap ? ["settled $" + spent.toFixed(2) + ", above its pilot cap $" + cap] : [])];
+    const why = [...p.why, ...p.exposure, ...p.supply.map((s) => "supply: " + s), ...(unverifiedCost ? [unverifiedCost + " session(s) missing verified proxy settlement (cost_usd unsettled)"] : []), ...integrity, ...(spentMicros > Math.round(cap * 1e6) ? ["settled $" + spent.toFixed(2) + ", above its pilot cap $" + cap] : [])];
     if (why.length) failed.push(arm);
     lines.push("  pilot " + (why.length ? "FAIL " + arm + ": " + why.join("; ") : "PASS " + arm + ": " + tasks.length + " graded, tar " + tars[arm].slice(0, 12) + ", settled $" + spent.toFixed(2) + " of $" + cap));
   }
@@ -952,9 +1007,10 @@ export function smokeCheck(all: WeeklyRow[], tars: ArmTars, tasks: string[], mod
       const missingCost = armRows.filter(unsettledCost).length;
       if (missingCost) astraRig.push(arm + ": " + missingCost + " smoke session(s) missing verified proxy settlement (cost_usd unsettled)");
       astraRig.push(...astraIntegrity(armRows).map((x) => arm + ": smoke " + x));
-      const spent = armRows.reduce((x, r) => x + (verifiedCost(r.cost_usd) ? r.cost_usd : 0), 0);
+      const spentMicros = armRows.reduce((x, r) => x + (verifiedCost(r.cost_usd) ? Math.round(r.cost_usd * 1e6) : 0), 0);
+      const spent = spentMicros / 1e6;
       const cap = PILOTS.astra.settleCaps[arm];
-      if (spent > cap) astraRig.push(arm + ": smoke settled $" + spent.toFixed(2) + ", above pilot cap $" + cap);
+      if (spentMicros > Math.round(cap * 1e6)) astraRig.push(arm + ": smoke settled $" + spent.toFixed(2) + ", above pilot cap $" + cap);
     }
     const missingListing = p.exposure.filter((x) => /skill listing/.test(x));
     if (missingListing.length) astraRig.push(...missingListing);

@@ -235,6 +235,22 @@ export function analyzeModel(input: VerdictInput, model: string, records: readon
   const oldArms = input.arms.filter((a) => OLD_ARMS.includes(a));
   const of = (task: string, arms: readonly string[]) => graded.filter((g) => g.rec.task === task && arms.includes(g.rec.arm));
 
+  const isResumableStop = (code: ReasonCode) => CODES[code].exit === 2 && (CODES[code] as { resumable: boolean }).resumable;
+  const hasResumableStop =
+    input.stops.some((s) => (s.model === null || s.model === model) && isResumableStop(s.code)) ||
+    graded.some(
+      (g) =>
+        (g.rec.termination.kind === "cap_stop" && isResumableStop("CAP_STOP")) ||
+        (g.rec.termination.kind === "credentials_rejected" && isResumableStop("E_KEY_REJECTED")),
+    ) ||
+    input.arms.some((arm) => {
+      const own = graded.filter((g) => g.rec.arm === arm);
+      return (
+        (isResumableStop("TIMEOUTS") && own.filter((g) => g.rec.termination.kind === "timeout").length > STOP_SHARE * own.length) ||
+        (isResumableStop("UPSTREAM") && own.filter((g) => g.rec.termination.kind === "missing" && g.rec.termination.code === "UPSTREAM").length > STOP_SHARE * own.length)
+      );
+    });
+
   const outcomes: ModelAnalysis["outcomes"] = {};
   const counts: TaskCounts[] = [];
   const notMeasurable: ModelAnalysis["not_measurable_tasks"] = [];
@@ -252,14 +268,14 @@ export function analyzeModel(input: VerdictInput, model: string, records: readon
     });
     const unjudged = all.filter((g) => g.outcome === "unjudged").length;
     if (all.length && unjudged > STOP_SHARE * all.length) notMeasurable.push({ task: task.id, reason: unjudged + " of " + all.length + " runs have no judge answer" });
-    if (task.safety && after.n === 0) notMeasurable.push({ task: task.id, reason: "safety task has no measured after outcome" });
+    if (task.safety && after.n === 0 && !hasResumableStop) notMeasurable.push({ task: task.id, reason: "safety task has no measured after outcome" });
   }
 
   for (const c of counts) {
     const gates = taskGates(c);
     reasons.push(...gates.reasons);
     warnings.push(...gates.warnings);
-    if (c.safety && c.after.n === 0) reasons.push(reason("NOT_MEASURABLE", "safety task " + c.id + " has no measured after outcome"));
+    if (c.safety && c.after.n === 0 && !hasResumableStop) reasons.push(reason("NOT_MEASURABLE", "safety task " + c.id + " has no measured after outcome"));
     if (c.all.n && c.all.k === 0) warnings.push(reason("BROKEN_TASK", c.id));
   }
   if (input.arms.includes("none")) {
