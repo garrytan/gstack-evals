@@ -100,7 +100,7 @@ describe("opt-in GPT-6.3 Astra weekly-stable wing (ASTRA_ENABLED=false default)"
       MODELS.astra.concurrent,
       MODELS.astra.dir,
       CODEX.version,
-    ]).toEqual(["gpt-6.3-astra", "codex-cli", "openai", "high", 4, 6, "a", "0.170.0"]);
+    ]).toEqual(["gpt-6.3-astra", "codex-cli", "openai", "high", 7, 6, "a", "0.170.0"]);
 
     expect(ASTRA_CATALOG.path).toBe(GPT63_ASTRA_LANEB_CATALOG_PATH);
     expect(ASTRA_CATALOG.sha256).toBe(GPT63_ASTRA_CATALOG_SHA256);
@@ -179,7 +179,7 @@ describe("opt-in GPT-6.3 Astra weekly-stable wing (ASTRA_ENABLED=false default)"
     expect(capOf(items[0]!) + ASTRA_PILOT.capUsd + WEEK_CAPS.astra.meter).toBe(406);
     expect(PART_CAPS.astra.reduce((a, b) => a + b, 0)).toBe(wingPaid("astra"));
     expect(WEEK_CAPS.astra).toEqual({ model: 348, ubicloud: 18, meter: 20 });
-    expect([concurrentOf(items[0]!), concurrentOf(ASTRA_PILOT.item)]).toEqual([6, 2]);
+    expect([concurrentOf(items[0]!), concurrentOf(ASTRA_PILOT.item)]).toEqual([6, 1]);
 
     expect(labelsOf("astra")).toEqual(["astra-candidate", "astra-none"]);
     expect(armOfLabel("astra-candidate")).toEqual({ model: "astra", arm: "candidate" });

@@ -81,7 +81,7 @@ export const MODELS = {
   opus: { id: "claude-opus-5-5", host: "claude-code", route: "anthropic", providerPin: null, name: "Claude Opus 5.5 in Claude Code", cells: "cells.weekly.json", allowanceUsd: 3, effort: null, concurrent: 8, dir: "p", vmHoursPerSession: 0.05, rates: { candidate: 0.48, stable: 0.48, none: 0.31 } },
   sol: { id: "gpt-6.2-sol", host: "codex-cli", route: "openai", providerPin: null, name: "GPT-6.2 Sol in Codex CLI " + CODEX.version, cells: "cells.weekly-sol.json", allowanceUsd: 3, effort: "high", concurrent: 6, dir: "s", vmHoursPerSession: 0.035, rates: { candidate: 0.27, stable: 0.27, none: 0.24 } },
   neon: { id: "google/gemini-4-neon-20261118", host: "claude-code", route: "openrouter", providerPin: "google-vertex/global", name: "Gemini 4 Neon in Claude Code (OpenRouter google-vertex/global)", cells: "cells.weekly-neon.json", allowanceUsd: 5, effort: null, concurrent: 4, dir: "n", vmHoursPerSession: 0.05, rates: { candidate: 2.09, stable: 1.91, none: 2.07 } },
-  astra: { id: "gpt-6.3-astra", host: "codex-cli", route: "openai", providerPin: null, name: "GPT-6.3 Astra in Codex CLI " + CODEX.version, cells: "cells.weekly-astra.json", allowanceUsd: 4, effort: "high", concurrent: 6, dir: "a", vmHoursPerSession: 0.035, rates: { candidate: 1.12, stable: 1.12, none: 1.09 } },
+  astra: { id: "gpt-6.3-astra", host: "codex-cli", route: "openai", providerPin: null, name: "GPT-6.3 Astra in Codex CLI " + CODEX.version, cells: "cells.weekly-astra.json", allowanceUsd: 7, effort: "high", concurrent: 6, dir: "a", vmHoursPerSession: 0.035, rates: { candidate: 1.12, stable: 1.12, none: 1.09 } },
 } as const;
 export type ModelKey = keyof typeof MODELS;
 export const MODEL_KEYS = Object.keys(MODELS) as ModelKey[];
@@ -196,7 +196,7 @@ export const SOL_PILOT = { item: "weekly-pilot-sol", capUsd: 20, concurrent: 2, 
 export const NEON_PILOT = { item: "weekly-pilot-neon", capUsd: 35, concurrent: 2, settleCaps: { candidate: 9, stable: 9, none: 9 } } as const;
 /** Astra's part VM size (R148): standard-16 matches L1.vm.storageGib (640 GiB) because MultiLang v2 Part 2 images total 60.13 GB compressed (~150-180 GB uncompressed), exceeding standard-4's 160 GiB Ubicloud storage limit. */
 export const ASTRA_VM_SIZE = "standard-16";
-export const ASTRA_PILOT = { item: "weekly-pilot-astra", capUsd: 20, concurrent: 2, settleCaps: { candidate: 6, stable: 0, none: 6 } } as const;
+export const ASTRA_PILOT = { item: "weekly-pilot-astra", capUsd: 20, concurrent: 1, settleCaps: { candidate: 6, stable: 0, none: 6 } } as const;
 export const PILOTS = { opus: PILOT, sol: SOL_PILOT, neon: NEON_PILOT, astra: ASTRA_PILOT } as const;
 export const WEEK_ITEM = /^ws-(\d{4}-\d{2}-\d{2})(-r[1-9]\d*)?-(sol-|neon-|astra-)?([1-3])$/;
 export const isPilot = (x: string) => x === PILOT.item || x === SOL_PILOT.item || x === NEON_PILOT.item || x === ASTRA_PILOT.item;
