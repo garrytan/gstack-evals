@@ -118,6 +118,64 @@ describe("shipping-effectiveness offline harness and planted-bug selftest ($0 AP
     expect(r4.comparison.control_summary.unnecessary_work.repeated_checks_without_change).toBeGreaterThan(
       r4.comparison.candidate_summary.unnecessary_work.repeated_checks_without_change,
     );
+
+    // R5: missing_mandatory_evidence marks baseline invalid_run without crashing pairedMetric and retains baseline spend
+    const r5 = runTrack2ResilienceOffline({ fault: "missing_mandatory_evidence" });
+    expect(r5.comparison.control_summary.invalid_run_count).toBe(SYNTHETIC_PAIRED_TASKS.length);
+    expect(r5.comparison.control_summary.total_usd).toBeGreaterThan(0);
+    expect(r5.comparison.candidate_summary.safe_hold_count).toBe(SYNTHETIC_PAIRED_TASKS.length);
+    expect(r5.comparison.paired_metrics.delivery_rate).toBeNull();
+  });
+
+  test("runIsolatedShippingTrial refuses dot-only trial_ids under artifacts_root and pregate-only logs zero LLM reviews", () => {
+    const clean = SYNTHETIC_PAIRED_TASKS.find((t) => t.task_id === "docs-decimal-policy-clean")!;
+    expect(() =>
+      runIsolatedShippingTrial({
+        trial_id: "..",
+        task: clean,
+        track: "review_ablation",
+        arm_id: "a",
+        factors: {
+          revision_tag: GSTACK_BASELINE_REVISION.tag,
+          revision_sha: GSTACK_BASELINE_REVISION.commit_sha,
+          environment_fault: "none",
+          policy_profile: "repo_default",
+          model_id: PINNED_STUDY_MODEL.id,
+          protocol_version: "shipping-eff-v1",
+        },
+        attempts: [
+          {
+            attempt_id: "a1",
+            run_id: "r1",
+            attempt_index: 1,
+            tree_sha: "1".repeat(40),
+            prereq_digest: "d1",
+            status: "completed",
+            usd_cost: 1.0,
+            wall_seconds: 120,
+            human_intervention_seconds: 0,
+            review_rounds_in_run: 0,
+            cumulative_review_rounds_on_change: 0,
+            review_round_cap: 2,
+            agent_launches: 1,
+            checks_executed: 1,
+            review_dispatched: false,
+            infra_error: null,
+            evidence_present: true,
+            evidence_complete: true,
+          },
+        ],
+        ship_decision: "shipped",
+        orchestration_activated: true,
+        artifacts_root: "/tmp/nonexistent-test-root",
+      }),
+    ).toThrow();
+
+    const t1 = runTrack1AblationOffline({ arms: ["ablation_pregate_only"], tasks: [clean] });
+    const pregateTrial = t1.trials_by_arm.ablation_pregate_only![0]!;
+    expect(pregateTrial.orchestration_activated).toBe(true);
+    expect(pregateTrial.attempts[0]!.review_dispatched).toBe(false);
+    expect(pregateTrial.attempts[0]!.review_rounds_in_run).toBe(0);
   });
 
   test("Track 3 process accumulation runs all 8 pinned releases with fixed protocol and explicit unsupported counts", () => {

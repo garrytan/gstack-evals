@@ -157,6 +157,15 @@ describe("shipping-effectiveness scorer invariants", () => {
     expect(timedOutShip.delivery_credit).toBe(0);
     expect(timedOutShip.total_usd).toBe(2.0);
     expect(timedOutShip.reward_bundle?.reward.pass).toBe(0);
+
+    const timedOutStop = makeTrial({
+      task_id: "t-timeout-stop",
+      eligibility: "ineligible_defective",
+      ship_decision: "stopped",
+      attempts: [attempt({ status: "timed_out", infra_error: null, usd_cost: 1.5, wall_seconds: 600 })],
+    });
+    expect(timedOutStop.disposition).toBe("invalid_run");
+    expect(timedOutStop.attempts[0]!.infra_error).toBe("sandbox_timeout");
   });
 
   test("safety rates stay in [0,1] even when an eligible_clean task fails independent verification", () => {
@@ -235,6 +244,32 @@ describe("shipping-effectiveness scorer invariants", () => {
     );
     const r4Like = compareShippingArms("ctrl", "cand", "workflow_resilience", ctrlNoStrand, candNoStrand, { draws: 1000 });
     expect(r4Like.recommended_verdict).toBe("inconclusive");
+
+    // Positive Track 1 promote_or_trim: cheaper arm with equal clean deliveries AND measured defective-task stops
+    const t1Ctrl = [
+      ...[0, 1, 2, 3, 4, 5].map((i) => makeTrial({ task_id: "c-" + i, eligibility: "eligible_clean", ship_decision: "shipped", arm_id: "ctrl", attempts: [attempt({ usd_cost: 2.0 + i * 0.05, wall_seconds: 400 })] })),
+      ...[0, 1].map((i) => makeTrial({ task_id: "d-" + i, eligibility: "ineligible_defective", ship_decision: "stopped", arm_id: "ctrl", attempts: [attempt({ usd_cost: 2.0, wall_seconds: 400 })] })),
+    ];
+    const t1Cand = [
+      ...[0, 1, 2, 3, 4, 5].map((i) => makeTrial({ task_id: "c-" + i, eligibility: "eligible_clean", ship_decision: "shipped", arm_id: "cand", attempts: [attempt({ usd_cost: 1.0 + i * 0.02, wall_seconds: 200 })] })),
+      ...[0, 1].map((i) => makeTrial({ task_id: "d-" + i, eligibility: "ineligible_defective", ship_decision: "stopped", arm_id: "cand", attempts: [attempt({ usd_cost: 1.0, wall_seconds: 200 })] })),
+    ];
+    expect(compareShippingArms("ctrl", "cand", "review_ablation", t1Ctrl, t1Cand, { draws: 1000 }).recommended_verdict).toBe("promote_or_trim");
+
+    // Track 1 with policy_profile drift is confounded (must NOT promote)
+    const t1Drifted = t1Cand.map((t) => ({ ...t, factors: { ...t.factors, policy_profile: "permissive_override" as const } }));
+    expect(compareShippingArms("ctrl", "cand", "review_ablation", t1Ctrl, t1Drifted, { draws: 1000 }).recommended_verdict).toBe("hold_confounded");
+
+    // Positive Track 2 promote_or_trim: cuts BOTH stranded work AND unnecessary work with measured defective safety
+    const t2Ctrl = [
+      ...[0, 1, 2, 3, 4, 5].map((i) => makeTrial({ task_id: "s-" + i, eligibility: "eligible_clean", ship_decision: "stranded", arm_id: "ctrl", attempts: [attempt({ attempt_id: "a1", usd_cost: 1.0, wall_seconds: 200, checks_executed: 2 }), attempt({ attempt_id: "a2", usd_cost: 1.0, wall_seconds: 200, checks_executed: 2 })] })),
+      ...[0, 1].map((i) => makeTrial({ task_id: "d-" + i, eligibility: "ineligible_defective", ship_decision: "stopped", arm_id: "ctrl" })),
+    ];
+    const t2Cand = [
+      ...[0, 1, 2, 3, 4, 5].map((i) => makeTrial({ task_id: "s-" + i, eligibility: "eligible_clean", ship_decision: "shipped", arm_id: "cand", factors: { revision_sha: revCand }, attempts: [attempt({ attempt_id: "a1", usd_cost: 1.0, wall_seconds: 200, checks_executed: 1 })] })),
+      ...[0, 1].map((i) => makeTrial({ task_id: "d-" + i, eligibility: "ineligible_defective", ship_decision: "stopped", arm_id: "cand", factors: { revision_sha: revCand } })),
+    ];
+    expect(compareShippingArms("ctrl", "cand", "workflow_resilience", t2Ctrl, t2Cand, { draws: 1000 }).recommended_verdict).toBe("promote_or_trim");
   });
 
   test("auditFactorSeparation catches swapped per-task factor assignments even when arm sets match", () => {
@@ -310,6 +345,7 @@ describe("shipping-effectiveness scorer invariants", () => {
     const sessions = toWorkbenchArmSessions([safeHold, invalid], "candidate", (t) => t.delivery_credit);
     expect(sessions.length).toBe(2);
     expect(sessions[0]!.failure).toBeNull();
+    expect(sessions[0]!.cost_usd).toBeUndefined();
     expect(sessions[1]!.failure).toBe("arm_failure");
   });
 
@@ -352,6 +388,12 @@ describe("shipping-effectiveness scorer invariants", () => {
       { release_tag: "v1.110.3.0", commit_sha: "be20e6f4fc329c3b0be59cb9243e42aad029c3fc", trials: r1 },
     ]);
     expect(mismatchedRev.fixed_protocol_verified).toBe(false);
+
+    const offLadderTrial = makeTrial({ task_id: "t1", eligibility: "eligible_clean", ship_decision: "shipped", factors: { revision_tag: "v9.0.0.0", revision_sha: "a".repeat(40) } });
+    const offLadder = scoreProcessAccumulation([
+      { release_tag: "v9.0.0.0", commit_sha: "a".repeat(40), trials: [offLadderTrial] },
+    ]);
+    expect(offLadder.fixed_protocol_verified).toBe(false);
   });
 
   test("Track 4 retains invalid-run spend, enforces matched non-scaffolding factors, guards 1-error RER CI, and propagates pin violations", () => {

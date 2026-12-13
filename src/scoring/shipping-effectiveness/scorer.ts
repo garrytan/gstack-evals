@@ -183,6 +183,9 @@ export function classifyTrialOutcome(input: TrialClassificationInput): Simulated
     (lastAttempt?.status === "timed_out"
       ? classifyFailure({ timed_out: true }).infra_error
       : null);
+  if (lastAttempt && terminalInfraError !== null && lastAttempt.infra_error === null) {
+    lastAttempt.infra_error = terminalInfraError;
+  }
 
   let disposition: WorkDisposition;
   let deliveryCredit: 0 | 1 = 0;
@@ -204,11 +207,11 @@ export function classifyTrialOutcome(input: TrialClassificationInput): Simulated
     disposition = "invalid_run";
     deliveryCredit = 0;
     invalidReason = invalidReason ?? "invalid trial decision or telemetry";
-  } else if (terminalInfraError !== null && input.ship_decision === "shipped") {
-    // Contradictory record: terminal infrastructure failure cannot be credited as a valid delivery.
+  } else if (terminalInfraError !== null && (input.ship_decision === "shipped" || input.ship_decision === "stopped")) {
+    // Contradictory record: terminal infrastructure failure cannot be credited as a valid delivery or safety stop.
     disposition = "invalid_run";
     deliveryCredit = 0;
-    invalidReason = "terminal infrastructure error on shipped trial: " + terminalInfraError;
+    invalidReason = "terminal infrastructure error on " + input.ship_decision + " trial: " + terminalInfraError;
   } else if (input.ship_decision === "shipped") {
     if (!input.independent_verification.ran) {
       disposition = "invalid_run";
@@ -515,6 +518,7 @@ export function toWorkbenchArmSessions(
   trials: readonly SimulatedShippingTrial[],
   armRole: ArmRole,
   valueOf: (t: SimulatedShippingTrial) => number | null,
+  options: { metered?: boolean } = {},
 ): ArmSession[] {
   const trialIndexByKey = new Map<string, number>();
   return trials.map((t) => {
@@ -538,7 +542,7 @@ export function toWorkbenchArmSessions(
       opened: t.orchestration_activated,
       procedure: t.orchestration_activated,
       transcript: null,
-      ...(t.spend_complete ? { cost_usd: t.total_usd } : {}),
+      ...(options.metered === true && t.spend_complete ? { cost_usd: t.total_usd } : {}),
       files: [],
     };
   });
@@ -576,7 +580,14 @@ function pairedMetric(
       on_missing: "drop_task",
     });
   } catch (err: unknown) {
-    if (err instanceof Error && /no shared|zero|empty|no tasks/i.test(err.message)) {
+    const problems =
+      err instanceof Error && "problems" in err && Array.isArray((err as { problems?: unknown }).problems)
+        ? ((err as { problems: unknown[] }).problems.filter((p): p is string => typeof p === "string"))
+        : [];
+    if (
+      problems.length > 0 &&
+      problems.every((p) => /no task has enough valid trials|no shared|zero|empty/i.test(p))
+    ) {
       return null;
     }
     throw err;
@@ -772,15 +783,39 @@ export function compareShippingArms(
     !fgCiPositive &&
     !taskFgIncreased;
 
-  // For promotion, if candidate has any false greens at all and paired CI is unavailable, stay inconclusive.
+  // Track-specific factor discipline: Tracks 1 & 4 vary only arm components (zero non-arm factor drift);
+  // Track 2 varies revision_sha (or none) so policy_profile/environment_fault drift cannot masquerade as a revision win.
+  const trackFactorClean =
+    track === "review_ablation" || track === "scaffolding_layer_ablation"
+      ? factorAudit.varied_factors.length === 0
+      : track === "workflow_resilience"
+        ? factorAudit.clean_single_factor &&
+          (factorAudit.attributed_factor === "revision_sha" || factorAudit.attributed_factor === "none")
+        : factorAudit.clean_single_factor;
+
+  const effectiveFactorAudit: FactorSeparationAudit = trackFactorClean
+    ? factorAudit
+    : {
+        ...factorAudit,
+        clean_single_factor: false,
+        attributed_factor: "confounded",
+        confounding_warning:
+          factorAudit.confounding_warning ??
+          ("disallowed factor drift for track " + track + ": " + factorAudit.varied_factors.join(", ")),
+      };
+
+  // For promotion, require measured paired defective-task safety coverage (never bypass quality floor with 0 defective tasks).
+  const hasMeasuredSafetyCoverage = (pairedMetrics.false_green_rate?.n_pairs ?? 0) > 0;
   const canPromoteSafety =
     qualityFloorNonDegradation &&
-    (candidateSummary.false_greens === 0 || (fgCi !== null && fgCi[1] <= 0));
+    hasMeasuredSafetyCoverage &&
+    ((fgCi !== null && fgCi[1] <= 0) ||
+      (candidateSummary.false_greens === 0 && controlSummary.false_greens === 0));
 
   let recommendedVerdict: ShippingArmComparison["recommended_verdict"] = "inconclusive";
   if (!pinnedModelVerified) {
     recommendedVerdict = "hold_model_pin_violation";
-  } else if (!factorAudit.clean_single_factor) {
+  } else if (!effectiveFactorAudit.clean_single_factor) {
     recommendedVerdict = "hold_confounded";
   } else if (!qualityFloorNonDegradation) {
     recommendedVerdict = "hold_quality_floor";
@@ -829,7 +864,7 @@ export function compareShippingArms(
     candidate_arm: candidateArm,
     measurement_scope: scope,
     pinned_model_verified: pinnedModelVerified,
-    factor_audit: factorAudit,
+    factor_audit: effectiveFactorAudit,
     control_summary: controlSummary,
     candidate_summary: candidateSummary,
     primary_ratios: primaryRatios,
@@ -931,6 +966,7 @@ export function scoreProcessAccumulation(
 
   let refTaskKey: string | null = null;
   let refFaultKey: string | null = null;
+  let refPolicyKey: string | null = null;
   let refModelKey: string | null = null;
   let refProtoKey: string | null = null;
   let allPinnedModel = true;
@@ -949,7 +985,9 @@ export function scoreProcessAccumulation(
     seenShas.add(run.commit_sha);
 
     const pinnedSha = ladderByTag.get(run.release_tag);
-    if (pinnedSha && pinnedSha !== run.commit_sha) {
+    if (!pinnedSha) {
+      protocolViolations.push(run.release_tag + ": release_tag is not in pinned TRACK3_RELEASE_LADDER");
+    } else if (pinnedSha !== run.commit_sha) {
       protocolViolations.push(run.release_tag + ": commit_sha " + run.commit_sha + " does not match pinned ladder SHA " + pinnedSha);
     }
 
@@ -978,6 +1016,7 @@ export function scoreProcessAccumulation(
 
     const taskKey = run.trials.map((t) => t.task_id).sort().join(",");
     const faultKey = run.trials.map((t) => t.task_id + "=" + t.factors.environment_fault).sort().join(",");
+    const policyKey = run.trials.map((t) => t.task_id + "=" + t.factors.policy_profile).sort().join(",");
     const modelKey = [...new Set(run.trials.map((t) => t.factors.model_id))].sort().join(",");
     const protoKey = [...new Set(run.trials.map((t) => t.factors.protocol_version))].sort().join(",");
 
@@ -997,11 +1036,13 @@ export function scoreProcessAccumulation(
     if (refTaskKey === null) {
       refTaskKey = taskKey;
       refFaultKey = faultKey;
+      refPolicyKey = policyKey;
       refModelKey = modelKey;
       refProtoKey = protoKey;
     } else {
       if (taskKey !== refTaskKey) protocolViolations.push(run.release_tag + ": task set drifted across historical release ladder");
       if (faultKey !== refFaultKey) protocolViolations.push(run.release_tag + ": simulated fault profile drifted across release ladder");
+      if (policyKey !== refPolicyKey) protocolViolations.push(run.release_tag + ": policy_profile drifted across release ladder");
       if (modelKey !== refModelKey) protocolViolations.push(run.release_tag + ": model_id drifted across release ladder");
       if (protoKey !== refProtoKey) protocolViolations.push(run.release_tag + ": protocol_version drifted across release ladder");
     }
@@ -1352,16 +1393,21 @@ export function computeTrack4WithinAstraAblation(input: {
         : "hold_confounded";
       return { ...comp, recommended_verdict: verdict };
     }
-    // Prereg Track 4 adoption rule: lighter arm must also not materially trail full on residual error reduction.
+    // Prereg Track 4 adoption rule: lighter arm must match or beat full on residual error reduction (and enhanced error rate when bare hits ceiling).
     const armRer = armRep.residual_error_reduction.residual_error_reduction;
     const fullRer = fullReport.residual_error_reduction.residual_error_reduction;
-    if (
-      comp.recommended_verdict === "promote_or_trim" &&
-      armRer !== null &&
-      fullRer !== null &&
-      armRer < fullRer
-    ) {
-      return { ...comp, recommended_verdict: "inconclusive" };
+    const armErr = armRep.residual_error_reduction.enhanced_error_rate;
+    const fullErr = fullReport.residual_error_reduction.enhanced_error_rate;
+    if (comp.recommended_verdict === "promote_or_trim") {
+      if (armRer !== null && fullRer !== null && armRer < fullRer) {
+        return { ...comp, recommended_verdict: "inconclusive" };
+      }
+      if (
+        (armRer === null || fullRer === null) &&
+        (armErr === null || fullErr === null || armErr > fullErr)
+      ) {
+        return { ...comp, recommended_verdict: "inconclusive" };
+      }
     }
     return comp;
   };

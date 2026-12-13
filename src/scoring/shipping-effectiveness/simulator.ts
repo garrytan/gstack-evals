@@ -7,9 +7,9 @@
 // and validates harness isolation, fail-closed model pinning, quality floors, factor separation,
 // denominator accounting, and scoring machinery only. It cannot establish paid-model productivity.
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { canonical } from "../../trial/cache.ts";
 import { importDelta, snapshot } from "../../trial/delta.ts";
 import { stageSeparateDeliverables, writeRewardBundle } from "../../trial/reward.ts";
@@ -117,13 +117,26 @@ export function runIsolatedShippingTrial(input: {
   invalid_reason?: string | null;
   artifacts_root?: string;
 }): SimulatedShippingTrial {
-  const tempRoot = input.artifacts_root
-    ? join(input.artifacts_root, input.trial_id.replace(/[^a-zA-Z0-9._-]/g, "_"))
-    : mkdtempSync(join(tmpdir(), "shipping-eff-trial-"));
   const keepArtifacts = Boolean(input.artifacts_root);
-
-  if (keepArtifacts) {
-    rmSync(tempRoot, { recursive: true, force: true });
+  let tempRoot: string;
+  if (input.artifacts_root) {
+    const rawId = input.trial_id.trim();
+    const safeId = rawId.replace(/[^a-zA-Z0-9._-]/g, "_");
+    if (!rawId || /^\.+$/.test(safeId) || safeId.includes("..")) {
+      throw new Error("E_USAGE: invalid trial_id for artifacts_root: " + input.trial_id);
+    }
+    const rootAbs = resolve(input.artifacts_root);
+    const candidateAbs = resolve(rootAbs, safeId + "-" + sha256(rawId).slice(0, 8));
+    const rel = relative(rootAbs, candidateAbs);
+    if (!rel || rel.startsWith("..") || rel.includes("/..")) {
+      throw new Error("E_USAGE: trial_id escapes artifacts_root: " + input.trial_id);
+    }
+    if (existsSync(candidateAbs)) {
+      throw new Error("E_USAGE: artifact destination already exists (refusing to overwrite prior evidence): " + candidateAbs);
+    }
+    tempRoot = candidateAbs;
+  } else {
+    tempRoot = mkdtempSync(join(tmpdir(), "shipping-eff-trial-"));
   }
   try {
     const baselineDir = join(tempRoot, "baseline");
@@ -268,6 +281,13 @@ function simulateAttemptsAndDecision(input: {
 
   const strength = componentStrength(input.components);
   const activated = input.components.length > 0;
+  const hasReviewerComponent = input.components.some(
+    (c) =>
+      c === "single_pass_primary" ||
+      c === "independent_second_voice" ||
+      c === "specialist_panel" ||
+      c === "docs_audit",
+  );
   const overhead = activated ? input.revision.offline_behavior.overhead_multiplier : 1.0;
   const baseUsd = Number((strength.usdBase * overhead).toFixed(4));
   const baseWall = Math.round(strength.wallBaseSec * overhead);
@@ -554,12 +574,12 @@ function simulateAttemptsAndDecision(input: {
     usd_cost: baseUsd,
     wall_seconds: baseWall,
     human_intervention_seconds: 0,
-    review_rounds_in_run: activated ? 1 : 0,
-    cumulative_review_rounds_on_change: activated ? 1 : 0,
+    review_rounds_in_run: hasReviewerComponent ? 1 : 0,
+    cumulative_review_rounds_on_change: hasReviewerComponent ? 1 : 0,
     review_round_cap: 2,
     agent_launches: strength.launches,
     checks_executed: activated ? 1 : 0,
-    review_dispatched: activated,
+    review_dispatched: hasReviewerComponent,
     infra_error: null,
     evidence_present: true,
     evidence_complete: true,
@@ -795,7 +815,7 @@ export function runTrack3AccumulationOffline(
         armId: rev.tag,
       });
       return runIsolatedShippingTrial({
-        trial_id: "t3-" + rev.tag + "-" + task.task_id,
+        trial_id: "t3-" + rev.tag + "-" + fault + "-" + task.task_id,
         task,
         track: "process_accumulation",
         arm_id: rev.tag,

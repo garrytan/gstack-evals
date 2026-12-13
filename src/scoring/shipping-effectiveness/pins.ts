@@ -67,7 +67,7 @@ export const GSTACK_BASELINE_REVISION: PinnedRevision = {
   },
 };
 
-/** Track 4 holds garrytan/gstack fixed at v1.111.1.0 across all model rungs. */
+/** Track 4 holds garrytan/gstack fixed at v1.111.1.0 across all scaffolding arms on pinned openai/gpt-6.3-astra. */
 export const TRACK4_FIXED_GSTACK_REVISION: PinnedRevision = GSTACK_BASELINE_REVISION;
 
 export const TRACK2_CANDIDATE_REVISIONS: readonly PinnedRevision[] = [
