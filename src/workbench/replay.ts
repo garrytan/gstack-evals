@@ -602,9 +602,10 @@ function readRestoredUnitsMap(unitsPath: string): Map<string, string> {
   return map;
 }
 
+const PROMOTED_CACHE_JOURNAL_RE = /(?:^|\/)cache\/[0-9a-f]{64}-journals\/\d+\/cells\.ndjson$/;
+
 function isPromotedCacheJournalPath(origPath: string): boolean {
-  const parts = origPath.replace(/\\/g, "/").split("/");
-  return parts.some((p) => p.endsWith("-journals"));
+  return PROMOTED_CACHE_JOURNAL_RE.test(origPath.replace(/\\/g, "/"));
 }
 
 function leaseStepOrder(row: LogRow | null | undefined): Map<string, number> {

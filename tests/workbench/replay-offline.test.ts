@@ -1114,6 +1114,31 @@ describe("compare index & compare regrade end-to-end through real runTry", () =>
     }
     expect(existsSync(winnerFile)).toBe(true);
     expect(readFileSync(winnerFile, "utf8")).toBe("winner-bytes-must-survive\n");
+
+    // Second race window: pre-existing empty dir where winner claims restored/ concurrently
+    const existingEmpty = join(dir, "raced-existing-empty");
+    mkdirSync(existingEmpty);
+    const existingWinnerFile = join(existingEmpty, "restored", "winner2.txt");
+    let simulatedWinner2 = false;
+    const racingSource2: ArchiveSource = {
+      get: (d) => {
+        if (!simulatedWinner2 && d === manifest.files[0]!.sha256) {
+          simulatedWinner2 = true;
+          mkdirSync(dirname(existingWinnerFile), { recursive: true });
+          writeFileSync(existingWinnerFile, "winner2-bytes-must-survive\n");
+        }
+        return diskSrc.get(d);
+      },
+    };
+    try {
+      archiveRestore(racingSource2, digest, existingEmpty);
+      expect.unreachable("racing loser on existing empty dir must fail with E_RESTORE_NOT_EMPTY");
+    } catch (e) {
+      expect(e).toBeInstanceOf(ArchiveRestoreError);
+      expect((e as ArchiveRestoreError).code).toBe("E_RESTORE_NOT_EMPTY");
+    }
+    expect(existsSync(existingWinnerFile)).toBe(true);
+    expect(readFileSync(existingWinnerFile, "utf8")).toBe("winner2-bytes-must-survive\n");
   });
 
   test("detectSealedLoop fails closed when the named suite file is missing or unreadable JSON", async () => {
@@ -1177,6 +1202,39 @@ describe("compare index & compare regrade end-to-end through real runTry", () =>
       rmSync(paths.cache, { recursive: true, force: true });
 
       const res = await replayTryOffline(ctx.loopDir, { tryN: 0, outDir: join(ctx.dir, "out-perarm"), root: REPO_ROOT });
+      expect(res.sessions_source).toBe("rebuilt");
+      expect(res.byte_identical).toBe(true);
+    } finally {
+      ctx.close();
+    }
+  });
+
+  test("legacy rebuilt-mode preserves journals for loops whose directory name ends in -journals", async () => {
+    const ctx = setupReviewLoop({ loopId: "review-journals" });
+    try {
+      expect(await runTry(ctx.loopDir, { skill_sha: BASE_SHA, plan: PLAN }, ctx.deps)).toBe(0);
+      const paths = loopPaths(ctx.loopDir);
+      const rows = readLog(paths.log, paths.archive);
+      const resRow = rows.find((r) => r.kind === "result" && r.try === 0)!;
+      const origDigest = resRow.archive_manifest as string;
+      const origManifest = JSON.parse(localArchiveSource(paths.archive).get(origDigest)!.toString("utf8")) as Manifest;
+
+      const legacyManifest: Manifest = {
+        schema: 1,
+        run: origManifest.run,
+        files: origManifest.files.filter((f) => !f.path.replace(/\\/g, "/").endsWith("/grade/sessions.jsonl")),
+      };
+      const legacyDigest = archivePut(paths.archive, canonical(legacyManifest));
+      const rebuiltRows = rows.map((r) => (r.seq === resRow.seq ? { ...r, archive_manifest: legacyDigest } : r));
+      rmSync(paths.log);
+      for (const r of rebuiltRows) {
+        const { seq: _seq, at, prev_sha256: _prev, row_sha256: _hash, kind, ...rest } = r;
+        appendLog(paths.log, paths.archive, kind, rest, new Date(at));
+      }
+      rmSync(paths.tries, { recursive: true, force: true });
+      rmSync(paths.cache, { recursive: true, force: true });
+
+      const res = await replayTryOffline(ctx.loopDir, { tryN: 0, outDir: join(ctx.dir, "out-review-journals"), root: REPO_ROOT });
       expect(res.sessions_source).toBe("rebuilt");
       expect(res.byte_identical).toBe(true);
     } finally {

@@ -2,7 +2,7 @@
 // <loop>/archive/objects/<first two hex>/<sha256>, and one manifest per try with paths, sha256 and byte counts. Step 4
 // replaces it with the encrypted S3 archive; the manifest's digest is what the attempt log records either way.
 import { createHash } from "node:crypto";
-import { closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { insideRepo } from "../../lanes/review-noloss/suite.ts";
 import { REPO_ROOT } from "../cli.ts";
@@ -428,15 +428,16 @@ export function archiveRestoreMany(
     }
     return { root: restoredRoot, results };
   } catch (e) {
-    if (createdDest) {
+    if (createdRestored) {
       try {
-        rmSync(absDest, { recursive: true, force: true });
+        rmSync(restoredRoot, { recursive: true, force: true });
       } catch (cleanupErr) {
         void cleanupErr;
       }
-    } else if (createdRestored) {
+    }
+    if (createdDest) {
       try {
-        rmSync(restoredRoot, { recursive: true, force: true });
+        rmdirSync(absDest);
       } catch (cleanupErr) {
         void cleanupErr;
       }
