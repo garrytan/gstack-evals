@@ -89,9 +89,10 @@
 // - A sealed suite, or an unsealed one that reads catalogs under the sealed root, refuses a receipts sink inside the repo
 //   (E_USAGE), as review-units refuses an in-repo --out. A sink holding a symlink on the way to, at or under a receipt's
 //   path, or a dangling one at or above the sink, is refused too. Both checks run before any session.
+import { dlopen, FFIType } from "bun:ffi";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, fstatSync, fsyncSync, ftruncateSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { insideRepo } from "../../../lanes/review-noloss/suite.ts";
 import { BACKGROUND_WAIT_MS, MAX_TURNS, type SystemPrompt } from "../../adapters/claude-code/driver.ts";
@@ -402,19 +403,248 @@ export function sealedSinkProblem(suite: Pick<ReviewRunInput["suite"], "id" | "s
  */
 export const capStopFile = (out: string) => join(out, "cap-stops.ndjson");
 
-/** The journal of finished review sessions in an out directory, by cell. */
-export function readReviewJournal(out: string): Map<string, ReviewEntry> {
+/** Raised when a terminated non-empty line in cells.ndjson is not valid UTF-8, not valid JSON, or not a valid review journal entry. */
+export class JournalCorruptError extends Error {
+  readonly code = "E_JOURNAL_CORRUPT" as const;
+  readonly file: string;
+  readonly line: number;
+
+  constructor(file: string, line: number, reason: "utf8" | "json" | "shape") {
+    const detail = reason === "utf8"
+      ? "is not valid UTF-8"
+      : reason === "json"
+        ? "is not valid JSON"
+        : "is not a valid review journal entry";
+    super("E_JOURNAL_CORRUPT: " + file + " line " + line + " " + detail + "\n  fix: restore cells.ndjson from the run's receipts sink copy, or start a new run in a new --out");
+    this.name = "JournalCorruptError";
+    this.file = file;
+    this.line = line;
+  }
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return Boolean(v) && typeof v === "object" && !Array.isArray(v);
+}
+
+const REASON_PARSE_KINDS = new Set(["malformed", "incomplete", "no-block", "unreadable"]);
+
+function isValidWorkbenchParse(v: unknown): boolean {
+  if (!isPlainObject(v) || typeof v.kind !== "string") return false;
+  if (v.kind === "findings") return Array.isArray(v.findings);
+  if (v.kind === "changes") return Array.isArray(v.changes);
+  if (v.kind === "block") return Array.isArray(v.top);
+  if (v.kind === "missing") return !("reason" in v) || v.reason === undefined || typeof v.reason === "string";
+  if (REASON_PARSE_KINDS.has(v.kind)) return typeof v.reason === "string";
+  return false;
+}
+
+function isValidFindingItem(v: unknown): boolean {
+  if (!isPlainObject(v)) return false;
+  if (typeof v.severity !== "string" || typeof v.claim !== "string" || typeof v.evidence !== "string") return false;
+  if (v.line !== null && (typeof v.line !== "number" || !Number.isFinite(v.line))) return false;
+  const isTold = (v.file === null || typeof v.file === "string") && (v.confirmed === undefined || typeof v.confirmed === "boolean");
+  const isPlan = typeof v.section === "string" && typeof v.fix === "string";
+  return isTold || isPlan;
+}
+
+function isValidCeoItem(v: unknown): boolean {
+  if (!isPlainObject(v)) return false;
+  return typeof v.issue === "string" && typeof v.fix === "string";
+}
+
+function isValidReusableParse(v: unknown): boolean {
+  if (!isValidWorkbenchParse(v)) return false;
+  const p = v as Record<string, unknown>;
+  if (p.kind === "findings") return (p.findings as unknown[]).every(isValidFindingItem);
+  if (p.kind === "changes") return (p.changes as unknown[]).every((item) => typeof item === "string");
+  if (p.kind === "block") return (p.top as unknown[]).every(isValidCeoItem);
+  return true;
+}
+
+/** Whether a parsed JSON value has the minimal ReviewCell identity, record termination, and valid parse kind read by workbench runners. */
+export function isValidReviewEntry(v: unknown): v is ReviewEntry {
+  if (!isPlainObject(v)) return false;
+  const cell = v.cell;
+  if (!isPlainObject(cell)) return false;
+  if (typeof cell.model !== "string" || typeof cell.arm !== "string" || typeof cell.unit !== "string" || typeof cell.pass !== "number" || !Number.isInteger(cell.pass)) return false;
+  const rec = v.record;
+  if (!isPlainObject(rec)) return false;
+  const term = rec.termination;
+  if (!isPlainObject(term) || typeof term.kind !== "string") return false;
+  if (v.parse !== undefined && !isValidWorkbenchParse(v.parse)) return false;
+  return true;
+}
+
+/** Whether a parsed JSON value is a complete reusable ReviewEntry for review-units --resume (cell, key, record, parse). */
+export function isValidReusableReviewEntry(v: unknown): v is ReviewEntry {
+  if (!isValidReviewEntry(v)) return false;
+  const obj = v as unknown as Record<string, unknown>;
+  const key = obj.key;
+  if (!isPlainObject(key) || typeof key.sha256 !== "string" || !isPlainObject(key.parts)) return false;
+  if (obj.cost !== undefined && obj.cost !== null) {
+    if (!isPlainObject(obj.cost) || !isPlainObject(obj.cost.all) || typeof obj.cost.all.requests !== "number" || typeof obj.cost.refused !== "number") return false;
+  }
+  return isValidReusableParse(obj.parse);
+}
+
+const UTF8_FATAL = new TextDecoder("utf-8", { fatal: true });
+
+type ParsedJournalLine =
+  | { kind: "blank" }
+  | { kind: "ok"; entry: ReviewEntry }
+  | { kind: "invalid"; reason: "utf8" | "json" | "shape" };
+
+function parseReviewJournalLineBytes(lineBytes: Uint8Array, requireReusable: boolean): ParsedJournalLine {
+  let text: string;
+  try {
+    text = UTF8_FATAL.decode(lineBytes);
+  } catch {
+    return { kind: "invalid", reason: "utf8" };
+  }
+  if (!text.trim()) return { kind: "blank" };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { kind: "invalid", reason: "json" };
+  }
+  if (requireReusable) {
+    if (!isValidReusableReviewEntry(parsed)) return { kind: "invalid", reason: "shape" };
+    return { kind: "ok", entry: parsed };
+  }
+  if (!isValidReviewEntry(parsed)) return { kind: "invalid", reason: "shape" };
+  return { kind: "ok", entry: parsed };
+}
+
+let journalLibc: { symbols: { flock: (fd: number, operation: number) => number } } | null = null;
+const JOURNAL_LOCK_EX = 2;
+
+function lockJournalFd(fd: number, file: string): void {
+  journalLibc ??= dlopen(process.platform === "darwin" ? "libc.dylib" : "libc.so.6", {
+    flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
+  });
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (journalLibc.symbols.flock(fd, JOURNAL_LOCK_EX) === 0) return;
+  }
+  throw new Error("E_INTERNAL: could not acquire exclusive lock on review journal " + file);
+}
+
+export interface ReviewJournalRead {
+  entries: ReviewEntry[];
+  /** Non-null when the final non-empty line lacked a trailing newline (either valid JSON or a torn partial tail). */
+  unterminated: { line: number; valid: boolean } | null;
+}
+
+/**
+ * Reads every entry of a review-units journal (cells.ndjson) in order, keeping repeated cells.
+ * Terminated non-empty lines that are not valid UTF-8, valid JSON, or a valid review journal entry throw
+ * E_JOURNAL_CORRUPT naming the 1-based line number without quoting raw line text. Only an unterminated final line
+ * (missing trailing newline) is tolerated and visibly reported.
+ */
+export function readReviewJournalEntries(
+  out: string,
+  onWarning: (line: string) => void = console.error,
+  opts?: { requireReusable?: boolean },
+): ReviewJournalRead {
   const file = join(out, "cells.ndjson");
-  const map = new Map<string, ReviewEntry>();
-  if (!existsSync(file)) return map;
-  for (const line of readFileSync(file, "utf8").split("\n")) {
-    if (!line.trim()) continue;
-    try {
-      const e = JSON.parse(line) as ReviewEntry;
-      map.set(reviewCellId(e.cell), e);
-    } catch {
+  if (!existsSync(file)) return { entries: [], unterminated: null };
+  const raw = readFileSync(file);
+  if (!raw.length) return { entries: [], unterminated: null };
+  const requireReusable = opts?.requireReusable !== false;
+  const entries: ReviewEntry[] = [];
+  let unterminated: { line: number; valid: boolean } | null = null;
+  let lineStart = 0;
+  let lineNumber = 0;
+  while (lineStart < raw.length) {
+    const nl = raw.indexOf(0x0a, lineStart);
+    const terminated = nl !== -1;
+    const lineEnd = terminated ? nl : raw.length;
+    lineNumber++;
+    const lineBytes = raw.subarray(lineStart, lineEnd);
+    lineStart = terminated ? nl + 1 : raw.length;
+
+    const parsed = parseReviewJournalLineBytes(lineBytes, requireReusable);
+    if (parsed.kind === "blank") continue;
+    if (parsed.kind === "ok") {
+      entries.push(parsed.entry);
+      if (!terminated) {
+        unterminated = { line: lineNumber, valid: true };
+        onWarning("cells.ndjson warning: " + file + " line " + lineNumber + " is missing a trailing newline; its entry is preserved and the next append will start on a new line");
+      }
       continue;
     }
+    if (!terminated && (parsed.reason === "utf8" || parsed.reason === "json")) {
+      unterminated = { line: lineNumber, valid: false };
+      onWarning("cells.ndjson warning: " + file + " line " + lineNumber + " is an unterminated torn final line and was ignored; completed prior cells are preserved");
+      continue;
+    }
+    throw new JournalCorruptError(file, lineNumber, parsed.reason);
+  }
+  return { entries, unterminated };
+}
+
+/**
+ * Appends one entry to cells.ndjson under an exclusive flock on the journal file descriptor. If the existing file does
+ * not end with a newline, a valid unterminated final entry (or trailing whitespace) is preserved behind a leading
+ * newline separator, while an unparseable torn final line is truncated at its byte offset and reported so subsequent
+ * reads and resumes stay valid.
+ */
+export function appendReviewJournal(file: string, entry: ReviewEntry, log?: (line: string) => void): void {
+  const line = JSON.stringify(entry) + "\n";
+  const fd = openSync(file, "a+");
+  try {
+    lockJournalFd(fd, file);
+    let prefix = "";
+    const { size } = fstatSync(fd);
+    if (size > 0) {
+      const last = Buffer.alloc(1);
+      if (readSync(fd, last, 0, 1, size - 1) === 1 && last[0] !== 0x0a) {
+        const buf = Buffer.alloc(size);
+        let read = 0;
+        while (read < size) {
+          const n = readSync(fd, buf, read, size - read, read);
+          if (n <= 0) break;
+          read += n;
+        }
+        const slice = buf.subarray(0, read);
+        if (slice.length > 0 && slice[slice.length - 1] !== 0x0a) {
+          const lastNl = slice.lastIndexOf(0x0a);
+          const tailStart = lastNl === -1 ? 0 : lastNl + 1;
+          const tailBytes = slice.subarray(tailStart);
+          const parsedTail = parseReviewJournalLineBytes(tailBytes, true);
+          if (parsedTail.kind === "blank" || parsedTail.kind === "ok") {
+            prefix = "\n";
+          } else {
+            let lineNumber = 1;
+            for (let i = 0; i < tailStart; i++) {
+              if (slice[i] === 0x0a) lineNumber++;
+            }
+            if (parsedTail.reason === "shape") {
+              throw new JournalCorruptError(file, lineNumber, "shape");
+            }
+            ftruncateSync(fd, tailStart);
+            log?.("cells.ndjson warning: " + file + " line " + lineNumber + " had an unterminated torn final line; truncated the incomplete tail before appending the next entry");
+          }
+        }
+      }
+    }
+    const payload = Buffer.from(prefix + line, "utf8");
+    for (let written = 0; written < payload.length; ) {
+      const n = writeSync(fd, payload, written, payload.length - written);
+      if (n <= 0) throw new Error("E_INTERNAL: short write appending to " + file);
+      written += n;
+    }
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** The journal of finished review sessions in an out directory, by cell. */
+export function readReviewJournal(out: string, onWarning: (line: string) => void = console.error): Map<string, ReviewEntry> {
+  const map = new Map<string, ReviewEntry>();
+  for (const e of readReviewJournalEntries(out, onWarning).entries) {
+    map.set(reviewCellId(e.cell), e);
   }
   return map;
 }
@@ -804,7 +1034,7 @@ export async function runReviewUnits(o: ReviewRunInput, rig: HostRig, log: (line
     progress = recordSession(progress, cellName(cell), pvSession ? PV_PROGRESS[pvSession.end_state ?? "missing"] : ceoOutcome ? CEO_PROGRESS[ceoOutcome.end_state] : plan ? PROGRESS[planScore(entry)] : kind === "timeout" ? "timeout" : parse.kind === "findings" ? "pass" : parse.kind === "incomplete" ? "missing" : "fail", wall / 1000 / ran, o.parallel);
     writeProgress(o.out, progress);
     if (kind !== "cap_stop") {
-      appendFileSync(journal, JSON.stringify(entry) + "\n");
+      appendReviewJournal(journal, entry, log);
       settledCells.add(reviewCellId(cell));
     } else {
       appendFileSync(capStopFile(o.out), JSON.stringify({ cell, at: new Date().toISOString() }) + "\n");

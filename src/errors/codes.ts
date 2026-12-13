@@ -5546,6 +5546,15 @@ export const CODES = {
     resumable: false,
     owner: "U20",
   },
+  E_JOURNAL_CORRUPT: {
+    exit: 2,
+    meaning: "A review-units cells.ndjson journal contains a non-empty terminated line (a mid-file line or a newline-terminated final line) that is not valid JSON or not a valid review journal entry. Only an unterminated final line from an interrupted write is tolerated and reported; mid-file corruption stops the read so damaged records are never dropped silently.",
+    fix: "Inspect the named 1-based line number in cells.ndjson, restore the journal from the run's receipts sink copy, or start a new run in a new --out.",
+    side_effects: "No new review session runs on --resume (earlier preflight probes or prepared unit files remain on disk); when raised after a completed runner step, that step's settled spend and files stay on disk.",
+    retry_safe: true,
+    resumable: false,
+    owner: "U20",
+  },
 } as const satisfies Record<string, CodeInfo>;
 
 export type ReasonCode = keyof typeof CODES;
