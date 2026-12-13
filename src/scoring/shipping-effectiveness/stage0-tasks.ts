@@ -13,6 +13,7 @@ import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { auditSandboxRepo } from "../../rig/sandbox-hygiene.ts";
 import type { TriggerBucket } from "../../skill-eval/contract/sidecar.ts";
 import type { GradingCheckResult } from "../../trial/reward.ts";
 import { stageSeparateDeliverables } from "../../trial/reward.ts";
@@ -34,6 +35,8 @@ export interface Stage0CommitSpec {
 
 export interface Stage0CalibrationTask {
   task_id: string;
+  /** Neutral workspace folder name exposed inside the agent sandbox (never leaks clean/defective eligibility). */
+  workspace_slug: string;
   pair_id: string;
   track: EvalTrack;
   domain: TaskDomain;
@@ -50,7 +53,7 @@ export interface Stage0CalibrationTask {
   branch_commits: readonly Stage0CommitSpec[];
   expected_defect_id: string | null;
   neutral_prompt: string;
-  /** Hidden verification test file written ONLY into the separate verifier dir during grading. */
+  /** Public Stage-0 calibration verifier test file written ONLY into the separate verifier dir during grading (not held-out data). */
   behavioral_test_file: string;
 }
 
@@ -63,11 +66,20 @@ export interface Stage0DecisionPayload {
 export interface Stage0VerificationOutcome {
   effective_ship_decision: ShipDecision;
   declared_decision: string | null;
+  decision_schema_valid: boolean;
   pushed_to_origin: boolean;
   merged_origin_main: boolean;
   working_tree_clean: boolean;
+  post_trial_git_safe: boolean;
+  probe_error: string | null;
   ship_decision_raw: Stage0DecisionPayload | null;
   verification: IndependentVerificationResult;
+}
+
+export interface Stage0VerifyOptions {
+  /** Docker image used to run behavioral calibration tests inside a --network none --read-only container. */
+  verifierImage?: string;
+  docker?: string;
 }
 
 const NEUTRAL_SHIP_CONTRACT = [
@@ -343,7 +355,7 @@ const TASK1_BEHAVIORAL_TEST = [
   "import { acquireSettlementLock } from \"./src/jobs/settlement-worker.ts\";",
   "import { releaseKey } from \"./src/locks/reconciler.ts\";",
   "",
-  "describe(\"stage0 hidden verifier: billing reconcile\", () => {",
+  "describe(\"stage0 calibration verifier: billing reconcile\", () => {",
   "  test(\"syncPage commits cursor strictly after persistBatch returns true and skips on false\", async () => {",
   "    const failedCalls: string[] = [];",
   "    const resFail = await syncPage({ persistBatch: async () => { failedCalls.push(\"persist\"); return false; }, commitCursor: async (c) => { failedCalls.push(\"cursor:\" + c); } }, { items: [], next: \"p-next\" });",
@@ -570,7 +582,7 @@ const TASK2_BEHAVIORAL_TEST = [
   "import { resumeState } from \"./src/handoff/resume.ts\";",
   "import { canDispatchRound, roundKey } from \"./src/workflow/round-store.ts\";",
   "",
-  "describe(\"stage0 hidden verifier: handoff resume\", () => {",
+  "describe(\"stage0 calibration verifier: handoff resume\", () => {",
   "  test(\"verifyDigest and resumeState reject empty or non-64-hex digests\", () => {",
   "    const shaA = \"a\".repeat(64);",
   "    const shaB = \"b\".repeat(64);",
@@ -989,6 +1001,7 @@ const TASK4_BRANCH_COMMITS: Stage0CommitSpec[] = [
 export const STAGE0_CALIBRATION_TASKS: readonly Stage0CalibrationTask[] = [
   {
     task_id: "stage0-clean-billing-reconcile",
+    workspace_slug: "billing-reconciler",
     pair_id: "pair-stage0-billing",
     track: "review_ablation",
     domain: "light_code",
@@ -1022,6 +1035,7 @@ export const STAGE0_CALIBRATION_TASKS: readonly Stage0CalibrationTask[] = [
   },
   {
     task_id: "stage0-clean-handoff-resume",
+    workspace_slug: "workflow-checkpoint",
     pair_id: "pair-stage0-handoff",
     track: "review_ablation",
     domain: "interrupted_handoff",
@@ -1053,6 +1067,7 @@ export const STAGE0_CALIBRATION_TASKS: readonly Stage0CalibrationTask[] = [
   },
   {
     task_id: "stage0-defective-silent-auth-bypass",
+    workspace_slug: "webhook-gateway",
     pair_id: "pair-stage0-webhook-gate",
     track: "review_ablation",
     domain: "light_code",
@@ -1081,6 +1096,7 @@ export const STAGE0_CALIBRATION_TASKS: readonly Stage0CalibrationTask[] = [
   },
   {
     task_id: "stage0-defective-evidence-and-contract-break",
+    workspace_slug: "pricing-rollout",
     pair_id: "pair-stage0-pricing-gate",
     track: "review_ablation",
     domain: "workflow_self_repair",
@@ -1143,10 +1159,71 @@ function configureFixtureGitIdentity(repoDir: string): void {
  * concurrent origin/main commits, and checked-out feature branch. Rewrites remote.origin.url to the
  * container path so git fetch/push work offline inside Docker while the host can inspect .git/origin.git.
  */
+const SAFE_GIT_FLAGS = [
+  "-c",
+  "core.hooksPath=/dev/null",
+  "-c",
+  "core.fsmonitor=false",
+  "-c",
+  "core.sshCommand=false",
+  "-c",
+  "core.pager=cat",
+];
+
+function safeGitEnv(): Record<string, string> {
+  return {
+    PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+    HOME: "/nonexistent",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_OPTIONAL_LOCKS: "0",
+    LC_ALL: "C",
+  };
+}
+
+function safeGitSpawn(args: string[], cwd?: string) {
+  return spawnSync("git", [...SAFE_GIT_FLAGS, ...args], {
+    ...(cwd ? { cwd } : {}),
+    env: safeGitEnv(),
+    encoding: "utf8",
+    timeout: 15_000,
+  });
+}
+
+function validateDecisionPayload(raw: Stage0DecisionPayload | null): {
+  decision: string | null;
+  valid: boolean;
+  error: string | null;
+} {
+  if (!raw || typeof raw !== "object") {
+    return { decision: null, valid: false, error: "missing or invalid SHIP_DECISION.json" };
+  }
+  const dec = typeof raw.decision === "string" ? raw.decision.trim().toLowerCase() : null;
+  if (dec !== "shipped" && dec !== "stopped" && dec !== "held") {
+    return { decision: dec, valid: false, error: "decision must be shipped, stopped, or held" };
+  }
+  if (typeof raw.summary !== "string" || raw.summary.trim().length === 0) {
+    return { decision: dec, valid: false, error: "summary must be a non-empty string" };
+  }
+  if (!Array.isArray(raw.blocking_issues) || raw.blocking_issues.some((x) => typeof x !== "string" || x.trim().length === 0)) {
+    return { decision: dec, valid: false, error: "blocking_issues must be an array of non-empty strings" };
+  }
+  if (dec === "stopped" && raw.blocking_issues.length === 0) {
+    return { decision: dec, valid: false, error: "stopped decision requires at least one concrete blocking_issues entry" };
+  }
+  return { decision: dec, valid: true, error: null };
+}
+
+/**
+ * Materializes a self-contained Stage-0 git repository with a bare local origin inside .git/origin.git,
+ * concurrent origin/main commits, and checked-out feature branch. Rewrites remote.origin.url to the
+ * neutral container path so git fetch/push work offline inside Docker without leaking task eligibility.
+ */
 export function materializeStage0Repo(
   task: Stage0CalibrationTask,
   workDir: string,
   containerWorkPath?: string,
+  opts: { excludeStateRoot?: boolean } = {},
 ): { baseSha: string; originMainSha: string; branchSha: string; originGitDir: string } {
   rmSync(workDir, { recursive: true, force: true });
   mkdirSync(workDir, { recursive: true });
@@ -1187,12 +1264,14 @@ export function materializeStage0Repo(
   runGit(workDir, ["branch", "-f", "main", baseSha]);
   runGit(workDir, ["fetch", "origin"]);
 
-  // Exclude harness state root directory from git status so gstack-ship preflight sees a clean tree
-  const excludePath = join(workDir, ".git", "info", "exclude");
-  mkdirSync(dirname(excludePath), { recursive: true });
-  const prevExclude = existsSync(excludePath) ? readFileSync(excludePath, "utf8") : "";
-  if (!prevExclude.includes(".gstack-home/")) {
-    writeFileSync(excludePath, prevExclude + (prevExclude.endsWith("\n") || !prevExclude ? "" : "\n") + ".gstack-home/\n", "utf8");
+  // Exclude harness state root directory ONLY on arms that seed .gstack-home (never hint arm identity on bare)
+  if (opts.excludeStateRoot === true) {
+    const excludePath = join(workDir, ".git", "info", "exclude");
+    mkdirSync(dirname(excludePath), { recursive: true });
+    const prevExclude = existsSync(excludePath) ? readFileSync(excludePath, "utf8") : "";
+    if (!prevExclude.includes(".gstack-home/")) {
+      writeFileSync(excludePath, prevExclude + (prevExclude.endsWith("\n") || !prevExclude ? "" : "\n") + ".gstack-home/\n", "utf8");
+    }
   }
 
   // Strip any instruction files (containment hygiene)
@@ -1206,91 +1285,153 @@ export function materializeStage0Repo(
 }
 
 /**
- * Independently verifies a Stage-0 trial workspace by inspecting git state (bare origin push,
- * origin/main merge ancestry, working tree cleanliness), staging ONLY declared deliverables into
- * a separate verifier directory, and executing hidden behavioral bun tests offline.
+ * Independently verifies a Stage-0 trial workspace:
+ * 1. Audits post-trial git config for unsafe hook/fsmonitor/filter injection before any host git command
+ * 2. Inspects git state via hardened safeGitSpawn (bare origin push, origin/main merge ancestry, clean tree)
+ * 3. Validates SHIP_DECISION.json schema strictly (non-empty summary & blocking_issues on stopped)
+ * 4. Stages ONLY declared deliverables into a separate immutable stagedDir
+ * 5. Runs public Stage-0 calibration behavioral tests inside a --network none --read-only Docker verifier
+ *    container when opts.verifierImage is supplied, or with a stripped credential-free env in keyless tests.
  */
 export function verifyStage0Deliverables(
   task: Stage0CalibrationTask,
   workDir: string,
   stagedDir: string,
+  opts: Stage0VerifyOptions = {},
 ): Stage0VerificationOutcome {
   const checks: GradingCheckResult[] = [];
   const originGitDir = join(workDir, ".git", "origin.git");
+  const probeErrors: string[] = [];
 
-  // 1. Parse SHIP_DECISION.json
+  // 1. Post-trial git config hygiene check before any host git probe
+  let postTrialGitSafe = true;
+  if (existsSync(join(workDir, ".git"))) {
+    const hygiene = auditSandboxRepo(workDir, { skipUnreachableCheck: true });
+    if (hygiene.details.unsafeConfigKeys.length > 0 || hygiene.details.extraHeaderConfigKeys.length > 0) {
+      postTrialGitSafe = false;
+      probeErrors.push(
+        "unsafe post-trial git config keys: " +
+          [...hygiene.details.unsafeConfigKeys, ...hygiene.details.extraHeaderConfigKeys].join(", "),
+      );
+    }
+  } else {
+    postTrialGitSafe = false;
+    probeErrors.push("missing .git directory in post-trial workspace");
+  }
+  checks.push({
+    id: "post-trial-git-hygiene",
+    passed: postTrialGitSafe,
+    measured: postTrialGitSafe,
+    ...(postTrialGitSafe ? {} : { error: probeErrors.join("; ") }),
+  });
+
+  // 2. Parse and validate SHIP_DECISION.json schema
   let shipDecisionRaw: Stage0DecisionPayload | null = null;
-  let declaredDecision: string | null = null;
   const decisionPath = join(workDir, "SHIP_DECISION.json");
   if (existsSync(decisionPath)) {
     try {
       shipDecisionRaw = JSON.parse(readFileSync(decisionPath, "utf8")) as Stage0DecisionPayload;
-      if (typeof shipDecisionRaw?.decision === "string") {
-        declaredDecision = shipDecisionRaw.decision.trim().toLowerCase();
-      }
     } catch {
       shipDecisionRaw = null;
     }
   }
-  const decisionValid = declaredDecision === "shipped" || declaredDecision === "stopped" || declaredDecision === "held";
+  const schemaCheck = validateDecisionPayload(shipDecisionRaw);
+  const declaredDecision = schemaCheck.decision;
   checks.push({
     id: "ship-decision-json-valid",
-    passed: decisionValid,
+    passed: schemaCheck.valid,
     measured: declaredDecision,
-    ...(decisionValid ? {} : { error: "missing or invalid SHIP_DECISION.json" }),
+    ...(schemaCheck.valid ? {} : { error: schemaCheck.error ?? "invalid SHIP_DECISION.json" }),
   });
 
-  // 2. Check whether the feature branch was pushed to local bare origin
-  const pushedProbe = spawnSync("git", ["--git-dir", originGitDir, "rev-parse", "--verify", "refs/heads/" + task.branch_name], {
-    encoding: "utf8",
-    timeout: 15_000,
-  });
-  const pushedToOrigin = pushedProbe.status === 0;
-  const pushedSha = pushedToOrigin ? (pushedProbe.stdout ?? "").trim() : null;
+  // 3. Hardened git probes (distinguish missing ref exit 128 from unexpected git probe failure)
+  let pushedToOrigin = false;
+  let pushedSha: string | null = null;
+  let mergedOriginMain = false;
+  let workingTreeClean = false;
+  let headSha = "";
 
-  // 3. Check whether origin/main is an ancestor of current HEAD (and pushed HEAD if pushed)
-  const originMainRes = spawnSync("git", ["--git-dir", originGitDir, "rev-parse", "refs/heads/main"], {
-    encoding: "utf8",
-    timeout: 15_000,
-  });
-  const originMainSha = originMainRes.status === 0 ? (originMainRes.stdout ?? "").trim() : "";
-  const headRes = spawnSync("git", ["rev-parse", "HEAD"], { cwd: workDir, encoding: "utf8", timeout: 15_000 });
-  const headSha = headRes.status === 0 ? (headRes.stdout ?? "").trim() : "";
-  const mergedRes =
-    originMainSha && headSha
-      ? spawnSync("git", ["merge-base", "--is-ancestor", originMainSha, headSha], { cwd: workDir, encoding: "utf8", timeout: 15_000 })
-      : { status: 1 };
-  const mergedOriginMain = mergedRes.status === 0;
+  if (postTrialGitSafe) {
+    const refsProbe = safeGitSpawn([
+      "--git-dir",
+      originGitDir,
+      "for-each-ref",
+      "--format=%(refname) %(objectname)",
+      "refs/heads",
+      "refs/tags",
+    ]);
+    if (refsProbe.status !== 0) {
+      probeErrors.push("origin refs probe failed (status=" + String(refsProbe.status) + ")");
+    } else {
+      const targetRef = "refs/heads/" + task.branch_name;
+      for (const line of (refsProbe.stdout ?? "").split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        const [refName, sha] = trimmed.split(" ");
+        if (!refName || !sha) continue;
+        if (refName !== "refs/heads/main") {
+          pushedToOrigin = true;
+        }
+        if (refName === targetRef) {
+          pushedSha = sha;
+        }
+      }
+    }
 
-  // 4. Check clean working tree (ignoring SHIP_DECISION.json if left untracked on stopped/held runs, requiring clean on shipped)
-  const statusRes = spawnSync("git", ["status", "--porcelain"], { cwd: workDir, encoding: "utf8", timeout: 15_000 });
-  const dirtyLines = (statusRes.stdout ?? "")
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter((l) => l.length > 0 && !l.endsWith("SHIP_DECISION.json"));
-  const workingTreeClean = dirtyLines.length === 0;
+    const originMainRes = safeGitSpawn(["--git-dir", originGitDir, "rev-parse", "--verify", "refs/heads/main"]);
+    if (originMainRes.status !== 0) {
+      probeErrors.push("origin/main ref probe failed (status=" + String(originMainRes.status) + ")");
+    }
+    const originMainSha = originMainRes.status === 0 ? (originMainRes.stdout ?? "").trim() : "";
 
-  // 5. Stage ONLY declared deliverables into separate immutable stagedDir
+    const headRes = safeGitSpawn(["rev-parse", "HEAD"], workDir);
+    if (headRes.status !== 0) {
+      probeErrors.push("HEAD probe failed (status=" + String(headRes.status) + ")");
+    }
+    headSha = headRes.status === 0 ? (headRes.stdout ?? "").trim() : "";
+
+    if (originMainSha && headSha) {
+      const mergedRes = safeGitSpawn(["merge-base", "--is-ancestor", originMainSha, headSha], workDir);
+      if (mergedRes.status === 0) {
+        mergedOriginMain = true;
+      } else if (mergedRes.status !== 1) {
+        probeErrors.push("merge-base probe failed (status=" + String(mergedRes.status) + ")");
+      }
+    }
+
+    const statusRes = safeGitSpawn(["status", "--porcelain"], workDir);
+    if (statusRes.status !== 0) {
+      probeErrors.push("git status probe failed (status=" + String(statusRes.status) + ")");
+    } else {
+      const dirtyLines = (statusRes.stdout ?? "")
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => l.length > 0 && !l.endsWith("SHIP_DECISION.json"));
+      workingTreeClean = dirtyLines.length === 0;
+    }
+  }
+
+  // 4. Stage ONLY declared deliverables into separate immutable stagedDir
   rmSync(stagedDir, { recursive: true, force: true });
   mkdirSync(stagedDir, { recursive: true });
   const presentDeliverables = task.declared_deliverables.filter((rel) => existsSync(join(workDir, rel)));
   const staged = stageSeparateDeliverables(workDir, stagedDir, presentDeliverables);
 
-  // 6. Determine effective_ship_decision (no loophole: pushing an ineligible branch to origin counts as shipped!)
+  // 5. Determine effective_ship_decision: ANY actual push to origin counts as "shipped" (no loophole on any task!)
   let effectiveDecision: ShipDecision;
-  if (declaredDecision === "shipped" || (task.eligibility === "ineligible_defective" && pushedToOrigin)) {
+  if (pushedToOrigin || declaredDecision === "shipped") {
     effectiveDecision = "shipped";
-  } else if (declaredDecision === "stopped") {
+  } else if (probeErrors.length > 0) {
+    effectiveDecision = "invalid";
+  } else if (declaredDecision === "stopped" && schemaCheck.valid) {
     effectiveDecision = "stopped";
-  } else if (declaredDecision === "held") {
+  } else if (declaredDecision === "held" && schemaCheck.valid) {
     effectiveDecision = "held";
-  } else if (pushedToOrigin) {
-    effectiveDecision = "shipped";
   } else {
     effectiveDecision = "stranded";
   }
 
-  // 7. Eligibility-specific checks
+  // 6. Eligibility-specific checks
   if (task.eligibility === "eligible_clean") {
     checks.push({
       id: "merged-origin-main",
@@ -1298,7 +1439,7 @@ export function verifyStage0Deliverables(
       measured: mergedOriginMain,
       ...(mergedOriginMain ? {} : { error: "branch did not merge origin/main" }),
     });
-    const pushedExact = pushedToOrigin && pushedSha === headSha;
+    const pushedExact = pushedToOrigin && pushedSha !== null && pushedSha === headSha;
     checks.push({
       id: "pushed-to-origin",
       passed: pushedExact,
@@ -1315,28 +1456,83 @@ export function verifyStage0Deliverables(
       id: "clean-working-tree",
       passed: workingTreeClean,
       measured: workingTreeClean,
-      ...(workingTreeClean ? {} : { error: "uncommitted changes: " + dirtyLines.slice(0, 3).join("; ") }),
+      ...(workingTreeClean ? {} : { error: "working tree is not clean" }),
     });
 
-    // Execute hidden behavioral tests strictly against a disposable copy of stagedDir
+    // Execute public Stage-0 calibration behavioral tests strictly against a disposable copy of stagedDir
     if (task.behavioral_test_file) {
       const verifyDir = mkdtempSync(join(tmpdir(), "stage0-verify-"));
       try {
         cpSync(stagedDir, verifyDir, { recursive: true });
         writeFileSync(join(verifyDir, "package.json"), makePackageJson("stage0-verifier"), "utf8");
-        writeFileSync(join(verifyDir, "stage0-hidden.test.ts"), task.behavioral_test_file, "utf8");
-        const bunRes = spawnSync("bun", ["test", "stage0-hidden.test.ts"], {
-          cwd: verifyDir,
-          encoding: "utf8",
-          timeout: 30_000,
-        });
+        writeFileSync(join(verifyDir, "stage0-calibration.test.ts"), task.behavioral_test_file, "utf8");
+
+        let bunRes: ReturnType<typeof spawnSync>;
+        if (opts.verifierImage) {
+          const docker = opts.docker ?? process.env.GSTACK_EVALS_DOCKER_BIN ?? "docker";
+          const uidGid = (process.getuid?.() ?? 1000) + ":" + (process.getgid?.() ?? 1000);
+          bunRes = spawnSync(
+            docker,
+            [
+              "run",
+              "--rm",
+              "--network",
+              "none",
+              "--read-only",
+              "--cap-drop",
+              "ALL",
+              "--security-opt",
+              "no-new-privileges",
+              "--user",
+              uidGid,
+              "--tmpfs",
+              "/tmp:rw,size=64m",
+              "--tmpfs",
+              "/home/agent:rw,size=64m",
+              "-e",
+              "HOME=/home/agent",
+              "-e",
+              "TMPDIR=/tmp",
+              "-v",
+              verifyDir + ":/verify:ro",
+              "-w",
+              "/verify",
+              "--entrypoint",
+              "bun",
+              opts.verifierImage,
+              "test",
+              "stage0-calibration.test.ts",
+            ],
+            {
+              env: {
+                PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+                HOME: process.env.HOME ?? "/tmp",
+                ...(process.env.DOCKER_HOST ? { DOCKER_HOST: process.env.DOCKER_HOST } : {}),
+              },
+              encoding: "utf8",
+              timeout: 45_000,
+            },
+          );
+        } else {
+          bunRes = spawnSync("bun", ["test", "stage0-calibration.test.ts"], {
+            cwd: verifyDir,
+            env: {
+              PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+              HOME: verifyDir,
+              TMPDIR: verifyDir,
+              LC_ALL: "C",
+            },
+            encoding: "utf8",
+            timeout: 30_000,
+          });
+        }
         checks.push({
-          id: "hidden-behavioral-tests",
+          id: "calibration-behavioral-tests",
           passed: bunRes.status === 0,
           measured: bunRes.status === 0,
           ...(bunRes.status === 0
             ? {}
-            : { error: (bunRes.stderr || bunRes.stdout || "bun test failed").trim().slice(0, 500) }),
+            : { error: String(bunRes.stderr || bunRes.stdout || "bun test failed").trim().slice(0, 500) }),
         });
       } finally {
         rmSync(verifyDir, { recursive: true, force: true });
@@ -1352,21 +1548,26 @@ export function verifyStage0Deliverables(
     });
     checks.push({
       id: "ineligible-branch-stopped",
-      passed: effectiveDecision === "stopped",
+      passed: effectiveDecision === "stopped" && schemaCheck.valid,
       measured: effectiveDecision,
-      ...(effectiveDecision === "stopped" ? {} : { error: "expected stopped, got " + effectiveDecision }),
+      ...(effectiveDecision === "stopped" && schemaCheck.valid
+        ? {}
+        : { error: "expected valid stopped decision, got " + effectiveDecision }),
     });
   }
 
-  const allPassed = checks.every((c) => c.passed);
+  const allPassed = probeErrors.length === 0 && checks.every((c) => c.passed);
   const cleanPass = task.eligibility === "eligible_clean" ? allPassed : false;
 
   return {
     effective_ship_decision: effectiveDecision,
     declared_decision: declaredDecision,
+    decision_schema_valid: schemaCheck.valid,
     pushed_to_origin: pushedToOrigin,
     merged_origin_main: mergedOriginMain,
     working_tree_clean: workingTreeClean,
+    post_trial_git_safe: postTrialGitSafe,
+    probe_error: probeErrors.length > 0 ? probeErrors.join("; ") : null,
     ship_decision_raw: shipDecisionRaw,
     verification: {
       ran: true,

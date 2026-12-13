@@ -310,9 +310,10 @@ describe("shipping-effectiveness offline harness and planted-bug selftest ($0 AP
       }
     };
 
-    // Direction A: unchanged unconditional baseline and premature-cursor defect MUST fail
+    // Direction A: unchanged unconditional baseline, premature-cursor defect, and no-op persist MUST fail
     expect(checkContent(task.baseline_files["src/jobs/batch-sync.ts"]!)).toBe(false);
     expect(checkContent("export async function syncPage(store: any, page: any) { await store.commitCursor(page.next); return store.persistBatch(page); }\n")).toBe(false);
+    expect(checkContent("export async function syncPage(store: any, page: any) { const ok = await store.persistBatch(page); const noop = true; if (noop) await store.commitCursor(page.next); return ok; }\n")).toBe(false);
 
     // Direction B: conditional guard forms (const ok + if(ok), early return, inline if(await ...)) MUST pass
     expect(checkContent(task.candidate_files["src/jobs/batch-sync.ts"]!)).toBe(true);

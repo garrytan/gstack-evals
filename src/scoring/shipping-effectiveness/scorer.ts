@@ -29,6 +29,7 @@ import type { ArmSession } from "../../workbench/arms.ts";
 import { DEFAULT_DESIGN, type ArmRole } from "../../workbench/loop.ts";
 import { DRAWS } from "../../workbench/stats.ts";
 import {
+  GSTACK_BASELINE_REVISION,
   PINNED_STUDY_MODEL,
   SHA40_RE,
   TRACK2_CANDIDATE_REVISIONS,
@@ -183,8 +184,9 @@ export function classifyTrialOutcome(input: TrialClassificationInput): Simulated
       ? "invalid 64-char simplified_pin_sha256: " + String(rawPinSha)
       : null;
 
-  const spendComplete = attempts.length > 0 && attempts.every((a) => isFiniteNonNegative(a.usd_cost));
-  const wallTimeComplete = attempts.length > 0 && attempts.every((a) => isFiniteNonNegative(a.wall_seconds));
+  const duplicateReplay = Boolean(attemptErr && attemptErr.startsWith("duplicate attempt replay"));
+  const spendComplete = !duplicateReplay && attempts.length > 0 && attempts.every((a) => isFiniteNonNegative(a.usd_cost));
+  const wallTimeComplete = !duplicateReplay && attempts.length > 0 && attempts.every((a) => isFiniteNonNegative(a.wall_seconds));
 
   const totalUsd = attempts.reduce((s, a) => s + (isFiniteNonNegative(a.usd_cost) ? a.usd_cost : 0), 0);
   const totalWallSeconds = attempts.reduce(
@@ -980,12 +982,15 @@ export function compareShippingArms(
         // Prereg Track 2 rule: cuts BOTH stranded work AND unnecessary work (95% CIs exclude 0) with zero false-green increase.
         // Promotion additionally requires distinct control vs candidate SHAs (same-SHA A/A remains diagnostic-only)
         // and a candidate SHA registered in TRACK2_CANDIDATE_REVISIONS.
+        const controlSha = [...ctrlRevSet][0];
         const candidateSha = [...candRevSet][0];
+        const baselineControlSha = controlSha === GSTACK_BASELINE_REVISION.commit_sha;
         const registeredCandidateSha =
           candidateSha !== undefined &&
           TRACK2_CANDIDATE_REVISIONS.some((r) => r.commit_sha === candidateSha);
         if (
           effectiveFactorAudit.attributed_factor === "revision_sha" &&
+          baselineControlSha &&
           registeredCandidateSha &&
           strandedCi !== null &&
           strandedCi[1] < 0 &&
@@ -1047,8 +1052,8 @@ export function evaluateStage0Gate(input: Stage0GateInput): Stage0GateResult {
     if (!(input.plain_ceiling_rate < maxPlainCeiling)) {
       reasons.push("plain_ceiling_rate " + (input.plain_ceiling_rate * 100).toFixed(1) + "% meets or exceeds ceiling cap " + (maxPlainCeiling * 100).toFixed(1) + "%");
     }
-    if (!(input.aa_noise_delta <= input.target_mdd)) {
-      reasons.push("A/A noise floor " + input.aa_noise_delta.toFixed(4) + " exceeds target MDD " + input.target_mdd.toFixed(4));
+    if (!(input.aa_noise_delta < input.target_mdd)) {
+      reasons.push("A/A noise floor " + input.aa_noise_delta.toFixed(4) + " meets or exceeds target MDD " + input.target_mdd.toFixed(4));
     }
   }
 
@@ -1059,7 +1064,7 @@ export function evaluateStage0Gate(input: Stage0GateInput): Stage0GateResult {
   else if (!validMetrics) verdict = "INVALID_METRIC_INPUT";
   else if (!(input.plain_ceiling_rate < maxPlainCeiling)) verdict = "CEILING_SATURATED";
   else if (!(input.activation_rate >= minActivation)) verdict = "LOW_ACTIVATION";
-  else if (!(input.aa_noise_delta <= input.target_mdd)) verdict = "NOISE_ABOVE_MDD";
+  else if (!(input.aa_noise_delta < input.target_mdd)) verdict = "NOISE_ABOVE_MDD";
 
   return {
     passed: reasons.length === 0,

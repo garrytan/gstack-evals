@@ -820,6 +820,11 @@ describe("shipping-effectiveness scorer invariants", () => {
     const registered = compareShippingArms("ctrl", "reg-cand", "workflow_resilience", t2Ctrl, mkCand(TRACK2_CANDIDATE_REVISIONS[0]!.commit_sha), { draws: 1000 });
     expect(registered.factor_audit.attributed_factor).toBe("revision_sha");
     expect(registered.recommended_verdict).toBe("promote_or_trim");
+
+    // Direction D: non-baseline control SHA on Track 2 cannot promote_or_trim even when candidate SHA is distinct and registered
+    const nonBaselineCtrl = t2Ctrl.map((t) => ({ ...t, factors: { ...t.factors, revision_sha: TRACK2_CANDIDATE_REVISIONS[1]!.commit_sha } }));
+    const swappedCtrl = compareShippingArms("ctrl", "reg-cand", "workflow_resilience", nonBaselineCtrl, mkCand(TRACK2_CANDIDATE_REVISIONS[0]!.commit_sha), { draws: 1000 });
+    expect(swappedCtrl.recommended_verdict).toBe("inconclusive");
   });
 
   test("Track 4 simplified arm enforces trial-level simplified_pin_sha256 binding in both directions", () => {

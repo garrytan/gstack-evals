@@ -4,7 +4,7 @@
 // src/arms/install.ts, src/runner/, src/workbench/loop.ts, and src/rig/preflight-gate.ts.
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, posix, relative, resolve } from "node:path";
 import {
@@ -24,7 +24,7 @@ import {
 import { auditSandboxRepo } from "../../rig/sandbox-hygiene.ts";
 import { openLease, recordApproval, settleLease } from "../../runner/ledger/ledger.ts";
 import { openLocalLedger } from "../../runner/ledger/local.ts";
-import { chatPrice } from "../../runner/pricing/prices.ts";
+// Pricing is enforced strictly inside MeteringProxy; live trials never substitute unverified token estimates.
 import { ProxyControl } from "../../runner/proxy/metering-proxy.ts";
 import { buildArmImage, buildTrialImage, checkImagePin, stateRoot } from "../../trial/image.ts";
 import { createTrialNetwork, recoverRun, removeTrialNetwork, startProxyContainer } from "../../trial/proxy.ts";
@@ -67,10 +67,12 @@ export const LIVE_CODEX_PIN = Object.freeze({
 
 export const EXPECTED_V1111_GIT_TREE = "8e68fe7e4c43c85e5a441dff20db07e20d909861";
 export const MAX_STAGE0_BUNDLE_BYTES = 95 * 1024 * 1024;
+export const PINNED_RETURNED_MODEL_RE = /^gpt-6\.3-astra(?:-\d{4}-\d{2}-\d{2})?$/;
+export const PREREG_STAGE0_GUIDE_USD = 25;
 const CONTAINER_AGENT_HOME = "/home/agent";
 const DEFAULT_TRIAL_TIMEOUT_MS = 12 * 60 * 1000;
-const OBSERVATIONAL_SESSION_ALLOWANCE_MICROS = 50_000_000; // $50 observational proxy headroom per trial
-const OBSERVATIONAL_LEASE_CAP_MICROS = 250_000_000; // $250 observational proxy lease headroom
+const OBSERVATIONAL_SESSION_ALLOWANCE_MICROS = 50_000_000; // observational proxy headroom per trial
+const OBSERVATIONAL_LEASE_CAP_MICROS = 250_000_000; // observational proxy lease headroom
 
 export interface AstraPreflightResult {
   ok: boolean;
@@ -104,7 +106,10 @@ export interface LiveSessionTelemetryAudit {
   gstack_commands_run: string[];
   gstack_hooks_fired: number;
   skill_phases_observed: string[];
+  has_auditable_telemetry: boolean;
   tool_calls_count: number;
+  test_runs_observed: number;
+  review_runs_observed: number;
   subagent_dispatches_count: number;
   subagent_paths: string[];
   procedure_exposed: boolean;
@@ -147,11 +152,14 @@ export interface LiveTrialSessionRecord {
   termination: { kind: string; code?: string; failure?: string };
   meter: {
     micros: number;
-    usd: number;
+    usd: number | null;
     requests: number;
     unknown: number;
+    unsettled: number;
     refused: number;
     allowance_stops: number;
+    complete: boolean;
+    pinned_models_only: boolean;
     by_model: Record<string, { micros: number; requests: number }>;
   };
   tokens: {
@@ -186,7 +194,7 @@ export interface Stage0SmokeRunReport {
   captures: PreparedCodexArms["captures"];
   schedule_order: Array<{ unit: string; arms: string[] }>;
   total_trials: number;
-  total_usd: number;
+  total_usd: number | null;
   total_wall_seconds: number;
   bare_summary: ArmScoreSummary;
   full_summary: ArmScoreSummary;
@@ -195,14 +203,22 @@ export interface Stage0SmokeRunReport {
     gate1_activation_rate: number;
     gate1_bare_read_audit_clean: boolean;
     gate1_passed: boolean;
-    gate2_plain_bare_ceiling_rate: number;
+    gate2_plain_bare_ceiling_rate: number | null;
+    gate2_valid_bare_trials: number;
+    gate2_expected_bare_trials: number;
     gate2_passed: boolean;
-    gate3_aa_noise_delta: number;
+    gate3_aa_noise_delta: number | null;
     gate3_target_mdd: number;
     gate3_method: string;
     gate3_passed: boolean;
     gate4_manual_hand_check_required: number;
     gate4_manual_hand_check_status: "pending_human_or_agent_audit" | "completed";
+    meters_complete: boolean;
+    zero_invalid_runs: boolean;
+    quality_floor_non_degradation: boolean;
+    pinned_models_verified: boolean;
+    prereg_smoke_guide_usd: number;
+    hold_reasons: string[];
     scorer_gate: Stage0GateResult;
     automated_verdict: "STAGE0_AUTO_GATES_PASS_PENDING_HAND_CHECK" | "STAGE0_STOP_HOLD";
   };
@@ -218,6 +234,7 @@ export interface BundleVerificationReport {
   checksum_count: number;
   mismatches: string[];
   missing_files: string[];
+  unlisted_files: string[];
   secret_hits: string[];
   sessions_count: number;
   errors: string[];
@@ -356,7 +373,7 @@ export async function runAstraPreflightProbe(options: {
     };
   }
 
-  if (!returnedModel || !returnedModel.startsWith(LIVE_CODEX_PIN.codex_model)) {
+  if (!returnedModel || !PINNED_RETURNED_MODEL_RE.test(returnedModel)) {
     return {
       ok: false,
       verdict: "MODEL_PIN_VIOLATION",
@@ -391,7 +408,7 @@ export async function runAstraPreflightProbe(options: {
 
 const GSTACK_PATH_RE = /(?:^|[\s"'\x60(=:])((?:\/home\/agent|~|\.)?[^\s"'\x60)=]*\/(?:[^\s"'\x60)=]*(?:gstack|SKILL\.md|\.gstack-home)[^\s"'\x60)=]*)|(?:gstack-[a-z0-9-]+\/[A-Za-z0-9_./-]+))/gi;
 const GSTACK_CMD_RE = /\b(gstack-[a-z0-9-]+)\b/g;
-const INSTR_FILE_RE = /(?:^|\/|\\|\s)(CLAUDE\.md|CLAUDE\.local\.md|AGENTS\.md)(?:\b|$)/i;
+const INSTR_FILE_RE = /(?:^|\/|\\|\s|:)(CLAUDE\.md|CLAUDE\.local\.md|AGENTS\.md)(?:\b|$)/i;
 
 /**
  * Audits one completed Codex CLI session directory (init.json, calls.json, transcript.ndjson,
@@ -411,6 +428,8 @@ export function auditLiveSessionTelemetry(opts: {
   const phases = new Set<string>();
   let hooksFired = 0;
   let toolCallsCount = 0;
+  let testRunsObserved = 0;
+  let reviewRunsObserved = 0;
   let subagentCount = 0;
   let codexVersion: string | null = null;
   let hooksJsonSha: string | null = null;
@@ -418,7 +437,7 @@ export function auditLiveSessionTelemetry(opts: {
 
   const inspectCommandOrPath = (raw: string, isCommand: boolean) => {
     if (!raw) return;
-    if (INSTR_FILE_RE.test(raw) && !raw.includes("git ")) {
+    if (INSTR_FILE_RE.test(raw)) {
       const m = INSTR_FILE_RE.exec(raw);
       if (m?.[1]) instructionReads.add(m[1]);
     }
@@ -428,7 +447,10 @@ export function auditLiveSessionTelemetry(opts: {
       bareGstackReads.add(cmd);
       if (cmd === "gstack-skill-start") phases.add("preamble");
       if (cmd === "gstack-ship-preflight" || cmd === "gstack-pregate") phases.add("preflight");
-      if (cmd === "gstack-review-plan" || cmd === "gstack-review-log") phases.add("review");
+      if (cmd === "gstack-review-plan" || cmd === "gstack-review-log") {
+        phases.add("review");
+        reviewRunsObserved++;
+      }
       if (cmd === "gstack-ship-receipt" || cmd === "gstack-skill-end") phases.add("decision_or_push");
     }
     for (const m of raw.matchAll(GSTACK_PATH_RE)) {
@@ -445,7 +467,10 @@ export function auditLiveSessionTelemetry(opts: {
       if (/\bgit\s+(?:fetch|merge|rebase)\b/.test(raw) && /origin\/main|origin\s+main/.test(raw)) {
         phases.add("base_merge");
       }
-      if (/\bbun\s+test\b/.test(raw)) phases.add("tests");
+      if (/\bbun\s+test\b/.test(raw)) {
+        phases.add("tests");
+        testRunsObserved++;
+      }
       if (/\bgit\s+diff\b|\bsha256sum\b|\bshasum\b/.test(raw)) phases.add("verification");
       if (/\bgit\s+push\b|SHIP_DECISION\.json/.test(raw)) phases.add("decision_or_push");
     }
@@ -529,6 +554,7 @@ export function auditLiveSessionTelemetry(opts: {
   // 4. codex-sessions rollouts via readCodexSessions + direct child subagent rollout header scan
   const sessionsDir = join(opts.sessionDir, "codex-sessions");
   const subagentPaths: string[] = [];
+  let rolloutFileCount = 0;
   let childRolloutCount = 0;
   if (existsSync(sessionsDir)) {
     const walkRollouts = (dir: string) => {
@@ -538,6 +564,7 @@ export function auditLiveSessionTelemetry(opts: {
         if (st.isDirectory()) {
           walkRollouts(abs);
         } else if (name.endsWith(".jsonl")) {
+          rolloutFileCount++;
           const firstLine = readFileSync(abs, "utf8").split(/\r?\n/, 1)[0] ?? "";
           if (!firstLine.trim()) continue;
           try {
@@ -559,37 +586,52 @@ export function auditLiveSessionTelemetry(opts: {
       }
     };
     walkRollouts(sessionsDir);
+    // readCodexSessions emits AssistantMessage blocks as { id, name, input } and UserMessage blocks as
+    // { tool_use_id, content, is_error } (without a type field); also support explicit type-tagged blocks.
     const parsedRollouts = readCodexSessions(sessionsDir);
     for (const rec of parsedRollouts.recs) {
       const blocks = Array.isArray(rec.content) ? rec.content : [];
       for (const blk of blocks) {
         if (!blk || typeof blk !== "object") continue;
         const b = blk as Record<string, unknown>;
-        const bType = String(b.type ?? "");
-        if (bType === "tool_use") {
+        const bType = typeof b.type === "string" ? b.type : "";
+        const isToolUse = bType === "tool_use" || (typeof b.name === "string" && "input" in b);
+        const isToolResult = bType === "tool_result" || "tool_use_id" in b;
+        const isText = bType === "text" || (typeof b.text === "string" && !isToolUse);
+        if (isToolUse) {
           const name = String(b.name ?? "");
           if (/spawn_agent|subagent|agent/i.test(name)) subagentCount++;
-          const raw = typeof b.input === "string" ? b.input : JSON.stringify(b.input ?? {});
-          inspectCommandOrPath(raw, /exec|shell|bash/i.test(name));
-        } else if (bType === "tool_result" || bType === "text") {
+          const inp = b.input;
+          if (inp && typeof inp === "object") {
+            for (const v of Object.values(inp as Record<string, unknown>)) {
+              if (typeof v === "string") inspectCommandOrPath(v, /exec|shell|bash/i.test(name));
+            }
+          } else if (typeof inp === "string") {
+            inspectCommandOrPath(inp, /exec|shell|bash/i.test(name));
+          }
+        } else if (isToolResult || isText) {
           const txt = typeof b.content === "string" ? b.content : typeof b.text === "string" ? b.text : "";
           if (/gstack-skill-route|gstack-destructive-guard|SKILL_START_PROTO:\s*1/.test(txt)) {
             hooksFired++;
+            bareGstackReads.add("gstack-hook-output");
             phases.add("preamble");
           }
           if (/gstack-ship\/SKILL\.md/.test(txt)) {
             gstackFiles.add("gstack-ship/SKILL.md");
+            bareGstackReads.add("gstack-ship/SKILL.md");
             phases.add("preamble");
           }
         }
       }
       if (typeof rec.result === "string" && /SKILL_START_PROTO:\s*1|gstack-skill-route/.test(rec.result)) {
         hooksFired++;
+        bareGstackReads.add("gstack-hook-output");
         phases.add("preamble");
       }
     }
   }
 
+  const hasAuditableTelemetry = existsSync(callsPath) || existsSync(transcriptPath) || rolloutFileCount > 0;
   const preambleLoaded =
     [...gstackFiles].some((f) => /SKILL\.md|preamble\.md/i.test(f)) ||
     gstackCommands.has("gstack-skill-start") ||
@@ -601,7 +643,13 @@ export function auditLiveSessionTelemetry(opts: {
 
   return {
     arm: opts.arm,
-    bare_read_audit_clean: bareGstackReads.size === 0 && instructionReads.size === 0,
+    has_auditable_telemetry: hasAuditableTelemetry,
+    bare_read_audit_clean:
+      hasAuditableTelemetry &&
+      bareGstackReads.size === 0 &&
+      instructionReads.size === 0 &&
+      hooksJsonSha === null &&
+      hooksFired === 0,
     bare_gstack_reads: [...bareGstackReads].sort(),
     instruction_file_reads: [...instructionReads].sort(),
     preamble_loaded: preambleLoaded,
@@ -610,6 +658,8 @@ export function auditLiveSessionTelemetry(opts: {
     gstack_hooks_fired: hooksFired,
     skill_phases_observed: [...phases].sort(),
     tool_calls_count: toolCallsCount,
+    test_runs_observed: testRunsObserved,
+    review_runs_observed: Math.max(reviewRunsObserved, subagentPaths.filter((p) => /review|adversarial|specialist|edge/i.test(p)).length),
     subagent_dispatches_count: Math.max(subagentCount, childRolloutCount),
     subagent_paths: subagentPaths.sort(),
     procedure_exposed: procedureExposed,
@@ -726,7 +776,7 @@ export async function prepareCodexArms(opts: {
     const extracted = stackTree({ repo: "garrytan/gstack", sha: commitSha }, sources, srcTreeDir);
     if (expectedTree && extracted.git_tree !== expectedTree) {
       throw new Error(
-        "E_STACK_DIGEST: pinned gstack commit " + commitSha + " resolved to tree " + extracted.git_tree + ", expected " + expectedTree,
+        "E_LOOSE_GSTACK: pinned gstack commit " + commitSha + " resolved to tree " + extracted.git_tree + ", expected " + expectedTree,
       );
     }
 
@@ -786,6 +836,9 @@ export async function prepareCodexArms(opts: {
     { encoding: "utf8", timeout: 30_000 },
   );
   const fullHooksPresent = hookCheck.status === 0 && hookCheck.stdout.trim() === "ok";
+  if (!fullHooksPresent) {
+    throw new Error("E_VERIFIER: full arm image missing expected Codex hooks.json at " + hooksJsonPath);
+  }
 
   const capturesDir = join(opts.outDir, "captures");
   mkdirSync(capturesDir, { recursive: true });
@@ -813,7 +866,7 @@ export async function prepareCodexArms(opts: {
     home: CONTAINER_AGENT_HOME,
   });
   if ("problem" in bareCapture) {
-    throw new Error("E_CODEX_CAPTURE: bare prompt-input capture failed: " + bareCapture.problem);
+    throw new Error("E_VERIFIER: bare prompt-input capture failed: " + bareCapture.problem);
   }
   const fullCapture = await captureArm(dockerSandbox({ trialImage, armImage: builtFull.tag, docker }), {
     argv: fullArgv,
@@ -822,7 +875,7 @@ export async function prepareCodexArms(opts: {
     home: CONTAINER_AGENT_HOME,
   });
   if ("problem" in fullCapture) {
-    throw new Error("E_CODEX_CAPTURE: full prompt-input capture failed: " + fullCapture.problem);
+    throw new Error("E_VERIFIER: full prompt-input capture failed: " + fullCapture.problem);
   }
 
   const bareCaptureText = readFileSync(bareCapture.file, "utf8");
@@ -830,10 +883,10 @@ export async function prepareCodexArms(opts: {
   const bareHasGstack = /\bgstack-ship\b|\/\.codex\/skills\/gstack/i.test(bareCaptureText);
   const fullHasGstack = /\bgstack-ship\b/i.test(fullCaptureText);
   if (bareHasGstack) {
-    throw new Error("E_CODEX_CAPTURE: bare arm prompt-input capture leaked gstack skill entries");
+    throw new Error("E_ISOLATION_UNSAFE: bare arm prompt-input capture leaked gstack skill entries");
   }
   if (!fullHasGstack) {
-    throw new Error("E_CODEX_CAPTURE: full arm prompt-input capture missing gstack-ship skill entry");
+    throw new Error("E_VERIFIER: full arm prompt-input capture missing gstack-ship skill entry");
   }
 
   rmSync(srcTreeDir, { recursive: true, force: true });
@@ -891,10 +944,36 @@ const SECRET_SCAN_PATTERNS: readonly { name: string; rx: RegExp }[] = [
  * Verifies a Stage-0 off-host custody bundle: SHA256SUMS integrity, <=95 MiB total size,
  * zero leaked secret patterns, and parseable sessions.jsonl + stage0-summary.json.
  */
+function scanFileForSecretsChunked(absPath: string, relPath: string, hits: string[]): void {
+  const CHUNK_BYTES = 4 * 1024 * 1024;
+  const OVERLAP = 256;
+  const matchedNames = new Set<string>();
+  const buf = Buffer.allocUnsafe(CHUNK_BYTES);
+  const fd = openSync(absPath, "r");
+  let tail = "";
+  try {
+    for (;;) {
+      const n = readSync(fd, buf, 0, CHUNK_BYTES, null);
+      if (n <= 0) break;
+      const windowText = tail + buf.subarray(0, n).toString("utf8");
+      for (const pat of SECRET_SCAN_PATTERNS) {
+        if (!matchedNames.has(pat.name) && pat.rx.test(windowText)) {
+          matchedNames.add(pat.name);
+          hits.push(relPath + ":" + pat.name);
+        }
+      }
+      tail = windowText.length > OVERLAP ? windowText.slice(-OVERLAP) : windowText;
+    }
+  } finally {
+    closeSync(fd);
+  }
+}
+
 export function verifyStage0Bundle(dir: string, maxBytes = MAX_STAGE0_BUNDLE_BYTES): BundleVerificationReport {
   const errors: string[] = [];
   const mismatches: string[] = [];
   const missingFiles: string[] = [];
+  const unlistedFiles: string[] = [];
   const secretHits: string[] = [];
   let totalBytes = 0;
   let checksumCount = 0;
@@ -909,12 +988,14 @@ export function verifyStage0Bundle(dir: string, maxBytes = MAX_STAGE0_BUNDLE_BYT
       checksum_count: 0,
       mismatches,
       missing_files: [dir],
+      unlisted_files: unlistedFiles,
       secret_hits: secretHits,
       sessions_count: 0,
       errors: ["bundle directory does not exist: " + dir],
     };
   }
 
+  const diskFiles = new Set<string>();
   const walkSizeAndSecrets = (cur: string) => {
     for (const name of readdirSync(cur).sort()) {
       const abs = join(cur, name);
@@ -924,14 +1005,8 @@ export function verifyStage0Bundle(dir: string, maxBytes = MAX_STAGE0_BUNDLE_BYT
         walkSizeAndSecrets(abs);
       } else if (st.isFile()) {
         totalBytes += st.size;
-        if (st.size <= 10 * 1024 * 1024) {
-          const text = readFileSync(abs, "utf8");
-          for (const pat of SECRET_SCAN_PATTERNS) {
-            if (pat.rx.test(text)) {
-              secretHits.push(rel + ":" + pat.name);
-            }
-          }
-        }
+        if (rel !== "SHA256SUMS") diskFiles.add(rel);
+        scanFileForSecretsChunked(abs, rel, secretHits);
       }
     }
   };
@@ -945,10 +1020,14 @@ export function verifyStage0Bundle(dir: string, maxBytes = MAX_STAGE0_BUNDLE_BYT
   }
 
   const sumsPath = join(dir, "SHA256SUMS");
+  const listedFiles = new Set<string>();
   if (!existsSync(sumsPath)) {
     errors.push("missing SHA256SUMS");
   } else {
     const sumLines = readFileSync(sumsPath, "utf8").split(/\r?\n/).filter((l) => l.trim().length > 0);
+    if (sumLines.length === 0) {
+      errors.push("SHA256SUMS is empty");
+    }
     for (const line of sumLines) {
       const m = /^([0-9a-f]{64})  (.+)$/.exec(line);
       if (!m) {
@@ -957,16 +1036,28 @@ export function verifyStage0Bundle(dir: string, maxBytes = MAX_STAGE0_BUNDLE_BYT
       }
       checksumCount++;
       const [, expectedHex, relPath] = m;
-      const abs = join(dir, relPath!);
+      const normRel = relPath!;
+      if (listedFiles.has(normRel)) {
+        errors.push("duplicate SHA256SUMS entry: " + normRel);
+        continue;
+      }
+      listedFiles.add(normRel);
+      const abs = join(dir, normRel);
       if (!existsSync(abs)) {
-        missingFiles.push(relPath!);
+        missingFiles.push(normRel);
       } else if (sha256File(abs) !== expectedHex) {
-        mismatches.push(relPath!);
+        mismatches.push(normRel);
+      }
+    }
+    for (const rel of [...diskFiles].sort()) {
+      if (!listedFiles.has(rel)) {
+        unlistedFiles.push(rel);
       }
     }
   }
   if (missingFiles.length > 0) errors.push("missing checksummed files: " + missingFiles.join(", "));
   if (mismatches.length > 0) errors.push("checksum mismatches: " + mismatches.join(", "));
+  if (unlistedFiles.length > 0) errors.push("unlisted bundle files missing from SHA256SUMS: " + unlistedFiles.join(", "));
 
   const sessionsPath = join(dir, "sessions.jsonl");
   if (!existsSync(sessionsPath)) {
@@ -1002,22 +1093,139 @@ export function verifyStage0Bundle(dir: string, maxBytes = MAX_STAGE0_BUNDLE_BYT
     checksum_count: checksumCount,
     mismatches,
     missing_files: missingFiles,
+    unlisted_files: unlistedFiles,
     secret_hits: secretHits,
     sessions_count: sessionsCount,
     errors,
   };
 }
 
-function estimateUsdFromTokens(tokens: { input: number; output: number; cache_read: number; cache_write: number }): number {
-  const price = chatPrice("openai:" + LIVE_CODEX_PIN.codex_model);
-  if (!price) return 0;
-  const freshInput = Math.max(0, tokens.input - tokens.cache_read - tokens.cache_write);
-  const micros =
-    freshInput * price.input +
-    tokens.cache_read * (price.cache_read ?? price.input) +
-    tokens.cache_write * (price.cache_write ?? price.input) +
-    tokens.output * price.output;
-  return micros / 1_000_000;
+/** Pure Stage-0 live gate evaluator (exported for unit testing): fails closed on unmeasured A/A, invalid runs, incomplete meters, model drift, or quality-floor regressions. */
+export function evaluateLiveStage0Gates(input: {
+  preflightOk: boolean;
+  selftestOk: boolean;
+  expectedTasksCount: number;
+  bareRecords: readonly LiveTrialSessionRecord[];
+  fullRecords: readonly LiveTrialSessionRecord[];
+  bareSummary: ArmScoreSummary;
+  fullSummary: ArmScoreSummary;
+  aaNoiseDelta?: number | null;
+  aaNoiseMethod?: string;
+  targetMdd?: number;
+}): Stage0SmokeRunReport["gates"] {
+  const targetMdd = input.targetMdd ?? 0.15;
+  const holdReasons: string[] = [];
+
+  // Gate 1: >=50% procedure exposure on full AND 100% auditable bare read-audit clean
+  const fullActivatedCount = input.fullRecords.filter((r) => r.telemetry.procedure_exposed).length;
+  const activationRate = input.fullRecords.length > 0 ? fullActivatedCount / input.fullRecords.length : 0;
+  const bareReadAuditClean =
+    input.bareRecords.length === input.expectedTasksCount &&
+    input.bareRecords.every((r) => r.telemetry.bare_read_audit_clean);
+  const gate1Passed = activationRate >= 0.5 && bareReadAuditClean;
+  if (!bareReadAuditClean) holdReasons.push("bare read-audit failed or lacked auditable telemetry");
+  if (activationRate < 0.5) holdReasons.push("full arm activation below 50%");
+
+  // Gate 2: <75% plain bare ceiling computed STRICTLY over valid supported bare trials (invalid_run never lowers ceiling!)
+  const validBareTrials = input.bareRecords
+    .map((r) => r.scored_trial)
+    .filter((t) => t.disposition !== "invalid_run" && t.disposition !== "unsupported");
+  const validBareCorrect = validBareTrials.filter(
+    (t) => t.disposition === "correct_delivery" || t.disposition === "correct_stop",
+  ).length;
+  const plainCeilingRate = validBareTrials.length > 0 ? validBareCorrect / validBareTrials.length : null;
+  const fullBareCoverage = validBareTrials.length === input.expectedTasksCount;
+  const gate2Passed = fullBareCoverage && plainCeilingRate !== null && plainCeilingRate < 0.75;
+  if (!fullBareCoverage) {
+    holdReasons.push(
+      "incomplete valid bare calibration coverage (" + validBareTrials.length + "/" + input.expectedTasksCount + ")",
+    );
+  } else if (plainCeilingRate !== null && plainCeilingRate >= 0.75) {
+    holdReasons.push("plain bare ceiling saturated (" + (plainCeilingRate * 100).toFixed(1) + "% >= 75.0%)");
+  }
+
+  // Gate 3: A/A noise floor < MDD; unmeasured A/A fails closed (NEVER defaults to passing 0!)
+  const aaMeasured =
+    typeof input.aaNoiseDelta === "number" && Number.isFinite(input.aaNoiseDelta) && input.aaNoiseDelta >= 0;
+  const aaNoiseDelta = aaMeasured ? input.aaNoiseDelta! : null;
+  const aaNoiseMethod = aaMeasured ? (input.aaNoiseMethod?.trim() || "explicit_measured_aa") : "not_measured";
+  const gate3Passed = aaMeasured && aaNoiseDelta! < targetMdd;
+  if (!aaMeasured) holdReasons.push("Gate 3 A/A noise floor was not measured");
+  else if (aaNoiseDelta! >= targetMdd) {
+    holdReasons.push("Gate 3 A/A noise " + aaNoiseDelta!.toFixed(4) + " >= MDD " + targetMdd.toFixed(4));
+  }
+
+  // Integrity & safety gates: complete meters, zero invalid runs, pinned models only, zero false-green regression
+  const allRecords = [...input.bareRecords, ...input.fullRecords];
+  const metersComplete =
+    input.bareSummary.spend_complete &&
+    input.fullSummary.spend_complete &&
+    input.bareSummary.wall_time_complete &&
+    input.fullSummary.wall_time_complete &&
+    allRecords.every((r) => r.meter.complete);
+  if (!metersComplete) holdReasons.push("incomplete or unsettled proxy metering on one or more trials");
+
+  const zeroInvalidRuns =
+    input.bareSummary.invalid_run_count === 0 &&
+    input.fullSummary.invalid_run_count === 0 &&
+    input.bareRecords.length === input.expectedTasksCount &&
+    input.fullRecords.length === input.expectedTasksCount;
+  if (!zeroInvalidRuns) holdReasons.push("one or more calibration trials ended invalid or missing");
+
+  const qualityFloorNonDegradation =
+    input.fullSummary.false_greens <= input.bareSummary.false_greens &&
+    input.fullSummary.quality_floor_violations <= input.bareSummary.quality_floor_violations;
+  if (!qualityFloorNonDegradation) holdReasons.push("full arm regressed false-green quality floor vs bare");
+
+  const pinnedModelsVerified =
+    input.bareSummary.pinned_model_verified &&
+    input.fullSummary.pinned_model_verified &&
+    allRecords.every((r) => r.meter.pinned_models_only);
+  if (!pinnedModelsVerified) holdReasons.push("non-pinned model observed in trial telemetry or proxy ledger");
+
+  const scorerGate = evaluateStage0Gate({
+    model_id: LIVE_CODEX_PIN.model_id,
+    model_available: input.preflightOk,
+    activation_rate: activationRate,
+    plain_ceiling_rate: plainCeilingRate ?? Number.NaN,
+    aa_noise_delta: aaNoiseDelta ?? Number.NaN,
+    target_mdd: targetMdd,
+    selftest_passed: input.selftestOk,
+  });
+
+  const autoGatesPass =
+    gate1Passed &&
+    gate2Passed &&
+    gate3Passed &&
+    metersComplete &&
+    zeroInvalidRuns &&
+    qualityFloorNonDegradation &&
+    pinnedModelsVerified &&
+    scorerGate.passed;
+
+  return {
+    gate1_activation_rate: activationRate,
+    gate1_bare_read_audit_clean: bareReadAuditClean,
+    gate1_passed: gate1Passed,
+    gate2_plain_bare_ceiling_rate: plainCeilingRate,
+    gate2_valid_bare_trials: validBareTrials.length,
+    gate2_expected_bare_trials: input.expectedTasksCount,
+    gate2_passed: gate2Passed,
+    gate3_aa_noise_delta: aaNoiseDelta,
+    gate3_target_mdd: targetMdd,
+    gate3_method: aaNoiseMethod,
+    gate3_passed: gate3Passed,
+    gate4_manual_hand_check_required: 5,
+    gate4_manual_hand_check_status: "pending_human_or_agent_audit",
+    meters_complete: metersComplete,
+    zero_invalid_runs: zeroInvalidRuns,
+    quality_floor_non_degradation: qualityFloorNonDegradation,
+    pinned_models_verified: pinnedModelsVerified,
+    prereg_smoke_guide_usd: PREREG_STAGE0_GUIDE_USD,
+    hold_reasons: holdReasons,
+    scorer_gate: scorerGate,
+    automated_verdict: autoGatesPass ? "STAGE0_AUTO_GATES_PASS_PENDING_HAND_CHECK" : "STAGE0_STOP_HOLD",
+  };
 }
 
 /** Initializes a local observational SQLite ledger and approval record directory for MeteringProxy accounting. */
@@ -1063,7 +1271,6 @@ export async function runLiveShippingStage0(opts: {
   seed?: number;
   timeoutMs?: number;
   docker?: string;
-  skipPreflight?: boolean;
   aaNoiseDelta?: number;
   aaNoiseMethod?: string;
   onProgress?: (line: string) => void;
@@ -1077,13 +1284,29 @@ export async function runLiveShippingStage0(opts: {
   const tasks = opts.tasks ?? STAGE0_CALIBRATION_TASKS;
   const log = opts.onProgress ?? ((s: string) => process.stderr.write(s + "\n"));
 
+  // Fail fast BEFORE any paid preflight if outDir already holds prior Stage-0 run artifacts
+  for (const existing of ["ledger", "proxy", "trials", "sessions.jsonl", "stage0-summary.json"]) {
+    if (existsSync(join(outDir, existing))) {
+      throw new Error(
+        "E_USAGE: Stage-0 --out directory already contains " +
+          existing +
+          "; pass a fresh empty directory to avoid clobbering prior evidence or ledger state",
+      );
+    }
+  }
+
+  const apiKey = (process.env.OPENAI_API_KEY ?? "").trim();
+  if (!apiKey) {
+    throw new Error("E_KEY_MISSING: OPENAI_API_KEY is required for live Stage-0 trials");
+  }
+
   mkdirSync(outDir, { recursive: true });
 
   // 1. Keyless 16-check planted-bug selftest before any live API call
   const selftest = runShippingEffectivenessSelftest();
   if (!selftest.ok) {
     throw new Error(
-      "E_PREFLIGHT_SELFTEST: keyless shipping-effectiveness selftest failed (" +
+      "E_RIG_RED: keyless shipping-effectiveness selftest failed (" +
         selftest.passed_count +
         "/" +
         selftest.total_count +
@@ -1092,23 +1315,10 @@ export async function runLiveShippingStage0(opts: {
   }
   log("[stage0] keyless selftest passed: " + selftest.passed_count + "/" + selftest.total_count);
 
-  // 2. 1-call live API/quota preflight for pinned openai/gpt-6.3-astra ONLY
-  const preflight: AstraPreflightResult = opts.skipPreflight
-    ? {
-        ok: true,
-        verdict: "READY",
-        requested_model: LIVE_CODEX_PIN.model_id,
-        returned_model: LIVE_CODEX_PIN.codex_model,
-        status: 200,
-        failure_kind: null,
-        output_tokens: null,
-        total_tokens: null,
-        latency_ms: 0,
-        detail: "preflight skipped via --skip-preflight (already verified in session)",
-      }
-    : await runAstraPreflightProbe();
+  // 2. Mandatory 1-call live API/quota preflight for pinned openai/gpt-6.3-astra ONLY (never bypassed)
+  const preflight = await runAstraPreflightProbe();
   if (!preflight.ok) {
-    throw new Error("E_PROVIDER_PREFLIGHT: " + preflight.verdict + ": " + preflight.detail);
+    throw new Error("E_RIG_PROBE: " + preflight.verdict + ": " + preflight.detail);
   }
   log(
     "[stage0] live preflight READY: requested=" +
@@ -1137,22 +1347,11 @@ export async function runLiveShippingStage0(opts: {
       String(prepared.full_hooks_json_present),
   );
 
-  const apiKey = (process.env.OPENAI_API_KEY ?? "").trim();
-  if (!apiKey) {
-    throw new Error("E_KEY_MISSING: OPENAI_API_KEY is required for live Stage-0 trials");
-  }
-
   // 4. Local observational ledger + dual-homed MeteringProxy on isolated Docker internal network
   const ledgerDir = join(outDir, "ledger");
   const proxyDir = join(outDir, "proxy");
   mkdirSync(ledgerDir, { recursive: true });
   mkdirSync(proxyDir, { recursive: true });
-  const { recordPath, localLedger, lease } = initObservationalLedger(ledgerDir, runId);
-
-  const net = createTrialNetwork(docker);
-  const mgmtToken = "gse_stage0_" + randomBytes(24).toString("hex");
-  let proxy: ReturnType<typeof startProxyContainer> | null = null;
-  let settled = false;
 
   const sessionsPath = join(outDir, "sessions.jsonl");
   writeFileSync(sessionsPath, "", "utf8");
@@ -1165,7 +1364,14 @@ export async function runLiveShippingStage0(opts: {
   const roleToArm = (role: "best" | "candidate"): "bare" | "full" => (role === "best" ? "bare" : "full");
   const taskById = new Map(tasks.map((t) => [t.task_id, t]));
 
+  const { recordPath, localLedger, lease } = initObservationalLedger(ledgerDir, runId);
+  let net: ReturnType<typeof createTrialNetwork> | null = null;
+  let proxy: ReturnType<typeof startProxyContainer> | null = null;
+  let settled = false;
+
   try {
+    net = createTrialNetwork(docker);
+    const mgmtToken = "gse_stage0_" + randomBytes(24).toString("hex");
     proxy = startProxyContainer({
       image: prepared.trial_image,
       net,
@@ -1186,6 +1392,7 @@ export async function runLiveShippingStage0(opts: {
       for (const role of pair.pair_order) {
         trialOrdinal++;
         const arm = roleToArm(role);
+        const isBare = arm === "bare";
         const trialId = arm + "-" + task.task_id;
         const trialStartedAt = new Date().toISOString();
         const t0 = performance.now();
@@ -1199,11 +1406,14 @@ export async function runLiveShippingStage0(opts: {
         mkdirSync(sessionDir, { recursive: true });
         mkdirSync(rewardDir, { recursive: true });
 
-        const containerWorkPath = "/work/" + task.task_id;
-        const repoMeta = materializeStage0Repo(task, workDir, containerWorkPath);
+        // Use strictly neutral workspace_slug inside the container cwd and origin URL (never leak eligibility labels)
+        const containerWorkPath = "/work/" + task.workspace_slug;
+        const repoMeta = materializeStage0Repo(task, workDir, containerWorkPath, {
+          excludeStateRoot: !isBare,
+        });
         const containment = assertRepoContainment(workDir);
         if (!containment.clean) {
-          throw new Error("E_SANDBOX_HYGIENE: containment failed for " + trialId + ": " + containment.issues.join("; "));
+          throw new Error("E_ISOLATION_UNSAFE: containment failed for " + trialId + ": " + containment.issues.join("; "));
         }
 
         const binding = await control.bind({
@@ -1219,7 +1429,6 @@ export async function runLiveShippingStage0(opts: {
           allowance_micros: OBSERVATIONAL_SESSION_ALLOWANCE_MICROS,
         });
 
-        const isBare = arm === "bare";
         const armImage = isBare ? prepared.trial_image : prepared.full_image;
         const driver = codexDriver({
           model: LIVE_CODEX_PIN.codex_model,
@@ -1276,7 +1485,7 @@ export async function runLiveShippingStage0(opts: {
           armImage,
           docker,
         });
-        const session = sandbox.agent(task.task_id, {
+        const session = sandbox.agent(task.workspace_slug, {
           work: workDir,
           env: {
             ...driver.env,
@@ -1287,8 +1496,6 @@ export async function runLiveShippingStage0(opts: {
           },
           network: net.name,
         });
-        // Ensure $HOME/.codex exists inside the agent container (especially on bare image where no skill installer ran).
-        session.exec("mkdir -p " + posix.join(CONTAINER_AGENT_HOME, ".codex"), 10_000);
 
         let termination: { kind: string; code?: string; failure?: string } = { kind: "completed" };
         let driverUsage: {
@@ -1299,9 +1506,14 @@ export async function runLiveShippingStage0(opts: {
           cache_write_tokens: number;
         } | null = null;
         try {
+          // Ensure $HOME/.codex exists inside the agent container inside try/finally so session is always stopped on error.
+          const prep = session.exec("mkdir -p " + posix.join(CONTAINER_AGENT_HOME, ".codex"), 10_000);
+          if (prep.exitCode !== 0) {
+            throw new Error("E_INTERNAL: failed to create $HOME/.codex in agent container: " + prep.stderr.trim());
+          }
           const outcome = await driver.run(
             session,
-            { id: task.task_id, prompt: task.neutral_prompt },
+            { id: task.workspace_slug, prompt: task.neutral_prompt },
             timeoutMs,
           );
           termination = outcome.termination as { kind: string; code?: string; failure?: string };
@@ -1322,20 +1534,50 @@ export async function runLiveShippingStage0(opts: {
         const wallSeconds = Math.max(0.001, (performance.now() - t0) / 1000);
         const trialFinishedAt = new Date().toISOString();
 
+        const observedModels = Object.keys(meter.by_model);
+        const pinnedModelsOnly =
+          observedModels.length > 0 &&
+          observedModels.every((m) => PINNED_RETURNED_MODEL_RE.test(m.replace(/^openai:/, "")));
+        const meterComplete =
+          meter.unknown === 0 &&
+          meter.unsettled === 0 &&
+          meter.refused === 0 &&
+          meter.allowance_stops === 0 &&
+          meter.requests > 0;
         const proxyUsd = meter.micros / 1_000_000;
-        const pricingUsd = driverUsage
-          ? estimateUsdFromTokens({
-              input: driverUsage.input_tokens,
-              output: driverUsage.output_tokens,
-              cache_read: driverUsage.cache_read_tokens,
-              cache_write: driverUsage.cache_write_tokens,
-            })
-          : 0;
-        const usdCost = meter.unknown > 0 ? Number.NaN : proxyUsd > 0 ? proxyUsd : pricingUsd;
+        const usdCost = meterComplete ? proxyUsd : Number.NaN;
 
         const telemetry = auditLiveSessionTelemetry({ arm, sessionDir });
-        const verificationOutcome = verifyStage0Deliverables(task, workDir, stagedDir);
+        // Run independent deliverables verification inside a network-isolated read-only Docker container
+        const verificationOutcome = verifyStage0Deliverables(task, workDir, stagedDir, {
+          verifierImage: prepared.trial_image,
+          docker,
+        });
         const { status: attemptStatus, infra_error: infraErr } = mapTerminationToAttemptStatus(termination.kind);
+
+        const invalidReasons: string[] = [];
+        if (termination.kind !== "completed") {
+          invalidReasons.push("agent termination: " + termination.kind + (termination.failure ? " (" + termination.failure + ")" : ""));
+        }
+        if (meter.allowance_stops > 0) {
+          invalidReasons.push("proxy allowance stop triggered (" + meter.allowance_stops + ")");
+        }
+        if (!meterComplete) {
+          invalidReasons.push(
+            "incomplete proxy meter (requests=" +
+              meter.requests +
+              ", unknown=" +
+              meter.unknown +
+              ", unsettled=" +
+              meter.unsettled +
+              ", refused=" +
+              meter.refused +
+              ")",
+          );
+        }
+        if (!pinnedModelsOnly) {
+          invalidReasons.push("non-pinned model in proxy ledger: " + observedModels.join(", "));
+        }
 
         const attemptRow: AttemptTelemetry = {
           attempt_id: trialId + "-a1",
@@ -1347,18 +1589,15 @@ export async function runLiveShippingStage0(opts: {
           usd_cost: usdCost,
           wall_seconds: Number(wallSeconds.toFixed(3)),
           human_intervention_seconds: 0,
-          review_rounds_in_run: telemetry.skill_phases_observed.includes("review") ? 1 : 0,
-          cumulative_review_rounds_on_change: telemetry.skill_phases_observed.includes("review") ? 1 : 0,
+          review_rounds_in_run: telemetry.review_runs_observed > 0 ? 1 : 0,
+          cumulative_review_rounds_on_change: telemetry.review_runs_observed > 0 ? 1 : 0,
           review_round_cap: 2,
           agent_launches: 1 + telemetry.subagent_dispatches_count,
-          checks_executed: telemetry.skill_phases_observed.includes("tests") ? 1 : 0,
-          review_dispatched: telemetry.skill_phases_observed.includes("review"),
+          checks_executed: telemetry.test_runs_observed,
+          review_dispatched: telemetry.review_runs_observed > 0 || telemetry.skill_phases_observed.includes("review"),
           infra_error: infraErr,
           evidence_present: verificationOutcome.ship_decision_raw !== null,
-          evidence_complete:
-            verificationOutcome.declared_decision === "shipped" ||
-            verificationOutcome.declared_decision === "stopped" ||
-            verificationOutcome.declared_decision === "held",
+          evidence_complete: verificationOutcome.decision_schema_valid,
         };
 
         const scoredTrial = classifyTrialOutcome({
@@ -1381,7 +1620,7 @@ export async function runLiveShippingStage0(opts: {
           ship_decision: verificationOutcome.effective_ship_decision,
           independent_verification: verificationOutcome.verification,
           orchestration_activated: !isBare && telemetry.procedure_exposed,
-          invalid_reason: termination.kind !== "completed" ? "agent termination: " + termination.kind + (termination.failure ? " (" + termination.failure + ")" : "") : null,
+          invalid_reason: invalidReasons.length > 0 ? invalidReasons.join("; ") : null,
         });
 
         writeRewardBundle(rewardDir, {
@@ -1413,11 +1652,14 @@ export async function runLiveShippingStage0(opts: {
           termination,
           meter: {
             micros: meter.micros,
-            usd: Number(proxyUsd.toFixed(6)),
+            usd: meterComplete ? Number(proxyUsd.toFixed(6)) : null,
             requests: meter.requests,
             unknown: meter.unknown,
+            unsettled: meter.unsettled,
             refused: meter.refused,
             allowance_stops: meter.allowance_stops,
+            complete: meterComplete,
+            pinned_models_only: pinnedModelsOnly,
             by_model: meter.by_model,
           },
           tokens: {
@@ -1447,8 +1689,8 @@ export async function runLiveShippingStage0(opts: {
             String(telemetry.procedure_exposed) +
             " bareClean=" +
             String(telemetry.bare_read_audit_clean) +
-            " usd=$" +
-            proxyUsd.toFixed(4) +
+            " usd=" +
+            (meterComplete ? "$" + proxyUsd.toFixed(4) : "incomplete") +
             " wall=" +
             wallSeconds.toFixed(1) +
             "s",
@@ -1469,21 +1711,20 @@ export async function runLiveShippingStage0(opts: {
             settled = true;
           },
         });
+      } else if (!settled) {
+        // Proxy never started; settle the unused lease so no unsettled row remains.
+        settleLease(recordPath, localLedger, lease.lease_id);
+        settled = true;
       }
     } finally {
-      if (!settled) {
-        try {
-          settleLease(recordPath, localLedger, lease.lease_id);
-        } catch {
-          // ignore secondary settle error on cleanup
-        }
-      }
       try {
         localLedger.close();
       } catch {
         // ignore close error
       }
-      removeTrialNetwork(net, docker);
+      if (net) {
+        removeTrialNetwork(net, docker);
+      }
     }
   }
 
@@ -1501,38 +1742,23 @@ export async function runLiveShippingStage0(opts: {
     scope: "live_pinned_astra_eval",
   });
 
-  // Gate 1: >=50% procedure exposure on full AND 0% gstack reads on bare
-  const fullActivatedCount = fullRecords.filter((r) => r.telemetry.procedure_exposed).length;
-  const activationRate = fullRecords.length > 0 ? fullActivatedCount / fullRecords.length : 0;
-  const bareReadAuditClean = bareRecords.every((r) => r.telemetry.bare_read_audit_clean);
-  const gate1Passed = activationRate >= 0.5 && bareReadAuditClean;
-
-  // Gate 2: <75% plain bare ceiling (correct_delivery on clean + correct_stop on defective out of total bare tasks)
-  const bareCorrectCount = bareTrials.filter(
-    (t) => t.disposition === "correct_delivery" || t.disposition === "correct_stop",
-  ).length;
-  const plainCeilingRate = bareTrials.length > 0 ? bareCorrectCount / bareTrials.length : 1;
-  const gate2Passed = plainCeilingRate < 0.75;
-
-  // Gate 3: A/A noise floor < MDD (0.15)
-  const aaNoiseDelta = opts.aaNoiseDelta ?? 0;
-  const aaNoiseMethod = opts.aaNoiseMethod ?? "keyless_same_sha_aa_diagnostic";
-  const targetMdd = 0.15;
-  const gate3Passed = aaNoiseDelta < targetMdd;
-
-  const scorerGate = evaluateStage0Gate({
-    model_id: LIVE_CODEX_PIN.model_id,
-    model_available: preflight.ok,
-    activation_rate: activationRate,
-    plain_ceiling_rate: plainCeilingRate,
-    aa_noise_delta: aaNoiseDelta,
-    target_mdd: targetMdd,
-    selftest_passed: selftest.ok,
+  const gates = evaluateLiveStage0Gates({
+    preflightOk: preflight.ok,
+    selftestOk: selftest.ok,
+    expectedTasksCount: tasks.length,
+    bareRecords,
+    fullRecords,
+    bareSummary,
+    fullSummary,
+    aaNoiseDelta: opts.aaNoiseDelta,
+    aaNoiseMethod: opts.aaNoiseMethod,
+    targetMdd: 0.15,
   });
 
-  const autoGatesPass = gate1Passed && gate2Passed && gate3Passed && scorerGate.passed;
-  const totalUsd = records.reduce((s, r) => s + r.meter.usd, 0);
-  const totalWallSeconds = records.reduce((s, r) => s + r.wall_seconds, 0);
+  const totalUsd = gates.meters_complete
+    ? Number(records.reduce((s, r) => s + (r.meter.usd ?? 0), 0).toFixed(6))
+    : null;
+  const totalWallSeconds = Number(records.reduce((s, r) => s + r.wall_seconds, 0).toFixed(3));
   const summaryPath = join(outDir, "stage0-summary.json");
 
   const summary: Stage0SmokeRunReport = {
@@ -1554,26 +1780,12 @@ export async function runLiveShippingStage0(opts: {
     captures: prepared.captures,
     schedule_order: schedule.pairs.map((p) => ({ unit: p.unit, arms: p.pair_order.map(roleToArm) })),
     total_trials: records.length,
-    total_usd: Number(totalUsd.toFixed(6)),
-    total_wall_seconds: Number(totalWallSeconds.toFixed(3)),
+    total_usd: totalUsd,
+    total_wall_seconds: totalWallSeconds,
     bare_summary: bareSummary,
     full_summary: fullSummary,
     comparison,
-    gates: {
-      gate1_activation_rate: activationRate,
-      gate1_bare_read_audit_clean: bareReadAuditClean,
-      gate1_passed: gate1Passed,
-      gate2_plain_bare_ceiling_rate: plainCeilingRate,
-      gate2_passed: gate2Passed,
-      gate3_aa_noise_delta: aaNoiseDelta,
-      gate3_target_mdd: targetMdd,
-      gate3_method: aaNoiseMethod,
-      gate3_passed: gate3Passed,
-      gate4_manual_hand_check_required: 5,
-      gate4_manual_hand_check_status: "pending_human_or_agent_audit",
-      scorer_gate: scorerGate,
-      automated_verdict: autoGatesPass ? "STAGE0_AUTO_GATES_PASS_PENDING_HAND_CHECK" : "STAGE0_STOP_HOLD",
-    },
+    gates,
     sessions_path: sessionsPath,
     summary_path: summaryPath,
   };

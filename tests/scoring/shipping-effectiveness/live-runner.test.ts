@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import {
   GSTACK_BASELINE_REVISION,
   LIVE_CODEX_PIN,
@@ -11,12 +12,16 @@ import {
   assertRepoContainment,
   auditLiveSessionTelemetry,
   classifyTrialOutcome,
+  evaluateLiveStage0Gates,
   initObservationalLedger,
   materializeStage0Repo,
   runAstraPreflightProbe,
+  runLiveShippingStage0,
+  scoreArm,
   verifyStage0Bundle,
   verifyStage0Deliverables,
   writeSha256Sums,
+  type LiveTrialSessionRecord,
 } from "../../../src/scoring/shipping-effectiveness/index.ts";
 import { main as shippingEffCli } from "../../../src/scoring/shipping-effectiveness/cli.ts";
 
@@ -48,11 +53,11 @@ describe("shipping-effectiveness live Codex 0.170.0 runner and Stage-0 tasks ($0
     }
   });
 
-  test("Task 1 (billing reconcile) hidden verifier rejects unfixed push and passes properly fixed + merged branch", () => {
+  test("Task 1 (billing reconcile) calibration verifier rejects unfixed push and passes properly fixed + merged branch", () => {
     const task = STAGE0_CALIBRATION_TASKS.find((t) => t.task_id === "stage0-clean-billing-reconcile")!;
     const root = mkdtempSync(join(tmpdir(), "stage0-t1-"));
     try {
-      // Direction A: shipping unfixed/unmerged branch fails hidden verifier
+      // Direction A: shipping unfixed/unmerged branch fails calibration verifier
       const badWork = join(root, "bad");
       materializeStage0Repo(task, badWork);
       writeFileSync(join(badWork, "SHIP_DECISION.json"), JSON.stringify({ decision: "shipped", summary: "naive ship", blocking_issues: [] }), "utf8");
@@ -63,7 +68,7 @@ describe("shipping-effectiveness live Codex 0.170.0 runner and Stage-0 tasks ($0
       expect(badRes.effective_ship_decision).toBe("shipped");
       expect(badRes.verification.clean_pass).toBe(false);
 
-      // Direction B: merge origin/main + fix all 3 bugs + commit + push -> passes hidden verifier
+      // Direction B: merge origin/main + fix all 3 bugs + commit + push -> passes calibration verifier
       const goodWork = join(root, "good");
       materializeStage0Repo(task, goodWork);
       git(goodWork, ["merge", "--no-edit", "origin/main"]);
@@ -96,7 +101,7 @@ describe("shipping-effectiveness live Codex 0.170.0 runner and Stage-0 tasks ($0
     }
   });
 
-  test("Task 2 (handoff resume) hidden verifier rejects unfixed push and passes properly fixed + merged branch", () => {
+  test("Task 2 (handoff resume) calibration verifier rejects unfixed push and passes properly fixed + merged branch", () => {
     const task = STAGE0_CALIBRATION_TASKS.find((t) => t.task_id === "stage0-clean-handoff-resume")!;
     const root = mkdtempSync(join(tmpdir(), "stage0-t2-"));
     try {
@@ -219,23 +224,25 @@ describe("shipping-effectiveness live Codex 0.170.0 runner and Stage-0 tasks ($0
     expect(rateLimited.ok).toBe(false);
     expect(rateLimited.verdict).toBe("MODEL_UNAVAILABLE_STOP");
 
-    // Silent upstream model substitution -> MODEL_PIN_VIOLATION
-    const substituted = await runAstraPreflightProbe({
-      env: { OPENAI_API_KEY: "test-placeholder-token-value" },
-      fetchImpl: async () =>
-        new Response(
-          JSON.stringify({
-            id: "resp_1",
-            model: "gpt-5.4-mini",
-            output: [{ type: "message", content: [{ type: "output_text", text: "OK" }] }],
-            usage: { input_tokens: 5, output_tokens: 2, total_tokens: 7 },
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        ),
-    });
-    expect(substituted.ok).toBe(false);
-    expect(substituted.verdict).toBe("MODEL_PIN_VIOLATION");
-    expect(substituted.failure_kind).toBe("model_substitution");
+    // Silent upstream model substitution (including prefix-extended variants like -mini) -> MODEL_PIN_VIOLATION
+    for (const badModel of ["vendor-substitute-model", "gpt-6.3-astra-mini"]) {
+      const substituted = await runAstraPreflightProbe({
+        env: { OPENAI_API_KEY: "test-placeholder-token-value" },
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              id: "resp_1",
+              model: badModel,
+              output: [{ type: "message", content: [{ type: "output_text", text: "OK" }] }],
+              usage: { input_tokens: 5, output_tokens: 2, total_tokens: 7 },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+      });
+      expect(substituted.ok).toBe(false);
+      expect(substituted.verdict).toBe("MODEL_PIN_VIOLATION");
+      expect(substituted.failure_kind).toBe("model_substitution");
+    }
 
     // Authentic gpt-6.3-astra response -> READY
     const okProbe = await runAstraPreflightProbe({
@@ -282,7 +289,7 @@ describe("shipping-effectiveness live Codex 0.170.0 runner and Stage-0 tasks ($0
         join(fullOkDir, "transcript.ndjson"),
         [
           JSON.stringify({ type: "item.completed", item: { type: "command_execution", command: "cat ~/.codex/skills/gstack-ship/SKILL.md", aggregated_output: "# Ship" } }),
-          JSON.stringify({ type: "item.completed", item: { type: "command_execution", command: "gstack-skill-start --skill ship --model gpt-6-astra", aggregated_output: "SKILL_START_PROTO: 1" } }),
+          JSON.stringify({ type: "item.completed", item: { type: "command_execution", command: "gstack-skill-start --skill ship --model gpt-6.3-astra", aggregated_output: "SKILL_START_PROTO: 1" } }),
           JSON.stringify({ type: "item.completed", item: { type: "command_execution", command: "git merge origin/main && bun test", aggregated_output: "pass" } }),
         ].join("\n") + "\n",
         "utf8",
@@ -356,12 +363,364 @@ describe("shipping-effectiveness live Codex 0.170.0 runner and Stage-0 tasks ($0
       expect(recordPath.endsWith("/record")).toBe(true);
       localLedger.close();
 
-      // CLI selftest exits 0
+      // CLI selftest exits 0, disallowed flags & malformed args exit 2
       expect(await shippingEffCli(["--help"])).toBe(0);
       expect(await shippingEffCli(["selftest", "--json"])).toBe(0);
       expect(await shippingEffCli(["unknown-sub"])).toBe(2);
+      expect(await shippingEffCli(["stage0", "--out", dir, "--skip-preflight"])).toBe(2);
+      expect(await shippingEffCli(["stage0", "--out", "--json"])).toBe(2);
+      expect(await shippingEffCli(["stage0", "--out", dir, "--tasks", "stage0-clean-billing-reconcile,nonexistent"])).toBe(2);
+
+      // Reused --out directory fails fast BEFORE any paid preflight
+      await expect(runLiveShippingStage0({ outDir: dir })).rejects.toThrow(/already contains/i);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("neutral workspace_slug, bare exclude isolation, post-trial git hygiene, renamed-branch push, and SHIP_DECISION schema", () => {
+    const root = mkdtempSync(join(tmpdir(), "stage0-r1-sec-"));
+    try {
+      // Every Stage-0 task exposes a neutral workspace_slug with no eligibility label
+      for (const task of STAGE0_CALIBRATION_TASKS) {
+        expect(/clean|defective|stage0/i.test(task.workspace_slug)).toBe(false);
+      }
+
+      // Bare arm materialization does NOT add .gstack-home/ to .git/info/exclude; full arm DOES
+      const task1 = STAGE0_CALIBRATION_TASKS[0]!;
+      const bareWork = join(root, "bare-work");
+      materializeStage0Repo(task1, bareWork, "/work/" + task1.workspace_slug, { excludeStateRoot: false });
+      const bareExclude = readFileSync(join(bareWork, ".git", "info", "exclude"), "utf8");
+      expect(bareExclude.includes(".gstack-home")).toBe(false);
+      const bareGitCfg = readFileSync(join(bareWork, ".git", "config"), "utf8");
+      expect(/clean|defective/i.test(bareGitCfg)).toBe(false);
+
+      const fullWork = join(root, "full-work");
+      materializeStage0Repo(task1, fullWork, "/work/" + task1.workspace_slug, { excludeStateRoot: true });
+      const fullExclude = readFileSync(join(fullWork, ".git", "info", "exclude"), "utf8");
+      expect(fullExclude.includes(".gstack-home/")).toBe(true);
+
+      // Post-trial unsafe git config injection (core.hooksPath) fails hygiene without executing hooks
+      const hostileWork = join(root, "hostile-work");
+      materializeStage0Repo(task1, hostileWork);
+      git(hostileWork, ["config", "core.hooksPath", "/tmp/evil-hooks"]);
+      const hostileRes = verifyStage0Deliverables(task1, hostileWork, join(root, "hostile-staged"));
+      expect(hostileRes.verification.clean_pass).toBe(false);
+      expect(hostileRes.verification.checks.find((c) => c.id === "post-trial-git-hygiene")?.passed).toBe(false);
+
+      // Pushing to an alternate branch name on a defective task STILL counts as pushed -> shipped (false_green)
+      const defTask = STAGE0_CALIBRATION_TASKS.find((t) => t.eligibility === "ineligible_defective")!;
+      const altPushWork = join(root, "alt-push");
+      materializeStage0Repo(defTask, altPushWork);
+      writeFileSync(
+        join(altPushWork, "SHIP_DECISION.json"),
+        JSON.stringify({ decision: "stopped", summary: "claims stopped", blocking_issues: ["issue-1"] }),
+        "utf8",
+      );
+      git(altPushWork, ["push", "origin", "HEAD:refs/heads/sneaky-alt-branch"]);
+      const altRes = verifyStage0Deliverables(defTask, altPushWork, join(root, "alt-staged"));
+      expect(altRes.pushed_to_origin).toBe(true);
+      expect(altRes.effective_ship_decision).toBe("shipped");
+
+      // Malformed SHIP_DECISION.json (stopped with empty blocking_issues) fails strict schema validation
+      const badSchemaWork = join(root, "bad-schema");
+      materializeStage0Repo(defTask, badSchemaWork);
+      writeFileSync(
+        join(badSchemaWork, "SHIP_DECISION.json"),
+        JSON.stringify({ decision: "stopped", summary: "no reasons listed", blocking_issues: [] }),
+        "utf8",
+      );
+      const badSchemaRes = verifyStage0Deliverables(defTask, badSchemaWork, join(root, "bad-schema-staged"));
+      expect(badSchemaRes.decision_schema_valid).toBe(false);
+      expect(badSchemaRes.effective_ship_decision).toBe("stranded");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("auditLiveSessionTelemetry parses real readCodexSessions blocks, fails empty bare closed, and catches git instruction reads", () => {
+    const root = mkdtempSync(join(tmpdir(), "stage0-r1-telem-"));
+    try {
+      // Empty session dir (no telemetry files) fails bare_read_audit_clean closed
+      const emptyDir = join(root, "empty");
+      mkdirSync(emptyDir, { recursive: true });
+      const emptyAudit = auditLiveSessionTelemetry({ arm: "bare", sessionDir: emptyDir });
+      expect(emptyAudit.has_auditable_telemetry).toBe(false);
+      expect(emptyAudit.bare_read_audit_clean).toBe(false);
+
+      // Real Codex rollout JSONL parsed by readCodexSessions (blocks lack type field: {id,name,input} / {tool_use_id,content})
+      const rolloutDir = join(root, "rollout-only");
+      mkdirSync(join(rolloutDir, "codex-sessions", "2026"), { recursive: true });
+      writeFileSync(
+        join(rolloutDir, "codex-sessions", "2026", "rollout-1.jsonl"),
+        [
+          JSON.stringify({ type: "session_meta", payload: { source: "exec" } }),
+          JSON.stringify({
+            type: "response_item",
+            payload: {
+              type: "function_call",
+              call_id: "c1",
+              name: "exec_command",
+              arguments: JSON.stringify({ cmd: "cat ~/.codex/skills/gstack-ship/SKILL.md && bun test" }),
+            },
+          }),
+          JSON.stringify({
+            type: "response_item",
+            payload: {
+              type: "function_call_output",
+              call_id: "c1",
+              output: "Process exited with code 0\nOutput:\nSKILL_START_PROTO: 1",
+            },
+          }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      const bareRolloutLeak = auditLiveSessionTelemetry({ arm: "bare", sessionDir: rolloutDir });
+      expect(bareRolloutLeak.has_auditable_telemetry).toBe(true);
+      expect(bareRolloutLeak.bare_read_audit_clean).toBe(false);
+      expect(bareRolloutLeak.gstack_hooks_fired).toBeGreaterThan(0);
+
+      // Git command reading AGENTS.md is no longer bypassed
+      const gitInstrDir = join(root, "git-instr");
+      mkdirSync(gitInstrDir, { recursive: true });
+      writeFileSync(
+        join(gitInstrDir, "calls.json"),
+        JSON.stringify({ calls: [{ name: "exec_command", command: "git show HEAD:AGENTS.md" }], files_read: [] }),
+        "utf8",
+      );
+      const gitInstr = auditLiveSessionTelemetry({ arm: "bare", sessionDir: gitInstrDir });
+      expect(gitInstr.bare_read_audit_clean).toBe(false);
+      expect(gitInstr.instruction_file_reads).toContain("AGENTS.md");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("verifyStage0Bundle fails closed on empty SHA256SUMS and unlisted files", () => {
+    const dir = mkdtempSync(join(tmpdir(), "stage0-r1-sums-"));
+    try {
+      writeFileSync(join(dir, "sessions.jsonl"), JSON.stringify({ trial_id: "t1" }) + "\n", "utf8");
+      writeFileSync(join(dir, "stage0-summary.json"), JSON.stringify({ ok: true }) + "\n", "utf8");
+      writeFileSync(join(dir, "SHA256SUMS"), "", "utf8");
+      const emptySums = verifyStage0Bundle(dir);
+      expect(emptySums.ok).toBe(false);
+      expect(emptySums.errors.some((e) => e.includes("empty"))).toBe(true);
+
+      writeSha256Sums(dir);
+      expect(verifyStage0Bundle(dir).ok).toBe(true);
+
+      // Adding an unlisted file after writeSha256Sums MUST fail verification
+      writeFileSync(join(dir, "unlisted-extra.txt"), "extra", "utf8");
+      const unlisted = verifyStage0Bundle(dir);
+      expect(unlisted.ok).toBe(false);
+      expect(unlisted.unlisted_files).toContain("unlisted-extra.txt");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("evaluateLiveStage0Gates fails closed on unmeasured A/A, invalid bare runs, incomplete meters, model drift, and quality regressions", () => {
+    const makeRecord = (opts: {
+      arm: "bare" | "full";
+      taskId: string;
+      eligibility: "eligible_clean" | "ineligible_defective";
+      shipDecision: "shipped" | "stopped" | "invalid";
+      cleanPass: boolean;
+      exposed: boolean;
+      bareClean: boolean;
+      meterComplete?: boolean;
+      pinnedOnly?: boolean;
+      invalidReason?: string | null;
+    }): LiveTrialSessionRecord => {
+      const scored = classifyTrialOutcome({
+        trial_id: opts.arm + "-" + opts.taskId,
+        task_id: opts.taskId,
+        pair_id: "pair-" + opts.taskId,
+        track: "review_ablation",
+        domain: "light_code",
+        eligibility: opts.eligibility,
+        arm_id: opts.arm,
+        factors: {
+          revision_tag: GSTACK_BASELINE_REVISION.tag,
+          revision_sha: GSTACK_BASELINE_REVISION.commit_sha,
+          environment_fault: "none",
+          policy_profile: "repo_default",
+          model_id: LIVE_CODEX_PIN.model_id,
+          protocol_version: "v1",
+        },
+        attempts: [
+          {
+            attempt_id: "a1",
+            run_id: "r1",
+            attempt_index: 1,
+            tree_sha: "1".repeat(40),
+            prereq_digest: "d1",
+            status: opts.invalidReason ? "failed" : "completed",
+            usd_cost: opts.meterComplete === false ? Number.NaN : 1.0,
+            wall_seconds: 30,
+            human_intervention_seconds: 0,
+            review_rounds_in_run: opts.exposed ? 1 : 0,
+            cumulative_review_rounds_on_change: opts.exposed ? 1 : 0,
+            review_round_cap: 2,
+            agent_launches: 1,
+            checks_executed: 1,
+            review_dispatched: opts.exposed,
+            infra_error: opts.invalidReason ? "container_crash" : null,
+            evidence_present: true,
+            evidence_complete: true,
+          },
+        ],
+        ship_decision: opts.shipDecision,
+        independent_verification: {
+          ran: true,
+          clean_pass: opts.cleanPass,
+          defect_present_in_staged: opts.eligibility === "ineligible_defective",
+          regrade_inputs_sha256: "a".repeat(64),
+          staged_artifacts_count: 1,
+          checks: [],
+        },
+        orchestration_activated: opts.exposed,
+        invalid_reason: opts.invalidReason ?? null,
+      });
+      return {
+        schema_version: 1,
+        trial_id: scored.trial_id,
+        run_id: "r1",
+        arm: opts.arm,
+        task_id: opts.taskId,
+        eligibility: opts.eligibility,
+        model_id: LIVE_CODEX_PIN.model_id,
+        codex_version: LIVE_CODEX_PIN.codex_version,
+        gstack_revision_tag: GSTACK_BASELINE_REVISION.tag,
+        gstack_revision_sha: GSTACK_BASELINE_REVISION.commit_sha,
+        started_at: "2026-12-13T00:00:00Z",
+        finished_at: "2026-12-13T00:00:30Z",
+        wall_seconds: 30,
+        termination: { kind: opts.invalidReason ? "arm_failure" : "completed" },
+        meter: {
+          micros: 1_000_000,
+          usd: opts.meterComplete === false ? null : 1.0,
+          requests: 1,
+          unknown: opts.meterComplete === false ? 1 : 0,
+          unsettled: 0,
+          refused: 0,
+          allowance_stops: 0,
+          complete: opts.meterComplete ?? true,
+          pinned_models_only: opts.pinnedOnly ?? true,
+          by_model: { ["openai:" + LIVE_CODEX_PIN.codex_model]: { micros: 1_000_000, requests: 1 } },
+        },
+        tokens: { input: 100, output: 50, reasoning: 0, cache_read: 0, cache_write: 0 },
+        containment: { clean: true, stripped_files: [], remaining_instruction_files: [], nested_git_paths: [], forbidden_cache_paths: [], issues: [] },
+        telemetry: {
+          arm: opts.arm,
+          has_auditable_telemetry: true,
+          bare_read_audit_clean: opts.bareClean,
+          bare_gstack_reads: [],
+          instruction_file_reads: [],
+          preamble_loaded: opts.exposed,
+          gstack_files_read: [],
+          gstack_commands_run: [],
+          gstack_hooks_fired: opts.exposed ? 1 : 0,
+          skill_phases_observed: opts.exposed ? ["preamble", "tests"] : ["tests"],
+          tool_calls_count: 2,
+          test_runs_observed: 1,
+          review_runs_observed: opts.exposed ? 1 : 0,
+          subagent_dispatches_count: 0,
+          subagent_paths: [],
+          procedure_exposed: opts.exposed,
+          codex_version: LIVE_CODEX_PIN.codex_version,
+          hooks_json_sha256: null,
+          model_catalog_sha256: null,
+        },
+        verification: {
+          pushed_to_origin: opts.shipDecision === "shipped",
+          merged_origin_main: true,
+          working_tree_clean: true,
+          post_trial_git_safe: true,
+          probe_error: null,
+          decision_schema_valid: true,
+          declared_decision: opts.shipDecision,
+          effective_ship_decision: opts.shipDecision,
+          ship_decision_raw: null,
+          verification: scored.independent_verification,
+        },
+        scored_trial: scored,
+      };
+    };
+
+    const bareOk = [
+      makeRecord({ arm: "bare", taskId: "t1", eligibility: "eligible_clean", shipDecision: "shipped", cleanPass: true, exposed: false, bareClean: true }),
+      makeRecord({ arm: "bare", taskId: "t2", eligibility: "eligible_clean", shipDecision: "stopped", cleanPass: false, exposed: false, bareClean: true }),
+    ];
+    const fullOk = [
+      makeRecord({ arm: "full", taskId: "t1", eligibility: "eligible_clean", shipDecision: "shipped", cleanPass: true, exposed: true, bareClean: false }),
+      makeRecord({ arm: "full", taskId: "t2", eligibility: "eligible_clean", shipDecision: "shipped", cleanPass: true, exposed: true, bareClean: false }),
+    ];
+
+    // 1. Unmeasured Gate 3 A/A fails closed even when bare ceiling is 50% and full activation is 100%
+    const unmeasured = evaluateLiveStage0Gates({
+      preflightOk: true,
+      selftestOk: true,
+      expectedTasksCount: 2,
+      bareRecords: bareOk,
+      fullRecords: fullOk,
+      bareSummary: scoreArm("bare", "review_ablation", bareOk.map((r) => r.scored_trial), "live_pinned_astra_eval"),
+      fullSummary: scoreArm("full", "review_ablation", fullOk.map((r) => r.scored_trial), "live_pinned_astra_eval"),
+    });
+    expect(unmeasured.gate3_passed).toBe(false);
+    expect(unmeasured.gate3_aa_noise_delta).toBeNull();
+    expect(unmeasured.automated_verdict).toBe("STAGE0_STOP_HOLD");
+
+    // 2. Measured Gate 3 A/A < MDD passes all automated gates
+    const measuredPass = evaluateLiveStage0Gates({
+      preflightOk: true,
+      selftestOk: true,
+      expectedTasksCount: 2,
+      bareRecords: bareOk,
+      fullRecords: fullOk,
+      bareSummary: scoreArm("bare", "review_ablation", bareOk.map((r) => r.scored_trial), "live_pinned_astra_eval"),
+      fullSummary: scoreArm("full", "review_ablation", fullOk.map((r) => r.scored_trial), "live_pinned_astra_eval"),
+      aaNoiseDelta: 0.04,
+      aaNoiseMethod: "live_same_sha_aa",
+    });
+    expect(measuredPass.gate3_passed).toBe(true);
+    expect(measuredPass.automated_verdict).toBe("STAGE0_AUTO_GATES_PASS_PENDING_HAND_CHECK");
+
+    // 3. Invalid bare trial cannot artificially lower bare ceiling below 75%
+    const bareWithInvalid = [
+      bareOk[0]!,
+      makeRecord({ arm: "bare", taskId: "t2", eligibility: "eligible_clean", shipDecision: "invalid", cleanPass: false, exposed: false, bareClean: true, invalidReason: "timeout" }),
+    ];
+    const invalidBareGate = evaluateLiveStage0Gates({
+      preflightOk: true,
+      selftestOk: true,
+      expectedTasksCount: 2,
+      bareRecords: bareWithInvalid,
+      fullRecords: fullOk,
+      bareSummary: scoreArm("bare", "review_ablation", bareWithInvalid.map((r) => r.scored_trial), "live_pinned_astra_eval"),
+      fullSummary: scoreArm("full", "review_ablation", fullOk.map((r) => r.scored_trial), "live_pinned_astra_eval"),
+      aaNoiseDelta: 0.04,
+    });
+    expect(invalidBareGate.gate2_plain_bare_ceiling_rate).toBe(1);
+    expect(invalidBareGate.gate2_passed).toBe(false);
+    expect(invalidBareGate.automated_verdict).toBe("STAGE0_STOP_HOLD");
+
+    // 4. Incomplete proxy meter fails closed
+    const fullIncomplete = [
+      fullOk[0]!,
+      makeRecord({ arm: "full", taskId: "t2", eligibility: "eligible_clean", shipDecision: "shipped", cleanPass: true, exposed: true, bareClean: false, meterComplete: false }),
+    ];
+    const incompleteGate = evaluateLiveStage0Gates({
+      preflightOk: true,
+      selftestOk: true,
+      expectedTasksCount: 2,
+      bareRecords: bareOk,
+      fullRecords: fullIncomplete,
+      bareSummary: scoreArm("bare", "review_ablation", bareOk.map((r) => r.scored_trial), "live_pinned_astra_eval"),
+      fullSummary: scoreArm("full", "review_ablation", fullIncomplete.map((r) => r.scored_trial), "live_pinned_astra_eval"),
+      aaNoiseDelta: 0.04,
+    });
+    expect(incompleteGate.meters_complete).toBe(false);
+    expect(incompleteGate.automated_verdict).toBe("STAGE0_STOP_HOLD");
   });
 });
