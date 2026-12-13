@@ -626,6 +626,58 @@ describe("driver and runTrial integration for offering telemetry", () => {
     expect(launched).toBe(false);
   });
 
+  test("runTrial prefers a sandbox offer to an observing evaluator on the same turn", async () => {
+    const dir = scratch("sandbox-offer");
+    const path = join(dir, "host", OFFERING_TELEMETRY_FILE);
+    const offering: OfferingConfig = {
+      mode: "keyword",
+      index: SAMPLE_INDEX,
+      targetSkill: "sql-query-tuning",
+      injectPrompt: false,
+      sandboxTelemetryRelPath: "hook-offering.jsonl",
+    };
+    const query = "Optimize postgres index";
+    const hook = await evaluateTurnOffering({ ...offering, injectPrompt: true }, { turn: 1, query });
+    const run = await runTrial({
+      cell: { model: "claude-opus-5-5", arm: "treatment", round: 1, trial: 0 },
+      task: { id: "t1", prompt: query },
+      tasksDir: scratch("sandbox-offer-tasks"),
+      dir,
+      timeoutS: 60,
+      offering,
+      sandbox: {
+        isolation: "docker",
+        workPath: (w) => w,
+        fixturesPath: (f) => f,
+        homePath: () => "/home/agent",
+        step: () => ({ exitCode: 0, timedOut: false, stdout: "", stderr: "" }),
+        agent: () => ({
+          exec: () => ({ exitCode: 0, timedOut: false, stdout: JSON.stringify(hook.telemetry), stderr: "" }),
+          spawn: () => { throw new Error("unused"); },
+          stop: () => {},
+        }),
+      },
+      agent: {
+        run: async () => {
+          const rec = new OfferingRecorder(offering, path);
+          const observed = await rec.recordTurn(1, query);
+          expect(observed.telemetry.hook_fired).toBe(true);
+          expect(observed.telemetry.target_offered).toBe(false);
+          await rec.recordTurn(2, query);
+          return {
+            turns: ["one", "two"], termination: { kind: "completed" }, opened: false,
+            files_read: [], asked: [], usage: null, cost_micros: null, agent_turns: 2,
+            loaded_bytes: null, offering: rec.finalize(2),
+          };
+        },
+      },
+    });
+    expect(run.record.offering_summary).toMatchObject({ turns_hook_fired: 2, turns_target_offered: 1 });
+    const rows = parseOfferingTelemetry(readFileSync(path, "utf8"));
+    expect(rows[0]).toEqual(hook.telemetry);
+    expect(rows[1]?.target_offered).toBe(false);
+  });
+
   test("sandbox diagnostic offering telemetry in runTrial never gates verdicts even when malformed", async () => {
     const dir = scratch("trial-sandbox-diag");
     const tasksDir = scratch("trial-sandbox-diag-tasks");

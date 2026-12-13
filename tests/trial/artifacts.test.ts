@@ -432,7 +432,7 @@ describe("trial-close compression, .tar.zst, durable sink and archive sealed pri
 
     const store = openStore(s3Env);
     const pointer = await archivePut({ dir, runId: "run-zst-sealed", loop: "pr0b", sealed: true, store, recipients, env: s3Env });
-    // Sealed pointer privacy preserved: digests ONLY — zero filenames, zero artifact byte counts outside encrypted manifest!
+    // The sealed pointer exposes only digests, not filenames or artifact byte counts.
     expect(pointer.sealed).toBe(true);
     expect(pointer.files).toHaveLength(3);
     expect(pointer.files.every((f) => Object.keys(f).join(",") === "sha256")).toBe(true);
@@ -473,6 +473,21 @@ describe("trial-close compression, .tar.zst, durable sink and archive sealed pri
     await archiveGet({ pointer: openPtr, dir: restoredDir, store, identities: [openId] });
     expect(readArtifactText(join(restoredDir, "secret-task-123", "host", "transcript.jsonl.zst"))).toBe(raw);
     expect(readArtifactText(join(restoredDir, "secret-task-123", "host", "transcript.ndjson"))).toBe(raw);
+  });
+
+  test("bounding and compressing tool traces preserves a literal __proto__ key as data", () => {
+    const payload = JSON.parse('{"__proto__":{"result":"ok"}}');
+    const { value } = boundJsonValue(payload, 128);
+    expect(Object.getPrototypeOf(value)).toBe(Object.prototype);
+    expect(Object.hasOwn(value as object, "__proto__")).toBe(true);
+
+    const dir = scratch("literal-key");
+    const hostDir = join(dir, "host");
+    mkdirSync(hostDir);
+    writeFileSync(join(hostDir, "tool-trace.jsonl"), JSON.stringify(payload) + "\n");
+    compressTrialArtifacts({ trialDir: dir, hostDir, config: { maxToolOutputBytes: 128 } });
+    const [row] = readArtifactJsonl(join(hostDir, "tool-trace.jsonl.zst"));
+    expect(JSON.stringify(row)).toBe(JSON.stringify(payload));
   });
 
   test("compressTrialArtifacts preserves pre-truncated markers and spill flags written by BoundedJsonlWriter", () => {

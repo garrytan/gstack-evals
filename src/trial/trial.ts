@@ -22,7 +22,7 @@ import { compressTrialArtifacts, toTrialArtifacts, type ArtifactBoundsConfig, ty
 import { removeTree, type CleanupOptions } from "./cleanup.ts";
 import { importDelta, PLACEHOLDER, snapshot, type Delta } from "./delta.ts";
 import { DELTA_VAR, EVAL_SUBJECT_ENV, trialEnv, TrialEnvError } from "./env.ts";
-import { dedupeOfferingRows, formatOfferingLine, loadLocalSkillIndex, MAX_SANDBOX_TELEMETRY_BYTES, OFFERING_TELEMETRY_FILE, OfferingIsolationError, parseOfferingTelemetry, prepareArmIndexMount, readSandboxOfferingTelemetry, reconcileOfferingTurns, sanitizeOfferingForCustody, serializeLocalSkillIndex, summarizeOfferingTelemetry, type OfferingConfig, type OfferingSummary } from "./offering.ts";
+import { formatOfferingLine, loadLocalSkillIndex, MAX_SANDBOX_TELEMETRY_BYTES, OFFERING_TELEMETRY_FILE, OfferingIsolationError, parseOfferingTelemetry, prepareArmIndexMount, readSandboxOfferingTelemetry, reconcileOfferingTurns, sanitizeOfferingForCustody, serializeLocalSkillIndex, summarizeOfferingTelemetry, type OfferingConfig, type OfferingSummary } from "./offering.ts";
 import { DeliverableStageError } from "./reward.ts";
 import { IsolationError, resolveResourceEnvelope, type AgentSession, type ReadOnlyMount, type ResourceEnvelope, type Sandbox, type SeparateDeliverablesOptions, type StepResult } from "./sandbox.ts";
 import { seedStateRoot, type Proactive } from "./state-root.ts";
@@ -474,8 +474,8 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRun> {
       const targetTelemetry = existsSync(hostTelemetry) ? hostTelemetry : join(spec.dir, OFFERING_TELEMETRY_FILE);
       const existingRaw = existsSync(targetTelemetry) ? readFileSync(targetTelemetry, "utf8") : null;
       const existingRows = existingRaw !== null ? parseOfferingTelemetry(existingRaw) : [];
-      const merged = dedupeOfferingRows([...existingRows, ...diag.rows]);
-      const reconciled = reconcileOfferingTurns({ totalTurns, rows: merged, resolverMode: spec.offering.mode });
+      const rows = spec.offering.injectPrompt === false ? [...diag.rows, ...existingRows] : [...existingRows, ...diag.rows];
+      const reconciled = reconcileOfferingTurns({ totalTurns, rows, resolverMode: spec.offering.mode });
       const jsonlBody = reconciled.map(formatOfferingLine).join("\n") + (reconciled.length ? "\n" : "");
       if (existingRaw !== jsonlBody) {
         writeFileSync(targetTelemetry, jsonlBody);
