@@ -483,7 +483,7 @@ export function boundJsonValue(
     const out: Record<string, unknown> = {};
     for (const [k, child] of Object.entries(v as Record<string, unknown>)) {
       if (child === undefined) continue;
-      out[k] = walk(child);
+      Object.defineProperty(out, k, { value: walk(child), enumerable: true, writable: true, configurable: true });
     }
     seen.delete(v);
     return out;

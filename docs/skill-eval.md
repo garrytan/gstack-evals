@@ -185,6 +185,7 @@ The contract's fields keep their names and shapes: `verdict`, `reasons`, `harnes
 - `lock` (the tasks and sidecar sha256 and the lock commit), `lock_drift` and `contract_lines_removed`.
 - `models`, one block per model: its reasons, informative and ceiling tasks, per-arm outcomes, the opened share, the rerun stage and its simulated false-negative rate.
 - `spend`, holding the ledger paths, committed, reserved, unknown, the cap, the line item and the approval words; then `resumed_from`, `wall_s` and `rig`.
+- `offering_summary` counts turns, hook firings, target offers and hook errors across trials. `artifacts` gives raw and compressed byte totals and a sha256 digest. Each is null if no trial recorded that data.
 
 `tasks` holds, for each task and arm, one entry per trial: true for a pass, false for a fail, null for no outcome. A fake-host verdict says `"host_version": "fake"`.
 
