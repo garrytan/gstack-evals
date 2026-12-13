@@ -111,7 +111,7 @@ import { zstdDecompressSync } from "node:zlib";
 import { docAnchor, type ReasonCode } from "../../errors/codes.ts";
 import type { CallOutcome, CellAttempt, LedgerReply, ReservationLedger, TokenUsage } from "../../types.ts";
 import { countedInputTokens, countPlan } from "../pricing/input-count.ts";
-import { chatPrice, DEFAULT_CACHE_RESERVE_MARGIN, maskMarkers, openRouterBilledMicros, openRouterRouting, outputCapFields, PriceError, priceRequest, quoteClientValue, refuseRequestShape, removeWebSearchTools, reservationMicros, sseUsage, UNQUOTED, usageCost, warmReservationMicros, type MeteredProvider, type RequestPrice } from "../pricing/prices.ts";
+import { chatPrice, DEFAULT_CACHE_RESERVE_MARGIN, maskMarkers, openRouterBilledMicros, openRouterRouting, outputCapFields, PriceError, priceRequest, quoteClientValue, refuseRequestShape, removeWebSearchTools, reservationMicros, sseUsage, UNQUOTED, usageCost, warmReservationMicros, type MeteredProvider, type RequestPrice, type SseWireFormat } from "../pricing/prices.ts";
 import { findLeaks } from "./sanitize.ts";
 
 export const UPSTREAM: Record<MeteredProvider, string> = { anthropic: "https://api.anthropic.com", openai: "https://api.openai.com", openrouter: "https://openrouter.ai/api", typesafe: "https://api.typesafe.ai" };
@@ -1375,11 +1375,12 @@ export class MeteringProxy {
       if (res.ok && (res.headers.get("content-type") ?? "").includes("event-stream") && res.body) {
         const finish = beginStream();
         const [client, metered] = res.body.tee();
+        const wire: SseWireFormat = price.format === "anthropic" ? "anthropic_messages" : route === "/v1/responses" ? "openai_responses" : "openai_chat";
         void new Response(metered)
           .text()
           .then(
             text => {
-              const usage = sseUsage(text);
+              const usage = sseUsage(text, wire);
               const cost = usageCost(price, usage);
               return this.settle(ctx, rid, maxMicros, cost ? { kind: "spent", spent_micros: cost.micros, usage: cost.usage } : { kind: "unknown" }, res.status, cost ? undefined : "the stream ended without usage", undefined, undefined, openRouterBilledMicros(usage), answered(text, true));
             },

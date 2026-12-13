@@ -152,6 +152,59 @@ describe("a shared budget's stages", () => {
     expect(warned).toEqual(["LEASE_OVERSPENT"]);
   });
 
+  // Value: protects=a provider overrun on one stage blocks an already-open sibling stage from reserving past the shared budget, both while the overrunning stage stays open and after it closes, while remaining shared-budget room still reserves cleanly; fails_when=reserve checks only the target stage's own plan and admits sibling calls past the stored shared budget; seam=LocalLedger.reserve across sibling stages of a shared budget
+  test("an overrun on one stage blocks an already-open sibling past the shared budget while remaining budget room still reserves", async () => {
+    const { record, local, item } = setup(10 * DOLLAR);
+    const a = openLease(record, local, { item, run_id: "ra", stage: "smoke", amount_micros: 4 * DOLLAR });
+    const b = openLease(record, local, { item, run_id: "rb", stage: "pilot", amount_micros: 6 * DOLLAR });
+    const a1 = reservation(await local.reserve({ idempotency_key: "a1", lease_id: a.lease_id, cell: cell("ra", 0), max_micros: 4 * DOLLAR }));
+    await local.settle(a1.reservation_id, { kind: "spent", spent_micros: 7 * DOLLAR, usage });
+
+    const over = await local.reserve({ idempotency_key: "b-over", lease_id: b.lease_id, cell: cell("rb", 0), max_micros: 5 * DOLLAR });
+    expect(over).toMatchObject({ ok: false, code: "CAP_STOP" });
+    if (!over.ok) expect(over.message).toContain(budgetOf(a.lease_id));
+    expect(refusal(await local.reserve({ idempotency_key: "b-edge", lease_id: b.lease_id, cell: cell("rb", 1), max_micros: 3 * DOLLAR + 1 }))).toBe("CAP_STOP");
+    expect(refusal(await local.reserve({ idempotency_key: "b-exact", lease_id: b.lease_id, cell: cell("rb", 2), max_micros: 3 * DOLLAR }))).toBe("ok");
+    expect(refusal(await local.reserve({ idempotency_key: "b-past", lease_id: b.lease_id, cell: cell("rb", 3), max_micros: 1 }))).toBe("CAP_STOP");
+    expect(local.held(a.lease_id) + local.held(b.lease_id)).toBe(10 * DOLLAR);
+
+    const closed = setup(10 * DOLLAR, "shared-closed-overrun");
+    const c1 = openLease(closed.record, closed.local, { item: closed.item, run_id: "rc1", stage: "smoke", amount_micros: 4 * DOLLAR });
+    const c2 = openLease(closed.record, closed.local, { item: closed.item, run_id: "rc2", stage: "pilot", amount_micros: 6 * DOLLAR });
+    const r1 = reservation(await closed.local.reserve({ idempotency_key: "c1", lease_id: c1.lease_id, cell: cell("rc1", 0), max_micros: 4 * DOLLAR }));
+    await closed.local.settle(r1.reservation_id, { kind: "spent", spent_micros: 7 * DOLLAR, usage });
+    settleLease(closed.record, closed.local, c1.lease_id, () => {});
+    expect(refusal(await closed.local.reserve({ idempotency_key: "c2-over", lease_id: c2.lease_id, cell: cell("rc2", 0), max_micros: 3 * DOLLAR + 1 }))).toBe("CAP_STOP");
+    expect(refusal(await closed.local.reserve({ idempotency_key: "c2-ok", lease_id: c2.lease_id, cell: cell("rc2", 1), max_micros: 3 * DOLLAR }))).toBe("ok");
+    closed.local.close();
+  });
+
+  // Value: protects=sibling active reservations combine with sibling settled spend against the shared budget, while within-budget siblings and separate shared budgets in the same local ledger still reserve cleanly; fails_when=active sibling reservations are ignored on reserve, within-budget siblings are falsely blocked, or another budget's overrun leaks across budgets; seam=LocalLedger.reserve with active and settled sibling reservations across budgets
+  test("sibling active reservations combine with settled spend against the shared budget, and within-budget or separate-budget siblings reserve cleanly", async () => {
+    const { record, local, item } = setup(10 * DOLLAR, "shared-active");
+    const a = openLease(record, local, { item, run_id: "ra", stage: "smoke", amount_micros: 4 * DOLLAR });
+    const b = openLease(record, local, { item, run_id: "rb", stage: "pilot", amount_micros: 6 * DOLLAR });
+    const a1 = reservation(await local.reserve({ idempotency_key: "a1", lease_id: a.lease_id, cell: cell("ra", 0), max_micros: 2 * DOLLAR }));
+    const a2 = reservation(await local.reserve({ idempotency_key: "a2", lease_id: a.lease_id, cell: cell("ra", 1), max_micros: 2 * DOLLAR }));
+    // a1 settles at $6 while a2 keeps $2 reserved ($8 held across stage A).
+    await local.settle(a1.reservation_id, { kind: "spent", spent_micros: 6 * DOLLAR, usage });
+    expect(refusal(await local.reserve({ idempotency_key: "b1-over", lease_id: b.lease_id, cell: cell("rb", 0), max_micros: 2 * DOLLAR + 1 }))).toBe("CAP_STOP");
+    expect(refusal(await local.reserve({ idempotency_key: "b1-ok", lease_id: b.lease_id, cell: cell("rb", 1), max_micros: 2 * DOLLAR }))).toBe("ok");
+    // Settling a2 at $1 releases $1 of shared budget headroom.
+    await local.settle(a2.reservation_id, { kind: "spent", spent_micros: 1 * DOLLAR, usage });
+    expect(refusal(await local.reserve({ idempotency_key: "b2-ok", lease_id: b.lease_id, cell: cell("rb", 2), max_micros: 1 * DOLLAR }))).toBe("ok");
+    expect(refusal(await local.reserve({ idempotency_key: "b3-past", lease_id: b.lease_id, cell: cell("rb", 3), max_micros: 1 }))).toBe("CAP_STOP");
+
+    // An unrelated shared budget in the same LocalLedger is unaffected by the first budget's overrun.
+    recordApproval(record, { action: "init", item: "shared-other", cap_micros: 10 * DOLLAR, quotes: [quote], admission: "warn" });
+    const otherA = openLease(record, local, { item: "shared-other", run_id: "ro1", stage: "smoke", amount_micros: 4 * DOLLAR });
+    const otherB = openLease(record, local, { item: "shared-other", run_id: "ro2", stage: "pilot", amount_micros: 6 * DOLLAR });
+    const oa1 = reservation(await local.reserve({ idempotency_key: "oa1", lease_id: otherA.lease_id, cell: cell("ro1", 0), max_micros: 2 * DOLLAR }));
+    await local.settle(oa1.reservation_id, { kind: "spent", spent_micros: 1_500_000, usage });
+    reservation(await local.reserve({ idempotency_key: "oa2", lease_id: otherA.lease_id, cell: cell("ro1", 1), max_micros: 1 * DOLLAR }));
+    expect(refusal(await local.reserve({ idempotency_key: "ob1", lease_id: otherB.lease_id, cell: cell("ro2", 0), max_micros: 6 * DOLLAR }))).toBe("ok");
+  });
+
   test("the budget settles into the record once, after every stage, as the sum of its stages", async () => {
     const { record, local, item } = setup();
     const a = openLease(record, local, { item, run_id: "ra", stage: "smoke", amount_micros: 2 * DOLLAR });
