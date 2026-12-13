@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, mock, test } from "bun:test";
 import Ajv from "ajv/dist/2020";
 import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -1771,6 +1771,93 @@ describe("metered and budgeted live preflight probes in skill-eval", () => {
     );
     expect(sfExit).toBe(2);
     expect(readFileSync(join(mirrorDir, "verdict.json"), "utf8")).toBe(priorMirrorVerdict);
+  });
+
+  describe("before the first metered probe", () => {
+    const item = "preflight-setup";
+
+    function setup(resume = false, stage?: string) {
+      const ws = setupJudgedWorkspace({ item });
+      const runFile = join(ws.outDir, "run.json");
+      const journal = join(ws.outDir, "proxy", "journal.ndjson");
+      const runId = "r_setup";
+      if (resume) {
+        mkdirSync(join(ws.outDir, "proxy"), { recursive: true });
+        writeFileSync(runFile, JSON.stringify({
+          schema_version: 1, run_id: runId, verdict_id: runId, started_at: "2026-12-12T00:00:00.000Z",
+          committed_before: 0, repair: null, recovery: null,
+        }));
+        writeFileSync(journal, "");
+      }
+      const errors: string[] = [];
+      const preflightFetch = mock(async () => anthropicOkResponse());
+      const run = (preflightSelftest = mockOkSelftest) => {
+        const { call, report } = buildCallAndReport(ws, {
+          item, spendCap: "110", stage, resume: resume ? ws.outDir : undefined,
+        });
+        return runOnRealHost(
+          call, report, { out: () => {}, err: (s) => errors.push(s) }, stubEnv(), false,
+          makeKeylessMockRig({}), { preflightSelftest, preflightFetch },
+        );
+      };
+      return { ws, runFile, journal, runId, errors, preflightFetch, run };
+    }
+
+    test("a journal setup error releases the fresh run claim without opening a lease", async () => {
+      const { ws, runFile, journal, preflightFetch, run } = setup();
+      mkdirSync(journal, { recursive: true });
+      await expect(run()).rejects.toMatchObject({ code: "EISDIR" });
+      expect(readItem(ws.recordPath, item).leases).toHaveLength(0);
+      expect(existsSync(runFile)).toBe(false);
+      expect(preflightFetch).not.toHaveBeenCalled();
+    });
+
+    test("a failed recovery write settles at zero even if the prior journal cannot be locked", async () => {
+      const { ws, runFile, journal, preflightFetch, run } = setup(true);
+      const prior = '{"event":"prior"}\n';
+      writeFileSync(journal, prior);
+      mkdirSync(journal + ".lock");
+      await expect(run(async () => {
+        rmSync(runFile);
+        mkdirSync(runFile);
+        return mockOkSelftest();
+      })).rejects.toMatchObject({ code: "EISDIR" });
+      expect(preflightFetch).not.toHaveBeenCalled();
+      expect(readFileSync(journal, "utf8")).toBe(prior);
+      const state = readItem(ws.recordPath, item);
+      expect(state.leases).toHaveLength(1);
+      expect(state.open).toBeNull();
+      expect(state.leases[0]!.close).toMatchObject({ spent_micros: 0, unknown_micros: 0, unknown_calls: 0 });
+      const local = LocalLedger.open(ws.ledgerPath);
+      try {
+        expect(local.getLease(state.leases[0]!.lease.lease_id)?.state).toBe("settled");
+      } finally {
+        local.close();
+      }
+    });
+
+    for (const stage of [undefined, "smoke"]) {
+      const code = stage ? "E_STAGE_OPEN" : "E_LEASE_UNSETTLED";
+      test(`SIGKILL after lease open but before saving recovery refuses resume with ${code}`, async () => {
+        const { ws, runId, journal, errors, preflightFetch, run } = setup(true, stage);
+        const local = LocalLedger.open(ws.ledgerPath);
+        try {
+          const lease = openLease(ws.recordPath, local, { item, run_id: runId, amount_micros: 110_000_000, stage });
+          expect(await run()).toBe(2);
+          expect(errors.join("\n")).toContain(code);
+          expect(preflightFetch).not.toHaveBeenCalled();
+          expect(readFileSync(journal, "utf8")).toBe("");
+          const state = readItem(ws.recordPath, item);
+          expect(state.leases).toHaveLength(1);
+          expect(state.open).not.toBeNull();
+          expect(local.getLease(lease.lease_id)?.state).toBe("open");
+          expect(local.held(lease.lease_id)).toBe(0);
+          if (stage) expect(local.stages(state.open!.lease_id)).toHaveLength(1);
+        } finally {
+          local.close();
+        }
+      });
+    }
   });
 
   test("journal file exists on disk before probe 1 starts so pre-send SIGKILL recovers without ENOENT", async () => {
