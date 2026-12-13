@@ -49,11 +49,11 @@ const write = (dir: string, p: string, body: string) => {
 const gstackRefusal = (p: string): string | null => gstack.pathRefusal(p, empty, [], BLOCK);
 
 /** wiki:check's problems for one board post, written alone into a scratch wiki with front matter that is otherwise valid. */
-const wikiProblems = (p: string): string[] => {
+const wikiProblems = (p: string, title = "A title"): string[] => {
   const dir = mkdtempSync(join(scratch, "wiki-"));
   const id = p.replace(/^wiki\/board\//, "").replace(/(?:\/README)?\.md$/, "");
   write(dir, "wiki/README.md", "# rules\n");
-  write(dir, p, ["---", "id: " + id, "kind: decision", "title: A title", "summary: A summary.", "author: ann", "date: 2030-01-02", "status: done", "---", "", "Body.", ""].join("\n"));
+  write(dir, p, ["---", "id: " + id, "kind: decision", "title: " + title, "summary: A summary.", "author: ann", "date: 2030-01-02", "status: done", "---", "", "Body.", ""].join("\n"));
   return checkWiki(dir).problems.filter((x) => x.file === p).map((x) => x.message);
 };
 
@@ -212,5 +212,20 @@ describe.skipIf(!LIVE)("the same sample diffs through both classifiers", () => {
     const v = verdicts(() => put("wiki/board/a-b-c-d.md"));
     expect([v.ours, v.gstack]).toEqual([false, true]);
     expect(wikiProblems("wiki/board/a-b-c-d.md")).toContainEqual(expect.stringContaining(NAME_RULE));
+  });
+
+  test("a board post titled Preregistration without -prereg in its id: gstack admits it, scripts/docs-only.ts refuses it, and wiki:check refuses the id", () => {
+    const path = "wiki/board/2030-01-02-ann-ablation.md";
+    const body = ["---", "id: 2030-01-02-ann-ablation", "kind: decision", "title: Preregistration for the sample", "summary: A summary.", "author: ann", "date: 2030-01-02", "status: open", "---", "", "Body.", ""].join("\n");
+    const v = verdicts(() => put(path, body));
+    expect([v.ours, v.gstack]).toEqual([false, true]);
+    expect(wikiProblems(path, "Preregistration for the sample")).toContainEqual(expect.stringContaining("id ending in -prereg"));
+  });
+
+  test("a normal human decision post with front matter: both skip the suites and wiki:check accepts it", () => {
+    const path = "wiki/board/2030-01-02-ann-decision.md";
+    const body = ["---", "id: 2030-01-02-ann-decision", "kind: decision", "title: Decide whether to use procedure A", "summary: A summary.", "author: ann", "date: 2030-01-02", "status: done", "---", "", "Body.", ""].join("\n");
+    expect(verdicts(() => put(path, body))).toEqual({ ours: true, gstack: true, gstackRefusals: [] });
+    expect(wikiProblems(path, "Decide whether to use procedure A")).toEqual([]);
   });
 });

@@ -19,7 +19,8 @@
 //   - it is a plain file (mode 100644) that was added, modified, deleted, renamed or copied; a rename needs both sides to pass;
 //   - it is on the allowlist: root README.md, docs/**/*.md, or a wiki/board post body (<id>.md or <id>/README.md);
 //   - it matches no denylist entry: agent instructions, prompts and briefs, policy docs, preferences, templates, benchmark
-//     material, preregistrations, results posts, and the generated pages .gstack/generated.json lists;
+//     material, preregistrations (by path or a wiki/board front matter title starting with "Preregistration"), results posts,
+//     and the generated pages .gstack/generated.json lists;
 //   - no tracked file outside human docs names it: a wiki post by its id, a docs page by its path below docs/ or its base
 //     name. Root prose that no code loads (CHANGELOG.md, TODOS.md, NOTICE.md, CONTRIBUTING.md, SECURITY.md) does not count;
 //     AGENTS.md does.
@@ -34,6 +35,7 @@ export type Refusal = { path: string; reason: string };
 export type Verdict = { docsOnly: boolean; files: string[]; refusals: Refusal[] };
 
 const WIKI_POST = /^wiki\/board\/(\d{4}-\d{2}-\d{2}-[a-z0-9]+(?:-[a-z0-9]+)*)(?:\.md|\/README\.md)$/;
+const PREREG_TITLE = /^preregistration\b/i;
 const ALLOW = [/^README\.md$/, /^docs\/(?:[^/]+\/)*[^/]+\.md$/, WIKI_POST];
 const DENY: [RegExp, string][] = [
   [/(?:^|\/)(?:skill|agents|claude|gemini|ethos|crew|captain|factory|driver|checklist|unattended|pregate|lane-card|notes|digest|soul)\.md$/i, "agent instructions"],
@@ -92,6 +94,27 @@ export function pathRefusal(path: string, generated: readonly string[] = []): st
   return null;
 }
 
+function unquoteFrontMatterValue(raw: string): string {
+  const v = raw.trim();
+  if (v.length >= 2 && v.startsWith('"') && v.endsWith('"')) return v.slice(1, -1);
+  if (v.length >= 2 && v.startsWith("'") && v.endsWith("'")) return v.slice(1, -1).replaceAll("''", "'");
+  return v;
+}
+
+/** Why one wiki/board post body is not human docs by its front matter, or null when it qualifies. */
+export function boardPostRefusal(text: string): string | null {
+  const lines = text.replaceAll("\r\n", "\n").replaceAll("\r", "\n").split("\n");
+  if (lines[0] !== "---") return null;
+  const close = lines.indexOf("---", 1);
+  if (close < 0) return null;
+  for (let i = 1; i < close; i++) {
+    const kv = lines[i]!.match(/^title:(?:[ \t]+(.*))?$/);
+    if (!kv) continue;
+    if (PREREG_TITLE.test(unquoteFrontMatterValue(kv[1] ?? ""))) return "preregistration (title)";
+  }
+  return null;
+}
+
 /** The strings that name a doc in another file: a wiki post's id; a docs page's path below docs/ and its base name; nothing for root README.md. */
 export function needles(path: string): string[] {
   const post = WIKI_POST.exec(path);
@@ -100,18 +123,38 @@ export function needles(path: string): string[] {
   return [...new Set([path.slice("docs/".length), path.slice(path.lastIndexOf("/") + 1)])];
 }
 
-/** Classify a parsed diff. refs(path) lists the tracked files outside human docs that name the path. */
-export function classify(changes: readonly Change[], generated: readonly string[], refs: (path: string) => string[]): Verdict {
+/** Classify a parsed diff. refs(path) lists tracked files outside human docs naming path; read(path, side) reads a wiki/board blob at base or head. */
+export function classify(
+  changes: readonly Change[],
+  generated: readonly string[],
+  refs: (path: string) => string[],
+  read?: (path: string, side: "base" | "head") => string | null,
+): Verdict {
   const refusals: Refusal[] = [];
-  const check = (p: string) => {
+  const check = (p: string, sides: readonly ("base" | "head")[]) => {
     const why = pathRefusal(p, generated);
     if (why) return why;
+    if (read && WIKI_POST.test(p)) {
+      for (const side of sides) {
+        const text = read(p, side);
+        if (text !== null) {
+          const contentWhy = boardPostRefusal(text);
+          if (contentWhy) return contentWhy;
+        }
+      }
+    }
     const by = refs(p);
     return by.length ? "named by " + by.slice(0, 3).join(", ") + (by.length > 3 ? " and " + (by.length - 3) + " more" : "") : null;
   };
   for (const c of changes) {
     const plain = (c.status === "A" || c.oldMode === "100644") && (c.status === "D" || c.mode === "100644");
-    const why = !CHANGE_KINDS.has(c.status) ? "change type " + c.status : !plain ? "mode " + c.oldMode + " to " + c.mode : ((c.from === undefined ? null : check(c.from)) ?? check(c.path));
+    const why = !CHANGE_KINDS.has(c.status)
+      ? "change type " + c.status
+      : !plain
+        ? "mode " + c.oldMode + " to " + c.mode
+        : c.from !== undefined
+          ? (check(c.from, ["base"]) ?? check(c.path, ["head"]))
+          : check(c.path, c.status === "A" ? ["head"] : c.status === "D" ? ["base"] : ["base", "head"]);
     if (why) refusals.push({ path: c.path, reason: why });
   }
   if (!changes.length) refusals.push({ path: "-", reason: "no changed paths" });
@@ -140,7 +183,12 @@ export function references(root: string, commit: string, path: string, generated
     .split("\0")
     .filter(Boolean)
     .map((f) => f.slice(commit.length + 1))
-    .filter((f) => f !== path && !PROSE.has(f) && pathRefusal(f, generated) !== null);
+    .filter(
+      (f) =>
+        f !== path &&
+        !PROSE.has(f) &&
+        (pathRefusal(f, generated) !== null || (WIKI_POST.test(f) && boardPostRefusal(git(root, ["cat-file", "blob", commit + ":" + f])) !== null)),
+    );
 }
 
 /** The whole decision for base..head. Throws DocsOnlyError on any git failure. */
@@ -148,7 +196,12 @@ export function classifyDocsOnly(root: string, base: string, head: string): Verd
   const [b, h] = [base, head].map((r) => git(root, ["rev-parse", "--verify", "--end-of-options", r + "^{commit}"]).trim()) as [string, string];
   const generated = generatedPages(root, h);
   const changes = parseRaw(git(root, ["diff", "--raw", "-z", "-M", "--no-ext-diff", b, h, "--"]));
-  return classify(changes, generated, (p) => references(root, h, p, generated));
+  return classify(
+    changes,
+    generated,
+    (p) => references(root, h, p, generated),
+    (p, side) => git(root, ["cat-file", "blob", (side === "base" ? b : h) + ":" + p]),
+  );
 }
 
 const escape = (s: string) => s.replace(/[\x00-\x1f\x7f]/g, (c) => "\\x" + c.charCodeAt(0).toString(16).padStart(2, "0"));

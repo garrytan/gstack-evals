@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { appendFileSync, chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { classifyDocsOnly, generatedPages, pathRefusal, references } from "../../scripts/docs-only.ts";
+import { boardPostRefusal, classifyDocsOnly, generatedPages, pathRefusal, references } from "../../scripts/docs-only.ts";
 
 // Docs-only pull requests: sample diffs in both directions, each a real commit on a small repo laid out like this one, run
 // through scripts/docs-only.ts, the classifier ci.yml uses to skip typecheck and the test suites. Then the same rule on
@@ -37,6 +37,7 @@ const BASE: Record<string, string> = {
   "wiki/board/2026-11-03-ann-bundle/README.md": "---\nstatus: done\n---\nA bundle.\n",
   "wiki/board/2026-11-03-ann-bundle/data.json": "{}\n",
   "wiki/board/2026-11-04-bob-pinned.md": "---\nstatus: open\n---\nBuild 1.\n",
+  "wiki/board/2026-11-06-ann-title-only.md": "---\nid: 2026-11-06-ann-title-only\nkind: decision\ntitle: Preregistration for base ablation\nstatus: open\n---\nBody.\n",
   "wiki/plans/2026-11-05-bob-arm-prereg/README.md": "---\nstatus: open\n---\nA preregistration.\n",
 };
 
@@ -90,10 +91,13 @@ afterAll(() => rmSync(dirname(dir), { recursive: true, force: true }));
 
 const DOCS: [string, () => void][] = [
   ["a new wiki/board post", () => put("wiki/board/2026-11-08-ann-handoff.md")],
+  ["a new human-facing wiki/board decision post with front matter", () => put("wiki/board/2026-12-12-ab-decision.md", "---\nid: 2026-12-12-ab-decision\nkind: decision\ntitle: Decide whether to use procedure A\nstatus: open\n---\nUse A.\n")],
+  ["a wiki/board decision whose title mentions preregistrations mid-sentence", () => put("wiki/board/2026-12-12-ab-rule.md", "---\nid: 2026-12-12-ab-rule\nkind: decision\ntitle: New preregistrations check a model judge\nstatus: done\n---\nBody.\n")],
   ["a new wiki/board bundle holding only its README", () => put("wiki/board/2026-11-08-ann-decision/README.md")],
   ["a README edit", () => add("README.md")],
   ["a docs page that only root prose (CHANGELOG.md, NOTICE.md) names", () => add("docs/stacks.md")],
   ["a docs page that only another doc (README.md) names", () => add("docs/glossary.md")],
+  ["a docs page that a normal wiki/board decision post names", () => (put("wiki/board/2026-12-12-ab-decision.md", "---\nid: 2026-12-12-ab-decision\nkind: decision\ntitle: Decide whether to use procedure A\nstatus: done\n---\nSee docs/glossary.md.\n"), add("docs/glossary.md"))],
   ["a new post that supersedes an old one and flips its status", () => {
     put("wiki/board/2026-11-08-ann-decision.md");
     writeFileSync(join(dir, "wiki/board/2026-11-02-ann-decision.md"), "---\nstatus: superseded\n---\nA decision.\n");
@@ -113,6 +117,14 @@ const FULL: [string, () => void, string, string][] = [
   ["a README nested inside a wiki/board bundle", () => put("wiki/board/2026-11-03-ann-bundle/sub/README.md"), "wiki/board/2026-11-03-ann-bundle/sub/README.md", "not on the docs allowlist"],
   ["a wiki/board file that is not a post", () => put("wiki/board/notes.md"), "wiki/board/notes.md", "not on the docs allowlist"],
   ["a results post", () => put("wiki/board/2026-11-08-ann-pilot-results.md"), "wiki/board/2026-11-08-ann-pilot-results.md", "results post"],
+  ["a title-only preregistration in wiki/board", () => put("wiki/board/2026-12-12-ab-ablation.md", "---\nid: 2026-12-12-ab-ablation\nkind: decision\ntitle: Preregistration for the sample\nstatus: open\n---\nBody.\n"), "wiki/board/2026-12-12-ab-ablation.md", "preregistration (title)"],
+  ["a quoted title-only preregistration bundle in wiki/board", () => put("wiki/board/2026-12-12-ab-ablation/README.md", "---\nid: 2026-12-12-ab-ablation\nkind: decision\ntitle: \"Preregistration: sample\"\nstatus: open\n---\nBody.\n"), "wiki/board/2026-12-12-ab-ablation/README.md", "preregistration (title)"],
+  ["a board post modified to carry a Preregistration title", () => put("wiki/board/2026-11-02-ann-decision.md", "---\ntitle: 'Preregistration: revised'\nstatus: open\n---\nA decision.\n"), "wiki/board/2026-11-02-ann-decision.md", "preregistration (title)"],
+  ["a base title-only preregistration whose title is changed away", () => put("wiki/board/2026-11-06-ann-title-only.md", "---\nid: 2026-11-06-ann-title-only\nkind: decision\ntitle: Ordinary decision\nstatus: open\n---\nBody.\n"), "wiki/board/2026-11-06-ann-title-only.md", "preregistration (title)"],
+  ["a deleted base title-only preregistration", () => remove("wiki/board/2026-11-06-ann-title-only.md"), "wiki/board/2026-11-06-ann-title-only.md", "preregistration (title)"],
+  ["a renamed base title-only preregistration", () => move("wiki/board/2026-11-06-ann-title-only.md", "wiki/board/2026-12-12-ann-renamed.md"), "wiki/board/2026-12-12-ann-renamed.md", "preregistration (title)"],
+  ["a normal board post renamed and retitled to Preregistration", () => (remove("wiki/board/2026-11-02-ann-decision.md"), put("wiki/board/2026-12-12-ann-decision.md", "---\ntitle: Preregistration for rename\nstatus: done\n---\nA decision.\n")), "wiki/board/2026-12-12-ann-decision.md", "preregistration (title)"],
+  ["a docs page named by a title-only preregistration in wiki/board", () => (put("wiki/board/2026-11-06-ann-title-only.md", "---\nid: 2026-11-06-ann-title-only\nkind: decision\ntitle: Preregistration for base ablation\nstatus: open\n---\nSee docs/glossary.md.\n"), add("docs/glossary.md")), "docs/glossary.md", "named by wiki/board/2026-11-06-ann-title-only.md"],
   ["a wiki/board post a test reads by its id", () => add("wiki/board/2026-11-04-bob-pinned.md"), "wiki/board/2026-11-04-bob-pinned.md", "named by tests/rebuild.test.ts"],
   ["a docs page code names by path", () => add("docs/rig.md"), "docs/rig.md", "named by src/rig.ts"],
   ["a docs page a test reads through path segments", () => add("docs/skill-eval.md"), "docs/skill-eval.md", "named by tests/docs.test.ts"],
@@ -149,12 +161,42 @@ describe("samples that keep full CI", () => {
     commit(() => (writeFileSync(join(dir, ".gstack/generated.json"), "{"), add("README.md")));
     expect(() => classifyDocsOnly(dir, base, "HEAD")).toThrow("does not parse");
   });
+
+  test("boardPostRefusal matches front matter Preregistration titles and ignores body text or normal titles", () => {
+    for (const line of [
+      "title: Preregistration for the sample",
+      'title: "Preregistration: sample"',
+      "title: 'Preregistration''s sample'",
+      "title:   preregistration-v2  ",
+      "title: PREREGISTRATION",
+    ]) {
+      expect(boardPostRefusal("---\n" + line + "\n---\nBody.\n")).toBe("preregistration (title)");
+    }
+    expect(boardPostRefusal("---\r\ntitle: Preregistration for CRLF\r\n---\r\nBody.\r\n")).toBe("preregistration (title)");
+    for (const doc of [
+      "new\n",
+      "---\ntitle: Decide whether to use procedure A\n---\ntitle: Preregistration in body\n",
+      "---\ntitle: New preregistrations check a model judge\n---\nBody.\n",
+      "---\ntitle: Preregistrations overview\n---\nBody.\n",
+    ]) {
+      expect(boardPostRefusal(doc)).toBeNull();
+    }
+  });
 });
 
 describe("the command ci.yml runs, from a copy outside the repo", () => {
   test("writes docs_only=true for a docs-only pull_request run", () => {
     commit(() => put("wiki/board/2026-11-08-ann-handoff.md"));
     expect(cli(["--base", base, "--head", "HEAD"], "pull_request")).toEqual({ code: 0, stdout: "DOCS_ONLY: yes (1 file)\n", output: "docs_only=true\n" });
+  });
+
+  test("writes docs_only=false for a title-only preregistration in wiki/board on a pull_request run", () => {
+    commit(() => put("wiki/board/2026-12-12-ab-ablation.md", "---\nid: 2026-12-12-ab-ablation\nkind: decision\ntitle: Preregistration for the sample\nstatus: open\n---\nBody.\n"));
+    expect(cli(["--base", base, "--head", "HEAD"], "pull_request")).toEqual({
+      code: 1,
+      stdout: 'DOCS_ONLY: no (1 file, 1 refused)\n  "wiki/board/2026-12-12-ab-ablation.md": preregistration (title)\n',
+      output: "docs_only=false\n",
+    });
   });
 
   test("writes docs_only=false on a push or a dispatch, even for a docs-only diff", () => {
