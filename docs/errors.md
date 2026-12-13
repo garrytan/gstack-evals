@@ -646,6 +646,10 @@ Each entry gives the meaning, the fix, and these facts:
 | [E_PROVIDER_PREFLIGHT](#e_provider_preflight) | 2 | U20 |
 | [E_PREFLIGHT_GATE](#e_preflight_gate) | 2 | U20 |
 | [E_JOURNAL_CORRUPT](#e_journal_corrupt) | 2 | U20 |
+| [E_RESTORE_NOT_EMPTY](#e_restore_not_empty) | 2 | U20 |
+| [E_ANCHOR_MISMATCH](#e_anchor_mismatch) | 2 | U20 |
+| [E_REGRADE_CACHED_ARM](#e_regrade_cached_arm) | 2 | U20 |
+| [E_REGRADE_MISMATCH](#e_regrade_mismatch) | 2 | U20 |
 
 ## Exit 1: the edit lost something (FAIL)
 
@@ -5146,6 +5150,38 @@ A review-units cells.ndjson journal contains a non-empty terminated line (a mid-
 Fix: Inspect the named 1-based line number in cells.ndjson, restore the journal from the run's receipts sink copy, or start a new run in a new --out.
 
 Exit 2. Side effects: No new review session runs on --resume (earlier preflight probes or prepared unit files remain on disk); when raised after a completed runner step, that step's settled spend and files stay on disk. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_RESTORE_NOT_EMPTY
+
+A workbench archive restore or compare regrade command was given an --out destination that already holds files or is not an empty directory. Restores refuse non-empty destinations so archived files cannot merge with or overwrite existing outputs.
+
+Fix: Pass a new or empty --out directory path and rerun.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_ANCHOR_MISMATCH
+
+compare regrade was given --anchor &lt;sha256>, and the loop's verified attempt log head row_sha256 does not match it. Local log and archive files are self-consistent only; a mismatch means the local log was rewritten, truncated or points to a different state than the external anchor.
+
+Fix: Verify you passed the expected log-head row_sha256 and inspect the loop's attempts.jsonl against the external anchor record before trusting local outputs.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_REGRADE_CACHED_ARM
+
+compare regrade cannot restore one or more cached arms reused by the requested try: either the try's plan row does not record an earlier origin try for the cached arm (a legacy cached-arm try), the origin try has no valid archived result manifest, or a cached session file is missing from the origin manifest. Offline regrade refuses rather than guessing or reading mutable arm caches.
+
+Fix: Regrade the origin try that produced the arm directly, or rerun the loop on a build that records cached arm origin tries in the attempt log plan row.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_REGRADE_MISMATCH
+
+compare regrade ran the loop's frozen command grader offline under env -i, and either the grader exited non-zero, wrote missing, duplicate, extra or nonfinite scored rows against the dev-slice grid, or produced scores.jsonl bytes that differ from the archived grade/scores.jsonl.
+
+Fix: Inspect the regrade output directory's grader.log, sessions.jsonl and scores.jsonl against the restored archive copy to determine whether archived inputs, the suite or the grader outputs diverged.
+
+Exit 2. Side effects: None on the loop: restored files and regraded outputs stay inside the caller's --out directory, and no model calls or ledger spend occurred. Retry safe: yes. Resumable: no. Owner: U20.
 
 ## Exit 3: calibration failed (INCOMPLETE)
 

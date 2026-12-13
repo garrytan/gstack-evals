@@ -5,6 +5,7 @@ import { REPO_ROOT } from "../cli.ts";
 import { openLocalLedger } from "./ledger/local.ts";
 import { ledgerPath, recordPath } from "./ledger/paths.ts";
 import { closeLoop, graduate, openLoop, runTry, showLog, type LoopDeps } from "../workbench/ops.ts";
+import { indexLoopsCli, regradeTryCli } from "../workbench/replay.ts";
 
 export const HELP = `Usage: gstack-evals compare <command> [options]
 
@@ -17,12 +18,17 @@ export const HELP = `Usage: gstack-evals compare <command> [options]
                                       rule is numeric: "keep if ci_low > 0", "keep if delta > noise" or "keep if delta > <x>".
                                       A 21st try needs --override with the owner's words.
   log <loop dir>                      Verify the attempt log's chain and print the attempt table.
+  index <loops-root> [--out <file>]   Verify attempt logs across loops under <loops-root> and print deterministic JSON
+                                      lookup rows and spend totals (or write to --out). Read-only; opens no ledger.
+  regrade <loop dir> --try <n> --out <empty-dir> [--anchor <log-head-row-sha256>]
+                                      Restore archived try inputs into an empty directory, run the frozen command grader
+                                      under env -i with zero credentials, and byte-compare scores.jsonl against the archive.
   graduate <loop dir> --try <n> --out <draft.md>
                                       Draft a preregistration for a kept try, sized from the frozen decision effect.
   close <loop dir> --reason "<text>"  End the loop with a verdict line.
 
-Ledger: --ledger <local ledger> and --record <approval record>, as for gstack-evals ledger. Exit 0 done, 2 refused or
-incomplete, 10 a cap stop (never retried to change a verdict).`;
+Ledger: --ledger <local ledger> and --record <approval record>, as for gstack-evals ledger (not used by index or
+regrade). Exit 0 done, 2 refused or incomplete, 10 a cap stop (never retried to change a verdict).`;
 
 type Env = Record<string, string | undefined>;
 
@@ -47,15 +53,12 @@ export async function compareCli(argv: string[], io: { out: (s: string) => void;
     io.out(HELP);
     return cmd ? 0 : 2;
   }
-  if (!target || target.startsWith("--")) {
-    io.err("E_USAGE compare " + cmd + " needs its " + (cmd === "open" ? "<loop.json>" : "<loop dir>") + " argument; gstack-evals compare --help");
-    return 2;
-  }
-  const common = ["--ledger", "--record"];
-  const spec: Record<string, { values: string[]; bools?: string[] }> = {
+  const spec: Record<string, { values: string[]; bools?: string[]; offline?: boolean }> = {
     open: { values: ["--root"] },
     try: { values: ["--skill", "--plan", "--next", "--override", "--by", "--source"], bools: ["--dry-run"] },
     log: { values: [] },
+    index: { values: ["--out"], offline: true },
+    regrade: { values: ["--try", "--out", "--anchor"], offline: true },
     graduate: { values: ["--try", "--out"] },
     close: { values: ["--reason"] },
   };
@@ -64,20 +67,45 @@ export async function compareCli(argv: string[], io: { out: (s: string) => void;
     io.err("E_USAGE unknown compare command " + JSON.stringify(cmd) + "; gstack-evals compare --help");
     return 2;
   }
+  if (!target || target.startsWith("--")) {
+    const targetName = cmd === "open" ? "<loop.json>" : cmd === "index" ? "<loops-root>" : "<loop dir>";
+    io.err("E_USAGE compare " + cmd + " needs its " + targetName + " argument; gstack-evals compare --help");
+    return 2;
+  }
+  const common = s.offline ? [] : ["--ledger", "--record"];
   const flags = flagsOf(rest, [...s.values, ...common], s.bools);
   if (typeof flags === "string") {
     io.err("E_USAGE " + flags);
     return 2;
   }
-  const ledger = ledgerPath(flags.get("--ledger"), env).path;
-  let local: ReturnType<typeof openLocalLedger> | null = null;
-  const deps: LoopDeps = { root, record: recordPath(flags.get("--record"), env).path, ledger, local: () => (local ??= openLocalLedger(ledgerPath(flags.get("--ledger"), env))), env, out: io.out, err: io.err };
   const need = (...names: string[]) => {
     const missing = names.filter((n) => !flags.get(n));
     if (missing.length) io.err("E_USAGE compare " + cmd + " needs " + missing.join(" and "));
     return missing.length === 0;
   };
   const dir = resolve(target);
+  if (cmd === "index") {
+    const outFile = flags.get("--out");
+    return indexLoopsCli(dir, outFile !== undefined ? { outFile } : {}, io);
+  }
+  if (cmd === "regrade") {
+    if (!need("--try", "--out")) return 2;
+    const rawTry = flags.get("--try")!;
+    if (!/^(0|[1-9]\d*)$/.test(rawTry)) {
+      io.err("E_USAGE --try takes a whole number from 0");
+      return 2;
+    }
+    const n = Number(rawTry);
+    if (!Number.isSafeInteger(n) || n < 0) {
+      io.err("E_USAGE --try takes a whole number from 0");
+      return 2;
+    }
+    const anchor = flags.get("--anchor");
+    return regradeTryCli(dir, { tryN: n, outDir: resolve(flags.get("--out")!), ...(anchor !== undefined ? { anchor } : {}), root, env }, io);
+  }
+  const ledger = ledgerPath(flags.get("--ledger"), env).path;
+  let local: ReturnType<typeof openLocalLedger> | null = null;
+  const deps: LoopDeps = { root, record: recordPath(flags.get("--record"), env).path, ledger, local: () => (local ??= openLocalLedger(ledgerPath(flags.get("--ledger"), env))), env, out: io.out, err: io.err };
   try {
     if (cmd === "open") return need("--root") ? openLoop(resolve(target), resolve(flags.get("--root")!), deps) : 2;
     if (cmd === "log") return showLog(dir, deps);

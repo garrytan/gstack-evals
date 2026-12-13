@@ -5555,6 +5555,42 @@ export const CODES = {
     resumable: false,
     owner: "U20",
   },
+  E_RESTORE_NOT_EMPTY: {
+    exit: 2,
+    meaning: "A workbench archive restore or compare regrade command was given an --out destination that already holds files or is not an empty directory. Restores refuse non-empty destinations so archived files cannot merge with or overwrite existing outputs.",
+    fix: "Pass a new or empty --out directory path and rerun.",
+    side_effects: NO_SPEND,
+    retry_safe: true,
+    resumable: false,
+    owner: "U20",
+  },
+  E_ANCHOR_MISMATCH: {
+    exit: 2,
+    meaning: "compare regrade was given --anchor <sha256>, and the loop's verified attempt log head row_sha256 does not match it. Local log and archive files are self-consistent only; a mismatch means the local log was rewritten, truncated or points to a different state than the external anchor.",
+    fix: "Verify you passed the expected log-head row_sha256 and inspect the loop's attempts.jsonl against the external anchor record before trusting local outputs.",
+    side_effects: NO_SPEND,
+    retry_safe: true,
+    resumable: false,
+    owner: "U20",
+  },
+  E_REGRADE_CACHED_ARM: {
+    exit: 2,
+    meaning: "compare regrade cannot restore one or more cached arms reused by the requested try: either the try's plan row does not record an earlier origin try for the cached arm (a legacy cached-arm try), the origin try has no valid archived result manifest, or a cached session file is missing from the origin manifest. Offline regrade refuses rather than guessing or reading mutable arm caches.",
+    fix: "Regrade the origin try that produced the arm directly, or rerun the loop on a build that records cached arm origin tries in the attempt log plan row.",
+    side_effects: NO_SPEND,
+    retry_safe: true,
+    resumable: false,
+    owner: "U20",
+  },
+  E_REGRADE_MISMATCH: {
+    exit: 2,
+    meaning: "compare regrade ran the loop's frozen command grader offline under env -i, and either the grader exited non-zero, wrote missing, duplicate, extra or nonfinite scored rows against the dev-slice grid, or produced scores.jsonl bytes that differ from the archived grade/scores.jsonl.",
+    fix: "Inspect the regrade output directory's grader.log, sessions.jsonl and scores.jsonl against the restored archive copy to determine whether archived inputs, the suite or the grader outputs diverged.",
+    side_effects: "None on the loop: restored files and regraded outputs stay inside the caller's --out directory, and no model calls or ledger spend occurred.",
+    retry_safe: true,
+    resumable: false,
+    owner: "U20",
+  },
 } as const satisfies Record<string, CodeInfo>;
 
 export type ReasonCode = keyof typeof CODES;

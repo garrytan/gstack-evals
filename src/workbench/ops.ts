@@ -681,11 +681,18 @@ async function runTryLocked(
     );
   }
   const cached = new Map<string, ArmSession[]>();
+  const cachedOrigins = new Map<string, number>();
   for (const m of c.models) {
     for (const role of roles) {
       if (role === "candidate" || ((s.next.aa || interleaved) && role === "best")) continue;
       const hit = readCachedArm(paths.cache, keyOf(role, m));
-      if (hit) cached.set(role + "|" + m.id, hit.sessions);
+      if (hit) {
+        const key = role + "|" + m.id;
+        cached.set(key, hit.sessions);
+        if (typeof hit.try === "number" && Number.isSafeInteger(hit.try) && hit.try >= 0) {
+          cachedOrigins.set(key, hit.try);
+        }
+      }
     }
   }
   const toRun = (m: LoopConfig["models"][number]) => roles.filter((r) => !cached.has(r + "|" + m.id));
@@ -736,7 +743,10 @@ async function runTryLocked(
         })
       : hosts.map((g) => ({ bucket: g.key, host: g.host, label: "grid-" + g.key, models: g.models, arms: armsOf(g), tasks: c.dev_slice.tasks, trials: c.trials_per_task })).filter((st) => st.arms.length);
   const steps = [...smokeSteps, ...gridSteps];
-  for (const k of hosts.flatMap((g) => g.models.flatMap((m) => armsOf(g).map((r) => r + "|" + m.id)))) cached.delete(k);
+  for (const k of hosts.flatMap((g) => g.models.flatMap((m) => armsOf(g).map((r) => r + "|" + m.id)))) {
+    cached.delete(k);
+    cachedOrigins.delete(k);
+  }
   const missingCached: string[] = [];
   for (const [k, list] of cached) {
     const gone = [...new Set(list.flatMap((x) => [...x.files, ...(x.transcript ? [x.transcript] : [])]).filter((p) => !existsSync(p)))];
@@ -845,7 +855,7 @@ async function runTryLocked(
   }
 
   if (a.override) appendLog(paths.log, paths.archive, "override", { try: s.next.n, quotes: [a.override] }, now());
-  appendLog(paths.log, paths.archive, "plan", { try: s.next.n, aa: s.next.aa, skill_sha: a.skill_sha, best_sha: s.best, plan: { question: plan.question, decision: plan.decision, stop_rule: plan.stop_rule }, plan_sha256: plan.sha256, dev_slice_digest: frozen.dev_slice_digest, worst_micros: worst, cached: [...cached.keys()], dir: tryDir, ...(interleavedSchedule ? { execution_order: "interleaved", interleaved_balance: interleavedSchedule.balance } : {}) }, now());
+  appendLog(paths.log, paths.archive, "plan", { try: s.next.n, aa: s.next.aa, skill_sha: a.skill_sha, best_sha: s.best, plan: { question: plan.question, decision: plan.decision, stop_rule: plan.stop_rule }, plan_sha256: plan.sha256, dev_slice_digest: frozen.dev_slice_digest, worst_micros: worst, cached: [...cached.keys()], cached_origins: Object.fromEntries([...cached.keys()].flatMap((k) => (cachedOrigins.has(k) ? [[k, cachedOrigins.get(k)!]] : []))), dir: tryDir, ...(interleavedSchedule ? { execution_order: "interleaved", interleaved_balance: interleavedSchedule.balance } : {}) }, now());
   mkdirSync(tryDir, { recursive: true });
 
   const started = now();
@@ -1028,7 +1038,7 @@ async function runTryLocked(
     const gaps = [...[...want].filter((k) => scored.get(k) !== 1), ...[...scored.keys()].filter((k) => !want.has(k))];
     if (gaps.length) throw new Stop("E_TRY_INCOMPLETE", 2, "the scored sessions do not match the dev slice one to one (" + gaps.length + " cell(s) missing, repeated or outside it), so a dropped task cannot pass as a result: " + gaps.slice(0, 3).map(formatScoredKey).join("; "));
     stage = "archive";
-    const archived = archiveRun(paths.archive, c.loop_id + "/" + seq, [...files, ...(existsSync(join(tryDir, "grade", "scores.jsonl")) ? [join(tryDir, "grade", "scores.jsonl")] : [])]);
+    const archived = archiveRun(paths.archive, c.loop_id + "/" + seq, [...files, ...(existsSync(join(tryDir, "grade", "sessions.jsonl")) ? [join(tryDir, "grade", "sessions.jsonl")] : []), ...(existsSync(join(tryDir, "grade", "scores.jsonl")) ? [join(tryDir, "grade", "scores.jsonl")] : [])]);
     if (archived.missing.length) throw new Stop("E_ARCHIVE_PUT", 2, archived.missing.length + " raw output(s) the runner named are missing, so the try's outputs are not all kept: " + archived.missing.slice(0, 3).join(", "));
     const graded = new Map(all.map((x) => [x.model + "\u0000" + x.arm + "\u0000" + x.task + "\u0000" + x.trial, x]));
     for (const m of c.models) {

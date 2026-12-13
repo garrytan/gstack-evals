@@ -267,7 +267,7 @@ const checkoutProblem = (root: string, evalsSha: string, checkout: Checkout): st
 };
 
 /** The suite file a review-units --suite value names: an id under the lane's suites dir, or a path from the checkout. */
-const suitePath = (suite: string, root: string) => (/^[a-z0-9][a-z0-9-]*$/.test(suite) ? join(SUITES_DIR, suite + ".json") : resolve(root, suite));
+export const suitePath = (suite: string, root: string) => (/^[a-z0-9][a-z0-9-]*$/.test(suite) ? join(SUITES_DIR, suite + ".json") : resolve(root, suite));
 
 /**
  * The suite's sha256 as review-units loads it, so a cache key moves when a unit's head or check does. A sealed suite's
@@ -316,6 +316,46 @@ export function reviewFailure(r: Pick<TrialRecord, "termination" | "provider_sto
     default:
       return "upstream";
   }
+}
+
+/**
+ * Pure path bindings for turning validated review-units journal entries into ArmSession records.
+ * Used both by reviewUnitsRunner on live step directories and by offline regrade on restored copies.
+ */
+export interface ReviewSessionPaths {
+  cellsFile: string;
+  unitsFile?: string | null;
+  taskDirs?: ReadonlyMap<string, string>;
+  transcriptFor?: (entry: ReviewEntry, taskDir: string | undefined) => string | null;
+}
+
+/** Pure conversion from review-units journal entries to ArmSession records without touching the filesystem. */
+export function reviewJournalToSessions(journal: readonly ReviewEntry[], paths: ReviewSessionPaths): ArmSession[] {
+  const sessions: ArmSession[] = [];
+  for (const e of journal) {
+    const role = e.cell.arm as ArmRole;
+    const failure = reviewFailure(e.record, { codexAllowanceStops: e.codex?.allowance_stops });
+    const task = paths.taskDirs?.get(e.cell.unit);
+    const kept = paths.transcriptFor ? paths.transcriptFor(e, task) : null;
+    const refused = e.cost?.refused ?? 0;
+    const kind = (e.parse as { kind?: string } | undefined)?.kind;
+    const gap = kind === "malformed" || kind === "incomplete" ? kind : null;
+    sessions.push({
+      model: e.cell.model,
+      arm: role,
+      task: e.cell.unit,
+      trial: e.cell.pass,
+      value: failure === null || failure === "arm_failure" ? (e.record.check === null ? null : e.record.check ? 1 : 0) : null,
+      failure,
+      opened: e.record.opened,
+      procedure: null,
+      transcript: kept,
+      ...(refused > 0 ? { refused } : {}),
+      ...(gap ? { gap } : {}),
+      files: [paths.cellsFile, ...(paths.unitsFile ? [paths.unitsFile] : []), ...(kept ? [kept] : [])],
+    });
+  }
+  return sessions;
 }
 
 /**
@@ -514,18 +554,20 @@ export function reviewUnitsRunner(c: LoopConfig & { runner: ReviewUnitsRunnerCon
           console.error(warning);
         });
         const unitsFile = join(out, "units.json");
-        const taskDir = new Map(existsSync(unitsFile) ? (JSON.parse(readFileSync(unitsFile, "utf8")) as { units: { id: string; task: string }[] }).units.map((u) => [u.id, u.task]) : []);
-        for (const e of journal) {
-          const role = e.cell.arm as ArmRole;
-          const failure = reviewFailure(e.record, { codexAllowanceStops: e.codex?.allowance_stops });
-          const task = taskDir.get(e.cell.unit);
-          const transcript = task === undefined ? null : join(sessionDir(out, e.cell.model, e.cell.arm, task, e.cell.pass), "host", "transcript.ndjson");
-          const kept = transcript !== null && existsSync(transcript) ? transcript : null;
-          const refused = e.cost?.refused ?? 0;
-          const kind = (e.parse as { kind?: string } | undefined)?.kind;
-          const gap = kind === "malformed" || kind === "incomplete" ? kind : null;
-          sessions.push({ model: e.cell.model, arm: role, task: e.cell.unit, trial: e.cell.pass, value: failure === null || failure === "arm_failure" ? (e.record.check === null ? null : e.record.check ? 1 : 0) : null, failure, opened: e.record.opened, procedure: null, transcript: kept, ...(refused > 0 ? { refused } : {}), ...(gap ? { gap } : {}), files: [join(out, "cells.ndjson"), ...(existsSync(unitsFile) ? [unitsFile] : []), ...(kept ? [kept] : [])] });
-        }
+        const hasUnits = existsSync(unitsFile);
+        const taskDirs = new Map(hasUnits ? (JSON.parse(readFileSync(unitsFile, "utf8")) as { units: { id: string; task: string }[] }).units.map((u) => [u.id, u.task]) : []);
+        sessions.push(
+          ...reviewJournalToSessions(journal, {
+            cellsFile: join(out, "cells.ndjson"),
+            unitsFile: hasUnits ? unitsFile : null,
+            taskDirs,
+            transcriptFor: (e, task) => {
+              if (task === undefined) return null;
+              const transcript = join(sessionDir(out, e.cell.model, e.cell.arm, task, e.cell.pass), "host", "transcript.ndjson");
+              return existsSync(transcript) ? transcript : null;
+            },
+          }),
+        );
       }
       return sessions;
     },
