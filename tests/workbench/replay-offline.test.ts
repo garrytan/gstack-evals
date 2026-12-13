@@ -3,7 +3,7 @@
 // scripts/workbench/review-units-grader-v2.ts under env -i with zero API calls or credentials.
 import { afterAll, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { REPO_ROOT } from "../../src/cli.ts";
@@ -24,13 +24,17 @@ import {
 } from "../../src/workbench/archive.ts";
 import {
   graderKey,
+  graderPinProblem,
   reviewJournalToSessions,
   reviewUnitsRunner,
+  type ArmRequest,
+  type ArmRunner,
+  type ArmSession,
   type Exec,
 } from "../../src/workbench/arms.ts";
 import { appendLog, readLog } from "../../src/workbench/log.ts";
 import type { LoopConfig } from "../../src/workbench/loop.ts";
-import { lockHoldoutSplit, parseHillclimbTemplate, type HillclimbMetrics } from "../../src/workbench/hillclimb.ts";
+import { computeGraderManifestDigest, lockHoldoutSplit, parseHillclimbTemplate, type HillclimbMetrics } from "../../src/workbench/hillclimb.ts";
 import { loopPaths, openLoop, runHillclimbTry, runTry, type LoopDeps } from "../../src/workbench/ops.ts";
 import {
   buildStudyIndex,
@@ -1429,6 +1433,506 @@ describe("compare index & compare regrade end-to-end through real runTry", () =>
       expect(Object.keys(regradeTry3.origin_manifests).map(Number).sort((a, b) => a - b)).toEqual([0, 2]);
     } finally {
       holder.local?.close();
+    }
+  });
+
+  test("compare index --out refuses targets inside loopsRoot or any loop dir before writing, while stdout and outside --out work", async () => {
+    const ctx = setupReviewLoop({ loopId: "loop-a" });
+    try {
+      expect(await runTry(ctx.loopDir, { skill_sha: BASE_SHA, plan: "noise|floor|keep if delta > noise" }, ctx.deps)).toBe(0);
+
+      const loopJsonPath = join(ctx.loopDir, "loop.json");
+      const attemptsPath = join(ctx.loopDir, "attempts.jsonl");
+      const loopJsonBefore = sha(readFileSync(loopJsonPath));
+      const attemptsBefore = sha(readFileSync(attemptsPath));
+
+      const symParent = join(ctx.dir, "sym-loop-parent");
+      symlinkSync(ctx.loopDir, symParent);
+
+      const leafSym = join(ctx.dir, "sym-to-attempts.json");
+      symlinkSync(attemptsPath, leafSym);
+
+      const danglingSym = join(ctx.dir, "sym-dangling-inside.json");
+      symlinkSync(join(ctx.loopDir, "future-index.json"), danglingSym);
+
+      const outsideTarget = join(ctx.dir, "outside-link-dest.json");
+      const insideSymToOutside = join(ctx.loopDir, "sym-to-outside.json");
+      symlinkSync(outsideTarget, insideSymToOutside);
+
+      const unsafeTargets = [
+        join(ctx.loopDir, "attempts.jsonl"),
+        join(ctx.loopDir, "loop.json"),
+        join(ctx.loopDir, "..", "other", "..", "loop-a", "attempts.jsonl"),
+        join(symParent, "attempts.jsonl"),
+        join(symParent, "nested", "index.json"),
+        leafSym,
+        danglingSym,
+        insideSymToOutside,
+        join(ctx.loopsRoot, "index.json"),
+      ];
+
+      for (const target of unsafeTargets) {
+        const out: string[] = [];
+        const err: string[] = [];
+        const exit = await compareCli(["index", ctx.loopsRoot, "--out", target], { out: (s) => out.push(s), err: (s) => err.push(s) }, {});
+        expect(exit).toBe(2);
+        expect(err.join("\n")).toContain("E_USAGE");
+        expect(out).toHaveLength(0);
+        expect(sha(readFileSync(loopJsonPath))).toBe(loopJsonBefore);
+        expect(sha(readFileSync(attemptsPath))).toBe(attemptsBefore);
+        expect(readdirSync(ctx.loopDir).filter((f) => f.includes(".tmp-"))).toEqual([]);
+        expect(readdirSync(ctx.loopsRoot).filter((f) => f.includes(".tmp-"))).toEqual([]);
+        expect(readdirSync(ctx.dir).filter((f) => f.includes(".tmp-"))).toEqual([]);
+      }
+      expect(lstatSync(leafSym).isSymbolicLink()).toBe(true);
+      expect(existsSync(outsideTarget)).toBe(false);
+
+      // Subsequent compare index to stdout and to a separate destination outside loopsRoot still exit 0
+      const stdoutOut: string[] = [];
+      const stdoutErr: string[] = [];
+      expect(await compareCli(["index", ctx.loopsRoot], { out: (s) => stdoutOut.push(s), err: (s) => stdoutErr.push(s) }, {})).toBe(0);
+      expect(stdoutErr).toHaveLength(0);
+      const parsedStdout = JSON.parse(stdoutOut.join("\n"));
+      expect(parsedStdout.loops).toHaveLength(1);
+
+      const sepOut = join(ctx.dir, "separate-out", "index.json");
+      const sepPrefixOut = ctx.loopsRoot + "-outside/index.json";
+      for (const okOut of [sepOut, sepPrefixOut]) {
+        const fileOut: string[] = [];
+        const fileErr: string[] = [];
+        expect(await compareCli(["index", ctx.loopsRoot, "--out", okOut], { out: (s) => fileOut.push(s), err: (s) => fileErr.push(s) }, {})).toBe(0);
+        expect(fileErr).toHaveLength(0);
+        expect(JSON.parse(readFileSync(okOut, "utf8"))).toEqual(parsedStdout);
+      }
+    } finally {
+      ctx.close();
+    }
+  });
+
+  test("compare regrade passes --no-env-file to bun without changing graderPinProblem, blocking <root>/.env leaks while keeping non-bun graders intact", async () => {
+    const dir = scratch("dotenv-boundary-");
+    const fakeRoot = join(dir, "repo");
+    mkdirSync(join(fakeRoot, "scripts"), { recursive: true });
+    const envVar = ["FAKE", "TEST", "KEY"].join("_");
+    const relBunGrader = "scripts/bun-dotenv-grader.ts";
+    const absBunGrader = join(fakeRoot, relBunGrader);
+    writeFileSync(
+      absBunGrader,
+      [
+        'import { readFileSync, writeFileSync } from "node:fs";',
+        "const [inPath, outPath] = process.argv.slice(2);",
+        "const observed = process.env[" + JSON.stringify(envVar) + "] ?? null;",
+        'console.error("OBSERVED_DOTENV=" + JSON.stringify(observed));',
+        'const rows = readFileSync(inPath!, "utf8").trim().split("\\n").filter(Boolean).map((l) => JSON.parse(l));',
+        'const out = rows.filter((r) => r.failure === null || r.failure === "arm_failure").map((r) => JSON.stringify({ model: r.model, arm: r.arm, task: r.task, trial: r.trial, value: 1 }));',
+        'writeFileSync(outPath!, out.join("\\n") + "\\n");',
+      ].join("\n") + "\n",
+    );
+    const bunGraderSha = sha(readFileSync(absBunGrader));
+
+    const relPyGrader = "scripts/py-grader.py";
+    const absPyGrader = join(fakeRoot, relPyGrader);
+    writeFileSync(
+      absPyGrader,
+      [
+        "import json, sys",
+        "in_path, out_path = sys.argv[1], sys.argv[2]",
+        "with open(in_path, 'r', encoding='utf-8') as f:",
+        "    rows = [json.loads(line) for line in f if line.strip()]",
+        "out = [",
+        "    json.dumps({'model': r['model'], 'arm': r['arm'], 'task': r['task'], 'trial': r['trial'], 'value': 1})",
+        "    for r in rows if r['failure'] is None or r['failure'] == 'arm_failure'",
+        "]",
+        "with open(out_path, 'w', encoding='utf-8') as f:",
+        "    f.write('\\n'.join(out) + '\\n')",
+      ].join("\n") + "\n",
+    );
+    const pyGraderSha = sha(readFileSync(absPyGrader));
+
+    const makeFakeRunner = (): ArmRunner => ({
+      kind: "fake",
+      pins: (m) => ({
+        fixture_tree: "f-dotenv",
+        verifier: "v1",
+        image_digest: null,
+        recipe: "r1",
+        host_version: m.host,
+        adapter_sha256: "a1",
+        isolation: "none",
+        timeout_s: 60,
+        env_values: null,
+        policy: null,
+      }),
+      preflight: () => null,
+      route: (d) => ({ kind: "l1-ledger", ledger: join(d, "l1.jsonl") }),
+      plan: (req) => [["fake", req.dir]],
+      async run(req: ArmRequest): Promise<ArmSession[]> {
+        mkdirSync(req.dir, { recursive: true });
+        const rows: object[] = [{ kind: "approval", id: "approval", usd_micros: req.lease.reserved_micros }];
+        const sessions: ArmSession[] = [];
+        for (const m of req.models) {
+          for (const a of req.arms) {
+            for (const task of req.tasks) {
+              for (let trial = 1; trial <= req.trials; trial++) {
+                const id = [m.id, a.role, task, trial].join("/");
+                rows.push({ kind: "reserve", id, usd_micros: 1_000_000 }, { kind: "settle", id, usd_micros: 300_000 });
+                const tr = join(req.dir, id.replaceAll("/", "_") + ".txt");
+                writeFileSync(tr, a.role === "none" ? "plain" : "opened; PROCEDURE ran");
+                sessions.push({ model: m.id, arm: a.role, task, trial, value: 1, failure: null, opened: a.role !== "none", procedure: null, transcript: tr, files: [tr] });
+              }
+            }
+          }
+        }
+        writeFileSync(join(req.dir, "l1.jsonl"), rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+        return sessions;
+      },
+    });
+
+    const runLoopCase = async (loopId: string, grader: LoopConfig["grader"]) => {
+      const sub = join(dir, loopId);
+      mkdirSync(sub, { recursive: true });
+      const cfg = loopConfig({
+        loop_id: loopId,
+        skill: { name: "review", repo: "garrytan/gstack", path: "review/SKILL.md", base_sha: BASE_SHA },
+        grader,
+        ledger: { item: "item-" + loopId },
+      });
+      const rec = join(sub, "record");
+      const led = join(sub, "ledger.sqlite");
+      recordApproval(rec, { action: "init", item: cfg.ledger.item, cap_micros: 2000 * 1_000_000, quotes: [cfg.approval], admission: "warn" });
+      const cfgPath = join(sub, "loop.json");
+      writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + "\n");
+      const loopsRoot = join(sub, "loops");
+      let local: LocalLedger | null = null;
+      const deps: LoopDeps = {
+        root: fakeRoot,
+        record: rec,
+        ledger: led,
+        local: () => (local ??= LocalLedger.open(led)),
+        runner: () => makeFakeRunner(),
+        env: STUB_PREFLIGHT_ENV,
+        out: () => {},
+        err: () => {},
+        preflightFetch: mockOkPreflightFetch,
+        preflightSelftest: mockOkPreflightSelftest,
+      };
+      try {
+        expect(openLoop(cfgPath, loopsRoot, deps)).toBe(0);
+        const loopDir = join(loopsRoot, "review", loopId);
+        expect(await runTry(loopDir, { skill_sha: BASE_SHA, plan: "noise|floor|keep if delta > noise" }, deps)).toBe(0);
+        return { loopDir, cfg };
+      } finally {
+        (local as LocalLedger | null)?.close();
+      }
+    };
+
+    const bunLoop = await runLoopCase("bun-dotenv-r1", {
+      kind: "command",
+      id: "bun-dotenv-grader",
+      argv: ["bun", relBunGrader],
+      sha256: bunGraderSha,
+    });
+    const pyLoop = await runLoopCase("py-control-r1", {
+      kind: "command",
+      id: "py-grader",
+      argv: ["python3", relPyGrader],
+      sha256: pyGraderSha,
+    });
+
+    // Plant throwaway .env in fakeRoot after try 0 completes
+    writeFileSync(join(fakeRoot, ".env"), envVar + "=sentinel\n");
+
+    // 1. Bun grader: graderPinProblem untouched, child observes null (no .env leak), replay byte-identical
+    expect(graderPinProblem(bunLoop.cfg.grader, fakeRoot)).toBeNull();
+    const outBun = join(dir, "out-bun-dotenv");
+    const resBun = await replayTryOffline(bunLoop.loopDir, { tryN: 0, outDir: outBun, root: fakeRoot });
+    expect(resBun.byte_identical).toBe(true);
+    const bunLog = readFileSync(join(outBun, "regrade", "grader.log"), "utf8");
+    expect(bunLog).toContain("OBSERVED_DOTENV=null");
+    expect(bunLog).not.toContain("sentinel");
+
+    // Verify pin validation still rejects runtime flags in loop.json argv (graderPinProblem unchanged)
+    expect(
+      graderPinProblem(
+        { kind: "command", id: "bun-flag-pin", argv: ["bun", "--no-env-file", relBunGrader], sha256: bunGraderSha },
+        fakeRoot,
+      ),
+    ).not.toBeNull();
+
+    // 2. Non-Bun grader: --no-env-file is NOT injected, execution succeeds byte-identically
+    const seenPyArgv: string[][] = [];
+    const resPy = await replayTryOffline(pyLoop.loopDir, {
+      tryN: 0,
+      outDir: join(dir, "out-py-control"),
+      root: fakeRoot,
+      exec: async (argv, o) => {
+        seenPyArgv.push(argv);
+        const proc = Bun.spawnSync(["env", "-i", "PATH=" + (o.env.PATH ?? ""), ...argv], { cwd: o.cwd });
+        return proc.exitCode;
+      },
+    });
+    expect(resPy.byte_identical).toBe(true);
+    expect(seenPyArgv).toHaveLength(1);
+    expect(seenPyArgv[0]![0]).toBe("python3");
+    expect(seenPyArgv[0]![1]).toBe(relPyGrader);
+    expect(seenPyArgv[0]).not.toContain("--no-env-file");
+  });
+
+  test("compare regrade fails closed with E_REGRADE_GRADER_LOCK before invoking mutable code when hillclimb.grader_lock is configured or pinned in budget", async () => {
+    const dir = scratch("regrade-grader-lock-");
+    const fakeRoot = join(dir, "repo");
+    const scriptsDir = join(fakeRoot, "scripts", "workbench");
+    mkdirSync(scriptsDir, { recursive: true });
+    const invLog = join(dir, "grader-invocations.log");
+    const helperPath = join(scriptsDir, "lock-helper.ts");
+    const mainPath = join(scriptsDir, "lock-grader.ts");
+    const helperV1 = "export const DELTA = 0;\n";
+    const mainSrc = [
+      'import { appendFileSync, readFileSync, writeFileSync } from "node:fs";',
+      'import { DELTA } from "./lock-helper.ts";',
+      "const [inPath, outPath] = process.argv.slice(2);",
+      "appendFileSync(" + JSON.stringify(invLog) + ', "RUN=" + import.meta.path + "\\n");',
+      'const rows = readFileSync(inPath!, "utf8").trim().split("\\n").filter(Boolean).map((l) => JSON.parse(l));',
+      'const out = rows.filter((r) => r.failure === null || r.failure === "arm_failure").map((r) => JSON.stringify({ model: r.model, arm: r.arm, task: r.task, trial: r.trial, value: (r.value ?? 0) + DELTA }));',
+      'writeFileSync(outPath!, out.join("\\n") + "\\n");',
+    ].join("\n") + "\n";
+    writeFileSync(helperPath, helperV1);
+    writeFileSync(mainPath, mainSrc);
+    const mainSha = sha(readFileSync(mainPath));
+    const helperSha = sha(readFileSync(helperPath));
+
+    const matDir = join(dir, "mat");
+    mkdirSync(matDir, { recursive: true });
+    writeFileSync(join(matDir, "lock-helper.ts"), helperV1);
+    writeFileSync(join(matDir, "lock-grader.ts"), mainSrc);
+    chmodSync(join(matDir, "lock-helper.ts"), 0o444);
+    chmodSync(join(matDir, "lock-grader.ts"), 0o444);
+    chmodSync(matDir, 0o555);
+
+    try {
+      const files = [
+        { path: "lock-grader.ts", sha256: mainSha, bytes: Buffer.byteLength(mainSrc), mode: "0444" as const },
+        { path: "lock-helper.ts", sha256: helperSha, bytes: Buffer.byteLength(helperV1), mode: "0444" as const },
+      ];
+      const manifestDigest = computeGraderManifestDigest(files);
+      const lockPath = join(dir, "grader.lock.json");
+      writeFileSync(
+        lockPath,
+        JSON.stringify({ schema_version: 1, kind: "gstack-eval-grader-lock", root: "scripts/workbench", materialized_dir: matDir, manifest_sha256: manifestDigest, files }, null, 2) + "\n",
+      );
+
+      const tpl = JSON.parse(readFileSync(join(REPO_ROOT, "src/workbench/templates/review-false-blocker-hillclimb.loop.json"), "utf8"));
+      const units = Array.from({ length: 20 }, (_, i) => "garrytan/gstack#" + (4200 + i) + "@" + sha("rl" + i).slice(0, 12));
+      const split = lockHoldoutSplit(units, { holdoutFraction: 0.3, seed: "regrade-lock-seed" });
+      const lockExec = () => ({
+        exitCode: 0,
+        stdout: JSON.stringify({ ok: true, status: "ok", file_count: 2, manifest_sha256: manifestDigest, materialized_dir: matDir, violations: [] }),
+        stderr: "",
+      });
+
+      const makeFakeRunner = (): ArmRunner => ({
+        kind: "fake",
+        pins: (m) => ({
+          fixture_tree: "f-lock",
+          verifier: "v1",
+          image_digest: null,
+          recipe: "r1",
+          host_version: m.host,
+          adapter_sha256: "a1",
+          isolation: "none",
+          timeout_s: 60,
+          env_values: null,
+          policy: null,
+        }),
+        preflight: () => null,
+        route: (d) => ({ kind: "l1-ledger", ledger: join(d, "l1.jsonl") }),
+        plan: (req) => [["fake", req.dir]],
+        async run(req: ArmRequest): Promise<ArmSession[]> {
+          mkdirSync(req.dir, { recursive: true });
+          const rows: object[] = [{ kind: "approval", id: "approval", usd_micros: req.lease.reserved_micros }];
+          const sessions: ArmSession[] = [];
+          for (const m of req.models) {
+            for (const a of req.arms) {
+              for (const [i, task] of req.tasks.entries()) {
+                for (let trial = 1; trial <= req.trials; trial++) {
+                  const id = [m.id, a.role, task, trial].join("/");
+                  rows.push({ kind: "reserve", id, usd_micros: 1_000_000 }, { kind: "settle", id, usd_micros: 300_000 });
+                  const tr = join(req.dir, id.replaceAll("/", "_") + ".txt");
+                  writeFileSync(tr, a.role === "none" ? "plain" : "opened; PROCEDURE ran");
+                  sessions.push({ model: m.id, arm: a.role, task, trial, value: i % 2 === 0 ? 1 : 0, failure: null, opened: a.role !== "none", procedure: null, transcript: tr, files: [tr] });
+                }
+              }
+            }
+          }
+          writeFileSync(join(req.dir, "l1.jsonl"), rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+          return sessions;
+        },
+      });
+
+      const createHillclimbLoop = async (loopId: string, withConfigLock: boolean, withRuntimeLock: boolean, customBudgetPath?: string) => {
+        const sub = join(dir, loopId);
+        mkdirSync(sub, { recursive: true });
+        const policy = parseHillclimbTemplate({
+          ...tpl,
+          hillclimb: {
+            ...tpl.hillclimb,
+            split_seed: "regrade-lock-seed",
+            ...(withConfigLock
+              ? { grader_lock: { lock_path: lockPath, materialized_dir: matDir, expect_manifest_sha256: manifestDigest, check_source: true } }
+              : {}),
+          },
+        });
+        const baseCfg = loopConfig();
+        const cfg = {
+          ...loopConfig({
+            loop_id: loopId,
+            ledger: { item: "item-" + loopId },
+            models: [{ id: "claude-opus-5-5", host: "claude" }],
+            runner: { ...baseCfg.runner, units: split.devUnitIds } as typeof baseCfg.runner,
+            grader: { kind: "command", id: "lock-grader", argv: ["bun", "scripts/workbench/lock-grader.ts"], sha256: mainSha },
+            per_try_cap_usd: 35,
+            session_allowance_usd: 3.5,
+            smoke_session_usd: 1.0,
+            baseline_seeding: "per-arm",
+            dev_slice: { tasks: split.devUnitIds, task_digests: split.lock.dev_unit_digests },
+            heldout_slice: { tasks: split.lock.holdout_count, task_digests: split.lock.holdout_unit_digests },
+          }),
+          hillclimb: policy,
+        };
+        const rec = join(sub, "record");
+        const led = join(sub, "ledger.sqlite");
+        recordApproval(rec, { action: "init", item: cfg.ledger.item, cap_micros: 150 * 1_000_000, quotes: [cfg.approval], admission: "warn" });
+        const cfgPath = join(sub, "loop.json");
+        writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + "\n");
+        const loopsRoot = join(sub, "loops");
+        let local: LocalLedger | null = null;
+        const deps: LoopDeps = {
+          root: fakeRoot,
+          record: rec,
+          ledger: led,
+          local: () => (local ??= LocalLedger.open(led)),
+          runner: () => makeFakeRunner(),
+          env: STUB_PREFLIGHT_ENV,
+          out: () => {},
+          err: () => {},
+          preflightFetch: mockOkPreflightFetch,
+          preflightSelftest: mockOkPreflightSelftest,
+        };
+        try {
+          expect(openLoop(cfgPath, loopsRoot, deps)).toBe(0);
+          const loopDir = join(loopsRoot, cfg.skill.name, cfg.loop_id);
+          const t0 = await runHillclimbTry(
+            loopDir,
+            {
+              tryArgs: { skill_sha: cfg.skill.base_sha, plan: "noise|floor|keep if delta > noise" },
+              holdoutLock: split.lock,
+              ...(customBudgetPath ? { budgetPath: customBudgetPath } : {}),
+              ...(withRuntimeLock ? { graderLock: { lock_path: lockPath, materialized_dir: matDir, expect_manifest_sha256: manifestDigest, check_source: true } } : {}),
+              ...(withConfigLock || withRuntimeLock ? { graderLockExec: lockExec } : {}),
+            },
+            deps,
+          );
+          expect(t0.exit).toBe(0);
+          return loopDir;
+        } finally {
+          (local as LocalLedger | null)?.close();
+        }
+      };
+
+      const configLockedLoop = await createHillclimbLoop("hc-config-locked", true, false);
+      const runtimeLockedLoop = await createHillclimbLoop("hc-runtime-locked", false, true);
+      const customLockedLoop = await createHillclimbLoop("hc-custom-budget-locked", false, true, join(dir, "ext-locked-budget.json"));
+      const customUnlockedLoop = await createHillclimbLoop("hc-custom-budget-unlocked", false, false, join(dir, "ext-unlocked-budget.json"));
+      const unlockedLoop = await createHillclimbLoop("hc-unlocked-ctrl", false, false);
+
+      // Clear invocation log after live try 0 runs
+      rmSync(invLog, { force: true });
+
+      const expectLockedRefusal = async (loopDir: string, outName: string) => {
+        const outDir = join(dir, outName);
+        const out: string[] = [];
+        const err: string[] = [];
+        const exit = await compareCli(["regrade", loopDir, "--try", "0", "--out", outDir], { out: (s) => out.push(s), err: (s) => err.push(s) }, { PATH: process.env.PATH }, fakeRoot);
+        expect(exit).toBe(2);
+        expect(err.join("\n")).toContain("E_REGRADE_GRADER_LOCK");
+        expect(existsSync(outDir)).toBe(false);
+        expect(existsSync(invLog)).toBe(false);
+      };
+
+      // 1. Source unchanged: refuses with E_REGRADE_GRADER_LOCK, 0 grader invocations
+      await expectLockedRefusal(configLockedLoop, "out-locked-unchanged");
+
+      // 2. Runtime-supplied graderLock (default budget and custom external budgetPath stamped in attempts.jsonl): both refuse with E_REGRADE_GRADER_LOCK
+      await expectLockedRefusal(runtimeLockedLoop, "out-runtime-locked");
+      expect(existsSync(join(customLockedLoop, "hillclimb-budget.json"))).toBe(false);
+      await expectLockedRefusal(customLockedLoop, "out-custom-budget-locked");
+
+      // 3. Positive controls: non-locked hillclimb loops (default budget and custom external budgetPath) still regrade byte-identically
+      const ctrlRes = await replayTryOffline(unlockedLoop, { tryN: 0, outDir: join(dir, "out-unlocked-ctrl"), root: fakeRoot });
+      expect(ctrlRes.byte_identical).toBe(true);
+      expect(existsSync(join(customUnlockedLoop, "hillclimb-budget.json"))).toBe(false);
+      const customUnlockedRes = await replayTryOffline(customUnlockedLoop, { tryN: 0, outDir: join(dir, "out-custom-unlocked-ctrl"), root: fakeRoot });
+      expect(customUnlockedRes.byte_identical).toBe(true);
+      rmSync(invLog, { force: true });
+
+      // 3a. Legacy hillclimb loop lacking both hillclimb-budget.json and grader_locked marker fails closed
+      const legacyHcDir = join(dir, "legacy-hc-no-budget");
+      mkdirSync(legacyHcDir, { recursive: true });
+      const unlockedPaths = loopPaths(unlockedLoop);
+      writeFileSync(join(legacyHcDir, "loop.json"), readFileSync(unlockedPaths.config));
+      const legacyArchive = join(legacyHcDir, "archive");
+      const unlockedSrc = localArchiveSource(unlockedPaths.archive);
+      for (const r of readLog(unlockedPaths.log, unlockedPaths.archive)) {
+        if (r.kind === "result" && typeof r.archive_manifest === "string") {
+          const mBuf = unlockedSrc.get(r.archive_manifest)!;
+          archivePut(legacyArchive, mBuf, r.archive_manifest);
+          const m = JSON.parse(mBuf.toString("utf8")) as Manifest;
+          for (const f of m.files) archivePut(legacyArchive, unlockedSrc.get(f.sha256)!, f.sha256);
+        }
+        const { seq: _s, kind, at, prev_sha256: _p, row_sha256: _h, grader_locked: _gl, ...fields } = r;
+        appendLog(join(legacyHcDir, "attempts.jsonl"), legacyArchive, kind, fields, new Date(at));
+      }
+      await expectLockedRefusal(legacyHcDir, "out-legacy-no-budget");
+
+      // 3b. Malformed or non-regular hillclimb-budget.json variants fail closed with E_REGRADE_GRADER_LOCK
+      const budgetFile = join(unlockedLoop, "hillclimb-budget.json");
+      const savedBudget = readFileSync(budgetFile);
+      const badVariants: Array<[string, () => void]> = [
+        ["symlink", () => symlinkSync("/dev/null", budgetFile)],
+        ["directory", () => mkdirSync(budgetFile)],
+        ["bad-json", () => writeFileSync(budgetFile, "{")],
+        ["non-object", () => writeFileSync(budgetFile, "[]")],
+      ];
+      try {
+        for (const [label, plant] of badVariants) {
+          rmSync(budgetFile, { recursive: true, force: true });
+          plant();
+          await expectLockedRefusal(unlockedLoop, "out-bad-budget-" + label);
+        }
+      } finally {
+        rmSync(budgetFile, { recursive: true, force: true });
+        writeFileSync(budgetFile, savedBudget);
+      }
+
+      // 4. Locked helper mutated (main script sha256 still matches): refuses with E_REGRADE_GRADER_LOCK, 0 grader invocations
+      writeFileSync(helperPath, "export const DELTA = 0; // mutated helper\n");
+      await expectLockedRefusal(configLockedLoop, "out-locked-helper-mutated");
+
+      // 5. Main working-tree grader script mutated: still refuses with E_REGRADE_GRADER_LOCK (before graderPinProblem / E_TRY_PIN), 0 grader invocations
+      writeFileSync(mainPath, "// mutated main working-tree grader\n");
+      await expectLockedRefusal(configLockedLoop, "out-locked-main-mutated");
+
+      // Verify compare --help documents original --suite custody requirement and grader_lock refusal
+      const helpOut: string[] = [];
+      expect(await compareCli(["--help"], { out: (s) => helpOut.push(s), err: () => {} }, {})).toBe(0);
+      const helpText = helpOut.join("\n");
+      expect(helpText).toContain("--no-env-file");
+      expect(helpText).toContain("--suite");
+      expect(helpText).toContain("E_REGRADE_GRADER_LOCK");
+    } finally {
+      chmodSync(matDir, 0o700);
+      chmodSync(join(matDir, "lock-helper.ts"), 0o600);
+      chmodSync(join(matDir, "lock-grader.ts"), 0o600);
     }
   });
 });

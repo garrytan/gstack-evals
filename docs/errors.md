@@ -649,6 +649,7 @@ Each entry gives the meaning, the fix, and these facts:
 | [E_RESTORE_NOT_EMPTY](#e_restore_not_empty) | 2 | U20 |
 | [E_ANCHOR_MISMATCH](#e_anchor_mismatch) | 2 | U20 |
 | [E_REGRADE_CACHED_ARM](#e_regrade_cached_arm) | 2 | U20 |
+| [E_REGRADE_GRADER_LOCK](#e_regrade_grader_lock) | 2 | U20 |
 | [E_REGRADE_MISMATCH](#e_regrade_mismatch) | 2 | U20 |
 
 ## Exit 1: the edit lost something (FAIL)
@@ -5175,11 +5176,19 @@ Fix: Regrade the origin try that produced the arm directly, or rerun the loop on
 
 Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
 
+### E_REGRADE_GRADER_LOCK
+
+compare regrade refused a loop configured with hillclimb.grader_lock (or recording a grader lock in hillclimb-budget.json or attempt rows). Offline regrade runs only a loop.json-pinned command grader and does not verify or execute an immutable grader_lock snapshot, so falling back to mutable working-tree code would not prove the original locked grader ran.
+
+Fix: Verify the immutable grader lock manifest and regrade directly against the locked materialized snapshot outside compare regrade, or use compare regrade only on loops without hillclimb.grader_lock.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
 ### E_REGRADE_MISMATCH
 
 compare regrade ran the loop's frozen command grader offline under env -i, and either the grader exited non-zero, wrote missing, duplicate, extra or nonfinite scored rows against the dev-slice grid, or produced scores.jsonl bytes that differ from the archived grade/scores.jsonl.
 
-Fix: Inspect the regrade output directory's grader.log, sessions.jsonl and scores.jsonl against the restored archive copy to determine whether archived inputs, the suite or the grader outputs diverged.
+Fix: Inspect the regrade output directory's grader.log, sessions.jsonl and scores.jsonl against the restored archive copy, and verify the original --suite file is present on disk at its recorded path (suites are never archived in plaintext to preserve sealed-suite custody).
 
 Exit 2. Side effects: None on the loop: restored files and regraded outputs stay inside the caller's --out directory, and no model calls or ledger spend occurred. Retry safe: yes. Resumable: no. Owner: U20.
 

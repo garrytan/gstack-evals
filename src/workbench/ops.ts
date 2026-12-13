@@ -892,7 +892,8 @@ async function runTryLocked(
   }
 
   if (a.override) appendLog(paths.log, paths.archive, "override", { try: s.next.n, quotes: [a.override] }, now());
-  appendLog(paths.log, paths.archive, "plan", { try: s.next.n, aa: s.next.aa, skill_sha: a.skill_sha, best_sha: s.best, plan: { question: plan.question, decision: plan.decision, stop_rule: plan.stop_rule }, plan_sha256: plan.sha256, dev_slice_digest: frozen.dev_slice_digest, worst_micros: worst, cached: [...cached.keys()], cached_origins: Object.fromEntries([...cached.keys()].flatMap((k) => (cachedOrigins.has(k) ? [[k, cachedOrigins.get(k)!]] : []))), dir: tryDir, ...(interleavedSchedule ? { execution_order: "interleaved", interleaved_balance: interleavedSchedule.balance } : {}) }, now());
+  const graderLockFields = lockedGrader ? { grader_lock_sha256: lockedGrader.lockSha256 } : hillclimbGuarded ? { grader_locked: false } : {};
+  appendLog(paths.log, paths.archive, "plan", { try: s.next.n, aa: s.next.aa, skill_sha: a.skill_sha, best_sha: s.best, plan: { question: plan.question, decision: plan.decision, stop_rule: plan.stop_rule }, plan_sha256: plan.sha256, dev_slice_digest: frozen.dev_slice_digest, worst_micros: worst, cached: [...cached.keys()], cached_origins: Object.fromEntries([...cached.keys()].flatMap((k) => (cachedOrigins.has(k) ? [[k, cachedOrigins.get(k)!]] : []))), dir: tryDir, ...graderLockFields, ...(interleavedSchedule ? { execution_order: "interleaved", interleaved_balance: interleavedSchedule.balance } : {}) }, now());
   mkdirSync(tryDir, { recursive: true });
 
   const started = now();
@@ -1168,7 +1169,7 @@ async function runTryLocked(
       ...(pendingHillclimb ? { hillclimb_pending: true } : {}),
       ...(isSealedRunConfig(c, deps.root) ? { sealed: true } : {}),
       paid_micros: paid, meter_usd: null, leases, wall_s: Math.round((now().getTime() - started.getTime()) / 1000),
-      archive_manifest: archived.digest, grader_key: graderKey(effectiveGrader, c.runner.evals_sha), next_action: a.next_action ?? null,
+      archive_manifest: archived.digest, grader_key: graderKey(effectiveGrader, c.runner.evals_sha), ...graderLockFields, next_action: a.next_action ?? null,
     }, now());
     deps.out("try " + s.next.n + ": " + outcome + "; " + models.map((x) => x.model + " delta " + x.comparison.delta.toFixed(3) + (x.comparison.ci95 ? " [" + x.comparison.ci95.map((v) => v.toFixed(3)).join(", ") + "]" : "") + ", candidate exposure " + (x.exposure.candidate ?? "n/a")).join("; ") + "; paid " + usd(paid) + "; row " + row.seq);
     return 0;

@@ -1987,6 +1987,7 @@ export interface BoundLockedGrader {
   scriptRelPosix: string;
   materializedScript: string;
   expectedSha256: string;
+  lockSha256: string;
   verifyBeforeGrade: () => void;
 }
 
@@ -2279,6 +2280,7 @@ export function bindLockedCommandGrader(
     scriptRelPosix,
     materializedScript,
     expectedSha256,
+    lockSha256: verification.lock_sha256,
     verifyBeforeGrade,
   };
 }

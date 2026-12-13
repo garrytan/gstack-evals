@@ -19,10 +19,14 @@ export const HELP = `Usage: gstack-evals compare <command> [options]
                                       A 21st try needs --override with the owner's words.
   log <loop dir>                      Verify the attempt log's chain and print the attempt table.
   index <loops-root> [--out <file>]   Verify attempt logs across loops under <loops-root> and print deterministic JSON
-                                      lookup rows and spend totals (or write to --out). Read-only; opens no ledger.
+                                      lookup rows and spend totals (or write to --out outside <loops-root> and loop dirs).
+                                      Read-only; opens no ledger.
   regrade <loop dir> --try <n> --out <empty-dir> [--anchor <log-head-row-sha256>]
                                       Restore archived try inputs into an empty directory, run the frozen command grader
-                                      under env -i with zero credentials, and byte-compare scores.jsonl against the archive.
+                                      under env -i (with --no-env-file for bun) and zero credentials, and byte-compare
+                                      scores.jsonl against the archive. Requires the original --suite file on disk at its
+                                      recorded path to preserve sealed-suite custody (never archives --suite in plaintext).
+                                      Refuses hillclimb.grader_lock loops (E_REGRADE_GRADER_LOCK).
   graduate <loop dir> --try <n> --out <draft.md>
                                       Draft a preregistration for a kept try, sized from the frozen decision effect.
   close <loop dir> --reason "<text>"  End the loop with a verdict line.
