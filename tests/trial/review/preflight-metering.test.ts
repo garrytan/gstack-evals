@@ -634,7 +634,7 @@ describe("review-units metered live preflight probes", () => {
     const local = LocalLedger.open(ledger);
     const seedLease = openLease(record, local, { item: "ru-partial-cap", run_id: "ru-partial-cap-1", amount_micros: 99_998_500 });
     const r = await local.reserve({
-      idempotency_key: "seed-partial:1",
+      idempotency_key: "p1",
       lease_id: seedLease.lease_id,
       cell: { run_id: "ru-partial-cap-1", model: "claude-opus-5-5", arm: "seed", task: "seed", trial: 1, attempt: 1, meter_id: "seed-p1" },
       max_micros: 99_998_500,
