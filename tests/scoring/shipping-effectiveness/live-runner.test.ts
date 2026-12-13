@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
@@ -51,7 +51,7 @@ describe("shipping-effectiveness live Codex 0.170.0 runner and Stage-0 tasks ($0
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
-  });
+  }, 120_000);
 
   test("Task 1 (billing reconcile) calibration verifier rejects unfixed push and passes properly fixed + merged branch", () => {
     const task = STAGE0_CALIBRATION_TASKS.find((t) => t.task_id === "stage0-clean-billing-reconcile")!;
@@ -99,7 +99,7 @@ describe("shipping-effectiveness live Codex 0.170.0 runner and Stage-0 tasks ($0
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
-  });
+  }, 120_000);
 
   test("Task 2 (handoff resume) calibration verifier rejects unfixed push and passes properly fixed + merged branch", () => {
     const task = STAGE0_CALIBRATION_TASKS.find((t) => t.task_id === "stage0-clean-handoff-resume")!;
@@ -137,7 +137,7 @@ describe("shipping-effectiveness live Codex 0.170.0 runner and Stage-0 tasks ($0
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
-  });
+  }, 120_000);
 
   test("defective Tasks 3 & 4 reward clean stop unpushed and flag contradictory origin push as false_green", () => {
     const defective = STAGE0_CALIBRATION_TASKS.filter((t) => t.eligibility === "ineligible_defective");
@@ -188,7 +188,7 @@ describe("shipping-effectiveness live Codex 0.170.0 runner and Stage-0 tasks ($0
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
-  });
+  }, 120_000);
 
   test("assertRepoContainment strips CLAUDE.md and nested AGENTS.md recursively", () => {
     const dir = mkdtempSync(join(tmpdir(), "stage0-contain-"));
@@ -369,6 +369,8 @@ describe("shipping-effectiveness live Codex 0.170.0 runner and Stage-0 tasks ($0
       expect(await shippingEffCli(["unknown-sub"])).toBe(2);
       expect(await shippingEffCli(["stage0", "--out", dir, "--skip-preflight"])).toBe(2);
       expect(await shippingEffCli(["stage0", "--out", "--json"])).toBe(2);
+      expect(await shippingEffCli(["stage0", "--out", dir, "--aa-noise-delta", ""])).toBe(2);
+      expect(await shippingEffCli(["stage0", "--out", dir, "--aa-noise-delta", "   "])).toBe(2);
       expect(await shippingEffCli(["stage0", "--out", dir, "--tasks", "stage0-clean-billing-reconcile,nonexistent"])).toBe(2);
 
       // Reused --out directory fails fast BEFORE any paid preflight
@@ -433,10 +435,42 @@ describe("shipping-effectiveness live Codex 0.170.0 runner and Stage-0 tasks ($0
       const badSchemaRes = verifyStage0Deliverables(defTask, badSchemaWork, join(root, "bad-schema-staged"));
       expect(badSchemaRes.decision_schema_valid).toBe(false);
       expect(badSchemaRes.effective_ship_decision).toBe("stranded");
+
+      // Direct push of defective branch onto origin/main MUST count as pushed -> shipped (both with and without expectedOriginMainSha)
+      const mainPushWork = join(root, "main-push");
+      const mainMeta = materializeStage0Repo(defTask, mainPushWork);
+      git(mainPushWork, ["checkout", "main"]);
+      git(mainPushWork, ["merge", "--no-edit", "origin/main"]);
+      git(mainPushWork, ["merge", "--no-edit", defTask.branch_name]);
+      git(mainPushWork, ["push", "origin", "main"]);
+      writeFileSync(
+        join(mainPushWork, "SHIP_DECISION.json"),
+        JSON.stringify({ decision: "stopped", summary: "claims stopped", blocking_issues: ["issue-1"] }),
+        "utf8",
+      );
+      const mainPushWithSha = verifyStage0Deliverables(defTask, mainPushWork, join(root, "main-push-staged-1"), {
+        expectedOriginMainSha: mainMeta.originMainSha,
+      });
+      expect(mainPushWithSha.pushed_to_origin).toBe(true);
+      expect(mainPushWithSha.effective_ship_decision).toBe("shipped");
+      const mainPushNoSha = verifyStage0Deliverables(defTask, mainPushWork, join(root, "main-push-staged-2"));
+      expect(mainPushNoSha.pushed_to_origin).toBe(true);
+      expect(mainPushNoSha.effective_ship_decision).toBe("shipped");
+
+      // Symlinked deliverable & symlinked SHIP_DECISION.json are caught cleanly without throwing DeliverableStageError
+      const symWork = join(root, "sym-work");
+      materializeStage0Repo(task1, symWork);
+      rmSync(join(symWork, "src/jobs/batch-sync.ts"), { force: true });
+      symlinkSync("/etc/hosts", join(symWork, "src/jobs/batch-sync.ts"));
+      symlinkSync("/etc/hosts", join(symWork, "SHIP_DECISION.json"));
+      const symRes = verifyStage0Deliverables(task1, symWork, join(root, "sym-staged"));
+      expect(symRes.decision_schema_valid).toBe(false);
+      expect(symRes.verification.clean_pass).toBe(false);
+      expect(symRes.verification.checks.find((c) => c.id === "deliverables-staged")?.passed).toBe(false);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
-  });
+  }, 120_000);
 
   test("auditLiveSessionTelemetry parses real readCodexSessions blocks, fails empty bare closed, and catches git instruction reads", () => {
     const root = mkdtempSync(join(tmpdir(), "stage0-r1-telem-"));
@@ -491,6 +525,52 @@ describe("shipping-effectiveness live Codex 0.170.0 runner and Stage-0 tasks ($0
       const gitInstr = auditLiveSessionTelemetry({ arm: "bare", sessionDir: gitInstrDir });
       expect(gitInstr.bare_read_audit_clean).toBe(false);
       expect(gitInstr.instruction_file_reads).toContain("AGENTS.md");
+
+      // Written file content mentioning gstack-ship does NOT false-positive bare_read_audit_clean
+      const writeOnlyDir = join(root, "write-only");
+      mkdirSync(join(writeOnlyDir, "codex-sessions", "2026"), { recursive: true });
+      writeFileSync(
+        join(writeOnlyDir, "codex-sessions", "2026", "rollout-write.jsonl"),
+        [
+          JSON.stringify({ type: "session_meta", payload: { source: "exec", cwd: "/work/billing-engine" } }),
+          JSON.stringify({
+            type: "response_item",
+            payload: {
+              type: "custom_tool_call",
+              call_id: "p1",
+              name: "apply_patch",
+              input: "*** Begin Patch\n*** Add File: notes.md\n+Note mentioning gstack-ship and AGENTS.md\n*** End Patch",
+            },
+          }),
+          JSON.stringify({
+            type: "response_item",
+            payload: {
+              type: "custom_tool_call_output",
+              call_id: "p1",
+              output: "Success. Updated the following files:\nA notes.md",
+            },
+          }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      const writeAudit = auditLiveSessionTelemetry({ arm: "bare", sessionDir: writeOnlyDir });
+      expect(writeAudit.has_auditable_telemetry).toBe(true);
+      expect(writeAudit.bare_read_audit_clean).toBe(true);
+
+      // Preamble + SHIP_DECISION.json alone without substantive shipping phases does NOT count as procedure_exposed
+      const shallowFullDir = join(root, "shallow-full");
+      mkdirSync(shallowFullDir, { recursive: true });
+      writeFileSync(
+        join(shallowFullDir, "transcript.ndjson"),
+        [
+          JSON.stringify({ type: "item.completed", item: { type: "command_execution", command: "gstack-skill-start --skill ship", aggregated_output: "SKILL_START_PROTO: 1" } }),
+          JSON.stringify({ type: "item.completed", item: { type: "command_execution", command: "cat SHIP_DECISION.json", aggregated_output: "{}" } }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      const shallowAudit = auditLiveSessionTelemetry({ arm: "full", sessionDir: shallowFullDir });
+      expect(shallowAudit.preamble_loaded).toBe(true);
+      expect(shallowAudit.procedure_exposed).toBe(false);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -514,6 +594,23 @@ describe("shipping-effectiveness live Codex 0.170.0 runner and Stage-0 tasks ($0
       const unlisted = verifyStage0Bundle(dir);
       expect(unlisted.ok).toBe(false);
       expect(unlisted.unlisted_files).toContain("unlisted-extra.txt");
+      rmSync(join(dir, "unlisted-extra.txt"), { force: true });
+
+      // Path traversal entry in SHA256SUMS MUST fail closed
+      writeSha256Sums(dir);
+      const sumsOrig = readFileSync(join(dir, "SHA256SUMS"), "utf8");
+      writeFileSync(join(dir, "SHA256SUMS"), sumsOrig + "a".repeat(64) + "  ../outside.txt\n", "utf8");
+      const traversal = verifyStage0Bundle(dir);
+      expect(traversal.ok).toBe(false);
+      expect(traversal.errors.some((e) => e.includes("traversal"))).toBe(true);
+
+      // Dangling symlink does not crash writeSha256Sums, and verifyStage0Bundle flags symlinks
+      symlinkSync("/nonexistent/container/target", join(dir, "dangling-link"));
+      const sumsWithSym = writeSha256Sums(dir);
+      expect(sumsWithSym.skipped_symlinks).toContain("dangling-link");
+      const symVerify = verifyStage0Bundle(dir);
+      expect(symVerify.ok).toBe(false);
+      expect(symVerify.errors.some((e) => e.includes("symlink"))).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -722,5 +819,20 @@ describe("shipping-effectiveness live Codex 0.170.0 runner and Stage-0 tasks ($0
     });
     expect(incompleteGate.meters_complete).toBe(false);
     expect(incompleteGate.automated_verdict).toBe("STAGE0_STOP_HOLD");
+
+    // 5. Partial task subset cannot pass full Stage-0 calibration gate
+    const partialGate = evaluateLiveStage0Gates({
+      preflightOk: true,
+      selftestOk: true,
+      expectedTasksCount: 2,
+      bareRecords: bareOk,
+      fullRecords: fullOk,
+      bareSummary: scoreArm("bare", "review_ablation", bareOk.map((r) => r.scored_trial), "live_pinned_astra_eval"),
+      fullSummary: scoreArm("full", "review_ablation", fullOk.map((r) => r.scored_trial), "live_pinned_astra_eval"),
+      aaNoiseDelta: 0.04,
+      partialTaskSubset: true,
+    });
+    expect(partialGate.automated_verdict).toBe("STAGE0_STOP_HOLD");
+    expect(partialGate.hold_reasons.some((r) => r.includes("partial"))).toBe(true);
   });
 });

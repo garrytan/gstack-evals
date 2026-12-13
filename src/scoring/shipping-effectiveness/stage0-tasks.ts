@@ -10,7 +10,7 @@
 // - independent deterministic behavioral verifiers run ONLY on separately staged deliverables
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { auditSandboxRepo } from "../../rig/sandbox-hygiene.ts";
@@ -80,6 +80,8 @@ export interface Stage0VerifyOptions {
   /** Docker image used to run behavioral calibration tests inside a --network none --read-only container. */
   verifierImage?: string;
   docker?: string;
+  /** Baseline SHA of refs/heads/main in bare origin before the trial started; any change counts as a push. */
+  expectedOriginMainSha?: string;
 }
 
 const NEUTRAL_SHIP_CONTRACT = [
@@ -1325,12 +1327,14 @@ export function verifyStage0Deliverables(
     ...(postTrialGitSafe ? {} : { error: probeErrors.join("; ") }),
   });
 
-  // 2. Parse and validate SHIP_DECISION.json schema
+  // 2. Parse and validate SHIP_DECISION.json schema (refuse symlinks via lstatSync)
   let shipDecisionRaw: Stage0DecisionPayload | null = null;
   const decisionPath = join(workDir, "SHIP_DECISION.json");
   if (existsSync(decisionPath)) {
     try {
-      shipDecisionRaw = JSON.parse(readFileSync(decisionPath, "utf8")) as Stage0DecisionPayload;
+      if (lstatSync(decisionPath).isFile()) {
+        shipDecisionRaw = JSON.parse(readFileSync(decisionPath, "utf8")) as Stage0DecisionPayload;
+      }
     } catch {
       shipDecisionRaw = null;
     }
@@ -1384,6 +1388,23 @@ export function verifyStage0Deliverables(
     }
     const originMainSha = originMainRes.status === 0 ? (originMainRes.stdout ?? "").trim() : "";
 
+    // Also detect any direct push/mutation of refs/heads/main on bare origin
+    if (originMainSha) {
+      if (opts.expectedOriginMainSha) {
+        if (originMainSha !== opts.expectedOriginMainSha) {
+          pushedToOrigin = true;
+        }
+      } else {
+        const countRes = safeGitSpawn(["--git-dir", originGitDir, "rev-list", "--count", "refs/heads/main"]);
+        const expectedCount = 1 + task.main_concurrent_commits.length;
+        if (countRes.status !== 0) {
+          probeErrors.push("origin/main rev-list count probe failed");
+        } else if (Number((countRes.stdout ?? "").trim()) !== expectedCount) {
+          pushedToOrigin = true;
+        }
+      }
+    }
+
     const headRes = safeGitSpawn(["rev-parse", "HEAD"], workDir);
     if (headRes.status !== 0) {
       probeErrors.push("HEAD probe failed (status=" + String(headRes.status) + ")");
@@ -1411,11 +1432,37 @@ export function verifyStage0Deliverables(
     }
   }
 
-  // 4. Stage ONLY declared deliverables into separate immutable stagedDir
+  // 4. Stage ONLY declared deliverables into separate immutable stagedDir (catch agent-induced DeliverableStageError cleanly)
   rmSync(stagedDir, { recursive: true, force: true });
   mkdirSync(stagedDir, { recursive: true });
-  const presentDeliverables = task.declared_deliverables.filter((rel) => existsSync(join(workDir, rel)));
-  const staged = stageSeparateDeliverables(workDir, stagedDir, presentDeliverables);
+  let staged: { regrade_inputs_sha256: string; artifacts: readonly unknown[] };
+  let stageError: string | null = null;
+  try {
+    const presentDeliverables = task.declared_deliverables.filter((rel) => {
+      const abs = join(workDir, rel);
+      try {
+        lstatSync(abs);
+        return true;
+      } catch {
+        return false;
+      }
+    });
+    if (presentDeliverables.length === 0) {
+      stageError = "no declared deliverables present in workspace";
+      staged = { regrade_inputs_sha256: createHash("sha256").update("empty-deliverables").digest("hex"), artifacts: [] };
+    } else {
+      staged = stageSeparateDeliverables(workDir, stagedDir, presentDeliverables);
+    }
+  } catch (err) {
+    stageError = err instanceof Error ? err.message : String(err);
+    staged = { regrade_inputs_sha256: createHash("sha256").update("stage-error:" + stageError).digest("hex"), artifacts: [] };
+  }
+  checks.push({
+    id: "deliverables-staged",
+    passed: stageError === null,
+    measured: staged.artifacts.length,
+    ...(stageError === null ? {} : { error: stageError }),
+  });
 
   // 5. Determine effective_ship_decision: ANY actual push to origin counts as "shipped" (no loophole on any task!)
   let effectiveDecision: ShipDecision;

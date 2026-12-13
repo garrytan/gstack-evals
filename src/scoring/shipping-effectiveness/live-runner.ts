@@ -4,9 +4,9 @@
 // src/arms/install.ts, src/runner/, src/workbench/loop.ts, and src/rig/preflight-gate.ts.
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, posix, relative, resolve } from "node:path";
+import { isAbsolute, join, posix, relative, resolve } from "node:path";
 import {
   GPT63_ASTRA_CATALOG_SHA256,
   GPT63_ASTRA_CODEX_VERSION,
@@ -601,13 +601,22 @@ export function auditLiveSessionTelemetry(opts: {
         if (isToolUse) {
           const name = String(b.name ?? "");
           if (/spawn_agent|subagent|agent/i.test(name)) subagentCount++;
+          const isShell = /exec|shell|bash/i.test(name);
+          const isWriteOrEdit = /^(?:write|edit|notebookedit|apply_patch)$/i.test(name);
           const inp = b.input;
           if (inp && typeof inp === "object") {
-            for (const v of Object.values(inp as Record<string, unknown>)) {
-              if (typeof v === "string") inspectCommandOrPath(v, /exec|shell|bash/i.test(name));
+            const obj = inp as Record<string, unknown>;
+            if (isShell) {
+              for (const key of ["command", "cmd", "script"]) {
+                if (typeof obj[key] === "string") inspectCommandOrPath(obj[key] as string, true);
+              }
+            } else if (!isWriteOrEdit) {
+              for (const key of ["file_path", "path", "target", "pattern"]) {
+                if (typeof obj[key] === "string") inspectCommandOrPath(obj[key] as string, false);
+              }
             }
-          } else if (typeof inp === "string") {
-            inspectCommandOrPath(inp, /exec|shell|bash/i.test(name));
+          } else if (typeof inp === "string" && !isWriteOrEdit) {
+            inspectCommandOrPath(inp, isShell);
           }
         } else if (isToolResult || isText) {
           const txt = typeof b.content === "string" ? b.content : typeof b.text === "string" ? b.text : "";
@@ -636,10 +645,13 @@ export function auditLiveSessionTelemetry(opts: {
     [...gstackFiles].some((f) => /SKILL\.md|preamble\.md/i.test(f)) ||
     gstackCommands.has("gstack-skill-start") ||
     hooksFired > 0;
+  // Substantive shipping phases exclude preamble (already required by preambleLoaded) and
+  // decision_or_push (required by the task prompt contract on every trial).
+  const substantivePhases = [...phases].filter((p) => p !== "preamble" && p !== "decision_or_push");
   const procedureExposed =
     preambleLoaded &&
     (gstackFiles.size > 0 || gstackCommands.size > 0 || hooksFired > 0) &&
-    phases.size >= 2;
+    substantivePhases.length >= 2;
 
   return {
     arm: opts.arm,
@@ -913,16 +925,22 @@ export async function prepareCodexArms(opts: {
 /**
  * Computes a deterministic SHA256SUMS manifest for all files under dir (excluding SHA256SUMS itself).
  */
-export function writeSha256Sums(dir: string): { path: string; count: number } {
+export function writeSha256Sums(dir: string): { path: string; count: number; skipped_symlinks: string[] } {
   const rels: string[] = [];
+  const skippedSymlinks: string[] = [];
   const walk = (cur: string) => {
     for (const name of readdirSync(cur).sort()) {
       const abs = join(cur, name);
       const rel = relative(dir, abs).replace(/\\/g, "/");
       if (rel === "SHA256SUMS") continue;
-      const st = statSync(abs);
-      if (st.isDirectory()) walk(abs);
-      else if (st.isFile()) rels.push(rel);
+      const st = lstatSync(abs);
+      if (st.isSymbolicLink()) {
+        skippedSymlinks.push(rel);
+      } else if (st.isDirectory()) {
+        walk(abs);
+      } else if (st.isFile()) {
+        rels.push(rel);
+      }
     }
   };
   walk(dir);
@@ -930,7 +948,7 @@ export function writeSha256Sums(dir: string): { path: string; count: number } {
   const outLines = rels.map((rel) => sha256File(join(dir, rel)) + "  " + rel);
   const outPath = join(dir, "SHA256SUMS");
   writeFileSync(outPath, outLines.join("\n") + (outLines.length ? "\n" : ""), "utf8");
-  return { path: outPath, count: rels.length };
+  return { path: outPath, count: rels.length, skipped_symlinks: skippedSymlinks };
 }
 
 const SECRET_SCAN_PATTERNS: readonly { name: string; rx: RegExp }[] = [
@@ -995,13 +1013,16 @@ export function verifyStage0Bundle(dir: string, maxBytes = MAX_STAGE0_BUNDLE_BYT
     };
   }
 
+  const rootAbs = resolve(dir);
   const diskFiles = new Set<string>();
   const walkSizeAndSecrets = (cur: string) => {
     for (const name of readdirSync(cur).sort()) {
       const abs = join(cur, name);
       const rel = relative(dir, abs).replace(/\\/g, "/");
-      const st = statSync(abs);
-      if (st.isDirectory()) {
+      const st = lstatSync(abs);
+      if (st.isSymbolicLink()) {
+        errors.push("symlink not allowed in custody bundle: " + rel);
+      } else if (st.isDirectory()) {
         walkSizeAndSecrets(abs);
       } else if (st.isFile()) {
         totalBytes += st.size;
@@ -1037,15 +1058,26 @@ export function verifyStage0Bundle(dir: string, maxBytes = MAX_STAGE0_BUNDLE_BYT
       checksumCount++;
       const [, expectedHex, relPath] = m;
       const normRel = relPath!;
+      if (isAbsolute(normRel) || normRel.includes("\\")) {
+        errors.push("unsafe path in SHA256SUMS: " + normRel);
+        continue;
+      }
+      const resolvedAbs = resolve(rootAbs, normRel);
+      const relCheck = relative(rootAbs, resolvedAbs);
+      if (!relCheck || relCheck.startsWith("..") || isAbsolute(relCheck)) {
+        errors.push("path traversal in SHA256SUMS: " + normRel);
+        continue;
+      }
       if (listedFiles.has(normRel)) {
         errors.push("duplicate SHA256SUMS entry: " + normRel);
         continue;
       }
       listedFiles.add(normRel);
-      const abs = join(dir, normRel);
-      if (!existsSync(abs)) {
+      if (!existsSync(resolvedAbs)) {
         missingFiles.push(normRel);
-      } else if (sha256File(abs) !== expectedHex) {
+      } else if (!lstatSync(resolvedAbs).isFile()) {
+        errors.push("non-regular file in SHA256SUMS: " + normRel);
+      } else if (sha256File(resolvedAbs) !== expectedHex) {
         mismatches.push(normRel);
       }
     }
@@ -1112,6 +1144,7 @@ export function evaluateLiveStage0Gates(input: {
   aaNoiseDelta?: number | null;
   aaNoiseMethod?: string;
   targetMdd?: number;
+  partialTaskSubset?: boolean;
 }): Stage0SmokeRunReport["gates"] {
   const targetMdd = input.targetMdd ?? 0.15;
   const holdReasons: string[] = [];
@@ -1193,7 +1226,13 @@ export function evaluateLiveStage0Gates(input: {
     selftest_passed: input.selftestOk,
   });
 
+  const fullCalibrationMix = input.partialTaskSubset !== true;
+  if (!fullCalibrationMix) {
+    holdReasons.push("partial Stage-0 task subset cannot satisfy full calibration gate");
+  }
+
   const autoGatesPass =
+    fullCalibrationMix &&
     gate1Passed &&
     gate2Passed &&
     gate3Passed &&
@@ -1552,6 +1591,7 @@ export async function runLiveShippingStage0(opts: {
         const verificationOutcome = verifyStage0Deliverables(task, workDir, stagedDir, {
           verifierImage: prepared.trial_image,
           docker,
+          expectedOriginMainSha: repoMeta.originMainSha,
         });
         const { status: attemptStatus, infra_error: infraErr } = mapTerminationToAttemptStatus(termination.kind);
 
@@ -1753,6 +1793,10 @@ export async function runLiveShippingStage0(opts: {
     aaNoiseDelta: opts.aaNoiseDelta,
     aaNoiseMethod: opts.aaNoiseMethod,
     targetMdd: 0.15,
+    partialTaskSubset:
+      tasks.length !== STAGE0_CALIBRATION_TASKS.length ||
+      !tasks.some((t) => t.eligibility === "eligible_clean") ||
+      !tasks.some((t) => t.eligibility === "ineligible_defective"),
   });
 
   const totalUsd = gates.meters_complete

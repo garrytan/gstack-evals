@@ -44,8 +44,8 @@ function parseFlag(argv: readonly string[], flag: string): { present: boolean; v
   const idx = argv.indexOf(flag);
   if (idx < 0) return { present: false };
   const val = argv[idx + 1];
-  if (val === undefined || val.startsWith("--")) {
-    return { present: true, error: "E_USAGE " + flag + " requires a value" };
+  if (val === undefined || val.trim().length === 0 || val.startsWith("--")) {
+    return { present: true, error: "E_USAGE " + flag + " requires a non-empty value" };
   }
   return { present: true, value: val };
 }
@@ -160,7 +160,7 @@ export async function main(argv: string[]): Promise<number> {
       process.stderr.write("E_USAGE --timeout-sec must be >= 30\n");
       return 2;
     }
-    const aaNoiseDelta = aaDeltaFlag.value !== undefined ? Number(aaDeltaFlag.value) : undefined;
+    const aaNoiseDelta = aaDeltaFlag.value !== undefined && aaDeltaFlag.value.trim().length > 0 ? Number(aaDeltaFlag.value) : undefined;
     if (aaNoiseDelta !== undefined && (!Number.isFinite(aaNoiseDelta) || aaNoiseDelta < 0)) {
       process.stderr.write("E_USAGE --aa-noise-delta must be a non-negative finite number\n");
       return 2;
@@ -175,8 +175,13 @@ export async function main(argv: string[]): Promise<number> {
       aaNoiseDelta,
       aaNoiseMethod: aaMethodFlag.value,
     });
-    writeSha256Sums(resolve(outFlag.value));
     process.stdout.write(JSON.stringify(report, null, 2) + "\n");
+    try {
+      writeSha256Sums(resolve(outFlag.value));
+    } catch (err) {
+      process.stderr.write("E_VERIFIER failed to write SHA256SUMS: " + (err instanceof Error ? err.message : String(err)) + "\n");
+      return 1;
+    }
     return report.gates.automated_verdict === "STAGE0_AUTO_GATES_PASS_PENDING_HAND_CHECK" ? 0 : 1;
   }
 
