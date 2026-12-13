@@ -712,6 +712,13 @@ async function runMeteredSkillEvalPreflight(
         throw err;
       }
     }
+    try {
+      mkdirSync(join(opts.out, "proxy"), { recursive: true });
+      writeFileSync(journal, "", { flag: "a" });
+    } catch (error) {
+      if (claimedFreshRunFile) rmSync(runFile, { force: true });
+      throw error;
+    }
     let lease;
     try {
       lease = openLease(call.record.path, local, {
@@ -760,9 +767,6 @@ async function runMeteredSkillEvalPreflight(
       throw error;
     }
     leaseId = lease.lease_id;
-    mkdirSync(join(opts.out, "proxy"), { recursive: true });
-    // Create the journal file before publishing recovery metadata so a SIGKILL before MeteringProxy.start() never hits ENOENT on --resume.
-    writeFileSync(journal, "", { flag: "a" });
     // Persist recovery metadata BEFORE the first live probe sends so a mid-probe crash settles cleanly on --resume.
     withDirLockSync(opts.out, () => {
       atomicWriteJson(runFile, {
@@ -1004,7 +1008,7 @@ async function runMeteredSkillEvalPreflight(
       let stopScope: string | undefined;
       let settleErrMsg: string | null = null;
       try {
-        if (existsSync(journal)) {
+        if (probesStarted && existsSync(journal)) {
           await reconcileJournal(journal, local);
           const journaled = journalCapStops(journal);
           stopScope = journaled.includes(leaseId) && call.stage ? STAGE_STOP_SCOPE : journaledStop(local, leaseId, { cap_stops: journaled });
