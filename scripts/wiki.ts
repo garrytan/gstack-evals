@@ -15,6 +15,8 @@ const REQUIRED = ["id", "kind", "title", "summary", "author", "date", "status"];
 const SCALARS = new Set([...REQUIRED, "model", "captain", "source"]);
 const LISTS = new Set(["supersedes", "answers", "links", "attachments"]);
 const NAME = /^\d{4}-\d{2}-\d{2}-[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const PREREG_ID = /-prereg(?:-v?\d+)?$/;
+const PREREG_TITLE = /^preregistration\b/i;
 const SUMMARY_MAX = 200;
 
 export const SECRET_RULES: [string, RegExp][] = [
@@ -194,6 +196,9 @@ function checkEntry(root: string, e: Entry, problems: Problem[]) {
     p('name must start with "' + date + "-" + slug(str(e, "author")) + '-" (date, then author)');
   }
   if (str(e, "summary").length > SUMMARY_MAX) p("summary is longer than " + SUMMARY_MAX + " characters");
+  if (e.section === "board" && PREREG_TITLE.test(str(e, "title")) && !PREREG_ID.test(e.id) && evalKind(e) !== "results") {
+    p('a preregistration in wiki/board/ must have an id ending in -prereg (or -prereg-v2 / -prereg-2), or live in wiki/plans/');
+  }
   if (!e.bundle) {
     if (list(e, "attachments").length) p("only a bundle (<id>/README.md) can have attachments");
     return;
@@ -340,7 +345,7 @@ export function evalKind(e: Entry): EvalKind | null {
   const title = str(e, "title");
   if (/-results(?:-v?\d+)?$/.test(e.id)) return "results";
   if (e.id.endsWith("-quick-look") || /^quick look\b/i.test(title)) return "quick-look";
-  if (/-prereg(?:-v?\d+)?$/.test(e.id) || /^preregistration\b/i.test(title)) return "prereg";
+  if (PREREG_ID.test(e.id) || PREREG_TITLE.test(title)) return "prereg";
   return null;
 }
 
